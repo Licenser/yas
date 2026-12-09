@@ -1,0 +1,228 @@
+use super::answer;
+use crate::chat::ChatTemplate;
+use crate::engine::{Engine, Event, QueueDepth};
+use crate::openai::{ChatCompletionRequest, FinishReason, ModelId};
+use crate::prompt::Prompter;
+use crate::tokenizer::Tokenizer;
+use crate::tokenizer::fixture::{TOKENIZER, VOCABULARY, tokenizer};
+use crate::tokens::{TokenCount, TokenId};
+use proptest::collection::vec;
+use proptest::prelude::*;
+use serde_json::{Value, json};
+use std::sync::{Arc, LazyLock};
+
+/// Each message's text in turn, after the sentence start.
+const TEMPLATE: &str = "{{ bos_token }}{% for m in messages %}{{ m.content }}{% endfor %}";
+
+/// The fixture's tokenizer, shared by every prompter.
+static SHARED: LazyLock<Arc<Tokenizer>> = LazyLock::new(|| Arc::new(tokenizer()));
+
+/// The fixture's end of sentence.
+const EOS: u32 = 1;
+
+/// What the engine sent for one job, and what the model was fed, call by call.
+struct Run {
+    events: Vec<Event>,
+    fed: Vec<Vec<TokenId>>,
+}
+
+impl Run {
+    fn text(&self) -> String {
+        let texts = self.events.iter().filter_map(|event| match event {
+            Event::Text(text) => Some(text.as_str()),
+            Event::Finish { .. } => None,
+        });
+        texts.collect()
+    }
+
+    fn finish(&self) -> Option<(FinishReason, TokenCount, TokenCount)> {
+        match self.events.last()? {
+            Event::Finish {
+                reason,
+                prompt,
+                completion,
+            } => Some((*reason, *prompt, *completion)),
+            Event::Text(_) => None,
+        }
+    }
+}
+
+/// Answers `request`, a user's `Hi` with `extra` fields, by a model that reads `context` tokens
+/// and greedily answers `script`, then the end of sentence; `listening` says whether the client
+/// waits for the answer.
+fn run(extra: &Value, script: &[u32], context: u32, listening: bool) -> Run {
+    let template = ChatTemplate::new(TEMPLATE.into(), "<｜begin▁of▁sentence｜>", "").unwrap();
+    let prompter = Prompter::new(template, Arc::clone(&SHARED), TokenCount(context));
+    let (engine, jobs) = Engine::new(ModelId("test".into()), prompter, QueueDepth(1));
+    let mut request = json!({"messages": [{"role": "user", "content": "Hi"}], "temperature": 0});
+    request
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    let request: ChatCompletionRequest = serde_json::from_value(request).unwrap();
+    let mut events = engine.submit(request).unwrap();
+    if !listening {
+        events.close();
+    }
+    let mut fed = Vec::new();
+    // One logit beyond the vocabulary, so the model can give a token the tokenizer does not know.
+    let vocab = VOCABULARY.tokens.len() + 1;
+    let model = |tokens: &[TokenId]| {
+        let mut logits = vec![0.0; vocab];
+        logits[script.get(fed.len()).map_or(EOS, |&t| t) as usize] = 1.0;
+        fed.push(tokens.to_vec());
+        logits
+    };
+    answer(
+        jobs.try_recv().unwrap(),
+        &TOKENIZER,
+        TokenCount(context),
+        model,
+    );
+    let mut sent = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        sent.push(event);
+    }
+    Run { events: sent, fed }
+}
+
+/// The fixture's tokens for `text`.
+fn ids(text: &str) -> Vec<u32> {
+    TOKENIZER
+        .encode(text)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.0)
+        .collect()
+}
+
+fn prompt() -> Vec<TokenId> {
+    TOKENIZER.encode("<｜begin▁of▁sentence｜>Hi").unwrap()
+}
+
+fn count(n: usize) -> TokenCount {
+    TokenCount(u32::try_from(n).unwrap())
+}
+
+#[test]
+fn the_prompt_is_read_once_then_each_answered_token() {
+    let script = ids("Hello world");
+    let run = run(&json!({"max_tokens": script.len()}), &script, 100, true);
+    assert_eq!(run.text(), "Hello world");
+    let mut expected = vec![prompt()];
+    let answered = script.iter().map(|&t| vec![TokenId(t)]);
+    expected.extend(answered.take(script.len() - 1));
+    assert_eq!(run.fed, expected);
+    let finish = (
+        FinishReason::Length,
+        count(prompt().len()),
+        count(script.len()),
+    );
+    assert_eq!(run.finish(), Some(finish));
+}
+
+#[test]
+fn the_end_of_sentence_ends_the_answer() {
+    let mut script = ids("Hello");
+    script.extend([EOS, 5, 6]);
+    let run = run(&json!({}), &script, 100, true);
+    assert_eq!(run.text(), "Hello");
+    assert_eq!(run.fed.len(), script.len() - 2);
+    let finish = (
+        FinishReason::Stop,
+        count(prompt().len()),
+        count(script.len() - 2),
+    );
+    assert_eq!(run.finish(), Some(finish));
+}
+
+#[test]
+fn a_stop_sequence_ends_the_answer_before_it() {
+    let script = ids("Hello world, and more");
+    for stop in [json!("o w"), json!(["zz", "o w"])] {
+        let run = run(&json!({ "stop": stop }), &script, 100, true);
+        assert_eq!(run.text(), "Hell", "{stop}");
+        let (reason, _, completion) = run.finish().unwrap();
+        assert_eq!(reason, FinishReason::Stop);
+        assert_eq!(run.fed.len(), completion.0 as usize);
+        assert!(completion.0 < u32::try_from(script.len()).unwrap());
+    }
+}
+
+#[test]
+fn without_settings_tokens_are_drawn_from_the_whole_distribution() {
+    // At temperature 1 and top-p 1 the scripted token weighs e against the others' one each.
+    let text = "Hello world, and so on";
+    let script = ids(text);
+    let settings = json!({"temperature": null, "seed": 7, "max_tokens": script.len()});
+    assert_ne!(run(&settings, &script, 100, true).text(), text);
+}
+
+#[test]
+fn the_answer_ends_where_the_context_does() {
+    let script = ids("Hello world, and so on and on and on");
+    let context = prompt().len() + 4;
+    let run = run(&json!({"max_tokens": 50}), &script, count(context).0, true);
+    let finish = (FinishReason::Length, count(prompt().len()), TokenCount(4));
+    assert_eq!(run.finish(), Some(finish));
+}
+
+#[test]
+fn text_held_back_at_the_end_is_let_through() {
+    // `lo!` may begin where the answer ends, and `龦` is cut short of its last token.
+    let mut script = ids("Hello");
+    let character = ids("龦");
+    script.extend(&character[..character.len() - 1]);
+    let limited = run(
+        &json!({"stop": "lo!", "max_tokens": script.len()}),
+        &script,
+        100,
+        true,
+    );
+    assert_eq!(limited.text(), "Hello\u{FFFD}");
+    let ended = run(
+        &json!({"stop": "lo!"}),
+        &[ids("Hello"), vec![EOS]].concat(),
+        100,
+        true,
+    );
+    assert_eq!(ended.text(), "Hello");
+}
+
+#[test]
+fn a_client_that_has_gone_gets_no_more_tokens() {
+    let script = ids("Hello world");
+    let run = run(&json!({}), &script, 100, false);
+    assert_eq!(run.fed, [prompt()]);
+}
+
+#[test]
+fn a_token_the_tokenizer_does_not_know_ends_the_job_unfinished() {
+    let outside = u32::try_from(VOCABULARY.tokens.len()).unwrap();
+    let run = run(&json!({}), &[ids("He"), vec![outside]].concat(), 100, true);
+    assert_eq!(run.text(), "He");
+    assert_eq!(run.finish(), None);
+}
+
+proptest! {
+    /// Without stop sequences the answer is the text of every token before the end of sentence,
+    /// cut at the token limit; each sampled token is counted and took one call of the model.
+    #[test]
+    fn the_answer_is_the_text_of_its_tokens(
+        script in vec(prop_oneof![9 => 2..738_u32, 1 => Just(EOS)], 1..24),
+        limit in 0..30_usize,
+    ) {
+        let run = run(&json!({"max_tokens": limit}), &script, 1000, true);
+        let eos = script.iter().position(|&t| t == EOS).unwrap_or(script.len());
+        let sampled = (eos + 1).min(limit);
+        let ended = sampled == eos + 1;
+        let words: Vec<TokenId> = script[..sampled.min(eos)].iter().copied().map(TokenId).collect();
+        let mut decoder = TOKENIZER.decoder();
+        let mut text: String = words.iter().map(|&t| decoder.push(t).unwrap()).collect();
+        text.push_str(&decoder.finish());
+        prop_assert_eq!(run.text(), text);
+        let reason = if ended { FinishReason::Stop } else { FinishReason::Length };
+        prop_assert_eq!(run.finish(), Some((reason, count(prompt().len()), count(sampled))));
+        prop_assert_eq!(run.fed.len(), sampled);
+    }
+}

@@ -6,6 +6,7 @@ pub mod chat;
 pub mod cli;
 pub mod deepseek41;
 pub mod engine;
+pub mod generate;
 pub mod gguf;
 pub mod matrix;
 pub mod openai;

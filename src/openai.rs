@@ -70,6 +70,13 @@ impl TryFrom<f32> for Temperature {
     }
 }
 
+/// OpenAI's default: the model's own distribution.
+impl Default for Temperature {
+    fn default() -> Self {
+        Self(1.0)
+    }
+}
+
 impl Temperature {
     /// The temperature as a number.
     #[must_use]
@@ -83,6 +90,13 @@ impl TryFrom<f32> for TopP {
 
     fn try_from(value: f32) -> Result<Self, Self::Error> {
         in_range("top_p", value, 0.0, 1.0).map(Self)
+    }
+}
+
+/// OpenAI's default: the whole distribution.
+impl Default for TopP {
+    fn default() -> Self {
+        Self(1.0)
     }
 }
 
