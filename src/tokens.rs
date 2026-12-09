@@ -18,3 +18,7 @@ impl Add for TokenCount {
         Self(self.0 + rhs.0)
     }
 }
+
+/// A token's index in the vocabulary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TokenId(pub u32);

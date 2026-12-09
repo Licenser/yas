@@ -8,4 +8,5 @@ pub mod gguf;
 pub mod openai;
 pub mod quant;
 pub mod server;
+pub mod tokenizer;
 pub mod tokens;

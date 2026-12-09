@@ -1,0 +1,302 @@
+//! Text to tokens and back, for the byte-level BPE vocabulary a GGUF file carries.
+
+use crate::gguf::{Metadata, MetadataError, Value};
+use crate::tokens::TokenId;
+use tokenizers::AddedToken;
+use tokenizers::SplitDelimiterBehavior;
+use tokenizers::decoders::byte_level::ByteLevel;
+use tokenizers::models::bpe::{BPE, Vocab};
+use tokenizers::pre_tokenizers::PreTokenizerWrapper;
+use tokenizers::pre_tokenizers::sequence::Sequence;
+use tokenizers::pre_tokenizers::split::{Split, SplitPattern};
+
+/// The splits DeepSeek-V4.1's `tokenizer.json` makes before BPE, which GGUF names `joyai-llm`.
+const JOYAI_LLM: [&str; 3] = [
+    r"\p{N}{1,3}",
+    "[一-龥぀-ゟ゠-ヿ]+",
+    r##"[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"##,
+];
+
+/// GGUF's `tokenizer.ggml.token_type` for tokens that steer the model and are never text.
+const CONTROL: i32 = 3;
+/// GGUF's `tokenizer.ggml.token_type` for tokens matched whole in text.
+const USER_DEFINED: i32 = 4;
+
+/// Why a tokenizer could not be built or used.
+#[derive(Debug, thiserror::Error)]
+pub enum TokenizerError {
+    #[error(transparent)]
+    Metadata(#[from] MetadataError),
+    #[error("tokenizer model `{0}` is unsupported")]
+    Model(String),
+    #[error("pre-tokenizer `{0}` is unsupported")]
+    PreTokenizer(String),
+    #[error("{types} token types for {tokens} tokens")]
+    Types { tokens: usize, types: usize },
+    #[error("token {0:?} is listed twice")]
+    Duplicate(String),
+    #[error("merge {0:?} is not two tokens")]
+    Merge(String),
+    #[error("token id {} is outside the vocabulary", .0.0)]
+    Unknown(TokenId),
+    #[error("the tokenizer failed")]
+    Library(#[source] tokenizers::Error),
+}
+
+/// Encodes text to tokens and decodes tokens to the bytes of their text.
+pub struct Tokenizer {
+    encoder: tokenizers::Tokenizer,
+    /// Every token's text, token `i` at `text[offsets[i]..offsets[i + 1]]`.
+    text: Vec<u8>,
+    offsets: Vec<usize>,
+    bos: TokenId,
+    eos: TokenId,
+}
+
+impl Tokenizer {
+    /// Builds the tokenizer a model's `tokenizer.ggml.*` metadata describes.
+    ///
+    /// # Errors
+    ///
+    /// [`TokenizerError`] when the metadata is missing, malformed, or names an unsupported
+    /// model or pre-tokenizer.
+    pub fn from_metadata(metadata: &Metadata) -> Result<Self, TokenizerError> {
+        let model = metadata.str("tokenizer.ggml.model")?;
+        if model != "gpt2" {
+            return Err(TokenizerError::Model(model.to_owned()));
+        }
+        let splits = match metadata.str("tokenizer.ggml.pre")? {
+            "joyai-llm" => JOYAI_LLM,
+            other => return Err(TokenizerError::PreTokenizer(other.to_owned())),
+        };
+        let tokens = strings(metadata, "tokenizer.ggml.tokens")?;
+        let types = ints(metadata, "tokenizer.ggml.token_type")?;
+        if types.len() != tokens.len() {
+            return Err(TokenizerError::Types {
+                tokens: tokens.len(),
+                types: types.len(),
+            });
+        }
+        let merges = strings(metadata, "tokenizer.ggml.merges")?
+            .into_iter()
+            .map(|merge| match merge.split_once(' ') {
+                Some((a, b)) => Ok((a.to_owned(), b.to_owned())),
+                None => Err(TokenizerError::Merge(merge.to_owned())),
+            })
+            .collect::<Result<_, _>>()?;
+
+        let mut vocab = Vocab::with_capacity(tokens.len());
+        for (id, &token) in (0..).zip(&tokens) {
+            if vocab.insert(token.to_owned(), id).is_some() {
+                return Err(TokenizerError::Duplicate(token.to_owned()));
+            }
+        }
+        let bpe = BPE::builder()
+            .vocab_and_merges(vocab, merges)
+            .build()
+            .map_err(TokenizerError::Library)?;
+        let mut pre_tokenizers = splits
+            .iter()
+            .map(|&regex| {
+                Split::new(
+                    SplitPattern::Regex(regex.to_owned()),
+                    SplitDelimiterBehavior::Isolated,
+                    false,
+                )
+                .map(PreTokenizerWrapper::Split)
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(TokenizerError::Library)?;
+        pre_tokenizers.push(PreTokenizerWrapper::ByteLevel(ByteLevel::new(
+            false, true, false,
+        )));
+
+        let mut encoder = tokenizers::Tokenizer::new(bpe);
+        encoder
+            .with_pre_tokenizer(Some(Sequence::new(pre_tokenizers)))
+            .with_decoder(Some(ByteLevel::default()));
+        let whole = |kind| {
+            tokens
+                .iter()
+                .zip(&types)
+                .filter(move |&(_, &t)| t == kind)
+                .map(move |(&token, _)| AddedToken::from(token, kind == CONTROL))
+        };
+        encoder
+            .add_special_tokens(whole(CONTROL))
+            .and_then(|_| encoder.add_tokens(whole(USER_DEFINED)))
+            .map_err(TokenizerError::Library)?;
+
+        let alphabet = byte_alphabet();
+        let mut text = Vec::new();
+        let mut offsets = Vec::with_capacity(tokens.len() + 1);
+        offsets.push(0);
+        for (&token, &kind) in tokens.iter().zip(&types) {
+            if kind != CONTROL {
+                push_bytes(&mut text, token, &alphabet);
+            }
+            offsets.push(text.len());
+        }
+
+        let id = |key| -> Result<TokenId, TokenizerError> {
+            let id = TokenId(u32::try_from(metadata.u64(key)?).unwrap_or(u32::MAX));
+            if (id.0 as usize) < tokens.len() {
+                Ok(id)
+            } else {
+                Err(TokenizerError::Unknown(id))
+            }
+        };
+        Ok(Self {
+            bos: id("tokenizer.ggml.bos_token_id")?,
+            eos: id("tokenizer.ggml.eos_token_id")?,
+            encoder,
+            text,
+            offsets,
+        })
+    }
+
+    /// The tokens of `text`, with control tokens written in it read as those tokens.
+    ///
+    /// # Errors
+    ///
+    /// [`TokenizerError::Library`] if the BPE model cannot encode the text.
+    pub fn encode(&self, text: &str) -> Result<Vec<TokenId>, TokenizerError> {
+        let encoding = self
+            .encoder
+            .encode_fast(text, false)
+            .map_err(TokenizerError::Library)?;
+        Ok(encoding.get_ids().iter().copied().map(TokenId).collect())
+    }
+
+    /// A decoder for one stream of generated tokens.
+    #[must_use]
+    pub fn decoder(&self) -> Decoder<'_> {
+        Decoder {
+            tokenizer: self,
+            pending: Vec::new(),
+        }
+    }
+
+    /// The token that begins a sequence.
+    #[must_use]
+    pub fn bos(&self) -> TokenId {
+        self.bos
+    }
+
+    /// The token that ends a sequence.
+    #[must_use]
+    pub fn eos(&self) -> TokenId {
+        self.eos
+    }
+
+    fn bytes(&self, token: TokenId) -> Result<&[u8], TokenizerError> {
+        let i = token.0 as usize;
+        match self.offsets.get(i..=i + 1) {
+            Some(&[start, end]) => Ok(&self.text[start..end]),
+            _ => Err(TokenizerError::Unknown(token)),
+        }
+    }
+}
+
+/// Turns a stream of tokens into text, holding back bytes until they finish a character.
+pub struct Decoder<'a> {
+    tokenizer: &'a Tokenizer,
+    pending: Vec<u8>,
+}
+
+impl Decoder<'_> {
+    /// The text `token` completes; control tokens add none.
+    ///
+    /// # Errors
+    ///
+    /// [`TokenizerError::Unknown`] for an id outside the vocabulary.
+    pub fn push(&mut self, token: TokenId) -> Result<String, TokenizerError> {
+        self.pending.extend_from_slice(self.tokenizer.bytes(token)?);
+        let mut text = String::new();
+        let mut kept = 0;
+        let mut chunks = self.pending.utf8_chunks().peekable();
+        while let Some(chunk) = chunks.next() {
+            text.push_str(chunk.valid());
+            let invalid = chunk.invalid();
+            if chunks.peek().is_none() && unfinished(invalid) {
+                kept = invalid.len();
+            } else if !invalid.is_empty() {
+                text.push(char::REPLACEMENT_CHARACTER);
+            }
+        }
+        self.pending.drain(..self.pending.len() - kept);
+        Ok(text)
+    }
+
+    /// The text left at the end of the stream, an unfinished character as U+FFFD.
+    #[must_use]
+    pub fn finish(self) -> String {
+        String::from_utf8_lossy(&self.pending).into_owned()
+    }
+}
+
+/// Whether `bytes` begin a character that more bytes could finish.
+fn unfinished(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).is_err_and(|e| e.error_len().is_none())
+}
+
+/// For each char up to U+0143, the byte GPT-2's byte-level alphabet writes as that char:
+/// printable bytes as themselves, the others in order from U+0100.
+fn byte_alphabet() -> [Option<u8>; 324] {
+    let mut alphabet = [None; 324];
+    let mut next = 256;
+    for byte in 0..=255 {
+        if matches!(byte, b'!'..=b'~' | 0xA1..=0xAC | 0xAE..=0xFF) {
+            alphabet[usize::from(byte)] = Some(byte);
+        } else {
+            alphabet[next] = Some(byte);
+            next += 1;
+        }
+    }
+    alphabet
+}
+
+/// Appends the bytes `token` stands for: its chars read through the byte-level alphabet when
+/// all of them are in it, as the library's decoder does, else its own UTF-8.
+fn push_bytes(text: &mut Vec<u8>, token: &str, alphabet: &[Option<u8>; 324]) {
+    let start = text.len();
+    for c in token.chars() {
+        let Some(byte) = alphabet.get(c as usize).copied().flatten() else {
+            text.truncate(start);
+            text.extend_from_slice(token.as_bytes());
+            return;
+        };
+        text.push(byte);
+    }
+}
+
+fn strings<'a>(metadata: &'a Metadata, key: &str) -> Result<Vec<&'a str>, MetadataError> {
+    metadata
+        .array(key)?
+        .iter()
+        .map(|value| match value {
+            Value::String(s) => Ok(s.as_str()),
+            _ => Err(MetadataError::Type {
+                key: key.to_owned(),
+                expected: "an array of strings",
+            }),
+        })
+        .collect()
+}
+
+fn ints(metadata: &Metadata, key: &str) -> Result<Vec<i32>, MetadataError> {
+    metadata
+        .array(key)?
+        .iter()
+        .map(|value| match value {
+            Value::I32(n) => Ok(*n),
+            _ => Err(MetadataError::Type {
+                key: key.to_owned(),
+                expected: "an array of i32",
+            }),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests;
