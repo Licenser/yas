@@ -102,13 +102,14 @@ impl<'a> Model<'a> {
         self.head.rows()
     }
 
-    /// Feeds `tokens` to `sequence` and gives each the logits of the token after it, `vocab` per
-    /// token.
+    /// Feeds `tokens` to `sequence` and gives the logits of the token after the last of them.
     ///
     /// # Panics
     ///
-    /// When a token is outside the vocabulary or `sequence` is not of this model.
+    /// When `tokens` is empty, a token is outside the vocabulary, or `sequence` is not of this
+    /// model.
     pub fn forward(&self, tokens: &[TokenId], sequence: &mut Sequence) -> Vec<f32> {
+        let last = tokens.len().checked_sub(1).expect("a chunk holds a token");
         let (dim, copies) = (self.config.dim, self.config.hyper.copies);
         let mut stream = vec![0.0; tokens.len() * copies * dim];
         for (token, copies) in tokens.iter().zip(stream.chunks_exact_mut(copies * dim)) {
@@ -144,8 +145,15 @@ impl<'a> Model<'a> {
                 &self.config,
             );
         }
-        let x = collapsed(&stream, &pre, copies, &self.norm, self.config.norm_eps);
-        let mut logits = vec![0.0; tokens.len() * self.vocab()];
+        let stream = &stream[last * copies * dim..];
+        let x = collapsed(
+            stream,
+            &pre[last * copies..],
+            copies,
+            &self.norm,
+            self.config.norm_eps,
+        );
+        let mut logits = vec![0.0; self.vocab()];
         self.head.apply(&x, &mut logits);
         let fed = u32::try_from(tokens.len()).expect("chunks fit in u32");
         sequence.next = Position(sequence.next.0 + fed);
