@@ -514,6 +514,49 @@ proptest! {
     }
 }
 
+proptest! {
+    /// An array reads element by element as the same values would one at a time.
+    #[test]
+    fn integer_arrays_read_as_u64s(items in vec(integer(), 0..8)) {
+        let (values, expected): (Vec<Value>, Vec<Option<u64>>) = items.into_iter().unzip();
+        let metadata: Metadata = [("k".to_owned(), Value::Array(values))].into_iter().collect();
+        match expected.into_iter().collect::<Option<Vec<u64>>>() {
+            Some(numbers) => prop_assert_eq!(metadata.u64s("k").unwrap(), numbers),
+            None => prop_assert!(metadata.u64s("k").is_err()),
+        }
+    }
+}
+
+#[test]
+fn float_arrays_read_as_f32s() {
+    let metadata: Metadata = [
+        (
+            "floats".to_owned(),
+            Value::Array(vec![Value::F32(1.5), Value::F64(-0.25)]),
+        ),
+        (
+            "mixed".to_owned(),
+            Value::Array(vec![Value::F32(1.5), Value::U8(1)]),
+        ),
+        ("scalar".to_owned(), Value::F32(1.0)),
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(metadata.f32s("floats").unwrap(), [1.5, -0.25]);
+    assert!(matches!(
+        metadata.f32s("mixed"),
+        Err(MetadataError::Type { key, .. }) if key == "mixed"
+    ));
+    assert!(matches!(
+        metadata.f32s("scalar"),
+        Err(MetadataError::Type { .. })
+    ));
+    assert!(matches!(
+        metadata.u64s("floats"),
+        Err(MetadataError::Type { .. })
+    ));
+}
+
 #[test]
 fn metadata_errors_name_the_key() {
     let metadata: Metadata = [

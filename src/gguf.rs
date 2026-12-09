@@ -453,12 +453,7 @@ impl Metadata {
     ///
     /// When the key is missing or holds anything else.
     pub fn f32(&self, key: &str) -> Result<f32, MetadataError> {
-        match self.require(key)? {
-            Value::F32(v) => Ok(*v),
-            #[expect(clippy::cast_possible_truncation, reason = "model settings fit f32")]
-            Value::F64(v) => Ok(*v as f32),
-            _ => Err(wrong(key, "a float")),
-        }
+        float(self.require(key)?).ok_or_else(|| wrong(key, "a float"))
     }
 
     /// A boolean.
@@ -497,6 +492,32 @@ impl Metadata {
         }
     }
 
+    /// An array of integers of any width or sign, when none is negative.
+    ///
+    /// # Errors
+    ///
+    /// When the key is missing or holds anything else.
+    pub fn u64s(&self, key: &str) -> Result<Vec<u64>, MetadataError> {
+        self.array(key)?
+            .iter()
+            .map(|value| integer(value).and_then(|n| u64::try_from(n).ok()))
+            .collect::<Option<_>>()
+            .ok_or_else(|| wrong(key, "an array of non-negative integers"))
+    }
+
+    /// An array of floats of either width.
+    ///
+    /// # Errors
+    ///
+    /// When the key is missing or holds anything else.
+    pub fn f32s(&self, key: &str) -> Result<Vec<f32>, MetadataError> {
+        self.array(key)?
+            .iter()
+            .map(float)
+            .collect::<Option<_>>()
+            .ok_or_else(|| wrong(key, "an array of floats"))
+    }
+
     fn require(&self, key: &str) -> Result<&Value, MetadataError> {
         self.0
             .get(key)
@@ -522,6 +543,15 @@ fn integer(value: &Value) -> Option<i128> {
         Value::I32(v) => Some(v.into()),
         Value::U64(v) => Some(v.into()),
         Value::I64(v) => Some(v.into()),
+        _ => None,
+    }
+}
+
+fn float(value: &Value) -> Option<f32> {
+    match *value {
+        Value::F32(v) => Some(v),
+        #[expect(clippy::cast_possible_truncation, reason = "model settings fit f32")]
+        Value::F64(v) => Some(v as f32),
         _ => None,
     }
 }
