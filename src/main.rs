@@ -28,7 +28,7 @@ fn run(cli: &Cli) -> Result<(), ServeError> {
     server::runtime()?.block_on(async {
         let listener = server::bind(cli.addr()).await?;
         tracing::info!("listening on {}", cli.addr());
-        server::serve(listener, ctrl_c()).await
+        server::serve(listener, None, ctrl_c()).await
     })
 }
 

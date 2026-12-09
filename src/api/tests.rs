@@ -1,0 +1,300 @@
+use super::router;
+use crate::engine::{Engine, Event, Job, QueueDepth};
+use crate::openai::{ChatCompletionRequest, Content, FinishReason, Message, ModelId};
+use crate::server::runtime;
+use crate::tokens::TokenCount;
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode};
+use proptest::collection::vec;
+use proptest::prelude::*;
+use serde_json::{Value, json};
+use std::sync::mpsc;
+use std::thread;
+use tower::ServiceExt;
+
+const MODEL: &str = "test-model";
+
+fn finish(reason: FinishReason, prompt: u32, completion: u32) -> Event {
+    Event::Finish {
+        reason,
+        prompt: TokenCount(prompt),
+        completion: TokenCount(completion),
+    }
+}
+
+/// An engine thread that answers every job with `events`, and hands each request on to the test.
+fn engine(events: Vec<Event>) -> (Engine, mpsc::Receiver<ChatCompletionRequest>) {
+    let (engine, jobs) = Engine::new(ModelId(MODEL.into()), QueueDepth(8));
+    let (seen, requests) = mpsc::channel();
+    thread::spawn(move || {
+        for Job { request, reply } in jobs {
+            seen.send(request).unwrap();
+            for event in &events {
+                if !reply.send(event.clone()) {
+                    break;
+                }
+            }
+        }
+    });
+    (engine, requests)
+}
+
+fn chat(extra: &Value) -> Request<Body> {
+    let mut body = json!({"model": "any", "messages": [{"role": "user", "content": "Hi"}]});
+    body.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    post(&body.to_string())
+}
+
+fn post(body: &str) -> Request<Body> {
+    Request::post("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_owned()))
+        .unwrap()
+}
+
+async fn call(app: Router, request: Request<Body>) -> (StatusCode, String) {
+    let response = app.oneshot(request).await.unwrap();
+    let status = response.status();
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (status, String::from_utf8(body.to_vec()).unwrap())
+}
+
+/// The `data` of each server-sent event, in order.
+fn sse_data(body: &str) -> Vec<&str> {
+    body.split("\n\n")
+        .filter(|event| !event.is_empty())
+        .map(|event| event.strip_prefix("data: ").unwrap())
+        .collect()
+}
+
+fn json_of(text: &str) -> Value {
+    serde_json::from_str(text).unwrap()
+}
+
+#[tokio::test]
+async fn models_lists_the_loaded_model() {
+    let (engine, _jobs) = Engine::new(ModelId(MODEL.into()), QueueDepth(1));
+    let models = Request::get("/v1/models").body(Body::empty()).unwrap();
+    let (status, body) = call(router(Some(engine)), models).await;
+    assert_eq!(status, StatusCode::OK);
+    let list = json_of(&body);
+    assert_eq!(list["data"].as_array().unwrap().len(), 1);
+    assert_eq!(list["data"][0]["id"], MODEL);
+    assert_eq!(list["data"][0]["owned_by"], "yas");
+}
+
+#[tokio::test]
+async fn models_is_empty_without_a_model() {
+    let models = Request::get("/v1/models").body(Body::empty()).unwrap();
+    let (status, body) = call(router(None), models).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_of(&body)["data"], json!([]));
+}
+
+#[tokio::test]
+async fn completion_joins_the_engines_text() {
+    let (engine, requests) = engine(vec![
+        Event::Text("Hel".into()),
+        Event::Text("lo".into()),
+        finish(FinishReason::Length, 3, 2),
+    ]);
+    let (status, body) = call(router(Some(engine)), chat(&json!({"max_tokens": 2}))).await;
+    assert_eq!(status, StatusCode::OK);
+    let completion = json_of(&body);
+    assert_eq!(completion["model"], MODEL);
+    assert_eq!(
+        completion["choices"],
+        json!([{"index": 0, "message": {"role": "assistant", "content": "Hello"}, "finish_reason": "length"}])
+    );
+    assert_eq!(
+        completion["usage"],
+        json!({"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5})
+    );
+
+    let request = requests.recv().unwrap();
+    assert_eq!(
+        request.messages,
+        [Message::User {
+            content: Content::Text("Hi".into())
+        }]
+    );
+    assert_eq!(request.max_completion_tokens, Some(TokenCount(2)));
+}
+
+#[tokio::test]
+async fn completions_get_distinct_ids() {
+    let (engine, _requests) = engine(vec![finish(FinishReason::Stop, 1, 0)]);
+    let app = router(Some(engine));
+    let (_, first) = call(app.clone(), chat(&json!({}))).await;
+    let (_, second) = call(app, chat(&json!({}))).await;
+    let (first, second) = (json_of(&first), json_of(&second));
+    assert!(first["id"].as_str().unwrap().starts_with("chatcmpl-"));
+    assert_ne!(first["id"], second["id"]);
+}
+
+#[tokio::test]
+async fn stream_sends_role_text_finish_and_usage_then_done() {
+    let (engine, _requests) = engine(vec![
+        Event::Text("Hel".into()),
+        Event::Text("lo".into()),
+        finish(FinishReason::Stop, 3, 2),
+    ]);
+    let request = chat(&json!({"stream": true, "stream_options": {"include_usage": true}}));
+    let (status, body) = call(router(Some(engine)), request).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let data = sse_data(&body);
+    assert_eq!(data.last(), Some(&"[DONE]"));
+    let chunks: Vec<Value> = data[..data.len() - 1].iter().map(|d| json_of(d)).collect();
+    let choices: Vec<&Value> = chunks.iter().map(|chunk| &chunk["choices"]).collect();
+    assert_eq!(
+        choices,
+        [
+            &json!([{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null}]),
+            &json!([{"index": 0, "delta": {"content": "Hel"}, "finish_reason": null}]),
+            &json!([{"index": 0, "delta": {"content": "lo"}, "finish_reason": null}]),
+            &json!([{"index": 0, "delta": {}, "finish_reason": "stop"}]),
+            &json!([]),
+        ]
+    );
+    assert_eq!(
+        chunks[4]["usage"],
+        json!({"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5})
+    );
+    assert!(
+        chunks
+            .iter()
+            .all(|chunk| chunk["id"] == chunks[0]["id"] && chunk["model"] == MODEL)
+    );
+}
+
+#[tokio::test]
+async fn bad_requests_are_refused_with_the_reason() {
+    for (body, reason) in [
+        ("{", "EOF"),
+        (r#"{"model": "any"}"#, "messages"),
+        (r#"{"messages": []}"#, "messages"),
+        (
+            r#"{"messages": [{"role": "user", "content": "Hi"}], "temperature": 2.5}"#,
+            "temperature",
+        ),
+    ] {
+        let (status, error) = call(router(None), post(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let error = json_of(&error);
+        assert_eq!(error["error"]["type"], "invalid_request_error", "{body}");
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(message.contains(reason), "{body}: {message}");
+    }
+}
+
+#[tokio::test]
+async fn completion_without_a_model_is_unavailable() {
+    let (status, error) = call(router(None), chat(&json!({}))).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(json_of(&error)["error"]["type"], "server_error");
+}
+
+#[tokio::test]
+async fn completion_with_a_full_queue_is_unavailable() {
+    let (engine, _jobs) = Engine::new(ModelId(MODEL.into()), QueueDepth(0));
+    let (status, error) = call(router(Some(engine)), chat(&json!({}))).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(json_of(&error)["error"]["type"], "server_error");
+}
+
+#[tokio::test]
+async fn completion_from_a_stopped_engine_is_a_server_error() {
+    let (engine, jobs) = Engine::new(ModelId(MODEL.into()), QueueDepth(1));
+    drop(jobs);
+    let (status, error) = call(router(Some(engine)), chat(&json!({}))).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(json_of(&error)["error"]["type"], "server_error");
+}
+
+#[tokio::test]
+async fn engine_stopping_mid_answer_is_a_server_error() {
+    let (engine, _requests) = engine(vec![Event::Text("Hel".into())]);
+    let app = router(Some(engine));
+
+    let (status, error) = call(app.clone(), chat(&json!({}))).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(json_of(&error)["error"]["type"], "server_error");
+
+    let (status, body) = call(app, chat(&json!({"stream": true}))).await;
+    assert_eq!(status, StatusCode::OK);
+    let data = sse_data(&body);
+    let last = json_of(data.last().unwrap());
+    assert_eq!(last["error"]["type"], "server_error");
+}
+
+#[tokio::test]
+async fn engine_learns_when_a_streaming_client_goes() {
+    let (engine, jobs) = Engine::new(ModelId(MODEL.into()), QueueDepth(1));
+    let response = router(Some(engine))
+        .oneshot(chat(&json!({"stream": true})))
+        .await
+        .unwrap();
+    let job = jobs.try_recv().unwrap();
+    assert!(job.reply.send(Event::Text("Hel".into())));
+    drop(response);
+    assert!(!job.reply.send(Event::Text("lo".into())));
+}
+
+fn finish_reason() -> impl Strategy<Value = FinishReason> {
+    prop_oneof![Just(FinishReason::Stop), Just(FinishReason::Length)]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// A client gets the same answer whether it streams or not.
+    #[test]
+    fn streamed_and_plain_answers_agree(
+        texts in vec(any::<String>(), 0..8),
+        reason in finish_reason(),
+        prompt in 0..100_000_u32,
+        completion in 0..100_000_u32,
+        include_usage in any::<bool>(),
+    ) {
+        let mut events: Vec<Event> = texts.iter().cloned().map(Event::Text).collect();
+        events.push(finish(reason, prompt, completion));
+        let (plain, streamed) = runtime().unwrap().block_on(async {
+            let (engine, _requests) = engine(events);
+            let app = router(Some(engine));
+            let (_, plain) = call(app.clone(), chat(&json!({}))).await;
+            let stream = json!({"stream": true, "stream_options": {"include_usage": include_usage}});
+            let (_, streamed) = call(app, chat(&stream)).await;
+            (plain, streamed)
+        });
+        let plain = json_of(&plain);
+        let data = sse_data(&streamed);
+        prop_assert_eq!(data.last(), Some(&"[DONE]"));
+        let chunks: Vec<Value> = data[..data.len() - 1].iter().map(|d| json_of(d)).collect();
+
+        let streamed_text: String = chunks
+            .iter()
+            .filter_map(|chunk| chunk["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        prop_assert_eq!(&streamed_text, &texts.concat());
+        prop_assert_eq!(&plain["choices"][0]["message"]["content"], &json!(texts.concat()));
+
+        let finish_reasons: Vec<&Value> = chunks
+            .iter()
+            .filter_map(|chunk| chunk["choices"].get(0))
+            .map(|choice| &choice["finish_reason"])
+            .filter(|reason| !reason.is_null())
+            .collect();
+        prop_assert_eq!(finish_reasons, [&plain["choices"][0]["finish_reason"]]);
+
+        let usages: Vec<&Value> = chunks.iter().filter_map(|chunk| chunk.get("usage")).collect();
+        if include_usage {
+            prop_assert_eq!(usages, [&plain["usage"]]);
+        } else {
+            prop_assert!(usages.is_empty());
+        }
+    }
+}

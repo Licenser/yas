@@ -1,6 +1,7 @@
 //! The HTTP layer: the API, served from one async thread.
 
-use axum::Router;
+use crate::api;
+use crate::engine::Engine;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -41,16 +42,18 @@ pub async fn bind(addr: SocketAddr) -> Result<TcpListener, ServeError> {
         .map_err(|source| ServeError::Bind { addr, source })
 }
 
-/// Serves the API on `listener` until `shutdown` completes, then lets open requests finish.
+/// Serves the API on `listener`, answered by `engine`, until `shutdown` completes, then lets open
+/// requests finish.
 ///
 /// # Errors
 ///
 /// [`ServeError::Serve`] when the server fails while running.
 pub async fn serve(
     listener: TcpListener,
+    engine: Option<Engine>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), ServeError> {
-    axum::serve(listener, Router::new())
+    axum::serve(listener, api::router(engine))
         .with_graceful_shutdown(shutdown)
         .await
         .map_err(ServeError::Serve)
