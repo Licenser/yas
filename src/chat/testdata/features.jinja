@@ -1,0 +1,37 @@
+{#- Uses what chat templates rely on: Python methods, namespaces, loop controls, macros, tojson and raise_exception. -#}
+{%- macro show(value) -%}
+{{ value | tojson }}
+{%- endmacro -%}
+{% set ns = namespace(seen=0, roles=[]) %}
+{{ bos_token }}
+{% for message in messages %}
+    {% if message.content == 'skip' %}
+        {% continue %}
+    {% endif %}
+    {% set ns.seen = ns.seen + 1 %}
+    {% set ns.roles = ns.roles + [message['role']] %}
+[{{ loop.index0 }} {{ message['role'].upper() }}{% if loop.last %} last{% endif %}]
+    {% if message.content is string %}
+{{ message.content.strip() }} ({{ message.content.split() | length }} words{% if message.content.startswith('Hello') %}, a greeting{% endif %})
+    {% elif message.content is none %}
+(no content)
+    {% else %}
+        {% for part in message.content %}
+{{ part.get('type') }}: {{ show(part) }} keys {{ part.keys() | list | join(',') }}
+        {% endfor %}
+    {% endif %}
+    {% if message.content == 'stop' %}
+        {% break %}
+    {% endif %}
+{% endfor %}
+seen {{ ns.seen }}: {{ ns.roles | join(' ') }}
+{{ show({"ünïcode": "<b>&'\"\n\t", "nested": {"z": [1, 2.5, none, true, false], "a": {}}, "empty": []}) }}
+{{ {"z": 1, "a": [{"k": "v"}], "e": []} | tojson(indent=2) }}
+{% if messages | length > 4 %}
+{{ raise_exception('too many messages: ' ~ (messages | length)) }}
+{% endif %}
+tools {{ 'none' if tools is none else 'given' }}, documents {{ 'none' if documents is none else 'given' }}
+{% if add_generation_prompt %}
+<reply>
+{% endif %}
+{{ eos_token }}
