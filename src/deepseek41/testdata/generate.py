@@ -28,6 +28,41 @@ FP4_MAX = 6.0
 FP4_GRID = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
 
 
+# How near the recorded run may come to a rounding or top-k boundary, where float noise decides.
+MARGIN = 1e-5
+closest = {}
+
+
+def near(kind, distance):
+    """Notes the recorded run's smallest `distance` to a `kind` of boundary."""
+    if running["position"] is not None and distance.numel():
+        closest[kind] = min(closest.get(kind, 1.0), float(distance.min()))
+
+
+def midpoint_distance(x, quantum):
+    """How far `x` is from the nearest midpoint between two codes, in quanta."""
+    steps = x / quantum
+    return (steps - steps.floor() - 0.5).abs()
+
+
+def e4m3_quantum(x):
+    """The spacing of e4m3 codes around magnitudes `x`."""
+    exponent = torch.frexp(x)[1]
+    normal = torch.ldexp(torch.ones_like(x), exponent - 4)
+    return torch.where(x >= 2**-6, normal, torch.full_like(x, 2**-9))
+
+
+def e2m1_quantum(x):
+    """The spacing of e2m1 codes around magnitudes `x`."""
+    return torch.where(x < 2, 0.5, torch.where(x < 4, 1.0, 2.0))
+
+
+def power_distance(x):
+    """How far positive `x` is from a power of two, relative to it."""
+    mantissa = torch.frexp(x)[0]
+    return torch.minimum(2 * mantissa - 1, 1 - mantissa)
+
+
 def pow2_ceil(x):
     """2 ** ceil(log2(x)) for positive normal f32 values, as fast_round_scale computes it."""
     mantissa, exponent = torch.frexp(x)
@@ -49,7 +84,10 @@ def act_quant(x, block_size=128, scale_fmt=None, scale_dtype=torch.float32, inpl
     amax = blocks.abs().amax(-1, keepdim=True).clamp_min(1e-4)
     scale = amax * torch.tensor(1 / FP8_MAX, dtype=torch.float32)
     if scale_fmt is not None:
+        near("fp8 scale", power_distance(scale[amax > 1e-4]))
         scale = pow2_ceil(scale)
+    scaled = (blocks / scale).clamp(-FP8_MAX, FP8_MAX).abs()
+    near("fp8 value", midpoint_distance(scaled, e4m3_quantum(scaled))[scaled < FP8_MAX])
     rounded = (blocks / scale).clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn).float() * scale
     x.copy_(rounded.flatten(-2))
     return x
@@ -60,9 +98,15 @@ def fp4_act_quant(x, block_size=32, inplace=False, scale_dtype=torch.float8_e8m0
     blocks = x.float().unflatten(-1, (-1, block_size))
     amax = blocks.abs().amax(-1, keepdim=True)
     if scale_dtype == torch.float8_e4m3fn:
-        scale = (amax.clamp_min(6 * 2**-9) / FP4_MAX).to(torch.float8_e4m3fn).float()
+        raw = amax.clamp_min(6 * 2**-9) / FP4_MAX
+        near("fp4 scale", midpoint_distance(raw, e4m3_quantum(raw)))
+        scale = raw.to(torch.float8_e4m3fn).float()
     else:
-        scale = pow2_ceil(amax.clamp_min(6 * 2**-126) * torch.tensor(1 / FP4_MAX, dtype=torch.float32))
+        raw = amax.clamp_min(6 * 2**-126) * torch.tensor(1 / FP4_MAX, dtype=torch.float32)
+        near("fp4 scale", power_distance(raw))
+        scale = pow2_ceil(raw)
+    scaled = (blocks / scale).clamp(-FP4_MAX, FP4_MAX).abs()
+    near("fp4 value", midpoint_distance(scaled, e2m1_quantum(scaled))[scaled < FP4_MAX])
     rounded = to_fp4((blocks / scale).clamp(-FP4_MAX, FP4_MAX)) * scale
     x.copy_(rounded.flatten(-2))
     return x
@@ -120,13 +164,15 @@ import model  # noqa: E402
 
 
 def tie_free(original):
-    """`topk` that refuses a tie at the boundary of the selection, where the choice is arbitrary."""
+    """`topk` that refuses a tie at the selection boundary and notes the closest call."""
 
     def topk(input, k, dim=-1, largest=True, sorted=True):
         ranked = input.sort(dim, descending=largest).values
         if k < ranked.size(dim):
             last, after = ranked.narrow(dim, k - 1, 1), ranked.narrow(dim, k, 1)
             assert not ((last == after) & last.isfinite()).any(), "a tie at the top-k boundary"
+            finite = last.isfinite() & after.isfinite()
+            near("top-k", ((last - after).abs() / last.abs())[finite])
         return original(input, k, dim, largest, sorted)
 
     return topk
@@ -505,7 +551,7 @@ def stacked(prefixes):
 
 
 def run_tiny():
-    g = torch.Generator().manual_seed(41)
+    g = torch.Generator().manual_seed(43)
     m, token_map = build(g)
     write_tiny(m, token_map)
     tokens = torch.randint(0, VOCAB, (1, TOKENS), generator=g)
@@ -516,6 +562,7 @@ def run_tiny():
         running["position"] = position
         m(tokens[:, position : position + 1], position)
     running["position"] = None
+    assert min(closest.values()) >= MARGIN, closest
     write("hyper.gguf", stacked(("blk.", "collapse.", "expand.")))
     assert len(clamped) == 3 and all(clamped.values()), clamped
     write("moe.gguf", stacked(("moe.",)))
