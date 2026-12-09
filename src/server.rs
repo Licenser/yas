@@ -9,7 +9,7 @@ use tokio::runtime::{Builder, Runtime};
 
 /// Why the server could not start, or stopped with an error.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum ServeError {
+pub enum ServeError {
     #[error("cannot start the async runtime: {0}")]
     Runtime(#[source] io::Error),
     #[error("cannot listen on {addr}: {source}")]
@@ -19,7 +19,11 @@ pub(crate) enum ServeError {
 }
 
 /// The runtime for the HTTP layer: one thread, so async work stays off the engine's cores.
-pub(crate) fn runtime() -> Result<Runtime, ServeError> {
+///
+/// # Errors
+///
+/// [`ServeError::Runtime`] when the runtime's I/O or timer drivers cannot start.
+pub fn runtime() -> Result<Runtime, ServeError> {
     Builder::new_current_thread()
         .enable_all()
         .build()
@@ -27,14 +31,22 @@ pub(crate) fn runtime() -> Result<Runtime, ServeError> {
 }
 
 /// Opens the listening socket on `addr`.
-pub(crate) async fn bind(addr: SocketAddr) -> Result<TcpListener, ServeError> {
+///
+/// # Errors
+///
+/// [`ServeError::Bind`] when the address is taken or not ours to use.
+pub async fn bind(addr: SocketAddr) -> Result<TcpListener, ServeError> {
     TcpListener::bind(addr)
         .await
         .map_err(|source| ServeError::Bind { addr, source })
 }
 
 /// Serves the API on `listener` until `shutdown` completes, then lets open requests finish.
-pub(crate) async fn serve(
+///
+/// # Errors
+///
+/// [`ServeError::Serve`] when the server fails while running.
+pub async fn serve(
     listener: TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), ServeError> {

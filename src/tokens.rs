@@ -1,0 +1,20 @@
+//! Token-level units shared by the API and the engine.
+
+use serde::{Deserialize, Serialize};
+use std::ops::Add;
+
+/// A number of tokens.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(transparent)]
+#[repr(transparent)]
+pub struct TokenCount(pub u32);
+
+impl Add for TokenCount {
+    type Output = Self;
+
+    fn add(self, rhs: Self) -> Self {
+        Self(self.0 + rhs.0)
+    }
+}

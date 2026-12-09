@@ -1,13 +1,10 @@
 #![deny(clippy::pedantic)]
 
-mod cli;
-mod server;
-
 use clap::Parser;
-use cli::Cli;
-use server::ServeError;
 use std::process::ExitCode;
 use tracing_subscriber::EnvFilter;
+use yas::cli::Cli;
+use yas::server::{self, ServeError};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();

@@ -20,3 +20,6 @@ lto = "fat"
 codegen-units = 1
 # Line tables let perf and nsys resolve hot paths without full debug info.
 debug = "line-tables-only"
+
+[dev-dependencies]
+proptest = "1.12.0"

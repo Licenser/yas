@@ -1,0 +1,301 @@
+//! The OpenAI wire format: chat completion requests and responses, the model list and errors.
+
+use crate::tokens::TokenCount;
+use serde::{Deserialize, Serialize};
+
+/// Names a model.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct ModelId(pub String);
+
+/// Seconds since the Unix epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(transparent)]
+pub struct UnixSeconds(pub u64);
+
+/// Names one completion; every streamed chunk of it carries the same id.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct CompletionId(pub String);
+
+/// Position of a choice in `choices`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct ChoiceIndex(pub u32);
+
+/// Seed for repeatable sampling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(transparent)]
+pub struct Seed(pub i64);
+
+/// Sampling temperature, from 0 to 2.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(try_from = "f32")]
+pub struct Temperature(f32);
+
+/// Nucleus sampling: the probability mass to sample from, from 0 to 1.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(try_from = "f32")]
+pub struct TopP(f32);
+
+/// A sampling value outside its range.
+#[derive(Debug, thiserror::Error)]
+#[error("`{name}` must be between {min} and {max}, got {value}")]
+pub struct OutOfRange {
+    name: &'static str,
+    min: f32,
+    max: f32,
+    value: f32,
+}
+
+/// Accepts `value` when it lies in `min..=max`; NaN lies in no range.
+fn in_range(name: &'static str, value: f32, min: f32, max: f32) -> Result<f32, OutOfRange> {
+    if (min..=max).contains(&value) {
+        Ok(value)
+    } else {
+        Err(OutOfRange {
+            name,
+            min,
+            max,
+            value,
+        })
+    }
+}
+
+impl TryFrom<f32> for Temperature {
+    type Error = OutOfRange;
+
+    fn try_from(value: f32) -> Result<Self, Self::Error> {
+        in_range("temperature", value, 0.0, 2.0).map(Self)
+    }
+}
+
+impl Temperature {
+    /// The temperature as a number.
+    #[must_use]
+    pub fn get(self) -> f32 {
+        self.0
+    }
+}
+
+impl TryFrom<f32> for TopP {
+    type Error = OutOfRange;
+
+    fn try_from(value: f32) -> Result<Self, Self::Error> {
+        in_range("top_p", value, 0.0, 1.0).map(Self)
+    }
+}
+
+impl TopP {
+    /// The probability mass as a number.
+    #[must_use]
+    pub fn get(self) -> f32 {
+        self.0
+    }
+}
+
+/// The body of `POST /v1/chat/completions`. Other fields, `model` among them, are skipped: yas
+/// answers with the model it has loaded.
+#[derive(Debug, Deserialize)]
+pub struct ChatCompletionRequest {
+    pub messages: Vec<Message>,
+    #[serde(default)]
+    pub stream: bool,
+    pub stream_options: Option<StreamOptions>,
+    #[serde(alias = "max_tokens")]
+    pub max_completion_tokens: Option<TokenCount>,
+    pub temperature: Option<Temperature>,
+    pub top_p: Option<TopP>,
+    pub stop: Option<Stop>,
+    pub seed: Option<Seed>,
+}
+
+/// Settings for a streamed answer.
+#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct StreamOptions {
+    /// Send token counts in a last chunk.
+    #[serde(default)]
+    pub include_usage: bool,
+}
+
+/// Text that ends generation: one string or a list.
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum Stop {
+    One(String),
+    Many(Vec<String>),
+}
+
+/// One message of the conversation, told apart by `role`.
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "role", rename_all = "lowercase")]
+pub enum Message {
+    /// Instructions for the model; OpenAI's newer name for the role is `developer`.
+    #[serde(alias = "developer")]
+    System {
+        content: Content,
+    },
+    User {
+        content: Content,
+    },
+    Assistant {
+        #[serde(default)]
+        content: Option<Content>,
+    },
+}
+
+/// Message text: a string, or a list of parts.
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum Content {
+    Text(String),
+    Parts(Vec<ContentPart>),
+}
+
+/// One part of a message.
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContentPart {
+    Text { text: String },
+}
+
+/// The body of a completion answered in one piece.
+#[derive(Debug, Serialize)]
+#[serde(tag = "object", rename = "chat.completion")]
+pub struct ChatCompletion {
+    pub id: CompletionId,
+    pub created: UnixSeconds,
+    pub model: ModelId,
+    pub choices: Vec<Choice>,
+    pub usage: Usage,
+}
+
+/// One answer of a [`ChatCompletion`].
+#[derive(Debug, Serialize)]
+pub struct Choice {
+    pub index: ChoiceIndex,
+    pub message: AssistantMessage,
+    pub finish_reason: FinishReason,
+}
+
+/// The model's answer.
+#[derive(Debug, Serialize)]
+#[serde(tag = "role", rename = "assistant")]
+pub struct AssistantMessage {
+    pub content: String,
+}
+
+/// Why generation stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FinishReason {
+    /// The model ended its answer, or a stop sequence came up.
+    Stop,
+    /// The answer reached the token limit.
+    Length,
+}
+
+/// Token counts of one completion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Usage {
+    #[serde(rename = "prompt_tokens")]
+    prompt: TokenCount,
+    #[serde(rename = "completion_tokens")]
+    completion: TokenCount,
+    #[serde(rename = "total_tokens")]
+    total: TokenCount,
+}
+
+impl Usage {
+    /// Counts for a prompt and its completion; the total is their sum.
+    #[must_use]
+    pub fn new(prompt: TokenCount, completion: TokenCount) -> Self {
+        Self {
+            prompt,
+            completion,
+            total: prompt + completion,
+        }
+    }
+}
+
+/// One piece of a streamed completion, sent as a server-sent event.
+#[derive(Debug, Serialize)]
+#[serde(tag = "object", rename = "chat.completion.chunk")]
+pub struct ChatCompletionChunk {
+    pub id: CompletionId,
+    pub created: UnixSeconds,
+    pub model: ModelId,
+    pub choices: Vec<ChunkChoice>,
+    /// Set on the last chunk when the request asked for usage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+}
+
+/// What one chunk adds to one choice.
+#[derive(Debug, Serialize)]
+pub struct ChunkChoice {
+    pub index: ChoiceIndex,
+    pub delta: Delta,
+    pub finish_reason: Option<FinishReason>,
+}
+
+/// New text of a streamed answer; the first delta names the role.
+#[derive(Debug, Default, Serialize)]
+pub struct Delta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<Role>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+}
+
+/// Who wrote a streamed answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Assistant,
+}
+
+/// The body of `GET /v1/models`.
+#[derive(Debug, Serialize)]
+#[serde(tag = "object", rename = "list")]
+pub struct ModelList {
+    pub data: Vec<Model>,
+}
+
+/// A model the server answers with.
+#[derive(Debug, Serialize)]
+#[serde(tag = "object", rename = "model")]
+pub struct Model {
+    pub id: ModelId,
+    pub created: UnixSeconds,
+    pub owned_by: String,
+}
+
+/// The body of an error response.
+#[derive(Debug, Serialize)]
+pub struct ErrorResponse {
+    pub error: ErrorBody,
+}
+
+/// What went wrong, and with which request field.
+#[derive(Debug, Serialize)]
+pub struct ErrorBody {
+    pub message: String,
+    #[serde(rename = "type")]
+    pub kind: ErrorKind,
+    pub param: Option<&'static str>,
+    pub code: Option<&'static str>,
+}
+
+/// OpenAI's error categories.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorKind {
+    /// The request was malformed or asked for something invalid.
+    InvalidRequestError,
+    /// The server could not answer.
+    ServerError,
+}
+
+#[cfg(test)]
+mod tests;

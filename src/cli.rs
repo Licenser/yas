@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 /// An LLM inference server with an OpenAI-compatible API.
 #[derive(Debug, Parser)]
 #[command(version)]
-pub(crate) struct Cli {
+pub struct Cli {
     /// IP address to listen on.
     #[arg(long, env = "YAS_HOST", default_value_t = IpAddr::V4(Ipv4Addr::UNSPECIFIED))]
     host: IpAddr,
@@ -18,7 +18,8 @@ pub(crate) struct Cli {
 
 impl Cli {
     /// The address the HTTP server listens on.
-    pub(crate) fn addr(&self) -> SocketAddr {
+    #[must_use]
+    pub fn addr(&self) -> SocketAddr {
         SocketAddr::new(self.host, self.port)
     }
 }
