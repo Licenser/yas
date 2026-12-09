@@ -1,0 +1,216 @@
+//! Decodes ggml's quantized blocks to f32: the plain reference that fast kernels are checked against.
+
+mod grids;
+
+use crate::gguf::GgmlType;
+use grids::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS};
+use half::{bf16, f16};
+
+/// Why values could not be decoded.
+#[derive(Debug, thiserror::Error)]
+pub enum QuantError {
+    #[error("decoding {0} is unsupported")]
+    Unsupported(GgmlType),
+    #[error("{bytes} bytes of {kind} do not decode to {values} values")]
+    Length {
+        kind: GgmlType,
+        bytes: usize,
+        values: usize,
+    },
+}
+
+/// Decodes `bytes`, whole blocks of `kind`, into `out`.
+///
+/// # Errors
+///
+/// [`QuantError::Unsupported`] for types without a decoder, [`QuantError::Length`] when `bytes`
+/// is not whole blocks or `out` does not hold exactly their values.
+pub fn dequantize(kind: GgmlType, bytes: &[u8], out: &mut [f32]) -> Result<(), QuantError> {
+    let layout = kind.layout().ok_or(QuantError::Unsupported(kind))?;
+    if !bytes.len().is_multiple_of(layout.bytes)
+        || bytes.len() / layout.bytes * layout.block != out.len()
+    {
+        return Err(QuantError::Length {
+            kind,
+            bytes: bytes.len(),
+            values: out.len(),
+        });
+    }
+    match kind {
+        GgmlType::F32 => each(bytes, out, |b: &[u8; 4], o: &mut [f32; 1]| {
+            o[0] = f32::from_le_bytes(*b);
+        }),
+        GgmlType::F16 => each(bytes, out, |b: &[u8; 2], o: &mut [f32; 1]| {
+            o[0] = f16::from_le_bytes(*b).to_f32();
+        }),
+        GgmlType::BF16 => each(bytes, out, |b: &[u8; 2], o: &mut [f32; 1]| {
+            o[0] = bf16::from_le_bytes(*b).to_f32();
+        }),
+        GgmlType::Q8_0 => each(bytes, out, q8_0),
+        GgmlType::Q5_K => each(bytes, out, q5_k),
+        GgmlType::Q6_K => each(bytes, out, q6_k),
+        GgmlType::IQ2_XXS => each(bytes, out, iq2_xxs),
+        GgmlType::IQ2_XS => each(bytes, out, iq2_xs),
+        GgmlType::IQ1_M => each(bytes, out, iq1_m),
+        _ => return Err(QuantError::Unsupported(kind)),
+    }
+    Ok(())
+}
+
+/// Applies `decode` to each block of `B` bytes and its `N` values.
+fn each<const B: usize, const N: usize>(
+    bytes: &[u8],
+    out: &mut [f32],
+    decode: impl Fn(&[u8; B], &mut [f32; N]),
+) {
+    let (blocks, _) = bytes.as_chunks::<B>();
+    let (values, _) = out.as_chunks_mut::<N>();
+    for (block, values) in blocks.iter().zip(values) {
+        decode(block, values);
+    }
+}
+
+fn f16_at(block: &[u8], at: usize) -> f32 {
+    f16::from_le_bytes([block[at], block[at + 1]]).to_f32()
+}
+
+fn u16_at(block: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([block[at], block[at + 1]])
+}
+
+/// `d: f16, qs: [i8; 32]`.
+fn q8_0(block: &[u8; 34], out: &mut [f32; 32]) {
+    let d = f16_at(block, 0);
+    for (value, &q) in out.iter_mut().zip(&block[2..]) {
+        *value = f32::from(q.cast_signed()) * d;
+    }
+}
+
+/// The 6-bit scale and min of sub-block `j` of a K-quant super-block.
+fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
+    if j < 4 {
+        (q[j] & 63, q[j + 4] & 63)
+    } else {
+        (
+            (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4),
+            (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
+        )
+    }
+}
+
+/// `d: f16, dmin: f16, scales: [u8; 12], qh: [u8; 32], qs: [u8; 128]`.
+fn q5_k(block: &[u8; 176], out: &mut [f32; 256]) {
+    let d = f16_at(block, 0);
+    let min = f16_at(block, 2);
+    let scales = &block[4..16];
+    let qh = &block[16..48];
+    for (j, values) in out.as_chunks_mut::<64>().0.iter_mut().enumerate() {
+        let (sc1, m1) = scale_min_k4(2 * j, scales);
+        let (sc2, m2) = scale_min_k4(2 * j + 1, scales);
+        let (d1, m1) = (d * f32::from(sc1), min * f32::from(m1));
+        let (d2, m2) = (d * f32::from(sc2), min * f32::from(m2));
+        let ql = &block[48 + 32 * j..80 + 32 * j];
+        let (low, high) = values.split_at_mut(32);
+        for l in 0..32 {
+            let h1 = if qh[l] & (1 << (2 * j)) != 0 { 16 } else { 0 };
+            let h2 = if qh[l] & (2 << (2 * j)) != 0 { 16 } else { 0 };
+            low[l] = d1 * f32::from((ql[l] & 0xF) + h1) - m1;
+            high[l] = d2 * f32::from((ql[l] >> 4) + h2) - m2;
+        }
+    }
+}
+
+/// `ql: [u8; 128], qh: [u8; 64], scales: [i8; 16], d: f16`.
+fn q6_k(block: &[u8; 210], out: &mut [f32; 256]) {
+    let d = f16_at(block, 208);
+    for (n, values) in out.as_chunks_mut::<128>().0.iter_mut().enumerate() {
+        let ql = &block[64 * n..64 * n + 64];
+        let qh = &block[128 + 32 * n..160 + 32 * n];
+        let sc = |i: usize| f32::from(block[192 + 8 * n + i].cast_signed());
+        for l in 0..32 {
+            let is = l / 16;
+            let level = |low: u8, shift: u8| {
+                f32::from((low | (((qh[l] >> shift) & 3) << 4)).cast_signed() - 32)
+            };
+            values[l] = d * sc(is) * level(ql[l] & 0xF, 0);
+            values[l + 32] = d * sc(is + 2) * level(ql[l + 32] & 0xF, 2);
+            values[l + 64] = d * sc(is + 4) * level(ql[l] >> 4, 4);
+            values[l + 96] = d * sc(is + 6) * level(ql[l + 32] >> 4, 6);
+        }
+    }
+}
+
+/// Eight grid magnitudes, signed by the bits of `signs`.
+fn signed_grid(out: &mut [f32], scale: f32, grid: u64, signs: u8) {
+    for (j, (value, magnitude)) in out.iter_mut().zip(grid.to_le_bytes()).enumerate() {
+        let sign = if signs & (1 << j) != 0 { -1.0 } else { 1.0 };
+        *value = scale * f32::from(magnitude) * sign;
+    }
+}
+
+/// `d: f16, qs: [u16; 32]`: per 32 values, four grid indices and one word of signs and scale.
+fn iq2_xxs(block: &[u8; 66], out: &mut [f32; 256]) {
+    let d = f16_at(block, 0);
+    for (ib, values) in out.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+        let q = &block[2 + 8 * ib..10 + 8 * ib];
+        let signs = u32::from_le_bytes([q[4], q[5], q[6], q[7]]);
+        let db = d * (0.5 + f32::from(q[7] >> 4)) * 0.25;
+        for (l, eight) in values.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            let sign = KSIGNS_IQ2XS[((signs >> (7 * l)) & 127) as usize];
+            signed_grid(eight, db, IQ2XXS_GRID[usize::from(q[l])], sign);
+        }
+    }
+}
+
+/// `d: f16, qs: [u16; 32], scales: [u8; 8]`: each `qs` holds a 9-bit grid index and 7 sign bits.
+fn iq2_xs(block: &[u8; 74], out: &mut [f32; 256]) {
+    let d = f16_at(block, 0);
+    for (ib, values) in out.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+        let scales = block[66 + ib];
+        let db = [
+            d * (0.5 + f32::from(scales & 0xF)) * 0.25,
+            d * (0.5 + f32::from(scales >> 4)) * 0.25,
+        ];
+        for (l, eight) in values.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            let q = u16_at(block, 2 + 2 * (4 * ib + l));
+            let sign = KSIGNS_IQ2XS[usize::from(q >> 9)];
+            signed_grid(eight, db[l / 2], IQ2XS_GRID[usize::from(q & 511)], sign);
+        }
+    }
+}
+
+/// The shift IQ1 adds to every grid level.
+const IQ1_DELTA: f32 = 0.125;
+
+/// `qs: [u8; 32], qh: [u8; 16], scales: [u16; 4]`, the f16 scale spread over the top nibbles.
+fn iq1_m(block: &[u8; 56], out: &mut [f32; 256]) {
+    let sc = [0, 1, 2, 3].map(|i| u16_at(block, 48 + 2 * i));
+    let bits = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
+    let d = f16::from_bits(bits).to_f32();
+    for (ib, values) in out.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+        let s = sc[ib / 2] >> (6 * (ib % 2));
+        let dl = [
+            d * f32::from(2 * (s & 7) + 1),
+            d * f32::from(2 * ((s >> 3) & 7) + 1),
+        ];
+        let qs = &block[4 * ib..4 * ib + 4];
+        let qh = [u16::from(block[32 + 2 * ib]), u16::from(block[33 + 2 * ib])];
+        let index = [
+            u16::from(qs[0]) | ((qh[0] << 8) & 0x700),
+            u16::from(qs[1]) | ((qh[0] << 4) & 0x700),
+            u16::from(qs[2]) | ((qh[1] << 8) & 0x700),
+            u16::from(qs[3]) | ((qh[1] << 4) & 0x700),
+        ];
+        let delta = [qh[0] & 0x08, qh[0] & 0x80, qh[1] & 0x08, qh[1] & 0x80]
+            .map(|bit| if bit != 0 { -IQ1_DELTA } else { IQ1_DELTA });
+        for (l, eight) in values.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            let grid = IQ1S_GRID[usize::from(index[l])].to_le_bytes();
+            for (value, level) in eight.iter_mut().zip(grid) {
+                *value = dl[l / 2] * (f32::from(level.cast_signed()) + delta[l]);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
