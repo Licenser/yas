@@ -22,3 +22,7 @@ impl Add for TokenCount {
 /// A token's index in the vocabulary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TokenId(pub u32);
+
+/// A token's index in its sequence, counted from 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Position(pub u32);
