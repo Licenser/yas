@@ -1,0 +1,166 @@
+//! Weight matrices as GGUF stores them, and their products with activations.
+
+#[cfg(test)]
+mod tests;
+
+use crate::gguf::GgmlType;
+use crate::ops::dot;
+use crate::quant::{Decode, decoder};
+use std::fmt;
+
+/// `rows` rows of `cols` values, each row a run of whole blocks of one type.
+#[derive(Clone, Copy)]
+pub struct Matrix<'a> {
+    kind: GgmlType,
+    decode: Decode,
+    rows: usize,
+    cols: usize,
+    row_bytes: usize,
+    bytes: &'a [u8],
+}
+
+/// Why bytes do not form a matrix.
+#[derive(Debug, thiserror::Error)]
+pub enum MatrixError {
+    #[error("{0} values cannot be decoded")]
+    Unsupported(GgmlType),
+    #[error("expected {expected} dimensions, found {found:?}")]
+    Dimensions { expected: usize, found: Vec<u64> },
+    #[error("rows of {cols} {kind} values are not whole blocks")]
+    Blocks { kind: GgmlType, cols: u64 },
+    #[error("{bytes} bytes do not hold {dims:?} {kind} values")]
+    Length {
+        kind: GgmlType,
+        dims: Vec<u64>,
+        bytes: usize,
+    },
+}
+
+impl<'a> Matrix<'a> {
+    /// The matrix in `bytes`, a 2-D tensor of `kind` whose rows are ggml's innermost dimension.
+    ///
+    /// # Errors
+    ///
+    /// [`MatrixError`] when `kind` has no decoder or `dims` do not describe `bytes`.
+    pub fn new(kind: GgmlType, dims: &[u64], bytes: &'a [u8]) -> Result<Self, MatrixError> {
+        let &[cols, rows] = dims else {
+            return Err(MatrixError::Dimensions {
+                expected: 2,
+                found: dims.to_vec(),
+            });
+        };
+        Self::tall(kind, dims, cols, rows, 1, bytes).map(|(matrix, _)| matrix)
+    }
+
+    /// The matrices of a 3-D tensor of `kind`, one per index of ggml's outermost dimension.
+    ///
+    /// # Errors
+    ///
+    /// [`MatrixError`] when `kind` has no decoder or `dims` do not describe `bytes`.
+    pub fn stack(kind: GgmlType, dims: &[u64], bytes: &'a [u8]) -> Result<Vec<Self>, MatrixError> {
+        let &[cols, rows, count] = dims else {
+            return Err(MatrixError::Dimensions {
+                expected: 3,
+                found: dims.to_vec(),
+            });
+        };
+        let (all, rows) = Self::tall(kind, dims, cols, rows, count, bytes)?;
+        Ok(all
+            .bytes
+            .chunks_exact(rows * all.row_bytes)
+            .map(|bytes| Self { rows, bytes, ..all })
+            .collect())
+    }
+
+    /// `count` matrices of `rows` rows as one, checked against the tensor's `dims` and `bytes`;
+    /// with the rows of each.
+    fn tall(
+        kind: GgmlType,
+        dims: &[u64],
+        cols: u64,
+        rows: u64,
+        count: u64,
+        bytes: &'a [u8],
+    ) -> Result<(Self, usize), MatrixError> {
+        let decode = decoder(kind).ok_or(MatrixError::Unsupported(kind))?;
+        let layout = kind.layout().ok_or(MatrixError::Unsupported(kind))?;
+        let blocks = usize::try_from(cols)
+            .ok()
+            .filter(|&cols| cols > 0 && cols.is_multiple_of(layout.block))
+            .ok_or(MatrixError::Blocks { kind, cols })?
+            / layout.block;
+        let length = || MatrixError::Length {
+            kind,
+            dims: dims.to_vec(),
+            bytes: bytes.len(),
+        };
+        let positive = |n: u64| usize::try_from(n).ok().filter(|&n| n > 0);
+        let (rows, count) = positive(rows).zip(positive(count)).ok_or_else(length)?;
+        let row_bytes = blocks * layout.bytes;
+        let total = rows.checked_mul(count).ok_or_else(length)?;
+        if total.checked_mul(row_bytes) != Some(bytes.len()) {
+            return Err(length());
+        }
+        let all = Self {
+            kind,
+            decode,
+            rows: total,
+            cols: blocks * layout.block,
+            row_bytes,
+            bytes,
+        };
+        Ok((all, rows))
+    }
+
+    /// How many outputs a token gets.
+    #[must_use]
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// How many inputs a token gives.
+    #[must_use]
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    /// Decodes row `row` into `out`.
+    ///
+    /// # Panics
+    ///
+    /// When `row` is out of range or `out` does not hold `cols` values.
+    pub fn row(&self, row: usize, out: &mut [f32]) {
+        assert!(row < self.rows, "row {row} of {}", self.rows);
+        assert_eq!(out.len(), self.cols, "a row holds {} values", self.cols);
+        let start = row * self.row_bytes;
+        (self.decode)(&self.bytes[start..start + self.row_bytes], out);
+    }
+
+    /// Multiplies each token in `x`, `cols` values each, by the matrix into `out`, `rows` each.
+    ///
+    /// # Panics
+    ///
+    /// When `x` is not whole tokens or `out` does not hold one output per token.
+    pub fn apply(&self, x: &[f32], out: &mut [f32]) {
+        assert!(x.len().is_multiple_of(self.cols), "tokens of {}", self.cols);
+        let tokens = x.len() / self.cols;
+        assert_eq!(out.len(), tokens * self.rows, "{tokens} outputs");
+        let mut row = vec![0.0; self.cols];
+        for r in 0..self.rows {
+            self.row(r, &mut row);
+            for (t, token) in x.chunks_exact(self.cols).enumerate() {
+                out[t * self.rows + r] = dot(&row, token);
+            }
+        }
+    }
+}
+
+impl fmt::Debug for Matrix<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Matrix")
+            .field("kind", &self.kind)
+            .field("rows", &self.rows)
+            .field("cols", &self.cols)
+            .finish_non_exhaustive()
+    }
+}

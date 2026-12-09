@@ -1,0 +1,166 @@
+use super::{Matrix, MatrixError};
+use crate::gguf::GgmlType;
+use crate::quant::dequantize;
+use half::{bf16, f16};
+use proptest::collection::vec;
+use proptest::prelude::*;
+
+/// Encodes `values` as `kind`; `Q8_0` blocks take the scale that fits their largest value.
+fn encode(kind: GgmlType, values: &[f32]) -> Vec<u8> {
+    match kind {
+        GgmlType::F32 => values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        GgmlType::BF16 => values
+            .iter()
+            .flat_map(|v| bf16::from_f32(*v).to_le_bytes())
+            .collect(),
+        GgmlType::Q8_0 => values
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .flat_map(|block| {
+                let max = block.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+                let d = f16::from_f32(if max > 0.0 { max / 127.0 } else { 1.0 });
+                let qs = block.iter().map(|v| {
+                    // Rounded and clamped to i8's range, so the cast is exact.
+                    #[expect(clippy::cast_possible_truncation, reason = "clamped to i8")]
+                    let q = (v / d.to_f32()).round().clamp(-127.0, 127.0) as i8;
+                    q.cast_unsigned()
+                });
+                d.to_le_bytes().into_iter().chain(qs).collect::<Vec<u8>>()
+            })
+            .collect(),
+        _ => unreachable!("tests encode F32, BF16 and Q8_0"),
+    }
+}
+
+fn decode(kind: GgmlType, bytes: &[u8], values: usize) -> Vec<f32> {
+    let mut out = vec![0.0; values];
+    dequantize(kind, bytes, &mut out).unwrap();
+    out
+}
+
+/// A kind with a column count of whole blocks.
+fn kind_and_cols() -> impl Strategy<Value = (GgmlType, usize)> {
+    prop_oneof![
+        (1_usize..40).prop_map(|cols| (GgmlType::F32, cols)),
+        (1_usize..40).prop_map(|cols| (GgmlType::BF16, cols)),
+        (1_usize..4).prop_map(|blocks| (GgmlType::Q8_0, 32 * blocks)),
+    ]
+}
+
+/// A matrix's kind, rows, columns and bytes, and the activations of some tokens.
+fn product() -> impl Strategy<Value = (GgmlType, usize, usize, Vec<u8>, Vec<f32>)> {
+    (kind_and_cols(), 1_usize..6, 1_usize..4).prop_flat_map(|((kind, cols), rows, tokens)| {
+        (
+            vec(-4.0_f32..4.0, rows * cols).prop_map(move |values| encode(kind, &values)),
+            vec(-2.0_f32..2.0, tokens * cols),
+        )
+            .prop_map(move |(bytes, x)| (kind, rows, cols, bytes, x))
+    })
+}
+
+fn dims(rows: usize, cols: usize) -> [u64; 2] {
+    [cols as u64, rows as u64]
+}
+
+proptest! {
+    /// Each output is its row's dot product with its token, to within f32 rounding.
+    #[test]
+    fn apply_multiplies_each_token_by_each_row((kind, rows, cols, bytes, x) in product()) {
+        let matrix = Matrix::new(kind, &dims(rows, cols), &bytes).unwrap();
+        let weights = decode(kind, &bytes, rows * cols);
+        let mut out = vec![f32::NAN; x.len() / cols * rows];
+        matrix.apply(&x, &mut out);
+        for (t, token) in x.chunks_exact(cols).enumerate() {
+            for (r, row) in weights.chunks_exact(cols).enumerate() {
+                let terms = row.iter().zip(token).map(|(w, x)| f64::from(*w) * f64::from(*x));
+                let exact: f64 = terms.clone().sum();
+                let scale: f64 = terms.map(f64::abs).sum();
+                let got = f64::from(out[t * rows + r]);
+                prop_assert!((got - exact).abs() <= 4e-6 * scale + 1e-30, "token {t} row {r}: {got} vs {exact}");
+            }
+        }
+    }
+
+    /// Tokens never mix: a batch gives each token what it gets alone, bit for bit.
+    #[test]
+    fn tokens_are_independent((kind, rows, cols, bytes, x) in product()) {
+        let matrix = Matrix::new(kind, &dims(rows, cols), &bytes).unwrap();
+        let mut batch = vec![0.0; x.len() / cols * rows];
+        matrix.apply(&x, &mut batch);
+        for (token, expected) in x.chunks_exact(cols).zip(batch.chunks_exact(rows)) {
+            let mut alone = vec![0.0; rows];
+            matrix.apply(token, &mut alone);
+            prop_assert_eq!(alone, expected);
+        }
+    }
+
+    /// Matrix `m` of a stack, row `r`, is the `m * rows + r`th row of the tensor's bytes.
+    #[test]
+    fn stacks_split_at_matrix_boundaries(
+        (kind, cols) in kind_and_cols(),
+        rows in 1_usize..4,
+        count in 1_usize..4,
+    ) {
+        let values: Vec<f32> = (0..count * rows * cols).map(|i| f32::from(u8::try_from(i % 97).unwrap()) - 48.0).collect();
+        let bytes = encode(kind, &values);
+        let expected = decode(kind, &bytes, values.len());
+        let stack = Matrix::stack(kind, &[cols as u64, rows as u64, count as u64], &bytes).unwrap();
+        prop_assert_eq!(stack.len(), count);
+        let mut row = vec![0.0; cols];
+        for (m, matrix) in stack.iter().enumerate() {
+            prop_assert_eq!((matrix.rows(), matrix.cols()), (rows, cols));
+            for r in 0..rows {
+                matrix.row(r, &mut row);
+                let at = (m * rows + r) * cols;
+                prop_assert_eq!(&row[..], &expected[at..at + cols]);
+            }
+        }
+    }
+}
+
+#[test]
+fn shapes_must_fit_the_bytes() {
+    let bytes = encode(GgmlType::Q8_0, &[1.0; 64]);
+    assert!(Matrix::new(GgmlType::Q8_0, &[32, 2], &bytes).is_ok());
+    assert!(matches!(
+        Matrix::new(GgmlType::Q8_0, &[32, 3], &bytes),
+        Err(MatrixError::Length { .. })
+    ));
+    assert!(matches!(
+        Matrix::new(GgmlType::Q8_0, &[16, 4], &bytes),
+        Err(MatrixError::Blocks { .. })
+    ));
+    assert!(matches!(
+        Matrix::new(GgmlType::Q8_0, &[0, 1], &[]),
+        Err(MatrixError::Blocks { .. })
+    ));
+    assert!(matches!(
+        Matrix::new(GgmlType::Q8_0, &[64], &bytes),
+        Err(MatrixError::Dimensions { .. })
+    ));
+    assert!(matches!(
+        Matrix::stack(GgmlType::Q8_0, &[32, 2], &bytes),
+        Err(MatrixError::Dimensions { .. })
+    ));
+    assert!(matches!(
+        Matrix::new(GgmlType::Q8_0, &[32, 0], &[]),
+        Err(MatrixError::Length { .. })
+    ));
+    assert!(matches!(
+        Matrix::stack(GgmlType::Q8_0, &[32, 1, 0], &[]),
+        Err(MatrixError::Length { .. })
+    ));
+    assert!(matches!(
+        Matrix::stack(GgmlType::Q8_0, &[32, 1 << 40, 1 << 40], &bytes),
+        Err(MatrixError::Length { .. })
+    ));
+    assert!(matches!(
+        Matrix::new(GgmlType::Q8_0, &[32, u64::MAX], &bytes),
+        Err(MatrixError::Length { .. })
+    ));
+    assert!(matches!(
+        Matrix::new(GgmlType::Q4_0, &[32, 1], &bytes[..18]),
+        Err(MatrixError::Unsupported(GgmlType::Q4_0))
+    ));
+}
