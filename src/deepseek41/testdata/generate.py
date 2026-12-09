@@ -7,13 +7,16 @@ model.py's kernels are tilelang GPU code: the `kernel` module below does the sam
 plain torch. Its vision modules are stubbed, as no image reaches the model.
 """
 
+import dataclasses
 import sys
 import types
+from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
 import torch
-from gguf import GGUFWriter
+import torch.nn.functional as F
+from gguf import GGMLQuantizationType, GGUFValueType, GGUFWriter
 
 HERE = Path(__file__).resolve().parent
 torch.set_grad_enabled(False)
@@ -112,6 +115,7 @@ stub(
 stub("vision", Aligner=None, ViT=None)
 stub("image_processor", IMAGE=0, IMAGE_END=1, IMAGE_NEW_LINE=2, IMAGE_START=3)
 sys.path.insert(0, str(Path(sys.argv[1]).resolve()))
+import engram  # noqa: E402
 import model  # noqa: E402
 
 
@@ -169,4 +173,296 @@ def ops():
     return cases
 
 
+# The tiny model: every attention role of DeepSeek-V4.1-Flash at toy sizes.
+
+VOCAB = 300
+COMPRESSED_VOCAB = 200
+TINY = model.ModelArgs(
+    max_batch_size=1,
+    max_seq_len=64,
+    dtype="bf16",
+    expert_dtype=None,
+    vocab_size=VOCAB,
+    dim=64,
+    moe_inter_dim=16,
+    n_layers=8,
+    n_mtp_layers=0,
+    n_heads=4,
+    n_routed_experts=8,
+    n_activated_experts=2,
+    route_scale=1.5,
+    swiglu_limit=1.5,
+    q_lora_rank=32,
+    head_dim=64,
+    rope_head_dim=16,
+    o_groups=2,
+    o_lora_rank=16,
+    window_size=4,
+    compress_ratios=(0, 0, 2, 2, 1, 1, 1, 1),
+    kv_source_layers=(2, 4),
+    index_source_layers=(2, 4, 6),
+    compress_rope_theta=160000.0,
+    original_seq_len=1024,
+    rope_factor=4.0,
+    index_n_heads=8,
+    index_head_dim=32,
+    index_topk=4,
+    candidate_source_layer=4,
+    candidate_topk_blocks=3,
+    candidate_block_size=2,
+    engram_layer_ids=(1, 4),
+    engram_max_ngram_size=3,
+    engram_vocab_size=50,
+    engram_n_heads=2,
+    engram_head_dim=32,
+    engram_compressed_vocab_size=COMPRESSED_VOCAB,
+)
+LAYOUT = engram.EngramLayout.from_args(TINY)
+TINY = dataclasses.replace(
+    TINY, engram_num_embeddings=tuple(sum(p for per in layer for p in per) for layer in LAYOUT.primes)
+)
+TOKENS = 20
+
+
+def bf16_exact(x):
+    return x.to(torch.bfloat16).float()
+
+
+def build(g):
+    """The reference Transformer with random weights; the engram's token map is random too."""
+    token_map = torch.randint(0, COMPRESSED_VOCAB, (VOCAB,), generator=g)
+    engram.build_compressed_token_map = lambda tokenizer: (token_map.tolist(), COMPRESSED_VOCAB)
+    # The tables are written dequantized, so a lookup reads its row as stored.
+    model.ParallelEngramEmbedding.forward = lambda self, ids: F.embedding(ids, self.weight)
+    m = model.Transformer(TINY).float()
+    for name, p in sorted(m.named_parameters()):
+        if name.endswith("engram.embed.scale"):
+            continue
+        last = name.split(".")[-2] if name.endswith(".weight") else name.split(".")[-1]
+        if "norm" in last or last in ("q_weight", "k_weight"):
+            value = 1 + 0.1 * torch.randn(p.shape, generator=g)
+        elif last in ("attn_sink", "embed") or name == "embed.weight":
+            value = torch.randn(p.shape, generator=g)
+        elif last.endswith("_base"):
+            value = 0.5 * torch.randn(p.shape, generator=g)
+        elif last.endswith("_scale"):
+            value = 1 + 0.2 * torch.randn(p.shape, generator=g)
+        elif last == "bias":
+            value = 0.1 * torch.randn(p.shape, generator=g)
+        else:
+            value = torch.randn(p.shape, generator=g) / p.shape[-1] ** 0.5
+        p.data = bf16_exact(value)
+    return m, token_map
+
+
+NAMES = {
+    "attn_norm.weight": "attn_norm.weight",
+    "ffn_norm.weight": "ffn_norm.weight",
+    "hc_attn_fn": "hc_attn_fn.weight",
+    "hc_attn_base": "hc_attn_base.weight",
+    "hc_attn_scale": "hc_attn_scale.weight",
+    "hc_ffn_fn": "hc_ffn_fn.weight",
+    "hc_ffn_base": "hc_ffn_base.weight",
+    "hc_ffn_scale": "hc_ffn_scale.weight",
+    "attn.attn_sink": "attn_sinks.weight",
+    "attn.wq_a.weight": "attn_q_a.weight",
+    "attn.q_norm.weight": "attn_q_a_norm.weight",
+    "attn.wq_b.weight": "attn_q_b.weight",
+    "attn.wkv.weight": "attn_kv.weight",
+    "attn.kv_norm.weight": "attn_kv_a_norm.weight",
+    "attn.wo_a.weight": "attn_output_a.weight",
+    "attn.wo_b.weight": "attn_output_b.weight",
+    "attn.compressor.wkv.weight": "attn_compressor_kv.weight",
+    "attn.compressor.wgate.weight": "attn_compressor_gate.weight",
+    "attn.compressor.norm.weight": "attn_compressor_norm.weight",
+    "attn.indexer.wq_b.weight": "indexer.attn_q_b.weight",
+    "attn.indexer.weights_proj.weight": "indexer.proj.weight",
+    "attn.indexer.wk.weight": "indexer.attn_k.weight",
+    "attn.indexer.k_norm.weight": "indexer.k_norm.weight",
+    "ffn.gate.weight": "ffn_gate_inp.weight",
+    "ffn.gate.bias": "exp_probs_b.bias",
+    "ffn.shared_experts.w1.weight": "ffn_gate_shexp.weight",
+    "ffn.shared_experts.w3.weight": "ffn_up_shexp.weight",
+    "ffn.shared_experts.w2.weight": "ffn_down_shexp.weight",
+    "engram.embed.weight": "engram_embd.weight",
+    "engram.wkv.weight": "engram_wkv.weight",
+    "engram.q_weight": "engram_q.weight",
+    "engram.k_weight": "engram_k.weight",
+}
+EXPERTS = {"w1": "ffn_gate_exps.weight", "w3": "ffn_up_exps.weight", "w2": "ffn_down_exps.weight"}
+
+
+def write_tiny(m, token_map):
+    """The tiny model as the DeepSeek-V4.1 GGUFs lay it out: matrices in bf16, the rest in f32."""
+    writer = GGUFWriter(str(HERE / "tiny.gguf"), "deepseek41")
+    a = TINY
+    keys = {
+        "block_count": a.n_layers,
+        "context_length": a.max_seq_len,
+        "embedding_length": a.dim,
+        "attention.head_count": a.n_heads,
+        "attention.head_count_kv": 1,
+        "attention.key_length": a.head_dim,
+        "attention.value_length": a.head_dim,
+        "rope.dimension_count": a.rope_head_dim,
+        "attention.q_lora_rank": a.q_lora_rank,
+        "attention.output_group_count": a.o_groups,
+        "attention.output_lora_rank": a.o_lora_rank,
+        "attention.sliding_window": a.window_size,
+        "attention.layer_norm_rms_epsilon": a.norm_eps,
+        "rope.freq_base": a.rope_theta,
+        "attention.compress_rope_freq_base": a.compress_rope_theta,
+        "rope.scaling.type": "yarn",
+        "rope.scaling.factor": a.rope_factor,
+        "rope.scaling.original_context_length": a.original_seq_len,
+        "rope.scaling.yarn_beta_fast": float(a.beta_fast),
+        "rope.scaling.yarn_beta_slow": float(a.beta_slow),
+        "expert_count": a.n_routed_experts,
+        "expert_used_count": a.n_activated_experts,
+        "expert_feed_forward_length": a.moe_inter_dim,
+        "expert_shared_count": a.n_shared_experts,
+        "expert_weights_scale": a.route_scale,
+        "expert_weights_norm": a.norm_topk_prob,
+        "expert_scoring_func": a.score_func,
+        "swiglu_clamp_exp": [a.swiglu_limit] * a.n_layers,
+        "swiglu_clamp_shexp": [a.swiglu_limit] * a.n_layers,
+        "attention.indexer.head_count": a.index_n_heads,
+        "attention.indexer.key_length": a.index_head_dim,
+        "attention.indexer.top_k": a.index_topk,
+        "attention.compress_ratios": list(a.compress_ratios),
+        "kv_source_layer_ids": list(a.kv_source_layers),
+        "index_source_layer_ids": list(a.index_source_layers),
+        "attention.candidate_source_layer_id": a.candidate_source_layer,
+        "attention.candidate_topk_blocks": a.candidate_topk_blocks,
+        "attention.candidate_block_size": a.candidate_block_size,
+        "hyper_connection.count": a.hc_mult,
+        "hyper_connection.sinkhorn_iterations": a.hc_sinkhorn_iters,
+        "hyper_connection.epsilon": a.hc_eps,
+        "hash_layer_count": 0,
+        "engram.present": True,
+        "engram.layer_ids": list(a.engram_layer_ids),
+        "engram.num_embeddings": list(a.engram_num_embeddings),
+        "engram_head_dim": a.engram_head_dim,
+        "engram_n_heads": a.engram_n_heads,
+        "engram_max_ngram_size": a.engram_max_ngram_size,
+        "engram_vocab_size": a.engram_vocab_size,
+        "engram_compressed_vocab_size": a.engram_compressed_vocab_size,
+        "engram_pad_token_id": a.engram_pad_id,
+    }
+    for key, value in keys.items():
+        writer.add_key_value(f"deepseek41.{key}", value, *value_type(value))
+
+    def matrix(name, value):
+        bits = value.to(torch.bfloat16).view(torch.int16).numpy()
+        writer.add_tensor(name, bits, raw_shape=bits.shape, raw_dtype=GGMLQuantizationType.BF16)
+
+    def vector(name, value):
+        writer.add_tensor(name, np.ascontiguousarray(value.float().numpy()))
+
+    params = dict(m.named_parameters())
+    matrix("token_embd.weight", params["embed.weight"].data)
+    matrix("output.weight", params["head.weight"].data)
+    vector("output_norm.weight", params["norm.weight"].data)
+    for i in range(TINY.n_layers):
+        for official, name in NAMES.items():
+            p = params.get(f"layers.{i}.{official}")
+            if p is None:
+                continue
+            value = p.data
+            if official == "attn.wo_a.weight":
+                value = value.unflatten(0, (TINY.o_groups, TINY.o_lora_rank))
+            if value.dim() == 1 or official.startswith("hc_"):
+                vector(f"blk.{i}.{name}", value)
+            else:
+                matrix(f"blk.{i}.{name}", value)
+        for w, name in EXPERTS.items():
+            stack = torch.stack([params[f"layers.{i}.ffn.experts.{e}.{w}.weight"].data for e in range(TINY.n_routed_experts)])
+            matrix(f"blk.{i}.{name}", stack)
+    hashes = m.engram_hash
+    writer.add_tensor("engram_multipliers.weight", hashes.multipliers.numpy().astype(np.int64))
+    writer.add_tensor("engram_offsets.weight", hashes.offsets.numpy().astype(np.int64))
+    writer.add_tensor("engram_primes.weight", hashes.primes.flatten(1).numpy().astype(np.int64))
+    writer.add_tensor("engram_token_map.weight", token_map.numpy().astype(np.int32))
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+
+def value_type(value):
+    def of(v):
+        if isinstance(v, bool):
+            return GGUFValueType.BOOL
+        if isinstance(v, int):
+            return GGUFValueType.INT32
+        if isinstance(v, float):
+            return GGUFValueType.FLOAT32
+        return GGUFValueType.STRING
+
+    if isinstance(value, list):
+        return GGUFValueType.ARRAY, of(value[0])
+    return (of(value),)
+
+
+# Records of what the reference computes inside the model, by name, one entry per call.
+records = defaultdict(list)
+recording = {"on": False}
+
+
+def record_calls(cls, method, record):
+    original = getattr(cls, method)
+
+    def wrapper(self, *args, **kwargs):
+        result = original(self, *args, **kwargs)
+        if recording["on"]:
+            record(self, args, result)
+        return result
+
+    setattr(cls, method, wrapper)
+
+
+def record_mixes(block, args, result):
+    x, hc_fn = args[0], args[1]
+    kind = "attn" if hc_fn is block.hc_attn_fn else "ffn"
+    pre, post, comb = result
+    prefix = f"blk.{block.layer_id}.hc_{kind}"
+    for part, value in [("input", x), ("pre", pre), ("post", post), ("comb", comb)]:
+        records[f"{prefix}.{part}"].append(value[0, 0].clone())
+
+
+def record_collapse(block, args, result):
+    x, mix = args
+    records["collapse.stream"].append(x[0, 0].clone())
+    records["collapse.mix"].append(mix[0, 0].clone())
+    records["collapse.output"].append(result[0, 0].clone())
+
+
+def record_expand(block, args, result):
+    x, residual, post, comb = args
+    for part, value in [("input", x), ("residual", residual), ("post", post), ("comb", comb), ("output", result)]:
+        records[f"expand.{part}"].append(value[0, 0].clone())
+
+
+record_calls(model.Block, "hc_mixes", record_mixes)
+record_calls(model.Block, "hc_pre", record_collapse)
+record_calls(model.Block, "hc_post", record_expand)
+
+
+def stacked(prefixes):
+    return {name: torch.stack(values) for name, values in records.items() if name.startswith(prefixes)}
+
+
+def run_tiny():
+    g = torch.Generator().manual_seed(41)
+    m, token_map = build(g)
+    write_tiny(m, token_map)
+    tokens = torch.randint(0, VOCAB, (1, TOKENS), generator=g)
+    for position in range(TOKENS):
+        recording["on"] = position < 4
+        m(tokens[:, position : position + 1], position)
+    recording["on"] = False
+    write("hyper.gguf", stacked(("blk.", "collapse.", "expand.")))
+
+
 write("ops.gguf", ops())
+run_tiny()

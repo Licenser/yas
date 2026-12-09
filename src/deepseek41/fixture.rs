@@ -1,6 +1,8 @@
 //! What the reference `model.py` computed, as `testdata/generate.py` wrote it.
 
+use crate::deepseek41::config::Config;
 use crate::gguf::{GgmlType, Gguf};
+use crate::matrix::Matrix;
 use std::path::Path;
 
 /// One file of reference results.
@@ -12,6 +14,20 @@ impl Reference {
             .join("src/deepseek41/testdata")
             .join(name);
         Self(Gguf::open(&path).unwrap())
+    }
+
+    /// The settings of the model in the file.
+    pub fn config(&self) -> Config {
+        Config::from_metadata(self.0.metadata()).unwrap()
+    }
+
+    /// The tensor `name` as a matrix.
+    pub fn matrix(&self, name: &str) -> Matrix<'_> {
+        let tensor = self
+            .0
+            .tensor(name)
+            .unwrap_or_else(|| panic!("no tensor {name}"));
+        Matrix::new(tensor.kind, tensor.shape.dims(), tensor.bytes).unwrap()
     }
 
     /// The f32 tensor `name`, flattened.
