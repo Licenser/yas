@@ -30,6 +30,15 @@ impl Reference {
         Matrix::new(tensor.kind, tensor.shape.dims(), tensor.bytes).unwrap()
     }
 
+    /// The tensor `name` as matrices stacked along its last dimension.
+    pub fn stack(&self, name: &str) -> Vec<Matrix<'_>> {
+        let tensor = self
+            .0
+            .tensor(name)
+            .unwrap_or_else(|| panic!("no tensor {name}"));
+        Matrix::stack(tensor.kind, tensor.shape.dims(), tensor.bytes).unwrap()
+    }
+
     /// The f32 tensor `name`, flattened.
     pub fn floats(&self, name: &str) -> Vec<f32> {
         let tensor = self

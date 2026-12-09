@@ -119,6 +119,23 @@ import engram  # noqa: E402
 import model  # noqa: E402
 
 
+def tie_free(original):
+    """`topk` that refuses a tie at the boundary of the selection, where the choice is arbitrary."""
+
+    def topk(input, k, dim=-1, largest=True, sorted=True):
+        ranked = input.sort(dim, descending=largest).values
+        if k < ranked.size(dim):
+            last, after = ranked.narrow(dim, k - 1, 1), ranked.narrow(dim, k, 1)
+            assert not ((last == after) & last.isfinite()).any(), "a tie at the top-k boundary"
+        return original(input, k, dim, largest, sorted)
+
+    return topk
+
+
+torch.topk = tie_free(torch.topk)
+torch.Tensor.topk = tie_free(torch.Tensor.topk)
+
+
 def write(name, tensors):
     writer = GGUFWriter(str(HERE / name), "reference")
     for key, value in tensors.items():
@@ -443,9 +460,30 @@ def record_expand(block, args, result):
         records[f"expand.{part}"].append(value[0, 0].clone())
 
 
+def record_moe(moe, args, result):
+    x = args[0].reshape(-1, moe.dim)
+    weights, experts = moe.gate(x)
+    parts = [("input", x), ("weights", weights), ("experts", experts.int()), ("output", result.reshape(-1, moe.dim))]
+    for part, value in parts:
+        records[f"moe.{moe.layer_id}.{part}"].append(value[0].clone())
+
+
+# Clamped expert activations, to show the tests reach every clamp.
+clamped = defaultdict(int)
+
+
+def count_clamps(expert, args, result):
+    gate, up = expert.w1(args[0]), expert.w3(args[0])
+    clamped["gate"] += int((gate > expert.swiglu_limit).sum())
+    clamped["up"] += int((up > expert.swiglu_limit).sum())
+    clamped["-up"] += int((up < -expert.swiglu_limit).sum())
+
+
 record_calls(model.Block, "hc_mixes", record_mixes)
 record_calls(model.Block, "hc_pre", record_collapse)
 record_calls(model.Block, "hc_post", record_expand)
+record_calls(model.MoE, "forward", record_moe)
+record_calls(model.Expert, "forward", count_clamps)
 
 
 def stacked(prefixes):
@@ -462,6 +500,8 @@ def run_tiny():
         m(tokens[:, position : position + 1], position)
     recording["on"] = False
     write("hyper.gguf", stacked(("blk.", "collapse.", "expand.")))
+    assert len(clamped) == 3 and all(clamped.values()), clamped
+    write("moe.gguf", stacked(("moe.",)))
 
 
 write("ops.gguf", ops())

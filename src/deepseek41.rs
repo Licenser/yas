@@ -5,5 +5,6 @@ pub mod config;
 #[cfg(test)]
 pub(crate) mod fixture;
 pub mod hyper;
+pub mod moe;
 pub mod rope;
 pub mod rounding;
