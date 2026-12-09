@@ -1,4 +1,4 @@
-use super::{QuantError, dequantize};
+use super::{QuantError, decoder, dequantize};
 use crate::gguf::GgmlType;
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -61,6 +61,29 @@ fn decode(kind: GgmlType, bytes: &[u8]) -> Vec<f32> {
     let mut out = vec![0.0; bytes.len() / layout.bytes * layout.block];
     dequantize(kind, bytes, &mut out).unwrap();
     out
+}
+
+#[test]
+fn decoders_decode_as_dequantize_does() {
+    for (kind, blocks, _) in VECTORS {
+        let mut out = decode(kind, blocks);
+        let expected = out.clone();
+        out.fill(f32::NAN);
+        decoder(kind).unwrap()(blocks, &mut out);
+        assert_eq!(out, expected, "{kind}");
+    }
+}
+
+#[test]
+fn types_without_a_decoder_have_none() {
+    for kind in [
+        GgmlType::Q4_0,
+        GgmlType::IQ4_NL,
+        GgmlType::MXFP4,
+        GgmlType::I32,
+    ] {
+        assert!(decoder(kind).is_none(), "{kind}");
+    }
 }
 
 #[test]

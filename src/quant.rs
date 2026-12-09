@@ -19,6 +19,38 @@ pub enum QuantError {
     },
 }
 
+/// Decodes `bytes`, whole blocks of one type, into `out`, which holds exactly their values.
+pub type Decode = fn(&[u8], &mut [f32]);
+
+/// The decoder for `kind`, if it has one.
+#[must_use]
+pub fn decoder(kind: GgmlType) -> Option<Decode> {
+    Some(match kind {
+        GgmlType::F32 => |bytes, out| {
+            each(bytes, out, |b: &[u8; 4], o: &mut [f32; 1]| {
+                o[0] = f32::from_le_bytes(*b);
+            });
+        },
+        GgmlType::F16 => |bytes, out| {
+            each(bytes, out, |b: &[u8; 2], o: &mut [f32; 1]| {
+                o[0] = f16::from_le_bytes(*b).to_f32();
+            });
+        },
+        GgmlType::BF16 => |bytes, out| {
+            each(bytes, out, |b: &[u8; 2], o: &mut [f32; 1]| {
+                o[0] = bf16::from_le_bytes(*b).to_f32();
+            });
+        },
+        GgmlType::Q8_0 => |bytes, out| each(bytes, out, q8_0),
+        GgmlType::Q5_K => |bytes, out| each(bytes, out, q5_k),
+        GgmlType::Q6_K => |bytes, out| each(bytes, out, q6_k),
+        GgmlType::IQ2_XXS => |bytes, out| each(bytes, out, iq2_xxs),
+        GgmlType::IQ2_XS => |bytes, out| each(bytes, out, iq2_xs),
+        GgmlType::IQ1_M => |bytes, out| each(bytes, out, iq1_m),
+        _ => return None,
+    })
+}
+
 /// Decodes `bytes`, whole blocks of `kind`, into `out`.
 ///
 /// # Errors
@@ -26,6 +58,7 @@ pub enum QuantError {
 /// [`QuantError::Unsupported`] for types without a decoder, [`QuantError::Length`] when `bytes`
 /// is not whole blocks or `out` does not hold exactly their values.
 pub fn dequantize(kind: GgmlType, bytes: &[u8], out: &mut [f32]) -> Result<(), QuantError> {
+    let decode = decoder(kind).ok_or(QuantError::Unsupported(kind))?;
     let layout = kind.layout().ok_or(QuantError::Unsupported(kind))?;
     if !bytes.len().is_multiple_of(layout.bytes)
         || bytes.len() / layout.bytes * layout.block != out.len()
@@ -36,24 +69,7 @@ pub fn dequantize(kind: GgmlType, bytes: &[u8], out: &mut [f32]) -> Result<(), Q
             values: out.len(),
         });
     }
-    match kind {
-        GgmlType::F32 => each(bytes, out, |b: &[u8; 4], o: &mut [f32; 1]| {
-            o[0] = f32::from_le_bytes(*b);
-        }),
-        GgmlType::F16 => each(bytes, out, |b: &[u8; 2], o: &mut [f32; 1]| {
-            o[0] = f16::from_le_bytes(*b).to_f32();
-        }),
-        GgmlType::BF16 => each(bytes, out, |b: &[u8; 2], o: &mut [f32; 1]| {
-            o[0] = bf16::from_le_bytes(*b).to_f32();
-        }),
-        GgmlType::Q8_0 => each(bytes, out, q8_0),
-        GgmlType::Q5_K => each(bytes, out, q5_k),
-        GgmlType::Q6_K => each(bytes, out, q6_k),
-        GgmlType::IQ2_XXS => each(bytes, out, iq2_xxs),
-        GgmlType::IQ2_XS => each(bytes, out, iq2_xs),
-        GgmlType::IQ1_M => each(bytes, out, iq1_m),
-        _ => return Err(QuantError::Unsupported(kind)),
-    }
+    decode(bytes, out);
     Ok(())
 }
 
