@@ -1,5 +1,7 @@
 //! What the reference `model.py` computed, as `testdata/generate.py` wrote it.
 
+use crate::deepseek41::attention::AttentionWeights;
+use crate::deepseek41::compressor::CompressorWeights;
 use crate::deepseek41::config::Config;
 use crate::gguf::{GgmlType, Gguf};
 use crate::matrix::Matrix;
@@ -19,6 +21,31 @@ impl Reference {
     /// The settings of the model in the file.
     pub fn config(&self) -> Config {
         Config::from_metadata(self.0.metadata()).unwrap()
+    }
+
+    /// Layer `layer`'s attention weights in the model in the file.
+    pub fn attention_weights(&self, layer: usize) -> AttentionWeights<'_> {
+        let name = |part: &str| format!("blk.{layer}.{part}.weight");
+        AttentionWeights {
+            q_a: self.matrix(&name("attn_q_a")),
+            q_norm: self.floats(&name("attn_q_a_norm")),
+            q_b: self.matrix(&name("attn_q_b")),
+            kv: self.matrix(&name("attn_kv")),
+            kv_norm: self.floats(&name("attn_kv_a_norm")),
+            out_a: self.stack(&name("attn_output_a")),
+            out_b: self.matrix(&name("attn_output_b")),
+            sinks: self.floats(&name("attn_sinks")),
+        }
+    }
+
+    /// Layer `layer`'s compressor weights in the model in the file, which pools `ratio` tokens.
+    pub fn compressor_weights(&self, layer: usize, ratio: usize) -> CompressorWeights<'_> {
+        let name = |part: &str| format!("blk.{layer}.attn_compressor_{part}.weight");
+        CompressorWeights {
+            kv: self.matrix(&name("kv")),
+            gate: (ratio > 1).then(|| self.matrix(&name("gate"))),
+            norm: self.floats(&name("norm")),
+        }
     }
 
     /// The tensor `name` as a matrix.

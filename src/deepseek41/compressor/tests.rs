@@ -1,4 +1,4 @@
-use super::{Compressor, CompressorWeights, Pending};
+use super::{Compressor, Pending};
 use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::tokens::Position;
@@ -28,13 +28,7 @@ fn compressor<'a>(
     layer: usize,
     ratio: usize,
 ) -> Compressor<'a> {
-    let name = |part: &str| format!("blk.{layer}.attn_compressor_{part}.weight");
-    let weights = CompressorWeights {
-        kv: tiny.matrix(&name("kv")),
-        gate: (ratio > 1).then(|| tiny.matrix(&name("gate"))),
-        norm: tiny.floats(&name("norm")),
-    };
-    Compressor::new(weights, config, layer)
+    Compressor::new(tiny.compressor_weights(layer, ratio), config, layer)
 }
 
 /// The latents and keys of `input` fed from position 0 in chunks of `chunks` tokens, each flattened.

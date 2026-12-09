@@ -1,4 +1,4 @@
-use super::{Attention, AttentionWeights, Window};
+use super::{Attention, Window};
 use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::tokens::Position;
@@ -6,18 +6,7 @@ use proptest::prelude::*;
 
 /// Layer `layer` of the tiny model.
 fn attention<'a>(tiny: &'a Reference, config: &Config, layer: usize) -> Attention<'a> {
-    let name = |part: &str| format!("blk.{layer}.{part}.weight");
-    let weights = AttentionWeights {
-        q_a: tiny.matrix(&name("attn_q_a")),
-        q_norm: tiny.floats(&name("attn_q_a_norm")),
-        q_b: tiny.matrix(&name("attn_q_b")),
-        kv: tiny.matrix(&name("attn_kv")),
-        kv_norm: tiny.floats(&name("attn_kv_a_norm")),
-        out_a: tiny.stack(&name("attn_output_a")),
-        out_b: tiny.matrix(&name("attn_output_b")),
-        sinks: tiny.floats(&name("attn_sinks")),
-    };
-    Attention::new(weights, config, layer)
+    Attention::new(tiny.attention_weights(layer), config, layer)
 }
 
 /// The tiny model's window layers.
