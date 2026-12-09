@@ -592,6 +592,19 @@ def stacked(prefixes):
     return {name: torch.stack(values) for name, values in records.items() if name.startswith(prefixes)}
 
 
+def prefill_matches_decode(m, tokens, logits, split):
+    """Whether the reference gives a prefilled chunk and the tokens after it the logits it gives
+    tokens fed one at a time."""
+    fresh = model.Transformer(TINY).float()
+    fresh.load_state_dict(m.state_dict())
+    got = [fresh(tokens[:, :split], 0)[1][0]]
+    got += [fresh(tokens[:, p : p + 1], p)[1][0] for p in range(split, TOKENS)]
+    want = torch.stack(logits[split - 1 :])
+    worst = float(((torch.stack(got) - want).abs() / want.abs().clamp_min(1)).max())
+    assert worst < 1e-5, worst
+    return worst
+
+
 def run_tiny():
     g = torch.Generator().manual_seed(43)
     m, token_map = build(g)
@@ -602,9 +615,10 @@ def run_tiny():
             layer.attn.compressor.layer_id = i
         if layer.attn.indexer is not None:
             layer.attn.indexer.layer_id = i
+    logits = []
     for position in range(TOKENS):
         running["position"] = position
-        m(tokens[:, position : position + 1], position)
+        logits.append(m(tokens[:, position : position + 1], position)[1][0].clone())
     running["position"] = None
     assert min(closest.values()) >= MARGIN, closest
     write("hyper.gguf", stacked(("blk.", "collapse.", "expand.")))
@@ -623,6 +637,8 @@ def run_tiny():
             indexer[f"indexer.{i}.keys"] = layer.attn.indexer.k_cache[0, : TOKENS // layer.attn.compress_ratio]
     write("indexer.gguf", indexer)
     write("engram.gguf", stacked(("engram.",)))
+    write("model.gguf", {"model.tokens": tokens[0].int(), "model.logits": torch.stack(logits)})
+    print("prefill against decode, worst:", prefill_matches_decode(m, tokens, logits, split=11))
 
 
 write("ops.gguf", ops())

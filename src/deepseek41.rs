@@ -10,6 +10,7 @@ pub(crate) mod fixture;
 pub mod hyper;
 pub mod indexer;
 pub mod load;
+pub mod model;
 pub mod moe;
 pub mod rope;
 pub mod rounding;

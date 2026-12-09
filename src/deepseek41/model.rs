@@ -1,0 +1,219 @@
+//! The DeepSeek-V4.1 model: runs a sequence's tokens through every block and gives each the
+//! logits of the token after it.
+
+#[cfg(test)]
+mod tests;
+
+use crate::deepseek41::attention::{Attention, Handoff, Memory};
+use crate::deepseek41::config::Config;
+use crate::deepseek41::engram::{Engram, Lookback, NgramHash};
+use crate::deepseek41::hyper::{HyperConnection, Mix, collapse};
+use crate::deepseek41::load::{LoadError, Loader, Sublayer};
+use crate::deepseek41::moe::Moe;
+use crate::gguf::Gguf;
+use crate::matrix::Matrix;
+use crate::ops::rms_norm;
+use crate::tokens::{Position, TokenId};
+
+/// A DeepSeek-V4.1 model, its weights read in place from its GGUF files.
+#[derive(Debug)]
+pub struct Model<'a> {
+    config: Config,
+    embedding: Matrix<'a>,
+    blocks: Vec<Block<'a>>,
+    norm: Vec<f32>,
+    head: Matrix<'a>,
+    ngrams: Option<NgramHash>,
+}
+
+/// One layer: the engram's lookup where the layer has one, then attention and the experts, each
+/// between hyper-connections.
+#[derive(Debug)]
+struct Block<'a> {
+    engram: Option<Engram<'a>>,
+    attention_hyper: HyperConnection<'a>,
+    attention_norm: Vec<f32>,
+    attention: Attention<'a>,
+    moe_hyper: HyperConnection<'a>,
+    moe_norm: Vec<f32>,
+    moe: Moe<'a>,
+}
+
+/// What a sequence keeps between its chunks.
+#[derive(Clone, Debug)]
+pub struct Sequence {
+    memory: Memory,
+    lookback: Lookback,
+    /// The position of the sequence's next token.
+    next: Position,
+}
+
+impl<'a> Model<'a> {
+    /// The model in `gguf`, which `config` describes.
+    ///
+    /// # Errors
+    ///
+    /// [`LoadError`] naming the tensor at fault.
+    pub fn load(gguf: &'a Gguf, config: Config) -> Result<Self, LoadError> {
+        let loader = Loader::new(gguf, config.clone());
+        let ngrams = loader.ngram_hash()?;
+        let block = |layer| {
+            let (attention_norm, moe_norm) = loader.norms(layer)?;
+            Ok(Block {
+                engram: match &ngrams {
+                    Some(ngrams) => loader.engram(layer, ngrams)?,
+                    None => None,
+                },
+                attention_hyper: loader.hyper(layer, Sublayer::Attention)?,
+                attention_norm,
+                attention: loader.attention(layer)?,
+                moe_hyper: loader.hyper(layer, Sublayer::FeedForward)?,
+                moe_norm,
+                moe: loader.moe(layer)?,
+            })
+        };
+        let blocks = (0..config.layers.len())
+            .map(block)
+            .collect::<Result<_, LoadError>>()?;
+        let (norm, head) = loader.head()?;
+        Ok(Self {
+            embedding: loader.embedding()?,
+            blocks,
+            norm,
+            head,
+            ngrams,
+            config,
+        })
+    }
+
+    /// A sequence that holds no tokens yet.
+    #[must_use]
+    pub fn sequence(&self) -> Sequence {
+        Sequence {
+            memory: Memory::new(&self.config),
+            lookback: Lookback::default(),
+            next: Position(0),
+        }
+    }
+
+    /// How many tokens the model knows.
+    #[must_use]
+    pub fn vocab(&self) -> usize {
+        self.head.rows()
+    }
+
+    /// Feeds `tokens` to `sequence` and gives each the logits of the token after it, `vocab` per
+    /// token.
+    ///
+    /// # Panics
+    ///
+    /// When a token is outside the vocabulary or `sequence` is not of this model.
+    pub fn forward(&self, tokens: &[TokenId], sequence: &mut Sequence) -> Vec<f32> {
+        let (dim, copies) = (self.config.dim, self.config.hyper.copies);
+        let mut stream = vec![0.0; tokens.len() * copies * dim];
+        for (token, copies) in tokens.iter().zip(stream.chunks_exact_mut(copies * dim)) {
+            let (first, rest) = copies.split_at_mut(dim);
+            self.embedding.row(token.0 as usize, first);
+            for copy in rest.chunks_exact_mut(dim) {
+                copy.copy_from_slice(first);
+            }
+        }
+        let hashes = self
+            .ngrams
+            .as_ref()
+            .map(|n| n.hash(tokens, &mut sequence.lookback));
+        // The first attention reads the first copy alone.
+        let mut pre = vec![0.0; tokens.len() * copies];
+        pre.iter_mut()
+            .step_by(copies)
+            .for_each(|weight| *weight = 1.0);
+        let mut handoff = Handoff::new(tokens.len());
+        for block in &self.blocks {
+            if let Some(engram) = &block.engram {
+                engram.apply(
+                    hashes.as_ref().expect("a model with an engram hashes"),
+                    &mut stream,
+                );
+            }
+            pre = block.forward(
+                &mut stream,
+                &pre,
+                sequence.next,
+                &mut sequence.memory,
+                &mut handoff,
+                &self.config,
+            );
+        }
+        let x = collapsed(&stream, &pre, copies, &self.norm, self.config.norm_eps);
+        let mut logits = vec![0.0; tokens.len() * self.vocab()];
+        self.head.apply(&x, &mut logits);
+        let fed = u32::try_from(tokens.len()).expect("chunks fit in u32");
+        sequence.next = Position(sequence.next.0 + fed);
+        logits
+    }
+}
+
+impl Block<'_> {
+    /// Runs the tokens of `stream` through attention, its copies collapsed by `pre`, then through
+    /// the experts; gives the weights that collapse the copies for the next block.
+    fn forward(
+        &self,
+        stream: &mut [f32],
+        pre: &[f32],
+        start: Position,
+        memory: &mut Memory,
+        handoff: &mut Handoff,
+        config: &Config,
+    ) -> Vec<f32> {
+        let (copies, eps) = (config.hyper.copies, config.norm_eps);
+        let attention_mixes = self.attention_hyper.mix(stream);
+        let x = collapsed(stream, pre, copies, &self.attention_norm, eps);
+        let mut out = vec![0.0; x.len()];
+        self.attention.forward(&x, start, memory, handoff, &mut out);
+        expand(&attention_mixes, &out, stream);
+        let moe_mixes = self.moe_hyper.mix(stream);
+        // The experts read the copies as attention's coefficients collapse them.
+        let x = collapsed(stream, &pres(&attention_mixes), copies, &self.moe_norm, eps);
+        self.moe.apply(&x, &mut out);
+        expand(&moe_mixes, &out, stream);
+        pres(&moe_mixes)
+    }
+}
+
+/// Each token's `pre` weights, in turn.
+fn pres(mixes: &[Mix]) -> Vec<f32> {
+    mixes.iter().flat_map(Mix::pre).copied().collect()
+}
+
+/// Each token's `copies` copies in `stream` collapsed by its weights in `pre`, then normalized by
+/// `weight`.
+fn collapsed(stream: &[f32], pre: &[f32], copies: usize, weight: &[f32], eps: f32) -> Vec<f32> {
+    let dim = weight.len();
+    let mut one = vec![0.0; dim];
+    let mut out = vec![0.0; stream.len() / copies];
+    let per_token = stream
+        .chunks_exact(copies * dim)
+        .zip(pre.chunks_exact(copies))
+        .zip(out.chunks_exact_mut(dim));
+    for ((token, pre), out) in per_token {
+        collapse(token, pre, &mut one);
+        rms_norm(&one, weight, eps, out);
+    }
+    out
+}
+
+/// Writes each token's new copies into `stream`: its sublayer output in `out` and its old copies,
+/// mixed as `mixes` give.
+fn expand(mixes: &[Mix], out: &[f32], stream: &mut [f32]) {
+    let dim = out.len() / mixes.len();
+    let width = stream.len() / mixes.len();
+    let mut residual = vec![0.0; width];
+    let per_token = mixes
+        .iter()
+        .zip(out.chunks_exact(dim))
+        .zip(stream.chunks_exact_mut(width));
+    for ((mix, x), copies) in per_token {
+        residual.copy_from_slice(copies);
+        mix.expand(x, &residual, copies);
+    }
+}
