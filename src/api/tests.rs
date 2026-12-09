@@ -1,19 +1,32 @@
 use super::{ApiKey, router};
+use crate::chat::ChatTemplate;
 use crate::engine::{Engine, Event, Job, QueueDepth};
 use crate::openai::{ChatCompletionRequest, Content, FinishReason, Message, ModelId};
+use crate::prompt::Prompter;
 use crate::server::runtime;
-use crate::tokens::TokenCount;
+use crate::tokenizer::fixture::{TOKENIZER, tokenizer};
+use crate::tokens::{TokenCount, TokenId};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use proptest::collection::vec;
 use proptest::prelude::*;
 use serde_json::{Value, json};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use tower::ServiceExt;
 
 const MODEL: &str = "test-model";
+
+/// Each message's text in turn, after the sentence start.
+const TEMPLATE: &str = "{{ bos_token }}{% for m in messages %}{{ m.content }}{% endfor %}";
+
+/// An engine handle for a model that reads `context` tokens.
+fn handle(context: u32, depth: usize) -> (Engine, mpsc::Receiver<Job>) {
+    let template = ChatTemplate::new(TEMPLATE.into(), "<｜begin▁of▁sentence｜>", "").unwrap();
+    let prompter = Prompter::new(template, Arc::new(tokenizer()), TokenCount(context));
+    Engine::new(ModelId(MODEL.into()), prompter, QueueDepth(depth))
+}
 
 fn finish(reason: FinishReason, prompt: u32, completion: u32) -> Event {
     Event::Finish {
@@ -23,13 +36,24 @@ fn finish(reason: FinishReason, prompt: u32, completion: u32) -> Event {
     }
 }
 
-/// An engine thread that answers every job with `events`, and hands each request on to the test.
-fn engine(events: Vec<Event>) -> (Engine, mpsc::Receiver<ChatCompletionRequest>) {
-    let (engine, jobs) = Engine::new(ModelId(MODEL.into()), QueueDepth(8));
+/// An engine thread that answers every job with `events`, and hands each request and its prompt
+/// on to the test.
+fn engine(
+    events: Vec<Event>,
+) -> (
+    Engine,
+    mpsc::Receiver<(ChatCompletionRequest, Vec<TokenId>)>,
+) {
+    let (engine, jobs) = handle(1000, 8);
     let (seen, requests) = mpsc::channel();
     thread::spawn(move || {
-        for Job { request, reply } in jobs {
-            seen.send(request).unwrap();
+        for Job {
+            request,
+            prompt,
+            reply,
+        } in jobs
+        {
+            seen.send((request, prompt)).unwrap();
             for event in &events {
                 if !reply.send(event.clone()) {
                     break;
@@ -76,7 +100,7 @@ fn json_of(text: &str) -> Value {
 
 #[tokio::test]
 async fn models_lists_the_loaded_model() {
-    let (engine, _jobs) = Engine::new(ModelId(MODEL.into()), QueueDepth(1));
+    let (engine, _jobs) = handle(1000, 1);
     let models = Request::get("/v1/models").body(Body::empty()).unwrap();
     let (status, body) = call(router(Some(engine), None), models).await;
     assert_eq!(status, StatusCode::OK);
@@ -114,7 +138,9 @@ async fn completion_joins_the_engines_text() {
         json!({"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5})
     );
 
-    let request = requests.recv().unwrap();
+    let (request, prompt) = requests.recv().unwrap();
+    let rendered = TOKENIZER.encode("<｜begin▁of▁sentence｜>Hi").unwrap();
+    assert_eq!(prompt, rendered);
     assert_eq!(
         request.messages,
         [Message::User {
@@ -200,15 +226,27 @@ async fn completion_without_a_model_is_unavailable() {
 
 #[tokio::test]
 async fn completion_with_a_full_queue_is_unavailable() {
-    let (engine, _jobs) = Engine::new(ModelId(MODEL.into()), QueueDepth(0));
+    let (engine, _jobs) = handle(1000, 0);
     let (status, error) = call(router(Some(engine), None), chat(&json!({}))).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(json_of(&error)["error"]["type"], "server_error");
 }
 
 #[tokio::test]
+async fn a_prompt_the_model_cannot_take_is_a_bad_request() {
+    // With no room in the queue, only a refusal before queueing answers 400.
+    let (engine, _jobs) = handle(2, 0);
+    let (status, error) = call(router(Some(engine), None), chat(&json!({}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let error = json_of(&error);
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(message.contains("no room for an answer"), "{message}");
+}
+
+#[tokio::test]
 async fn completion_from_a_stopped_engine_is_a_server_error() {
-    let (engine, jobs) = Engine::new(ModelId(MODEL.into()), QueueDepth(1));
+    let (engine, jobs) = handle(1000, 1);
     drop(jobs);
     let (status, error) = call(router(Some(engine), None), chat(&json!({}))).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
@@ -233,7 +271,7 @@ async fn engine_stopping_mid_answer_is_a_server_error() {
 
 #[tokio::test]
 async fn engine_learns_when_a_streaming_client_goes() {
-    let (engine, jobs) = Engine::new(ModelId(MODEL.into()), QueueDepth(1));
+    let (engine, jobs) = handle(1000, 1);
     let response = router(Some(engine), None)
         .oneshot(chat(&json!({"stream": true})))
         .await

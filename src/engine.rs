@@ -1,7 +1,8 @@
 //! The boundary between the HTTP layer and the engine thread.
 
 use crate::openai::{ChatCompletionRequest, FinishReason, ModelId};
-use crate::tokens::TokenCount;
+use crate::prompt::{PromptError, Prompter};
+use crate::tokens::{TokenCount, TokenId};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -26,6 +27,8 @@ pub enum Event {
 #[derive(Debug)]
 pub struct Job {
     pub request: ChatCompletionRequest,
+    /// The conversation's tokens, ending where the answer begins.
+    pub prompt: Vec<TokenId>,
     pub reply: Reply,
 }
 
@@ -44,6 +47,8 @@ impl Reply {
 /// Why the engine did not take a job.
 #[derive(Debug, thiserror::Error)]
 pub enum SubmitError {
+    #[error(transparent)]
+    Prompt(#[from] PromptError),
     #[error("the server is busy, try again later")]
     Full,
     #[error("the engine has stopped")]
@@ -51,18 +56,24 @@ pub enum SubmitError {
 }
 
 /// The HTTP layer's handle on the engine.
-#[derive(Debug)]
 pub struct Engine {
     model: ModelId,
+    prompter: Prompter,
     jobs: SyncSender<Job>,
 }
 
 impl Engine {
-    /// A handle on the engine serving `model`, and the queue the engine thread takes jobs from.
+    /// A handle on the engine serving `model`, whose conversations `prompter` turns into tokens,
+    /// and the queue the engine thread takes jobs from.
     #[must_use]
-    pub fn new(model: ModelId, depth: QueueDepth) -> (Self, Receiver<Job>) {
+    pub fn new(model: ModelId, prompter: Prompter, depth: QueueDepth) -> (Self, Receiver<Job>) {
         let (jobs, queue) = sync_channel(depth.0);
-        (Self { model, jobs }, queue)
+        let engine = Self {
+            model,
+            prompter,
+            jobs,
+        };
+        (engine, queue)
     }
 
     /// The model the engine has loaded.
@@ -71,20 +82,24 @@ impl Engine {
         &self.model
     }
 
-    /// Queues `request` without waiting, and returns the receiver for its events.
+    /// Turns `request` into a job and queues it without waiting, and returns the receiver for its
+    /// events.
     ///
     /// # Errors
     ///
+    /// [`SubmitError::Prompt`] when the conversation cannot be given to the model,
     /// [`SubmitError::Full`] when the queue is full, [`SubmitError::Stopped`] when the engine has
     /// stopped taking jobs.
     pub fn submit(
         &self,
         request: ChatCompletionRequest,
     ) -> Result<UnboundedReceiver<Event>, SubmitError> {
+        let prompt = self.prompter.prompt(&request.messages)?;
         let (reply, events) = unbounded_channel();
         self.jobs
             .try_send(Job {
                 request,
+                prompt,
                 reply: Reply(reply),
             })
             .map_err(|err| match err {

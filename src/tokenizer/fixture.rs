@@ -25,8 +25,12 @@ pub struct Case {
 pub static VOCABULARY: LazyLock<Vocabulary> =
     LazyLock::new(|| serde_json::from_str(include_str!("testdata/vocabulary.json")).unwrap());
 
-pub static TOKENIZER: LazyLock<Tokenizer> =
-    LazyLock::new(|| Tokenizer::from_metadata(&metadata(|_| {})).unwrap());
+pub static TOKENIZER: LazyLock<Tokenizer> = LazyLock::new(tokenizer);
+
+/// The tokenizer of the fixture vocabulary.
+pub fn tokenizer() -> Tokenizer {
+    Tokenizer::from_metadata(&metadata(|_| {})).unwrap()
+}
 
 pub fn strings(values: &[String]) -> Value {
     Value::Array(values.iter().cloned().map(Value::String).collect())

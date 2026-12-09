@@ -10,6 +10,7 @@ pub mod gguf;
 pub mod matrix;
 pub mod openai;
 pub mod ops;
+pub mod prompt;
 pub mod quant;
 pub mod sampler;
 pub mod server;
