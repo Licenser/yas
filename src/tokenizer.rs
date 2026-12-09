@@ -299,4 +299,6 @@ fn ints(metadata: &Metadata, key: &str) -> Result<Vec<i32>, MetadataError> {
 }
 
 #[cfg(test)]
+pub(crate) mod fixture;
+#[cfg(test)]
 mod tests;

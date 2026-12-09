@@ -1,55 +1,9 @@
+use super::fixture::{TOKENIZER, VOCABULARY, metadata, strings};
 use super::{Tokenizer, TokenizerError};
-use crate::gguf::{Metadata, MetadataError, Value};
+use crate::gguf::{MetadataError, Value};
 use crate::tokens::TokenId;
 use proptest::collection::vec;
 use proptest::prelude::*;
-use serde::Deserialize;
-use std::sync::LazyLock;
-
-/// A vocabulary in GGUF's form, and how Hugging Face's tokenizers handles texts with it under
-/// DeepSeek-V4.1's pre-tokenizer and decoder, written by `testdata/generate.py`.
-#[derive(Deserialize)]
-struct Vocabulary {
-    tokens: Vec<String>,
-    types: Vec<i32>,
-    merges: Vec<String>,
-    cases: Vec<Case>,
-}
-
-#[derive(Deserialize)]
-struct Case {
-    text: String,
-    ids: Vec<u32>,
-    decoded: String,
-}
-
-static VOCABULARY: LazyLock<Vocabulary> =
-    LazyLock::new(|| serde_json::from_str(include_str!("testdata/vocabulary.json")).unwrap());
-
-static TOKENIZER: LazyLock<Tokenizer> =
-    LazyLock::new(|| Tokenizer::from_metadata(&metadata(|_| {})).unwrap());
-
-fn strings(values: &[String]) -> Value {
-    Value::Array(values.iter().cloned().map(Value::String).collect())
-}
-
-/// The fixture vocabulary's metadata, as `change` leaves it.
-fn metadata(change: impl FnOnce(&mut Vec<(&'static str, Value)>)) -> Metadata {
-    let mut pairs = vec![
-        ("tokenizer.ggml.model", Value::String("gpt2".into())),
-        ("tokenizer.ggml.pre", Value::String("joyai-llm".into())),
-        ("tokenizer.ggml.tokens", strings(&VOCABULARY.tokens)),
-        (
-            "tokenizer.ggml.token_type",
-            Value::Array(VOCABULARY.types.iter().copied().map(Value::I32).collect()),
-        ),
-        ("tokenizer.ggml.merges", strings(&VOCABULARY.merges)),
-        ("tokenizer.ggml.bos_token_id", Value::U32(0)),
-        ("tokenizer.ggml.eos_token_id", Value::U32(1)),
-    ];
-    change(&mut pairs);
-    pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
-}
 
 fn set(pairs: &mut [(&'static str, Value)], key: &str, value: Value) {
     pairs.iter_mut().find(|(k, _)| *k == key).unwrap().1 = value;
