@@ -3,6 +3,7 @@
 use clap::Parser;
 use std::process::ExitCode;
 use tracing_subscriber::EnvFilter;
+use yas::api;
 use yas::cli::Cli;
 use yas::server::{self, ServeError};
 
@@ -28,7 +29,8 @@ fn run(cli: &Cli) -> Result<(), ServeError> {
     server::runtime()?.block_on(async {
         let listener = server::bind(cli.addr()).await?;
         tracing::info!("listening on {}", cli.addr());
-        server::serve(listener, None, ctrl_c()).await
+        let routes = api::router(None, cli.api_key().cloned());
+        server::serve(listener, routes, ctrl_c()).await
     })
 }
 

@@ -1,4 +1,4 @@
-use super::router;
+use super::{ApiKey, router};
 use crate::engine::{Engine, Event, Job, QueueDepth};
 use crate::openai::{ChatCompletionRequest, Content, FinishReason, Message, ModelId};
 use crate::server::runtime;
@@ -78,7 +78,7 @@ fn json_of(text: &str) -> Value {
 async fn models_lists_the_loaded_model() {
     let (engine, _jobs) = Engine::new(ModelId(MODEL.into()), QueueDepth(1));
     let models = Request::get("/v1/models").body(Body::empty()).unwrap();
-    let (status, body) = call(router(Some(engine)), models).await;
+    let (status, body) = call(router(Some(engine), None), models).await;
     assert_eq!(status, StatusCode::OK);
     let list = json_of(&body);
     assert_eq!(list["data"].as_array().unwrap().len(), 1);
@@ -89,7 +89,7 @@ async fn models_lists_the_loaded_model() {
 #[tokio::test]
 async fn models_is_empty_without_a_model() {
     let models = Request::get("/v1/models").body(Body::empty()).unwrap();
-    let (status, body) = call(router(None), models).await;
+    let (status, body) = call(router(None, None), models).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json_of(&body)["data"], json!([]));
 }
@@ -101,7 +101,7 @@ async fn completion_joins_the_engines_text() {
         Event::Text("lo".into()),
         finish(FinishReason::Length, 3, 2),
     ]);
-    let (status, body) = call(router(Some(engine)), chat(&json!({"max_tokens": 2}))).await;
+    let (status, body) = call(router(Some(engine), None), chat(&json!({"max_tokens": 2}))).await;
     assert_eq!(status, StatusCode::OK);
     let completion = json_of(&body);
     assert_eq!(completion["model"], MODEL);
@@ -127,7 +127,7 @@ async fn completion_joins_the_engines_text() {
 #[tokio::test]
 async fn completions_get_distinct_ids() {
     let (engine, _requests) = engine(vec![finish(FinishReason::Stop, 1, 0)]);
-    let app = router(Some(engine));
+    let app = router(Some(engine), None);
     let (_, first) = call(app.clone(), chat(&json!({}))).await;
     let (_, second) = call(app, chat(&json!({}))).await;
     let (first, second) = (json_of(&first), json_of(&second));
@@ -143,7 +143,7 @@ async fn stream_sends_role_text_finish_and_usage_then_done() {
         finish(FinishReason::Stop, 3, 2),
     ]);
     let request = chat(&json!({"stream": true, "stream_options": {"include_usage": true}}));
-    let (status, body) = call(router(Some(engine)), request).await;
+    let (status, body) = call(router(Some(engine), None), request).await;
     assert_eq!(status, StatusCode::OK);
 
     let data = sse_data(&body);
@@ -182,7 +182,7 @@ async fn bad_requests_are_refused_with_the_reason() {
             "temperature",
         ),
     ] {
-        let (status, error) = call(router(None), post(body)).await;
+        let (status, error) = call(router(None, None), post(body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         let error = json_of(&error);
         assert_eq!(error["error"]["type"], "invalid_request_error", "{body}");
@@ -193,7 +193,7 @@ async fn bad_requests_are_refused_with_the_reason() {
 
 #[tokio::test]
 async fn completion_without_a_model_is_unavailable() {
-    let (status, error) = call(router(None), chat(&json!({}))).await;
+    let (status, error) = call(router(None, None), chat(&json!({}))).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(json_of(&error)["error"]["type"], "server_error");
 }
@@ -201,7 +201,7 @@ async fn completion_without_a_model_is_unavailable() {
 #[tokio::test]
 async fn completion_with_a_full_queue_is_unavailable() {
     let (engine, _jobs) = Engine::new(ModelId(MODEL.into()), QueueDepth(0));
-    let (status, error) = call(router(Some(engine)), chat(&json!({}))).await;
+    let (status, error) = call(router(Some(engine), None), chat(&json!({}))).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(json_of(&error)["error"]["type"], "server_error");
 }
@@ -210,7 +210,7 @@ async fn completion_with_a_full_queue_is_unavailable() {
 async fn completion_from_a_stopped_engine_is_a_server_error() {
     let (engine, jobs) = Engine::new(ModelId(MODEL.into()), QueueDepth(1));
     drop(jobs);
-    let (status, error) = call(router(Some(engine)), chat(&json!({}))).await;
+    let (status, error) = call(router(Some(engine), None), chat(&json!({}))).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(json_of(&error)["error"]["type"], "server_error");
 }
@@ -218,7 +218,7 @@ async fn completion_from_a_stopped_engine_is_a_server_error() {
 #[tokio::test]
 async fn engine_stopping_mid_answer_is_a_server_error() {
     let (engine, _requests) = engine(vec![Event::Text("Hel".into())]);
-    let app = router(Some(engine));
+    let app = router(Some(engine), None);
 
     let (status, error) = call(app.clone(), chat(&json!({}))).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
@@ -234,7 +234,7 @@ async fn engine_stopping_mid_answer_is_a_server_error() {
 #[tokio::test]
 async fn engine_learns_when_a_streaming_client_goes() {
     let (engine, jobs) = Engine::new(ModelId(MODEL.into()), QueueDepth(1));
-    let response = router(Some(engine))
+    let response = router(Some(engine), None)
         .oneshot(chat(&json!({"stream": true})))
         .await
         .unwrap();
@@ -264,7 +264,7 @@ proptest! {
         events.push(finish(reason, prompt, completion));
         let (plain, streamed) = runtime().unwrap().block_on(async {
             let (engine, _requests) = engine(events);
-            let app = router(Some(engine));
+            let app = router(Some(engine), None);
             let (_, plain) = call(app.clone(), chat(&json!({}))).await;
             let stream = json!({"stream": true, "stream_options": {"include_usage": include_usage}});
             let (_, streamed) = call(app, chat(&stream)).await;
@@ -296,5 +296,99 @@ proptest! {
         } else {
             prop_assert!(usages.is_empty());
         }
+    }
+}
+
+const KEY: &str = "sk-test-key";
+
+fn api_key(text: &str) -> ApiKey {
+    text.parse().unwrap()
+}
+
+fn models_with(authorization: Option<&str>) -> Request<Body> {
+    let mut request = Request::get("/v1/models");
+    if let Some(authorization) = authorization {
+        request = request.header("authorization", authorization);
+    }
+    request.body(Body::empty()).unwrap()
+}
+
+#[tokio::test]
+async fn requests_without_the_key_are_unauthorized() {
+    let app = router(None, Some(api_key(KEY)));
+    let mut requests: Vec<(String, Request<Body>)> = [
+        None,
+        Some("Bearer wrong"),
+        Some("Basic sk-test-key"),
+        Some("sk-test-key"),
+        Some("Bearer"),
+        Some("Bearer "),
+        Some("Bearer sk-test-ke"),
+        Some("Bearer sk-test-key2"),
+    ]
+    .into_iter()
+    .map(|authorization| (format!("{authorization:?}"), models_with(authorization)))
+    .collect();
+    requests.push(("chat completion".into(), chat(&json!({}))));
+
+    for (name, request) in requests {
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{name}");
+        assert_eq!(response.headers()["www-authenticate"], "Bearer", "{name}");
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let error: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error"]["type"], "invalid_request_error", "{name}");
+        assert_eq!(error["error"]["code"], "invalid_api_key", "{name}");
+    }
+}
+
+#[tokio::test]
+async fn requests_with_the_key_are_served() {
+    let app = router(None, Some(api_key(KEY)));
+    for authorization in [
+        "Bearer sk-test-key",
+        "bearer sk-test-key",
+        "BEARER sk-test-key",
+    ] {
+        let (status, _) = call(app.clone(), models_with(Some(authorization))).await;
+        assert_eq!(status, StatusCode::OK, "{authorization}");
+    }
+}
+
+#[test]
+fn an_empty_api_key_is_refused() {
+    assert!("".parse::<ApiKey>().is_err());
+}
+
+#[test]
+fn the_api_key_stays_out_of_debug_output() {
+    assert!(!format!("{:?}", api_key(KEY)).contains(KEY));
+}
+
+/// A token as a client might send it for `key`: the key itself, a near miss, or anything.
+fn presented(key: String) -> impl Strategy<Value = String> {
+    let truncated = key[..key.len() - 1].to_owned();
+    let extended = key.clone();
+    prop_oneof![
+        Just(key),
+        Just(truncated),
+        "[!-~]".prop_map(move |extra| format!("{extended}{extra}")),
+        "[!-~]{1,40}",
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// Only the exact key gets a request through.
+    #[test]
+    fn only_the_exact_key_is_served(
+        (key, token) in "[!-~]{1,40}".prop_flat_map(|key| (Just(key.clone()), presented(key))),
+    ) {
+        let status = runtime().unwrap().block_on(async {
+            let app = router(None, Some(api_key(&key)));
+            call(app, models_with(Some(&format!("Bearer {token}")))).await.0
+        });
+        prop_assert_eq!(status == StatusCode::OK, token == key, "{}", status);
     }
 }

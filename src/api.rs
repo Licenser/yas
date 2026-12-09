@@ -7,16 +7,21 @@ use crate::openai::{
     FinishReason, Model, ModelId, ModelList, Role, UnixSeconds, Usage,
 };
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Request, State};
 use axum::http::StatusCode;
+use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
+use axum::middleware::{self, Next};
 use axum::response::sse::{self, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
+use std::fmt;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+use subtle::ConstantTimeEq;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 /// The owner `/v1/models` names for the loaded model.
@@ -29,17 +34,76 @@ struct Api {
     completions: AtomicU64,
 }
 
-/// The API's routes, answered by `engine`; while there is none, completions answer 503.
-pub fn router(engine: Option<Engine>) -> Router {
+/// The API's routes, answered by `engine` (503 while there is none) and guarded by `key` if set.
+pub fn router(engine: Option<Engine>, key: Option<ApiKey>) -> Router {
     let api = Api {
         engine,
         started: now(),
         completions: AtomicU64::new(0),
     };
-    Router::new()
+    let routes = Router::new()
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
-        .with_state(Arc::new(api))
+        .with_state(Arc::new(api));
+    match key {
+        Some(key) => routes.layer(middleware::from_fn_with_state(key, authorize)),
+        None => routes,
+    }
+}
+
+/// The key clients send as a Bearer token.
+#[derive(Clone)]
+pub struct ApiKey(Arc<str>);
+
+/// An API key given as an empty string.
+#[derive(Debug, thiserror::Error)]
+#[error("the API key must not be empty")]
+pub struct EmptyApiKey;
+
+impl FromStr for ApiKey {
+    type Err = EmptyApiKey;
+
+    fn from_str(key: &str) -> Result<Self, Self::Err> {
+        if key.is_empty() {
+            Err(EmptyApiKey)
+        } else {
+            Ok(Self(key.into()))
+        }
+    }
+}
+
+/// Keeps the key out of logs.
+impl fmt::Debug for ApiKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ApiKey(..)")
+    }
+}
+
+impl ApiKey {
+    /// Compares in constant time for a given length, so timing reveals nothing of the key's content.
+    fn matches(&self, token: &str) -> bool {
+        self.0.as_bytes().ct_eq(token.as_bytes()).into()
+    }
+}
+
+/// Serves a request only when it carries `key` as its Bearer token.
+async fn authorize(State(key): State<ApiKey>, request: Request, next: Next) -> Response {
+    let token = request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(bearer_token);
+    if token.is_some_and(|token| key.matches(token)) {
+        next.run(request).await
+    } else {
+        ApiError::Unauthorized.into_response()
+    }
+}
+
+/// The token of an `Authorization: Bearer <token>` header; the scheme is case-insensitive.
+fn bearer_token(authorization: &str) -> Option<&str> {
+    let (scheme, token) = authorization.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("bearer").then_some(token)
 }
 
 async fn models(State(api): State<Arc<Api>>) -> Json<ModelList> {
@@ -231,6 +295,8 @@ fn chunks(
 enum ApiError {
     #[error("{0}")]
     BadRequest(String),
+    #[error("the request needs a valid API key as its Bearer token")]
+    Unauthorized,
     #[error("no model is loaded")]
     NoModel,
     #[error(transparent)]
@@ -243,6 +309,7 @@ impl ApiError {
     fn status(&self) -> StatusCode {
         match self {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+            Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::NoModel | Self::Submit(SubmitError::Full) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Submit(SubmitError::Stopped) | Self::Interrupted => {
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -251,16 +318,17 @@ impl ApiError {
     }
 
     fn body(&self) -> ErrorResponse {
-        let kind = match self {
-            Self::BadRequest(_) => ErrorKind::InvalidRequestError,
-            Self::NoModel | Self::Submit(_) | Self::Interrupted => ErrorKind::ServerError,
+        let (kind, code) = match self {
+            Self::BadRequest(_) => (ErrorKind::InvalidRequestError, None),
+            Self::Unauthorized => (ErrorKind::InvalidRequestError, Some("invalid_api_key")),
+            Self::NoModel | Self::Submit(_) | Self::Interrupted => (ErrorKind::ServerError, None),
         };
         ErrorResponse {
             error: ErrorBody {
                 message: self.to_string(),
                 kind,
                 param: None,
-                code: None,
+                code,
             },
         }
     }
@@ -272,7 +340,12 @@ impl IntoResponse for ApiError {
         if status == StatusCode::INTERNAL_SERVER_ERROR {
             tracing::error!("{self}");
         }
-        (status, Json(self.body())).into_response()
+        let body = Json(self.body());
+        match self {
+            // RFC 6750 asks a 401 to name the scheme the client should use.
+            Self::Unauthorized => (status, [(WWW_AUTHENTICATE, "Bearer")], body).into_response(),
+            _ => (status, body).into_response(),
+        }
     }
 }
 
