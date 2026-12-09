@@ -2,6 +2,7 @@
 //! `inference/model.py` published with the model.
 
 pub mod attention;
+pub mod compressor;
 pub mod config;
 #[cfg(test)]
 pub(crate) mod fixture;

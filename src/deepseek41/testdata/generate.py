@@ -475,6 +475,11 @@ def record_attention(attention, args, result):
         records[f"attn.{attention.layer_id}.{part}"].append(value[0, 0].clone())
 
 
+def record_compressor(compressor, args, result):
+    if result is not None:
+        records[f"compressor.{compressor.layer_id}.latents"].append(result[0, 0].clone())
+
+
 # Clamped expert activations, to show the tests reach every clamp.
 clamped = defaultdict(int)
 
@@ -491,6 +496,7 @@ record_calls(model.Block, "hc_pre", record_collapse)
 record_calls(model.Block, "hc_post", record_expand)
 record_calls(model.MoE, "forward", record_moe)
 record_calls(model.Attention, "forward", record_attention, positions=TOKENS)
+record_calls(model.Compressor, "forward", record_compressor, positions=TOKENS)
 record_calls(model.Expert, "forward", count_clamps)
 
 
@@ -503,6 +509,9 @@ def run_tiny():
     m, token_map = build(g)
     write_tiny(m, token_map)
     tokens = torch.randint(0, VOCAB, (1, TOKENS), generator=g)
+    for i, layer in enumerate(m.layers):
+        if layer.attn.compressor is not None:
+            layer.attn.compressor.layer_id = i
     for position in range(TOKENS):
         running["position"] = position
         m(tokens[:, position : position + 1], position)
@@ -510,7 +519,12 @@ def run_tiny():
     write("hyper.gguf", stacked(("blk.", "collapse.", "expand.")))
     assert len(clamped) == 3 and all(clamped.values()), clamped
     write("moe.gguf", stacked(("moe.",)))
+    for i, layer in enumerate(m.layers):
+        if layer.attn.compressor is not None:
+            rows = layer.attn.compress_kv_cache[0, : TOKENS // layer.attn.compress_ratio]
+            records[f"compressor.{i}.keys"].extend(rows.clone())
     write("attention.gguf", stacked(("attn.",)))
+    write("compressor.gguf", stacked(("compressor.",)))
 
 
 write("ops.gguf", ops())
