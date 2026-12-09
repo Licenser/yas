@@ -6,7 +6,17 @@ mod tests;
 use crate::gguf::GgmlType;
 use crate::ops::dot;
 use crate::quant::{Decode, decoder};
+use rayon::prelude::*;
+use std::cell::RefCell;
 use std::fmt;
+
+/// Tasks per pool thread, so threads that finish early take work from slow ones.
+const TASKS_PER_THREAD: usize = 4;
+
+thread_local! {
+    /// A decoded row, reused across products on this thread.
+    static ROW: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+}
 
 /// `rows` rows of `cols` values, each row a run of whole blocks of one type.
 #[derive(Clone, Copy)]
@@ -136,7 +146,8 @@ impl<'a> Matrix<'a> {
         (self.decode)(&self.bytes[start..start + self.row_bytes], out);
     }
 
-    /// Multiplies each token in `x`, `cols` values each, by the matrix into `out`, `rows` each.
+    /// Multiplies each token in `x`, `cols` values each, by the matrix into `out`, `rows` each;
+    /// the rows are spread over the global thread pool.
     ///
     /// # Panics
     ///
@@ -145,13 +156,38 @@ impl<'a> Matrix<'a> {
         assert!(x.len().is_multiple_of(self.cols), "tokens of {}", self.cols);
         let tokens = x.len() / self.cols;
         assert_eq!(out.len(), tokens * self.rows, "{tokens} outputs");
-        let mut row = vec![0.0; self.cols];
-        for r in 0..self.rows {
-            self.row(r, &mut row);
-            for (t, token) in x.chunks_exact(self.cols).enumerate() {
-                out[t * self.rows + r] = dot(&row, token);
+        if tokens == 1 {
+            self.by_row(x, out);
+            return;
+        }
+        let mut by_row = vec![0.0; out.len()];
+        self.by_row(x, &mut by_row);
+        for (r, products) in by_row.chunks_exact(tokens).enumerate() {
+            for (t, &product) in products.iter().enumerate() {
+                out[t * self.rows + r] = product;
             }
         }
+    }
+
+    /// Fills `out` with each row's products, one per token, in tasks of consecutive rows.
+    fn by_row(&self, x: &[f32], out: &mut [f32]) {
+        let tokens = x.len() / self.cols;
+        let rows_per_task = self
+            .rows
+            .div_ceil(rayon::current_num_threads() * TASKS_PER_THREAD);
+        out.par_chunks_mut(rows_per_task * tokens)
+            .enumerate()
+            .for_each(|(task, out)| {
+                ROW.with_borrow_mut(|row| {
+                    row.resize(self.cols, 0.0);
+                    for (i, products) in out.chunks_exact_mut(tokens).enumerate() {
+                        self.row(task * rows_per_task + i, row);
+                        for (product, token) in products.iter_mut().zip(x.chunks_exact(self.cols)) {
+                            *product = dot(row, token);
+                        }
+                    }
+                });
+            });
     }
 }
 

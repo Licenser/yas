@@ -13,5 +13,6 @@ pub mod quant;
 pub mod sampler;
 pub mod server;
 pub mod stop;
+pub mod threads;
 pub mod tokenizer;
 pub mod tokens;
