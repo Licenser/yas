@@ -1,0 +1,8 @@
+[profile.default]
+# The whole suite must finish within 10 s, so a test still running after 10 s is stuck and is killed.
+slow-timeout = { period = "5s", terminate-after = 2 }
+
+# The properties that run the model take longest, so they start first.
+[[profile.default.overrides]]
+filter = 'test(/^deepseek41::(attention|model)::/)'
+priority = 50

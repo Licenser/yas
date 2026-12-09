@@ -6,3 +6,4 @@
 - Write idiomatic Rust.
 - Keep unit tests in their own file (`src/foo/tests.rs`, declared with `#[cfg(test)] mod tests;`), apart from the code.
 - Test our code, not that a library works.
+- Run the tests with `cargo nextest run`.
