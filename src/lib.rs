@@ -10,5 +10,6 @@ pub mod openai;
 pub mod quant;
 pub mod sampler;
 pub mod server;
+pub mod stop;
 pub mod tokenizer;
 pub mod tokens;
