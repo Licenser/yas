@@ -105,6 +105,16 @@ fn out_of_range() -> impl Strategy<Value = (&'static str, f32)> {
 }
 
 proptest! {
+    /// Messages are written in the form they were read in, `developer` under its older name.
+    #[test]
+    fn messages_are_written_as_read((json, message) in message()) {
+        let mut expected = json;
+        if expected["role"] == "developer" {
+            expected["role"] = json!("system");
+        }
+        prop_assert_eq!(written(&message), expected);
+    }
+
     #[test]
     fn requests_read_as_written(
         messages in vec(message(), 0..6),

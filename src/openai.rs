@@ -127,7 +127,7 @@ pub enum Stop {
 }
 
 /// One message of the conversation, told apart by `role`.
-#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "role", rename_all = "lowercase")]
 pub enum Message {
     /// Instructions for the model; OpenAI's newer name for the role is `developer`.
@@ -145,7 +145,7 @@ pub enum Message {
 }
 
 /// Message text: a string, or a list of parts.
-#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum Content {
     Text(String),
@@ -153,7 +153,7 @@ pub enum Content {
 }
 
 /// One part of a message.
-#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentPart {
     Text { text: String },
