@@ -423,15 +423,17 @@ def value_type(value):
 
 # Records of what the reference computes inside the model, by name, one entry per call.
 records = defaultdict(list)
-recording = {"on": False}
+# The position of the token running, while the model runs.
+running = {"position": None}
 
 
-def record_calls(cls, method, record):
+def record_calls(cls, method, record, positions=4):
+    """Records calls to `method` for the first `positions` tokens."""
     original = getattr(cls, method)
 
     def wrapper(self, *args, **kwargs):
         result = original(self, *args, **kwargs)
-        if recording["on"]:
+        if running["position"] is not None and running["position"] < positions:
             record(self, args, result)
         return result
 
@@ -468,6 +470,11 @@ def record_moe(moe, args, result):
         records[f"moe.{moe.layer_id}.{part}"].append(value[0].clone())
 
 
+def record_attention(attention, args, result):
+    for part, value in [("input", args[0]), ("output", result)]:
+        records[f"attn.{attention.layer_id}.{part}"].append(value[0, 0].clone())
+
+
 # Clamped expert activations, to show the tests reach every clamp.
 clamped = defaultdict(int)
 
@@ -483,6 +490,7 @@ record_calls(model.Block, "hc_mixes", record_mixes)
 record_calls(model.Block, "hc_pre", record_collapse)
 record_calls(model.Block, "hc_post", record_expand)
 record_calls(model.MoE, "forward", record_moe)
+record_calls(model.Attention, "forward", record_attention, positions=TOKENS)
 record_calls(model.Expert, "forward", count_clamps)
 
 
@@ -496,12 +504,13 @@ def run_tiny():
     write_tiny(m, token_map)
     tokens = torch.randint(0, VOCAB, (1, TOKENS), generator=g)
     for position in range(TOKENS):
-        recording["on"] = position < 4
+        running["position"] = position
         m(tokens[:, position : position + 1], position)
-    recording["on"] = False
+    running["position"] = None
     write("hyper.gguf", stacked(("blk.", "collapse.", "expand.")))
     assert len(clamped) == 3 and all(clamped.values()), clamped
     write("moe.gguf", stacked(("moe.",)))
+    write("attention.gguf", stacked(("attn.",)))
 
 
 write("ops.gguf", ops())
