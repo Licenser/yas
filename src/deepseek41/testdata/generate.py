@@ -526,6 +526,22 @@ def record_compressor(compressor, args, result):
         records[f"compressor.{compressor.layer_id}.latents"].append(result[0, 0].clone())
 
 
+# Each index layer's picks and the candidate source's mask, by position; -1 and 0 pad them.
+picks = {}
+candidates = {}
+
+
+def record_indexer(indexer, args, result):
+    position, offset = running["position"], args[4]
+    chosen = result[0, 0] - offset
+    picks.setdefault(indexer.layer_id, torch.full((TOKENS, TINY.index_topk), -1, dtype=torch.int32))
+    picks[indexer.layer_id][position, : len(chosen)] = chosen
+    if indexer.is_candidate_source:
+        mask = model.shared_attn.candidates[0, 0]
+        candidates.setdefault(indexer.layer_id, torch.zeros(TOKENS, TOKENS, dtype=torch.int32))
+        candidates[indexer.layer_id][position, : len(mask)] = mask.int()
+
+
 # Clamped expert activations, to show the tests reach every clamp.
 clamped = defaultdict(int)
 
@@ -543,6 +559,7 @@ record_calls(model.Block, "hc_post", record_expand)
 record_calls(model.MoE, "forward", record_moe)
 record_calls(model.Attention, "forward", record_attention, positions=TOKENS)
 record_calls(model.Compressor, "forward", record_compressor, positions=TOKENS)
+record_calls(model.Indexer, "forward", record_indexer, positions=TOKENS)
 record_calls(model.Expert, "forward", count_clamps)
 
 
@@ -558,6 +575,8 @@ def run_tiny():
     for i, layer in enumerate(m.layers):
         if layer.attn.compressor is not None:
             layer.attn.compressor.layer_id = i
+        if layer.attn.indexer is not None:
+            layer.attn.indexer.layer_id = i
     for position in range(TOKENS):
         running["position"] = position
         m(tokens[:, position : position + 1], position)
@@ -572,6 +591,12 @@ def run_tiny():
             records[f"compressor.{i}.keys"].extend(rows.clone())
     write("attention.gguf", stacked(("attn.",)))
     write("compressor.gguf", stacked(("compressor.",)))
+    indexer = {f"indexer.{i}.picks": value for i, value in picks.items()}
+    indexer |= {f"indexer.{i}.candidates": value for i, value in candidates.items()}
+    for i, layer in enumerate(m.layers):
+        if layer.attn.indexer is not None and layer.attn.indexer.owns_k:
+            indexer[f"indexer.{i}.keys"] = layer.attn.indexer.k_cache[0, : TOKENS // layer.attn.compress_ratio]
+    write("indexer.gguf", indexer)
 
 
 write("ops.gguf", ops())

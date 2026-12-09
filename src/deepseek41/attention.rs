@@ -1,10 +1,13 @@
 //! Attention: every query head of a token attends over one shared key, which is also the value,
-//! for each recent token in a sliding window.
+//! for each recent token in a sliding window and, in compressed layers, for some groups of
+//! earlier tokens that an indexer picks.
 
 #[cfg(test)]
 mod tests;
 
+use crate::deepseek41::compressor::{Compressor, CompressorWeights, Pending};
 use crate::deepseek41::config::{self, AttentionSizes, Config};
+use crate::deepseek41::indexer::{Indexer, IndexerWeights};
 use crate::deepseek41::rope::{Rope, Rotation};
 use crate::deepseek41::rounding;
 use crate::matrix::Matrix;
@@ -35,22 +38,135 @@ pub struct AttentionWeights<'a> {
 #[derive(Debug)]
 pub struct Attention<'a> {
     weights: AttentionWeights<'a>,
+    layer: usize,
     sizes: AttentionSizes,
     rope: Rope,
     norm_eps: f32,
     scale: f32,
+    /// Present at compressed layers.
+    reach: Option<Reach<'a>>,
+}
+
+/// How a compressed layer reaches past its window.
+#[derive(Debug)]
+struct Reach<'a> {
+    ratio: usize,
+    /// The layer whose compressed keys this one reads: itself when it compresses.
+    source: usize,
+    compressor: Option<Compressor<'a>>,
+    indexer: Option<Indexer<'a>>,
+}
+
+impl<'a> Reach<'a> {
+    /// The reach of layer `layer`, when it is a compressed layer.
+    fn new(
+        compressor: Option<CompressorWeights<'a>>,
+        indexer: Option<IndexerWeights<'a>>,
+        config: &Config,
+        layer: usize,
+    ) -> Option<Self> {
+        let config::Attention::Compressed {
+            ratio,
+            compresses,
+            indexer: role,
+        } = config.layers[layer].attention
+        else {
+            assert!(compressor.is_none() && indexer.is_none(), "a window layer");
+            return None;
+        };
+        assert_eq!(compressor.is_some(), compresses, "compressor");
+        assert_eq!(indexer.is_some(), role.is_some(), "indexer");
+        let compresses_at = |l: &usize| {
+            matches!(
+                config.layers[*l].attention,
+                config::Attention::Compressed {
+                    compresses: true,
+                    ..
+                }
+            )
+        };
+        Some(Self {
+            ratio,
+            source: (0..=layer)
+                .rev()
+                .find(compresses_at)
+                .expect("a layer that compresses"),
+            compressor: compressor.map(|w| Compressor::new(w, config, layer)),
+            indexer: indexer.map(|w| Indexer::new(w, config, layer)),
+        })
+    }
+}
+
+/// What a sequence keeps in attention between its tokens: each layer's window, and the keys of
+/// each layer that compresses.
+#[derive(Clone, Debug)]
+pub struct Memory {
+    windows: Vec<Window>,
+    compressed: Vec<Option<CompressedKeys>>,
+}
+
+/// The keys a compressing layer has written for a sequence, a row per group, and the group it is
+/// filling.
+#[derive(Clone, Debug)]
+struct CompressedKeys {
+    pending: Pending,
+    /// What attention reads.
+    keys: Vec<f32>,
+    /// What indexers read.
+    index_keys: Vec<f32>,
+}
+
+/// What a chunk's tokens hand from a layer to the layers after it.
+#[derive(Clone, Debug)]
+pub struct Handoff {
+    /// Each token's compressed positions, as the last indexer picked them.
+    picks: Vec<Vec<usize>>,
+    /// Each token's candidate blocks, as the candidate source kept them.
+    candidates: Vec<Vec<usize>>,
+}
+
+impl Memory {
+    #[must_use]
+    pub fn new(config: &Config) -> Self {
+        let compressed = config.layers.iter().map(|layer| match layer.attention {
+            config::Attention::Compressed {
+                ratio,
+                compresses: true,
+                ..
+            } => Some(CompressedKeys {
+                pending: Pending::new(ratio, config.attention.head_dim),
+                keys: Vec::new(),
+                index_keys: Vec::new(),
+            }),
+            _ => None,
+        });
+        Self {
+            windows: vec![Window::new(&config.attention); config.layers.len()],
+            compressed: compressed.collect(),
+        }
+    }
+}
+
+impl Handoff {
+    /// An empty handoff for a chunk of `tokens`.
+    #[must_use]
+    pub fn new(tokens: usize) -> Self {
+        Self {
+            picks: vec![Vec::new(); tokens],
+            candidates: vec![Vec::new(); tokens],
+        }
+    }
 }
 
 /// The keys of a sequence's last `window` tokens at one layer, in a ring.
 #[derive(Clone, Debug)]
-pub struct Window {
+struct Window {
     keys: Vec<f32>,
     head_dim: usize,
 }
 
 impl Window {
-    #[must_use]
-    pub fn new(sizes: &AttentionSizes) -> Self {
+    fn new(sizes: &AttentionSizes) -> Self {
         Self {
             keys: vec![0.0; sizes.window * sizes.head_dim],
             head_dim: sizes.head_dim,
@@ -72,13 +188,20 @@ impl Window {
 }
 
 impl<'a> Attention<'a> {
-    /// Layer `layer`'s attention, rotating by the frequencies of its kind of layer.
+    /// Layer `layer`'s attention, rotating by the frequencies of its kind of layer, with a
+    /// compressor at layers that compress and an indexer at layers that index.
     ///
     /// # Panics
     ///
-    /// When the weights do not fit `config`'s sizes.
+    /// When the weights do not fit `config`'s sizes and the layer's role.
     #[must_use]
-    pub fn new(weights: AttentionWeights<'a>, config: &Config, layer: usize) -> Self {
+    pub fn new(
+        weights: AttentionWeights<'a>,
+        compressor: Option<CompressorWeights<'a>>,
+        indexer: Option<IndexerWeights<'a>>,
+        config: &Config,
+        layer: usize,
+    ) -> Self {
         let sizes = &config.attention;
         let (heads, head_dim, rank) = (sizes.heads, sizes.head_dim, sizes.out_rank);
         let shapes = [
@@ -129,13 +252,15 @@ impl<'a> Attention<'a> {
         assert_eq!(weights.q_norm.len(), sizes.q_rank, "q_norm");
         assert_eq!(weights.kv_norm.len(), head_dim, "kv_norm");
         assert_eq!(weights.sinks.len(), heads, "sinks");
-        let rope = match config.layers[layer].attention {
-            config::Attention::Window => Rope::new(sizes.rope_dim, config.rope.window_theta, None),
-            config::Attention::Compressed { .. } => Rope::new(
+        let reach = Reach::new(compressor, indexer, config, layer);
+        let rope = if reach.is_some() {
+            Rope::new(
                 sizes.rope_dim,
                 config.rope.compressed_theta,
                 Some(&config.rope.yarn),
-            ),
+            )
+        } else {
+            Rope::new(sizes.rope_dim, config.rope.window_theta, None)
         };
         #[expect(clippy::cast_precision_loss, reason = "head widths are small")]
         #[expect(
@@ -145,20 +270,31 @@ impl<'a> Attention<'a> {
         let scale = (head_dim as f64).powf(-0.5) as f32;
         Self {
             weights,
+            layer,
             sizes: sizes.clone(),
             rope,
             norm_eps: config.norm_eps,
             scale,
+            reach,
         }
     }
 
     /// Attends the tokens of `x`, at positions from `start` on, in order, each after its key joins
-    /// the `window`; writes each token's output into `out`.
+    /// the window; writes each token's output into `out`. A compressed layer also attends to the
+    /// groups its indexer picks, or the last indexer picked for the token, as `handoff` carries.
     ///
     /// # Panics
     ///
-    /// When `x` is not whole tokens or `out` differs from it in length.
-    pub fn forward(&self, x: &[f32], start: Position, window: &mut Window, out: &mut [f32]) {
+    /// When `x` is not whole tokens, `out` differs from it in length, `handoff` is not for as many
+    /// tokens, or `memory` is not for this model.
+    pub fn forward(
+        &self,
+        x: &[f32],
+        start: Position,
+        memory: &mut Memory,
+        handoff: &mut Handoff,
+        out: &mut [f32],
+    ) {
         let AttentionSizes {
             heads,
             head_dim,
@@ -171,6 +307,7 @@ impl<'a> Attention<'a> {
             "whole tokens"
         );
         let tokens = x.len() / dim;
+        assert_eq!(handoff.picks.len(), tokens, "a handoff per token");
         let rotations: Vec<Rotation> = (start.0..)
             .take(tokens)
             .map(|p| self.rope.at(Position(p)))
@@ -192,6 +329,16 @@ impl<'a> Attention<'a> {
             rounding::fp8(key);
         }
 
+        if let Some(compressor) = self.reach.as_ref().and_then(|r| r.compressor.as_ref()) {
+            let cache = memory.compressed[self.layer]
+                .as_mut()
+                .expect("memory for this model");
+            self.compress(compressor, x, start, cache);
+        }
+        let indexer = self.reach.as_ref().and_then(|r| r.indexer.as_ref());
+        let index_queries = indexer.map(|i| i.queries(&low_rank, x, start));
+
+        let window = &mut memory.windows[self.layer];
         let mut heads_out = vec![0.0; queries.len()];
         let per_token = queries
             .chunks_exact(heads * head_dim)
@@ -202,7 +349,24 @@ impl<'a> Attention<'a> {
         {
             let position = start.0 as usize + t;
             window.slot(position).copy_from_slice(key);
-            let keys: Vec<&[f32]> = window.keys(position).collect();
+            let mut keys: Vec<&[f32]> = window.keys(position).collect();
+            if let Some(reach) = &self.reach {
+                let cache = memory.compressed[reach.source]
+                    .as_ref()
+                    .expect("memory for this model");
+                // A group is visible once its last token has passed.
+                let visible = (position + 1) / reach.ratio;
+                if let (Some(indexer), Some(queries)) = (indexer, &index_queries) {
+                    handoff.picks[t] = if visible == 0 {
+                        Vec::new()
+                    } else {
+                        let candidates = &mut handoff.candidates[t];
+                        indexer.pick(queries.token(t), &cache.index_keys, visible, candidates)
+                    };
+                }
+                let group = |g: &usize| &cache.keys[g * head_dim..(g + 1) * head_dim];
+                keys.extend(handoff.picks[t].iter().map(group));
+            }
             self.attend(query, &keys, out);
             for head in out.chunks_exact_mut(head_dim) {
                 rotations[t].undo(&mut head[tail..]);
@@ -210,6 +374,28 @@ impl<'a> Attention<'a> {
             rounding::fp8(out);
         }
         self.project_out(&heads_out, out);
+    }
+
+    /// Feeds a chunk to the compressor and keeps the keys of the groups it completes.
+    fn compress(
+        &self,
+        compressor: &Compressor,
+        x: &[f32],
+        start: Position,
+        cache: &mut CompressedKeys,
+    ) {
+        let made = compressor.compress(x, start, &mut cache.pending);
+        if made.is_empty() {
+            return;
+        }
+        let first = cache.keys.len() / self.sizes.head_dim;
+        let latents: Vec<f32> = made.iter().flat_map(|c| c.latent.iter().copied()).collect();
+        for compressed in made {
+            cache.keys.extend(compressed.key);
+        }
+        let indexer = self.reach.as_ref().and_then(|r| r.indexer.as_ref());
+        let indexer = indexer.expect("layers that compress index");
+        cache.index_keys.extend(indexer.keys(&latents, first));
     }
 
     /// `matrix · x` for each token, each row normalized and scaled by `weight`.

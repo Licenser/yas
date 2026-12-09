@@ -3,6 +3,7 @@
 use crate::deepseek41::attention::AttentionWeights;
 use crate::deepseek41::compressor::CompressorWeights;
 use crate::deepseek41::config::Config;
+use crate::deepseek41::indexer::{IndexerWeights, KeyWeights};
 use crate::gguf::{GgmlType, Gguf};
 use crate::matrix::Matrix;
 use std::path::Path;
@@ -45,6 +46,20 @@ impl Reference {
             kv: self.matrix(&name("kv")),
             gate: (ratio > 1).then(|| self.matrix(&name("gate"))),
             norm: self.floats(&name("norm")),
+        }
+    }
+
+    /// Layer `layer`'s indexer weights in the model in the file, with the key weights of a layer
+    /// that compresses when `owns_keys`.
+    pub fn indexer_weights(&self, layer: usize, owns_keys: bool) -> IndexerWeights<'_> {
+        let name = |part: &str| format!("blk.{layer}.indexer.{part}.weight");
+        IndexerWeights {
+            q_b: self.matrix(&name("attn_q_b")),
+            proj: self.matrix(&name("proj")),
+            keys: owns_keys.then(|| KeyWeights {
+                project: self.matrix(&name("attn_k")),
+                norm: self.floats(&name("k_norm")),
+            }),
         }
     }
 
