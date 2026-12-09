@@ -1,12 +1,16 @@
-use super::{Engram, Lookback, NgramHash};
+use super::{Lookback, NgramHash};
 use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::{Reference, assert_close};
+use crate::deepseek41::load::Loader;
 use crate::tokens::TokenId;
 use proptest::prelude::*;
 
 /// The tiny model's n-gram hash.
 fn ngram_hash(tiny: &Reference, config: &Config) -> NgramHash {
-    NgramHash::new(tiny.hash_tables(), config.engram.as_ref().unwrap())
+    Loader::new(tiny.gguf(), config.clone())
+        .ngram_hash()
+        .unwrap()
+        .unwrap()
 }
 
 /// The rows of `tokens` hashed a chunk of `chunks` tokens at a time; per token, per engram
@@ -62,7 +66,8 @@ fn lookups_match_the_reference() {
     let tokens = tokens(&reference);
     let width = config.hyper.copies * config.dim;
     for layer in [1, 4] {
-        let engram = Engram::new(tiny.engram_weights(layer), &config, layer);
+        let engram = Loader::new(tiny.gguf(), config.clone()).engram(layer, &ngrams);
+        let engram = engram.unwrap().unwrap();
         let mut stream = reference.floats(&format!("engram.{layer}.input"));
         let mut lookback = Lookback::default();
         let mut start = 0;
@@ -99,7 +104,7 @@ proptest! {
         let mut lookback = Lookback::default();
         let _ = ngrams.hash(&tokens, &mut lookback);
         prop_assert_eq!(lookback.0.len(), tokens.len().min(ngrams.max_ngram - 1));
-        let tables = [1, 4].map(|layer| tiny.engram_weights(layer).table.rows());
+        let tables = [0, 1].map(|index| ngrams.reach(index));
         let per_layer = alone.len() / tokens.len() / tables.len();
         for (i, row) in alone.iter().enumerate() {
             let table = tables[i / per_layer % tables.len()];

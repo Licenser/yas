@@ -86,6 +86,23 @@ impl NgramHash {
         }
     }
 
+    /// How many rows engram layer `index`'s table needs to hold every row its hashes reach.
+    ///
+    /// # Panics
+    ///
+    /// When `index` is not one of the tables' engram layers.
+    #[must_use]
+    pub fn reach(&self, index: usize) -> usize {
+        let cols = (self.max_ngram - 1) * self.heads;
+        let primes = &self.tables.primes[index * cols..][..cols];
+        let offsets = &self.tables.offsets[index * cols..][..cols];
+        let ends = primes
+            .iter()
+            .zip(offsets)
+            .map(|(p, o)| p.saturating_add(*o));
+        usize::try_from(ends.max().unwrap_or(0)).expect("rows are non-negative")
+    }
+
     /// The rows of the n-grams that end at each of `tokens`, which follow those in `lookback`;
     /// the tokens join `lookback`.
     ///

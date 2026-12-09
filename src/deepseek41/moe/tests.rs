@@ -1,6 +1,7 @@
 use super::{Expert, ExpertId, Moe, Router, score};
 use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::fixture::{Reference, assert_close};
+use crate::deepseek41::load::Loader;
 use crate::gguf::GgmlType;
 use crate::matrix::Matrix;
 use proptest::collection::vec;
@@ -8,22 +9,19 @@ use proptest::prelude::*;
 
 /// Layer `layer` of the tiny model.
 fn layer<'a>(tiny: &'a Reference, config: &Config, layer: usize) -> Moe<'a> {
-    let name = |part: &str| format!("blk.{layer}.{part}.weight");
-    let limits = &config.layers[layer];
-    let expert = |kind: &str, limit| {
-        let part = |role: &str| tiny.matrix(&name(&format!("ffn_{role}_{kind}")));
-        Expert::new(part("gate"), part("up"), part("down"), limit)
-    };
-    let experts = tiny
-        .stack(&name("ffn_gate_exps"))
-        .into_iter()
-        .zip(tiny.stack(&name("ffn_up_exps")))
-        .zip(tiny.stack(&name("ffn_down_exps")))
-        .map(|((gate, up), down)| Expert::new(gate, up, down, limits.swiglu_limit))
-        .collect();
-    let bias = tiny.floats(&format!("blk.{layer}.exp_probs_b.bias"));
-    let router = Router::new(tiny.matrix(&name("ffn_gate_inp")), bias, &config.moe);
-    Moe::new(router, experts, expert("shexp", limits.shared_swiglu_limit))
+    Loader::new(tiny.gguf(), config.clone()).moe(layer).unwrap()
+}
+
+#[test]
+fn the_loader_limits_routed_and_shared_experts_apart() {
+    let tiny = Reference::open("tiny.gguf");
+    let mut config = tiny.config();
+    let routed = config.layers[0].swiglu_limit;
+    config.layers[0].shared_swiglu_limit = routed + 1.0;
+    let moe = Loader::new(tiny.gguf(), config).moe(0).unwrap();
+    let limits: Vec<u32> = moe.experts.iter().map(|e| e.limit.to_bits()).collect();
+    assert_eq!(limits, vec![routed.to_bits(); moe.experts.len()]);
+    assert_eq!(moe.shared.limit.to_bits(), (routed + 1.0).to_bits());
 }
 
 #[test]

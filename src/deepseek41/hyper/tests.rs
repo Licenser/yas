@@ -1,6 +1,7 @@
 use super::{HyperConnection, Mix, collapse};
 use crate::deepseek41::config::Hyper;
 use crate::deepseek41::fixture::{Reference, assert_close};
+use crate::deepseek41::load::{Loader, Sublayer};
 use crate::gguf::GgmlType;
 use crate::matrix::Matrix;
 use proptest::collection::vec;
@@ -31,16 +32,13 @@ fn mixes_match_the_reference() {
     let tiny = Reference::open("tiny.gguf");
     let config = tiny.config();
     let reference = Reference::open("hyper.gguf");
+    let loader = Loader::new(tiny.gguf(), config.clone());
     for layer in 0..config.layers.len() {
-        for kind in ["attn", "ffn"] {
-            let weight = |part: &str| format!("blk.{layer}.hc_{kind}_{part}.weight");
-            let hyper = HyperConnection::new(
-                tiny.matrix(&weight("fn")),
-                tiny.floats(&weight("base")),
-                tiny.floats(&weight("scale")).try_into().unwrap(),
-                &config.hyper,
-                config.norm_eps,
-            );
+        for (sublayer, kind) in [
+            (Sublayer::Attention, "attn"),
+            (Sublayer::FeedForward, "ffn"),
+        ] {
+            let hyper = loader.hyper(layer, sublayer).unwrap();
             let case = |part: &str| reference.floats(&format!("blk.{layer}.hc_{kind}.{part}"));
             let mixes = hyper.mix(&case("input"));
             let part =
