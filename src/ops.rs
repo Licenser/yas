@@ -25,21 +25,32 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
+/// The mean of the squares of `x`, summed in f64.
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "vector lengths are far below 2^52"
+)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the reference normalizes in f32"
+)]
+pub fn mean_square(x: &[f32]) -> f32 {
+    let squares: f64 = x.iter().map(|v| f64::from(*v) * f64::from(*v)).sum();
+    (squares / x.len() as f64) as f32
+}
+
 /// `x` scaled to a root mean square of one, then by `weight`, into `out`.
 pub fn rms_norm(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
     debug_assert!(x.len() == weight.len() && x.len() == out.len());
-    let squares: f64 = x.iter().map(|v| f64::from(*v) * f64::from(*v)).sum();
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "vector lengths are far below 2^52"
-    )]
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the reference normalizes in f32"
-    )]
-    let mean = (squares / x.len() as f64) as f32;
-    let scale = 1.0 / (mean + eps).sqrt();
+    let scale = 1.0 / (mean_square(x) + eps).sqrt();
     for ((out, x), weight) in out.iter_mut().zip(x).zip(weight) {
         *out = weight * (x * scale);
     }
+}
+
+/// The logistic function.
+#[must_use]
+pub fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
 }

@@ -6,6 +6,7 @@ mod tests;
 
 use crate::deepseek41::config::Hyper;
 use crate::matrix::Matrix;
+use crate::ops::sigmoid;
 
 /// The weights that derive a sublayer's coefficients from the stream it reads.
 #[derive(Debug)]
@@ -137,10 +138,6 @@ fn normalize_targets(comb: &mut [f32], copies: usize, eps: f32) {
             .step_by(copies)
             .for_each(|v| *v /= total + eps);
     }
-}
-
-fn sigmoid(x: f32) -> f32 {
-    1.0 / (1.0 + (-x).exp())
 }
 
 impl Mix {
