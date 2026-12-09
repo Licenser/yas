@@ -1,0 +1,266 @@
+//! The engram: hashes the n-grams that end at each token into rows of a table, and adds what
+//! those rows hold to each copy of the residual stream, as far as the copy matches it.
+
+#[cfg(test)]
+mod tests;
+
+use crate::deepseek41::config::{Config, EngramSizes};
+use crate::matrix::Matrix;
+use crate::ops::{mean_square, sigmoid};
+use crate::tokens::TokenId;
+
+/// The smallest magnitude the gate's signed square root takes, as the reference trains with.
+const GATE_FLOOR: f32 = 1e-6;
+
+/// The tables that turn n-grams into rows of each engram layer's table.
+#[derive(Clone, Debug)]
+pub struct HashTables {
+    /// Each token's id among the tokens that normalize alike.
+    pub token_map: Vec<u32>,
+    /// Per engram layer, an odd multiplier per token of the longest n-gram.
+    pub multipliers: Vec<i64>,
+    /// Per engram layer, n-gram length and head: how many rows its range holds.
+    pub primes: Vec<i64>,
+    /// Per engram layer, n-gram length and head: the first row of its range.
+    pub offsets: Vec<i64>,
+}
+
+/// Hashes the n-grams that end at each token into the rows each engram layer reads.
+#[derive(Debug)]
+pub struct NgramHash {
+    tables: HashTables,
+    /// The id that stands in for tokens before the sequence starts.
+    pad: i64,
+    max_ngram: usize,
+    heads: usize,
+    layers: usize,
+}
+
+/// The ids of a sequence's last tokens, oldest first, as far back as the longest n-gram reaches.
+#[derive(Clone, Debug, Default)]
+pub struct Lookback(Vec<i64>);
+
+/// The rows each engram layer reads for a chunk's tokens.
+#[derive(Clone, Debug)]
+pub struct Hashes {
+    /// Per engram layer, per token, a row per n-gram length and head.
+    rows: Vec<usize>,
+    tokens: usize,
+    cols: usize,
+}
+
+impl Hashes {
+    /// The rows engram layer `index` reads, `cols` per token.
+    fn layer(&self, index: usize) -> &[usize] {
+        let width = self.tokens * self.cols;
+        &self.rows[index * width..(index + 1) * width]
+    }
+}
+
+impl NgramHash {
+    /// A hasher over `tables`, laid out for `sizes`.
+    ///
+    /// # Panics
+    ///
+    /// When the tables do not fit `sizes` or each other.
+    #[must_use]
+    pub fn new(tables: HashTables, sizes: &EngramSizes) -> Self {
+        let max_ngram = sizes.max_ngram;
+        let layers = tables.multipliers.len() / max_ngram;
+        let cols = (max_ngram - 1) * sizes.heads;
+        assert!(
+            layers > 0 && tables.multipliers.len() == layers * max_ngram,
+            "multipliers"
+        );
+        assert_eq!(tables.primes.len(), layers * cols, "primes");
+        assert_eq!(tables.offsets.len(), layers * cols, "offsets");
+        assert!(tables.primes.iter().all(|p| *p > 0), "primes");
+        assert!(tables.offsets.iter().all(|o| *o >= 0), "offsets");
+        let pad = tables.token_map[sizes.pad.0 as usize];
+        Self {
+            tables,
+            pad: i64::from(pad),
+            max_ngram,
+            heads: sizes.heads,
+            layers,
+        }
+    }
+
+    /// The rows of the n-grams that end at each of `tokens`, which follow those in `lookback`;
+    /// the tokens join `lookback`.
+    ///
+    /// # Panics
+    ///
+    /// When a token is outside the vocabulary.
+    #[must_use]
+    pub fn hash(&self, tokens: &[TokenId], lookback: &mut Lookback) -> Hashes {
+        let cols = (self.max_ngram - 1) * self.heads;
+        let mut rows = vec![0; self.layers * tokens.len() * cols];
+        let mut ngram = vec![0; self.max_ngram];
+        for (t, token) in tokens.iter().enumerate() {
+            ngram[0] = i64::from(self.tables.token_map[token.0 as usize]);
+            let earlier = &lookback.0;
+            for (back, id) in ngram.iter_mut().enumerate().skip(1) {
+                *id = earlier
+                    .len()
+                    .checked_sub(back)
+                    .map_or(self.pad, |i| earlier[i]);
+            }
+            for layer in 0..self.layers {
+                let out = (layer * tokens.len() + t) * cols;
+                self.rows_of(layer, &ngram, &mut rows[out..out + cols]);
+            }
+            lookback.0.push(ngram[0]);
+            if lookback.0.len() == self.max_ngram {
+                lookback.0.remove(0);
+            }
+        }
+        Hashes {
+            rows,
+            tokens: tokens.len(),
+            cols,
+        }
+    }
+
+    /// The rows engram layer `layer` reads for `ngram`, the ids of a token and of those before it,
+    /// newest first: per n-gram length, a row per head.
+    fn rows_of(&self, layer: usize, ngram: &[i64], out: &mut [usize]) {
+        let cols = out.len();
+        let multipliers = &self.tables.multipliers[layer * self.max_ngram..][..self.max_ngram];
+        let primes = &self.tables.primes[layer * cols..][..cols];
+        let offsets = &self.tables.offsets[layer * cols..][..cols];
+        let per_length = out
+            .chunks_exact_mut(self.heads)
+            .zip(primes.chunks_exact(self.heads))
+            .zip(offsets.chunks_exact(self.heads));
+        let mut rolling = ngram[0].wrapping_mul(multipliers[0]);
+        for (((out, primes), offsets), (id, multiplier)) in
+            per_length.zip(ngram.iter().zip(multipliers).skip(1))
+        {
+            // Each token further back makes `rolling` the hash of an n-gram one longer.
+            rolling ^= id.wrapping_mul(*multiplier);
+            for ((row, prime), offset) in out.iter_mut().zip(primes).zip(offsets) {
+                *row = usize::try_from(rolling.rem_euclid(*prime) + offset)
+                    .expect("rows are non-negative");
+            }
+        }
+    }
+}
+
+/// The weights of one layer's engram.
+#[derive(Debug)]
+pub struct EngramWeights<'a> {
+    /// The rows the n-grams hash to.
+    pub table: Matrix<'a>,
+    /// Turns a token's rows into a key per copy of the stream and a value the copies share.
+    pub kv: Matrix<'a>,
+    /// Weigh how well each copy matches its key, per value; only their product counts.
+    pub q: Vec<f32>,
+    pub k: Vec<f32>,
+}
+
+/// One layer's engram.
+#[derive(Debug)]
+pub struct Engram<'a> {
+    table: Matrix<'a>,
+    kv: Matrix<'a>,
+    /// The product of the two match weights, per copy and value.
+    weight: Vec<f32>,
+    /// Which engram layer of the hashes this one reads.
+    index: usize,
+    copies: usize,
+    norm_eps: f32,
+    scale: f32,
+}
+
+impl<'a> Engram<'a> {
+    /// Layer `layer`'s engram.
+    ///
+    /// # Panics
+    ///
+    /// When the layer has no engram or the weights do not fit `config`'s sizes.
+    #[must_use]
+    pub fn new(weights: EngramWeights<'a>, config: &Config, layer: usize) -> Self {
+        let EngramWeights { table, kv, q, k } = weights;
+        let sizes = config.engram.as_ref().expect("a model with an engram");
+        assert!(config.layers[layer].engram, "layer {layer} has no engram");
+        let copies = config.hyper.copies;
+        assert_eq!(table.cols(), sizes.head_dim, "table: {table:?}");
+        let looked_up = (sizes.max_ngram - 1) * sizes.heads * sizes.head_dim;
+        let kv_rows = (copies + 1) * config.dim;
+        assert!(kv.cols() == looked_up && kv.rows() == kv_rows, "kv: {kv:?}");
+        assert_eq!(q.len(), copies * config.dim, "q");
+        assert_eq!(k.len(), copies * config.dim, "k");
+        let weight = q.into_iter().zip(k).map(|(q, k)| q * k).collect();
+        #[expect(clippy::cast_precision_loss, reason = "model widths are small")]
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the reference scales in f32"
+        )]
+        let scale = (config.dim as f64).powf(-0.5) as f32;
+        Self {
+            table,
+            kv,
+            weight,
+            index: config.layers[..layer].iter().filter(|l| l.engram).count(),
+            copies,
+            norm_eps: config.norm_eps,
+            scale,
+        }
+    }
+
+    /// Adds the value each token's rows hold to each copy of its residual `stream`, gated by how
+    /// well the copy matches the rows' key for it.
+    ///
+    /// # Panics
+    ///
+    /// When `stream` is not a copy of each copy for each token of `hashes`.
+    pub fn apply(&self, hashes: &Hashes, stream: &mut [f32]) {
+        let rows = hashes.layer(self.index);
+        let width = self.table.cols();
+        let mut looked_up = vec![0.0; rows.len() * width];
+        for (row, out) in rows.iter().zip(looked_up.chunks_exact_mut(width)) {
+            self.table.row(*row, out);
+        }
+        let dim = self.weight.len() / self.copies;
+        assert_eq!(
+            stream.len(),
+            hashes.tokens * self.weight.len(),
+            "a stream per token"
+        );
+        let mut kv = vec![0.0; hashes.tokens * self.kv.rows()];
+        self.kv.apply(&looked_up, &mut kv);
+        let per_token = stream
+            .chunks_exact_mut(self.weight.len())
+            .zip(kv.chunks_exact(self.kv.rows()));
+        for (copies, kv) in per_token {
+            let (keys, value) = kv.split_at(self.weight.len());
+            let per_copy = copies
+                .chunks_exact_mut(dim)
+                .zip(keys.chunks_exact(dim))
+                .zip(self.weight.chunks_exact(dim));
+            for ((copy, key), weight) in per_copy {
+                let gate = self.gate(copy, key, weight);
+                for (x, v) in copy.iter_mut().zip(value) {
+                    *x += gate * v;
+                }
+            }
+        }
+    }
+
+    /// How much of the value a copy of the stream takes: a sigmoid of its weighted match with
+    /// `key`, both normalized.
+    fn gate(&self, copy: &[f32], key: &[f32], weight: &[f32]) -> f32 {
+        let eps = self.norm_eps;
+        let norms = 1.0 / (mean_square(copy) + eps).sqrt() / (mean_square(key) + eps).sqrt();
+        let matched: f32 = copy
+            .iter()
+            .zip(weight)
+            .zip(key)
+            .map(|((c, w), k)| c * w * k)
+            .sum();
+        let similarity = matched * norms * self.scale;
+        let lifted = similarity.abs().max(GATE_FLOOR).sqrt().copysign(similarity);
+        sigmoid(lifted)
+    }
+}

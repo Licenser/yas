@@ -3,6 +3,7 @@
 use crate::deepseek41::attention::AttentionWeights;
 use crate::deepseek41::compressor::CompressorWeights;
 use crate::deepseek41::config::Config;
+use crate::deepseek41::engram::{EngramWeights, HashTables};
 use crate::deepseek41::indexer::{IndexerWeights, KeyWeights};
 use crate::gguf::{GgmlType, Gguf};
 use crate::matrix::Matrix;
@@ -63,6 +64,36 @@ impl Reference {
         }
     }
 
+    /// The tables that hash n-grams in the model in the file.
+    pub fn hash_tables(&self) -> HashTables {
+        let ids = self.ints("engram_token_map.weight").into_iter();
+        HashTables {
+            token_map: ids.map(|id| u32::try_from(id).unwrap()).collect(),
+            multipliers: self.longs("engram_multipliers.weight"),
+            primes: self.longs("engram_primes.weight"),
+            offsets: self.longs("engram_offsets.weight"),
+        }
+    }
+
+    /// Layer `layer`'s engram weights in the model in the file.
+    pub fn engram_weights(&self, layer: usize) -> EngramWeights<'_> {
+        let name = |part: &str| format!("blk.{layer}.engram_{part}.weight");
+        let decoded = |part: &str| {
+            let matrix = self.matrix(&name(part));
+            let mut values = vec![0.0; matrix.rows() * matrix.cols()];
+            for (row, out) in values.chunks_exact_mut(matrix.cols()).enumerate() {
+                matrix.row(row, out);
+            }
+            values
+        };
+        EngramWeights {
+            table: self.matrix(&name("embd")),
+            kv: self.matrix(&name("wkv")),
+            q: decoded("q"),
+            k: decoded("k"),
+        }
+    }
+
     /// The tensor `name` as a matrix.
     pub fn matrix(&self, name: &str) -> Matrix<'_> {
         let tensor = self
@@ -90,6 +121,17 @@ impl Reference {
         assert_eq!(tensor.kind, GgmlType::F32, "{name}");
         let (values, _) = tensor.bytes.as_chunks::<4>();
         values.iter().map(|b| f32::from_le_bytes(*b)).collect()
+    }
+
+    /// The i64 tensor `name`, flattened.
+    pub fn longs(&self, name: &str) -> Vec<i64> {
+        let tensor = self
+            .0
+            .tensor(name)
+            .unwrap_or_else(|| panic!("no tensor {name}"));
+        assert_eq!(tensor.kind, GgmlType::I64, "{name}");
+        let (values, _) = tensor.bytes.as_chunks::<8>();
+        values.iter().map(|b| i64::from_le_bytes(*b)).collect()
     }
 
     /// The i32 tensor `name`, flattened.

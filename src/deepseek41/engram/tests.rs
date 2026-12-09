@@ -1,0 +1,109 @@
+use super::{Engram, Lookback, NgramHash};
+use crate::deepseek41::config::Config;
+use crate::deepseek41::fixture::{Reference, assert_close};
+use crate::tokens::TokenId;
+use proptest::prelude::*;
+
+/// The tiny model's n-gram hash.
+fn ngram_hash(tiny: &Reference, config: &Config) -> NgramHash {
+    NgramHash::new(tiny.hash_tables(), config.engram.as_ref().unwrap())
+}
+
+/// The rows of `tokens` hashed a chunk of `chunks` tokens at a time; per token, per engram
+/// layer, its rows.
+fn rows(ngrams: &NgramHash, tokens: &[TokenId], chunks: &[usize]) -> Vec<usize> {
+    let mut lookback = Lookback::default();
+    let mut rows = Vec::new();
+    let mut start = 0;
+    for &chunk in chunks {
+        let hashes = ngrams.hash(&tokens[start..start + chunk], &mut lookback);
+        for t in 0..chunk {
+            for layer in 0..ngrams.layers {
+                rows.extend(&hashes.layer(layer)[t * hashes.cols..(t + 1) * hashes.cols]);
+            }
+        }
+        start += chunk;
+    }
+    rows
+}
+
+/// The reference's tokens.
+fn tokens(reference: &Reference) -> Vec<TokenId> {
+    let ids = reference.ints("engram.tokens").into_iter();
+    ids.map(|t| TokenId(u32::try_from(t).unwrap())).collect()
+}
+
+/// Chunks of one and of several tokens, short and longer than the n-grams.
+const CHUNKS: [usize; 4] = [1, 3, 5, 11];
+
+#[test]
+fn rows_match_the_reference() {
+    let tiny = Reference::open("tiny.gguf");
+    let reference = Reference::open("engram.gguf");
+    let rows = rows(
+        &ngram_hash(&tiny, &tiny.config()),
+        &tokens(&reference),
+        &CHUNKS,
+    );
+    let want: Vec<usize> = reference
+        .ints("engram.rows")
+        .into_iter()
+        .map(|r| usize::try_from(r).unwrap())
+        .collect();
+    assert_eq!(rows, want);
+}
+
+#[test]
+fn lookups_match_the_reference() {
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    let ngrams = ngram_hash(&tiny, &config);
+    let reference = Reference::open("engram.gguf");
+    let tokens = tokens(&reference);
+    let width = config.hyper.copies * config.dim;
+    for layer in [1, 4] {
+        let engram = Engram::new(tiny.engram_weights(layer), &config, layer);
+        let mut stream = reference.floats(&format!("engram.{layer}.input"));
+        let mut lookback = Lookback::default();
+        let mut start = 0;
+        for chunk in CHUNKS {
+            let hashes = ngrams.hash(&tokens[start..start + chunk], &mut lookback);
+            engram.apply(&hashes, &mut stream[start * width..(start + chunk) * width]);
+            start += chunk;
+        }
+        let want = reference.floats(&format!("engram.{layer}.output"));
+        // The gate's square root magnifies rounding where a copy barely matches its key.
+        assert_close(&stream, &want, 2e-6, &format!("layer {layer}"));
+    }
+}
+
+proptest! {
+    /// However a sequence is cut into chunks, each token hashes as it does fed alone, into a row
+    /// its layer's table holds; the lookback keeps only the tokens the longest n-gram reaches.
+    #[test]
+    fn chunks_hash_as_single_tokens_within_the_tables(
+        ids in proptest::collection::vec(0_u32..300, 1..40),
+        cuts in proptest::collection::vec(1_usize..40, 0..6),
+    ) {
+        let tiny = Reference::open("tiny.gguf");
+        let config = tiny.config();
+        let ngrams = ngram_hash(&tiny, &config);
+        let tokens: Vec<TokenId> = ids.into_iter().map(TokenId).collect();
+        let mut cuts: Vec<usize> = cuts.into_iter().filter(|c| *c < tokens.len()).collect();
+        cuts.extend([0, tokens.len()]);
+        cuts.sort_unstable();
+        cuts.dedup();
+        let chunks: Vec<usize> = cuts.windows(2).map(|w| w[1] - w[0]).collect();
+        let alone = rows(&ngrams, &tokens, &vec![1; tokens.len()]);
+        prop_assert_eq!(&rows(&ngrams, &tokens, &chunks), &alone);
+        let mut lookback = Lookback::default();
+        let _ = ngrams.hash(&tokens, &mut lookback);
+        prop_assert_eq!(lookback.0.len(), tokens.len().min(ngrams.max_ngram - 1));
+        let tables = [1, 4].map(|layer| tiny.engram_weights(layer).table.rows());
+        let per_layer = alone.len() / tokens.len() / tables.len();
+        for (i, row) in alone.iter().enumerate() {
+            let table = tables[i / per_layer % tables.len()];
+            prop_assert!(*row < table, "row {row} of {table}");
+        }
+    }
+}

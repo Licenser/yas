@@ -182,6 +182,19 @@ torch.topk = tie_free(torch.topk)
 torch.Tensor.topk = tie_free(torch.Tensor.topk)
 
 
+def sign_guarded(original):
+    """`copysign` that notes how near its sign source comes to zero, where the engram gate jumps."""
+
+    def copysign(input, other):
+        near("engram gate", other.abs())
+        return original(input, other)
+
+    return copysign
+
+
+torch.copysign = sign_guarded(torch.copysign)
+
+
 def write(name, tensors):
     writer = GGUFWriter(str(HERE / name), "reference")
     for key, value in tensors.items():
@@ -542,6 +555,16 @@ def record_indexer(indexer, args, result):
         candidates[indexer.layer_id][position, : len(mask)] = mask.int()
 
 
+def record_hashes(hash_state, args, result):
+    records["engram.tokens"].append(args[0][0, 0].int())
+    records["engram.rows"].append(result[0, 0].int())
+
+
+def record_engram(engram, args, result):
+    records[f"engram.{engram.layer_id}.input"].append(args[0][0, 0].clone())
+    records[f"engram.{engram.layer_id}.output"].append(result[0, 0].clone())
+
+
 # Clamped expert activations, to show the tests reach every clamp.
 clamped = defaultdict(int)
 
@@ -560,6 +583,8 @@ record_calls(model.MoE, "forward", record_moe)
 record_calls(model.Attention, "forward", record_attention, positions=TOKENS)
 record_calls(model.Compressor, "forward", record_compressor, positions=TOKENS)
 record_calls(model.Indexer, "forward", record_indexer, positions=TOKENS)
+record_calls(engram.NgramHashState, "forward", record_hashes, positions=TOKENS)
+record_calls(model.Engram, "forward", record_engram, positions=TOKENS)
 record_calls(model.Expert, "forward", count_clamps)
 
 
@@ -597,6 +622,7 @@ def run_tiny():
         if layer.attn.indexer is not None and layer.attn.indexer.owns_k:
             indexer[f"indexer.{i}.keys"] = layer.attn.indexer.k_cache[0, : TOKENS // layer.attn.compress_ratio]
     write("indexer.gguf", indexer)
+    write("engram.gguf", stacked(("engram.",)))
 
 
 write("ops.gguf", ops())
