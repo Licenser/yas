@@ -239,12 +239,7 @@ impl<'a> Engram<'a> {
     ///
     /// When `stream` is not a copy of each copy for each token of `hashes`.
     pub fn apply(&self, hashes: &Hashes, stream: &mut [f32]) {
-        let rows = hashes.layer(self.index);
-        let width = self.table.cols();
-        let mut looked_up = vec![0.0; rows.len() * width];
-        for (row, out) in rows.iter().zip(looked_up.chunks_exact_mut(width)) {
-            self.table.row(*row, out);
-        }
+        let looked_up = self.looked_up(hashes);
         let dim = self.weight.len() / self.copies;
         assert_eq!(
             stream.len(),
@@ -269,6 +264,17 @@ impl<'a> Engram<'a> {
                 }
             }
         }
+    }
+
+    /// The rows each token of `hashes` reads from the table, side by side.
+    fn looked_up(&self, hashes: &Hashes) -> Vec<f32> {
+        let rows = hashes.layer(self.index);
+        let width = self.table.cols();
+        let mut looked_up = vec![0.0; rows.len() * width];
+        for (row, out) in rows.iter().zip(looked_up.chunks_exact_mut(width)) {
+            self.table.row(*row, out);
+        }
+        looked_up
     }
 
     /// How much of the value a copy of the stream takes: a sigmoid of its weighted match with
