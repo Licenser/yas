@@ -7,9 +7,11 @@ mod tests;
 use crate::deepseek41::config;
 use crate::deepseek41::kernels::Kernels;
 use crate::gpu::{Gpu, GpuError};
+use crate::matrix::{Job, Matrix, Tokens, multiply_all};
 use crate::probes;
 use crate::weights::Weights;
 use cudarc::driver::{CudaSlice, CudaView};
+use rayon::prelude::*;
 
 /// An expert's index within its layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -194,6 +196,15 @@ impl<'a> Expert<'a> {
         self.down.apply_on_gpu(gpu, &gate)
     }
 
+    /// Its gate, up and down matrices, when all three are in memory.
+    fn in_memory(&self) -> Option<[Matrix<'_>; 3]> {
+        Some([
+            self.gate.in_memory()?,
+            self.up.in_memory()?,
+            self.down.in_memory()?,
+        ])
+    }
+
     /// Whether its three matrices are on `gpu`.
     fn is_on(&self, gpu: &Gpu) -> bool {
         [&self.gate, &self.up, &self.down]
@@ -340,27 +351,136 @@ impl<'a> Moe<'a> {
     }
 
     /// Adds into `out` the weighted outputs of the experts of `groups`, each an expert's picks,
-    /// for their tokens of `x`.
+    /// for their tokens of `x`, in the groups' order. The experts held in memory run together.
     fn add_routed<'p>(&self, groups: impl Iterator<Item = &'p [Pick]>, x: &[f32], out: &mut [f32]) {
         let dim = self.router.project.cols();
-        let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
+        let groups: Vec<&[Pick]> = groups.collect();
+        let rows = |group: &[Pick]| -> Vec<f32> {
+            let rows = group
+                .iter()
+                .map(|(_, token, _)| &x[token * dim..(token + 1) * dim]);
+            rows.flatten().copied().collect()
+        };
+        let held: Vec<_> = (groups.iter())
+            .filter_map(|group| Some((*group, self.experts[group[0].0.0].in_memory()?)))
+            .collect();
+        let mut by_row = self.run_in_memory(&rows, &held).into_iter();
         for group in groups {
-            inputs.clear();
-            for (_, token, _) in group {
-                inputs.extend_from_slice(&x[token * dim..(token + 1) * dim]);
-            }
-            let weights: Vec<f32> = group.iter().map(|(_, _, weight)| *weight).collect();
-            outputs.resize(inputs.len(), 0.0);
-            probes::expert_start(group[0].0.0, group.len());
-            self.experts[group[0].0.0].apply(&inputs, &weights, &mut outputs);
-            probes::expert_done(group[0].0.0);
-            for ((_, token, _), y) in group.iter().zip(outputs.chunks_exact(dim)) {
-                for (out, y) in out[token * dim..].iter_mut().zip(y) {
-                    *out += y;
+            let tokens = group.len();
+            if self.experts[group[0].0.0].in_memory().is_some() {
+                let products = by_row
+                    .next()
+                    .expect("products of each expert held in memory");
+                for (i, (_, token, _)) in group.iter().enumerate() {
+                    let out = &mut out[token * dim..(token + 1) * dim];
+                    for (out, y) in out.iter_mut().zip(products[i..].iter().step_by(tokens)) {
+                        *out += y;
+                    }
+                }
+            } else {
+                let weights: Vec<f32> = group.iter().map(|(_, _, weight)| *weight).collect();
+                let mut outputs = vec![0.0; tokens * dim];
+                probes::expert_start(group[0].0.0, tokens);
+                self.experts[group[0].0.0].apply(&rows(group), &weights, &mut outputs);
+                probes::expert_done(group[0].0.0);
+                for ((_, token, _), y) in group.iter().zip(outputs.chunks_exact(dim)) {
+                    for (out, y) in out[token * dim..].iter_mut().zip(y) {
+                        *out += y;
+                    }
                 }
             }
         }
     }
+
+    /// The weighted outputs of experts held in memory for their tokens' `rows`, each expert's a
+    /// row's products together; the gates and ups of all of them run as one job over the pool and
+    /// the downs as another.
+    fn run_in_memory(
+        &self,
+        rows: &(impl Fn(&[Pick]) -> Vec<f32> + Sync),
+        held: &[(&[Pick], [Matrix; 3])],
+    ) -> Vec<Vec<f32>> {
+        if held.is_empty() {
+            return Vec::new();
+        }
+        let inputs: Vec<Vec<f32>> = held.par_iter().map(|(group, ..)| rows(group)).collect();
+        let prepared: Vec<(Tokens, Option<Tokens>)> = (held.par_iter().zip(&inputs))
+            .map(|((_, [gate, up, _]), x)| {
+                let up = (up.kind() != gate.kind()).then(|| up.prepare(x));
+                (gate.prepare(x), up)
+            })
+            .collect();
+        let by_row = |matrix: &Matrix, group: &[Pick]| vec![0.0; matrix.rows() * group.len()];
+        let mut gates: Vec<Vec<f32>> = held.iter().map(|(g, [gate, ..])| by_row(gate, g)).collect();
+        let mut ups: Vec<Vec<f32>> = held.iter().map(|(g, [_, up, _])| by_row(up, g)).collect();
+        let jobs = (held.iter().zip(&prepared)).zip(gates.iter_mut().zip(&mut ups));
+        let jobs = jobs.flat_map(|(((_, [gate, up, _]), (tokens, up_tokens)), (g, u))| {
+            [
+                Job {
+                    matrix: *gate,
+                    tokens,
+                    out: g,
+                },
+                Job {
+                    matrix: *up,
+                    tokens: up_tokens.as_ref().unwrap_or(tokens),
+                    out: u,
+                },
+            ]
+        });
+        multiply_in_memory(jobs.collect());
+
+        let hidden: Vec<Vec<f32>> = (held.par_iter().zip(&gates).zip(&ups))
+            .map(|(((group, [gate, ..]), g), u)| {
+                let (rows, tokens) = (gate.rows(), group.len());
+                let mut g = by_token(g, rows, tokens);
+                let weights: Vec<f32> = group.iter().map(|(_, _, weight)| *weight).collect();
+                activate(
+                    &mut g,
+                    &by_token(u, rows, tokens),
+                    &weights,
+                    self.experts[group[0].0.0].limit,
+                );
+                g
+            })
+            .collect();
+        let prepared: Vec<Tokens> = (held.par_iter().zip(&hidden))
+            .map(|((_, [.., down]), x)| down.prepare(x))
+            .collect();
+        let mut downs: Vec<Vec<f32>> = held.iter().map(|(g, [.., down])| by_row(down, g)).collect();
+        let jobs = (held.iter().zip(&prepared)).zip(&mut downs);
+        let jobs = jobs.map(|(((_, [.., down]), tokens), out)| Job {
+            matrix: *down,
+            tokens,
+            out,
+        });
+        multiply_in_memory(jobs.collect());
+        downs
+    }
+}
+
+/// [`multiply_all`], traced as one matrix of all the jobs' rows.
+fn multiply_in_memory(jobs: Vec<Job>) {
+    let rows: usize = jobs.iter().map(|job| job.matrix.rows()).sum();
+    let bytes: usize = jobs.iter().map(|job| job.matrix.bytes().len()).sum();
+    let tokens: usize = jobs
+        .iter()
+        .map(|job| job.out.len() / job.matrix.rows())
+        .sum();
+    probes::matrix_start(rows, jobs[0].matrix.cols(), tokens, bytes);
+    multiply_all(jobs);
+    probes::matrix_done(rows);
+}
+
+/// `by_row`'s products, `tokens` a row for `rows` rows, a token's products together.
+fn by_token(by_row: &[f32], rows: usize, tokens: usize) -> Vec<f32> {
+    let mut out = vec![0.0; by_row.len()];
+    for (r, products) in by_row.chunks_exact(tokens).enumerate() {
+        for (t, &product) in products.iter().enumerate() {
+            out[t * rows + r] = product;
+        }
+    }
+    out
 }
 
 /// An expert, a token that picked it, and the weight of its output for the token.

@@ -100,6 +100,15 @@ impl<'a> Weights<'a> {
         }
     }
 
+    /// The matrix, when it is in memory.
+    #[must_use]
+    pub fn in_memory(&self) -> Option<Matrix<'_>> {
+        match self {
+            Self::Host(resident) => Some(resident.matrix()),
+            Self::Mapped(_) | Self::Gpu(..) => None,
+        }
+    }
+
     /// Whether the weights are on `gpu`.
     #[must_use]
     pub fn is_on(&self, gpu: &Gpu) -> bool {
