@@ -491,11 +491,7 @@ impl Gpu {
         bytes: usize,
         work: impl FnOnce() -> Result<R, GpuError>,
     ) -> Result<R, GpuError> {
-        if !probes::gpu_timing() {
-            return work();
-        }
-        let mut timing = self.timing.lock().unwrap_or_else(PoisonError::into_inner);
-        timing.time(&self.stream, name, bytes, work)
+        timed_on(&self.timing, &self.stream, name, bytes, work)
     }
 
     /// Reports the timed work to the tracer, once the stream has done it.
@@ -510,6 +506,21 @@ impl Gpu {
         }
         Ok(())
     }
+}
+
+/// Queues `work` on `stream`, which moves `bytes` bytes, timed in `timing` while a tracer wants it.
+fn timed_on<R>(
+    timing: &Mutex<Timing>,
+    stream: &Arc<CudaStream>,
+    name: &'static CStr,
+    bytes: usize,
+    work: impl FnOnce() -> Result<R, GpuError>,
+) -> Result<R, GpuError> {
+    if !probes::gpu_timing() {
+        return work();
+    }
+    let mut timing = timing.lock().unwrap_or_else(PoisonError::into_inner);
+    timing.time(stream, name, bytes, work)
 }
 
 /// `words` as the GPU reads them: each one's bytes, least significant first.
