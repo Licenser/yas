@@ -386,3 +386,47 @@ extern "C" __global__ void store_window(float* ring, const float* chunk, int sta
         ring[static_cast<size_t>((start + t) % window) * head_dim + j] = chunk[static_cast<size_t>(t) * head_dim + j];
     }
 }
+
+// Copies the `count` rows of `from` that `rows` names, `width` floats each, into `to` in the
+// list's order. A thread a float.
+extern "C" __global__ void gather_rows(const float* from, const unsigned* rows, float* to, int count, int width) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < static_cast<size_t>(count) * width) {
+        to[i] = from[static_cast<size_t>(rows[i / width]) * width + i % width];
+    }
+}
+
+// Adds each of the `count` rows of `from` to the row of `to` that `rows` names; no two name the
+// same row. A thread a float.
+extern "C" __global__ void scatter_add_rows(const float* from, const unsigned* rows, float* to, int count,
+                                            int width) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < static_cast<size_t>(count) * width) {
+        float* at = to + static_cast<size_t>(rows[i / width]) * width + i % width;
+        *at = __fadd_rn(*at, from[i]);
+    }
+}
+
+// Turns each of the `n` gate values into its row's weight times silu(gate) * up, the two clamped
+// to `limit` when it is positive. Rows are `hidden` wide; a thread a value.
+extern "C" __global__ void activate(float* gate, const float* up, const float* weights, int hidden, size_t n,
+                                    float limit) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float g = gate[i], u = up[i];
+        if (limit > 0.0f) {
+            g = fminf(g, limit);
+            u = fminf(fmaxf(u, -limit), limit);
+        }
+        const float silu = __fdiv_rn(g, __fadd_rn(1.0f, expf(-g)));
+        gate[i] = __fmul_rn(weights[i / hidden], __fmul_rn(silu, u));
+    }
+}
+
+// Adds `from` to `to`, `n` floats, in place.
+extern "C" __global__ void add(float* to, const float* from, size_t n) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        to[i] = __fadd_rn(to[i], from[i]);
+    }
+}

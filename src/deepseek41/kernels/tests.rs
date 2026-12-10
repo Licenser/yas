@@ -1,6 +1,7 @@
 use super::{Columns, Heads, Kernels, KeyRows, Turn};
 use crate::deepseek41::attention::attend;
 use crate::deepseek41::fixture::assert_close;
+use crate::deepseek41::moe::activate;
 use crate::deepseek41::rope::Rope;
 use crate::deepseek41::rounding;
 use crate::gpu::Gpu;
@@ -8,7 +9,7 @@ use crate::ops::rms_norm;
 use crate::tokens::Position;
 use proptest::collection::vec;
 use proptest::prelude::*;
-use proptest::sample::select;
+use proptest::sample::{select, subsequence};
 use std::sync::LazyLock;
 
 /// The GPU with the most memory, shared by the tests of this process.
@@ -319,5 +320,82 @@ proptest! {
         let mut got = GPU.upload(&ring).unwrap();
         KERNELS.store_window(&mut got, &GPU.upload(&chunk).unwrap(), Position(start), window).unwrap();
         prop_assert_eq!(GPU.download(&got).unwrap(), want);
+    }
+
+    /// Gathered rows are the rows the list names in its order, a row named twice copied twice; the
+    /// list may be part of a longer one.
+    #[test]
+    fn rows_gather_in_the_lists_order(
+        (width, from, before, list) in (1_usize..80, 1_usize..20).prop_flat_map(|(width, rows)| (
+            Just(width),
+            vec(-1e3_f32..1e3, rows * width),
+            vec(0..u32::try_from(rows).unwrap(), 0..4),
+            vec(0..u32::try_from(rows).unwrap(), 0..30),
+        )),
+    ) {
+        let want: Vec<f32> = list
+            .iter()
+            .flat_map(|&row| &from[row as usize * width..(row as usize + 1) * width])
+            .copied()
+            .collect();
+        let lists = GPU.upload(&[before.as_slice(), &list].concat()).unwrap();
+        let rows = lists.slice(before.len()..);
+        let got = KERNELS.gather_rows(&GPU.upload(&from).unwrap(), &rows, width).unwrap();
+        prop_assert_eq!(GPU.download(&got).unwrap(), want);
+    }
+
+    /// Each row adds to the row its name gives, which no other row of the list names; the rows not
+    /// named keep their values.
+    #[test]
+    fn rows_add_to_the_rows_they_name(
+        (width, to, list, from) in (1_usize..80, 1_usize..20).prop_flat_map(|(width, rows)| (
+            Just(width),
+            vec(-1e3_f32..1e3, rows * width),
+            subsequence((0..u32::try_from(rows).unwrap()).collect::<Vec<_>>(), 0..=rows)
+                .prop_shuffle(),
+        )).prop_flat_map(|(width, to, list)| {
+            let len = list.len() * width;
+            (Just(width), Just(to), Just(list), vec(-1e3_f32..1e3, len))
+        }),
+    ) {
+        let mut want = to.clone();
+        for (&row, from) in list.iter().zip(from.chunks_exact(width)) {
+            for (to, from) in want[row as usize * width..].iter_mut().zip(from) {
+                *to += from;
+            }
+        }
+        let mut got = GPU.upload(&to).unwrap();
+        let list = GPU.upload(&list).unwrap();
+        KERNELS.scatter_add_rows(&GPU.upload(&from).unwrap(), &list.slice(..), &mut got).unwrap();
+        prop_assert_eq!(bits(&GPU.download(&got).unwrap()), bits(&want));
+    }
+
+    /// The GPU activates an expert's hidden rows as the host does, with and without a limit, up to
+    /// the rounding of `exp`.
+    #[test]
+    fn gates_activate_as_on_the_host(
+        (gate, up, weights) in (1_usize..50, 1_usize..6).prop_flat_map(|(hidden, rows)| (
+            vec(-30.0_f32..30.0, rows * hidden),
+            vec(-30.0_f32..30.0, rows * hidden),
+            vec(0.0_f32..2.0, rows),
+        )),
+        limit in select(vec![0.0, 7.0, 10.0]),
+    ) {
+        let mut want = gate.clone();
+        activate(&mut want, &up, &weights, limit);
+        let mut got = GPU.upload(&gate).unwrap();
+        let weights = GPU.upload(&weights).unwrap();
+        KERNELS.activate(&mut got, &GPU.upload(&up).unwrap(), &weights.slice(..), limit).unwrap();
+        assert_close(&GPU.download(&got).unwrap(), &want, 1e-6, "activations");
+    }
+
+    /// Sums add element by element in place.
+    #[test]
+    fn sums_add_in_place(pairs in vec((-1e3_f32..1e3, -1e3_f32..1e3), 1..300)) {
+        let (to, from): (Vec<f32>, Vec<f32>) = pairs.into_iter().unzip();
+        let want: Vec<f32> = to.iter().zip(&from).map(|(a, b)| a + b).collect();
+        let mut got = GPU.upload(&to).unwrap();
+        KERNELS.add(&mut got, &GPU.upload(&from).unwrap()).unwrap();
+        prop_assert_eq!(bits(&GPU.download(&got).unwrap()), bits(&want));
     }
 }
