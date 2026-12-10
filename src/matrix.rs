@@ -23,6 +23,14 @@ thread_local! {
     static ROW: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Tokens as a matrix multiplies them: quantized to 8 bits where its kind has an integer product,
+/// else as they are.
+#[derive(Debug)]
+pub enum Tokens<'x> {
+    Quantized(Vec<Q8Token>),
+    Floats(&'x [f32]),
+}
+
 /// `rows` rows of `cols` values, each row a run of whole blocks of one type.
 #[derive(Clone, Copy)]
 pub struct Matrix<'a> {
@@ -216,32 +224,70 @@ impl<'a> Matrix<'a> {
         probes::matrix_done(self.layout.rows);
     }
 
-    /// Fills `out` with each row's products, one per token.
-    fn by_row(&self, x: &[f32], out: &mut [f32]) {
-        if let Some(product) = self.layout.product {
-            let tokens: Vec<Q8Token> = x.chunks_exact(self.layout.cols).map(Q8Token::new).collect();
-            self.in_tasks(tokens.len(), out, |r, products| {
-                product(
-                    &self.bytes[r * self.layout.row_bytes..(r + 1) * self.layout.row_bytes],
-                    &tokens,
-                    products,
-                );
-            });
+    /// The tokens of `x`, `cols` values each, as [`Matrix::products`] takes them.
+    ///
+    /// # Panics
+    ///
+    /// When `x` is not whole tokens.
+    #[must_use]
+    pub fn prepare<'x>(&self, x: &'x [f32]) -> Tokens<'x> {
+        let cols = self.layout.cols;
+        assert!(x.len().is_multiple_of(cols), "tokens of {cols}");
+        if self.layout.product.is_some() {
+            Tokens::Quantized(x.chunks_exact(cols).map(Q8Token::new).collect())
         } else {
-            self.in_tasks(x.len() / self.layout.cols, out, |r, products| {
-                ROW.with_borrow_mut(|row| {
-                    row.resize(self.layout.cols, 0.0);
-                    self.row(r, row);
-                    for (out, token) in products.iter_mut().zip(x.chunks_exact(self.layout.cols)) {
-                        *out = dot(row, token);
-                    }
-                });
-            });
+            Tokens::Floats(x)
         }
     }
 
-    /// Fills `out`, `tokens` products per row, with `products` of each row, in tasks of
-    /// consecutive rows.
+    /// Fills `out` with the products of the rows from `first` on with each of `tokens`, a row's
+    /// products together, as many rows as `out` holds.
+    ///
+    /// # Panics
+    ///
+    /// When `tokens` were prepared for a kind that multiplies otherwise, or the rows run past
+    /// the matrix's.
+    pub fn products(&self, first: usize, tokens: &Tokens, out: &mut [f32]) {
+        let (cols, row_bytes) = (self.layout.cols, self.layout.row_bytes);
+        let count = match tokens {
+            Tokens::Quantized(tokens) => tokens.len(),
+            Tokens::Floats(x) => x.len() / cols,
+        };
+        assert!(
+            first + out.len() / count <= self.layout.rows,
+            "rows of the matrix"
+        );
+        let rows = out.chunks_exact_mut(count).enumerate();
+        match (self.layout.product, tokens) {
+            (Some(product), Tokens::Quantized(tokens)) => {
+                for (i, out) in rows {
+                    let r = first + i;
+                    product(&self.bytes[r * row_bytes..(r + 1) * row_bytes], tokens, out);
+                }
+            }
+            (None, Tokens::Floats(x)) => ROW.with_borrow_mut(|row| {
+                row.resize(cols, 0.0);
+                for (i, out) in rows {
+                    self.row(first + i, row);
+                    for (out, token) in out.iter_mut().zip(x.chunks_exact(cols)) {
+                        *out = dot(row, token);
+                    }
+                }
+            }),
+            _ => panic!("tokens prepared for a {} matrix", self.layout.kind),
+        }
+    }
+
+    /// Fills `out` with each row's products, one per token.
+    fn by_row(&self, x: &[f32], out: &mut [f32]) {
+        let tokens = self.prepare(x);
+        self.in_tasks(x.len() / self.layout.cols, out, |first, products| {
+            self.products(first, &tokens, products);
+        });
+    }
+
+    /// Fills `out`, `tokens` products per row, in tasks of consecutive rows, each filled by
+    /// `products` from its first row.
     fn in_tasks(
         &self,
         tokens: usize,
@@ -257,9 +303,7 @@ impl<'a> Matrix<'a> {
             .for_each(|(task, out)| {
                 let (first, count) = (task * rows_per_task, out.len() / tokens);
                 probes::rows_start(first, count, count * self.layout.row_bytes);
-                for (i, out) in out.chunks_exact_mut(tokens).enumerate() {
-                    products(first + i, out);
-                }
+                products(first, out);
                 probes::rows_done(first);
             });
     }

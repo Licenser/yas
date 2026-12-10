@@ -60,6 +60,21 @@ fn product() -> impl Strategy<Value = (GgmlType, usize, usize, Vec<u8>, Vec<f32>
     })
 }
 
+/// [`product`] for a kind with an integer product, its bytes any.
+fn integer_product() -> impl Strategy<Value = (GgmlType, usize, usize, Vec<u8>, Vec<f32>)> {
+    let kind = prop_oneof![
+        Just(GgmlType::IQ2_XXS),
+        Just(GgmlType::IQ2_XS),
+        Just(GgmlType::IQ1_M)
+    ];
+    (kind, 1_usize..6, 1_usize..3, 1_usize..4).prop_flat_map(|(kind, rows, blocks, tokens)| {
+        let cols = blocks * BLOCK;
+        let size = rows * blocks * kind.layout().unwrap().bytes;
+        (vec(any::<u8>(), size), vec(-2.0_f32..2.0, tokens * cols))
+            .prop_map(move |(bytes, x)| (kind, rows, cols, bytes, x))
+    })
+}
+
 fn dims(rows: usize, cols: usize) -> [u64; 2] {
     [cols as u64, rows as u64]
 }
@@ -93,6 +108,28 @@ proptest! {
             let mut alone = vec![0.0; rows];
             matrix.apply(token, &mut alone);
             prop_assert_eq!(alone, expected);
+        }
+    }
+
+    /// A run of rows gives, a row's products together, what `apply` gives those rows, bit for bit.
+    #[test]
+    fn runs_of_rows_give_the_products_of_apply(
+        ((kind, rows, cols, bytes, x), (first, count)) in prop_oneof![product(), integer_product()]
+            .prop_flat_map(|case| {
+                let rows = case.1;
+                (Just(case), (0..rows).prop_flat_map(move |first| (Just(first), 1..=rows - first)))
+            }),
+    ) {
+        let matrix = Matrix::new(kind, &dims(rows, cols), &bytes).unwrap();
+        let tokens = x.len() / cols;
+        let mut whole = vec![f32::NAN; tokens * rows];
+        matrix.apply(&x, &mut whole);
+        let mut run = vec![f32::NAN; count * tokens];
+        matrix.products(first, &matrix.prepare(&x), &mut run);
+        for (i, products) in run.chunks_exact(tokens).enumerate() {
+            for (t, product) in products.iter().enumerate() {
+                prop_assert_eq!(product.to_bits(), whole[t * rows + first + i].to_bits(), "row {} token {}", first + i, t);
+            }
         }
     }
 
