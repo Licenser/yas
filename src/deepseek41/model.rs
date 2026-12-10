@@ -8,7 +8,7 @@ use crate::deepseek41::attention::{Attention, GpuHandoff, Handoff, Memory, Vecto
 use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::engram::{self, Engram, Hashes, Lookback, NgramHash};
 use crate::deepseek41::hyper::{HyperConnection, Mix, collapse, expand_and_collapse};
-use crate::deepseek41::kernels::{COEFFICIENTS, Kernels, PART_KEYS, PARTS_BYTES};
+use crate::deepseek41::kernels::{COEFFICIENTS, Columns, Kernels, PART_KEYS, PARTS_BYTES};
 use crate::deepseek41::load::{LoadError, Loader, Sublayer};
 use crate::deepseek41::moe::{Moe, Prefetched};
 use crate::gguf::Gguf;
@@ -20,6 +20,7 @@ use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
 use crate::weights::plan::{Plan, Planned, Readers};
 use cudarc::driver::CudaSlice;
+use rayon::prelude::*;
 use std::sync::{Mutex, PoisonError};
 
 /// A DeepSeek-V4.1 model: the weights it multiplies read from its GGUF files once, into memory
@@ -408,7 +409,20 @@ impl<'a> Model<'a> {
         let (dim, width) = (self.config.dim, self.config.hyper.copies * self.config.dim);
         let mut kept = tokens.len();
         let gpu = kernels.gpu;
-        let mut streams = gpu.upload(&self.embedded(tokens))?;
+        // Each copy of the streams starts as the token's embedding.
+        let embeddings = gpu.upload(&self.embeddings(tokens))?;
+        let mut streams = gpu.zeroed(tokens.len() * width)?;
+        let embedding = Columns {
+            width: dim,
+            offset: 0,
+        };
+        for copy in 0..self.config.hyper.copies {
+            let to = Columns {
+                width,
+                offset: copy * dim,
+            };
+            kernels.copy_columns(&embeddings, embedding, &mut streams, to, dim)?;
+        }
         // The first attention reads the first copy alone.
         let mut first = vec![0.0; tokens.len() * COEFFICIENTS];
         first
@@ -491,15 +505,27 @@ impl<'a> Model<'a> {
     /// Each of `tokens`' embedding, in each copy of its stream.
     fn embedded(&self, tokens: &[TokenId]) -> Vec<f32> {
         let (dim, copies) = (self.config.dim, self.config.hyper.copies);
+        let rows = self.embeddings(tokens);
         let mut stream = vec![0.0; tokens.len() * copies * dim];
-        for (token, copies) in tokens.iter().zip(stream.chunks_exact_mut(copies * dim)) {
-            let (first, rest) = copies.split_at_mut(dim);
-            self.embedding.matrix().row(token.0 as usize, first);
-            for copy in rest.chunks_exact_mut(dim) {
-                copy.copy_from_slice(first);
+        for (row, copies) in rows
+            .chunks_exact(dim)
+            .zip(stream.chunks_exact_mut(copies * dim))
+        {
+            for copy in copies.chunks_exact_mut(dim) {
+                copy.copy_from_slice(row);
             }
         }
         stream
+    }
+
+    /// The embedding of each of `tokens`, one after another.
+    fn embeddings(&self, tokens: &[TokenId]) -> Vec<f32> {
+        let dim = self.config.dim;
+        let matrix = self.embedding.matrix();
+        let mut rows = vec![0.0; tokens.len() * dim];
+        (tokens.par_iter().zip(rows.par_chunks_exact_mut(dim)))
+            .for_each(|(token, row)| matrix.row(token.0 as usize, row));
+        rows
     }
 
     /// Feeds `tokens` to `sequence` and gives the logits of the token after the last of them.
