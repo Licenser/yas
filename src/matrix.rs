@@ -41,21 +41,23 @@ pub struct Job<'m, 't, 'o> {
 /// Fills each job's `out` as [`Matrix::products`] does from its first row, the rows of all the
 /// jobs spread over the global thread pool as one piece of work.
 pub fn multiply_all(jobs: Vec<Job>) {
-    let rows: usize = jobs.iter().map(|job| job.matrix.rows()).sum();
-    let rows_per_task = rows.div_ceil(rayon::current_num_threads() * TASKS_PER_THREAD);
+    let jobs: Vec<Job> = jobs.into_iter().filter(|job| !job.out.is_empty()).collect();
+    // A row's work grows with its tokens, and decoding it costs about one token's more.
+    let work = |job: &Job| job.out.len() / job.matrix.rows() + 1;
+    let total: usize = jobs.iter().map(|job| job.matrix.rows() * work(job)).sum();
+    let per_task = total.div_ceil(rayon::current_num_threads() * TASKS_PER_THREAD);
     let tasks: Vec<_> = (jobs.into_iter())
-        .filter(|job| !job.out.is_empty())
-        .flat_map(
-            |Job {
-                 matrix,
-                 tokens,
-                 out,
-             }| {
-                let per_row = out.len() / matrix.rows();
-                let parts = out.chunks_mut(rows_per_task * per_row).enumerate();
-                parts.map(move |(task, out)| (matrix, tokens, task * rows_per_task, per_row, out))
-            },
-        )
+        .flat_map(|job| {
+            let rows_per_task = (per_task / work(&job)).max(1);
+            let Job {
+                matrix,
+                tokens,
+                out,
+            } = job;
+            let per_row = out.len() / matrix.rows();
+            let parts = out.chunks_mut(rows_per_task * per_row).enumerate();
+            parts.map(move |(task, out)| (matrix, tokens, task * rows_per_task, per_row, out))
+        })
         .collect();
     tasks
         .into_par_iter()
