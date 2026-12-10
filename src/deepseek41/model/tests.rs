@@ -1,13 +1,16 @@
-use super::{LOCKED_PER_TABLE_BYTE, Model, plan_dense, plan_experts, reaching};
+use super::{LOCKED_PER_TABLE_BYTE, Model, placement, plan_dense, plan_experts, reaching};
 use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::Loader;
+use crate::deepseek41::moe::ExpertId;
+use crate::deepseek41::profile::Profile;
 use crate::gguf::GgmlType;
 use crate::gpu::{Bytes, Gpu};
 use crate::matrix::Matrix;
 use crate::tokens::{TokenCount, TokenId};
 use crate::weights::Weights;
 use crate::weights::plan::{Placed, Plan, Planned, Readers};
+use proptest::collection::vec;
 use proptest::prelude::*;
 use std::sync::LazyLock;
 
@@ -51,7 +54,15 @@ fn ends(logits: &[f32], chunks: &[usize]) -> Vec<f32> {
 /// The logits after each of the reference's tokens, fed one at a time.
 static ALONE: LazyLock<Vec<f32>> = LazyLock::new(|| {
     let tiny = Reference::open("tiny.gguf");
-    let model = Model::load(tiny.gguf(), tiny.config(), &[], Readers::default(), WHOLE).unwrap();
+    let model = Model::load(
+        tiny.gguf(),
+        tiny.config(),
+        &[],
+        Readers::default(),
+        WHOLE,
+        None,
+    )
+    .unwrap();
     logits(
         &model,
         &tokens(&Reference::open("model.gguf")),
@@ -62,7 +73,15 @@ static ALONE: LazyLock<Vec<f32>> = LazyLock::new(|| {
 #[test]
 fn logits_match_the_reference() {
     let tiny = Reference::open("tiny.gguf");
-    let model = Model::load(tiny.gguf(), tiny.config(), &[], Readers::default(), WHOLE).unwrap();
+    let model = Model::load(
+        tiny.gguf(),
+        tiny.config(),
+        &[],
+        Readers::default(),
+        WHOLE,
+        None,
+    )
+    .unwrap();
     let shown = format!("{model:?}");
     assert!(
         !shown.contains("Mapped(") && !shown.contains("GpuMatrix"),
@@ -101,7 +120,7 @@ proptest! {
     ) {
         let tiny = Reference::open("tiny.gguf");
         let readers = Readers::default();
-        let model = Model::load(tiny.gguf(), tiny.config(), &[], readers, TokenCount(pass)).unwrap();
+        let model = Model::load(tiny.gguf(), tiny.config(), &[], readers, TokenCount(pass), None).unwrap();
         let tokens = tokens(&Reference::open("model.gguf"));
         let mut cuts = cuts;
         cuts.extend([0, TOKENS]);
@@ -151,6 +170,7 @@ fn a_model_on_the_gpu_gives_the_references_logits() {
         std::slice::from_ref(&gpu),
         Readers::default(),
         TokenCount(4),
+        None,
     )
     .unwrap();
     let shown = format!("{model:?}");
@@ -200,7 +220,38 @@ fn gpus_of(placed: &mut Placed, planned: Vec<[Planned; 3]>, gpus: &[Gpu]) -> Vec
     planned.into_iter().map(expert).collect()
 }
 
-/// Routed experts fill each GPU in turn, from the last expert on.
+/// The tiny model's config, read once.
+static TINY: LazyLock<Config> = LazyLock::new(|| Reference::open("tiny.gguf").config());
+
+proptest! {
+    /// Without a profile, routed experts take GPU memory from the last on. With one, the experts of
+    /// the layers that run a prompt's last tokens only come first, by share, then the rest as before.
+    #[test]
+    fn the_last_tokens_hottest_experts_take_the_gpu_first(picks in vec(0_u32..100, 64)) {
+        let config = &*TINY;
+        let experts = config.moe.experts;
+        let owners: Vec<(usize, ExpertId)> = (0..config.layers.len())
+            .flat_map(|layer| (0..experts).map(move |e| (layer, ExpertId(e))))
+            .collect();
+        let last_first: Vec<usize> = (0..owners.len()).rev().collect();
+        prop_assert_eq!(placement(config, None, &owners), last_first);
+        let bytes: Vec<u8> = picks.iter().flat_map(|p| p.to_le_bytes()).collect();
+        let profile = Profile::from_bytes(&bytes, experts).unwrap();
+        let order = placement(config, Some(&profile), &owners);
+        let last_tokens = |i: &usize| reaching(config, owners[*i].0, 0) < usize::MAX;
+        let (first, rest) = order.split_at(order.iter().filter(|i| last_tokens(i)).count());
+        prop_assert!(!first.is_empty() && !rest.is_empty());
+        prop_assert!(first.iter().all(last_tokens));
+        let share = |i: &usize| profile.share(owners[*i].0, owners[*i].1);
+        prop_assert!(first.iter().map(share).is_sorted_by(|a, b| a >= b));
+        prop_assert!(rest.is_sorted_by(|a, b| a > b));
+        let mut every = order.clone();
+        every.sort_unstable();
+        prop_assert_eq!(every, (0..owners.len()).collect::<Vec<_>>());
+    }
+}
+
+/// Routed experts fill each GPU in turn, in their order.
 #[test]
 fn routed_experts_fill_each_gpu_in_turn() {
     let ordinal = Gpu::roomiest().unwrap();
@@ -215,7 +266,8 @@ fn routed_experts_fill_each_gpu_in_turn() {
         (&gpus[0], Bytes(expert + expert / 2)),
         (&gpus[1], Bytes(2 * expert + expert / 4)),
     ];
-    let planned = plan_experts(&mut plan, &experts, &mut rooms).unwrap();
+    let order: Vec<usize> = (0..experts.len()).rev().collect();
+    let planned = plan_experts(&mut plan, &experts, &order, &mut rooms).unwrap();
     let left = rooms.map(|(_, room)| room);
     assert_eq!(left, [Bytes(expert / 2), Bytes(expert / 4)]);
     let mut want = vec![None; experts.len()];
@@ -241,7 +293,8 @@ fn experts_leave_room_for_the_page_tables_of_locked_memory() {
         let mut plan = Plan::new(tiny.gguf());
         plan.memory(dense);
         let mut rooms = [(&gpus[0], Bytes(room))];
-        let planned = plan_experts(&mut plan, &experts, &mut rooms).unwrap();
+        let order: Vec<usize> = (0..experts.len()).rev().collect();
+        let planned = plan_experts(&mut plan, &experts, &order, &mut rooms).unwrap();
         let mut placed = plan.read(Readers::default()).unwrap();
         let placed = gpus_of(&mut placed, planned, &gpus);
         assert_eq!(
@@ -264,7 +317,7 @@ fn weights_of_a_type_without_a_gpu_kernel_go_into_memory() {
     let mut plan = Plan::new(tiny.gguf());
     let dense = [f16, bf16].map(|matrix| plan_dense(&mut plan, Some(&gpus[0]), matrix).unwrap());
     let mut rooms = [(&gpus[0], Bytes(usize::MAX))];
-    let planned = plan_experts(&mut plan, &[[f16; 3], [bf16; 3]], &mut rooms).unwrap();
+    let planned = plan_experts(&mut plan, &[[f16; 3], [bf16; 3]], &[1, 0], &mut rooms).unwrap();
     assert_eq!(rooms[0].1, Bytes(usize::MAX - 3 * bf16.bytes().len()));
     let mut placed = plan.read(Readers::default()).unwrap();
     let dense = dense.map(|planned| gpu_of(&mut placed, planned, &gpus));

@@ -10,7 +10,8 @@ use crate::deepseek41::engram::{self, Engram, Hashes, Lookback, NgramHash};
 use crate::deepseek41::hyper::{HyperConnection, Mix, collapse, expand_and_collapse};
 use crate::deepseek41::kernels::{COEFFICIENTS, Columns, Kernels, PART_KEYS, PARTS_BYTES};
 use crate::deepseek41::load::{LoadError, Loader, Sublayer};
-use crate::deepseek41::moe::{Moe, Prefetched};
+use crate::deepseek41::moe::{ExpertId, Moe, Prefetched};
+use crate::deepseek41::profile::Profile;
 use crate::gguf::Gguf;
 use crate::gpu::{Bytes, CopyMemory, Gpu, GpuError};
 use crate::matrix::{Matrix, Resident};
@@ -211,20 +212,43 @@ fn plan_dense<'a>(
 /// 8-byte entry a 4 KiB page.
 const LOCKED_PER_TABLE_BYTE: usize = 512;
 
-/// Places `experts` on each GPU of `rooms` in turn, from the last on, each whose types it has
-/// kernels for and that fits in what is left of its room beside the page tables of what stays in
-/// memory; the rest in memory. The last layers run a prompt's last tokens only, too few to hide
-/// the copies of their experts.
+/// The order routed experts, each of `owners`' layer and id, take GPU memory in: from the last on,
+/// but with a `profile` the experts of the last tokens' layers first, by share of their layer.
+fn placement(
+    config: &Config,
+    profile: Option<&Profile>,
+    owners: &[(usize, ExpertId)],
+) -> Vec<usize> {
+    // The last layers run a prompt's last tokens only, too few to hide the copies of their experts.
+    let last_first = (0..owners.len()).rev();
+    let Some(profile) = profile else {
+        return last_first.collect();
+    };
+    let shares: Vec<f64> = (owners.iter())
+        .map(|&(layer, expert)| profile.share(layer, expert))
+        .collect();
+    let (mut last, rest): (Vec<usize>, Vec<usize>) =
+        last_first.partition(|&i| reaching(config, owners[i].0, 0) < usize::MAX);
+    // Each of those layers then copies only its experts that run least.
+    last.sort_by(|&a, &b| shares[b].total_cmp(&shares[a]));
+    last.into_iter().chain(rest).collect()
+}
+
+/// Places `experts` on each GPU of `rooms` in turn, in `order`, each whose types it has kernels
+/// for and that fits in what is left of its room beside the page tables of what stays in memory;
+/// the rest in memory.
 fn plan_experts<'a>(
     plan: &mut Plan<'a>,
     experts: &[[Matrix<'a>; 3]],
+    order: &[usize],
     rooms: &mut [(&'a Gpu, Bytes)],
 ) -> Result<Vec<[Planned; 3]>, GpuError> {
     let size = |expert: &[Matrix; 3]| expert.iter().map(|m| m.bytes().len()).sum::<usize>();
     let mut held = plan.in_memory().0 + experts.iter().map(size).sum::<usize>();
     let mut places: Vec<Option<[Planned; 3]>> = vec![None; experts.len()];
     for (gpu, room) in rooms {
-        for (expert, place) in experts.iter().zip(&mut places).rev() {
+        for &i in order {
+            let (expert, place) = (&experts[i], &mut places[i]);
             let size = size(expert);
             let fits = || {
                 let tables = (held - size).div_ceil(LOCKED_PER_TABLE_BYTE);
@@ -260,8 +284,9 @@ pub struct Sequence {
 impl<'a> Model<'a> {
     /// The model in `gguf`, which `config` describes: the weights it multiplies on the first of
     /// `gpus` where it has a kernel for them, then as many routed experts as fit on each of them in
-    /// turn, from the last layer back; the rest in memory. `readers` read the files at once. A pass
-    /// through the blocks takes at most `pass` tokens, and the first GPU keeps room for one.
+    /// turn, from the last layer back, those of the last tokens' layers hottest first by `profile`;
+    /// the rest in memory. `readers` read the files at once. A pass through the blocks takes at most
+    /// `pass` tokens, and the first GPU keeps room for one.
     ///
     /// # Errors
     ///
@@ -273,6 +298,7 @@ impl<'a> Model<'a> {
         gpus: &'a [Gpu],
         readers: Readers,
         pass: TokenCount,
+        profile: Option<&Profile>,
     ) -> Result<Self, LoadError> {
         let loader = Loader::new(gguf, config.clone());
         let ngrams = loader.ngram_hash()?;
@@ -282,11 +308,14 @@ impl<'a> Model<'a> {
         let (norm, mut head) = loader.head()?;
         let mut plan = Plan::new(gguf);
         let embedding = plan.memory(loader.embedding()?);
-        let (mut dense, mut routed) = (vec![&mut head], Vec::new());
+        let (mut dense, mut routed, mut owners) = (vec![&mut head], Vec::new(), Vec::new());
         for block in &mut blocks {
+            let layer = block.layer;
             let (always, experts) = block.weights_mut();
             dense.extend(always);
+            let before = routed.len();
             routed.extend(experts);
+            owners.extend((0..routed.len() - before).map(|e| (layer, ExpertId(e))));
         }
         // The weights every token needs take their GPU memory before the experts measure theirs.
         let mut planned = (dense.iter())
@@ -312,9 +341,14 @@ impl<'a> Model<'a> {
             .map(|(gpu, spare)| Ok((gpu, Bytes(gpu.free()?.0.saturating_sub(spare.0)))))
             .collect::<Result<Vec<_>, GpuError>>()?;
         planned.extend(
-            plan_experts(&mut plan, &experts, &mut rooms)?
-                .into_iter()
-                .flatten(),
+            plan_experts(
+                &mut plan,
+                &experts,
+                &placement(&config, profile, &owners),
+                &mut rooms,
+            )?
+            .into_iter()
+            .flatten(),
         );
         let mut placed = plan.read(readers)?;
         for (weights, planned) in dense
