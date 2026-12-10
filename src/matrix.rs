@@ -5,6 +5,7 @@ mod tests;
 
 use crate::gguf::GgmlType;
 use crate::ops::dot;
+use crate::probes;
 use crate::quant::{Decode, decoder};
 use rayon::prelude::*;
 use std::cell::RefCell;
@@ -156,17 +157,19 @@ impl<'a> Matrix<'a> {
         assert!(x.len().is_multiple_of(self.cols), "tokens of {}", self.cols);
         let tokens = x.len() / self.cols;
         assert_eq!(out.len(), tokens * self.rows, "{tokens} outputs");
+        probes::matrix_start(self.rows, self.cols, tokens, self.rows * self.row_bytes);
         if tokens == 1 {
             self.by_row(x, out);
-            return;
-        }
-        let mut by_row = vec![0.0; out.len()];
-        self.by_row(x, &mut by_row);
-        for (r, products) in by_row.chunks_exact(tokens).enumerate() {
-            for (t, &product) in products.iter().enumerate() {
-                out[t * self.rows + r] = product;
+        } else {
+            let mut by_row = vec![0.0; out.len()];
+            self.by_row(x, &mut by_row);
+            for (r, products) in by_row.chunks_exact(tokens).enumerate() {
+                for (t, &product) in products.iter().enumerate() {
+                    out[t * self.rows + r] = product;
+                }
             }
         }
+        probes::matrix_done(self.rows);
     }
 
     /// Fills `out` with each row's products, one per token, in tasks of consecutive rows.
@@ -178,6 +181,8 @@ impl<'a> Matrix<'a> {
         out.par_chunks_mut(rows_per_task * tokens)
             .enumerate()
             .for_each(|(task, out)| {
+                let (first, count) = (task * rows_per_task, out.len() / tokens);
+                probes::rows_start(first, count, count * self.row_bytes);
                 ROW.with_borrow_mut(|row| {
                     row.resize(self.cols, 0.0);
                     for (i, products) in out.chunks_exact_mut(tokens).enumerate() {
@@ -187,6 +192,7 @@ impl<'a> Matrix<'a> {
                         }
                     }
                 });
+                probes::rows_done(first);
             });
     }
 }

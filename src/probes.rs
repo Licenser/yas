@@ -1,0 +1,128 @@
+//! The engine's static probes, for tracers such as bpftrace, perf and gdb. Each probe is a `nop`
+//! where it is placed and a note in the binary telling a tracer where to attach and how to read
+//! its arguments. Each kind of work has a probe where it starts and one where it is done, so a
+//! trace draws as a lane of work per thread.
+#![expect(
+    clippy::inline_always,
+    reason = "a probe belongs where it is called, not behind a call"
+)]
+
+#[cfg(test)]
+mod tests;
+
+use crate::tokens::{Position, TokenCount, TokenId};
+use probe::probe;
+
+/// An answer to a prompt of `prompt` tokens starts.
+#[inline(always)]
+pub fn answer_start(prompt: TokenCount) {
+    probe!(yas, answer_start, prompt.0);
+}
+
+/// The answer is done, finished or cut short.
+#[inline(always)]
+pub fn answer_done() {
+    probe!(yas, answer_done);
+}
+
+/// The next token is drawn from the logits.
+#[inline(always)]
+pub fn sample_start() {
+    probe!(yas, sample_start);
+}
+
+/// `token` was drawn.
+#[inline(always)]
+pub fn sample_done(token: TokenId) {
+    probe!(yas, sample_done, token.0);
+}
+
+/// `tokens` tokens from `position` on go through the model.
+#[inline(always)]
+pub fn forward_start(tokens: usize, position: Position) {
+    probe!(yas, forward_start, tokens, position.0);
+}
+
+/// The model has given the logits after the chunk.
+#[inline(always)]
+pub fn forward_done(tokens: usize) {
+    probe!(yas, forward_done, tokens);
+}
+
+/// Layer `layer` adds its engram lookups for `tokens` tokens.
+#[inline(always)]
+pub fn engram_start(layer: usize, tokens: usize) {
+    probe!(yas, engram_start, layer, tokens);
+}
+
+#[inline(always)]
+pub fn engram_done(layer: usize) {
+    probe!(yas, engram_done, layer);
+}
+
+/// Layer `layer` attends for `tokens` tokens.
+#[inline(always)]
+pub fn attention_start(layer: usize, tokens: usize) {
+    probe!(yas, attention_start, layer, tokens);
+}
+
+#[inline(always)]
+pub fn attention_done(layer: usize) {
+    probe!(yas, attention_done, layer);
+}
+
+/// Layer `layer` routes `tokens` tokens through its experts.
+#[inline(always)]
+pub fn moe_start(layer: usize, tokens: usize) {
+    probe!(yas, moe_start, layer, tokens);
+}
+
+#[inline(always)]
+pub fn moe_done(layer: usize) {
+    probe!(yas, moe_done, layer);
+}
+
+/// Expert `expert` of the layer runs on the `tokens` tokens routed to it; the shared expert is
+/// numbered after the routed ones.
+#[inline(always)]
+pub fn expert_start(expert: usize, tokens: usize) {
+    probe!(yas, expert_start, expert, tokens);
+}
+
+#[inline(always)]
+pub fn expert_done(expert: usize) {
+    probe!(yas, expert_done, expert);
+}
+
+/// The final norm and the output head turn the chunk's last token into logits.
+#[inline(always)]
+pub fn head_start() {
+    probe!(yas, head_start);
+}
+
+#[inline(always)]
+pub fn head_done() {
+    probe!(yas, head_done);
+}
+
+/// A `rows` × `cols` matrix of `bytes` bytes multiplies `tokens` tokens.
+#[inline(always)]
+pub fn matrix_start(rows: usize, cols: usize, tokens: usize, bytes: usize) {
+    probe!(yas, matrix_start, rows, cols, tokens, bytes);
+}
+
+#[inline(always)]
+pub fn matrix_done(rows: usize) {
+    probe!(yas, matrix_done, rows);
+}
+
+/// A worker multiplies `count` rows from row `first` on, reading `bytes` bytes of weights.
+#[inline(always)]
+pub fn rows_start(first: usize, count: usize, bytes: usize) {
+    probe!(yas, rows_start, first, count, bytes);
+}
+
+#[inline(always)]
+pub fn rows_done(first: usize) {
+    probe!(yas, rows_done, first);
+}

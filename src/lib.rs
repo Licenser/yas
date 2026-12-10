@@ -11,6 +11,7 @@ pub mod gguf;
 pub mod matrix;
 pub mod openai;
 pub mod ops;
+pub mod probes;
 pub mod prompt;
 pub mod quant;
 pub mod sampler;

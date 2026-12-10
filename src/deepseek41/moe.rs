@@ -6,6 +6,7 @@ mod tests;
 
 use crate::deepseek41::config;
 use crate::matrix::Matrix;
+use crate::probes;
 
 /// An expert's index within its layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -223,7 +224,9 @@ impl<'a> Moe<'a> {
             }
             let weights: Vec<f32> = group.iter().map(|(_, _, weight)| *weight).collect();
             outputs.resize(inputs.len(), 0.0);
+            probes::expert_start(group[0].0.0, group.len());
             self.experts[group[0].0.0].apply(&inputs, &weights, &mut outputs);
+            probes::expert_done(group[0].0.0);
             for ((_, token, _), y) in group.iter().zip(outputs.chunks_exact(dim)) {
                 for (out, y) in out[token * dim..].iter_mut().zip(y) {
                     *out += y;
@@ -231,7 +234,9 @@ impl<'a> Moe<'a> {
             }
         }
         let mut shared = vec![0.0; x.len()];
+        probes::expert_start(self.experts.len(), x.len() / dim);
         self.shared.apply(x, &vec![1.0; x.len() / dim], &mut shared);
+        probes::expert_done(self.experts.len());
         for (out, shared) in out.iter_mut().zip(&shared) {
             *out += shared;
         }

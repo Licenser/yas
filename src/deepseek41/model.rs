@@ -13,6 +13,7 @@ use crate::deepseek41::moe::Moe;
 use crate::gguf::Gguf;
 use crate::matrix::Matrix;
 use crate::ops::rms_norm;
+use crate::probes;
 use crate::tokens::{Position, TokenId};
 
 /// A DeepSeek-V4.1 model, its weights read in place from its GGUF files.
@@ -30,6 +31,7 @@ pub struct Model<'a> {
 /// between hyper-connections.
 #[derive(Debug)]
 struct Block<'a> {
+    layer: usize,
     engram: Option<Engram<'a>>,
     attention_hyper: HyperConnection<'a>,
     attention_norm: Vec<f32>,
@@ -60,6 +62,7 @@ impl<'a> Model<'a> {
         let block = |layer| {
             let (attention_norm, moe_norm) = loader.norms(layer)?;
             Ok(Block {
+                layer,
                 engram: match &ngrams {
                     Some(ngrams) => loader.engram(layer, ngrams)?,
                     None => None,
@@ -110,6 +113,7 @@ impl<'a> Model<'a> {
     /// model.
     pub fn forward(&self, tokens: &[TokenId], sequence: &mut Sequence) -> Vec<f32> {
         let last = tokens.len().checked_sub(1).expect("a chunk holds a token");
+        probes::forward_start(tokens.len(), sequence.next);
         let (dim, copies) = (self.config.dim, self.config.hyper.copies);
         let mut stream = vec![0.0; tokens.len() * copies * dim];
         for (token, copies) in tokens.iter().zip(stream.chunks_exact_mut(copies * dim)) {
@@ -131,10 +135,12 @@ impl<'a> Model<'a> {
         let mut handoff = Handoff::new(tokens.len());
         for block in &self.blocks {
             if let Some(engram) = &block.engram {
+                probes::engram_start(block.layer, tokens.len());
                 engram.apply(
                     hashes.as_ref().expect("a model with an engram hashes"),
                     &mut stream,
                 );
+                probes::engram_done(block.layer);
             }
             pre = block.forward(
                 &mut stream,
@@ -145,6 +151,7 @@ impl<'a> Model<'a> {
                 &self.config,
             );
         }
+        probes::head_start();
         let stream = &stream[last * copies * dim..];
         let x = collapsed(
             stream,
@@ -155,8 +162,10 @@ impl<'a> Model<'a> {
         );
         let mut logits = vec![0.0; self.vocab()];
         self.head.apply(&x, &mut logits);
+        probes::head_done();
         let fed = u32::try_from(tokens.len()).expect("chunks fit in u32");
         sequence.next = Position(sequence.next.0 + fed);
+        probes::forward_done(tokens.len());
         logits
     }
 }
@@ -174,16 +183,21 @@ impl Block<'_> {
         config: &Config,
     ) -> Vec<f32> {
         let (copies, eps) = (config.hyper.copies, config.norm_eps);
+        let tokens = stream.len() / (copies * config.dim);
+        probes::attention_start(self.layer, tokens);
         let attention_mixes = self.attention_hyper.mix(stream);
         let x = collapsed(stream, pre, copies, &self.attention_norm, eps);
         let mut out = vec![0.0; x.len()];
         self.attention.forward(&x, start, memory, handoff, &mut out);
         expand(&attention_mixes, &out, stream);
+        probes::attention_done(self.layer);
+        probes::moe_start(self.layer, tokens);
         let moe_mixes = self.moe_hyper.mix(stream);
         // The experts read the copies as attention's coefficients collapse them.
         let x = collapsed(stream, &pres(&attention_mixes), copies, &self.moe_norm, eps);
         self.moe.apply(&x, &mut out);
         expand(&moe_mixes, &out, stream);
+        probes::moe_done(self.layer);
         pres(&moe_mixes)
     }
 }

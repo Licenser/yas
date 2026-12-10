@@ -6,6 +6,7 @@ mod tests;
 
 use crate::engine::{Event, Job, Reply};
 use crate::openai::{FinishReason, Stop};
+use crate::probes;
 use crate::sampler::Sampler;
 use crate::stop::{Passed, StopFilter};
 use crate::tokenizer::{Decoder, Tokenizer, TokenizerError};
@@ -25,6 +26,7 @@ pub fn answer(
         reply,
     } = job;
     let prompted = TokenCount(u32::try_from(prompt.len()).unwrap_or(u32::MAX));
+    probes::answer_start(prompted);
     let room = TokenCount(context.0.saturating_sub(prompted.0));
     let generation = Generation {
         tokenizer,
@@ -53,6 +55,7 @@ pub fn answer(
         Err(Cut::Gone) => {}
         Err(Cut::Unknown(err)) => tracing::error!("cannot decode the model's answer: {err}"),
     }
+    probes::answer_done();
 }
 
 /// Why an answer ended before its finish.
@@ -89,7 +92,10 @@ impl Generation<'_> {
             if self.completion == self.limit {
                 return self.end(FinishReason::Length);
             }
-            let token = self.sampler.sample(&next(&fed));
+            let logits = next(&fed);
+            probes::sample_start();
+            let token = self.sampler.sample(&logits);
+            probes::sample_done(token);
             self.completion.0 += 1;
             if token == self.tokenizer.eos() {
                 return self.end(FinishReason::Stop);

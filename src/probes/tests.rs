@@ -1,0 +1,126 @@
+use std::collections::BTreeMap;
+use std::ffi::CStr;
+use std::fs;
+
+/// The lane script, which draws every probe.
+const LANES: &str = include_str!("../../tools/trace/lanes.bt");
+
+/// The `yas` probes in this binary's `stapsdt` notes, each name with its number of arguments.
+fn probes() -> BTreeMap<String, usize> {
+    let elf = fs::read("/proc/self/exe").unwrap();
+    let int = |at: usize, size: usize| {
+        let bytes = &elf[at..at + size];
+        bytes.iter().rev().fold(0, |n, &b| n << 8 | usize::from(b))
+    };
+    let (sections, size, count, names) = (int(0x28, 8), int(0x3a, 2), int(0x3c, 2), int(0x3e, 2));
+    let header = |i: usize| sections + i * size;
+    let strings = int(header(names) + 24, 8);
+    let name = |i| CStr::from_bytes_until_nul(&elf[strings + int(header(i), 4)..]).unwrap();
+    let notes = (0..count)
+        .find(|&i| name(i) == c".note.stapsdt")
+        .expect("a probe note");
+    let mut at = int(header(notes) + 24, 8);
+    let end = at + int(header(notes) + 32, 8);
+    let mut found = BTreeMap::new();
+    while at < end {
+        let (name_size, desc_size) = (int(at, 4), int(at + 4, 4));
+        let desc = at + 12 + name_size.next_multiple_of(4);
+        // The probe's address, the base it is relative to and its semaphore come first.
+        let mut fields = elf[desc + 24..desc + desc_size].split(|&b| b == 0);
+        let mut field = || String::from_utf8(fields.next().unwrap().to_vec()).unwrap();
+        let (provider, probe, args) = (field(), field(), field());
+        if provider == "yas" {
+            let args = args.split_whitespace().count();
+            let known = found.insert(probe.clone(), args);
+            assert!(
+                known.is_none_or(|n| n == args),
+                "{probe} takes {args} arguments"
+            );
+        }
+        at = desc + desc_size.next_multiple_of(4);
+    }
+    found
+}
+
+/// The script's code without its strings and comments.
+fn code(script: &str) -> String {
+    let mut code = String::new();
+    for line in script.lines().filter(|l| !l.trim_start().starts_with("//")) {
+        let (mut quoted, mut escaped) = (false, false);
+        for c in line.chars() {
+            match (quoted, escaped, c) {
+                (true, false, '\\') => escaped = true,
+                (true, true, _) => escaped = false,
+                (_, false, '"') => quoted = !quoted,
+                (false, _, c) => code.push(c),
+                (true, false, _) => {}
+            }
+        }
+        code.push('\n');
+    }
+    code
+}
+
+/// Each probe `script` attaches to by name, with how many of its arguments it reads.
+fn attached(script: &str) -> BTreeMap<String, usize> {
+    let mut attached = BTreeMap::new();
+    for block in code(script).split('}') {
+        let Some((head, body)) = block.split_once('{') else {
+            continue;
+        };
+        let read = body
+            .match_indices("arg")
+            .filter_map(|(at, _)| {
+                let digits = body[at + 3..].split(|c: char| !c.is_ascii_digit()).next()?;
+                digits.parse::<usize>().ok().map(|n| n + 1)
+            })
+            .max()
+            .unwrap_or(0);
+        let names = head.split(',').filter_map(|point| {
+            let name = point
+                .split_whitespace()
+                .next()?
+                .strip_prefix("usdt:*:yas:")?;
+            (!name.contains('*')).then(|| name.to_owned())
+        });
+        for name in names {
+            assert!(
+                attached.insert(name.clone(), read).is_none(),
+                "{name} twice"
+            );
+        }
+    }
+    attached
+}
+
+#[test]
+fn every_kind_of_work_has_a_start_and_a_done() {
+    let probes = probes();
+    let pairs = probes.keys().map(|name| {
+        let (kind, other) = match name.rsplit_once('_') {
+            Some((kind, "start")) => (kind, "done"),
+            Some((kind, "done")) => (kind, "start"),
+            _ => panic!("{name} neither starts nor ends work"),
+        };
+        (name, format!("{kind}_{other}"))
+    });
+    for (name, partner) in pairs {
+        assert!(probes.contains_key(&partner), "{name} without {partner}");
+    }
+}
+
+#[test]
+fn the_lane_script_draws_every_probe_from_its_arguments() {
+    let (probes, attached) = (probes(), attached(LANES));
+    assert_eq!(
+        attached.keys().collect::<Vec<_>>(),
+        probes.keys().collect::<Vec<_>>()
+    );
+    for (name, read) in attached {
+        assert!(
+            read <= probes[&name],
+            "{name} has {} arguments",
+            probes[&name]
+        );
+    }
+}

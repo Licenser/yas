@@ -1,0 +1,100 @@
+#!/usr/bin/env bpftrace
+// yas's work as Chrome trace events, a lane per thread; open the output in ui.perfetto.dev:
+//   sudo bpftrace -q -p "$(pidof yas)" tools/trace/lanes.bt > lanes.json
+
+BEGIN {
+    printf("[\n");
+}
+
+usdt:*:yas:*_start /!@named[tid]/ {
+    @named[tid] = 1;
+    @process = pid;
+    printf("{\"ph\":\"M\",\"name\":\"thread_name\",\"pid\":%d,\"tid\":%d,\"args\":{\"name\":\"%s\"}},\n",
+        pid, tid, comm);
+}
+
+usdt:*:yas:answer_start {
+    $t = nsecs;
+    printf("{\"ph\":\"B\",\"name\":\"answer\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"prompt\":%lld}},\n",
+        pid, tid, $t / 1000, $t % 1000, arg0);
+}
+
+usdt:*:yas:sample_start {
+    $t = nsecs;
+    printf("{\"ph\":\"B\",\"name\":\"sample\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu},\n",
+        pid, tid, $t / 1000, $t % 1000);
+}
+
+usdt:*:yas:sample_done {
+    $t = nsecs;
+    printf("{\"ph\":\"E\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"token\":%lld}},\n",
+        pid, tid, $t / 1000, $t % 1000, arg0);
+}
+
+usdt:*:yas:forward_start {
+    $t = nsecs;
+    printf("{\"ph\":\"B\",\"name\":\"forward\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"tokens\":%lld,\"position\":%lld}},\n",
+        pid, tid, $t / 1000, $t % 1000, arg0, arg1);
+}
+
+usdt:*:yas:engram_start {
+    $t = nsecs;
+    printf("{\"ph\":\"B\",\"name\":\"engram\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"layer\":%lld,\"tokens\":%lld}},\n",
+        pid, tid, $t / 1000, $t % 1000, arg0, arg1);
+}
+
+usdt:*:yas:attention_start {
+    $t = nsecs;
+    printf("{\"ph\":\"B\",\"name\":\"attention\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"layer\":%lld,\"tokens\":%lld}},\n",
+        pid, tid, $t / 1000, $t % 1000, arg0, arg1);
+}
+
+usdt:*:yas:moe_start {
+    $t = nsecs;
+    printf("{\"ph\":\"B\",\"name\":\"moe\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"layer\":%lld,\"tokens\":%lld}},\n",
+        pid, tid, $t / 1000, $t % 1000, arg0, arg1);
+}
+
+usdt:*:yas:expert_start {
+    $t = nsecs;
+    printf("{\"ph\":\"B\",\"name\":\"expert\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"expert\":%lld,\"tokens\":%lld}},\n",
+        pid, tid, $t / 1000, $t % 1000, arg0, arg1);
+}
+
+usdt:*:yas:head_start {
+    $t = nsecs;
+    printf("{\"ph\":\"B\",\"name\":\"head\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu},\n",
+        pid, tid, $t / 1000, $t % 1000);
+}
+
+usdt:*:yas:matrix_start {
+    $t = nsecs;
+    printf("{\"ph\":\"B\",\"name\":\"matrix\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"rows\":%lld,\"cols\":%lld,\"tokens\":%lld,\"bytes\":%lld}},\n",
+        pid, tid, $t / 1000, $t % 1000, arg0, arg1, arg2, arg3);
+}
+
+usdt:*:yas:rows_start {
+    $t = nsecs;
+    printf("{\"ph\":\"B\",\"name\":\"rows\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"first\":%lld,\"rows\":%lld,\"bytes\":%lld}},\n",
+        pid, tid, $t / 1000, $t % 1000, arg0, arg1, arg2);
+}
+
+usdt:*:yas:answer_done,
+usdt:*:yas:forward_done,
+usdt:*:yas:engram_done,
+usdt:*:yas:attention_done,
+usdt:*:yas:moe_done,
+usdt:*:yas:expert_done,
+usdt:*:yas:head_done,
+usdt:*:yas:matrix_done,
+usdt:*:yas:rows_done {
+    $t = nsecs;
+    printf("{\"ph\":\"E\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu},\n",
+        pid, tid, $t / 1000, $t % 1000);
+}
+
+END {
+    printf("{\"ph\":\"M\",\"name\":\"process_name\",\"pid\":%d,\"args\":{\"name\":\"yas\"}}\n]\n", @process);
+    clear(@named);
+    clear(@process);
+}
