@@ -14,7 +14,7 @@ use crate::weights::Weights;
 use cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg};
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 /// Threads that read the tables' rows ahead, more than the CPU has cores, as they wait for the disk.
 const READERS: usize = 64;
@@ -205,6 +205,8 @@ pub struct Engram<'a> {
     kv: Weights<'a>,
     /// The product of the two match weights, per copy and value.
     weight: Vec<f32>,
+    /// `weight` on the GPU, copied there at first use.
+    weight_on_gpu: OnceLock<CudaSlice<f32>>,
     /// Which engram layer of the hashes this one reads.
     index: usize,
     copies: usize,
@@ -241,6 +243,7 @@ impl<'a> Engram<'a> {
             table,
             kv,
             weight,
+            weight_on_gpu: OnceLock::new(),
             index: config.layers[..layer].iter().filter(|l| l.engram).count(),
             copies,
             norm_eps: config.norm_eps,
@@ -313,7 +316,8 @@ impl<'a> Engram<'a> {
         );
         let looked_up = gpu.upload(&self.looked_up(hashes))?;
         let keys_and_values = self.kv.apply_on_gpu(gpu, &looked_up)?;
-        let weight = gpu.upload(&self.weight)?;
+        let weight = (self.weight_on_gpu)
+            .get_or_init(|| gpu.upload(&self.weight).expect("the GPU holds the weight"));
         let dim = self.weight.len() / self.copies;
         let n = i32::try_from(dim).expect("rows fit in i32");
         let config = LaunchConfig {
@@ -329,7 +333,7 @@ impl<'a> Engram<'a> {
         launch
             .arg(streams)
             .arg(&keys_and_values)
-            .arg(&weight)
+            .arg(weight)
             .arg(&n)
             .arg(&self.norm_eps)
             .arg(&self.scale);
