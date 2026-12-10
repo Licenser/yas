@@ -114,7 +114,8 @@ fn experts_on_the_gpu_give_the_references_outputs() {
 }
 
 /// The GPU's feed-forward layer gives the reference's outputs wherever the routed experts are:
-/// layer 0 keeps them all in memory, layer 1 has them all on the GPU, the others some of each.
+/// layer 0 keeps them all in memory, layer 1 has them all on the GPU, the others some of each. A
+/// chunk's experts in memory pass through the GPU, and a single token's run on the host.
 #[test]
 fn layers_on_the_gpu_give_the_references_outputs() {
     let tiny = Reference::open("tiny.gguf");
@@ -135,13 +136,18 @@ fn layers_on_the_gpu_give_the_references_outputs() {
             }
         }
         let input = reference.floats(&format!("moe.{i}.input"));
-        let got = moe.apply_on_gpu(&kernels, &GPU.upload(&input).unwrap());
-        assert_close(
-            &GPU.download(&got.unwrap()).unwrap(),
-            &reference.floats(&format!("moe.{i}.output")),
-            2e-6,
-            &format!("layer {i}"),
-        );
+        let want = reference.floats(&format!("moe.{i}.output"));
+        let run = |x: &[f32]| {
+            let got = moe.apply_on_gpu(&kernels, &GPU.upload(x).unwrap());
+            GPU.download(&got.unwrap()).unwrap()
+        };
+        assert_close(&run(&input), &want, 2e-6, &format!("layer {i}"));
+        let tokens = input
+            .chunks_exact(config.dim)
+            .zip(want.chunks_exact(config.dim));
+        for (t, (input, want)) in tokens.enumerate() {
+            assert_close(&run(input), want, 2e-6, &format!("layer {i}, token {t}"));
+        }
     }
 }
 

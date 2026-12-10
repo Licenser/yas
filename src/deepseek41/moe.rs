@@ -196,6 +196,34 @@ impl<'a> Expert<'a> {
         self.down.apply_on_gpu(gpu, &gate)
     }
 
+    /// Whether its matrices are in memory, of types `gpu` multiplies, so it can pass through it.
+    fn streams_to(&self, gpu: &Gpu) -> bool {
+        self.in_memory()
+            .is_some_and(|matrices| matrices.iter().all(|m| gpu.multiplies(m.kind())))
+    }
+
+    /// [`Expert::apply_on_gpu`]'s outputs, its matrices in memory copied onto the GPU for them.
+    ///
+    /// # Safety
+    ///
+    /// The expert's memory stays until the stream has done the copies.
+    unsafe fn streamed(
+        &self,
+        kernels: &Kernels,
+        x: &CudaSlice<f32>,
+        weights: &CudaView<f32>,
+    ) -> Result<CudaSlice<f32>, GpuError> {
+        let gpu = kernels.gpu;
+        let [gate, up, down] = self
+            .in_memory()
+            .expect("an expert in memory")
+            .map(|matrix| {
+                // SAFETY: the caller keeps the memory until the stream has done the copy.
+                unsafe { gpu.copy_matrix(&matrix) }.map(|copy| Weights::Gpu(gpu, copy))
+            });
+        Expert::new(gate?, up?, down?, self.limit).apply_on_gpu(kernels, x, weights)
+    }
+
     /// Its gate, up and down matrices, when all three are in memory.
     fn in_memory(&self) -> Option<[Matrix<'_>; 3]> {
         Some([
@@ -315,9 +343,13 @@ impl<'a> Moe<'a> {
         assert_eq!(x.len(), tokens * dim, "whole tokens");
         let logits = self.router.project.apply_on_gpu(gpu, x)?;
         let picks = picks(self.router.routes(&gpu.download(&logits)?));
-        let (here, elsewhere): (Vec<&[Pick]>, Vec<&[Pick]>) = picks
-            .chunk_by(|a, b| a.0 == b.0)
-            .partition(|group| self.experts[group[0].0.0].is_on(gpu));
+        // A chunk's experts in memory pass through the GPU; a single token's are quicker on the host.
+        let streams = |expert: &Expert| tokens > 1 && expert.streams_to(gpu);
+        let (here, elsewhere): (Vec<&[Pick]>, Vec<&[Pick]>) =
+            picks.chunk_by(|a, b| a.0 == b.0).partition(|group| {
+                let expert = &self.experts[group[0].0.0];
+                expert.is_on(gpu) || streams(expert)
+            });
         // The host reads its experts' rows before the GPU's experts hold the stream.
         let on_host = if elsewhere.is_empty() {
             Vec::new()
@@ -331,14 +363,21 @@ impl<'a> Moe<'a> {
         let (rows, weights) = (gpu.upload(&rows)?, gpu.upload(&weights)?);
         let ones = gpu.upload(&vec![1.0; tokens])?;
         let mut out = self.shared.apply_on_gpu(kernels, x, &ones.slice(..))?;
-        let mut at = 0;
+        let (mut at, mut streamed) = (0, false);
         for group in &here {
             let span = at..at + group.len();
             at = span.end;
             let rows = rows.slice(span.clone());
             let inputs = kernels.gather_rows(x, &rows, dim)?;
-            let expert = &self.experts[group[0].0.0];
-            let outputs = expert.apply_on_gpu(kernels, &inputs, &weights.slice(span))?;
+            let (expert, weights) = (&self.experts[group[0].0.0], weights.slice(span));
+            let outputs = if expert.is_on(gpu) {
+                expert.apply_on_gpu(kernels, &inputs, &weights)?
+            } else {
+                streamed = true;
+                // SAFETY: the layer waits for the stream before it returns, while it holds the
+                // expert's memory.
+                unsafe { expert.streamed(kernels, &inputs, &weights) }?
+            };
             kernels.scatter_add_rows(&outputs, &rows, &mut out)?;
         }
 
@@ -346,6 +385,9 @@ impl<'a> Moe<'a> {
             let mut sums = vec![0.0; x.len()];
             self.add_routed(elsewhere.into_iter(), &on_host, &mut sums);
             kernels.add(&mut out, &gpu.upload(&sums)?)?;
+        }
+        if streamed {
+            gpu.synchronize()?;
         }
         Ok(out)
     }

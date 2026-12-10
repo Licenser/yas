@@ -306,6 +306,32 @@ impl Gpu {
         })
     }
 
+    /// A copy of `matrix` in fresh GPU memory, queued on the stream.
+    ///
+    /// # Safety
+    ///
+    /// `matrix`'s bytes stay as they are until the stream has done the copy: from page-locked
+    /// memory the GPU copies after this returns.
+    ///
+    /// # Errors
+    ///
+    /// As [`Gpu::reserve`].
+    pub unsafe fn copy_matrix(&self, matrix: &Matrix) -> Result<GpuMatrix, GpuError> {
+        let (rows, cols) = self.shape(matrix)?;
+        let len = matrix.bytes().len();
+        // SAFETY: the copy queued next writes every byte before any later work reads them.
+        let mut bytes = unsafe { self.stream.alloc::<u8>(len) }?;
+        self.timed(c"upload", len, || {
+            Ok(self.stream.memcpy_htod(matrix.bytes(), &mut bytes)?)
+        })?;
+        Ok(GpuMatrix {
+            kind: matrix.kind(),
+            rows,
+            cols,
+            bytes,
+        })
+    }
+
     /// `matrix`'s rows and columns as the kernels take them.
     ///
     /// # Errors
