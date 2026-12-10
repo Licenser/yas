@@ -262,6 +262,23 @@ fn chunks_of_every_int8_type_are_the_decoded_dot_products() {
     grouped_products_are_each_matrixs_own(&mut rng);
 }
 
+/// F32 and BF16 matrices give the decoded rows' dot products for enough tokens to multiply in
+/// tiles, their rows and tokens past a tile's.
+#[test]
+fn many_tokens_of_float_matrices_are_the_decoded_dot_products() {
+    let mut rng = StdRng::seed_from_u64(11);
+    let (rows, cols, tokens) = (130, 256, 520);
+    for kind in [GgmlType::F32, GgmlType::BF16] {
+        let bytes = drawn(kind, rows, cols, &mut rng);
+        let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
+        let x: Vec<f32> = (0..tokens * cols)
+            .map(|_| rng.random_range(-1.0..1.0))
+            .collect();
+        let off = off_from_decoded(&matrix, &x, &on_gpu(&matrix, &x));
+        assert!(off.is_none(), "{kind:?}: {}", off.unwrap_or_default());
+    }
+}
+
 /// Matrices of several types multiplied together each give the products they give alone, for
 /// spans of one token, none, more than a narrow tile and more than a wide one.
 fn grouped_products_are_each_matrixs_own(rng: &mut StdRng) {

@@ -36,6 +36,31 @@ const MATRIX_KERNELS: [(GgmlType, &CStr); 8] = [
     (GgmlType::IQ1_M, c"matrix_iq1_m"),
 ];
 
+/// The kernels of `kernels/matrix.cu` that multiply many tokens with float matrices in tiles,
+/// each block reusing its tokens and rows from shared memory.
+const TILED_KERNELS: [(GgmlType, &CStr); 2] = [
+    (GgmlType::F32, c"tiled_f32"),
+    (GgmlType::BF16, c"tiled_bf16"),
+];
+
+/// Threads in a block of the tiled kernels.
+const TILE_THREADS: u32 = 256;
+
+/// Rows of the matrix a block of the tiled kernels multiplies.
+const TILE_ROWS: usize = 64;
+
+/// Tokens a block of the tiled kernels multiplies.
+const TILE_TOKENS: u32 = 128;
+
+/// Columns the tiled kernels take a step, in 16-byte loads of the matrix and the tokens.
+const TILE_COLS: usize = 32;
+
+/// Bytes a matrix's start aligns to for the tiled kernels' loads.
+const TILE_ALIGN: usize = 16;
+
+/// Tokens from which the tiled kernels outrun a warp a row: fewer leave too few blocks.
+const TILED_FROM: usize = 512;
+
 /// The kernels of `kernels/matrix.cu` that multiply a chunk's tokens in int8 on the tensor cores,
 /// by the type of the matrices they read: in tiles of 128 tokens and of 32, alone and grouped.
 const INT8_KERNELS: [(GgmlType, &CStr, &CStr, &CStr, &CStr); 6] = [
@@ -142,6 +167,7 @@ pub struct Gpu {
     copy_timing: Mutex<Timing>,
     staging: Mutex<Staging>,
     matrix_kernels: Vec<Kernel>,
+    tiled_kernels: Vec<Kernel>,
     /// Rounds tokens to rows of int8 values for the int8 kernels.
     round_to_int8: CudaFunction,
     /// The int8 kernels, on a GPU whose tensor cores multiply int8.
@@ -339,10 +365,27 @@ impl Gpu {
             copy_timing: Mutex::default(),
             staging: Mutex::default(),
             matrix_kernels: MATRIX_KERNELS.iter().map(load).collect::<Result<_, _>>()?,
+            tiled_kernels: TILED_KERNELS.iter().map(load).collect::<Result<_, _>>()?,
             round_to_int8: function(c"round_to_int8")?,
             int8_kernels,
             resident_blocks: multiprocessors.unsigned_abs() * BLOCKS_PER_MULTIPROCESSOR,
         })
+    }
+
+    /// The tiled kernel for `tokens` tokens of a matrix of `kind` with `rows` rows of `cols`
+    /// values, which starts `start` bytes into its memory.
+    fn tiled_kernel(
+        &self,
+        kind: GgmlType,
+        rows: usize,
+        cols: usize,
+        tokens: usize,
+        start: usize,
+    ) -> Option<&Kernel> {
+        let fits = tokens >= TILED_FROM && rows >= TILE_ROWS && cols.is_multiple_of(TILE_COLS);
+        (fits && start.is_multiple_of(TILE_ALIGN))
+            .then(|| self.tiled_kernels.iter().find(|kernel| kernel.kind == kind))
+            .flatten()
     }
 
     /// The kernel that multiplies matrices of `kind`.
@@ -1167,18 +1210,35 @@ impl GpuMatrix {
         if let Some(kernels) = gpu.int8_for(self.kind, tokens, cols) {
             return self.apply_in_int8(gpu, kernels, x, out, tokens);
         }
+        let tiled = gpu.tiled_kernel(self.kind, rows, cols, tokens, self.at.start);
         let tokens = i32::try_from(tokens).map_err(|_| GpuError::TooLarge { rows, cols })?;
-        let kernel = gpu
-            .matrix_kernel(self.kind)
-            .expect("every GPU loads the same kernels");
-        let row_blocks = self.rows.unsigned_abs().div_ceil(ROWS_PER_BLOCK);
-        // Few rows leave the GPU idle, so blocks share the tokens until the GPU is full.
-        let groups = tokens.unsigned_abs().div_ceil(TOKENS_PER_WARP);
-        let token_blocks = (gpu.resident_blocks / row_blocks).clamp(1, groups.max(1));
-        let config = LaunchConfig {
-            grid_dim: (row_blocks, token_blocks, 1),
-            block_dim: (ROWS_PER_BLOCK * 32, 1, 1),
-            shared_mem_bytes: 0,
+        let (kernel, config) = if let Some(kernel) = tiled {
+            let config = LaunchConfig {
+                grid_dim: (
+                    rows.div_ceil(TILE_ROWS)
+                        .try_into()
+                        .expect("row tiles fit in u32"),
+                    tokens.unsigned_abs().div_ceil(TILE_TOKENS),
+                    1,
+                ),
+                block_dim: (TILE_THREADS, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            (kernel, config)
+        } else {
+            let kernel = gpu
+                .matrix_kernel(self.kind)
+                .expect("every GPU loads the same kernels");
+            let row_blocks = self.rows.unsigned_abs().div_ceil(ROWS_PER_BLOCK);
+            // Few rows leave the GPU idle, so blocks share the tokens until the GPU is full.
+            let groups = tokens.unsigned_abs().div_ceil(TOKENS_PER_WARP);
+            let token_blocks = (gpu.resident_blocks / row_blocks).clamp(1, groups.max(1));
+            let config = LaunchConfig {
+                grid_dim: (row_blocks, token_blocks, 1),
+                block_dim: (ROWS_PER_BLOCK * 32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            (kernel, config)
         };
         let bytes = self.bytes();
         let mut launch = gpu.stream.launch_builder(&kernel.function);

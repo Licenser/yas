@@ -144,6 +144,106 @@ extern "C" __global__ void FOUR_BLOCKS matrix_bf16(const uint16_t* w, const floa
                 rows, cols, tokens);
 }
 
+// Tokens and rows of a block of the tiled kernels, and the columns they take a step.
+constexpr int TILE_TOKENS = 128, TILE_ROWS = 64, TILE_COLS = 32;
+
+// Writes the products of 64 rows with 128 tokens, a block of 256 threads each taking 8 tokens of
+// 4 rows; `load(row, col, v)` decodes 8 values of a row, from a column that is a multiple of 8.
+template <typename Load>
+__device__ __forceinline__ void tiled_products(Load load, const float* x, float* out, int rows, int cols,
+                                               int tokens) {
+    // A step's columns of the tokens and the rows, transposed; the padding spreads the stores' banks.
+    __shared__ __align__(16) float xs[TILE_COLS][TILE_TOKENS + 4], ws[TILE_COLS][TILE_ROWS + 4];
+    const int first_row = blockIdx.x * TILE_ROWS, first_token = blockIdx.y * TILE_TOKENS;
+    const int tid = threadIdx.x, ty = tid / 16, tx = tid % 16;
+    float acc[8][4] = {};
+    for (int k0 = 0; k0 < cols; k0 += TILE_COLS) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int t = tid / 8 + 32 * i, c = (tid % 8) * 4;
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (first_token + t < tokens) {
+                v = *reinterpret_cast<const float4*>(x + static_cast<size_t>(first_token + t) * cols + k0 + c);
+            }
+            xs[c][t] = v.x;
+            xs[c + 1][t] = v.y;
+            xs[c + 2][t] = v.z;
+            xs[c + 3][t] = v.w;
+        }
+        {
+            const int r = tid / 4, c = (tid % 4) * 8;
+            float v[8];
+            // A row past the matrix loads its last row, and its products are never written.
+            load(min(first_row + r, rows - 1), k0 + c, v);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                ws[c + j][r] = v[j];
+            }
+        }
+        __syncthreads();
+        // A sum of its own for each step keeps each chain of roundings as short as a warp's.
+        float part[8][4] = {};
+#pragma unroll
+        for (int k = 0; k < TILE_COLS; ++k) {
+            const float4 a0 = *reinterpret_cast<const float4*>(&xs[k][ty * 8]);
+            const float4 a1 = *reinterpret_cast<const float4*>(&xs[k][ty * 8 + 4]);
+            const float4 b = *reinterpret_cast<const float4*>(&ws[k][tx * 4]);
+            const float a[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+            const float w[4] = {b.x, b.y, b.z, b.w};
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    part[i][j] = fmaf(a[i], w[j], part[i][j]);
+                }
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                acc[i][j] += part[i][j];
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int token = first_token + ty * 8 + i;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int row = first_row + tx * 4 + j;
+            if (token < tokens && row < rows) {
+                out[static_cast<size_t>(token) * rows + row] = acc[i][j];
+            }
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) tiled_f32(const float* w, const float* x, float* out, int rows,
+                                                            int cols, int tokens) {
+    const auto load = [=](int row, int col, float (&v)[8]) {
+        const float4* at = reinterpret_cast<const float4*>(w + static_cast<size_t>(row) * cols + col);
+        const float4 a = at[0], b = at[1];
+        v[0] = a.x, v[1] = a.y, v[2] = a.z, v[3] = a.w, v[4] = b.x, v[5] = b.y, v[6] = b.z, v[7] = b.w;
+    };
+    tiled_products(load, x, out, rows, cols, tokens);
+}
+
+extern "C" __global__ void __launch_bounds__(256) tiled_bf16(const uint16_t* w, const float* x, float* out,
+                                                             int rows, int cols, int tokens) {
+    const auto load = [=](int row, int col, float (&v)[8]) {
+        const uint4 q = *reinterpret_cast<const uint4*>(w + static_cast<size_t>(row) * cols + col);
+        const uint32_t pairs[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            v[2 * i] = __uint_as_float(pairs[i] << 16);
+            v[2 * i + 1] = __uint_as_float(pairs[i] & 0xFFFF0000u);
+        }
+    };
+    tiled_products(load, x, out, rows, cols, tokens);
+}
+
 // 32 values: a scale, then each value's level.
 struct BlockQ8_0 {
     __half d;
