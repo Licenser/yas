@@ -27,6 +27,11 @@ static READ_AHEAD: LazyLock<ThreadPool> = LazyLock::new(|| {
     let builder = ThreadPoolBuilder::new().num_threads(READERS);
     builder
         .thread_name(|i| format!("engram-{i}"))
+        // The thread that runs the layers takes the CPUs first, as reads ahead can wait.
+        .start_handler(|_| {
+            // SAFETY: setpriority only lowers the calling thread's own priority.
+            unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
+        })
         .build()
         .expect("the read-ahead threads start")
 });
