@@ -12,7 +12,7 @@ use crate::deepseek41::kernels::{COEFFICIENTS, Kernels, PART_KEYS, PARTS_BYTES};
 use crate::deepseek41::load::{LoadError, Loader, Sublayer};
 use crate::deepseek41::moe::{Moe, Prefetched};
 use crate::gguf::Gguf;
-use crate::gpu::{Bytes, Gpu, GpuError};
+use crate::gpu::{Bytes, CopyMemory, Gpu, GpuError};
 use crate::matrix::{Matrix, Resident};
 use crate::ops::rms_norm;
 use crate::probes;
@@ -20,6 +20,7 @@ use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
 use crate::weights::plan::{Plan, Planned, Readers};
 use cudarc::driver::CudaSlice;
+use std::sync::{Mutex, PoisonError};
 
 /// A DeepSeek-V4.1 model: the weights it multiplies read from its GGUF files once, into memory
 /// or onto GPUs; its engram tables looked up in the files.
@@ -49,11 +50,20 @@ struct OnGpu<'a> {
     /// The norm before the head.
     norm: CudaSlice<f32>,
     eps: f32,
+    /// Memory for the streamed experts of a layer and of the layer after, taken in turn.
+    copies: Mutex<[CopyMemory; 2]>,
 }
 
 impl<'a> OnGpu<'a> {
-    /// The kernels on `gpu`, and the norms of `blocks` and the head's `norm` copied to it.
-    fn new(gpu: &'a Gpu, blocks: &[Block], norm: &[f32], eps: f32) -> Result<Self, GpuError> {
+    /// The kernels on `gpu`, the norms of `blocks` and the head's `norm` copied to it, and two
+    /// buffers of `layer` bytes for the streamed experts.
+    fn new(
+        gpu: &'a Gpu,
+        blocks: &[Block],
+        norm: &[f32],
+        eps: f32,
+        layer: usize,
+    ) -> Result<Self, GpuError> {
         let norms = (blocks.iter())
             .map(|b| Ok([gpu.upload(&b.attention_norm)?, gpu.upload(&b.moe_norm)?]))
             .collect::<Result<_, GpuError>>()?;
@@ -66,6 +76,7 @@ impl<'a> OnGpu<'a> {
             attention,
             norm: gpu.upload(norm)?,
             eps,
+            copies: Mutex::new([CopyMemory::new(gpu, layer)?, CopyMemory::new(gpu, layer)?]),
         })
     }
 }
@@ -291,12 +302,8 @@ impl<'a> Model<'a> {
             .unwrap_or(0);
         // The first GPU runs the blocks, so it keeps room for a pass, and for two layers of
         // streamed experts when it copies them ahead.
-        let ahead = if pass >= PREFETCH_TOKENS {
-            2 * largest
-        } else {
-            0
-        };
-        let spares = [Bytes(pass_bytes(&config, pass).0 + ahead)]
+        let copied = if pass >= PREFETCH_TOKENS { largest } else { 0 };
+        let spares = [Bytes(pass_bytes(&config, pass).0 + 2 * copied)]
             .into_iter()
             .chain(std::iter::repeat(SPARE));
         let mut rooms = (gpus.iter().zip(spares))
@@ -319,7 +326,7 @@ impl<'a> Model<'a> {
             unreachable!("the embedding is planned in memory");
         };
         let on_gpu = (gpus.first())
-            .map(|gpu| OnGpu::new(gpu, &blocks, &norm, config.norm_eps))
+            .map(|gpu| OnGpu::new(gpu, &blocks, &norm, config.norm_eps, copied))
             .transpose()?;
         Ok(Self {
             config,
@@ -413,6 +420,7 @@ impl<'a> Model<'a> {
         };
         let mut handoff = GpuHandoff::new(tokens.len());
         let mut next = None;
+        let mut copies = on_gpu.copies.lock().unwrap_or_else(PoisonError::into_inner);
         for (i, (block, [attention_norm, _])) in self.blocks.iter().zip(&on_gpu.norms).enumerate() {
             let tail = reaching(&self.config, block.layer, ahead);
             if tail == 0 {
@@ -430,13 +438,15 @@ impl<'a> Model<'a> {
             // A large pass's streamed experts are copied a layer ahead, beside the work before them.
             let prefetched = match next.take() {
                 Some(prefetched) => Some(prefetched),
-                None if kept >= PREFETCH_TOKENS => Some(block.moe.prefetch(gpu)?),
+                None if kept >= PREFETCH_TOKENS => {
+                    Some(block.moe.prefetch(gpu, &mut copies[i % 2])?)
+                }
                 None => None,
             };
             if let Some(following) = self.blocks.get(i + 1)
                 && reaching(&self.config, following.layer, ahead).min(kept) >= PREFETCH_TOKENS
             {
-                next = Some(following.moe.prefetch(gpu)?);
+                next = Some(following.moe.prefetch(gpu, &mut copies[(i + 1) % 2])?);
             }
             if let Some(engram) = &block.engram {
                 probes::engram_start(block.layer, tokens.len());

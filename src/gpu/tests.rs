@@ -1,4 +1,4 @@
-use super::{Bytes, Gpu, GpuError, GpuMatrix, STAGE, Timing, monotonic_ns};
+use super::{Bytes, CopyMemory, Gpu, GpuError, GpuMatrix, STAGE, Timing, monotonic_ns};
 use crate::deepseek41::fixture::Reference;
 use crate::gguf::GgmlType;
 use crate::matrix::Matrix;
@@ -6,7 +6,8 @@ use half::{bf16, f16};
 use proptest::prelude::*;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
-use std::sync::LazyLock;
+use std::ptr;
+use std::sync::{Arc, LazyLock};
 use std::thread;
 use std::time::Duration;
 
@@ -304,6 +305,95 @@ fn grouped_products_are_each_matrixs_own(rng: &mut StdRng) {
     }
 }
 
+/// Matrices copied in one piece, other bytes between them, each hold their own bytes and multiply
+/// as when copied alone, one at a time and grouped.
+#[test]
+fn matrices_copied_in_one_piece_multiply_as_copied_alone() {
+    let mut rng = StdRng::seed_from_u64(5);
+    let (rows, cols) = (130, 256);
+    let kinds = [
+        GgmlType::IQ2_XXS,
+        GgmlType::Q6_K,
+        GgmlType::IQ1_M,
+        GgmlType::Q8_0,
+    ];
+    let (mut span, mut places) = (Vec::new(), Vec::new());
+    for &kind in &kinds {
+        // The bytes of a matrix the copy has no use for.
+        span.extend(drawn(GgmlType::Q8_0, 2, 32, &mut rng));
+        let bytes = drawn(kind, rows, cols, &mut rng);
+        places.push(span.len()..span.len() + bytes.len());
+        span.extend(bytes);
+    }
+    let matrices: Vec<Matrix> = (kinds.iter().zip(&places))
+        .map(|(&kind, at)| {
+            Matrix::new(kind, &[cols as u64, rows as u64], &span[at.clone()]).unwrap()
+        })
+        .collect();
+    let mut memory = CopyMemory::new(&GPU, span.len()).unwrap();
+    // SAFETY: `span` outlives the copy.
+    let copies = unsafe { GPU.copy_within(&span, &matrices, &mut memory) }.unwrap();
+    let alone: Vec<GpuMatrix> = matrices.iter().map(|m| GPU.matrix(m).unwrap()).collect();
+    for ((copy, alone), matrix) in copies.iter().zip(&alone).zip(&matrices) {
+        let held = GPU.stream.clone_dtoh(&copy.bytes()).unwrap();
+        assert_eq!(held, matrix.bytes(), "{:?}", matrix.kind());
+        for tokens in [1, 33] {
+            let x = GPU.upload(&vec![0.5_f32; tokens * cols]).unwrap();
+            let products = |weights: &GpuMatrix| {
+                let mut out = GPU.zeros(tokens * rows).unwrap();
+                weights.apply(&GPU, &x, &mut out).unwrap();
+                GPU.download(&out).unwrap()
+            };
+            assert_eq!(products(copy), products(alone), "{:?}", matrix.kind());
+        }
+    }
+    let tokens = 40;
+    let x: Vec<f32> = (0..tokens * cols)
+        .map(|_| rng.random_range(-1.0..1.0))
+        .collect();
+    let rounded = GPU.rounded_to_int8(&GPU.upload(&x).unwrap(), cols).unwrap();
+    let spans = [(0, 3), (3, 1), (4, 33), (37, 3)];
+    let grouped = |matrices: &[GpuMatrix]| {
+        let mut out = GPU.zeros(tokens * rows).unwrap();
+        GPU.grouped_products(
+            &matrices.iter().collect::<Vec<_>>(),
+            &spans,
+            &rounded,
+            &mut out,
+        )
+        .unwrap();
+        GPU.download(&out).unwrap()
+    };
+    assert_eq!(grouped(&copies), grouped(&alone));
+}
+
+/// A copy never writes over memory whose matrices still live, and takes it again once they are
+/// gone.
+#[test]
+fn copies_take_their_memory_again_once_its_matrices_are_gone() {
+    let mut rng = StdRng::seed_from_u64(6);
+    let [a, b, c] = [(); 3].map(|()| drawn(GgmlType::Q8_0, 4, 256, &mut rng));
+    let mut memory = CopyMemory::new(&GPU, a.len()).unwrap();
+    let mut copy = |bytes: &[u8]| {
+        let matrix = Matrix::new(GgmlType::Q8_0, &[256, 4], bytes).unwrap();
+        // SAFETY: the bytes outlive the copy.
+        unsafe { GPU.copy_within(bytes, &[matrix], &mut memory) }
+            .unwrap()
+            .remove(0)
+    };
+    let held = |copy: &GpuMatrix| GPU.stream.clone_dtoh(&copy.bytes()).unwrap();
+    let (first, second) = (copy(&a), copy(&b));
+    assert_eq!((held(&first), held(&second)), (a, b));
+    let taken = Arc::as_ptr(&second.memory);
+    drop((first, second));
+    let third = copy(&c);
+    assert_eq!(held(&third), c);
+    assert!(
+        ptr::eq(Arc::as_ptr(&third.memory), taken),
+        "the memory taken again"
+    );
+}
+
 /// Memory stays page-locked for the GPUs while its lock lives, and is let go when it drops.
 #[test]
 fn memory_is_locked_while_its_lock_lives() {
@@ -329,7 +419,7 @@ fn matrices_of_many_stages_copy_whole() {
     let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
     let matrix = Matrix::new(GgmlType::Q8_0, &dims, &bytes).unwrap();
     let copy = GPU.matrix(&matrix).unwrap();
-    let got = GPU.stream.clone_dtoh(&copy.bytes).unwrap();
+    let got = GPU.stream.clone_dtoh(&copy.bytes()).unwrap();
     let wrong = (got.chunks(STAGE).zip(bytes.chunks(STAGE))).position(|(got, want)| got != want);
     assert_eq!(
         (got.len(), wrong),
@@ -358,7 +448,7 @@ fn parts_copied_from_pinned_memory_make_up_the_matrix() {
         unsafe { GPU.copy_part(&staged[part.clone()], &mut copy, part.start) }.unwrap();
     }
     GPU.synchronize().unwrap();
-    let got = GPU.stream.clone_dtoh(&copy.bytes).unwrap();
+    let got = GPU.stream.clone_dtoh(&copy.bytes()).unwrap();
     assert_eq!(got.as_slice(), bytes);
 }
 

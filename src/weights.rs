@@ -100,6 +100,15 @@ impl<'a> Weights<'a> {
         }
     }
 
+    /// The matrix in memory, when it is there.
+    #[must_use]
+    pub fn resident(&self) -> Option<&Resident> {
+        match self {
+            Self::Host(resident) => Some(resident),
+            Self::Mapped(_) | Self::Gpu(..) => None,
+        }
+    }
+
     /// The matrix, when it is in memory.
     #[must_use]
     pub fn in_memory(&self) -> Option<Matrix<'_>> {

@@ -33,6 +33,13 @@ impl Resident {
         copied(&[matrix]).remove(0)
     }
 
+    /// The bytes of the region it shares with the matrices read in with it, and where its own
+    /// start there.
+    #[must_use]
+    pub fn in_region(&self) -> (&[u8], usize) {
+        (&self.memory.bytes, self.at)
+    }
+
     /// The matrix, its rows read from memory.
     #[must_use]
     pub fn matrix(&self) -> Matrix<'_> {

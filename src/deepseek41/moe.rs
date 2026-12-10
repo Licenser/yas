@@ -6,8 +6,9 @@ mod tests;
 
 use crate::deepseek41::config;
 use crate::deepseek41::kernels::Kernels;
-use crate::gpu::{Gpu, GpuError, GpuMatrix};
+use crate::gpu::{CopyMemory, Gpu, GpuError, GpuMatrix};
 
+use crate::matrix::Resident;
 use crate::matrix::{Job, Matrix, Tokens, multiply_all};
 use crate::probes;
 use crate::weights::Weights;
@@ -253,6 +254,15 @@ impl<'a> Expert<'a> {
         Ok(Expert::new(gate?, up?, down?, self.limit))
     }
 
+    /// Its gate, up and down matrices in memory, when all three are there.
+    fn residents(&self) -> Option<[&Resident; 3]> {
+        Some([
+            self.gate.resident()?,
+            self.up.resident()?,
+            self.down.resident()?,
+        ])
+    }
+
     /// Its gate, up and down matrices, when all three are in memory.
     fn in_memory(&self) -> Option<[Matrix<'_>; 3]> {
         Some([
@@ -313,19 +323,44 @@ pub struct Prefetched<'g> {
 }
 
 impl<'a> Moe<'a> {
-    /// Copies of the layer's experts that stream to `gpu`, queued on its copies.
+    /// Copies of the layer's experts that stream to `gpu`, queued on its copies into `memory`.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot hold or queue them.
-    pub fn prefetch<'g>(&self, gpu: &'g Gpu) -> Result<Prefetched<'g>, GpuError> {
-        let copy = |expert: &Expert| {
+    pub fn prefetch<'g>(
+        &self,
+        gpu: &'g Gpu,
+        memory: &mut CopyMemory,
+    ) -> Result<Prefetched<'g>, GpuError> {
+        let mut streamed: Vec<(usize, [&Resident; 3])> = (self.experts.iter().enumerate())
+            .filter(|(_, expert)| !expert.is_on(gpu) && expert.streams_to(gpu))
+            .filter_map(|(id, expert)| Some((id, expert.residents()?)))
+            .collect();
+        let region = |r: &Resident| r.in_region().0.as_ptr();
+        streamed.sort_by_key(|(_, [gate, ..])| (region(gate), gate.in_region().1));
+        let mut experts: Vec<Option<Expert<'g>>> = self.experts.iter().map(|_| None).collect();
+        // The experts read into one region of memory, a layer's back to back, go over in one copy.
+        for group in streamed.chunk_by(|(_, [a, ..]), (_, [b, ..])| region(a) == region(b)) {
+            let residents = group.iter().flat_map(|(_, matrices)| matrices);
+            let (start, end) = residents.fold((usize::MAX, 0), |(start, end), r| {
+                let at = r.in_region().1;
+                (start.min(at), end.max(at + r.matrix().bytes().len()))
+            });
+            let span = &group[0].1[0].in_region().0[start..end];
+            let matrices: Vec<Matrix> = (group.iter())
+                .flat_map(|(_, matrices)| matrices.map(Resident::matrix))
+                .collect();
             // SAFETY: the experts' memory is the model's, which outlives the copies.
-            (!expert.is_on(gpu) && expert.streams_to(gpu))
-                .then(|| unsafe { expert.copied(gpu) })
-                .transpose()
-        };
-        let experts = self.experts.iter().map(copy).collect::<Result<_, _>>()?;
+            let copies = unsafe { gpu.copy_within(span, &matrices, memory) }?;
+            let mut copies = copies.into_iter().map(|copy| Weights::Gpu(gpu, copy));
+            for &(id, _) in group {
+                let [gate, up, down] = [(); 3].map(|()| copies.next());
+                let limit = self.experts[id].limit;
+                experts[id] = (gate.zip(up).zip(down))
+                    .map(|((gate, up), down)| Expert::new(gate, up, down, limit));
+            }
+        }
         Ok(Prefetched { experts })
     }
 

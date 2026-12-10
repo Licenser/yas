@@ -17,6 +17,7 @@ use cudarc::nvrtc::Ptx;
 use rayon::prelude::*;
 use std::ffi::CStr;
 use std::fmt;
+use std::ops::Range;
 use std::ptr;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -141,6 +142,24 @@ pub struct Gpu {
     int8_kernels: Vec<Int8Kernels>,
     /// Blocks of a matrix kernel the whole GPU runs at once.
     resident_blocks: u32,
+}
+
+/// GPU memory that [`Gpu::copy_within`] copies matrices into, taken again for later copies once
+/// the matrices copied into it are dropped.
+#[derive(Debug, Default)]
+pub struct CopyMemory(Option<Arc<CudaSlice<u8>>>);
+
+impl CopyMemory {
+    /// `bytes` of memory on `gpu`, none when `bytes` is 0.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold them.
+    pub fn new(gpu: &Gpu, bytes: usize) -> Result<Self, GpuError> {
+        // SAFETY: a copy writes the bytes its matrices read before any work reads them.
+        let memory = (bytes > 0).then(|| unsafe { gpu.copies.alloc::<u8>(bytes) });
+        Ok(Self(memory.transpose()?.map(Arc::new)))
+    }
 }
 
 /// Two buffers of pinned host memory: the host fills one while the GPU copies out of the other.
@@ -423,9 +442,9 @@ impl Gpu {
                     (rows, cols),
                     "matrices of one shape"
                 );
-                let (pointer, sync) = matrix.bytes.device_ptr(&self.stream);
+                let (base, sync) = matrix.memory.device_ptr(&self.stream);
                 let index = i32::try_from(pointers.len()).expect("matrices fit in i32");
-                pointers.push(pointer);
+                pointers.push(base + matrix.at.start as u64);
                 syncs.push(sync);
                 for start in (0..count).step_by(INT8_NARROW as usize) {
                     let take = (count - start).min(INT8_NARROW as usize);
@@ -597,11 +616,13 @@ impl Gpu {
     /// it.
     pub fn reserve(&self, matrix: &Matrix) -> Result<GpuMatrix, GpuError> {
         let (rows, cols) = self.shape(matrix)?;
+        let len = matrix.bytes().len();
         Ok(GpuMatrix {
             kind: matrix.kind(),
             rows,
             cols,
-            bytes: self.stream.alloc_zeros(matrix.bytes().len())?,
+            memory: Arc::new(self.stream.alloc_zeros(len)?),
+            at: 0..len,
         })
     }
 
@@ -628,8 +649,74 @@ impl Gpu {
             kind: matrix.kind(),
             rows,
             cols,
-            bytes,
+            memory: Arc::new(bytes),
+            at: 0..len,
         })
+    }
+
+    /// Copies of `matrices`, which lie within `span`, made by one copy of `span` into `memory` on
+    /// the stream of copies.
+    ///
+    /// # Safety
+    ///
+    /// `span` stays as it is until the GPU has done the copy: from page-locked memory the GPU
+    /// copies after this returns.
+    ///
+    /// # Errors
+    ///
+    /// As [`Gpu::reserve`].
+    ///
+    /// # Panics
+    ///
+    /// When a matrix's bytes lie outside `span`.
+    pub unsafe fn copy_within(
+        &self,
+        span: &[u8],
+        matrices: &[Matrix],
+        memory: &mut CopyMemory,
+    ) -> Result<Vec<GpuMatrix>, GpuError> {
+        let shapes = (matrices.iter())
+            .map(|matrix| self.shape(matrix))
+            .collect::<Result<Vec<_>, _>>()?;
+        let place = |matrix: &Matrix| {
+            let start = matrix
+                .bytes()
+                .as_ptr()
+                .addr()
+                .wrapping_sub(span.as_ptr().addr());
+            let at = start..start + matrix.bytes().len();
+            assert!(at.end <= span.len(), "a matrix within the span");
+            at
+        };
+        let places: Vec<Range<usize>> = matrices.iter().map(place).collect();
+        let fits =
+            (memory.0.as_mut().and_then(Arc::get_mut)).is_some_and(|m| m.len() >= span.len());
+        if !fits {
+            // Let go of it first, so that memory held by nothing else goes back to the pool.
+            memory.0 = None;
+            // SAFETY: the copy queued next writes every byte the matrices read.
+            memory.0 = Some(Arc::new(unsafe { self.copies.alloc::<u8>(span.len()) }?));
+        }
+        let shared = memory.0.as_mut().expect("memory for the copies");
+        let whole = Arc::get_mut(shared).expect("memory the copies hold alone");
+        let mut to = whole.slice_mut(..span.len());
+        timed_on(
+            &self.copy_timing,
+            &self.copies,
+            c"upload",
+            span.len(),
+            || Ok(self.copies.memcpy_htod(span, &mut to)?),
+        )?;
+        let memory = Arc::clone(shared);
+        Ok((matrices.iter().zip(shapes).zip(places))
+            .map(|((matrix, (rows, cols)), at)| GpuMatrix {
+                kind: matrix.kind(),
+                rows,
+                cols,
+                memory: Arc::clone(&memory),
+                at,
+            })
+            .collect())
     }
 
     /// `matrix`'s rows and columns as the kernels take them.
@@ -726,7 +813,8 @@ impl Gpu {
         copy: &mut GpuMatrix,
         at: usize,
     ) -> Result<(), GpuError> {
-        let mut to = copy.bytes.slice_mut(at..at + part.len());
+        let mut whole = copy.bytes_mut();
+        let mut to = whole.slice_mut(at..at + part.len());
         self.timed(c"upload", part.len(), || {
             Ok(self.stream.memcpy_htod(part, &mut to)?)
         })
@@ -756,17 +844,14 @@ impl Gpu {
     /// Copies `bytes` into `copy` a stage at a time: the workers of the global pool copy into one
     /// stage while the GPU copies the stage before.
     fn staged(&self, bytes: &[u8], copy: &mut GpuMatrix) -> Result<(), GpuError> {
-        assert_eq!(
-            copy.bytes.len(),
-            bytes.len(),
-            "a copy of the matrix's bytes"
-        );
+        assert_eq!(copy.at.len(), bytes.len(), "a copy of the matrix's bytes");
+        let mut whole = copy.bytes_mut();
         let mut staging = self.staging.lock().unwrap_or_else(PoisonError::into_inner);
         for (at, part) in (0..).step_by(STAGE).zip(bytes.chunks(STAGE)) {
             let stage = &mut staging.next(self.stream.context())?[..part.len()];
             let pieces = stage.par_chunks_mut(PIECE).zip(part.par_chunks(PIECE));
             pieces.for_each(|(stage, part)| stage.copy_from_slice(part));
-            let mut to = copy.bytes.slice_mut(at..at + part.len());
+            let mut to = whole.slice_mut(at..at + part.len());
             self.timed(c"upload", part.len(), || {
                 Ok(self.stream.memcpy_htod(&*stage, &mut to)?)
             })?;
@@ -957,7 +1042,10 @@ pub struct GpuMatrix {
     kind: GgmlType,
     rows: i32,
     cols: i32,
-    bytes: CudaSlice<u8>,
+    /// GPU memory that holds its bytes, maybe beside other matrices'.
+    memory: Arc<CudaSlice<u8>>,
+    /// Where its bytes lie in `memory`.
+    at: Range<usize>,
 }
 
 impl fmt::Debug for Gpu {
@@ -979,6 +1067,23 @@ impl fmt::Debug for GpuMatrix {
 }
 
 impl GpuMatrix {
+    /// Its bytes on the GPU.
+    fn bytes(&self) -> CudaView<'_, u8> {
+        self.memory.slice(self.at.clone())
+    }
+
+    /// Its bytes on the GPU, to fill in.
+    ///
+    /// # Panics
+    ///
+    /// When it shares its memory with other matrices.
+    fn bytes_mut(&mut self) -> CudaViewMut<'_, u8> {
+        let at = self.at.clone();
+        Arc::get_mut(&mut self.memory)
+            .expect("a matrix filled in holds its memory alone")
+            .slice_mut(at)
+    }
+
     /// How many outputs a token gets.
     #[must_use]
     pub fn rows(&self) -> usize {
@@ -1035,15 +1140,16 @@ impl GpuMatrix {
             block_dim: (ROWS_PER_BLOCK * 32, 1, 1),
             shared_mem_bytes: 0,
         };
+        let bytes = self.bytes();
         let mut launch = gpu.stream.launch_builder(&kernel.function);
         launch
-            .arg(&self.bytes)
+            .arg(&bytes)
             .arg(x)
             .arg(out)
             .arg(&self.rows)
             .arg(&self.cols)
             .arg(&tokens);
-        gpu.timed(kernel.name, self.bytes.len(), || {
+        gpu.timed(kernel.name, self.at.len(), || {
             // SAFETY: the kernel reads `rows` rows of `cols` values of the matrix's type from
             // `bytes`, `tokens` tokens of `cols` floats from `x`, and writes `tokens` × `rows`
             // floats to `out`, which are the sizes of the buffers given.
@@ -1081,15 +1187,16 @@ impl GpuMatrix {
             shared_mem_bytes: 0,
         };
         let tokens = i32::try_from(tokens).map_err(|_| too_large())?;
+        let bytes = self.bytes();
         let mut launch = gpu.stream.launch_builder(function);
         launch
-            .arg(&self.bytes)
+            .arg(&bytes)
             .arg(&rounded)
             .arg(out)
             .arg(&self.rows)
             .arg(&self.cols)
             .arg(&tokens);
-        gpu.timed(name, self.bytes.len(), || {
+        gpu.timed(name, self.at.len(), || {
             // SAFETY: the kernel reads `rows` rows of `cols` values of the matrix's type from
             // `bytes`, `tokens` int8 rows from `rounded`, and writes `tokens` × `rows` floats to
             // `out`, which are the sizes of the buffers given.
