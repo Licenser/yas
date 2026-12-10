@@ -5,12 +5,15 @@ mod tests;
 
 use crate::gguf::GgmlType;
 use crate::matrix::Matrix;
-use cudarc::driver::result;
+use crate::probes;
+use cudarc::driver::sys::CUevent_flags;
 use cudarc::driver::{
-    CudaContext, CudaFunction, CudaSlice, CudaStream, DriverError, LaunchConfig, PushKernelArg,
+    CudaContext, CudaEvent, CudaFunction, CudaSlice, CudaStream, DeviceRepr, DriverError,
+    LaunchConfig, PushKernelArg, result,
 };
 use cudarc::nvrtc::Ptx;
-use std::sync::Arc;
+use std::ffi::CStr;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// The matrix kernels, compiled from `kernels/matrix.cu` by the build script.
 const MATRIX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matrix.fatbin"));
@@ -33,7 +36,9 @@ pub enum GpuError {
 
 /// A GPU, with a stream and the kernels loaded onto it.
 pub struct Gpu {
+    ordinal: usize,
     stream: Arc<CudaStream>,
+    timing: Mutex<Timing>,
     matrix_f32: CudaFunction,
     matrix_bf16: CudaFunction,
 }
@@ -48,7 +53,9 @@ impl Gpu {
         let context = CudaContext::new(ordinal)?;
         let matrix = context.load_module(Ptx::from_binary(MATRIX.to_vec()))?;
         Ok(Self {
+            ordinal,
             stream: context.new_stream()?,
+            timing: Mutex::default(),
             matrix_f32: matrix.load_function("matrix_f32")?,
             matrix_bf16: matrix.load_function("matrix_bf16")?,
         })
@@ -80,7 +87,7 @@ impl Gpu {
     ///
     /// [`GpuError::Driver`] when the GPU cannot hold or take the values.
     pub fn upload(&self, values: &[f32]) -> Result<CudaSlice<f32>, GpuError> {
-        Ok(self.stream.clone_htod(values)?)
+        self.copied(values)
     }
 
     /// `len` zeros in GPU memory.
@@ -98,7 +105,10 @@ impl Gpu {
     ///
     /// [`GpuError::Driver`] when the copy or any work queued before it fails.
     pub fn download(&self, values: &CudaSlice<f32>) -> Result<Vec<f32>, GpuError> {
-        Ok(self.stream.clone_dtoh(values)?)
+        let bytes = values.len() * size_of::<f32>();
+        let values = self.timed(c"download", bytes, || Ok(self.stream.clone_dtoh(values)?))?;
+        self.report()?;
+        Ok(values)
     }
 
     /// Copies `matrix` into GPU memory, its rows in the blocks they are stored in.
@@ -119,9 +129,144 @@ impl Gpu {
             kind,
             rows: i32::try_from(rows).map_err(|_| too_large())?,
             cols: i32::try_from(cols).map_err(|_| too_large())?,
-            bytes: self.stream.clone_htod(matrix.bytes())?,
+            bytes: self.copied(matrix.bytes())?,
         })
     }
+
+    /// Copies `values` into memory allocated for them on the GPU, timing only the copy.
+    fn copied<T: DeviceRepr>(&self, values: &[T]) -> Result<CudaSlice<T>, GpuError> {
+        // SAFETY: the copy below writes every value before any work can read one.
+        let mut copy = unsafe { self.stream.alloc(values.len()) }?;
+        self.timed(c"upload", size_of_val(values), || {
+            Ok(self.stream.memcpy_htod(values, &mut copy)?)
+        })?;
+        Ok(copy)
+    }
+
+    /// Queues `work`, which moves `bytes` bytes, timed on the GPU while a tracer wants it.
+    fn timed<R>(
+        &self,
+        name: &'static CStr,
+        bytes: usize,
+        work: impl FnOnce() -> Result<R, GpuError>,
+    ) -> Result<R, GpuError> {
+        if !probes::gpu_timing() {
+            return work();
+        }
+        let mut timing = self.timing.lock().unwrap_or_else(PoisonError::into_inner);
+        timing.time(&self.stream, name, bytes, work)
+    }
+
+    /// Reports the timed work to the tracer, once the stream has done it.
+    fn report(&self) -> Result<(), GpuError> {
+        let spans = self
+            .timing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .spans()?;
+        for span in spans {
+            probes::gpu_span(self.ordinal, span.name, span.start, span.end, span.bytes);
+        }
+        Ok(())
+    }
+}
+
+/// Events that record the time the GPU reaches them.
+const TIMED: Option<CUevent_flags> = Some(CUevent_flags::CU_EVENT_DEFAULT);
+
+/// The GPU's timed work not yet reported, and an event the host's clock was read at; each report
+/// starts a new anchor, so the times between it and its work stay short and precise.
+#[derive(Default)]
+struct Timing {
+    anchor: Option<(CudaEvent, u64)>,
+    queued: Vec<Timed>,
+}
+
+/// A piece of work between two events on the stream.
+struct Timed {
+    name: &'static CStr,
+    bytes: usize,
+    start: CudaEvent,
+    end: CudaEvent,
+}
+
+/// Work the GPU did, from `start` to `end` in nanoseconds of the host's monotonic clock.
+#[derive(Debug)]
+struct Span {
+    name: &'static CStr,
+    bytes: usize,
+    start: u64,
+    end: u64,
+}
+
+impl Timing {
+    /// Queues `work`, which moves `bytes` bytes, on `stream` between two events.
+    fn time<R>(
+        &mut self,
+        stream: &Arc<CudaStream>,
+        name: &'static CStr,
+        bytes: usize,
+        work: impl FnOnce() -> Result<R, GpuError>,
+    ) -> Result<R, GpuError> {
+        if self.anchor.is_none() {
+            let anchor = stream.record_event(TIMED)?;
+            anchor.synchronize()?;
+            self.anchor = Some((anchor, monotonic_ns()));
+        }
+        let start = stream.record_event(TIMED)?;
+        let result = work()?;
+        let end = stream.record_event(TIMED)?;
+        self.queued.push(Timed {
+            name,
+            bytes,
+            start,
+            end,
+        });
+        Ok(result)
+    }
+
+    /// The work timed since the last spans, on the host's clock, once the stream has done it.
+    fn spans(&mut self) -> Result<Vec<Span>, GpuError> {
+        let Some((anchor, at)) = self.anchor.take() else {
+            return Ok(Vec::new());
+        };
+        let host = |event: &CudaEvent| -> Result<u64, GpuError> {
+            Ok(at + nanoseconds(anchor.elapsed_ms(event)?))
+        };
+        self.queued
+            .drain(..)
+            .map(|work| {
+                Ok(Span {
+                    name: work.name,
+                    bytes: work.bytes,
+                    start: host(&work.start)?,
+                    end: host(&work.end)?,
+                })
+            })
+            .collect()
+    }
+}
+
+/// The host's monotonic clock in nanoseconds, the clock bpftrace's `nsecs` reads.
+fn monotonic_ns() -> u64 {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is a valid timespec for the call to fill.
+    let failed = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut now) };
+    assert_eq!(failed, 0, "the monotonic clock is always there");
+    now.tv_sec.unsigned_abs() * 1_000_000_000 + now.tv_nsec.unsigned_abs()
+}
+
+/// `ms` milliseconds, a time between two events, in whole nanoseconds.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "events are recorded after their anchor, and well within u64 of it"
+)]
+fn nanoseconds(ms: f32) -> u64 {
+    (f64::from(ms) * 1e6).round() as u64
 }
 
 /// A matrix in GPU memory.
@@ -175,10 +320,16 @@ impl GpuMatrix {
             .arg(&self.rows)
             .arg(&self.cols)
             .arg(&tokens);
-        // SAFETY: the kernel reads `rows` rows of `cols` values of the matrix's type from
-        // `bytes`, `tokens` tokens of `cols` floats from `x`, and writes `tokens` × `rows` floats
-        // to `out`, which are the sizes of the buffers given.
-        unsafe { launch.launch(config) }?;
-        Ok(())
+        let name = match self.kind {
+            GgmlType::F32 => c"matrix_f32",
+            _ => c"matrix_bf16",
+        };
+        gpu.timed(name, self.bytes.len(), || {
+            // SAFETY: the kernel reads `rows` rows of `cols` values of the matrix's type from
+            // `bytes`, `tokens` tokens of `cols` floats from `x`, and writes `tokens` × `rows`
+            // floats to `out`, which are the sizes of the buffers given.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })
     }
 }

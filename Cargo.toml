@@ -12,6 +12,7 @@ core_affinity = "0.8.3"
 cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "nvrtc", "cuda-13040", "dynamic-loading"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 half = "2.7.1"
+libc = "0.2.191"
 memmap2 = "0.9.12"
 minijinja = { version = "3.1.0", features = ["serde", "loop_controls", "preserve_order"] }
 minijinja-contrib = { version = "3.1.0", features = ["pycompat"] }

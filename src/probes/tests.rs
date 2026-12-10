@@ -63,11 +63,25 @@ fn code(script: &str) -> String {
 
 /// Each probe `script` attaches to by name, with how many of its arguments it reads.
 fn attached(script: &str) -> BTreeMap<String, usize> {
+    let mut blocks = Vec::new();
+    let (mut head, mut body, mut depth) = (String::new(), String::new(), 0);
+    for c in code(script).chars() {
+        match (c, depth) {
+            ('{', 0) => depth = 1,
+            ('}', 1) => {
+                blocks.push((std::mem::take(&mut head), std::mem::take(&mut body)));
+                depth = 0;
+            }
+            (c, 0) => head.push(c),
+            (c, _) => {
+                depth += usize::from(c == '{');
+                depth -= usize::from(c == '}');
+                body.push(c);
+            }
+        }
+    }
     let mut attached = BTreeMap::new();
-    for block in code(script).split('}') {
-        let Some((head, body)) = block.split_once('{') else {
-            continue;
-        };
+    for (head, body) in blocks {
         let read = body
             .match_indices("arg")
             .filter_map(|(at, _)| {
@@ -94,16 +108,15 @@ fn attached(script: &str) -> BTreeMap<String, usize> {
 }
 
 #[test]
-fn every_kind_of_work_has_a_start_and_a_done() {
+fn work_that_starts_is_done_and_work_that_is_done_started() {
     let probes = probes();
-    let pairs = probes.keys().map(|name| {
-        let (kind, other) = match name.rsplit_once('_') {
-            Some((kind, "start")) => (kind, "done"),
-            Some((kind, "done")) => (kind, "start"),
-            _ => panic!("{name} neither starts nor ends work"),
-        };
-        (name, format!("{kind}_{other}"))
-    });
+    let pairs = probes
+        .keys()
+        .filter_map(|name| match name.rsplit_once('_') {
+            Some((kind, "start")) => Some((name, format!("{kind}_done"))),
+            Some((kind, "done")) => Some((name, format!("{kind}_start"))),
+            _ => None,
+        });
     for (name, partner) in pairs {
         assert!(probes.contains_key(&partner), "{name} without {partner}");
     }

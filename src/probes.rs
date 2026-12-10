@@ -11,7 +11,8 @@
 mod tests;
 
 use crate::tokens::{Position, TokenCount, TokenId};
-use probe::probe;
+use probe::{probe, probe_lazy};
+use std::ffi::CStr;
 
 /// An answer to a prompt of `prompt` tokens starts.
 #[inline(always)]
@@ -125,4 +126,19 @@ pub fn rows_start(first: usize, count: usize, bytes: usize) {
 #[inline(always)]
 pub fn rows_done(first: usize) {
     probe!(yas, rows_done, first);
+}
+
+/// Whether a tracer wants the GPU's work timed, which it asks by attaching here; fires before
+/// each piece of GPU work while one is attached.
+#[inline(always)]
+#[must_use]
+pub fn gpu_timing() -> bool {
+    probe_lazy!(yas, gpu_timing)
+}
+
+/// GPU `gpu` ran `work` from `start` to `end`, in nanoseconds of the host's monotonic clock,
+/// reading or writing `bytes` bytes.
+#[inline(always)]
+pub fn gpu_span(gpu: usize, work: &'static CStr, start: u64, end: u64, bytes: usize) {
+    probe!(yas, gpu_span, gpu, work.as_ptr(), start, end, bytes);
 }

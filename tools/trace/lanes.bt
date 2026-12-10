@@ -1,5 +1,5 @@
 #!/usr/bin/env bpftrace
-// yas's work as Chrome trace events, a lane per thread; open the output in ui.perfetto.dev:
+// yas's work as Chrome trace events, a lane per thread and per GPU; open them in ui.perfetto.dev:
 //   sudo bpftrace -q -p "$(pidof yas)" tools/trace/lanes.bt > lanes.json
 
 BEGIN {
@@ -93,8 +93,23 @@ usdt:*:yas:rows_done {
         pid, tid, $t / 1000, $t % 1000);
 }
 
+// Attaching here asks yas to time the GPU's work.
+usdt:*:yas:gpu_timing {
+}
+
+usdt:*:yas:gpu_span {
+    if (!@gpu[arg0]) {
+        @gpu[arg0] = 1;
+        printf("{\"ph\":\"M\",\"name\":\"thread_name\",\"pid\":%d,\"tid\":%lld,\"args\":{\"name\":\"gpu %lld\"}},\n",
+            pid, 1000000000 + arg0, arg0);
+    }
+    printf("{\"ph\":\"X\",\"name\":\"%s\",\"pid\":%d,\"tid\":%lld,\"ts\":%llu.%03llu,\"dur\":%llu.%03llu,\"args\":{\"bytes\":%lld}},\n",
+        str(arg1), pid, 1000000000 + arg0, arg2 / 1000, arg2 % 1000, (arg3 - arg2) / 1000, (arg3 - arg2) % 1000, arg4);
+}
+
 END {
     printf("{\"ph\":\"M\",\"name\":\"process_name\",\"pid\":%d,\"args\":{\"name\":\"yas\"}}\n]\n", @process);
     clear(@named);
+    clear(@gpu);
     clear(@process);
 }

@@ -1743,6 +1743,7 @@ dependencies = [
  "cudarc",
  "futures-util",
  "half",
+ "libc",
  "memmap2",
  "minijinja",
  "minijinja-contrib",
