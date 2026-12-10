@@ -46,7 +46,19 @@ fn a_stop_split_over_pieces_ends_the_text_before_it() {
 fn without_stops_text_passes_at_once() {
     let mut filter = StopFilter::new([String::new()]);
     assert_eq!(filter.push("any <text"), Passed::Text("any <text".into()));
-    assert_eq!(filter.finish(), "");
+    assert_eq!(filter.finish(), Passed::Text(String::new()));
+}
+
+/// A stop sequence that starts earlier ends the text, though one inside it is whole first.
+#[test]
+fn the_stop_that_starts_first_ends_the_text() {
+    let stops = ["\n".to_owned(), "a\n\n".to_owned()];
+    let mut filter = StopFilter::new(stops.clone());
+    assert_eq!(filter.push("中a\n"), Passed::Text("中".into()));
+    assert_eq!(filter.push("\n"), Passed::Stopped(String::new()));
+    let mut ended = StopFilter::new(stops);
+    assert_eq!(ended.push("中a\n"), Passed::Text("中".into()));
+    assert_eq!(ended.finish(), Passed::Stopped("a".into()));
 }
 
 proptest! {
@@ -71,7 +83,13 @@ proptest! {
             }
         }
         if !stopped {
-            passed.push_str(&filter.finish());
+            match filter.finish() {
+                Passed::Text(t) => passed.push_str(&t),
+                Passed::Stopped(t) => {
+                    passed.push_str(&t);
+                    stopped = true;
+                }
+            }
         }
         let end = first_stop(&text, &stops);
         prop_assert_eq!(stopped, end.is_some());

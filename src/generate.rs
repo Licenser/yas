@@ -123,7 +123,9 @@ impl Generation<'_> {
             ..
         } = self;
         let text = match filter.push(&decoder.finish()) {
-            Passed::Text(text) => text + &filter.finish(),
+            Passed::Text(text) => match filter.finish() {
+                Passed::Text(rest) | Passed::Stopped(rest) => text + &rest,
+            },
             Passed::Stopped(text) => text,
         };
         send(reply, text)?;

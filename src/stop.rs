@@ -32,28 +32,37 @@ impl StopFilter {
     pub fn push(&mut self, text: &str) -> Passed {
         self.held.push_str(text);
         let held = &self.held;
-        if let Some(at) = self
-            .sequences
-            .iter()
-            .filter_map(|s| held.find(s.as_str()))
-            .min()
-        {
-            self.held.truncate(at);
-            return Passed::Stopped(mem::take(&mut self.held));
-        }
+        // The first place a stop sequence starts, whole or cut off by the end of the text so far.
         let keep = held
             .char_indices()
             .map(|(i, _)| i)
-            .find(|&i| self.sequences.iter().any(|s| s.starts_with(&held[i..])))
+            .find(|&i| {
+                let rest = &held[i..];
+                (self.sequences.iter()).any(|s| s.starts_with(rest) || rest.starts_with(s.as_str()))
+            })
             .unwrap_or(held.len());
+        if (self.sequences.iter()).any(|s| held[keep..].starts_with(s.as_str())) {
+            self.held.truncate(keep);
+            return Passed::Stopped(mem::take(&mut self.held));
+        }
         let kept = self.held.split_off(keep);
         Passed::Text(mem::replace(&mut self.held, kept))
     }
 
-    /// The text held back when generation ends without a stop sequence.
+    /// The text held back when generation ends, up to the first stop sequence in it.
     #[must_use]
-    pub fn finish(self) -> String {
-        self.held
+    pub fn finish(mut self) -> Passed {
+        let held = &self.held;
+        match (self.sequences.iter())
+            .filter_map(|s| held.find(s.as_str()))
+            .min()
+        {
+            Some(at) => {
+                self.held.truncate(at);
+                Passed::Stopped(self.held)
+            }
+            None => Passed::Text(self.held),
+        }
     }
 }
 
