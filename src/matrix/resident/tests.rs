@@ -1,10 +1,8 @@
-use super::{copied, read_in};
-use crate::deepseek41::fixture::Reference;
+use super::{Region, copied};
 use crate::gguf::GgmlType;
 use crate::matrix::Matrix;
 use proptest::collection::vec;
 use proptest::prelude::*;
-use std::io;
 use std::sync::Arc;
 
 /// Rows of whole `Q8_0` blocks: two bytes of scale, then 32 values.
@@ -55,35 +53,8 @@ proptest! {
 }
 
 #[test]
-fn nothing_reads_in_to_nothing() {
-    let tiny = Reference::open("tiny.gguf");
-    assert!(read_in(tiny.gguf(), &[]).unwrap().is_empty());
-}
-
-#[test]
-fn tensors_read_in_hold_the_bytes_of_their_files() {
-    let tiny = Reference::open("tiny.gguf");
-    let names = [
-        "token_embd.weight",
-        "blk.0.ffn_gate_shexp.weight",
-        "blk.3.attn_q_a.weight",
-        "output.weight",
-    ];
-    let matrices = names.map(|name| tiny.matrix(name));
-    let resident = read_in(tiny.gguf(), &matrices).unwrap();
-    for ((resident, matrix), name) in resident.iter().zip(&matrices).zip(names) {
-        assert_eq!(resident.matrix().bytes(), matrix.bytes(), "{name}");
-    }
-}
-
-#[test]
-fn matrices_outside_the_model_do_not_read_in() {
-    let tiny = Reference::open("tiny.gguf");
-    let bytes = vec![0; BLOCK];
-    let elsewhere = Matrix::new(GgmlType::Q8_0, &[32, 1], &bytes).unwrap();
-    let matrices = [tiny.matrix("output.weight"), elsewhere];
-    let error = read_in(tiny.gguf(), &matrices).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+fn a_region_of_no_matrices_holds_none() {
+    assert!(Region::new(&[]).unwrap().seal().unwrap().is_empty());
 }
 
 /// The value of `key` for the mapping at `address`, from `/proc/self/smaps`.

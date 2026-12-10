@@ -4,15 +4,10 @@
 mod tests;
 
 use super::{Layout, Matrix};
-use crate::gguf::Gguf;
 use crate::probes;
 use memmap2::{Mmap, MmapMut};
-use rayon::prelude::*;
 use std::sync::{Arc, Once};
-use std::{fmt, io, mem};
-
-/// Bytes a worker reads at a time.
-const PIECE: usize = 2 << 20;
+use std::{fmt, io};
 
 /// A matrix whose rows are in memory the process owns, in a region it shares with the matrices
 /// read in with it.
@@ -24,7 +19,7 @@ pub struct Resident {
 }
 
 impl Resident {
-    /// `matrix` copied into a region of its own, as [`read_in`] reads tensors.
+    /// `matrix` copied into a region of its own.
     #[cfg(test)]
     #[must_use]
     pub fn copy(matrix: Matrix<'_>) -> Self {
@@ -48,78 +43,90 @@ impl fmt::Debug for Resident {
     }
 }
 
-/// `matrices`, tensors of `gguf`, read from its files into one region of anonymous memory by the
-/// workers of the global pool; locked there where the process's limit allows.
-///
-/// # Errors
-///
-/// [`io::Error`] when the memory cannot be mapped or a file cannot be read, of kind
-/// [`io::ErrorKind::InvalidInput`] when a matrix lies outside `gguf`.
-pub fn read_in(gguf: &Gguf, matrices: &[Matrix<'_>]) -> io::Result<Vec<Resident>> {
-    filled(matrices, |part, into| gguf.read(part, into))
+/// Anonymous memory for matrices, one after another, which the caller fills before the matrices
+/// are read from it.
+pub struct Region {
+    memory: MmapMut,
+    layouts: Vec<Layout>,
+    starts: Vec<usize>,
+    total: usize,
 }
 
-/// `matrices` copied into one region, as [`read_in`] reads tensors.
-#[cfg(test)]
-fn copied(matrices: &[Matrix<'_>]) -> Vec<Resident> {
-    let copy = |part: &[u8], into: &mut [u8]| {
-        into.copy_from_slice(part);
-        Ok(())
-    };
-    filled(matrices, copy).unwrap()
-}
-
-/// `matrices` in one region, each piece of their bytes filled by `fill` from the piece of the
-/// matrix it stands for.
-fn filled(
-    matrices: &[Matrix<'_>],
-    fill: impl Fn(&[u8], &mut [u8]) -> io::Result<()> + Sync,
-) -> io::Result<Vec<Resident>> {
-    let total = matrices.iter().map(|m| m.bytes.len()).sum();
-    if total == 0 {
-        return Ok(Vec::new());
-    }
-    probes::read_in_start(matrices.len(), total);
-    let mut memory = MmapMut::map_anon(total)?;
-    let mut rest = &mut memory[..];
-    let parts: Vec<&mut [u8]> = (matrices.iter())
-        .map(|m| {
-            let (part, tail) = mem::take(&mut rest).split_at_mut(m.bytes.len());
-            rest = tail;
-            part
+impl Region {
+    /// Room for `matrices`, one after another.
+    ///
+    /// # Errors
+    ///
+    /// [`io::Error`] when the memory cannot be mapped.
+    pub fn new(matrices: &[Matrix<'_>]) -> io::Result<Self> {
+        let mut total = 0;
+        let starts = (matrices.iter())
+            .map(|matrix| {
+                let start = total;
+                total += matrix.bytes.len();
+                start
+            })
+            .collect();
+        probes::read_in_start(matrices.len(), total);
+        // A mapping holds at least a byte.
+        let memory = MmapMut::map_anon(total.max(1))?;
+        Ok(Self {
+            memory,
+            layouts: matrices.iter().map(|matrix| matrix.layout).collect(),
+            starts,
+            total,
         })
-        .collect();
-    parts
-        .into_par_iter()
-        .zip(matrices)
-        .try_for_each(|(part, m)| {
-            let pieces = part.par_chunks_mut(PIECE).zip(m.bytes.par_chunks(PIECE));
-            pieces.try_for_each(|(to, from)| fill(from, to))
-        })?;
-    let memory = memory.make_read_only()?;
-    if let Err(error) = memory.lock() {
-        static WARNED: Once = Once::new();
-        WARNED.call_once(|| {
-            tracing::warn!(
-                %error,
-                "weights cannot be locked in memory, so the kernel may swap them out; \
-                 RLIMIT_MEMLOCK must hold the weights the CPU multiplies"
-            );
-        });
     }
-    let memory = Arc::new(memory);
-    probes::read_in_done(total);
-    let mut at = 0;
-    Ok(matrices
-        .iter()
-        .map(|m| {
-            let resident = Resident {
-                layout: m.layout,
+
+    /// Where the bytes of matrix `index` start in the region.
+    #[must_use]
+    pub fn start(&self, index: usize) -> usize {
+        self.starts[index]
+    }
+
+    /// The region's bytes, for the caller to fill.
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        &mut self.memory[..self.total]
+    }
+
+    /// The matrices, their bytes read-only from here on and locked in memory where the process's
+    /// limit allows.
+    ///
+    /// # Errors
+    ///
+    /// [`io::Error`] when the memory cannot be made read-only.
+    pub fn seal(self) -> io::Result<Vec<Resident>> {
+        let memory = self.memory.make_read_only()?;
+        if let Err(error) = memory.lock() {
+            static WARNED: Once = Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    %error,
+                    "weights cannot be locked in memory, so the kernel may swap them out; \
+                     RLIMIT_MEMLOCK must hold the weights the CPU multiplies"
+                );
+            });
+        }
+        let memory = Arc::new(memory);
+        probes::read_in_done(self.total);
+        let residents = self.layouts.into_iter().zip(self.starts);
+        Ok(residents
+            .map(|(layout, at)| Resident {
+                layout,
                 memory: Arc::clone(&memory),
                 at,
-            };
-            at += m.bytes.len();
-            resident
-        })
-        .collect())
+            })
+            .collect())
+    }
+}
+
+/// `matrices` copied into one region.
+#[cfg(test)]
+fn copied(matrices: &[Matrix<'_>]) -> Vec<Resident> {
+    let mut region = Region::new(matrices).unwrap();
+    for (index, matrix) in matrices.iter().enumerate() {
+        let start = region.start(index);
+        region.bytes_mut()[start..start + matrix.bytes.len()].copy_from_slice(matrix.bytes);
+    }
+    region.seal().unwrap()
 }

@@ -6,7 +6,6 @@ use half::{bf16, f16};
 use proptest::prelude::*;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
-use std::io;
 use std::sync::LazyLock;
 use std::thread;
 use std::time::Duration;
@@ -151,34 +150,28 @@ fn matrices_of_many_stages_copy_whole() {
     );
 }
 
+/// Parts copied out of pinned memory, in any order, make up the matrix on the GPU.
 #[test]
-fn tensors_read_onto_the_gpu_hold_the_bytes_of_their_files() {
+fn parts_copied_from_pinned_memory_make_up_the_matrix() {
     let tiny = Reference::open("tiny.gguf");
-    for name in [
-        "token_embd.weight",
-        "blk.0.attn_q_a.weight",
-        "blk.2.ffn_gate_shexp.weight",
-        "output.weight",
-    ] {
-        let matrix = tiny.matrix(name);
-        let mut copy = GPU.reserve(&matrix).unwrap();
-        GPU.read_into(tiny.gguf(), &matrix, &mut copy).unwrap();
-        let got = GPU.stream.clone_dtoh(&copy.bytes).unwrap();
-        assert_eq!(got.as_slice(), matrix.bytes(), "{name}");
-    }
-}
-
-#[test]
-fn matrices_outside_the_model_do_not_read_onto_the_gpu() {
-    let tiny = Reference::open("tiny.gguf");
-    let bytes = vec![0; 34];
-    let matrix = Matrix::new(GgmlType::Q8_0, &[32, 1], &bytes).unwrap();
-    let mut copy = GPU.reserve(&matrix).unwrap();
-    let error = GPU.read_into(tiny.gguf(), &matrix, &mut copy).unwrap_err();
+    let matrix = tiny.matrix("output.weight");
+    let bytes = matrix.bytes();
+    let mut pinned = GPU.pinned(bytes.len()).unwrap();
+    let staged = pinned.bytes().unwrap();
     assert!(
-        matches!(&error, GpuError::Read(error) if error.kind() == io::ErrorKind::InvalidInput),
-        "{error}"
+        staged.iter().all(|&byte| byte == 0),
+        "pinned memory starts zeroed"
     );
+    staged.copy_from_slice(bytes);
+    let mut copy = GPU.reserve(&matrix).unwrap();
+    let third = bytes.len() / 3;
+    for part in [third..bytes.len(), 0..third] {
+        // SAFETY: the pinned bytes stay as they are until the GPU synchronizes below.
+        unsafe { GPU.copy_part(&staged[part.clone()], &mut copy, part.start) }.unwrap();
+    }
+    GPU.synchronize().unwrap();
+    let got = GPU.stream.clone_dtoh(&copy.bytes).unwrap();
+    assert_eq!(got.as_slice(), bytes);
 }
 
 #[test]

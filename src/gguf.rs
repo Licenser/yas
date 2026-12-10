@@ -7,7 +7,6 @@ use std::fmt;
 use std::fs::File;
 use std::io;
 use std::ops::Range;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 /// A model held in one or more GGUF files.
@@ -21,8 +20,14 @@ pub struct Gguf {
 #[derive(Debug)]
 struct Mapped {
     path: PathBuf,
-    file: File,
     map: Mmap,
+}
+
+/// Where bytes of a tensor lie: in which of the model's files, and from which byte of it on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Location {
+    pub file: usize,
+    pub at: u64,
 }
 
 /// Where a tensor's bytes are.
@@ -117,33 +122,22 @@ impl Gguf {
         self.tensors.get(name).map(|placed| self.view(placed))
     }
 
-    /// Reads `part`, bytes of one of the model's tensors, from its file into `into`: through the
-    /// file system's own cache, leaving the mapping's pages untouched.
-    ///
-    /// # Errors
-    ///
-    /// [`io::Error`] when the file cannot be read, of kind [`io::ErrorKind::InvalidInput`] when
-    /// `part` lies outside the model's files.
-    ///
-    /// # Panics
-    ///
-    /// When `into` differs from `part` in length.
-    pub fn read(&self, part: &[u8], into: &mut [u8]) -> io::Result<()> {
-        assert_eq!(part.len(), into.len(), "a part reads into as many bytes");
+    /// Where `part`, bytes of one of the model's tensors, lies in the model's files; none when it
+    /// lies outside them.
+    #[must_use]
+    pub fn locate(&self, part: &[u8]) -> Option<Location> {
         let part = part.as_ptr_range();
-        let (mapped, at) = (self.files.iter())
-            .find_map(|mapped| {
-                let map = mapped.map.as_ptr_range();
-                let inside = map.start <= part.start && part.end <= map.end;
-                inside.then(|| (mapped, part.start.addr() - map.start.addr()))
-            })
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "bytes outside the model's files",
-                )
-            })?;
-        mapped.file.read_exact_at(into, at as u64)
+        self.files.iter().enumerate().find_map(|(file, mapped)| {
+            let map = mapped.map.as_ptr_range();
+            let inside = map.start <= part.start && part.end <= map.end;
+            let at = part.start.addr().wrapping_sub(map.start.addr()) as u64;
+            inside.then_some(Location { file, at })
+        })
+    }
+
+    /// The paths of the model's files, in the order [`Location::file`] counts them.
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.files.iter().map(|mapped| mapped.path.as_path())
     }
 
     /// Every tensor, by name, in no particular order.
@@ -206,7 +200,6 @@ impl Mapped {
         let map = unsafe { Mmap::map(&file) }.map_err(io)?;
         Ok(Self {
             path: path.to_owned(),
-            file,
             map,
         })
     }

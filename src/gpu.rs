@@ -3,11 +3,11 @@
 #[cfg(test)]
 mod tests;
 
-use crate::gguf::{GgmlType, Gguf};
+use crate::gguf::GgmlType;
 use crate::matrix::Matrix;
 use crate::probes;
 use crate::quant::grids;
-use cudarc::driver::sys::CUevent_flags;
+use cudarc::driver::sys::{self, CUevent_flags};
 use cudarc::driver::{
     CudaContext, CudaEvent, CudaFunction, CudaSlice, CudaStream, DeviceRepr, DriverError,
     LaunchConfig, PinnedHostSlice, PushKernelArg, result,
@@ -15,8 +15,8 @@ use cudarc::driver::{
 use cudarc::nvrtc::Ptx;
 use rayon::prelude::*;
 use std::ffi::CStr;
+use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::{fmt, io};
 
 /// The matrix kernels, compiled from `kernels/matrix.cu` by the build script.
 const MATRIX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matrix.fatbin"));
@@ -56,8 +56,6 @@ pub enum GpuError {
     Unsupported(GgmlType),
     #[error("a matrix of {rows} × {cols} is too large for the GPU's kernels")]
     TooLarge { rows: usize, cols: usize },
-    #[error("cannot read the matrix from the model's file: {0}")]
-    Read(#[from] io::Error),
 }
 
 /// A GPU, with a stream and the kernels loaded onto it.
@@ -104,6 +102,20 @@ impl Drop for Staging {
         for copied in self.copied.iter().flatten() {
             copied.synchronize().ok();
         }
+    }
+}
+
+/// Page-locked host memory, which every GPU copies from directly.
+pub struct Pinned(PinnedHostSlice<u8>);
+
+impl Pinned {
+    /// The memory's bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when CUDA cannot hand them out.
+    pub fn bytes(&mut self) -> Result<&mut [u8], GpuError> {
+        Ok(self.0.as_mut_slice()?)
     }
 }
 
@@ -253,41 +265,63 @@ impl Gpu {
     /// As [`Gpu::reserve`].
     pub fn matrix(&self, matrix: &Matrix) -> Result<GpuMatrix, GpuError> {
         let mut copy = self.reserve(matrix)?;
-        self.staged(matrix.bytes(), &mut copy, |part, stage| {
-            stage.copy_from_slice(part);
-            Ok(())
-        })?;
+        self.staged(matrix.bytes(), &mut copy)?;
         Ok(copy)
     }
 
-    /// Reads `matrix`, a tensor of `gguf`, from its file into `copy`, which [`Gpu::reserve`] made
-    /// for it.
+    /// `len` bytes of zeroed page-locked host memory, which every GPU copies from directly.
     ///
     /// # Errors
     ///
-    /// [`GpuError::Read`] when the file cannot be read or the matrix lies outside `gguf`,
-    /// [`GpuError::Driver`] when the copy fails.
+    /// [`GpuError::Driver`] when CUDA cannot lock that much memory.
+    pub fn pinned(&self, len: usize) -> Result<Pinned, GpuError> {
+        let context = self.stream.context();
+        let flags = sys::CU_MEMHOSTALLOC_PORTABLE;
+        // SAFETY: the bytes are zeroed before anything reads them.
+        let mut pinned = unsafe { context.alloc_pinned_with_flags::<u8>(len, flags) }?;
+        // SAFETY: the allocation holds `len` bytes.
+        unsafe { pinned.as_mut_ptr()?.write_bytes(0, len) };
+        Ok(Pinned(pinned))
+    }
+
+    /// Queues a copy of `part` into `copy`, from its byte `at` on.
+    ///
+    /// # Safety
+    ///
+    /// `part` stays as it is until [`Gpu::synchronize`] returns: the GPU copies pinned memory
+    /// after this returns.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the copy cannot be queued.
     ///
     /// # Panics
     ///
-    /// When `copy` does not hold as many bytes as `matrix`.
-    pub fn read_into(
+    /// When `part` reaches past the end of `copy`.
+    pub unsafe fn copy_part(
         &self,
-        gguf: &Gguf,
-        matrix: &Matrix,
+        part: &[u8],
         copy: &mut GpuMatrix,
+        at: usize,
     ) -> Result<(), GpuError> {
-        self.staged(matrix.bytes(), copy, |part, stage| gguf.read(part, stage))
+        let mut to = copy.bytes.slice_mut(at..at + part.len());
+        self.timed(c"upload", part.len(), || {
+            Ok(self.stream.memcpy_htod(part, &mut to)?)
+        })
     }
 
-    /// Copies `bytes` into `copy` a stage at a time: `fill` writes the part of `bytes` a stage
-    /// stands for into it, while the GPU copies the stage before.
-    fn staged(
-        &self,
-        bytes: &[u8],
-        copy: &mut GpuMatrix,
-        fill: impl Fn(&[u8], &mut [u8]) -> io::Result<()> + Sync,
-    ) -> Result<(), GpuError> {
+    /// Waits until the GPU has done the work queued on it.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the work fails.
+    pub fn synchronize(&self) -> Result<(), GpuError> {
+        Ok(self.stream.synchronize()?)
+    }
+
+    /// Copies `bytes` into `copy` a stage at a time: the workers of the global pool copy into one
+    /// stage while the GPU copies the stage before.
+    fn staged(&self, bytes: &[u8], copy: &mut GpuMatrix) -> Result<(), GpuError> {
         assert_eq!(
             copy.bytes.len(),
             bytes.len(),
@@ -297,7 +331,7 @@ impl Gpu {
         for (at, part) in (0..).step_by(STAGE).zip(bytes.chunks(STAGE)) {
             let stage = &mut staging.next(self.stream.context())?[..part.len()];
             let pieces = stage.par_chunks_mut(PIECE).zip(part.par_chunks(PIECE));
-            pieces.try_for_each(|(stage, part)| fill(part, stage))?;
+            pieces.for_each(|(stage, part)| stage.copy_from_slice(part));
             let mut to = copy.bytes.slice_mut(at..at + part.len());
             self.timed(c"upload", part.len(), || {
                 Ok(self.stream.memcpy_htod(&*stage, &mut to)?)

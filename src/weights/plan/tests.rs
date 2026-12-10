@@ -1,10 +1,10 @@
+use super::stream::{ALIGN, Sizes};
 use super::{Plan, ReadError};
 use crate::deepseek41::fixture::Reference;
 use crate::gguf::GgmlType;
 use crate::gpu::{Gpu, GpuError};
 use crate::matrix::Matrix;
 use crate::weights::Weights;
-use std::io;
 use std::sync::LazyLock;
 
 /// The GPU with the most memory, shared by the tests of this process.
@@ -25,10 +25,22 @@ fn products(weights: &Weights, cols: usize, rows: usize) -> Vec<f32> {
 }
 
 /// Each planned matrix is read to its place and taken back by its ticket, whatever the order of
-/// either: in memory the products are the matrix's own, on the GPU those of a copy made from
-/// memory.
+/// either and however many reads a matrix spans: in memory the products are the matrix's own, on
+/// the GPU those of a copy made from memory.
 #[test]
 fn planned_weights_are_read_to_their_places() {
+    for sizes in [
+        Sizes::LOAD,
+        Sizes {
+            chunk: ALIGN,
+            gap: 0,
+        },
+    ] {
+        read_to_their_places(sizes);
+    }
+}
+
+fn read_to_their_places(sizes: Sizes) {
     let tiny = Reference::open("tiny.gguf");
     let names = [
         "blk.0.attn_q_a.weight",
@@ -44,7 +56,7 @@ fn planned_weights_are_read_to_their_places() {
             _ => plan.gpu(&GPU, *m).unwrap(),
         })
         .collect();
-    let mut placed = plan.read().unwrap();
+    let mut placed = plan.read_with(sizes).unwrap();
     for (i, (m, name)) in matrices.iter().zip(names).enumerate().rev() {
         let weights = placed.take(planned[i]);
         let (cols, rows) = (m.cols(), m.rows());
@@ -71,17 +83,11 @@ fn matrices_outside_the_models_files_do_not_read() {
     let mut plan = Plan::new(tiny.gguf());
     plan.memory(elsewhere);
     let error = plan.read().err().unwrap();
-    assert!(
-        matches!(&error, ReadError::Memory(e) if e.kind() == io::ErrorKind::InvalidInput),
-        "{error}"
-    );
+    assert!(matches!(error, ReadError::Outside), "{error}");
     let mut plan = Plan::new(tiny.gguf());
     plan.gpu(&GPU, elsewhere).unwrap();
     let error = plan.read().err().unwrap();
-    assert!(
-        matches!(&error, ReadError::Gpu(GpuError::Read(e)) if e.kind() == io::ErrorKind::InvalidInput),
-        "{error}"
-    );
+    assert!(matches!(error, ReadError::Outside), "{error}");
 }
 
 #[test]

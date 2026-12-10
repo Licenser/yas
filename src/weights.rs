@@ -8,11 +8,7 @@ mod tests;
 #[cfg(test)]
 use crate::gguf::Gguf;
 use crate::gpu::{Gpu, GpuMatrix};
-#[cfg(test)]
-use crate::matrix;
 use crate::matrix::{Matrix, Resident};
-#[cfg(test)]
-use std::io;
 
 /// A matrix of weights, multiplied where it is kept.
 #[derive(Debug)]
@@ -30,18 +26,22 @@ pub enum Weights<'a> {
 ///
 /// # Errors
 ///
-/// As [`matrix::read_in`].
+/// As [`plan::Plan::read`].
 #[cfg(test)]
 pub fn read_in<'w, 'a: 'w>(
-    gguf: &Gguf,
+    gguf: &'a Gguf,
     weights: impl Iterator<Item = &'w mut Weights<'a>>,
-) -> io::Result<()> {
+) -> Result<(), plan::ReadError> {
     let mut mapped: Vec<(&mut Weights<'a>, Matrix<'a>)> = weights
         .filter_map(|weights| weights.mapped().map(|matrix| (weights, matrix)))
         .collect();
-    let matrices: Vec<Matrix<'a>> = mapped.iter().map(|(_, matrix)| *matrix).collect();
-    for ((weights, _), resident) in mapped.iter_mut().zip(matrix::read_in(gguf, &matrices)?) {
-        **weights = Weights::Host(resident);
+    let mut plan = plan::Plan::new(gguf);
+    let planned: Vec<_> = (mapped.iter())
+        .map(|(_, matrix)| plan.memory(*matrix))
+        .collect();
+    let mut placed = plan.read()?;
+    for ((weights, _), planned) in mapped.iter_mut().zip(planned) {
+        **weights = placed.take(planned);
     }
     Ok(())
 }

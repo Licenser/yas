@@ -1,9 +1,9 @@
-use super::{GgmlType, Gguf, GgufError, Metadata, MetadataError, Problem, Value};
+use super::{GgmlType, Gguf, GgufError, Location, Metadata, MetadataError, Problem, Value};
 use proptest::collection::{hash_map, hash_set, vec};
 use proptest::prelude::*;
 use proptest::sample::{Index, select};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::{fs, io};
 
 /// A tensor to write into a test file.
 #[derive(Clone, Debug)]
@@ -453,28 +453,33 @@ fn shards_that_disagree_are_refused() {
 
 /// Every part of every tensor reads from its file as its mapping shows it, whichever shard holds it.
 #[test]
-fn parts_of_tensors_read_from_their_files_as_mapped() {
+fn parts_of_tensors_lie_in_their_files_where_they_are_mapped() {
     let dir = tempfile::tempdir().unwrap();
-    let model = Gguf::open(&three_shards(dir.path())[0]).unwrap();
+    let paths = three_shards(dir.path());
+    let model = Gguf::open(&paths[0]).unwrap();
+    assert_eq!(model.paths().collect::<Vec<_>>(), paths);
+    let files: Vec<Vec<u8>> = paths
+        .iter()
+        .map(|path| std::fs::read(path).unwrap())
+        .collect();
     for (name, tensor) in model.tensors() {
         let bytes = tensor.bytes;
         for start in 0..bytes.len() {
             for end in start + 1..=bytes.len() {
-                let mut into = vec![0; end - start];
-                model.read(&bytes[start..end], &mut into).unwrap();
-                assert_eq!(into, &bytes[start..end], "{name}: {start}..{end}");
+                let Location { file, at } = model.locate(&bytes[start..end]).unwrap();
+                let at = usize::try_from(at).unwrap();
+                let held = &files[file][at..at + end - start];
+                assert_eq!(held, &bytes[start..end], "{name}: {start}..{end}");
             }
         }
     }
 }
 
 #[test]
-fn bytes_outside_the_models_files_do_not_read() {
+fn bytes_outside_the_models_files_lie_nowhere() {
     let dir = tempfile::tempdir().unwrap();
     let model = Gguf::open(&three_shards(dir.path())[0]).unwrap();
-    let elsewhere = vec![1; 4];
-    let error = model.read(&elsewhere, &mut [0; 4]).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(model.locate(&[1; 4]), None);
 }
 
 #[test]
