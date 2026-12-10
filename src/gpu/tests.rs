@@ -65,6 +65,62 @@ fn drawn(kind: GgmlType, rows: usize, cols: usize, rng: &mut StdRng) -> Vec<u8> 
     bytes
 }
 
+/// `x`'s tokens as the GPU's int8 products take them: each 32 values scaled so that the largest
+/// magnitude is 127, and rounded to the nearest level, ties to even.
+fn rounded_to_int8(x: &[f32]) -> Vec<f32> {
+    let group = |values: &[f32]| {
+        let amax = values.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+        let scale = amax / 127.0;
+        let level = move |v: &f32| {
+            if amax == 0.0 {
+                0.0
+            } else {
+                (v / scale).round_ties_even() * scale
+            }
+        };
+        values.iter().map(level).collect::<Vec<_>>()
+    };
+    x.as_chunks::<32>()
+        .0
+        .iter()
+        .flat_map(|values| group(values))
+        .collect()
+}
+
+/// Where the GPU's products `got` of `matrix` with `x` are off the decoded rows' dot products by
+/// more than f32 rounding; a chunk of tokens is rounded to int8 first where the GPU multiplies the
+/// type in int8.
+fn off_from_decoded(matrix: &Matrix, x: &[f32], got: &[f32]) -> Option<String> {
+    let (rows, cols) = (matrix.rows(), matrix.cols());
+    let tokens = x.len() / cols;
+    let rounded;
+    let x = if GPU.multiplies_in_int8(matrix.kind(), tokens) {
+        rounded = rounded_to_int8(x);
+        &rounded
+    } else {
+        x
+    };
+    // A sum of `cols` products, in any order, is within `cols` roundings of the products'
+    // magnitude of the exact sum; the decoding rounds twice more at most.
+    let roundings = f64::from(u32::try_from(cols + 2).unwrap()) * f64::from(f32::EPSILON);
+    let mut row = vec![0.0; cols];
+    for r in 0..rows {
+        matrix.row(r, &mut row);
+        for (t, token) in x.chunks_exact(cols).enumerate() {
+            let got = f64::from(got[t * rows + r]);
+            let sums = |(exact, magnitude): (f64, f64), (w, x): (&f32, &f32)| {
+                let term = f64::from(*w) * f64::from(*x);
+                (exact + term, magnitude + term.abs())
+            };
+            let (exact, magnitude) = row.iter().zip(token).fold((0.0, 0.0), sums);
+            if (got - exact).abs() > roundings * magnitude {
+                return Some(format!("{t}, {r}: {got} against {exact}"));
+            }
+        }
+    }
+    None
+}
+
 /// The GPU's products of `matrix` with `x`.
 fn on_gpu(matrix: &Matrix, x: &[f32]) -> Vec<f32> {
     let gpu = &*GPU;
@@ -115,10 +171,10 @@ proptest! {
         prop_assert_eq!(GPU.download(&GPU.upload(&signed).unwrap()).unwrap(), signed);
     }
 
-    /// Tokens never mix on the GPU: a batch gives each token what it gets alone, bit for bit,
-    /// however its blocks share the tokens, a group or several each.
+    /// Tokens never mix on the GPU: a batch gives each token what it gets beside a copy of
+    /// itself, bit for bit, however its blocks share the tokens, a group or several each.
     #[test]
-    fn tokens_of_a_batch_multiply_as_alone(
+    fn tokens_of_a_batch_multiply_as_in_any_other(
         kind in kind(),
         (rows, wanted) in (1..400_usize, 1..300_usize),
         tokens in 2..300_usize,
@@ -139,19 +195,21 @@ proptest! {
         };
         let batch = products(&x);
         for (t, token) in x.chunks_exact(cols).enumerate() {
-            let alone = products(token);
+            let pair = products(&[token, token].concat());
             let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-            prop_assert_eq!(bits(&batch[t * rows..(t + 1) * rows]), bits(&alone), "token {}", t);
+            let (got, want) = (&batch[t * rows..(t + 1) * rows], &pair[..rows]);
+            prop_assert_eq!(bits(got), bits(want), "token {}", t);
         }
     }
 
-    /// The GPU's products are the decoded rows' dot products, up to f32 rounding.
+    /// The GPU's products are the decoded rows' dot products, up to f32 rounding; a chunk of
+    /// tokens is rounded to int8 first where the GPU multiplies the type in int8.
     #[test]
     fn products_are_the_decoded_dot_products(
         kind in kind(),
         (rows, wanted) in (1..300_usize, 1..300_usize),
-        // Decoding multiplies a single token, so half the cases do.
-        tokens in prop_oneof![Just(1_usize), 2..20_usize],
+        // Decoding multiplies a single token; a chunk fills tiles of 32 tokens, or of 128.
+        tokens in prop_oneof![Just(1_usize), 2..33_usize, 33..160_usize],
         seed in any::<u64>(),
     ) {
         let block = kind.layout().unwrap().block;
@@ -162,21 +220,35 @@ proptest! {
         let matrix = Matrix::new(kind, &dims, &bytes).unwrap();
         let x: Vec<f32> = (0..tokens * cols).map(|_| rng.random_range(-1.0..1.0)).collect();
         let got = on_gpu(&matrix, &x);
-        // A sum of `cols` products, in any order, is within `cols` roundings of the products'
-        // magnitude of the exact sum; the decoding rounds twice more at most.
-        let roundings = f64::from(u32::try_from(cols + 2).unwrap()) * f64::from(f32::EPSILON);
-        let mut row = vec![0.0; cols];
-        for r in 0..rows {
-            matrix.row(r, &mut row);
-            for (t, token) in x.chunks_exact(cols).enumerate() {
-                let got = f64::from(got[t * rows + r]);
-                let terms = row.iter().zip(token).map(|(w, x)| f64::from(*w) * f64::from(*x));
-                let exact: f64 = terms.clone().sum();
-                let magnitude: f64 = terms.map(f64::abs).sum();
-                let off = (got - exact).abs();
-                prop_assert!(off <= roundings * magnitude, "{t}, {r}: {got} against {exact}");
-            }
-        }
+        let off = off_from_decoded(&matrix, &x, &got);
+        prop_assert!(off.is_none(), "{}", off.unwrap_or_default());
+    }
+}
+
+/// Each type the GPU multiplies in int8 gives the decoded rows' dot products for a chunk in
+/// narrow tiles and in wide, its rows past a block's 128.
+#[test]
+fn chunks_of_every_int8_type_are_the_decoded_dot_products() {
+    let mut rng = StdRng::seed_from_u64(7);
+    let kinds = [
+        GgmlType::IQ2_XXS,
+        GgmlType::IQ2_XS,
+        GgmlType::IQ1_M,
+        GgmlType::Q5_K,
+    ];
+    for (kind, tokens) in kinds.into_iter().flat_map(|kind| [(kind, 20), (kind, 130)]) {
+        let (rows, cols) = (130, 256);
+        let bytes = drawn(kind, rows, cols, &mut rng);
+        let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
+        let x: Vec<f32> = (0..tokens * cols)
+            .map(|_| rng.random_range(-1.0..1.0))
+            .collect();
+        let off = off_from_decoded(&matrix, &x, &on_gpu(&matrix, &x));
+        assert!(
+            off.is_none(),
+            "{kind:?}, {tokens} tokens: {}",
+            off.unwrap_or_default()
+        );
     }
 }
 

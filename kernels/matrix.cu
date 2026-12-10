@@ -370,3 +370,331 @@ extern "C" __global__ void FOUR_BLOCKS matrix_iq1_m(const BlockIQ1_M* w, const f
         },
         row, x, out, rows, cols, tokens);
 }
+
+// Int8 products of a chunk's tokens on the tensor cores, for GPUs of compute capability 8 and later.
+
+// Bytes of a token's row of int8 values: `cols` values, then a scale and a sum for each 32 of them.
+__host__ __device__ constexpr size_t int8_row_bytes(int cols) {
+    return static_cast<size_t>(cols) + static_cast<size_t>(cols) / 32 * 2 * sizeof(float);
+}
+
+// Block (token, eight groups of 32 values), a warp a group: rounds the token's row of `cols` floats
+// in `x` to int8 levels, each group scaled so its largest magnitude is 127, into its row of `out`,
+// with each group's scale and the sum of the values its levels stand for.
+extern "C" __global__ void __launch_bounds__(256) round_to_int8(uint8_t* out, const float* x, int cols) {
+    const int group = blockIdx.y * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (group * 32 >= cols) {
+        return;
+    }
+    const float value = x[static_cast<size_t>(blockIdx.x) * cols + group * 32 + lane];
+    float amax = fabsf(value);
+    for (int offset = 16; offset > 0; offset /= 2) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
+    }
+    const float scale = amax / 127.0f;
+    const int level = amax == 0.0f ? 0 : __float2int_rn(value / scale);
+    uint8_t* row = out + static_cast<size_t>(blockIdx.x) * int8_row_bytes(cols);
+    row[group * 32 + lane] = static_cast<uint8_t>(static_cast<int8_t>(level));
+    const float sum = warp_sum(static_cast<float>(level)) * scale;
+    if (lane == 0) {
+        float* scales = reinterpret_cast<float*>(row + cols);
+        scales[group] = scale;
+        scales[cols / 32 + group] = sum;
+    }
+}
+
+// The four bytes of `grid` negated where their bits of `signs` are set.
+__device__ __forceinline__ int signed_bytes(uint32_t grid, uint32_t signs) {
+    const uint32_t mask = ((signs * 0x00204081u) & 0x01010101u) * 0xFFu;
+    return static_cast<int>(__vsub4(grid ^ mask, mask));
+}
+
+// Each decoder gives the 64 levels of a row from column `col`, a multiple of 64, four to an int in
+// `q`, with the scale of each `SCALE` of them in `d` and, where the type has them, minimums in `m`:
+// value = d * level - m.
+
+struct Iq2XxsLevels {
+    using Block = BlockIQ2_XXS;
+    static constexpr int SCALE = 32;
+    static constexpr bool MINIMUMS = false;
+    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&)[2]) {
+        const Block& block = blocks[col / 256];
+        const float scale = __half2float(block.d) * 0.25f;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const uint16_t* words = block.qs + 4 * ((col % 256) / 32 + i);
+            const uint32_t indices = words[0] | static_cast<uint32_t>(words[1]) << 16;
+            const uint32_t signs = words[2] | static_cast<uint32_t>(words[3]) << 16;
+            d[i] = scale * (0.5f + (signs >> 28));
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint64_t grid = iq2xxs_grid[(indices >> (8 * l)) & 0xFF];
+                const uint32_t sign = ksigns_iq2xs[(signs >> (7 * l)) & 127];
+                q[8 * i + 2 * l] = signed_bytes(static_cast<uint32_t>(grid), sign & 0xF);
+                q[8 * i + 2 * l + 1] = signed_bytes(static_cast<uint32_t>(grid >> 32), sign >> 4);
+            }
+        }
+    }
+};
+
+struct Iq2XsLevels {
+    using Block = BlockIQ2_XS;
+    static constexpr int SCALE = 16;
+    static constexpr bool MINIMUMS = false;
+    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[4], float (&)[4]) {
+        const Block& block = blocks[col / 256];
+        const int sub = (col % 256) / 32;
+        const float scale = __half2float(block.d) * 0.25f;
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const uint8_t nibbles = block.scales[sub + g / 2];
+            d[g] = scale * (0.5f + (g % 2 ? nibbles >> 4 : nibbles & 0xF));
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint16_t word = block.qs[4 * sub + i];
+            const uint64_t grid = iq2xs_grid[word & 511];
+            const uint32_t sign = ksigns_iq2xs[word >> 9];
+            q[2 * i] = signed_bytes(static_cast<uint32_t>(grid), sign & 0xF);
+            q[2 * i + 1] = signed_bytes(static_cast<uint32_t>(grid >> 32), sign >> 4);
+        }
+    }
+};
+
+// Four grid values of -1, 0 or 1 times 8, plus `delta`, as bytes.
+__device__ __forceinline__ int eightfold(uint32_t grid, int delta) {
+    uint32_t bytes = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int level = 8 * static_cast<int8_t>((grid >> (8 * k)) & 0xFF) + delta;
+        bytes |= static_cast<uint32_t>(level & 0xFF) << (8 * k);
+    }
+    return static_cast<int>(bytes);
+}
+
+// IQ1_M's levels are eight times the grid value plus its delta's sign, so they stay integers.
+struct Iq1MLevels {
+    using Block = BlockIQ1_M;
+    static constexpr int SCALE = 16;
+    static constexpr bool MINIMUMS = false;
+    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[4], float (&)[4]) {
+        const Block& block = blocks[col / 256];
+        const uint16_t* sc = block.scales;
+        const uint16_t bits =
+            (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
+        const float scale = __half2float(__ushort_as_half(bits)) * 0.125f;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int sub = (col % 256) / 32 + i;
+            const int s = sc[sub / 2] >> (6 * (sub % 2));
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                d[2 * i + h] = scale * (2 * ((s >> (3 * h)) & 7) + 1);
+            }
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const uint8_t high = block.qh[2 * sub + e / 2];
+                const int index = block.qs[4 * sub + e] | ((high << (e % 2 ? 4 : 8)) & 0x700);
+                const int delta = high & (e % 2 ? 0x80 : 0x08) ? -1 : 1;
+                const uint64_t grid = iq1s_grid[index];
+                q[8 * i + 2 * e] = eightfold(static_cast<uint32_t>(grid), delta);
+                q[8 * i + 2 * e + 1] = eightfold(static_cast<uint32_t>(grid >> 32), delta);
+            }
+        }
+    }
+};
+
+struct Q5KLevels {
+    using Block = BlockQ5_K;
+    static constexpr int SCALE = 32;
+    static constexpr bool MINIMUMS = true;
+    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&m)[2]) {
+        const Block& block = blocks[col / 256];
+        const int pair = (col % 256) / 64;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            int scale, min;
+            scale_min_k4(2 * pair + i, block.scales, scale, min);
+            d[i] = __half2float(block.d) * scale;
+            m[i] = __half2float(block.dmin) * min;
+        }
+        const uint32_t* lows = reinterpret_cast<const uint32_t*>(block.qs + 32 * pair);
+        const uint32_t* fifths = reinterpret_cast<const uint32_t*>(block.qh);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint32_t low = lows[k], fifth = fifths[k];
+            q[k] = static_cast<int>((low & 0x0F0F0F0Fu) | (((fifth >> (2 * pair)) & 0x01010101u) << 4));
+            q[8 + k] =
+                static_cast<int>(((low >> 4) & 0x0F0F0F0Fu) | (((fifth >> (2 * pair + 1)) & 0x01010101u) << 4));
+        }
+    }
+};
+
+#if __CUDA_ARCH__ >= 800
+// Bytes between rows of 128 levels in shared memory: the padding spreads a warp's reads over the banks.
+constexpr int TILE_STRIDE = 144;
+
+// C = A B on the tensor cores: A 16 x 32 levels by row, B 32 x 8 by column.
+__device__ __forceinline__ void mma_k32(int (&c)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+        "{%10,%10,%10,%10};"
+        : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(0));
+}
+
+// C = A B on the tensor cores: A 16 x 16 levels by row, B 16 x 8 by column.
+__device__ __forceinline__ void mma_k16(int (&c)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%7,%7,%7};"
+        : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(b[0]), "r"(0));
+}
+#endif
+
+// Block (128 rows, `TOKENS` tokens) of 8 warps: the products of the matrix's rows with the tokens'
+// int8 rows in `x`, 128 columns a step, into `out`, a token's outputs after another's. Each pair of
+// threads decodes a row's 128 levels of the step; the warps then multiply the levels on the tensor
+// cores, a scale's worth at a time, and add each product times its scales.
+template <typename Levels, int TOKENS>
+__device__ __forceinline__ void int8_products(const typename Levels::Block* w, const uint8_t* x, float* out,
+                                              int rows, int cols, int tokens) {
+#if __CUDA_ARCH__ >= 800
+    constexpr int SCALE = Levels::SCALE, SCALES = 128 / SCALE, M_TILES = TOKENS == 32 ? 2 : 4,
+                  N_TILES = TOKENS == 32 ? 2 : 4;
+    constexpr bool MINIMUMS = Levels::MINIMUMS;
+    __shared__ __align__(16) int8_t xq[TOKENS * TILE_STRIDE], wq[128 * TILE_STRIDE];
+    __shared__ float x_scales[TOKENS][4], x_sums[MINIMUMS ? TOKENS : 1][4];
+    __shared__ float w_scales[SCALES][128], w_minimums[MINIMUMS ? SCALES : 1][128];
+    const int first_row = blockIdx.x * 128, first_token = blockIdx.y * TOKENS;
+    const int count = min(TOKENS, tokens - first_token);
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
+    // The tokens and rows of this warp's outputs.
+    const int wm = TOKENS == 32 ? 0 : (warp / 4) * 64, wn = TOKENS == 32 ? warp * 16 : (warp % 4) * 32;
+    const size_t row_bytes = int8_row_bytes(cols);
+    const int decoded_row = threadIdx.x / 2, half = threadIdx.x % 2;
+    const typename Levels::Block* blocks =
+        w + static_cast<size_t>(min(first_row + decoded_row, rows - 1)) * (cols / 256);
+    float acc[M_TILES][N_TILES][4] = {};
+    for (int step = 0; step < cols / 128; ++step) {
+        for (int i = threadIdx.x; i < TOKENS * 8; i += blockDim.x) {
+            const int r = i / 8, chunk = i % 8;
+            int4 values = make_int4(0, 0, 0, 0);
+            if (r < count) {
+                const uint8_t* row = x + static_cast<size_t>(first_token + r) * row_bytes;
+                values = *reinterpret_cast<const int4*>(row + step * 128 + chunk * 16);
+            }
+            *reinterpret_cast<int4*>(xq + r * TILE_STRIDE + chunk * 16) = values;
+        }
+        for (int r = threadIdx.x; r < TOKENS; r += blockDim.x) {
+            const float* scales =
+                reinterpret_cast<const float*>(x + static_cast<size_t>(first_token + min(r, count - 1)) * row_bytes +
+                                               cols);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                x_scales[r][k] = scales[step * 4 + k];
+                if (MINIMUMS) {
+                    x_sums[r][k] = scales[cols / 32 + step * 4 + k];
+                }
+            }
+        }
+        int q[16];
+        float d[64 / SCALE], m[64 / SCALE];
+        Levels::decode(blocks, step * 128 + half * 64, q, d, m);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            *reinterpret_cast<int4*>(wq + decoded_row * TILE_STRIDE + half * 64 + 16 * i) =
+                make_int4(q[4 * i], q[4 * i + 1], q[4 * i + 2], q[4 * i + 3]);
+        }
+#pragma unroll
+        for (int i = 0; i < 64 / SCALE; ++i) {
+            w_scales[half * (64 / SCALE) + i][decoded_row] = d[i];
+            if (MINIMUMS) {
+                w_minimums[half * (64 / SCALE) + i][decoded_row] = m[i];
+            }
+        }
+        __syncthreads();
+        if (wm < count) {
+#pragma unroll 1
+            for (int h = 0; h < SCALES; ++h) {
+                uint32_t b[N_TILES][2];
+                float wd[N_TILES][2], wmin[N_TILES][2];
+#pragma unroll
+                for (int nt = 0; nt < N_TILES; ++nt) {
+                    const int n = wn + nt * 8;
+                    const int8_t* levels = wq + (n + g) * TILE_STRIDE + h * SCALE + 4 * t;
+                    b[nt][0] = *reinterpret_cast<const uint32_t*>(levels);
+                    b[nt][1] = SCALE == 32 ? *reinterpret_cast<const uint32_t*>(levels + 16) : 0;
+#pragma unroll
+                    for (int e = 0; e < 2; ++e) {
+                        wd[nt][e] = w_scales[h][n + 2 * t + e];
+                        wmin[nt][e] = MINIMUMS ? w_minimums[h][n + 2 * t + e] : 0.0f;
+                    }
+                }
+#pragma unroll
+                for (int mt = 0; mt < M_TILES; ++mt) {
+                    const int r = wm + mt * 16 + g;
+                    const int8_t* levels = xq + r * TILE_STRIDE + h * SCALE + 4 * t;
+                    uint32_t a[4];
+                    a[0] = *reinterpret_cast<const uint32_t*>(levels);
+                    a[1] = *reinterpret_cast<const uint32_t*>(levels + 8 * TILE_STRIDE);
+                    a[2] = SCALE == 32 ? *reinterpret_cast<const uint32_t*>(levels + 16) : 0;
+                    a[3] = SCALE == 32 ? *reinterpret_cast<const uint32_t*>(levels + 8 * TILE_STRIDE + 16) : 0;
+                    float xd[2], xs[2];
+#pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        xd[i] = x_scales[r + 8 * i][h * SCALE / 32];
+                        xs[i] = MINIMUMS ? x_sums[r + 8 * i][h * SCALE / 32] : 0.0f;
+                    }
+#pragma unroll
+                    for (int nt = 0; nt < N_TILES; ++nt) {
+                        int c[4];
+                        if (SCALE == 32) {
+                            mma_k32(c, a, b[nt]);
+                        } else {
+                            mma_k16(c, a, b[nt]);
+                        }
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const float product = static_cast<float>(c[i]) * xd[i / 2];
+                            acc[mt][nt][i] = fmaf(product, wd[nt][i % 2], acc[mt][nt][i]);
+                            if (MINIMUMS) {
+                                acc[mt][nt][i] = fmaf(-xs[i / 2], wmin[nt][i % 2], acc[mt][nt][i]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+#pragma unroll
+        for (int nt = 0; nt < N_TILES; ++nt) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int r = wm + mt * 16 + g + 8 * (i / 2), n = first_row + wn + nt * 8 + 2 * t + i % 2;
+                if (r < count && n < rows) {
+                    out[static_cast<size_t>(first_token + r) * rows + n] = acc[mt][nt][i];
+                }
+            }
+        }
+    }
+#endif
+}
+
+#define INT8_PRODUCTS(name, Levels)                                                                              \
+    extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
+        int8_##name(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols, int tokens) {      \
+        int8_products<Levels, 128>(w, x, out, rows, cols, tokens);                                               \
+    }                                                                                                            \
+    extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
+        int8_##name##_32(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols, int tokens) { \
+        int8_products<Levels, 32>(w, x, out, rows, cols, tokens);                                                \
+    }
+
+INT8_PRODUCTS(iq2_xxs, Iq2XxsLevels)
+INT8_PRODUCTS(iq2_xs, Iq2XsLevels)
+INT8_PRODUCTS(iq1_m, Iq1MLevels)
+INT8_PRODUCTS(q5_k, Q5KLevels)
