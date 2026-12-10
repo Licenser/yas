@@ -275,19 +275,27 @@ __device__ __forceinline__ const float* key_row(const float* ring, const float* 
 constexpr int MOST_DIMS = 512;
 constexpr int TILE = 8;
 
-// Block (token, eight heads), a warp a head: each head of the token's query in `queries` attends
-// over the `counts[token]` key rows its list in `lists` names, `stride` entries a token, each key also
-// its value, with the head's sink taking a share; the output is turned back by the token's rotation
-// and, when `round`, rounded to e4m3, into `out`. A lane holds the dims 32 apart from its own.
+// Floats a part leaves for a head: its running maximum, its total weight at that maximum, and its
+// weighted sum of `head_dim` values.
+__device__ __forceinline__ size_t part_floats(int head_dim) { return static_cast<size_t>(head_dim) + 2; }
+
+// Block (token, eight heads, part), a warp a head: each head of the token's query in `queries`
+// attends over its part of the `counts[token]` key rows its list in `lists` names, `stride` entries
+// a token and `part` rows a part, each key also its value. It leaves its running maximum, total
+// weight and weighted sum in `parts`, `most_parts` slots a token's head. A lane holds the dims 32
+// apart from its own.
 extern "C" __global__ void __launch_bounds__(256)
-    attend(float* out, const float* queries, const float* ring, const float* chunk, const float* compressed,
-           int window, int tokens, const unsigned* lists, const int* counts, int stride, const float* sinks,
-           const float* rotations, int heads, int head_dim, int rope, float scale, int round) {
+    attend_part(float* parts, const float* queries, const float* ring, const float* chunk, const float* compressed,
+                int window, int tokens, const unsigned* lists, const int* counts, int stride, int part,
+                int most_parts, int heads, int head_dim, float scale) {
     __shared__ __align__(16) float tile[TILE * MOST_DIMS];
     const int token = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int begin = blockIdx.z * part, end = min(counts[token], begin + part);
+    if (begin >= end) {
+        return;
+    }
     const int head = blockIdx.y * 8 + warp, per_lane = head_dim / 32;
     const bool active = head < heads;
-    const int count = counts[token];
     const unsigned* list = lists + static_cast<size_t>(token) * stride;
     const float* query = queries + (static_cast<size_t>(token) * heads + (active ? head : 0)) * head_dim;
     float q[MOST_DIMS / 32], acc[MOST_DIMS / 32];
@@ -296,10 +304,9 @@ extern "C" __global__ void __launch_bounds__(256)
         q[i] = i < per_lane ? query[lane + 32 * i] : 0.0f;
         acc[i] = 0.0f;
     }
-    // The sink starts the softmax: its weight is one at the running maximum.
-    float most = active ? sinks[head] : 0.0f, total = 1.0f;
-    for (int first = 0; first < count; first += TILE) {
-        const int here = min(TILE, count - first);
+    float most = -INFINITY, total = 0.0f;
+    for (int first = begin; first < end; first += TILE) {
+        const int here = min(TILE, end - first);
         __syncthreads();
         for (int i = threadIdx.x; i < here * head_dim / 4; i += blockDim.x) {
             const int k = i / (head_dim / 4), j = i % (head_dim / 4);
@@ -344,6 +351,53 @@ extern "C" __global__ void __launch_bounds__(256)
                         acc[i] += weight * tile[k * head_dim + lane + 32 * i];
                     }
                 }
+            }
+        }
+        most = top;
+    }
+    if (active) {
+        float* slot =
+            parts + ((static_cast<size_t>(token) * heads + head) * most_parts + blockIdx.z) * part_floats(head_dim);
+        if (lane == 0) {
+            slot[0] = most;
+            slot[1] = total;
+        }
+#pragma unroll
+        for (int i = 0; i < MOST_DIMS / 32; ++i) {
+            if (i < per_lane) {
+                slot[2 + lane + 32 * i] = acc[i];
+            }
+        }
+    }
+}
+
+// Block (token, eight heads), a warp a head: folds the parts `attend_part` left for each head of
+// the token, in order, into a softmax the head's sink starts; the output is turned back by the
+// token's rotation and, when `round`, rounded to e4m3, into `out`.
+extern "C" __global__ void __launch_bounds__(256)
+    attend_merge(float* out, const float* parts, const int* counts, int part, int most_parts, const float* sinks,
+                 const float* rotations, int heads, int head_dim, int rope, int round) {
+    const int token = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int head = blockIdx.y * 8 + warp, per_lane = head_dim / 32;
+    const bool active = head < heads;
+    const int used = active ? (counts[token] + part - 1) / part : 0;
+    float acc[MOST_DIMS / 32];
+#pragma unroll
+    for (int i = 0; i < MOST_DIMS / 32; ++i) {
+        acc[i] = 0.0f;
+    }
+    // The sink starts the softmax: its weight is one at the running maximum.
+    float most = active ? sinks[head] : 0.0f, total = 1.0f;
+    for (int p = 0; p < used; ++p) {
+        const float* slot =
+            parts + ((static_cast<size_t>(token) * heads + head) * most_parts + p) * part_floats(head_dim);
+        const float top = fmaxf(most, slot[0]);
+        const float keep = expf(most - top), take = expf(slot[0] - top);
+        total = total * keep + slot[1] * take;
+#pragma unroll
+        for (int i = 0; i < MOST_DIMS / 32; ++i) {
+            if (i < per_lane) {
+                acc[i] = acc[i] * keep + slot[2 + lane + 32 * i] * take;
             }
         }
         most = top;

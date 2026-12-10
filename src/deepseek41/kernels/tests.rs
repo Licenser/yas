@@ -1,4 +1,4 @@
-use super::{Columns, Heads, Kernels, KeyRows, Turn};
+use super::{Columns, Heads, Kernels, KeyRows, Split, Turn};
 use crate::deepseek41::attention::attend;
 use crate::deepseek41::fixture::assert_close;
 use crate::deepseek41::moe::activate;
@@ -148,8 +148,8 @@ impl Case {
         out
     }
 
-    /// What the GPU makes of the case.
-    fn on_gpu(&self, round: bool) -> Vec<f32> {
+    /// What the GPU makes of the case, its work split as `split` gives or as the model's is.
+    fn on_gpu(&self, round: bool, split: Option<Split>) -> Vec<f32> {
         let stride = self.lists.iter().map(Vec::len).max().unwrap();
         let mut lists = vec![0_u32; self.tokens() * stride];
         for (list, row) in self.lists.iter().zip(lists.chunks_exact_mut(stride)) {
@@ -183,17 +183,18 @@ impl Case {
             scale: 1.0 / float(self.head_dim).sqrt(),
         };
         let rotations = self.rope().table(Position(self.start), self.tokens());
-        let out = KERNELS
-            .attend(
-                &GPU.upload(&self.queries).unwrap(),
-                &keys,
-                &GPU.upload(&self.sinks).unwrap(),
-                &GPU.upload(&rotations).unwrap(),
-                heads,
-                round,
-            )
-            .unwrap();
-        GPU.download(&out).unwrap()
+        let (queries, sinks) = (
+            GPU.upload(&self.queries).unwrap(),
+            GPU.upload(&self.sinks).unwrap(),
+        );
+        let rotations = GPU.upload(&rotations).unwrap();
+        let out = match split {
+            Some(split) => {
+                KERNELS.attend_split(&queries, &keys, &sinks, &rotations, heads, round, split)
+            }
+            None => KERNELS.attend(&queries, &keys, &sinks, &rotations, heads, round),
+        };
+        GPU.download(&out.unwrap()).unwrap()
     }
 }
 
@@ -283,21 +284,27 @@ proptest! {
         prop_assert_eq!(GPU.download(&got).unwrap(), want);
     }
 
-    /// The GPU attends over each token's listed rows as the host does: within float error before
-    /// rounding, and once rounded, almost every value equal and none more than a step of e4m3 off.
+    /// The GPU attends over each token's listed rows as the host does, however its work is split
+    /// into parts of keys and launches of tokens: within float error before rounding, and once
+    /// rounded, almost every value equal and none more than a step of e4m3 off.
     #[test]
-    fn tokens_attend_as_on_the_host(case in cases()) {
-        assert_close(&case.on_gpu(false), &case.on_host(false), 1e-5, "attended");
-        let (got, want) = (case.on_gpu(true), case.on_host(true));
-        let mut equal = 0;
-        for (got, want) in got.as_chunks::<32>().0.iter().zip(want.as_chunks::<32>().0) {
-            let amax = want.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
-            for (g, w) in got.iter().zip(want) {
-                prop_assert!((g - w).abs() <= e4m3_step(*w, amax), "{g} against {w}");
-                equal += usize::from(g.to_bits() == w.to_bits());
+    fn tokens_attend_as_on_the_host(
+        case in cases(),
+        split in (1_usize..6, 1_usize..4).prop_map(|(keys, tokens)| Split { keys, tokens }),
+    ) {
+        for split in [None, Some(split)] {
+            assert_close(&case.on_gpu(false, split), &case.on_host(false), 1e-5, "attended");
+            let (got, want) = (case.on_gpu(true, split), case.on_host(true));
+            let mut equal = 0;
+            for (got, want) in got.as_chunks::<32>().0.iter().zip(want.as_chunks::<32>().0) {
+                let amax = want.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+                for (g, w) in got.iter().zip(want) {
+                    prop_assert!((g - w).abs() <= e4m3_step(*w, amax), "{g} against {w}");
+                    equal += usize::from(g.to_bits() == w.to_bits());
+                }
             }
+            prop_assert!(equal * 100 >= got.len() * 99, "{equal} of {} equal", got.len());
         }
-        prop_assert!(equal * 100 >= got.len() * 99, "{equal} of {} equal", got.len());
     }
 
     /// The ring keeps each slot's latest key: the chunk's last `window` keys land in the slots of
