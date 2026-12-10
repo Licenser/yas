@@ -83,3 +83,77 @@ extern "C" __global__ void matrix_q8_0(const BlockQ8_0* w, const float* x, float
         },
         row, x, out, rows, cols, tokens);
 }
+
+// 256 values in 8 sub-blocks of 32: scales, mins, and each value's low 4 bits and fifth bit.
+struct BlockQ5_K {
+    __half d;
+    __half dmin;
+    uint8_t scales[12];
+    uint8_t qh[32];
+    uint8_t qs[128];
+};
+static_assert(sizeof(BlockQ5_K) == 176, "a Q5_K block is 176 bytes");
+
+// The 6-bit scale and min of sub-block `j` of a K-quant super-block.
+__device__ __forceinline__ void scale_min_k4(int j, const uint8_t* q, int& scale, int& min) {
+    if (j < 4) {
+        scale = q[j] & 63;
+        min = q[j + 4] & 63;
+    } else {
+        scale = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+        min = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+    }
+}
+
+// Value `v` of a Q5_K block: sub-blocks pair up, the first taking low nibbles, the second high.
+__device__ __forceinline__ float q5_k(const BlockQ5_K& block, int v) {
+    const int pair = v / 64, high = (v / 32) % 2, l = v % 32;
+    const uint8_t low = block.qs[32 * pair + l];
+    const int fifth = (block.qh[l] >> (2 * pair + high)) & 1;
+    const int level = (high ? low >> 4 : low & 0xF) + 16 * fifth;
+    int scale, min;
+    scale_min_k4(2 * pair + high, block.scales, scale, min);
+    const float d = __half2float(block.d) * scale;
+    return d * level - __half2float(block.dmin) * min;
+}
+
+extern "C" __global__ void matrix_q5_k(const BlockQ5_K* w, const float* x, float* out, int rows,
+                                       int cols, int tokens) {
+    const int row = warp_row();
+    if (row >= rows) {
+        return;
+    }
+    const BlockQ5_K* blocks = w + static_cast<size_t>(row) * (cols / 256);
+    products([=](int col) { return q5_k(blocks[col / 256], col % 256); }, row, x, out, rows, cols,
+             tokens);
+}
+
+// 256 values in 16 sub-blocks of 16: each value's low 4 bits and high 2 bits, and scales.
+struct BlockQ6_K {
+    uint8_t ql[128];
+    uint8_t qh[64];
+    int8_t scales[16];
+    __half d;
+};
+static_assert(sizeof(BlockQ6_K) == 210, "a Q6_K block is 210 bytes");
+
+// Value `v` of a Q6_K block: each half's four quarters share bytes of low and high bits.
+__device__ __forceinline__ float q6_k(const BlockQ6_K& block, int v) {
+    const int half = v / 128, quarter = (v % 128) / 32, l = v % 32;
+    const uint8_t low = block.ql[64 * half + 32 * (quarter % 2) + l];
+    const int high = (block.qh[32 * half + l] >> (2 * quarter)) & 3;
+    const int level = ((quarter < 2 ? low & 0xF : low >> 4) | (high << 4)) - 32;
+    const int scale = block.scales[8 * half + l / 16 + 2 * quarter];
+    return __half2float(block.d) * scale * level;
+}
+
+extern "C" __global__ void matrix_q6_k(const BlockQ6_K* w, const float* x, float* out, int rows,
+                                       int cols, int tokens) {
+    const int row = warp_row();
+    if (row >= rows) {
+        return;
+    }
+    const BlockQ6_K* blocks = w + static_cast<size_t>(row) * (cols / 256);
+    products([=](int col) { return q6_k(blocks[col / 256], col % 256); }, row, x, out, rows, cols,
+             tokens);
+}

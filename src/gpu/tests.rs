@@ -28,6 +28,8 @@ fn encoded(kind: GgmlType, values: &[f32]) -> Vec<u8> {
 fn scales(kind: GgmlType) -> &'static [usize] {
     match kind {
         GgmlType::Q8_0 => &[0],
+        GgmlType::Q5_K => &[0, 2],
+        GgmlType::Q6_K => &[208],
         other => panic!("no scales known for {other:?}"),
     }
 }
@@ -65,7 +67,9 @@ fn kind() -> impl Strategy<Value = GgmlType> {
     prop_oneof![
         Just(GgmlType::F32),
         Just(GgmlType::BF16),
-        Just(GgmlType::Q8_0)
+        Just(GgmlType::Q8_0),
+        Just(GgmlType::Q5_K),
+        Just(GgmlType::Q6_K),
     ]
 }
 
