@@ -31,12 +31,13 @@ impl Sizes {
         chunk: 128 << 20,
         gap: 16 << 20,
     };
+}
 
-    /// How long each buffer a stream reads into must be.
-    #[must_use]
-    pub fn buffer(self) -> usize {
-        self.chunk + ALIGN
-    }
+/// The reads that bring pieces of the model's files in, in one pass.
+pub struct Reads<'p> {
+    pieces: &'p [Piece],
+    order: Vec<usize>,
+    chunks: Vec<Chunk>,
 }
 
 /// Bytes of one of the model's files that go to one place.
@@ -64,64 +65,90 @@ struct Chunk {
     pieces: Range<usize>,
 }
 
-/// Reads `pieces` from the files at `paths` in one pass, the read after the one `deliver` is
-/// given into the other of `buffers`; `deliver` gets each read's parts of the pieces, and keeps
-/// their bytes until it returns.
-///
-/// # Errors
-///
-/// [`ReadError::File`] when a file cannot be read, and what `deliver` fails with.
-///
-/// # Panics
-///
-/// When a buffer is shorter than [`Sizes::buffer`] or `sizes.chunk` is not whole [`ALIGN`]s.
-pub fn stream(
-    paths: &[&Path],
-    pieces: &[Piece],
-    sizes: Sizes,
-    buffers: Vec<&mut [u8]>,
-    mut deliver: impl FnMut(&[Part<'_>]) -> Result<(), ReadError>,
-) -> Result<(), ReadError> {
-    assert!(
-        sizes.chunk > 0 && sizes.chunk.is_multiple_of(ALIGN),
-        "whole aligned chunks"
-    );
-    let order = order(pieces);
-    let chunks = chunks(pieces, &order, sizes);
-    let (free, freed) = mpsc::channel::<&mut [u8]>();
-    let (full, filled) = mpsc::sync_channel(buffers.len());
-    for buffer in buffers {
-        assert!(buffer.len() >= sizes.buffer(), "a buffer holds a chunk");
-        let skip = buffer.as_ptr().align_offset(ALIGN);
-        free.send(&mut buffer[skip..skip + sizes.chunk])
-            .expect("the channel is open");
-    }
-    let chunks = &chunks;
-    thread::scope(|scope| {
-        let reader = thread::Builder::new()
-            .name("weights reader".to_owned())
-            .spawn_scoped(scope, move || read(paths, chunks, &freed, &full))
-            .expect("a thread for the reader");
-        let mut delivered = Ok(());
-        for (chunk, buffer, read) in filled {
-            let chunk = &chunks[chunk];
-            delivered = match parts(pieces, &order, chunk, &buffer[..read]) {
-                Some(parts) => deliver(&parts),
-                None => Err(ReadError::File {
-                    path: paths[chunk.file].to_owned(),
-                    source: io::ErrorKind::UnexpectedEof.into(),
-                }),
-            };
-            if delivered.is_err() {
-                break;
-            }
-            // The reader takes no more buffers once it has read the last chunk.
-            free.send(buffer).ok();
+impl<'p> Reads<'p> {
+    /// The reads of `pieces`, in `sizes`.
+    ///
+    /// # Panics
+    ///
+    /// When `sizes.chunk` is not whole [`ALIGN`]s.
+    #[must_use]
+    pub fn new(pieces: &'p [Piece], sizes: Sizes) -> Self {
+        assert!(
+            sizes.chunk > 0 && sizes.chunk.is_multiple_of(ALIGN),
+            "whole aligned chunks"
+        );
+        let order = order(pieces);
+        let chunks = chunks(pieces, &order, sizes);
+        Self {
+            pieces,
+            order,
+            chunks,
         }
-        drop(free);
-        let read = reader.join().expect("the reader returns");
-        read.and(delivered)
-    })
+    }
+
+    /// How long each buffer the reads go into must be: the longest read, and room to align it.
+    #[must_use]
+    pub fn buffer(&self) -> usize {
+        self.longest() + ALIGN
+    }
+
+    fn longest(&self) -> usize {
+        self.chunks.iter().map(|chunk| chunk.len).max().unwrap_or(0)
+    }
+
+    /// Reads the pieces from the files at `paths`, the read after the one `deliver` is given into
+    /// the other of `buffers`; `deliver` gets each read's parts of the pieces, and keeps their
+    /// bytes until it returns.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::File`] when a file cannot be read, and what `deliver` fails with.
+    ///
+    /// # Panics
+    ///
+    /// When a buffer is shorter than [`Reads::buffer`].
+    pub fn stream(
+        &self,
+        paths: &[&Path],
+        buffers: Vec<&mut [u8]>,
+        mut deliver: impl FnMut(&[Part<'_>]) -> Result<(), ReadError>,
+    ) -> Result<(), ReadError> {
+        let longest = self.longest();
+        let (free, freed) = mpsc::channel::<&mut [u8]>();
+        let (full, filled) = mpsc::sync_channel(buffers.len());
+        for buffer in buffers {
+            assert!(buffer.len() >= self.buffer(), "a buffer holds a read");
+            let skip = buffer.as_ptr().align_offset(ALIGN);
+            free.send(&mut buffer[skip..skip + longest])
+                .expect("the channel is open");
+        }
+        let chunks = &self.chunks;
+        thread::scope(|scope| {
+            let reader = thread::Builder::new()
+                .name("weights reader".to_owned())
+                .spawn_scoped(scope, move || read(paths, chunks, &freed, &full))
+                .expect("a thread for the reader");
+            let mut delivered = Ok(());
+            for (chunk, buffer, read) in filled {
+                let chunk = &chunks[chunk];
+                delivered = match parts(self.pieces, &self.order, chunk, &buffer[..read]) {
+                    Some(parts) => deliver(&parts),
+                    None => Err(ReadError::File {
+                        path: paths[chunk.file].to_owned(),
+                        source: io::ErrorKind::UnexpectedEof.into(),
+                    }),
+                };
+                if delivered.is_err() {
+                    break;
+                }
+                // The reader takes no more buffers once it has read the last chunk.
+                free.send(buffer).ok();
+            }
+            drop(free);
+            let read = reader.join().expect("the reader returns");
+            read.and(delivered)
+        })
+    }
 }
 
 /// Reads each of `chunks` into a buffer from `freed`, then hands it on through `full` with the

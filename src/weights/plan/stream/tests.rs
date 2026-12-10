@@ -1,4 +1,4 @@
-use super::{ALIGN, Chunk, Part, Piece, Sizes, chunks, order, stream};
+use super::{ALIGN, Chunk, Part, Piece, Reads, Sizes, chunks, order};
 use crate::gguf::Location;
 use crate::weights::plan::ReadError;
 use proptest::collection::vec;
@@ -120,9 +120,10 @@ proptest! {
         let paths = [path.as_path(), path.as_path(), path.as_path()];
         let mut got: Vec<Vec<u8>> = pieces.iter().map(|p| vec![0; p.len]).collect();
         let mut held = vec![0; pieces.len()];
-        let mut buffers = vec![vec![0; sizes.buffer()]; 2];
+        let reads = Reads::new(&pieces, sizes);
+        let mut buffers = vec![vec![0; reads.buffer()]; 2];
         let buffers = buffers.iter_mut().map(Vec::as_mut_slice).collect();
-        stream(&paths, &pieces, sizes, buffers, |parts: &[Part]| {
+        reads.stream(&paths, buffers, |parts: &[Part]| {
             for part in parts {
                 got[part.piece][part.at..part.at + part.bytes.len()].copy_from_slice(part.bytes);
                 held[part.piece] += part.bytes.len();
@@ -152,14 +153,16 @@ fn what_deliver_fails_with_ends_the_stream() {
         },
         len: ALIGN,
     });
-    let mut buffers = vec![vec![0; sizes.buffer()]; 2];
+    let reads = Reads::new(&pieces, sizes);
+    let mut buffers = vec![vec![0; reads.buffer()]; 2];
     let buffers = buffers.iter_mut().map(Vec::as_mut_slice).collect();
     let mut calls = 0;
-    let error = stream(&[path.as_path()], &pieces, sizes, buffers, |_| {
-        calls += 1;
-        Err(ReadError::Outside)
-    })
-    .unwrap_err();
+    let error = reads
+        .stream(&[path.as_path()], buffers, |_| {
+            calls += 1;
+            Err(ReadError::Outside)
+        })
+        .unwrap_err();
     assert!(matches!(error, ReadError::Outside), "{error}");
     assert_eq!(calls, 1);
 }
@@ -170,7 +173,6 @@ fn files_that_cannot_be_read_are_named() {
     let short = dir.path().join("short");
     std::fs::write(&short, [7; 100]).unwrap();
     let missing = dir.path().join("missing");
-    let sizes = Sizes::LOAD;
     for (path, len, kind) in [
         (&short, 200, std::io::ErrorKind::UnexpectedEof),
         (&missing, 1, std::io::ErrorKind::NotFound),
@@ -179,9 +181,13 @@ fn files_that_cannot_be_read_are_named() {
             from: Location { file: 0, at: 0 },
             len,
         };
-        let mut buffers = vec![vec![0; sizes.buffer()]; 2];
+        let pieces = [piece];
+        let reads = Reads::new(&pieces, Sizes::LOAD);
+        let mut buffers = vec![vec![0; reads.buffer()]; 2];
         let buffers = buffers.iter_mut().map(Vec::as_mut_slice).collect();
-        let error = stream(&[path.as_path()], &[piece], sizes, buffers, |_| Ok(())).unwrap_err();
+        let error = reads
+            .stream(&[path.as_path()], buffers, |_| Ok(()))
+            .unwrap_err();
         assert!(
             matches!(&error, ReadError::File { path: at, source } if at == path && source.kind() == kind),
             "{error}"
@@ -210,5 +216,30 @@ fn gaps_as_long_as_the_limit_are_read_through_and_longer_ones_are_not() {
     assert_eq!(
         reads(2 * ALIGN - 1),
         [(0, ALIGN), (3 * ALIGN as u64, ALIGN)]
+    );
+}
+
+#[test]
+fn buffers_are_as_long_as_the_longest_read_and_room_to_align_it() {
+    let piece = |at, len| Piece {
+        from: Location { file: 0, at },
+        len,
+    };
+    let small = Sizes {
+        chunk: 2 * ALIGN,
+        gap: 0,
+    };
+    assert_eq!(Reads::new(&[], Sizes::LOAD).buffer(), ALIGN);
+    assert_eq!(
+        Reads::new(&[piece(5000, 100)], Sizes::LOAD).buffer(),
+        2 * ALIGN
+    );
+    assert_eq!(
+        Reads::new(&[piece(0, 3 * ALIGN)], Sizes::LOAD).buffer(),
+        4 * ALIGN
+    );
+    assert_eq!(
+        Reads::new(&[piece(0, 7 * ALIGN)], small).buffer(),
+        3 * ALIGN
     );
 }

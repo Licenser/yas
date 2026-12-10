@@ -13,7 +13,7 @@ use memmap2::MmapMut;
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 use std::{io, mem, ptr};
-use stream::{Part, Piece, Sizes};
+use stream::{Part, Piece, Reads, Sizes};
 
 /// Bytes a worker copies into memory at a time.
 const PIECE: usize = 2 << 20;
@@ -132,9 +132,10 @@ impl<'a> Plan<'a> {
         let in_memory: Vec<Matrix<'a>> = slots.iter().filter_map(Slot::in_memory).collect();
         let mut region = Region::new(&in_memory).map_err(ReadError::Memory)?;
         let pinning = gpus.first().copied();
+        let reads = Reads::new(&pieces, sizes);
         let mut buffers = [
-            Buffer::new(pinning, sizes.buffer())?,
-            Buffer::new(pinning, sizes.buffer())?,
+            Buffer::new(pinning, reads.buffer())?,
+            Buffer::new(pinning, reads.buffer())?,
         ];
         let bytes = (buffers.iter_mut())
             .map(Buffer::bytes)
@@ -150,7 +151,7 @@ impl<'a> Plan<'a> {
             })
             .collect();
         let paths: Vec<&Path> = gguf.paths().collect();
-        stream::stream(&paths, &pieces, sizes, bytes, |parts| {
+        reads.stream(&paths, bytes, |parts| {
             deliver(parts, region.bytes_mut(), &mut targets, &gpus)
         })?;
         drop(targets);
