@@ -6,6 +6,7 @@ mod tests;
 use crate::gguf::GgmlType;
 use crate::matrix::Matrix;
 use crate::probes;
+use crate::quant::grids;
 use cudarc::driver::sys::CUevent_flags;
 use cudarc::driver::{
     CudaContext, CudaEvent, CudaFunction, CudaSlice, CudaStream, DeviceRepr, DriverError,
@@ -20,12 +21,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 const MATRIX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matrix.fatbin"));
 
 /// The kernels of `kernels/matrix.cu`, by the type of the matrices they read.
-const MATRIX_KERNELS: [(GgmlType, &CStr); 5] = [
+const MATRIX_KERNELS: [(GgmlType, &CStr); 8] = [
     (GgmlType::F32, c"matrix_f32"),
     (GgmlType::BF16, c"matrix_bf16"),
     (GgmlType::Q8_0, c"matrix_q8_0"),
     (GgmlType::Q5_K, c"matrix_q5_k"),
     (GgmlType::Q6_K, c"matrix_q6_k"),
+    (GgmlType::IQ2_XXS, c"matrix_iq2_xxs"),
+    (GgmlType::IQ2_XS, c"matrix_iq2_xs"),
+    (GgmlType::IQ1_M, c"matrix_iq1_m"),
 ];
 
 /// Rows a block of a matrix kernel computes, a warp each.
@@ -68,6 +72,17 @@ impl Gpu {
     pub fn new(ordinal: usize) -> Result<Self, GpuError> {
         let context = CudaContext::new(ordinal)?;
         let matrix = context.load_module(Ptx::from_binary(MATRIX.to_vec()))?;
+        let stream = context.new_stream()?;
+        let grids: [(&str, Vec<u8>); 4] = [
+            ("ksigns_iq2xs", grids::KSIGNS_IQ2XS.to_vec()),
+            ("iq2xxs_grid", le_bytes(&grids::IQ2XXS_GRID)),
+            ("iq2xs_grid", le_bytes(&grids::IQ2XS_GRID)),
+            ("iq1s_grid", le_bytes(&grids::IQ1S_GRID)),
+        ];
+        for (name, bytes) in grids {
+            let mut global = matrix.get_global(name, &stream)?;
+            stream.memcpy_htod(&bytes, &mut global)?;
+        }
         let load = |&(kind, name): &(GgmlType, &'static CStr)| -> Result<Kernel, GpuError> {
             let function = matrix.load_function(&name.to_string_lossy())?;
             Ok(Kernel {
@@ -78,7 +93,7 @@ impl Gpu {
         };
         Ok(Self {
             ordinal,
-            stream: context.new_stream()?,
+            stream,
             timing: Mutex::default(),
             matrix_kernels: MATRIX_KERNELS.iter().map(load).collect::<Result<_, _>>()?,
         })
@@ -199,6 +214,11 @@ impl Gpu {
         }
         Ok(())
     }
+}
+
+/// `words` as the GPU reads them: each one's bytes, least significant first.
+fn le_bytes(words: &[u64]) -> Vec<u8> {
+    words.iter().flat_map(|word| word.to_le_bytes()).collect()
 }
 
 /// Events that record the time the GPU reaches them.

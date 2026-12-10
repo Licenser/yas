@@ -1,6 +1,6 @@
 //! Lookup tables from ggml's `ggml-common.h`, under ggml's MIT licence in `third_party/ggml/LICENSE`.
 
-pub(super) static KSIGNS_IQ2XS: [u8; 128] = [
+pub(crate) static KSIGNS_IQ2XS: [u8; 128] = [
     0, 129, 130, 3, 132, 5, 6, 135, 136, 9, 10, 139, 12, 141, 142, 15, 144, 17, 18, 147, 20, 149,
     150, 23, 24, 153, 154, 27, 156, 29, 30, 159, 160, 33, 34, 163, 36, 165, 166, 39, 40, 169, 170,
     43, 172, 45, 46, 175, 48, 177, 178, 51, 180, 53, 54, 183, 184, 57, 58, 187, 60, 189, 190, 63,
@@ -10,7 +10,7 @@ pub(super) static KSIGNS_IQ2XS: [u8; 128] = [
     252, 125, 126, 255,
 ];
 
-pub(super) static IQ2XXS_GRID: [u64; 256] = [
+pub(crate) static IQ2XXS_GRID: [u64; 256] = [
     0x0808_0808_0808_0808,
     0x0808_0808_0808_082b,
     0x0808_0808_0808_1919,
@@ -269,7 +269,7 @@ pub(super) static IQ2XXS_GRID: [u64; 256] = [
     0x2b2b_2b19_0808_1908,
 ];
 
-pub(super) static IQ2XS_GRID: [u64; 512] = [
+pub(crate) static IQ2XS_GRID: [u64; 512] = [
     0x0808_0808_0808_0808,
     0x0808_0808_0808_082b,
     0x0808_0808_0808_1919,
@@ -784,7 +784,7 @@ pub(super) static IQ2XS_GRID: [u64; 512] = [
     0x2b2b_2b2b_2b2b_2b2b,
 ];
 
-pub(super) static IQ1S_GRID: [u64; 2048] = [
+pub(crate) static IQ1S_GRID: [u64; 2048] = [
     0xffff_ffff_ffff_ffff,
     0xffff_ffff_ffff_ff01,
     0xffff_ffff_ffff_0000,

@@ -255,3 +255,114 @@ extern "C" __global__ void FOUR_BLOCKS matrix_q6_k(const BlockQ6_K* w, const flo
     products<8>([=](int col, float (&run)[8]) { q6_k(blocks[col / 256], col % 256, run); }, row, x,
                 out, rows, cols, tokens);
 }
+
+// The IQ grids and sign patterns, filled from ggml's tables when the host loads the module.
+__device__ uint8_t ksigns_iq2xs[128];
+__device__ uint64_t iq2xxs_grid[256];
+__device__ uint64_t iq2xs_grid[512];
+__device__ uint64_t iq1s_grid[2048];
+
+// Eight grid magnitudes times `scale`, each negated where its bit of `signs` is set.
+__device__ __forceinline__ void signed_grid(float scale, uint64_t grid, uint8_t signs,
+                                            float (&run)[8]) {
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const float magnitude = scale * static_cast<float>((grid >> (8 * k)) & 0xFF);
+        run[k] = (signs >> k) & 1 ? -magnitude : magnitude;
+    }
+}
+
+// 256 values: a scale, then per 32 values four grid indices and a word of signs and sub-scale.
+struct BlockIQ2_XXS {
+    __half d;
+    uint16_t qs[32];
+};
+static_assert(sizeof(BlockIQ2_XXS) == 66, "an IQ2_XXS block is 66 bytes");
+
+extern "C" __global__ void FOUR_BLOCKS matrix_iq2_xxs(const BlockIQ2_XXS* w, const float* x,
+                                                      float* out, int rows, int cols,
+                                                      int tokens) {
+    const int row = warp_row();
+    if (row >= rows) {
+        return;
+    }
+    const BlockIQ2_XXS* blocks = w + static_cast<size_t>(row) * (cols / 256);
+    products<8>(
+        [=](int col, float (&run)[8]) {
+            const BlockIQ2_XXS& block = blocks[col / 256];
+            const int v = col % 256, sub = v / 32, eighth = (v % 32) / 8;
+            const uint16_t* q = block.qs + 4 * sub;
+            const uint32_t signs = q[2] | static_cast<uint32_t>(q[3]) << 16;
+            const float scale = __half2float(block.d) * (0.5f + (signs >> 28)) * 0.25f;
+            const uint8_t index = (q[eighth / 2] >> (8 * (eighth % 2))) & 0xFF;
+            signed_grid(scale, iq2xxs_grid[index], ksigns_iq2xs[(signs >> (7 * eighth)) & 127],
+                        run);
+        },
+        row, x, out, rows, cols, tokens);
+}
+
+// 256 values: a scale, per 8 a 9-bit grid index and 7 sign bits, per 32 two 4-bit sub-scales.
+struct BlockIQ2_XS {
+    __half d;
+    uint16_t qs[32];
+    uint8_t scales[8];
+};
+static_assert(sizeof(BlockIQ2_XS) == 74, "an IQ2_XS block is 74 bytes");
+
+extern "C" __global__ void FOUR_BLOCKS matrix_iq2_xs(const BlockIQ2_XS* w, const float* x,
+                                                     float* out, int rows, int cols, int tokens) {
+    const int row = warp_row();
+    if (row >= rows) {
+        return;
+    }
+    const BlockIQ2_XS* blocks = w + static_cast<size_t>(row) * (cols / 256);
+    products<8>(
+        [=](int col, float (&run)[8]) {
+            const BlockIQ2_XS& block = blocks[col / 256];
+            const int v = col % 256, sub = v / 32, eighth = (v % 32) / 8;
+            const uint8_t scales = block.scales[sub];
+            const int nibble = eighth < 2 ? scales & 0xF : scales >> 4;
+            const float scale = __half2float(block.d) * (0.5f + nibble) * 0.25f;
+            const uint16_t q = block.qs[4 * sub + eighth];
+            signed_grid(scale, iq2xs_grid[q & 511], ksigns_iq2xs[q >> 9], run);
+        },
+        row, x, out, rows, cols, tokens);
+}
+
+// 256 values: 11-bit grid indices split over qs and qh; the scales' top nibbles hold the f16 scale.
+struct BlockIQ1_M {
+    uint8_t qs[32];
+    uint8_t qh[16];
+    uint16_t scales[4];
+};
+static_assert(sizeof(BlockIQ1_M) == 56, "an IQ1_M block is 56 bytes");
+
+extern "C" __global__ void FOUR_BLOCKS matrix_iq1_m(const BlockIQ1_M* w, const float* x,
+                                                    float* out, int rows, int cols, int tokens) {
+    const int row = warp_row();
+    if (row >= rows) {
+        return;
+    }
+    const BlockIQ1_M* blocks = w + static_cast<size_t>(row) * (cols / 256);
+    products<8>(
+        [=](int col, float (&run)[8]) {
+            const BlockIQ1_M& block = blocks[col / 256];
+            const int v = col % 256, sub = v / 32, eighth = (v % 32) / 8;
+            const uint16_t* sc = block.scales;
+            const uint16_t bits = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) |
+                                  ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
+            const float d = __half2float(__ushort_as_half(bits));
+            const int s = sc[sub / 2] >> (6 * (sub % 2));
+            const float scale = d * (2 * ((s >> (3 * (eighth / 2))) & 7) + 1);
+            const uint8_t high = block.qh[2 * sub + eighth / 2];
+            const int shift = eighth % 2 ? 4 : 8;
+            const int index = block.qs[4 * sub + eighth] | ((high << shift) & 0x700);
+            const float delta = high & (eighth % 2 ? 0x80 : 0x08) ? -0.125f : 0.125f;
+            const uint64_t grid = iq1s_grid[index];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                run[k] = scale * (static_cast<int8_t>((grid >> (8 * k)) & 0xFF) + delta);
+            }
+        },
+        row, x, out, rows, cols, tokens);
+}

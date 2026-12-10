@@ -1,6 +1,6 @@
 //! Decodes ggml's quantized blocks to f32: the plain reference that fast kernels are checked against.
 
-mod grids;
+pub(crate) mod grids;
 
 use crate::gguf::GgmlType;
 use grids::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS};

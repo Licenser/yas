@@ -27,9 +27,10 @@ fn encoded(kind: GgmlType, values: &[f32]) -> Vec<u8> {
 /// Byte offsets of the f16 scales in a block of `kind`, which must stay finite.
 fn scales(kind: GgmlType) -> &'static [usize] {
     match kind {
-        GgmlType::Q8_0 => &[0],
+        GgmlType::Q8_0 | GgmlType::IQ2_XXS | GgmlType::IQ2_XS => &[0],
         GgmlType::Q5_K => &[0, 2],
         GgmlType::Q6_K => &[208],
+        GgmlType::IQ1_M => &[],
         other => panic!("no scales known for {other:?}"),
     }
 }
@@ -48,6 +49,16 @@ fn drawn(kind: GgmlType, rows: usize, cols: usize, rng: &mut StdRng) -> Vec<u8> 
         for &at in scales(kind) {
             let scale = f16::from_f32(rng.random_range(-1.0..1.0));
             block[at..at + 2].copy_from_slice(&scale.to_le_bytes());
+        }
+        if kind == GgmlType::IQ1_M {
+            // The scale's four nibbles top the block's last four 16-bit words.
+            let scale = f16::from_f32(rng.random_range(-1.0..1.0)).to_bits();
+            for i in 0..4 {
+                let at = 48 + 2 * i;
+                let word = u16::from_le_bytes([block[at], block[at + 1]]) & 0x0FFF;
+                let word = word | (scale >> (4 * i) & 0xF) << 12;
+                block[at..at + 2].copy_from_slice(&word.to_le_bytes());
+            }
         }
     }
     bytes
@@ -70,6 +81,9 @@ fn kind() -> impl Strategy<Value = GgmlType> {
         Just(GgmlType::Q8_0),
         Just(GgmlType::Q5_K),
         Just(GgmlType::Q6_K),
+        Just(GgmlType::IQ2_XXS),
+        Just(GgmlType::IQ2_XS),
+        Just(GgmlType::IQ1_M),
     ]
 }
 
@@ -115,11 +129,11 @@ proptest! {
 
 #[test]
 fn a_kind_without_a_kernel_is_refused() {
-    let bytes = vec![0; 66];
-    let matrix = Matrix::new(GgmlType::IQ2_XXS, &[256, 1], &bytes).unwrap();
+    let bytes = vec![0; 4];
+    let matrix = Matrix::new(GgmlType::F16, &[2, 1], &bytes).unwrap();
     assert!(matches!(
         GPU.matrix(&matrix),
-        Err(GpuError::Unsupported(GgmlType::IQ2_XXS))
+        Err(GpuError::Unsupported(GgmlType::F16))
     ));
 }
 
