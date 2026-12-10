@@ -205,7 +205,7 @@ impl Gpu {
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot hold or take the values.
-    pub fn upload(&self, values: &[f32]) -> Result<CudaSlice<f32>, GpuError> {
+    pub fn upload<T: DeviceRepr>(&self, values: &[T]) -> Result<CudaSlice<T>, GpuError> {
         self.copied(values)
     }
 
@@ -223,8 +223,8 @@ impl Gpu {
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the copy or any work queued before it fails.
-    pub fn download(&self, values: &CudaSlice<f32>) -> Result<Vec<f32>, GpuError> {
-        let bytes = values.len() * size_of::<f32>();
+    pub fn download<T: DeviceRepr>(&self, values: &CudaSlice<T>) -> Result<Vec<T>, GpuError> {
+        let bytes = values.len() * size_of::<T>();
         let values = self.timed(c"download", bytes, || Ok(self.stream.clone_dtoh(values)?))?;
         self.report()?;
         Ok(values)

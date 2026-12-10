@@ -92,6 +92,16 @@ proptest! {
     // Each case starts kernels on the GPU.
     #![proptest_config(ProptestConfig::with_cases(32))]
 
+    /// Values of any type a kernel reads come back from the GPU as they went up.
+    #[test]
+    fn values_come_back_as_they_went_up(
+        words in proptest::collection::vec(any::<u32>(), 0..100),
+        signed in proptest::collection::vec(any::<i32>(), 0..100),
+    ) {
+        prop_assert_eq!(GPU.download(&GPU.upload(&words).unwrap()).unwrap(), words);
+        prop_assert_eq!(GPU.download(&GPU.upload(&signed).unwrap()).unwrap(), signed);
+    }
+
     /// The GPU's products are the decoded rows' dot products, up to f32 rounding.
     #[test]
     fn products_are_the_decoded_dot_products(
