@@ -198,11 +198,16 @@ fn iq2_xs(block: &[u8; 74], out: &mut [f32; 256]) {
 /// The shift IQ1 adds to every grid level.
 const IQ1_DELTA: f32 = 0.125;
 
-/// `qs: [u8; 32], qh: [u8; 16], scales: [u16; 4]`, the f16 scale spread over the top nibbles.
-fn iq1_m(block: &[u8; 56], out: &mut [f32; 256]) {
+/// An `IQ1_M` block's four scale words, and its f16 super-block scale spread over their top nibbles.
+fn iq1_m_scales(block: &[u8; 56]) -> ([u16; 4], f32) {
     let sc = [0, 1, 2, 3].map(|i| u16_at(block, 48 + 2 * i));
     let bits = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
-    let d = f16::from_bits(bits).to_f32();
+    (sc, f16::from_bits(bits).to_f32())
+}
+
+/// `qs: [u8; 32], qh: [u8; 16], scales: [u16; 4]`, the f16 scale spread over the top nibbles.
+fn iq1_m(block: &[u8; 56], out: &mut [f32; 256]) {
+    let (sc, d) = iq1_m_scales(block);
     for (ib, values) in out.as_chunks_mut::<32>().0.iter_mut().enumerate() {
         let s = sc[ib / 2] >> (6 * (ib % 2));
         let dl = [
