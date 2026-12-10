@@ -443,11 +443,6 @@ impl<'a> Model<'a> {
                 }
                 None => None,
             };
-            if let Some(following) = self.blocks.get(i + 1)
-                && reaching(&self.config, following.layer, ahead).min(kept) >= PREFETCH_TOKENS
-            {
-                next = Some(following.moe.prefetch(gpu, &mut copies[(i + 1) % 2])?);
-            }
             if let Some(engram) = &block.engram {
                 probes::engram_start(block.layer, tokens.len());
                 if let Some(output) = last.output.take() {
@@ -468,6 +463,12 @@ impl<'a> Model<'a> {
                 &mut handoff,
                 prefetched.as_ref(),
             )?;
+            // Queued after the layer's uploads, which would otherwise wait behind the copy.
+            if let Some(following) = self.blocks.get(i + 1)
+                && reaching(&self.config, following.layer, ahead).min(kept) >= PREFETCH_TOKENS
+            {
+                next = Some(following.moe.prefetch(gpu, &mut copies[(i + 1) % 2])?);
+            }
         }
         probes::head_start();
         let Pending {
