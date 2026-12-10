@@ -6,7 +6,7 @@ mod gpu;
 #[cfg(test)]
 mod tests;
 
-pub use gpu::Vectors;
+pub use gpu::{GpuHandoff, Vectors};
 
 use crate::deepseek41::compressor::{Compressor, CompressorWeights, Pending};
 use crate::deepseek41::config::{self, AttentionSizes, Config};
@@ -161,13 +161,6 @@ impl Handoff {
             picks: vec![Vec::new(); tokens],
             candidates: vec![Vec::new(); tokens],
         }
-    }
-
-    /// Keeps the picks of its last `count` tokens alone.
-    pub fn keep_last(&mut self, count: usize) {
-        let first = self.picks.len() - count;
-        self.picks.drain(..first);
-        self.candidates.drain(..first);
     }
 }
 

@@ -77,9 +77,13 @@ impl Rope {
     /// cosine and a sine per pair, side by side.
     #[must_use]
     pub fn table(&self, start: Position, tokens: usize) -> Vec<f32> {
-        let positions = (start.0..).take(tokens).map(Position);
+        self.table_at((start.0..).take(tokens).map(Position))
+    }
+
+    /// The rotations at `positions`, laid out as [`Rope::table`] lays them out.
+    pub fn table_at(&self, positions: impl IntoIterator<Item = Position>) -> Vec<f32> {
         let pairs = |rotation: Rotation| rotation.cos.into_iter().zip(rotation.sin);
-        (positions.flat_map(|p| pairs(self.at(p))))
+        (positions.into_iter().flat_map(|p| pairs(self.at(p))))
             .flat_map(<[f32; 2]>::from)
             .collect()
     }

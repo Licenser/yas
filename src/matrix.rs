@@ -227,6 +227,13 @@ impl<'a> Matrix<'a> {
         (self.layout.decode)(&self.bytes[start..start + self.layout.row_bytes], out);
     }
 
+    /// Reads row `row`'s bytes into memory, a byte of each page it spans.
+    pub fn touch_row(&self, row: usize) {
+        let bytes = &self.bytes[row * self.layout.row_bytes..][..self.layout.row_bytes];
+        let pages = bytes.iter().step_by(4096).chain(bytes.last());
+        std::hint::black_box(pages.fold(0_u8, |sum, byte| sum ^ byte));
+    }
+
     /// Multiplies each token in `x`, `cols` values each, by the matrix into `out`, `rows` each;
     /// the rows are spread over the global thread pool. Kinds with an integer product multiply
     /// the tokens quantized to 8 bits.

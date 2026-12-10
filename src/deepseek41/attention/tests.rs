@@ -1,4 +1,4 @@
-use super::{Attention, Handoff, Memory};
+use super::{Attention, GpuHandoff, Handoff, Memory};
 use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::fixture::{Reference, assert_close, onto};
 use crate::deepseek41::kernels::Kernels;
@@ -61,6 +61,7 @@ fn run(
         let span = start * config.dim..(start + tokens) * config.dim;
         let position = Position(u32::try_from(start).unwrap());
         let mut handoff = Handoff::new(tokens);
+        let mut on_gpu_handoff = GpuHandoff::new(tokens);
         for (layer, attention) in layers.iter().enumerate() {
             let out = &mut run.outputs[layer][span.clone()];
             let x = &inputs[layer][span.clone()];
@@ -69,16 +70,17 @@ fn run(
                 Some((kernels, vectors)) => {
                     let gpu = kernels.gpu;
                     let x = gpu.upload(x).unwrap();
-                    let (memory, handoff) = (&mut memory, &mut handoff);
+                    let (memory, gpu_handoff) = (&mut memory, &mut on_gpu_handoff);
                     let got = attention.forward_on_gpu(
                         kernels,
                         &vectors[layer],
                         &x,
                         position,
                         memory,
-                        handoff,
+                        gpu_handoff,
                     );
                     out.copy_from_slice(&gpu.download(&got.unwrap()).unwrap());
+                    (handoff.picks, handoff.candidates) = on_gpu_handoff.download(gpu);
                 }
             }
             if let config::Attention::Compressed {

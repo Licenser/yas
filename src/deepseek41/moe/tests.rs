@@ -138,7 +138,7 @@ fn layers_on_the_gpu_give_the_references_outputs() {
         let input = reference.floats(&format!("moe.{i}.input"));
         let want = reference.floats(&format!("moe.{i}.output"));
         let run = |x: &[f32]| {
-            let got = moe.apply_on_gpu(&kernels, &GPU.upload(x).unwrap());
+            let got = moe.apply_on_gpu(&kernels, &GPU.upload(x).unwrap(), None);
             GPU.download(&got.unwrap()).unwrap()
         };
         assert_close(&run(&input), &want, 2e-6, &format!("layer {i}"));

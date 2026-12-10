@@ -4,13 +4,13 @@
 #[cfg(test)]
 mod tests;
 
-use crate::deepseek41::attention::{Attention, Handoff, Memory, Vectors};
+use crate::deepseek41::attention::{Attention, GpuHandoff, Handoff, Memory, Vectors};
 use crate::deepseek41::config::{self, Config};
-use crate::deepseek41::engram::{Engram, Hashes, Lookback, NgramHash};
+use crate::deepseek41::engram::{self, Engram, Hashes, Lookback, NgramHash};
 use crate::deepseek41::hyper::{HyperConnection, Mix, collapse, expand_and_collapse};
 use crate::deepseek41::kernels::{COEFFICIENTS, Kernels, PART_KEYS, PARTS_BYTES};
 use crate::deepseek41::load::{LoadError, Loader, Sublayer};
-use crate::deepseek41::moe::Moe;
+use crate::deepseek41::moe::{Moe, Prefetched};
 use crate::gguf::Gguf;
 use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::matrix::{Matrix, Resident};
@@ -75,6 +75,10 @@ struct Pending {
     output: Option<CudaSlice<f32>>,
     coefficients: CudaSlice<f32>,
 }
+
+/// Tokens of a pass from which each layer's streamed experts are copied a layer ahead, as nearly
+/// all of them run.
+const PREFETCH_TOKENS: usize = 1024;
 
 /// GPU memory the routed experts leave free on a GPU that runs only experts, for their tokens.
 const SPARE: Bytes = Bytes::gib(2);
@@ -276,16 +280,28 @@ impl<'a> Model<'a> {
             .map(|weights| plan_dense(&mut plan, gpus.first(), mapped(weights)))
             .collect::<Result<Vec<_>, _>>()?;
         let pass = pass.0 as usize;
-        // The first GPU runs the blocks, so it keeps room for a pass.
-        let spares = [pass_bytes(&config, pass)]
+        let experts: Vec<[Matrix<'a>; 3]> = (routed.iter())
+            .map(|expert| expert.each_ref().map(|weights| mapped(weights)))
+            .collect();
+        let size = |expert: &[Matrix; 3]| expert.iter().map(|m| m.bytes().len()).sum::<usize>();
+        let layers = experts.chunks(config.moe.experts.max(1));
+        let largest = layers
+            .map(|l| l.iter().map(size).sum::<usize>())
+            .max()
+            .unwrap_or(0);
+        // The first GPU runs the blocks, so it keeps room for a pass, and for two layers of
+        // streamed experts when it copies them ahead.
+        let ahead = if pass >= PREFETCH_TOKENS {
+            2 * largest
+        } else {
+            0
+        };
+        let spares = [Bytes(pass_bytes(&config, pass).0 + ahead)]
             .into_iter()
             .chain(std::iter::repeat(SPARE));
         let mut rooms = (gpus.iter().zip(spares))
             .map(|(gpu, spare)| Ok((gpu, Bytes(gpu.free()?.0.saturating_sub(spare.0)))))
             .collect::<Result<Vec<_>, GpuError>>()?;
-        let experts: Vec<[Matrix<'a>; 3]> = (routed.iter())
-            .map(|expert| expert.each_ref().map(|weights| mapped(weights)))
-            .collect();
         planned.extend(
             plan_experts(&mut plan, &experts, &mut rooms)?
                 .into_iter()
@@ -395,8 +411,9 @@ impl<'a> Model<'a> {
             output: None,
             coefficients: gpu.upload(&first)?,
         };
-        let mut handoff = Handoff::new(tokens.len());
-        for (block, [attention_norm, _]) in self.blocks.iter().zip(&on_gpu.norms) {
+        let mut handoff = GpuHandoff::new(tokens.len());
+        let mut next = None;
+        for (i, (block, [attention_norm, _])) in self.blocks.iter().zip(&on_gpu.norms).enumerate() {
             let tail = reaching(&self.config, block.layer, ahead);
             if tail == 0 {
                 return Ok(Vec::new());
@@ -406,10 +423,21 @@ impl<'a> Model<'a> {
                 streams = gpu.suffix(&streams, skip * width)?;
                 last.output = (last.output.map(|o| gpu.suffix(&o, skip * dim))).transpose()?;
                 last.coefficients = gpu.suffix(&last.coefficients, skip * COEFFICIENTS)?;
-                handoff.keep_last(tail);
+                handoff.keep_last(gpu, tail)?;
                 kept = tail;
             }
             let skipped = u32::try_from(tokens.len() - kept).expect("passes fit in u32");
+            // A large pass's streamed experts are copied a layer ahead, beside the work before them.
+            let prefetched = match next.take() {
+                Some(prefetched) => Some(prefetched),
+                None if kept >= PREFETCH_TOKENS => Some(block.moe.prefetch(gpu)?),
+                None => None,
+            };
+            if let Some(following) = self.blocks.get(i + 1)
+                && reaching(&self.config, following.layer, ahead).min(kept) >= PREFETCH_TOKENS
+            {
+                next = Some(following.moe.prefetch(gpu)?);
+            }
             if let Some(engram) = &block.engram {
                 probes::engram_start(block.layer, tokens.len());
                 if let Some(output) = last.output.take() {
@@ -428,6 +456,7 @@ impl<'a> Model<'a> {
                 Position(sequence.next.0 + skipped),
                 &mut sequence.memory,
                 &mut handoff,
+                prefetched.as_ref(),
             )?;
         }
         probes::head_start();
@@ -470,12 +499,27 @@ impl<'a> Model<'a> {
     pub fn forward(&self, tokens: &[TokenId], sequence: &mut Sequence) -> Vec<f32> {
         assert!(!tokens.is_empty(), "a chunk holds a token");
         probes::forward_start(tokens.len(), sequence.next);
-        let mut x = Vec::new();
-        let mut ahead = tokens.len();
-        for pass in tokens.chunks(self.pass.max(1)) {
-            ahead -= pass.len();
-            x = self.pass(pass, sequence, ahead);
-        }
+        let passes = |sequence: &mut Sequence| {
+            let mut x = Vec::new();
+            let mut ahead = tokens.len();
+            for pass in tokens.chunks(self.pass.max(1)) {
+                ahead -= pass.len();
+                x = self.pass(pass, sequence, ahead);
+            }
+            x
+        };
+        let engrams: Vec<&Engram> = self
+            .blocks
+            .iter()
+            .filter_map(|b| b.engram.as_ref())
+            .collect();
+        let x = match &self.ngrams {
+            Some(ngrams) if tokens.len() > 1 && !engrams.is_empty() => {
+                let hashes = ngrams.hash(tokens, &mut sequence.lookback.clone());
+                engram::reading_ahead(&engrams, &hashes, || passes(sequence))
+            }
+            _ => passes(sequence),
+        };
         let mut logits = vec![0.0; self.vocab()];
         self.head.apply(&x, &mut logits);
         probes::head_done();
@@ -537,6 +581,10 @@ impl Block<'_> {
 impl Block<'_> {
     /// [`Block::forward`] with `streams` on the GPU of `on_gpu`, after `last` is added to them.
     /// Gives the experts' output and coefficients.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the block's state and the pass's"
+    )]
     fn forward_on_gpu(
         &self,
         on_gpu: &OnGpu,
@@ -544,7 +592,8 @@ impl Block<'_> {
         last: &Pending,
         start: Position,
         memory: &mut Memory,
-        handoff: &mut Handoff,
+        handoff: &mut GpuHandoff,
+        prefetched: Option<&Prefetched>,
     ) -> Result<Pending, GpuError> {
         let (kernels, eps) = (&on_gpu.kernels, on_gpu.eps);
         let [attention_norm, moe_norm] = &on_gpu.norms[self.layer];
@@ -571,7 +620,7 @@ impl Block<'_> {
             eps,
         )?;
         let moe_mixes = self.moe_hyper.mix_on_gpu(kernels, streams, &inverse_rms)?;
-        let output = self.moe.apply_on_gpu(kernels, &x)?;
+        let output = self.moe.apply_on_gpu(kernels, &x, prefetched)?;
         probes::moe_done(self.layer);
         Ok(Pending {
             output: Some(output),

@@ -567,3 +567,308 @@ extern "C" __global__ void add(float* to, const float* from, size_t n) {
         to[i] = __fadd_rn(to[i], from[i]);
     }
 }
+
+constexpr float FP4_MAX = 6.0f;
+
+// The e2m1 value nearest `x`, ties to even, for magnitudes up to 6.
+__device__ __forceinline__ float e2m1(float x) {
+    const float magnitude = fabsf(x);
+    const float step = magnitude < 2.0f ? 0.5f : (magnitude < 4.0f ? 1.0f : 2.0f);
+    return copysignf(rintf(magnitude / step) * step, x);
+}
+
+// The largest `value` over each 16 lanes of the warp, in each of them.
+__device__ __forceinline__ float half_warp_max(float value) {
+    for (int offset = 8; offset > 0; offset /= 2) {
+        value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, offset));
+    }
+    return value;
+}
+
+// Rounds each block of 32 floats of `x`, `n` in all, to e2m1 by a power of two, as `rounding::fp4` does;
+// with `fine`, each block of 16 by an e4m3 scale, as `rounding::fp4_fine` does. A thread a float.
+extern "C" __global__ void fp4_rows(float* x, size_t n, int fine) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const bool inside = i < n;
+    const float value = inside ? x[i] : 0.0f;
+    float scale;
+    if (fine) {
+        scale = e4m3(fmaxf(half_warp_max(fabsf(value)), FP4_MAX / 512.0f) / FP4_MAX);
+    } else {
+        scale = pow2_ceil(fmaxf(warp_max(fabsf(value)), FP4_MAX * 1.17549435e-38f) * (1.0f / FP4_MAX));
+    }
+    if (inside) {
+        x[i] = e2m1(fminf(fmaxf(value / scale, -FP4_MAX), FP4_MAX)) * scale;
+    }
+}
+
+// Pools each group of `ratio` rows of `keys`, `width` floats a row, into a row of `out`, value by value:
+// weighed by a softmax of the group's `scores` for that value, as the host pools. A thread a value.
+extern "C" __global__ void pool_groups(const float* keys, const float* scores, float* out, int width, int groups,
+                                       int ratio) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= static_cast<size_t>(groups) * width) {
+        return;
+    }
+    const size_t at = i / width * ratio * width + i % width;
+    float most = -INFINITY;
+    for (int s = 0; s < ratio; ++s) {
+        most = fmaxf(most, scores[at + static_cast<size_t>(s) * width]);
+    }
+    float total = 0.0f;
+    for (int s = 0; s < ratio; ++s) {
+        total += expf(scores[at + static_cast<size_t>(s) * width] - most);
+    }
+    float pooled = 0.0f;
+    for (int s = 0; s < ratio; ++s) {
+        const size_t slot = at + static_cast<size_t>(s) * width;
+        pooled += keys[slot] * (expf(scores[slot] - most) / total);
+    }
+    out[i] = pooled;
+}
+
+// How many index keys a query at `position` sees: those of the groups done by its own token.
+__device__ __forceinline__ int seen(int position, int ratio, int key_count) {
+    return min((position + 1) / ratio, key_count);
+}
+
+// The score of each of `tokens` queries, the first at `start`, against each index key it sees: over its
+// `heads` heads, the head's product with the key, below zero taken as zero, times the head's weight times
+// `scale`. Block (64 keys, 64 tokens), a thread 4 tokens by 4 keys; heads are whole blocks of 32 values.
+extern "C" __global__ void __launch_bounds__(256)
+    index_scores(float* scores, int stride, const float* queries, const float* weights, const float* keys,
+                 int key_count, int tokens, int heads, int head_dim, float scale, int start, int ratio) {
+    constexpr int SIDE = 64, DEPTH = 32;
+    __shared__ float query_tile[SIDE][DEPTH + 1], key_tile[SIDE][DEPTH + 1];
+    const int first_token = blockIdx.y * SIDE, first_key = blockIdx.x * SIDE;
+    const int last_token = min(tokens, first_token + SIDE) - 1;
+    if (first_key >= seen(start + last_token, ratio, key_count)) {
+        return;
+    }
+    const int across = threadIdx.x % 16, down = threadIdx.x / 16;
+    float sums[4][4] = {};
+    for (int head = 0; head < heads; ++head) {
+        float products[4][4] = {};
+        for (int depth = 0; depth < head_dim; depth += DEPTH) {
+            for (int i = threadIdx.x; i < SIDE * DEPTH; i += blockDim.x) {
+                const int row = i / DEPTH, column = i % DEPTH;
+                const int token = first_token + row, key = first_key + row;
+                query_tile[row][column] =
+                    token < tokens ? queries[(static_cast<size_t>(token) * heads + head) * head_dim + depth + column]
+                                   : 0.0f;
+                key_tile[row][column] =
+                    key < key_count ? keys[static_cast<size_t>(key) * head_dim + depth + column] : 0.0f;
+            }
+            __syncthreads();
+#pragma unroll 8
+            for (int column = 0; column < DEPTH; ++column) {
+                float a[4], b[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    a[i] = query_tile[down + 16 * i][column];
+                    b[i] = key_tile[across + 16 * i][column];
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        products[i][j] = fmaf(a[i], b[j], products[i][j]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int token = first_token + down + 16 * i;
+            const float weight = token < tokens ? weights[static_cast<size_t>(token) * heads + head] * scale : 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                sums[i][j] += fmaxf(products[i][j], 0.0f) * weight;
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int token = first_token + down + 16 * i;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int key = first_key + across + 16 * j;
+            if (token < tokens && key < key_count) {
+                scores[static_cast<size_t>(token) * stride + key] = sums[i][j];
+            }
+        }
+    }
+}
+
+// A float as an unsigned integer in the same order.
+__device__ __forceinline__ unsigned ordered(float value) {
+    const unsigned bits = __float_as_uint(value);
+    return (bits & 0x80000000u) != 0 ? ~bits : bits | 0x80000000u;
+}
+
+// The places `place(i)` of the `k` highest of `values[place(i)]`, i below `n`, in order of i, into `out`, the
+// first equals of the k-th highest before later ones; a block of 256 threads finds the k-th in four passes of
+// 8 bits.
+template <typename Place>
+__device__ void highest(const float* values, int n, Place place, unsigned* out, int k) {
+    __shared__ int count[256], equal[256];
+    const int thread = threadIdx.x;
+    if (n <= k) {
+        for (int i = thread; i < n; i += blockDim.x) {
+            out[i] = place(i);
+        }
+        return;
+    }
+    if (k == 0) {
+        return;
+    }
+    unsigned kth = 0;
+    int need = k;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        count[thread] = 0;
+        __syncthreads();
+        for (int i = thread; i < n; i += blockDim.x) {
+            const unsigned u = ordered(values[place(i)]);
+            if (shift == 24 || u >> (shift + 8) == kth) {
+                atomicAdd(&count[u >> shift & 255u], 1);
+            }
+        }
+        __syncthreads();
+        int bucket = 255;
+        while (bucket > 0 && count[bucket] < need) {
+            need -= count[bucket--];
+        }
+        kth = kth << 8 | static_cast<unsigned>(bucket);
+        __syncthreads();
+    }
+    const int per = (n + 255) / 256, from = min(n, thread * per), to = min(n, from + per);
+    int above = 0, equals = 0;
+    for (int i = from; i < to; ++i) {
+        const unsigned u = ordered(values[place(i)]);
+        above += u > kth;
+        equals += u == kth;
+    }
+    count[thread] = above;
+    equal[thread] = equals;
+    __syncthreads();
+    int at = 0, equals_before = 0;
+    for (int other = 0; other < thread; ++other) {
+        at += count[other];
+        equals_before += equal[other];
+    }
+    at += min(equals_before, need);
+    for (int i = from; i < to; ++i) {
+        const unsigned u = ordered(values[place(i)]);
+        if (u > kth || (u == kth && equals_before++ < need)) {
+            out[at++] = place(i);
+        }
+    }
+}
+
+struct Plain {
+    __device__ unsigned operator()(int i) const { return static_cast<unsigned>(i); }
+};
+
+// The rows of a token's candidate blocks, in order: row i is in its (i / block)-th block.
+struct InBlocks {
+    const unsigned* blocks;
+    int block;
+    __device__ unsigned operator()(int i) const { return blocks[i / block] * block + i % block; }
+};
+
+// Block t, 256 threads: the `k` keys with the highest scores of those token t sees, the first token at
+// `start`, in key order, into its `k` slots of `picks`, and how many into `counts`.
+extern "C" __global__ void __launch_bounds__(256)
+    index_pick(const float* scores, int stride, unsigned* picks, int* counts, int k, int key_count, int start,
+               int ratio) {
+    const int token = blockIdx.x, n = seen(start + token, ratio, key_count);
+    highest(scores + static_cast<size_t>(token) * stride, n, Plain{}, picks + static_cast<size_t>(token) * k, k);
+    if (threadIdx.x == 0) {
+        counts[token] = min(n, k);
+    }
+}
+
+// As `index_pick`, among the rows of the token's `candidate_counts[t]` blocks of `block` rows in its `keep`
+// slots of `candidates` alone.
+extern "C" __global__ void __launch_bounds__(256)
+    candidate_pick(const float* scores, int stride, const unsigned* candidates, const int* candidate_counts, int keep,
+                   int block, unsigned* picks, int* counts, int k, int key_count, int start, int ratio) {
+    const int token = blockIdx.x, visible = seen(start + token, ratio, key_count);
+    const unsigned* blocks = candidates + static_cast<size_t>(token) * keep;
+    const int held = candidate_counts[token];
+    const int n = held == 0 ? 0 : (held - 1) * block + min(block, visible - static_cast<int>(blocks[held - 1]) * block);
+    highest(scores + static_cast<size_t>(token) * stride, n, InBlocks{blocks, block},
+            picks + static_cast<size_t>(token) * k, k);
+    if (threadIdx.x == 0) {
+        counts[token] = min(n, k);
+    }
+}
+
+// The highest score of each block of `block` keys a token sees, into its row of `best`. A thread a block.
+extern "C" __global__ void block_best(const float* scores, int stride, float* best, int best_stride, int block,
+                                      int tokens, int key_count, int start, int ratio) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= static_cast<size_t>(tokens) * best_stride) {
+        return;
+    }
+    const int token = static_cast<int>(i / best_stride), at = static_cast<int>(i % best_stride);
+    const int visible = seen(start + token, ratio, key_count);
+    const int from = at * block, to = min(visible, from + block);
+    if (from >= visible) {
+        return;
+    }
+    float most = -INFINITY;
+    for (int key = from; key < to; ++key) {
+        most = fmaxf(most, scores[static_cast<size_t>(token) * stride + key]);
+    }
+    best[i] = most;
+}
+
+// Block t, 256 threads: the blocks a later indexer may pick from for token t, in order, into its `keep` slots
+// of `candidates`, and how many into `counts`: every block the token sees when they are at most `keep`, else
+// the newest and the `keep - 1` others with the highest best scores.
+extern "C" __global__ void __launch_bounds__(256)
+    candidate_blocks(const float* best, int best_stride, unsigned* candidates, int* counts, int keep, int block,
+                     int key_count, int start, int ratio) {
+    const int token = blockIdx.x, blocks = (seen(start + token, ratio, key_count) + block - 1) / block;
+    unsigned* out = candidates + static_cast<size_t>(token) * keep;
+    if (blocks <= keep) {
+        for (int i = threadIdx.x; i < blocks; i += blockDim.x) {
+            out[i] = static_cast<unsigned>(i);
+        }
+    } else {
+        highest(best + static_cast<size_t>(token) * best_stride, blocks - 1, Plain{}, out, keep - 1);
+        if (threadIdx.x == 0) {
+            out[keep - 1] = static_cast<unsigned>(blocks - 1);
+        }
+    }
+    if (threadIdx.x == 0) {
+        counts[token] = min(blocks, keep);
+    }
+}
+
+// Each of `tokens` tokens' key rows as `attend_part` numbers them, the first token at `start`: its window's
+// oldest first, from the ring's `window` slots or the chunk's keys, then the compressed rows of its picks,
+// `k` slots a token; `stride` entries a token, and how many it reads. A thread an entry.
+extern "C" __global__ void key_lists(unsigned* lists, int* counts, const unsigned* picks, const int* pick_counts, int k,
+                                     int tokens, int stride, int start, int window) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= static_cast<size_t>(tokens) * stride) {
+        return;
+    }
+    const int token = static_cast<int>(i / stride), entry = static_cast<int>(i % stride);
+    const int position = start + token, first = max(position + 1 - window, 0), in_window = position - first + 1;
+    const int picked = pick_counts == nullptr ? 0 : pick_counts[token];
+    if (entry == 0) {
+        counts[token] = in_window + picked;
+    }
+    unsigned row = 0;
+    if (entry < in_window) {
+        const int p = first + entry;
+        row = static_cast<unsigned>(p >= start ? window + p - start : p % window);
+    } else if (entry < in_window + picked) {
+        row = static_cast<unsigned>(window + tokens) + picks[static_cast<size_t>(token) * k + entry - in_window];
+    }
+    lists[i] = row;
+}

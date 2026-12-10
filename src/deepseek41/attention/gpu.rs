@@ -1,11 +1,13 @@
-//! Attention for a chunk's tokens on a GPU: the matrices, the rope, the rounding and the attending
-//! there; the compressor and the indexer still on the host.
+//! Attention for a chunk's tokens on a GPU: the matrices, the rope, the rounding, the compressor,
+//! the indexer and the attending there.
 
 #[cfg(test)]
 mod tests;
 
-use super::{Attention, CompressedKeys, Handoff, Memory, Window};
+use super::{Attention, Memory, Window};
+use crate::deepseek41::compressor::GpuPending;
 use crate::deepseek41::config::AttentionSizes;
+use crate::deepseek41::indexer::GpuLists;
 use crate::deepseek41::kernels::{Columns, Heads, Kernels, KeyRows, Turn};
 use crate::gpu::{Gpu, GpuError};
 use crate::tokens::Position;
@@ -19,12 +21,23 @@ pub struct Vectors {
     sinks: CudaSlice<f32>,
 }
 
-/// The keys a sequence keeps on a GPU: each layer's ring of its window's keys, and the compressed
-/// rows of each layer that compresses, as the host's memory holds them.
+/// The keys a sequence keeps on a GPU: each layer's ring of its window's keys, and what each layer
+/// that compresses has written.
 #[derive(Clone, Debug)]
 pub(super) struct GpuKeys {
     rings: Vec<CudaSlice<f32>>,
-    compressed: Vec<Option<Rows>>,
+    compressed: Vec<Option<Compressed>>,
+}
+
+/// What a compressing layer has written for a sequence on a GPU, a row per group, and the group it
+/// is filling.
+#[derive(Clone, Debug)]
+struct Compressed {
+    /// What attention reads.
+    keys: Rows,
+    /// What indexers read.
+    index_keys: Rows,
+    pending: GpuPending,
 }
 
 /// Rows on a GPU that a sequence adds to, with room for more.
@@ -36,83 +49,84 @@ struct Rows {
 }
 
 impl Rows {
-    /// Makes the rows on `gpu` those of `keys`, of which they hold the start.
-    fn mirror(&mut self, gpu: &Gpu, keys: &[f32]) -> Result<(), GpuError> {
-        if keys.len() > self.rows.len() {
-            let mut grown = gpu.zeros((2 * self.rows.len()).max(keys.len()))?;
-            gpu.upload_at(keys, &mut grown, 0)?;
+    fn new(gpu: &Gpu) -> Result<Self, GpuError> {
+        Ok(Self {
+            rows: gpu.zeros(1)?,
+            len: 0,
+        })
+    }
+
+    /// Adds `new` after the rows, growing them on `gpu` when they are full.
+    fn append(&mut self, gpu: &Gpu, new: &CudaSlice<f32>) -> Result<(), GpuError> {
+        let len = self.len + new.len();
+        if len > self.rows.len() {
+            let mut grown = gpu.zeros((2 * self.rows.len()).max(len))?;
+            gpu.copy_into(
+                &self.rows.slice(..self.len),
+                &mut grown.slice_mut(..self.len),
+            )?;
             self.rows = grown;
-        } else {
-            gpu.upload_at(&keys[self.len..], &mut self.rows, self.len)?;
         }
-        self.len = keys.len();
+        gpu.copy_into(&new.slice(..), &mut self.rows.slice_mut(self.len..len))?;
+        self.len = len;
         Ok(())
     }
 }
 
 impl GpuKeys {
-    /// The keys of `windows` and `compressed` on `gpu`.
-    fn new(
-        gpu: &Gpu,
-        windows: &[Window],
-        compressed: &[Option<CompressedKeys>],
-    ) -> Result<Self, GpuError> {
+    /// The keys of `windows` on `gpu`, and room for each layer's compressed rows.
+    fn new(gpu: &Gpu, windows: &[Window]) -> Result<Self, GpuError> {
         let rings = windows.iter().map(|w| gpu.upload(&w.keys));
-        let compressed = compressed.iter().map(|cache| {
-            cache
-                .as_ref()
-                .map(|cache| {
-                    let mut rows = Rows {
-                        rows: gpu.zeros(cache.keys.len().max(1))?,
-                        len: 0,
-                    };
-                    rows.mirror(gpu, &cache.keys)?;
-                    Ok::<_, GpuError>(rows)
-                })
-                .transpose()
-        });
         Ok(Self {
             rings: rings.collect::<Result<_, _>>()?,
-            compressed: compressed.collect::<Result<_, _>>()?,
+            compressed: vec![None; windows.len()],
         })
     }
 }
 
-/// Each token's key rows, as [`Kernels::attend`] numbers them across the ring's `window` slots,
-/// the chunk's `tokens` keys and the compressed rows: its window's oldest first, then its picks.
-/// Gives the lists, `stride` entries a token, how many of each it reads, and the stride.
-fn key_lists(
-    start: Position,
+/// What a pass's tokens hand on a GPU from a layer to the layers after it.
+#[derive(Debug)]
+pub struct GpuHandoff {
     tokens: usize,
-    window: usize,
-    picks: Option<&[Vec<usize>]>,
-) -> (Vec<u32>, Vec<i32>, usize) {
-    let longest = picks.map_or(0, |p| p.iter().map(Vec::len).max().unwrap_or(0));
-    let stride = window + longest;
-    let start = start.0 as usize;
-    let number = |row: usize| u32::try_from(row).expect("rows fit in u32");
-    let mut lists = vec![0; tokens * stride];
-    let mut counts = Vec::with_capacity(tokens);
-    for (t, list) in lists.chunks_exact_mut(stride).enumerate() {
-        let position = start + t;
-        let first = (position + 1).saturating_sub(window);
-        let in_window = (first..=position).map(|p| {
-            number(if p >= start {
-                window + p - start
-            } else {
-                p % window
-            })
-        });
-        let picked = picks.iter().flat_map(|p| &p[t]);
-        let rows = in_window.chain(picked.map(|g| number(window + tokens + g)));
-        let mut count = 0;
-        for (entry, row) in list.iter_mut().zip(rows) {
-            *entry = row;
-            count += 1;
+    /// Each token's compressed positions, as the last indexer picked them.
+    picks: Option<GpuLists>,
+    /// Each token's candidate blocks, as the candidate source kept them.
+    candidates: Option<GpuLists>,
+}
+
+impl GpuHandoff {
+    /// An empty handoff for a pass of `tokens`.
+    #[must_use]
+    pub fn new(tokens: usize) -> Self {
+        Self {
+            tokens,
+            picks: None,
+            candidates: None,
         }
-        counts.push(count);
     }
-    (lists, counts, stride)
+
+    /// Keeps what its last `count` tokens hold alone.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or copy them.
+    pub fn keep_last(&mut self, gpu: &Gpu, count: usize) -> Result<(), GpuError> {
+        for lists in self.picks.iter_mut().chain(&mut self.candidates) {
+            lists.keep_last(gpu, count)?;
+        }
+        self.tokens = count;
+        Ok(())
+    }
+
+    /// Each token's picks and candidate blocks, on the host.
+    #[cfg(test)]
+    pub(crate) fn download(&self, gpu: &Gpu) -> (Vec<Vec<usize>>, Vec<Vec<usize>>) {
+        let lists = |l: &Option<GpuLists>| {
+            l.as_ref()
+                .map_or_else(Vec::new, |l| l.download(gpu).unwrap())
+        };
+        (lists(&self.picks), lists(&self.candidates))
+    }
 }
 
 impl Attention<'_> {
@@ -147,7 +161,7 @@ impl Attention<'_> {
         x: &CudaSlice<f32>,
         start: Position,
         memory: &mut Memory,
-        handoff: &mut Handoff,
+        handoff: &mut GpuHandoff,
     ) -> Result<CudaSlice<f32>, GpuError> {
         let gpu = kernels.gpu;
         let AttentionSizes {
@@ -160,7 +174,7 @@ impl Attention<'_> {
         let dim = self.weights.q_a.cols();
         let tokens = x.len() / dim;
         assert_eq!(x.len(), tokens * dim, "whole tokens");
-        assert_eq!(handoff.picks.len(), tokens, "a handoff per token");
+        assert_eq!(handoff.tokens, tokens, "a handoff per token");
         let rotations = gpu.upload(&self.rope.table(start, tokens))?;
 
         let mut low_rank = self.weights.q_a.apply_on_gpu(gpu, x)?;
@@ -172,33 +186,59 @@ impl Attention<'_> {
         kernels.rope_rows(&mut keys, &rotations, head_dim, rope_dim, Turn::Forward)?;
         kernels.fp8_rows(&mut keys)?;
 
-        let reaching = self.reach.as_ref();
-        if let Some(reach) = reaching.filter(|r| r.compressor.is_some() || r.indexer.is_some()) {
-            let low_rank = match reach.indexer {
-                Some(_) => gpu.download(&low_rank)?,
-                None => Vec::new(),
-            };
-            self.reach_back(&gpu.download(x)?, &low_rank, start, memory, handoff);
-        }
         if memory.gpu.is_none() {
-            memory.gpu = Some(GpuKeys::new(gpu, &memory.windows, &memory.compressed)?);
+            memory.gpu = Some(GpuKeys::new(gpu, &memory.windows)?);
         }
         let on_gpu = memory.gpu.as_mut().expect("keys on the GPU");
-        if let Some(cache) = &memory.compressed[self.layer] {
-            let rows = on_gpu.compressed[self.layer].as_mut();
-            rows.expect("the GPU mirrors the host's caches")
-                .mirror(gpu, &cache.keys)?;
+        let reaching = self.reach.as_ref();
+        if let Some(reach) = reaching {
+            if let Some(compressor) = &reach.compressor {
+                if on_gpu.compressed[self.layer].is_none() {
+                    on_gpu.compressed[self.layer] = Some(Compressed {
+                        keys: Rows::new(gpu)?,
+                        index_keys: Rows::new(gpu)?,
+                        pending: compressor.pending_on(gpu)?,
+                    });
+                }
+                let cache = on_gpu.compressed[self.layer].as_mut().expect("made above");
+                if let Some(groups) =
+                    compressor.compress_on_gpu(kernels, x, start, &mut cache.pending)?
+                {
+                    cache.keys.append(gpu, &groups.keys)?;
+                    let indexer = reach.indexer.as_ref().expect("layers that compress index");
+                    let index_keys = indexer.keys_on_gpu(kernels, &groups.latents, groups.first)?;
+                    cache.index_keys.append(gpu, &index_keys)?;
+                }
+            }
+            if let Some(indexer) = &reach.indexer {
+                let source = on_gpu.compressed[reach.source].as_ref();
+                let source = source.expect("the source compresses first");
+                let count = source.keys.len / head_dim;
+                let (picks, kept) = indexer.pick_on_gpu(
+                    kernels,
+                    &low_rank,
+                    x,
+                    &rotations,
+                    &source.index_keys.rows,
+                    count,
+                    start,
+                    handoff.candidates.as_ref(),
+                )?;
+                handoff.picks = Some(picks);
+                if kept.is_some() {
+                    handoff.candidates = kept;
+                }
+            }
         }
 
-        let picks = reaching.map(|_| handoff.picks.as_slice());
-        let (lists, counts, stride) = key_lists(start, tokens, window, picks);
-        let (lists, counts) = (gpu.upload(&lists)?, gpu.upload(&counts)?);
+        let picked = reaching.and(handoff.picks.as_ref()).map(GpuLists::picked);
+        let (lists, counts, stride) = kernels.key_lists(picked, start, tokens, window)?;
         let compressed = reaching.and_then(|r| on_gpu.compressed[r.source].as_ref());
         let rows = KeyRows {
             ring: &on_gpu.rings[self.layer],
             window,
             chunk: &keys,
-            compressed: compressed.map(|rows| &rows.rows),
+            compressed: compressed.map(|c| &c.keys.rows),
             lists: &lists,
             counts: &counts,
             stride,

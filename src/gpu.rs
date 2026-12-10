@@ -9,8 +9,9 @@ use crate::probes;
 use crate::quant::grids;
 use cudarc::driver::sys::{self, CUdevice_attribute, CUevent_flags};
 use cudarc::driver::{
-    CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, DeviceRepr,
-    DriverError, LaunchArgs, LaunchConfig, PinnedHostSlice, PushKernelArg, result,
+    CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, CudaView, CudaViewMut,
+    DeviceRepr, DriverError, LaunchArgs, LaunchConfig, PinnedHostSlice, PushKernelArg,
+    ValidAsZeroBits, result,
 };
 use cudarc::nvrtc::Ptx;
 use rayon::prelude::*;
@@ -226,6 +227,20 @@ impl Gpu {
     /// [`GpuError::Driver`] when CUDA cannot open the GPU or load the kernels onto it.
     pub fn new(ordinal: usize) -> Result<Self, GpuError> {
         let context = CudaContext::new(ordinal)?;
+        let mut pool = std::ptr::null_mut();
+        // SAFETY: the driver writes the device's pool to `pool`.
+        unsafe { sys::cuDeviceGetDefaultMemPool(&raw mut pool, context.cu_device()) }.result()?;
+        let mut keep = u64::MAX;
+        // The pool keeps freed memory for later buffers instead of handing it back at each wait.
+        // SAFETY: the threshold is a 64-bit value.
+        unsafe {
+            sys::cuMemPoolSetAttribute(
+                pool,
+                sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD,
+                (&raw mut keep).cast(),
+            )
+        }
+        .result()?;
         let matrix = context.load_module(Ptx::from_binary(MATRIX.to_vec()))?;
         let stream = context.new_stream()?;
         let copies = context.new_stream()?;
@@ -495,6 +510,31 @@ impl Gpu {
     /// [`GpuError::Driver`] when the GPU cannot hold them.
     pub fn zeros(&self, len: usize) -> Result<CudaSlice<f32>, GpuError> {
         Ok(self.stream.alloc_zeros(len)?)
+    }
+
+    /// `len` zeroed values in GPU memory.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold them.
+    pub fn zeroed<T: DeviceRepr + ValidAsZeroBits>(
+        &self,
+        len: usize,
+    ) -> Result<CudaSlice<T>, GpuError> {
+        Ok(self.stream.alloc_zeros(len)?)
+    }
+
+    /// Copies `from` to the start of `to`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot copy them.
+    pub fn copy_into<T>(
+        &self,
+        from: &CudaView<T>,
+        to: &mut CudaViewMut<T>,
+    ) -> Result<(), GpuError> {
+        Ok(self.stream.memcpy_dtod(from, to)?)
     }
 
     /// The values of `values` from `from` on, in a buffer of their own.

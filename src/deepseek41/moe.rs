@@ -262,7 +262,6 @@ impl<'a> Expert<'a> {
         ])
     }
 
-    /// Whether its three matrices are on `gpu`.
     /// Its matrices, when all three are on `gpu`.
     fn matrices_on(&self, gpu: &Gpu) -> Option<[&GpuMatrix; 3]> {
         fn on<'w>(weights: &'w Weights, gpu: &Gpu) -> Option<&'w GpuMatrix> {
@@ -278,6 +277,7 @@ impl<'a> Expert<'a> {
         ])
     }
 
+    /// Whether its three matrices are on `gpu`.
     fn is_on(&self, gpu: &Gpu) -> bool {
         [&self.gate, &self.up, &self.down]
             .iter()
@@ -302,7 +302,33 @@ pub(crate) fn activate(gate: &mut [f32], up: &[f32], weights: &[f32], limit: f32
     }
 }
 
+/// Tokens below which an expert in memory runs on the host beside the GPU's work instead of
+/// being copied to the GPU.
+const HOST_TOKENS: usize = 4;
+
+/// Copies on a GPU of the experts of a layer that stream there, queued ahead of the layer, by id.
+#[derive(Debug)]
+pub struct Prefetched<'g> {
+    experts: Vec<Option<Expert<'g>>>,
+}
+
 impl<'a> Moe<'a> {
+    /// Copies of the layer's experts that stream to `gpu`, queued on its copies.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or queue them.
+    pub fn prefetch<'g>(&self, gpu: &'g Gpu) -> Result<Prefetched<'g>, GpuError> {
+        let copy = |expert: &Expert| {
+            // SAFETY: the experts' memory is the model's, which outlives the copies.
+            (!expert.is_on(gpu) && expert.streams_to(gpu))
+                .then(|| unsafe { expert.copied(gpu) })
+                .transpose()
+        };
+        let experts = self.experts.iter().map(copy).collect::<Result<_, _>>()?;
+        Ok(Prefetched { experts })
+    }
+
     /// # Panics
     ///
     /// When there is not an expert per router score, or the experts differ in model width.
@@ -380,8 +406,11 @@ impl<'a> Moe<'a> {
         &self,
         kernels: &Kernels,
         x: &CudaSlice<f32>,
+        prefetched: Option<&Prefetched>,
     ) -> Result<CudaSlice<f32>, GpuError> {
         let gpu = kernels.gpu;
+        let copy = |id: ExpertId| prefetched.and_then(|p| p.experts[id.0].as_ref());
+        let on = |id: ExpertId| copy(id).unwrap_or(&self.experts[id.0]);
         let dim = self.router.project.cols();
         let tokens = x.len() / dim;
         assert_eq!(x.len(), tokens * dim, "whole tokens");
@@ -391,8 +420,8 @@ impl<'a> Moe<'a> {
         let streams = |expert: &Expert| tokens > 1 && expert.streams_to(gpu);
         let (here, elsewhere): (Vec<&[Pick]>, Vec<&[Pick]>) =
             picks.chunk_by(|a, b| a.0 == b.0).partition(|group| {
-                let expert = &self.experts[group[0].0.0];
-                expert.is_on(gpu) || streams(expert)
+                let expert = on(group[0].0);
+                expert.is_on(gpu) || (streams(expert) && group.len() >= HOST_TOKENS)
             });
         // The host reads its experts' rows before the GPU's experts hold the stream.
         let on_host = if elsewhere.is_empty() {
@@ -404,7 +433,7 @@ impl<'a> Moe<'a> {
         let token = |(_, token, _): &Pick| u32::try_from(*token).expect("tokens fit in u32");
         // A chunk's experts on the GPU run together, a launch for each step and type of matrix.
         let grouped = |group: &&[Pick]| {
-            let matrices = self.experts[group[0].0.0].matrices_on(gpu);
+            let matrices = on(group[0].0).matrices_on(gpu);
             tokens > 1 && matrices.is_some_and(|m| m.iter().all(|m| gpu.groups(m.kind())))
         };
         let (resident, here): (Vec<&[Pick]>, Vec<&[Pick]>) = here.into_iter().partition(grouped);
@@ -414,15 +443,11 @@ impl<'a> Moe<'a> {
         let ones = gpu.upload(&vec![1.0; tokens])?;
         let mut out = self.shared.apply_on_gpu(kernels, x, &ones.slice(..))?;
         if !resident.is_empty() {
-            self.grouped_on_gpu(kernels, x, &resident, &mut out)?;
+            self.grouped_on_gpu(kernels, x, &resident, on, &mut out)?;
         }
-        let streamed = here
-            .iter()
-            .any(|group| !self.experts[group[0].0.0].is_on(gpu));
         let mut copies = here.iter().map(|group| {
             let expert = &self.experts[group[0].0.0];
-            // SAFETY: the layer waits for the GPU before it returns, while it holds the experts'
-            // memory.
+            // SAFETY: the experts' memory is the model's, which outlives the copies.
             (!expert.is_on(gpu))
                 .then(|| unsafe { expert.copied(gpu) })
                 .transpose()
@@ -447,32 +472,26 @@ impl<'a> Moe<'a> {
             self.add_routed(elsewhere.into_iter(), &on_host, &mut sums);
             kernels.add(&mut out, &gpu.upload(&sums)?)?;
         }
-        if streamed {
-            gpu.synchronize()?;
-        }
         Ok(out)
     }
 
     /// Adds into `out` the weighted outputs of the experts on the GPU of `groups`, each an
     /// expert's picks, with a launch for each step and type of matrix.
-    fn grouped_on_gpu(
+    fn grouped_on_gpu<'e>(
         &self,
         kernels: &Kernels,
         x: &CudaSlice<f32>,
         groups: &[&[Pick]],
+        on: impl Fn(ExpertId) -> &'e Expert<'e>,
         out: &mut CudaSlice<f32>,
     ) -> Result<(), GpuError> {
         let gpu = kernels.gpu;
         let dim = self.router.project.cols();
         let tokens = x.len() / dim;
         let matrices: Vec<[&GpuMatrix; 3]> = (groups.iter())
-            .map(|g| {
-                self.experts[g[0].0.0]
-                    .matrices_on(gpu)
-                    .expect("an expert on the GPU")
-            })
+            .map(|g| on(g[0].0).matrices_on(gpu).expect("an expert on the GPU"))
             .collect();
-        let limit = self.experts[groups[0][0].0.0].limit;
+        let limit = on(groups[0][0].0).limit;
         let mut spans = Vec::with_capacity(groups.len());
         let (mut rows, mut weights) = (Vec::new(), Vec::new());
         let mut per_token = vec![Vec::new(); tokens];

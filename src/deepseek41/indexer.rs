@@ -5,11 +5,18 @@
 mod tests;
 
 use crate::deepseek41::config::{self, Config};
+use crate::deepseek41::kernels::{Blocks, IndexHeads, Kernels, Picked, Seen, Turn};
 use crate::deepseek41::rope::Rope;
 use crate::deepseek41::rounding;
+use crate::gpu::{Gpu, GpuError};
 use crate::ops::{dot, rms_norm};
 use crate::tokens::Position;
 use crate::weights::Weights;
+use cudarc::driver::CudaSlice;
+use std::sync::OnceLock;
+
+/// Most scores an indexer holds on a GPU at once.
+const MOST_SCORES: usize = 16 << 20;
 
 /// The weights that turn compressed latents into index keys.
 #[derive(Debug)]
@@ -43,6 +50,67 @@ pub struct Indexer<'a> {
     rope_dim: usize,
     norm_eps: f32,
     scale: f32,
+    /// The index keys' norm on the GPU that runs the indexer, once it has run there.
+    norm_on_gpu: OnceLock<CudaSlice<f32>>,
+}
+
+/// Rows each token of a chunk holds on a GPU, `per_token` slots a token, and how many of them.
+#[derive(Clone, Debug)]
+pub struct GpuLists {
+    pub rows: CudaSlice<u32>,
+    pub counts: CudaSlice<i32>,
+    pub per_token: usize,
+}
+
+impl GpuLists {
+    /// Empty lists of `per_token` slots for `tokens` tokens on `gpu`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold them.
+    pub fn new(gpu: &Gpu, tokens: usize, per_token: usize) -> Result<Self, GpuError> {
+        Ok(Self {
+            rows: gpu.zeroed((tokens * per_token).max(1))?,
+            counts: gpu.zeroed(tokens.max(1))?,
+            per_token,
+        })
+    }
+
+    /// The lists as [`Kernels::key_lists`] reads picks.
+    #[must_use]
+    pub fn picked(&self) -> Picked<'_> {
+        Picked {
+            rows: &self.rows,
+            counts: &self.counts,
+            per_token: self.per_token,
+        }
+    }
+
+    /// The lists of the last `tokens` tokens alone.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or copy them.
+    pub fn keep_last(&mut self, gpu: &Gpu, tokens: usize) -> Result<(), GpuError> {
+        let skip = self.counts.len() - tokens;
+        self.rows = gpu.suffix(&self.rows, skip * self.per_token)?;
+        self.counts = gpu.suffix(&self.counts, skip)?;
+        Ok(())
+    }
+
+    /// Each token's rows, on the host.
+    #[cfg(test)]
+    pub(crate) fn download(&self, gpu: &Gpu) -> Result<Vec<Vec<usize>>, GpuError> {
+        let (rows, counts) = (gpu.download(&self.rows)?, gpu.download(&self.counts)?);
+        let lists = counts.iter().enumerate().map(|(t, &count)| {
+            let count = usize::try_from(count).expect("counts are not negative");
+            rows[t * self.per_token..][..count]
+                .iter()
+                .map(|&r| r as usize)
+                .collect()
+        });
+        Ok(lists.collect())
+    }
 }
 
 /// A chunk's queries to the indexer.
@@ -132,7 +200,169 @@ impl<'a> Indexer<'a> {
             rope_dim: config.attention.rope_dim,
             norm_eps: config.norm_eps,
             scale,
+            norm_on_gpu: OnceLock::new(),
         }
+    }
+
+    /// [`Indexer::keys`] on the GPU of `kernels`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When this layer writes no index keys.
+    pub fn keys_on_gpu(
+        &self,
+        kernels: &Kernels,
+        latents: &CudaSlice<f32>,
+        first: usize,
+    ) -> Result<CudaSlice<f32>, GpuError> {
+        let gpu = kernels.gpu;
+        let weights = self.weights.keys.as_ref().expect("a layer that compresses");
+        let mut keys = weights.project.apply_on_gpu(gpu, latents)?;
+        let norm = match self.norm_on_gpu.get() {
+            Some(norm) => norm,
+            None => self
+                .norm_on_gpu
+                .get_or_init(|| gpu.upload(&weights.norm).expect("the GPU holds the norm")),
+        };
+        kernels.norm_rows(&mut keys, norm, self.norm_eps)?;
+        let groups = keys.len() / self.head_dim;
+        let ratio = self.ratio as usize;
+        let positions = (first..first + groups)
+            .map(|g| Position(u32::try_from(g * ratio).expect("positions fit in u32")));
+        let rotations = gpu.upload(&self.rope.table_at(positions))?;
+        kernels.rope_rows(
+            &mut keys,
+            &rotations,
+            self.head_dim,
+            self.rope_dim,
+            Turn::Forward,
+        )?;
+        kernels.fp4_rows(&mut keys, false)?;
+        Ok(keys)
+    }
+
+    /// [`Indexer::pick`] for the tokens of `x` on the GPU of `kernels`, the first at `start`,
+    /// their attention's low-rank queries `low_rank` and their rotations `rotations`, among the
+    /// first `count` rows of the index `keys`. A candidate source also gives the blocks it keeps;
+    /// a candidate user picks from the `candidates` the source kept.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When a candidate user is given no candidates.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the queries' inputs and the keys"
+    )]
+    pub fn pick_on_gpu(
+        &self,
+        kernels: &Kernels,
+        low_rank: &CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        rotations: &CudaSlice<f32>,
+        keys: &CudaSlice<f32>,
+        count: usize,
+        start: Position,
+        candidates: Option<&GpuLists>,
+    ) -> Result<(GpuLists, Option<GpuLists>), GpuError> {
+        let gpu = kernels.gpu;
+        let tokens = x.len() / self.weights.proj.cols();
+        let width = self.heads * self.head_dim;
+        let mut heads = self.weights.q_b.apply_on_gpu(gpu, low_rank)?;
+        kernels.rope_rows(
+            &mut heads,
+            rotations,
+            self.head_dim,
+            self.rope_dim,
+            Turn::Forward,
+        )?;
+        kernels.fp4_rows(&mut heads, false)?;
+        let weights = self.weights.proj.apply_on_gpu(gpu, x)?;
+        let mut picks = GpuLists::new(gpu, tokens, self.top_k)?;
+        let source = match (self.role, self.candidates) {
+            (config::Indexer::CandidateSource, Some(c)) => Some(c),
+            _ => None,
+        };
+        let users = match (self.role, self.candidates) {
+            (config::Indexer::Candidates, Some(c)) => Some(c),
+            _ => None,
+        };
+        let mut kept = source
+            .map(|c| GpuLists::new(gpu, tokens, c.blocks))
+            .transpose()?;
+        if count == 0 {
+            return Ok((picks, kept));
+        }
+        let shape = IndexHeads {
+            count: self.heads,
+            dim: self.head_dim,
+            scale: self.scale,
+        };
+        let each = (MOST_SCORES / count).clamp(1, tokens);
+        for from in (0..tokens).step_by(each) {
+            let to = (from + each).min(tokens);
+            let seen = Seen {
+                start: Position(start.0 + u32::try_from(from).expect("tokens fit in u32")),
+                tokens: to - from,
+                ratio: self.ratio as usize,
+                keys: count,
+            };
+            let scores = kernels.index_scores(
+                &heads.slice(from * width..to * width),
+                &weights.slice(from * self.heads..to * self.heads),
+                keys,
+                shape,
+                seen,
+            )?;
+            if let (Some(c), Some(kept)) = (source, kept.as_mut()) {
+                let (list, counts) = (&mut kept.rows, &mut kept.counts);
+                let mut list = list.slice_mut(from * c.blocks..to * c.blocks);
+                let mut counts = counts.slice_mut(from..to);
+                kernels.candidate_blocks(
+                    &scores,
+                    seen,
+                    c.block_size,
+                    c.blocks,
+                    &mut list,
+                    &mut counts,
+                )?;
+            }
+            let (rows, counts) = (&mut picks.rows, &mut picks.counts);
+            let mut rows = rows.slice_mut(from * self.top_k..to * self.top_k);
+            let mut counts = counts.slice_mut(from..to);
+            match users {
+                Some(c) => {
+                    let candidates = candidates.expect("the candidate source's blocks");
+                    let list = candidates.rows.slice(from * c.blocks..to * c.blocks);
+                    let held = candidates.counts.slice(from..to);
+                    let blocks = Blocks {
+                        list: &list,
+                        counts: &held,
+                        keep: c.blocks,
+                        block: c.block_size,
+                    };
+                    kernels.index_pick(
+                        &scores,
+                        seen,
+                        Some(blocks),
+                        self.top_k,
+                        &mut rows,
+                        &mut counts,
+                    )?;
+                }
+                None => {
+                    kernels.index_pick(&scores, seen, None, self.top_k, &mut rows, &mut counts)?;
+                }
+            }
+        }
+        Ok((picks, kept))
     }
 
     /// The matrices the indexer multiplies with.

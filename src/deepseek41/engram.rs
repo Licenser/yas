@@ -12,6 +12,24 @@ use crate::ops::{mean_square, sigmoid};
 use crate::tokens::TokenId;
 use crate::weights::Weights;
 use cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg};
+use rayon::prelude::*;
+use rayon::{ThreadPool, ThreadPoolBuilder};
+use std::sync::LazyLock;
+
+/// Threads that read the tables' rows ahead, more than the CPU has cores, as they wait for the disk.
+const READERS: usize = 64;
+
+/// Rows one read-ahead job reads in turn.
+const ROWS_A_READ: usize = 64;
+
+/// The threads that read the tables' rows ahead of the layers.
+static READ_AHEAD: LazyLock<ThreadPool> = LazyLock::new(|| {
+    let builder = ThreadPoolBuilder::new().num_threads(READERS);
+    builder
+        .thread_name(|i| format!("engram-{i}"))
+        .build()
+        .expect("the read-ahead threads start")
+});
 
 /// The smallest magnitude the gate's signed square root takes, as the reference trains with.
 const GATE_FLOOR: f32 = 1e-6;
@@ -329,12 +347,34 @@ impl<'a> Engram<'a> {
         let rows = hashes.layer(self.index);
         let width = self.table.cols();
         let mut looked_up = vec![0.0; rows.len() * width];
-        for (row, out) in rows.iter().zip(looked_up.chunks_exact_mut(width)) {
-            self.table.row(*row, out);
-        }
+        (rows.par_iter().zip(looked_up.par_chunks_exact_mut(width)))
+            .for_each(|(row, out)| self.table.row(*row, out));
         looked_up
     }
 
+    /// Reads the table's rows that the tokens of `hashes` look up into memory, in jobs on `scope`.
+    fn read_ahead<'s>(&'s self, hashes: &'s Hashes, scope: &rayon::ScopeFifo<'s>) {
+        for rows in hashes.layer(self.index).chunks(ROWS_A_READ) {
+            scope.spawn_fifo(move |_| rows.iter().for_each(|&row| self.table.touch_row(row)));
+        }
+    }
+}
+
+/// Runs `work` while the rows that `engrams` look up for the tokens of `hashes` are read into
+/// memory on threads of their own, the earliest layer's first.
+pub fn reading_ahead<R>(engrams: &[&Engram], hashes: &Hashes, work: impl FnOnce() -> R) -> R {
+    READ_AHEAD.in_place_scope_fifo(|scope| {
+        // One job queues the reads, as waking the threads takes longer than a layer waits.
+        scope.spawn_fifo(|scope| {
+            for engram in engrams {
+                engram.read_ahead(hashes, scope);
+            }
+        });
+        work()
+    })
+}
+
+impl Engram<'_> {
     /// How much of the value a copy of the stream takes: a sigmoid of its weighted match with
     /// `key`, both normalized.
     fn gate(&self, copy: &[f32], key: &[f32], weight: &[f32]) -> f32 {

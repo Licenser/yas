@@ -1,9 +1,49 @@
-use super::key_lists;
 use crate::deepseek41::attention::Window;
+use crate::deepseek41::kernels::{Kernels, Picked};
+use crate::gpu::Gpu;
 use crate::tokens::Position;
 use proptest::collection::vec;
 use proptest::option;
 use proptest::prelude::*;
+use std::sync::LazyLock;
+
+static GPU: LazyLock<Gpu> = LazyLock::new(|| Gpu::new(Gpu::roomiest().unwrap()).unwrap());
+
+static KERNELS: LazyLock<Kernels<'static>> = LazyLock::new(|| Kernels::new(&GPU).unwrap());
+
+/// The lists [`Kernels::key_lists`] makes on the GPU, with `picks` there, and their stride.
+fn key_lists(
+    start: Position,
+    tokens: usize,
+    window: usize,
+    picks: Option<&[Vec<usize>]>,
+) -> (Vec<u32>, Vec<i32>, usize) {
+    let per_token = 6;
+    let picked = picks.map(|picks| {
+        let mut rows = vec![0_u32; tokens * per_token];
+        for (t, picks) in picks.iter().enumerate() {
+            for (slot, &row) in picks.iter().enumerate() {
+                rows[t * per_token + slot] = u32::try_from(row).unwrap();
+            }
+        }
+        let counts: Vec<i32> = picks
+            .iter()
+            .map(|p| i32::try_from(p.len()).unwrap())
+            .collect();
+        (GPU.upload(&rows).unwrap(), GPU.upload(&counts).unwrap())
+    });
+    let picked = picked.as_ref().map(|(rows, counts)| Picked {
+        rows,
+        counts,
+        per_token,
+    });
+    let (lists, counts, stride) = KERNELS.key_lists(picked, start, tokens, window).unwrap();
+    (
+        GPU.download(&lists).unwrap(),
+        GPU.download(&counts).unwrap(),
+        stride,
+    )
+}
 
 /// A key row as a list names it: a token's key, its position as a float, or a compressed row.
 #[derive(Debug, PartialEq)]

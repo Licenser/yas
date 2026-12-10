@@ -5,7 +5,7 @@ mod tests;
 
 use crate::gpu::{Gpu, GpuError};
 use crate::tokens::Position;
-use cudarc::driver::{CudaFunction, CudaSlice, CudaView, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaFunction, CudaSlice, CudaView, CudaViewMut, LaunchConfig, PushKernelArg};
 
 /// The kernels of `kernels/deepseek.cu`, compiled by the build script.
 const DEEPSEEK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/deepseek.fatbin"));
@@ -57,6 +57,58 @@ pub struct Kernels<'g> {
     route: CudaFunction,
     activate: CudaFunction,
     add: CudaFunction,
+    fp4_rows: CudaFunction,
+    pool_groups: CudaFunction,
+    index_scores: CudaFunction,
+    index_pick: CudaFunction,
+    candidate_pick: CudaFunction,
+    block_best: CudaFunction,
+    candidate_blocks: CudaFunction,
+    key_lists: CudaFunction,
+}
+
+/// The index keys a run of tokens sees: each token those of the groups done by its own token.
+#[derive(Clone, Copy, Debug)]
+pub struct Seen {
+    /// The first token's position.
+    pub start: Position,
+    pub tokens: usize,
+    /// Tokens a group.
+    pub ratio: usize,
+    /// The index keys there are.
+    pub keys: usize,
+}
+
+/// An indexer's query heads, and the scale of their weights.
+#[derive(Clone, Copy, Debug)]
+pub struct IndexHeads {
+    pub count: usize,
+    pub dim: usize,
+    pub scale: f32,
+}
+
+/// The blocks of index keys each token may pick from, `keep` slots a token, of `block` keys each.
+#[derive(Clone, Copy, Debug)]
+pub struct Blocks<'b> {
+    pub list: &'b CudaView<'b, u32>,
+    pub counts: &'b CudaView<'b, i32>,
+    pub keep: usize,
+    pub block: usize,
+}
+
+/// Each token's picked compressed rows, `per_token` slots a token, and how many it holds.
+#[derive(Clone, Copy, Debug)]
+pub struct Picked<'p> {
+    pub rows: &'p CudaSlice<u32>,
+    pub counts: &'p CudaSlice<i32>,
+    pub per_token: usize,
+}
+
+impl Seen {
+    fn args(self) -> [i32; 4] {
+        let start = i32::try_from(self.start.0).expect("positions fit in i32");
+        [int(self.keys), int(self.tokens), start, int(self.ratio)]
+    }
 }
 
 /// Which way [`Kernels::rope_rows`] turns.
@@ -105,6 +157,15 @@ fn int(n: usize) -> i32 {
     i32::try_from(n).expect("sizes fit in i32")
 }
 
+/// A block of [`THREADS`] threads a token.
+fn per_token(tokens: usize) -> LaunchConfig {
+    LaunchConfig {
+        grid_dim: (u32::try_from(tokens).expect("tokens fit in u32"), 1, 1),
+        block_dim: (THREADS, 1, 1),
+        shared_mem_bytes: 0,
+    }
+}
+
 /// Blocks of [`THREADS`] threads, enough for `threads` of them.
 fn spread(threads: usize) -> LaunchConfig {
     let blocks = threads.div_ceil(THREADS as usize);
@@ -142,6 +203,14 @@ impl<'g> Kernels<'g> {
             route: load("route")?,
             activate: load("activate")?,
             add: load("add")?,
+            fp4_rows: load("fp4_rows")?,
+            pool_groups: load("pool_groups")?,
+            index_scores: load("index_scores")?,
+            index_pick: load("index_pick")?,
+            candidate_pick: load("candidate_pick")?,
+            block_best: load("block_best")?,
+            candidate_blocks: load("candidate_blocks")?,
+            key_lists: load("key_lists")?,
         })
     }
 
@@ -242,6 +311,265 @@ impl<'g> Kernels<'g> {
             unsafe { launch.launch(spread(n)) }?;
             Ok(())
         })
+    }
+
+    /// Rounds each block of 32 floats of `x` to e2m1 by a power of two, as `rounding::fp4` does;
+    /// with `fine`, each block of 16 by an e4m3 scale, as `rounding::fp4_fine` does.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `x` is not whole blocks of 32.
+    pub fn fp4_rows(&self, x: &mut CudaSlice<f32>, fine: bool) -> Result<(), GpuError> {
+        let n = x.len();
+        assert!(n.is_multiple_of(32), "blocks of 32");
+        let fine = i32::from(fine);
+        let mut launch = self.gpu.launcher(&self.fp4_rows);
+        launch.arg(x).arg(&n).arg(&fine);
+        self.gpu.timed(c"fp4_rows", 0, || {
+            // SAFETY: a warp rounds whole blocks of `x`.
+            unsafe { launch.launch(spread(n)) }?;
+            Ok(())
+        })
+    }
+
+    /// Each group of `ratio` rows of `keys`, `width` floats a row, pooled into one row, value by
+    /// value, weighed by a softmax of the group's `scores` for that value.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `keys` and `scores` differ in length or are not whole groups.
+    pub fn pool_groups(
+        &self,
+        keys: &CudaView<f32>,
+        scores: &CudaView<f32>,
+        width: usize,
+        ratio: usize,
+    ) -> Result<CudaSlice<f32>, GpuError> {
+        let groups = keys.len() / (width * ratio);
+        assert!(
+            keys.len() == groups * width * ratio && scores.len() == keys.len(),
+            "whole groups"
+        );
+        let mut out = self.gpu.zeros(groups * width)?;
+        let sizes = [width, groups, ratio].map(int);
+        let mut launch = self.gpu.launcher(&self.pool_groups);
+        launch.arg(keys).arg(scores).arg(&mut out);
+        for size in &sizes {
+            launch.arg(size);
+        }
+        self.gpu.timed(c"pool_groups", 0, || {
+            // SAFETY: a thread reads a value of each row of its group and writes it pooled.
+            unsafe { launch.launch(spread(groups * width)) }?;
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// The score of each token's `queries` against each index key of `keys` it sees, a row of
+    /// `seen.keys` scores a token: over its heads, each head's product with the key, below zero
+    /// taken as zero, times the head's weight in `weights` times the heads' scale.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or do the work.
+    ///
+    /// # Panics
+    ///
+    /// When heads are not whole blocks of 32, or the sizes pass what a launch takes.
+    pub fn index_scores(
+        &self,
+        queries: &CudaView<f32>,
+        weights: &CudaView<f32>,
+        keys: &CudaSlice<f32>,
+        heads: IndexHeads,
+        seen: Seen,
+    ) -> Result<CudaSlice<f32>, GpuError> {
+        assert!(heads.dim.is_multiple_of(32), "heads of whole blocks of 32");
+        let mut scores = self.gpu.zeros((seen.tokens * seen.keys).max(1))?;
+        let [key_count, tokens, start, ratio] = seen.args();
+        let stride = int(seen.keys);
+        let (count, dim) = (int(heads.count), int(heads.dim));
+        let config = LaunchConfig {
+            grid_dim: (
+                u32::try_from(seen.keys.div_ceil(64)).expect("blocks fit in u32"),
+                u32::try_from(seen.tokens.div_ceil(64)).expect("blocks fit in u32"),
+                1,
+            ),
+            block_dim: (THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut launch = self.gpu.launcher(&self.index_scores);
+        launch
+            .arg(&mut scores)
+            .arg(&stride)
+            .arg(queries)
+            .arg(weights)
+            .arg(keys);
+        launch
+            .arg(&key_count)
+            .arg(&tokens)
+            .arg(&count)
+            .arg(&dim)
+            .arg(&heads.scale);
+        launch.arg(&start).arg(&ratio);
+        self.gpu.timed(c"index_scores", 0, || {
+            // SAFETY: a block reads its tokens' heads and weights and its keys, and writes their
+            // scores within the tokens' rows.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })?;
+        Ok(scores)
+    }
+
+    /// The `k` index keys with the highest `scores` that each token sees, in key order, into its
+    /// `k` slots of `picks`, and how many into `counts`; among the rows of its `blocks` alone,
+    /// when given.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub fn index_pick(
+        &self,
+        scores: &CudaSlice<f32>,
+        seen: Seen,
+        blocks: Option<Blocks>,
+        k: usize,
+        picks: &mut CudaViewMut<u32>,
+        counts: &mut CudaViewMut<i32>,
+    ) -> Result<(), GpuError> {
+        let [key_count, _, start, ratio] = seen.args();
+        let (stride, k) = (int(seen.keys), int(k));
+        let config = per_token(seen.tokens);
+        let function = if blocks.is_some() {
+            &self.candidate_pick
+        } else {
+            &self.index_pick
+        };
+        let mut launch = self.gpu.launcher(function);
+        launch.arg(scores).arg(&stride);
+        let sizes = blocks.map(|b| [int(b.keep), int(b.block)]);
+        if let (Some(blocks), Some([keep, block])) = (&blocks, &sizes) {
+            launch
+                .arg(blocks.list)
+                .arg(blocks.counts)
+                .arg(keep)
+                .arg(block);
+        }
+        launch
+            .arg(picks)
+            .arg(counts)
+            .arg(&k)
+            .arg(&key_count)
+            .arg(&start)
+            .arg(&ratio);
+        self.gpu.timed(c"index_pick", 0, || {
+            // SAFETY: a block reads its token's scores (and blocks) and writes its picks and count.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })
+    }
+
+    /// The blocks of `block` index keys each token may pick from later, in order, into its
+    /// `keep` slots of `list`, and how many into `counts`: every block it sees when they are at
+    /// most `keep`, else the newest and the `keep - 1` others with the highest best `scores`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or do the work.
+    pub fn candidate_blocks(
+        &self,
+        scores: &CudaSlice<f32>,
+        seen: Seen,
+        block: usize,
+        keep: usize,
+        list: &mut CudaViewMut<u32>,
+        counts: &mut CudaViewMut<i32>,
+    ) -> Result<(), GpuError> {
+        let [key_count, tokens, start, ratio] = seen.args();
+        let best_stride = seen.keys.div_ceil(block).max(1);
+        let mut best = self.gpu.zeros(seen.tokens * best_stride)?;
+        let (stride, best_width, block, keep) =
+            (int(seen.keys), int(best_stride), int(block), int(keep));
+        let mut launch = self.gpu.launcher(&self.block_best);
+        launch
+            .arg(scores)
+            .arg(&stride)
+            .arg(&mut best)
+            .arg(&best_width)
+            .arg(&block);
+        launch.arg(&tokens).arg(&key_count).arg(&start).arg(&ratio);
+        self.gpu.timed(c"block_best", 0, || {
+            // SAFETY: a thread reads one block of its token's scores and writes its best.
+            unsafe { launch.launch(spread(seen.tokens * best_stride)) }?;
+            Ok(())
+        })?;
+        let mut launch = self.gpu.launcher(&self.candidate_blocks);
+        launch
+            .arg(&best)
+            .arg(&best_width)
+            .arg(list)
+            .arg(counts)
+            .arg(&keep)
+            .arg(&block);
+        launch.arg(&key_count).arg(&start).arg(&ratio);
+        self.gpu.timed(c"candidate_blocks", 0, || {
+            // SAFETY: a block reads its token's best scores and writes its blocks and count.
+            unsafe { launch.launch(per_token(seen.tokens)) }?;
+            Ok(())
+        })
+    }
+
+    /// Each of `tokens` tokens' key rows as [`Kernels::attend`] numbers them across the ring's
+    /// `window` slots, the chunk's keys and the compressed rows: its window's oldest first, then
+    /// its `picked` rows. Gives the lists, `stride` entries a token, how many of each it reads,
+    /// and the stride.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or do the work.
+    ///
+    /// # Panics
+    ///
+    /// When the positions or sizes pass `i32`.
+    pub fn key_lists(
+        &self,
+        picked: Option<Picked>,
+        start: Position,
+        tokens: usize,
+        window: usize,
+    ) -> Result<(CudaSlice<u32>, CudaSlice<i32>, usize), GpuError> {
+        let per_token = picked.map_or(0, |p| p.per_token);
+        let stride = window + per_token;
+        let mut lists = self.gpu.upload(&vec![0_u32; tokens * stride])?;
+        let mut counts = self.gpu.upload(&vec![0_i32; tokens])?;
+        let start = i32::try_from(start.0).expect("positions fit in i32");
+        let sizes = [per_token, tokens, stride].map(int);
+        let window = int(window);
+        let mut launch = self.gpu.launcher(&self.key_lists);
+        launch.arg(&mut lists).arg(&mut counts);
+        let none = 0_u64;
+        match &picked {
+            Some(picked) => launch.arg(picked.rows).arg(picked.counts),
+            None => launch.arg(&none).arg(&none),
+        };
+        for size in &sizes {
+            launch.arg(size);
+        }
+        launch.arg(&start).arg(&window);
+        self.gpu.timed(c"key_lists", 0, || {
+            // SAFETY: a thread writes one entry of a token's list, reading the token's picks.
+            unsafe { launch.launch(spread(tokens * stride)) }?;
+            Ok(())
+        })?;
+        Ok((lists, counts, stride))
     }
 
     /// Copies `width` floats of each row of `from`, at `from_at`, into `to`, at `to_at`.

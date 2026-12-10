@@ -5,12 +5,16 @@
 mod tests;
 
 use crate::deepseek41::config::{self, Config};
+use crate::deepseek41::kernels::{Kernels, Turn};
 use crate::deepseek41::rope::Rope;
 use crate::deepseek41::rounding;
+use crate::gpu::{Gpu, GpuError};
 use crate::ops::rms_norm;
 use crate::tokens::Position;
 use crate::weights::Weights;
+use cudarc::driver::CudaSlice;
 use std::iter;
+use std::sync::OnceLock;
 
 /// The weights of one layer's compressor.
 #[derive(Debug)]
@@ -31,6 +35,25 @@ pub struct Compressor<'a> {
     rope: Rope,
     rope_dim: usize,
     norm_eps: f32,
+    /// The norm on the GPU that runs the compressor, once it has run there.
+    norm_on_gpu: OnceLock<CudaSlice<f32>>,
+}
+
+/// The keys and scores of a sequence's unfinished group at one layer on a GPU, a row per token.
+#[derive(Clone, Debug)]
+pub struct GpuPending {
+    keys: CudaSlice<f32>,
+    scores: CudaSlice<f32>,
+}
+
+/// The groups a chunk completes on a GPU: their latents, as the indexer reads them, and their
+/// keys, as attention reads them.
+#[derive(Debug)]
+pub struct GpuGroups {
+    pub latents: CudaSlice<f32>,
+    pub keys: CudaSlice<f32>,
+    /// The group the first stands for.
+    pub first: usize,
 }
 
 /// The parts of a sequence's unfinished group at one layer, a slot per token.
@@ -98,7 +121,107 @@ impl<'a> Compressor<'a> {
             ),
             rope_dim: config.attention.rope_dim,
             norm_eps: config.norm_eps,
+            norm_on_gpu: OnceLock::new(),
         }
+    }
+
+    /// An empty unfinished group on `gpu`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold it.
+    pub fn pending_on(&self, gpu: &Gpu) -> Result<GpuPending, GpuError> {
+        let len = self.ratio as usize * self.weights.kv.rows();
+        Ok(GpuPending {
+            keys: gpu.zeros(len)?,
+            scores: gpu.zeros(len)?,
+        })
+    }
+
+    /// [`Compressor::compress`] for the tokens of `x` on the GPU of `kernels`; gives the groups
+    /// they complete, when they complete any.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When groups of more than one token have no gate, or positions pass `u32`.
+    pub fn compress_on_gpu(
+        &self,
+        kernels: &Kernels,
+        x: &CudaSlice<f32>,
+        start: Position,
+        pending: &mut GpuPending,
+    ) -> Result<Option<GpuGroups>, GpuError> {
+        let gpu = kernels.gpu;
+        let (dim, width) = (self.weights.kv.cols(), self.weights.kv.rows());
+        let ratio = self.ratio as usize;
+        let held = start.0 as usize % ratio;
+        let rows = held + x.len() / dim;
+        let (groups, done) = (rows / ratio, rows / ratio * ratio);
+        let keys = joined(
+            gpu,
+            &pending.keys,
+            held * width,
+            self.weights.kv.apply_on_gpu(gpu, x)?,
+        )?;
+        let scores = match &self.weights.gate {
+            Some(gate) => Some(joined(
+                gpu,
+                &pending.scores,
+                held * width,
+                gate.apply_on_gpu(gpu, x)?,
+            )?),
+            None => None,
+        };
+        let left = (done * width)..(rows * width);
+        if !left.is_empty() {
+            gpu.copy_into(
+                &keys.slice(left.clone()),
+                &mut pending.keys.slice_mut(..left.len()),
+            )?;
+            if let Some(scores) = &scores {
+                gpu.copy_into(
+                    &scores.slice(left.clone()),
+                    &mut pending.scores.slice_mut(..left.len()),
+                )?;
+            }
+        }
+        if groups == 0 {
+            return Ok(None);
+        }
+        let mut latents = match &scores {
+            Some(scores) => kernels.pool_groups(
+                &keys.slice(..done * width),
+                &scores.slice(..done * width),
+                width,
+                ratio,
+            )?,
+            None if ratio == 1 => keys,
+            None => panic!("a group of more than one token has scores"),
+        };
+        let norm = match self.norm_on_gpu.get() {
+            Some(norm) => norm,
+            None => self.norm_on_gpu.get_or_init(|| {
+                gpu.upload(&self.weights.norm)
+                    .expect("the GPU holds the norm")
+            }),
+        };
+        kernels.norm_rows(&mut latents, norm, self.norm_eps)?;
+        let first = (start.0 as usize - held) / ratio;
+        let mut keys = gpu.suffix(&latents, 0)?;
+        let positions = (first..first + groups)
+            .map(|g| Position(u32::try_from(g * ratio).expect("positions fit in u32")));
+        let rotations = gpu.upload(&self.rope.table_at(positions))?;
+        kernels.rope_rows(&mut keys, &rotations, width, self.rope_dim, Turn::Forward)?;
+        kernels.fp4_rows(&mut keys, true)?;
+        Ok(Some(GpuGroups {
+            latents,
+            keys,
+            first,
+        }))
     }
 
     /// The matrices the compressor multiplies with.
@@ -153,6 +276,22 @@ impl<'a> Compressor<'a> {
         rounding::fp4_fine(&mut key);
         Compressed { latent, key }
     }
+}
+
+/// The first `held` floats of `pending`, then `new`, in one buffer on `gpu`.
+fn joined(
+    gpu: &Gpu,
+    pending: &CudaSlice<f32>,
+    held: usize,
+    new: CudaSlice<f32>,
+) -> Result<CudaSlice<f32>, GpuError> {
+    if held == 0 {
+        return Ok(new);
+    }
+    let mut joined = gpu.zeros(held + new.len())?;
+    gpu.copy_into(&pending.slice(..held), &mut joined.slice_mut(..held))?;
+    gpu.copy_into(&new.slice(..), &mut joined.slice_mut(held..))?;
+    Ok(joined)
 }
 
 impl Pending {
