@@ -11,6 +11,7 @@ use crate::deepseek41::hyper::{HyperConnection, Mix, collapse};
 use crate::deepseek41::load::{LoadError, Loader, Sublayer};
 use crate::deepseek41::moe::Moe;
 use crate::gguf::Gguf;
+use crate::gpu::Gpu;
 use crate::matrix::Matrix;
 use crate::ops::rms_norm;
 use crate::probes;
@@ -52,13 +53,18 @@ pub struct Sequence {
 }
 
 impl<'a> Model<'a> {
-    /// The model in `gguf`, which `config` describes.
+    /// The model in `gguf`, which `config` describes, with the weights it multiplies on `gpu`
+    /// where it has one.
     ///
     /// # Errors
     ///
     /// [`LoadError`] naming the tensor at fault.
-    pub fn load(gguf: &'a Gguf, config: Config) -> Result<Self, LoadError> {
+    pub fn load(gguf: &'a Gguf, config: Config, gpu: Option<&'a Gpu>) -> Result<Self, LoadError> {
         let loader = Loader::new(gguf, config.clone());
+        let loader = match gpu {
+            Some(gpu) => loader.onto(gpu),
+            None => loader,
+        };
         let ngrams = loader.ngram_hash()?;
         let block = |layer| {
             let (attention_norm, moe_norm) = loader.norms(layer)?;

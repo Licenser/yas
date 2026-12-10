@@ -12,6 +12,7 @@ use crate::deepseek41::hyper::HyperConnection;
 use crate::deepseek41::indexer::{IndexerWeights, KeyWeights};
 use crate::deepseek41::moe::{Expert, Moe, Router};
 use crate::gguf::{GgmlType, Gguf, TensorRef};
+use crate::gpu::{Gpu, GpuError};
 use crate::matrix::{Matrix, MatrixError};
 use crate::weights::Weights;
 
@@ -31,6 +32,12 @@ pub enum LoadError {
         name: String,
         #[source]
         source: MatrixError,
+    },
+    #[error("tensor {name}: {source}")]
+    Gpu {
+        name: String,
+        #[source]
+        source: GpuError,
     },
     #[error("tensor {name} holds {found} values, where integers belong")]
     Integers { name: String, found: GgmlType },
@@ -65,6 +72,7 @@ pub enum Sublayer {
 pub struct Loader<'a> {
     tensor: Box<Lookup<'a>>,
     config: Config,
+    gpu: Option<&'a Gpu>,
 }
 
 impl<'a> Loader<'a> {
@@ -75,7 +83,21 @@ impl<'a> Loader<'a> {
     }
 
     fn with_lookup(tensor: Box<Lookup<'a>>, config: Config) -> Self {
-        Self { tensor, config }
+        Self {
+            tensor,
+            config,
+            gpu: None,
+        }
+    }
+
+    /// The loader, placing the weights the model multiplies on `gpu` where it has a kernel for
+    /// their type; the routed experts stay on the host, for the CPU's workers.
+    #[must_use]
+    pub fn onto(self, gpu: &'a Gpu) -> Self {
+        Self {
+            gpu: Some(gpu),
+            ..self
+        }
     }
 
     /// How many tokens the model embeds.
@@ -420,7 +442,22 @@ impl<'a> Loader<'a> {
 
     /// The matrix `name`, which the model multiplies with.
     fn weights(&self, name: &str, cols: usize, rows: usize) -> Result<Weights<'a>, LoadError> {
-        Ok(Weights::Host(self.matrix(name, cols, rows)?))
+        self.placed(name, self.matrix(name, cols, rows)?)
+    }
+
+    /// `matrix`, the tensor `name`, on the loader's GPU when it has a kernel for its type.
+    fn placed(&self, name: &str, matrix: Matrix<'a>) -> Result<Weights<'a>, LoadError> {
+        let Some(gpu) = self.gpu else {
+            return Ok(Weights::Host(matrix));
+        };
+        match gpu.matrix(&matrix) {
+            Ok(copy) => Ok(Weights::Gpu(gpu, copy)),
+            Err(GpuError::Unsupported(_)) => Ok(Weights::Host(matrix)),
+            Err(source) => Err(LoadError::Gpu {
+                name: name.to_owned(),
+                source,
+            }),
+        }
     }
 
     /// The `count` matrices stacked in `name`, which the model multiplies with.
@@ -432,7 +469,8 @@ impl<'a> Loader<'a> {
         count: usize,
     ) -> Result<Vec<Weights<'a>>, LoadError> {
         let matrices = self.stack(name, cols, rows, count)?;
-        Ok(matrices.into_iter().map(Weights::Host).collect())
+        let placed = matrices.into_iter().map(|matrix| self.placed(name, matrix));
+        placed.collect()
     }
 
     fn stack(

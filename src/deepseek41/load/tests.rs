@@ -3,8 +3,21 @@ use crate::deepseek41::config::Config;
 use crate::deepseek41::engram::NgramHash;
 use crate::deepseek41::fixture::Reference;
 use crate::gguf::{GgmlType, TensorRef};
+use crate::gpu::Gpu;
 use crate::tokens::TokenId;
 use proptest::prelude::*;
+use std::sync::LazyLock;
+
+/// The GPU with the most memory, shared by the tests of this process.
+static GPU: LazyLock<Gpu> = LazyLock::new(|| Gpu::new(Gpu::roomiest().unwrap()).unwrap());
+
+/// How many of the weights `shown` by `Debug` are on a GPU, and how many on the host.
+fn placed(shown: &str) -> (usize, usize) {
+    (
+        shown.matches("GpuMatrix").count(),
+        shown.matches("Host(").count(),
+    )
+}
 
 /// A loader of the tiny model that serves `swaps` in place of the tensors they name.
 fn swapped<'a>(
@@ -207,4 +220,35 @@ proptest! {
         };
         prop_assert_eq!((at.as_str(), *found, *held), (name, index, value));
     }
+}
+
+#[test]
+fn multiplied_weights_go_to_the_gpu_and_routed_experts_stay_on_the_host() {
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    let experts = config.moe.experts;
+    let loader = Loader::new(tiny.gguf(), config).onto(&GPU);
+    // The router and the shared expert's three matrices go; each routed expert's three stay.
+    let moe = format!("{:?}", loader.moe(0).unwrap());
+    assert_eq!(placed(&moe), (4, 3 * experts), "{moe}");
+    let attention = format!("{:?}", loader.attention(0).unwrap());
+    assert_eq!(placed(&attention).1, 0, "{attention}");
+    assert_eq!(placed(&format!("{:?}", loader.head().unwrap().1)), (1, 0));
+    let hyper = loader.hyper(0, Sublayer::Attention).unwrap();
+    assert_eq!(placed(&format!("{hyper:?}")), (1, 0));
+}
+
+#[test]
+fn weights_of_a_type_without_a_gpu_kernel_stay_on_the_host() {
+    let tiny = Reference::open("tiny.gguf");
+    let name = "blk.0.attn_q_a.weight";
+    // F16 takes the BF16 tensor's bytes, and only the CPU decodes it.
+    let f16 = TensorRef {
+        kind: GgmlType::F16,
+        ..tiny.gguf().tensor(name).unwrap()
+    };
+    let swaps = [(name, Some(f16))];
+    let loader = swapped(&tiny, tiny.config(), &swaps).onto(&GPU);
+    let attention = format!("{:?}", loader.attention(0).unwrap());
+    assert_eq!(placed(&attention).1, 1, "{attention}");
 }
