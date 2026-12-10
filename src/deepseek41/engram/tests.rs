@@ -1,7 +1,9 @@
 use super::{Lookback, NgramHash};
 use crate::deepseek41::config::Config;
-use crate::deepseek41::fixture::{Reference, assert_close};
+use crate::deepseek41::fixture::{Reference, assert_close, onto};
+use crate::deepseek41::kernels::Kernels;
 use crate::deepseek41::load::Loader;
+use crate::gpu::Gpu;
 use crate::tokens::TokenId;
 use crate::weights::read_in;
 use proptest::prelude::*;
@@ -80,6 +82,41 @@ fn lookups_match_the_reference() {
         }
         let want = reference.floats(&format!("engram.{layer}.output"));
         // The gate's square root magnifies rounding where a copy barely matches its key.
+        assert_close(&stream, &want, 2e-6, &format!("layer {layer}"));
+    }
+}
+
+/// The GPU adds each token's Engram value as the reference does, a chunk at a time.
+#[test]
+fn lookups_on_the_gpu_match_the_reference() {
+    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
+    let kernels = Kernels::new(&gpu).unwrap();
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    let ngrams = ngram_hash(&tiny, &config);
+    let reference = Reference::open("engram.gguf");
+    let tokens = tokens(&reference);
+    let width = config.hyper.copies * config.dim;
+    for layer in [1, 4] {
+        let engram = Loader::new(tiny.gguf(), config.clone()).engram(layer, &ngrams);
+        let mut engram = engram.unwrap().unwrap();
+        read_in(tiny.gguf(), [engram.weights_mut()].into_iter()).unwrap();
+        onto(engram.weights_mut(), &gpu);
+        let input = reference.floats(&format!("engram.{layer}.input"));
+        let mut lookback = Lookback::default();
+        let (mut start, mut stream) = (0, Vec::new());
+        for chunk in CHUNKS {
+            let hashes = ngrams.hash(&tokens[start..start + chunk], &mut lookback);
+            let mut streams = gpu
+                .upload(&input[start * width..(start + chunk) * width])
+                .unwrap();
+            engram
+                .apply_on_gpu(&kernels, &hashes, &mut streams)
+                .unwrap();
+            stream.extend(gpu.download(&streams).unwrap());
+            start += chunk;
+        }
+        let want = reference.floats(&format!("engram.{layer}.output"));
         assert_close(&stream, &want, 2e-6, &format!("layer {layer}"));
     }
 }

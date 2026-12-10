@@ -9,8 +9,8 @@ use crate::probes;
 use crate::quant::grids;
 use cudarc::driver::sys::{self, CUevent_flags};
 use cudarc::driver::{
-    CudaContext, CudaEvent, CudaFunction, CudaSlice, CudaStream, DeviceRepr, DriverError,
-    LaunchConfig, PinnedHostSlice, PushKernelArg, result,
+    CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, DeviceRepr,
+    DriverError, LaunchArgs, LaunchConfig, PinnedHostSlice, PushKernelArg, result,
 };
 use cudarc::nvrtc::Ptx;
 use rayon::prelude::*;
@@ -310,6 +310,17 @@ impl Gpu {
         })
     }
 
+    /// The kernels of `fatbin`, loaded onto the GPU.
+    pub(crate) fn module(&self, fatbin: &[u8]) -> Result<Arc<CudaModule>, GpuError> {
+        let context = self.stream.context();
+        Ok(context.load_module(Ptx::from_binary(fatbin.to_vec()))?)
+    }
+
+    /// A launch of `function` on the GPU's stream, its arguments still to be added.
+    pub(crate) fn launcher<'a>(&'a self, function: &'a CudaFunction) -> LaunchArgs<'a> {
+        self.stream.launch_builder(function)
+    }
+
     /// Waits until the GPU has done the work queued on it.
     ///
     /// # Errors
@@ -352,7 +363,7 @@ impl Gpu {
     }
 
     /// Queues `work`, which moves `bytes` bytes, timed on the GPU while a tracer wants it.
-    fn timed<R>(
+    pub(crate) fn timed<R>(
         &self,
         name: &'static CStr,
         bytes: usize,

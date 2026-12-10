@@ -9,6 +9,7 @@ pub mod engram;
 pub(crate) mod fixture;
 pub mod hyper;
 pub mod indexer;
+pub mod kernels;
 pub mod load;
 pub mod model;
 pub mod moe;

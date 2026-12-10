@@ -5,10 +5,14 @@
 mod tests;
 
 use crate::deepseek41::config::{Config, EngramSizes};
+use crate::deepseek41::kernels::{COPIES, Kernels, THREADS};
+use crate::gpu::GpuError;
 use crate::matrix::Matrix;
 use crate::ops::{mean_square, sigmoid};
 use crate::tokens::TokenId;
 use crate::weights::Weights;
+use cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg};
+use std::ptr;
 
 /// The smallest magnitude the gate's signed square root takes, as the reference trains with.
 const GATE_FLOOR: f32 = 1e-6;
@@ -264,6 +268,68 @@ impl<'a> Engram<'a> {
                 }
             }
         }
+    }
+
+    /// [`Engram::apply`] on the GPU of `kernels`, to `streams` there; the table's rows are still
+    /// looked up on the host.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When the kv matrix is not on the kernels' GPU, the streams have other than [`COPIES`]
+    /// copies, or `streams` is not a stream for each token of `hashes`.
+    pub fn apply_on_gpu(
+        &self,
+        kernels: &Kernels,
+        hashes: &Hashes,
+        streams: &mut CudaSlice<f32>,
+    ) -> Result<(), GpuError> {
+        let Weights::Gpu(gpu, kv) = &self.kv else {
+            panic!("the kv matrix is on a GPU");
+        };
+        assert!(
+            ptr::eq(*gpu, kernels.gpu),
+            "the kv matrix is on the kernels' GPU"
+        );
+        assert_eq!(self.copies, COPIES, "the kernels' copies");
+        assert_eq!(
+            streams.len(),
+            hashes.tokens * self.weight.len(),
+            "a stream per token"
+        );
+        let looked_up = gpu.upload(&self.looked_up(hashes))?;
+        let mut keys_and_values = gpu.zeros(hashes.tokens * self.kv.rows())?;
+        kv.apply(gpu, &looked_up, &mut keys_and_values)?;
+        let weight = gpu.upload(&self.weight)?;
+        let dim = self.weight.len() / self.copies;
+        let n = i32::try_from(dim).expect("rows fit in i32");
+        let config = LaunchConfig {
+            grid_dim: (
+                u32::try_from(COPIES).expect("copies fit in u32"),
+                u32::try_from(hashes.tokens).expect("tokens fit in u32"),
+                1,
+            ),
+            block_dim: (THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut launch = gpu.launcher(&kernels.engram_gate);
+        launch
+            .arg(streams)
+            .arg(&keys_and_values)
+            .arg(&weight)
+            .arg(&n)
+            .arg(&self.norm_eps)
+            .arg(&self.scale);
+        gpu.timed(c"engram_gate", 0, || {
+            // SAFETY: for each copy of each of `hashes.tokens` tokens the kernel reads and writes
+            // `dim` floats of its stream, and reads its key, the token's value and `dim` floats of
+            // `weight`, all of which the buffers hold.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })
     }
 
     /// The rows each token of `hashes` reads from the table, side by side.

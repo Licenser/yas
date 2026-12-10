@@ -2,7 +2,9 @@
 
 use crate::deepseek41::config::Config;
 use crate::gguf::{GgmlType, Gguf};
+use crate::gpu::Gpu;
 use crate::matrix::Matrix;
+use crate::weights::Weights;
 use std::path::Path;
 
 /// One file of reference results.
@@ -68,4 +70,12 @@ pub fn assert_close(got: &[f32], want: &[f32], tolerance: f32, what: &str) {
             "{what}[{i}]: got {g}, want {w}"
         );
     }
+}
+
+/// Moves `weights` that were read in onto `gpu`.
+pub fn onto<'a>(weights: &mut Weights<'a>, gpu: &'a Gpu) {
+    let Weights::Host(host) = weights else {
+        panic!("weights read in");
+    };
+    *weights = Weights::Gpu(gpu, gpu.matrix(&host.matrix()).unwrap());
 }

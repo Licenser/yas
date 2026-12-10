@@ -1,12 +1,23 @@
-use super::{HyperConnection, Mix, collapse};
+use super::{HyperConnection, Mix, collapse, expand_and_collapse};
 use crate::deepseek41::config::Hyper;
-use crate::deepseek41::fixture::{Reference, assert_close};
+use crate::deepseek41::fixture::{Reference, assert_close, onto};
+use crate::deepseek41::kernels::{COEFFICIENTS, Kernels};
 use crate::deepseek41::load::{Loader, Sublayer};
 use crate::gguf::GgmlType;
+use crate::gpu::Gpu;
 use crate::matrix::{Matrix, Resident};
+use crate::ops::{mean_square, rms_norm};
 use crate::weights::{Weights, read_in};
 use proptest::collection::vec;
 use proptest::prelude::*;
+use std::ops::Range;
+use std::sync::LazyLock;
+
+/// The GPU with the most memory, shared by the tests of this process.
+static GPU: LazyLock<Gpu> = LazyLock::new(|| Gpu::new(Gpu::roomiest().unwrap()).unwrap());
+
+/// The model's own kernels on [`GPU`].
+static KERNELS: LazyLock<Kernels<'static>> = LazyLock::new(|| Kernels::new(&GPU).unwrap());
 
 const COPIES: usize = 4;
 const DIM: usize = 8;
@@ -49,6 +60,56 @@ fn mixes_match_the_reference() {
             assert_close(&part(Mix::pre), &case("pre"), 1e-6, &what("pre"));
             assert_close(&part(Mix::post), &case("post"), 1e-6, &what("post"));
             assert_close(&part(Mix::comb), &case("comb"), 1e-6, &what("comb"));
+        }
+    }
+}
+
+/// The coefficients the GPU mixes from `streams`, [`COEFFICIENTS`] a token, `hyper`'s projection
+/// moved there.
+fn mixes_on_gpu(hyper: &mut HyperConnection, streams: &[f32]) -> Vec<f32> {
+    onto(hyper.weights_mut(), &GPU);
+    let width = hyper.weights_mut().cols();
+    let inverse_rms: Vec<f32> = (streams.chunks_exact(width))
+        .map(|stream| 1.0 / (mean_square(stream) + hyper.norm_eps).sqrt())
+        .collect();
+    let (streams, inverse_rms) = (
+        GPU.upload(streams).unwrap(),
+        GPU.upload(&inverse_rms).unwrap(),
+    );
+    let mixes = hyper.mix_on_gpu(&KERNELS, &streams, &inverse_rms).unwrap();
+    GPU.download(&mixes).unwrap()
+}
+
+/// The GPU turns every sublayer's streams into the coefficients the host mixes from them.
+#[test]
+fn mixes_on_the_gpu_match_the_reference() {
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    let reference = Reference::open("hyper.gguf");
+    let loader = Loader::new(tiny.gguf(), config.clone());
+    for layer in 0..config.layers.len() {
+        for (sublayer, kind) in [
+            (Sublayer::Attention, "attn"),
+            (Sublayer::FeedForward, "ffn"),
+        ] {
+            let mut hyper = loader.hyper(layer, sublayer).unwrap();
+            read_in(tiny.gguf(), [hyper.weights_mut()].into_iter()).unwrap();
+            let case = |part: &str| reference.floats(&format!("blk.{layer}.hc_{kind}.{part}"));
+            let mixes = mixes_on_gpu(&mut hyper, &case("input"));
+            let (mixes, []) = mixes.as_chunks::<COEFFICIENTS>() else {
+                panic!("whole mixes");
+            };
+            let part = |of: Range<usize>| -> Vec<f32> {
+                mixes
+                    .iter()
+                    .flat_map(|mix| &mix[of.clone()])
+                    .copied()
+                    .collect()
+            };
+            let what = |part: &str| format!("layer {layer} {kind} {part}");
+            assert_close(&part(0..4), &case("pre"), 1e-5, &what("pre"));
+            assert_close(&part(4..8), &case("post"), 1e-5, &what("post"));
+            assert_close(&part(8..COEFFICIENTS), &case("comb"), 1e-5, &what("comb"));
         }
     }
 }
@@ -101,7 +162,8 @@ fn expansions_match_the_reference() {
     assert_close(&out, &reference.floats("expand.output"), 1e-6, "expand");
 }
 
-/// A zero stream mixes by the base alone, and a closed `pre` gate still weighs its copy by `eps`.
+/// A zero stream mixes by the base alone, and a closed `pre` gate still weighs its copy by `eps`,
+/// on the host and on the GPU.
 #[test]
 fn a_zero_stream_mixes_by_the_base_alone() {
     let steps = [-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0];
@@ -109,7 +171,7 @@ fn a_zero_stream_mixes_by_the_base_alone() {
     let bytes = bytes(&weights);
     let project = Matrix::new(GgmlType::F32, &[(COPIES * DIM) as u64, 24], &bytes).unwrap();
     let base = [vec![-1000.0; COPIES], vec![0.0; 20]].concat();
-    let hyper = HyperConnection::new(
+    let mut hyper = HyperConnection::new(
         Weights::Host(Resident::copy(project)),
         base,
         [1.0; 3],
@@ -120,6 +182,15 @@ fn a_zero_stream_mixes_by_the_base_alone() {
     assert_eq!(mix.pre(), [1e-6; COPIES]);
     assert_eq!(mix.post(), [1.0; COPIES]);
     assert_close(mix.comb(), &[0.25; COPIES * COPIES], 1e-6, "comb");
+    let on_gpu = mixes_on_gpu(&mut hyper, &[0.0; COPIES * DIM]);
+    assert_eq!(on_gpu[..COPIES], [1e-6; COPIES]);
+    assert_eq!(on_gpu[COPIES..2 * COPIES], [1.0; COPIES]);
+    assert_close(
+        &on_gpu[2 * COPIES..],
+        &[0.25; COPIES * COPIES],
+        1e-6,
+        "comb on the GPU",
+    );
 }
 
 proptest! {
@@ -164,5 +235,68 @@ proptest! {
         for (got, want) in out.iter().zip(copy.repeat(COPIES)) {
             prop_assert!((got - want).abs() <= 1e-5 * want.abs().max(1.0), "{got} vs {want}");
         }
+    }
+}
+
+/// Tokens of `dim` floats a copy: their streams, coefficients, sublayer outputs, a norm's weights,
+/// and whether the outputs are added.
+fn expansions() -> impl Strategy<Value = (usize, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, bool)> {
+    (
+        1_usize..4,
+        prop::sample::select(vec![1_usize, 7, 64, 300]),
+        any::<bool>(),
+    )
+        .prop_flat_map(|(tokens, dim, added)| {
+            (
+                Just(dim),
+                vec(-10.0_f32..10.0, tokens * COPIES * dim),
+                vec(0.01_f32..2.0, tokens * COEFFICIENTS),
+                vec(-10.0_f32..10.0, tokens * dim),
+                vec(-2.0_f32..2.0, dim),
+                Just(added),
+            )
+        })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    /// On the GPU each token's streams take its sublayer output as `Mix::expand` adds it, then
+    /// collapse and normalize as the host does, with one over the new streams' root mean square.
+    #[test]
+    fn expansions_and_collapses_on_the_gpu_match_the_host(
+        (dim, streams, coefficients, outputs, weight, added) in expansions(),
+    ) {
+        let eps = 1e-6;
+        let width = COPIES * dim;
+        let mut want_streams = streams.clone();
+        let mut want_collapsed = vec![0.0; outputs.len()];
+        let mut want_inverse_rms = Vec::new();
+        let mut one = vec![0.0; dim];
+        for (token, stream) in want_streams.chunks_exact_mut(width).enumerate() {
+            let c = &coefficients[token * COEFFICIENTS..(token + 1) * COEFFICIENTS];
+            let mix = mix(&c[..COPIES], &c[COPIES..2 * COPIES], &c[2 * COPIES..]);
+            if added {
+                let residual = stream.to_vec();
+                mix.expand(&outputs[token * dim..(token + 1) * dim], &residual, stream);
+            }
+            collapse(stream, mix.pre(), &mut one);
+            rms_norm(&one, &weight, eps, &mut want_collapsed[token * dim..(token + 1) * dim]);
+            want_inverse_rms.push(1.0 / (mean_square(stream) + eps).sqrt());
+        }
+        let mut gpu_streams = GPU.upload(&streams).unwrap();
+        let outputs = GPU.upload(&outputs).unwrap();
+        let (collapsed, inverse_rms) = expand_and_collapse(
+            &KERNELS,
+            added.then_some(&outputs),
+            &mut gpu_streams,
+            &GPU.upload(&coefficients).unwrap(),
+            &GPU.upload(&weight).unwrap(),
+            eps,
+        )
+        .unwrap();
+        assert_close(&GPU.download(&gpu_streams).unwrap(), &want_streams, 1e-5, "streams");
+        assert_close(&GPU.download(&collapsed).unwrap(), &want_collapsed, 1e-4, "collapsed");
+        assert_close(&GPU.download(&inverse_rms).unwrap(), &want_inverse_rms, 1e-5, "inverse rms");
     }
 }

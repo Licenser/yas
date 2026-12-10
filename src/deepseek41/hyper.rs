@@ -5,8 +5,23 @@
 mod tests;
 
 use crate::deepseek41::config::Hyper;
+use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Kernels, THREADS};
+use crate::gpu::GpuError;
 use crate::ops::sigmoid;
 use crate::weights::Weights;
+use cudarc::driver::{CudaSlice, DeviceRepr, LaunchConfig, PushKernelArg};
+use std::ptr;
+
+/// What the coefficients kernel adds to a token's projected values, as its `HyperConstants`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Constants {
+    scale: [f32; 3],
+    base: [f32; COEFFICIENTS],
+}
+
+// SAFETY: floats alone, laid out as the kernel's `HyperConstants`.
+unsafe impl DeviceRepr for Constants {}
 
 /// The weights that derive a sublayer's coefficients from the stream it reads.
 #[derive(Debug)]
@@ -86,6 +101,72 @@ impl<'a> HyperConnection<'a> {
                 self.split(values.iter().map(|v| v * norm).collect())
             })
             .collect()
+    }
+
+    /// Each token's coefficients on the GPU of `kernels`, [`COEFFICIENTS`] a token as `mix` gives
+    /// them, from its streams in `streams` and one over their root mean square in `inverse_rms`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When the projection is not on the kernels' GPU, the streams have other than [`COPIES`]
+    /// copies, or `streams` is not one stream for each of `inverse_rms`.
+    pub fn mix_on_gpu(
+        &self,
+        kernels: &Kernels,
+        streams: &CudaSlice<f32>,
+        inverse_rms: &CudaSlice<f32>,
+    ) -> Result<CudaSlice<f32>, GpuError> {
+        let Weights::Gpu(gpu, project) = &self.project else {
+            panic!("the projection is on a GPU");
+        };
+        assert!(
+            ptr::eq(*gpu, kernels.gpu),
+            "the projection is on the kernels' GPU"
+        );
+        assert_eq!(self.sizes.copies, COPIES, "the kernels' copies");
+        let tokens = inverse_rms.len();
+        assert_eq!(
+            streams.len(),
+            tokens * self.project.cols(),
+            "a stream a token"
+        );
+        let mut values = gpu.zeros(tokens * COEFFICIENTS)?;
+        project.apply(gpu, streams, &mut values)?;
+        let constants = Constants {
+            scale: self.scale,
+            base: self
+                .base
+                .as_slice()
+                .try_into()
+                .expect("a base for each coefficient"),
+        };
+        let iterations = i32::try_from(self.sizes.iterations).expect("iterations fit in i32");
+        let count = i32::try_from(tokens).expect("tokens fit in i32");
+        let threads = u32::try_from(16 * tokens).expect("tokens fit in u32");
+        let config = LaunchConfig {
+            grid_dim: (threads.div_ceil(THREADS), 1, 1),
+            block_dim: (THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut launch = gpu.launcher(&kernels.hyper_coefficients);
+        launch
+            .arg(&mut values)
+            .arg(inverse_rms)
+            .arg(&constants)
+            .arg(&self.sizes.eps)
+            .arg(&iterations)
+            .arg(&count);
+        gpu.timed(c"hyper_coefficients", 0, || {
+            // SAFETY: the kernel reads and writes `COEFFICIENTS` floats of `values` and reads one
+            // float of `inverse_rms` for each of `count` tokens, which the buffers hold.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })?;
+        Ok(values)
     }
 
     /// Turns projected values into coefficients: gates for `pre` and `post`, and for `comb` a
@@ -205,4 +286,74 @@ pub fn collapse(stream: &[f32], pre: &[f32], out: &mut [f32]) {
             *out += weight * value;
         }
     }
+}
+
+/// On the GPU of `kernels`: adds each token's sublayer `output` to its `streams` as its
+/// `coefficients` give, when there is an output; then collapses the streams by the same
+/// coefficients' `pre`, normalized and scaled by `weight`. Gives the collapsed rows, and one over the
+/// root mean square of each token's streams.
+///
+/// # Errors
+///
+/// [`GpuError::Driver`] when the GPU cannot do the work.
+///
+/// # Panics
+///
+/// When the buffers are not [`COPIES`] streams of `weight`'s length, one output and
+/// [`COEFFICIENTS`] coefficients a token, or a token's floats exceed the kernel's shared memory.
+pub fn expand_and_collapse(
+    kernels: &Kernels,
+    output: Option<&CudaSlice<f32>>,
+    streams: &mut CudaSlice<f32>,
+    coefficients: &CudaSlice<f32>,
+    weight: &CudaSlice<f32>,
+    eps: f32,
+) -> Result<(CudaSlice<f32>, CudaSlice<f32>), GpuError> {
+    let gpu = kernels.gpu;
+    let dim = weight.len();
+    let tokens = coefficients.len() / COEFFICIENTS;
+    assert_eq!(coefficients.len(), tokens * COEFFICIENTS, "whole tokens");
+    assert_eq!(
+        streams.len(),
+        tokens * COPIES * dim,
+        "the streams of each token"
+    );
+    assert!(
+        output.is_none_or(|o| o.len() == tokens * dim),
+        "an output a token"
+    );
+    let mut collapsed = gpu.zeros(tokens * dim)?;
+    let mut inverse_rms = gpu.zeros(tokens)?;
+    let shared = u32::try_from(dim * size_of::<f32>()).expect("a row fits in u32");
+    assert!(
+        shared <= 48 << 10,
+        "a token's collapsed row fits in shared memory"
+    );
+    let config = LaunchConfig {
+        grid_dim: (u32::try_from(tokens).expect("tokens fit in u32"), 1, 1),
+        block_dim: (THREADS, 1, 1),
+        shared_mem_bytes: shared,
+    };
+    let (n, null) = (i32::try_from(dim).expect("rows fit in i32"), 0_u64);
+    let mut launch = gpu.launcher(&kernels.hyper_post_collapse);
+    match output {
+        Some(output) => launch.arg(output),
+        None => launch.arg(&null),
+    };
+    launch
+        .arg(streams)
+        .arg(coefficients)
+        .arg(weight)
+        .arg(&mut collapsed)
+        .arg(&mut inverse_rms)
+        .arg(&n)
+        .arg(&eps);
+    gpu.timed(c"hyper_post_collapse", 0, || {
+        // SAFETY: the kernel reads a token's output, when given, its coefficients and `dim`
+        // floats of `weight`; reads and writes its streams; and writes its collapsed row and one
+        // float of `inverse_rms`, for each of `tokens` tokens, which the buffers hold.
+        unsafe { launch.launch(config) }?;
+        Ok(())
+    })?;
+    Ok((collapsed, inverse_rms))
 }
