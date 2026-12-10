@@ -19,9 +19,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 const MATRIX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matrix.fatbin"));
 
 /// The kernels of `kernels/matrix.cu`, by the type of the matrices they read.
-const MATRIX_KERNELS: [(GgmlType, &CStr); 2] = [
+const MATRIX_KERNELS: [(GgmlType, &CStr); 3] = [
     (GgmlType::F32, c"matrix_f32"),
     (GgmlType::BF16, c"matrix_bf16"),
+    (GgmlType::Q8_0, c"matrix_q8_0"),
 ];
 
 /// Rows a block of a matrix kernel computes, a warp each.

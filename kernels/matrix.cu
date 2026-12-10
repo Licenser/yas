@@ -1,5 +1,7 @@
 // Products of a matrix with tokens: a warp per row, each lane taking every 32nd column.
 
+#include <cuda_fp16.h>
+
 #include <cstddef>
 #include <cstdint>
 
@@ -58,4 +60,26 @@ extern "C" __global__ void matrix_bf16(const uint16_t* w, const float* x, float*
     }
     const uint16_t* values = w + static_cast<size_t>(row) * cols;
     products([=](int col) { return from_bf16(values[col]); }, row, x, out, rows, cols, tokens);
+}
+
+// 32 values: a scale, then each value's level.
+struct BlockQ8_0 {
+    __half d;
+    int8_t qs[32];
+};
+static_assert(sizeof(BlockQ8_0) == 34, "a Q8_0 block is 34 bytes");
+
+extern "C" __global__ void matrix_q8_0(const BlockQ8_0* w, const float* x, float* out, int rows,
+                                       int cols, int tokens) {
+    const int row = warp_row();
+    if (row >= rows) {
+        return;
+    }
+    const BlockQ8_0* blocks = w + static_cast<size_t>(row) * (cols / 32);
+    products(
+        [=](int col) {
+            const BlockQ8_0& block = blocks[col / 32];
+            return __half2float(block.d) * block.qs[col % 32];
+        },
+        row, x, out, rows, cols, tokens);
 }

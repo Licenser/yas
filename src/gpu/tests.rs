@@ -1,9 +1,10 @@
 use super::{Gpu, GpuError, Timing, monotonic_ns};
 use crate::gguf::GgmlType;
 use crate::matrix::Matrix;
-use half::bf16;
-use proptest::collection::vec;
+use half::{bf16, f16};
 use proptest::prelude::*;
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
 use std::sync::LazyLock;
 use std::thread;
 use std::time::Duration;
@@ -23,6 +24,33 @@ fn encoded(kind: GgmlType, values: &[f32]) -> Vec<u8> {
     }
 }
 
+/// Byte offsets of the f16 scales in a block of `kind`, which must stay finite.
+fn scales(kind: GgmlType) -> &'static [usize] {
+    match kind {
+        GgmlType::Q8_0 => &[0],
+        other => panic!("no scales known for {other:?}"),
+    }
+}
+
+/// `rows` rows of `cols` values of `kind` drawn from `rng`: floats spread over magnitudes, or
+/// random blocks whose scales lie within ±1.
+fn drawn(kind: GgmlType, rows: usize, cols: usize, rng: &mut StdRng) -> Vec<u8> {
+    let layout = kind.layout().unwrap();
+    if layout.block == 1 {
+        let mut value = || rng.random_range(-1.0..1.0) * 2.0_f32.powi(rng.random_range(-4..5));
+        return encoded(kind, &(0..rows * cols).map(|_| value()).collect::<Vec<_>>());
+    }
+    let mut bytes = vec![0; rows * cols / layout.block * layout.bytes];
+    rng.fill(&mut bytes[..]);
+    for block in bytes.chunks_exact_mut(layout.bytes) {
+        for &at in scales(kind) {
+            let scale = f16::from_f32(rng.random_range(-1.0..1.0));
+            block[at..at + 2].copy_from_slice(&scale.to_le_bytes());
+        }
+    }
+    bytes
+}
+
 /// The GPU's products of `matrix` with `x`.
 fn on_gpu(matrix: &Matrix, x: &[f32]) -> Vec<f32> {
     let gpu = &*GPU;
@@ -34,7 +62,11 @@ fn on_gpu(matrix: &Matrix, x: &[f32]) -> Vec<f32> {
 }
 
 fn kind() -> impl Strategy<Value = GgmlType> {
-    prop_oneof![Just(GgmlType::F32), Just(GgmlType::BF16)]
+    prop_oneof![
+        Just(GgmlType::F32),
+        Just(GgmlType::BF16),
+        Just(GgmlType::Q8_0)
+    ]
 }
 
 proptest! {
@@ -45,24 +77,30 @@ proptest! {
     #[test]
     fn products_match_the_cpus(
         kind in kind(),
-        (rows, cols, tokens) in (1..300_usize, 1..200_usize, 1..5_usize),
-        seed in vec(-1.0_f32..1.0, 64),
+        (rows, wanted, tokens) in (1..300_usize, 1..300_usize, 1..5_usize),
+        seed in any::<u64>(),
     ) {
-        // Values spread over magnitudes, from the seed, so the sizes stay free to shrink.
-        let value = |i: usize| seed[i % 64] * [1.0, 2.0, 3.0, 5.0, 8.0, 13.0, 21.0][i % 7];
-        let bytes = encoded(kind, &(0..rows * cols).map(value).collect::<Vec<_>>());
+        let block = kind.layout().unwrap().block;
+        let cols = wanted.div_ceil(block) * block;
+        let mut rng = StdRng::seed_from_u64(seed);
+        let bytes = drawn(kind, rows, cols, &mut rng);
         let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
         let matrix = Matrix::new(kind, &dims, &bytes).unwrap();
-        let x: Vec<f32> = (0..tokens * cols).map(|i| value(i + 13)).collect();
+        let x: Vec<f32> = (0..tokens * cols).map(|_| rng.random_range(-1.0..1.0)).collect();
         let mut want = vec![0.0; tokens * rows];
         matrix.apply(&x, &mut want);
         let got = on_gpu(&matrix, &x);
+        // A sum of `cols` products, in any order, is within `cols` roundings of the products'
+        // magnitude of the exact sum; the decoding rounds twice more at most.
+        let roundings = f64::from(u32::try_from(cols + 2).unwrap()) * f64::from(f32::EPSILON);
+        let mut row = vec![0.0; cols];
         for (i, (got, want)) in got.iter().zip(&want).enumerate() {
             let (t, r) = (i / rows, i % rows);
-            let mut row = vec![0.0; cols];
             matrix.row(r, &mut row);
-            let scale: f32 = row.iter().zip(&x[t * cols..]).map(|(w, x)| (w * x).abs()).sum();
-            prop_assert!((got - want).abs() <= 1e-6 * scale.max(1.0), "{i}: {got} against {want}");
+            let products = row.iter().zip(&x[t * cols..]);
+            let magnitude: f64 = products.map(|(w, x)| f64::from((w * x).abs())).sum();
+            let off = f64::from((got - want).abs());
+            prop_assert!(off <= roundings * magnitude, "{i}: {got} against {want}");
         }
     }
 }
