@@ -3,10 +3,15 @@ use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::Loader;
 use crate::gguf::GgmlType;
+use crate::gpu::{Bytes, Gpu};
 use crate::matrix::Matrix;
 use crate::weights::Weights;
 use proptest::collection::vec;
 use proptest::prelude::*;
+use std::sync::LazyLock;
+
+/// The GPU with the most memory, shared by the tests of this process.
+static GPU: LazyLock<Gpu> = LazyLock::new(|| Gpu::new(Gpu::roomiest().unwrap()).unwrap());
 
 /// Layer `layer` of the tiny model.
 fn layer<'a>(tiny: &'a Reference, config: &Config, layer: usize) -> Moe<'a> {
@@ -60,6 +65,58 @@ fn outputs_match_the_reference() {
         let input = reference.floats(&format!("moe.{i}.input"));
         let mut out = vec![0.0; input.len()];
         layer(&tiny, &config, i).apply(&input, &mut out);
+        assert_close(
+            &out,
+            &reference.floats(&format!("moe.{i}.output")),
+            2e-6,
+            &format!("layer {i}"),
+        );
+    }
+}
+
+#[test]
+fn experts_go_to_the_gpu_in_order_while_they_fit() {
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    // A routed expert of the tiny model is three BF16 matrices.
+    let expert = 3 * config.dim * config.moe.hidden * 2;
+    let mut moe = layer(&tiny, &config, 0);
+    let mut room = Bytes(2 * expert + expert / 2);
+    moe.place_experts(&GPU, &mut room).unwrap();
+    let placed: Vec<bool> = moe
+        .experts
+        .iter()
+        .map(|e| format!("{e:?}").matches("GpuMatrix").count() == 3)
+        .collect();
+    let mut want = vec![false; config.moe.experts];
+    want[..2].fill(true);
+    assert_eq!(placed, want);
+    assert_eq!(room, Bytes(expert / 2));
+    assert!(!format!("{:?}", moe.shared).contains("GpuMatrix"));
+}
+
+#[test]
+fn an_expert_of_a_type_without_a_kernel_stays_on_the_host() {
+    let bytes = [0; 8];
+    let matrix = || Weights::Host(Matrix::new(GgmlType::F16, &[2, 2], &bytes).unwrap());
+    let mut expert = Expert::new(matrix(), matrix(), matrix(), 0.0);
+    let mut room = Bytes(1000);
+    expert.place(&GPU, &mut room).unwrap();
+    assert!(!format!("{expert:?}").contains("GpuMatrix"));
+    assert_eq!(room, Bytes(1000));
+}
+
+#[test]
+fn experts_on_the_gpu_give_the_references_outputs() {
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    let reference = Reference::open("moe.gguf");
+    for i in 0..config.layers.len() {
+        let mut moe = layer(&tiny, &config, i);
+        moe.place_experts(&GPU, &mut Bytes(usize::MAX)).unwrap();
+        let input = reference.floats(&format!("moe.{i}.input"));
+        let mut out = vec![0.0; input.len()];
+        moe.apply(&input, &mut out);
         assert_close(
             &out,
             &reference.floats(&format!("moe.{i}.output")),

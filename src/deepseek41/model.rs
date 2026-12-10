@@ -11,7 +11,7 @@ use crate::deepseek41::hyper::{HyperConnection, Mix, collapse};
 use crate::deepseek41::load::{LoadError, Loader, Sublayer};
 use crate::deepseek41::moe::Moe;
 use crate::gguf::Gguf;
-use crate::gpu::Gpu;
+use crate::gpu::{Bytes, Gpu};
 use crate::matrix::Matrix;
 use crate::ops::rms_norm;
 use crate::probes;
@@ -28,6 +28,9 @@ pub struct Model<'a> {
     head: Weights<'a>,
     ngrams: Option<NgramHash>,
 }
+
+/// GPU memory the routed experts leave free, for the tokens and products of each multiplication.
+const SPARE: Bytes = Bytes(2 << 30);
 
 /// One layer: the engram's lookup where the layer has one, then attention and the experts, each
 /// between hyper-connections.
@@ -54,7 +57,8 @@ pub struct Sequence {
 
 impl<'a> Model<'a> {
     /// The model in `gguf`, which `config` describes, with the weights it multiplies on `gpu`
-    /// where it has one.
+    /// where it has one: all but the routed experts, then as many of those as fit, from the first
+    /// layer on.
     ///
     /// # Errors
     ///
@@ -82,10 +86,26 @@ impl<'a> Model<'a> {
                 moe: loader.moe(layer)?,
             })
         };
-        let blocks = (0..config.layers.len())
+        let mut blocks: Vec<Block> = (0..config.layers.len())
             .map(block)
             .collect::<Result<_, LoadError>>()?;
         let (norm, head) = loader.head()?;
+        if let Some(gpu) = gpu {
+            let failed = |layer| {
+                move |source| LoadError::Gpu {
+                    name: format!("blk.{layer}.ffn_*_exps.weight"),
+                    source,
+                }
+            };
+            let free = gpu.free().map_err(failed(0))?;
+            let mut room = Bytes(free.0.saturating_sub(SPARE.0));
+            for block in &mut blocks {
+                block
+                    .moe
+                    .place_experts(gpu, &mut room)
+                    .map_err(failed(block.layer))?;
+            }
+        }
         Ok(Self {
             embedding: loader.embedding()?,
             blocks,

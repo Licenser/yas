@@ -5,6 +5,7 @@
 mod tests;
 
 use crate::deepseek41::config;
+use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::probes;
 use crate::weights::Weights;
 
@@ -140,6 +141,33 @@ impl<'a> Expert<'a> {
         }
     }
 
+    /// Moves the expert onto `gpu` when it is in host memory, `gpu` has kernels for its types and
+    /// it fits in `room`, which it then takes from.
+    fn place(&mut self, gpu: &'a Gpu, room: &mut Bytes) -> Result<(), GpuError> {
+        let [Some(gate), Some(up), Some(down)] =
+            [&self.gate, &self.up, &self.down].map(Weights::on_host)
+        else {
+            return Ok(());
+        };
+        let size = Bytes(gate.bytes().len() + up.bytes().len() + down.bytes().len());
+        if size > *room {
+            return Ok(());
+        }
+        let copies = (gpu.matrix(&gate), gpu.matrix(&up), gpu.matrix(&down));
+        let (gate, up, down) = match copies {
+            (Ok(gate), Ok(up), Ok(down)) => (gate, up, down),
+            (Err(GpuError::Unsupported(_)), ..)
+            | (_, Err(GpuError::Unsupported(_)), _)
+            | (.., Err(GpuError::Unsupported(_))) => return Ok(()),
+            (Err(err), ..) | (_, Err(err), _) | (.., Err(err)) => return Err(err),
+        };
+        self.gate = Weights::Gpu(gpu, gate);
+        self.up = Weights::Gpu(gpu, up);
+        self.down = Weights::Gpu(gpu, down);
+        room.0 -= size.0;
+        Ok(())
+    }
+
     /// Writes into `out` each token's output, scaled by its entry in `weights`.
     ///
     /// # Panics
@@ -193,6 +221,18 @@ impl<'a> Moe<'a> {
             experts,
             shared,
         }
+    }
+
+    /// Moves the routed experts onto `gpu`, in order, each that fits in what is left of `room`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError`] when an expert cannot be copied to the GPU.
+    pub fn place_experts(&mut self, gpu: &'a Gpu, room: &mut Bytes) -> Result<(), GpuError> {
+        for expert in &mut self.experts {
+            expert.place(gpu, room)?;
+        }
+        Ok(())
     }
 
     /// Writes into `out` the experts' weighted outputs for each token of `x`, plus the shared one.

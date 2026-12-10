@@ -100,9 +100,11 @@ fn a_model_on_the_gpu_gives_the_references_logits() {
     let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
     let tiny = Reference::open("tiny.gguf");
     let model = Model::load(tiny.gguf(), tiny.config(), Some(&gpu)).unwrap();
+    let shown = format!("{model:?}");
+    assert!(shown.contains("GpuMatrix"), "weights on the GPU");
     assert!(
-        format!("{model:?}").contains("GpuMatrix"),
-        "weights on the GPU"
+        !shown.contains("Host("),
+        "every multiplied weight on the GPU"
     );
     let reference = Reference::open("model.gguf");
     let want = reference.floats("model.logits");

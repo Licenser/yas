@@ -106,6 +106,16 @@ impl Gpu {
             .find(|kernel| kernel.kind == kind)
     }
 
+    /// The memory still free on the GPU.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when CUDA cannot tell.
+    pub fn free(&self) -> Result<Bytes, GpuError> {
+        let (free, _) = self.stream.context().mem_get_info()?;
+        Ok(Bytes(free))
+    }
+
     /// The ordinal of the GPU with the most memory.
     ///
     /// # Errors
@@ -220,6 +230,10 @@ impl Gpu {
 fn le_bytes(words: &[u64]) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_le_bytes()).collect()
 }
+
+/// An amount of memory, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Bytes(pub usize);
 
 /// Events that record the time the GPU reaches them.
 const TIMED: Option<CUevent_flags> = Some(CUevent_flags::CU_EVENT_DEFAULT);

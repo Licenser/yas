@@ -16,7 +16,16 @@ pub enum Weights<'a> {
     Gpu(&'a Gpu, GpuMatrix),
 }
 
-impl Weights<'_> {
+impl<'a> Weights<'a> {
+    /// The matrix, when it is in host memory.
+    #[must_use]
+    pub fn on_host(&self) -> Option<Matrix<'a>> {
+        match self {
+            Self::Host(matrix) => Some(*matrix),
+            Self::Gpu(..) => None,
+        }
+    }
+
     /// How many outputs a token gets.
     #[must_use]
     pub fn rows(&self) -> usize {

@@ -91,7 +91,7 @@ impl<'a> Loader<'a> {
     }
 
     /// The loader, placing the weights the model multiplies on `gpu` where it has a kernel for
-    /// their type; the routed experts stay on the host, for the CPU's workers.
+    /// their type; the routed experts stay in host memory, for the model to place.
     #[must_use]
     pub fn onto(self, gpu: &'a Gpu) -> Self {
         Self {
@@ -299,7 +299,7 @@ impl<'a> Loader<'a> {
         let ups = stacked("up", dim, sizes.hidden)?;
         let downs = stacked("down", sizes.hidden, dim)?;
         let experts = gates.into_iter().zip(ups).zip(downs);
-        // The routed experts stay where the CPU's workers multiply them.
+        // The model moves the routed experts that fit onto its GPU once the rest is placed.
         let experts = experts.map(|((gate, up), down)| {
             let [gate, up, down] = [gate, up, down].map(Weights::Host);
             Expert::new(gate, up, down, limits.swiglu_limit)
