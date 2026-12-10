@@ -91,9 +91,9 @@ proptest! {
     // Each case starts kernels on the GPU.
     #![proptest_config(ProptestConfig::with_cases(32))]
 
-    /// The GPU's products are the CPU's, up to the order the sums are taken in.
+    /// The GPU's products are the decoded rows' dot products, up to f32 rounding.
     #[test]
-    fn products_match_the_cpus(
+    fn products_are_the_decoded_dot_products(
         kind in kind(),
         (rows, wanted) in (1..300_usize, 1..300_usize),
         // Decoding multiplies a single token, so half the cases do.
@@ -107,8 +107,6 @@ proptest! {
         let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
         let matrix = Matrix::new(kind, &dims, &bytes).unwrap();
         let x: Vec<f32> = (0..tokens * cols).map(|_| rng.random_range(-1.0..1.0)).collect();
-        let mut want = vec![0.0; tokens * rows];
-        matrix.apply(&x, &mut want);
         let got = on_gpu(&matrix, &x);
         // A sum of `cols` products, in any order, is within `cols` roundings of the products'
         // magnitude of the exact sum; the decoding rounds twice more at most.
@@ -117,11 +115,12 @@ proptest! {
         for r in 0..rows {
             matrix.row(r, &mut row);
             for (t, token) in x.chunks_exact(cols).enumerate() {
-                let (got, want) = (got[t * rows + r], want[t * rows + r]);
-                let products = row.iter().zip(token);
-                let magnitude: f64 = products.map(|(w, x)| f64::from((w * x).abs())).sum();
-                let off = f64::from((got - want).abs());
-                prop_assert!(off <= roundings * magnitude, "{t}, {r}: {got} against {want}");
+                let got = f64::from(got[t * rows + r]);
+                let terms = row.iter().zip(token).map(|(w, x)| f64::from(*w) * f64::from(*x));
+                let exact: f64 = terms.clone().sum();
+                let magnitude: f64 = terms.map(f64::abs).sum();
+                let off = (got - exact).abs();
+                prop_assert!(off <= roundings * magnitude, "{t}, {r}: {got} against {exact}");
             }
         }
     }

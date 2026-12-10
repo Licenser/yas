@@ -1,6 +1,7 @@
 use super::{Matrix, MatrixError};
 use crate::gguf::GgmlType;
 use crate::quant::dequantize;
+use crate::quant::int8::{self, BLOCK, Q8Token};
 use half::{bf16, f16};
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -92,6 +93,35 @@ proptest! {
             let mut alone = vec![0.0; rows];
             matrix.apply(token, &mut alone);
             prop_assert_eq!(alone, expected);
+        }
+    }
+
+    /// Rows with an integer product multiply each token quantized to 8 bits.
+    #[test]
+    fn integer_rows_multiply_quantized_tokens(
+        (kind, rows, blocks, bytes, x) in (
+            prop_oneof![Just(GgmlType::IQ2_XXS), Just(GgmlType::IQ2_XS), Just(GgmlType::IQ1_M)],
+            1_usize..5,
+            1_usize..3,
+            1_usize..4,
+        )
+            .prop_flat_map(|(kind, rows, blocks, tokens)| {
+                let size = rows * blocks * kind.layout().unwrap().bytes;
+                (Just(kind), Just(rows), Just(blocks), vec(any::<u8>(), size), vec(-2.0_f32..2.0, tokens * blocks * BLOCK))
+            }),
+    ) {
+        let cols = blocks * BLOCK;
+        let matrix = Matrix::new(kind, &dims(rows, cols), &bytes).unwrap();
+        let mut out = vec![f32::NAN; x.len() / cols * rows];
+        matrix.apply(&x, &mut out);
+        let product = int8::product(kind).unwrap();
+        for (t, token) in x.chunks_exact(cols).enumerate() {
+            let token = Q8Token::new(token);
+            for (r, row) in bytes.chunks_exact(bytes.len() / rows).enumerate() {
+                let mut alone = [f32::NAN];
+                product(row, std::slice::from_ref(&token), &mut alone);
+                prop_assert_eq!(out[t * rows + r].to_bits(), alone[0].to_bits(), "token {} row {}", t, r);
+            }
         }
     }
 

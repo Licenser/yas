@@ -1,0 +1,134 @@
+use super::{BLOCK, GROUP, Q8Token, product};
+use crate::gguf::GgmlType;
+use crate::quant::dequantize;
+use half::f16;
+use proptest::collection::vec;
+use proptest::prelude::*;
+use std::ops::Range;
+
+/// The kinds with an integer product.
+const KINDS: [GgmlType; 3] = [GgmlType::IQ2_XXS, GgmlType::IQ2_XS, GgmlType::IQ1_M];
+
+/// Activations spread over magnitudes, in `blocks` whole blocks.
+fn activations(blocks: usize) -> impl Strategy<Value = Vec<f32>> {
+    let value = (-1.0_f32..1.0, -8_i32..8).prop_map(|(v, e)| v * 2.0_f32.powi(e));
+    vec(value, blocks * BLOCK)
+}
+
+/// `bytes`, blocks of `kind`, with each super-block scale set to `scale`.
+fn scaled(kind: GgmlType, mut bytes: Vec<u8>, scale: f16) -> Vec<u8> {
+    let size = kind.layout().unwrap().bytes;
+    for block in bytes.chunks_exact_mut(size) {
+        if kind == GgmlType::IQ1_M {
+            // The scale's four nibbles top the block's last four 16-bit words.
+            for i in 0..4 {
+                let at = 48 + 2 * i;
+                let word = u16::from_le_bytes([block[at], block[at + 1]]) & 0x0FFF;
+                let word = word | (scale.to_bits() >> (4 * i) & 0xF) << 12;
+                block[at..at + 2].copy_from_slice(&word.to_le_bytes());
+            }
+        } else {
+            block[..2].copy_from_slice(&scale.to_le_bytes());
+        }
+    }
+    bytes
+}
+
+/// A kind with an integer product, a row of it with a scale within ±1, and tokens as long.
+fn case(tokens: Range<usize>) -> impl Strategy<Value = (GgmlType, Vec<u8>, Vec<Q8Token>)> {
+    (prop::sample::select(&KINDS[..]), 1_usize..4).prop_flat_map(move |(kind, blocks)| {
+        let size = blocks * kind.layout().unwrap().bytes;
+        (
+            Just(kind),
+            (vec(any::<u8>(), size), -1.0_f32..1.0)
+                .prop_map(move |(bytes, scale)| scaled(kind, bytes, f16::from_f32(scale))),
+            vec(
+                activations(blocks).prop_map(|x| Q8Token::new(&x)),
+                tokens.clone(),
+            ),
+        )
+    })
+}
+
+/// The values `token` stands for.
+fn decoded(token: &Q8Token) -> Vec<f32> {
+    let (values, _) = token.values.as_chunks::<BLOCK>();
+    values
+        .iter()
+        .zip(&token.scales)
+        .flat_map(|(values, scale)| values.iter().map(move |q| f32::from(*q) * scale))
+        .collect()
+}
+
+proptest! {
+    /// Each value quantizes to its block's nearest step, and the block's largest magnitude to 127.
+    #[test]
+    fn values_round_to_the_nearest_step(x in (1_usize..4).prop_flat_map(activations)) {
+        let token = Q8Token::new(&x);
+        let (values, _) = token.values.as_chunks::<BLOCK>();
+        for ((x, values), &scale) in x.as_chunks::<BLOCK>().0.iter().zip(values).zip(&token.scales) {
+            let max = x.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+            prop_assert_eq!(scale.to_bits(), (max / 127.0).to_bits());
+            prop_assert_eq!(values.iter().map(|q| q.unsigned_abs()).max(), Some(127));
+            for (x, q) in x.iter().zip(values) {
+                let off = (f32::from(*q) * scale - x).abs();
+                prop_assert!(off <= 0.5 * scale + 4.0 * f32::EPSILON * max, "{x} as {q} × {scale}");
+            }
+        }
+    }
+
+    /// A row's integer product with each token is its decoded values' dot product with the
+    /// values the token stands for, to within f32 rounding.
+    #[test]
+    fn products_are_the_decoded_dot_products((kind, row, tokens) in case(1..3 * GROUP)) {
+        let mut got = vec![f32::NAN; tokens.len()];
+        product(kind).unwrap()(&row, &tokens, &mut got);
+        let mut weights = vec![0.0; tokens[0].values.len()];
+        dequantize(kind, &row, &mut weights).unwrap();
+        for (t, (token, got)) in tokens.iter().zip(got).enumerate() {
+            let terms = weights.iter().zip(decoded(token)).map(|(w, x)| f64::from(*w) * f64::from(x));
+            let exact: f64 = terms.clone().sum();
+            let magnitude: f64 = terms.map(f64::abs).sum();
+            let off = (f64::from(got) - exact).abs();
+            prop_assert!(off <= 8.0 * f64::from(f32::EPSILON) * magnitude, "{kind} token {t}: {got} vs {exact}");
+        }
+    }
+
+    /// Tokens never mix: a row's products with many tokens are each token's alone, bit for bit.
+    #[test]
+    fn tokens_are_independent((kind, row, tokens) in case(1..3 * GROUP)) {
+        let product = product(kind).unwrap();
+        let mut together = vec![f32::NAN; tokens.len()];
+        product(&row, &tokens, &mut together);
+        for (token, together) in tokens.iter().zip(together) {
+            let mut alone = [f32::NAN];
+            product(&row, std::slice::from_ref(token), &mut alone);
+            prop_assert_eq!(alone[0].to_bits(), together.to_bits());
+        }
+    }
+}
+
+#[test]
+fn zeros_quantize_to_zeros() {
+    let token = Q8Token::new(&[0.0; 2 * BLOCK]);
+    assert_eq!(token.scales, [0.0; 2]);
+    assert!(token.values.iter().all(|q| *q == 0));
+}
+
+#[test]
+#[should_panic(expected = "whole")]
+fn tokens_are_whole_blocks() {
+    let _ = Q8Token::new(&[1.0; BLOCK + 1]);
+}
+
+#[test]
+fn kinds_without_an_integer_product_have_none() {
+    for kind in [
+        GgmlType::F32,
+        GgmlType::Q8_0,
+        GgmlType::Q5_K,
+        GgmlType::Q6_K,
+    ] {
+        assert!(product(kind).is_none(), "{kind}");
+    }
+}

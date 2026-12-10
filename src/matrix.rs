@@ -6,6 +6,7 @@ mod tests;
 use crate::gguf::GgmlType;
 use crate::ops::dot;
 use crate::probes;
+use crate::quant::int8::{self, Product, Q8Token};
 use crate::quant::{Decode, decoder};
 use rayon::prelude::*;
 use std::cell::RefCell;
@@ -24,6 +25,7 @@ thread_local! {
 pub struct Matrix<'a> {
     kind: GgmlType,
     decode: Decode,
+    product: Option<Product>,
     rows: usize,
     cols: usize,
     row_bytes: usize,
@@ -115,6 +117,7 @@ impl<'a> Matrix<'a> {
         let all = Self {
             kind,
             decode,
+            product: int8::product(kind),
             rows: total,
             cols: blocks * layout.block,
             row_bytes,
@@ -160,7 +163,8 @@ impl<'a> Matrix<'a> {
     }
 
     /// Multiplies each token in `x`, `cols` values each, by the matrix into `out`, `rows` each;
-    /// the rows are spread over the global thread pool.
+    /// the rows are spread over the global thread pool. Kinds with an integer product multiply
+    /// the tokens quantized to 8 bits.
     ///
     /// # Panics
     ///
@@ -184,9 +188,38 @@ impl<'a> Matrix<'a> {
         probes::matrix_done(self.rows);
     }
 
-    /// Fills `out` with each row's products, one per token, in tasks of consecutive rows.
+    /// Fills `out` with each row's products, one per token.
     fn by_row(&self, x: &[f32], out: &mut [f32]) {
-        let tokens = x.len() / self.cols;
+        if let Some(product) = self.product {
+            let tokens: Vec<Q8Token> = x.chunks_exact(self.cols).map(Q8Token::new).collect();
+            self.in_tasks(tokens.len(), out, |r, products| {
+                product(
+                    &self.bytes[r * self.row_bytes..(r + 1) * self.row_bytes],
+                    &tokens,
+                    products,
+                );
+            });
+        } else {
+            self.in_tasks(x.len() / self.cols, out, |r, products| {
+                ROW.with_borrow_mut(|row| {
+                    row.resize(self.cols, 0.0);
+                    self.row(r, row);
+                    for (out, token) in products.iter_mut().zip(x.chunks_exact(self.cols)) {
+                        *out = dot(row, token);
+                    }
+                });
+            });
+        }
+    }
+
+    /// Fills `out`, `tokens` products per row, with `products` of each row, in tasks of
+    /// consecutive rows.
+    fn in_tasks(
+        &self,
+        tokens: usize,
+        out: &mut [f32],
+        products: impl Fn(usize, &mut [f32]) + Sync,
+    ) {
         let rows_per_task = self
             .rows
             .div_ceil(rayon::current_num_threads() * TASKS_PER_THREAD);
@@ -195,15 +228,9 @@ impl<'a> Matrix<'a> {
             .for_each(|(task, out)| {
                 let (first, count) = (task * rows_per_task, out.len() / tokens);
                 probes::rows_start(first, count, count * self.row_bytes);
-                ROW.with_borrow_mut(|row| {
-                    row.resize(self.cols, 0.0);
-                    for (i, products) in out.chunks_exact_mut(tokens).enumerate() {
-                        self.row(task * rows_per_task + i, row);
-                        for (product, token) in products.iter_mut().zip(x.chunks_exact(self.cols)) {
-                            *product = dot(row, token);
-                        }
-                    }
-                });
+                for (i, out) in out.chunks_exact_mut(tokens).enumerate() {
+                    products(first + i, out);
+                }
                 probes::rows_done(first);
             });
     }
