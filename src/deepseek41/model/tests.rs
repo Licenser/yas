@@ -200,6 +200,7 @@ fn gpus_of(placed: &mut Placed, planned: Vec<[Planned; 3]>, gpus: &[Gpu]) -> Vec
     planned.into_iter().map(expert).collect()
 }
 
+/// Routed experts fill each GPU in turn, from the last expert on.
 #[test]
 fn routed_experts_fill_each_gpu_in_turn() {
     let ordinal = Gpu::roomiest().unwrap();
@@ -218,7 +219,8 @@ fn routed_experts_fill_each_gpu_in_turn() {
     let left = rooms.map(|(_, room)| room);
     assert_eq!(left, [Bytes(expert / 2), Bytes(expert / 4)]);
     let mut want = vec![None; experts.len()];
-    want[..3].copy_from_slice(&[Some(0), Some(1), Some(1)]);
+    let last = experts.len() - 3;
+    want[last..].copy_from_slice(&[Some(1), Some(1), Some(0)]);
     let mut placed = plan.read(Readers::default()).unwrap();
     assert_eq!(gpus_of(&mut placed, planned, &gpus), want);
 }

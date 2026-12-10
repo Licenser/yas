@@ -210,9 +210,10 @@ fn plan_dense<'a>(
 /// 8-byte entry a 4 KiB page.
 const LOCKED_PER_TABLE_BYTE: usize = 512;
 
-/// Places `experts` on each GPU of `rooms` in turn, in order, each whose types it has kernels for
-/// and that fits in what is left of its room beside the page tables of what stays in memory; the
-/// rest in memory.
+/// Places `experts` on each GPU of `rooms` in turn, from the last on, each whose types it has
+/// kernels for and that fits in what is left of its room beside the page tables of what stays in
+/// memory; the rest in memory. The last layers run a prompt's last tokens only, too few to hide
+/// the copies of their experts.
 fn plan_experts<'a>(
     plan: &mut Plan<'a>,
     experts: &[[Matrix<'a>; 3]],
@@ -222,7 +223,7 @@ fn plan_experts<'a>(
     let mut held = plan.in_memory().0 + experts.iter().map(size).sum::<usize>();
     let mut places: Vec<Option<[Planned; 3]>> = vec![None; experts.len()];
     for (gpu, room) in rooms {
-        for (expert, place) in experts.iter().zip(&mut places) {
+        for (expert, place) in experts.iter().zip(&mut places).rev() {
             let size = size(expert);
             let fits = || {
                 let tables = (held - size).div_ceil(LOCKED_PER_TABLE_BYTE);
@@ -258,7 +259,7 @@ pub struct Sequence {
 impl<'a> Model<'a> {
     /// The model in `gguf`, which `config` describes: the weights it multiplies on the first of
     /// `gpus` where it has a kernel for them, then as many routed experts as fit on each of them in
-    /// turn, from the first layer on; the rest in memory. `readers` read the files at once. A pass
+    /// turn, from the last layer back; the rest in memory. `readers` read the files at once. A pass
     /// through the blocks takes at most `pass` tokens, and the first GPU keeps room for one.
     ///
     /// # Errors
