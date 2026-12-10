@@ -13,6 +13,7 @@ use cudarc::driver::{
 };
 use cudarc::nvrtc::Ptx;
 use std::ffi::CStr;
+use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// The matrix kernels, compiled from `kernels/matrix.cu` by the build script.
@@ -306,7 +307,37 @@ pub struct GpuMatrix {
     bytes: CudaSlice<u8>,
 }
 
+impl fmt::Debug for Gpu {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Gpu")
+            .field("ordinal", &self.ordinal)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for GpuMatrix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GpuMatrix")
+            .field("kind", &self.kind)
+            .field("rows", &self.rows)
+            .field("cols", &self.cols)
+            .finish_non_exhaustive()
+    }
+}
+
 impl GpuMatrix {
+    /// How many outputs a token gets.
+    #[must_use]
+    pub fn rows(&self) -> usize {
+        self.rows.unsigned_abs() as usize
+    }
+
+    /// How many inputs a token gives.
+    #[must_use]
+    pub fn cols(&self) -> usize {
+        self.cols.unsigned_abs() as usize
+    }
+
     /// Queues on `gpu` the products of each token of `x` with every row, into `out` a token's
     /// outputs after another's.
     ///
@@ -325,10 +356,7 @@ impl GpuMatrix {
         x: &CudaSlice<f32>,
         out: &mut CudaSlice<f32>,
     ) -> Result<(), GpuError> {
-        let (rows, cols) = (
-            self.rows.unsigned_abs() as usize,
-            self.cols.unsigned_abs() as usize,
-        );
+        let (rows, cols) = (self.rows(), self.cols());
         assert!(x.len().is_multiple_of(cols), "tokens of {cols}");
         let tokens = x.len() / cols;
         assert_eq!(out.len(), tokens * rows, "{tokens} outputs");
