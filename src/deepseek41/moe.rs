@@ -78,11 +78,15 @@ impl<'a> Router<'a> {
     /// When `x` is not whole tokens.
     #[must_use]
     pub fn route(&self, x: &[f32]) -> Vec<Vec<Choice>> {
-        let experts = self.bias.len();
-        let mut logits = vec![0.0; x.len() / self.project.cols() * experts];
+        let mut logits = vec![0.0; x.len() / self.project.cols() * self.bias.len()];
         self.project.apply(x, &mut logits);
+        self.routes(&logits)
+    }
+
+    /// The experts each token goes to, from its row of the router's `logits`.
+    fn routes(&self, logits: &[f32]) -> Vec<Vec<Choice>> {
         logits
-            .chunks_exact(experts)
+            .chunks_exact(self.bias.len())
             .map(|logits| self.choose(&logits.iter().map(|l| score(*l)).collect::<Vec<_>>()))
             .collect()
     }
@@ -260,18 +264,24 @@ impl<'a> Moe<'a> {
             x.len().is_multiple_of(dim) && out.len() == x.len(),
             "whole tokens"
         );
-        let mut work: Vec<(ExpertId, usize, f32)> = (self.router.route(x).into_iter().enumerate())
-            .flat_map(|(token, choices)| {
-                choices
-                    .into_iter()
-                    .map(move |c| (c.expert, token, c.weight))
-            })
-            .collect();
-        // Each expert runs once on all its tokens; adding in expert order matches the reference.
-        work.sort_unstable_by_key(|(expert, token, _)| (*expert, *token));
+        let picks = picks(self.router.route(x));
         out.fill(0.0);
+        self.add_routed(picks.chunk_by(|a, b| a.0 == b.0), x, out);
+        let mut shared = vec![0.0; x.len()];
+        probes::expert_start(self.experts.len(), x.len() / dim);
+        self.shared.apply(x, &vec![1.0; x.len() / dim], &mut shared);
+        probes::expert_done(self.experts.len());
+        for (out, shared) in out.iter_mut().zip(&shared) {
+            *out += shared;
+        }
+    }
+
+    /// Adds into `out` the weighted outputs of the experts of `groups`, each an expert's picks,
+    /// for their tokens of `x`.
+    fn add_routed<'p>(&self, groups: impl Iterator<Item = &'p [Pick]>, x: &[f32], out: &mut [f32]) {
+        let dim = self.router.project.cols();
         let (mut inputs, mut outputs) = (Vec::new(), Vec::new());
-        for group in work.chunk_by(|a, b| a.0 == b.0) {
+        for group in groups {
             inputs.clear();
             for (_, token, _) in group {
                 inputs.extend_from_slice(&x[token * dim..(token + 1) * dim]);
@@ -287,12 +297,22 @@ impl<'a> Moe<'a> {
                 }
             }
         }
-        let mut shared = vec![0.0; x.len()];
-        probes::expert_start(self.experts.len(), x.len() / dim);
-        self.shared.apply(x, &vec![1.0; x.len() / dim], &mut shared);
-        probes::expert_done(self.experts.len());
-        for (out, shared) in out.iter_mut().zip(&shared) {
-            *out += shared;
-        }
     }
+}
+
+/// An expert, a token that picked it, and the weight of its output for the token.
+type Pick = (ExpertId, usize, f32);
+
+/// Every token's picks of `routes`, by expert and then by token.
+fn picks(routes: Vec<Vec<Choice>>) -> Vec<Pick> {
+    let mut picks: Vec<Pick> = (routes.into_iter().enumerate())
+        .flat_map(|(token, choices)| {
+            choices
+                .into_iter()
+                .map(move |c| (c.expert, token, c.weight))
+        })
+        .collect();
+    // Each expert runs once on all its tokens; adding in expert order matches the reference.
+    picks.sort_unstable_by_key(|(expert, token, _)| (*expert, *token));
+    picks
 }
