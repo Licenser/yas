@@ -135,6 +135,18 @@ impl<'a> Matrix<'a> {
         self.cols
     }
 
+    /// The type of the matrix's values.
+    #[must_use]
+    pub fn kind(&self) -> GgmlType {
+        self.kind
+    }
+
+    /// The matrix's rows as they are stored, one after another.
+    #[must_use]
+    pub fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
     /// Decodes row `row` into `out`.
     ///
     /// # Panics

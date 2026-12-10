@@ -8,6 +8,7 @@ pub mod deepseek41;
 pub mod engine;
 pub mod generate;
 pub mod gguf;
+pub mod gpu;
 pub mod matrix;
 pub mod openai;
 pub mod ops;

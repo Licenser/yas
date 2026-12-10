@@ -9,6 +9,7 @@ description = "An LLM inference server with an OpenAI-compatible API"
 axum = "0.8.9"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 core_affinity = "0.8.3"
+cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "nvrtc", "cuda-13040", "dynamic-loading"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 half = "2.7.1"
 memmap2 = "0.9.12"
