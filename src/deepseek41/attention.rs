@@ -279,6 +279,25 @@ impl<'a> Attention<'a> {
         }
     }
 
+    /// The matrices the layer multiplies with, its compressor's and indexer's among them.
+    pub fn weights_mut(&mut self) -> impl Iterator<Item = &mut Weights<'a>> {
+        let weights = &mut self.weights;
+        let reach = self.reach.iter_mut().flat_map(|reach| {
+            let compressor = reach
+                .compressor
+                .iter_mut()
+                .flat_map(Compressor::weights_mut);
+            compressor.chain(reach.indexer.iter_mut().flat_map(Indexer::weights_mut))
+        });
+        let single = [
+            &mut weights.q_a,
+            &mut weights.q_b,
+            &mut weights.kv,
+            &mut weights.out_b,
+        ];
+        single.into_iter().chain(&mut weights.out_a).chain(reach)
+    }
+
     /// Attends the tokens of `x`, at positions from `start` on, in order, each after its key joins
     /// the window; writes each token's output into `out`. A compressed layer also attends to the
     /// groups its indexer picks, or the last indexer picked for the token, as `handoff` carries.

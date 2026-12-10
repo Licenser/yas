@@ -52,6 +52,11 @@ impl<'a> HyperConnection<'a> {
         }
     }
 
+    /// The matrix that derives the coefficients.
+    pub fn weights_mut(&mut self) -> &mut Weights<'a> {
+        &mut self.project
+    }
+
     /// The coefficients for each token of `streams`, every token's copies flattened in turn.
     ///
     /// # Panics

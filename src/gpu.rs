@@ -218,68 +218,93 @@ impl Gpu {
         Ok(values)
     }
 
-    /// Copies `matrix` into GPU memory, its rows in the blocks they are stored in.
+    /// Whether the GPU has a kernel that multiplies matrices of `kind`.
+    #[must_use]
+    pub fn multiplies(&self, kind: GgmlType) -> bool {
+        self.matrix_kernel(kind).is_some()
+    }
+
+    /// GPU memory for `matrix`, zeroed until its bytes are copied in.
     ///
     /// # Errors
     ///
     /// [`GpuError::Unsupported`] when no kernel reads the matrix's type, [`GpuError::TooLarge`]
     /// when its sizes exceed the kernels' integers, [`GpuError::Driver`] when the GPU cannot hold
     /// it.
-    pub fn matrix(&self, matrix: &Matrix) -> Result<GpuMatrix, GpuError> {
-        self.staged(matrix, |part, stage| {
-            stage.copy_from_slice(part);
-            Ok(())
-        })
-    }
-
-    /// Reads `matrix`, a tensor of `gguf`, from its file into GPU memory, its rows in the blocks
-    /// they are stored in.
-    ///
-    /// # Errors
-    ///
-    /// As [`Gpu::matrix`], and [`GpuError::Read`] when the file cannot be read or the matrix
-    /// lies outside `gguf`.
-    pub fn read(&self, gguf: &Gguf, matrix: &Matrix) -> Result<GpuMatrix, GpuError> {
-        self.staged(matrix, |part, stage| gguf.read(part, stage))
-    }
-
-    /// Copies `matrix` into GPU memory a stage at a time: `fill` writes the part of the matrix's
-    /// bytes a stage stands for into it, while the GPU copies the stage before.
-    fn staged(
-        &self,
-        matrix: &Matrix,
-        fill: impl Fn(&[u8], &mut [u8]) -> io::Result<()> + Sync,
-    ) -> Result<GpuMatrix, GpuError> {
+    pub fn reserve(&self, matrix: &Matrix) -> Result<GpuMatrix, GpuError> {
         let kind = matrix.kind();
-        if self.matrix_kernel(kind).is_none() {
+        if !self.multiplies(kind) {
             return Err(GpuError::Unsupported(kind));
         }
         let (rows, cols) = (matrix.rows(), matrix.cols());
         let too_large = || GpuError::TooLarge { rows, cols };
-        let (rows, cols) = (
-            i32::try_from(rows).map_err(|_| too_large())?,
-            i32::try_from(cols).map_err(|_| too_large())?,
+        Ok(GpuMatrix {
+            kind,
+            rows: i32::try_from(rows).map_err(|_| too_large())?,
+            cols: i32::try_from(cols).map_err(|_| too_large())?,
+            bytes: self.stream.alloc_zeros(matrix.bytes().len())?,
+        })
+    }
+
+    /// Copies `matrix` into GPU memory, its rows in the blocks they are stored in.
+    ///
+    /// # Errors
+    ///
+    /// As [`Gpu::reserve`].
+    pub fn matrix(&self, matrix: &Matrix) -> Result<GpuMatrix, GpuError> {
+        let mut copy = self.reserve(matrix)?;
+        self.staged(matrix.bytes(), &mut copy, |part, stage| {
+            stage.copy_from_slice(part);
+            Ok(())
+        })?;
+        Ok(copy)
+    }
+
+    /// Reads `matrix`, a tensor of `gguf`, from its file into `copy`, which [`Gpu::reserve`] made
+    /// for it.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Read`] when the file cannot be read or the matrix lies outside `gguf`,
+    /// [`GpuError::Driver`] when the copy fails.
+    ///
+    /// # Panics
+    ///
+    /// When `copy` does not hold as many bytes as `matrix`.
+    pub fn read_into(
+        &self,
+        gguf: &Gguf,
+        matrix: &Matrix,
+        copy: &mut GpuMatrix,
+    ) -> Result<(), GpuError> {
+        self.staged(matrix.bytes(), copy, |part, stage| gguf.read(part, stage))
+    }
+
+    /// Copies `bytes` into `copy` a stage at a time: `fill` writes the part of `bytes` a stage
+    /// stands for into it, while the GPU copies the stage before.
+    fn staged(
+        &self,
+        bytes: &[u8],
+        copy: &mut GpuMatrix,
+        fill: impl Fn(&[u8], &mut [u8]) -> io::Result<()> + Sync,
+    ) -> Result<(), GpuError> {
+        assert_eq!(
+            copy.bytes.len(),
+            bytes.len(),
+            "a copy of the matrix's bytes"
         );
-        let bytes = matrix.bytes();
-        // SAFETY: the stages below write every byte before any work can read one.
-        let mut copy = unsafe { self.stream.alloc::<u8>(bytes.len()) }?;
         let mut staging = self.staging.lock().unwrap_or_else(PoisonError::into_inner);
         for (at, part) in (0..).step_by(STAGE).zip(bytes.chunks(STAGE)) {
             let stage = &mut staging.next(self.stream.context())?[..part.len()];
             let pieces = stage.par_chunks_mut(PIECE).zip(part.par_chunks(PIECE));
             pieces.try_for_each(|(stage, part)| fill(part, stage))?;
-            let mut to = copy.slice_mut(at..at + part.len());
+            let mut to = copy.bytes.slice_mut(at..at + part.len());
             self.timed(c"upload", part.len(), || {
                 Ok(self.stream.memcpy_htod(&*stage, &mut to)?)
             })?;
             staging.copying(self.stream.record_event(STAGED)?);
         }
-        Ok(GpuMatrix {
-            kind,
-            rows,
-            cols,
-            bytes: copy,
-        })
+        Ok(())
     }
 
     /// Copies `values` into memory allocated for them on the GPU, timing only the copy.

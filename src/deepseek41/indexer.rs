@@ -135,6 +135,15 @@ impl<'a> Indexer<'a> {
         }
     }
 
+    /// The matrices the indexer multiplies with.
+    pub fn weights_mut(&mut self) -> impl Iterator<Item = &mut Weights<'a>> {
+        let weights = &mut self.weights;
+        let keys = weights.keys.as_mut().map(|keys| &mut keys.project);
+        [&mut weights.q_b, &mut weights.proj]
+            .into_iter()
+            .chain(keys)
+    }
+
     /// The index keys of compressed `latents`, the first standing for group `first`: each
     /// normalized, rotated to its group's first position and rounded through fp4.
     ///

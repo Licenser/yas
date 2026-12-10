@@ -1,0 +1,108 @@
+use super::{Plan, ReadError};
+use crate::deepseek41::fixture::Reference;
+use crate::gguf::GgmlType;
+use crate::gpu::{Gpu, GpuError};
+use crate::matrix::Matrix;
+use crate::weights::Weights;
+use std::io;
+use std::sync::LazyLock;
+
+/// The GPU with the most memory, shared by the tests of this process.
+static GPU: LazyLock<Gpu> = LazyLock::new(|| Gpu::new(Gpu::roomiest().unwrap()).unwrap());
+
+/// Small integers, whose products and sums f32 holds exactly in any order.
+fn integers(len: usize) -> Vec<f32> {
+    (0..len)
+        .map(|i| [-3.0, 1.0, 4.0, -1.0, 5.0][i % 5])
+        .collect()
+}
+
+/// `weights`' products with two tokens of small integers.
+fn products(weights: &Weights, cols: usize, rows: usize) -> Vec<f32> {
+    let mut out = vec![f32::NAN; 2 * rows];
+    weights.apply(&integers(2 * cols), &mut out);
+    out
+}
+
+/// Each planned matrix is read to its place and taken back by its ticket, whatever the order of
+/// either: in memory the products are the matrix's own, on the GPU those of a copy made from
+/// memory.
+#[test]
+fn planned_weights_are_read_to_their_places() {
+    let tiny = Reference::open("tiny.gguf");
+    let names = [
+        "blk.0.attn_q_a.weight",
+        "blk.1.ffn_down_shexp.weight",
+        "output.weight",
+        "blk.2.attn_kv.weight",
+    ];
+    let matrices = names.map(|name| tiny.matrix(name));
+    let mut plan = Plan::new(tiny.gguf());
+    let planned: Vec<_> = (matrices.iter().enumerate())
+        .map(|(i, m)| match i % 2 {
+            0 => plan.memory(*m),
+            _ => plan.gpu(&GPU, *m).unwrap(),
+        })
+        .collect();
+    let mut placed = plan.read().unwrap();
+    for (i, (m, name)) in matrices.iter().zip(names).enumerate().rev() {
+        let weights = placed.take(planned[i]);
+        let (cols, rows) = (m.cols(), m.rows());
+        let want = match &weights {
+            Weights::Host(_) => {
+                let mut out = vec![0.0; 2 * rows];
+                m.apply(&integers(2 * cols), &mut out);
+                out
+            }
+            Weights::Gpu(..) => products(&Weights::Gpu(&GPU, GPU.matrix(m).unwrap()), cols, rows),
+            Weights::Mapped(_) => panic!("{name} still in the file"),
+        };
+        let on_gpu = matches!(weights, Weights::Gpu(..));
+        assert_eq!(on_gpu, i % 2 == 1, "{name}");
+        assert_eq!(products(&weights, cols, rows), want, "{name}");
+    }
+}
+
+#[test]
+fn matrices_outside_the_models_files_do_not_read() {
+    let tiny = Reference::open("tiny.gguf");
+    let bytes = vec![0; 34];
+    let elsewhere = Matrix::new(GgmlType::Q8_0, &[32, 1], &bytes).unwrap();
+    let mut plan = Plan::new(tiny.gguf());
+    plan.memory(elsewhere);
+    let error = plan.read().err().unwrap();
+    assert!(
+        matches!(&error, ReadError::Memory(e) if e.kind() == io::ErrorKind::InvalidInput),
+        "{error}"
+    );
+    let mut plan = Plan::new(tiny.gguf());
+    plan.gpu(&GPU, elsewhere).unwrap();
+    let error = plan.read().err().unwrap();
+    assert!(
+        matches!(&error, ReadError::Gpu(GpuError::Read(e)) if e.kind() == io::ErrorKind::InvalidInput),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_gpu_without_a_kernel_for_the_type_is_refused() {
+    let tiny = Reference::open("tiny.gguf");
+    let bytes = vec![0; 8];
+    let f16 = Matrix::new(GgmlType::F16, &[2, 2], &bytes).unwrap();
+    let mut plan = Plan::new(tiny.gguf());
+    assert!(matches!(
+        plan.gpu(&GPU, f16),
+        Err(GpuError::Unsupported(GgmlType::F16))
+    ));
+}
+
+#[test]
+#[should_panic(expected = "once")]
+fn planned_weights_are_taken_once() {
+    let tiny = Reference::open("tiny.gguf");
+    let mut plan = Plan::new(tiny.gguf());
+    let planned = plan.memory(tiny.matrix("output.weight"));
+    let mut placed = plan.read().unwrap();
+    placed.take(planned);
+    placed.take(planned);
+}

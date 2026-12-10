@@ -227,6 +227,11 @@ impl<'a> Engram<'a> {
         }
     }
 
+    /// The matrix the engram multiplies its rows with; the table stays in the model's file.
+    pub fn weights_mut(&mut self) -> &mut Weights<'a> {
+        &mut self.kv
+    }
+
     /// Adds the value each token's rows hold to each copy of its residual `stream`, gated by how
     /// well the copy matches the rows' key for it.
     ///

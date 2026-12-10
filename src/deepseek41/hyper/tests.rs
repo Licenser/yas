@@ -4,7 +4,7 @@ use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::{Loader, Sublayer};
 use crate::gguf::GgmlType;
 use crate::matrix::{Matrix, Resident};
-use crate::weights::Weights;
+use crate::weights::{Weights, read_in};
 use proptest::collection::vec;
 use proptest::prelude::*;
 
@@ -39,7 +39,8 @@ fn mixes_match_the_reference() {
             (Sublayer::Attention, "attn"),
             (Sublayer::FeedForward, "ffn"),
         ] {
-            let hyper = loader.hyper(layer, sublayer).unwrap();
+            let mut hyper = loader.hyper(layer, sublayer).unwrap();
+            read_in(tiny.gguf(), [hyper.weights_mut()].into_iter()).unwrap();
             let case = |part: &str| reference.floats(&format!("blk.{layer}.hc_{kind}.{part}"));
             let mixes = hyper.mix(&case("input"));
             let part =

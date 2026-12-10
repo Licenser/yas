@@ -24,16 +24,7 @@ pub struct Resident {
 }
 
 impl Resident {
-    /// `matrix`, a tensor of `gguf`, read from its file into a region of its own.
-    ///
-    /// # Errors
-    ///
-    /// As [`read_in`].
-    pub fn read(gguf: &Gguf, matrix: Matrix<'_>) -> io::Result<Self> {
-        Ok(read_in(gguf, &[matrix])?.remove(0))
-    }
-
-    /// `matrix` copied into a region of its own, as [`Resident::read`] reads a tensor.
+    /// `matrix` copied into a region of its own, as [`read_in`] reads tensors.
     #[cfg(test)]
     #[must_use]
     pub fn copy(matrix: Matrix<'_>) -> Self {

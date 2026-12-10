@@ -1,7 +1,12 @@
-use super::Model;
+use super::{Model, plan_dense, plan_experts};
 use crate::deepseek41::fixture::{Reference, assert_close};
+use crate::deepseek41::load::Loader;
+use crate::gguf::GgmlType;
 use crate::gpu::{Bytes, Gpu};
+use crate::matrix::Matrix;
 use crate::tokens::TokenId;
+use crate::weights::Weights;
+use crate::weights::plan::{Placed, Plan, Planned};
 use proptest::prelude::*;
 use std::sync::LazyLock;
 
@@ -121,6 +126,37 @@ fn a_model_on_the_gpu_gives_the_references_logits() {
     assert_close(&got, &ends(&want, &chunks), 4e-6, "chunked");
 }
 
+/// The tiny model's routed experts of its first two layers, in order.
+fn experts(tiny: &Reference) -> Vec<[Matrix<'_>; 3]> {
+    let loader = Loader::new(tiny.gguf(), tiny.config());
+    let layer = |layer| {
+        let mut moe = loader.moe(layer).unwrap();
+        let (_, routed) = moe.weights_mut();
+        let matrices = routed.map(|expert| expert.map(|weights| weights.mapped().unwrap()));
+        matrices.collect::<Vec<_>>()
+    };
+    (0..2).flat_map(layer).collect()
+}
+
+/// Which of `gpus` the weights `planned` placed were read onto, if any.
+fn gpu_of(placed: &mut Placed, planned: Planned, gpus: &[Gpu]) -> Option<usize> {
+    match placed.take(planned) {
+        Weights::Gpu(gpu, _) => gpus.iter().position(|g| std::ptr::eq(g, gpu)),
+        Weights::Host(_) => None,
+        Weights::Mapped(_) => panic!("planned weights are read"),
+    }
+}
+
+/// Which of `gpus` each expert `planned` placed was read onto, if any.
+fn gpus_of(placed: &mut Placed, planned: Vec<[Planned; 3]>, gpus: &[Gpu]) -> Vec<Option<usize>> {
+    let expert = |expert: [Planned; 3]| {
+        let [gate, up, down] = expert.map(|planned| gpu_of(placed, planned, gpus));
+        assert!(gate == up && up == down, "an expert's matrices go together");
+        gate
+    };
+    planned.into_iter().map(expert).collect()
+}
+
 #[test]
 fn routed_experts_fill_each_gpu_in_turn() {
     let ordinal = Gpu::roomiest().unwrap();
@@ -129,17 +165,36 @@ fn routed_experts_fill_each_gpu_in_turn() {
     let config = tiny.config();
     // A routed expert of the tiny model is three BF16 matrices.
     let expert = 3 * config.dim * config.moe.hidden * 2;
-    let mut model = Model::build(tiny.gguf(), config, None).unwrap();
-    let mut rooms = [(&gpus[0], Bytes(expert)), (&gpus[1], Bytes(2 * expert + 1))];
-    model.place_experts(tiny.gguf(), &mut rooms).unwrap();
-    assert_eq!(rooms.map(|(_, room)| room), [Bytes(0), Bytes(1)]);
-    model.read_in_experts(tiny.gguf()).unwrap();
-    let shown = format!("{model:?}");
-    assert!(!shown.contains("Mapped("), "the rest in memory");
-    let first_layer = shown.split("Block {").nth(1).unwrap();
-    assert_eq!(first_layer.matches("GpuMatrix").count(), 9);
-    assert_eq!(shown.matches("GpuMatrix").count(), 9);
-    let reference = Reference::open("model.gguf");
-    let got = logits(&model, &tokens(&reference), &[1; TOKENS]);
-    assert_close(&got, &reference.floats("model.logits"), 4e-6, "alone");
+    let experts = experts(&tiny);
+    let mut plan = Plan::new(tiny.gguf());
+    let mut rooms = [
+        (&gpus[0], Bytes(expert + expert / 2)),
+        (&gpus[1], Bytes(2 * expert + 1)),
+    ];
+    let planned = plan_experts(&mut plan, &experts, &mut rooms).unwrap();
+    assert_eq!(rooms.map(|(_, room)| room), [Bytes(expert / 2), Bytes(1)]);
+    let mut want = vec![None; experts.len()];
+    want[..3].copy_from_slice(&[Some(0), Some(1), Some(1)]);
+    let mut placed = plan.read().unwrap();
+    assert_eq!(gpus_of(&mut placed, planned, &gpus), want);
+}
+
+/// Weights of a type without a GPU kernel go into memory and take none of the GPU's room.
+#[test]
+fn weights_of_a_type_without_a_gpu_kernel_go_into_memory() {
+    let gpus = [Gpu::new(Gpu::roomiest().unwrap()).unwrap()];
+    let tiny = Reference::open("tiny.gguf");
+    let bf16 = tiny.matrix("blk.0.attn_q_a.weight");
+    let dims = [bf16.cols(), bf16.rows()].map(|n| u64::try_from(n).unwrap());
+    // F16 takes the BF16 tensor's bytes, and only the CPU decodes it.
+    let f16 = Matrix::new(GgmlType::F16, &dims, bf16.bytes()).unwrap();
+    let mut plan = Plan::new(tiny.gguf());
+    let dense = [f16, bf16].map(|matrix| plan_dense(&mut plan, Some(&gpus[0]), matrix).unwrap());
+    let mut rooms = [(&gpus[0], Bytes(usize::MAX))];
+    let planned = plan_experts(&mut plan, &[[f16; 3], [bf16; 3]], &mut rooms).unwrap();
+    assert_eq!(rooms[0].1, Bytes(usize::MAX - 3 * bf16.bytes().len()));
+    let mut placed = plan.read().unwrap();
+    let dense = dense.map(|planned| gpu_of(&mut placed, planned, &gpus));
+    assert_eq!(dense, [None, Some(0)]);
+    assert_eq!(gpus_of(&mut placed, planned, &gpus), [None, Some(0)]);
 }

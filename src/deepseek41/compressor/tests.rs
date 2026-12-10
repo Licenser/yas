@@ -3,6 +3,7 @@ use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::Loader;
 use crate::tokens::Position;
+use crate::weights::read_in;
 use proptest::prelude::*;
 
 /// The tiny model's compressing layers, with their ratios.
@@ -30,7 +31,9 @@ fn compressor<'a>(
     ratio: usize,
 ) -> Compressor<'a> {
     let loader = Loader::new(tiny.gguf(), config.clone());
-    Compressor::new(loader.compressor(layer, ratio).unwrap(), config, layer)
+    let mut compressor = Compressor::new(loader.compressor(layer, ratio).unwrap(), config, layer);
+    read_in(tiny.gguf(), compressor.weights_mut()).unwrap();
+    compressor
 }
 
 /// The latents and keys of `input` fed from position 0 in chunks of `chunks` tokens, each flattened.

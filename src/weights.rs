@@ -1,12 +1,17 @@
 //! A matrix of a model's weights, kept where the model multiplies with it: in host memory or on a
 //! GPU.
 
+pub mod plan;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
 use crate::gguf::Gguf;
 use crate::gpu::{Gpu, GpuMatrix};
-use crate::matrix::{self, Matrix, Resident};
+#[cfg(test)]
+use crate::matrix;
+use crate::matrix::{Matrix, Resident};
+#[cfg(test)]
 use std::io;
 
 /// A matrix of weights, multiplied where it is kept.
@@ -14,8 +19,8 @@ use std::io;
 pub enum Weights<'a> {
     /// Rows in memory the process owns, which the CPU multiplies.
     Host(Resident),
-    /// Rows still in the model's file, until the loader reads them into memory or copies them to
-    /// a GPU.
+    /// Rows still in the model's file, until a [`plan::Plan`] reads them into memory or onto a
+    /// GPU.
     Mapped(Matrix<'a>),
     /// A copy on a GPU, which multiplies tokens copied to it and copies the products back.
     Gpu(&'a Gpu, GpuMatrix),
@@ -26,6 +31,7 @@ pub enum Weights<'a> {
 /// # Errors
 ///
 /// As [`matrix::read_in`].
+#[cfg(test)]
 pub fn read_in<'w, 'a: 'w>(
     gguf: &Gguf,
     weights: impl Iterator<Item = &'w mut Weights<'a>>,

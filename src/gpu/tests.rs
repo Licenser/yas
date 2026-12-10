@@ -161,7 +161,8 @@ fn tensors_read_onto_the_gpu_hold_the_bytes_of_their_files() {
         "output.weight",
     ] {
         let matrix = tiny.matrix(name);
-        let copy = GPU.read(tiny.gguf(), &matrix).unwrap();
+        let mut copy = GPU.reserve(&matrix).unwrap();
+        GPU.read_into(tiny.gguf(), &matrix, &mut copy).unwrap();
         let got = GPU.stream.clone_dtoh(&copy.bytes).unwrap();
         assert_eq!(got.as_slice(), matrix.bytes(), "{name}");
     }
@@ -172,7 +173,8 @@ fn matrices_outside_the_model_do_not_read_onto_the_gpu() {
     let tiny = Reference::open("tiny.gguf");
     let bytes = vec![0; 34];
     let matrix = Matrix::new(GgmlType::Q8_0, &[32, 1], &bytes).unwrap();
-    let error = GPU.read(tiny.gguf(), &matrix).unwrap_err();
+    let mut copy = GPU.reserve(&matrix).unwrap();
+    let error = GPU.read_into(tiny.gguf(), &matrix, &mut copy).unwrap_err();
     assert!(
         matches!(&error, GpuError::Read(error) if error.kind() == io::ErrorKind::InvalidInput),
         "{error}"

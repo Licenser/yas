@@ -3,6 +3,7 @@ use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::Loader;
 use crate::tokens::TokenId;
+use crate::weights::read_in;
 use proptest::prelude::*;
 
 /// The tiny model's n-gram hash.
@@ -67,7 +68,8 @@ fn lookups_match_the_reference() {
     let width = config.hyper.copies * config.dim;
     for layer in [1, 4] {
         let engram = Loader::new(tiny.gguf(), config.clone()).engram(layer, &ngrams);
-        let engram = engram.unwrap().unwrap();
+        let mut engram = engram.unwrap().unwrap();
+        read_in(tiny.gguf(), [engram.weights_mut()].into_iter()).unwrap();
         let mut stream = reference.floats(&format!("engram.{layer}.input"));
         let mut lookback = Lookback::default();
         let mut start = 0;

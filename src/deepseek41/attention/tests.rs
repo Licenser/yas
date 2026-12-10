@@ -3,14 +3,16 @@ use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::Loader;
 use crate::tokens::Position;
+use crate::weights::read_in;
 use proptest::prelude::*;
 use std::collections::BTreeMap;
 
 /// Layer `layer` of the tiny model, with the compressor and indexer its role needs.
 fn attention<'a>(tiny: &'a Reference, config: &Config, layer: usize) -> Attention<'a> {
-    Loader::new(tiny.gguf(), config.clone())
-        .attention(layer)
-        .unwrap()
+    let loader = Loader::new(tiny.gguf(), config.clone());
+    let mut attention = loader.attention(layer).unwrap();
+    read_in(tiny.gguf(), attention.weights_mut()).unwrap();
+    attention
 }
 
 /// What the tiny model's attention layers give for inputs fed from position 0 in chunks.

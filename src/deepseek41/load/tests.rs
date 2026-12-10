@@ -3,13 +3,8 @@ use crate::deepseek41::config::Config;
 use crate::deepseek41::engram::NgramHash;
 use crate::deepseek41::fixture::Reference;
 use crate::gguf::{GgmlType, TensorRef};
-use crate::gpu::{Gpu, GpuError};
 use crate::tokens::TokenId;
 use proptest::prelude::*;
-use std::sync::LazyLock;
-
-/// The GPU with the most memory, shared by the tests of this process.
-static GPU: LazyLock<Gpu> = LazyLock::new(|| Gpu::new(Gpu::roomiest().unwrap()).unwrap());
 
 /// How many of the weights `shown` by `Debug` are on a GPU, and how many on the host.
 fn placed(shown: &str) -> (usize, usize, usize) {
@@ -31,7 +26,7 @@ fn swapped<'a>(
         Some((_, tensor)) => *tensor,
         None => gguf.tensor(name),
     };
-    Loader::with_lookup(gguf, Box::new(lookup), config)
+    Loader::with_lookup(Box::new(lookup), config)
 }
 
 #[test]
@@ -40,7 +35,7 @@ fn every_layer_of_the_tiny_model_loads() {
     let config = tiny.config();
     let loader = Loader::new(tiny.gguf(), config.clone());
     assert_eq!(loader.vocab().unwrap(), 300);
-    assert_eq!(loader.embedding().unwrap().matrix().rows(), 300);
+    assert_eq!(loader.embedding().unwrap().rows(), 300);
     assert_eq!(loader.head().unwrap().1.rows(), 300);
     let ngrams = loader.ngram_hash().unwrap().unwrap();
     for (layer, settings) in config.layers.iter().enumerate() {
@@ -223,78 +218,20 @@ proptest! {
     }
 }
 
+/// The model places every weight it multiplies once all are loaded.
 #[test]
-fn multiplied_weights_go_to_the_gpu_and_routed_experts_stay_in_the_file() {
-    let tiny = Reference::open("tiny.gguf");
-    let config = tiny.config();
-    let experts = config.moe.experts;
-    let loader = Loader::new(tiny.gguf(), config).onto(&GPU);
-    // The router and the shared expert's three matrices go; each routed expert's three stay.
-    let moe = format!("{:?}", loader.moe(0).unwrap());
-    assert_eq!(placed(&moe), (4, 0, 3 * experts), "{moe}");
-    let attention = format!("{:?}", loader.attention(0).unwrap());
-    assert_eq!(
-        placed(&attention).1 + placed(&attention).2,
-        0,
-        "{attention}"
-    );
-    assert_eq!(
-        placed(&format!("{:?}", loader.head().unwrap().1)),
-        (1, 0, 0)
-    );
-    let hyper = loader.hyper(0, Sublayer::Attention).unwrap();
-    assert_eq!(placed(&format!("{hyper:?}")), (1, 0, 0));
-}
-
-#[test]
-fn without_a_gpu_multiplied_weights_go_into_memory_and_routed_experts_stay_in_the_file() {
+fn the_loader_leaves_every_multiplied_weight_in_the_file() {
     let tiny = Reference::open("tiny.gguf");
     let config = tiny.config();
     let experts = config.moe.experts;
     let loader = Loader::new(tiny.gguf(), config);
     let moe = format!("{:?}", loader.moe(0).unwrap());
-    assert_eq!(placed(&moe), (0, 4, 3 * experts), "{moe}");
-    assert_eq!(
-        placed(&format!("{:?}", loader.head().unwrap().1)),
-        (0, 1, 0)
-    );
-}
-
-/// The loader reads what it places on the GPU from the model's files.
-#[test]
-fn weights_outside_the_models_files_do_not_load_onto_the_gpu() {
-    let tiny = Reference::open("tiny.gguf");
-    let name = "blk.0.attn_q_a.weight";
-    let original = tiny.gguf().tensor(name).unwrap();
-    let bytes = original.bytes.to_vec();
-    let swaps = [(
-        name,
-        Some(TensorRef {
-            bytes: &bytes,
-            ..original
-        }),
-    )];
-    let error = swapped(&tiny, tiny.config(), &swaps)
-        .onto(&GPU)
-        .attention(0)
-        .unwrap_err();
-    assert!(
-        matches!(&error, LoadError::Gpu { name: at, source: GpuError::Read(_) } if at == name),
-        "{error}"
-    );
-}
-
-#[test]
-fn weights_of_a_type_without_a_gpu_kernel_stay_on_the_host() {
-    let tiny = Reference::open("tiny.gguf");
-    let name = "blk.0.attn_q_a.weight";
-    // F16 takes the BF16 tensor's bytes, and only the CPU decodes it.
-    let f16 = TensorRef {
-        kind: GgmlType::F16,
-        ..tiny.gguf().tensor(name).unwrap()
-    };
-    let swaps = [(name, Some(f16))];
-    let loader = swapped(&tiny, tiny.config(), &swaps).onto(&GPU);
-    let attention = format!("{:?}", loader.attention(0).unwrap());
-    assert_eq!(placed(&attention).1, 1, "{attention}");
+    assert_eq!(placed(&moe), (0, 0, 4 + 3 * experts), "{moe}");
+    let attention = format!("{:?}", loader.attention(2).unwrap());
+    let (gpu, host, mapped) = placed(&attention);
+    assert!((gpu, host) == (0, 0) && mapped > 0, "{attention}");
+    let head = format!("{:?}", loader.head().unwrap().1);
+    assert_eq!(placed(&head), (0, 0, 1));
+    let hyper = format!("{:?}", loader.hyper(0, Sublayer::Attention).unwrap());
+    assert_eq!(placed(&hyper), (0, 0, 1));
 }

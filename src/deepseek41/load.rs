@@ -12,10 +12,10 @@ use crate::deepseek41::hyper::HyperConnection;
 use crate::deepseek41::indexer::{IndexerWeights, KeyWeights};
 use crate::deepseek41::moe::{Expert, Moe, Router};
 use crate::gguf::{GgmlType, Gguf, TensorRef};
-use crate::gpu::{Gpu, GpuError};
-use crate::matrix::{Matrix, MatrixError, Resident};
+use crate::gpu::GpuError;
+use crate::matrix::{Matrix, MatrixError};
 use crate::weights::Weights;
-use std::io;
+use crate::weights::plan::ReadError;
 
 /// Why a model's weights cannot be read.
 #[derive(Debug, thiserror::Error)]
@@ -34,12 +34,8 @@ pub enum LoadError {
         #[source]
         source: MatrixError,
     },
-    #[error("tensor {name}: {source}")]
-    Gpu {
-        name: String,
-        #[source]
-        source: GpuError,
-    },
+    #[error("the GPU cannot take the weights: {0}")]
+    Gpu(#[from] GpuError),
     #[error("tensor {name} holds {found} values, where integers belong")]
     Integers { name: String, found: GgmlType },
     #[error("tensor {name} holds {value} at {index}, where {expected}")]
@@ -57,12 +53,8 @@ pub enum LoadError {
     },
     #[error("the engram's pad token {pad} is outside the vocabulary of {vocab}")]
     Pad { pad: u32, vocab: usize },
-    #[error("tensor {name} cannot be read into memory: {source}")]
-    Memory {
-        name: String,
-        #[source]
-        source: io::Error,
-    },
+    #[error(transparent)]
+    Read(#[from] ReadError),
 }
 
 /// Finds a model's tensors by name.
@@ -77,37 +69,20 @@ pub enum Sublayer {
 
 /// Reads a model's layers, each tensor checked against the model's settings.
 pub struct Loader<'a> {
-    gguf: &'a Gguf,
     tensor: Box<Lookup<'a>>,
     config: Config,
-    gpu: Option<&'a Gpu>,
 }
 
 impl<'a> Loader<'a> {
     /// A loader of the model in `gguf`, which `config` describes.
     #[must_use]
     pub fn new(gguf: &'a Gguf, config: Config) -> Self {
-        Self::with_lookup(gguf, Box::new(|name| gguf.tensor(name)), config)
+        Self::with_lookup(Box::new(|name| gguf.tensor(name)), config)
     }
 
-    /// A loader that finds tensors with `tensor`, each a tensor of `gguf`.
-    fn with_lookup(gguf: &'a Gguf, tensor: Box<Lookup<'a>>, config: Config) -> Self {
-        Self {
-            gguf,
-            tensor,
-            config,
-            gpu: None,
-        }
-    }
-
-    /// The loader, placing the weights the model multiplies on `gpu` where it has a kernel for
-    /// their type; the routed experts stay in the model's file, for the model to place.
-    #[must_use]
-    pub fn onto(self, gpu: &'a Gpu) -> Self {
-        Self {
-            gpu: Some(gpu),
-            ..self
-        }
+    /// A loader that finds tensors with `tensor`.
+    fn with_lookup(tensor: Box<Lookup<'a>>, config: Config) -> Self {
+        Self { tensor, config }
     }
 
     /// How many tokens the model embeds.
@@ -128,18 +103,13 @@ impl<'a> Loader<'a> {
         }
     }
 
-    /// The token embeddings, a row per token, read into memory.
+    /// The token embeddings, a row per token.
     ///
     /// # Errors
     ///
     /// [`LoadError`] naming the tensor at fault.
-    pub fn embedding(&self) -> Result<Resident, LoadError> {
-        let name = "token_embd.weight";
-        read_in(
-            self.gguf,
-            name,
-            self.matrix(name, self.config.dim, self.vocab()?)?,
-        )
+    pub fn embedding(&self) -> Result<Matrix<'a>, LoadError> {
+        self.matrix("token_embd.weight", self.config.dim, self.vocab()?)
     }
 
     /// The final norm's weights and the projection to a logit per token.
@@ -229,7 +199,7 @@ impl<'a> Loader<'a> {
     pub fn indexer(&self, layer: usize, owns_keys: bool) -> Result<IndexerWeights<'a>, LoadError> {
         let (config, sizes) = (&self.config, &self.config.indexer);
         let name = |part: &str| format!("blk.{layer}.indexer.{part}.weight");
-        let keys = || {
+        let keys = || -> Result<_, LoadError> {
             Ok(KeyWeights {
                 project: self.weights(
                     &name("attn_k"),
@@ -314,7 +284,6 @@ impl<'a> Loader<'a> {
         let ups = stacked("up", dim, sizes.hidden)?;
         let downs = stacked("down", sizes.hidden, dim)?;
         let experts = gates.into_iter().zip(ups).zip(downs);
-        // The model places the routed experts once the rest is placed.
         let experts = experts.map(|((gate, up), down)| {
             let [gate, up, down] = [gate, up, down].map(Weights::Mapped);
             Expert::new(gate, up, down, limits.swiglu_limit)
@@ -455,28 +424,13 @@ impl<'a> Loader<'a> {
         Matrix::new(tensor.kind, tensor.shape.dims(), tensor.bytes).map_err(undecodable(name))
     }
 
-    /// The matrix `name`, which the model multiplies with.
+    /// The matrix `name`, which the model multiplies with, still in the model's file.
     fn weights(&self, name: &str, cols: usize, rows: usize) -> Result<Weights<'a>, LoadError> {
-        self.placed(name, self.matrix(name, cols, rows)?)
+        Ok(Weights::Mapped(self.matrix(name, cols, rows)?))
     }
 
-    /// `matrix`, the tensor `name`, on the loader's GPU when it has a kernel for its type, else
-    /// read into memory.
-    fn placed(&self, name: &str, matrix: Matrix<'a>) -> Result<Weights<'a>, LoadError> {
-        let Some(gpu) = self.gpu else {
-            return Ok(Weights::Host(read_in(self.gguf, name, matrix)?));
-        };
-        match gpu.read(self.gguf, &matrix) {
-            Ok(copy) => Ok(Weights::Gpu(gpu, copy)),
-            Err(GpuError::Unsupported(_)) => Ok(Weights::Host(read_in(self.gguf, name, matrix)?)),
-            Err(source) => Err(LoadError::Gpu {
-                name: name.to_owned(),
-                source,
-            }),
-        }
-    }
-
-    /// The `count` matrices stacked in `name`, which the model multiplies with.
+    /// The `count` matrices stacked in `name`, which the model multiplies with, still in the
+    /// model's file.
     fn stacked_weights(
         &self,
         name: &str,
@@ -485,8 +439,7 @@ impl<'a> Loader<'a> {
         count: usize,
     ) -> Result<Vec<Weights<'a>>, LoadError> {
         let matrices = self.stack(name, cols, rows, count)?;
-        let placed = matrices.into_iter().map(|matrix| self.placed(name, matrix));
-        placed.collect()
+        Ok(matrices.into_iter().map(Weights::Mapped).collect())
     }
 
     fn stack(
@@ -573,12 +526,4 @@ fn count(n: u64) -> usize {
 /// A dimension as GGUF stores it.
 fn width(n: usize) -> u64 {
     u64::try_from(n).expect("dimensions fit in u64")
-}
-
-/// `matrix`, the tensor `name` of `gguf`, read from its file into memory.
-fn read_in(gguf: &Gguf, name: &str, matrix: Matrix<'_>) -> Result<Resident, LoadError> {
-    Resident::read(gguf, matrix).map_err(|source| LoadError::Memory {
-        name: name.to_owned(),
-        source,
-    })
 }

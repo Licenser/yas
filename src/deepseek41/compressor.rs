@@ -10,6 +10,7 @@ use crate::deepseek41::rounding;
 use crate::ops::rms_norm;
 use crate::tokens::Position;
 use crate::weights::Weights;
+use std::iter;
 
 /// The weights of one layer's compressor.
 #[derive(Debug)]
@@ -98,6 +99,11 @@ impl<'a> Compressor<'a> {
             rope_dim: config.attention.rope_dim,
             norm_eps: config.norm_eps,
         }
+    }
+
+    /// The matrices the compressor multiplies with.
+    pub fn weights_mut(&mut self) -> impl Iterator<Item = &mut Weights<'a>> {
+        iter::once(&mut self.weights.kv).chain(self.weights.gate.as_mut())
     }
 
     /// Feeds the tokens of `x`, at positions from `start` on, into the `pending` group; returns the

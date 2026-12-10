@@ -3,9 +3,10 @@ use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::Loader;
 use crate::gguf::GgmlType;
-use crate::gpu::{Bytes, Gpu, GpuError};
+use crate::gpu::Gpu;
 use crate::matrix::{Matrix, Resident};
-use crate::weights::Weights;
+use crate::weights::plan::{Plan, Planned};
+use crate::weights::{Weights, read_in};
 use proptest::collection::vec;
 use proptest::prelude::*;
 use std::sync::LazyLock;
@@ -18,10 +19,11 @@ fn mapped<'a>(tiny: &'a Reference, config: &Config, layer: usize) -> Moe<'a> {
     Loader::new(tiny.gguf(), config.clone()).moe(layer).unwrap()
 }
 
-/// Layer `layer` of the tiny model, its routed experts read into memory.
+/// Layer `layer` of the tiny model, its weights read into memory.
 fn layer<'a>(tiny: &'a Reference, config: &Config, layer: usize) -> Moe<'a> {
     let mut moe = mapped(tiny, config, layer);
-    moe.read_in(tiny.gguf()).unwrap();
+    let (always, routed) = moe.weights_mut();
+    read_in(tiny.gguf(), always.chain(routed.flatten())).unwrap();
     moe
 }
 
@@ -81,58 +83,6 @@ fn outputs_match_the_reference() {
     }
 }
 
-/// Experts go to the GPU while they fit, the rest into memory.
-#[test]
-fn experts_go_to_the_gpu_in_order_while_they_fit() {
-    let tiny = Reference::open("tiny.gguf");
-    let config = tiny.config();
-    // A routed expert of the tiny model is three BF16 matrices.
-    let expert = 3 * config.dim * config.moe.hidden * 2;
-    let mut moe = mapped(&tiny, &config, 0);
-    let mut room = Bytes(2 * expert + expert / 2);
-    moe.place_experts(tiny.gguf(), &GPU, &mut room).unwrap();
-    let placed: Vec<bool> = moe
-        .experts
-        .iter()
-        .map(|e| format!("{e:?}").matches("GpuMatrix").count() == 3)
-        .collect();
-    let mut want = vec![false; config.moe.experts];
-    want[..2].fill(true);
-    assert_eq!(placed, want);
-    assert_eq!(room, Bytes(expert / 2));
-    assert!(!format!("{:?}", moe.shared).contains("GpuMatrix"));
-    moe.read_in(tiny.gguf()).unwrap();
-    let resident: Vec<bool> = (moe.experts.iter())
-        .map(|e| format!("{e:?}").matches("Resident").count() == 3)
-        .collect();
-    assert_eq!(resident, placed.iter().map(|p| !p).collect::<Vec<_>>());
-}
-
-/// Experts are read onto the GPU from the model's files.
-#[test]
-fn an_expert_outside_the_models_files_does_not_go_to_the_gpu() {
-    let tiny = Reference::open("tiny.gguf");
-    let bytes = [0; 8];
-    let matrix = || Weights::Mapped(Matrix::new(GgmlType::BF16, &[2, 2], &bytes).unwrap());
-    let mut expert = Expert::new(matrix(), matrix(), matrix(), 0.0);
-    let mut room = Bytes(1000);
-    let error = expert.place(tiny.gguf(), &GPU, &mut room).unwrap_err();
-    assert!(matches!(error, GpuError::Read(_)), "{error}");
-    assert_eq!(room, Bytes(1000));
-}
-
-#[test]
-fn an_expert_of_a_type_without_a_kernel_stays_off_the_gpu() {
-    let tiny = Reference::open("tiny.gguf");
-    let bytes = [0; 8];
-    let matrix = || Weights::Mapped(Matrix::new(GgmlType::F16, &[2, 2], &bytes).unwrap());
-    let mut expert = Expert::new(matrix(), matrix(), matrix(), 0.0);
-    let mut room = Bytes(1000);
-    expert.place(tiny.gguf(), &GPU, &mut room).unwrap();
-    assert!(!format!("{expert:?}").contains("GpuMatrix"));
-    assert_eq!(room, Bytes(1000));
-}
-
 #[test]
 fn experts_on_the_gpu_give_the_references_outputs() {
     let tiny = Reference::open("tiny.gguf");
@@ -140,8 +90,16 @@ fn experts_on_the_gpu_give_the_references_outputs() {
     let reference = Reference::open("moe.gguf");
     for i in 0..config.layers.len() {
         let mut moe = mapped(&tiny, &config, i);
-        moe.place_experts(tiny.gguf(), &GPU, &mut Bytes(usize::MAX))
-            .unwrap();
+        let (always, routed) = moe.weights_mut();
+        let mut weights: Vec<&mut Weights> = always.chain(routed.flatten()).collect();
+        let mut plan = Plan::new(tiny.gguf());
+        let planned: Vec<Planned> = (weights.iter())
+            .map(|weights| plan.gpu(&GPU, weights.mapped().unwrap()).unwrap())
+            .collect();
+        let mut placed = plan.read().unwrap();
+        for (weights, planned) in weights.iter_mut().zip(planned) {
+            **weights = placed.take(planned);
+        }
         let input = reference.floats(&format!("moe.{i}.input"));
         let mut out = vec![0.0; input.len()];
         moe.apply(&input, &mut out);
@@ -160,13 +118,9 @@ fn a_zero_limit_clamps_nothing() {
     let tiny = Reference::open("tiny.gguf");
     let expert = |limit| {
         let part = |role: &str| {
-            Weights::Host(
-                Resident::read(
-                    tiny.gguf(),
-                    tiny.matrix(&format!("blk.0.ffn_{role}_shexp.weight")),
-                )
-                .unwrap(),
-            )
+            Weights::Host(Resident::copy(
+                tiny.matrix(&format!("blk.0.ffn_{role}_shexp.weight")),
+            ))
         };
         Expert::new(part("gate"), part("up"), part("down"), limit)
     };

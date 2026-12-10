@@ -5,11 +5,8 @@
 mod tests;
 
 use crate::deepseek41::config;
-use crate::gguf::Gguf;
-use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::probes;
-use crate::weights::{self, Weights};
-use std::io;
+use crate::weights::Weights;
 
 /// An expert's index within its layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -143,34 +140,6 @@ impl<'a> Expert<'a> {
         }
     }
 
-    /// Reads the expert onto `gpu` when it is still in `gguf`'s files, `gpu` has kernels for its
-    /// types and it fits in `room`, which it then takes from.
-    fn place(&mut self, gguf: &Gguf, gpu: &'a Gpu, room: &mut Bytes) -> Result<(), GpuError> {
-        let [Some(gate), Some(up), Some(down)] =
-            [&self.gate, &self.up, &self.down].map(Weights::mapped)
-        else {
-            return Ok(());
-        };
-        let size = Bytes(gate.bytes().len() + up.bytes().len() + down.bytes().len());
-        if size > *room {
-            return Ok(());
-        }
-        let read = |matrix| gpu.read(gguf, matrix);
-        let copies = (read(&gate), read(&up), read(&down));
-        let (gate, up, down) = match copies {
-            (Ok(gate), Ok(up), Ok(down)) => (gate, up, down),
-            (Err(GpuError::Unsupported(_)), ..)
-            | (_, Err(GpuError::Unsupported(_)), _)
-            | (.., Err(GpuError::Unsupported(_))) => return Ok(()),
-            (Err(err), ..) | (_, Err(err), _) | (.., Err(err)) => return Err(err),
-        };
-        self.gate = Weights::Gpu(gpu, gate);
-        self.up = Weights::Gpu(gpu, up);
-        self.down = Weights::Gpu(gpu, down);
-        room.0 -= size.0;
-        Ok(())
-    }
-
     /// Writes into `out` each token's output, scaled by its entry in `weights`.
     ///
     /// # Panics
@@ -226,35 +195,23 @@ impl<'a> Moe<'a> {
         }
     }
 
-    /// Reads the routed experts still in `gguf`'s files onto `gpu`, in order, each that fits in
-    /// what is left of `room`.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError`] when an expert cannot be read onto the GPU.
-    pub fn place_experts(
+    /// The matrices every token is multiplied with, the router's and the shared expert's; and
+    /// each routed expert's three.
+    pub fn weights_mut(
         &mut self,
-        gguf: &Gguf,
-        gpu: &'a Gpu,
-        room: &mut Bytes,
-    ) -> Result<(), GpuError> {
-        for expert in &mut self.experts {
-            expert.place(gguf, gpu, room)?;
-        }
-        Ok(())
-    }
-
-    /// Reads the routed experts still in `gguf`'s files into one region of memory.
-    ///
-    /// # Errors
-    ///
-    /// As [`weights::read_in`].
-    pub fn read_in(&mut self, gguf: &Gguf) -> io::Result<()> {
-        let experts = self.experts.iter_mut();
-        weights::read_in(
-            gguf,
-            experts.flat_map(|e| [&mut e.gate, &mut e.up, &mut e.down]),
-        )
+    ) -> (
+        impl Iterator<Item = &mut Weights<'a>>,
+        impl Iterator<Item = [&mut Weights<'a>; 3]>,
+    ) {
+        let shared = &mut self.shared;
+        let always = [
+            &mut self.router.project,
+            &mut shared.gate,
+            &mut shared.up,
+            &mut shared.down,
+        ];
+        let routed = (self.experts.iter_mut()).map(|e| [&mut e.gate, &mut e.up, &mut e.down]);
+        (always.into_iter(), routed)
     }
 
     /// Writes into `out` the experts' weighted outputs for each token of `x`, plus the shared one.

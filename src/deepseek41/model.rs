@@ -12,11 +12,12 @@ use crate::deepseek41::load::{LoadError, Loader, Sublayer};
 use crate::deepseek41::moe::Moe;
 use crate::gguf::Gguf;
 use crate::gpu::{Bytes, Gpu, GpuError};
-use crate::matrix::Resident;
+use crate::matrix::{Matrix, Resident};
 use crate::ops::rms_norm;
 use crate::probes;
 use crate::tokens::{Position, TokenId};
 use crate::weights::Weights;
+use crate::weights::plan::{Plan, Planned};
 
 /// A DeepSeek-V4.1 model: the weights it multiplies read from its GGUF files once, into memory
 /// or onto GPUs; its engram tables looked up in the files.
@@ -28,14 +29,6 @@ pub struct Model<'a> {
     norm: Vec<f32>,
     head: Weights<'a>,
     ngrams: Option<NgramHash>,
-}
-
-/// The error of copying layer `layer`'s routed experts to a GPU.
-fn experts_failed(layer: usize) -> impl FnOnce(GpuError) -> LoadError {
-    move |source| LoadError::Gpu {
-        name: format!("blk.{layer}.ffn_*_exps.weight"),
-        source,
-    }
 }
 
 /// GPU memory the routed experts leave free, for the tokens and products of each multiplication.
@@ -55,6 +48,98 @@ struct Block<'a> {
     moe: Moe<'a>,
 }
 
+impl<'a> Block<'a> {
+    /// Layer `layer`, its weights still in the model's file, with the engram `ngrams` hashes for
+    /// where the layer has one.
+    fn load(
+        loader: &Loader<'a>,
+        layer: usize,
+        ngrams: Option<&NgramHash>,
+    ) -> Result<Self, LoadError> {
+        let (attention_norm, moe_norm) = loader.norms(layer)?;
+        Ok(Self {
+            layer,
+            engram: match ngrams {
+                Some(ngrams) => loader.engram(layer, ngrams)?,
+                None => None,
+            },
+            attention_hyper: loader.hyper(layer, Sublayer::Attention)?,
+            attention_norm,
+            attention: loader.attention(layer)?,
+            moe_hyper: loader.hyper(layer, Sublayer::FeedForward)?,
+            moe_norm,
+            moe: loader.moe(layer)?,
+        })
+    }
+
+    /// The matrices the layer multiplies every token with, and each routed expert's three.
+    fn weights_mut(
+        &mut self,
+    ) -> (
+        impl Iterator<Item = &mut Weights<'a>>,
+        impl Iterator<Item = [&mut Weights<'a>; 3]>,
+    ) {
+        let (moe, routed) = self.moe.weights_mut();
+        let engram = self.engram.as_mut().map(Engram::weights_mut);
+        let hypers = [
+            self.attention_hyper.weights_mut(),
+            self.moe_hyper.weights_mut(),
+        ];
+        let always = (engram.into_iter().chain(hypers))
+            .chain(self.attention.weights_mut())
+            .chain(moe);
+        (always, routed)
+    }
+}
+
+/// The matrix of `weights`, which the loader leaves in the model's file.
+fn mapped<'a>(weights: &Weights<'a>) -> Matrix<'a> {
+    weights
+        .mapped()
+        .expect("the loader leaves the weights in the model's file")
+}
+
+/// Places `matrix` on `gpu` when it has a kernel for its type, else in memory.
+fn plan_dense<'a>(
+    plan: &mut Plan<'a>,
+    gpu: Option<&'a Gpu>,
+    matrix: Matrix<'a>,
+) -> Result<Planned, GpuError> {
+    match gpu {
+        Some(gpu) if gpu.multiplies(matrix.kind()) => plan.gpu(gpu, matrix),
+        _ => Ok(plan.memory(matrix)),
+    }
+}
+
+/// Places `experts` on each GPU of `rooms` in turn, in order, each whose types it has kernels for
+/// and that fits in what is left of its room; the rest in memory.
+fn plan_experts<'a>(
+    plan: &mut Plan<'a>,
+    experts: &[[Matrix<'a>; 3]],
+    rooms: &mut [(&'a Gpu, Bytes)],
+) -> Result<Vec<[Planned; 3]>, GpuError> {
+    let mut places: Vec<Option<[Planned; 3]>> = vec![None; experts.len()];
+    for (gpu, room) in rooms {
+        for (expert, place) in experts.iter().zip(&mut places) {
+            let size = Bytes(expert.iter().map(|matrix| matrix.bytes().len()).sum());
+            let fits = size <= *room && expert.iter().all(|matrix| gpu.multiplies(matrix.kind()));
+            if place.is_none() && fits {
+                let [gate, up, down] = *expert;
+                *place = Some([
+                    plan.gpu(gpu, gate)?,
+                    plan.gpu(gpu, up)?,
+                    plan.gpu(gpu, down)?,
+                ]);
+                room.0 -= size.0;
+            }
+        }
+    }
+    let rest = places.into_iter().zip(experts);
+    Ok(rest
+        .map(|(place, expert)| place.unwrap_or_else(|| expert.map(|matrix| plan.memory(matrix))))
+        .collect())
+}
+
 /// What a sequence keeps between its chunks.
 #[derive(Clone, Debug)]
 pub struct Sequence {
@@ -65,92 +150,63 @@ pub struct Sequence {
 }
 
 impl<'a> Model<'a> {
-    /// The model in `gguf`, which `config` describes, with the weights it multiplies on the first
-    /// of `gpus`, then as many routed experts as fit on each of them in turn, from the first layer
-    /// on; the rest of the routed experts in memory, a region per layer.
+    /// The model in `gguf`, which `config` describes: the weights it multiplies on the first of
+    /// `gpus` where it has a kernel for them, then as many routed experts as fit on each of them in
+    /// turn, from the first layer on; the rest in memory.
     ///
     /// # Errors
     ///
-    /// [`LoadError`] naming the tensor at fault.
+    /// [`LoadError`] naming the tensor at fault, or when the weights cannot be read to their
+    /// places.
     pub fn load(gguf: &'a Gguf, config: Config, gpus: &'a [Gpu]) -> Result<Self, LoadError> {
-        let mut model = Self::build(gguf, config, gpus.first())?;
-        for gpu in gpus {
-            let free = gpu.free().map_err(experts_failed(0))?;
-            model.place_experts(gguf, &mut [(gpu, Bytes(free.0.saturating_sub(SPARE.0)))])?;
-        }
-        model.read_in_experts(gguf)?;
-        Ok(model)
-    }
-
-    /// The model with the weights it multiplies on `gpu` where it has a kernel for them, else in
-    /// memory; but for the routed experts, which stay in the model's file.
-    fn build(gguf: &'a Gguf, config: Config, gpu: Option<&'a Gpu>) -> Result<Self, LoadError> {
         let loader = Loader::new(gguf, config.clone());
-        let loader = match gpu {
-            Some(gpu) => loader.onto(gpu),
-            None => loader,
-        };
         let ngrams = loader.ngram_hash()?;
-        let block = |layer| {
-            let (attention_norm, moe_norm) = loader.norms(layer)?;
-            Ok(Block {
-                layer,
-                engram: match &ngrams {
-                    Some(ngrams) => loader.engram(layer, ngrams)?,
-                    None => None,
-                },
-                attention_hyper: loader.hyper(layer, Sublayer::Attention)?,
-                attention_norm,
-                attention: loader.attention(layer)?,
-                moe_hyper: loader.hyper(layer, Sublayer::FeedForward)?,
-                moe_norm,
-                moe: loader.moe(layer)?,
-            })
+        let mut blocks = (0..config.layers.len())
+            .map(|layer| Block::load(&loader, layer, ngrams.as_ref()))
+            .collect::<Result<Vec<_>, LoadError>>()?;
+        let (norm, mut head) = loader.head()?;
+        let mut plan = Plan::new(gguf);
+        let embedding = plan.memory(loader.embedding()?);
+        let (mut dense, mut routed) = (vec![&mut head], Vec::new());
+        for block in &mut blocks {
+            let (always, experts) = block.weights_mut();
+            dense.extend(always);
+            routed.extend(experts);
+        }
+        // The weights every token needs take their GPU memory before the experts measure theirs.
+        let mut planned = (dense.iter())
+            .map(|weights| plan_dense(&mut plan, gpus.first(), mapped(weights)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut rooms = (gpus.iter())
+            .map(|gpu| Ok((gpu, Bytes(gpu.free()?.0.saturating_sub(SPARE.0)))))
+            .collect::<Result<Vec<_>, GpuError>>()?;
+        let experts: Vec<[Matrix<'a>; 3]> = (routed.iter())
+            .map(|expert| expert.each_ref().map(|weights| mapped(weights)))
+            .collect();
+        planned.extend(
+            plan_experts(&mut plan, &experts, &mut rooms)?
+                .into_iter()
+                .flatten(),
+        );
+        let mut placed = plan.read()?;
+        for (weights, planned) in dense
+            .into_iter()
+            .chain(routed.into_iter().flatten())
+            .zip(planned)
+        {
+            *weights = placed.take(planned);
+        }
+        let Weights::Host(embedding) = placed.take(embedding) else {
+            unreachable!("the embedding is planned in memory");
         };
-        let blocks = (0..config.layers.len())
-            .map(block)
-            .collect::<Result<_, LoadError>>()?;
-        let (norm, head) = loader.head()?;
         Ok(Self {
-            embedding: loader.embedding()?,
+            config,
+            embedding,
             blocks,
             norm,
             head,
             ngrams,
-            config,
         })
-    }
-
-    /// Reads the routed experts still in the model's file into memory, a region per layer.
-    fn read_in_experts(&mut self, gguf: &Gguf) -> Result<(), LoadError> {
-        for block in &mut self.blocks {
-            block
-                .moe
-                .read_in(gguf)
-                .map_err(|source| LoadError::Memory {
-                    name: format!("blk.{}.ffn_*_exps.weight", block.layer),
-                    source,
-                })?;
-        }
-        Ok(())
-    }
-
-    /// Reads the routed experts still in `gguf`'s files onto each GPU of `rooms` in turn, from the
-    /// first layer on, while they fit in what is left of its room.
-    fn place_experts(
-        &mut self,
-        gguf: &Gguf,
-        rooms: &mut [(&'a Gpu, Bytes)],
-    ) -> Result<(), LoadError> {
-        for (gpu, room) in rooms {
-            for block in &mut self.blocks {
-                block
-                    .moe
-                    .place_experts(gguf, gpu, room)
-                    .map_err(experts_failed(block.layer))?;
-            }
-        }
-        Ok(())
     }
 
     /// A sequence that holds no tokens yet.

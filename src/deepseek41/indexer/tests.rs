@@ -1,6 +1,7 @@
 use super::{Indexer, candidate_blocks, top};
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::Loader;
+use crate::weights::read_in;
 use proptest::collection::vec;
 use proptest::prelude::*;
 
@@ -12,7 +13,8 @@ fn keys_match_the_reference() {
     let reference = Reference::open("indexer.gguf");
     for layer in [2, 4] {
         let weights = Loader::new(tiny.gguf(), config.clone()).indexer(layer, true);
-        let indexer = Indexer::new(weights.unwrap(), &config, layer);
+        let mut indexer = Indexer::new(weights.unwrap(), &config, layer);
+        read_in(tiny.gguf(), indexer.weights_mut()).unwrap();
         let latents = latents.floats(&format!("compressor.{layer}.latents"));
         let (first, rest) = latents.split_at(3 * config.attention.head_dim);
         let keys = [indexer.keys(first, 0), indexer.keys(rest, 3)].concat();
