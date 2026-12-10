@@ -386,7 +386,7 @@ impl<'a> Attention<'a> {
                 let group = |g: &usize| &cache.keys[g * head_dim..(g + 1) * head_dim];
                 keys.extend(handoff.picks[t].iter().map(group));
             }
-            self.attend(query, &keys, out);
+            attend(query, &keys, &self.weights.sinks, self.scale, out);
             for head in out.chunks_exact_mut(head_dim) {
                 rotations[t].undo(&mut head[tail..]);
             }
@@ -429,34 +429,6 @@ impl<'a> Attention<'a> {
         normed
     }
 
-    /// Each head of `query` attends over `keys`, with its sink taking a share of the weight.
-    fn attend(&self, query: &[f32], keys: &[&[f32]], out: &mut [f32]) {
-        let head_dim = self.sizes.head_dim;
-        let heads = out.par_chunks_mut(head_dim).zip(query.par_chunks(head_dim));
-        heads
-            .zip(&self.weights.sinks)
-            .for_each(|((out, query), sink)| {
-                let scores: Vec<f32> = keys
-                    .iter()
-                    .map(|key| dot(query, key) * self.scale)
-                    .collect();
-                let max = scores.iter().fold(f32::NEG_INFINITY, |max, s| max.max(*s));
-                out.fill(0.0);
-                let mut total = 0.0;
-                for (key, score) in keys.iter().zip(&scores) {
-                    let weight = (score - max).exp();
-                    total += weight;
-                    for (out, value) in out.iter_mut().zip(*key) {
-                        *out += weight * value;
-                    }
-                }
-                total += (sink - max).exp();
-                for out in out {
-                    *out /= total;
-                }
-            });
-    }
-
     /// Projects each group of heads to its low rank, then all groups back to the model width.
     fn project_out(&self, heads_out: &[f32], out: &mut [f32]) {
         let AttentionSizes {
@@ -488,4 +460,28 @@ impl<'a> Attention<'a> {
         }
         self.weights.out_b.apply(&grouped, out);
     }
+}
+
+/// Each head of `query`, a head a sink, attends over `keys`, its scores scaled by `scale`, with its
+/// sink taking a share of the weight.
+fn attend(query: &[f32], keys: &[&[f32]], sinks: &[f32], scale: f32, out: &mut [f32]) {
+    let head_dim = out.len() / sinks.len();
+    let heads = out.par_chunks_mut(head_dim).zip(query.par_chunks(head_dim));
+    heads.zip(sinks).for_each(|((out, query), sink)| {
+        let scores: Vec<f32> = keys.iter().map(|key| dot(query, key) * scale).collect();
+        let max = scores.iter().fold(f32::NEG_INFINITY, |max, s| max.max(*s));
+        out.fill(0.0);
+        let mut total = 0.0;
+        for (key, score) in keys.iter().zip(&scores) {
+            let weight = (score - max).exp();
+            total += weight;
+            for (out, value) in out.iter_mut().zip(*key) {
+                *out += weight * value;
+            }
+        }
+        total += (sink - max).exp();
+        for out in out {
+            *out /= total;
+        }
+    });
 }
