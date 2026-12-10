@@ -10,9 +10,10 @@ use crate::quant::grids;
 use cudarc::driver::sys::CUevent_flags;
 use cudarc::driver::{
     CudaContext, CudaEvent, CudaFunction, CudaSlice, CudaStream, DeviceRepr, DriverError,
-    LaunchConfig, PushKernelArg, result,
+    LaunchConfig, PinnedHostSlice, PushKernelArg, result,
 };
 use cudarc::nvrtc::Ptx;
+use rayon::prelude::*;
 use std::ffi::CStr;
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -31,6 +32,15 @@ const MATRIX_KERNELS: [(GgmlType, &CStr); 8] = [
     (GgmlType::IQ2_XS, c"matrix_iq2_xs"),
     (GgmlType::IQ1_M, c"matrix_iq1_m"),
 ];
+
+/// Bytes of a matrix the host stages for the GPU at a time.
+const STAGE: usize = 64 << 20;
+
+/// Bytes of a stage a worker fills at a time.
+const PIECE: usize = 2 << 20;
+
+/// Events the host waits on asleep.
+const STAGED: Option<CUevent_flags> = Some(CUevent_flags::CU_EVENT_BLOCKING_SYNC);
 
 /// Rows a block of a matrix kernel computes, a warp each.
 const ROWS_PER_BLOCK: u32 = 8;
@@ -53,7 +63,46 @@ pub struct Gpu {
     ordinal: usize,
     stream: Arc<CudaStream>,
     timing: Mutex<Timing>,
+    staging: Mutex<Staging>,
     matrix_kernels: Vec<Kernel>,
+}
+
+/// Two buffers of pinned host memory: the host fills one while the GPU copies out of the other.
+#[derive(Default)]
+struct Staging {
+    buffers: Vec<PinnedHostSlice<u8>>,
+    /// When the GPU is done copying out of each buffer.
+    copied: [Option<CudaEvent>; 2],
+    next: usize,
+}
+
+impl Staging {
+    /// The next buffer to fill, once the GPU is done copying out of it.
+    fn next(&mut self, context: &Arc<CudaContext>) -> Result<&mut [u8], DriverError> {
+        if let Some(copied) = self.copied[self.next].take() {
+            copied.synchronize()?;
+        }
+        if self.buffers.len() == self.next {
+            // SAFETY: a stage's bytes are written before the GPU copies them.
+            self.buffers.push(unsafe { context.alloc_pinned(STAGE) }?);
+        }
+        self.buffers[self.next].as_mut_slice()
+    }
+
+    /// Hands the buffer [`Staging::next`] gave to the GPU until it reaches `copied`.
+    fn copying(&mut self, copied: CudaEvent) {
+        self.copied[self.next] = Some(copied);
+        self.next = 1 - self.next;
+    }
+}
+
+impl Drop for Staging {
+    /// Waits for the copies out of the buffers before they are freed.
+    fn drop(&mut self) {
+        for copied in self.copied.iter().flatten() {
+            copied.synchronize().ok();
+        }
+    }
 }
 
 /// A kernel loaded onto a GPU, which multiplies matrices of `kind`.
@@ -95,6 +144,7 @@ impl Gpu {
             ordinal,
             stream,
             timing: Mutex::default(),
+            staging: Mutex::default(),
             matrix_kernels: MATRIX_KERNELS.iter().map(load).collect::<Result<_, _>>()?,
         })
     }
@@ -174,17 +224,45 @@ impl Gpu {
     /// when its sizes exceed the kernels' integers, [`GpuError::Driver`] when the GPU cannot hold
     /// it.
     pub fn matrix(&self, matrix: &Matrix) -> Result<GpuMatrix, GpuError> {
+        self.staged(matrix, |part, stage| stage.copy_from_slice(part))
+    }
+
+    /// Copies `matrix` into GPU memory a stage at a time: `fill` writes the part of the matrix's
+    /// bytes a stage stands for into it, while the GPU copies the stage before.
+    fn staged(
+        &self,
+        matrix: &Matrix,
+        fill: impl Fn(&[u8], &mut [u8]) + Sync,
+    ) -> Result<GpuMatrix, GpuError> {
         let kind = matrix.kind();
         if self.matrix_kernel(kind).is_none() {
             return Err(GpuError::Unsupported(kind));
         }
         let (rows, cols) = (matrix.rows(), matrix.cols());
         let too_large = || GpuError::TooLarge { rows, cols };
+        let (rows, cols) = (
+            i32::try_from(rows).map_err(|_| too_large())?,
+            i32::try_from(cols).map_err(|_| too_large())?,
+        );
+        let bytes = matrix.bytes();
+        // SAFETY: the stages below write every byte before any work can read one.
+        let mut copy = unsafe { self.stream.alloc::<u8>(bytes.len()) }?;
+        let mut staging = self.staging.lock().unwrap_or_else(PoisonError::into_inner);
+        for (at, part) in (0..).step_by(STAGE).zip(bytes.chunks(STAGE)) {
+            let stage = &mut staging.next(self.stream.context())?[..part.len()];
+            let pieces = stage.par_chunks_mut(PIECE).zip(part.par_chunks(PIECE));
+            pieces.for_each(|(stage, part)| fill(part, stage));
+            let mut to = copy.slice_mut(at..at + part.len());
+            self.timed(c"upload", part.len(), || {
+                Ok(self.stream.memcpy_htod(&*stage, &mut to)?)
+            })?;
+            staging.copying(self.stream.record_event(STAGED)?);
+        }
         Ok(GpuMatrix {
             kind,
-            rows: i32::try_from(rows).map_err(|_| too_large())?,
-            cols: i32::try_from(cols).map_err(|_| too_large())?,
-            bytes: self.copied(matrix.bytes())?,
+            rows,
+            cols,
+            bytes: copy,
         })
     }
 

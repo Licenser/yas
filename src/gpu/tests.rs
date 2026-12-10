@@ -1,4 +1,4 @@
-use super::{Gpu, GpuError, Timing, monotonic_ns};
+use super::{Gpu, GpuError, STAGE, Timing, monotonic_ns};
 use crate::gguf::GgmlType;
 use crate::matrix::Matrix;
 use half::{bf16, f16};
@@ -124,6 +124,29 @@ proptest! {
             }
         }
     }
+}
+
+/// A matrix of several stages arrives whole: each stage at its place, none overwritten while the
+/// GPU copies it.
+#[test]
+fn matrices_of_many_stages_copy_whole() {
+    // A period that divides no stage, so a stage in the wrong place shows.
+    let period: Vec<u8> = (0..1_000_003)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    let (cols, row) = (32 * 1024, 34 * 1024);
+    let rows = (5 * STAGE / 2).div_ceil(row);
+    let bytes = period.repeat((rows * row).div_ceil(period.len()))[..rows * row].to_vec();
+    let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
+    let matrix = Matrix::new(GgmlType::Q8_0, &dims, &bytes).unwrap();
+    let copy = GPU.matrix(&matrix).unwrap();
+    let got = GPU.stream.clone_dtoh(&copy.bytes).unwrap();
+    let wrong = (got.chunks(STAGE).zip(bytes.chunks(STAGE))).position(|(got, want)| got != want);
+    assert_eq!(
+        (got.len(), wrong),
+        (bytes.len(), None),
+        "the stage that differs"
+    );
 }
 
 #[test]
