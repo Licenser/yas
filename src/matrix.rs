@@ -31,6 +31,42 @@ pub enum Tokens<'x> {
     Floats(&'x [f32]),
 }
 
+/// A matrix's products with tokens, a row's products together in `out`.
+pub struct Job<'m, 't, 'o> {
+    pub matrix: Matrix<'m>,
+    pub tokens: &'t Tokens<'t>,
+    pub out: &'o mut [f32],
+}
+
+/// Fills each job's `out` as [`Matrix::products`] does from its first row, the rows of all the
+/// jobs spread over the global thread pool as one piece of work.
+pub fn multiply_all(jobs: Vec<Job>) {
+    let rows: usize = jobs.iter().map(|job| job.matrix.rows()).sum();
+    let rows_per_task = rows.div_ceil(rayon::current_num_threads() * TASKS_PER_THREAD);
+    let tasks: Vec<_> = (jobs.into_iter())
+        .filter(|job| !job.out.is_empty())
+        .flat_map(
+            |Job {
+                 matrix,
+                 tokens,
+                 out,
+             }| {
+                let per_row = out.len() / matrix.rows();
+                let parts = out.chunks_mut(rows_per_task * per_row).enumerate();
+                parts.map(move |(task, out)| (matrix, tokens, task * rows_per_task, per_row, out))
+            },
+        )
+        .collect();
+    tasks
+        .into_par_iter()
+        .for_each(|(matrix, tokens, first, per_row, out)| {
+            let rows = out.len() / per_row;
+            probes::rows_start(first, rows, rows * matrix.layout.row_bytes);
+            matrix.products(first, tokens, out);
+            probes::rows_done(first);
+        });
+}
+
 /// `rows` rows of `cols` values, each row a run of whole blocks of one type.
 #[derive(Clone, Copy)]
 pub struct Matrix<'a> {

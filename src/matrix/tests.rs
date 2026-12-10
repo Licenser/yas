@@ -1,4 +1,4 @@
-use super::{Matrix, MatrixError};
+use super::{Job, Matrix, MatrixError, multiply_all};
 use crate::gguf::GgmlType;
 use crate::quant::dequantize;
 use crate::quant::int8::{self, BLOCK, Q8Token};
@@ -131,6 +131,30 @@ proptest! {
                 prop_assert_eq!(product.to_bits(), whole[t * rows + first + i].to_bits(), "row {} token {}", first + i, t);
             }
         }
+    }
+
+    /// One job over several matrices gives each the products it gives alone, bit for bit.
+    #[test]
+    fn jobs_together_give_their_products_alone(
+        cases in vec(prop_oneof![product(), integer_product()], 1..6),
+    ) {
+        let matrices: Vec<Matrix> = cases
+            .iter()
+            .map(|(kind, rows, cols, bytes, _)| Matrix::new(*kind, &dims(*rows, *cols), bytes).unwrap())
+            .collect();
+        let tokens: Vec<_> = matrices.iter().zip(&cases).map(|(m, case)| m.prepare(&case.4)).collect();
+        let mut alone: Vec<Vec<f32>> = Vec::new();
+        let mut together: Vec<Vec<f32>> = Vec::new();
+        for ((matrix, tokens), (_, rows, cols, _, x)) in matrices.iter().zip(&tokens).zip(&cases) {
+            let mut out = vec![f32::NAN; x.len() / cols * rows];
+            matrix.products(0, tokens, &mut out);
+            alone.push(out);
+            together.push(vec![f32::NAN; x.len() / cols * rows]);
+        }
+        let jobs = matrices.iter().zip(&tokens).zip(&mut together);
+        multiply_all(jobs.map(|((matrix, tokens), out)| Job { matrix: *matrix, tokens, out }).collect());
+        let bits = |runs: &[Vec<f32>]| runs.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>();
+        prop_assert_eq!(bits(&together), bits(&alone));
     }
 
     /// Rows with an integer product multiply each token quantized to 8 bits.
