@@ -86,8 +86,8 @@ fn matrices_outside_the_model_do_not_read_in() {
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
 }
 
-/// The kilobytes of the mapping at `address` that are locked in memory, from `/proc/self/smaps`.
-fn locked_kb(address: usize) -> usize {
+/// The value of `key` for the mapping at `address`, from `/proc/self/smaps`.
+fn smaps(address: usize, key: &str) -> String {
     let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
     let mut inside = false;
     for line in smaps.lines() {
@@ -99,11 +99,28 @@ fn locked_kb(address: usize) -> usize {
             )
         {
             inside = (start..end).contains(&address);
-        } else if inside && let Some(kb) = line.strip_prefix("Locked:") {
-            return kb.trim().trim_end_matches(" kB").parse().unwrap();
+        } else if inside && let Some(value) = line.strip_prefix(key) {
+            return value.trim().to_owned();
         }
     }
-    panic!("no mapping at {address:#x}");
+    panic!("no {key} for a mapping at {address:#x}");
+}
+
+/// The kilobytes of the mapping at `address` that are locked in memory.
+fn locked_kb(address: usize) -> usize {
+    let locked = smaps(address, "Locked:");
+    locked.trim_end_matches(" kB").parse().unwrap()
+}
+
+/// A region takes the kernel's ordinary pages, whose faults never compact memory: compacting it
+/// swaps out other pages, experts among them.
+#[test]
+fn regions_take_ordinary_pages() {
+    let bytes = vec![0; 16 * BLOCK];
+    let matrix = Matrix::new(GgmlType::Q8_0, &[32 * 16, 1], &bytes).unwrap();
+    let resident = copied(&[matrix]);
+    let flags = smaps(resident[0].memory.as_ptr() as usize, "VmFlags:");
+    assert!(!flags.split_whitespace().any(|f| f == "hg"), "{flags}");
 }
 
 /// Within the process's limit, a region is locked so the kernel cannot swap it out.

@@ -6,12 +6,12 @@ mod tests;
 use super::{Layout, Matrix};
 use crate::gguf::Gguf;
 use crate::probes;
-use memmap2::{Advice, Mmap, MmapMut};
+use memmap2::{Mmap, MmapMut};
 use rayon::prelude::*;
 use std::sync::{Arc, Once};
 use std::{fmt, io, mem};
 
-/// Bytes a worker reads at a time: a huge page.
+/// Bytes a worker reads at a time.
 const PIECE: usize = 2 << 20;
 
 /// A matrix whose rows are in memory the process owns, in a region it shares with the matrices
@@ -57,9 +57,8 @@ impl fmt::Debug for Resident {
     }
 }
 
-/// `matrices`, tensors of `gguf`, read from its files into one region of anonymous memory, in
-/// huge pages where the kernel gives them, by the workers of the global pool; locked there where
-/// the process's limit allows.
+/// `matrices`, tensors of `gguf`, read from its files into one region of anonymous memory by the
+/// workers of the global pool; locked there where the process's limit allows.
 ///
 /// # Errors
 ///
@@ -91,8 +90,6 @@ fn filled(
     }
     probes::read_in_start(matrices.len(), total);
     let mut memory = MmapMut::map_anon(total)?;
-    // Huge pages are a hint: memory without them holds the same rows.
-    memory.advise(Advice::HugePage).ok();
     let mut rest = &mut memory[..];
     let parts: Vec<&mut [u8]> = (matrices.iter())
         .map(|m| {
