@@ -6,7 +6,7 @@ use crate::gpu::{Bytes, Gpu};
 use crate::matrix::Matrix;
 use crate::tokens::TokenId;
 use crate::weights::Weights;
-use crate::weights::plan::{Placed, Plan, Planned};
+use crate::weights::plan::{Placed, Plan, Planned, Readers};
 use proptest::prelude::*;
 use std::sync::LazyLock;
 
@@ -47,7 +47,7 @@ fn ends(logits: &[f32], chunks: &[usize]) -> Vec<f32> {
 /// The logits after each of the reference's tokens, fed one at a time.
 static ALONE: LazyLock<Vec<f32>> = LazyLock::new(|| {
     let tiny = Reference::open("tiny.gguf");
-    let model = Model::load(tiny.gguf(), tiny.config(), &[]).unwrap();
+    let model = Model::load(tiny.gguf(), tiny.config(), &[], Readers::default()).unwrap();
     logits(
         &model,
         &tokens(&Reference::open("model.gguf")),
@@ -58,7 +58,7 @@ static ALONE: LazyLock<Vec<f32>> = LazyLock::new(|| {
 #[test]
 fn logits_match_the_reference() {
     let tiny = Reference::open("tiny.gguf");
-    let model = Model::load(tiny.gguf(), tiny.config(), &[]).unwrap();
+    let model = Model::load(tiny.gguf(), tiny.config(), &[], Readers::default()).unwrap();
     let shown = format!("{model:?}");
     assert!(
         !shown.contains("Mapped(") && !shown.contains("GpuMatrix"),
@@ -93,7 +93,7 @@ proptest! {
     #[test]
     fn chunks_give_the_logits_of_single_tokens(cuts in proptest::collection::vec(1_usize..20, 0..6)) {
         let tiny = Reference::open("tiny.gguf");
-        let model = Model::load(tiny.gguf(), tiny.config(), &[]).unwrap();
+        let model = Model::load(tiny.gguf(), tiny.config(), &[], Readers::default()).unwrap();
         let tokens = tokens(&Reference::open("model.gguf"));
         let mut cuts = cuts;
         cuts.extend([0, TOKENS]);
@@ -109,7 +109,13 @@ proptest! {
 fn a_model_on_the_gpu_gives_the_references_logits() {
     let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
     let tiny = Reference::open("tiny.gguf");
-    let model = Model::load(tiny.gguf(), tiny.config(), std::slice::from_ref(&gpu)).unwrap();
+    let model = Model::load(
+        tiny.gguf(),
+        tiny.config(),
+        std::slice::from_ref(&gpu),
+        Readers::default(),
+    )
+    .unwrap();
     let shown = format!("{model:?}");
     assert!(shown.contains("GpuMatrix"), "weights on the GPU");
     assert!(
@@ -175,7 +181,7 @@ fn routed_experts_fill_each_gpu_in_turn() {
     assert_eq!(rooms.map(|(_, room)| room), [Bytes(expert / 2), Bytes(1)]);
     let mut want = vec![None; experts.len()];
     want[..3].copy_from_slice(&[Some(0), Some(1), Some(1)]);
-    let mut placed = plan.read().unwrap();
+    let mut placed = plan.read(Readers::default()).unwrap();
     assert_eq!(gpus_of(&mut placed, planned, &gpus), want);
 }
 
@@ -193,7 +199,7 @@ fn weights_of_a_type_without_a_gpu_kernel_go_into_memory() {
     let mut rooms = [(&gpus[0], Bytes(usize::MAX))];
     let planned = plan_experts(&mut plan, &[[f16; 3], [bf16; 3]], &mut rooms).unwrap();
     assert_eq!(rooms[0].1, Bytes(usize::MAX - 3 * bf16.bytes().len()));
-    let mut placed = plan.read().unwrap();
+    let mut placed = plan.read(Readers::default()).unwrap();
     let dense = dense.map(|planned| gpu_of(&mut placed, planned, &gpus));
     assert_eq!(dense, [None, Some(0)]);
     assert_eq!(gpus_of(&mut placed, planned, &gpus), [None, Some(0)]);

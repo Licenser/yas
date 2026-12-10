@@ -5,7 +5,7 @@ use crate::deepseek41::load::Loader;
 use crate::gguf::GgmlType;
 use crate::gpu::Gpu;
 use crate::matrix::{Matrix, Resident};
-use crate::weights::plan::{Plan, Planned};
+use crate::weights::plan::{Plan, Planned, Readers};
 use crate::weights::{Weights, read_in};
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -96,7 +96,7 @@ fn experts_on_the_gpu_give_the_references_outputs() {
         let planned: Vec<Planned> = (weights.iter())
             .map(|weights| plan.gpu(&GPU, weights.mapped().unwrap()).unwrap())
             .collect();
-        let mut placed = plan.read().unwrap();
+        let mut placed = plan.read(Readers::default()).unwrap();
         for (weights, planned) in weights.iter_mut().zip(planned) {
             **weights = placed.take(planned);
         }

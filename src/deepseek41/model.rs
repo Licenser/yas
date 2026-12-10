@@ -17,7 +17,7 @@ use crate::ops::rms_norm;
 use crate::probes;
 use crate::tokens::{Position, TokenId};
 use crate::weights::Weights;
-use crate::weights::plan::{Plan, Planned};
+use crate::weights::plan::{Plan, Planned, Readers};
 
 /// A DeepSeek-V4.1 model: the weights it multiplies read from its GGUF files once, into memory
 /// or onto GPUs; its engram tables looked up in the files.
@@ -152,13 +152,18 @@ pub struct Sequence {
 impl<'a> Model<'a> {
     /// The model in `gguf`, which `config` describes: the weights it multiplies on the first of
     /// `gpus` where it has a kernel for them, then as many routed experts as fit on each of them in
-    /// turn, from the first layer on; the rest in memory.
+    /// turn, from the first layer on; the rest in memory. `readers` read the files at once.
     ///
     /// # Errors
     ///
     /// [`LoadError`] naming the tensor at fault, or when the weights cannot be read to their
     /// places.
-    pub fn load(gguf: &'a Gguf, config: Config, gpus: &'a [Gpu]) -> Result<Self, LoadError> {
+    pub fn load(
+        gguf: &'a Gguf,
+        config: Config,
+        gpus: &'a [Gpu],
+        readers: Readers,
+    ) -> Result<Self, LoadError> {
         let loader = Loader::new(gguf, config.clone());
         let ngrams = loader.ngram_hash()?;
         let mut blocks = (0..config.layers.len())
@@ -188,7 +193,7 @@ impl<'a> Model<'a> {
                 .into_iter()
                 .flatten(),
         );
-        let mut placed = plan.read()?;
+        let mut placed = plan.read(readers)?;
         for (weights, planned) in dense
             .into_iter()
             .chain(routed.into_iter().flatten())

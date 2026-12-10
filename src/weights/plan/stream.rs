@@ -1,5 +1,5 @@
 //! Reads the pieces of a model's files a plan places in one pass: file after file, front to back,
-//! in large unbuffered reads, while the pieces of the read before go to their places.
+//! in large unbuffered reads shared among readers, while the pieces read before go to their places.
 
 #[cfg(test)]
 mod tests;
@@ -8,10 +8,11 @@ use super::ReadError;
 use crate::gguf::Location;
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::thread;
 
 /// What unbuffered reads align their offsets, lengths and memory to.
@@ -31,6 +32,16 @@ impl Sizes {
         chunk: 128 << 20,
         gap: 16 << 20,
     };
+}
+
+/// How many threads read the model's files at once, each its own run of the reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Readers(pub NonZeroUsize);
+
+impl Default for Readers {
+    fn default() -> Self {
+        Self(const { NonZeroUsize::new(4).unwrap() })
+    }
 }
 
 /// The reads that bring pieces of the model's files in, in one pass.
@@ -96,9 +107,9 @@ impl<'p> Reads<'p> {
         self.chunks.iter().map(|chunk| chunk.len).max().unwrap_or(0)
     }
 
-    /// Reads the pieces from the files at `paths`, the read after the one `deliver` is given into
-    /// the other of `buffers`; `deliver` gets each read's parts of the pieces, and keeps their
-    /// bytes until it returns.
+    /// Reads the pieces from the files at `paths`, split among `readers`, each read into one of
+    /// `buffers` while `deliver` is given the reads before; `deliver` gets each read's parts of
+    /// the pieces, and keeps their bytes until it returns.
     ///
     /// # Errors
     ///
@@ -106,13 +117,15 @@ impl<'p> Reads<'p> {
     ///
     /// # Panics
     ///
-    /// When a buffer is shorter than [`Reads::buffer`].
+    /// When there is no buffer, or a buffer is shorter than [`Reads::buffer`].
     pub fn stream(
         &self,
         paths: &[&Path],
+        readers: Readers,
         buffers: Vec<&mut [u8]>,
         mut deliver: impl FnMut(&[Part<'_>]) -> Result<(), ReadError>,
     ) -> Result<(), ReadError> {
+        assert!(!buffers.is_empty(), "a buffer to read into");
         let longest = self.longest();
         let (free, freed) = mpsc::channel::<&mut [u8]>();
         let (full, filled) = mpsc::sync_channel(buffers.len());
@@ -122,12 +135,18 @@ impl<'p> Reads<'p> {
             free.send(&mut buffer[skip..skip + longest])
                 .expect("the channel is open");
         }
-        let chunks = &self.chunks;
+        let (chunks, freed) = (&self.chunks, &Mutex::new(freed));
         thread::scope(|scope| {
-            let reader = thread::Builder::new()
-                .name("weights reader".to_owned())
-                .spawn_scoped(scope, move || read(paths, chunks, &freed, &full))
-                .expect("a thread for the reader");
+            let readers: Vec<_> = (spans(chunks, readers.0.get()).into_iter())
+                .map(|span| {
+                    let full = full.clone();
+                    thread::Builder::new()
+                        .name("weights reader".to_owned())
+                        .spawn_scoped(scope, move || read(paths, chunks, span, freed, &full))
+                        .expect("a thread for a reader")
+                })
+                .collect();
+            drop(full);
             let mut delivered = Ok(());
             for (chunk, buffer, read) in filled {
                 let chunk = &chunks[chunk];
@@ -141,27 +160,48 @@ impl<'p> Reads<'p> {
                 if delivered.is_err() {
                     break;
                 }
-                // The reader takes no more buffers once it has read the last chunk.
+                // The readers take no more buffers once they have read their last chunks.
                 free.send(buffer).ok();
             }
             drop(free);
-            let read = reader.join().expect("the reader returns");
+            let read = (readers.into_iter())
+                .map(|reader| reader.join().expect("a reader returns"))
+                .fold(Ok(()), Result::and);
             read.and(delivered)
         })
     }
 }
 
-/// Reads each of `chunks` into a buffer from `freed`, then hands it on through `full` with the
-/// chunk's index and how many bytes it holds; until the chunks run out or nobody takes them.
+/// The runs of `chunks` each of `readers` reads: one after the other, in order, of about equal
+/// bytes.
+fn spans(chunks: &[Chunk], readers: usize) -> Vec<Range<usize>> {
+    let total: usize = chunks.iter().map(|chunk| chunk.len).sum();
+    let mut before = 0;
+    let reader: Vec<usize> = (chunks.iter())
+        .map(|chunk| {
+            let reader = before * readers / total;
+            before += chunk.len;
+            reader
+        })
+        .collect();
+    (0..readers)
+        .map(|r| reader.partition_point(|&of| of < r)..reader.partition_point(|&of| of <= r))
+        .collect()
+}
+
+/// Reads each chunk of `span` into a buffer from `freed`, then hands it on through `full` with the
+/// chunk's index and how many bytes it holds; until the span ends or nobody takes them.
 fn read<'b>(
     paths: &[&Path],
     chunks: &[Chunk],
-    freed: &mpsc::Receiver<&'b mut [u8]>,
+    span: Range<usize>,
+    freed: &Mutex<mpsc::Receiver<&'b mut [u8]>>,
     full: &mpsc::SyncSender<(usize, &'b mut [u8], usize)>,
 ) -> Result<(), ReadError> {
     let mut files: Vec<Option<File>> = paths.iter().map(|_| None).collect();
-    for (index, chunk) in chunks.iter().enumerate() {
-        let Ok(buffer) = freed.recv() else {
+    for (index, chunk) in chunks[span.clone()].iter().enumerate() {
+        let index = span.start + index;
+        let Ok(buffer) = freed.lock().expect("no reader panics").recv() else {
             return Ok(());
         };
         let path = paths[chunk.file];

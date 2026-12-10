@@ -1,5 +1,5 @@
 use super::stream::{ALIGN, Sizes};
-use super::{Plan, ReadError};
+use super::{Plan, ReadError, Readers};
 use crate::deepseek41::fixture::Reference;
 use crate::gguf::GgmlType;
 use crate::gpu::{Gpu, GpuError};
@@ -25,22 +25,20 @@ fn products(weights: &Weights, cols: usize, rows: usize) -> Vec<f32> {
 }
 
 /// Each planned matrix is read to its place and taken back by its ticket, whatever the order of
-/// either and however many reads a matrix spans: in memory the products are the matrix's own, on
-/// the GPU those of a copy made from memory.
+/// either, however many reads a matrix spans and however many readers share them: in memory the
+/// products are the matrix's own, on the GPU those of a copy made from memory.
 #[test]
 fn planned_weights_are_read_to_their_places() {
-    for sizes in [
-        Sizes::LOAD,
-        Sizes {
-            chunk: ALIGN,
-            gap: 0,
-        },
-    ] {
-        read_to_their_places(sizes);
+    let small = Sizes {
+        chunk: ALIGN,
+        gap: 0,
+    };
+    for (sizes, readers) in [(Sizes::LOAD, 1), (Sizes::LOAD, 2), (small, 1), (small, 3)] {
+        read_to_their_places(sizes, Readers(readers.try_into().unwrap()));
     }
 }
 
-fn read_to_their_places(sizes: Sizes) {
+fn read_to_their_places(sizes: Sizes, readers: Readers) {
     let tiny = Reference::open("tiny.gguf");
     let names = [
         "blk.0.attn_q_a.weight",
@@ -56,7 +54,7 @@ fn read_to_their_places(sizes: Sizes) {
             _ => plan.gpu(&GPU, *m).unwrap(),
         })
         .collect();
-    let mut placed = plan.read_with(sizes).unwrap();
+    let mut placed = plan.read_with(sizes, readers).unwrap();
     for (i, (m, name)) in matrices.iter().zip(names).enumerate().rev() {
         let weights = placed.take(planned[i]);
         let (cols, rows) = (m.cols(), m.rows());
@@ -82,11 +80,11 @@ fn matrices_outside_the_models_files_do_not_read() {
     let elsewhere = Matrix::new(GgmlType::Q8_0, &[32, 1], &bytes).unwrap();
     let mut plan = Plan::new(tiny.gguf());
     plan.memory(elsewhere);
-    let error = plan.read().err().unwrap();
+    let error = plan.read(Readers::default()).err().unwrap();
     assert!(matches!(error, ReadError::Outside), "{error}");
     let mut plan = Plan::new(tiny.gguf());
     plan.gpu(&GPU, elsewhere).unwrap();
-    let error = plan.read().err().unwrap();
+    let error = plan.read(Readers::default()).err().unwrap();
     assert!(matches!(error, ReadError::Outside), "{error}");
 }
 
@@ -108,7 +106,7 @@ fn planned_weights_are_taken_once() {
     let tiny = Reference::open("tiny.gguf");
     let mut plan = Plan::new(tiny.gguf());
     let planned = plan.memory(tiny.matrix("output.weight"));
-    let mut placed = plan.read().unwrap();
+    let mut placed = plan.read(Readers::default()).unwrap();
     placed.take(planned);
     placed.take(planned);
 }

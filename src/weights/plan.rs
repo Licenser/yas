@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 use std::{io, mem, ptr};
 use stream::{Part, Piece, Reads, Sizes};
 
+pub use stream::Readers;
+
 /// Bytes a worker copies into memory at a time.
 const PIECE: usize = 2 << 20;
 
@@ -99,17 +101,17 @@ impl<'a> Plan<'a> {
         Planned(self.slots.len() - 1)
     }
 
-    /// Reads the model's files once, front to back, each matrix to its place; those in memory
-    /// into one region.
+    /// Reads the model's files once, front to back, with `readers` reading at once, each matrix
+    /// to its place; those in memory into one region.
     ///
     /// # Errors
     ///
     /// [`ReadError`] when a matrix cannot be read from the model's files to its place.
-    pub fn read(self) -> Result<Placed<'a>, ReadError> {
-        self.read_with(Sizes::LOAD)
+    pub fn read(self, readers: Readers) -> Result<Placed<'a>, ReadError> {
+        self.read_with(Sizes::LOAD, readers)
     }
 
-    fn read_with(self, sizes: Sizes) -> Result<Placed<'a>, ReadError> {
+    fn read_with(self, sizes: Sizes, readers: Readers) -> Result<Placed<'a>, ReadError> {
         let Self { gguf, mut slots } = self;
         let pieces = (slots.iter())
             .map(|slot| {
@@ -133,10 +135,10 @@ impl<'a> Plan<'a> {
         let mut region = Region::new(&in_memory).map_err(ReadError::Memory)?;
         let pinning = gpus.first().copied();
         let reads = Reads::new(&pieces, sizes);
-        let mut buffers = [
-            Buffer::new(pinning, reads.buffer())?,
-            Buffer::new(pinning, reads.buffer())?,
-        ];
+        // Two buffers a reader, so it reads into one while the other's parts go to their places.
+        let mut buffers = (0..2 * readers.0.get())
+            .map(|_| Buffer::new(pinning, reads.buffer()))
+            .collect::<Result<Vec<_>, _>>()?;
         let bytes = (buffers.iter_mut())
             .map(Buffer::bytes)
             .collect::<Result<Vec<_>, _>>()?;
@@ -151,7 +153,7 @@ impl<'a> Plan<'a> {
             })
             .collect();
         let paths: Vec<&Path> = gguf.paths().collect();
-        reads.stream(&paths, bytes, |parts| {
+        reads.stream(&paths, readers, bytes, |parts| {
             deliver(parts, region.bytes_mut(), &mut targets, &gpus)
         })?;
         drop(targets);

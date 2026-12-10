@@ -1,4 +1,4 @@
-use super::{ALIGN, Chunk, Part, Piece, Reads, Sizes, chunks, order};
+use super::{ALIGN, Chunk, Part, Piece, Readers, Reads, Sizes, chunks, order, spans};
 use crate::gguf::Location;
 use crate::weights::plan::ReadError;
 use proptest::collection::vec;
@@ -110,20 +110,48 @@ proptest! {
         }
     }
 
-    /// The stream hands on every piece's bytes as the files hold them.
+    /// The readers take the reads in runs that follow each other in the reads' order, and none
+    /// reads more than its share of the bytes by a whole read.
+    #[test]
+    fn reads_are_split_in_order_among_the_readers(
+        pieces in pieces(40_000),
+        sizes in sizes(),
+        readers in 1_usize..5,
+    ) {
+        let chunks = chunks(&pieces, &order(&pieces), sizes);
+        let spans = spans(&chunks, readers);
+        prop_assert_eq!(spans.len(), readers);
+        let mut next = 0;
+        for span in &spans {
+            prop_assert_eq!(span.start, next, "{:?}", spans);
+            next = span.end;
+        }
+        prop_assert_eq!(next, chunks.len());
+        let total: usize = chunks.iter().map(|c| c.len).sum();
+        for span in spans {
+            let read: usize = chunks[span.clone()].iter().map(|c| c.len).sum();
+            prop_assert!(read < total.div_ceil(readers) + sizes.chunk, "{:?} reads {}", span, read);
+        }
+    }
+
+    /// The stream hands on every piece's bytes as the files hold them, however many readers
+    /// share however many buffers.
     #[test]
     fn streamed_pieces_hold_the_bytes_of_their_files(
         pieces in pieces(1_500_000),
         sizes in sizes(),
+        readers in 1_usize..4,
+        buffers in 1_usize..5,
     ) {
         let (path, bytes) = tiny();
         let paths = [path.as_path(), path.as_path(), path.as_path()];
         let mut got: Vec<Vec<u8>> = pieces.iter().map(|p| vec![0; p.len]).collect();
         let mut held = vec![0; pieces.len()];
         let reads = Reads::new(&pieces, sizes);
-        let mut buffers = vec![vec![0; reads.buffer()]; 2];
+        let mut buffers = vec![vec![0; reads.buffer()]; buffers];
         let buffers = buffers.iter_mut().map(Vec::as_mut_slice).collect();
-        reads.stream(&paths, buffers, |parts: &[Part]| {
+        let readers = Readers(readers.try_into().unwrap());
+        reads.stream(&paths, readers, buffers, |parts: &[Part]| {
             for part in parts {
                 got[part.piece][part.at..part.at + part.bytes.len()].copy_from_slice(part.bytes);
                 held[part.piece] += part.bytes.len();
@@ -158,7 +186,7 @@ fn what_deliver_fails_with_ends_the_stream() {
     let buffers = buffers.iter_mut().map(Vec::as_mut_slice).collect();
     let mut calls = 0;
     let error = reads
-        .stream(&[path.as_path()], buffers, |_| {
+        .stream(&[path.as_path()], Readers::default(), buffers, |_| {
             calls += 1;
             Err(ReadError::Outside)
         })
@@ -186,7 +214,7 @@ fn files_that_cannot_be_read_are_named() {
         let mut buffers = vec![vec![0; reads.buffer()]; 2];
         let buffers = buffers.iter_mut().map(Vec::as_mut_slice).collect();
         let error = reads
-            .stream(&[path.as_path()], buffers, |_| Ok(()))
+            .stream(&[path.as_path()], Readers::default(), buffers, |_| Ok(()))
             .unwrap_err();
         assert!(
             matches!(&error, ReadError::File { path: at, source } if at == path && source.kind() == kind),
