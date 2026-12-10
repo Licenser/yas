@@ -461,6 +461,24 @@ extern "C" __global__ void scatter_add_rows(const float* from, const unsigned* r
     }
 }
 
+// Adds to each of `tokens` rows of `to` its `picks` rows of `from` in order; an index past `count` ends them.
+extern "C" __global__ void add_picks(const float* from, const unsigned* picks, float* to, int per_token, int count,
+                                     int width, int tokens) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < static_cast<size_t>(tokens) * width) {
+        const size_t token = i / width, column = i % width;
+        float sum = to[i];
+        for (int k = 0; k < per_token; ++k) {
+            const unsigned row = picks[token * per_token + k];
+            if (row >= static_cast<unsigned>(count)) {
+                break;
+            }
+            sum = __fadd_rn(sum, from[static_cast<size_t>(row) * width + column]);
+        }
+        to[i] = sum;
+    }
+}
+
 // Turns each of the `n` gate values into its row's weight times silu(gate) * up, the two clamped
 // to `limit` when it is positive. Rows are `hidden` wide; a thread a value.
 extern "C" __global__ void activate(float* gate, const float* up, const float* weights, int hidden, size_t n,

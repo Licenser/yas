@@ -6,7 +6,7 @@ mod tests;
 
 use crate::deepseek41::config;
 use crate::deepseek41::kernels::Kernels;
-use crate::gpu::{Gpu, GpuError};
+use crate::gpu::{Gpu, GpuError, GpuMatrix};
 use crate::matrix::{Job, Matrix, Tokens, multiply_all};
 use crate::probes;
 use crate::weights::Weights;
@@ -228,6 +228,21 @@ impl<'a> Expert<'a> {
     }
 
     /// Whether its three matrices are on `gpu`.
+    /// Its matrices, when all three are on `gpu`.
+    fn matrices_on(&self, gpu: &Gpu) -> Option<[&GpuMatrix; 3]> {
+        fn on<'w>(weights: &'w Weights, gpu: &Gpu) -> Option<&'w GpuMatrix> {
+            match weights {
+                Weights::Gpu(on, matrix) if std::ptr::eq(*on, gpu) => Some(matrix),
+                _ => None,
+            }
+        }
+        Some([
+            on(&self.gate, gpu)?,
+            on(&self.up, gpu)?,
+            on(&self.down, gpu)?,
+        ])
+    }
+
     fn is_on(&self, gpu: &Gpu) -> bool {
         [&self.gate, &self.up, &self.down]
             .iter()
@@ -352,11 +367,20 @@ impl<'a> Moe<'a> {
         };
 
         let token = |(_, token, _): &Pick| u32::try_from(*token).expect("tokens fit in u32");
+        // A chunk's experts on the GPU run together, a launch for each step and type of matrix.
+        let grouped = |group: &&[Pick]| {
+            let matrices = self.experts[group[0].0.0].matrices_on(gpu);
+            tokens > 1 && matrices.is_some_and(|m| m.iter().all(|m| gpu.groups(m.kind())))
+        };
+        let (resident, here): (Vec<&[Pick]>, Vec<&[Pick]>) = here.into_iter().partition(grouped);
         let rows: Vec<u32> = here.iter().flat_map(|g| g.iter().map(token)).collect();
         let weights: Vec<f32> = here.iter().flat_map(|g| g.iter().map(|p| p.2)).collect();
         let (rows, weights) = (gpu.upload(&rows)?, gpu.upload(&weights)?);
         let ones = gpu.upload(&vec![1.0; tokens])?;
         let mut out = self.shared.apply_on_gpu(kernels, x, &ones.slice(..))?;
+        if !resident.is_empty() {
+            self.grouped_on_gpu(kernels, x, &resident, &mut out)?;
+        }
         let streamed = here
             .iter()
             .any(|group| !self.experts[group[0].0.0].is_on(gpu));
@@ -392,6 +416,64 @@ impl<'a> Moe<'a> {
             gpu.synchronize()?;
         }
         Ok(out)
+    }
+
+    /// Adds into `out` the weighted outputs of the experts on the GPU of `groups`, each an
+    /// expert's picks, with a launch for each step and type of matrix.
+    fn grouped_on_gpu(
+        &self,
+        kernels: &Kernels,
+        x: &CudaSlice<f32>,
+        groups: &[&[Pick]],
+        out: &mut CudaSlice<f32>,
+    ) -> Result<(), GpuError> {
+        let gpu = kernels.gpu;
+        let dim = self.router.project.cols();
+        let tokens = x.len() / dim;
+        let matrices: Vec<[&GpuMatrix; 3]> = (groups.iter())
+            .map(|g| {
+                self.experts[g[0].0.0]
+                    .matrices_on(gpu)
+                    .expect("an expert on the GPU")
+            })
+            .collect();
+        let limit = self.experts[groups[0][0].0.0].limit;
+        let mut spans = Vec::with_capacity(groups.len());
+        let (mut rows, mut weights) = (Vec::new(), Vec::new());
+        let mut per_token = vec![Vec::new(); tokens];
+        for group in groups {
+            spans.push((rows.len(), group.len()));
+            for &(_, token, weight) in *group {
+                per_token[token].push(u32::try_from(rows.len()).expect("picks fit in u32"));
+                rows.push(u32::try_from(token).expect("tokens fit in u32"));
+                weights.push(weight);
+            }
+        }
+        let most = per_token.iter().map(Vec::len).max().unwrap_or(0).max(1);
+        let picks: Vec<u32> = (per_token.iter())
+            .flat_map(|p| {
+                p.iter()
+                    .copied()
+                    .chain(std::iter::repeat(u32::MAX))
+                    .take(most)
+            })
+            .collect();
+        let (rows, weights) = (gpu.upload(&rows)?, gpu.upload(&weights)?);
+        let inputs = kernels.gather_rows(x, &rows.slice(..), dim)?;
+        let rounded = gpu.rounded_to_int8(&inputs, dim)?;
+        let hidden = matrices[0][0].rows();
+        let step = |which: usize, rounded: &CudaSlice<u8>, width: usize| {
+            let mut products = gpu.zeros(rows.len() * width)?;
+            let each: Vec<&GpuMatrix> = matrices.iter().map(|m| m[which]).collect();
+            gpu.grouped_products(&each, &spans, rounded, &mut products)?;
+            Ok::<_, GpuError>(products)
+        };
+        let mut gate = step(0, &rounded, hidden)?;
+        let up = step(1, &rounded, hidden)?;
+        kernels.activate(&mut gate, &up, &weights.slice(..), limit)?;
+        let rounded = gpu.rounded_to_int8(&gate, hidden)?;
+        let products = step(2, &rounded, dim)?;
+        kernels.add_picks(&products, &gpu.upload(&picks)?, out, most)
     }
 
     /// Adds into `out` the weighted outputs of the experts of `groups`, each an expert's picks,

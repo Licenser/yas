@@ -352,19 +352,44 @@ proptest! {
     }
 
     /// Each row adds to the row its name gives, which no other row of the list names; the rows not
-    /// named keep their values.
+    /// named keep their values. Picked rows add to their token's row in the order picked.
     #[test]
     fn rows_add_to_the_rows_they_name(
-        (width, to, list, from) in (1_usize..80, 1_usize..20).prop_flat_map(|(width, rows)| (
+        (width, to, list, from, owners) in (1_usize..80, 1_usize..20).prop_flat_map(|(width, rows)| (
             Just(width),
             vec(-1e3_f32..1e3, rows * width),
             subsequence((0..u32::try_from(rows).unwrap()).collect::<Vec<_>>(), 0..=rows)
                 .prop_shuffle(),
         )).prop_flat_map(|(width, to, list)| {
-            let len = list.len() * width;
-            (Just(width), Just(to), Just(list), vec(-1e3_f32..1e3, len))
+            let (len, rows) = (list.len() * width, to.len() / width);
+            let owners = vec(0..rows, list.len());
+            (Just(width), Just(to), Just(list), vec(-1e3_f32..1e3, len), owners)
         }),
     ) {
+        let mut picks = vec![Vec::new(); to.len() / width];
+        for (row, &owner) in owners.iter().enumerate() {
+            picks[owner].push(u32::try_from(row).unwrap());
+        }
+        let mut want = to.clone();
+        for (token, picks) in picks.iter().enumerate() {
+            for &pick in picks {
+                let from = &from[pick as usize * width..][..width];
+                for (to, from) in want[token * width..].iter_mut().zip(from) {
+                    *to += from;
+                }
+            }
+        }
+        let most = picks.iter().map(Vec::len).max().unwrap_or(0).max(1);
+        let padded: Vec<u32> = (picks.iter())
+            .flat_map(|p| p.iter().copied().chain(std::iter::repeat(u32::MAX)).take(most))
+            .collect();
+        let mut got = GPU.upload(&to).unwrap();
+        if !from.is_empty() {
+            let (from, padded) = (GPU.upload(&from).unwrap(), GPU.upload(&padded).unwrap());
+            KERNELS.add_picks(&from, &padded, &mut got, most).unwrap();
+        }
+        prop_assert_eq!(bits(&GPU.download(&got).unwrap()), bits(&want));
+
         let mut want = to.clone();
         for (&row, from) in list.iter().zip(from.chunks_exact(width)) {
             for (to, from) in want[row as usize * width..].iter_mut().zip(from) {

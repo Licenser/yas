@@ -558,7 +558,7 @@ __device__ __forceinline__ void mma_k16(int (&c)[4], const uint32_t (&a)[4], con
 // cores, a scale's worth at a time, and add each product times its scales.
 template <typename Levels, int TOKENS>
 __device__ __forceinline__ void int8_products(const typename Levels::Block* w, const uint8_t* x, float* out,
-                                              int rows, int cols, int tokens) {
+                                              int rows, int cols, int first_token, int count) {
 #if __CUDA_ARCH__ >= 800
     constexpr int SCALE = Levels::SCALE, SCALES = 128 / SCALE, M_TILES = TOKENS == 32 ? 2 : 4,
                   N_TILES = TOKENS == 32 ? 2 : 4;
@@ -566,8 +566,7 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
     __shared__ __align__(16) int8_t xq[TOKENS * TILE_STRIDE], wq[128 * TILE_STRIDE];
     __shared__ float x_scales[TOKENS][4], x_sums[MINIMUMS ? TOKENS : 1][4];
     __shared__ float w_scales[SCALES][128], w_minimums[MINIMUMS ? SCALES : 1][128];
-    const int first_row = blockIdx.x * 128, first_token = blockIdx.y * TOKENS;
-    const int count = min(TOKENS, tokens - first_token);
+    const int first_row = blockIdx.x * 128;
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
     // The tokens and rows of this warp's outputs.
     const int wm = TOKENS == 32 ? 0 : (warp / 4) * 64, wn = TOKENS == 32 ? warp * 16 : (warp % 4) * 32;
@@ -684,14 +683,23 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
 #endif
 }
 
+// Each tile of the grouped kernels is three ints: the matrix of `matrices`, its first token and its count.
 #define INT8_PRODUCTS(name, Levels)                                                                              \
     extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
         int8_##name(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols, int tokens) {      \
-        int8_products<Levels, 128>(w, x, out, rows, cols, tokens);                                               \
+        const int first = blockIdx.y * 128;                                                                      \
+        int8_products<Levels, 128>(w, x, out, rows, cols, first, min(128, tokens - first));                      \
     }                                                                                                            \
     extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
         int8_##name##_32(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols, int tokens) { \
-        int8_products<Levels, 32>(w, x, out, rows, cols, tokens);                                                \
+        const int first = blockIdx.y * 32;                                                                       \
+        int8_products<Levels, 32>(w, x, out, rows, cols, first, min(32, tokens - first));                        \
+    }                                                                                                            \
+    extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
+        int8_grouped_##name(const Levels::Block* const* matrices, const int* tiles, const uint8_t* x, float* out, \
+                            int rows, int cols) {                                                                \
+        const int* tile = tiles + 3 * blockIdx.y;                                                                \
+        int8_products<Levels, 32>(matrices[tile[0]], x, out, rows, cols, tile[1], tile[2]);                      \
     }
 
 INT8_PRODUCTS(iq2_xxs, Iq2XxsLevels)

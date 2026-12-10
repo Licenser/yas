@@ -53,6 +53,7 @@ pub struct Kernels<'g> {
     store_window: CudaFunction,
     gather_rows: CudaFunction,
     scatter_add_rows: CudaFunction,
+    add_picks: CudaFunction,
     activate: CudaFunction,
     add: CudaFunction,
 }
@@ -136,6 +137,7 @@ impl<'g> Kernels<'g> {
             store_window: load("store_window")?,
             gather_rows: load("gather_rows")?,
             scatter_add_rows: load("scatter_add_rows")?,
+            add_picks: load("add_picks")?,
             activate: load("activate")?,
             add: load("add")?,
         })
@@ -523,6 +525,40 @@ impl<'g> Kernels<'g> {
         launch.arg(from).arg(rows).arg(to).arg(&count).arg(&width);
         self.gpu.timed(c"scatter_add_rows", 0, || {
             // SAFETY: a thread adds a float to a named row of `to`, which no other thread writes.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })
+    }
+
+    /// Adds to each token's row of `to` the rows of `from` its `per_token` entries of `picks`
+    /// name, in order; an entry past the rows of `from` ends a token's.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub fn add_picks(
+        &self,
+        from: &CudaSlice<f32>,
+        picks: &CudaSlice<u32>,
+        to: &mut CudaSlice<f32>,
+        per_token: usize,
+    ) -> Result<(), GpuError> {
+        let tokens = picks.len() / per_token;
+        let width = to.len() / tokens;
+        let count = from.len() / width;
+        let config = spread(to.len());
+        let [per_token, count, width, tokens] = [per_token, count, width, tokens].map(int);
+        let mut launch = self.gpu.launcher(&self.add_picks);
+        launch
+            .arg(from)
+            .arg(picks)
+            .arg(to)
+            .arg(&per_token)
+            .arg(&count)
+            .arg(&width)
+            .arg(&tokens);
+        self.gpu.timed(c"add_picks", 0, || {
+            // SAFETY: a thread reads its token's picked rows of `from` and writes one value of `to`.
             unsafe { launch.launch(config) }?;
             Ok(())
         })

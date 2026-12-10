@@ -1,4 +1,4 @@
-use super::{Bytes, Gpu, GpuError, STAGE, Timing, monotonic_ns};
+use super::{Bytes, Gpu, GpuError, GpuMatrix, STAGE, Timing, monotonic_ns};
 use crate::deepseek41::fixture::Reference;
 use crate::gguf::GgmlType;
 use crate::matrix::Matrix;
@@ -248,6 +248,50 @@ fn chunks_of_every_int8_type_are_the_decoded_dot_products() {
             off.is_none(),
             "{kind:?}, {tokens} tokens: {}",
             off.unwrap_or_default()
+        );
+    }
+    grouped_products_are_each_matrixs_own(&mut rng);
+}
+
+/// Matrices of several types multiplied together each give the products they give alone, for
+/// spans of one token, none, and more than a tile.
+fn grouped_products_are_each_matrixs_own(rng: &mut StdRng) {
+    let (rows, cols) = (130, 256);
+    let kinds = [
+        GgmlType::IQ2_XXS,
+        GgmlType::IQ1_M,
+        GgmlType::IQ2_XXS,
+        GgmlType::Q5_K,
+    ];
+    let matrices: Vec<Vec<u8>> = (kinds.iter())
+        .map(|&kind| drawn(kind, rows, cols, rng))
+        .collect();
+    let matrices: Vec<Matrix> = (kinds.iter().zip(&matrices))
+        .map(|(&kind, bytes)| Matrix::new(kind, &[cols as u64, rows as u64], bytes).unwrap())
+        .collect();
+    let spans = [(0, 1), (1, 20), (21, 0), (21, 40)];
+    let tokens = 61;
+    let x: Vec<f32> = (0..tokens * cols)
+        .map(|_| rng.random_range(-1.0..1.0))
+        .collect();
+    let on: Vec<GpuMatrix> = matrices.iter().map(|m| GPU.matrix(m).unwrap()).collect();
+    let rounded = GPU.rounded_to_int8(&GPU.upload(&x).unwrap(), cols).unwrap();
+    let mut out = GPU.zeros(tokens * rows).unwrap();
+    GPU.grouped_products(&on.iter().collect::<Vec<_>>(), &spans, &rounded, &mut out)
+        .unwrap();
+    let got = GPU.download(&out).unwrap();
+    for (matrix, &(first, count)) in matrices.iter().zip(&spans) {
+        let span = &x[first * cols..(first + count) * cols];
+        // A single token multiplies in int8 only beside another.
+        let alone = on_gpu(matrix, &[span, span].concat());
+        let want = &alone[..count * rows];
+        let got = &got[first * rows..(first + count) * rows];
+        assert_eq!(
+            got,
+            want,
+            "{:?}, tokens {first}..{}",
+            matrix.kind(),
+            first + count
         );
     }
 }

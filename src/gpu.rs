@@ -36,11 +36,31 @@ const MATRIX_KERNELS: [(GgmlType, &CStr); 8] = [
 
 /// The kernels of `kernels/matrix.cu` that multiply a chunk's tokens in int8 on the tensor cores,
 /// by the type of the matrices they read: in tiles of 128 tokens, and of 32.
-const INT8_KERNELS: [(GgmlType, &CStr, &CStr); 4] = [
-    (GgmlType::IQ2_XXS, c"int8_iq2_xxs", c"int8_iq2_xxs_32"),
-    (GgmlType::IQ2_XS, c"int8_iq2_xs", c"int8_iq2_xs_32"),
-    (GgmlType::IQ1_M, c"int8_iq1_m", c"int8_iq1_m_32"),
-    (GgmlType::Q5_K, c"int8_q5_k", c"int8_q5_k_32"),
+const INT8_KERNELS: [(GgmlType, &CStr, &CStr, &CStr); 4] = [
+    (
+        GgmlType::IQ2_XXS,
+        c"int8_iq2_xxs",
+        c"int8_iq2_xxs_32",
+        c"int8_grouped_iq2_xxs",
+    ),
+    (
+        GgmlType::IQ2_XS,
+        c"int8_iq2_xs",
+        c"int8_iq2_xs_32",
+        c"int8_grouped_iq2_xs",
+    ),
+    (
+        GgmlType::IQ1_M,
+        c"int8_iq1_m",
+        c"int8_iq1_m_32",
+        c"int8_grouped_iq1_m",
+    ),
+    (
+        GgmlType::Q5_K,
+        c"int8_q5_k",
+        c"int8_q5_k_32",
+        c"int8_grouped_q5_k",
+    ),
 ];
 
 /// The first compute capability whose tensor cores multiply int8 tiles of 16 × 8 × 32.
@@ -195,6 +215,7 @@ struct Int8Kernels {
     kind: GgmlType,
     narrow: (&'static CStr, CudaFunction),
     wide: (&'static CStr, CudaFunction),
+    grouped: (&'static CStr, CudaFunction),
 }
 
 impl Gpu {
@@ -230,11 +251,17 @@ impl Gpu {
         let major =
             context.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?;
         let int8_kernels = if major >= INT8_CAPABILITY {
-            let load = |&(kind, wide, narrow): &(GgmlType, &'static CStr, &'static CStr)| {
+            let load = |&(kind, wide, narrow, grouped): &(
+                GgmlType,
+                &'static CStr,
+                &'static CStr,
+                &'static CStr,
+            )| {
                 Ok::<_, DriverError>(Int8Kernels {
                     kind,
                     narrow: (narrow, function(narrow)?),
                     wide: (wide, function(wide)?),
+                    grouped: (grouped, function(grouped)?),
                 })
             };
             INT8_KERNELS.iter().map(load).collect::<Result<_, _>>()?
@@ -275,6 +302,11 @@ impl Gpu {
         (tokens > 1).then(kernels).flatten()
     }
 
+    /// Whether [`Gpu::grouped_products`] takes matrices of `kind`.
+    pub(crate) fn groups(&self, kind: GgmlType) -> bool {
+        self.int8_kernels(kind, 2).is_some()
+    }
+
     /// Whether the GPU multiplies `tokens` tokens with matrices of `kind` in int8.
     #[cfg(test)]
     pub(crate) fn multiplies_in_int8(&self, kind: GgmlType, tokens: usize) -> bool {
@@ -283,7 +315,15 @@ impl Gpu {
 
     /// Each `cols`-wide token of `x` as an int8 row: its values, then a scale and a sum of each
     /// group of them.
-    fn rounded_to_int8(&self, x: &CudaSlice<f32>, cols: usize) -> Result<CudaSlice<u8>, GpuError> {
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub(crate) fn rounded_to_int8(
+        &self,
+        x: &CudaSlice<f32>,
+        cols: usize,
+    ) -> Result<CudaSlice<u8>, GpuError> {
         let tokens = x.len() / cols;
         let too_large = || GpuError::TooLarge { rows: 0, cols };
         let row_bytes = cols + cols / INT8_GROUP * 2 * size_of::<f32>();
@@ -306,6 +346,86 @@ impl Gpu {
             Ok(())
         })?;
         Ok(rounded)
+    }
+
+    /// Multiplies each of `matrices`, all of one shape, with its span of the int8 rows in
+    /// `rounded`, into the same rows of `out`: a launch for each type of them.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub(crate) fn grouped_products(
+        &self,
+        matrices: &[&GpuMatrix],
+        spans: &[(usize, usize)],
+        rounded: &CudaSlice<u8>,
+        out: &mut CudaSlice<f32>,
+    ) -> Result<(), GpuError> {
+        use cudarc::driver::DevicePtr;
+        let Some(first) = matrices.first() else {
+            return Ok(());
+        };
+        let (rows, cols) = (first.rows, first.cols);
+        let mut kinds: Vec<GgmlType> = Vec::new();
+        for matrix in matrices {
+            if !kinds.contains(&matrix.kind) {
+                kinds.push(matrix.kind);
+            }
+        }
+        for kind in kinds {
+            let kernels = self
+                .int8_kernels(kind, 2)
+                .expect("an int8 kernel for each expert");
+            let mut pointers = Vec::new();
+            let mut syncs = Vec::new();
+            let mut tiles: Vec<i32> = Vec::new();
+            for (matrix, &(first_token, count)) in matrices.iter().zip(spans) {
+                if matrix.kind != kind || count == 0 {
+                    continue;
+                }
+                assert_eq!(
+                    (matrix.rows, matrix.cols),
+                    (rows, cols),
+                    "matrices of one shape"
+                );
+                let (pointer, sync) = matrix.bytes.device_ptr(&self.stream);
+                let index = i32::try_from(pointers.len()).expect("matrices fit in i32");
+                pointers.push(pointer);
+                syncs.push(sync);
+                for start in (0..count).step_by(INT8_NARROW as usize) {
+                    let take = (count - start).min(INT8_NARROW as usize);
+                    let at = i32::try_from(first_token + start).expect("tokens fit in i32");
+                    tiles.extend([index, at, i32::try_from(take).expect("a tile fits in i32")]);
+                }
+            }
+            let (pointers, tiles) = (self.upload(&pointers)?, self.upload(&tiles)?);
+            let config = LaunchConfig {
+                grid_dim: (
+                    rows.unsigned_abs().div_ceil(INT8_ROWS),
+                    u32::try_from(tiles.len() / 3).expect("tiles fit in u32"),
+                    1,
+                ),
+                block_dim: (INT8_THREADS, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let (name, function) = &kernels.grouped;
+            let mut launch = self.stream.launch_builder(function);
+            launch
+                .arg(&pointers)
+                .arg(&tiles)
+                .arg(rounded)
+                .arg(&mut *out)
+                .arg(&rows)
+                .arg(&cols);
+            self.timed(name, 0, || {
+                // SAFETY: each tile reads its matrix, `rows` rows of `cols` values, and its tokens'
+                // int8 rows of `rounded`, and writes those tokens' `rows` outputs to `out`.
+                unsafe { launch.launch(config) }?;
+                Ok(())
+            })?;
+            drop(syncs);
+        }
+        Ok(())
     }
 
     /// The memory still free on the GPU.
@@ -848,6 +968,12 @@ impl GpuMatrix {
     #[must_use]
     pub fn cols(&self) -> usize {
         self.cols.unsigned_abs() as usize
+    }
+
+    /// The type its rows are stored in.
+    #[must_use]
+    pub fn kind(&self) -> GgmlType {
+        self.kind
     }
 
     /// Queues on `gpu` the products of each token of `x` with every row, into `out` a token's
