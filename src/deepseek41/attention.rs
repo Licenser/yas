@@ -348,14 +348,7 @@ impl<'a> Attention<'a> {
             rounding::fp8(key);
         }
 
-        if let Some(compressor) = self.reach.as_ref().and_then(|r| r.compressor.as_ref()) {
-            let cache = memory.compressed[self.layer]
-                .as_mut()
-                .expect("memory for this model");
-            self.compress(compressor, x, start, cache);
-        }
-        let indexer = self.reach.as_ref().and_then(|r| r.indexer.as_ref());
-        let index_queries = indexer.map(|i| i.queries(&low_rank, x, start));
+        self.reach_back(x, &low_rank, start, memory, handoff);
 
         let window = &mut memory.windows[self.layer];
         let mut heads_out = vec![0.0; queries.len()];
@@ -373,16 +366,6 @@ impl<'a> Attention<'a> {
                 let cache = memory.compressed[reach.source]
                     .as_ref()
                     .expect("memory for this model");
-                // A group is visible once its last token has passed.
-                let visible = (position + 1) / reach.ratio;
-                if let (Some(indexer), Some(queries)) = (indexer, &index_queries) {
-                    handoff.picks[t] = if visible == 0 {
-                        Vec::new()
-                    } else {
-                        let candidates = &mut handoff.candidates[t];
-                        indexer.pick(queries.token(t), &cache.index_keys, visible, candidates)
-                    };
-                }
                 let group = |g: &usize| &cache.keys[g * head_dim..(g + 1) * head_dim];
                 keys.extend(handoff.picks[t].iter().map(group));
             }
@@ -393,6 +376,44 @@ impl<'a> Attention<'a> {
             rounding::fp8(out);
         }
         self.project_out(&heads_out, out);
+    }
+
+    /// Feeds the chunk `x` to the compressor where the layer compresses, and has its indexer pick
+    /// each token's compressed positions into `handoff` where it indexes.
+    fn reach_back(
+        &self,
+        x: &[f32],
+        low_rank: &[f32],
+        start: Position,
+        memory: &mut Memory,
+        handoff: &mut Handoff,
+    ) {
+        let Some(reach) = &self.reach else {
+            return;
+        };
+        if let Some(compressor) = &reach.compressor {
+            let cache = memory.compressed[self.layer]
+                .as_mut()
+                .expect("memory for this model");
+            self.compress(compressor, x, start, cache);
+        }
+        let Some(indexer) = &reach.indexer else {
+            return;
+        };
+        let queries = indexer.queries(low_rank, x, start);
+        let cache = memory.compressed[reach.source]
+            .as_ref()
+            .expect("memory for this model");
+        let per_token = handoff.picks.iter_mut().zip(&mut handoff.candidates);
+        for (t, (picks, candidates)) in per_token.enumerate() {
+            // A group is visible once its last token has passed.
+            let visible = (start.0 as usize + t + 1) / reach.ratio;
+            *picks = if visible == 0 {
+                Vec::new()
+            } else {
+                indexer.pick(queries.token(t), &cache.index_keys, visible, candidates)
+            };
+        }
     }
 
     /// Feeds a chunk to the compressor and keeps the keys of the groups it completes.
