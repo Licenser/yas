@@ -471,6 +471,58 @@ impl Gpu {
         found.result().is_ok()
     }
 
+    /// Restarts the record of the most memory the GPU's buffers took, and gives what they take now.
+    #[cfg(test)]
+    pub(crate) fn reset_peak(&self) -> Result<Bytes, GpuError> {
+        use sys::CUmemPool_attribute::{
+            CU_MEMPOOL_ATTR_USED_MEM_CURRENT, CU_MEMPOOL_ATTR_USED_MEM_HIGH,
+        };
+        self.synchronize()?;
+        let pool = self.pool()?;
+        let mut zero = 0_u64;
+        // SAFETY: the attribute takes a 64-bit value.
+        let reset = unsafe {
+            sys::cuMemPoolSetAttribute(pool, CU_MEMPOOL_ATTR_USED_MEM_HIGH, (&raw mut zero).cast())
+        };
+        reset.result()?;
+        Self::pool_bytes(pool, CU_MEMPOOL_ATTR_USED_MEM_CURRENT)
+    }
+
+    /// The most memory the GPU's buffers took since [`Gpu::reset_peak`].
+    #[cfg(test)]
+    pub(crate) fn peak(&self) -> Result<Bytes, GpuError> {
+        self.synchronize()?;
+        Self::pool_bytes(
+            self.pool()?,
+            sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_USED_MEM_HIGH,
+        )
+    }
+
+    /// The memory pool the GPU's buffers come from.
+    #[cfg(test)]
+    fn pool(&self) -> Result<sys::CUmemoryPool, GpuError> {
+        let context = self.stream.context();
+        context.bind_to_thread()?;
+        let mut pool = std::ptr::null_mut();
+        // SAFETY: the driver writes the device's pool to `pool`.
+        unsafe { sys::cuDeviceGetDefaultMemPool(&raw mut pool, context.cu_device()) }.result()?;
+        Ok(pool)
+    }
+
+    /// A count of bytes `attribute` gives of `pool`.
+    #[cfg(test)]
+    fn pool_bytes(
+        pool: sys::CUmemoryPool,
+        attribute: sys::CUmemPool_attribute,
+    ) -> Result<Bytes, GpuError> {
+        let mut bytes = 0_u64;
+        // SAFETY: the byte counts of a pool are 64-bit values.
+        unsafe { sys::cuMemPoolGetAttribute(pool, attribute, (&raw mut bytes).cast()) }.result()?;
+        Ok(Bytes(
+            usize::try_from(bytes).expect("a GPU's bytes fit in usize"),
+        ))
+    }
+
     /// `len` bytes of zeroed page-locked host memory, which every GPU copies from directly.
     ///
     /// # Errors

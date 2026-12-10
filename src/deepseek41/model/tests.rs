@@ -1,10 +1,10 @@
-use super::{Model, plan_dense, plan_experts};
+use super::{LOCKED_PER_TABLE_BYTE, Model, pass_bytes, plan_dense, plan_experts};
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::Loader;
 use crate::gguf::GgmlType;
 use crate::gpu::{Bytes, Gpu};
 use crate::matrix::Matrix;
-use crate::tokens::TokenId;
+use crate::tokens::{TokenCount, TokenId};
 use crate::weights::Weights;
 use crate::weights::plan::{Placed, Plan, Planned, Readers};
 use proptest::prelude::*;
@@ -18,6 +18,9 @@ fn tokens(reference: &Reference) -> Vec<TokenId> {
 
 /// How many tokens the reference runs.
 const TOKENS: usize = 20;
+
+/// A pass that takes every chunk the tests feed whole.
+const WHOLE: TokenCount = TokenCount(64);
 
 /// The logits after the last token of each chunk, `tokens` fed to a new sequence a chunk of
 /// `chunks` tokens at a time.
@@ -47,7 +50,7 @@ fn ends(logits: &[f32], chunks: &[usize]) -> Vec<f32> {
 /// The logits after each of the reference's tokens, fed one at a time.
 static ALONE: LazyLock<Vec<f32>> = LazyLock::new(|| {
     let tiny = Reference::open("tiny.gguf");
-    let model = Model::load(tiny.gguf(), tiny.config(), &[], Readers::default()).unwrap();
+    let model = Model::load(tiny.gguf(), tiny.config(), &[], Readers::default(), WHOLE).unwrap();
     logits(
         &model,
         &tokens(&Reference::open("model.gguf")),
@@ -58,7 +61,7 @@ static ALONE: LazyLock<Vec<f32>> = LazyLock::new(|| {
 #[test]
 fn logits_match_the_reference() {
     let tiny = Reference::open("tiny.gguf");
-    let model = Model::load(tiny.gguf(), tiny.config(), &[], Readers::default()).unwrap();
+    let model = Model::load(tiny.gguf(), tiny.config(), &[], Readers::default(), WHOLE).unwrap();
     let shown = format!("{model:?}");
     assert!(
         !shown.contains("Mapped(") && !shown.contains("GpuMatrix"),
@@ -88,12 +91,16 @@ proptest! {
     // Each case runs twenty tokens through the whole model.
     #![proptest_config(ProptestConfig::with_cases(8))]
 
-    /// However a sequence is cut into chunks, a chunk's last token gets the logits it gets fed
-    /// alone.
+    /// However a sequence is cut into chunks, and however few tokens a pass takes, a chunk's last
+    /// token gets the logits it gets fed alone.
     #[test]
-    fn chunks_give_the_logits_of_single_tokens(cuts in proptest::collection::vec(1_usize..20, 0..6)) {
+    fn chunks_give_the_logits_of_single_tokens(
+        cuts in proptest::collection::vec(1_usize..20, 0..6),
+        pass in 1_u32..24,
+    ) {
         let tiny = Reference::open("tiny.gguf");
-        let model = Model::load(tiny.gguf(), tiny.config(), &[], Readers::default()).unwrap();
+        let readers = Readers::default();
+        let model = Model::load(tiny.gguf(), tiny.config(), &[], readers, TokenCount(pass)).unwrap();
         let tokens = tokens(&Reference::open("model.gguf"));
         let mut cuts = cuts;
         cuts.extend([0, TOKENS]);
@@ -105,8 +112,9 @@ proptest! {
     }
 }
 
+/// A model on the GPU gives the reference's logits, and its passes fit in the room it leaves.
 #[test]
-fn a_model_on_the_gpu_gives_the_references_logits() {
+fn a_model_on_the_gpu_gives_the_references_logits_in_its_room() {
     let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
     let tiny = Reference::open("tiny.gguf");
     let model = Model::load(
@@ -114,6 +122,7 @@ fn a_model_on_the_gpu_gives_the_references_logits() {
         tiny.config(),
         std::slice::from_ref(&gpu),
         Readers::default(),
+        WHOLE,
     )
     .unwrap();
     let shown = format!("{model:?}");
@@ -130,6 +139,45 @@ fn a_model_on_the_gpu_gives_the_references_logits() {
     let chunks = [1, 3, 5, 11];
     let got = logits(&model, &tokens, &chunks);
     assert_close(&got, &ends(&want, &chunks), 4e-6, "chunked");
+    // A new process would wait for its own GPU context, which the suite has no time for.
+    assert_passes_fit(&gpu);
+}
+
+/// A pass takes no more of `gpu`'s memory than the model leaves free for it, a longer pass no
+/// more than the room grows by, and a prompt fed in shorter passes takes less.
+fn assert_passes_fit(gpu: &Gpu) {
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    let reference = tokens(&Reference::open("model.gguf"));
+    let taken = |pass: usize, count: usize| {
+        let gpus = std::slice::from_ref(gpu);
+        let pass = TokenCount(u32::try_from(pass).unwrap());
+        let model = Model::load(tiny.gguf(), config.clone(), gpus, Readers::default(), pass);
+        let model = model.unwrap();
+        let tokens: Vec<TokenId> = reference.iter().copied().cycle().take(count).collect();
+        let mut sequence = model.sequence();
+        let before = gpu.reset_peak().unwrap();
+        model.forward(&tokens, &mut sequence);
+        gpu.peak().unwrap().0 - before.0
+    };
+    let room = |count: usize| pass_bytes(&config, count).0;
+    let (few, many) = (8, WHOLE.0 as usize);
+    let (taken_few, taken_many) = (taken(many, few), taken(many, many));
+    assert!(
+        taken_many <= room(many),
+        "{many} tokens took {taken_many} bytes"
+    );
+    let grown = taken_many.saturating_sub(taken_few);
+    assert!(
+        grown <= room(many) - room(few),
+        "{} more tokens took {grown} bytes",
+        many - few
+    );
+    let in_passes = taken(few, many);
+    assert!(
+        in_passes < taken_many,
+        "passes of {few} took {in_passes} bytes"
+    );
 }
 
 /// The tiny model's routed experts of its first two layers, in order.
@@ -175,14 +223,42 @@ fn routed_experts_fill_each_gpu_in_turn() {
     let mut plan = Plan::new(tiny.gguf());
     let mut rooms = [
         (&gpus[0], Bytes(expert + expert / 2)),
-        (&gpus[1], Bytes(2 * expert + 1)),
+        (&gpus[1], Bytes(2 * expert + expert / 4)),
     ];
     let planned = plan_experts(&mut plan, &experts, &mut rooms).unwrap();
-    assert_eq!(rooms.map(|(_, room)| room), [Bytes(expert / 2), Bytes(1)]);
+    let left = rooms.map(|(_, room)| room);
+    assert_eq!(left, [Bytes(expert / 2), Bytes(expert / 4)]);
     let mut want = vec![None; experts.len()];
     want[..3].copy_from_slice(&[Some(0), Some(1), Some(1)]);
     let mut placed = plan.read(Readers::default()).unwrap();
     assert_eq!(gpus_of(&mut placed, planned, &gpus), want);
+}
+
+/// An expert goes to a GPU only with room left for the page tables each GPU keeps of the memory
+/// locked for them: what is planned in memory, and the experts that stay there.
+#[test]
+fn experts_leave_room_for_the_page_tables_of_locked_memory() {
+    let gpus = [Gpu::new(Gpu::roomiest().unwrap()).unwrap()];
+    let tiny = Reference::open("tiny.gguf");
+    let dense = tiny.matrix("blk.0.attn_q_a.weight");
+    let experts = experts(&tiny);
+    let size = |expert: &[Matrix; 3]| expert.iter().map(|m| m.bytes().len()).sum::<usize>();
+    let two = size(&experts[0]) + size(&experts[1]);
+    let stays = dense.bytes().len() + experts.iter().map(size).sum::<usize>() - two;
+    let tables = stays.div_ceil(LOCKED_PER_TABLE_BYTE);
+    for (room, on_gpu) in [(two + tables - 1, 1), (two + tables, 2)] {
+        let mut plan = Plan::new(tiny.gguf());
+        plan.memory(dense);
+        let mut rooms = [(&gpus[0], Bytes(room))];
+        let planned = plan_experts(&mut plan, &experts, &mut rooms).unwrap();
+        let mut placed = plan.read(Readers::default()).unwrap();
+        let placed = gpus_of(&mut placed, planned, &gpus);
+        assert_eq!(
+            placed.iter().flatten().count(),
+            on_gpu,
+            "a room of {room} bytes"
+        );
+    }
 }
 
 /// Weights of a type without a GPU kernel go into memory and take none of the GPU's room.

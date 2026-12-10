@@ -24,10 +24,10 @@ pub const MOST_DIMS: usize = 512;
 
 /// Key rows a block of [`Kernels::attend`] takes of a token's: a token's result depends on these
 /// alone, never on how many tokens a chunk holds.
-const PART_KEYS: usize = 64;
+pub(crate) const PART_KEYS: usize = 64;
 
 /// Most bytes of the parts one launch of [`Kernels::attend`] leaves before merging them.
-const PARTS_BYTES: usize = 64 << 20;
+pub(crate) const PARTS_BYTES: usize = 64 << 20;
 
 /// How [`Kernels::attend_split`] splits its work: each token's keys into parts of `keys` rows,
 /// and the tokens into launches of at most `tokens`.

@@ -6,7 +6,7 @@ mod stream;
 mod tests;
 
 use crate::gguf::Gguf;
-use crate::gpu::{Gpu, GpuError, GpuMatrix, Pinned};
+use crate::gpu::{Bytes, Gpu, GpuError, GpuMatrix, Pinned};
 use crate::matrix::{Matrix, Region};
 use crate::weights::Weights;
 use memmap2::MmapMut;
@@ -94,6 +94,16 @@ impl<'a> Plan<'a> {
     pub fn gpu(&mut self, gpu: &'a Gpu, matrix: Matrix<'a>) -> Result<Planned, GpuError> {
         let copy = gpu.reserve(&matrix)?;
         Ok(self.slot(Slot::Gpu(gpu, matrix, copy)))
+    }
+
+    /// Bytes of the matrices placed in memory, which [`Plan::read`] locks for the GPUs.
+    #[must_use]
+    pub fn in_memory(&self) -> Bytes {
+        let bytes = |slot: &Slot| match slot {
+            Slot::Memory(matrix) => matrix.bytes().len(),
+            Slot::Gpu(..) => 0,
+        };
+        Bytes(self.slots.iter().map(bytes).sum())
     }
 
     fn slot(&mut self, slot: Slot<'a>) -> Planned {

@@ -5,10 +5,10 @@
 mod tests;
 
 use crate::deepseek41::attention::{Attention, Handoff, Memory, Vectors};
-use crate::deepseek41::config::Config;
+use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::engram::{Engram, Hashes, Lookback, NgramHash};
 use crate::deepseek41::hyper::{HyperConnection, Mix, collapse, expand_and_collapse};
-use crate::deepseek41::kernels::{COEFFICIENTS, Kernels};
+use crate::deepseek41::kernels::{COEFFICIENTS, Kernels, PART_KEYS, PARTS_BYTES};
 use crate::deepseek41::load::{LoadError, Loader, Sublayer};
 use crate::deepseek41::moe::Moe;
 use crate::gguf::Gguf;
@@ -16,7 +16,7 @@ use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::matrix::{Matrix, Resident};
 use crate::ops::rms_norm;
 use crate::probes;
-use crate::tokens::{Position, TokenId};
+use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
 use crate::weights::plan::{Plan, Planned, Readers};
 use cudarc::driver::CudaSlice;
@@ -33,6 +33,8 @@ pub struct Model<'a> {
     ngrams: Option<NgramHash>,
     /// What runs the blocks on the first GPU, when there is one.
     on_gpu: Option<OnGpu<'a>>,
+    /// The most tokens a pass through the blocks takes.
+    pass: usize,
 }
 
 /// The kernels that keep each token's residual streams on a GPU between the blocks, and the
@@ -74,8 +76,43 @@ struct Pending {
     coefficients: CudaSlice<f32>,
 }
 
-/// GPU memory the routed experts leave free, for the tokens and products of each multiplication.
+/// GPU memory the routed experts leave free on a GPU that runs only experts, for their tokens.
 const SPARE: Bytes = Bytes::gib(2);
+
+/// GPU memory a pass takes besides its tokens' buffers: the pool's chunks they leave part-used,
+/// small buffers, and the streamed experts' copies in flight.
+const PASS_SLACK: Bytes = Bytes::mib(512);
+
+/// GPU memory a pass of `tokens` takes beyond the weights on the GPU that runs the blocks: what a
+/// layer holds at its widest, attention's output matrix, and the keys the tokens add.
+fn pass_bytes(config: &Config, tokens: usize) -> Bytes {
+    let a = &config.attention;
+    let heads = a.heads * a.head_dim;
+    // The streams, the last sublayer's output, the collapsed row and attention's output.
+    let rows = (config.hyper.copies + 3) * config.dim + 2 * COEFFICIENTS;
+    // The rotations, the low-rank query, the queries, the key, its list, the heads' outputs and
+    // the output matrices' rows.
+    let listed = a.window + config.indexer.top_k;
+    let attention = a.rope_dim + a.q_rank + 2 * heads + a.head_dim + listed + 1;
+    let output = a.out_groups * a.out_rank + heads / a.out_groups + a.out_rank;
+    // Compressed keys grow by doubling, so a token has up to three rows while they move.
+    let compressed = |layer: &config::Layer| match layer.attention {
+        config::Attention::Compressed {
+            ratio,
+            compresses: true,
+            ..
+        } => 3 * a.head_dim / ratio,
+        _ => 0,
+    };
+    let keys: usize = config.layers.iter().map(compressed).sum();
+    // An int8 row takes under two bytes a value, and the output matrix's input is the widest.
+    let int8 = 2 * a.out_groups * a.out_rank;
+    let per_token = size_of::<f32>() * (rows + attention + output + keys) + int8;
+    let parts = a.heads * listed.div_ceil(PART_KEYS) * (a.head_dim + 2) * size_of::<f32>();
+    let parts = (tokens * parts).min(PARTS_BYTES.max(parts));
+    let windows = config.layers.len() * a.window * a.head_dim * size_of::<f32>();
+    Bytes(tokens * per_token + parts + windows + PASS_SLACK.0)
+}
 
 /// One layer: the engram's lookup where the layer has one, then attention and the experts, each
 /// between hyper-connections.
@@ -154,26 +191,37 @@ fn plan_dense<'a>(
     }
 }
 
+/// Bytes of host memory locked for the GPUs to a byte of the page tables each GPU keeps of it: an
+/// 8-byte entry a 4 KiB page.
+const LOCKED_PER_TABLE_BYTE: usize = 512;
+
 /// Places `experts` on each GPU of `rooms` in turn, in order, each whose types it has kernels for
-/// and that fits in what is left of its room; the rest in memory.
+/// and that fits in what is left of its room beside the page tables of what stays in memory; the
+/// rest in memory.
 fn plan_experts<'a>(
     plan: &mut Plan<'a>,
     experts: &[[Matrix<'a>; 3]],
     rooms: &mut [(&'a Gpu, Bytes)],
 ) -> Result<Vec<[Planned; 3]>, GpuError> {
+    let size = |expert: &[Matrix; 3]| expert.iter().map(|m| m.bytes().len()).sum::<usize>();
+    let mut held = plan.in_memory().0 + experts.iter().map(size).sum::<usize>();
     let mut places: Vec<Option<[Planned; 3]>> = vec![None; experts.len()];
     for (gpu, room) in rooms {
         for (expert, place) in experts.iter().zip(&mut places) {
-            let size = Bytes(expert.iter().map(|matrix| matrix.bytes().len()).sum());
-            let fits = size <= *room && expert.iter().all(|matrix| gpu.multiplies(matrix.kind()));
-            if place.is_none() && fits {
+            let size = size(expert);
+            let fits = || {
+                let tables = (held - size).div_ceil(LOCKED_PER_TABLE_BYTE);
+                size + tables <= room.0 && expert.iter().all(|m| gpu.multiplies(m.kind()))
+            };
+            if place.is_none() && fits() {
                 let [gate, up, down] = *expert;
                 *place = Some([
                     plan.gpu(gpu, gate)?,
                     plan.gpu(gpu, up)?,
                     plan.gpu(gpu, down)?,
                 ]);
-                room.0 -= size.0;
+                room.0 -= size;
+                held -= size;
             }
         }
     }
@@ -195,7 +243,8 @@ pub struct Sequence {
 impl<'a> Model<'a> {
     /// The model in `gguf`, which `config` describes: the weights it multiplies on the first of
     /// `gpus` where it has a kernel for them, then as many routed experts as fit on each of them in
-    /// turn, from the first layer on; the rest in memory. `readers` read the files at once.
+    /// turn, from the first layer on; the rest in memory. `readers` read the files at once. A pass
+    /// through the blocks takes at most `pass` tokens, and the first GPU keeps room for one.
     ///
     /// # Errors
     ///
@@ -206,6 +255,7 @@ impl<'a> Model<'a> {
         config: Config,
         gpus: &'a [Gpu],
         readers: Readers,
+        pass: TokenCount,
     ) -> Result<Self, LoadError> {
         let loader = Loader::new(gguf, config.clone());
         let ngrams = loader.ngram_hash()?;
@@ -225,8 +275,13 @@ impl<'a> Model<'a> {
         let mut planned = (dense.iter())
             .map(|weights| plan_dense(&mut plan, gpus.first(), mapped(weights)))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut rooms = (gpus.iter())
-            .map(|gpu| Ok((gpu, Bytes(gpu.free()?.0.saturating_sub(SPARE.0)))))
+        let pass = pass.0 as usize;
+        // The first GPU runs the blocks, so it keeps room for a pass.
+        let spares = [pass_bytes(&config, pass)]
+            .into_iter()
+            .chain(std::iter::repeat(SPARE));
+        let mut rooms = (gpus.iter().zip(spares))
+            .map(|(gpu, spare)| Ok((gpu, Bytes(gpu.free()?.0.saturating_sub(spare.0)))))
             .collect::<Result<Vec<_>, GpuError>>()?;
         let experts: Vec<[Matrix<'a>; 3]> = (routed.iter())
             .map(|expert| expert.each_ref().map(|weights| mapped(weights)))
@@ -258,6 +313,7 @@ impl<'a> Model<'a> {
             head,
             ngrams,
             on_gpu,
+            pass,
         })
     }
 
@@ -398,6 +454,20 @@ impl<'a> Model<'a> {
     pub fn forward(&self, tokens: &[TokenId], sequence: &mut Sequence) -> Vec<f32> {
         assert!(!tokens.is_empty(), "a chunk holds a token");
         probes::forward_start(tokens.len(), sequence.next);
+        let mut x = Vec::new();
+        for pass in tokens.chunks(self.pass.max(1)) {
+            x = self.pass(pass, sequence);
+        }
+        let mut logits = vec![0.0; self.vocab()];
+        self.head.apply(&x, &mut logits);
+        probes::head_done();
+        probes::forward_done(tokens.len());
+        logits
+    }
+
+    /// Feeds `tokens` to `sequence` in one pass through the blocks; gives the last one's streams
+    /// collapsed and normalized for the head.
+    fn pass(&self, tokens: &[TokenId], sequence: &mut Sequence) -> Vec<f32> {
         let hashes = self
             .ngrams
             .as_ref()
@@ -408,13 +478,9 @@ impl<'a> Model<'a> {
                 .expect("the GPU runs the blocks"),
             None => self.run(tokens, hashes.as_ref(), sequence),
         };
-        let mut logits = vec![0.0; self.vocab()];
-        self.head.apply(&x, &mut logits);
-        probes::head_done();
-        let fed = u32::try_from(tokens.len()).expect("chunks fit in u32");
+        let fed = u32::try_from(tokens.len()).expect("passes fit in u32");
         sequence.next = Position(sequence.next.0 + fed);
-        probes::forward_done(tokens.len());
-        logits
+        x
     }
 }
 
