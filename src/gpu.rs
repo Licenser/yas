@@ -497,6 +497,19 @@ impl Gpu {
         Ok(self.stream.alloc_zeros(len)?)
     }
 
+    /// The values of `values` from `from` on, in a buffer of their own.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or copy them.
+    pub fn suffix<T: DeviceRepr>(
+        &self,
+        values: &CudaSlice<T>,
+        from: usize,
+    ) -> Result<CudaSlice<T>, GpuError> {
+        Ok(self.stream.clone_dtod(&values.slice(from..))?)
+    }
+
     /// Waits for the work queued so far, then copies `values` out of GPU memory.
     ///
     /// # Errors

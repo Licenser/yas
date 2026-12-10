@@ -378,8 +378,11 @@ impl<'a> Model<'a> {
         tokens: &[TokenId],
         hashes: Option<&Hashes>,
         sequence: &mut Sequence,
+        ahead: usize,
     ) -> Result<Vec<f32>, GpuError> {
         let (kernels, eps) = (&on_gpu.kernels, on_gpu.eps);
+        let (dim, width) = (self.config.dim, self.config.hyper.copies * self.config.dim);
+        let mut kept = tokens.len();
         let gpu = kernels.gpu;
         let mut streams = gpu.upload(&self.embedded(tokens))?;
         // The first attention reads the first copy alone.
@@ -394,6 +397,19 @@ impl<'a> Model<'a> {
         };
         let mut handoff = Handoff::new(tokens.len());
         for (block, [attention_norm, _]) in self.blocks.iter().zip(&on_gpu.norms) {
+            let tail = reaching(&self.config, block.layer, ahead);
+            if tail == 0 {
+                return Ok(Vec::new());
+            }
+            if tail < kept {
+                let skip = kept - tail;
+                streams = gpu.suffix(&streams, skip * width)?;
+                last.output = (last.output.map(|o| gpu.suffix(&o, skip * dim))).transpose()?;
+                last.coefficients = gpu.suffix(&last.coefficients, skip * COEFFICIENTS)?;
+                handoff.keep_last(tail);
+                kept = tail;
+            }
+            let skipped = u32::try_from(tokens.len() - kept).expect("passes fit in u32");
             if let Some(engram) = &block.engram {
                 probes::engram_start(block.layer, tokens.len());
                 if let Some(output) = last.output.take() {
@@ -409,7 +425,7 @@ impl<'a> Model<'a> {
                 on_gpu,
                 &mut streams,
                 &last,
-                sequence.next,
+                Position(sequence.next.0 + skipped),
                 &mut sequence.memory,
                 &mut handoff,
             )?;
@@ -428,7 +444,7 @@ impl<'a> Model<'a> {
             eps,
         )?;
         let mut x = gpu.download(&x)?;
-        Ok(x.split_off((tokens.len() - 1) * self.config.dim))
+        Ok(x.split_off((kept - 1) * self.config.dim))
     }
 
     /// Each of `tokens`' embedding, in each copy of its stream.
@@ -455,8 +471,10 @@ impl<'a> Model<'a> {
         assert!(!tokens.is_empty(), "a chunk holds a token");
         probes::forward_start(tokens.len(), sequence.next);
         let mut x = Vec::new();
+        let mut ahead = tokens.len();
         for pass in tokens.chunks(self.pass.max(1)) {
-            x = self.pass(pass, sequence);
+            ahead -= pass.len();
+            x = self.pass(pass, sequence, ahead);
         }
         let mut logits = vec![0.0; self.vocab()];
         self.head.apply(&x, &mut logits);
@@ -465,16 +483,16 @@ impl<'a> Model<'a> {
         logits
     }
 
-    /// Feeds `tokens` to `sequence` in one pass through the blocks; gives the last one's streams
-    /// collapsed and normalized for the head.
-    fn pass(&self, tokens: &[TokenId], sequence: &mut Sequence) -> Vec<f32> {
+    /// Feeds `tokens` to `sequence` in one pass through the blocks, `ahead` more of the prompt
+    /// after them; gives the last one's streams collapsed and normalized for the head.
+    fn pass(&self, tokens: &[TokenId], sequence: &mut Sequence, ahead: usize) -> Vec<f32> {
         let hashes = self
             .ngrams
             .as_ref()
             .map(|n| n.hash(tokens, &mut sequence.lookback));
         let x = match &self.on_gpu {
             Some(on_gpu) => self
-                .run_on_gpu(on_gpu, tokens, hashes.as_ref(), sequence)
+                .run_on_gpu(on_gpu, tokens, hashes.as_ref(), sequence, ahead)
                 .expect("the GPU runs the blocks"),
             None => self.run(tokens, hashes.as_ref(), sequence),
         };
@@ -559,6 +577,27 @@ impl Block<'_> {
             output: Some(output),
             coefficients: moe_mixes,
         })
+    }
+}
+
+/// How many of the prompt's last tokens, `ahead` of them after the pass, the block `layer` runs:
+/// past the last block that compresses or looks up, tokens reach the end through windows.
+fn reaching(config: &Config, layer: usize, ahead: usize) -> usize {
+    let writes = |l: &config::Layer| {
+        l.engram
+            || matches!(
+                l.attention,
+                config::Attention::Compressed {
+                    compresses: true,
+                    ..
+                }
+            )
+    };
+    match config.layers.iter().rposition(writes) {
+        Some(last) if layer > last => {
+            (config.attention.window * (config.layers.len() - layer)).saturating_sub(ahead)
+        }
+        _ => usize::MAX,
     }
 }
 

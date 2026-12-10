@@ -162,6 +162,13 @@ impl Handoff {
             candidates: vec![Vec::new(); tokens],
         }
     }
+
+    /// Keeps the picks of its last `count` tokens alone.
+    pub fn keep_last(&mut self, count: usize) {
+        let first = self.picks.len() - count;
+        self.picks.drain(..first);
+        self.candidates.drain(..first);
+    }
 }
 
 /// The keys of a sequence's last `window` tokens at one layer, in a ring.

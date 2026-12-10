@@ -1,4 +1,5 @@
-use super::{LOCKED_PER_TABLE_BYTE, Model, pass_bytes, plan_dense, plan_experts};
+use super::{LOCKED_PER_TABLE_BYTE, Model, pass_bytes, plan_dense, plan_experts, reaching};
+use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::Loader;
 use crate::gguf::GgmlType;
@@ -112,17 +113,44 @@ proptest! {
     }
 }
 
+/// Blocks up to the last that compresses or looks up run every token; each later one runs a
+/// window more than the next, less the prompt's tokens after the pass.
+#[test]
+fn blocks_past_the_last_writer_run_the_windows_reach() {
+    let mut config = Reference::open("tiny.gguf").config();
+    let window = config.attention.window;
+    let last = config.layers.len() - 1;
+    let reach = |config: &Config, ahead| {
+        (0..=last)
+            .map(|l| reaching(config, l, ahead))
+            .collect::<Vec<_>>()
+    };
+    let all = usize::MAX;
+    assert_eq!(
+        reach(&config, 0),
+        [all, all, all, all, all, 3 * window, 2 * window, window]
+    );
+    assert_eq!(
+        reach(&config, window + 1)[5..],
+        [2 * window - 1, window - 1, 0]
+    );
+    // A lookup takes every token of its pass.
+    config.layers[6].engram = true;
+    assert_eq!(reach(&config, 0)[5..], [all, all, window]);
+}
+
 /// A model on the GPU gives the reference's logits, and its passes fit in the room it leaves.
 #[test]
 fn a_model_on_the_gpu_gives_the_references_logits_in_its_room() {
     let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
     let tiny = Reference::open("tiny.gguf");
+    // Passes shorter than the window's reach, so a chunk's earlier passes stop before the last block.
     let model = Model::load(
         tiny.gguf(),
         tiny.config(),
         std::slice::from_ref(&gpu),
         Readers::default(),
-        WHOLE,
+        TokenCount(4),
     )
     .unwrap();
     let shown = format!("{model:?}");
