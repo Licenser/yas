@@ -271,7 +271,7 @@ impl<'a> Engram<'a> {
     }
 
     /// [`Engram::apply`] on the GPU of `kernels`, to `streams` there; the table's rows are still
-    /// looked up on the host.
+    /// looked up on the host, and multiplied there when the kv matrix is in memory.
     ///
     /// # Errors
     ///
@@ -279,30 +279,36 @@ impl<'a> Engram<'a> {
     ///
     /// # Panics
     ///
-    /// When the kv matrix is not on the kernels' GPU, the streams have other than [`COPIES`]
-    /// copies, or `streams` is not a stream for each token of `hashes`.
+    /// When the kv matrix is on another GPU, the streams have other than [`COPIES`] copies, or
+    /// `streams` is not a stream for each token of `hashes`.
     pub fn apply_on_gpu(
         &self,
         kernels: &Kernels,
         hashes: &Hashes,
         streams: &mut CudaSlice<f32>,
     ) -> Result<(), GpuError> {
-        let Weights::Gpu(gpu, kv) = &self.kv else {
-            panic!("the kv matrix is on a GPU");
-        };
-        assert!(
-            ptr::eq(*gpu, kernels.gpu),
-            "the kv matrix is on the kernels' GPU"
-        );
+        let gpu = kernels.gpu;
         assert_eq!(self.copies, COPIES, "the kernels' copies");
         assert_eq!(
             streams.len(),
             hashes.tokens * self.weight.len(),
             "a stream per token"
         );
-        let looked_up = gpu.upload(&self.looked_up(hashes))?;
-        let mut keys_and_values = gpu.zeros(hashes.tokens * self.kv.rows())?;
-        kv.apply(gpu, &looked_up, &mut keys_and_values)?;
+        let looked_up = self.looked_up(hashes);
+        let keys_and_values = match &self.kv {
+            Weights::Gpu(on, kv) => {
+                assert!(ptr::eq(*on, gpu), "the kv matrix is on the kernels' GPU");
+                let looked_up = gpu.upload(&looked_up)?;
+                let mut products = gpu.zeros(hashes.tokens * self.kv.rows())?;
+                kv.apply(gpu, &looked_up, &mut products)?;
+                products
+            }
+            kv => {
+                let mut products = vec![0.0; hashes.tokens * kv.rows()];
+                kv.apply(&looked_up, &mut products);
+                gpu.upload(&products)?
+            }
+        };
         let weight = gpu.upload(&self.weight)?;
         let dim = self.weight.len() / self.copies;
         let n = i32::try_from(dim).expect("rows fit in i32");

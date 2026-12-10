@@ -6,8 +6,9 @@ mod tests;
 
 use crate::deepseek41::attention::{Attention, Handoff, Memory};
 use crate::deepseek41::config::Config;
-use crate::deepseek41::engram::{Engram, Lookback, NgramHash};
-use crate::deepseek41::hyper::{HyperConnection, Mix, collapse};
+use crate::deepseek41::engram::{Engram, Hashes, Lookback, NgramHash};
+use crate::deepseek41::hyper::{HyperConnection, Mix, collapse, expand_and_collapse};
+use crate::deepseek41::kernels::{COEFFICIENTS, Kernels};
 use crate::deepseek41::load::{LoadError, Loader, Sublayer};
 use crate::deepseek41::moe::Moe;
 use crate::gguf::Gguf;
@@ -18,6 +19,7 @@ use crate::probes;
 use crate::tokens::{Position, TokenId};
 use crate::weights::Weights;
 use crate::weights::plan::{Plan, Planned, Readers};
+use cudarc::driver::CudaSlice;
 
 /// A DeepSeek-V4.1 model: the weights it multiplies read from its GGUF files once, into memory
 /// or onto GPUs; its engram tables looked up in the files.
@@ -29,6 +31,41 @@ pub struct Model<'a> {
     norm: Vec<f32>,
     head: Weights<'a>,
     ngrams: Option<NgramHash>,
+    /// What runs the blocks on the first GPU, when there is one.
+    on_gpu: Option<OnGpu<'a>>,
+}
+
+/// The kernels that keep each token's residual streams on a GPU between the blocks, and the
+/// weights of the norms the streams collapse by there.
+#[derive(Debug)]
+struct OnGpu<'a> {
+    kernels: Kernels<'a>,
+    /// Per block, the attention's norm and the experts'.
+    norms: Vec<[CudaSlice<f32>; 2]>,
+    /// The norm before the head.
+    norm: CudaSlice<f32>,
+    eps: f32,
+}
+
+impl<'a> OnGpu<'a> {
+    /// The kernels on `gpu`, and the norms of `blocks` and the head's `norm` copied to it.
+    fn new(gpu: &'a Gpu, blocks: &[Block], norm: &[f32], eps: f32) -> Result<Self, GpuError> {
+        let norms = (blocks.iter())
+            .map(|b| Ok([gpu.upload(&b.attention_norm)?, gpu.upload(&b.moe_norm)?]))
+            .collect::<Result<_, GpuError>>()?;
+        Ok(Self {
+            kernels: Kernels::new(gpu)?,
+            norms,
+            norm: gpu.upload(norm)?,
+            eps,
+        })
+    }
+}
+
+/// A sublayer's output, while it is still to be added to the streams, and its coefficients.
+struct Pending {
+    output: Option<CudaSlice<f32>>,
+    coefficients: CudaSlice<f32>,
 }
 
 /// GPU memory the routed experts leave free, for the tokens and products of each multiplication.
@@ -204,6 +241,9 @@ impl<'a> Model<'a> {
         let Weights::Host(embedding) = placed.take(embedding) else {
             unreachable!("the embedding is planned in memory");
         };
+        let on_gpu = (gpus.first())
+            .map(|gpu| OnGpu::new(gpu, &blocks, &norm, config.norm_eps))
+            .transpose()?;
         Ok(Self {
             config,
             embedding,
@@ -211,6 +251,7 @@ impl<'a> Model<'a> {
             norm,
             head,
             ngrams,
+            on_gpu,
         })
     }
 
@@ -228,6 +269,104 @@ impl<'a> Model<'a> {
     #[must_use]
     pub fn vocab(&self) -> usize {
         self.head.rows()
+    }
+
+    /// Runs `tokens` through the blocks on the host; gives the last one's streams collapsed and
+    /// normalized for the head.
+    fn run(
+        &self,
+        tokens: &[TokenId],
+        hashes: Option<&Hashes>,
+        sequence: &mut Sequence,
+    ) -> Vec<f32> {
+        let (dim, copies) = (self.config.dim, self.config.hyper.copies);
+        let mut stream = self.embedded(tokens);
+        // The first attention reads the first copy alone.
+        let mut pre = vec![0.0; tokens.len() * copies];
+        pre.iter_mut()
+            .step_by(copies)
+            .for_each(|weight| *weight = 1.0);
+        let mut handoff = Handoff::new(tokens.len());
+        for block in &self.blocks {
+            if let Some(engram) = &block.engram {
+                probes::engram_start(block.layer, tokens.len());
+                engram.apply(hashes.expect("a model with an engram hashes"), &mut stream);
+                probes::engram_done(block.layer);
+            }
+            pre = block.forward(
+                &mut stream,
+                &pre,
+                sequence.next,
+                &mut sequence.memory,
+                &mut handoff,
+                &self.config,
+            );
+        }
+        probes::head_start();
+        let last = tokens.len() - 1;
+        let stream = &stream[last * copies * dim..];
+        let pre = &pre[last * copies..];
+        collapsed(stream, pre, copies, &self.norm, self.config.norm_eps)
+    }
+
+    /// [`Model::run`] with the streams on the GPU of `on_gpu`.
+    fn run_on_gpu(
+        &self,
+        on_gpu: &OnGpu,
+        tokens: &[TokenId],
+        hashes: Option<&Hashes>,
+        sequence: &mut Sequence,
+    ) -> Result<Vec<f32>, GpuError> {
+        let (kernels, eps) = (&on_gpu.kernels, on_gpu.eps);
+        let gpu = kernels.gpu;
+        let mut streams = gpu.upload(&self.embedded(tokens))?;
+        // The first attention reads the first copy alone.
+        let mut first = vec![0.0; tokens.len() * COEFFICIENTS];
+        first
+            .iter_mut()
+            .step_by(COEFFICIENTS)
+            .for_each(|weight| *weight = 1.0);
+        let mut last = Pending {
+            output: None,
+            coefficients: gpu.upload(&first)?,
+        };
+        let mut handoff = Handoff::new(tokens.len());
+        for (block, [attention_norm, _]) in self.blocks.iter().zip(&on_gpu.norms) {
+            if let Some(engram) = &block.engram {
+                probes::engram_start(block.layer, tokens.len());
+                if let Some(output) = last.output.take() {
+                    let streams = &mut streams;
+                    let c = &last.coefficients;
+                    expand_and_collapse(kernels, Some(&output), streams, c, attention_norm, eps)?;
+                }
+                let hashes = hashes.expect("a model with an engram hashes");
+                engram.apply_on_gpu(kernels, hashes, &mut streams)?;
+                probes::engram_done(block.layer);
+            }
+            last = block.forward_on_gpu(
+                on_gpu,
+                &mut streams,
+                &last,
+                sequence.next,
+                &mut sequence.memory,
+                &mut handoff,
+            )?;
+        }
+        probes::head_start();
+        let Pending {
+            output,
+            coefficients,
+        } = last;
+        let (x, _) = expand_and_collapse(
+            kernels,
+            output.as_ref(),
+            &mut streams,
+            &coefficients,
+            &on_gpu.norm,
+            eps,
+        )?;
+        let mut x = gpu.download(&x)?;
+        Ok(x.split_off((tokens.len() - 1) * self.config.dim))
     }
 
     /// Each of `tokens`' embedding, in each copy of its stream.
@@ -251,47 +390,18 @@ impl<'a> Model<'a> {
     /// When `tokens` is empty, a token is outside the vocabulary, or `sequence` is not of this
     /// model.
     pub fn forward(&self, tokens: &[TokenId], sequence: &mut Sequence) -> Vec<f32> {
-        let last = tokens.len().checked_sub(1).expect("a chunk holds a token");
+        assert!(!tokens.is_empty(), "a chunk holds a token");
         probes::forward_start(tokens.len(), sequence.next);
-        let (dim, copies) = (self.config.dim, self.config.hyper.copies);
-        let mut stream = self.embedded(tokens);
         let hashes = self
             .ngrams
             .as_ref()
             .map(|n| n.hash(tokens, &mut sequence.lookback));
-        // The first attention reads the first copy alone.
-        let mut pre = vec![0.0; tokens.len() * copies];
-        pre.iter_mut()
-            .step_by(copies)
-            .for_each(|weight| *weight = 1.0);
-        let mut handoff = Handoff::new(tokens.len());
-        for block in &self.blocks {
-            if let Some(engram) = &block.engram {
-                probes::engram_start(block.layer, tokens.len());
-                engram.apply(
-                    hashes.as_ref().expect("a model with an engram hashes"),
-                    &mut stream,
-                );
-                probes::engram_done(block.layer);
-            }
-            pre = block.forward(
-                &mut stream,
-                &pre,
-                sequence.next,
-                &mut sequence.memory,
-                &mut handoff,
-                &self.config,
-            );
-        }
-        probes::head_start();
-        let stream = &stream[last * copies * dim..];
-        let x = collapsed(
-            stream,
-            &pre[last * copies..],
-            copies,
-            &self.norm,
-            self.config.norm_eps,
-        );
+        let x = match &self.on_gpu {
+            Some(on_gpu) => self
+                .run_on_gpu(on_gpu, tokens, hashes.as_ref(), sequence)
+                .expect("the GPU runs the blocks"),
+            None => self.run(tokens, hashes.as_ref(), sequence),
+        };
         let mut logits = vec![0.0; self.vocab()];
         self.head.apply(&x, &mut logits);
         probes::head_done();
@@ -331,6 +441,57 @@ impl Block<'_> {
         expand(&moe_mixes, &out, stream);
         probes::moe_done(self.layer);
         pres(&moe_mixes)
+    }
+}
+
+impl Block<'_> {
+    /// [`Block::forward`] with `streams` on the GPU of `on_gpu`, after `last` is added to them;
+    /// attention and the experts still read and write the host's memory. Gives the experts'
+    /// output and coefficients.
+    fn forward_on_gpu(
+        &self,
+        on_gpu: &OnGpu,
+        streams: &mut CudaSlice<f32>,
+        last: &Pending,
+        start: Position,
+        memory: &mut Memory,
+        handoff: &mut Handoff,
+    ) -> Result<Pending, GpuError> {
+        let (kernels, eps) = (&on_gpu.kernels, on_gpu.eps);
+        let gpu = kernels.gpu;
+        let [attention_norm, moe_norm] = &on_gpu.norms[self.layer];
+        let (output, c) = (last.output.as_ref(), &last.coefficients);
+        let (x, inverse_rms) =
+            expand_and_collapse(kernels, output, streams, c, attention_norm, eps)?;
+        let tokens = inverse_rms.len();
+        probes::attention_start(self.layer, tokens);
+        let attention_mixes = self
+            .attention_hyper
+            .mix_on_gpu(kernels, streams, &inverse_rms)?;
+        let x = gpu.download(&x)?;
+        let mut out = vec![0.0; x.len()];
+        self.attention.forward(&x, start, memory, handoff, &mut out);
+        let output = gpu.upload(&out)?;
+        probes::attention_done(self.layer);
+        probes::moe_start(self.layer, tokens);
+        // The experts read the copies as attention's coefficients collapse them.
+        let (x, inverse_rms) = expand_and_collapse(
+            kernels,
+            Some(&output),
+            streams,
+            &attention_mixes,
+            moe_norm,
+            eps,
+        )?;
+        let moe_mixes = self.moe_hyper.mix_on_gpu(kernels, streams, &inverse_rms)?;
+        let x = gpu.download(&x)?;
+        self.moe.apply(&x, &mut out);
+        let output = gpu.upload(&out)?;
+        probes::moe_done(self.layer);
+        Ok(Pending {
+            output: Some(output),
+            coefficients: moe_mixes,
+        })
     }
 }
 

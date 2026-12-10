@@ -86,7 +86,8 @@ fn lookups_match_the_reference() {
     }
 }
 
-/// The GPU adds each token's Engram value as the reference does, a chunk at a time.
+/// The GPU adds each token's Engram value as the reference does, a chunk at a time, with the kv
+/// matrix on the GPU and in memory.
 #[test]
 fn lookups_on_the_gpu_match_the_reference() {
     let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
@@ -97,11 +98,13 @@ fn lookups_on_the_gpu_match_the_reference() {
     let reference = Reference::open("engram.gguf");
     let tokens = tokens(&reference);
     let width = config.hyper.copies * config.dim;
-    for layer in [1, 4] {
+    for (layer, kv_on_gpu) in [(1, true), (4, true), (1, false)] {
         let engram = Loader::new(tiny.gguf(), config.clone()).engram(layer, &ngrams);
         let mut engram = engram.unwrap().unwrap();
         read_in(tiny.gguf(), [engram.weights_mut()].into_iter()).unwrap();
-        onto(engram.weights_mut(), &gpu);
+        if kv_on_gpu {
+            onto(engram.weights_mut(), &gpu);
+        }
         let input = reference.floats(&format!("engram.{layer}.input"));
         let mut lookback = Lookback::default();
         let (mut start, mut stream) = (0, Vec::new());

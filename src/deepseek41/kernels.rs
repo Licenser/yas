@@ -16,6 +16,7 @@ pub const COEFFICIENTS: usize = (2 + COPIES) * COPIES;
 pub(crate) const THREADS: u32 = 256;
 
 /// DeepSeek-V4.1's kernels on `gpu`.
+#[derive(Debug)]
 pub struct Kernels<'g> {
     pub(crate) gpu: &'g Gpu,
     pub(crate) hyper_coefficients: CudaFunction,
