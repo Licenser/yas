@@ -18,6 +18,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// The matrix kernels, compiled from `kernels/matrix.cu` by the build script.
 const MATRIX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matrix.fatbin"));
 
+/// The kernels of `kernels/matrix.cu`, by the type of the matrices they read.
+const MATRIX_KERNELS: [(GgmlType, &CStr); 2] = [
+    (GgmlType::F32, c"matrix_f32"),
+    (GgmlType::BF16, c"matrix_bf16"),
+];
+
 /// Rows a block of a matrix kernel computes, a warp each.
 const ROWS_PER_BLOCK: u32 = 8;
 
@@ -39,8 +45,14 @@ pub struct Gpu {
     ordinal: usize,
     stream: Arc<CudaStream>,
     timing: Mutex<Timing>,
-    matrix_f32: CudaFunction,
-    matrix_bf16: CudaFunction,
+    matrix_kernels: Vec<Kernel>,
+}
+
+/// A kernel loaded onto a GPU, which multiplies matrices of `kind`.
+struct Kernel {
+    kind: GgmlType,
+    name: &'static CStr,
+    function: CudaFunction,
 }
 
 impl Gpu {
@@ -52,13 +64,27 @@ impl Gpu {
     pub fn new(ordinal: usize) -> Result<Self, GpuError> {
         let context = CudaContext::new(ordinal)?;
         let matrix = context.load_module(Ptx::from_binary(MATRIX.to_vec()))?;
+        let load = |&(kind, name): &(GgmlType, &'static CStr)| -> Result<Kernel, GpuError> {
+            let function = matrix.load_function(&name.to_string_lossy())?;
+            Ok(Kernel {
+                kind,
+                name,
+                function,
+            })
+        };
         Ok(Self {
             ordinal,
             stream: context.new_stream()?,
             timing: Mutex::default(),
-            matrix_f32: matrix.load_function("matrix_f32")?,
-            matrix_bf16: matrix.load_function("matrix_bf16")?,
+            matrix_kernels: MATRIX_KERNELS.iter().map(load).collect::<Result<_, _>>()?,
         })
+    }
+
+    /// The kernel that multiplies matrices of `kind`.
+    fn matrix_kernel(&self, kind: GgmlType) -> Option<&Kernel> {
+        self.matrix_kernels
+            .iter()
+            .find(|kernel| kernel.kind == kind)
     }
 
     /// The ordinal of the GPU with the most memory.
@@ -120,7 +146,7 @@ impl Gpu {
     /// it.
     pub fn matrix(&self, matrix: &Matrix) -> Result<GpuMatrix, GpuError> {
         let kind = matrix.kind();
-        if ![GgmlType::F32, GgmlType::BF16].contains(&kind) {
+        if self.matrix_kernel(kind).is_none() {
             return Err(GpuError::Unsupported(kind));
         }
         let (rows, cols) = (matrix.rows(), matrix.cols());
@@ -289,6 +315,7 @@ impl GpuMatrix {
     /// # Panics
     ///
     /// When `x` is not whole tokens or `out` does not hold one output per row and token.
+    /// When `gpu` has no kernel for the matrix's type.
     pub fn apply(
         &self,
         gpu: &Gpu,
@@ -303,16 +330,15 @@ impl GpuMatrix {
         let tokens = x.len() / cols;
         assert_eq!(out.len(), tokens * rows, "{tokens} outputs");
         let tokens = i32::try_from(tokens).map_err(|_| GpuError::TooLarge { rows, cols })?;
-        let kernel = match self.kind {
-            GgmlType::F32 => &gpu.matrix_f32,
-            _ => &gpu.matrix_bf16,
-        };
+        let kernel = gpu
+            .matrix_kernel(self.kind)
+            .expect("every GPU loads the same kernels");
         let config = LaunchConfig {
             grid_dim: (self.rows.unsigned_abs().div_ceil(ROWS_PER_BLOCK), 1, 1),
             block_dim: (ROWS_PER_BLOCK * 32, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut launch = gpu.stream.launch_builder(kernel);
+        let mut launch = gpu.stream.launch_builder(&kernel.function);
         launch
             .arg(&self.bytes)
             .arg(x)
@@ -320,11 +346,7 @@ impl GpuMatrix {
             .arg(&self.rows)
             .arg(&self.cols)
             .arg(&tokens);
-        let name = match self.kind {
-            GgmlType::F32 => c"matrix_f32",
-            _ => c"matrix_bf16",
-        };
-        gpu.timed(name, self.bytes.len(), || {
+        gpu.timed(kernel.name, self.bytes.len(), || {
             // SAFETY: the kernel reads `rows` rows of `cols` values of the matrix's type from
             // `bytes`, `tokens` tokens of `cols` floats from `x`, and writes `tokens` × `rows`
             // floats to `out`, which are the sizes of the buffers given.
