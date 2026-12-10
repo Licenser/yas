@@ -415,6 +415,7 @@ __device__ __forceinline__ int signed_bytes(uint32_t grid, uint32_t signs) {
 
 struct Iq2XxsLevels {
     using Block = BlockIQ2_XXS;
+    static constexpr int VALUES = 256;
     static constexpr int SCALE = 32;
     static constexpr bool MINIMUMS = false;
     __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&)[2]) {
@@ -439,6 +440,7 @@ struct Iq2XxsLevels {
 
 struct Iq2XsLevels {
     using Block = BlockIQ2_XS;
+    static constexpr int VALUES = 256;
     static constexpr int SCALE = 16;
     static constexpr bool MINIMUMS = false;
     __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[4], float (&)[4]) {
@@ -475,6 +477,7 @@ __device__ __forceinline__ int eightfold(uint32_t grid, int delta) {
 // IQ1_M's levels are eight times the grid value plus its delta's sign, so they stay integers.
 struct Iq1MLevels {
     using Block = BlockIQ1_M;
+    static constexpr int VALUES = 256;
     static constexpr int SCALE = 16;
     static constexpr bool MINIMUMS = false;
     __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[4], float (&)[4]) {
@@ -506,6 +509,7 @@ struct Iq1MLevels {
 
 struct Q5KLevels {
     using Block = BlockQ5_K;
+    static constexpr int VALUES = 256;
     static constexpr int SCALE = 32;
     static constexpr bool MINIMUMS = true;
     __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&m)[2]) {
@@ -526,6 +530,60 @@ struct Q5KLevels {
             q[k] = static_cast<int>((low & 0x0F0F0F0Fu) | (((fifth >> (2 * pair)) & 0x01010101u) << 4));
             q[8 + k] =
                 static_cast<int>(((low >> 4) & 0x0F0F0F0Fu) | (((fifth >> (2 * pair + 1)) & 0x01010101u) << 4));
+        }
+    }
+};
+
+// Four bytes from two 16-bit words, as blocks of an odd number of words align only to 2 bytes.
+__device__ __forceinline__ uint32_t two_words(const uint16_t* words) {
+    return words[0] | static_cast<uint32_t>(words[1]) << 16;
+}
+
+// Q6_K's levels less 32 fit in int8: each 64 of a block take the low or high nibbles of one half's
+// low bits, with their two high bits.
+struct Q6KLevels {
+    using Block = BlockQ6_K;
+    static constexpr int VALUES = 256;
+    static constexpr int SCALE = 16;
+    static constexpr bool MINIMUMS = false;
+    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[4], float (&)[4]) {
+        const Block& block = blocks[col / 256];
+        const int part = (col % 256) / 64, half = part / 2, nibble = part % 2;
+        const float scale = __half2float(block.d);
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            d[g] = scale * block.scales[8 * half + g % 2 + 2 * (2 * nibble + g / 2)];
+        }
+        const uint16_t* lows = reinterpret_cast<const uint16_t*>(block.ql + 64 * half);
+        const uint16_t* highs = reinterpret_cast<const uint16_t*>(block.qh + 32 * half);
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const uint32_t low = (two_words(lows + 16 * i + 2 * k) >> (4 * nibble)) & 0x0F0F0F0Fu;
+                const uint32_t high = (two_words(highs + 2 * k) >> (2 * (2 * nibble + i))) & 0x03030303u;
+                q[8 * i + k] = static_cast<int>(__vsub4(low | high << 4, 0x20202020u));
+            }
+        }
+    }
+};
+
+// Q8_0's levels are its bytes, with a scale to each block of 32.
+struct Q8_0Levels {
+    using Block = BlockQ8_0;
+    static constexpr int VALUES = 32;
+    static constexpr int SCALE = 32;
+    static constexpr bool MINIMUMS = false;
+    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&)[2]) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const Block& block = blocks[col / 32 + i];
+            d[i] = __half2float(block.d);
+            const uint16_t* words = reinterpret_cast<const uint16_t*>(block.qs);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                q[8 * i + k] = static_cast<int>(two_words(words + 2 * k));
+            }
         }
     }
 };
@@ -573,7 +631,7 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
     const size_t row_bytes = int8_row_bytes(cols);
     const int decoded_row = threadIdx.x / 2, half = threadIdx.x % 2;
     const typename Levels::Block* blocks =
-        w + static_cast<size_t>(min(first_row + decoded_row, rows - 1)) * (cols / 256);
+        w + static_cast<size_t>(min(first_row + decoded_row, rows - 1)) * (cols / Levels::VALUES);
     float acc[M_TILES][N_TILES][4] = {};
     for (int step = 0; step < cols / 128; ++step) {
         for (int i = threadIdx.x; i < TOKENS * 8; i += blockDim.x) {
@@ -706,3 +764,5 @@ INT8_PRODUCTS(iq2_xxs, Iq2XxsLevels)
 INT8_PRODUCTS(iq2_xs, Iq2XsLevels)
 INT8_PRODUCTS(iq1_m, Iq1MLevels)
 INT8_PRODUCTS(q5_k, Q5KLevels)
+INT8_PRODUCTS(q6_k, Q6KLevels)
+INT8_PRODUCTS(q8_0, Q8_0Levels)

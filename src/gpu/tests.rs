@@ -94,7 +94,7 @@ fn off_from_decoded(matrix: &Matrix, x: &[f32], got: &[f32]) -> Option<String> {
     let (rows, cols) = (matrix.rows(), matrix.cols());
     let tokens = x.len() / cols;
     let rounded;
-    let x = if GPU.multiplies_in_int8(matrix.kind(), tokens) {
+    let x = if GPU.multiplies_in_int8(matrix.kind(), tokens, cols) {
         rounded = rounded_to_int8(x);
         &rounded
     } else {
@@ -235,8 +235,14 @@ fn chunks_of_every_int8_type_are_the_decoded_dot_products() {
         GgmlType::IQ2_XS,
         GgmlType::IQ1_M,
         GgmlType::Q5_K,
+        GgmlType::Q6_K,
+        GgmlType::Q8_0,
     ];
     for (kind, tokens) in kinds.into_iter().flat_map(|kind| [(kind, 20), (kind, 130)]) {
+        assert!(
+            GPU.multiplies_in_int8(kind, tokens, 256),
+            "{kind:?} in int8"
+        );
         let (rows, cols) = (130, 256);
         let bytes = drawn(kind, rows, cols, &mut rng);
         let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
@@ -262,6 +268,8 @@ fn grouped_products_are_each_matrixs_own(rng: &mut StdRng) {
         GgmlType::IQ1_M,
         GgmlType::IQ2_XXS,
         GgmlType::Q5_K,
+        GgmlType::Q6_K,
+        GgmlType::Q8_0,
     ];
     let matrices: Vec<Vec<u8>> = (kinds.iter())
         .map(|&kind| drawn(kind, rows, cols, rng))
@@ -269,8 +277,8 @@ fn grouped_products_are_each_matrixs_own(rng: &mut StdRng) {
     let matrices: Vec<Matrix> = (kinds.iter().zip(&matrices))
         .map(|(&kind, bytes)| Matrix::new(kind, &[cols as u64, rows as u64], bytes).unwrap())
         .collect();
-    let spans = [(0, 1), (1, 20), (21, 0), (21, 40)];
-    let tokens = 61;
+    let spans = [(0, 1), (1, 20), (21, 0), (21, 40), (61, 33), (94, 2)];
+    let tokens = 96;
     let x: Vec<f32> = (0..tokens * cols)
         .map(|_| rng.random_range(-1.0..1.0))
         .collect();

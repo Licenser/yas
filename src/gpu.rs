@@ -37,7 +37,7 @@ const MATRIX_KERNELS: [(GgmlType, &CStr); 8] = [
 
 /// The kernels of `kernels/matrix.cu` that multiply a chunk's tokens in int8 on the tensor cores,
 /// by the type of the matrices they read: in tiles of 128 tokens, and of 32.
-const INT8_KERNELS: [(GgmlType, &CStr, &CStr, &CStr); 4] = [
+const INT8_KERNELS: [(GgmlType, &CStr, &CStr, &CStr); 6] = [
     (
         GgmlType::IQ2_XXS,
         c"int8_iq2_xxs",
@@ -61,6 +61,18 @@ const INT8_KERNELS: [(GgmlType, &CStr, &CStr, &CStr); 4] = [
         c"int8_q5_k",
         c"int8_q5_k_32",
         c"int8_grouped_q5_k",
+    ),
+    (
+        GgmlType::Q6_K,
+        c"int8_q6_k",
+        c"int8_q6_k_32",
+        c"int8_grouped_q6_k",
+    ),
+    (
+        GgmlType::Q8_0,
+        c"int8_q8_0",
+        c"int8_q8_0_32",
+        c"int8_grouped_q8_0",
     ),
 ];
 
@@ -322,10 +334,18 @@ impl Gpu {
         self.int8_kernels(kind, 2).is_some()
     }
 
-    /// Whether the GPU multiplies `tokens` tokens with matrices of `kind` in int8.
+    /// The int8 kernels for `tokens` tokens of a matrix of `kind` with `cols` columns, which the
+    /// kernels take 128 a step.
+    fn int8_for(&self, kind: GgmlType, tokens: usize, cols: usize) -> Option<&Int8Kernels> {
+        self.int8_kernels(kind, tokens)
+            .filter(|_| cols.is_multiple_of(128))
+    }
+
+    /// Whether the GPU multiplies `tokens` tokens with a matrix of `kind` with `cols` columns in
+    /// int8.
     #[cfg(test)]
-    pub(crate) fn multiplies_in_int8(&self, kind: GgmlType, tokens: usize) -> bool {
-        self.int8_kernels(kind, tokens).is_some()
+    pub(crate) fn multiplies_in_int8(&self, kind: GgmlType, tokens: usize, cols: usize) -> bool {
+        self.int8_for(kind, tokens, cols).is_some()
     }
 
     /// Each `cols`-wide token of `x` as an int8 row: its values, then a scale and a sum of each
@@ -999,7 +1019,7 @@ impl GpuMatrix {
         assert!(x.len().is_multiple_of(cols), "tokens of {cols}");
         let tokens = x.len() / cols;
         assert_eq!(out.len(), tokens * rows, "{tokens} outputs");
-        if let Some(kernels) = gpu.int8_kernels(self.kind, tokens) {
+        if let Some(kernels) = gpu.int8_for(self.kind, tokens, cols) {
             return self.apply_in_int8(gpu, kernels, x, out, tokens);
         }
         let tokens = i32::try_from(tokens).map_err(|_| GpuError::TooLarge { rows, cols })?;
