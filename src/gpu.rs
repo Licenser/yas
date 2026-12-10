@@ -209,6 +209,27 @@ impl Gpu {
         self.copied(values)
     }
 
+    /// Copies `values` into `to` from index `at` on, once the work queued before is done.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot take the values.
+    ///
+    /// # Panics
+    ///
+    /// When the values run past the end of `to`.
+    pub fn upload_at<T: DeviceRepr>(
+        &self,
+        values: &[T],
+        to: &mut CudaSlice<T>,
+        at: usize,
+    ) -> Result<(), GpuError> {
+        let mut place = to.slice_mut(at..at + values.len());
+        self.timed(c"upload", size_of_val(values), || {
+            Ok(self.stream.memcpy_htod(values, &mut place)?)
+        })
+    }
+
     /// `len` zeros in GPU memory.
     ///
     /// # Errors

@@ -92,6 +92,19 @@ proptest! {
     // Each case starts kernels on the GPU.
     #![proptest_config(ProptestConfig::with_cases(32))]
 
+    /// Values copied into a buffer from an index on land there, and the rest of it stays.
+    #[test]
+    fn values_land_where_they_are_copied(
+        (len, at, values) in (1_usize..50).prop_flat_map(|len| (Just(len), 0..=len))
+            .prop_flat_map(|(len, at)| (Just(len), Just(at), proptest::collection::vec(any::<u32>(), 0..=len - at))),
+    ) {
+        let mut want = vec![7_u32; len];
+        want[at..at + values.len()].copy_from_slice(&values);
+        let mut buffer = GPU.upload(&vec![7_u32; len]).unwrap();
+        GPU.upload_at(&values, &mut buffer, at).unwrap();
+        prop_assert_eq!(GPU.download(&buffer).unwrap(), want);
+    }
+
     /// Values of any type a kernel reads come back from the GPU as they went up.
     #[test]
     fn values_come_back_as_they_went_up(
