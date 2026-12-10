@@ -55,23 +55,22 @@ pub fn engine_cpus() -> Result<Vec<Cpu>, ThreadsError> {
     Ok(cpus)
 }
 
-/// Starts the global thread pool with a worker pinned to each of `cpus`, and pins the calling
-/// thread, which sleeps while they work, to the first.
+/// Starts the global thread pool with a worker pinned to each of `cpus`. The calling thread keeps
+/// every CPU the process may use, as do the threads it starts later, which take that CPU mask.
 ///
 /// # Errors
 ///
 /// [`ThreadsError`] when `cpus` is empty or the pool has already started.
 pub fn start(cpus: &[Cpu]) -> Result<(), ThreadsError> {
-    let &[first, ..] = cpus else {
+    if cpus.is_empty() {
         return Err(ThreadsError::NoCores);
-    };
+    }
     let pinned = cpus.to_vec();
     rayon::ThreadPoolBuilder::new()
         .num_threads(cpus.len())
         .thread_name(|i| format!("engine-{i}"))
         .start_handler(move |i| pin(pinned[i]))
         .build_global()?;
-    pin(first);
     Ok(())
 }
 
