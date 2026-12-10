@@ -297,18 +297,32 @@ impl Gpu {
     /// when its sizes exceed the kernels' integers, [`GpuError::Driver`] when the GPU cannot hold
     /// it.
     pub fn reserve(&self, matrix: &Matrix) -> Result<GpuMatrix, GpuError> {
+        let (rows, cols) = self.shape(matrix)?;
+        Ok(GpuMatrix {
+            kind: matrix.kind(),
+            rows,
+            cols,
+            bytes: self.stream.alloc_zeros(matrix.bytes().len())?,
+        })
+    }
+
+    /// `matrix`'s rows and columns as the kernels take them.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Unsupported`] when no kernel reads the matrix's type, [`GpuError::TooLarge`]
+    /// when its sizes exceed the kernels' integers.
+    fn shape(&self, matrix: &Matrix) -> Result<(i32, i32), GpuError> {
         let kind = matrix.kind();
         if !self.multiplies(kind) {
             return Err(GpuError::Unsupported(kind));
         }
         let (rows, cols) = (matrix.rows(), matrix.cols());
         let too_large = || GpuError::TooLarge { rows, cols };
-        Ok(GpuMatrix {
-            kind,
-            rows: i32::try_from(rows).map_err(|_| too_large())?,
-            cols: i32::try_from(cols).map_err(|_| too_large())?,
-            bytes: self.stream.alloc_zeros(matrix.bytes().len())?,
-        })
+        Ok((
+            i32::try_from(rows).map_err(|_| too_large())?,
+            i32::try_from(cols).map_err(|_| too_large())?,
+        ))
     }
 
     /// Copies `matrix` into GPU memory, its rows in the blocks they are stored in.
