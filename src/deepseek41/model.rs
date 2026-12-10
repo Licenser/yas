@@ -230,6 +230,20 @@ impl<'a> Model<'a> {
         self.head.rows()
     }
 
+    /// Each of `tokens`' embedding, in each copy of its stream.
+    fn embedded(&self, tokens: &[TokenId]) -> Vec<f32> {
+        let (dim, copies) = (self.config.dim, self.config.hyper.copies);
+        let mut stream = vec![0.0; tokens.len() * copies * dim];
+        for (token, copies) in tokens.iter().zip(stream.chunks_exact_mut(copies * dim)) {
+            let (first, rest) = copies.split_at_mut(dim);
+            self.embedding.matrix().row(token.0 as usize, first);
+            for copy in rest.chunks_exact_mut(dim) {
+                copy.copy_from_slice(first);
+            }
+        }
+        stream
+    }
+
     /// Feeds `tokens` to `sequence` and gives the logits of the token after the last of them.
     ///
     /// # Panics
@@ -240,14 +254,7 @@ impl<'a> Model<'a> {
         let last = tokens.len().checked_sub(1).expect("a chunk holds a token");
         probes::forward_start(tokens.len(), sequence.next);
         let (dim, copies) = (self.config.dim, self.config.hyper.copies);
-        let mut stream = vec![0.0; tokens.len() * copies * dim];
-        for (token, copies) in tokens.iter().zip(stream.chunks_exact_mut(copies * dim)) {
-            let (first, rest) = copies.split_at_mut(dim);
-            self.embedding.matrix().row(token.0 as usize, first);
-            for copy in rest.chunks_exact_mut(dim) {
-                copy.copy_from_slice(first);
-            }
-        }
+        let mut stream = self.embedded(tokens);
         let hashes = self
             .ngrams
             .as_ref()
