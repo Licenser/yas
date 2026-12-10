@@ -109,7 +109,7 @@ fn a_zero_stream_mixes_by_the_base_alone() {
     let project = Matrix::new(GgmlType::F32, &[(COPIES * DIM) as u64, 24], &bytes).unwrap();
     let base = [vec![-1000.0; COPIES], vec![0.0; 20]].concat();
     let hyper = HyperConnection::new(
-        Weights::Host(Resident::read(project).unwrap()),
+        Weights::Host(Resident::copy(project)),
         base,
         [1.0; 3],
         &SIZES,
@@ -132,7 +132,7 @@ proptest! {
     ) {
         let bytes = bytes(&weights);
         let project = Matrix::new(GgmlType::F32, &[(COPIES * DIM) as u64, 24], &bytes).unwrap();
-        let hyper = HyperConnection::new(Weights::Host(Resident::read(project).unwrap()), base, scale.try_into().unwrap(), &SIZES, 1e-6);
+        let hyper = HyperConnection::new(Weights::Host(Resident::copy(project)), base, scale.try_into().unwrap(), &SIZES, 1e-6);
         let [mix] = hyper.mix(&stream).try_into().unwrap();
         let comb = mix.comb();
         prop_assert!(comb.iter().all(|w| *w > 0.0 && *w <= 1.0));

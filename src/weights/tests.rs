@@ -1,7 +1,8 @@
 use super::{Weights, read_in};
+use crate::deepseek41::fixture::Reference;
 use crate::gguf::GgmlType;
 use crate::gpu::Gpu;
-use crate::matrix::{self, Matrix};
+use crate::matrix::{Matrix, Resident};
 use half::bf16;
 use std::sync::LazyLock;
 
@@ -22,7 +23,7 @@ fn weights_on_the_gpu_give_the_hosts_products() {
     let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
     let matrix = Matrix::new(GgmlType::BF16, &dims, &bytes).unwrap();
     let on_gpu = Weights::Gpu(&GPU, GPU.matrix(&matrix).unwrap());
-    let host = Weights::Host(matrix::read_in(&[matrix]).unwrap().remove(0));
+    let host = Weights::Host(Resident::copy(matrix));
     assert_eq!((on_gpu.rows(), on_gpu.cols()), (rows, cols));
     assert_eq!((host.rows(), host.cols()), (rows, cols));
     let shown = format!("{on_gpu:?}");
@@ -49,23 +50,21 @@ fn weights(rows: usize, cols: usize, seed: usize) -> Vec<u8> {
 
 #[test]
 fn mapped_weights_read_in_multiply_as_before_and_others_stay() {
-    let shapes = [(3, 8), (5, 4), (2, 16)];
-    let bytes: Vec<Vec<u8>> = (shapes.iter().enumerate())
-        .map(|(i, &(rows, cols))| weights(rows, cols, i))
-        .collect();
-    let matrices: Vec<Matrix> = (shapes.iter().zip(&bytes))
-        .map(|(&(rows, cols), bytes)| {
-            let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
-            Matrix::new(GgmlType::BF16, &dims, bytes).unwrap()
-        })
-        .collect();
+    let tiny = Reference::open("tiny.gguf");
+    let names = [
+        "blk.0.attn_q_a.weight",
+        "blk.1.ffn_down_shexp.weight",
+        "output.weight",
+    ];
+    let matrices = names.map(|name| tiny.matrix(name));
     let mut all: Vec<Weights> = matrices.iter().map(|m| Weights::Mapped(*m)).collect();
     all.push(Weights::Gpu(&GPU, GPU.matrix(&matrices[0]).unwrap()));
-    read_in(all.iter_mut()).unwrap();
+    read_in(tiny.gguf(), all.iter_mut()).unwrap();
     assert!(matches!(all[3], Weights::Gpu(..)));
     for (weights, matrix) in all.iter().zip(&matrices) {
         assert!(matches!(weights, Weights::Host(_)), "{weights:?}");
         let x: Vec<f32> = (0..2 * matrix.cols()).map(integer).collect();
+        // The products are equal bit for bit, as the same kernel multiplies the same rows.
         let (mut want, mut got) = (
             vec![0.0; 2 * matrix.rows()],
             vec![f32::NAN; 2 * matrix.rows()],

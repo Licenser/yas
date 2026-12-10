@@ -77,6 +77,7 @@ pub enum Sublayer {
 
 /// Reads a model's layers, each tensor checked against the model's settings.
 pub struct Loader<'a> {
+    gguf: &'a Gguf,
     tensor: Box<Lookup<'a>>,
     config: Config,
     gpu: Option<&'a Gpu>,
@@ -86,11 +87,13 @@ impl<'a> Loader<'a> {
     /// A loader of the model in `gguf`, which `config` describes.
     #[must_use]
     pub fn new(gguf: &'a Gguf, config: Config) -> Self {
-        Self::with_lookup(Box::new(|name| gguf.tensor(name)), config)
+        Self::with_lookup(gguf, Box::new(|name| gguf.tensor(name)), config)
     }
 
-    fn with_lookup(tensor: Box<Lookup<'a>>, config: Config) -> Self {
+    /// A loader that finds tensors with `tensor`, each a tensor of `gguf`.
+    fn with_lookup(gguf: &'a Gguf, tensor: Box<Lookup<'a>>, config: Config) -> Self {
         Self {
+            gguf,
             tensor,
             config,
             gpu: None,
@@ -132,7 +135,11 @@ impl<'a> Loader<'a> {
     /// [`LoadError`] naming the tensor at fault.
     pub fn embedding(&self) -> Result<Resident, LoadError> {
         let name = "token_embd.weight";
-        read_in(name, self.matrix(name, self.config.dim, self.vocab()?)?)
+        read_in(
+            self.gguf,
+            name,
+            self.matrix(name, self.config.dim, self.vocab()?)?,
+        )
     }
 
     /// The final norm's weights and the projection to a logit per token.
@@ -457,11 +464,11 @@ impl<'a> Loader<'a> {
     /// read into memory.
     fn placed(&self, name: &str, matrix: Matrix<'a>) -> Result<Weights<'a>, LoadError> {
         let Some(gpu) = self.gpu else {
-            return Ok(Weights::Host(read_in(name, matrix)?));
+            return Ok(Weights::Host(read_in(self.gguf, name, matrix)?));
         };
         match gpu.matrix(&matrix) {
             Ok(copy) => Ok(Weights::Gpu(gpu, copy)),
-            Err(GpuError::Unsupported(_)) => Ok(Weights::Host(read_in(name, matrix)?)),
+            Err(GpuError::Unsupported(_)) => Ok(Weights::Host(read_in(self.gguf, name, matrix)?)),
             Err(source) => Err(LoadError::Gpu {
                 name: name.to_owned(),
                 source,
@@ -568,9 +575,9 @@ fn width(n: usize) -> u64 {
     u64::try_from(n).expect("dimensions fit in u64")
 }
 
-/// `matrix`, the tensor `name`, read into memory.
-fn read_in(name: &str, matrix: Matrix<'_>) -> Result<Resident, LoadError> {
-    Resident::read(matrix).map_err(|source| LoadError::Memory {
+/// `matrix`, the tensor `name` of `gguf`, read from its file into memory.
+fn read_in(gguf: &Gguf, name: &str, matrix: Matrix<'_>) -> Result<Resident, LoadError> {
+    Resident::read(gguf, matrix).map_err(|source| LoadError::Memory {
         name: name.to_owned(),
         source,
     })

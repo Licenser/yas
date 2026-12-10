@@ -133,7 +133,7 @@ fn routed_experts_fill_each_gpu_in_turn() {
     let mut rooms = [(&gpus[0], Bytes(expert)), (&gpus[1], Bytes(2 * expert + 1))];
     model.place_experts(&mut rooms).unwrap();
     assert_eq!(rooms.map(|(_, room)| room), [Bytes(0), Bytes(1)]);
-    model.read_in_experts().unwrap();
+    model.read_in_experts(tiny.gguf()).unwrap();
     let shown = format!("{model:?}");
     assert!(!shown.contains("Mapped("), "the rest in memory");
     let first_layer = shown.split("Block {").nth(1).unwrap();

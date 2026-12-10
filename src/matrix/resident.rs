@@ -4,13 +4,14 @@
 mod tests;
 
 use super::{Layout, Matrix};
+use crate::gguf::Gguf;
 use crate::probes;
 use memmap2::{Advice, Mmap, MmapMut};
 use rayon::prelude::*;
 use std::sync::{Arc, Once};
 use std::{fmt, io, mem};
 
-/// Bytes a worker copies at a time: a huge page.
+/// Bytes a worker reads at a time: a huge page.
 const PIECE: usize = 2 << 20;
 
 /// A matrix whose rows are in memory the process owns, in a region it shares with the matrices
@@ -23,13 +24,20 @@ pub struct Resident {
 }
 
 impl Resident {
-    /// `matrix` read into a region of its own.
+    /// `matrix`, a tensor of `gguf`, read from its file into a region of its own.
     ///
     /// # Errors
     ///
-    /// [`io::Error`] when the memory cannot be mapped.
-    pub fn read(matrix: Matrix<'_>) -> io::Result<Self> {
-        Ok(read_in(&[matrix])?.remove(0))
+    /// As [`read_in`].
+    pub fn read(gguf: &Gguf, matrix: Matrix<'_>) -> io::Result<Self> {
+        Ok(read_in(gguf, &[matrix])?.remove(0))
+    }
+
+    /// `matrix` copied into a region of its own, as [`Resident::read`] reads a tensor.
+    #[cfg(test)]
+    #[must_use]
+    pub fn copy(matrix: Matrix<'_>) -> Self {
+        copied(&[matrix]).remove(0)
     }
 
     /// The matrix, its rows read from memory.
@@ -49,13 +57,34 @@ impl fmt::Debug for Resident {
     }
 }
 
-/// `matrices` read into one region of anonymous memory, in huge pages where the kernel gives
-/// them, by the workers of the global pool; locked there where the process's limit allows.
+/// `matrices`, tensors of `gguf`, read from its files into one region of anonymous memory, in
+/// huge pages where the kernel gives them, by the workers of the global pool; locked there where
+/// the process's limit allows.
 ///
 /// # Errors
 ///
-/// [`io::Error`] when the memory cannot be mapped.
-pub fn read_in(matrices: &[Matrix<'_>]) -> io::Result<Vec<Resident>> {
+/// [`io::Error`] when the memory cannot be mapped or a file cannot be read, of kind
+/// [`io::ErrorKind::InvalidInput`] when a matrix lies outside `gguf`.
+pub fn read_in(gguf: &Gguf, matrices: &[Matrix<'_>]) -> io::Result<Vec<Resident>> {
+    filled(matrices, |part, into| gguf.read(part, into))
+}
+
+/// `matrices` copied into one region, as [`read_in`] reads tensors.
+#[cfg(test)]
+fn copied(matrices: &[Matrix<'_>]) -> Vec<Resident> {
+    let copy = |part: &[u8], into: &mut [u8]| {
+        into.copy_from_slice(part);
+        Ok(())
+    };
+    filled(matrices, copy).unwrap()
+}
+
+/// `matrices` in one region, each piece of their bytes filled by `fill` from the piece of the
+/// matrix it stands for.
+fn filled(
+    matrices: &[Matrix<'_>],
+    fill: impl Fn(&[u8], &mut [u8]) -> io::Result<()> + Sync,
+) -> io::Result<Vec<Resident>> {
     let total = matrices.iter().map(|m| m.bytes.len()).sum();
     if total == 0 {
         return Ok(Vec::new());
@@ -72,10 +101,13 @@ pub fn read_in(matrices: &[Matrix<'_>]) -> io::Result<Vec<Resident>> {
             part
         })
         .collect();
-    parts.into_par_iter().zip(matrices).for_each(|(part, m)| {
-        let pieces = part.par_chunks_mut(PIECE).zip(m.bytes.par_chunks(PIECE));
-        pieces.for_each(|(to, from)| to.copy_from_slice(from));
-    });
+    parts
+        .into_par_iter()
+        .zip(matrices)
+        .try_for_each(|(part, m)| {
+            let pieces = part.par_chunks_mut(PIECE).zip(m.bytes.par_chunks(PIECE));
+            pieces.try_for_each(|(to, from)| fill(from, to))
+        })?;
     let memory = memory.make_read_only()?;
     if let Err(error) = memory.lock() {
         static WARNED: Once = Once::new();

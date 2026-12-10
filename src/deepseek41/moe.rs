@@ -5,6 +5,7 @@
 mod tests;
 
 use crate::deepseek41::config;
+use crate::gguf::Gguf;
 use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::probes;
 use crate::weights::{self, Weights};
@@ -237,14 +238,17 @@ impl<'a> Moe<'a> {
         Ok(())
     }
 
-    /// Reads the routed experts still in the model's file into one region of memory.
+    /// Reads the routed experts still in `gguf`'s files into one region of memory.
     ///
     /// # Errors
     ///
-    /// [`io::Error`] when the memory cannot be mapped.
-    pub fn read_in(&mut self) -> io::Result<()> {
+    /// As [`weights::read_in`].
+    pub fn read_in(&mut self, gguf: &Gguf) -> io::Result<()> {
         let experts = self.experts.iter_mut();
-        weights::read_in(experts.flat_map(|e| [&mut e.gate, &mut e.up, &mut e.down]))
+        weights::read_in(
+            gguf,
+            experts.flat_map(|e| [&mut e.gate, &mut e.up, &mut e.down]),
+        )
     }
 
     /// Writes into `out` the experts' weighted outputs for each token of `x`, plus the shared one.

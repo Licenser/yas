@@ -7,6 +7,7 @@ use std::fmt;
 use std::fs::File;
 use std::io;
 use std::ops::Range;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 /// A model held in one or more GGUF files.
@@ -20,6 +21,7 @@ pub struct Gguf {
 #[derive(Debug)]
 struct Mapped {
     path: PathBuf,
+    file: File,
     map: Mmap,
 }
 
@@ -115,6 +117,35 @@ impl Gguf {
         self.tensors.get(name).map(|placed| self.view(placed))
     }
 
+    /// Reads `part`, bytes of one of the model's tensors, from its file into `into`: through the
+    /// file system's own cache, leaving the mapping's pages untouched.
+    ///
+    /// # Errors
+    ///
+    /// [`io::Error`] when the file cannot be read, of kind [`io::ErrorKind::InvalidInput`] when
+    /// `part` lies outside the model's files.
+    ///
+    /// # Panics
+    ///
+    /// When `into` differs from `part` in length.
+    pub fn read(&self, part: &[u8], into: &mut [u8]) -> io::Result<()> {
+        assert_eq!(part.len(), into.len(), "a part reads into as many bytes");
+        let part = part.as_ptr_range();
+        let (mapped, at) = (self.files.iter())
+            .find_map(|mapped| {
+                let map = mapped.map.as_ptr_range();
+                let inside = map.start <= part.start && part.end <= map.end;
+                inside.then(|| (mapped, part.start.addr() - map.start.addr()))
+            })
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "bytes outside the model's files",
+                )
+            })?;
+        mapped.file.read_exact_at(into, at as u64)
+    }
+
     /// Every tensor, by name, in no particular order.
     pub fn tensors(&self) -> impl Iterator<Item = (&str, TensorRef<'_>)> {
         self.tensors
@@ -175,6 +206,7 @@ impl Mapped {
         let map = unsafe { Mmap::map(&file) }.map_err(io)?;
         Ok(Self {
             path: path.to_owned(),
+            file,
             map,
         })
     }

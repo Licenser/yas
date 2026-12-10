@@ -31,7 +31,7 @@ fn swapped<'a>(
         Some((_, tensor)) => *tensor,
         None => gguf.tensor(name),
     };
-    Loader::with_lookup(Box::new(lookup), config)
+    Loader::with_lookup(gguf, Box::new(lookup), config)
 }
 
 #[test]

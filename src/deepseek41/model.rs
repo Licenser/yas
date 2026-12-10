@@ -78,7 +78,7 @@ impl<'a> Model<'a> {
             let free = gpu.free().map_err(experts_failed(0))?;
             model.place_experts(&mut [(gpu, Bytes(free.0.saturating_sub(SPARE.0)))])?;
         }
-        model.read_in_experts()?;
+        model.read_in_experts(gguf)?;
         Ok(model)
     }
 
@@ -122,12 +122,15 @@ impl<'a> Model<'a> {
     }
 
     /// Reads the routed experts still in the model's file into memory, a region per layer.
-    fn read_in_experts(&mut self) -> Result<(), LoadError> {
+    fn read_in_experts(&mut self, gguf: &Gguf) -> Result<(), LoadError> {
         for block in &mut self.blocks {
-            block.moe.read_in().map_err(|source| LoadError::Memory {
-                name: format!("blk.{}.ffn_*_exps.weight", block.layer),
-                source,
-            })?;
+            block
+                .moe
+                .read_in(gguf)
+                .map_err(|source| LoadError::Memory {
+                    name: format!("blk.{}.ffn_*_exps.weight", block.layer),
+                    source,
+                })?;
         }
         Ok(())
     }

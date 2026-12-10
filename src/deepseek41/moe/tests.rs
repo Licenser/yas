@@ -21,7 +21,7 @@ fn mapped<'a>(tiny: &'a Reference, config: &Config, layer: usize) -> Moe<'a> {
 /// Layer `layer` of the tiny model, its routed experts read into memory.
 fn layer<'a>(tiny: &'a Reference, config: &Config, layer: usize) -> Moe<'a> {
     let mut moe = mapped(tiny, config, layer);
-    moe.read_in().unwrap();
+    moe.read_in(tiny.gguf()).unwrap();
     moe
 }
 
@@ -101,7 +101,7 @@ fn experts_go_to_the_gpu_in_order_while_they_fit() {
     assert_eq!(placed, want);
     assert_eq!(room, Bytes(expert / 2));
     assert!(!format!("{:?}", moe.shared).contains("GpuMatrix"));
-    moe.read_in().unwrap();
+    moe.read_in(tiny.gguf()).unwrap();
     let resident: Vec<bool> = (moe.experts.iter())
         .map(|e| format!("{e:?}").matches("Resident").count() == 3)
         .collect();
@@ -146,7 +146,11 @@ fn a_zero_limit_clamps_nothing() {
     let expert = |limit| {
         let part = |role: &str| {
             Weights::Host(
-                Resident::read(tiny.matrix(&format!("blk.0.ffn_{role}_shexp.weight"))).unwrap(),
+                Resident::read(
+                    tiny.gguf(),
+                    tiny.matrix(&format!("blk.0.ffn_{role}_shexp.weight")),
+                )
+                .unwrap(),
             )
         };
         Expert::new(part("gate"), part("up"), part("down"), limit)
@@ -183,7 +187,7 @@ proptest! {
         let sizes = config::Moe { experts, used, hidden: 1, scale: 1.5, normalize };
         let bytes = vec![0; experts * 4];
         let project = Matrix::new(GgmlType::F32, &[1, experts as u64], &bytes).unwrap();
-        let router = Router::new(Weights::Host(Resident::read(project).unwrap()), bias, &sizes);
+        let router = Router::new(Weights::Host(Resident::copy(project)), bias, &sizes);
         let choices = router.choose(&scores);
         let picked: Vec<f32> = choices.iter().map(|c| biased[c.expert.0]).collect();
         prop_assert_eq!(&picked, &ranked[..used]);

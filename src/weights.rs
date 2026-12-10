@@ -4,6 +4,7 @@
 #[cfg(test)]
 mod tests;
 
+use crate::gguf::Gguf;
 use crate::gpu::{Gpu, GpuMatrix};
 use crate::matrix::{self, Matrix, Resident};
 use std::io;
@@ -20,17 +21,20 @@ pub enum Weights<'a> {
     Gpu(&'a Gpu, GpuMatrix),
 }
 
-/// Reads those of `weights` still in the model's file into one region of memory.
+/// Reads those of `weights` still in `gguf`'s files into one region of memory.
 ///
 /// # Errors
 ///
-/// [`io::Error`] when the memory cannot be mapped.
-pub fn read_in<'w, 'a: 'w>(weights: impl Iterator<Item = &'w mut Weights<'a>>) -> io::Result<()> {
+/// As [`matrix::read_in`].
+pub fn read_in<'w, 'a: 'w>(
+    gguf: &Gguf,
+    weights: impl Iterator<Item = &'w mut Weights<'a>>,
+) -> io::Result<()> {
     let mut mapped: Vec<(&mut Weights<'a>, Matrix<'a>)> = weights
         .filter_map(|weights| weights.mapped().map(|matrix| (weights, matrix)))
         .collect();
     let matrices: Vec<Matrix<'a>> = mapped.iter().map(|(_, matrix)| *matrix).collect();
-    for ((weights, _), resident) in mapped.iter_mut().zip(matrix::read_in(&matrices)?) {
+    for ((weights, _), resident) in mapped.iter_mut().zip(matrix::read_in(gguf, &matrices)?) {
         **weights = Weights::Host(resident);
     }
     Ok(())
