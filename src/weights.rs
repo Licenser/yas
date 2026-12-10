@@ -7,8 +7,10 @@ mod tests;
 
 #[cfg(test)]
 use crate::gguf::Gguf;
-use crate::gpu::{Gpu, GpuMatrix};
+use crate::gpu::{Gpu, GpuError, GpuMatrix};
 use crate::matrix::{Matrix, Resident};
+use cudarc::driver::CudaSlice;
+use std::ptr;
 
 /// A matrix of weights, multiplied where it is kept.
 #[derive(Debug)]
@@ -94,6 +96,33 @@ impl<'a> Weights<'a> {
                     .apply(gpu, &input, &mut products)
                     .expect("the GPU multiplies");
                 out.copy_from_slice(&gpu.download(&products).expect("the GPU gives the products"));
+            }
+        }
+    }
+
+    /// The products of the tokens of `x`, which are on `gpu`, there: multiplied on `gpu` when the
+    /// weights are on it, else where they are.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when a GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `x` is not whole tokens or the weights are still in the model's file.
+    pub fn apply_on_gpu(&self, gpu: &Gpu, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>, GpuError> {
+        let tokens = x.len() / self.cols();
+        assert_eq!(x.len(), tokens * self.cols(), "whole tokens");
+        match self {
+            Self::Gpu(on, matrix) if ptr::eq(*on, gpu) => {
+                let mut out = gpu.zeros(tokens * self.rows())?;
+                matrix.apply(gpu, x, &mut out)?;
+                Ok(out)
+            }
+            weights => {
+                let mut out = vec![0.0; tokens * weights.rows()];
+                weights.apply(&gpu.download(x)?, &mut out);
+                gpu.upload(&out)
             }
         }
     }

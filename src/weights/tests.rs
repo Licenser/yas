@@ -41,6 +41,38 @@ fn weights_on_the_gpu_give_the_hosts_products() {
     }
 }
 
+/// Tokens on a GPU get the host's products whether the weights are in memory, on that GPU or on
+/// another: another device where there is one.
+#[test]
+fn tokens_on_a_gpu_are_multiplied_wherever_the_weights_are() {
+    let (rows, cols) = (300, 64);
+    let bytes = weights(rows, cols, 0);
+    let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
+    let matrix = Matrix::new(GgmlType::BF16, &dims, &bytes).unwrap();
+    let roomiest = Gpu::roomiest().unwrap();
+    let devices = usize::try_from(cudarc::driver::result::device::get_count().unwrap()).unwrap();
+    let other = Gpu::new((0..devices).find(|o| *o != roomiest).unwrap_or(roomiest)).unwrap();
+    let all = [
+        Weights::Host(Resident::copy(matrix)),
+        Weights::Gpu(&GPU, GPU.matrix(&matrix).unwrap()),
+        Weights::Gpu(&other, other.matrix(&matrix).unwrap()),
+    ];
+    for tokens in [1, 3, 9] {
+        let x: Vec<f32> = (0..tokens * cols).map(|i| integer(i * 3 + 1)).collect();
+        let mut want = vec![0.0; tokens * rows];
+        all[0].apply(&x, &mut want);
+        let on_gpu = GPU.upload(&x).unwrap();
+        for weights in &all {
+            let got = weights.apply_on_gpu(&GPU, &on_gpu).unwrap();
+            assert_eq!(
+                GPU.download(&got).unwrap(),
+                want,
+                "{tokens} tokens, {weights:?}"
+            );
+        }
+    }
+}
+
 /// `rows` × `cols` BF16 weights of small integers, from `seed` on.
 fn weights(rows: usize, cols: usize, seed: usize) -> Vec<u8> {
     (0..rows * cols)
