@@ -963,7 +963,7 @@ impl Gpu {
         timed_on(&self.timing, &self.stream, name, bytes, work)
     }
 
-    /// Reports the timed work to the tracer, once the stream has done it.
+    /// Reports to the tracer the timed work the streams have done.
     fn report(&self) -> Result<(), GpuError> {
         for (stream, timing) in [&self.timing, &self.copy_timing].into_iter().enumerate() {
             let spans = timing
@@ -1025,8 +1025,8 @@ impl Bytes {
 /// Events that record the time the GPU reaches them.
 const TIMED: Option<CUevent_flags> = Some(CUevent_flags::CU_EVENT_DEFAULT);
 
-/// The GPU's timed work not yet reported, and an event the host's clock was read at; each report
-/// starts a new anchor, so the times between it and its work stay short and precise.
+/// The GPU's timed work not yet reported, and an event the host's clock was read at; a report that
+/// takes all the work starts a new anchor, so the times between it and its work stay short.
 #[derive(Default)]
 struct Timing {
     anchor: Option<(CudaEvent, u64)>,
@@ -1076,16 +1076,24 @@ impl Timing {
         Ok(result)
     }
 
-    /// The work timed since the last spans, on the host's clock, once the stream has done it.
+    /// The timed work the stream has done since the last spans, on the host's clock; the work
+    /// still to do waits for a later report, so the host never waits for the stream.
     fn spans(&mut self) -> Result<Vec<Span>, GpuError> {
-        let Some((anchor, at)) = self.anchor.take() else {
+        let Self { anchor, queued } = self;
+        let Some((event, at)) = anchor else {
             return Ok(Vec::new());
         };
-        let host = |event: &CudaEvent| -> Result<u64, GpuError> {
-            Ok(at + nanoseconds(anchor.elapsed_ms(event)?))
+        let mut done = 0;
+        // The stream does its work in order, so the work done is a prefix of the queue.
+        while let Some(work) = queued.get(done)
+            && work.end.try_is_complete()?
+        {
+            done += 1;
+        }
+        let host = |reached: &CudaEvent| -> Result<u64, GpuError> {
+            Ok(*at + nanoseconds(event.elapsed_ms(reached)?))
         };
-        self.queued
-            .drain(..)
+        let spans = (queued.drain(..done))
             .map(|work| {
                 Ok(Span {
                     name: work.name,
@@ -1094,7 +1102,11 @@ impl Timing {
                     end: host(&work.end)?,
                 })
             })
-            .collect()
+            .collect::<Result<_, GpuError>>()?;
+        if queued.is_empty() {
+            *anchor = None;
+        }
+        Ok(spans)
     }
 }
 

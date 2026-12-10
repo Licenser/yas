@@ -519,6 +519,7 @@ fn spans_fall_on_the_hosts_clock() {
         queued.push(called..monotonic_ns());
         thread::sleep(Duration::from_millis(10));
     }
+    gpu.stream.synchronize().unwrap();
     let spans = timing.spans().unwrap();
     let names: Vec<_> = spans.iter().map(|span| span.name).collect();
     assert_eq!(names, [c"first", c"second"]);
@@ -544,12 +545,43 @@ fn spans_are_reported_once() {
     assert!(timing.spans().unwrap().is_empty());
     let zeroed = || Ok(gpu.stream.memset_zeros(&mut buffer)?);
     timing.time(&gpu.stream, c"zeroed", 4, zeroed).unwrap();
+    gpu.stream.synchronize().unwrap();
     assert_eq!(timing.spans().unwrap().len(), 1);
     assert!(
         timing.anchor.is_none(),
         "the next work is timed from an anchor of its own"
     );
     assert!(timing.spans().unwrap().is_empty());
+}
+
+/// A report takes the work the stream has done and leaves the rest, unfinished, to a later one.
+#[test]
+fn spans_wait_for_a_report_after_their_work() {
+    const BYTES: usize = 256 << 20;
+    // 2 GiB of writes, which keep the GPU busy for milliseconds after the host asks.
+    const TIMES: usize = 8;
+    let gpu = &*GPU;
+    // A stream of its own, so other tests' work waits for none of this.
+    let stream = gpu.stream.context().new_stream().unwrap();
+    let mut buffer = gpu.zeros(BYTES / size_of::<f32>()).unwrap();
+    let mut timing = Timing::default();
+    let zeroed = || Ok(stream.memset_zeros(&mut buffer)?);
+    timing.time(&stream, c"done", BYTES, zeroed).unwrap();
+    stream.synchronize().unwrap();
+    let zeroed = || {
+        for _ in 0..TIMES {
+            stream.memset_zeros(&mut buffer)?;
+        }
+        Ok(())
+    };
+    timing
+        .time(&stream, c"long", BYTES * TIMES, zeroed)
+        .unwrap();
+    let first = timing.spans().unwrap();
+    stream.synchronize().unwrap();
+    let names = |spans: Vec<super::Span>| spans.iter().map(|span| span.name).collect::<Vec<_>>();
+    assert_eq!(names(first), [c"done"]);
+    assert_eq!(names(timing.spans().unwrap()), [c"long"]);
 }
 
 /// A mebibyte is 2^20 bytes and a gibibyte 2^30.
