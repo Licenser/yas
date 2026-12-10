@@ -281,6 +281,33 @@ impl Gpu {
         self.int8_kernels(kind, tokens).is_some()
     }
 
+    /// Each `cols`-wide token of `x` as an int8 row: its values, then a scale and a sum of each
+    /// group of them.
+    fn rounded_to_int8(&self, x: &CudaSlice<f32>, cols: usize) -> Result<CudaSlice<u8>, GpuError> {
+        let tokens = x.len() / cols;
+        let too_large = || GpuError::TooLarge { rows: 0, cols };
+        let row_bytes = cols + cols / INT8_GROUP * 2 * size_of::<f32>();
+        // SAFETY: the rounding below writes every byte before anything reads them.
+        let mut rounded = unsafe { self.stream.alloc::<u8>(tokens * row_bytes) }?;
+        let groups = u32::try_from(cols / INT8_GROUP).map_err(|_| too_large())?;
+        let count = u32::try_from(tokens).map_err(|_| too_large())?;
+        let config = LaunchConfig {
+            grid_dim: (count, groups.div_ceil(INT8_THREADS / 32), 1),
+            block_dim: (INT8_THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let cols = i32::try_from(cols).map_err(|_| too_large())?;
+        let mut launch = self.stream.launch_builder(&self.round_to_int8);
+        launch.arg(&mut rounded).arg(x).arg(&cols);
+        self.timed(c"round_to_int8", x.len() * size_of::<f32>(), || {
+            // SAFETY: the kernel reads `tokens` tokens of `cols` floats from `x` and writes each
+            // token's int8 row to `rounded`, which holds `tokens` of them.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })?;
+        Ok(rounded)
+    }
+
     /// The memory still free on the GPU.
     ///
     /// # Errors
@@ -891,24 +918,7 @@ impl GpuMatrix {
         let (rows, cols) = (self.rows(), self.cols());
         let too_large = || GpuError::TooLarge { rows, cols };
         let count = u32::try_from(tokens).map_err(|_| too_large())?;
-        // A token's int8 row: its values, then a scale and a sum of each group of them.
-        let row_bytes = cols + cols / INT8_GROUP * 2 * size_of::<f32>();
-        // SAFETY: the rounding below writes every byte before the products read them.
-        let mut rounded = unsafe { gpu.stream.alloc::<u8>(tokens * row_bytes) }?;
-        let groups = u32::try_from(cols / INT8_GROUP).map_err(|_| too_large())?;
-        let config = LaunchConfig {
-            grid_dim: (count, groups.div_ceil(INT8_THREADS / 32), 1),
-            block_dim: (INT8_THREADS, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let mut launch = gpu.stream.launch_builder(&gpu.round_to_int8);
-        launch.arg(&mut rounded).arg(x).arg(&self.cols);
-        gpu.timed(c"round_to_int8", x.len() * size_of::<f32>(), || {
-            // SAFETY: the kernel reads `tokens` tokens of `cols` floats from `x` and writes each
-            // token's int8 row to `rounded`, which holds `tokens` of them.
-            unsafe { launch.launch(config) }?;
-            Ok(())
-        })?;
+        let rounded = gpu.rounded_to_int8(x, cols)?;
         let (tile, (name, function)) = if count <= INT8_NARROW {
             (INT8_NARROW, &kernels.narrow)
         } else {
