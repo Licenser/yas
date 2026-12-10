@@ -8,23 +8,33 @@ constexpr int COPIES = 4;
 constexpr int COEFFICIENTS = (2 + COPIES) * COPIES;
 
 // The sum of `value` over the warp's lanes, in every lane.
-__device__ __forceinline__ float warp_sum(float value) {
+template <typename T>
+__device__ __forceinline__ T warp_sum(T value) {
     for (int offset = 16; offset > 0; offset /= 2) {
         value += __shfl_xor_sync(0xffffffffu, value, offset);
     }
     return value;
 }
 
+// The largest `value` over the warp's lanes, in every lane.
+__device__ __forceinline__ float warp_max(float value) {
+    for (int offset = 16; offset > 0; offset /= 2) {
+        value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, offset));
+    }
+    return value;
+}
+
 // The sum of `value` over a block of whole warps, in every thread.
-__device__ float block_sum(float value) {
-    __shared__ float partial[32];
+template <typename T>
+__device__ T block_sum(T value) {
+    __shared__ T partial[32];
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     value = warp_sum(value);
     if (lane == 0) {
         partial[warp] = value;
     }
     __syncthreads();
-    value = warp_sum(lane < static_cast<int>(blockDim.x / 32) ? partial[lane] : 0.0f);
+    value = warp_sum(lane < static_cast<int>(blockDim.x / 32) ? partial[lane] : T(0));
     // The next sum may overwrite `partial` only once every thread has read it.
     __syncthreads();
     return value;
@@ -157,5 +167,222 @@ extern "C" __global__ void engram_gate(float* x, const float* kv, const float* w
     const float* value = kv + token * (COPIES + 1) * n + static_cast<size_t>(COPIES) * n;
     for (int j = threadIdx.x; j < n; j += blockDim.x) {
         stream[j] += gate * value[j];
+    }
+}
+
+// Scales row blockIdx.x of `x`, `n` floats, to a root mean square of one, then by `weight`, in place,
+// rounding as the host does: its squares summed in double, no product fused with a sum.
+extern "C" __global__ void norm_rows(float* x, const float* weight, int n, float eps) {
+    float* row = x + static_cast<size_t>(blockIdx.x) * n;
+    double squares = 0.0;
+    for (int j = threadIdx.x; j < n; j += blockDim.x) {
+        squares += static_cast<double>(row[j]) * static_cast<double>(row[j]);
+    }
+    const float mean = static_cast<float>(block_sum(squares) / n);
+    const float scale = 1.0f / sqrtf(mean + eps);
+    for (int j = threadIdx.x; j < n; j += blockDim.x) {
+        row[j] = __fmul_rn(weight[j], __fmul_rn(row[j], scale));
+    }
+}
+
+// The pair `a`, `b` turned by `cos` and `sin`, back when `direction` is -1, as the host turns it.
+__device__ __forceinline__ float2 turn(float a, float b, float cos, float sin, float direction) {
+    sin *= direction;
+    return make_float2(__fsub_rn(__fmul_rn(a, cos), __fmul_rn(b, sin)),
+                       __fadd_rn(__fmul_rn(a, sin), __fmul_rn(b, cos)));
+}
+
+// Turns the last `rope` floats of each head of each row of `x`, `heads` heads of `head_dim` a row, by
+// the row's cosines and sines in `rotations`, `rope / 2` pairs of them a row; back when `direction`
+// is -1. A thread a pair.
+extern "C" __global__ void rope_rows(float* x, const float* rotations, int rows, int heads, int head_dim, int rope,
+                                     float direction) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int pairs = rope / 2;
+    if (i >= static_cast<size_t>(rows) * heads * pairs) {
+        return;
+    }
+    const size_t row = i / (static_cast<size_t>(heads) * pairs);
+    const int pair = static_cast<int>(i % pairs);
+    const size_t head = i / pairs;
+    float* at = x + head * head_dim + (head_dim - rope) + 2 * pair;
+    const float* rotation = rotations + (row * pairs + pair) * 2;
+    const float2 turned = turn(at[0], at[1], rotation[0], rotation[1], direction);
+    at[0] = turned.x;
+    at[1] = turned.y;
+}
+
+constexpr float FP8_MAX = 448.0f;
+
+// 2 to the power of the ceiling of the logarithm of a positive normal `x`, read off its bits.
+__device__ __forceinline__ float pow2_ceil(float x) {
+    const unsigned bits = __float_as_uint(x);
+    const unsigned up = (bits & 0x7fffffu) != 0 ? 1u : 0u;
+    return __uint_as_float((((bits >> 23) & 0xffu) + up) << 23);
+}
+
+// The e4m3 value nearest `x`, ties to even; magnitudes past 448 saturate.
+__device__ __forceinline__ float e4m3(float x) {
+    const float magnitude = fabsf(x);
+    float rounded;
+    if (magnitude >= FP8_MAX) {
+        rounded = FP8_MAX;
+    } else if (magnitude < 1.0f / 64.0f) {
+        rounded = rintf(magnitude * 512.0f) / 512.0f;
+    } else {
+        const unsigned bits = __float_as_uint(magnitude);
+        rounded = __uint_as_float((bits + 0x7ffffu + ((bits >> 20) & 1u)) & ~0xfffffu);
+    }
+    return copysignf(rounded, x);
+}
+
+// `value`, one of a block of 32 held one a lane, rounded to e4m3 by the power of two that fits the
+// block's largest magnitude under 448.
+__device__ __forceinline__ float fp8(float value) {
+    const float scale = pow2_ceil(fmaxf(warp_max(fabsf(value)), 1e-4f) * (1.0f / FP8_MAX));
+    return e4m3(fminf(fmaxf(value / scale, -FP8_MAX), FP8_MAX)) * scale;
+}
+
+// Rounds each block of 32 floats of `x`, `n` in all, to e4m3 as the host does. A warp a block.
+extern "C" __global__ void fp8_rows(float* x, size_t n) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        x[i] = fp8(x[i]);
+    }
+}
+
+// Copies `width` floats of each of `rows` rows: from `from_offset` in rows of `from_width` to
+// `to_offset` in rows of `to_width`.
+extern "C" __global__ void copy_columns(const float* from, int from_width, int from_offset, float* to, int to_width,
+                                        int to_offset, int width, int rows) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < static_cast<size_t>(rows) * width) {
+        const size_t row = i / width, j = i % width;
+        to[row * to_width + to_offset + j] = from[row * from_width + from_offset + j];
+    }
+}
+
+// Row `row` of the keys a token attends to, numbered across `window` slots of a ring, then the
+// chunk's `tokens` rows, then the compressed rows.
+__device__ __forceinline__ const float* key_row(const float* ring, const float* chunk, const float* compressed,
+                                                unsigned window, unsigned tokens, unsigned row, int head_dim) {
+    return row < window            ? ring + static_cast<size_t>(row) * head_dim
+           : row < window + tokens ? chunk + static_cast<size_t>(row - window) * head_dim
+                                   : compressed + static_cast<size_t>(row - window - tokens) * head_dim;
+}
+
+// The widest head attention takes, and how many of its rows a block holds at once.
+constexpr int MOST_DIMS = 512;
+constexpr int TILE = 8;
+
+// Block (token, eight heads), a warp a head: each head of the token's query in `queries` attends
+// over the `counts[token]` key rows its list in `lists` names, `stride` entries a token, each key also
+// its value, with the head's sink taking a share; the output is turned back by the token's rotation
+// and, when `round`, rounded to e4m3, into `out`. A lane holds the dims 32 apart from its own.
+extern "C" __global__ void __launch_bounds__(256)
+    attend(float* out, const float* queries, const float* ring, const float* chunk, const float* compressed,
+           int window, int tokens, const unsigned* lists, const int* counts, int stride, const float* sinks,
+           const float* rotations, int heads, int head_dim, int rope, float scale, int round) {
+    __shared__ __align__(16) float tile[TILE * MOST_DIMS];
+    const int token = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int head = blockIdx.y * 8 + warp, per_lane = head_dim / 32;
+    const bool active = head < heads;
+    const int count = counts[token];
+    const unsigned* list = lists + static_cast<size_t>(token) * stride;
+    const float* query = queries + (static_cast<size_t>(token) * heads + (active ? head : 0)) * head_dim;
+    float q[MOST_DIMS / 32], acc[MOST_DIMS / 32];
+#pragma unroll
+    for (int i = 0; i < MOST_DIMS / 32; ++i) {
+        q[i] = i < per_lane ? query[lane + 32 * i] : 0.0f;
+        acc[i] = 0.0f;
+    }
+    // The sink starts the softmax: its weight is one at the running maximum.
+    float most = active ? sinks[head] : 0.0f, total = 1.0f;
+    for (int first = 0; first < count; first += TILE) {
+        const int here = min(TILE, count - first);
+        __syncthreads();
+        for (int i = threadIdx.x; i < here * head_dim / 4; i += blockDim.x) {
+            const int k = i / (head_dim / 4), j = i % (head_dim / 4);
+            const float* key = key_row(ring, chunk, compressed, window, tokens, list[first + k], head_dim);
+            const float4* row = reinterpret_cast<const float4*>(key);
+            reinterpret_cast<float4*>(tile)[k * (head_dim / 4) + j] = row[j];
+        }
+        __syncthreads();
+        float scores[TILE];
+#pragma unroll
+        for (int k = 0; k < TILE; ++k) {
+            float partial = 0.0f;
+#pragma unroll
+            for (int i = 0; i < MOST_DIMS / 32; ++i) {
+                if (i < per_lane) {
+                    partial += q[i] * tile[k * head_dim + lane + 32 * i];
+                }
+            }
+            scores[k] = warp_sum(partial) * scale;
+        }
+        float top = most;
+#pragma unroll
+        for (int k = 0; k < TILE; ++k) {
+            if (k < here) {
+                top = fmaxf(top, scores[k]);
+            }
+        }
+        const float shrink = expf(most - top);
+        total *= shrink;
+#pragma unroll
+        for (int i = 0; i < MOST_DIMS / 32; ++i) {
+            acc[i] *= shrink;
+        }
+#pragma unroll
+        for (int k = 0; k < TILE; ++k) {
+            if (k < here) {
+                const float weight = expf(scores[k] - top);
+                total += weight;
+#pragma unroll
+                for (int i = 0; i < MOST_DIMS / 32; ++i) {
+                    if (i < per_lane) {
+                        acc[i] += weight * tile[k * head_dim + lane + 32 * i];
+                    }
+                }
+            }
+        }
+        most = top;
+    }
+    const int tail = head_dim - rope;
+    const float* rotation = rotations + static_cast<size_t>(token) * rope;
+    float* o = out + (static_cast<size_t>(token) * heads + (active ? head : 0)) * head_dim;
+#pragma unroll
+    for (int i = 0; i < MOST_DIMS / 32; ++i) {
+        if (i < per_lane) {
+            const int d = lane + 32 * i;
+            float value = acc[i] / total;
+            // A rotated pair sits in neighbouring lanes, its first value in the even one.
+            const float partner = __shfl_xor_sync(0xffffffffu, value, 1);
+            if (d >= tail) {
+                const int pair = (d - tail) / 2;
+                const float2 turned = lane % 2 == 0
+                                          ? turn(value, partner, rotation[2 * pair], rotation[2 * pair + 1], -1.0f)
+                                          : turn(partner, value, rotation[2 * pair], rotation[2 * pair + 1], -1.0f);
+                value = lane % 2 == 0 ? turned.x : turned.y;
+            }
+            if (round) {
+                value = fp8(value);
+            }
+            if (active) {
+                o[d] = value;
+            }
+        }
+    }
+}
+
+// Writes the keys of the chunk's last tokens, up to `window` of them, to their slots of the ring. A
+// thread a float.
+extern "C" __global__ void store_window(float* ring, const float* chunk, int start, int tokens, int window,
+                                        int head_dim) {
+    const int kept = min(tokens, window), first = tokens - kept;
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < static_cast<size_t>(kept) * head_dim) {
+        const int t = first + static_cast<int>(i / head_dim), j = static_cast<int>(i % head_dim);
+        ring[static_cast<size_t>((start + t) % window) * head_dim + j] = chunk[static_cast<size_t>(t) * head_dim + j];
     }
 }

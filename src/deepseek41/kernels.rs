@@ -1,7 +1,11 @@
 //! DeepSeek-V4.1's own kernels, loaded onto the GPU that runs its layers.
 
+#[cfg(test)]
+mod tests;
+
 use crate::gpu::{Gpu, GpuError};
-use cudarc::driver::CudaFunction;
+use crate::tokens::Position;
+use cudarc::driver::{CudaFunction, CudaSlice, LaunchConfig, PushKernelArg};
 
 /// The kernels of `kernels/deepseek.cu`, compiled by the build script.
 const DEEPSEEK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/deepseek.fatbin"));
@@ -15,6 +19,9 @@ pub const COEFFICIENTS: usize = (2 + COPIES) * COPIES;
 /// Threads of a block of the kernels that walk a token's floats.
 pub(crate) const THREADS: u32 = 256;
 
+/// The widest head [`Kernels::attend`] takes.
+pub const MOST_DIMS: usize = 512;
+
 /// DeepSeek-V4.1's kernels on `gpu`.
 #[derive(Debug)]
 pub struct Kernels<'g> {
@@ -22,6 +29,68 @@ pub struct Kernels<'g> {
     pub(crate) hyper_coefficients: CudaFunction,
     pub(crate) hyper_post_collapse: CudaFunction,
     pub(crate) engram_gate: CudaFunction,
+    norm_rows: CudaFunction,
+    rope_rows: CudaFunction,
+    fp8_rows: CudaFunction,
+    copy_columns: CudaFunction,
+    attend: CudaFunction,
+    store_window: CudaFunction,
+}
+
+/// Which way [`Kernels::rope_rows`] turns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    Forward,
+    Back,
+}
+
+/// Where a run of columns starts in rows of floats.
+#[derive(Clone, Copy, Debug)]
+pub struct Columns {
+    /// Floats a row.
+    pub width: usize,
+    pub offset: usize,
+}
+
+/// A token's query heads, and the scale of their scores.
+#[derive(Clone, Copy, Debug)]
+pub struct Heads {
+    pub count: usize,
+    pub dim: usize,
+    /// The trailing values of a head that are rotated by position.
+    pub rope: usize,
+    pub scale: f32,
+}
+
+/// The key rows a chunk's tokens attend to, numbered across the ring, then the chunk's own rows,
+/// then the compressed rows; and the list of them each token reads.
+#[derive(Clone, Copy, Debug)]
+pub struct KeyRows<'k> {
+    /// `window` slots of the keys of earlier tokens.
+    pub ring: &'k CudaSlice<f32>,
+    pub window: usize,
+    /// The keys of the chunk's own tokens.
+    pub chunk: &'k CudaSlice<f32>,
+    pub compressed: Option<&'k CudaSlice<f32>>,
+    /// Per token, `stride` row numbers, of which it reads the first `counts[token]`.
+    pub lists: &'k CudaSlice<u32>,
+    pub counts: &'k CudaSlice<i32>,
+    pub stride: usize,
+}
+
+/// `n` as the kernels take sizes.
+fn int(n: usize) -> i32 {
+    i32::try_from(n).expect("sizes fit in i32")
+}
+
+/// Blocks of [`THREADS`] threads, enough for `threads` of them.
+fn spread(threads: usize) -> LaunchConfig {
+    let blocks = threads.div_ceil(THREADS as usize);
+    LaunchConfig {
+        grid_dim: (u32::try_from(blocks).expect("blocks fit in u32"), 1, 1),
+        block_dim: (THREADS, 1, 1),
+        shared_mem_bytes: 0,
+    }
 }
 
 impl<'g> Kernels<'g> {
@@ -38,6 +107,264 @@ impl<'g> Kernels<'g> {
             hyper_coefficients: load("hyper_coefficients")?,
             hyper_post_collapse: load("hyper_post_collapse")?,
             engram_gate: load("engram_gate")?,
+            norm_rows: load("norm_rows")?,
+            rope_rows: load("rope_rows")?,
+            fp8_rows: load("fp8_rows")?,
+            copy_columns: load("copy_columns")?,
+            attend: load("attend")?,
+            store_window: load("store_window")?,
+        })
+    }
+
+    /// Scales each row of `x`, as wide as `weight`, to a root mean square of one, then by
+    /// `weight`, in place, as `ops::rms_norm` does.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `x` is not whole rows.
+    pub fn norm_rows(
+        &self,
+        x: &mut CudaSlice<f32>,
+        weight: &CudaSlice<f32>,
+        eps: f32,
+    ) -> Result<(), GpuError> {
+        let n = weight.len();
+        let rows = x.len() / n;
+        assert_eq!(x.len(), rows * n, "whole rows");
+        let config = LaunchConfig {
+            grid_dim: (u32::try_from(rows).expect("rows fit in u32"), 1, 1),
+            block_dim: (THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let n = int(n);
+        let mut launch = self.gpu.launcher(&self.norm_rows);
+        launch.arg(x).arg(weight).arg(&n).arg(&eps);
+        self.gpu.timed(c"norm_rows", 0, || {
+            // SAFETY: a block reads and writes its row of `x` and reads `weight`, all `n` long.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })
+    }
+
+    /// Turns the last `rope` values of each head of each row of `x`, heads `head_dim` wide, by the
+    /// row's rotation in `rotations`, as [`crate::deepseek41::rope::Rope::table`] lays them out.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `x` is not whole heads of a rotation's rows.
+    pub fn rope_rows(
+        &self,
+        x: &mut CudaSlice<f32>,
+        rotations: &CudaSlice<f32>,
+        head_dim: usize,
+        rope: usize,
+        turn: Turn,
+    ) -> Result<(), GpuError> {
+        let rows = rotations.len() / rope;
+        let heads = x.len() / (rows * head_dim);
+        assert_eq!(x.len(), rows * heads * head_dim, "whole heads a row");
+        assert!(
+            rope <= head_dim && rope.is_multiple_of(2),
+            "pairs within a head"
+        );
+        let direction: f32 = match turn {
+            Turn::Forward => 1.0,
+            Turn::Back => -1.0,
+        };
+        let config = spread(rows * heads * rope / 2);
+        let sizes = [rows, heads, head_dim, rope].map(int);
+        let mut launch = self.gpu.launcher(&self.rope_rows);
+        launch.arg(x).arg(rotations);
+        for size in &sizes {
+            launch.arg(size);
+        }
+        launch.arg(&direction);
+        self.gpu.timed(c"rope_rows", 0, || {
+            // SAFETY: a thread turns one pair within a head of `x` by one pair of `rotations`.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })
+    }
+
+    /// Rounds each block of 32 floats of `x` to e4m3, as `rounding::fp8` does.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `x` is not whole blocks.
+    pub fn fp8_rows(&self, x: &mut CudaSlice<f32>) -> Result<(), GpuError> {
+        let n = x.len();
+        assert!(n.is_multiple_of(32), "blocks of 32");
+        let mut launch = self.gpu.launcher(&self.fp8_rows);
+        launch.arg(x).arg(&n);
+        self.gpu.timed(c"fp8_rows", 0, || {
+            // SAFETY: a warp rounds one block of 32 floats of `x`.
+            unsafe { launch.launch(spread(n)) }?;
+            Ok(())
+        })
+    }
+
+    /// Copies `width` floats of each row of `from`, at `from_at`, into `to`, at `to_at`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When either side is not whole rows as many as the other, or the columns run past them.
+    pub fn copy_columns(
+        &self,
+        from: &CudaSlice<f32>,
+        from_at: Columns,
+        to: &mut CudaSlice<f32>,
+        to_at: Columns,
+        width: usize,
+    ) -> Result<(), GpuError> {
+        let rows = from.len() / from_at.width;
+        assert_eq!(from.len(), rows * from_at.width, "whole rows");
+        assert_eq!(to.len(), rows * to_at.width, "as many rows");
+        assert!(from_at.offset + width <= from_at.width && to_at.offset + width <= to_at.width);
+        let config = spread(rows * width);
+        let [from_width, from_offset, to_width, to_offset, width, rows] = [
+            from_at.width,
+            from_at.offset,
+            to_at.width,
+            to_at.offset,
+            width,
+            rows,
+        ]
+        .map(int);
+        let mut launch = self.gpu.launcher(&self.copy_columns);
+        launch.arg(from).arg(&from_width).arg(&from_offset);
+        launch.arg(to).arg(&to_width).arg(&to_offset);
+        launch.arg(&width).arg(&rows);
+        self.gpu.timed(c"copy_columns", 0, || {
+            // SAFETY: a thread copies a float within the rows of both buffers.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })
+    }
+
+    /// Each head of each token's query in `queries` attends over the key rows of `keys` its list
+    /// names, each key also its value, with its sink of `sinks` taking a share; the outputs are
+    /// turned back by the tokens' `rotations` and, when `round`, rounded to e4m3.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When heads are wider than [`MOST_DIMS`] or not whole blocks of 32, or the buffers do not
+    /// fit `heads` and a list a token.
+    pub fn attend(
+        &self,
+        queries: &CudaSlice<f32>,
+        keys: &KeyRows,
+        sinks: &CudaSlice<f32>,
+        rotations: &CudaSlice<f32>,
+        heads: Heads,
+        round: bool,
+    ) -> Result<CudaSlice<f32>, GpuError> {
+        let width = heads.count * heads.dim;
+        let tokens = queries.len() / width;
+        assert_eq!(queries.len(), tokens * width, "whole tokens");
+        assert!(
+            heads.dim <= MOST_DIMS && heads.dim.is_multiple_of(32),
+            "heads of whole warps"
+        );
+        assert_eq!(sinks.len(), heads.count, "a sink a head");
+        assert_eq!(rotations.len(), tokens * heads.rope, "a rotation a token");
+        assert_eq!(keys.chunk.len(), tokens * heads.dim, "a key a token");
+        assert_eq!(
+            keys.ring.len(),
+            keys.window * heads.dim,
+            "a ring of the window"
+        );
+        assert!(keys.lists.len() == tokens * keys.stride && keys.counts.len() == tokens);
+        let mut out = self.gpu.zeros(tokens * width)?;
+        let config = LaunchConfig {
+            grid_dim: (
+                u32::try_from(tokens).expect("tokens fit in u32"),
+                u32::try_from(heads.count.div_ceil(8)).expect("heads fit in u32"),
+                1,
+            ),
+            block_dim: (THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let [window, count, stride, head_count, head_dim, rope] = [
+            keys.window,
+            tokens,
+            keys.stride,
+            heads.count,
+            heads.dim,
+            heads.rope,
+        ]
+        .map(int);
+        let round = i32::from(round);
+        let mut launch = self.gpu.launcher(&self.attend);
+        launch.arg(&mut out).arg(queries);
+        let compressed = keys.compressed.unwrap_or(keys.chunk);
+        launch.arg(keys.ring).arg(keys.chunk).arg(compressed);
+        launch.arg(&window).arg(&count);
+        launch.arg(keys.lists).arg(keys.counts).arg(&stride);
+        launch.arg(sinks).arg(rotations);
+        launch.arg(&head_count).arg(&head_dim).arg(&rope);
+        launch.arg(&heads.scale).arg(&round);
+        self.gpu.timed(c"attend", 0, || {
+            // SAFETY: a block reads its token's query, list and rotation, and the key rows the list
+            // names, which the caller numbers within the ring, the chunk and the compressed rows;
+            // it writes its token's heads of `out`.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// Writes the keys in `chunk` of the tokens from `start`, the last `window` of them, into their
+    /// slots of `ring`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `chunk` is not whole keys as wide as the ring's.
+    pub fn store_window(
+        &self,
+        ring: &mut CudaSlice<f32>,
+        chunk: &CudaSlice<f32>,
+        start: Position,
+        window: usize,
+    ) -> Result<(), GpuError> {
+        let head_dim = ring.len() / window;
+        let tokens = chunk.len() / head_dim;
+        assert_eq!(chunk.len(), tokens * head_dim, "whole keys");
+        let config = spread(tokens.min(window) * head_dim);
+        let start = i32::try_from(start.0).expect("positions fit in i32");
+        let sizes = [tokens, window, head_dim].map(int);
+        let mut launch = self.gpu.launcher(&self.store_window);
+        launch.arg(ring).arg(chunk).arg(&start);
+        for size in &sizes {
+            launch.arg(size);
+        }
+        self.gpu.timed(c"store_window", 0, || {
+            // SAFETY: a thread copies a float of one of the chunk's last keys to its ring slot.
+            unsafe { launch.launch(config) }?;
+            Ok(())
         })
     }
 }

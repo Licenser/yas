@@ -1,0 +1,323 @@
+use super::{Columns, Heads, Kernels, KeyRows, Turn};
+use crate::deepseek41::attention::attend;
+use crate::deepseek41::fixture::assert_close;
+use crate::deepseek41::rope::Rope;
+use crate::deepseek41::rounding;
+use crate::gpu::Gpu;
+use crate::ops::rms_norm;
+use crate::tokens::Position;
+use proptest::collection::vec;
+use proptest::prelude::*;
+use proptest::sample::select;
+use std::sync::LazyLock;
+
+/// The GPU with the most memory, shared by the tests of this process.
+static GPU: LazyLock<Gpu> = LazyLock::new(|| Gpu::new(Gpu::roomiest().unwrap()).unwrap());
+
+/// The model's own kernels on [`GPU`].
+static KERNELS: LazyLock<Kernels<'static>> = LazyLock::new(|| Kernels::new(&GPU).unwrap());
+
+fn bits(values: &[f32]) -> Vec<u32> {
+    values.iter().map(|v| v.to_bits()).collect()
+}
+
+/// A small count as a float.
+fn float(n: usize) -> f32 {
+    f32::from(u16::try_from(n).unwrap())
+}
+
+/// Values of every magnitude e4m3 rounds differently: normal, subnormal and saturated codes.
+fn spread_values(blocks: std::ops::Range<usize>) -> impl Strategy<Value = Vec<f32>> {
+    blocks.prop_flat_map(|blocks| {
+        let value = (-1.0_f32..1.0, -40_i32..12).prop_map(|(m, e)| m * 2.0_f32.powi(e));
+        vec(value, blocks * 32)
+    })
+}
+
+/// Head shapes with a rotated tail: the tiny model's, the real model's, and others.
+fn head_shapes() -> impl Strategy<Value = (usize, usize)> {
+    select(vec![(32, 16), (64, 16), (64, 64), (512, 64), (96, 2)])
+}
+
+/// A chunk's attention: its queries, the ring, the chunk's keys, compressed rows and each token's
+/// list of rows, with the sizes they come in.
+#[derive(Debug)]
+struct Case {
+    heads: usize,
+    head_dim: usize,
+    rope: usize,
+    window: usize,
+    start: u32,
+    queries: Vec<f32>,
+    ring: Vec<f32>,
+    chunk: Vec<f32>,
+    compressed: Vec<f32>,
+    lists: Vec<Vec<u32>>,
+    sinks: Vec<f32>,
+}
+
+fn cases() -> impl Strategy<Value = Case> {
+    let sizes = (
+        select(vec![1_usize, 4, 9, 64]),
+        head_shapes(),
+        1_usize..6,
+        1_usize..4,
+        0_usize..10,
+        0_u32..1000,
+    );
+    sizes.prop_flat_map(
+        |(heads, (head_dim, rope), window, tokens, compressed, start)| {
+            let rows = window + tokens + compressed;
+            let list = vec(0..u32::try_from(rows).unwrap(), 1..=rows);
+            (
+                vec(-1.0_f32..1.0, tokens * heads * head_dim),
+                vec(-1.0_f32..1.0, window * head_dim),
+                vec(-1.0_f32..1.0, tokens * head_dim),
+                vec(-1.0_f32..1.0, compressed * head_dim),
+                vec(list, tokens),
+                vec(-2.0_f32..2.0, heads),
+            )
+                .prop_map(move |(queries, ring, chunk, compressed, lists, sinks)| {
+                    Case {
+                        heads,
+                        head_dim,
+                        rope,
+                        window,
+                        start,
+                        queries,
+                        ring,
+                        chunk,
+                        compressed,
+                        lists,
+                        sinks,
+                    }
+                })
+        },
+    )
+}
+
+impl Case {
+    fn tokens(&self) -> usize {
+        self.lists.len()
+    }
+
+    fn rope(&self) -> Rope {
+        Rope::new(self.rope, 10_000.0, None)
+    }
+
+    /// Row `row` of the keys, numbered across the ring, the chunk and the compressed rows.
+    fn row(&self, row: u32) -> &[f32] {
+        let row = usize::try_from(row).unwrap();
+        let (window, tokens) = (self.window, self.tokens());
+        let (from, at) = if row < window {
+            (&self.ring, row)
+        } else if row < window + tokens {
+            (&self.chunk, row - window)
+        } else {
+            (&self.compressed, row - window - tokens)
+        };
+        &from[at * self.head_dim..(at + 1) * self.head_dim]
+    }
+
+    /// What the host makes of the case: each token's heads attended, turned back, and rounded when
+    /// `round`.
+    fn on_host(&self, round: bool) -> Vec<f32> {
+        let width = self.heads * self.head_dim;
+        let scale = 1.0 / float(self.head_dim).sqrt();
+        let mut out = vec![0.0; self.queries.len()];
+        for (t, (list, out)) in self
+            .lists
+            .iter()
+            .zip(out.chunks_exact_mut(width))
+            .enumerate()
+        {
+            let keys: Vec<&[f32]> = list.iter().map(|row| self.row(*row)).collect();
+            let query = &self.queries[t * width..(t + 1) * width];
+            attend(query, &keys, &self.sinks, scale, out);
+            let rotation = self
+                .rope()
+                .at(Position(self.start + u32::try_from(t).unwrap()));
+            for head in out.chunks_exact_mut(self.head_dim) {
+                rotation.undo(&mut head[self.head_dim - self.rope..]);
+            }
+            if round {
+                rounding::fp8(out);
+            }
+        }
+        out
+    }
+
+    /// What the GPU makes of the case.
+    fn on_gpu(&self, round: bool) -> Vec<f32> {
+        let stride = self.lists.iter().map(Vec::len).max().unwrap();
+        let mut lists = vec![0_u32; self.tokens() * stride];
+        for (list, row) in self.lists.iter().zip(lists.chunks_exact_mut(stride)) {
+            row[..list.len()].copy_from_slice(list);
+        }
+        let counts: Vec<i32> = self
+            .lists
+            .iter()
+            .map(|l| i32::try_from(l.len()).unwrap())
+            .collect();
+        let compressed =
+            (!self.compressed.is_empty()).then(|| GPU.upload(&self.compressed).unwrap());
+        let (ring, chunk) = (
+            GPU.upload(&self.ring).unwrap(),
+            GPU.upload(&self.chunk).unwrap(),
+        );
+        let (lists, counts) = (GPU.upload(&lists).unwrap(), GPU.upload(&counts).unwrap());
+        let keys = KeyRows {
+            ring: &ring,
+            window: self.window,
+            chunk: &chunk,
+            compressed: compressed.as_ref(),
+            lists: &lists,
+            counts: &counts,
+            stride,
+        };
+        let heads = Heads {
+            count: self.heads,
+            dim: self.head_dim,
+            rope: self.rope,
+            scale: 1.0 / float(self.head_dim).sqrt(),
+        };
+        let rotations = self.rope().table(Position(self.start), self.tokens());
+        let out = KERNELS
+            .attend(
+                &GPU.upload(&self.queries).unwrap(),
+                &keys,
+                &GPU.upload(&self.sinks).unwrap(),
+                &GPU.upload(&rotations).unwrap(),
+                heads,
+                round,
+            )
+            .unwrap();
+        GPU.download(&out).unwrap()
+    }
+}
+
+/// The largest distance between neighbouring e4m3 values in a block whose largest magnitude is
+/// `amax`, around `value`.
+fn e4m3_step(value: f32, amax: f32) -> f32 {
+    let scale = 2.0_f32.powf((amax.max(1e-4) / 448.0).log2().ceil());
+    (value.abs() / 8.0).max(scale / 512.0) * 1.001
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    /// Rows normalize on the GPU to the host's bits.
+    #[test]
+    fn rows_normalize_as_on_the_host(
+        (n, x, weight) in (select(vec![1_usize, 7, 64, 300, 1280]), 1_usize..4)
+            .prop_flat_map(|(n, rows)| (Just(n), vec(-10.0_f32..10.0, rows * n), vec(-2.0_f32..2.0, n))),
+        eps in select(vec![1e-6_f32, 1e-3]),
+    ) {
+        let mut want = vec![0.0; x.len()];
+        for (row, out) in x.chunks_exact(n).zip(want.chunks_exact_mut(n)) {
+            rms_norm(row, &weight, eps, out);
+        }
+        let mut got = GPU.upload(&x).unwrap();
+        KERNELS.norm_rows(&mut got, &GPU.upload(&weight).unwrap(), eps).unwrap();
+        prop_assert_eq!(bits(&GPU.download(&got).unwrap()), bits(&want));
+    }
+
+    /// Each head's tail turns on the GPU by the rope's table as the host's rotations turn it, to
+    /// the bit, forward and back.
+    #[test]
+    fn heads_turn_as_on_the_host(
+        ((head_dim, rope), rows, heads) in (head_shapes(), 1_usize..4, 1_usize..5),
+        start in 0_u32..100_000,
+        back in any::<bool>(),
+        seed in vec(-4.0_f32..4.0, 512 * 4 * 3),
+    ) {
+        let x = &seed[..rows * heads * head_dim];
+        let table = Rope::new(rope, 10_000.0, None);
+        let mut want = x.to_vec();
+        for (r, row) in want.chunks_exact_mut(heads * head_dim).enumerate() {
+            let rotation = table.at(Position(start + u32::try_from(r).unwrap()));
+            for head in row.chunks_exact_mut(head_dim) {
+                let tail = &mut head[head_dim - rope..];
+                if back { rotation.undo(tail) } else { rotation.apply(tail) }
+            }
+        }
+        let mut got = GPU.upload(x).unwrap();
+        let rotations = GPU.upload(&table.table(Position(start), rows)).unwrap();
+        let turn = if back { Turn::Back } else { Turn::Forward };
+        KERNELS.rope_rows(&mut got, &rotations, head_dim, rope, turn).unwrap();
+        prop_assert_eq!(bits(&GPU.download(&got).unwrap()), bits(&want));
+    }
+
+    /// Blocks of 32 round to e4m3 on the GPU to the host's bits.
+    #[test]
+    fn blocks_round_to_fp8_as_on_the_host(x in spread_values(1..8)) {
+        let mut want = x.clone();
+        rounding::fp8(&mut want);
+        let mut got = GPU.upload(&x).unwrap();
+        KERNELS.fp8_rows(&mut got).unwrap();
+        prop_assert_eq!(bits(&GPU.download(&got).unwrap()), bits(&want));
+    }
+
+    /// Columns land where they are sent, and the rest of the rows stay.
+    #[test]
+    fn columns_copy_to_their_places(
+        rows in 1_usize..5,
+        (from_width, from_offset, to_width, to_offset, width) in (1_usize..40, 1_usize..40, 0_usize..20)
+            .prop_flat_map(|(from_width, to_width, width)| {
+                let width = width % from_width.min(to_width) + 1;
+                (Just(from_width), 0..=from_width - width, Just(to_width), 0..=to_width - width, Just(width))
+            }),
+    ) {
+        let from: Vec<f32> = (0..rows * from_width).map(float).collect();
+        let mut want = vec![-1.0; rows * to_width];
+        for r in 0..rows {
+            let to = r * to_width + to_offset;
+            let at = r * from_width + from_offset;
+            want[to..to + width].copy_from_slice(&from[at..at + width]);
+        }
+        let mut got = GPU.upload(&vec![-1.0; rows * to_width]).unwrap();
+        let from_at = Columns { width: from_width, offset: from_offset };
+        let to_at = Columns { width: to_width, offset: to_offset };
+        KERNELS.copy_columns(&GPU.upload(&from).unwrap(), from_at, &mut got, to_at, width).unwrap();
+        prop_assert_eq!(GPU.download(&got).unwrap(), want);
+    }
+
+    /// The GPU attends over each token's listed rows as the host does: within float error before
+    /// rounding, and once rounded, almost every value equal and none more than a step of e4m3 off.
+    #[test]
+    fn tokens_attend_as_on_the_host(case in cases()) {
+        assert_close(&case.on_gpu(false), &case.on_host(false), 1e-5, "attended");
+        let (got, want) = (case.on_gpu(true), case.on_host(true));
+        let mut equal = 0;
+        for (got, want) in got.as_chunks::<32>().0.iter().zip(want.as_chunks::<32>().0) {
+            let amax = want.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+            for (g, w) in got.iter().zip(want) {
+                prop_assert!((g - w).abs() <= e4m3_step(*w, amax), "{g} against {w}");
+                equal += usize::from(g.to_bits() == w.to_bits());
+            }
+        }
+        prop_assert!(equal * 100 >= got.len() * 99, "{equal} of {} equal", got.len());
+    }
+
+    /// The ring keeps each slot's latest key: the chunk's last `window` keys land in the slots of
+    /// their positions, and the other slots keep theirs.
+    #[test]
+    fn rings_keep_the_last_window_of_keys(
+        window in 1_usize..8,
+        tokens in 1_usize..12,
+        start in 0_u32..100,
+        head_dim in select(vec![32_usize, 64]),
+    ) {
+        let ring: Vec<f32> = (0..window * head_dim).map(|i| -float(i)).collect();
+        let chunk: Vec<f32> = (0..tokens * head_dim).map(|i| float(i) + 1.0).collect();
+        let mut want = ring.clone();
+        for t in tokens.saturating_sub(window)..tokens {
+            let slot = (usize::try_from(start).unwrap() + t) % window;
+            want[slot * head_dim..(slot + 1) * head_dim]
+                .copy_from_slice(&chunk[t * head_dim..(t + 1) * head_dim]);
+        }
+        let mut got = GPU.upload(&ring).unwrap();
+        KERNELS.store_window(&mut got, &GPU.upload(&chunk).unwrap(), Position(start), window).unwrap();
+        prop_assert_eq!(GPU.download(&got).unwrap(), want);
+    }
+}

@@ -72,6 +72,19 @@ impl Rope {
     }
 }
 
+impl Rope {
+    /// The rotations at `tokens` positions from `start`, as the GPU reads them: per position, a
+    /// cosine and a sine per pair, side by side.
+    #[must_use]
+    pub fn table(&self, start: Position, tokens: usize) -> Vec<f32> {
+        let positions = (start.0..).take(tokens).map(Position);
+        let pairs = |rotation: Rotation| rotation.cos.into_iter().zip(rotation.sin);
+        (positions.flat_map(|p| pairs(self.at(p))))
+            .flat_map(<[f32; 2]>::from)
+            .collect()
+    }
+}
+
 impl Rotation {
     /// Rotates each pair of adjacent values of `x` forward.
     ///

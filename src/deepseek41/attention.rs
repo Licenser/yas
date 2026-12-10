@@ -464,7 +464,7 @@ impl<'a> Attention<'a> {
 
 /// Each head of `query`, a head a sink, attends over `keys`, its scores scaled by `scale`, with its
 /// sink taking a share of the weight.
-fn attend(query: &[f32], keys: &[&[f32]], sinks: &[f32], scale: f32, out: &mut [f32]) {
+pub(crate) fn attend(query: &[f32], keys: &[&[f32]], sinks: &[f32], scale: f32, out: &mut [f32]) {
     let head_dim = out.len() / sinks.len();
     let heads = out.par_chunks_mut(head_dim).zip(query.par_chunks(head_dim));
     heads.zip(sinks).for_each(|((out, query), sink)| {
