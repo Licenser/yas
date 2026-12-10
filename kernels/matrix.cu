@@ -82,6 +82,7 @@ __device__ __forceinline__ void counted_products(int count, Decode decode, int r
 
 // Writes each token's product with this warp's row into `out`, a token's outputs after another's;
 // `decode(col, w)` decodes the `RUN` values of the row from column `col`, which `cols` holds whole.
+// The blocks along the grid's second dimension share the tokens, whole groups of `TOKENS` each.
 template <int RUN, typename Decode>
 __device__ void products(Decode decode, int row, const float* x, float* out, int rows, int cols,
                          int tokens) {
@@ -89,8 +90,11 @@ __device__ void products(Decode decode, int row, const float* x, float* out, int
         some_products<1, RUN>(decode, row, x, out, rows, cols);
         return;
     }
-    for (int first = 0; first < tokens; first += TOKENS) {
-        counted_products<TOKENS, RUN>(min(TOKENS, tokens - first), decode, row,
+    const int groups = (tokens + TOKENS - 1) / TOKENS;
+    const int share = (groups + gridDim.y - 1) / gridDim.y * TOKENS;
+    const int begin = blockIdx.y * share, end = min(tokens, begin + share);
+    for (int first = begin; first < end; first += TOKENS) {
+        counted_products<TOKENS, RUN>(min(TOKENS, end - first), decode, row,
                                       x + static_cast<size_t>(first) * cols,
                                       out + static_cast<size_t>(first) * rows, rows, cols);
     }

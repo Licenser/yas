@@ -7,7 +7,7 @@ use crate::gguf::GgmlType;
 use crate::matrix::Matrix;
 use crate::probes;
 use crate::quant::grids;
-use cudarc::driver::sys::{self, CUevent_flags};
+use cudarc::driver::sys::{self, CUdevice_attribute, CUevent_flags};
 use cudarc::driver::{
     CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, DeviceRepr,
     DriverError, LaunchArgs, LaunchConfig, PinnedHostSlice, PushKernelArg, result,
@@ -45,6 +45,12 @@ const STAGED: Option<CUevent_flags> = Some(CUevent_flags::CU_EVENT_BLOCKING_SYNC
 /// Rows a block of a matrix kernel computes, a warp each.
 const ROWS_PER_BLOCK: u32 = 8;
 
+/// Tokens a warp of a matrix kernel multiplies at once, the kernels' `TOKENS`.
+const TOKENS_PER_WARP: u32 = 8;
+
+/// Blocks of a matrix kernel a multiprocessor runs at once, as the kernels' launch bounds allow.
+const BLOCKS_PER_MULTIPROCESSOR: u32 = 4;
+
 /// Why the GPU could not do its work.
 #[derive(Debug, thiserror::Error)]
 pub enum GpuError {
@@ -65,6 +71,8 @@ pub struct Gpu {
     timing: Mutex<Timing>,
     staging: Mutex<Staging>,
     matrix_kernels: Vec<Kernel>,
+    /// Blocks of a matrix kernel the whole GPU runs at once.
+    resident_blocks: u32,
 }
 
 /// Two buffers of pinned host memory: the host fills one while the GPU copies out of the other.
@@ -154,12 +162,15 @@ impl Gpu {
                 function,
             })
         };
+        let multiprocessors =
+            context.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?;
         Ok(Self {
             ordinal,
             stream,
             timing: Mutex::default(),
             staging: Mutex::default(),
             matrix_kernels: MATRIX_KERNELS.iter().map(load).collect::<Result<_, _>>()?,
+            resident_blocks: multiprocessors.unsigned_abs() * BLOCKS_PER_MULTIPROCESSOR,
         })
     }
 
@@ -583,8 +594,12 @@ impl GpuMatrix {
         let kernel = gpu
             .matrix_kernel(self.kind)
             .expect("every GPU loads the same kernels");
+        let row_blocks = self.rows.unsigned_abs().div_ceil(ROWS_PER_BLOCK);
+        // Few rows leave the GPU idle, so blocks share the tokens until the GPU is full.
+        let groups = tokens.unsigned_abs().div_ceil(TOKENS_PER_WARP);
+        let token_blocks = (gpu.resident_blocks / row_blocks).clamp(1, groups.max(1));
         let config = LaunchConfig {
-            grid_dim: (self.rows.unsigned_abs().div_ceil(ROWS_PER_BLOCK), 1, 1),
+            grid_dim: (row_blocks, token_blocks, 1),
             block_dim: (ROWS_PER_BLOCK * 32, 1, 1),
             shared_mem_bytes: 0,
         };

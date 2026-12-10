@@ -115,6 +115,36 @@ proptest! {
         prop_assert_eq!(GPU.download(&GPU.upload(&signed).unwrap()).unwrap(), signed);
     }
 
+    /// Tokens never mix on the GPU: a batch gives each token what it gets alone, bit for bit,
+    /// however its blocks share the tokens, a group or several each.
+    #[test]
+    fn tokens_of_a_batch_multiply_as_alone(
+        kind in kind(),
+        (rows, wanted) in (1..400_usize, 1..300_usize),
+        tokens in 2..300_usize,
+        seed in any::<u64>(),
+    ) {
+        let block = kind.layout().unwrap().block;
+        let cols = wanted.div_ceil(block) * block;
+        let mut rng = StdRng::seed_from_u64(seed);
+        let bytes = drawn(kind, rows, cols, &mut rng);
+        let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
+        let matrix = Matrix::new(kind, &dims, &bytes).unwrap();
+        let x: Vec<f32> = (0..tokens * cols).map(|_| rng.random_range(-1.0..1.0)).collect();
+        let weights = GPU.matrix(&matrix).unwrap();
+        let products = |x: &[f32]| {
+            let mut out = GPU.zeros(x.len() / cols * rows).unwrap();
+            weights.apply(&GPU, &GPU.upload(x).unwrap(), &mut out).unwrap();
+            GPU.download(&out).unwrap()
+        };
+        let batch = products(&x);
+        for (t, token) in x.chunks_exact(cols).enumerate() {
+            let alone = products(token);
+            let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            prop_assert_eq!(bits(&batch[t * rows..(t + 1) * rows]), bits(&alone), "token {}", t);
+        }
+    }
+
     /// The GPU's products are the decoded rows' dot products, up to f32 rounding.
     #[test]
     fn products_are_the_decoded_dot_products(
