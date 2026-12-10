@@ -54,7 +54,7 @@ proptest! {
 
 #[test]
 fn a_region_of_no_matrices_holds_none() {
-    assert!(Region::new(&[]).unwrap().seal().unwrap().is_empty());
+    assert!(Region::new(&[]).unwrap().seal(None).unwrap().is_empty());
 }
 
 /// The value of `key` for the mapping at `address`, from `/proc/self/smaps`.
@@ -90,7 +90,7 @@ fn regions_take_ordinary_pages() {
     let bytes = vec![0; 16 * BLOCK];
     let matrix = Matrix::new(GgmlType::Q8_0, &[32 * 16, 1], &bytes).unwrap();
     let resident = copied(&[matrix]);
-    let flags = smaps(resident[0].memory.as_ptr() as usize, "VmFlags:");
+    let flags = smaps(resident[0].memory.bytes.as_ptr() as usize, "VmFlags:");
     assert!(!flags.split_whitespace().any(|f| f == "hg"), "{flags}");
 }
 
@@ -100,7 +100,7 @@ fn regions_are_locked_in_memory() {
     let bytes = vec![0; 16 * BLOCK];
     let matrix = Matrix::new(GgmlType::Q8_0, &[32 * 16, 1], &bytes).unwrap();
     let resident = copied(&[matrix]);
-    let region = &resident[0].memory;
+    let region = &resident[0].memory.bytes;
     assert!(locked_kb(region.as_ptr() as usize) * 1024 >= region.len());
 }
 

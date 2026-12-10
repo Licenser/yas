@@ -16,6 +16,7 @@ use cudarc::nvrtc::Ptx;
 use rayon::prelude::*;
 use std::ffi::CStr;
 use std::fmt;
+use std::ptr;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// The matrix kernels, compiled from `kernels/matrix.cu` by the build script.
@@ -124,6 +125,26 @@ impl Pinned {
     /// [`GpuError::Driver`] when CUDA cannot hand them out.
     pub fn bytes(&mut self) -> Result<&mut [u8], GpuError> {
         Ok(self.0.as_mut_slice()?)
+    }
+}
+
+/// Host memory the process owns, page-locked for every GPU until this drops, which must come
+/// before the memory goes.
+pub struct Locked {
+    context: Arc<CudaContext>,
+    at: usize,
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        if self.context.bind_to_thread().is_ok() {
+            // SAFETY: `at` starts memory this lock registered.
+            let unlocked =
+                unsafe { sys::cuMemHostUnregister(ptr::without_provenance_mut(self.at)) };
+            if let Err(error) = unlocked.result() {
+                tracing::warn!(%error, "memory locked for the GPUs could not be let go");
+            }
+        }
     }
 }
 
@@ -299,6 +320,35 @@ impl Gpu {
         let mut copy = self.reserve(matrix)?;
         self.staged(matrix.bytes(), &mut copy)?;
         Ok(copy)
+    }
+
+    /// Page-locks `bytes` for every GPU, so that each copies straight from them.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the driver cannot lock them.
+    pub fn lock(&self, bytes: &mut [u8]) -> Result<Locked, GpuError> {
+        let context = Arc::clone(self.stream.context());
+        context.bind_to_thread()?;
+        let flags = sys::CU_MEMHOSTREGISTER_PORTABLE;
+        // SAFETY: `bytes` is writable memory of the process, of the length the slice gives.
+        unsafe { sys::cuMemHostRegister_v2(bytes.as_mut_ptr().cast(), bytes.len(), flags) }
+            .result()?;
+        Ok(Locked {
+            context,
+            at: bytes.as_ptr().addr(),
+        })
+    }
+
+    /// Whether `bytes` lie in memory page-locked for the GPUs.
+    #[cfg(test)]
+    pub(crate) fn is_locked(&self, bytes: &[u8]) -> bool {
+        self.stream.context().bind_to_thread().unwrap();
+        let mut flags = 0;
+        // SAFETY: the driver only looks the address up.
+        let found =
+            unsafe { sys::cuMemHostGetFlags(&raw mut flags, bytes.as_ptr().cast_mut().cast()) };
+        found.result().is_ok()
     }
 
     /// `len` bytes of zeroed page-locked host memory, which every GPU copies from directly.

@@ -180,6 +180,17 @@ proptest! {
     }
 }
 
+/// Memory stays page-locked for the GPUs while its lock lives, and is let go when it drops.
+#[test]
+fn memory_is_locked_while_its_lock_lives() {
+    let mut bytes = vec![7_u8; 3 * 4096 + 5];
+    assert!(!GPU.is_locked(&bytes));
+    let lock = GPU.lock(&mut bytes).unwrap();
+    assert!(GPU.is_locked(&bytes) && GPU.is_locked(&bytes[4096..]));
+    drop(lock);
+    assert!(!GPU.is_locked(&bytes));
+}
+
 /// A matrix of several stages arrives whole: each stage at its place, none overwritten while the
 /// GPU copies it.
 #[test]

@@ -157,7 +157,12 @@ impl<'a> Plan<'a> {
             deliver(parts, region.bytes_mut(), &mut targets, &gpus)
         })?;
         drop(targets);
-        let mut residents = region.seal().map_err(ReadError::Memory)?.into_iter();
+        let bytes = region.bytes_mut();
+        let locked = (pinning.filter(|_| !bytes.is_empty()))
+            .map(|gpu| gpu.lock(bytes))
+            .transpose()
+            .map_err(ReadError::Gpu)?;
+        let mut residents = (region.seal(locked).map_err(ReadError::Memory)?).into_iter();
         let weights = (slots.into_iter())
             .map(|slot| match slot {
                 Slot::Memory(_) => residents.next().map(Weights::Host),
