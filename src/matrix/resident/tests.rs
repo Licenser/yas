@@ -56,3 +56,49 @@ proptest! {
 fn nothing_reads_in_to_nothing() {
     assert!(read_in(&[]).unwrap().is_empty());
 }
+
+/// The kilobytes of the mapping at `address` that are locked in memory, from `/proc/self/smaps`.
+fn locked_kb(address: usize) -> usize {
+    let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+    let mut inside = false;
+    for line in smaps.lines() {
+        let range = line.split_whitespace().next().unwrap_or_default();
+        if let Some((start, end)) = range.split_once('-')
+            && let (Ok(start), Ok(end)) = (
+                usize::from_str_radix(start, 16),
+                usize::from_str_radix(end, 16),
+            )
+        {
+            inside = (start..end).contains(&address);
+        } else if inside && let Some(kb) = line.strip_prefix("Locked:") {
+            return kb.trim().trim_end_matches(" kB").parse().unwrap();
+        }
+    }
+    panic!("no mapping at {address:#x}");
+}
+
+/// Within the process's limit, a region is locked so the kernel cannot swap it out.
+#[test]
+fn regions_are_locked_in_memory() {
+    let bytes = vec![0; 16 * BLOCK];
+    let matrix = Matrix::new(GgmlType::Q8_0, &[32 * 16, 1], &bytes).unwrap();
+    let resident = read_in(&[matrix]).unwrap();
+    let region = &resident[0].memory;
+    assert!(locked_kb(region.as_ptr() as usize) * 1024 >= region.len());
+}
+
+/// Past the process's limit a region is read in all the same, only unlocked.
+#[test]
+fn regions_past_the_lock_limit_are_read_in() {
+    let limits = std::fs::read_to_string("/proc/self/limits").unwrap();
+    let limit = limits
+        .lines()
+        .find(|l| l.starts_with("Max locked memory"))
+        .and_then(|l| l.split_whitespace().nth(3)?.parse::<usize>().ok())
+        .unwrap_or(8 << 20);
+    let rows = (2 * limit).div_ceil(BLOCK);
+    let bytes = vec![0; rows * BLOCK];
+    let matrix = Matrix::new(GgmlType::Q8_0, &[32, rows as u64], &bytes).unwrap();
+    let resident = read_in(&[matrix]).unwrap();
+    assert_eq!(resident[0].matrix().bytes(), &bytes[..]);
+}

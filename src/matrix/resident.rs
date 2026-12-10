@@ -7,7 +7,7 @@ use super::{Layout, Matrix};
 use crate::probes;
 use memmap2::{Advice, Mmap, MmapMut};
 use rayon::prelude::*;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::{fmt, io, mem};
 
 /// Bytes a worker copies at a time: a huge page.
@@ -50,7 +50,7 @@ impl fmt::Debug for Resident {
 }
 
 /// `matrices` read into one region of anonymous memory, in huge pages where the kernel gives
-/// them, by the workers of the global pool.
+/// them, by the workers of the global pool; locked there where the process's limit allows.
 ///
 /// # Errors
 ///
@@ -76,7 +76,18 @@ pub fn read_in(matrices: &[Matrix<'_>]) -> io::Result<Vec<Resident>> {
         let pieces = part.par_chunks_mut(PIECE).zip(m.bytes.par_chunks(PIECE));
         pieces.for_each(|(to, from)| to.copy_from_slice(from));
     });
-    let memory = Arc::new(memory.make_read_only()?);
+    let memory = memory.make_read_only()?;
+    if let Err(error) = memory.lock() {
+        static WARNED: Once = Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(
+                %error,
+                "weights cannot be locked in memory, so the kernel may swap them out; \
+                 RLIMIT_MEMLOCK must hold the weights the CPU multiplies"
+            );
+        });
+    }
+    let memory = Arc::new(memory);
     probes::read_in_done(total);
     let mut at = 0;
     Ok(matrices
