@@ -155,21 +155,25 @@ impl<'a> Expert<'a> {
         let mut up = vec![0.0; gate.len()];
         self.gate.apply(x, &mut gate);
         self.up.apply(x, &mut up);
-        for ((gate, up), weight) in gate
-            .chunks_exact_mut(hidden)
-            .zip(up.chunks_exact(hidden))
-            .zip(weights)
-        {
-            for (gate, &up) in gate.iter_mut().zip(up) {
-                let (g, u) = if self.limit > 0.0 {
-                    (gate.min(self.limit), up.clamp(-self.limit, self.limit))
-                } else {
-                    (*gate, up)
-                };
-                *gate = weight * (g / (1.0 + (-g).exp()) * u);
-            }
-        }
+        activate(&mut gate, &up, weights, self.limit);
         self.down.apply(&gate, out);
+    }
+}
+
+/// Turns each row of `gate` into its token's `weights` entry times `silu(gate) * up`, the two
+/// clamped to `limit` when it is positive.
+pub(crate) fn activate(gate: &mut [f32], up: &[f32], weights: &[f32], limit: f32) {
+    let hidden = gate.len() / weights.len();
+    let rows = gate.chunks_exact_mut(hidden).zip(up.chunks_exact(hidden));
+    for ((gate, up), weight) in rows.zip(weights) {
+        for (gate, &up) in gate.iter_mut().zip(up) {
+            let (g, u) = if limit > 0.0 {
+                (gate.min(limit), up.clamp(-limit, limit))
+            } else {
+                (*gate, up)
+            };
+            *gate = weight * (g / (1.0 + (-g).exp()) * u);
+        }
     }
 }
 
