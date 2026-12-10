@@ -58,12 +58,26 @@ struct Case {
 }
 
 fn cases() -> impl Strategy<Value = Case> {
+    cases_of(select(vec![1_usize, 4, 9, 64]), head_shapes(), 0..10)
+}
+
+/// Cases `attend_tiles` takes: heads 512 wide, 32 to a block, with lists past a tile of 16 keys.
+fn tile_cases() -> impl Strategy<Value = Case> {
+    cases_of(select(vec![32_usize, 64]), Just((512, 64)), 0..40)
+}
+
+/// Cases of `heads` heads of `shapes`, with `compressed` compressed rows.
+fn cases_of(
+    heads: impl Strategy<Value = usize>,
+    shapes: impl Strategy<Value = (usize, usize)>,
+    compressed: std::ops::Range<usize>,
+) -> impl Strategy<Value = Case> {
     let sizes = (
-        select(vec![1_usize, 4, 9, 64]),
-        head_shapes(),
+        heads,
+        shapes,
         1_usize..6,
         1_usize..4,
-        0_usize..10,
+        compressed,
         0_u32..1000,
     );
     sizes.prop_flat_map(
@@ -97,9 +111,19 @@ fn cases() -> impl Strategy<Value = Case> {
     )
 }
 
+/// How far attention in f16 lands from the host's: its queries, keys, values and softmax are
+/// rounded to f16, with 11 bits.
+const F16_ERROR: f32 = 4e-3;
+
 impl Case {
     fn tokens(&self) -> usize {
         self.lists.len()
+    }
+
+    /// The split the model's attention in f32 takes for the case.
+    fn model_split(&self) -> Split {
+        let stride = self.lists.iter().map(Vec::len).max().unwrap();
+        Split::of(stride, self.heads, self.head_dim)
     }
 
     fn rope(&self) -> Rope {
@@ -148,7 +172,8 @@ impl Case {
         out
     }
 
-    /// What the GPU makes of the case, its work split as `split` gives or as the model's is.
+    /// What the GPU makes of the case in f32, its work split as `split` gives or as the model's
+    /// is; without a split, as the model attends.
     fn on_gpu(&self, round: bool, split: Option<Split>) -> Vec<f32> {
         let stride = self.lists.iter().map(Vec::len).max().unwrap();
         let mut lists = vec![0_u32; self.tokens() * stride];
@@ -292,7 +317,7 @@ proptest! {
         case in cases(),
         split in (1_usize..6, 1_usize..4).prop_map(|(keys, tokens)| Split { keys, tokens }),
     ) {
-        for split in [None, Some(split)] {
+        for split in [case.model_split(), split].map(Some) {
             assert_close(&case.on_gpu(false, split), &case.on_host(false), 1e-5, "attended");
             let (got, want) = (case.on_gpu(true, split), case.on_host(true));
             let mut equal = 0;
@@ -305,6 +330,17 @@ proptest! {
             }
             prop_assert!(equal * 100 >= got.len() * 99, "{equal} of {} equal", got.len());
         }
+    }
+
+    /// On the tensor cores in f16 the GPU attends as the host does within f16's error, and its
+    /// rounded outputs are its own outputs rounded to e4m3.
+    #[test]
+    fn tiles_attend_as_on_the_host(case in tile_cases()) {
+        let got = case.on_gpu(false, None);
+        assert_close(&got, &case.on_host(false), F16_ERROR, "attended");
+        let mut rounded = got;
+        rounding::fp8(&mut rounded);
+        prop_assert_eq!(bits(&case.on_gpu(true, None)), bits(&rounded));
     }
 
     /// The ring keeps each slot's latest key: the chunk's last `window` keys land in the slots of

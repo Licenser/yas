@@ -1,6 +1,8 @@
 // DeepSeek-V4.1's own kernels: the hyper-connections that carry its residual streams, and the Engram.
 
 #include <cstddef>
+#include <cuda_fp16.h>
+#include <cstdint>
 
 // The copies of a token's residual stream.
 constexpr int COPIES = 4;
@@ -871,4 +873,302 @@ extern "C" __global__ void key_lists(unsigned* lists, int* counts, const unsigne
         row = static_cast<unsigned>(window + tokens) + picks[static_cast<size_t>(token) * k + entry - in_window];
     }
     lists[i] = row;
+}
+
+// Each of `n` floats of `x` as an f16 into `out`. A thread a float.
+extern "C" __global__ void halves(uint16_t* out, const float* x, unsigned long long n) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        out[i] = __half_as_ushort(__float2half_rn(x[i]));
+    }
+}
+
+#if __CUDA_ARCH__ >= 800
+__device__ __forceinline__ uint16_t f2h(float x) { return __half_as_ushort(__float2half_rn(x)); }
+
+// C += A B on the tensor cores: A 16 x 16 f16 by row, B 16 x 8 by column, C f32.
+__device__ __forceinline__ void mma16816(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                         uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// Starts to copy 16 bytes from global memory to shared, zeros where `in` is false.
+__device__ __forceinline__ void cp_async16(void* to, const void* from, bool in) {
+    const unsigned at = static_cast<unsigned>(__cvta_generic_to_shared(to));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(at), "l"(from), "r"(in ? 16 : 0));
+}
+
+__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;"); }
+
+// Waits until at most `N` groups of copies are in flight.
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;" ::"n"(N));
+}
+
+// The cosines and sines of dims d .. d + 3, two pairs; dims before `off` stay as they are.
+__device__ __forceinline__ float4 cos_sin(const float* cs, int off, int d) {
+    return d >= off ? *reinterpret_cast<const float4*>(cs + d - off) : make_float4(1.f, 0.f, 1.f, 0.f);
+}
+
+// attend_tiles' shared memory (ATTEND_TILES_BYTES) and a thread's place in its block of 8 warps.
+struct TileAttention {
+    // The dims of a query, and the strides of rows of D, 16 and 16 in shared memory, padded against bank conflicts.
+    static constexpr int D = 512, P = D + 8, PS = 24, SS = 18;
+    uint16_t* qs;  // [32][P] the queries
+    uint16_t* ks;  // [2][16][P] the tile of keys, and the next one
+    uint16_t* ps;  // [32][PS] the softmax of the tile
+    float* ss;     // [4][32][SS] its scores, a plane for each quarter of the dims
+    float* al;     // [32] the factors of the sums so far, at the end one over the sums of the softmax
+    int tid, warp, lane;
+    int g, tq;  // the lane's row of 8 and pair of columns of 4 in an mma
+    int head;   // the first of the two heads whose softmax the half warp has
+
+    __device__ __forceinline__ TileAttention(float* sm) {
+        qs = reinterpret_cast<uint16_t*>(sm);
+        ks = qs + 32 * P;
+        ps = ks + 32 * P;
+        ss = reinterpret_cast<float*>(ps + 32 * PS);
+        al = ss + 4 * 32 * SS;
+        tid = threadIdx.x;
+        warp = tid >> 5;
+        lane = tid & 31;
+        g = lane >> 2;
+        tq = lane & 3;
+        head = 4 * warp + 2 * (lane >> 4);
+    }
+    // The queries x times scale, as f16.
+    __device__ __forceinline__ void load_queries(const float* x, float scale) {
+        const int row = tid >> 3;
+#pragma unroll 1
+        for (int b = 0; b < 2; b++) {
+            float4 v[8];
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+                v[i] = *reinterpret_cast<const float4*>(x + row * D + 32 * (8 * b + i) + 4 * (tid & 7));
+            }
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+                const float4 a = v[i];
+                *reinterpret_cast<ushort4*>(qs + row * P + 32 * (8 * b + i) + 4 * (tid & 7)) =
+                    make_ushort4(f2h(a.x * scale), f2h(a.y * scale), f2h(a.z * scale), f2h(a.w * scale));
+            }
+        }
+    }
+    // Starts to copy the next 16 keys, the rows of kc that sel lists, of which n are left.
+    __device__ __forceinline__ void load_keys(uint16_t* to, const uint16_t* kc, const unsigned* sel, int n) {
+        const int j = tid >> 4;
+        const bool in = j < n;
+        const uint16_t* row = kc + static_cast<size_t>(in ? sel[j] : 0) * D + 8 * (tid & 15);
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            cp_async16(to + j * P + 128 * i + 8 * (tid & 15), row + 128 * i, in);
+        }
+        cp_async_commit();
+    }
+    // The scores of the keys, Q K^T. A warp has 16 heads and a quarter of the dims.
+    __device__ __forceinline__ void score(const uint16_t* keys) {
+        const int r0 = (warp & 1) * 16 + g, quarter = warp >> 1;
+        float c4[2][4] = {};
+        // The dims in one order for both, so that a lane reads 8 neighbours.
+        const uint16_t* qa = qs + r0 * P + quarter * 128 + 8 * tq;
+        const uint16_t* kb = keys + g * P + quarter * 128 + 8 * tq;
+#pragma unroll
+        for (int k = 0; k < 128; k += 32) {
+            const uint4 a = *reinterpret_cast<const uint4*>(qa + k), b = *reinterpret_cast<const uint4*>(qa + 8 * P + k);
+            const uint4 u = *reinterpret_cast<const uint4*>(kb + k), v = *reinterpret_cast<const uint4*>(kb + 8 * P + k);
+            mma16816(c4[0], a.x, b.x, a.y, b.y, u.x, u.y);
+            mma16816(c4[1], a.x, b.x, a.y, b.y, v.x, v.y);
+            mma16816(c4[0], a.z, b.z, a.w, b.w, u.z, u.w);
+            mma16816(c4[1], a.z, b.z, a.w, b.w, v.z, v.w);
+        }
+#pragma unroll
+        for (int e = 0; e < 2; e++) {
+            float* s = ss + (quarter * 32 + r0) * SS + 8 * e + 2 * tq;
+            *reinterpret_cast<float2*>(s) = make_float2(c4[e][0], c4[e][1]);
+            *reinterpret_cast<float2*>(s + 8 * SS) = make_float2(c4[e][2], c4[e][3]);
+        }
+    }
+    // The softmax of the scores, of which n are left, with the maximum mx and the sum of those before.
+    __device__ __forceinline__ void softmax(int n, float mx[2], float sum[2]) {
+        const bool in = (lane & 15) < n;
+        float s[2], m[2], p[2], add[2], a[2];
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            const float* sr = ss + (head + i) * SS + (lane & 15);
+            m[i] = s[i] = in ? (sr[0] + sr[32 * SS]) + (sr[64 * SS] + sr[96 * SS]) : -INFINITY;
+        }
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1) {
+#pragma unroll
+            for (int i = 0; i < 2; i++) {
+                m[i] = fmaxf(m[i], __shfl_xor_sync(0xffffffffu, m[i], o));
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            const float top = fmaxf(mx[i], m[i]);
+            a[i] = expf(mx[i] - top);
+            add[i] = p[i] = in ? expf(s[i] - top) : 0.f;
+            mx[i] = top;
+        }
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1) {
+#pragma unroll
+            for (int i = 0; i < 2; i++) {
+                add[i] += __shfl_xor_sync(0xffffffffu, add[i], o);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            sum[i] = sum[i] * a[i] + add[i];
+            ps[(head + i) * PS + (lane & 15)] = f2h(p[i]);
+            if ((lane & 15) == 0) {
+                al[head + i] = a[i];
+            }
+        }
+    }
+    // acc = acc rescaled + P V. A warp has 64 dims, those of an mma 4 apart.
+    __device__ __forceinline__ void add_values(const uint16_t* values, float (&acc)[2][4][2][4]) {
+#pragma unroll
+        for (int h = 0; h < 2; h++) {
+            const float lo = al[16 * h + g], hi = al[16 * h + g + 8];
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                float* o = acc[j >> 2][j & 3][h];
+                o[0] *= lo;
+                o[1] *= lo;
+                o[2] *= hi;
+                o[3] *= hi;
+            }
+        }
+        uint2 pa[4];
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            pa[i] = *reinterpret_cast<const uint2*>(ps + (8 * i + g) * PS + 4 * tq);
+        }
+#pragma unroll
+        for (int j = 0; j < 2; j++) {
+            uint2 v[4];
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                v[i] = *reinterpret_cast<const uint2*>(values + (4 * tq + i) * P + 64 * warp + 32 * j + 4 * g);
+            }
+#pragma unroll
+            for (int c = 0; c < 4; c++) {
+                auto half = [&](int i) {
+                    const uint32_t u = c >> 1 ? v[i].y : v[i].x;
+                    return c & 1 ? u >> 16 : u & 0xffffu;
+                };
+                const uint32_t b0 = half(0) | half(1) << 16, b1 = half(2) | half(3) << 16;
+#pragma unroll
+                for (int h = 0; h < 2; h++) {
+                    mma16816(acc[j][c][h], pa[2 * h].x, pa[2 * h + 1].x, pa[2 * h].y, pa[2 * h + 1].y, b0, b1);
+                }
+            }
+        }
+    }
+    // Stores acc over the sums of the softmax to out, turned back by the cosines and sines cs of the dims from
+    // `off`, and when `round` rounded to e4m3 in blocks of 32 dims of a head: the 8 values each of its row's 4 lanes.
+    __device__ __forceinline__ void store(float* out, const float* cs, int off, bool round,
+                                          const float (&acc)[2][4][2][4]) {
+#pragma unroll
+        for (int j = 0; j < 2; j++) {
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                const float f = al[8 * i + g];
+                float o[2][4];
+#pragma unroll
+                for (int e = 0; e < 2; e++) {
+                    const float4 u = cos_sin(cs, off, 64 * warp + 32 * j + 8 * tq + 4 * e);
+                    float v[4];
+#pragma unroll
+                    for (int c = 0; c < 4; c++) {
+                        v[c] = acc[j][c][i >> 1][2 * (i & 1) + e] * f;
+                    }
+                    o[e][0] = v[0] * u.x + v[1] * u.y;
+                    o[e][1] = v[1] * u.x - v[0] * u.y;
+                    o[e][2] = v[2] * u.z + v[3] * u.w;
+                    o[e][3] = v[3] * u.z - v[2] * u.w;
+                }
+                if (round) {
+                    float amax = 0.0f;
+#pragma unroll
+                    for (int k = 0; k < 8; k++) {
+                        amax = fmaxf(amax, fabsf(o[k / 4][k % 4]));
+                    }
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+                    const float scale = pow2_ceil(fmaxf(amax, 1e-4f) * (1.0f / FP8_MAX));
+#pragma unroll
+                    for (int k = 0; k < 8; k++) {
+                        float& value = o[k / 4][k % 4];
+                        value = e4m3(fminf(fmaxf(value / scale, -FP8_MAX), FP8_MAX)) * scale;
+                    }
+                }
+#pragma unroll
+                for (int e = 0; e < 2; e++) {
+                    *reinterpret_cast<float4*>(out + (8 * i + g) * D + 64 * warp + 32 * j + 8 * tq + 4 * e) =
+                        make_float4(o[e][0], o[e][1], o[e][2], o[e][3]);
+                }
+            }
+        }
+    }
+};
+#endif
+
+// Block (token, 32 heads) of 8 warps: attention on the tensor cores, f16 in, f32 sums, after temp's ds_attn. Each
+// head of the token's roped query in `queries` attends over the f16 rows of `keys` its list names, each key also its
+// value, with its sink of `sinks` taking a share; the output is turned back by the token's `rotations` of its last
+// `rope` dims and, when `round`, rounded to e4m3, into `out`.
+extern "C" __global__ void __launch_bounds__(256, 1)
+    attend_tiles(float* out, const float* queries, const uint16_t* keys, const unsigned* lists, const int* counts,
+                 int stride, const float* sinks, const float* rotations, int rope, int heads, float scale, int round) {
+#if __CUDA_ARCH__ >= 800
+    extern __shared__ __align__(16) float sm[];
+    TileAttention a(sm);
+    const int t = blockIdx.x, h0 = blockIdx.y * 32, n = counts[t];
+    const size_t first = (static_cast<size_t>(t) * heads + h0) * TileAttention::D;
+    const unsigned* sel = lists + static_cast<size_t>(t) * stride;
+    a.load_queries(queries + first, scale);
+    float acc[2][4][2][4] = {}, mx[2], sum[2] = {1.f, 1.f};
+    // The sink starts the softmax: its weight is one at the running maximum.
+#pragma unroll
+    for (int i = 0; i < 2; i++) {
+        mx[i] = sinks[h0 + a.head + i];
+    }
+    uint16_t *tile = a.ks, *next = a.ks + 16 * TileAttention::P;
+    if (n > 0) {
+        a.load_keys(tile, keys, sel, n);
+    }
+#pragma unroll 1
+    for (int j = 0; j < n; j += 16) {
+        cp_async_wait<0>();
+        __syncthreads();
+        // The next keys load meanwhile.
+        if (j + 16 < n) {
+            a.load_keys(next, keys, sel + j + 16, n - j - 16);
+        }
+        a.score(tile);
+        __syncthreads();
+        a.softmax(n - j, mx, sum);
+        __syncthreads();
+        a.add_values(tile, acc);
+        uint16_t* was = tile;
+        tile = next;
+        next = was;
+    }
+    __syncthreads();
+    if ((a.lane & 15) == 0) {
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            a.al[a.head + i] = 1.f / sum[i];
+        }
+    }
+    __syncthreads();
+    a.store(out + first, rotations + static_cast<size_t>(t) * rope, TileAttention::D - rope, round != 0, acc);
+#endif
 }

@@ -5,6 +5,7 @@ mod tests;
 
 use crate::gpu::{Gpu, GpuError};
 use crate::tokens::Position;
+use cudarc::driver::sys::CUfunction_attribute;
 use cudarc::driver::{CudaFunction, CudaSlice, CudaView, CudaViewMut, LaunchConfig, PushKernelArg};
 
 /// The kernels of `kernels/deepseek.cu`, compiled by the build script.
@@ -29,12 +30,35 @@ pub(crate) const PART_KEYS: usize = 64;
 /// Most bytes of the parts one launch of [`Kernels::attend`] leaves before merging them.
 pub(crate) const PARTS_BYTES: usize = 64 << 20;
 
+/// The head width `attend_tiles` takes.
+const TILE_DIMS: usize = 512;
+
+/// Heads a block of `attend_tiles` takes.
+const TILE_HEADS: usize = 32;
+
+/// Shared memory of a block of `attend_tiles`: queries, two tiles of keys, the softmax, the
+/// scores and the factors.
+const TILE_BYTES: u32 = 32 * 520 * 2 + 32 * 520 * 2 + 32 * 24 * 2 + 4 * 32 * 18 * 4 + 32 * 4;
+
 /// How [`Kernels::attend_split`] splits its work: each token's keys into parts of `keys` rows,
 /// and the tokens into launches of at most `tokens`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Split {
     pub keys: usize,
     pub tokens: usize,
+}
+
+impl Split {
+    /// Parts of [`PART_KEYS`] keys, and as many tokens a launch as leave [`PARTS_BYTES`] of parts,
+    /// for lists of `stride` rows and `heads` heads `dim` wide.
+    pub(crate) fn of(stride: usize, heads: usize, dim: usize) -> Self {
+        let most_parts = stride.div_ceil(PART_KEYS).max(1);
+        let per_token = heads * most_parts * (dim + 2) * size_of::<f32>();
+        Self {
+            keys: PART_KEYS,
+            tokens: (PARTS_BYTES / per_token).max(1),
+        }
+    }
 }
 
 /// DeepSeek-V4.1's kernels on `gpu`.
@@ -65,6 +89,10 @@ pub struct Kernels<'g> {
     block_best: CudaFunction,
     candidate_blocks: CudaFunction,
     key_lists: CudaFunction,
+    halves: CudaFunction,
+    attend_tiles: CudaFunction,
+    /// Whether the GPU gives `attend_tiles` its shared memory.
+    tiles: bool,
 }
 
 /// The index keys a run of tokens sees: each token those of the groups done by its own token.
@@ -185,6 +213,13 @@ impl<'g> Kernels<'g> {
     pub fn new(gpu: &'g Gpu) -> Result<Self, GpuError> {
         let module = gpu.module(DEEPSEEK)?;
         let load = |name: &str| module.load_function(name);
+        let attend_tiles = load("attend_tiles")?;
+        let tiles = attend_tiles
+            .set_attribute(
+                CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                TILE_BYTES.cast_signed(),
+            )
+            .is_ok();
         Ok(Self {
             gpu,
             hyper_coefficients: load("hyper_coefficients")?,
@@ -211,6 +246,9 @@ impl<'g> Kernels<'g> {
             block_best: load("block_best")?,
             candidate_blocks: load("candidate_blocks")?,
             key_lists: load("key_lists")?,
+            halves: load("halves")?,
+            attend_tiles,
+            tiles,
         })
     }
 
@@ -635,13 +673,75 @@ impl<'g> Kernels<'g> {
         heads: Heads,
         round: bool,
     ) -> Result<CudaSlice<f32>, GpuError> {
-        let most_parts = keys.stride.div_ceil(PART_KEYS).max(1);
-        let per_token = heads.count * most_parts * (heads.dim + 2) * size_of::<f32>();
-        let split = Split {
-            keys: PART_KEYS,
-            tokens: (PARTS_BYTES / per_token).max(1),
-        };
+        if self.tiles && heads.dim == TILE_DIMS && heads.count.is_multiple_of(TILE_HEADS) {
+            return self.attend_in_tiles(queries, keys, sinks, rotations, heads, round);
+        }
+        let split = Split::of(keys.stride, heads.count, heads.dim);
         self.attend_split(queries, keys, sinks, rotations, heads, round, split)
+    }
+
+    /// [`Kernels::attend`] on the tensor cores in f16, a block a token's 32 heads, over an f16
+    /// copy of the ring's, the chunk's and the compressed rows in the order the lists number them.
+    fn attend_in_tiles(
+        &self,
+        queries: &CudaSlice<f32>,
+        keys: &KeyRows,
+        sinks: &CudaSlice<f32>,
+        rotations: &CudaSlice<f32>,
+        heads: Heads,
+        round: bool,
+    ) -> Result<CudaSlice<f32>, GpuError> {
+        let tokens = attended_tokens(queries, keys, sinks, rotations, heads);
+        let mut out = self.gpu.zeros(tokens * heads.count * heads.dim)?;
+        if tokens == 0 {
+            return Ok(out);
+        }
+        let ring = keys.ring.slice(..keys.window * heads.dim);
+        let parts = [ring, keys.chunk.slice(..)]
+            .into_iter()
+            .chain(keys.compressed.map(|c| c.slice(..)));
+        let parts: Vec<CudaView<f32>> = parts.collect();
+        let mut rows = self
+            .gpu
+            .zeroed::<u16>(parts.iter().map(CudaView::len).sum())?;
+        let mut at = 0;
+        for part in &parts {
+            let n = part.len();
+            let count = n as u64;
+            let mut to = rows.slice_mut(at..at + n);
+            let mut launch = self.gpu.launcher(&self.halves);
+            launch.arg(&mut to).arg(part).arg(&count);
+            self.gpu.timed(c"halves", 0, || {
+                // SAFETY: a thread reads a float of `part` and writes its f16 within `to`.
+                unsafe { launch.launch(spread(n)) }?;
+                Ok(())
+            })?;
+            at += n;
+        }
+        let [stride, rope, head_count] = [keys.stride, heads.rope, heads.count].map(int);
+        let round = i32::from(round);
+        let config = LaunchConfig {
+            grid_dim: (
+                u32::try_from(tokens).expect("tokens fit in u32"),
+                u32::try_from(heads.count / TILE_HEADS).expect("heads fit in u32"),
+                1,
+            ),
+            block_dim: (THREADS, 1, 1),
+            shared_mem_bytes: TILE_BYTES,
+        };
+        let mut launch = self.gpu.launcher(&self.attend_tiles);
+        launch.arg(&mut out).arg(queries).arg(&rows);
+        launch.arg(keys.lists).arg(keys.counts).arg(&stride);
+        launch.arg(sinks).arg(rotations).arg(&rope).arg(&head_count);
+        launch.arg(&heads.scale).arg(&round);
+        self.gpu.timed(c"attend_tiles", 0, || {
+            // SAFETY: a block reads its token's query, list and rotation, the f16 rows its list
+            // names, numbered as `rows` holds them, and its heads' sinks; it writes its token's
+            // heads of `out`.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })?;
+        Ok(out)
     }
 
     /// [`Kernels::attend`] with its work split as `split` gives: a block a part of a token's keys
