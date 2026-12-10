@@ -54,6 +54,7 @@ pub struct Kernels<'g> {
     gather_rows: CudaFunction,
     scatter_add_rows: CudaFunction,
     add_picks: CudaFunction,
+    route: CudaFunction,
     activate: CudaFunction,
     add: CudaFunction,
 }
@@ -138,6 +139,7 @@ impl<'g> Kernels<'g> {
             gather_rows: load("gather_rows")?,
             scatter_add_rows: load("scatter_add_rows")?,
             add_picks: load("add_picks")?,
+            route: load("route")?,
             activate: load("activate")?,
             add: load("add")?,
         })
@@ -528,6 +530,59 @@ impl<'g> Kernels<'g> {
             unsafe { launch.launch(config) }?;
             Ok(())
         })
+    }
+
+    /// Each token's `used` experts of the router's `logits`, highest biased score first, and their
+    /// weights: a row of ids and a row of weights a token.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When the tokens need more blocks than a launch takes.
+    pub fn route(
+        &self,
+        logits: &CudaSlice<f32>,
+        bias: &CudaSlice<f32>,
+        used: usize,
+        normalize: bool,
+        scale: f32,
+    ) -> Result<(CudaSlice<u32>, CudaSlice<f32>), GpuError> {
+        let experts = bias.len();
+        let tokens = logits.len() / experts;
+        let mut ids = self.gpu.upload(&vec![0_u32; tokens * used])?;
+        let mut weights = self.gpu.zeros(tokens * used)?;
+        let warps = THREADS as usize / 32;
+        let config = LaunchConfig {
+            grid_dim: (
+                u32::try_from(tokens.div_ceil(warps)).expect("blocks fit in u32"),
+                1,
+                1,
+            ),
+            block_dim: (THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let [experts, used, normalize, tokens] =
+            [experts, used, usize::from(normalize), tokens].map(int);
+        let mut launch = self.gpu.launcher(&self.route);
+        launch
+            .arg(logits)
+            .arg(bias)
+            .arg(&mut ids)
+            .arg(&mut weights)
+            .arg(&experts)
+            .arg(&used)
+            .arg(&normalize)
+            .arg(&scale)
+            .arg(&tokens);
+        self.gpu.timed(c"route", 0, || {
+            // SAFETY: a warp reads its token's logits and writes its token's ids and weights.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })?;
+        Ok((ids, weights))
     }
 
     /// Adds to each token's row of `to` the rows of `from` its `per_token` entries of `picks`

@@ -1,4 +1,4 @@
-use super::{Expert, ExpertId, Moe, Router, score};
+use super::{Choice, Expert, ExpertId, Moe, Router, score};
 use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::fixture::{Reference, assert_close, onto};
 use crate::deepseek41::kernels::Kernels;
@@ -163,6 +163,27 @@ fn experts_run_on_the_gpu_as_through_the_host() {
         let (always, routed) = moe.weights_mut();
         for weights in always.chain(routed.flatten()) {
             onto(weights, &GPU);
+        }
+        // The GPU picks the host's experts, weighed to within the rounding of `exp`.
+        let experts = moe.experts.len();
+        let logits: Vec<f32> = (0..37 * experts)
+            .map(|j| f32::from(u16::try_from((j * 7919) % 1009).unwrap()) / 50.0 - 10.0)
+            .collect();
+        let want = moe.router.routes(&logits);
+        let got = moe
+            .router
+            .routes_on_gpu(&kernels, &GPU.upload(&logits).unwrap())
+            .unwrap();
+        for (token, (got, want)) in got.iter().zip(&want).enumerate() {
+            let ids = |choices: &[Choice]| choices.iter().map(|c| c.expert.0).collect::<Vec<_>>();
+            assert_eq!(ids(got), ids(want), "layer {i} token {token}");
+            let weights = |choices: &[Choice]| choices.iter().map(|c| c.weight).collect::<Vec<_>>();
+            assert_close(
+                &weights(got),
+                &weights(want),
+                1e-6,
+                &format!("layer {i} token {token}"),
+            );
         }
         for (e, expert) in moe.experts.iter().take(3).chain([&moe.shared]).enumerate() {
             for tokens in [1, 5] {

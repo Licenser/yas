@@ -7,11 +7,13 @@ mod tests;
 use crate::deepseek41::config;
 use crate::deepseek41::kernels::Kernels;
 use crate::gpu::{Gpu, GpuError, GpuMatrix};
+
 use crate::matrix::{Job, Matrix, Tokens, multiply_all};
 use crate::probes;
 use crate::weights::Weights;
 use cudarc::driver::{CudaSlice, CudaView};
 use rayon::prelude::*;
+use std::sync::OnceLock;
 
 /// An expert's index within its layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -30,6 +32,8 @@ pub struct Router<'a> {
     project: Weights<'a>,
     /// Steers which experts are picked, leaving their weights alone.
     bias: Vec<f32>,
+    /// `bias` on the GPU that runs the blocks, once it routes there.
+    bias_on_gpu: OnceLock<CudaSlice<f32>>,
     used: usize,
     scale: f32,
     normalize: bool,
@@ -67,6 +71,7 @@ impl<'a> Router<'a> {
         Self {
             project,
             bias,
+            bias_on_gpu: OnceLock::new(),
             used: sizes.used,
             scale: sizes.scale,
             normalize: sizes.normalize,
@@ -83,6 +88,36 @@ impl<'a> Router<'a> {
         let mut logits = vec![0.0; x.len() / self.project.cols() * self.bias.len()];
         self.project.apply(x, &mut logits);
         self.routes(&logits)
+    }
+
+    /// [`Router::routes`] on the GPU of `kernels`, which holds the `logits`.
+    fn routes_on_gpu(
+        &self,
+        kernels: &Kernels,
+        logits: &CudaSlice<f32>,
+    ) -> Result<Vec<Vec<Choice>>, GpuError> {
+        let gpu = kernels.gpu;
+        let bias = match self.bias_on_gpu.get() {
+            Some(bias) => bias,
+            None => self
+                .bias_on_gpu
+                .get_or_init(|| gpu.upload(&self.bias).expect("the GPU holds the bias")),
+        };
+        let (ids, weights) = kernels.route(logits, bias, self.used, self.normalize, self.scale)?;
+        let (ids, weights) = (gpu.download(&ids)?, gpu.download(&weights)?);
+        let choices = ids
+            .chunks_exact(self.used)
+            .zip(weights.chunks_exact(self.used));
+        Ok(choices
+            .map(|(ids, weights)| {
+                (ids.iter().zip(weights))
+                    .map(|(&id, &weight)| Choice {
+                        expert: ExpertId(id as usize),
+                        weight,
+                    })
+                    .collect()
+            })
+            .collect())
     }
 
     /// The experts each token goes to, from its row of the router's `logits`.
@@ -351,7 +386,7 @@ impl<'a> Moe<'a> {
         let tokens = x.len() / dim;
         assert_eq!(x.len(), tokens * dim, "whole tokens");
         let logits = self.router.project.apply_on_gpu(gpu, x)?;
-        let picks = picks(self.router.routes(&gpu.download(&logits)?));
+        let picks = picks(self.router.routes_on_gpu(kernels, &logits)?);
         // A chunk's experts in memory pass through the GPU; a single token's are quicker on the host.
         let streams = |expert: &Expert| tokens > 1 && expert.streams_to(gpu);
         let (here, elsewhere): (Vec<&[Pick]>, Vec<&[Pick]>) =
