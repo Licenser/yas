@@ -1,4 +1,4 @@
-use super::{BLOCK, GROUP, Q8Token, product};
+use super::{BLOCK, GROUP, Q8Token, product, quantized, scalar};
 use crate::gguf::GgmlType;
 use crate::quant::dequantize;
 use half::f16;
@@ -105,6 +105,27 @@ proptest! {
             product(&row, std::slice::from_ref(token), &mut alone);
             prop_assert_eq!(alone[0].to_bits(), together.to_bits());
         }
+    }
+}
+
+proptest! {
+    /// The products handed out, in vectors where the CPU has them, are the scalar products bit
+    /// for bit.
+    #[test]
+    fn products_are_the_scalar_products((kind, row, tokens) in case(1..3 * GROUP)) {
+        let mut got = vec![f32::NAN; tokens.len()];
+        product(kind).unwrap()(&row, &tokens, &mut got);
+        let mut want = vec![f32::NAN; tokens.len()];
+        scalar(kind).unwrap()(&row, &tokens, &mut want);
+        prop_assert_eq!(got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+    }
+
+    /// Tokens quantize as the scalar code quantizes them, bit for bit.
+    #[test]
+    fn tokens_quantize_as_the_scalar_code_does(x in (1_usize..4).prop_flat_map(activations)) {
+        let (got, want) = (Q8Token::new(&x), quantized(&x));
+        prop_assert_eq!(got.values, want.values);
+        prop_assert_eq!(got.scales.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want.scales.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
     }
 }
 

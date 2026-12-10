@@ -4,6 +4,9 @@ use super::grids::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS};
 use super::{f16_at, iq1_m_scales, u16_at};
 use crate::gguf::GgmlType;
 
+#[cfg(target_arch = "x86_64")]
+mod avx2;
+
 /// Values per activation block: the super-block of every type with an integer product.
 pub const BLOCK: usize = 256;
 
@@ -22,31 +25,64 @@ impl Q8Token {
     /// When `x` is not whole blocks.
     #[must_use]
     pub fn new(x: &[f32]) -> Self {
-        let (blocks, rest) = x.as_chunks::<BLOCK>();
-        assert!(rest.is_empty(), "tokens are whole blocks of {BLOCK} values");
-        let mut values = Vec::with_capacity(x.len());
-        let scales = blocks
-            .iter()
-            .map(|block| {
-                let max = block.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
-                let inverse = if max > 0.0 { 127.0 / max } else { 0.0 };
-                // The scale bounds every value to ±127, and the cast saturates past it.
-                #[expect(clippy::cast_possible_truncation, reason = "within i8 by the scale")]
-                values.extend(block.iter().map(|v| (v * inverse).round_ties_even() as i8));
-                max / 127.0
-            })
-            .collect();
-        Self { values, scales }
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: the CPU has AVX2.
+            return unsafe { avx2::quantize(x) };
+        }
+        quantized(x)
     }
+}
+
+/// [`Q8Token::new`], inlined where it is compiled for the CPU's vector units.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+fn quantized(x: &[f32]) -> Q8Token {
+    let (blocks, rest) = x.as_chunks::<BLOCK>();
+    assert!(rest.is_empty(), "tokens are whole blocks of {BLOCK} values");
+    let mut values = vec![0; x.len()];
+    let mut scales = vec![0.0; blocks.len()];
+    let quantized = values
+        .as_chunks_mut::<BLOCK>()
+        .0
+        .iter_mut()
+        .zip(&mut scales);
+    for (block, (values, scale)) in blocks.iter().zip(quantized) {
+        let mut max = 0.0_f32;
+        for v in block {
+            max = max.max(v.abs());
+        }
+        let inverse = if max > 0.0 { 127.0 / max } else { 0.0 };
+        for (q, v) in values.iter_mut().zip(block) {
+            // The scale bounds every value to ±127, and the cast saturates past it.
+            #[expect(clippy::cast_possible_truncation, reason = "within i8 by the scale")]
+            let rounded = (v * inverse).round_ties_even() as i8;
+            *q = rounded;
+        }
+        *scale = max / 127.0;
+    }
+    Q8Token { values, scales }
 }
 
 /// Fills `out` with the products of a row, whole blocks of one type, with tokens of as many
 /// values, one product per token.
 pub type Product = fn(&[u8], &[Q8Token], &mut [f32]);
 
-/// The integer product for rows of `kind`, if it has one.
+/// The integer product for rows of `kind`, if it has one: in vectors where the CPU has them.
 #[must_use]
 pub fn product(kind: GgmlType) -> Option<Product> {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        return avx2::product(kind);
+    }
+    scalar(kind)
+}
+
+/// The integer product for rows of `kind` in scalar arithmetic, if it has one.
+fn scalar(kind: GgmlType) -> Option<Product> {
     Some(match kind {
         GgmlType::IQ2_XXS => |row, tokens, out| products(row, tokens, out, iq2_xxs),
         GgmlType::IQ2_XS => |row, tokens, out| products(row, tokens, out, iq2_xs),
@@ -96,18 +132,26 @@ fn products<const B: usize>(
                 }
             }
             for ((sum, total), token) in sums.iter_mut().zip(totals).zip(tokens) {
-                #[expect(
-                    clippy::cast_precision_loss,
-                    reason = "rounds as the vector kernels do"
-                )]
-                let total = total as f32;
-                *sum += d * token.scales[b] * total;
+                add_block(sum, d, token.scales[b], total);
             }
         }
         for (out, sum) in out.iter_mut().zip(sums) {
             *out = sum * 0.125;
         }
     }
+}
+
+/// Adds a block's integer `total`, scaled by the block's scale `d` and the token's `scale`, to
+/// `sum`: in one order for every kernel, so they agree bit for bit.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+fn add_block(sum: &mut f32, d: f32, scale: f32, total: i32) {
+    #[expect(clippy::cast_precision_loss, reason = "rounds alike in every kernel")]
+    let total = total as f32;
+    *sum += d * scale * total;
 }
 
 /// Eight grid magnitudes, signed by the bits of `signs`.
