@@ -113,6 +113,38 @@ fn experts_on_the_gpu_give_the_references_outputs() {
     }
 }
 
+/// The GPU's feed-forward layer gives the reference's outputs wherever the routed experts are:
+/// layer 0 keeps them all in memory, layer 1 has them all on the GPU, the others some of each.
+#[test]
+fn layers_on_the_gpu_give_the_references_outputs() {
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    let kernels = Kernels::new(&GPU).unwrap();
+    let reference = Reference::open("moe.gguf");
+    for i in 0..config.layers.len() {
+        let mut moe = layer(&tiny, &config, i);
+        let (always, routed) = moe.weights_mut();
+        for weights in always {
+            onto(weights, &GPU);
+        }
+        for (e, expert) in routed.enumerate() {
+            if i == 1 || (i > 1 && (e + i) % 3 != 0) {
+                for weights in expert {
+                    onto(weights, &GPU);
+                }
+            }
+        }
+        let input = reference.floats(&format!("moe.{i}.input"));
+        let got = moe.apply_on_gpu(&kernels, &GPU.upload(&input).unwrap());
+        assert_close(
+            &GPU.download(&got.unwrap()).unwrap(),
+            &reference.floats(&format!("moe.{i}.output")),
+            2e-6,
+            &format!("layer {i}"),
+        );
+    }
+}
+
 /// An expert on the GPU gives the outputs it gives through the host, up to the rounding of `exp`.
 #[test]
 fn experts_run_on_the_gpu_as_through_the_host() {

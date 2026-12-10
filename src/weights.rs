@@ -100,6 +100,12 @@ impl<'a> Weights<'a> {
         }
     }
 
+    /// Whether the weights are on `gpu`.
+    #[must_use]
+    pub fn is_on(&self, gpu: &Gpu) -> bool {
+        matches!(self, Self::Gpu(on, _) if ptr::eq(*on, gpu))
+    }
+
     /// The products of the tokens of `x`, which are on `gpu`, there: multiplied on `gpu` when the
     /// weights are on it, else where they are.
     ///

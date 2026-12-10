@@ -451,9 +451,8 @@ impl Block<'_> {
 }
 
 impl Block<'_> {
-    /// [`Block::forward`] with `streams` on the GPU of `on_gpu`, after `last` is added to them;
-    /// the experts still read and write the host's memory. Gives the experts' output and
-    /// coefficients.
+    /// [`Block::forward`] with `streams` on the GPU of `on_gpu`, after `last` is added to them.
+    /// Gives the experts' output and coefficients.
     fn forward_on_gpu(
         &self,
         on_gpu: &OnGpu,
@@ -464,7 +463,6 @@ impl Block<'_> {
         handoff: &mut Handoff,
     ) -> Result<Pending, GpuError> {
         let (kernels, eps) = (&on_gpu.kernels, on_gpu.eps);
-        let gpu = kernels.gpu;
         let [attention_norm, moe_norm] = &on_gpu.norms[self.layer];
         let (output, c) = (last.output.as_ref(), &last.coefficients);
         let (x, inverse_rms) =
@@ -489,10 +487,7 @@ impl Block<'_> {
             eps,
         )?;
         let moe_mixes = self.moe_hyper.mix_on_gpu(kernels, streams, &inverse_rms)?;
-        let x = gpu.download(&x)?;
-        let mut out = vec![0.0; x.len()];
-        self.moe.apply(&x, &mut out);
-        let output = gpu.upload(&out)?;
+        let output = self.moe.apply_on_gpu(kernels, &x)?;
         probes::moe_done(self.layer);
         Ok(Pending {
             output: Some(output),

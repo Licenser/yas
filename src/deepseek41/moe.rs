@@ -6,7 +6,7 @@ mod tests;
 
 use crate::deepseek41::config;
 use crate::deepseek41::kernels::Kernels;
-use crate::gpu::GpuError;
+use crate::gpu::{Gpu, GpuError};
 use crate::probes;
 use crate::weights::Weights;
 use cudarc::driver::{CudaSlice, CudaView};
@@ -193,6 +193,13 @@ impl<'a> Expert<'a> {
         kernels.activate(&mut gate, &up, weights, self.limit)?;
         self.down.apply_on_gpu(gpu, &gate)
     }
+
+    /// Whether its three matrices are on `gpu`.
+    fn is_on(&self, gpu: &Gpu) -> bool {
+        [&self.gate, &self.up, &self.down]
+            .iter()
+            .all(|weights| weights.is_on(gpu))
+    }
 }
 
 /// Turns each row of `gate` into its token's `weights` entry times `silu(gate) * up`, the two
@@ -274,6 +281,62 @@ impl<'a> Moe<'a> {
         for (out, shared) in out.iter_mut().zip(&shared) {
             *out += shared;
         }
+    }
+
+    /// [`Moe::apply`] for the tokens of `x` on the GPU of `kernels`; gives their outputs there. The
+    /// routed experts held there run there, queued before the host runs the others.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when a GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `x` is not whole tokens.
+    pub fn apply_on_gpu(
+        &self,
+        kernels: &Kernels,
+        x: &CudaSlice<f32>,
+    ) -> Result<CudaSlice<f32>, GpuError> {
+        let gpu = kernels.gpu;
+        let dim = self.router.project.cols();
+        let tokens = x.len() / dim;
+        assert_eq!(x.len(), tokens * dim, "whole tokens");
+        let logits = self.router.project.apply_on_gpu(gpu, x)?;
+        let picks = picks(self.router.routes(&gpu.download(&logits)?));
+        let (here, elsewhere): (Vec<&[Pick]>, Vec<&[Pick]>) = picks
+            .chunk_by(|a, b| a.0 == b.0)
+            .partition(|group| self.experts[group[0].0.0].is_on(gpu));
+        // The host reads its experts' rows before the GPU's experts hold the stream.
+        let on_host = if elsewhere.is_empty() {
+            Vec::new()
+        } else {
+            gpu.download(x)?
+        };
+
+        let token = |(_, token, _): &Pick| u32::try_from(*token).expect("tokens fit in u32");
+        let rows: Vec<u32> = here.iter().flat_map(|g| g.iter().map(token)).collect();
+        let weights: Vec<f32> = here.iter().flat_map(|g| g.iter().map(|p| p.2)).collect();
+        let (rows, weights) = (gpu.upload(&rows)?, gpu.upload(&weights)?);
+        let ones = gpu.upload(&vec![1.0; tokens])?;
+        let mut out = self.shared.apply_on_gpu(kernels, x, &ones.slice(..))?;
+        let mut at = 0;
+        for group in &here {
+            let span = at..at + group.len();
+            at = span.end;
+            let rows = rows.slice(span.clone());
+            let inputs = kernels.gather_rows(x, &rows, dim)?;
+            let expert = &self.experts[group[0].0.0];
+            let outputs = expert.apply_on_gpu(kernels, &inputs, &weights.slice(span))?;
+            kernels.scatter_add_rows(&outputs, &rows, &mut out)?;
+        }
+
+        if !elsewhere.is_empty() {
+            let mut sums = vec![0.0; x.len()];
+            self.add_routed(elsewhere.into_iter(), &on_host, &mut sums);
+            kernels.add(&mut out, &gpu.upload(&sums)?)?;
+        }
+        Ok(out)
     }
 
     /// Adds into `out` the weighted outputs of the experts of `groups`, each an expert's picks,
