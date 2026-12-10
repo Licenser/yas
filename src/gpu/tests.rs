@@ -1,4 +1,6 @@
-use super::{Bytes, CopyMemory, Gpu, GpuError, GpuMatrix, STAGE, Timing, monotonic_ns};
+use super::{
+    Bytes, CopyMemory, Gpu, GpuError, GpuMatrix, INLINE_PIECE, STAGE, Timing, monotonic_ns,
+};
 use crate::deepseek41::fixture::Reference;
 use crate::gguf::GgmlType;
 use crate::matrix::Matrix;
@@ -392,6 +394,17 @@ fn copies_take_their_memory_again_once_its_matrices_are_gone() {
         ptr::eq(Arc::as_ptr(&third.memory), taken),
         "the memory taken again"
     );
+}
+
+/// An upload of many pieces comes back whole, each piece in its place.
+#[test]
+fn uploads_of_many_pieces_come_back_whole() {
+    let piece = INLINE_PIECE / size_of::<u32>();
+    for len in [piece - 1, piece, piece + 1, 3 * piece + 7] {
+        let values: Vec<u32> = (0..u32::try_from(len).unwrap()).collect();
+        let back = GPU.download(&GPU.upload(&values).unwrap()).unwrap();
+        assert!(back == values, "{len} values");
+    }
 }
 
 /// Memory stays page-locked for the GPUs while its lock lives, and is let go when it drops.

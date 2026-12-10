@@ -144,6 +144,12 @@ pub struct Gpu {
     resident_blocks: u32,
 }
 
+/// The most bytes a piece of an upload holds, as pieces this small pass the copy engine's queue.
+const INLINE_PIECE: usize = 64 << 10;
+
+/// The most bytes an upload sends in pieces of [`INLINE_PIECE`].
+const INLINE_UPLOADS: usize = 32 << 20;
+
 /// GPU memory that [`Gpu::copy_within`] copies matrices into, taken again for later copies once
 /// the matrices copied into it are dropped.
 #[derive(Debug, Default)]
@@ -864,8 +870,19 @@ impl Gpu {
     fn copied<T: DeviceRepr>(&self, values: &[T]) -> Result<CudaSlice<T>, GpuError> {
         // SAFETY: the copy below writes every value before any work can read one.
         let mut copy = unsafe { self.stream.alloc(values.len()) }?;
-        self.timed(c"upload", size_of_val(values), || {
-            Ok(self.stream.memcpy_htod(values, &mut copy)?)
+        let bytes = size_of_val(values);
+        // A larger upload would wait behind every copy queued on the copy engine.
+        let piece = if bytes <= INLINE_UPLOADS {
+            (INLINE_PIECE / size_of::<T>()).max(1)
+        } else {
+            values.len().max(1)
+        };
+        self.timed(c"upload", bytes, || {
+            for (n, part) in values.chunks(piece).enumerate() {
+                let mut to = copy.slice_mut(n * piece..n * piece + part.len());
+                self.stream.memcpy_htod(part, &mut to)?;
+            }
+            Ok(())
         })?;
         Ok(copy)
     }
