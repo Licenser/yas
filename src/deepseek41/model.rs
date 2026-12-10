@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::deepseek41::attention::{Attention, Handoff, Memory};
+use crate::deepseek41::attention::{Attention, Handoff, Memory, Vectors};
 use crate::deepseek41::config::Config;
 use crate::deepseek41::engram::{Engram, Hashes, Lookback, NgramHash};
 use crate::deepseek41::hyper::{HyperConnection, Mix, collapse, expand_and_collapse};
@@ -42,6 +42,8 @@ struct OnGpu<'a> {
     kernels: Kernels<'a>,
     /// Per block, the attention's norm and the experts'.
     norms: Vec<[CudaSlice<f32>; 2]>,
+    /// Per block, the norms and sinks inside attention.
+    attention: Vec<Vectors>,
     /// The norm before the head.
     norm: CudaSlice<f32>,
     eps: f32,
@@ -53,9 +55,13 @@ impl<'a> OnGpu<'a> {
         let norms = (blocks.iter())
             .map(|b| Ok([gpu.upload(&b.attention_norm)?, gpu.upload(&b.moe_norm)?]))
             .collect::<Result<_, GpuError>>()?;
+        let attention = (blocks.iter())
+            .map(|b| b.attention.vectors(gpu))
+            .collect::<Result<_, GpuError>>()?;
         Ok(Self {
             kernels: Kernels::new(gpu)?,
             norms,
+            attention,
             norm: gpu.upload(norm)?,
             eps,
         })
@@ -446,8 +452,8 @@ impl Block<'_> {
 
 impl Block<'_> {
     /// [`Block::forward`] with `streams` on the GPU of `on_gpu`, after `last` is added to them;
-    /// attention and the experts still read and write the host's memory. Gives the experts'
-    /// output and coefficients.
+    /// the experts still read and write the host's memory. Gives the experts' output and
+    /// coefficients.
     fn forward_on_gpu(
         &self,
         on_gpu: &OnGpu,
@@ -468,10 +474,9 @@ impl Block<'_> {
         let attention_mixes = self
             .attention_hyper
             .mix_on_gpu(kernels, streams, &inverse_rms)?;
-        let x = gpu.download(&x)?;
-        let mut out = vec![0.0; x.len()];
-        self.attention.forward(&x, start, memory, handoff, &mut out);
-        let output = gpu.upload(&out)?;
+        let vectors = &on_gpu.attention[self.layer];
+        let output =
+            (self.attention).forward_on_gpu(kernels, vectors, &x, start, memory, handoff)?;
         probes::attention_done(self.layer);
         probes::moe_start(self.layer, tokens);
         // The experts read the copies as attention's coefficients collapse them.
@@ -485,6 +490,7 @@ impl Block<'_> {
         )?;
         let moe_mixes = self.moe_hyper.mix_on_gpu(kernels, streams, &inverse_rms)?;
         let x = gpu.download(&x)?;
+        let mut out = vec![0.0; x.len()];
         self.moe.apply(&x, &mut out);
         let output = gpu.upload(&out)?;
         probes::moe_done(self.layer);

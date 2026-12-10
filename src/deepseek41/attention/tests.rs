@@ -1,11 +1,16 @@
 use super::{Attention, Handoff, Memory};
 use crate::deepseek41::config::{self, Config};
-use crate::deepseek41::fixture::{Reference, assert_close};
+use crate::deepseek41::fixture::{Reference, assert_close, onto};
+use crate::deepseek41::kernels::Kernels;
 use crate::deepseek41::load::Loader;
+use crate::gpu::Gpu;
 use crate::tokens::Position;
 use crate::weights::read_in;
 use proptest::prelude::*;
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
+
+static GPU: LazyLock<Gpu> = LazyLock::new(|| Gpu::new(Gpu::roomiest().unwrap()).unwrap());
 
 /// Layer `layer` of the tiny model, with the compressor and indexer its role needs.
 fn attention<'a>(tiny: &'a Reference, config: &Config, layer: usize) -> Attention<'a> {
@@ -26,11 +31,25 @@ struct Run {
     candidates: Vec<Vec<usize>>,
 }
 
-/// Runs every layer over its `inputs`, a chunk of `chunks` tokens at a time, layer after layer.
-fn run(tiny: &Reference, config: &Config, inputs: &[Vec<f32>], chunks: &[usize]) -> Run {
-    let layers: Vec<Attention> = (0..config.layers.len())
+/// Runs every layer over its `inputs`, a chunk of `chunks` tokens at a time, layer after layer;
+/// on `gpu` when there is one, every weight moved there.
+fn run(
+    tiny: &Reference,
+    config: &Config,
+    inputs: &[Vec<f32>],
+    chunks: &[usize],
+    gpu: Option<&Gpu>,
+) -> Run {
+    let mut layers: Vec<Attention> = (0..config.layers.len())
         .map(|l| attention(tiny, config, l))
         .collect();
+    let on_gpu = gpu.map(|gpu| {
+        for weights in layers.iter_mut().flat_map(Attention::weights_mut) {
+            onto(weights, gpu);
+        }
+        let vectors: Vec<_> = layers.iter().map(|l| l.vectors(gpu).unwrap()).collect();
+        (Kernels::new(gpu).unwrap(), vectors)
+    });
     let mut memory = Memory::new(config);
     let mut run = Run {
         outputs: inputs.iter().map(|input| vec![0.0; input.len()]).collect(),
@@ -44,13 +63,24 @@ fn run(tiny: &Reference, config: &Config, inputs: &[Vec<f32>], chunks: &[usize])
         let mut handoff = Handoff::new(tokens);
         for (layer, attention) in layers.iter().enumerate() {
             let out = &mut run.outputs[layer][span.clone()];
-            attention.forward(
-                &inputs[layer][span.clone()],
-                position,
-                &mut memory,
-                &mut handoff,
-                out,
-            );
+            let x = &inputs[layer][span.clone()];
+            match &on_gpu {
+                None => attention.forward(x, position, &mut memory, &mut handoff, out),
+                Some((kernels, vectors)) => {
+                    let gpu = kernels.gpu;
+                    let x = gpu.upload(x).unwrap();
+                    let (memory, handoff) = (&mut memory, &mut handoff);
+                    let got = attention.forward_on_gpu(
+                        kernels,
+                        &vectors[layer],
+                        &x,
+                        position,
+                        memory,
+                        handoff,
+                    );
+                    out.copy_from_slice(&gpu.download(&got.unwrap()).unwrap());
+                }
+            }
             if let config::Attention::Compressed {
                 indexer: Some(role),
                 ..
@@ -78,16 +108,32 @@ fn inputs(config: &Config) -> Vec<Vec<f32>> {
         .collect()
 }
 
+/// Chunks of one and of several tokens, some ending inside a group, one longer than the window.
+const CHUNKS: [usize; 4] = [1, 3, 5, 11];
+
 #[test]
 fn layers_match_the_reference() {
     let tiny = Reference::open("tiny.gguf");
     let config = tiny.config();
-    // Chunks of one and of several tokens, some ending inside a group, one longer than the window.
-    let run = run(&tiny, &config, &inputs(&config), &[1, 3, 5, 11]);
+    let run = run(&tiny, &config, &inputs(&config), &CHUNKS, None);
+    assert_matches_the_reference(&run, &config, 1e-6);
+}
+
+#[test]
+fn layers_on_the_gpu_match_the_reference() {
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    let run = run(&tiny, &config, &inputs(&config), &CHUNKS, Some(&GPU));
+    assert_matches_the_reference(&run, &config, 1e-6);
+}
+
+/// Asserts each layer's outputs are within `tolerance` of the reference's, and the picks and
+/// candidates are the reference's.
+fn assert_matches_the_reference(run: &Run, config: &Config, tolerance: f32) {
     let attention = Reference::open("attention.gguf");
     for (layer, out) in run.outputs.iter().enumerate() {
         let want = attention.floats(&format!("attn.{layer}.output"));
-        assert_close(out, &want, 1e-6, &format!("layer {layer}"));
+        assert_close(out, &want, tolerance, &format!("layer {layer}"));
     }
     let indexer = Reference::open("indexer.gguf");
     let rows = |name: &str, width: usize| -> Vec<Vec<i32>> {
@@ -141,7 +187,27 @@ proptest! {
             let outputs = run.outputs.into_iter().flatten().map(f32::to_bits).collect::<Vec<_>>();
             (outputs, run.picks, run.candidates)
         };
-        let alone = bits(run(&tiny, &config, &inputs, &[1; 20]));
-        prop_assert_eq!(bits(run(&tiny, &config, &inputs, &chunks)), alone);
+        let alone = bits(run(&tiny, &config, &inputs, &[1; 20], None));
+        prop_assert_eq!(bits(run(&tiny, &config, &inputs, &chunks, None)), alone);
+    }
+
+    /// On the GPU too, however a sequence is cut into chunks, each token attends as it does fed
+    /// alone.
+    #[test]
+    fn chunks_attend_on_the_gpu_as_single_tokens(cuts in proptest::collection::vec(1_usize..20, 0..6)) {
+        let tiny = Reference::open("tiny.gguf");
+        let config = tiny.config();
+        let inputs = inputs(&config);
+        let mut cuts = cuts;
+        cuts.extend([0, 20]);
+        cuts.sort_unstable();
+        cuts.dedup();
+        let chunks: Vec<usize> = cuts.windows(2).map(|w| w[1] - w[0]).collect();
+        let bits = |run: Run| {
+            let outputs = run.outputs.into_iter().flatten().map(f32::to_bits).collect::<Vec<_>>();
+            (outputs, run.picks, run.candidates)
+        };
+        let alone = bits(run(&tiny, &config, &inputs, &[1; 20], Some(&GPU)));
+        prop_assert_eq!(bits(run(&tiny, &config, &inputs, &chunks, Some(&GPU))), alone);
     }
 }

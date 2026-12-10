@@ -2,8 +2,11 @@
 //! for each recent token in a sliding window and, in compressed layers, for some groups of
 //! earlier tokens that an indexer picks.
 
+mod gpu;
 #[cfg(test)]
 mod tests;
+
+pub use gpu::Vectors;
 
 use crate::deepseek41::compressor::{Compressor, CompressorWeights, Pending};
 use crate::deepseek41::config::{self, AttentionSizes, Config};
@@ -103,6 +106,8 @@ impl<'a> Reach<'a> {
 pub struct Memory {
     windows: Vec<Window>,
     compressed: Vec<Option<CompressedKeys>>,
+    /// The same keys on the GPU that runs attention, once it has.
+    gpu: Option<gpu::GpuKeys>,
 }
 
 /// The keys a compressing layer has written for a sequence, a row per group, and the group it is
@@ -143,6 +148,7 @@ impl Memory {
         Self {
             windows: vec![Window::new(&config.attention); config.layers.len()],
             compressed: compressed.collect(),
+            gpu: None,
         }
     }
 }
