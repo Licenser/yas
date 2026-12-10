@@ -7,3 +7,8 @@
 - Keep unit tests in their own file (`src/foo/tests.rs`, declared with `#[cfg(test)] mod tests;`), apart from the code.
 - Test our code, not that a library works.
 - Run the tests with `cargo nextest run`.
+
+## Tracing
+
+- Find where time goes with yas's probes: `sudo bpftrace -q -p <pid> tools/trace/lanes.bt > lanes.json`, attached by pid during the load so GPU work is timed too; open it in ui.perfetto.dev.
+- Compare speeds only between untraced runs, repeated under the same setup: the probes slow the host's work.
