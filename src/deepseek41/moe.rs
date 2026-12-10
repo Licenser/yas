@@ -5,8 +5,8 @@
 mod tests;
 
 use crate::deepseek41::config;
-use crate::matrix::Matrix;
 use crate::probes;
+use crate::weights::Weights;
 
 /// An expert's index within its layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -22,7 +22,7 @@ pub struct Choice {
 /// Scores the experts for each token and picks the ones it goes to.
 #[derive(Debug)]
 pub struct Router<'a> {
-    project: Matrix<'a>,
+    project: Weights<'a>,
     /// Steers which experts are picked, leaving their weights alone.
     bias: Vec<f32>,
     used: usize,
@@ -33,9 +33,9 @@ pub struct Router<'a> {
 /// A gated feed-forward network whose activations are clamped to `limit`, when positive.
 #[derive(Debug)]
 pub struct Expert<'a> {
-    gate: Matrix<'a>,
-    up: Matrix<'a>,
-    down: Matrix<'a>,
+    gate: Weights<'a>,
+    up: Weights<'a>,
+    down: Weights<'a>,
     limit: f32,
 }
 
@@ -53,7 +53,7 @@ impl<'a> Router<'a> {
     /// When `project` and `bias` do not score `sizes.experts` experts, or when `sizes.used` is not
     /// between one and that.
     #[must_use]
-    pub fn new(project: Matrix<'a>, bias: Vec<f32>, sizes: &config::Moe) -> Self {
+    pub fn new(project: Weights<'a>, bias: Vec<f32>, sizes: &config::Moe) -> Self {
         assert!(
             project.rows() == sizes.experts && bias.len() == sizes.experts,
             "a score per expert"
@@ -123,7 +123,7 @@ impl<'a> Expert<'a> {
     ///
     /// When the matrices do not chain from the model width to a hidden width and back.
     #[must_use]
-    pub fn new(gate: Matrix<'a>, up: Matrix<'a>, down: Matrix<'a>, limit: f32) -> Self {
+    pub fn new(gate: Weights<'a>, up: Weights<'a>, down: Weights<'a>, limit: f32) -> Self {
         assert!(
             gate.rows() == up.rows() && gate.rows() == down.cols(),
             "hidden width"

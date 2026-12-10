@@ -15,6 +15,7 @@ use crate::matrix::Matrix;
 use crate::ops::rms_norm;
 use crate::probes;
 use crate::tokens::{Position, TokenId};
+use crate::weights::Weights;
 
 /// A DeepSeek-V4.1 model, its weights read in place from its GGUF files.
 #[derive(Debug)]
@@ -23,7 +24,7 @@ pub struct Model<'a> {
     embedding: Matrix<'a>,
     blocks: Vec<Block<'a>>,
     norm: Vec<f32>,
-    head: Matrix<'a>,
+    head: Weights<'a>,
     ngrams: Option<NgramHash>,
 }
 

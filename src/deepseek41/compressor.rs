@@ -7,18 +7,18 @@ mod tests;
 use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::rope::Rope;
 use crate::deepseek41::rounding;
-use crate::matrix::Matrix;
 use crate::ops::rms_norm;
 use crate::tokens::Position;
+use crate::weights::Weights;
 
 /// The weights of one layer's compressor.
 #[derive(Debug)]
 pub struct CompressorWeights<'a> {
     /// Projects a token to its part of the group's key.
-    pub kv: Matrix<'a>,
+    pub kv: Weights<'a>,
     /// Projects a token to the scores that weigh each value of its part; present when a group
     /// holds more than one token.
-    pub gate: Option<Matrix<'a>>,
+    pub gate: Option<Weights<'a>>,
     pub norm: Vec<f32>,
 }
 
@@ -78,7 +78,7 @@ impl<'a> Compressor<'a> {
             panic!("layer {layer} compresses no keys");
         };
         let head_dim = config.attention.head_dim;
-        let fits = |m: &Matrix| m.cols() == config.dim && m.rows() == head_dim;
+        let fits = |m: &Weights| m.cols() == config.dim && m.rows() == head_dim;
         assert!(fits(&weights.kv), "kv: {:?}", weights.kv);
         assert!(
             weights.gate.as_ref().is_some_and(fits) == (ratio > 1),

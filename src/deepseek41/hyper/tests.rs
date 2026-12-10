@@ -4,6 +4,7 @@ use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::{Loader, Sublayer};
 use crate::gguf::GgmlType;
 use crate::matrix::Matrix;
+use crate::weights::Weights;
 use proptest::collection::vec;
 use proptest::prelude::*;
 
@@ -107,7 +108,7 @@ fn a_zero_stream_mixes_by_the_base_alone() {
     let bytes = bytes(&weights);
     let project = Matrix::new(GgmlType::F32, &[(COPIES * DIM) as u64, 24], &bytes).unwrap();
     let base = [vec![-1000.0; COPIES], vec![0.0; 20]].concat();
-    let hyper = HyperConnection::new(project, base, [1.0; 3], &SIZES, 1e-6);
+    let hyper = HyperConnection::new(Weights::Host(project), base, [1.0; 3], &SIZES, 1e-6);
     let [mix] = hyper.mix(&[0.0; COPIES * DIM]).try_into().unwrap();
     assert_eq!(mix.pre(), [1e-6; COPIES]);
     assert_eq!(mix.post(), [1.0; COPIES]);
@@ -125,7 +126,7 @@ proptest! {
     ) {
         let bytes = bytes(&weights);
         let project = Matrix::new(GgmlType::F32, &[(COPIES * DIM) as u64, 24], &bytes).unwrap();
-        let hyper = HyperConnection::new(project, base, scale.try_into().unwrap(), &SIZES, 1e-6);
+        let hyper = HyperConnection::new(Weights::Host(project), base, scale.try_into().unwrap(), &SIZES, 1e-6);
         let [mix] = hyper.mix(&stream).try_into().unwrap();
         let comb = mix.comb();
         prop_assert!(comb.iter().all(|w| *w > 0.0 && *w <= 1.0));

@@ -13,6 +13,7 @@ use crate::deepseek41::indexer::{IndexerWeights, KeyWeights};
 use crate::deepseek41::moe::{Expert, Moe, Router};
 use crate::gguf::{GgmlType, Gguf, TensorRef};
 use crate::matrix::{Matrix, MatrixError};
+use crate::weights::Weights;
 
 /// Why a model's weights cannot be read.
 #[derive(Debug, thiserror::Error)]
@@ -109,10 +110,10 @@ impl<'a> Loader<'a> {
     /// # Errors
     ///
     /// [`LoadError`] naming the tensor at fault.
-    pub fn head(&self) -> Result<(Vec<f32>, Matrix<'a>), LoadError> {
+    pub fn head(&self) -> Result<(Vec<f32>, Weights<'a>), LoadError> {
         let dim = self.config.dim;
         let norm = self.floats("output_norm.weight", &[dim])?;
-        Ok((norm, self.matrix("output.weight", dim, self.vocab()?)?))
+        Ok((norm, self.weights("output.weight", dim, self.vocab()?)?))
     }
 
     /// Layer `layer`'s attention, with the compressor and indexer its role calls for.
@@ -125,18 +126,18 @@ impl<'a> Loader<'a> {
         let name = |part: &str| format!("blk.{layer}.{part}.weight");
         let width = sizes.heads * sizes.head_dim;
         let weights = AttentionWeights {
-            q_a: self.matrix(&name("attn_q_a"), config.dim, sizes.q_rank)?,
+            q_a: self.weights(&name("attn_q_a"), config.dim, sizes.q_rank)?,
             q_norm: self.floats(&name("attn_q_a_norm"), &[sizes.q_rank])?,
-            q_b: self.matrix(&name("attn_q_b"), sizes.q_rank, width)?,
-            kv: self.matrix(&name("attn_kv"), config.dim, sizes.head_dim)?,
+            q_b: self.weights(&name("attn_q_b"), sizes.q_rank, width)?,
+            kv: self.weights(&name("attn_kv"), config.dim, sizes.head_dim)?,
             kv_norm: self.floats(&name("attn_kv_a_norm"), &[sizes.head_dim])?,
-            out_a: self.stack(
+            out_a: self.stacked_weights(
                 &name("attn_output_a"),
                 width / sizes.out_groups,
                 sizes.out_rank,
                 sizes.out_groups,
             )?,
-            out_b: self.matrix(
+            out_b: self.weights(
                 &name("attn_output_b"),
                 sizes.out_groups * sizes.out_rank,
                 config.dim,
@@ -174,9 +175,9 @@ impl<'a> Loader<'a> {
         let name = |part: &str| format!("blk.{layer}.attn_compressor_{part}.weight");
         let (dim, head_dim) = (self.config.dim, self.config.attention.head_dim);
         Ok(CompressorWeights {
-            kv: self.matrix(&name("kv"), dim, head_dim)?,
+            kv: self.weights(&name("kv"), dim, head_dim)?,
             gate: (ratio > 1)
-                .then(|| self.matrix(&name("gate"), dim, head_dim))
+                .then(|| self.weights(&name("gate"), dim, head_dim))
                 .transpose()?,
             norm: self.floats(&name("norm"), &[head_dim])?,
         })
@@ -193,17 +194,21 @@ impl<'a> Loader<'a> {
         let name = |part: &str| format!("blk.{layer}.indexer.{part}.weight");
         let keys = || {
             Ok(KeyWeights {
-                project: self.matrix(&name("attn_k"), config.attention.head_dim, sizes.head_dim)?,
+                project: self.weights(
+                    &name("attn_k"),
+                    config.attention.head_dim,
+                    sizes.head_dim,
+                )?,
                 norm: self.floats(&name("k_norm"), &[sizes.head_dim])?,
             })
         };
         Ok(IndexerWeights {
-            q_b: self.matrix(
+            q_b: self.weights(
                 &name("attn_q_b"),
                 config.attention.q_rank,
                 sizes.heads * sizes.head_dim,
             )?,
-            proj: self.matrix(&name("proj"), config.dim, sizes.heads)?,
+            proj: self.weights(&name("proj"), config.dim, sizes.heads)?,
             keys: owns_keys.then(keys).transpose()?,
         })
     }
@@ -227,7 +232,7 @@ impl<'a> Loader<'a> {
         let mixes = (2 + copies) * copies;
         let scale = self.floats(&name("scale"), &[3])?;
         Ok(HyperConnection::new(
-            self.matrix(&name("fn"), copies * self.config.dim, mixes)?,
+            self.weights(&name("fn"), copies * self.config.dim, mixes)?,
             self.floats(&name("base"), &[mixes])?,
             [scale[0], scale[1], scale[2]],
             &self.config.hyper,
@@ -272,10 +277,13 @@ impl<'a> Loader<'a> {
         let ups = stacked("up", dim, sizes.hidden)?;
         let downs = stacked("down", sizes.hidden, dim)?;
         let experts = gates.into_iter().zip(ups).zip(downs);
-        let experts =
-            experts.map(|((gate, up), down)| Expert::new(gate, up, down, limits.swiglu_limit));
+        // The routed experts stay where the CPU's workers multiply them.
+        let experts = experts.map(|((gate, up), down)| {
+            let [gate, up, down] = [gate, up, down].map(Weights::Host);
+            Expert::new(gate, up, down, limits.swiglu_limit)
+        });
         let shared =
-            |role: &str, cols, rows| self.matrix(&name(&format!("ffn_{role}_shexp")), cols, rows);
+            |role: &str, cols, rows| self.weights(&name(&format!("ffn_{role}_shexp")), cols, rows);
         let shared = Expert::new(
             shared("gate", dim, sizes.hidden)?,
             shared("up", dim, sizes.hidden)?,
@@ -283,7 +291,7 @@ impl<'a> Loader<'a> {
             limits.shared_swiglu_limit,
         );
         let router = Router::new(
-            self.matrix(&name("ffn_gate_inp"), dim, sizes.experts)?,
+            self.weights(&name("ffn_gate_inp"), dim, sizes.experts)?,
             self.floats(&format!("blk.{layer}.exp_probs_b.bias"), &[sizes.experts])?,
             sizes,
         );
@@ -380,7 +388,7 @@ impl<'a> Loader<'a> {
         let looked_up = (sizes.max_ngram - 1) * sizes.heads * sizes.head_dim;
         let weights = EngramWeights {
             table: self.matrix(&table, sizes.head_dim, rows)?,
-            kv: self.matrix(&name("wkv"), looked_up, (copies + 1) * config.dim)?,
+            kv: self.weights(&name("wkv"), looked_up, (copies + 1) * config.dim)?,
             q: self.floats(&name("q"), &[config.dim, copies])?,
             k: self.floats(&name("k"), &[config.dim, copies])?,
         };
@@ -408,6 +416,23 @@ impl<'a> Loader<'a> {
     fn matrix(&self, name: &str, cols: usize, rows: usize) -> Result<Matrix<'a>, LoadError> {
         let tensor = self.shaped(name, &[cols, rows])?;
         Matrix::new(tensor.kind, tensor.shape.dims(), tensor.bytes).map_err(undecodable(name))
+    }
+
+    /// The matrix `name`, which the model multiplies with.
+    fn weights(&self, name: &str, cols: usize, rows: usize) -> Result<Weights<'a>, LoadError> {
+        Ok(Weights::Host(self.matrix(name, cols, rows)?))
+    }
+
+    /// The `count` matrices stacked in `name`, which the model multiplies with.
+    fn stacked_weights(
+        &self,
+        name: &str,
+        cols: usize,
+        rows: usize,
+        count: usize,
+    ) -> Result<Vec<Weights<'a>>, LoadError> {
+        let matrices = self.stack(name, cols, rows, count)?;
+        Ok(matrices.into_iter().map(Weights::Host).collect())
     }
 
     fn stack(

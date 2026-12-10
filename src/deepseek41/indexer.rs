@@ -7,14 +7,14 @@ mod tests;
 use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::rope::Rope;
 use crate::deepseek41::rounding;
-use crate::matrix::Matrix;
 use crate::ops::{dot, rms_norm};
 use crate::tokens::Position;
+use crate::weights::Weights;
 
 /// The weights that turn compressed latents into index keys.
 #[derive(Debug)]
 pub struct KeyWeights<'a> {
-    pub project: Matrix<'a>,
+    pub project: Weights<'a>,
     pub norm: Vec<f32>,
 }
 
@@ -22,9 +22,9 @@ pub struct KeyWeights<'a> {
 #[derive(Debug)]
 pub struct IndexerWeights<'a> {
     /// Expands the attention's low-rank query to the indexer's heads.
-    pub q_b: Matrix<'a>,
+    pub q_b: Weights<'a>,
     /// Projects the input to a weight per head.
-    pub proj: Matrix<'a>,
+    pub proj: Weights<'a>,
     /// Present at layers that compress, which write the index keys.
     pub keys: Option<KeyWeights<'a>>,
 }
@@ -85,7 +85,7 @@ impl<'a> Indexer<'a> {
             panic!("layer {layer} does not index");
         };
         let sizes = &config.indexer;
-        let fits = |m: &Matrix, cols, rows| m.cols() == cols && m.rows() == rows;
+        let fits = |m: &Weights, cols, rows| m.cols() == cols && m.rows() == rows;
         let q_rank = config.attention.q_rank;
         assert!(
             fits(&weights.q_b, q_rank, sizes.heads * sizes.head_dim),

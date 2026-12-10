@@ -4,6 +4,7 @@ use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::Loader;
 use crate::gguf::GgmlType;
 use crate::matrix::Matrix;
+use crate::weights::Weights;
 use proptest::collection::vec;
 use proptest::prelude::*;
 
@@ -73,7 +74,8 @@ fn outputs_match_the_reference() {
 fn a_zero_limit_clamps_nothing() {
     let tiny = Reference::open("tiny.gguf");
     let expert = |limit| {
-        let part = |role: &str| tiny.matrix(&format!("blk.0.ffn_{role}_shexp.weight"));
+        let part =
+            |role: &str| Weights::Host(tiny.matrix(&format!("blk.0.ffn_{role}_shexp.weight")));
         Expert::new(part("gate"), part("up"), part("down"), limit)
     };
     let x: Vec<f32> = (0..64_u8).map(|i| f32::from(i) / 8.0 - 4.0).collect();
@@ -107,7 +109,8 @@ proptest! {
         prop_assume!(ranked.windows(2).all(|w| w[0] > w[1]));
         let sizes = config::Moe { experts, used, hidden: 1, scale: 1.5, normalize };
         let bytes = vec![0; experts * 4];
-        let router = Router::new(Matrix::new(GgmlType::F32, &[1, experts as u64], &bytes).unwrap(), bias, &sizes);
+        let project = Matrix::new(GgmlType::F32, &[1, experts as u64], &bytes).unwrap();
+        let router = Router::new(Weights::Host(project), bias, &sizes);
         let choices = router.choose(&scores);
         let picked: Vec<f32> = choices.iter().map(|c| biased[c.expert.0]).collect();
         prop_assert_eq!(&picked, &ranked[..used]);

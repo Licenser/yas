@@ -5,13 +5,13 @@
 mod tests;
 
 use crate::deepseek41::config::Hyper;
-use crate::matrix::Matrix;
 use crate::ops::sigmoid;
+use crate::weights::Weights;
 
 /// The weights that derive a sublayer's coefficients from the stream it reads.
 #[derive(Debug)]
 pub struct HyperConnection<'a> {
-    project: Matrix<'a>,
+    project: Weights<'a>,
     base: Vec<f32>,
     scale: [f32; 3],
     sizes: Hyper,
@@ -33,7 +33,7 @@ impl<'a> HyperConnection<'a> {
     /// `copies` copies.
     #[must_use]
     pub fn new(
-        project: Matrix<'a>,
+        project: Weights<'a>,
         base: Vec<f32>,
         scale: [f32; 3],
         sizes: &Hyper,

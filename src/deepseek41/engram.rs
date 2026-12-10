@@ -8,6 +8,7 @@ use crate::deepseek41::config::{Config, EngramSizes};
 use crate::matrix::Matrix;
 use crate::ops::{mean_square, sigmoid};
 use crate::tokens::TokenId;
+use crate::weights::Weights;
 
 /// The smallest magnitude the gate's signed square root takes, as the reference trains with.
 const GATE_FLOOR: f32 = 1e-6;
@@ -170,7 +171,7 @@ pub struct EngramWeights<'a> {
     /// The rows the n-grams hash to.
     pub table: Matrix<'a>,
     /// Turns a token's rows into a key per copy of the stream and a value the copies share.
-    pub kv: Matrix<'a>,
+    pub kv: Weights<'a>,
     /// Weigh how well each copy matches its key, per value; only their product counts.
     pub q: Vec<f32>,
     pub k: Vec<f32>,
@@ -180,7 +181,7 @@ pub struct EngramWeights<'a> {
 #[derive(Debug)]
 pub struct Engram<'a> {
     table: Matrix<'a>,
-    kv: Matrix<'a>,
+    kv: Weights<'a>,
     /// The product of the two match weights, per copy and value.
     weight: Vec<f32>,
     /// Which engram layer of the hashes this one reads.

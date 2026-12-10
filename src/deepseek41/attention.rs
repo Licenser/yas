@@ -10,26 +10,26 @@ use crate::deepseek41::config::{self, AttentionSizes, Config};
 use crate::deepseek41::indexer::{Indexer, IndexerWeights};
 use crate::deepseek41::rope::{Rope, Rotation};
 use crate::deepseek41::rounding;
-use crate::matrix::Matrix;
 use crate::ops::{dot, rms_norm};
 use crate::tokens::Position;
+use crate::weights::Weights;
 use rayon::prelude::*;
 
 /// The weights of one layer's attention.
 #[derive(Debug)]
 pub struct AttentionWeights<'a> {
     /// Projects the input to the low-rank query.
-    pub q_a: Matrix<'a>,
+    pub q_a: Weights<'a>,
     pub q_norm: Vec<f32>,
     /// Expands the low-rank query to every head.
-    pub q_b: Matrix<'a>,
+    pub q_b: Weights<'a>,
     /// Projects the input to the shared key.
-    pub kv: Matrix<'a>,
+    pub kv: Weights<'a>,
     pub kv_norm: Vec<f32>,
     /// Projects each group of heads to its low-rank output.
-    pub out_a: Vec<Matrix<'a>>,
+    pub out_a: Vec<Weights<'a>>,
     /// Projects the groups' outputs back to the model width.
-    pub out_b: Matrix<'a>,
+    pub out_b: Weights<'a>,
     /// A logit per head that takes a share of the attention and gives nothing back.
     pub sinks: Vec<f32>,
 }
@@ -399,7 +399,7 @@ impl<'a> Attention<'a> {
     }
 
     /// `matrix · x` for each token, each row normalized and scaled by `weight`.
-    fn project_normed(&self, matrix: &Matrix, weight: &[f32], x: &[f32]) -> Vec<f32> {
+    fn project_normed(&self, matrix: &Weights, weight: &[f32], x: &[f32]) -> Vec<f32> {
         let rows = matrix.rows();
         let mut raw = vec![0.0; x.len() / matrix.cols() * rows];
         matrix.apply(x, &mut raw);
