@@ -128,6 +128,17 @@ pub fn rows_done(first: usize) {
     probe!(yas, rows_done, first);
 }
 
+/// `matrices` matrices of `bytes` bytes in all are read from the model's files into memory.
+#[inline(always)]
+pub fn read_in_start(matrices: usize, bytes: usize) {
+    probe!(yas, read_in_start, matrices, bytes);
+}
+
+#[inline(always)]
+pub fn read_in_done(bytes: usize) {
+    probe!(yas, read_in_done, bytes);
+}
+
 /// Whether a tracer wants the GPU's work timed, which it asks by attaching here; fires before
 /// each piece of GPU work while one is attached.
 #[inline(always)]

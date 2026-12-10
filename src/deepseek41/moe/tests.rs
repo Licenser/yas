@@ -4,7 +4,7 @@ use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::Loader;
 use crate::gguf::GgmlType;
 use crate::gpu::{Bytes, Gpu};
-use crate::matrix::Matrix;
+use crate::matrix::{Matrix, Resident};
 use crate::weights::Weights;
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -13,9 +13,16 @@ use std::sync::LazyLock;
 /// The GPU with the most memory, shared by the tests of this process.
 static GPU: LazyLock<Gpu> = LazyLock::new(|| Gpu::new(Gpu::roomiest().unwrap()).unwrap());
 
-/// Layer `layer` of the tiny model.
-fn layer<'a>(tiny: &'a Reference, config: &Config, layer: usize) -> Moe<'a> {
+/// Layer `layer` of the tiny model, its routed experts still in the model's file.
+fn mapped<'a>(tiny: &'a Reference, config: &Config, layer: usize) -> Moe<'a> {
     Loader::new(tiny.gguf(), config.clone()).moe(layer).unwrap()
+}
+
+/// Layer `layer` of the tiny model, its routed experts read into memory.
+fn layer<'a>(tiny: &'a Reference, config: &Config, layer: usize) -> Moe<'a> {
+    let mut moe = mapped(tiny, config, layer);
+    moe.read_in().unwrap();
+    moe
 }
 
 #[test]
@@ -74,13 +81,14 @@ fn outputs_match_the_reference() {
     }
 }
 
+/// Experts go to the GPU while they fit, the rest into memory.
 #[test]
 fn experts_go_to_the_gpu_in_order_while_they_fit() {
     let tiny = Reference::open("tiny.gguf");
     let config = tiny.config();
     // A routed expert of the tiny model is three BF16 matrices.
     let expert = 3 * config.dim * config.moe.hidden * 2;
-    let mut moe = layer(&tiny, &config, 0);
+    let mut moe = mapped(&tiny, &config, 0);
     let mut room = Bytes(2 * expert + expert / 2);
     moe.place_experts(&GPU, &mut room).unwrap();
     let placed: Vec<bool> = moe
@@ -93,12 +101,17 @@ fn experts_go_to_the_gpu_in_order_while_they_fit() {
     assert_eq!(placed, want);
     assert_eq!(room, Bytes(expert / 2));
     assert!(!format!("{:?}", moe.shared).contains("GpuMatrix"));
+    moe.read_in().unwrap();
+    let resident: Vec<bool> = (moe.experts.iter())
+        .map(|e| format!("{e:?}").matches("Resident").count() == 3)
+        .collect();
+    assert_eq!(resident, placed.iter().map(|p| !p).collect::<Vec<_>>());
 }
 
 #[test]
-fn an_expert_of_a_type_without_a_kernel_stays_on_the_host() {
+fn an_expert_of_a_type_without_a_kernel_stays_off_the_gpu() {
     let bytes = [0; 8];
-    let matrix = || Weights::Host(Matrix::new(GgmlType::F16, &[2, 2], &bytes).unwrap());
+    let matrix = || Weights::Mapped(Matrix::new(GgmlType::F16, &[2, 2], &bytes).unwrap());
     let mut expert = Expert::new(matrix(), matrix(), matrix(), 0.0);
     let mut room = Bytes(1000);
     expert.place(&GPU, &mut room).unwrap();
@@ -112,7 +125,7 @@ fn experts_on_the_gpu_give_the_references_outputs() {
     let config = tiny.config();
     let reference = Reference::open("moe.gguf");
     for i in 0..config.layers.len() {
-        let mut moe = layer(&tiny, &config, i);
+        let mut moe = mapped(&tiny, &config, i);
         moe.place_experts(&GPU, &mut Bytes(usize::MAX)).unwrap();
         let input = reference.floats(&format!("moe.{i}.input"));
         let mut out = vec![0.0; input.len()];
@@ -131,8 +144,11 @@ fn experts_on_the_gpu_give_the_references_outputs() {
 fn a_zero_limit_clamps_nothing() {
     let tiny = Reference::open("tiny.gguf");
     let expert = |limit| {
-        let part =
-            |role: &str| Weights::Host(tiny.matrix(&format!("blk.0.ffn_{role}_shexp.weight")));
+        let part = |role: &str| {
+            Weights::Host(
+                Resident::read(tiny.matrix(&format!("blk.0.ffn_{role}_shexp.weight"))).unwrap(),
+            )
+        };
         Expert::new(part("gate"), part("up"), part("down"), limit)
     };
     let x: Vec<f32> = (0..64_u8).map(|i| f32::from(i) / 8.0 - 4.0).collect();
@@ -167,7 +183,7 @@ proptest! {
         let sizes = config::Moe { experts, used, hidden: 1, scale: 1.5, normalize };
         let bytes = vec![0; experts * 4];
         let project = Matrix::new(GgmlType::F32, &[1, experts as u64], &bytes).unwrap();
-        let router = Router::new(Weights::Host(project), bias, &sizes);
+        let router = Router::new(Weights::Host(Resident::read(project).unwrap()), bias, &sizes);
         let choices = router.choose(&scores);
         let picked: Vec<f32> = choices.iter().map(|c| biased[c.expert.0]).collect();
         prop_assert_eq!(&picked, &ranked[..used]);

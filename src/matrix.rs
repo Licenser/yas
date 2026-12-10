@@ -1,7 +1,10 @@
 //! Weight matrices as GGUF stores them, and their products with activations.
 
+mod resident;
 #[cfg(test)]
 mod tests;
+
+pub use resident::{Resident, read_in};
 
 use crate::gguf::GgmlType;
 use crate::ops::dot;

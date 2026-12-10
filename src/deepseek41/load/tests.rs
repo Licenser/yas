@@ -12,10 +12,11 @@ use std::sync::LazyLock;
 static GPU: LazyLock<Gpu> = LazyLock::new(|| Gpu::new(Gpu::roomiest().unwrap()).unwrap());
 
 /// How many of the weights `shown` by `Debug` are on a GPU, and how many on the host.
-fn placed(shown: &str) -> (usize, usize) {
+fn placed(shown: &str) -> (usize, usize, usize) {
     (
         shown.matches("GpuMatrix").count(),
         shown.matches("Host(").count(),
+        shown.matches("Mapped(").count(),
     )
 }
 
@@ -39,7 +40,7 @@ fn every_layer_of_the_tiny_model_loads() {
     let config = tiny.config();
     let loader = Loader::new(tiny.gguf(), config.clone());
     assert_eq!(loader.vocab().unwrap(), 300);
-    assert_eq!(loader.embedding().unwrap().rows(), 300);
+    assert_eq!(loader.embedding().unwrap().matrix().rows(), 300);
     assert_eq!(loader.head().unwrap().1.rows(), 300);
     let ngrams = loader.ngram_hash().unwrap().unwrap();
     for (layer, settings) in config.layers.iter().enumerate() {
@@ -223,19 +224,40 @@ proptest! {
 }
 
 #[test]
-fn multiplied_weights_go_to_the_gpu_and_routed_experts_stay_on_the_host() {
+fn multiplied_weights_go_to_the_gpu_and_routed_experts_stay_in_the_file() {
     let tiny = Reference::open("tiny.gguf");
     let config = tiny.config();
     let experts = config.moe.experts;
     let loader = Loader::new(tiny.gguf(), config).onto(&GPU);
     // The router and the shared expert's three matrices go; each routed expert's three stay.
     let moe = format!("{:?}", loader.moe(0).unwrap());
-    assert_eq!(placed(&moe), (4, 3 * experts), "{moe}");
+    assert_eq!(placed(&moe), (4, 0, 3 * experts), "{moe}");
     let attention = format!("{:?}", loader.attention(0).unwrap());
-    assert_eq!(placed(&attention).1, 0, "{attention}");
-    assert_eq!(placed(&format!("{:?}", loader.head().unwrap().1)), (1, 0));
+    assert_eq!(
+        placed(&attention).1 + placed(&attention).2,
+        0,
+        "{attention}"
+    );
+    assert_eq!(
+        placed(&format!("{:?}", loader.head().unwrap().1)),
+        (1, 0, 0)
+    );
     let hyper = loader.hyper(0, Sublayer::Attention).unwrap();
-    assert_eq!(placed(&format!("{hyper:?}")), (1, 0));
+    assert_eq!(placed(&format!("{hyper:?}")), (1, 0, 0));
+}
+
+#[test]
+fn without_a_gpu_multiplied_weights_go_into_memory_and_routed_experts_stay_in_the_file() {
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    let experts = config.moe.experts;
+    let loader = Loader::new(tiny.gguf(), config);
+    let moe = format!("{:?}", loader.moe(0).unwrap());
+    assert_eq!(placed(&moe), (0, 4, 3 * experts), "{moe}");
+    assert_eq!(
+        placed(&format!("{:?}", loader.head().unwrap().1)),
+        (0, 1, 0)
+    );
 }
 
 #[test]

@@ -79,6 +79,12 @@ usdt:*:yas:rows_start {
         pid, tid, $t / 1000, $t % 1000, arg0, arg1, arg2);
 }
 
+usdt:*:yas:read_in_start {
+    $t = nsecs;
+    printf("{\"ph\":\"B\",\"name\":\"read in\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"matrices\":%lld,\"bytes\":%lld}},\n",
+        pid, tid, $t / 1000, $t % 1000, arg0, arg1);
+}
+
 usdt:*:yas:answer_done,
 usdt:*:yas:forward_done,
 usdt:*:yas:engram_done,
@@ -87,7 +93,8 @@ usdt:*:yas:moe_done,
 usdt:*:yas:expert_done,
 usdt:*:yas:head_done,
 usdt:*:yas:matrix_done,
-usdt:*:yas:rows_done {
+usdt:*:yas:rows_done,
+usdt:*:yas:read_in_done {
     $t = nsecs;
     printf("{\"ph\":\"E\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu},\n",
         pid, tid, $t / 1000, $t % 1000);

@@ -7,7 +7,8 @@ mod tests;
 use crate::deepseek41::config;
 use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::probes;
-use crate::weights::Weights;
+use crate::weights::{self, Weights};
+use std::io;
 
 /// An expert's index within its layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -141,11 +142,11 @@ impl<'a> Expert<'a> {
         }
     }
 
-    /// Moves the expert onto `gpu` when it is in host memory, `gpu` has kernels for its types and
-    /// it fits in `room`, which it then takes from.
+    /// Copies the expert onto `gpu` when it is still in the model's file, `gpu` has kernels for
+    /// its types and it fits in `room`, which it then takes from.
     fn place(&mut self, gpu: &'a Gpu, room: &mut Bytes) -> Result<(), GpuError> {
         let [Some(gate), Some(up), Some(down)] =
-            [&self.gate, &self.up, &self.down].map(Weights::on_host)
+            [&self.gate, &self.up, &self.down].map(Weights::mapped)
         else {
             return Ok(());
         };
@@ -223,7 +224,8 @@ impl<'a> Moe<'a> {
         }
     }
 
-    /// Moves the routed experts onto `gpu`, in order, each that fits in what is left of `room`.
+    /// Copies the routed experts still in the model's file onto `gpu`, in order, each that fits
+    /// in what is left of `room`.
     ///
     /// # Errors
     ///
@@ -233,6 +235,16 @@ impl<'a> Moe<'a> {
             expert.place(gpu, room)?;
         }
         Ok(())
+    }
+
+    /// Reads the routed experts still in the model's file into one region of memory.
+    ///
+    /// # Errors
+    ///
+    /// [`io::Error`] when the memory cannot be mapped.
+    pub fn read_in(&mut self) -> io::Result<()> {
+        let experts = self.experts.iter_mut();
+        weights::read_in(experts.flat_map(|e| [&mut e.gate, &mut e.up, &mut e.down]))
     }
 
     /// Writes into `out` the experts' weighted outputs for each token of `x`, plus the shared one.

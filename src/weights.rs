@@ -5,24 +5,44 @@
 mod tests;
 
 use crate::gpu::{Gpu, GpuMatrix};
-use crate::matrix::Matrix;
+use crate::matrix::{self, Matrix, Resident};
+use std::io;
 
 /// A matrix of weights, multiplied where it is kept.
 #[derive(Debug)]
 pub enum Weights<'a> {
-    /// Rows in host memory, which the CPU multiplies.
-    Host(Matrix<'a>),
+    /// Rows in memory the process owns, which the CPU multiplies.
+    Host(Resident),
+    /// Rows still in the model's file, until the loader reads them into memory or copies them to
+    /// a GPU.
+    Mapped(Matrix<'a>),
     /// A copy on a GPU, which multiplies tokens copied to it and copies the products back.
     Gpu(&'a Gpu, GpuMatrix),
 }
 
+/// Reads those of `weights` still in the model's file into one region of memory.
+///
+/// # Errors
+///
+/// [`io::Error`] when the memory cannot be mapped.
+pub fn read_in<'w, 'a: 'w>(weights: impl Iterator<Item = &'w mut Weights<'a>>) -> io::Result<()> {
+    let mut mapped: Vec<(&mut Weights<'a>, Matrix<'a>)> = weights
+        .filter_map(|weights| weights.mapped().map(|matrix| (weights, matrix)))
+        .collect();
+    let matrices: Vec<Matrix<'a>> = mapped.iter().map(|(_, matrix)| *matrix).collect();
+    for ((weights, _), resident) in mapped.iter_mut().zip(matrix::read_in(&matrices)?) {
+        **weights = Weights::Host(resident);
+    }
+    Ok(())
+}
+
 impl<'a> Weights<'a> {
-    /// The matrix, when it is in host memory.
+    /// The matrix, while it is still in the model's file.
     #[must_use]
-    pub fn on_host(&self) -> Option<Matrix<'a>> {
+    pub fn mapped(&self) -> Option<Matrix<'a>> {
         match self {
-            Self::Host(matrix) => Some(*matrix),
-            Self::Gpu(..) => None,
+            Self::Mapped(matrix) => Some(*matrix),
+            Self::Host(_) | Self::Gpu(..) => None,
         }
     }
 
@@ -30,7 +50,8 @@ impl<'a> Weights<'a> {
     #[must_use]
     pub fn rows(&self) -> usize {
         match self {
-            Self::Host(matrix) => matrix.rows(),
+            Self::Host(resident) => resident.matrix().rows(),
+            Self::Mapped(matrix) => matrix.rows(),
             Self::Gpu(_, matrix) => matrix.rows(),
         }
     }
@@ -39,7 +60,8 @@ impl<'a> Weights<'a> {
     #[must_use]
     pub fn cols(&self) -> usize {
         match self {
-            Self::Host(matrix) => matrix.cols(),
+            Self::Host(resident) => resident.matrix().cols(),
+            Self::Mapped(matrix) => matrix.cols(),
             Self::Gpu(_, matrix) => matrix.cols(),
         }
     }
@@ -49,11 +71,12 @@ impl<'a> Weights<'a> {
     ///
     /// # Panics
     ///
-    /// When `x` is not whole tokens, `out` does not hold one output per row and token, or the
-    /// GPU fails.
+    /// When `x` is not whole tokens, `out` does not hold one output per row and token, the
+    /// weights are still in the model's file, or the GPU fails.
     pub fn apply(&self, x: &[f32], out: &mut [f32]) {
         match self {
-            Self::Host(matrix) => matrix.apply(x, out),
+            Self::Host(resident) => resident.matrix().apply(x, out),
+            Self::Mapped(_) => panic!("weights are placed before they multiply"),
             Self::Gpu(gpu, matrix) => {
                 let input = gpu.upload(x).expect("the GPU takes the tokens");
                 let mut products = gpu.zeros(out.len()).expect("the GPU holds the products");

@@ -1,0 +1,58 @@
+use super::read_in;
+use crate::gguf::GgmlType;
+use crate::matrix::Matrix;
+use proptest::collection::vec;
+use proptest::prelude::*;
+use std::sync::Arc;
+
+/// Rows of whole `Q8_0` blocks: two bytes of scale, then 32 values.
+const BLOCK: usize = 34;
+
+proptest! {
+    /// Matrices read in keep their shapes and products, in one region of their own: changing
+    /// the bytes they were read from changes neither.
+    #[test]
+    fn matrices_read_in_are_copies(
+        shapes in vec((1_usize..4, 1_usize..3), 1..6),
+        seed in any::<u8>(),
+    ) {
+        let sizes: Vec<usize> = shapes.iter().map(|(rows, blocks)| rows * blocks * BLOCK).collect();
+        let mut bytes: Vec<u8> = (0..sizes.iter().sum::<usize>())
+            .map(|i| u8::try_from(i % 251).unwrap().wrapping_mul(seed | 1))
+            .collect();
+        // Scales of 1.0, so no product overflows.
+        for block in bytes.as_chunks_mut::<BLOCK>().0 {
+            block[..2].copy_from_slice(&half::f16::ONE.to_le_bytes());
+        }
+        let original = bytes.clone();
+        let (mut at, mut matrices) = (0, Vec::new());
+        for (&(rows, blocks), size) in shapes.iter().zip(&sizes) {
+            let dims = [32 * blocks as u64, rows as u64];
+            matrices.push(Matrix::new(GgmlType::Q8_0, &dims, &bytes[at..at + size]).unwrap());
+            at += size;
+        }
+        let x: Vec<Vec<f32>> = matrices.iter().map(|m| vec![0.5; m.cols()]).collect();
+        let want: Vec<Vec<f32>> = matrices.iter().zip(&x).map(|(m, x)| {
+            let mut out = vec![0.0; m.rows()];
+            m.apply(x, &mut out);
+            out
+        }).collect();
+        let resident = read_in(&matrices).unwrap();
+        bytes.fill(0);
+        let mut at = 0;
+        for ((resident, want), (x, size)) in resident.iter().zip(&want).zip(x.iter().zip(&sizes)) {
+            let matrix = resident.matrix();
+            prop_assert_eq!(matrix.bytes(), &original[at..at + size]);
+            let mut got = vec![0.0; matrix.rows()];
+            matrix.apply(x, &mut got);
+            prop_assert_eq!(&got, want);
+            at += size;
+        }
+        prop_assert!(resident.windows(2).all(|pair| Arc::ptr_eq(&pair[0].memory, &pair[1].memory)));
+    }
+}
+
+#[test]
+fn nothing_reads_in_to_nothing() {
+    assert!(read_in(&[]).unwrap().is_empty());
+}

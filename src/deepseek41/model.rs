@@ -12,17 +12,18 @@ use crate::deepseek41::load::{LoadError, Loader, Sublayer};
 use crate::deepseek41::moe::Moe;
 use crate::gguf::Gguf;
 use crate::gpu::{Bytes, Gpu, GpuError};
-use crate::matrix::Matrix;
+use crate::matrix::Resident;
 use crate::ops::rms_norm;
 use crate::probes;
 use crate::tokens::{Position, TokenId};
 use crate::weights::Weights;
 
-/// A DeepSeek-V4.1 model, its weights read in place from its GGUF files.
+/// A DeepSeek-V4.1 model: the weights it multiplies read from its GGUF files once, into memory
+/// or onto GPUs; its engram tables looked up in the files.
 #[derive(Debug)]
 pub struct Model<'a> {
     config: Config,
-    embedding: Matrix<'a>,
+    embedding: Resident,
     blocks: Vec<Block<'a>>,
     norm: Vec<f32>,
     head: Weights<'a>,
@@ -66,14 +67,26 @@ pub struct Sequence {
 impl<'a> Model<'a> {
     /// The model in `gguf`, which `config` describes, with the weights it multiplies on the first
     /// of `gpus`, then as many routed experts as fit on each of them in turn, from the first layer
-    /// on.
+    /// on; the rest of the routed experts in memory, a region per layer.
     ///
     /// # Errors
     ///
     /// [`LoadError`] naming the tensor at fault.
     pub fn load(gguf: &'a Gguf, config: Config, gpus: &'a [Gpu]) -> Result<Self, LoadError> {
+        let mut model = Self::build(gguf, config, gpus.first())?;
+        for gpu in gpus {
+            let free = gpu.free().map_err(experts_failed(0))?;
+            model.place_experts(&mut [(gpu, Bytes(free.0.saturating_sub(SPARE.0)))])?;
+        }
+        model.read_in_experts()?;
+        Ok(model)
+    }
+
+    /// The model with the weights it multiplies on `gpu` where it has a kernel for them, else in
+    /// memory; but for the routed experts, which stay in the model's file.
+    fn build(gguf: &'a Gguf, config: Config, gpu: Option<&'a Gpu>) -> Result<Self, LoadError> {
         let loader = Loader::new(gguf, config.clone());
-        let loader = match gpus.first() {
+        let loader = match gpu {
             Some(gpu) => loader.onto(gpu),
             None => loader,
         };
@@ -98,23 +111,29 @@ impl<'a> Model<'a> {
             .map(block)
             .collect::<Result<_, LoadError>>()?;
         let (norm, head) = loader.head()?;
-        let mut model = Self {
+        Ok(Self {
             embedding: loader.embedding()?,
             blocks,
             norm,
             head,
             ngrams,
             config,
-        };
-        for gpu in gpus {
-            let free = gpu.free().map_err(experts_failed(0))?;
-            model.place_experts(&mut [(gpu, Bytes(free.0.saturating_sub(SPARE.0)))])?;
-        }
-        Ok(model)
+        })
     }
 
-    /// Moves the routed experts still in host memory onto each GPU of `rooms` in turn, from the
-    /// first layer on, while they fit in what is left of its room.
+    /// Reads the routed experts still in the model's file into memory, a region per layer.
+    fn read_in_experts(&mut self) -> Result<(), LoadError> {
+        for block in &mut self.blocks {
+            block.moe.read_in().map_err(|source| LoadError::Memory {
+                name: format!("blk.{}.ffn_*_exps.weight", block.layer),
+                source,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Copies the routed experts still in the model's file onto each GPU of `rooms` in turn, from
+    /// the first layer on, while they fit in what is left of its room.
     fn place_experts(&mut self, rooms: &mut [(&'a Gpu, Bytes)]) -> Result<(), LoadError> {
         for (gpu, room) in rooms {
             for block in &mut self.blocks {
@@ -156,7 +175,7 @@ impl<'a> Model<'a> {
         let mut stream = vec![0.0; tokens.len() * copies * dim];
         for (token, copies) in tokens.iter().zip(stream.chunks_exact_mut(copies * dim)) {
             let (first, rest) = copies.split_at_mut(dim);
-            self.embedding.row(token.0 as usize, first);
+            self.embedding.matrix().row(token.0 as usize, first);
             for copy in rest.chunks_exact_mut(dim) {
                 copy.copy_from_slice(first);
             }
