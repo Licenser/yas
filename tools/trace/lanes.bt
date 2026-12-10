@@ -104,14 +104,21 @@ usdt:*:yas:read_in_done {
 usdt:*:yas:gpu_timing {
 }
 
+// A lane a GPU's stream: its work, then its copies.
 usdt:*:yas:gpu_span {
-    if (!@gpu[arg0]) {
-        @gpu[arg0] = 1;
-        printf("{\"ph\":\"M\",\"name\":\"thread_name\",\"pid\":%d,\"tid\":%lld,\"args\":{\"name\":\"gpu %lld\"}},\n",
-            pid, 1000000000 + arg0, arg0);
+    $lane = 1000000000 + arg0 * 2 + arg1;
+    if (!@gpu[$lane]) {
+        @gpu[$lane] = 1;
+        if (arg1) {
+            printf("{\"ph\":\"M\",\"name\":\"thread_name\",\"pid\":%d,\"tid\":%lld,\"args\":{\"name\":\"gpu %lld copies\"}},\n",
+                pid, $lane, arg0);
+        } else {
+            printf("{\"ph\":\"M\",\"name\":\"thread_name\",\"pid\":%d,\"tid\":%lld,\"args\":{\"name\":\"gpu %lld\"}},\n",
+                pid, $lane, arg0);
+        }
     }
     printf("{\"ph\":\"X\",\"name\":\"%s\",\"pid\":%d,\"tid\":%lld,\"ts\":%llu.%03llu,\"dur\":%llu.%03llu,\"args\":{\"bytes\":%lld}},\n",
-        str(arg1), pid, 1000000000 + arg0, arg2 / 1000, arg2 % 1000, (arg3 - arg2) / 1000, (arg3 - arg2) % 1000, arg4);
+        str(arg2), pid, $lane, arg3 / 1000, arg3 % 1000, (arg4 - arg3) / 1000, (arg4 - arg3) % 1000, arg5);
 }
 
 END {

@@ -202,26 +202,20 @@ impl<'a> Expert<'a> {
             .is_some_and(|matrices| matrices.iter().all(|m| gpu.multiplies(m.kind())))
     }
 
-    /// [`Expert::apply_on_gpu`]'s outputs, its matrices in memory copied onto the GPU for them.
+    /// A copy of the expert on `gpu`, its matrices in memory queued on the GPU's copies.
     ///
     /// # Safety
     ///
-    /// The expert's memory stays until the stream has done the copies.
-    unsafe fn streamed(
-        &self,
-        kernels: &Kernels,
-        x: &CudaSlice<f32>,
-        weights: &CudaView<f32>,
-    ) -> Result<CudaSlice<f32>, GpuError> {
-        let gpu = kernels.gpu;
+    /// The expert's memory stays until the GPU has done the copies.
+    unsafe fn copied<'g>(&self, gpu: &'g Gpu) -> Result<Expert<'g>, GpuError> {
         let [gate, up, down] = self
             .in_memory()
             .expect("an expert in memory")
             .map(|matrix| {
-                // SAFETY: the caller keeps the memory until the stream has done the copy.
+                // SAFETY: the caller keeps the memory until the GPU has done the copy.
                 unsafe { gpu.copy_matrix(&matrix) }.map(|copy| Weights::Gpu(gpu, copy))
             });
-        Expert::new(gate?, up?, down?, self.limit).apply_on_gpu(kernels, x, weights)
+        Ok(Expert::new(gate?, up?, down?, self.limit))
     }
 
     /// Its gate, up and down matrices, when all three are in memory.
@@ -363,21 +357,29 @@ impl<'a> Moe<'a> {
         let (rows, weights) = (gpu.upload(&rows)?, gpu.upload(&weights)?);
         let ones = gpu.upload(&vec![1.0; tokens])?;
         let mut out = self.shared.apply_on_gpu(kernels, x, &ones.slice(..))?;
-        let (mut at, mut streamed) = (0, false);
+        let streamed = here
+            .iter()
+            .any(|group| !self.experts[group[0].0.0].is_on(gpu));
+        let mut copies = here.iter().map(|group| {
+            let expert = &self.experts[group[0].0.0];
+            // SAFETY: the layer waits for the GPU before it returns, while it holds the experts'
+            // memory.
+            (!expert.is_on(gpu))
+                .then(|| unsafe { expert.copied(gpu) })
+                .transpose()
+        });
+        // The next expert's copy is queued before this one's work, so the GPU copies meanwhile.
+        let mut next = copies.next().transpose()?;
+        let mut at = 0;
         for group in &here {
+            let copy = next.take().flatten();
+            next = copies.next().transpose()?;
             let span = at..at + group.len();
             at = span.end;
             let rows = rows.slice(span.clone());
             let inputs = kernels.gather_rows(x, &rows, dim)?;
-            let (expert, weights) = (&self.experts[group[0].0.0], weights.slice(span));
-            let outputs = if expert.is_on(gpu) {
-                expert.apply_on_gpu(kernels, &inputs, &weights)?
-            } else {
-                streamed = true;
-                // SAFETY: the layer waits for the stream before it returns, while it holds the
-                // expert's memory.
-                unsafe { expert.streamed(kernels, &inputs, &weights) }?
-            };
+            let expert = copy.as_ref().unwrap_or(&self.experts[group[0].0.0]);
+            let outputs = expert.apply_on_gpu(kernels, &inputs, &weights.slice(span))?;
             kernels.scatter_add_rows(&outputs, &rows, &mut out)?;
         }
 

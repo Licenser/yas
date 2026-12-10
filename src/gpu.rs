@@ -70,6 +70,9 @@ pub struct Gpu {
     ordinal: usize,
     stream: Arc<CudaStream>,
     timing: Mutex<Timing>,
+    /// A stream that copies host matrices while `stream` works; work that reads a copy waits for it.
+    copies: Arc<CudaStream>,
+    copy_timing: Mutex<Timing>,
     staging: Mutex<Staging>,
     matrix_kernels: Vec<Kernel>,
     /// Blocks of a matrix kernel the whole GPU runs at once.
@@ -165,6 +168,7 @@ impl Gpu {
         let context = CudaContext::new(ordinal)?;
         let matrix = context.load_module(Ptx::from_binary(MATRIX.to_vec()))?;
         let stream = context.new_stream()?;
+        let copies = context.new_stream()?;
         let grids: [(&str, Vec<u8>); 4] = [
             ("ksigns_iq2xs", grids::KSIGNS_IQ2XS.to_vec()),
             ("iq2xxs_grid", le_bytes(&grids::IQ2XXS_GRID)),
@@ -189,6 +193,8 @@ impl Gpu {
             ordinal,
             stream,
             timing: Mutex::default(),
+            copies,
+            copy_timing: Mutex::default(),
             staging: Mutex::default(),
             matrix_kernels: MATRIX_KERNELS.iter().map(load).collect::<Result<_, _>>()?,
             resident_blocks: multiprocessors.unsigned_abs() * BLOCKS_PER_MULTIPROCESSOR,
@@ -306,12 +312,13 @@ impl Gpu {
         })
     }
 
-    /// A copy of `matrix` in fresh GPU memory, queued on the stream.
+    /// A copy of `matrix` in fresh GPU memory, queued on the GPU's stream of copies, which runs
+    /// beside its work.
     ///
     /// # Safety
     ///
-    /// `matrix`'s bytes stay as they are until the stream has done the copy: from page-locked
-    /// memory the GPU copies after this returns.
+    /// `matrix`'s bytes stay as they are until the GPU has done the copy: from page-locked memory
+    /// the GPU copies after this returns.
     ///
     /// # Errors
     ///
@@ -320,9 +327,9 @@ impl Gpu {
         let (rows, cols) = self.shape(matrix)?;
         let len = matrix.bytes().len();
         // SAFETY: the copy queued next writes every byte before any later work reads them.
-        let mut bytes = unsafe { self.stream.alloc::<u8>(len) }?;
-        self.timed(c"upload", len, || {
-            Ok(self.stream.memcpy_htod(matrix.bytes(), &mut bytes)?)
+        let mut bytes = unsafe { self.copies.alloc::<u8>(len) }?;
+        timed_on(&self.copy_timing, &self.copies, c"upload", len, || {
+            Ok(self.copies.memcpy_htod(matrix.bytes(), &mut bytes)?)
         })?;
         Ok(GpuMatrix {
             kind: matrix.kind(),
@@ -449,7 +456,8 @@ impl Gpu {
     ///
     /// [`GpuError::Driver`] when the work fails.
     pub fn synchronize(&self) -> Result<(), GpuError> {
-        Ok(self.stream.synchronize()?)
+        self.stream.synchronize()?;
+        Ok(self.copies.synchronize()?)
     }
 
     /// Copies `bytes` into `copy` a stage at a time: the workers of the global pool copy into one
@@ -496,13 +504,20 @@ impl Gpu {
 
     /// Reports the timed work to the tracer, once the stream has done it.
     fn report(&self) -> Result<(), GpuError> {
-        let spans = self
-            .timing
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .spans()?;
-        for span in spans {
-            probes::gpu_span(self.ordinal, span.name, span.start, span.end, span.bytes);
+        for (stream, timing) in [&self.timing, &self.copy_timing].into_iter().enumerate() {
+            let spans = timing
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .spans()?;
+            for span in spans {
+                let Span {
+                    name,
+                    bytes,
+                    start,
+                    end,
+                } = span;
+                probes::gpu_span(self.ordinal, stream, name, start, end, bytes);
+            }
         }
         Ok(())
     }

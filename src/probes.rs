@@ -147,9 +147,16 @@ pub fn gpu_timing() -> bool {
     probe_lazy!(yas, gpu_timing)
 }
 
-/// GPU `gpu` ran `work` from `start` to `end`, in nanoseconds of the host's monotonic clock,
-/// reading or writing `bytes` bytes.
+/// GPU `gpu` ran `work` on its stream `stream`, 0 for its work and 1 for its copies, from `start`
+/// to `end`, in nanoseconds of the host's monotonic clock, reading or writing `bytes` bytes.
 #[inline(always)]
-pub fn gpu_span(gpu: usize, work: &'static CStr, start: u64, end: u64, bytes: usize) {
-    probe!(yas, gpu_span, gpu, work.as_ptr(), start, end, bytes);
+pub fn gpu_span(
+    gpu: usize,
+    stream: usize,
+    work: &'static CStr,
+    start: u64,
+    end: u64,
+    bytes: usize,
+) {
+    probe!(yas, gpu_span, gpu, stream, work.as_ptr(), start, end, bytes);
 }
