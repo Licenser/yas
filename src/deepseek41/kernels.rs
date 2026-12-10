@@ -586,8 +586,8 @@ impl<'g> Kernels<'g> {
     ) -> Result<(CudaSlice<u32>, CudaSlice<i32>, usize), GpuError> {
         let per_token = picked.map_or(0, |p| p.per_token);
         let stride = window + per_token;
-        let mut lists = self.gpu.upload(&vec![0_u32; tokens * stride])?;
-        let mut counts = self.gpu.upload(&vec![0_i32; tokens])?;
+        let mut lists = self.gpu.zeroed::<u32>(tokens * stride)?;
+        let mut counts = self.gpu.zeroed::<i32>(tokens)?;
         let start = i32::try_from(start.0).expect("positions fit in i32");
         let sizes = [per_token, tokens, stride].map(int);
         let window = int(window);
@@ -980,7 +980,7 @@ impl<'g> Kernels<'g> {
     ) -> Result<(CudaSlice<u32>, CudaSlice<f32>), GpuError> {
         let experts = bias.len();
         let tokens = logits.len() / experts;
-        let mut ids = self.gpu.upload(&vec![0_u32; tokens * used])?;
+        let mut ids = self.gpu.zeroed::<u32>(tokens * used)?;
         let mut weights = self.gpu.zeros(tokens * used)?;
         let warps = THREADS as usize / 32;
         let config = LaunchConfig {
