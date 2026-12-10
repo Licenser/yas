@@ -1,6 +1,6 @@
 use super::Model;
 use crate::deepseek41::fixture::{Reference, assert_close};
-use crate::gpu::Gpu;
+use crate::gpu::{Bytes, Gpu};
 use crate::tokens::TokenId;
 use proptest::prelude::*;
 use std::sync::LazyLock;
@@ -42,7 +42,7 @@ fn ends(logits: &[f32], chunks: &[usize]) -> Vec<f32> {
 /// The logits after each of the reference's tokens, fed one at a time.
 static ALONE: LazyLock<Vec<f32>> = LazyLock::new(|| {
     let tiny = Reference::open("tiny.gguf");
-    let model = Model::load(tiny.gguf(), tiny.config(), None).unwrap();
+    let model = Model::load(tiny.gguf(), tiny.config(), &[]).unwrap();
     logits(
         &model,
         &tokens(&Reference::open("model.gguf")),
@@ -53,7 +53,7 @@ static ALONE: LazyLock<Vec<f32>> = LazyLock::new(|| {
 #[test]
 fn logits_match_the_reference() {
     let tiny = Reference::open("tiny.gguf");
-    let model = Model::load(tiny.gguf(), tiny.config(), None).unwrap();
+    let model = Model::load(tiny.gguf(), tiny.config(), &[]).unwrap();
     let reference = Reference::open("model.gguf");
     let want = reference.floats("model.logits");
     // Rounding gathers over the eight layers and the head.
@@ -83,7 +83,7 @@ proptest! {
     #[test]
     fn chunks_give_the_logits_of_single_tokens(cuts in proptest::collection::vec(1_usize..20, 0..6)) {
         let tiny = Reference::open("tiny.gguf");
-        let model = Model::load(tiny.gguf(), tiny.config(), None).unwrap();
+        let model = Model::load(tiny.gguf(), tiny.config(), &[]).unwrap();
         let tokens = tokens(&Reference::open("model.gguf"));
         let mut cuts = cuts;
         cuts.extend([0, TOKENS]);
@@ -99,7 +99,7 @@ proptest! {
 fn a_model_on_the_gpu_gives_the_references_logits() {
     let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
     let tiny = Reference::open("tiny.gguf");
-    let model = Model::load(tiny.gguf(), tiny.config(), Some(&gpu)).unwrap();
+    let model = Model::load(tiny.gguf(), tiny.config(), std::slice::from_ref(&gpu)).unwrap();
     let shown = format!("{model:?}");
     assert!(shown.contains("GpuMatrix"), "weights on the GPU");
     assert!(
@@ -114,4 +114,25 @@ fn a_model_on_the_gpu_gives_the_references_logits() {
     let chunks = [1, 3, 5, 11];
     let got = logits(&model, &tokens, &chunks);
     assert_close(&got, &ends(&want, &chunks), 4e-6, "chunked");
+}
+
+#[test]
+fn routed_experts_fill_each_gpu_in_turn() {
+    let ordinal = Gpu::roomiest().unwrap();
+    let gpus = [Gpu::new(ordinal).unwrap(), Gpu::new(ordinal).unwrap()];
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    // A routed expert of the tiny model is three BF16 matrices.
+    let expert = 3 * config.dim * config.moe.hidden * 2;
+    let mut model = Model::load(tiny.gguf(), config, &[]).unwrap();
+    let mut rooms = [(&gpus[0], Bytes(expert)), (&gpus[1], Bytes(2 * expert + 1))];
+    model.place_experts(&mut rooms).unwrap();
+    assert_eq!(rooms.map(|(_, room)| room), [Bytes(0), Bytes(1)]);
+    let shown = format!("{model:?}");
+    let first_layer = shown.split("Block {").nth(1).unwrap();
+    assert_eq!(first_layer.matches("GpuMatrix").count(), 9);
+    assert_eq!(shown.matches("GpuMatrix").count(), 9);
+    let reference = Reference::open("model.gguf");
+    let got = logits(&model, &tokens(&reference), &[1; TOKENS]);
+    assert_close(&got, &reference.floats("model.logits"), 4e-6, "alone");
 }

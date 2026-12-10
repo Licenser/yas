@@ -11,7 +11,7 @@ use crate::deepseek41::hyper::{HyperConnection, Mix, collapse};
 use crate::deepseek41::load::{LoadError, Loader, Sublayer};
 use crate::deepseek41::moe::Moe;
 use crate::gguf::Gguf;
-use crate::gpu::{Bytes, Gpu};
+use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::matrix::Matrix;
 use crate::ops::rms_norm;
 use crate::probes;
@@ -27,6 +27,14 @@ pub struct Model<'a> {
     norm: Vec<f32>,
     head: Weights<'a>,
     ngrams: Option<NgramHash>,
+}
+
+/// The error of copying layer `layer`'s routed experts to a GPU.
+fn experts_failed(layer: usize) -> impl FnOnce(GpuError) -> LoadError {
+    move |source| LoadError::Gpu {
+        name: format!("blk.{layer}.ffn_*_exps.weight"),
+        source,
+    }
 }
 
 /// GPU memory the routed experts leave free, for the tokens and products of each multiplication.
@@ -56,16 +64,16 @@ pub struct Sequence {
 }
 
 impl<'a> Model<'a> {
-    /// The model in `gguf`, which `config` describes, with the weights it multiplies on `gpu`
-    /// where it has one: all but the routed experts, then as many of those as fit, from the first
-    /// layer on.
+    /// The model in `gguf`, which `config` describes, with the weights it multiplies on the first
+    /// of `gpus`, then as many routed experts as fit on each of them in turn, from the first layer
+    /// on.
     ///
     /// # Errors
     ///
     /// [`LoadError`] naming the tensor at fault.
-    pub fn load(gguf: &'a Gguf, config: Config, gpu: Option<&'a Gpu>) -> Result<Self, LoadError> {
+    pub fn load(gguf: &'a Gguf, config: Config, gpus: &'a [Gpu]) -> Result<Self, LoadError> {
         let loader = Loader::new(gguf, config.clone());
-        let loader = match gpu {
+        let loader = match gpus.first() {
             Some(gpu) => loader.onto(gpu),
             None => loader,
         };
@@ -86,34 +94,37 @@ impl<'a> Model<'a> {
                 moe: loader.moe(layer)?,
             })
         };
-        let mut blocks: Vec<Block> = (0..config.layers.len())
+        let blocks = (0..config.layers.len())
             .map(block)
             .collect::<Result<_, LoadError>>()?;
         let (norm, head) = loader.head()?;
-        if let Some(gpu) = gpu {
-            let failed = |layer| {
-                move |source| LoadError::Gpu {
-                    name: format!("blk.{layer}.ffn_*_exps.weight"),
-                    source,
-                }
-            };
-            let free = gpu.free().map_err(failed(0))?;
-            let mut room = Bytes(free.0.saturating_sub(SPARE.0));
-            for block in &mut blocks {
-                block
-                    .moe
-                    .place_experts(gpu, &mut room)
-                    .map_err(failed(block.layer))?;
-            }
-        }
-        Ok(Self {
+        let mut model = Self {
             embedding: loader.embedding()?,
             blocks,
             norm,
             head,
             ngrams,
             config,
-        })
+        };
+        for gpu in gpus {
+            let free = gpu.free().map_err(experts_failed(0))?;
+            model.place_experts(&mut [(gpu, Bytes(free.0.saturating_sub(SPARE.0)))])?;
+        }
+        Ok(model)
+    }
+
+    /// Moves the routed experts still in host memory onto each GPU of `rooms` in turn, from the
+    /// first layer on, while they fit in what is left of its room.
+    fn place_experts(&mut self, rooms: &mut [(&'a Gpu, Bytes)]) -> Result<(), LoadError> {
+        for (gpu, room) in rooms {
+            for block in &mut self.blocks {
+                block
+                    .moe
+                    .place_experts(gpu, room)
+                    .map_err(experts_failed(block.layer))?;
+            }
+        }
+        Ok(())
     }
 
     /// A sequence that holds no tokens yet.
