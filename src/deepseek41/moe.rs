@@ -143,9 +143,9 @@ impl<'a> Expert<'a> {
         }
     }
 
-    /// Copies the expert onto `gpu` when it is still in the model's file, `gpu` has kernels for
-    /// its types and it fits in `room`, which it then takes from.
-    fn place(&mut self, gpu: &'a Gpu, room: &mut Bytes) -> Result<(), GpuError> {
+    /// Reads the expert onto `gpu` when it is still in `gguf`'s files, `gpu` has kernels for its
+    /// types and it fits in `room`, which it then takes from.
+    fn place(&mut self, gguf: &Gguf, gpu: &'a Gpu, room: &mut Bytes) -> Result<(), GpuError> {
         let [Some(gate), Some(up), Some(down)] =
             [&self.gate, &self.up, &self.down].map(Weights::mapped)
         else {
@@ -155,7 +155,8 @@ impl<'a> Expert<'a> {
         if size > *room {
             return Ok(());
         }
-        let copies = (gpu.matrix(&gate), gpu.matrix(&up), gpu.matrix(&down));
+        let read = |matrix| gpu.read(gguf, matrix);
+        let copies = (read(&gate), read(&up), read(&down));
         let (gate, up, down) = match copies {
             (Ok(gate), Ok(up), Ok(down)) => (gate, up, down),
             (Err(GpuError::Unsupported(_)), ..)
@@ -225,15 +226,20 @@ impl<'a> Moe<'a> {
         }
     }
 
-    /// Copies the routed experts still in the model's file onto `gpu`, in order, each that fits
-    /// in what is left of `room`.
+    /// Reads the routed experts still in `gguf`'s files onto `gpu`, in order, each that fits in
+    /// what is left of `room`.
     ///
     /// # Errors
     ///
-    /// [`GpuError`] when an expert cannot be copied to the GPU.
-    pub fn place_experts(&mut self, gpu: &'a Gpu, room: &mut Bytes) -> Result<(), GpuError> {
+    /// [`GpuError`] when an expert cannot be read onto the GPU.
+    pub fn place_experts(
+        &mut self,
+        gguf: &Gguf,
+        gpu: &'a Gpu,
+        room: &mut Bytes,
+    ) -> Result<(), GpuError> {
         for expert in &mut self.experts {
-            expert.place(gpu, room)?;
+            expert.place(gguf, gpu, room)?;
         }
         Ok(())
     }

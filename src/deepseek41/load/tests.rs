@@ -3,7 +3,7 @@ use crate::deepseek41::config::Config;
 use crate::deepseek41::engram::NgramHash;
 use crate::deepseek41::fixture::Reference;
 use crate::gguf::{GgmlType, TensorRef};
-use crate::gpu::Gpu;
+use crate::gpu::{Gpu, GpuError};
 use crate::tokens::TokenId;
 use proptest::prelude::*;
 use std::sync::LazyLock;
@@ -257,6 +257,30 @@ fn without_a_gpu_multiplied_weights_go_into_memory_and_routed_experts_stay_in_th
     assert_eq!(
         placed(&format!("{:?}", loader.head().unwrap().1)),
         (0, 1, 0)
+    );
+}
+
+/// The loader reads what it places on the GPU from the model's files.
+#[test]
+fn weights_outside_the_models_files_do_not_load_onto_the_gpu() {
+    let tiny = Reference::open("tiny.gguf");
+    let name = "blk.0.attn_q_a.weight";
+    let original = tiny.gguf().tensor(name).unwrap();
+    let bytes = original.bytes.to_vec();
+    let swaps = [(
+        name,
+        Some(TensorRef {
+            bytes: &bytes,
+            ..original
+        }),
+    )];
+    let error = swapped(&tiny, tiny.config(), &swaps)
+        .onto(&GPU)
+        .attention(0)
+        .unwrap_err();
+    assert!(
+        matches!(&error, LoadError::Gpu { name: at, source: GpuError::Read(_) } if at == name),
+        "{error}"
     );
 }
 

@@ -3,7 +3,7 @@ use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::Loader;
 use crate::gguf::GgmlType;
-use crate::gpu::{Bytes, Gpu};
+use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::matrix::{Matrix, Resident};
 use crate::weights::Weights;
 use proptest::collection::vec;
@@ -90,7 +90,7 @@ fn experts_go_to_the_gpu_in_order_while_they_fit() {
     let expert = 3 * config.dim * config.moe.hidden * 2;
     let mut moe = mapped(&tiny, &config, 0);
     let mut room = Bytes(2 * expert + expert / 2);
-    moe.place_experts(&GPU, &mut room).unwrap();
+    moe.place_experts(tiny.gguf(), &GPU, &mut room).unwrap();
     let placed: Vec<bool> = moe
         .experts
         .iter()
@@ -108,13 +108,27 @@ fn experts_go_to_the_gpu_in_order_while_they_fit() {
     assert_eq!(resident, placed.iter().map(|p| !p).collect::<Vec<_>>());
 }
 
+/// Experts are read onto the GPU from the model's files.
+#[test]
+fn an_expert_outside_the_models_files_does_not_go_to_the_gpu() {
+    let tiny = Reference::open("tiny.gguf");
+    let bytes = [0; 8];
+    let matrix = || Weights::Mapped(Matrix::new(GgmlType::BF16, &[2, 2], &bytes).unwrap());
+    let mut expert = Expert::new(matrix(), matrix(), matrix(), 0.0);
+    let mut room = Bytes(1000);
+    let error = expert.place(tiny.gguf(), &GPU, &mut room).unwrap_err();
+    assert!(matches!(error, GpuError::Read(_)), "{error}");
+    assert_eq!(room, Bytes(1000));
+}
+
 #[test]
 fn an_expert_of_a_type_without_a_kernel_stays_off_the_gpu() {
+    let tiny = Reference::open("tiny.gguf");
     let bytes = [0; 8];
     let matrix = || Weights::Mapped(Matrix::new(GgmlType::F16, &[2, 2], &bytes).unwrap());
     let mut expert = Expert::new(matrix(), matrix(), matrix(), 0.0);
     let mut room = Bytes(1000);
-    expert.place(&GPU, &mut room).unwrap();
+    expert.place(tiny.gguf(), &GPU, &mut room).unwrap();
     assert!(!format!("{expert:?}").contains("GpuMatrix"));
     assert_eq!(room, Bytes(1000));
 }
@@ -126,7 +140,8 @@ fn experts_on_the_gpu_give_the_references_outputs() {
     let reference = Reference::open("moe.gguf");
     for i in 0..config.layers.len() {
         let mut moe = mapped(&tiny, &config, i);
-        moe.place_experts(&GPU, &mut Bytes(usize::MAX)).unwrap();
+        moe.place_experts(tiny.gguf(), &GPU, &mut Bytes(usize::MAX))
+            .unwrap();
         let input = reference.floats(&format!("moe.{i}.input"));
         let mut out = vec![0.0; input.len()];
         moe.apply(&input, &mut out);

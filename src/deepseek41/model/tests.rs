@@ -131,7 +131,7 @@ fn routed_experts_fill_each_gpu_in_turn() {
     let expert = 3 * config.dim * config.moe.hidden * 2;
     let mut model = Model::build(tiny.gguf(), config, None).unwrap();
     let mut rooms = [(&gpus[0], Bytes(expert)), (&gpus[1], Bytes(2 * expert + 1))];
-    model.place_experts(&mut rooms).unwrap();
+    model.place_experts(tiny.gguf(), &mut rooms).unwrap();
     assert_eq!(rooms.map(|(_, room)| room), [Bytes(0), Bytes(1)]);
     model.read_in_experts(tiny.gguf()).unwrap();
     let shown = format!("{model:?}");

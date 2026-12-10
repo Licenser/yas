@@ -466,7 +466,7 @@ impl<'a> Loader<'a> {
         let Some(gpu) = self.gpu else {
             return Ok(Weights::Host(read_in(self.gguf, name, matrix)?));
         };
-        match gpu.matrix(&matrix) {
+        match gpu.read(self.gguf, &matrix) {
             Ok(copy) => Ok(Weights::Gpu(gpu, copy)),
             Err(GpuError::Unsupported(_)) => Ok(Weights::Host(read_in(self.gguf, name, matrix)?)),
             Err(source) => Err(LoadError::Gpu {

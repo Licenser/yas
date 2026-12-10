@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::gguf::GgmlType;
+use crate::gguf::{GgmlType, Gguf};
 use crate::matrix::Matrix;
 use crate::probes;
 use crate::quant::grids;
@@ -15,8 +15,8 @@ use cudarc::driver::{
 use cudarc::nvrtc::Ptx;
 use rayon::prelude::*;
 use std::ffi::CStr;
-use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::{fmt, io};
 
 /// The matrix kernels, compiled from `kernels/matrix.cu` by the build script.
 const MATRIX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matrix.fatbin"));
@@ -56,6 +56,8 @@ pub enum GpuError {
     Unsupported(GgmlType),
     #[error("a matrix of {rows} × {cols} is too large for the GPU's kernels")]
     TooLarge { rows: usize, cols: usize },
+    #[error("cannot read the matrix from the model's file: {0}")]
+    Read(#[from] io::Error),
 }
 
 /// A GPU, with a stream and the kernels loaded onto it.
@@ -224,7 +226,21 @@ impl Gpu {
     /// when its sizes exceed the kernels' integers, [`GpuError::Driver`] when the GPU cannot hold
     /// it.
     pub fn matrix(&self, matrix: &Matrix) -> Result<GpuMatrix, GpuError> {
-        self.staged(matrix, |part, stage| stage.copy_from_slice(part))
+        self.staged(matrix, |part, stage| {
+            stage.copy_from_slice(part);
+            Ok(())
+        })
+    }
+
+    /// Reads `matrix`, a tensor of `gguf`, from its file into GPU memory, its rows in the blocks
+    /// they are stored in.
+    ///
+    /// # Errors
+    ///
+    /// As [`Gpu::matrix`], and [`GpuError::Read`] when the file cannot be read or the matrix
+    /// lies outside `gguf`.
+    pub fn read(&self, gguf: &Gguf, matrix: &Matrix) -> Result<GpuMatrix, GpuError> {
+        self.staged(matrix, |part, stage| gguf.read(part, stage))
     }
 
     /// Copies `matrix` into GPU memory a stage at a time: `fill` writes the part of the matrix's
@@ -232,7 +248,7 @@ impl Gpu {
     fn staged(
         &self,
         matrix: &Matrix,
-        fill: impl Fn(&[u8], &mut [u8]) + Sync,
+        fill: impl Fn(&[u8], &mut [u8]) -> io::Result<()> + Sync,
     ) -> Result<GpuMatrix, GpuError> {
         let kind = matrix.kind();
         if self.matrix_kernel(kind).is_none() {
@@ -251,7 +267,7 @@ impl Gpu {
         for (at, part) in (0..).step_by(STAGE).zip(bytes.chunks(STAGE)) {
             let stage = &mut staging.next(self.stream.context())?[..part.len()];
             let pieces = stage.par_chunks_mut(PIECE).zip(part.par_chunks(PIECE));
-            pieces.for_each(|(stage, part)| fill(part, stage));
+            pieces.try_for_each(|(stage, part)| fill(part, stage))?;
             let mut to = copy.slice_mut(at..at + part.len());
             self.timed(c"upload", part.len(), || {
                 Ok(self.stream.memcpy_htod(&*stage, &mut to)?)

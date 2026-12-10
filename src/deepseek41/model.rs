@@ -76,7 +76,7 @@ impl<'a> Model<'a> {
         let mut model = Self::build(gguf, config, gpus.first())?;
         for gpu in gpus {
             let free = gpu.free().map_err(experts_failed(0))?;
-            model.place_experts(&mut [(gpu, Bytes(free.0.saturating_sub(SPARE.0)))])?;
+            model.place_experts(gguf, &mut [(gpu, Bytes(free.0.saturating_sub(SPARE.0)))])?;
         }
         model.read_in_experts(gguf)?;
         Ok(model)
@@ -135,14 +135,18 @@ impl<'a> Model<'a> {
         Ok(())
     }
 
-    /// Copies the routed experts still in the model's file onto each GPU of `rooms` in turn, from
-    /// the first layer on, while they fit in what is left of its room.
-    fn place_experts(&mut self, rooms: &mut [(&'a Gpu, Bytes)]) -> Result<(), LoadError> {
+    /// Reads the routed experts still in `gguf`'s files onto each GPU of `rooms` in turn, from the
+    /// first layer on, while they fit in what is left of its room.
+    fn place_experts(
+        &mut self,
+        gguf: &Gguf,
+        rooms: &mut [(&'a Gpu, Bytes)],
+    ) -> Result<(), LoadError> {
         for (gpu, room) in rooms {
             for block in &mut self.blocks {
                 block
                     .moe
-                    .place_experts(gpu, room)
+                    .place_experts(gguf, gpu, room)
                     .map_err(experts_failed(block.layer))?;
             }
         }

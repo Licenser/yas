@@ -1,10 +1,12 @@
 use super::{Gpu, GpuError, STAGE, Timing, monotonic_ns};
+use crate::deepseek41::fixture::Reference;
 use crate::gguf::GgmlType;
 use crate::matrix::Matrix;
 use half::{bf16, f16};
 use proptest::prelude::*;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
+use std::io;
 use std::sync::LazyLock;
 use std::thread;
 use std::time::Duration;
@@ -146,6 +148,34 @@ fn matrices_of_many_stages_copy_whole() {
         (got.len(), wrong),
         (bytes.len(), None),
         "the stage that differs"
+    );
+}
+
+#[test]
+fn tensors_read_onto_the_gpu_hold_the_bytes_of_their_files() {
+    let tiny = Reference::open("tiny.gguf");
+    for name in [
+        "token_embd.weight",
+        "blk.0.attn_q_a.weight",
+        "blk.2.ffn_gate_shexp.weight",
+        "output.weight",
+    ] {
+        let matrix = tiny.matrix(name);
+        let copy = GPU.read(tiny.gguf(), &matrix).unwrap();
+        let got = GPU.stream.clone_dtoh(&copy.bytes).unwrap();
+        assert_eq!(got.as_slice(), matrix.bytes(), "{name}");
+    }
+}
+
+#[test]
+fn matrices_outside_the_model_do_not_read_onto_the_gpu() {
+    let tiny = Reference::open("tiny.gguf");
+    let bytes = vec![0; 34];
+    let matrix = Matrix::new(GgmlType::Q8_0, &[32, 1], &bytes).unwrap();
+    let error = GPU.read(tiny.gguf(), &matrix).unwrap_err();
+    assert!(
+        matches!(&error, GpuError::Read(error) if error.kind() == io::ErrorKind::InvalidInput),
+        "{error}"
     );
 }
 
