@@ -1,6 +1,7 @@
 use super::{Expert, ExpertId, Moe, Router, score};
 use crate::deepseek41::config::{self, Config};
-use crate::deepseek41::fixture::{Reference, assert_close};
+use crate::deepseek41::fixture::{Reference, assert_close, onto};
+use crate::deepseek41::kernels::Kernels;
 use crate::deepseek41::load::Loader;
 use crate::gguf::GgmlType;
 use crate::gpu::Gpu;
@@ -109,6 +110,44 @@ fn experts_on_the_gpu_give_the_references_outputs() {
             2e-6,
             &format!("layer {i}"),
         );
+    }
+}
+
+/// An expert on the GPU gives the outputs it gives through the host, up to the rounding of `exp`.
+#[test]
+fn experts_run_on_the_gpu_as_through_the_host() {
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    let kernels = Kernels::new(&GPU).unwrap();
+    let dim = config.dim;
+    for i in [0, 5] {
+        let mut moe = layer(&tiny, &config, i);
+        let (always, routed) = moe.weights_mut();
+        for weights in always.chain(routed.flatten()) {
+            onto(weights, &GPU);
+        }
+        for (e, expert) in moe.experts.iter().take(3).chain([&moe.shared]).enumerate() {
+            for tokens in [1, 5] {
+                let x: Vec<f32> = (0..tokens * dim)
+                    .map(|j| f32::from(u8::try_from((j * 7 + e) % 13).unwrap()) / 4.0 - 1.5)
+                    .collect();
+                let weights: Vec<f32> = (1..=tokens)
+                    .map(|t| f32::from(u8::try_from(t).unwrap()) / 4.0)
+                    .collect();
+                let mut want = vec![0.0; x.len()];
+                expert.apply(&x, &weights, &mut want);
+                let weights = GPU.upload(&weights).unwrap();
+                let got =
+                    expert.apply_on_gpu(&kernels, &GPU.upload(&x).unwrap(), &weights.slice(..));
+                let got = GPU.download(&got.unwrap()).unwrap();
+                assert_close(
+                    &got,
+                    &want,
+                    1e-6,
+                    &format!("layer {i} expert {e}, {tokens} tokens"),
+                );
+            }
+        }
     }
 }
 

@@ -5,8 +5,11 @@
 mod tests;
 
 use crate::deepseek41::config;
+use crate::deepseek41::kernels::Kernels;
+use crate::gpu::GpuError;
 use crate::probes;
 use crate::weights::Weights;
+use cudarc::driver::{CudaSlice, CudaView};
 
 /// An expert's index within its layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -157,6 +160,34 @@ impl<'a> Expert<'a> {
         self.up.apply(x, &mut up);
         activate(&mut gate, &up, weights, self.limit);
         self.down.apply(&gate, out);
+    }
+
+    /// [`Expert::apply`] for the tokens of `x` on the GPU of `kernels`, with `weights` there;
+    /// gives their outputs there.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when a GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `x` is not a token per weight.
+    pub fn apply_on_gpu(
+        &self,
+        kernels: &Kernels,
+        x: &CudaSlice<f32>,
+        weights: &CudaView<f32>,
+    ) -> Result<CudaSlice<f32>, GpuError> {
+        let gpu = kernels.gpu;
+        assert_eq!(
+            x.len(),
+            weights.len() * self.gate.cols(),
+            "a token per weight"
+        );
+        let mut gate = self.gate.apply_on_gpu(gpu, x)?;
+        let up = self.up.apply_on_gpu(gpu, x)?;
+        kernels.activate(&mut gate, &up, weights, self.limit)?;
+        self.down.apply_on_gpu(gpu, &gate)
     }
 }
 
