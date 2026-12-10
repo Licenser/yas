@@ -23,13 +23,19 @@ thread_local! {
 /// `rows` rows of `cols` values, each row a run of whole blocks of one type.
 #[derive(Clone, Copy)]
 pub struct Matrix<'a> {
+    layout: Layout,
+    bytes: &'a [u8],
+}
+
+/// How a matrix's rows are laid out in its bytes, and how they multiply.
+#[derive(Clone, Copy)]
+struct Layout {
     kind: GgmlType,
     decode: Decode,
     product: Option<Product>,
     rows: usize,
     cols: usize,
     row_bytes: usize,
-    bytes: &'a [u8],
 }
 
 /// Why bytes do not form a matrix.
@@ -80,8 +86,11 @@ impl<'a> Matrix<'a> {
         let (all, rows) = Self::tall(kind, dims, cols, rows, count, bytes)?;
         Ok(all
             .bytes
-            .chunks_exact(rows * all.row_bytes)
-            .map(|bytes| Self { rows, bytes, ..all })
+            .chunks_exact(rows * all.layout.row_bytes)
+            .map(|bytes| Self {
+                layout: Layout { rows, ..all.layout },
+                bytes,
+            })
             .collect())
     }
 
@@ -115,12 +124,14 @@ impl<'a> Matrix<'a> {
             return Err(length());
         }
         let all = Self {
-            kind,
-            decode,
-            product: int8::product(kind),
-            rows: total,
-            cols: blocks * layout.block,
-            row_bytes,
+            layout: Layout {
+                kind,
+                decode,
+                product: int8::product(kind),
+                rows: total,
+                cols: blocks * layout.block,
+                row_bytes,
+            },
             bytes,
         };
         Ok((all, rows))
@@ -129,19 +140,19 @@ impl<'a> Matrix<'a> {
     /// How many outputs a token gets.
     #[must_use]
     pub fn rows(&self) -> usize {
-        self.rows
+        self.layout.rows
     }
 
     /// How many inputs a token gives.
     #[must_use]
     pub fn cols(&self) -> usize {
-        self.cols
+        self.layout.cols
     }
 
     /// The type of the matrix's values.
     #[must_use]
     pub fn kind(&self) -> GgmlType {
-        self.kind
+        self.layout.kind
     }
 
     /// The matrix's rows as they are stored, one after another.
@@ -156,10 +167,15 @@ impl<'a> Matrix<'a> {
     ///
     /// When `row` is out of range or `out` does not hold `cols` values.
     pub fn row(&self, row: usize, out: &mut [f32]) {
-        assert!(row < self.rows, "row {row} of {}", self.rows);
-        assert_eq!(out.len(), self.cols, "a row holds {} values", self.cols);
-        let start = row * self.row_bytes;
-        (self.decode)(&self.bytes[start..start + self.row_bytes], out);
+        assert!(row < self.layout.rows, "row {row} of {}", self.layout.rows);
+        assert_eq!(
+            out.len(),
+            self.layout.cols,
+            "a row holds {} values",
+            self.layout.cols
+        );
+        let start = row * self.layout.row_bytes;
+        (self.layout.decode)(&self.bytes[start..start + self.layout.row_bytes], out);
     }
 
     /// Multiplies each token in `x`, `cols` values each, by the matrix into `out`, `rows` each;
@@ -170,10 +186,19 @@ impl<'a> Matrix<'a> {
     ///
     /// When `x` is not whole tokens or `out` does not hold one output per token.
     pub fn apply(&self, x: &[f32], out: &mut [f32]) {
-        assert!(x.len().is_multiple_of(self.cols), "tokens of {}", self.cols);
-        let tokens = x.len() / self.cols;
-        assert_eq!(out.len(), tokens * self.rows, "{tokens} outputs");
-        probes::matrix_start(self.rows, self.cols, tokens, self.rows * self.row_bytes);
+        assert!(
+            x.len().is_multiple_of(self.layout.cols),
+            "tokens of {}",
+            self.layout.cols
+        );
+        let tokens = x.len() / self.layout.cols;
+        assert_eq!(out.len(), tokens * self.layout.rows, "{tokens} outputs");
+        probes::matrix_start(
+            self.layout.rows,
+            self.layout.cols,
+            tokens,
+            self.layout.rows * self.layout.row_bytes,
+        );
         if tokens == 1 {
             self.by_row(x, out);
         } else {
@@ -181,30 +206,30 @@ impl<'a> Matrix<'a> {
             self.by_row(x, &mut by_row);
             for (r, products) in by_row.chunks_exact(tokens).enumerate() {
                 for (t, &product) in products.iter().enumerate() {
-                    out[t * self.rows + r] = product;
+                    out[t * self.layout.rows + r] = product;
                 }
             }
         }
-        probes::matrix_done(self.rows);
+        probes::matrix_done(self.layout.rows);
     }
 
     /// Fills `out` with each row's products, one per token.
     fn by_row(&self, x: &[f32], out: &mut [f32]) {
-        if let Some(product) = self.product {
-            let tokens: Vec<Q8Token> = x.chunks_exact(self.cols).map(Q8Token::new).collect();
+        if let Some(product) = self.layout.product {
+            let tokens: Vec<Q8Token> = x.chunks_exact(self.layout.cols).map(Q8Token::new).collect();
             self.in_tasks(tokens.len(), out, |r, products| {
                 product(
-                    &self.bytes[r * self.row_bytes..(r + 1) * self.row_bytes],
+                    &self.bytes[r * self.layout.row_bytes..(r + 1) * self.layout.row_bytes],
                     &tokens,
                     products,
                 );
             });
         } else {
-            self.in_tasks(x.len() / self.cols, out, |r, products| {
+            self.in_tasks(x.len() / self.layout.cols, out, |r, products| {
                 ROW.with_borrow_mut(|row| {
-                    row.resize(self.cols, 0.0);
+                    row.resize(self.layout.cols, 0.0);
                     self.row(r, row);
-                    for (out, token) in products.iter_mut().zip(x.chunks_exact(self.cols)) {
+                    for (out, token) in products.iter_mut().zip(x.chunks_exact(self.layout.cols)) {
                         *out = dot(row, token);
                     }
                 });
@@ -221,13 +246,14 @@ impl<'a> Matrix<'a> {
         products: impl Fn(usize, &mut [f32]) + Sync,
     ) {
         let rows_per_task = self
+            .layout
             .rows
             .div_ceil(rayon::current_num_threads() * TASKS_PER_THREAD);
         out.par_chunks_mut(rows_per_task * tokens)
             .enumerate()
             .for_each(|(task, out)| {
                 let (first, count) = (task * rows_per_task, out.len() / tokens);
-                probes::rows_start(first, count, count * self.row_bytes);
+                probes::rows_start(first, count, count * self.layout.row_bytes);
                 for (i, out) in out.chunks_exact_mut(tokens).enumerate() {
                     products(first + i, out);
                 }
@@ -239,9 +265,9 @@ impl<'a> Matrix<'a> {
 impl fmt::Debug for Matrix<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Matrix")
-            .field("kind", &self.kind)
-            .field("rows", &self.rows)
-            .field("cols", &self.cols)
+            .field("kind", &self.layout.kind)
+            .field("rows", &self.layout.rows)
+            .field("cols", &self.layout.cols)
             .finish_non_exhaustive()
     }
 }
