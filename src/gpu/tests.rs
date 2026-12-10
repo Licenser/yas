@@ -81,7 +81,9 @@ proptest! {
     #[test]
     fn products_match_the_cpus(
         kind in kind(),
-        (rows, wanted, tokens) in (1..300_usize, 1..300_usize, 1..5_usize),
+        (rows, wanted) in (1..300_usize, 1..300_usize),
+        // Decoding multiplies a single token, so half the cases do.
+        tokens in prop_oneof![Just(1_usize), 2..20_usize],
         seed in any::<u64>(),
     ) {
         let block = kind.layout().unwrap().block;
@@ -98,13 +100,15 @@ proptest! {
         // magnitude of the exact sum; the decoding rounds twice more at most.
         let roundings = f64::from(u32::try_from(cols + 2).unwrap()) * f64::from(f32::EPSILON);
         let mut row = vec![0.0; cols];
-        for (i, (got, want)) in got.iter().zip(&want).enumerate() {
-            let (t, r) = (i / rows, i % rows);
+        for r in 0..rows {
             matrix.row(r, &mut row);
-            let products = row.iter().zip(&x[t * cols..]);
-            let magnitude: f64 = products.map(|(w, x)| f64::from((w * x).abs())).sum();
-            let off = f64::from((got - want).abs());
-            prop_assert!(off <= roundings * magnitude, "{i}: {got} against {want}");
+            for (t, token) in x.chunks_exact(cols).enumerate() {
+                let (got, want) = (got[t * rows + r], want[t * rows + r]);
+                let products = row.iter().zip(token);
+                let magnitude: f64 = products.map(|(w, x)| f64::from((w * x).abs())).sum();
+                let off = f64::from((got - want).abs());
+                prop_assert!(off <= roundings * magnitude, "{t}, {r}: {got} against {want}");
+            }
         }
     }
 }

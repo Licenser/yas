@@ -18,22 +18,58 @@ __device__ __forceinline__ float from_bf16(uint16_t bits) {
     return __uint_as_float(static_cast<uint32_t>(bits) << 16);
 }
 
+// Tokens a warp multiplies its row with at once, each value decoded once for all of them.
+constexpr int TOKENS = 8;
+
+// Writes `N` tokens' products with this warp's row; `N` is known when compiling, so the sums stay
+// in registers and the loop over columns unrolls.
+template <int N, typename Row>
+__device__ __forceinline__ void some_products(Row value, int row, const float* x, float* out,
+                                              int rows, int cols) {
+    const int lane = threadIdx.x % 32;
+    float sums[N] = {};
+    for (int col = lane; col < cols; col += 32) {
+        const float w = value(col);
+#pragma unroll
+        for (int t = 0; t < N; ++t) {
+            sums[t] += w * x[static_cast<size_t>(t) * cols + col];
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < N; ++t) {
+        const float sum = warp_sum(sums[t]);
+        if (lane == 0) {
+            out[static_cast<size_t>(t) * rows + row] = sum;
+        }
+    }
+}
+
+// Writes `count` tokens' products, `count` from 1 to `N`.
+template <int N, typename Row>
+__device__ __forceinline__ void counted_products(int count, Row value, int row, const float* x,
+                                                 float* out, int rows, int cols) {
+    if constexpr (N > 1) {
+        if (count < N) {
+            counted_products<N - 1>(count, value, row, x, out, rows, cols);
+            return;
+        }
+    }
+    some_products<N>(value, row, x, out, rows, cols);
+}
+
 // Writes each token's product with this warp's row into `out`, a token's outputs after another's;
 // `value(col)` decodes the row's value in column `col`.
 template <typename Row>
 __device__ void products(Row value, int row, const float* x, float* out, int rows, int cols,
                          int tokens) {
-    const int lane = threadIdx.x % 32;
-    for (int t = 0; t < tokens; ++t) {
-        const float* token = x + static_cast<size_t>(t) * cols;
-        float sum = 0.0f;
-        for (int col = lane; col < cols; col += 32) {
-            sum += value(col) * token[col];
-        }
-        sum = warp_sum(sum);
-        if (lane == 0) {
-            out[static_cast<size_t>(t) * rows + row] = sum;
-        }
+    if (tokens == 1) {
+        some_products<1>(value, row, x, out, rows, cols);
+        return;
+    }
+    for (int first = 0; first < tokens; first += TOKENS) {
+        counted_products<TOKENS>(min(TOKENS, tokens - first), value, row,
+                                 x + static_cast<size_t>(first) * cols,
+                                 out + static_cast<size_t>(first) * rows, rows, cols);
     }
 }
 
