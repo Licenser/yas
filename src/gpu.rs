@@ -620,6 +620,20 @@ fn le_bytes(words: &[u64]) -> Vec<u8> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Bytes(pub usize);
 
+impl Bytes {
+    /// `count` mebibytes.
+    #[must_use]
+    pub const fn mib(count: usize) -> Self {
+        Self(count << 20)
+    }
+
+    /// `count` gibibytes.
+    #[must_use]
+    pub const fn gib(count: usize) -> Self {
+        Self(count << 30)
+    }
+}
+
 /// Events that record the time the GPU reaches them.
 const TIMED: Option<CUevent_flags> = Some(CUevent_flags::CU_EVENT_DEFAULT);
 

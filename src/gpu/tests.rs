@@ -1,4 +1,4 @@
-use super::{Gpu, GpuError, STAGE, Timing, monotonic_ns};
+use super::{Bytes, Gpu, GpuError, STAGE, Timing, monotonic_ns};
 use crate::deepseek41::fixture::Reference;
 use crate::gguf::GgmlType;
 use crate::matrix::Matrix;
@@ -369,4 +369,11 @@ fn spans_are_reported_once() {
         "the next work is timed from an anchor of its own"
     );
     assert!(timing.spans().unwrap().is_empty());
+}
+
+/// A mebibyte is 2^20 bytes and a gibibyte 2^30.
+#[test]
+fn binary_units_count_bytes() {
+    assert_eq!(Bytes::mib(3), Bytes(3 * 1024 * 1024));
+    assert_eq!(Bytes::gib(2), Bytes::mib(2048));
 }

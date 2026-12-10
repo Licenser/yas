@@ -75,7 +75,7 @@ struct Pending {
 }
 
 /// GPU memory the routed experts leave free, for the tokens and products of each multiplication.
-const SPARE: Bytes = Bytes(2 << 30);
+const SPARE: Bytes = Bytes::gib(2);
 
 /// One layer: the engram's lookup where the layer has one, then attention and the experts, each
 /// between hyper-connections.
