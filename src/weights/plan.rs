@@ -135,8 +135,8 @@ impl<'a> Plan<'a> {
         let mut region = Region::new(&in_memory).map_err(ReadError::Memory)?;
         let pinning = gpus.first().copied();
         let reads = Reads::new(&pieces, sizes);
-        // Two buffers a reader, so it reads into one while the other's parts go to their places.
-        let mut buffers = (0..2 * readers.0.get())
+        // A buffer a reader, and one more whose parts go to their places meanwhile.
+        let mut buffers = (0..=readers.0.get())
             .map(|_| Buffer::new(pinning, reads.buffer()))
             .collect::<Result<Vec<_>, _>>()?;
         let bytes = (buffers.iter_mut())
