@@ -758,6 +758,12 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
                             int rows, int cols) {                                                                \
         const int* tile = tiles + 3 * blockIdx.y;                                                                \
         int8_products<Levels, 32>(matrices[tile[0]], x, out, rows, cols, tile[1], tile[2]);                      \
+    }                                                                                                            \
+    extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
+        int8_grouped_##name##_128(const Levels::Block* const* matrices, const int* tiles, const uint8_t* x,       \
+                                  float* out, int rows, int cols) {                                              \
+        const int* tile = tiles + 3 * blockIdx.y;                                                                \
+        int8_products<Levels, 128>(matrices[tile[0]], x, out, rows, cols, tile[1], tile[2]);                     \
     }
 
 INT8_PRODUCTS(iq2_xxs, Iq2XxsLevels)

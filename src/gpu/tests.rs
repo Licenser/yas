@@ -263,7 +263,7 @@ fn chunks_of_every_int8_type_are_the_decoded_dot_products() {
 }
 
 /// Matrices of several types multiplied together each give the products they give alone, for
-/// spans of one token, none, and more than a tile.
+/// spans of one token, none, more than a narrow tile and more than a wide one.
 fn grouped_products_are_each_matrixs_own(rng: &mut StdRng) {
     let (rows, cols) = (130, 256);
     let kinds = [
@@ -273,6 +273,7 @@ fn grouped_products_are_each_matrixs_own(rng: &mut StdRng) {
         GgmlType::Q5_K,
         GgmlType::Q6_K,
         GgmlType::Q8_0,
+        GgmlType::IQ2_XS,
     ];
     let matrices: Vec<Vec<u8>> = (kinds.iter())
         .map(|&kind| drawn(kind, rows, cols, rng))
@@ -280,8 +281,16 @@ fn grouped_products_are_each_matrixs_own(rng: &mut StdRng) {
     let matrices: Vec<Matrix> = (kinds.iter().zip(&matrices))
         .map(|(&kind, bytes)| Matrix::new(kind, &[cols as u64, rows as u64], bytes).unwrap())
         .collect();
-    let spans = [(0, 1), (1, 20), (21, 0), (21, 40), (61, 33), (94, 2)];
-    let tokens = 96;
+    let spans = [
+        (0, 1),
+        (1, 20),
+        (21, 0),
+        (21, 40),
+        (61, 33),
+        (94, 2),
+        (96, 130),
+    ];
+    let tokens = 226;
     let x: Vec<f32> = (0..tokens * cols)
         .map(|_| rng.random_range(-1.0..1.0))
         .collect();
