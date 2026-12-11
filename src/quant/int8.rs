@@ -178,7 +178,8 @@ unsafe fn products<S: Simd, const B: usize>(
 ) {
     if let ([token], [out]) = (tokens, &mut *out) {
         // SAFETY: the CPU has `S`'s instruction set.
-        *out = unsafe { single(row, token, &scale, &decode) };
+        // Moved in, so each closure inlines into the instruction set's wrapper.
+        *out = unsafe { single(row, token, scale, decode) };
         return;
     }
     let (blocks, _) = row.as_chunks::<B>();
