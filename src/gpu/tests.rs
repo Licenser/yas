@@ -264,6 +264,27 @@ fn chunks_of_every_int8_type_are_the_decoded_dot_products() {
     grouped_products_are_each_matrixs_own(&mut rng);
 }
 
+/// A single token of the experts' types multiplies in int8 and gives the decoded rows' dot products
+/// with the token rounded to int8, whether its row leaves lanes idle or takes them several steps.
+#[test]
+fn single_tokens_of_the_experts_types_are_int8_dot_products() {
+    let mut rng = StdRng::seed_from_u64(8);
+    let kinds = [GgmlType::IQ2_XXS, GgmlType::IQ2_XS, GgmlType::IQ1_M];
+    let shapes = [(13, 256), (130, 2304), (9, 5120)];
+    for (kind, (rows, cols)) in kinds.into_iter().flat_map(|k| shapes.map(|s| (k, s))) {
+        assert!(GPU.multiplies_in_int8(kind, 1, cols), "{kind:?} in int8");
+        let bytes = drawn(kind, rows, cols, &mut rng);
+        let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
+        let x: Vec<f32> = (0..cols).map(|_| rng.random_range(-1.0..1.0)).collect();
+        let off = off_from_decoded(&matrix, &x, &on_gpu(&matrix, &x));
+        assert!(
+            off.is_none(),
+            "{kind:?}, {rows} x {cols}: {}",
+            off.unwrap_or_default()
+        );
+    }
+}
+
 /// Grouped products that read the int8 rows a list names give the products of those rows gathered
 /// in its order, the rows repeated and out of order.
 #[test]

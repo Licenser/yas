@@ -821,6 +821,59 @@ struct Q8_0Levels {
     }
 };
 
+// Rows a block of the single-token int8 kernels multiplies, a warp each.
+constexpr int SINGLE_ROWS = 8;
+
+// Block of `SINGLE_ROWS` warps, a warp per row: the products of the matrix's rows with one token's
+// int8 row `x`, into `out`. Each lane decodes 64 columns a step, every 32nd step, and adds their
+// levels' dot product with the token's, a scale's worth at a time, times both scales.
+template <typename Levels>
+__device__ __forceinline__ void single_products(const typename Levels::Block* w, const uint8_t* x, float* out,
+                                                int rows, int cols) {
+    constexpr int SCALE = Levels::SCALE, SCALES = 64 / SCALE;
+    const int row = blockIdx.x * SINGLE_ROWS + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (row >= rows) {
+        return;
+    }
+    const typename Levels::Block* blocks = w + static_cast<size_t>(row) * (cols / Levels::VALUES);
+    const float* x_scales = reinterpret_cast<const float*>(x + cols);
+    const float* x_sums = x_scales + cols / 32;
+    float sum = 0.0f;
+    for (int col = 64 * lane; col < cols; col += 64 * 32) {
+        int q[16];
+        float d[SCALES], m[SCALES];
+        Levels::decode(blocks, col, q, d, m);
+        // The token's 64 levels from `col`, 16-aligned as `col` is a multiple of 64.
+        const int4* quads = reinterpret_cast<const int4*>(x + col);
+        int levels[16];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int4 quad = quads[i];
+            levels[4 * i] = quad.x;
+            levels[4 * i + 1] = quad.y;
+            levels[4 * i + 2] = quad.z;
+            levels[4 * i + 3] = quad.w;
+        }
+#pragma unroll
+        for (int h = 0; h < SCALES; ++h) {
+            int dot = 0;
+#pragma unroll
+            for (int k = 0; k < SCALE / 4; ++k) {
+                dot = __dp4a(q[h * SCALE / 4 + k], levels[h * SCALE / 4 + k], dot);
+            }
+            const int group = (col + h * SCALE) / 32;
+            sum = fmaf(static_cast<float>(dot) * x_scales[group], d[h], sum);
+            if constexpr (Levels::MINIMUMS) {
+                sum = fmaf(-x_sums[group], m[h], sum);
+            }
+        }
+    }
+    sum = warp_sum(sum);
+    if (lane == 0) {
+        out[row] = sum;
+    }
+}
+
 #if __CUDA_ARCH__ >= 800
 // Bytes between rows of 128 levels in shared memory: the padding spreads a warp's reads over the banks.
 constexpr int TILE_STRIDE = 144;
@@ -978,6 +1031,10 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
 // Each tile of the grouped kernels is three ints: the matrix of `matrices`, its first token and its count;
 // token `i` reads int8 row `x_rows[i]` of `x`, or row `i` without a list.
 #define INT8_PRODUCTS(name, Levels)                                                                              \
+    extern "C" __global__ void __launch_bounds__(SINGLE_ROWS * 32)                                               \
+        int8_##name##_1(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols) {              \
+        single_products<Levels>(w, x, out, rows, cols);                                                          \
+    }                                                                                                            \
     extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
         int8_##name(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols, int tokens) {      \
         const int first = blockIdx.y * 128;                                                                      \
