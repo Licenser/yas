@@ -6,7 +6,7 @@ mod tests;
 
 use crate::deepseek41::config;
 use crate::deepseek41::kernels::Kernels;
-use crate::gpu::{CopyMemory, Gpu, GpuError, GpuMatrix};
+use crate::gpu::{CopyMemory, Gpu, GpuError, GpuMatrix, int8_row_bytes};
 
 use crate::matrix::Resident;
 use crate::matrix::{Job, Matrix, Tokens, multiply_all};
@@ -229,7 +229,7 @@ impl<'a> Expert<'a> {
         );
         let mut gate = self.gate.apply_on_gpu(gpu, x)?;
         let up = self.up.apply_on_gpu(gpu, x)?;
-        kernels.activate(&mut gate, &up, weights, self.limit)?;
+        kernels.activate(&mut gate.slice_mut(..), &up.slice(..), weights, self.limit)?;
         self.down.apply_on_gpu(gpu, &gate)
     }
 
@@ -505,8 +505,9 @@ impl<'a> Moe<'a> {
         let (rows, weights) = (gpu.upload(&rows)?, gpu.upload(&weights)?);
         let ones = gpu.upload(&vec![1.0; tokens])?;
         let mut out = self.shared.apply_on_gpu(kernels, x, &ones.slice(..))?;
+        let capacity = picks.len();
         if !resident.is_empty() {
-            self.grouped_on_gpu(kernels, x, &resident, on, &mut out)?;
+            self.grouped_on_gpu(kernels, x, &resident, capacity, on, &mut out)?;
         }
         let mut copies = here.iter().map(|group| {
             let expert = &self.experts[group[0].0.0];
@@ -539,12 +540,14 @@ impl<'a> Moe<'a> {
     }
 
     /// Adds into `out` the weighted outputs of the experts on the GPU of `groups`, each an
-    /// expert's picks, with a launch for each step and type of matrix.
+    /// expert's picks, with a launch for each step and type of matrix, in buffers for `capacity`
+    /// picks.
     fn grouped_on_gpu<'e>(
         &self,
         kernels: &Kernels,
         x: &CudaSlice<f32>,
         groups: &[&[Pick]],
+        capacity: usize,
         on: impl Fn(ExpertId) -> &'e Expert<'e>,
         out: &mut CudaSlice<f32>,
     ) -> Result<(), GpuError> {
@@ -575,21 +578,37 @@ impl<'a> Moe<'a> {
                     .take(most)
             })
             .collect();
+        let count = rows.len();
+        let capacity = capacity.max(count);
         let (rows, weights) = (gpu.upload(&rows)?, gpu.upload(&weights)?);
         let inputs = kernels.gather_rows(x, &rows.slice(..), dim)?;
         let rounded = gpu.rounded_to_int8(&inputs, dim)?;
         let hidden = matrices[0][0].rows();
+        // Buffers of one size whatever the count, so the pool takes back the same blocks.
         let step = |which: usize, rounded: &CudaSlice<u8>, width: usize| {
-            let mut products = gpu.zeros(rows.len() * width)?;
+            // SAFETY: the products write the first `count` rows; only those are read.
+            let mut products = unsafe { gpu.unwritten::<f32>(capacity * width) }?;
             let each: Vec<&GpuMatrix> = matrices.iter().map(|m| m[which]).collect();
             gpu.grouped_products(&each, &spans, rounded, &mut products)?;
             Ok::<_, GpuError>(products)
         };
         let mut gate = step(0, &rounded, hidden)?;
         let up = step(1, &rounded, hidden)?;
-        kernels.activate(&mut gate, &up, &weights.slice(..), limit)?;
-        let rounded = gpu.rounded_to_int8(&gate, hidden)?;
-        let products = step(2, &rounded, dim)?;
+        let ups = up.slice(..count * hidden);
+        kernels.activate(
+            &mut gate.slice_mut(..count * hidden),
+            &ups,
+            &weights.slice(..),
+            limit,
+        )?;
+        // SAFETY: the rounding writes the first `count` rows; only those are read.
+        let mut activated = unsafe { gpu.unwritten::<u8>(capacity * int8_row_bytes(hidden)) }?;
+        gpu.round_to_int8(
+            &gate.slice(..count * hidden),
+            hidden,
+            &mut activated.slice_mut(..),
+        )?;
+        let products = step(2, &activated, dim)?;
         kernels.add_picks(&products, &gpu.upload(&picks)?, out, most)
     }
 

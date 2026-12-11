@@ -182,6 +182,11 @@ const INLINE_PIECE: usize = 64 << 10;
 /// The most bytes an upload sends in pieces of [`INLINE_PIECE`].
 const INLINE_UPLOADS: usize = 32 << 20;
 
+/// Bytes of a token's int8 row of `cols` values: the levels, then a scale and a sum to each group.
+pub(crate) fn int8_row_bytes(cols: usize) -> usize {
+    cols + cols / INT8_GROUP * 2 * size_of::<f32>()
+}
+
 /// What a matrix's bytes on the GPU start at a multiple of: the kernels read blocks in loads of up
 /// to this many bytes.
 pub(crate) const MATRIX_ALIGN: usize = 16;
@@ -431,10 +436,33 @@ impl Gpu {
         cols: usize,
     ) -> Result<CudaSlice<u8>, GpuError> {
         let tokens = x.len() / cols;
-        let too_large = || GpuError::TooLarge { rows: 0, cols };
-        let row_bytes = cols + cols / INT8_GROUP * 2 * size_of::<f32>();
         // SAFETY: the rounding below writes every byte before anything reads them.
-        let mut rounded = unsafe { self.stream.alloc::<u8>(tokens * row_bytes) }?;
+        let mut rounded = unsafe { self.stream.alloc::<u8>(tokens * int8_row_bytes(cols)) }?;
+        self.round_to_int8(&x.slice(..), cols, &mut rounded.slice_mut(..))?;
+        Ok(rounded)
+    }
+
+    /// Rounds the tokens of `x`, each `cols` floats, into their int8 rows at the start of
+    /// `rounded`, as [`Gpu::rounded_to_int8`] gives them.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub(crate) fn round_to_int8(
+        &self,
+        x: &CudaView<f32>,
+        cols: usize,
+        rounded: &mut CudaViewMut<u8>,
+    ) -> Result<(), GpuError> {
+        let tokens = x.len() / cols;
+        assert!(
+            rounded.len() >= tokens * int8_row_bytes(cols),
+            "an int8 row per token"
+        );
+        if tokens == 0 {
+            return Ok(());
+        }
+        let too_large = || GpuError::TooLarge { rows: 0, cols };
         let groups = u32::try_from(cols / INT8_GROUP).map_err(|_| too_large())?;
         let count = u32::try_from(tokens).map_err(|_| too_large())?;
         let config = LaunchConfig {
@@ -444,14 +472,13 @@ impl Gpu {
         };
         let cols = i32::try_from(cols).map_err(|_| too_large())?;
         let mut launch = self.stream.launch_builder(&self.round_to_int8);
-        launch.arg(&mut rounded).arg(x).arg(&cols);
+        launch.arg(rounded).arg(x).arg(&cols);
         self.timed(c"round_to_int8", x.len() * size_of::<f32>(), || {
             // SAFETY: the kernel reads `tokens` tokens of `cols` floats from `x` and writes each
             // token's int8 row to `rounded`, which holds `tokens` of them.
             unsafe { launch.launch(config) }?;
             Ok(())
-        })?;
-        Ok(rounded)
+        })
     }
 
     /// Multiplies each of `matrices`, all of one shape, with its span of the int8 rows in
@@ -606,6 +633,40 @@ impl Gpu {
         self.timed(c"upload", size_of_val(values), || {
             Ok(self.stream.memcpy_htod(values, &mut place)?)
         })
+    }
+
+    /// `len` values in GPU memory, as they happen to be.
+    ///
+    /// # Safety
+    ///
+    /// The work queued next writes each value before any work reads it.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold them.
+    pub(crate) unsafe fn unwritten<T: DeviceRepr>(
+        &self,
+        len: usize,
+    ) -> Result<CudaSlice<T>, GpuError> {
+        // SAFETY: the caller writes each value before reading it.
+        let memory = unsafe { self.stream.alloc(len) }?;
+        // Tests read a value left unwritten as NaN.
+        #[cfg(test)]
+        let memory = self.all_ones(memory)?;
+        Ok(memory)
+    }
+
+    /// `memory` with every bit set.
+    #[cfg(test)]
+    fn all_ones<T>(&self, mut memory: CudaSlice<T>) -> Result<CudaSlice<T>, GpuError> {
+        use cudarc::driver::DevicePtrMut;
+        let bytes = memory.num_bytes();
+        {
+            let (at, _written) = memory.device_ptr_mut(&self.stream);
+            // SAFETY: the bytes lie within the allocation.
+            unsafe { result::memset_d8_async(at, 0xFF, bytes, self.stream.cu_stream()) }?;
+        }
+        Ok(memory)
     }
 
     /// `len` zeros in GPU memory.

@@ -453,7 +453,8 @@ proptest! {
         activate(&mut want, &up, &weights, limit);
         let mut got = GPU.upload(&gate).unwrap();
         let weights = GPU.upload(&weights).unwrap();
-        KERNELS.activate(&mut got, &GPU.upload(&up).unwrap(), &weights.slice(..), limit).unwrap();
+        let up = GPU.upload(&up).unwrap();
+        KERNELS.activate(&mut got.slice_mut(..), &up.slice(..), &weights.slice(..), limit).unwrap();
         assert_close(&GPU.download(&got).unwrap(), &want, 1e-6, "activations");
     }
 

@@ -1059,8 +1059,8 @@ impl<'g> Kernels<'g> {
     /// When `gate` and `up` differ in length or are not a row per weight.
     pub fn activate(
         &self,
-        gate: &mut CudaSlice<f32>,
-        up: &CudaSlice<f32>,
+        gate: &mut CudaViewMut<f32>,
+        up: &CudaView<f32>,
         weights: &CudaView<f32>,
         limit: f32,
     ) -> Result<(), GpuError> {
