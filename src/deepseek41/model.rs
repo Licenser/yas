@@ -487,9 +487,11 @@ impl<'a> Model<'a> {
             // A large pass's streamed experts are copied a layer ahead, beside the work before them.
             let prefetched = match next.take() {
                 Some(prefetched) => Some(prefetched),
-                None if kept >= PREFETCH_TOKENS => {
-                    Some(block.moe.prefetch(gpu, &mut copies[i % 2])?)
-                }
+                None if kept >= PREFETCH_TOKENS => Some(block.moe.prefetch(
+                    gpu,
+                    block.moe.streamed(gpu),
+                    &mut copies[i % 2],
+                )?),
                 None => None,
             };
             if let Some(engram) = &block.engram {
@@ -516,7 +518,11 @@ impl<'a> Model<'a> {
             if let Some(following) = self.blocks.get(i + 1)
                 && reaching(&self.config, following.layer, ahead).min(kept) >= PREFETCH_TOKENS
             {
-                next = Some(following.moe.prefetch(gpu, &mut copies[(i + 1) % 2])?);
+                next = Some(following.moe.prefetch(
+                    gpu,
+                    following.moe.streamed(gpu),
+                    &mut copies[(i + 1) % 2],
+                )?);
             }
         }
         probes::head_start();

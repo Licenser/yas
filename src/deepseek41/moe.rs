@@ -14,6 +14,7 @@ use crate::probes;
 use crate::weights::Weights;
 use cudarc::driver::{CudaSlice, CudaView};
 use rayon::prelude::*;
+use std::ptr;
 use std::sync::OnceLock;
 
 /// An expert's index within its layer.
@@ -316,14 +317,22 @@ pub(crate) fn activate(gate: &mut [f32], up: &[f32], weights: &[f32], limit: f32
 /// being copied to the GPU.
 const HOST_TOKENS: usize = 4;
 
-/// Copies on a GPU of the experts of a layer that stream there, queued ahead of the layer, by id.
+/// Copies on a GPU of experts of a layer that stream there, by id.
 #[derive(Debug)]
 pub struct Prefetched<'g> {
     experts: Vec<Option<Expert<'g>>>,
 }
 
 impl<'a> Moe<'a> {
-    /// Copies of the layer's experts that stream to `gpu`, queued on its copies into `memory`.
+    /// The layer's experts that stream to `gpu`.
+    pub fn streamed(&self, gpu: &Gpu) -> impl Iterator<Item = ExpertId> {
+        (self.experts.iter().enumerate())
+            .filter(|(_, expert)| !expert.is_on(gpu) && expert.streams_to(gpu))
+            .map(|(id, _)| ExpertId(id))
+    }
+
+    /// Copies on `gpu` of the experts `ids`, which stream there, queued on its copies into
+    /// `memory`.
     ///
     /// # Errors
     ///
@@ -331,34 +340,53 @@ impl<'a> Moe<'a> {
     pub fn prefetch<'g>(
         &self,
         gpu: &'g Gpu,
+        ids: impl IntoIterator<Item = ExpertId>,
         memory: &mut CopyMemory,
     ) -> Result<Prefetched<'g>, GpuError> {
-        let mut streamed: Vec<(usize, [&Resident; 3])> = (self.experts.iter().enumerate())
-            .filter(|(_, expert)| !expert.is_on(gpu) && expert.streams_to(gpu))
-            .filter_map(|(id, expert)| Some((id, expert.residents()?)))
+        let mut residents: Vec<(ExpertId, usize, &Resident)> = (ids.into_iter())
+            .filter_map(|id| Some((id, self.experts[id.0].residents()?)))
+            .flat_map(|(id, matrices)| {
+                matrices
+                    .into_iter()
+                    .enumerate()
+                    .map(move |(m, r)| (id, m, r))
+            })
             .collect();
-        let region = |r: &Resident| r.in_region().0.as_ptr();
-        streamed.sort_by_key(|(_, [gate, ..])| (region(gate), gate.in_region().1));
         let mut experts: Vec<Option<Expert<'g>>> = self.experts.iter().map(|_| None).collect();
-        // The experts read into one region of memory, a layer's back to back, go over in one copy.
-        for group in streamed.chunk_by(|(_, [a, ..]), (_, [b, ..])| region(a) == region(b)) {
-            let residents = group.iter().flat_map(|(_, matrices)| matrices);
-            let (start, end) = residents.fold((usize::MAX, 0), |(start, end), r| {
-                let at = r.in_region().1;
-                (start.min(at), end.max(at + r.matrix().bytes().len()))
-            });
-            let span = &group[0].1[0].in_region().0[start..end];
-            let matrices: Vec<Matrix> = (group.iter())
-                .flat_map(|(_, matrices)| matrices.map(Resident::matrix))
-                .collect();
-            // SAFETY: the experts' memory is the model's, which outlives the copies.
-            let copies = unsafe { gpu.copy_within(span, &matrices, memory) }?;
-            let mut copies = copies.into_iter().map(|copy| Weights::Gpu(gpu, copy));
-            for &(id, _) in group {
-                let [gate, up, down] = [(); 3].map(|()| copies.next());
-                let limit = self.experts[id].limit;
-                experts[id] = (gate.zip(up).zip(down))
-                    .map(|((gate, up), down)| Expert::new(gate, up, down, limit));
+        if residents.is_empty() {
+            return Ok(Prefetched { experts });
+        }
+        let region = |r: &Resident| r.in_region().0.as_ptr();
+        residents.sort_by_key(|(.., r)| (region(r), r.in_region().1));
+        // Matrices back to back in one region of memory go over in one copy.
+        let mut spans: Vec<&[u8]> = Vec::new();
+        let mut run: Option<(&[u8], usize, usize)> = None;
+        for (.., r) in &residents {
+            let (bytes, at) = r.in_region();
+            let end = at + r.matrix().bytes().len();
+            run = match run {
+                Some((held, start, last)) if ptr::eq(held, bytes) && last == at => {
+                    Some((held, start, end))
+                }
+                Some((held, start, last)) => {
+                    spans.push(&held[start..last]);
+                    Some((bytes, at, end))
+                }
+                None => Some((bytes, at, end)),
+            };
+        }
+        spans.extend(run.map(|(held, start, last)| &held[start..last]));
+        let matrices: Vec<Matrix> = residents.iter().map(|(.., r)| r.matrix()).collect();
+        // SAFETY: the experts' memory is the model's, which outlives the copies.
+        let copies = unsafe { gpu.copy_within(&spans, &matrices, memory) }?;
+        let mut parts: Vec<[Option<Weights<'g>>; 3]> =
+            self.experts.iter().map(|_| [None, None, None]).collect();
+        for ((id, m, _), copy) in residents.iter().zip(copies) {
+            parts[id.0][*m] = Some(Weights::Gpu(gpu, copy));
+        }
+        for (id, [gate, up, down]) in parts.into_iter().enumerate() {
+            if let (Some(gate), Some(up), Some(down)) = (gate, up, down) {
+                experts[id] = Some(Expert::new(gate, up, down, self.experts[id].limit));
             }
         }
         Ok(Prefetched { experts })

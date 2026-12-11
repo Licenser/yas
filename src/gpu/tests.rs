@@ -1,5 +1,6 @@
 use super::{
-    Bytes, CopyMemory, Gpu, GpuError, GpuMatrix, INLINE_PIECE, STAGE, Timing, monotonic_ns,
+    Bytes, CopyMemory, Gpu, GpuError, GpuMatrix, INLINE_PIECE, MATRIX_ALIGN, SPAN_ALIGN, STAGE,
+    Timing, monotonic_ns,
 };
 use crate::deepseek41::fixture::Reference;
 use crate::gguf::GgmlType;
@@ -333,10 +334,10 @@ fn grouped_products_are_each_matrixs_own(rng: &mut StdRng) {
     }
 }
 
-/// Matrices copied in one piece, other bytes between them, each hold their own bytes and multiply
-/// as when copied alone, one at a time and grouped.
+/// Matrices copied in spans, other bytes between them, each hold their own bytes and multiply as
+/// when copied alone, one at a time and grouped.
 #[test]
-fn matrices_copied_in_one_piece_multiply_as_copied_alone() {
+fn matrices_copied_in_spans_multiply_as_copied_alone() {
     let mut rng = StdRng::seed_from_u64(5);
     let (rows, cols) = (130, 256);
     let kinds = [
@@ -347,8 +348,9 @@ fn matrices_copied_in_one_piece_multiply_as_copied_alone() {
     ];
     let (mut span, mut places) = (Vec::new(), Vec::new());
     for &kind in &kinds {
-        // The bytes of a matrix the copy has no use for.
+        // The bytes of a matrix the copy has no use for, up to where the next matrix may start.
         span.extend(drawn(GgmlType::Q8_0, 2, 32, &mut rng));
+        span.resize(span.len().next_multiple_of(MATRIX_ALIGN), 0);
         let bytes = drawn(kind, rows, cols, &mut rng);
         places.push(span.len()..span.len() + bytes.len());
         span.extend(bytes);
@@ -358,9 +360,12 @@ fn matrices_copied_in_one_piece_multiply_as_copied_alone() {
             Matrix::new(kind, &[cols as u64, rows as u64], &span[at.clone()]).unwrap()
         })
         .collect();
-    let mut memory = CopyMemory::new(&GPU, span.len()).unwrap();
+    // Two spans, the second starting in the bytes before the third matrix.
+    let split = places[1].end.next_multiple_of(MATRIX_ALIGN);
+    let spans = [&span[..split], &span[split..]];
+    let mut memory = CopyMemory::new(&GPU, span.len() + spans.len() * SPAN_ALIGN).unwrap();
     // SAFETY: `span` outlives the copy.
-    let copies = unsafe { GPU.copy_within(&span, &matrices, &mut memory) }.unwrap();
+    let copies = unsafe { GPU.copy_within(&spans, &matrices, &mut memory) }.unwrap();
     let alone: Vec<GpuMatrix> = matrices.iter().map(|m| GPU.matrix(m).unwrap()).collect();
     for ((copy, alone), matrix) in copies.iter().zip(&alone).zip(&matrices) {
         let held = GPU.stream.clone_dtoh(&copy.bytes()).unwrap();
@@ -405,7 +410,7 @@ fn copies_take_their_memory_again_once_its_matrices_are_gone() {
     let mut copy = |bytes: &[u8]| {
         let matrix = Matrix::new(GgmlType::Q8_0, &[256, 4], bytes).unwrap();
         // SAFETY: the bytes outlive the copy.
-        unsafe { GPU.copy_within(bytes, &[matrix], &mut memory) }
+        unsafe { GPU.copy_within(&[bytes], &[matrix], &mut memory) }
             .unwrap()
             .remove(0)
     };

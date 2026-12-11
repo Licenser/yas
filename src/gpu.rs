@@ -182,6 +182,13 @@ const INLINE_PIECE: usize = 64 << 10;
 /// The most bytes an upload sends in pieces of [`INLINE_PIECE`].
 const INLINE_UPLOADS: usize = 32 << 20;
 
+/// What a matrix's bytes on the GPU start at a multiple of: the kernels read blocks in loads of up
+/// to this many bytes.
+pub(crate) const MATRIX_ALIGN: usize = 16;
+
+/// Where each span of [`Gpu::copy_within`] starts, a multiple of the alignment CUDA allocates at.
+pub(crate) const SPAN_ALIGN: usize = 256;
+
 /// GPU memory that [`Gpu::copy_within`] copies matrices into, taken again for later copies once
 /// the matrices copied into it are dropped.
 #[derive(Debug, Default)]
@@ -726,12 +733,12 @@ impl Gpu {
         })
     }
 
-    /// Copies of `matrices`, which lie within `span`, made by one copy of `span` into `memory` on
-    /// the stream of copies.
+    /// Copies of `matrices`, each of which lies within one of `spans`, made by a copy of each span
+    /// into `memory`, one after another, on the stream of copies.
     ///
     /// # Safety
     ///
-    /// `span` stays as it is until the GPU has done the copy: from page-locked memory the GPU
+    /// `spans` stay as they are until the GPU has done the copies: from page-locked memory the GPU
     /// copies after this returns.
     ///
     /// # Errors
@@ -740,45 +747,55 @@ impl Gpu {
     ///
     /// # Panics
     ///
-    /// When a matrix's bytes lie outside `span`.
+    /// When a matrix's bytes lie outside every span.
     pub unsafe fn copy_within(
         &self,
-        span: &[u8],
+        spans: &[&[u8]],
         matrices: &[Matrix],
         memory: &mut CopyMemory,
     ) -> Result<Vec<GpuMatrix>, GpuError> {
         let shapes = (matrices.iter())
             .map(|matrix| self.shape(matrix))
             .collect::<Result<Vec<_>, _>>()?;
+        let mut starts = Vec::with_capacity(spans.len());
+        let mut end = 0_usize;
+        for span in spans {
+            starts.push(end.next_multiple_of(SPAN_ALIGN));
+            end = starts.last().expect("a start for each span") + span.len();
+        }
         let place = |matrix: &Matrix| {
-            let start = matrix
-                .bytes()
-                .as_ptr()
-                .addr()
-                .wrapping_sub(span.as_ptr().addr());
-            let at = start..start + matrix.bytes().len();
-            assert!(at.end <= span.len(), "a matrix within the span");
-            at
+            let bytes = matrix.bytes().as_ptr_range();
+            let (span, start) = (spans.iter().zip(&starts))
+                .find(|(span, _)| span.as_ptr_range().contains(&bytes.start))
+                .expect("a matrix within a span");
+            let offset = bytes.start.addr() - span.as_ptr().addr();
+            assert!(
+                offset + matrix.bytes().len() <= span.len(),
+                "a matrix within its span"
+            );
+            assert!(
+                offset.is_multiple_of(MATRIX_ALIGN),
+                "a matrix aligned within its span"
+            );
+            start + offset..start + offset + matrix.bytes().len()
         };
         let places: Vec<Range<usize>> = matrices.iter().map(place).collect();
-        let fits =
-            (memory.0.as_mut().and_then(Arc::get_mut)).is_some_and(|m| m.len() >= span.len());
+        let fits = (memory.0.as_mut().and_then(Arc::get_mut)).is_some_and(|m| m.len() >= end);
         if !fits {
             // Let go of it first, so that memory held by nothing else goes back to the pool.
             memory.0 = None;
-            // SAFETY: the copy queued next writes every byte the matrices read.
-            memory.0 = Some(Arc::new(unsafe { self.copies.alloc::<u8>(span.len()) }?));
+            // SAFETY: the copies queued next write every byte the matrices read.
+            memory.0 = Some(Arc::new(unsafe { self.copies.alloc::<u8>(end.max(1)) }?));
         }
         let shared = memory.0.as_mut().expect("memory for the copies");
         let whole = Arc::get_mut(shared).expect("memory the copies hold alone");
-        let mut to = whole.slice_mut(..span.len());
-        timed_on(
-            &self.copy_timing,
-            &self.copies,
-            c"upload",
-            span.len(),
-            || Ok(self.copies.memcpy_htod(span, &mut to)?),
-        )?;
+        timed_on(&self.copy_timing, &self.copies, c"upload", end, || {
+            for (span, &start) in spans.iter().zip(&starts) {
+                let mut to = whole.slice_mut(start..start + span.len());
+                self.copies.memcpy_htod(*span, &mut to)?;
+            }
+            Ok(())
+        })?;
         let memory = Arc::clone(shared);
         Ok((matrices.iter().zip(shapes).zip(places))
             .map(|((matrix, (rows, cols)), at)| GpuMatrix {
