@@ -4,7 +4,7 @@ use crate::deepseek41::fixture::assert_close;
 use crate::deepseek41::moe::activate;
 use crate::deepseek41::rope::Rope;
 use crate::deepseek41::rounding;
-use crate::gpu::Gpu;
+use crate::gpu::{Buffer, Gpu};
 use crate::ops::{dot, rms_norm};
 use crate::tokens::Position;
 use cudarc::driver::CudaSlice;
@@ -193,17 +193,33 @@ impl Case {
             let parts = KERNELS
                 .attend_grouped(queries, keys, sinks, rotations, heads, round, groups)
                 .unwrap();
-            let parts: Vec<Vec<f32>> = parts.iter().map(|p| GPU.download(p).unwrap()).collect();
-            let width = self.heads * self.head_dim / groups;
-            (0..self.tokens())
-                .flat_map(|t| {
-                    parts
-                        .iter()
-                        .flat_map(move |p| &p[t * width..(t + 1) * width])
-                })
-                .copied()
-                .collect()
+            self.by_token(&parts, groups)
         })
+    }
+
+    /// What the tensor cores make of the case with the heads in `groups` groups, each token's keys
+    /// split over blocks of `split` keys or all in one block, put back by token.
+    fn on_tiles(&self, round: bool, groups: usize, split: Option<usize>) -> Vec<f32> {
+        self.attended(|keys, queries, sinks, rotations, heads| {
+            let parts = KERNELS
+                .attend_in_tiles(queries, keys, sinks, rotations, heads, round, groups, split)
+                .unwrap();
+            self.by_token(&parts, groups)
+        })
+    }
+
+    /// The heads of `groups`, a buffer each, put back by token.
+    fn by_token(&self, groups: &[Buffer<f32>], count: usize) -> Vec<f32> {
+        let groups: Vec<Vec<f32>> = groups.iter().map(|g| GPU.download(g).unwrap()).collect();
+        let width = self.heads * self.head_dim / count;
+        (0..self.tokens())
+            .flat_map(|t| {
+                groups
+                    .iter()
+                    .flat_map(move |g| &g[t * width..(t + 1) * width])
+            })
+            .copied()
+            .collect()
     }
 
     /// What `attend` makes of the case's buffers on the GPU.
@@ -385,6 +401,23 @@ proptest! {
         let mut rounded = got;
         rounding::fp8(&mut rounded);
         prop_assert_eq!(bits(&case.on_gpu(true, None)), bits(&rounded));
+    }
+
+    /// Each token's keys split over blocks of a few keys and merged, or all in one block, the
+    /// tensor cores attend as the host does within f16's error, the same in groups as in one
+    /// buffer, and round their own outputs to e4m3.
+    #[test]
+    fn tiles_attend_as_on_the_host_however_split(
+        case in tile_cases(),
+        split in select(vec![None, Some(16_usize), Some(32), Some(64)]),
+        groups in select(vec![1_usize, 2, 8]),
+    ) {
+        let got = case.on_tiles(false, 1, split);
+        assert_close(&got, &case.on_host(false), F16_ERROR, "attended");
+        prop_assert_eq!(bits(&case.on_tiles(false, groups, split)), bits(&got));
+        let mut rounded = got;
+        rounding::fp8(&mut rounded);
+        prop_assert_eq!(bits(&case.on_tiles(true, 1, split)), bits(&rounded));
     }
 
     /// On the tensor cores the GPU scores 128-wide index heads as the host does, up to the order of

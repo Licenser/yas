@@ -7,8 +7,8 @@ use crate::gpu::{Buffer, Gpu, GpuError};
 use crate::tokens::Position;
 use cudarc::driver::sys::CUfunction_attribute;
 use cudarc::driver::{
-    CudaFunction, CudaSlice, CudaView, CudaViewMut, DevicePtrMut, DeviceRepr, LaunchConfig,
-    PushKernelArg,
+    CudaFunction, CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtrMut, DeviceRepr,
+    LaunchConfig, PushKernelArg, SyncOnDrop,
 };
 use std::sync::Arc;
 
@@ -27,8 +27,8 @@ pub(crate) const THREADS: u32 = 256;
 /// The widest head [`Kernels::attend`] takes.
 pub const MOST_DIMS: usize = 512;
 
-/// Key rows a block of [`Kernels::attend`] takes of a token's: a token's result depends on these
-/// alone, never on how many tokens a chunk holds.
+/// Key rows a block of [`Kernels::attend`] takes of a token's when it splits them: in f32 a
+/// token's result depends on these alone, never on how many tokens a chunk holds.
 pub(crate) const PART_KEYS: usize = 64;
 
 /// Most bytes of the parts one launch of [`Kernels::attend`] leaves before merging them.
@@ -58,6 +58,31 @@ struct HeadGroups {
 
 // SAFETY: addresses and a count, which the kernel takes by value.
 unsafe impl DeviceRepr for HeadGroups {}
+
+impl HeadGroups {
+    /// The rows of `groups`, `heads` heads of a token a row, with the guards that record the
+    /// kernels' writes to them once dropped.
+    fn of<'a, T: DevicePtrMut<f32> + 'a>(
+        groups: impl IntoIterator<Item = &'a mut T>,
+        heads: usize,
+        stream: &'a CudaStream,
+    ) -> (Self, Vec<SyncOnDrop<'a>>) {
+        let mut out = Self {
+            at: [0; MOST_GROUPS],
+            heads: int(heads),
+        };
+        let written = groups
+            .into_iter()
+            .zip(&mut out.at)
+            .map(|(group, at)| {
+                let (address, written) = group.device_ptr_mut(stream);
+                *at = address;
+                written
+            })
+            .collect();
+        (out, written)
+    }
+}
 
 /// The head width `index_tiles` takes.
 const INDEX_TILE_DIMS: usize = 128;
@@ -726,7 +751,9 @@ impl<'g> Kernels<'g> {
         round: bool,
     ) -> Result<Buffer<f32>, GpuError> {
         if self.in_tiles(heads) {
-            let mut out = self.attend_in_tiles(queries, keys, sinks, rotations, heads, round, 1)?;
+            let split = self.tile_split(queries, keys, heads);
+            let mut out =
+                self.attend_in_tiles(queries, keys, sinks, rotations, heads, round, 1, split)?;
             return Ok(out.pop().expect("a group"));
         }
         let split = Split::of(keys.stride, heads.count, heads.dim);
@@ -762,7 +789,9 @@ impl<'g> Kernels<'g> {
             "whole groups of heads"
         );
         if self.in_tiles(heads) && groups <= MOST_GROUPS {
-            return self.attend_in_tiles(queries, keys, sinks, rotations, heads, round, groups);
+            let split = self.tile_split(queries, keys, heads);
+            return self
+                .attend_in_tiles(queries, keys, sinks, rotations, heads, round, groups, split);
         }
         let out = self.attend(queries, keys, sinks, rotations, heads, round)?;
         let all = heads.count * heads.dim;
@@ -786,14 +815,23 @@ impl<'g> Kernels<'g> {
         self.tiles && heads.dim == TILE_DIMS && heads.count.is_multiple_of(TILE_HEADS)
     }
 
+    /// The keys a block of `attend_tiles` takes of a token's: parts of [`PART_KEYS`] when all of
+    /// a step's parts run at once, a block a multiprocessor, so that a few tokens fill the GPU.
+    fn tile_split(&self, queries: &CudaSlice<f32>, keys: &KeyRows, heads: Heads) -> Option<usize> {
+        let blocks = queries.len() / (heads.dim * TILE_HEADS);
+        let parts = keys.stride.div_ceil(PART_KEYS);
+        let fits = blocks * parts <= self.gpu.multiprocessors() as usize;
+        (parts > 1 && fits).then_some(PART_KEYS)
+    }
+
     /// [`Kernels::attend_grouped`] on the tensor cores in f16, a block a token's 32 heads, over an
     /// f16 copy of the ring's, the chunk's and the compressed rows in the order the lists number
-    /// them.
+    /// them; with `split`, a block a part of `split` keys of a token's, the parts then merged.
     #[expect(
         clippy::too_many_arguments,
-        reason = "attend's arguments and the groups"
+        reason = "attend's arguments, the groups and the split"
     )]
-    fn attend_in_tiles(
+    pub(crate) fn attend_in_tiles(
         &self,
         queries: &CudaSlice<f32>,
         keys: &KeyRows,
@@ -802,6 +840,7 @@ impl<'g> Kernels<'g> {
         heads: Heads,
         round: bool,
         groups: usize,
+        split: Option<usize>,
     ) -> Result<Vec<Buffer<f32>>, GpuError> {
         let tokens = attended_tokens(queries, keys, sinks, rotations, heads);
         let per_group = heads.count / groups;
@@ -836,45 +875,112 @@ impl<'g> Kernels<'g> {
             })?;
             at += n;
         }
+        let part = split.unwrap_or(keys.stride).max(1);
+        let most_parts = keys.stride.div_ceil(part).max(1);
+        let mut parts = split
+            // SAFETY: attend_tiles writes the slots of every part that holds keys, the parts
+            // attend_merge reads.
+            .map(|_| unsafe {
+                self.gpu
+                    .unwritten::<f32>(tokens * heads.count * most_parts * (heads.dim + 2))
+            })
+            .transpose()?;
         let [stride, rope, head_count] = [keys.stride, heads.rope, heads.count].map(int);
+        let [part_keys, most] = [part, most_parts].map(int);
         let round = i32::from(round);
         let config = LaunchConfig {
             grid_dim: (
                 u32::try_from(tokens * heads.count / TILE_HEADS).expect("blocks fit in u32"),
-                1,
+                u32::try_from(if split.is_some() { most_parts } else { 1 })
+                    .expect("parts fit in u32"),
                 1,
             ),
             block_dim: (THREADS, 1, 1),
             shared_mem_bytes: TILE_BYTES,
         };
         let stream = Arc::clone(outs[0].stream());
-        let mut out = HeadGroups {
-            at: [0; MOST_GROUPS],
-            heads: int(per_group),
-        };
-        let written: Vec<_> = outs
-            .iter_mut()
-            .zip(&mut out.at)
-            .map(|(group, at)| {
-                let (address, written) = group.device_ptr_mut(&stream);
-                *at = address;
-                written
-            })
-            .collect();
+        let (out, written) = HeadGroups::of(outs.iter_mut().map(|g| &mut **g), per_group, &stream);
+        let null = 0_u64;
         let mut launch = self.gpu.launcher(&self.attend_tiles);
         launch.arg(&out).arg(queries).arg(&rows);
         launch.arg(keys.lists).arg(keys.counts).arg(&stride);
         launch.arg(sinks).arg(rotations).arg(&rope).arg(&head_count);
         launch.arg(&heads.scale).arg(&round);
+        match &mut parts {
+            Some(parts) => launch.arg(parts),
+            None => launch.arg(&null),
+        };
+        launch.arg(&part_keys).arg(&most);
         self.gpu.timed(c"attend_tiles", 0, || {
             // SAFETY: a block reads its token's query, list and rotation, the f16 rows its list
             // names, numbered as `rows` holds them, and its heads' sinks; it writes its token's
-            // rows of its heads' groups in `outs`, whose addresses `out` holds.
+            // rows of its heads' groups in `outs`, whose addresses `out` holds, or with a split
+            // its part's slots of its heads in `parts`.
             unsafe { launch.launch(config) }?;
             Ok(())
         })?;
+        if let Some(parts) = &parts {
+            let merge = Merge {
+                parts,
+                counts: keys.counts.slice(..),
+                part,
+                most_parts,
+                rotations: rotations.slice(..),
+            };
+            self.merge(&out, &merge, sinks, heads, round != 0, tokens)?;
+        }
         drop(written);
         Ok(outs)
+    }
+
+    /// Folds each head's parts in `merge`, in order, into a softmax its sink of `sinks` starts,
+    /// into its row of `out`, turned back by the token's rotation and, when `round`, rounded to
+    /// e4m3: a warp a head's 32 dims.
+    fn merge(
+        &self,
+        out: &HeadGroups,
+        merge: &Merge,
+        sinks: &CudaSlice<f32>,
+        heads: Heads,
+        round: bool,
+        tokens: usize,
+    ) -> Result<(), GpuError> {
+        let [part, most, head_count, head_dim, rope] = [
+            merge.part,
+            merge.most_parts,
+            heads.count,
+            heads.dim,
+            heads.rope,
+        ]
+        .map(int);
+        let round = i32::from(round);
+        let config = LaunchConfig {
+            grid_dim: (
+                u32::try_from(tokens).expect("tokens fit in u32"),
+                u32::try_from(heads.count.div_ceil(8)).expect("heads fit in u32"),
+                u32::try_from(heads.dim / 32).expect("dims fit in u32"),
+            ),
+            block_dim: (THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut launch = self.gpu.launcher(&self.attend_merge);
+        launch.arg(out).arg(merge.parts).arg(&merge.counts);
+        launch
+            .arg(&part)
+            .arg(&most)
+            .arg(sinks)
+            .arg(&merge.rotations);
+        launch
+            .arg(&head_count)
+            .arg(&head_dim)
+            .arg(&rope)
+            .arg(&round);
+        self.gpu.timed(c"attend_merge", 0, || {
+            // SAFETY: a block reads the parts its token's count gives for its heads, each written
+            // before, and writes its token's rows of its heads, whose addresses `out` holds.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })
     }
 
     /// [`Kernels::attend`] with its work split as `split` gives: a block a part of a token's keys
@@ -912,7 +1018,6 @@ impl<'g> Kernels<'g> {
             most,
             head_count,
             head_dim,
-            rope,
         ] = [
             keys.window,
             tokens,
@@ -921,10 +1026,8 @@ impl<'g> Kernels<'g> {
             most_parts,
             heads.count,
             heads.dim,
-            heads.rope,
         ]
         .map(int);
-        let round = i32::from(round);
         let compressed = keys.compressed.unwrap_or(keys.chunk);
         let head_blocks = u32::try_from(heads.count.div_ceil(8)).expect("heads fit in u32");
         for first in (0..tokens).step_by(launched) {
@@ -964,25 +1067,17 @@ impl<'g> Kernels<'g> {
                 unsafe { launch.launch(grid(most_parts)) }?;
                 Ok(())
             })?;
-            let mut launch = self.gpu.launcher(&self.attend_merge);
-            launch
-                .arg(&mut out)
-                .arg(&parts)
-                .arg(&counts)
-                .arg(&part)
-                .arg(&most);
-            launch.arg(sinks).arg(&rotations);
-            launch
-                .arg(&head_count)
-                .arg(&head_dim)
-                .arg(&rope)
-                .arg(&round);
-            self.gpu.timed(c"attend_merge", 0, || {
-                // SAFETY: a block reads the parts its token's count gives for its heads, each
-                // written above, and writes its token's heads of `out`.
-                unsafe { launch.launch(grid(1)) }?;
-                Ok(())
-            })?;
+            let stream = Arc::clone(parts.stream());
+            let (groups, written) = HeadGroups::of([&mut out], heads.count, &stream);
+            let merge = Merge {
+                parts: &parts,
+                counts,
+                part: split.keys,
+                most_parts,
+                rotations,
+            };
+            self.merge(&groups, &merge, sinks, heads, round, here)?;
+            drop(written);
         }
         Ok(out)
     }
@@ -1240,6 +1335,16 @@ impl<'g> Kernels<'g> {
             Ok(())
         })
     }
+}
+
+/// What `attend_merge` folds: the parts of `part` keys a token's head, `most_parts` slots each,
+/// the tokens' counts of keys and their rotations.
+struct Merge<'m> {
+    parts: &'m CudaSlice<f32>,
+    counts: CudaView<'m, i32>,
+    part: usize,
+    most_parts: usize,
+    rotations: CudaView<'m, f32>,
 }
 
 /// How many tokens' queries `queries` holds, once the buffers [`Kernels::attend`] takes are

@@ -446,62 +446,60 @@ extern "C" __global__ void __launch_bounds__(256)
     }
 }
 
-// Block (token, eight heads), a warp a head: folds the parts `attend_part` left for each head of
-// the token, in order, into a softmax the head's sink starts; the output is turned back by the
-// token's rotation and, when `round`, rounded to e4m3, into `out`.
+// Where attend_tiles writes the heads: in groups of `heads`, each group's tokens in rows of their own.
+struct HeadGroups {
+    float* at[8];
+    int heads;
+
+    // The row of head `head` of token `t`.
+    __device__ __forceinline__ float* row(int t, int head, int dims) const {
+        return at[head / heads] + (static_cast<size_t>(t) * heads + head % heads) * dims;
+    }
+};
+
+// Block (token, eight heads, 32 dims), a warp a head: folds the parts `attend_part` or a split `attend_tiles` left
+// for each head of the token, in order, into a softmax the head's sink starts; the output is turned back by the
+// token's rotation and, when `round`, rounded to e4m3, into the head's row of `out`.
 extern "C" __global__ void __launch_bounds__(256)
-    attend_merge(float* out, const float* parts, const int* counts, int part, int most_parts, const float* sinks,
+    attend_merge(HeadGroups out, const float* parts, const int* counts, int part, int most_parts, const float* sinks,
                  const float* rotations, int heads, int head_dim, int rope, int round) {
     const int token = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    const int head = blockIdx.y * 8 + warp, per_lane = head_dim / 32;
-    const bool active = head < heads;
-    const int used = active ? (counts[token] + part - 1) / part : 0;
-    float acc[MOST_DIMS / 32];
-#pragma unroll
-    for (int i = 0; i < MOST_DIMS / 32; ++i) {
-        acc[i] = 0.0f;
+    const int head = blockIdx.y * 8 + warp, d = 32 * blockIdx.z + lane;
+    if (head >= heads) {
+        return;
     }
-    // The sink starts the softmax: its weight is one at the running maximum.
-    float most = active ? sinks[head] : 0.0f, total = 1.0f;
+    const int used = (counts[token] + part - 1) / part;
+    const float* slots = parts + (static_cast<size_t>(token) * heads + head) * most_parts * part_floats(head_dim);
+    const auto slot = [&](int p) { return slots + p * part_floats(head_dim); };
+    // The largest maximum first, so that every part's weight is known before its sums are read.
+    const float sink = sinks[head];
+    float top = sink;
+    for (int p = lane; p < used; p += 32) {
+        top = fmaxf(top, slot(p)[0]);
+    }
+    top = warp_max(top);
+    // The sink starts the softmax: its weight is one at its own score.
+    float total = expf(sink - top), acc = 0.0f;
+#pragma unroll 4
     for (int p = 0; p < used; ++p) {
-        const float* slot =
-            parts + ((static_cast<size_t>(token) * heads + head) * most_parts + p) * part_floats(head_dim);
-        const float top = fmaxf(most, slot[0]);
-        const float keep = expf(most - top), take = expf(slot[0] - top);
-        total = total * keep + slot[1] * take;
-#pragma unroll
-        for (int i = 0; i < MOST_DIMS / 32; ++i) {
-            if (i < per_lane) {
-                acc[i] = acc[i] * keep + slot[2 + lane + 32 * i] * take;
-            }
-        }
-        most = top;
+        const float take = expf(slot(p)[0] - top);
+        total += slot(p)[1] * take;
+        acc += slot(p)[2 + d] * take;
     }
+    float value = acc / total;
     const int tail = head_dim - rope;
-    const float* rotation = rotations + static_cast<size_t>(token) * rope;
-    float* o = out + (static_cast<size_t>(token) * heads + (active ? head : 0)) * head_dim;
-#pragma unroll
-    for (int i = 0; i < MOST_DIMS / 32; ++i) {
-        if (i < per_lane) {
-            const int d = lane + 32 * i;
-            float value = acc[i] / total;
-            // A rotated pair sits in neighbouring lanes, its first value in the even one.
-            const float partner = __shfl_xor_sync(0xffffffffu, value, 1);
-            if (d >= tail) {
-                const int pair = (d - tail) / 2;
-                const float2 turned = lane % 2 == 0
-                                          ? turn(value, partner, rotation[2 * pair], rotation[2 * pair + 1], -1.0f)
-                                          : turn(partner, value, rotation[2 * pair], rotation[2 * pair + 1], -1.0f);
-                value = lane % 2 == 0 ? turned.x : turned.y;
-            }
-            if (round) {
-                value = fp8(value);
-            }
-            if (active) {
-                o[d] = value;
-            }
-        }
+    // A rotated pair sits in neighbouring lanes, its first value in the even one.
+    const float partner = __shfl_xor_sync(0xffffffffu, value, 1);
+    if (d >= tail) {
+        const float* rotation = rotations + static_cast<size_t>(token) * rope + (d - tail) / 2 * 2;
+        const float2 turned = lane % 2 == 0 ? turn(value, partner, rotation[0], rotation[1], -1.0f)
+                                            : turn(partner, value, rotation[0], rotation[1], -1.0f);
+        value = lane % 2 == 0 ? turned.x : turned.y;
     }
+    if (round) {
+        value = fp8(value);
+    }
+    out.row(token, head, head_dim)[d] = value;
 }
 
 // Writes the keys of the chunk's last tokens, up to `window` of them, to their slots of the ring. A
@@ -956,17 +954,6 @@ extern "C" __global__ void halves(uint16_t* out, const float* x, unsigned long l
     }
 }
 
-// Where attend_tiles writes the heads: in groups of `heads`, each group's tokens in rows of their own.
-struct HeadGroups {
-    float* at[8];
-    int heads;
-
-    // The row of head `head` of token `t`.
-    __device__ __forceinline__ float* row(int t, int head, int dims) const {
-        return at[head / heads] + (static_cast<size_t>(t) * heads + head % heads) * dims;
-    }
-};
-
 #if __CUDA_ARCH__ >= 800
 __device__ __forceinline__ uint16_t f2h(float x) { return __half_as_ushort(__float2half_rn(x)); }
 
@@ -1164,6 +1151,35 @@ struct TileAttention {
             }
         }
     }
+    // Leaves the running maxima mx, the sums of the softmax and acc, not yet divided by them, in the block's slot of
+    // each of its heads in `parts`, as attend_part does.
+    __device__ __forceinline__ void store_part(float* parts, int t, int h0, int heads, int most_parts,
+                                               const float (&mx)[2], const float (&acc)[2][8][4]) {
+        const auto slot = [&](int head) {
+            return parts + ((static_cast<size_t>(t) * heads + h0 + head) * most_parts + blockIdx.y) * (D + 2);
+        };
+#pragma unroll
+        for (int h = 0; h < 2; h++) {
+#pragma unroll
+            for (int r = 0; r < 2; r++) {
+                float* to = slot(16 * h + g + 8 * r) + 2;
+#pragma unroll
+                for (int j = 0; j < 8; j++) {
+                    *reinterpret_cast<float2*>(to + 64 * warp + 8 * j + 2 * tq) =
+                        make_float2(acc[h][j][2 * r], acc[h][j][2 * r + 1]);
+                }
+            }
+        }
+        if (quarter == 0 && tq == 0) {
+#pragma unroll
+            for (int r = 0; r < 2; r++) {
+                const int head = 16 * half + g + 8 * r;
+                float* to = slot(head);
+                to[0] = mx[r];
+                to[1] = (red[head] + red[32 + head]) + (red[64 + head] + red[96 + head]);
+            }
+        }
+    }
     // Stores acc over the sums of the softmax to out, turned back by the cosines and sines cs of the dims from
     // `off`, and when `round` rounded to e4m3 in blocks of 32 dims of a head: the 8 values each of its row's 4 lanes.
     __device__ __forceinline__ void store(const HeadGroups& out, int t, int h0, const float* cs, int off, bool round,
@@ -1220,16 +1236,25 @@ struct TileAttention {
 // sums, after temp's ds_attn. Each head of the token's roped query in `queries` attends over the f16 rows of `keys`
 // its list names, each key also its value, with its sink of `sinks` taking a share; the output is turned back by the
 // token's `rotations` of its last `rope` dims and, when `round`, rounded to e4m3, into its group's rows of `out`.
+// With `parts`, block (token, 32 heads, split) takes the `part` keys of the list from split * part on, and leaves its
+// heads' sums without the sink in their slots of `parts`, `most_parts` a head, for attend_merge.
 extern "C" __global__ void __launch_bounds__(256, 1)
     attend_tiles(HeadGroups out, const float* queries, const uint16_t* keys, const unsigned* lists, const int* counts,
-                 int stride, const float* sinks, const float* rotations, int rope, int heads, float scale, int round) {
+                 int stride, const float* sinks, const float* rotations, int rope, int heads, float scale, int round,
+                 float* parts, int part, int most_parts) {
 #if __CUDA_ARCH__ >= 800
     using A = TileAttention;
     extern __shared__ __align__(16) float sm[];
     A a(sm);
-    const int blocks = heads / 32, t = blockIdx.x / blocks, h0 = blockIdx.x % blocks * 32, n = counts[t];
+    const bool split = parts != nullptr;
+    const int blocks = heads / 32, t = blockIdx.x / blocks, h0 = blockIdx.x % blocks * 32;
+    const int skip = split ? blockIdx.y * part : 0;
+    const int n = split ? min(counts[t] - skip, part) : counts[t];
+    if (split && n <= 0) {
+        return;
+    }
     const size_t first = (static_cast<size_t>(t) * heads + h0) * A::D;
-    const unsigned* sel = lists + static_cast<size_t>(t) * stride;
+    const unsigned* sel = lists + static_cast<size_t>(t) * stride + skip;
     const auto tile = [&](int j) { return a.ks + j % A::TILES * A::T * A::D; };
     // Two tiles load while the queries do, through the third.
     a.load_keys(tile(0), keys, a.key_row(sel, n), n);
@@ -1240,12 +1265,13 @@ extern "C" __global__ void __launch_bounds__(256, 1)
     unsigned ahead = a.key_row(sel + 2 * A::T, n - 2 * A::T);
     uint32_t q[32][4];
     a.load_queries(queries + first, scale, tile(2), q);
-    // The sink starts the softmax: its weight is one at the running maximum, in one lane's share of the sum.
-    const float sink = a.quarter == 0 && a.tq == 0 ? 1.f : 0.f;
+    // The sink starts the softmax: its weight is one at the running maximum, in one lane's share of the sum. A split
+    // leaves it to attend_merge.
+    const float sink = !split && a.quarter == 0 && a.tq == 0 ? 1.f : 0.f;
     float acc[2][8][4] = {}, mx[2], sum[2] = {sink, sink}, s[4];
 #pragma unroll
     for (int i = 0; i < 2; i++) {
-        mx[i] = sinks[h0 + 16 * a.half + a.g + 8 * i];
+        mx[i] = split ? -INFINITY : sinks[h0 + 16 * a.half + a.g + 8 * i];
     }
     cp_async_wait<1>();
     __syncthreads();
@@ -1282,7 +1308,11 @@ extern "C" __global__ void __launch_bounds__(256, 1)
         }
     }
     __syncthreads();
-    a.store(out, t, h0, rotations + static_cast<size_t>(t) * rope, A::D - rope, round != 0, acc);
+    if (split) {
+        a.store_part(parts, t, h0, heads, most_parts, mx, acc);
+    } else {
+        a.store(out, t, h0, rotations + static_cast<size_t>(t) * rope, A::D - rope, round != 0, acc);
+    }
 #endif
 }
 
