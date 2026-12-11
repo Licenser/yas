@@ -11,6 +11,8 @@ use crate::sampler::Sampler;
 use crate::stop::{Passed, StopFilter};
 use crate::tokenizer::{Decoder, Tokenizer, TokenizerError};
 use crate::tokens::{TokenCount, TokenId};
+use std::fmt;
+use std::time::Instant;
 
 /// Answers `job` with the model behind `next`, which reads the tokens that follow those it has
 /// read and gives the logits of the token after them; `context` bounds prompt and answer together.
@@ -18,7 +20,7 @@ pub fn answer(
     job: Job,
     tokenizer: &Tokenizer,
     context: TokenCount,
-    next: impl FnMut(&[TokenId]) -> Vec<f32>,
+    mut next: impl FnMut(&[TokenId]) -> Vec<f32>,
 ) {
     let Job {
         request,
@@ -43,7 +45,12 @@ pub fn answer(
             .map_or(room, |max| max.min(room)),
         completion: TokenCount(0),
     };
-    match generation.run(prompt, next) {
+    let mut pace = Pace::default();
+    let ended = generation.run(prompt, |tokens| pace.time(tokens, &mut next));
+    if pace.prefill.is_some() {
+        tracing::info!("{pace}");
+    }
+    match ended {
         Ok((reason, completion)) => {
             // A client that has gone needs no finish.
             let _ = reply.send(Event::Finish {
@@ -56,6 +63,75 @@ pub fn answer(
         Err(Cut::Unknown(err)) => tracing::error!("cannot decode the model's answer: {err}"),
     }
     probes::answer_done();
+}
+
+/// How fast the model read an answer's prompt, and then decoded its tokens.
+#[derive(Default)]
+struct Pace {
+    /// The prompt's call.
+    prefill: Option<Span>,
+    /// The calls after it, from the prompt's end.
+    decode: Option<Span>,
+}
+
+impl Pace {
+    /// Gives `next`'s logits for `tokens`, timing the call.
+    fn time(
+        &mut self,
+        tokens: &[TokenId],
+        next: &mut impl FnMut(&[TokenId]) -> Vec<f32>,
+    ) -> Vec<f32> {
+        let begun = Instant::now();
+        let logits = next(tokens);
+        let fed = TokenCount(u32::try_from(tokens.len()).unwrap_or(u32::MAX));
+        self.record(fed, begun, Instant::now());
+        logits
+    }
+
+    /// Counts a call that fed `tokens` from `begun` to `ended`.
+    fn record(&mut self, tokens: TokenCount, begun: Instant, ended: Instant) {
+        if let Some(prefill) = &self.prefill {
+            let decode = self.decode.get_or_insert(Span {
+                tokens: TokenCount(0),
+                from: prefill.to,
+                to: prefill.to,
+            });
+            decode.tokens.0 += tokens.0;
+            decode.to = ended;
+        } else {
+            self.prefill = Some(Span {
+                tokens,
+                from: begun,
+                to: ended,
+            });
+        }
+    }
+}
+
+impl fmt::Display for Pace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(prefill) = &self.prefill {
+            write!(f, "prefill: {prefill}")?;
+        }
+        if let Some(decode) = &self.decode {
+            write!(f, "; decode: {decode}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Tokens the model fed over a stretch of time.
+struct Span {
+    tokens: TokenCount,
+    from: Instant,
+    to: Instant,
+}
+
+impl fmt::Display for Span {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let rate = f64::from(self.tokens.0) / (self.to - self.from).as_secs_f64();
+        write!(f, "{} tokens at {rate:.1} tok/s", self.tokens.0)
+    }
 }
 
 /// Why an answer ended before its finish.

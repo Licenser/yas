@@ -1,4 +1,4 @@
-use super::answer;
+use super::{Pace, answer};
 use crate::chat::ChatTemplate;
 use crate::engine::{Engine, Event, QueueDepth};
 use crate::openai::{ChatCompletionRequest, FinishReason, ModelId};
@@ -10,6 +10,7 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 use serde_json::{Value, json};
 use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 /// Each message's text in turn, after the sentence start.
 const TEMPLATE: &str = "{{ bos_token }}{% for m in messages %}{{ m.content }}{% endfor %}";
@@ -225,4 +226,21 @@ proptest! {
         prop_assert_eq!(run.finish(), Some((reason, count(prompt().len()), count(sampled))));
         prop_assert_eq!(run.fed.len(), sampled);
     }
+}
+
+/// The first call reads the prompt; the rest decode, timed from the prompt's end to the last one's,
+/// so the work between calls counts too.
+#[test]
+fn the_prompts_call_is_prefill_and_the_rest_decode() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut pace = Pace::default();
+    pace.record(count(500), at(0), at(250));
+    assert_eq!(pace.to_string(), "prefill: 500 tokens at 2000.0 tok/s");
+    pace.record(count(1), at(300), at(400));
+    pace.record(count(1), at(500), at(750));
+    assert_eq!(
+        pace.to_string(),
+        "prefill: 500 tokens at 2000.0 tok/s; decode: 2 tokens at 4.0 tok/s"
+    );
 }
