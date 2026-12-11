@@ -130,6 +130,30 @@ const HALF_KERNELS: [(GgmlType, &CStr, &CStr); 3] = [
     ),
 ];
 
+/// The kernels of `kernels/matrix.cu` that decode a whole matrix of a type to f16 rows, for
+/// [`HALF_GEMM`] to multiply.
+const DECODE_HALF_KERNELS: [(GgmlType, &CStr); 3] = [
+    (GgmlType::Q5_K, c"decode_half_q5_k"),
+    (GgmlType::Q6_K, c"decode_half_q6_k"),
+    (GgmlType::Q8_0, c"decode_half_q8_0"),
+];
+
+/// The kernel of `kernels/matrix.cu` that multiplies tokens with a matrix decoded to f16.
+const HALF_GEMM: &CStr = c"half_gemm";
+
+/// Rows, and tokens, in a block of [`HALF_GEMM`].
+const HALF_GEMM_TILE: u32 = 128;
+
+/// Bytes of [`HALF_GEMM`]'s ring of three steps' tiles of tokens and rows, 32 f16 columns a step.
+const HALF_GEMM_SHARED: u32 = 3 * 2 * HALF_GEMM_TILE * 32 * 2;
+
+/// Threads in a block of [`HALF_GEMM`], two blocks to a multiprocessor.
+const HALF_GEMM_THREADS: u32 = 128;
+
+/// Tokens from which decoding a matrix to f16 once outruns the int8 kernels, which decode it again
+/// for each tile of tokens.
+const HALF_GEMM_FROM: usize = 1024;
+
 /// Threads in a block of the kernels converting tokens and matrices to f16.
 const HALF_THREADS: u32 = 256;
 
@@ -202,6 +226,10 @@ pub struct Gpu {
     to_half: CudaFunction,
     /// The grouped f16 kernels, on the same GPUs as the int8 ones.
     half_kernels: Vec<HalfKernels>,
+    /// The kernels decoding matrices to f16, on the same GPUs as the int8 ones.
+    decode_half_kernels: Vec<Kernel>,
+    /// Multiplies tokens with a matrix decoded to f16, beside the decoding kernels.
+    half_gemm: Option<CudaFunction>,
     /// Blocks of a matrix kernel the whole GPU runs at once.
     resident_blocks: u32,
 }
@@ -427,6 +455,17 @@ impl Gpu {
         } else {
             Vec::new()
         };
+        let (decode_half_kernels, half_gemm) = if major >= INT8_CAPABILITY {
+            let gemm = function(HALF_GEMM)?;
+            gemm.set_attribute(
+                sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                HALF_GEMM_SHARED.cast_signed(),
+            )?;
+            let decoders = DECODE_HALF_KERNELS.iter().map(load);
+            (decoders.collect::<Result<_, _>>()?, Some(gemm))
+        } else {
+            (Vec::new(), None)
+        };
         let multiprocessors =
             context.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?;
         Ok(Self {
@@ -443,6 +482,8 @@ impl Gpu {
             int8_kernels,
             to_half: function(c"to_half")?,
             half_kernels,
+            decode_half_kernels,
+            half_gemm,
             resident_blocks: multiprocessors.unsigned_abs() * BLOCKS_PER_MULTIPROCESSOR,
         })
     }
@@ -636,6 +677,14 @@ impl Gpu {
         let mut half = unsafe { self.unwritten::<f16>(len) }?;
         self.halve(x, &mut half.slice_mut(..))?;
         Ok(half)
+    }
+
+    /// The kernel that decodes matrices of `kind` with `cols` columns to f16 for `tokens` tokens,
+    /// where that outruns the int8 kernels.
+    fn decode_half_for(&self, kind: GgmlType, tokens: usize, cols: usize) -> Option<&Kernel> {
+        let fits = tokens >= HALF_GEMM_FROM && cols.is_multiple_of(64);
+        let kernel = || self.decode_half_kernels.iter().find(|k| k.kind == kind);
+        fits.then(kernel).flatten()
     }
 
     /// Writes each value of `x` as an f16 to the start of `half`.
@@ -1558,6 +1607,9 @@ impl GpuMatrix {
         assert!(x.len().is_multiple_of(cols), "tokens of {cols}");
         let tokens = x.len() / cols;
         assert_eq!(out.len(), tokens * rows, "{tokens} outputs");
+        if let Some(decode) = gpu.decode_half_for(self.kind, tokens, cols) {
+            return self.apply_in_half(gpu, decode, x, out, tokens);
+        }
         if let Some(kernels) = gpu.int8_for(self.kind, tokens, cols) {
             return self.apply_in_int8(gpu, kernels, x, out, tokens);
         }
@@ -1604,6 +1656,70 @@ impl GpuMatrix {
             // SAFETY: the kernel reads `rows` rows of `cols` values of the matrix's type from
             // `bytes`, `tokens` tokens of `cols` floats from `x`, and writes `tokens` × `rows`
             // floats to `out`, which are the sizes of the buffers given.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })
+    }
+
+    /// Queues on `gpu` the decoding of the matrix to f16 rows with `decode`, and their products
+    /// on the tensor cores with `x`'s tokens in f16, into `out` a token's outputs after another's.
+    fn apply_in_half(
+        &self,
+        gpu: &Gpu,
+        decode: &Kernel,
+        x: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        tokens: usize,
+    ) -> Result<(), GpuError> {
+        let (rows, cols) = (self.rows(), self.cols());
+        let too_large = || GpuError::TooLarge { rows, cols };
+        let half = gpu.halved(&x.slice(..), x.len())?;
+        // SAFETY: the decoding writes every value before the product reads them.
+        let mut weights = unsafe { gpu.unwritten::<f16>(rows * cols) }?;
+        // A thread decodes 64 values.
+        let blocks = (rows * cols / 64).div_ceil(HALF_THREADS as usize);
+        let config = LaunchConfig {
+            grid_dim: (u32::try_from(blocks).map_err(|_| too_large())?, 1, 1),
+            block_dim: (HALF_THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let bytes = self.bytes();
+        let mut launch = gpu.stream.launch_builder(&decode.function);
+        launch
+            .arg(&bytes)
+            .arg(&mut weights)
+            .arg(&self.rows)
+            .arg(&self.cols);
+        gpu.timed(decode.name, self.at.len(), || {
+            // SAFETY: the kernel reads `rows` rows of `cols` values of the matrix's type from
+            // `bytes` and writes them as f16 to `weights`, which holds them all.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })?;
+        let gemm = gpu
+            .half_gemm
+            .as_ref()
+            .expect("a product beside each decoder");
+        let count = u32::try_from(tokens).map_err(|_| too_large())?;
+        let tiles =
+            self.rows.unsigned_abs().div_ceil(HALF_GEMM_TILE) * count.div_ceil(HALF_GEMM_TILE);
+        let config = LaunchConfig {
+            grid_dim: (tiles, 1, 1),
+            block_dim: (HALF_GEMM_THREADS, 1, 1),
+            shared_mem_bytes: HALF_GEMM_SHARED,
+        };
+        let tokens = i32::try_from(tokens).map_err(|_| too_large())?;
+        let mut launch = gpu.stream.launch_builder(gemm);
+        launch
+            .arg(&weights)
+            .arg(&half)
+            .arg(out)
+            .arg(&self.rows)
+            .arg(&self.cols)
+            .arg(&tokens);
+        gpu.timed(HALF_GEMM, rows * cols * size_of::<f16>(), || {
+            // SAFETY: the kernel reads `rows` rows of `cols` f16 from `weights`, `tokens` rows of
+            // `cols` f16 from `half`, and writes `tokens` × `rows` floats to `out`.
             unsafe { launch.launch(config) }?;
             Ok(())
         })

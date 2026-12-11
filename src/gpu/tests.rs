@@ -1,6 +1,6 @@
 use super::{
-    Bytes, CopyMemory, Gpu, GpuError, GpuMatrix, INLINE_PIECE, MATRIX_ALIGN, SPAN_ALIGN, STAGE,
-    Timing, TokenRows, monotonic_ns,
+    Bytes, CopyMemory, Gpu, GpuError, GpuMatrix, HALF_GEMM_FROM, INLINE_PIECE, MATRIX_ALIGN,
+    SPAN_ALIGN, STAGE, Timing, TokenRows, monotonic_ns,
 };
 use crate::deepseek41::fixture::Reference;
 use crate::gguf::GgmlType;
@@ -412,6 +412,40 @@ fn half_products_of_listed_rows_are_those_of_the_rows_gathered() {
     };
     let list = GPU.upload(&listed).unwrap();
     assert_eq!(products(&x, Some(&list)), products(&gathered, None));
+}
+
+/// Many tokens of the types decoded to f16 once give the dot products of the decoded rows and the
+/// tokens, both rounded to f16, within f32 rounding, for tiles of rows and tokens cut short.
+#[test]
+fn many_tokens_multiply_the_matrix_decoded_to_f16() {
+    let mut rng = StdRng::seed_from_u64(15);
+    let (rows, cols, tokens) = (130, 256, HALF_GEMM_FROM + 6);
+    let to_half = |v: &f32| f64::from(f16::from_f32(*v).to_f32());
+    let roundings = f64::from(u32::try_from(cols + 2).unwrap()) * f64::from(f32::EPSILON);
+    for kind in [GgmlType::Q5_K, GgmlType::Q6_K, GgmlType::Q8_0] {
+        let bytes = drawn(kind, rows, cols, &mut rng);
+        let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
+        let x: Vec<f32> = (0..tokens * cols)
+            .map(|_| rng.random_range(-1.0..1.0))
+            .collect();
+        let got = on_gpu(&matrix, &x);
+        let mut row = vec![0.0; cols];
+        for r in 0..rows {
+            matrix.row(r, &mut row);
+            // Every 16th token, and those of the last tile.
+            for t in (0..tokens).filter(|t| t % 16 == 0 || *t >= HALF_GEMM_FROM) {
+                let token = &x[t * cols..(t + 1) * cols];
+                let terms = row.iter().zip(token).map(|(w, v)| to_half(w) * to_half(v));
+                let (want, magnitude) =
+                    terms.fold((0.0, 0.0), |(s, m), term| (s + term, m + term.abs()));
+                let got = f64::from(got[t * rows + r]);
+                assert!(
+                    (got - want).abs() <= roundings * magnitude,
+                    "{kind:?} {t}, {r}: {got} against {want}"
+                );
+            }
+        }
+    }
 }
 
 /// Tokens halve to the nearest f16, ties to even, past a whole block of the conversion's threads.
