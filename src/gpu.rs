@@ -16,8 +16,10 @@ use cudarc::driver::{
 use cudarc::nvrtc::Ptx;
 use half::f16;
 use rayon::prelude::*;
+use std::collections::BTreeMap;
 use std::ffi::CStr;
 use std::fmt;
+use std::mem::{self, ManuallyDrop};
 use std::ops::{Deref, DerefMut, Range};
 use std::ptr;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -230,6 +232,8 @@ pub struct Gpu {
     filled: Mutex<Filled>,
     /// The page-locked memory of the uploads on `copies`.
     copies_filled: Mutex<Filled>,
+    /// Memory freed in single tokens' passes, for the next to take.
+    spare: Arc<Mutex<Spare>>,
     matrix_kernels: Vec<Kernel>,
     tiled_kernels: Vec<Kernel>,
     /// Rounds tokens to rows of int8 values for the int8 kernels.
@@ -290,54 +294,168 @@ impl CopyMemory {
     }
 }
 
-/// Keeps cudarc from syncing a GPU's queues, which costs events on each use of a slice, until
-/// dropped; dropped, it waits for the work queued meanwhile.
+/// Keeps cudarc from syncing a GPU's queues, which costs events on each use of a slice, and keeps
+/// the buffers freed meanwhile for the next allocations of their size, until dropped; dropped, it
+/// waits for the work queued meanwhile.
 pub struct Untracked<'g>(&'g Gpu);
 
 impl Drop for Untracked<'_> {
     fn drop(&mut self) {
         // Done, the work's reads need no events for the copies and frees queued after.
         self.0.stream.synchronize().ok();
+        self.0
+            .spare
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .close();
         // SAFETY: the slices made meanwhile are on the work's queue alone.
         unsafe { self.0.stream.context().enable_event_tracking() };
     }
 }
 
-/// Values in GPU memory, freed once dropped.
-#[derive(Debug)]
-pub struct Buffer<T>(CudaSlice<T>);
+/// Values in GPU memory; dropped, freed, or kept for the next allocation of their size while a
+/// single token's pass runs.
+pub struct Buffer<T> {
+    slice: ManuallyDrop<CudaSlice<T>>,
+    spare: Arc<Mutex<Spare>>,
+}
 
 impl<T> Deref for Buffer<T> {
     type Target = CudaSlice<T>;
 
     fn deref(&self) -> &CudaSlice<T> {
-        &self.0
+        &self.slice
+    }
+}
+
+impl<T: fmt::Debug> fmt::Debug for Buffer<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&*self.slice, f)
     }
 }
 
 impl<T: DeviceRepr> Clone for Buffer<T> {
     fn clone(&self) -> Self {
-        Self(self.0.clone())
+        Self {
+            slice: ManuallyDrop::new((*self.slice).clone()),
+            spare: Arc::clone(&self.spare),
+        }
     }
 }
 
 impl<T> DerefMut for Buffer<T> {
     fn deref_mut(&mut self) -> &mut CudaSlice<T> {
-        &mut self.0
+        &mut self.slice
+    }
+}
+
+impl<T> Drop for Buffer<T> {
+    fn drop(&mut self) {
+        // SAFETY: dropped, the buffer uses its slice no more.
+        let slice = unsafe { ManuallyDrop::take(&mut self.slice) };
+        let mut spare = self.spare.lock().unwrap_or_else(PoisonError::into_inner);
+        let freed = spare.keep(slice);
+        drop(spare);
+        drop(freed);
     }
 }
 
 // SAFETY: the slice's own argument, which it pushes.
 unsafe impl<'a, 'b: 'a, T> PushKernelArg<&'b Buffer<T>> for LaunchArgs<'a> {
     fn arg(&mut self, arg: &'b Buffer<T>) -> &mut Self {
-        self.arg(&arg.0)
+        self.arg(&*arg.slice)
     }
 }
 
 // SAFETY: the slice's own argument, which it pushes.
 unsafe impl<'a, 'b: 'a, T> PushKernelArg<&'b mut Buffer<T>> for LaunchArgs<'a> {
     fn arg(&mut self, arg: &'b mut Buffer<T>) -> &mut Self {
-        self.arg(&mut arg.0)
+        self.arg(&mut *arg.slice)
+    }
+}
+
+/// Memory of the work's queue freed during single tokens' passes, by size, for the allocations of
+/// the next.
+struct Spare {
+    stream: Arc<CudaStream>,
+    /// Whether a single token's pass runs.
+    open: bool,
+    /// Freed in the running pass.
+    now: BTreeMap<Bytes, Vec<sys::CUdeviceptr>>,
+    /// Freed in the pass before, for the running pass to take.
+    before: BTreeMap<Bytes, Vec<sys::CUdeviceptr>>,
+}
+
+impl Spare {
+    fn new(stream: Arc<CudaStream>) -> Self {
+        Self {
+            stream,
+            open: false,
+            now: BTreeMap::new(),
+            before: BTreeMap::new(),
+        }
+    }
+
+    /// Starts a pass, freeing what the pass before went without.
+    fn open(&mut self) {
+        let unused = mem::replace(&mut self.before, mem::take(&mut self.now));
+        self.free(unused);
+        self.open = true;
+    }
+
+    fn close(&mut self) {
+        self.open = false;
+    }
+
+    /// Memory of `bytes` of `stream` freed earlier, while a pass runs.
+    fn take(&mut self, stream: &Arc<CudaStream>, bytes: Bytes) -> Option<sys::CUdeviceptr> {
+        if !self.open || !Arc::ptr_eq(stream, &self.stream) {
+            return None;
+        }
+        let pop = |kept: &mut BTreeMap<_, Vec<_>>| kept.get_mut(&bytes)?.pop();
+        pop(&mut self.now).or_else(|| pop(&mut self.before))
+    }
+
+    /// Keeps `slice`'s memory while a pass runs; else gives `slice` back, to be freed.
+    fn keep<T>(&mut self, slice: CudaSlice<T>) -> Option<CudaSlice<T>> {
+        if !self.open || !Arc::ptr_eq(slice.stream(), &self.stream) {
+            return Some(slice);
+        }
+        let bytes = Bytes(slice.len() * size_of::<T>());
+        self.now.entry(bytes).or_default().push(slice.leak());
+        None
+    }
+
+    /// Frees all the memory kept.
+    fn free_all(&mut self) {
+        let (now, before) = (mem::take(&mut self.now), mem::take(&mut self.before));
+        self.free(now);
+        self.free(before);
+    }
+
+    fn free(&self, kept: BTreeMap<Bytes, Vec<sys::CUdeviceptr>>) {
+        for (Bytes(bytes), memory) in kept {
+            for at in memory {
+                // SAFETY: `at` is `bytes` of the stream's memory, which no work queued after uses.
+                drop(unsafe { self.stream.upgrade_device_ptr::<u8>(at, bytes) });
+            }
+        }
+    }
+
+    /// The memory kept.
+    #[cfg(test)]
+    fn bytes(&self) -> Bytes {
+        let kept = self.now.iter().chain(&self.before);
+        Bytes(
+            kept.map(|(Bytes(bytes), memory)| bytes * memory.len())
+                .sum(),
+        )
+    }
+}
+
+impl Drop for Spare {
+    fn drop(&mut self) {
+        self.free_all();
     }
 }
 
@@ -568,6 +686,7 @@ impl Gpu {
             context.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?;
         Ok(Self {
             ordinal,
+            spare: Arc::new(Mutex::new(Spare::new(Arc::clone(&stream)))),
             stream,
             timing: Mutex::default(),
             copies,
@@ -1046,12 +1165,12 @@ impl Gpu {
         let values = &mut memory.as_mut_slice()?[..len];
         fill(values);
         // SAFETY: the copy below writes every value before any work can read one.
-        let mut copy = unsafe { stream.alloc(len) }?;
+        let mut copy = unsafe { self.alloc_on(stream, len) }?;
         timed_on(timing, stream, c"upload", size_of_val(values), || {
-            Ok(stream.memcpy_htod(&*values, &mut copy)?)
+            Ok(stream.memcpy_htod(&*values, &mut *copy)?)
         })?;
         *copied = Some(stream.record_event(STAGED)?);
-        Ok(Buffer(copy))
+        Ok(copy)
     }
 
     /// Copies `values` into `to` from index `at` on, once the work queued before is done.
@@ -1089,16 +1208,46 @@ impl Gpu {
         len: usize,
     ) -> Result<Buffer<T>, GpuError> {
         // SAFETY: the caller writes each value before reading it.
-        let memory = unsafe { self.stream.alloc(len) }?;
+        let memory = unsafe { self.alloc_on(&self.stream, len) }?;
         // Tests read a value left unwritten as NaN.
         #[cfg(test)]
         let memory = self.all_ones(memory)?;
-        Ok(Buffer(memory))
+        Ok(memory)
+    }
+
+    /// `len` values in memory of `stream`, as they happen to be: memory freed earlier in a single
+    /// token's pass, else fresh.
+    ///
+    /// # Safety
+    ///
+    /// The work queued next writes each value before any work reads it.
+    unsafe fn alloc_on<T: DeviceRepr>(
+        &self,
+        stream: &Arc<CudaStream>,
+        len: usize,
+    ) -> Result<Buffer<T>, GpuError> {
+        let bytes = Bytes(len * size_of::<T>());
+        let kept = (self.spare.lock().unwrap_or_else(PoisonError::into_inner)).take(stream, bytes);
+        let slice = match kept {
+            // SAFETY: the memory is `len` values of the stream's, after the work that used it.
+            Some(at) => unsafe { stream.upgrade_device_ptr(at, len) },
+            // SAFETY: the caller writes each value before reading it.
+            None => unsafe { stream.alloc(len) }?,
+        };
+        Ok(self.buffer(slice))
+    }
+
+    /// `slice` as a buffer of this GPU.
+    fn buffer<T>(&self, slice: CudaSlice<T>) -> Buffer<T> {
+        Buffer {
+            slice: ManuallyDrop::new(slice),
+            spare: Arc::clone(&self.spare),
+        }
     }
 
     /// `memory` with every bit set.
     #[cfg(test)]
-    fn all_ones<T>(&self, mut memory: CudaSlice<T>) -> Result<CudaSlice<T>, GpuError> {
+    fn all_ones<T>(&self, mut memory: Buffer<T>) -> Result<Buffer<T>, GpuError> {
         use cudarc::driver::DevicePtrMut;
         let bytes = memory.num_bytes();
         {
@@ -1127,7 +1276,10 @@ impl Gpu {
         &self,
         len: usize,
     ) -> Result<Buffer<T>, GpuError> {
-        Ok(Buffer(self.stream.alloc_zeros(len)?))
+        // SAFETY: the zeroing writes every value.
+        let mut zeros = unsafe { self.alloc_on(&self.stream, len) }?;
+        self.stream.memset_zeros(&mut *zeros)?;
+        Ok(zeros)
     }
 
     /// Copies `from` to the start of `to`.
@@ -1153,7 +1305,11 @@ impl Gpu {
         values: &CudaSlice<T>,
         from: usize,
     ) -> Result<Buffer<T>, GpuError> {
-        Ok(Buffer(self.stream.clone_dtod(&values.slice(from..))?))
+        let values = values.slice(from..);
+        // SAFETY: the copy writes every value.
+        let mut copy = unsafe { self.alloc_on(&self.stream, values.len()) }?;
+        self.stream.memcpy_dtod(&values, &mut *copy)?;
+        Ok(copy)
     }
 
     /// Waits for the work queued so far, then copies `values` out of GPU memory.
@@ -1344,7 +1500,8 @@ impl Gpu {
         })
     }
 
-    /// Stops cudarc syncing the queues of work and copies until the guard drops.
+    /// Stops cudarc syncing the queues of work and copies, and keeps the buffers freed meanwhile
+    /// for the next allocations of their size, until the guard drops.
     ///
     /// # Safety
     ///
@@ -1360,7 +1517,19 @@ impl Gpu {
         assert!(context.is_event_tracking(), "one untracked guard at a time");
         // SAFETY: the caller syncs the queues meanwhile.
         unsafe { context.disable_event_tracking() };
+        self.spare
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .open();
         Untracked(self)
+    }
+
+    /// Frees the memory kept from single tokens' passes, for a pass of many tokens to use.
+    pub fn free_spare(&self) {
+        self.spare
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .free_all();
     }
 
     /// Makes the work queued next wait for the copies queued so far.
@@ -1525,7 +1694,7 @@ impl Gpu {
     /// Copies `values` into memory allocated for them on the GPU, timing only the copy.
     fn copied<T: DeviceRepr>(&self, values: &[T]) -> Result<Buffer<T>, GpuError> {
         // SAFETY: the copy below writes every value before any work can read one.
-        let mut copy = Buffer(unsafe { self.stream.alloc(values.len()) }?);
+        let mut copy = unsafe { self.alloc_on(&self.stream, values.len()) }?;
         let bytes = size_of_val(values);
         // A larger upload would wait behind every copy queued on the copy engine.
         let piece = if bytes <= INLINE_UPLOADS {

@@ -715,7 +715,8 @@ impl<'a> Model<'a> {
     }
 
     /// Lets go of the kept copies before a pass of `tokens` that copies its experts into their
-    /// memory, and keeps copies for the passes of a single token, each of which starts them.
+    /// memory, and keeps copies for the passes of a single token, each of which starts them; frees
+    /// the spare memory of single tokens' passes before a pass of many.
     fn keep_for(
         &self,
         gpu: &'a Gpu,
@@ -727,6 +728,9 @@ impl<'a> Model<'a> {
             routed,
             kept,
         } = copies;
+        if tokens > 1 {
+            gpu.free_spare();
+        }
         if tokens >= PREFETCH_TOKENS {
             *kept = None;
         } else if tokens == 1 {

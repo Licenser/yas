@@ -5,7 +5,7 @@ use super::{
 use crate::deepseek41::fixture::Reference;
 use crate::gguf::GgmlType;
 use crate::matrix::Matrix;
-use cudarc::driver::CudaSlice;
+use cudarc::driver::{CudaSlice, DevicePtr};
 use half::{bf16, f16};
 use proptest::prelude::*;
 use rand::rngs::StdRng;
@@ -853,6 +853,50 @@ fn spans_wait_for_a_report_after_their_work() {
     let names = |spans: Vec<super::Span>| spans.iter().map(|span| span.name).collect::<Vec<_>>();
     assert_eq!(names(first), [c"done"]);
     assert_eq!(names(timing.spans().unwrap()), [c"long"]);
+}
+
+/// Memory freed in a single token's pass goes to the next allocation of its size, zeroed when zeros
+/// are asked for.
+#[test]
+fn a_pass_takes_the_memory_it_freed_again() {
+    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
+    let at = |buffer: &Buffer<f32>| buffer.device_ptr(&gpu.stream).0;
+    // SAFETY: the test's work is on the work's queue alone.
+    let pass = unsafe { gpu.untracked() };
+    let ones = gpu.upload(&[1.0f32; 1000]).unwrap();
+    let freed = at(&ones);
+    drop(ones);
+    let zeros = gpu.zeros(1000).unwrap();
+    assert_eq!(at(&zeros), freed, "the memory freed");
+    assert!(gpu.download(&zeros).unwrap() == [0.0; 1000], "zeros");
+    drop(zeros);
+    drop(pass);
+}
+
+/// Memory a pass frees stays for the next pass, and is freed once a pass goes without it or a pass
+/// of many tokens comes.
+#[test]
+fn spare_memory_lasts_a_pass_unused() {
+    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
+    let spare = || gpu.spare.lock().unwrap().bytes();
+    let pass = |free: bool| {
+        // SAFETY: the test's work is on the work's queue alone.
+        let _pass = unsafe { gpu.untracked() };
+        if free {
+            drop(gpu.zeros(1000).unwrap());
+        }
+    };
+    drop(gpu.zeros(1000).unwrap());
+    assert_eq!(spare(), Bytes(0), "kept only in passes");
+    pass(true);
+    assert_eq!(spare(), Bytes(4000), "kept for the next pass");
+    pass(false);
+    assert_eq!(spare(), Bytes(4000), "kept through a pass");
+    pass(false);
+    assert_eq!(spare(), Bytes(0), "freed after a pass without it");
+    pass(true);
+    gpu.free_spare();
+    assert_eq!(spare(), Bytes(0), "freed for many tokens");
 }
 
 /// Values copied while the GPU's queues go unsynced reach work that reads them at once, though the
