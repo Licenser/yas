@@ -51,23 +51,153 @@ struct HyperConstants {
     float base[COEFFICIENTS];
 };
 
-// Turns each token's projected values in `m` into its coefficients, in place, after scaling them by
-// its `inverse_rms`: gates for pre and post, and comb made doubly stochastic by Sinkhorn's
-// normalizations. Sixteen threads a token; thread `target + COPIES * source` holds that comb value.
-extern "C" __global__ void hyper_coefficients(float* m, const float* inverse_rms, const HyperConstants k, float eps,
-                                              int iterations, int tokens) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x, j = i % 16;
-    const size_t token = i / 16;
-    const bool on = token < static_cast<size_t>(tokens);
-    float* x = m + token * COEFFICIENTS;
-    const float r = on ? inverse_rms[token] : 1.0f;
-    if (on && j < COPIES) {
-        x[j] = sigmoid(x[j] * r * k.scale[0] + k.base[j]) + eps;
-    } else if (on && j < 2 * COPIES) {
-        x[j] = 2.0f * sigmoid(x[j] * r * k.scale[1] + k.base[j]);
+// The sums a part of a token's columns gives `hyper_finish` before any projection: the squares of
+// its collapse and of its streams.
+constexpr int PART_SQUARES = 2;
+
+// For token blockIdx.y, a column a thread from column blockIdx.x * blockDim.x on: adds its sublayer
+// output `f` to its streams `x` as its coefficients `c` give, unless `f` is null; writes the
+// streams' collapse by `c`'s pre into `out`, not yet normalized; and writes the part's sums into
+// `parts`: the squares of the collapse and of the streams, then, unless `project` is null, the
+// streams' product with each of its COEFFICIENTS rows of COPIES * n floats.
+extern "C" __global__ void hyper_post_parts(const float* __restrict__ f, float* __restrict__ x,
+                                            const float* __restrict__ c, const float* __restrict__ project,
+                                            float* __restrict__ out, float* __restrict__ parts, int n) {
+    __shared__ float partial[PART_SQUARES + COEFFICIENTS][32];
+    const size_t token = blockIdx.y;
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    const bool on = j < n;
+    // The projection's rows go out first, so their reads overlap the streams'; a column past `n`
+    // reads column 0 and weighs it by its zero streams.
+    const int at = on ? j : 0;
+    float w[COEFFICIENTS][COPIES] = {};
+    if (project != nullptr) {
+#pragma unroll
+        for (int i = 0; i < COEFFICIENTS; ++i) {
+#pragma unroll
+            for (int s = 0; s < COPIES; ++s) {
+                w[i][s] = project[(static_cast<size_t>(i) * COPIES + s) * n + at];
+            }
+        }
     }
+    const float* k = c + token * COEFFICIENTS;
+    float* streams = x + token * COPIES * n;
+    float r[COPIES] = {};
+    if (on) {
+#pragma unroll
+        for (int s = 0; s < COPIES; ++s) {
+            r[s] = streams[s * n + j];
+        }
+    }
+    if (on && f != nullptr) {
+        const float out_j = f[token * n + j];
+        float mixed[COPIES];
+#pragma unroll
+        for (int target = 0; target < COPIES; ++target) {
+            mixed[target] = out_j * k[COPIES + target];
+#pragma unroll
+            for (int source = 0; source < COPIES; ++source) {
+                mixed[target] += r[source] * k[2 * COPIES + COPIES * source + target];
+            }
+        }
+#pragma unroll
+        for (int s = 0; s < COPIES; ++s) {
+            r[s] = mixed[s];
+            streams[s * n + j] = r[s];
+        }
+    }
+    float a = 0.0f, squares = 0.0f;
+#pragma unroll
+    for (int s = 0; s < COPIES; ++s) {
+        a += r[s] * k[s];
+        squares += r[s] * r[s];
+    }
+    if (on) {
+        out[token * n + j] = a;
+    }
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const auto keep = [&](int i, float value) {
+        value = warp_sum(value);
+        if (lane == 0) {
+            partial[i][warp] = value;
+        }
+    };
+    keep(0, a * a);
+    keep(1, squares);
+    if (project != nullptr) {
+#pragma unroll
+        for (int i = 0; i < COEFFICIENTS; ++i) {
+            float product = 0.0f;
+#pragma unroll
+            for (int s = 0; s < COPIES; ++s) {
+                product += w[i][s] * r[s];
+            }
+            keep(PART_SQUARES + i, product);
+        }
+    }
+    __syncthreads();
+    const int sums = PART_SQUARES + (project != nullptr ? COEFFICIENTS : 0);
+    if (threadIdx.x < sums) {
+        float total = 0.0f;
+        for (int from = 0; from < static_cast<int>(blockDim.x / 32); ++from) {
+            total += partial[threadIdx.x][from];
+        }
+        parts[(token * gridDim.x + blockIdx.x) * sums + threadIdx.x] = total;
+    }
+}
+
+// For token blockIdx.y, a column a thread from column blockIdx.x * blockDim.x on: normalizes its
+// collapse in `out` and scales it by `weight`, from the `count` parts of `stride` sums each that
+// `hyper_post_parts` wrote, each summed in a fixed order. In block 0, unless `m` is null, turns the
+// streams' projection into the token's coefficients in `m`, after scaling it by one over the
+// streams' root mean square: the parts' sums when they hold it, else `m`'s own values. Gates for
+// pre and post, and comb made doubly stochastic by Sinkhorn's normalizations; lane
+// `target + COPIES * source` of the first warp holds that comb value, and so does the lane 16 on.
+extern "C" __global__ void hyper_finish(const float* parts, int count, int stride, float* out, const float* weight,
+                                        float* m, const HyperConstants k, float eps, float norm_eps, float mix_eps,
+                                        int iterations, int n) {
+    __shared__ float sums[PART_SQUARES + COEFFICIENTS];
+    const size_t token = blockIdx.y;
+    const float* mine = parts + token * count * stride;
+    const int warp = threadIdx.x / 32;
+    const bool mixing = m != nullptr && blockIdx.x == 0;
+    const int wanted = mixing ? stride : 1;
+    // Eight neighbouring lanes share a sum, each adding every eighth part, all sums at once.
+    const int i = threadIdx.x / 8, eighth = threadIdx.x % 8;
+    float total = 0.0f;
+    if (i < wanted) {
+        for (int p = eighth; p < count; p += 8) {
+            total += mine[p * stride + i];
+        }
+    }
+    total += __shfl_xor_sync(0xffffffffu, total, 1);
+    total += __shfl_xor_sync(0xffffffffu, total, 2);
+    total += __shfl_xor_sync(0xffffffffu, total, 4);
+    if (i < wanted && eighth == 0) {
+        sums[i] = total;
+    }
+    __syncthreads();
+    const int column = blockIdx.x * blockDim.x + threadIdx.x;
+    if (column < n) {
+        const float scale = rsqrtf(sums[0] / static_cast<float>(n) + eps);
+        out[token * n + column] = weight[column] * (out[token * n + column] * scale);
+    }
+    if (!mixing || warp != 0) {
+        return;
+    }
+    const float r = rsqrtf(sums[1] / static_cast<float>(COPIES * n) + norm_eps);
+    float* x = m + token * COEFFICIENTS;
+    const bool projected = stride > PART_SQUARES;
+    const auto value = [&](int i) { return projected ? sums[PART_SQUARES + i] : x[i]; };
+    const int j = threadIdx.x % 16;
+    const bool lead = threadIdx.x < 16;
     const int at = 2 * COPIES + j;
-    float c = on ? x[at] * r * k.scale[2] + k.base[at] : 0.0f;
+    float c = value(at) * r * k.scale[2] + k.base[at];
+    if (lead && j < COPIES) {
+        x[j] = sigmoid(value(j) * r * k.scale[0] + k.base[j]) + mix_eps;
+    } else if (lead && j < 2 * COPIES) {
+        x[j] = 2.0f * sigmoid(value(j) * r * k.scale[1] + k.base[j]);
+    }
     // Lanes 1 and 2 apart share a source, lanes 4 and 8 apart a target.
     auto sum = [](float v, int near, int far) {
         v += __shfl_xor_sync(0xffffffffu, v, near);
@@ -76,72 +206,15 @@ extern "C" __global__ void hyper_coefficients(float* m, const float* inverse_rms
     float most = fmaxf(c, __shfl_xor_sync(0xffffffffu, c, 1));
     most = fmaxf(most, __shfl_xor_sync(0xffffffffu, most, 2));
     c = expf(c - most);
-    c = c / sum(c, 1, 2) + eps;
+    c = c / sum(c, 1, 2) + mix_eps;
     for (int round = 0; round < iterations; ++round) {
         if (round > 0) {
-            c /= sum(c, 1, 2) + eps;
+            c /= sum(c, 1, 2) + mix_eps;
         }
-        c /= sum(c, 4, 8) + eps;
+        c /= sum(c, 4, 8) + mix_eps;
     }
-    if (on) {
+    if (lead) {
         x[at] = c;
-    }
-}
-
-// For token blockIdx.x: adds its sublayer output `f` to its streams `x` as its coefficients `c`
-// give, unless `f` is null; collapses the streams by `c`'s pre into `out`, normed and scaled by
-// `weight`; and writes one over the streams' root mean square to `inverse_rms`. `n` floats of
-// shared memory.
-extern "C" __global__ void hyper_post_collapse(const float* f, float* x, const float* c, const float* weight,
-                                               float* out, float* inverse_rms, int n, float eps) {
-    extern __shared__ float collapsed[];
-    const size_t token = blockIdx.x;
-    float k[COEFFICIENTS];
-#pragma unroll
-    for (int i = 0; i < COEFFICIENTS; ++i) {
-        k[i] = c[token * COEFFICIENTS + i];
-    }
-    float* streams = x + token * COPIES * n;
-    float streams_squares = 0.0f, collapsed_squares = 0.0f;
-    for (int j = threadIdx.x; j < n; j += blockDim.x) {
-        float r[COPIES];
-#pragma unroll
-        for (int s = 0; s < COPIES; ++s) {
-            r[s] = streams[s * n + j];
-        }
-        if (f != nullptr) {
-            const float out_j = f[token * n + j];
-            float mixed[COPIES];
-#pragma unroll
-            for (int target = 0; target < COPIES; ++target) {
-                mixed[target] = out_j * k[COPIES + target];
-#pragma unroll
-                for (int source = 0; source < COPIES; ++source) {
-                    mixed[target] += r[source] * k[2 * COPIES + COPIES * source + target];
-                }
-            }
-#pragma unroll
-            for (int s = 0; s < COPIES; ++s) {
-                r[s] = mixed[s];
-                streams[s * n + j] = r[s];
-            }
-        }
-        float a = 0.0f;
-#pragma unroll
-        for (int s = 0; s < COPIES; ++s) {
-            a += r[s] * k[s];
-            streams_squares += r[s] * r[s];
-        }
-        collapsed[j] = a;
-        collapsed_squares += a * a;
-    }
-    const float collapsed_scale = rsqrtf(block_sum(collapsed_squares) / static_cast<float>(n) + eps);
-    const float streams_scale = rsqrtf(block_sum(streams_squares) / static_cast<float>(COPIES * n) + eps);
-    for (int j = threadIdx.x; j < n; j += blockDim.x) {
-        out[token * n + j] = weight[j] * (collapsed[j] * collapsed_scale);
-    }
-    if (threadIdx.x == 0) {
-        inverse_rms[token] = streams_scale;
     }
 }
 

@@ -6,7 +6,7 @@ mod tests;
 
 use crate::deepseek41::config::Hyper;
 use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Kernels, THREADS};
-use crate::gpu::{Buffer, GpuError};
+use crate::gpu::{Buffer, GpuError, GpuMatrix};
 use crate::ops::sigmoid;
 use crate::weights::Weights;
 use cudarc::driver::{CudaSlice, DeviceRepr, LaunchConfig, PushKernelArg};
@@ -103,23 +103,13 @@ impl<'a> HyperConnection<'a> {
             .collect()
     }
 
-    /// Each token's coefficients on the GPU of `kernels`, [`COEFFICIENTS`] a token as `mix` gives
-    /// them, from its streams in `streams` and one over their root mean square in `inverse_rms`.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    /// The projection on the GPU of `kernels`, and the constants its coefficients take there.
     ///
     /// # Panics
     ///
-    /// When the projection is not on the kernels' GPU, the streams have other than [`COPIES`]
-    /// copies, or `streams` is not one stream for each of `inverse_rms`.
-    pub fn mix_on_gpu(
-        &self,
-        kernels: &Kernels,
-        streams: &CudaSlice<f32>,
-        inverse_rms: &CudaSlice<f32>,
-    ) -> Result<Buffer<f32>, GpuError> {
+    /// When the projection is not on the kernels' GPU or the streams have other than [`COPIES`]
+    /// copies.
+    fn on_gpu(&self, kernels: &Kernels) -> (&GpuMatrix, Constants) {
         let Weights::Gpu(gpu, project) = &self.project else {
             panic!("the projection is on a GPU");
         };
@@ -128,15 +118,6 @@ impl<'a> HyperConnection<'a> {
             "the projection is on the kernels' GPU"
         );
         assert_eq!(self.sizes.copies, COPIES, "the kernels' copies");
-        let tokens = inverse_rms.len();
-        assert_eq!(
-            streams.len(),
-            tokens * self.project.cols(),
-            "a stream a token"
-        );
-        // SAFETY: `apply` writes every product.
-        let mut values = unsafe { gpu.unwritten(tokens * COEFFICIENTS) }?;
-        project.apply(gpu, streams, &mut values)?;
         let constants = Constants {
             scale: self.scale,
             base: self
@@ -145,29 +126,7 @@ impl<'a> HyperConnection<'a> {
                 .try_into()
                 .expect("a base for each coefficient"),
         };
-        let iterations = i32::try_from(self.sizes.iterations).expect("iterations fit in i32");
-        let count = i32::try_from(tokens).expect("tokens fit in i32");
-        let threads = u32::try_from(16 * tokens).expect("tokens fit in u32");
-        let config = LaunchConfig {
-            grid_dim: (threads.div_ceil(THREADS), 1, 1),
-            block_dim: (THREADS, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let mut launch = gpu.launcher(&kernels.hyper_coefficients);
-        launch
-            .arg(&mut values)
-            .arg(inverse_rms)
-            .arg(&constants)
-            .arg(&self.sizes.eps)
-            .arg(&iterations)
-            .arg(&count);
-        gpu.timed(c"hyper_coefficients", 0, || {
-            // SAFETY: the kernel reads and writes `COEFFICIENTS` floats of `values` and reads one
-            // float of `inverse_rms` for each of `count` tokens, which the buffers hold.
-            unsafe { launch.launch(config) }?;
-            Ok(())
-        })?;
-        Ok(values)
+        (project, constants)
     }
 
     /// Turns projected values into coefficients: gates for `pre` and `post`, and for `comb` a
@@ -291,8 +250,7 @@ pub fn collapse(stream: &[f32], pre: &[f32], out: &mut [f32]) {
 
 /// On the GPU of `kernels`: adds each token's sublayer `output` to its `streams` as its
 /// `coefficients` give, when there is an output; then collapses the streams by the same
-/// coefficients' `pre`, normalized and scaled by `weight`. Gives the collapsed rows, and one over the
-/// root mean square of each token's streams.
+/// coefficients' `pre`, normalized and scaled by `weight`. Gives the collapsed rows.
 ///
 /// # Errors
 ///
@@ -301,7 +259,7 @@ pub fn collapse(stream: &[f32], pre: &[f32], out: &mut [f32]) {
 /// # Panics
 ///
 /// When the buffers are not [`COPIES`] streams of `weight`'s length, one output and
-/// [`COEFFICIENTS`] coefficients a token, or a token's floats exceed the kernel's shared memory.
+/// [`COEFFICIENTS`] coefficients a token.
 pub fn expand_and_collapse(
     kernels: &Kernels,
     output: Option<&CudaSlice<f32>>,
@@ -309,53 +267,249 @@ pub fn expand_and_collapse(
     coefficients: &CudaSlice<f32>,
     weight: &CudaSlice<f32>,
     eps: f32,
+) -> Result<Buffer<f32>, GpuError> {
+    let step = Step {
+        kernels,
+        coefficients,
+        weight,
+        eps,
+    };
+    Ok(step.run(output, streams, None)?.0)
+}
+
+/// [`expand_and_collapse`], then the coefficients of `next`, [`COEFFICIENTS`] a token as
+/// [`HyperConnection::mix`] gives them, from the new streams.
+///
+/// # Errors
+///
+/// [`GpuError::Driver`] when the GPU cannot do the work.
+///
+/// # Panics
+///
+/// As [`expand_and_collapse`] does, and when `next`'s projection is not on the kernels' GPU.
+pub fn expand_collapse_and_mix(
+    kernels: &Kernels,
+    output: Option<&CudaSlice<f32>>,
+    streams: &mut CudaSlice<f32>,
+    coefficients: &CudaSlice<f32>,
+    weight: &CudaSlice<f32>,
+    eps: f32,
+    next: &HyperConnection,
 ) -> Result<(Buffer<f32>, Buffer<f32>), GpuError> {
-    let gpu = kernels.gpu;
-    let dim = weight.len();
-    let tokens = coefficients.len() / COEFFICIENTS;
-    assert_eq!(coefficients.len(), tokens * COEFFICIENTS, "whole tokens");
-    assert_eq!(
-        streams.len(),
-        tokens * COPIES * dim,
-        "the streams of each token"
-    );
-    assert!(
-        output.is_none_or(|o| o.len() == tokens * dim),
-        "an output a token"
-    );
-    // SAFETY: the kernel writes each token's row and inverse root mean square.
-    let (mut collapsed, mut inverse_rms) =
-        unsafe { (gpu.unwritten(tokens * dim)?, gpu.unwritten(tokens)?) };
-    let shared = u32::try_from(dim * size_of::<f32>()).expect("a row fits in u32");
-    assert!(
-        shared <= 48 << 10,
-        "a token's collapsed row fits in shared memory"
-    );
-    let config = LaunchConfig {
-        grid_dim: (u32::try_from(tokens).expect("tokens fit in u32"), 1, 1),
-        block_dim: (THREADS, 1, 1),
-        shared_mem_bytes: shared,
+    let step = Step {
+        kernels,
+        coefficients,
+        weight,
+        eps,
     };
-    let (n, null) = (i32::try_from(dim).expect("rows fit in i32"), 0_u64);
-    let mut launch = gpu.launcher(&kernels.hyper_post_collapse);
-    match output {
-        Some(output) => launch.arg(output),
-        None => launch.arg(&null),
-    };
-    launch
-        .arg(streams)
-        .arg(coefficients)
-        .arg(weight)
-        .arg(&mut collapsed)
-        .arg(&mut inverse_rms)
-        .arg(&n)
-        .arg(&eps);
-    gpu.timed(c"hyper_post_collapse", 0, || {
-        // SAFETY: the kernel reads a token's output, when given, its coefficients and `dim`
-        // floats of `weight`; reads and writes its streams; and writes its collapsed row and one
-        // float of `inverse_rms`, for each of `tokens` tokens, which the buffers hold.
-        unsafe { launch.launch(config) }?;
-        Ok(())
-    })?;
-    Ok((collapsed, inverse_rms))
+    let (collapsed, mixes) = step.run(output, streams, Some(next))?;
+    Ok((collapsed, mixes.expect("mixes for a next hyper-connection")))
+}
+
+/// Steps of at most this many tokens project their streams in the kernel that collapses them;
+/// larger ones read the projection once for many tokens in a tiled product.
+const PROJECTED_TOKENS: usize = 8;
+
+/// Columns of a token's streams a block of `hyper_post_parts` takes, one a thread.
+const PART_COLUMNS: usize = 128;
+
+/// The sums a part of a token's columns gives besides the projection, as the kernels'
+/// `PART_SQUARES`.
+const PART_SQUARES: usize = 2;
+
+// `hyper_finish` sums each of a part's sums with eight threads of a block.
+const _: () = assert!((PART_SQUARES + COEFFICIENTS) * 8 <= THREADS as usize);
+
+/// The coefficients and norm of one expand and collapse.
+struct Step<'s> {
+    kernels: &'s Kernels<'s>,
+    coefficients: &'s CudaSlice<f32>,
+    weight: &'s CudaSlice<f32>,
+    eps: f32,
+}
+
+/// The sums `hyper_post_parts` leaves for `hyper_finish`: `count` parts a token of `stride` each.
+struct Parts {
+    sums: Buffer<f32>,
+    count: i32,
+    stride: i32,
+}
+
+impl Step<'_> {
+    /// Expands `streams` by `output` and collapses them, a token's columns over many blocks, then
+    /// sums the blocks' parts and normalizes the collapse, mixing `next`'s coefficients when given.
+    fn run(
+        &self,
+        output: Option<&CudaSlice<f32>>,
+        streams: &mut CudaSlice<f32>,
+        next: Option<&HyperConnection>,
+    ) -> Result<(Buffer<f32>, Option<Buffer<f32>>), GpuError> {
+        let gpu = self.kernels.gpu;
+        let (dim, tokens) = (self.weight.len(), self.tokens());
+        assert_eq!(
+            streams.len(),
+            tokens * COPIES * dim,
+            "the streams of each token"
+        );
+        assert!(
+            output.is_none_or(|o| o.len() == tokens * dim),
+            "an output a token"
+        );
+        let next = next.map(|next| (next, next.on_gpu(self.kernels)));
+        let projected = next
+            .as_ref()
+            .filter(|_| tokens <= PROJECTED_TOKENS)
+            .map(|(_, (project, _))| *project);
+        let (collapsed, parts) = self.parts(output, streams, projected)?;
+        let mixes = match &next {
+            None => None,
+            // SAFETY: hyper_finish writes each token's coefficients.
+            Some(_) if projected.is_some() => {
+                Some(unsafe { gpu.unwritten(tokens * COEFFICIENTS) }?)
+            }
+            Some((_, (project, _))) => {
+                // SAFETY: `apply` writes every product.
+                let mut values = unsafe { gpu.unwritten(tokens * COEFFICIENTS) }?;
+                project.apply(gpu, streams, &mut values)?;
+                Some(values)
+            }
+        };
+        let next = next.map(|(next, (_, constants))| (next, constants));
+        self.finish(&parts, collapsed, mixes, next)
+    }
+
+    /// The tokens of the step.
+    fn tokens(&self) -> usize {
+        let tokens = self.coefficients.len() / COEFFICIENTS;
+        assert_eq!(
+            self.coefficients.len(),
+            tokens * COEFFICIENTS,
+            "whole tokens"
+        );
+        tokens
+    }
+
+    /// Launches `hyper_post_parts`: the streams expanded by `output`, their collapse not yet
+    /// normalized, and each part's sums, with the streams' product with `projected` when given.
+    fn parts(
+        &self,
+        output: Option<&CudaSlice<f32>>,
+        streams: &mut CudaSlice<f32>,
+        projected: Option<&GpuMatrix>,
+    ) -> Result<(Buffer<f32>, Parts), GpuError> {
+        let gpu = self.kernels.gpu;
+        let (dim, tokens) = (self.weight.len(), self.tokens());
+        let count = dim.div_ceil(PART_COLUMNS);
+        let stride = PART_SQUARES + projected.map_or(0, |_| COEFFICIENTS);
+        // SAFETY: hyper_post_parts writes each token's collapse and each part's sums.
+        let (mut collapsed, mut sums) = unsafe {
+            (
+                gpu.unwritten(tokens * dim)?,
+                gpu.unwritten(tokens * count * stride)?,
+            )
+        };
+        let [n, count, stride] = [dim, count, stride].map(int);
+        let null = 0_u64;
+        let mut launch = gpu.launcher(&self.kernels.hyper_post_parts);
+        match output {
+            Some(output) => launch.arg(output),
+            None => launch.arg(&null),
+        };
+        launch.arg(&mut *streams).arg(self.coefficients);
+        let project = projected.map(GpuMatrix::bytes);
+        match &project {
+            Some(project) => launch.arg(project),
+            None => launch.arg(&null),
+        };
+        launch.arg(&mut collapsed).arg(&mut sums).arg(&n);
+        let config = LaunchConfig {
+            grid_dim: (
+                count.cast_unsigned(),
+                u32::try_from(tokens).expect("tokens fit in u32"),
+                1,
+            ),
+            block_dim: (
+                u32::try_from(PART_COLUMNS).expect("a block fits in u32"),
+                1,
+                1,
+            ),
+            shared_mem_bytes: 0,
+        };
+        gpu.timed(c"hyper_post_parts", 0, || {
+            // SAFETY: a block reads its token's output, when given, its coefficients and, when
+            // given, its columns of the projection's rows; reads and writes its columns of the
+            // token's streams; and writes them collapsed and its part's sums, which the buffers
+            // hold.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })?;
+        let parts = Parts {
+            sums,
+            count,
+            stride,
+        };
+        Ok((collapsed, parts))
+    }
+
+    /// Launches `hyper_finish`: the collapse normalized, and `next`'s coefficients in `mixes`,
+    /// from the parts' projection or from the projection `mixes` holds.
+    fn finish(
+        &self,
+        parts: &Parts,
+        mut collapsed: Buffer<f32>,
+        mut mixes: Option<Buffer<f32>>,
+        next: Option<(&HyperConnection, Constants)>,
+    ) -> Result<(Buffer<f32>, Option<Buffer<f32>>), GpuError> {
+        let gpu = self.kernels.gpu;
+        let unmixed = Constants {
+            scale: [0.0; 3],
+            base: [0.0; COEFFICIENTS],
+        };
+        let (constants, norm_eps, mix_eps, iterations) = match next {
+            Some((next, constants)) => (
+                constants,
+                next.norm_eps,
+                next.sizes.eps,
+                next.sizes.iterations,
+            ),
+            None => (unmixed, 0.0, 0.0, 0),
+        };
+        let [iterations, n] = [iterations, self.weight.len()].map(int);
+        let null = 0_u64;
+        let mut launch = gpu.launcher(&self.kernels.hyper_finish);
+        launch.arg(&parts.sums).arg(&parts.count).arg(&parts.stride);
+        launch.arg(&mut collapsed).arg(self.weight);
+        match &mut mixes {
+            Some(mixes) => launch.arg(mixes),
+            None => launch.arg(&null),
+        };
+        launch
+            .arg(&constants)
+            .arg(&self.eps)
+            .arg(&norm_eps)
+            .arg(&mix_eps);
+        launch.arg(&iterations).arg(&n);
+        let config = LaunchConfig {
+            grid_dim: (
+                n.cast_unsigned().div_ceil(THREADS),
+                u32::try_from(self.tokens()).expect("tokens fit in u32"),
+                1,
+            ),
+            block_dim: (THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        gpu.timed(c"hyper_finish", 0, || {
+            // SAFETY: a block reads its token's parts and its columns of `weight` and scales
+            // its columns of the token's collapsed row; the first reads and writes the token's
+            // coefficients when given; the buffers hold them all.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })?;
+        Ok((collapsed, mixes))
+    }
+}
+
+/// `value` as the kernels' `int`.
+fn int(value: usize) -> i32 {
+    i32::try_from(value).expect("fits in i32")
 }

@@ -1,4 +1,4 @@
-use super::{HyperConnection, Mix, collapse, expand_and_collapse};
+use super::{HyperConnection, Mix, collapse, expand_and_collapse, expand_collapse_and_mix};
 use crate::deepseek41::config::Hyper;
 use crate::deepseek41::fixture::{Reference, assert_close, onto};
 use crate::deepseek41::kernels::{COEFFICIENTS, Kernels};
@@ -6,7 +6,7 @@ use crate::deepseek41::load::{Loader, Sublayer};
 use crate::gguf::GgmlType;
 use crate::gpu::Gpu;
 use crate::matrix::{Matrix, Resident};
-use crate::ops::{mean_square, rms_norm};
+use crate::ops::rms_norm;
 use crate::weights::{Weights, read_in};
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -69,14 +69,20 @@ fn mixes_match_the_reference() {
 fn mixes_on_gpu(hyper: &mut HyperConnection, streams: &[f32]) -> Vec<f32> {
     onto(hyper.weights_mut(), &GPU);
     let width = hyper.weights_mut().cols();
-    let inverse_rms: Vec<f32> = (streams.chunks_exact(width))
-        .map(|stream| 1.0 / (mean_square(stream) + hyper.norm_eps).sqrt())
-        .collect();
-    let (streams, inverse_rms) = (
-        GPU.upload(streams).unwrap(),
-        GPU.upload(&inverse_rms).unwrap(),
-    );
-    let mixes = hyper.mix_on_gpu(&KERNELS, &streams, &inverse_rms).unwrap();
+    let tokens = streams.len() / width;
+    let mut streams = GPU.upload(streams).unwrap();
+    let coefficients = GPU.upload(&vec![0.0; tokens * COEFFICIENTS]).unwrap();
+    let weight = GPU.upload(&vec![1.0; width / COPIES]).unwrap();
+    let (_, mixes) = expand_collapse_and_mix(
+        &KERNELS,
+        None,
+        &mut streams,
+        &coefficients,
+        &weight,
+        1e-6,
+        hyper,
+    )
+    .unwrap();
     GPU.download(&mixes).unwrap()
 }
 
@@ -238,23 +244,51 @@ proptest! {
     }
 }
 
-/// Tokens of `dim` floats a copy: their streams, coefficients, sublayer outputs, a norm's weights,
-/// and whether the outputs are added.
-fn expansions() -> impl Strategy<Value = (usize, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, bool)> {
+/// Tokens of `dim` floats a copy: their streams, coefficients, sublayer outputs and a norm's
+/// weights; whether the outputs are added; and the projection, base and scale of the
+/// hyper-connection that mixes the new streams, when one does.
+#[derive(Debug)]
+struct Expansion {
+    dim: usize,
+    streams: Vec<f32>,
+    coefficients: Vec<f32>,
+    outputs: Vec<f32>,
+    weight: Vec<f32>,
+    added: bool,
+    next: Option<(Vec<f32>, Vec<f32>, [f32; 3])>,
+}
+
+/// Steps of one token to past the steps whose kernel projects the streams itself.
+fn expansions() -> impl Strategy<Value = Expansion> {
     (
-        1_usize..4,
+        1_usize..12,
         prop::sample::select(vec![1_usize, 7, 64, 300]),
         any::<bool>(),
     )
         .prop_flat_map(|(tokens, dim, added)| {
+            let next = (
+                vec(-0.05_f32..0.05, COEFFICIENTS * COPIES * dim),
+                vec(-1.0_f32..1.0, COEFFICIENTS),
+                [0.0_f32..2.0, 0.0_f32..2.0, 0.0_f32..2.0],
+            );
             (
-                Just(dim),
                 vec(-10.0_f32..10.0, tokens * COPIES * dim),
                 vec(0.01_f32..2.0, tokens * COEFFICIENTS),
                 vec(-10.0_f32..10.0, tokens * dim),
                 vec(-2.0_f32..2.0, dim),
-                Just(added),
+                prop::option::of(next),
             )
+                .prop_map(move |(streams, coefficients, outputs, weight, next)| {
+                    Expansion {
+                        dim,
+                        streams,
+                        coefficients,
+                        outputs,
+                        weight,
+                        added,
+                        next,
+                    }
+                })
         })
 }
 
@@ -262,16 +296,15 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
 
     /// On the GPU each token's streams take its sublayer output as `Mix::expand` adds it, then
-    /// collapse and normalize as the host does, with one over the new streams' root mean square.
+    /// collapse and normalize as the host does; the next hyper-connection mixes the new streams
+    /// as the host mixes them.
     #[test]
-    fn expansions_and_collapses_on_the_gpu_match_the_host(
-        (dim, streams, coefficients, outputs, weight, added) in expansions(),
-    ) {
+    fn expansions_and_collapses_on_the_gpu_match_the_host(case in expansions()) {
+        let Expansion { dim, streams, coefficients, outputs, weight, added, next } = case;
         let eps = 1e-6;
         let width = COPIES * dim;
         let mut want_streams = streams.clone();
         let mut want_collapsed = vec![0.0; outputs.len()];
-        let mut want_inverse_rms = Vec::new();
         let mut one = vec![0.0; dim];
         for (token, stream) in want_streams.chunks_exact_mut(width).enumerate() {
             let c = &coefficients[token * COEFFICIENTS..(token + 1) * COEFFICIENTS];
@@ -282,21 +315,35 @@ proptest! {
             }
             collapse(stream, mix.pre(), &mut one);
             rms_norm(&one, &weight, eps, &mut want_collapsed[token * dim..(token + 1) * dim]);
-            want_inverse_rms.push(1.0 / (mean_square(stream) + eps).sqrt());
         }
         let mut gpu_streams = GPU.upload(&streams).unwrap();
         let outputs = GPU.upload(&outputs).unwrap();
-        let (collapsed, inverse_rms) = expand_and_collapse(
-            &KERNELS,
-            added.then_some(&outputs),
-            &mut gpu_streams,
-            &GPU.upload(&coefficients).unwrap(),
-            &GPU.upload(&weight).unwrap(),
-            eps,
-        )
-        .unwrap();
+        let output = added.then_some(&*outputs);
+        let coefficients = GPU.upload(&coefficients).unwrap();
+        let weight = GPU.upload(&weight).unwrap();
+        let collapsed = match next {
+            None => {
+                expand_and_collapse(&KERNELS, output, &mut gpu_streams, &coefficients, &weight, eps)
+                    .unwrap()
+            }
+            Some((project, base, scale)) => {
+                let bytes = bytes(&project);
+                let shape = [width as u64, COEFFICIENTS as u64];
+                let project = Matrix::new(GgmlType::F32, &shape, &bytes).unwrap();
+                let project = Weights::Host(Resident::copy(project));
+                let mut hyper = HyperConnection::new(project, base, scale, &SIZES, eps);
+                let want: Vec<f32> =
+                    hyper.mix(&want_streams).into_iter().flat_map(|mix| mix.values).collect();
+                onto(hyper.weights_mut(), &GPU);
+                let (collapsed, mixes) = expand_collapse_and_mix(
+                    &KERNELS, output, &mut gpu_streams, &coefficients, &weight, eps, &hyper,
+                )
+                .unwrap();
+                assert_close(&GPU.download(&mixes).unwrap(), &want, 1e-4, "mixes");
+                collapsed
+            }
+        };
         assert_close(&GPU.download(&gpu_streams).unwrap(), &want_streams, 1e-5, "streams");
         assert_close(&GPU.download(&collapsed).unwrap(), &want_collapsed, 1e-4, "collapsed");
-        assert_close(&GPU.download(&inverse_rms).unwrap(), &want_inverse_rms, 1e-5, "inverse rms");
     }
 }

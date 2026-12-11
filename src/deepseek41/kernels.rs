@@ -91,8 +91,8 @@ impl Split {
 #[derive(Debug)]
 pub struct Kernels<'g> {
     pub(crate) gpu: &'g Gpu,
-    pub(crate) hyper_coefficients: CudaFunction,
-    pub(crate) hyper_post_collapse: CudaFunction,
+    pub(crate) hyper_post_parts: CudaFunction,
+    pub(crate) hyper_finish: CudaFunction,
     pub(crate) engram_gate: CudaFunction,
     norm_rows: CudaFunction,
     rope_rows: CudaFunction,
@@ -249,8 +249,8 @@ impl<'g> Kernels<'g> {
             .is_ok();
         Ok(Self {
             gpu,
-            hyper_coefficients: load("hyper_coefficients")?,
-            hyper_post_collapse: load("hyper_post_collapse")?,
+            hyper_post_parts: load("hyper_post_parts")?,
+            hyper_finish: load("hyper_finish")?,
             engram_gate: load("engram_gate")?,
             norm_rows: load("norm_rows")?,
             rope_rows: load("rope_rows")?,

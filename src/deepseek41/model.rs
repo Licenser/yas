@@ -7,7 +7,9 @@ mod tests;
 use crate::deepseek41::attention::{Attention, GpuHandoff, Handoff, Memory, Vectors};
 use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::engram::{self, Engram, Hashes, Lookback, NgramHash};
-use crate::deepseek41::hyper::{HyperConnection, Mix, collapse, expand_and_collapse};
+use crate::deepseek41::hyper::{
+    HyperConnection, Mix, collapse, expand_and_collapse, expand_collapse_and_mix,
+};
 use crate::deepseek41::kernels::{COEFFICIENTS, Columns, Kernels, PART_KEYS, PARTS_BYTES};
 use crate::deepseek41::load::{LoadError, Loader, Sublayer};
 use crate::deepseek41::moe::{Expert, ExpertId, Moe, Prefetched, Streamed, prefetch_layers};
@@ -965,7 +967,7 @@ impl<'a> Model<'a> {
             output,
             coefficients,
         } = last;
-        let (x, _) = expand_and_collapse(
+        let x = expand_and_collapse(
             kernels,
             output.as_deref(),
             &mut streams,
@@ -1138,28 +1140,26 @@ impl Block<'_> {
         let (kernels, eps) = (&on_gpu.kernels, on_gpu.eps);
         let [attention_norm, moe_norm] = &on_gpu.norms[self.layer];
         let (output, c) = (last.output.as_deref(), &last.coefficients);
-        let (x, inverse_rms) =
-            expand_and_collapse(kernels, output, streams, c, attention_norm, eps)?;
-        let tokens = inverse_rms.len();
+        let next = &self.attention_hyper;
+        let (x, attention_mixes) =
+            expand_collapse_and_mix(kernels, output, streams, c, attention_norm, eps, next)?;
+        let tokens = x.len() / attention_norm.len();
         probes::attention_start(self.layer, tokens);
-        let attention_mixes = self
-            .attention_hyper
-            .mix_on_gpu(kernels, streams, &inverse_rms)?;
         let vectors = &on_gpu.attention[self.layer];
         let output =
             (self.attention).forward_on_gpu(kernels, vectors, &x, start, memory, handoff)?;
         probes::attention_done(self.layer);
         probes::moe_start(self.layer, tokens);
         // The experts read the copies as attention's coefficients collapse them.
-        let (x, inverse_rms) = expand_and_collapse(
+        let (x, moe_mixes) = expand_collapse_and_mix(
             kernels,
             Some(&output),
             streams,
             &attention_mixes,
             moe_norm,
             eps,
+            &self.moe_hyper,
         )?;
-        let moe_mixes = self.moe_hyper.mix_on_gpu(kernels, streams, &inverse_rms)?;
         let (output, picked) = self.moe.apply_on_gpu(kernels, &x, streamed)?;
         probes::moe_done(self.layer);
         let pending = Pending {
