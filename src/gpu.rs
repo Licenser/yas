@@ -168,9 +168,6 @@ const HALF_THREADS: u32 = 256;
 /// The first compute capability whose tensor cores multiply int8 tiles of 16 × 8 × 32.
 const INT8_CAPABILITY: i32 = 8;
 
-/// Types whose single tokens multiply in int8: the routed experts'.
-const SINGLE_INT8: [GgmlType; 3] = [GgmlType::IQ2_XXS, GgmlType::IQ2_XS, GgmlType::IQ1_M];
-
 /// Rows a block of the single-token int8 kernels multiplies, a warp each.
 const SINGLE_INT8_ROWS: u32 = 8;
 
@@ -729,17 +726,15 @@ impl Gpu {
             .find(|kernel| kernel.kind == kind)
     }
 
-    /// The kernels that multiply `tokens` tokens with matrices of `kind` in int8: a chunk's tokens,
-    /// on a GPU whose tensor cores multiply int8.
+    /// The kernels that multiply `tokens` tokens with matrices of `kind` in int8, on a GPU whose
+    /// tensor cores multiply int8.
     fn int8_kernels(&self, kind: GgmlType, tokens: usize) -> Option<&Int8Kernels> {
         let kernels = || {
             self.int8_kernels
                 .iter()
                 .find(|kernels| kernels.kind == kind)
         };
-        (tokens > 1 || tokens == 1 && SINGLE_INT8.contains(&kind))
-            .then(kernels)
-            .flatten()
+        (tokens > 0).then(kernels).flatten()
     }
 
     /// Whether [`Gpu::grouped_products`] takes matrices of `kind`.

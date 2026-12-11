@@ -264,12 +264,19 @@ fn chunks_of_every_int8_type_are_the_decoded_dot_products() {
     grouped_products_are_each_matrixs_own(&mut rng);
 }
 
-/// A single token of the experts' types multiplies in int8 and gives the decoded rows' dot products
+/// A single token of each int8 type multiplies in int8 and gives the decoded rows' dot products
 /// with the token rounded to int8, whether its row leaves lanes idle or takes them several steps.
 #[test]
-fn single_tokens_of_the_experts_types_are_int8_dot_products() {
+fn single_tokens_of_every_int8_type_are_int8_dot_products() {
     let mut rng = StdRng::seed_from_u64(8);
-    let kinds = [GgmlType::IQ2_XXS, GgmlType::IQ2_XS, GgmlType::IQ1_M];
+    let kinds = [
+        GgmlType::IQ2_XXS,
+        GgmlType::IQ2_XS,
+        GgmlType::IQ1_M,
+        GgmlType::Q5_K,
+        GgmlType::Q6_K,
+        GgmlType::Q8_0,
+    ];
     let shapes = [(13, 256), (130, 2304), (9, 5120)];
     for (kind, (rows, cols)) in kinds.into_iter().flat_map(|k| shapes.map(|s| (k, s))) {
         assert!(GPU.multiplies_in_int8(kind, 1, cols), "{kind:?} in int8");
@@ -547,7 +554,7 @@ fn grouped_products_are_each_matrixs_own(rng: &mut StdRng) {
     let got = GPU.download(&out).unwrap();
     for (matrix, &(first, count)) in matrices.iter().zip(&spans) {
         let span = &x[first * cols..(first + count) * cols];
-        // A single token multiplies in int8 only beside another.
+        // Beside another, a single token takes the tile kernels, whose sums the grouped ones match.
         let alone = on_gpu(matrix, &[span, span].concat());
         let want = &alone[..count * rows];
         let got = &got[first * rows..(first + count) * rows];
