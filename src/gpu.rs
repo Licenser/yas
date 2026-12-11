@@ -304,20 +304,7 @@ impl Gpu {
     /// [`GpuError::Driver`] when CUDA cannot open the GPU or load the kernels onto it.
     pub fn new(ordinal: usize) -> Result<Self, GpuError> {
         let context = CudaContext::new(ordinal)?;
-        let mut pool = std::ptr::null_mut();
-        // SAFETY: the driver writes the device's pool to `pool`.
-        unsafe { sys::cuDeviceGetDefaultMemPool(&raw mut pool, context.cu_device()) }.result()?;
-        let mut keep = u64::MAX;
-        // The pool keeps freed memory for later buffers instead of handing it back at each wait.
-        // SAFETY: the threshold is a 64-bit value.
-        unsafe {
-            sys::cuMemPoolSetAttribute(
-                pool,
-                sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD,
-                (&raw mut keep).cast(),
-            )
-        }
-        .result()?;
+        keep_freed_memory(&context)?;
         let matrix = context.load_module(Ptx::from_binary(MATRIX.to_vec()))?;
         let stream = context.new_stream()?;
         let copies = context.new_stream()?;
@@ -999,6 +986,24 @@ impl Gpu {
         }
         Ok(())
     }
+}
+
+/// Makes the pool of `context`'s device keep freed memory for later buffers instead of handing it
+/// back at each wait.
+fn keep_freed_memory(context: &CudaContext) -> Result<(), DriverError> {
+    let mut pool = std::ptr::null_mut();
+    // SAFETY: the driver writes the device's pool to `pool`.
+    unsafe { sys::cuDeviceGetDefaultMemPool(&raw mut pool, context.cu_device()) }.result()?;
+    let mut keep = u64::MAX;
+    // SAFETY: the threshold is a 64-bit value.
+    unsafe {
+        sys::cuMemPoolSetAttribute(
+            pool,
+            sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD,
+            (&raw mut keep).cast(),
+        )
+    }
+    .result()
 }
 
 /// Queues `work` on `stream`, which moves `bytes` bytes, timed in `timing` while a tracer wants it.
