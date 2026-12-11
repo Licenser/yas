@@ -139,7 +139,8 @@ impl<'a> Weights<'a> {
         assert_eq!(x.len(), tokens * self.cols(), "whole tokens");
         match self {
             Self::Gpu(on, matrix) if ptr::eq(*on, gpu) => {
-                let mut out = gpu.zeros(tokens * self.rows())?;
+                // SAFETY: `apply` writes every product.
+                let mut out = unsafe { gpu.unwritten(tokens * self.rows()) }?;
                 matrix.apply(gpu, x, &mut out)?;
                 Ok(out)
             }

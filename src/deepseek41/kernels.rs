@@ -701,9 +701,11 @@ impl<'g> Kernels<'g> {
             .into_iter()
             .chain(keys.compressed.map(|c| c.slice(..)));
         let parts: Vec<CudaView<f32>> = parts.collect();
-        let mut rows = self
-            .gpu
-            .zeroed::<u16>(parts.iter().map(CudaView::len).sum())?;
+        // SAFETY: the halves below write each row, a launch each part.
+        let mut rows = unsafe {
+            self.gpu
+                .unwritten::<u16>(parts.iter().map(CudaView::len).sum())
+        }?;
         let mut at = 0;
         for part in &parts {
             let n = part.len();

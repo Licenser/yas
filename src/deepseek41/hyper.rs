@@ -134,7 +134,8 @@ impl<'a> HyperConnection<'a> {
             tokens * self.project.cols(),
             "a stream a token"
         );
-        let mut values = gpu.zeros(tokens * COEFFICIENTS)?;
+        // SAFETY: `apply` writes every product.
+        let mut values = unsafe { gpu.unwritten(tokens * COEFFICIENTS) }?;
         project.apply(gpu, streams, &mut values)?;
         let constants = Constants {
             scale: self.scale,
@@ -322,8 +323,9 @@ pub fn expand_and_collapse(
         output.is_none_or(|o| o.len() == tokens * dim),
         "an output a token"
     );
-    let mut collapsed = gpu.zeros(tokens * dim)?;
-    let mut inverse_rms = gpu.zeros(tokens)?;
+    // SAFETY: the kernel writes each token's row and inverse root mean square.
+    let (mut collapsed, mut inverse_rms) =
+        unsafe { (gpu.unwritten(tokens * dim)?, gpu.unwritten(tokens)?) };
     let shared = u32::try_from(dim * size_of::<f32>()).expect("a row fits in u32");
     assert!(
         shared <= 48 << 10,

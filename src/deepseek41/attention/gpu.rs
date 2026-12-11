@@ -270,8 +270,13 @@ impl Attention<'_> {
         } = self.sizes;
         let tokens = heads_out.len() / (heads * head_dim);
         let width = heads * head_dim / out_groups;
-        let mut grouped = gpu.zeros(tokens * out_groups * out_rank)?;
-        let mut part = gpu.zeros(tokens * width)?;
+        // SAFETY: each group's copies write all of `part`, and together all of `grouped`.
+        let (mut grouped, mut part) = unsafe {
+            (
+                gpu.unwritten(tokens * out_groups * out_rank)?,
+                gpu.unwritten(tokens * width)?,
+            )
+        };
         for (g, matrix) in self.weights.out_a.iter().enumerate() {
             let heads_at = Columns {
                 width: heads * head_dim,
