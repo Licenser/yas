@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::Instant;
 use std::{fs, io, thread};
+use tokio::sync::oneshot;
 use tracing_subscriber::EnvFilter;
 use yas::api;
 use yas::cli::Cli;
@@ -77,21 +78,34 @@ enum StartError {
     Spawn(#[source] io::Error),
     #[error("the engine thread stopped while loading the model")]
     Stopped,
+    #[error("the engine thread stopped, so the server has stopped too")]
+    EngineStopped,
 }
 
 /// Serves the API until Ctrl-C, with the model `cli` names loaded.
 fn run(cli: &Cli) -> Result<(), StartError> {
     let runtime = server::runtime()?;
     let listener = runtime.block_on(server::bind(cli.addr()))?;
-    let engine = cli.model().map(|path| start(cli, path)).transpose()?;
+    let (engine, gone) = match cli.model() {
+        Some(path) => {
+            let (engine, gone) = start(cli, path)?;
+            (Some(engine), Some(gone))
+        }
+        None => (None, None),
+    };
     tracing::info!("listening on {}", cli.addr());
     let routes = api::router(engine, cli.api_key().cloned());
-    runtime.block_on(server::serve(listener, routes, ctrl_c()))?;
-    Ok(())
+    let (report, mut reported) = oneshot::channel();
+    runtime.block_on(server::serve(listener, routes, stopped(gone, report)))?;
+    match reported.try_recv() {
+        Ok(()) => Err(StartError::EngineStopped),
+        Err(_) => Ok(()),
+    }
 }
 
-/// The engine of the model at `path`, loaded on a thread of its own that then answers its jobs.
-fn start(cli: &Cli, path: &Path) -> Result<Engine, StartError> {
+/// The engine of the model at `path`, loaded on a thread of its own that then answers its jobs,
+/// and the receiver that completes once that thread has ended.
+fn start(cli: &Cli, path: &Path) -> Result<(Engine, oneshot::Receiver<()>), StartError> {
     let started = Instant::now();
     tracing::info!("loading {}", path.display());
     threads::start(&threads::engine_cpus()?)?;
@@ -126,14 +140,15 @@ fn start(cli: &Cli, path: &Path) -> Result<Engine, StartError> {
         context,
     };
     let (loaded, load) = mpsc::sync_channel(1);
+    let (alive, gone) = oneshot::channel::<()>();
     thread::Builder::new()
         .name("engine".into())
-        .spawn(move || loading.run(queue, &loaded))
+        .spawn(move || loading.run(queue, &loaded, alive))
         .map_err(StartError::Spawn)?;
     load.recv().map_err(|_| StartError::Stopped)??;
     let seconds = started.elapsed().as_secs_f64();
     tracing::info!("loaded {} in {seconds:.1} s", engine.model().0);
-    Ok(engine)
+    Ok((engine, gone))
 }
 
 /// What the engine thread loads the model from, and reads its jobs with.
@@ -149,8 +164,13 @@ struct Loading {
 
 impl Loading {
     /// Opens the GPUs and loads the model on this thread, so their contexts are current here;
-    /// tells `loaded` how that went, then answers the jobs of `queue`.
-    fn run(self, queue: Receiver<Job>, loaded: &SyncSender<Result<(), StartError>>) {
+    /// tells `loaded` how that went, then answers the jobs of `queue` while it holds `alive`.
+    fn run(
+        self,
+        queue: Receiver<Job>,
+        loaded: &SyncSender<Result<(), StartError>>,
+        alive: oneshot::Sender<()>,
+    ) {
         // A send that fails finds the server gone, with no one left to tell.
         let gpus: Vec<Gpu> = match self.ordinals.into_iter().map(Gpu::new).collect() {
             Ok(gpus) => gpus,
@@ -162,12 +182,31 @@ impl Loading {
         let (readers, profile) = (Readers::default(), self.profile.as_ref());
         match Model::load(&self.gguf, self.config, &gpus, readers, PASS, profile) {
             Ok(model) => {
+                // Dropped before the model, whose memory takes seconds to free, also in a panic.
+                let _alive = alive;
                 let _ = loaded.send(Ok(()));
                 engine::serve(queue, &model, &self.tokenizer, self.context);
             }
             Err(err) => {
                 let _ = loaded.send(Err(StartError::Load(err)));
             }
+        }
+    }
+}
+
+/// Completes on Ctrl-C, or once the engine thread `gone` waits on has ended, which it tells `report`.
+async fn stopped(gone: Option<oneshot::Receiver<()>>, report: oneshot::Sender<()>) {
+    let engine = async {
+        match gone {
+            Some(gone) => drop(gone.await),
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        () = ctrl_c() => {}
+        () = engine => {
+            tracing::error!("the engine thread has stopped");
+            let _ = report.send(());
         }
     }
 }
