@@ -1,4 +1,4 @@
-use super::{Choice, Expert, ExpertId, Moe, Pick, Router, Streamed, picks, score};
+use super::{Choice, Expert, ExpertId, Moe, Pick, Router, Streamed, picks, prefetch_layers, score};
 use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::fixture::{Reference, assert_close, onto};
 use crate::deepseek41::kernels::Kernels;
@@ -199,6 +199,57 @@ fn layers_streaming_their_experts_give_the_references_outputs() {
             let got = GPU.download(&got).unwrap();
             assert_close(&got, &want, 2e-6, &format!("layer {i}, choice {c}"));
         }
+    }
+}
+
+/// Layers whose experts are copied ahead together, into one memory, give the reference's outputs.
+#[test]
+fn layers_copied_ahead_together_give_the_references_outputs() {
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    let kernels = Kernels::new(&GPU).unwrap();
+    let reference = Reference::open("moe.gguf");
+    let layers: Vec<Moe> = (0..config.layers.len())
+        .map(|i| {
+            let mut moe = layer(&tiny, &config, i);
+            for weights in moe.weights_mut().0 {
+                onto(weights, &GPU);
+            }
+            moe
+        })
+        .collect();
+    let picked = |i: usize| (0..layers[i].experts.len()).filter(move |e| (e + i).is_multiple_of(2));
+    let ids: Vec<Vec<ExpertId>> = (0..layers.len())
+        .map(|i| picked(i).map(ExpertId).collect())
+        .collect();
+    let bytes: usize = (layers.iter().flat_map(|moe| &moe.experts))
+        .flat_map(|expert| expert.in_memory().unwrap())
+        .map(|matrix| matrix.bytes().len() + SPAN_ALIGN)
+        .sum();
+    let [mut ahead, mut routed] = [(); 2].map(|()| CopyMemory::new(&GPU, bytes).unwrap());
+    let named: Vec<(&Moe, Vec<ExpertId>)> = layers.iter().zip(ids.clone()).collect();
+    let prefetched = prefetch_layers(&GPU, &named, &mut ahead).unwrap();
+    for (i, (moe, prefetched)) in layers.iter().zip(&prefetched).enumerate() {
+        let copies: Vec<ExpertId> = (prefetched.experts.iter().enumerate())
+            .filter(|(_, copy)| copy.is_some())
+            .map(|(id, _)| ExpertId(id))
+            .collect();
+        assert_eq!(copies, ids[i], "layer {i}");
+        let input = GPU
+            .upload(&reference.floats(&format!("moe.{i}.input")))
+            .unwrap();
+        let streamed = Streamed {
+            ahead: prefetched,
+            routed: &mut routed,
+        };
+        let got = moe.apply_on_gpu(&kernels, &input, Some(streamed)).unwrap();
+        let want = reference.floats(&format!("moe.{i}.output"));
+        assert_close(
+            &GPU.download(&got).unwrap(),
+            &want,
+            2e-6,
+            &format!("layer {i}"),
+        );
     }
 }
 

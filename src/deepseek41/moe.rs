@@ -411,53 +411,8 @@ impl<'a> Moe<'a> {
         ids: impl IntoIterator<Item = ExpertId>,
         memory: &mut CopyMemory,
     ) -> Result<Prefetched<'g>, GpuError> {
-        let mut residents: Vec<(ExpertId, usize, &Resident)> = (ids.into_iter())
-            .filter_map(|id| Some((id, self.experts[id.0].residents()?)))
-            .flat_map(|(id, matrices)| {
-                matrices
-                    .into_iter()
-                    .enumerate()
-                    .map(move |(m, r)| (id, m, r))
-            })
-            .collect();
-        let mut experts: Vec<Option<Expert<'g>>> = self.experts.iter().map(|_| None).collect();
-        if residents.is_empty() {
-            return Ok(Prefetched { experts });
-        }
-        let region = |r: &Resident| r.in_region().0.as_ptr();
-        residents.sort_by_key(|(.., r)| (region(r), r.in_region().1));
-        // Matrices back to back in one region of memory go over in one copy.
-        let mut spans: Vec<&[u8]> = Vec::new();
-        let mut run: Option<(&[u8], usize, usize)> = None;
-        for (.., r) in &residents {
-            let (bytes, at) = r.in_region();
-            let end = at + r.matrix().bytes().len();
-            run = match run {
-                Some((held, start, last)) if ptr::eq(held, bytes) && last == at => {
-                    Some((held, start, end))
-                }
-                Some((held, start, last)) => {
-                    spans.push(&held[start..last]);
-                    Some((bytes, at, end))
-                }
-                None => Some((bytes, at, end)),
-            };
-        }
-        spans.extend(run.map(|(held, start, last)| &held[start..last]));
-        let matrices: Vec<Matrix> = residents.iter().map(|(.., r)| r.matrix()).collect();
-        // SAFETY: the experts' memory is the model's, which outlives the copies.
-        let copies = unsafe { gpu.copy_within(&spans, &matrices, memory) }?;
-        let mut parts: Vec<[Option<Weights<'g>>; 3]> =
-            self.experts.iter().map(|_| [None, None, None]).collect();
-        for ((id, m, _), copy) in residents.iter().zip(copies) {
-            parts[id.0][*m] = Some(Weights::Gpu(gpu, copy));
-        }
-        for (id, [gate, up, down]) in parts.into_iter().enumerate() {
-            if let (Some(gate), Some(up), Some(down)) = (gate, up, down) {
-                experts[id] = Some(Expert::new(gate, up, down, self.experts[id].limit));
-            }
-        }
-        Ok(Prefetched { experts })
+        let mut prefetched = prefetch_layers(gpu, &[(self, ids.into_iter().collect())], memory)?;
+        Ok(prefetched.swap_remove(0))
     }
 
     /// # Panics
@@ -930,6 +885,66 @@ impl<'a> Moe<'a> {
         multiply_in_memory(jobs.collect());
         downs
     }
+}
+
+/// Copies on `gpu` of each of `layers`' experts named beside it, which stream there, queued on its
+/// copies into `memory` one after another.
+///
+/// # Errors
+///
+/// [`GpuError::Driver`] when the GPU cannot hold or queue them.
+pub fn prefetch_layers<'g>(
+    gpu: &'g Gpu,
+    layers: &[(&Moe, Vec<ExpertId>)],
+    memory: &mut CopyMemory,
+) -> Result<Vec<Prefetched<'g>>, GpuError> {
+    let mut residents: Vec<(usize, ExpertId, usize, &Resident)> = Vec::new();
+    for (layer, (moe, ids)) in layers.iter().enumerate() {
+        for &id in ids {
+            let Some(matrices) = moe.experts[id.0].residents() else {
+                continue;
+            };
+            residents.extend((matrices.into_iter().enumerate()).map(|(m, r)| (layer, id, m, r)));
+        }
+    }
+    let mut parts: Vec<Vec<[Option<Weights<'g>>; 3]>> = (layers.iter())
+        .map(|(moe, _)| moe.experts.iter().map(|_| [None, None, None]).collect())
+        .collect();
+    if !residents.is_empty() {
+        let region = |r: &Resident| r.in_region().0.as_ptr();
+        residents.sort_by_key(|(.., r)| (region(r), r.in_region().1));
+        // Matrices back to back in one region of memory go over in one copy.
+        let mut spans: Vec<&[u8]> = Vec::new();
+        let mut run: Option<(&[u8], usize, usize)> = None;
+        for (.., r) in &residents {
+            let (bytes, at) = r.in_region();
+            let end = at + r.matrix().bytes().len();
+            run = match run {
+                Some((held, start, last)) if ptr::eq(held, bytes) && last == at => {
+                    Some((held, start, end))
+                }
+                Some((held, start, last)) => {
+                    spans.push(&held[start..last]);
+                    Some((bytes, at, end))
+                }
+                None => Some((bytes, at, end)),
+            };
+        }
+        spans.extend(run.map(|(held, start, last)| &held[start..last]));
+        let matrices: Vec<Matrix> = residents.iter().map(|(.., r)| r.matrix()).collect();
+        // SAFETY: the experts' memory is the model's, which outlives the copies.
+        let copies = unsafe { gpu.copy_within(&spans, &matrices, memory) }?;
+        for ((layer, id, m, _), copy) in residents.iter().zip(copies) {
+            parts[*layer][id.0][*m] = Some(Weights::Gpu(gpu, copy));
+        }
+    }
+    let prefetched = (layers.iter().zip(parts)).map(|((moe, _), parts)| {
+        let experts = (moe.experts.iter().zip(parts))
+            .map(|(expert, [gate, up, down])| Some(Expert::new(gate?, up?, down?, expert.limit)))
+            .collect();
+        Prefetched { experts }
+    });
+    Ok(prefetched.collect())
 }
 
 /// [`multiply_all`], traced as one matrix of all the jobs' rows.
