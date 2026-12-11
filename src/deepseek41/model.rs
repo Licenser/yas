@@ -443,20 +443,7 @@ impl<'a> Model<'a> {
         let (dim, width) = (self.config.dim, self.config.hyper.copies * self.config.dim);
         let mut kept = tokens.len();
         let gpu = kernels.gpu;
-        // Each copy of the streams starts as the token's embedding.
-        let embeddings = gpu.upload(&self.embeddings(tokens))?;
-        let mut streams = gpu.zeroed(tokens.len() * width)?;
-        let embedding = Columns {
-            width: dim,
-            offset: 0,
-        };
-        for copy in 0..self.config.hyper.copies {
-            let to = Columns {
-                width,
-                offset: copy * dim,
-            };
-            kernels.copy_columns(&embeddings, embedding, &mut streams, to, dim)?;
-        }
+        let mut streams = self.streams_on_gpu(kernels, tokens)?;
         // The first attention reads the first copy alone.
         let mut first = vec![0.0; tokens.len() * COEFFICIENTS];
         first
@@ -540,6 +527,30 @@ impl<'a> Model<'a> {
         )?;
         let mut x = gpu.download(&x)?;
         Ok(x.split_off((kept - 1) * self.config.dim))
+    }
+
+    /// On the GPU of `kernels`, each of `tokens`' embedding in each copy of its stream.
+    fn streams_on_gpu(
+        &self,
+        kernels: &Kernels,
+        tokens: &[TokenId],
+    ) -> Result<CudaSlice<f32>, GpuError> {
+        let gpu = kernels.gpu;
+        let (dim, width) = (self.config.dim, self.config.hyper.copies * self.config.dim);
+        let embeddings = gpu.upload(&self.embeddings(tokens))?;
+        let mut streams = gpu.zeroed(tokens.len() * width)?;
+        let embedding = Columns {
+            width: dim,
+            offset: 0,
+        };
+        for copy in 0..self.config.hyper.copies {
+            let to = Columns {
+                width,
+                offset: copy * dim,
+            };
+            kernels.copy_columns(&embeddings, embedding, &mut streams, to, dim)?;
+        }
+        Ok(streams)
     }
 
     /// Each of `tokens`' embedding, in each copy of its stream.
