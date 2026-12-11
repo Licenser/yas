@@ -315,41 +315,62 @@ fn ranked(profile: &Profile, layers: usize, experts: usize) -> Vec<Vec<ExpertId>
     (0..layers).map(ranked).collect()
 }
 
+/// Where an expert's matrices go, and the copy a later GPU keeps of one that stays in memory.
+#[derive(Debug)]
+struct ExpertPlace {
+    matrices: [Planned; 3],
+    cached: Option<[Planned; 3]>,
+}
+
 /// Places `experts` on each GPU of `rooms` in turn, in `order`, each whose types it has kernels
 /// for and that fits in what is left of its room beside the page tables of what stays in memory;
-/// the rest in memory.
+/// the rest, and those on a later GPU as well, in memory.
 fn plan_experts<'a>(
     plan: &mut Plan<'a>,
     experts: &[[Matrix<'a>; 3]],
     order: &[usize],
     rooms: &mut [(&'a Gpu, Bytes)],
-) -> Result<Vec<[Planned; 3]>, GpuError> {
+) -> Result<Vec<ExpertPlace>, GpuError> {
     let size = |expert: &[Matrix; 3]| expert.iter().map(|m| m.bytes().len()).sum::<usize>();
     let mut held = plan.in_memory().0 + experts.iter().map(size).sum::<usize>();
-    let mut places: Vec<Option<[Planned; 3]>> = vec![None; experts.len()];
-    for (gpu, room) in rooms {
+    let mut places: Vec<Option<(usize, [Planned; 3])>> = vec![None; experts.len()];
+    for (g, (gpu, room)) in rooms.iter_mut().enumerate() {
         for &i in order {
             let (expert, place) = (&experts[i], &mut places[i]);
             let size = size(expert);
+            // A later GPU's experts stay in memory too, for the first GPU to stream them.
+            let stays = if g == 0 { held - size } else { held };
             let fits = || {
-                let tables = (held - size).div_ceil(LOCKED_PER_TABLE_BYTE);
+                let tables = stays.div_ceil(LOCKED_PER_TABLE_BYTE);
                 size + tables <= room.0 && expert.iter().all(|m| gpu.multiplies(m.kind()))
             };
             if place.is_none() && fits() {
                 let [gate, up, down] = *expert;
-                *place = Some([
-                    plan.gpu(gpu, gate)?,
-                    plan.gpu(gpu, up)?,
-                    plan.gpu(gpu, down)?,
-                ]);
+                *place = Some((
+                    g,
+                    [
+                        plan.gpu(gpu, gate)?,
+                        plan.gpu(gpu, up)?,
+                        plan.gpu(gpu, down)?,
+                    ],
+                ));
                 room.0 -= size;
-                held -= size;
+                held = stays;
             }
         }
     }
     let rest = places.into_iter().zip(experts);
     Ok(rest
-        .map(|(place, expert)| place.unwrap_or_else(|| expert.map(|matrix| plan.memory(matrix))))
+        .map(|(place, expert)| match place {
+            Some((0, matrices)) => ExpertPlace {
+                matrices,
+                cached: None,
+            },
+            cached => ExpertPlace {
+                matrices: expert.map(|matrix| plan.memory(matrix)),
+                cached: cached.map(|(_, copy)| copy),
+            },
+        })
         .collect())
 }
 
@@ -366,7 +387,7 @@ impl<'a> Model<'a> {
     /// The model in `gguf`, which `config` describes: the weights it multiplies on the first of
     /// `gpus` where it has a kernel for them, then as many routed experts as fit on each of them in
     /// turn, from the last layer back, those of the last tokens' layers hottest first by `profile`;
-    /// the rest in memory. `readers` read the files at once. A pass through the blocks takes at most
+    /// the rest, and those on a later GPU as well, in memory. `readers` read the files at once. A pass through the blocks takes at most
     /// `pass` tokens, and the first GPU keeps room for one.
     ///
     /// # Errors
@@ -431,16 +452,12 @@ impl<'a> Model<'a> {
         let mut rooms = (gpus.iter().zip(spares))
             .map(|(gpu, spare)| Ok((gpu, Bytes(gpu.free()?.0.saturating_sub(spare.0)))))
             .collect::<Result<Vec<_>, GpuError>>()?;
-        planned.extend(
-            plan_experts(
-                &mut plan,
-                &experts,
-                &placement(&config, profile, &owners, pass),
-                &mut rooms,
-            )?
-            .into_iter()
-            .flatten(),
-        );
+        let order = placement(&config, profile, &owners, pass);
+        let (matrices, cached): (Vec<_>, Vec<_>) =
+            (plan_experts(&mut plan, &experts, &order, &mut rooms)?.into_iter())
+                .map(|place| (place.matrices, place.cached))
+                .unzip();
+        planned.extend(matrices.into_iter().flatten());
         let mut placed = plan.read(readers)?;
         for (weights, planned) in dense
             .into_iter()
@@ -448,6 +465,13 @@ impl<'a> Model<'a> {
             .zip(planned)
         {
             *weights = placed.take(planned);
+        }
+        for (&(layer, id), cached) in owners.iter().zip(cached) {
+            if let Some(cached) = cached {
+                blocks[layer]
+                    .moe
+                    .cache(id, cached.map(|planned| placed.take(planned)));
+            }
         }
         let Weights::Host(embedding) = placed.take(embedding) else {
             unreachable!("the embedding is planned in memory");

@@ -433,6 +433,44 @@ fn experts_run_on_the_gpu_as_through_the_host() {
     }
 }
 
+/// A miss of the main GPU runs on the expert's copy on a cache GPU before its copy in memory.
+#[test]
+fn a_cached_expert_runs_on_its_cache_gpu_before_the_host() {
+    let copy = |moe: &Moe<'static>, id: usize| {
+        let expert = &moe.experts[id];
+        [&expert.gate, &expert.up, &expert.down]
+            .map(|weights| Weights::Host(Resident::copy(weights.in_memory().unwrap())))
+    };
+    let on_gpu = |moe: &Moe<'static>, id: usize| {
+        let mut weights = copy(moe, id);
+        for weights in &mut weights {
+            onto(weights, &GPU);
+        }
+        weights
+    };
+    // The cached copy holds another expert's matrices, so the outputs show which copy ran.
+    let mut moe = grouped_layer(7, GgmlType::Q8_0);
+    let cached = on_gpu(&moe, 1);
+    moe.cache(ExpertId(0), cached);
+    let mut want = grouped_layer(7, GgmlType::Q8_0);
+    let [gate, up, down] = on_gpu(&want, 1);
+    want.experts[0] = Expert::new(gate, up, down, 0.0);
+    let dim = moe.router.project.cols();
+    let x: Vec<f32> = (0..64 * dim)
+        .map(|j| f32::from(u8::try_from((j * 7) % 13).unwrap()) / 4.0 - 1.5)
+        .collect();
+    let routes = moe.router.route(&x);
+    let picked = picks(&routes, moe.experts.len());
+    assert!(
+        picked.iter().any(|pick| pick.0 == ExpertId(0)),
+        "a token picks the cached expert"
+    );
+    let (mut got, mut expected) = (vec![0.0; x.len()], vec![0.0; x.len()]);
+    moe.apply(&x, &mut got);
+    want.apply(&x, &mut expected);
+    assert_close(&got, &expected, 1e-6, "outputs");
+}
+
 /// Without a limit the activations pass unclamped, as with an infinite one.
 #[test]
 fn a_zero_limit_clamps_nothing() {

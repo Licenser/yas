@@ -1,4 +1,6 @@
-use super::{LOCKED_PER_TABLE_BYTE, Model, placement, plan_dense, plan_experts, reaching};
+use super::{
+    ExpertPlace, LOCKED_PER_TABLE_BYTE, Model, placement, plan_dense, plan_experts, reaching,
+};
 use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::Loader;
@@ -220,6 +222,11 @@ fn gpus_of(placed: &mut Placed, planned: Vec<[Planned; 3]>, gpus: &[Gpu]) -> Vec
     planned.into_iter().map(expert).collect()
 }
 
+/// Where `planned` put each expert's matrices, its copies on a later GPU aside.
+fn matrices(planned: Vec<ExpertPlace>) -> Vec<[Planned; 3]> {
+    planned.into_iter().map(|p| p.matrices).collect()
+}
+
 /// The tiny model's config, read once.
 static TINY: LazyLock<Config> = LazyLock::new(|| Reference::open("tiny.gguf").config());
 
@@ -280,7 +287,7 @@ proptest! {
     }
 }
 
-/// Routed experts fill each GPU in turn, in their order.
+/// Routed experts fill each GPU in turn, in their order; a later GPU's stay in memory as well.
 #[test]
 fn routed_experts_fill_each_gpu_in_turn() {
     let ordinal = Gpu::roomiest().unwrap();
@@ -299,11 +306,19 @@ fn routed_experts_fill_each_gpu_in_turn() {
     let planned = plan_experts(&mut plan, &experts, &order, &mut rooms).unwrap();
     let left = rooms.map(|(_, room)| room);
     assert_eq!(left, [Bytes(expert / 2), Bytes(expert / 4)]);
-    let mut want = vec![None; experts.len()];
     let last = experts.len() - 3;
-    want[last..].copy_from_slice(&[Some(1), Some(1), Some(0)]);
+    let (mut held, mut cached) = (vec![None; experts.len()], vec![None; experts.len()]);
+    held[last + 2] = Some(0);
+    cached[last..last + 2].copy_from_slice(&[Some(1), Some(1)]);
+    let (matrices, copies): (Vec<_>, Vec<_>) = (planned.into_iter())
+        .map(|p| (p.matrices, p.cached))
+        .unzip();
     let mut placed = plan.read(Readers::default()).unwrap();
-    assert_eq!(gpus_of(&mut placed, planned, &gpus), want);
+    assert_eq!(gpus_of(&mut placed, matrices, &gpus), held);
+    let copies: Vec<Option<usize>> = (copies.into_iter())
+        .map(|copy| copy.and_then(|copy| gpus_of(&mut placed, vec![copy], &gpus)[0]))
+        .collect();
+    assert_eq!(copies, cached);
 }
 
 /// An expert goes to a GPU only with room left for the page tables each GPU keeps of the memory
@@ -325,7 +340,7 @@ fn experts_leave_room_for_the_page_tables_of_locked_memory() {
         let order: Vec<usize> = (0..experts.len()).rev().collect();
         let planned = plan_experts(&mut plan, &experts, &order, &mut rooms).unwrap();
         let mut placed = plan.read(Readers::default()).unwrap();
-        let placed = gpus_of(&mut placed, planned, &gpus);
+        let placed = gpus_of(&mut placed, matrices(planned), &gpus);
         assert_eq!(
             placed.iter().flatten().count(),
             on_gpu,
@@ -351,5 +366,8 @@ fn weights_of_a_type_without_a_gpu_kernel_go_into_memory() {
     let mut placed = plan.read(Readers::default()).unwrap();
     let dense = dense.map(|planned| gpu_of(&mut placed, planned, &gpus));
     assert_eq!(dense, [None, Some(0)]);
-    assert_eq!(gpus_of(&mut placed, planned, &gpus), [None, Some(0)]);
+    assert_eq!(
+        gpus_of(&mut placed, matrices(planned), &gpus),
+        [None, Some(0)]
+    );
 }

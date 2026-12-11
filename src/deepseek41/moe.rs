@@ -56,6 +56,8 @@ pub struct Moe<'a> {
     router: Router<'a>,
     experts: Vec<Expert<'a>>,
     shared: Expert<'a>,
+    /// Copies of experts on a cache GPU, which run there when the main GPU holds none.
+    cached: Vec<Option<Expert<'a>>>,
 }
 
 impl<'a> Router<'a> {
@@ -460,9 +462,16 @@ impl<'a> Moe<'a> {
         );
         Self {
             router,
+            cached: experts.iter().map(|_| None).collect(),
             experts,
             shared,
         }
+    }
+
+    /// Keeps a copy of expert `id` on a cache GPU, `weights` its gate, up and down there.
+    pub fn cache(&mut self, id: ExpertId, [gate, up, down]: [Weights<'a>; 3]) {
+        let limit = self.experts[id.0].limit;
+        self.cached[id.0] = Some(Expert::new(gate, up, down, limit));
     }
 
     /// The matrices every token is multiplied with, the router's and the shared expert's; and
@@ -728,13 +737,20 @@ impl<'a> Moe<'a> {
             let rows = group.iter().map(|(_, token, _)| &x[at(*token)]);
             rows.flatten().copied().collect()
         };
+        // An expert with a copy on a cache GPU runs there rather than on the host.
+        let on_host = |group: &[Pick]| {
+            let id = group[0].0.0;
+            (self.cached[id].is_none())
+                .then(|| self.experts[id].in_memory())
+                .flatten()
+        };
         let held: Vec<_> = (groups.iter())
-            .filter_map(|group| Some((*group, self.experts[group[0].0.0].in_memory()?)))
+            .filter_map(|group| Some((*group, on_host(group)?)))
             .collect();
         let mut by_row = self.run_in_memory(&rows, &held).into_iter();
         for group in groups {
             let tokens = group.len();
-            if self.experts[group[0].0.0].in_memory().is_some() {
+            if on_host(group).is_some() {
                 let products = by_row
                     .next()
                     .expect("products of each expert held in memory");
@@ -748,7 +764,9 @@ impl<'a> Moe<'a> {
                 let weights: Vec<f32> = group.iter().map(|(_, _, weight)| *weight).collect();
                 let mut outputs = vec![0.0; tokens * dim];
                 probes::expert_start(group[0].0.0, tokens);
-                self.experts[group[0].0.0].apply(&rows(group), &weights, &mut outputs);
+                let expert = &self.experts[group[0].0.0];
+                let expert = self.cached[group[0].0.0].as_ref().unwrap_or(expert);
+                expert.apply(&rows(group), &weights, &mut outputs);
                 probes::expert_done(group[0].0.0);
                 for ((_, token, _), y) in group.iter().zip(outputs.chunks_exact(dim)) {
                     for (out, y) in out[at(*token)].iter_mut().zip(y) {
