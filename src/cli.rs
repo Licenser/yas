@@ -3,6 +3,7 @@
 use crate::api::ApiKey;
 use clap::Parser;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 
 /// An LLM inference server with an OpenAI-compatible API.
 #[derive(Debug, Parser)]
@@ -19,6 +20,24 @@ pub struct Cli {
     /// API key clients must send as a Bearer token; when unset, every request is served.
     #[arg(long, env = "YAS_API_KEY", hide_env_values = true)]
     api_key: Option<ApiKey>,
+
+    /// The model's GGUF file, its first part when it is split; the server answers with a model
+    /// only when one is given.
+    #[arg(long, env = "YAS_MODEL")]
+    model: Option<PathBuf>,
+
+    /// GGUF files that add to the model's, such as its Engram tables.
+    #[arg(long, env = "YAS_TABLES", value_delimiter = ',')]
+    tables: Vec<PathBuf>,
+
+    /// How often each expert was picked, which decides the experts the GPUs keep.
+    #[arg(long, env = "YAS_EXPERT_PROFILE")]
+    expert_profile: Option<PathBuf>,
+
+    /// The ordinals of the GPUs to use, the first holding the weights every token needs; the
+    /// roomiest GPU alone when none is given.
+    #[arg(long = "gpu", env = "YAS_GPUS", value_delimiter = ',')]
+    gpus: Vec<usize>,
 }
 
 impl Cli {
@@ -32,5 +51,29 @@ impl Cli {
     #[must_use]
     pub fn addr(&self) -> SocketAddr {
         SocketAddr::new(self.host, self.port)
+    }
+
+    /// The model to load, if any.
+    #[must_use]
+    pub fn model(&self) -> Option<&Path> {
+        self.model.as_deref()
+    }
+
+    /// The files that add to the model's.
+    #[must_use]
+    pub fn tables(&self) -> &[PathBuf] {
+        &self.tables
+    }
+
+    /// The expert profile to place the experts by, if any.
+    #[must_use]
+    pub fn expert_profile(&self) -> Option<&Path> {
+        self.expert_profile.as_deref()
+    }
+
+    /// The ordinals of the GPUs to use; empty for the roomiest alone.
+    #[must_use]
+    pub fn gpus(&self) -> &[usize] {
+        &self.gpus
     }
 }
