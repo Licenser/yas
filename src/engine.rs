@@ -1,7 +1,13 @@
 //! The boundary between the HTTP layer and the engine thread.
 
+#[cfg(test)]
+mod tests;
+
+use crate::deepseek41::model::Model;
+use crate::generate;
 use crate::openai::{ChatCompletionRequest, FinishReason, ModelId};
 use crate::prompt::{PromptError, Prompter};
+use crate::tokenizer::Tokenizer;
 use crate::tokens::{TokenCount, TokenId};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -107,5 +113,16 @@ impl Engine {
                 TrySendError::Disconnected(_) => SubmitError::Stopped,
             })?;
         Ok(events)
+    }
+}
+
+/// Answers the jobs of `queue` in turn, each in a new sequence of `model`, until every handle on
+/// the engine has gone; `context` bounds a job's prompt and answer together.
+pub fn serve(queue: Receiver<Job>, model: &Model, tokenizer: &Tokenizer, context: TokenCount) {
+    for job in queue {
+        let mut sequence = model.sequence();
+        generate::answer(job, tokenizer, context, |tokens| {
+            model.forward(tokens, &mut sequence)
+        });
     }
 }
