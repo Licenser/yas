@@ -6,7 +6,7 @@ mod tests;
 
 use crate::deepseek41::config;
 use crate::deepseek41::kernels::Kernels;
-use crate::gpu::{Buffer, Bytes, CopyMemory, Gpu, GpuError, GpuMatrix, TokenRows};
+use crate::gpu::{Buffer, Bytes, CopyMemory, Download, Gpu, GpuError, GpuMatrix, TokenRows};
 
 use crate::matrix::Resident;
 use crate::matrix::{Matrix, Split, Tokens};
@@ -111,12 +111,13 @@ impl<'a> Router<'a> {
         self.routes(&logits)
     }
 
-    /// [`Router::routes`] on the GPU of `kernels`, which holds the `logits`.
-    fn routes_on_gpu(
+    /// [`Router::routes`] on the GPU of `kernels`, which holds the `logits`: queued, for the
+    /// GPU to run on while they come back.
+    fn routes_on_gpu<'g>(
         &self,
-        kernels: &Kernels,
+        kernels: &Kernels<'g>,
         logits: &CudaSlice<f32>,
-    ) -> Result<Vec<Vec<Choice>>, GpuError> {
+    ) -> Result<Routes<'g>, GpuError> {
         let gpu = kernels.gpu;
         let bias = match self.bias_on_gpu.get() {
             Some(bias) => bias,
@@ -125,20 +126,11 @@ impl<'a> Router<'a> {
                 .get_or_init(|| gpu.upload(&self.bias).expect("the GPU holds the bias")),
         };
         let (ids, weights) = kernels.route(logits, bias, self.used, self.normalize, self.scale)?;
-        let (ids, weights) = (gpu.download(&ids)?, gpu.download(&weights)?);
-        let choices = ids
-            .chunks_exact(self.used)
-            .zip(weights.chunks_exact(self.used));
-        Ok(choices
-            .map(|(ids, weights)| {
-                (ids.iter().zip(weights))
-                    .map(|(&id, &weight)| Choice {
-                        expert: ExpertId(id as usize),
-                        weight,
-                    })
-                    .collect()
-            })
-            .collect())
+        Ok(Routes {
+            ids: gpu.queue_download(&ids)?,
+            weights: gpu.queue_download(&weights)?,
+            used: self.used,
+        })
     }
 
     /// The experts each token goes to, from its row of the router's `logits`.
@@ -373,6 +365,34 @@ impl Drop for Failing<'_> {
         if thread::panicking() {
             self.0.store(true, Ordering::Release);
         }
+    }
+}
+
+/// The experts and weights the router picked for each token, on their way from the GPU.
+struct Routes<'g> {
+    ids: Download<'g, u32>,
+    weights: Download<'g, f32>,
+    /// Experts a token uses.
+    used: usize,
+}
+
+impl Routes<'_> {
+    /// Each token's choices, once they are on the host.
+    fn choices(self) -> Result<Vec<Vec<Choice>>, GpuError> {
+        let (ids, weights) = (self.ids.values()?, self.weights.values()?);
+        let choices = ids
+            .chunks_exact(self.used)
+            .zip(weights.chunks_exact(self.used));
+        Ok(choices
+            .map(|(ids, weights)| {
+                (ids.iter().zip(weights))
+                    .map(|(&id, &weight)| Choice {
+                        expert: ExpertId(id as usize),
+                        weight,
+                    })
+                    .collect()
+            })
+            .collect())
     }
 }
 
@@ -632,10 +652,13 @@ impl<'a> Moe<'a> {
         let tokens = x.len() / dim;
         assert_eq!(x.len(), tokens * dim, "whole tokens");
         let logits = self.router.project.apply_on_gpu(gpu, x)?;
-        let picks = picks(
-            &self.router.routes_on_gpu(kernels, &logits)?,
-            self.experts.len(),
-        );
+        let queued = self.router.routes_on_gpu(kernels, &logits)?;
+        // A single token's row goes to the host whole, and its shared expert runs while the routes
+        // come back.
+        let early = tokens == 1;
+        let row = early.then(|| gpu.queue_download(x)).transpose()?;
+        let mut shared = early.then(|| self.shared_on_gpu(kernels, x)).transpose()?;
+        let picks = picks(&queued.choices()?, self.experts.len());
         let picked = (picks.chunk_by(|a, b| a.0 == b.0)).map(|group| group[0].0);
         let picked = picked.collect();
         let (ahead, routed) = match streamed {
@@ -667,10 +690,16 @@ impl<'a> Moe<'a> {
                 let expert = on(group[0].0);
                 expert.is_on(gpu) || (streams(expert) && group.len() >= HOST_TOKENS)
             });
-        // The host reads its experts' tokens' rows while the GPU waits on the routes anyway.
-        let on_host = (!elsewhere.is_empty())
-            .then(|| OnHost::fetched(kernels, x, dim, &elsewhere))
-            .transpose()?;
+        // The host's experts read their tokens' rows: a single token's as queued above, a chunk's
+        // fetched while the GPU waits on the routes anyway.
+        let on_host = match row {
+            _ if elsewhere.is_empty() => None,
+            Some(row) => Some(OnHost {
+                rows: row.values()?,
+                listed: None,
+            }),
+            None => Some(OnHost::fetched(kernels, x, dim, &elsewhere)?),
+        };
         // A chunk's experts on the GPU run together, a launch for each step and type of matrix.
         let grouped = |group: &&[Pick]| {
             let matrices = on(group[0].0).matrices_on(gpu);
@@ -680,8 +709,10 @@ impl<'a> Moe<'a> {
         let on_gpu = || {
             let (resident, here): (Vec<&[Pick]>, Vec<&[Pick]>) =
                 here.into_iter().partition(grouped);
-            let ones = gpu.upload(&vec![1.0; tokens])?;
-            let mut out = self.shared.apply_on_gpu(kernels, x, &ones.slice(..))?;
+            let mut out = match shared.take() {
+                Some(out) => out,
+                None => self.shared_on_gpu(kernels, x)?,
+            };
             // The experts copied after routing run last, so the others hide their copies.
             let (arriving, held): (Vec<&[Pick]>, Vec<&[Pick]>) = (resident.into_iter())
                 .partition(|group| routed.is_some_and(|r| r.experts[group[0].0.0].is_some()));
@@ -715,6 +746,17 @@ impl<'a> Moe<'a> {
             None => kernels.add(&mut out, &sums),
         }?;
         Ok((out, picked))
+    }
+
+    /// The shared expert's outputs for the tokens of `x`, on the GPU of `kernels`.
+    fn shared_on_gpu(
+        &self,
+        kernels: &Kernels,
+        x: &CudaSlice<f32>,
+    ) -> Result<Buffer<f32>, GpuError> {
+        let tokens = x.len() / self.router.project.cols();
+        let ones = kernels.gpu.upload(&vec![1.0; tokens])?;
+        self.shared.apply_on_gpu(kernels, x, &ones.slice(..))
     }
 
     /// Adds into `out` the weighted outputs on the GPU of the experts of `groups`, each an

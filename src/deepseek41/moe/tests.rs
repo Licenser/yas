@@ -1,5 +1,5 @@
 use super::{
-    Choice, Expert, ExpertId, Moe, Pick, Prefetched, Router, Steps, Streamed, picks,
+    Choice, Expert, ExpertId, Moe, Pick, Prefetched, Router, Routes, Steps, Streamed, picks,
     prefetch_layers, score,
 };
 use crate::deepseek41::config::{self, Config};
@@ -549,6 +549,7 @@ fn experts_run_on_the_gpu_as_through_the_host() {
         let got = moe
             .router
             .routes_on_gpu(&kernels, &GPU.upload(&logits).unwrap())
+            .and_then(Routes::choices)
             .unwrap();
         for (token, (got, want)) in got.iter().zip(&want).enumerate() {
             let ids = |choices: &[Choice]| choices.iter().map(|c| c.expert.0).collect::<Vec<_>>();
