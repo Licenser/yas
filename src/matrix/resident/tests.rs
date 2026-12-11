@@ -3,6 +3,8 @@ use crate::gguf::GgmlType;
 use crate::matrix::Matrix;
 use proptest::collection::vec;
 use proptest::prelude::*;
+use std::env;
+use std::process::Command;
 use std::sync::Arc;
 
 /// Rows of whole `Q8_0` blocks: two bytes of scale, then 32 values.
@@ -94,14 +96,39 @@ fn regions_take_ordinary_pages() {
     assert!(!flags.split_whitespace().any(|f| f == "hg"), "{flags}");
 }
 
+/// Set in the process of its own that [`alone`] runs a test in.
+const ALONE: &str = "YAS_TEST_ALONE";
+
+/// Runs `body` as this module's test `name` in a process of its own, with the lock limit to itself.
+fn alone(name: &str, body: fn()) {
+    if env::var_os(ALONE).is_some() {
+        body();
+        return;
+    }
+    let (_, module) = module_path!().split_once("::").unwrap();
+    let output = Command::new(env::current_exe().unwrap())
+        .args(["--exact", &format!("{module}::{name}")])
+        .env(ALONE, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains(" 1 passed;"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// Within the process's limit, a region is locked so the kernel cannot swap it out.
 #[test]
 fn regions_are_locked_in_memory() {
-    let bytes = vec![0; 16 * BLOCK];
-    let matrix = Matrix::new(GgmlType::Q8_0, &[32 * 16, 1], &bytes).unwrap();
-    let resident = copied(&[matrix]);
-    let region = &resident[0].memory.bytes;
-    assert!(locked_kb(region.as_ptr() as usize) * 1024 >= region.len());
+    alone("regions_are_locked_in_memory", || {
+        let bytes = vec![0; 16 * BLOCK];
+        let matrix = Matrix::new(GgmlType::Q8_0, &[32 * 16, 1], &bytes).unwrap();
+        let resident = copied(&[matrix]);
+        let region = &resident[0].memory.bytes;
+        assert!(locked_kb(region.as_ptr() as usize) * 1024 >= region.len());
+    });
 }
 
 /// Past the process's limit a region is read in all the same, only unlocked.
