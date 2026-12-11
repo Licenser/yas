@@ -1,4 +1,4 @@
-use super::{Choice, Expert, ExpertId, Moe, Router, Streamed, score};
+use super::{Choice, Expert, ExpertId, Moe, Pick, Router, Streamed, picks, score};
 use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::fixture::{Reference, assert_close, onto};
 use crate::deepseek41::kernels::Kernels;
@@ -426,6 +426,23 @@ proptest! {
             let share = if normalize && used > 1 { scores[c.expert.0] / total } else { scores[c.expert.0] };
             prop_assert!((c.weight - 1.5 * share).abs() <= 1e-6 * c.weight.abs().max(1.0));
         }
+    }
+}
+
+proptest! {
+    /// Picks hold each expert's tokens together, the experts by id and each one's tokens in order.
+    #[test]
+    fn picks_list_each_experts_tokens_in_order(
+        routes in vec(vec((0_usize..16, -2.0_f32..2.0), 0..6), 0..40),
+    ) {
+        let routes: Vec<Vec<Choice>> = (routes.into_iter())
+            .map(|choices| choices.into_iter().map(|(e, weight)| Choice { expert: ExpertId(e), weight }).collect())
+            .collect();
+        let mut expected: Vec<Pick> = (routes.iter().enumerate())
+            .flat_map(|(t, choices)| choices.iter().map(move |c| (c.expert, t, c.weight)))
+            .collect();
+        expected.sort_by_key(|&(expert, token, _)| (expert, token));
+        prop_assert_eq!(picks(&routes, 16), expected);
     }
 }
 

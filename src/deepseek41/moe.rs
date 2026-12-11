@@ -495,7 +495,7 @@ impl<'a> Moe<'a> {
             x.len().is_multiple_of(dim) && out.len() == x.len(),
             "whole tokens"
         );
-        let picks = picks(self.router.route(x));
+        let picks = picks(&self.router.route(x), self.experts.len());
         out.fill(0.0);
         self.add_routed(picks.chunk_by(|a, b| a.0 == b.0), x, |token| token, out);
         let mut shared = vec![0.0; x.len()];
@@ -528,7 +528,10 @@ impl<'a> Moe<'a> {
         let tokens = x.len() / dim;
         assert_eq!(x.len(), tokens * dim, "whole tokens");
         let logits = self.router.project.apply_on_gpu(gpu, x)?;
-        let picks = picks(self.router.routes_on_gpu(kernels, &logits)?);
+        let picks = picks(
+            &self.router.routes_on_gpu(kernels, &logits)?,
+            self.experts.len(),
+        );
         let (ahead, routed) = match streamed {
             Some(Streamed { ahead, routed }) if tokens > 1 => {
                 // The picked experts not copied ahead are copied while the GPU runs the others.
@@ -845,16 +848,23 @@ fn by_token(by_row: &[f32], rows: usize, tokens: usize) -> Vec<f32> {
 /// An expert, a token that picked it, and the weight of its output for the token.
 type Pick = (ExpertId, usize, f32);
 
-/// Every token's picks of `routes`, by expert and then by token.
-fn picks(routes: Vec<Vec<Choice>>) -> Vec<Pick> {
-    let mut picks: Vec<Pick> = (routes.into_iter().enumerate())
-        .flat_map(|(token, choices)| {
-            choices
-                .into_iter()
-                .map(move |c| (c.expert, token, c.weight))
-        })
-        .collect();
+/// Every token's picks of `routes`, of experts with ids below `experts`, by expert and then by token.
+fn picks(routes: &[Vec<Choice>], experts: usize) -> Vec<Pick> {
     // Each expert runs once on all its tokens; adding in expert order matches the reference.
-    picks.sort_unstable_by_key(|(expert, token, _)| (*expert, *token));
+    let mut starts = vec![0; experts + 1];
+    for choice in routes.iter().flatten() {
+        starts[choice.expert.0 + 1] += 1;
+    }
+    for e in 1..=experts {
+        starts[e] += starts[e - 1];
+    }
+    let mut picks = vec![(ExpertId(0), 0, 0.0); starts[experts]];
+    for (token, choices) in routes.iter().enumerate() {
+        for c in choices {
+            let at = &mut starts[c.expert.0];
+            picks[*at] = (c.expert, token, c.weight);
+            *at += 1;
+        }
+    }
     picks
 }
