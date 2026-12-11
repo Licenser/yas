@@ -240,6 +240,8 @@ pub struct Gpu {
     landings: Mutex<Vec<PinnedHostSlice<u8>>>,
     /// Memory freed in single tokens' passes, for the next to take.
     spare: Arc<Mutex<Spare>>,
+    /// The memory of buffers that outlast passes.
+    lasting: Pool,
     matrix_kernels: Vec<Kernel>,
     tiled_kernels: Vec<Kernel>,
     /// Rounds tokens to rows of int8 values for the int8 kernels.
@@ -751,6 +753,7 @@ impl Gpu {
             filled: Mutex::default(),
             copies_filled: Mutex::default(),
             landings: Mutex::default(),
+            lasting: Pool::new(ordinal)?,
             matrix_kernels: MATRIX_KERNELS.iter().map(load).collect::<Result<_, _>>()?,
             tiled_kernels: TILED_KERNELS.iter().map(load).collect::<Result<_, _>>()?,
             round_to_int8: function(c"round_to_int8")?,
@@ -1343,6 +1346,31 @@ impl Gpu {
         Ok(zeros)
     }
 
+    /// `len` zeroed floats in GPU memory of their own pool, for a buffer that outlasts passes; on a
+    /// full GPU, the passes' pool first hands back the memory it holds unused.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold them.
+    pub fn lasting_zeros(&self, len: usize) -> Result<Buffer<f32>, GpuError> {
+        let bytes = len.max(1) * size_of::<f32>();
+        let at = retrying(|| self.lasting_memory(bytes), || self.hand_back())?;
+        // SAFETY: `at` holds `len` floats of the stream's, which the zeroing writes before any read.
+        let mut zeros = unsafe { self.stream.upgrade_device_ptr::<f32>(at, len) };
+        self.stream.memset_zeros(&mut zeros)?;
+        Ok(self.buffer(zeros))
+    }
+
+    /// `bytes` of GPU memory from the pool of buffers that outlast passes.
+    fn lasting_memory(&self, bytes: usize) -> Result<sys::CUdeviceptr, DriverError> {
+        let mut at = 0;
+        let stream = self.stream.cu_stream();
+        // SAFETY: the driver writes the memory's address to `at`, for work queued on the stream.
+        unsafe { sys::cuMemAllocFromPoolAsync(&raw mut at, bytes, self.lasting.0, stream) }
+            .result()?;
+        Ok(at)
+    }
+
     /// Hands the memory the passes' pool holds unused back to the GPU, once all its streams' work,
     /// frees included, is done.
     fn hand_back(&self) -> Result<(), GpuError> {
@@ -1874,6 +1902,38 @@ fn retrying<T>(
             Ok(alloc()?)
         }
         done => Ok(done?),
+    }
+}
+
+/// A pool of GPU memory of its own, so buffers that outlast passes leave the large stretches of the
+/// passes' pool whole.
+struct Pool(sys::CUmemoryPool);
+
+// SAFETY: the driver takes a pool's handle from any thread.
+unsafe impl Send for Pool {}
+// SAFETY: as above.
+unsafe impl Sync for Pool {}
+
+impl Pool {
+    /// A pool on the device `ordinal` that hands freed memory back at each wait.
+    fn new(ordinal: usize) -> Result<Self, DriverError> {
+        // SAFETY: zeroed properties are a pool without export handles, given its kind and place.
+        let mut properties: sys::CUmemPoolProps = unsafe { mem::zeroed() };
+        properties.allocType = sys::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
+        properties.location.type_ = sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE;
+        properties.location.__bindgen_anon_1.id =
+            i32::try_from(ordinal).expect("ordinals fit in int");
+        let mut pool = ptr::null_mut();
+        // SAFETY: the driver writes the new pool's handle to `pool`.
+        unsafe { sys::cuMemPoolCreate(&raw mut pool, &raw const properties) }.result()?;
+        Ok(Self(pool))
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        // SAFETY: the driver releases the pool once the buffers still taken from it are freed.
+        let _ = unsafe { sys::cuMemPoolDestroy(self.0) }.result();
     }
 }
 

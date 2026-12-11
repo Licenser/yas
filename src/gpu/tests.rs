@@ -5,7 +5,7 @@ use super::{
 use crate::deepseek41::fixture::Reference;
 use crate::gguf::GgmlType;
 use crate::matrix::Matrix;
-use cudarc::driver::sys;
+use cudarc::driver::sys::{self, CUpointer_attribute};
 use cudarc::driver::{CudaSlice, DevicePtr, DriverError};
 use half::{bf16, f16};
 use proptest::prelude::*;
@@ -969,6 +969,28 @@ fn filled_uploads_hold_what_they_were_filled_with() {
 fn binary_units_count_bytes() {
     assert_eq!(Bytes::mib(3), Bytes(3 * 1024 * 1024));
     assert_eq!(Bytes::gib(2), Bytes::mib(2048));
+}
+
+/// The pool the memory of `values` comes from.
+fn pool_of(values: &CudaSlice<f32>) -> sys::CUmemoryPool {
+    let (at, _read) = values.device_ptr(&GPU.stream);
+    let mut pool: sys::CUmemoryPool = ptr::null_mut();
+    let attribute = CUpointer_attribute::CU_POINTER_ATTRIBUTE_MEMPOOL_HANDLE;
+    // SAFETY: the driver writes the pool's handle to `pool`.
+    unsafe { sys::cuPointerGetAttribute((&raw mut pool).cast(), attribute, at) }
+        .result()
+        .unwrap();
+    pool
+}
+
+/// Lasting buffers come zeroed from the GPU's pool for them, apart from the passes' buffers.
+#[test]
+fn lasting_buffers_come_zeroed_from_a_pool_of_their_own() {
+    let lasting = GPU.lasting_zeros(1000).unwrap();
+    assert_eq!(GPU.download(&lasting).unwrap(), vec![0.0; 1000]);
+    let passing = GPU.zeros(1000).unwrap();
+    assert_eq!(pool_of(&lasting), GPU.lasting.0);
+    assert_ne!(pool_of(&passing), GPU.lasting.0);
 }
 
 /// Allocates with `outcomes` in turn, counting the hand-backs.
