@@ -57,16 +57,13 @@ pub fn multiply_all(jobs: Vec<Job>) {
 /// gives.
 pub fn multiply_all_beside<R>(jobs: Vec<Job>, beside: impl FnOnce() -> R) -> R {
     let jobs: Vec<Job> = jobs.into_iter().filter(|job| !job.out.is_empty()).collect();
-    let crew = crew();
-    // A row's work grows with its tokens, and decoding it costs about one token's more.
-    let work = |job: &Job| job.out.len() / job.matrix.rows() + 1;
-    let total: usize = jobs.iter().map(|job| job.matrix.rows() * work(job)).sum();
-    let per_task = (total.div_ceil(crew.threads() * CREW_TASKS_PER_THREAD)).max(TASK_WORK);
+    let tokens = |job: &Job| job.out.len() / job.matrix.rows();
+    let split = Split::new(jobs.iter().map(|job| (job.matrix.rows(), tokens(job))));
     let mut tasks = Vec::new();
     let matrices: Vec<(Matrix, &Tokens, usize)> = (jobs.into_iter().enumerate())
         .map(|(j, job)| {
-            let rows_per_task = (per_task / work(&job)).max(1);
-            let per_row = job.out.len() / job.matrix.rows();
+            let rows_per_task = split.rows(tokens(&job));
+            let per_row = tokens(&job);
             let parts = job.out.chunks_mut(rows_per_task * per_row).enumerate();
             tasks.extend(parts.map(|(task, out)| (j, task * rows_per_task, out)));
             (job.matrix, job.tokens, per_row)
@@ -80,7 +77,38 @@ pub fn multiply_all_beside<R>(jobs: Vec<Job>, beside: impl FnOnce() -> R) -> R {
         matrix.products(first, tokens, out);
         probes::rows_done(first);
     };
-    crew.for_each_beside(tasks, task, beside)
+    crew().for_each_beside(tasks, task, beside)
+}
+
+/// How a multiply over the [`crew`] cuts its matrices' rows into tasks: about
+/// [`CREW_TASKS_PER_THREAD`] for each of the crew's threads, each of at least [`TASK_WORK`].
+#[derive(Clone, Copy, Debug)]
+pub struct Split {
+    per_task: usize,
+}
+
+impl Split {
+    /// The split of matrices of `rows` rows, each multiplying `tokens` tokens, as one piece of work.
+    pub fn new(matrices: impl IntoIterator<Item = (usize, usize)>) -> Self {
+        let total: usize = (matrices.into_iter())
+            .map(|(rows, tokens)| rows * row_work(tokens))
+            .sum();
+        let per_task = total.div_ceil(crew().threads() * CREW_TASKS_PER_THREAD);
+        Split {
+            per_task: per_task.max(TASK_WORK),
+        }
+    }
+
+    /// The rows of a task of a matrix multiplying `tokens` tokens.
+    #[must_use]
+    pub fn rows(self, tokens: usize) -> usize {
+        (self.per_task / row_work(tokens)).max(1)
+    }
+}
+
+/// A row's work: it grows with its tokens, and decoding the row costs about one token's more.
+fn row_work(tokens: usize) -> usize {
+    tokens + 1
 }
 
 /// `rows` rows of `cols` values, each row a run of whole blocks of one type.
