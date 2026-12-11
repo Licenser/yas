@@ -581,23 +581,27 @@ struct Iq1MLevels {
     static constexpr int SCALE = 16;
     static constexpr bool MINIMUMS = false;
     __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[4], float (&)[4]) {
-        const Block& block = blocks[col / 256];
-        const uint16_t* sc = block.scales;
-        const uint16_t bits =
-            (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
-        const float scale = __half2float(__ushort_as_half(bits)) * 0.125f;
+        // A block's bytes, 8-aligned as rows are whole blocks: this half's qs, its qh and the scales, a load each.
+        const uint8_t* bytes = reinterpret_cast<const uint8_t*>(blocks + col / 256);
+        const int first = (col % 256) / 32;
+        const uint2 qs = *reinterpret_cast<const uint2*>(bytes + 4 * first);
+        const uint32_t qh = *reinterpret_cast<const uint32_t*>(bytes + 32 + 2 * first);
+        const uint2 sc = *reinterpret_cast<const uint2*>(bytes + 48);
+        const uint32_t bits = (sc.x >> 12 & 0x000F) | (sc.x >> 24 & 0x00F0) | (sc.y >> 4 & 0x0F00) | (sc.y >> 16 & 0xF000);
+        const float scale = __half2float(__ushort_as_half(static_cast<uint16_t>(bits))) * 0.125f;
+        const uint32_t word = (first / 2 < 2 ? sc.x : sc.y) >> (16 * ((first / 2) % 2));
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
-            const int sub = (col % 256) / 32 + i;
-            const int s = sc[sub / 2] >> (6 * (sub % 2));
+            const int s = word >> (6 * i);
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 d[2 * i + h] = scale * (2 * ((s >> (3 * h)) & 7) + 1);
             }
+            const uint32_t indices = i == 0 ? qs.x : qs.y;
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
-                const uint8_t high = block.qh[2 * sub + e / 2];
-                const int index = block.qs[4 * sub + e] | ((high << (e % 2 ? 4 : 8)) & 0x700);
+                const uint32_t high = qh >> (8 * (2 * i + e / 2));
+                const int index = (indices >> (8 * e) & 0xFF) | ((high << (e % 2 ? 4 : 8)) & 0x700);
                 const int delta = high & (e % 2 ? 0x80 : 0x08) ? -1 : 1;
                 const uint64_t grid = iq1s_grid[index];
                 q[8 * i + 2 * e] = eightfold(static_cast<uint32_t>(grid), delta);
@@ -613,20 +617,37 @@ struct Q5KLevels {
     static constexpr int SCALE = 32;
     static constexpr bool MINIMUMS = true;
     __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&m)[2]) {
-        const Block& block = blocks[col / 256];
+        // Blocks are 176 bytes, so 16-aligned: the scales, fifth bits and this pair's low bits, in wide loads.
+        const uint8_t* bytes = reinterpret_cast<const uint8_t*>(blocks + col / 256);
         const int pair = (col % 256) / 64;
+        const uint4 head = *reinterpret_cast<const uint4*>(bytes);
+        const uint4 fifths[2] = {*reinterpret_cast<const uint4*>(bytes + 16), *reinterpret_cast<const uint4*>(bytes + 32)};
+        const uint4 lows[2] = {*reinterpret_cast<const uint4*>(bytes + 48 + 32 * pair),
+                               *reinterpret_cast<const uint4*>(bytes + 64 + 32 * pair)};
+        const float dd = __half2float(__ushort_as_half(static_cast<uint16_t>(head.x)));
+        const float dm = __half2float(__ushort_as_half(static_cast<uint16_t>(head.x >> 16)));
+        const uint32_t sw[3] = {head.y, head.z, head.w};
+        auto byte = [&](int k) { return static_cast<int>((sw[k / 4] >> (8 * (k % 4))) & 0xFF); };
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
+            const int j = 2 * pair + i;
             int scale, min;
-            scale_min_k4(2 * pair + i, block.scales, scale, min);
-            d[i] = __half2float(block.d) * scale;
-            m[i] = __half2float(block.dmin) * min;
+            if (j < 4) {
+                scale = byte(j) & 63;
+                min = byte(j + 4) & 63;
+            } else {
+                scale = (byte(j + 4) & 0xF) | ((byte(j - 4) >> 6) << 4);
+                min = (byte(j + 4) >> 4) | ((byte(j) >> 6) << 4);
+            }
+            d[i] = dd * scale;
+            m[i] = dm * min;
         }
-        const uint32_t* lows = reinterpret_cast<const uint32_t*>(block.qs + 32 * pair);
-        const uint32_t* fifths = reinterpret_cast<const uint32_t*>(block.qh);
+        const uint32_t lw[8] = {lows[0].x, lows[0].y, lows[0].z, lows[0].w, lows[1].x, lows[1].y, lows[1].z, lows[1].w};
+        const uint32_t fw[8] = {fifths[0].x, fifths[0].y, fifths[0].z, fifths[0].w,
+                                fifths[1].x, fifths[1].y, fifths[1].z, fifths[1].w};
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
-            const uint32_t low = lows[k], fifth = fifths[k];
+            const uint32_t low = lw[k], fifth = fw[k];
             q[k] = static_cast<int>((low & 0x0F0F0F0Fu) | (((fifth >> (2 * pair)) & 0x01010101u) << 4));
             q[8 + k] =
                 static_cast<int>(((low >> 4) & 0x0F0F0F0Fu) | (((fifth >> (2 * pair + 1)) & 0x01010101u) << 4));
