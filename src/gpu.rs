@@ -290,6 +290,19 @@ impl CopyMemory {
     }
 }
 
+/// Keeps cudarc from syncing a GPU's queues, which costs events on each use of a slice, until
+/// dropped; dropped, it waits for the work queued meanwhile.
+pub struct Untracked<'g>(&'g Gpu);
+
+impl Drop for Untracked<'_> {
+    fn drop(&mut self) {
+        // Done, the work's reads need no events for the copies and frees queued after.
+        self.0.stream.synchronize().ok();
+        // SAFETY: the slices made meanwhile are on the work's queue alone.
+        unsafe { self.0.stream.context().enable_event_tracking() };
+    }
+}
+
 /// Which of a GPU's queues work goes on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lane {
@@ -943,7 +956,7 @@ impl Gpu {
     }
 
     /// [`Gpu::upload_filled`] among the copies of matrices, ahead of those queued after; the work
-    /// that reads the values waits for their copy.
+    /// that reads the values waits for their copy. While [`Gpu::untracked`], on the work's queue.
     ///
     /// # Errors
     ///
@@ -953,6 +966,10 @@ impl Gpu {
         len: usize,
         fill: impl FnOnce(&mut [f32]),
     ) -> Result<CudaSlice<f32>, GpuError> {
+        // Unsynced, the work would read the values before their copy is done.
+        if !self.copies.context().is_managing_stream_synchronization() {
+            return self.upload_filled(len, fill);
+        }
         self.filled_on(
             &self.copies,
             &self.copy_timing,
@@ -1287,6 +1304,25 @@ impl Gpu {
             memory: old.memory,
             at: old.at,
         })
+    }
+
+    /// Stops cudarc syncing the queues of work and copies until the guard drops.
+    ///
+    /// # Safety
+    ///
+    /// While the guard lives, work reads a copy only once a [`Marker`] after it is reached, and the
+    /// queue of copies writes only by [`Gpu::copy_over`].
+    ///
+    /// # Panics
+    ///
+    /// When another guard lives.
+    #[must_use]
+    pub unsafe fn untracked(&self) -> Untracked<'_> {
+        let context = self.stream.context();
+        assert!(context.is_event_tracking(), "one untracked guard at a time");
+        // SAFETY: the caller syncs the queues meanwhile.
+        unsafe { context.disable_event_tracking() };
+        Untracked(self)
     }
 
     /// Makes the work queued next wait for the copies queued so far.

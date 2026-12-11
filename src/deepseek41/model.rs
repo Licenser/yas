@@ -884,6 +884,9 @@ impl<'a> Model<'a> {
         let mut next = None;
         let mut copies = on_gpu.copies.lock().unwrap_or_else(PoisonError::into_inner);
         self.keep_for(gpu, tokens.len(), &mut copies)?;
+        // SAFETY: a single token's pass reads kept copies once their markers are reached and
+        // copies only over them.
+        let _untracked = (tokens.len() == 1).then(|| unsafe { gpu.untracked() });
         let Copies {
             ahead: buffers,
             routed,

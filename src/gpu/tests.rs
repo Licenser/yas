@@ -855,6 +855,27 @@ fn spans_wait_for_a_report_after_their_work() {
     assert_eq!(names(timing.spans().unwrap()), [c"long"]);
 }
 
+/// Values copied while the GPU's queues go unsynced reach work that reads them at once, though the
+/// copies' queue is busy for milliseconds; the syncing resumes after.
+#[test]
+fn untracked_copies_reach_the_work_that_reads_them() {
+    const BYTES: usize = 256 << 20;
+    // A GPU of its own, as the other tests' GPU keeps its queues synced.
+    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
+    let mut busy = gpu.copies.alloc_zeros::<u8>(BYTES).unwrap();
+    let values: Vec<f32> = (0..=u16::MAX).map(f32::from).collect();
+    // SAFETY: the values copied are the only ones read on the other queue.
+    let untracked = unsafe { gpu.untracked() };
+    for _ in 0..8 {
+        gpu.copies.memset_zeros(&mut busy).unwrap();
+    }
+    let copy = (gpu.copy_filled(values.len(), |to| to.copy_from_slice(&values))).unwrap();
+    let got = gpu.stream.clone_dtoh(&copy).unwrap();
+    drop(untracked);
+    assert!(gpu.stream.context().is_event_tracking(), "synced again");
+    assert!(got == values, "the values as filled");
+}
+
 /// Uploads filled in place each hold the values they were filled with, though each later one
 /// fills the same memory again, with more values and with fewer, the fewest going over in a piece.
 #[test]
