@@ -3,10 +3,12 @@
 use super::{Product, Q8Token, SUB, Simd, products_in, quantized};
 use crate::gguf::GgmlType;
 use std::arch::x86_64::{
-    __m256i, _mm_add_epi32, _mm_cvtsi128_si32, _mm_set1_epi16, _mm_shuffle_epi32, _mm256_abs_epi8,
-    _mm256_add_epi8, _mm256_add_epi32, _mm256_castsi256_si128, _mm256_extracti128_si256,
-    _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_set_epi64x,
-    _mm256_set_m128i, _mm256_setzero_si256, _mm256_sign_epi8,
+    __m256i, _mm_add_epi32, _mm_cvtph_ps, _mm_cvtsi32_si128, _mm_cvtsi128_si32, _mm_cvtss_f32,
+    _mm_set1_epi16, _mm_shuffle_epi32, _mm256_abs_epi8, _mm256_add_epi8, _mm256_add_epi32,
+    _mm256_and_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi8, _mm256_extracti128_si256,
+    _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_or_si256,
+    _mm256_set_epi64x, _mm256_set_m128i, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_setzero_si256,
+    _mm256_shuffle_epi8, _mm256_sign_epi8,
 };
 
 /// AVX2, a sub-block's bytes in one vector.
@@ -41,6 +43,21 @@ impl Simd for Avx2 {
     #[target_feature(enable = "avx2")]
     unsafe fn abs(bytes: __m256i) -> __m256i {
         _mm256_abs_epi8(bytes)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn shifts(high: u16) -> __m256i {
+        // The byte of `high` holding each 8 values' nibble, then its bit 3.
+        let ones = 0x0101_0101_0101_0101;
+        let bytes = _mm256_shuffle_epi8(
+            _mm256_set1_epi16(high.cast_signed()),
+            _mm256_set_epi64x(ones, ones, 0, 0),
+        );
+        let [low, high] = [0x0808_0808_0808_0808_u64, 0x8080_8080_8080_8080].map(u64::cast_signed);
+        let bits = _mm256_set_epi64x(high, low, high, low);
+        let set = _mm256_cmpeq_epi8(_mm256_and_si256(bytes, bits), bits);
+        _mm256_or_si256(set, _mm256_set1_epi8(1))
     }
 
     #[inline]
@@ -89,9 +106,15 @@ impl Simd for Avx2 {
             _mm_shuffle_epi32::<0b1011_0001>(pairs),
         ))
     }
+
+    #[inline]
+    #[target_feature(enable = "f16c")]
+    unsafe fn half(bits: u16) -> f32 {
+        _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(bits))))
+    }
 }
 
-products_in!(Avx2, "avx2");
+products_in!(Avx2, "avx2", "f16c");
 
 /// [`Q8Token::new`], compiled for AVX2.
 #[target_feature(enable = "avx2")]

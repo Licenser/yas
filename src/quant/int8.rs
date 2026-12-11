@@ -1,7 +1,7 @@
 //! Products of quantized rows with activations quantized to 8 bits, summed in integers.
 
 use super::grids::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS};
-use super::{f16_at, iq1_m_scales, u16_at};
+use super::u16_at;
 use crate::gguf::GgmlType;
 
 #[cfg(target_arch = "x86_64")]
@@ -76,7 +76,7 @@ pub type Product = fn(&[u8], &[Q8Token], &mut [f32]);
 #[must_use]
 pub fn product(kind: GgmlType) -> Option<Product> {
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("f16c") {
         return avx2::product(kind);
     }
     native::product(kind)
@@ -109,6 +109,8 @@ trait Simd {
     unsafe fn sign(values: Self::Bytes, signs: Self::Bytes) -> Self::Bytes;
     /// The magnitudes of `bytes`.
     unsafe fn abs(bytes: Self::Bytes) -> Self::Bytes;
+    /// Per 8 values, 1 where bit 3 of their nibble of `high` is clear and -1 where it is set.
+    unsafe fn shifts(high: u16) -> Self::Bytes;
     /// Eight times `levels` plus `shifts`.
     unsafe fn eighths(levels: Self::Bytes, shifts: Self::Bytes) -> Self::Bytes;
     /// Odd scales `2 low + 1` and `2 high + 1` for the two halves.
@@ -124,6 +126,8 @@ trait Simd {
     ) -> Self::Total;
     /// The sum of `total`'s lanes.
     unsafe fn sum(total: Self::Total) -> i32;
+    /// The f16 of `bits` as an f32.
+    unsafe fn half(bits: u16) -> f32;
 }
 
 /// A sub-block's weights, as magnitudes and bytes whose signs are the weights', and the scales of
@@ -154,7 +158,7 @@ static SIGNS: [u64; 128] = {
     signs
 };
 
-/// Fills `out` with the products of `row` with `tokens`; `scale` gives a block's scale and
+/// Fills `out` with the products of `row` with `tokens`; `scale` gives a block's f16 scale and
 /// `decode` its sub-blocks.
 ///
 /// # Safety
@@ -169,9 +173,14 @@ unsafe fn products<S: Simd, const B: usize>(
     row: &[u8],
     tokens: &[Q8Token],
     out: &mut [f32],
-    scale: impl Fn(&[u8; B]) -> f32,
+    scale: impl Fn(&[u8; B]) -> u16,
     decode: impl Fn(&[u8; B], usize) -> Weights<S>,
 ) {
+    if let ([token], [out]) = (tokens, &mut *out) {
+        // SAFETY: the CPU has `S`'s instruction set.
+        *out = unsafe { single(row, token, &scale, &decode) };
+        return;
+    }
     let (blocks, _) = row.as_chunks::<B>();
     for (tokens, out) in tokens.chunks(GROUP).zip(out.chunks_mut(GROUP)) {
         let mut sums = [0.0_f32; GROUP];
@@ -188,7 +197,8 @@ unsafe fn products<S: Simd, const B: usize>(
                     };
                 }
             }
-            let d = scale(block);
+            // SAFETY: the CPU has `S`'s instruction set.
+            let d = unsafe { S::half(scale(block)) };
             for ((sum, total), token) in sums.iter_mut().zip(totals).zip(tokens) {
                 add_block(sum, d, token.scales[b], unsafe { S::sum(total) });
             }
@@ -197,6 +207,41 @@ unsafe fn products<S: Simd, const B: usize>(
             *out = sum * 0.125;
         }
     }
+}
+
+/// The product of `row` with a single token, as [`products`] gives it, its sums kept in registers.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn single<S: Simd, const B: usize>(
+    row: &[u8],
+    token: &Q8Token,
+    scale: impl Fn(&[u8; B]) -> u16,
+    decode: impl Fn(&[u8; B], usize) -> Weights<S>,
+) -> f32 {
+    let (blocks, _) = row.as_chunks::<B>();
+    let (values, _) = token.values.as_chunks::<BLOCK>();
+    let mut sum = 0.0;
+    for ((block, values), &x_scale) in blocks.iter().zip(values).zip(&token.scales) {
+        // SAFETY: the CPU has `S`'s instruction set, as for each call below.
+        let mut total = unsafe { S::zero() };
+        for (ib, values) in values.as_chunks::<SUB>().0.iter().enumerate() {
+            let weights = decode(block, ib);
+            total = unsafe {
+                let signed = S::sign(S::load(values), weights.signs);
+                S::add(total, weights.magnitudes, signed, weights.scales)
+            };
+        }
+        let d = unsafe { S::half(scale(block)) };
+        add_block(&mut sum, d, x_scale, unsafe { S::sum(total) });
+    }
+    sum * 0.125
 }
 
 /// Adds a block's integer `total`, scaled by the block's scale `d` and the token's `scale`, to
@@ -224,7 +269,7 @@ fn add_block(sum: &mut f32, d: f32, scale: f32, total: i32) {
 )]
 #[inline(always)]
 unsafe fn iq2_xxs<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
-    let scale = |block: &[u8; 66]| f16_at(block, 0);
+    let scale = |block: &[u8; 66]| u16_at(block, 0);
     let decode = |block: &[u8; 66], ib: usize| {
         let q = &block[2 + 8 * ib..10 + 8 * ib];
         let signs = u32::from_le_bytes([q[4], q[5], q[6], q[7]]);
@@ -256,7 +301,7 @@ unsafe fn iq2_xxs<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
 )]
 #[inline(always)]
 unsafe fn iq2_xs<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
-    let scale = |block: &[u8; 74]| f16_at(block, 0);
+    let scale = |block: &[u8; 74]| u16_at(block, 0);
     let decode = |block: &[u8; 74], ib: usize| {
         let q = |l: usize| u16_at(block, 2 + 2 * (4 * ib + l));
         let scales = block[66 + ib];
@@ -285,27 +330,25 @@ unsafe fn iq2_xs<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
 )]
 #[inline(always)]
 unsafe fn iq1_m<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
-    let scale = |block: &[u8; 56]| iq1_m_scales(block).1;
+    // The f16 scale's four nibbles top the block's four scale words.
+    let scale = |block: &[u8; 56]| {
+        let sc = |i: usize| u16_at(block, 48 + 2 * i);
+        (sc(0) >> 12) | ((sc(1) >> 8) & 0x00F0) | ((sc(2) >> 4) & 0x0F00) | (sc(3) & 0xF000)
+    };
     let decode = |block: &[u8; 56], ib: usize| {
-        let high = |l: usize| u16::from(block[32 + 2 * ib + l / 2] >> (4 * (l % 2)));
-        let index = |l: usize| usize::from(u16::from(block[4 * ib + l]) | ((high(l) << 8) & 0x700));
-        let shift = |l: usize| {
-            if high(l) & 0x08 == 0 {
-                0x0101_0101_0101_0101
-            } else {
-                u64::MAX
-            }
-        };
+        let high = u16_at(block, 32 + 2 * ib);
+        let index =
+            |l: usize| usize::from(block[4 * ib + l]) | usize::from((high >> (4 * l)) & 7) << 8;
         let s = u16_at(block, 48 + 2 * (ib / 2)) >> (6 * (ib % 2));
-        let [low, high] = [s & 7, (s >> 3) & 7].map(|s| s.to_le_bytes()[0]);
+        let [low, high_scale] = [s & 7, (s >> 3) & 7].map(|s| s.to_le_bytes()[0]);
         // SAFETY: the CPU has `S`'s instruction set.
         unsafe {
             let levels = S::words(std::array::from_fn(|l| IQ1S_GRID[index(l)]));
-            let weights = S::eighths(levels, S::words(std::array::from_fn(shift)));
+            let weights = S::eighths(levels, S::shifts(high));
             Weights::<S> {
                 magnitudes: S::abs(weights),
                 signs: weights,
-                scales: S::scales(low, high),
+                scales: S::scales(low, high_scale),
             }
         }
     };

@@ -2,6 +2,7 @@
 
 use super::{Product, Q8Token, SUB, Simd, products_in};
 use crate::gguf::GgmlType;
+use half::f16;
 
 /// Scalar arithmetic, a sub-block's bytes in an array.
 pub(super) struct Native;
@@ -35,6 +36,16 @@ impl Simd for Native {
         bytes.map(|b| b.unsigned_abs().cast_signed())
     }
 
+    unsafe fn shifts(high: u16) -> [i8; SUB] {
+        std::array::from_fn(|i| {
+            if (high >> (4 * (i / 8) + 3)) & 1 == 0 {
+                1
+            } else {
+                -1
+            }
+        })
+    }
+
     unsafe fn eighths(levels: [i8; SUB], shifts: [i8; SUB]) -> [i8; SUB] {
         std::array::from_fn(|i| levels[i].wrapping_mul(8).wrapping_add(shifts[i]))
     }
@@ -60,6 +71,10 @@ impl Simd for Native {
 
     unsafe fn sum(total: i32) -> i32 {
         total
+    }
+
+    unsafe fn half(bits: u16) -> f32 {
+        f16::from_bits(bits).to_f32()
     }
 }
 
