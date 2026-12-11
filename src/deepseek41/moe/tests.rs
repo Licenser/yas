@@ -13,7 +13,7 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 /// The GPU with the most memory, shared by the tests of this process.
 static GPU: LazyLock<Gpu> = LazyLock::new(|| Gpu::new(Gpu::roomiest().unwrap()).unwrap());
@@ -433,9 +433,10 @@ fn experts_run_on_the_gpu_as_through_the_host() {
     }
 }
 
-/// A miss of the main GPU runs on the expert's copy on a cache GPU before its copy in memory.
+/// A miss of the main GPU runs on the experts' copies on a cache GPU, before their copies in
+/// memory, together there as each runs alone.
 #[test]
-fn a_cached_expert_runs_on_its_cache_gpu_before_the_host() {
+fn cached_experts_run_together_on_their_cache_gpu_before_the_host() {
     let copy = |moe: &Moe<'static>, id: usize| {
         let expert = &moe.experts[id];
         [&expert.gate, &expert.up, &expert.down]
@@ -448,23 +449,27 @@ fn a_cached_expert_runs_on_its_cache_gpu_before_the_host() {
         }
         weights
     };
-    // The cached copy holds another expert's matrices, so the outputs show which copy ran.
-    let mut moe = grouped_layer(7, GgmlType::Q8_0);
-    let cached = on_gpu(&moe, 1);
-    moe.cache(ExpertId(0), cached);
-    let mut want = grouped_layer(7, GgmlType::Q8_0);
-    let [gate, up, down] = on_gpu(&want, 1);
-    want.experts[0] = Expert::new(gate, up, down, 0.0);
+    // Each cached copy holds another expert's matrices, so the outputs show which copy ran.
+    let kernels = Arc::new(Kernels::new(&GPU).unwrap());
+    let (mut moe, mut want) = (
+        grouped_layer(7, GgmlType::Q8_0),
+        grouped_layer(7, GgmlType::Q8_0),
+    );
+    for (id, from) in [(0, 1), (2, 3)] {
+        moe.cache(ExpertId(id), on_gpu(&moe, from), Arc::clone(&kernels));
+        let [gate, up, down] = on_gpu(&want, from);
+        want.experts[id] = Expert::new(gate, up, down, 0.0);
+    }
     let dim = moe.router.project.cols();
     let x: Vec<f32> = (0..64 * dim)
         .map(|j| f32::from(u8::try_from((j * 7) % 13).unwrap()) / 4.0 - 1.5)
         .collect();
     let routes = moe.router.route(&x);
     let picked = picks(&routes, moe.experts.len());
-    assert!(
-        picked.iter().any(|pick| pick.0 == ExpertId(0)),
-        "a token picks the cached expert"
-    );
+    for id in [0, 2] {
+        let picks = picked.iter().filter(|pick| pick.0 == ExpertId(id)).count();
+        assert!(picks > 1, "tokens pick cached expert {id}");
+    }
     let (mut got, mut expected) = (vec![0.0; x.len()], vec![0.0; x.len()]);
     moe.apply(&x, &mut got);
     want.apply(&x, &mut expected);

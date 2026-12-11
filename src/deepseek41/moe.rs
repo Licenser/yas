@@ -15,7 +15,7 @@ use crate::weights::Weights;
 use cudarc::driver::{CudaSlice, CudaView};
 use rayon::prelude::*;
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// An expert's index within its layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -57,7 +57,21 @@ pub struct Moe<'a> {
     experts: Vec<Expert<'a>>,
     shared: Expert<'a>,
     /// Copies of experts on a cache GPU, which run there when the main GPU holds none.
-    cached: Vec<Option<Expert<'a>>>,
+    cached: Vec<Option<Cached<'a>>>,
+}
+
+/// The sums of a cache GPU's experts' outputs, queued there, a token's after another's.
+struct Queued<'k, 'a> {
+    kernels: &'k Kernels<'a>,
+    tokens: Vec<usize>,
+    sums: CudaSlice<f32>,
+}
+
+/// An expert's copy on a cache GPU, and the kernels it runs with there.
+#[derive(Debug)]
+struct Cached<'a> {
+    expert: Expert<'a>,
+    kernels: Arc<Kernels<'a>>,
 }
 
 impl<'a> Router<'a> {
@@ -468,10 +482,12 @@ impl<'a> Moe<'a> {
         }
     }
 
-    /// Keeps a copy of expert `id` on a cache GPU, `weights` its gate, up and down there.
-    pub fn cache(&mut self, id: ExpertId, [gate, up, down]: [Weights<'a>; 3]) {
-        let limit = self.experts[id.0].limit;
-        self.cached[id.0] = Some(Expert::new(gate, up, down, limit));
+    /// Keeps a copy of expert `id` on the cache GPU of `kernels`, `weights` its gate, up and down
+    /// there.
+    pub fn cache(&mut self, id: ExpertId, weights: [Weights<'a>; 3], kernels: Arc<Kernels<'a>>) {
+        let [gate, up, down] = weights;
+        let expert = Expert::new(gate, up, down, self.experts[id.0].limit);
+        self.cached[id.0] = Some(Cached { expert, kernels });
     }
 
     /// The matrices every token is multiplied with, the router's and the shared expert's; and
@@ -744,12 +760,31 @@ impl<'a> Moe<'a> {
                 .then(|| self.experts[id].in_memory())
                 .flatten()
         };
+        // The cache GPUs run their experts while the host runs its own.
+        let queued =
+            (self.queue_cached(&groups, x, &row)).expect("the cache GPUs run their experts");
         let held: Vec<_> = (groups.iter())
             .filter_map(|group| Some((*group, on_host(group)?)))
             .collect();
         let mut by_row = self.run_in_memory(&rows, &held).into_iter();
+        for Queued {
+            kernels,
+            tokens,
+            sums,
+        } in queued
+        {
+            let sums = (kernels.gpu.download(&sums)).expect("the cache GPU gives the sums");
+            for (token, sums) in tokens.iter().zip(sums.chunks_exact(dim)) {
+                for (out, sum) in out[at(*token)].iter_mut().zip(sums) {
+                    *out += sum;
+                }
+            }
+        }
         for group in groups {
             let tokens = group.len();
+            if self.cached[group[0].0.0].is_some() {
+                continue;
+            }
             if on_host(group).is_some() {
                 let products = by_row
                     .next()
@@ -764,9 +799,7 @@ impl<'a> Moe<'a> {
                 let weights: Vec<f32> = group.iter().map(|(_, _, weight)| *weight).collect();
                 let mut outputs = vec![0.0; tokens * dim];
                 probes::expert_start(group[0].0.0, tokens);
-                let expert = &self.experts[group[0].0.0];
-                let expert = self.cached[group[0].0.0].as_ref().unwrap_or(expert);
-                expert.apply(&rows(group), &weights, &mut outputs);
+                self.experts[group[0].0.0].apply(&rows(group), &weights, &mut outputs);
                 probes::expert_done(group[0].0.0);
                 for ((_, token, _), y) in group.iter().zip(outputs.chunks_exact(dim)) {
                     for (out, y) in out[at(*token)].iter_mut().zip(y) {
@@ -775,6 +808,61 @@ impl<'a> Moe<'a> {
                 }
             }
         }
+    }
+
+    /// Queues on each cache GPU the weighted outputs of the experts of `groups` with a copy there,
+    /// together, for their tokens' rows of `x`, a token's row the one `row` gives.
+    fn queue_cached(
+        &self,
+        groups: &[&[Pick]],
+        x: &[f32],
+        row: &impl Fn(usize) -> usize,
+    ) -> Result<Vec<Queued<'_, 'a>>, GpuError> {
+        let dim = self.router.project.cols();
+        let mut cached: Vec<(&Kernels<'a>, &[Pick], &Expert<'a>)> = (groups.iter())
+            .filter_map(|group| {
+                let Cached { expert, kernels } = self.cached[group[0].0.0].as_ref()?;
+                Some((kernels.as_ref(), *group, expert))
+            })
+            .collect();
+        cached.sort_by_key(|(kernels, ..)| ptr::from_ref(*kernels).addr());
+        let mut queued = Vec::new();
+        for on_gpu in cached.chunk_by(|a, b| ptr::eq(a.0, b.0)) {
+            let kernels = on_gpu[0].0;
+            let gpu = kernels.gpu;
+            let picks = || on_gpu.iter().flat_map(|(_, group, _)| group.iter());
+            let mut tokens: Vec<usize> = picks().map(|(_, token, _)| *token).collect();
+            tokens.sort_unstable();
+            tokens.dedup();
+            let index = |token: &usize| {
+                let at = tokens.binary_search(token).expect("a row for each token");
+                u32::try_from(at).expect("rows fit in u32")
+            };
+            let rows: Vec<u32> = picks().map(|(_, token, _)| index(token)).collect();
+            let weights: Vec<f32> = picks().map(|(_, _, weight)| *weight).collect();
+            let inputs: Vec<f32> = (tokens.iter())
+                .flat_map(|&token| &x[row(token) * dim..(row(token) + 1) * dim])
+                .copied()
+                .collect();
+            let (rows, weights) = (gpu.upload(&rows)?, gpu.upload(&weights)?);
+            let inputs = gpu.upload(&inputs)?;
+            let mut sums = gpu.zeros(tokens.len() * dim)?;
+            let mut at = 0;
+            for (_, group, expert) in on_gpu {
+                let span = at..at + group.len();
+                at = span.end;
+                let rows = rows.slice(span.clone());
+                let x = kernels.gather_rows(&inputs, &rows, dim)?;
+                let outputs = expert.apply_on_gpu(kernels, &x, &weights.slice(span))?;
+                kernels.scatter_add_rows(&outputs, &rows, &mut sums)?;
+            }
+            queued.push(Queued {
+                kernels,
+                tokens,
+                sums,
+            });
+        }
+        Ok(queued)
     }
 
     /// The weighted outputs of experts held in memory for their tokens' `rows`, each expert's a

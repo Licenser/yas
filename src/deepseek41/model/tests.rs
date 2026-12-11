@@ -316,7 +316,7 @@ fn routed_experts_fill_each_gpu_in_turn() {
     let mut placed = plan.read(Readers::default()).unwrap();
     assert_eq!(gpus_of(&mut placed, matrices, &gpus), held);
     let copies: Vec<Option<usize>> = (copies.into_iter())
-        .map(|copy| copy.and_then(|copy| gpus_of(&mut placed, vec![copy], &gpus)[0]))
+        .map(|copy| copy.and_then(|(_, copy)| gpus_of(&mut placed, vec![copy], &gpus)[0]))
         .collect();
     assert_eq!(copies, cached);
 }

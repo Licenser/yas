@@ -23,7 +23,7 @@ use crate::weights::plan::{Plan, Planned, Readers};
 use cudarc::driver::CudaSlice;
 use rayon::prelude::*;
 use std::cmp::Reverse;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// A DeepSeek-V4.1 model: the weights it multiplies read from its GGUF files once, into memory
 /// or onto GPUs; its engram tables looked up in the files.
@@ -315,11 +315,12 @@ fn ranked(profile: &Profile, layers: usize, experts: usize) -> Vec<Vec<ExpertId>
     (0..layers).map(ranked).collect()
 }
 
-/// Where an expert's matrices go, and the copy a later GPU keeps of one that stays in memory.
+/// Where an expert's matrices go, and the copy a later GPU, by its index, keeps of one that
+/// stays in memory.
 #[derive(Debug)]
 struct ExpertPlace {
     matrices: [Planned; 3],
-    cached: Option<[Planned; 3]>,
+    cached: Option<(usize, [Planned; 3])>,
 }
 
 /// Places `experts` on each GPU of `rooms` in turn, in `order`, each whose types it has kernels
@@ -368,7 +369,7 @@ fn plan_experts<'a>(
             },
             cached => ExpertPlace {
                 matrices: expert.map(|matrix| plan.memory(matrix)),
-                cached: cached.map(|(_, copy)| copy),
+                cached,
             },
         })
         .collect())
@@ -466,11 +467,16 @@ impl<'a> Model<'a> {
         {
             *weights = placed.take(planned);
         }
+        // Each later GPU runs its cached experts with kernels of its own.
+        let kernels = (gpus.iter().skip(1))
+            .map(|gpu| Kernels::new(gpu).map(Arc::new))
+            .collect::<Result<Vec<_>, GpuError>>()?;
         for (&(layer, id), cached) in owners.iter().zip(cached) {
-            if let Some(cached) = cached {
+            if let Some((gpu, cached)) = cached {
+                let weights = cached.map(|planned| placed.take(planned));
                 blocks[layer]
                     .moe
-                    .cache(id, cached.map(|planned| placed.take(planned)));
+                    .cache(id, weights, Arc::clone(&kernels[gpu - 1]));
             }
         }
         let Weights::Host(embedding) = placed.take(embedding) else {
