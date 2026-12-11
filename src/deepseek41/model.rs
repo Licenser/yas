@@ -10,7 +10,7 @@ use crate::deepseek41::engram::{self, Engram, Hashes, Lookback, NgramHash};
 use crate::deepseek41::hyper::{HyperConnection, Mix, collapse, expand_and_collapse};
 use crate::deepseek41::kernels::{COEFFICIENTS, Columns, Kernels, PART_KEYS, PARTS_BYTES};
 use crate::deepseek41::load::{LoadError, Loader, Sublayer};
-use crate::deepseek41::moe::{ExpertId, Moe, Prefetched, Streamed, prefetch_layers};
+use crate::deepseek41::moe::{Expert, ExpertId, Moe, Prefetched, Streamed, prefetch_layers};
 use crate::deepseek41::profile::Profile;
 use crate::gguf::Gguf;
 use crate::gpu::{Bytes, CopyMemory, Gpu, GpuError, Lane, Marker, SPAN_ALIGN};
@@ -23,6 +23,8 @@ use crate::weights::plan::{Plan, Planned, Readers};
 use cudarc::driver::CudaSlice;
 use rayon::prelude::*;
 use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap};
+use std::mem;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// A DeepSeek-V4.1 model: the weights it multiplies read from its GGUF files once, into memory
@@ -71,13 +73,141 @@ struct Copies<'a> {
 }
 
 /// Copies of the hottest streamed experts, in the memory a long pass copies into, which the short
-/// passes run from until the next long one.
+/// passes run from until the next long one; experts that miss again take the places of the least
+/// recently used.
 #[derive(Debug)]
 struct Kept<'a> {
     /// Each layer's copies.
     layers: Vec<Prefetched<'a>>,
     /// Reached once the copies are done.
     copied: Marker,
+    recency: Recency,
+    arriving: Vec<Arriving<'a>>,
+}
+
+/// Copies of experts going over kept copies' places.
+#[derive(Debug)]
+struct Arriving<'a> {
+    copies: Vec<((usize, ExpertId), Expert<'a>)>,
+    /// Reached once the copies are done.
+    copied: Marker,
+}
+
+impl<'a> Kept<'a> {
+    /// Starts a pass of a single token: the copies done going over kept copies take their places.
+    fn next(&mut self) -> Result<(), GpuError> {
+        self.recency.next();
+        let mut waiting = Vec::new();
+        for arriving in mem::take(&mut self.arriving) {
+            if !arriving.copied.reached()? {
+                waiting.push(arriving);
+                continue;
+            }
+            for (expert, copy) in arriving.copies {
+                self.layers[expert.0].put(expert.1, copy);
+                self.recency.arrived(expert);
+            }
+        }
+        self.arriving = waiting;
+        Ok(())
+    }
+
+    /// Of `picked`, the experts of layer `layer`'s `moe` its pass of a single token picked, those
+    /// that missed again copied over the least recently used kept copies of their sizes.
+    fn promote(
+        &mut self,
+        gpu: &'a Gpu,
+        moe: &Moe,
+        layer: usize,
+        picked: &[ExpertId],
+    ) -> Result<(), GpuError> {
+        let mut copies = Vec::new();
+        for &id in picked {
+            let Some(sizes) = moe.streamed_sizes(gpu, id) else {
+                continue;
+            };
+            let Some(place) = self.recency.picked((layer, id), sizes) else {
+                continue;
+            };
+            let old = self.layers[place.0].take(place.1).expect("a kept copy");
+            copies.push(((layer, id), moe.copy_over(gpu, id, old)?));
+        }
+        if !copies.is_empty() {
+            (self.arriving).push(Arriving {
+                copied: gpu.mark_copies()?,
+                copies,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Passes of a single token within which an expert's second miss copies it over a kept copy.
+const MISSES_WITHIN: u64 = 16;
+
+/// For each kept copy, the pass of a single token it was last used in, none while it goes over,
+/// and the sizes of its matrices; for each other expert, the pass it last missed in.
+#[derive(Debug)]
+struct Recency {
+    pass: u64,
+    kept: BTreeMap<(usize, ExpertId), (Option<u64>, [Bytes; 3])>,
+    missed: HashMap<(usize, ExpertId), u64>,
+}
+
+impl Recency {
+    /// For copies of `kept`, hottest first, beside the sizes of their matrices: the coldest is the
+    /// least recently used.
+    fn new(kept: impl IntoIterator<Item = ((usize, ExpertId), [Bytes; 3])>) -> Self {
+        let kept: Vec<_> = kept.into_iter().collect();
+        let pass = u64::try_from(kept.len()).expect("copies fit in u64");
+        let used = (0..pass).rev().map(Some);
+        let kept = (kept.into_iter().zip(used))
+            .map(|((expert, sizes), used)| (expert, (used, sizes)))
+            .collect();
+        Self {
+            pass,
+            kept,
+            missed: HashMap::new(),
+        }
+    }
+
+    /// Starts the next pass.
+    fn next(&mut self) {
+        self.pass += 1;
+    }
+
+    /// Notes a pick of `expert`, of matrices of `sizes`; gives the kept copy whose place it takes,
+    /// let go of, when it is not kept and missed within [`MISSES_WITHIN`] passes before.
+    fn picked(
+        &mut self,
+        expert: (usize, ExpertId),
+        sizes: [Bytes; 3],
+    ) -> Option<(usize, ExpertId)> {
+        if let Some((used, _)) = self.kept.get_mut(&expert) {
+            if let Some(used) = used {
+                *used = self.pass;
+            }
+            return None;
+        }
+        let last = self.missed.insert(expert, self.pass)?;
+        if self.pass - last > MISSES_WITHIN {
+            return None;
+        }
+        let (&copy, _) = (self.kept.iter())
+            .filter(|(_, (_, held))| *held == sizes)
+            .filter_map(|(copy, (used, _))| Some((copy, (*used)?)))
+            .min_by_key(|&(_, used)| used)?;
+        self.kept.remove(&copy);
+        self.kept.insert(expert, (None, sizes));
+        Some(copy)
+    }
+
+    /// Puts in use the copy of `expert` that took a kept copy's place.
+    fn arrived(&mut self, expert: (usize, ExpertId)) {
+        if let Some((used, _)) = self.kept.get_mut(&expert) {
+            *used = Some(self.pass);
+        }
+    }
 }
 
 /// Of `hottest`, each layer's expert by its share of the picks, hottest first, those `bytes` gives
@@ -128,7 +258,9 @@ fn streamed<'p, 'g>(
 
 /// The `kept` copies once they are done, so no pass waits for them, and the lane the engrams' rows
 /// take: while the copies go over, the work's, instead of behind them.
-fn done<'k, 'a>(kept: Option<&'k Kept<'a>>) -> Result<(Option<&'k Kept<'a>>, Lane), GpuError> {
+fn done<'k, 'a>(
+    kept: Option<&'k mut Kept<'a>>,
+) -> Result<(Option<&'k mut Kept<'a>>, Lane), GpuError> {
     Ok(match kept {
         Some(kept) if kept.copied.reached()? => (Some(kept), Lane::Copies),
         Some(_) => (None, Lane::Work),
@@ -582,7 +714,7 @@ impl<'a> Model<'a> {
     }
 
     /// Lets go of the kept copies before a pass of `tokens` that copies its experts into their
-    /// memory, and keeps copies for the passes of a single token.
+    /// memory, and keeps copies for the passes of a single token, each of which starts them.
     fn keep_for(
         &self,
         gpu: &'a Gpu,
@@ -596,8 +728,11 @@ impl<'a> Model<'a> {
         } = copies;
         if tokens >= PREFETCH_TOKENS {
             *kept = None;
-        } else if tokens == 1 && kept.is_none() {
-            *kept = self.keep(gpu, [first, second, routed])?;
+        } else if tokens == 1 {
+            match kept {
+                Some(kept) => kept.next()?,
+                None => *kept = self.keep(gpu, [first, second, routed])?,
+            }
         }
         Ok(())
     }
@@ -612,17 +747,20 @@ impl<'a> Model<'a> {
         let Some(hottest) = &self.hottest else {
             return Ok(None);
         };
+        let sizes = |layer: usize, id| self.blocks[layer].moe.streamed_sizes(gpu, id);
         // A copy may start each of an expert's three matrices on an aligned span.
         let bytes = |layer: usize, id| {
-            let bytes = self.blocks[layer].moe.streamed_bytes(gpu, id)?;
-            Some(Bytes(bytes.0 + 3 * SPAN_ALIGN))
+            let bytes: usize = sizes(layer, id)?.iter().map(|b| b.0).sum();
+            Some(Bytes(bytes + 3 * SPAN_ALIGN))
         };
         let rooms: Vec<Bytes> = memories.iter().map(|memory| memory.size()).collect();
         let experts = self.config.moe.experts;
         let mut layers: Vec<Prefetched> = (self.blocks.iter())
             .map(|_| Prefetched::none(experts))
             .collect();
-        for (memory, chosen) in memories.into_iter().zip(kept(hottest, bytes, &rooms)) {
+        let chosen = kept(hottest, bytes, &rooms);
+        let hottest: Vec<(usize, ExpertId)> = chosen.iter().flatten().copied().collect();
+        for (memory, chosen) in memories.into_iter().zip(chosen) {
             let mut ids: Vec<Vec<ExpertId>> = self.blocks.iter().map(|_| Vec::new()).collect();
             for (layer, id) in chosen {
                 ids[layer].push(id);
@@ -637,8 +775,16 @@ impl<'a> Model<'a> {
                 layer.add(copies);
             }
         }
-        let copied = gpu.mark_copies()?;
-        Ok(Some(Kept { layers, copied }))
+        let held = (hottest.into_iter())
+            .filter(|&(layer, id)| layers[layer].holds(id))
+            .filter_map(|(layer, id)| Some(((layer, id), sizes(layer, id)?)));
+        let recency = Recency::new(held);
+        Ok(Some(Kept {
+            layers,
+            copied: gpu.mark_copies()?,
+            recency,
+            arriving: Vec::new(),
+        }))
     }
 
     /// The streamed experts of `block` copied ahead of it: with a profile, the hottest
@@ -742,7 +888,7 @@ impl<'a> Model<'a> {
             routed,
             kept: copies_kept,
         } = &mut *copies;
-        let (done, lane) = done(copies_kept.as_ref())?;
+        let (mut done, lane) = done(copies_kept.as_mut())?;
         let mut looked_up = LookedUp::new(gpu, &self.blocks, hashes, lane);
         for (i, (block, [attention_norm, _])) in self.blocks.iter().zip(&on_gpu.norms).enumerate() {
             let tail = reaching(&self.config, block.layer, ahead);
@@ -779,17 +925,21 @@ impl<'a> Model<'a> {
                 engram.apply_on_gpu(kernels, hashes, &looked_up.take(i)?, &mut streams)?;
                 probes::engram_done(block.layer);
             }
-            last = block.forward_on_gpu(
+            let picked;
+            (last, picked) = block.forward_on_gpu(
                 on_gpu,
                 &mut streams,
                 &last,
                 Position(sequence.next.0 + skipped),
                 &mut sequence.memory,
                 &mut handoff,
-                streamed(prefetched.as_ref(), routed, done, i),
+                streamed(prefetched.as_ref(), routed, done.as_deref(), i),
             )?;
             // The next engram's rows go over before the next layer's experts, which would hold them up.
             looked_up.copy(i + 1)?;
+            if let Some(kept) = done.as_deref_mut().filter(|_| tokens.len() == 1) {
+                kept.promote(gpu, &block.moe, i, &picked)?;
+            }
             // Queued after the layer's uploads, which would otherwise wait behind the copy.
             if let Some(following) = self.blocks.get(i + 1)
                 && reaching(&self.config, following.layer, ahead).min(kept) >= PREFETCH_TOKENS
@@ -959,7 +1109,7 @@ impl Block<'_> {
 
 impl Block<'_> {
     /// [`Block::forward`] with `streams` on the GPU of `on_gpu`, after `last` is added to them.
-    /// Gives the experts' output and coefficients.
+    /// Gives the experts' output and coefficients, and the experts its tokens picked.
     #[expect(
         clippy::too_many_arguments,
         reason = "the block's state and the pass's"
@@ -973,7 +1123,7 @@ impl Block<'_> {
         memory: &mut Memory,
         handoff: &mut GpuHandoff,
         streamed: Option<Streamed>,
-    ) -> Result<Pending, GpuError> {
+    ) -> Result<(Pending, Vec<ExpertId>), GpuError> {
         let (kernels, eps) = (&on_gpu.kernels, on_gpu.eps);
         let [attention_norm, moe_norm] = &on_gpu.norms[self.layer];
         let (output, c) = (last.output.as_ref(), &last.coefficients);
@@ -999,12 +1149,13 @@ impl Block<'_> {
             eps,
         )?;
         let moe_mixes = self.moe_hyper.mix_on_gpu(kernels, streams, &inverse_rms)?;
-        let output = self.moe.apply_on_gpu(kernels, &x, streamed)?;
+        let (output, picked) = self.moe.apply_on_gpu(kernels, &x, streamed)?;
         probes::moe_done(self.layer);
-        Ok(Pending {
+        let pending = Pending {
             output: Some(output),
             coefficients: moe_mixes,
-        })
+        };
+        Ok((pending, picked))
     }
 }
 

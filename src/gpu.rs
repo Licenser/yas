@@ -10,7 +10,7 @@ use crate::quant::grids;
 use cudarc::driver::sys::{self, CUdevice_attribute, CUevent_flags};
 use cudarc::driver::{
     CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, CudaView, CudaViewMut,
-    DeviceRepr, DriverError, LaunchArgs, LaunchConfig, PinnedHostSlice, PushKernelArg,
+    DevicePtr, DeviceRepr, DriverError, LaunchArgs, LaunchConfig, PinnedHostSlice, PushKernelArg,
     ValidAsZeroBits, result,
 };
 use cudarc::nvrtc::Ptx;
@@ -1222,6 +1222,54 @@ impl Gpu {
                 at,
             })
             .collect())
+    }
+
+    /// A copy of `matrix` over the memory of `old`, which holds as many bytes, queued on the stream
+    /// of copies once the work queued so far is done; work reads it once a [`Marker`] after it is
+    /// reached.
+    ///
+    /// # Safety
+    ///
+    /// `matrix`'s bytes stay as they are until the GPU has done the copy: from page-locked memory
+    /// the GPU copies after this returns.
+    ///
+    /// # Errors
+    ///
+    /// As [`Gpu::reserve`].
+    ///
+    /// # Panics
+    ///
+    /// When `matrix` holds other than `old`'s count of bytes.
+    pub unsafe fn copy_over(&self, matrix: &Matrix, old: GpuMatrix) -> Result<GpuMatrix, GpuError> {
+        let (rows, cols) = self.shape(matrix)?;
+        let bytes = matrix.bytes();
+        assert_eq!(
+            bytes.len(),
+            old.at.len(),
+            "the bytes of the matrix copied over"
+        );
+        self.copies.join(&self.stream)?;
+        {
+            let (memory, _read) = old.memory.device_ptr(&self.copies);
+            let to = memory + old.at.start as u64;
+            timed_on(
+                &self.copy_timing,
+                &self.copies,
+                c"upload",
+                bytes.len(),
+                || {
+                    // SAFETY: `old`'s memory holds the bytes from `to` on, which no work reads meanwhile.
+                    Ok(unsafe { result::memcpy_htod_async(to, bytes, self.copies.cu_stream()) }?)
+                },
+            )?;
+        }
+        Ok(GpuMatrix {
+            kind: matrix.kind(),
+            rows,
+            cols,
+            memory: old.memory,
+            at: old.at,
+        })
     }
 
     /// Makes the work queued next wait for the copies queued so far.

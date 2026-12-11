@@ -1,5 +1,6 @@
 use super::{
-    ExpertPlace, LOCKED_PER_TABLE_BYTE, Model, kept, placement, plan_dense, plan_experts, reaching,
+    ExpertPlace, LOCKED_PER_TABLE_BYTE, MISSES_WITHIN, Model, Recency, kept, placement, plan_dense,
+    plan_experts, reaching,
 };
 use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::{Reference, assert_close};
@@ -14,6 +15,7 @@ use crate::weights::Weights;
 use crate::weights::plan::{Placed, Plan, Planned, Readers};
 use proptest::collection::vec;
 use proptest::prelude::*;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
 
 /// The reference's tokens.
@@ -399,6 +401,60 @@ proptest! {
             if let Some(after) = streaming.get(next) {
                 prop_assert!(used + size(after) > room.0);
             }
+        }
+    }
+
+    /// A pick of an expert not kept takes the place of a kept copy only when it missed within
+    /// [`MISSES_WITHIN`] passes before, and then of the least recently used copy of its sizes; the
+    /// copies kept stay as many.
+    #[test]
+    fn missed_experts_take_the_place_of_the_least_recently_used_copy_of_their_sizes(
+        passes in vec(vec((0_usize..3, 0_usize..10), 0..6), 1..80),
+    ) {
+        let sizes = |(layer, _): (usize, ExpertId)| [Bytes(1 + layer % 2), Bytes(2), Bytes(3)];
+        // Each layer's first four experts are kept, the first hottest.
+        let hottest: Vec<(usize, ExpertId)> =
+            (0..4).flat_map(|e| (0..3).map(move |layer| (layer, ExpertId(e)))).collect();
+        let mut recency = Recency::new(hottest.iter().map(|&k| (k, sizes(k))));
+        let mut used: HashMap<(usize, ExpertId), i64> =
+            (hottest.iter().zip(0_i64..)).map(|(&k, i)| (k, -i)).collect();
+        let (mut arriving, mut missed) = (Vec::new(), HashMap::new());
+        for (pass, picks) in (1_i64..).zip(passes) {
+            recency.next();
+            for expert in arriving.drain(..) {
+                recency.arrived(expert);
+                used.insert(expert, pass);
+            }
+            let picks: BTreeSet<(usize, ExpertId)> =
+                picks.into_iter().map(|(layer, e)| (layer, ExpertId(e))).collect();
+            for expert in picks {
+                let taken = recency.picked(expert, sizes(expert));
+                if let Some(at) = used.get_mut(&expert) {
+                    *at = pass;
+                    prop_assert_eq!(taken, None);
+                    continue;
+                }
+                if arriving.contains(&expert) {
+                    prop_assert_eq!(taken, None);
+                    continue;
+                }
+                let within = i64::try_from(MISSES_WITHIN).unwrap();
+                let again = missed.insert(expert, pass).is_some_and(|last| pass - last <= within);
+                let oldest = (used.iter())
+                    .filter(|&(&k, _)| sizes(k) == sizes(expert))
+                    .map(|(_, &at)| at)
+                    .min();
+                match taken {
+                    Some(copy) => {
+                        prop_assert!(again);
+                        prop_assert_eq!(sizes(copy), sizes(expert));
+                        prop_assert_eq!(used.remove(&copy), oldest);
+                        arriving.push(expert);
+                    }
+                    None => prop_assert!(!again || oldest.is_none()),
+                }
+            }
+            prop_assert_eq!(used.len() + arriving.len(), hottest.len());
         }
     }
 }

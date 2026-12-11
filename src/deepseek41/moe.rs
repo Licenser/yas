@@ -383,13 +383,29 @@ pub struct Prefetched<'g> {
     experts: Vec<Option<Expert<'g>>>,
 }
 
-impl Prefetched<'_> {
+impl<'g> Prefetched<'g> {
     /// No copies, for a layer of `experts` experts.
     #[must_use]
     pub fn none(experts: usize) -> Self {
         Self {
             experts: (0..experts).map(|_| None).collect(),
         }
+    }
+
+    /// Whether it holds a copy of expert `id`.
+    #[must_use]
+    pub fn holds(&self, id: ExpertId) -> bool {
+        self.experts[id.0].is_some()
+    }
+
+    /// Lets go of the copy of expert `id`.
+    pub fn take(&mut self, id: ExpertId) -> Option<Expert<'g>> {
+        self.experts[id.0].take()
+    }
+
+    /// Holds `copy` as expert `id`'s.
+    pub fn put(&mut self, id: ExpertId, copy: Expert<'g>) {
+        self.experts[id.0] = Some(copy);
     }
 
     /// Takes the copies `other`, of the same layer, holds.
@@ -411,13 +427,43 @@ pub struct Streamed<'p, 'g> {
 }
 
 impl<'a> Moe<'a> {
-    /// The bytes of the matrices of expert `id`, when it streams to `gpu`.
+    /// The bytes of each matrix of expert `id`, when it streams to `gpu`.
     #[must_use]
-    pub fn streamed_bytes(&self, gpu: &Gpu, id: ExpertId) -> Option<Bytes> {
+    pub fn streamed_sizes(&self, gpu: &Gpu, id: ExpertId) -> Option<[Bytes; 3]> {
         let expert = &self.experts[id.0];
         let matrices = expert.in_memory()?;
         (!expert.is_on(gpu) && expert.streams_to(gpu))
-            .then(|| Bytes(matrices.iter().map(|m| m.bytes().len()).sum()))
+            .then(|| matrices.map(|m| Bytes(m.bytes().len())))
+    }
+
+    /// A copy on `gpu` of expert `id`, which streams there, over the memory of `old`, a copy of an
+    /// expert whose matrices are as large, queued on its copies once the work queued so far is
+    /// done; work reads it once a [`Marker`](crate::gpu::Marker) after it is reached.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot queue the copies.
+    ///
+    /// # Panics
+    ///
+    /// When the expert is not in memory, `old` is not on the GPU, or their matrices differ in size.
+    pub fn copy_over<'g>(
+        &self,
+        gpu: &'g Gpu,
+        id: ExpertId,
+        old: Expert<'g>,
+    ) -> Result<Expert<'g>, GpuError> {
+        let expert = &self.experts[id.0];
+        let [gate, up, down] = expert.in_memory().expect("an expert in memory");
+        let [gate, up, down] =
+            [(gate, old.gate), (up, old.up), (down, old.down)].map(|(m, old)| {
+                let Weights::Gpu(_, old) = old else {
+                    panic!("a copy on the GPU");
+                };
+                // SAFETY: the expert's memory is the model's, which outlives the copy.
+                unsafe { gpu.copy_over(&m, old) }.map(|copy| Weights::Gpu(gpu, copy))
+            });
+        Ok(Expert::new(gate?, up?, down?, expert.limit))
     }
 
     /// The layer's experts that stream to `gpu`.
@@ -515,8 +561,9 @@ impl<'a> Moe<'a> {
         }
     }
 
-    /// [`Moe::apply`] for the tokens of `x` on the GPU of `kernels`; gives their outputs there. The
-    /// routed experts held there run there, queued before the host runs the others.
+    /// [`Moe::apply`] for the tokens of `x` on the GPU of `kernels`; gives their outputs there and
+    /// the experts they picked. The routed experts held there run there, queued before the host
+    /// runs the others.
     ///
     /// # Errors
     ///
@@ -530,7 +577,7 @@ impl<'a> Moe<'a> {
         kernels: &Kernels,
         x: &CudaSlice<f32>,
         streamed: Option<Streamed>,
-    ) -> Result<CudaSlice<f32>, GpuError> {
+    ) -> Result<(CudaSlice<f32>, Vec<ExpertId>), GpuError> {
         let gpu = kernels.gpu;
         let dim = self.router.project.cols();
         let tokens = x.len() / dim;
@@ -540,6 +587,8 @@ impl<'a> Moe<'a> {
             &self.router.routes_on_gpu(kernels, &logits)?,
             self.experts.len(),
         );
+        let picked = (picks.chunk_by(|a, b| a.0 == b.0)).map(|group| group[0].0);
+        let picked = picked.collect();
         let (ahead, routed) = match streamed {
             Some(Streamed {
                 ahead,
@@ -636,7 +685,7 @@ impl<'a> Moe<'a> {
                 None => kernels.add(&mut out, &sums),
             }?;
         }
-        Ok(out)
+        Ok((out, picked))
     }
 
     /// Adds into `out` the weighted outputs of the experts on the GPU of `groups`, each an

@@ -1,4 +1,7 @@
-use super::{Choice, Expert, ExpertId, Moe, Pick, Router, Streamed, picks, prefetch_layers, score};
+use super::{
+    Choice, Expert, ExpertId, Moe, Pick, Prefetched, Router, Streamed, picks, prefetch_layers,
+    score,
+};
 use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::fixture::{Reference, assert_close, onto};
 use crate::deepseek41::kernels::Kernels;
@@ -14,6 +17,7 @@ use proptest::prelude::*;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::sync::{Arc, LazyLock};
+use std::thread;
 
 /// The GPU with the most memory, shared by the tests of this process.
 static GPU: LazyLock<Gpu> = LazyLock::new(|| Gpu::new(Gpu::roomiest().unwrap()).unwrap());
@@ -142,7 +146,7 @@ fn layers_on_the_gpu_give_the_references_outputs() {
         let want = reference.floats(&format!("moe.{i}.output"));
         let run = |x: &[f32]| {
             let got = moe.apply_on_gpu(&kernels, &GPU.upload(x).unwrap(), None);
-            GPU.download(&got.unwrap()).unwrap()
+            GPU.download(&got.unwrap().0).unwrap()
         };
         assert_close(&run(&input), &want, 2e-6, &format!("layer {i}"));
         let tokens = input
@@ -195,7 +199,10 @@ fn layers_streaming_their_experts_give_the_references_outputs() {
                 ahead: &prefetched,
                 routed: Some(&mut routed),
             };
-            let got = moe.apply_on_gpu(&kernels, &input, Some(streamed)).unwrap();
+            let got = moe
+                .apply_on_gpu(&kernels, &input, Some(streamed))
+                .unwrap()
+                .0;
             let got = GPU.download(&got).unwrap();
             assert_close(&got, &want, 2e-6, &format!("layer {i}, choice {c}"));
         }
@@ -242,7 +249,10 @@ fn layers_copied_ahead_together_give_the_references_outputs() {
             ahead: prefetched,
             routed: Some(&mut routed),
         };
-        let got = moe.apply_on_gpu(&kernels, &input, Some(streamed)).unwrap();
+        let got = moe
+            .apply_on_gpu(&kernels, &input, Some(streamed))
+            .unwrap()
+            .0;
         let want = reference.floats(&format!("moe.{i}.output"));
         assert_close(
             &GPU.download(&got).unwrap(),
@@ -363,7 +373,7 @@ fn streamed_grouped_experts_give_those_on_the_gpu(kind: GgmlType) {
         .collect();
     let x = GPU.upload(&x).unwrap();
     let want = GPU
-        .download(&kept.apply_on_gpu(&kernels, &x, None).unwrap())
+        .download(&kept.apply_on_gpu(&kernels, &x, None).unwrap().0)
         .unwrap();
     let streamed: Vec<ExpertId> = moe.streamed(&GPU).collect();
     assert_eq!(streamed.len(), moe.experts.len());
@@ -380,7 +390,7 @@ fn streamed_grouped_experts_give_those_on_the_gpu(kind: GgmlType) {
             ahead: &prefetched,
             routed: Some(&mut routed),
         };
-        let got = moe.apply_on_gpu(&kernels, &x, Some(streamed)).unwrap();
+        let got = moe.apply_on_gpu(&kernels, &x, Some(streamed)).unwrap().0;
         assert_close(
             &GPU.download(&got).unwrap(),
             &want,
@@ -419,16 +429,65 @@ fn experts_copied_ahead_run_from_their_copies_for_any_tokens() {
             .collect();
         let x = GPU.upload(&x).unwrap();
         let want = GPU
-            .download(&kept.apply_on_gpu(&kernels, &x, None).unwrap())
+            .download(&kept.apply_on_gpu(&kernels, &x, None).unwrap().0)
             .unwrap();
         let streamed = Streamed {
             ahead: &prefetched,
             routed: None,
         };
-        let got = moe.apply_on_gpu(&kernels, &x, Some(streamed)).unwrap();
+        let got = moe.apply_on_gpu(&kernels, &x, Some(streamed)).unwrap().0;
         let got = GPU.download(&got).unwrap();
         assert_close(&got, &want, 1e-5, &format!("{tokens} tokens"));
     }
+}
+
+/// An expert copied over another's copy, whose matrices are as large, runs from it once the copies
+/// are done, as when held on the GPU.
+#[test]
+fn experts_copied_over_another_copy_run_as_held_on_the_gpu() {
+    let kernels = Kernels::new(&GPU).unwrap();
+    let mut rng = StdRng::seed_from_u64(13);
+    let (seed, kind) = (14, GgmlType::IQ1_M);
+    let mut kept = grouped_layer(seed, kind);
+    let (always, routed) = kept.weights_mut();
+    for weights in always.chain(routed.flatten()) {
+        onto(weights, &GPU);
+    }
+    let mut moe = grouped_layer(seed, kind);
+    for weights in moe.weights_mut().0 {
+        onto(weights, &GPU);
+    }
+    let dim = moe.router.project.cols();
+    let x: Vec<f32> = (0..dim).map(|_| rng.random_range(-1.0..1.0)).collect();
+    let x = GPU.upload(&x).unwrap();
+    let (want, picked) = kept.apply_on_gpu(&kernels, &x, None).unwrap();
+    let want = GPU.download(&want).unwrap();
+    // A picked expert goes over a second copy of the one after it.
+    let promoted = picked[0];
+    let other = ExpertId((promoted.0 + 1) % moe.experts.len());
+    let rest: Vec<ExpertId> = moe.streamed(&GPU).filter(|&id| id != promoted).collect();
+    let bytes: usize = (moe.experts.iter())
+        .flat_map(|expert| expert.in_memory().unwrap())
+        .map(|matrix| matrix.bytes().len() + SPAN_ALIGN)
+        .sum();
+    let mut memory = CopyMemory::new(&GPU, 2 * bytes).unwrap();
+    let layers = [(&moe, rest), (&moe, vec![other])];
+    let [mut prefetched, mut spare]: [Prefetched; 2] = prefetch_layers(&GPU, &layers, &mut memory)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let old = spare.take(other).unwrap();
+    prefetched.put(promoted, moe.copy_over(&GPU, promoted, old).unwrap());
+    let marker = GPU.mark_copies().unwrap();
+    while !marker.reached().unwrap() {
+        thread::yield_now();
+    }
+    let streamed = Streamed {
+        ahead: &prefetched,
+        routed: None,
+    };
+    let (got, _) = moe.apply_on_gpu(&kernels, &x, Some(streamed)).unwrap();
+    assert_close(&GPU.download(&got).unwrap(), &want, 1e-5, "copied over");
 }
 
 /// Grouped experts of a type the GPU multiplies in f16 give the outputs of their decoded matrices
@@ -456,7 +515,7 @@ fn grouped_experts_in_f16_give_the_outputs_of_their_decoded_matrices() {
     exact.shared.apply(&x, &ones, &mut shared);
     let want: Vec<f32> = want.iter().zip(&shared).map(|(w, s)| w - s).collect();
     let input = GPU.upload(&x).unwrap();
-    let got = moe.apply_on_gpu(&kernels, &input, None).unwrap();
+    let got = moe.apply_on_gpu(&kernels, &input, None).unwrap().0;
     let ones = GPU.upload(&ones).unwrap();
     let shared = (moe.shared)
         .apply_on_gpu(&kernels, &input, &ones.slice(..))
