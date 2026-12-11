@@ -927,6 +927,22 @@ fn untracked_copies_reach_the_work_that_reads_them() {
     assert!(got == values, "the values as filled");
 }
 
+/// Queued downloads give the values the work before them wrote, of each type and length, in a run
+/// of downloads of more bytes and of fewer that reuse each other's memory.
+#[test]
+fn queued_downloads_give_the_values_before_them() {
+    for len in [1_u32, 100, 5000, 3] {
+        let values: Vec<u32> = (0..len).map(|v| v * 7 + len).collect();
+        let download = GPU.queue_download(&GPU.upload(&values).unwrap()).unwrap();
+        assert_eq!(download.values().unwrap(), values);
+    }
+    let values: Vec<f32> = (0..1000_u16).map(f32::from).collect();
+    let mut on_gpu = GPU.upload(&values).unwrap();
+    let download = GPU.queue_download(&on_gpu).unwrap();
+    GPU.stream.memset_zeros(&mut *on_gpu).unwrap();
+    assert_eq!(download.values().unwrap(), values);
+}
+
 /// Uploads filled in place each hold the values they were filled with, though each later one
 /// fills the same memory again, with more values and with fewer, the fewest going over in a piece.
 #[test]

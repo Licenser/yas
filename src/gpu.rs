@@ -19,6 +19,7 @@ use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::ffi::CStr;
 use std::fmt;
+use std::marker::PhantomData;
 use std::mem::{self, ManuallyDrop};
 use std::ops::{Deref, DerefMut, Range};
 use std::ptr;
@@ -195,6 +196,12 @@ const PIECE: usize = 2 << 20;
 /// Events the host waits on asleep.
 const STAGED: Option<CUevent_flags> = Some(CUevent_flags::CU_EVENT_BLOCKING_SYNC);
 
+/// Events the host waits on awake, as soon as the GPU reaches them.
+const LANDED: Option<CUevent_flags> = Some(CUevent_flags::CU_EVENT_DISABLE_TIMING);
+
+/// The least page-locked memory a queued download locks, so that small downloads share it.
+const LANDING: usize = 4 << 10;
+
 /// Rows a block of a matrix kernel computes, a warp each.
 const ROWS_PER_BLOCK: u32 = 8;
 
@@ -229,6 +236,8 @@ pub struct Gpu {
     filled: Mutex<Filled>,
     /// The page-locked memory of the uploads on `copies`.
     copies_filled: Mutex<Filled>,
+    /// Page-locked memory that queued downloads copy into, kept for later ones.
+    landings: Mutex<Vec<PinnedHostSlice<u8>>>,
     /// Memory freed in single tokens' passes, for the next to take.
     spare: Arc<Mutex<Spare>>,
     matrix_kernels: Vec<Kernel>,
@@ -537,6 +546,54 @@ impl Drop for Filled {
     }
 }
 
+/// Values on their way to the host, copied behind the work queued before them while the work
+/// queued after runs on.
+pub struct Download<'g, T> {
+    gpu: &'g Gpu,
+    /// Handed back to the GPU's landings when the download drops.
+    memory: ManuallyDrop<PinnedHostSlice<u8>>,
+    len: usize,
+    done: CudaEvent,
+    values: PhantomData<T>,
+}
+
+impl<T: DeviceRepr> Download<'_, T> {
+    /// The values, once their copy is done.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the copy fails.
+    pub fn values(self) -> Result<Vec<T>, GpuError> {
+        self.done.synchronize()?;
+        let bytes = &self.memory.as_slice()?[..self.len * size_of::<T>()];
+        let mut values: Vec<T> = Vec::with_capacity(self.len);
+        // SAFETY: the copy wrote the values' bytes as the GPU holds them, read as cudarc's
+        // downloads read them.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                values.as_mut_ptr().cast::<u8>(),
+                bytes.len(),
+            );
+            values.set_len(self.len);
+        }
+        Ok(values)
+    }
+}
+
+impl<T> Drop for Download<'_, T> {
+    /// Hands the memory back for later downloads once the copy into it is done.
+    fn drop(&mut self) {
+        // SAFETY: the memory is taken once, here, and not touched after.
+        let memory = unsafe { ManuallyDrop::take(&mut self.memory) };
+        if self.done.synchronize().is_ok() {
+            (self.gpu.landings.lock())
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(memory);
+        }
+    }
+}
+
 /// Page-locked host memory, which every GPU copies from directly.
 pub struct Pinned(PinnedHostSlice<u8>);
 
@@ -693,6 +750,7 @@ impl Gpu {
             staging: Mutex::default(),
             filled: Mutex::default(),
             copies_filled: Mutex::default(),
+            landings: Mutex::default(),
             matrix_kernels: MATRIX_KERNELS.iter().map(load).collect::<Result<_, _>>()?,
             tiled_kernels: TILED_KERNELS.iter().map(load).collect::<Result<_, _>>()?,
             round_to_int8: function(c"round_to_int8")?,
@@ -1325,6 +1383,50 @@ impl Gpu {
         let values = self.timed(c"download", bytes, || Ok(self.stream.clone_dtoh(values)?))?;
         self.report()?;
         Ok(values)
+    }
+
+    /// Queues a copy of `values` to the host behind the work queued so far; the host waits for it
+    /// alone, while the work queued after runs on.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot queue the copy or lock memory for it.
+    pub fn queue_download<T: DeviceRepr>(
+        &self,
+        values: &CudaSlice<T>,
+    ) -> Result<Download<'_, T>, GpuError> {
+        let bytes = values.len() * size_of::<T>();
+        let mut memory = self.landing(bytes)?;
+        let to = &mut memory.as_mut_slice()?[..bytes];
+        self.timed(c"download", bytes, || {
+            let (from, _read) = values.device_ptr(&self.stream);
+            // SAFETY: `to` holds the values' bytes; the copy lands after this returns, as the
+            // memory is page-locked, and the download holds it until the GPU reaches `done`.
+            unsafe { result::memcpy_dtoh_async(to, from, self.stream.cu_stream()) }?;
+            Ok(())
+        })?;
+        Ok(Download {
+            gpu: self,
+            memory: ManuallyDrop::new(memory),
+            len: values.len(),
+            done: self.stream.record_event(LANDED)?,
+            values: PhantomData,
+        })
+    }
+
+    /// Page-locked memory for `bytes` bytes: an earlier download's, or locked anew.
+    fn landing(&self, bytes: usize) -> Result<PinnedHostSlice<u8>, GpuError> {
+        let mut landings = self.landings.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = landings.iter().position(|memory| memory.len() >= bytes) {
+            return Ok(landings.swap_remove(at));
+        }
+        drop(landings);
+        let flags = sys::CU_MEMHOSTALLOC_PORTABLE;
+        // SAFETY: a download's copy writes its bytes before the host reads them.
+        let memory = unsafe {
+            (self.stream.context()).alloc_pinned_with_flags::<u8>(bytes.max(LANDING), flags)
+        }?;
+        Ok(memory)
     }
 
     /// Whether the GPU has a kernel that multiplies matrices of `kind`.
