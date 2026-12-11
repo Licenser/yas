@@ -797,7 +797,7 @@ fn spans_wait_for_a_report_after_their_work() {
 }
 
 /// Uploads filled in place each hold the values they were filled with, though each later one
-/// fills the same memory again, with more values and with fewer.
+/// fills the same memory again, with more values and with fewer, the fewest going over in a piece.
 #[test]
 fn filled_uploads_hold_what_they_were_filled_with() {
     let fills: Vec<Vec<f32>> = (0..4_u16)

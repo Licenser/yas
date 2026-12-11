@@ -876,7 +876,8 @@ impl Gpu {
     }
 
     /// Copies the `len` values `fill` writes into GPU memory, once the work queued before is done:
-    /// `fill` writes them into page-locked memory, which the GPU copies from at full speed.
+    /// `fill` writes them into page-locked memory, which the GPU copies from at full speed; values
+    /// that fit in a piece go over in one, past the copy engine's queue.
     ///
     /// # Errors
     ///
@@ -886,6 +887,11 @@ impl Gpu {
         len: usize,
         fill: impl FnOnce(&mut [f32]),
     ) -> Result<CudaSlice<f32>, GpuError> {
+        if len * size_of::<f32>() <= INLINE_PIECE {
+            let mut values = vec![0.0; len];
+            fill(&mut values);
+            return self.upload(&values);
+        }
         self.filled_on(&self.stream, &self.timing, &self.filled, len, fill)
     }
 
