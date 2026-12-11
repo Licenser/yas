@@ -249,16 +249,24 @@ impl Attention<'_> {
             rope: rope_dim,
             scale: self.scale,
         };
-        let heads_out = kernels.attend(&queries, &rows, &vectors.sinks, &rotations, shape, true)?;
+        let parts = kernels.attend_grouped(
+            &queries,
+            &rows,
+            &vectors.sinks,
+            &rotations,
+            shape,
+            true,
+            self.sizes.out_groups,
+        )?;
         kernels.store_window(&mut on_gpu.rings[self.layer], &keys, start, window)?;
-        self.project_out_on_gpu(kernels, &heads_out)
+        self.project_out_on_gpu(kernels, &parts)
     }
 
-    /// [`Attention::project_out`] on the GPU of `kernels`.
+    /// [`Attention::project_out`] on the GPU of `kernels`, of the heads' outputs a group a part.
     fn project_out_on_gpu(
         &self,
         kernels: &Kernels,
-        heads_out: &CudaSlice<f32>,
+        parts: &[CudaSlice<f32>],
     ) -> Result<CudaSlice<f32>, GpuError> {
         let gpu = kernels.gpu;
         let AttentionSizes {
@@ -268,23 +276,13 @@ impl Attention<'_> {
             out_rank,
             ..
         } = self.sizes;
-        let tokens = heads_out.len() / (heads * head_dim);
         let width = heads * head_dim / out_groups;
-        // SAFETY: each group's copies write all of `part`, and together all of `grouped`.
-        let (mut grouped, mut part) = unsafe {
-            (
-                gpu.unwritten(tokens * out_groups * out_rank)?,
-                gpu.unwritten(tokens * width)?,
-            )
-        };
-        for (g, matrix) in self.weights.out_a.iter().enumerate() {
-            let heads_at = Columns {
-                width: heads * head_dim,
-                offset: g * width,
-            };
+        let tokens = parts[0].len() / width;
+        // SAFETY: each group's copies write its columns of `grouped`, and together all of them.
+        let mut grouped = unsafe { gpu.unwritten(tokens * out_groups * out_rank) }?;
+        for (g, (matrix, part)) in self.weights.out_a.iter().zip(parts).enumerate() {
             let whole = |width| Columns { width, offset: 0 };
-            kernels.copy_columns(heads_out, heads_at, &mut part, whole(width), width)?;
-            let low_rank = matrix.apply_on_gpu(gpu, &part)?;
+            let low_rank = matrix.apply_on_gpu(gpu, part)?;
             let grouped_at = Columns {
                 width: out_groups * out_rank,
                 offset: g * out_rank,

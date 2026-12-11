@@ -1,12 +1,13 @@
-use super::{Columns, Heads, Kernels, KeyRows, Split, Turn};
+use super::{Columns, Heads, IndexHeads, Kernels, KeyRows, Seen, Split, Turn};
 use crate::deepseek41::attention::attend;
 use crate::deepseek41::fixture::assert_close;
 use crate::deepseek41::moe::activate;
 use crate::deepseek41::rope::Rope;
 use crate::deepseek41::rounding;
 use crate::gpu::Gpu;
-use crate::ops::rms_norm;
+use crate::ops::{dot, rms_norm};
 use crate::tokens::Position;
+use cudarc::driver::CudaSlice;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::{select, subsequence};
@@ -175,6 +176,47 @@ impl Case {
     /// What the GPU makes of the case in f32, its work split as `split` gives or as the model's
     /// is; without a split, as the model attends.
     fn on_gpu(&self, round: bool, split: Option<Split>) -> Vec<f32> {
+        self.attended(|keys, queries, sinks, rotations, heads| {
+            let out = match split {
+                Some(split) => {
+                    KERNELS.attend_split(queries, keys, sinks, rotations, heads, round, split)
+                }
+                None => KERNELS.attend(queries, keys, sinks, rotations, heads, round),
+            };
+            GPU.download(&out.unwrap()).unwrap()
+        })
+    }
+
+    /// What the GPU makes of the case with the heads in `groups` groups, put back by token.
+    fn on_gpu_in_groups(&self, round: bool, groups: usize) -> Vec<f32> {
+        self.attended(|keys, queries, sinks, rotations, heads| {
+            let parts = KERNELS
+                .attend_grouped(queries, keys, sinks, rotations, heads, round, groups)
+                .unwrap();
+            let parts: Vec<Vec<f32>> = parts.iter().map(|p| GPU.download(p).unwrap()).collect();
+            let width = self.heads * self.head_dim / groups;
+            (0..self.tokens())
+                .flat_map(|t| {
+                    parts
+                        .iter()
+                        .flat_map(move |p| &p[t * width..(t + 1) * width])
+                })
+                .copied()
+                .collect()
+        })
+    }
+
+    /// What `attend` makes of the case's buffers on the GPU.
+    fn attended(
+        &self,
+        attend: impl FnOnce(
+            &KeyRows,
+            &CudaSlice<f32>,
+            &CudaSlice<f32>,
+            &CudaSlice<f32>,
+            Heads,
+        ) -> Vec<f32>,
+    ) -> Vec<f32> {
         let stride = self.lists.iter().map(Vec::len).max().unwrap();
         let mut lists = vec![0_u32; self.tokens() * stride];
         for (list, row) in self.lists.iter().zip(lists.chunks_exact_mut(stride)) {
@@ -213,13 +255,7 @@ impl Case {
             GPU.upload(&self.sinks).unwrap(),
         );
         let rotations = GPU.upload(&rotations).unwrap();
-        let out = match split {
-            Some(split) => {
-                KERNELS.attend_split(&queries, &keys, &sinks, &rotations, heads, round, split)
-            }
-            None => KERNELS.attend(&queries, &keys, &sinks, &rotations, heads, round),
-        };
-        GPU.download(&out.unwrap()).unwrap()
+        attend(&keys, &queries, &sinks, &rotations, heads)
     }
 }
 
@@ -309,6 +345,13 @@ proptest! {
         prop_assert_eq!(GPU.download(&got).unwrap(), want);
     }
 
+    /// Grouped, the GPU attends as it does in one buffer, each group a run of a token's heads.
+    #[test]
+    fn groups_hold_the_heads_in_order(case in cases(), groups in select(vec![1_usize, 2, 4])) {
+        prop_assume!(case.heads.is_multiple_of(groups));
+        prop_assert_eq!(bits(&case.on_gpu_in_groups(true, groups)), bits(&case.on_gpu(true, None)));
+    }
+
     /// The GPU attends over each token's listed rows as the host does, however its work is split
     /// into parts of keys and launches of tokens: within float error before rounding, and once
     /// rounded, almost every value equal and none more than a step of e4m3 off.
@@ -335,12 +378,62 @@ proptest! {
     /// On the tensor cores in f16 the GPU attends as the host does within f16's error, and its
     /// rounded outputs are its own outputs rounded to e4m3.
     #[test]
-    fn tiles_attend_as_on_the_host(case in tile_cases()) {
+    fn tiles_attend_as_on_the_host(case in tile_cases(), groups in select(vec![1_usize, 2, 8])) {
         let got = case.on_gpu(false, None);
         assert_close(&got, &case.on_host(false), F16_ERROR, "attended");
+        prop_assert_eq!(bits(&case.on_gpu_in_groups(false, groups)), bits(&got));
         let mut rounded = got;
         rounding::fp8(&mut rounded);
         prop_assert_eq!(bits(&case.on_gpu(true, None)), bits(&rounded));
+    }
+
+    /// On the tensor cores the GPU scores 128-wide index heads as the host does, up to the order of
+    /// its f32 sums, for every key each token sees.
+    #[test]
+    fn index_tiles_score_as_on_the_host(
+        (heads, tokens, keys, queries, weights, rows) in (1_usize..6, 1_usize..40, 1_usize..300)
+            .prop_flat_map(|(heads, tokens, keys)| {
+                // Multiples of 1/64, which f16 holds exactly, as it does e2m1 times powers of two.
+                let value = (-128_i16..128).prop_map(|v| f32::from(v) / 64.0);
+                (
+                    Just(heads),
+                    Just(tokens),
+                    Just(keys),
+                    vec(value.clone(), tokens * heads * 128),
+                    vec(0.0_f32..1.0, tokens * heads),
+                    vec(value, keys * 128),
+                )
+            }),
+        start in 0_usize..600,
+        ratio in 1_usize..3,
+    ) {
+        let seen = Seen {
+            start: Position(u32::try_from(start).unwrap()),
+            tokens,
+            ratio,
+            keys,
+        };
+        let shape = IndexHeads { count: heads, dim: 128, scale: 0.5 };
+        let on_gpu = (GPU.upload(&queries).unwrap(), GPU.upload(&weights).unwrap());
+        let (heads_on, weights_on) = (on_gpu.0.slice(..), on_gpu.1.slice(..));
+        let rows_on = GPU.upload(&rows).unwrap();
+        let scores = KERNELS.index_scores(&heads_on, &weights_on, &rows_on, shape, seen).unwrap();
+        let scores = GPU.download(&scores).unwrap();
+        for token in 0..tokens {
+            let visible = ((start + token + 1) / ratio).min(keys);
+            for (key, row) in rows.as_chunks::<128>().0.iter().take(visible).enumerate() {
+                let heads_of = queries[token * heads * 128..].as_chunks::<128>().0.iter();
+                let want: f32 = heads_of
+                    .zip(&weights[token * heads..(token + 1) * heads])
+                    .map(|(head, weight)| dot(head, row).max(0.0) * weight * 0.5)
+                    .sum();
+                let got = scores[token * keys + key];
+                prop_assert!(
+                    (got - want).abs() <= 1e-5 * want.abs().max(1.0),
+                    "token {token} key {key}: {got} for {want}"
+                );
+            }
+        }
     }
 
     /// The ring keeps each slot's latest key: the chunk's last `window` keys land in the slots of
