@@ -1,4 +1,4 @@
-use super::{BLOCK, GROUP, Q8Token, product, quantized, scalar};
+use super::{BLOCK, GROUP, Q8Token, native, product, quantized};
 use crate::gguf::GgmlType;
 use crate::quant::dequantize;
 use half::f16;
@@ -116,7 +116,7 @@ proptest! {
         let mut got = vec![f32::NAN; tokens.len()];
         product(kind).unwrap()(&row, &tokens, &mut got);
         let mut want = vec![f32::NAN; tokens.len()];
-        scalar(kind).unwrap()(&row, &tokens, &mut want);
+        native::product(kind).unwrap()(&row, &tokens, &mut want);
         prop_assert_eq!(got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
     }
 

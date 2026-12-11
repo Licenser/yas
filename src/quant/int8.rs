@@ -6,6 +6,7 @@ use crate::gguf::GgmlType;
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
+mod native;
 
 /// Values per activation block: the super-block of every type with an integer product.
 pub const BLOCK: usize = 256;
@@ -78,17 +79,7 @@ pub fn product(kind: GgmlType) -> Option<Product> {
     if std::arch::is_x86_feature_detected!("avx2") {
         return avx2::product(kind);
     }
-    scalar(kind)
-}
-
-/// The integer product for rows of `kind` in scalar arithmetic, if it has one.
-fn scalar(kind: GgmlType) -> Option<Product> {
-    Some(match kind {
-        GgmlType::IQ2_XXS => |row, tokens, out| products(row, tokens, out, iq2_xxs),
-        GgmlType::IQ2_XS => |row, tokens, out| products(row, tokens, out, iq2_xs),
-        GgmlType::IQ1_M => |row, tokens, out| products(row, tokens, out, iq1_m),
-        _ => return None,
-    })
+    native::product(kind)
 }
 
 /// Tokens whose sums are kept together, so each sub-block is decoded once for all of them.
@@ -97,42 +88,109 @@ const GROUP: usize = 8;
 /// Values in a sub-block, the unit a block is decoded in.
 const SUB: usize = 32;
 
-/// A sub-block's weights as integers, and the scales of its two halves, in eighths.
-struct Sub {
-    weights: [i8; SUB],
-    scales: [i32; 2],
+/// The operations the products are written in, one implementation per instruction set.
+///
+/// # Safety
+///
+/// Each method runs only on a CPU with its implementation's instruction set.
+trait Simd {
+    /// A sub-block's 32 bytes.
+    type Bytes: Copy;
+    /// The scales of a sub-block's two halves.
+    type Scales: Copy;
+    /// Integer sums of products, kept over a block's sub-blocks.
+    type Total: Copy;
+
+    /// The bytes of four words, the first word's first.
+    unsafe fn words(words: [u64; 4]) -> Self::Bytes;
+    /// A token's 32 values.
+    unsafe fn load(values: &[i8; SUB]) -> Self::Bytes;
+    /// `values`, negated where `signs` is negative and zero where it is.
+    unsafe fn sign(values: Self::Bytes, signs: Self::Bytes) -> Self::Bytes;
+    /// The magnitudes of `bytes`.
+    unsafe fn abs(bytes: Self::Bytes) -> Self::Bytes;
+    /// Eight times `levels` plus `shifts`.
+    unsafe fn eighths(levels: Self::Bytes, shifts: Self::Bytes) -> Self::Bytes;
+    /// Odd scales `2 low + 1` and `2 high + 1` for the two halves.
+    unsafe fn scales(low: u8, high: u8) -> Self::Scales;
+    /// Sums of nothing.
+    unsafe fn zero() -> Self::Total;
+    /// `total` plus the products of unsigned `magnitudes` with `values`, each half times its scale.
+    unsafe fn add(
+        total: Self::Total,
+        magnitudes: Self::Bytes,
+        values: Self::Bytes,
+        scales: Self::Scales,
+    ) -> Self::Total;
+    /// The sum of `total`'s lanes.
+    unsafe fn sum(total: Self::Total) -> i32;
 }
 
-/// Fills `out` with the products of `row` with `tokens`; `decode` gives a block's f16 scale
-/// and its sub-blocks.
-fn products<const B: usize>(
+/// A sub-block's weights, as magnitudes and bytes whose signs are the weights', and the scales of
+/// its two halves, in eighths.
+struct Weights<S: Simd> {
+    magnitudes: S::Bytes,
+    signs: S::Bytes,
+    scales: S::Scales,
+}
+
+/// Each of ggml's sign patterns as bytes: -1 where a bit is set, 1 elsewhere.
+static SIGNS: [u64; 128] = {
+    let mut signs = [0; 128];
+    let mut i = 0;
+    while i < 128 {
+        let mut j = 0;
+        while j < 8 {
+            let byte: u64 = if KSIGNS_IQ2XS[i] & (1 << j) == 0 {
+                0x01
+            } else {
+                0xFF
+            };
+            signs[i] |= byte << (8 * j);
+            j += 1;
+        }
+        i += 1;
+    }
+    signs
+};
+
+/// Fills `out` with the products of `row` with `tokens`; `scale` gives a block's scale and
+/// `decode` its sub-blocks.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn products<S: Simd, const B: usize>(
     row: &[u8],
     tokens: &[Q8Token],
     out: &mut [f32],
-    decode: fn(&[u8; B]) -> (f32, [Sub; BLOCK / SUB]),
+    scale: impl Fn(&[u8; B]) -> f32,
+    decode: impl Fn(&[u8; B], usize) -> Weights<S>,
 ) {
     let (blocks, _) = row.as_chunks::<B>();
     for (tokens, out) in tokens.chunks(GROUP).zip(out.chunks_mut(GROUP)) {
         let mut sums = [0.0_f32; GROUP];
         for (b, block) in blocks.iter().enumerate() {
-            let (d, decoded) = decode(block);
-            let mut totals = [0_i32; GROUP];
-            for (ib, sub) in decoded.iter().enumerate() {
-                let at = b * BLOCK + ib * SUB;
+            // SAFETY: the CPU has `S`'s instruction set, as for each call below.
+            let mut totals = [unsafe { S::zero() }; GROUP];
+            for ib in 0..BLOCK / SUB {
+                let weights = decode(block, ib);
                 for (total, token) in totals.iter_mut().zip(tokens) {
-                    let values = &token.values[at..at + SUB];
-                    let halves = [0, 1].map(|h| {
-                        let half = h * SUB / 2..(h + 1) * SUB / 2;
-                        let pairs = sub.weights[half.clone()].iter().zip(&values[half]);
-                        pairs
-                            .map(|(&w, &q)| i32::from(w) * i32::from(q))
-                            .sum::<i32>()
-                    });
-                    *total += sub.scales[0] * halves[0] + sub.scales[1] * halves[1];
+                    let values = &token.values.as_chunks::<SUB>().0[b * BLOCK / SUB + ib];
+                    *total = unsafe {
+                        let signed = S::sign(S::load(values), weights.signs);
+                        S::add(*total, weights.magnitudes, signed, weights.scales)
+                    };
                 }
             }
+            let d = scale(block);
             for ((sum, total), token) in sums.iter_mut().zip(totals).zip(tokens) {
-                add_block(sum, d, token.scales[b], total);
+                add_block(sum, d, token.scales[b], unsafe { S::sum(total) });
             }
         }
         for (out, sum) in out.iter_mut().zip(sums) {
@@ -154,79 +212,139 @@ fn add_block(sum: &mut f32, d: f32, scale: f32, total: i32) {
     *sum += d * scale * total;
 }
 
-/// Eight grid magnitudes, signed by the bits of `signs`.
-fn signed(grid: u64, signs: u8) -> [i8; 8] {
-    let magnitudes = grid.to_le_bytes();
-    std::array::from_fn(|j| {
-        let weight = magnitudes[j].cast_signed();
-        if signs & (1 << j) == 0 {
-            weight
-        } else {
-            -weight
-        }
-    })
-}
-
-/// Per 32 values, four grid indices and a word of 7-bit sign indices topped by a 4-bit scale.
-fn iq2_xxs(block: &[u8; 66]) -> (f32, [Sub; 8]) {
-    let subs = std::array::from_fn(|ib| {
+/// Products of `IQ2_XXS` rows: per 32 values, four grid indices and a word of 7-bit sign indices
+/// topped by a 4-bit scale.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn iq2_xxs<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+    let scale = |block: &[u8; 66]| f16_at(block, 0);
+    let decode = |block: &[u8; 66], ib: usize| {
         let q = &block[2 + 8 * ib..10 + 8 * ib];
         let signs = u32::from_le_bytes([q[4], q[5], q[6], q[7]]);
-        let mut weights = [0; SUB];
-        for (l, eight) in weights.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-            let sign = KSIGNS_IQ2XS[((signs >> (7 * l)) & 127) as usize];
-            *eight = signed(IQ2XXS_GRID[usize::from(q[l])], sign);
+        let scale = q[7] >> 4;
+        // SAFETY: the CPU has `S`'s instruction set.
+        unsafe {
+            Weights::<S> {
+                magnitudes: S::words(std::array::from_fn(|l| IQ2XXS_GRID[usize::from(q[l])])),
+                signs: S::words(std::array::from_fn(|l| {
+                    SIGNS[((signs >> (7 * l)) & 127) as usize]
+                })),
+                scales: S::scales(scale, scale),
+            }
         }
-        let scale = 2 * i32::from(q[7] >> 4) + 1;
-        Sub {
-            weights,
-            scales: [scale; 2],
-        }
-    });
-    (f16_at(block, 0), subs)
+    };
+    // SAFETY: the CPU has `S`'s instruction set.
+    unsafe { products(row, tokens, out, scale, decode) }
 }
 
-/// Per 8 values, a 9-bit grid index and a 7-bit sign index; per 16, a 4-bit scale.
-fn iq2_xs(block: &[u8; 74]) -> (f32, [Sub; 8]) {
-    let subs = std::array::from_fn(|ib| {
-        let mut weights = [0; SUB];
-        for (l, eight) in weights.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-            let q = u16_at(block, 2 + 2 * (4 * ib + l));
-            *eight = signed(
-                IQ2XS_GRID[usize::from(q & 511)],
-                KSIGNS_IQ2XS[usize::from(q >> 9)],
-            );
-        }
+/// Products of `IQ2_XS` rows: per 8 values, a 9-bit grid index and a 7-bit sign index; per 16, a
+/// 4-bit scale.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn iq2_xs<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+    let scale = |block: &[u8; 74]| f16_at(block, 0);
+    let decode = |block: &[u8; 74], ib: usize| {
+        let q = |l: usize| u16_at(block, 2 + 2 * (4 * ib + l));
         let scales = block[66 + ib];
-        Sub {
-            weights,
-            scales: [scales & 0xF, scales >> 4].map(|s| 2 * i32::from(s) + 1),
+        // SAFETY: the CPU has `S`'s instruction set.
+        unsafe {
+            Weights::<S> {
+                magnitudes: S::words(std::array::from_fn(|l| IQ2XS_GRID[usize::from(q(l) & 511)])),
+                signs: S::words(std::array::from_fn(|l| SIGNS[usize::from(q(l) >> 9)])),
+                scales: S::scales(scales & 0xF, scales >> 4),
+            }
         }
-    });
-    (f16_at(block, 0), subs)
+    };
+    // SAFETY: the CPU has `S`'s instruction set.
+    unsafe { products(row, tokens, out, scale, decode) }
 }
 
-/// Per 8 values, an 11-bit index of levels in {-1, 0, 1} and the sign of an eighth added to
-/// them; per 16, a 3-bit scale. Weights count eighths, so the shift is ±1.
-fn iq1_m(block: &[u8; 56]) -> (f32, [Sub; 8]) {
-    let (sc, d) = iq1_m_scales(block);
-    let subs = std::array::from_fn(|ib| {
-        let mut weights = [0; SUB];
-        for (l, eight) in weights.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-            let high = u16::from(block[32 + 2 * ib + l / 2] >> (4 * (l % 2)));
-            let index = u16::from(block[4 * ib + l]) | ((high << 8) & 0x700);
-            let shift = if high & 0x08 == 0 { 1 } else { -1 };
-            let levels = IQ1S_GRID[usize::from(index)].to_le_bytes();
-            *eight = levels.map(|level| 8 * level.cast_signed() + shift);
+/// Products of `IQ1_M` rows: per 8 values, an 11-bit index of levels in {-1, 0, 1} and the sign of
+/// an eighth added to them; per 16, a 3-bit scale. Weights count eighths, so the shift is ±1.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn iq1_m<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+    let scale = |block: &[u8; 56]| iq1_m_scales(block).1;
+    let decode = |block: &[u8; 56], ib: usize| {
+        let high = |l: usize| u16::from(block[32 + 2 * ib + l / 2] >> (4 * (l % 2)));
+        let index = |l: usize| usize::from(u16::from(block[4 * ib + l]) | ((high(l) << 8) & 0x700));
+        let shift = |l: usize| {
+            if high(l) & 0x08 == 0 {
+                0x0101_0101_0101_0101
+            } else {
+                u64::MAX
+            }
+        };
+        let s = u16_at(block, 48 + 2 * (ib / 2)) >> (6 * (ib % 2));
+        let [low, high] = [s & 7, (s >> 3) & 7].map(|s| s.to_le_bytes()[0]);
+        // SAFETY: the CPU has `S`'s instruction set.
+        unsafe {
+            let levels = S::words(std::array::from_fn(|l| IQ1S_GRID[index(l)]));
+            let weights = S::eighths(levels, S::words(std::array::from_fn(shift)));
+            Weights::<S> {
+                magnitudes: S::abs(weights),
+                signs: weights,
+                scales: S::scales(low, high),
+            }
         }
-        let s = sc[ib / 2] >> (6 * (ib % 2));
-        Sub {
-            weights,
-            scales: [s & 7, (s >> 3) & 7].map(|s| 2 * i32::from(s) + 1),
-        }
-    });
-    (d, subs)
+    };
+    // SAFETY: the CPU has `S`'s instruction set.
+    unsafe { products(row, tokens, out, scale, decode) }
 }
+
+/// Defines `product`, the integer product for rows of a kind in `$simd`'s operations, compiled
+/// with `$feature`s enabled.
+macro_rules! products_in {
+    ($simd:ty $(, $feature:literal)*) => {
+        /// The integer product for rows of `kind` in these operations, if it has one.
+        pub(super) fn product(kind: GgmlType) -> Option<Product> {
+            $(#[target_feature(enable = $feature)])*
+            unsafe fn iq2_xxs(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+                // SAFETY: compiled with the instruction set the operations use.
+                unsafe { super::iq2_xxs::<$simd>(row, tokens, out) }
+            }
+            $(#[target_feature(enable = $feature)])*
+            unsafe fn iq2_xs(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+                // SAFETY: compiled with the instruction set the operations use.
+                unsafe { super::iq2_xs::<$simd>(row, tokens, out) }
+            }
+            $(#[target_feature(enable = $feature)])*
+            unsafe fn iq1_m(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+                // SAFETY: compiled with the instruction set the operations use.
+                unsafe { super::iq1_m::<$simd>(row, tokens, out) }
+            }
+            // SAFETY: `super::product` hands these out only where the CPU has the instruction set.
+            Some(match kind {
+                GgmlType::IQ2_XXS => |row, tokens, out| unsafe { iq2_xxs(row, tokens, out) },
+                GgmlType::IQ2_XS => |row, tokens, out| unsafe { iq2_xs(row, tokens, out) },
+                GgmlType::IQ1_M => |row, tokens, out| unsafe { iq1_m(row, tokens, out) },
+                _ => return None,
+            })
+        }
+    };
+}
+use products_in;
 
 #[cfg(test)]
 mod tests;
