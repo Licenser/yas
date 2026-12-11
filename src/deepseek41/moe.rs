@@ -317,6 +317,50 @@ pub(crate) fn activate(gate: &mut [f32], up: &[f32], weights: &[f32], limit: f32
 /// being copied to the GPU.
 const HOST_TOKENS: usize = 4;
 
+/// The rows of a chunk's tokens that the host's experts read, fetched from the GPU.
+struct OnHost {
+    rows: Vec<f32>,
+    /// The tokens the rows are of, in order, here and on the GPU; every token when none.
+    listed: Option<(Vec<u32>, CudaSlice<u32>)>,
+}
+
+impl OnHost {
+    /// The rows of `x`, `dim` floats each, of the tokens `groups` pick, from the GPU of `kernels`.
+    fn fetched(
+        kernels: &Kernels,
+        x: &CudaSlice<f32>,
+        dim: usize,
+        groups: &[&[Pick]],
+    ) -> Result<Self, GpuError> {
+        let gpu = kernels.gpu;
+        let token = |(_, token, _): &Pick| u32::try_from(*token).expect("tokens fit in u32");
+        let mut listed: Vec<u32> = groups.iter().flat_map(|g| g.iter().map(token)).collect();
+        listed.sort_unstable();
+        listed.dedup();
+        if listed.len() == x.len() / dim {
+            return Ok(Self {
+                rows: gpu.download(x)?,
+                listed: None,
+            });
+        }
+        let on_gpu = gpu.upload(&listed)?;
+        let rows = gpu.download(&kernels.gather_rows(x, &on_gpu.slice(..), dim)?)?;
+        Ok(Self {
+            rows,
+            listed: Some((listed, on_gpu)),
+        })
+    }
+
+    /// Which of the rows is token `token`'s.
+    fn row(&self, token: usize) -> usize {
+        let Some((listed, _)) = &self.listed else {
+            return token;
+        };
+        let token = u32::try_from(token).expect("tokens fit in u32");
+        listed.binary_search(&token).expect("a row for each token")
+    }
+}
+
 /// Copies on a GPU of experts of a layer that stream there, by id.
 #[derive(Debug)]
 pub struct Prefetched<'g> {
@@ -453,7 +497,7 @@ impl<'a> Moe<'a> {
         );
         let picks = picks(self.router.route(x));
         out.fill(0.0);
-        self.add_routed(picks.chunk_by(|a, b| a.0 == b.0), x, out);
+        self.add_routed(picks.chunk_by(|a, b| a.0 == b.0), x, |token| token, out);
         let mut shared = vec![0.0; x.len()];
         probes::expert_start(self.experts.len(), x.len() / dim);
         self.shared.apply(x, &vec![1.0; x.len() / dim], &mut shared);
@@ -511,14 +555,12 @@ impl<'a> Moe<'a> {
                 let expert = on(group[0].0);
                 expert.is_on(gpu) || (streams(expert) && group.len() >= HOST_TOKENS)
             });
-        // The host reads its experts' rows before the GPU's experts hold the stream.
-        let on_host = if elsewhere.is_empty() {
-            Vec::new()
-        } else {
-            gpu.download(x)?
-        };
-
+        // The host reads its experts' tokens' rows while the GPU waits on the routes anyway.
+        let on_host = (!elsewhere.is_empty())
+            .then(|| OnHost::fetched(kernels, x, dim, &elsewhere))
+            .transpose()?;
         let token = |(_, token, _): &Pick| u32::try_from(*token).expect("tokens fit in u32");
+
         // A chunk's experts on the GPU run together, a launch for each step and type of matrix.
         let grouped = |group: &&[Pick]| {
             let matrices = on(group[0].0).matrices_on(gpu);
@@ -565,10 +607,20 @@ impl<'a> Moe<'a> {
             kernels.scatter_add_rows(&outputs, &rows, &mut out)?;
         }
 
-        if !elsewhere.is_empty() {
-            let mut sums = vec![0.0; x.len()];
-            self.add_routed(elsewhere.into_iter(), &on_host, &mut sums);
-            kernels.add(&mut out, &gpu.upload(&sums)?)?;
+        if let Some(on_host) = on_host {
+            let sums = gpu.upload_filled(on_host.rows.len(), |sums| {
+                sums.fill(0.0);
+                self.add_routed(
+                    elsewhere.into_iter(),
+                    &on_host.rows,
+                    |t| on_host.row(t),
+                    sums,
+                );
+            })?;
+            match &on_host.listed {
+                Some((_, listed)) => kernels.scatter_add_rows(&sums, &listed.slice(..), &mut out),
+                None => kernels.add(&mut out, &sums),
+            }?;
         }
         Ok(out)
     }
@@ -652,14 +704,20 @@ impl<'a> Moe<'a> {
     }
 
     /// Adds into `out` the weighted outputs of the experts of `groups`, each an expert's picks,
-    /// for their tokens of `x`, in the groups' order. The experts held in memory run together.
-    fn add_routed<'p>(&self, groups: impl Iterator<Item = &'p [Pick]>, x: &[f32], out: &mut [f32]) {
+    /// for their tokens of `x`, in the groups' order: a token's row of `x` and of `out` is the one
+    /// `row` gives. The experts held in memory run together.
+    fn add_routed<'p>(
+        &self,
+        groups: impl Iterator<Item = &'p [Pick]>,
+        x: &[f32],
+        row: impl Fn(usize) -> usize + Sync,
+        out: &mut [f32],
+    ) {
         let dim = self.router.project.cols();
         let groups: Vec<&[Pick]> = groups.collect();
+        let at = |token: usize| row(token) * dim..(row(token) + 1) * dim;
         let rows = |group: &[Pick]| -> Vec<f32> {
-            let rows = group
-                .iter()
-                .map(|(_, token, _)| &x[token * dim..(token + 1) * dim]);
+            let rows = group.iter().map(|(_, token, _)| &x[at(*token)]);
             rows.flatten().copied().collect()
         };
         let held: Vec<_> = (groups.iter())
@@ -673,7 +731,7 @@ impl<'a> Moe<'a> {
                     .next()
                     .expect("products of each expert held in memory");
                 for (i, (_, token, _)) in group.iter().enumerate() {
-                    let out = &mut out[token * dim..(token + 1) * dim];
+                    let out = &mut out[at(*token)];
                     for (out, y) in out.iter_mut().zip(products[i..].iter().step_by(tokens)) {
                         *out += y;
                     }
@@ -685,7 +743,7 @@ impl<'a> Moe<'a> {
                 self.experts[group[0].0.0].apply(&rows(group), &weights, &mut outputs);
                 probes::expert_done(group[0].0.0);
                 for ((_, token, _), y) in group.iter().zip(outputs.chunks_exact(dim)) {
-                    for (out, y) in out[token * dim..].iter_mut().zip(y) {
+                    for (out, y) in out[at(*token)].iter_mut().zip(y) {
                         *out += y;
                     }
                 }
