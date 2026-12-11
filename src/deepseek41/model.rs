@@ -22,6 +22,7 @@ use crate::weights::Weights;
 use crate::weights::plan::{Plan, Planned, Readers};
 use cudarc::driver::CudaSlice;
 use rayon::prelude::*;
+use std::cmp::Reverse;
 use std::sync::{Mutex, PoisonError};
 
 /// A DeepSeek-V4.1 model: the weights it multiplies read from its GGUF files once, into memory
@@ -255,12 +256,17 @@ fn plan_dense<'a>(
 /// 8-byte entry a 4 KiB page.
 const LOCKED_PER_TABLE_BYTE: usize = 512;
 
+/// The odds from which a pass likely picks an expert.
+const LIKELY: f64 = 0.9999;
+
 /// The order routed experts, each of `owners`' layer and id, take GPU memory in: from the last on,
-/// but with a `profile` the experts of the last tokens' layers first, by share of their layer.
+/// but with a `profile` first the experts of the last tokens' layers that a pass of `pass` tokens
+/// likely picks, by share; then each other layer's hottest, a rank at a time; then the rest.
 fn placement(
     config: &Config,
     profile: Option<&Profile>,
     owners: &[(usize, ExpertId)],
+    pass: usize,
 ) -> Vec<usize> {
     // The last layers run a prompt's last tokens only, too few to hide the copies of their experts.
     let last_first = (0..owners.len()).rev();
@@ -270,11 +276,29 @@ fn placement(
     let shares: Vec<f64> = (owners.iter())
         .map(|&(layer, expert)| profile.share(layer, expert))
         .collect();
-    let (mut last, rest): (Vec<usize>, Vec<usize>) =
+    let by_share = |a: &usize, b: &usize| shares[*b].total_cmp(&shares[*a]);
+    let (last, mut rest): (Vec<usize>, Vec<usize>) =
         last_first.partition(|&i| reaching(config, owners[i].0, 0) < usize::MAX);
-    // Each of those layers then copies only its experts that run least.
-    last.sort_by(|&a, &b| shares[b].total_cmp(&shares[a]));
-    last.into_iter().chain(rest).collect()
+    // The odds that a pass picks an expert, of its layer's tokens each picking `used` at random.
+    let picked = |i: usize| {
+        let picks = config.moe.used * reaching(config, owners[i].0, 0).min(pass);
+        let picks = f64::from(u32::try_from(picks).unwrap_or(u32::MAX));
+        1.0 - (-picks * shares[i]).exp()
+    };
+    let (mut likely, mut unlikely): (Vec<usize>, Vec<usize>) =
+        last.into_iter().partition(|&i| picked(i) >= LIKELY);
+    likely.sort_by(by_share);
+    unlikely.sort_by(by_share);
+    // Every other layer copies all its experts a pass, so each holds its hottest in turn.
+    rest.sort_by(|a, b| owners[*a].0.cmp(&owners[*b].0).then(by_share(a, b)));
+    let mut rank = vec![0; owners.len()];
+    for layer in rest.chunk_by(|a, b| owners[*a].0 == owners[*b].0) {
+        for (r, &i) in layer.iter().enumerate() {
+            rank[i] = r;
+        }
+    }
+    rest.sort_by_key(|&i| (rank[i], Reverse(owners[i].0)));
+    likely.into_iter().chain(rest).chain(unlikely).collect()
 }
 
 /// Each of `layers` layers' `experts` experts, the hottest by `profile` first.
@@ -411,7 +435,7 @@ impl<'a> Model<'a> {
             plan_experts(
                 &mut plan,
                 &experts,
-                &placement(&config, profile, &owners),
+                &placement(&config, profile, &owners, pass),
                 &mut rooms,
             )?
             .into_iter()
