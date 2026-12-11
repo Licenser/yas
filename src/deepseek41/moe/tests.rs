@@ -1,6 +1,6 @@
 use super::{
-    Choice, Expert, ExpertId, Moe, Pick, Prefetched, Router, Streamed, picks, prefetch_layers,
-    score,
+    Choice, Expert, ExpertId, Moe, Pick, Prefetched, Router, Steps, Streamed, picks,
+    prefetch_layers, score,
 };
 use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::fixture::{Reference, assert_close, onto};
@@ -9,6 +9,7 @@ use crate::deepseek41::load::Loader;
 use crate::gguf::GgmlType;
 use crate::gpu::{CopyMemory, Gpu, SPAN_ALIGN};
 use crate::matrix::{Matrix, Resident};
+use crate::threads::crew;
 use crate::weights::plan::{Plan, Planned, Readers};
 use crate::weights::{Weights, read_in};
 use half::f16;
@@ -16,7 +17,8 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
-use std::sync::{Arc, LazyLock};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::thread;
 
 /// The GPU with the most memory, shared by the tests of this process.
@@ -628,6 +630,22 @@ fn cached_experts_run_together_on_their_cache_gpu_before_the_host() {
 }
 
 /// Without a limit the activations pass unclamped, as with an infinite one.
+/// A step waiting on a value that a failed step never sets fails too, so the job ends.
+#[test]
+fn a_failed_step_fails_the_steps_waiting_on_it() {
+    let steps = Steps::default();
+    let value: OnceLock<u32> = OnceLock::new();
+    let job = catch_unwind(AssertUnwindSafe(|| {
+        crew().for_each(vec![0, 1], |step| {
+            steps.run(|| {
+                assert!(step != 0, "the first step fails");
+                steps.wait(&value);
+            });
+        });
+    }));
+    assert!(job.is_err());
+}
+
 #[test]
 fn a_zero_limit_clamps_nothing() {
     let tiny = Reference::open("tiny.gguf");
