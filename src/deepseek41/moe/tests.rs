@@ -1,15 +1,18 @@
-use super::{Choice, Expert, ExpertId, Moe, Router, score};
+use super::{Choice, Expert, ExpertId, Moe, Router, Streamed, score};
 use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::fixture::{Reference, assert_close, onto};
 use crate::deepseek41::kernels::Kernels;
 use crate::deepseek41::load::Loader;
 use crate::gguf::GgmlType;
-use crate::gpu::Gpu;
+use crate::gpu::{CopyMemory, Gpu, SPAN_ALIGN};
 use crate::matrix::{Matrix, Resident};
 use crate::weights::plan::{Plan, Planned, Readers};
 use crate::weights::{Weights, read_in};
+use half::f16;
 use proptest::collection::vec;
 use proptest::prelude::*;
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
 use std::sync::LazyLock;
 
 /// The GPU with the most memory, shared by the tests of this process.
@@ -148,6 +151,166 @@ fn layers_on_the_gpu_give_the_references_outputs() {
         for (t, (input, want)) in tokens.enumerate() {
             assert_close(&run(input), want, 2e-6, &format!("layer {i}, token {t}"));
         }
+    }
+}
+
+/// Layers whose experts stream to the GPU give the reference's outputs, whichever of the experts
+/// are copied ahead and which once the routes pick them.
+#[test]
+fn layers_streaming_their_experts_give_the_references_outputs() {
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    let kernels = Kernels::new(&GPU).unwrap();
+    let reference = Reference::open("moe.gguf");
+    let choices: [fn(usize) -> bool; 3] = [|_| true, |e| e % 2 == 0, |_| false];
+    for i in 0..config.layers.len() {
+        let mut moe = layer(&tiny, &config, i);
+        for weights in moe.weights_mut().0 {
+            onto(weights, &GPU);
+        }
+        let streamed: Vec<ExpertId> = moe.streamed(&GPU).collect();
+        assert_eq!(streamed.len(), moe.experts.len(), "layer {i}");
+        let bytes: usize = (moe.experts.iter())
+            .flat_map(|expert| expert.in_memory().unwrap())
+            .map(|matrix| matrix.bytes().len() + SPAN_ALIGN)
+            .sum();
+        let [mut ahead, mut routed] = [(); 2].map(|()| CopyMemory::new(&GPU, bytes).unwrap());
+        let input = GPU
+            .upload(&reference.floats(&format!("moe.{i}.input")))
+            .unwrap();
+        let want = reference.floats(&format!("moe.{i}.output"));
+        for (c, copied_ahead) in choices.iter().enumerate() {
+            let ids: Vec<ExpertId> = streamed
+                .iter()
+                .copied()
+                .filter(|id| copied_ahead(id.0))
+                .collect();
+            let prefetched = moe.prefetch(&GPU, ids.iter().copied(), &mut ahead).unwrap();
+            let copies: Vec<ExpertId> = (prefetched.experts.iter().enumerate())
+                .filter(|(_, copy)| copy.is_some())
+                .map(|(id, _)| ExpertId(id))
+                .collect();
+            assert_eq!(copies, ids, "layer {i}, choice {c}");
+            let streamed = Streamed {
+                ahead: &prefetched,
+                routed: &mut routed,
+            };
+            let got = moe.apply_on_gpu(&kernels, &input, Some(streamed)).unwrap();
+            let got = GPU.download(&got).unwrap();
+            assert_close(&got, &want, 2e-6, &format!("layer {i}, choice {c}"));
+        }
+    }
+}
+
+/// `rows` rows of `cols` values of `kind`, `Q8_0` or `IQ1_M`, in random blocks whose scales lie
+/// within ±0.01.
+fn drawn(kind: GgmlType, rows: usize, cols: usize, rng: &mut StdRng) -> Weights<'static> {
+    let layout = kind.layout().unwrap();
+    let mut bytes = vec![0; rows * cols / layout.block * layout.bytes];
+    rng.fill(&mut bytes[..]);
+    for block in bytes.chunks_exact_mut(layout.bytes) {
+        let scale = f16::from_f32(rng.random_range(-0.01..0.01)).to_bits();
+        match kind {
+            GgmlType::Q8_0 => block[..2].copy_from_slice(&scale.to_le_bytes()),
+            // The scale's four nibbles top the block's last four 16-bit words.
+            GgmlType::IQ1_M => {
+                for i in 0..4 {
+                    let at = 48 + 2 * i;
+                    let word = u16::from_le_bytes([block[at], block[at + 1]]) & 0x0FFF;
+                    let word = word | (scale >> (4 * i) & 0xF) << 12;
+                    block[at..at + 2].copy_from_slice(&word.to_le_bytes());
+                }
+            }
+            other => panic!("no scales known for {other:?}"),
+        }
+    }
+    let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
+    Weights::Host(Resident::copy(matrix))
+}
+
+/// A layer of eight experts of `kind` matrices drawn from `seed`, wide enough for the GPU to group
+/// their tokens, read into memory.
+fn grouped_layer(seed: u64, kind: GgmlType) -> Moe<'static> {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let (dim, hidden, experts) = (128.max(kind.layout().unwrap().block), 256, 8);
+    let sizes = config::Moe {
+        experts,
+        used: 2,
+        hidden,
+        scale: 1.5,
+        normalize: true,
+    };
+    let scores: Vec<u8> = (0..experts * dim)
+        .flat_map(|_| rng.random_range(-0.1_f32..0.1).to_le_bytes())
+        .collect();
+    let project = Matrix::new(GgmlType::F32, &[dim as u64, experts as u64], &scores).unwrap();
+    let router = Router::new(
+        Weights::Host(Resident::copy(project)),
+        vec![0.0; experts],
+        &sizes,
+    );
+    let mut expert = || {
+        let [gate, up] = [(); 2].map(|()| drawn(kind, hidden, dim, &mut rng));
+        Expert::new(gate, up, drawn(kind, dim, hidden, &mut rng), 0.0)
+    };
+    let picked = (0..experts).map(|_| expert()).collect();
+    Moe::new(router, picked, expert())
+}
+
+/// Experts the GPU groups give, read into memory and streamed to it, whichever of them are copied
+/// ahead and which once the routes pick them, the outputs they give kept on the GPU, up to the
+/// order their outputs add in.
+#[test]
+fn layers_streaming_grouped_experts_give_the_outputs_of_experts_on_the_gpu() {
+    for kind in [GgmlType::Q8_0, GgmlType::IQ1_M] {
+        streamed_grouped_experts_give_those_on_the_gpu(kind);
+    }
+}
+
+/// [`layers_streaming_grouped_experts_give_the_outputs_of_experts_on_the_gpu`] for experts of `kind`.
+fn streamed_grouped_experts_give_those_on_the_gpu(kind: GgmlType) {
+    let kernels = Kernels::new(&GPU).unwrap();
+    let mut rng = StdRng::seed_from_u64(8);
+    let (seed, tokens) = (9, 40);
+    let mut kept = grouped_layer(seed, kind);
+    let (always, routed) = kept.weights_mut();
+    for weights in always.chain(routed.flatten()) {
+        onto(weights, &GPU);
+    }
+    let mut moe = grouped_layer(seed, kind);
+    for weights in moe.weights_mut().0 {
+        onto(weights, &GPU);
+    }
+    let dim = moe.router.project.cols();
+    let x: Vec<f32> = (0..tokens * dim)
+        .map(|_| rng.random_range(-1.0..1.0))
+        .collect();
+    let x = GPU.upload(&x).unwrap();
+    let want = GPU
+        .download(&kept.apply_on_gpu(&kernels, &x, None).unwrap())
+        .unwrap();
+    let streamed: Vec<ExpertId> = moe.streamed(&GPU).collect();
+    assert_eq!(streamed.len(), moe.experts.len());
+    let bytes: usize = (moe.experts.iter())
+        .flat_map(|expert| expert.in_memory().unwrap())
+        .map(|matrix| matrix.bytes().len() + SPAN_ALIGN)
+        .sum();
+    let [mut ahead, mut routed] = [(); 2].map(|()| CopyMemory::new(&GPU, bytes).unwrap());
+    let choices: [fn(usize) -> bool; 3] = [|_| true, |e| e % 2 == 0, |_| false];
+    for (c, copied_ahead) in choices.iter().enumerate() {
+        let ids = streamed.iter().copied().filter(|id| copied_ahead(id.0));
+        let prefetched = moe.prefetch(&GPU, ids, &mut ahead).unwrap();
+        let streamed = Streamed {
+            ahead: &prefetched,
+            routed: &mut routed,
+        };
+        let got = moe.apply_on_gpu(&kernels, &x, Some(streamed)).unwrap();
+        assert_close(
+            &GPU.download(&got).unwrap(),
+            &want,
+            1e-5,
+            &format!("{kind:?}, choice {c}"),
+        );
     }
 }
 

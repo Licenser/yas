@@ -856,6 +856,15 @@ impl Gpu {
             .collect())
     }
 
+    /// Makes the work queued next wait for the copies queued so far.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot queue the wait.
+    pub fn wait_for_copies(&self) -> Result<(), GpuError> {
+        Ok(self.stream.join(&self.copies)?)
+    }
+
     /// `matrix`'s rows and columns as the kernels take them.
     ///
     /// # Errors

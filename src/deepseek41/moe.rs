@@ -323,6 +323,14 @@ pub struct Prefetched<'g> {
     experts: Vec<Option<Expert<'g>>>,
 }
 
+/// Where a layer's experts that stream to the GPU come from: copies queued ahead of the layer,
+/// and memory to copy the others its routes pick into.
+#[derive(Debug)]
+pub struct Streamed<'p, 'g> {
+    pub ahead: &'p Prefetched<'g>,
+    pub routed: &'p mut CopyMemory,
+}
+
 impl<'a> Moe<'a> {
     /// The layer's experts that stream to `gpu`.
     pub fn streamed(&self, gpu: &Gpu) -> impl Iterator<Item = ExpertId> {
@@ -469,16 +477,33 @@ impl<'a> Moe<'a> {
         &self,
         kernels: &Kernels,
         x: &CudaSlice<f32>,
-        prefetched: Option<&Prefetched>,
+        streamed: Option<Streamed>,
     ) -> Result<CudaSlice<f32>, GpuError> {
         let gpu = kernels.gpu;
-        let copy = |id: ExpertId| prefetched.and_then(|p| p.experts[id.0].as_ref());
-        let on = |id: ExpertId| copy(id).unwrap_or(&self.experts[id.0]);
         let dim = self.router.project.cols();
         let tokens = x.len() / dim;
         assert_eq!(x.len(), tokens * dim, "whole tokens");
         let logits = self.router.project.apply_on_gpu(gpu, x)?;
         let picks = picks(self.router.routes_on_gpu(kernels, &logits)?);
+        let (ahead, routed) = match streamed {
+            Some(Streamed { ahead, routed }) if tokens > 1 => {
+                // The picked experts not copied ahead are copied while the GPU runs the others.
+                let late = (picks.chunk_by(|a, b| a.0 == b.0)).map(|group| group[0].0);
+                let late = late.filter(|id| {
+                    let expert = &self.experts[id.0];
+                    ahead.experts[id.0].is_none() && !expert.is_on(gpu) && expert.streams_to(gpu)
+                });
+                (Some(ahead), Some(self.prefetch(gpu, late, routed)?))
+            }
+            Some(Streamed { ahead, .. }) => (Some(ahead), None),
+            None => (None, None),
+        };
+        let routed = routed.as_ref();
+        let copy = |id: ExpertId| {
+            (routed.and_then(|r| r.experts[id.0].as_ref()))
+                .or_else(|| ahead.and_then(|a| a.experts[id.0].as_ref()))
+        };
+        let on = |id: ExpertId| copy(id).unwrap_or(&self.experts[id.0]);
         // A chunk's experts in memory pass through the GPU; a single token's are quicker on the host.
         let streams = |expert: &Expert| tokens > 1 && expert.streams_to(gpu);
         let (here, elsewhere): (Vec<&[Pick]>, Vec<&[Pick]>) =
@@ -505,9 +530,18 @@ impl<'a> Moe<'a> {
         let (rows, weights) = (gpu.upload(&rows)?, gpu.upload(&weights)?);
         let ones = gpu.upload(&vec![1.0; tokens])?;
         let mut out = self.shared.apply_on_gpu(kernels, x, &ones.slice(..))?;
+        // The experts copied after routing run last, so the others hide their copies.
+        let (arriving, held): (Vec<&[Pick]>, Vec<&[Pick]>) = (resident.into_iter())
+            .partition(|group| routed.is_some_and(|r| r.experts[group[0].0.0].is_some()));
         let capacity = picks.len();
-        if !resident.is_empty() {
-            self.grouped_on_gpu(kernels, x, &resident, capacity, on, &mut out)?;
+        if !held.is_empty() {
+            self.grouped_on_gpu(kernels, x, &held, capacity, on, &mut out)?;
+        }
+        if !arriving.is_empty() {
+            // Waited for between the calls, as the pool takes back a call's buffers only when
+            // their work waits on no other stream between their taking and their freeing.
+            gpu.wait_for_copies()?;
+            self.grouped_on_gpu(kernels, x, &arriving, capacity, on, &mut out)?;
         }
         let mut copies = here.iter().map(|group| {
             let expert = &self.experts[group[0].0.0];
