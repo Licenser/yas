@@ -247,6 +247,8 @@ pub struct Gpu {
     half_gemm: Option<CudaFunction>,
     /// Blocks of a matrix kernel the whole GPU runs at once.
     resident_blocks: u32,
+    /// The GPU's multiprocessors.
+    multiprocessors: u32,
 }
 
 /// The most bytes a piece of an upload holds, as pieces this small pass the copy engine's queue.
@@ -700,6 +702,7 @@ impl Gpu {
             decode_half_kernels,
             half_gemm,
             resident_blocks: multiprocessors.unsigned_abs() * BLOCKS_PER_MULTIPROCESSOR,
+            multiprocessors: multiprocessors.unsigned_abs(),
         })
     }
 
@@ -735,6 +738,11 @@ impl Gpu {
                 .find(|kernels| kernels.kind == kind)
         };
         (tokens > 0).then(kernels).flatten()
+    }
+
+    /// The GPU's multiprocessors, each running at least one block at a time.
+    pub(crate) fn multiprocessors(&self) -> u32 {
+        self.multiprocessors
     }
 
     /// Whether [`Gpu::grouped_products`] takes matrices of `kind`.
