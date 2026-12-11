@@ -258,6 +258,14 @@ fn add_block(sum: &mut f32, d: f32, scale: f32, total: i32) {
     *sum += d * scale * total;
 }
 
+/// The `N` bytes of `block` from `at` on, in a read of their own, so the indices made of them stay
+/// in scalar registers.
+fn alone<const N: usize>(block: &[u8], at: usize) -> [u8; N] {
+    let bytes: &[u8; N] = block[at..at + N].try_into().expect("N bytes");
+    // SAFETY: `bytes` is a valid, aligned reference.
+    unsafe { std::ptr::read_volatile(bytes) }
+}
+
 /// Products of `IQ2_XXS` rows: per 32 values, four grid indices and a word of 7-bit sign indices
 /// topped by a 4-bit scale.
 ///
@@ -304,7 +312,7 @@ unsafe fn iq2_xxs<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
 unsafe fn iq2_xs<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     let scale = |block: &[u8; 74]| u16_at(block, 0);
     let decode = |block: &[u8; 74], ib: usize| {
-        let q = |l: usize| u16_at(block, 2 + 2 * (4 * ib + l));
+        let q = |l: usize| u16::from_le_bytes(alone(block, 2 + 2 * (4 * ib + l)));
         let scales = block[66 + ib];
         // SAFETY: the CPU has `S`'s instruction set.
         unsafe {
@@ -337,9 +345,9 @@ unsafe fn iq1_m<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
         (sc(0) >> 12) | ((sc(1) >> 8) & 0x00F0) | ((sc(2) >> 4) & 0x0F00) | (sc(3) & 0xF000)
     };
     let decode = |block: &[u8; 56], ib: usize| {
-        let high = u16_at(block, 32 + 2 * ib);
-        let index =
-            |l: usize| usize::from(block[4 * ib + l]) | usize::from((high >> (4 * l)) & 7) << 8;
+        let high = u16::from_le_bytes(alone(block, 32 + 2 * ib));
+        let lows: [u8; 4] = alone(block, 4 * ib);
+        let index = |l: usize| usize::from(lows[l]) | usize::from((high >> (4 * l)) & 7) << 8;
         let s = u16_at(block, 48 + 2 * (ib / 2)) >> (6 * (ib % 2));
         let [low, high_scale] = [s & 7, (s >> 3) & 7].map(|s| s.to_le_bytes()[0]);
         // SAFETY: the CPU has `S`'s instruction set.
