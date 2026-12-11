@@ -6,7 +6,7 @@ mod tests;
 
 use crate::deepseek41::config;
 use crate::deepseek41::kernels::Kernels;
-use crate::gpu::{Bytes, CopyMemory, Gpu, GpuError, GpuMatrix, TokenRows};
+use crate::gpu::{Buffer, Bytes, CopyMemory, Gpu, GpuError, GpuMatrix, TokenRows};
 
 use crate::matrix::Resident;
 use crate::matrix::{Job, Matrix, Tokens, multiply_all};
@@ -35,7 +35,7 @@ pub struct Router<'a> {
     /// Steers which experts are picked, leaving their weights alone.
     bias: Vec<f32>,
     /// `bias` on the GPU that runs the blocks, once it routes there.
-    bias_on_gpu: OnceLock<CudaSlice<f32>>,
+    bias_on_gpu: OnceLock<Buffer<f32>>,
     used: usize,
     scale: f32,
     normalize: bool,
@@ -64,7 +64,7 @@ pub struct Moe<'a> {
 struct Queued<'k, 'a> {
     kernels: &'k Kernels<'a>,
     tokens: Vec<usize>,
-    sums: CudaSlice<f32>,
+    sums: Buffer<f32>,
 }
 
 /// An expert's copy on a cache GPU, and the kernels it runs with there.
@@ -236,7 +236,7 @@ impl<'a> Expert<'a> {
         kernels: &Kernels,
         x: &CudaSlice<f32>,
         weights: &CudaView<f32>,
-    ) -> Result<CudaSlice<f32>, GpuError> {
+    ) -> Result<Buffer<f32>, GpuError> {
         let gpu = kernels.gpu;
         assert_eq!(
             x.len(),
@@ -337,7 +337,7 @@ const HOST_TOKENS: usize = 4;
 struct OnHost {
     rows: Vec<f32>,
     /// The tokens the rows are of, in order, here and on the GPU; every token when none.
-    listed: Option<(Vec<u32>, CudaSlice<u32>)>,
+    listed: Option<(Vec<u32>, Buffer<u32>)>,
 }
 
 impl OnHost {
@@ -360,7 +360,7 @@ impl OnHost {
             });
         }
         let on_gpu = gpu.upload(&listed)?;
-        let rows = gpu.download(&kernels.gather_rows(x, &on_gpu.slice(..), dim)?)?;
+        let rows = gpu.download(&*kernels.gather_rows(x, &on_gpu.slice(..), dim)?)?;
         Ok(Self {
             rows,
             listed: Some((listed, on_gpu)),
@@ -577,7 +577,7 @@ impl<'a> Moe<'a> {
         kernels: &Kernels,
         x: &CudaSlice<f32>,
         streamed: Option<Streamed>,
-    ) -> Result<(CudaSlice<f32>, Vec<ExpertId>), GpuError> {
+    ) -> Result<(Buffer<f32>, Vec<ExpertId>), GpuError> {
         let gpu = kernels.gpu;
         let dim = self.router.project.cols();
         let tokens = x.len() / dim;
@@ -768,7 +768,7 @@ impl<'a> Moe<'a> {
         drop(gate);
         let products = step(2, &activated, None, dim)?;
         drop(activated);
-        kernels.add_picks(&products, &gpu.upload(&picks)?, out, most)
+        kernels.add_picks(&products, &*gpu.upload(&picks)?, out, most)
     }
 
     /// Adds into `out` the weighted outputs of the experts of `groups`, each an expert's picks,

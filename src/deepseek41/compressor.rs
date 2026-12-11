@@ -8,7 +8,7 @@ use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::kernels::{Kernels, Turn};
 use crate::deepseek41::rope::Rope;
 use crate::deepseek41::rounding;
-use crate::gpu::{Gpu, GpuError};
+use crate::gpu::{Buffer, Gpu, GpuError};
 use crate::ops::rms_norm;
 use crate::tokens::Position;
 use crate::weights::Weights;
@@ -36,22 +36,22 @@ pub struct Compressor<'a> {
     rope_dim: usize,
     norm_eps: f32,
     /// The norm on the GPU that runs the compressor, once it has run there.
-    norm_on_gpu: OnceLock<CudaSlice<f32>>,
+    norm_on_gpu: OnceLock<Buffer<f32>>,
 }
 
 /// The keys and scores of a sequence's unfinished group at one layer on a GPU, a row per token.
 #[derive(Clone, Debug)]
 pub struct GpuPending {
-    keys: CudaSlice<f32>,
-    scores: CudaSlice<f32>,
+    keys: Buffer<f32>,
+    scores: Buffer<f32>,
 }
 
 /// The groups a chunk completes on a GPU: their latents, as the indexer reads them, and their
 /// keys, as attention reads them.
 #[derive(Debug)]
 pub struct GpuGroups {
-    pub latents: CudaSlice<f32>,
-    pub keys: CudaSlice<f32>,
+    pub latents: Buffer<f32>,
+    pub keys: Buffer<f32>,
     /// The group the first stands for.
     pub first: usize,
 }
@@ -283,8 +283,8 @@ fn joined(
     gpu: &Gpu,
     pending: &CudaSlice<f32>,
     held: usize,
-    new: CudaSlice<f32>,
-) -> Result<CudaSlice<f32>, GpuError> {
+    new: Buffer<f32>,
+) -> Result<Buffer<f32>, GpuError> {
     if held == 0 {
         return Ok(new);
     }

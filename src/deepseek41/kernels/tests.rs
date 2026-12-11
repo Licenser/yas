@@ -238,7 +238,7 @@ impl Case {
             ring: &ring,
             window: self.window,
             chunk: &chunk,
-            compressed: compressed.as_ref(),
+            compressed: compressed.as_deref(),
             lists: &lists,
             counts: &counts,
             stride,

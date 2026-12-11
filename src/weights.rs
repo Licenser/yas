@@ -7,7 +7,7 @@ mod tests;
 
 #[cfg(test)]
 use crate::gguf::Gguf;
-use crate::gpu::{Gpu, GpuError, GpuMatrix};
+use crate::gpu::{Buffer, Gpu, GpuError, GpuMatrix};
 use crate::matrix::{Matrix, Resident};
 use cudarc::driver::CudaSlice;
 use std::ptr;
@@ -134,7 +134,7 @@ impl<'a> Weights<'a> {
     /// # Panics
     ///
     /// When `x` is not whole tokens or the weights are still in the model's file.
-    pub fn apply_on_gpu(&self, gpu: &Gpu, x: &CudaSlice<f32>) -> Result<CudaSlice<f32>, GpuError> {
+    pub fn apply_on_gpu(&self, gpu: &Gpu, x: &CudaSlice<f32>) -> Result<Buffer<f32>, GpuError> {
         let tokens = x.len() / self.cols();
         assert_eq!(x.len(), tokens * self.cols(), "whole tokens");
         match self {

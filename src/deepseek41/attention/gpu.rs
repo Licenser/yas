@@ -9,23 +9,23 @@ use crate::deepseek41::compressor::GpuPending;
 use crate::deepseek41::config::AttentionSizes;
 use crate::deepseek41::indexer::GpuLists;
 use crate::deepseek41::kernels::{Columns, Heads, Kernels, KeyRows, Turn};
-use crate::gpu::{Gpu, GpuError};
+use crate::gpu::{Buffer, Gpu, GpuError};
 use crate::tokens::Position;
 use cudarc::driver::CudaSlice;
 
 /// A layer's norms and sinks, copied to the GPU that runs it.
 #[derive(Debug)]
 pub struct Vectors {
-    q_norm: CudaSlice<f32>,
-    kv_norm: CudaSlice<f32>,
-    sinks: CudaSlice<f32>,
+    q_norm: Buffer<f32>,
+    kv_norm: Buffer<f32>,
+    sinks: Buffer<f32>,
 }
 
 /// The keys a sequence keeps on a GPU: each layer's ring of its window's keys, and what each layer
 /// that compresses has written.
 #[derive(Clone, Debug)]
 pub(super) struct GpuKeys {
-    rings: Vec<CudaSlice<f32>>,
+    rings: Vec<Buffer<f32>>,
     compressed: Vec<Option<Compressed>>,
 }
 
@@ -43,7 +43,7 @@ struct Compressed {
 /// Rows on a GPU that a sequence adds to, with room for more.
 #[derive(Clone, Debug)]
 struct Rows {
-    rows: CudaSlice<f32>,
+    rows: Buffer<f32>,
     /// How many floats of `rows` hold rows.
     len: usize,
 }
@@ -162,7 +162,7 @@ impl Attention<'_> {
         start: Position,
         memory: &mut Memory,
         handoff: &mut GpuHandoff,
-    ) -> Result<CudaSlice<f32>, GpuError> {
+    ) -> Result<Buffer<f32>, GpuError> {
         let gpu = kernels.gpu;
         let AttentionSizes {
             heads,
@@ -238,7 +238,7 @@ impl Attention<'_> {
             ring: &on_gpu.rings[self.layer],
             window,
             chunk: &keys,
-            compressed: compressed.map(|c| &c.keys.rows),
+            compressed: compressed.map(|c| &*c.keys.rows),
             lists: &lists,
             counts: &counts,
             stride,
@@ -266,8 +266,8 @@ impl Attention<'_> {
     fn project_out_on_gpu(
         &self,
         kernels: &Kernels,
-        parts: &[CudaSlice<f32>],
-    ) -> Result<CudaSlice<f32>, GpuError> {
+        parts: &[Buffer<f32>],
+    ) -> Result<Buffer<f32>, GpuError> {
         let gpu = kernels.gpu;
         let AttentionSizes {
             heads,

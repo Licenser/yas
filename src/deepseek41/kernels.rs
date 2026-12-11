@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::gpu::{Gpu, GpuError};
+use crate::gpu::{Buffer, Gpu, GpuError};
 use crate::tokens::Position;
 use cudarc::driver::sys::CUfunction_attribute;
 use cudarc::driver::{
@@ -418,7 +418,7 @@ impl<'g> Kernels<'g> {
         scores: &CudaView<f32>,
         width: usize,
         ratio: usize,
-    ) -> Result<CudaSlice<f32>, GpuError> {
+    ) -> Result<Buffer<f32>, GpuError> {
         let groups = keys.len() / (width * ratio);
         assert!(
             keys.len() == groups * width * ratio && scores.len() == keys.len(),
@@ -457,7 +457,7 @@ impl<'g> Kernels<'g> {
         keys: &CudaSlice<f32>,
         heads: IndexHeads,
         seen: Seen,
-    ) -> Result<CudaSlice<f32>, GpuError> {
+    ) -> Result<Buffer<f32>, GpuError> {
         assert!(heads.dim.is_multiple_of(32), "heads of whole blocks of 32");
         let mut scores = self.gpu.zeros((seen.tokens * seen.keys).max(1))?;
         let [key_count, tokens, start, ratio] = seen.args();
@@ -635,7 +635,7 @@ impl<'g> Kernels<'g> {
         start: Position,
         tokens: usize,
         window: usize,
-    ) -> Result<(CudaSlice<u32>, CudaSlice<i32>, usize), GpuError> {
+    ) -> Result<(Buffer<u32>, Buffer<i32>, usize), GpuError> {
         let per_token = picked.map_or(0, |p| p.per_token);
         let stride = window + per_token;
         let mut lists = self.gpu.zeroed::<u32>(tokens * stride)?;
@@ -724,7 +724,7 @@ impl<'g> Kernels<'g> {
         rotations: &CudaSlice<f32>,
         heads: Heads,
         round: bool,
-    ) -> Result<CudaSlice<f32>, GpuError> {
+    ) -> Result<Buffer<f32>, GpuError> {
         if self.in_tiles(heads) {
             let mut out = self.attend_in_tiles(queries, keys, sinks, rotations, heads, round, 1)?;
             return Ok(out.pop().expect("a group"));
@@ -756,7 +756,7 @@ impl<'g> Kernels<'g> {
         heads: Heads,
         round: bool,
         groups: usize,
-    ) -> Result<Vec<CudaSlice<f32>>, GpuError> {
+    ) -> Result<Vec<Buffer<f32>>, GpuError> {
         assert!(
             groups > 0 && heads.count.is_multiple_of(groups),
             "whole groups of heads"
@@ -802,13 +802,13 @@ impl<'g> Kernels<'g> {
         heads: Heads,
         round: bool,
         groups: usize,
-    ) -> Result<Vec<CudaSlice<f32>>, GpuError> {
+    ) -> Result<Vec<Buffer<f32>>, GpuError> {
         let tokens = attended_tokens(queries, keys, sinks, rotations, heads);
         let per_group = heads.count / groups;
         let mut outs = (0..groups)
             // SAFETY: attend_tiles below writes each value, a block each of a token's 32 heads.
             .map(|_| unsafe { self.gpu.unwritten(tokens * per_group * heads.dim) })
-            .collect::<Result<Vec<CudaSlice<f32>>, GpuError>>()?;
+            .collect::<Result<Vec<Buffer<f32>>, GpuError>>()?;
         if tokens == 0 {
             return Ok(outs);
         }
@@ -892,7 +892,7 @@ impl<'g> Kernels<'g> {
         heads: Heads,
         round: bool,
         split: Split,
-    ) -> Result<CudaSlice<f32>, GpuError> {
+    ) -> Result<Buffer<f32>, GpuError> {
         let width = heads.count * heads.dim;
         let tokens = attended_tokens(queries, keys, sinks, rotations, heads);
         let mut out = self.gpu.zeros(tokens * width)?;
@@ -1036,7 +1036,7 @@ impl<'g> Kernels<'g> {
         from: &CudaSlice<f32>,
         rows: &CudaView<u32>,
         width: usize,
-    ) -> Result<CudaSlice<f32>, GpuError> {
+    ) -> Result<Buffer<f32>, GpuError> {
         assert!(from.len().is_multiple_of(width), "whole rows");
         let mut to = self.gpu.zeros(rows.len() * width)?;
         if rows.is_empty() {
@@ -1110,7 +1110,7 @@ impl<'g> Kernels<'g> {
         used: usize,
         normalize: bool,
         scale: f32,
-    ) -> Result<(CudaSlice<u32>, CudaSlice<f32>), GpuError> {
+    ) -> Result<(Buffer<u32>, Buffer<f32>), GpuError> {
         let experts = bias.len();
         let tokens = logits.len() / experts;
         let mut ids = self.gpu.zeroed::<u32>(tokens * used)?;

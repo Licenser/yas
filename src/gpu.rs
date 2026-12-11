@@ -18,7 +18,7 @@ use half::f16;
 use rayon::prelude::*;
 use std::ffi::CStr;
 use std::fmt;
-use std::ops::Range;
+use std::ops::{Deref, DerefMut, Range};
 use std::ptr;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -303,6 +303,44 @@ impl Drop for Untracked<'_> {
     }
 }
 
+/// Values in GPU memory, freed once dropped.
+#[derive(Debug)]
+pub struct Buffer<T>(CudaSlice<T>);
+
+impl<T> Deref for Buffer<T> {
+    type Target = CudaSlice<T>;
+
+    fn deref(&self) -> &CudaSlice<T> {
+        &self.0
+    }
+}
+
+impl<T: DeviceRepr> Clone for Buffer<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T> DerefMut for Buffer<T> {
+    fn deref_mut(&mut self) -> &mut CudaSlice<T> {
+        &mut self.0
+    }
+}
+
+// SAFETY: the slice's own argument, which it pushes.
+unsafe impl<'a, 'b: 'a, T> PushKernelArg<&'b Buffer<T>> for LaunchArgs<'a> {
+    fn arg(&mut self, arg: &'b Buffer<T>) -> &mut Self {
+        self.arg(&arg.0)
+    }
+}
+
+// SAFETY: the slice's own argument, which it pushes.
+unsafe impl<'a, 'b: 'a, T> PushKernelArg<&'b mut Buffer<T>> for LaunchArgs<'a> {
+    fn arg(&mut self, arg: &'b mut Buffer<T>) -> &mut Self {
+        self.arg(&mut arg.0)
+    }
+}
+
 /// Which of a GPU's queues work goes on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lane {
@@ -436,8 +474,8 @@ struct Int8Kernels {
 
 /// Tokens' rows as the grouped kernels read them: rounded to int8, or as f16.
 pub(crate) enum TokenRows {
-    Int8(CudaSlice<u8>),
-    Half(CudaSlice<f16>),
+    Int8(Buffer<u8>),
+    Half(Buffer<f16>),
 }
 
 /// The grouped kernels that multiply a chunk's tokens with matrices of `kind` in f16.
@@ -614,10 +652,10 @@ impl Gpu {
         &self,
         x: &CudaSlice<f32>,
         cols: usize,
-    ) -> Result<CudaSlice<u8>, GpuError> {
+    ) -> Result<Buffer<u8>, GpuError> {
         let tokens = x.len() / cols;
         // SAFETY: the rounding below writes every byte before anything reads them.
-        let mut rounded = unsafe { self.stream.alloc::<u8>(tokens * int8_row_bytes(cols)) }?;
+        let mut rounded = unsafe { self.unwritten::<u8>(tokens * int8_row_bytes(cols)) }?;
         self.round_to_int8(&x.slice(..), cols, &mut rounded.slice_mut(..))?;
         Ok(rounded)
     }
@@ -735,7 +773,7 @@ impl Gpu {
     }
 
     /// Each value of `x` as an f16, at the start of a buffer of `len`.
-    fn halved(&self, x: &CudaView<f32>, len: usize) -> Result<CudaSlice<f16>, GpuError> {
+    fn halved(&self, x: &CudaView<f32>, len: usize) -> Result<Buffer<f16>, GpuError> {
         // SAFETY: the conversion writes the values of `x`; only those are read.
         let mut half = unsafe { self.unwritten::<f16>(len) }?;
         self.halve(x, &mut half.slice_mut(..))?;
@@ -931,7 +969,7 @@ impl Gpu {
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot hold or take the values.
-    pub fn upload<T: DeviceRepr>(&self, values: &[T]) -> Result<CudaSlice<T>, GpuError> {
+    pub fn upload<T: DeviceRepr>(&self, values: &[T]) -> Result<Buffer<T>, GpuError> {
         self.copied(values)
     }
 
@@ -946,7 +984,7 @@ impl Gpu {
         &self,
         len: usize,
         fill: impl FnOnce(&mut [f32]),
-    ) -> Result<CudaSlice<f32>, GpuError> {
+    ) -> Result<Buffer<f32>, GpuError> {
         if len * size_of::<f32>() <= INLINE_PIECE {
             let mut values = vec![0.0; len];
             fill(&mut values);
@@ -965,7 +1003,7 @@ impl Gpu {
         &self,
         len: usize,
         fill: impl FnOnce(&mut [f32]),
-    ) -> Result<CudaSlice<f32>, GpuError> {
+    ) -> Result<Buffer<f32>, GpuError> {
         // Unsynced, the work would read the values before their copy is done.
         if !self.copies.context().is_managing_stream_synchronization() {
             return self.upload_filled(len, fill);
@@ -988,7 +1026,7 @@ impl Gpu {
         filled: &Mutex<Filled>,
         len: usize,
         fill: impl FnOnce(&mut [f32]),
-    ) -> Result<CudaSlice<f32>, GpuError> {
+    ) -> Result<Buffer<f32>, GpuError> {
         let mut filled = filled.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(copied) = filled.copied.take() {
             copied.synchronize()?;
@@ -1013,7 +1051,7 @@ impl Gpu {
             Ok(stream.memcpy_htod(&*values, &mut copy)?)
         })?;
         *copied = Some(stream.record_event(STAGED)?);
-        Ok(copy)
+        Ok(Buffer(copy))
     }
 
     /// Copies `values` into `to` from index `at` on, once the work queued before is done.
@@ -1049,13 +1087,13 @@ impl Gpu {
     pub(crate) unsafe fn unwritten<T: DeviceRepr>(
         &self,
         len: usize,
-    ) -> Result<CudaSlice<T>, GpuError> {
+    ) -> Result<Buffer<T>, GpuError> {
         // SAFETY: the caller writes each value before reading it.
         let memory = unsafe { self.stream.alloc(len) }?;
         // Tests read a value left unwritten as NaN.
         #[cfg(test)]
         let memory = self.all_ones(memory)?;
-        Ok(memory)
+        Ok(Buffer(memory))
     }
 
     /// `memory` with every bit set.
@@ -1076,8 +1114,8 @@ impl Gpu {
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot hold them.
-    pub fn zeros(&self, len: usize) -> Result<CudaSlice<f32>, GpuError> {
-        Ok(self.stream.alloc_zeros(len)?)
+    pub fn zeros(&self, len: usize) -> Result<Buffer<f32>, GpuError> {
+        self.zeroed(len)
     }
 
     /// `len` zeroed values in GPU memory.
@@ -1088,8 +1126,8 @@ impl Gpu {
     pub fn zeroed<T: DeviceRepr + ValidAsZeroBits>(
         &self,
         len: usize,
-    ) -> Result<CudaSlice<T>, GpuError> {
-        Ok(self.stream.alloc_zeros(len)?)
+    ) -> Result<Buffer<T>, GpuError> {
+        Ok(Buffer(self.stream.alloc_zeros(len)?))
     }
 
     /// Copies `from` to the start of `to`.
@@ -1114,8 +1152,8 @@ impl Gpu {
         &self,
         values: &CudaSlice<T>,
         from: usize,
-    ) -> Result<CudaSlice<T>, GpuError> {
-        Ok(self.stream.clone_dtod(&values.slice(from..))?)
+    ) -> Result<Buffer<T>, GpuError> {
+        Ok(Buffer(self.stream.clone_dtod(&values.slice(from..))?))
     }
 
     /// Waits for the work queued so far, then copies `values` out of GPU memory.
@@ -1485,9 +1523,9 @@ impl Gpu {
     }
 
     /// Copies `values` into memory allocated for them on the GPU, timing only the copy.
-    fn copied<T: DeviceRepr>(&self, values: &[T]) -> Result<CudaSlice<T>, GpuError> {
+    fn copied<T: DeviceRepr>(&self, values: &[T]) -> Result<Buffer<T>, GpuError> {
         // SAFETY: the copy below writes every value before any work can read one.
-        let mut copy = unsafe { self.stream.alloc(values.len()) }?;
+        let mut copy = Buffer(unsafe { self.stream.alloc(values.len()) }?);
         let bytes = size_of_val(values);
         // A larger upload would wait behind every copy queued on the copy engine.
         let piece = if bytes <= INLINE_UPLOADS {

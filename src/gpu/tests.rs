@@ -1,6 +1,6 @@
 use super::{
-    Bytes, CopyMemory, Gpu, GpuError, GpuMatrix, HALF_GEMM_FROM, INLINE_PIECE, MATRIX_ALIGN,
-    SPAN_ALIGN, STAGE, Timing, TokenRows, monotonic_ns,
+    Buffer, Bytes, CopyMemory, Gpu, GpuError, GpuMatrix, HALF_GEMM_FROM, INLINE_PIECE,
+    MATRIX_ALIGN, SPAN_ALIGN, STAGE, Timing, TokenRows, monotonic_ns,
 };
 use crate::deepseek41::fixture::Reference;
 use crate::gguf::GgmlType;
@@ -784,7 +784,7 @@ fn spans_fall_on_the_hosts_clock() {
     let mut timing = Timing::default();
     let mut queued = Vec::new();
     for name in [c"first", c"second"] {
-        let zeroed = || Ok(gpu.stream.memset_zeros(&mut buffer)?);
+        let zeroed = || Ok(gpu.stream.memset_zeros(&mut *buffer)?);
         let called = monotonic_ns();
         timing.time(&gpu.stream, name, BYTES, zeroed).unwrap();
         queued.push(called..monotonic_ns());
@@ -814,7 +814,7 @@ fn spans_are_reported_once() {
     let mut buffer = gpu.zeros(1).unwrap();
     let mut timing = Timing::default();
     assert!(timing.spans().unwrap().is_empty());
-    let zeroed = || Ok(gpu.stream.memset_zeros(&mut buffer)?);
+    let zeroed = || Ok(gpu.stream.memset_zeros(&mut *buffer)?);
     timing.time(&gpu.stream, c"zeroed", 4, zeroed).unwrap();
     gpu.stream.synchronize().unwrap();
     assert_eq!(timing.spans().unwrap().len(), 1);
@@ -836,12 +836,12 @@ fn spans_wait_for_a_report_after_their_work() {
     let stream = gpu.stream.context().new_stream().unwrap();
     let mut buffer = gpu.zeros(BYTES / size_of::<f32>()).unwrap();
     let mut timing = Timing::default();
-    let zeroed = || Ok(stream.memset_zeros(&mut buffer)?);
+    let zeroed = || Ok(stream.memset_zeros(&mut *buffer)?);
     timing.time(&stream, c"done", BYTES, zeroed).unwrap();
     stream.synchronize().unwrap();
     let zeroed = || {
         for _ in 0..TIMES {
-            stream.memset_zeros(&mut buffer)?;
+            stream.memset_zeros(&mut *buffer)?;
         }
         Ok(())
     };
@@ -870,7 +870,7 @@ fn untracked_copies_reach_the_work_that_reads_them() {
         gpu.copies.memset_zeros(&mut busy).unwrap();
     }
     let copy = (gpu.copy_filled(values.len(), |to| to.copy_from_slice(&values))).unwrap();
-    let got = gpu.stream.clone_dtoh(&copy).unwrap();
+    let got = gpu.stream.clone_dtoh(&*copy).unwrap();
     drop(untracked);
     assert!(gpu.stream.context().is_event_tracking(), "synced again");
     assert!(got == values, "the values as filled");
@@ -888,7 +888,7 @@ fn filled_uploads_hold_what_they_were_filled_with() {
                 .collect()
         })
         .collect();
-    let copies: Vec<CudaSlice<f32>> = (fills.iter())
+    let copies: Vec<Buffer<f32>> = (fills.iter())
         .map(|values| (GPU.upload_filled(values.len(), |to| to.copy_from_slice(values))).unwrap())
         .collect();
     for (copy, values) in copies.iter().zip(&fills) {

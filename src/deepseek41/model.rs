@@ -13,7 +13,7 @@ use crate::deepseek41::load::{LoadError, Loader, Sublayer};
 use crate::deepseek41::moe::{Expert, ExpertId, Moe, Prefetched, Streamed, prefetch_layers};
 use crate::deepseek41::profile::Profile;
 use crate::gguf::Gguf;
-use crate::gpu::{Bytes, CopyMemory, Gpu, GpuError, Lane, Marker, SPAN_ALIGN};
+use crate::gpu::{Buffer, Bytes, CopyMemory, Gpu, GpuError, Lane, Marker, SPAN_ALIGN};
 use crate::matrix::{Matrix, Resident};
 use crate::ops::rms_norm;
 use crate::probes;
@@ -54,11 +54,11 @@ pub struct Model<'a> {
 struct OnGpu<'a> {
     kernels: Kernels<'a>,
     /// Per block, the attention's norm and the experts'.
-    norms: Vec<[CudaSlice<f32>; 2]>,
+    norms: Vec<[Buffer<f32>; 2]>,
     /// Per block, the norms and sinks inside attention.
     attention: Vec<Vectors>,
     /// The norm before the head.
-    norm: CudaSlice<f32>,
+    norm: Buffer<f32>,
     eps: f32,
     copies: Mutex<Copies<'a>>,
 }
@@ -315,8 +315,8 @@ impl<'a> OnGpu<'a> {
 
 /// A sublayer's output, while it is still to be added to the streams, and its coefficients.
 struct Pending {
-    output: Option<CudaSlice<f32>>,
-    coefficients: CudaSlice<f32>,
+    output: Option<Buffer<f32>>,
+    coefficients: Buffer<f32>,
 }
 
 /// Tokens of a pass from which each layer's streamed experts are copied a layer ahead, as nearly
@@ -926,7 +926,7 @@ impl<'a> Model<'a> {
                     expand_and_collapse(kernels, Some(&output), streams, c, attention_norm, eps)?;
                 }
                 let hashes = hashes.expect("a model with an engram hashes");
-                engram.apply_on_gpu(kernels, hashes, &looked_up.take(i)?, &mut streams)?;
+                engram.apply_on_gpu(kernels, hashes, &*looked_up.take(i)?, &mut streams)?;
                 probes::engram_done(block.layer);
             }
             let picked;
@@ -963,7 +963,7 @@ impl<'a> Model<'a> {
         } = last;
         let (x, _) = expand_and_collapse(
             kernels,
-            output.as_ref(),
+            output.as_deref(),
             &mut streams,
             &coefficients,
             &on_gpu.norm,
@@ -978,7 +978,7 @@ impl<'a> Model<'a> {
         &self,
         kernels: &Kernels,
         tokens: &[TokenId],
-    ) -> Result<CudaSlice<f32>, GpuError> {
+    ) -> Result<Buffer<f32>, GpuError> {
         let gpu = kernels.gpu;
         let (dim, width) = (self.config.dim, self.config.hyper.copies * self.config.dim);
         let embeddings = gpu.upload(&self.embeddings(tokens))?;
@@ -1133,7 +1133,7 @@ impl Block<'_> {
     ) -> Result<(Pending, Vec<ExpertId>), GpuError> {
         let (kernels, eps) = (&on_gpu.kernels, on_gpu.eps);
         let [attention_norm, moe_norm] = &on_gpu.norms[self.layer];
-        let (output, c) = (last.output.as_ref(), &last.coefficients);
+        let (output, c) = (last.output.as_deref(), &last.coefficients);
         let (x, inverse_rms) =
             expand_and_collapse(kernels, output, streams, c, attention_norm, eps)?;
         let tokens = inverse_rms.len();
@@ -1195,7 +1195,7 @@ struct LookedUp<'m> {
     hashes: Option<&'m Hashes>,
     lane: Lane,
     /// Each block's rows, once their copy is queued.
-    rows: Vec<Option<CudaSlice<f32>>>,
+    rows: Vec<Option<Buffer<f32>>>,
 }
 
 impl<'m> LookedUp<'m> {
@@ -1222,7 +1222,7 @@ impl<'m> LookedUp<'m> {
     }
 
     /// Block `i`'s rows, their copy queued.
-    fn take(&mut self, i: usize) -> Result<CudaSlice<f32>, GpuError> {
+    fn take(&mut self, i: usize) -> Result<Buffer<f32>, GpuError> {
         self.copy(i)?;
         Ok(self.rows[i].take().expect("rows for each engram"))
     }

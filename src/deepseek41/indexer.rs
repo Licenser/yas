@@ -8,7 +8,7 @@ use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::kernels::{Blocks, IndexHeads, Kernels, Picked, Seen, Turn};
 use crate::deepseek41::rope::Rope;
 use crate::deepseek41::rounding;
-use crate::gpu::{Gpu, GpuError};
+use crate::gpu::{Buffer, Gpu, GpuError};
 use crate::ops::{dot, rms_norm};
 use crate::tokens::Position;
 use crate::weights::Weights;
@@ -51,14 +51,14 @@ pub struct Indexer<'a> {
     norm_eps: f32,
     scale: f32,
     /// The index keys' norm on the GPU that runs the indexer, once it has run there.
-    norm_on_gpu: OnceLock<CudaSlice<f32>>,
+    norm_on_gpu: OnceLock<Buffer<f32>>,
 }
 
 /// Rows each token of a chunk holds on a GPU, `per_token` slots a token, and how many of them.
 #[derive(Clone, Debug)]
 pub struct GpuLists {
-    pub rows: CudaSlice<u32>,
-    pub counts: CudaSlice<i32>,
+    pub rows: Buffer<u32>,
+    pub counts: Buffer<i32>,
     pub per_token: usize,
 }
 
@@ -218,7 +218,7 @@ impl<'a> Indexer<'a> {
         kernels: &Kernels,
         latents: &CudaSlice<f32>,
         first: usize,
-    ) -> Result<CudaSlice<f32>, GpuError> {
+    ) -> Result<Buffer<f32>, GpuError> {
         let gpu = kernels.gpu;
         let weights = self.weights.keys.as_ref().expect("a layer that compresses");
         let mut keys = weights.project.apply_on_gpu(gpu, latents)?;

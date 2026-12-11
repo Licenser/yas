@@ -6,7 +6,7 @@ mod tests;
 
 use crate::deepseek41::config::{Config, EngramSizes};
 use crate::deepseek41::kernels::{COPIES, Kernels, THREADS};
-use crate::gpu::{Gpu, GpuError, Lane};
+use crate::gpu::{Buffer, Gpu, GpuError, Lane};
 use crate::matrix::Matrix;
 use crate::ops::{mean_square, sigmoid};
 use crate::tokens::TokenId;
@@ -211,7 +211,7 @@ pub struct Engram<'a> {
     /// The product of the two match weights, per copy and value.
     weight: Vec<f32>,
     /// `weight` on the GPU, copied there at first use.
-    weight_on_gpu: OnceLock<CudaSlice<f32>>,
+    weight_on_gpu: OnceLock<Buffer<f32>>,
     /// Which engram layer of the hashes this one reads.
     index: usize,
     copies: usize,
@@ -306,7 +306,7 @@ impl<'a> Engram<'a> {
         gpu: &Gpu,
         hashes: &Hashes,
         lane: Lane,
-    ) -> Result<CudaSlice<f32>, GpuError> {
+    ) -> Result<Buffer<f32>, GpuError> {
         let len = hashes.layer(self.index).len() * self.table.cols();
         let fill = |out: &mut [f32]| self.look_up(hashes, out);
         match lane {

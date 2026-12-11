@@ -6,7 +6,7 @@ mod tests;
 
 use crate::deepseek41::config::Hyper;
 use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Kernels, THREADS};
-use crate::gpu::GpuError;
+use crate::gpu::{Buffer, GpuError};
 use crate::ops::sigmoid;
 use crate::weights::Weights;
 use cudarc::driver::{CudaSlice, DeviceRepr, LaunchConfig, PushKernelArg};
@@ -119,7 +119,7 @@ impl<'a> HyperConnection<'a> {
         kernels: &Kernels,
         streams: &CudaSlice<f32>,
         inverse_rms: &CudaSlice<f32>,
-    ) -> Result<CudaSlice<f32>, GpuError> {
+    ) -> Result<Buffer<f32>, GpuError> {
         let Weights::Gpu(gpu, project) = &self.project else {
             panic!("the projection is on a GPU");
         };
@@ -309,7 +309,7 @@ pub fn expand_and_collapse(
     coefficients: &CudaSlice<f32>,
     weight: &CudaSlice<f32>,
     eps: f32,
-) -> Result<(CudaSlice<f32>, CudaSlice<f32>), GpuError> {
+) -> Result<(Buffer<f32>, Buffer<f32>), GpuError> {
     let gpu = kernels.gpu;
     let dim = weight.len();
     let tokens = coefficients.len() / COEFFICIENTS;
