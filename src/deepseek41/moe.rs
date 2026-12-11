@@ -615,19 +615,21 @@ impl<'a> Moe<'a> {
         let count = rows.len();
         let capacity = capacity.max(count);
         let (rows, weights) = (gpu.upload(&rows)?, gpu.upload(&weights)?);
-        let inputs = kernels.gather_rows(x, &rows.slice(..), dim)?;
-        let rounded = gpu.rounded_to_int8(&inputs, dim)?;
+        // The tokens' int8 rows, which each pick reads through `rows`.
+        let rounded = gpu.rounded_to_int8(x, dim)?;
         let hidden = matrices[0][0].rows();
-        // Buffers of one size whatever the count, so the pool takes back the same blocks.
-        let step = |which: usize, rounded: &CudaSlice<u8>, width: usize| {
+        // Buffers of one size whatever the count, so the pool takes back the same blocks, each
+        // let go once read.
+        let step = |which: usize, rounded: &CudaSlice<u8>, listed, width: usize| {
             // SAFETY: the products write the first `count` rows; only those are read.
             let mut products = unsafe { gpu.unwritten::<f32>(capacity * width) }?;
             let each: Vec<&GpuMatrix> = matrices.iter().map(|m| m[which]).collect();
-            gpu.grouped_products(&each, &spans, rounded, &mut products)?;
+            gpu.grouped_products(&each, &spans, rounded, listed, &mut products)?;
             Ok::<_, GpuError>(products)
         };
-        let mut gate = step(0, &rounded, hidden)?;
-        let up = step(1, &rounded, hidden)?;
+        let mut gate = step(0, &rounded, Some(&rows), hidden)?;
+        let up = step(1, &rounded, Some(&rows), hidden)?;
+        drop(rounded);
         let ups = up.slice(..count * hidden);
         kernels.activate(
             &mut gate.slice_mut(..count * hidden),
@@ -635,6 +637,7 @@ impl<'a> Moe<'a> {
             &weights.slice(..),
             limit,
         )?;
+        drop(up);
         // SAFETY: the rounding writes the first `count` rows; only those are read.
         let mut activated = unsafe { gpu.unwritten::<u8>(capacity * int8_row_bytes(hidden)) }?;
         gpu.round_to_int8(
@@ -642,7 +645,9 @@ impl<'a> Moe<'a> {
             hidden,
             &mut activated.slice_mut(..),
         )?;
-        let products = step(2, &activated, dim)?;
+        drop(gate);
+        let products = step(2, &activated, None, dim)?;
+        drop(activated);
         kernels.add_picks(&products, &gpu.upload(&picks)?, out, most)
     }
 

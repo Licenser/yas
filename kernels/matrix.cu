@@ -732,12 +732,14 @@ __device__ __forceinline__ void mma_k16(int (&c)[4], const uint32_t (&a)[4], con
 #endif
 
 // Block (128 rows, `TOKENS` tokens) of 8 warps: the products of the matrix's rows with the tokens'
-// int8 rows in `x`, 128 columns a step, into `out`, a token's outputs after another's. Each pair of
+// int8 rows in `x`, the rows `x_rows` names when given, 128 columns a step, into `out`, a token's
+// outputs after another's. Each pair of
 // threads decodes a row's 128 levels of the step; the warps then multiply the levels on the tensor
 // cores, a scale's worth at a time, and add each product times its scales.
 template <typename Levels, int TOKENS>
-__device__ __forceinline__ void int8_products(const typename Levels::Block* w, const uint8_t* x, float* out,
-                                              int rows, int cols, int first_token, int count) {
+__device__ __forceinline__ void int8_products(const typename Levels::Block* w, const uint8_t* x,
+                                              const unsigned* x_rows, float* out, int rows, int cols,
+                                              int first_token, int count) {
 #if __CUDA_ARCH__ >= 800
     constexpr int SCALE = Levels::SCALE, SCALES = 128 / SCALE, M_TILES = TOKENS == 32 ? 2 : 4,
                   N_TILES = TOKENS == 32 ? 2 : 4;
@@ -750,6 +752,7 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
     // The tokens and rows of this warp's outputs.
     const int wm = TOKENS == 32 ? 0 : (warp / 4) * 64, wn = TOKENS == 32 ? warp * 16 : (warp % 4) * 32;
     const size_t row_bytes = int8_row_bytes(cols);
+    auto x_row = [&](int token) { return x + (x_rows ? x_rows[token] : static_cast<size_t>(token)) * row_bytes; };
     const int decoded_row = threadIdx.x / 2, half = threadIdx.x % 2;
     const typename Levels::Block* blocks =
         w + static_cast<size_t>(min(first_row + decoded_row, rows - 1)) * (cols / Levels::VALUES);
@@ -759,15 +762,13 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
             const int r = i / 8, chunk = i % 8;
             int4 values = make_int4(0, 0, 0, 0);
             if (r < count) {
-                const uint8_t* row = x + static_cast<size_t>(first_token + r) * row_bytes;
+                const uint8_t* row = x_row(first_token + r);
                 values = *reinterpret_cast<const int4*>(row + step * 128 + chunk * 16);
             }
             *reinterpret_cast<int4*>(xq + r * TILE_STRIDE + chunk * 16) = values;
         }
         for (int r = threadIdx.x; r < TOKENS; r += blockDim.x) {
-            const float* scales =
-                reinterpret_cast<const float*>(x + static_cast<size_t>(first_token + min(r, count - 1)) * row_bytes +
-                                               cols);
+            const float* scales = reinterpret_cast<const float*>(x_row(first_token + min(r, count - 1)) + cols);
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
                 x_scales[r][k] = scales[step * 4 + k];
@@ -862,29 +863,30 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
 #endif
 }
 
-// Each tile of the grouped kernels is three ints: the matrix of `matrices`, its first token and its count.
+// Each tile of the grouped kernels is three ints: the matrix of `matrices`, its first token and its count;
+// token `i` reads int8 row `x_rows[i]` of `x`, or row `i` without a list.
 #define INT8_PRODUCTS(name, Levels)                                                                              \
     extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
         int8_##name(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols, int tokens) {      \
         const int first = blockIdx.y * 128;                                                                      \
-        int8_products<Levels, 128>(w, x, out, rows, cols, first, min(128, tokens - first));                      \
+        int8_products<Levels, 128>(w, x, nullptr, out, rows, cols, first, min(128, tokens - first));             \
     }                                                                                                            \
     extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
         int8_##name##_32(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols, int tokens) { \
         const int first = blockIdx.y * 32;                                                                       \
-        int8_products<Levels, 32>(w, x, out, rows, cols, first, min(32, tokens - first));                        \
+        int8_products<Levels, 32>(w, x, nullptr, out, rows, cols, first, min(32, tokens - first));               \
     }                                                                                                            \
     extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
-        int8_grouped_##name(const Levels::Block* const* matrices, const int* tiles, const uint8_t* x, float* out, \
-                            int rows, int cols) {                                                                \
+        int8_grouped_##name(const Levels::Block* const* matrices, const int* tiles, const uint8_t* x,            \
+                            const unsigned* x_rows, float* out, int rows, int cols) {                            \
         const int* tile = tiles + 3 * blockIdx.y;                                                                \
-        int8_products<Levels, 32>(matrices[tile[0]], x, out, rows, cols, tile[1], tile[2]);                      \
+        int8_products<Levels, 32>(matrices[tile[0]], x, x_rows, out, rows, cols, tile[1], tile[2]);              \
     }                                                                                                            \
     extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
         int8_grouped_##name##_128(const Levels::Block* const* matrices, const int* tiles, const uint8_t* x,       \
-                                  float* out, int rows, int cols) {                                              \
+                                  const unsigned* x_rows, float* out, int rows, int cols) {                      \
         const int* tile = tiles + 3 * blockIdx.y;                                                                \
-        int8_products<Levels, 128>(matrices[tile[0]], x, out, rows, cols, tile[1], tile[2]);                     \
+        int8_products<Levels, 128>(matrices[tile[0]], x, x_rows, out, rows, cols, tile[1], tile[2]);             \
     }
 
 INT8_PRODUCTS(iq2_xxs, Iq2XxsLevels)

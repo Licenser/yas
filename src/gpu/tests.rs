@@ -5,6 +5,7 @@ use super::{
 use crate::deepseek41::fixture::Reference;
 use crate::gguf::GgmlType;
 use crate::matrix::Matrix;
+use cudarc::driver::CudaSlice;
 use half::{bf16, f16};
 use proptest::prelude::*;
 use rand::rngs::StdRng;
@@ -263,6 +264,46 @@ fn chunks_of_every_int8_type_are_the_decoded_dot_products() {
     grouped_products_are_each_matrixs_own(&mut rng);
 }
 
+/// Grouped products that read the int8 rows a list names give the products of those rows gathered
+/// in its order, the rows repeated and out of order.
+#[test]
+fn grouped_products_of_listed_rows_are_those_of_the_rows_gathered() {
+    let mut rng = StdRng::seed_from_u64(12);
+    let (rows, cols, tokens) = (130, 256, 50);
+    let kinds = [GgmlType::IQ1_M, GgmlType::Q5_K, GgmlType::IQ2_XXS];
+    let bytes: Vec<Vec<u8>> = kinds
+        .iter()
+        .map(|&k| drawn(k, rows, cols, &mut rng))
+        .collect();
+    let on: Vec<GpuMatrix> = (kinds.iter().zip(&bytes))
+        .map(|(&kind, bytes)| {
+            GPU.matrix(&Matrix::new(kind, &[cols as u64, rows as u64], bytes).unwrap())
+                .unwrap()
+        })
+        .collect();
+    let on: Vec<&GpuMatrix> = on.iter().collect();
+    let spans = [(0, 3), (3, 140), (143, 30)];
+    let listed: Vec<u32> = (0..173)
+        .map(|i| i * 37 % u32::try_from(tokens).unwrap())
+        .collect();
+    let x: Vec<f32> = (0..tokens * cols)
+        .map(|_| rng.random_range(-1.0..1.0))
+        .collect();
+    let gathered: Vec<f32> = (listed.iter())
+        .flat_map(|&t| &x[t as usize * cols..(t as usize + 1) * cols])
+        .copied()
+        .collect();
+    let products = |x: &[f32], list: Option<&CudaSlice<u32>>| {
+        let rounded = GPU.rounded_to_int8(&GPU.upload(x).unwrap(), cols).unwrap();
+        let mut out = GPU.zeros(listed.len() * rows).unwrap();
+        GPU.grouped_products(&on, &spans, &rounded, list, &mut out)
+            .unwrap();
+        GPU.download(&out).unwrap()
+    };
+    let list = GPU.upload(&listed).unwrap();
+    assert_eq!(products(&x, Some(&list)), products(&gathered, None));
+}
+
 /// F32 and BF16 matrices give the decoded rows' dot products for enough tokens to multiply in
 /// tiles, their rows and tokens past a tile's.
 #[test]
@@ -315,8 +356,14 @@ fn grouped_products_are_each_matrixs_own(rng: &mut StdRng) {
     let on: Vec<GpuMatrix> = matrices.iter().map(|m| GPU.matrix(m).unwrap()).collect();
     let rounded = GPU.rounded_to_int8(&GPU.upload(&x).unwrap(), cols).unwrap();
     let mut out = GPU.zeros(tokens * rows).unwrap();
-    GPU.grouped_products(&on.iter().collect::<Vec<_>>(), &spans, &rounded, &mut out)
-        .unwrap();
+    GPU.grouped_products(
+        &on.iter().collect::<Vec<_>>(),
+        &spans,
+        &rounded,
+        None,
+        &mut out,
+    )
+    .unwrap();
     let got = GPU.download(&out).unwrap();
     for (matrix, &(first, count)) in matrices.iter().zip(&spans) {
         let span = &x[first * cols..(first + count) * cols];
@@ -392,6 +439,7 @@ fn matrices_copied_in_spans_multiply_as_copied_alone() {
             &matrices.iter().collect::<Vec<_>>(),
             &spans,
             &rounded,
+            None,
             &mut out,
         )
         .unwrap();

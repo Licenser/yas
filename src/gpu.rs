@@ -482,7 +482,8 @@ impl Gpu {
     }
 
     /// Multiplies each of `matrices`, all of one shape, with its span of the int8 rows in
-    /// `rounded`, into the same rows of `out`: a launch for each type of them and width of tile.
+    /// `rounded`, or of the rows of it that `listed` names, into the same rows of `out`: a launch
+    /// for each type of them and width of tile.
     ///
     /// # Errors
     ///
@@ -492,9 +493,12 @@ impl Gpu {
         matrices: &[&GpuMatrix],
         spans: &[(usize, usize)],
         rounded: &CudaSlice<u8>,
+        listed: Option<&CudaSlice<u32>>,
         out: &mut CudaSlice<f32>,
     ) -> Result<(), GpuError> {
         use cudarc::driver::DevicePtr;
+        // The kernels read row `i` of `x` for token `i` without a list.
+        let unlisted = 0_u64;
         let Some(first) = matrices.first() else {
             return Ok(());
         };
@@ -556,16 +560,16 @@ impl Gpu {
                     shared_mem_bytes: 0,
                 };
                 let mut launch = self.stream.launch_builder(function);
-                launch
-                    .arg(&pointers)
-                    .arg(&tiles)
-                    .arg(rounded)
-                    .arg(&mut *out)
-                    .arg(&rows)
-                    .arg(&cols);
+                launch.arg(&pointers).arg(&tiles).arg(rounded);
+                match listed {
+                    Some(listed) => launch.arg(listed),
+                    None => launch.arg(&unlisted),
+                };
+                launch.arg(&mut *out).arg(&rows).arg(&cols);
                 self.timed(name, 0, || {
                     // SAFETY: each tile reads its matrix, `rows` rows of `cols` values, and its tokens'
-                    // int8 rows of `rounded`, and writes those tokens' `rows` outputs to `out`.
+                    // int8 rows of `rounded`, which `listed` names within it, and writes those tokens'
+                    // `rows` outputs to `out`.
                     unsafe { launch.launch(config) }?;
                     Ok(())
                 })?;
