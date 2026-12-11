@@ -1935,7 +1935,7 @@ impl fmt::Debug for GpuMatrix {
 
 impl GpuMatrix {
     /// Its bytes on the GPU.
-    fn bytes(&self) -> CudaView<'_, u8> {
+    pub(crate) fn bytes(&self) -> CudaView<'_, u8> {
         self.memory.slice(self.at.clone())
     }
 
