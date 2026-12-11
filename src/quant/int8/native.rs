@@ -36,22 +36,45 @@ impl Simd for Native {
         bytes.map(|b| b.unsigned_abs().cast_signed())
     }
 
-    unsafe fn shifts(high: u16) -> [i8; SUB] {
-        std::array::from_fn(|i| {
-            if (high >> (4 * (i / 8) + 3)) & 1 == 0 {
-                1
-            } else {
-                -1
-            }
-        })
-    }
-
-    unsafe fn eighths(levels: [i8; SUB], shifts: [i8; SUB]) -> [i8; SUB] {
-        std::array::from_fn(|i| levels[i].wrapping_mul(8).wrapping_add(shifts[i]))
+    unsafe fn plus(levels: [i8; SUB], deltas: [i8; SUB]) -> [i8; SUB] {
+        std::array::from_fn(|i| levels[i].wrapping_add(deltas[i]))
     }
 
     unsafe fn scales(low: u8, high: u8) -> [i32; 2] {
         [low, high].map(|s| 2 * i32::from(s) + 1)
+    }
+
+    unsafe fn halves(pair: u32) -> [i32; 2] {
+        [pair & 0xFFFF, pair >> 16].map(u32::cast_signed)
+    }
+
+    unsafe fn spread(four: u32) -> [i8; SUB] {
+        std::array::from_fn(|i| four.to_le_bytes()[i / 8].cast_signed())
+    }
+
+    unsafe fn indices(low: &[u8; 32], high: &[u8; 16]) -> [u16; 32] {
+        std::array::from_fn(|k| {
+            u16::from(low[k]) | u16::from((high[k / 2] >> (4 * (k % 2))) & 7) << 8
+        })
+    }
+
+    unsafe fn deltas(high: &[u8; 16]) -> [u32; 8] {
+        let delta = |k: usize| {
+            if (high[k / 2] >> (4 * (k % 2) + 3)) & 1 == 0 {
+                1_u8
+            } else {
+                0xFF
+            }
+        };
+        std::array::from_fn(|ib| u32::from_le_bytes(std::array::from_fn(|l| delta(4 * ib + l))))
+    }
+
+    unsafe fn odd_scales(words: [u8; 8]) -> [u32; 8] {
+        let odd = |j: usize| {
+            let word = u16::from_le_bytes([words[2 * (j / 4)], words[2 * (j / 4) + 1]]);
+            u32::from(2 * ((word >> (3 * (j % 4))) & 7) + 1)
+        };
+        std::array::from_fn(|ib| odd(2 * ib) | odd(2 * ib + 1) << 16)
     }
 
     unsafe fn zero() -> i32 {
