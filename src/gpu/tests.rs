@@ -1,6 +1,6 @@
 use super::{
     Bytes, CopyMemory, Gpu, GpuError, GpuMatrix, INLINE_PIECE, MATRIX_ALIGN, SPAN_ALIGN, STAGE,
-    Timing, monotonic_ns,
+    Timing, TokenRows, monotonic_ns,
 };
 use crate::deepseek41::fixture::Reference;
 use crate::gguf::GgmlType;
@@ -302,6 +302,131 @@ fn grouped_products_of_listed_rows_are_those_of_the_rows_gathered() {
     };
     let list = GPU.upload(&listed).unwrap();
     assert_eq!(products(&x, Some(&list)), products(&gathered, None));
+}
+
+/// Grouped f16 products of each type with f16 kernels give the dot products of the decoded rows and the tokens, both
+/// rounded to f16, within f32 rounding, and lie no further from the exact products than the int8
+/// products do.
+#[test]
+fn half_products_are_the_f16_rounded_products() {
+    let mut rng = StdRng::seed_from_u64(7);
+    let (rows, cols) = (130, 512);
+    let kinds = [GgmlType::IQ1_M, GgmlType::IQ2_XXS, GgmlType::IQ2_XS];
+    let spans = [(0, 1), (1, 130), (131, 33)];
+    let tokens = 164;
+    let bytes: Vec<Vec<u8>> = (kinds.iter())
+        .map(|&kind| drawn(kind, rows, cols, &mut rng))
+        .collect();
+    let matrices: Vec<Matrix> = (kinds.iter().zip(&bytes))
+        .map(|(&kind, bytes)| Matrix::new(kind, &[cols as u64, rows as u64], bytes).unwrap())
+        .collect();
+    let x: Vec<f32> = (0..tokens * cols)
+        .map(|_| rng.random_range(-1.0..1.0))
+        .collect();
+    let on: Vec<GpuMatrix> = matrices.iter().map(|m| GPU.matrix(m).unwrap()).collect();
+    let on: Vec<&GpuMatrix> = on.iter().collect();
+    let input = GPU.upload(&x).unwrap();
+    let mut out = GPU.zeros(tokens * rows).unwrap();
+    let half = GPU
+        .token_rows(&input.slice(..), cols, tokens, true)
+        .unwrap();
+    GPU.grouped(&on, &spans, &half, None, &mut out).unwrap();
+    let half = GPU.download(&out).unwrap();
+    let rounded = GPU.rounded_to_int8(&input, cols).unwrap();
+    GPU.grouped_products(&on, &spans, &rounded, None, &mut out)
+        .unwrap();
+    let int8 = GPU.download(&out).unwrap();
+    let to_half = |v: &f32| f64::from(f16::from_f32(*v).to_f32());
+    let roundings = f64::from(u32::try_from(cols + 2).unwrap()) * f64::from(f32::EPSILON);
+    let mut row = vec![0.0; cols];
+    for (matrix, &(first, count)) in matrices.iter().zip(&spans) {
+        let (mut off_half, mut off_int8) = (0.0_f64, 0.0_f64);
+        for r in 0..rows {
+            matrix.row(r, &mut row);
+            for t in first..first + count {
+                let token = &x[t * cols..(t + 1) * cols];
+                let (mut want, mut magnitude, mut exact, mut size) = (0.0, 0.0, 0.0, 0.0);
+                for (w, v) in row.iter().zip(token) {
+                    let term = to_half(w) * to_half(v);
+                    want += term;
+                    magnitude += term.abs();
+                    let term = f64::from(*w) * f64::from(*v);
+                    exact += term;
+                    size += term.abs();
+                }
+                let got = f64::from(half[t * rows + r]);
+                assert!(
+                    (got - want).abs() <= roundings * magnitude,
+                    "{:?} {t}, {r}: {got} against {want}",
+                    matrix.kind()
+                );
+                off_half = off_half.max((got - exact).abs() / size);
+                off_int8 = off_int8.max((f64::from(int8[t * rows + r]) - exact).abs() / size);
+            }
+        }
+        assert!(
+            off_half <= off_int8,
+            "{:?}: f16 {off_half} against int8 {off_int8}",
+            matrix.kind()
+        );
+    }
+}
+
+/// Grouped f16 products that read the rows a list names give the products of those rows gathered
+/// in its order, the rows repeated and out of order.
+#[test]
+fn half_products_of_listed_rows_are_those_of_the_rows_gathered() {
+    let mut rng = StdRng::seed_from_u64(13);
+    let (rows, cols, tokens) = (130, 256, 50);
+    let kinds = [GgmlType::IQ1_M, GgmlType::IQ2_XS, GgmlType::IQ2_XXS];
+    let bytes: Vec<Vec<u8>> = kinds
+        .iter()
+        .map(|&k| drawn(k, rows, cols, &mut rng))
+        .collect();
+    let on: Vec<GpuMatrix> = (kinds.iter().zip(&bytes))
+        .map(|(&kind, bytes)| {
+            GPU.matrix(&Matrix::new(kind, &[cols as u64, rows as u64], bytes).unwrap())
+                .unwrap()
+        })
+        .collect();
+    let on: Vec<&GpuMatrix> = on.iter().collect();
+    let spans = [(0, 3), (3, 140), (143, 30)];
+    let listed: Vec<u32> = (0..173)
+        .map(|i| u32::try_from(i * 37 % tokens).unwrap())
+        .collect();
+    let x: Vec<f32> = (0..tokens * cols)
+        .map(|_| rng.random_range(-1.0..1.0))
+        .collect();
+    let gathered: Vec<f32> = (listed.iter())
+        .flat_map(|&t| &x[t as usize * cols..(t as usize + 1) * cols])
+        .copied()
+        .collect();
+    let products = |x: &[f32], list: Option<&CudaSlice<u32>>| {
+        let x = GPU.upload(x).unwrap();
+        let half = GPU
+            .token_rows(&x.slice(..), cols, x.len() / cols, true)
+            .unwrap();
+        let mut out = GPU.zeros(listed.len() * rows).unwrap();
+        GPU.grouped(&on, &spans, &half, list, &mut out).unwrap();
+        GPU.download(&out).unwrap()
+    };
+    let list = GPU.upload(&listed).unwrap();
+    assert_eq!(products(&x, Some(&list)), products(&gathered, None));
+}
+
+/// Tokens halve to the nearest f16, ties to even, past a whole block of the conversion's threads.
+#[test]
+fn tokens_halve_to_the_nearest_f16() {
+    let mut rng = StdRng::seed_from_u64(14);
+    let x: Vec<f32> = (0..2053)
+        .map(|_| rng.random_range(-1.0..1.0) * 2.0_f32.powi(rng.random_range(-20..16)))
+        .collect();
+    let input = GPU.upload(&x).unwrap();
+    let TokenRows::Half(half) = GPU.token_rows(&input.slice(..), 1, x.len(), true).unwrap() else {
+        panic!("rows in f16");
+    };
+    let want: Vec<f16> = x.iter().map(|&v| f16::from_f32(v)).collect();
+    assert_eq!(GPU.download(&half).unwrap(), want);
 }
 
 /// F32 and BF16 matrices give the decoded rows' dot products for enough tokens to multiply in

@@ -6,7 +6,7 @@ mod tests;
 
 use crate::deepseek41::config;
 use crate::deepseek41::kernels::Kernels;
-use crate::gpu::{CopyMemory, Gpu, GpuError, GpuMatrix, int8_row_bytes};
+use crate::gpu::{CopyMemory, Gpu, GpuError, GpuMatrix, TokenRows};
 
 use crate::matrix::Resident;
 use crate::matrix::{Job, Matrix, Tokens, multiply_all};
@@ -670,21 +670,31 @@ impl<'a> Moe<'a> {
         let count = rows.len();
         let capacity = capacity.max(count);
         let (rows, weights) = (gpu.upload(&rows)?, gpu.upload(&weights)?);
-        // The tokens' int8 rows, which each pick reads through `rows`.
-        let rounded = gpu.rounded_to_int8(x, dim)?;
         let hidden = matrices[0][0].rows();
+        // A step multiplies in f16 where its type's f16 kernels are the quicker.
+        let halves = |which: usize| matrices.iter().all(|m| gpu.halves(m[which].kind()));
+        // The tokens' rows in the forms the gate and up take, which each pick reads through `rows`.
+        let gate_rows = gpu.token_rows(&x.slice(..), dim, tokens, halves(0))?;
+        let up_rows = (halves(1) != halves(0))
+            .then(|| gpu.token_rows(&x.slice(..), dim, tokens, halves(1)))
+            .transpose()?;
         // Buffers of one size whatever the count, so the pool takes back the same blocks, each
         // let go once read.
-        let step = |which: usize, rounded: &CudaSlice<u8>, listed, width: usize| {
+        let step = |which: usize, x: &TokenRows, listed, width: usize| {
             // SAFETY: the products write the first `count` rows; only those are read.
             let mut products = unsafe { gpu.unwritten::<f32>(capacity * width) }?;
             let each: Vec<&GpuMatrix> = matrices.iter().map(|m| m[which]).collect();
-            gpu.grouped_products(&each, &spans, rounded, listed, &mut products)?;
+            gpu.grouped(&each, &spans, x, listed, &mut products)?;
             Ok::<_, GpuError>(products)
         };
-        let mut gate = step(0, &rounded, Some(&rows), hidden)?;
-        let up = step(1, &rounded, Some(&rows), hidden)?;
-        drop(rounded);
+        let mut gate = step(0, &gate_rows, Some(&rows), hidden)?;
+        let up = step(
+            1,
+            up_rows.as_ref().unwrap_or(&gate_rows),
+            Some(&rows),
+            hidden,
+        )?;
+        drop((gate_rows, up_rows));
         let ups = up.slice(..count * hidden);
         kernels.activate(
             &mut gate.slice_mut(..count * hidden),
@@ -693,13 +703,8 @@ impl<'a> Moe<'a> {
             limit,
         )?;
         drop(up);
-        // SAFETY: the rounding writes the first `count` rows; only those are read.
-        let mut activated = unsafe { gpu.unwritten::<u8>(capacity * int8_row_bytes(hidden)) }?;
-        gpu.round_to_int8(
-            &gate.slice(..count * hidden),
-            hidden,
-            &mut activated.slice_mut(..),
-        )?;
+        let activated =
+            gpu.token_rows(&gate.slice(..count * hidden), hidden, capacity, halves(2))?;
         drop(gate);
         let products = step(2, &activated, None, dim)?;
         drop(activated);

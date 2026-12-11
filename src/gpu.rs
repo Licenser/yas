@@ -14,6 +14,7 @@ use cudarc::driver::{
     ValidAsZeroBits, result,
 };
 use cudarc::nvrtc::Ptx;
+use half::f16;
 use rayon::prelude::*;
 use std::ffi::CStr;
 use std::fmt;
@@ -108,6 +109,30 @@ const INT8_KERNELS: [(GgmlType, &CStr, &CStr, &CStr, &CStr); 6] = [
     ),
 ];
 
+/// The kernels of `kernels/matrix.cu` that multiply a chunk's tokens in f16 on the tensor cores,
+/// grouped, by the type of the matrices they read: in tiles of 32 tokens and of 128. They serve the
+/// types whose f16 kernels outrun their int8 ones.
+const HALF_KERNELS: [(GgmlType, &CStr, &CStr); 3] = [
+    (
+        GgmlType::IQ2_XXS,
+        c"half_grouped_iq2_xxs",
+        c"half_grouped_iq2_xxs_128",
+    ),
+    (
+        GgmlType::IQ2_XS,
+        c"half_grouped_iq2_xs",
+        c"half_grouped_iq2_xs_128",
+    ),
+    (
+        GgmlType::IQ1_M,
+        c"half_grouped_iq1_m",
+        c"half_grouped_iq1_m_128",
+    ),
+];
+
+/// Threads in a block of the kernels converting tokens and matrices to f16.
+const HALF_THREADS: u32 = 256;
+
 /// The first compute capability whose tensor cores multiply int8 tiles of 16 × 8 × 32.
 const INT8_CAPABILITY: i32 = 8;
 
@@ -173,6 +198,10 @@ pub struct Gpu {
     round_to_int8: CudaFunction,
     /// The int8 kernels, on a GPU whose tensor cores multiply int8.
     int8_kernels: Vec<Int8Kernels>,
+    /// Converts tokens to f16 for the f16 kernels.
+    to_half: CudaFunction,
+    /// The grouped f16 kernels, on the same GPUs as the int8 ones.
+    half_kernels: Vec<HalfKernels>,
     /// Blocks of a matrix kernel the whole GPU runs at once.
     resident_blocks: u32,
 }
@@ -319,6 +348,19 @@ struct Int8Kernels {
     grouped_wide: (&'static CStr, CudaFunction),
 }
 
+/// Tokens' rows as the grouped kernels read them: rounded to int8, or as f16.
+pub(crate) enum TokenRows {
+    Int8(CudaSlice<u8>),
+    Half(CudaSlice<f16>),
+}
+
+/// The grouped kernels that multiply a chunk's tokens with matrices of `kind` in f16.
+struct HalfKernels {
+    kind: GgmlType,
+    grouped: (&'static CStr, CudaFunction),
+    grouped_wide: (&'static CStr, CudaFunction),
+}
+
 impl Gpu {
     /// The GPU CUDA numbers `ordinal`.
     ///
@@ -372,6 +414,19 @@ impl Gpu {
         } else {
             Vec::new()
         };
+        let half_kernels = if major >= INT8_CAPABILITY {
+            let load =
+                |&(kind, grouped, grouped_wide): &(GgmlType, &'static CStr, &'static CStr)| {
+                    Ok::<_, DriverError>(HalfKernels {
+                        kind,
+                        grouped: (grouped, function(grouped)?),
+                        grouped_wide: (grouped_wide, function(grouped_wide)?),
+                    })
+                };
+            HALF_KERNELS.iter().map(load).collect::<Result<_, _>>()?
+        } else {
+            Vec::new()
+        };
         let multiprocessors =
             context.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?;
         Ok(Self {
@@ -386,6 +441,8 @@ impl Gpu {
             tiled_kernels: TILED_KERNELS.iter().map(load).collect::<Result<_, _>>()?,
             round_to_int8: function(c"round_to_int8")?,
             int8_kernels,
+            to_half: function(c"to_half")?,
+            half_kernels,
             resident_blocks: multiprocessors.unsigned_abs() * BLOCKS_PER_MULTIPROCESSOR,
         })
     }
@@ -515,6 +572,140 @@ impl Gpu {
         listed: Option<&CudaSlice<u32>>,
         out: &mut CudaSlice<f32>,
     ) -> Result<(), GpuError> {
+        self.grouped_with(matrices, spans, rounded, listed, out, |kind| {
+            let kernels = self
+                .int8_kernels(kind, 2)
+                .expect("an int8 kernel for each expert");
+            [&kernels.grouped_wide, &kernels.grouped]
+        })
+    }
+
+    /// Whether [`Gpu::grouped_half_products`] outruns [`Gpu::grouped_products`] on matrices of
+    /// `kind`.
+    pub(crate) fn halves(&self, kind: GgmlType) -> bool {
+        self.half_kernels.iter().any(|k| k.kind == kind)
+    }
+
+    /// The tokens of `x`, each `cols` values, as the grouped kernels read them, in f16 where
+    /// `half`, in a buffer for `capacity` tokens that those of `x` start.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub(crate) fn token_rows(
+        &self,
+        x: &CudaView<f32>,
+        cols: usize,
+        capacity: usize,
+        half: bool,
+    ) -> Result<TokenRows, GpuError> {
+        if half {
+            Ok(TokenRows::Half(self.halved(x, capacity * cols)?))
+        } else {
+            // SAFETY: the rounding writes the rows of `x`'s tokens; only those are read.
+            let mut rows = unsafe { self.unwritten::<u8>(capacity * int8_row_bytes(cols)) }?;
+            self.round_to_int8(x, cols, &mut rows.slice_mut(..))?;
+            Ok(TokenRows::Int8(rows))
+        }
+    }
+
+    /// [`Gpu::grouped_products`] or [`Gpu::grouped_half_products`], as `x` holds the rows.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub(crate) fn grouped(
+        &self,
+        matrices: &[&GpuMatrix],
+        spans: &[(usize, usize)],
+        x: &TokenRows,
+        listed: Option<&CudaSlice<u32>>,
+        out: &mut CudaSlice<f32>,
+    ) -> Result<(), GpuError> {
+        match x {
+            TokenRows::Int8(rounded) => {
+                self.grouped_products(matrices, spans, rounded, listed, out)
+            }
+            TokenRows::Half(half) => self.grouped_half_products(matrices, spans, half, listed, out),
+        }
+    }
+
+    /// Each value of `x` as an f16, at the start of a buffer of `len`.
+    fn halved(&self, x: &CudaView<f32>, len: usize) -> Result<CudaSlice<f16>, GpuError> {
+        // SAFETY: the conversion writes the values of `x`; only those are read.
+        let mut half = unsafe { self.unwritten::<f16>(len) }?;
+        self.halve(x, &mut half.slice_mut(..))?;
+        Ok(half)
+    }
+
+    /// Writes each value of `x` as an f16 to the start of `half`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `half` is shorter than `x`.
+    pub(crate) fn halve(
+        &self,
+        x: &CudaView<f32>,
+        half: &mut CudaViewMut<f16>,
+    ) -> Result<(), GpuError> {
+        assert!(half.len() >= x.len(), "an f16 per value");
+        let len = x.len();
+        if len == 0 {
+            return Ok(());
+        }
+        let blocks = len.div_ceil(8).div_ceil(HALF_THREADS as usize);
+        let config = LaunchConfig {
+            grid_dim: (u32::try_from(blocks).expect("blocks fit in u32"), 1, 1),
+            block_dim: (HALF_THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut launch = self.stream.launch_builder(&self.to_half);
+        launch.arg(half).arg(x).arg(&len);
+        self.timed(c"to_half", len * size_of::<f32>(), || {
+            // SAFETY: the kernel reads `len` floats from `x` and writes `len` f16 to `half`.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })
+    }
+
+    /// Multiplies each of `matrices`, all of one shape, with its span of the f16 rows in `x`, or
+    /// of the rows of it that `listed` names, into the same rows of `out`, as
+    /// [`Gpu::grouped_products`] does with int8 rows.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub(crate) fn grouped_half_products(
+        &self,
+        matrices: &[&GpuMatrix],
+        spans: &[(usize, usize)],
+        x: &CudaSlice<f16>,
+        listed: Option<&CudaSlice<u32>>,
+        out: &mut CudaSlice<f32>,
+    ) -> Result<(), GpuError> {
+        self.grouped_with(matrices, spans, x, listed, out, |kind| {
+            let kernels = (self.half_kernels.iter())
+                .find(|kernels| kernels.kind == kind)
+                .expect("an f16 kernel for each expert");
+            [&kernels.grouped_wide, &kernels.grouped]
+        })
+    }
+
+    /// Launches `kernels(kind)`, the wide and the narrow grouped kernel, for each type of
+    /// `matrices` over their spans of the tokens' rows in `x`.
+    fn grouped_with<'a, T: DeviceRepr>(
+        &'a self,
+        matrices: &[&GpuMatrix],
+        spans: &[(usize, usize)],
+        x: &CudaSlice<T>,
+        listed: Option<&CudaSlice<u32>>,
+        out: &mut CudaSlice<f32>,
+        kernels: impl Fn(GgmlType) -> [&'a (&'static CStr, CudaFunction); 2],
+    ) -> Result<(), GpuError> {
         use cudarc::driver::DevicePtr;
         // The kernels read row `i` of `x` for token `i` without a list.
         let unlisted = 0_u64;
@@ -529,9 +720,7 @@ impl Gpu {
             }
         }
         for kind in kinds {
-            let kernels = self
-                .int8_kernels(kind, 2)
-                .expect("an int8 kernel for each expert");
+            let [wide, narrow] = kernels(kind);
             let mut pointers = Vec::new();
             let mut syncs = Vec::new();
             let (mut tiles, mut wide_tiles): (Vec<i32>, Vec<i32>) = (Vec::new(), Vec::new());
@@ -561,10 +750,7 @@ impl Gpu {
                 }
             }
             let pointers = self.upload(&pointers)?;
-            for (tiles, (name, function)) in [
-                (wide_tiles, &kernels.grouped_wide),
-                (tiles, &kernels.grouped),
-            ] {
+            for (tiles, (name, function)) in [(wide_tiles, wide), (tiles, narrow)] {
                 if tiles.is_empty() {
                     continue;
                 }
@@ -579,7 +765,7 @@ impl Gpu {
                     shared_mem_bytes: 0,
                 };
                 let mut launch = self.stream.launch_builder(function);
-                launch.arg(&pointers).arg(&tiles).arg(rounded);
+                launch.arg(&pointers).arg(&tiles).arg(x);
                 match listed {
                     Some(listed) => launch.arg(listed),
                     None => launch.arg(&unlisted),
@@ -587,8 +773,8 @@ impl Gpu {
                 launch.arg(&mut *out).arg(&rows).arg(&cols);
                 self.timed(name, 0, || {
                     // SAFETY: each tile reads its matrix, `rows` rows of `cols` values, and its tokens'
-                    // int8 rows of `rounded`, which `listed` names within it, and writes those tokens'
-                    // `rows` outputs to `out`.
+                    // rows of `x`, which `listed` names within it, and writes those tokens' `rows`
+                    // outputs to `out`.
                     unsafe { launch.launch(config) }?;
                     Ok(())
                 })?;

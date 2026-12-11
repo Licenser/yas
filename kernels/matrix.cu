@@ -513,11 +513,59 @@ __device__ __forceinline__ int signed_bytes(uint32_t grid, uint32_t signs) {
 // `q`, with the scale of each `SCALE` of them in `d` and, where the type has them, minimums in `m`:
 // value = d * level - m.
 
+// An IQ2 grid as f16, eight values to an entry, for decoding straight to f16 from shared memory.
+template <int ENTRIES>
+__device__ void half_grid(const uint64_t* grid, uint4* table) {
+    for (int i = threadIdx.x; i < ENTRIES; i += blockDim.x) {
+        const uint64_t entry = grid[i];
+        uint32_t h[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const __half2 pair = __floats2half2_rn(static_cast<float>((entry >> (16 * j)) & 0xFF),
+                                                   static_cast<float>((entry >> (16 * j + 8)) & 0xFF));
+            h[j] = *reinterpret_cast<const uint32_t*>(&pair);
+        }
+        table[i] = make_uint4(h[0], h[1], h[2], h[3]);
+    }
+}
+
+// Eight f16 grid values times `k`, exact in f16, negated where `signs`' seven bits or their parity
+// say, times `scale`, as four pairs.
+__device__ __forceinline__ void signed_halves(uint4 grid, __half2 k, __half2 scale, uint32_t signs, uint32_t* h) {
+    signs |= (__popc(signs) & 1) << 7;
+    const uint32_t g[4] = {grid.x, grid.y, grid.z, grid.w};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const __half2 product = __hmul2(*reinterpret_cast<const __half2*>(&g[j]), k);
+        const uint32_t negated = *reinterpret_cast<const uint32_t*>(&product) ^
+                                 (((signs >> (2 * j)) & 1) << 15) ^ (((signs >> (2 * j + 1)) & 1) << 31);
+        const __half2 value = __hmul2(*reinterpret_cast<const __half2*>(&negated), scale);
+        h[j] = *reinterpret_cast<const uint32_t*>(&value);
+    }
+}
+
 struct Iq2XxsLevels {
     using Block = BlockIQ2_XXS;
     static constexpr int VALUES = 256;
     static constexpr int SCALE = 32;
     static constexpr bool MINIMUMS = false;
+    static constexpr int STAGED = 0;
+    // Decodes straight to f16 from the grid as f16 in shared memory, which `fill` writes.
+    using Entry = uint4;
+    static constexpr int ENTRIES = 256;
+    __device__ static void fill(Entry* table) { half_grid<ENTRIES>(iq2xxs_grid, table); }
+    // The 32 values of a row's blocks `bytes` from `col` as f16 pairs: d (2s + 1) / 8 times signed grid values.
+    __device__ static void decode_halves(const uint8_t* bytes, int col, const Entry* table, uint32_t (&h)[16]) {
+        const Block& block = reinterpret_cast<const Block*>(bytes)[col / 256];
+        const uint16_t* words = block.qs + 4 * ((col % 256) / 32);
+        const uint32_t indices = words[0] | static_cast<uint32_t>(words[1]) << 16;
+        const uint32_t signs = words[2] | static_cast<uint32_t>(words[3]) << 16;
+        const __half2 k = __float2half2_rn(0.125f * (2 * (signs >> 28) + 1)), scale = __half2half2(block.d);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            signed_halves(table[(indices >> (8 * l)) & 0xFF], k, scale, (signs >> (7 * l)) & 127, h + 4 * l);
+        }
+    }
     __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&)[2]) {
         const Block& block = blocks[col / 256];
         const float scale = __half2float(block.d) * 0.25f;
@@ -543,6 +591,25 @@ struct Iq2XsLevels {
     static constexpr int VALUES = 256;
     static constexpr int SCALE = 16;
     static constexpr bool MINIMUMS = false;
+    static constexpr int STAGED = 0;
+    // Decodes straight to f16 from the grid as f16 in shared memory, which `fill` writes.
+    using Entry = uint4;
+    static constexpr int ENTRIES = 512;
+    __device__ static void fill(Entry* table) { half_grid<ENTRIES>(iq2xs_grid, table); }
+    // The 32 values of a row's blocks `bytes` from `col` as f16 pairs: d (2s + 1) / 8 times signed grid values.
+    __device__ static void decode_halves(const uint8_t* bytes, int col, const Entry* table, uint32_t (&h)[16]) {
+        const Block& block = reinterpret_cast<const Block*>(bytes)[col / 256];
+        const int sub = (col % 256) / 32;
+        const uint8_t nibbles = block.scales[sub];
+        const __half2 scale = __half2half2(block.d);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int nibble = i < 2 ? nibbles & 0xF : nibbles >> 4;
+            const __half2 k = __float2half2_rn(0.125f * (2 * nibble + 1));
+            const uint16_t word = block.qs[4 * sub + i];
+            signed_halves(table[word & 511], k, scale, word >> 9, h + 4 * i);
+        }
+    }
     __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[4], float (&)[4]) {
         const Block& block = blocks[col / 256];
         const int sub = (col % 256) / 32;
@@ -580,6 +647,51 @@ struct Iq1MLevels {
     static constexpr int VALUES = 256;
     static constexpr int SCALE = 16;
     static constexpr bool MINIMUMS = false;
+    // Bytes of a row that a step of 64 columns reads: its whole block.
+    static constexpr int STAGED = 56;
+    __device__ static int staged_from(int col, int chunk) { return col / 256 * 56 + 8 * chunk; }
+    // Decodes straight to f16 from a grid of two-bit codes in shared memory, which `fill` writes.
+    using Entry = uint16_t;
+    static constexpr int ENTRIES = 2048;
+    __device__ static void fill(Entry* codes) {
+        for (int i = threadIdx.x; i < 2048; i += blockDim.x) {
+            const uint64_t grid = iq1s_grid[i];
+            uint32_t code = 0;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                code |= ((static_cast<uint32_t>(grid >> (8 * k)) + 1) & 3) << (2 * k);
+            }
+            codes[i] = static_cast<uint16_t>(code);
+        }
+    }
+    // The 32 values from `col` of a staged block as f16 pairs: its scale times (2s + 1)(grid ± 1/8),
+    // the second factor exact in f16 so that the value rounds once.
+    __device__ static void decode_halves(const uint8_t* bytes, int col, const uint16_t* codes, uint32_t (&h)[16]) {
+        const int sub = (col % 256) / 32;
+        const uint32_t indices = *reinterpret_cast<const uint32_t*>(bytes + 4 * sub);
+        const uint32_t qh = *reinterpret_cast<const uint16_t*>(bytes + 32 + 2 * sub);
+        const uint2 sc = *reinterpret_cast<const uint2*>(bytes + 48);
+        const uint32_t bits = (sc.x >> 12 & 0x000F) | (sc.x >> 24 & 0x00F0) | (sc.y >> 4 & 0x0F00) | (sc.y >> 16 & 0xF000);
+        const __half2 scale = __half2half2(__ushort_as_half(static_cast<uint16_t>(bits)));
+        const int s = ((sub / 2 < 2 ? sc.x : sc.y) >> (16 * ((sub / 2) % 2))) >> (6 * (sub % 2));
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const float k = static_cast<float>(2 * ((s >> (3 * (e / 2))) & 7) + 1);
+            const uint32_t high = qh >> (8 * (e / 2));
+            const int index = (indices >> (8 * e) & 0xFF) | ((high << (e % 2 ? 4 : 8)) & 0x700);
+            const float delta = high & (e % 2 ? 0x80 : 0x08) ? -0.125f : 0.125f;
+            const __half2 k2 = __float2half2_rn(k), kd2 = __float2half2_rn(k * delta);
+            const uint32_t code = codes[index];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t c = code >> (4 * j);
+                // The f16 high bytes of -1, 0 and 1 for codes 0, 1 and 2, under zero low bytes.
+                const uint32_t grid = __byte_perm(0x003C00BCu, 0, ((c << 4) & 0x30) | ((c << 10) & 0x3000) | 0x0101);
+                const __half2 value = __hmul2(__hfma2(*reinterpret_cast<const __half2*>(&grid), k2, kd2), scale);
+                h[4 * e + j] = *reinterpret_cast<const uint32_t*>(&value);
+            }
+        }
+    }
     __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[4], float (&)[4]) {
         // A block's bytes, 8-aligned as rows are whole blocks: this half's qs, its qh and the scales, a load each.
         const uint8_t* bytes = reinterpret_cast<const uint8_t*>(blocks + col / 256);
@@ -895,3 +1007,188 @@ INT8_PRODUCTS(iq1_m, Iq1MLevels)
 INT8_PRODUCTS(q5_k, Q5KLevels)
 INT8_PRODUCTS(q6_k, Q6KLevels)
 INT8_PRODUCTS(q8_0, Q8_0Levels)
+
+// f16 products of a chunk's tokens on the tensor cores, with each weight's scales folded in.
+
+// Block of 256 threads: each thread converts eight floats of `x` to f16, `n` of them in all.
+extern "C" __global__ void __launch_bounds__(256) to_half(__half* out, const float* x, size_t n) {
+    const size_t i = (static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 8;
+    if (i + 8 <= n) {
+        const float4 a = *reinterpret_cast<const float4*>(x + i), b = *reinterpret_cast<const float4*>(x + i + 4);
+        const __half2 h[4] = {__floats2half2_rn(a.x, a.y), __floats2half2_rn(a.z, a.w), __floats2half2_rn(b.x, b.y),
+                              __floats2half2_rn(b.z, b.w)};
+        *reinterpret_cast<uint4*>(out + i) = *reinterpret_cast<const uint4*>(h);
+    } else {
+        for (size_t k = i; k < n; ++k) {
+            out[k] = __float2half_rn(x[k]);
+        }
+    }
+}
+
+// Two floats as the f16 pair of a 32-bit register, the first in the low half.
+__device__ __forceinline__ uint32_t half_pair(float low, float high) {
+    const __half2 pair = __floats2half2_rn(low, high);
+    return *reinterpret_cast<const uint32_t*>(&pair);
+}
+
+#if __CUDA_ARCH__ >= 800
+// Four 8 x 8 tiles of f16 from shared memory, each lane giving the address of one tile's row.
+__device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const __half* at) {
+    const uint32_t address = static_cast<uint32_t>(__cvta_generic_to_shared(at));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(address));
+}
+
+// C += A B on the tensor cores: A 16 x 16 f16 by row, B 16 x 8 by column, C in f32.
+__device__ __forceinline__ void mma_f16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+        "{%0,%1,%2,%3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+#endif
+
+#if __CUDA_ARCH__ >= 800
+// Copies 16 bytes from global memory to shared, or zeros where `bytes` is 0, without waiting.
+__device__ __forceinline__ void copy_16(void* to, const void* from, int bytes) {
+    const uint32_t address = static_cast<uint32_t>(__cvta_generic_to_shared(to));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(address), "l"(from), "r"(bytes));
+}
+
+// Copies 8 bytes from global memory to shared without waiting.
+__device__ __forceinline__ void copy_8(void* to, const void* from) {
+    const uint32_t address = static_cast<uint32_t>(__cvta_generic_to_shared(to));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" ::"r"(address), "l"(from));
+}
+
+// Waits for this thread's copies to land.
+__device__ __forceinline__ void copies_landed() {
+    asm volatile("cp.async.wait_all;" ::: "memory");
+}
+#endif
+
+// Offset in halves of chunk `c` of row `r` in a 64-column tile, swapped by row to spread banks.
+__device__ __forceinline__ int swizzled(int r, int c) {
+    return r * 64 + ((c ^ (r % 8)) * 8);
+}
+
+// Block (128 rows, `TOKENS` tokens) of 8 warps: products of the rows with the tokens' f16 rows in `x`,
+// rows `x_rows` names when given, 64 columns a step, decoded to f16 in shared memory and multiplied in f32.
+template <typename Levels, int TOKENS>
+__device__ __forceinline__ void half_products(const typename Levels::Block* w, const __half* x,
+                                              const unsigned* x_rows, float* out, int rows, int cols,
+                                              int first_token, int count) {
+#if __CUDA_ARCH__ >= 800
+    constexpr int M_TILES = TOKENS == 32 ? 2 : 4, N_TILES = TOKENS == 32 ? 2 : 4;
+    constexpr int STAGED = Levels::STAGED, CHUNKS = STAGED / 8;
+    __shared__ __align__(16) __half xs[TOKENS * 64], ws[128 * 64];
+    __shared__ __align__(16) uint8_t staged[STAGED > 0 ? 128 * STAGED : 16];
+    __shared__ __align__(16) typename Levels::Entry table[Levels::ENTRIES];
+    const int first_row = blockIdx.x * 128, steps = cols / 64;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int wm = TOKENS == 32 ? 0 : (warp / 4) * 64, wn = TOKENS == 32 ? warp * 16 : (warp % 4) * 32;
+    const size_t row_blocks = cols / Levels::VALUES;
+    const auto row_bytes = [&](int r) {
+        return reinterpret_cast<const uint8_t*>(w + static_cast<size_t>(min(first_row + r, rows - 1)) * row_blocks);
+    };
+    const auto stage_x = [&](int step) {
+        for (int i = threadIdx.x; i < TOKENS * 8; i += blockDim.x) {
+            const int r = i / 8, c = i % 8;
+            const int token = first_token + min(r, count - 1);
+            const __half* from = x + (x_rows ? x_rows[token] : static_cast<size_t>(token)) * cols + step * 64 + c * 8;
+            copy_16(xs + swizzled(r, c), from, r < count ? 16 : 0);
+        }
+    };
+    // Copies a step's bytes of `STAGED` types to shared memory, while the warps multiply the last.
+    const auto stage_w = [&](int step) {
+        if constexpr (STAGED > 0) {
+            for (int i = threadIdx.x; i < 128 * CHUNKS; i += blockDim.x) {
+                const int r = i / CHUNKS, c = i % CHUNKS;
+                copy_8(staged + r * STAGED + 8 * c, row_bytes(r) + Levels::staged_from(step * 64, c));
+            }
+        }
+    };
+    // Each lane's row of the ldmatrix tiles, tokens for A and matrix rows for B, and its chunks' swaps.
+    const __half* a_at = xs + (wm + lane % 16) * 64;
+    const __half* b_at = ws + (wn + (lane / 16) * 8 + lane % 8) * 64;
+    const int a_chunk = lane / 16, b_chunk = (lane / 8) % 2, swap = lane % 8;
+    float acc[M_TILES][N_TILES][4] = {};
+    Levels::fill(table);
+    stage_w(0);
+    for (int step = 0; step < steps; ++step) {
+        copies_landed();
+        __syncthreads();
+        // The tokens' copies land while the rows decode.
+        stage_x(step);
+        // Two threads to a row, each decoding half the step's values.
+        const int row = threadIdx.x / 2, part = threadIdx.x % 2;
+        uint32_t h[16];
+        const uint8_t* bytes = STAGED > 0 ? staged + row * STAGED : row_bytes(row);
+        Levels::decode_halves(bytes, step * 64 + 32 * part, table, h);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            *reinterpret_cast<uint4*>(ws + swizzled(row, 4 * part + c)) =
+                make_uint4(h[4 * c], h[4 * c + 1], h[4 * c + 2], h[4 * c + 3]);
+        }
+        copies_landed();
+        __syncthreads();
+        if (step + 1 < steps) {
+            stage_w(step + 1);
+        }
+        if (wm < count) {
+#pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                uint32_t b[N_TILES / 2][4];
+#pragma unroll
+                for (int p = 0; p < N_TILES / 2; ++p) {
+                    ldmatrix_x4(b[p], b_at + p * 16 * 64 + (((2 * kk + b_chunk) ^ swap) * 8));
+                }
+#pragma unroll
+                for (int mt = 0; mt < M_TILES; ++mt) {
+                    uint32_t a[4];
+                    ldmatrix_x4(a, a_at + mt * 16 * 64 + (((2 * kk + a_chunk) ^ swap) * 8));
+#pragma unroll
+                    for (int nt = 0; nt < N_TILES; ++nt) {
+                        mma_f16(acc[mt][nt], a, b[nt / 2][2 * (nt % 2)], b[nt / 2][2 * (nt % 2) + 1]);
+                    }
+                }
+            }
+        }
+    }
+    const int g = lane / 4, t = lane % 4;
+#pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+#pragma unroll
+        for (int nt = 0; nt < N_TILES; ++nt) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int r = wm + mt * 16 + g + 8 * (i / 2), n = first_row + wn + nt * 8 + 2 * t + i % 2;
+                if (r < count && n < rows) {
+                    out[static_cast<size_t>(first_token + r) * rows + n] = acc[mt][nt][i];
+                }
+            }
+        }
+    }
+#endif
+}
+
+// Grouped as the int8 kernels are, token `i` of a tile reading f16 row `x_rows[i]` of `x`, or row `i`.
+#define HALF_PRODUCTS(name, Levels)                                                                              \
+    extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
+        half_grouped_##name(const Levels::Block* const* matrices, const int* tiles, const __half* x,              \
+                            const unsigned* x_rows, float* out, int rows, int cols) {                            \
+        const int* tile = tiles + 3 * blockIdx.y;                                                                \
+        half_products<Levels, 32>(matrices[tile[0]], x, x_rows, out, rows, cols, tile[1], tile[2]);              \
+    }                                                                                                            \
+    extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
+        half_grouped_##name##_128(const Levels::Block* const* matrices, const int* tiles, const __half* x,        \
+                                  const unsigned* x_rows, float* out, int rows, int cols) {                      \
+        const int* tile = tiles + 3 * blockIdx.y;                                                                \
+        half_products<Levels, 128>(matrices[tile[0]], x, x_rows, out, rows, cols, tile[1], tile[2]);             \
+    }
+
+HALF_PRODUCTS(iq2_xxs, Iq2XxsLevels)
+HALF_PRODUCTS(iq2_xs, Iq2XsLevels)
+HALF_PRODUCTS(iq1_m, Iq1MLevels)
+

@@ -228,9 +228,34 @@ fn drawn(kind: GgmlType, rows: usize, cols: usize, rng: &mut StdRng) -> Weights<
     Weights::Host(Resident::copy(matrix))
 }
 
+/// `weights` read in, decoded to an `F32` matrix.
+fn decoded(weights: Weights<'static>) -> Weights<'static> {
+    let Weights::Host(host) = weights else {
+        panic!("weights read in");
+    };
+    let matrix = host.matrix();
+    let (rows, cols) = (matrix.rows(), matrix.cols());
+    let mut values = vec![0.0; rows * cols];
+    for (r, row) in values.chunks_exact_mut(cols).enumerate() {
+        matrix.row(r, row);
+    }
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let matrix = Matrix::new(GgmlType::F32, &[cols as u64, rows as u64], &bytes).unwrap();
+    Weights::Host(Resident::copy(matrix))
+}
+
 /// A layer of eight experts of `kind` matrices drawn from `seed`, wide enough for the GPU to group
 /// their tokens, read into memory.
 fn grouped_layer(seed: u64, kind: GgmlType) -> Moe<'static> {
+    grouped_layer_as(seed, kind, |weights| weights)
+}
+
+/// [`grouped_layer`] with each expert matrix passed through `map`.
+fn grouped_layer_as(
+    seed: u64,
+    kind: GgmlType,
+    map: fn(Weights<'static>) -> Weights<'static>,
+) -> Moe<'static> {
     let mut rng = StdRng::seed_from_u64(seed);
     let (dim, hidden, experts) = (128.max(kind.layout().unwrap().block), 256, 8);
     let sizes = config::Moe {
@@ -250,8 +275,8 @@ fn grouped_layer(seed: u64, kind: GgmlType) -> Moe<'static> {
         &sizes,
     );
     let mut expert = || {
-        let [gate, up] = [(); 2].map(|()| drawn(kind, hidden, dim, &mut rng));
-        Expert::new(gate, up, drawn(kind, dim, hidden, &mut rng), 0.0)
+        let [gate, up] = [(); 2].map(|()| map(drawn(kind, hidden, dim, &mut rng)));
+        Expert::new(gate, up, map(drawn(kind, dim, hidden, &mut rng)), 0.0)
     };
     let picked = (0..experts).map(|_| expert()).collect();
     Moe::new(router, picked, expert())
@@ -312,6 +337,41 @@ fn streamed_grouped_experts_give_those_on_the_gpu(kind: GgmlType) {
             &format!("{kind:?}, choice {c}"),
         );
     }
+}
+
+/// Grouped experts of a type the GPU multiplies in f16 give the outputs of their decoded matrices
+/// on the host, within the rounding of their tokens and weights to f16.
+#[test]
+fn grouped_experts_in_f16_give_the_outputs_of_their_decoded_matrices() {
+    assert!(GPU.halves(GgmlType::IQ1_M), "IQ1_M multiplies in f16");
+    let kernels = Kernels::new(&GPU).unwrap();
+    let mut rng = StdRng::seed_from_u64(10);
+    let tokens = 40;
+    let exact = grouped_layer_as(11, GgmlType::IQ1_M, decoded);
+    let mut moe = grouped_layer(11, GgmlType::IQ1_M);
+    let (always, routed) = moe.weights_mut();
+    for weights in always.chain(routed.flatten()) {
+        onto(weights, &GPU);
+    }
+    let dim = moe.router.project.cols();
+    let x: Vec<f32> = (0..tokens * dim)
+        .map(|_| rng.random_range(-1.0..1.0))
+        .collect();
+    let ones = vec![1.0; tokens];
+    // The routed experts' share: the outputs less the shared expert's, which runs alone.
+    let (mut want, mut shared) = (vec![0.0; x.len()], vec![0.0; x.len()]);
+    exact.apply(&x, &mut want);
+    exact.shared.apply(&x, &ones, &mut shared);
+    let want: Vec<f32> = want.iter().zip(&shared).map(|(w, s)| w - s).collect();
+    let input = GPU.upload(&x).unwrap();
+    let got = moe.apply_on_gpu(&kernels, &input, None).unwrap();
+    let ones = GPU.upload(&ones).unwrap();
+    let shared = (moe.shared)
+        .apply_on_gpu(&kernels, &input, &ones.slice(..))
+        .unwrap();
+    let (got, shared) = (GPU.download(&got).unwrap(), GPU.download(&shared).unwrap());
+    let got: Vec<f32> = got.iter().zip(&shared).map(|(g, s)| g - s).collect();
+    assert_close(&got, &want, 1e-3, "routed experts");
 }
 
 /// An expert on the GPU gives the outputs it gives through the host, up to the rounding of `exp`.
