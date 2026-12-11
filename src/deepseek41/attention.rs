@@ -6,7 +6,7 @@ mod gpu;
 #[cfg(test)]
 mod tests;
 
-pub use gpu::{GpuHandoff, Vectors};
+pub use gpu::{GpuHandoff, Vectors, key_bytes};
 
 use crate::deepseek41::compressor::{Compressor, CompressorWeights, Pending};
 use crate::deepseek41::config::{self, AttentionSizes, Config};

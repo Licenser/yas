@@ -1,3 +1,4 @@
+use super::{Rows, room_for};
 use crate::deepseek41::attention::Window;
 use crate::deepseek41::kernels::{Kernels, Picked};
 use crate::gpu::Gpu;
@@ -97,5 +98,28 @@ proptest! {
                 .collect();
             prop_assert_eq!(got, want, "token {}", t);
         }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    /// Rows hold what was appended, in order, in no more floats than their length and the room
+    /// for it, the floats they grow from counted too.
+    #[test]
+    fn rows_grow_within_their_bound(chunks in vec(1_usize..3000, 1..12)) {
+        let mut rows = Rows::new(&GPU).unwrap();
+        let mut all = Vec::new();
+        for len in chunks {
+            let new: Vec<f32> = (all.len()..all.len() + len).map(|n| float(n % 60_000)).collect();
+            let before = rows.rows.len();
+            rows.append(&GPU, &GPU.upload(&new).unwrap()).unwrap();
+            all.extend(new);
+            let after = rows.rows.len();
+            let held = if after == before { after } else { before + after };
+            prop_assert!(held <= all.len() + room_for(all.len()), "{held} for {}", all.len());
+        }
+        prop_assert_eq!(rows.len, all.len());
+        prop_assert_eq!(&GPU.download(&rows.rows).unwrap()[..all.len()], &all[..]);
     }
 }

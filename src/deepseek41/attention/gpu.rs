@@ -6,10 +6,10 @@ mod tests;
 
 use super::{Attention, Memory, Window};
 use crate::deepseek41::compressor::GpuPending;
-use crate::deepseek41::config::AttentionSizes;
+use crate::deepseek41::config::{self, AttentionSizes, Config};
 use crate::deepseek41::indexer::GpuLists;
 use crate::deepseek41::kernels::{Columns, Heads, Kernels, KeyRows, Turn};
-use crate::gpu::{Buffer, Gpu, GpuError};
+use crate::gpu::{Buffer, Bytes, Gpu, GpuError};
 use crate::tokens::Position;
 use cudarc::driver::CudaSlice;
 
@@ -40,6 +40,43 @@ struct Compressed {
     pending: GpuPending,
 }
 
+/// Floats a row buffer grows by at the least.
+const LEAST_GROWTH: usize = 1 << 12;
+
+/// The floats a row buffer grows to when it must hold `len`: a quarter more, so a sequence's keys
+/// stay within a bound of their length however its passes fall.
+pub(super) fn room_for(len: usize) -> usize {
+    len + (len / 4).max(LEAST_GROWTH)
+}
+
+/// The floats each compressing layer of `config` keeps on a GPU for a sequence of `tokens`: its
+/// keys, then its index keys.
+pub(super) fn compressed_floats(config: &Config, tokens: usize) -> impl Iterator<Item = usize> {
+    let widths = [config.attention.head_dim, config.indexer.head_dim];
+    let rows = config
+        .layers
+        .iter()
+        .filter_map(move |layer| match layer.attention {
+            config::Attention::Compressed {
+                ratio,
+                compresses: true,
+                ..
+            } => Some(tokens / ratio),
+            _ => None,
+        });
+    rows.flat_map(move |rows| widths.map(|width| rows * width))
+}
+
+/// The most GPU memory a sequence's compressed keys take until it holds `tokens`: each row
+/// buffer's room, and while it grows, the floats it grows from.
+#[must_use]
+pub fn key_bytes(config: &Config, tokens: usize) -> Bytes {
+    let floats: usize = compressed_floats(config, tokens)
+        .map(|len| len + room_for(len))
+        .sum();
+    Bytes(floats * size_of::<f32>())
+}
+
 /// Rows on a GPU that a sequence adds to, with room for more.
 #[derive(Clone, Debug)]
 struct Rows {
@@ -51,7 +88,7 @@ struct Rows {
 impl Rows {
     fn new(gpu: &Gpu) -> Result<Self, GpuError> {
         Ok(Self {
-            rows: gpu.zeros(1)?,
+            rows: gpu.lasting_zeros(1)?,
             len: 0,
         })
     }
@@ -60,7 +97,7 @@ impl Rows {
     fn append(&mut self, gpu: &Gpu, new: &CudaSlice<f32>) -> Result<(), GpuError> {
         let len = self.len + new.len();
         if len > self.rows.len() {
-            let mut grown = gpu.zeros((2 * self.rows.len()).max(len))?;
+            let mut grown = gpu.lasting_zeros(room_for(len))?;
             gpu.copy_into(
                 &self.rows.slice(..self.len),
                 &mut grown.slice_mut(..self.len),
@@ -74,6 +111,14 @@ impl Rows {
 }
 
 impl GpuKeys {
+    /// Each compressing layer's rows, keys then index keys: the floats they hold and their room.
+    #[cfg(test)]
+    pub(super) fn held(&self) -> Vec<(usize, usize)> {
+        let rows = self.compressed.iter().flatten();
+        let held = rows.flat_map(|c| [&c.keys, &c.index_keys]);
+        held.map(|rows| (rows.len, rows.rows.len())).collect()
+    }
+
     /// The keys of `windows` on `gpu`, and room for each layer's compressed rows.
     fn new(gpu: &Gpu, windows: &[Window]) -> Result<Self, GpuError> {
         let rings = windows.iter().map(|w| gpu.upload(&w.keys));
