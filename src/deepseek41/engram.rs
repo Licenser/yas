@@ -6,7 +6,7 @@ mod tests;
 
 use crate::deepseek41::config::{Config, EngramSizes};
 use crate::deepseek41::kernels::{COPIES, Kernels, THREADS};
-use crate::gpu::GpuError;
+use crate::gpu::{Gpu, GpuError};
 use crate::matrix::Matrix;
 use crate::ops::{mean_square, sigmoid};
 use crate::tokens::TokenId;
@@ -296,8 +296,19 @@ impl<'a> Engram<'a> {
         }
     }
 
-    /// [`Engram::apply`] on the GPU of `kernels`, to `streams` there; the table's rows are still
-    /// looked up on the host.
+    /// The table's rows each token of `hashes` looks up, side by side, on `gpu`, copied among its
+    /// copies of matrices.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or take them.
+    pub fn look_up_on_gpu(&self, gpu: &Gpu, hashes: &Hashes) -> Result<CudaSlice<f32>, GpuError> {
+        let len = hashes.layer(self.index).len() * self.table.cols();
+        gpu.copy_filled(len, |out| self.look_up(hashes, out))
+    }
+
+    /// [`Engram::apply`] on the GPU of `kernels`, to `streams` there, of the rows `looked_up`
+    /// holds from [`Engram::look_up_on_gpu`].
     ///
     /// # Errors
     ///
@@ -311,6 +322,7 @@ impl<'a> Engram<'a> {
         &self,
         kernels: &Kernels,
         hashes: &Hashes,
+        looked_up: &CudaSlice<f32>,
         streams: &mut CudaSlice<f32>,
     ) -> Result<(), GpuError> {
         let gpu = kernels.gpu;
@@ -320,9 +332,7 @@ impl<'a> Engram<'a> {
             hashes.tokens * self.weight.len(),
             "a stream per token"
         );
-        let len = hashes.layer(self.index).len() * self.table.cols();
-        let looked_up = gpu.upload_filled(len, |out| self.look_up(hashes, out))?;
-        let keys_and_values = self.kv.apply_on_gpu(gpu, &looked_up)?;
+        let keys_and_values = self.kv.apply_on_gpu(gpu, looked_up)?;
         let weight = (self.weight_on_gpu)
             .get_or_init(|| gpu.upload(&self.weight).expect("the GPU holds the weight"));
         let dim = self.weight.len() / self.copies;

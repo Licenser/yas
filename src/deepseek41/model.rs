@@ -539,6 +539,7 @@ impl<'a> Model<'a> {
         };
         let mut handoff = GpuHandoff::new(tokens.len());
         let mut next = None;
+        let mut looked_up = LookedUp::new(gpu, &self.blocks, hashes);
         let mut copies = on_gpu.copies.lock().unwrap_or_else(PoisonError::into_inner);
         for (i, (block, [attention_norm, _])) in self.blocks.iter().zip(&on_gpu.norms).enumerate() {
             let tail = reaching(&self.config, block.layer, ahead);
@@ -554,6 +555,7 @@ impl<'a> Model<'a> {
                 kept = tail;
             }
             let skipped = u32::try_from(tokens.len() - kept).expect("passes fit in u32");
+            looked_up.copy(i)?;
             // A large pass's streamed experts are copied a layer ahead, beside the work before them.
             let prefetched = match next.take() {
                 Some(prefetched) => Some(prefetched),
@@ -571,7 +573,7 @@ impl<'a> Model<'a> {
                     expand_and_collapse(kernels, Some(&output), streams, c, attention_norm, eps)?;
                 }
                 let hashes = hashes.expect("a model with an engram hashes");
-                engram.apply_on_gpu(kernels, hashes, &mut streams)?;
+                engram.apply_on_gpu(kernels, hashes, &looked_up.take(i)?, &mut streams)?;
                 probes::engram_done(block.layer);
             }
             last = block.forward_on_gpu(
@@ -586,6 +588,8 @@ impl<'a> Model<'a> {
                     routed: &mut copies.routed,
                 }),
             )?;
+            // The next engram's rows go over before the next layer's experts, which would hold them up.
+            looked_up.copy(i + 1)?;
             // Queued after the layer's uploads, which would otherwise wait behind the copy.
             if let Some(following) = self.blocks.get(i + 1)
                 && reaching(&self.config, following.layer, ahead).min(kept) >= PREFETCH_TOKENS
@@ -822,6 +826,45 @@ fn reaching(config: &Config, layer: usize, ahead: usize) -> usize {
             (config.attention.window * (config.layers.len() - layer)).saturating_sub(ahead)
         }
         _ => usize::MAX,
+    }
+}
+
+/// The rows each engram of a pass looks up, on the GPU, copied among the experts' copies ahead of
+/// those of its layer and the layer before.
+struct LookedUp<'m> {
+    gpu: &'m Gpu,
+    blocks: &'m [Block<'m>],
+    hashes: Option<&'m Hashes>,
+    /// Each block's rows, once their copy is queued.
+    rows: Vec<Option<CudaSlice<f32>>>,
+}
+
+impl<'m> LookedUp<'m> {
+    fn new(gpu: &'m Gpu, blocks: &'m [Block<'m>], hashes: Option<&'m Hashes>) -> Self {
+        let rows = blocks.iter().map(|_| None).collect();
+        Self {
+            gpu,
+            blocks,
+            hashes,
+            rows,
+        }
+    }
+
+    /// Queues the copy of block `i`'s rows, unless it is queued or the block has no engram.
+    fn copy(&mut self, i: usize) -> Result<(), GpuError> {
+        let engram = self.blocks.get(i).and_then(|block| block.engram.as_ref());
+        if let (Some(engram), Some(hashes), Some(rows @ None)) =
+            (engram, self.hashes, self.rows.get_mut(i))
+        {
+            *rows = Some(engram.look_up_on_gpu(self.gpu, hashes)?);
+        }
+        Ok(())
+    }
+
+    /// Block `i`'s rows, their copy queued.
+    fn take(&mut self, i: usize) -> Result<CudaSlice<f32>, GpuError> {
+        self.copy(i)?;
+        Ok(self.rows[i].take().expect("rows for each engram"))
     }
 }
 

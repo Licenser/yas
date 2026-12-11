@@ -216,6 +216,8 @@ pub struct Gpu {
     copy_timing: Mutex<Timing>,
     staging: Mutex<Staging>,
     filled: Mutex<Filled>,
+    /// The page-locked memory of the uploads on `copies`.
+    copies_filled: Mutex<Filled>,
     matrix_kernels: Vec<Kernel>,
     tiled_kernels: Vec<Kernel>,
     /// Rounds tokens to rows of int8 values for the int8 kernels.
@@ -476,6 +478,7 @@ impl Gpu {
             copy_timing: Mutex::default(),
             staging: Mutex::default(),
             filled: Mutex::default(),
+            copies_filled: Mutex::default(),
             matrix_kernels: MATRIX_KERNELS.iter().map(load).collect::<Result<_, _>>()?,
             tiled_kernels: TILED_KERNELS.iter().map(load).collect::<Result<_, _>>()?,
             round_to_int8: function(c"round_to_int8")?,
@@ -883,7 +886,40 @@ impl Gpu {
         len: usize,
         fill: impl FnOnce(&mut [f32]),
     ) -> Result<CudaSlice<f32>, GpuError> {
-        let mut filled = self.filled.lock().unwrap_or_else(PoisonError::into_inner);
+        self.filled_on(&self.stream, &self.timing, &self.filled, len, fill)
+    }
+
+    /// [`Gpu::upload_filled`] among the copies of matrices, ahead of those queued after; the work
+    /// that reads the values waits for their copy.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or take the values.
+    pub fn copy_filled(
+        &self,
+        len: usize,
+        fill: impl FnOnce(&mut [f32]),
+    ) -> Result<CudaSlice<f32>, GpuError> {
+        self.filled_on(
+            &self.copies,
+            &self.copy_timing,
+            &self.copies_filled,
+            len,
+            fill,
+        )
+    }
+
+    /// The `len` values `fill` writes into the page-locked memory of `filled`, copied into memory
+    /// of `stream` on it, timed in `timing`.
+    fn filled_on(
+        &self,
+        stream: &Arc<CudaStream>,
+        timing: &Mutex<Timing>,
+        filled: &Mutex<Filled>,
+        len: usize,
+        fill: impl FnOnce(&mut [f32]),
+    ) -> Result<CudaSlice<f32>, GpuError> {
+        let mut filled = filled.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(copied) = filled.copied.take() {
             copied.synchronize()?;
         }
@@ -902,11 +938,11 @@ impl Gpu {
         let values = &mut memory.as_mut_slice()?[..len];
         fill(values);
         // SAFETY: the copy below writes every value before any work can read one.
-        let mut copy = unsafe { self.stream.alloc(len) }?;
-        self.timed(c"upload", size_of_val(values), || {
-            Ok(self.stream.memcpy_htod(&*values, &mut copy)?)
+        let mut copy = unsafe { stream.alloc(len) }?;
+        timed_on(timing, stream, c"upload", size_of_val(values), || {
+            Ok(stream.memcpy_htod(&*values, &mut copy)?)
         })?;
-        *copied = Some(self.stream.record_event(STAGED)?);
+        *copied = Some(stream.record_event(STAGED)?);
         Ok(copy)
     }
 

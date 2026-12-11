@@ -113,8 +113,9 @@ fn lookups_on_the_gpu_match_the_reference() {
             let mut streams = gpu
                 .upload(&input[start * width..(start + chunk) * width])
                 .unwrap();
+            let rows = engram.look_up_on_gpu(&gpu, &hashes).unwrap();
             engram
-                .apply_on_gpu(&kernels, &hashes, &mut streams)
+                .apply_on_gpu(&kernels, &hashes, &rows, &mut streams)
                 .unwrap();
             stream.extend(gpu.download(&streams).unwrap());
             start += chunk;
