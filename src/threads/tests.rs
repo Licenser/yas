@@ -1,7 +1,10 @@
 use super::{Cpu, Crew, ThreadsError, first_of_each_core};
 use proptest::collection::vec;
 use proptest::prelude::*;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 fn cpus(ids: &[usize]) -> Vec<Cpu> {
     ids.iter().copied().map(Cpu).collect()
@@ -116,4 +119,110 @@ proptest! {
 fn a_task_that_panics_panics_its_call() {
     let crew = Crew::new(&cpus(&[1, 2]));
     crew.for_each((0..64).collect(), |i: usize| assert_ne!(i, 40));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    /// Each item runs once and `beside` once, its value given back, on a crew of any size.
+    #[test]
+    fn beside_runs_once_with_the_job(workers in 0_usize..4, count in 0_usize..200) {
+        let crew = Crew::new(&cpus(&(1..=workers).collect::<Vec<_>>()));
+        let runs: Vec<AtomicUsize> = (0..count).map(|_| AtomicUsize::new(0)).collect();
+        let besides = AtomicUsize::new(0);
+        let value = crew.for_each_beside(
+            (0..count).collect(),
+            |i| {
+                runs[i].fetch_add(1, Ordering::Relaxed);
+            },
+            || besides.fetch_add(1, Ordering::Relaxed) + 7,
+        );
+        prop_assert_eq!(value, 7);
+        prop_assert_eq!(besides.load(Ordering::Relaxed), 1);
+        prop_assert!(runs.iter().all(|runs| runs.load(Ordering::Relaxed) == 1));
+    }
+}
+
+/// `crew` once a worker of it has run a task, as a worker takes the jobs opened after it starts.
+fn started(crew: Crew) -> Crew {
+    let caller = thread::current().id();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !crew
+        .map((0..64).collect(), |_: u32| thread::current().id() != caller)
+        .contains(&true)
+    {
+        assert!(Instant::now() < deadline, "a worker starts");
+    }
+    crew
+}
+
+/// The crew runs the job's tasks while the calling thread is still in `beside`.
+#[test]
+fn the_crew_works_while_beside_runs() {
+    let crew = started(Crew::new(&cpus(&[1])));
+    let done = AtomicUsize::new(0);
+    let seen = crew.for_each_beside(
+        (0..8).collect(),
+        |_: usize| {
+            done.fetch_add(1, Ordering::SeqCst);
+        },
+        || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while done.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+                std::hint::spin_loop();
+            }
+            done.load(Ordering::SeqCst)
+        },
+    );
+    assert!(seen > 0, "a task ran before beside returned");
+}
+
+/// A panic in `beside` leaves the call only once the crew's threads are out of the job, and the
+/// crew takes jobs after.
+#[test]
+fn a_panic_beside_waits_for_the_crew() {
+    let crew = started(Crew::new(&cpus(&[1, 2])));
+    let (started, finished) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let call = panic::catch_unwind(AssertUnwindSafe(|| {
+        crew.for_each_beside(
+            (0..16).collect(),
+            |_: usize| {
+                started.fetch_add(1, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(1));
+                finished.fetch_add(1, Ordering::SeqCst);
+            },
+            || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while started.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+                    std::hint::spin_loop();
+                }
+                panic!("beside");
+            },
+        );
+    }));
+    assert!(call.is_err(), "the panic leaves the call");
+    assert_eq!(
+        started.load(Ordering::SeqCst),
+        finished.load(Ordering::SeqCst),
+        "no task runs on"
+    );
+    assert_eq!(crew.map(vec![1, 2], |i: u32| i * 2), [2, 4]);
+}
+
+/// A job asked from `beside` runs each of its items once, on the calling thread, as the crew is busy
+/// with the job beside.
+#[test]
+fn a_job_asked_beside_runs_on_the_calling_thread() {
+    let crew = Crew::new(&cpus(&[1]));
+    let caller = thread::current().id();
+    let outer: Vec<AtomicUsize> = (0..8).map(|_| AtomicUsize::new(0)).collect();
+    let inner = crew.for_each_beside(
+        (0..8).collect(),
+        |i: usize| {
+            outer[i].fetch_add(1, Ordering::Relaxed);
+        },
+        || crew.map((0..8).collect(), |i: u32| (i, thread::current().id())),
+    );
+    assert_eq!(inner, (0..8).map(|i| (i, caller)).collect::<Vec<_>>());
+    assert!(outer.iter().all(|runs| runs.load(Ordering::Relaxed) == 1));
 }

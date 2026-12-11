@@ -4,6 +4,7 @@
 #[cfg(test)]
 mod tests;
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::fs;
 use std::hint::spin_loop;
@@ -222,17 +223,34 @@ impl Crew {
     ///
     /// When a task panics, once the others are done.
     pub fn for_each<T: Send>(&self, items: Vec<T>, task: impl Fn(T) + Sync) {
+        self.for_each_beside(items, task, || ());
+    }
+
+    /// [`Crew::for_each`], the crew starting on the items while the calling thread runs `beside`;
+    /// gives what `beside` gives. The jobs `beside` asks run on the calling thread alone.
+    ///
+    /// # Panics
+    ///
+    /// As [`Crew::for_each`], and when `beside` panics, once the crew's threads are out of the
+    /// job.
+    pub fn for_each_beside<T: Send, R>(
+        &self,
+        items: Vec<T>,
+        task: impl Fn(T) + Sync,
+        beside: impl FnOnce() -> R,
+    ) -> R {
         let items: Vec<Mutex<Option<T>>> = items
             .into_iter()
             .map(|item| Mutex::new(Some(item)))
             .collect();
-        self.run(items.len(), &|i| {
+        let task = |i: usize| {
             let item = items[i]
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .take();
             task(item.expect("each task runs once"));
-        });
+        };
+        self.run_beside(items.len(), &task, beside)
     }
 
     /// `task` of each of `items`, in their order, each run as [`Crew::for_each`] runs it.
@@ -258,10 +276,15 @@ impl Crew {
         Awake(self)
     }
 
-    /// Runs `task(i)` for each `i` below `count`, as [`Crew::for_each`] does.
-    fn run(&self, count: usize, task: Task) {
+    /// Runs `task(i)` for each `i` below `count`, as [`Crew::for_each_beside`] does.
+    fn run_beside<R>(&self, count: usize, task: Task, beside: impl FnOnce() -> R) -> R {
         if count == 0 {
-            return;
+            return beside();
+        }
+        if BESIDE.get() {
+            let value = beside();
+            (0..count).for_each(task);
+            return value;
         }
         let _job = self.job.lock().unwrap_or_else(PoisonError::into_inner);
         let shared = &*self.shared;
@@ -276,16 +299,18 @@ impl Crew {
         if shared.sleeping.load(Ordering::SeqCst) > 0 {
             shared.wake_all();
         }
+        let open = Open(shared);
+        let value = {
+            let _beside = Beside::enter();
+            beside()
+        };
         shared.claim();
-        // Closed, the job turns away workers yet to enter it and waits for those inside.
-        shared.generation.0.fetch_add(1, Ordering::SeqCst);
-        while shared.active.0.load(Ordering::SeqCst) > 0 {
-            spin_loop();
-        }
+        drop(open);
         assert!(
             !shared.panicked.load(Ordering::Acquire),
             "a task of the crew panicked"
         );
+        value
     }
 }
 
@@ -295,6 +320,40 @@ impl Drop for Crew {
         self.shared.wake_all();
         for worker in self.workers.drain(..) {
             let _ = worker.join();
+        }
+    }
+}
+
+thread_local! {
+    /// Whether the thread runs a job's `beside`, while the crew is busy with that job.
+    static BESIDE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks the thread as running a `beside` until dropped.
+struct Beside;
+
+impl Beside {
+    fn enter() -> Self {
+        BESIDE.set(true);
+        Beside
+    }
+}
+
+impl Drop for Beside {
+    fn drop(&mut self) {
+        BESIDE.set(false);
+    }
+}
+
+/// An open job of the crew, closed once dropped, also while a panic unwinds.
+struct Open<'s>(&'s Shared);
+
+impl Drop for Open<'_> {
+    fn drop(&mut self) {
+        // Closed, the job turns away workers yet to enter it and waits for those inside.
+        self.0.generation.0.fetch_add(1, Ordering::SeqCst);
+        while self.0.active.0.load(Ordering::SeqCst) > 0 {
+            spin_loop();
         }
     }
 }
