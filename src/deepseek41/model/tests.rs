@@ -1,6 +1,6 @@
 use super::{
-    ExpertPlace, LOCKED_PER_TABLE_BYTE, MISSES_WITHIN, Model, Recency, kept, placement, plan_dense,
-    plan_experts, reaching,
+    ExpertPlace, LEAST_KEPT, LOCKED_PER_TABLE_BYTE, MISSES_WITHIN, Model, Recency, fits, kept,
+    pass_tokens, placement, plan_dense, plan_experts, reaching, sequence_tokens,
 };
 use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::{Reference, assert_close};
@@ -456,5 +456,32 @@ proptest! {
             }
             prop_assert_eq!(used.len() + arriving.len(), hottest.len());
         }
+    }
+}
+
+proptest! {
+    /// A pass on the GPU fits beside the keys it leaves and takes every token that fits, at most
+    /// `pass`; a sequence's first pass takes as many as a pass holds.
+    #[test]
+    fn passes_take_what_fits_beside_the_keys(
+        pass in 1_usize..80,
+        held in 0_usize..6000,
+        left in 1_usize..100,
+    ) {
+        let (tokens, most) = (pass_tokens(&TINY, pass, held, left), pass.min(left));
+        prop_assert!(tokens <= most);
+        prop_assert!(tokens == 0 || fits(&TINY, pass, held, tokens));
+        prop_assert!(tokens == most || !fits(&TINY, pass, held, tokens + 1));
+        prop_assert_eq!(pass_tokens(&TINY, pass, 0, left), most);
+    }
+
+    /// A sequence holds what its passes reach: below that each length takes a pass of a token, at
+    /// it none; and the keys of at least [`LEAST_KEPT`] tokens.
+    #[test]
+    fn a_sequence_holds_what_its_passes_reach(pass in 1_usize..80) {
+        let held = sequence_tokens(&TINY, pass, 1 << 20);
+        prop_assert!(held >= LEAST_KEPT);
+        prop_assert_eq!(pass_tokens(&TINY, pass, held - 1, 1), 1);
+        prop_assert_eq!(pass_tokens(&TINY, pass, held, 1), 0);
     }
 }

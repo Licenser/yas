@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::deepseek41::attention::{Attention, GpuHandoff, Handoff, Memory, Vectors};
+use crate::deepseek41::attention::{Attention, GpuHandoff, Handoff, Memory, Vectors, key_bytes};
 use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::engram::{self, Engram, Hashes, Lookback, NgramHash};
 use crate::deepseek41::hyper::{
@@ -358,8 +358,8 @@ const SPARE: Bytes = Bytes::gib(2);
 /// small buffers, and the streamed experts' copies in flight.
 const PASS_SLACK: Bytes = Bytes::mib(512);
 
-/// GPU memory a pass of `tokens` takes beyond the weights on the GPU that runs the blocks: what a
-/// layer holds at its widest, attention's output matrix, and the keys the tokens add.
+/// GPU memory a pass of `tokens` takes beyond the weights on the GPU that runs the blocks and the
+/// sequence's keys: what a layer holds at its widest and attention's output matrix.
 fn pass_bytes(config: &Config, tokens: usize) -> Bytes {
     let a = &config.attention;
     let heads = a.heads * a.head_dim;
@@ -370,23 +370,65 @@ fn pass_bytes(config: &Config, tokens: usize) -> Bytes {
     let listed = a.window + config.indexer.top_k;
     let attention = a.rope_dim + a.q_rank + 2 * heads + a.head_dim + listed + 1;
     let output = a.out_groups * a.out_rank + heads / a.out_groups + a.out_rank;
-    // Compressed keys grow by doubling, so a token has up to three rows while they move.
-    let compressed = |layer: &config::Layer| match layer.attention {
-        config::Attention::Compressed {
-            ratio,
-            compresses: true,
-            ..
-        } => 3 * a.head_dim / ratio,
-        _ => 0,
-    };
-    let keys: usize = config.layers.iter().map(compressed).sum();
     // An int8 row takes under two bytes a value, and the output matrix's input is the widest.
     let int8 = 2 * a.out_groups * a.out_rank;
-    let per_token = size_of::<f32>() * (rows + attention + output + keys) + int8;
+    let per_token = size_of::<f32>() * (rows + attention + output) + int8;
     let parts = a.heads * listed.div_ceil(PART_KEYS) * (a.head_dim + 2) * size_of::<f32>();
     let parts = (tokens * parts).min(PARTS_BYTES.max(parts));
     let windows = config.layers.len() * a.window * a.head_dim * size_of::<f32>();
     Bytes(tokens * per_token + parts + windows + PASS_SLACK.0)
+}
+
+/// Tokens whose keys the first GPU keeps room for at the least, also beside short passes.
+const LEAST_KEPT: usize = 4096;
+
+/// GPU memory the first GPU keeps for a pass and the sequence's keys: a pass of `pass` tokens, and
+/// the keys of as many or of [`LEAST_KEPT`].
+fn room(config: &Config, pass: usize) -> Bytes {
+    Bytes(pass_bytes(config, pass).0 + key_bytes(config, pass.max(LEAST_KEPT)).0)
+}
+
+/// Whether a pass of `tokens`, after `held` tokens of a sequence, fits beside the keys it leaves in
+/// the room for passes of `pass`.
+fn fits(config: &Config, pass: usize, held: usize, tokens: usize) -> bool {
+    let needs = pass_bytes(config, tokens).0 + key_bytes(config, held + tokens).0;
+    needs <= room(config, pass).0
+}
+
+/// The tokens of the next pass of a sequence on the GPU, `held` fed and `left` to feed: as many as
+/// fit, at most `pass`; none when not even one does.
+fn pass_tokens(config: &Config, pass: usize, held: usize, left: usize) -> usize {
+    largest(pass.min(left), |tokens| fits(config, pass, held, tokens))
+}
+
+/// The most tokens a sequence on the GPU holds with room for passes of `pass`: at most `most`.
+fn sequence_tokens(config: &Config, pass: usize, most: usize) -> usize {
+    largest(most, |tokens| {
+        tokens == 0 || fits(config, pass, tokens - 1, 1)
+    })
+}
+
+/// The most tokens a sequence of the model `config` describes holds when it runs on a GPU, passes
+/// taking at most `pass`: the model's context, or fewer where the GPU keeps room for the keys of
+/// fewer beside a pass of one.
+#[must_use]
+pub fn gpu_context(config: &Config, pass: TokenCount) -> TokenCount {
+    let most = sequence_tokens(config, (pass.0 as usize).max(1), config.context);
+    TokenCount(u32::try_from(most).unwrap_or(u32::MAX))
+}
+
+/// The largest count up to `most` that `fits`, which holds up to some count and fails after it.
+fn largest(most: usize, fits: impl Fn(usize) -> bool) -> usize {
+    let (mut fit, mut over) = (0, most + 1);
+    while over - fit > 1 {
+        let mid = fit + (over - fit) / 2;
+        if fits(mid) {
+            fit = mid;
+        } else {
+            over = mid;
+        }
+    }
+    fit
 }
 
 /// One layer: the engram's lookup where the layer has one, then attention and the experts, each
@@ -659,11 +701,9 @@ impl<'a> Model<'a> {
             None => [largest, 0],
         };
         // The first GPU runs the blocks, so it keeps room for a pass and the streamed experts.
-        let spares = [Bytes(
-            pass_bytes(&config, pass).0 + 2 * copied[0] + copied[1],
-        )]
-        .into_iter()
-        .chain(std::iter::repeat(SPARE));
+        let spares = [Bytes(room(&config, pass).0 + 2 * copied[0] + copied[1])]
+            .into_iter()
+            .chain(std::iter::repeat(SPARE));
         let mut rooms = (gpus.iter().zip(spares))
             .map(|(gpu, spare)| Ok((gpu, Bytes(gpu.free()?.0.saturating_sub(spare.0)))))
             .collect::<Result<Vec<_>, GpuError>>()?;
@@ -816,6 +856,18 @@ impl<'a> Model<'a> {
             lookback: Lookback::default(),
             next: Position(0),
         }
+    }
+
+    /// The tokens of a sequence's next pass, from position `next` with `left` to feed: on a GPU,
+    /// as many as fit beside the keys they leave.
+    fn next_pass(&self, next: Position, left: usize) -> usize {
+        let held = next.0 as usize;
+        let tokens = match self.on_gpu {
+            Some(_) => pass_tokens(&self.config, self.pass.max(1), held, left),
+            None => self.pass.max(1).min(left),
+        };
+        assert!(tokens > 0, "the sequence fits the model's context");
+        tokens
     }
 
     /// How many tokens the model knows.
@@ -1033,17 +1085,18 @@ impl<'a> Model<'a> {
     ///
     /// # Panics
     ///
-    /// When `tokens` is empty, a token is outside the vocabulary, or `sequence` is not of this
-    /// model.
+    /// When `tokens` is empty, a token is outside the vocabulary, `sequence` is not of this model,
+    /// or the tokens take it past [`gpu_context`] on a GPU.
     pub fn forward(&self, tokens: &[TokenId], sequence: &mut Sequence) -> Vec<f32> {
         assert!(!tokens.is_empty(), "a chunk holds a token");
         probes::forward_start(tokens.len(), sequence.next);
         let passes = |sequence: &mut Sequence| {
             let mut x = Vec::new();
-            let mut ahead = tokens.len();
-            for pass in tokens.chunks(self.pass.max(1)) {
-                ahead -= pass.len();
-                x = self.pass(pass, sequence, ahead);
+            let mut rest = tokens;
+            while !rest.is_empty() {
+                let (pass, after) = rest.split_at(self.next_pass(sequence.next, rest.len()));
+                x = self.pass(pass, sequence, after.len());
+                rest = after;
             }
             x
         };
