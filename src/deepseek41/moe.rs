@@ -9,7 +9,7 @@ use crate::deepseek41::kernels::Kernels;
 use crate::gpu::{Buffer, Bytes, CopyMemory, Gpu, GpuError, GpuMatrix, TokenRows};
 
 use crate::matrix::Resident;
-use crate::matrix::{Job, Matrix, Tokens, multiply_all};
+use crate::matrix::{Job, Matrix, Tokens, multiply_all_beside};
 use crate::probes;
 use crate::threads::crew;
 use crate::weights::Weights;
@@ -551,7 +551,13 @@ impl<'a> Moe<'a> {
         );
         let picks = picks(&self.router.route(x), self.experts.len());
         out.fill(0.0);
-        self.add_routed(picks.chunk_by(|a, b| a.0 == b.0), x, |token| token, out);
+        self.add_routed(
+            picks.chunk_by(|a, b| a.0 == b.0),
+            x,
+            |token| token,
+            out,
+            || (),
+        );
         let mut shared = vec![0.0; x.len()];
         probes::expert_start(self.experts.len(), x.len() / dim);
         self.shared.apply(x, &vec![1.0; x.len() / dim], &mut shared);
@@ -622,33 +628,69 @@ impl<'a> Moe<'a> {
         let on_host = (!elsewhere.is_empty())
             .then(|| OnHost::fetched(kernels, x, dim, &elsewhere))
             .transpose()?;
-        let token = |(_, token, _): &Pick| u32::try_from(*token).expect("tokens fit in u32");
-
         // A chunk's experts on the GPU run together, a launch for each step and type of matrix.
         let grouped = |group: &&[Pick]| {
             let matrices = on(group[0].0).matrices_on(gpu);
             tokens > 1 && matrices.is_some_and(|m| m.iter().all(|m| gpu.groups(m.kind())))
         };
-        let (resident, here): (Vec<&[Pick]>, Vec<&[Pick]>) = here.into_iter().partition(grouped);
-        let rows: Vec<u32> = here.iter().flat_map(|g| g.iter().map(token)).collect();
-        let weights: Vec<f32> = here.iter().flat_map(|g| g.iter().map(|p| p.2)).collect();
+        // The GPU's experts are queued while the crew starts on the host's.
+        let on_gpu = || {
+            let (resident, here): (Vec<&[Pick]>, Vec<&[Pick]>) =
+                here.into_iter().partition(grouped);
+            let ones = gpu.upload(&vec![1.0; tokens])?;
+            let mut out = self.shared.apply_on_gpu(kernels, x, &ones.slice(..))?;
+            // The experts copied after routing run last, so the others hide their copies.
+            let (arriving, held): (Vec<&[Pick]>, Vec<&[Pick]>) = (resident.into_iter())
+                .partition(|group| routed.is_some_and(|r| r.experts[group[0].0.0].is_some()));
+            let capacity = picks.len();
+            if !held.is_empty() {
+                self.grouped_on_gpu(kernels, x, &held, capacity, on, &mut out)?;
+            }
+            if !arriving.is_empty() {
+                // Waited for between the calls, as the pool takes back a call's buffers only when
+                // their work waits on no other stream between their taking and their freeing.
+                gpu.wait_for_copies()?;
+                self.grouped_on_gpu(kernels, x, &arriving, capacity, on, &mut out)?;
+            }
+            self.each_on_gpu(kernels, x, &here, on, &mut out)?;
+            Ok::<_, GpuError>(out)
+        };
+        let Some(on_host) = on_host else {
+            return Ok((on_gpu()?, picked));
+        };
+        let mut sums = vec![0.0; on_host.rows.len()];
+        let mut out = self.add_routed(
+            elsewhere.into_iter(),
+            &on_host.rows,
+            |t| on_host.row(t),
+            &mut sums,
+            on_gpu,
+        )?;
+        let sums = gpu.upload_filled(sums.len(), |to| to.copy_from_slice(&sums))?;
+        match &on_host.listed {
+            Some((_, listed)) => kernels.scatter_add_rows(&sums, &listed.slice(..), &mut out),
+            None => kernels.add(&mut out, &sums),
+        }?;
+        Ok((out, picked))
+    }
+
+    /// Adds into `out` the weighted outputs on the GPU of the experts of `groups`, each an
+    /// expert's picks, with launches of its own; those elsewhere are copied there first.
+    fn each_on_gpu<'e>(
+        &self,
+        kernels: &Kernels,
+        x: &CudaSlice<f32>,
+        groups: &[&[Pick]],
+        on: impl Fn(ExpertId) -> &'e Expert<'e>,
+        out: &mut CudaSlice<f32>,
+    ) -> Result<(), GpuError> {
+        let gpu = kernels.gpu;
+        let dim = self.router.project.cols();
+        let token = |(_, token, _): &Pick| u32::try_from(*token).expect("tokens fit in u32");
+        let rows: Vec<u32> = groups.iter().flat_map(|g| g.iter().map(token)).collect();
+        let weights: Vec<f32> = groups.iter().flat_map(|g| g.iter().map(|p| p.2)).collect();
         let (rows, weights) = (gpu.upload(&rows)?, gpu.upload(&weights)?);
-        let ones = gpu.upload(&vec![1.0; tokens])?;
-        let mut out = self.shared.apply_on_gpu(kernels, x, &ones.slice(..))?;
-        // The experts copied after routing run last, so the others hide their copies.
-        let (arriving, held): (Vec<&[Pick]>, Vec<&[Pick]>) = (resident.into_iter())
-            .partition(|group| routed.is_some_and(|r| r.experts[group[0].0.0].is_some()));
-        let capacity = picks.len();
-        if !held.is_empty() {
-            self.grouped_on_gpu(kernels, x, &held, capacity, on, &mut out)?;
-        }
-        if !arriving.is_empty() {
-            // Waited for between the calls, as the pool takes back a call's buffers only when
-            // their work waits on no other stream between their taking and their freeing.
-            gpu.wait_for_copies()?;
-            self.grouped_on_gpu(kernels, x, &arriving, capacity, on, &mut out)?;
-        }
-        let mut copies = here.iter().map(|group| {
+        let mut copies = groups.iter().map(|group| {
             let expert = on(group[0].0);
             // SAFETY: the experts' memory is the model's, which outlives the copies.
             (!expert.is_on(gpu))
@@ -658,7 +700,7 @@ impl<'a> Moe<'a> {
         // The next expert's copy is queued before this one's work, so the GPU copies meanwhile.
         let mut next = copies.next().transpose()?;
         let mut at = 0;
-        for group in &here {
+        for group in groups {
             let copy = next.take().flatten();
             next = copies.next().transpose()?;
             let span = at..at + group.len();
@@ -667,25 +709,9 @@ impl<'a> Moe<'a> {
             let inputs = kernels.gather_rows(x, &rows, dim)?;
             let expert = copy.as_ref().unwrap_or_else(|| on(group[0].0));
             let outputs = expert.apply_on_gpu(kernels, &inputs, &weights.slice(span))?;
-            kernels.scatter_add_rows(&outputs, &rows, &mut out)?;
+            kernels.scatter_add_rows(&outputs, &rows, out)?;
         }
-
-        if let Some(on_host) = on_host {
-            let sums = gpu.upload_filled(on_host.rows.len(), |sums| {
-                sums.fill(0.0);
-                self.add_routed(
-                    elsewhere.into_iter(),
-                    &on_host.rows,
-                    |t| on_host.row(t),
-                    sums,
-                );
-            })?;
-            match &on_host.listed {
-                Some((_, listed)) => kernels.scatter_add_rows(&sums, &listed.slice(..), &mut out),
-                None => kernels.add(&mut out, &sums),
-            }?;
-        }
-        Ok((out, picked))
+        Ok(())
     }
 
     /// Adds into `out` the weighted outputs of the experts on the GPU of `groups`, each an
@@ -773,14 +799,16 @@ impl<'a> Moe<'a> {
 
     /// Adds into `out` the weighted outputs of the experts of `groups`, each an expert's picks,
     /// for their tokens of `x`, in the groups' order: a token's row of `x` and of `out` is the one
-    /// `row` gives. The experts held in memory run together.
-    fn add_routed<'p>(
+    /// `row` gives. The experts held in memory run together, the calling thread running `beside`
+    /// as the crew starts on them; gives what `beside` gives.
+    fn add_routed<'p, R>(
         &self,
         groups: impl Iterator<Item = &'p [Pick]>,
         x: &[f32],
         row: impl Fn(usize) -> usize + Sync,
         out: &mut [f32],
-    ) {
+        beside: impl FnOnce() -> R,
+    ) -> R {
         let dim = self.router.project.cols();
         let groups: Vec<&[Pick]> = groups.collect();
         let at = |token: usize| row(token) * dim..(row(token) + 1) * dim;
@@ -801,7 +829,8 @@ impl<'a> Moe<'a> {
         let held: Vec<_> = (groups.iter())
             .filter_map(|group| Some((*group, on_host(group)?)))
             .collect();
-        let mut by_row = self.run_in_memory(&rows, &held).into_iter();
+        let (by_row, value) = self.run_in_memory(&rows, &held, beside);
+        let mut by_row = by_row.into_iter();
         for Queued {
             kernels,
             tokens,
@@ -843,6 +872,7 @@ impl<'a> Moe<'a> {
                 }
             }
         }
+        value
     }
 
     /// Queues on each cache GPU the weighted outputs of the experts of `groups` with a copy there,
@@ -901,15 +931,17 @@ impl<'a> Moe<'a> {
     }
 
     /// The weighted outputs of experts held in memory for their tokens' `rows`, each expert's a
-    /// row's products together; the gates and ups of all of them run as one job over the pool and
-    /// the downs as another.
-    fn run_in_memory(
+    /// row's products together; the gates and ups of all of them run as one job over the pool,
+    /// beside which the calling thread runs `beside`, and the downs as another. Gives what
+    /// `beside` gives too.
+    fn run_in_memory<R>(
         &self,
         rows: &(impl Fn(&[Pick]) -> Vec<f32> + Sync),
         held: &[(&[Pick], [Matrix; 3])],
-    ) -> Vec<Vec<f32>> {
+        beside: impl FnOnce() -> R,
+    ) -> (Vec<Vec<f32>>, R) {
         if held.is_empty() {
-            return Vec::new();
+            return (Vec::new(), beside());
         }
         let crew = crew();
         let inputs: Vec<Vec<f32>> = crew.map(held.iter().collect(), |(group, ..)| rows(group));
@@ -938,7 +970,7 @@ impl<'a> Moe<'a> {
                 },
             ]
         });
-        multiply_in_memory(jobs.collect());
+        let value = multiply_in_memory(jobs.collect(), beside);
 
         let hidden: Vec<Vec<f32>> = crew.map(
             held.iter().zip(&gates).zip(&ups).collect(),
@@ -966,8 +998,8 @@ impl<'a> Moe<'a> {
             tokens,
             out,
         });
-        multiply_in_memory(jobs.collect());
-        downs
+        multiply_in_memory(jobs.collect(), || ());
+        (downs, value)
     }
 }
 
@@ -1031,8 +1063,8 @@ pub fn prefetch_layers<'g>(
     Ok(prefetched.collect())
 }
 
-/// [`multiply_all`], traced as one matrix of all the jobs' rows.
-fn multiply_in_memory(jobs: Vec<Job>) {
+/// [`multiply_all_beside`], traced as one matrix of all the jobs' rows.
+fn multiply_in_memory<R>(jobs: Vec<Job>, beside: impl FnOnce() -> R) -> R {
     let rows: usize = jobs.iter().map(|job| job.matrix.rows()).sum();
     let bytes: usize = jobs.iter().map(|job| job.matrix.bytes().len()).sum();
     let tokens: usize = jobs
@@ -1040,8 +1072,9 @@ fn multiply_in_memory(jobs: Vec<Job>) {
         .map(|job| job.out.len() / job.matrix.rows())
         .sum();
     probes::matrix_start(rows, jobs[0].matrix.cols(), tokens, bytes);
-    multiply_all(jobs);
+    let value = multiply_all_beside(jobs, beside);
     probes::matrix_done(rows);
+    value
 }
 
 /// `by_row`'s products, `tokens` a row for `rows` rows, a token's products together.

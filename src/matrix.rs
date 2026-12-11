@@ -49,6 +49,13 @@ pub struct Job<'m, 't, 'o> {
 /// Fills each job's `out` as [`Matrix::products`] does from its first row, the rows of all the
 /// jobs spread over the engine's [`crew`] as one piece of work.
 pub fn multiply_all(jobs: Vec<Job>) {
+    multiply_all_beside(jobs, || ());
+}
+
+/// [`multiply_all`], the crew starting on the jobs while the calling thread runs `beside`, as
+/// [`Crew::for_each_beside`](crate::threads::Crew::for_each_beside) runs it; gives what `beside`
+/// gives.
+pub fn multiply_all_beside<R>(jobs: Vec<Job>, beside: impl FnOnce() -> R) -> R {
     let jobs: Vec<Job> = jobs.into_iter().filter(|job| !job.out.is_empty()).collect();
     let crew = crew();
     // A row's work grows with its tokens, and decoding it costs about one token's more.
@@ -66,13 +73,14 @@ pub fn multiply_all(jobs: Vec<Job>) {
         })
         .collect();
     // Tasks stay small, as each is read from the cache of the thread that made it.
-    crew.for_each(tasks, |(j, first, out)| {
+    let task = |(j, first, out): (usize, usize, &mut [f32])| {
         let (matrix, tokens, per_row) = matrices[j];
         let rows = out.len() / per_row;
         probes::rows_start(first, rows, rows * matrix.layout.row_bytes);
         matrix.products(first, tokens, out);
         probes::rows_done(first);
-    });
+    };
+    crew.for_each_beside(tasks, task, beside)
 }
 
 /// `rows` rows of `cols` values, each row a run of whole blocks of one type.
