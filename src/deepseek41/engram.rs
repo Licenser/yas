@@ -268,7 +268,8 @@ impl<'a> Engram<'a> {
     ///
     /// When `stream` is not a copy of each copy for each token of `hashes`.
     pub fn apply(&self, hashes: &Hashes, stream: &mut [f32]) {
-        let looked_up = self.looked_up(hashes);
+        let mut looked_up = vec![0.0; hashes.layer(self.index).len() * self.table.cols()];
+        self.look_up(hashes, &mut looked_up);
         let dim = self.weight.len() / self.copies;
         assert_eq!(
             stream.len(),
@@ -319,7 +320,8 @@ impl<'a> Engram<'a> {
             hashes.tokens * self.weight.len(),
             "a stream per token"
         );
-        let looked_up = gpu.upload(&self.looked_up(hashes))?;
+        let len = hashes.layer(self.index).len() * self.table.cols();
+        let looked_up = gpu.upload_filled(len, |out| self.look_up(hashes, out))?;
         let keys_and_values = self.kv.apply_on_gpu(gpu, &looked_up)?;
         let weight = (self.weight_on_gpu)
             .get_or_init(|| gpu.upload(&self.weight).expect("the GPU holds the weight"));
@@ -351,14 +353,13 @@ impl<'a> Engram<'a> {
         })
     }
 
-    /// The rows each token of `hashes` reads from the table, side by side.
-    fn looked_up(&self, hashes: &Hashes) -> Vec<f32> {
+    /// Writes into `out` the rows each token of `hashes` reads from the table, side by side.
+    fn look_up(&self, hashes: &Hashes, out: &mut [f32]) {
         let rows = hashes.layer(self.index);
         let width = self.table.cols();
-        let mut looked_up = vec![0.0; rows.len() * width];
-        (rows.par_iter().zip(looked_up.par_chunks_exact_mut(width)))
+        assert_eq!(out.len(), rows.len() * width, "a row for each lookup");
+        (rows.par_iter().zip(out.par_chunks_exact_mut(width)))
             .for_each(|(row, out)| self.table.row(*row, out));
-        looked_up
     }
 
     /// Reads the table's rows that the tokens of `hashes` look up into memory, in jobs on `scope`.

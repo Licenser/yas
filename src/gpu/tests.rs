@@ -637,6 +637,26 @@ fn spans_wait_for_a_report_after_their_work() {
     assert_eq!(names(timing.spans().unwrap()), [c"long"]);
 }
 
+/// Uploads filled in place each hold the values they were filled with, though each later one
+/// fills the same memory again, with more values and with fewer.
+#[test]
+fn filled_uploads_hold_what_they_were_filled_with() {
+    let fills: Vec<Vec<f32>> = (0..4_u16)
+        .zip([1000_u16, 60_000, 10, 60_000])
+        .map(|(i, len)| {
+            (0..len)
+                .map(|j| f32::from(i) * 1e5 + f32::from(j))
+                .collect()
+        })
+        .collect();
+    let copies: Vec<CudaSlice<f32>> = (fills.iter())
+        .map(|values| (GPU.upload_filled(values.len(), |to| to.copy_from_slice(values))).unwrap())
+        .collect();
+    for (copy, values) in copies.iter().zip(&fills) {
+        assert_eq!(&GPU.download(copy).unwrap(), values);
+    }
+}
+
 /// A mebibyte is 2^20 bytes and a gibibyte 2^30.
 #[test]
 fn binary_units_count_bytes() {

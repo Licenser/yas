@@ -166,6 +166,7 @@ pub struct Gpu {
     copies: Arc<CudaStream>,
     copy_timing: Mutex<Timing>,
     staging: Mutex<Staging>,
+    filled: Mutex<Filled>,
     matrix_kernels: Vec<Kernel>,
     tiled_kernels: Vec<Kernel>,
     /// Rounds tokens to rows of int8 values for the int8 kernels.
@@ -245,6 +246,23 @@ impl Drop for Staging {
     /// Waits for the copies out of the buffers before they are freed.
     fn drop(&mut self) {
         for copied in self.copied.iter().flatten() {
+            copied.synchronize().ok();
+        }
+    }
+}
+
+/// Page-locked memory that [`Gpu::upload_filled`] fills, kept for the next upload, and when the
+/// GPU is done copying out of it.
+#[derive(Default)]
+struct Filled {
+    memory: Option<PinnedHostSlice<f32>>,
+    copied: Option<CudaEvent>,
+}
+
+impl Drop for Filled {
+    /// Waits for the copy out of the memory before it is freed.
+    fn drop(&mut self) {
+        if let Some(copied) = &self.copied {
             copied.synchronize().ok();
         }
     }
@@ -363,6 +381,7 @@ impl Gpu {
             copies,
             copy_timing: Mutex::default(),
             staging: Mutex::default(),
+            filled: Mutex::default(),
             matrix_kernels: MATRIX_KERNELS.iter().map(load).collect::<Result<_, _>>()?,
             tiled_kernels: TILED_KERNELS.iter().map(load).collect::<Result<_, _>>()?,
             round_to_int8: function(c"round_to_int8")?,
@@ -616,6 +635,44 @@ impl Gpu {
     /// [`GpuError::Driver`] when the GPU cannot hold or take the values.
     pub fn upload<T: DeviceRepr>(&self, values: &[T]) -> Result<CudaSlice<T>, GpuError> {
         self.copied(values)
+    }
+
+    /// Copies the `len` values `fill` writes into GPU memory, once the work queued before is done:
+    /// `fill` writes them into page-locked memory, which the GPU copies from at full speed.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or take the values.
+    pub fn upload_filled(
+        &self,
+        len: usize,
+        fill: impl FnOnce(&mut [f32]),
+    ) -> Result<CudaSlice<f32>, GpuError> {
+        let mut filled = self.filled.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(copied) = filled.copied.take() {
+            copied.synchronize()?;
+        }
+        let Filled { memory, copied } = &mut *filled;
+        let memory = match memory {
+            Some(memory) if memory.len() >= len => memory,
+            kept => {
+                *kept = None;
+                // Cached, as `fill` may read what it writes.
+                let flags = sys::CU_MEMHOSTALLOC_PORTABLE;
+                let context = self.stream.context();
+                // SAFETY: `fill` writes the values before the GPU copies them.
+                kept.insert(unsafe { context.alloc_pinned_with_flags(len.max(1), flags) }?)
+            }
+        };
+        let values = &mut memory.as_mut_slice()?[..len];
+        fill(values);
+        // SAFETY: the copy below writes every value before any work can read one.
+        let mut copy = unsafe { self.stream.alloc(len) }?;
+        self.timed(c"upload", size_of_val(values), || {
+            Ok(self.stream.memcpy_htod(&*values, &mut copy)?)
+        })?;
+        *copied = Some(self.stream.record_event(STAGED)?);
+        Ok(copy)
     }
 
     /// Copies `values` into `to` from index `at` on, once the work queued before is done.
