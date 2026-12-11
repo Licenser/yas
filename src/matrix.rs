@@ -11,12 +11,20 @@ use crate::ops::dot;
 use crate::probes;
 use crate::quant::int8::{self, Product, Q8Token};
 use crate::quant::{Decode, decoder};
+use crate::threads::crew;
 use rayon::prelude::*;
 use std::cell::RefCell;
 use std::fmt;
 
 /// Tasks per pool thread, so threads that finish early take work from slow ones.
 const TASKS_PER_THREAD: usize = 4;
+
+/// The least work of a task of [`multiply_all`], in rows times their tokens and one: 16 rows of a
+/// token.
+const TASK_WORK: usize = 32;
+
+/// Tasks of [`multiply_all`] per thread of the crew, so threads that finish early take from slow ones.
+const CREW_TASKS_PER_THREAD: usize = 16;
 
 thread_local! {
     /// A decoded row, reused across products on this thread.
@@ -39,34 +47,32 @@ pub struct Job<'m, 't, 'o> {
 }
 
 /// Fills each job's `out` as [`Matrix::products`] does from its first row, the rows of all the
-/// jobs spread over the global thread pool as one piece of work.
+/// jobs spread over the engine's [`crew`] as one piece of work.
 pub fn multiply_all(jobs: Vec<Job>) {
     let jobs: Vec<Job> = jobs.into_iter().filter(|job| !job.out.is_empty()).collect();
+    let crew = crew();
     // A row's work grows with its tokens, and decoding it costs about one token's more.
     let work = |job: &Job| job.out.len() / job.matrix.rows() + 1;
     let total: usize = jobs.iter().map(|job| job.matrix.rows() * work(job)).sum();
-    let per_task = total.div_ceil(rayon::current_num_threads() * TASKS_PER_THREAD);
-    let tasks: Vec<_> = (jobs.into_iter())
-        .flat_map(|job| {
+    let per_task = (total.div_ceil(crew.threads() * CREW_TASKS_PER_THREAD)).max(TASK_WORK);
+    let mut tasks = Vec::new();
+    let matrices: Vec<(Matrix, &Tokens, usize)> = (jobs.into_iter().enumerate())
+        .map(|(j, job)| {
             let rows_per_task = (per_task / work(&job)).max(1);
-            let Job {
-                matrix,
-                tokens,
-                out,
-            } = job;
-            let per_row = out.len() / matrix.rows();
-            let parts = out.chunks_mut(rows_per_task * per_row).enumerate();
-            parts.map(move |(task, out)| (matrix, tokens, task * rows_per_task, per_row, out))
+            let per_row = job.out.len() / job.matrix.rows();
+            let parts = job.out.chunks_mut(rows_per_task * per_row).enumerate();
+            tasks.extend(parts.map(|(task, out)| (j, task * rows_per_task, out)));
+            (job.matrix, job.tokens, per_row)
         })
         .collect();
-    tasks
-        .into_par_iter()
-        .for_each(|(matrix, tokens, first, per_row, out)| {
-            let rows = out.len() / per_row;
-            probes::rows_start(first, rows, rows * matrix.layout.row_bytes);
-            matrix.products(first, tokens, out);
-            probes::rows_done(first);
-        });
+    // Tasks stay small, as each is read from the cache of the thread that made it.
+    crew.for_each(tasks, |(j, first, out)| {
+        let (matrix, tokens, per_row) = matrices[j];
+        let rows = out.len() / per_row;
+        probes::rows_start(first, rows, rows * matrix.layout.row_bytes);
+        matrix.products(first, tokens, out);
+        probes::rows_done(first);
+    });
 }
 
 /// `rows` rows of `cols` values, each row a run of whole blocks of one type.

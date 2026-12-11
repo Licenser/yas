@@ -1,6 +1,7 @@
-use super::{Cpu, ThreadsError, first_of_each_core};
+use super::{Cpu, Crew, ThreadsError, first_of_each_core};
 use proptest::collection::vec;
 use proptest::prelude::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn cpus(ids: &[usize]) -> Vec<Cpu> {
     ids.iter().copied().map(Cpu).collect()
@@ -72,4 +73,47 @@ proptest! {
         let got = first_of_each_core(listed.iter().map(|(_, list)| list.as_str())).unwrap();
         prop_assert_eq!(got, cpus(&expected));
     }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    /// Each item of each job runs once, on a crew of any size, kept awake or asleep, and each job
+    /// is done when its call returns.
+    #[test]
+    fn each_item_runs_once(
+        workers in 0_usize..4,
+        counts in vec(0_usize..200, 1..5),
+        awake in any::<bool>(),
+    ) {
+        let crew = Crew::new(&cpus(&(1..=workers).collect::<Vec<_>>()));
+        let _awake = awake.then(|| crew.awake());
+        for count in counts {
+            let runs: Vec<AtomicUsize> = (0..count).map(|_| AtomicUsize::new(0)).collect();
+            crew.for_each((0..count).collect(), |i| {
+                runs[i].fetch_add(1, Ordering::Relaxed);
+            });
+            prop_assert!(runs.iter().all(|runs| runs.load(Ordering::Relaxed) == 1));
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    /// A map gives each item's value in the items' order, whichever thread ran it.
+    #[test]
+    fn maps_keep_the_items_order(workers in 0_usize..4, items in vec(any::<u32>(), 0..300)) {
+        let crew = Crew::new(&cpus(&(1..=workers).collect::<Vec<_>>()));
+        let doubled = crew.map(items.clone(), |item| u64::from(item) * 2);
+        prop_assert_eq!(doubled, items.iter().map(|&item| u64::from(item) * 2).collect::<Vec<_>>());
+    }
+}
+
+/// A task that panics panics the call that ran it, once the job's other tasks are done.
+#[test]
+#[should_panic(expected = "a task of the crew panicked")]
+fn a_task_that_panics_panics_its_call() {
+    let crew = Crew::new(&cpus(&[1, 2]));
+    crew.for_each((0..64).collect(), |i: usize| assert_ne!(i, 40));
 }

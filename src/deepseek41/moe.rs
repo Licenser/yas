@@ -11,9 +11,9 @@ use crate::gpu::{Bytes, CopyMemory, Gpu, GpuError, GpuMatrix, TokenRows};
 use crate::matrix::Resident;
 use crate::matrix::{Job, Matrix, Tokens, multiply_all};
 use crate::probes;
+use crate::threads::crew;
 use crate::weights::Weights;
 use cudarc::driver::{CudaSlice, CudaView};
-use rayon::prelude::*;
 use std::ptr;
 use std::sync::{Arc, OnceLock};
 
@@ -911,13 +911,15 @@ impl<'a> Moe<'a> {
         if held.is_empty() {
             return Vec::new();
         }
-        let inputs: Vec<Vec<f32>> = held.par_iter().map(|(group, ..)| rows(group)).collect();
-        let prepared: Vec<(Tokens, Option<Tokens>)> = (held.par_iter().zip(&inputs))
-            .map(|((_, [gate, up, _]), x)| {
+        let crew = crew();
+        let inputs: Vec<Vec<f32>> = crew.map(held.iter().collect(), |(group, ..)| rows(group));
+        let prepared: Vec<(Tokens, Option<Tokens>)> = crew.map(
+            held.iter().zip(&inputs).collect(),
+            |((_, [gate, up, _]), x)| {
                 let up = (up.kind() != gate.kind()).then(|| up.prepare(x));
                 (gate.prepare(x), up)
-            })
-            .collect();
+            },
+        );
         let by_row = |matrix: &Matrix, group: &[Pick]| vec![0.0; matrix.rows() * group.len()];
         let mut gates: Vec<Vec<f32>> = held.iter().map(|(g, [gate, ..])| by_row(gate, g)).collect();
         let mut ups: Vec<Vec<f32>> = held.iter().map(|(g, [_, up, _])| by_row(up, g)).collect();
@@ -938,8 +940,9 @@ impl<'a> Moe<'a> {
         });
         multiply_in_memory(jobs.collect());
 
-        let hidden: Vec<Vec<f32>> = (held.par_iter().zip(&gates).zip(&ups))
-            .map(|(((group, [gate, ..]), g), u)| {
+        let hidden: Vec<Vec<f32>> = crew.map(
+            held.iter().zip(&gates).zip(&ups).collect(),
+            |(((group, [gate, ..]), g), u)| {
                 let (rows, tokens) = (gate.rows(), group.len());
                 let mut g = by_token(g, rows, tokens);
                 let weights: Vec<f32> = group.iter().map(|(_, _, weight)| *weight).collect();
@@ -950,11 +953,12 @@ impl<'a> Moe<'a> {
                     self.experts[group[0].0.0].limit,
                 );
                 g
-            })
-            .collect();
-        let prepared: Vec<Tokens> = (held.par_iter().zip(&hidden))
-            .map(|((_, [.., down]), x)| down.prepare(x))
-            .collect();
+            },
+        );
+        let prepared: Vec<Tokens> = crew.map(
+            held.iter().zip(&hidden).collect(),
+            |((_, [.., down]), x)| down.prepare(x),
+        );
         let mut downs: Vec<Vec<f32>> = held.iter().map(|(g, [.., down])| by_row(down, g)).collect();
         let jobs = (held.iter().zip(&prepared)).zip(&mut downs);
         let jobs = jobs.map(|(((_, [.., down]), tokens), out)| Job {

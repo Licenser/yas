@@ -17,6 +17,7 @@ use crate::gpu::{Bytes, CopyMemory, Gpu, GpuError, Lane, Marker, SPAN_ALIGN};
 use crate::matrix::{Matrix, Resident};
 use crate::ops::rms_norm;
 use crate::probes;
+use crate::threads::crew;
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
 use crate::weights::plan::{Plan, Planned, Readers};
@@ -1064,9 +1065,12 @@ impl<'a> Model<'a> {
             .as_ref()
             .map(|n| n.hash(tokens, &mut sequence.lookback));
         let x = match &self.on_gpu {
-            Some(on_gpu) => self
-                .run_on_gpu(on_gpu, tokens, hashes.as_ref(), sequence, ahead)
-                .expect("the GPU runs the blocks"),
+            Some(on_gpu) => {
+                // A single token's layers ask the crew for their host experts in quick succession.
+                let _awake = (tokens.len() == 1).then(|| crew().awake());
+                self.run_on_gpu(on_gpu, tokens, hashes.as_ref(), sequence, ahead)
+                    .expect("the GPU runs the blocks")
+            }
             None => self.run(tokens, hashes.as_ref(), sequence),
         };
         let fed = u32::try_from(tokens.len()).expect("passes fit in u32");

@@ -6,7 +6,12 @@ mod tests;
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::hint::spin_loop;
 use std::io;
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::thread::{self, JoinHandle};
 
 /// A logical CPU, numbered as the kernel numbers it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -23,6 +28,8 @@ pub enum ThreadsError {
     NoCores,
     #[error("cannot start the engine's threads: {0}")]
     Pool(#[from] rayon::ThreadPoolBuildError),
+    #[error("the engine's crew has already started")]
+    Started,
 }
 
 /// The first logical CPU of each physical core this process may run on, but CPU 0's core.
@@ -55,16 +62,19 @@ pub fn engine_cpus() -> Result<Vec<Cpu>, ThreadsError> {
     Ok(cpus)
 }
 
-/// Starts the global thread pool with a worker pinned to each of `cpus`. The calling thread keeps
-/// every CPU the process may use, as do the threads it starts later, which take that CPU mask.
+/// Starts the global thread pool and the [`crew`], each with a thread pinned to each of `cpus`.
+/// The calling thread keeps every CPU the process may use, as do the threads it starts later,
+/// which take that CPU mask.
 ///
 /// # Errors
 ///
-/// [`ThreadsError`] when `cpus` is empty or the pool has already started.
+/// [`ThreadsError`] when `cpus` is empty or the pool or the crew has already started.
 pub fn start(cpus: &[Cpu]) -> Result<(), ThreadsError> {
     if cpus.is_empty() {
         return Err(ThreadsError::NoCores);
     }
+    CREW.set(Crew::new(cpus))
+        .map_err(|_| ThreadsError::Started)?;
     let pinned = cpus.to_vec();
     rayon::ThreadPoolBuilder::new()
         .num_threads(cpus.len())
@@ -114,4 +124,245 @@ fn siblings(text: &str) -> Result<Vec<usize>, ThreadsError> {
         }
     }
     Ok(cpus)
+}
+
+/// The engine's crew, which [`start`] starts; else one on [`engine_cpus`], started at first use.
+static CREW: OnceLock<Crew> = OnceLock::new();
+
+/// The engine's crew.
+pub fn crew() -> &'static Crew {
+    CREW.get_or_init(|| Crew::new(&engine_cpus().unwrap_or_default()))
+}
+
+/// Threads pinned one to a CPU that run a job's tasks together with the thread that asks for it,
+/// looking for jobs between their cores' other threads while kept [`awake`](Crew::awake), and
+/// sleeping otherwise.
+pub struct Crew {
+    shared: Arc<Shared>,
+    workers: Vec<JoinHandle<()>>,
+    /// Held while a job runs, so jobs run one at a time.
+    job: Mutex<()>,
+}
+
+/// A job's tasks, run by index.
+type Task<'a> = &'a (dyn Fn(usize) + Sync);
+
+/// What the crew's threads share, each value often written on a cache line of its own.
+#[derive(Default)]
+struct Shared {
+    /// Counts jobs opened and closed: odd while a job is open.
+    generation: Line<AtomicU64>,
+    /// The open job's tasks: a [`Task`] on the stack of the thread that asked.
+    job: AtomicPtr<()>,
+    /// The open job's count of tasks.
+    count: AtomicUsize,
+    /// The open job's next task to claim.
+    next: Line<AtomicUsize>,
+    /// Workers inside a job, claiming or running its tasks.
+    active: Line<AtomicUsize>,
+    /// Whether a task of the job panicked.
+    panicked: AtomicBool,
+    /// The guards keeping the crew awake.
+    awake: Line<AtomicUsize>,
+    /// Workers waiting on `wake`.
+    sleeping: AtomicUsize,
+    /// Set when the crew ends.
+    stop: AtomicBool,
+    lock: Mutex<()>,
+    wake: Condvar,
+}
+
+/// A value on a cache line of its own, so the crew's threads contend only for what they share.
+#[derive(Default)]
+#[repr(align(128))]
+struct Line<T>(T);
+
+/// Keeps the crew looking for jobs until dropped.
+pub struct Awake<'c>(&'c Crew);
+
+impl Crew {
+    /// A crew of a thread pinned to each of `cpus`.
+    ///
+    /// # Panics
+    ///
+    /// When the system cannot start a thread.
+    #[must_use]
+    pub fn new(cpus: &[Cpu]) -> Self {
+        let shared = Arc::new(Shared::default());
+        let workers = cpus
+            .iter()
+            .map(|&cpu| {
+                let shared = Arc::clone(&shared);
+                thread::Builder::new()
+                    .name(format!("crew-{}", cpu.0))
+                    .spawn(move || {
+                        pin(cpu);
+                        shared.work();
+                    })
+                    .expect("the crew's threads start")
+            })
+            .collect();
+        Crew {
+            shared,
+            workers,
+            job: Mutex::new(()),
+        }
+    }
+
+    /// The threads that run a job: the crew's and the one that asks.
+    #[must_use]
+    pub fn threads(&self) -> usize {
+        self.workers.len() + 1
+    }
+
+    /// Runs `task` on each of `items`, spread over the crew and the calling thread; returns once
+    /// every item is done. Tasks never ask the crew for jobs of their own.
+    ///
+    /// # Panics
+    ///
+    /// When a task panics, once the others are done.
+    pub fn for_each<T: Send>(&self, items: Vec<T>, task: impl Fn(T) + Sync) {
+        let items: Vec<Mutex<Option<T>>> = items
+            .into_iter()
+            .map(|item| Mutex::new(Some(item)))
+            .collect();
+        self.run(items.len(), &|i| {
+            let item = items[i]
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            task(item.expect("each task runs once"));
+        });
+    }
+
+    /// `task` of each of `items`, in their order, each run as [`Crew::for_each`] runs it.
+    ///
+    /// # Panics
+    ///
+    /// As [`Crew::for_each`].
+    pub fn map<T: Send, U: Send>(&self, items: Vec<T>, task: impl Fn(T) -> U + Sync) -> Vec<U> {
+        let mut values: Vec<Option<U>> = items.iter().map(|_| None).collect();
+        let slots = items.into_iter().zip(&mut values).collect();
+        self.for_each(slots, |(item, slot)| *slot = Some(task(item)));
+        values
+            .into_iter()
+            .map(|value| value.expect("each item has its value"))
+            .collect()
+    }
+
+    /// Keeps the crew looking for jobs, for jobs that follow each other closely.
+    #[must_use]
+    pub fn awake(&self) -> Awake<'_> {
+        self.shared.awake.0.fetch_add(1, Ordering::SeqCst);
+        self.shared.wake_all();
+        Awake(self)
+    }
+
+    /// Runs `task(i)` for each `i` below `count`, as [`Crew::for_each`] does.
+    fn run(&self, count: usize, task: Task) {
+        if count == 0 {
+            return;
+        }
+        let _job = self.job.lock().unwrap_or_else(PoisonError::into_inner);
+        let shared = &*self.shared;
+        shared.job.store(
+            std::ptr::from_ref(&task).cast_mut().cast(),
+            Ordering::Relaxed,
+        );
+        shared.count.store(count, Ordering::Relaxed);
+        shared.next.0.store(0, Ordering::Relaxed);
+        shared.panicked.store(false, Ordering::Relaxed);
+        shared.generation.0.fetch_add(1, Ordering::SeqCst);
+        if shared.sleeping.load(Ordering::SeqCst) > 0 {
+            shared.wake_all();
+        }
+        shared.claim();
+        // Closed, the job turns away workers yet to enter it and waits for those inside.
+        shared.generation.0.fetch_add(1, Ordering::SeqCst);
+        while shared.active.0.load(Ordering::SeqCst) > 0 {
+            spin_loop();
+        }
+        assert!(
+            !shared.panicked.load(Ordering::Acquire),
+            "a task of the crew panicked"
+        );
+    }
+}
+
+impl Drop for Crew {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.wake_all();
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for Awake<'_> {
+    fn drop(&mut self) {
+        self.0.shared.awake.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Shared {
+    /// A worker's life: the tasks of each job it finds open, until the crew ends.
+    fn work(&self) {
+        let mut seen = self.generation.0.load(Ordering::Acquire);
+        loop {
+            let latest = self.generation.0.load(Ordering::Acquire);
+            if latest != seen {
+                seen = latest;
+                if latest % 2 == 1 {
+                    self.active.0.fetch_add(1, Ordering::SeqCst);
+                    if self.generation.0.load(Ordering::SeqCst) == latest {
+                        self.claim();
+                    }
+                    self.active.0.fetch_sub(1, Ordering::Release);
+                }
+            } else if self.stop.load(Ordering::Acquire) {
+                return;
+            } else if self.awake.0.load(Ordering::Acquire) > 0 {
+                // The engine's other threads on the core run first, as its jobs wait on them.
+                thread::yield_now();
+            } else {
+                self.sleep(seen);
+            }
+        }
+    }
+
+    /// Waits for a job after `seen`, the crew's waking or its end.
+    fn sleep(&self, seen: u64) {
+        let mut lock = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        self.sleeping.fetch_add(1, Ordering::SeqCst);
+        while self.generation.0.load(Ordering::SeqCst) == seen
+            && self.awake.0.load(Ordering::SeqCst) == 0
+            && !self.stop.load(Ordering::SeqCst)
+        {
+            lock = self.wake.wait(lock).unwrap_or_else(PoisonError::into_inner);
+        }
+        self.sleeping.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// Wakes the workers that sleep.
+    fn wake_all(&self) {
+        let _lock = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        self.wake.notify_all();
+    }
+
+    /// Runs the open job's tasks that are left, one claim at a time.
+    fn claim(&self) {
+        let count = self.count.load(Ordering::Relaxed);
+        // SAFETY: the job's `run` waits for every thread inside it, so its task outlives them.
+        let task = unsafe { *self.job.load(Ordering::Relaxed).cast::<Task>() };
+        loop {
+            let next = self.next.0.fetch_add(1, Ordering::Relaxed);
+            if next >= count {
+                return;
+            }
+            if panic::catch_unwind(AssertUnwindSafe(|| task(next))).is_err() {
+                self.panicked.store(true, Ordering::Release);
+            }
+        }
+    }
 }
