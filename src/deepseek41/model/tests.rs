@@ -1,5 +1,5 @@
 use super::{
-    ExpertPlace, LOCKED_PER_TABLE_BYTE, Model, placement, plan_dense, plan_experts, reaching,
+    ExpertPlace, LOCKED_PER_TABLE_BYTE, Model, kept, placement, plan_dense, plan_experts, reaching,
 };
 use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::{Reference, assert_close};
@@ -370,4 +370,35 @@ fn weights_of_a_type_without_a_gpu_kernel_go_into_memory() {
         gpus_of(&mut placed, matrices(planned), &gpus),
         [None, Some(0)]
     );
+}
+
+proptest! {
+    /// The experts kept are the hottest of those that stream, in order, each memory taking the
+    /// next while it fits in its room and handing the rest to the memory after it.
+    #[test]
+    fn the_hottest_streamed_experts_fill_each_memory_in_turn(
+        sizes in vec(prop::option::of(1_usize..100), 0..40),
+        rooms in vec(0_usize..300, 0..4),
+    ) {
+        let hottest: Vec<(usize, ExpertId)> = (0..sizes.len()).map(|i| (i % 3, ExpertId(i))).collect();
+        let bytes = |_: usize, id: ExpertId| sizes[id.0].map(Bytes);
+        let rooms: Vec<Bytes> = rooms.into_iter().map(Bytes).collect();
+        let memories = kept(&hottest, bytes, &rooms);
+        prop_assert_eq!(memories.len(), rooms.len());
+        let streaming: Vec<(usize, ExpertId)> = (hottest.iter().copied())
+            .filter(|&(layer, id)| bytes(layer, id).is_some())
+            .collect();
+        let taken: Vec<(usize, ExpertId)> = memories.iter().flatten().copied().collect();
+        prop_assert_eq!(&taken[..], &streaming[..taken.len()]);
+        let size = |&(layer, id): &(usize, ExpertId)| bytes(layer, id).unwrap().0;
+        let mut next = 0;
+        for (memory, room) in memories.iter().zip(&rooms) {
+            let used: usize = memory.iter().map(size).sum();
+            prop_assert!(used <= room.0);
+            next += memory.len();
+            if let Some(after) = streaming.get(next) {
+                prop_assert!(used + size(after) > room.0);
+            }
+        }
+    }
 }

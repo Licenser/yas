@@ -3,7 +3,7 @@ use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::{Reference, assert_close, onto};
 use crate::deepseek41::kernels::Kernels;
 use crate::deepseek41::load::Loader;
-use crate::gpu::Gpu;
+use crate::gpu::{Gpu, Lane};
 use crate::tokens::TokenId;
 use crate::weights::read_in;
 use proptest::prelude::*;
@@ -87,7 +87,7 @@ fn lookups_match_the_reference() {
 }
 
 /// The GPU adds each token's Engram value as the reference does, a chunk at a time, with the kv
-/// matrix on the GPU and in memory.
+/// matrix on the GPU and in memory, the rows looked up going over on either lane.
 #[test]
 fn lookups_on_the_gpu_match_the_reference() {
     let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
@@ -98,7 +98,13 @@ fn lookups_on_the_gpu_match_the_reference() {
     let reference = Reference::open("engram.gguf");
     let tokens = tokens(&reference);
     let width = config.hyper.copies * config.dim;
-    for (layer, kv_on_gpu) in [(1, true), (4, true), (1, false)] {
+    let cases = [
+        (1, true, Lane::Copies),
+        (4, true, Lane::Copies),
+        (1, false, Lane::Copies),
+        (1, true, Lane::Work),
+    ];
+    for (layer, kv_on_gpu, lane) in cases {
         let engram = Loader::new(tiny.gguf(), config.clone()).engram(layer, &ngrams);
         let mut engram = engram.unwrap().unwrap();
         read_in(tiny.gguf(), [engram.weights_mut()].into_iter()).unwrap();
@@ -113,7 +119,7 @@ fn lookups_on_the_gpu_match_the_reference() {
             let mut streams = gpu
                 .upload(&input[start * width..(start + chunk) * width])
                 .unwrap();
-            let rows = engram.look_up_on_gpu(&gpu, &hashes).unwrap();
+            let rows = engram.look_up_on_gpu(&gpu, &hashes, lane).unwrap();
             engram
                 .apply_on_gpu(&kernels, &hashes, &rows, &mut streams)
                 .unwrap();
@@ -121,7 +127,7 @@ fn lookups_on_the_gpu_match_the_reference() {
             start += chunk;
         }
         let want = reference.floats(&format!("engram.{layer}.output"));
-        assert_close(&stream, &want, 2e-6, &format!("layer {layer}"));
+        assert_close(&stream, &want, 2e-6, &format!("layer {layer}, {lane:?}"));
     }
 }
 

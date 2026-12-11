@@ -6,7 +6,7 @@ mod tests;
 
 use crate::deepseek41::config::{Config, EngramSizes};
 use crate::deepseek41::kernels::{COPIES, Kernels, THREADS};
-use crate::gpu::{Gpu, GpuError};
+use crate::gpu::{Gpu, GpuError, Lane};
 use crate::matrix::Matrix;
 use crate::ops::{mean_square, sigmoid};
 use crate::tokens::TokenId;
@@ -296,15 +296,23 @@ impl<'a> Engram<'a> {
         }
     }
 
-    /// The table's rows each token of `hashes` looks up, side by side, on `gpu`, copied among its
-    /// copies of matrices.
+    /// The table's rows each token of `hashes` looks up, side by side, on `gpu`, copied on `lane`.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot hold or take them.
-    pub fn look_up_on_gpu(&self, gpu: &Gpu, hashes: &Hashes) -> Result<CudaSlice<f32>, GpuError> {
+    pub fn look_up_on_gpu(
+        &self,
+        gpu: &Gpu,
+        hashes: &Hashes,
+        lane: Lane,
+    ) -> Result<CudaSlice<f32>, GpuError> {
         let len = hashes.layer(self.index).len() * self.table.cols();
-        gpu.copy_filled(len, |out| self.look_up(hashes, out))
+        let fill = |out: &mut [f32]| self.look_up(hashes, out);
+        match lane {
+            Lane::Work => gpu.upload_filled(len, fill),
+            Lane::Copies => gpu.copy_filled(len, fill),
+        }
     }
 
     /// [`Engram::apply`] on the GPU of `kernels`, to `streams` there, of the rows `looked_up`

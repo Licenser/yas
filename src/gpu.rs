@@ -270,6 +270,36 @@ impl CopyMemory {
         let memory = (bytes > 0).then(|| unsafe { gpu.copies.alloc::<u8>(bytes) });
         Ok(Self(memory.transpose()?.map(Arc::new)))
     }
+
+    /// How many bytes it holds.
+    #[must_use]
+    pub fn size(&self) -> Bytes {
+        Bytes(self.0.as_ref().map_or(0, |memory| memory.len()))
+    }
+}
+
+/// Which of a GPU's queues work goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lane {
+    /// The queue of its work.
+    Work,
+    /// The queue of its copies, beside its work.
+    Copies,
+}
+
+/// A point in the queue of a GPU's copies, which it reaches once the copies queued before are done.
+#[derive(Debug)]
+pub struct Marker(CudaEvent);
+
+impl Marker {
+    /// Whether the GPU is past it.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot tell.
+    pub fn reached(&self) -> Result<bool, GpuError> {
+        Ok(self.0.try_is_complete()?)
+    }
 }
 
 /// Two buffers of pinned host memory: the host fills one while the GPU copies out of the other.
@@ -1201,6 +1231,15 @@ impl Gpu {
     /// [`GpuError::Driver`] when the GPU cannot queue the wait.
     pub fn wait_for_copies(&self) -> Result<(), GpuError> {
         Ok(self.stream.join(&self.copies)?)
+    }
+
+    /// A marker after the copies queued so far.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot queue it.
+    pub fn mark_copies(&self) -> Result<Marker, GpuError> {
+        Ok(Marker(self.copies.record_event(STAGED)?))
     }
 
     /// `matrix`'s rows and columns as the kernels take them.

@@ -10,10 +10,10 @@ use crate::deepseek41::engram::{self, Engram, Hashes, Lookback, NgramHash};
 use crate::deepseek41::hyper::{HyperConnection, Mix, collapse, expand_and_collapse};
 use crate::deepseek41::kernels::{COEFFICIENTS, Columns, Kernels, PART_KEYS, PARTS_BYTES};
 use crate::deepseek41::load::{LoadError, Loader, Sublayer};
-use crate::deepseek41::moe::{ExpertId, Moe, Streamed};
+use crate::deepseek41::moe::{ExpertId, Moe, Prefetched, Streamed, prefetch_layers};
 use crate::deepseek41::profile::Profile;
 use crate::gguf::Gguf;
-use crate::gpu::{Bytes, CopyMemory, Gpu, GpuError, SPAN_ALIGN};
+use crate::gpu::{Bytes, CopyMemory, Gpu, GpuError, Lane, Marker, SPAN_ALIGN};
 use crate::matrix::{Matrix, Resident};
 use crate::ops::rms_norm;
 use crate::probes;
@@ -41,6 +41,8 @@ pub struct Model<'a> {
     pass: usize,
     /// With a profile, each layer's experts hottest first.
     ranks: Option<Vec<Vec<ExpertId>>>,
+    /// With a profile, every layer's experts hottest first, for the copies kept between long passes.
+    hottest: Option<Vec<(usize, ExpertId)>>,
 }
 
 /// The kernels that keep each token's residual streams on a GPU between the blocks, and the
@@ -55,16 +57,92 @@ struct OnGpu<'a> {
     /// The norm before the head.
     norm: CudaSlice<f32>,
     eps: f32,
-    copies: Mutex<Copies>,
+    copies: Mutex<Copies<'a>>,
 }
 
 /// GPU memory for the streamed experts: those of a layer and of the layer after copied ahead,
 /// taken in turn, and those a layer's routes pick of the others, which a layer copies only once
-/// the layer before is done.
+/// the layer before is done; between long passes, the copies kept in it.
 #[derive(Debug)]
-struct Copies {
+struct Copies<'a> {
     ahead: [CopyMemory; 2],
     routed: CopyMemory,
+    kept: Option<Kept<'a>>,
+}
+
+/// Copies of the hottest streamed experts, in the memory a long pass copies into, which the short
+/// passes run from until the next long one.
+#[derive(Debug)]
+struct Kept<'a> {
+    /// Each layer's copies.
+    layers: Vec<Prefetched<'a>>,
+    /// Reached once the copies are done.
+    copied: Marker,
+}
+
+/// Of `hottest`, each layer's expert by its share of the picks, hottest first, those `bytes` gives
+/// a size for, in turn into memories of `rooms` bytes: each takes the next while it fits.
+fn kept(
+    hottest: &[(usize, ExpertId)],
+    bytes: impl Fn(usize, ExpertId) -> Option<Bytes>,
+    rooms: &[Bytes],
+) -> Vec<Vec<(usize, ExpertId)>> {
+    let mut streaming = (hottest.iter())
+        .filter_map(|&(layer, id)| Some(((layer, id), bytes(layer, id)?.0)))
+        .peekable();
+    let fill = |room: &Bytes| {
+        let mut left = room.0;
+        let mut memory = Vec::new();
+        while let Some(&(expert, size)) = streaming.peek()
+            && size <= left
+        {
+            left -= size;
+            memory.push(expert);
+            streaming.next();
+        }
+        memory
+    };
+    rooms.iter().map(fill).collect()
+}
+
+/// Where block `i`'s streamed experts come from: those `prefetched` for it, the others copied
+/// into `routed`; else the copies kept in `done`.
+fn streamed<'p, 'g>(
+    prefetched: Option<&'p Prefetched<'g>>,
+    routed: &'p mut CopyMemory,
+    done: Option<&'p Kept<'g>>,
+    i: usize,
+) -> Option<Streamed<'p, 'g>> {
+    match (prefetched, done) {
+        (Some(ahead), _) => Some(Streamed {
+            ahead,
+            routed: Some(routed),
+        }),
+        (None, Some(done)) => Some(Streamed {
+            ahead: &done.layers[i],
+            routed: None,
+        }),
+        (None, None) => None,
+    }
+}
+
+/// The `kept` copies once they are done, so no pass waits for them, and the lane the engrams' rows
+/// take: while the copies go over, the work's, instead of behind them.
+fn done<'k, 'a>(kept: Option<&'k Kept<'a>>) -> Result<(Option<&'k Kept<'a>>, Lane), GpuError> {
+    Ok(match kept {
+        Some(kept) if kept.copied.reached()? => (Some(kept), Lane::Copies),
+        Some(_) => (None, Lane::Work),
+        None => (None, Lane::Copies),
+    })
+}
+
+/// Every layer's experts, hottest first by their share of their layer's picks.
+fn hottest(profile: &Profile, layers: usize, experts: usize) -> Vec<(usize, ExpertId)> {
+    let mut all: Vec<(usize, ExpertId)> = (0..layers)
+        .flat_map(|layer| (0..experts).map(move |e| (layer, ExpertId(e))))
+        .collect();
+    all.sort_by(|a, b| profile.share(b.0, b.1).total_cmp(&profile.share(a.0, a.1)));
+    all
 }
 
 impl<'a> OnGpu<'a> {
@@ -96,6 +174,7 @@ impl<'a> OnGpu<'a> {
                     CopyMemory::new(gpu, bytes[0])?,
                 ],
                 routed: CopyMemory::new(gpu, bytes[1])?,
+                kept: None,
             }),
         })
     }
@@ -483,6 +562,8 @@ impl<'a> Model<'a> {
             unreachable!("the embedding is planned in memory");
         };
         let ranks = profile.map(|profile| ranked(profile, config.layers.len(), config.moe.experts));
+        let hottest =
+            profile.map(|profile| hottest(profile, config.layers.len(), config.moe.experts));
         let on_gpu = (gpus.first())
             .map(|gpu| OnGpu::new(gpu, &blocks, &norm, config.norm_eps, copied))
             .transpose()?;
@@ -496,7 +577,68 @@ impl<'a> Model<'a> {
             on_gpu,
             pass,
             ranks,
+            hottest,
         })
+    }
+
+    /// Lets go of the kept copies before a pass of `tokens` that copies its experts into their
+    /// memory, and keeps copies for the passes of a single token.
+    fn keep_for(
+        &self,
+        gpu: &'a Gpu,
+        tokens: usize,
+        copies: &mut Copies<'a>,
+    ) -> Result<(), GpuError> {
+        let Copies {
+            ahead: [first, second],
+            routed,
+            kept,
+        } = copies;
+        if tokens >= PREFETCH_TOKENS {
+            *kept = None;
+        } else if tokens == 1 && kept.is_none() {
+            *kept = self.keep(gpu, [first, second, routed])?;
+        }
+        Ok(())
+    }
+
+    /// Copies of the hottest experts that stream to `gpu`, by the profile, queued into `memories`
+    /// in turn, as many as each holds.
+    fn keep(
+        &self,
+        gpu: &'a Gpu,
+        memories: [&mut CopyMemory; 3],
+    ) -> Result<Option<Kept<'a>>, GpuError> {
+        let Some(hottest) = &self.hottest else {
+            return Ok(None);
+        };
+        // A copy may start each of an expert's three matrices on an aligned span.
+        let bytes = |layer: usize, id| {
+            let bytes = self.blocks[layer].moe.streamed_bytes(gpu, id)?;
+            Some(Bytes(bytes.0 + 3 * SPAN_ALIGN))
+        };
+        let rooms: Vec<Bytes> = memories.iter().map(|memory| memory.size()).collect();
+        let experts = self.config.moe.experts;
+        let mut layers: Vec<Prefetched> = (self.blocks.iter())
+            .map(|_| Prefetched::none(experts))
+            .collect();
+        for (memory, chosen) in memories.into_iter().zip(kept(hottest, bytes, &rooms)) {
+            let mut ids: Vec<Vec<ExpertId>> = self.blocks.iter().map(|_| Vec::new()).collect();
+            for (layer, id) in chosen {
+                ids[layer].push(id);
+            }
+            let named: Vec<(&Moe, Vec<ExpertId>)> = self
+                .blocks
+                .iter()
+                .map(|block| &block.moe)
+                .zip(ids)
+                .collect();
+            for (layer, copies) in layers.iter_mut().zip(prefetch_layers(gpu, &named, memory)?) {
+                layer.add(copies);
+            }
+        }
+        let copied = gpu.mark_copies()?;
+        Ok(Some(Kept { layers, copied }))
     }
 
     /// The streamed experts of `block` copied ahead of it: with a profile, the hottest
@@ -570,7 +712,7 @@ impl<'a> Model<'a> {
     /// [`Model::run`] with the streams on the GPU of `on_gpu`.
     fn run_on_gpu(
         &self,
-        on_gpu: &OnGpu,
+        on_gpu: &OnGpu<'a>,
         tokens: &[TokenId],
         hashes: Option<&Hashes>,
         sequence: &mut Sequence,
@@ -593,8 +735,15 @@ impl<'a> Model<'a> {
         };
         let mut handoff = GpuHandoff::new(tokens.len());
         let mut next = None;
-        let mut looked_up = LookedUp::new(gpu, &self.blocks, hashes);
         let mut copies = on_gpu.copies.lock().unwrap_or_else(PoisonError::into_inner);
+        self.keep_for(gpu, tokens.len(), &mut copies)?;
+        let Copies {
+            ahead: buffers,
+            routed,
+            kept: copies_kept,
+        } = &mut *copies;
+        let (done, lane) = done(copies_kept.as_ref())?;
+        let mut looked_up = LookedUp::new(gpu, &self.blocks, hashes, lane);
         for (i, (block, [attention_norm, _])) in self.blocks.iter().zip(&on_gpu.norms).enumerate() {
             let tail = reaching(&self.config, block.layer, ahead);
             if tail == 0 {
@@ -615,7 +764,7 @@ impl<'a> Model<'a> {
                 Some(prefetched) => Some(prefetched),
                 None if kept >= PREFETCH_TOKENS => {
                     let ids = self.ahead(gpu, block);
-                    Some(block.moe.prefetch(gpu, ids, &mut copies.ahead[i % 2])?)
+                    Some(block.moe.prefetch(gpu, ids, &mut buffers[i % 2])?)
                 }
                 None => None,
             };
@@ -637,10 +786,7 @@ impl<'a> Model<'a> {
                 Position(sequence.next.0 + skipped),
                 &mut sequence.memory,
                 &mut handoff,
-                prefetched.as_ref().map(|ahead| Streamed {
-                    ahead,
-                    routed: &mut copies.routed,
-                }),
+                streamed(prefetched.as_ref(), routed, done, i),
             )?;
             // The next engram's rows go over before the next layer's experts, which would hold them up.
             looked_up.copy(i + 1)?;
@@ -652,7 +798,7 @@ impl<'a> Model<'a> {
                 next = Some(
                     following
                         .moe
-                        .prefetch(gpu, ids, &mut copies.ahead[(i + 1) % 2])?,
+                        .prefetch(gpu, ids, &mut buffers[(i + 1) % 2])?,
                 );
             }
         }
@@ -883,23 +1029,25 @@ fn reaching(config: &Config, layer: usize, ahead: usize) -> usize {
     }
 }
 
-/// The rows each engram of a pass looks up, on the GPU, copied among the experts' copies ahead of
-/// those of its layer and the layer before.
+/// The rows each engram of a pass looks up, on the GPU, copied on `lane`: among the experts' copies
+/// ahead of those of its layer and the layer before.
 struct LookedUp<'m> {
     gpu: &'m Gpu,
     blocks: &'m [Block<'m>],
     hashes: Option<&'m Hashes>,
+    lane: Lane,
     /// Each block's rows, once their copy is queued.
     rows: Vec<Option<CudaSlice<f32>>>,
 }
 
 impl<'m> LookedUp<'m> {
-    fn new(gpu: &'m Gpu, blocks: &'m [Block<'m>], hashes: Option<&'m Hashes>) -> Self {
+    fn new(gpu: &'m Gpu, blocks: &'m [Block<'m>], hashes: Option<&'m Hashes>, lane: Lane) -> Self {
         let rows = blocks.iter().map(|_| None).collect();
         Self {
             gpu,
             blocks,
             hashes,
+            lane,
             rows,
         }
     }
@@ -910,7 +1058,7 @@ impl<'m> LookedUp<'m> {
         if let (Some(engram), Some(hashes), Some(rows @ None)) =
             (engram, self.hashes, self.rows.get_mut(i))
         {
-            *rows = Some(engram.look_up_on_gpu(self.gpu, hashes)?);
+            *rows = Some(engram.look_up_on_gpu(self.gpu, hashes, self.lane)?);
         }
         Ok(())
     }

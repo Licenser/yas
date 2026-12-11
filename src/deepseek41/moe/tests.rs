@@ -193,7 +193,7 @@ fn layers_streaming_their_experts_give_the_references_outputs() {
             assert_eq!(copies, ids, "layer {i}, choice {c}");
             let streamed = Streamed {
                 ahead: &prefetched,
-                routed: &mut routed,
+                routed: Some(&mut routed),
             };
             let got = moe.apply_on_gpu(&kernels, &input, Some(streamed)).unwrap();
             let got = GPU.download(&got).unwrap();
@@ -240,7 +240,7 @@ fn layers_copied_ahead_together_give_the_references_outputs() {
             .unwrap();
         let streamed = Streamed {
             ahead: prefetched,
-            routed: &mut routed,
+            routed: Some(&mut routed),
         };
         let got = moe.apply_on_gpu(&kernels, &input, Some(streamed)).unwrap();
         let want = reference.floats(&format!("moe.{i}.output"));
@@ -378,7 +378,7 @@ fn streamed_grouped_experts_give_those_on_the_gpu(kind: GgmlType) {
         let prefetched = moe.prefetch(&GPU, ids, &mut ahead).unwrap();
         let streamed = Streamed {
             ahead: &prefetched,
-            routed: &mut routed,
+            routed: Some(&mut routed),
         };
         let got = moe.apply_on_gpu(&kernels, &x, Some(streamed)).unwrap();
         assert_close(
@@ -387,6 +387,47 @@ fn streamed_grouped_experts_give_those_on_the_gpu(kind: GgmlType) {
             1e-5,
             &format!("{kind:?}, choice {c}"),
         );
+    }
+}
+
+/// A layer's experts copied ahead, with no memory for the others its routes pick, run from their
+/// copies for a single token and for many, giving the outputs of experts on the GPU.
+#[test]
+fn experts_copied_ahead_run_from_their_copies_for_any_tokens() {
+    let kernels = Kernels::new(&GPU).unwrap();
+    let mut rng = StdRng::seed_from_u64(11);
+    let (seed, kind) = (12, GgmlType::IQ1_M);
+    let mut kept = grouped_layer(seed, kind);
+    let (always, routed) = kept.weights_mut();
+    for weights in always.chain(routed.flatten()) {
+        onto(weights, &GPU);
+    }
+    let mut moe = grouped_layer(seed, kind);
+    for weights in moe.weights_mut().0 {
+        onto(weights, &GPU);
+    }
+    let bytes: usize = (moe.experts.iter())
+        .flat_map(|expert| expert.in_memory().unwrap())
+        .map(|matrix| matrix.bytes().len() + SPAN_ALIGN)
+        .sum();
+    let mut ahead = CopyMemory::new(&GPU, bytes).unwrap();
+    let prefetched = moe.prefetch(&GPU, moe.streamed(&GPU), &mut ahead).unwrap();
+    let dim = moe.router.project.cols();
+    for tokens in [1, 40] {
+        let x: Vec<f32> = (0..tokens * dim)
+            .map(|_| rng.random_range(-1.0..1.0))
+            .collect();
+        let x = GPU.upload(&x).unwrap();
+        let want = GPU
+            .download(&kept.apply_on_gpu(&kernels, &x, None).unwrap())
+            .unwrap();
+        let streamed = Streamed {
+            ahead: &prefetched,
+            routed: None,
+        };
+        let got = moe.apply_on_gpu(&kernels, &x, Some(streamed)).unwrap();
+        let got = GPU.download(&got).unwrap();
+        assert_close(&got, &want, 1e-5, &format!("{tokens} tokens"));
     }
 }
 

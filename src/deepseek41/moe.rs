@@ -6,7 +6,7 @@ mod tests;
 
 use crate::deepseek41::config;
 use crate::deepseek41::kernels::Kernels;
-use crate::gpu::{CopyMemory, Gpu, GpuError, GpuMatrix, TokenRows};
+use crate::gpu::{Bytes, CopyMemory, Gpu, GpuError, GpuMatrix, TokenRows};
 
 use crate::matrix::Resident;
 use crate::matrix::{Job, Matrix, Tokens, multiply_all};
@@ -383,15 +383,43 @@ pub struct Prefetched<'g> {
     experts: Vec<Option<Expert<'g>>>,
 }
 
+impl Prefetched<'_> {
+    /// No copies, for a layer of `experts` experts.
+    #[must_use]
+    pub fn none(experts: usize) -> Self {
+        Self {
+            experts: (0..experts).map(|_| None).collect(),
+        }
+    }
+
+    /// Takes the copies `other`, of the same layer, holds.
+    pub fn add(&mut self, other: Self) {
+        for (copy, other) in self.experts.iter_mut().zip(other.experts) {
+            if other.is_some() {
+                *copy = other;
+            }
+        }
+    }
+}
+
 /// Where a layer's experts that stream to the GPU come from: copies queued ahead of the layer,
-/// and memory to copy the others its routes pick into.
+/// and memory to copy the others its routes pick into, or each on its own without it.
 #[derive(Debug)]
 pub struct Streamed<'p, 'g> {
     pub ahead: &'p Prefetched<'g>,
-    pub routed: &'p mut CopyMemory,
+    pub routed: Option<&'p mut CopyMemory>,
 }
 
 impl<'a> Moe<'a> {
+    /// The bytes of the matrices of expert `id`, when it streams to `gpu`.
+    #[must_use]
+    pub fn streamed_bytes(&self, gpu: &Gpu, id: ExpertId) -> Option<Bytes> {
+        let expert = &self.experts[id.0];
+        let matrices = expert.in_memory()?;
+        (!expert.is_on(gpu) && expert.streams_to(gpu))
+            .then(|| Bytes(matrices.iter().map(|m| m.bytes().len()).sum()))
+    }
+
     /// The layer's experts that stream to `gpu`.
     pub fn streamed(&self, gpu: &Gpu) -> impl Iterator<Item = ExpertId> {
         (self.experts.iter().enumerate())
@@ -513,7 +541,10 @@ impl<'a> Moe<'a> {
             self.experts.len(),
         );
         let (ahead, routed) = match streamed {
-            Some(Streamed { ahead, routed }) if tokens > 1 => {
+            Some(Streamed {
+                ahead,
+                routed: Some(routed),
+            }) if tokens > 1 => {
                 // The picked experts not copied ahead are copied while the GPU runs the others.
                 let late = (picks.chunk_by(|a, b| a.0 == b.0)).map(|group| group[0].0);
                 let late = late.filter(|id| {
@@ -569,7 +600,7 @@ impl<'a> Moe<'a> {
             self.grouped_on_gpu(kernels, x, &arriving, capacity, on, &mut out)?;
         }
         let mut copies = here.iter().map(|group| {
-            let expert = &self.experts[group[0].0.0];
+            let expert = on(group[0].0);
             // SAFETY: the experts' memory is the model's, which outlives the copies.
             (!expert.is_on(gpu))
                 .then(|| unsafe { expert.copied(gpu) })
@@ -585,7 +616,7 @@ impl<'a> Moe<'a> {
             at = span.end;
             let rows = rows.slice(span.clone());
             let inputs = kernels.gather_rows(x, &rows, dim)?;
-            let expert = copy.as_ref().unwrap_or(&self.experts[group[0].0.0]);
+            let expert = copy.as_ref().unwrap_or_else(|| on(group[0].0));
             let outputs = expert.apply_on_gpu(kernels, &inputs, &weights.slice(span))?;
             kernels.scatter_add_rows(&outputs, &rows, &mut out)?;
         }
