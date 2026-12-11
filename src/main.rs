@@ -13,7 +13,7 @@ use yas::api;
 use yas::cli::Cli;
 use yas::deepseek41::config::{Config, ConfigError};
 use yas::deepseek41::load::LoadError;
-use yas::deepseek41::model::Model;
+use yas::deepseek41::model::{Model, gpu_context};
 use yas::deepseek41::profile::{Profile, ProfileError};
 use yas::engine::{self, Engine, Job, QueueDepth};
 use yas::gguf::{Gguf, GgufError, MetadataError};
@@ -115,7 +115,7 @@ fn start(cli: &Cli, path: &Path) -> Result<(Engine, oneshot::Receiver<()>), Star
     }
     let metadata = gguf.metadata();
     let config = Config::from_metadata(metadata)?;
-    let context = TokenCount(u32::try_from(config.context).unwrap_or(u32::MAX));
+    let context = gpu_context(&config, PASS);
     let tokenizer = Arc::new(Tokenizer::from_metadata(metadata)?);
     let prompter = Prompter::from_metadata(metadata, Arc::clone(&tokenizer), context)?;
     let id = ModelId(metadata.str("general.name")?.to_owned());
@@ -147,7 +147,8 @@ fn start(cli: &Cli, path: &Path) -> Result<(Engine, oneshot::Receiver<()>), Star
         .map_err(StartError::Spawn)?;
     load.recv().map_err(|_| StartError::Stopped)??;
     let seconds = started.elapsed().as_secs_f64();
-    tracing::info!("loaded {} in {seconds:.1} s", engine.model().0);
+    let (model, context) = (&engine.model().0, context.0);
+    tracing::info!("loaded {model} in {seconds:.1} s, for up to {context} tokens a conversation");
     Ok((engine, gone))
 }
 
