@@ -1293,7 +1293,7 @@ impl Gpu {
             // SAFETY: the memory is `len` values of the stream's, after the work that used it.
             Some(at) => unsafe { stream.upgrade_device_ptr(at, len) },
             // SAFETY: the caller writes each value before reading it.
-            None => unsafe { stream.alloc(len) }?,
+            None => retrying(|| unsafe { stream.alloc(len) }, || self.hand_back())?,
         };
         Ok(self.buffer(slice))
     }
@@ -1341,6 +1341,20 @@ impl Gpu {
         let mut zeros = unsafe { self.alloc_on(&self.stream, len) }?;
         self.stream.memset_zeros(&mut *zeros)?;
         Ok(zeros)
+    }
+
+    /// Hands the memory the passes' pool holds unused back to the GPU, once all its streams' work,
+    /// frees included, is done.
+    fn hand_back(&self) -> Result<(), GpuError> {
+        self.free_spare();
+        self.stream.context().synchronize()?;
+        let mut pool = ptr::null_mut();
+        let device = self.stream.context().cu_device();
+        // SAFETY: the driver writes the device's pool to `pool`.
+        unsafe { sys::cuDeviceGetDefaultMemPool(&raw mut pool, device) }.result()?;
+        // SAFETY: trimming releases only memory no buffer holds.
+        unsafe { sys::cuMemPoolTrimTo(pool, 0) }.result()?;
+        Ok(())
     }
 
     /// Copies `from` to the start of `to`.
@@ -1845,6 +1859,21 @@ impl Gpu {
             }
         }
         Ok(())
+    }
+}
+
+/// Runs `alloc`, and once more after `hand_back` when the GPU is full: a pool's free memory can lie
+/// in pieces too small for a large buffer, yet whole once handed back.
+fn retrying<T>(
+    mut alloc: impl FnMut() -> Result<T, DriverError>,
+    hand_back: impl FnOnce() -> Result<(), GpuError>,
+) -> Result<T, GpuError> {
+    match alloc() {
+        Err(DriverError(sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY)) => {
+            hand_back()?;
+            Ok(alloc()?)
+        }
+        done => Ok(done?),
     }
 }
 

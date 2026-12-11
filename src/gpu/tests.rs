@@ -1,11 +1,12 @@
 use super::{
     Buffer, Bytes, CopyMemory, Gpu, GpuError, GpuMatrix, HALF_GEMM_FROM, INLINE_PIECE,
-    MATRIX_ALIGN, SPAN_ALIGN, STAGE, Timing, TokenRows, monotonic_ns,
+    MATRIX_ALIGN, SPAN_ALIGN, STAGE, Timing, TokenRows, monotonic_ns, retrying,
 };
 use crate::deepseek41::fixture::Reference;
 use crate::gguf::GgmlType;
 use crate::matrix::Matrix;
-use cudarc::driver::{CudaSlice, DevicePtr};
+use cudarc::driver::sys;
+use cudarc::driver::{CudaSlice, DevicePtr, DriverError};
 use half::{bf16, f16};
 use proptest::prelude::*;
 use rand::rngs::StdRng;
@@ -968,4 +969,33 @@ fn filled_uploads_hold_what_they_were_filled_with() {
 fn binary_units_count_bytes() {
     assert_eq!(Bytes::mib(3), Bytes(3 * 1024 * 1024));
     assert_eq!(Bytes::gib(2), Bytes::mib(2048));
+}
+
+/// Allocates with `outcomes` in turn, counting the hand-backs.
+fn retried(mut outcomes: Vec<Result<u32, DriverError>>) -> (Result<u32, GpuError>, usize) {
+    outcomes.reverse();
+    let mut handed = 0;
+    let got = retrying(
+        || outcomes.pop().expect("an outcome per try"),
+        || {
+            handed += 1;
+            Ok(())
+        },
+    );
+    (got, handed)
+}
+
+/// Only a full GPU hands back the pool's unused memory, and then tries once more.
+#[test]
+fn only_a_full_gpu_hands_back_and_tries_once_more() {
+    let full = || DriverError(sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY);
+    let other = || DriverError(sys::CUresult::CUDA_ERROR_INVALID_VALUE);
+    assert!(matches!(retried(vec![Ok(7)]), (Ok(7), 0)));
+    assert!(matches!(retried(vec![Err(full()), Ok(7)]), (Ok(7), 1)));
+    let (twice, handed) = retried(vec![Err(full()), Err(full())]);
+    assert!(matches!(twice, Err(GpuError::Driver(error)) if error == full()));
+    assert_eq!(handed, 1);
+    let (failed, handed) = retried(vec![Err(other())]);
+    assert!(matches!(failed, Err(GpuError::Driver(error)) if error == other()));
+    assert_eq!(handed, 0);
 }
