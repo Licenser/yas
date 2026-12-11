@@ -1,7 +1,8 @@
 use super::{PromptError, Prompter};
 use crate::chat::ChatTemplate;
+use crate::gguf::Value;
 use crate::openai::{Content, Message};
-use crate::tokenizer::fixture::tokenizer;
+use crate::tokenizer::fixture::{metadata, tokenizer};
 use crate::tokens::{TokenCount, TokenId};
 use std::sync::Arc;
 
@@ -54,4 +55,19 @@ fn a_prompt_must_leave_room_for_an_answer() {
         Err(PromptError::TooLong { tokens, context })
             if tokens == TokenCount(length) && context == TokenCount(length)
     ));
+}
+
+#[test]
+fn a_models_metadata_gives_its_template_and_its_sentence_start_and_end() {
+    let template =
+        "{{ bos_token }}{% for m in messages %}{{ m.content }}{% endfor %}{{ eos_token }}";
+    let metadata = metadata(|pairs| {
+        pairs.push(("tokenizer.chat_template", Value::String(template.into())));
+    });
+    let prompter = Prompter::from_metadata(&metadata, Arc::new(tokenizer()), TokenCount(1000));
+    let prompt = prompter.unwrap().prompt(&user("Hello there")).unwrap();
+    // The fixture's sentence start and end.
+    let (bos, eos) = (TokenId(0), TokenId(1));
+    let text = tokenizer().encode("Hello there").unwrap();
+    assert_eq!(prompt, [vec![bos], text, vec![eos]].concat());
 }

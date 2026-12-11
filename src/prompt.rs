@@ -4,6 +4,7 @@
 mod tests;
 
 use crate::chat::{ChatTemplate, TemplateError};
+use crate::gguf::{Metadata, MetadataError, Value};
 use crate::openai::Message;
 use crate::tokenizer::{Tokenizer, TokenizerError};
 use crate::tokens::{TokenCount, TokenId};
@@ -27,6 +28,17 @@ pub enum PromptError {
     },
 }
 
+/// Why a model's metadata gives no prompter.
+#[derive(Debug, thiserror::Error)]
+pub enum PrompterError {
+    #[error(transparent)]
+    Metadata(#[from] MetadataError),
+    #[error("the model's chat template does not compile: {0}")]
+    Template(#[from] TemplateError),
+    #[error("the model's vocabulary holds no token {}", .0.0)]
+    Token(TokenId),
+}
+
 /// Renders conversations with the model's chat template, and tokenizes them.
 pub struct Prompter {
     template: ChatTemplate,
@@ -43,6 +55,29 @@ impl Prompter {
             tokenizer,
             context,
         }
+    }
+
+    /// The prompter of the model whose metadata is `metadata`: its chat template, given the texts
+    /// of `tokenizer`'s sentence start and end.
+    ///
+    /// # Errors
+    ///
+    /// [`PrompterError`] when the metadata lacks the template or the vocabulary, the template does
+    /// not compile, or the vocabulary lacks the sentence start or end.
+    pub fn from_metadata(
+        metadata: &Metadata,
+        tokenizer: Arc<Tokenizer>,
+        context: TokenCount,
+    ) -> Result<Self, PrompterError> {
+        let tokens = metadata.array("tokenizer.ggml.tokens")?;
+        let text = |token: TokenId| match tokens.get(token.0 as usize) {
+            Some(Value::String(text)) => Ok(text.as_str()),
+            _ => Err(PrompterError::Token(token)),
+        };
+        let (bos, eos) = (text(tokenizer.bos())?, text(tokenizer.eos())?);
+        let source = metadata.str("tokenizer.chat_template")?.to_owned();
+        let template = ChatTemplate::new(source, bos, eos)?;
+        Ok(Self::new(template, tokenizer, context))
     }
 
     /// The tokens of `messages`, ending where the assistant's answer begins.
