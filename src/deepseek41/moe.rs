@@ -6,6 +6,7 @@ mod tests;
 
 use crate::deepseek41::config;
 use crate::deepseek41::kernels::Kernels;
+use crate::gguf::GgmlType;
 use crate::gpu::{
     Buffer, Bytes, CopyMemory, Download, Gpu, GpuError, GpuMatrix, TokenRows, int8_row_bytes,
 };
@@ -52,6 +53,11 @@ pub struct Router<'a> {
     scale: f32,
     normalize: bool,
 }
+
+/// The types and shapes of an expert's gate, up and down matrices: experts alike in them can take
+/// each other's places.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shape([(GgmlType, usize, usize); 3]);
 
 /// A gated feed-forward network whose activations are clamped to `limit`, when positive.
 #[derive(Debug)]
@@ -271,12 +277,8 @@ impl<'a> Expert<'a> {
         if !(residents.iter()).all(|resident| gpu.is_locked(resident.matrix().bytes())) {
             return Err(GpuError::Unlocked);
         }
+        assert_eq!(self.shape(), into.shape(), "matrices of one type and shape");
         let leaving = self.matrices_on(gpu).expect("an expert on the GPU");
-        let alike = (residents.iter().zip(leaving)).all(|(resident, on)| {
-            let matrix = resident.matrix();
-            (matrix.kind(), matrix.rows(), matrix.cols()) == (on.kind(), on.rows(), on.cols())
-        });
-        assert!(alike, "matrices of one type and shape");
         let mut scratch = Vec::with_capacity(residents.len());
         for (resident, matrix) in residents.iter().zip(leaving) {
             // SAFETY: the copy reads the model's memory before the copy back after it, on its stream.
@@ -300,6 +302,19 @@ impl<'a> Expert<'a> {
         gpu.synchronize()?;
         drop(scratch);
         Ok(())
+    }
+
+    /// Its matrices' types and shapes.
+    fn shape(&self) -> Shape {
+        let shape = |weights: &Weights| {
+            let kind = match weights {
+                Weights::Host(resident) => resident.matrix().kind(),
+                Weights::Mapped(matrix) => matrix.kind(),
+                Weights::Gpu(_, matrix) => matrix.kind(),
+            };
+            (kind, weights.rows(), weights.cols())
+        };
+        Shape([shape(&self.gate), shape(&self.up), shape(&self.down)])
     }
 
     /// Whether its matrices are in memory, of types `gpu` multiplies, so it can pass through it.
@@ -673,6 +688,12 @@ impl<'a> Moe<'a> {
         into: ExpertId,
     ) -> Result<(), GpuError> {
         self.experts[out.0].trade(gpu, &mut other.experts[into.0])
+    }
+
+    /// Expert `id`'s matrices' types and shapes.
+    #[must_use]
+    pub fn shape(&self, id: ExpertId) -> Shape {
+        self.experts[id.0].shape()
     }
 
     /// The layer's experts that stream to `gpu`.
