@@ -197,13 +197,19 @@ impl Loading {
         };
         let (readers, profile) = (Readers::default(), self.profile.as_ref());
         match Model::load(&self.gguf, self.config, &gpus, readers, PASS, profile) {
-            Ok(model) => {
+            Ok(mut model) => {
                 // Dropped before the model, whose memory takes seconds to free, also in a panic.
                 let _alive = alive;
                 let _ = loaded.send(Ok(()));
                 // Pinned once the load's threads have started, which then keep every CPU.
                 threads::pin(threads::ENGINE_CPU);
-                engine::serve(queue, &model, &self.tokenizer, self.context, self.learned);
+                engine::serve(
+                    queue,
+                    &mut model,
+                    &self.tokenizer,
+                    self.context,
+                    self.learned,
+                );
             }
             Err(err) => {
                 let _ = loaded.send(Err(StartError::Load(err)));

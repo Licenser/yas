@@ -1,7 +1,7 @@
 use super::{
     ExpertPlace, LEAST_KEPT, LOCKED_PER_TABLE_BYTE, MISSES_WITHIN, Model, Recency,
-    even_pass_tokens, fits, kept, pass_tokens, placement, plan_dense, plan_experts, reaching,
-    sequence_tokens,
+    even_pass_tokens, fits, hottest, kept, pass_tokens, placement, plan_dense, plan_experts,
+    ranked, reaching, sequence_tokens,
 };
 use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::{Reference, assert_close};
@@ -243,6 +243,47 @@ fn a_model_on_the_gpu_counts_the_picks_of_the_tokens_each_layer_runs() {
             assert_eq!(picked, ran * config.moe.used, "layer {layer} of {chunks:?}");
         }
     }
+}
+
+/// A profile of `config`'s layers whose counts `picks` gives for each layer and expert.
+fn profile_by(config: &Config, picks: impl Fn(usize, usize) -> u32) -> Profile {
+    let experts = config.moe.experts;
+    let bytes: Vec<u8> = (0..config.layers.len())
+        .flat_map(|layer| (0..experts).map(move |e| (layer, e)))
+        .flat_map(|(layer, e)| picks(layer, e).to_le_bytes())
+        .collect();
+    Profile::from_bytes(&bytes, experts).unwrap()
+}
+
+/// A model placed by a profile takes its lists of the hottest experts from each profile it follows;
+/// one placed without a profile keeps copying every streamed expert ahead.
+#[test]
+fn a_model_takes_its_lists_of_hottest_experts_from_the_profile_it_follows() {
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    let (layers, experts) = (config.layers.len(), config.moe.experts);
+    let placing = profile_by(&config, |_, e| u32::try_from(e).unwrap());
+    let followed = profile_by(&config, |layer, e| {
+        u32::try_from((e * 7 + layer) % experts).unwrap()
+    });
+    let load = |profile| {
+        Model::load(
+            tiny.gguf(),
+            config.clone(),
+            &[],
+            Readers::default(),
+            WHOLE,
+            profile,
+        )
+        .unwrap()
+    };
+    let mut placed = load(Some(&placing));
+    placed.follow(&followed);
+    assert_eq!(placed.ranks, Some(ranked(&followed, layers, experts)));
+    assert_eq!(placed.hottest, Some(hottest(&followed, layers, experts)));
+    let mut bare = load(None);
+    bare.follow(&followed);
+    assert_eq!((bare.ranks, bare.hottest), (None, None));
 }
 
 /// The tiny model's routed experts of its first two layers, in order.

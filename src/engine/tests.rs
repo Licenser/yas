@@ -55,7 +55,7 @@ fn each_job_is_answered_in_a_sequence_of_its_own() {
         events
     });
     drop(jobs);
-    serve(queue, &model.unwrap(), &TOKENIZER, TokenCount(64), None);
+    serve(queue, &mut model.unwrap(), &TOKENIZER, TokenCount(64), None);
     let [first, second] = answers.map(sent);
     assert_eq!(first, second);
     assert!(
@@ -123,12 +123,13 @@ fn each_answers_picks_are_in_the_learned_profiles_file() {
     let tiny = Reference::open("tiny.gguf");
     let (config, context) = (tiny.config(), TokenCount(64));
     let experts = config.moe.experts;
-    let model = Model::load(tiny.gguf(), config, &[], Readers::default(), context, None).unwrap();
+    let mut model =
+        Model::load(tiny.gguf(), config, &[], Readers::default(), context, None).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("learned.bin");
     let (mut learned, _) = Learned::open(&path, None, experts).unwrap();
     let (unlearned, _events) = job();
-    answer(unlearned, &model, &TOKENIZER, context, None);
+    answer(unlearned, &mut model, &TOKENIZER, context, None);
     let picks = model.take_picks();
     assert!(picks.iter().flatten().any(|picks| *picks != Picks(0)));
     let mut learnt = profile(&[], experts);
@@ -140,12 +141,12 @@ fn each_answers_picks_are_in_the_learned_profiles_file() {
         assert_eq!(written, learnt);
     };
     let (alone, _events) = job();
-    answer(alone, &model, &TOKENIZER, context, Some(&mut learned));
+    answer(alone, &mut model, &TOKENIZER, context, Some(&mut learned));
     answered();
     let (jobs, queue) = sync_channel(1);
     let (queued, _events) = job();
     jobs.send(queued).unwrap();
     drop(jobs);
-    serve(queue, &model, &TOKENIZER, context, Some(learned));
+    serve(queue, &mut model, &TOKENIZER, context, Some(learned));
     answered();
 }

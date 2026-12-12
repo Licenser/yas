@@ -171,8 +171,9 @@ impl Learned {
         Ok((Self { profile, path }, placing))
     }
 
-    /// Adds the picks `model` made since the last call to the profile, and writes it to its file.
-    fn learn(&mut self, model: &Model) {
+    /// Adds the picks `model` made since the last call to the profile, writes it to its file, and
+    /// has the model follow it.
+    fn learn(&mut self, model: &mut Model) {
         for (layer, picks) in model.take_picks().iter().enumerate() {
             self.profile.add(layer, picks);
         }
@@ -180,6 +181,7 @@ impl Learned {
             let path = self.path.display();
             tracing::warn!("cannot write the learned profile {path}: {err}");
         }
+        model.follow(&self.profile);
     }
 }
 
@@ -187,7 +189,7 @@ impl Learned {
 /// a job's prompt and answer together, and `learned` learns each answer's picks.
 pub fn serve(
     queue: Receiver<Job>,
-    model: &Model,
+    model: &mut Model,
     tokenizer: &Tokenizer,
     context: TokenCount,
     mut learned: Option<Learned>,
@@ -200,7 +202,7 @@ pub fn serve(
 /// Answers `job` in a new sequence of `model`, whose picks `learned` then learns.
 fn answer(
     job: Job,
-    model: &Model,
+    model: &mut Model,
     tokenizer: &Tokenizer,
     context: TokenCount,
     learned: Option<&mut Learned>,

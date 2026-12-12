@@ -885,6 +885,16 @@ impl<'a> Model<'a> {
         ranked.take(take).copied().collect()
     }
 
+    /// Takes from `profile` the experts long passes copy ahead and the copies kept for single
+    /// tokens, from the next long pass on, when a profile placed the model.
+    pub fn follow(&mut self, profile: &Profile) {
+        let (layers, experts) = (self.config.layers.len(), self.config.moe.experts);
+        if self.ranks.is_some() {
+            self.ranks = Some(ranked(profile, layers, experts));
+            self.hottest = Some(hottest(profile, layers, experts));
+        }
+    }
+
     /// A sequence that holds no tokens yet.
     #[must_use]
     pub fn sequence(&self) -> Sequence {
