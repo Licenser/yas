@@ -945,6 +945,9 @@ struct Q8_0Levels {
 // Rows a block of the single-token int8 kernels multiplies, a warp each.
 constexpr int SINGLE_ROWS = 8;
 
+// The widest token row the single-token int8 kernels stage in shared memory.
+constexpr int STAGED_COLS = 8192;
+
 // Block of `SINGLE_ROWS` warps, a warp per row: the products of the matrix's rows with one token's
 // int8 row `x`, into `out`. Each lane decodes 64 columns a step, every 32nd step, and adds their
 // levels' dot product with the token's, a scale's worth at a time, times both scales.
@@ -952,6 +955,18 @@ template <typename Levels>
 __device__ __forceinline__ void single_products(const typename Levels::Block* w, const uint8_t* x, float* out,
                                                 int rows, int cols) {
     constexpr int SCALE = Levels::SCALE, SCALES = 64 / SCALE;
+    // The IQ types read few weight bytes a level, so the token's levels come from shared memory.
+    constexpr bool STAGE = HasDots<Levels>::value;
+    __shared__ int4 staged[STAGE ? STAGED_COLS / 16 : 1];
+    const bool staging = STAGE && cols <= STAGED_COLS;
+    if (staging) {
+        const int4* from = reinterpret_cast<const int4*>(x);
+        // Each 16 bytes go where a quarter warp's reads fall in distinct banks.
+        for (int c = threadIdx.x; c < cols / 16; c += blockDim.x) {
+            staged[c ^ ((c >> 3) & 3)] = from[c];
+        }
+        __syncthreads();
+    }
     const int row = blockIdx.x * SINGLE_ROWS + threadIdx.x / 32, lane = threadIdx.x % 32;
     if (row >= rows) {
         return;
@@ -966,7 +981,8 @@ __device__ __forceinline__ void single_products(const typename Levels::Block* w,
         int levels[16];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const int4 quad = quads[i];
+            const int c = col / 16 + i;
+            const int4 quad = staging ? staged[c ^ ((c >> 3) & 3)] : quads[i];
             levels[4 * i] = quad.x;
             levels[4 * i + 1] = quad.y;
             levels[4 * i + 2] = quad.z;

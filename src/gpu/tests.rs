@@ -284,7 +284,8 @@ fn single_tokens_of_every_int8_type_are_int8_dot_products() {
         GgmlType::Q6_K,
         GgmlType::Q8_0,
     ];
-    let shapes = [(13, 256), (130, 2304), (9, 5120)];
+    // The last two rows are as wide as the kernels stage a token, and wider.
+    let shapes = [(13, 256), (130, 2304), (9, 5120), (2, 8192), (3, 8448)];
     for (kind, (rows, cols)) in kinds.into_iter().flat_map(|k| shapes.map(|s| (k, s))) {
         assert!(GPU.multiplies_in_int8(kind, 1, cols), "{kind:?} in int8");
         let bytes = drawn(kind, rows, cols, &mut rng);
