@@ -401,6 +401,43 @@ fn pass_tokens(config: &Config, pass: usize, held: usize, left: usize) -> usize 
     largest(pass.min(left), |tokens| fits(config, pass, held, tokens))
 }
 
+/// How many passes of as many tokens as fit read `left` tokens after `held`; none when a token
+/// does not fit.
+fn pass_count(config: &Config, pass: usize, mut held: usize, mut left: usize) -> Option<usize> {
+    let mut count = 0;
+    while left > 0 {
+        let tokens = pass_tokens(config, pass, held, left);
+        if tokens == 0 {
+            return None;
+        }
+        held += tokens;
+        left -= tokens;
+        count += 1;
+    }
+    Some(count)
+}
+
+/// The tokens of the next pass of a sequence on the GPU, `held` fed and `left` to feed: an even
+/// share among the fewest passes that read them, or all that fit where the rest needs as many
+/// after it. A short pass costs about what a long one does.
+fn even_pass_tokens(config: &Config, pass: usize, held: usize, left: usize) -> usize {
+    let most = pass_tokens(config, pass, held, left);
+    if most == left {
+        return most;
+    }
+    let Some(count) = pass_count(config, pass, held, left) else {
+        return most;
+    };
+    let share = left.div_ceil(count);
+    // Later passes hold fewer tokens beside more keys: the share stands when they read the rest.
+    let rest = pass_count(config, pass, held + share, left - share);
+    if rest.is_some_and(|rest| rest < count) {
+        share
+    } else {
+        most
+    }
+}
+
 /// The most tokens a sequence on the GPU holds with room for passes of `pass`: at most `most`.
 fn sequence_tokens(config: &Config, pass: usize, most: usize) -> usize {
     largest(most, |tokens| {
@@ -859,11 +896,11 @@ impl<'a> Model<'a> {
     }
 
     /// The tokens of a sequence's next pass, from position `next` with `left` to feed: on a GPU,
-    /// as many as fit beside the keys they leave.
+    /// an even share among the fewest passes that fit beside the keys they leave.
     fn next_pass(&self, next: Position, left: usize) -> usize {
         let held = next.0 as usize;
         let tokens = match self.on_gpu {
-            Some(_) => pass_tokens(&self.config, self.pass.max(1), held, left),
+            Some(_) => even_pass_tokens(&self.config, self.pass.max(1), held, left),
             None => self.pass.max(1).min(left),
         };
         assert!(tokens > 0, "the sequence fits the model's context");

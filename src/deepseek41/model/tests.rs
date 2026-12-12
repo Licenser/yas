@@ -1,6 +1,7 @@
 use super::{
-    ExpertPlace, LEAST_KEPT, LOCKED_PER_TABLE_BYTE, MISSES_WITHIN, Model, Recency, fits, kept,
-    pass_tokens, placement, plan_dense, plan_experts, reaching, sequence_tokens,
+    ExpertPlace, LEAST_KEPT, LOCKED_PER_TABLE_BYTE, MISSES_WITHIN, Model, Recency,
+    even_pass_tokens, fits, kept, pass_tokens, placement, plan_dense, plan_experts, reaching,
+    sequence_tokens,
 };
 use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::{Reference, assert_close};
@@ -483,5 +484,60 @@ proptest! {
         prop_assert!(held >= LEAST_KEPT);
         prop_assert_eq!(pass_tokens(&TINY, pass, held - 1, 1), 1);
         prop_assert_eq!(pass_tokens(&TINY, pass, held, 1), 0);
+    }
+}
+
+/// The passes `next` cuts `left` tokens into after `held`; none when a token does not fit.
+fn cut(
+    next: impl Fn(&Config, usize, usize, usize) -> usize,
+    pass: usize,
+    mut held: usize,
+    mut left: usize,
+) -> Option<Vec<usize>> {
+    let mut passes = Vec::new();
+    while left > 0 {
+        let tokens = next(&TINY, pass, held, left);
+        if tokens == 0 {
+            return None;
+        }
+        passes.push(tokens);
+        held += tokens;
+        left -= tokens;
+    }
+    Some(passes)
+}
+
+/// A prompt longer than a pass is read in even passes, one that a pass holds in one.
+#[test]
+fn a_prompt_is_cut_into_even_passes() {
+    assert_eq!(cut(even_pass_tokens, 64, 0, 80), Some(vec![40, 40]));
+    assert_eq!(cut(even_pass_tokens, 64, 0, 150), Some(vec![50, 50, 50]));
+    assert_eq!(cut(even_pass_tokens, 64, 0, 64), Some(vec![64]));
+}
+
+proptest! {
+    /// Even passes cost no pass and leave no smaller rest: they read every token in as few passes
+    /// as passes of all that fits, each fits beside the keys it leaves, and the smallest is at
+    /// least the smallest of those. Tokens that do not all fit start as such a pass does.
+    #[test]
+    fn even_passes_are_as_few_and_no_smaller(
+        pass in 1_usize..80,
+        held in 0_usize..6000,
+        left in 1_usize..400,
+    ) {
+        let Some(full) = cut(pass_tokens, pass, held, left) else {
+            let most = pass_tokens(&TINY, pass, held, left);
+            prop_assert_eq!(even_pass_tokens(&TINY, pass, held, left), most);
+            return Ok(());
+        };
+        let even = cut(even_pass_tokens, pass, held, left).expect("passes for all the tokens");
+        prop_assert_eq!(even.iter().sum::<usize>(), left);
+        prop_assert_eq!(even.len(), full.len());
+        let mut at = held;
+        for &tokens in &even {
+            prop_assert!(fits(&TINY, pass, at, tokens));
+            at += tokens;
+        }
+        prop_assert!(even.iter().min() >= full.iter().min());
     }
 }
