@@ -1,7 +1,7 @@
 use super::{
-    Block, ExpertPlace, Held, LEAST_KEPT, LOCKED_PER_TABLE_BYTE, MISSES_WITHIN, Model, Recency,
-    Share, Trade, even_pass_tokens, fits, hottest, kept, pass_tokens, placement, plan_dense,
-    plan_experts, ranked, reaching, sequence_tokens, shares, trades,
+    Block, ExpertPlace, Held, LEAST_KEPT, LOCKED_PER_TABLE_BYTE, MISSES_WITHIN, Model, Move,
+    Recency, Share, even_pass_tokens, fits, hottest, kept, moves, pass_tokens, placement,
+    plan_dense, plan_experts, ranked, reaching, sequence_tokens, shares,
 };
 use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::{Reference, assert_close};
@@ -287,11 +287,10 @@ fn a_model_takes_its_lists_of_hottest_experts_from_the_profile_it_follows() {
     assert_eq!((bare.ranks, bare.hottest), (None, None));
 }
 
-/// A model on the GPU that follows a profile trades its experts there until it holds what a start
-/// placed by the profile holds, layers giving places to others, and still gives the reference's
-/// logits.
+/// A model on the GPU that follows a profile moves its experts until it holds what a start placed by
+/// the profile holds, layers giving room to others, and still gives the reference's logits.
 #[test]
-fn a_model_on_the_gpu_trades_toward_what_a_start_by_the_profile_holds() {
+fn a_model_on_the_gpu_moves_toward_what_a_start_by_the_profile_holds() {
     let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
     let tiny = Reference::open("tiny.gguf");
     let config = tiny.config();
@@ -683,12 +682,12 @@ proptest! {
     }
 }
 
-/// `experts` with each trade of `trades` made.
-fn traded(experts: &[Held], trades: &[Trade]) -> Vec<Held> {
+/// `experts` with each move of `moves` made.
+fn moved(experts: &[Held], moves: &[Move]) -> Vec<Held> {
     let mut after = experts.to_vec();
-    for trade in trades {
+    for step in moves {
         for held in &mut after {
-            if held.expert == trade.out || held.expert == trade.into {
+            if held.expert == step.into || step.out.contains(&held.expert) {
                 held.on = !held.on;
             }
         }
@@ -696,60 +695,74 @@ fn traded(experts: &[Held], trades: &[Trade]) -> Vec<Held> {
     after
 }
 
+/// The bytes of the experts on the GPU among `experts`.
+fn on_bytes(experts: &[Held]) -> usize {
+    let on = experts.iter().filter(|held| held.on);
+    on.filter_map(|held| held.bytes).map(|bytes| bytes.0).sum()
+}
+
 proptest! {
-    /// A plan trades experts on the GPU for experts of their groups in memory: one coming ranks by
-    /// `order` within its group's first as many as the GPU holds of it, one leaving past `stay` of
-    /// them; each expert once, those coming earliest first, at most as many as asked. Once its
-    /// trades are made a new plan finds none, and without a band the GPU holds each group's first;
-    /// of those past the band the last leave first, in a plan of fewer.
+    /// A plan brings onto the GPU the experts that fit in `room` taken in `order`, each that fits
+    /// in what is left, and takes off it experts past them and past `stay` of the room, the last
+    /// first, as few as each coming needs: each expert once, the GPU never past `room`, those coming
+    /// earliest first, at most as many as asked. Once its moves are made a new plan finds none,
+    /// and without a band the GPU holds exactly the experts that fit.
     #[test]
-    fn trades_bring_each_groups_first_experts_onto_the_gpu(
-        (held, order) in vec((0_usize..3, any::<bool>()), 0..48).prop_flat_map(|held| {
+    fn moves_bring_the_first_experts_that_fit_onto_the_gpu(
+        (held, order) in vec((1_usize..4, any::<bool>(), any::<bool>()), 0..48).prop_flat_map(|held| {
             let order: Vec<usize> = (0..held.len()).collect();
             (Just(held), Just(order).prop_shuffle())
         }),
         (part, whole) in (1_usize..4).prop_flat_map(|whole| (whole..=2 * whole, Just(whole))),
         most in 0_usize..12,
+        free in 0_usize..4,
     ) {
         let experts: Vec<Held> = (held.iter().enumerate())
-            .map(|(i, &(group, on))| Held { expert: (i / 8, ExpertId(i % 8)), group, on })
+            .map(|(i, &(size, on, streams))| Held {
+                expert: (i / 8, ExpertId(i % 8)),
+                bytes: (on || streams).then_some(Bytes(size)),
+                on,
+            })
             .collect();
         let index = |expert: (usize, ExpertId)| expert.0 * 8 + expert.1.0;
+        let size = |i: usize| experts[i].bytes.map_or(0, |bytes| bytes.0);
+        let room = on_bytes(&experts) + free;
         let stay = Share { part, whole };
-        let all = trades(&experts, &order, stay, usize::MAX);
-        let some = trades(&experts, &order, stay, most);
+        let all = moves(&experts, &order, Bytes(room), stay, usize::MAX);
+        let some = moves(&experts, &order, Bytes(room), stay, most);
         prop_assert_eq!(&some[..], &all[..most.min(all.len())]);
-        let (mut rank, mut ranked, mut holds) = (vec![0; experts.len()], [0; 3], [0; 3]);
-        for &i in &order {
-            rank[i] = ranked[experts[i].group];
-            ranked[experts[i].group] += 1;
-            holds[experts[i].group] += usize::from(experts[i].on);
+        let (mut fits, mut end, mut left) = (vec![false; experts.len()], vec![0; experts.len()], room);
+        let mut before = 0;
+        for &i in order.iter().filter(|&&i| experts[i].bytes.is_some()) {
+            fits[i] = size(i) <= left;
+            left -= if fits[i] { size(i) } else { 0 };
+            before += size(i);
+            end[i] = before;
         }
-        let mut moved = BTreeSet::new();
-        for trade in &all {
-            let (out, into) = (&experts[index(trade.out)], &experts[index(trade.into)]);
-            prop_assert!(out.on && !into.on && out.group == into.group);
-            prop_assert!(rank[index(trade.into)] < holds[into.group]);
-            prop_assert!(rank[index(trade.out)] >= stay.of(holds[out.group]));
-            prop_assert!(moved.insert(trade.out) && moved.insert(trade.into));
+        let (mut seen, mut bytes) = (BTreeSet::new(), on_bytes(&experts));
+        for step in &all {
+            let into = index(step.into);
+            prop_assert!(!experts[into].on && fits[into]);
+            prop_assert!(seen.insert(step.into));
+            let mut out = step.out.iter().map(|&expert| index(expert)).peekable();
+            while let Some(i) = out.next() {
+                prop_assert!(experts[i].on && !fits[i] && end[i] > stay.of(room));
+                prop_assert!(seen.insert(experts[i].expert));
+                bytes -= size(i);
+                prop_assert!(out.peek().is_none() || bytes + size(into) > room);
+            }
+            bytes += size(into);
+            prop_assert!(bytes <= room);
         }
         let place = |expert| order.iter().position(|&i| i == index(expert));
-        prop_assert!(all.iter().map(|trade| place(trade.into)).is_sorted());
-        let left: BTreeSet<(usize, ExpertId)> = some.iter().map(|trade| trade.out).collect();
-        for (i, held) in experts.iter().enumerate() {
-            let past = held.on && rank[i] >= stay.of(holds[held.group]);
-            let earlier = |trade: &Trade| {
-                let out = index(trade.out);
-                experts[out].group == held.group && rank[out] < rank[i]
-            };
-            let stays = past && !left.contains(&held.expert);
-            prop_assert!(!stays || !some.iter().any(earlier), "{:?} stays", held.expert);
-        }
-        prop_assert_eq!(trades(&traded(&experts, &all), &order, stay, usize::MAX), Vec::new());
+        prop_assert!(all.iter().map(|step| place(step.into)).is_sorted());
+        let leaving = all.iter().flat_map(|step| step.out.iter().map(|&out| place(out)));
+        prop_assert!(leaving.collect::<Vec<_>>().is_sorted_by(|a, b| a > b));
+        prop_assert_eq!(moves(&moved(&experts, &all), &order, Bytes(room), stay, usize::MAX), Vec::new());
         let whole = Share { part: 1, whole: 1 };
-        let after = traded(&experts, &trades(&experts, &order, whole, usize::MAX));
+        let after = moved(&experts, &moves(&experts, &order, Bytes(room), whole, usize::MAX));
         for (i, held) in after.iter().enumerate() {
-            prop_assert_eq!(held.on, rank[i] < holds[held.group]);
+            prop_assert_eq!(held.on, fits[i], "{}", i);
         }
     }
 }

@@ -13,7 +13,7 @@ use crate::deepseek41::hyper::{
 use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Columns, Kernels, PART_KEYS, PARTS_BYTES};
 use crate::deepseek41::load::{LoadError, Loader, Sublayer};
 use crate::deepseek41::moe::{
-    Expert, ExpertId, Moe, Picks, Prefetched, Shape, Streamed, prefetch_layers,
+    Expert, ExpertId, Moe, MoveError, Picks, Prefetched, Spare, Streamed, prefetch_layers,
 };
 use crate::deepseek41::profile::Profile;
 use crate::gguf::Gguf;
@@ -50,6 +50,15 @@ pub struct Model<'a> {
     ranks: Option<Vec<Vec<ExpertId>>>,
     /// With a profile, every layer's experts hottest first, for the copies kept between long passes.
     hottest: Option<Vec<(usize, ExpertId)>>,
+    following: Following,
+}
+
+/// What following profiles keeps between calls: the bytes of the experts on the first GPU at the
+/// first call, which bound those it holds after, and the places in memory of those that left it.
+#[derive(Debug, Default)]
+struct Following {
+    room: Option<Bytes>,
+    spare: Spare,
 }
 
 /// The kernels that keep each token's residual streams on a GPU between the blocks, and the
@@ -619,66 +628,69 @@ fn ranked(shares: &[Vec<f64>]) -> Vec<Vec<ExpertId>> {
     shares.iter().map(ranked).collect()
 }
 
-/// The most experts [`Model::follow`] trades, which bounds its copies between answers.
-const SWAPS: usize = 256;
+/// The most experts [`Model::follow`] brings onto the GPU, which bounds its copies between answers.
+const MOVES: usize = 256;
 
-/// The share of the places of its group on the GPU within whose count by rank an expert there
-/// keeps its place, so that experts ranked near the edge stay where they are.
+/// The share of the GPU's room for experts within which, by order, an expert there keeps its
+/// place, so that experts near the edge stay where they are.
 const STAY: Share = Share { part: 5, whole: 4 };
 
-/// An expert of the model, its layer and its id there, the group of experts whose places it can
-/// take, and whether it is on the GPU.
+/// An expert of the model, its layer and its id there, its bytes when it is on the GPU or can come
+/// onto it, and whether it is on the GPU.
 #[derive(Clone, Copy, Debug)]
 struct Held {
     expert: (usize, ExpertId),
-    group: usize,
+    bytes: Option<Bytes>,
     on: bool,
 }
 
-/// A trade of the places of an expert on the GPU, `out`, and one of its group in memory, `into`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Trade {
-    out: (usize, ExpertId),
+/// Experts that leave the GPU, `out`, to make room for one that comes onto it, `into`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Move {
+    out: Vec<(usize, ExpertId)>,
     into: (usize, ExpertId),
 }
 
-/// The trades, at most `most`, that bring onto the GPU each group's first of `experts` by `order`,
-/// as many as the GPU holds of the group: one in memory among them for one on the GPU past `stay`
-/// of them, the last first, those coming earliest in `order` first.
-fn trades(experts: &[Held], order: &[usize], stay: Share, most: usize) -> Vec<Trade> {
-    let groups = (experts.iter())
-        .map(|held| held.group + 1)
-        .max()
-        .unwrap_or(0);
-    let mut holds = vec![0; groups];
-    for held in experts.iter().filter(|held| held.on) {
-        holds[held.group] += 1;
-    }
-    let mut ranked = vec![0; groups];
-    let (mut coming, mut leaving) = (vec![Vec::new(); groups], vec![Vec::new(); groups]);
-    for (place, &i) in order.iter().enumerate() {
-        let Held { group, on, .. } = experts[i];
-        let rank = ranked[group];
-        ranked[group] += 1;
-        if !on && rank < holds[group] {
-            coming[group].push((place, i));
-        } else if on && rank >= stay.of(holds[group]) {
-            leaving[group].push(i);
+/// The moves, at most `most`, that bring onto the GPU the first of `experts` by `order` that fit in
+/// its `room`, each that fits in what is left: the experts there that are not among them and end
+/// past `stay` of the room leave, the last first, as many as each coming one needs.
+fn moves(experts: &[Held], order: &[usize], room: Bytes, stay: Share, most: usize) -> Vec<Move> {
+    let size = |i: usize| experts[i].bytes.map_or(0, |bytes| bytes.0);
+    let (mut left, mut end) = (room.0, 0);
+    let (mut coming, mut leaving) = (Vec::new(), Vec::new());
+    for &i in order.iter().filter(|&&i| experts[i].bytes.is_some()) {
+        let fits = size(i) <= left;
+        if fits {
+            left -= size(i);
+        }
+        end += size(i);
+        if fits && !experts[i].on {
+            coming.push(i);
+        } else if !fits && experts[i].on && end > stay.of(room.0) {
+            leaving.push(i);
         }
     }
-    let mut trades: Vec<(usize, Trade)> = (coming.iter().zip(&leaving))
-        .flat_map(|(coming, leaving)| coming.iter().zip(leaving.iter().rev()))
-        .map(|(&(place, into), &out)| {
-            let (out, into) = (experts[out].expert, experts[into].expert);
-            (place, Trade { out, into })
-        })
-        .collect();
-    trades.sort_by_key(|&(place, _)| place);
-    trades
-        .into_iter()
-        .take(most)
-        .map(|(_, trade)| trade)
-        .collect()
+    let held: usize = (0..experts.len())
+        .filter(|&i| experts[i].on)
+        .map(size)
+        .sum();
+    let mut free = room.0.saturating_sub(held);
+    let mut leaving = leaving.into_iter().rev();
+    let mut moves = Vec::new();
+    for into in coming.into_iter().take(most) {
+        let mut out = Vec::new();
+        while free < size(into) {
+            let Some(i) = leaving.next() else {
+                return moves;
+            };
+            free += size(i);
+            out.push(experts[i].expert);
+        }
+        free -= size(into);
+        let into = experts[into].expert;
+        moves.push(Move { out, into });
+    }
+    moves
 }
 
 /// Where an expert's matrices go, and the copy a later GPU, by its index, keeps of one that
@@ -883,6 +895,7 @@ impl<'a> Model<'a> {
             pass,
             ranks,
             hottest,
+            following: Following::default(),
         })
     }
 
@@ -979,9 +992,9 @@ impl<'a> Model<'a> {
     }
 
     /// Takes from `profile` the experts long passes copy ahead and the copies kept for single
-    /// tokens, from the next long pass on, when a profile placed the model; and trades up to
-    /// [`SWAPS`] experts on the first GPU for others in memory, toward what a start placed by
-    /// `profile` holds. Gives how many it traded.
+    /// tokens, from the next long pass on, when a profile placed the model; and moves up to
+    /// [`MOVES`] experts onto the first GPU, others off it, toward what a start placed by `profile`
+    /// holds, within the bytes its experts took at the first call. Gives how many it moved on.
     pub fn follow(&mut self, profile: &Profile) -> usize {
         let (layers, experts) = (self.config.layers.len(), self.config.moe.experts);
         if self.ranks.is_some() {
@@ -993,63 +1006,64 @@ impl<'a> Model<'a> {
             return 0;
         };
         let held = self.held(gpu);
+        let on = held
+            .iter()
+            .filter(|held| held.on)
+            .filter_map(|held| held.bytes);
+        let held_bytes = Bytes(on.map(|bytes| bytes.0).sum());
+        let room = *self.following.room.get_or_insert(held_bytes);
         let owners: Vec<(usize, ExpertId)> = held.iter().map(|held| held.expert).collect();
         let order = placement(&self.config, Some(profile), &owners, self.pass);
-        let wanted = trades(&held, &order, STAY, usize::MAX);
-        let mut traded = 0;
-        for &trade in wanted.iter().take(SWAPS) {
-            if let Err(err) = self.trade(gpu, trade) {
-                tracing::warn!("cannot swap experts on the GPU: {err}");
+        let wanted = moves(&held, &order, room, STAY, usize::MAX);
+        let (mut came, mut went) = (0, 0);
+        for step in wanted.iter().take(MOVES) {
+            let made = self.make(gpu, step);
+            went += made.0;
+            if let Err(err) = made.1 {
+                tracing::warn!("cannot move experts between the GPU and memory: {err}");
                 break;
             }
-            traded += 1;
+            came += 1;
         }
-        if traded > 0 {
-            let left = wanted.len() - traded;
-            tracing::info!("swapped {traded} experts onto the GPU, {left} more wanted");
+        if came > 0 {
+            let (more, mapped) = (wanted.len() - came, self.following.spare.mapped().0 >> 20);
+            tracing::info!(
+                "moved {came} experts onto the GPU and {went} off it, {more} more wanted; \
+                 {mapped} MiB mapped for experts off it"
+            );
         }
-        traded
+        came
     }
 
-    /// The model's experts, layer by layer: those on `gpu` or streaming there grouped by their
-    /// matrices' types and shapes, the others in a group that holds none on it.
+    /// The model's experts, layer by layer, with their bytes when they are on `gpu` or stream there.
     fn held(&self, gpu: &Gpu) -> Vec<Held> {
         let experts = self.config.moe.experts;
-        let mut groups: Vec<Option<Shape>> = Vec::new();
         let mut held = Vec::with_capacity(self.blocks.len() * experts);
         for (layer, block) in self.blocks.iter().enumerate() {
-            let (mut on, mut trades) = (vec![false; experts], vec![false; experts]);
+            let mut on = vec![false; experts];
             for id in block.moe.on(gpu) {
-                (on[id.0], trades[id.0]) = (true, true);
+                on[id.0] = true;
             }
-            for id in block.moe.streamed(gpu) {
-                trades[id.0] = true;
-            }
-            for (e, (on, trades)) in on.into_iter().zip(trades).enumerate() {
-                let shape = trades.then(|| block.moe.shape(ExpertId(e)));
-                let group =
-                    (groups.iter().position(|group| *group == shape)).unwrap_or_else(|| {
-                        groups.push(shape);
-                        groups.len() - 1
-                    });
-                held.push(Held {
-                    expert: (layer, ExpertId(e)),
-                    group,
-                    on,
-                });
-            }
+            held.extend(on.into_iter().enumerate().map(|(e, on)| Held {
+                expert: (layer, ExpertId(e)),
+                bytes: block.moe.bytes(gpu, ExpertId(e)),
+                on,
+            }));
         }
         held
     }
 
-    /// Makes `trade` on `gpu`.
-    fn trade(&mut self, gpu: &'a Gpu, trade: Trade) -> Result<(), GpuError> {
-        let ((from, out), (to, into)) = (trade.out, trade.into);
-        if from == to {
-            return self.blocks[from].moe.swap(gpu, out, into);
+    /// Makes `step` on `gpu`, its experts leaving before its expert comes; gives how many left.
+    fn make(&mut self, gpu: &'a Gpu, step: &Move) -> (usize, Result<(), MoveError>) {
+        let spare = &mut self.following.spare;
+        for (went, &(layer, id)) in step.out.iter().enumerate() {
+            if let Err(err) = self.blocks[layer].moe.evict(gpu, id, spare) {
+                return (went, Err(err));
+            }
         }
-        let [from, to] = (self.blocks.get_disjoint_mut([from, to])).expect("two layers");
-        from.moe.swap_with(gpu, out, &mut to.moe, into)
+        let (layer, id) = step.into;
+        let came = self.blocks[layer].moe.admit(gpu, id, spare);
+        (step.out.len(), came.map_err(MoveError::from))
     }
 
     /// A sequence that holds no tokens yet.

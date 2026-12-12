@@ -20,7 +20,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
-use std::{io, mem, ptr};
+use std::{io, ptr};
 
 /// An expert's index within its layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -53,10 +53,9 @@ pub struct Router<'a> {
     normalize: bool,
 }
 
-/// The types and shapes of an expert's gate, up and down matrices: experts alike in them can take
-/// each other's places.
+/// The types and shapes of an expert's gate, up and down matrices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Shape([(GgmlType, usize, usize); 3]);
+struct Shape([(GgmlType, usize, usize); 3]);
 
 /// Places in memory, page-locked for the GPU, for the matrices of experts that leave it: those
 /// freed by experts that came onto it, and memory mapped when none of a matrix's shape is free.
@@ -337,48 +336,6 @@ impl<'a> Expert<'a> {
     /// Its gate, up and down weights.
     fn weights_mut(&mut self) -> [&mut Weights<'a>; 3] {
         [&mut self.gate, &mut self.up, &mut self.down]
-    }
-
-    /// Trades its place on `gpu` with `into`, in memory that streams there, as [`Moe::swap`].
-    fn trade(&mut self, gpu: &'a Gpu, into: &mut Self) -> Result<(), GpuError> {
-        assert!(
-            into.streams_to(gpu),
-            "an expert in memory that streams to the GPU"
-        );
-        let residents = (into.residents()).map(|residents| residents.map(Resident::clone));
-        let residents = residents.expect("an expert in memory");
-        if !(residents.iter()).all(|resident| gpu.is_locked(resident.matrix().bytes())) {
-            return Err(GpuError::Unlocked);
-        }
-        assert_eq!(self.shape(), into.shape(), "matrices of one type and shape");
-        let leaving = self.matrices_on(gpu).expect("an expert on the GPU");
-        // The GPU memory is taken first, so a GPU that runs out leaves `into`'s bytes as they were.
-        let scratch = (residents.iter())
-            .map(|resident| {
-                // SAFETY: the copy reads the model's memory before the copies back, on its stream.
-                unsafe { gpu.copy_matrix(&resident.matrix()) }
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        for (resident, matrix) in residents.iter().zip(leaving) {
-            // SAFETY: `&mut self` keeps the expert's readers away until the copies are done below.
-            unsafe { gpu.copy_back(matrix, resident.matrix().bytes()) }?;
-        }
-        let mut arrived = Vec::with_capacity(residents.len());
-        let left = self.weights_mut();
-        for ((weights, resident), scratch) in left.into_iter().zip(&residents).zip(&scratch) {
-            let Weights::Gpu(_, old) = mem::replace(weights, Weights::Host(resident.clone()))
-            else {
-                unreachable!("an expert on the GPU");
-            };
-            // SAFETY: the scratch copies stay until the copies are done below.
-            arrived.push(unsafe { gpu.copy_onto(scratch, old) }?);
-        }
-        for (weights, matrix) in into.weights_mut().into_iter().zip(arrived) {
-            *weights = Weights::Gpu(gpu, matrix);
-        }
-        gpu.synchronize()?;
-        drop(scratch);
-        Ok(())
     }
 
     /// Moves it from `gpu` into `places`, as [`Moe::evict`].
@@ -765,43 +722,6 @@ impl<'a> Moe<'a> {
             .map(|(id, _)| ExpertId(id))
     }
 
-    /// Trades the places of expert `out`, on `gpu`, and expert `into`, in memory that streams
-    /// there: each takes the other's memory, by copies on the GPU's stream of copies once the work
-    /// queued so far is done, which are done when this returns.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Unlocked`] when `into`'s memory is not page-locked for the GPUs, which leaves
-    /// both where they were; [`GpuError::Driver`] when the GPU cannot do the copies.
-    ///
-    /// # Panics
-    ///
-    /// When `out` is not on `gpu`, `into` does not stream there, or their matrices differ in type
-    /// or shape.
-    pub fn swap(&mut self, gpu: &'a Gpu, out: ExpertId, into: ExpertId) -> Result<(), GpuError> {
-        let [out, into] = (self.experts.get_disjoint_mut([out.0, into.0])).expect("two experts");
-        out.trade(gpu, into)
-    }
-
-    /// [`Moe::swap`] of expert `out` of this layer with expert `into` of layer `other`.
-    ///
-    /// # Errors
-    ///
-    /// As [`Moe::swap`].
-    ///
-    /// # Panics
-    ///
-    /// As [`Moe::swap`].
-    pub fn swap_with(
-        &mut self,
-        gpu: &'a Gpu,
-        out: ExpertId,
-        other: &mut Self,
-        into: ExpertId,
-    ) -> Result<(), GpuError> {
-        self.experts[out.0].trade(gpu, &mut other.experts[into.0])
-    }
-
     /// Moves expert `id` from `gpu` into memory, into places `spare` gives, by copies on the GPU's
     /// stream of copies once the work queued so far is done, which are done when this returns.
     ///
@@ -839,10 +759,17 @@ impl<'a> Moe<'a> {
         Ok(())
     }
 
-    /// Expert `id`'s matrices' types and shapes.
+    /// Expert `id`'s bytes, when it is on `gpu` or streams there.
     #[must_use]
-    pub fn shape(&self, id: ExpertId) -> Shape {
-        self.experts[id.0].shape()
+    pub fn bytes(&self, gpu: &Gpu, id: ExpertId) -> Option<Bytes> {
+        let expert = &self.experts[id.0];
+        if let Some(on) = expert.matrices_on(gpu) {
+            return Some(Bytes(on.iter().map(|matrix| matrix.bytes().len()).sum()));
+        }
+        let matrices = expert.in_memory().filter(|_| expert.streams_to(gpu))?;
+        Some(Bytes(
+            matrices.iter().map(|matrix| matrix.bytes().len()).sum(),
+        ))
     }
 
     /// The layer's experts that stream to `gpu`.
