@@ -78,6 +78,28 @@ pub fn engram_done(layer: usize) {
     probe!(yas, engram_done, layer);
 }
 
+/// Engram `engram` gathers the `rows` rows of its table that its tokens look up.
+#[inline(always)]
+pub fn look_up_start(engram: usize, rows: usize) {
+    probe!(yas, look_up_start, engram, rows);
+}
+
+#[inline(always)]
+pub fn look_up_done(engram: usize) {
+    probe!(yas, look_up_done, engram);
+}
+
+/// A job reads `rows` rows of engram `engram`'s table into memory ahead of their lookup.
+#[inline(always)]
+pub fn read_ahead_start(engram: usize, rows: usize) {
+    probe!(yas, read_ahead_start, engram, rows);
+}
+
+#[inline(always)]
+pub fn read_ahead_done(engram: usize) {
+    probe!(yas, read_ahead_done, engram);
+}
+
 /// Layer `layer` attends for `tokens` tokens.
 #[inline(always)]
 pub fn attention_start(layer: usize, tokens: usize) {

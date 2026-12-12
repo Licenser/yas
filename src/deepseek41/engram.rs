@@ -9,6 +9,7 @@ use crate::deepseek41::kernels::{COPIES, Kernels, THREADS};
 use crate::gpu::{Buffer, Gpu, GpuError, Lane};
 use crate::matrix::Matrix;
 use crate::ops::{mean_square, sigmoid};
+use crate::probes;
 use crate::tokens::TokenId;
 use crate::weights::Weights;
 use cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg};
@@ -376,14 +377,22 @@ impl<'a> Engram<'a> {
         let rows = hashes.layer(self.index);
         let width = self.table.cols();
         assert_eq!(out.len(), rows.len() * width, "a row for each lookup");
+        probes::look_up_start(self.index, rows.len());
         (rows.par_iter().zip(out.par_chunks_exact_mut(width)))
             .for_each(|(row, out)| self.table.row(*row, out));
+        probes::look_up_done(self.index);
     }
 
     /// Reads the table's rows that the tokens of `hashes` look up into memory, in jobs on `scope`.
     fn read_ahead<'s>(&'s self, hashes: &'s Hashes, scope: &rayon::ScopeFifo<'s>) {
         for rows in hashes.layer(self.index).chunks(ROWS_A_READ) {
-            scope.spawn_fifo(move |_| rows.iter().for_each(|&row| self.table.touch_row(row)));
+            scope.spawn_fifo(move |_| {
+                probes::read_ahead_start(self.index, rows.len());
+                for &row in rows {
+                    self.table.touch_row(row);
+                }
+                probes::read_ahead_done(self.index);
+            });
         }
     }
 }

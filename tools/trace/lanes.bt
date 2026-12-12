@@ -44,6 +44,18 @@ usdt:*:yas:engram_start {
         pid, tid, $t / 1000, $t % 1000, arg0, arg1);
 }
 
+usdt:*:yas:look_up_start {
+    $t = nsecs;
+    printf("{\"ph\":\"B\",\"name\":\"look up\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"engram\":%lld,\"rows\":%lld}},\n",
+        pid, tid, $t / 1000, $t % 1000, arg0, arg1);
+}
+
+usdt:*:yas:read_ahead_start {
+    $t = nsecs;
+    printf("{\"ph\":\"B\",\"name\":\"read ahead\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"engram\":%lld,\"rows\":%lld}},\n",
+        pid, tid, $t / 1000, $t % 1000, arg0, arg1);
+}
+
 usdt:*:yas:attention_start {
     $t = nsecs;
     printf("{\"ph\":\"B\",\"name\":\"attention\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"layer\":%lld,\"tokens\":%lld}},\n",
@@ -89,6 +101,8 @@ usdt:*:yas:read_in_start {
 usdt:*:yas:answer_done,
 usdt:*:yas:forward_done,
 usdt:*:yas:engram_done,
+usdt:*:yas:look_up_done,
+usdt:*:yas:read_ahead_done,
 usdt:*:yas:attention_done,
 usdt:*:yas:moe_done,
 usdt:*:yas:expert_done,
