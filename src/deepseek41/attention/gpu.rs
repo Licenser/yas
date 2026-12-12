@@ -8,10 +8,10 @@ use super::{Attention, Memory, Window};
 use crate::deepseek41::compressor::GpuPending;
 use crate::deepseek41::config::{self, AttentionSizes, Config};
 use crate::deepseek41::indexer::GpuLists;
-use crate::deepseek41::kernels::{Columns, Heads, Kernels, KeyRows, Turn};
+use crate::deepseek41::kernels::{Columns, CompressedRows, Heads, Kernels, KeyRows, Turn};
 use crate::gpu::{Buffer, Bytes, Gpu, GpuError};
 use crate::tokens::Position;
-use cudarc::driver::CudaSlice;
+use cudarc::driver::{CudaSlice, CudaViewMut, DeviceRepr, ValidAsZeroBits};
 
 /// A layer's norms and sinks, copied to the GPU that runs it.
 #[derive(Debug)]
@@ -34,22 +34,22 @@ pub(super) struct GpuKeys {
 #[derive(Clone, Debug)]
 struct Compressed {
     /// What attention reads.
-    keys: Rows,
+    keys: Keys,
     /// What indexers read.
-    index_keys: Rows,
+    index_keys: Rows<f32>,
     pending: GpuPending,
 }
 
-/// Floats a row buffer grows by at the least.
+/// Values a row buffer grows by at the least.
 const LEAST_GROWTH: usize = 1 << 12;
 
-/// The floats a row buffer grows to when it must hold `len`: a quarter more, so a sequence's keys
+/// The values a row buffer grows to when it must hold `len`: a quarter more, so a sequence's keys
 /// stay within a bound of their length however its passes fall.
 pub(super) fn room_for(len: usize) -> usize {
     len + (len / 4).max(LEAST_GROWTH)
 }
 
-/// The floats each compressing layer of `config` keeps on a GPU for a sequence of `tokens`: its
+/// The values each compressing layer of `config` keeps on a GPU for a sequence of `tokens`: its
 /// keys, then its index keys.
 pub(super) fn compressed_floats(config: &Config, tokens: usize) -> impl Iterator<Item = usize> {
     let widths = [config.attention.head_dim, config.indexer.head_dim];
@@ -67,25 +67,28 @@ pub(super) fn compressed_floats(config: &Config, tokens: usize) -> impl Iterator
     rows.flat_map(move |rows| widths.map(|width| rows * width))
 }
 
+/// The most bytes a row buffer of `len` values takes, each counted as an f32, the wider form of
+/// keys: its room, and while it grows, the values it grows from.
+pub(super) fn row_bytes(len: usize) -> usize {
+    (len + room_for(len)) * size_of::<f32>()
+}
+
 /// The most GPU memory a sequence's compressed keys take until it holds `tokens`: each row
-/// buffer's room, and while it grows, the floats it grows from.
+/// buffer's [`row_bytes`], its values counted as f32, the wider form keys take.
 #[must_use]
 pub fn key_bytes(config: &Config, tokens: usize) -> Bytes {
-    let floats: usize = compressed_floats(config, tokens)
-        .map(|len| len + room_for(len))
-        .sum();
-    Bytes(floats * size_of::<f32>())
+    Bytes(compressed_floats(config, tokens).map(row_bytes).sum())
 }
 
 /// Rows on a GPU that a sequence adds to, with room for more.
 #[derive(Clone, Debug)]
-struct Rows {
-    rows: Buffer<f32>,
-    /// How many floats of `rows` hold rows.
+struct Rows<T: DeviceRepr> {
+    rows: Buffer<T>,
+    /// How many values of `rows` hold rows.
     len: usize,
 }
 
-impl Rows {
+impl<T: DeviceRepr + ValidAsZeroBits> Rows<T> {
     fn new(gpu: &Gpu) -> Result<Self, GpuError> {
         Ok(Self {
             rows: gpu.lasting_zeros(1)?,
@@ -93,9 +96,10 @@ impl Rows {
         })
     }
 
-    /// Adds `new` after the rows, growing them on `gpu` when they are full.
-    fn append(&mut self, gpu: &Gpu, new: &CudaSlice<f32>) -> Result<(), GpuError> {
-        let len = self.len + new.len();
+    /// The next `count` values after the rows, to be written, growing them on `gpu` when they are
+    /// full.
+    fn extend(&mut self, gpu: &Gpu, count: usize) -> Result<CudaViewMut<'_, T>, GpuError> {
+        let len = self.len + count;
         if len > self.rows.len() {
             let mut grown = gpu.lasting_zeros(room_for(len))?;
             gpu.copy_into(
@@ -104,19 +108,89 @@ impl Rows {
             )?;
             self.rows = grown;
         }
-        gpu.copy_into(&new.slice(..), &mut self.rows.slice_mut(self.len..len))?;
+        let end = self.len;
         self.len = len;
-        Ok(())
+        Ok(self.rows.slice_mut(end..len))
+    }
+
+    /// How many values the rows hold, their room and the bytes of a value.
+    #[cfg(test)]
+    fn held(&self) -> (usize, usize, usize) {
+        (self.len, self.rows.len(), size_of::<T>())
+    }
+}
+
+impl Rows<f32> {
+    /// Adds `new` after the rows, growing them on `gpu` when they are full.
+    fn append(&mut self, gpu: &Gpu, new: &CudaSlice<f32>) -> Result<(), GpuError> {
+        gpu.copy_into(&new.slice(..), &mut self.extend(gpu, new.len())?)
+    }
+}
+
+/// The keys attention reads of a compressing layer, in the one form its kernels read: f16 for the
+/// tensor cores, converted once as they are added, or f32.
+#[derive(Clone, Debug)]
+enum Keys {
+    Floats(Rows<f32>),
+    Halves(Rows<u16>),
+}
+
+impl Keys {
+    /// Keys in the form the kernels of `kernels` read for heads of `heads`.
+    fn new(kernels: &Kernels, heads: Heads) -> Result<Self, GpuError> {
+        let gpu = kernels.gpu;
+        Ok(if kernels.in_tiles(heads) {
+            Self::Halves(Rows::new(gpu)?)
+        } else {
+            Self::Floats(Rows::new(gpu)?)
+        })
+    }
+
+    /// Adds `new` after the keys, growing them on the GPU of `kernels` when they are full.
+    fn append(&mut self, kernels: &Kernels, new: &CudaSlice<f32>) -> Result<(), GpuError> {
+        match self {
+            Self::Floats(rows) => rows.append(kernels.gpu, new),
+            Self::Halves(rows) => {
+                let mut halves = rows.extend(kernels.gpu, new.len())?;
+                kernels.halves(&new.slice(..), &mut halves)
+            }
+        }
+    }
+
+    /// How many values the keys hold.
+    fn len(&self) -> usize {
+        match self {
+            Self::Floats(rows) => rows.len,
+            Self::Halves(rows) => rows.len,
+        }
+    }
+
+    /// The keys as the kernels read them.
+    fn rows(&self) -> CompressedRows<'_> {
+        match self {
+            Self::Floats(rows) => CompressedRows::Floats(&rows.rows),
+            Self::Halves(rows) => CompressedRows::Halves(&rows.rows),
+        }
+    }
+
+    /// How many values the keys hold, their room and the bytes of a value.
+    #[cfg(test)]
+    fn held(&self) -> (usize, usize, usize) {
+        match self {
+            Self::Floats(rows) => rows.held(),
+            Self::Halves(rows) => rows.held(),
+        }
     }
 }
 
 impl GpuKeys {
-    /// Each compressing layer's rows, keys then index keys: the floats they hold and their room.
+    /// Each compressing layer's rows, keys then index keys: the values they hold, their room and
+    /// the bytes of a value.
     #[cfg(test)]
-    pub(super) fn held(&self) -> Vec<(usize, usize)> {
+    pub(super) fn held(&self) -> Vec<(usize, usize, usize)> {
         let rows = self.compressed.iter().flatten();
-        let held = rows.flat_map(|c| [&c.keys, &c.index_keys]);
-        held.map(|rows| (rows.len, rows.rows.len())).collect()
+        rows.flat_map(|c| [c.keys.held(), c.index_keys.held()])
+            .collect()
     }
 
     /// The keys of `windows` on `gpu`, and room for each layer's compressed rows.
@@ -221,6 +295,12 @@ impl Attention<'_> {
         assert_eq!(x.len(), tokens * dim, "whole tokens");
         assert_eq!(handoff.tokens, tokens, "a handoff per token");
         let rotations = gpu.upload(&self.rope.table(start, tokens))?;
+        let shape = Heads {
+            count: heads,
+            dim: head_dim,
+            rope: rope_dim,
+            scale: self.scale,
+        };
 
         let mut low_rank = self.weights.q_a.apply_on_gpu(gpu, x)?;
         kernels.norm_rows(&mut low_rank, &vectors.q_norm, self.norm_eps)?;
@@ -240,7 +320,7 @@ impl Attention<'_> {
             if let Some(compressor) = &reach.compressor {
                 if on_gpu.compressed[self.layer].is_none() {
                     on_gpu.compressed[self.layer] = Some(Compressed {
-                        keys: Rows::new(gpu)?,
+                        keys: Keys::new(kernels, shape)?,
                         index_keys: Rows::new(gpu)?,
                         pending: compressor.pending_on(gpu)?,
                     });
@@ -249,7 +329,7 @@ impl Attention<'_> {
                 if let Some(groups) =
                     compressor.compress_on_gpu(kernels, x, start, &mut cache.pending)?
                 {
-                    cache.keys.append(gpu, &groups.keys)?;
+                    cache.keys.append(kernels, &groups.keys)?;
                     let indexer = reach.indexer.as_ref().expect("layers that compress index");
                     let index_keys = indexer.keys_on_gpu(kernels, &groups.latents, groups.first)?;
                     cache.index_keys.append(gpu, &index_keys)?;
@@ -258,7 +338,7 @@ impl Attention<'_> {
             if let Some(indexer) = &reach.indexer {
                 let source = on_gpu.compressed[reach.source].as_ref();
                 let source = source.expect("the source compresses first");
-                let count = source.keys.len / head_dim;
+                let count = source.keys.len() / head_dim;
                 let (picks, kept) = indexer.pick_on_gpu(
                     kernels,
                     &low_rank,
@@ -283,16 +363,10 @@ impl Attention<'_> {
             ring: &on_gpu.rings[self.layer],
             window,
             chunk: &keys,
-            compressed: compressed.map(|c| &*c.keys.rows),
+            compressed: compressed.map(|c| c.keys.rows()),
             lists: &lists,
             counts: &counts,
             stride,
-        };
-        let shape = Heads {
-            count: heads,
-            dim: head_dim,
-            rope: rope_dim,
-            scale: self.scale,
         };
         let parts = kernels.attend_grouped(
             &queries,

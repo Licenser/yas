@@ -1350,21 +1350,24 @@ impl Gpu {
         Ok(zeros)
     }
 
-    /// `len` zeroed floats in GPU memory of their own pool, for a buffer that outlasts passes; a full
+    /// `len` zeroed values in GPU memory of their own pool, for a buffer that outlasts passes; a full
     /// GPU waits for the stream's work, then for the passes' pool to hand back its unused memory.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot hold them.
-    pub fn lasting_zeros(&self, len: usize) -> Result<Buffer<f32>, GpuError> {
-        let bytes = len.max(1) * size_of::<f32>();
+    pub fn lasting_zeros<T: DeviceRepr + ValidAsZeroBits>(
+        &self,
+        len: usize,
+    ) -> Result<Buffer<T>, GpuError> {
+        let bytes = len.max(1) * size_of::<T>();
         let at = retrying(
             || self.lasting_memory(bytes),
             || Ok(self.stream.synchronize()?),
             || self.hand_back(),
         )?;
-        // SAFETY: `at` holds `len` floats of the stream's, which the zeroing writes before any read.
-        let mut zeros = unsafe { self.stream.upgrade_device_ptr::<f32>(at, len) };
+        // SAFETY: `at` holds `len` values of the stream's, which the zeroing writes before any read.
+        let mut zeros = unsafe { self.stream.upgrade_device_ptr::<T>(at, len) };
         self.stream.memset_zeros(&mut zeros)?;
         Ok(self.buffer(zeros))
     }

@@ -1,10 +1,10 @@
 use super::gpu::{compressed_floats, room_for};
-use super::{Attention, GpuHandoff, Handoff, Memory};
+use super::{Attention, GpuHandoff, Handoff, Memory, key_bytes};
 use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::fixture::{Reference, assert_close, onto};
 use crate::deepseek41::kernels::Kernels;
 use crate::deepseek41::load::Loader;
-use crate::gpu::Gpu;
+use crate::gpu::{Bytes, Gpu};
 use crate::tokens::Position;
 use crate::weights::read_in;
 use proptest::prelude::*;
@@ -141,8 +141,8 @@ fn layers_on_the_gpu_match_the_reference() {
     assert_matches_the_reference(&run, &config, 1e-6);
 }
 
-/// The GPU keeps each compressing layer's rows of a sequence, keys then index keys, in the floats
-/// `compressed_floats` counts and the room `room_for` gives them.
+/// The GPU keeps each compressing layer's rows of a sequence, keys then index keys, in the values
+/// `compressed_floats` counts and the room `room_for` gives them, within what `key_bytes` counts.
 #[test]
 fn the_gpu_keeps_the_compressed_rows_counted() {
     let tiny = Reference::open("tiny.gguf");
@@ -151,8 +151,11 @@ fn the_gpu_keeps_the_compressed_rows_counted() {
     let tokens = inputs[0].len() / config.dim;
     let (_, memory) = run_keeping(&tiny, &config, &inputs, &[tokens], Some(&GPU));
     let held = memory.gpu.as_ref().expect("keys on the GPU").held();
+    let rows: Vec<_> = held.iter().map(|&(len, room, _)| (len, room)).collect();
     let counted = compressed_floats(&config, tokens).map(|len| (len, room_for(len)));
-    assert_eq!(held, counted.collect::<Vec<_>>());
+    assert_eq!(rows, counted.collect::<Vec<_>>());
+    let bytes = held.iter().map(|(len, room, size)| (len + room) * size);
+    assert!(key_bytes(&config, tokens) >= Bytes(bytes.sum()));
 }
 
 /// Asserts each layer's outputs are within `tolerance` of the reference's, and the picks and

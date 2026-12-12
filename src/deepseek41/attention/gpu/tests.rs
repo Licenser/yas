@@ -1,8 +1,10 @@
-use super::{Rows, room_for};
+use super::{Keys, Rows, room_for, row_bytes};
 use crate::deepseek41::attention::Window;
-use crate::deepseek41::kernels::{Kernels, Picked};
-use crate::gpu::Gpu;
+use crate::deepseek41::kernels::{CompressedRows, Heads, Kernels, KeyRows, Picked};
+use crate::deepseek41::rope::Rope;
+use crate::gpu::{Buffer, Gpu};
 use crate::tokens::Position;
+use cudarc::driver::CudaSlice;
 use proptest::collection::vec;
 use proptest::option;
 use proptest::prelude::*;
@@ -121,5 +123,175 @@ proptest! {
         }
         prop_assert_eq!(rows.len, all.len());
         prop_assert_eq!(&GPU.download(&rows.rows).unwrap()[..all.len()], &all[..]);
+    }
+}
+
+/// The head width and heads of a block of attention on the tensor cores, and the rotated dims.
+const DIM: usize = 512;
+const HEADS: usize = 32;
+const ROPE: usize = 64;
+
+/// Heads `attend_tiles` takes, and heads it does not.
+const TILED: Heads = Heads {
+    count: HEADS,
+    dim: DIM,
+    rope: ROPE,
+    scale: 0.05,
+};
+const UNTILED: Heads = Heads {
+    count: 4,
+    dim: 64,
+    rope: 16,
+    scale: 0.125,
+};
+
+/// A value of `n` within -1 and 1, for keys and queries that differ from one another.
+fn value(n: usize) -> f32 {
+    float(n * 7919 % 2001) / 1000.0 - 1.0
+}
+
+/// All of `values` converted to f16 at once, as a pass converts the f32 rows.
+fn converted(values: &[f32]) -> Buffer<u16> {
+    let floats = GPU.upload(values).unwrap();
+    let mut halves = GPU.zeroed::<u16>(values.len()).unwrap();
+    KERNELS
+        .halves(&floats.slice(..), &mut halves.slice_mut(..))
+        .unwrap();
+    halves
+}
+
+/// The bits of what attention on the tensor cores gives a token whose list names a ring row, its
+/// own key and the first `count` of the compressed rows `halves`.
+fn attended(halves: &CudaSlice<u16>, count: usize) -> Vec<u32> {
+    let pattern = |n: usize| (0..n).map(value).collect::<Vec<f32>>();
+    let queries = GPU.upload(&pattern(HEADS * DIM)).unwrap();
+    let (ring, chunk) = (
+        GPU.upload(&pattern(DIM)).unwrap(),
+        GPU.upload(&pattern(DIM)).unwrap(),
+    );
+    let list: Vec<u32> = (0..u32::try_from(count + 2).unwrap()).collect();
+    let listed = [i32::try_from(list.len()).unwrap()];
+    let (lists, counts) = (GPU.upload(&list).unwrap(), GPU.upload(&listed).unwrap());
+    let rotations = Rope::new(ROPE, 10_000.0, None).table(Position(0), 1);
+    let (rotations, sinks) = (
+        GPU.upload(&rotations).unwrap(),
+        GPU.upload(&[0.0; HEADS]).unwrap(),
+    );
+    let keys = KeyRows {
+        ring: &ring,
+        window: 1,
+        chunk: &chunk,
+        compressed: Some(CompressedRows::Halves(halves)),
+        lists: &lists,
+        counts: &counts,
+        stride: list.len(),
+    };
+    let out = KERNELS
+        .attend_grouped(&queries, &keys, &sinks, &rotations, TILED, false, 1)
+        .unwrap();
+    GPU.download(&out[0])
+        .unwrap()
+        .iter()
+        .map(|v| v.to_bits())
+        .collect()
+}
+
+/// Asserts `keys` hold `host` in their form: in f32 its values, in f16 rows that equal and attend
+/// as all of it converted at once does, to the bit.
+fn assert_kept(keys: &Keys, host: &[f32]) -> Result<(), TestCaseError> {
+    let len = host.len();
+    prop_assert_eq!(keys.len(), len);
+    match keys {
+        Keys::Floats(rows) => prop_assert_eq!(&GPU.download(&rows.rows).unwrap()[..len], host),
+        Keys::Halves(rows) => {
+            let at_once = converted(host);
+            let kept = GPU.download(&rows.rows).unwrap();
+            prop_assert_eq!(&kept[..len], &GPU.download(&at_once).unwrap()[..]);
+            prop_assert_eq!(
+                attended(&rows.rows, len / DIM),
+                attended(&at_once, len / DIM)
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Adds `new` to `keys` and `host`, asserting the keys hold them in no more bytes than
+/// `row_bytes` counts, the values they grow from included.
+fn add(keys: &mut Keys, host: &mut Vec<f32>, new: Vec<f32>) -> Result<(), TestCaseError> {
+    let (_, before, _) = keys.held();
+    keys.append(&KERNELS, &GPU.upload(&new).unwrap()).unwrap();
+    host.extend(new);
+    let (len, after, size) = keys.held();
+    let held = if after == before {
+        after
+    } else {
+        before + after
+    };
+    prop_assert!(held * size <= row_bytes(len), "{held} values for {len}");
+    assert_kept(keys, host)
+}
+
+/// Adds rows of `heads` to keys a pass of `passes` rows at a time, asserting after each that they
+/// are kept; then, from a copy taken after pass `copied`, does the same with other rows on the
+/// copy, and asserts the first keys are still kept.
+fn keep_passes(heads: Heads, passes: &[usize], copied: usize) -> Result<(), TestCaseError> {
+    let mut keys = Keys::new(&KERNELS, heads).unwrap();
+    let mut host = Vec::new();
+    let mut copy = None;
+    for (pass, &rows) in passes.iter().enumerate() {
+        let new = (host.len()..host.len() + rows * heads.dim).map(value);
+        add(&mut keys, &mut host, new.collect())?;
+        if pass == copied {
+            copy = Some((keys.clone(), host.clone()));
+        }
+    }
+    if let Some((mut copy, mut copied)) = copy {
+        for &rows in passes {
+            let new = (copied.len()..copied.len() + rows * heads.dim).map(|n| -value(n + 1));
+            add(&mut copy, &mut copied, new.collect())?;
+        }
+        assert_kept(&keys, &host)?;
+    }
+    Ok(())
+}
+
+/// Keys take the form their kernels read: f16 for heads the tensor cores take, f32 for others.
+#[test]
+fn keys_take_the_form_their_kernels_read() {
+    for heads in [
+        TILED,
+        UNTILED,
+        Heads { count: 64, ..TILED },
+        Heads { count: 16, ..TILED },
+    ] {
+        let halves = matches!(Keys::new(&KERNELS, heads).unwrap(), Keys::Halves(_));
+        assert_eq!(halves, KERNELS.in_tiles(heads), "{heads:?}");
+    }
+}
+
+/// Kept f16 keys attend as converted at once after passes that grow the rows, and on a copy.
+#[test]
+fn kept_halves_attend_after_growth_and_on_a_copy() {
+    assert!(
+        KERNELS.in_tiles(TILED),
+        "a GPU with the tensor cores' kernels"
+    );
+    keep_passes(TILED, &[2, 9, 1, 17], 1).unwrap();
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(8))]
+
+    /// Keys hold what was added in either form, however the rows fall into passes, also on a
+    /// copy: f32 rows the values, f16 rows what converting all of them at once gives, which
+    /// attends to the same floats, as a key's f16 depends on that key alone.
+    #[test]
+    fn kept_keys_hold_their_rows_however_added(
+        heads in proptest::sample::select(vec![TILED, UNTILED]),
+        passes in vec(1_usize..20, 1..6),
+        copied in 0_usize..6,
+    ) {
+        keep_passes(heads, &passes, copied)?;
     }
 }

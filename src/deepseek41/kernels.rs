@@ -225,11 +225,19 @@ pub struct KeyRows<'k> {
     pub window: usize,
     /// The keys of the chunk's own tokens.
     pub chunk: &'k CudaSlice<f32>,
-    pub compressed: Option<&'k CudaSlice<f32>>,
+    pub compressed: Option<CompressedRows<'k>>,
     /// Per token, `stride` row numbers, of which it reads the first `counts[token]`.
     pub lists: &'k CudaSlice<u32>,
     pub counts: &'k CudaSlice<i32>,
     pub stride: usize,
+}
+
+/// Compressed key rows in the one form the kernels read them: f16 where attention runs on the
+/// tensor cores, f32 where it does not.
+#[derive(Clone, Copy, Debug)]
+pub enum CompressedRows<'k> {
+    Floats(&'k CudaSlice<f32>),
+    Halves(&'k CudaSlice<u16>),
 }
 
 /// `n` as the kernels take sizes.
@@ -739,8 +747,8 @@ impl<'g> Kernels<'g> {
     ///
     /// # Panics
     ///
-    /// When heads are wider than [`MOST_DIMS`] or not whole blocks of 32, or the buffers do not
-    /// fit `heads` and a list a token.
+    /// When heads are wider than [`MOST_DIMS`] or not whole blocks of 32, the buffers do not fit
+    /// `heads` and a list a token, or the compressed rows are not in the form its kernel reads.
     pub fn attend(
         &self,
         queries: &CudaSlice<f32>,
@@ -810,8 +818,8 @@ impl<'g> Kernels<'g> {
             .collect()
     }
 
-    /// Whether `attend_tiles` takes heads of `heads`.
-    fn in_tiles(&self, heads: Heads) -> bool {
+    /// Whether `attend_tiles` takes heads of `heads`, and so reads the compressed rows in f16.
+    pub(crate) fn in_tiles(&self, heads: Heads) -> bool {
         self.tiles && heads.dim == TILE_DIMS && heads.count.is_multiple_of(TILE_HEADS)
     }
 
@@ -825,8 +833,9 @@ impl<'g> Kernels<'g> {
     }
 
     /// [`Kernels::attend_grouped`] on the tensor cores in f16, a block a token's 32 heads, over an
-    /// f16 copy of the ring's, the chunk's and the compressed rows in the order the lists number
-    /// them; with `split`, a block a part of `split` keys of a token's, the parts then merged.
+    /// f16 copy of the ring's and the chunk's rows and the compressed rows in f16, in the order
+    /// the lists number them; with `split`, a block a part of `split` keys of a token's, the parts
+    /// then merged.
     #[expect(
         clippy::too_many_arguments,
         reason = "attend's arguments, the groups and the split"
@@ -857,15 +866,6 @@ impl<'g> Kernels<'g> {
         let mut rows = unsafe { self.gpu.unwritten::<u16>(own * heads.dim) }?;
         self.halves(&ring, &mut rows.slice_mut(..ring.len()))?;
         self.halves(&keys.chunk.slice(..), &mut rows.slice_mut(ring.len()..))?;
-        let compressed = keys
-            .compressed
-            .map(|c| {
-                // SAFETY: the halves below write each row.
-                let mut halves = unsafe { self.gpu.unwritten::<u16>(c.len()) }?;
-                self.halves(&c.slice(..), &mut halves.slice_mut(..))?;
-                Ok::<_, GpuError>(halves)
-            })
-            .transpose()?;
         let part = split.unwrap_or(keys.stride).max(1);
         let most_parts = keys.stride.div_ceil(part).max(1);
         let mut parts = split
@@ -894,8 +894,9 @@ impl<'g> Kernels<'g> {
         let null = 0_u64;
         let mut launch = self.gpu.launcher(&self.attend_tiles);
         launch.arg(&out).arg(queries).arg(&rows);
-        match &compressed {
-            Some(compressed) => launch.arg(compressed),
+        match keys.compressed {
+            Some(CompressedRows::Halves(compressed)) => launch.arg(compressed),
+            Some(CompressedRows::Floats(_)) => panic!("tiles read f16 rows"),
             None => launch.arg(&null),
         };
         launch.arg(&own);
@@ -1050,7 +1051,11 @@ impl<'g> Kernels<'g> {
             heads.dim,
         ]
         .map(int);
-        let compressed = keys.compressed.unwrap_or(keys.chunk);
+        let compressed = match keys.compressed {
+            Some(CompressedRows::Floats(compressed)) => compressed,
+            Some(CompressedRows::Halves(_)) => panic!("split attention reads f32 rows"),
+            None => keys.chunk,
+        };
         let head_blocks = u32::try_from(heads.count.div_ceil(8)).expect("heads fit in u32");
         for first in (0..tokens).step_by(launched) {
             let here = launched.min(tokens - first);

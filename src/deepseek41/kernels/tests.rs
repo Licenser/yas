@@ -1,4 +1,4 @@
-use super::{Columns, Heads, IndexHeads, Kernels, KeyRows, Seen, Split, Turn};
+use super::{Columns, CompressedRows, Heads, IndexHeads, Kernels, KeyRows, Seen, Split, Turn};
 use crate::deepseek41::attention::attend;
 use crate::deepseek41::fixture::assert_close;
 use crate::deepseek41::moe::activate;
@@ -176,7 +176,8 @@ impl Case {
     /// What the GPU makes of the case in f32, its work split as `split` gives or as the model's
     /// is; without a split, as the model attends.
     fn on_gpu(&self, round: bool, split: Option<Split>) -> Vec<f32> {
-        self.attended(|keys, queries, sinks, rotations, heads| {
+        let halves = split.is_none() && KERNELS.in_tiles(self.shape());
+        self.attended(halves, |keys, queries, sinks, rotations, heads| {
             let out = match split {
                 Some(split) => {
                     KERNELS.attend_split(queries, keys, sinks, rotations, heads, round, split)
@@ -189,7 +190,8 @@ impl Case {
 
     /// What the GPU makes of the case with the heads in `groups` groups, put back by token.
     fn on_gpu_in_groups(&self, round: bool, groups: usize) -> Vec<f32> {
-        self.attended(|keys, queries, sinks, rotations, heads| {
+        let halves = KERNELS.in_tiles(self.shape());
+        self.attended(halves, |keys, queries, sinks, rotations, heads| {
             let parts = KERNELS
                 .attend_grouped(queries, keys, sinks, rotations, heads, round, groups)
                 .unwrap();
@@ -200,7 +202,7 @@ impl Case {
     /// What the tensor cores make of the case with the heads in `groups` groups, each token's keys
     /// split over blocks of `split` keys or all in one block, put back by token.
     fn on_tiles(&self, round: bool, groups: usize, split: Option<usize>) -> Vec<f32> {
-        self.attended(|keys, queries, sinks, rotations, heads| {
+        self.attended(true, |keys, queries, sinks, rotations, heads| {
             let parts = KERNELS
                 .attend_in_tiles(queries, keys, sinks, rotations, heads, round, groups, split)
                 .unwrap();
@@ -222,9 +224,21 @@ impl Case {
             .collect()
     }
 
-    /// What `attend` makes of the case's buffers on the GPU.
+    /// The case's heads, scaled by their width.
+    fn shape(&self) -> Heads {
+        Heads {
+            count: self.heads,
+            dim: self.head_dim,
+            rope: self.rope,
+            scale: 1.0 / float(self.head_dim).sqrt(),
+        }
+    }
+
+    /// What `attend` makes of the case's buffers on the GPU, the compressed rows in f16 when
+    /// `halves`, else in f32.
     fn attended(
         &self,
+        halves: bool,
         attend: impl FnOnce(
             &KeyRows,
             &CudaSlice<f32>,
@@ -243,8 +257,19 @@ impl Case {
             .iter()
             .map(|l| i32::try_from(l.len()).unwrap())
             .collect();
-        let compressed =
-            (!self.compressed.is_empty()).then(|| GPU.upload(&self.compressed).unwrap());
+        let floats = (!self.compressed.is_empty()).then(|| GPU.upload(&self.compressed).unwrap());
+        let halves = floats.as_ref().filter(|_| halves).map(|floats| {
+            let mut halves = GPU.zeroed::<u16>(floats.len()).unwrap();
+            KERNELS
+                .halves(&floats.slice(..), &mut halves.slice_mut(..))
+                .unwrap();
+            halves
+        });
+        let compressed = match (&floats, &halves) {
+            (_, Some(halves)) => Some(CompressedRows::Halves(halves)),
+            (Some(floats), None) => Some(CompressedRows::Floats(floats)),
+            (None, None) => None,
+        };
         let (ring, chunk) = (
             GPU.upload(&self.ring).unwrap(),
             GPU.upload(&self.chunk).unwrap(),
@@ -254,17 +279,12 @@ impl Case {
             ring: &ring,
             window: self.window,
             chunk: &chunk,
-            compressed: compressed.as_deref(),
+            compressed,
             lists: &lists,
             counts: &counts,
             stride,
         };
-        let heads = Heads {
-            count: self.heads,
-            dim: self.head_dim,
-            rope: self.rope,
-            scale: 1.0 / float(self.head_dim).sqrt(),
-        };
+        let heads = self.shape();
         let rotations = self.rope().table(Position(self.start), self.tokens());
         let (queries, sinks) = (
             GPU.upload(&self.queries).unwrap(),
