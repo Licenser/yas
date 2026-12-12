@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 // The sum of `value` over the warp's lanes, in every lane.
 __device__ __forceinline__ float warp_sum(float value) {
@@ -544,6 +545,15 @@ __device__ __forceinline__ void signed_halves(uint4 grid, __half2 k, __half2 sca
     }
 }
 
+// Seven sign bits and their parity as the eighth, so that an even number are set: ggml's `ksigns_iq2xs`.
+__device__ __forceinline__ uint32_t with_parity(uint32_t signs) { return signs | (__popc(signs) & 1) << 7; }
+
+// `acc` plus the dot product of the levels `x` with four grid bytes, each negated where `signs` has its bit set.
+__device__ __forceinline__ int signed_dot(uint32_t grid, uint32_t signs, int x, int acc) {
+    const uint32_t ones = (signs * 0x00204081u) & 0x01010101u;
+    return __dp4a(static_cast<int>(grid ^ (ones * 0xFFu)), x, __dp4a(static_cast<int>(ones), x, acc));
+}
+
 struct Iq2XxsLevels {
     using Block = BlockIQ2_XXS;
     static constexpr int VALUES = 256;
@@ -578,10 +588,31 @@ struct Iq2XxsLevels {
 #pragma unroll
             for (int l = 0; l < 4; ++l) {
                 const uint64_t grid = iq2xxs_grid[(indices >> (8 * l)) & 0xFF];
-                const uint32_t sign = ksigns_iq2xs[(signs >> (7 * l)) & 127];
+                const uint32_t sign = with_parity((signs >> (7 * l)) & 127);
                 q[8 * i + 2 * l] = signed_bytes(static_cast<uint32_t>(grid), sign & 0xF);
                 q[8 * i + 2 * l + 1] = signed_bytes(static_cast<uint32_t>(grid >> 32), sign >> 4);
             }
+        }
+    }
+    // The dot products of each 32 levels from `col` with the token's levels `x`, and their scales.
+    __device__ static void dots(const Block* blocks, int col, const int (&x)[16], int (&dot)[2], float (&d)[2]) {
+        const Block& block = blocks[col / 256];
+        const float scale = __half2float(block.d) * 0.25f;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const uint16_t* words = block.qs + 4 * ((col % 256) / 32 + i);
+            const uint32_t indices = words[0] | static_cast<uint32_t>(words[1]) << 16;
+            const uint32_t signs = words[2] | static_cast<uint32_t>(words[3]) << 16;
+            d[i] = scale * (0.5f + (signs >> 28));
+            int acc = 0;
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint64_t grid = iq2xxs_grid[(indices >> (8 * l)) & 0xFF];
+                const uint32_t sign = with_parity((signs >> (7 * l)) & 127);
+                acc = signed_dot(static_cast<uint32_t>(grid), sign & 0xF, x[8 * i + 2 * l], acc);
+                acc = signed_dot(static_cast<uint32_t>(grid >> 32), sign >> 4, x[8 * i + 2 * l + 1], acc);
+            }
+            dot[i] = acc;
         }
     }
 };
@@ -623,9 +654,34 @@ struct Iq2XsLevels {
         for (int i = 0; i < 8; ++i) {
             const uint16_t word = block.qs[4 * sub + i];
             const uint64_t grid = iq2xs_grid[word & 511];
-            const uint32_t sign = ksigns_iq2xs[word >> 9];
+            const uint32_t sign = with_parity(word >> 9);
             q[2 * i] = signed_bytes(static_cast<uint32_t>(grid), sign & 0xF);
             q[2 * i + 1] = signed_bytes(static_cast<uint32_t>(grid >> 32), sign >> 4);
+        }
+    }
+    // The dot products of each 16 levels from `col` with the token's levels `x`, and their scales.
+    __device__ static void dots(const Block* blocks, int col, const int (&x)[16], int (&dot)[4], float (&d)[4]) {
+        const Block& block = blocks[col / 256];
+        const int sub = (col % 256) / 32;
+        const float scale = __half2float(block.d) * 0.25f;
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const uint8_t nibbles = block.scales[sub + g / 2];
+            d[g] = scale * (0.5f + (g % 2 ? nibbles >> 4 : nibbles & 0xF));
+        }
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            int acc = 0;
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int i = 2 * h + j;
+                const uint16_t word = block.qs[4 * sub + i];
+                const uint64_t grid = iq2xs_grid[word & 511];
+                const uint32_t sign = with_parity(word >> 9);
+                acc = signed_dot(static_cast<uint32_t>(grid), sign & 0xF, x[2 * i], acc);
+                acc = signed_dot(static_cast<uint32_t>(grid >> 32), sign >> 4, x[2 * i + 1], acc);
+            }
+            dot[h] = acc;
         }
     }
 };
@@ -721,7 +777,46 @@ struct Iq1MLevels {
             }
         }
     }
+    // The dot products of each 16 levels from `col` with the token's levels `x`, and their scales: 8 dot(g, x) ± sum(x).
+    __device__ static void dots(const Block* blocks, int col, const int (&x)[16], int (&dot)[4], float (&d)[4]) {
+        const uint8_t* bytes = reinterpret_cast<const uint8_t*>(blocks + col / 256);
+        const int first = (col % 256) / 32;
+        const uint2 qs = *reinterpret_cast<const uint2*>(bytes + 4 * first);
+        const uint32_t qh = *reinterpret_cast<const uint32_t*>(bytes + 32 + 2 * first);
+        const uint2 sc = *reinterpret_cast<const uint2*>(bytes + 48);
+        const uint32_t bits = (sc.x >> 12 & 0x000F) | (sc.x >> 24 & 0x00F0) | (sc.y >> 4 & 0x0F00) | (sc.y >> 16 & 0xF000);
+        const float scale = __half2float(__ushort_as_half(static_cast<uint16_t>(bits))) * 0.125f;
+        const uint32_t word = (first / 2 < 2 ? sc.x : sc.y) >> (16 * ((first / 2) % 2));
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int s = word >> (6 * i);
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                d[2 * i + h] = scale * (2 * ((s >> (3 * h)) & 7) + 1);
+            }
+            const uint32_t indices = i == 0 ? qs.x : qs.y;
+            int part[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const uint32_t high = qh >> (8 * (2 * i + e / 2));
+                const int index = (indices >> (8 * e) & 0xFF) | ((high << (e % 2 ? 4 : 8)) & 0x700);
+                const uint64_t grid = iq1s_grid[index];
+                const int low = x[8 * i + 2 * e], upper = x[8 * i + 2 * e + 1];
+                const int g = __dp4a(static_cast<int>(grid), low, __dp4a(static_cast<int>(grid >> 32), upper, 0));
+                const int inputs = __dp4a(0x01010101, low, __dp4a(0x01010101, upper, 0));
+                part[e] = 8 * g + (high & (e % 2 ? 0x80 : 0x08) ? -inputs : inputs);
+            }
+            dot[2 * i] = part[0] + part[1];
+            dot[2 * i + 1] = part[2] + part[3];
+        }
+    }
 };
+
+// Whether `Levels` gives a single token's dot products itself, from its grid's values.
+template <typename Levels, typename = void>
+struct HasDots : std::false_type {};
+template <typename Levels>
+struct HasDots<Levels, decltype(void(&Levels::dots))> : std::true_type {};
 
 struct Q5KLevels {
     using Block = BlockQ5_K;
@@ -851,16 +946,26 @@ __device__ __forceinline__ void single_products(const typename Levels::Block* w,
             levels[4 * i + 2] = quad.z;
             levels[4 * i + 3] = quad.w;
         }
-        int q[16];
+        int dots[SCALES];
         float d[SCALES], m[SCALES];
-        Levels::decode(blocks, col, q, d, m);
+        if constexpr (HasDots<Levels>::value) {
+            Levels::dots(blocks, col, levels, dots, d);
+            (void)m;
+        } else {
+            int q[16];
+            Levels::decode(blocks, col, q, d, m);
+#pragma unroll
+            for (int h = 0; h < SCALES; ++h) {
+                dots[h] = 0;
+#pragma unroll
+                for (int k = 0; k < SCALE / 4; ++k) {
+                    dots[h] = __dp4a(q[h * SCALE / 4 + k], levels[h * SCALE / 4 + k], dots[h]);
+                }
+            }
+        }
 #pragma unroll
         for (int h = 0; h < SCALES; ++h) {
-            int dot = 0;
-#pragma unroll
-            for (int k = 0; k < SCALE / 4; ++k) {
-                dot = __dp4a(q[h * SCALE / 4 + k], levels[h * SCALE / 4 + k], dot);
-            }
+            const int dot = dots[h];
             const int group = (col + h * SCALE) / 32;
             sum = fmaf(static_cast<float>(dot) * x_scales[group], d[h], sum);
             if constexpr (Levels::MINIMUMS) {
