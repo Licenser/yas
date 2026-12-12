@@ -1,5 +1,5 @@
 use super::{
-    Choice, Expert, ExpertId, Moe, Pick, Picks, Prefetched, Router, Routes, SINGLE, Steps,
+    Choice, Expert, ExpertId, Moe, Pick, Picks, Prefetched, Router, Routes, SINGLE, Spare, Steps,
     Streamed, picks, prefetch_layers, score, together_on,
 };
 use crate::deepseek41::config::{self, Config};
@@ -7,7 +7,7 @@ use crate::deepseek41::fixture::{Reference, assert_close, onto};
 use crate::deepseek41::kernels::Kernels;
 use crate::deepseek41::load::Loader;
 use crate::gguf::GgmlType;
-use crate::gpu::{CopyMemory, Gpu, GpuError, SPAN_ALIGN};
+use crate::gpu::{Bytes, CopyMemory, Gpu, GpuError, SPAN_ALIGN};
 use crate::matrix::{Matrix, Resident};
 use crate::threads::crew;
 use crate::weights::plan::{Plan, Planned, Readers};
@@ -273,6 +273,76 @@ fn experts_that_trade_places_with_another_layers_give_the_references_outputs() {
         for (t, (input, want)) in tokens.enumerate() {
             assert_close(&run(input), want, 2e-6, &format!("layer {i}, token {t}"));
         }
+    }
+}
+
+/// Experts that leave the GPU for memory, and others that come onto it in their stead, give the
+/// reference's outputs, a chunk's and each token's.
+#[test]
+fn experts_moved_off_and_onto_the_gpu_give_the_references_outputs() {
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    let reference = Reference::open("moe.gguf");
+    let mut spare = Spare::default();
+    for i in 0..config.layers.len() {
+        let mut moe = placed(&tiny, &config, i, |e| e % 2 == 0);
+        for p in 0..config.moe.experts / 2 {
+            moe.evict(&GPU, ExpertId(2 * p), &mut spare).unwrap();
+            moe.admit(&GPU, ExpertId(2 * p + 1), &mut spare).unwrap();
+        }
+        let on: Vec<ExpertId> = moe.on(&GPU).collect();
+        let odd: Vec<ExpertId> = (0..config.moe.experts / 2)
+            .map(|p| ExpertId(2 * p + 1))
+            .collect();
+        assert_eq!(on, odd, "layer {i}");
+        let input = reference.floats(&format!("moe.{i}.input"));
+        let want = reference.floats(&format!("moe.{i}.output"));
+        let run = |x: &[f32]| {
+            let got = moe.apply_on_gpu(&KERNELS, &GPU.upload(x).unwrap(), None);
+            GPU.download(&got.unwrap().0).unwrap()
+        };
+        assert_close(&run(&input), &want, 2e-6, &format!("layer {i}"));
+        let tokens = input
+            .chunks_exact(config.dim)
+            .zip(want.chunks_exact(config.dim));
+        for (t, (input, want)) in tokens.enumerate() {
+            assert_close(&run(input), want, 2e-6, &format!("layer {i}, token {t}"));
+        }
+    }
+}
+
+/// Experts that leave the GPU keep their bytes, in places freed by experts of their matrices'
+/// shapes or else in memory mapped for them; memory the GPU has not locked frees no places.
+#[test]
+fn experts_off_the_gpu_take_free_places_of_their_shapes_or_new_memory() {
+    let kinds = |e: usize| [[GgmlType::Q8_0, GgmlType::IQ1_M][e % 2]; 3];
+    let mut moe = layer_of(11, 256, kinds, |weights| weights);
+    let bytes = |moe: &Moe, e: usize| -> Vec<Vec<u8>> {
+        let residents = moe.experts[e].residents().unwrap();
+        residents
+            .iter()
+            .map(|r| r.matrix().bytes().to_vec())
+            .collect()
+    };
+    let originals = [bytes(&moe, 0), bytes(&moe, 1)];
+    let [even, odd] = originals
+        .each_ref()
+        .map(|b| b.iter().map(Vec::len).sum::<usize>());
+    assert_ne!(even, odd);
+    let mut spare = Spare::default();
+    for e in [0, 1] {
+        moe.admit(&GPU, ExpertId(e), &mut spare).unwrap();
+    }
+    moe.evict(&GPU, ExpertId(1), &mut spare).unwrap();
+    assert_eq!(spare.mapped(), Bytes(odd));
+    moe.admit(&GPU, ExpertId(1), &mut spare).unwrap();
+    moe.evict(&GPU, ExpertId(0), &mut spare).unwrap();
+    assert_eq!(spare.mapped(), Bytes(odd + even));
+    moe.evict(&GPU, ExpertId(1), &mut spare).unwrap();
+    assert_eq!(spare.mapped(), Bytes(odd + even));
+    assert_eq!(moe.on(&GPU).count(), 0);
+    for (e, original) in originals.iter().enumerate() {
+        assert_eq!(&bytes(&moe, e), original, "expert {e}");
     }
 }
 

@@ -1644,7 +1644,11 @@ impl Gpu {
         let (rows, cols) = self.shape(matrix)?;
         let len = matrix.bytes().len();
         // SAFETY: the copy queued next writes every byte before any later work reads them.
-        let mut bytes = unsafe { self.copies.alloc::<u8>(len) }?;
+        let mut bytes = retrying(
+            || unsafe { self.copies.alloc::<u8>(len) },
+            || self.synchronize(),
+            || self.hand_back(),
+        )?;
         timed_on(&self.copy_timing, &self.copies, c"upload", len, || {
             Ok(self.copies.memcpy_htod(matrix.bytes(), &mut bytes)?)
         })?;
