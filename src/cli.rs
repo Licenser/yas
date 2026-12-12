@@ -34,6 +34,11 @@ pub struct Cli {
     #[arg(long, env = "YAS_EXPERT_PROFILE")]
     expert_profile: Option<PathBuf>,
 
+    /// A file that counts how often the answers pick each expert; when it exists at the start, it
+    /// decides the experts the GPUs keep in place of the expert profile.
+    #[arg(long, env = "YAS_LEARNED_PROFILE")]
+    learned_profile: Option<PathBuf>,
+
     /// The ordinals of the GPUs to use, the first holding the weights every token needs; the
     /// roomiest GPU alone when none is given.
     #[arg(long = "gpu", env = "YAS_GPUS", value_delimiter = ',')]
@@ -69,6 +74,12 @@ impl Cli {
     #[must_use]
     pub fn expert_profile(&self) -> Option<&Path> {
         self.expert_profile.as_deref()
+    }
+
+    /// The file to learn an expert profile in, if any.
+    #[must_use]
+    pub fn learned_profile(&self) -> Option<&Path> {
+        self.learned_profile.as_deref()
     }
 
     /// The ordinals of the GPUs to use; empty for the roomiest alone.

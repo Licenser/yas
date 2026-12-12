@@ -4,12 +4,16 @@
 mod tests;
 
 use crate::deepseek41::model::Model;
+use crate::deepseek41::moe::Picks;
+use crate::deepseek41::profile::{Profile, ProfileError};
 use crate::generate;
 use crate::openai::{ChatCompletionRequest, FinishReason, ModelId};
 use crate::prompt::{PromptError, Prompter};
 use crate::tokenizer::Tokenizer;
 use crate::tokens::{TokenCount, TokenId};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::{fs, io};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 /// How many jobs may wait for the engine before new ones are turned away.
@@ -116,13 +120,96 @@ impl Engine {
     }
 }
 
-/// Answers the jobs of `queue` in turn, each in a new sequence of `model`, until every handle on
-/// the engine has gone; `context` bounds a job's prompt and answer together.
-pub fn serve(queue: Receiver<Job>, model: &Model, tokenizer: &Tokenizer, context: TokenCount) {
+/// The most picks a shipped layer starts a learned profile with, those of about 1,000 tokens.
+const START: Picks = Picks(1 << 13);
+
+/// The profile the engine learns from its answers' picks, and the file it keeps it in.
+pub struct Learned {
+    profile: Profile,
+    path: PathBuf,
+}
+
+/// Why a learned profile was not opened.
+#[derive(Debug, thiserror::Error)]
+pub enum LearnedError {
+    #[error("cannot read the learned profile: {0}")]
+    File(#[source] io::Error),
+    #[error("the learned profile does not fit the model: {0}")]
+    Profile(#[from] ProfileError),
+}
+
+impl Learned {
+    /// Opens the profile learned in the file at `path`, and gives the profile that places the
+    /// experts: the file's, or `shipped` when a new file starts from its counts within `START`.
+    ///
+    /// # Errors
+    ///
+    /// [`LearnedError::File`] when the file cannot be read, [`LearnedError::Profile`] when it
+    /// holds no profile of layers of `experts` experts.
+    pub fn open(
+        path: &Path,
+        shipped: Option<Profile>,
+        experts: usize,
+    ) -> Result<(Self, Option<Profile>), LearnedError> {
+        let (profile, placing) = match fs::read(path) {
+            Ok(bytes) => {
+                let found = Profile::from_bytes(&bytes, experts)?;
+                tracing::info!("the learned profile {} places the experts", path.display());
+                (found.clone(), Some(found))
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                tracing::info!("learning a new profile in {}", path.display());
+                let start = match &shipped {
+                    Some(shipped) => shipped.clone().within(START),
+                    None => Profile::from_bytes(&[], experts)?,
+                };
+                (start, shipped)
+            }
+            Err(err) => return Err(LearnedError::File(err)),
+        };
+        let path = path.to_owned();
+        Ok((Self { profile, path }, placing))
+    }
+
+    /// Adds the picks `model` made since the last call to the profile, and writes it to its file.
+    fn learn(&mut self, model: &Model) {
+        for (layer, picks) in model.take_picks().iter().enumerate() {
+            self.profile.add(layer, picks);
+        }
+        if let Err(err) = self.profile.write(&self.path) {
+            let path = self.path.display();
+            tracing::warn!("cannot write the learned profile {path}: {err}");
+        }
+    }
+}
+
+/// Answers the jobs of `queue` in turn until every handle on the engine has gone; `context` bounds
+/// a job's prompt and answer together, and `learned` learns each answer's picks.
+pub fn serve(
+    queue: Receiver<Job>,
+    model: &Model,
+    tokenizer: &Tokenizer,
+    context: TokenCount,
+    mut learned: Option<Learned>,
+) {
     for job in queue {
-        let mut sequence = model.sequence();
-        generate::answer(job, tokenizer, context, |tokens| {
-            model.forward(tokens, &mut sequence)
-        });
+        answer(job, model, tokenizer, context, learned.as_mut());
+    }
+}
+
+/// Answers `job` in a new sequence of `model`, whose picks `learned` then learns.
+fn answer(
+    job: Job,
+    model: &Model,
+    tokenizer: &Tokenizer,
+    context: TokenCount,
+    learned: Option<&mut Learned>,
+) {
+    let mut sequence = model.sequence();
+    generate::answer(job, tokenizer, context, |tokens| {
+        model.forward(tokens, &mut sequence)
+    });
+    if let Some(learned) = learned {
+        learned.learn(model);
     }
 }

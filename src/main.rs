@@ -15,7 +15,7 @@ use yas::deepseek41::config::{Config, ConfigError};
 use yas::deepseek41::load::LoadError;
 use yas::deepseek41::model::{Model, gpu_context};
 use yas::deepseek41::profile::{Profile, ProfileError};
-use yas::engine::{self, Engine, Job, QueueDepth};
+use yas::engine::{self, Engine, Job, Learned, LearnedError, QueueDepth};
 use yas::gguf::{Gguf, GgufError, MetadataError};
 use yas::gpu::{Gpu, GpuError};
 use yas::openai::ModelId;
@@ -70,6 +70,8 @@ enum StartError {
     ProfileFile(#[source] io::Error),
     #[error("the expert profile does not fit the model: {0}")]
     Profile(#[from] ProfileError),
+    #[error(transparent)]
+    Learned(#[from] LearnedError),
     #[error("cannot open the GPU: {0}")]
     Gpu(#[from] GpuError),
     #[error("cannot load the model: {0}")]
@@ -119,9 +121,17 @@ fn start(cli: &Cli, path: &Path) -> Result<(Engine, oneshot::Receiver<()>), Star
     let tokenizer = Arc::new(Tokenizer::from_metadata(metadata)?);
     let prompter = Prompter::from_metadata(metadata, Arc::clone(&tokenizer), context)?;
     let id = ModelId(metadata.str("general.name")?.to_owned());
-    let profile = (cli.expert_profile())
-        .map(|path| profile_in(path, config.moe.experts))
+    let experts = config.moe.experts;
+    let shipped = (cli.expert_profile())
+        .map(|path| profile_in(path, experts))
         .transpose()?;
+    let (learned, profile) = match cli.learned_profile() {
+        Some(path) => {
+            let (learned, profile) = Learned::open(path, shipped, experts)?;
+            (Some(learned), profile)
+        }
+        None => (None, shipped),
+    };
     let ordinals = match cli.gpus() {
         [] => vec![Gpu::roomiest()?],
         ordinals => ordinals.to_vec(),
@@ -132,6 +142,7 @@ fn start(cli: &Cli, path: &Path) -> Result<(Engine, oneshot::Receiver<()>), Star
         config,
         ordinals,
         profile,
+        learned,
         tokenizer,
         context,
     };
@@ -160,7 +171,9 @@ struct Loading {
     config: Config,
     /// The GPUs to open, the first holding the weights every token needs.
     ordinals: Vec<usize>,
+    /// The profile that places the experts.
     profile: Option<Profile>,
+    learned: Option<Learned>,
     tokenizer: Arc<Tokenizer>,
     context: TokenCount,
 }
@@ -190,7 +203,7 @@ impl Loading {
                 let _ = loaded.send(Ok(()));
                 // Pinned once the load's threads have started, which then keep every CPU.
                 threads::pin(threads::ENGINE_CPU);
-                engine::serve(queue, &model, &self.tokenizer, self.context);
+                engine::serve(queue, &model, &self.tokenizer, self.context, self.learned);
             }
             Err(err) => {
                 let _ = loaded.send(Err(StartError::Load(err)));
