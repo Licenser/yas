@@ -1,7 +1,7 @@
 //! The engine's static probes, for tracers such as bpftrace, perf and gdb. Each probe is a `nop`
 //! where it is placed and a note in the binary telling a tracer where to attach and how to read
 //! its arguments. Each kind of work has a probe where it starts and one where it is done, so a
-//! trace draws as a lane of work per thread.
+//! trace draws as a lane of work per thread. Builds carry them with the `probes` feature.
 #![expect(
     clippy::inline_always,
     reason = "a probe belongs where it is called, not behind a call"
@@ -11,8 +11,25 @@
 mod tests;
 
 use crate::tokens::{Position, TokenCount, TokenId};
+#[cfg(feature = "probes")]
 use probe::{probe, probe_lazy};
 use std::ffi::CStr;
+
+/// A probe in a build without the `probes` feature: it reads its arguments, and inlined it is gone.
+#[cfg(not(feature = "probes"))]
+macro_rules! probe {
+    ($provider:ident, $name:ident $(, $arg:expr)* $(,)?) => {{
+        $(let _ = $arg;)*
+    }};
+}
+
+/// The probe asking whether a tracer is attached, in a build without the `probes` feature.
+#[cfg(not(feature = "probes"))]
+macro_rules! probe_lazy {
+    ($provider:ident, $name:ident $(,)?) => {
+        false
+    };
+}
 
 /// An answer to a prompt of `prompt` tokens starts.
 #[inline(always)]

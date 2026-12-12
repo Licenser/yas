@@ -3,6 +3,7 @@ use std::ffi::CStr;
 use std::fs;
 
 /// The lane script, which draws every probe.
+#[cfg(feature = "probes")]
 const LANES: &str = include_str!("../../tools/trace/lanes.bt");
 
 /// The `yas` probes in this binary's `stapsdt` notes, each name with its number of arguments.
@@ -16,9 +17,9 @@ fn probes() -> BTreeMap<String, usize> {
     let header = |i: usize| sections + i * size;
     let strings = int(header(names) + 24, 8);
     let name = |i| CStr::from_bytes_until_nul(&elf[strings + int(header(i), 4)..]).unwrap();
-    let notes = (0..count)
-        .find(|&i| name(i) == c".note.stapsdt")
-        .expect("a probe note");
+    let Some(notes) = (0..count).find(|&i| name(i) == c".note.stapsdt") else {
+        return BTreeMap::new();
+    };
     let mut at = int(header(notes) + 24, 8);
     let end = at + int(header(notes) + 32, 8);
     let mut found = BTreeMap::new();
@@ -43,6 +44,7 @@ fn probes() -> BTreeMap<String, usize> {
 }
 
 /// The script's code without its strings and comments.
+#[cfg(feature = "probes")]
 fn code(script: &str) -> String {
     let mut code = String::new();
     for line in script.lines().filter(|l| !l.trim_start().starts_with("//")) {
@@ -62,6 +64,7 @@ fn code(script: &str) -> String {
 }
 
 /// Each probe `script` attaches to by name, with how many of its arguments it reads.
+#[cfg(feature = "probes")]
 fn attached(script: &str) -> BTreeMap<String, usize> {
     let mut blocks = Vec::new();
     let (mut head, mut body, mut depth) = (String::new(), String::new(), 0);
@@ -107,6 +110,7 @@ fn attached(script: &str) -> BTreeMap<String, usize> {
     attached
 }
 
+#[cfg(feature = "probes")]
 #[test]
 fn work_that_starts_is_done_and_work_that_is_done_started() {
     let probes = probes();
@@ -122,6 +126,7 @@ fn work_that_starts_is_done_and_work_that_is_done_started() {
     }
 }
 
+#[cfg(feature = "probes")]
 #[test]
 fn the_lane_script_draws_every_probe_from_its_arguments() {
     let (probes, attached) = (probes(), attached(LANES));
@@ -136,4 +141,11 @@ fn the_lane_script_draws_every_probe_from_its_arguments() {
             probes[&name]
         );
     }
+}
+
+/// A build without the `probes` feature carries no probe for a tracer to attach to.
+#[cfg(not(feature = "probes"))]
+#[test]
+fn a_build_without_the_feature_carries_no_probes() {
+    assert_eq!(probes(), BTreeMap::new());
 }

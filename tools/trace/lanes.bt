@@ -1,5 +1,6 @@
 #!/usr/bin/env bpftrace
-// yas's work as Chrome trace events, a lane per thread and per GPU; open them in ui.perfetto.dev:
+// yas's work as Chrome trace events, a lane per thread and per GPU; open them in ui.perfetto.dev.
+// It needs a yas built with `--features probes`:
 //   sudo bpftrace -q -p "$(pidof yas)" tools/trace/lanes.bt > lanes.json
 
 BEGIN {
