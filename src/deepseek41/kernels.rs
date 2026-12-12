@@ -474,7 +474,8 @@ impl<'g> Kernels<'g> {
             keys.len() == groups * width * ratio && scores.len() == keys.len(),
             "whole groups"
         );
-        let mut out = self.gpu.zeros(groups * width)?;
+        // SAFETY: pool_groups writes each value, a thread each.
+        let mut out = unsafe { self.gpu.unwritten(groups * width) }?;
         let sizes = [width, groups, ratio].map(int);
         let mut launch = self.gpu.launcher(&self.pool_groups);
         launch.arg(keys).arg(scores).arg(&mut out);
@@ -509,7 +510,9 @@ impl<'g> Kernels<'g> {
         seen: Seen,
     ) -> Result<Buffer<f32>, GpuError> {
         assert!(heads.dim.is_multiple_of(32), "heads of whole blocks of 32");
-        let mut scores = self.gpu.zeros((seen.tokens * seen.keys).max(1))?;
+        // SAFETY: each score of a key its token sees, the scores read, is written below: a block
+        // stops early only when none of its tokens sees its keys.
+        let mut scores = unsafe { self.gpu.unwritten((seen.tokens * seen.keys).max(1)) }?;
         let [key_count, tokens, start, ratio] = seen.args();
         let stride = int(seen.keys);
         let (count, dim) = (int(heads.count), int(heads.dim));
@@ -635,7 +638,9 @@ impl<'g> Kernels<'g> {
     ) -> Result<(), GpuError> {
         let [key_count, tokens, start, ratio] = seen.args();
         let best_stride = seen.keys.div_ceil(block).max(1);
-        let mut best = self.gpu.zeros(seen.tokens * best_stride)?;
+        // SAFETY: block_best writes the best of each block a token sees, of which candidate_blocks
+        // reads all but the newest.
+        let mut best = unsafe { self.gpu.unwritten::<f32>(seen.tokens * best_stride) }?;
         let (stride, best_width, block, keep) =
             (int(seen.keys), int(best_stride), int(block), int(keep));
         let mut launch = self.gpu.launcher(&self.block_best);
@@ -688,8 +693,13 @@ impl<'g> Kernels<'g> {
     ) -> Result<(Buffer<u32>, Buffer<i32>, usize), GpuError> {
         let per_token = picked.map_or(0, |p| p.per_token);
         let stride = window + per_token;
-        let mut lists = self.gpu.zeroed::<u32>(tokens * stride)?;
-        let mut counts = self.gpu.zeroed::<i32>(tokens)?;
+        // SAFETY: key_lists writes each entry of each list, a thread each, and each count.
+        let (mut lists, mut counts) = unsafe {
+            (
+                self.gpu.unwritten::<u32>(tokens * stride)?,
+                self.gpu.unwritten::<i32>(tokens)?,
+            )
+        };
         let start = i32::try_from(start.0).expect("positions fit in i32");
         let sizes = [per_token, tokens, stride].map(int);
         let window = int(window);
@@ -1241,7 +1251,7 @@ impl<'g> Kernels<'g> {
     ///
     /// # Panics
     ///
-    /// When the tokens need more blocks than a launch takes.
+    /// When the tokens need more blocks than a launch takes, or a token uses more than 32 experts.
     pub fn route(
         &self,
         logits: &CudaSlice<f32>,
@@ -1252,8 +1262,14 @@ impl<'g> Kernels<'g> {
     ) -> Result<(Buffer<u32>, Buffer<f32>), GpuError> {
         let experts = bias.len();
         let tokens = logits.len() / experts;
-        let mut ids = self.gpu.zeroed::<u32>(tokens * used)?;
-        let mut weights = self.gpu.zeros(tokens * used)?;
+        assert!(used <= 32, "a lane for each expert a token uses");
+        // SAFETY: route writes each token's ids and weights, a lane each.
+        let (mut ids, mut weights) = unsafe {
+            (
+                self.gpu.unwritten::<u32>(tokens * used)?,
+                self.gpu.unwritten::<f32>(tokens * used)?,
+            )
+        };
         let warps = THREADS as usize / 32;
         let config = LaunchConfig {
             grid_dim: (

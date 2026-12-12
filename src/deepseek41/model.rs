@@ -1077,7 +1077,8 @@ impl<'a> Model<'a> {
         let gpu = kernels.gpu;
         let (dim, width) = (self.config.dim, self.config.hyper.copies * self.config.dim);
         let embeddings = gpu.upload(&self.embeddings(tokens))?;
-        let mut streams = gpu.zeroed(tokens.len() * width)?;
+        // SAFETY: the copies below write each copy's columns, together the whole width.
+        let mut streams = unsafe { gpu.unwritten(tokens.len() * width) }?;
         let embedding = Columns {
             width: dim,
             offset: 0,

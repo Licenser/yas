@@ -1,4 +1,6 @@
-use super::{Columns, CompressedRows, Heads, IndexHeads, Kernels, KeyRows, Seen, Split, Turn};
+use super::{
+    Columns, CompressedRows, Heads, IndexHeads, Kernels, KeyRows, Picked, Seen, Split, Turn,
+};
 use crate::deepseek41::attention::attend;
 use crate::deepseek41::fixture::assert_close;
 use crate::deepseek41::moe::activate;
@@ -645,4 +647,58 @@ fn ones_are_uploaded_for_the_longest_pass_alone() {
         Arc::ptr_eq(&five, &ones(1)),
         "uploaded again for fewer tokens"
     );
+}
+
+proptest! {
+    /// Every count and every entry of each token's list is written, those past its count naming
+    /// row 0: the lists take no fill.
+    #[test]
+    fn key_lists_write_every_entry(
+        start in 0_usize..300,
+        tokens in 1_usize..20,
+        window in 1_usize..10,
+        picks in proptest::option::of(vec(0_i32..4, 20)),
+    ) {
+        let per_token = 4;
+        let rows: Vec<u32> = (0..tokens * per_token).map(|r| u32::try_from(r).unwrap()).collect();
+        let held = picks.as_ref().map(|counts| {
+            (GPU.upload(&rows).unwrap(), GPU.upload(&counts[..tokens]).unwrap())
+        });
+        let picked = held.as_ref().map(|(rows, counts)| Picked { rows, counts, per_token });
+        let position = Position(u32::try_from(start).unwrap());
+        let (lists, counts, stride) = KERNELS.key_lists(picked, position, tokens, window).unwrap();
+        let (lists, counts) = (GPU.download(&lists).unwrap(), GPU.download(&counts).unwrap());
+        prop_assert_eq!(lists.len(), tokens * stride);
+        for t in 0..tokens {
+            let in_window = (start + t).min(window - 1) + 1;
+            let picked = picks.as_ref().map_or(0, |p| usize::try_from(p[t]).unwrap());
+            let count = in_window + picked;
+            prop_assert_eq!(counts[t], i32::try_from(count).unwrap());
+            let past = &lists[t * stride + count..(t + 1) * stride];
+            prop_assert!(past.iter().all(|&row| row == 0), "token {t}: {past:?}");
+        }
+    }
+
+    /// Each token's `used` picks are written: as many distinct experts, with weights that sum to
+    /// the scale once normalized.
+    #[test]
+    fn routes_write_each_tokens_picks(
+        (tokens, logits) in (1_usize..20)
+            .prop_flat_map(|tokens| (Just(tokens), vec(-30.0_f32..30.0, tokens * 64))),
+        used in 1_usize..8,
+    ) {
+        let (logits, bias) = (GPU.upload(&logits).unwrap(), GPU.upload(&[0.0; 64]).unwrap());
+        let (ids, weights) = KERNELS.route(&logits, &bias, used, true, 1.5).unwrap();
+        let (ids, weights) = (GPU.download(&ids).unwrap(), GPU.download(&weights).unwrap());
+        prop_assert_eq!(ids.len(), tokens * used);
+        for (ids, weights) in ids.chunks_exact(used).zip(weights.chunks_exact(used)) {
+            let mut distinct = ids.to_vec();
+            distinct.sort_unstable();
+            distinct.dedup();
+            prop_assert!(distinct.len() == used && ids.iter().all(|&id| id < 64), "{ids:?}");
+            prop_assert!(weights.iter().all(|w| w.is_finite() && *w > 0.0), "{weights:?}");
+            let total: f32 = weights.iter().sum();
+            prop_assert!(used == 1 || (total - 1.5).abs() <= 1e-5, "{total}");
+        }
+    }
 }

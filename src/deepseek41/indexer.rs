@@ -76,6 +76,26 @@ impl GpuLists {
         })
     }
 
+    /// Lists of `per_token` slots for `tokens` tokens on `gpu`, as they happen to be.
+    ///
+    /// # Safety
+    ///
+    /// The work queued next writes each token's count and the rows it counts.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold them.
+    unsafe fn unwritten(gpu: &Gpu, tokens: usize, per_token: usize) -> Result<Self, GpuError> {
+        // SAFETY: the caller writes the counts and the rows they count, the values read.
+        unsafe {
+            Ok(Self {
+                rows: gpu.unwritten((tokens * per_token).max(1))?,
+                counts: gpu.unwritten(tokens.max(1))?,
+                per_token,
+            })
+        }
+    }
+
     /// The lists as [`Kernels::key_lists`] reads picks.
     #[must_use]
     pub fn picked(&self) -> Picked<'_> {
@@ -285,7 +305,6 @@ impl<'a> Indexer<'a> {
         )?;
         kernels.fp4_rows(&mut heads, false)?;
         let weights = self.weights.proj.apply_on_gpu(gpu, x)?;
-        let mut picks = GpuLists::new(gpu, tokens, self.top_k)?;
         let source = match (self.role, self.candidates) {
             (config::Indexer::CandidateSource, Some(c)) => Some(c),
             _ => None,
@@ -294,12 +313,19 @@ impl<'a> Indexer<'a> {
             (config::Indexer::Candidates, Some(c)) => Some(c),
             _ => None,
         };
-        let mut kept = source
-            .map(|c| GpuLists::new(gpu, tokens, c.blocks))
-            .transpose()?;
         if count == 0 {
-            return Ok((picks, kept));
+            let kept = source.map(|c| GpuLists::new(gpu, tokens, c.blocks));
+            return Ok((GpuLists::new(gpu, tokens, self.top_k)?, kept.transpose()?));
         }
+        // SAFETY: the picks below write each token's count and the rows it counts, a launch for
+        // each run of tokens, and so do the candidate blocks for the blocks kept.
+        let (mut picks, mut kept) = unsafe {
+            let kept = source.map(|c| GpuLists::unwritten(gpu, tokens, c.blocks));
+            (
+                GpuLists::unwritten(gpu, tokens, self.top_k)?,
+                kept.transpose()?,
+            )
+        };
         let shape = IndexHeads {
             count: self.heads,
             dim: self.head_dim,

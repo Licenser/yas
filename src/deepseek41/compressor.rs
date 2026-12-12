@@ -288,7 +288,8 @@ fn joined(
     if held == 0 {
         return Ok(new);
     }
-    let mut joined = gpu.zeros(held + new.len())?;
+    // SAFETY: the two copies below write each value.
+    let mut joined = unsafe { gpu.unwritten(held + new.len()) }?;
     gpu.copy_into(&pending.slice(..held), &mut joined.slice_mut(..held))?;
     gpu.copy_into(&new.slice(..), &mut joined.slice_mut(held..))?;
     Ok(joined)
