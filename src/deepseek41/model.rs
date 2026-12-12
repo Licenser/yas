@@ -341,7 +341,7 @@ const AHEAD_SHARE: Share = Share { part: 1, whole: 2 };
 
 /// A share of a count, `part` of every `whole`.
 #[derive(Clone, Copy, Debug)]
-struct Share {
+pub struct Share {
     part: usize,
     whole: usize,
 }
@@ -660,6 +660,62 @@ pub fn swaps(profile: &Profile, layers: &[Places], most: usize) -> Vec<Swap> {
     }
     gains.sort_by(|a, b| b.0.total_cmp(&a.0));
     gains.into_iter().take(most).map(|(_, swap)| swap).collect()
+}
+
+/// An expert of the model, its layer and its id there, the group of experts whose places it can
+/// take, and whether it is on the GPU.
+#[derive(Clone, Copy, Debug)]
+pub struct Held {
+    pub expert: (usize, ExpertId),
+    pub group: usize,
+    pub on: bool,
+}
+
+/// A trade of the places of an expert on the GPU, `out`, and one of its group in memory, `into`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Trade {
+    pub out: (usize, ExpertId),
+    pub into: (usize, ExpertId),
+}
+
+/// The trades, at most `most`, that bring onto the GPU each group's first of `experts` by `order`,
+/// as many as the GPU holds of the group: one in memory among them for one on the GPU past `stay`
+/// of them, the last first, those coming earliest in `order` first.
+#[must_use]
+pub fn trades(experts: &[Held], order: &[usize], stay: Share, most: usize) -> Vec<Trade> {
+    let groups = (experts.iter())
+        .map(|held| held.group + 1)
+        .max()
+        .unwrap_or(0);
+    let mut holds = vec![0; groups];
+    for held in experts.iter().filter(|held| held.on) {
+        holds[held.group] += 1;
+    }
+    let mut ranked = vec![0; groups];
+    let (mut coming, mut leaving) = (vec![Vec::new(); groups], vec![Vec::new(); groups]);
+    for (place, &i) in order.iter().enumerate() {
+        let Held { group, on, .. } = experts[i];
+        let rank = ranked[group];
+        ranked[group] += 1;
+        if !on && rank < holds[group] {
+            coming[group].push((place, i));
+        } else if on && rank >= stay.of(holds[group]) {
+            leaving[group].push(i);
+        }
+    }
+    let mut trades: Vec<(usize, Trade)> = (coming.iter().zip(&leaving))
+        .flat_map(|(coming, leaving)| coming.iter().zip(leaving.iter().rev()))
+        .map(|(&(place, into), &out)| {
+            let (out, into) = (experts[out].expert, experts[into].expert);
+            (place, Trade { out, into })
+        })
+        .collect();
+    trades.sort_by_key(|&(place, _)| place);
+    trades
+        .into_iter()
+        .take(most)
+        .map(|(_, trade)| trade)
+        .collect()
 }
 
 /// Where an expert's matrices go, and the copy a later GPU, by its index, keeps of one that
