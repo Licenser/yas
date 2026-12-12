@@ -233,6 +233,8 @@ pub enum GpuError {
     Unsupported(GgmlType),
     #[error("a matrix of {rows} × {cols} is too large for the GPU's kernels")]
     TooLarge { rows: usize, cols: usize },
+    #[error("host memory the GPU copies into is not page-locked for it")]
+    Unlocked,
 }
 
 /// A GPU, with a stream and the kernels loaded onto it.
@@ -1778,6 +1780,91 @@ impl Gpu {
         })
     }
 
+    /// Copies the bytes of `matrix` into `to`, host memory of as many bytes, on the stream of
+    /// copies once the work queued so far is done.
+    ///
+    /// # Safety
+    ///
+    /// Nothing reads or writes `to` until the GPU has done the copy, and `matrix`'s memory stays
+    /// until then.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Unlocked`] when `to` is not page-locked for the GPUs, [`GpuError::Driver`] when
+    /// the GPU cannot queue the copy.
+    ///
+    /// # Panics
+    ///
+    /// When `to` holds other than `matrix`'s count of bytes.
+    pub unsafe fn copy_back(&self, matrix: &GpuMatrix, to: &[u8]) -> Result<(), GpuError> {
+        assert_eq!(
+            to.len(),
+            matrix.at.len(),
+            "the bytes of the matrix copied back"
+        );
+        // The driver writes locked memory itself, past the host's read-only view of the weights.
+        if !self.is_locked(to) {
+            return Err(GpuError::Unlocked);
+        }
+        self.copies.join(&self.stream)?;
+        let (memory, _read) = matrix.memory.device_ptr(&self.copies);
+        let from = memory + matrix.at.start as u64;
+        timed_on(
+            &self.copy_timing,
+            &self.copies,
+            c"download",
+            to.len(),
+            || {
+                let at = to.as_ptr().cast_mut().cast();
+                let stream = self.copies.cu_stream();
+                // SAFETY: `to` is locked memory of its length, which the caller leaves alone meanwhile.
+                Ok(unsafe { sys::cuMemcpyDtoHAsync_v2(at, from, to.len(), stream) }.result()?)
+            },
+        )
+    }
+
+    /// A copy of `matrix`, which is on this GPU, over the memory of `old`, which holds as many
+    /// bytes, on the stream of copies once the work queued so far is done.
+    ///
+    /// # Safety
+    ///
+    /// `matrix`'s memory stays until the GPU has done the copy.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot queue the copy.
+    ///
+    /// # Panics
+    ///
+    /// When `matrix` holds other than `old`'s count of bytes.
+    pub unsafe fn copy_onto(
+        &self,
+        matrix: &GpuMatrix,
+        old: GpuMatrix,
+    ) -> Result<GpuMatrix, GpuError> {
+        let bytes = matrix.at.len();
+        assert_eq!(bytes, old.at.len(), "the bytes of the matrix copied over");
+        self.copies.join(&self.stream)?;
+        {
+            let (from, _read) = matrix.memory.device_ptr(&self.copies);
+            let (to, _written) = old.memory.device_ptr(&self.copies);
+            let from = from + matrix.at.start as u64;
+            let to = to + old.at.start as u64;
+            timed_on(&self.copy_timing, &self.copies, c"copy", bytes, || {
+                let stream = self.copies.cu_stream();
+                // SAFETY: both spans lie in GPU memory of `bytes`, which no work reads meanwhile.
+                Ok(unsafe { result::memcpy_dtod_async(to, from, bytes, stream) }?)
+            })?;
+        }
+        Ok(GpuMatrix {
+            kind: matrix.kind,
+            rows: matrix.rows,
+            cols: matrix.cols,
+            memory: old.memory,
+            at: old.at,
+        })
+    }
+
     /// Stops cudarc syncing the queues of work and copies, and keeps the buffers freed meanwhile
     /// for the next allocations of their size, until the guard drops.
     ///
@@ -1876,15 +1963,23 @@ impl Gpu {
         })
     }
 
-    /// Whether `bytes` lie in memory page-locked for the GPUs.
-    #[cfg(test)]
-    pub(crate) fn is_locked(&self, bytes: &[u8]) -> bool {
-        self.stream.context().bind_to_thread().unwrap();
-        let mut flags = 0;
-        // SAFETY: the driver only looks the address up.
-        let found =
-            unsafe { sys::cuMemHostGetFlags(&raw mut flags, bytes.as_ptr().cast_mut().cast()) };
-        found.result().is_ok()
+    /// Whether `bytes`, from their first to their last, lie in memory page-locked for the GPUs.
+    #[must_use]
+    pub fn is_locked(&self, bytes: &[u8]) -> bool {
+        if self.stream.context().bind_to_thread().is_err() {
+            return false;
+        }
+        let locked = |byte: &u8| {
+            let mut flags = 0;
+            let at = ptr::from_ref(byte).cast_mut().cast();
+            // SAFETY: the driver only looks the address up.
+            unsafe { sys::cuMemHostGetFlags(&raw mut flags, at) }
+                .result()
+                .is_ok()
+        };
+        [bytes.first(), bytes.last()]
+            .into_iter()
+            .all(|end| end.is_some_and(locked))
     }
 
     /// `len` bytes of zeroed page-locked host memory, which every GPU copies from directly.

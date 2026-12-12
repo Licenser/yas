@@ -5,7 +5,7 @@ use super::{
 };
 use crate::deepseek41::fixture::Reference;
 use crate::gguf::GgmlType;
-use crate::matrix::Matrix;
+use crate::matrix::{Matrix, Region};
 use cudarc::driver::sys::{self, CUpointer_attribute};
 use cudarc::driver::{CudaSlice, DevicePtr, DriverError, result};
 use half::{bf16, f16};
@@ -885,6 +885,58 @@ fn memory_is_locked_while_its_lock_lives() {
     assert!(GPU.is_locked(&bytes) && GPU.is_locked(&bytes[4096..]));
     drop(lock);
     assert!(!GPU.is_locked(&bytes));
+}
+
+/// Two BF16 matrices of the same shape, drawn from `seed`.
+fn two_matrices(seed: u64) -> ([u64; 2], [Vec<u8>; 2]) {
+    let (rows, cols) = (48, 256);
+    let mut rng = StdRng::seed_from_u64(seed);
+    let bytes = [(); 2].map(|()| drawn(GgmlType::BF16, rows, cols, &mut rng));
+    ([cols as u64, rows as u64], bytes)
+}
+
+/// A matrix on the GPU copied back into page-locked host memory, which the host sees read-only as
+/// it sees the model's weights, reads as it was; memory the GPUs have not locked is refused.
+#[test]
+fn a_matrix_copied_back_from_the_gpu_reads_as_it_was() {
+    let (dims, [sent, held]) = two_matrices(11);
+    let on_gpu = GPU
+        .matrix(&Matrix::new(GgmlType::BF16, &dims, &sent).unwrap())
+        .unwrap();
+    let mut region = Region::new(&[Matrix::new(GgmlType::BF16, &dims, &held).unwrap()]).unwrap();
+    region.bytes_mut().copy_from_slice(&held);
+    let locked = GPU.lock(region.bytes_mut()).unwrap();
+    let resident = region.seal(Some(locked)).unwrap().remove(0);
+    // SAFETY: nothing reads the resident's bytes until the GPU is done.
+    unsafe { GPU.copy_back(&on_gpu, resident.matrix().bytes()) }.unwrap();
+    GPU.synchronize().unwrap();
+    assert_eq!(resident.matrix().bytes(), sent.as_slice());
+    let unlocked = vec![0_u8; sent.len()];
+    // SAFETY: nothing reads `unlocked` until the GPU is done.
+    let refused = unsafe { GPU.copy_back(&on_gpu, &unlocked) };
+    assert!(matches!(refused, Err(GpuError::Unlocked)), "{refused:?}");
+    GPU.synchronize().unwrap();
+    assert!(unlocked.iter().all(|&byte| byte == 0));
+}
+
+/// A matrix copied onto another's memory on the GPU takes its place there and reads as it was.
+#[test]
+fn a_matrix_copied_onto_anothers_memory_reads_as_it_was() {
+    let (dims, [sent, old]) = two_matrices(12);
+    let [sent_on_gpu, old_on_gpu] =
+        [&sent, &old].map(|bytes| GPU.matrix(&Matrix::new(GgmlType::BF16, &dims, bytes).unwrap()));
+    let (sent_on_gpu, old_on_gpu) = (sent_on_gpu.unwrap(), old_on_gpu.unwrap());
+    let (memory, at) = (Arc::clone(&old_on_gpu.memory), old_on_gpu.at.clone());
+    // SAFETY: `sent_on_gpu` lives until the GPU is done.
+    let moved = unsafe { GPU.copy_onto(&sent_on_gpu, old_on_gpu) }.unwrap();
+    assert!(Arc::ptr_eq(&moved.memory, &memory) && moved.at == at);
+    let mut back = vec![0_u8; sent.len()];
+    let lock = GPU.lock(&mut back).unwrap();
+    // SAFETY: nothing reads `back` until the GPU is done.
+    unsafe { GPU.copy_back(&moved, &back) }.unwrap();
+    GPU.synchronize().unwrap();
+    drop(lock);
+    assert_eq!(back, sent);
 }
 
 /// A matrix of several stages arrives whole: each stage at its place, none overwritten while the
