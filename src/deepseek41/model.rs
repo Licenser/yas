@@ -271,12 +271,22 @@ fn done<'k, 'a>(
     })
 }
 
-/// Every layer's experts, hottest first by their share of their layer's picks.
-fn hottest(profile: &Profile, layers: usize, experts: usize) -> Vec<(usize, ExpertId)> {
-    let mut all: Vec<(usize, ExpertId)> = (0..layers)
-        .flat_map(|layer| (0..experts).map(move |e| (layer, ExpertId(e))))
+/// Each of `layers` layers' shares of its picks by `profile`, for its `experts` experts.
+fn shares(profile: &Profile, layers: usize, experts: usize) -> Vec<Vec<f64>> {
+    let layer = |layer| {
+        (0..experts)
+            .map(|e| profile.share(layer, ExpertId(e)))
+            .collect()
+    };
+    (0..layers).map(layer).collect()
+}
+
+/// Every layer's experts, hottest first by their share of their layer's picks in `shares`.
+fn hottest(shares: &[Vec<f64>]) -> Vec<(usize, ExpertId)> {
+    let mut all: Vec<(usize, ExpertId)> = (shares.iter().enumerate())
+        .flat_map(|(layer, shares)| (0..shares.len()).map(move |e| (layer, ExpertId(e))))
         .collect();
-    all.sort_by(|a, b| profile.share(b.0, b.1).total_cmp(&profile.share(a.0, a.1)));
+    all.sort_by(|a, b| shares[b.0][b.1.0].total_cmp(&shares[a.0][a.1.0]));
     all
 }
 
@@ -594,18 +604,14 @@ fn placement(
     likely.into_iter().chain(rest).chain(unlikely).collect()
 }
 
-/// Each of `layers` layers' `experts` experts, the hottest by `profile` first.
-fn ranked(profile: &Profile, layers: usize, experts: usize) -> Vec<Vec<ExpertId>> {
-    let ranked = |layer: usize| {
-        let mut ids: Vec<ExpertId> = (0..experts).map(ExpertId).collect();
-        ids.sort_by(|a, b| {
-            profile
-                .share(layer, *b)
-                .total_cmp(&profile.share(layer, *a))
-        });
+/// Each layer's experts, the hottest by its `shares` first.
+fn ranked(shares: &[Vec<f64>]) -> Vec<Vec<ExpertId>> {
+    let ranked = |shares: &Vec<f64>| {
+        let mut ids: Vec<ExpertId> = (0..shares.len()).map(ExpertId).collect();
+        ids.sort_by(|a, b| shares[b.0].total_cmp(&shares[a.0]));
         ids
     };
-    (0..layers).map(ranked).collect()
+    shares.iter().map(ranked).collect()
 }
 
 /// A layer's experts on a GPU, and those in memory that can take their places there.
@@ -637,15 +643,19 @@ const SWAPS: usize = 256;
 pub fn swaps(profile: &Profile, layers: &[Places], most: usize) -> Vec<Swap> {
     let mut gains = Vec::new();
     for (layer, places) in layers.iter().enumerate() {
-        let share = |id: &ExpertId| profile.share(layer, *id);
-        let mut on = places.on.clone();
-        on.sort_by(|a, b| share(a).total_cmp(&share(b)));
-        let mut off = places.off.clone();
-        off.sort_by(|a, b| share(b).total_cmp(&share(a)));
-        let pairs = (on.iter().zip(&off)).take_while(|(out, into)| share(into) > GAIN * share(out));
-        gains.extend(pairs.map(|(&out, &into)| {
+        let shared = |ids: &[ExpertId]| -> Vec<(ExpertId, f64)> {
+            (ids.iter())
+                .map(|&id| (id, profile.share(layer, id)))
+                .collect()
+        };
+        let mut on = shared(&places.on);
+        on.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let mut off = shared(&places.off);
+        off.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let pairs = (on.iter().zip(&off)).take_while(|(out, into)| into.1 > GAIN * out.1);
+        gains.extend(pairs.map(|(&(out, from), &(into, to))| {
             let swap = Swap { layer, out, into };
-            (share(&into) - share(&out), swap)
+            (to - from, swap)
         }));
     }
     gains.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -836,9 +846,10 @@ impl<'a> Model<'a> {
         let Weights::Host(embedding) = placed.take(embedding) else {
             unreachable!("the embedding is planned in memory");
         };
-        let ranks = profile.map(|profile| ranked(profile, config.layers.len(), config.moe.experts));
-        let hottest =
-            profile.map(|profile| hottest(profile, config.layers.len(), config.moe.experts));
+        let (layers, experts) = (config.layers.len(), config.moe.experts);
+        let by_share = profile.map(|profile| shares(profile, layers, experts));
+        let ranks = by_share.as_deref().map(ranked);
+        let hottest = by_share.as_deref().map(hottest);
         let on_gpu = (gpus.first())
             .map(|gpu| OnGpu::new(gpu, &blocks, &norm, config.norm_eps, copied))
             .transpose()?;
@@ -955,8 +966,9 @@ impl<'a> Model<'a> {
     pub fn follow(&mut self, profile: &Profile) -> usize {
         let (layers, experts) = (self.config.layers.len(), self.config.moe.experts);
         if self.ranks.is_some() {
-            self.ranks = Some(ranked(profile, layers, experts));
-            self.hottest = Some(hottest(profile, layers, experts));
+            let by_share = shares(profile, layers, experts);
+            self.ranks = Some(ranked(&by_share));
+            self.hottest = Some(hottest(&by_share));
         }
         let Some(gpu) = self.on_gpu.as_ref().map(|on_gpu| on_gpu.kernels.gpu) else {
             return 0;

@@ -1,7 +1,7 @@
 use super::{
     Block, ExpertPlace, GAIN, LEAST_KEPT, LOCKED_PER_TABLE_BYTE, MISSES_WITHIN, Model, Places,
     Recency, Swap, even_pass_tokens, fits, hottest, kept, pass_tokens, placement, plan_dense,
-    plan_experts, ranked, reaching, sequence_tokens, swaps,
+    plan_experts, ranked, reaching, sequence_tokens, shares, swaps,
 };
 use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::{Reference, assert_close};
@@ -279,8 +279,9 @@ fn a_model_takes_its_lists_of_hottest_experts_from_the_profile_it_follows() {
     };
     let mut placed = load(Some(&placing));
     placed.follow(&followed);
-    assert_eq!(placed.ranks, Some(ranked(&followed, layers, experts)));
-    assert_eq!(placed.hottest, Some(hottest(&followed, layers, experts)));
+    let by_share = shares(&followed, layers, experts);
+    assert_eq!(placed.ranks, Some(ranked(&by_share)));
+    assert_eq!(placed.hottest, Some(hottest(&by_share)));
     let mut bare = load(None);
     bare.follow(&followed);
     assert_eq!((bare.ranks, bare.hottest), (None, None));
