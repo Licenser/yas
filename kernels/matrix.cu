@@ -867,6 +867,25 @@ __device__ __forceinline__ uint32_t two_words(const uint16_t* words) {
     return words[0] | static_cast<uint32_t>(words[1]) << 16;
 }
 
+// The `N` words of bytes from `at`, 2-byte aligned, read as `N + 1` aligned words and shifted into
+// place; the word past them must lie in the same allocation.
+template <int N>
+__device__ __forceinline__ void aligned_words(const uint8_t* at, uint32_t (&out)[N]) {
+    // Stepping back from `at` as a pointer keeps the loads global ones (`LDG`).
+    const uint32_t misaligned = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(at) & 2);
+    const uint32_t* words = reinterpret_cast<const uint32_t*>(at - misaligned);
+    const uint32_t shift = misaligned * 8;
+    uint32_t w[N + 1];
+#pragma unroll
+    for (int k = 0; k <= N; ++k) {
+        w[k] = words[k];
+    }
+#pragma unroll
+    for (int k = 0; k < N; ++k) {
+        out[k] = __funnelshift_r(w[k], w[k + 1], shift);
+    }
+}
+
 // Q6_K's levels less 32 fit in int8: each 64 of a block take the low or high nibbles of one half's
 // low bits, with their two high bits.
 struct Q6KLevels {
@@ -878,18 +897,21 @@ struct Q6KLevels {
         const Block& block = blocks[col / 256];
         const int part = (col % 256) / 64, half = part / 2, nibble = part % 2;
         const float scale = __half2float(block.d);
+        const uint32_t scales = two_words(reinterpret_cast<const uint16_t*>(block.scales + 8 * half + 4 * nibble));
 #pragma unroll
         for (int g = 0; g < 4; ++g) {
-            d[g] = scale * block.scales[8 * half + g % 2 + 2 * (2 * nibble + g / 2)];
+            d[g] = scale * static_cast<int8_t>(scales >> (8 * g));
         }
-        const uint16_t* lows = reinterpret_cast<const uint16_t*>(block.ql + 64 * half);
-        const uint16_t* highs = reinterpret_cast<const uint16_t*>(block.qh + 32 * half);
+        // Blocks are 210 bytes, so 2-aligned; the word past the low and high bits is the block's own.
+        uint32_t lows[16], highs[8];
+        aligned_words(block.ql + 64 * half, lows);
+        aligned_words(block.qh + 32 * half, highs);
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
 #pragma unroll
             for (int k = 0; k < 8; ++k) {
-                const uint32_t low = (two_words(lows + 16 * i + 2 * k) >> (4 * nibble)) & 0x0F0F0F0Fu;
-                const uint32_t high = (two_words(highs + 2 * k) >> (2 * (2 * nibble + i))) & 0x03030303u;
+                const uint32_t low = (lows[8 * i + k] >> (4 * nibble)) & 0x0F0F0F0Fu;
+                const uint32_t high = (highs[k] >> (2 * (2 * nibble + i))) & 0x03030303u;
                 q[8 * i + k] = static_cast<int>(__vsub4(low | high << 4, 0x20202020u));
             }
         }
@@ -903,15 +925,19 @@ struct Q8_0Levels {
     static constexpr int SCALE = 32;
     static constexpr bool MINIMUMS = false;
     __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&)[2]) {
+        // Two blocks are 68 bytes and a row holds a multiple of four blocks, so the pair is 4-aligned.
+        const uint32_t* words = reinterpret_cast<const uint32_t*>(blocks + col / 32);
+        uint32_t w[17];
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const Block& block = blocks[col / 32 + i];
-            d[i] = __half2float(block.d);
-            const uint16_t* words = reinterpret_cast<const uint16_t*>(block.qs);
+        for (int k = 0; k < 17; ++k) {
+            w[k] = words[k];
+        }
+        d[0] = __half2float(__ushort_as_half(static_cast<uint16_t>(w[0])));
+        d[1] = __half2float(__ushort_as_half(static_cast<uint16_t>(w[8] >> 16)));
 #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                q[8 * i + k] = static_cast<int>(two_words(words + 2 * k));
-            }
+        for (int k = 0; k < 8; ++k) {
+            q[k] = static_cast<int>(__byte_perm(w[k], w[k + 1], 0x5432));
+            q[8 + k] = static_cast<int>(w[9 + k]);
         }
     }
 };
