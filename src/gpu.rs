@@ -1296,7 +1296,11 @@ impl Gpu {
             // SAFETY: the memory is `len` values of the stream's, after the work that used it.
             Some(at) => unsafe { stream.upgrade_device_ptr(at, len) },
             // SAFETY: the caller writes each value before reading it.
-            None => retrying(|| unsafe { stream.alloc(len) }, || self.hand_back())?,
+            None => retrying(
+                || unsafe { stream.alloc(len) },
+                || Ok(stream.synchronize()?),
+                || self.hand_back(),
+            )?,
         };
         Ok(self.buffer(slice))
     }
@@ -1346,15 +1350,19 @@ impl Gpu {
         Ok(zeros)
     }
 
-    /// `len` zeroed floats in GPU memory of their own pool, for a buffer that outlasts passes; on a
-    /// full GPU, the passes' pool first hands back the memory it holds unused.
+    /// `len` zeroed floats in GPU memory of their own pool, for a buffer that outlasts passes; a full
+    /// GPU waits for the stream's work, then for the passes' pool to hand back its unused memory.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot hold them.
     pub fn lasting_zeros(&self, len: usize) -> Result<Buffer<f32>, GpuError> {
         let bytes = len.max(1) * size_of::<f32>();
-        let at = retrying(|| self.lasting_memory(bytes), || self.hand_back())?;
+        let at = retrying(
+            || self.lasting_memory(bytes),
+            || Ok(self.stream.synchronize()?),
+            || self.hand_back(),
+        )?;
         // SAFETY: `at` holds `len` floats of the stream's, which the zeroing writes before any read.
         let mut zeros = unsafe { self.stream.upgrade_device_ptr::<f32>(at, len) };
         self.stream.memset_zeros(&mut zeros)?;
@@ -1890,19 +1898,29 @@ impl Gpu {
     }
 }
 
-/// Runs `alloc`, and once more after `hand_back` when the GPU is full: a pool's free memory can lie
-/// in pieces too small for a large buffer, yet whole once handed back.
+/// Runs `alloc`, again after `wait` and then after `hand_back` while the GPU is full: frees still
+/// queued leave a pool's free memory in pieces, joined by waiting for them or by handing it back.
 fn retrying<T>(
     mut alloc: impl FnMut() -> Result<T, DriverError>,
+    wait: impl FnOnce() -> Result<(), GpuError>,
     hand_back: impl FnOnce() -> Result<(), GpuError>,
 ) -> Result<T, GpuError> {
-    match alloc() {
-        Err(DriverError(sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY)) => {
-            hand_back()?;
-            Ok(alloc()?)
-        }
-        done => Ok(done?),
+    let full = |got: &Result<T, DriverError>| {
+        matches!(
+            got,
+            Err(DriverError(sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY))
+        )
+    };
+    let mut got = alloc();
+    if full(&got) {
+        wait()?;
+        got = alloc();
     }
+    if full(&got) {
+        hand_back()?;
+        got = alloc();
+    }
+    Ok(got?)
 }
 
 /// A pool of GPU memory of its own, so buffers that outlast passes leave the large stretches of the

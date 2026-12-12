@@ -11,6 +11,7 @@ use half::{bf16, f16};
 use proptest::prelude::*;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
+use std::cell::RefCell;
 use std::ptr;
 use std::sync::{Arc, LazyLock};
 use std::thread;
@@ -993,31 +994,82 @@ fn lasting_buffers_come_zeroed_from_a_pool_of_their_own() {
     assert_ne!(pool_of(&passing), GPU.lasting.0);
 }
 
-/// Allocates with `outcomes` in turn, counting the hand-backs.
-fn retried(mut outcomes: Vec<Result<u32, DriverError>>) -> (Result<u32, GpuError>, usize) {
-    outcomes.reverse();
-    let mut handed = 0;
-    let got = retrying(
-        || outcomes.pop().expect("an outcome per try"),
-        || {
-            handed += 1;
-            Ok(())
-        },
-    );
-    (got, handed)
+/// The driver's answer to an allocation on a full GPU.
+const FULL: DriverError = DriverError(sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY);
+
+/// A driver error other than a full GPU.
+const OTHER: DriverError = DriverError(sys::CUresult::CUDA_ERROR_INVALID_VALUE);
+
+/// What `retrying` does, in the order it does it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Event {
+    Try,
+    Wait,
+    HandBack,
 }
 
-/// Only a full GPU hands back the pool's unused memory, and then tries once more.
+/// Allocates with `outcomes` in turn: the result, and the tries and steps taken.
+fn retried(outcomes: &[Result<u32, DriverError>]) -> (Result<u32, DriverError>, Vec<Event>) {
+    let mut outcomes = outcomes.iter().copied();
+    let events = RefCell::new(Vec::new());
+    let step = |event| {
+        events.borrow_mut().push(event);
+        Ok(())
+    };
+    let got = retrying(
+        || {
+            events.borrow_mut().push(Event::Try);
+            outcomes.next().expect("an outcome per try")
+        },
+        || step(Event::Wait),
+        || step(Event::HandBack),
+    );
+    let got = got.map_err(|error| match error {
+        GpuError::Driver(error) => error,
+        error => panic!("{error}"),
+    });
+    (got, events.into_inner())
+}
+
+/// A full GPU tries again after the wait, then a last time after the hand-back; any other outcome
+/// is the result.
 #[test]
-fn only_a_full_gpu_hands_back_and_tries_once_more() {
-    let full = || DriverError(sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY);
-    let other = || DriverError(sys::CUresult::CUDA_ERROR_INVALID_VALUE);
-    assert!(matches!(retried(vec![Ok(7)]), (Ok(7), 0)));
-    assert!(matches!(retried(vec![Err(full()), Ok(7)]), (Ok(7), 1)));
-    let (twice, handed) = retried(vec![Err(full()), Err(full())]);
-    assert!(matches!(twice, Err(GpuError::Driver(error)) if error == full()));
-    assert_eq!(handed, 1);
-    let (failed, handed) = retried(vec![Err(other())]);
-    assert!(matches!(failed, Err(GpuError::Driver(error)) if error == other()));
-    assert_eq!(handed, 0);
+fn a_full_gpu_tries_again_after_the_wait_then_after_the_hand_back() {
+    use Event::{HandBack, Try, Wait};
+    assert_eq!(retried(&[Ok(7)]), (Ok(7), vec![Try]));
+    assert_eq!(retried(&[Err(FULL), Ok(7)]), (Ok(7), vec![Try, Wait, Try]));
+    let ladder = vec![Try, Wait, Try, HandBack, Try];
+    assert_eq!(
+        retried(&[Err(FULL), Err(FULL), Ok(7)]),
+        (Ok(7), ladder.clone())
+    );
+    assert_eq!(
+        retried(&[Err(FULL), Err(FULL), Err(FULL)]),
+        (Err(FULL), ladder)
+    );
+    assert_eq!(retried(&[Err(OTHER)]), (Err(OTHER), vec![Try]));
+    assert_eq!(
+        retried(&[Err(FULL), Err(OTHER)]),
+        (Err(OTHER), vec![Try, Wait, Try])
+    );
+}
+
+/// An allocation's outcome: memory, a full GPU or another error.
+fn outcome() -> impl Strategy<Value = Result<u32, DriverError>> {
+    prop_oneof![any::<u32>().prop_map(Ok), Just(Err(FULL)), Just(Err(OTHER))]
+}
+
+proptest! {
+    /// Covers every mix of outcomes the driver can give, beyond the six cases: at most three tries,
+    /// the steps in order between them, and the last outcome tried as the result.
+    #[test]
+    fn tries_end_at_the_first_outcome_but_full_or_after_three(
+        outcomes in proptest::collection::vec(outcome(), 4),
+    ) {
+        let tries = outcomes.iter().position(|o| *o != Err(FULL)).map_or(3, |at| at.min(2) + 1);
+        let ladder = [Event::Try, Event::Wait, Event::Try, Event::HandBack, Event::Try];
+        let (got, events) = retried(&outcomes);
+        prop_assert_eq!(events, &ladder[..2 * tries - 1]);
+        prop_assert_eq!(got, outcomes[tries - 1]);
+    }
 }
