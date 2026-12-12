@@ -15,6 +15,7 @@ pub mod ops;
 pub mod probes;
 pub mod prompt;
 pub mod quant;
+pub mod replay;
 pub mod sampler;
 pub mod server;
 pub mod stop;
