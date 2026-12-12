@@ -17,10 +17,10 @@ use crate::threads::crew;
 use crate::weights::Weights;
 use cudarc::driver::{CudaSlice, CudaView};
 use std::cell::RefCell;
-use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
+use std::{mem, ptr};
 
 /// An expert's index within its layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -253,6 +253,11 @@ impl<'a> Expert<'a> {
         let up = self.up.apply_on_gpu(gpu, x)?;
         kernels.activate(&mut gate.slice_mut(..), &up.slice(..), weights, self.limit)?;
         self.down.apply_on_gpu(gpu, &gate)
+    }
+
+    /// Its gate, up and down weights.
+    fn weights_mut(&mut self) -> [&mut Weights<'a>; 3] {
+        [&mut self.gate, &mut self.up, &mut self.down]
     }
 
     /// Whether its matrices are in memory, of types `gpu` multiplies, so it can pass through it.
@@ -582,6 +587,65 @@ impl<'a> Moe<'a> {
                 unsafe { gpu.copy_over(&m, old) }.map(|copy| Weights::Gpu(gpu, copy))
             });
         Ok(Expert::new(gate?, up?, down?, expert.limit))
+    }
+
+    /// The layer's experts on `gpu`.
+    pub fn on(&self, gpu: &Gpu) -> impl Iterator<Item = ExpertId> {
+        (self.experts.iter().enumerate())
+            .filter(|(_, expert)| expert.is_on(gpu))
+            .map(|(id, _)| ExpertId(id))
+    }
+
+    /// Trades the places of expert `out`, on `gpu`, and expert `into`, in memory that streams
+    /// there: each takes the other's memory, by copies on the GPU's stream of copies once the work
+    /// queued so far is done, which are done when this returns.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Unlocked`] when `into`'s memory is not page-locked for the GPUs, which leaves
+    /// both where they were; [`GpuError::Driver`] when the GPU cannot do the copies.
+    ///
+    /// # Panics
+    ///
+    /// When `out` is not on `gpu`, `into` does not stream there, or their matrices differ in size.
+    pub fn swap(&mut self, gpu: &'a Gpu, out: ExpertId, into: ExpertId) -> Result<(), GpuError> {
+        let incoming = &self.experts[into.0];
+        assert!(
+            incoming.streams_to(gpu),
+            "an expert in memory that streams to the GPU"
+        );
+        let residents = (incoming.residents()).map(|residents| residents.map(Resident::clone));
+        let residents = residents.expect("an expert in memory");
+        if !(residents.iter()).all(|resident| gpu.is_locked(resident.matrix().bytes())) {
+            return Err(GpuError::Unlocked);
+        }
+        let leaving = self.experts[out.0]
+            .matrices_on(gpu)
+            .expect("an expert on the GPU");
+        let mut scratch = Vec::with_capacity(residents.len());
+        for (resident, matrix) in residents.iter().zip(leaving) {
+            // SAFETY: the copy reads the model's memory before the copy back after it, on its stream.
+            scratch.push(unsafe { gpu.copy_matrix(&resident.matrix()) }?);
+            // SAFETY: `&mut self` keeps the expert's readers away until the copies are done below.
+            unsafe { gpu.copy_back(matrix, resident.matrix().bytes()) }?;
+        }
+        let mut arrived = Vec::with_capacity(residents.len());
+        let left = self.experts[out.0].weights_mut();
+        for ((weights, resident), scratch) in left.into_iter().zip(&residents).zip(&scratch) {
+            let Weights::Gpu(_, old) = mem::replace(weights, Weights::Host(resident.clone()))
+            else {
+                unreachable!("an expert on the GPU");
+            };
+            // SAFETY: the scratch copies stay until the copies are done below.
+            arrived.push(unsafe { gpu.copy_onto(scratch, old) }?);
+        }
+        let came = self.experts[into.0].weights_mut();
+        for (weights, matrix) in came.into_iter().zip(arrived) {
+            *weights = Weights::Gpu(gpu, matrix);
+        }
+        gpu.synchronize()?;
+        drop(scratch);
+        Ok(())
     }
 
     /// The layer's experts that stream to `gpu`.

@@ -7,7 +7,7 @@ use crate::deepseek41::fixture::{Reference, assert_close, onto};
 use crate::deepseek41::kernels::Kernels;
 use crate::deepseek41::load::Loader;
 use crate::gguf::GgmlType;
-use crate::gpu::{CopyMemory, Gpu, SPAN_ALIGN};
+use crate::gpu::{CopyMemory, Gpu, GpuError, SPAN_ALIGN};
 use crate::matrix::{Matrix, Resident};
 use crate::threads::crew;
 use crate::weights::plan::{Plan, Planned, Readers};
@@ -163,6 +163,84 @@ fn layers_on_the_gpu_give_the_references_outputs() {
             assert_close(&run(input), want, 2e-6, &format!("layer {i}, token {t}"));
         }
     }
+}
+
+/// Layer `layer` of the tiny model as a model places it: the weights every token needs and the
+/// experts `on_gpu` picks on the GPU, the other experts in memory page-locked for it.
+fn placed<'a>(
+    tiny: &'a Reference,
+    config: &Config,
+    layer: usize,
+    on_gpu: impl Fn(usize) -> bool,
+) -> Moe<'a> {
+    let mut moe = mapped(tiny, config, layer);
+    let (always, routed) = moe.weights_mut();
+    let mut plan = Plan::new(tiny.gguf());
+    let mut weights: Vec<(&mut Weights, Planned)> = (always)
+        .map(|weights| {
+            let planned = plan.gpu(&GPU, weights.mapped().unwrap()).unwrap();
+            (weights, planned)
+        })
+        .collect();
+    for (e, expert) in routed.enumerate() {
+        for matrix in expert {
+            let mapped = matrix.mapped().unwrap();
+            let planned = if on_gpu(e) {
+                plan.gpu(&GPU, mapped).unwrap()
+            } else {
+                plan.memory(mapped)
+            };
+            weights.push((matrix, planned));
+        }
+    }
+    let mut read = plan.read(Readers::default()).unwrap();
+    for (weights, planned) in weights {
+        *weights = read.take(planned);
+    }
+    moe
+}
+
+/// Experts on the GPU and in memory that trade places each take the other's, and the layer still
+/// gives the reference's outputs, a chunk's and each token's; memory the GPU has not locked is
+/// refused, the experts left where they were.
+#[test]
+fn experts_that_trade_places_give_the_references_outputs() {
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    let kernels = Kernels::new(&GPU).unwrap();
+    let reference = Reference::open("moe.gguf");
+    let pairs: Vec<(ExpertId, ExpertId)> = (0..config.moe.experts / 2)
+        .map(|p| (ExpertId(2 * p), ExpertId(2 * p + 1)))
+        .collect();
+    for i in 0..config.layers.len() {
+        let mut moe = placed(&tiny, &config, i, |e| e % 2 == 0);
+        for &(out, into) in &pairs {
+            moe.swap(&GPU, out, into).unwrap();
+        }
+        let on: Vec<ExpertId> = moe.on(&GPU).collect();
+        let odd: Vec<ExpertId> = pairs.iter().map(|&(_, into)| into).collect();
+        assert_eq!(on, odd, "layer {i}");
+        let input = reference.floats(&format!("moe.{i}.input"));
+        let want = reference.floats(&format!("moe.{i}.output"));
+        let run = |x: &[f32]| {
+            let got = moe.apply_on_gpu(&kernels, &GPU.upload(x).unwrap(), None);
+            GPU.download(&got.unwrap().0).unwrap()
+        };
+        assert_close(&run(&input), &want, 2e-6, &format!("layer {i}"));
+        let tokens = input
+            .chunks_exact(config.dim)
+            .zip(want.chunks_exact(config.dim));
+        for (t, (input, want)) in tokens.enumerate() {
+            assert_close(&run(input), want, 2e-6, &format!("layer {i}, token {t}"));
+        }
+    }
+    let mut moe = layer(&tiny, &config, 0);
+    for weights in moe.weights_mut().1.next().unwrap() {
+        onto(weights, &GPU);
+    }
+    let refused = moe.swap(&GPU, ExpertId(0), ExpertId(1));
+    assert!(matches!(refused, Err(GpuError::Unlocked)), "{refused:?}");
+    assert_eq!(moe.on(&GPU).collect::<Vec<_>>(), [ExpertId(0)]);
 }
 
 /// Layers whose experts stream to the GPU give the reference's outputs, whichever of the experts
