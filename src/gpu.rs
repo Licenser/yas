@@ -1458,7 +1458,9 @@ impl Gpu {
     ) -> Result<Buffer<T>, GpuError> {
         // SAFETY: the zeroing writes every value.
         let mut zeros = unsafe { self.alloc_on(&self.stream, len) }?;
-        self.stream.memset_zeros(&mut *zeros)?;
+        self.timed(c"zero", len * size_of::<T>(), || {
+            Ok(self.stream.memset_zeros(&mut *zeros)?)
+        })?;
         Ok(zeros)
     }
 
@@ -1480,7 +1482,9 @@ impl Gpu {
         )?;
         // SAFETY: `at` holds `len` values of the stream's, which the zeroing writes before any read.
         let mut zeros = unsafe { self.stream.upgrade_device_ptr::<T>(at, len) };
-        self.stream.memset_zeros(&mut zeros)?;
+        self.timed(c"zero", bytes, || {
+            Ok(self.stream.memset_zeros(&mut zeros)?)
+        })?;
         Ok(self.buffer(zeros))
     }
 
@@ -1518,7 +1522,8 @@ impl Gpu {
         from: &CudaView<T>,
         to: &mut CudaViewMut<T>,
     ) -> Result<(), GpuError> {
-        Ok(self.stream.memcpy_dtod(from, to)?)
+        let bytes = from.len() * size_of::<T>();
+        self.timed(c"copy", bytes, || Ok(self.stream.memcpy_dtod(from, to)?))
     }
 
     /// The values of `values` from `from` on, in a buffer of their own.
@@ -1534,7 +1539,10 @@ impl Gpu {
         let values = values.slice(from..);
         // SAFETY: the copy writes every value.
         let mut copy = unsafe { self.alloc_on(&self.stream, values.len()) }?;
-        self.stream.memcpy_dtod(&values, &mut *copy)?;
+        let bytes = values.len() * size_of::<T>();
+        self.timed(c"copy", bytes, || {
+            Ok(self.stream.memcpy_dtod(&values, &mut *copy)?)
+        })?;
         Ok(copy)
     }
 
