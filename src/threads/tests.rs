@@ -1,4 +1,4 @@
-use super::{Cpu, Crew, ThreadsError, first_of_each_core};
+use super::{Cpu, Crew, ENGINE_CPU, ThreadsError, first_of_each_core};
 use proptest::collection::vec;
 use proptest::prelude::*;
 use std::panic::{self, AssertUnwindSafe};
@@ -75,6 +75,19 @@ proptest! {
         expected.sort_unstable();
         let got = first_of_each_core(listed.iter().map(|(_, list)| list.as_str())).unwrap();
         prop_assert_eq!(got, cpus(&expected));
+    }
+
+    /// No worker is pinned to the core of the engine thread's CPU, so the thread that runs the
+    /// passes never shares a core with a worker that looks for jobs.
+    #[test]
+    fn no_worker_shares_the_engine_threads_core(cores in topology()) {
+        let lists: Vec<String> = cores
+            .iter()
+            .map(|siblings| siblings.iter().map(ToString::to_string).collect::<Vec<_>>().join(","))
+            .collect();
+        let workers = first_of_each_core(lists.iter().map(String::as_str)).unwrap();
+        let core = cores.iter().find(|siblings| siblings.contains(&ENGINE_CPU.0)).unwrap();
+        prop_assert!(workers.iter().all(|cpu| !core.contains(&cpu.0)));
     }
 }
 

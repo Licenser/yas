@@ -1,5 +1,5 @@
 //! The engine's worker threads: one per physical core, each pinned to it, leaving the core of
-//! CPU 0 to the HTTP layer.
+//! CPU 0 to the engine thread and the HTTP layer.
 
 #[cfg(test)]
 mod tests;
@@ -17,6 +17,9 @@ use std::thread::{self, JoinHandle};
 /// A logical CPU, numbered as the kernel numbers it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Cpu(pub usize);
+
+/// The CPU of the thread that runs the model's passes, on the core the workers leave free.
+pub const ENGINE_CPU: Cpu = Cpu(0);
 
 /// Why the engine's threads could not start.
 #[derive(Debug, thiserror::Error)]
@@ -85,7 +88,8 @@ pub fn start(cpus: &[Cpu]) -> Result<(), ThreadsError> {
     Ok(())
 }
 
-fn pin(cpu: Cpu) {
+/// Keeps the calling thread on `cpu`, as it does the threads it starts later.
+pub fn pin(cpu: Cpu) {
     if !core_affinity::set_for_current(core_affinity::CoreId { id: cpu.0 }) {
         tracing::warn!("cannot pin a thread to CPU {}", cpu.0);
     }

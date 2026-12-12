@@ -186,6 +186,8 @@ impl Loading {
                 // Dropped before the model, whose memory takes seconds to free, also in a panic.
                 let _alive = alive;
                 let _ = loaded.send(Ok(()));
+                // Pinned once the load's threads have started, which then keep every CPU.
+                threads::pin(threads::ENGINE_CPU);
                 engine::serve(queue, &model, &self.tokenizer, self.context);
             }
             Err(err) => {
