@@ -1,7 +1,7 @@
 use super::{
-    ExpertPlace, LEAST_KEPT, LOCKED_PER_TABLE_BYTE, MISSES_WITHIN, Model, Recency,
-    even_pass_tokens, fits, hottest, kept, pass_tokens, placement, plan_dense, plan_experts,
-    ranked, reaching, sequence_tokens,
+    ExpertPlace, GAIN, LEAST_KEPT, LOCKED_PER_TABLE_BYTE, MISSES_WITHIN, Model, Places, Recency,
+    Swap, even_pass_tokens, fits, hottest, kept, pass_tokens, placement, plan_dense, plan_experts,
+    ranked, reaching, sequence_tokens, swaps,
 };
 use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::{Reference, assert_close};
@@ -631,5 +631,50 @@ proptest! {
             at += tokens;
         }
         prop_assert!(even.iter().min() >= full.iter().min());
+    }
+}
+
+proptest! {
+    /// A plan swaps a layer's experts on the GPU for hotter ones of the same layer in memory, by
+    /// [`GAIN`] times their share at least, each expert once, the largest gains first and at most as
+    /// many as asked; once its swaps are made a new plan finds none.
+    #[test]
+    fn swaps_bring_each_layers_hottest_onto_the_gpu(
+        picks in vec(0_u32..64, 6 * 8),
+        sides in vec(prop::option::of(any::<bool>()), 6 * 8),
+        most in 0_usize..12,
+    ) {
+        let (layers, experts) = (6, 8);
+        let bytes: Vec<u8> = picks.iter().flat_map(|p| p.to_le_bytes()).collect();
+        let profile = Profile::from_bytes(&bytes, experts).unwrap();
+        let side = |layer: usize, on: bool| -> Vec<ExpertId> {
+            (0..experts).filter(|e| sides[layer * experts + e] == Some(on)).map(ExpertId).collect()
+        };
+        let places: Vec<Places> = (0..layers)
+            .map(|layer| Places { on: side(layer, true), off: side(layer, false) })
+            .collect();
+        let all = swaps(&profile, &places, usize::MAX);
+        let some = swaps(&profile, &places, most);
+        prop_assert_eq!(&some[..], &all[..most.min(all.len())]);
+        let gain = |swap: &Swap| {
+            profile.share(swap.layer, swap.into) - profile.share(swap.layer, swap.out)
+        };
+        prop_assert!(all.iter().map(gain).is_sorted_by(|a, b| a >= b));
+        let mut moved = BTreeSet::new();
+        for swap in &all {
+            let (layer, places) = (swap.layer, &places[swap.layer]);
+            prop_assert!(places.on.contains(&swap.out) && places.off.contains(&swap.into));
+            prop_assert!(profile.share(layer, swap.into) > GAIN * profile.share(layer, swap.out));
+            prop_assert!(moved.insert((layer, swap.out)) && moved.insert((layer, swap.into)));
+        }
+        let mut after = places.clone();
+        for swap in &all {
+            let places = &mut after[swap.layer];
+            places.on.retain(|&id| id != swap.out);
+            places.off.retain(|&id| id != swap.into);
+            places.on.push(swap.into);
+            places.off.push(swap.out);
+        }
+        prop_assert_eq!(swaps(&profile, &after, usize::MAX), Vec::new());
     }
 }

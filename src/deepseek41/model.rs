@@ -608,6 +608,47 @@ fn ranked(profile: &Profile, layers: usize, experts: usize) -> Vec<Vec<ExpertId>
     (0..layers).map(ranked).collect()
 }
 
+/// A layer's experts on a GPU, and those in memory that can take their places there.
+#[derive(Clone, Debug, Default)]
+pub struct Places {
+    pub on: Vec<ExpertId>,
+    pub off: Vec<ExpertId>,
+}
+
+/// A swap of a layer's expert on a GPU, `out`, for one of its experts in memory, `into`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Swap {
+    pub layer: usize,
+    pub out: ExpertId,
+    pub into: ExpertId,
+}
+
+/// How many times the share of its layer's picks an expert in memory takes beyond the expert on
+/// the GPU whose place it takes, so that experts of near shares stay where they are.
+const GAIN: f64 = 1.25;
+
+/// The swaps, at most `most`, that bring onto the GPU each layer's hottest by `profile`, of the
+/// experts each of `layers` holds there and in memory: a layer's hottest in memory for its coldest
+/// on the GPU while it takes [`GAIN`] times the share, the largest gains of share first.
+#[must_use]
+pub fn swaps(profile: &Profile, layers: &[Places], most: usize) -> Vec<Swap> {
+    let mut gains = Vec::new();
+    for (layer, places) in layers.iter().enumerate() {
+        let share = |id: &ExpertId| profile.share(layer, *id);
+        let mut on = places.on.clone();
+        on.sort_by(|a, b| share(a).total_cmp(&share(b)));
+        let mut off = places.off.clone();
+        off.sort_by(|a, b| share(b).total_cmp(&share(a)));
+        let pairs = (on.iter().zip(&off)).take_while(|(out, into)| share(into) > GAIN * share(out));
+        gains.extend(pairs.map(|(&out, &into)| {
+            let swap = Swap { layer, out, into };
+            (share(&into) - share(&out), swap)
+        }));
+    }
+    gains.sort_by(|a, b| b.0.total_cmp(&a.0));
+    gains.into_iter().take(most).map(|(_, swap)| swap).collect()
+}
+
 /// Where an expert's matrices go, and the copy a later GPU, by its index, keeps of one that
 /// stays in memory.
 #[derive(Debug)]
