@@ -1,9 +1,15 @@
-use super::Rope;
+use super::{GpuTables, Rope};
 use crate::deepseek41::config::Yarn;
 use crate::deepseek41::fixture::{Reference, assert_close};
+use crate::gpu::Gpu;
 use crate::tokens::Position;
+use cudarc::driver::DevicePtr;
 use proptest::collection::vec;
 use proptest::prelude::*;
+use std::sync::LazyLock;
+
+/// The GPU with the most memory, shared by the tests of this process.
+static GPU: LazyLock<Gpu> = LazyLock::new(|| Gpu::new(Gpu::roomiest().unwrap()).unwrap());
 
 /// DeepSeek-V4.1-Flash's settings.
 fn flash(kind: &str) -> Rope {
@@ -67,4 +73,36 @@ proptest! {
             prop_assert!((a - b).abs() <= 1e-4, "{a} vs {b}");
         }
     }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    /// Whatever a pass's layers ask for, each gets its rope's table at its positions, and a rope
+    /// asked again at the same positions, by another layer, gets the same upload.
+    #[test]
+    fn a_pass_uploads_each_ropes_table_once(
+        asks in vec((any::<bool>(), 0_u32..3, 1_usize..4), 1..12),
+    ) {
+        let mut tables = GpuTables::default();
+        let mut last = [None, None];
+        for (compressed, start, tokens) in asks {
+            let rope = flash(if compressed { "compressed" } else { "window" });
+            let rows = tables.of(&GPU, &rope, Position(start), tokens).unwrap();
+            let (at, read) = rows.device_ptr(rows.stream());
+            drop(read);
+            let got = GPU.download(rows).unwrap();
+            let want = rope.table(Position(start), tokens);
+            prop_assert_eq!(bits(&got), bits(&want));
+            let last = &mut last[usize::from(compressed)];
+            if let Some((asked, was)) = *last && asked == (start, tokens) {
+                prop_assert_eq!(at, was, "uploaded again");
+            }
+            *last = Some(((start, tokens), at));
+        }
+    }
+}
+
+fn bits(values: &[f32]) -> Vec<u32> {
+    values.iter().map(|v| v.to_bits()).collect()
 }

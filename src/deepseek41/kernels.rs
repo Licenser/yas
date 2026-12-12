@@ -10,7 +10,7 @@ use cudarc::driver::{
     CudaFunction, CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtrMut, DeviceRepr,
     LaunchConfig, PushKernelArg, SyncOnDrop,
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// The kernels of `kernels/deepseek.cu`, compiled by the build script.
 const DEEPSEEK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/deepseek.fatbin"));
@@ -145,6 +145,8 @@ pub struct Kernels<'g> {
     index_tiles: CudaFunction,
     /// Whether the GPU gives `attend_tiles` its shared memory, and so runs the tensor core kernels.
     tiles: bool,
+    /// A one for each token of the longest pass so far.
+    ones: Mutex<Arc<Buffer<f32>>>,
 }
 
 /// The index keys a run of tokens sees: each token those of the groups done by its own token.
@@ -310,7 +312,22 @@ impl<'g> Kernels<'g> {
             attend_tiles,
             index_tiles: load("index_tiles")?,
             tiles,
+            ones: Mutex::new(Arc::new(gpu.upload(&[1.0])?)),
         })
+    }
+
+    /// The weights of outputs taken whole: a one for each of at least `tokens` tokens, uploaded
+    /// only for a pass longer than any before.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or take them.
+    pub fn ones(&self, tokens: usize) -> Result<Arc<Buffer<f32>>, GpuError> {
+        let mut ones = self.ones.lock().unwrap_or_else(PoisonError::into_inner);
+        if ones.len() < tokens {
+            *ones = Arc::new(self.gpu.upload(&vec![1.0; tokens])?);
+        }
+        Ok(Arc::clone(&ones))
     }
 
     /// Scales each row of `x`, as wide as `weight`, to a root mean square of one, then by

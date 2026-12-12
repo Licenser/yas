@@ -817,10 +817,12 @@ impl<'a> Moe<'a> {
         rounded: Option<&CudaSlice<u8>>,
     ) -> Result<Buffer<f32>, GpuError> {
         let tokens = x.len() / self.router.project.cols();
-        let ones = kernels.gpu.upload(&vec![1.0; tokens])?;
+        let ones = kernels.ones(tokens)?;
         match rounded {
-            Some(rounded) => self.shared.single_on_gpu(kernels, rounded, &ones.slice(..)),
-            None => self.shared.apply_on_gpu(kernels, x, &ones.slice(..)),
+            Some(rounded) => self
+                .shared
+                .single_on_gpu(kernels, rounded, &ones.slice(..tokens)),
+            None => self.shared.apply_on_gpu(kernels, x, &ones.slice(..tokens)),
         }
     }
 

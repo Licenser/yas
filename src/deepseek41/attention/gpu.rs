@@ -9,6 +9,7 @@ use crate::deepseek41::compressor::GpuPending;
 use crate::deepseek41::config::{self, AttentionSizes, Config};
 use crate::deepseek41::indexer::GpuLists;
 use crate::deepseek41::kernels::{Columns, CompressedRows, Heads, Kernels, KeyRows, Turn};
+use crate::deepseek41::rope::GpuTables;
 use crate::gpu::{Buffer, Bytes, Gpu, GpuError, GpuMatrix, int8_row_bytes};
 use crate::tokens::Position;
 use cudarc::driver::{CudaSlice, CudaViewMut, DeviceRepr, ValidAsZeroBits};
@@ -207,6 +208,8 @@ impl GpuKeys {
 #[derive(Debug)]
 pub struct GpuHandoff {
     tokens: usize,
+    /// The rotations at the pass's positions.
+    rotations: GpuTables,
     /// Each token's compressed positions, as the last indexer picked them.
     picks: Option<GpuLists>,
     /// Each token's candidate blocks, as the candidate source kept them.
@@ -219,6 +222,7 @@ impl GpuHandoff {
     pub fn new(tokens: usize) -> Self {
         Self {
             tokens,
+            rotations: GpuTables::default(),
             picks: None,
             candidates: None,
         }
@@ -294,7 +298,7 @@ impl Attention<'_> {
         let tokens = x.len() / dim;
         assert_eq!(x.len(), tokens * dim, "whole tokens");
         assert_eq!(handoff.tokens, tokens, "a handoff per token");
-        let rotations = gpu.upload(&self.rope.table(start, tokens))?;
+        let rotations = handoff.rotations.of(gpu, &self.rope, start, tokens)?;
         let shape = Heads {
             count: heads,
             dim: head_dim,
@@ -305,10 +309,10 @@ impl Attention<'_> {
         let mut low_rank = self.weights.q_a.apply_on_gpu(gpu, x)?;
         kernels.norm_rows(&mut low_rank, &vectors.q_norm, self.norm_eps)?;
         let mut queries = self.weights.q_b.apply_on_gpu(gpu, &low_rank)?;
-        kernels.rope_rows(&mut queries, &rotations, head_dim, rope_dim, Turn::Forward)?;
+        kernels.rope_rows(&mut queries, rotations, head_dim, rope_dim, Turn::Forward)?;
         let mut keys = self.weights.kv.apply_on_gpu(gpu, x)?;
         kernels.norm_rows(&mut keys, &vectors.kv_norm, self.norm_eps)?;
-        kernels.rope_rows(&mut keys, &rotations, head_dim, rope_dim, Turn::Forward)?;
+        kernels.rope_rows(&mut keys, rotations, head_dim, rope_dim, Turn::Forward)?;
         kernels.fp8_rows(&mut keys)?;
 
         if memory.gpu.is_none() {
@@ -343,7 +347,7 @@ impl Attention<'_> {
                     kernels,
                     &low_rank,
                     x,
-                    &rotations,
+                    rotations,
                     &source.index_keys.rows,
                     count,
                     start,
@@ -375,7 +379,7 @@ impl Attention<'_> {
             &queries,
             &rows,
             &vectors.sinks,
-            &rotations,
+            rotations,
             shape,
             true,
             groups,

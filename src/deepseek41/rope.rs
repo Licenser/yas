@@ -5,11 +5,13 @@
 mod tests;
 
 use crate::deepseek41::config::Yarn;
+use crate::gpu::{Buffer, Gpu, GpuError};
 use crate::tokens::Position;
+use cudarc::driver::CudaSlice;
 use std::f64::consts::PI;
 
 /// The rotation frequencies of one kind of layer.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Rope {
     freqs: Vec<f32>,
 }
@@ -86,6 +88,54 @@ impl Rope {
         (positions.into_iter().flat_map(|p| pairs(self.at(p))))
             .flat_map(<[f32; 2]>::from)
             .collect()
+    }
+}
+
+/// The tables of a pass's positions on a GPU, one for each rope: uploaded once for every layer
+/// that turns by the rope.
+#[derive(Debug, Default)]
+pub struct GpuTables {
+    tables: Vec<GpuTable>,
+}
+
+/// A rope's table at `tokens` positions from `start`, on a GPU.
+#[derive(Debug)]
+struct GpuTable {
+    rope: Rope,
+    start: Position,
+    tokens: usize,
+    rows: Buffer<f32>,
+}
+
+impl GpuTables {
+    /// [`Rope::table`] of `rope` at `tokens` positions from `start`, on `gpu`: uploaded unless
+    /// the tables hold it.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or take the table.
+    pub fn of(
+        &mut self,
+        gpu: &Gpu,
+        rope: &Rope,
+        start: Position,
+        tokens: usize,
+    ) -> Result<&CudaSlice<f32>, GpuError> {
+        let held = |t: &GpuTable| t.rope == *rope && t.start == start && t.tokens == tokens;
+        if let Some(at) = self.tables.iter().position(held) {
+            return Ok(&self.tables[at].rows);
+        }
+        let table = GpuTable {
+            rope: rope.clone(),
+            start,
+            tokens,
+            rows: gpu.upload(&rope.table(start, tokens))?,
+        };
+        // A pass's later layers take its last tokens alone, never its earlier positions again.
+        self.tables.retain(|t| t.rope != *rope);
+        self.tables.push(table);
+        let at = self.tables.len() - 1;
+        Ok(&self.tables[at].rows)
     }
 }
 
