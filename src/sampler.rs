@@ -10,6 +10,18 @@ use std::cmp::Ordering;
 /// How many of the likeliest tokens the nucleus is first looked for in; doubled until it fits.
 const FIRST_CANDIDATES: usize = 64;
 
+/// How far below the maximum, in temperatures, a token's logit lies at most to count as heavy:
+/// a draw is first answered from the heavy tokens' weights alone.
+const CUT: f32 = 20.0;
+
+/// How many logits the scan for heavy tokens checks at once.
+const RUN: usize = 16;
+
+/// The most a light token weighs: e^-CUT, raised by a millionth for f32 exp's rounding.
+fn light_weight() -> f64 {
+    (-f64::from(CUT)).exp() * 1.000_001
+}
+
 /// Draws tokens for one generation.
 pub struct Sampler {
     temperature: f32,
@@ -73,6 +85,9 @@ fn pick(
     if !max.is_finite() {
         return greedy(logits);
     }
+    if let Some(token) = pick_heavy(logits, max, temperature, top_p, u, candidates) {
+        return token;
+    }
     candidates.clear();
     candidates.extend(
         (0..)
@@ -86,6 +101,107 @@ fn pick(
 
     let (nucleus, kept) = nucleus(candidates, f64::from(top_p) * total);
     walk(&candidates[..nucleus], u * kept)
+}
+
+/// `pick`'s token, found from the heavy tokens' weights alone; `None` where the light tokens'
+/// weights, `light_weight` at most each, could change it.
+fn pick_heavy(
+    logits: &[f32],
+    max: f32,
+    temperature: f32,
+    top_p: f32,
+    u: f64,
+    candidates: &mut Vec<(f32, u32)>,
+) -> Option<TokenId> {
+    let floor = heavy_floor(max, temperature)?;
+    candidates.resize(logits.len(), (0.0, 0));
+    // A run with a heavy token is written whole and only its heavy tokens kept, without branches.
+    let mut heavy = 0;
+    for (first, run) in (0..).step_by(RUN).zip(logits.chunks(RUN)) {
+        #[expect(
+            clippy::needless_bitwise_bool,
+            reason = "no branch per logit, so the check vectorizes"
+        )]
+        let any_heavy = run.iter().fold(false, |any, &logit| any | (logit >= floor));
+        if any_heavy {
+            for (id, &logit) in (first..).zip(run) {
+                candidates[heavy] = (logit, id);
+                heavy += usize::from(logit >= floor);
+            }
+        }
+    }
+    let candidates = &mut candidates[..heavy];
+    for candidate in candidates.iter_mut() {
+        candidate.0 = ((candidate.0 - max) / temperature).exp().max(0.0);
+    }
+    let light = light_weight();
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "vocabularies are far below 2^53"
+    )]
+    let (tokens, light_tokens) = (logits.len() as f64, (logits.len() - heavy) as f64);
+    // A sum of n non-negative f64 terms in order is within about n * 2^-53 of its exact value,
+    // relatively: this covers two such sums in one bound and the bound's own roundings.
+    let error = (tokens + 4.0) * 2.0_f64.powi(-50);
+    let heavy_mass: f64 = candidates.iter().map(|&(w, _)| f64::from(w)).sum();
+    // `pick`'s total lies between these, as do its target and mass, made from it by multiplying.
+    let total = (
+        heavy_mass * (1.0 - error),
+        (heavy_mass + light_tokens * light) * (1.0 + error),
+    );
+    if top_p >= 1.0 {
+        let target = (u * total.0, u * total.1);
+        let mut sum = 0.0;
+        for (rank, &(weight, id)) in (0..).zip(candidates.iter()) {
+            let before = sum;
+            sum += f64::from(weight);
+            // `id` is the pick once the sum with it must pass the target and the sum before it,
+            // with the `id - rank` light tokens before it, cannot have.
+            if sum * (1.0 - error) > target.1 {
+                let light_before = f64::from(id - rank) * light;
+                let unpassed = (before + light_before) * (1.0 + error) <= target.0;
+                return unpassed.then_some(TokenId(id));
+            }
+        }
+        return None;
+    }
+    let mass = (f64::from(top_p) * total.0, f64::from(top_p) * total.1);
+    let (nucleus, kept) = nucleus(candidates, mass.1);
+    let &(last, _) = candidates[..nucleus].last()?;
+    let before: f64 = candidates[..nucleus - 1]
+        .iter()
+        .map(|&(w, _)| f64::from(w))
+        .sum();
+    // The nucleus over all tokens is this one when each keep-or-stop decision holds at both
+    // ends of the mass and no light token outweighs its last member.
+    let ends_here = kept >= mass.1 && (nucleus == 1 || before < mass.0);
+    (ends_here && f64::from(last) > light).then(|| walk(&candidates[..nucleus], u * kept))
+}
+
+/// The lowest logit whose scaled value `(logit - max) / temperature` is at least `-CUT`: the
+/// scaled value grows with the logit, so the tokens from it up are exactly the heavy ones.
+fn heavy_floor(max: f32, temperature: f32) -> Option<f32> {
+    // Floats as integers in the order of `total_cmp`; the map is its own inverse.
+    let flip = |bits: i32| bits ^ ((bits >> 31).cast_unsigned() >> 1).cast_signed();
+    let float = |key: i32| f32::from_bits(flip(key).cast_unsigned());
+    let heavy = |key: i32| (float(key) - max) / temperature >= -CUT;
+    let mut light = flip(f32::NEG_INFINITY.to_bits().cast_signed());
+    let mut lowest = flip(max.to_bits().cast_signed());
+    if !heavy(lowest) {
+        return None;
+    }
+    loop {
+        let gap = lowest.wrapping_sub(light).cast_unsigned();
+        if gap <= 1 {
+            return Some(float(lowest));
+        }
+        let middle = light + (gap / 2).cast_signed();
+        if heavy(middle) {
+            lowest = middle;
+        } else {
+            light = middle;
+        }
+    }
 }
 
 /// Sorts the heaviest `candidates` first and counts those kept while the mass before each is

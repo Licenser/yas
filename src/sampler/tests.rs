@@ -1,8 +1,9 @@
-use super::{Sampler, pick};
+use super::{CUT, Sampler, heavy_floor, light_weight, pick};
 use crate::openai::{Seed, Temperature, TopP};
 use crate::tokens::TokenId;
 use proptest::collection::vec;
 use proptest::prelude::*;
+use proptest::sample::{Index, select};
 
 fn sampler(temperature: f32, top_p: f32, seed: i64) -> Sampler {
     Sampler::new(
@@ -29,19 +30,52 @@ fn weights(logits: &[f32], temperature: f32) -> Vec<f32> {
 /// keeping each token while the mass before it is below `top_p`.
 fn sorted_pick(logits: &[f32], temperature: f32, top_p: f32, u: f64) -> TokenId {
     let weights = weights(logits, temperature);
-    let mut order: Vec<usize> = (0..logits.len()).collect();
+    nucleus_pick(&heaviest_first(&weights), &weights, top_p, u)
+}
+
+/// The tokens heaviest first, lower ids first among equals.
+fn heaviest_first(weights: &[f32]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..weights.len()).collect();
     order.sort_by(|&a, &b| weights[b].total_cmp(&weights[a]).then(a.cmp(&b)));
+    order
+}
+
+/// The token draw `u` picks among the first tokens of `order`, each kept while the mass before it
+/// is below `top_p`.
+fn nucleus_pick(order: &[usize], weights: &[f32], top_p: f32, u: f64) -> TokenId {
     let total: f64 = weights.iter().map(|&w| f64::from(w)).sum();
     let mut kept = 0.0;
     let mut nucleus = Vec::new();
-    for &i in &order {
+    for &i in order {
         if !nucleus.is_empty() && kept >= f64::from(top_p) * total {
             break;
         }
         kept += f64::from(weights[i]);
         nucleus.push(i);
     }
-    walk(&nucleus, &weights, u * kept)
+    walk(&nucleus, weights, u * kept)
+}
+
+/// The token the whole computation picks: in id order with the whole mass, else from the sorted
+/// nucleus.
+fn reference_pick(logits: &[f32], temperature: f32, top_p: f32, u: f64) -> TokenId {
+    if top_p < 1.0 {
+        return sorted_pick(logits, temperature, top_p, u);
+    }
+    let weights = weights(logits, temperature);
+    let total: f64 = weights.iter().map(|&w| f64::from(w)).sum();
+    let all: Vec<usize> = (0..logits.len()).collect();
+    walk(&all, &weights, u * total)
+}
+
+/// Each prefix's weight in `order`, summed in that order.
+fn running_sums(order: impl Iterator<Item = f32>) -> Vec<f64> {
+    order
+        .scan(0.0, |sum, w| {
+            *sum += f64::from(w);
+            Some(*sum)
+        })
+        .collect()
 }
 
 /// The first of `tokens` at which the running weight passes `target`.
@@ -69,6 +103,112 @@ fn logits() -> impl Strategy<Value = Vec<f32>> {
     prop_oneof![vec(token(30.0), 1..400), vec(token(1.0), 65..400)]
         .prop_filter("some token is possible", |l| {
             l.iter().any(|x| x.is_finite())
+        })
+}
+
+/// Logits shaped like the model's: a few likely tokens near the maximum and a long tail 15 to 40
+/// below it.
+fn model_logits() -> impl Strategy<Value = Vec<f32>> {
+    (
+        -10.0_f32..30.0,
+        vec(15.0_f32..40.0, 1000..4000),
+        vec((any::<Index>(), 0.0_f32..8.0), 1..24),
+    )
+        .prop_map(|(top, tail, likely)| {
+            let mut logits: Vec<f32> = tail.iter().map(|below| top - below).collect();
+            for (at, below) in likely {
+                let at = at.index(logits.len());
+                logits[at] = top - below;
+            }
+            logits
+        })
+}
+
+/// Where a token's logit lies: this many temperatures below the maximum, or this many floats
+/// from the cut.
+#[derive(Clone, Copy, Debug)]
+enum Place {
+    Below(f32),
+    Cut(i32),
+}
+
+/// `x` moved `steps` floats up, or down when negative.
+fn nudge(x: f32, steps: i32) -> f32 {
+    (0..steps.unsigned_abs()).fold(x, |x, _| {
+        if steps > 0 {
+            x.next_up()
+        } else {
+            x.next_down()
+        }
+    })
+}
+
+/// The floats nearest `x`: two below, itself and two above.
+fn around(x: f64) -> [f64; 5] {
+    [
+        x.next_down().next_down(),
+        x.next_down(),
+        x,
+        x.next_up(),
+        x.next_up().next_up(),
+    ]
+}
+
+/// The f32 nearest `x`.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "rounding to f32 is the point"
+)]
+fn narrow(x: f64) -> f32 {
+    x as f32
+}
+
+/// Which of the heavy tokens below the likely ones a case keeps.
+#[derive(Clone, Copy, Debug)]
+enum Heavy {
+    All,
+    OffTheCut,
+    None,
+}
+
+/// Logits and their temperature: the maximum and a few likely tokens with equal weights, tokens
+/// within floats of the cut on either side, a block just below it whose weights add up to more
+/// than a step of `top_p`, and a far tail.
+fn cut_logits() -> impl Strategy<Value = (Vec<f32>, f32)> {
+    let place = prop_oneof![
+        2 => (3.0..CUT).prop_map(Place::Below),
+        2 => (-4..=4).prop_map(Place::Cut),
+        8 => (-40..-4).prop_map(Place::Cut),
+        3 => (CUT + 0.5..2.0 * CUT).prop_map(Place::Below),
+    ];
+    let likely = (any::<Index>(), select(vec![0.0_f32, 0.25, 1.0, 3.0]));
+    let temperature = prop_oneof![Just(1.0_f32), Just(0.5), 0.05_f32..=2.0];
+    (
+        temperature,
+        -4.0_f32..4.0,
+        vec(place, 100..300),
+        vec(likely, 1..5),
+        select(vec![Heavy::All, Heavy::OffTheCut, Heavy::None]),
+    )
+        .prop_map(|(temperature, top, places, likely, heavy)| {
+            let cut = top - CUT * temperature;
+            let mut logits: Vec<f32> = places
+                .iter()
+                .map(|&place| match place {
+                    Place::Below(below) => top - below * temperature,
+                    Place::Cut(steps) => nudge(cut, steps),
+                })
+                .collect();
+            for (at, below) in likely {
+                logits.insert(at.index(logits.len() + 1), top - below * temperature);
+            }
+            let keep = |scaled: f32| match heavy {
+                Heavy::All => true,
+                Heavy::OffTheCut => scaled != -CUT,
+                Heavy::None => !(3.5..=CUT).contains(&-scaled),
+            };
+            logits.retain(|&logit| keep((logit - top) / temperature));
+            (logits, temperature)
         })
 }
 
@@ -184,6 +324,116 @@ proptest! {
         let (mut a, mut b) = (sampler(temperature, top_p, seed), sampler(temperature, top_p, seed));
         for logits in &runs {
             prop_assert_eq!(a.sample(logits), b.sample(logits));
+        }
+    }
+}
+
+/// The heaviest light tokens lie just below the cut, where the light weight must still bound
+/// exp's rounded results.
+#[test]
+fn light_tokens_weigh_at_most_the_light_weight() {
+    let mut x = (-CUT).next_down();
+    for _ in 0..10_000 {
+        assert!(
+            f64::from(x.exp()) <= light_weight(),
+            "exp({x}) = {}",
+            x.exp()
+        );
+        x = x.next_down();
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    /// A token is heavy when its scaled logit is at least `-CUT`; the floor makes that one
+    /// compare of the logit, so it must split the logits exactly where the scaled values cross.
+    #[test]
+    fn the_heavy_floor_splits_where_the_scaled_logits_cross_the_cut(
+        max in -100.0_f32..100.0,
+        temperature in 0.05_f32..=2.0,
+        spread in vec(-150.0_f32..0.0, 32),
+        steps in vec(-3..=3, 16),
+    ) {
+        let floor = heavy_floor(max, temperature).unwrap();
+        let estimate = max - CUT * temperature;
+        let near = steps.iter().flat_map(|&s| [nudge(floor, s), nudge(estimate, s)]);
+        for logit in spread.iter().map(|&s| max + s).chain(near) {
+            prop_assert_eq!(
+                logit >= floor,
+                (logit - max) / temperature >= -CUT,
+                "logit {} floor {}", logit, floor
+            );
+        }
+        prop_assert!((floor.next_down() - max) / temperature < -CUT);
+    }
+
+    /// On logits shaped like the model's a draw is mostly answered from the heavy tokens alone;
+    /// whichever way it is answered, it picks the token the whole computation picks.
+    #[test]
+    fn model_shaped_picks_match_the_whole_computation(
+        logits in model_logits(),
+        temperature in 0.05_f32..=2.0,
+        top_p in prop_oneof![Just(1.0_f32), 0.1_f32..1.0],
+        u in 0.0_f64..1.0,
+    ) {
+        let mut candidates = Vec::new();
+        prop_assert_eq!(
+            pick(&logits, temperature, top_p, u, &mut candidates),
+            reference_pick(&logits, temperature, top_p, u)
+        );
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    /// The light tokens' unknown weights move where a token's running weight ends, and where the
+    /// nucleus ends: draws and nucleus masses placed at and next to those ends are where an answer
+    /// from the heavy tokens alone would go wrong. Random draws rarely land there.
+    #[test]
+    fn picks_at_token_ends_match_the_whole_computation(
+        (logits, temperature) in cut_logits(),
+        ends in vec(any::<Index>(), 6),
+        kept in vec(any::<Index>(), 2),
+    ) {
+        let weights = weights(&logits, temperature);
+        let total: f64 = weights.iter().map(|&w| f64::from(w)).sum();
+        let mut candidates = Vec::new();
+        let ends_at = running_sums(weights.iter().copied());
+        let all: Vec<usize> = (0..logits.len()).collect();
+        for token in ends.iter().map(|end| end.index(logits.len())) {
+            for u in around(ends_at[token] / total).into_iter().filter(|u| (0.0..1.0).contains(u)) {
+                prop_assert_eq!(
+                    pick(&logits, temperature, 1.0, u, &mut candidates),
+                    walk(&all, &weights, u * total),
+                    "u {} at the end of token {}", u, token
+                );
+            }
+        }
+        let order = heaviest_first(&weights);
+        let kept_at = running_sums(order.iter().map(|&i| weights[i]));
+        let heavy = weights.iter().filter(|&&w| f64::from(w) > light_weight()).count();
+        let top = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let light = logits.iter().filter(|&&l| (l - top) / temperature < -CUT).count();
+        let light_mass = f64::from(u32::try_from(light).unwrap()) * light_weight();
+        let ranks = [heavy, logits.len()].into_iter().zip(&kept).map(|(end, rank)| rank.index(end));
+        for rank in ranks.chain([heavy - 1, heavy.min(logits.len() - 1)]) {
+            for share in [-0.5, 0.0, 0.5, 1.5] {
+                let mass = narrow((kept_at[rank] + share * light_mass) / total);
+                for top_p in [mass, mass.next_up()] {
+                    if !(0.0..1.0).contains(&top_p) {
+                        continue;
+                    }
+                    for u in [0.7, 1.0_f64.next_down()] {
+                        prop_assert_eq!(
+                            pick(&logits, temperature, top_p, u, &mut candidates),
+                            nucleus_pick(&order, &weights, top_p, u),
+                            "top_p {} at the end of rank {}", top_p, rank
+                        );
+                    }
+                }
+            }
         }
     }
 }
