@@ -12,6 +12,7 @@ use crate::matrix::{Matrix, Resident};
 use crate::threads::crew;
 use crate::weights::plan::{Plan, Planned, Readers};
 use crate::weights::{Weights, read_in};
+use cudarc::driver::CudaSlice;
 use half::f16;
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -575,7 +576,7 @@ fn together_and_alone(moe: &Moe, x: &[f32], start: &[f32], groups: &[&[Pick]]) -
     let x = GPU.upload(x).unwrap();
     let on = |id: ExpertId| &moe.experts[id.0];
     let mut together = GPU.upload(start).unwrap();
-    (moe.single_grouped_on_gpu(&KERNELS, &x, groups, on, &mut together)).unwrap();
+    (moe.single_grouped_on_gpu(&KERNELS, &x, None, groups, on, &mut together)).unwrap();
     let mut alone = GPU.upload(start).unwrap();
     (moe.each_on_gpu(&KERNELS, &x, groups, on, &mut alone)).unwrap();
     [together, alone].map(|out| {
@@ -641,6 +642,47 @@ fn experts_off_the_gpu_or_of_mixed_types_run_alone() {
         !together_on(&GPU, &groups, |id| &mixed.experts[id.0]),
         "mixed types"
     );
+}
+
+/// A single token's shared expert, its gate and up in one launch over the token's int8 row, and
+/// the routed experts reading that row give the floats each gives with roundings of its own; a
+/// shared expert whose gate and up differ in type keeps its own launches.
+#[test]
+fn a_single_tokens_experts_share_its_rounding_as_with_their_own() {
+    let mut rng = StdRng::seed_from_u64(21);
+    let bits = |out: &CudaSlice<f32>| {
+        let floats = GPU.download(out).unwrap();
+        floats.iter().map(|v| v.to_bits()).collect::<Vec<u32>>()
+    };
+    for kind in [GgmlType::Q8_0, GgmlType::IQ1_M] {
+        let moe = on_gpu_but(grouped_layer(22, kind), |_| false);
+        assert!(moe.shared.single_matrices(&GPU).is_some(), "{kind:?}");
+        let dim = moe.router.project.cols();
+        let [x, start] = [(); 2].map(|()| {
+            (0..dim)
+                .map(|_| rng.random_range(-1.0..1.0))
+                .collect::<Vec<f32>>()
+        });
+        let x = GPU.upload(&x).unwrap();
+        let rounded = GPU.rounded_to_int8(&x, dim).unwrap();
+        let shared = |rounded| bits(&moe.shared_on_gpu(&KERNELS, &x, rounded).unwrap());
+        assert_eq!(shared(Some(&rounded)), shared(None), "{kind:?} shared");
+        let picks = token_picks(&[(1, 0.6), (4, 0.9), (5, 0.3)]);
+        let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
+        let routed = |rounded| {
+            let mut out = GPU.upload(&start).unwrap();
+            let on = |id: ExpertId| &moe.experts[id.0];
+            (moe.single_grouped_on_gpu(&KERNELS, &x, rounded, &groups, on, &mut out)).unwrap();
+            bits(&out)
+        };
+        assert_eq!(routed(Some(&rounded)), routed(None), "{kind:?} routed");
+    }
+    let kinds = |e: usize| match e {
+        8 => [GgmlType::Q8_0, GgmlType::IQ1_M, GgmlType::Q8_0],
+        _ => [GgmlType::Q8_0; 3],
+    };
+    let mixed = on_gpu_but(layer_of(23, 256, kinds, |weights| weights), |_| false);
+    assert!(mixed.shared.single_matrices(&GPU).is_none(), "mixed types");
 }
 
 /// An expert on the GPU gives the outputs it gives through the host, up to the rounding of `exp`.
