@@ -119,13 +119,9 @@ fn start(cli: &Cli, path: &Path) -> Result<(Engine, oneshot::Receiver<()>), Star
     let tokenizer = Arc::new(Tokenizer::from_metadata(metadata)?);
     let prompter = Prompter::from_metadata(metadata, Arc::clone(&tokenizer), context)?;
     let id = ModelId(metadata.str("general.name")?.to_owned());
-    let profile = match cli.expert_profile() {
-        Some(path) => {
-            let bytes = fs::read(path).map_err(StartError::ProfileFile)?;
-            Some(Profile::from_bytes(&bytes, config.moe.experts)?)
-        }
-        None => None,
-    };
+    let profile = (cli.expert_profile())
+        .map(|path| profile_in(path, config.moe.experts))
+        .transpose()?;
     let ordinals = match cli.gpus() {
         [] => vec![Gpu::roomiest()?],
         ordinals => ordinals.to_vec(),
@@ -150,6 +146,12 @@ fn start(cli: &Cli, path: &Path) -> Result<(Engine, oneshot::Receiver<()>), Star
     let (model, context) = (&engine.model().0, context.0);
     tracing::info!("loaded {model} in {seconds:.1} s, for up to {context} tokens a conversation");
     Ok((engine, gone))
+}
+
+/// The profile in the file at `path`, for layers of `experts` routed experts.
+fn profile_in(path: &Path, experts: usize) -> Result<Profile, StartError> {
+    let bytes = fs::read(path).map_err(StartError::ProfileFile)?;
+    Ok(Profile::from_bytes(&bytes, experts)?)
 }
 
 /// What the engine thread loads the model from, and reads its jobs with.
