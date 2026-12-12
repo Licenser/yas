@@ -852,29 +852,20 @@ impl<'g> Kernels<'g> {
             return Ok(outs);
         }
         let ring = keys.ring.slice(..keys.window * heads.dim);
-        let parts = [ring, keys.chunk.slice(..)]
-            .into_iter()
-            .chain(keys.compressed.map(|c| c.slice(..)));
-        let parts: Vec<CudaView<f32>> = parts.collect();
-        // SAFETY: the halves below write each row, a launch each part.
-        let mut rows = unsafe {
-            self.gpu
-                .unwritten::<u16>(parts.iter().map(CudaView::len).sum())
-        }?;
-        let mut at = 0;
-        for part in &parts {
-            let n = part.len();
-            let count = n as u64;
-            let mut to = rows.slice_mut(at..at + n);
-            let mut launch = self.gpu.launcher(&self.halves);
-            launch.arg(&mut to).arg(part).arg(&count);
-            self.gpu.timed(c"halves", 0, || {
-                // SAFETY: a thread reads a float of `part` and writes its f16 within `to`.
-                unsafe { launch.launch(spread(n)) }?;
-                Ok(())
-            })?;
-            at += n;
-        }
+        let own = keys.window + tokens;
+        // SAFETY: the halves below write each row, the ring's then the chunk's.
+        let mut rows = unsafe { self.gpu.unwritten::<u16>(own * heads.dim) }?;
+        self.halves(&ring, &mut rows.slice_mut(..ring.len()))?;
+        self.halves(&keys.chunk.slice(..), &mut rows.slice_mut(ring.len()..))?;
+        let compressed = keys
+            .compressed
+            .map(|c| {
+                // SAFETY: the halves below write each row.
+                let mut halves = unsafe { self.gpu.unwritten::<u16>(c.len()) }?;
+                self.halves(&c.slice(..), &mut halves.slice_mut(..))?;
+                Ok::<_, GpuError>(halves)
+            })
+            .transpose()?;
         let part = split.unwrap_or(keys.stride).max(1);
         let most_parts = keys.stride.div_ceil(part).max(1);
         let mut parts = split
@@ -885,7 +876,7 @@ impl<'g> Kernels<'g> {
                     .unwritten::<f32>(tokens * heads.count * most_parts * (heads.dim + 2))
             })
             .transpose()?;
-        let [stride, rope, head_count] = [keys.stride, heads.rope, heads.count].map(int);
+        let [own, stride, rope, head_count] = [own, keys.stride, heads.rope, heads.count].map(int);
         let [part_keys, most] = [part, most_parts].map(int);
         let round = i32::from(round);
         let config = LaunchConfig {
@@ -903,6 +894,11 @@ impl<'g> Kernels<'g> {
         let null = 0_u64;
         let mut launch = self.gpu.launcher(&self.attend_tiles);
         launch.arg(&out).arg(queries).arg(&rows);
+        match &compressed {
+            Some(compressed) => launch.arg(compressed),
+            None => launch.arg(&null),
+        };
+        launch.arg(&own);
         launch.arg(keys.lists).arg(keys.counts).arg(&stride);
         launch.arg(sinks).arg(rotations).arg(&rope).arg(&head_count);
         launch.arg(&heads.scale).arg(&round);
@@ -913,9 +909,9 @@ impl<'g> Kernels<'g> {
         launch.arg(&part_keys).arg(&most);
         self.gpu.timed(c"attend_tiles", 0, || {
             // SAFETY: a block reads its token's query, list and rotation, the f16 rows its list
-            // names, numbered as `rows` holds them, and its heads' sinks; it writes its token's
-            // rows of its heads' groups in `outs`, whose addresses `out` holds, or with a split
-            // its part's slots of its heads in `parts`.
+            // names, numbered across `rows`' `own` and the compressed rows, and its heads' sinks;
+            // it writes its token's rows of its heads' groups in `outs`, whose addresses `out`
+            // holds, or with a split its part's slots of its heads in `parts`.
             unsafe { launch.launch(config) }?;
             Ok(())
         })?;
@@ -931,6 +927,32 @@ impl<'g> Kernels<'g> {
         }
         drop(written);
         Ok(outs)
+    }
+
+    /// Each float of `from` as an f16 into `to`, rounded to the nearest.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `to` does not hold a value a float.
+    pub(crate) fn halves(
+        &self,
+        from: &CudaView<f32>,
+        to: &mut CudaViewMut<u16>,
+    ) -> Result<(), GpuError> {
+        let n = from.len();
+        assert_eq!(to.len(), n, "a value a float");
+        let count = n as u64;
+        let mut launch = self.gpu.launcher(&self.halves);
+        launch.arg(to).arg(from).arg(&count);
+        self.gpu.timed(c"halves", 0, || {
+            // SAFETY: a thread reads a float of `from` and writes its f16 within `to`.
+            unsafe { launch.launch(spread(n)) }?;
+            Ok(())
+        })
     }
 
     /// Folds each head's parts in `merge`, in order, into a softmax its sink of `sinks` starts,

@@ -1062,11 +1062,15 @@ struct TileAttention {
     __device__ __forceinline__ unsigned key_row(const unsigned* sel, int n) const {
         return (tid >> 3) < n ? sel[tid >> 3] : 0u;
     }
-    // Starts to copy a tile of keys, the thread's the row `row` of kc, of which n are left.
-    __device__ __forceinline__ void load_keys(uint16_t* to, const uint16_t* kc, unsigned row, int n) {
+    // Starts to copy a tile of keys, the thread's the row `row`, of which n are left: of the `own` rows of `keys` or
+    // the rows of `compressed` after them.
+    __device__ __forceinline__ void load_keys(uint16_t* to, const uint16_t* keys, const uint16_t* compressed,
+                                              unsigned own, unsigned row, int n) {
         const int j = tid >> 3;
         const bool in = j < n;
-        const uint16_t* from = kc + static_cast<size_t>(row) * D + 8 * (tid & 7);
+        const uint16_t* kc =
+            row < own ? keys + static_cast<size_t>(row) * D : compressed + static_cast<size_t>(row - own) * D;
+        const uint16_t* from = kc + 8 * (tid & 7);
 #pragma unroll
         for (int i = 0; i < 8; i++) {
             cp_async16(to + at(j, 8 * i + (tid & 7)), from + 64 * i, in);
@@ -1233,15 +1237,16 @@ struct TileAttention {
 #endif
 
 // Block (token, 32 heads) of 8 warps, the blocks of a token neighbours: attention on the tensor cores, f16 in, f32
-// sums, after temp's ds_attn. Each head of the token's roped query in `queries` attends over the f16 rows of `keys`
-// its list names, each key also its value, with its sink of `sinks` taking a share; the output is turned back by the
-// token's `rotations` of its last `rope` dims and, when `round`, rounded to e4m3, into its group's rows of `out`.
+// sums, after temp's ds_attn. Each head of the token's roped query in `queries` attends over the f16 rows its list
+// names, numbered across the `own` rows of `keys`, the ring's and the chunk's, then the rows of `compressed`, each key
+// also its value, with its sink of `sinks` taking a share; the output is turned back by the token's `rotations` of
+// its last `rope` dims and, when `round`, rounded to e4m3, into its group's rows of `out`.
 // With `parts`, block (token, 32 heads, split) takes the `part` keys of the list from split * part on, and leaves its
 // heads' sums without the sink in their slots of `parts`, `most_parts` a head, for attend_merge.
 extern "C" __global__ void __launch_bounds__(256, 1)
-    attend_tiles(HeadGroups out, const float* queries, const uint16_t* keys, const unsigned* lists, const int* counts,
-                 int stride, const float* sinks, const float* rotations, int rope, int heads, float scale, int round,
-                 float* parts, int part, int most_parts) {
+    attend_tiles(HeadGroups out, const float* queries, const uint16_t* keys, const uint16_t* compressed, int own,
+                 const unsigned* lists, const int* counts, int stride, const float* sinks, const float* rotations,
+                 int rope, int heads, float scale, int round, float* parts, int part, int most_parts) {
 #if __CUDA_ARCH__ >= 800
     using A = TileAttention;
     extern __shared__ __align__(16) float sm[];
@@ -1257,9 +1262,9 @@ extern "C" __global__ void __launch_bounds__(256, 1)
     const unsigned* sel = lists + static_cast<size_t>(t) * stride + skip;
     const auto tile = [&](int j) { return a.ks + j % A::TILES * A::T * A::D; };
     // Two tiles load while the queries do, through the third.
-    a.load_keys(tile(0), keys, a.key_row(sel, n), n);
+    a.load_keys(tile(0), keys, compressed, own, a.key_row(sel, n), n);
     cp_async_commit();
-    a.load_keys(tile(1), keys, a.key_row(sel + A::T, n - A::T), n - A::T);
+    a.load_keys(tile(1), keys, compressed, own, a.key_row(sel + A::T, n - A::T), n - A::T);
     cp_async_commit();
     // The thread's row of the tile after next, read a tile ahead.
     unsigned ahead = a.key_row(sel + 2 * A::T, n - 2 * A::T);
@@ -1284,7 +1289,7 @@ extern "C" __global__ void __launch_bounds__(256, 1)
     for (int j = 0; j * A::T < n; j++) {
         a.softmax(s, mx, sum);
         const int later = n - (j + 2) * A::T;
-        a.load_keys(tile(j + 2), keys, ahead, later);
+        a.load_keys(tile(j + 2), keys, compressed, own, ahead, later);
         cp_async_commit();
         ahead = a.key_row(sel + (j + 3) * A::T, later - A::T);
         cp_async_wait<1>();
