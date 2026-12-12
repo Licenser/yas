@@ -1,6 +1,6 @@
 use super::{
     Choice, Expert, ExpertId, Moe, Pick, Prefetched, Router, Routes, Steps, Streamed, picks,
-    prefetch_layers, score,
+    prefetch_layers, score, together_on,
 };
 use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::fixture::{Reference, assert_close, onto};
@@ -15,6 +15,7 @@ use crate::weights::{Weights, read_in};
 use half::f16;
 use proptest::collection::vec;
 use proptest::prelude::*;
+use proptest::sample::subsequence;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -23,6 +24,9 @@ use std::thread;
 
 /// The GPU with the most memory, shared by the tests of this process.
 static GPU: LazyLock<Gpu> = LazyLock::new(|| Gpu::new(Gpu::roomiest().unwrap()).unwrap());
+
+/// The kernels on [`GPU`].
+static KERNELS: LazyLock<Kernels<'static>> = LazyLock::new(|| Kernels::new(&GPU).unwrap());
 
 /// Layer `layer` of the tiny model, its routed experts still in the model's file.
 fn mapped<'a>(tiny: &'a Reference, config: &Config, layer: usize) -> Moe<'a> {
@@ -541,6 +545,104 @@ fn grouped_experts_in_f16_give_the_outputs_of_their_decoded_matrices() {
     assert_close(&got, &want, 1e-3, "routed experts");
 }
 
+/// `moe` with its router, its shared expert and its routed experts on the GPU, but the routed
+/// experts `off` names.
+fn on_gpu_but(mut moe: Moe<'static>, off: impl Fn(usize) -> bool) -> Moe<'static> {
+    let (always, routed) = moe.weights_mut();
+    for weights in always {
+        onto(weights, &GPU);
+    }
+    for (e, expert) in routed.enumerate() {
+        if !off(e) {
+            for weights in expert {
+                onto(weights, &GPU);
+            }
+        }
+    }
+    moe
+}
+
+/// A single token's picks of the experts of `picked` with their weights.
+fn token_picks(picked: &[(usize, f32)]) -> Vec<Pick> {
+    (picked.iter())
+        .map(|&(e, weight)| (ExpertId(e), 0, weight))
+        .collect()
+}
+
+/// The bits of `start` plus the weighted outputs of the experts of `groups` for the single token
+/// `x`: the experts run together, and each alone.
+fn together_and_alone(moe: &Moe, x: &[f32], start: &[f32], groups: &[&[Pick]]) -> [Vec<u32>; 2] {
+    let x = GPU.upload(x).unwrap();
+    let on = |id: ExpertId| &moe.experts[id.0];
+    let mut together = GPU.upload(start).unwrap();
+    (moe.single_grouped_on_gpu(&KERNELS, &x, groups, on, &mut together)).unwrap();
+    let mut alone = GPU.upload(start).unwrap();
+    (moe.each_on_gpu(&KERNELS, &x, groups, on, &mut alone)).unwrap();
+    [together, alone].map(|out| {
+        let floats = GPU.download(&out).unwrap();
+        floats.iter().map(|v| v.to_bits()).collect()
+    })
+}
+
+/// A single token's experts on the GPU run together and add the floats each adds alone, with
+/// matrices of one type and with a type for each step.
+#[test]
+fn a_single_tokens_experts_together_add_the_floats_of_each_alone() {
+    let mut rng = StdRng::seed_from_u64(16);
+    let steps = |_| [GgmlType::Q8_0, GgmlType::Q8_0, GgmlType::IQ1_M];
+    let layers = [
+        grouped_layer(17, GgmlType::Q8_0),
+        grouped_layer(17, GgmlType::IQ1_M),
+        layer_of(17, 256, steps, |weights| weights),
+    ];
+    let picks = token_picks(&[(0, 0.7), (2, 0.4), (3, 1.1), (7, 0.2)]);
+    let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
+    for (l, moe) in layers.into_iter().enumerate() {
+        let moe = on_gpu_but(moe, |_| false);
+        let dim = moe.router.project.cols();
+        let [x, start] = [(); 2].map(|()| {
+            (0..dim)
+                .map(|_| rng.random_range(-1.0..1.0))
+                .collect::<Vec<f32>>()
+        });
+        assert!(
+            together_on(&GPU, &groups, |id| &moe.experts[id.0]),
+            "layer {l}"
+        );
+        let [together, alone] = together_and_alone(&moe, &x, &start, &groups);
+        assert_eq!(together, alone, "layer {l}");
+    }
+}
+
+/// A single token's experts run alone when one of them is not on the GPU or a step's matrices
+/// differ in type; without the one off the GPU, which a pass runs on the host, the others run
+/// together and add the floats each adds alone.
+#[test]
+fn experts_off_the_gpu_or_of_mixed_types_run_alone() {
+    let mut rng = StdRng::seed_from_u64(18);
+    let moe = on_gpu_but(grouped_layer(19, GgmlType::IQ1_M), |e| e == 3);
+    let on = |id: ExpertId| &moe.experts[id.0];
+    let picks = token_picks(&[(1, 0.5), (3, 0.8), (6, 0.3)]);
+    let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
+    assert!(!together_on(&GPU, &groups, on), "an expert off the GPU");
+    let rest = [groups[0], groups[2]];
+    assert!(together_on(&GPU, &rest, on), "the experts on the GPU");
+    let dim = moe.router.project.cols();
+    let [x, start] = [(); 2].map(|()| {
+        (0..dim)
+            .map(|_| rng.random_range(-1.0..1.0))
+            .collect::<Vec<f32>>()
+    });
+    let [together, alone] = together_and_alone(&moe, &x, &start, &rest);
+    assert_eq!(together, alone, "the experts on the GPU");
+    let kinds = |e: usize| [[GgmlType::Q8_0, GgmlType::IQ1_M][e % 2]; 3];
+    let mixed = on_gpu_but(layer_of(19, 256, kinds, |weights| weights), |_| false);
+    assert!(
+        !together_on(&GPU, &groups, |id| &mixed.experts[id.0]),
+        "mixed types"
+    );
+}
+
 /// An expert on the GPU gives the outputs it gives through the host, up to the rounding of `exp`.
 #[test]
 fn experts_run_on_the_gpu_as_through_the_host() {
@@ -730,6 +832,36 @@ proptest! {
             .collect();
         expected.sort_by_key(|&(expert, token, _)| (expert, token));
         prop_assert_eq!(picks(&routes, 16), expected);
+    }
+}
+
+thread_local! {
+    /// A layer of `IQ1_M` experts, all on the GPU.
+    static ON_GPU: Moe<'static> = on_gpu_but(grouped_layer(20, GgmlType::IQ1_M), |_| false);
+}
+
+proptest! {
+    // Each case runs a dozen launches on small matrices.
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    /// Whichever experts a single token picks, with whatever weights, together they add the floats
+    /// each adds alone: the picks set each matrix's place in the launches, each row's weight and
+    /// the order of the sum.
+    #[test]
+    fn picked_experts_together_add_the_floats_of_each_alone(
+        picked in subsequence((0..8).collect::<Vec<usize>>(), 1..=8),
+        weights in vec(-2.0_f32..2.0, 8),
+        x in vec(-1.0_f32..1.0, 256),
+        start in vec(-1.0_f32..1.0, 256),
+    ) {
+        ON_GPU.with(|moe| {
+            let picked: Vec<(usize, f32)> = picked.iter().map(|&e| (e, weights[e])).collect();
+            let picks = token_picks(&picked);
+            let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
+            let [together, alone] = together_and_alone(moe, &x, &start, &groups);
+            prop_assert_eq!(together, alone);
+            Ok(())
+        })?;
     }
 }
 

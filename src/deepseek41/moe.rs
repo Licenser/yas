@@ -6,7 +6,9 @@ mod tests;
 
 use crate::deepseek41::config;
 use crate::deepseek41::kernels::Kernels;
-use crate::gpu::{Buffer, Bytes, CopyMemory, Download, Gpu, GpuError, GpuMatrix, TokenRows};
+use crate::gpu::{
+    Buffer, Bytes, CopyMemory, Download, Gpu, GpuError, GpuMatrix, TokenRows, int8_row_bytes,
+};
 
 use crate::matrix::Resident;
 use crate::matrix::{Matrix, Split, Tokens};
@@ -726,7 +728,13 @@ impl<'a> Moe<'a> {
                 gpu.wait_for_copies()?;
                 self.grouped_on_gpu(kernels, x, &arriving, capacity, on, &mut out)?;
             }
-            self.each_on_gpu(kernels, x, &here, on, &mut out)?;
+            // A single token's experts on the GPU run together, a launch for each step, where
+            // their matrices allow.
+            if tokens == 1 && together_on(gpu, &here, on) {
+                self.single_grouped_on_gpu(kernels, x, &here, on, &mut out)?;
+            } else {
+                self.each_on_gpu(kernels, x, &here, on, &mut out)?;
+            }
             Ok::<_, GpuError>(out)
         };
         let Some(on_host) = on_host else {
@@ -797,6 +805,60 @@ impl<'a> Moe<'a> {
             kernels.scatter_add_rows(&outputs, &rows, out)?;
         }
         Ok(())
+    }
+
+    /// Adds into `out` the weighted outputs of a single token's experts of `groups`, each an
+    /// expert's pick, which [`together_on`] runs together: a launch for each step, the outputs
+    /// added in the groups' order.
+    fn single_grouped_on_gpu<'e>(
+        &self,
+        kernels: &Kernels,
+        x: &CudaSlice<f32>,
+        groups: &[&[Pick]],
+        on: impl Fn(ExpertId) -> &'e Expert<'e>,
+        out: &mut CudaSlice<f32>,
+    ) -> Result<(), GpuError> {
+        let gpu = kernels.gpu;
+        let dim = self.router.project.cols();
+        assert!(groups.iter().all(|g| g.len() == 1), "a pick an expert");
+        let matrices: Vec<[&GpuMatrix; 3]> = (groups.iter())
+            .map(|g| on(g[0].0).matrices_on(gpu).expect("an expert on the GPU"))
+            .collect();
+        let [gates, ups, downs] = [0, 1, 2].map(|step| {
+            let each = matrices.iter().map(|m| m[step]);
+            each.collect::<Vec<&GpuMatrix>>()
+        });
+        let limit = on(groups[0][0].0).limit;
+        let (count, hidden) = (groups.len(), gates[0].rows());
+        let weights: Vec<f32> = groups.iter().map(|g| g[0].2).collect();
+        let weights = gpu.upload(&weights)?;
+        // The gates and the ups read the token's one int8 row.
+        let rounded = gpu.rounded_to_int8(x, dim)?;
+        // SAFETY: the products write every float before the activation reads it.
+        let mut gate = unsafe { gpu.unwritten::<f32>(count * hidden) }?;
+        // SAFETY: as above.
+        let mut up = unsafe { gpu.unwritten::<f32>(count * hidden) }?;
+        gpu.single_int8_products(&gates, &rounded, 0, &mut gate)?;
+        gpu.single_int8_products(&ups, &rounded, 0, &mut up)?;
+        drop(rounded);
+        kernels.activate(
+            &mut gate.slice_mut(..),
+            &up.slice(..),
+            &weights.slice(..),
+            limit,
+        )?;
+        drop(up);
+        // Each down reads its expert's int8 row of activations.
+        let activated = gpu.rounded_to_int8(&gate, hidden)?;
+        drop(gate);
+        // SAFETY: the products write every float before the sum reads it.
+        let mut products = unsafe { gpu.unwritten::<f32>(count * dim) }?;
+        gpu.single_int8_products(&downs, &activated, int8_row_bytes(hidden), &mut products)?;
+        drop(activated);
+        let order: Vec<u32> = (0..count)
+            .map(|i| u32::try_from(i).expect("picks fit in u32"))
+            .collect();
+        kernels.add_picks(&products, &*gpu.upload(&order)?, out, count)
     }
 
     /// Adds into `out` the weighted outputs of the experts on the GPU of `groups`, each an
@@ -1154,6 +1216,22 @@ pub fn prefetch_layers<'g>(
         Prefetched { experts }
     });
     Ok(prefetched.collect())
+}
+
+/// Whether a single token's experts of `groups`, each an expert's pick, run together on `gpu`:
+/// all there with one limit, each step's matrices ones that [`Gpu::single_int8_products`] takes.
+fn together_on<'e>(gpu: &Gpu, groups: &[&[Pick]], on: impl Fn(ExpertId) -> &'e Expert<'e>) -> bool {
+    let experts: Vec<&Expert> = groups.iter().map(|group| on(group[0].0)).collect();
+    let Some(matrices) = (experts.iter())
+        .map(|expert| expert.matrices_on(gpu))
+        .collect::<Option<Vec<[&GpuMatrix; 3]>>>()
+    else {
+        return false;
+    };
+    let limit = |expert: &&Expert| expert.limit.to_bits() == experts[0].limit.to_bits();
+    let step =
+        |s: usize| gpu.multiplies_singles(&matrices.iter().map(|m| m[s]).collect::<Vec<_>>());
+    experts.iter().all(limit) && (0..3).all(step)
 }
 
 /// `count` values yet to be set.
