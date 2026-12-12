@@ -31,6 +31,18 @@ macro_rules! probe_lazy {
     };
 }
 
+/// A conversation of `messages` messages becomes a prompt's tokens.
+#[inline(always)]
+pub fn prompt_start(messages: usize) {
+    probe!(yas, prompt_start, messages);
+}
+
+/// The prompt has `tokens` tokens, none when the template or the tokenizer refused it.
+#[inline(always)]
+pub fn prompt_done(tokens: usize) {
+    probe!(yas, prompt_done, tokens);
+}
+
 /// An answer to a prompt of `prompt` tokens starts.
 #[inline(always)]
 pub fn answer_start(prompt: TokenCount) {

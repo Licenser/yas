@@ -14,6 +14,18 @@ usdt:*:yas:*_start /!@named[tid]/ {
         pid, tid, comm);
 }
 
+usdt:*:yas:prompt_start {
+    $t = nsecs;
+    printf("{\"ph\":\"B\",\"name\":\"prompt\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"messages\":%lld}},\n",
+        pid, tid, $t / 1000, $t % 1000, arg0);
+}
+
+usdt:*:yas:prompt_done {
+    $t = nsecs;
+    printf("{\"ph\":\"E\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"tokens\":%lld}},\n",
+        pid, tid, $t / 1000, $t % 1000, arg0);
+}
+
 usdt:*:yas:answer_start {
     $t = nsecs;
     printf("{\"ph\":\"B\",\"name\":\"answer\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"prompt\":%lld}},\n",

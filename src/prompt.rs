@@ -6,6 +6,7 @@ mod tests;
 use crate::chat::{ChatTemplate, TemplateError};
 use crate::gguf::{Metadata, MetadataError, Value};
 use crate::openai::Message;
+use crate::probes;
 use crate::tokenizer::{Tokenizer, TokenizerError};
 use crate::tokens::{TokenCount, TokenId};
 use std::sync::Arc;
@@ -87,8 +88,10 @@ impl Prompter {
     /// [`PromptError`] when the template refuses the conversation, or its tokens fill the
     /// context.
     pub fn prompt(&self, messages: &[Message]) -> Result<Vec<TokenId>, PromptError> {
-        let text = self.template.render(messages, true)?;
-        let tokens = self.tokenizer.encode(&text)?;
+        probes::prompt_start(messages.len());
+        let tokens = self.tokens(messages);
+        probes::prompt_done(tokens.as_ref().map_or(0, Vec::len));
+        let tokens = tokens?;
         let count = TokenCount(u32::try_from(tokens.len()).unwrap_or(u32::MAX));
         if count >= self.context {
             return Err(PromptError::TooLong {
@@ -97,5 +100,11 @@ impl Prompter {
             });
         }
         Ok(tokens)
+    }
+
+    /// The tokens of `messages` rendered by the template.
+    fn tokens(&self, messages: &[Message]) -> Result<Vec<TokenId>, PromptError> {
+        let text = self.template.render(messages, true)?;
+        Ok(self.tokenizer.encode(&text)?)
     }
 }
