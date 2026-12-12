@@ -66,8 +66,9 @@ const TILE_ALIGN: usize = 16;
 const TILED_FROM: usize = 512;
 
 /// The kernels of `kernels/matrix.cu` that multiply a chunk's tokens in int8 on the tensor cores,
-/// by the type of the matrices they read: in tiles of 128 tokens and of 32, alone and grouped.
-const INT8_KERNELS: [(GgmlType, &CStr, &CStr, &CStr, &CStr, &CStr); 6] = [
+/// by the type of the matrices they read: in tiles of 128 tokens and of 32, alone and grouped, then
+/// a single token's, alone and grouped.
+const INT8_KERNELS: [(GgmlType, &CStr, &CStr, &CStr, &CStr, &CStr, &CStr); 6] = [
     (
         GgmlType::IQ2_XXS,
         c"int8_iq2_xxs",
@@ -75,6 +76,7 @@ const INT8_KERNELS: [(GgmlType, &CStr, &CStr, &CStr, &CStr, &CStr); 6] = [
         c"int8_grouped_iq2_xxs",
         c"int8_grouped_iq2_xxs_128",
         c"int8_iq2_xxs_1",
+        c"int8_grouped_iq2_xxs_1",
     ),
     (
         GgmlType::IQ2_XS,
@@ -83,6 +85,7 @@ const INT8_KERNELS: [(GgmlType, &CStr, &CStr, &CStr, &CStr, &CStr); 6] = [
         c"int8_grouped_iq2_xs",
         c"int8_grouped_iq2_xs_128",
         c"int8_iq2_xs_1",
+        c"int8_grouped_iq2_xs_1",
     ),
     (
         GgmlType::IQ1_M,
@@ -91,6 +94,7 @@ const INT8_KERNELS: [(GgmlType, &CStr, &CStr, &CStr, &CStr, &CStr); 6] = [
         c"int8_grouped_iq1_m",
         c"int8_grouped_iq1_m_128",
         c"int8_iq1_m_1",
+        c"int8_grouped_iq1_m_1",
     ),
     (
         GgmlType::Q5_K,
@@ -99,6 +103,7 @@ const INT8_KERNELS: [(GgmlType, &CStr, &CStr, &CStr, &CStr, &CStr); 6] = [
         c"int8_grouped_q5_k",
         c"int8_grouped_q5_k_128",
         c"int8_q5_k_1",
+        c"int8_grouped_q5_k_1",
     ),
     (
         GgmlType::Q6_K,
@@ -107,6 +112,7 @@ const INT8_KERNELS: [(GgmlType, &CStr, &CStr, &CStr, &CStr, &CStr); 6] = [
         c"int8_grouped_q6_k",
         c"int8_grouped_q6_k_128",
         c"int8_q6_k_1",
+        c"int8_grouped_q6_k_1",
     ),
     (
         GgmlType::Q8_0,
@@ -115,6 +121,7 @@ const INT8_KERNELS: [(GgmlType, &CStr, &CStr, &CStr, &CStr, &CStr); 6] = [
         c"int8_grouped_q8_0",
         c"int8_grouped_q8_0_128",
         c"int8_q8_0_1",
+        c"int8_grouped_q8_0_1",
     ),
 ];
 
@@ -171,6 +178,10 @@ const INT8_CAPABILITY: i32 = 8;
 
 /// Rows a block of the single-token int8 kernels multiplies, a warp each.
 const SINGLE_INT8_ROWS: u32 = 8;
+
+/// Most matrices a launch of the grouped single-token int8 kernels takes, the kernels'
+/// `MOST_MATRICES`.
+const MOST_MATRICES: usize = 8;
 
 /// Tokens a block of the narrow int8 kernels multiplies.
 const INT8_NARROW: u32 = 32;
@@ -646,7 +657,20 @@ struct Int8Kernels {
     grouped: (&'static CStr, CudaFunction),
     grouped_wide: (&'static CStr, CudaFunction),
     single: (&'static CStr, CudaFunction),
+    /// The single-token kernel over several matrices, a token each.
+    grouped_single: (&'static CStr, CudaFunction),
 }
+
+/// The matrices of a launch of the grouped single-token int8 kernels, laid out as the kernels'
+/// `Matrices`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct Matrices {
+    at: [u64; MOST_MATRICES],
+}
+
+// SAFETY: addresses, which the kernel takes by value.
+unsafe impl DeviceRepr for Matrices {}
 
 /// Tokens' rows as the grouped kernels read them: rounded to int8, or as f16.
 pub(crate) enum TokenRows {
@@ -695,8 +719,9 @@ impl Gpu {
         let major =
             context.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?;
         let int8_kernels = if major >= INT8_CAPABILITY {
-            let load = |&(kind, wide, narrow, grouped, grouped_wide, single): &(
+            let load = |&(kind, wide, narrow, grouped, grouped_wide, single, grouped_single): &(
                 GgmlType,
+                &'static CStr,
                 &'static CStr,
                 &'static CStr,
                 &'static CStr,
@@ -710,6 +735,7 @@ impl Gpu {
                     grouped: (grouped, function(grouped)?),
                     grouped_wide: (grouped_wide, function(grouped_wide)?),
                     single: (single, function(single)?),
+                    grouped_single: (grouped_single, function(grouped_single)?),
                 })
             };
             INT8_KERNELS.iter().map(load).collect::<Result<_, _>>()?
@@ -903,6 +929,89 @@ impl Gpu {
                 .expect("an int8 kernel for each expert");
             [&kernels.grouped_wide, &kernels.grouped]
         })
+    }
+
+    /// Whether [`Gpu::single_int8_products`] takes `matrices`: up to [`MOST_MATRICES`] of one type
+    /// and shape, which the GPU multiplies a single token with in int8.
+    pub(crate) fn multiplies_singles(&self, matrices: &[&GpuMatrix]) -> bool {
+        let Some(first) = matrices.first() else {
+            return false;
+        };
+        let alike =
+            |m: &&GpuMatrix| (m.kind, m.rows, m.cols) == (first.kind, first.rows, first.cols);
+        matrices.len() <= MOST_MATRICES
+            && self.int8_for(first.kind, 1, first.cols()).is_some()
+            && matrices.iter().all(alike)
+    }
+
+    /// Multiplies each of `matrices` with an int8 row of `rounded`, `stride` bytes after the row of
+    /// the matrix before, into its rows of `out`, a matrix's after another's: one launch.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When [`Gpu::multiplies_singles`] refuses `matrices`, `rounded` does not hold their rows, or
+    /// `out` does not hold their products.
+    pub(crate) fn single_int8_products(
+        &self,
+        matrices: &[&GpuMatrix],
+        rounded: &CudaSlice<u8>,
+        stride: usize,
+        out: &mut CudaSlice<f32>,
+    ) -> Result<(), GpuError> {
+        assert!(
+            self.multiplies_singles(matrices),
+            "int8 matrices of one type and shape"
+        );
+        let first = matrices[0];
+        let (rows, cols) = (first.rows(), first.cols());
+        let last = (matrices.len() - 1) * stride;
+        assert!(
+            rounded.len() >= last + int8_row_bytes(cols),
+            "an int8 row for each matrix"
+        );
+        assert_eq!(out.len(), matrices.len() * rows, "the matrices' rows");
+        let mut addresses = Matrices {
+            at: [0; MOST_MATRICES],
+        };
+        let mut read = Vec::with_capacity(matrices.len());
+        for (matrix, at) in matrices.iter().zip(&mut addresses.at) {
+            let (base, sync) = matrix.memory.device_ptr(&self.stream);
+            *at = base + matrix.at.start as u64;
+            read.push(sync);
+        }
+        let kernels = (self.int8_for(first.kind, 1, cols)).expect("checked above");
+        let (name, function) = &kernels.grouped_single;
+        let config = LaunchConfig {
+            grid_dim: (
+                first.rows.unsigned_abs().div_ceil(SINGLE_INT8_ROWS),
+                u32::try_from(matrices.len()).expect("at most MOST_MATRICES"),
+                1,
+            ),
+            block_dim: (SINGLE_INT8_ROWS * 32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let stride = i32::try_from(stride).expect("a row's bytes fit in i32");
+        let mut launch = self.stream.launch_builder(function);
+        launch
+            .arg(&addresses)
+            .arg(rounded)
+            .arg(out)
+            .arg(&first.rows)
+            .arg(&first.cols)
+            .arg(&stride);
+        let bytes = matrices.iter().map(|m| m.at.len()).sum();
+        self.timed(name, bytes, || {
+            // SAFETY: each block reads its matrix, `rows` rows of `cols` values of their type, and
+            // its int8 row of `rounded`, and writes its matrix's `rows` floats of `out`.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })?;
+        drop(read);
+        Ok(())
     }
 
     /// Whether [`Gpu::grouped_half_products`] outruns [`Gpu::grouped_products`] on matrices of

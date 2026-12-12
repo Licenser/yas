@@ -124,6 +124,15 @@ impl<'a> Weights<'a> {
         matches!(self, Self::Gpu(on, _) if ptr::eq(*on, gpu))
     }
 
+    /// The matrix, when the weights are on `gpu`.
+    #[must_use]
+    pub fn matrix_on(&self, gpu: &Gpu) -> Option<&GpuMatrix> {
+        match self {
+            Self::Gpu(on, matrix) if ptr::eq(*on, gpu) => Some(matrix),
+            _ => None,
+        }
+    }
+
     /// The products of the tokens of `x`, which are on `gpu`, there: multiplied on `gpu` when the
     /// weights are on it, else where they are.
     ///

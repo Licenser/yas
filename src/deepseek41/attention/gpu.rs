@@ -9,7 +9,7 @@ use crate::deepseek41::compressor::GpuPending;
 use crate::deepseek41::config::{self, AttentionSizes, Config};
 use crate::deepseek41::indexer::GpuLists;
 use crate::deepseek41::kernels::{Columns, CompressedRows, Heads, Kernels, KeyRows, Turn};
-use crate::gpu::{Buffer, Bytes, Gpu, GpuError};
+use crate::gpu::{Buffer, Bytes, Gpu, GpuError, GpuMatrix, int8_row_bytes};
 use crate::tokens::Position;
 use cudarc::driver::{CudaSlice, CudaViewMut, DeviceRepr, ValidAsZeroBits};
 
@@ -368,6 +368,9 @@ impl Attention<'_> {
             counts: &counts,
             stride,
         };
+        // A single token's heads go out as one part where one launch multiplies its groups.
+        let together = tokens == 1 && self.single_groups(gpu).is_some();
+        let groups = if together { 1 } else { self.sizes.out_groups };
         let parts = kernels.attend_grouped(
             &queries,
             &rows,
@@ -375,13 +378,21 @@ impl Attention<'_> {
             &rotations,
             shape,
             true,
-            self.sizes.out_groups,
+            groups,
         )?;
         kernels.store_window(&mut on_gpu.rings[self.layer], &keys, start, window)?;
         self.project_out_on_gpu(kernels, &parts)
     }
 
-    /// [`Attention::project_out`] on the GPU of `kernels`, of the heads' outputs a group a part.
+    /// The groups' matrices on `gpu`, where one launch multiplies a single token's groups.
+    fn single_groups(&self, gpu: &Gpu) -> Option<Vec<&GpuMatrix>> {
+        let matrices = self.weights.out_a.iter().map(|w| w.matrix_on(gpu));
+        let matrices = matrices.collect::<Option<Vec<&GpuMatrix>>>()?;
+        gpu.multiplies_singles(&matrices).then_some(matrices)
+    }
+
+    /// [`Attention::project_out`] on the GPU of `kernels`, of the heads' outputs a group a part,
+    /// or a single token's in one part where [`Attention::single_groups`] gives its matrices.
     fn project_out_on_gpu(
         &self,
         kernels: &Kernels,
@@ -396,23 +407,35 @@ impl Attention<'_> {
             ..
         } = self.sizes;
         let width = heads * head_dim / out_groups;
-        let tokens = parts[0].len() / width;
-        // SAFETY: each group's copies write its columns of `grouped`, and together all of them.
+        let tokens = parts.iter().map(|part| part.len()).sum::<usize>() / (out_groups * width);
+        // SAFETY: each group's products or copies write its columns of `grouped`, and together all
+        // of them.
         let mut grouped = unsafe { gpu.unwritten(tokens * out_groups * out_rank) }?;
-        for (g, (matrix, part)) in self.weights.out_a.iter().zip(parts).enumerate() {
-            let whole = |width| Columns { width, offset: 0 };
-            let low_rank = matrix.apply_on_gpu(gpu, part)?;
-            let grouped_at = Columns {
-                width: out_groups * out_rank,
-                offset: g * out_rank,
+        let together = (tokens == 1).then(|| self.single_groups(gpu)).flatten();
+        // A single token's groups multiply in one launch, each into its columns of `grouped`, with
+        // the int8 rows one rounding makes of its heads.
+        if let Some(matrices) = together {
+            let [heads] = parts else {
+                panic!("a single token's heads in one part");
             };
-            kernels.copy_columns(
-                &low_rank,
-                whole(out_rank),
-                &mut grouped,
-                grouped_at,
-                out_rank,
-            )?;
+            let rounded = gpu.rounded_to_int8(heads, width)?;
+            gpu.single_int8_products(&matrices, &rounded, int8_row_bytes(width), &mut grouped)?;
+        } else {
+            for (g, (matrix, part)) in self.weights.out_a.iter().zip(parts).enumerate() {
+                let whole = |width| Columns { width, offset: 0 };
+                let low_rank = matrix.apply_on_gpu(gpu, part)?;
+                let grouped_at = Columns {
+                    width: out_groups * out_rank,
+                    offset: g * out_rank,
+                };
+                kernels.copy_columns(
+                    &low_rank,
+                    whole(out_rank),
+                    &mut grouped,
+                    grouped_at,
+                    out_rank,
+                )?;
+            }
         }
         self.weights.out_b.apply_on_gpu(gpu, &grouped)
     }

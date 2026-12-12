@@ -1028,12 +1028,41 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
 #endif
 }
 
+// Most matrices a launch of the grouped single-token kernels takes.
+constexpr int MOST_MATRICES = 8;
+
+// The matrices of a launch of the grouped single-token kernels, taken by value.
+struct Matrices {
+    const void* at[MOST_MATRICES];
+
+    // Matrix `m`: selects keep the struct in the parameter bank, the assumption makes its loads global.
+    __device__ __forceinline__ const void* pick(int m) const {
+        const void* w = at[0];
+#pragma unroll
+        for (int i = 1; i < MOST_MATRICES; ++i) {
+            w = i == m ? at[i] : w;
+        }
+        __builtin_assume(__isGlobal(w));
+        return w;
+    }
+};
+
 // Each tile of the grouped kernels is three ints: the matrix of `matrices`, its first token and its count;
-// token `i` reads int8 row `x_rows[i]` of `x`, or row `i` without a list.
+// token `i` reads int8 row `x_rows[i]` of `x`, or row `i` without a list. The grouped single-token kernel
+// multiplies matrix `blockIdx.y` with the int8 row `blockIdx.y * x_stride` bytes into `x`, into its `rows` floats
+// of `out`, a matrix's after another's.
 #define INT8_PRODUCTS(name, Levels)                                                                              \
     extern "C" __global__ void __launch_bounds__(SINGLE_ROWS * 32)                                               \
         int8_##name##_1(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols) {              \
         single_products<Levels>(w, x, out, rows, cols);                                                          \
+    }                                                                                                            \
+    extern "C" __global__ void __launch_bounds__(SINGLE_ROWS * 32)                                               \
+        int8_grouped_##name##_1(Matrices matrices, const uint8_t* x, float* out, int rows, int cols,             \
+                                int x_stride) {                                                                  \
+        const int m = blockIdx.y;                                                                                \
+        const auto* w = static_cast<const Levels::Block*>(matrices.pick(m));                                     \
+        single_products<Levels>(w, x + static_cast<size_t>(m) * x_stride, out + static_cast<size_t>(m) * rows,   \
+                                rows, cols);                                                                     \
     }                                                                                                            \
     extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
         int8_##name(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols, int tokens) {      \
