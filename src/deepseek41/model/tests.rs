@@ -1,7 +1,7 @@
 use super::{
-    ExpertPlace, GAIN, LEAST_KEPT, LOCKED_PER_TABLE_BYTE, MISSES_WITHIN, Model, Places, Recency,
-    Swap, even_pass_tokens, fits, hottest, kept, pass_tokens, placement, plan_dense, plan_experts,
-    ranked, reaching, sequence_tokens, swaps,
+    Block, ExpertPlace, GAIN, LEAST_KEPT, LOCKED_PER_TABLE_BYTE, MISSES_WITHIN, Model, Places,
+    Recency, Swap, even_pass_tokens, fits, hottest, kept, pass_tokens, placement, plan_dense,
+    plan_experts, ranked, reaching, sequence_tokens, swaps,
 };
 use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::{Reference, assert_close};
@@ -284,6 +284,52 @@ fn a_model_takes_its_lists_of_hottest_experts_from_the_profile_it_follows() {
     let mut bare = load(None);
     bare.follow(&followed);
     assert_eq!((bare.ranks, bare.hottest), (None, None));
+}
+
+/// A model on the GPU that follows a profile swaps its experts there for the hottest of each layer
+/// by the profile, each layer keeping as many there, and still gives the reference's logits.
+#[test]
+fn a_model_on_the_gpu_swaps_in_the_experts_a_profile_finds_hottest() {
+    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    let (layers, experts) = (config.layers.len(), config.moe.experts);
+    // A routed expert of the tiny model is three BF16 matrices.
+    let expert = 3 * config.dim * config.moe.hidden * 2;
+    let placing = profile_by(&config, |_, e| 1 << (experts - 1 - e));
+    let followed = profile_by(&config, |_, e| 1 << e);
+    let mut model = Model::load_within(
+        tiny.gguf(),
+        config.clone(),
+        std::slice::from_ref(&gpu),
+        Readers::default(),
+        WHOLE,
+        Some(&placing),
+        Bytes(layers * experts / 2 * expert),
+    )
+    .unwrap();
+    let on = |model: &Model| -> Vec<Vec<ExpertId>> {
+        let on = |block: &Block| block.moe.on(&gpu).collect();
+        model.blocks.iter().map(on).collect()
+    };
+    let before = on(&model);
+    assert!(
+        before.iter().any(|on| !on.is_empty() && on.len() < experts),
+        "a layer with experts on the GPU and in memory: {before:?}"
+    );
+    assert!(model.follow(&followed) > 0);
+    assert_eq!(model.follow(&followed), 0);
+    for (layer, (before, after)) in before.iter().zip(on(&model)).enumerate() {
+        let hottest: Vec<ExpertId> = (experts - before.len()..experts).map(ExpertId).collect();
+        assert_eq!(after, hottest, "layer {layer}");
+    }
+    let reference = Reference::open("model.gguf");
+    let want = reference.floats("model.logits");
+    let tokens = tokens(&reference);
+    assert_close(&logits(&model, &tokens, &[1; TOKENS]), &want, 4e-6, "alone");
+    let chunks = [1, 3, 5, 11];
+    let got = logits(&model, &tokens, &chunks);
+    assert_close(&got, &ends(&want, &chunks), 4e-6, "chunked");
 }
 
 /// The tiny model's routed experts of its first two layers, in order.

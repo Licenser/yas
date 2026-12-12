@@ -627,6 +627,9 @@ pub struct Swap {
 /// the GPU whose place it takes, so that experts of near shares stay where they are.
 const GAIN: f64 = 1.25;
 
+/// The most experts [`Model::follow`] swaps, which bounds its copies between answers.
+const SWAPS: usize = 256;
+
 /// The swaps, at most `most`, that bring onto the GPU each layer's hottest by `profile`, of the
 /// experts each of `layers` holds there and in memory: a layer's hottest in memory for its coldest
 /// on the GPU while it takes [`GAIN`] times the share, the largest gains of share first.
@@ -737,6 +740,20 @@ impl<'a> Model<'a> {
         pass: TokenCount,
         profile: Option<&Profile>,
     ) -> Result<Self, LoadError> {
+        let most = Bytes(usize::MAX);
+        Self::load_within(gguf, config, gpus, readers, pass, profile, most)
+    }
+
+    /// [`Model::load`], the routed experts taking at most `most` bytes of each GPU.
+    fn load_within(
+        gguf: &'a Gguf,
+        config: Config,
+        gpus: &'a [Gpu],
+        readers: Readers,
+        pass: TokenCount,
+        profile: Option<&Profile>,
+        most: Bytes,
+    ) -> Result<Self, LoadError> {
         let loader = Loader::new(gguf, config.clone());
         let ngrams = loader.ngram_hash()?;
         let mut blocks = (0..config.layers.len())
@@ -783,7 +800,12 @@ impl<'a> Model<'a> {
             .into_iter()
             .chain(std::iter::repeat(SPARE));
         let mut rooms = (gpus.iter().zip(spares))
-            .map(|(gpu, spare)| Ok((gpu, Bytes(gpu.free()?.0.saturating_sub(spare.0)))))
+            .map(|(gpu, spare)| {
+                Ok((
+                    gpu,
+                    Bytes(gpu.free()?.0.saturating_sub(spare.0).min(most.0)),
+                ))
+            })
             .collect::<Result<Vec<_>, GpuError>>()?;
         let order = placement(&config, profile, &owners, pass);
         let (matrices, cached): (Vec<_>, Vec<_>) =
@@ -927,13 +949,38 @@ impl<'a> Model<'a> {
     }
 
     /// Takes from `profile` the experts long passes copy ahead and the copies kept for single
-    /// tokens, from the next long pass on, when a profile placed the model.
-    pub fn follow(&mut self, profile: &Profile) {
+    /// tokens, from the next long pass on, when a profile placed the model; and swaps up to
+    /// [`SWAPS`] experts on the first GPU for hotter ones of their layers in memory by it. Gives
+    /// how many it swapped.
+    pub fn follow(&mut self, profile: &Profile) -> usize {
         let (layers, experts) = (self.config.layers.len(), self.config.moe.experts);
         if self.ranks.is_some() {
             self.ranks = Some(ranked(profile, layers, experts));
             self.hottest = Some(hottest(profile, layers, experts));
         }
+        let Some(gpu) = self.on_gpu.as_ref().map(|on_gpu| on_gpu.kernels.gpu) else {
+            return 0;
+        };
+        let places: Vec<Places> = (self.blocks.iter())
+            .map(|block| Places {
+                on: block.moe.on(gpu).collect(),
+                off: block.moe.streamed(gpu).collect(),
+            })
+            .collect();
+        let wanted = swaps(profile, &places, usize::MAX);
+        let mut swapped = 0;
+        for swap in wanted.iter().take(SWAPS) {
+            if let Err(err) = self.blocks[swap.layer].moe.swap(gpu, swap.out, swap.into) {
+                tracing::warn!("cannot swap experts on the GPU: {err}");
+                break;
+            }
+            swapped += 1;
+        }
+        if swapped > 0 {
+            let left = wanted.len() - swapped;
+            tracing::info!("swapped {swapped} experts onto the GPU, {left} more wanted");
+        }
+        swapped
     }
 
     /// A sequence that holds no tokens yet.
