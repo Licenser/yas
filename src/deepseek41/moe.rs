@@ -1033,13 +1033,16 @@ impl<'a> Moe<'a> {
                 .then(|| self.experts[id].in_memory())
                 .flatten()
         };
-        // The cache GPUs run their experts while the host runs its own.
-        let queued =
-            (self.queue_cached(&groups, x, &row)).expect("the cache GPUs run their experts");
         let held: Vec<_> = (groups.iter())
             .filter_map(|group| Some((*group, on_host(group)?)))
             .collect();
-        let (by_row, value) = self.run_in_memory(&rows, &held, beside);
+        // The crew starts on the host's experts; the cache GPUs, whose sums take the longest to
+        // come back, get theirs before `beside` runs.
+        let (by_row, (queued, value)) = self.run_in_memory(&rows, &held, || {
+            let queued =
+                (self.queue_cached(&groups, x, &row)).expect("the cache GPUs run their experts");
+            (queued, beside())
+        });
         let mut by_row = by_row.into_iter();
         for Queued {
             kernels,
@@ -1119,17 +1122,25 @@ impl<'a> Moe<'a> {
                 .flat_map(|&token| &x[row(token) * dim..(row(token) + 1) * dim])
                 .copied()
                 .collect();
-            let (rows, weights) = (gpu.upload(&rows)?, gpu.upload(&weights)?);
             let inputs = gpu.upload(&inputs)?;
             let mut sums = gpu.zeros(tokens.len() * dim)?;
-            let mut at = 0;
-            for (_, group, expert) in on_gpu {
-                let span = at..at + group.len();
-                at = span.end;
-                let rows = rows.slice(span.clone());
-                let x = kernels.gather_rows(&inputs, &rows, dim)?;
-                let outputs = expert.apply_on_gpu(kernels, &x, &weights.slice(span))?;
-                kernels.scatter_add_rows(&outputs, &rows, &mut sums)?;
+            let groups: Vec<&[Pick]> = on_gpu.iter().map(|(_, group, _)| *group).collect();
+            let copy = |id: ExpertId| &self.cached[id.0].as_ref().expect("a cached expert").expert;
+            // A single token's experts there run together, a launch for each step, where their
+            // matrices allow.
+            if tokens.len() == 1 && rows.len() == groups.len() && together_on(gpu, &groups, copy) {
+                self.single_grouped_on_gpu(kernels, &inputs, None, &groups, copy, &mut sums)?;
+            } else {
+                let (rows, weights) = (gpu.upload(&rows)?, gpu.upload(&weights)?);
+                let mut at = 0;
+                for (_, group, expert) in on_gpu {
+                    let span = at..at + group.len();
+                    at = span.end;
+                    let rows = rows.slice(span.clone());
+                    let x = kernels.gather_rows(&inputs, &rows, dim)?;
+                    let outputs = expert.apply_on_gpu(kernels, &x, &weights.slice(span))?;
+                    kernels.scatter_add_rows(&outputs, &rows, &mut sums)?;
+                }
             }
             queued.push(Queued {
                 kernels,

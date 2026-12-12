@@ -7,7 +7,7 @@ use crate::deepseek41::fixture::Reference;
 use crate::gguf::GgmlType;
 use crate::matrix::Matrix;
 use cudarc::driver::sys::{self, CUpointer_attribute};
-use cudarc::driver::{CudaSlice, DevicePtr, DriverError};
+use cudarc::driver::{CudaSlice, DevicePtr, DriverError, result};
 use half::{bf16, f16};
 use proptest::prelude::*;
 use rand::rngs::StdRng;
@@ -131,7 +131,11 @@ fn off_from_decoded(matrix: &Matrix, x: &[f32], got: &[f32]) -> Option<String> {
 
 /// The GPU's products of `matrix` with `x`.
 fn on_gpu(matrix: &Matrix, x: &[f32]) -> Vec<f32> {
-    let gpu = &*GPU;
+    products_on(&GPU, matrix, x)
+}
+
+/// The products of `matrix` with `x` on `gpu`.
+fn products_on(gpu: &Gpu, matrix: &Matrix, x: &[f32]) -> Vec<f32> {
     let weights = gpu.matrix(matrix).unwrap();
     let input = gpu.upload(x).unwrap();
     let mut out = gpu.zeros(x.len() / matrix.cols() * matrix.rows()).unwrap();
@@ -292,6 +296,58 @@ fn single_tokens_of_every_int8_type_are_int8_dot_products() {
             "{kind:?}, {rows} x {cols}: {}",
             off.unwrap_or_default()
         );
+    }
+}
+
+/// On the machine's other GPUs too, whatever their tensor cores multiply, a single token of each
+/// int8 type multiplies in int8: alone it gives the decoded rows' dot products with the token
+/// rounded, and two matrices in one launch each give the floats they give alone.
+#[test]
+fn single_tokens_multiply_in_int8_on_every_gpu() {
+    let mut rng = StdRng::seed_from_u64(9);
+    let kinds = [
+        GgmlType::IQ2_XXS,
+        GgmlType::IQ2_XS,
+        GgmlType::IQ1_M,
+        GgmlType::Q5_K,
+        GgmlType::Q6_K,
+        GgmlType::Q8_0,
+    ];
+    let (rows, cols) = (13, 2304);
+    let dims = [cols as u64, rows as u64];
+    // Choosing the main GPU starts CUDA, which the count needs.
+    let main = Gpu::roomiest().unwrap();
+    let count = usize::try_from(result::device::get_count().unwrap()).unwrap();
+    for ordinal in (0..count).filter(|&ordinal| ordinal != main) {
+        let gpu = Gpu::new(ordinal).unwrap();
+        for kind in kinds {
+            assert!(
+                gpu.multiplies_in_int8(kind, 1, cols),
+                "{kind:?} in int8 on GPU {ordinal}"
+            );
+            let bytes = [(); 2].map(|()| drawn(kind, rows, cols, &mut rng));
+            let matrices = bytes
+                .each_ref()
+                .map(|b| Matrix::new(kind, &dims, b).unwrap());
+            let x: Vec<f32> = (0..cols).map(|_| rng.random_range(-1.0..1.0)).collect();
+            let alone = matrices.each_ref().map(|m| products_on(&gpu, m, &x));
+            let off = off_from_decoded(&matrices[0], &x, &alone[0]);
+            assert!(
+                off.is_none(),
+                "{kind:?} on GPU {ordinal}: {}",
+                off.unwrap_or_default()
+            );
+            let on = matrices.each_ref().map(|m| gpu.matrix(m).unwrap());
+            let rounded = (gpu.rounded_to_int8(&gpu.upload(&x).unwrap(), cols)).unwrap();
+            let mut out = gpu.zeros(2 * rows).unwrap();
+            (gpu.single_int8_products(&[&on[0], &on[1]], &rounded, 0, &mut out)).unwrap();
+            let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(
+                bits(&gpu.download(&out).unwrap()),
+                bits(&alone.concat()),
+                "{kind:?} together on GPU {ordinal}"
+            );
+        }
     }
 }
 

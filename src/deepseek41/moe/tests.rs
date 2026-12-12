@@ -788,6 +788,50 @@ fn cached_experts_run_together_on_their_cache_gpu_before_the_host() {
     assert_close(&got, &expected, 1e-6, "outputs");
 }
 
+/// A single token's picks with copies on a cache GPU run together there, a launch for each step,
+/// and give the sums the copies give run each alone.
+#[test]
+fn a_single_tokens_cached_experts_together_give_the_sums_of_each_alone() {
+    let mut rng = StdRng::seed_from_u64(21);
+    let kernels = Arc::new(Kernels::new(&GPU).unwrap());
+    let mut moe = grouped_layer(23, GgmlType::IQ1_M);
+    // Each cached copy holds another expert's matrices, so the sums show which copy ran.
+    for (id, from) in [(0, 1), (2, 3), (5, 4)] {
+        let expert = &moe.experts[from];
+        let mut weights = [&expert.gate, &expert.up, &expert.down]
+            .map(|weights| Weights::Host(Resident::copy(weights.in_memory().unwrap())));
+        for weights in &mut weights {
+            onto(weights, &GPU);
+        }
+        moe.cache(ExpertId(id), weights, Arc::clone(&kernels));
+    }
+    let picks = token_picks(&[(0, 0.7), (2, 0.4), (5, 1.1)]);
+    let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
+    let cached = |id: ExpertId| &moe.cached[id.0].as_ref().unwrap().expert;
+    assert!(
+        together_on(&GPU, &groups, cached),
+        "the copies run together"
+    );
+    let dim = moe.router.project.cols();
+    let x: Vec<f32> = (0..dim).map(|_| rng.random_range(-1.0..1.0)).collect();
+    let queued = moe.queue_cached(&groups, &x, &|_| 0).unwrap();
+    assert_eq!(queued.len(), 1, "one cache GPU");
+    let mut alone = GPU.zeros(dim).unwrap();
+    (moe.each_on_gpu(
+        &KERNELS,
+        &GPU.upload(&x).unwrap(),
+        &groups,
+        cached,
+        &mut alone,
+    ))
+    .unwrap();
+    let bits = |sums: &CudaSlice<f32>| {
+        let floats = GPU.download(sums).unwrap();
+        floats.iter().map(|v| v.to_bits()).collect::<Vec<u32>>()
+    };
+    assert_eq!(bits(&queued[0].sums), bits(&alone));
+}
+
 /// Without a limit the activations pass unclamped, as with an infinite one.
 /// A step waiting on a value that a failed step never sets fails too, so the job ends.
 #[test]

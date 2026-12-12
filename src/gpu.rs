@@ -257,8 +257,10 @@ pub struct Gpu {
     tiled_kernels: Vec<Kernel>,
     /// Rounds tokens to rows of int8 values for the int8 kernels.
     round_to_int8: CudaFunction,
-    /// The int8 kernels, on a GPU whose tensor cores multiply int8.
+    /// The int8 kernels; those for several tokens run only where `int8_tiles` holds.
     int8_kernels: Vec<Int8Kernels>,
+    /// Whether the GPU's tensor cores multiply int8 tiles.
+    int8_tiles: bool,
     /// Converts tokens to f16 for the f16 kernels.
     to_half: CudaFunction,
     /// The grouped f16 kernels, on the same GPUs as the int8 ones.
@@ -718,7 +720,7 @@ impl Gpu {
         let function = |name: &CStr| matrix.load_function(&name.to_string_lossy());
         let major =
             context.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?;
-        let int8_kernels = if major >= INT8_CAPABILITY {
+        let int8_kernels: Vec<Int8Kernels> = {
             let load = |&(kind, wide, narrow, grouped, grouped_wide, single, grouped_single): &(
                 GgmlType,
                 &'static CStr,
@@ -739,8 +741,6 @@ impl Gpu {
                 })
             };
             INT8_KERNELS.iter().map(load).collect::<Result<_, _>>()?
-        } else {
-            Vec::new()
         };
         let half_kernels = if major >= INT8_CAPABILITY {
             let load =
@@ -784,6 +784,7 @@ impl Gpu {
             tiled_kernels: TILED_KERNELS.iter().map(load).collect::<Result<_, _>>()?,
             round_to_int8: function(c"round_to_int8")?,
             int8_kernels,
+            int8_tiles: major >= INT8_CAPABILITY,
             to_half: function(c"to_half")?,
             half_kernels,
             decode_half_kernels,
@@ -816,15 +817,17 @@ impl Gpu {
             .find(|kernel| kernel.kind == kind)
     }
 
-    /// The kernels that multiply `tokens` tokens with matrices of `kind` in int8, on a GPU whose
-    /// tensor cores multiply int8.
+    /// The kernels that multiply `tokens` tokens with matrices of `kind` in int8: a single token's
+    /// on any GPU, several tokens' on one whose tensor cores multiply int8 tiles.
     fn int8_kernels(&self, kind: GgmlType, tokens: usize) -> Option<&Int8Kernels> {
         let kernels = || {
             self.int8_kernels
                 .iter()
                 .find(|kernels| kernels.kind == kind)
         };
-        (tokens > 0).then(kernels).flatten()
+        (tokens == 1 || (tokens > 1 && self.int8_tiles))
+            .then(kernels)
+            .flatten()
     }
 
     /// The GPU's multiprocessors, each running at least one block at a time.
