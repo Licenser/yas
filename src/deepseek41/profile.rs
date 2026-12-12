@@ -3,7 +3,10 @@
 #[cfg(test)]
 mod tests;
 
-use crate::deepseek41::moe::ExpertId;
+use crate::deepseek41::moe::{ExpertId, Picks};
+
+/// The most picks a layer's counts sum to, those of about 700,000 tokens that pick six experts.
+const REMEMBERED: Picks = Picks(1 << 22);
 
 /// Each layer's picks of each of its routed experts, as Maya records them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +41,34 @@ impl Profile {
         Ok(Self { experts, picks })
     }
 
+    /// Adds `picks`, how often `layer` picked each of its experts, to the layer's counts, halved
+    /// until they sum to at most what a layer remembers; the profile grows to hold `layer`.
+    ///
+    /// # Panics
+    ///
+    /// When `picks` is not a count for each expert.
+    pub fn add(&mut self, layer: usize, picks: &[Picks]) {
+        assert_eq!(picks.len(), self.experts, "a count for each expert");
+        let end = (layer + 1) * self.experts;
+        if self.picks.len() < end {
+            self.picks.resize(end, 0);
+        }
+        let counts = &mut self.picks[end - self.experts..end];
+        let sum = |(count, picks): (&u32, &Picks)| u64::from(*count) + u64::from(picks.0);
+        let sums: Vec<u64> = counts.iter().zip(picks).map(sum).collect();
+        halve(&sums, REMEMBERED, counts);
+    }
+
+    /// The profile with each layer's counts halved until they sum to at most `most`.
+    #[must_use]
+    pub fn within(mut self, most: Picks) -> Self {
+        for counts in self.picks.chunks_exact_mut(self.experts) {
+            let sums: Vec<u64> = counts.iter().copied().map(u64::from).collect();
+            halve(&sums, most, counts);
+        }
+        self
+    }
+
     /// `expert`'s share of the picks of `layer`, none in a layer without picks.
     #[must_use]
     pub fn share(&self, layer: usize, expert: ExpertId) -> f64 {
@@ -49,5 +80,16 @@ impl Profile {
             Some(&picked) if total > 0.0 => f64::from(picked) / total,
             _ => 0.0,
         }
+    }
+}
+
+/// Writes into `counts` the `sums`, each halved as often, until they sum to at most `most`.
+fn halve(sums: &[u64], most: Picks, counts: &mut [u32]) {
+    let left = |halvings: u32| (sums.iter()).map(move |sum| sum.checked_shr(halvings).unwrap_or(0));
+    let halvings = (0..=u64::BITS)
+        .find(|halvings| left(*halvings).sum::<u64>() <= u64::from(most.0))
+        .expect("sums halved 64 times are zero");
+    for (count, left) in counts.iter_mut().zip(left(halvings)) {
+        *count = u32::try_from(left).expect("a count within `most` fits in u32");
     }
 }

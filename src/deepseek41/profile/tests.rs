@@ -1,5 +1,5 @@
-use super::{Profile, ProfileError};
-use crate::deepseek41::moe::ExpertId;
+use super::{Profile, ProfileError, REMEMBERED};
+use crate::deepseek41::moe::{ExpertId, Picks};
 use proptest::collection::vec;
 use proptest::prelude::*;
 
@@ -47,6 +47,92 @@ proptest! {
         for layer in 0..picks.len() / experts {
             let sum: f64 = (0..experts).map(|e| profile.share(layer, ExpertId(e))).sum();
             prop_assert!((sum - 1.0).abs() < 1e-9, "layer {layer}: {sum}");
+        }
+    }
+}
+
+/// Picks are added to their layer's experts, in a profile that grows to hold the layer.
+#[test]
+fn picks_are_added_to_their_layers_counts() {
+    let mut profile = Profile::from_bytes(&bytes(&[1, 3]), 2).unwrap();
+    profile.add(0, &[Picks(2), Picks(0)]);
+    profile.add(2, &[Picks(1), Picks(4)]);
+    let added = Profile::from_bytes(&bytes(&[3, 3, 0, 0, 1, 4]), 2).unwrap();
+    assert_eq!(profile, added);
+}
+
+/// A count, small or as large as it gets.
+fn count() -> impl Strategy<Value = u32> {
+    prop_oneof![0_u32..1024, any::<u32>()]
+}
+
+/// The most picks a layer may keep: a few, or any count.
+fn bound() -> impl Strategy<Value = u32> {
+    prop_oneof![0_u32..8, count()]
+}
+
+/// Layers of `1..8` experts, each with a count.
+fn counted_layers() -> impl Strategy<Value = (usize, Vec<u32>)> {
+    (1_usize..8, 1_usize..4)
+        .prop_flat_map(|(experts, layers)| (Just(experts), vec(count(), experts * layers)))
+}
+
+/// Fails unless `after` is `before` halved as often as it takes to sum to at most `most`: its
+/// order kept, nothing lost within `most`, and more than half of `most` left past it.
+fn halved_to(before: &[u64], after: &[u32], most: u64) -> Result<(), TestCaseError> {
+    let after: Vec<u64> = after.iter().copied().map(u64::from).collect();
+    let (was, is): (u64, u64) = (before.iter().sum(), after.iter().sum());
+    prop_assert!(is <= most, "{is} picks left of at most {most}");
+    if was <= most {
+        prop_assert_eq!(&after[..], before);
+    } else {
+        let experts = before.len() as u64;
+        prop_assert!(
+            2 * is + experts > most,
+            "{is} picks left of {was}, at most {most}"
+        );
+    }
+    for (a, b) in (0..before.len()).flat_map(|a| (0..before.len()).map(move |b| (a, b))) {
+        prop_assert!(
+            before[a] < before[b] || after[a] >= after[b],
+            "experts {a} and {b}"
+        );
+    }
+    Ok(())
+}
+
+proptest! {
+    /// A layer keeps the picks added to it while they sum to what it remembers and halves them
+    /// past that; the other layers keep theirs.
+    #[test]
+    fn a_layer_halves_its_counts_past_what_it_remembers(
+        (experts, counts) in counted_layers(),
+        added in vec(count(), 8),
+        layer in 0_usize..4,
+    ) {
+        let layer = layer % (counts.len() / experts);
+        let mut profile = Profile::from_bytes(&bytes(&counts), experts).unwrap();
+        let added: Vec<Picks> = added[..experts].iter().copied().map(Picks).collect();
+        profile.add(layer, &added);
+        let layers = counts.chunks_exact(experts).zip(profile.picks.chunks_exact(experts));
+        for (l, (before, after)) in layers.enumerate() {
+            if l == layer {
+                let sum = |(count, added): (&u32, &Picks)| u64::from(*count) + u64::from(added.0);
+                let sums: Vec<u64> = before.iter().zip(&added).map(sum).collect();
+                halved_to(&sums, after, u64::from(REMEMBERED.0))?;
+            } else {
+                prop_assert_eq!(before, after, "layer {}", l);
+            }
+        }
+    }
+
+    /// Within a bound, each layer's counts are halved until they sum to at most it.
+    #[test]
+    fn layers_are_halved_to_within_a_bound((experts, counts) in counted_layers(), most in bound()) {
+        let profile = Profile::from_bytes(&bytes(&counts), experts).unwrap().within(Picks(most));
+        for (before, after) in counts.chunks_exact(experts).zip(profile.picks.chunks_exact(experts)) {
+            let before: Vec<u64> = before.iter().copied().map(u64::from).collect();
+            halved_to(&before, after, u64::from(most))?;
         }
     }
 }
