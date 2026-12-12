@@ -279,10 +279,14 @@ impl<'a> Expert<'a> {
         }
         assert_eq!(self.shape(), into.shape(), "matrices of one type and shape");
         let leaving = self.matrices_on(gpu).expect("an expert on the GPU");
-        let mut scratch = Vec::with_capacity(residents.len());
+        // The GPU memory is taken first, so a GPU that runs out leaves `into`'s bytes as they were.
+        let scratch = (residents.iter())
+            .map(|resident| {
+                // SAFETY: the copy reads the model's memory before the copies back, on its stream.
+                unsafe { gpu.copy_matrix(&resident.matrix()) }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         for (resident, matrix) in residents.iter().zip(leaving) {
-            // SAFETY: the copy reads the model's memory before the copy back after it, on its stream.
-            scratch.push(unsafe { gpu.copy_matrix(&resident.matrix()) }?);
             // SAFETY: `&mut self` keeps the expert's readers away until the copies are done below.
             unsafe { gpu.copy_back(matrix, resident.matrix().bytes()) }?;
         }
