@@ -10,7 +10,7 @@ use crate::deepseek41::engram::{self, Engram, Hashes, Lookback, NgramHash};
 use crate::deepseek41::hyper::{
     HyperConnection, Mix, collapse, expand_and_collapse, expand_collapse_and_mix,
 };
-use crate::deepseek41::kernels::{COEFFICIENTS, Columns, Kernels, PART_KEYS, PARTS_BYTES};
+use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Columns, Kernels, PART_KEYS, PARTS_BYTES};
 use crate::deepseek41::load::{LoadError, Loader, Sublayer};
 use crate::deepseek41::moe::{Expert, ExpertId, Moe, Prefetched, Streamed, prefetch_layers};
 use crate::deepseek41::profile::Profile;
@@ -1264,10 +1264,11 @@ impl Block<'_> {
         let [attention_norm, moe_norm] = &on_gpu.norms[self.layer];
         let (output, c) = (last.output.as_deref(), &last.coefficients);
         let next = &self.attention_hyper;
+        // Attention's lane takes in its hyper-connection's mix, as on the host.
+        let tokens = streams.len() / (COPIES * attention_norm.len());
+        probes::attention_start(self.layer, tokens);
         let (x, attention_mixes) =
             expand_collapse_and_mix(kernels, output, streams, c, attention_norm, eps, next)?;
-        let tokens = x.len() / attention_norm.len();
-        probes::attention_start(self.layer, tokens);
         let vectors = &on_gpu.attention[self.layer];
         let output =
             (self.attention).forward_on_gpu(kernels, vectors, &x, start, memory, handoff)?;
