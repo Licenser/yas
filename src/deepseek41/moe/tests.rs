@@ -1,5 +1,5 @@
 use super::{
-    Choice, Expert, ExpertId, Moe, Pick, Prefetched, Router, Routes, Steps, Streamed, picks,
+    Choice, Expert, ExpertId, Moe, Pick, Picks, Prefetched, Router, Routes, Steps, Streamed, picks,
     prefetch_layers, score, together_on,
 };
 use crate::deepseek41::config::{self, Config};
@@ -969,5 +969,23 @@ proptest! {
             moe.apply(x, &mut alone);
             prop_assert_eq!(bits(batch), bits(&alone));
         }
+    }
+
+    /// A layer counts how often its router picks each expert, over all its passes, until the
+    /// counts are taken.
+    #[test]
+    fn picks_are_counted_until_taken(x in vec(-3.0_f32..3.0, 64..=6 * 64), i in 0_usize..8) {
+        let tiny = Reference::open("tiny.gguf");
+        let moe = layer(&tiny, &tiny.config(), i);
+        let x = &x[..x.len() / 64 * 64];
+        let mut twice = vec![Picks(0); moe.experts.len()];
+        for choice in moe.router.route(x).iter().flatten() {
+            twice[choice.expert.0].0 += 2;
+        }
+        let mut out = vec![0.0; x.len()];
+        moe.apply(x, &mut out);
+        moe.apply(x, &mut out);
+        prop_assert_eq!(moe.take_picks(), twice);
+        prop_assert_eq!(moe.take_picks(), vec![Picks(0); moe.experts.len()]);
     }
 }

@@ -12,7 +12,7 @@ use crate::deepseek41::hyper::{
 };
 use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Columns, Kernels, PART_KEYS, PARTS_BYTES};
 use crate::deepseek41::load::{LoadError, Loader, Sublayer};
-use crate::deepseek41::moe::{Expert, ExpertId, Moe, Prefetched, Streamed, prefetch_layers};
+use crate::deepseek41::moe::{Expert, ExpertId, Moe, Picks, Prefetched, Streamed, prefetch_layers};
 use crate::deepseek41::profile::Profile;
 use crate::gguf::Gguf;
 use crate::gpu::{Buffer, Bytes, CopyMemory, Gpu, GpuError, Lane, Marker, SPAN_ALIGN};
@@ -911,6 +911,13 @@ impl<'a> Model<'a> {
     #[must_use]
     pub fn vocab(&self) -> usize {
         self.head.rows()
+    }
+
+    /// How often each layer picked each of its experts since the last call.
+    #[must_use]
+    pub fn take_picks(&self) -> Vec<Vec<Picks>> {
+        let taken = |block: &Block| block.moe.take_picks();
+        self.blocks.iter().map(taken).collect()
     }
 
     /// Runs `tokens` through the blocks on the host, `ahead` more of the prompt after them; gives

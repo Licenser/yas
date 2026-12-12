@@ -6,7 +6,7 @@ use super::{
 use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::Loader;
-use crate::deepseek41::moe::ExpertId;
+use crate::deepseek41::moe::{ExpertId, Picks};
 use crate::deepseek41::profile::Profile;
 use crate::gguf::GgmlType;
 use crate::gpu::{Bytes, Gpu};
@@ -110,6 +110,27 @@ fn logits_match_the_reference() {
         .collect()
     };
     assert_eq!(likeliest(&ALONE), likeliest(&want));
+}
+
+/// The model hands out how often each layer picked each of its experts, once.
+#[test]
+fn each_layers_picks_are_handed_out_once() {
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    let readers = Readers::default();
+    let model = Model::load(tiny.gguf(), config.clone(), &[], readers, WHOLE, None).unwrap();
+    let chunks = [5, 1, 1];
+    logits(&model, &tokens(&Reference::open("model.gguf")), &chunks);
+    let fed: usize = chunks.iter().sum();
+    let picks = model.take_picks();
+    assert_eq!(picks.len(), config.layers.len());
+    for (layer, picks) in picks.iter().enumerate() {
+        assert_eq!(picks.len(), config.moe.experts, "layer {layer}");
+        let picked: usize = picks.iter().map(|picks| picks.0 as usize).sum();
+        assert_eq!(picked, fed * config.moe.used, "layer {layer}");
+    }
+    let left = model.take_picks();
+    assert!(left.iter().flatten().all(|picks| *picks == Picks(0)));
 }
 
 proptest! {

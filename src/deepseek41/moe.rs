@@ -26,6 +26,10 @@ use std::thread;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ExpertId(pub usize);
 
+/// How often an expert was picked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Picks(pub u32);
+
 /// An expert a token goes to, and the weight of its output.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Choice {
@@ -63,6 +67,8 @@ pub struct Moe<'a> {
     shared: Expert<'a>,
     /// Copies of experts on a cache GPU, which run there when the main GPU holds none.
     cached: Vec<Option<Cached<'a>>>,
+    /// Each expert's picks since they were last taken.
+    picked: Vec<AtomicU32>,
 }
 
 /// The sums of a cache GPU's experts' outputs, queued there, a token's after another's.
@@ -615,9 +621,27 @@ impl<'a> Moe<'a> {
         Self {
             router,
             cached: experts.iter().map(|_| None).collect(),
+            picked: experts.iter().map(|_| AtomicU32::new(0)).collect(),
             experts,
             shared,
         }
+    }
+
+    /// How often each expert was picked since the last call.
+    #[must_use]
+    pub fn take_picks(&self) -> Vec<Picks> {
+        let taken = |picked: &AtomicU32| Picks(picked.swap(0, Ordering::Relaxed));
+        self.picked.iter().map(taken).collect()
+    }
+
+    /// Every token's picks of `routes`, as [`picks`] lists them, each expert's counted.
+    fn counted(&self, routes: &[Vec<Choice>]) -> Vec<Pick> {
+        let picks = picks(routes, self.experts.len());
+        for group in picks.chunk_by(|a, b| a.0 == b.0) {
+            let picked = u32::try_from(group.len()).expect("a pass's tokens fit in u32");
+            self.picked[group[0].0.0].fetch_add(picked, Ordering::Relaxed);
+        }
+        picks
     }
 
     /// Keeps a copy of expert `id` on the cache GPU of `kernels`, `weights` its gate, up and down
@@ -658,7 +682,7 @@ impl<'a> Moe<'a> {
             x.len().is_multiple_of(dim) && out.len() == x.len(),
             "whole tokens"
         );
-        let picks = picks(&self.router.route(x), self.experts.len());
+        let picks = self.counted(&self.router.route(x));
         out.fill(0.0);
         self.add_routed(
             picks.chunk_by(|a, b| a.0 == b.0),
@@ -712,7 +736,7 @@ impl<'a> Moe<'a> {
         let mut shared = early
             .then(|| self.shared_on_gpu(kernels, x, rounded))
             .transpose()?;
-        let picks = picks(&queued.choices()?, self.experts.len());
+        let picks = self.counted(&queued.choices()?);
         let picked = (picks.chunk_by(|a, b| a.0 == b.0)).map(|group| group[0].0);
         let picked = picked.collect();
         let (ahead, routed) = match streamed {
