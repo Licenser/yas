@@ -944,13 +944,14 @@ impl<'a> Model<'a> {
         self.head.rows()
     }
 
-    /// Runs `tokens` through the blocks on the host; gives the last one's streams collapsed and
-    /// normalized for the head.
+    /// Runs `tokens` through the blocks on the host, `ahead` more of the prompt after them; gives
+    /// the last one's streams collapsed and normalized for the head.
     fn run(
         &self,
         tokens: &[TokenId],
         hashes: Option<&Hashes>,
         sequence: &mut Sequence,
+        ahead: usize,
     ) -> Vec<f32> {
         let (dim, copies) = (self.config.dim, self.config.hyper.copies);
         let mut stream = self.embedded(tokens);
@@ -975,7 +976,7 @@ impl<'a> Model<'a> {
                 &self.config,
             );
         }
-        probes::head_start();
+        head_start(ahead);
         let last = tokens.len() - 1;
         let stream = &stream[last * copies * dim..];
         let pre = &pre[last * copies..];
@@ -1082,7 +1083,7 @@ impl<'a> Model<'a> {
                 );
             }
         }
-        probes::head_start();
+        head_start(ahead);
         let Pending {
             output,
             coefficients,
@@ -1202,7 +1203,7 @@ impl<'a> Model<'a> {
                 self.run_on_gpu(on_gpu, tokens, hashes.as_ref(), sequence, ahead)
                     .expect("the GPU runs the blocks")
             }
-            None => self.run(tokens, hashes.as_ref(), sequence),
+            None => self.run(tokens, hashes.as_ref(), sequence, ahead),
         };
         let fed = u32::try_from(tokens.len()).expect("passes fit in u32");
         sequence.next = Position(sequence.next.0 + fed);
@@ -1351,6 +1352,14 @@ impl<'m> LookedUp<'m> {
     fn take(&mut self, i: usize) -> Result<Buffer<f32>, GpuError> {
         self.copy(i)?;
         Ok(self.rows[i].take().expect("rows for each engram"))
+    }
+}
+
+/// Opens the head's lane in a forward's last pass, which has none of the prompt `ahead`: the head
+/// reads that pass alone.
+fn head_start(ahead: usize) {
+    if ahead == 0 {
+        probes::head_start();
     }
 }
 
