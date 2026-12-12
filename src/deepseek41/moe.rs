@@ -272,6 +272,11 @@ impl<'a> Expert<'a> {
             return Err(GpuError::Unlocked);
         }
         let leaving = self.matrices_on(gpu).expect("an expert on the GPU");
+        let alike = (residents.iter().zip(leaving)).all(|(resident, on)| {
+            let matrix = resident.matrix();
+            (matrix.kind(), matrix.rows(), matrix.cols()) == (on.kind(), on.rows(), on.cols())
+        });
+        assert!(alike, "matrices of one type and shape");
         let mut scratch = Vec::with_capacity(residents.len());
         for (resident, matrix) in residents.iter().zip(leaving) {
             // SAFETY: the copy reads the model's memory before the copy back after it, on its stream.
@@ -644,10 +649,30 @@ impl<'a> Moe<'a> {
     ///
     /// # Panics
     ///
-    /// When `out` is not on `gpu`, `into` does not stream there, or their matrices differ in size.
+    /// When `out` is not on `gpu`, `into` does not stream there, or their matrices differ in type
+    /// or shape.
     pub fn swap(&mut self, gpu: &'a Gpu, out: ExpertId, into: ExpertId) -> Result<(), GpuError> {
         let [out, into] = (self.experts.get_disjoint_mut([out.0, into.0])).expect("two experts");
         out.trade(gpu, into)
+    }
+
+    /// [`Moe::swap`] of expert `out` of this layer with expert `into` of layer `other`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Moe::swap`].
+    ///
+    /// # Panics
+    ///
+    /// As [`Moe::swap`].
+    pub fn swap_with(
+        &mut self,
+        gpu: &'a Gpu,
+        out: ExpertId,
+        other: &mut Self,
+        into: ExpertId,
+    ) -> Result<(), GpuError> {
+        self.experts[out.0].trade(gpu, &mut other.experts[into.0])
     }
 
     /// The layer's experts that stream to `gpu`.

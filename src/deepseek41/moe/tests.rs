@@ -243,6 +243,39 @@ fn experts_that_trade_places_give_the_references_outputs() {
     assert_eq!(moe.on(&GPU).collect::<Vec<_>>(), [ExpertId(0)]);
 }
 
+/// Experts of two layers that trade places each take the other's, so one layer's experts all go
+/// into memory and the other's all onto the GPU, and both still give the reference's outputs.
+#[test]
+fn experts_that_trade_places_with_another_layers_give_the_references_outputs() {
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    let kernels = Kernels::new(&GPU).unwrap();
+    let reference = Reference::open("moe.gguf");
+    let mut moes = [0, 1].map(|i| placed(&tiny, &config, i, |e| e % 2 == 0));
+    let [first, second] = &mut moes;
+    for p in 0..config.moe.experts / 2 {
+        let (out, into) = (ExpertId(2 * p), ExpertId(2 * p + 1));
+        first.swap_with(&GPU, out, second, into).unwrap();
+    }
+    assert_eq!(first.on(&GPU).count(), 0);
+    assert_eq!(second.on(&GPU).count(), config.moe.experts);
+    for (i, moe) in moes.iter().enumerate() {
+        let input = reference.floats(&format!("moe.{i}.input"));
+        let want = reference.floats(&format!("moe.{i}.output"));
+        let run = |x: &[f32]| {
+            let got = moe.apply_on_gpu(&kernels, &GPU.upload(x).unwrap(), None);
+            GPU.download(&got.unwrap().0).unwrap()
+        };
+        assert_close(&run(&input), &want, 2e-6, &format!("layer {i}"));
+        let tokens = input
+            .chunks_exact(config.dim)
+            .zip(want.chunks_exact(config.dim));
+        for (t, (input, want)) in tokens.enumerate() {
+            assert_close(&run(input), want, 2e-6, &format!("layer {i}, token {t}"));
+        }
+    }
+}
+
 /// Layers whose experts stream to the GPU give the reference's outputs, whichever of the experts
 /// are copied ahead and which once the routes pick them.
 #[test]
