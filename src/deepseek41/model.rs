@@ -457,6 +457,9 @@ fn sequence_tokens(config: &Config, pass: usize, most: usize) -> usize {
     })
 }
 
+/// The most tokens a pass through the model's blocks takes, as the server runs it.
+pub const PASS: TokenCount = TokenCount(8192);
+
 /// The most tokens a sequence of the model `config` describes holds when it runs on a GPU, passes
 /// taking at most `pass`: the model's context, or fewer where the GPU keeps room for the keys of
 /// fewer beside a pass of one.

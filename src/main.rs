@@ -13,7 +13,7 @@ use yas::api;
 use yas::cli::Cli;
 use yas::deepseek41::config::{Config, ConfigError};
 use yas::deepseek41::load::LoadError;
-use yas::deepseek41::model::{Model, gpu_context};
+use yas::deepseek41::model::{Model, PASS, gpu_context};
 use yas::deepseek41::profile::{Profile, ProfileError};
 use yas::engine::{self, Engine, Job, Learned, LearnedError, QueueDepth};
 use yas::gguf::{Gguf, GgufError, MetadataError};
@@ -25,9 +25,6 @@ use yas::threads::{self, ThreadsError};
 use yas::tokenizer::{Tokenizer, TokenizerError};
 use yas::tokens::TokenCount;
 use yas::weights::plan::Readers;
-
-/// The most tokens a pass through the model's blocks takes.
-const PASS: TokenCount = TokenCount(8192);
 
 /// How many jobs may wait while the engine answers another.
 const WAITING: QueueDepth = QueueDepth(16);
