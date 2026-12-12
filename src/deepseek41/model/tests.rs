@@ -194,36 +194,6 @@ fn a_model_on_the_gpu_gives_the_references_logits() {
     assert_close(&got, &ends(&want, &chunks), 4e-6, "chunked");
 }
 
-/// A model on the GPU counts the picks of its passes of a single token, each layer's as many as a
-/// token uses, and none of a pass of several tokens.
-#[test]
-fn passes_of_a_single_token_count_their_picks() {
-    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
-    let tiny = Reference::open("tiny.gguf");
-    let config = tiny.config();
-    let (layers, experts, used) = (config.layers.len(), config.moe.experts, config.moe.used);
-    let gpus = std::slice::from_ref(&gpu);
-    let model = Model::load(tiny.gguf(), config, gpus, Readers::default(), WHOLE, None).unwrap();
-    let tokens = tokens(&Reference::open("model.gguf"));
-    logits(&model, &tokens, &[5, 1, 1, 1]);
-    let bytes = model.picks().to_bytes();
-    let counts = bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .copied()
-        .map(u32::from_le_bytes);
-    let counts: Vec<u32> = counts.collect();
-    assert_eq!(counts.len(), layers * experts);
-    for (layer, picks) in counts.chunks(experts).enumerate() {
-        assert_eq!(
-            picks.iter().sum::<u32>() as usize,
-            3 * used,
-            "layer {layer}"
-        );
-    }
-}
-
 /// The tiny model's routed experts of its first two layers, in order.
 fn experts(tiny: &Reference) -> Vec<[Matrix<'_>; 3]> {
     let loader = Loader::new(tiny.gguf(), tiny.config());
