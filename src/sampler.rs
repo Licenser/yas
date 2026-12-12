@@ -84,7 +84,13 @@ fn pick(
         return walk(candidates, u * total);
     }
 
-    let mass = f64::from(top_p) * total;
+    let (nucleus, kept) = nucleus(candidates, f64::from(top_p) * total);
+    walk(&candidates[..nucleus], u * kept)
+}
+
+/// Sorts the heaviest `candidates` first and counts those kept while the mass before each is
+/// below `mass`, with the mass they keep.
+fn nucleus(candidates: &mut [(f32, u32)], mass: f64) -> (usize, f64) {
     let mut size = FIRST_CANDIDATES.min(candidates.len());
     loop {
         if size < candidates.len() {
@@ -101,7 +107,7 @@ fn pick(
             nucleus += 1;
         }
         if nucleus < size || kept >= mass || size == candidates.len() {
-            return walk(&candidates[..nucleus], u * kept);
+            return (nucleus, kept);
         }
         size = (2 * size).min(candidates.len());
     }
