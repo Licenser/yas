@@ -30,6 +30,9 @@ pub struct ExpertId(pub usize);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Picks(pub u32);
 
+/// The picks a pick of a single token counts as: its experts off the GPUs run on the host.
+pub(crate) const SINGLE: Picks = Picks(16);
+
 /// An expert a token goes to, and the weight of its output.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Choice {
@@ -634,12 +637,14 @@ impl<'a> Moe<'a> {
         self.picked.iter().map(taken).collect()
     }
 
-    /// Every token's picks of `routes`, as [`picks`] lists them, each expert's counted.
+    /// Every token's picks of `routes`, as [`picks`] lists them, each expert's counted: a single
+    /// token's as [`SINGLE`] picks each.
     fn counted(&self, routes: &[Vec<Choice>]) -> Vec<Pick> {
         let picks = picks(routes, self.experts.len());
+        let each = if routes.len() == 1 { SINGLE.0 } else { 1 };
         for group in picks.chunk_by(|a, b| a.0 == b.0) {
             let picked = u32::try_from(group.len()).expect("a pass's tokens fit in u32");
-            self.picked[group[0].0.0].fetch_add(picked, Ordering::Relaxed);
+            self.picked[group[0].0.0].fetch_add(each * picked, Ordering::Relaxed);
         }
         picks
     }

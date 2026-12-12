@@ -8,8 +8,8 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;
 
-/// The most picks a layer's counts sum to, those of about 700,000 tokens that pick six experts.
-const REMEMBERED: Picks = Picks(1 << 22);
+/// The most picks a layer's counts sum to: those of about 175,000 single tokens.
+const REMEMBERED: Picks = Picks(1 << 24);
 
 /// Each layer's picks of each of its routed experts, as Maya records them.
 #[derive(Clone, Debug, PartialEq, Eq)]

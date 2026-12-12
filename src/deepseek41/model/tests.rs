@@ -6,7 +6,7 @@ use super::{
 use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::Loader;
-use crate::deepseek41::moe::{ExpertId, Picks};
+use crate::deepseek41::moe::{ExpertId, Picks, SINGLE};
 use crate::deepseek41::profile::Profile;
 use crate::gguf::GgmlType;
 use crate::gpu::{Bytes, Gpu};
@@ -30,6 +30,15 @@ const TOKENS: usize = 20;
 
 /// A pass that takes every chunk the tests feed whole.
 const WHOLE: TokenCount = TokenCount(64);
+
+/// How many picks a layer counts for each expert a token uses, in a pass it runs `tokens` of.
+fn counted(tokens: usize) -> usize {
+    if tokens == 1 {
+        SINGLE.0 as usize
+    } else {
+        tokens
+    }
+}
 
 /// The logits after the last token of each chunk, `tokens` fed to a new sequence a chunk of
 /// `chunks` tokens at a time.
@@ -112,7 +121,7 @@ fn logits_match_the_reference() {
     assert_eq!(likeliest(&ALONE), likeliest(&want));
 }
 
-/// The model hands out how often each layer picked each of its experts, once.
+/// The model hands out each layer's picks of each expert once, a single token's as `SINGLE` each.
 #[test]
 fn each_layers_picks_are_handed_out_once() {
     let tiny = Reference::open("tiny.gguf");
@@ -121,7 +130,7 @@ fn each_layers_picks_are_handed_out_once() {
     let model = Model::load(tiny.gguf(), config.clone(), &[], readers, WHOLE, None).unwrap();
     let chunks = [5, 1, 1];
     logits(&model, &tokens(&Reference::open("model.gguf")), &chunks);
-    let fed: usize = chunks.iter().sum();
+    let fed: usize = chunks.iter().copied().map(counted).sum();
     let picks = model.take_picks();
     assert_eq!(picks.len(), config.layers.len());
     for (layer, picks) in picks.iter().enumerate() {
@@ -215,8 +224,8 @@ fn a_model_on_the_gpu_gives_the_references_logits() {
     assert_close(&got, &ends(&want, &chunks), 4e-6, "chunked");
 }
 
-/// A model on the GPU counts each layer's picks of the tokens the layer runs: every token of a
-/// single-token pass, and of a longer pass the last tokens the layer reaches.
+/// A model on the GPU counts each layer's picks of the tokens the layer runs: a single token's as
+/// `SINGLE` each, and of a longer pass those of the last tokens the layer reaches.
 #[test]
 fn a_model_on_the_gpu_counts_the_picks_of_the_tokens_each_layer_runs() {
     let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
@@ -228,7 +237,7 @@ fn a_model_on_the_gpu_counts_the_picks_of_the_tokens_each_layer_runs() {
     for chunks in [&[1; TOKENS][..], &[1, 3, 5, 11]] {
         logits(&model, &tokens, chunks);
         for (layer, picks) in model.take_picks().iter().enumerate() {
-            let ran = |chunk: &usize| (*chunk).min(reaching(&config, layer, 0));
+            let ran = |chunk: &usize| counted((*chunk).min(reaching(&config, layer, 0)));
             let ran: usize = chunks.iter().map(ran).sum();
             let picked: usize = picks.iter().map(|picks| picks.0 as usize).sum();
             assert_eq!(picked, ran * config.moe.used, "layer {layer} of {chunks:?}");
