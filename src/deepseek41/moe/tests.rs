@@ -319,8 +319,21 @@ fn grouped_layer_as(
     kind: GgmlType,
     map: fn(Weights<'static>) -> Weights<'static>,
 ) -> Moe<'static> {
+    let dim = 128.max(kind.layout().unwrap().block);
+    layer_of(seed, dim, |_| [kind; 3], map)
+}
+
+/// A layer of eight experts `dim` wide drawn from `seed`, expert `e`'s gate, up and down of the
+/// types `kinds(e)` gives, the shared expert's those of `kinds(8)`, each read into memory and
+/// passed through `map`.
+fn layer_of(
+    seed: u64,
+    dim: usize,
+    kinds: impl Fn(usize) -> [GgmlType; 3],
+    map: fn(Weights<'static>) -> Weights<'static>,
+) -> Moe<'static> {
     let mut rng = StdRng::seed_from_u64(seed);
-    let (dim, hidden, experts) = (128.max(kind.layout().unwrap().block), 256, 8);
+    let (hidden, experts) = (256, 8);
     let sizes = config::Moe {
         experts,
         used: 2,
@@ -337,12 +350,13 @@ fn grouped_layer_as(
         vec![0.0; experts],
         &sizes,
     );
-    let mut expert = || {
-        let [gate, up] = [(); 2].map(|()| map(drawn(kind, hidden, dim, &mut rng)));
-        Expert::new(gate, up, map(drawn(kind, dim, hidden, &mut rng)), 0.0)
+    let mut expert = |e: usize| {
+        let [gate, up, down] = kinds(e);
+        let [gate, up] = [gate, up].map(|kind| map(drawn(kind, hidden, dim, &mut rng)));
+        Expert::new(gate, up, map(drawn(down, dim, hidden, &mut rng)), 0.0)
     };
-    let picked = (0..experts).map(|_| expert()).collect();
-    Moe::new(router, picked, expert())
+    let picked = (0..experts).map(&mut expert).collect();
+    Moe::new(router, picked, expert(experts))
 }
 
 /// Experts the GPU groups give, read into memory and streamed to it, whichever of them are copied
