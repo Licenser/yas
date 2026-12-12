@@ -4,6 +4,9 @@
 mod tests;
 
 use crate::deepseek41::moe::{ExpertId, Picks};
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::Path;
 
 /// The most picks a layer's counts sum to, those of about 700,000 tokens that pick six experts.
 const REMEMBERED: Picks = Picks(1 << 22);
@@ -67,6 +70,26 @@ impl Profile {
             halve(&sums, most, counts);
         }
         self
+    }
+
+    /// The profile's bytes, as [`Profile::from_bytes`] reads them.
+    fn to_bytes(&self) -> Vec<u8> {
+        let bytes = |picks: &u32| picks.to_le_bytes();
+        self.picks.iter().flat_map(bytes).collect()
+    }
+
+    /// Replaces the file at `path` with the profile, written whole to a file beside it first.
+    ///
+    /// # Errors
+    ///
+    /// When the file beside `path` cannot be written or take its place.
+    pub fn write(&self, path: &Path) -> io::Result<()> {
+        let mut beside = path.as_os_str().to_owned();
+        beside.push(".tmp");
+        let mut file = File::create(&beside)?;
+        file.write_all(&self.to_bytes())?;
+        file.sync_all()?;
+        fs::rename(&beside, path)
     }
 
     /// `expert`'s share of the picks of `layer`, none in a layer without picks.
