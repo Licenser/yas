@@ -14,6 +14,7 @@ use yas::cli::Cli;
 use yas::deepseek41::config::{Config, ConfigError};
 use yas::deepseek41::load::LoadError;
 use yas::deepseek41::model::{Model, PASS, gpu_context};
+use yas::deepseek41::moe::ExpertBonus;
 use yas::deepseek41::profile::{Profile, ProfileError};
 use yas::engine::{self, Engine, Job, Learned, LearnedError, QueueDepth};
 use yas::gguf::{Gguf, GgufError, MetadataError};
@@ -140,6 +141,7 @@ fn start(cli: &Cli, path: &Path) -> Result<(Engine, oneshot::Receiver<()>), Star
         ordinals,
         profile,
         learned,
+        bonus: cli.expert_bonus(),
         tokenizer,
         context,
     };
@@ -171,6 +173,8 @@ struct Loading {
     /// The profile that places the experts.
     profile: Option<Profile>,
     learned: Option<Learned>,
+    /// The bonus that steers an answer's picks toward the experts on the first GPU.
+    bonus: Option<ExpertBonus>,
     tokenizer: Arc<Tokenizer>,
     context: TokenCount,
 }
@@ -200,6 +204,7 @@ impl Loading {
                 let _ = loaded.send(Ok(()));
                 // Pinned once the load's threads have started, which then keep every CPU.
                 threads::pin(threads::ENGINE_CPU);
+                model.steer(self.bonus);
                 engine::serve(
                     queue,
                     &mut model,

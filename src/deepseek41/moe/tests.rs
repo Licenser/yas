@@ -1,6 +1,6 @@
 use super::{
-    Choice, Expert, ExpertId, Moe, Pick, Picks, Prefetched, Router, Routes, SINGLE, Spare, Steps,
-    Streamed, picks, prefetch_layers, score, together_on,
+    Choice, Expert, ExpertBonus, ExpertId, KEPT_PICKS, Moe, Pick, Picks, Prefetched, Router,
+    Routes, SINGLE, Spare, Steps, Streamed, picks, prefetch_layers, score, together_on,
 };
 use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::fixture::{Reference, assert_close, onto};
@@ -1006,6 +1006,177 @@ proptest! {
             let share = if normalize && used > 1 { scores[c.expert.0] / total } else { scores[c.expert.0] };
             prop_assert!((c.weight - 1.5 * share).abs() <= 1e-6 * c.weight.abs().max(1.0));
         }
+    }
+}
+
+/// A router that scores an expert for each of `bias`, of which a token uses `used`, weighed to
+/// sum to 1.5 when `normalize`.
+fn router(bias: Vec<f32>, used: usize, normalize: bool) -> Router<'static> {
+    let experts = bias.len();
+    let sizes = config::Moe {
+        experts,
+        used,
+        hidden: 1,
+        scale: 1.5,
+        normalize,
+    };
+    let bytes = vec![0; experts * 4];
+    let project = Matrix::new(GgmlType::F32, &[1, experts as u64], &bytes).unwrap();
+    Router::new(Weights::Host(Resident::copy(project)), bias, &sizes)
+}
+
+/// The experts of `choices`, in their order.
+fn ids(choices: &[Choice]) -> Vec<usize> {
+    choices.iter().map(|c| c.expert.0).collect()
+}
+
+/// A bonus is a share from 0 to 1, as a float or as text.
+#[test]
+fn a_bonus_is_a_share_from_0_to_1() {
+    for share in ["0", "0.2", "1"] {
+        let bonus: ExpertBonus = share.parse().unwrap();
+        let float: f32 = share.parse().unwrap();
+        assert_eq!(bonus, ExpertBonus::try_from(float).unwrap());
+    }
+    for other in ["-0.1", "1.5", "NaN", "inf", "a fifth", ""] {
+        assert!(other.parse::<ExpertBonus>().is_err(), "{other:?}");
+    }
+}
+
+/// A bonus swaps a token's lowest picks for experts on the GPU, the more the higher it is, keeps
+/// its two highest picks, and weighs the picks by their shares.
+#[test]
+fn a_bonus_swaps_the_lowest_picks_for_experts_on_the_gpu() {
+    let scores = [10.0_f32, 9.0, 8.0, 7.0, 6.0, 5.5, 5.0, 4.5];
+    let logits = scores.map(|score| score * score);
+    let router = router(vec![0.0; 8], 4, true);
+    let on = |id: ExpertId| [4, 6].contains(&id.0);
+    let steered = |share: f32| {
+        let bonus = ExpertBonus::try_from(share).unwrap();
+        router.steered(&logits, bonus, on)
+    };
+    assert_eq!(ids(&router.routes(&logits)[0]), [0, 1, 2, 3]);
+    assert_eq!(ids(&steered(0.0)), [0, 1, 2, 3]);
+    assert_eq!(ids(&steered(0.2)), [0, 1, 2, 4]);
+    assert_eq!(ids(&steered(1.0)), [0, 1, 4, 6]);
+    let half = steered(0.5);
+    assert_eq!(ids(&half), [0, 1, 4, 2]);
+    let weights: Vec<f32> = half.iter().map(|c| c.weight).collect();
+    let shares = [10.0_f32, 9.0, 6.0, 8.0].map(|score| score / 33.0 * 1.5);
+    assert_close(&weights, &shares, 1e-6, "weights");
+}
+
+/// Two experts on the GPU whose scores the bonus rounds to one float are picked by their scores,
+/// whichever comes first.
+#[test]
+fn scores_a_bonus_rounds_together_are_picked_by_the_scores() {
+    let logits = [100.0; 5];
+    let (next, whole) = (2.0_f32.powi(-20), ExpertBonus::try_from(1.0).unwrap());
+    assert_eq!(10.0 + next + 8.5, 18.5_f32, "scores rounded together");
+    for bias in [[2.0, 1.0, next, 0.0, -6.5], [2.0, 1.0, 0.0, next, -6.5]] {
+        let router = router(bias.to_vec(), 3, true);
+        let plain = router.routes(&logits).swap_remove(0);
+        assert_eq!(router.steered(&logits, whole, |_| true), plain);
+    }
+}
+
+proptest! {
+    /// Steering keeps a token's highest picks and swaps others only for experts on the GPU, the
+    /// one change an answer pays for; a zero bonus, or a GPU with every expert or none, swaps none.
+    #[test]
+    fn steered_picks_keep_the_highest_and_change_only_to_experts_on_the_gpu(
+        (logits, bias, held) in (8_usize..48).prop_flat_map(|n| {
+            (vec(-8.0_f32..8.0, n), vec(-1.0_f32..1.0, n), vec(any::<bool>(), n))
+        }),
+        used in 1_usize..8,
+        share in 0.0_f32..=1.0,
+        normalize: bool,
+    ) {
+        let biased: Vec<f32> = logits.iter().zip(&bias).map(|(l, b)| score(*l) + b).collect();
+        let mut ranked = biased.clone();
+        ranked.sort_by(|a, b| b.total_cmp(a));
+        prop_assume!(ranked.windows(2).all(|w| w[0] > w[1]));
+        let router = router(bias, used, normalize);
+        let bonus = ExpertBonus::try_from(share).unwrap();
+        let plain = router.routes(&logits).swap_remove(0);
+        let steered = router.steered(&logits, bonus, |id| held[id.0]);
+        let (plain_ids, steered_ids) = (ids(&plain), ids(&steered));
+        let kept = KEPT_PICKS.min(used);
+        prop_assert_eq!(&steered_ids[..kept], &plain_ids[..kept]);
+        let mut distinct = steered_ids.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        prop_assert_eq!(distinct.len(), used);
+        for e in &steered_ids {
+            prop_assert!(plain_ids.contains(e) || held[*e], "expert {} off the GPU came in", e);
+        }
+        for e in &plain_ids {
+            prop_assert!(steered_ids.contains(e) || !held[*e], "expert {} on the GPU went out", e);
+        }
+        let none = ExpertBonus::try_from(0.0).unwrap();
+        prop_assert_eq!(&router.steered(&logits, none, |id| held[id.0]), &plain);
+        prop_assert_eq!(&router.steered(&logits, bonus, |_| true), &plain);
+        prop_assert_eq!(&router.steered(&logits, bonus, |_| false), &plain);
+    }
+}
+
+/// A steered layer runs a single token's picks as its router steers them to the experts on its
+/// GPU, held there or copied ahead, and a chunk's tokens as routed.
+#[test]
+fn a_steered_layer_runs_the_picks_steered_to_its_gpu() {
+    let mut rng = StdRng::seed_from_u64(31);
+    let layer = || {
+        let mut moe = grouped_layer(32, GgmlType::IQ1_M);
+        moe.router.used = 4;
+        moe
+    };
+    let mut copied = layer();
+    let dim = copied.router.project.cols();
+    let bonus = ExpertBonus::try_from(1.0).unwrap();
+    let x: Vec<f32> = (0..2 * dim).map(|_| rng.random_range(-1.0..1.0)).collect();
+    // The experts the token picks after its highest are off the GPU, every other on it.
+    let off = ids(&copied.router.route(&x[..dim])[0])[KEPT_PICKS..].to_vec();
+    let on = |id: ExpertId| !off.contains(&id.0);
+    let held = on_gpu_but(layer(), |e| off.contains(&e));
+    for weights in copied.weights_mut().0 {
+        onto(weights, &GPU);
+    }
+    let bytes: usize = (copied.experts.iter())
+        .flat_map(|expert| expert.in_memory().unwrap())
+        .map(|matrix| matrix.bytes().len() + SPAN_ALIGN)
+        .sum();
+    let mut memory = CopyMemory::new(&GPU, bytes).unwrap();
+    let ahead = copied.streamed(&GPU).filter(|&id| on(id));
+    let ahead = copied.prefetch(&GPU, ahead, &mut memory).unwrap();
+    let (token, chunk) = (GPU.upload(&x[..dim]).unwrap(), GPU.upload(&x).unwrap());
+    let logits = held.router.project.apply_on_gpu(&GPU, &token).unwrap();
+    let logits = GPU.download(&logits).unwrap();
+    let steered = held.router.steered(&logits, bonus, on);
+    let plain = held.router.routes(&logits).swap_remove(0);
+    assert_ne!(ids(&steered), ids(&plain), "picks to steer");
+    let mut want = vec![0.0; dim];
+    held.shared.apply(&x[..dim], &[1.0], &mut want);
+    for choice in &steered {
+        let mut output = vec![0.0; dim];
+        held.experts[choice.expert.0].apply(&x[..dim], &[choice.weight], &mut output);
+        for (sum, output) in want.iter_mut().zip(&output) {
+            *sum += output;
+        }
+    }
+    let mut sorted: Vec<ExpertId> = steered.iter().map(|choice| choice.expert).collect();
+    sorted.sort_unstable();
+    for (mut moe, ahead, what) in [(held, None, "held"), (copied, Some(&ahead), "copied")] {
+        let streamed = || {
+            let routed = None;
+            ahead.map(|ahead| Streamed { ahead, routed })
+        };
+        let (_, unsteered) = moe.apply_on_gpu(&KERNELS, &chunk, streamed()).unwrap();
+        moe.steer(Some(bonus));
+        let (got, picked) = moe.apply_on_gpu(&KERNELS, &token, streamed()).unwrap();
+        assert_eq!(picked, sorted, "{what}");
+        assert_close(&GPU.download(&got).unwrap(), &want, 1e-5, what);
+        let (_, chunked) = moe.apply_on_gpu(&KERNELS, &chunk, streamed()).unwrap();
+        assert_eq!(chunked, unsteered, "{what}: a chunk's picks");
     }
 }
 

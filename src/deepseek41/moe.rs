@@ -17,6 +17,7 @@ use crate::threads::crew;
 use crate::weights::Weights;
 use cudarc::driver::{CudaSlice, CudaView};
 use std::cell::RefCell;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -32,6 +33,39 @@ pub struct Picks(pub u32);
 
 /// The picks a pick of a single token counts as: its experts off the GPUs run on the host.
 pub(crate) const SINGLE: Picks = Picks(16);
+
+/// How many of a token's highest picks a bonus leaves as routed.
+const KEPT_PICKS: usize = 2;
+
+/// The share, from 0 to 1, of the range of a token's scores that the experts on the GPU gain.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExpertBonus(f32);
+
+/// Why a value is not an expert bonus.
+#[derive(Debug, thiserror::Error)]
+#[error("an expert bonus is a share from 0 to 1, not {0:?}")]
+pub struct BonusError(String);
+
+impl TryFrom<f32> for ExpertBonus {
+    type Error = BonusError;
+
+    fn try_from(share: f32) -> Result<Self, BonusError> {
+        if (0.0..=1.0).contains(&share) {
+            Ok(Self(share))
+        } else {
+            Err(BonusError(share.to_string()))
+        }
+    }
+}
+
+impl FromStr for ExpertBonus {
+    type Err = BonusError;
+
+    fn from_str(share: &str) -> Result<Self, BonusError> {
+        let float: f32 = share.parse().map_err(|_| BonusError(share.to_owned()))?;
+        Self::try_from(float)
+    }
+}
 
 /// An expert a token goes to, and the weight of its output.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -145,6 +179,8 @@ pub struct Moe<'a> {
     cached: Vec<Option<Cached<'a>>>,
     /// Each expert's picks since they were last taken.
     picked: Vec<AtomicU32>,
+    /// The bonus that steers a single token's picks to the experts on its GPU, if any.
+    bonus: Option<ExpertBonus>,
 }
 
 /// The sums of a cache GPU's experts' outputs, queued there, a token's after another's.
@@ -234,6 +270,42 @@ impl<'a> Router<'a> {
         order.truncate(self.used);
         order.sort_unstable_by(higher);
         self.weighed(scores, &order)
+    }
+
+    /// A token's choices under `bonus`: its [`KEPT_PICKS`] highest picks as routed, then the
+    /// experts highest once the bonus's share of the scores' range lifts those `on` the GPU.
+    fn steered(
+        &self,
+        logits: &[f32],
+        bonus: ExpertBonus,
+        on: impl Fn(ExpertId) -> bool,
+    ) -> Vec<Choice> {
+        let scores: Vec<f32> = logits.iter().map(|l| score(*l)).collect();
+        let biased: Vec<f32> = scores.iter().zip(&self.bias).map(|(s, b)| s + b).collect();
+        let ends = |(low, high): (f32, f32), b: &f32| (low.min(*b), high.max(*b));
+        let (low, high) = (biased.iter()).fold((f32::INFINITY, f32::NEG_INFINITY), ends);
+        let lift = bonus.0 * (high - low);
+        let lifted = |(e, b): (usize, &f32)| if on(ExpertId(e)) { b + lift } else { *b };
+        let lifted: Vec<f32> = biased.iter().enumerate().map(lifted).collect();
+        // Equal scores pick the lower expert first, as the GPU's kernel does.
+        let higher =
+            |a: &ExpertId, b: &ExpertId| biased[b.0].total_cmp(&biased[a.0]).then(a.cmp(b));
+        // Lifted scores that round to one float keep the order of their biased scores.
+        let lifted_higher = |a: &ExpertId, b: &ExpertId| {
+            (lifted[b.0].total_cmp(&lifted[a.0])).then_with(|| higher(a, b))
+        };
+        let kept = KEPT_PICKS.min(self.used);
+        let mut order: Vec<ExpertId> = (0..scores.len()).map(ExpertId).collect();
+        order.select_nth_unstable_by(kept - 1, higher);
+        order[..kept].sort_unstable_by(higher);
+        let rest = self.used - kept;
+        if rest > 0 {
+            let others = &mut order[kept..];
+            others.select_nth_unstable_by(rest - 1, lifted_higher);
+            others[..rest].sort_unstable_by(lifted_higher);
+        }
+        order.truncate(self.used);
+        self.weighed(&scores, &order)
     }
 
     /// `picked` as a token's choices, in their order, each weighed by its unbiased score.
@@ -582,6 +654,12 @@ impl Routes<'_> {
     }
 }
 
+/// A pass's routes on their way from the GPU, or a single token's logits to steer on the host.
+enum Routing<'g> {
+    Picked(Routes<'g>),
+    Steered(Download<'g, f32>, ExpertBonus),
+}
+
 /// The rows of a chunk's tokens that the host's experts read, fetched from the GPU.
 struct OnHost {
     rows: Vec<f32>,
@@ -815,7 +893,13 @@ impl<'a> Moe<'a> {
             picked: experts.iter().map(|_| AtomicU32::new(0)).collect(),
             experts,
             shared,
+            bonus: None,
         }
+    }
+
+    /// Steers each single token's picks to the experts on its GPU by `bonus`.
+    pub fn steer(&mut self, bonus: Option<ExpertBonus>) {
+        self.bonus = bonus;
     }
 
     /// How often each expert was picked since the last call.
@@ -835,6 +919,40 @@ impl<'a> Moe<'a> {
             self.picked[group[0].0.0].fetch_add(each * picked, Ordering::Relaxed);
         }
         picks
+    }
+
+    /// Queues the routes of the `tokens` tokens of `logits` on the GPU of `kernels`; a single
+    /// token under a bonus is picked on the host, which knows the experts on the GPU.
+    fn routing<'g>(
+        &self,
+        kernels: &Kernels<'g>,
+        logits: &CudaSlice<f32>,
+        tokens: usize,
+    ) -> Result<Routing<'g>, GpuError> {
+        Ok(match self.bonus.filter(|_| tokens == 1) {
+            Some(bonus) => Routing::Steered(kernels.gpu.queue_download(logits)?, bonus),
+            None => Routing::Picked(self.router.routes_on_gpu(kernels, logits)?),
+        })
+    }
+
+    /// Each token's choices of `routing`, once it is back; a steered token's bonus goes to the
+    /// experts `gpu` runs, held there or copied ahead in `streamed`.
+    fn choices(
+        &self,
+        routing: Routing,
+        gpu: &Gpu,
+        streamed: Option<&Streamed>,
+    ) -> Result<Vec<Vec<Choice>>, GpuError> {
+        match routing {
+            Routing::Picked(routes) => routes.choices(),
+            Routing::Steered(logits, bonus) => {
+                let held = |id: ExpertId| {
+                    let copy = streamed.and_then(|streamed| streamed.ahead.experts[id.0].as_ref());
+                    copy.unwrap_or(&self.experts[id.0]).is_on(gpu)
+                };
+                Ok(vec![self.router.steered(&logits.values()?, bonus, held)])
+            }
+        }
     }
 
     /// Keeps a copy of expert `id` on the cache GPU of `kernels`, `weights` its gate, up and down
@@ -915,7 +1033,7 @@ impl<'a> Moe<'a> {
         let tokens = x.len() / dim;
         assert_eq!(x.len(), tokens * dim, "whole tokens");
         let logits = self.router.project.apply_on_gpu(gpu, x)?;
-        let queued = self.router.routes_on_gpu(kernels, &logits)?;
+        let routing = self.routing(kernels, &logits, tokens)?;
         // A single token's row goes to the host whole, and its shared expert runs while the routes
         // come back.
         let early = tokens == 1;
@@ -929,7 +1047,7 @@ impl<'a> Moe<'a> {
         let mut shared = early
             .then(|| self.shared_on_gpu(kernels, x, rounded))
             .transpose()?;
-        let picks = self.counted(&queued.choices()?);
+        let picks = self.counted(&self.choices(routing, gpu, streamed.as_ref())?);
         let picked = (picks.chunk_by(|a, b| a.0 == b.0)).map(|group| group[0].0);
         let picked = picked.collect();
         let (ahead, routed) = match streamed {

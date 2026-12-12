@@ -1,6 +1,10 @@
 //! Command-line options.
 
+#[cfg(test)]
+mod tests;
+
 use crate::api::ApiKey;
+use crate::deepseek41::moe::ExpertBonus;
 use clap::Parser;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -38,6 +42,11 @@ pub struct Cli {
     /// decides the experts the GPUs keep in place of the expert profile.
     #[arg(long, env = "YAS_LEARNED_PROFILE")]
     learned_profile: Option<PathBuf>,
+
+    /// Steers the experts an answer's tokens pick toward those on the first GPU: their scores
+    /// gain this share, from 0 to 1, of the range of a token's scores.
+    #[arg(long, env = "YAS_EXPERT_BONUS", conflicts_with = "learned_profile")]
+    expert_bonus: Option<ExpertBonus>,
 
     /// The ordinals of the GPUs to use, the first holding the weights every token needs; the
     /// roomiest GPU alone when none is given.
@@ -80,6 +89,12 @@ impl Cli {
     #[must_use]
     pub fn learned_profile(&self) -> Option<&Path> {
         self.learned_profile.as_deref()
+    }
+
+    /// The bonus that steers an answer's picks toward the experts on the first GPU, if any.
+    #[must_use]
+    pub fn expert_bonus(&self) -> Option<ExpertBonus> {
+        self.expert_bonus
     }
 
     /// The ordinals of the GPUs to use; empty for the roomiest alone.

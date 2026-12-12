@@ -13,7 +13,8 @@ use crate::deepseek41::hyper::{
 use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Columns, Kernels, PART_KEYS, PARTS_BYTES};
 use crate::deepseek41::load::{LoadError, Loader, Sublayer};
 use crate::deepseek41::moe::{
-    Expert, ExpertId, Moe, MoveError, Picks, Prefetched, Spare, Streamed, prefetch_layers,
+    Expert, ExpertBonus, ExpertId, Moe, MoveError, Picks, Prefetched, Spare, Streamed,
+    prefetch_layers,
 };
 use crate::deepseek41::profile::Profile;
 use crate::gguf::Gguf;
@@ -1092,6 +1093,13 @@ impl<'a> Model<'a> {
     #[must_use]
     pub fn vocab(&self) -> usize {
         self.head.rows()
+    }
+
+    /// Steers each single token's picks, in every layer, to the experts on its GPU by `bonus`.
+    pub fn steer(&mut self, bonus: Option<ExpertBonus>) {
+        for block in &mut self.blocks {
+            block.moe.steer(bonus);
+        }
     }
 
     /// How often each layer picked each of its experts since the last call.
