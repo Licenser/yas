@@ -14,7 +14,7 @@ use yas::cli::Cli;
 use yas::deepseek41::config::{Config, ConfigError};
 use yas::deepseek41::load::LoadError;
 use yas::deepseek41::model::{Model, gpu_context};
-use yas::deepseek41::profile::{Profile, ProfileError};
+use yas::deepseek41::profile::{Profile, ProfileError, Recording};
 use yas::engine::{self, Engine, Job, QueueDepth};
 use yas::gguf::{Gguf, GgufError, MetadataError};
 use yas::gpu::{Gpu, GpuError};
@@ -126,6 +126,9 @@ fn start(cli: &Cli, path: &Path) -> Result<(Engine, oneshot::Receiver<()>), Star
         }
         None => None,
     };
+    let (layers, experts) = (config.layers.len(), config.moe.experts);
+    let recording =
+        (cli.record_expert_profile()).map(|path| Recording::open(path, layers, experts));
     let ordinals = match cli.gpus() {
         [] => vec![Gpu::roomiest()?],
         ordinals => ordinals.to_vec(),
@@ -136,6 +139,7 @@ fn start(cli: &Cli, path: &Path) -> Result<(Engine, oneshot::Receiver<()>), Star
         config,
         ordinals,
         profile,
+        recording,
         tokenizer,
         context,
     };
@@ -159,6 +163,8 @@ struct Loading {
     /// The GPUs to open, the first holding the weights every token needs.
     ordinals: Vec<usize>,
     profile: Option<Profile>,
+    /// Where the model's picks are recorded, if anywhere.
+    recording: Option<Recording>,
     tokenizer: Arc<Tokenizer>,
     context: TokenCount,
 }
@@ -188,7 +194,8 @@ impl Loading {
                 let _ = loaded.send(Ok(()));
                 // Pinned once the load's threads have started, which then keep every CPU.
                 threads::pin(threads::ENGINE_CPU);
-                engine::serve(queue, &model, &self.tokenizer, self.context);
+                let recording = self.recording.as_ref();
+                engine::serve(queue, &model, &self.tokenizer, self.context, recording);
             }
             Err(err) => {
                 let _ = loaded.send(Err(StartError::Load(err)));

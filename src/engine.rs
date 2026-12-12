@@ -4,6 +4,7 @@
 mod tests;
 
 use crate::deepseek41::model::Model;
+use crate::deepseek41::profile::Recording;
 use crate::generate;
 use crate::openai::{ChatCompletionRequest, FinishReason, ModelId};
 use crate::prompt::{PromptError, Prompter};
@@ -117,12 +118,24 @@ impl Engine {
 }
 
 /// Answers the jobs of `queue` in turn, each in a new sequence of `model`, until every handle on
-/// the engine has gone; `context` bounds a job's prompt and answer together.
-pub fn serve(queue: Receiver<Job>, model: &Model, tokenizer: &Tokenizer, context: TokenCount) {
+/// the engine has gone; `context` bounds a job's prompt and answer together. After each job the
+/// model's picks so far are written to `recording`.
+pub fn serve(
+    queue: Receiver<Job>,
+    model: &Model,
+    tokenizer: &Tokenizer,
+    context: TokenCount,
+    recording: Option<&Recording>,
+) {
     for job in queue {
         let mut sequence = model.sequence();
         generate::answer(job, tokenizer, context, |tokens| {
             model.forward(tokens, &mut sequence)
         });
+        if let Some(recording) = recording
+            && let Err(err) = recording.write(&model.picks())
+        {
+            tracing::warn!("cannot write the expert profile: {err}");
+        }
     }
 }

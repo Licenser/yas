@@ -52,7 +52,7 @@ fn each_job_is_answered_in_a_sequence_of_its_own() {
         events
     });
     drop(jobs);
-    serve(queue, &model.unwrap(), &TOKENIZER, TokenCount(64));
+    serve(queue, &model.unwrap(), &TOKENIZER, TokenCount(64), None);
     let [first, second] = answers.map(sent);
     assert_eq!(first, second);
     assert!(

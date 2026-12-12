@@ -48,6 +48,8 @@ pub struct Model<'a> {
     ranks: Option<Vec<Vec<ExpertId>>>,
     /// With a profile, every layer's experts hottest first, for the copies kept between long passes.
     hottest: Option<Vec<(usize, ExpertId)>>,
+    /// The picks of the passes of a single token on the GPU since the load.
+    picks: Mutex<Profile>,
 }
 
 /// The kernels that keep each token's residual streams on a GPU between the blocks, and the
@@ -779,6 +781,7 @@ impl<'a> Model<'a> {
         let on_gpu = (gpus.first())
             .map(|gpu| OnGpu::new(gpu, &blocks, &norm, config.norm_eps, copied))
             .transpose()?;
+        let picks = Mutex::new(Profile::empty(blocks.len(), config.moe.experts));
         Ok(Self {
             config,
             embedding,
@@ -790,6 +793,7 @@ impl<'a> Model<'a> {
             pass,
             ranks,
             hottest,
+            picks,
         })
     }
 
@@ -883,6 +887,33 @@ impl<'a> Model<'a> {
             .iter()
             .filter(|id| streamed.binary_search(id).is_ok());
         ranked.take(take).copied().collect()
+    }
+
+    /// Counts `picked`, the picks of block `i` in a pass of a single token, and copies those that
+    /// missed again over copies of `kept`.
+    fn picked(
+        &self,
+        gpu: &'a Gpu,
+        kept: Option<&mut Kept<'a>>,
+        i: usize,
+        picked: &[ExpertId],
+    ) -> Result<(), GpuError> {
+        let mut picks = self.picks.lock().unwrap_or_else(PoisonError::into_inner);
+        for &id in picked {
+            picks.count(i, id);
+        }
+        match kept {
+            Some(kept) => kept.promote(gpu, &self.blocks[i].moe, i, picked),
+            None => Ok(()),
+        }
+    }
+
+    /// How often the passes of a single token on the GPU picked each layer's experts since the
+    /// load.
+    #[must_use]
+    pub fn picks(&self) -> Profile {
+        let picks = self.picks.lock().unwrap_or_else(PoisonError::into_inner);
+        picks.clone()
     }
 
     /// A sequence that holds no tokens yet.
@@ -1036,8 +1067,8 @@ impl<'a> Model<'a> {
             )?;
             // The next engram's rows go over before the next layer's experts, which would hold them up.
             looked_up.copy(i + 1)?;
-            if let Some(kept) = done.as_deref_mut().filter(|_| tokens.len() == 1) {
-                kept.promote(gpu, &block.moe, i, &picked)?;
+            if tokens.len() == 1 {
+                self.picked(gpu, done.as_deref_mut(), i, &picked)?;
             }
             // Queued after the layer's uploads, which would otherwise wait behind the copy.
             if let Some(following) = self.blocks.get(i + 1)

@@ -34,6 +34,11 @@ pub struct Cli {
     #[arg(long, env = "YAS_EXPERT_PROFILE")]
     expert_profile: Option<PathBuf>,
 
+    /// A file that counts the picks of the tokens the model writes, added to the profile already
+    /// there after each answer: an expert profile for a later start.
+    #[arg(long, env = "YAS_RECORD_EXPERT_PROFILE")]
+    record_expert_profile: Option<PathBuf>,
+
     /// The ordinals of the GPUs to use, the first holding the weights every token needs; the
     /// roomiest GPU alone when none is given.
     #[arg(long = "gpu", env = "YAS_GPUS", value_delimiter = ',')]
@@ -69,6 +74,12 @@ impl Cli {
     #[must_use]
     pub fn expert_profile(&self) -> Option<&Path> {
         self.expert_profile.as_deref()
+    }
+
+    /// The file the model's picks are recorded to, if any.
+    #[must_use]
+    pub fn record_expert_profile(&self) -> Option<&Path> {
+        self.record_expert_profile.as_deref()
     }
 
     /// The ordinals of the GPUs to use; empty for the roomiest alone.
