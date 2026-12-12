@@ -161,22 +161,27 @@ impl<'a> Router<'a> {
     /// Picks the `used` experts with the highest biased `scores`, weighed by their unbiased ones.
     fn choose(&self, scores: &[f32]) -> Vec<Choice> {
         let biased: Vec<f32> = scores.iter().zip(&self.bias).map(|(s, b)| s + b).collect();
-        let higher = |a: &usize, b: &usize| biased[*b].total_cmp(&biased[*a]);
-        let mut order: Vec<usize> = (0..scores.len()).collect();
+        let higher = |a: &ExpertId, b: &ExpertId| biased[b.0].total_cmp(&biased[a.0]);
+        let mut order: Vec<ExpertId> = (0..scores.len()).map(ExpertId).collect();
         order.select_nth_unstable_by(self.used - 1, higher);
         order.truncate(self.used);
         order.sort_unstable_by(higher);
-        let total: f32 = order.iter().map(|e| scores[*e]).sum();
+        self.weighed(scores, &order)
+    }
+
+    /// `picked` as a token's choices, in their order, each weighed by its unbiased score.
+    fn weighed(&self, scores: &[f32], picked: &[ExpertId]) -> Vec<Choice> {
+        let total: f32 = picked.iter().map(|e| scores[e.0]).sum();
         let divisor = if self.normalize && self.used > 1 {
             total + 1e-20
         } else {
             1.0
         };
-        order
-            .into_iter()
-            .map(|e| Choice {
-                expert: ExpertId(e),
-                weight: scores[e] / divisor * self.scale,
+        picked
+            .iter()
+            .map(|&expert| Choice {
+                expert,
+                weight: scores[expert.0] / divisor * self.scale,
             })
             .collect()
     }
