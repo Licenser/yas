@@ -840,9 +840,6 @@ __device__ __forceinline__ void single_products(const typename Levels::Block* w,
     const float* x_sums = x_scales + cols / 32;
     float sum = 0.0f;
     for (int col = 64 * lane; col < cols; col += 64 * 32) {
-        int q[16];
-        float d[SCALES], m[SCALES];
-        Levels::decode(blocks, col, q, d, m);
         // The token's 64 levels from `col`, 16-aligned as `col` is a multiple of 64.
         const int4* quads = reinterpret_cast<const int4*>(x + col);
         int levels[16];
@@ -854,6 +851,9 @@ __device__ __forceinline__ void single_products(const typename Levels::Block* w,
             levels[4 * i + 2] = quad.z;
             levels[4 * i + 3] = quad.w;
         }
+        int q[16];
+        float d[SCALES], m[SCALES];
+        Levels::decode(blocks, col, q, d, m);
 #pragma unroll
         for (int h = 0; h < SCALES; ++h) {
             int dot = 0;
