@@ -1,6 +1,7 @@
-//! The OpenAI-compatible routes.
+//! The API's routes: OpenAI's under `/v1`, the server's own under `/api`.
 
 use crate::engine::{Engine, Event, SubmitError};
+use crate::markdown::to_html;
 use crate::openai::{
     AssistantMessage, ChatCompletion, ChatCompletionChunk, ChatCompletionRequest, Choice,
     ChoiceIndex, ChunkChoice, CompletionId, Delta, ErrorBody, ErrorKind, ErrorResponse,
@@ -16,6 +17,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -44,6 +46,7 @@ pub fn router(engine: Option<Engine>, key: Option<ApiKey>) -> Router {
     let routes = Router::new()
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/api/markdown", post(markdown))
         .with_state(Arc::new(api));
     match key {
         Some(key) => routes.layer(middleware::from_fn_with_state(key, authorize)),
@@ -145,6 +148,26 @@ async fn chat_completions(State(api): State<Arc<Api>>, body: Bytes) -> Result<Re
     } else {
         Ok(Json(complete(answer, events).await?).into_response())
     }
+}
+
+/// A markdown text to translate.
+#[derive(Deserialize)]
+struct Markdown {
+    text: String,
+}
+
+/// The HTML of a markdown text, which a page may show as it is.
+#[derive(Serialize)]
+struct Translated {
+    html: String,
+}
+
+/// Translates a markdown text on the server, so that a page shows only HTML made here.
+async fn markdown(body: Bytes) -> Result<Json<Translated>, ApiError> {
+    let Markdown { text } =
+        serde_json::from_slice(&body).map_err(|err| ApiError::BadRequest(err.to_string()))?;
+    let html = to_html(&text).into_string();
+    Ok(Json(Translated { html }))
 }
 
 /// What the completion, or every chunk of it, says about itself.
@@ -292,7 +315,7 @@ fn chunks(
     })
 }
 
-/// Why a completion failed.
+/// Why a request failed.
 #[derive(Debug, thiserror::Error)]
 enum ApiError {
     #[error("{0}")]

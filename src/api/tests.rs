@@ -1,6 +1,7 @@
 use super::{ApiKey, router};
 use crate::chat::ChatTemplate;
 use crate::engine::{Engine, Event, Job, QueueDepth};
+use crate::markdown::to_html;
 use crate::openai::{ChatCompletionRequest, Content, FinishReason, Message, ModelId};
 use crate::prompt::Prompter;
 use crate::server::runtime;
@@ -76,6 +77,13 @@ fn chat(extra: &Value) -> Request<Body> {
 
 fn post(body: &str) -> Request<Body> {
     Request::post("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_owned()))
+        .unwrap()
+}
+
+fn markdown(body: &str) -> Request<Body> {
+    Request::post("/api/markdown")
         .header("content-type", "application/json")
         .body(Body::from(body.to_owned()))
         .unwrap()
@@ -221,6 +229,27 @@ async fn bad_requests_are_refused_with_the_reason() {
         ),
     ] {
         let (status, error) = call(router(None, None), post(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let error = json_of(&error);
+        assert_eq!(error["error"]["type"], "invalid_request_error", "{body}");
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(message.contains(reason), "{body}: {message}");
+    }
+}
+
+#[tokio::test]
+async fn markdown_comes_back_as_the_translators_html() {
+    let text = "**bold** <script>alert(1)</script>";
+    let request = markdown(&json!({"text": text}).to_string());
+    let (status, body) = call(router(None, None), request).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_of(&body), json!({"html": to_html(text).into_string()}));
+}
+
+#[tokio::test]
+async fn markdown_that_is_no_request_is_refused_with_the_reason() {
+    for (body, reason) in [("{", "EOF"), ("{}", "text"), (r#"{"text": 1}"#, "string")] {
+        let (status, error) = call(router(None, None), markdown(body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         let error = json_of(&error);
         assert_eq!(error["error"]["type"], "invalid_request_error", "{body}");
@@ -381,6 +410,7 @@ async fn requests_without_the_key_are_unauthorized() {
     .map(|authorization| (format!("{authorization:?}"), models_with(authorization)))
     .collect();
     requests.push(("chat completion".into(), chat(&json!({}))));
+    requests.push(("markdown".into(), markdown(r#"{"text": "Hi"}"#)));
 
     for (name, request) in requests {
         let response = app.clone().oneshot(request).await.unwrap();
