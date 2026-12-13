@@ -28,7 +28,7 @@ fn main() {
         let name = source.file_stem().expect("a named kernel source");
         let binary = out.join(name).with_extension("fatbin");
         let status = Command::new(&nvcc)
-            .args(["--fatbin", "-O3", "-std=c++17", "-Werror=all-warnings"])
+            .args(["--fatbin", "-O3", "-std=c++20", "-Werror=all-warnings"])
             .args(TARGETS)
             .arg("-o")
             .arg(&binary)

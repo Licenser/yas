@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <type_traits>
 
+#include "ampere.cuh"
+
 // The sum of `value` over the warp's lanes, in every lane.
 __device__ __forceinline__ float warp_sum(float value) {
     for (int offset = 16; offset > 0; offset /= 2) {
@@ -1030,45 +1032,26 @@ __device__ __forceinline__ void single_products(const typename Levels::Block* w,
     }
 }
 
-#if __CUDA_ARCH__ >= 800
-// Bytes between rows of 128 levels in shared memory: the padding spreads a warp's reads over the banks.
-constexpr int TILE_STRIDE = 144;
-
-// C = A B on the tensor cores: A 16 x 32 levels by row, B 32 x 8 by column.
-__device__ __forceinline__ void mma_k32(int (&c)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
-        "{%10,%10,%10,%10};"
-        : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(0));
-}
-
-// C = A B on the tensor cores: A 16 x 16 levels by row, B 16 x 8 by column.
-__device__ __forceinline__ void mma_k16(int (&c)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%7,%7,%7};"
-        : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
-        : "r"(a[0]), "r"(a[1]), "r"(b[0]), "r"(0));
-}
-#endif
-
-// Block (128 rows, `TOKENS` tokens) of 8 warps: the products of the matrix's rows with the tokens'
+// Block (`Arch::ROWS` rows, `TOKENS` tokens) of 8 warps: the products of the matrix's rows with the tokens'
 // int8 rows in `x`, the rows `x_rows` names when given, 128 columns a step, into `out`, a token's
 // outputs after another's. Each pair of
 // threads decodes a row's 128 levels of the step; the warps then multiply the levels on the tensor
 // cores, a scale's worth at a time, and add each product times its scales.
-template <typename Levels, int TOKENS>
+template <Architecture Arch, typename Levels, int TOKENS>
 __device__ __forceinline__ void int8_products(const typename Levels::Block* w, const uint8_t* x,
                                               const unsigned* x_rows, float* out, int rows, int cols,
                                               int first_token, int count) {
 #if __CUDA_ARCH__ >= 800
-    constexpr int SCALE = Levels::SCALE, SCALES = 128 / SCALE, M_TILES = TOKENS == 32 ? 2 : 4,
+    constexpr int ROWS = Arch::ROWS, SCALE = Levels::SCALE, SCALES = 128 / SCALE, M_TILES = TOKENS == 32 ? 2 : 4,
                   N_TILES = TOKENS == 32 ? 2 : 4;
+    static_assert(ROWS == 128, "the warps' tiles cover 128 rows");
+    // Bytes between rows of 128 levels in shared memory: the padding spreads a warp's reads over the banks.
+    constexpr int TILE_STRIDE = 144;
     constexpr bool MINIMUMS = Levels::MINIMUMS;
-    __shared__ __align__(16) int8_t xq[TOKENS * TILE_STRIDE], wq[128 * TILE_STRIDE];
+    __shared__ __align__(16) int8_t xq[TOKENS * TILE_STRIDE], wq[ROWS * TILE_STRIDE];
     __shared__ float x_scales[TOKENS][4], x_sums[MINIMUMS ? TOKENS : 1][4];
-    __shared__ float w_scales[SCALES][128], w_minimums[MINIMUMS ? SCALES : 1][128];
-    const int first_row = blockIdx.x * 128;
+    __shared__ float w_scales[SCALES][ROWS], w_minimums[MINIMUMS ? SCALES : 1][ROWS];
+    const int first_row = blockIdx.x * ROWS;
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
     // The tokens and rows of this warp's outputs.
     const int wm = TOKENS == 32 ? 0 : (warp / 4) * 64, wn = TOKENS == 32 ? warp * 16 : (warp % 4) * 32;
@@ -1150,9 +1133,9 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
                     for (int nt = 0; nt < N_TILES; ++nt) {
                         int c[4];
                         if (SCALE == 32) {
-                            mma_k32(c, a, b[nt]);
+                            Arch::mma_k32(c, a, b[nt]);
                         } else {
-                            mma_k16(c, a, b[nt]);
+                            Arch::mma_k16(c, a, b[nt]);
                         }
 #pragma unroll
                         for (int i = 0; i < 4; ++i) {
@@ -1203,11 +1186,9 @@ struct Matrices {
     }
 };
 
-// Each tile of the grouped kernels is three ints: the matrix of `matrices`, its first token and its count;
-// token `i` reads int8 row `x_rows[i]` of `x`, or row `i` without a list. The grouped single-token kernel
-// multiplies matrix `blockIdx.y` with the int8 row `blockIdx.y * x_stride` bytes into `x`, into its `rows` floats
-// of `out`, a matrix's after another's.
-#define INT8_PRODUCTS(name, Levels)                                                                              \
+// The grouped single-token kernel multiplies matrix `blockIdx.y` with the int8 row `blockIdx.y * x_stride` bytes
+// into `x`, into its `rows` floats of `out`, a matrix's after another's.
+#define SINGLE_PRODUCTS(name, Levels)                                                                            \
     extern "C" __global__ void __launch_bounds__(Levels::ROWS * 32)                                              \
         int8_##name##_1(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols) {              \
         single_products<Levels>(w, x, out, rows, cols);                                                          \
@@ -1219,36 +1200,48 @@ struct Matrices {
         const auto* w = static_cast<const Levels::Block*>(matrices.pick(m));                                     \
         single_products<Levels>(w, x + static_cast<size_t>(m) * x_stride, out + static_cast<size_t>(m) * rows,   \
                                 rows, cols);                                                                     \
-    }                                                                                                            \
+    }
+
+SINGLE_PRODUCTS(iq2_xxs, Iq2XxsLevels)
+SINGLE_PRODUCTS(iq2_xs, Iq2XsLevels)
+SINGLE_PRODUCTS(iq1_m, Iq1MLevels)
+SINGLE_PRODUCTS(q5_k, Q5KLevels)
+SINGLE_PRODUCTS(q6_k, Q6KLevels)
+SINGLE_PRODUCTS(q8_0, Q8_0Levels)
+
+// The int8 kernels of several tokens on the tensor cores of `Arch`. Each tile of the grouped kernels is three ints:
+// the matrix of `matrices`, its first token and its count; token `i` reads int8 row `x_rows[i]` of `x`, or row `i`
+// without a list.
+#define INT8_PRODUCTS(Arch, name, Levels)                                                                        \
     extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
         int8_##name(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols, int tokens) {      \
         const int first = blockIdx.y * 128;                                                                      \
-        int8_products<Levels, 128>(w, x, nullptr, out, rows, cols, first, min(128, tokens - first));             \
+        int8_products<Arch, Levels, 128>(w, x, nullptr, out, rows, cols, first, min(128, tokens - first));       \
     }                                                                                                            \
     extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
         int8_##name##_32(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols, int tokens) { \
         const int first = blockIdx.y * 32;                                                                       \
-        int8_products<Levels, 32>(w, x, nullptr, out, rows, cols, first, min(32, tokens - first));               \
+        int8_products<Arch, Levels, 32>(w, x, nullptr, out, rows, cols, first, min(32, tokens - first));         \
     }                                                                                                            \
     extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
         int8_grouped_##name(const Levels::Block* const* matrices, const int* tiles, const uint8_t* x,            \
                             const unsigned* x_rows, float* out, int rows, int cols) {                            \
         const int* tile = tiles + 3 * blockIdx.y;                                                                \
-        int8_products<Levels, 32>(matrices[tile[0]], x, x_rows, out, rows, cols, tile[1], tile[2]);              \
+        int8_products<Arch, Levels, 32>(matrices[tile[0]], x, x_rows, out, rows, cols, tile[1], tile[2]);        \
     }                                                                                                            \
     extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
         int8_grouped_##name##_128(const Levels::Block* const* matrices, const int* tiles, const uint8_t* x,       \
                                   const unsigned* x_rows, float* out, int rows, int cols) {                      \
         const int* tile = tiles + 3 * blockIdx.y;                                                                \
-        int8_products<Levels, 128>(matrices[tile[0]], x, x_rows, out, rows, cols, tile[1], tile[2]);             \
+        int8_products<Arch, Levels, 128>(matrices[tile[0]], x, x_rows, out, rows, cols, tile[1], tile[2]);       \
     }
 
-INT8_PRODUCTS(iq2_xxs, Iq2XxsLevels)
-INT8_PRODUCTS(iq2_xs, Iq2XsLevels)
-INT8_PRODUCTS(iq1_m, Iq1MLevels)
-INT8_PRODUCTS(q5_k, Q5KLevels)
-INT8_PRODUCTS(q6_k, Q6KLevels)
-INT8_PRODUCTS(q8_0, Q8_0Levels)
+INT8_PRODUCTS(Ampere, iq2_xxs, Iq2XxsLevels)
+INT8_PRODUCTS(Ampere, iq2_xs, Iq2XsLevels)
+INT8_PRODUCTS(Ampere, iq1_m, Iq1MLevels)
+INT8_PRODUCTS(Ampere, q5_k, Q5KLevels)
+INT8_PRODUCTS(Ampere, q6_k, Q6KLevels)
+INT8_PRODUCTS(Ampere, q8_0, Q8_0Levels)
 
 // f16 products of a chunk's tokens on the tensor cores, with each weight's scales folded in.
 
@@ -1273,61 +1266,25 @@ __device__ __forceinline__ uint32_t half_pair(float low, float high) {
     return *reinterpret_cast<const uint32_t*>(&pair);
 }
 
-#if __CUDA_ARCH__ >= 800
-// Four 8 x 8 tiles of f16 from shared memory, each lane giving the address of one tile's row.
-__device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const __half* at) {
-    const uint32_t address = static_cast<uint32_t>(__cvta_generic_to_shared(at));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-                 : "r"(address));
-}
-
-// C += A B on the tensor cores: A 16 x 16 f16 by row, B 16 x 8 by column, C in f32.
-__device__ __forceinline__ void mma_f16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
-        "{%0,%1,%2,%3};"
-        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
-#endif
-
-#if __CUDA_ARCH__ >= 800
-// Copies 16 bytes from global memory to shared, or zeros where `bytes` is 0, without waiting.
-__device__ __forceinline__ void copy_16(void* to, const void* from, int bytes) {
-    const uint32_t address = static_cast<uint32_t>(__cvta_generic_to_shared(to));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(address), "l"(from), "r"(bytes));
-}
-
-// Copies 8 bytes from global memory to shared without waiting.
-__device__ __forceinline__ void copy_8(void* to, const void* from) {
-    const uint32_t address = static_cast<uint32_t>(__cvta_generic_to_shared(to));
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" ::"r"(address), "l"(from));
-}
-
-// Waits for this thread's copies to land.
-__device__ __forceinline__ void copies_landed() {
-    asm volatile("cp.async.wait_all;" ::: "memory");
-}
-#endif
-
 // Offset in halves of chunk `c` of row `r` in a 64-column tile, swapped by row to spread banks.
 __device__ __forceinline__ int swizzled(int r, int c) {
     return r * 64 + ((c ^ (r % 8)) * 8);
 }
 
-// Block (128 rows, `TOKENS` tokens) of 8 warps: products of the rows with the tokens' f16 rows in `x`,
+// Block (`Arch::ROWS` rows, `TOKENS` tokens) of 8 warps: products of the rows with the tokens' f16 rows in `x`,
 // rows `x_rows` names when given, 64 columns a step, decoded to f16 in shared memory and multiplied in f32.
-template <typename Levels, int TOKENS>
+template <Architecture Arch, typename Levels, int TOKENS>
 __device__ __forceinline__ void half_products(const typename Levels::Block* w, const __half* x,
                                               const unsigned* x_rows, float* out, int rows, int cols,
                                               int first_token, int count) {
 #if __CUDA_ARCH__ >= 800
-    constexpr int M_TILES = TOKENS == 32 ? 2 : 4, N_TILES = TOKENS == 32 ? 2 : 4;
+    constexpr int ROWS = Arch::ROWS, M_TILES = TOKENS == 32 ? 2 : 4, N_TILES = TOKENS == 32 ? 2 : 4;
+    static_assert(ROWS == 128, "the warps' tiles cover 128 rows");
     constexpr int STAGED = Levels::STAGED, CHUNKS = STAGED / 8;
-    __shared__ __align__(16) __half xs[TOKENS * 64], ws[128 * 64];
-    __shared__ __align__(16) uint8_t staged[STAGED > 0 ? 128 * STAGED : 16];
+    __shared__ __align__(16) __half xs[TOKENS * 64], ws[ROWS * 64];
+    __shared__ __align__(16) uint8_t staged[STAGED > 0 ? ROWS * STAGED : 16];
     __shared__ __align__(16) typename Levels::Entry table[Levels::ENTRIES];
-    const int first_row = blockIdx.x * 128, steps = cols / 64;
+    const int first_row = blockIdx.x * ROWS, steps = cols / 64;
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int wm = TOKENS == 32 ? 0 : (warp / 4) * 64, wn = TOKENS == 32 ? warp * 16 : (warp % 4) * 32;
     const size_t row_blocks = cols / Levels::VALUES;
@@ -1339,15 +1296,15 @@ __device__ __forceinline__ void half_products(const typename Levels::Block* w, c
             const int r = i / 8, c = i % 8;
             const int token = first_token + min(r, count - 1);
             const __half* from = x + (x_rows ? x_rows[token] : static_cast<size_t>(token)) * cols + step * 64 + c * 8;
-            copy_16(xs + swizzled(r, c), from, r < count ? 16 : 0);
+            Arch::copy_16(xs + swizzled(r, c), from, r < count ? 16 : 0);
         }
     };
     // Copies a step's bytes of `STAGED` types to shared memory, while the warps multiply the last.
     const auto stage_w = [&](int step) {
         if constexpr (STAGED > 0) {
-            for (int i = threadIdx.x; i < 128 * CHUNKS; i += blockDim.x) {
+            for (int i = threadIdx.x; i < ROWS * CHUNKS; i += blockDim.x) {
                 const int r = i / CHUNKS, c = i % CHUNKS;
-                copy_8(staged + r * STAGED + 8 * c, row_bytes(r) + Levels::staged_from(step * 64, c));
+                Arch::copy_8(staged + r * STAGED + 8 * c, row_bytes(r) + Levels::staged_from(step * 64, c));
             }
         }
     };
@@ -1359,7 +1316,7 @@ __device__ __forceinline__ void half_products(const typename Levels::Block* w, c
     Levels::fill(table);
     stage_w(0);
     for (int step = 0; step < steps; ++step) {
-        copies_landed();
+        Arch::copies_landed();
         __syncthreads();
         // The tokens' copies land while the rows decode.
         stage_x(step);
@@ -1373,7 +1330,7 @@ __device__ __forceinline__ void half_products(const typename Levels::Block* w, c
             *reinterpret_cast<uint4*>(ws + swizzled(row, 4 * part + c)) =
                 make_uint4(h[4 * c], h[4 * c + 1], h[4 * c + 2], h[4 * c + 3]);
         }
-        copies_landed();
+        Arch::copies_landed();
         __syncthreads();
         if (step + 1 < steps) {
             stage_w(step + 1);
@@ -1384,15 +1341,15 @@ __device__ __forceinline__ void half_products(const typename Levels::Block* w, c
                 uint32_t b[N_TILES / 2][4];
 #pragma unroll
                 for (int p = 0; p < N_TILES / 2; ++p) {
-                    ldmatrix_x4(b[p], b_at + p * 16 * 64 + (((2 * kk + b_chunk) ^ swap) * 8));
+                    Arch::ldmatrix_x4(b[p], b_at + p * 16 * 64 + (((2 * kk + b_chunk) ^ swap) * 8));
                 }
 #pragma unroll
                 for (int mt = 0; mt < M_TILES; ++mt) {
                     uint32_t a[4];
-                    ldmatrix_x4(a, a_at + mt * 16 * 64 + (((2 * kk + a_chunk) ^ swap) * 8));
+                    Arch::ldmatrix_x4(a, a_at + mt * 16 * 64 + (((2 * kk + a_chunk) ^ swap) * 8));
 #pragma unroll
                     for (int nt = 0; nt < N_TILES; ++nt) {
-                        mma_f16(acc[mt][nt], a, b[nt / 2][2 * (nt % 2)], b[nt / 2][2 * (nt % 2) + 1]);
+                        Arch::mma_f16(acc[mt][nt], a, b[nt / 2][2 * (nt % 2)], b[nt / 2][2 * (nt % 2) + 1]);
                     }
                 }
             }
@@ -1416,23 +1373,23 @@ __device__ __forceinline__ void half_products(const typename Levels::Block* w, c
 }
 
 // Grouped as the int8 kernels are, token `i` of a tile reading f16 row `x_rows[i]` of `x`, or row `i`.
-#define HALF_PRODUCTS(name, Levels)                                                                              \
+#define HALF_PRODUCTS(Arch, name, Levels)                                                                        \
     extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
         half_grouped_##name(const Levels::Block* const* matrices, const int* tiles, const __half* x,              \
                             const unsigned* x_rows, float* out, int rows, int cols) {                            \
         const int* tile = tiles + 3 * blockIdx.y;                                                                \
-        half_products<Levels, 32>(matrices[tile[0]], x, x_rows, out, rows, cols, tile[1], tile[2]);              \
+        half_products<Arch, Levels, 32>(matrices[tile[0]], x, x_rows, out, rows, cols, tile[1], tile[2]);        \
     }                                                                                                            \
     extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
         half_grouped_##name##_128(const Levels::Block* const* matrices, const int* tiles, const __half* x,        \
                                   const unsigned* x_rows, float* out, int rows, int cols) {                      \
         const int* tile = tiles + 3 * blockIdx.y;                                                                \
-        half_products<Levels, 128>(matrices[tile[0]], x, x_rows, out, rows, cols, tile[1], tile[2]);             \
+        half_products<Arch, Levels, 128>(matrices[tile[0]], x, x_rows, out, rows, cols, tile[1], tile[2]);       \
     }
 
-HALF_PRODUCTS(iq2_xxs, Iq2XxsLevels)
-HALF_PRODUCTS(iq2_xs, Iq2XsLevels)
-HALF_PRODUCTS(iq1_m, Iq1MLevels)
+HALF_PRODUCTS(Ampere, iq2_xxs, Iq2XxsLevels)
+HALF_PRODUCTS(Ampere, iq2_xs, Iq2XsLevels)
+HALF_PRODUCTS(Ampere, iq1_m, Iq1MLevels)
 
 // Dense f16 products: each matrix decoded to f16 once, then multiplied with all the tokens.
 
@@ -1478,19 +1435,6 @@ DECODE_TO_HALF(q5_k, Q5KLevels)
 DECODE_TO_HALF(q6_k, Q6KLevels)
 DECODE_TO_HALF(q8_0, Q8_0Levels)
 
-#if __CUDA_ARCH__ >= 800
-// Waits until at most `PENDING` of this thread's groups of copies are in flight.
-template <int PENDING>
-__device__ __forceinline__ void copies_pending() {
-    asm volatile("cp.async.wait_group %0;" ::"n"(PENDING) : "memory");
-}
-
-// Closes this thread's group of copies issued since the last.
-__device__ __forceinline__ void copies_grouped() {
-    asm volatile("cp.async.commit_group;" ::: "memory");
-}
-#endif
-
 // Offset in halves of chunk `c` of row `r` in a 32-column tile, swapped by pairs of rows to spread banks.
 __device__ __forceinline__ int swizzled_32(int r, int c) {
     return r * 32 + ((c ^ (r % 8 / 2)) * 8);
@@ -1498,11 +1442,12 @@ __device__ __forceinline__ int swizzled_32(int r, int c) {
 
 // Block (128 rows, 128 tokens) of 4 warps, 64 x 64 each, two blocks a multiprocessor: products of the f16 rows `w`
 // with the tokens' f16 rows in `x`, 32 columns a step, the steps' tiles copied ahead through a ring in shared memory.
-extern "C" __global__ void __launch_bounds__(128, 2) half_gemm(const __half* w, const __half* x, float* out, int rows,
-                                                                 int cols, int tokens) {
+template <Architecture Arch>
+__device__ __forceinline__ void half_gemm_block(const __half* w, const __half* x, float* out, int rows, int cols,
+                                                int tokens) {
 #if __CUDA_ARCH__ >= 800
     // Stages of the ring of tiles in shared memory, halves in each tile, and chunks of it each thread copies.
-    constexpr int GEMM_STAGES = 3, TILE = 128 * 32, COPIES = 128 * 4 / 128;
+    constexpr int GEMM_STAGES = Arch::STAGES, TILE = 128 * 32, COPIES = 128 * 4 / 128;
     // Tiles of tokens the blocks walk the rows' tiles with at once, so L2 keeps the tiles they share.
     constexpr int GEMM_GROUP = 8;
     extern __shared__ __align__(16) __half tiles[];
@@ -1529,8 +1474,8 @@ extern "C" __global__ void __launch_bounds__(128, 2) half_gemm(const __half* w, 
         __half* xs = tiles + (step % GEMM_STAGES) * 2 * TILE;
 #pragma unroll
         for (int j = 0; j < COPIES; ++j) {
-            copy_16(xs + at[j], token_from[j] + step * 32, bytes[j]);
-            copy_16(xs + TILE + at[j], row_from[j] + step * 32, 16);
+            Arch::copy_16(xs + at[j], token_from[j] + step * 32, bytes[j]);
+            Arch::copy_16(xs + TILE + at[j], row_from[j] + step * 32, 16);
         }
     };
     const int swap = lane % 8 / 2;
@@ -1542,11 +1487,11 @@ extern "C" __global__ void __launch_bounds__(128, 2) half_gemm(const __half* w, 
         const __half* xs = tiles + slot * 2 * TILE;
 #pragma unroll
         for (int p = 0; p < 4; ++p) {
-            ldmatrix_x4(b[into][p], xs + b_at + p * 16 * 32 + (((2 * slice + b_chunk) ^ swap) * 8));
+            Arch::ldmatrix_x4(b[into][p], xs + b_at + p * 16 * 32 + (((2 * slice + b_chunk) ^ swap) * 8));
         }
 #pragma unroll
         for (int mt = 0; mt < 4; ++mt) {
-            ldmatrix_x4(a[into][mt], xs + a_at + mt * 16 * 32 + (((2 * slice + a_chunk) ^ swap) * 8));
+            Arch::ldmatrix_x4(a[into][mt], xs + a_at + mt * 16 * 32 + (((2 * slice + a_chunk) ^ swap) * 8));
         }
     };
     float acc[4][8][4] = {};
@@ -1555,9 +1500,9 @@ extern "C" __global__ void __launch_bounds__(128, 2) half_gemm(const __half* w, 
         if (s < steps) {
             stage(s);
         }
-        copies_grouped();
+        Arch::copies_grouped();
     }
-    copies_pending<GEMM_STAGES - 2>();
+    Arch::template copies_pending<GEMM_STAGES - 2>();
     __syncthreads();
     const bool active = wm < count;
     if (active) {
@@ -1567,12 +1512,12 @@ extern "C" __global__ void __launch_bounds__(128, 2) half_gemm(const __half* w, 
         if (step + GEMM_STAGES - 1 < steps) {
             stage(step + GEMM_STAGES - 1);
         }
-        copies_grouped();
+        Arch::copies_grouped();
 #pragma unroll
         for (int slice = 0; slice < 2; ++slice) {
             if (slice == 1) {
                 // The next step's tiles have landed, and no warp still reads this step's slot, refilled next.
-                copies_pending<GEMM_STAGES - 2>();
+                Arch::template copies_pending<GEMM_STAGES - 2>();
                 __syncthreads();
                 slot = slot + 1 == GEMM_STAGES ? 0 : slot + 1;
             }
@@ -1582,8 +1527,8 @@ extern "C" __global__ void __launch_bounds__(128, 2) half_gemm(const __half* w, 
                 for (int mt = 0; mt < 4; ++mt) {
 #pragma unroll
                     for (int nt = 0; nt < 8; ++nt) {
-                        mma_f16(acc[mt][nt], a[slice][mt], b[slice][nt / 2][2 * (nt % 2)],
-                                b[slice][nt / 2][2 * (nt % 2) + 1]);
+                        Arch::mma_f16(acc[mt][nt], a[slice][mt], b[slice][nt / 2][2 * (nt % 2)],
+                                      b[slice][nt / 2][2 * (nt % 2) + 1]);
                     }
                 }
             }
@@ -1616,4 +1561,9 @@ extern "C" __global__ void __launch_bounds__(128, 2) half_gemm(const __half* w, 
         }
     }
 #endif
+}
+
+extern "C" __global__ void __launch_bounds__(128, 2) half_gemm(const __half* w, const __half* x, float* out, int rows,
+                                                                 int cols, int tokens) {
+    half_gemm_block<Ampere>(w, x, out, rows, cols, tokens);
 }

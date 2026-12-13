@@ -1,0 +1,30 @@
+// The primitives the tensor-core kernels are written in; each architecture provides them in its own instructions.
+
+#pragma once
+
+#include <concepts>
+#include <cstdint>
+
+// An architecture: the shape of a block's tiles, how a block copies tiles into shared memory, and how it loads
+// fragments of them and multiplies those on the tensor cores.
+template <typename Arch>
+concept Architecture = requires(void* to, const void* from, int bytes, uint32_t (&fragment)[4], int (&c)[4],
+                                float (&f)[4], const uint32_t (&a)[4], const uint32_t (&b)[2], uint32_t word) {
+    // Rows of a matrix a block multiplies, and the tiles a block's copies run ahead of its products.
+    { Arch::ROWS } -> std::convertible_to<int>;
+    { Arch::STAGES } -> std::convertible_to<int>;
+    // Tile loads into shared memory: 16 bytes cached in L2 alone, zeros where `bytes` is 0; 8 bytes cached in L1 too.
+    Arch::copy_16(to, from, bytes);
+    Arch::copy_8(to, from);
+    // A thread's copies: closing a group, waiting for all but the last groups, waiting for all.
+    Arch::copies_grouped();
+    Arch::template copies_pending<0>();
+    Arch::copies_landed();
+    // Four 8 x 8 tiles of 16-bit values from shared memory as fragments, as stored and transposed.
+    Arch::ldmatrix_x4(fragment, from);
+    Arch::ldmatrix_x4_trans(fragment, from);
+    // Fragment products: int8 16 x 32 by 32 x 8 and 16 x 16 by 16 x 8 into C, f16 16 x 16 by 16 x 8 added to C.
+    Arch::mma_k32(c, a, b);
+    Arch::mma_k16(c, a, b);
+    Arch::mma_f16(f, a, word, word);
+};

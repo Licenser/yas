@@ -4,6 +4,8 @@
 #include <cuda_fp16.h>
 #include <cstdint>
 
+#include "ampere.cuh"
+
 // The copies of a token's residual stream.
 constexpr int COPIES = 4;
 // A token's coefficients: COPIES pre, COPIES post, then comb by source copy and target copy.
@@ -954,51 +956,11 @@ extern "C" __global__ void halves(uint16_t* out, const float* x, unsigned long l
     }
 }
 
-#if __CUDA_ARCH__ >= 800
 __device__ __forceinline__ uint16_t f2h(float x) { return __half_as_ushort(__float2half_rn(x)); }
-
-// C += A B on the tensor cores: A 16 x 16 f16 by row, B 16 x 8 by column, C f32.
-__device__ __forceinline__ void mma16816(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
-                                         uint32_t b0, uint32_t b1) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
-
-// Starts to copy 16 bytes from global memory to shared, zeros where `in` is false.
-__device__ __forceinline__ void cp_async16(void* to, const void* from, bool in) {
-    const unsigned at = static_cast<unsigned>(__cvta_generic_to_shared(to));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(at), "l"(from), "r"(in ? 16 : 0));
-}
-
-__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;"); }
-
-// Waits until at most `N` groups of copies are in flight.
-template <int N>
-__device__ __forceinline__ void cp_async_wait() {
-    asm volatile("cp.async.wait_group %0;" ::"n"(N));
-}
 
 // The cosines and sines of dims d .. d + 3, two pairs; dims before `off` stay as they are.
 __device__ __forceinline__ float4 cos_sin(const float* cs, int off, int d) {
     return d >= off ? *reinterpret_cast<const float4*>(cs + d - off) : make_float4(1.f, 0.f, 1.f, 0.f);
-}
-
-// Loads four 8 x 8 matrices of f16 from shared memory, each lane naming a row of 16 bytes.
-__device__ __forceinline__ void ldmatrix4(uint32_t (&r)[4], const uint16_t* row) {
-    const unsigned at = static_cast<unsigned>(__cvta_generic_to_shared(row));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-                 : "r"(at));
-}
-
-// ldmatrix4 with each matrix transposed.
-__device__ __forceinline__ void ldmatrix4t(uint32_t (&r)[4], const uint16_t* row) {
-    const unsigned at = static_cast<unsigned>(__cvta_generic_to_shared(row));
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-                 : "r"(at));
 }
 
 __device__ __forceinline__ uint32_t pack_halves(float lo, float hi) {
@@ -1006,6 +968,7 @@ __device__ __forceinline__ uint32_t pack_halves(float lo, float hi) {
 }
 
 // attend_tiles' shared memory (ATTEND_TILES_BYTES) and a thread's place in its block of 8 warps.
+template <Architecture Arch>
 struct TileAttention {
     // The dims of a query, the keys of a tile, and the tiles of keys in shared memory.
     static constexpr int D = 512, T = 32, TILES = 3;
@@ -1017,7 +980,7 @@ struct TileAttention {
     int g, tq;     // the lane's row of 8 and pair of columns of 4 in an mma
     int half;      // the 16 heads whose scores the warp has
     int quarter;   // the 8 keys of a tile whose scores the warp has
-    int r8, c8;    // the row and the chunk of 8 the lane names for ldmatrix4
+    int r8, c8;    // the row and the chunk of 8 the lane names for ldmatrix_x4
 
     __device__ __forceinline__ TileAttention(float* sm) {
         ks = reinterpret_cast<uint16_t*>(sm);
@@ -1055,7 +1018,7 @@ struct TileAttention {
         __syncthreads();
 #pragma unroll
         for (int s = 0; s < 32; s++) {
-            ldmatrix4(q[s], qs + at(16 * half + r8, 2 * s + c8));
+            Arch::ldmatrix_x4(q[s], qs + at(16 * half + r8, 2 * s + c8));
         }
     }
     // The row of the thread's key in the tile of the list sel, of which n are left.
@@ -1073,7 +1036,7 @@ struct TileAttention {
         const uint16_t* from = kc + 8 * (tid & 7);
 #pragma unroll
         for (int i = 0; i < 8; i++) {
-            cp_async16(to + at(j, 8 * i + (tid & 7)), from + 64 * i, in);
+            Arch::copy_16(to + at(j, 8 * i + (tid & 7)), from + 64 * i, in ? 16 : 0);
         }
     }
     // The scores of the warp's 16 heads and 8 keys over all dims, Q K^T, with those past n at minus infinity;
@@ -1084,9 +1047,9 @@ struct TileAttention {
 #pragma unroll
         for (int k = 0; k < 32; k += 2) {
             uint32_t b[4];
-            ldmatrix4(b, keys + at(row, 2 * k + (lane >> 3)));
-            mma16816(c[0], q[k][0], q[k][1], q[k][2], q[k][3], b[0], b[1]);
-            mma16816(c[1], q[k + 1][0], q[k + 1][1], q[k + 1][2], q[k + 1][3], b[2], b[3]);
+            Arch::ldmatrix_x4(b, keys + at(row, 2 * k + (lane >> 3)));
+            Arch::mma_f16(c[0], q[k], b[0], b[1]);
+            Arch::mma_f16(c[1], q[k + 1], b[2], b[3]);
         }
         const int key = 8 * quarter + 2 * tq;
 #pragma unroll
@@ -1141,16 +1104,16 @@ struct TileAttention {
             uint32_t pa[2][4];
 #pragma unroll
             for (int h = 0; h < 2; h++) {
-                ldmatrix4(pa[h], ps + at_p(16 * h + r8, k / 8 + c8));
+                Arch::ldmatrix_x4(pa[h], ps + at_p(16 * h + r8, k / 8 + c8));
             }
 #pragma unroll
             for (int j = 0; j < 8; j += 2) {
                 uint32_t v[4];
-                ldmatrix4t(v, values + at(k + r8, 8 * warp + j + c8));
+                Arch::ldmatrix_x4_trans(v, values + at(k + r8, 8 * warp + j + c8));
 #pragma unroll
                 for (int h = 0; h < 2; h++) {
-                    mma16816(acc[h][j], pa[h][0], pa[h][1], pa[h][2], pa[h][3], v[0], v[1]);
-                    mma16816(acc[h][j + 1], pa[h][0], pa[h][1], pa[h][2], pa[h][3], v[2], v[3]);
+                    Arch::mma_f16(acc[h][j], pa[h], v[0], v[1]);
+                    Arch::mma_f16(acc[h][j + 1], pa[h], v[2], v[3]);
                 }
             }
         }
@@ -1234,7 +1197,6 @@ struct TileAttention {
         }
     }
 };
-#endif
 
 // Block (token, 32 heads) of 8 warps, the blocks of a token neighbours: attention on the tensor cores, f16 in, f32
 // sums, after temp's ds_attn. Each head of the token's roped query in `queries` attends over the f16 rows its list
@@ -1243,12 +1205,14 @@ struct TileAttention {
 // its last `rope` dims and, when `round`, rounded to e4m3, into its group's rows of `out`.
 // With `parts`, block (token, 32 heads, split) takes the `part` keys of the list from split * part on, and leaves its
 // heads' sums without the sink in their slots of `parts`, `most_parts` a head, for attend_merge.
-extern "C" __global__ void __launch_bounds__(256, 1)
-    attend_tiles(HeadGroups out, const float* queries, const uint16_t* keys, const uint16_t* compressed, int own,
-                 const unsigned* lists, const int* counts, int stride, const float* sinks, const float* rotations,
-                 int rope, int heads, float scale, int round, float* parts, int part, int most_parts) {
+template <Architecture Arch>
+__device__ __forceinline__ void attend_tiles_block(HeadGroups out, const float* queries, const uint16_t* keys,
+                                                   const uint16_t* compressed, int own, const unsigned* lists,
+                                                   const int* counts, int stride, const float* sinks,
+                                                   const float* rotations, int rope, int heads, float scale, int round,
+                                                   float* parts, int part, int most_parts) {
 #if __CUDA_ARCH__ >= 800
-    using A = TileAttention;
+    using A = TileAttention<Arch>;
     extern __shared__ __align__(16) float sm[];
     A a(sm);
     const bool split = parts != nullptr;
@@ -1263,9 +1227,9 @@ extern "C" __global__ void __launch_bounds__(256, 1)
     const auto tile = [&](int j) { return a.ks + j % A::TILES * A::T * A::D; };
     // Two tiles load while the queries do, through the third.
     a.load_keys(tile(0), keys, compressed, own, a.key_row(sel, n), n);
-    cp_async_commit();
+    Arch::copies_grouped();
     a.load_keys(tile(1), keys, compressed, own, a.key_row(sel + A::T, n - A::T), n - A::T);
-    cp_async_commit();
+    Arch::copies_grouped();
     // The thread's row of the tile after next, read a tile ahead.
     unsigned ahead = a.key_row(sel + 2 * A::T, n - 2 * A::T);
     uint32_t q[32][4];
@@ -1278,7 +1242,7 @@ extern "C" __global__ void __launch_bounds__(256, 1)
     for (int i = 0; i < 2; i++) {
         mx[i] = split ? -INFINITY : sinks[h0 + 16 * a.half + a.g + 8 * i];
     }
-    cp_async_wait<1>();
+    Arch::template copies_pending<1>();
     __syncthreads();
     if (n > 0) {
         a.score(tile(0), q, n, s);
@@ -1290,9 +1254,9 @@ extern "C" __global__ void __launch_bounds__(256, 1)
         a.softmax(s, mx, sum);
         const int later = n - (j + 2) * A::T;
         a.load_keys(tile(j + 2), keys, compressed, own, ahead, later);
-        cp_async_commit();
+        Arch::copies_grouped();
         ahead = a.key_row(sel + (j + 3) * A::T, later - A::T);
-        cp_async_wait<1>();
+        Arch::template copies_pending<1>();
         __syncthreads();
         a.add_values(tile(j), acc);
         if ((j + 1) * A::T < n) {
@@ -1321,12 +1285,21 @@ extern "C" __global__ void __launch_bounds__(256, 1)
 #endif
 }
 
+extern "C" __global__ void __launch_bounds__(256, 1)
+    attend_tiles(HeadGroups out, const float* queries, const uint16_t* keys, const uint16_t* compressed, int own,
+                 const unsigned* lists, const int* counts, int stride, const float* sinks, const float* rotations,
+                 int rope, int heads, float scale, int round, float* parts, int part, int most_parts) {
+    attend_tiles_block<Ampere>(out, queries, keys, compressed, own, lists, counts, stride, sinks, rotations, rope,
+                               heads, scale, round, parts, part, most_parts);
+}
+
 // index_scores on the tensor cores for heads 128 wide, f16 in, f32 sums: the queries and keys are e2m1 times powers
 // of two, which f16 holds. Block (256 keys, 32 tokens) of 8 warps, a warp 32 keys held as mma operands, the heads in
 // turn through shared memory.
-extern "C" __global__ void __launch_bounds__(256, 1)
-    index_tiles(float* scores, int stride, const float* queries, const float* weights, const float* keys,
-                int key_count, int tokens, int heads, float scale, int start, int ratio) {
+template <Architecture Arch>
+__device__ __forceinline__ void index_tiles_block(float* scores, int stride, const float* queries,
+                                                  const float* weights, const float* keys, int key_count, int tokens,
+                                                  int heads, float scale, int start, int ratio) {
 #if __CUDA_ARCH__ >= 800
     constexpr int D = 128, P = D + 8, TOKENS = 32, KEYS = 256;
     __shared__ __align__(16) uint16_t qs[2][TOKENS * P];
@@ -1393,13 +1366,13 @@ extern "C" __global__ void __launch_bounds__(256, 1)
             uint32_t a[2][4];
 #pragma unroll
             for (int mt = 0; mt < 2; mt++) {
-                ldmatrix4(a[mt], q + (16 * mt + r8) * P + 16 * s + c8);
+                Arch::ldmatrix_x4(a[mt], q + (16 * mt + r8) * P + 16 * s + c8);
             }
 #pragma unroll
             for (int mt = 0; mt < 2; mt++) {
 #pragma unroll
                 for (int nt = 0; nt < 4; nt++) {
-                    mma16816(c[mt][nt], a[mt][0], a[mt][1], a[mt][2], a[mt][3], kb[nt][s][0], kb[nt][s][1]);
+                    Arch::mma_f16(c[mt][nt], a[mt], kb[nt][s][0], kb[nt][s][1]);
                 }
             }
         }
@@ -1440,4 +1413,10 @@ extern "C" __global__ void __launch_bounds__(256, 1)
         }
     }
 #endif
+}
+
+extern "C" __global__ void __launch_bounds__(256, 1)
+    index_tiles(float* scores, int stride, const float* queries, const float* weights, const float* keys,
+                int key_count, int tokens, int heads, float scale, int start, int ratio) {
+    index_tiles_block<Ampere>(scores, stride, queries, weights, keys, key_count, tokens, heads, scale, start, ratio);
 }

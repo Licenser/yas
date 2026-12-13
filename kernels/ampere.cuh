@@ -1,0 +1,79 @@
+// The primitives in the instructions of compute capability 8.0 on: asynchronous copies and 16 x 8 tensor-core products.
+
+#pragma once
+
+#include <cstdint>
+
+#include "architecture.cuh"
+
+struct Ampere {
+    static constexpr int ROWS = 128;
+    static constexpr int STAGES = 3;
+
+    // Copies 16 bytes from global memory to shared, or zeros where `bytes` is 0, without waiting.
+    __device__ __forceinline__ static void copy_16(void* to, const void* from, int bytes) {
+        const uint32_t address = static_cast<uint32_t>(__cvta_generic_to_shared(to));
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(address), "l"(from), "r"(bytes));
+    }
+
+    // Copies 8 bytes from global memory to shared without waiting.
+    __device__ __forceinline__ static void copy_8(void* to, const void* from) {
+        const uint32_t address = static_cast<uint32_t>(__cvta_generic_to_shared(to));
+        asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" ::"r"(address), "l"(from));
+    }
+
+    // Closes this thread's group of copies issued since the last.
+    __device__ __forceinline__ static void copies_grouped() { asm volatile("cp.async.commit_group;" ::: "memory"); }
+
+    // Waits until at most `PENDING` of this thread's groups of copies are in flight.
+    template <int PENDING>
+    __device__ __forceinline__ static void copies_pending() {
+        asm volatile("cp.async.wait_group %0;" ::"n"(PENDING) : "memory");
+    }
+
+    // Waits for this thread's copies to land.
+    __device__ __forceinline__ static void copies_landed() { asm volatile("cp.async.wait_all;" ::: "memory"); }
+
+    // Four 8 x 8 tiles of 16-bit values from shared memory, each lane giving the address of one tile's row.
+    __device__ __forceinline__ static void ldmatrix_x4(uint32_t (&r)[4], const void* at) {
+        const uint32_t address = static_cast<uint32_t>(__cvta_generic_to_shared(at));
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                     : "r"(address));
+    }
+
+    // ldmatrix_x4 with each tile transposed.
+    __device__ __forceinline__ static void ldmatrix_x4_trans(uint32_t (&r)[4], const void* at) {
+        const uint32_t address = static_cast<uint32_t>(__cvta_generic_to_shared(at));
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                     : "r"(address));
+    }
+
+    // C = A B: A 16 x 32 levels by row, B 32 x 8 by column.
+    __device__ __forceinline__ static void mma_k32(int (&c)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
+        asm volatile(
+            "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+            "{%10,%10,%10,%10};"
+            : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(0));
+    }
+
+    // C = A B: A 16 x 16 levels by row, B 16 x 8 by column.
+    __device__ __forceinline__ static void mma_k16(int (&c)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
+        asm volatile(
+            "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%7,%7,%7};"
+            : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
+            : "r"(a[0]), "r"(a[1]), "r"(b[0]), "r"(0));
+    }
+
+    // C += A B: A 16 x 16 f16 by row, B 16 x 8 by column, C in f32.
+    __device__ __forceinline__ static void mma_f16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+        asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+            "{%0,%1,%2,%3};"
+            : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+    }
+};
+
+static_assert(Architecture<Ampere>);
