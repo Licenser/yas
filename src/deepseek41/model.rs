@@ -1064,7 +1064,7 @@ impl<'a> Model<'a> {
         }
         let (layer, id) = step.into;
         let came = self.blocks[layer].moe.admit(gpu, id, spare);
-        (step.out.len(), came.map_err(MoveError::from))
+        (step.out.len(), came)
     }
 
     /// A sequence that holds no tokens yet.

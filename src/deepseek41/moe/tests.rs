@@ -1,13 +1,14 @@
 use super::{
-    Choice, Expert, ExpertBonus, ExpertId, KEPT_PICKS, Moe, Pick, Picks, Prefetched, Router,
-    Routes, SINGLE, Spare, Steps, Streamed, picks, prefetch_layers, score, together_on,
+    Choice, Expert, ExpertBonus, ExpertId, KEPT_PICKS, Moe, MoveError, Pick, Picks, Prefetched,
+    Router, Routes, SINGLE, Spare, Steps, Streamed, fit, picks, prefetch_layers, score,
+    together_on,
 };
 use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::fixture::{Reference, assert_close, onto};
 use crate::deepseek41::kernels::Kernels;
 use crate::deepseek41::load::Loader;
 use crate::gguf::GgmlType;
-use crate::gpu::{Bytes, CopyMemory, Gpu, SPAN_ALIGN};
+use crate::gpu::{Bytes, CopyMemory, Gpu, GpuMatrix, SPAN_ALIGN};
 use crate::matrix::{Matrix, Resident};
 use crate::threads::crew;
 use crate::weights::plan::{Plan, Planned, Readers};
@@ -254,19 +255,119 @@ fn experts_off_the_gpu_take_free_places_of_their_shapes_or_new_memory() {
         .map(|b| b.iter().map(Vec::len).sum::<usize>());
     assert_ne!(even, odd);
     let mut spare = Spare::default();
+    // Experts 2 and 3 leave the GPU memory that 0 and 1 come into.
+    for e in [2, 3] {
+        for weights in moe.experts[e].weights_mut() {
+            onto(weights, &GPU);
+        }
+        moe.evict(&GPU, ExpertId(e), &mut spare).unwrap();
+    }
+    let seeded = even + odd;
+    assert_eq!(spare.mapped(), Bytes(seeded));
     for e in [0, 1] {
         moe.admit(&GPU, ExpertId(e), &mut spare).unwrap();
     }
     moe.evict(&GPU, ExpertId(1), &mut spare).unwrap();
-    assert_eq!(spare.mapped(), Bytes(odd));
+    assert_eq!(spare.mapped(), Bytes(seeded + odd));
     moe.admit(&GPU, ExpertId(1), &mut spare).unwrap();
     moe.evict(&GPU, ExpertId(0), &mut spare).unwrap();
-    assert_eq!(spare.mapped(), Bytes(odd + even));
+    assert_eq!(spare.mapped(), Bytes(seeded + odd + even));
     moe.evict(&GPU, ExpertId(1), &mut spare).unwrap();
-    assert_eq!(spare.mapped(), Bytes(odd + even));
+    assert_eq!(spare.mapped(), Bytes(seeded + odd + even));
     assert_eq!(moe.on(&GPU).count(), 0);
     for (e, original) in originals.iter().enumerate() {
         assert_eq!(&bytes(&moe, e), original, "expert {e}");
+    }
+}
+
+/// Experts of large and small matrices, alternating, in memory that is not page-locked.
+fn two_sizes(seed: u64) -> Moe<'static> {
+    let kinds = |e: usize| [[GgmlType::Q8_0, GgmlType::IQ1_M][e % 2]; 3];
+    layer_of(seed, 256, kinds, |weights| weights)
+}
+
+/// An expert of small matrices that comes onto the GPU into the memory a large expert left gives
+/// the outputs a fresh copy of it gives, a token's and a chunk's.
+#[test]
+fn a_small_expert_in_a_large_experts_memory_gives_a_fresh_copys_outputs() {
+    let mut moe = two_sizes(12);
+    let rooms = |moe: &Moe, e: usize| {
+        moe.experts[e]
+            .matrices_on(&GPU)
+            .unwrap()
+            .map(GpuMatrix::room)
+    };
+    for weights in moe.experts[0].weights_mut() {
+        onto(weights, &GPU);
+    }
+    let large = rooms(&moe, 0);
+    // SAFETY: the expert's memory outlives the copies, done below.
+    let fresh = unsafe { moe.experts[1].copied(&GPU) }.unwrap();
+    GPU.synchronize().unwrap();
+    let mut spare = Spare::default();
+    moe.evict(&GPU, ExpertId(0), &mut spare).unwrap();
+    moe.admit(&GPU, ExpertId(1), &mut spare).unwrap();
+    assert_eq!(rooms(&moe, 1), large);
+    let mut rng = StdRng::seed_from_u64(12);
+    for tokens in [1, 8] {
+        let x: Vec<f32> = (0..tokens * 256)
+            .map(|_| rng.random_range(-1.0..1.0))
+            .collect();
+        let (x, weights) = (
+            GPU.upload(&x).unwrap(),
+            GPU.upload(&vec![0.5; tokens]).unwrap(),
+        );
+        let run = |expert: &Expert| {
+            let out = expert
+                .apply_on_gpu(&KERNELS, &x, &weights.slice(..))
+                .unwrap();
+            GPU.download(&out).unwrap()
+        };
+        assert_eq!(run(&moe.experts[1]), run(&fresh), "{tokens} tokens");
+    }
+}
+
+/// An expert whose matrices no free GPU memory holds stays in memory, and the memory stays free
+/// for an expert it holds.
+#[test]
+fn an_expert_no_free_gpu_memory_holds_stays_in_memory() {
+    let mut moe = two_sizes(13);
+    for weights in moe.experts[1].weights_mut() {
+        onto(weights, &GPU);
+    }
+    let mut spare = Spare::default();
+    moe.evict(&GPU, ExpertId(1), &mut spare).unwrap();
+    let refused = moe.admit(&GPU, ExpertId(0), &mut spare);
+    assert!(matches!(refused, Err(MoveError::NoRoom)), "{refused:?}");
+    assert!(moe.experts[0].residents().is_some() && moe.on(&GPU).count() == 0);
+    moe.admit(&GPU, ExpertId(3), &mut spare).unwrap();
+    assert_eq!(moe.on(&GPU).collect::<Vec<_>>(), [ExpertId(3)]);
+}
+
+proptest! {
+    /// An expert's matrices fit the free blocks exactly when some distinct blocks hold them, and
+    /// then into those of least room.
+    #[test]
+    fn matrices_fit_the_blocks_of_least_room_that_hold_them(
+        free in vec(1..8_usize, 0..7),
+        sizes in [1..8_usize, 1..8_usize, 1..8_usize],
+    ) {
+        let n = free.len();
+        let distinct = |[a, b, c]: &[usize; 3]| a != b && a != c && b != c;
+        let hold = |places: &[usize; 3]| (0..3).all(|m| free[places[m]] >= sizes[m]);
+        let room = |places: &[usize; 3]| places.iter().map(|&i| free[i]).sum::<usize>();
+        let least = (0..n)
+            .flat_map(|a| (0..n).flat_map(move |b| (0..n).map(move |c| [a, b, c])))
+            .filter(|places| distinct(places) && hold(places))
+            .map(|places| room(&places))
+            .min();
+        let rooms: Vec<Bytes> = free.iter().map(|&room| Bytes(room)).collect();
+        let got = fit(&rooms, sizes.map(Bytes));
+        prop_assert_eq!(got.is_some(), least.is_some());
+        if let Some(places) = got {
+            prop_assert!(distinct(&places) && hold(&places), "{:?}", places);
+            prop_assert_eq!(Some(room(&places)), least);
+        }
     }
 }
 
