@@ -51,6 +51,8 @@ pub struct Tokenizer {
     offsets: Vec<usize>,
     bos: TokenId,
     eos: TokenId,
+    /// Whether each token is a control token, by its id.
+    control: Vec<bool>,
 }
 
 impl Tokenizer {
@@ -149,6 +151,7 @@ impl Tokenizer {
         Ok(Self {
             bos: id("tokenizer.ggml.bos_token_id")?,
             eos: id("tokenizer.ggml.eos_token_id")?,
+            control: types.iter().map(|&kind| kind == CONTROL).collect(),
             encoder,
             text,
             offsets,
@@ -187,6 +190,12 @@ impl Tokenizer {
     #[must_use]
     pub fn eos(&self) -> TokenId {
         self.eos
+    }
+
+    /// Whether `token` steers the model and is never text, as the token that begins a turn does.
+    #[must_use]
+    pub fn is_control(&self, token: TokenId) -> bool {
+        (self.control.get(token.0 as usize)).is_some_and(|&control| control)
     }
 
     fn bytes(&self, token: TokenId) -> Result<&[u8], TokenizerError> {

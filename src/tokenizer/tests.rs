@@ -59,6 +59,15 @@ fn bos_and_eos_come_from_the_metadata() {
     assert_eq!(TOKENIZER.eos(), TokenId(1));
 }
 
+/// The control tokens are the ones the metadata types so, of the tokens matched whole in text.
+#[test]
+fn control_tokens_are_the_ones_the_metadata_types_so() {
+    let control: Vec<u32> = (0..=vocabulary_size())
+        .filter(|&id| TOKENIZER.is_control(TokenId(id)))
+        .collect();
+    assert_eq!(control, [0, 1, 2, 738, 739]);
+}
+
 #[test]
 fn ids_outside_the_vocabulary_are_refused() {
     let outside = vocabulary_size();
