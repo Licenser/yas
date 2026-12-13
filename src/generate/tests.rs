@@ -52,6 +52,11 @@ impl Run {
 /// and greedily answers `script`, then the end of sentence; `listening` says whether the client
 /// waits for the answer.
 fn run(extra: &Value, script: &[u32], context: u32, listening: bool) -> Run {
+    run_after(0, extra, script, context, listening)
+}
+
+/// Answers as `run` does, by a model that has read the prompt's first `read` tokens.
+fn run_after(read: usize, extra: &Value, script: &[u32], context: u32, listening: bool) -> Run {
     let template = ChatTemplate::new(TEMPLATE.into(), "<｜begin▁of▁sentence｜>", "").unwrap();
     let prompter = Prompter::new(template, Arc::clone(&SHARED), TokenCount(context));
     let (engine, jobs) = Engine::new(ModelId("test".into()), prompter, QueueDepth(1));
@@ -76,6 +81,7 @@ fn run(extra: &Value, script: &[u32], context: u32, listening: bool) -> Run {
     };
     answer(
         jobs.try_recv().unwrap(),
+        count(read),
         &TOKENIZER,
         TokenCount(context),
         model,
@@ -225,6 +231,30 @@ proptest! {
         let reason = if ended { FinishReason::Stop } else { FinishReason::Length };
         prop_assert_eq!(run.finish(), Some((reason, count(prompt().len()), count(sampled))));
         prop_assert_eq!(run.fed.len(), sampled);
+    }
+
+    /// The prompt tokens the model has read stay out of its first call; the answer, its counts and
+    /// its limit are those of the whole prompt.
+    #[test]
+    fn an_answer_starts_after_the_prompt_tokens_the_model_has_read(
+        read in any::<prop::sample::Index>(),
+        script in vec(2..738_u32, 1..8),
+        room in 1..6_usize,
+        limit in 0..8_usize,
+    ) {
+        let text = "Hello world, and so on";
+        let prompted = 1 + ids(text).len();
+        let extra = json!({"messages": [{"role": "user", "content": text}], "max_tokens": limit});
+        let context = count(prompted + room).0;
+        let whole = run(&extra, &script, context, true);
+        let read = read.index(prompted);
+        let rest = run_after(read, &extra, &script, context, true);
+        prop_assert_eq!(rest.events, whole.events);
+        let mut fed = whole.fed;
+        if let Some(first) = fed.first_mut() {
+            first.drain(..read);
+        }
+        prop_assert_eq!(rest.fed, fed);
     }
 }
 

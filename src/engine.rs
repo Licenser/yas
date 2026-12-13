@@ -208,7 +208,7 @@ fn answer(
     learned: Option<&mut Learned>,
 ) {
     let mut sequence = model.sequence();
-    generate::answer(job, tokenizer, context, |tokens| {
+    generate::answer(job, TokenCount(0), tokenizer, context, |tokens| {
         model.forward(tokens, &mut sequence)
     });
     if let Some(learned) = learned {

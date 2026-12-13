@@ -14,17 +14,18 @@ use crate::tokens::{TokenCount, TokenId};
 use std::fmt;
 use std::time::Instant;
 
-/// Answers `job` with the model behind `next`, which reads the tokens that follow those it has
-/// read and gives the logits of the token after them; `context` bounds prompt and answer together.
+/// Answers `job` with the model behind `next`, which has read the prompt's first `read` tokens,
+/// reads what follows and gives the logits after it; `context` bounds prompt and answer together.
 pub fn answer(
     job: Job,
+    read: TokenCount,
     tokenizer: &Tokenizer,
     context: TokenCount,
     mut next: impl FnMut(&[TokenId]) -> Vec<f32>,
 ) {
     let Job {
         request,
-        prompt,
+        mut prompt,
         reply,
     } = job;
     let prompted = TokenCount(u32::try_from(prompt.len()).unwrap_or(u32::MAX));
@@ -45,8 +46,9 @@ pub fn answer(
             .map_or(room, |max| max.min(room)),
         completion: TokenCount(0),
     };
+    let unread = prompt.split_off(read.0 as usize);
     let mut pace = Pace::default();
-    let ended = generation.run(prompt, |tokens| pace.time(tokens, &mut next));
+    let ended = generation.run(unread, |tokens| pace.time(tokens, &mut next));
     if pace.prefill.is_some() {
         tracing::info!("{pace}");
     }
@@ -156,14 +158,14 @@ struct Generation<'a> {
 }
 
 impl Generation<'_> {
-    /// Feeds `prompt` and then each sampled token to `next`, and gives why the answer ended and
-    /// its length.
+    /// Feeds `unread`, the prompt's rest, and then each sampled token to `next`, and gives why the
+    /// answer ended and its length.
     fn run(
         mut self,
-        prompt: Vec<TokenId>,
+        unread: Vec<TokenId>,
         mut next: impl FnMut(&[TokenId]) -> Vec<f32>,
     ) -> Result<(FinishReason, TokenCount), Cut> {
-        let mut fed = prompt;
+        let mut fed = unread;
         loop {
             if self.completion == self.limit {
                 return self.end(FinishReason::Length);
