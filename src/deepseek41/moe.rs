@@ -1620,7 +1620,10 @@ impl<'a> Moe<'a> {
         probes::matrix_start(total_rows, cols, tokens, bytes);
         let value = crew().for_each_beside(steps, task, beside);
         probes::matrix_done(total_rows);
-        let downs = outs.iter().map(|[_, down]| down.read()).collect();
+        let downs = outs
+            .into_iter()
+            .map(|[_, down]| down.into_floats())
+            .collect();
         (downs, value)
     }
 }
@@ -1821,6 +1824,13 @@ impl Floats {
     fn read(&self) -> Vec<f32> {
         (self.0.iter())
             .map(|value| f32::from_bits(value.load(Ordering::Relaxed)))
+            .collect()
+    }
+
+    /// The floats, taken once no task writes them: read as plain values, many at a time.
+    fn into_floats(self) -> Vec<f32> {
+        (self.0.into_iter())
+            .map(|value| f32::from_bits(value.into_inner()))
             .collect()
     }
 }
