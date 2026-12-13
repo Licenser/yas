@@ -6,7 +6,7 @@ use crate::deepseek41::fixture::assert_close;
 use crate::deepseek41::moe::activate;
 use crate::deepseek41::rope::Rope;
 use crate::deepseek41::rounding;
-use crate::gpu::{Buffer, Gpu};
+use crate::gpu::{Architecture, Buffer, Gpu};
 use crate::ops::{dot, rms_norm};
 use crate::tokens::Position;
 use cudarc::driver::CudaSlice;
@@ -15,11 +15,32 @@ use proptest::prelude::*;
 use proptest::sample::{select, subsequence};
 use std::sync::{Arc, LazyLock};
 
-/// The GPU with the most memory, shared by the tests of this process.
-static GPU: LazyLock<Gpu> = LazyLock::new(|| Gpu::new(Gpu::roomiest().unwrap()).unwrap());
+/// The roomiest GPU of each architecture the machine has, the roomiest of all first, shared by the
+/// tests of this process: the tests run each architecture's module.
+static GPUS: LazyLock<Vec<Gpu>> = LazyLock::new(|| {
+    let ordinals = Gpu::roomiest_of_each_architecture().unwrap();
+    ordinals
+        .into_iter()
+        .map(|ordinal| Gpu::new(ordinal).unwrap())
+        .collect()
+});
 
-/// The model's own kernels on [`GPU`].
-static KERNELS: LazyLock<Kernels<'static>> = LazyLock::new(|| Kernels::new(&GPU).unwrap());
+/// The model's own kernels on each of [`GPUS`].
+static KERNELS: LazyLock<Vec<Kernels<'static>>> =
+    LazyLock::new(|| GPUS.iter().map(|gpu| Kernels::new(gpu).unwrap()).collect());
+
+/// The architecture of one of [`GPUS`], each as likely.
+fn architecture() -> impl Strategy<Value = Architecture> {
+    select(GPUS.iter().map(Gpu::architecture).collect::<Vec<_>>())
+}
+
+/// The kernels on the one of [`GPUS`] of `architecture`.
+fn kernels_of(architecture: Architecture) -> &'static Kernels<'static> {
+    KERNELS
+        .iter()
+        .find(|kernels| kernels.gpu.architecture() == architecture)
+        .unwrap()
+}
 
 fn bits(values: &[f32]) -> Vec<u32> {
     values.iter().map(|v| v.to_bits()).collect()
@@ -177,44 +198,50 @@ impl Case {
 
     /// What the GPU makes of the case in f32, its work split as `split` gives or as the model's
     /// is; without a split, as the model attends.
-    fn on_gpu(&self, round: bool, split: Option<Split>) -> Vec<f32> {
-        let halves = split.is_none() && KERNELS.in_tiles(self.shape());
-        self.attended(halves, |keys, queries, sinks, rotations, heads| {
+    fn on_gpu(&self, kernels: &Kernels, round: bool, split: Option<Split>) -> Vec<f32> {
+        let halves = split.is_none() && kernels.in_tiles(self.shape());
+        self.attended(kernels, halves, |keys, queries, sinks, rotations, heads| {
             let out = match split {
                 Some(split) => {
-                    KERNELS.attend_split(queries, keys, sinks, rotations, heads, round, split)
+                    kernels.attend_split(queries, keys, sinks, rotations, heads, round, split)
                 }
-                None => KERNELS.attend(queries, keys, sinks, rotations, heads, round),
+                None => kernels.attend(queries, keys, sinks, rotations, heads, round),
             };
-            GPU.download(&out.unwrap()).unwrap()
+            kernels.gpu.download(&out.unwrap()).unwrap()
         })
     }
 
     /// What the GPU makes of the case with the heads in `groups` groups, put back by token.
-    fn on_gpu_in_groups(&self, round: bool, groups: usize) -> Vec<f32> {
-        let halves = KERNELS.in_tiles(self.shape());
-        self.attended(halves, |keys, queries, sinks, rotations, heads| {
-            let parts = KERNELS
+    fn on_gpu_in_groups(&self, kernels: &Kernels, round: bool, groups: usize) -> Vec<f32> {
+        let halves = kernels.in_tiles(self.shape());
+        self.attended(kernels, halves, |keys, queries, sinks, rotations, heads| {
+            let parts = kernels
                 .attend_grouped(queries, keys, sinks, rotations, heads, round, groups)
                 .unwrap();
-            self.by_token(&parts, groups)
+            self.by_token(kernels.gpu, &parts, groups)
         })
     }
 
     /// What the tensor cores make of the case with the heads in `groups` groups, each token's keys
     /// split over blocks of `split` keys or all in one block, put back by token.
-    fn on_tiles(&self, round: bool, groups: usize, split: Option<usize>) -> Vec<f32> {
-        self.attended(true, |keys, queries, sinks, rotations, heads| {
-            let parts = KERNELS
+    fn on_tiles(
+        &self,
+        kernels: &Kernels,
+        round: bool,
+        groups: usize,
+        split: Option<usize>,
+    ) -> Vec<f32> {
+        self.attended(kernels, true, |keys, queries, sinks, rotations, heads| {
+            let parts = kernels
                 .attend_in_tiles(queries, keys, sinks, rotations, heads, round, groups, split)
                 .unwrap();
-            self.by_token(&parts, groups)
+            self.by_token(kernels.gpu, &parts, groups)
         })
     }
 
-    /// The heads of `groups`, a buffer each, put back by token.
-    fn by_token(&self, groups: &[Buffer<f32>], count: usize) -> Vec<f32> {
-        let groups: Vec<Vec<f32>> = groups.iter().map(|g| GPU.download(g).unwrap()).collect();
+    /// The heads of `groups`, a buffer each on `gpu`, put back by token.
+    fn by_token(&self, gpu: &Gpu, groups: &[Buffer<f32>], count: usize) -> Vec<f32> {
+        let groups: Vec<Vec<f32>> = groups.iter().map(|g| gpu.download(g).unwrap()).collect();
         let width = self.heads * self.head_dim / count;
         (0..self.tokens())
             .flat_map(|t| {
@@ -236,10 +263,11 @@ impl Case {
         }
     }
 
-    /// What `attend` makes of the case's buffers on the GPU, the compressed rows in f16 when
-    /// `halves`, else in f32.
+    /// What `attend` makes of the case's buffers on the GPU of `kernels`, the compressed rows in
+    /// f16 when `halves`, else in f32.
     fn attended(
         &self,
+        kernels: &Kernels,
         halves: bool,
         attend: impl FnOnce(
             &KeyRows,
@@ -259,10 +287,11 @@ impl Case {
             .iter()
             .map(|l| i32::try_from(l.len()).unwrap())
             .collect();
-        let floats = (!self.compressed.is_empty()).then(|| GPU.upload(&self.compressed).unwrap());
+        let floats =
+            (!self.compressed.is_empty()).then(|| kernels.gpu.upload(&self.compressed).unwrap());
         let halves = floats.as_ref().filter(|_| halves).map(|floats| {
-            let mut halves = GPU.zeroed::<u16>(floats.len()).unwrap();
-            KERNELS
+            let mut halves = kernels.gpu.zeroed::<u16>(floats.len()).unwrap();
+            kernels
                 .halves(&floats.slice(..), &mut halves.slice_mut(..))
                 .unwrap();
             halves
@@ -273,10 +302,13 @@ impl Case {
             (None, None) => None,
         };
         let (ring, chunk) = (
-            GPU.upload(&self.ring).unwrap(),
-            GPU.upload(&self.chunk).unwrap(),
+            kernels.gpu.upload(&self.ring).unwrap(),
+            kernels.gpu.upload(&self.chunk).unwrap(),
         );
-        let (lists, counts) = (GPU.upload(&lists).unwrap(), GPU.upload(&counts).unwrap());
+        let (lists, counts) = (
+            kernels.gpu.upload(&lists).unwrap(),
+            kernels.gpu.upload(&counts).unwrap(),
+        );
         let keys = KeyRows {
             ring: &ring,
             window: self.window,
@@ -289,10 +321,10 @@ impl Case {
         let heads = self.shape();
         let rotations = self.rope().table(Position(self.start), self.tokens());
         let (queries, sinks) = (
-            GPU.upload(&self.queries).unwrap(),
-            GPU.upload(&self.sinks).unwrap(),
+            kernels.gpu.upload(&self.queries).unwrap(),
+            kernels.gpu.upload(&self.sinks).unwrap(),
         );
-        let rotations = GPU.upload(&rotations).unwrap();
+        let rotations = kernels.gpu.upload(&rotations).unwrap();
         attend(&keys, &queries, &sinks, &rotations, heads)
     }
 }
@@ -310,28 +342,34 @@ proptest! {
     /// Rows normalize on the GPU to the host's bits.
     #[test]
     fn rows_normalize_as_on_the_host(
+        architecture in architecture(),
         (n, x, weight) in (select(vec![1_usize, 7, 64, 300, 1280]), 1_usize..4)
             .prop_flat_map(|(n, rows)| (Just(n), vec(-10.0_f32..10.0, rows * n), vec(-2.0_f32..2.0, n))),
         eps in select(vec![1e-6_f32, 1e-3]),
     ) {
+        let kernels = kernels_of(architecture);
+        let gpu = kernels.gpu;
         let mut want = vec![0.0; x.len()];
         for (row, out) in x.chunks_exact(n).zip(want.chunks_exact_mut(n)) {
             rms_norm(row, &weight, eps, out);
         }
-        let mut got = GPU.upload(&x).unwrap();
-        KERNELS.norm_rows(&mut got, &GPU.upload(&weight).unwrap(), eps).unwrap();
-        prop_assert_eq!(bits(&GPU.download(&got).unwrap()), bits(&want));
+        let mut got = gpu.upload(&x).unwrap();
+        kernels.norm_rows(&mut got, &gpu.upload(&weight).unwrap(), eps).unwrap();
+        prop_assert_eq!(bits(&gpu.download(&got).unwrap()), bits(&want));
     }
 
     /// Each head's tail turns on the GPU by the rope's table as the host's rotations turn it, to
     /// the bit, forward and back.
     #[test]
     fn heads_turn_as_on_the_host(
+        architecture in architecture(),
         ((head_dim, rope), rows, heads) in (head_shapes(), 1_usize..4, 1_usize..5),
         start in 0_u32..100_000,
         back in any::<bool>(),
         seed in vec(-4.0_f32..4.0, 512 * 4 * 3),
     ) {
+        let kernels = kernels_of(architecture);
+        let gpu = kernels.gpu;
         let x = &seed[..rows * heads * head_dim];
         let table = Rope::new(rope, 10_000.0, None);
         let mut want = x.to_vec();
@@ -342,26 +380,32 @@ proptest! {
                 if back { rotation.undo(tail) } else { rotation.apply(tail) }
             }
         }
-        let mut got = GPU.upload(x).unwrap();
-        let rotations = GPU.upload(&table.table(Position(start), rows)).unwrap();
+        let mut got = gpu.upload(x).unwrap();
+        let rotations = gpu.upload(&table.table(Position(start), rows)).unwrap();
         let turn = if back { Turn::Back } else { Turn::Forward };
-        KERNELS.rope_rows(&mut got, &rotations, head_dim, rope, turn).unwrap();
-        prop_assert_eq!(bits(&GPU.download(&got).unwrap()), bits(&want));
+        kernels.rope_rows(&mut got, &rotations, head_dim, rope, turn).unwrap();
+        prop_assert_eq!(bits(&gpu.download(&got).unwrap()), bits(&want));
     }
 
     /// Blocks of 32 round to e4m3 on the GPU to the host's bits.
     #[test]
-    fn blocks_round_to_fp8_as_on_the_host(x in spread_values(1..8)) {
+    fn blocks_round_to_fp8_as_on_the_host(
+        architecture in architecture(),
+        x in spread_values(1..8),
+    ) {
+        let kernels = kernels_of(architecture);
+        let gpu = kernels.gpu;
         let mut want = x.clone();
         rounding::fp8(&mut want);
-        let mut got = GPU.upload(&x).unwrap();
-        KERNELS.fp8_rows(&mut got).unwrap();
-        prop_assert_eq!(bits(&GPU.download(&got).unwrap()), bits(&want));
+        let mut got = gpu.upload(&x).unwrap();
+        kernels.fp8_rows(&mut got).unwrap();
+        prop_assert_eq!(bits(&gpu.download(&got).unwrap()), bits(&want));
     }
 
     /// Columns land where they are sent, and the rest of the rows stay.
     #[test]
     fn columns_copy_to_their_places(
+        architecture in architecture(),
         rows in 1_usize..5,
         (from_width, from_offset, to_width, to_offset, width) in (1_usize..40, 1_usize..40, 0_usize..20)
             .prop_flat_map(|(from_width, to_width, width)| {
@@ -369,6 +413,8 @@ proptest! {
                 (Just(from_width), 0..=from_width - width, Just(to_width), 0..=to_width - width, Just(width))
             }),
     ) {
+        let kernels = kernels_of(architecture);
+        let gpu = kernels.gpu;
         let from: Vec<f32> = (0..rows * from_width).map(float).collect();
         let mut want = vec![-1.0; rows * to_width];
         for r in 0..rows {
@@ -376,18 +422,24 @@ proptest! {
             let at = r * from_width + from_offset;
             want[to..to + width].copy_from_slice(&from[at..at + width]);
         }
-        let mut got = GPU.upload(&vec![-1.0; rows * to_width]).unwrap();
+        let mut got = gpu.upload(&vec![-1.0; rows * to_width]).unwrap();
         let from_at = Columns { width: from_width, offset: from_offset };
         let to_at = Columns { width: to_width, offset: to_offset };
-        KERNELS.copy_columns(&GPU.upload(&from).unwrap(), from_at, &mut got, to_at, width).unwrap();
-        prop_assert_eq!(GPU.download(&got).unwrap(), want);
+        kernels.copy_columns(&gpu.upload(&from).unwrap(), from_at, &mut got, to_at, width).unwrap();
+        prop_assert_eq!(gpu.download(&got).unwrap(), want);
     }
 
     /// Grouped, the GPU attends as it does in one buffer, each group a run of a token's heads.
     #[test]
-    fn groups_hold_the_heads_in_order(case in cases(), groups in select(vec![1_usize, 2, 4])) {
+    fn groups_hold_the_heads_in_order(
+        architecture in architecture(),
+        case in cases(),
+        groups in select(vec![1_usize, 2, 4]),
+    ) {
+        let kernels = kernels_of(architecture);
         prop_assume!(case.heads.is_multiple_of(groups));
-        prop_assert_eq!(bits(&case.on_gpu_in_groups(true, groups)), bits(&case.on_gpu(true, None)));
+        let grouped = case.on_gpu_in_groups(kernels, true, groups);
+        prop_assert_eq!(bits(&grouped), bits(&case.on_gpu(kernels, true, None)));
     }
 
     /// The GPU attends over each token's listed rows as the host does, however its work is split
@@ -395,12 +447,15 @@ proptest! {
     /// rounded, almost every value equal and none more than a step of e4m3 off.
     #[test]
     fn tokens_attend_as_on_the_host(
+        architecture in architecture(),
         case in cases(),
         split in (1_usize..6, 1_usize..4).prop_map(|(keys, tokens)| Split { keys, tokens }),
     ) {
+        let kernels = kernels_of(architecture);
         for split in [case.model_split(), split].map(Some) {
-            assert_close(&case.on_gpu(false, split), &case.on_host(false), 1e-5, "attended");
-            let (got, want) = (case.on_gpu(true, split), case.on_host(true));
+            let got = case.on_gpu(kernels, false, split);
+            assert_close(&got, &case.on_host(false), 1e-5, "attended");
+            let (got, want) = (case.on_gpu(kernels, true, split), case.on_host(true));
             let mut equal = 0;
             for (got, want) in got.as_chunks::<32>().0.iter().zip(want.as_chunks::<32>().0) {
                 let amax = want.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
@@ -417,12 +472,13 @@ proptest! {
     /// rounded outputs are its own outputs rounded to e4m3.
     #[test]
     fn tiles_attend_as_on_the_host(case in tile_cases(), groups in select(vec![1_usize, 2, 8])) {
-        let got = case.on_gpu(false, None);
+        let kernels = kernels_of(Architecture::Ampere);
+        let got = case.on_gpu(kernels, false, None);
         assert_close(&got, &case.on_host(false), F16_ERROR, "attended");
-        prop_assert_eq!(bits(&case.on_gpu_in_groups(false, groups)), bits(&got));
+        prop_assert_eq!(bits(&case.on_gpu_in_groups(kernels, false, groups)), bits(&got));
         let mut rounded = got;
         rounding::fp8(&mut rounded);
-        prop_assert_eq!(bits(&case.on_gpu(true, None)), bits(&rounded));
+        prop_assert_eq!(bits(&case.on_gpu(kernels, true, None)), bits(&rounded));
     }
 
     /// Each token's keys split over blocks of a few keys and merged, or all in one block, the
@@ -434,18 +490,20 @@ proptest! {
         split in select(vec![None, Some(16_usize), Some(32), Some(64)]),
         groups in select(vec![1_usize, 2, 8]),
     ) {
-        let got = case.on_tiles(false, 1, split);
+        let kernels = kernels_of(Architecture::Ampere);
+        let got = case.on_tiles(kernels, false, 1, split);
         assert_close(&got, &case.on_host(false), F16_ERROR, "attended");
-        prop_assert_eq!(bits(&case.on_tiles(false, groups, split)), bits(&got));
+        prop_assert_eq!(bits(&case.on_tiles(kernels, false, groups, split)), bits(&got));
         let mut rounded = got;
         rounding::fp8(&mut rounded);
-        prop_assert_eq!(bits(&case.on_tiles(true, 1, split)), bits(&rounded));
+        prop_assert_eq!(bits(&case.on_tiles(kernels, true, 1, split)), bits(&rounded));
     }
 
-    /// On the tensor cores the GPU scores 128-wide index heads as the host does, up to the order of
-    /// its f32 sums, for every key each token sees.
+    /// The GPU scores 128-wide index heads as the host does, up to the order of its f32 sums, for
+    /// every key each token sees, on the tensor cores where its module has them.
     #[test]
     fn index_tiles_score_as_on_the_host(
+        architecture in architecture(),
         (heads, tokens, keys, queries, weights, rows) in (1_usize..6, 1_usize..40, 1_usize..300)
             .prop_flat_map(|(heads, tokens, keys)| {
                 // Multiples of 1/64, which f16 holds exactly, as it does e2m1 times powers of two.
@@ -462,6 +520,8 @@ proptest! {
         start in 0_usize..600,
         ratio in 1_usize..3,
     ) {
+        let kernels = kernels_of(architecture);
+        let gpu = kernels.gpu;
         let seen = Seen {
             start: Position(u32::try_from(start).unwrap()),
             tokens,
@@ -469,11 +529,11 @@ proptest! {
             keys,
         };
         let shape = IndexHeads { count: heads, dim: 128, scale: 0.5 };
-        let on_gpu = (GPU.upload(&queries).unwrap(), GPU.upload(&weights).unwrap());
+        let on_gpu = (gpu.upload(&queries).unwrap(), gpu.upload(&weights).unwrap());
         let (heads_on, weights_on) = (on_gpu.0.slice(..), on_gpu.1.slice(..));
-        let rows_on = GPU.upload(&rows).unwrap();
-        let scores = KERNELS.index_scores(&heads_on, &weights_on, &rows_on, shape, seen).unwrap();
-        let scores = GPU.download(&scores).unwrap();
+        let rows_on = gpu.upload(&rows).unwrap();
+        let scores = kernels.index_scores(&heads_on, &weights_on, &rows_on, shape, seen).unwrap();
+        let scores = gpu.download(&scores).unwrap();
         for token in 0..tokens {
             let visible = ((start + token + 1) / ratio).min(keys);
             for (key, row) in rows.as_chunks::<128>().0.iter().take(visible).enumerate() {
@@ -495,11 +555,14 @@ proptest! {
     /// their positions, and the other slots keep theirs.
     #[test]
     fn rings_keep_the_last_window_of_keys(
+        architecture in architecture(),
         window in 1_usize..8,
         tokens in 1_usize..12,
         start in 0_u32..100,
         head_dim in select(vec![32_usize, 64]),
     ) {
+        let kernels = kernels_of(architecture);
+        let gpu = kernels.gpu;
         let ring: Vec<f32> = (0..window * head_dim).map(|i| -float(i)).collect();
         let chunk: Vec<f32> = (0..tokens * head_dim).map(|i| float(i) + 1.0).collect();
         let mut want = ring.clone();
@@ -508,15 +571,16 @@ proptest! {
             want[slot * head_dim..(slot + 1) * head_dim]
                 .copy_from_slice(&chunk[t * head_dim..(t + 1) * head_dim]);
         }
-        let mut got = GPU.upload(&ring).unwrap();
-        KERNELS.store_window(&mut got, &GPU.upload(&chunk).unwrap(), Position(start), window).unwrap();
-        prop_assert_eq!(GPU.download(&got).unwrap(), want);
+        let mut got = gpu.upload(&ring).unwrap();
+        kernels.store_window(&mut got, &gpu.upload(&chunk).unwrap(), Position(start), window).unwrap();
+        prop_assert_eq!(gpu.download(&got).unwrap(), want);
     }
 
     /// Gathered rows are the rows the list names in its order, a row named twice copied twice; the
     /// list may be part of a longer one.
     #[test]
     fn rows_gather_in_the_lists_order(
+        architecture in architecture(),
         (width, from, before, list) in (1_usize..80, 1_usize..20).prop_flat_map(|(width, rows)| (
             Just(width),
             vec(-1e3_f32..1e3, rows * width),
@@ -524,21 +588,24 @@ proptest! {
             vec(0..u32::try_from(rows).unwrap(), 0..30),
         )),
     ) {
+        let kernels = kernels_of(architecture);
+        let gpu = kernels.gpu;
         let want: Vec<f32> = list
             .iter()
             .flat_map(|&row| &from[row as usize * width..(row as usize + 1) * width])
             .copied()
             .collect();
-        let lists = GPU.upload(&[before.as_slice(), &list].concat()).unwrap();
+        let lists = gpu.upload(&[before.as_slice(), &list].concat()).unwrap();
         let rows = lists.slice(before.len()..);
-        let got = KERNELS.gather_rows(&GPU.upload(&from).unwrap(), &rows, width).unwrap();
-        prop_assert_eq!(GPU.download(&got).unwrap(), want);
+        let got = kernels.gather_rows(&gpu.upload(&from).unwrap(), &rows, width).unwrap();
+        prop_assert_eq!(gpu.download(&got).unwrap(), want);
     }
 
     /// Each row adds to the row its name gives, which no other row of the list names; the rows not
     /// named keep their values. Picked rows add to their token's row in the order picked.
     #[test]
     fn rows_add_to_the_rows_they_name(
+        architecture in architecture(),
         (width, to, list, from, owners) in (1_usize..80, 1_usize..20).prop_flat_map(|(width, rows)| (
             Just(width),
             vec(-1e3_f32..1e3, rows * width),
@@ -550,6 +617,8 @@ proptest! {
             (Just(width), Just(to), Just(list), vec(-1e3_f32..1e3, len), owners)
         }),
     ) {
+        let kernels = kernels_of(architecture);
+        let gpu = kernels.gpu;
         let mut picks = vec![Vec::new(); to.len() / width];
         for (row, &owner) in owners.iter().enumerate() {
             picks[owner].push(u32::try_from(row).unwrap());
@@ -567,12 +636,12 @@ proptest! {
         let padded: Vec<u32> = (picks.iter())
             .flat_map(|p| p.iter().copied().chain(std::iter::repeat(u32::MAX)).take(most))
             .collect();
-        let mut got = GPU.upload(&to).unwrap();
+        let mut got = gpu.upload(&to).unwrap();
         if !from.is_empty() {
-            let (from, padded) = (GPU.upload(&from).unwrap(), GPU.upload(&padded).unwrap());
-            KERNELS.add_picks(&from, &padded, &mut got, most).unwrap();
+            let (from, padded) = (gpu.upload(&from).unwrap(), gpu.upload(&padded).unwrap());
+            kernels.add_picks(&from, &padded, &mut got, most).unwrap();
         }
-        prop_assert_eq!(bits(&GPU.download(&got).unwrap()), bits(&want));
+        prop_assert_eq!(bits(&gpu.download(&got).unwrap()), bits(&want));
 
         let mut want = to.clone();
         for (&row, from) in list.iter().zip(from.chunks_exact(width)) {
@@ -580,16 +649,17 @@ proptest! {
                 *to += from;
             }
         }
-        let mut got = GPU.upload(&to).unwrap();
-        let list = GPU.upload(&list).unwrap();
-        KERNELS.scatter_add_rows(&GPU.upload(&from).unwrap(), &list.slice(..), &mut got).unwrap();
-        prop_assert_eq!(bits(&GPU.download(&got).unwrap()), bits(&want));
+        let mut got = gpu.upload(&to).unwrap();
+        let list = gpu.upload(&list).unwrap();
+        kernels.scatter_add_rows(&gpu.upload(&from).unwrap(), &list.slice(..), &mut got).unwrap();
+        prop_assert_eq!(bits(&gpu.download(&got).unwrap()), bits(&want));
     }
 
     /// The GPU activates an expert's hidden rows as the host does, with and without a limit, up to
     /// the rounding of `exp`.
     #[test]
     fn gates_activate_as_on_the_host(
+        architecture in architecture(),
         (gate, up, weights) in (1_usize..50, 1_usize..6).prop_flat_map(|(hidden, rows)| (
             vec(-30.0_f32..30.0, rows * hidden),
             vec(-30.0_f32..30.0, rows * hidden),
@@ -597,23 +667,30 @@ proptest! {
         )),
         limit in select(vec![0.0, 7.0, 10.0]),
     ) {
+        let kernels = kernels_of(architecture);
+        let gpu = kernels.gpu;
         let mut want = gate.clone();
         activate(&mut want, &up, &weights, limit);
-        let mut got = GPU.upload(&gate).unwrap();
-        let weights = GPU.upload(&weights).unwrap();
-        let up = GPU.upload(&up).unwrap();
-        KERNELS.activate(&mut got.slice_mut(..), &up.slice(..), &weights.slice(..), limit).unwrap();
-        assert_close(&GPU.download(&got).unwrap(), &want, 1e-6, "activations");
+        let mut got = gpu.upload(&gate).unwrap();
+        let weights = gpu.upload(&weights).unwrap();
+        let up = gpu.upload(&up).unwrap();
+        kernels.activate(&mut got.slice_mut(..), &up.slice(..), &weights.slice(..), limit).unwrap();
+        assert_close(&gpu.download(&got).unwrap(), &want, 1e-6, "activations");
     }
 
     /// Sums add element by element in place.
     #[test]
-    fn sums_add_in_place(pairs in vec((-1e3_f32..1e3, -1e3_f32..1e3), 1..300)) {
+    fn sums_add_in_place(
+        architecture in architecture(),
+        pairs in vec((-1e3_f32..1e3, -1e3_f32..1e3), 1..300),
+    ) {
+        let kernels = kernels_of(architecture);
+        let gpu = kernels.gpu;
         let (to, from): (Vec<f32>, Vec<f32>) = pairs.into_iter().unzip();
         let want: Vec<f32> = to.iter().zip(&from).map(|(a, b)| a + b).collect();
-        let mut got = GPU.upload(&to).unwrap();
-        KERNELS.add(&mut got, &GPU.upload(&from).unwrap()).unwrap();
-        prop_assert_eq!(bits(&GPU.download(&got).unwrap()), bits(&want));
+        let mut got = gpu.upload(&to).unwrap();
+        kernels.add(&mut got, &gpu.upload(&from).unwrap()).unwrap();
+        prop_assert_eq!(bits(&gpu.download(&got).unwrap()), bits(&want));
     }
 }
 
@@ -621,10 +698,11 @@ proptest! {
 /// more tokens than any before.
 #[test]
 fn ones_are_uploaded_for_the_longest_pass_alone() {
-    let kernels = Kernels::new(&GPU).unwrap();
+    let gpu = &GPUS[0];
+    let kernels = Kernels::new(gpu).unwrap();
     let ones = |tokens: usize| {
         let ones = kernels.ones(tokens).unwrap();
-        let got = GPU.download(&ones).unwrap();
+        let got = gpu.download(&ones).unwrap();
         assert!(
             got.len() >= tokens,
             "{} ones for {tokens} tokens",
@@ -654,20 +732,23 @@ proptest! {
     /// row 0: the lists take no fill.
     #[test]
     fn key_lists_write_every_entry(
+        architecture in architecture(),
         start in 0_usize..300,
         tokens in 1_usize..20,
         window in 1_usize..10,
         picks in proptest::option::of(vec(0_i32..4, 20)),
     ) {
+        let kernels = kernels_of(architecture);
+        let gpu = kernels.gpu;
         let per_token = 4;
         let rows: Vec<u32> = (0..tokens * per_token).map(|r| u32::try_from(r).unwrap()).collect();
         let held = picks.as_ref().map(|counts| {
-            (GPU.upload(&rows).unwrap(), GPU.upload(&counts[..tokens]).unwrap())
+            (gpu.upload(&rows).unwrap(), gpu.upload(&counts[..tokens]).unwrap())
         });
         let picked = held.as_ref().map(|(rows, counts)| Picked { rows, counts, per_token });
         let position = Position(u32::try_from(start).unwrap());
-        let (lists, counts, stride) = KERNELS.key_lists(picked, position, tokens, window).unwrap();
-        let (lists, counts) = (GPU.download(&lists).unwrap(), GPU.download(&counts).unwrap());
+        let (lists, counts, stride) = kernels.key_lists(picked, position, tokens, window).unwrap();
+        let (lists, counts) = (gpu.download(&lists).unwrap(), gpu.download(&counts).unwrap());
         prop_assert_eq!(lists.len(), tokens * stride);
         for t in 0..tokens {
             let in_window = (start + t).min(window - 1) + 1;
@@ -683,13 +764,16 @@ proptest! {
     /// the scale once normalized.
     #[test]
     fn routes_write_each_tokens_picks(
+        architecture in architecture(),
         (tokens, logits) in (1_usize..20)
             .prop_flat_map(|tokens| (Just(tokens), vec(-30.0_f32..30.0, tokens * 64))),
         used in 1_usize..8,
     ) {
-        let (logits, bias) = (GPU.upload(&logits).unwrap(), GPU.upload(&[0.0; 64]).unwrap());
-        let (ids, weights) = KERNELS.route(&logits, &bias, used, true, 1.5).unwrap();
-        let (ids, weights) = (GPU.download(&ids).unwrap(), GPU.download(&weights).unwrap());
+        let kernels = kernels_of(architecture);
+        let gpu = kernels.gpu;
+        let (logits, bias) = (gpu.upload(&logits).unwrap(), gpu.upload(&[0.0; 64]).unwrap());
+        let (ids, weights) = kernels.route(&logits, &bias, used, true, 1.5).unwrap();
+        let (ids, weights) = (gpu.download(&ids).unwrap(), gpu.download(&weights).unwrap());
         prop_assert_eq!(ids.len(), tokens * used);
         for (ids, weights) in ids.chunks_exact(used).zip(weights.chunks_exact(used)) {
             let mut distinct = ids.to_vec();

@@ -1358,6 +1358,31 @@ impl Gpu {
         Ok(index)
     }
 
+    /// The ordinal of the roomiest GPU of each architecture the machine has, the roomiest of all
+    /// first, for the tests to run each architecture's module.
+    #[cfg(test)]
+    pub(crate) fn roomiest_of_each_architecture() -> Result<Vec<usize>, GpuError> {
+        result::init()?;
+        let mut roomiest: Vec<(Architecture, usize, usize)> = Vec::new();
+        for (index, ordinal) in (0..result::device::get_count()?).enumerate() {
+            let device = result::device::get(ordinal)?;
+            let capability = CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR;
+            // SAFETY: `device` is a device handle CUDA just gave out.
+            let (memory, major) = unsafe {
+                let memory = result::device::total_mem(device)?;
+                (memory, result::device::get_attribute(device, capability)?)
+            };
+            let architecture = Architecture::of(major);
+            match roomiest.iter_mut().find(|(of, ..)| *of == architecture) {
+                Some(most) if memory <= most.1 => {}
+                Some(most) => *most = (architecture, memory, index),
+                None => roomiest.push((architecture, memory, index)),
+            }
+        }
+        roomiest.sort_by_key(|&(_, memory, _)| std::cmp::Reverse(memory));
+        Ok(roomiest.into_iter().map(|(.., index)| index).collect())
+    }
+
     /// Copies `values` into GPU memory, once the work queued before is done.
     ///
     /// # Errors
