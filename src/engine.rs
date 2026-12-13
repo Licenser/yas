@@ -10,7 +10,7 @@ use crate::generate;
 use crate::openai::{ChatCompletionRequest, FinishReason, ModelId};
 use crate::prompt::{PromptError, Prompter};
 use crate::tokenizer::Tokenizer;
-use crate::tokens::{TokenCount, TokenId};
+use crate::tokens::{Position, TokenCount, TokenId};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::{fs, io};
@@ -185,11 +185,16 @@ impl Learned {
     }
 }
 
+/// How many of the latest marks a conversation keeps the logits of.
+const ENDS: usize = 3;
+
 /// The conversation the engine answered last, as the model holds it.
 struct Conversation {
     sequence: Sequence,
     /// The tokens the sequence has read.
     read: Vec<TokenId>,
+    /// The logits at the sequence's latest marks, by their positions, earliest first.
+    marked: Vec<(Position, Vec<f32>)>,
 }
 
 impl Conversation {
@@ -198,17 +203,75 @@ impl Conversation {
         Self {
             sequence: model.sequence(),
             read: Vec::new(),
+            marked: Vec::new(),
         }
     }
 
     /// Readies the sequence for `prompt` and gives how many of its tokens the sequence has read:
-    /// all it holds when the prompt goes on after them, or none, in a new sequence of `model`.
+    /// all it holds when the prompt goes on after them; else those up to its last mark among the
+    /// tokens the prompt shares, all of the prompt only at a mark whose logits are kept; or none,
+    /// in a new sequence of `model`.
     fn resume(&mut self, prompt: &[TokenId], model: &Model) -> TokenCount {
-        if prompt.len() <= self.read.len() || !prompt.starts_with(&self.read) {
-            *self = Self::new(model);
+        let shared = (self.read.iter().zip(prompt))
+            .take_while(|(read, token)| read == token)
+            .count();
+        if shared < self.read.len() || shared == prompt.len() {
+            let end = position(prompt.len());
+            let whole = shared == prompt.len() && self.marked.iter().any(|(at, _)| *at == end);
+            // A prompt whose end has no logits kept leaves a token to read.
+            let last = position(shared.min(prompt.len().saturating_sub(1)));
+            match model.rewind(&mut self.sequence, if whole { end } else { last }) {
+                Ok(Some(mark)) => {
+                    self.read.truncate(mark.0 as usize);
+                    self.marked.retain(|(at, _)| *at <= mark);
+                }
+                Ok(None) => *self = Self::new(model),
+                Err(err) => {
+                    tracing::warn!("cannot go back in the conversation: {err}");
+                    *self = Self::new(model);
+                }
+            }
         }
         TokenCount(u32::try_from(self.read.len()).unwrap_or(u32::MAX))
     }
+
+    /// Feeds `tokens` to the sequence in `model` and gives the logits after the last of them, or
+    /// of no tokens those kept at its end; where the tokens reach `end`, it marks the sequence
+    /// and keeps the logits.
+    ///
+    /// # Panics
+    ///
+    /// When no tokens are fed where no logits are kept.
+    fn feed(&mut self, tokens: &[TokenId], model: &Model, end: Position) -> Vec<f32> {
+        let reached = position(self.read.len() + tokens.len());
+        if tokens.is_empty() {
+            let kept = self.marked.last().filter(|(at, _)| *at == reached);
+            return kept
+                .expect("the logits at the mark a prompt ends at")
+                .1
+                .clone();
+        }
+        self.read.extend_from_slice(tokens);
+        let logits = model.forward(tokens, &mut self.sequence);
+        if reached == end {
+            match model.mark(&mut self.sequence) {
+                Ok(()) => {
+                    // The earliest leaves first, as the sequence's marks do.
+                    if self.marked.len() == ENDS {
+                        self.marked.remove(0);
+                    }
+                    self.marked.push((end, logits.clone()));
+                }
+                Err(err) => tracing::warn!("cannot mark the conversation: {err}"),
+            }
+        }
+        logits
+    }
+}
+
+/// The position of the token after `tokens` tokens.
+fn position(tokens: usize) -> Position {
+    Position(u32::try_from(tokens).unwrap_or(u32::MAX))
 }
 
 /// Answers the jobs of `queue` in turn until every handle on the engine has gone; `context` bounds
@@ -238,9 +301,9 @@ fn answer(
     learned: Option<&mut Learned>,
 ) {
     let read = conversation.resume(&job.prompt, model);
+    let end = position(job.prompt.len());
     generate::answer(job, read, tokenizer, context, |tokens| {
-        conversation.read.extend_from_slice(tokens);
-        model.forward(tokens, &mut conversation.sequence)
+        conversation.feed(tokens, model, end)
     });
     if let Some(learned) = learned {
         learned.learn(model);
