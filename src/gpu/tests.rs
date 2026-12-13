@@ -828,6 +828,32 @@ fn copies_take_their_memory_again_once_its_matrices_are_gone() {
     );
 }
 
+/// Parts copied into matrices that share their GPU memory land each at its place in its matrix.
+#[test]
+fn parts_fill_matrices_that_share_their_memory() {
+    let mut rng = StdRng::seed_from_u64(14);
+    let (rows, cols) = (4, 256);
+    let [a, b] = [(); 2].map(|()| drawn(GgmlType::Q8_0, rows, cols, &mut rng));
+    let zeros = vec![0_u8; 2 * a.len()];
+    let matrices = [&zeros[..a.len()], &zeros[a.len()..]]
+        .map(|bytes| Matrix::new(GgmlType::Q8_0, &[cols as u64, rows as u64], bytes).unwrap());
+    let mut memory = CopyMemory::new(&GPU, zeros.len() + SPAN_ALIGN).unwrap();
+    // SAFETY: `zeros` outlives the copy, done below.
+    let copies = unsafe { GPU.copy_within(&[&zeros], &matrices, &mut memory) }.unwrap();
+    GPU.synchronize().unwrap();
+    let [mut first, mut second]: [GpuMatrix; 2] = copies.try_into().unwrap();
+    let half = a.len() / 2;
+    for (copy, bytes) in [(&mut first, &a), (&mut second, &b)] {
+        for at in [half, 0] {
+            // SAFETY: `bytes` outlive the copy, done below.
+            unsafe { GPU.copy_part(&bytes[at..at + half], copy, at) }.unwrap();
+        }
+    }
+    GPU.synchronize().unwrap();
+    let held = |copy: &GpuMatrix| GPU.stream.clone_dtoh(&copy.bytes()).unwrap();
+    assert_eq!((held(&first), held(&second)), (a, b));
+}
+
 /// A matrix copied over another copy's memory holds its own bytes once its copies are done,
 /// leaving the copy beside it as it was, and work queued before reads the bytes it held before.
 #[test]

@@ -1999,7 +1999,8 @@ impl Gpu {
         Ok(Pinned(pinned))
     }
 
-    /// Queues a copy of `part` into `copy`, from its byte `at` on.
+    /// Queues a copy of `part` into `copy`, from its byte `at` on, through its place in its memory,
+    /// which other matrices may share.
     ///
     /// # Safety
     ///
@@ -2019,10 +2020,13 @@ impl Gpu {
         copy: &mut GpuMatrix,
         at: usize,
     ) -> Result<(), GpuError> {
-        let mut whole = copy.bytes_mut();
-        let mut to = whole.slice_mut(at..at + part.len());
+        assert!(at + part.len() <= copy.at.len(), "a part within its matrix");
+        let (memory, _read) = copy.memory.device_ptr(&self.stream);
+        let to = memory + (copy.at.start + at) as u64;
         self.timed(c"upload", part.len(), || {
-            Ok(self.stream.memcpy_htod(part, &mut to)?)
+            let stream = self.stream.cu_stream();
+            // SAFETY: the matrix's place holds the part from `to` on, which no work reads meanwhile.
+            Ok(unsafe { result::memcpy_htod_async(to, part, stream) }?)
         })
     }
 
