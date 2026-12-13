@@ -1,6 +1,6 @@
 //! Products of quantized rows with activations quantized to 8 bits, summed in integers.
 
-use super::grids::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS};
+use super::grids::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID};
 use super::u16_at;
 use crate::gguf::GgmlType;
 
@@ -107,6 +107,10 @@ trait Simd {
     unsafe fn load(values: &[i8; SUB]) -> Self::Bytes;
     /// `values`, negated where `signs` is negative and zero where it is.
     unsafe fn sign(values: Self::Bytes, signs: Self::Bytes) -> Self::Bytes;
+    /// A sub-block's signs, a byte negative for each negative weight and positive for the others:
+    /// of each eight weights, the first seven's are bits of `record` at the places of `signs`,
+    /// and the last's makes their count even.
+    unsafe fn signs(record: [u8; 8], signs: &Signs) -> Self::Bytes;
     /// The magnitudes of `bytes`.
     unsafe fn abs(bytes: Self::Bytes) -> Self::Bytes;
     /// `levels` plus `deltas`, byte by byte.
@@ -167,25 +171,38 @@ static IQ1S_EIGHTHS: [u64; 2048] = {
     grid
 };
 
-/// Each of ggml's sign patterns as bytes: -1 where a bit is set, 1 elsewhere.
-static SIGNS: [u64; 128] = {
-    let mut signs = [0; 128];
-    let mut i = 0;
-    while i < 128 {
+/// Where a sub-block's sign bits lie in its 8-byte record: per weight, the byte holding its bit
+/// and the bit, the byte 0x80 for each eighth weight, whose sign has none.
+pub(super) struct Signs {
+    bytes: [u8; SUB],
+    bits: [u8; SUB],
+}
+
+impl Signs {
+    /// The places of seven bits from bit `first + stride l` of the record on, for each eight
+    /// weights `l`.
+    const fn at(first: usize, stride: usize) -> Self {
+        let (mut bytes, mut bits) = ([0x80; SUB], [1; SUB]);
         let mut j = 0;
-        while j < 8 {
-            let byte: u64 = if KSIGNS_IQ2XS[i] & (1 << j) == 0 {
-                0x01
-            } else {
-                0xFF
-            };
-            signs[i] |= byte << (8 * j);
+        while j < SUB {
+            if j % 8 < 7 {
+                let bit = first + stride * (j / 8) + j % 8;
+                #[expect(clippy::cast_possible_truncation, reason = "a record has 8 bytes")]
+                let byte = (bit / 8) as u8;
+                bytes[j] = byte;
+                bits[j] = 1 << (bit % 8);
+            }
             j += 1;
         }
-        i += 1;
+        Signs { bytes, bits }
     }
-    signs
-};
+}
+
+/// `IQ2_XXS` signs: four 7-bit indices in the record's last 28 bits but its top four.
+static IQ2_XXS_SIGNS: Signs = Signs::at(32, 7);
+
+/// `IQ2_XS` signs: each 16-bit word's top seven bits.
+static IQ2_XS_SIGNS: Signs = Signs::at(9, 16);
 
 /// Fills `out` with the products of `row` with `tokens`; `scale` gives a block's f16 scale,
 /// `unpack` what its sub-blocks share and `decode` its sub-blocks.
@@ -317,17 +334,16 @@ fn apart<T: Copy>(value: &T) -> T {
 unsafe fn iq2_xxs<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     let scale = |block: &[u8; 66]| u16_at(block, 0);
     let decode = |block: &[u8; 66], (): &(), ib: usize| {
-        let q = &block[2 + 8 * ib..10 + 8 * ib];
-        let signs = u32::from_le_bytes([q[4], q[5], q[6], q[7]]);
-        let scale = q[7] >> 4;
+        let record = block[2 + 8 * ib..10 + 8 * ib]
+            .first_chunk::<8>()
+            .expect("8 bytes");
+        let index = |l: usize| usize::from(apart(&record[l]));
         // SAFETY: the CPU has `S`'s instruction set.
         unsafe {
             Weights::<S> {
-                magnitudes: S::words(std::array::from_fn(|l| IQ2XXS_GRID[usize::from(q[l])])),
-                signs: S::words(std::array::from_fn(|l| {
-                    SIGNS[((signs >> (7 * l)) & 127) as usize]
-                })),
-                scales: S::scales(scale, scale),
+                magnitudes: S::words(std::array::from_fn(|l| IQ2XXS_GRID[index(l)])),
+                signs: S::signs(*record, &IQ2_XXS_SIGNS),
+                scales: S::scales(record[7] >> 4, record[7] >> 4),
             }
         }
     };
@@ -351,11 +367,14 @@ unsafe fn iq2_xs<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     let decode = |block: &[u8; 74], (): &(), ib: usize| {
         let q = |l: usize| u16::from_le_bytes(alone(block, 2 + 2 * (4 * ib + l)));
         let scales = block[66 + ib];
+        let record = block[2 + 8 * ib..10 + 8 * ib]
+            .first_chunk::<8>()
+            .expect("8 bytes");
         // SAFETY: the CPU has `S`'s instruction set.
         unsafe {
             Weights::<S> {
                 magnitudes: S::words(std::array::from_fn(|l| IQ2XS_GRID[usize::from(q(l) & 511)])),
-                signs: S::words(std::array::from_fn(|l| SIGNS[usize::from(q(l) >> 9)])),
+                signs: S::signs(*record, &IQ2_XS_SIGNS),
                 scales: S::scales(scales & 0xF, scales >> 4),
             }
         }

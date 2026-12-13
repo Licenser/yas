@@ -1,6 +1,6 @@
 //! The operations of the integer products in scalar arithmetic, for any CPU.
 
-use super::{Product, Q8Token, SUB, Simd, products_in};
+use super::{Product, Q8Token, SUB, Signs, Simd, products_in};
 use crate::gguf::GgmlType;
 use half::f16;
 
@@ -30,6 +30,20 @@ impl Simd for Native {
             0 => 0,
             _ => values[i],
         })
+    }
+
+    unsafe fn signs(bytes: [u8; 8], signs: &Signs) -> [i8; SUB] {
+        let mut out = [1; SUB];
+        for (eight, at) in out.as_chunks_mut::<8>().0.iter_mut().zip(0..) {
+            for i in 0..7 {
+                let j = 8 * at + i;
+                if bytes[usize::from(signs.bytes[j])] & signs.bits[j] != 0 {
+                    eight[i] = -1;
+                    eight[7] = -eight[7];
+                }
+            }
+        }
+        out
     }
 
     unsafe fn abs(bytes: [i8; SUB]) -> [i8; SUB] {

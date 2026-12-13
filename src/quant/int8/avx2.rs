@@ -1,6 +1,6 @@
 //! The operations of the integer products in AVX2 vectors, a sub-block's 32 values in one.
 
-use super::{Product, Q8Token, SUB, Simd, products_in, quantized};
+use super::{Product, Q8Token, SUB, Signs, Simd, products_in, quantized};
 use crate::gguf::GgmlType;
 use std::arch::x86_64::{
     __m128i, __m256i, _mm_add_epi32, _mm_and_si128, _mm_cvtph_ps, _mm_cvtsi32_si128,
@@ -8,9 +8,10 @@ use std::arch::x86_64::{
     _mm_shuffle_epi32, _mm_srli_epi16, _mm_unpackhi_epi8, _mm_unpacklo_epi8, _mm256_abs_epi8,
     _mm256_add_epi8, _mm256_add_epi16, _mm256_add_epi32, _mm256_and_si256, _mm256_castsi256_si128,
     _mm256_cmpeq_epi8, _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_madd_epi16,
-    _mm256_maddubs_epi16, _mm256_mullo_epi16, _mm256_or_si256, _mm256_set_epi64x, _mm256_set_m128i,
-    _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_set1_epi64x,
-    _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_sign_epi8, _mm256_srli_epi16,
+    _mm256_maddubs_epi16, _mm256_mullo_epi16, _mm256_or_si256, _mm256_sad_epu8, _mm256_set_epi64x,
+    _mm256_set_m128i, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_set1_epi64x,
+    _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_sign_epi8, _mm256_slli_epi64,
+    _mm256_srli_epi16,
 };
 
 /// AVX2, a sub-block's bytes in one vector.
@@ -39,6 +40,24 @@ impl Simd for Avx2 {
     #[target_feature(enable = "avx2")]
     unsafe fn sign(values: __m256i, signs: __m256i) -> __m256i {
         _mm256_sign_epi8(values, signs)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn signs(record: [u8; 8], signs: &Signs) -> __m256i {
+        // SAFETY: the tables hold the 32 bytes read.
+        let (bytes, bits) = unsafe {
+            (
+                _mm256_loadu_si256(signs.bytes.as_ptr().cast()),
+                _mm256_loadu_si256(signs.bits.as_ptr().cast()),
+            )
+        };
+        let picked = _mm256_shuffle_epi8(_mm256_set1_epi64x(i64::from_le_bytes(record)), bytes);
+        let set = _mm256_cmpeq_epi8(_mm256_and_si256(picked, bits), bits);
+        // Each eight weights' count of set signs, odd or even, to the top bit of their last byte.
+        let counts = _mm256_sad_epu8(set, _mm256_setzero_si256());
+        let odd = _mm256_slli_epi64::<63>(counts);
+        _mm256_or_si256(_mm256_or_si256(set, odd), _mm256_set1_epi8(1))
     }
 
     #[inline]
