@@ -1,10 +1,13 @@
-// DeepSeek-V4.1's own kernels: the hyper-connections that carry its residual streams, and the Engram.
+// DeepSeek-V4.1's own kernels: the hyper-connections that carry its residual streams, and the Engram. The kernels
+// every architecture runs, and the templates of those on the tensor cores, which each architecture's file instantiates.
+
+#pragma once
 
 #include <cstddef>
 #include <cuda_fp16.h>
 #include <cstdint>
 
-#include "ampere.cuh"
+#include "architecture.cuh"
 
 // The copies of a token's residual stream.
 constexpr int COPIES = 4;
@@ -1211,7 +1214,6 @@ __device__ __forceinline__ void attend_tiles_block(HeadGroups out, const float* 
                                                    const int* counts, int stride, const float* sinks,
                                                    const float* rotations, int rope, int heads, float scale, int round,
                                                    float* parts, int part, int most_parts) {
-#if __CUDA_ARCH__ >= 800
     using A = TileAttention<Arch>;
     extern __shared__ __align__(16) float sm[];
     A a(sm);
@@ -1282,16 +1284,17 @@ __device__ __forceinline__ void attend_tiles_block(HeadGroups out, const float* 
     } else {
         a.store(out, t, h0, rotations + static_cast<size_t>(t) * rope, A::D - rope, round != 0, acc);
     }
-#endif
 }
 
-extern "C" __global__ void __launch_bounds__(256, 1)
-    attend_tiles(HeadGroups out, const float* queries, const uint16_t* keys, const uint16_t* compressed, int own,
-                 const unsigned* lists, const int* counts, int stride, const float* sinks, const float* rotations,
-                 int rope, int heads, float scale, int round, float* parts, int part, int most_parts) {
-    attend_tiles_block<Ampere>(out, queries, keys, compressed, own, lists, counts, stride, sinks, rotations, rope,
-                               heads, scale, round, parts, part, most_parts);
-}
+#define ATTEND_TILES(Arch)                                                                                       \
+    extern "C" __global__ void __launch_bounds__(256, 1)                                                         \
+        attend_tiles(HeadGroups out, const float* queries, const uint16_t* keys, const uint16_t* compressed,     \
+                     int own, const unsigned* lists, const int* counts, int stride, const float* sinks,          \
+                     const float* rotations, int rope, int heads, float scale, int round, float* parts, int part, \
+                     int most_parts) {                                                                           \
+        attend_tiles_block<Arch>(out, queries, keys, compressed, own, lists, counts, stride, sinks, rotations,   \
+                                 rope, heads, scale, round, parts, part, most_parts);                            \
+    }
 
 // index_scores on the tensor cores for heads 128 wide, f16 in, f32 sums: the queries and keys are e2m1 times powers
 // of two, which f16 holds. Block (256 keys, 32 tokens) of 8 warps, a warp 32 keys held as mma operands, the heads in
@@ -1300,7 +1303,6 @@ template <Architecture Arch>
 __device__ __forceinline__ void index_tiles_block(float* scores, int stride, const float* queries,
                                                   const float* weights, const float* keys, int key_count, int tokens,
                                                   int heads, float scale, int start, int ratio) {
-#if __CUDA_ARCH__ >= 800
     constexpr int D = 128, P = D + 8, TOKENS = 32, KEYS = 256;
     __shared__ __align__(16) uint16_t qs[2][TOKENS * P];
     const int first_token = blockIdx.y * TOKENS, first_key = blockIdx.x * KEYS;
@@ -1412,11 +1414,12 @@ __device__ __forceinline__ void index_tiles_block(float* scores, int stride, con
             }
         }
     }
-#endif
 }
 
-extern "C" __global__ void __launch_bounds__(256, 1)
-    index_tiles(float* scores, int stride, const float* queries, const float* weights, const float* keys,
-                int key_count, int tokens, int heads, float scale, int start, int ratio) {
-    index_tiles_block<Ampere>(scores, stride, queries, weights, keys, key_count, tokens, heads, scale, start, ratio);
-}
+#define INDEX_TILES(Arch)                                                                                        \
+    extern "C" __global__ void __launch_bounds__(256, 1)                                                         \
+        index_tiles(float* scores, int stride, const float* queries, const float* weights, const float* keys,    \
+                    int key_count, int tokens, int heads, float scale, int start, int ratio) {                   \
+        index_tiles_block<Arch>(scores, stride, queries, weights, keys, key_count, tokens, heads, scale, start,  \
+                                ratio);                                                                          \
+    }

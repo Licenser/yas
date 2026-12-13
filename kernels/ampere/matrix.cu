@@ -1,0 +1,17 @@
+// The matrix kernels for Ampere: those of every architecture, and those on its tensor cores.
+
+#include "../ampere.cuh"
+#include "../matrix.cuh"
+
+INT8_PRODUCTS(Ampere, iq2_xxs, Iq2XxsLevels)
+INT8_PRODUCTS(Ampere, iq2_xs, Iq2XsLevels)
+INT8_PRODUCTS(Ampere, iq1_m, Iq1MLevels)
+INT8_PRODUCTS(Ampere, q5_k, Q5KLevels)
+INT8_PRODUCTS(Ampere, q6_k, Q6KLevels)
+INT8_PRODUCTS(Ampere, q8_0, Q8_0Levels)
+
+HALF_PRODUCTS(Ampere, iq2_xxs, Iq2XxsLevels)
+HALF_PRODUCTS(Ampere, iq2_xs, Iq2XsLevels)
+HALF_PRODUCTS(Ampere, iq1_m, Iq1MLevels)
+
+HALF_GEMM(Ampere)

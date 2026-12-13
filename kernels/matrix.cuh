@@ -1,4 +1,7 @@
-// Products of a matrix with tokens: a warp per row, each lane taking every 32nd column.
+// Products of a matrix with tokens: a warp per row, each lane taking every 32nd column. The kernels every
+// architecture runs, and the templates of those on the tensor cores, which each architecture's file instantiates.
+
+#pragma once
 
 #include <cuda_fp16.h>
 
@@ -6,7 +9,7 @@
 #include <cstdint>
 #include <type_traits>
 
-#include "ampere.cuh"
+#include "architecture.cuh"
 
 // The sum of `value` over the warp's lanes, in every lane.
 __device__ __forceinline__ float warp_sum(float value) {
@@ -1041,7 +1044,6 @@ template <Architecture Arch, typename Levels, int TOKENS>
 __device__ __forceinline__ void int8_products(const typename Levels::Block* w, const uint8_t* x,
                                               const unsigned* x_rows, float* out, int rows, int cols,
                                               int first_token, int count) {
-#if __CUDA_ARCH__ >= 800
     constexpr int ROWS = Arch::ROWS, SCALE = Levels::SCALE, SCALES = 128 / SCALE, M_TILES = TOKENS == 32 ? 2 : 4,
                   N_TILES = TOKENS == 32 ? 2 : 4;
     static_assert(ROWS == 128, "the warps' tiles cover 128 rows");
@@ -1164,7 +1166,6 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
             }
         }
     }
-#endif
 }
 
 // Most matrices a launch of the grouped single-token kernels takes.
@@ -1236,13 +1237,6 @@ SINGLE_PRODUCTS(q8_0, Q8_0Levels)
         int8_products<Arch, Levels, 128>(matrices[tile[0]], x, x_rows, out, rows, cols, tile[1], tile[2]);       \
     }
 
-INT8_PRODUCTS(Ampere, iq2_xxs, Iq2XxsLevels)
-INT8_PRODUCTS(Ampere, iq2_xs, Iq2XsLevels)
-INT8_PRODUCTS(Ampere, iq1_m, Iq1MLevels)
-INT8_PRODUCTS(Ampere, q5_k, Q5KLevels)
-INT8_PRODUCTS(Ampere, q6_k, Q6KLevels)
-INT8_PRODUCTS(Ampere, q8_0, Q8_0Levels)
-
 // f16 products of a chunk's tokens on the tensor cores, with each weight's scales folded in.
 
 // Block of 256 threads: each thread converts eight floats of `x` to f16, `n` of them in all.
@@ -1277,7 +1271,6 @@ template <Architecture Arch, typename Levels, int TOKENS>
 __device__ __forceinline__ void half_products(const typename Levels::Block* w, const __half* x,
                                               const unsigned* x_rows, float* out, int rows, int cols,
                                               int first_token, int count) {
-#if __CUDA_ARCH__ >= 800
     constexpr int ROWS = Arch::ROWS, M_TILES = TOKENS == 32 ? 2 : 4, N_TILES = TOKENS == 32 ? 2 : 4;
     static_assert(ROWS == 128, "the warps' tiles cover 128 rows");
     constexpr int STAGED = Levels::STAGED, CHUNKS = STAGED / 8;
@@ -1369,7 +1362,6 @@ __device__ __forceinline__ void half_products(const typename Levels::Block* w, c
             }
         }
     }
-#endif
 }
 
 // Grouped as the int8 kernels are, token `i` of a tile reading f16 row `x_rows[i]` of `x`, or row `i`.
@@ -1386,10 +1378,6 @@ __device__ __forceinline__ void half_products(const typename Levels::Block* w, c
         const int* tile = tiles + 3 * blockIdx.y;                                                                \
         half_products<Arch, Levels, 128>(matrices[tile[0]], x, x_rows, out, rows, cols, tile[1], tile[2]);       \
     }
-
-HALF_PRODUCTS(Ampere, iq2_xxs, Iq2XxsLevels)
-HALF_PRODUCTS(Ampere, iq2_xs, Iq2XsLevels)
-HALF_PRODUCTS(Ampere, iq1_m, Iq1MLevels)
 
 // Dense f16 products: each matrix decoded to f16 once, then multiplied with all the tokens.
 
@@ -1445,7 +1433,6 @@ __device__ __forceinline__ int swizzled_32(int r, int c) {
 template <Architecture Arch>
 __device__ __forceinline__ void half_gemm_block(const __half* w, const __half* x, float* out, int rows, int cols,
                                                 int tokens) {
-#if __CUDA_ARCH__ >= 800
     // Stages of the ring of tiles in shared memory, halves in each tile, and chunks of it each thread copies.
     constexpr int GEMM_STAGES = Arch::STAGES, TILE = 128 * 32, COPIES = 128 * 4 / 128;
     // Tiles of tokens the blocks walk the rows' tiles with at once, so L2 keeps the tiles they share.
@@ -1560,10 +1547,10 @@ __device__ __forceinline__ void half_gemm_block(const __half* w, const __half* x
             }
         }
     }
-#endif
 }
 
-extern "C" __global__ void __launch_bounds__(128, 2) half_gemm(const __half* w, const __half* x, float* out, int rows,
-                                                                 int cols, int tokens) {
-    half_gemm_block<Ampere>(w, x, out, rows, cols, tokens);
-}
+#define HALF_GEMM(Arch)                                                                                          \
+    extern "C" __global__ void __launch_bounds__(128, 2)                                                         \
+        half_gemm(const __half* w, const __half* x, float* out, int rows, int cols, int tokens) {                \
+        half_gemm_block<Arch>(w, x, out, rows, cols, tokens);                                                    \
+    }

@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::gpu::{Buffer, Gpu, GpuError};
+use crate::gpu::{Architecture, Buffer, Gpu, GpuError, Modules};
 use crate::tokens::Position;
 use cudarc::driver::sys::CUfunction_attribute;
 use cudarc::driver::{
@@ -12,8 +12,12 @@ use cudarc::driver::{
 };
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// The kernels of `kernels/deepseek.cu`, compiled by the build script.
-const DEEPSEEK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/deepseek.fatbin"));
+/// The kernels of `kernels/deepseek.cuh`, compiled from `kernels/<architecture>/deepseek.cu` by the
+/// build script.
+const DEEPSEEK: Modules = Modules {
+    ampere: include_bytes!(concat!(env!("OUT_DIR"), "/ampere/deepseek.fatbin")),
+    turing: include_bytes!(concat!(env!("OUT_DIR"), "/turing/deepseek.fatbin")),
+};
 
 /// The copies of a token's residual stream the kernels are written for.
 pub const COPIES: usize = 4;
@@ -141,12 +145,18 @@ pub struct Kernels<'g> {
     candidate_blocks: CudaFunction,
     key_lists: CudaFunction,
     halves: CudaFunction,
-    attend_tiles: CudaFunction,
-    index_tiles: CudaFunction,
-    /// Whether the GPU gives `attend_tiles` its shared memory, and so runs the tensor core kernels.
-    tiles: bool,
+    /// The kernels on the tensor cores, where the GPU's module holds them and gives `attend_tiles`
+    /// its shared memory.
+    tiles: Option<Tiles>,
     /// A one for each token of the longest pass so far.
     ones: Mutex<Arc<Buffer<f32>>>,
+}
+
+/// The kernels on the tensor cores.
+#[derive(Debug)]
+struct Tiles {
+    attend: CudaFunction,
+    index: CudaFunction,
 }
 
 /// The index keys a run of tokens sees: each token those of the groups done by its own token.
@@ -273,15 +283,20 @@ impl<'g> Kernels<'g> {
     ///
     /// [`GpuError::Driver`] when CUDA cannot load them.
     pub fn new(gpu: &'g Gpu) -> Result<Self, GpuError> {
-        let module = gpu.module(DEEPSEEK)?;
+        let module = gpu.module(&DEEPSEEK)?;
         let load = |name: &str| module.load_function(name);
-        let attend_tiles = load("attend_tiles")?;
-        let tiles = attend_tiles
-            .set_attribute(
+        // Only the Ampere module holds the kernels on the tensor cores.
+        let tiles = if gpu.architecture() == Architecture::Ampere {
+            let attend = load("attend_tiles")?;
+            let room = attend.set_attribute(
                 CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                 TILE_BYTES.cast_signed(),
-            )
-            .is_ok();
+            );
+            let index = load("index_tiles")?;
+            room.is_ok().then_some(Tiles { attend, index })
+        } else {
+            None
+        };
         Ok(Self {
             gpu,
             hyper_post_parts: load("hyper_post_parts")?,
@@ -309,8 +324,6 @@ impl<'g> Kernels<'g> {
             candidate_blocks: load("candidate_blocks")?,
             key_lists: load("key_lists")?,
             halves: load("halves")?,
-            attend_tiles,
-            index_tiles: load("index_tiles")?,
             tiles,
             ones: Mutex::new(Arc::new(gpu.upload(&[1.0])?)),
         })
@@ -516,7 +529,9 @@ impl<'g> Kernels<'g> {
         let [key_count, tokens, start, ratio] = seen.args();
         let stride = int(seen.keys);
         let (count, dim) = (int(heads.count), int(heads.dim));
-        if self.tiles && heads.dim == INDEX_TILE_DIMS {
+        if let Some(tiles) = &self.tiles
+            && heads.dim == INDEX_TILE_DIMS
+        {
             let config = LaunchConfig {
                 grid_dim: (
                     u32::try_from(seen.keys.div_ceil(INDEX_TILE_KEYS)).expect("blocks fit in u32"),
@@ -527,7 +542,7 @@ impl<'g> Kernels<'g> {
                 block_dim: (THREADS, 1, 1),
                 shared_mem_bytes: 0,
             };
-            let mut launch = self.gpu.launcher(&self.index_tiles);
+            let mut launch = self.gpu.launcher(&tiles.index);
             launch.arg(&mut scores).arg(&stride).arg(queries);
             launch.arg(weights).arg(keys).arg(&key_count);
             launch.arg(&tokens).arg(&count).arg(&heads.scale);
@@ -847,7 +862,7 @@ impl<'g> Kernels<'g> {
 
     /// Whether `attend_tiles` takes heads of `heads`, and so reads the compressed rows in f16.
     pub(crate) fn in_tiles(&self, heads: Heads) -> bool {
-        self.tiles && heads.dim == TILE_DIMS && heads.count.is_multiple_of(TILE_HEADS)
+        self.tiles.is_some() && heads.dim == TILE_DIMS && heads.count.is_multiple_of(TILE_HEADS)
     }
 
     /// The keys a block of `attend_tiles` takes of a token's: parts of [`PART_KEYS`] when all of
@@ -919,7 +934,8 @@ impl<'g> Kernels<'g> {
         let stream = Arc::clone(outs[0].stream());
         let (out, written) = HeadGroups::of(outs.iter_mut().map(|g| &mut **g), per_group, &stream);
         let null = 0_u64;
-        let mut launch = self.gpu.launcher(&self.attend_tiles);
+        let tiles = (self.tiles.as_ref()).expect("attend_tiles on the GPU");
+        let mut launch = self.gpu.launcher(&tiles.attend);
         launch.arg(&out).arg(queries).arg(&rows);
         match keys.compressed {
             Some(CompressedRows::Halves(compressed)) => launch.arg(compressed),
