@@ -1,4 +1,4 @@
-use super::{from_bytes, greedy, replay, to_bytes};
+use super::{Logits, from_bytes, greedy, replay, to_bytes};
 use crate::deepseek41::fixture::Reference;
 use crate::deepseek41::model::Model;
 use crate::tokens::{TokenCount, TokenId};
@@ -29,13 +29,41 @@ fn a_models_own_greedy_answer_replays_in_agreement_at_every_step() {
     let prompt = prompt(&Reference::open("model.gguf"));
     let answer = greedy(&model, &prompt, TokenCount(6));
     assert_eq!(answer.len(), 6);
-    let replayed = replay(&model, &prompt, &answer);
+    let replayed = replay(&model, &prompt, &answer, Logits::Skip).unwrap();
     assert_eq!(replayed.steps.len(), answer.len());
     assert_eq!(replayed.agreed, TokenCount(6));
+    assert_eq!(replayed.hashes, [0_u64; 0]);
     let mut elsewhere = answer.clone();
     elsewhere[0] = TokenId(answer[0].0.checked_sub(1).unwrap_or(1));
-    let replayed = replay(&model, &prompt, &elsewhere);
+    let replayed = replay(&model, &prompt, &elsewhere, Logits::Skip).unwrap();
     assert!(replayed.agreed.0 < 6, "{:?}", replayed.agreed);
+}
+
+/// Replays of one answer hash the same logits after the prompt and after every step; an answer that
+/// differs at a token hashes as the first did up to that token's step, and otherwise from there.
+#[test]
+fn replays_hash_the_logits_after_the_prompt_and_after_every_step() {
+    let tiny = Reference::open("tiny.gguf");
+    let model = Model::load(
+        tiny.gguf(),
+        tiny.config(),
+        &[],
+        Readers::default(),
+        TokenCount(64),
+        None,
+    );
+    let model = model.unwrap();
+    let prompt = prompt(&Reference::open("model.gguf"));
+    let answer = greedy(&model, &prompt, TokenCount(6));
+    let first = replay(&model, &prompt, &answer, Logits::Hash(&[])).unwrap();
+    assert_eq!(first.hashes.len(), 1 + answer.len());
+    let again = replay(&model, &prompt, &answer, Logits::Hash(&[])).unwrap();
+    assert_eq!(again.hashes, first.hashes);
+    let mut elsewhere = answer.clone();
+    elsewhere[3] = TokenId(answer[3].0.checked_sub(1).unwrap_or(1));
+    let other = replay(&model, &prompt, &elsewhere, Logits::Hash(&[])).unwrap();
+    assert_eq!(other.hashes[..4], first.hashes[..4]);
+    assert_ne!(other.hashes[4], first.hashes[4]);
 }
 
 proptest! {

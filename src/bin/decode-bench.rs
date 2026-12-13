@@ -15,7 +15,7 @@ use yas::gguf::{Gguf, GgufError};
 use yas::gpu::{Gpu, GpuError};
 use yas::openai::{Content, Message};
 use yas::prompt::{PromptError, Prompter, PrompterError};
-use yas::replay::{from_bytes, greedy, replay, to_bytes};
+use yas::replay::{Logits, from_bytes, greedy, replay, to_bytes};
 use yas::threads::{self, ThreadsError};
 use yas::tokenizer::{Tokenizer, TokenizerError};
 use yas::tokens::TokenCount;
@@ -166,7 +166,7 @@ fn run(cli: &Cli) -> Result<(), BenchError> {
     };
     let (mut ms, mut agreed) = (0.0, 0);
     for repeat in 1..=cli.repeat {
-        let replayed = replay(&model, &prompt, &answer);
+        let replayed = replay(&model, &prompt, &answer, Logits::Skip)?;
         let read = prompt.len() as f64 / replayed.prompt.as_secs_f64();
         let decode: f64 = replayed.steps.iter().map(|step| step.as_secs_f64()).sum();
         let per_token = 1000.0 * decode / replayed.steps.len() as f64;

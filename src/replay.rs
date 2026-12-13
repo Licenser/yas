@@ -5,7 +5,9 @@
 mod tests;
 
 use crate::deepseek41::model::Model;
+use crate::gpu::{Gpu, GpuError};
 use crate::tokens::{TokenCount, TokenId};
+use std::hash::{DefaultHasher, Hasher};
 use std::time::{Duration, Instant};
 
 /// The times a replay of an answer took, and how often the model's own pick was the answer's.
@@ -17,6 +19,17 @@ pub struct Replay {
     pub steps: Vec<Duration>,
     /// Steps whose greedy pick is the answer's token.
     pub agreed: TokenCount,
+    /// When the replay hashed them, a hash of the logits after the prompt, then after each step.
+    pub hashes: Vec<u64>,
+}
+
+/// Whether a replay hashes the logits, between the timed passes.
+#[derive(Clone, Copy, Debug)]
+pub enum Logits<'a> {
+    /// Hashes them once these GPUs finished all their work, copies of experts included, so that
+    /// where a step runs each expert does not hang on how fast its copies went.
+    Hash(&'a [Gpu]),
+    Skip,
 }
 
 /// The model's greedy answer to `prompt`, `count` tokens long, past any end of text.
@@ -41,27 +54,56 @@ pub fn greedy(model: &Model, prompt: &[TokenId], count: TokenCount) -> Vec<Token
 
 /// Reads `prompt` in one pass, then feeds each token of `answer` alone, timing each.
 ///
+/// # Errors
+///
+/// [`GpuError::Driver`] when a GPU cannot finish its work for a hash.
+///
 /// # Panics
 ///
 /// As [`Model::forward`].
-#[must_use]
-pub fn replay(model: &Model, prompt: &[TokenId], answer: &[TokenId]) -> Replay {
+pub fn replay(
+    model: &Model,
+    prompt: &[TokenId],
+    answer: &[TokenId],
+    logits: Logits,
+) -> Result<Replay, GpuError> {
+    let mut hashes = Vec::new();
+    let mut note = |of: &[f32]| match logits {
+        Logits::Hash(gpus) => {
+            gpus.iter().try_for_each(Gpu::synchronize)?;
+            hashes.push(hash(of));
+            Ok(())
+        }
+        Logits::Skip => Ok::<_, GpuError>(()),
+    };
     let mut sequence = model.sequence();
     let start = Instant::now();
-    let mut logits = model.forward(prompt, &mut sequence);
+    let mut last = model.forward(prompt, &mut sequence);
     let read = start.elapsed();
+    note(&last)?;
     let (mut steps, mut agreed) = (Vec::with_capacity(answer.len()), 0);
     for &token in answer {
-        agreed += u32::from(best(&logits) == token);
+        agreed += u32::from(best(&last) == token);
         let start = Instant::now();
-        logits = model.forward(&[token], &mut sequence);
+        last = model.forward(&[token], &mut sequence);
         steps.push(start.elapsed());
+        note(&last)?;
     }
-    Replay {
+    Ok(Replay {
         prompt: read,
         steps,
         agreed: TokenCount(agreed),
+        hashes,
+    })
+}
+
+/// A hash of every logit's bits, which tells apart runs that compute different logits.
+fn hash(logits: &[f32]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for logit in logits {
+        hasher.write_u32(logit.to_bits());
     }
+    hasher.finish()
 }
 
 /// The token of the highest logit.
