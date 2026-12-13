@@ -8,6 +8,8 @@ use crate::gpu::{Freed, Gpu, GpuError, LANDED, Spare};
 use crate::probes;
 use cudarc::driver::sys::{self, CUstreamCaptureMode};
 use cudarc::driver::{CudaContext, CudaEvent, CudaStream, DriverError, PinnedHostSlice};
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::{fmt, mem, ptr};
 
@@ -46,6 +48,9 @@ pub(super) struct Capture {
     held: Mutex<Option<Held>>,
     /// A stream that allocates the memory a capture's work uses, outside the capture.
     pub(super) allocating: Arc<CudaStream>,
+    /// Whether work may be captured, for tests to compare work captured and queued.
+    #[cfg(test)]
+    on: AtomicBool,
 }
 
 impl Capture {
@@ -53,6 +58,8 @@ impl Capture {
         Ok(Self {
             held: Mutex::default(),
             allocating: context.new_stream()?,
+            #[cfg(test)]
+            on: AtomicBool::new(true),
         })
     }
 }
@@ -179,7 +186,17 @@ impl Gpu {
     /// Whether work may be captured: not while a tracer times the work on the GPU.
     #[must_use]
     pub fn captures(&self) -> bool {
+        #[cfg(test)]
+        if !self.capture.on.load(Ordering::Relaxed) {
+            return false;
+        }
         !probes::gpu_timing()
+    }
+
+    /// Lets work be captured or not.
+    #[cfg(test)]
+    pub(crate) fn set_captures(&self, captures: bool) {
+        self.capture.on.store(captures, Ordering::Relaxed);
     }
 
     /// Runs `work`, whose work on the GPU's stream goes into `graph`, to be launched by

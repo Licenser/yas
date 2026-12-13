@@ -20,7 +20,9 @@ use crate::deepseek41::moe::{
 };
 use crate::deepseek41::profile::Profile;
 use crate::gguf::Gguf;
-use crate::gpu::{Arena, Buffer, Bytes, CopyMemory, Gpu, GpuError, Lane, Marker, SPAN_ALIGN};
+use crate::gpu::{
+    Arena, Buffer, Bytes, CopyMemory, Gpu, GpuError, Graph, Lane, Marker, SPAN_ALIGN,
+};
 use crate::matrix::{Matrix, Resident};
 use crate::ops::rms_norm;
 use crate::probes;
@@ -33,7 +35,7 @@ use rayon::prelude::*;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 use std::mem;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// A DeepSeek-V4.1 model: the weights it multiplies read from its GGUF files once, into memory
@@ -73,6 +75,8 @@ struct OnGpu<'a> {
     norm: Buffer<f32>,
     eps: f32,
     copies: Mutex<Copies<'a>>,
+    /// Per block, its work up to its routes for a single token, captured.
+    graphs: Mutex<Vec<Graph>>,
 }
 
 /// GPU memory for the streamed experts: those of a layer and of the layer after copied ahead,
@@ -331,6 +335,7 @@ impl<'a> OnGpu<'a> {
                 routed: CopyMemory::new(gpu, bytes[1])?,
                 kept: None,
             }),
+            graphs: Mutex::new(blocks.iter().map(|_| Graph::default()).collect()),
         })
     }
 }
@@ -1313,7 +1318,8 @@ impl<'a> Model<'a> {
         } = &mut *copies;
         let (mut done, lane) = done(copies_kept.as_mut())?;
         let mut looked_up = LookedUp::new(gpu, &self.blocks, hashes, lane);
-        let mut layers = Layers::new(on_gpu, &self.blocks);
+        let captures = tokens.len() == 1 && ahead == 0 && gpu.captures();
+        let mut layers = Layers::new(on_gpu, &self.blocks, captures);
         for (i, (block, [attention_norm, _])) in self.blocks.iter().zip(&on_gpu.norms).enumerate() {
             let tail = reaching(&self.config, block.layer, ahead);
             if tail == 0 {
@@ -1615,15 +1621,27 @@ impl Block<'_> {
     }
 }
 
-/// A pass's blocks on the GPU of `on_gpu`, run in turn.
+/// A pass's blocks on the GPU of `on_gpu`, run in turn; where the pass captures, each block's work
+/// up to its routes goes into its graph while the block before waits for its routes, and is
+/// launched once that block's work is queued.
 struct Layers<'p, 'a> {
     on_gpu: &'p OnGpu<'a>,
     blocks: &'p [Block<'a>],
+    /// Each block's graph, where the pass captures.
+    graphs: Option<MutexGuard<'p, Vec<Graph>>>,
+    /// The next block's work up to its routes, captured into its graph.
+    captured: Option<Started<'a>>,
 }
 
 impl<'p, 'a> Layers<'p, 'a> {
-    fn new(on_gpu: &'p OnGpu<'a>, blocks: &'p [Block<'a>]) -> Self {
-        Self { on_gpu, blocks }
+    fn new(on_gpu: &'p OnGpu<'a>, blocks: &'p [Block<'a>], captures: bool) -> Self {
+        let graphs = (on_gpu.graphs.lock()).unwrap_or_else(PoisonError::into_inner);
+        Self {
+            on_gpu,
+            blocks,
+            graphs: captures.then_some(graphs),
+            captured: None,
+        }
     }
 
     /// Runs block `i` on `streams`, after `last` is added to them; gives the experts' output and
@@ -1643,8 +1661,31 @@ impl<'p, 'a> Layers<'p, 'a> {
         streamed: Option<Streamed>,
     ) -> Result<(Pending, Vec<ExpertId>), GpuError> {
         let (on_gpu, block) = (self.on_gpu, &self.blocks[i]);
-        let (output, c) = (last.output.as_deref(), &last.coefficients);
-        let started = block.start_on_gpu(on_gpu, streams, output, c, start, memory, handoff)?;
+        let gpu = on_gpu.kernels.gpu;
+        let started =
+            if let (Some(started), Some(graphs)) = (self.captured.take(), &mut self.graphs) {
+                gpu.launch(&mut graphs[i])?;
+                started
+            } else {
+                let (output, c) = (last.output.as_deref(), &last.coefficients);
+                block.start_on_gpu(on_gpu, streams, output, c, start, memory, handoff)?
+            };
+        if let (Some(graphs), Some(following)) = (&mut self.graphs, self.blocks.get(i + 1)) {
+            // An engram's step adds the output to the streams ahead of its block.
+            let output = match following.engram {
+                Some(_) => None,
+                None => Some(
+                    started
+                        .experts
+                        .output()
+                        .expect("a single token's shared expert"),
+                ),
+            };
+            let (output, c) = (output.map(|o| &**o), &started.mixes);
+            let work =
+                || following.start_on_gpu(on_gpu, streams, output, c, start, memory, handoff);
+            self.captured = Some(gpu.capture(&mut graphs[i + 1], work)?);
+        }
         block.finish_on_gpu(on_gpu, started, streamed)
     }
 }

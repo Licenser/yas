@@ -324,6 +324,25 @@ fn a_model_on_the_gpu_gives_the_references_logits() {
     assert_close(&got, &ends(&want, &chunks), 4e-6, "chunked");
 }
 
+/// Single tokens on the GPU, each block's work up to its routes captured into a graph, give the
+/// logits of the same work queued directly, bit for bit.
+#[test]
+fn single_tokens_through_graphs_give_the_logits_of_their_work_queued() {
+    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
+    let tiny = Reference::open("tiny.gguf");
+    let (gpus, readers) = (std::slice::from_ref(&gpu), Readers::default());
+    // Short passes, so the keys' rows grow within the captures.
+    let pass = TokenCount(4);
+    let model = Model::load(tiny.gguf(), tiny.config(), gpus, readers, pass, None).unwrap();
+    let tokens = tokens(&Reference::open("model.gguf"));
+    // Captured first, while the memory the passes free is new to the model.
+    let captured = logits(&model, &tokens, &[1; TOKENS]);
+    assert!(format!("{model:?}").contains("captured: true"), "captured");
+    gpu.set_captures(false);
+    let queued = logits(&model, &tokens, &[1; TOKENS]);
+    assert!(bits(&captured) == bits(&queued), "the same logits");
+}
+
 /// On the GPU, where a chunk's earlier passes stop before the last block, a sequence taken back
 /// to a mark goes on as one that stopped there: to a mark inside a group after a detour past the
 /// window, to the earlier of two marks, and to a mark before its first token.
