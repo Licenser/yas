@@ -1,5 +1,7 @@
-// The stats: asks the server what it has counted and measured, and draws it while it is shown.
+// The stats: asks the server what it has counted and measured and where its experts are, and
+// draws it while it is shown.
 import { lineChart, meter } from "./charts.js";
+import { heatmap } from "./experts.js";
 import { KEY, Refused, Server } from "./server.js";
 
 // The pause between two looks at the stats, in milliseconds.
@@ -90,9 +92,17 @@ const drawPrompt = lineChart(document.getElementById("prompt"), {
   format: whole,
 });
 
+const drawExperts = heatmap(document.getElementById("experts"), choose);
+
 // The stats drawn last, and the answers and width the charts were drawn for.
 let last = null;
 let charted = "";
+// The heat the experts are asked by, none until one is chosen; the telling and heat they were
+// asked for last, the experts that gave, and the experts and width the heatmap was drawn for.
+let heat = null;
+let asked = "";
+let experts = null;
+let placed = "";
 
 // Draws what the server has counted and measured.
 function draw(stats) {
@@ -160,6 +170,14 @@ function draw(stats) {
   memory.replaceChildren(memoryTitle, ...rows);
 }
 
+// Draws the experts when they or the view's width are new.
+function place() {
+  const mark = `${experts?.version} ${experts?.heat} ${view.clientWidth}`;
+  if (mark === placed) return;
+  placed = mark;
+  drawExperts(experts);
+}
+
 function say(text) {
   notice.textContent = text;
   notice.hidden = !text;
@@ -175,7 +193,15 @@ async function look() {
   if (looking || view.hidden || document.visibilityState !== "visible") return;
   looking = true;
   try {
-    draw(await server.stats());
+    const stats = await server.stats();
+    draw(stats);
+    // The experts are asked for when the engine has told of them anew, or by another heat.
+    const told = `${stats.experts_version} ${heat}`;
+    if (told !== asked) {
+      experts = await server.experts(heat);
+      asked = told;
+    }
+    place();
     say("");
   } catch (error) {
     const unkeyed = error instanceof Refused && error.status === 401;
@@ -189,6 +215,14 @@ function wake() {
   if (next === null) look();
 }
 
+// Asks for the experts by `chosen` at once; a look under way is followed by one that does.
+function choose(chosen) {
+  heat = chosen;
+  if (looking) return;
+  clearTimeout(next);
+  look();
+}
+
 addEventListener("hashchange", wake);
 document.addEventListener("visibilitychange", wake);
 // The view's width is known once it is shown: the charts are drawn for it then, and anew
@@ -197,5 +231,6 @@ new ResizeObserver(() => {
   if (view.hidden) return;
   if (last) draw(last);
   else for (const blank of [drawDecode, drawPrompt]) blank([], null);
+  place();
 }).observe(view);
 wake();

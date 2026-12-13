@@ -1,5 +1,5 @@
-// What the page asks of the server: its model, an answer as it is written, a text's HTML, and
-// its stats.
+// What the page asks of the server: its model, an answer as it is written, a text's HTML, its
+// stats and its experts.
 
 // Where the browser keeps the API key between visits.
 export const KEY = "yas-key";
@@ -44,6 +44,12 @@ export class Server {
   // What the engine has counted and measured of its answers.
   async stats() {
     return (await this.ask("/api/stats")).json();
+  }
+
+  // Where the engine's experts are and how hot, by `heat` when one is named.
+  async experts(heat) {
+    const by = heat ? `?heat=${encodeURIComponent(heat)}` : "";
+    return (await this.ask(`/api/experts${by}`)).json();
   }
 
   // The HTML of a markdown text.

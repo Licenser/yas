@@ -11,6 +11,13 @@
   --track: #cce3fd;
   --axis: #c2c2c2;
   --code: #f0f0f0;
+  --heat-0: #ebebeb;
+  --heat-1: #cce3fd;
+  --heat-2: #9dc8f7;
+  --heat-3: #6aabf1;
+  --heat-4: #338ced;
+  --heat-5: #1b64be;
+  --heat-6: #0e3d7e;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -25,6 +32,13 @@
     --track: #0e3d7e;
     --axis: #474747;
     --code: #242424;
+    --heat-0: #2a2a2a;
+    --heat-1: #0e3d7e;
+    --heat-2: #1757ac;
+    --heat-3: #2370cd;
+    --heat-4: #338ced;
+    --heat-5: #84b9f3;
+    --heat-6: #cce3fd;
   }
 }
 
@@ -354,7 +368,8 @@ button[type="submit"] {
 .stats > * {
   width: 100%;
   max-width: 1200px;
-  margin: 0 auto;
+  margin: 0;
+  justify-self: center;
 }
 
 .stats .notice {
@@ -542,6 +557,103 @@ button[type="submit"] {
   border-bottom: 1px solid var(--line);
   text-align: left;
   white-space: nowrap;
+}
+
+/* The experts' heatmap: a cell takes the colour of its step of the scale, more picks standing
+   further from the surface. */
+.heat__scroll {
+  overflow-x: auto;
+}
+
+/* The picture's focus ring lies inside it, where its scrolling box leaves the ring whole. */
+.heat__scroll > :focus-visible {
+  outline-offset: -2px;
+}
+
+.heat__cells {
+  shape-rendering: crispEdges;
+}
+
+.heat__step--0 {
+  fill: var(--heat-0);
+}
+
+.heat__step--1 {
+  fill: var(--heat-1);
+}
+
+.heat__step--2 {
+  fill: var(--heat-2);
+}
+
+.heat__step--3 {
+  fill: var(--heat-3);
+}
+
+.heat__step--4 {
+  fill: var(--heat-4);
+}
+
+.heat__step--5 {
+  fill: var(--heat-5);
+}
+
+.heat__step--6 {
+  fill: var(--heat-6);
+}
+
+.heat__name {
+  fill: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.heat__mark {
+  fill: none;
+  stroke: var(--ink);
+  stroke-width: 1.5;
+}
+
+.heat__legend,
+.heat__heats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
+.heat__legend {
+  margin-bottom: 10px;
+}
+
+.heat__key {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.heat__swatch {
+  flex: none;
+}
+
+.heat__heats {
+  gap: 6px;
+  margin-left: auto;
+}
+
+.heat__heat {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 8px;
+  font-size: 12px;
+}
+
+.heat__heat[aria-pressed="true"] {
+  border-color: var(--ink);
+  background: var(--ink);
+  color: var(--plane);
 }
 
 /* A meter list: a name, a bar and a figure to each row, the bars aligned. */

@@ -19,13 +19,14 @@ use cudarc::driver::{CudaSlice, CudaView};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::{io, mem, ptr};
 
 /// An expert's index within its layer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[serde(transparent)]
 pub struct ExpertId(pub usize);
 
 /// How often an expert was picked.
@@ -181,6 +182,8 @@ pub struct Moe<'a> {
     cached: Vec<Option<Cached<'a>>>,
     /// Each expert's picks since they were last taken.
     picked: Vec<AtomicU32>,
+    /// Each expert's picks taken so far.
+    taken: Vec<AtomicU64>,
     /// The bonus that steers a single token's picks to the experts on its GPU, if any.
     bonus: Option<ExpertBonus>,
 }
@@ -961,6 +964,7 @@ impl<'a> Moe<'a> {
             router,
             cached: experts.iter().map(|_| None).collect(),
             picked: experts.iter().map(|_| AtomicU32::new(0)).collect(),
+            taken: experts.iter().map(|_| AtomicU64::new(0)).collect(),
             experts,
             shared,
             bonus: None,
@@ -975,8 +979,38 @@ impl<'a> Moe<'a> {
     /// How often each expert was picked since the last call.
     #[must_use]
     pub fn take_picks(&self) -> Vec<Picks> {
-        let taken = |picked: &AtomicU32| Picks(picked.swap(0, Ordering::Relaxed));
-        self.picked.iter().map(taken).collect()
+        let taken = |(picked, taken): (&AtomicU32, &AtomicU64)| {
+            let picks = picked.swap(0, Ordering::Relaxed);
+            taken.fetch_add(u64::from(picks), Ordering::Relaxed);
+            Picks(picks)
+        };
+        self.picked.iter().zip(&self.taken).map(taken).collect()
+    }
+
+    /// Each expert's share of the layer's picks since the layer was loaded, none in a layer
+    /// without picks.
+    #[must_use]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a layer's picks stay far below 2^53"
+    )]
+    pub fn picked(&self) -> Vec<f64> {
+        let picks = |(picked, taken): (&AtomicU32, &AtomicU64)| {
+            taken.load(Ordering::Relaxed) + u64::from(picked.load(Ordering::Relaxed))
+        };
+        let picks: Vec<u64> = self.picked.iter().zip(&self.taken).map(picks).collect();
+        let total: u64 = picks.iter().sum();
+        let share = |picks: &u64| match total {
+            0 => 0.0,
+            total => *picks as f64 / total as f64,
+        };
+        picks.iter().map(share).collect()
+    }
+
+    /// The cache GPU that keeps a copy of expert `id`, when one does.
+    #[must_use]
+    pub fn cached_on(&self, id: ExpertId) -> Option<&'a Gpu> {
+        self.cached[id.0].as_ref().map(|cached| cached.kernels.gpu)
     }
 
     /// Every token's picks of `routes`, as [`picks`] lists them, each expert's counted: a single

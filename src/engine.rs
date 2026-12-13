@@ -392,20 +392,20 @@ fn position(tokens: usize) -> Position {
 
 /// Answers the jobs of `queue` in turn until every handle on the engine has gone; `context` bounds
 /// a job's prompt and answer together, `learned` learns each answer's picks, and `watch` is told
-/// what each answer came to.
+/// what each answer came to, with the model as the answer left it.
 pub fn serve(
     queue: Receiver<Job>,
     model: &mut Model,
     tokenizer: &Tokenizer,
     context: TokenCount,
     mut learned: Option<Learned>,
-    mut watch: impl FnMut(&Answered),
+    mut watch: impl FnMut(&Answered, &Model),
 ) {
     let mut conversation = Conversation::new(model);
     for job in queue {
         let learned = learned.as_mut();
         let answered = answer(job, model, &mut conversation, tokenizer, context, learned);
-        watch(&answered);
+        watch(&answered, model);
     }
 }
 

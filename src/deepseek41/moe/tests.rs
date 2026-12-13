@@ -1474,4 +1474,35 @@ proptest! {
         prop_assert_eq!(moe.take_picks(), twice);
         prop_assert_eq!(moe.take_picks(), vec![Picks(0); moe.experts.len()]);
     }
+
+    /// A layer's shares of its picks since it was loaded are those of all its passes, whether
+    /// their counts were taken or wait to be: the stats tell them beside a profile that takes
+    /// the counts after every answer.
+    #[test]
+    fn picks_stay_in_the_shares_since_the_load_once_taken(
+        first in vec(-3.0_f32..3.0, 64..=6 * 64),
+        second in vec(-3.0_f32..3.0, 64..=6 * 64),
+        i in 0_usize..8,
+    ) {
+        let tiny = Reference::open("tiny.gguf");
+        let moe = layer(&tiny, &tiny.config(), i);
+        prop_assert_eq!(moe.picked(), vec![0.0; moe.experts.len()]);
+        let mut counts = vec![0_u32; moe.experts.len()];
+        let mut pass = |x: &[f32]| {
+            let x = &x[..x.len() / 64 * 64];
+            let each = if x.len() == 64 { SINGLE.0 } else { 1 };
+            for choice in moe.router.route(x).iter().flatten() {
+                counts[choice.expert.0] += each;
+            }
+            moe.apply(x, &mut vec![0.0; x.len()]);
+        };
+        pass(&first);
+        let _ = moe.take_picks();
+        pass(&second);
+        let total: u32 = counts.iter().sum();
+        let shares: Vec<f64> = (counts.iter())
+            .map(|count| f64::from(*count) / f64::from(total))
+            .collect();
+        prop_assert_eq!(moe.picked(), shares);
+    }
 }

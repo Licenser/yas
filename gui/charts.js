@@ -1,4 +1,5 @@
-// Charts drawn as SVG: a line of one series with a table of its points, and a meter.
+// Charts drawn as SVG: a line of one series with a table of its points, a meter, and the
+// elements a chart is made of.
 const SVG = "http://www.w3.org/2000/svg";
 // A line chart's height, and the room around its plot for its labels, in pixels.
 const HEIGHT = 190;
@@ -10,7 +11,7 @@ const COMPACT = new Intl.NumberFormat("en", { notation: "compact", maximumFracti
 const tenth = (length) => Math.round(length * 10) / 10;
 
 // An SVG element `name` of class `cls` with `attributes`.
-function svg(name, cls, attributes = {}) {
+export function svg(name, cls, attributes = {}) {
   const made = document.createElementNS(SVG, name);
   made.setAttribute("class", cls);
   for (const [key, value] of Object.entries(attributes)) made.setAttribute(key, value);
@@ -18,7 +19,7 @@ function svg(name, cls, attributes = {}) {
 }
 
 // An HTML element `name` of class `cls` that reads `text`.
-function html(name, cls = "", text = "") {
+export function html(name, cls = "", text = "") {
   const made = document.createElement(name);
   made.className = cls;
   made.textContent = text;
@@ -26,7 +27,7 @@ function html(name, cls = "", text = "") {
 }
 
 // A line of `text` in a chart at `x`, centred on `y` and anchored at its `anchor`.
-function label(cls, x, y, text, anchor) {
+export function label(cls, x, y, text, anchor) {
   const place = { x: tenth(x), y: tenth(y), dy: "0.32em", "text-anchor": anchor };
   const made = svg("text", cls, place);
   made.textContent = text;

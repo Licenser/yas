@@ -1,16 +1,21 @@
-//! What the engine counts and measures of its answers, for the stats page.
+//! What the engine counts and measures of its answers, and where its experts are, for the stats
+//! page.
 
+#[cfg(test)]
+pub(crate) mod fixture;
 #[cfg(test)]
 mod tests;
 
+use crate::deepseek41::model::{Model, Place};
+use crate::deepseek41::moe::ExpertId;
 use crate::generate::{Answered, Span};
 use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::openai::FinishReason;
 use crate::tokens::TokenCount;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How many of the latest answers the board keeps one by one.
@@ -225,6 +230,193 @@ fn field(text: &str, name: &str) -> Option<Bytes> {
     kib.checked_mul(1 << 10).map(Bytes)
 }
 
+/// A number of experts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct ExpertCount(pub usize);
+
+/// A share in parts of a million.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(transparent)]
+pub struct PartsPerMillion(pub u32);
+
+impl PartsPerMillion {
+    /// The nearest to `share`, which goes from 0 to 1.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a share from 0 to 1 gives a part from 0 to a million"
+    )]
+    fn of(share: f64) -> Self {
+        Self((share.clamp(0.0, 1.0) * 1e6).round() as u32)
+    }
+}
+
+/// How often the engine has told the board of its experts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct Telling(pub u64);
+
+/// What an expert's heat is taken from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Heat {
+    /// The profile that places the experts.
+    Profile,
+    /// The picks since the model was loaded.
+    Session,
+}
+
+/// Where the model's experts are and how hot each is, as the engine tells it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Placement {
+    /// The CUDA ordinals of the model's GPUs, first that of the GPU that runs the blocks.
+    gpus: Vec<usize>,
+    /// Where a single token runs each layer's experts.
+    places: Vec<Vec<Place>>,
+    /// Each layer's experts' shares of its picks by the profile that places them, with one.
+    profile: Option<Vec<Vec<f64>>>,
+    /// Each layer's experts' shares of its picks since the model was loaded.
+    session: Vec<Vec<f64>>,
+}
+
+/// A kind of place a single token runs experts in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Site {
+    Gpu,
+    Kept,
+    Cache,
+    Host,
+}
+
+/// A place a single token runs experts in, and what it holds of all layers' experts.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Section {
+    place: Site,
+    /// The CUDA ordinal of the place's GPU.
+    gpu: Option<usize>,
+    experts: ExpertCount,
+    /// The share of a layer's picks that its experts take, over the layers with picks.
+    #[serde(rename = "share_ppm")]
+    share: PartsPerMillion,
+}
+
+/// A layer's experts in one section, hottest first.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Row {
+    experts: Vec<ExpertId>,
+    /// Each expert's share of the layer's picks.
+    #[serde(rename = "shares_ppm")]
+    shares: Vec<PartsPerMillion>,
+    /// Their share together.
+    #[serde(rename = "share_ppm")]
+    share: PartsPerMillion,
+}
+
+/// The model's experts by layer and by the place a single token runs them in, as the page draws
+/// them.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Experts {
+    /// The telling they are of.
+    version: Telling,
+    /// What their heat is taken from.
+    heat: Heat,
+    /// What it can be taken from.
+    heats: Vec<Heat>,
+    sections: Vec<Section>,
+    /// Each layer's experts in each section.
+    layers: Vec<Vec<Row>>,
+}
+
+impl Placement {
+    /// The placement of `model`, which was loaded on `gpus`.
+    #[must_use]
+    pub fn of(model: &Model, gpus: &[Gpu]) -> Self {
+        Self {
+            gpus: gpus.iter().map(Gpu::ordinal).collect(),
+            places: model.places(gpus),
+            profile: model.shares().map(<[_]>::to_vec),
+            session: model.picked(),
+        }
+    }
+
+    /// The places a single token runs experts in, in the sections' order, each with its GPU: the
+    /// first GPU and its kept copies, each cache GPU, then the host.
+    fn sites(&self) -> Vec<(Site, Option<usize>)> {
+        let mut gpus = self.gpus.iter().map(|gpu| Some(*gpu));
+        let first = gpus.next().map(|gpu| [(Site::Gpu, gpu), (Site::Kept, gpu)]);
+        let caches = gpus.map(|gpu| (Site::Cache, gpu));
+        let on_gpus = first.into_iter().flatten().chain(caches);
+        on_gpus.chain([(Site::Host, None)]).collect()
+    }
+
+    /// Its experts as told at `version`, each layer's in each section hottest first by `heat`:
+    /// by the profile unless the session is asked for or no profile places them.
+    fn experts(&self, version: Telling, heat: Option<Heat>) -> Experts {
+        let (heat, shares) = match &self.profile {
+            Some(profile) if heat != Some(Heat::Session) => (Heat::Profile, profile),
+            _ => (Heat::Session, &self.session),
+        };
+        let sites = self.sites();
+        // A cache GPU's section lies one past its index among the GPUs, after the kept copies'.
+        let section = |place: &Place| match place {
+            Place::Gpu => 0,
+            Place::Kept => 1,
+            Place::Cache(gpu) => gpu + 1,
+            Place::Host => sites.len() - 1,
+        };
+        let mut counts = vec![0; sites.len()];
+        let mut sums = vec![0.0; sites.len()];
+        // The layers with picks, whose experts' shares sum to one.
+        let mut picked = 0.0;
+        let mut layer = |(places, shares): (&Vec<Place>, &Vec<f64>)| -> Vec<Row> {
+            let mut held: Vec<Vec<(ExpertId, f64)>> = vec![Vec::new(); sites.len()];
+            for (id, (place, share)) in places.iter().zip(shares).enumerate() {
+                held[section(place)].push((ExpertId(id), *share));
+            }
+            if shares.iter().any(|share| *share > 0.0) {
+                picked += 1.0;
+            }
+            let row = |(section, mut held): (usize, Vec<(ExpertId, f64)>)| {
+                held.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                let share: f64 = held.iter().map(|(_, share)| share).sum();
+                counts[section] += held.len();
+                sums[section] += share;
+                Row {
+                    experts: held.iter().map(|(id, _)| *id).collect(),
+                    shares: (held.iter())
+                        .map(|(_, share)| PartsPerMillion::of(*share))
+                        .collect(),
+                    share: PartsPerMillion::of(share),
+                }
+            };
+            held.into_iter().enumerate().map(row).collect()
+        };
+        let layers = self.places.iter().zip(shares).map(&mut layer).collect();
+        let told = |(((place, gpu), experts), sum): (((Site, Option<usize>), usize), f64)| {
+            let share = if picked > 0.0 { sum / picked } else { 0.0 };
+            Section {
+                place,
+                gpu,
+                experts: ExpertCount(experts),
+                share: PartsPerMillion::of(share),
+            }
+        };
+        Experts {
+            version,
+            heat,
+            heats: (self.profile.iter().map(|_| Heat::Profile))
+                .chain([Heat::Session])
+                .collect(),
+            sections: (sites.iter().copied().zip(counts).zip(sums))
+                .map(told)
+                .collect(),
+            layers,
+        }
+    }
+}
+
 /// What the board holds at one moment, as the page reads it.
 #[derive(Debug, PartialEq, Serialize)]
 pub struct Stats {
@@ -240,6 +432,9 @@ pub struct Stats {
     recent: Vec<Sample>,
     gpus: Vec<GpuMemory>,
     host: Option<HostMemory>,
+    /// The telling of the experts the board holds, which the page asks for when it is a new one.
+    #[serde(rename = "experts_version")]
+    told: Telling,
 }
 
 /// What a board counts.
@@ -254,6 +449,9 @@ struct State {
     /// The latest answers, oldest first.
     recent: VecDeque<Sample>,
     gpus: Vec<GpuMemory>,
+    /// The experts as the engine told last, and how often it has told.
+    placement: Option<Arc<Placement>>,
+    told: Telling,
 }
 
 /// What the engine has counted and measured since it started, shared with the API.
@@ -333,6 +531,34 @@ impl Board {
         self.state().gpus = memory;
     }
 
+    /// Tells the board where the experts are and how hot, as it stands.
+    pub fn placement(&self, placement: Placement) {
+        let mut state = self.state();
+        state.placement = Some(Arc::new(placement));
+        state.told.0 += 1;
+    }
+
+    /// The experts as told last, each layer's in each section hottest first by `heat`, as
+    /// [`Placement::experts`] takes it.
+    #[must_use]
+    pub fn experts(&self, heat: Option<Heat>) -> Experts {
+        let (told, placement) = {
+            let state = self.state();
+            (state.told, state.placement.clone())
+        };
+        // Sorted with the state let go of, which the engine waits for at an answer's end.
+        match placement {
+            Some(placement) => placement.experts(told, heat),
+            None => Experts {
+                version: told,
+                heat: Heat::Session,
+                heats: Vec::new(),
+                sections: Vec::new(),
+                layers: Vec::new(),
+            },
+        }
+    }
+
     /// What the board holds now.
     #[must_use]
     pub fn stats(&self) -> Stats {
@@ -357,6 +583,7 @@ impl Board {
             recent: state.recent.iter().cloned().collect(),
             gpus: state.gpus.clone(),
             host,
+            told: state.told,
         }
     }
 }

@@ -5,6 +5,7 @@ use crate::markdown::to_html;
 use crate::openai::{ChatCompletionRequest, Content, FinishReason, Message, ModelId};
 use crate::prompt::Prompter;
 use crate::server::runtime;
+use crate::stats::fixture::placement;
 use crate::tokenizer::fixture::{TOKENIZER, tokenizer};
 use crate::tokens::{TokenCount, TokenId};
 use axum::Router;
@@ -91,6 +92,12 @@ fn markdown(body: &str) -> Request<Body> {
 
 fn stats() -> Request<Body> {
     Request::get("/api/stats").body(Body::empty()).unwrap()
+}
+
+/// A request for the experts, with `query` after the path.
+fn experts(query: &str) -> Request<Body> {
+    let path = format!("/api/experts{query}");
+    Request::get(path).body(Body::empty()).unwrap()
 }
 
 async fn call(app: Router, request: Request<Body>) -> (StatusCode, String) {
@@ -287,6 +294,49 @@ async fn stats_without_a_model_are_unavailable() {
     assert_eq!(json_of(&error)["error"]["message"], "no model is loaded");
 }
 
+/// The experts the board was told of are given by the heat asked for, by the placing profile
+/// when none is; an engine that has told of none gives none.
+#[tokio::test]
+async fn experts_are_given_by_the_heat_asked_for() {
+    let (engine, _jobs) = handle(1000, 1);
+    let board = Arc::clone(engine.board());
+    let app = router(Some(engine), None);
+    let untold =
+        json!({"version": 0, "heat": "session", "heats": [], "sections": [], "layers": []});
+    let (status, body) = call(app.clone(), experts("")).await;
+    assert_eq!((status, json_of(&body)), (StatusCode::OK, untold));
+
+    board.placement(placement());
+    let asked = [
+        ("", "profile"),
+        ("?heat=profile", "profile"),
+        ("?heat=session", "session"),
+    ];
+    for (query, heat) in asked {
+        let (status, body) = call(app.clone(), experts(query)).await;
+        assert_eq!(status, StatusCode::OK, "{query}");
+        assert_eq!(json_of(&body)["heat"], heat, "{query}");
+    }
+}
+
+#[tokio::test]
+async fn experts_by_an_unknown_heat_are_a_bad_request() {
+    let (engine, _jobs) = handle(1000, 1);
+    let (status, error) = call(router(Some(engine), None), experts("?heat=lava")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let error = json_of(&error);
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(message.contains("lava"), "{message}");
+}
+
+#[tokio::test]
+async fn experts_without_a_model_are_unavailable() {
+    let (status, error) = call(router(None, None), experts("")).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(json_of(&error)["error"]["message"], "no model is loaded");
+}
+
 #[tokio::test]
 async fn completion_without_a_model_is_unavailable() {
     let (status, error) = call(router(None, None), chat(&json!({}))).await;
@@ -441,6 +491,7 @@ async fn requests_without_the_key_are_unauthorized() {
     requests.push(("chat completion".into(), chat(&json!({}))));
     requests.push(("markdown".into(), markdown(r#"{"text": "Hi"}"#)));
     requests.push(("stats".into(), stats()));
+    requests.push(("experts".into(), experts("")));
 
     for (name, request) in requests {
         let response = app.clone().oneshot(request).await.unwrap();

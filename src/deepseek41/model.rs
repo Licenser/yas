@@ -56,6 +56,8 @@ pub struct Model<'a> {
     ranks: Option<Vec<Vec<ExpertId>>>,
     /// With a profile, every layer's experts hottest first, for the copies kept between long passes.
     hottest: Option<Vec<(usize, ExpertId)>>,
+    /// With a profile, each layer's experts' shares of its picks, by which they are placed.
+    shares: Option<Vec<Vec<f64>>>,
     /// The memory of the experts following profiles moved, kept between calls.
     following: Spare,
     /// The first GPU's experts' memory, within which following moves them.
@@ -799,6 +801,19 @@ fn plan_experts<'a>(
     Ok((places, arena))
 }
 
+/// Where a single token runs a routed expert.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// On the first GPU, which holds it.
+    Gpu,
+    /// On the first GPU, from a copy kept there between long passes.
+    Kept,
+    /// On the cache GPU at this index among the model's GPUs.
+    Cache(usize),
+    /// On the host, from memory.
+    Host,
+}
+
 /// What a sequence keeps between its chunks.
 #[derive(Clone, Debug)]
 pub struct Sequence {
@@ -954,6 +969,7 @@ impl<'a> Model<'a> {
             pass,
             ranks,
             hottest,
+            shares: by_share,
             following: Spare::default(),
             arena,
         })
@@ -1061,6 +1077,7 @@ impl<'a> Model<'a> {
             let by_share = shares(profile, layers, experts);
             self.ranks = Some(ranked(&by_share));
             self.hottest = Some(hottest(&by_share));
+            self.shares = Some(by_share);
         }
         let Some(gpu) = self.on_gpu.as_ref().map(|on_gpu| on_gpu.kernels.gpu) else {
             return 0;
@@ -1248,6 +1265,53 @@ impl<'a> Model<'a> {
     pub fn take_picks(&self) -> Vec<Vec<Picks>> {
         let taken = |block: &Block| block.moe.take_picks();
         self.blocks.iter().map(taken).collect()
+    }
+
+    /// Each layer's experts' shares of its picks since the model was loaded.
+    #[must_use]
+    pub fn picked(&self) -> Vec<Vec<f64>> {
+        self.blocks.iter().map(|block| block.moe.picked()).collect()
+    }
+
+    /// With a profile, each layer's experts' shares of its picks by the one that places them.
+    #[must_use]
+    pub fn shares(&self) -> Option<&[Vec<f64>]> {
+        self.shares.as_deref()
+    }
+
+    /// Where a single token runs each layer's experts: on the first GPU when it holds the expert,
+    /// else from a copy kept there, else on the cache GPU with a copy, else on the host. `gpus`
+    /// are those the model was loaded on.
+    ///
+    /// # Panics
+    ///
+    /// When a cache GPU is none of `gpus`.
+    #[must_use]
+    pub fn places(&self, gpus: &[Gpu]) -> Vec<Vec<Place>> {
+        let copies = (self.on_gpu.as_ref())
+            .map(|on_gpu| on_gpu.copies.lock().unwrap_or_else(PoisonError::into_inner));
+        let kept = copies.as_ref().and_then(|copies| copies.kept.as_ref());
+        let index = |cache: &Gpu| {
+            let index = gpus.iter().position(|gpu| std::ptr::eq(gpu, cache));
+            index.expect("a cache GPU among the model's")
+        };
+        let places = |(layer, block): (usize, &Block)| {
+            let place = |id: ExpertId| {
+                if kept.is_some_and(|kept| kept.layers[layer].holds(id)) {
+                    return Place::Kept;
+                }
+                let cache = block.moe.cached_on(id);
+                cache.map_or(Place::Host, |cache| Place::Cache(index(cache)))
+            };
+            let mut places: Vec<Place> = (0..self.config.moe.experts)
+                .map(|id| place(ExpertId(id)))
+                .collect();
+            for id in self.gpu().into_iter().flat_map(|gpu| block.moe.on(gpu)) {
+                places[id.0] = Place::Gpu;
+            }
+            places
+        };
+        self.blocks.iter().enumerate().map(places).collect()
     }
 
     /// Runs `tokens` through the blocks on the host, `ahead` more of the prompt after them; gives

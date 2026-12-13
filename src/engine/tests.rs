@@ -68,7 +68,7 @@ fn served(model: &mut Model, jobs: Vec<Job>) {
         sender.send(job).unwrap();
     }
     drop(sender);
-    serve(queue, model, &TOKENIZER, CONTEXT, None, |_| {});
+    serve(queue, model, &TOKENIZER, CONTEXT, None, |_, _| {});
 }
 
 /// The events of a job that asks for up to `most` tokens after `prompt`, answered in a
@@ -106,18 +106,25 @@ fn each_answer_is_told_with_what_it_came_to() {
     drop(sender);
 
     let mut told = Vec::new();
-    serve(queue, &mut model, &TOKENIZER, CONTEXT, None, |answered| {
-        let Measured {
-            prompt,
-            kept,
-            read,
-            decode,
-            finish,
-        } = answered.into();
-        let tokens = [read, decode].map(|stretch| stretch.map(|stretch| stretch.tokens.0));
-        let sampled = finish.map(|(_, sampled)| sampled.0);
-        told.push((prompt.0, kept.0, tokens, sampled));
-    });
+    serve(
+        queue,
+        &mut model,
+        &TOKENIZER,
+        CONTEXT,
+        None,
+        |answered, _| {
+            let Measured {
+                prompt,
+                kept,
+                read,
+                decode,
+                finish,
+            } = answered.into();
+            let tokens = [read, decode].map(|stretch| stretch.map(|stretch| stretch.tokens.0));
+            let sampled = finish.map(|(_, sampled)| sampled.0);
+            told.push((prompt.0, kept.0, tokens, sampled));
+        },
+    );
     // The first answer feeds the first of its two tokens; the second prompt goes on after it.
     let expected = [
         (5, 0, [Some(5), Some(1)], Some(2)),
@@ -633,7 +640,42 @@ fn each_answers_picks_are_in_the_learned_profiles_file() {
         &TOKENIZER,
         context,
         Some(learned),
-        |_| {},
+        |_, _| {},
     );
     answered();
+}
+
+/// The model a watcher is given has the answer's picks in its shares since the load, also once
+/// the learned profile took them.
+#[test]
+fn a_watcher_is_given_the_model_with_the_answers_picks() {
+    let tiny = Reference::open("tiny.gguf");
+    let (config, context) = (tiny.config(), TokenCount(64));
+    let (layers, experts) = (config.layers.len(), config.moe.experts);
+    let mut model =
+        Model::load(tiny.gguf(), config, &[], Readers::default(), context, None).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (learned, _) = Learned::open(&dir.path().join("learned.bin"), None, experts).unwrap();
+    assert_eq!(model.picked(), vec![vec![0.0; experts]; layers]);
+    let (jobs, queue) = sync_channel(1);
+    let (queued, _events) = job();
+    jobs.send(queued).unwrap();
+    drop(jobs);
+    let mut seen = Vec::new();
+    serve(
+        queue,
+        &mut model,
+        &TOKENIZER,
+        context,
+        Some(learned),
+        |_, model| seen.push(model.picked()),
+    );
+    let [picked] = &seen[..] else {
+        panic!("one answer, told once: {seen:?}");
+    };
+    assert_eq!(picked.len(), layers);
+    for (layer, shares) in picked.iter().enumerate() {
+        let all: f64 = shares.iter().sum();
+        assert!((all - 1.0).abs() < 1e-9, "layer {layer} shares {all}");
+    }
 }

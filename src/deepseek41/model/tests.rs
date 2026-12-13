@@ -1,7 +1,7 @@
 use super::{
     Block, ExpertPlace, Held, LEAST_KEPT, LOCKED_PER_TABLE_BYTE, MARKS, MISSES_WITHIN, Model, Move,
-    Recency, Share, even_pass_tokens, fits, hottest, kept, moves, pass_tokens, placement,
-    plan_dense, plan_experts, ranked, reaching, sequence_tokens, shares,
+    PREFETCH_TOKENS, Place, Recency, Share, even_pass_tokens, fits, hottest, kept, moves,
+    pass_tokens, placement, plan_dense, plan_experts, ranked, reaching, sequence_tokens, shares,
 };
 use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::{Reference, assert_close};
@@ -476,6 +476,76 @@ fn a_model_on_the_gpu_moves_toward_what_a_start_by_the_profile_holds() {
     let chunks = [1, 3, 5, 11];
     let got = logits(&model, &tokens, &chunks);
     assert_close(&got, &ends(&want, &chunks), 4e-6, "chunked");
+}
+
+/// A model tells where a single token runs each expert: on the first GPU those it holds, on the
+/// cache GPU those with a copy there, the others on the host; and once single tokens have run,
+/// from copies kept on the first GPU the hottest of those it does not hold, a copy on the cache
+/// GPU or none. It tells the shares it places them by, and those of its picks since.
+#[test]
+fn a_model_tells_where_a_single_token_runs_each_expert() {
+    let ordinal = Gpu::roomiest().unwrap();
+    let gpus = [Gpu::new(ordinal).unwrap(), Gpu::new(ordinal).unwrap()];
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    let (layers, experts) = (config.layers.len(), config.moe.experts);
+    // A routed expert of the tiny model is three BF16 matrices.
+    let expert = 3 * config.dim * config.moe.hidden * 2;
+    // A layer's first expert is its hottest, and each GPU has room for a layer's worth.
+    let profile = profile_by(&config, |_, e| 1 << (experts - 1 - e));
+    let (readers, room) = (Readers::default(), Bytes(experts * expert));
+    // A pass long enough to keep memory for copies.
+    let pass = TokenCount(u32::try_from(PREFETCH_TOKENS).unwrap());
+    let model = Model::load_within(
+        tiny.gguf(),
+        config.clone(),
+        &gpus,
+        readers,
+        pass,
+        Some(&profile),
+        room,
+    )
+    .unwrap();
+    let by_share = shares(&profile, layers, experts);
+    assert_eq!(model.shares(), Some(&by_share[..]));
+    assert_eq!(model.picked(), vec![vec![0.0; experts]; layers]);
+
+    let loaded = model.places(&gpus);
+    let count =
+        |places: &[Vec<Place>], place| places.iter().flatten().filter(|p| **p == place).count();
+    for (block, places) in model.blocks.iter().zip(&loaded) {
+        let held: Vec<ExpertId> = block.moe.on(&gpus[0]).collect();
+        for (e, place) in places.iter().enumerate() {
+            assert_eq!(
+                *place == Place::Gpu,
+                held.contains(&ExpertId(e)),
+                "expert {e}"
+            );
+        }
+    }
+    let [first, cache, host] =
+        [Place::Gpu, Place::Cache(1), Place::Host].map(|p| count(&loaded, p));
+    assert!(first > 0 && cache > 0 && host > 0, "{first} {cache} {host}");
+    assert_eq!(first + cache + host, layers * experts);
+
+    let tokens = tokens(&Reference::open("model.gguf"));
+    logits(&model, &tokens, &[1; 2]);
+    let kept = model.places(&gpus);
+    let off = |&&(layer, id): &&(usize, ExpertId)| loaded[layer][id.0] != Place::Gpu;
+    let &(layer, id) = model.hottest.as_ref().unwrap().iter().find(off).unwrap();
+    assert_eq!(kept[layer][id.0], Place::Kept, "layer {layer} {id:?}");
+    let places = || loaded.iter().flatten().zip(kept.iter().flatten());
+    // A kept copy comes before a copy on the cache GPU.
+    for was in [Place::Cache(1), Place::Host] {
+        let now_kept = places().filter(|&(before, after)| (*before, *after) == (was, Place::Kept));
+        assert!(now_kept.count() > 0, "kept from {was:?}");
+    }
+    assert!(places().all(|(before, after)| before == after || *after == Place::Kept));
+    assert_eq!(count(&kept, Place::Gpu), first);
+    for (layer, shares) in model.picked().iter().enumerate() {
+        let all: f64 = shares.iter().sum();
+        assert!((all - 1.0).abs() < 1e-9, "layer {layer} shares {all}");
+    }
 }
 
 /// The tiny model's routed experts of its first two layers, in order.

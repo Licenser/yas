@@ -7,9 +7,10 @@ use crate::openai::{
     ChoiceIndex, ChunkChoice, CompletionId, Delta, ErrorBody, ErrorKind, ErrorResponse,
     FinishReason, Model, ModelId, ModelList, Role, UnixSeconds, Usage,
 };
-use crate::stats::Stats;
+use crate::stats::{Experts, Heat, Stats};
 use axum::body::Bytes;
-use axum::extract::{Request, State};
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{Query, Request, State};
 use axum::http::StatusCode;
 use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
 use axum::middleware::{self, Next};
@@ -49,6 +50,7 @@ pub fn router(engine: Option<Engine>, key: Option<ApiKey>) -> Router {
         .route("/v1/chat/completions", post(chat_completions))
         .route("/api/markdown", post(markdown))
         .route("/api/stats", get(stats))
+        .route("/api/experts", get(experts))
         .with_state(Arc::new(api));
     match key {
         Some(key) => routes.layer(middleware::from_fn_with_state(key, authorize)),
@@ -156,6 +158,23 @@ async fn chat_completions(State(api): State<Arc<Api>>, body: Bytes) -> Result<Re
 async fn stats(State(api): State<Arc<Api>>) -> Result<Json<Stats>, ApiError> {
     let engine = api.engine.as_ref().ok_or(ApiError::NoModel)?;
     Ok(Json(engine.board().stats()))
+}
+
+/// What the experts are asked by.
+#[derive(Deserialize)]
+struct Asked {
+    /// What their heat is taken from.
+    heat: Option<Heat>,
+}
+
+/// Where the engine's experts are and how hot, hottest first by the heat asked for.
+async fn experts(
+    State(api): State<Arc<Api>>,
+    asked: Result<Query<Asked>, QueryRejection>,
+) -> Result<Json<Experts>, ApiError> {
+    let Query(Asked { heat }) = asked.map_err(|err| ApiError::BadRequest(err.body_text()))?;
+    let engine = api.engine.as_ref().ok_or(ApiError::NoModel)?;
+    Ok(Json(engine.board().experts(heat)))
 }
 
 /// A markdown text to translate.

@@ -23,7 +23,7 @@ use yas::gui::{self, Files, NoPage};
 use yas::openai::ModelId;
 use yas::prompt::{Prompter, PrompterError};
 use yas::server::{self, ServeError};
-use yas::stats::{Board, GpuMemory};
+use yas::stats::{Board, GpuMemory, Placement};
 use yas::threads::{self, ThreadsError};
 use yas::tokenizer::{Tokenizer, TokenizerError};
 use yas::tokens::TokenCount;
@@ -218,15 +218,17 @@ impl Loading {
                 model.steer(self.bonus);
                 let board = self.board;
                 board.gpus(memory(&gpus));
+                board.placement(Placement::of(&model, &gpus));
                 engine::serve(
                     queue,
                     &mut model,
                     &self.tokenizer,
                     self.context,
                     self.learned,
-                    |answered| {
+                    |answered, model| {
                         board.record(answered.into());
                         board.gpus(memory(&gpus));
+                        board.placement(Placement::of(model, &gpus));
                     },
                 );
             }
