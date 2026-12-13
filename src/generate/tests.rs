@@ -1,4 +1,4 @@
-use super::{Pace, answer};
+use super::{Answered, Pace, answer};
 use crate::chat::ChatTemplate;
 use crate::engine::{Engine, Event, QueueDepth};
 use crate::openai::{ChatCompletionRequest, FinishReason, ModelId};
@@ -21,10 +21,12 @@ static SHARED: LazyLock<Arc<Tokenizer>> = LazyLock::new(|| Arc::new(tokenizer())
 /// The fixture's end of sentence.
 const EOS: u32 = 1;
 
-/// What the engine sent for one job, and what the model was fed, call by call.
+/// What the engine sent for one job, what the model was fed, call by call, and what the answer
+/// came to.
 struct Run {
     events: Vec<Event>,
     fed: Vec<Vec<TokenId>>,
+    answered: Answered,
 }
 
 impl Run {
@@ -88,7 +90,7 @@ fn run_after(read: usize, extra: &Value, script: &[u32], context: u32, listening
         fed.push(tokens.to_vec());
         logits
     };
-    answer(
+    let answered = answer(
         jobs.try_recv().unwrap(),
         count(read),
         &TOKENIZER,
@@ -99,7 +101,11 @@ fn run_after(read: usize, extra: &Value, script: &[u32], context: u32, listening
     while let Ok(event) = events.try_recv() {
         sent.push(event);
     }
-    Run { events: sent, fed }
+    Run {
+        events: sent,
+        fed,
+        answered,
+    }
 }
 
 /// The fixture's tokens for `text`.
@@ -266,6 +272,62 @@ proptest! {
         }
         prop_assert_eq!(rest.fed, fed);
     }
+}
+
+/// An answer cut short, its client gone or a token unknown to the tokenizer, comes to no finish,
+/// and to the pace of the calls made for it.
+#[test]
+fn an_answer_cut_short_comes_to_no_finish() {
+    let gone = run(&json!({}), &ids("Hello world"), 100, false);
+    let outside = u32::try_from(VOCABULARY.tokens.len()).unwrap();
+    let unknown = run(&json!({}), &[ids("He"), vec![outside]].concat(), 100, true);
+    for (run, decoded) in [(gone, None), (unknown, Some(count(ids("He").len())))] {
+        let Answered {
+            prompt: prompted,
+            pace,
+            finish,
+        } = run.answered;
+        assert_eq!((prompted, finish), (count(prompt().len()), None));
+        assert_eq!(pace.prefill.map(|span| span.tokens), Some(prompted));
+        assert_eq!(pace.decode.map(|span| span.tokens), decoded);
+    }
+}
+
+proptest! {
+    /// What an answer comes to tells its prompt's tokens and those the model held, the first
+    /// call's tokens as prefill and each later call's as decode, and the finish its client got.
+    #[test]
+    fn what_an_answer_comes_to_tells_its_calls_and_its_finish(
+        read in any::<prop::sample::Index>(),
+        script in vec(prop_oneof![9 => 2..738_u32, 1 => Just(EOS)], 1..12),
+        limit in 0..14_usize,
+    ) {
+        let prompted = prompt().len();
+        let read = read.index(prompted + 1);
+        let run = run_after(read, &json!({"max_tokens": limit}), &script, 1000, true);
+        let calls = run.fed.len();
+        let Answered { prompt, pace, finish } = &run.answered;
+        prop_assert_eq!((*prompt, pace.kept), (count(prompted), count(read)));
+        let prefill = (calls > 0).then(|| count(prompted - read));
+        prop_assert_eq!(pace.prefill.as_ref().map(|span| span.tokens), prefill);
+        let decode = (calls > 1).then(|| count(calls - 1));
+        prop_assert_eq!(pace.decode.as_ref().map(|span| span.tokens), decode);
+        let sent = run.finish().map(|(reason, _, completion)| (reason, completion));
+        prop_assert_eq!((*finish, sent.is_some()), (sent, true));
+    }
+}
+
+/// A span's time runs from its first call's start to its last call's end.
+#[test]
+fn a_spans_time_runs_from_its_first_call_to_its_last() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut pace = Pace::default();
+    pace.record(count(500), at(0), at(250));
+    pace.record(count(1), at(300), at(400));
+    pace.record(count(1), at(500), at(750));
+    let times = [pace.prefill, pace.decode].map(|span| span.unwrap().time());
+    assert_eq!(times, [250, 500].map(Duration::from_millis));
 }
 
 /// The first call reads the prompt; the rest decode, timed from the prompt's end to the last one's,

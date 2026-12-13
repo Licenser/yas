@@ -12,17 +12,28 @@ use crate::stop::{Passed, StopFilter};
 use crate::tokenizer::{Decoder, Tokenizer, TokenizerError};
 use crate::tokens::{TokenCount, TokenId};
 use std::fmt;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// What an answer came to.
+#[derive(Debug)]
+pub struct Answered {
+    /// The prompt's tokens.
+    pub prompt: TokenCount,
+    pub pace: Pace,
+    /// Why the answer ended and the tokens it sampled; none for an answer cut short.
+    pub finish: Option<(FinishReason, TokenCount)>,
+}
 
 /// Answers `job` with the model behind `next`, which has read the prompt's first `read` tokens,
 /// reads what follows and gives the logits after it; `context` bounds prompt and answer together.
+/// Gives what the answer came to.
 pub fn answer(
     job: Job,
     read: TokenCount,
     tokenizer: &Tokenizer,
     context: TokenCount,
     mut next: impl FnMut(&[TokenId]) -> Vec<f32>,
-) {
+) -> Answered {
     let Job {
         request,
         mut prompt,
@@ -55,7 +66,7 @@ pub fn answer(
     if pace.prefill.is_some() {
         tracing::info!("{pace}");
     }
-    match ended {
+    let finish = match ended {
         Ok((reason, completion)) => {
             // A client that has gone needs no finish.
             let _ = reply.send(Event::Finish {
@@ -64,22 +75,31 @@ pub fn answer(
                 kept: read,
                 completion,
             });
+            Some((reason, completion))
         }
-        Err(Cut::Gone) => {}
-        Err(Cut::Unknown(err)) => tracing::error!("cannot decode the model's answer: {err}"),
-    }
+        Err(Cut::Gone) => None,
+        Err(Cut::Unknown(err)) => {
+            tracing::error!("cannot decode the model's answer: {err}");
+            None
+        }
+    };
     probes::answer_done();
+    Answered {
+        prompt: prompted,
+        pace,
+        finish,
+    }
 }
 
 /// How fast the model read an answer's prompt, and then decoded its tokens.
-#[derive(Default)]
-struct Pace {
+#[derive(Debug, Default)]
+pub struct Pace {
     /// How many of the prompt's tokens the model held before it.
-    kept: TokenCount,
+    pub kept: TokenCount,
     /// The prompt's call.
-    prefill: Option<Span>,
+    pub prefill: Option<Span>,
     /// The calls after it, from the prompt's end.
-    decode: Option<Span>,
+    pub decode: Option<Span>,
 }
 
 impl Pace {
@@ -136,15 +156,24 @@ impl fmt::Display for Pace {
 }
 
 /// Tokens the model fed over a stretch of time.
-struct Span {
-    tokens: TokenCount,
+#[derive(Debug)]
+pub struct Span {
+    pub tokens: TokenCount,
     from: Instant,
     to: Instant,
 }
 
+impl Span {
+    /// How long the stretch took.
+    #[must_use]
+    pub fn time(&self) -> Duration {
+        self.to - self.from
+    }
+}
+
 impl fmt::Display for Span {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let rate = f64::from(self.tokens.0) / (self.to - self.from).as_secs_f64();
+        let rate = f64::from(self.tokens.0) / self.time().as_secs_f64();
         write!(f, "{} tokens at {rate:.1} tok/s", self.tokens.0)
     }
 }
