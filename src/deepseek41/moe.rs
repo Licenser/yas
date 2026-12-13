@@ -684,6 +684,25 @@ enum Routing<'g> {
     Steered(Download<'g, f32>, ExpertBonus),
 }
 
+/// The work of a layer's experts queued ahead of its routes, and what comes back of it.
+pub struct Early<'g> {
+    routing: Routing<'g>,
+    /// A single token's row, on its way to the host.
+    row: Option<Download<'g, f32>>,
+    /// A single token's int8 row, which the shared expert and the routed experts read.
+    rounded: Option<Buffer<u8>>,
+    /// A single token's shared expert's outputs, which the routed experts' are added to.
+    shared: Option<Buffer<f32>>,
+}
+
+impl Early<'_> {
+    /// The outputs the routed experts' are added to, once queued.
+    #[must_use]
+    pub fn output(&self) -> Option<&Buffer<f32>> {
+        self.shared.as_ref()
+    }
+}
+
 /// The rows of a chunk's tokens that the host's experts read, fetched from the GPU.
 struct OnHost {
     rows: Vec<f32>,
@@ -1079,6 +1098,26 @@ impl<'a> Moe<'a> {
         x: &CudaSlice<f32>,
         streamed: Option<Streamed>,
     ) -> Result<(Buffer<f32>, Vec<ExpertId>), GpuError> {
+        let early = self.start_on_gpu(kernels, x)?;
+        self.finish_on_gpu(kernels, x, early, streamed)
+    }
+
+    /// The work of [`Moe::apply_on_gpu`] that waits for no routes, queued on the GPU of `kernels`:
+    /// the router's and the routes' way back; a single token's row on its way to the host too, and
+    /// its shared expert.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when a GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `x` is not whole tokens.
+    pub fn start_on_gpu<'g>(
+        &self,
+        kernels: &Kernels<'g>,
+        x: &CudaSlice<f32>,
+    ) -> Result<Early<'g>, GpuError> {
         let gpu = kernels.gpu;
         let dim = self.router.project.cols();
         let tokens = x.len() / dim;
@@ -1094,10 +1133,40 @@ impl<'a> Moe<'a> {
         let rounded = (early && self.shared.single_matrices(gpu).is_some())
             .then(|| gpu.rounded_to_int8(x, dim))
             .transpose()?;
-        let rounded = rounded.as_deref();
-        let mut shared = early
-            .then(|| self.shared_on_gpu(kernels, x, rounded))
+        let shared = early
+            .then(|| self.shared_on_gpu(kernels, x, rounded.as_deref()))
             .transpose()?;
+        Ok(Early {
+            routing,
+            row,
+            rounded,
+            shared,
+        })
+    }
+
+    /// The rest of [`Moe::apply_on_gpu`] for the tokens of `x`, after the work `early`: once the
+    /// routes are back, the routed experts' work, on the GPU and on the host.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when a GPU cannot do the work.
+    pub fn finish_on_gpu(
+        &self,
+        kernels: &Kernels,
+        x: &CudaSlice<f32>,
+        early: Early,
+        streamed: Option<Streamed>,
+    ) -> Result<(Buffer<f32>, Vec<ExpertId>), GpuError> {
+        let gpu = kernels.gpu;
+        let dim = self.router.project.cols();
+        let tokens = x.len() / dim;
+        let Early {
+            routing,
+            row,
+            rounded,
+            mut shared,
+        } = early;
+        let rounded = rounded.as_deref();
         let picks = self.counted(&self.choices(routing, gpu, streamed.as_ref())?);
         let picked = (picks.chunk_by(|a, b| a.0 == b.0)).map(|group| group[0].0);
         let picked = picked.collect();
