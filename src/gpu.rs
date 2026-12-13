@@ -801,6 +801,64 @@ pub(crate) enum TokenRows {
     Half(Buffer<f16>),
 }
 
+/// A chunk's tokens as a product takes them: in f32, in f16 as the f16 products read them, or in
+/// both.
+#[derive(Clone, Copy)]
+pub enum Tokens<'a> {
+    Floats(&'a CudaSlice<f32>),
+    Halves(&'a CudaSlice<f16>),
+    Both(&'a CudaSlice<f32>, &'a CudaSlice<f16>),
+}
+
+impl<'a> Tokens<'a> {
+    /// How many values the tokens hold.
+    ///
+    /// # Panics
+    ///
+    /// When both are given and differ in length.
+    #[must_use]
+    pub(crate) fn len(self) -> usize {
+        match self {
+            Self::Floats(floats) => floats.len(),
+            Self::Halves(halves) => halves.len(),
+            Self::Both(floats, halves) => {
+                assert_eq!(floats.len(), halves.len(), "an f16 a float");
+                floats.len()
+            }
+        }
+    }
+
+    /// The tokens in f32, where given.
+    #[must_use]
+    pub fn floats(self) -> Option<&'a CudaSlice<f32>> {
+        match self {
+            Self::Floats(floats) | Self::Both(floats, _) => Some(floats),
+            Self::Halves(_) => None,
+        }
+    }
+
+    /// The tokens in f16, where given.
+    #[must_use]
+    pub fn halves(self) -> Option<&'a CudaSlice<f16>> {
+        match self {
+            Self::Halves(halves) | Self::Both(_, halves) => Some(halves),
+            Self::Floats(_) => None,
+        }
+    }
+}
+
+impl<'a> From<&'a CudaSlice<f32>> for Tokens<'a> {
+    fn from(floats: &'a CudaSlice<f32>) -> Self {
+        Self::Floats(floats)
+    }
+}
+
+impl<'a> From<&'a Buffer<f32>> for Tokens<'a> {
+    fn from(floats: &'a Buffer<f32>) -> Self {
+        Self::Floats(floats)
+    }
+}
+
 /// The grouped kernels that multiply a chunk's tokens with matrices of `kind` in f16.
 struct HalfKernels {
     kind: GgmlType,
@@ -2568,12 +2626,14 @@ impl GpuMatrix {
     ///
     /// When `x` is not whole tokens or `out` does not hold one output per row and token.
     /// When `gpu` has no kernel for the matrix's type.
-    pub fn apply(
+    /// When `x` is in f16 alone and the matrix multiplies its tokens in another type.
+    pub fn apply<'t>(
         &self,
         gpu: &Gpu,
-        x: &CudaSlice<f32>,
+        x: impl Into<Tokens<'t>>,
         out: &mut CudaSlice<f32>,
     ) -> Result<(), GpuError> {
+        let x = x.into();
         let (rows, cols) = (self.rows(), self.cols());
         assert!(x.len().is_multiple_of(cols), "tokens of {cols}");
         let tokens = x.len() / cols;
@@ -2581,6 +2641,7 @@ impl GpuMatrix {
         if let Some(decode) = gpu.decode_half_for(self.kind, tokens, cols) {
             return self.apply_in_half(gpu, decode, x, out, tokens);
         }
+        let x = x.floats().expect("tokens in f32 for products outside f16");
         if let Some(kernels) = gpu.int8_for(self.kind, tokens, cols) {
             return self.apply_in_int8(gpu, kernels, x, out, tokens);
         }
@@ -2633,18 +2694,23 @@ impl GpuMatrix {
     }
 
     /// Queues on `gpu` the decoding of the matrix to f16 rows with `decode`, and their products
-    /// on the tensor cores with `x`'s tokens in f16, into `out` a token's outputs after another's.
+    /// on the tensor cores with `x`'s tokens in f16, converted first where given in f32 alone,
+    /// into `out` a token's outputs after another's.
     fn apply_in_half(
         &self,
         gpu: &Gpu,
         decode: &Kernel,
-        x: &CudaSlice<f32>,
+        x: Tokens,
         out: &mut CudaSlice<f32>,
         tokens: usize,
     ) -> Result<(), GpuError> {
         let (rows, cols) = (self.rows(), self.cols());
         let too_large = || GpuError::TooLarge { rows, cols };
-        let half = gpu.halved(&x.slice(..), x.len())?;
+        let converted = match x {
+            Tokens::Floats(floats) => Some(gpu.halved(&floats.slice(..), floats.len())?),
+            Tokens::Halves(_) | Tokens::Both(..) => None,
+        };
+        let half = (converted.as_deref().or(x.halves())).expect("tokens in f16 or converted");
         // SAFETY: the decoding writes every value before the product reads them.
         let mut weights = unsafe { gpu.unwritten::<f16>(rows * cols) }?;
         // A thread decodes 64 values.
@@ -2683,7 +2749,7 @@ impl GpuMatrix {
         let mut launch = gpu.stream.launch_builder(gemm);
         launch
             .arg(&weights)
-            .arg(&half)
+            .arg(half)
             .arg(out)
             .arg(&self.rows)
             .arg(&self.cols)

@@ -1,6 +1,6 @@
 use super::{
     Architecture, Buffer, Bytes, CopyMemory, Gpu, GpuError, GpuMatrix, HALF_GEMM_FROM,
-    INLINE_PIECE, MATRIX_ALIGN, MOST_MATRICES, SPAN_ALIGN, STAGE, Timing, TokenRows,
+    INLINE_PIECE, MATRIX_ALIGN, MOST_MATRICES, SPAN_ALIGN, STAGE, Timing, TokenRows, Tokens,
     int8_row_bytes, monotonic_ns, retrying,
 };
 use crate::deepseek41::fixture::Reference;
@@ -670,6 +670,32 @@ fn many_tokens_multiply_the_matrix_decoded_to_f16() {
             }
         }
     }
+}
+
+/// Tokens given in f16, alone or beside their floats, give the products of their floats to the
+/// bit where the matrix multiplies them in f16.
+#[test]
+fn tokens_given_in_f16_multiply_as_their_floats() {
+    let mut rng = StdRng::seed_from_u64(16);
+    let (rows, cols, tokens) = (130, 256, HALF_GEMM_FROM + 6);
+    let bytes = drawn(GgmlType::Q8_0, rows, cols, &mut rng);
+    let matrix = Matrix::new(GgmlType::Q8_0, &[cols as u64, rows as u64], &bytes).unwrap();
+    let weights = GPU.matrix(&matrix).unwrap();
+    let x: Vec<f32> = (0..tokens * cols)
+        .map(|_| rng.random_range(-1.0..1.0))
+        .collect();
+    let floats = GPU.upload(&x).unwrap();
+    let halves: Vec<f16> = x.iter().map(|&v| f16::from_f32(v)).collect();
+    let halves = GPU.upload(&halves).unwrap();
+    let products = |x: Tokens| {
+        let mut out = GPU.zeros(tokens * rows).unwrap();
+        weights.apply(&GPU, x, &mut out).unwrap();
+        let out = GPU.download(&out).unwrap();
+        out.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+    };
+    let want = products(Tokens::Floats(&floats));
+    assert_eq!(products(Tokens::Halves(&halves)), want);
+    assert_eq!(products(Tokens::Both(&floats, &halves)), want);
 }
 
 /// Tokens halve to the nearest f16, ties to even, past a whole block of the conversion's threads.

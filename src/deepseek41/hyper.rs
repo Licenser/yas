@@ -370,7 +370,7 @@ impl Step<'_> {
             Some((_, (project, _))) => {
                 // SAFETY: `apply` writes every product.
                 let mut values = unsafe { gpu.unwritten(tokens * COEFFICIENTS) }?;
-                project.apply(gpu, streams, &mut values)?;
+                project.apply(gpu, &*streams, &mut values)?;
                 Some(values)
             }
         };

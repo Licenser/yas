@@ -7,9 +7,8 @@ mod tests;
 
 #[cfg(test)]
 use crate::gguf::Gguf;
-use crate::gpu::{Buffer, Gpu, GpuError, GpuMatrix};
+use crate::gpu::{Buffer, Gpu, GpuError, GpuMatrix, Tokens};
 use crate::matrix::{Matrix, Resident};
-use cudarc::driver::CudaSlice;
 use std::ptr;
 
 /// A matrix of weights, multiplied where it is kept.
@@ -142,8 +141,14 @@ impl<'a> Weights<'a> {
     ///
     /// # Panics
     ///
-    /// When `x` is not whole tokens or the weights are still in the model's file.
-    pub fn apply_on_gpu(&self, gpu: &Gpu, x: &CudaSlice<f32>) -> Result<Buffer<f32>, GpuError> {
+    /// When `x` is not whole tokens or the weights are still in the model's file, and as
+    /// [`GpuMatrix::apply`] does; when `x` is in f16 alone and the weights are elsewhere.
+    pub fn apply_on_gpu<'t>(
+        &self,
+        gpu: &Gpu,
+        x: impl Into<Tokens<'t>>,
+    ) -> Result<Buffer<f32>, GpuError> {
+        let x = x.into();
         let tokens = x.len() / self.cols();
         assert_eq!(x.len(), tokens * self.cols(), "whole tokens");
         match self {
@@ -154,6 +159,7 @@ impl<'a> Weights<'a> {
                 Ok(out)
             }
             weights => {
+                let x = x.floats().expect("tokens in f32 for weights off the GPU");
                 let mut out = vec![0.0; tokens * weights.rows()];
                 weights.apply(&gpu.download(x)?, &mut out);
                 gpu.upload(&out)
