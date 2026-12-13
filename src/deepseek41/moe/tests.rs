@@ -522,8 +522,8 @@ fn layers_copied_ahead_together_give_the_references_outputs() {
     }
 }
 
-/// `rows` rows of `cols` values of `kind`, `Q8_0` or `IQ1_M`, in random blocks whose scales lie
-/// within ±0.01.
+/// `rows` rows of `cols` values of `kind`, `Q8_0`, `IQ2_XXS`, `IQ2_XS` or `IQ1_M`, in random blocks
+/// whose scales lie within ±0.01.
 fn drawn(kind: GgmlType, rows: usize, cols: usize, rng: &mut StdRng) -> Weights<'static> {
     let layout = kind.layout().unwrap();
     let mut bytes = vec![0; rows * cols / layout.block * layout.bytes];
@@ -531,7 +531,9 @@ fn drawn(kind: GgmlType, rows: usize, cols: usize, rng: &mut StdRng) -> Weights<
     for block in bytes.chunks_exact_mut(layout.bytes) {
         let scale = f16::from_f32(rng.random_range(-0.01..0.01)).to_bits();
         match kind {
-            GgmlType::Q8_0 => block[..2].copy_from_slice(&scale.to_le_bytes()),
+            GgmlType::Q8_0 | GgmlType::IQ2_XXS | GgmlType::IQ2_XS => {
+                block[..2].copy_from_slice(&scale.to_le_bytes());
+            }
             // The scale's four nibbles top the block's last four 16-bit words.
             GgmlType::IQ1_M => {
                 for i in 0..4 {
@@ -1347,6 +1349,66 @@ proptest! {
 thread_local! {
     /// A layer of `IQ1_M` experts, all on the GPU.
     static ON_GPU: Moe<'static> = on_gpu_but(grouped_layer(20, GgmlType::IQ1_M), |_| false);
+
+    /// A layer of experts in memory of the types the host multiplies, gate and up of one type or
+    /// of two, their activations clamped.
+    static IN_MEMORY: Moe<'static> = {
+        let (xxs, xs, m) = (GgmlType::IQ2_XXS, GgmlType::IQ2_XS, GgmlType::IQ1_M);
+        let mixes = [[xxs; 3], [m; 3], [xs; 3], [xxs, xxs, m], [xxs, xs, m]];
+        let mut moe = layer_of(22, 256, |e| mixes[e % mixes.len()], |weights| weights);
+        for expert in &mut moe.experts {
+            expert.limit = 0.5;
+        }
+        moe
+    };
+}
+
+proptest! {
+    // Each case runs a crew job of up to eight small experts.
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    /// Experts in memory, run together over the crew for up to three tokens, add into each
+    /// token's row the floats each adds alone, in the order of their picks.
+    #[test]
+    fn experts_in_memory_add_the_floats_of_each_alone(
+        picked in vec(subsequence((0..8).collect::<Vec<usize>>(), 1..=4), 1..=3),
+        weights in vec(-2.0_f32..2.0, 3 * 8),
+        x in vec(-1.0_f32..1.0, 3 * 256),
+        start in vec(-1.0_f32..1.0, 3 * 256),
+    ) {
+        IN_MEMORY.with(|moe| {
+            let routes: Vec<Vec<Choice>> = (picked.iter().enumerate())
+                .map(|(t, experts)| {
+                    (experts.iter())
+                        .map(|&e| Choice { expert: ExpertId(e), weight: weights[8 * t + e] })
+                        .collect()
+                })
+                .collect();
+            let rows = routes.len() * 256;
+            let (x, start) = (&x[..rows], &start[..rows]);
+            let picks = picks(&routes, 8);
+            let mut together = start.to_vec();
+            moe.add_routed(picks.chunk_by(|a, b| a.0 == b.0), x, |t| t, &mut together, || ());
+            let mut alone = start.to_vec();
+            for group in picks.chunk_by(|a, b| a.0 == b.0) {
+                let inputs: Vec<f32> = (group.iter())
+                    .flat_map(|(_, t, _)| &x[t * 256..(t + 1) * 256])
+                    .copied()
+                    .collect();
+                let weights: Vec<f32> = group.iter().map(|(_, _, w)| *w).collect();
+                let mut outputs = vec![0.0; inputs.len()];
+                moe.experts[group[0].0.0].apply(&inputs, &weights, &mut outputs);
+                for ((_, t, _), y) in group.iter().zip(outputs.as_chunks::<256>().0) {
+                    for (out, y) in alone[t * 256..(t + 1) * 256].iter_mut().zip(y) {
+                        *out += y;
+                    }
+                }
+            }
+            let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+            prop_assert_eq!(bits(&together), bits(&alone));
+            Ok(())
+        })?;
+    }
 }
 
 proptest! {
