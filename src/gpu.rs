@@ -3,6 +3,10 @@
 #[cfg(test)]
 mod tests;
 
+mod arena;
+
+pub use arena::Holes;
+
 use crate::gguf::GgmlType;
 use crate::matrix::Matrix;
 use crate::probes;
