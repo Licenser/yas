@@ -1086,6 +1086,47 @@ fn a_single_tokens_cached_experts_together_give_the_sums_of_each_alone() {
     assert_eq!(bits(&queued[0].sums), bits(&alone));
 }
 
+/// A chunk's picks with copies on a cache GPU run together there, a launch for each step and type,
+/// and give the sums of the grouped launches, for groups of one, two and three tokens.
+#[test]
+fn a_chunks_cached_experts_run_in_grouped_launches() {
+    let mut rng = StdRng::seed_from_u64(22);
+    let kernels = Arc::new(Kernels::new(&GPU).unwrap());
+    let mut moe = grouped_layer(24, GgmlType::IQ1_M);
+    // Each cached copy holds another expert's matrices, so the sums show which copy ran.
+    for (id, from) in [(0, 1), (2, 3), (5, 4)] {
+        let expert = &moe.experts[from];
+        let mut weights = [&expert.gate, &expert.up, &expert.down]
+            .map(|weights| Weights::Host(Resident::copy(weights.in_memory().unwrap())));
+        for weights in &mut weights {
+            onto(weights, &GPU);
+        }
+        moe.cache(ExpertId(id), weights, Arc::clone(&kernels));
+    }
+    let picks: Vec<Pick> = [(0, 2, 0.7), (2, 1, 0.4), (2, 3, 0.9), (5, 0, 1.1)]
+        .into_iter()
+        .chain([(5, 2, 0.3), (5, 3, 0.6)])
+        .map(|(e, token, weight)| (ExpertId(e), token, weight))
+        .collect();
+    let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
+    let (dim, tokens) = (moe.router.project.cols(), 4);
+    let x: Vec<f32> = (0..tokens * dim)
+        .map(|_| rng.random_range(-1.0..1.0))
+        .collect();
+    let queued = moe.queue_cached(&groups, &x, &|token| token).unwrap();
+    assert_eq!(queued.len(), 1, "one cache GPU");
+    assert_eq!(queued[0].tokens, [0, 1, 2, 3], "a row for each token");
+    let cached = |id: ExpertId| &moe.cached[id.0].as_ref().unwrap().expert;
+    let mut grouped = GPU.zeros(tokens * dim).unwrap();
+    let x = GPU.upload(&x).unwrap();
+    (moe.grouped_on_gpu(&kernels, &x, &groups, picks.len(), cached, &mut grouped)).unwrap();
+    let bits = |sums: &CudaSlice<f32>| {
+        let floats = GPU.download(sums).unwrap();
+        floats.iter().map(|v| v.to_bits()).collect::<Vec<u32>>()
+    };
+    assert_eq!(bits(&queued[0].sums), bits(&grouped));
+}
+
 /// Without a limit the activations pass unclamped, as with an infinite one.
 /// A step waiting on a value that a failed step never sets fails too, so the job ends.
 #[test]

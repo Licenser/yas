@@ -1595,49 +1595,55 @@ impl<'a> Moe<'a> {
         row: &impl Fn(usize) -> usize,
     ) -> Result<Vec<Queued<'_, 'a>>, GpuError> {
         let dim = self.router.project.cols();
-        let mut cached: Vec<(&Kernels<'a>, &[Pick], &Expert<'a>)> = (groups.iter())
+        let mut cached: Vec<(&Kernels<'a>, &[Pick])> = (groups.iter())
             .filter_map(|group| {
-                let Cached { expert, kernels } = self.cached[group[0].0.0].as_ref()?;
-                Some((kernels.as_ref(), *group, expert))
+                let Cached { kernels, .. } = self.cached[group[0].0.0].as_ref()?;
+                Some((kernels.as_ref(), *group))
             })
             .collect();
-        cached.sort_by_key(|(kernels, ..)| ptr::from_ref(*kernels).addr());
+        cached.sort_by_key(|(kernels, _)| ptr::from_ref(*kernels).addr());
         let mut queued = Vec::new();
         for on_gpu in cached.chunk_by(|a, b| ptr::eq(a.0, b.0)) {
             let kernels = on_gpu[0].0;
             let gpu = kernels.gpu;
-            let picks = || on_gpu.iter().flat_map(|(_, group, _)| group.iter());
+            let picks = || on_gpu.iter().flat_map(|(_, group)| group.iter());
             let mut tokens: Vec<usize> = picks().map(|(_, token, _)| *token).collect();
             tokens.sort_unstable();
             tokens.dedup();
-            let index = |token: &usize| {
-                let at = tokens.binary_search(token).expect("a row for each token");
-                u32::try_from(at).expect("rows fit in u32")
-            };
-            let rows: Vec<u32> = picks().map(|(_, token, _)| index(token)).collect();
-            let weights: Vec<f32> = picks().map(|(_, _, weight)| *weight).collect();
+            // The picks with their tokens' rows of the inputs in place of the tokens.
+            let local: Vec<Pick> = picks()
+                .map(|&(id, token, weight)| {
+                    let at = tokens.binary_search(&token).expect("a row for each token");
+                    (id, at, weight)
+                })
+                .collect();
             let inputs: Vec<f32> = (tokens.iter())
                 .flat_map(|&token| &x[row(token) * dim..(row(token) + 1) * dim])
                 .copied()
                 .collect();
             let inputs = gpu.upload(&inputs)?;
             let mut sums = gpu.zeros(tokens.len() * dim)?;
-            let groups: Vec<&[Pick]> = on_gpu.iter().map(|(_, group, _)| *group).collect();
+            let groups: Vec<&[Pick]> = local.chunk_by(|a, b| a.0 == b.0).collect();
             let copy = |id: ExpertId| &self.cached[id.0].as_ref().expect("a cached expert").expert;
             // A single token's experts there run together, a launch for each step, where their
             // matrices allow.
-            if tokens.len() == 1 && rows.len() == groups.len() && together_on(gpu, &groups, copy) {
+            if tokens.len() == 1 && local.len() == groups.len() && together_on(gpu, &groups, copy) {
                 self.single_grouped_on_gpu(kernels, &inputs, None, &groups, copy, &mut sums)?;
             } else {
-                let (rows, weights) = (gpu.upload(&rows)?, gpu.upload(&weights)?);
-                let mut at = 0;
-                for (_, group, expert) in on_gpu {
-                    let span = at..at + group.len();
-                    at = span.end;
-                    let rows = rows.slice(span.clone());
-                    let x = kernels.gather_rows(&inputs, &rows, dim)?;
-                    let outputs = expert.apply_on_gpu(kernels, &x, &weights.slice(span))?;
-                    kernels.scatter_add_rows(&outputs, &rows, &mut sums)?;
+                // A chunk's experts there run together, a launch for each step and type, where
+                // their matrices allow; the others run each alone.
+                let grouped = |group: &&[Pick]| {
+                    let matrices = copy(group[0].0).matrices_on(gpu);
+                    tokens.len() > 1
+                        && matrices.is_some_and(|m| m.iter().all(|m| gpu.groups(m.kind())))
+                };
+                let (together, alone): (Vec<&[Pick]>, Vec<&[Pick]>) =
+                    groups.into_iter().partition(grouped);
+                if !together.is_empty() {
+                    self.grouped_on_gpu(kernels, &inputs, &together, local.len(), copy, &mut sums)?;
+                }
+                if !alone.is_empty() {
+                    self.each_on_gpu(kernels, &inputs, &alone, copy, &mut sums)?;
                 }
             }
             queued.push(Queued {
