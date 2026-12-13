@@ -112,6 +112,19 @@ const TILE_ALIGN: usize = 16;
 /// Tokens from which the tiled kernels outrun a warp a row: fewer leave too few blocks.
 const TILED_FROM: usize = 512;
 
+/// The kernel of `kernels/matrix.cuh` that multiplies tokens with an f32 matrix of few rows,
+/// reading each token once for all the rows.
+const FEW_ROWS_KERNEL: &CStr = c"few_rows_f32";
+
+/// The most rows the few-row kernel keeps for its tokens, the kernels' `FEW_ROWS`.
+const FEW_ROWS: usize = 24;
+
+/// Tokens a block of the few-row kernel multiplies, the kernels' `FEW_ROWS_TOKENS`.
+const FEW_ROWS_TOKENS: u32 = 32;
+
+/// Threads in a block of the few-row kernel.
+const FEW_ROWS_THREADS: u32 = 256;
+
 /// The kernels of `kernels/matrix.cuh` that multiply a chunk's tokens in int8 on the tensor cores,
 /// by the type of the matrices they read: in tiles of 128 tokens and of 32, alone and grouped, then
 /// a single token's, alone and grouped.
@@ -311,6 +324,8 @@ pub struct Gpu {
     lasting: Pool,
     matrix_kernels: Vec<Kernel>,
     tiled_kernels: Vec<Kernel>,
+    /// Multiplies tokens with f32 matrices of few rows, each token read once for all the rows.
+    few_rows: CudaFunction,
     /// Rounds tokens to rows of int8 values for the int8 kernels.
     round_to_int8: CudaFunction,
     /// The architecture of the kernels loaded.
@@ -955,6 +970,7 @@ impl Gpu {
             lasting: Pool::new(ordinal)?,
             matrix_kernels: MATRIX_KERNELS.iter().map(load).collect::<Result<_, _>>()?,
             tiled_kernels: TILED_KERNELS.iter().map(load).collect::<Result<_, _>>()?,
+            few_rows: function(FEW_ROWS_KERNEL)?,
             round_to_int8: function(c"round_to_int8")?,
             architecture,
             int8_kernels,
@@ -2890,6 +2906,57 @@ impl GpuMatrix {
             // SAFETY: the kernel reads `rows` rows of `cols` values of the matrix's type from
             // `bytes`, `tokens` int8 rows from `rounded`, and writes `tokens` × `rows` floats to
             // `out`, which are the sizes of the buffers given.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })
+    }
+
+    /// Queues on `gpu` the products of each token of `x` with every row of this f32 matrix of at
+    /// most [`FEW_ROWS`] rows, each token read once for all the rows, into `out` a token's
+    /// outputs after another's.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::TooLarge`] when the tokens exceed the kernel's integers, [`GpuError::Driver`]
+    /// when the GPU cannot start the kernel.
+    ///
+    /// # Panics
+    ///
+    /// When the matrix is not f32 of at most [`FEW_ROWS`] rows, `x` is not whole tokens or `out`
+    /// does not hold one output per row and token.
+    pub fn apply_to_few_rows(
+        &self,
+        gpu: &Gpu,
+        x: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+    ) -> Result<(), GpuError> {
+        let (rows, cols) = (self.rows(), self.cols());
+        assert!(
+            self.kind == GgmlType::F32 && rows <= FEW_ROWS,
+            "an f32 matrix of few rows"
+        );
+        assert!(x.len().is_multiple_of(cols), "tokens of {cols}");
+        let tokens = x.len() / cols;
+        assert_eq!(out.len(), tokens * rows, "{tokens} outputs");
+        let tokens = i32::try_from(tokens).map_err(|_| GpuError::TooLarge { rows, cols })?;
+        let config = LaunchConfig {
+            grid_dim: (tokens.unsigned_abs().div_ceil(FEW_ROWS_TOKENS).max(1), 1, 1),
+            block_dim: (FEW_ROWS_THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let bytes = self.bytes();
+        let mut launch = gpu.stream.launch_builder(&gpu.few_rows);
+        launch
+            .arg(&bytes)
+            .arg(x)
+            .arg(out)
+            .arg(&self.rows)
+            .arg(&self.cols)
+            .arg(&tokens);
+        gpu.timed(FEW_ROWS_KERNEL, self.at.len(), || {
+            // SAFETY: the kernel reads `rows` rows of `cols` floats from `bytes`, `tokens` tokens
+            // of `cols` floats from `x`, and writes `tokens` × `rows` floats to `out`, which are
+            // the sizes of the buffers given.
             unsafe { launch.launch(config) }?;
             Ok(())
         })

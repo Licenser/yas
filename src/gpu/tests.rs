@@ -1073,6 +1073,34 @@ fn a_kind_without_a_kernel_is_refused() {
     ));
 }
 
+proptest! {
+    // Each case starts a kernel on the GPU.
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    /// The kernel that reads each token once for all of a few-row f32 matrix's rows gives the
+    /// rows' dot products, for columns past a block's step and tokens past a block's.
+    #[test]
+    fn few_rows_read_once_give_the_dot_products(
+        architecture in architecture(),
+        rows in 1..=super::FEW_ROWS,
+        cols in 1..600_usize,
+        tokens in 1..80_usize,
+        seed in any::<u64>(),
+    ) {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let bytes = drawn(GgmlType::F32, rows, cols, &mut rng);
+        let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
+        let matrix = Matrix::new(GgmlType::F32, &dims, &bytes).unwrap();
+        let x: Vec<f32> = (0..tokens * cols).map(|_| rng.random_range(-1.0..1.0)).collect();
+        let gpu = gpu_of(architecture);
+        let weights = gpu.matrix(&matrix).unwrap();
+        let mut out = gpu.zeros(tokens * rows).unwrap();
+        weights.apply_to_few_rows(gpu, &gpu.upload(&x).unwrap(), &mut out).unwrap();
+        let off = off_from_decoded(gpu, &matrix, &x, &gpu.download(&out).unwrap());
+        prop_assert!(off.is_none(), "{}", off.unwrap_or_default());
+    }
+}
+
 /// Spans fall on the host's clock: in the order the stream ran them, each starting as the host
 /// queued it on the idle GPU, and lasting as long as the GPU took.
 #[test]
