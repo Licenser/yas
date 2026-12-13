@@ -25,9 +25,11 @@ const POLICY: &str = "default-src 'self'; frame-ancestors 'none'";
 const BUILT_IN: &[(&str, &[u8])] = &[
     ("app.css", include_bytes!("../gui/app.css")),
     ("app.js", include_bytes!("../gui/app.js")),
+    ("charts.js", include_bytes!("../gui/charts.js")),
     ("chat.js", include_bytes!("../gui/chat.js")),
     (INDEX, include_bytes!("../gui/index.html")),
     ("server.js", include_bytes!("../gui/server.js")),
+    ("stats.js", include_bytes!("../gui/stats.js")),
 ];
 
 /// Where the page's files come from.

@@ -1,8 +1,6 @@
 // The chat: sends the conversation and shows each answer as the server writes it.
-import { Refused, Server } from "./server.js";
+import { KEY, Refused, Server } from "./server.js";
 
-// Where the browser keeps the API key between visits.
-const KEY = "yas-key";
 // The pause between two translations of an answer that is still being written, in milliseconds.
 const PAUSE = 150;
 

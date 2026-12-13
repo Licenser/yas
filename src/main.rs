@@ -23,6 +23,7 @@ use yas::gui::{self, Files, NoPage};
 use yas::openai::ModelId;
 use yas::prompt::{Prompter, PrompterError};
 use yas::server::{self, ServeError};
+use yas::stats::{Board, GpuMemory};
 use yas::threads::{self, ThreadsError};
 use yas::tokenizer::{Tokenizer, TokenizerError};
 use yas::tokens::TokenCount;
@@ -143,6 +144,7 @@ fn start(cli: &Cli, path: &Path) -> Result<(Engine, oneshot::Receiver<()>), Star
     };
     let (engine, queue) = Engine::new(id, prompter, WAITING);
     let loading = Loading {
+        board: Arc::clone(engine.board()),
         gguf,
         config,
         ordinals,
@@ -173,6 +175,8 @@ fn profile_in(path: &Path, experts: usize) -> Result<Profile, StartError> {
 
 /// What the engine thread loads the model from, and reads its jobs with.
 struct Loading {
+    /// Where the engine thread tells what its answers came to.
+    board: Arc<Board>,
     gguf: Gguf,
     config: Config,
     /// The GPUs to open, the first holding the weights every token needs.
@@ -212,12 +216,18 @@ impl Loading {
                 // Pinned once the load's threads have started, which then keep every CPU.
                 threads::pin(threads::ENGINE_CPU);
                 model.steer(self.bonus);
+                let board = self.board;
+                board.gpus(memory(&gpus));
                 engine::serve(
                     queue,
                     &mut model,
                     &self.tokenizer,
                     self.context,
                     self.learned,
+                    |answered| {
+                        board.record(answered.into());
+                        board.gpus(memory(&gpus));
+                    },
                 );
             }
             Err(err) => {
@@ -225,6 +235,12 @@ impl Loading {
             }
         }
     }
+}
+
+/// The memory of each of `gpus` as it stands, of those that tell it.
+fn memory(gpus: &[Gpu]) -> Vec<GpuMemory> {
+    let told = gpus.iter().map(GpuMemory::of);
+    told.filter_map(Result::ok).collect()
 }
 
 /// Completes on Ctrl-C, or once the engine thread `gone` waits on has ended, which it tells `report`.

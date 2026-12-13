@@ -89,6 +89,10 @@ fn markdown(body: &str) -> Request<Body> {
         .unwrap()
 }
 
+fn stats() -> Request<Body> {
+    Request::get("/api/stats").body(Body::empty()).unwrap()
+}
+
 async fn call(app: Router, request: Request<Body>) -> (StatusCode, String) {
     let response = app.oneshot(request).await.unwrap();
     let status = response.status();
@@ -258,6 +262,31 @@ async fn markdown_that_is_no_request_is_refused_with_the_reason() {
     }
 }
 
+/// The stats are the engine's board: they count the job its queue took, still in flight, and
+/// the one the full queue turned away.
+#[tokio::test]
+async fn stats_count_the_jobs_the_queue_took_and_turned_away() {
+    let (engine, _jobs) = handle(1000, 1);
+    let app = router(Some(engine), None);
+    let taken = chat(&json!({"stream": true}));
+    let taken = app.clone().oneshot(taken).await.unwrap();
+    assert_eq!(taken.status(), StatusCode::OK);
+    let (status, _) = call(app.clone(), chat(&json!({}))).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+    let (status, body) = call(app, stats()).await;
+    assert_eq!(status, StatusCode::OK);
+    let counted = json!({"asked": 1, "finished": 0, "cut": 0, "turned_away": 1, "in_flight": 1});
+    assert_eq!(json_of(&body)["answers"], counted);
+}
+
+#[tokio::test]
+async fn stats_without_a_model_are_unavailable() {
+    let (status, error) = call(router(None, None), stats()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(json_of(&error)["error"]["message"], "no model is loaded");
+}
+
 #[tokio::test]
 async fn completion_without_a_model_is_unavailable() {
     let (status, error) = call(router(None, None), chat(&json!({}))).await;
@@ -411,6 +440,7 @@ async fn requests_without_the_key_are_unauthorized() {
     .collect();
     requests.push(("chat completion".into(), chat(&json!({}))));
     requests.push(("markdown".into(), markdown(r#"{"text": "Hi"}"#)));
+    requests.push(("stats".into(), stats()));
 
     for (name, request) in requests {
         let response = app.clone().oneshot(request).await.unwrap();

@@ -22,6 +22,7 @@ use cudarc::driver::{
 use cudarc::nvrtc::Ptx;
 use half::f16;
 use rayon::prelude::*;
+use serde::Serialize;
 use std::collections::BTreeMap;
 use std::ffi::CStr;
 use std::fmt;
@@ -1396,6 +1397,41 @@ impl Gpu {
         Ok(Bytes(free))
     }
 
+    /// The GPU's memory: what is still free, and all there is. A thread in a CUDA context stays in
+    /// it, as its work on another GPU counts on.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when CUDA cannot tell.
+    pub fn memory(&self) -> Result<Memory, GpuError> {
+        let before = result::ctx::get_current()?;
+        let told = self.stream.context().mem_get_info();
+        if let Some(before) = before {
+            // SAFETY: the context was current when the call began, and nothing has ended it since.
+            unsafe { result::ctx::set_current(before) }?;
+        }
+        let (free, total) = told?;
+        Ok(Memory {
+            free: Bytes(free),
+            total: Bytes(total),
+        })
+    }
+
+    /// The number CUDA gives the GPU.
+    #[must_use]
+    pub fn ordinal(&self) -> usize {
+        self.ordinal
+    }
+
+    /// The GPU's name, as CUDA gives it.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when CUDA cannot tell.
+    pub fn name(&self) -> Result<String, GpuError> {
+        Ok(self.stream.context().name()?)
+    }
+
     /// The ordinal of the GPU with the most memory.
     ///
     /// # Errors
@@ -2422,7 +2458,8 @@ fn le_bytes(words: &[u64]) -> Vec<u8> {
 }
 
 /// An amount of memory, in bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(transparent)]
 pub struct Bytes(pub usize);
 
 impl Bytes {
@@ -2437,6 +2474,13 @@ impl Bytes {
     pub const fn gib(count: usize) -> Self {
         Self(count << 30)
     }
+}
+
+/// A GPU's memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Memory {
+    pub free: Bytes,
+    pub total: Bytes,
 }
 
 /// Events that record the time the GPU reaches them.

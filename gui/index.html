@@ -33,10 +33,19 @@
       <button type="button" id="stop" hidden>Stop</button>
     </form>
   </section>
-  <section id="stats" class="view" aria-label="Stats" hidden></section>
+  <section id="stats" class="view stats" aria-label="Stats" hidden>
+    <p class="notice" id="stats-notice" role="status" hidden></p>
+    <div class="tiles" id="tiles"></div>
+    <div class="cards">
+      <figure class="card chart" id="decode"></figure>
+      <figure class="card chart" id="prompt"></figure>
+      <section class="card meters" id="memory" aria-label="Memory"></section>
+    </div>
+  </section>
 </main>
 <noscript><p class="notice">This page needs JavaScript. The API works without it.</p></noscript>
 <script type="module" src="gui/app.js"></script>
 <script type="module" src="gui/chat.js"></script>
+<script type="module" src="gui/stats.js"></script>
 </body>
 </html>

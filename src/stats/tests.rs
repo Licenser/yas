@@ -1,0 +1,243 @@
+use super::{Board, GpuMemory, Measured, RECENT, Stretch, UnixMillis, field};
+use crate::gpu::Bytes;
+use crate::openai::FinishReason;
+use crate::tokens::TokenCount;
+use proptest::collection::vec;
+use proptest::prelude::*;
+use serde_json::{Value, json};
+use std::time::Duration;
+
+/// A stretch of `tokens` tokens over `millis` milliseconds.
+fn stretch(tokens: u32, millis: u32) -> Stretch {
+    Stretch {
+        tokens: TokenCount(tokens),
+        time: Duration::from_millis(u64::from(millis)),
+    }
+}
+
+/// An answer to a prompt of 12 tokens, 8 of them kept and 4 read in 2 s, that sampled 9 tokens
+/// and went on from 8 of them in 2 s.
+fn answer() -> Measured {
+    Measured {
+        prompt: TokenCount(12),
+        kept: TokenCount(8),
+        read: Some(stretch(4, 2000)),
+        decode: Some(stretch(8, 2000)),
+        finish: Some((FinishReason::Stop, TokenCount(9))),
+    }
+}
+
+/// What `board` holds as the JSON the page reads, without its times and the host.
+fn said(board: &Board) -> Value {
+    let mut stats = serde_json::to_value(board.stats()).unwrap();
+    let fields = stats.as_object_mut().unwrap();
+    assert!(fields.remove("uptime_seconds").unwrap().is_u64());
+    fields.remove("host").unwrap();
+    for sample in fields["recent"].as_array_mut().unwrap() {
+        let sample = sample.as_object_mut().unwrap();
+        assert!(sample.remove("ended_unix_ms").unwrap().is_u64());
+    }
+    stats
+}
+
+/// An answer is counted with its tokens, and its speeds are its tokens over their time; the page
+/// reads all of it under these names.
+#[test]
+fn an_answer_is_counted_with_its_tokens_and_speeds() {
+    let board = Board::new();
+    board.asked();
+    board.record(answer());
+    let expected = json!({
+        "answers": {"asked": 1, "finished": 1, "cut": 0, "turned_away": 0, "in_flight": 0},
+        "tokens": {"prompt": 12, "kept": 8, "read": 4, "answer": 9, "decoded": 8},
+        "prompt_tokens_per_second": 2.0,
+        "decode_ms_per_token": 250.0,
+        "decode_tokens_per_second": 4.0,
+        "recent": [{
+            "prompt": 12,
+            "kept": 8,
+            "read": 4,
+            "answer": 9,
+            "decoded": 8,
+            "prompt_tokens_per_second": 2.0,
+            "decode_ms_per_token": 250.0,
+            "decode_tokens_per_second": 4.0,
+            "finish": "stop",
+        }],
+        "gpus": [],
+    });
+    assert_eq!(said(&board), expected);
+}
+
+/// An answer ends at the wall clock's time when the board records it.
+#[test]
+fn an_answer_ends_when_it_is_recorded() {
+    let board = Board::new();
+    let before = UnixMillis::now();
+    board.record(answer());
+    let after = UnixMillis::now();
+    let stats = serde_json::to_value(board.stats()).unwrap();
+    let ended = stats["recent"][0]["ended_unix_ms"].as_u64().unwrap();
+    assert!((before.0..=after.0).contains(&ended), "{ended}");
+    // In milliseconds: the same time in seconds lies far below.
+    assert!(ended > 1_700_000_000_000, "{ended}");
+}
+
+/// An answer cut short has no finish, and the tokens the model went on from count as its own.
+#[test]
+fn an_answer_cut_short_counts_the_tokens_it_went_on_from() {
+    let board = Board::new();
+    board.record(Measured {
+        finish: None,
+        ..answer()
+    });
+    let stats = said(&board);
+    assert_eq!(stats["answers"]["finished"], 0);
+    assert_eq!(stats["answers"]["cut"], 1);
+    assert_eq!(stats["tokens"]["answer"], 8);
+    assert_eq!(stats["recent"][0]["answer"], 8);
+    assert_eq!(stats["recent"][0]["finish"], Value::Null);
+}
+
+/// A job is in flight from when the queue takes it until its answer is recorded, finished or cut
+/// short; a job the queue turned away is counted apart.
+#[test]
+fn a_job_is_in_flight_until_its_answer_is_recorded() {
+    let board = Board::new();
+    let counts = |board: &Board| {
+        let answers = &said(board)["answers"];
+        ["asked", "turned_away", "in_flight"].map(|name| answers[name].as_u64().unwrap())
+    };
+    for _ in 0..3 {
+        board.asked();
+    }
+    board.turned_away();
+    assert_eq!(counts(&board), [3, 1, 3]);
+    board.record(answer());
+    assert_eq!(counts(&board), [3, 1, 2]);
+    board.record(Measured {
+        finish: None,
+        ..answer()
+    });
+    assert_eq!(counts(&board), [3, 1, 1]);
+}
+
+/// A stretch without tokens or without time has no speed, so that no figure divides by zero.
+#[test]
+fn a_stretch_without_tokens_or_time_has_no_speed() {
+    let stretches = [
+        (None, None),
+        (Some(stretch(0, 0)), Some(stretch(0, 5))),
+        (Some(stretch(3, 0)), Some(stretch(4, 0))),
+    ];
+    for (read, decode) in stretches {
+        let board = Board::new();
+        board.record(Measured {
+            read,
+            decode,
+            ..answer()
+        });
+        let stats = said(&board);
+        for speeds in [&stats, &stats["recent"][0]] {
+            assert_eq!(speeds["prompt_tokens_per_second"], Value::Null);
+            assert_eq!(speeds["decode_ms_per_token"], Value::Null);
+            assert_eq!(speeds["decode_tokens_per_second"], Value::Null);
+        }
+    }
+}
+
+/// The GPUs' memory is what the board was told last.
+#[test]
+fn the_gpus_memory_is_what_was_told_last() {
+    let board = Board::new();
+    let gpu = |used| GpuMemory {
+        ordinal: 1,
+        name: "a GPU".into(),
+        used: Bytes(used),
+        total: Bytes(8),
+    };
+    board.gpus(vec![gpu(3)]);
+    board.gpus(vec![gpu(5)]);
+    let expected = json!([{"ordinal": 1, "name": "a GPU", "used_bytes": 5, "total_bytes": 8}]);
+    assert_eq!(said(&board)["gpus"], expected);
+}
+
+/// A memory figure is read from its line of a `/proc` file, in bytes; a file without the line,
+/// or with the figure in another form, gives none.
+#[test]
+fn a_memory_figure_is_read_from_its_line() {
+    let status = "Name:\tyas\nVmHWM:\t     200 kB\nVmRSS:\t  123456 kB\nRssAnon:\t       5 kB\n";
+    assert_eq!(field(status, "VmRSS"), Some(Bytes(123_456 << 10)));
+    assert_eq!(field(status, "VmHWM"), Some(Bytes(200 << 10)));
+    let meminfo = "MemTotal:       193000000 kB\nMemFree:        1000 kB\n";
+    assert_eq!(field(meminfo, "MemTotal"), Some(Bytes(193_000_000 << 10)));
+    assert_eq!(field(status, "Rss"), None);
+    assert_eq!(field(status, "VmSwap"), None);
+    assert_eq!(field("VmRSS:\t12 MB\n", "VmRSS"), None);
+    assert_eq!(field("VmRSS:\tmany kB\n", "VmRSS"), None);
+}
+
+/// The host tells the memory the process holds, which is some of all it has.
+#[test]
+fn the_host_tells_the_memory_the_process_holds() {
+    let stats = serde_json::to_value(Board::new().stats()).unwrap();
+    let resident = stats["host"]["resident_bytes"].as_u64().unwrap();
+    let total = stats["host"]["total_bytes"].as_u64().unwrap();
+    assert!(0 < resident && resident <= total, "{resident} of {total}");
+}
+
+proptest! {
+    /// The speeds over all answers are all their tokens over all their time, so an answer of
+    /// many tokens weighs more than a short one: a mean of the answers' speeds would let a
+    /// two-token answer count as much as one of a thousand.
+    #[test]
+    fn speeds_over_all_answers_are_all_tokens_over_all_time(
+        answers in vec((1..5000u32, 1..60_000u32, 1..2000u32, 1..60_000u32), 1..40),
+    ) {
+        let board = Board::new();
+        let (mut read, mut reading, mut decoded, mut decoding) = (0.0, 0.0, 0.0, 0.0);
+        for &(tokens, millis, went_on, took) in &answers {
+            board.record(Measured {
+                read: Some(stretch(tokens, millis)),
+                decode: Some(stretch(went_on, took)),
+                ..answer()
+            });
+            read += f64::from(tokens);
+            reading += f64::from(millis) / 1e3;
+            decoded += f64::from(went_on);
+            decoding += f64::from(took) / 1e3;
+        }
+        let stats = said(&board);
+        let expected = [
+            ("prompt_tokens_per_second", read / reading),
+            ("decode_ms_per_token", decoding * 1e3 / decoded),
+            ("decode_tokens_per_second", decoded / decoding),
+        ];
+        for (name, expected) in expected {
+            let told = stats[name].as_f64().unwrap();
+            prop_assert!((told - expected).abs() <= expected * 1e-9, "{name}: {told}");
+        }
+    }
+
+    /// The board keeps the latest answers one by one, oldest first, and counts every answer:
+    /// what it holds stays bounded however long the server runs, and its counts stay whole.
+    #[test]
+    fn the_latest_answers_are_kept_in_order(count in 0..3 * RECENT) {
+        let board = Board::new();
+        for prompt in 0..count {
+            let prompt = TokenCount(u32::try_from(prompt).unwrap());
+            board.record(Measured { prompt, ..answer() });
+        }
+        let stats = said(&board);
+        let kept: Vec<u64> = (stats["recent"].as_array().unwrap().iter())
+            .map(|sample| sample["prompt"].as_u64().unwrap())
+            .collect();
+        let latest: Vec<u64> = (count.saturating_sub(RECENT)..count)
+            .map(|prompt| u64::try_from(prompt).unwrap())
+            .collect();
+        prop_assert_eq!(kept, latest);
+        let all = u64::try_from(count).unwrap();
+        prop_assert_eq!(stats["answers"]["finished"].as_u64(), Some(all));
+        prop_assert_eq!(stats["tokens"]["answer"].as_u64(), Some(all * 9));
+    }
+}

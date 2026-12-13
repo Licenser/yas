@@ -20,6 +20,7 @@ pub mod quant;
 pub mod replay;
 pub mod sampler;
 pub mod server;
+pub mod stats;
 pub mod stop;
 pub mod threads;
 pub mod tokenizer;

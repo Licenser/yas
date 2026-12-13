@@ -6,6 +6,7 @@ use crate::deepseek41::model::Model;
 use crate::deepseek41::moe::{Picks, SINGLE};
 use crate::deepseek41::profile::Profile;
 use crate::replay::greedy;
+use crate::stats::Measured;
 use crate::tokenizer::fixture::TOKENIZER;
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::plan::Readers;
@@ -67,7 +68,7 @@ fn served(model: &mut Model, jobs: Vec<Job>) {
         sender.send(job).unwrap();
     }
     drop(sender);
-    serve(queue, model, &TOKENIZER, CONTEXT, None);
+    serve(queue, model, &TOKENIZER, CONTEXT, None, |_| {});
 }
 
 /// The events of a job that asks for up to `most` tokens after `prompt`, answered in a
@@ -86,6 +87,43 @@ fn ran(model: &Model, used: usize) -> Vec<usize> {
     let layers = model.take_picks();
     let picked = |picks: &Vec<Picks>| picks.iter().map(|picks| picks.0 as usize).sum::<usize>();
     layers.iter().map(|picks| picked(picks) / used).collect()
+}
+
+/// The engine tells what each answer came to, in turn: the prompt's tokens, how many of them the
+/// model held and how many it read, the tokens it went on from, and those the answer sampled.
+#[test]
+fn each_answer_is_told_with_what_it_came_to() {
+    let tiny = Reference::open("tiny.gguf");
+    let mut model = host(&tiny);
+    let first: Vec<TokenId> = (2..7).map(TokenId).collect();
+    let fed = greedy(&model, &first, TokenCount(1));
+    let second = [first.clone(), fed, (7..10).map(TokenId).collect()].concat();
+    let (opening, _events) = asking(first, 2);
+    let (turn, _more) = asking(second, 1);
+    let (sender, queue) = sync_channel(2);
+    sender.send(opening).unwrap();
+    sender.send(turn).unwrap();
+    drop(sender);
+
+    let mut told = Vec::new();
+    serve(queue, &mut model, &TOKENIZER, CONTEXT, None, |answered| {
+        let Measured {
+            prompt,
+            kept,
+            read,
+            decode,
+            finish,
+        } = answered.into();
+        let tokens = [read, decode].map(|stretch| stretch.map(|stretch| stretch.tokens.0));
+        let sampled = finish.map(|(_, sampled)| sampled.0);
+        told.push((prompt.0, kept.0, tokens, sampled));
+    });
+    // The first answer feeds the first of its two tokens; the second prompt goes on after it.
+    let expected = [
+        (5, 0, [Some(5), Some(1)], Some(2)),
+        (9, 6, [Some(3), None], Some(1)),
+    ];
+    assert_eq!(told, expected);
 }
 
 /// A prompt that goes on after what the model has read, another prompt and its answer, is read
@@ -589,6 +627,13 @@ fn each_answers_picks_are_in_the_learned_profiles_file() {
     let (queued, _events) = job();
     jobs.send(queued).unwrap();
     drop(jobs);
-    serve(queue, &mut model, &TOKENIZER, context, Some(learned));
+    serve(
+        queue,
+        &mut model,
+        &TOKENIZER,
+        context,
+        Some(learned),
+        |_| {},
+    );
     answered();
 }

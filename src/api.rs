@@ -7,6 +7,7 @@ use crate::openai::{
     ChoiceIndex, ChunkChoice, CompletionId, Delta, ErrorBody, ErrorKind, ErrorResponse,
     FinishReason, Model, ModelId, ModelList, Role, UnixSeconds, Usage,
 };
+use crate::stats::Stats;
 use axum::body::Bytes;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
@@ -47,6 +48,7 @@ pub fn router(engine: Option<Engine>, key: Option<ApiKey>) -> Router {
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/api/markdown", post(markdown))
+        .route("/api/stats", get(stats))
         .with_state(Arc::new(api));
     match key {
         Some(key) => routes.layer(middleware::from_fn_with_state(key, authorize)),
@@ -148,6 +150,12 @@ async fn chat_completions(State(api): State<Arc<Api>>, body: Bytes) -> Result<Re
     } else {
         Ok(Json(complete(answer, events).await?).into_response())
     }
+}
+
+/// What the engine has counted and measured of its answers.
+async fn stats(State(api): State<Arc<Api>>) -> Result<Json<Stats>, ApiError> {
+    let engine = api.engine.as_ref().ok_or(ApiError::NoModel)?;
+    Ok(Json(engine.board().stats()))
 }
 
 /// A markdown text to translate.

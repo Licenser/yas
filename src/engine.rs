@@ -6,12 +6,14 @@ mod tests;
 use crate::deepseek41::model::{Model, Sequence};
 use crate::deepseek41::moe::Picks;
 use crate::deepseek41::profile::{Profile, ProfileError};
-use crate::generate;
+use crate::generate::{self, Answered};
 use crate::openai::{ChatCompletionRequest, FinishReason, ModelId};
 use crate::prompt::{PromptError, Prompter};
+use crate::stats::Board;
 use crate::tokenizer::Tokenizer;
 use crate::tokens::{Position, TokenCount, TokenId};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::{fs, io};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -72,6 +74,7 @@ pub struct Engine {
     model: ModelId,
     prompter: Prompter,
     jobs: SyncSender<Job>,
+    board: Arc<Board>,
 }
 
 impl Engine {
@@ -84,6 +87,7 @@ impl Engine {
             model,
             prompter,
             jobs,
+            board: Arc::new(Board::new()),
         };
         (engine, queue)
     }
@@ -94,8 +98,14 @@ impl Engine {
         &self.model
     }
 
+    /// What the engine counts and measures of its answers.
+    #[must_use]
+    pub fn board(&self) -> &Arc<Board> {
+        &self.board
+    }
+
     /// Turns `request` into a job and queues it without waiting, and returns the receiver for its
-    /// events.
+    /// events. The board counts the job as taken, or as turned away by a full queue.
     ///
     /// # Errors
     ///
@@ -108,17 +118,22 @@ impl Engine {
     ) -> Result<UnboundedReceiver<Event>, SubmitError> {
         let prompt = self.prompter.prompt(&request.messages)?;
         let (reply, events) = unbounded_channel();
-        self.jobs
-            .try_send(Job {
-                request,
-                prompt,
-                reply: Reply(reply),
-            })
-            .map_err(|err| match err {
-                TrySendError::Full(_) => SubmitError::Full,
-                TrySendError::Disconnected(_) => SubmitError::Stopped,
-            })?;
-        Ok(events)
+        let job = Job {
+            request,
+            prompt,
+            reply: Reply(reply),
+        };
+        match self.jobs.try_send(job) {
+            Ok(()) => {
+                self.board.asked();
+                Ok(events)
+            }
+            Err(TrySendError::Full(_)) => {
+                self.board.turned_away();
+                Err(SubmitError::Full)
+            }
+            Err(TrySendError::Disconnected(_)) => Err(SubmitError::Stopped),
+        }
     }
 }
 
@@ -376,23 +391,26 @@ fn position(tokens: usize) -> Position {
 }
 
 /// Answers the jobs of `queue` in turn until every handle on the engine has gone; `context` bounds
-/// a job's prompt and answer together, and `learned` learns each answer's picks.
+/// a job's prompt and answer together, `learned` learns each answer's picks, and `watch` is told
+/// what each answer came to.
 pub fn serve(
     queue: Receiver<Job>,
     model: &mut Model,
     tokenizer: &Tokenizer,
     context: TokenCount,
     mut learned: Option<Learned>,
+    mut watch: impl FnMut(&Answered),
 ) {
     let mut conversation = Conversation::new(model);
     for job in queue {
         let learned = learned.as_mut();
-        answer(job, model, &mut conversation, tokenizer, context, learned);
+        let answered = answer(job, model, &mut conversation, tokenizer, context, learned);
+        watch(&answered);
     }
 }
 
 /// Answers `job` after what `conversation` holds of its prompt, in `model`, whose picks `learned`
-/// then learns.
+/// then learns, and gives what the answer came to.
 fn answer(
     job: Job,
     model: &mut Model,
@@ -400,12 +418,13 @@ fn answer(
     tokenizer: &Tokenizer,
     context: TokenCount,
     learned: Option<&mut Learned>,
-) {
+) -> Answered {
     let (read, marks) = conversation.resume(&job.prompt, model, tokenizer);
-    generate::answer(job, read, tokenizer, context, |tokens| {
+    let answered = generate::answer(job, read, tokenizer, context, |tokens| {
         conversation.feed(tokens, model, marks)
     });
     if let Some(learned) = learned {
         learned.learn(model);
     }
+    answered
 }

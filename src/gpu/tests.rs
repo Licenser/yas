@@ -7,7 +7,7 @@ use crate::deepseek41::fixture::Reference;
 use crate::gguf::GgmlType;
 use crate::matrix::{Matrix, Region};
 use cudarc::driver::sys::{self, CUpointer_attribute};
-use cudarc::driver::{CudaSlice, DevicePtr, DriverError};
+use cudarc::driver::{CudaSlice, DevicePtr, DriverError, result};
 use half::{bf16, f16};
 use proptest::prelude::*;
 use proptest::sample::select;
@@ -1146,6 +1146,25 @@ fn spans_wait_for_a_report_after_their_work() {
     let names = |spans: Vec<super::Span>| spans.iter().map(|span| span.name).collect::<Vec<_>>();
     assert_eq!(names(first), [c"done"]);
     assert_eq!(names(timing.spans().unwrap()), [c"long"]);
+}
+
+/// What is free of a GPU's memory is some of all there is, and asking for it leaves the thread
+/// in the CUDA context of another GPU it was in, as its work there counts on.
+#[test]
+fn asking_for_memory_leaves_the_thread_in_its_context() {
+    let memory = GPU.memory().unwrap();
+    let some = Bytes(0) < memory.free && memory.free <= memory.total;
+    assert!(some, "{memory:?}");
+    assert_ne!(GPU.name().unwrap(), "");
+    let count = usize::try_from(result::device::get_count().unwrap()).unwrap();
+    for ordinal in (0..count).filter(|&ordinal| ordinal != GPU.ordinal()) {
+        let working = Gpu::new(ordinal).unwrap();
+        let context = working.stream.context();
+        context.bind_to_thread().unwrap();
+        GPU.memory().unwrap();
+        let current = result::ctx::get_current().unwrap();
+        assert_eq!(current, Some(context.cu_ctx()), "GPU {ordinal}");
+    }
 }
 
 /// Memory freed in a single token's pass goes to the next allocation of its size, zeroed when zeros

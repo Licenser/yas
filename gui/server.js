@@ -1,4 +1,8 @@
-// What the page asks of the server: its model, an answer as it is written, and a text's HTML.
+// What the page asks of the server: its model, an answer as it is written, a text's HTML, and
+// its stats.
+
+// Where the browser keeps the API key between visits.
+export const KEY = "yas-key";
 
 // A request the server refused, with its status and the reason it gave.
 export class Refused extends Error {
@@ -35,6 +39,11 @@ export class Server {
   async model() {
     const list = await (await this.ask("/v1/models")).json();
     return list.data[0]?.id;
+  }
+
+  // What the engine has counted and measured of its answers.
+  async stats() {
+    return (await this.ask("/api/stats")).json();
   }
 
   // The HTML of a markdown text.
