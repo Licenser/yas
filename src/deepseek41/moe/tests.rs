@@ -326,24 +326,75 @@ fn a_small_expert_in_a_large_experts_range_gives_a_fresh_copys_outputs() {
         .unwrap();
     moe.admit(&GPU, ExpertId(1), &mut spare, &mut arena)
         .unwrap();
-    let range = moe.range(&GPU, ExpertId(1), &arena).unwrap();
-    assert_eq!(range, 0..small.0);
-    let mut rng = StdRng::seed_from_u64(12);
-    for tokens in [1, 8] {
-        let x: Vec<f32> = (0..tokens * 256)
-            .map(|_| rng.random_range(-1.0..1.0))
-            .collect();
-        let (x, weights) = (
-            GPU.upload(&x).unwrap(),
-            GPU.upload(&vec![0.5; tokens]).unwrap(),
-        );
-        let run = |expert: &Expert| {
+    let range = arena.range(moe.experts[1].matrices_on(&GPU).unwrap());
+    assert_eq!(range, Some(0..small.0));
+    assert_eq!(outputs(&moe.experts[1], 12), outputs(&fresh, 12));
+}
+
+/// The outputs on the GPU of `expert`, `dim` 256 wide, for a token and for a chunk of eight drawn
+/// from `seed`.
+fn outputs(expert: &Expert, seed: u64) -> Vec<Vec<f32>> {
+    let mut rng = StdRng::seed_from_u64(seed);
+    [1, 8]
+        .map(|tokens| {
+            let x: Vec<f32> = (0..tokens * 256)
+                .map(|_| rng.random_range(-1.0..1.0))
+                .collect();
+            let (x, weights) = (
+                GPU.upload(&x).unwrap(),
+                GPU.upload(&vec![0.5; tokens]).unwrap(),
+            );
             let out = expert
                 .apply_on_gpu(&KERNELS, &x, &weights.slice(..))
                 .unwrap();
             GPU.download(&out).unwrap()
-        };
-        assert_eq!(run(&moe.experts[1]), run(&fresh), "{tokens} tokens");
+        })
+        .to_vec()
+}
+
+/// An expert no hole holds, though the arena's free bytes would, comes onto the GPU once the arena
+/// is compacted; it and the expert compaction slid by less than its span give fresh copies' outputs.
+#[test]
+fn an_expert_comes_into_a_compacted_arena_and_both_give_fresh_copies_outputs() {
+    let (large, small) = (GgmlType::Q8_0, GgmlType::IQ1_M);
+    let mixes = [
+        [large, small, small],
+        [large; 3],
+        [large, small, small],
+        [large, large, small],
+    ];
+    let kinds = |e: usize| mixes[e % 4];
+    let mut moe = layer_of(14, 256, kinds, |weights| weights);
+    let spans = [0, 1, 2, 3].map(|e| span(&moe, e).0);
+    assert!(spans[0] < spans[3] && spans[3] <= 2 * spans[0] && spans[0] < spans[1]);
+    let mut arena = GPU.arena(Bytes(spans[0] + spans[1] + spans[2])).unwrap();
+    // SAFETY: the experts' memory outlives the copies, done below.
+    let fresh = [1, 3].map(|e| unsafe { moe.experts[e].copied(&GPU) }.unwrap());
+    GPU.synchronize().unwrap();
+    let mut spare = Spare::default();
+    for e in [0, 1, 2] {
+        moe.admit(&GPU, ExpertId(e), &mut spare, &mut arena)
+            .unwrap();
+    }
+    for e in [0, 2] {
+        moe.evict(&GPU, ExpertId(e), &mut spare, &mut arena)
+            .unwrap();
+    }
+    let refused = moe.admit(&GPU, ExpertId(3), &mut spare, &mut arena);
+    assert!(matches!(refused, Err(MoveError::NoRoom)), "{refused:?}");
+    let moved = arena.compact(&GPU, moe.matrices_on_mut(&GPU)).unwrap();
+    assert_eq!(moved, Bytes(spans[1]));
+    moe.admit(&GPU, ExpertId(3), &mut spare, &mut arena)
+        .unwrap();
+    let ranges = [1, 3].map(|e| arena.range(moe.experts[e].matrices_on(&GPU).unwrap()));
+    let ends = [spans[1], spans[1] + spans[3]];
+    assert_eq!(ranges, [Some(0..ends[0]), Some(ends[0]..ends[1])]);
+    for (e, fresh) in [1, 3].into_iter().zip(&fresh) {
+        assert_eq!(
+            outputs(&moe.experts[e], 14),
+            outputs(fresh, 14),
+            "expert {e}"
+        );
     }
 }
 

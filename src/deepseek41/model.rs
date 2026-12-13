@@ -18,9 +18,7 @@ use crate::deepseek41::moe::{
 };
 use crate::deepseek41::profile::Profile;
 use crate::gguf::Gguf;
-use crate::gpu::{
-    Arena, Buffer, Bytes, CopyMemory, Gpu, GpuError, Holes, Lane, Marker, SPAN_ALIGN,
-};
+use crate::gpu::{Arena, Buffer, Bytes, CopyMemory, Gpu, GpuError, Lane, Marker, SPAN_ALIGN};
 use crate::matrix::{Matrix, Resident};
 use crate::ops::rms_norm;
 use crate::probes;
@@ -33,8 +31,8 @@ use rayon::prelude::*;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 use std::mem;
-use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// A DeepSeek-V4.1 model: the weights it multiplies read from its GGUF files once, into memory
 /// or onto GPUs; its engram tables looked up in the files.
@@ -635,12 +633,12 @@ const MOVES: usize = 256;
 const STAY: Share = Share { part: 5, whole: 4 };
 
 /// An expert of the model, its layer and its id there, the bytes it takes in the arena when it is
-/// on the GPU or can come onto it, and the range of the arena it lies in when on the GPU.
-#[derive(Clone, Debug)]
+/// on the GPU or can come onto it, and whether it is on the GPU.
+#[derive(Clone, Copy, Debug)]
 struct Held {
     expert: (usize, ExpertId),
     span: Option<Bytes>,
-    range: Option<Range<usize>>,
+    on: bool,
 }
 
 /// Experts that leave the GPU, `out`, to make room for one that comes onto it, `into`.
@@ -651,16 +649,16 @@ struct Move {
 }
 
 /// The moves, at most `most`, that bring onto the GPU the first of `experts` by `order` whose spans
-/// fit in the arena, each into the shortest of `holes` or of those left by experts past them and
-/// past `stay` of it, the last first, while no hole holds it; one no hole would hold were all those
-/// gone stays off.
-fn moves(experts: &[Held], order: &[usize], holes: &Holes, stay: Share, most: usize) -> Vec<Move> {
+/// fit in the arena, each into `free` bytes or those left by experts past them and past `stay` of
+/// it, the last first, while the free bytes fall short of it; one they would fall short of were all
+/// those gone stays off.
+fn moves(experts: &[Held], order: &[usize], free: Bytes, stay: Share, most: usize) -> Vec<Move> {
     let span = |i: usize| experts[i].span.map_or(0, |span| span.0);
-    let held: usize = (experts.iter())
-        .filter_map(|held| held.range.as_ref())
-        .map(ExactSizeIterator::len)
+    let held: usize = (0..experts.len())
+        .filter(|&i| experts[i].on)
+        .map(span)
         .sum();
-    let room = held + holes.free().0;
+    let room = held + free.0;
     let (mut left, mut end) = (room, 0);
     let (mut coming, mut leaving) = (Vec::new(), Vec::new());
     for &i in order.iter().filter(|&&i| experts[i].span.is_some()) {
@@ -669,45 +667,44 @@ fn moves(experts: &[Held], order: &[usize], holes: &Holes, stay: Share, most: us
             left -= span(i);
         }
         end += span(i);
-        let on = experts[i].range.is_some();
+        let on = experts[i].on;
         if fits && !on {
             coming.push(i);
         } else if !fits && on && end > stay.of(room) {
             leaving.push(i);
         }
     }
-    let range = |i: usize| experts[i].range.clone().expect("an expert on the GPU");
-    let mut holes = holes.clone();
-    // The holes with every expert still to leave gone, which shrink only as experts come.
-    let mut all = holes.clone();
-    for &i in &leaving {
-        all.give(range(i));
-    }
+    let (mut free, mut leaves) = (free.0, leaving.iter().map(|&i| span(i)).sum::<usize>());
     let mut moves = Vec::new();
     for into in coming {
         if moves.len() == most {
             break;
         }
-        let span = Bytes(span(into));
-        if all.largest() < span {
+        if free + leaves < span(into) {
             continue;
         }
         let mut out = Vec::new();
-        let taken = loop {
-            if let Some(taken) = holes.take(span) {
-                break taken;
-            }
+        while free < span(into) {
             let i = leaving
                 .pop()
                 .expect("experts to leave, as all of them make room");
-            holes.give(range(i));
+            (free, leaves) = (free + span(i), leaves - span(i));
             out.push(experts[i].expert);
-        };
-        all.cut(taken);
+        }
+        free -= span(into);
         let into = experts[into].expert;
         moves.push(Move { out, into });
     }
     moves
+}
+
+/// What [`Model::follow`] made of its moves: how many experts came onto the GPU and went off it,
+/// and the bytes of those compacting the arena moved and how long it took, when it did.
+#[derive(Debug)]
+struct Made {
+    came: usize,
+    went: usize,
+    compacted: Option<(Bytes, Duration)>,
 }
 
 /// Where an expert's matrices go, and the copy a later GPU, by its index, keeps of one that
@@ -1050,65 +1047,90 @@ impl<'a> Model<'a> {
         let Some(arena) = &self.arena else {
             return 0;
         };
-        let held = self.held(gpu, arena);
+        let held = self.held(gpu);
         let owners: Vec<(usize, ExpertId)> = held.iter().map(|held| held.expert).collect();
         let order = placement(&self.config, Some(profile), &owners, self.pass);
-        let wanted = moves(&held, &order, arena.holes(), STAY, usize::MAX);
-        let (mut came, mut went) = (0, 0);
-        for step in wanted.iter().take(MOVES) {
-            let made = self.make(gpu, step);
-            went += made.0;
-            if let Err(err) = made.1 {
-                tracing::warn!("cannot move experts between the GPU and memory: {err}");
-                break;
-            }
-            came += 1;
+        let wanted = moves(&held, &order, arena.holes().free(), STAY, usize::MAX);
+        let (made, result) = self.make(gpu, &wanted[..wanted.len().min(MOVES)]);
+        if let Err(err) = result {
+            tracing::warn!("cannot move experts between the GPU and memory: {err}");
         }
+        let Made { came, went, .. } = made;
         if let Some(arena) = &self.arena
             && came > 0
         {
             let holes = arena.holes();
             let (free, largest) = (holes.free().0 >> 20, holes.largest().0 >> 20);
             let (more, mapped) = (wanted.len() - came, self.following.mapped().0 >> 20);
+            let compacted = made.compacted.map_or(String::new(), |(moved, took)| {
+                format!(
+                    ", compacting {} MiB of them in {} ms",
+                    moved.0 >> 20,
+                    took.as_millis()
+                )
+            });
             tracing::info!(
-                "moved {came} experts onto the GPU and {went} off it, {more} more wanted; \
-                 {free} MiB free on it for experts, {largest} MiB the most in one range, \
+                "moved {came} experts onto the GPU and {went} off it{compacted}, {more} more \
+                 wanted; {free} MiB free on it for experts, {largest} MiB the most in one range, \
                  {mapped} MiB mapped for experts off it"
             );
         }
         came
     }
 
-    /// The model's experts, layer by layer, with the bytes they take in `arena` when they are on
-    /// `gpu` or stream there, and the range of it they lie in when on it.
-    fn held(&self, gpu: &Gpu, arena: &Arena) -> Vec<Held> {
+    /// The model's experts, layer by layer, with the bytes they take in the arena when they are on
+    /// `gpu` or stream there, and whether they are on it.
+    fn held(&self, gpu: &Gpu) -> Vec<Held> {
         let experts = self.config.moe.experts;
         (self.blocks.iter().enumerate())
             .flat_map(|(layer, block)| {
+                let mut on = vec![false; experts];
+                for id in block.moe.on(gpu) {
+                    on[id.0] = true;
+                }
                 (0..experts).map(move |e| Held {
                     expert: (layer, ExpertId(e)),
                     span: block.moe.sizes(gpu, ExpertId(e)).map(Arena::span),
-                    range: block.moe.range(gpu, ExpertId(e), arena),
+                    on: on[e],
                 })
             })
             .collect()
     }
 
-    /// Makes `step` on `gpu`, its experts leaving before its expert comes; gives how many left.
-    fn make(&mut self, gpu: &'a Gpu, step: &Move) -> (usize, Result<(), MoveError>) {
-        let spare = &mut self.following;
-        let arena = self
-            .arena
-            .as_mut()
-            .expect("an arena the experts move within");
-        for (went, &(layer, id)) in step.out.iter().enumerate() {
+    /// Makes `steps` on `gpu`: every expert they take off leaves first, then each they bring
+    /// comes, the arena compacted once no hole holds one, which once is enough as all have left.
+    fn make(&mut self, gpu: &'a Gpu, steps: &[Move]) -> (Made, Result<(), MoveError>) {
+        let mut made = Made {
+            came: 0,
+            went: 0,
+            compacted: None,
+        };
+        let (spare, arena) = (&mut self.following, self.arena.as_mut());
+        let arena = arena.expect("an arena the experts move within");
+        for &(layer, id) in steps.iter().flat_map(|step| &step.out) {
             if let Err(err) = self.blocks[layer].moe.evict(gpu, id, spare, arena) {
-                return (went, Err(err));
+                return (made, Err(err));
             }
+            made.went += 1;
         }
-        let (layer, id) = step.into;
-        let came = self.blocks[layer].moe.admit(gpu, id, spare, arena);
-        (step.out.len(), came)
+        for &(layer, id) in steps.iter().map(|step| &step.into) {
+            let mut came = self.blocks[layer].moe.admit(gpu, id, spare, arena);
+            if matches!(came, Err(MoveError::NoRoom)) && made.compacted.is_none() {
+                let start = Instant::now();
+                let experts =
+                    (self.blocks.iter_mut()).flat_map(|block| block.moe.matrices_on_mut(gpu));
+                match arena.compact(gpu, experts) {
+                    Ok(moved) => made.compacted = Some((moved, start.elapsed())),
+                    Err(err) => return (made, Err(err.into())),
+                }
+                came = self.blocks[layer].moe.admit(gpu, id, spare, arena);
+            }
+            if let Err(err) = came {
+                return (made, Err(err));
+            }
+            made.came += 1;
+        }
+        (made, Ok(()))
     }
 
     /// A sequence that holds no tokens yet.

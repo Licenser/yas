@@ -207,20 +207,17 @@ fn an_arena_compacted_without_one_of_its_experts_panics() {
     let _ = arena.compact(&GPU, [second.each_mut()]);
 }
 
-/// What to do to the holes: take some bytes, give back a taken range, or cut a piece out of a
-/// hole, the pieces chosen by index.
+/// What to do to the holes: take some bytes, or give back a taken range chosen by index.
 #[derive(Clone, Debug)]
 enum Step {
     Take(usize),
     Give(Index),
-    Cut(Index, Index, Index),
 }
 
 fn step() -> impl Strategy<Value = Step> {
     prop_oneof![
         (1..8 * SPAN_ALIGN).prop_map(Step::Take),
         any::<Index>().prop_map(Step::Give),
-        (any::<Index>(), any::<Index>(), any::<Index>()).prop_map(|(h, a, b)| Step::Cut(h, a, b)),
     ]
 }
 
@@ -240,8 +237,8 @@ fn runs(free: &[bool]) -> Vec<Range<usize>> {
 proptest! {
     /// Holes match a map of the arena's units free and taken through any steps: a take gets the
     /// shortest hole that holds its bytes rounded up to the alignment, from its start, or none when
-    /// no hole does; a give frees its range and a cut takes its own; holes never touch, so all given
-    /// back is one hole; the largest and the free bytes are those of the map.
+    /// no hole does; a give frees its range; holes never touch, so all given back is one hole; the
+    /// largest and the free bytes are those of the map.
     #[test]
     fn holes_follow_the_arenas_free_units(units in 1_usize..48, steps in vec(step(), 0..60)) {
         let mut holes = Holes::new(Bytes(units * SPAN_ALIGN));
@@ -269,16 +266,7 @@ proptest! {
                     free[range.start / SPAN_ALIGN..range.end / SPAN_ALIGN].fill(true);
                     holes.give(range);
                 }
-                Step::Cut(h, a, b) if !before.is_empty() => {
-                    let hole = &before[h.index(before.len())];
-                    let units = hole.len() / SPAN_ALIGN;
-                    let (a, b) = (a.index(units + 1), b.index(units + 1));
-                    let range = hole.start + a.min(b) * SPAN_ALIGN..hole.start + a.max(b) * SPAN_ALIGN;
-                    free[range.start / SPAN_ALIGN..range.end / SPAN_ALIGN].fill(false);
-                    holes.cut(range.clone());
-                    taken.push(range);
-                }
-                Step::Give(_) | Step::Cut(..) => {}
+                Step::Give(_) => {}
             }
             let after = runs(&free);
             let got: Vec<Range<usize>> = holes.ends.iter().map(|(&start, &end)| start..end).collect();

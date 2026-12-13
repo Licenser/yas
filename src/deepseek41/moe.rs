@@ -17,7 +17,6 @@ use crate::threads::crew;
 use crate::weights::Weights;
 use cudarc::driver::{CudaSlice, CudaView};
 use std::cell::RefCell;
-use std::ops::Range;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -517,6 +516,21 @@ impl<'a> Expert<'a> {
         ])
     }
 
+    /// Its matrices, when all three are on `gpu`, to move within its memory.
+    fn matrices_on_mut(&mut self, gpu: &Gpu) -> Option<[&mut GpuMatrix; 3]> {
+        fn on<'w>(weights: &'w mut Weights, gpu: &Gpu) -> Option<&'w mut GpuMatrix> {
+            match weights {
+                Weights::Gpu(on, matrix) if std::ptr::eq(*on, gpu) => Some(matrix),
+                _ => None,
+            }
+        }
+        Some([
+            on(&mut self.gate, gpu)?,
+            on(&mut self.up, gpu)?,
+            on(&mut self.down, gpu)?,
+        ])
+    }
+
     /// Whether its three matrices are on `gpu`.
     fn is_on(&self, gpu: &Gpu) -> bool {
         [&self.gate, &self.up, &self.down]
@@ -873,10 +887,12 @@ impl<'a> Moe<'a> {
         Some(matrices.map(|matrix| Bytes(matrix.bytes().len())))
     }
 
-    /// The range of `arena` expert `id` lies in, when it is on `gpu` there.
-    #[must_use]
-    pub fn range(&self, gpu: &Gpu, id: ExpertId, arena: &Arena) -> Option<Range<usize>> {
-        arena.range(self.experts[id.0].matrices_on(gpu)?)
+    /// The matrices of the experts on `gpu`, to move within its memory.
+    pub fn matrices_on_mut<'m>(
+        &'m mut self,
+        gpu: &'m Gpu,
+    ) -> impl Iterator<Item = [&'m mut GpuMatrix; 3]> + 'm {
+        (self.experts.iter_mut()).filter_map(move |expert| expert.matrices_on_mut(gpu))
     }
 
     /// The layer's experts that stream to `gpu`.

@@ -76,23 +76,6 @@ impl Holes {
         self.open(merged);
     }
 
-    /// Takes `range`, which lies within a hole, out of it.
-    ///
-    /// # Panics
-    ///
-    /// When `range` lies outside every hole.
-    pub fn cut(&mut self, range: Range<usize>) {
-        if range.is_empty() {
-            return;
-        }
-        let (&start, &end) = (self.ends.range(..=range.start).next_back())
-            .filter(|(_, end)| **end >= range.end)
-            .expect("a range within a hole");
-        self.close(start);
-        self.open(start..range.start);
-        self.open(range.end..end);
-    }
-
     /// The length of the longest hole.
     #[must_use]
     pub fn largest(&self) -> Bytes {
