@@ -1,15 +1,15 @@
 use super::{
     Block, ExpertPlace, Held, LEAST_KEPT, LOCKED_PER_TABLE_BYTE, MISSES_WITHIN, Model, Move,
     Recency, Share, even_pass_tokens, fits, hottest, kept, moves, pass_tokens, placement,
-    plan_dense, plan_experts, ranked, reaching, sequence_tokens, shares, taken,
+    plan_dense, plan_experts, ranked, reaching, sequence_tokens, shares,
 };
 use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::Loader;
-use crate::deepseek41::moe::{ExpertId, Picks, SINGLE, fit};
+use crate::deepseek41::moe::{ExpertId, Picks, SINGLE};
 use crate::deepseek41::profile::Profile;
 use crate::gguf::GgmlType;
-use crate::gpu::{Bytes, Gpu};
+use crate::gpu::{Arena, Bytes, Gpu, Holes, SPAN_ALIGN};
 use crate::matrix::Matrix;
 use crate::tokens::{TokenCount, TokenId};
 use crate::weights::Weights;
@@ -446,7 +446,7 @@ fn routed_experts_fill_each_gpu_in_turn() {
         (&gpus[1], Bytes(2 * expert + expert / 4)),
     ];
     let order: Vec<usize> = (0..experts.len()).rev().collect();
-    let planned = plan_experts(&mut plan, &experts, &order, &mut rooms).unwrap();
+    let (planned, _) = plan_experts(&mut plan, &experts, &order, &mut rooms).unwrap();
     let left = rooms.map(|(_, room)| room);
     assert_eq!(left, [Bytes(expert / 2), Bytes(expert / 4)]);
     let last = experts.len() - 3;
@@ -462,6 +462,52 @@ fn routed_experts_fill_each_gpu_in_turn() {
         .map(|copy| copy.and_then(|(_, copy)| gpus_of(&mut placed, vec![copy], &gpus)[0]))
         .collect();
     assert_eq!(copies, cached);
+}
+
+/// The first GPU's experts lie back to back in one arena of their size, which the plan gives;
+/// copies on a later GPU lie in memory of their own.
+#[test]
+fn the_first_gpus_experts_lie_back_to_back_in_one_arena() {
+    let ordinal = Gpu::roomiest().unwrap();
+    let gpus = [Gpu::new(ordinal).unwrap(), Gpu::new(ordinal).unwrap()];
+    let tiny = Reference::open("tiny.gguf");
+    let experts = experts(&tiny);
+    let span = Arena::span(experts[0].map(|m| Bytes(m.bytes().len()))).0;
+    let mut plan = Plan::new(tiny.gguf());
+    let mut rooms = [
+        (&gpus[0], Bytes(3 * span + span / 2)),
+        (&gpus[1], Bytes(span + span / 2)),
+    ];
+    let order: Vec<usize> = (0..experts.len()).rev().collect();
+    let (planned, arena) = plan_experts(&mut plan, &experts, &order, &mut rooms).unwrap();
+    let arena = arena.unwrap();
+    let mut placed = plan.read(Readers::default()).unwrap();
+    let mut ranges = Vec::new();
+    for place in planned {
+        let on = place.matrices.map(|planned| placed.take(planned));
+        if let [
+            Weights::Gpu(_, gate),
+            Weights::Gpu(_, up),
+            Weights::Gpu(_, down),
+        ] = &on
+        {
+            ranges.push(arena.range([gate, up, down]).unwrap());
+        }
+        if let Some((_, copy)) = place.cached {
+            let copy = copy.map(|planned| placed.take(planned));
+            let [
+                Weights::Gpu(_, gate),
+                Weights::Gpu(_, up),
+                Weights::Gpu(_, down),
+            ] = &copy
+            else {
+                panic!("a copy on the later GPU");
+            };
+            assert_eq!(arena.range([gate, up, down]), None);
+        }
+    }
+    assert_eq!(ranges, [0..span, span..2 * span, 2 * span..3 * span]);
+    assert_eq!(arena.holes().free(), Bytes(0));
 }
 
 /// An expert goes to a GPU only with room left for the page tables each GPU keeps of the memory
@@ -481,7 +527,7 @@ fn experts_leave_room_for_the_page_tables_of_locked_memory() {
         plan.memory(dense);
         let mut rooms = [(&gpus[0], Bytes(room))];
         let order: Vec<usize> = (0..experts.len()).rev().collect();
-        let planned = plan_experts(&mut plan, &experts, &order, &mut rooms).unwrap();
+        let (planned, _) = plan_experts(&mut plan, &experts, &order, &mut rooms).unwrap();
         let mut placed = plan.read(Readers::default()).unwrap();
         let placed = gpus_of(&mut placed, matrices(planned), &gpus);
         assert_eq!(
@@ -504,7 +550,8 @@ fn weights_of_a_type_without_a_gpu_kernel_go_into_memory() {
     let mut plan = Plan::new(tiny.gguf());
     let dense = [f16, bf16].map(|matrix| plan_dense(&mut plan, Some(&gpus[0]), matrix).unwrap());
     let mut rooms = [(&gpus[0], Bytes(usize::MAX))];
-    let planned = plan_experts(&mut plan, &[[f16; 3], [bf16; 3]], &[1, 0], &mut rooms).unwrap();
+    let (planned, _) =
+        plan_experts(&mut plan, &[[f16; 3], [bf16; 3]], &[1, 0], &mut rooms).unwrap();
     assert_eq!(rooms[0].1, Bytes(usize::MAX - 3 * bf16.bytes().len()));
     let mut placed = plan.read(Readers::default()).unwrap();
     let dense = dense.map(|planned| gpu_of(&mut placed, planned, &gpus));
@@ -682,19 +729,37 @@ proptest! {
     }
 }
 
-/// The bytes of the matrices `bytes` gives.
-fn total(bytes: [Bytes; 3]) -> usize {
-    bytes.iter().map(|bytes| bytes.0).sum()
+/// Experts back to back in an arena by `held`, each its span in units of [`SPAN_ALIGN`], the units
+/// free after it, whether it is on the GPU and whether it streams there; then `tail` units free.
+fn laid(held: &[(usize, usize, bool, bool)], tail: usize) -> (Vec<Held>, Holes) {
+    let (mut experts, mut taken, mut at) = (Vec::new(), Vec::new(), 0);
+    for (i, &(span, gap, on, streams)) in held.iter().enumerate() {
+        let range = on.then(|| at..at + span * SPAN_ALIGN);
+        if let Some(range) = &range {
+            taken.push(range.clone());
+            at = range.end + gap * SPAN_ALIGN;
+        }
+        let span = (on || streams).then_some(Bytes(span * SPAN_ALIGN));
+        experts.push(Held {
+            expert: (i / 8, ExpertId(i % 8)),
+            span,
+            range,
+        });
+    }
+    let mut holes = Holes::new(Bytes(at + tail * SPAN_ALIGN));
+    for range in taken {
+        holes.cut(range);
+    }
+    (experts, holes)
 }
 
-/// The room of the GPU's memory for experts: the blocks `free` and those `experts` lie in.
-fn room_of(experts: &[Held], free: &[Bytes]) -> usize {
-    let held: usize = experts
-        .iter()
-        .filter_map(|held| held.rooms)
-        .map(total)
+/// The bytes of the arena: its holes and the ranges `experts` lie in.
+fn room_of(experts: &[Held], holes: &Holes) -> usize {
+    let held: usize = (experts.iter())
+        .filter_map(|held| held.range.as_ref())
+        .map(ExactSizeIterator::len)
         .sum();
-    held + free.iter().map(|bytes| bytes.0).sum::<usize>()
+    held + holes.free().0
 }
 
 /// Which of `experts` fit in `room` taken in `order`, each in what is left, and the bytes of
@@ -703,103 +768,90 @@ fn fitting(experts: &[Held], order: &[usize], room: usize) -> (Vec<bool>, Vec<us
     let (mut fits, mut end) = (vec![false; experts.len()], vec![0; experts.len()]);
     let (mut left, mut before) = (room, 0);
     for &i in order {
-        let Some(sizes) = experts[i].sizes else {
+        let Some(span) = experts[i].span else {
             continue;
         };
-        fits[i] = total(sizes) <= left;
-        left -= if fits[i] { total(sizes) } else { 0 };
-        before += total(sizes);
+        fits[i] = span.0 <= left;
+        left -= if fits[i] { span.0 } else { 0 };
+        before += span.0;
         end[i] = before;
     }
     (fits, end)
 }
 
-/// `experts` and the blocks `free` once each move of `moves` is made, each coming expert into the
-/// blocks [`fit`] picks.
-fn moved(experts: &[Held], free: &[Bytes], moves: &[Move]) -> (Vec<Held>, Vec<Bytes>) {
-    let (mut after, mut free) = (experts.to_vec(), free.to_vec());
+/// `experts` and `holes` once each move of `moves` is made, each coming expert into the hole
+/// [`Holes::take`] picks.
+fn moved(experts: &[Held], holes: &Holes, moves: &[Move]) -> (Vec<Held>, Holes) {
+    let (mut after, mut holes) = (experts.to_vec(), holes.clone());
     let at = |expert: (usize, ExpertId)| expert.0 * 8 + expert.1.0;
     for step in moves {
         for &out in &step.out {
-            free.extend(after[at(out)].rooms.take().unwrap());
+            holes.give(after[at(out)].range.take().unwrap());
         }
-        let places = fit(&free, after[at(step.into)].sizes.unwrap()).unwrap();
-        after[at(step.into)].rooms = Some(taken(&mut free, places));
+        after[at(step.into)].range = holes.take(after[at(step.into)].span.unwrap());
     }
-    (after, free)
+    (after, holes)
 }
 
 proptest! {
-    /// A plan brings onto the GPU experts whose bytes fit in its room taken in `order`, each that
-    /// fits in what is left, into blocks free or left by experts past them and past `stay` of the
-    /// room, which leave the last first, only while the coming one fits no free blocks: each expert
-    /// once, those coming earliest first, at most as many as asked. After its moves no expert left
-    /// off fits were every leaving one gone, a new plan finds none, and with matrices of one size
+    /// A plan brings onto the GPU experts whose spans fit in the arena taken in `order`, each that
+    /// fits in what is left, into holes or ranges left by experts past them and past `stay` of the
+    /// arena, which leave the last first, only while no hole holds the coming one: each expert once,
+    /// those coming earliest first, at most as many as asked. After its moves no expert left off
+    /// fits a hole were every leaving one gone, a new plan finds none, and with spans of one size
     /// and no band the GPU holds exactly the experts that fit.
     #[test]
     fn moves_bring_the_first_experts_that_fit_onto_the_gpu(
-        (held, order) in vec(([1_usize..4, 1..4, 1..4], [0_usize..2, 0..2, 0..2], any::<bool>(), any::<bool>()), 0..48)
+        (held, order) in vec((1_usize..4, 0_usize..3, any::<bool>(), any::<bool>()), 0..48)
             .prop_flat_map(|held| {
                 let order: Vec<usize> = (0..held.len()).collect();
                 (Just(held), Just(order).prop_shuffle())
             }),
-        free in vec(1_usize..5, 0..6),
+        tail in 0_usize..6,
         (part, whole) in (1_usize..4).prop_flat_map(|whole| (whole..=2 * whole, Just(whole))),
         most in 0_usize..12,
     ) {
-        let experts: Vec<Held> = (held.iter().enumerate())
-            .map(|(i, &(sizes, slack, on, streams))| Held {
-                expert: (i / 8, ExpertId(i % 8)),
-                sizes: (on || streams).then_some(sizes.map(Bytes)),
-                rooms: on.then(|| [0, 1, 2].map(|m| Bytes(sizes[m] + slack[m]))),
-            })
-            .collect();
-        let free: Vec<Bytes> = free.into_iter().map(Bytes).collect();
+        let (experts, holes) = laid(&held, tail);
         let index = |expert: (usize, ExpertId)| expert.0 * 8 + expert.1.0;
-        let (room, stay) = (room_of(&experts, &free), Share { part, whole });
-        let all = moves(&experts, &order, &free, stay, usize::MAX);
-        let some = moves(&experts, &order, &free, stay, most);
+        let (room, stay) = (room_of(&experts, &holes), Share { part, whole });
+        let all = moves(&experts, &order, &holes, stay, usize::MAX);
+        let some = moves(&experts, &order, &holes, stay, most);
         prop_assert_eq!(&some[..], &all[..most.min(all.len())]);
         let (fits, end) = fitting(&experts, &order, room);
-        let leaving = |i: usize, now: &[Held]| now[i].rooms.is_some() && !fits[i] && end[i] > stay.of(room);
-        let (mut after, mut pool, mut seen) = (experts.clone(), free.clone(), BTreeSet::new());
+        let leaving = |i: usize, now: &[Held]| now[i].range.is_some() && !fits[i] && end[i] > stay.of(room);
+        let (mut after, mut pool, mut seen) = (experts.clone(), holes.clone(), BTreeSet::new());
         for step in &all {
             let into = index(step.into);
-            prop_assert!(after[into].rooms.is_none() && fits[into]);
+            prop_assert!(after[into].range.is_none() && fits[into]);
             prop_assert!(seen.insert(step.into));
-            let sizes = experts[into].sizes.unwrap();
+            let span = experts[into].span.unwrap();
             for &out in &step.out {
-                prop_assert!(leaving(index(out), &after) && fit(&pool, sizes).is_none());
+                prop_assert!(leaving(index(out), &after) && pool.largest() < span);
                 prop_assert!(seen.insert(out));
-                pool.extend(after[index(out)].rooms.take().unwrap());
+                pool.give(after[index(out)].range.take().unwrap());
             }
-            let places = fit(&pool, sizes);
-            prop_assert!(places.is_some());
-            after[into].rooms = Some(taken(&mut pool, places.unwrap()));
+            after[into].range = pool.take(span);
+            prop_assert!(after[into].range.is_some());
         }
         let place = |expert| order.iter().position(|&i| i == index(expert));
         prop_assert!(all.iter().map(|step| place(step.into)).is_sorted());
         let leaving_order = all.iter().flat_map(|step| step.out.iter().map(|&out| place(out)));
         prop_assert!(leaving_order.collect::<Vec<_>>().is_sorted_by(|a, b| a > b));
-        let left: Vec<Bytes> = (0..experts.len())
-            .filter(|&i| leaving(i, &after))
-            .flat_map(|i| after[i].rooms.unwrap())
-            .chain(pool.iter().copied())
-            .collect();
-        for i in (0..experts.len()).filter(|&i| fits[i] && after[i].rooms.is_none()) {
-            prop_assert!(fit(&left, experts[i].sizes.unwrap()).is_none(), "{}", i);
+        let mut left = pool.clone();
+        for i in (0..experts.len()).filter(|&i| leaving(i, &after)) {
+            left.give(after[i].range.clone().unwrap());
+        }
+        for i in (0..experts.len()).filter(|&i| fits[i] && after[i].range.is_none()) {
+            prop_assert!(left.largest() < experts[i].span.unwrap(), "{}", i);
         }
         prop_assert_eq!(moves(&after, &order, &pool, stay, usize::MAX), Vec::new());
-        let one = |bytes: Option<[Bytes; 3]>| bytes.map(|_| [Bytes(1); 3]);
-        let uniform: Vec<Held> = (experts.iter())
-            .map(|held| Held { sizes: one(held.sizes), rooms: one(held.rooms), ..*held })
-            .collect();
-        let ones = vec![Bytes(1); free.len()];
+        let ones: Vec<_> = held.iter().map(|&(_, _, on, streams)| (1, 0, on, streams)).collect();
+        let (uniform, ones) = laid(&ones, tail);
         let whole = Share { part: 1, whole: 1 };
         let (after, _) = moved(&uniform, &ones, &moves(&uniform, &order, &ones, whole, usize::MAX));
         let (fits, _) = fitting(&uniform, &order, room_of(&uniform, &ones));
         for (i, held) in after.iter().enumerate() {
-            prop_assert_eq!(held.rooms.is_some(), fits[i], "{}", i);
+            prop_assert_eq!(held.range.is_some(), fits[i], "{}", i);
         }
     }
 }

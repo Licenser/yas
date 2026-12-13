@@ -8,7 +8,7 @@ use crate::deepseek41::config;
 use crate::deepseek41::kernels::Kernels;
 use crate::gguf::GgmlType;
 use crate::gpu::{
-    Buffer, Bytes, CopyMemory, Download, Gpu, GpuError, GpuMatrix, TokenRows, int8_row_bytes,
+    Arena, Buffer, Bytes, CopyMemory, Download, Gpu, GpuError, GpuMatrix, TokenRows, int8_row_bytes,
 };
 
 use crate::matrix::{Matrix, Region, Resident, Split, Tokens};
@@ -17,7 +17,7 @@ use crate::threads::crew;
 use crate::weights::Weights;
 use cudarc::driver::{CudaSlice, CudaView};
 use std::cell::RefCell;
-use std::cmp::Reverse;
+use std::ops::Range;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -92,13 +92,11 @@ pub struct Router<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Shape([(GgmlType, usize, usize); 3]);
 
-/// Memory for experts that move: page-locked places, freed or mapped, for those that leave the
-/// GPU, and blocks of the GPU memory that experts left, for those that come onto it.
+/// Page-locked places, freed or mapped, for experts that leave the GPU.
 #[derive(Debug, Default)]
 pub struct Spare {
     free: Vec<Resident>,
     mapped: usize,
-    blocks: Vec<GpuMatrix>,
 }
 
 /// Why an expert cannot move between the GPU and memory.
@@ -108,21 +106,8 @@ pub enum MoveError {
     Gpu(#[from] GpuError),
     #[error("cannot map memory for experts off the GPU: {0}")]
     Memory(#[from] io::Error),
-    #[error("no GPU memory that experts left holds the expert's matrices")]
+    #[error("no hole of the arena holds the expert's matrices")]
     NoRoom,
-}
-
-/// The distinct blocks among `free` of least room in all that hold matrices of `sizes`.
-#[must_use]
-pub fn fit(free: &[Bytes], sizes: [Bytes; 3]) -> Option<[usize; 3]> {
-    let mut order = [0, 1, 2];
-    order.sort_by_key(|&m| Reverse(sizes[m]));
-    let mut places = [0; 3];
-    for (n, &m) in order.iter().enumerate() {
-        let open = |&i: &usize| free[i] >= sizes[m] && order[..n].iter().all(|&o| places[o] != i);
-        places[m] = (0..free.len()).filter(open).min_by_key(|&i| free[i])?;
-    }
-    Some(places)
 }
 
 impl Spare {
@@ -174,25 +159,6 @@ impl Spare {
     fn give(&mut self, gpu: &Gpu, places: [Resident; 3]) {
         let locked = |place: &Resident| gpu.is_locked(place.matrix().bytes());
         self.free.extend(places.into_iter().filter(locked));
-    }
-
-    /// The rooms of the blocks of GPU memory it keeps.
-    #[must_use]
-    pub fn rooms(&self) -> Vec<Bytes> {
-        self.blocks.iter().map(GpuMatrix::room).collect()
-    }
-
-    /// Blocks for matrices of `sizes`, as [`fit`] picks them.
-    fn blocks_for(&mut self, sizes: [Bytes; 3]) -> Option<[GpuMatrix; 3]> {
-        let places = fit(&self.rooms(), sizes)?;
-        let mut order = [0, 1, 2];
-        // Taken from the last place first, so each swap leaves the places still to take.
-        order.sort_by_key(|&m| Reverse(places[m]));
-        let mut taken: [Option<GpuMatrix>; 3] = [None, None, None];
-        for m in order {
-            taken[m] = Some(self.blocks.swap_remove(places[m]));
-        }
-        Some(taken.map(|block| block.expect("a block for each matrix")))
     }
 }
 
@@ -464,21 +430,18 @@ impl<'a> Expert<'a> {
         }))
     }
 
-    /// Moves it from memory onto `gpu` into `blocks`, as [`Moe::admit`]; gives the memory it
-    /// leaves.
-    fn admit(&mut self, gpu: &'a Gpu, blocks: [GpuMatrix; 3]) -> Result<[Resident; 3], GpuError> {
+    /// Moves it from memory onto `gpu` into a range of `arena`, as [`Moe::admit`]; gives the
+    /// memory it leaves.
+    fn admit(&mut self, gpu: &'a Gpu, arena: &mut Arena) -> Result<[Resident; 3], MoveError> {
         assert!(
             self.streams_to(gpu),
             "an expert in memory that streams to the GPU"
         );
         let residents = (self.residents()).map(|residents| residents.map(Resident::clone));
         let residents = residents.expect("an expert in memory");
-        let copies = (residents.iter().zip(blocks))
-            .map(|(resident, block)| {
-                // SAFETY: the copies are done below, before the memory can change.
-                unsafe { gpu.copy_matrix_into(&resident.matrix(), block) }
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let matrices = residents.each_ref().map(Resident::matrix);
+        // SAFETY: the residents keep their bytes until the copies are done below.
+        let copies = unsafe { arena.copy_in(gpu, &matrices) }?.ok_or(MoveError::NoRoom)?;
         gpu.synchronize()?;
         for (weights, copy) in self.weights_mut().into_iter().zip(copies) {
             *weights = Weights::Gpu(gpu, copy);
@@ -843,7 +806,7 @@ impl<'a> Moe<'a> {
 
     /// Moves expert `id` from `gpu` into memory, into places `spare` gives, by copies on the GPU's
     /// stream of copies once the work queued so far is done, which are done when this returns;
-    /// `spare` keeps the GPU memory it leaves.
+    /// `arena`, which holds it, takes back the range it leaves.
     ///
     /// # Errors
     ///
@@ -852,13 +815,19 @@ impl<'a> Moe<'a> {
     ///
     /// # Panics
     ///
-    /// When the expert is not on `gpu`.
-    pub fn evict(&mut self, gpu: &Gpu, id: ExpertId, spare: &mut Spare) -> Result<(), MoveError> {
+    /// When the expert is not on `gpu` in `arena`.
+    pub fn evict(
+        &mut self,
+        gpu: &Gpu,
+        id: ExpertId,
+        spare: &mut Spare,
+        arena: &mut Arena,
+    ) -> Result<(), MoveError> {
         let expert = &mut self.experts[id.0];
         let places = spare.take(gpu, expert.shape())?;
         match expert.evict(gpu, places.clone()) {
             Ok(left) => {
-                spare.blocks.extend(left);
+                arena.free(left);
                 Ok(())
             }
             Err(err) => {
@@ -868,15 +837,15 @@ impl<'a> Moe<'a> {
         }
     }
 
-    /// Moves expert `id`, in memory that streams to `gpu`, onto it, into GPU memory `spare` keeps,
-    /// by copies on its stream of copies, which are done when this returns; `spare` keeps the
-    /// memory it leaves.
+    /// Moves expert `id`, in memory that streams to `gpu`, onto it, into the shortest hole of
+    /// `arena` that holds it, by copies queued after the work so far, which are done when this
+    /// returns; `spare` keeps the memory it leaves.
     ///
     /// # Errors
     ///
-    /// [`MoveError::NoRoom`] when no blocks `spare` keeps hold the expert's matrices, which leaves
-    /// it in memory and the blocks kept; [`MoveError::Gpu`] when the GPU cannot copy it, which
-    /// leaves it in memory.
+    /// [`MoveError::NoRoom`] when no hole holds the expert's matrices, which leaves it in memory
+    /// and the holes as they were; [`MoveError::Gpu`] when the GPU cannot copy it, which leaves it
+    /// in memory.
     ///
     /// # Panics
     ///
@@ -886,11 +855,9 @@ impl<'a> Moe<'a> {
         gpu: &'a Gpu,
         id: ExpertId,
         spare: &mut Spare,
+        arena: &mut Arena,
     ) -> Result<(), MoveError> {
-        let expert = &mut self.experts[id.0];
-        let matrices = expert.in_memory().expect("an expert in memory");
-        let blocks = spare.blocks_for(matrices.map(|matrix| Bytes(matrix.bytes().len())));
-        let left = expert.admit(gpu, blocks.ok_or(MoveError::NoRoom)?)?;
+        let left = self.experts[id.0].admit(gpu, arena)?;
         spare.give(gpu, left);
         Ok(())
     }
@@ -906,10 +873,10 @@ impl<'a> Moe<'a> {
         Some(matrices.map(|matrix| Bytes(matrix.bytes().len())))
     }
 
-    /// The rooms of the GPU memory expert `id`'s matrices lie in, when it is on `gpu`.
+    /// The range of `arena` expert `id` lies in, when it is on `gpu` there.
     #[must_use]
-    pub fn rooms(&self, gpu: &Gpu, id: ExpertId) -> Option<[Bytes; 3]> {
-        Some(self.experts[id.0].matrices_on(gpu)?.map(GpuMatrix::room))
+    pub fn range(&self, gpu: &Gpu, id: ExpertId, arena: &Arena) -> Option<Range<usize>> {
+        arena.range(self.experts[id.0].matrices_on(gpu)?)
     }
 
     /// The layer's experts that stream to `gpu`.

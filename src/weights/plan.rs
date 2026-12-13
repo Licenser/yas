@@ -93,7 +93,12 @@ impl<'a> Plan<'a> {
     /// As [`Gpu::reserve`].
     pub fn gpu(&mut self, gpu: &'a Gpu, matrix: Matrix<'a>) -> Result<Planned, GpuError> {
         let copy = gpu.reserve(&matrix)?;
-        Ok(self.slot(Slot::Gpu(gpu, matrix, copy)))
+        Ok(self.gpu_in(gpu, matrix, copy))
+    }
+
+    /// Places `matrix` on `gpu` in `copy`, GPU memory taken for it.
+    pub fn gpu_in(&mut self, gpu: &'a Gpu, matrix: Matrix<'a>, copy: GpuMatrix) -> Planned {
+        self.slot(Slot::Gpu(gpu, matrix, copy))
     }
 
     /// Bytes of the matrices placed in memory, which [`Plan::read`] locks for the GPUs.
