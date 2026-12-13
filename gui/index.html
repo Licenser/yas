@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>yas</title>
+<link rel="stylesheet" href="gui/app.css">
+</head>
+<body>
+<header class="bar">
+  <span class="bar__name">yas</span>
+  <nav class="tabs" aria-label="Views">
+    <a class="tab" href="#chat">Chat</a>
+    <a class="tab" href="#stats">Stats</a>
+  </nav>
+</header>
+<main>
+  <section id="chat" class="view" aria-label="Chat"></section>
+  <section id="stats" class="view" aria-label="Stats" hidden></section>
+</main>
+<noscript><p class="notice">This page needs JavaScript. The API works without it.</p></noscript>
+<script type="module" src="gui/app.js"></script>
+</body>
+</html>

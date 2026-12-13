@@ -19,6 +19,7 @@ use yas::deepseek41::profile::{Profile, ProfileError};
 use yas::engine::{self, Engine, Job, Learned, LearnedError, QueueDepth};
 use yas::gguf::{Gguf, GgufError, MetadataError};
 use yas::gpu::{Gpu, GpuError};
+use yas::gui::{self, Files, NoPage};
 use yas::openai::ModelId;
 use yas::prompt::{Prompter, PrompterError};
 use yas::server::{self, ServeError};
@@ -52,6 +53,8 @@ fn main() -> ExitCode {
 enum StartError {
     #[error(transparent)]
     Serve(#[from] ServeError),
+    #[error(transparent)]
+    Gui(#[from] NoPage),
     #[error("cannot start the engine's threads: {0}")]
     Threads(#[from] ThreadsError),
     #[error("cannot open the model: {0}")]
@@ -84,6 +87,10 @@ enum StartError {
 
 /// Serves the API until Ctrl-C, with the model `cli` names loaded.
 fn run(cli: &Cli) -> Result<(), StartError> {
+    let files = Files::new(cli.gui())?;
+    if let Files::Dir(dir) = &files {
+        tracing::info!("serving the GUI from {}", dir.display());
+    }
     let runtime = server::runtime()?;
     let listener = runtime.block_on(server::bind(cli.addr()))?;
     let (engine, gone) = match cli.model() {
@@ -94,7 +101,7 @@ fn run(cli: &Cli) -> Result<(), StartError> {
         None => (None, None),
     };
     tracing::info!("listening on {}", cli.addr());
-    let routes = api::router(engine, cli.api_key().cloned());
+    let routes = api::router(engine, cli.api_key().cloned()).merge(gui::router(files));
     let (report, mut reported) = oneshot::channel();
     runtime.block_on(server::serve(listener, routes, stopped(gone, report)))?;
     match reported.try_recv() {

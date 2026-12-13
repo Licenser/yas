@@ -9,6 +9,7 @@ pub mod engine;
 pub mod generate;
 pub mod gguf;
 pub mod gpu;
+pub mod gui;
 pub mod matrix;
 pub mod openai;
 pub mod ops;

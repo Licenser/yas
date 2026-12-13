@@ -52,6 +52,10 @@ pub struct Cli {
     /// roomiest GPU alone when none is given.
     #[arg(long = "gpu", env = "YAS_GPUS", value_delimiter = ',')]
     gpus: Vec<usize>,
+
+    /// A directory to serve the GUI's files from, in place of those built into the binary.
+    #[arg(long, env = "YAS_GUI")]
+    gui: Option<PathBuf>,
 }
 
 impl Cli {
@@ -101,5 +105,11 @@ impl Cli {
     #[must_use]
     pub fn gpus(&self) -> &[usize] {
         &self.gpus
+    }
+
+    /// The directory to serve the GUI's files from, if one is given.
+    #[must_use]
+    pub fn gui(&self) -> Option<&Path> {
+        self.gui.as_deref()
     }
 }
