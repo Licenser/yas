@@ -284,16 +284,21 @@ unsafe fn single<S: Simd, const B: usize, U>(
     let (values, _) = token.values.as_chunks::<BLOCK>();
     let mut sum = 0.0;
     for ((block, values), &x_scale) in blocks.iter().zip(values).zip(&token.scales) {
+        let unpacked = unpack(block);
+        let (values, _) = values.as_chunks::<SUB>();
         // SAFETY: the CPU has `S`'s instruction set, as for each call below.
         let mut total = unsafe { S::zero() };
-        let unpacked = unpack(block);
-        for (ib, values) in values.as_chunks::<SUB>().0.iter().enumerate() {
-            let weights = decode(block, &unpacked, ib);
-            total = unsafe {
-                let signed = S::sign(S::load(values), weights.signs);
-                S::add(total, weights.magnitudes, signed, weights.scales)
-            };
+        // The sub-blocks written out, so each one's offsets are constants.
+        macro_rules! sub_blocks {
+            ($($ib:literal)*) => {$(
+                let weights = decode(block, &unpacked, $ib);
+                total = unsafe {
+                    let signed = S::sign(S::load(&values[$ib]), weights.signs);
+                    S::add(total, weights.magnitudes, signed, weights.scales)
+                };
+            )*};
         }
+        sub_blocks!(0 1 2 3 4 5 6 7);
         let d = unsafe { S::half(scale(block)) };
         add_block(&mut sum, d, x_scale, unsafe { S::sum(total) });
     }
@@ -432,11 +437,12 @@ unsafe fn iq1_m<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
         }
     };
     let decode = |_: &[u8; 56], unpacked: &Iq1m<S>, ib: usize| {
-        // Masked to the grid's size, so its lookups need no bounds check.
-        let index = |l: usize| usize::from(apart(&unpacked.indices[4 * ib + l]) & 0x7FF);
-        // SAFETY: the CPU has `S`'s instruction set.
+        let index = |l: usize| usize::from(apart(&unpacked.indices[4 * ib + l]));
+        // SAFETY: the CPU has `S`'s instruction set; each index is 11 bits, within the grid.
         unsafe {
-            let levels = S::words(std::array::from_fn(|l| IQ1S_EIGHTHS[index(l)]));
+            let levels = S::words(std::array::from_fn(|l| {
+                *IQ1S_EIGHTHS.get_unchecked(index(l))
+            }));
             let weights = S::plus(levels, S::spread(apart(&unpacked.deltas[ib])));
             Weights::<S> {
                 magnitudes: S::abs(weights),
