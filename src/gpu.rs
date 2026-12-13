@@ -740,13 +740,14 @@ struct Int8Kernels {
     single: (&'static CStr, CudaFunction),
     /// The single-token kernel over several matrices, a token each.
     grouped_single: (&'static CStr, CudaFunction),
-    /// The kernels of several tokens, where the GPU's tensor cores multiply int8 tiles.
+    /// The kernels of several tokens, where the GPU's module holds them.
     tiles: Option<Int8Tiles>,
 }
 
 impl Int8Kernels {
-    /// The int8 kernels of `module` for each type, with those of several tokens where `tiles`.
-    fn load(module: &Arc<CudaModule>, tiles: bool) -> Result<Vec<Self>, DriverError> {
+    /// The int8 kernels of `module` for each type, with those of several tokens where the module
+    /// holds them.
+    fn load(module: &Arc<CudaModule>) -> Result<Vec<Self>, DriverError> {
         let function = |name: &CStr| module.load_function(&name.to_string_lossy());
         let load = |&(kind, wide, narrow, grouped, grouped_wide, single, grouped_single): &(
             GgmlType,
@@ -757,10 +758,11 @@ impl Int8Kernels {
             &'static CStr,
             &'static CStr,
         )| {
-            let tile_kernels = || {
+            // A module holds all four tile kernels of a type, or none.
+            let tile_kernels = |wide_kernel| {
                 Ok::<_, DriverError>(Int8Tiles {
                     narrow: (narrow, function(narrow)?),
-                    wide: (wide, function(wide)?),
+                    wide: (wide, wide_kernel),
                     grouped: (grouped, function(grouped)?),
                     grouped_wide: (grouped_wide, function(grouped_wide)?),
                 })
@@ -769,10 +771,19 @@ impl Int8Kernels {
                 kind,
                 single: (single, function(single)?),
                 grouped_single: (grouped_single, function(grouped_single)?),
-                tiles: tiles.then(tile_kernels).transpose()?,
+                tiles: held(module, wide)?.map(tile_kernels).transpose()?,
             })
         };
         INT8_KERNELS.iter().map(load).collect()
+    }
+}
+
+/// The kernel `name` of `module`, where the module holds it.
+fn held(module: &Arc<CudaModule>, name: &CStr) -> Result<Option<CudaFunction>, DriverError> {
+    match module.load_function(&name.to_string_lossy()) {
+        Ok(function) => Ok(Some(function)),
+        Err(DriverError(sys::CUresult::CUDA_ERROR_NOT_FOUND)) => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -901,9 +912,9 @@ impl Gpu {
             })
         };
         let function = |name: &CStr| matrix.load_function(&name.to_string_lossy());
-        // Only the Ampere module holds the kernels on the tensor cores.
+        // Only the Ampere module holds the f16 kernels on the tensor cores.
         let ampere = architecture == Architecture::Ampere;
-        let int8_kernels = Int8Kernels::load(&matrix, ampere)?;
+        let int8_kernels = Int8Kernels::load(&matrix)?;
         let half_kernels = if ampere {
             let load =
                 |&(kind, grouped, grouped_wide): &(GgmlType, &'static CStr, &'static CStr)| {
@@ -981,7 +992,7 @@ impl Gpu {
     }
 
     /// The kernels that multiply `tokens` tokens with matrices of `kind` in int8: a single token's
-    /// on any GPU, several tokens' on one whose tensor cores multiply int8 tiles.
+    /// on any GPU, several tokens' on one whose module holds the tile kernels.
     fn int8_kernels(&self, kind: GgmlType, tokens: usize) -> Option<&Int8Kernels> {
         let kernels = (self.int8_kernels.iter()).find(|kernels| kernels.kind == kind)?;
         (tokens == 1 || (tokens > 1 && kernels.tiles.is_some())).then_some(kernels)
