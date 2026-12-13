@@ -1,9 +1,136 @@
-use super::Holes;
-use crate::gpu::{Bytes, SPAN_ALIGN};
+use super::{Arena, Holes};
+use crate::gguf::GgmlType;
+use crate::gpu::{Bytes, Gpu, GpuMatrix, SPAN_ALIGN};
+use crate::matrix::Matrix;
+use half::f16;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::Index;
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
 use std::ops::Range;
+use std::sync::LazyLock;
+
+/// The GPU the tests run on.
+static GPU: LazyLock<Gpu> = LazyLock::new(|| Gpu::new(Gpu::roomiest().unwrap()).unwrap());
+
+/// The bytes of a `Q8_0` row of 256 columns.
+const ROW: usize = 256 / 32 * 34;
+
+/// The bytes of three `Q8_0` matrices of 256 columns, of `rows` rows each, drawn from `seed`: sizes
+/// apart from the alignment, so that their places in an arena show it.
+fn expert(seed: u64, rows: usize) -> [Vec<u8>; 3] {
+    let mut rng = StdRng::seed_from_u64(seed);
+    [(); 3].map(|()| {
+        let mut bytes = vec![0; rows * ROW];
+        rng.fill(&mut bytes[..]);
+        for block in bytes.as_chunks_mut::<34>().0 {
+            let scale = f16::from_f32(rng.random_range(-1.0..1.0));
+            block[..2].copy_from_slice(&scale.to_le_bytes());
+        }
+        bytes
+    })
+}
+
+/// `bytes` as the matrices of an expert.
+fn matrices(bytes: &[Vec<u8>; 3]) -> [Matrix<'_>; 3] {
+    bytes.each_ref().map(|bytes| {
+        let rows = (bytes.len() / ROW) as u64;
+        Matrix::new(GgmlType::Q8_0, &[256, rows], bytes).unwrap()
+    })
+}
+
+/// Each matrix's products with one token, on the GPU.
+fn products(copies: &[GpuMatrix]) -> Vec<Vec<f32>> {
+    let x = GPU.upload(&vec![0.25_f32; 256]).unwrap();
+    (copies.iter())
+        .map(|copy| {
+            let mut out = GPU.zeros(copy.rows()).unwrap();
+            copy.apply(&GPU, &x, &mut out).unwrap();
+            GPU.download(&out).unwrap()
+        })
+        .collect()
+}
+
+/// Experts copied into an arena lie in it back to back, each matrix aligned as its own memory
+/// would be, read as they were and multiply as fresh copies do.
+#[test]
+fn experts_copied_into_an_arena_multiply_as_fresh_copies() {
+    let [first, second] = [expert(1, 4), expert(2, 8)];
+    let spans =
+        [&first, &second].map(|bytes| Arena::span(matrices(bytes).map(|m| Bytes(m.bytes().len()))));
+    let mut arena = GPU.arena(Bytes(spans[0].0 + spans[1].0)).unwrap();
+    for (bytes, start, span) in [(&first, 0, spans[0]), (&second, spans[0].0, spans[1])] {
+        // SAFETY: the bytes outlive the copies, done below.
+        let copies = unsafe { arena.copy_in(&GPU, &matrices(bytes)) }
+            .unwrap()
+            .unwrap();
+        GPU.synchronize().unwrap();
+        let range = arena.range([&copies[0], &copies[1], &copies[2]]);
+        assert_eq!(range, Some(start..start + span.0));
+        for (copy, bytes) in copies.iter().zip(bytes) {
+            assert!(copy.at.start.is_multiple_of(SPAN_ALIGN));
+            assert_eq!(&GPU.stream.clone_dtoh(&copy.bytes()).unwrap(), bytes);
+        }
+        let fresh: Vec<GpuMatrix> = matrices(bytes)
+            .iter()
+            .map(|m| GPU.matrix(m).unwrap())
+            .collect();
+        assert_eq!(products(&copies), products(&fresh));
+    }
+    assert_eq!(arena.holes().free(), Bytes(0));
+}
+
+/// An expert freed from an arena leaves its range to one that fits it, and an expert no hole
+/// holds gets no place; matrices from other memory have no range in it.
+#[test]
+fn freed_ranges_hold_the_experts_that_fit_them() {
+    let [large, other, small] = [expert(3, 8), expert(4, 8), expert(5, 4)];
+    let span = Arena::span(matrices(&large).map(|m| Bytes(m.bytes().len())));
+    let mut arena = GPU.arena(Bytes(2 * span.0)).unwrap();
+    // SAFETY: the bytes outlive the copies, done below.
+    let placed = [&large, &other].map(|bytes| {
+        unsafe { arena.copy_in(&GPU, &matrices(bytes)) }
+            .unwrap()
+            .unwrap()
+    });
+    let [first, _second] = placed;
+    arena.free(first);
+    // SAFETY: as above.
+    let copies = unsafe { arena.copy_in(&GPU, &matrices(&small)) }
+        .unwrap()
+        .unwrap();
+    GPU.synchronize().unwrap();
+    assert_eq!(
+        arena
+            .range([&copies[0], &copies[1], &copies[2]])
+            .map(|r| r.start),
+        Some(0)
+    );
+    assert_eq!(
+        products(&copies),
+        products(&matrices(&small).map(|m| GPU.matrix(&m).unwrap()))
+    );
+    // SAFETY: as above.
+    assert!(
+        unsafe { arena.copy_in(&GPU, &matrices(&large)) }
+            .unwrap()
+            .is_none()
+    );
+    let mut other_arena = GPU.arena(span).unwrap();
+    // SAFETY: as above.
+    let elsewhere = unsafe { other_arena.copy_in(&GPU, &matrices(&small)) }
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        other_arena.range([&elsewhere[0], &elsewhere[1], &elsewhere[2]]),
+        Some(0..Arena::span(matrices(&small).map(|m| Bytes(m.bytes().len()))).0)
+    );
+    assert_eq!(
+        arena.range([&elsewhere[0], &elsewhere[1], &elsewhere[2]]),
+        None
+    );
+}
 
 /// What to do to the holes: take some bytes, give back a taken range, or cut a piece out of a
 /// hole, the pieces chosen by index.

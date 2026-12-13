@@ -5,7 +5,7 @@ mod tests;
 
 mod arena;
 
-pub use arena::Holes;
+pub use arena::{Arena, Holes};
 
 use crate::gguf::GgmlType;
 use crate::matrix::Matrix;

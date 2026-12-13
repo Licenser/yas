@@ -3,9 +3,20 @@
 #[cfg(test)]
 mod tests;
 
-use crate::gpu::{Bytes, SPAN_ALIGN};
+use crate::gpu::{Bytes, Gpu, GpuError, GpuMatrix, SPAN_ALIGN};
+use crate::matrix::Matrix;
+use cudarc::driver::CudaSlice;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::ops::Range;
+use std::sync::Arc;
+
+/// One allocation of GPU memory that holds experts' matrices, each expert in one range of it: its
+/// three matrices back to back, each at a multiple of [`SPAN_ALIGN`] as its own memory would be.
+pub struct Arena {
+    memory: Arc<CudaSlice<u8>>,
+    holes: Holes,
+}
 
 /// The free ranges of an arena of bytes, taken at multiples of [`SPAN_ALIGN`].
 #[derive(Clone, Debug)]
@@ -106,5 +117,135 @@ impl Holes {
         let end = self.ends.remove(&start).expect("a hole that starts there");
         self.lengths.remove(&(end - start, start));
         start..end
+    }
+}
+
+impl Gpu {
+    /// An arena of `bytes` of the GPU's memory, zeroed.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold it.
+    pub fn arena(&self, bytes: Bytes) -> Result<Arena, GpuError> {
+        Ok(Arena {
+            memory: Arc::new(self.stream.alloc_zeros(bytes.0.max(1))?),
+            holes: Holes::new(bytes),
+        })
+    }
+}
+
+impl Arena {
+    /// The bytes an expert whose matrices hold `sizes` takes in an arena.
+    #[must_use]
+    pub fn span(sizes: [Bytes; 3]) -> Bytes {
+        Bytes(
+            sizes
+                .iter()
+                .map(|size| size.0.next_multiple_of(SPAN_ALIGN))
+                .sum(),
+        )
+    }
+
+    /// Places in it for the matrices of an expert, in the shortest hole that holds them, or none
+    /// when no hole does; they hold what the hole held until filled.
+    ///
+    /// # Errors
+    ///
+    /// As [`Gpu::reserve`].
+    pub fn place(
+        &mut self,
+        gpu: &Gpu,
+        matrices: &[Matrix; 3],
+    ) -> Result<Option<[GpuMatrix; 3]>, GpuError> {
+        let [gate, up, down] = matrices.each_ref().map(|matrix| gpu.shape(matrix));
+        let shapes = [gate?, up?, down?];
+        let sizes = matrices
+            .each_ref()
+            .map(|matrix| Bytes(matrix.bytes().len()));
+        let Some(range) = self.holes.take(Self::span(sizes)) else {
+            return Ok(None);
+        };
+        let mut at = range.start;
+        Ok(Some(std::array::from_fn(|m| {
+            let (len, (rows, cols)) = (sizes[m].0, shapes[m]);
+            let place = at..at + len;
+            at += len.next_multiple_of(SPAN_ALIGN);
+            GpuMatrix {
+                kind: matrices[m].kind(),
+                rows,
+                cols,
+                memory: Arc::clone(&self.memory),
+                at: place,
+            }
+        })))
+    }
+
+    /// Copies of the matrices of an expert, placed in it as [`Arena::place`] places them, queued on
+    /// `gpu`'s stream after the work queued so far.
+    ///
+    /// # Safety
+    ///
+    /// The matrices' bytes stay as they are until [`Gpu::synchronize`] returns.
+    ///
+    /// # Errors
+    ///
+    /// As [`Gpu::reserve`], and [`GpuError::Driver`] when the copies cannot be queued, which leaves
+    /// the place free.
+    pub unsafe fn copy_in(
+        &mut self,
+        gpu: &Gpu,
+        matrices: &[Matrix; 3],
+    ) -> Result<Option<[GpuMatrix; 3]>, GpuError> {
+        let Some(mut copies) = self.place(gpu, matrices)? else {
+            return Ok(None);
+        };
+        let queued = (copies.iter_mut().zip(matrices)).try_for_each(|(copy, matrix)| {
+            // SAFETY: the caller keeps the bytes until the GPU has done the copy.
+            unsafe { gpu.copy_part(matrix.bytes(), copy, 0) }
+        });
+        if let Err(err) = queued {
+            self.free(copies);
+            return Err(err);
+        }
+        Ok(Some(copies))
+    }
+
+    /// Gives back the range the matrices of an expert take in it.
+    ///
+    /// # Panics
+    ///
+    /// When they take no range in it.
+    pub fn free(&mut self, matrices: [GpuMatrix; 3]) {
+        let [gate, up, down] = matrices;
+        let range = (self.range([&gate, &up, &down])).expect("an expert in the arena");
+        self.holes.give(range);
+    }
+
+    /// The range the matrices of an expert take in it, when they lie in it back to back.
+    #[must_use]
+    pub fn range(&self, matrices: [&GpuMatrix; 3]) -> Option<Range<usize>> {
+        let start = matrices[0].at.start;
+        let mut end = start;
+        for matrix in matrices {
+            if !Arc::ptr_eq(&matrix.memory, &self.memory) || matrix.at.start != end {
+                return None;
+            }
+            end += matrix.at.len().next_multiple_of(SPAN_ALIGN);
+        }
+        Some(start..end)
+    }
+
+    /// Its free ranges.
+    #[must_use]
+    pub fn holes(&self) -> &Holes {
+        &self.holes
+    }
+}
+
+impl fmt::Debug for Arena {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Arena")
+            .field("holes", &self.holes)
+            .finish_non_exhaustive()
     }
 }
