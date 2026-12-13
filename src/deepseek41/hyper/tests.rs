@@ -261,7 +261,7 @@ struct Expansion {
     next: Option<(Vec<f32>, Vec<f32>, [f32; 3])>,
 }
 
-/// Steps of one token to past the steps whose kernel projects the streams itself.
+/// Steps of one token to three blocks' runs of tokens.
 fn expansions() -> impl Strategy<Value = Expansion> {
     (
         1_usize..12,
@@ -416,8 +416,8 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(8))]
 
     /// The collapsing kernel projects the new streams of a step of many tokens, a block taking
-    /// `run` of them: the streams and collapse are the bits of the separate product's step, the
-    /// coefficients the same to rounding, and every output the bits of each token stepped alone.
+    /// `run` of them: every output has the bits of the step as `expand_collapse_and_mix` takes it
+    /// and of each token stepped alone.
     #[test]
     fn many_tokens_project_as_they_collapse((case, run) in projected_steps()) {
         let Expansion { dim, streams, coefficients, outputs, weight, added, next } = case;
@@ -427,9 +427,9 @@ proptest! {
         let up = |values: &[f32]| GPU.upload(values).unwrap();
         let (gpu_outputs, gpu_coefficients, gpu_weight) = (up(&outputs), up(&coefficients), up(&weight));
         let output = added.then_some(&*gpu_outputs);
-        let mut apart = up(&streams);
-        let (collapsed_apart, mixes_apart) = expand_collapse_and_mix(
-            &KERNELS, output, &mut apart, &gpu_coefficients, &gpu_weight, eps, &hyper,
+        let mut whole = up(&streams);
+        let (collapsed_whole, mixes_whole) = expand_collapse_and_mix(
+            &KERNELS, output, &mut whole, &gpu_coefficients, &gpu_weight, eps, &hyper,
         )
         .unwrap();
         let step = Step { kernels: &KERNELS, coefficients: &gpu_coefficients, weight: &gpu_weight, eps };
@@ -442,9 +442,9 @@ proptest! {
             step.finish(&parts, collapsed, Some(mixes), Some((&hyper, constants))).unwrap();
         let down = |values: &CudaSlice<f32>| GPU.download(values).unwrap();
         let (inside, collapsed, mixes) = (down(&inside), down(&collapsed), down(&mixes.unwrap()));
-        prop_assert_eq!(differs(&inside, &down(&apart)), None, "streams");
-        prop_assert_eq!(differs(&collapsed, &down(&collapsed_apart)), None, "collapsed");
-        assert_close(&mixes, &down(&mixes_apart), 1e-5, "mixes");
+        prop_assert_eq!(differs(&inside, &down(&whole)), None, "streams");
+        prop_assert_eq!(differs(&collapsed, &down(&collapsed_whole)), None, "collapsed");
+        prop_assert_eq!(differs(&mixes, &down(&mixes_whole)), None, "mixes");
         let width = COPIES * dim;
         for token in 0..tokens {
             let mut alone = up(&streams[token * width..(token + 1) * width]);

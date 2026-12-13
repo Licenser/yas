@@ -306,10 +306,6 @@ pub fn expand_collapse_and_mix(
     Ok((collapsed, mixes.expect("mixes for a next hyper-connection")))
 }
 
-/// Steps of at most this many tokens project their streams in the kernel that collapses them;
-/// larger ones read the projection once for many tokens in a tiled product.
-const PROJECTED_TOKENS: usize = 8;
-
 /// Columns of a token's streams a block of `hyper_post_parts` takes, one a thread of its
 /// `PART_WARPS` warps.
 const PART_COLUMNS: usize = 128;
@@ -360,24 +356,13 @@ impl Step<'_> {
             "an output a token"
         );
         let next = next.map(|next| (next, next.on_gpu(self.kernels)));
-        let projected = next
-            .as_ref()
-            .filter(|_| tokens <= PROJECTED_TOKENS)
-            .map(|(_, (project, _))| *project);
+        let projected = next.as_ref().map(|(_, (project, _))| *project);
         let run = run(tokens, projected.is_some());
         let (collapsed, parts) = self.parts(output, streams, projected, run)?;
         let mixes = match &next {
             None => None,
             // SAFETY: hyper_finish writes each token's coefficients.
-            Some(_) if projected.is_some() => {
-                Some(unsafe { gpu.unwritten(tokens * COEFFICIENTS) }?)
-            }
-            Some((_, (project, _))) => {
-                // SAFETY: `apply` writes every product.
-                let mut values = unsafe { gpu.unwritten(tokens * COEFFICIENTS) }?;
-                project.apply(gpu, &*streams, &mut values)?;
-                Some(values)
-            }
+            Some(_) => Some(unsafe { gpu.unwritten(tokens * COEFFICIENTS) }?),
         };
         let next = next.map(|(next, (_, constants))| (next, constants));
         self.finish(&parts, collapsed, mixes, next)
@@ -465,7 +450,7 @@ impl Step<'_> {
     }
 
     /// Launches `hyper_finish`: the collapse normalized, and `next`'s coefficients in `mixes`,
-    /// from the parts' projection or from the projection `mixes` holds.
+    /// from the parts' projection.
     fn finish(
         &self,
         parts: &Parts,

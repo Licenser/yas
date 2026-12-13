@@ -214,10 +214,10 @@ extern "C" __global__ void __launch_bounds__(PART_WARPS * 32, 3)
 // For token blockIdx.y, a column a thread from column blockIdx.x * blockDim.x on: normalizes its
 // collapse in `out` and scales it by `weight`, from the `count` parts of `stride` sums each that
 // `hyper_post_parts` wrote, each summed in a fixed order. In block 0, unless `m` is null, turns the
-// streams' projection into the token's coefficients in `m`, after scaling it by one over the
-// streams' root mean square: the parts' sums when they hold it, else `m`'s own values. Gates for
-// pre and post, and comb made doubly stochastic by Sinkhorn's normalizations; lane
-// `target + COPIES * source` of the first warp holds that comb value, and so does the lane 16 on.
+// parts' projection of the streams into the token's coefficients in `m`, after scaling it by one
+// over the streams' root mean square. Gates for pre and post, and comb made doubly stochastic by
+// Sinkhorn's normalizations; lane `target + COPIES * source` of the first warp holds that comb
+// value, and so does the lane 16 on.
 extern "C" __global__ void hyper_finish(const float* parts, int count, int stride, float* out, const float* weight,
                                         float* m, const HyperConstants k, float eps, float norm_eps, float mix_eps,
                                         int iterations, int n) {
@@ -252,8 +252,7 @@ extern "C" __global__ void hyper_finish(const float* parts, int count, int strid
     }
     const float r = rsqrtf(sums[1] / static_cast<float>(COPIES * n) + norm_eps);
     float* x = m + token * COEFFICIENTS;
-    const bool projected = stride > PART_SQUARES;
-    const auto value = [&](int i) { return projected ? sums[PART_SQUARES + i] : x[i]; };
+    const auto value = [&](int i) { return sums[PART_SQUARES + i]; };
     const int j = threadIdx.x % 16;
     const bool lead = threadIdx.x < 16;
     const int at = 2 * COPIES + j;
