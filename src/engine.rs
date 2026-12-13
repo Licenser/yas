@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::deepseek41::model::Model;
+use crate::deepseek41::model::{Model, Sequence};
 use crate::deepseek41::moe::Picks;
 use crate::deepseek41::profile::{Profile, ProfileError};
 use crate::generate;
@@ -185,6 +185,32 @@ impl Learned {
     }
 }
 
+/// The conversation the engine answered last, as the model holds it.
+struct Conversation {
+    sequence: Sequence,
+    /// The tokens the sequence has read.
+    read: Vec<TokenId>,
+}
+
+impl Conversation {
+    /// A conversation `model` has read nothing of.
+    fn new(model: &Model) -> Self {
+        Self {
+            sequence: model.sequence(),
+            read: Vec::new(),
+        }
+    }
+
+    /// Readies the sequence for `prompt` and gives how many of its tokens the sequence has read:
+    /// all it holds when the prompt goes on after them, or none, in a new sequence of `model`.
+    fn resume(&mut self, prompt: &[TokenId], model: &Model) -> TokenCount {
+        if prompt.len() <= self.read.len() || !prompt.starts_with(&self.read) {
+            *self = Self::new(model);
+        }
+        TokenCount(u32::try_from(self.read.len()).unwrap_or(u32::MAX))
+    }
+}
+
 /// Answers the jobs of `queue` in turn until every handle on the engine has gone; `context` bounds
 /// a job's prompt and answer together, and `learned` learns each answer's picks.
 pub fn serve(
@@ -194,22 +220,27 @@ pub fn serve(
     context: TokenCount,
     mut learned: Option<Learned>,
 ) {
+    let mut conversation = Conversation::new(model);
     for job in queue {
-        answer(job, model, tokenizer, context, learned.as_mut());
+        let learned = learned.as_mut();
+        answer(job, model, &mut conversation, tokenizer, context, learned);
     }
 }
 
-/// Answers `job` in a new sequence of `model`, whose picks `learned` then learns.
+/// Answers `job` after what `conversation` holds of its prompt, in `model`, whose picks `learned`
+/// then learns.
 fn answer(
     job: Job,
     model: &mut Model,
+    conversation: &mut Conversation,
     tokenizer: &Tokenizer,
     context: TokenCount,
     learned: Option<&mut Learned>,
 ) {
-    let mut sequence = model.sequence();
-    generate::answer(job, TokenCount(0), tokenizer, context, |tokens| {
-        model.forward(tokens, &mut sequence)
+    let read = conversation.resume(&job.prompt, model);
+    generate::answer(job, read, tokenizer, context, |tokens| {
+        conversation.read.extend_from_slice(tokens);
+        model.forward(tokens, &mut conversation.sequence)
     });
     if let Some(learned) = learned {
         learned.learn(model);
