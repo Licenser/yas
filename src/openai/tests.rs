@@ -20,12 +20,14 @@ fn token_count() -> impl Strategy<Value = TokenCount> {
     (0..=u32::MAX / 2).prop_map(TokenCount)
 }
 
-/// OpenAI's usage object for two counts, the total summed independently of `Usage`.
-fn usage_json(prompt: TokenCount, completion: TokenCount) -> Value {
+/// OpenAI's usage object for a prompt, the tokens kept of it and a completion, the total summed
+/// independently of `Usage`.
+fn usage_json(prompt: TokenCount, kept: TokenCount, completion: TokenCount) -> Value {
     json!({
         "prompt_tokens": prompt.0,
         "completion_tokens": completion.0,
-        "total_tokens": u64::from(prompt.0) + u64::from(completion.0)
+        "total_tokens": u64::from(prompt.0) + u64::from(completion.0),
+        "prompt_tokens_details": {"cached_tokens": kept.0}
     })
 }
 
@@ -208,6 +210,7 @@ proptest! {
         content in any::<String>(),
         (finish_reason, finish_name) in finish_reason(),
         prompt in token_count(),
+        kept in token_count(),
         completion in token_count(),
     ) {
         let written = written(&ChatCompletion {
@@ -219,7 +222,7 @@ proptest! {
                 message: AssistantMessage { content: content.clone() },
                 finish_reason,
             }],
-            usage: Usage::new(prompt, completion),
+            usage: Usage::new(prompt, kept, completion),
         });
         prop_assert_eq!(written, json!({
             "id": id,
@@ -231,7 +234,7 @@ proptest! {
                 "message": {"role": "assistant", "content": content},
                 "finish_reason": finish_name
             }],
-            "usage": usage_json(prompt, completion)
+            "usage": usage_json(prompt, kept, completion)
         }));
     }
 
@@ -243,7 +246,7 @@ proptest! {
         first in any::<bool>(),
         content in option::of(any::<String>()),
         finish in option::of(finish_reason()),
-        usage in option::of((token_count(), token_count())),
+        usage in option::of((token_count(), token_count(), token_count())),
     ) {
         let chunk = ChatCompletionChunk {
             id: CompletionId(id.clone()),
@@ -257,7 +260,7 @@ proptest! {
                 },
                 finish_reason: finish.map(|(reason, _)| reason),
             }],
-            usage: usage.map(|(prompt, completion)| Usage::new(prompt, completion)),
+            usage: usage.map(|(prompt, kept, completion)| Usage::new(prompt, kept, completion)),
         };
 
         let mut delta = Map::new();
@@ -278,8 +281,8 @@ proptest! {
                 "finish_reason": finish.map(|(_, name)| name)
             }]
         });
-        if let Some((prompt, completion)) = usage {
-            expected["usage"] = usage_json(prompt, completion);
+        if let Some((prompt, kept, completion)) = usage {
+            expected["usage"] = usage_json(prompt, kept, completion);
         }
         prop_assert_eq!(written(&chunk), expected);
     }

@@ -195,6 +195,7 @@ async fn complete(
             Event::Finish {
                 reason,
                 prompt,
+                kept,
                 completion,
             } => {
                 return Ok(ChatCompletion {
@@ -206,7 +207,7 @@ async fn complete(
                         message: AssistantMessage { content },
                         finish_reason: reason,
                     }],
-                    usage: Usage::new(prompt, completion),
+                    usage: Usage::new(prompt, kept, completion),
                 });
             }
         }
@@ -264,10 +265,11 @@ fn chunks(
                 Some(Event::Finish {
                     reason,
                     prompt,
+                    kept,
                     completion,
                 }) => {
                     streaming.phase = if streaming.include_usage {
-                        Phase::Usage(Usage::new(prompt, completion))
+                        Phase::Usage(Usage::new(prompt, kept, completion))
                     } else {
                         Phase::Closing
                     };

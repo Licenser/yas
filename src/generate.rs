@@ -47,7 +47,10 @@ pub fn answer(
         completion: TokenCount(0),
     };
     let unread = prompt.split_off(read.0 as usize);
-    let mut pace = Pace::default();
+    let mut pace = Pace {
+        kept: read,
+        ..Pace::default()
+    };
     let ended = generation.run(unread, |tokens| pace.time(tokens, &mut next));
     if pace.prefill.is_some() {
         tracing::info!("{pace}");
@@ -58,6 +61,7 @@ pub fn answer(
             let _ = reply.send(Event::Finish {
                 reason,
                 prompt: prompted,
+                kept: read,
                 completion,
             });
         }
@@ -70,6 +74,8 @@ pub fn answer(
 /// How fast the model read an answer's prompt, and then decoded its tokens.
 #[derive(Default)]
 struct Pace {
+    /// How many of the prompt's tokens the model held before it.
+    kept: TokenCount,
     /// The prompt's call.
     prefill: Option<Span>,
     /// The calls after it, from the prompt's end.
@@ -112,11 +118,18 @@ impl Pace {
 
 impl fmt::Display for Pace {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(prefill) = &self.prefill {
-            write!(f, "prefill: {prefill}")?;
+        let mut between = "";
+        if self.kept.0 > 0 {
+            write!(f, "kept: {} tokens", self.kept.0)?;
+            between = "; ";
+        }
+        // Only a prefill that read tokens has a speed.
+        if let Some(prefill) = self.prefill.as_ref().filter(|span| span.tokens.0 > 0) {
+            write!(f, "{between}prefill: {prefill}")?;
+            between = "; ";
         }
         if let Some(decode) = &self.decode {
-            write!(f, "; decode: {decode}")?;
+            write!(f, "{between}decode: {decode}")?;
         }
         Ok(())
     }

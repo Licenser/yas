@@ -28,10 +28,12 @@ fn handle(context: u32, depth: usize) -> (Engine, mpsc::Receiver<Job>) {
     Engine::new(ModelId(MODEL.into()), prompter, QueueDepth(depth))
 }
 
-fn finish(reason: FinishReason, prompt: u32, completion: u32) -> Event {
+/// The finish of an answer to `prompt` tokens, `kept` of them held by the model.
+fn finish(reason: FinishReason, prompt: u32, kept: u32, completion: u32) -> Event {
     Event::Finish {
         reason,
         prompt: TokenCount(prompt),
+        kept: TokenCount(kept),
         completion: TokenCount(completion),
     }
 }
@@ -123,7 +125,7 @@ async fn completion_joins_the_engines_text() {
     let (engine, requests) = engine(vec![
         Event::Text("Hel".into()),
         Event::Text("lo".into()),
-        finish(FinishReason::Length, 3, 2),
+        finish(FinishReason::Length, 3, 1, 2),
     ]);
     let (status, body) = call(router(Some(engine), None), chat(&json!({"max_tokens": 2}))).await;
     assert_eq!(status, StatusCode::OK);
@@ -135,7 +137,12 @@ async fn completion_joins_the_engines_text() {
     );
     assert_eq!(
         completion["usage"],
-        json!({"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5})
+        json!({
+            "prompt_tokens": 3,
+            "completion_tokens": 2,
+            "total_tokens": 5,
+            "prompt_tokens_details": {"cached_tokens": 1}
+        })
     );
 
     let (request, prompt) = requests.recv().unwrap();
@@ -152,7 +159,7 @@ async fn completion_joins_the_engines_text() {
 
 #[tokio::test]
 async fn completions_get_distinct_ids() {
-    let (engine, _requests) = engine(vec![finish(FinishReason::Stop, 1, 0)]);
+    let (engine, _requests) = engine(vec![finish(FinishReason::Stop, 1, 0, 0)]);
     let app = router(Some(engine), None);
     let (_, first) = call(app.clone(), chat(&json!({}))).await;
     let (_, second) = call(app, chat(&json!({}))).await;
@@ -166,7 +173,7 @@ async fn stream_sends_role_text_finish_and_usage_then_done() {
     let (engine, _requests) = engine(vec![
         Event::Text("Hel".into()),
         Event::Text("lo".into()),
-        finish(FinishReason::Stop, 3, 2),
+        finish(FinishReason::Stop, 3, 1, 2),
     ]);
     let request = chat(&json!({"stream": true, "stream_options": {"include_usage": true}}));
     let (status, body) = call(router(Some(engine), None), request).await;
@@ -188,7 +195,12 @@ async fn stream_sends_role_text_finish_and_usage_then_done() {
     );
     assert_eq!(
         chunks[4]["usage"],
-        json!({"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5})
+        json!({
+            "prompt_tokens": 3,
+            "completion_tokens": 2,
+            "total_tokens": 5,
+            "prompt_tokens_details": {"cached_tokens": 1}
+        })
     );
     assert!(
         chunks
@@ -295,11 +307,12 @@ proptest! {
         texts in vec(any::<String>(), 0..8),
         reason in finish_reason(),
         prompt in 0..100_000_u32,
+        kept in 0..100_000_u32,
         completion in 0..100_000_u32,
         include_usage in any::<bool>(),
     ) {
         let mut events: Vec<Event> = texts.iter().cloned().map(Event::Text).collect();
-        events.push(finish(reason, prompt, completion));
+        events.push(finish(reason, prompt, kept, completion));
         let (plain, streamed) = runtime().unwrap().block_on(async {
             let (engine, _requests) = engine(events);
             let app = router(Some(engine), None);

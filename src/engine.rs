@@ -29,6 +29,8 @@ pub enum Event {
     Finish {
         reason: FinishReason,
         prompt: TokenCount,
+        /// How many of the prompt's tokens the model held when the job began.
+        kept: TokenCount,
         completion: TokenCount,
     },
 }

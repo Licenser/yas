@@ -26,6 +26,15 @@ fn sent(mut events: UnboundedReceiver<Event>) -> Vec<Event> {
     sent
 }
 
+/// A job's events with the finish's count of kept tokens taken out, and that count.
+fn apart(mut events: Vec<Event>) -> (Vec<Event>, Option<TokenCount>) {
+    let kept = match events.last_mut() {
+        Some(Event::Finish { kept, .. }) => Some(std::mem::take(kept)),
+        _ => None,
+    };
+    (events, kept)
+}
+
 /// The context the tiny model's jobs are answered in.
 const CONTEXT: TokenCount = TokenCount(64);
 
@@ -80,7 +89,7 @@ fn ran(model: &Model, used: usize) -> Vec<usize> {
 }
 
 /// A prompt that goes on after what the model has read, another prompt and its answer, is read
-/// from there on, and answered as in a new sequence.
+/// from there on, answered as in a new sequence, and told how many of its tokens were kept.
 #[test]
 fn a_prompt_that_extends_the_conversation_is_read_from_its_end() {
     let tiny = Reference::open("tiny.gguf");
@@ -95,7 +104,9 @@ fn a_prompt_that_extends_the_conversation_is_read_from_its_end() {
     let (opening, _events) = asking(first.clone(), 2);
     let (turn, events) = asking(second, 1);
     served(&mut model, vec![opening, turn]);
-    assert_eq!(sent(events), expected);
+    // The model held the first prompt and the token its answer fed.
+    let kept = TokenCount(6);
+    assert_eq!(apart(sent(events)), (expected, Some(kept)));
     // Each prompt is read in one pass; the first answer feeds a token alone.
     let read = first.len() + added.len() + SINGLE.0 as usize;
     let config = tiny.config();
@@ -105,8 +116,8 @@ fn a_prompt_that_extends_the_conversation_is_read_from_its_end() {
     );
 }
 
-/// The same prompt again reads nothing, after an answer that fed a token or none, and gets the
-/// answer it got first.
+/// The same prompt again reads nothing, after an answer that fed a token or none, gets the
+/// answer it got first, and is told that all its tokens were kept.
 #[test]
 fn the_same_prompt_again_reads_nothing() {
     let tiny = Reference::open("tiny.gguf");
@@ -122,11 +133,12 @@ fn the_same_prompt_again_reads_nothing() {
     .unzip();
     served(&mut model, jobs);
     let answers: Vec<Vec<Event>> = answers.into_iter().map(sent).collect();
-    assert_eq!(answers[1], once);
-    assert_eq!(answers[2], answers[0]);
+    let whole = Some(TokenCount(5));
+    assert_eq!(apart(answers[1].clone()), (once, whole));
+    assert_eq!(apart(answers[2].clone()), (answers[0].clone(), whole));
     assert!(
-        matches!(answers[0].last(), Some(Event::Finish { prompt, completion, .. })
-            if *prompt == TokenCount(5) && *completion == TokenCount(2)),
+        matches!(answers[0].last(), Some(Event::Finish { prompt, kept, completion, .. })
+            if (*prompt, *kept, *completion) == (TokenCount(5), TokenCount(0), TokenCount(2))),
         "{:?}",
         answers[0]
     );
@@ -140,7 +152,7 @@ fn the_same_prompt_again_reads_nothing() {
 }
 
 /// A prompt that parts from the conversation in its last message is read from the end of the
-/// prompt before it, and answered as in a new sequence.
+/// prompt before it, answered as in a new sequence, and told that the tokens up to there were kept.
 #[test]
 fn a_prompt_with_another_last_message_is_read_from_the_prompt_before() {
     let tiny = Reference::open("tiny.gguf");
@@ -156,7 +168,8 @@ fn a_prompt_with_another_last_message_is_read_from_the_prompt_before() {
     let (before, _events) = asking(turn(&asked), 1);
     let (after, events) = asking(turn(&edit), 1);
     served(&mut model, vec![opening, before, after]);
-    assert_eq!(sent(events), expected);
+    let kept = TokenCount(5);
+    assert_eq!(apart(sent(events)), (expected, Some(kept)));
     // The edited prompt is read from the first one's end: the fed token and its message.
     let read = first.len() + asked.len() + fed.len() + edit.len() + SINGLE.0 as usize;
     let config = tiny.config();

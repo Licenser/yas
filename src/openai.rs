@@ -218,16 +218,27 @@ pub struct Usage {
     completion: TokenCount,
     #[serde(rename = "total_tokens")]
     total: TokenCount,
+    #[serde(rename = "prompt_tokens_details")]
+    details: PromptDetails,
+}
+
+/// The breakdown of a prompt's tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+struct PromptDetails {
+    /// The tokens the model held from the conversation before.
+    #[serde(rename = "cached_tokens")]
+    kept: TokenCount,
 }
 
 impl Usage {
-    /// Counts for a prompt and its completion; the total is their sum.
+    /// Counts for a prompt, the `kept` tokens included, and its completion, which sum to the total.
     #[must_use]
-    pub fn new(prompt: TokenCount, completion: TokenCount) -> Self {
+    pub fn new(prompt: TokenCount, kept: TokenCount, completion: TokenCount) -> Self {
         Self {
             prompt,
             completion,
             total: prompt + completion,
+            details: PromptDetails { kept },
         }
     }
 }

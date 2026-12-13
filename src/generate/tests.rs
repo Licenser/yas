@@ -42,7 +42,16 @@ impl Run {
                 reason,
                 prompt,
                 completion,
+                ..
             } => Some((*reason, *prompt, *completion)),
+            Event::Text(_) => None,
+        }
+    }
+
+    /// Takes the count of kept tokens out of the finish.
+    fn take_kept(&mut self) -> Option<TokenCount> {
+        match self.events.last_mut()? {
+            Event::Finish { kept, .. } => Some(std::mem::take(kept)),
             Event::Text(_) => None,
         }
     }
@@ -233,8 +242,8 @@ proptest! {
         prop_assert_eq!(run.fed.len(), sampled);
     }
 
-    /// The prompt tokens the model has read stay out of its first call; the answer, its counts and
-    /// its limit are those of the whole prompt.
+    /// The prompt tokens the model has read stay out of its first call and are counted as kept;
+    /// the answer, its other counts and its limit are those of the whole prompt.
     #[test]
     fn an_answer_starts_after_the_prompt_tokens_the_model_has_read(
         read in any::<prop::sample::Index>(),
@@ -248,7 +257,8 @@ proptest! {
         let context = count(prompted + room).0;
         let whole = run(&extra, &script, context, true);
         let read = read.index(prompted);
-        let rest = run_after(read, &extra, &script, context, true);
+        let mut rest = run_after(read, &extra, &script, context, true);
+        prop_assert_eq!(rest.take_kept(), Some(count(read)));
         prop_assert_eq!(rest.events, whole.events);
         let mut fed = whole.fed;
         if let Some(first) = fed.first_mut() {
@@ -272,5 +282,33 @@ fn the_prompts_call_is_prefill_and_the_rest_decode() {
     assert_eq!(
         pace.to_string(),
         "prefill: 500 tokens at 2000.0 tok/s; decode: 2 tokens at 4.0 tok/s"
+    );
+}
+
+/// The tokens the model held are told first, and only a prefill that read tokens has a speed.
+#[test]
+fn the_kept_tokens_are_told_and_a_prefill_only_when_it_read_tokens() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let kept = |tokens| Pace {
+        kept: count(tokens),
+        ..Pace::default()
+    };
+    let mut pace = kept(300);
+    pace.record(count(12), at(0), at(250));
+    pace.record(count(1), at(300), at(500));
+    pace.record(count(1), at(500), at(750));
+    assert_eq!(
+        pace.to_string(),
+        "kept: 300 tokens; prefill: 12 tokens at 48.0 tok/s; decode: 2 tokens at 4.0 tok/s"
+    );
+    let mut pace = kept(500);
+    pace.record(count(0), at(0), at(10));
+    assert_eq!(pace.to_string(), "kept: 500 tokens");
+    pace.record(count(1), at(100), at(260));
+    pace.record(count(1), at(300), at(510));
+    assert_eq!(
+        pace.to_string(),
+        "kept: 500 tokens; decode: 2 tokens at 4.0 tok/s"
     );
 }
