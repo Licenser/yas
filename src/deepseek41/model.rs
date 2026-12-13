@@ -15,7 +15,7 @@ use crate::deepseek41::hyper::{
 use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Columns, Kernels, PART_KEYS, PARTS_BYTES};
 use crate::deepseek41::load::{LoadError, Loader, Sublayer};
 use crate::deepseek41::moe::{
-    Expert, ExpertBonus, ExpertId, Moe, MoveError, Picks, Prefetched, Spare, Streamed,
+    Early, Expert, ExpertBonus, ExpertId, Moe, MoveError, Picks, Prefetched, Spare, Streamed,
     prefetch_layers,
 };
 use crate::deepseek41::profile::Profile;
@@ -1313,6 +1313,7 @@ impl<'a> Model<'a> {
         } = &mut *copies;
         let (mut done, lane) = done(copies_kept.as_mut())?;
         let mut looked_up = LookedUp::new(gpu, &self.blocks, hashes, lane);
+        let mut layers = Layers::new(on_gpu, &self.blocks);
         for (i, (block, [attention_norm, _])) in self.blocks.iter().zip(&on_gpu.norms).enumerate() {
             let tail = reaching(&self.config, block.layer, ahead);
             if tail == 0 {
@@ -1349,8 +1350,8 @@ impl<'a> Model<'a> {
                 probes::engram_done(block.layer);
             }
             let picked;
-            (last, picked) = block.forward_on_gpu(
-                on_gpu,
+            (last, picked) = layers.forward(
+                i,
                 &mut streams,
                 &last,
                 Position(sequence.next.0 + skipped),
@@ -1535,39 +1536,54 @@ impl Block<'_> {
     }
 }
 
+/// A block's work queued up to its routes, and what the rest of the block reads of it.
+struct Started<'g> {
+    /// The experts' input.
+    x: Buffer<f32>,
+    /// The coefficients of the experts' hyper-connection.
+    mixes: Buffer<f32>,
+    experts: Early<'g>,
+}
+
 impl Block<'_> {
-    /// [`Block::forward`] with `streams` on the GPU of `on_gpu`, after `last` is added to them.
-    /// Gives the experts' output and coefficients, and the experts its tokens picked.
+    /// [`Block::forward`] with `streams` on the GPU of `on_gpu`, after `output` of the block before
+    /// is added to them by its `coefficients`, as far as it goes before its routes.
     #[expect(
         clippy::too_many_arguments,
         reason = "the block's state and the pass's"
     )]
-    fn forward_on_gpu(
+    fn start_on_gpu<'g>(
         &self,
-        on_gpu: &OnGpu,
+        on_gpu: &OnGpu<'g>,
         streams: &mut CudaSlice<f32>,
-        last: &Pending,
+        output: Option<&CudaSlice<f32>>,
+        coefficients: &CudaSlice<f32>,
         start: Position,
         memory: &mut Memory,
         handoff: &mut GpuHandoff,
-        streamed: Option<Streamed>,
-    ) -> Result<(Pending, Vec<ExpertId>), GpuError> {
+    ) -> Result<Started<'g>, GpuError> {
         let (kernels, eps) = (&on_gpu.kernels, on_gpu.eps);
         let [attention_norm, moe_norm] = &on_gpu.norms[self.layer];
-        let (output, c) = (last.output.as_deref(), &last.coefficients);
         let next = &self.attention_hyper;
         // Attention's lane takes in its hyper-connection's mix, as on the host.
         let tokens = streams.len() / (COPIES * attention_norm.len());
         probes::attention_start(self.layer, tokens);
-        let (x, attention_mixes) =
-            expand_collapse_and_mix(kernels, output, streams, c, attention_norm, eps, next)?;
+        let (x, attention_mixes) = expand_collapse_and_mix(
+            kernels,
+            output,
+            streams,
+            coefficients,
+            attention_norm,
+            eps,
+            next,
+        )?;
         let vectors = &on_gpu.attention[self.layer];
         let output =
             (self.attention).forward_on_gpu(kernels, vectors, &x, start, memory, handoff)?;
         probes::attention_done(self.layer);
         probes::moe_start(self.layer, tokens);
         // The experts read the copies as attention's coefficients collapse them.
-        let (x, moe_mixes) = expand_collapse_and_mix(
+        let (x, mixes) = expand_collapse_and_mix(
             kernels,
             Some(&output),
             streams,
@@ -1576,13 +1592,60 @@ impl Block<'_> {
             eps,
             &self.moe_hyper,
         )?;
-        let (output, picked) = self.moe.apply_on_gpu(kernels, &x, streamed)?;
+        let experts = self.moe.start_on_gpu(kernels, &x)?;
+        Ok(Started { x, mixes, experts })
+    }
+
+    /// The rest of the block after `started`, once its routes are back; gives the experts' output
+    /// and coefficients, and the experts its tokens picked.
+    fn finish_on_gpu(
+        &self,
+        on_gpu: &OnGpu,
+        started: Started,
+        streamed: Option<Streamed>,
+    ) -> Result<(Pending, Vec<ExpertId>), GpuError> {
+        let Started { x, mixes, experts } = started;
+        let (output, picked) = (self.moe).finish_on_gpu(&on_gpu.kernels, &x, experts, streamed)?;
         probes::moe_done(self.layer);
         let pending = Pending {
             output: Some(output),
-            coefficients: moe_mixes,
+            coefficients: mixes,
         };
         Ok((pending, picked))
+    }
+}
+
+/// A pass's blocks on the GPU of `on_gpu`, run in turn.
+struct Layers<'p, 'a> {
+    on_gpu: &'p OnGpu<'a>,
+    blocks: &'p [Block<'a>],
+}
+
+impl<'p, 'a> Layers<'p, 'a> {
+    fn new(on_gpu: &'p OnGpu<'a>, blocks: &'p [Block<'a>]) -> Self {
+        Self { on_gpu, blocks }
+    }
+
+    /// Runs block `i` on `streams`, after `last` is added to them; gives the experts' output and
+    /// coefficients, and the experts its tokens picked.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the block's state and the pass's"
+    )]
+    fn forward(
+        &mut self,
+        i: usize,
+        streams: &mut CudaSlice<f32>,
+        last: &Pending,
+        start: Position,
+        memory: &mut Memory,
+        handoff: &mut GpuHandoff,
+        streamed: Option<Streamed>,
+    ) -> Result<(Pending, Vec<ExpertId>), GpuError> {
+        let (on_gpu, block) = (self.on_gpu, &self.blocks[i]);
+        let (output, c) = (last.output.as_deref(), &last.coefficients);
+        let started = block.start_on_gpu(on_gpu, streams, output, c, start, memory, handoff)?;
+        block.finish_on_gpu(on_gpu, started, streamed)
     }
 }
 
