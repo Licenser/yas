@@ -14,4 +14,8 @@ HALF_PRODUCTS(Ampere, iq2_xxs, Iq2XxsLevels)
 HALF_PRODUCTS(Ampere, iq2_xs, Iq2XsLevels)
 HALF_PRODUCTS(Ampere, iq1_m, Iq1MLevels)
 
+INT8_WHOLE(Ampere, iq2_xxs, Iq2XxsWhole)
+INT8_WHOLE(Ampere, iq2_xs, Iq2XsWhole)
+INT8_WHOLE(Ampere, iq1_m, Iq1MWhole)
+
 HALF_GEMM(Ampere)

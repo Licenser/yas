@@ -209,6 +209,23 @@ const HALF_KERNELS: [(GgmlType, &CStr, &CStr); 3] = [
     ),
 ];
 
+/// The kernels of `kernels/matrix.cuh` that multiply a chunk's tokens in int8 on the tensor cores a
+/// whole block of the matrix at a time, grouped as the int8 kernels are, by the type of the
+/// matrices they read: one kernel to both widths of tile.
+const WHOLE_KERNELS: [(GgmlType, &CStr); 3] = [
+    (GgmlType::IQ2_XXS, c"int8_whole_iq2_xxs"),
+    (GgmlType::IQ2_XS, c"int8_whole_iq2_xs"),
+    (GgmlType::IQ1_M, c"int8_whole_iq1_m"),
+];
+
+/// Bytes of shared memory a block of [`WHOLE_KERNELS`] takes, the kernels' `WHOLE_SHARED`: its ring
+/// of stages and its tables of levels.
+const WHOLE_SHARED: u32 = 48 * 1024;
+
+/// Tokens a block of [`WHOLE_KERNELS`] multiplies, the kernels' `WHOLE_TOKENS`: two blocks to a
+/// multiprocessor hide each other's decoding.
+const WHOLE_TOKENS: usize = 64;
+
 /// The kernels of `kernels/matrix.cuh` that decode a whole matrix of a type to f16 rows, for
 /// [`HALF_GEMM`] to multiply.
 const DECODE_HALF_KERNELS: [(GgmlType, &CStr); 3] = [
@@ -338,6 +355,8 @@ pub struct Gpu {
     to_half: CudaFunction,
     /// The grouped f16 kernels, on the same GPUs as the int8 ones.
     half_kernels: Vec<HalfKernels>,
+    /// The kernels of [`WHOLE_KERNELS`], on a GPU whose tensor cores multiply int8 tiles.
+    whole_kernels: Vec<WholeKernel>,
     /// The kernels decoding matrices to f16, on the same GPUs as the int8 ones.
     decode_half_kernels: Vec<Kernel>,
     /// Multiplies tokens with a matrix decoded to f16, beside the decoding kernels.
@@ -889,6 +908,22 @@ impl<'a> From<&'a Buffer<f32>> for Tokens<'a> {
     }
 }
 
+/// A type's grouped kernels as [`Gpu::grouped_with`] launches them: the wide one for spans of more
+/// than [`INT8_NARROW`] tokens, in tiles of `wide` tokens, the narrow one for the others, and the
+/// shared memory a block of either takes.
+struct GroupedKernels<'a> {
+    kernels: [&'a (&'static CStr, CudaFunction); 2],
+    wide: usize,
+    shared: u32,
+}
+
+/// The grouped kernel that multiplies a chunk's tokens with matrices of `kind` in int8, a whole
+/// block of the matrix at a time.
+struct WholeKernel {
+    kind: GgmlType,
+    grouped: (&'static CStr, CudaFunction),
+}
+
 /// The grouped kernels that multiply a chunk's tokens with matrices of `kind` in f16.
 struct HalfKernels {
     kind: GgmlType,
@@ -946,6 +981,22 @@ impl Gpu {
         } else {
             Vec::new()
         };
+        let whole_kernels = if ampere {
+            let load = |&(kind, name): &(GgmlType, &'static CStr)| {
+                let function = function(name)?;
+                function.set_attribute(
+                    sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                    WHOLE_SHARED.cast_signed(),
+                )?;
+                Ok::<_, DriverError>(WholeKernel {
+                    kind,
+                    grouped: (name, function),
+                })
+            };
+            WHOLE_KERNELS.iter().map(load).collect::<Result<_, _>>()?
+        } else {
+            Vec::new()
+        };
         let (decode_half_kernels, half_gemm) = if ampere {
             let gemm = function(HALF_GEMM)?;
             gemm.set_attribute(
@@ -979,6 +1030,7 @@ impl Gpu {
             int8_kernels,
             to_half: function(c"to_half")?,
             half_kernels,
+            whole_kernels,
             decode_half_kernels,
             half_gemm,
             resident_blocks: multiprocessors.unsigned_abs() * BLOCKS_PER_MULTIPROCESSOR,
@@ -1114,10 +1166,21 @@ impl Gpu {
         out: &mut CudaSlice<f32>,
     ) -> Result<(), GpuError> {
         self.grouped_with(matrices, spans, rounded, listed, out, |kind| {
+            if let Some(whole) = self.whole_kernel(kind) {
+                return GroupedKernels {
+                    kernels: [&whole.grouped, &whole.grouped],
+                    wide: WHOLE_TOKENS,
+                    shared: WHOLE_SHARED,
+                };
+            }
             let tiles = (self.int8_kernels(kind, 2))
                 .and_then(|kernels| kernels.tiles.as_ref())
                 .expect("an int8 kernel for each expert");
-            [&tiles.grouped_wide, &tiles.grouped]
+            GroupedKernels {
+                kernels: [&tiles.grouped_wide, &tiles.grouped],
+                wide: INT8_WIDE as usize,
+                shared: 0,
+            }
         })
     }
 
@@ -1203,6 +1266,11 @@ impl Gpu {
         })?;
         drop(read);
         Ok(())
+    }
+
+    /// The kernel of [`WHOLE_KERNELS`] that [`Gpu::grouped_products`] takes for matrices of `kind`.
+    fn whole_kernel(&self, kind: GgmlType) -> Option<&WholeKernel> {
+        self.whole_kernels.iter().find(|kernel| kernel.kind == kind)
     }
 
     /// Whether [`Gpu::grouped_half_products`] outruns [`Gpu::grouped_products`] on matrices of
@@ -1324,12 +1392,16 @@ impl Gpu {
             let kernels = (self.half_kernels.iter())
                 .find(|kernels| kernels.kind == kind)
                 .expect("an f16 kernel for each expert");
-            [&kernels.grouped_wide, &kernels.grouped]
+            GroupedKernels {
+                kernels: [&kernels.grouped_wide, &kernels.grouped],
+                wide: INT8_WIDE as usize,
+                shared: 0,
+            }
         })
     }
 
-    /// Launches `kernels(kind)`, the wide and the narrow grouped kernel, for each type of
-    /// `matrices` over their spans of the tokens' rows in `x`.
+    /// Launches `kernels(kind)` for each type of `matrices` over their spans of the tokens' rows in
+    /// `x`.
     fn grouped_with<'a, T: DeviceRepr>(
         &'a self,
         matrices: &[&GpuMatrix],
@@ -1337,7 +1409,7 @@ impl Gpu {
         x: &CudaSlice<T>,
         listed: Option<&CudaSlice<u32>>,
         out: &mut CudaSlice<f32>,
-        kernels: impl Fn(GgmlType) -> [&'a (&'static CStr, CudaFunction); 2],
+        kernels: impl Fn(GgmlType) -> GroupedKernels<'a>,
     ) -> Result<(), GpuError> {
         use cudarc::driver::DevicePtr;
         // The kernels read row `i` of `x` for token `i` without a list.
@@ -1353,7 +1425,11 @@ impl Gpu {
             }
         }
         for kind in kinds {
-            let [wide, narrow] = kernels(kind);
+            let GroupedKernels {
+                kernels: [wide, narrow],
+                wide: wide_tokens,
+                shared: shared_mem_bytes,
+            } = kernels(kind);
             let mut pointers = Vec::new();
             let mut syncs = Vec::new();
             let (mut tiles, mut wide_tiles): (Vec<i32>, Vec<i32>) = (Vec::new(), Vec::new());
@@ -1370,9 +1446,9 @@ impl Gpu {
                 let index = i32::try_from(pointers.len()).expect("matrices fit in i32");
                 pointers.push(base + matrix.at.start as u64);
                 syncs.push(sync);
-                // A wide tile decodes the matrix once for up to four times the tokens.
+                // A wide tile decodes the matrix once for more tokens.
                 let (step, into) = if count > INT8_NARROW as usize {
-                    (INT8_WIDE as usize, &mut wide_tiles)
+                    (wide_tokens, &mut wide_tiles)
                 } else {
                     (INT8_NARROW as usize, &mut tiles)
                 };
@@ -1395,7 +1471,7 @@ impl Gpu {
                         1,
                     ),
                     block_dim: (INT8_THREADS, 1, 1),
-                    shared_mem_bytes: 0,
+                    shared_mem_bytes,
                 };
                 let mut launch = self.stream.launch_builder(function);
                 launch.arg(&pointers).arg(&tiles).arg(x);

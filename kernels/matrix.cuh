@@ -1674,3 +1674,349 @@ __device__ __forceinline__ void half_gemm_block(const __half* w, const __half* x
         half_gemm(const __half* w, const __half* x, float* out, int rows, int cols, int tokens) {                \
         half_gemm_block<Arch>(w, x, out, rows, cols, tokens);                                                    \
     }
+
+// Int8 products of whole IQ blocks on the tensor cores: a row's sums of each 32 columns stay in int32 with the
+// sub-blocks' integer scales, take the token's scale once in float, and the block's scale once a stage.
+
+// Rows and tokens of a block of the whole-block kernels, the columns of a stage, and its shared memory in bytes.
+constexpr int WHOLE_ROWS = 128, WHOLE_TOKENS = 64, WHOLE_COLS = 128, WHOLE_SHARED = 48 * 1024;
+
+// The magnitudes 8, 25 and 43 of the IQ2 grids as bytes 0 to 2, negated as bytes 4 to 6, for `__byte_perm`.
+constexpr uint32_t IQ2_POSITIVE = 0x002B1908u, IQ2_NEGATIVE = 0x00D5E7F8u;
+
+// IQ1_M's levels 8 g + 1 and 8 g - 1 for grid values g of -1, 0 and 1, as bytes 0 to 2 and 4 to 6.
+constexpr uint32_t IQ1_POSITIVE = 0x000901F9u, IQ1_NEGATIVE = 0x0007FFF7u;
+
+// The 32 bits from `at`, which is 2-byte aligned.
+__device__ __forceinline__ uint32_t word_at(const uint8_t* at) {
+    const uint16_t* halves = reinterpret_cast<const uint16_t*>(at);
+    return halves[0] | static_cast<uint32_t>(halves[1]) << 16;
+}
+
+// An IQ2 grid as codes, a nibble to each value: the index of its magnitude among 8, 25 and 43.
+template <int ENTRIES>
+__device__ void iq2_codes(const uint64_t* grid, uint32_t* codes) {
+    for (int i = threadIdx.x; i < ENTRIES; i += blockDim.x) {
+        const uint64_t entry = grid[i];
+        uint32_t code = 0;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint32_t magnitude = (entry >> (8 * k)) & 0xFF;
+            code |= ((magnitude > 8) + (magnitude > 25)) << (4 * k);
+        }
+        codes[i] = code;
+    }
+}
+
+// Each seven IQ2 sign bits with their parity, a bit to each value's nibble at bit 2, which picks the negated byte.
+__device__ void iq2_signs(uint32_t* signs) {
+    for (int i = threadIdx.x; i < 128; i += blockDim.x) {
+        const uint32_t bits = with_parity(i);
+        uint32_t spread = 0;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            spread |= ((bits >> k) & 1) << (4 * k + 2);
+        }
+        signs[i] = spread;
+    }
+}
+
+// Four levels of an IQ2 grid entry: `codes` and `signs` point at the halves of their tables' words this thread reads.
+__device__ __forceinline__ uint32_t iq2_levels(const uint16_t* codes, const uint16_t* signs, uint32_t index,
+                                               uint32_t sign_bits) {
+    return __byte_perm(IQ2_POSITIVE, IQ2_NEGATIVE, codes[2 * index] | signs[2 * sign_bits]);
+}
+
+// Each whole-block decoder gives, for a block of a row in shared memory and the four groups of 32 columns of half `h`
+// of it, the row's levels at the columns of thread `t`'s fragments, the integer scales of each group's halves, and
+// the block's scale over 8: value = scale * s * level.
+
+// The levels of an IQ2 group of 32 columns from its 2-byte aligned bytes `q`: four grid indices, then a word of signs.
+__device__ __forceinline__ void iq2_xxs_group(const uint8_t* q, int t, const uint16_t* codes, const uint16_t* signs,
+                                              uint32_t& low, uint32_t& high, int& s) {
+    const uint16_t* words = reinterpret_cast<const uint16_t*>(q);
+    const uint32_t bits = words[2] | static_cast<uint32_t>(words[3]) << 16;
+    const int shift = 7 * (t / 2);
+    low = iq2_levels(codes, signs, (words[0] >> (8 * (t / 2))) & 0xFF, (bits >> shift) & 127);
+    high = iq2_levels(codes, signs, (words[1] >> (8 * (t / 2))) & 0xFF, (bits >> (14 + shift)) & 127);
+    s = 2 * static_cast<int>(bits >> 28) + 1;
+}
+
+struct Iq2XxsWhole {
+    static constexpr int BYTES = 66, SEGMENTS = 5, ENTRIES = 256, SIGNS = 128;
+    // One scale to 32 columns.
+    static constexpr bool HALVES = false;
+    __device__ static void fill(uint32_t* codes, uint32_t* signs) {
+        iq2_codes<ENTRIES>(iq2xxs_grid, codes);
+        iq2_signs(signs);
+    }
+    __device__ static float stage(const uint8_t* block, int h, int t, const uint16_t* codes, const uint16_t* signs,
+                                  uint32_t (&low)[4], uint32_t (&high)[4], int (&s_low)[4], int (&s_high)[4]) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            iq2_xxs_group(block + 2 + 32 * h + 8 * j, t, codes, signs, low[j], high[j], s_low[j]);
+            s_high[j] = s_low[j];
+        }
+        return __half2float(*reinterpret_cast<const __half*>(block)) * 0.125f;
+    }
+};
+
+struct Iq2XsWhole {
+    static constexpr int BYTES = 74, SEGMENTS = 6, ENTRIES = 512, SIGNS = 128;
+    // A scale to each 16 columns.
+    static constexpr bool HALVES = true;
+    __device__ static void fill(uint32_t* codes, uint32_t* signs) {
+        iq2_codes<ENTRIES>(iq2xs_grid, codes);
+        iq2_signs(signs);
+    }
+    __device__ static float stage(const uint8_t* block, int h, int t, const uint16_t* codes, const uint16_t* signs,
+                                  uint32_t (&low)[4], uint32_t (&high)[4], int (&s_low)[4], int (&s_high)[4]) {
+        const uint16_t* q = reinterpret_cast<const uint16_t*>(block + 2 + 32 * h);
+        const uint32_t scales = word_at(block + 66 + 4 * h);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t first = q[4 * j + t / 2], second = q[4 * j + 2 + t / 2];
+            low[j] = iq2_levels(codes, signs, first & 511, first >> 9);
+            high[j] = iq2_levels(codes, signs, second & 511, second >> 9);
+            s_low[j] = 2 * static_cast<int>((scales >> (8 * j)) & 15) + 1;
+            s_high[j] = 2 * static_cast<int>((scales >> (8 * j + 4)) & 15) + 1;
+        }
+        return __half2float(*reinterpret_cast<const __half*>(block)) * 0.125f;
+    }
+};
+
+struct Iq1MWhole {
+    static constexpr int BYTES = 56, SEGMENTS = 4, ENTRIES = 2048, SIGNS = 0;
+    // A scale to each 16 columns.
+    static constexpr bool HALVES = true;
+    // Codes of the grid's values -1, 0 and 1 as 0, 1 and 2.
+    __device__ static void fill(uint32_t* codes, uint32_t*) {
+        for (int i = threadIdx.x; i < ENTRIES; i += blockDim.x) {
+            const uint64_t entry = iq1s_grid[i];
+            uint32_t code = 0;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                code |= ((static_cast<uint32_t>(entry >> (8 * k)) + 1) & 3) << (4 * k);
+            }
+            codes[i] = code;
+        }
+    }
+    // Levels 8 g ± 1, the sign of each entry's delta beside its index's top bits in `qh`. Blocks are 8-aligned.
+    __device__ static float stage(const uint8_t* block, int h, int t, const uint16_t* codes, const uint16_t*,
+                                  uint32_t (&low)[4], uint32_t (&high)[4], int (&s_low)[4], int (&s_high)[4]) {
+        const uint2 qs[2] = {*reinterpret_cast<const uint2*>(block + 16 * h),
+                             *reinterpret_cast<const uint2*>(block + 16 * h + 8)};
+        const uint2 qh = *reinterpret_cast<const uint2*>(block + 32 + 8 * h);
+        const uint2 sc = *reinterpret_cast<const uint2*>(block + 48);
+        const uint32_t subs = h ? sc.y : sc.x;
+        const int odd = t / 2;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t indices = j % 2 ? qs[j / 2].y : qs[j / 2].x;
+            // This thread's entries' nibbles of qh at bits 0 to 3 and 8 to 11.
+            const uint32_t high_bits = ((j / 2 ? qh.y : qh.x) >> (16 * (j % 2) + 4 * odd));
+            const uint32_t i_low = __byte_perm(indices, 0, 0x4440 | odd) | ((high_bits << 8) & 0x700);
+            const uint32_t i_high = __byte_perm(indices, 0, 0x4442 | odd) | (high_bits & 0x700);
+            low[j] = __byte_perm(high_bits & 0x08 ? IQ1_NEGATIVE : IQ1_POSITIVE, 0, codes[2 * i_low]);
+            high[j] = __byte_perm(high_bits & 0x800 ? IQ1_NEGATIVE : IQ1_POSITIVE, 0, codes[2 * i_high]);
+            const uint32_t s = subs >> (16 * (j / 2) + 6 * (j % 2));
+            s_low[j] = 2 * static_cast<int>(s & 7) + 1;
+            s_high[j] = 2 * static_cast<int>((s >> 3) & 7) + 1;
+        }
+        const uint32_t bits = (sc.x >> 12 & 0x000F) | (sc.x >> 24 & 0x00F0) | (sc.y >> 4 & 0x0F00) | (sc.y >> 16 & 0xF000);
+        return __half2float(__ushort_as_half(static_cast<uint16_t>(bits))) * 0.125f;
+    }
+};
+
+// Block (`WHOLE_ROWS` rows, `WHOLE_TOKENS` tokens) of 8 warps, a warp to 16 rows and every token, two blocks to a
+// multiprocessor: the products of the rows with the tokens' int8 rows in `x`, rows `x_rows` names when given. Each
+// stage copies 128 columns of the tokens, their scales and the rows' blocks into shared memory while the warps
+// multiply the stage before: each thread decodes its rows' levels straight into fragments.
+template <Architecture Arch, typename Whole>
+__device__ __forceinline__ void whole_products(const uint8_t* w, const uint8_t* x, const unsigned* x_rows, float* out,
+                                               int rows, int cols, int first_token, int count) {
+    // Bytes of a row's block in shared memory: whole 16-byte segments from the one it starts in.
+    constexpr int SLOT = 16 * Whole::SEGMENTS;
+    constexpr int TOKEN_BYTES = WHOLE_TOKENS * WHOLE_COLS, SCALE_BYTES = WHOLE_TOKENS * 16;
+    constexpr int STAGE = TOKEN_BYTES + SCALE_BYTES + WHOLE_ROWS * SLOT;
+    static_assert(2 * STAGE + 4 * (Whole::ENTRIES + Whole::SIGNS) <= WHOLE_SHARED, "the stages and tables fit");
+    extern __shared__ __align__(16) uint8_t shared[];
+    uint32_t* codes = reinterpret_cast<uint32_t*>(shared + 2 * STAGE);
+    uint32_t* signs = codes + Whole::ENTRIES;
+    const int first_row = blockIdx.x * WHOLE_ROWS, steps = cols / WHOLE_COLS;
+    const size_t token_bytes = int8_row_bytes(cols), row_bytes = static_cast<size_t>(cols / 256) * Whole::BYTES;
+    // Tokens a stage copies: whole pairs of 8, the warps' tiles of tokens.
+    const int live = min(WHOLE_TOKENS, (count + 15) / 16 * 16);
+    const auto x_row = [&](int r) {
+        const int token = first_token + min(r, count - 1);
+        return x + (x_rows ? x_rows[token] : static_cast<size_t>(token)) * token_bytes;
+    };
+    const auto row_at = [&](int r) { return w + static_cast<size_t>(min(first_row + r, rows - 1)) * row_bytes; };
+    // This thread's copies, the same each stage: chunk `c` of tokens r0 + 32 k, a token's scales, rows' segments.
+    constexpr int TOKEN_COPIES = WHOLE_TOKENS * 8 / 256, WEIGHT_COPIES = (WHOLE_ROWS * Whole::SEGMENTS + 255) / 256;
+    const int c = threadIdx.x % 8, r0 = threadIdx.x / 8;
+    const uint8_t* token_from[TOKEN_COPIES];
+#pragma unroll
+    for (int k = 0; k < TOKEN_COPIES; ++k) {
+        token_from[k] = x_row(r0 + 32 * k) + c * 16;
+    }
+    const int token_to = r0 * 128 + ((c ^ (r0 & 7)) * 16);
+    const uint8_t* scales_from = x_row(threadIdx.x) + cols;
+    const uint8_t* row_from[WEIGHT_COPIES];
+    int segment[WEIGHT_COPIES];
+#pragma unroll
+    for (int k = 0; k < WEIGHT_COPIES; ++k) {
+        const int i = threadIdx.x + 256 * k;
+        row_from[k] = row_at(i / Whole::SEGMENTS);
+        segment[k] = i % Whole::SEGMENTS;
+    }
+    const auto stage = [&](int step) {
+        uint8_t* at = shared + (step % 2) * STAGE;
+#pragma unroll
+        for (int k = 0; k < TOKEN_COPIES; ++k) {
+            const int r = r0 + 32 * k;
+            if (r < live) {
+                Arch::copy_16(at + token_to + 4096 * k, token_from[k] + step * WHOLE_COLS, r < count ? 16 : 0);
+            }
+        }
+        if (static_cast<int>(threadIdx.x) < live) {
+            Arch::copy_16(at + TOKEN_BYTES + threadIdx.x * 16, scales_from + step * 16,
+                          static_cast<int>(threadIdx.x) < count ? 16 : 0);
+        }
+#pragma unroll
+        for (int k = 0; k < WEIGHT_COPIES; ++k) {
+            const int i = threadIdx.x + 256 * k;
+            if (i < WHOLE_ROWS * Whole::SEGMENTS) {
+                const uint8_t* block = row_from[k] + (step / 2) * Whole::BYTES;
+                const int misaligned = static_cast<int>(reinterpret_cast<uintptr_t>(block) & 15);
+                Arch::copy_16(at + TOKEN_BYTES + SCALE_BYTES + (i / Whole::SEGMENTS) * SLOT + 16 * segment[k],
+                              block - misaligned + 16 * segment[k],
+                              16 * segment[k] < misaligned + Whole::BYTES ? 16 : 0);
+            }
+        }
+        Arch::copies_grouped();
+    };
+    Whole::fill(codes, signs);
+    stage(0);
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
+    // This thread's halves of the tables' words, and its lane's row of the ldmatrix tiles of tokens.
+    const uint16_t* my_codes = reinterpret_cast<const uint16_t*>(codes) + t % 2;
+    const uint16_t* my_signs = reinterpret_cast<const uint16_t*>(signs) + t % 2;
+    // Each group's ldmatrix offset of this lane: a tile's tokens share their swizzle, as 16 tokens are 2048 bytes.
+    int b_at[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int token = 8 * (lane / 16) + lane % 8, chunk = 2 * j + (lane / 8) % 2;
+        b_at[j] = token * 128 + ((chunk ^ (lane % 8)) * 16);
+    }
+    float acc[WHOLE_TOKENS / 8][4] = {};
+    for (int step = 0; step < steps; ++step) {
+        Arch::copies_landed();
+        __syncthreads();
+        if (step + 1 < steps) {
+            stage(step + 1);
+        }
+        const uint8_t* tokens = shared + (step % 2) * STAGE;
+        const float* scales = reinterpret_cast<const float*>(tokens + TOKEN_BYTES);
+        const uint8_t* weights = tokens + TOKEN_BYTES + SCALE_BYTES;
+        // Fragments of rows g and g + 8 of the warp's: a[j] = {low g, low g + 8, high g, high g + 8} of group j.
+        uint32_t a[4][4];
+        int s_low[4][2], s_high[4][2];
+        float scale[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int row = 16 * warp + g + 8 * r;
+            const uint8_t* block = row_at(row) + (step / 2) * Whole::BYTES;
+            const uint8_t* staged = weights + row * SLOT + (reinterpret_cast<uintptr_t>(block) & 15);
+            uint32_t low[4], high[4];
+            int s_l[4], s_h[4];
+            scale[r] = Whole::stage(staged, step % 2, t, my_codes, my_signs, low, high, s_l, s_h);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                a[j][r] = low[j];
+                a[j][2 + r] = high[j];
+                s_low[j][r] = s_l[j];
+                s_high[j][r] = s_h[j];
+                // Held in registers: recomputing them for each tile of tokens costs more than they take.
+                asm("" : "+r"(s_low[j][r]), "+r"(s_high[j][r]));
+            }
+        }
+#pragma unroll
+        for (int p = 0; p < WHOLE_TOKENS / 16; ++p) {
+            if (16 * p >= count) {
+                continue;
+            }
+            // The scales of tokens 2t and 2t + 1 of each tile of 8, a group to each float.
+            float4 dx[2][2];
+#pragma unroll
+            for (int q = 0; q < 2; ++q) {
+#pragma unroll
+                for (int u = 0; u < 2; ++u) {
+                    dx[q][u] = *reinterpret_cast<const float4*>(scales + 4 * (16 * p + 8 * q + 2 * t + u));
+                }
+            }
+            float sums[2][4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                uint32_t b[4];
+                Arch::ldmatrix_x4(b, tokens + 16 * p * 128 + b_at[j]);
+#pragma unroll
+                for (int q = 0; q < 2; ++q) {
+                    int levels[4];
+                    if constexpr (Whole::HALVES) {
+                        const uint32_t low[4] = {a[j][0], a[j][1], 0, 0}, high[4] = {a[j][2], a[j][3], 0, 0};
+                        const uint32_t b_low[2] = {b[2 * q], 0}, b_high[2] = {b[2 * q + 1], 0};
+                        int c[4], d[4];
+                        Arch::mma_k16(c, low, b_low);
+                        Arch::mma_k16(d, high, b_high);
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            levels[e] = c[e] * s_low[j][e / 2] + d[e] * s_high[j][e / 2];
+                        }
+                    } else {
+                        const uint32_t b_both[2] = {b[2 * q], b[2 * q + 1]};
+                        int c[4];
+                        Arch::mma_k32(c, a[j], b_both);
+#pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            levels[e] = c[e] * s_low[j][e / 2];
+                        }
+                    }
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const float4 d4 = dx[q][e % 2];
+                        const float d = j == 0 ? d4.x : j == 1 ? d4.y : j == 2 ? d4.z : d4.w;
+                        const float sum = static_cast<float>(levels[e]);
+                        sums[q][e] = j == 0 ? sum * d : fmaf(sum, d, sums[q][e]);
+                    }
+                }
+            }
+#pragma unroll
+            for (int q = 0; q < 2; ++q) {
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    acc[2 * p + q][e] = fmaf(sums[q][e], scale[e / 2], acc[2 * p + q][e]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int n = 0; n < WHOLE_TOKENS / 8; ++n) {
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int token = 8 * n + 2 * t + e % 2, row = first_row + 16 * warp + g + 8 * (e / 2);
+            if (token < count && row < rows) {
+                out[static_cast<size_t>(first_token + token) * rows + row] = acc[n][e];
+            }
+        }
+    }
+}
+
+// Grouped as the int8 kernels are, each tile's matrix decoded once for up to `WHOLE_TOKENS` tokens.
+#define INT8_WHOLE(Arch, name, Whole)                                                                            \
+    extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
+        int8_whole_##name(const uint8_t* const* matrices, const int* tiles, const uint8_t* x,                    \
+                          const unsigned* x_rows, float* out, int rows, int cols) {                              \
+        const int* tile = tiles + 3 * blockIdx.y;                                                                \
+        whole_products<Arch, Whole>(matrices[tile[0]], x, x_rows, out, rows, cols, tile[1], tile[2]);            \
+    }
