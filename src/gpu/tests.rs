@@ -866,6 +866,40 @@ fn matrices_copied_over_a_copy_hold_their_own_bytes() {
     assert_eq!(before, GPU.download(&products(&alone)).unwrap());
 }
 
+/// A matrix copied into a larger matrix's memory sits at its start, reads as it was and multiplies
+/// as a fresh copy does.
+#[test]
+fn a_matrix_copied_into_larger_memory_multiplies_as_a_fresh_copy() {
+    let mut rng = StdRng::seed_from_u64(13);
+    let (rows, cols) = (4, 256);
+    let large = drawn(GgmlType::BF16, 2 * rows, cols, &mut rng);
+    let small = drawn(GgmlType::Q8_0, rows, cols, &mut rng);
+    let dims = |rows: usize| [cols as u64, rows as u64];
+    let block =
+        (GPU.matrix(&Matrix::new(GgmlType::BF16, &dims(2 * rows), &large).unwrap())).unwrap();
+    let (memory, room) = (Arc::as_ptr(&block.memory), block.room());
+    let matrix = Matrix::new(GgmlType::Q8_0, &dims(rows), &small).unwrap();
+    // SAFETY: `small` outlives the copy.
+    let copy = unsafe { GPU.copy_matrix_into(&matrix, block) }.unwrap();
+    GPU.synchronize().unwrap();
+    assert_eq!(
+        (room, copy.room()),
+        (Bytes(large.len()), Bytes(large.len()))
+    );
+    assert!(
+        ptr::eq(Arc::as_ptr(&copy.memory), memory),
+        "the block's memory"
+    );
+    assert_eq!(GPU.stream.clone_dtoh(&copy.bytes()).unwrap(), small);
+    let x = GPU.upload(&vec![0.5_f32; cols]).unwrap();
+    let products = |weights: &GpuMatrix| {
+        let mut out = GPU.zeros(rows).unwrap();
+        weights.apply(&GPU, &x, &mut out).unwrap();
+        GPU.download(&out).unwrap()
+    };
+    assert_eq!(products(&copy), products(&GPU.matrix(&matrix).unwrap()));
+}
+
 /// An upload of many pieces comes back whole, each piece in its place.
 #[test]
 fn uploads_of_many_pieces_come_back_whole() {

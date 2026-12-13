@@ -1784,6 +1784,46 @@ impl Gpu {
         })
     }
 
+    /// A copy of `matrix` at the start of the memory of `block`, which holds at least as many
+    /// bytes, queued on the stream of copies once the work queued so far is done.
+    ///
+    /// # Safety
+    ///
+    /// `matrix`'s bytes stay as they are until the GPU has done the copy: from page-locked memory
+    /// the GPU copies after this returns.
+    ///
+    /// # Errors
+    ///
+    /// As [`Gpu::reserve`].
+    ///
+    /// # Panics
+    ///
+    /// When `matrix` holds more bytes than `block`'s room, or `block` shares its memory.
+    pub unsafe fn copy_matrix_into(
+        &self,
+        matrix: &Matrix,
+        block: GpuMatrix,
+    ) -> Result<GpuMatrix, GpuError> {
+        let (rows, cols) = self.shape(matrix)?;
+        let len = matrix.bytes().len();
+        let mut memory = block.memory;
+        let whole = Arc::get_mut(&mut memory).expect("a block held alone");
+        assert!(len <= whole.len(), "a matrix within its block");
+        self.copies.join(&self.stream)?;
+        timed_on(&self.copy_timing, &self.copies, c"upload", len, || {
+            Ok(self
+                .copies
+                .memcpy_htod(matrix.bytes(), &mut whole.slice_mut(0..len))?)
+        })?;
+        Ok(GpuMatrix {
+            kind: matrix.kind(),
+            rows,
+            cols,
+            memory,
+            at: 0..len,
+        })
+    }
+
     /// Copies the bytes of `matrix` into `to`, host memory of as many bytes, on the stream of
     /// copies once the work queued so far is done.
     ///
@@ -2364,6 +2404,12 @@ impl GpuMatrix {
     #[must_use]
     pub fn kind(&self) -> GgmlType {
         self.kind
+    }
+
+    /// The bytes of the GPU memory it lies in.
+    #[must_use]
+    pub fn room(&self) -> Bytes {
+        Bytes(self.memory.len())
     }
 
     /// Queues on `gpu` the products of each token of `x` with every row, into `out` a token's
