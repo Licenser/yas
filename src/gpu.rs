@@ -122,6 +122,9 @@ const FEW_ROWS: usize = 24;
 /// Tokens a block of the few-row kernel multiplies, the kernels' `FEW_ROWS_TOKENS`.
 const FEW_ROWS_TOKENS: u32 = 32;
 
+/// Tokens from which the few-row kernel outruns a warp a row: fewer fill too few of its blocks.
+const FEW_ROWS_FROM: usize = 1024;
+
 /// Threads in a block of the few-row kernel.
 const FEW_ROWS_THREADS: u32 = 256;
 
@@ -2723,6 +2726,9 @@ impl GpuMatrix {
         if let Some(kernels) = gpu.int8_for(self.kind, tokens, cols) {
             return self.apply_in_int8(gpu, kernels, x, out, tokens);
         }
+        if self.kind == GgmlType::F32 && rows <= FEW_ROWS && tokens >= FEW_ROWS_FROM {
+            return self.apply_to_few_rows(gpu, x, out);
+        }
         let tiled = gpu.tiled_kernel(self.kind, rows, cols, tokens, self.at.start);
         let tokens = i32::try_from(tokens).map_err(|_| GpuError::TooLarge { rows, cols })?;
         let (kernel, config) = if let Some(kernel) = tiled {
@@ -2924,7 +2930,7 @@ impl GpuMatrix {
     ///
     /// When the matrix is not f32 of at most [`FEW_ROWS`] rows, `x` is not whole tokens or `out`
     /// does not hold one output per row and token.
-    pub fn apply_to_few_rows(
+    fn apply_to_few_rows(
         &self,
         gpu: &Gpu,
         x: &CudaSlice<f32>,
