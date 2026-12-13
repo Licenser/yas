@@ -1256,11 +1256,7 @@ impl<'a> Model<'a> {
     ) -> Vec<f32> {
         let (dim, copies) = (self.config.dim, self.config.hyper.copies);
         let mut stream = self.embedded(tokens);
-        // The first attention reads the first copy alone.
-        let mut pre = vec![0.0; tokens.len() * copies];
-        pre.iter_mut()
-            .step_by(copies)
-            .for_each(|weight| *weight = 1.0);
+        let mut pre = first_alone(tokens.len(), copies);
         let mut handoff = Handoff::new(tokens.len());
         for block in &self.blocks {
             if let Some(engram) = &block.engram {
@@ -1298,12 +1294,7 @@ impl<'a> Model<'a> {
         let mut kept = tokens.len();
         let gpu = kernels.gpu;
         let mut streams = self.streams_on_gpu(kernels, tokens)?;
-        // The first attention reads the first copy alone.
-        let mut first = vec![0.0; tokens.len() * COEFFICIENTS];
-        first
-            .iter_mut()
-            .step_by(COEFFICIENTS)
-            .for_each(|weight| *weight = 1.0);
+        let first = first_alone(tokens.len(), COEFFICIENTS);
         let mut last = Pending {
             output: None,
             coefficients: gpu.upload(&first)?,
@@ -1655,6 +1646,17 @@ impl<'m> LookedUp<'m> {
         self.copy(i)?;
         Ok(self.rows[i].take().expect("rows for each engram"))
     }
+}
+
+/// Weights for `tokens` tokens, `stride` a token, that read the first copy alone, as the first
+/// attention does.
+fn first_alone(tokens: usize, stride: usize) -> Vec<f32> {
+    let mut weights = vec![0.0; tokens * stride];
+    weights
+        .iter_mut()
+        .step_by(stride)
+        .for_each(|weight| *weight = 1.0);
+    weights
 }
 
 /// Opens the head's lane in a forward's last pass, which has none of the prompt `ahead`: the head
