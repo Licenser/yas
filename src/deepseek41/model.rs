@@ -4,7 +4,9 @@
 #[cfg(test)]
 mod tests;
 
-use crate::deepseek41::attention::{Attention, GpuHandoff, Handoff, Memory, Vectors, key_bytes};
+use crate::deepseek41::attention::{
+    self, Attention, GpuHandoff, Handoff, Memory, Vectors, key_bytes,
+};
 use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::engram::{self, Engram, Hashes, Lookback, NgramHash};
 use crate::deepseek41::hyper::{
@@ -393,7 +395,8 @@ fn pass_bytes(config: &Config, tokens: usize) -> Bytes {
     let per_token = size_of::<f32>() * (rows + attention + output) + int8;
     let parts = a.heads * listed.div_ceil(PART_KEYS) * (a.head_dim + 2) * size_of::<f32>();
     let parts = (tokens * parts).min(PARTS_BYTES.max(parts));
-    let windows = config.layers.len() * a.window * a.head_dim * size_of::<f32>();
+    // The sequence's, and those of its marks.
+    let windows = (1 + MARKS) * config.layers.len() * a.window * a.head_dim * size_of::<f32>();
     Bytes(tokens * per_token + parts + windows + PASS_SLACK.0)
 }
 
@@ -798,6 +801,19 @@ pub struct Sequence {
     lookback: Lookback,
     /// The position of the sequence's next token.
     next: Position,
+    /// Where it can go back to, earliest first.
+    marks: Vec<Mark>,
+}
+
+/// How many marks a sequence keeps: its latest.
+const MARKS: usize = 3;
+
+/// What a sequence held between two chunks, with `at` the position of its next token.
+#[derive(Clone, Debug)]
+struct Mark {
+    at: Position,
+    lookback: Lookback,
+    memory: attention::Mark,
 }
 
 impl<'a> Model<'a> {
@@ -1140,7 +1156,61 @@ impl<'a> Model<'a> {
             memory: Memory::new(&self.config),
             lookback: Lookback::default(),
             next: Position(0),
+            marks: Vec::new(),
         }
+    }
+
+    /// Marks where `sequence` stands between two chunks, to go back to. A sequence keeps its
+    /// `MARKS` latest marks, each at a position of its own.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold the mark; the sequence goes on without it.
+    pub fn mark(&self, sequence: &mut Sequence) -> Result<(), GpuError> {
+        let at = sequence.next;
+        if sequence.marks.last().is_some_and(|mark| mark.at == at) {
+            return Ok(());
+        }
+        // The earliest leaves first: the GPU's room counts `MARKS` of them.
+        if sequence.marks.len() == MARKS {
+            sequence.marks.remove(0);
+        }
+        let memory = sequence.memory.mark(self.gpu())?;
+        let lookback = sequence.lookback.clone();
+        sequence.marks.push(Mark {
+            at,
+            lookback,
+            memory,
+        });
+        Ok(())
+    }
+
+    /// Takes `sequence` back to its last mark at or before `to`, without what it read since and
+    /// its later marks, and gives the mark's position; `None`, the sequence left as it is, when
+    /// it has no such mark.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot copy the mark back; the sequence is then of no use.
+    pub fn rewind(
+        &self,
+        sequence: &mut Sequence,
+        to: Position,
+    ) -> Result<Option<Position>, GpuError> {
+        let Some(last) = sequence.marks.iter().rposition(|mark| mark.at <= to) else {
+            return Ok(None);
+        };
+        sequence.marks.truncate(last + 1);
+        let mark = &sequence.marks[last];
+        sequence.memory.rewind(&mark.memory, self.gpu())?;
+        sequence.lookback.clone_from(&mark.lookback);
+        sequence.next = mark.at;
+        Ok(Some(mark.at))
+    }
+
+    /// The GPU that runs the blocks, when one does.
+    fn gpu(&self) -> Option<&Gpu> {
+        self.on_gpu.as_ref().map(|on_gpu| on_gpu.kernels.gpu)
     }
 
     /// The tokens of a sequence's next pass, from position `next` with `left` to feed: on a GPU,

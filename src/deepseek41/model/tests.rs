@@ -1,5 +1,5 @@
 use super::{
-    Block, ExpertPlace, Held, LEAST_KEPT, LOCKED_PER_TABLE_BYTE, MISSES_WITHIN, Model, Move,
+    Block, ExpertPlace, Held, LEAST_KEPT, LOCKED_PER_TABLE_BYTE, MARKS, MISSES_WITHIN, Model, Move,
     Recency, Share, even_pass_tokens, fits, hottest, kept, moves, pass_tokens, placement,
     plan_dense, plan_experts, ranked, reaching, sequence_tokens, shares,
 };
@@ -11,10 +11,10 @@ use crate::deepseek41::profile::Profile;
 use crate::gguf::GgmlType;
 use crate::gpu::{Arena, Bytes, Gpu};
 use crate::matrix::Matrix;
-use crate::tokens::{TokenCount, TokenId};
+use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
 use crate::weights::plan::{Placed, Plan, Planned, Readers};
-use proptest::collection::vec;
+use proptest::collection::{btree_set, vec};
 use proptest::prelude::*;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
@@ -167,6 +167,106 @@ proptest! {
     }
 }
 
+/// The bits of `logits`.
+fn bits(logits: &[f32]) -> Vec<u32> {
+    logits.iter().copied().map(f32::to_bits).collect()
+}
+
+/// A sequence of `model` that reads `tokens` up to each of `marks` and marks there, reads
+/// `detour`, goes back to its last mark at or before `to` and reads the rest of `tokens`, then
+/// goes back to that mark and reads the rest again: the mark's position and the logits after
+/// each reading. `None` when no mark is at or before `to`.
+fn detoured(
+    model: &Model,
+    tokens: &[TokenId],
+    marks: &[usize],
+    detour: &[TokenId],
+    to: usize,
+) -> Option<(usize, [Vec<f32>; 2])> {
+    let position = |at: usize| Position(u32::try_from(at).unwrap());
+    let mut sequence = model.sequence();
+    let mut read = 0;
+    for &mark in marks {
+        if mark > read {
+            model.forward(&tokens[read..mark], &mut sequence);
+            read = mark;
+        }
+        model.mark(&mut sequence).unwrap();
+    }
+    if !detour.is_empty() {
+        model.forward(detour, &mut sequence);
+    }
+    let at = model.rewind(&mut sequence, position(to)).unwrap()?;
+    let rest = &tokens[at.0 as usize..];
+    let first = model.forward(rest, &mut sequence);
+    let back = model.rewind(&mut sequence, position(tokens.len()));
+    assert_eq!(back.unwrap(), Some(at), "the marks after it are gone");
+    Some((at.0 as usize, [first, model.forward(rest, &mut sequence)]))
+}
+
+/// A sequence keeps its `MARKS` latest marks, each at a position of its own, and goes back to the
+/// last of them at or before the position asked for, which drops the marks after it.
+#[test]
+fn a_sequence_goes_back_to_the_last_of_its_latest_marks_at_or_before_a_position() {
+    let tiny = Reference::open("tiny.gguf");
+    let readers = Readers::default();
+    let model = Model::load(tiny.gguf(), tiny.config(), &[], readers, WHOLE, None).unwrap();
+    let tokens = tokens(&Reference::open("model.gguf"));
+    let mut sequence = model.sequence();
+    // A mark after each of the first tokens, one more than a sequence keeps.
+    for token in &tokens[..=MARKS] {
+        model.forward(std::slice::from_ref(token), &mut sequence);
+        model.mark(&mut sequence).unwrap();
+    }
+    // A second mark at the last one's position.
+    model.mark(&mut sequence).unwrap();
+    let last = u32::try_from(MARKS).unwrap() + 1;
+    let mut back = |to| model.rewind(&mut sequence, Position(to)).unwrap();
+    assert_eq!(back(1), None, "the earliest mark");
+    assert_eq!(
+        back(last - 1),
+        Some(Position(last - 1)),
+        "a mark's position"
+    );
+    assert_eq!(back(last), Some(Position(last - 1)), "past a dropped mark");
+    assert_eq!(back(2), Some(Position(2)), "the earliest mark kept");
+}
+
+/// A sequence taken back to a mark goes on as one that stopped there: whatever it read past the
+/// mark, the rest of its tokens gets the logits of a sequence that read them once, and gets them
+/// again from the same mark.
+#[test]
+fn a_sequence_taken_back_to_a_mark_goes_on_as_one_that_stopped_there() {
+    let tiny = Reference::open("tiny.gguf");
+    let readers = Readers::default();
+    let model = Model::load(tiny.gguf(), tiny.config(), &[], readers, WHOLE, None).unwrap();
+    // Twelve tokens pass the window of four three times and end six groups.
+    let tokens = &tokens(&Reference::open("model.gguf"))[..12];
+    let straight = bits(&model.forward(tokens, &mut model.sequence()));
+    let check = |marks: &[usize], detour: &[TokenId], to: usize| {
+        let latest = &marks[marks.len().saturating_sub(MARKS)..];
+        let expected = latest.iter().copied().rfind(|mark| *mark <= to);
+        let got = detoured(&model, tokens, marks, detour, to);
+        prop_assert_eq!(got.as_ref().map(|(at, _)| *at), expected);
+        for logits in got.iter().flat_map(|(_, logits)| logits) {
+            prop_assert_eq!(&bits(logits), &straight);
+        }
+        Ok(())
+    };
+    // A mark inside a group, whose first token's key the detour's next group replaces.
+    check(&[7], &tokens[..3], 7).unwrap();
+    let vocab = u32::try_from(model.vocab()).unwrap();
+    proptest!(ProptestConfig::with_cases(4), |(
+        marks in btree_set(0..tokens.len(), 1..=MARKS + 1),
+        detour in vec(0..vocab, 0..8),
+        to in 0..tokens.len() + 4,
+    )| {
+        let marks: Vec<usize> = marks.into_iter().collect();
+        let detour: Vec<TokenId> = detour.into_iter().map(TokenId).collect();
+        check(&marks, &detour, to)?;
+    });
+}
+
 /// Blocks up to the last that compresses or looks up run every token; each later one runs a
 /// window more than the next, less the prompt's tokens after the pass.
 #[test]
@@ -222,6 +322,31 @@ fn a_model_on_the_gpu_gives_the_references_logits() {
     let chunks = [1, 3, 5, 11];
     let got = logits(&model, &tokens, &chunks);
     assert_close(&got, &ends(&want, &chunks), 4e-6, "chunked");
+}
+
+/// On the GPU, where a chunk's earlier passes stop before the last block, a sequence taken back
+/// to a mark goes on as one that stopped there: to a mark inside a group after a detour past the
+/// window, to the earlier of two marks, and to a mark before its first token.
+#[test]
+fn a_sequence_on_the_gpu_goes_on_from_a_mark_as_one_that_stopped_there() {
+    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
+    let tiny = Reference::open("tiny.gguf");
+    let (gpus, readers) = (std::slice::from_ref(&gpu), Readers::default());
+    let pass = TokenCount(4);
+    let model = Model::load(tiny.gguf(), tiny.config(), gpus, readers, pass, None).unwrap();
+    let tokens = tokens(&Reference::open("model.gguf"));
+    let detour: Vec<TokenId> = tokens.iter().rev().copied().collect();
+    for (marks, away, to) in [(&[7][..], 9, 7), (&[4, 10], 3, 9), (&[0], 5, 3)] {
+        let (at, went) = detoured(&model, &tokens, marks, &detour[..away], to).unwrap();
+        assert_eq!(at, marks[0], "{marks:?}");
+        // The same chunks, read once.
+        let chunks: Vec<usize> = [at, TOKENS - at].into_iter().filter(|c| *c > 0).collect();
+        let straight = logits(&model, &tokens, &chunks);
+        let straight = bits(&straight[straight.len() - model.vocab()..]);
+        for logits in &went {
+            assert_eq!(bits(logits), straight, "{marks:?}");
+        }
+    }
 }
 
 /// A model on the GPU counts each layer's picks of the tokens the layer runs: a single token's as

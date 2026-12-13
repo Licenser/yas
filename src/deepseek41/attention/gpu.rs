@@ -41,6 +41,22 @@ struct Compressed {
     pending: GpuPending,
 }
 
+/// What a sequence's keys on a GPU held between two chunks, in memory that outlasts passes: the
+/// layers' rings, one after the other, and each compressing layer's rows.
+#[derive(Clone, Debug)]
+pub(super) struct GpuMark {
+    rings: Buffer<f32>,
+    compressed: Vec<Option<MarkedRows>>,
+}
+
+/// A compressing layer's part of a mark: how many values its rows held, and its unfinished group.
+#[derive(Clone, Debug)]
+struct MarkedRows {
+    keys: usize,
+    index_keys: usize,
+    pending: GpuPending,
+}
+
 /// Values a row buffer grows by at the least.
 const LEAST_GROWTH: usize = 1 << 12;
 
@@ -166,6 +182,14 @@ impl Keys {
         }
     }
 
+    /// Keeps the first `len` values the keys hold.
+    fn truncate(&mut self, len: usize) {
+        match self {
+            Self::Floats(rows) => rows.len = len,
+            Self::Halves(rows) => rows.len = len,
+        }
+    }
+
     /// The keys as the kernels read them.
     fn rows(&self) -> CompressedRows<'_> {
         match self {
@@ -201,6 +225,52 @@ impl GpuKeys {
             rings: rings.collect::<Result<_, _>>()?,
             compressed: vec![None; windows.len()],
         })
+    }
+
+    /// What the keys hold, in memory of `gpu` that outlasts passes, to take them back to.
+    pub(super) fn mark(&self, gpu: &Gpu) -> Result<GpuMark, GpuError> {
+        let mut rings = gpu.lasting_zeros(self.rings.iter().map(|ring| ring.len()).sum())?;
+        let mut start = 0;
+        for ring in &self.rings {
+            let end = start + ring.len();
+            gpu.copy_into(&ring.slice(..), &mut rings.slice_mut(start..end))?;
+            start = end;
+        }
+        let compressed = self.compressed.iter().map(|layer| {
+            let Some(layer) = layer else {
+                return Ok(None);
+            };
+            Ok(Some(MarkedRows {
+                keys: layer.keys.len(),
+                index_keys: layer.index_keys.len,
+                pending: layer.pending.copy(gpu)?,
+            }))
+        });
+        Ok(GpuMark {
+            rings,
+            compressed: compressed.collect::<Result<_, GpuError>>()?,
+        })
+    }
+
+    /// Takes the keys back to `mark`, which they have grown from.
+    pub(super) fn rewind(&mut self, gpu: &Gpu, mark: &GpuMark) -> Result<(), GpuError> {
+        let mut start = 0;
+        for ring in &mut self.rings {
+            let end = start + ring.len();
+            gpu.copy_into(&mark.rings.slice(start..end), &mut ring.slice_mut(..))?;
+            start = end;
+        }
+        for (layer, marked) in self.compressed.iter_mut().zip(&mark.compressed) {
+            match (layer.as_mut(), marked) {
+                (Some(layer), Some(marked)) => {
+                    layer.keys.truncate(marked.keys);
+                    layer.index_keys.len = marked.index_keys;
+                    layer.pending.copy_from(gpu, &marked.pending)?;
+                }
+                _ => *layer = None,
+            }
+        }
+        Ok(())
     }
 }
 

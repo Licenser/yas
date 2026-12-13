@@ -46,6 +46,35 @@ pub struct GpuPending {
     scores: Buffer<f32>,
 }
 
+impl GpuPending {
+    /// A copy of the group in memory of `gpu` that outlasts passes.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or copy it.
+    pub fn copy(&self, gpu: &Gpu) -> Result<Self, GpuError> {
+        let kept = |values: &Buffer<f32>| {
+            let mut kept = gpu.lasting_zeros(values.len())?;
+            gpu.copy_into(&values.slice(..), &mut kept.slice_mut(..))?;
+            Ok::<_, GpuError>(kept)
+        };
+        Ok(Self {
+            keys: kept(&self.keys)?,
+            scores: kept(&self.scores)?,
+        })
+    }
+
+    /// Takes the values of `other`, a group of the same layer.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot copy them.
+    pub fn copy_from(&mut self, gpu: &Gpu, other: &Self) -> Result<(), GpuError> {
+        gpu.copy_into(&other.keys.slice(..), &mut self.keys.slice_mut(..))?;
+        gpu.copy_into(&other.scores.slice(..), &mut self.scores.slice_mut(..))
+    }
+}
+
 /// The groups a chunk completes on a GPU: their latents, as the indexer reads them, and their
 /// keys, as attention reads them.
 #[derive(Debug)]

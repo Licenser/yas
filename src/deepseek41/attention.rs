@@ -13,6 +13,7 @@ use crate::deepseek41::config::{self, AttentionSizes, Config};
 use crate::deepseek41::indexer::{Indexer, IndexerWeights};
 use crate::deepseek41::rope::{Rope, Rotation};
 use crate::deepseek41::rounding;
+use crate::gpu::{Gpu, GpuError};
 use crate::ops::{dot, rms_norm};
 use crate::tokens::Position;
 use crate::weights::Weights;
@@ -121,6 +122,29 @@ struct CompressedKeys {
     index_keys: Vec<f32>,
 }
 
+/// What a sequence's attention held between two chunks.
+#[derive(Clone, Debug)]
+pub struct Mark(Marked);
+
+/// A mark's keys, where the sequence held them.
+#[derive(Clone, Debug)]
+enum Marked {
+    Host {
+        windows: Vec<Window>,
+        compressed: Vec<Option<MarkedKeys>>,
+    },
+    Gpu(gpu::GpuMark),
+}
+
+/// A compressing layer's part of a mark on the host: its unfinished group, and how many values
+/// its rows held.
+#[derive(Clone, Debug)]
+struct MarkedKeys {
+    pending: Pending,
+    keys: usize,
+    index_keys: usize,
+}
+
 /// What a chunk's tokens hand from a layer to the layers after it.
 #[derive(Clone, Debug)]
 pub struct Handoff {
@@ -149,6 +173,66 @@ impl Memory {
             windows: vec![Window::new(&config.attention); config.layers.len()],
             compressed: compressed.collect(),
             gpu: None,
+        }
+    }
+}
+
+impl Memory {
+    /// What the memory holds between two chunks, to take it back to: its keys on `gpu`, the GPU
+    /// that runs attention, when they are there, else those on the host.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or copy the keys.
+    pub fn mark(&self, gpu: Option<&Gpu>) -> Result<Mark, GpuError> {
+        if let (Some(keys), Some(gpu)) = (&self.gpu, gpu) {
+            return Ok(Mark(Marked::Gpu(keys.mark(gpu)?)));
+        }
+        let compressed = self.compressed.iter().map(|layer| {
+            layer.as_ref().map(|layer| MarkedKeys {
+                pending: layer.pending.clone(),
+                keys: layer.keys.len(),
+                index_keys: layer.index_keys.len(),
+            })
+        });
+        Ok(Mark(Marked::Host {
+            windows: self.windows.clone(),
+            compressed: compressed.collect(),
+        }))
+    }
+
+    /// Takes the memory back to `mark`, which it made and has grown from since; on `gpu`, the GPU
+    /// that runs attention, when the mark's keys are there.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot copy the keys back.
+    ///
+    /// # Panics
+    ///
+    /// When the mark's keys are on a GPU and `gpu` is `None`, or the memory holds none there.
+    pub fn rewind(&mut self, mark: &Mark, gpu: Option<&Gpu>) -> Result<(), GpuError> {
+        match &mark.0 {
+            Marked::Host {
+                windows,
+                compressed,
+            } => {
+                self.windows.clone_from(windows);
+                for (layer, marked) in self.compressed.iter_mut().zip(compressed) {
+                    if let (Some(layer), Some(marked)) = (layer, marked) {
+                        layer.pending.clone_from(&marked.pending);
+                        layer.keys.truncate(marked.keys);
+                        layer.index_keys.truncate(marked.index_keys);
+                    }
+                }
+                // Drops the keys a GPU made since: its next pass makes them from the windows.
+                self.gpu = None;
+                Ok(())
+            }
+            Marked::Gpu(marked) => {
+                let keys = self.gpu.as_mut().expect("keys on the GPU since the mark");
+                keys.rewind(gpu.expect("the GPU of the mark"), marked)
+            }
         }
     }
 }
