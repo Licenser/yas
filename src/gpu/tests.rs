@@ -920,26 +920,6 @@ fn a_matrix_copied_back_from_the_gpu_reads_as_it_was() {
     assert!(unlocked.iter().all(|&byte| byte == 0));
 }
 
-/// A matrix copied onto another's memory on the GPU takes its place there and reads as it was.
-#[test]
-fn a_matrix_copied_onto_anothers_memory_reads_as_it_was() {
-    let (dims, [sent, old]) = two_matrices(12);
-    let [sent_on_gpu, old_on_gpu] =
-        [&sent, &old].map(|bytes| GPU.matrix(&Matrix::new(GgmlType::BF16, &dims, bytes).unwrap()));
-    let (sent_on_gpu, old_on_gpu) = (sent_on_gpu.unwrap(), old_on_gpu.unwrap());
-    let (memory, at) = (Arc::clone(&old_on_gpu.memory), old_on_gpu.at.clone());
-    // SAFETY: `sent_on_gpu` lives until the GPU is done.
-    let moved = unsafe { GPU.copy_onto(&sent_on_gpu, old_on_gpu) }.unwrap();
-    assert!(Arc::ptr_eq(&moved.memory, &memory) && moved.at == at);
-    let mut back = vec![0_u8; sent.len()];
-    let lock = GPU.lock(&mut back).unwrap();
-    // SAFETY: nothing reads `back` until the GPU is done.
-    unsafe { GPU.copy_back(&moved, &back) }.unwrap();
-    GPU.synchronize().unwrap();
-    drop(lock);
-    assert_eq!(back, sent);
-}
-
 /// A matrix of several stages arrives whole: each stage at its place, none overwritten while the
 /// GPU copies it.
 #[test]

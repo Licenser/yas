@@ -1827,48 +1827,6 @@ impl Gpu {
         )
     }
 
-    /// A copy of `matrix`, which is on this GPU, over the memory of `old`, which holds as many
-    /// bytes, on the stream of copies once the work queued so far is done.
-    ///
-    /// # Safety
-    ///
-    /// `matrix`'s memory stays until the GPU has done the copy.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot queue the copy.
-    ///
-    /// # Panics
-    ///
-    /// When `matrix` holds other than `old`'s count of bytes.
-    pub unsafe fn copy_onto(
-        &self,
-        matrix: &GpuMatrix,
-        old: GpuMatrix,
-    ) -> Result<GpuMatrix, GpuError> {
-        let bytes = matrix.at.len();
-        assert_eq!(bytes, old.at.len(), "the bytes of the matrix copied over");
-        self.copies.join(&self.stream)?;
-        {
-            let (from, _read) = matrix.memory.device_ptr(&self.copies);
-            let (to, _written) = old.memory.device_ptr(&self.copies);
-            let from = from + matrix.at.start as u64;
-            let to = to + old.at.start as u64;
-            timed_on(&self.copy_timing, &self.copies, c"copy", bytes, || {
-                let stream = self.copies.cu_stream();
-                // SAFETY: both spans lie in GPU memory of `bytes`, which no work reads meanwhile.
-                Ok(unsafe { result::memcpy_dtod_async(to, from, bytes, stream) }?)
-            })?;
-        }
-        Ok(GpuMatrix {
-            kind: matrix.kind,
-            rows: matrix.rows,
-            cols: matrix.cols,
-            memory: old.memory,
-            at: old.at,
-        })
-    }
-
     /// Stops cudarc syncing the queues of work and copies, and keeps the buffers freed meanwhile
     /// for the next allocations of their size, until the guard drops.
     ///
