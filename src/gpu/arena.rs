@@ -5,7 +5,7 @@ mod tests;
 
 use crate::gpu::{Bytes, Gpu, GpuError, GpuMatrix, SPAN_ALIGN};
 use crate::matrix::Matrix;
-use cudarc::driver::CudaSlice;
+use cudarc::driver::{CudaSlice, DevicePtr, DevicePtrMut, result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Range;
@@ -15,6 +15,7 @@ use std::sync::Arc;
 /// three matrices back to back, each at a multiple of [`SPAN_ALIGN`] as its own memory would be.
 pub struct Arena {
     memory: Arc<CudaSlice<u8>>,
+    len: usize,
     holes: Holes,
 }
 
@@ -129,6 +130,7 @@ impl Gpu {
     pub fn arena(&self, bytes: Bytes) -> Result<Arena, GpuError> {
         Ok(Arena {
             memory: Arc::new(self.stream.alloc_zeros(bytes.0.max(1))?),
+            len: bytes.0,
             holes: Holes::new(bytes),
         })
     }
@@ -233,6 +235,73 @@ impl Arena {
             end += matrix.at.len().next_multiple_of(SPAN_ALIGN);
         }
         Some(start..end)
+    }
+
+    /// Slides `experts`, every expert in it, toward its start in the order they lie, by copies on
+    /// `gpu` once all its work is done, which are done when this returns, so that its free bytes
+    /// form one hole at its end; gives the bytes of the experts that moved.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot copy.
+    ///
+    /// # Panics
+    ///
+    /// When an expert lies outside it, or `experts` leave out one that lies in it.
+    pub fn compact<'m>(
+        &mut self,
+        gpu: &Gpu,
+        experts: impl IntoIterator<Item = [&'m mut GpuMatrix; 3]>,
+    ) -> Result<Bytes, GpuError> {
+        let mut experts: Vec<(Range<usize>, [&mut GpuMatrix; 3])> = (experts.into_iter())
+            .map(|matrices| {
+                let range = self.range(matrices.each_ref().map(|matrix| &**matrix));
+                (range.expect("an expert in the arena"), matrices)
+            })
+            .collect();
+        let held: usize = experts.iter().map(|(range, _)| range.len()).sum();
+        assert_eq!(
+            held + self.holes.free().0,
+            self.len,
+            "every expert in the arena"
+        );
+        experts.sort_unstable_by_key(|(range, _)| range.start);
+        let largest = (experts.iter()).map(|(range, _)| range.len()).max();
+        // Copies must not overlap, so an expert that slides less than its span goes through this.
+        let mut staging = gpu.stream.alloc_zeros::<u8>(largest.unwrap_or(0).max(1))?;
+        gpu.stream.context().synchronize()?;
+        let (base, _read) = self.memory.device_ptr(&gpu.stream);
+        let (via, _written) = staging.device_ptr_mut(&gpu.stream);
+        let copy = |to: u64, from: u64, len: usize| {
+            gpu.timed(c"copy", len, || {
+                let stream = gpu.stream.cu_stream();
+                // SAFETY: `len` bytes from `from` and from `to` lie in GPU memory, apart, and no work
+                // reads them meanwhile.
+                Ok(unsafe { result::memcpy_dtod_async(to, from, len, stream) }?)
+            })
+        };
+        let place = |offset: usize| base + offset as u64;
+        let (mut at, mut moved) = (0, 0);
+        for (range, matrices) in &mut experts {
+            let (len, shift) = (range.len(), range.start - at);
+            if shift >= len {
+                copy(place(at), place(range.start), len)?;
+            } else if shift > 0 {
+                copy(via, place(range.start), len)?;
+                copy(place(at), via, len)?;
+            }
+            if shift > 0 {
+                for matrix in matrices.iter_mut() {
+                    matrix.at = matrix.at.start - shift..matrix.at.end - shift;
+                }
+                moved += len;
+            }
+            at += len;
+        }
+        gpu.synchronize()?;
+        self.holes = Holes::new(Bytes(0));
+        self.holes.open(at..self.len);
+        Ok(Bytes(moved))
     }
 
     /// Its free ranges.

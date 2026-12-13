@@ -132,6 +132,81 @@ fn freed_ranges_hold_the_experts_that_fit_them() {
     );
 }
 
+/// The bytes each expert of `bytes` takes in an arena.
+fn spans<const N: usize>(bytes: &[[Vec<u8>; 3]; N]) -> [usize; N] {
+    bytes
+        .each_ref()
+        .map(|bytes| Arena::span(matrices(bytes).map(|m| Bytes(m.bytes().len()))).0)
+}
+
+/// `bytes`, each expert copied into `arena`, in turn.
+fn copied_in<const N: usize>(arena: &mut Arena, bytes: &[[Vec<u8>; 3]; N]) -> [[GpuMatrix; 3]; N] {
+    let copies = bytes.each_ref().map(|bytes| {
+        // SAFETY: the bytes outlive the copies, done below.
+        unsafe { arena.copy_in(&GPU, &matrices(bytes)) }
+            .unwrap()
+            .unwrap()
+    });
+    GPU.synchronize().unwrap();
+    copies
+}
+
+/// Experts compacted in an arena lie back to back from its start in the order they lay, whichever
+/// order they come in, read as they were and multiply as fresh copies do: one in place, one that
+/// slides less than its span and one that slides more. Its free bytes form one hole at its end.
+#[test]
+fn compacted_experts_lie_back_to_back_from_the_start() {
+    let bytes = [
+        expert(6, 4),
+        expert(7, 1),
+        expert(8, 8192),
+        expert(9, 6),
+        expert(10, 3),
+    ];
+    let spans = spans(&bytes);
+    let mut arena = GPU
+        .arena(Bytes(spans.iter().sum::<usize>() + spans[0]))
+        .unwrap();
+    let [first, second, third, fourth, fifth] = copied_in(&mut arena, &bytes);
+    arena.free(second);
+    arena.free(fourth);
+    assert!(spans[1] < spans[2] && spans[1] + spans[3] >= spans[4]);
+    let free = arena.holes().free();
+    let mut kept = [fifth, first, third];
+    let copied = arena.compact(&GPU, kept.iter_mut().map(<[GpuMatrix; 3]>::each_mut));
+    assert_eq!(copied.unwrap(), Bytes(spans[2] + spans[4]));
+    let [fifth, first, third] = &kept;
+    let mut at = 0;
+    for (expert, e) in [(first, 0), (third, 2), (fifth, 4)] {
+        assert_eq!(
+            arena.range(expert.each_ref()),
+            Some(at..at + spans[e]),
+            "expert {e}"
+        );
+        at += spans[e];
+        for (copy, bytes) in expert.iter().zip(&bytes[e]) {
+            let read = GPU.stream.clone_dtoh(&copy.bytes()).unwrap();
+            assert!(&read == bytes, "expert {e} reads as it was");
+        }
+        let fresh = matrices(&bytes[e]).map(|m| GPU.matrix(&m).unwrap());
+        assert_eq!(products(expert), products(&fresh), "expert {e}");
+    }
+    assert_eq!(
+        (arena.holes().free(), arena.holes().largest()),
+        (free, free)
+    );
+}
+
+/// An arena compacted without one of its experts would copy over it, so it refuses.
+#[test]
+#[should_panic(expected = "every expert in the arena")]
+fn an_arena_compacted_without_one_of_its_experts_panics() {
+    let bytes = [expert(11, 4), expert(12, 4)];
+    let mut arena = GPU.arena(Bytes(spans(&bytes).iter().sum())).unwrap();
+    let [_first, mut second] = copied_in(&mut arena, &bytes);
+    let _ = arena.compact(&GPU, [second.each_mut()]);
+}
+
 /// What to do to the holes: take some bytes, give back a taken range, or cut a piece out of a
 /// hole, the pieces chosen by index.
 #[derive(Clone, Debug)]
