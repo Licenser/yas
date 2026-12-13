@@ -1,12 +1,12 @@
 use super::{
     Block, ExpertPlace, Held, LEAST_KEPT, LOCKED_PER_TABLE_BYTE, MISSES_WITHIN, Model, Move,
     Recency, Share, even_pass_tokens, fits, hottest, kept, moves, pass_tokens, placement,
-    plan_dense, plan_experts, ranked, reaching, sequence_tokens, shares,
+    plan_dense, plan_experts, ranked, reaching, sequence_tokens, shares, taken,
 };
 use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::Loader;
-use crate::deepseek41::moe::{ExpertId, Picks, SINGLE};
+use crate::deepseek41::moe::{ExpertId, Picks, SINGLE, fit};
 use crate::deepseek41::profile::Profile;
 use crate::gguf::GgmlType;
 use crate::gpu::{Bytes, Gpu};
@@ -682,87 +682,124 @@ proptest! {
     }
 }
 
-/// `experts` with each move of `moves` made.
-fn moved(experts: &[Held], moves: &[Move]) -> Vec<Held> {
-    let mut after = experts.to_vec();
-    for step in moves {
-        for held in &mut after {
-            if held.expert == step.into || step.out.contains(&held.expert) {
-                held.on = !held.on;
-            }
-        }
-    }
-    after
+/// The bytes of the matrices `bytes` gives.
+fn total(bytes: [Bytes; 3]) -> usize {
+    bytes.iter().map(|bytes| bytes.0).sum()
 }
 
-/// The bytes of the experts on the GPU among `experts`.
-fn on_bytes(experts: &[Held]) -> usize {
-    let on = experts.iter().filter(|held| held.on);
-    on.filter_map(|held| held.bytes).map(|bytes| bytes.0).sum()
+/// The room of the GPU's memory for experts: the blocks `free` and those `experts` lie in.
+fn room_of(experts: &[Held], free: &[Bytes]) -> usize {
+    let held: usize = experts
+        .iter()
+        .filter_map(|held| held.rooms)
+        .map(total)
+        .sum();
+    held + free.iter().map(|bytes| bytes.0).sum::<usize>()
+}
+
+/// Which of `experts` fit in `room` taken in `order`, each in what is left, and the bytes of
+/// those up to each in that order.
+fn fitting(experts: &[Held], order: &[usize], room: usize) -> (Vec<bool>, Vec<usize>) {
+    let (mut fits, mut end) = (vec![false; experts.len()], vec![0; experts.len()]);
+    let (mut left, mut before) = (room, 0);
+    for &i in order {
+        let Some(sizes) = experts[i].sizes else {
+            continue;
+        };
+        fits[i] = total(sizes) <= left;
+        left -= if fits[i] { total(sizes) } else { 0 };
+        before += total(sizes);
+        end[i] = before;
+    }
+    (fits, end)
+}
+
+/// `experts` and the blocks `free` once each move of `moves` is made, each coming expert into the
+/// blocks [`fit`] picks.
+fn moved(experts: &[Held], free: &[Bytes], moves: &[Move]) -> (Vec<Held>, Vec<Bytes>) {
+    let (mut after, mut free) = (experts.to_vec(), free.to_vec());
+    let at = |expert: (usize, ExpertId)| expert.0 * 8 + expert.1.0;
+    for step in moves {
+        for &out in &step.out {
+            free.extend(after[at(out)].rooms.take().unwrap());
+        }
+        let places = fit(&free, after[at(step.into)].sizes.unwrap()).unwrap();
+        after[at(step.into)].rooms = Some(taken(&mut free, places));
+    }
+    (after, free)
 }
 
 proptest! {
-    /// A plan brings onto the GPU the experts that fit in `room` taken in `order`, each that fits
-    /// in what is left, and takes off it experts past them and past `stay` of the room, the last
-    /// first, as few as each coming needs: each expert once, the GPU never past `room`, those coming
-    /// earliest first, at most as many as asked. Once its moves are made a new plan finds none,
-    /// and without a band the GPU holds exactly the experts that fit.
+    /// A plan brings onto the GPU experts whose bytes fit in its room taken in `order`, each that
+    /// fits in what is left, into blocks free or left by experts past them and past `stay` of the
+    /// room, which leave the last first, only while the coming one fits no free blocks: each expert
+    /// once, those coming earliest first, at most as many as asked. After its moves no expert left
+    /// off fits were every leaving one gone, a new plan finds none, and with matrices of one size
+    /// and no band the GPU holds exactly the experts that fit.
     #[test]
     fn moves_bring_the_first_experts_that_fit_onto_the_gpu(
-        (held, order) in vec((1_usize..4, any::<bool>(), any::<bool>()), 0..48).prop_flat_map(|held| {
-            let order: Vec<usize> = (0..held.len()).collect();
-            (Just(held), Just(order).prop_shuffle())
-        }),
+        (held, order) in vec(([1_usize..4, 1..4, 1..4], [0_usize..2, 0..2, 0..2], any::<bool>(), any::<bool>()), 0..48)
+            .prop_flat_map(|held| {
+                let order: Vec<usize> = (0..held.len()).collect();
+                (Just(held), Just(order).prop_shuffle())
+            }),
+        free in vec(1_usize..5, 0..6),
         (part, whole) in (1_usize..4).prop_flat_map(|whole| (whole..=2 * whole, Just(whole))),
         most in 0_usize..12,
-        free in 0_usize..4,
     ) {
         let experts: Vec<Held> = (held.iter().enumerate())
-            .map(|(i, &(size, on, streams))| Held {
+            .map(|(i, &(sizes, slack, on, streams))| Held {
                 expert: (i / 8, ExpertId(i % 8)),
-                bytes: (on || streams).then_some(Bytes(size)),
-                on,
+                sizes: (on || streams).then_some(sizes.map(Bytes)),
+                rooms: on.then(|| [0, 1, 2].map(|m| Bytes(sizes[m] + slack[m]))),
             })
             .collect();
+        let free: Vec<Bytes> = free.into_iter().map(Bytes).collect();
         let index = |expert: (usize, ExpertId)| expert.0 * 8 + expert.1.0;
-        let size = |i: usize| experts[i].bytes.map_or(0, |bytes| bytes.0);
-        let room = on_bytes(&experts) + free;
-        let stay = Share { part, whole };
-        let all = moves(&experts, &order, Bytes(room), stay, usize::MAX);
-        let some = moves(&experts, &order, Bytes(room), stay, most);
+        let (room, stay) = (room_of(&experts, &free), Share { part, whole });
+        let all = moves(&experts, &order, &free, stay, usize::MAX);
+        let some = moves(&experts, &order, &free, stay, most);
         prop_assert_eq!(&some[..], &all[..most.min(all.len())]);
-        let (mut fits, mut end, mut left) = (vec![false; experts.len()], vec![0; experts.len()], room);
-        let mut before = 0;
-        for &i in order.iter().filter(|&&i| experts[i].bytes.is_some()) {
-            fits[i] = size(i) <= left;
-            left -= if fits[i] { size(i) } else { 0 };
-            before += size(i);
-            end[i] = before;
-        }
-        let (mut seen, mut bytes) = (BTreeSet::new(), on_bytes(&experts));
+        let (fits, end) = fitting(&experts, &order, room);
+        let leaving = |i: usize, now: &[Held]| now[i].rooms.is_some() && !fits[i] && end[i] > stay.of(room);
+        let (mut after, mut pool, mut seen) = (experts.clone(), free.clone(), BTreeSet::new());
         for step in &all {
             let into = index(step.into);
-            prop_assert!(!experts[into].on && fits[into]);
+            prop_assert!(after[into].rooms.is_none() && fits[into]);
             prop_assert!(seen.insert(step.into));
-            let mut out = step.out.iter().map(|&expert| index(expert)).peekable();
-            while let Some(i) = out.next() {
-                prop_assert!(experts[i].on && !fits[i] && end[i] > stay.of(room));
-                prop_assert!(seen.insert(experts[i].expert));
-                bytes -= size(i);
-                prop_assert!(out.peek().is_none() || bytes + size(into) > room);
+            let sizes = experts[into].sizes.unwrap();
+            for &out in &step.out {
+                prop_assert!(leaving(index(out), &after) && fit(&pool, sizes).is_none());
+                prop_assert!(seen.insert(out));
+                pool.extend(after[index(out)].rooms.take().unwrap());
             }
-            bytes += size(into);
-            prop_assert!(bytes <= room);
+            let places = fit(&pool, sizes);
+            prop_assert!(places.is_some());
+            after[into].rooms = Some(taken(&mut pool, places.unwrap()));
         }
         let place = |expert| order.iter().position(|&i| i == index(expert));
         prop_assert!(all.iter().map(|step| place(step.into)).is_sorted());
-        let leaving = all.iter().flat_map(|step| step.out.iter().map(|&out| place(out)));
-        prop_assert!(leaving.collect::<Vec<_>>().is_sorted_by(|a, b| a > b));
-        prop_assert_eq!(moves(&moved(&experts, &all), &order, Bytes(room), stay, usize::MAX), Vec::new());
+        let leaving_order = all.iter().flat_map(|step| step.out.iter().map(|&out| place(out)));
+        prop_assert!(leaving_order.collect::<Vec<_>>().is_sorted_by(|a, b| a > b));
+        let left: Vec<Bytes> = (0..experts.len())
+            .filter(|&i| leaving(i, &after))
+            .flat_map(|i| after[i].rooms.unwrap())
+            .chain(pool.iter().copied())
+            .collect();
+        for i in (0..experts.len()).filter(|&i| fits[i] && after[i].rooms.is_none()) {
+            prop_assert!(fit(&left, experts[i].sizes.unwrap()).is_none(), "{}", i);
+        }
+        prop_assert_eq!(moves(&after, &order, &pool, stay, usize::MAX), Vec::new());
+        let one = |bytes: Option<[Bytes; 3]>| bytes.map(|_| [Bytes(1); 3]);
+        let uniform: Vec<Held> = (experts.iter())
+            .map(|held| Held { sizes: one(held.sizes), rooms: one(held.rooms), ..*held })
+            .collect();
+        let ones = vec![Bytes(1); free.len()];
         let whole = Share { part: 1, whole: 1 };
-        let after = moved(&experts, &moves(&experts, &order, Bytes(room), whole, usize::MAX));
+        let (after, _) = moved(&uniform, &ones, &moves(&uniform, &order, &ones, whole, usize::MAX));
+        let (fits, _) = fitting(&uniform, &order, room_of(&uniform, &ones));
         for (i, held) in after.iter().enumerate() {
-            prop_assert_eq!(held.on, fits[i], "{}", i);
+            prop_assert_eq!(held.rooms.is_some(), fits[i], "{}", i);
         }
     }
 }

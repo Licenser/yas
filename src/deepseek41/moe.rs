@@ -176,10 +176,15 @@ impl Spare {
         self.free.extend(places.into_iter().filter(locked));
     }
 
+    /// The rooms of the blocks of GPU memory it keeps.
+    #[must_use]
+    pub fn rooms(&self) -> Vec<Bytes> {
+        self.blocks.iter().map(GpuMatrix::room).collect()
+    }
+
     /// Blocks for matrices of `sizes`, as [`fit`] picks them.
     fn blocks_for(&mut self, sizes: [Bytes; 3]) -> Option<[GpuMatrix; 3]> {
-        let rooms: Vec<Bytes> = self.blocks.iter().map(GpuMatrix::room).collect();
-        let places = fit(&rooms, sizes)?;
+        let places = fit(&self.rooms(), sizes)?;
         let mut order = [0, 1, 2];
         // Taken from the last place first, so each swap leaves the places still to take.
         order.sort_by_key(|&m| Reverse(places[m]));
@@ -890,17 +895,21 @@ impl<'a> Moe<'a> {
         Ok(())
     }
 
-    /// Expert `id`'s bytes, when it is on `gpu` or streams there.
+    /// Expert `id`'s matrices' bytes, when it is on `gpu` or streams there.
     #[must_use]
-    pub fn bytes(&self, gpu: &Gpu, id: ExpertId) -> Option<Bytes> {
+    pub fn sizes(&self, gpu: &Gpu, id: ExpertId) -> Option<[Bytes; 3]> {
         let expert = &self.experts[id.0];
         if let Some(on) = expert.matrices_on(gpu) {
-            return Some(Bytes(on.iter().map(|matrix| matrix.bytes().len()).sum()));
+            return Some(on.map(|matrix| Bytes(matrix.bytes().len())));
         }
         let matrices = expert.in_memory().filter(|_| expert.streams_to(gpu))?;
-        Some(Bytes(
-            matrices.iter().map(|matrix| matrix.bytes().len()).sum(),
-        ))
+        Some(matrices.map(|matrix| Bytes(matrix.bytes().len())))
+    }
+
+    /// The rooms of the GPU memory expert `id`'s matrices lie in, when it is on `gpu`.
+    #[must_use]
+    pub fn rooms(&self, gpu: &Gpu, id: ExpertId) -> Option<[Bytes; 3]> {
+        Some(self.experts[id.0].matrices_on(gpu)?.map(GpuMatrix::room))
     }
 
     /// The layer's experts that stream to `gpu`.

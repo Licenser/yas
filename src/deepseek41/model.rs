@@ -13,7 +13,7 @@ use crate::deepseek41::hyper::{
 use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Columns, Kernels, PART_KEYS, PARTS_BYTES};
 use crate::deepseek41::load::{LoadError, Loader, Sublayer};
 use crate::deepseek41::moe::{
-    Expert, ExpertBonus, ExpertId, Moe, MoveError, Picks, Prefetched, Spare, Streamed,
+    Expert, ExpertBonus, ExpertId, Moe, MoveError, Picks, Prefetched, Spare, Streamed, fit,
     prefetch_layers,
 };
 use crate::deepseek41::profile::Profile;
@@ -51,15 +51,8 @@ pub struct Model<'a> {
     ranks: Option<Vec<Vec<ExpertId>>>,
     /// With a profile, every layer's experts hottest first, for the copies kept between long passes.
     hottest: Option<Vec<(usize, ExpertId)>>,
-    following: Following,
-}
-
-/// What following profiles keeps between calls: the bytes of the experts on the first GPU at the
-/// first call, which bound those it holds after, and the places in memory of those that left it.
-#[derive(Debug, Default)]
-struct Following {
-    room: Option<Bytes>,
-    spare: Spare,
+    /// The memory of the experts following profiles moved, kept between calls.
+    following: Spare,
 }
 
 /// The kernels that keep each token's residual streams on a GPU between the blocks, and the
@@ -636,13 +629,13 @@ const MOVES: usize = 256;
 /// place, so that experts near the edge stay where they are.
 const STAY: Share = Share { part: 5, whole: 4 };
 
-/// An expert of the model, its layer and its id there, its bytes when it is on the GPU or can come
-/// onto it, and whether it is on the GPU.
+/// An expert of the model, its layer and its id there, its matrices' bytes when it is on the GPU or
+/// can come onto it, and the rooms of the GPU memory they lie in when it is on the GPU.
 #[derive(Clone, Copy, Debug)]
 struct Held {
     expert: (usize, ExpertId),
-    bytes: Option<Bytes>,
-    on: bool,
+    sizes: Option<[Bytes; 3]>,
+    rooms: Option<[Bytes; 3]>,
 }
 
 /// Experts that leave the GPU, `out`, to make room for one that comes onto it, `into`.
@@ -652,46 +645,73 @@ struct Move {
     into: (usize, ExpertId),
 }
 
-/// The moves, at most `most`, that bring onto the GPU the first of `experts` by `order` that fit in
-/// its `room`, each that fits in what is left: the experts there that are not among them and end
-/// past `stay` of the room leave, the last first, as many as each coming one needs.
-fn moves(experts: &[Held], order: &[usize], room: Bytes, stay: Share, most: usize) -> Vec<Move> {
-    let size = |i: usize| experts[i].bytes.map_or(0, |bytes| bytes.0);
-    let (mut left, mut end) = (room.0, 0);
+/// The moves, at most `most`, that bring onto the GPU the first of `experts` by `order` whose bytes
+/// fit in its memory for experts, each into blocks `free` or left by experts past them and past
+/// `stay` of it, the last first, while it fits no free blocks; one no blocks would hold stays off.
+fn moves(experts: &[Held], order: &[usize], free: &[Bytes], stay: Share, most: usize) -> Vec<Move> {
+    let total = |bytes: [Bytes; 3]| bytes.iter().map(|bytes| bytes.0).sum::<usize>();
+    let size = |i: usize| experts[i].sizes.map_or(0, total);
+    let held: usize = experts
+        .iter()
+        .filter_map(|held| held.rooms)
+        .map(total)
+        .sum();
+    let room = held + free.iter().map(|bytes| bytes.0).sum::<usize>();
+    let (mut left, mut end) = (room, 0);
     let (mut coming, mut leaving) = (Vec::new(), Vec::new());
-    for &i in order.iter().filter(|&&i| experts[i].bytes.is_some()) {
+    for &i in order.iter().filter(|&&i| experts[i].sizes.is_some()) {
         let fits = size(i) <= left;
         if fits {
             left -= size(i);
         }
         end += size(i);
-        if fits && !experts[i].on {
+        let on = experts[i].rooms.is_some();
+        if fits && !on {
             coming.push(i);
-        } else if !fits && experts[i].on && end > stay.of(room.0) {
+        } else if !fits && on && end > stay.of(room) {
             leaving.push(i);
         }
     }
-    let held: usize = (0..experts.len())
-        .filter(|&i| experts[i].on)
-        .map(size)
-        .sum();
-    let mut free = room.0.saturating_sub(held);
-    let mut leaving = leaving.into_iter().rev();
+    let rooms = |i: usize| experts[i].rooms.expect("an expert on the GPU");
+    let mut free = free.to_vec();
     let mut moves = Vec::new();
-    for into in coming.into_iter().take(most) {
-        let mut out = Vec::new();
-        while free < size(into) {
-            let Some(i) = leaving.next() else {
-                return moves;
-            };
-            free += size(i);
-            out.push(experts[i].expert);
+    for into in coming {
+        if moves.len() == most {
+            break;
         }
-        free -= size(into);
+        let sizes = experts[into].sizes.expect("an expert that can come");
+        let mut all = free.clone();
+        all.extend(leaving.iter().flat_map(|&i| rooms(i)));
+        if fit(&all, sizes).is_none() {
+            continue;
+        }
+        let mut out = Vec::new();
+        let places = loop {
+            if let Some(places) = fit(&free, sizes) {
+                break places;
+            }
+            let i = leaving
+                .pop()
+                .expect("experts to leave, as all of them make room");
+            free.extend(rooms(i));
+            out.push(experts[i].expert);
+        };
+        taken(&mut free, places);
         let into = experts[into].expert;
         moves.push(Move { out, into });
     }
     moves
+}
+
+/// Takes the blocks at `places` out of `free`; gives their rooms.
+fn taken(free: &mut Vec<Bytes>, places: [usize; 3]) -> [Bytes; 3] {
+    let rooms = places.map(|place| free[place]);
+    let mut last_first = places;
+    last_first.sort_unstable_by(|a, b| b.cmp(a));
+    for place in last_first {
+        free.swap_remove(place);
+    }
+    rooms
 }
 
 /// Where an expert's matrices go, and the copy a later GPU, by its index, keeps of one that
@@ -896,7 +916,7 @@ impl<'a> Model<'a> {
             pass,
             ranks,
             hottest,
-            following: Following::default(),
+            following: Spare::default(),
         })
     }
 
@@ -995,7 +1015,7 @@ impl<'a> Model<'a> {
     /// Takes from `profile` the experts long passes copy ahead and the copies kept for single
     /// tokens, from the next long pass on, when a profile placed the model; and moves up to
     /// [`MOVES`] experts onto the first GPU, others off it, toward what a start placed by `profile`
-    /// holds, within the bytes its experts took at the first call. Gives how many it moved on.
+    /// holds, within the GPU memory its experts took at load. Gives how many it moved on.
     pub fn follow(&mut self, profile: &Profile) -> usize {
         let (layers, experts) = (self.config.layers.len(), self.config.moe.experts);
         if self.ranks.is_some() {
@@ -1007,15 +1027,9 @@ impl<'a> Model<'a> {
             return 0;
         };
         let held = self.held(gpu);
-        let on = held
-            .iter()
-            .filter(|held| held.on)
-            .filter_map(|held| held.bytes);
-        let held_bytes = Bytes(on.map(|bytes| bytes.0).sum());
-        let room = *self.following.room.get_or_insert(held_bytes);
         let owners: Vec<(usize, ExpertId)> = held.iter().map(|held| held.expert).collect();
         let order = placement(&self.config, Some(profile), &owners, self.pass);
-        let wanted = moves(&held, &order, room, STAY, usize::MAX);
+        let wanted = moves(&held, &order, &self.following.rooms(), STAY, usize::MAX);
         let (mut came, mut went) = (0, 0);
         for step in wanted.iter().take(MOVES) {
             let made = self.make(gpu, step);
@@ -1027,36 +1041,35 @@ impl<'a> Model<'a> {
             came += 1;
         }
         if came > 0 {
-            let (more, mapped) = (wanted.len() - came, self.following.spare.mapped().0 >> 20);
+            let rooms = self.following.rooms();
+            let free = rooms.iter().map(|bytes| bytes.0).sum::<usize>() >> 20;
+            let (more, mapped) = (wanted.len() - came, self.following.mapped().0 >> 20);
             tracing::info!(
                 "moved {came} experts onto the GPU and {went} off it, {more} more wanted; \
-                 {mapped} MiB mapped for experts off it"
+                 {free} MiB free on it for experts, {mapped} MiB mapped for experts off it"
             );
         }
         came
     }
 
-    /// The model's experts, layer by layer, with their bytes when they are on `gpu` or stream there.
+    /// The model's experts, layer by layer, with their matrices' bytes when they are on `gpu` or
+    /// stream there, and the rooms of its memory they lie in when on it.
     fn held(&self, gpu: &Gpu) -> Vec<Held> {
         let experts = self.config.moe.experts;
-        let mut held = Vec::with_capacity(self.blocks.len() * experts);
-        for (layer, block) in self.blocks.iter().enumerate() {
-            let mut on = vec![false; experts];
-            for id in block.moe.on(gpu) {
-                on[id.0] = true;
-            }
-            held.extend(on.into_iter().enumerate().map(|(e, on)| Held {
-                expert: (layer, ExpertId(e)),
-                bytes: block.moe.bytes(gpu, ExpertId(e)),
-                on,
-            }));
-        }
-        held
+        (self.blocks.iter().enumerate())
+            .flat_map(|(layer, block)| {
+                (0..experts).map(move |e| Held {
+                    expert: (layer, ExpertId(e)),
+                    sizes: block.moe.sizes(gpu, ExpertId(e)),
+                    rooms: block.moe.rooms(gpu, ExpertId(e)),
+                })
+            })
+            .collect()
     }
 
     /// Makes `step` on `gpu`, its experts leaving before its expert comes; gives how many left.
     fn make(&mut self, gpu: &'a Gpu, step: &Move) -> (usize, Result<(), MoveError>) {
-        let spare = &mut self.following.spare;
+        let spare = &mut self.following;
         for (went, &(layer, id)) in step.out.iter().enumerate() {
             if let Err(err) = self.blocks[layer].moe.evict(gpu, id, spare) {
                 return (went, Err(err));
