@@ -1,3 +1,11 @@
-// The matrix kernels for Turing: those of every architecture.
+// The matrix kernels for Turing: those of every architecture, and the int8 products on its tensor cores.
 
+#include "../turing.cuh"
 #include "../matrix.cuh"
+
+INT8_PRODUCTS(Turing, iq2_xxs, Iq2XxsLevels)
+INT8_PRODUCTS(Turing, iq2_xs, Iq2XsLevels)
+INT8_PRODUCTS(Turing, iq1_m, Iq1MLevels)
+INT8_PRODUCTS(Turing, q5_k, Q5KLevels)
+INT8_PRODUCTS(Turing, q6_k, Q6KLevels)
+INT8_PRODUCTS(Turing, q8_0, Q8_0Levels)

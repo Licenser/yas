@@ -263,8 +263,8 @@ proptest! {
     }
 }
 
-/// Each type the GPU multiplies in int8 gives the decoded rows' dot products for a chunk in
-/// narrow tiles and in wide, its rows past a block's 128.
+/// On each architecture, each type the GPU multiplies in int8 gives the decoded rows' dot products
+/// for a chunk in narrow tiles and in wide, its rows past a block's 128.
 #[test]
 fn chunks_of_every_int8_type_are_the_decoded_dot_products() {
     let mut rng = StdRng::seed_from_u64(7);
@@ -276,25 +276,27 @@ fn chunks_of_every_int8_type_are_the_decoded_dot_products() {
         GgmlType::Q6_K,
         GgmlType::Q8_0,
     ];
-    for (kind, tokens) in kinds.into_iter().flat_map(|kind| [(kind, 20), (kind, 130)]) {
-        assert!(
-            GPU.multiplies_in_int8(kind, tokens, 256),
-            "{kind:?} in int8"
-        );
-        let (rows, cols) = (130, 256);
-        let bytes = drawn(kind, rows, cols, &mut rng);
-        let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
-        let x: Vec<f32> = (0..tokens * cols)
-            .map(|_| rng.random_range(-1.0..1.0))
-            .collect();
-        let off = off_from_decoded(&GPU, &matrix, &x, &on_gpu(&matrix, &x));
-        assert!(
-            off.is_none(),
-            "{kind:?}, {tokens} tokens: {}",
-            off.unwrap_or_default()
-        );
+    for gpu in GPUS.iter() {
+        for (kind, tokens) in kinds.into_iter().flat_map(|kind| [(kind, 20), (kind, 130)]) {
+            assert!(
+                gpu.multiplies_in_int8(kind, tokens, 256),
+                "{kind:?} in int8 on {gpu:?}"
+            );
+            let (rows, cols) = (130, 256);
+            let bytes = drawn(kind, rows, cols, &mut rng);
+            let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
+            let x: Vec<f32> = (0..tokens * cols)
+                .map(|_| rng.random_range(-1.0..1.0))
+                .collect();
+            let off = off_from_decoded(gpu, &matrix, &x, &products_on(gpu, &matrix, &x));
+            assert!(
+                off.is_none(),
+                "{kind:?}, {tokens} tokens on {gpu:?}: {}",
+                off.unwrap_or_default()
+            );
+        }
+        grouped_products_are_each_matrixs_own(gpu, &mut rng);
     }
-    grouped_products_are_each_matrixs_own(&mut rng);
 }
 
 /// On each architecture, a single token of each int8 type multiplies in int8 and gives the decoded
@@ -488,8 +490,8 @@ fn single_tokens_multiply_together_with_matrices_of_one_int8_type_and_shape() {
     assert!(!GPU.multiplies_singles(&[&float]));
 }
 
-/// Grouped products that read the int8 rows a list names give the products of those rows gathered
-/// in its order, the rows repeated and out of order.
+/// On each architecture, grouped products that read the int8 rows a list names give the products
+/// of those rows gathered in its order, the rows repeated and out of order.
 #[test]
 fn grouped_products_of_listed_rows_are_those_of_the_rows_gathered() {
     let mut rng = StdRng::seed_from_u64(12);
@@ -499,13 +501,6 @@ fn grouped_products_of_listed_rows_are_those_of_the_rows_gathered() {
         .iter()
         .map(|&k| drawn(k, rows, cols, &mut rng))
         .collect();
-    let on: Vec<GpuMatrix> = (kinds.iter().zip(&bytes))
-        .map(|(&kind, bytes)| {
-            GPU.matrix(&Matrix::new(kind, &[cols as u64, rows as u64], bytes).unwrap())
-                .unwrap()
-        })
-        .collect();
-    let on: Vec<&GpuMatrix> = on.iter().collect();
     let spans = [(0, 3), (3, 140), (143, 30)];
     let listed: Vec<u32> = (0..173)
         .map(|i| i * 37 % u32::try_from(tokens).unwrap())
@@ -517,15 +512,28 @@ fn grouped_products_of_listed_rows_are_those_of_the_rows_gathered() {
         .flat_map(|&t| &x[t as usize * cols..(t as usize + 1) * cols])
         .copied()
         .collect();
-    let products = |x: &[f32], list: Option<&CudaSlice<u32>>| {
-        let rounded = GPU.rounded_to_int8(&GPU.upload(x).unwrap(), cols).unwrap();
-        let mut out = GPU.zeros(listed.len() * rows).unwrap();
-        GPU.grouped_products(&on, &spans, &rounded, list, &mut out)
-            .unwrap();
-        GPU.download(&out).unwrap()
-    };
-    let list = GPU.upload(&listed).unwrap();
-    assert_eq!(products(&x, Some(&list)), products(&gathered, None));
+    for gpu in GPUS.iter() {
+        let on: Vec<GpuMatrix> = (kinds.iter().zip(&bytes))
+            .map(|(&kind, bytes)| {
+                gpu.matrix(&Matrix::new(kind, &[cols as u64, rows as u64], bytes).unwrap())
+                    .unwrap()
+            })
+            .collect();
+        let on: Vec<&GpuMatrix> = on.iter().collect();
+        let products = |x: &[f32], list: Option<&CudaSlice<u32>>| {
+            let rounded = gpu.rounded_to_int8(&gpu.upload(x).unwrap(), cols).unwrap();
+            let mut out = gpu.zeros(listed.len() * rows).unwrap();
+            gpu.grouped_products(&on, &spans, &rounded, list, &mut out)
+                .unwrap();
+            gpu.download(&out).unwrap()
+        };
+        let list = gpu.upload(&listed).unwrap();
+        assert_eq!(
+            products(&x, Some(&list)),
+            products(&gathered, None),
+            "{gpu:?}"
+        );
+    }
 }
 
 /// Grouped f16 products of each type with f16 kernels give the dot products of the decoded rows and the tokens, both
@@ -736,9 +744,9 @@ fn many_tokens_of_float_matrices_are_the_decoded_dot_products() {
     }
 }
 
-/// Matrices of several types multiplied together each give the products they give alone, for
-/// spans of one token, none, more than a narrow tile and more than a wide one.
-fn grouped_products_are_each_matrixs_own(rng: &mut StdRng) {
+/// Matrices of several types multiplied together on `gpu` each give the products they give alone,
+/// for spans of one token, none, more than a narrow tile and more than a wide one.
+fn grouped_products_are_each_matrixs_own(gpu: &Gpu, rng: &mut StdRng) {
     let (rows, cols) = (130, 256);
     let kinds = [
         GgmlType::IQ2_XXS,
@@ -768,10 +776,10 @@ fn grouped_products_are_each_matrixs_own(rng: &mut StdRng) {
     let x: Vec<f32> = (0..tokens * cols)
         .map(|_| rng.random_range(-1.0..1.0))
         .collect();
-    let on: Vec<GpuMatrix> = matrices.iter().map(|m| GPU.matrix(m).unwrap()).collect();
-    let rounded = GPU.rounded_to_int8(&GPU.upload(&x).unwrap(), cols).unwrap();
-    let mut out = GPU.zeros(tokens * rows).unwrap();
-    GPU.grouped_products(
+    let on: Vec<GpuMatrix> = matrices.iter().map(|m| gpu.matrix(m).unwrap()).collect();
+    let rounded = gpu.rounded_to_int8(&gpu.upload(&x).unwrap(), cols).unwrap();
+    let mut out = gpu.zeros(tokens * rows).unwrap();
+    gpu.grouped_products(
         &on.iter().collect::<Vec<_>>(),
         &spans,
         &rounded,
@@ -779,17 +787,17 @@ fn grouped_products_are_each_matrixs_own(rng: &mut StdRng) {
         &mut out,
     )
     .unwrap();
-    let got = GPU.download(&out).unwrap();
+    let got = gpu.download(&out).unwrap();
     for (matrix, &(first, count)) in matrices.iter().zip(&spans) {
         let span = &x[first * cols..(first + count) * cols];
         // Beside another, a single token takes the tile kernels, whose sums the grouped ones match.
-        let alone = on_gpu(matrix, &[span, span].concat());
+        let alone = products_on(gpu, matrix, &[span, span].concat());
         let want = &alone[..count * rows];
         let got = &got[first * rows..(first + count) * rows];
         assert_eq!(
             got,
             want,
-            "{:?}, tokens {first}..{}",
+            "{:?}, tokens {first}..{} on {gpu:?}",
             matrix.kind(),
             first + count
         );
