@@ -1,4 +1,4 @@
-use crate::gpu::{Buffer, Gpu, Graph, int8_row_bytes};
+use crate::gpu::{Buffer, Bytes, Gpu, Graph, int8_row_bytes};
 use cudarc::driver::DevicePtr;
 use proptest::prelude::*;
 use rand::rngs::StdRng;
@@ -173,4 +173,31 @@ fn synced_work_is_not_captured() {
     let gpu = own_gpu();
     let mut graph = Graph::default();
     gpu.capture(&mut graph, || Ok(())).unwrap();
+}
+
+/// Another GPU on the same device opens, hands memory back and compacts an arena while a capture
+/// runs, and the capture still gives its work at its launch.
+#[test]
+fn another_gpus_work_leaves_a_capture_whole() {
+    let gpu = own_gpu();
+    // SAFETY: the test's work is on the work's queue alone.
+    let _untracked = unsafe { gpu.untracked() };
+    let ordinal = gpu.stream.context().ordinal();
+    let mut graph = Graph::default();
+    let mut ones = gpu.zeros(64).unwrap();
+    gpu.capture(&mut graph, || {
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let other = Gpu::new(ordinal).expect("opened");
+                other.hand_back().expect("handed back");
+                let mut arena = other.arena(Bytes(256)).unwrap();
+                arena.compact(&other, []).expect("compacted");
+            });
+        });
+        let values = gpu.upload(&[1.0_f32; 64])?;
+        gpu.copy_into(&values.slice(..), &mut ones.slice_mut(..))
+    })
+    .unwrap();
+    gpu.launch(&mut graph).unwrap();
+    assert_eq!(gpu.download(&ones).unwrap(), [1.0; 64]);
 }

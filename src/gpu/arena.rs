@@ -252,7 +252,7 @@ impl Arena {
         let largest = (experts.iter()).map(|(range, _)| range.len()).max();
         // Copies must not overlap, so an expert that slides less than its span goes through this.
         let mut staging = gpu.stream.alloc_zeros::<u8>(largest.unwrap_or(0).max(1))?;
-        gpu.stream.context().synchronize()?;
+        gpu.wait_for_streams()?;
         let (base, _read) = self.memory.device_ptr(&gpu.stream);
         let (via, _written) = staging.device_ptr_mut(&gpu.stream);
         let copy = |to: u64, from: u64, len: usize| {

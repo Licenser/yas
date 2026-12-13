@@ -741,7 +741,7 @@ impl Gpu {
         let context = CudaContext::new(ordinal)?;
         keep_freed_memory(&context)?;
         let matrix = context.load_module(Ptx::from_binary(MATRIX.to_vec()))?;
-        let stream = context.new_stream()?;
+        let stream = first_stream(&context)?;
         let copies = context.new_stream()?;
         let grids: [(&str, Vec<u8>); 4] = [
             ("ksigns_iq2xs", grids::KSIGNS_IQ2XS.to_vec()),
@@ -1563,7 +1563,7 @@ impl Gpu {
     /// frees included, is done.
     fn hand_back(&self) -> Result<(), GpuError> {
         self.free_spare();
-        self.stream.context().synchronize()?;
+        self.wait_for_streams()?;
         let mut pool = ptr::null_mut();
         let device = self.stream.context().cu_device();
         // SAFETY: the driver writes the device's pool to `pool`.
@@ -2085,6 +2085,12 @@ impl Gpu {
         Ok(self.copies.synchronize()?)
     }
 
+    /// Waits for the work queued on each of this GPU's streams.
+    fn wait_for_streams(&self) -> Result<(), GpuError> {
+        self.synchronize()?;
+        Ok(self.capture.allocating.synchronize()?)
+    }
+
     /// Copies `bytes` into `copy` a stage at a time: the workers of the global pool copy into one
     /// stage while the GPU copies the stage before.
     fn staged(&self, bytes: &[u8], copy: &mut GpuMatrix) -> Result<(), GpuError> {
@@ -2222,6 +2228,17 @@ impl Drop for Pool {
         // SAFETY: the driver releases the pool once the buffers still taken from it are freed.
         let _ = unsafe { sys::cuMemPoolDestroy(self.0) }.result();
     }
+}
+
+/// The first stream of `context`, a context that holds no buffers yet.
+fn first_stream(context: &Arc<CudaContext>) -> Result<Arc<CudaStream>, DriverError> {
+    // cudarc waits on the whole device at a context's first stream, breaking other GPUs' captures.
+    // SAFETY: the context holds no buffers yet, so every buffer it makes is tracked.
+    unsafe { context.disable_event_tracking() };
+    let stream = context.new_stream();
+    // SAFETY: as above.
+    unsafe { context.enable_event_tracking() };
+    stream
 }
 
 /// Makes the pool of `context`'s device keep freed memory for later buffers instead of handing it
