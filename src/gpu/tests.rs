@@ -300,6 +300,49 @@ fn single_tokens_of_every_int8_type_are_int8_dot_products() {
     }
 }
 
+/// Matrices of each int8 type in one single-token launch each give the decoded rows' dot products
+/// with their own token rounded to int8, also when their rows fill no whole block.
+#[test]
+fn single_tokens_of_every_int8_type_together_are_int8_dot_products() {
+    let mut rng = StdRng::seed_from_u64(10);
+    let kinds = [
+        GgmlType::IQ2_XXS,
+        GgmlType::IQ2_XS,
+        GgmlType::IQ1_M,
+        GgmlType::Q5_K,
+        GgmlType::Q6_K,
+        GgmlType::Q8_0,
+    ];
+    // 35 rows fill no block of 2, 4 or 8; 2,304 columns take lanes 0 to 3 a second step.
+    let (count, rows, cols) = (3, 35, 2304);
+    let dims = [cols as u64, rows as u64];
+    for kind in kinds {
+        let bytes: Vec<Vec<u8>> = (0..count)
+            .map(|_| drawn(kind, rows, cols, &mut rng))
+            .collect();
+        let matrices: Vec<Matrix> = (bytes.iter())
+            .map(|b| Matrix::new(kind, &dims, b).unwrap())
+            .collect();
+        let on: Vec<GpuMatrix> = matrices.iter().map(|m| GPU.matrix(m).unwrap()).collect();
+        let on: Vec<&GpuMatrix> = on.iter().collect();
+        let tokens: Vec<f32> = (0..count * cols)
+            .map(|_| rng.random_range(-1.0..1.0))
+            .collect();
+        let rounded = (GPU.rounded_to_int8(&GPU.upload(&tokens).unwrap(), cols)).unwrap();
+        let mut out = GPU.zeros(count * rows).unwrap();
+        (GPU.single_int8_products(&on, &rounded, int8_row_bytes(cols), &mut out)).unwrap();
+        let got = GPU.download(&out).unwrap();
+        for (m, (matrix, token)) in matrices.iter().zip(tokens.chunks_exact(cols)).enumerate() {
+            let off = off_from_decoded(matrix, token, &got[m * rows..(m + 1) * rows]);
+            assert!(
+                off.is_none(),
+                "{kind:?}, matrix {m}: {}",
+                off.unwrap_or_default()
+            );
+        }
+    }
+}
+
 /// On the machine's other GPUs too, whatever their tensor cores multiply, a single token of each
 /// int8 type multiplies in int8: alone it gives the decoded rows' dot products with the token
 /// rounded, and two matrices in one launch each give the floats they give alone.

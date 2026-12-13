@@ -512,7 +512,7 @@ __device__ __forceinline__ int signed_bytes(uint32_t grid, uint32_t signs) {
 
 // Each decoder gives the 64 levels of a row from column `col`, a multiple of 64, four to an int in
 // `q`, with the scale of each `SCALE` of them in `d` and, where the type has them, minimums in `m`:
-// value = d * level - m.
+// value = d * level - m. `ROWS` warps, a row each, make a block of the single-token kernel.
 
 // An IQ2 grid as f16, eight values to an entry, for decoding straight to f16 from shared memory.
 template <int ENTRIES>
@@ -560,6 +560,8 @@ struct Iq2XxsLevels {
     static constexpr int SCALE = 32;
     static constexpr bool MINIMUMS = false;
     static constexpr int STAGED = 0;
+    // Eight rows a block share one staging of the token.
+    static constexpr int ROWS = 8;
     // Decodes straight to f16 from the grid as f16 in shared memory, which `fill` writes.
     using Entry = uint4;
     static constexpr int ENTRIES = 256;
@@ -623,6 +625,8 @@ struct Iq2XsLevels {
     static constexpr int SCALE = 16;
     static constexpr bool MINIMUMS = false;
     static constexpr int STAGED = 0;
+    // Eight rows a block share one staging of the token.
+    static constexpr int ROWS = 8;
     // Decodes straight to f16 from the grid as f16 in shared memory, which `fill` writes.
     using Entry = uint4;
     static constexpr int ENTRIES = 512;
@@ -705,6 +709,8 @@ struct Iq1MLevels {
     static constexpr bool MINIMUMS = false;
     // Bytes of a row that a step of 64 columns reads: its whole block.
     static constexpr int STAGED = 56;
+    // Eight rows a block share one staging of the token.
+    static constexpr int ROWS = 8;
     __device__ static int staged_from(int col, int chunk) { return col / 256 * 56 + 8 * chunk; }
     // Decodes straight to f16 from a grid of two-bit codes in shared memory, which `fill` writes.
     using Entry = uint16_t;
@@ -823,6 +829,8 @@ struct Q5KLevels {
     static constexpr int VALUES = 256;
     static constexpr int SCALE = 32;
     static constexpr bool MINIMUMS = true;
+    // Blocks of four rows leave a shorter tail at a launch's end than blocks of eight.
+    static constexpr int ROWS = 4;
     __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&m)[2]) {
         // Blocks are 176 bytes, so 16-aligned: the scales, fifth bits and this pair's low bits, in wide loads.
         const uint8_t* bytes = reinterpret_cast<const uint8_t*>(blocks + col / 256);
@@ -893,6 +901,8 @@ struct Q6KLevels {
     static constexpr int VALUES = 256;
     static constexpr int SCALE = 16;
     static constexpr bool MINIMUMS = false;
+    // A warp a block lets nvcc keep the loads of all a lane's steps in flight at once.
+    static constexpr int ROWS = 1;
     __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[4], float (&)[4]) {
         const Block& block = blocks[col / 256];
         const int part = (col % 256) / 64, half = part / 2, nibble = part % 2;
@@ -924,6 +934,8 @@ struct Q8_0Levels {
     static constexpr int VALUES = 32;
     static constexpr int SCALE = 32;
     static constexpr bool MINIMUMS = false;
+    // A warp a block lets nvcc keep the loads of all a lane's steps in flight at once.
+    static constexpr int ROWS = 1;
     __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&)[2]) {
         // Two blocks are 68 bytes and a row holds a multiple of four blocks, so the pair is 4-aligned.
         const uint32_t* words = reinterpret_cast<const uint32_t*>(blocks + col / 32);
@@ -942,13 +954,10 @@ struct Q8_0Levels {
     }
 };
 
-// Rows a block of the single-token int8 kernels multiplies, a warp each.
-constexpr int SINGLE_ROWS = 8;
-
 // The widest token row the single-token int8 kernels stage in shared memory.
 constexpr int STAGED_COLS = 8192;
 
-// Block of `SINGLE_ROWS` warps, a warp per row: the products of the matrix's rows with one token's
+// Block of `Levels::ROWS` warps, a warp per row: the products of the matrix's rows with one token's
 // int8 row `x`, into `out`. Each lane decodes 64 columns a step, every 32nd step, and adds their
 // levels' dot product with the token's, a scale's worth at a time, times both scales.
 template <typename Levels>
@@ -967,7 +976,7 @@ __device__ __forceinline__ void single_products(const typename Levels::Block* w,
         }
         __syncthreads();
     }
-    const int row = blockIdx.x * SINGLE_ROWS + threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int row = blockIdx.x * Levels::ROWS + threadIdx.x / 32, lane = threadIdx.x % 32;
     if (row >= rows) {
         return;
     }
@@ -1199,11 +1208,11 @@ struct Matrices {
 // multiplies matrix `blockIdx.y` with the int8 row `blockIdx.y * x_stride` bytes into `x`, into its `rows` floats
 // of `out`, a matrix's after another's.
 #define INT8_PRODUCTS(name, Levels)                                                                              \
-    extern "C" __global__ void __launch_bounds__(SINGLE_ROWS * 32)                                               \
+    extern "C" __global__ void __launch_bounds__(Levels::ROWS * 32)                                              \
         int8_##name##_1(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols) {              \
         single_products<Levels>(w, x, out, rows, cols);                                                          \
     }                                                                                                            \
-    extern "C" __global__ void __launch_bounds__(SINGLE_ROWS * 32)                                               \
+    extern "C" __global__ void __launch_bounds__(Levels::ROWS * 32)                                              \
         int8_grouped_##name##_1(Matrices matrices, const uint8_t* x, float* out, int rows, int cols,             \
                                 int x_stride) {                                                                  \
         const int m = blockIdx.y;                                                                                \

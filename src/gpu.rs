@@ -180,8 +180,15 @@ const HALF_THREADS: u32 = 256;
 /// The first compute capability whose tensor cores multiply int8 tiles of 16 × 8 × 32.
 const INT8_CAPABILITY: i32 = 8;
 
-/// Rows a block of the single-token int8 kernels multiplies, a warp each.
-const SINGLE_INT8_ROWS: u32 = 8;
+/// Rows a block of the single-token int8 kernels multiplies for matrices of `kind`, a warp each:
+/// the `ROWS` of the type's levels in `kernels/matrix.cu`.
+const fn single_int8_rows(kind: GgmlType) -> u32 {
+    match kind {
+        GgmlType::Q6_K | GgmlType::Q8_0 => 1,
+        GgmlType::Q5_K => 4,
+        _ => 8,
+    }
+}
 
 /// Most matrices a launch of the grouped single-token int8 kernels takes, the kernels'
 /// `MOST_MATRICES`.
@@ -994,13 +1001,14 @@ impl Gpu {
         }
         let kernels = (self.int8_for(first.kind, 1, cols)).expect("checked above");
         let (name, function) = &kernels.grouped_single;
+        let block_rows = single_int8_rows(first.kind);
         let config = LaunchConfig {
             grid_dim: (
-                first.rows.unsigned_abs().div_ceil(SINGLE_INT8_ROWS),
+                first.rows.unsigned_abs().div_ceil(block_rows),
                 u32::try_from(matrices.len()).expect("at most MOST_MATRICES"),
                 1,
             ),
-            block_dim: (SINGLE_INT8_ROWS * 32, 1, 1),
+            block_dim: (block_rows * 32, 1, 1),
             shared_mem_bytes: 0,
         };
         let stride = i32::try_from(stride).expect("a row's bytes fit in i32");
@@ -2531,9 +2539,10 @@ impl GpuMatrix {
         let bytes = self.bytes();
         if tokens == 1 {
             let (name, function) = &kernels.single;
+            let block_rows = single_int8_rows(self.kind);
             let config = LaunchConfig {
-                grid_dim: (self.rows.unsigned_abs().div_ceil(SINGLE_INT8_ROWS), 1, 1),
-                block_dim: (SINGLE_INT8_ROWS * 32, 1, 1),
+                grid_dim: (self.rows.unsigned_abs().div_ceil(block_rows), 1, 1),
+                block_dim: (block_rows * 32, 1, 1),
                 shared_mem_bytes: 0,
             };
             let mut launch = gpu.stream.launch_builder(function);
