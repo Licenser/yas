@@ -16,6 +16,7 @@ use crate::probes;
 use crate::threads::crew;
 use crate::weights::Weights;
 use cudarc::driver::{CudaSlice, CudaView};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -1407,9 +1408,18 @@ impl<'a> Moe<'a> {
         let dim = self.router.project.cols();
         let groups: Vec<&[Pick]> = groups.collect();
         let at = |token: usize| row(token) * dim..(row(token) + 1) * dim;
-        let rows = |group: &[Pick]| -> Vec<f32> {
-            let rows = group.iter().map(|(_, token, _)| &x[at(*token)]);
-            rows.flatten().copied().collect()
+        // A single token's row is read where it lies, sparing a slow copy across cores.
+        let rows = |group: &[Pick]| -> Cow<'_, [f32]> {
+            match group {
+                [(_, token, _)] => Cow::Borrowed(&x[at(*token)]),
+                _ => Cow::Owned(
+                    group
+                        .iter()
+                        .flat_map(|(_, token, _)| &x[at(*token)])
+                        .copied()
+                        .collect(),
+                ),
+            }
         };
         // An expert with a copy on a cache GPU runs there rather than on the host.
         let on_host = |group: &[Pick]| {
@@ -1539,9 +1549,9 @@ impl<'a> Moe<'a> {
     /// The weighted outputs of experts held in memory for their tokens' `rows`, each expert's a
     /// row's products together: all their steps run as one job over the crew, beside which the
     /// calling thread runs `beside`. Gives what `beside` gives too.
-    fn run_in_memory<R>(
+    fn run_in_memory<'x, R>(
         &self,
-        rows: &(impl Fn(&[Pick]) -> Vec<f32> + Sync),
+        rows: &(impl Fn(&[Pick]) -> Cow<'x, [f32]> + Sync),
         held: &[(&[Pick], [Matrix; 3])],
         beside: impl FnOnce() -> R,
     ) -> (Vec<Vec<f32>>, R) {
@@ -1555,7 +1565,10 @@ impl<'a> Moe<'a> {
                 AtomicUsize::new(gate.rows().div_ceil(split.rows(group.len())))
             })
             .collect();
-        let (inputs, hidden) = (unset::<Vec<f32>>(held.len()), unset::<Vec<f32>>(held.len()));
+        let (inputs, hidden) = (
+            unset::<Cow<[f32]>>(held.len()),
+            unset::<Vec<f32>>(held.len()),
+        );
         let prepared = unset::<(Tokens, Option<Tokens>)>(held.len());
         let down_tokens = unset::<Tokens>(held.len());
         // Per expert, its activated gate and up products and its down products.
