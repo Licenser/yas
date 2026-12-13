@@ -1,10 +1,15 @@
 //! Times the model decoding one fixed answer, so that setups compared decode the same tokens: the
 //! model loads as the server loads it, reads a prompt, then is fed the answer a token at a time.
+//! With `--ab` one process times versions A and B of the code, as [`yas::variant`] switches them.
+
+#[cfg(test)]
+mod tests;
 
 use clap::Parser;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 use std::{fs, io};
 use tracing_subscriber::EnvFilter;
 use yas::deepseek41::config::{Config, ConfigError};
@@ -15,10 +20,11 @@ use yas::gguf::{Gguf, GgufError};
 use yas::gpu::{Gpu, GpuError};
 use yas::openai::{Content, Message};
 use yas::prompt::{PromptError, Prompter, PrompterError};
-use yas::replay::{Logits, from_bytes, greedy, replay, to_bytes};
+use yas::replay::{Logits, Replay, from_bytes, greedy, replay, to_bytes};
 use yas::threads::{self, ThreadsError};
 use yas::tokenizer::{Tokenizer, TokenizerError};
-use yas::tokens::TokenCount;
+use yas::tokens::{TokenCount, TokenId};
+use yas::variant::{self, Variant};
 use yas::weights::plan::Readers;
 
 /// Times the model decoding one fixed answer to a prompt.
@@ -48,9 +54,12 @@ struct Cli {
     /// How many tokens a greedy answer holds.
     #[arg(long, default_value_t = 128)]
     tokens: u32,
-    /// How many times the answer is replayed.
+    /// How many times the answer is replayed; with `--ab`, how many pairs of replays.
     #[arg(long, default_value_t = 4)]
     repeat: usize,
+    /// Times versions A and B of the code in turn, after comparing their logits.
+    #[arg(long)]
+    ab: bool,
 }
 
 /// Why the benchmark did not run.
@@ -164,12 +173,14 @@ fn run(cli: &Cli) -> Result<(), BenchError> {
             return Err(BenchError::File { path, source });
         }
     };
+    if cli.ab {
+        return compare(&model, &gpus, &prompt, &answer, cli.repeat);
+    }
     let (mut ms, mut agreed) = (0.0, 0);
     for repeat in 1..=cli.repeat {
         let replayed = replay(&model, &prompt, &answer, Logits::Skip)?;
-        let read = prompt.len() as f64 / replayed.prompt.as_secs_f64();
-        let decode: f64 = replayed.steps.iter().map(|step| step.as_secs_f64()).sum();
-        let per_token = 1000.0 * decode / replayed.steps.len() as f64;
+        let read = speed(prompt.len(), replayed.prompt);
+        let per_token = per_token(&replayed);
         println!(
             "repeat {repeat}: prompt of {} tokens at {read:.1} tok/s; decode of {} tokens at {per_token:.2} ms a token ({:.1} tok/s), {} picks agreeing",
             prompt.len(),
@@ -187,4 +198,111 @@ fn run(cli: &Cli) -> Result<(), BenchError> {
         f64::from(agreed) / repeats
     );
     Ok(())
+}
+
+/// Times versions A and B of the code on the same answer, `pairs` pairs of replays, after replays
+/// of A, B and A again that compare their logits after the prompt and after every step.
+fn compare(
+    model: &Model,
+    gpus: &[Gpu],
+    prompt: &[TokenId],
+    answer: &[TokenId],
+    pairs: usize,
+) -> Result<(), BenchError> {
+    let mut hashes = Vec::new();
+    for variant in [Variant::A, Variant::B, Variant::A] {
+        variant::set(variant);
+        hashes.push(replay(model, prompt, answer, Logits::Hash(gpus))?.hashes);
+    }
+    let differ = |a: &[u64], b: &[u64]| match a.iter().zip(b).position(|(a, b)| a != b) {
+        None => "the same after the prompt and every step".to_owned(),
+        Some(0) => "first differ after the prompt".to_owned(),
+        Some(step) => format!("first differ after step {step}"),
+    };
+    println!(
+        "logits: B against A {}; A against A {}",
+        differ(&hashes[0], &hashes[1]),
+        differ(&hashes[0], &hashes[2]),
+    );
+    let mut timed = Vec::new();
+    for (repeat, variant) in variant::alternating(pairs).enumerate() {
+        variant::set(variant);
+        let replayed = replay(model, prompt, answer, Logits::Skip)?;
+        let (read, ms) = (speed(prompt.len(), replayed.prompt), per_token(&replayed));
+        let agreed = replayed.agreed.0;
+        println!(
+            "repeat {} {variant:?}: prompt at {read:.1} tok/s, decode at {ms:.2} ms a token, {agreed} picks agreeing",
+            repeat + 1
+        );
+        timed.push((variant, read, ms));
+    }
+    variant::set(Variant::A);
+    let prompts: Vec<_> = timed
+        .iter()
+        .map(|&(variant, read, _)| (variant, read))
+        .collect();
+    summary("prompt", "tok/s", &prompts);
+    let decodes: Vec<_> = timed
+        .iter()
+        .map(|&(variant, _, ms)| (variant, ms))
+        .collect();
+    summary("decode", "ms a token", &decodes);
+    Ok(())
+}
+
+/// Prints the means of A and B in `timed`, and the median of B less A over its pairs, in `unit`.
+fn summary(what: &str, unit: &str, timed: &[(Variant, f64)]) {
+    let mean = |of: Variant| {
+        let values: Vec<f64> = (timed.iter())
+            .filter(|(variant, _)| *variant == of)
+            .map(|(_, value)| *value)
+            .collect();
+        values.iter().sum::<f64>() / values.len().max(1) as f64
+    };
+    let mut differences = paired(timed);
+    let (low, high) = (differences.iter())
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), &d| {
+            (low.min(d), high.max(d))
+        });
+    let pairs = differences.len();
+    if let Some(middle) = median(&mut differences) {
+        println!(
+            "{what}: A {:.2}, B {:.2} {unit}; B - A {middle:+.2} {unit}, the median of {pairs} pairs ({low:+.2} to {high:+.2})",
+            mean(Variant::A),
+            mean(Variant::B),
+        );
+    }
+}
+
+/// Tokens a second, for `tokens` read in `took`.
+fn speed(tokens: usize, took: Duration) -> f64 {
+    tokens as f64 / took.as_secs_f64()
+}
+
+/// Milliseconds a step of `replayed`, on average.
+fn per_token(replayed: &Replay) -> f64 {
+    let decode: f64 = replayed.steps.iter().map(Duration::as_secs_f64).sum();
+    1000.0 * decode / replayed.steps.len() as f64
+}
+
+/// B's value less A's, for each pair of `timed` as [`variant::alternating`] ordered them.
+fn paired(timed: &[(Variant, f64)]) -> Vec<f64> {
+    (timed.as_chunks::<2>().0.iter())
+        .map(|pair| match *pair {
+            [(Variant::A, a), (Variant::B, b)] | [(Variant::B, b), (Variant::A, a)] => b - a,
+            _ => panic!("a pair holds A and B"),
+        })
+        .collect()
+}
+
+/// The middle of `values`, the mean of the two middle ones when their count is even; none when
+/// there are none.
+fn median(values: &mut [f64]) -> Option<f64> {
+    values.sort_by(f64::total_cmp);
+    let half = values.len() / 2;
+    match values.len() {
+        0 => None,
+        n if n % 2 == 1 => Some(values[half]),
+        _ => Some(f64::midpoint(values[half - 1], values[half])),
+    }
 }
