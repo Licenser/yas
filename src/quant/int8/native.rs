@@ -10,6 +10,7 @@ pub(super) struct Native;
 impl Simd for Native {
     type Bytes = [i8; SUB];
     type Scales = [i32; 2];
+    type BlockScales = [[i32; 2]; 8];
     type Total = i32;
 
     unsafe fn words(words: [u64; 4]) -> [i8; SUB] {
@@ -54,12 +55,16 @@ impl Simd for Native {
         std::array::from_fn(|i| levels[i].wrapping_add(deltas[i]))
     }
 
-    unsafe fn scales(low: u8, high: u8) -> [i32; 2] {
-        [low, high].map(|s| 2 * i32::from(s) + 1)
+    unsafe fn record_scale(record: [u8; 8]) -> [i32; 2] {
+        [2 * i32::from(record[7] >> 4) + 1; 2]
     }
 
-    unsafe fn halves(pair: u32) -> [i32; 2] {
-        [pair & 0xFFFF, pair >> 16].map(u32::cast_signed)
+    unsafe fn nibble_scales(bytes: [u8; 8]) -> [[i32; 2]; 8] {
+        bytes.map(|b| [b & 0xF, b >> 4].map(|s| 2 * i32::from(s) + 1))
+    }
+
+    unsafe fn scales_of(block: [[i32; 2]; 8], ib: usize) -> [i32; 2] {
+        block[ib]
     }
 
     unsafe fn spread(four: u32) -> [i8; SUB] {
@@ -83,12 +88,12 @@ impl Simd for Native {
         std::array::from_fn(|ib| u32::from_le_bytes(std::array::from_fn(|l| delta(4 * ib + l))))
     }
 
-    unsafe fn odd_scales(words: [u8; 8]) -> [u32; 8] {
+    unsafe fn odd_scales(words: [u8; 8]) -> [[i32; 2]; 8] {
         let odd = |j: usize| {
             let word = u16::from_le_bytes([words[2 * (j / 4)], words[2 * (j / 4) + 1]]);
-            u32::from(2 * ((word >> (3 * (j % 4))) & 7) + 1)
+            2 * i32::from((word >> (3 * (j % 4))) & 7) + 1
         };
-        std::array::from_fn(|ib| odd(2 * ib) | odd(2 * ib + 1) << 16)
+        std::array::from_fn(|ib| [odd(2 * ib), odd(2 * ib + 1)])
     }
 
     unsafe fn zero() -> i32 {

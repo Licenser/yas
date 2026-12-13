@@ -3,15 +3,15 @@
 use super::{Product, Q8Token, SUB, Signs, Simd, products_in, quantized};
 use crate::gguf::GgmlType;
 use std::arch::x86_64::{
-    __m128i, __m256i, _mm_add_epi32, _mm_and_si128, _mm_cvtph_ps, _mm_cvtsi32_si128,
-    _mm_cvtsi128_si32, _mm_cvtss_f32, _mm_loadu_si128, _mm_set1_epi8, _mm_set1_epi16,
-    _mm_shuffle_epi32, _mm_srli_epi16, _mm_unpackhi_epi8, _mm_unpacklo_epi8, _mm256_abs_epi8,
-    _mm256_add_epi8, _mm256_add_epi16, _mm256_add_epi32, _mm256_and_si256, _mm256_castsi256_si128,
-    _mm256_cmpeq_epi8, _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_madd_epi16,
-    _mm256_maddubs_epi16, _mm256_mullo_epi16, _mm256_or_si256, _mm256_sad_epu8, _mm256_set_epi64x,
-    _mm256_set_m128i, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_set1_epi64x,
-    _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_sign_epi8, _mm256_slli_epi64,
-    _mm256_srli_epi16,
+    __m128i, __m256i, _mm_add_epi32, _mm_and_si128, _mm_cvtepu8_epi16, _mm_cvtph_ps,
+    _mm_cvtsi32_si128, _mm_cvtsi128_si32, _mm_cvtss_f32, _mm_loadu_si128, _mm_set1_epi8,
+    _mm_set1_epi64x, _mm_shuffle_epi32, _mm_srli_epi16, _mm_unpackhi_epi8, _mm_unpacklo_epi8,
+    _mm256_abs_epi8, _mm256_add_epi8, _mm256_add_epi16, _mm256_add_epi32, _mm256_and_si256,
+    _mm256_castsi256_si128, _mm256_cmpeq_epi8, _mm256_extracti128_si256, _mm256_loadu_si256,
+    _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_mullo_epi16, _mm256_or_si256, _mm256_sad_epu8,
+    _mm256_set_epi64x, _mm256_set_m128i, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32,
+    _mm256_set1_epi64x, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_sign_epi8,
+    _mm256_slli_epi64, _mm256_srli_epi16,
 };
 
 /// AVX2, a sub-block's bytes in one vector.
@@ -20,6 +20,9 @@ pub(super) struct Avx2;
 impl Simd for Avx2 {
     type Bytes = __m256i;
     type Scales = __m256i;
+    /// The first halves' scales in the low 128 bits, the second halves' in the high, a sub-block's
+    /// at its index.
+    type BlockScales = __m256i;
     type Total = __m256i;
 
     #[inline]
@@ -74,20 +77,31 @@ impl Simd for Avx2 {
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn scales(low: u8, high: u8) -> __m256i {
-        let lane = |s: u8| _mm_set1_epi16(2 * i16::from(s) + 1);
-        _mm256_set_m128i(lane(high), lane(low))
+    unsafe fn record_scale(record: [u8; 8]) -> __m256i {
+        // Each 16-bit lane takes the record's last byte as its high byte, the scale in its top bits.
+        let tops = _mm256_shuffle_epi8(
+            _mm256_set1_epi64x(i64::from_le_bytes(record)),
+            _mm256_set1_epi16(0x0780),
+        );
+        _mm256_or_si256(_mm256_srli_epi16::<11>(tops), _mm256_set1_epi16(1))
     }
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn halves(pair: u32) -> __m256i {
-        // The low 16 bits to each word of the first 16 bytes, the high 16 bits to the rest.
-        let (low, high) = (0x0100_0100_0100_0100, 0x0302_0302_0302_0302);
-        _mm256_shuffle_epi8(
-            _mm256_set1_epi32(pair.cast_signed()),
-            _mm256_set_epi64x(high, high, low, low),
-        )
+    unsafe fn nibble_scales(bytes: [u8; 8]) -> __m256i {
+        let bytes = _mm_set1_epi64x(i64::from_le_bytes(bytes));
+        let fifteens = _mm_set1_epi8(0x0F);
+        let low = _mm_cvtepu8_epi16(_mm_and_si128(bytes, fifteens));
+        let high = _mm_cvtepu8_epi16(_mm_and_si128(_mm_srli_epi16::<4>(bytes), fifteens));
+        let scales = _mm256_set_m128i(high, low);
+        _mm256_add_epi16(_mm256_add_epi16(scales, scales), _mm256_set1_epi16(1))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn scales_of(block: __m256i, ib: usize) -> __m256i {
+        let at = u8::try_from(2 * ib).expect("eight sub-blocks");
+        _mm256_shuffle_epi8(block, _mm256_set1_epi16(i16::from_le_bytes([at, at + 1])))
     }
 
     #[inline]
@@ -150,23 +164,19 @@ impl Simd for Avx2 {
 
     #[inline]
     #[target_feature(enable = "avx2")]
-    unsafe fn odd_scales(words: [u8; 8]) -> [u32; 8] {
-        // Each 16-bit lane takes the word of its scale, then moves the scale to bits 9 to 11.
-        let lanes = _mm256_shuffle_epi8(
+    unsafe fn odd_scales(words: [u8; 8]) -> __m256i {
+        // Lane `p` of the first halves takes scale `2 p` and of the second scale `2 p + 1`: the
+        // word holding it, then the scale moved to bits 9 to 11.
+        let (low, high) = (0x0302_0302_0100_0100, 0x0706_0706_0504_0504);
+        let words = _mm256_shuffle_epi8(
             _mm256_set1_epi64x(i64::from_le_bytes(words)),
-            _mm256_set_epi64x(
-                0x0706_0706_0706_0706,
-                0x0504_0504_0504_0504,
-                0x0302_0302_0302_0302,
-                0x0100_0100_0100_0100,
-            ),
+            _mm256_set_epi64x(high, low, high, low),
         );
-        let shifts = 0x0001_0008_0040_0200;
-        let lifted = _mm256_mullo_epi16(lanes, _mm256_set1_epi64x(shifts));
+        let (firsts, seconds) = (0x0008_0200_0008_0200, 0x0001_0040_0001_0040);
+        let shifts = _mm256_set_epi64x(seconds, seconds, firsts, firsts);
+        let lifted = _mm256_mullo_epi16(words, shifts);
         let scales = _mm256_and_si256(_mm256_srli_epi16::<9>(lifted), _mm256_set1_epi16(7));
-        let odd = _mm256_add_epi16(_mm256_add_epi16(scales, scales), _mm256_set1_epi16(1));
-        // SAFETY: an array of integers of the same size holds any bits.
-        unsafe { std::mem::transmute::<__m256i, [u32; 8]>(odd) }
+        _mm256_add_epi16(_mm256_add_epi16(scales, scales), _mm256_set1_epi16(1))
     }
 
     #[inline]

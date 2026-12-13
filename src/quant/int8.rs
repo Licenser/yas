@@ -98,6 +98,8 @@ trait Simd {
     type Bytes: Copy;
     /// The scales of a sub-block's two halves.
     type Scales: Copy;
+    /// The scales of the halves of a block's sub-blocks.
+    type BlockScales: Copy;
     /// Integer sums of products, kept over a block's sub-blocks.
     type Total: Copy;
 
@@ -115,10 +117,13 @@ trait Simd {
     unsafe fn abs(bytes: Self::Bytes) -> Self::Bytes;
     /// `levels` plus `deltas`, byte by byte.
     unsafe fn plus(levels: Self::Bytes, deltas: Self::Bytes) -> Self::Bytes;
-    /// Odd scales `2 low + 1` and `2 high + 1` for the two halves.
-    unsafe fn scales(low: u8, high: u8) -> Self::Scales;
-    /// The scales of a sub-block's two halves, the low and the high 16 bits of `pair`.
-    unsafe fn halves(pair: u32) -> Self::Scales;
+    /// The odd scale `2 s + 1` of both halves, from the 4-bit `s` atop `record`.
+    unsafe fn record_scale(record: [u8; 8]) -> Self::Scales;
+    /// Per sub-block, the odd scales `2 s + 1` of its halves, from a byte each: the first half's
+    /// `s` in its low nibble, the second's in its high nibble.
+    unsafe fn nibble_scales(bytes: [u8; 8]) -> Self::BlockScales;
+    /// The scales of sub-block `ib`'s halves.
+    unsafe fn scales_of(block: Self::BlockScales, ib: usize) -> Self::Scales;
     /// Each byte of `four`, for 8 values.
     unsafe fn spread(four: u32) -> Self::Bytes;
     /// Per 8 values of a block, the grid index: its byte of `low`, topped by the low 3 bits of its
@@ -127,9 +132,9 @@ trait Simd {
     /// Per 8 values of a block, a byte 1 where bit 3 of its nibble of `high` is clear and -1
     /// where it is set; a sub-block's four in a word.
     unsafe fn deltas(high: &[u8; 16]) -> [u32; 8];
-    /// Per sub-block, the odd scales `2 s + 1` of its halves, the first's in the low 16 bits: from
-    /// four 3-bit scales `s` to each 16-bit word of `words`.
-    unsafe fn odd_scales(words: [u8; 8]) -> [u32; 8];
+    /// Per sub-block, the odd scales `2 s + 1` of its halves: from four 3-bit scales `s` to each
+    /// 16-bit word of `words`, two per sub-block in order.
+    unsafe fn odd_scales(words: [u8; 8]) -> Self::BlockScales;
     /// Sums of nothing.
     unsafe fn zero() -> Self::Total;
     /// `total` plus the products of unsigned `magnitudes` with `values`, each half times its scale.
@@ -343,7 +348,7 @@ unsafe fn iq2_xxs<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
             Weights::<S> {
                 magnitudes: S::words(std::array::from_fn(|l| IQ2XXS_GRID[index(l)])),
                 signs: S::signs(*record, &IQ2_XXS_SIGNS),
-                scales: S::scales(record[7] >> 4, record[7] >> 4),
+                scales: S::record_scale(*record),
             }
         }
     };
@@ -364,9 +369,12 @@ unsafe fn iq2_xxs<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
 #[inline(always)]
 unsafe fn iq2_xs<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     let scale = |block: &[u8; 74]| u16_at(block, 0);
-    let decode = |block: &[u8; 74], (): &(), ib: usize| {
+    // SAFETY: the CPU has `S`'s instruction set.
+    let unpack = |block: &[u8; 74]| unsafe {
+        S::nibble_scales(*block.last_chunk::<8>().expect("8 bytes of scales"))
+    };
+    let decode = |block: &[u8; 74], scales: &S::BlockScales, ib: usize| {
         let q = |l: usize| u16::from_le_bytes(alone(block, 2 + 2 * (4 * ib + l)));
-        let scales = block[66 + ib];
         let record = block[2 + 8 * ib..10 + 8 * ib]
             .first_chunk::<8>()
             .expect("8 bytes");
@@ -375,20 +383,20 @@ unsafe fn iq2_xs<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
             Weights::<S> {
                 magnitudes: S::words(std::array::from_fn(|l| IQ2XS_GRID[usize::from(q(l) & 511)])),
                 signs: S::signs(*record, &IQ2_XS_SIGNS),
-                scales: S::scales(scales & 0xF, scales >> 4),
+                scales: S::scales_of(*scales, ib),
             }
         }
     };
     // SAFETY: the CPU has `S`'s instruction set.
-    unsafe { products(row, tokens, out, scale, |_| (), decode) }
+    unsafe { products(row, tokens, out, scale, unpack, decode) }
 }
 
-/// An `IQ1_M` block's parts per [`Simd::indices`], [`Simd::deltas`] and [`Simd::odd_scales`], read
-/// [`apart`] by its sub-blocks.
-struct Iq1m {
+/// An `IQ1_M` block's parts per [`Simd::indices`], [`Simd::deltas`] and [`Simd::odd_scales`], the
+/// indices and deltas read [`apart`] by its sub-blocks.
+struct Iq1m<S: Simd> {
     indices: [u16; 32],
     deltas: [u32; 8],
-    scales: [u32; 8],
+    scales: S::BlockScales,
 }
 
 /// Products of `IQ1_M` rows: per 8 values, an 11-bit index of levels in {-1, 0, 1} and the sign of
@@ -416,14 +424,14 @@ unsafe fn iq1_m<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
         let words = words.first_chunk::<8>().expect("8 bytes of scales");
         // SAFETY: the CPU has `S`'s instruction set.
         unsafe {
-            Iq1m {
+            Iq1m::<S> {
                 indices: S::indices(low, high),
                 deltas: S::deltas(high),
                 scales: S::odd_scales(*words),
             }
         }
     };
-    let decode = |_: &[u8; 56], unpacked: &Iq1m, ib: usize| {
+    let decode = |_: &[u8; 56], unpacked: &Iq1m<S>, ib: usize| {
         // Masked to the grid's size, so its lookups need no bounds check.
         let index = |l: usize| usize::from(apart(&unpacked.indices[4 * ib + l]) & 0x7FF);
         // SAFETY: the CPU has `S`'s instruction set.
@@ -433,7 +441,7 @@ unsafe fn iq1_m<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
             Weights::<S> {
                 magnitudes: S::abs(weights),
                 signs: weights,
-                scales: S::halves(apart(&unpacked.scales[ib])),
+                scales: S::scales_of(unpacked.scales, ib),
             }
         }
     };
