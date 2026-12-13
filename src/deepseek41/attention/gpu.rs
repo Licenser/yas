@@ -8,7 +8,9 @@ use super::{Attention, Memory, Window};
 use crate::deepseek41::compressor::GpuPending;
 use crate::deepseek41::config::{self, AttentionSizes, Config};
 use crate::deepseek41::indexer::GpuLists;
-use crate::deepseek41::kernels::{Columns, CompressedRows, Heads, Kernels, KeyRows, Turn};
+use crate::deepseek41::kernels::{
+    Attended, Columns, CompressedRows, Heads, Kernels, KeyRows, Turn,
+};
 use crate::deepseek41::rope::GpuTables;
 use crate::gpu::{Buffer, Bytes, Gpu, GpuError, GpuMatrix, int8_row_bytes};
 use crate::tokens::Position;
@@ -445,6 +447,8 @@ impl Attention<'_> {
         // A single token's heads go out as one part where one launch multiplies its groups.
         let together = tokens == 1 && self.single_groups(gpu).is_some();
         let groups = if together { 1 } else { self.sizes.out_groups };
+        // Attention writes its groups in f16 where each group's product reads them so.
+        let halves = (self.weights.out_a.iter()).all(|w| w.takes_halves(gpu, tokens));
         let parts = kernels.attend_grouped(
             &queries,
             &rows,
@@ -453,6 +457,7 @@ impl Attention<'_> {
             shape,
             true,
             groups,
+            halves,
         )?;
         kernels.store_window(&mut on_gpu.rings[self.layer], &keys, start, window)?;
         self.project_out_on_gpu(kernels, &parts)
@@ -470,7 +475,7 @@ impl Attention<'_> {
     fn project_out_on_gpu(
         &self,
         kernels: &Kernels,
-        parts: &[Buffer<f32>],
+        parts: &[Attended],
     ) -> Result<Buffer<f32>, GpuError> {
         let gpu = kernels.gpu;
         let AttentionSizes {
@@ -481,7 +486,8 @@ impl Attention<'_> {
             ..
         } = self.sizes;
         let width = heads * head_dim / out_groups;
-        let tokens = parts.iter().map(|part| part.len()).sum::<usize>() / (out_groups * width);
+        let values = parts.iter().map(|part| part.tokens().len()).sum::<usize>();
+        let tokens = values / (out_groups * width);
         // SAFETY: each group's products or copies write its columns of `grouped`, and together all
         // of them.
         let mut grouped = unsafe { gpu.unwritten(tokens * out_groups * out_rank) }?;
@@ -489,15 +495,15 @@ impl Attention<'_> {
         // A single token's groups multiply in one launch, each into its columns of `grouped`, with
         // the int8 rows one rounding makes of its heads.
         if let Some(matrices) = together {
-            let [heads] = parts else {
-                panic!("a single token's heads in one part");
+            let [Attended::Floats(heads)] = parts else {
+                panic!("a single token's heads in one part, in f32");
             };
             let rounded = gpu.rounded_to_int8(heads, width)?;
             gpu.single_int8_products(&matrices, &rounded, int8_row_bytes(width), &mut grouped)?;
         } else {
             for (g, (matrix, part)) in self.weights.out_a.iter().zip(parts).enumerate() {
                 let whole = |width| Columns { width, offset: 0 };
-                let low_rank = matrix.apply_on_gpu(gpu, part)?;
+                let low_rank = matrix.apply_on_gpu(gpu, part.tokens())?;
                 let grouped_at = Columns {
                     width: out_groups * out_rank,
                     offset: g * out_rank,

@@ -1,15 +1,17 @@
 use super::{
-    Columns, CompressedRows, Heads, IndexHeads, Kernels, KeyRows, Picked, Seen, Split, Turn,
+    Attended, Columns, CompressedRows, Heads, IndexHeads, Kernels, KeyRows, Picked, Seen, Split,
+    Turn,
 };
 use crate::deepseek41::attention::attend;
 use crate::deepseek41::fixture::assert_close;
 use crate::deepseek41::moe::activate;
 use crate::deepseek41::rope::Rope;
 use crate::deepseek41::rounding;
-use crate::gpu::{Architecture, Buffer, Gpu};
+use crate::gpu::{Architecture, Gpu};
 use crate::ops::{dot, rms_norm};
 use crate::tokens::Position;
 use cudarc::driver::CudaSlice;
+use half::f16;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::{select, subsequence};
@@ -216,32 +218,43 @@ impl Case {
         let halves = kernels.in_tiles(self.shape());
         self.attended(kernels, halves, |keys, queries, sinks, rotations, heads| {
             let parts = kernels
-                .attend_grouped(queries, keys, sinks, rotations, heads, round, groups)
+                .attend_grouped(queries, keys, sinks, rotations, heads, round, groups, false)
                 .unwrap();
             self.by_token(kernels.gpu, &parts, groups)
         })
     }
 
     /// What the tensor cores make of the case with the heads in `groups` groups, each token's keys
-    /// split over blocks of `split` keys or all in one block, put back by token.
+    /// split over blocks of `split` keys or all in one block, put back by token; written in f16
+    /// where `halves`.
     fn on_tiles(
         &self,
         kernels: &Kernels,
         round: bool,
         groups: usize,
         split: Option<usize>,
+        halves: bool,
     ) -> Vec<f32> {
         self.attended(kernels, true, |keys, queries, sinks, rotations, heads| {
             let parts = kernels
-                .attend_in_tiles(queries, keys, sinks, rotations, heads, round, groups, split)
+                .attend_in_tiles(
+                    queries, keys, sinks, rotations, heads, round, groups, split, halves,
+                )
                 .unwrap();
             self.by_token(kernels.gpu, &parts, groups)
         })
     }
 
-    /// The heads of `groups`, a buffer each on `gpu`, put back by token.
-    fn by_token(&self, gpu: &Gpu, groups: &[Buffer<f32>], count: usize) -> Vec<f32> {
-        let groups: Vec<Vec<f32>> = groups.iter().map(|g| gpu.download(g).unwrap()).collect();
+    /// The heads of `groups`, a buffer each on `gpu`, put back by token, those in f16 widened.
+    fn by_token(&self, gpu: &Gpu, groups: &[Attended], count: usize) -> Vec<f32> {
+        let download = |group: &Attended| match group {
+            Attended::Floats(floats) => gpu.download(floats).unwrap(),
+            Attended::Halves(halves) => {
+                let halves = gpu.download(halves).unwrap();
+                halves.into_iter().map(f16::to_f32).collect()
+            }
+        };
+        let groups: Vec<Vec<f32>> = groups.iter().map(download).collect();
         let width = self.heads * self.head_dim / count;
         (0..self.tokens())
             .flat_map(|t| {
@@ -491,12 +504,29 @@ proptest! {
         groups in select(vec![1_usize, 2, 8]),
     ) {
         let kernels = kernels_of(Architecture::Ampere);
-        let got = case.on_tiles(kernels, false, 1, split);
+        let got = case.on_tiles(kernels, false, 1, split, false);
         assert_close(&got, &case.on_host(false), F16_ERROR, "attended");
-        prop_assert_eq!(bits(&case.on_tiles(kernels, false, groups, split)), bits(&got));
+        prop_assert_eq!(bits(&case.on_tiles(kernels, false, groups, split, false)), bits(&got));
         let mut rounded = got;
         rounding::fp8(&mut rounded);
-        prop_assert_eq!(bits(&case.on_tiles(kernels, true, 1, split)), bits(&rounded));
+        prop_assert_eq!(bits(&case.on_tiles(kernels, true, 1, split, false)), bits(&rounded));
+    }
+
+    /// Written in f16, the tensor cores' groups hold their f32 outputs each rounded to the nearest
+    /// f16, split or not, rounded to e4m3 or not.
+    #[test]
+    fn tiles_write_their_groups_in_f16_as_the_nearest(
+        case in tile_cases(),
+        split in select(vec![None, Some(32_usize)]),
+        groups in select(vec![1_usize, 8]),
+        round in any::<bool>(),
+    ) {
+        let kernels = kernels_of(Architecture::Ampere);
+        let mut want = case.on_tiles(kernels, round, groups, split, false);
+        for value in &mut want {
+            *value = f16::from_f32(*value).to_f32();
+        }
+        prop_assert_eq!(bits(&case.on_tiles(kernels, round, groups, split, true)), bits(&want));
     }
 
     /// The GPU scores 128-wide index heads as the host does, up to the order of its f32 sums, for

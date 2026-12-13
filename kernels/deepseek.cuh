@@ -451,14 +451,36 @@ extern "C" __global__ void __launch_bounds__(256)
     }
 }
 
-// Where attend_tiles writes the heads: in groups of `heads`, each group's tokens in rows of their own.
+// Where attend_tiles writes the heads: in groups of `heads`, each group's tokens in rows of their own, of f16 where
+// `half`, else of floats.
 struct HeadGroups {
-    float* at[8];
+    void* at[8];
     int heads;
+    int half;
 
-    // The row of head `head` of token `t`.
-    __device__ __forceinline__ float* row(int t, int head, int dims) const {
-        return at[head / heads] + (static_cast<size_t>(t) * heads + head % heads) * dims;
+    // Where the row of head `head` of token `t` starts in its group's values.
+    __device__ __forceinline__ size_t start(int t, int head, int dims) const {
+        return (static_cast<size_t>(t) * heads + head % heads) * dims;
+    }
+
+    // Writes `value` to dim `d` of head `head` of token `t`.
+    __device__ __forceinline__ void put(int t, int head, int dims, int d, float value) const {
+        const size_t i = start(t, head, dims) + d;
+        if (half) {
+            static_cast<__half*>(at[head / heads])[i] = __float2half_rn(value);
+        } else {
+            static_cast<float*>(at[head / heads])[i] = value;
+        }
+    }
+
+    // Writes `low` and `high` to the even dim `d` and the one after it of head `head` of token `t`.
+    __device__ __forceinline__ void put_pair(int t, int head, int dims, int d, float low, float high) const {
+        const size_t i = start(t, head, dims) + d;
+        if (half) {
+            *reinterpret_cast<__half2*>(static_cast<__half*>(at[head / heads]) + i) = __floats2half2_rn(low, high);
+        } else {
+            *reinterpret_cast<float2*>(static_cast<float*>(at[head / heads]) + i) = make_float2(low, high);
+        }
     }
 };
 
@@ -504,7 +526,7 @@ extern "C" __global__ void __launch_bounds__(256)
     if (round) {
         value = fp8(value);
     }
-    out.row(token, head, head_dim)[d] = value;
+    out.put(token, head, head_dim, d, value);
 }
 
 // Writes the keys of the chunk's last tokens, up to `window` of them, to their slots of the ring. A
@@ -1159,7 +1181,6 @@ struct TileAttention {
 #pragma unroll
             for (int r = 0; r < 2; r++) {
                 const int head = 16 * h + g + 8 * r;
-                float* to = out.row(t, h0 + head, D);
                 const float f = 1.f / ((red[head] + red[32 + head]) + (red[64 + head] + red[96 + head]));
 #pragma unroll
                 for (int b = 0; b < 2; b++) {
@@ -1192,8 +1213,7 @@ struct TileAttention {
                     }
 #pragma unroll
                     for (int j = 0; j < 4; j++) {
-                        *reinterpret_cast<float2*>(to + 64 * warp + 32 * b + 8 * j + 2 * tq) =
-                            make_float2(o[j][0], o[j][1]);
+                        out.put_pair(t, h0 + head, D, 64 * warp + 32 * b + 8 * j + 2 * tq, o[j][0], o[j][1]);
                     }
                 }
             }

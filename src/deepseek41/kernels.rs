@@ -3,13 +3,14 @@
 #[cfg(test)]
 mod tests;
 
-use crate::gpu::{Architecture, Buffer, Gpu, GpuError, Modules};
+use crate::gpu::{Architecture, Buffer, Gpu, GpuError, Modules, Tokens};
 use crate::tokens::Position;
 use cudarc::driver::sys::CUfunction_attribute;
 use cudarc::driver::{
     CudaFunction, CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtrMut, DeviceRepr,
     LaunchConfig, PushKernelArg, SyncOnDrop,
 };
+use half::f16;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// The kernels of `kernels/deepseek.cuh`, compiled from `kernels/<architecture>/deepseek.cu` by the
@@ -52,39 +53,93 @@ const TILE_BYTES: u32 = 3 * 32 * 512 * 2 + 32 * 32 * 2 + 4 * 32 * 4 + 32 * 4;
 const MOST_GROUPS: usize = 8;
 
 /// Where `attend_tiles` writes the heads: the addresses of the rows of each group of `heads`
-/// heads, laid out as the kernel's `HeadGroups`.
+/// heads, of f16 where `half`, laid out as the kernel's `HeadGroups`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 struct HeadGroups {
     at: [u64; MOST_GROUPS],
     heads: i32,
+    half: i32,
 }
 
-// SAFETY: addresses and a count, which the kernel takes by value.
+// SAFETY: addresses, a count and a flag, which the kernel takes by value.
 unsafe impl DeviceRepr for HeadGroups {}
 
 impl HeadGroups {
-    /// The rows of `groups`, `heads` heads of a token a row, with the guards that record the
-    /// kernels' writes to them once dropped.
-    fn of<'a, T: DevicePtrMut<f32> + 'a>(
-        groups: impl IntoIterator<Item = &'a mut T>,
-        heads: usize,
-        stream: &'a CudaStream,
-    ) -> (Self, Vec<SyncOnDrop<'a>>) {
+    /// The rows at `addresses`, a group's each, `heads` heads of a token a row, of f16 where
+    /// `half`.
+    fn at(addresses: impl IntoIterator<Item = u64>, heads: usize, half: bool) -> Self {
         let mut out = Self {
             at: [0; MOST_GROUPS],
             heads: int(heads),
+            half: i32::from(half),
         };
-        let written = groups
-            .into_iter()
-            .zip(&mut out.at)
-            .map(|(group, at)| {
-                let (address, written) = group.device_ptr_mut(stream);
-                *at = address;
-                written
-            })
-            .collect();
-        (out, written)
+        for (at, address) in out.at.iter_mut().zip(addresses) {
+            *at = address;
+        }
+        out
+    }
+}
+
+/// Attention's outputs of a group of heads, a row a token: in f32, or in f16 for a product that
+/// reads them so.
+pub(crate) enum Attended {
+    Floats(Buffer<f32>),
+    Halves(Buffer<f16>),
+}
+
+impl Attended {
+    /// Room for `len` outputs, in f16 where `halves`.
+    ///
+    /// # Safety
+    ///
+    /// The outputs are written before they are read.
+    unsafe fn unwritten(gpu: &Gpu, len: usize, halves: bool) -> Result<Self, GpuError> {
+        // SAFETY: the caller writes the outputs before reading them.
+        Ok(unsafe {
+            if halves {
+                Self::Halves(gpu.unwritten(len)?)
+            } else {
+                Self::Floats(gpu.unwritten(len)?)
+            }
+        })
+    }
+
+    /// The outputs as a product takes them.
+    pub(crate) fn tokens(&self) -> Tokens<'_> {
+        match self {
+            Self::Floats(floats) => Tokens::Floats(floats),
+            Self::Halves(halves) => Tokens::Halves(halves),
+        }
+    }
+
+    /// The outputs in f32.
+    ///
+    /// # Panics
+    ///
+    /// When they are in f16.
+    pub(crate) fn into_floats(self) -> Buffer<f32> {
+        match self {
+            Self::Floats(floats) => floats,
+            Self::Halves(_) => panic!("outputs in f32"),
+        }
+    }
+
+    /// The stream that orders the work on the outputs.
+    fn stream(&self) -> &Arc<CudaStream> {
+        match self {
+            Self::Floats(floats) => floats.stream(),
+            Self::Halves(halves) => halves.stream(),
+        }
+    }
+
+    /// The outputs' address, with the guard that records the work on `stream` that writes them
+    /// once dropped.
+    fn written<'a>(&'a mut self, stream: &'a CudaStream) -> (u64, SyncOnDrop<'a>) {
+        match self {
+            Self::Floats(floats) => floats.device_ptr_mut(stream),
+            Self::Halves(halves) => halves.device_ptr_mut(stream),
+        }
     }
 }
 
@@ -802,16 +857,18 @@ impl<'g> Kernels<'g> {
     ) -> Result<Buffer<f32>, GpuError> {
         if self.in_tiles(heads) {
             let split = self.tile_split(queries, keys, heads);
-            let mut out =
-                self.attend_in_tiles(queries, keys, sinks, rotations, heads, round, 1, split)?;
-            return Ok(out.pop().expect("a group"));
+            let mut out = self.attend_in_tiles(
+                queries, keys, sinks, rotations, heads, round, 1, split, false,
+            )?;
+            return Ok(out.pop().expect("a group").into_floats());
         }
         let split = Split::of(keys.stride, heads.count, heads.dim);
         self.attend_split(queries, keys, sinks, rotations, heads, round, split)
     }
 
     /// [`Kernels::attend`] with the outputs in `groups` groups of neighbouring heads, a buffer
-    /// each, a row of a token's heads of the group.
+    /// each, a row of a token's heads of the group, in f16 where `halves` and the tensor cores
+    /// take the heads.
     ///
     /// # Errors
     ///
@@ -822,9 +879,9 @@ impl<'g> Kernels<'g> {
     /// As [`Kernels::attend`] does, and when the heads do not split into `groups`.
     #[expect(
         clippy::too_many_arguments,
-        reason = "attend's arguments and the groups"
+        reason = "attend's arguments, the groups and their type"
     )]
-    pub fn attend_grouped(
+    pub(crate) fn attend_grouped(
         &self,
         queries: &CudaSlice<f32>,
         keys: &KeyRows,
@@ -833,15 +890,17 @@ impl<'g> Kernels<'g> {
         heads: Heads,
         round: bool,
         groups: usize,
-    ) -> Result<Vec<Buffer<f32>>, GpuError> {
+        halves: bool,
+    ) -> Result<Vec<Attended>, GpuError> {
         assert!(
             groups > 0 && heads.count.is_multiple_of(groups),
             "whole groups of heads"
         );
         if self.in_tiles(heads) && groups <= MOST_GROUPS {
             let split = self.tile_split(queries, keys, heads);
-            return self
-                .attend_in_tiles(queries, keys, sinks, rotations, heads, round, groups, split);
+            return self.attend_in_tiles(
+                queries, keys, sinks, rotations, heads, round, groups, split, halves,
+            );
         }
         let out = self.attend(queries, keys, sinks, rotations, heads, round)?;
         let all = heads.count * heads.dim;
@@ -855,7 +914,7 @@ impl<'g> Kernels<'g> {
                 };
                 let whole = Columns { width, offset: 0 };
                 self.copy_columns(&out, from, &mut part, whole, width)?;
-                Ok(part)
+                Ok(Attended::Floats(part))
             })
             .collect()
     }
@@ -880,7 +939,7 @@ impl<'g> Kernels<'g> {
     /// then merged.
     #[expect(
         clippy::too_many_arguments,
-        reason = "attend's arguments, the groups and the split"
+        reason = "attend's arguments, the groups, the split and the groups' type"
     )]
     pub(crate) fn attend_in_tiles(
         &self,
@@ -892,13 +951,15 @@ impl<'g> Kernels<'g> {
         round: bool,
         groups: usize,
         split: Option<usize>,
-    ) -> Result<Vec<Buffer<f32>>, GpuError> {
+        halves: bool,
+    ) -> Result<Vec<Attended>, GpuError> {
         let tokens = attended_tokens(queries, keys, sinks, rotations, heads);
         let per_group = heads.count / groups;
+        let len = tokens * per_group * heads.dim;
         let mut outs = (0..groups)
             // SAFETY: attend_tiles below writes each value, a block each of a token's 32 heads.
-            .map(|_| unsafe { self.gpu.unwritten(tokens * per_group * heads.dim) })
-            .collect::<Result<Vec<Buffer<f32>>, GpuError>>()?;
+            .map(|_| unsafe { Attended::unwritten(self.gpu, len, halves) })
+            .collect::<Result<Vec<Attended>, GpuError>>()?;
         if tokens == 0 {
             return Ok(outs);
         }
@@ -932,7 +993,9 @@ impl<'g> Kernels<'g> {
             shared_mem_bytes: TILE_BYTES,
         };
         let stream = Arc::clone(outs[0].stream());
-        let (out, written) = HeadGroups::of(outs.iter_mut().map(|g| &mut **g), per_group, &stream);
+        let (addresses, written): (Vec<u64>, Vec<SyncOnDrop>) =
+            outs.iter_mut().map(|g| g.written(&stream)).unzip();
+        let out = HeadGroups::at(addresses, per_group, halves);
         let null = 0_u64;
         let tiles = (self.tiles.as_ref()).expect("attend_tiles on the GPU");
         let mut launch = self.gpu.launcher(&tiles.attend);
@@ -1138,7 +1201,8 @@ impl<'g> Kernels<'g> {
                 Ok(())
             })?;
             let stream = Arc::clone(parts.stream());
-            let (groups, written) = HeadGroups::of([&mut out], heads.count, &stream);
+            let (address, written) = out.device_ptr_mut(&stream);
+            let groups = HeadGroups::at([address], heads.count, false);
             let merge = Merge {
                 parts: &parts,
                 counts,

@@ -132,6 +132,13 @@ impl<'a> Weights<'a> {
         }
     }
 
+    /// Whether the weights multiply `tokens` tokens on `gpu` in f16, reading tokens given in f16
+    /// as they are.
+    #[must_use]
+    pub fn takes_halves(&self, gpu: &Gpu, tokens: usize) -> bool {
+        (self.matrix_on(gpu)).is_some_and(|matrix| matrix.takes_halves(gpu, tokens))
+    }
+
     /// The products of the tokens of `x`, which are on `gpu`, there: multiplied on `gpu` when the
     /// weights are on it, else where they are.
     ///

@@ -2614,6 +2614,13 @@ impl GpuMatrix {
         self.kind
     }
 
+    /// Whether it multiplies `tokens` tokens on `gpu` in f16, reading tokens given in f16 as
+    /// they are.
+    #[must_use]
+    pub fn takes_halves(&self, gpu: &Gpu, tokens: usize) -> bool {
+        (gpu.decode_half_for(self.kind, tokens, self.cols())).is_some()
+    }
+
     /// Queues on `gpu` the products of each token of `x` with every row, into `out` a token's
     /// outputs after another's.
     ///
