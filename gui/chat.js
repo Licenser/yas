@@ -1,0 +1,189 @@
+// The chat: sends the conversation and shows each answer as the server writes it.
+import { Refused, Server } from "./server.js";
+
+// Where the browser keeps the API key between visits.
+const KEY = "yas-key";
+// The pause between two translations of an answer that is still being written, in milliseconds.
+const PAUSE = 150;
+
+const list = document.getElementById("messages");
+const notice = document.getElementById("notice");
+const model = document.getElementById("model");
+const keyForm = document.getElementById("key");
+const keyText = document.getElementById("key-text");
+const composer = document.getElementById("composer");
+const entry = document.getElementById("entry");
+const send = document.getElementById("send");
+const stop = document.getElementById("stop");
+const fresh = document.getElementById("new");
+
+const server = new Server(location.origin, () => localStorage.getItem(KEY));
+// The conversation on the screen, as the server takes it.
+let messages = [];
+// Ends the answer being written, while there is one.
+let end = null;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function say(text) {
+  notice.textContent = text;
+  notice.hidden = !text;
+}
+
+// Shows why the server refused, and asks for the key when that is what it lacks.
+function refused(error) {
+  const unkeyed = error instanceof Refused && error.status === 401;
+  keyForm.hidden = !unkeyed;
+  say(unkeyed ? "This server asks for an API key." : error.message);
+  if (unkeyed) keyText.focus();
+}
+
+// Names the loaded model in the bar.
+async function greet() {
+  try {
+    model.textContent = (await server.model()) ?? "no model loaded";
+  } catch (error) {
+    refused(error);
+  }
+}
+
+// Adds a message of `role` to the list: the message, and where its text and its figures go.
+function add(role) {
+  const message = document.createElement("article");
+  message.className = `message message--${role}`;
+  const text = document.createElement("div");
+  text.className = role === "assistant" ? "message__text answer" : "message__text";
+  const meta = document.createElement("footer");
+  meta.className = "message__meta";
+  message.append(text, meta);
+  list.append(message);
+  return { message, text, meta };
+}
+
+// Makes `change`, then keeps the list at its end if it was there before.
+function following(change) {
+  const atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 48;
+  change();
+  if (atEnd) list.scrollTop = list.scrollHeight;
+}
+
+// Shows `answer` in `text` as the server's HTML, again whenever it has grown, until it is whole.
+async function draw(answer, text) {
+  let shown = "";
+  while (!answer.whole || shown !== answer.content) {
+    if (shown !== answer.content) {
+      const content = answer.content;
+      const html = await server.html(content).catch(() => null);
+      following(() => {
+        text.classList.toggle("answer--plain", html === null);
+        if (html === null) text.textContent = content;
+        else text.innerHTML = html;
+      });
+      shown = content;
+    }
+    if (!answer.whole) await sleep(PAUSE);
+  }
+}
+
+// What an answer took and how it ended, for the line under it.
+function figures(usage, finish) {
+  const count = (tokens) => tokens.toLocaleString("en");
+  const parts = [];
+  if (usage) {
+    const kept = usage.prompt_tokens_details?.cached_tokens ?? 0;
+    parts.push(`${count(usage.prompt_tokens)} prompt tokens, ${count(kept)} of them kept`);
+    parts.push(`${count(usage.completion_tokens)} answer tokens`);
+  }
+  if (finish === "length") parts.push("cut at the token limit");
+  else if (finish && finish !== "stop") parts.push(finish);
+  return parts.join(" · ");
+}
+
+function grow() {
+  entry.style.height = "auto";
+  entry.style.height = `${entry.scrollHeight + 2}px`;
+}
+
+function busy(on) {
+  send.hidden = on;
+  stop.hidden = !on;
+}
+
+// Sends the conversation with the entry as its next message, and shows the answer.
+async function ask() {
+  const content = entry.value.trim();
+  if (!content || end) return;
+  const talk = messages;
+  talk.push({ role: "user", content });
+  const asked = add("user");
+  asked.text.textContent = content;
+  const answered = add("assistant");
+  list.scrollTop = list.scrollHeight;
+  entry.value = "";
+  grow();
+  say("");
+
+  const answer = { content: "", whole: false };
+  const control = new AbortController();
+  end = () => control.abort();
+  busy(true);
+  const drawing = draw(answer, answered.text);
+  let usage = null;
+  let finish = null;
+  try {
+    for await (const event of server.answer(talk, control.signal)) {
+      if (event.text) answer.content += event.text;
+      if (event.finish) finish = event.finish;
+      if (event.usage) usage = event.usage;
+    }
+  } catch (error) {
+    if (control.signal.aborted) finish = "stopped";
+    else refused(error);
+  }
+  answer.whole = true;
+  await drawing;
+  end = null;
+  busy(false);
+
+  if (answer.content) {
+    talk.push({ role: "assistant", content: answer.content });
+    answered.meta.textContent = figures(usage, finish);
+  } else {
+    // An unanswered message goes back to the entry, so the conversation holds what was answered.
+    talk.pop();
+    asked.message.remove();
+    answered.message.remove();
+    if (talk === messages && !entry.value) entry.value = content;
+    grow();
+  }
+  entry.focus();
+}
+
+composer.addEventListener("submit", (event) => {
+  event.preventDefault();
+  ask();
+});
+entry.addEventListener("input", grow);
+entry.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    composer.requestSubmit();
+  }
+});
+stop.addEventListener("click", () => end?.());
+fresh.addEventListener("click", () => {
+  end?.();
+  messages = [];
+  list.replaceChildren();
+  say("");
+  entry.focus();
+});
+keyForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  localStorage.setItem(KEY, keyText.value);
+  keyText.value = "";
+  keyForm.hidden = true;
+  say("");
+  greet();
+});
+greet();

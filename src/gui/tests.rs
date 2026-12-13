@@ -71,6 +71,34 @@ async fn the_root_gives_the_page_and_gui_each_file_with_its_media_type() {
     }
 }
 
+/// The page comes under a policy by which a browser loads and runs the server's files alone,
+/// and its tags hold only what that policy lets through: scripts as files, no styles or handlers.
+#[tokio::test]
+async fn the_page_comes_under_a_policy_it_keeps() {
+    let request = Request::get("/").body(Body::empty()).unwrap();
+    let response = router(Files::BuiltIn).oneshot(request).await.unwrap();
+    let headers = response.headers();
+    let policy = headers["content-security-policy"].to_str().unwrap();
+    let mut rules = policy.split("; ");
+    assert!(rules.any(|rule| rule == "default-src 'self'"), "{policy}");
+    assert_eq!(headers["referrer-policy"], "no-referrer");
+
+    let page = BUILT_IN.iter().find(|(path, _)| *path == INDEX).unwrap().1;
+    let page = std::str::from_utf8(page).unwrap();
+    for tag in page.split('<').skip(1) {
+        let tag = tag.split('>').next().unwrap();
+        // The tag's text outside its quoted values: its name, then those of its attributes.
+        let unquoted = tag.split('"').step_by(2);
+        let mut names = unquoted.flat_map(|part| part.split([' ', '\n', '=']));
+        let element = names.next().unwrap();
+        let names: Vec<&str> = names.filter(|name| !name.is_empty()).collect();
+        assert_ne!(element, "style", "<{tag}>");
+        let inline = |name: &&str| *name == "style" || name.starts_with("on");
+        assert!(!names.iter().any(inline), "<{tag}>");
+        assert!(element != "script" || names.contains(&"src"), "<{tag}>");
+    }
+}
+
 /// A directory's files are read at each request: an edit shows at the next one, and so does a
 /// file the binary does not hold.
 #[tokio::test]

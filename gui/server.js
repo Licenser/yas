@@ -1,0 +1,88 @@
+// What the page asks of the server: its model, an answer as it is written, and a text's HTML.
+
+// A request the server refused, with its status and the reason it gave.
+export class Refused extends Error {
+  constructor(status, reason) {
+    super(reason);
+    this.status = status;
+  }
+}
+
+export class Server {
+  // `key` gives the API key at each request, or nothing when the server asks for none.
+  constructor(origin, key) {
+    this.origin = origin;
+    this.key = key;
+  }
+
+  // The response to a GET of `path`, or to a POST of `body` as JSON when there is one.
+  async ask(path, body, signal) {
+    const headers = {};
+    const key = this.key();
+    if (key) headers.authorization = `Bearer ${key}`;
+    if (body !== undefined) headers["content-type"] = "application/json";
+    const response = await fetch(new URL(path, this.origin), {
+      method: body === undefined ? "GET" : "POST",
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal,
+    });
+    if (!response.ok) throw new Refused(response.status, await reason(response));
+    return response;
+  }
+
+  // The name of the loaded model, or nothing while none is loaded.
+  async model() {
+    const list = await (await this.ask("/v1/models")).json();
+    return list.data[0]?.id;
+  }
+
+  // The HTML of a markdown text.
+  async html(text) {
+    const translated = await (await this.ask("/api/markdown", { text })).json();
+    return translated.html;
+  }
+
+  // The answer to `messages` as it is written: its texts, then how it ended and what it took.
+  async *answer(messages, signal) {
+    const body = { messages, stream: true, stream_options: { include_usage: true } };
+    const response = await this.ask("/v1/chat/completions", body, signal);
+    for await (const data of events(response.body)) {
+      if (data === "[DONE]") return;
+      const chunk = JSON.parse(data);
+      if (chunk.error) throw new Refused(response.status, chunk.error.message);
+      const choice = chunk.choices?.[0];
+      if (choice?.delta?.content) yield { text: choice.delta.content };
+      if (choice?.finish_reason) yield { finish: choice.finish_reason };
+      if (chunk.usage) yield { usage: chunk.usage };
+    }
+  }
+}
+
+// What the body of a refused request says went wrong.
+async function reason(response) {
+  const text = await response.text();
+  try {
+    return JSON.parse(text).error.message;
+  } catch {
+    return text || response.statusText;
+  }
+}
+
+// The data of each server-sent event of `body`, in order.
+async function* events(body) {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let pending = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return;
+    pending += decoder.decode(value, { stream: true });
+    const whole = pending.split("\n\n");
+    pending = whole.pop();
+    for (const event of whole) {
+      const data = event.split("\n").filter((line) => line.startsWith("data:"));
+      if (data.length) yield data.map((line) => line.slice(5).trimStart()).join("\n");
+    }
+  }
+}

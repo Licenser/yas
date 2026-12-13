@@ -4,21 +4,39 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>yas</title>
+<base target="_blank">
 <link rel="stylesheet" href="gui/app.css">
 </head>
 <body>
 <header class="bar">
   <span class="bar__name">yas</span>
   <nav class="tabs" aria-label="Views">
-    <a class="tab" href="#chat">Chat</a>
-    <a class="tab" href="#stats">Stats</a>
+    <a class="tab" href="#chat" target="_self">Chat</a>
+    <a class="tab" href="#stats" target="_self">Stats</a>
   </nav>
+  <span class="bar__model" id="model"></span>
 </header>
 <main>
-  <section id="chat" class="view" aria-label="Chat"></section>
+  <section id="chat" class="view chat" aria-label="Chat">
+    <div class="messages" id="messages"></div>
+    <p class="notice" id="notice" role="status" hidden></p>
+    <form class="key" id="key" hidden>
+      <label for="key-text">API key</label>
+      <input id="key-text" type="password" autocomplete="off" required>
+      <button type="submit">Use</button>
+    </form>
+    <form class="composer" id="composer">
+      <label class="unseen" for="entry">Message</label>
+      <textarea id="entry" rows="1" placeholder="Message" required></textarea>
+      <button type="button" id="new">New chat</button>
+      <button type="submit" id="send">Send</button>
+      <button type="button" id="stop" hidden>Stop</button>
+    </form>
+  </section>
   <section id="stats" class="view" aria-label="Stats" hidden></section>
 </main>
 <noscript><p class="notice">This page needs JavaScript. The API works without it.</p></noscript>
 <script type="module" src="gui/app.js"></script>
+<script type="module" src="gui/chat.js"></script>
 </body>
 </html>

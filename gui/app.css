@@ -8,6 +8,7 @@
   --line: #e7e7e7;
   --border: rgba(11, 11, 11, 0.1);
   --accent: #257de0;
+  --code: #f0f0f0;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -19,11 +20,26 @@
     --line: #303030;
     --border: rgba(255, 255, 255, 0.1);
     --accent: #338ced;
+    --code: #242424;
   }
 }
 
 * {
   box-sizing: border-box;
+}
+
+/* An element marked hidden stays so whatever display its class asks for. */
+[hidden] {
+  display: none !important;
+}
+
+.unseen {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 html,
@@ -52,6 +68,15 @@ body {
 
 .bar__name {
   font-weight: 650;
+}
+
+.bar__model {
+  margin-left: auto;
+  overflow: hidden;
+  color: var(--ink-2);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .tabs {
@@ -91,4 +116,226 @@ main {
 
 .notice {
   padding: 16px;
+}
+
+button,
+input,
+textarea {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  color: inherit;
+  font: inherit;
+}
+
+button {
+  height: 40px;
+  padding: 0 14px;
+  cursor: pointer;
+}
+
+button[type="submit"] {
+  border-color: var(--ink);
+  background: var(--ink);
+  color: var(--plane);
+}
+
+/* The chat: the conversation above, scrolling by itself, and the entry below it. */
+.chat {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+}
+
+.messages {
+  flex: 1;
+  min-height: 0;
+  padding: 24px 16px 8px;
+  overflow: auto;
+}
+
+.message {
+  max-width: 800px;
+  margin: 0 auto 20px;
+}
+
+.message__text {
+  overflow-wrap: anywhere;
+}
+
+.message--user .message__text {
+  width: fit-content;
+  max-width: 85%;
+  margin-left: auto;
+  padding: 8px 14px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+  white-space: pre-wrap;
+}
+
+.message__meta {
+  margin-top: 4px;
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
+.message__meta:empty {
+  display: none;
+}
+
+.chat .notice,
+.key,
+.composer {
+  width: 100%;
+  max-width: 832px;
+  margin: 0 auto;
+  padding: 8px 16px;
+}
+
+.chat .notice {
+  color: var(--ink-2);
+}
+
+.key,
+.composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.key {
+  align-items: center;
+}
+
+.key input {
+  flex: 1;
+  height: 40px;
+  padding: 0 12px;
+}
+
+.composer {
+  padding-bottom: 16px;
+}
+
+.composer textarea {
+  flex: 1;
+  min-height: 40px;
+  max-height: 40vh;
+  padding: 8px 12px;
+  resize: none;
+}
+
+/* An answer: the server's HTML of its markdown. */
+.answer:empty::before {
+  content: "…";
+  color: var(--ink-2);
+}
+
+.answer--plain {
+  white-space: pre-wrap;
+}
+
+.answer > :first-child {
+  margin-top: 0;
+}
+
+.answer > :last-child {
+  margin-bottom: 0;
+}
+
+.answer p,
+.answer ul,
+.answer ol,
+.answer pre,
+.answer table,
+.answer blockquote {
+  margin: 0 0 12px;
+}
+
+.answer h1,
+.answer h2,
+.answer h3,
+.answer h4,
+.answer h5,
+.answer h6 {
+  margin: 20px 0 8px;
+  font-size: 1em;
+  line-height: 1.25;
+}
+
+.answer h1 {
+  font-size: 1.5em;
+}
+
+.answer h2 {
+  font-size: 1.3em;
+}
+
+.answer h3 {
+  font-size: 1.15em;
+}
+
+.answer ul,
+.answer ol {
+  padding-left: 24px;
+}
+
+.answer li > input {
+  margin: 0 6px 0 0;
+}
+
+.answer a {
+  color: var(--accent);
+}
+
+.answer code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--code);
+  font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.answer pre {
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--code);
+  overflow-x: auto;
+}
+
+.answer pre code {
+  padding: 0;
+  background: none;
+}
+
+.answer blockquote {
+  padding-left: 12px;
+  border-left: 3px solid var(--line);
+  color: var(--ink-2);
+}
+
+/* A table wider than the answer scrolls inside it. */
+.answer table {
+  display: block;
+  max-width: 100%;
+  border-collapse: collapse;
+  overflow-x: auto;
+}
+
+.answer th,
+.answer td {
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+}
+
+.answer th {
+  background: var(--surface);
+}
+
+.answer hr {
+  margin: 16px 0;
+  border: 0;
+  border-top: 1px solid var(--line);
 }

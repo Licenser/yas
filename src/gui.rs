@@ -7,7 +7,7 @@ mod tests;
 use axum::Router;
 use axum::extract::{Path as Route, State};
 use axum::http::StatusCode;
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use std::borrow::Cow;
@@ -18,11 +18,16 @@ use std::sync::Arc;
 /// The page, which the root address gives.
 const INDEX: &str = "index.html";
 
+/// What a browser may load and run for the page: the server's own files alone.
+const POLICY: &str = "default-src 'self'; frame-ancestors 'none'";
+
 /// The files of the `gui` directory as built in, each with its path there.
 const BUILT_IN: &[(&str, &[u8])] = &[
     ("app.css", include_bytes!("../gui/app.css")),
     ("app.js", include_bytes!("../gui/app.js")),
+    ("chat.js", include_bytes!("../gui/chat.js")),
     (INDEX, include_bytes!("../gui/index.html")),
+    ("server.js", include_bytes!("../gui/server.js")),
 ];
 
 /// Where the page's files come from.
@@ -100,14 +105,17 @@ async fn file(State(files): State<Arc<Files>>, Route(path): Route<String>) -> Re
     served(&files, &path)
 }
 
-/// The file of `files` at `path` under its media type, which a browser asks for anew at each
-/// use; 404 when there is none.
+/// The file of `files` at `path` under its media type and the page's policy, for a browser to
+/// ask for anew at each use; 404 when there is none.
 fn served(files: &Files, path: &str) -> Response {
     match files.read(path) {
         Some(bytes) => {
             let headers = [
                 (CONTENT_TYPE, media_type(path)),
                 (CACHE_CONTROL, "no-cache"),
+                (CONTENT_SECURITY_POLICY, POLICY),
+                // A link in an answer leads to another site, which learns nothing of this one.
+                (REFERRER_POLICY, "no-referrer"),
             ];
             (headers, bytes).into_response()
         }
