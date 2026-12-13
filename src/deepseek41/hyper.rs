@@ -310,8 +310,12 @@ pub fn expand_collapse_and_mix(
 /// larger ones read the projection once for many tokens in a tiled product.
 const PROJECTED_TOKENS: usize = 8;
 
-/// Columns of a token's streams a block of `hyper_post_parts` takes, one a thread.
+/// Columns of a token's streams a block of `hyper_post_parts` takes, one a thread of its
+/// `PART_WARPS` warps.
 const PART_COLUMNS: usize = 128;
+
+/// Most tokens a block of `hyper_post_parts` takes, the kernels' `PART_RUN`.
+const RUN: usize = 96;
 
 /// The sums a part of a token's columns gives besides the projection, as the kernels'
 /// `PART_SQUARES`.
@@ -360,7 +364,8 @@ impl Step<'_> {
             .as_ref()
             .filter(|_| tokens <= PROJECTED_TOKENS)
             .map(|(_, (project, _))| *project);
-        let (collapsed, parts) = self.parts(output, streams, projected)?;
+        let run = run(tokens, projected.is_some());
+        let (collapsed, parts) = self.parts(output, streams, projected, run)?;
         let mixes = match &next {
             None => None,
             // SAFETY: hyper_finish writes each token's coefficients.
@@ -389,14 +394,17 @@ impl Step<'_> {
         tokens
     }
 
-    /// Launches `hyper_post_parts`: the streams expanded by `output`, their collapse not yet
-    /// normalized, and each part's sums, with the streams' product with `projected` when given.
+    /// Launches `hyper_post_parts`, a block taking `run` tokens: the streams expanded by `output`,
+    /// their collapse not yet normalized, and each part's sums, with the streams' product with
+    /// `projected` when given.
     fn parts(
         &self,
         output: Option<&CudaSlice<f32>>,
         streams: &mut CudaSlice<f32>,
         projected: Option<&GpuMatrix>,
+        run: usize,
     ) -> Result<(Buffer<f32>, Parts), GpuError> {
+        assert!((1..=RUN).contains(&run), "a block takes 1 to {RUN} tokens");
         let gpu = self.kernels.gpu;
         let (dim, tokens) = (self.weight.len(), self.tokens());
         let count = dim.div_ceil(PART_COLUMNS);
@@ -408,7 +416,7 @@ impl Step<'_> {
                 gpu.unwritten(tokens * count * stride)?,
             )
         };
-        let [n, count, stride] = [dim, count, stride].map(int);
+        let [n, count, stride, all, run] = [dim, count, stride, tokens, run].map(int);
         let null = 0_u64;
         let mut launch = gpu.launcher(&self.kernels.hyper_post_parts);
         match output {
@@ -421,11 +429,16 @@ impl Step<'_> {
             Some(project) => launch.arg(project),
             None => launch.arg(&null),
         };
-        launch.arg(&mut collapsed).arg(&mut sums).arg(&n);
+        launch
+            .arg(&mut collapsed)
+            .arg(&mut sums)
+            .arg(&n)
+            .arg(&all)
+            .arg(&run);
         let config = LaunchConfig {
             grid_dim: (
                 count.cast_unsigned(),
-                u32::try_from(tokens).expect("tokens fit in u32"),
+                all.cast_unsigned().div_ceil(run.cast_unsigned()),
                 1,
             ),
             block_dim: (
@@ -436,9 +449,9 @@ impl Step<'_> {
             shared_mem_bytes: 0,
         };
         gpu.timed(c"hyper_post_parts", 0, || {
-            // SAFETY: a block reads its token's output, when given, its coefficients and, when
+            // SAFETY: a block reads its tokens' outputs, when given, their coefficients and, when
             // given, its columns of the projection's rows; reads and writes its columns of the
-            // token's streams; and writes them collapsed and its part's sums, which the buffers
+            // tokens' streams; and writes them collapsed and its parts' sums, which the buffers
             // hold.
             unsafe { launch.launch(config) }?;
             Ok(())
@@ -506,6 +519,17 @@ impl Step<'_> {
             Ok(())
         })?;
         Ok((collapsed, mixes))
+    }
+}
+
+/// Tokens a block of `hyper_post_parts` takes in a step of `tokens`: with a projection a quarter
+/// of them, from 4 up to [`RUN`], so that few tokens spread over the GPU and many read the
+/// projection's columns once for many; without, one.
+fn run(tokens: usize, projected: bool) -> usize {
+    if projected {
+        (tokens / 4).clamp(4, RUN)
+    } else {
+        1
     }
 }
 

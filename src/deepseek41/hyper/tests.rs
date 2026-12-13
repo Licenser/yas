@@ -1,4 +1,6 @@
-use super::{HyperConnection, Mix, collapse, expand_and_collapse, expand_collapse_and_mix};
+use super::{
+    HyperConnection, Mix, RUN, Step, collapse, expand_and_collapse, expand_collapse_and_mix,
+};
 use crate::deepseek41::config::Hyper;
 use crate::deepseek41::fixture::{Reference, assert_close, onto};
 use crate::deepseek41::kernels::{COEFFICIENTS, Kernels};
@@ -8,6 +10,7 @@ use crate::gpu::Gpu;
 use crate::matrix::{Matrix, Resident};
 use crate::ops::rms_norm;
 use crate::weights::{Weights, read_in};
+use cudarc::driver::CudaSlice;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use std::ops::Range;
@@ -345,5 +348,118 @@ proptest! {
         };
         assert_close(&GPU.download(&gpu_streams).unwrap(), &want_streams, 1e-5, "streams");
         assert_close(&GPU.download(&collapsed).unwrap(), &want_collapsed, 1e-4, "collapsed");
+    }
+}
+
+/// Where the bits of `got` first differ from those of `want`, none when they are the same.
+fn differs(got: &[f32], want: &[f32]) -> Option<usize> {
+    assert_eq!(got.len(), want.len(), "as many values");
+    got.iter()
+        .zip(want)
+        .position(|(got, want)| got.to_bits() != want.to_bits())
+}
+
+/// A hyper-connection on [`GPU`] that projects streams of `width` floats by `project`.
+fn hyper_on_gpu(
+    project: &[f32],
+    base: Vec<f32>,
+    scale: [f32; 3],
+    width: usize,
+) -> HyperConnection<'static> {
+    let shape = [width as u64, COEFFICIENTS as u64];
+    let bytes = bytes(project);
+    let project = Matrix::new(GgmlType::F32, &shape, &bytes).unwrap();
+    let project = Weights::Host(Resident::copy(project));
+    let mut hyper = HyperConnection::new(project, base, scale, &SIZES, 1e-6);
+    onto(hyper.weights_mut(), &GPU);
+    hyper
+}
+
+/// Steps of more tokens than one block of the collapsing kernel takes, each with the hyper-connection
+/// that mixes its new streams, and the tokens a block takes.
+fn projected_steps() -> impl Strategy<Value = (Expansion, usize)> {
+    (
+        9_usize..40,
+        prop::sample::select(vec![7_usize, 64, 300]),
+        any::<bool>(),
+        1..=RUN,
+    )
+        .prop_flat_map(|(tokens, dim, added, run)| {
+            (
+                vec(-10.0_f32..10.0, tokens * COPIES * dim),
+                vec(0.01_f32..2.0, tokens * COEFFICIENTS),
+                vec(-10.0_f32..10.0, tokens * dim),
+                vec(-2.0_f32..2.0, dim),
+                vec(-0.05_f32..0.05, COEFFICIENTS * COPIES * dim),
+                vec(-1.0_f32..1.0, COEFFICIENTS),
+                [0.0_f32..2.0, 0.0_f32..2.0, 0.0_f32..2.0],
+            )
+                .prop_map(
+                    move |(streams, coefficients, outputs, weight, project, base, scale)| {
+                        let next = Some((project, base, scale));
+                        let step = Expansion {
+                            dim,
+                            streams,
+                            coefficients,
+                            outputs,
+                            weight,
+                            added,
+                            next,
+                        };
+                        (step, run)
+                    },
+                )
+        })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(8))]
+
+    /// The collapsing kernel projects the new streams of a step of many tokens, a block taking
+    /// `run` of them: the streams and collapse are the bits of the separate product's step, the
+    /// coefficients the same to rounding, and every output the bits of each token stepped alone.
+    #[test]
+    fn many_tokens_project_as_they_collapse((case, run) in projected_steps()) {
+        let Expansion { dim, streams, coefficients, outputs, weight, added, next } = case;
+        let (project, base, scale) = next.expect("a next hyper-connection");
+        let (eps, tokens) = (1e-6, coefficients.len() / COEFFICIENTS);
+        let hyper = hyper_on_gpu(&project, base, scale, COPIES * dim);
+        let up = |values: &[f32]| GPU.upload(values).unwrap();
+        let (gpu_outputs, gpu_coefficients, gpu_weight) = (up(&outputs), up(&coefficients), up(&weight));
+        let output = added.then_some(&*gpu_outputs);
+        let mut apart = up(&streams);
+        let (collapsed_apart, mixes_apart) = expand_collapse_and_mix(
+            &KERNELS, output, &mut apart, &gpu_coefficients, &gpu_weight, eps, &hyper,
+        )
+        .unwrap();
+        let step = Step { kernels: &KERNELS, coefficients: &gpu_coefficients, weight: &gpu_weight, eps };
+        let (project, constants) = hyper.on_gpu(&KERNELS);
+        let mut inside = up(&streams);
+        let (collapsed, parts) = step.parts(output, &mut inside, Some(project), run).unwrap();
+        // SAFETY: hyper_finish writes each token's coefficients.
+        let mixes = unsafe { GPU.unwritten(tokens * COEFFICIENTS) }.unwrap();
+        let (collapsed, mixes) =
+            step.finish(&parts, collapsed, Some(mixes), Some((&hyper, constants))).unwrap();
+        let down = |values: &CudaSlice<f32>| GPU.download(values).unwrap();
+        let (inside, collapsed, mixes) = (down(&inside), down(&collapsed), down(&mixes.unwrap()));
+        prop_assert_eq!(differs(&inside, &down(&apart)), None, "streams");
+        prop_assert_eq!(differs(&collapsed, &down(&collapsed_apart)), None, "collapsed");
+        assert_close(&mixes, &down(&mixes_apart), 1e-5, "mixes");
+        let width = COPIES * dim;
+        for token in 0..tokens {
+            let mut alone = up(&streams[token * width..(token + 1) * width]);
+            let outputs = up(&outputs[token * dim..(token + 1) * dim]);
+            let output = added.then_some(&*outputs);
+            let coefficients = up(&coefficients[token * COEFFICIENTS..(token + 1) * COEFFICIENTS]);
+            let (collapsed_alone, mixes_alone) = expand_collapse_and_mix(
+                &KERNELS, output, &mut alone, &coefficients, &gpu_weight, eps, &hyper,
+            )
+            .unwrap();
+            let of = |values: &[f32], each: usize| values[token * each..(token + 1) * each].to_vec();
+            let alone = [&down(&alone), &down(&collapsed_alone), &down(&mixes_alone)];
+            prop_assert_eq!(differs(&of(&inside, width), alone[0]), None, "streams of {}", token);
+            prop_assert_eq!(differs(&of(&collapsed, dim), alone[1]), None, "collapse of {}", token);
+            prop_assert_eq!(differs(&of(&mixes, COEFFICIENTS), alone[2]), None, "mixes of {}", token);
+        }
     }
 }
