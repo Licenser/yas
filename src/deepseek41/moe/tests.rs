@@ -765,11 +765,12 @@ fn experts_copied_over_another_copy_run_as_held_on_the_gpu() {
     assert_close(&GPU.download(&got).unwrap(), &want, 1e-5, "copied over");
 }
 
-/// Grouped experts of a type the GPU multiplies in f16 give the outputs of their decoded matrices
-/// on the host, within the rounding of their tokens and weights to f16.
+/// Grouped experts of a type the GPU multiplies a whole block at a time in int8 give the outputs
+/// of their decoded matrices on the host, within the rounding of their tokens to int8: 2% of the
+/// outputs' norm, where losing one token's outputs of the 40 leaves them 16% off.
 #[test]
-fn grouped_experts_in_f16_give_the_outputs_of_their_decoded_matrices() {
-    assert!(GPU.halves(GgmlType::IQ1_M), "IQ1_M multiplies in f16");
+fn grouped_experts_in_int8_give_the_outputs_of_their_decoded_matrices() {
+    assert!(!GPU.halves(GgmlType::IQ1_M), "IQ1_M multiplies in int8");
     let kernels = Kernels::new(&GPU).unwrap();
     let mut rng = StdRng::seed_from_u64(10);
     let tokens = 40;
@@ -797,7 +798,12 @@ fn grouped_experts_in_f16_give_the_outputs_of_their_decoded_matrices() {
         .unwrap();
     let (got, shared) = (GPU.download(&got).unwrap(), GPU.download(&shared).unwrap());
     let got: Vec<f32> = got.iter().zip(&shared).map(|(g, s)| g - s).collect();
-    assert_close(&got, &want, 1e-3, "routed experts");
+    let norm = |values: &mut dyn Iterator<Item = f32>| {
+        values.map(|v| f64::from(v).powi(2)).sum::<f64>().sqrt()
+    };
+    let off =
+        norm(&mut got.iter().zip(&want).map(|(g, w)| g - w)) / norm(&mut want.iter().copied());
+    assert!(off <= 0.02, "routed experts off by {off} of their norm");
 }
 
 /// `moe` with its router, its shared expert and its routed experts on the GPU, but the routed

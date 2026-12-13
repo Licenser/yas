@@ -1274,9 +1274,9 @@ impl Gpu {
     }
 
     /// Whether [`Gpu::grouped_half_products`] outruns [`Gpu::grouped_products`] on matrices of
-    /// `kind`.
+    /// `kind`: the int8 kernels of [`WHOLE_KERNELS`] outrun the f16 ones on their types.
     pub(crate) fn halves(&self, kind: GgmlType) -> bool {
-        self.half_kernels.iter().any(|k| k.kind == kind)
+        self.whole_kernel(kind).is_none() && self.half_kernels.iter().any(|k| k.kind == kind)
     }
 
     /// The tokens of `x`, each `cols` values, as the grouped kernels read them, in f16 where
