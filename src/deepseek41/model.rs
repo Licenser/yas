@@ -523,8 +523,8 @@ impl<'t> Tapping<'t> {
 /// all of them run.
 const PREFETCH_TOKENS: usize = 1024;
 
-/// Passes of up to this many tokens run untracked and through graphs: a single token's, and a
-/// step's with its drafts.
+/// Passes of up to this many tokens run untracked, through graphs and with the crew awake: a single
+/// token's, and a step's with its drafts.
 const UNTRACKED_TOKENS: usize = 8;
 
 /// The share of a layer's streamed experts copied ahead of it, the hottest by the profile; the
@@ -1889,8 +1889,8 @@ impl<'a> Model<'a> {
         (sequence.memory).keep_recent(marked && tokens.len() <= KEPT_TOKENS);
         let x = match &self.on_gpu {
             Some(on_gpu) => {
-                // A single token's layers ask the crew for their host experts in quick succession.
-                let _awake = (tokens.len() == 1).then(|| crew().awake());
+                // A few tokens' layers ask the crew for their host experts in quick succession.
+                let _awake = (tokens.len() <= UNTRACKED_TOKENS).then(|| crew().awake());
                 let hashes = hashes.as_ref();
                 (self.run_on_gpu(on_gpu, tokens, hashes, sequence, ahead, rows, tapping))
                     .expect("the GPU runs the blocks")
