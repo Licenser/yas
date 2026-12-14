@@ -326,6 +326,38 @@ fn a_sequence_goes_back_to_the_last_of_its_latest_marks_at_or_before_a_position(
     assert_eq!(back(2), Some(Position(2)), "the earliest mark kept");
 }
 
+/// A sequence drops its latest mark only at the position asked for, and then goes back to the
+/// marks before it; it tells the position of its next token throughout.
+#[test]
+fn a_sequence_drops_its_latest_mark_and_keeps_the_earlier_ones() {
+    let tiny = Reference::open("tiny.gguf");
+    let readers = Readers::default();
+    let model = Model::load(tiny.gguf(), tiny.config(), &[], readers, WHOLE, None).unwrap();
+    let tokens = tokens(&Reference::open("model.gguf"));
+    let mut sequence = model.sequence();
+    assert_eq!(sequence.next(), Position(0));
+    model.forward(&tokens[..2], &mut sequence);
+    model.mark(&mut sequence).unwrap();
+    model.forward(&tokens[2..5], &mut sequence);
+    assert_eq!(sequence.next(), Position(5));
+    assert!(model.mark(&mut sequence).unwrap(), "a new mark");
+    assert!(!model.mark(&mut sequence).unwrap(), "one mark a position");
+    model.unmark(&mut sequence, Position(4));
+    model.forward(&tokens[5..7], &mut sequence);
+    assert_eq!(
+        model.rewind(&mut sequence, Position(6)).unwrap(),
+        Some(Position(5)),
+        "a mark at another position stays"
+    );
+    model.unmark(&mut sequence, Position(5));
+    assert_eq!(
+        model.rewind(&mut sequence, Position(6)).unwrap(),
+        Some(Position(2)),
+        "the mark before the dropped one"
+    );
+    assert_eq!(sequence.next(), Position(2));
+}
+
 /// A sequence taken back to a mark goes on as one that stopped there: whatever it read past the
 /// mark, the rest of its tokens gets the logits of a sequence that read them once, and gets them
 /// again from the same mark.

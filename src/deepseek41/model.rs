@@ -947,6 +947,14 @@ pub struct Sequence {
     marks: Vec<Mark>,
 }
 
+impl Sequence {
+    /// The position of the sequence's next token.
+    #[must_use]
+    pub const fn next(&self) -> Position {
+        self.next
+    }
+}
+
 /// How many marks a sequence keeps: its latest.
 const MARKS: usize = 3;
 
@@ -1304,16 +1312,16 @@ impl<'a> Model<'a> {
         }
     }
 
-    /// Marks where `sequence` stands between two chunks, to go back to. A sequence keeps its
-    /// `MARKS` latest marks, each at a position of its own.
+    /// Marks where `sequence` stands between two chunks, to go back to, and gives whether it made
+    /// a mark there: a sequence keeps its `MARKS` latest marks, each at a position of its own.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot hold the mark; the sequence goes on without it.
-    pub fn mark(&self, sequence: &mut Sequence) -> Result<(), GpuError> {
+    pub fn mark(&self, sequence: &mut Sequence) -> Result<bool, GpuError> {
         let at = sequence.next;
         if sequence.marks.last().is_some_and(|mark| mark.at == at) {
-            return Ok(());
+            return Ok(false);
         }
         // The earliest leaves first: the GPU's room counts `MARKS` of them.
         if sequence.marks.len() == MARKS {
@@ -1326,7 +1334,14 @@ impl<'a> Model<'a> {
             lookback,
             memory,
         });
-        Ok(())
+        Ok(true)
+    }
+
+    /// Drops the latest mark of `sequence` when it stands at `at`.
+    pub fn unmark(&self, sequence: &mut Sequence, at: Position) {
+        if sequence.marks.last().is_some_and(|mark| mark.at == at) {
+            sequence.marks.pop();
+        }
     }
 
     /// Takes `sequence` back to its last mark at or before `to`, without what it read since and
