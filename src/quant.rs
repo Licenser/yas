@@ -52,6 +52,7 @@ pub fn decoder(kind: GgmlType) -> Option<Decode> {
         GgmlType::IQ3_XXS => |bytes, out| each(bytes, out, iq3_xxs),
         GgmlType::IQ1_S => |bytes, out| each(bytes, out, iq1_s),
         GgmlType::IQ3_S => |bytes, out| each(bytes, out, iq3_s),
+        GgmlType::IQ2_S => |bytes, out| each(bytes, out, iq2_s),
         _ => return None,
     })
 }
@@ -316,6 +317,24 @@ fn iq3_s(block: &[u8; 110], out: &mut [f32; 256]) {
             let grid = |k: usize| u64::from(grids::IQ3S_GRID[index(k)]);
             let grid = grid(0) | grid(1) << 32;
             signed_grid(eight, db, grid, block[74 + 4 * ib + l]);
+        }
+    }
+}
+
+/// `d: f16, qs: [u8; 32], signs: [u8; 32], qh: [u8; 8], scales: [u8; 8]`: per 8 values a 10-bit
+/// grid index, its low byte in `qs` and two bits in `qh`, and a byte of signs.
+fn iq2_s(block: &[u8; 82], out: &mut [f32; 256]) {
+    let d = f16_at(block, 0);
+    for (ib, values) in out.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+        let (qh, scales) = (u16::from(block[66 + ib]), block[74 + ib]);
+        let db = [
+            d * (0.5 + f32::from(scales & 0xF)) * 0.25,
+            d * (0.5 + f32::from(scales >> 4)) * 0.25,
+        ];
+        for (l, eight) in values.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            let index = u16::from(block[2 + 4 * ib + l]) | (((qh >> (2 * l)) & 3) << 8);
+            let grid = grids::IQ2S_GRID[usize::from(index)];
+            signed_grid(eight, db[l / 2], grid, block[34 + 4 * ib + l]);
         }
     }
 }
