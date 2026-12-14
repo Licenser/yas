@@ -1148,12 +1148,12 @@ __device__ __forceinline__ int single_lanes(int cols) {
     return steps < 32 && (steps & (steps - 1)) == 0 ? steps : 32;
 }
 
-// Block of `Levels::ROWS` warps, `single_lanes` lanes a row: the products of the matrix's rows with one
+// Block `block` of `Levels::ROWS` warps, `single_lanes` lanes a row: the products of the matrix's rows with one
 // token's int8 row `x`, into `out`. Each lane decodes 64 columns a step, every `single_lanes`th step, and adds
 // their levels' dot product with the token's, a scale's worth at a time, times both scales.
 template <typename Levels>
 __device__ __forceinline__ void single_products(const typename Levels::Block* w, const uint8_t* x, float* out,
-                                                int rows, int cols) {
+                                                int rows, int cols, int block) {
     constexpr int SCALE = Levels::SCALE, SCALES = 64 / SCALE;
     // The IQ types read few weight bytes a level, so the token's levels come from shared memory.
     constexpr bool STAGE = HasDots<Levels>::value;
@@ -1168,7 +1168,7 @@ __device__ __forceinline__ void single_products(const typename Levels::Block* w,
         __syncthreads();
     }
     const int lanes = single_lanes(cols), lane = threadIdx.x % lanes;
-    const int row = (blockIdx.x * Levels::ROWS + threadIdx.x / 32) * (32 / lanes) + threadIdx.x % 32 / lanes;
+    const int row = (block * Levels::ROWS + threadIdx.x / 32) * (32 / lanes) + threadIdx.x % 32 / lanes;
     const typename Levels::Block* blocks = w + static_cast<size_t>(row) * (cols / Levels::VALUES);
     const float* x_scales = reinterpret_cast<const float*>(x + cols);
     const float* x_sums = x_scales + cols / 32;
@@ -1374,14 +1374,23 @@ struct Matrices {
     }
 };
 
+// The matrices of a launch of the single-token kernels that read one int8 row, each into its own floats, taken by
+// value: matrix `m` takes the blocks from `first[m]` on, an unused one none.
+struct OneRow {
+    const void* at[MOST_MATRICES];
+    float* out[MOST_MATRICES];
+    int rows[MOST_MATRICES];
+    int first[MOST_MATRICES];
+};
+
 // The grouped single-token kernel multiplies matrix `blockIdx.y` with the int8 row `blockIdx.y * x_stride` bytes
 // into `x`, into its `rows` floats of `out`, a matrix's after another's; the picked one goes over its `count` picks
 // once a run of `span` matrices of `table`, pick `p` of run `r` taking the matrix `picks[p]` names in its run and the
-// int8 row `p * x_stride` bytes into `x`.
+// int8 row `p * x_stride` bytes into `x`; the one-row one multiplies each matrix of `matrices` with the int8 row `x`.
 #define SINGLE_PRODUCTS(name, Levels)                                                                            \
     extern "C" __global__ void __launch_bounds__(Levels::ROWS * 32)                                              \
         int8_##name##_1(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols) {              \
-        single_products<Levels>(w, x, out, rows, cols);                                                          \
+        single_products<Levels>(w, x, out, rows, cols, blockIdx.x);                                              \
     }                                                                                                            \
     extern "C" __global__ void __launch_bounds__(Levels::ROWS * 32)                                              \
         int8_grouped_##name##_1(Matrices matrices, const uint8_t* x, float* out, int rows, int cols,             \
@@ -1389,14 +1398,31 @@ struct Matrices {
         const int m = blockIdx.y;                                                                                \
         const auto* w = static_cast<const Levels::Block*>(matrices.pick(m));                                     \
         single_products<Levels>(w, x + static_cast<size_t>(m) * x_stride, out + static_cast<size_t>(m) * rows,   \
-                                rows, cols);                                                                     \
+                                rows, cols, blockIdx.x);                                                         \
     }                                                                                                            \
     extern "C" __global__ void __launch_bounds__(Levels::ROWS * 32)                                              \
         int8_picked_##name##_1(const Levels::Block* const* table, const unsigned* picks, const uint8_t* x,       \
                                float* out, int rows, int cols, int x_stride, int count, int span) {              \
         const int m = blockIdx.y, pick = m % count;                                                              \
         single_products<Levels>(table[m / count * span + picks[pick]], x + static_cast<size_t>(pick) * x_stride, \
-                                out + static_cast<size_t>(m) * rows, rows, cols);                                \
+                                out + static_cast<size_t>(m) * rows, rows, cols, blockIdx.x);                    \
+    }                                                                                                            \
+    extern "C" __global__ void __launch_bounds__(Levels::ROWS * 32)                                              \
+        int8_one_row_##name##_1(OneRow matrices, const uint8_t* x, int cols) {                                   \
+        const int block = blockIdx.x;                                                                            \
+        const void* w = matrices.at[0];                                                                          \
+        float* out = matrices.out[0];                                                                            \
+        int rows = matrices.rows[0], first = 0;                                                                  \
+        /* Selects keep the struct in the parameter bank. */                                                     \
+        _Pragma("unroll") for (int i = 1; i < MOST_MATRICES; ++i) {                                              \
+            const bool here = block >= matrices.first[i];                                                        \
+            w = here ? matrices.at[i] : w;                                                                       \
+            out = here ? matrices.out[i] : out;                                                                  \
+            rows = here ? matrices.rows[i] : rows;                                                               \
+            first = here ? matrices.first[i] : first;                                                            \
+        }                                                                                                        \
+        __builtin_assume(__isGlobal(w));                                                                         \
+        single_products<Levels>(static_cast<const Levels::Block*>(w), x, out, rows, cols, block - first);        \
     }
 
 SINGLE_PRODUCTS(iq2_xxs, Iq2XxsLevels)

@@ -3,7 +3,7 @@
 
 use crate::delta::{self, Delta, DeltaState, DeltaWeights};
 use crate::gguf::{Gguf, TensorRef};
-use crate::gpu::{Arena, Buffer, Bytes, Gpu, GpuError, Graph, Tokens, int8_row_bytes};
+use crate::gpu::{Arena, Buffer, Bytes, Gpu, GpuError, GpuMatrix, Graph, Tokens, int8_row_bytes};
 use crate::index::{IndexHeads, MOST_SCORES, Seen};
 use crate::matrix::{Matrix, MatrixError};
 use crate::ngram::{Before, HashTables, Lookback, NgramHash, NgramRules};
@@ -841,11 +841,10 @@ impl<'a> Model<'a> {
                 },
                 LayerState::Delta(state),
             ) => {
-                let projected = projection.apply_on_gpu(gpu, with_rows(x, x_rows))?;
-                let gates = gates.apply_on_gpu(gpu, with_rows(x, x_rows))?;
+                let [projected, gated] = self.products([projection, gates], x, x_rows)?;
                 let y = self
                     .delta
-                    .forward(weights, &projected, &gates, tokens, state)?;
+                    .forward(weights, &projected, &gated, tokens, state)?;
                 out.apply_on_gpu(gpu, &*y)
             }
             (Mix::Attention(weights), LayerState::Attention(rows)) => {
@@ -884,9 +883,7 @@ impl<'a> Model<'a> {
         let a = &self.config.attention;
         let hd = a.head_dim;
         let mask = self.index(indexer, x, index_keys, blocks, start)?;
-        let full = q.apply_on_gpu(gpu, with_rows(x, x_rows))?;
-        let new_keys = k.apply_on_gpu(gpu, with_rows(x, x_rows))?;
-        let new_values = v.apply_on_gpu(gpu, with_rows(x, x_rows))?;
+        let [full, new_keys, new_values] = self.products([q, k, v], x, x_rows)?;
         let prepare = |norm, rope_dim| Prepare {
             norm,
             rope_dim,
@@ -948,6 +945,37 @@ impl<'a> Model<'a> {
             mask.as_ref(),
         )?;
         out.apply_on_gpu(gpu, &*attended)
+    }
+
+    /// The products of the tokens of `x` with each of `matrices`, which all read them: one launch
+    /// for a single token that all multiply from its int8 row, else a launch each.
+    fn products<const N: usize>(
+        &self,
+        matrices: [&Weights; N],
+        x: &CudaSlice<f32>,
+        x_rows: Option<&CudaSlice<u8>>,
+    ) -> Result<[Buffer<f32>; N], GpuError> {
+        let gpu = self.gpu;
+        let on: Option<Vec<&GpuMatrix>> = matrices.iter().map(|w| w.matrix_on(gpu)).collect();
+        let single = matrices.first().is_some_and(|w| x.len() == w.cols());
+        let together = (x_rows.zip(on)).filter(|(_, on)| single && gpu.multiplies_one_row(on));
+        let mut outs = Vec::with_capacity(N);
+        if let Some((rows, on)) = together {
+            for matrix in &on {
+                // SAFETY: the launch below writes every product.
+                outs.push(unsafe { gpu.unwritten::<f32>(matrix.rows()) }?);
+            }
+            let mut each: Vec<&mut CudaSlice<f32>> =
+                outs.iter_mut().map(|out| &mut **out).collect();
+            gpu.one_row_int8_products(&on, rows, &mut each)?;
+        } else {
+            for matrix in matrices {
+                outs.push(matrix.apply_on_gpu(gpu, with_rows(x, x_rows))?);
+            }
+        }
+        Ok(outs
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("an output for each matrix")))
     }
 
     /// The int8 rows of `x` where each of `matrices`, which all read it, multiplies its tokens
