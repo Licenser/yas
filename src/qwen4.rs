@@ -2,3 +2,4 @@
 //! routed experts and an embedding of hashed n-grams.
 
 pub mod config;
+pub mod kernels;

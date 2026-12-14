@@ -1,0 +1,375 @@
+use super::{HeadsIn, Kernels, Prepare};
+use crate::deepseek41::fixture::assert_close;
+use crate::gpu::Gpu;
+use half::f16;
+use std::sync::LazyLock;
+
+static GPU: LazyLock<Gpu> = LazyLock::new(|| Gpu::new(Gpu::roomiest().unwrap()).unwrap());
+static KERNELS: LazyLock<Kernels<'static>> = LazyLock::new(|| Kernels::new(&GPU).unwrap());
+
+/// `n` values in [-scale, scale) from `seed`, the same every run.
+fn values(seed: u64, n: usize, scale: f32) -> Vec<f32> {
+    let mut state = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+    (0..n)
+        .map(|_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            #[allow(clippy::cast_precision_loss)]
+            let unit = (state >> 40) as f32 / (1u64 << 24) as f32;
+            (2.0 * unit - 1.0) * scale
+        })
+        .collect()
+}
+
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+fn silu(x: f32) -> f32 {
+    x * sigmoid(x)
+}
+
+/// `x` scaled to a root mean square of one, then by `weight`.
+fn norm(x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
+    #[allow(clippy::cast_precision_loss)]
+    let mean = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
+    let scale = 1.0 / (mean + eps).sqrt();
+    x.iter().zip(weight).map(|(v, w)| v * scale * w).collect()
+}
+
+fn floats(buffer: &cudarc::driver::CudaSlice<f32>) -> Vec<f32> {
+    GPU.download(buffer).unwrap()
+}
+
+/// A hyper-connection's read normalizes each stream by its own part of the weight, squeezes the
+/// bottleneck through silu over the copies, and averages the gated streams; its write adds the
+/// output to each stream weighted by twice the sigmoid of the stream's injection over the copies.
+#[test]
+fn hyper_connections_read_and_write_as_on_the_host() {
+    let (tokens, copies, dim, rank) = (3, 4, 64, 8);
+    let stride = rank + copies;
+    let streams = values(1, tokens * copies * dim, 3.0);
+    let weight = values(2, copies * dim, 1.5);
+    let projected = values(3, tokens * stride, 6.0);
+    let gates = values(4, tokens * copies * dim, 4.0);
+    let out = values(5, tokens * dim, 2.0);
+
+    let mut normed = Vec::new();
+    for (row, stream) in streams.chunks_exact(dim).enumerate() {
+        normed.extend(norm(stream, &weight[row % copies * dim..][..dim], 1e-6));
+    }
+    let got = KERNELS
+        .group_norm(
+            &GPU.upload(&streams).unwrap(),
+            &GPU.upload(&weight).unwrap(),
+            dim,
+            1e-6,
+        )
+        .unwrap();
+    assert_close(&floats(&got), &normed, 1e-5, "normed streams");
+
+    #[allow(clippy::cast_precision_loss)]
+    let low: Vec<f32> = (0..tokens * rank)
+        .map(|i| silu(projected[i / rank * stride + i % rank] / copies as f32))
+        .collect();
+    let projected_on = GPU.upload(&projected).unwrap();
+    let got = KERNELS
+        .hyper_low(&projected_on, stride, rank, copies)
+        .unwrap();
+    assert_close(&floats(&got), &low, 1e-5, "bottleneck");
+
+    let mut mixed = vec![0.0; tokens * dim];
+    for t in 0..tokens {
+        for j in 0..dim {
+            let sum: f32 = (0..copies)
+                .map(|c| {
+                    let at = (t * copies + c) * dim + j;
+                    normed[at] * sigmoid(gates[at])
+                })
+                .sum();
+            #[allow(clippy::cast_precision_loss)]
+            let mean = sum / copies as f32;
+            mixed[t * dim + j] = mean;
+        }
+    }
+    let normed_on = GPU.upload(&normed).unwrap();
+    let got = KERNELS
+        .hyper_mix(&normed_on, &GPU.upload(&gates).unwrap(), dim, copies)
+        .unwrap();
+    assert_close(&floats(&got), &mixed, 1e-5, "mixed");
+
+    let mut written = streams.clone();
+    for (i, value) in written.iter_mut().enumerate() {
+        let (t, c) = (i / (copies * dim), i / dim % copies);
+        #[allow(clippy::cast_precision_loss)]
+        let weight = 2.0 * sigmoid(projected[t * stride + rank + c] / copies as f32);
+        *value += out[t * dim + i % dim] * weight;
+    }
+    let mut got = GPU.upload(&streams).unwrap();
+    let out_on = GPU.upload(&out).unwrap();
+    KERNELS
+        .hyper_write(&mut got, &out_on, &projected_on, rank, copies)
+        .unwrap();
+    assert_close(&floats(&got), &written, 1e-5, "written");
+}
+
+/// The host's query or key head: normed, then its first `rope_dim` values turned as halves apart
+/// by `position` with the angles of `base`.
+fn prepared(head: &[f32], weight: &[f32], rope_dim: usize, base: f32, position: usize) -> Vec<f32> {
+    let mut out = norm(head, weight, 1e-6);
+    let half = rope_dim / 2;
+    for i in 0..half {
+        #[allow(clippy::cast_precision_loss)]
+        let theta = position as f64 * f64::from(base).powf(-2.0 * i as f64 / rope_dim as f64);
+        let (sin, cos) = theta.sin_cos();
+        let (a, b) = (f64::from(out[i]), f64::from(out[i + half]));
+        #[allow(clippy::cast_possible_truncation)]
+        let turned = [(a * cos - b * sin) as f32, (a * sin + b * cos) as f32];
+        [out[i], out[i + half]] = turned;
+    }
+    out
+}
+
+/// Heads taken from a strided layout are normed and turned by their positions into their rows.
+#[test]
+fn heads_are_normed_and_turned_into_their_rows() {
+    let (tokens, heads, dim, rope_dim, start) = (3, 4, 64, 16, 5);
+    let from = values(6, tokens * heads * 2 * dim, 2.0);
+    let weight = values(7, dim, 1.5);
+    let mut want = vec![0.0; (start + tokens) * heads * dim];
+    for t in 0..tokens {
+        for h in 0..heads {
+            let head = &from[(t * heads + h) * 2 * dim..][..dim];
+            let row = prepared(head, &weight, rope_dim, 1e4, start + t);
+            want[((start + t) * heads + h) * dim..][..dim].copy_from_slice(&row);
+        }
+    }
+    let mut got = GPU.upload(&vec![0.0_f32; want.len()]).unwrap();
+    let weight_on = GPU.upload(&weight).unwrap();
+    let prepare = Prepare {
+        norm: Some(&weight_on),
+        rope_dim,
+        rope_base: 1e4,
+        eps: 1e-6,
+    };
+    let layout = HeadsIn {
+        stride: 2 * dim,
+        offset: 0,
+        heads,
+    };
+    KERNELS
+        .prepare_heads(
+            &GPU.upload(&from).unwrap(),
+            layout,
+            prepare,
+            &mut got,
+            dim,
+            start,
+            tokens,
+        )
+        .unwrap();
+    assert_close(&floats(&got), &want, 2e-5, "prepared heads");
+}
+
+/// Each query attends over the rows up to its own position, its group's key head, and its output
+/// is gated by the sigmoid of its gate.
+#[test]
+fn queries_attend_over_the_rows_up_to_their_own() {
+    let (tokens, heads, kv_heads, dim, start) = (3, 4, 2, 64, 4);
+    let rows = start + tokens;
+    let queries = values(8, tokens * heads * dim, 1.0);
+    let keys = values(9, rows * kv_heads * dim, 1.0);
+    let cache = values(10, rows * kv_heads * dim, 1.0);
+    let gates = values(11, tokens * heads * 2 * dim, 3.0);
+    #[allow(clippy::cast_precision_loss)]
+    let scale = 1.0 / (dim as f32).sqrt();
+    let mut want = vec![0.0; tokens * heads * dim];
+    for t in 0..tokens {
+        for h in 0..heads {
+            let kv = h / (heads / kv_heads);
+            let query = &queries[(t * heads + h) * dim..][..dim];
+            let scores: Vec<f32> = (0..=start + t)
+                .map(|r| {
+                    let key = &keys[(r * kv_heads + kv) * dim..][..dim];
+                    query.iter().zip(key).map(|(q, k)| q * k).sum::<f32>() * scale
+                })
+                .collect();
+            let most = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let weights: Vec<f32> = scores.iter().map(|s| (s - most).exp()).collect();
+            let total: f32 = weights.iter().sum();
+            for d in 0..dim {
+                let sum: f32 = (weights.iter().enumerate())
+                    .map(|(r, w)| w * cache[(r * kv_heads + kv) * dim + d])
+                    .sum();
+                let gate = gates[(t * heads + h) * 2 * dim + dim + d];
+                want[(t * heads + h) * dim + d] = sum / total * sigmoid(gate);
+            }
+        }
+    }
+    let layout = HeadsIn {
+        stride: 2 * dim,
+        offset: dim,
+        heads,
+    };
+    let got = KERNELS
+        .attend(
+            &GPU.upload(&queries).unwrap(),
+            &GPU.upload(&keys).unwrap(),
+            &GPU.upload(&cache).unwrap(),
+            &GPU.upload(&gates).unwrap(),
+            layout,
+            kv_heads,
+            dim,
+            start,
+        )
+        .unwrap();
+    assert_close(&floats(&got), &want, 1e-5, "attended");
+}
+
+/// The shared expert's output adds gated by the sigmoid of the token's product with the weight.
+#[test]
+fn the_shared_expert_adds_by_its_gate() {
+    let (tokens, dim) = (3, 300);
+    let (out, shared, x, weight) = (
+        values(12, tokens * dim, 1.0),
+        values(13, tokens * dim, 1.0),
+        values(14, tokens * dim, 1.0),
+        values(15, dim, 0.2),
+    );
+    let mut want = out.clone();
+    for t in 0..tokens {
+        let dot: f32 = x[t * dim..][..dim]
+            .iter()
+            .zip(&weight)
+            .map(|(a, b)| a * b)
+            .sum();
+        for j in 0..dim {
+            want[t * dim + j] += sigmoid(dot) * shared[t * dim + j];
+        }
+    }
+    let mut got = GPU.upload(&out).unwrap();
+    let [shared, x, weight] = [&shared, &x, &weight].map(|v| GPU.upload(v).unwrap());
+    KERNELS.add_gated(&mut got, &shared, &x, &weight).unwrap();
+    assert_close(&floats(&got), &want, 1e-5, "gated sum");
+}
+
+/// The host's per-layer embedding over `tokens` tokens after `history`: returns the streams it
+/// leaves and the history after them.
+#[allow(clippy::too_many_arguments)]
+fn ple_on_host(
+    streams: &[f32],
+    keys: &[f32],
+    values: &[f32],
+    norms: [&[f32]; 3],
+    conv: &[f32],
+    history: &[f32],
+    (copies, dim, taps, dilation): (usize, usize, usize, usize),
+) -> (Vec<f32>, Vec<f32>) {
+    let width = copies * dim;
+    let tokens = streams.len() / width;
+    let (mut gated, mut normed) = (Vec::new(), Vec::new());
+    for t in 0..tokens {
+        let value = &values[t * dim..][..dim];
+        for c in 0..copies {
+            let at = (t * copies + c) * dim;
+            let key = norm(&keys[at..][..dim], &norms[0][c * dim..][..dim], 1e-6);
+            let query = norm(&streams[at..][..dim], &norms[1][c * dim..][..dim], 1e-6);
+            #[allow(clippy::cast_precision_loss)]
+            let s = key.iter().zip(&query).map(|(k, q)| k * q).sum::<f32>() / (dim as f32).sqrt();
+            let gate = sigmoid(s.signum() * s.abs().max(1e-6).sqrt());
+            let row: Vec<f32> = value.iter().map(|v| v * gate).collect();
+            normed.extend(norm(&row, &norms[2][c * dim..][..dim], 1e-6));
+            gated.extend(row);
+        }
+    }
+    let rows: Vec<&[f32]> = history
+        .chunks_exact(width)
+        .chain(normed.chunks_exact(width))
+        .collect();
+    let held = history.len() / width;
+    let mut out = streams.to_vec();
+    for t in 0..tokens {
+        for ch in 0..width {
+            let sum: f32 = (0..taps)
+                .map(|k| conv[ch * taps + k] * rows[held + t - (taps - 1 - k) * dilation][ch])
+                .sum();
+            out[t * width + ch] += gated[t * width + ch] + silu(sum);
+        }
+    }
+    let after = rows[rows.len() - held..].concat();
+    (out, after)
+}
+
+/// The per-layer embedding gates each stream by how far its normed key matches the normed stream,
+/// and adds the gated value and the silu of a dilated convolution over the normed gated rows; two
+/// chunks give what one gives, the history carrying the rows between them.
+#[test]
+fn the_per_layer_embedding_adds_as_on_the_host_across_chunks() {
+    let (copies, dim, taps, dilation, tokens) = (2, 64, 4, 3, 7);
+    let width = copies * dim;
+    let held = (taps - 1) * dilation;
+    let streams = values(16, tokens * width, 2.0);
+    let keys = values(17, tokens * width, 2.0);
+    let ple_values = values(18, tokens * dim, 1.0);
+    let norms = [
+        values(19, width, 1.5),
+        values(20, width, 1.5),
+        values(21, width, 1.5),
+    ];
+    let conv: Vec<f32> = values(22, width * taps, 1.0)
+        .iter()
+        .map(|&w| f16::from_f32(w).to_f32())
+        .collect();
+    let history = values(23, held * width, 1.0);
+    let sizes = (copies, dim, taps, dilation);
+    let norm_refs = [norms[0].as_slice(), &norms[1], &norms[2]];
+    let (want, want_history) = ple_on_host(
+        &streams,
+        &keys,
+        &ple_values,
+        norm_refs,
+        &conv,
+        &history,
+        sizes,
+    );
+
+    let norms_on = norms.each_ref().map(|n| GPU.upload(n).unwrap());
+    let conv_on = GPU
+        .upload(&conv.iter().map(|&w| f16::from_f32(w)).collect::<Vec<_>>())
+        .unwrap();
+    let mut history_on = GPU.upload(&history).unwrap();
+    let mut got = Vec::new();
+    for (from, to) in [(0, 2), (2, tokens)] {
+        let mut chunk = GPU.upload(&streams[from * width..to * width]).unwrap();
+        let chunk_keys = GPU.upload(&keys[from * width..to * width]).unwrap();
+        let chunk_values = GPU.upload(&ple_values[from * dim..to * dim]).unwrap();
+        let [gated, normed] = KERNELS
+            .ple_gate(
+                &chunk_keys,
+                &chunk,
+                &chunk_values,
+                norms_on.each_ref().map(|n| &**n),
+                copies,
+                1e-6,
+            )
+            .unwrap();
+        KERNELS
+            .ple_conv(
+                &mut chunk,
+                &gated,
+                &normed,
+                &history_on,
+                &conv_on,
+                taps,
+                dilation,
+            )
+            .unwrap();
+        KERNELS
+            .ple_history(&mut history_on, &normed, width)
+            .unwrap();
+        got.extend(floats(&chunk));
+    }
+    assert_close(&got, &want, 2e-5, "streams");
+    assert_close(&floats(&history_on), &want_history, 2e-5, "history");
+}
