@@ -4,8 +4,8 @@ use memmap2::Mmap;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fmt;
-use std::fs::File;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, ErrorKind};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -15,6 +15,8 @@ pub struct Gguf {
     metadata: Metadata,
     tensors: HashMap<String, Placed>,
     files: Vec<Mapped>,
+    /// The shards of its split that are not on disk, when any are.
+    absent: Option<Absent>,
 }
 
 #[derive(Debug)]
@@ -49,11 +51,12 @@ pub struct TensorRef<'a> {
 
 impl Gguf {
     /// Opens the model in `path`, and in the rest of its split when `path` is one shard of one.
+    /// Shards after the first that are not on disk are left out and named by [`Gguf::absent`].
     ///
     /// # Errors
     ///
-    /// [`GgufError::Io`] when a file cannot be read, [`GgufError::Invalid`] when one is malformed
-    /// or its shards disagree.
+    /// [`GgufError::Io`] when a file on disk or the split's first shard cannot be read,
+    /// [`GgufError::Invalid`] when one is malformed or its shards disagree.
     pub fn open(path: &Path) -> Result<Self, GgufError> {
         let first = Mapped::open(path)?;
         let header = first.parse()?;
@@ -77,7 +80,14 @@ impl Gguf {
         let mut found = header.tensors.len();
         let mut model = Self::empty(header.metadata);
         model.place(head, header.tensors)?;
+        let mut absent = Vec::new();
         for (no, shard_path) in (1..).zip(&paths[1..]) {
+            // Absent when no entry has its name; a dangling link has one, and fails to open.
+            let entry = fs::symlink_metadata(shard_path);
+            if entry.is_err_and(|err| err.kind() == ErrorKind::NotFound) {
+                absent.push(shard_path.clone());
+                continue;
+            }
             let shard = Mapped::open(shard_path)?;
             let header = shard.parse()?;
             shard.expect(&header.metadata, "split.count", count)?;
@@ -86,16 +96,27 @@ impl Gguf {
             model.place(shard, header.tensors)?;
         }
         let found = u64::try_from(found).unwrap_or(u64::MAX);
+        // The shards on disk hold the split's total, or at most that when some are absent.
         match total {
-            Some(total) if total != found => Err(GgufError::Invalid {
-                path: paths[0].clone(),
-                problem: Problem::Split {
-                    key: "split.tensors.count",
-                    expected: total,
-                    found,
-                },
-            }),
-            _ => Ok(model),
+            Some(total) if found > total || (found < total && absent.is_empty()) => {
+                Err(GgufError::Invalid {
+                    path: paths[0].clone(),
+                    problem: Problem::Split {
+                        key: "split.tensors.count",
+                        expected: total,
+                        found,
+                    },
+                })
+            }
+            _ => {
+                model.absent = (!absent.is_empty()).then_some(Absent {
+                    paths: absent,
+                    shards: count,
+                    total,
+                    present: found,
+                });
+                Ok(model)
+            }
         }
     }
 
@@ -140,6 +161,12 @@ impl Gguf {
         self.files.iter().map(|mapped| mapped.path.as_path())
     }
 
+    /// The shards of the model's split that are not on disk; none when every one is.
+    #[must_use]
+    pub fn absent(&self) -> Option<&Absent> {
+        self.absent.as_ref()
+    }
+
     /// Every tensor, by name, in no particular order.
     pub fn tensors(&self) -> impl Iterator<Item = (&str, TensorRef<'_>)> {
         self.tensors
@@ -152,6 +179,7 @@ impl Gguf {
             metadata,
             tensors: HashMap::new(),
             files: Vec::new(),
+            absent: None,
         }
     }
 
@@ -246,6 +274,37 @@ fn shard_paths(path: &Path, count: u64) -> Option<Vec<PathBuf>> {
             .map(|no| path.with_file_name(format!("{prefix}-{no:05}-of-{count:05}.gguf")))
             .collect(),
     )
+}
+
+/// The shards of a split that are not on disk, and how many tensors they hold.
+#[derive(Clone, Debug)]
+pub struct Absent {
+    /// Their paths, in the split's order.
+    paths: Vec<PathBuf>,
+    /// How many shards the split has.
+    shards: u64,
+    /// How many tensors the split holds, when its first shard says.
+    total: Option<u64>,
+    /// How many tensors the shards on disk hold, at most `total`.
+    present: u64,
+}
+
+impl fmt::Display for Absent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let count = self.paths.len();
+        let verb = if count == 1 { "is" } else { "are" };
+        write!(f, "{count} of {} shards {verb} not on disk", self.shards)?;
+        if let Some(total) = self.total {
+            let held = total - self.present;
+            write!(f, ", with {held} of the model's {total} tensors")?;
+        }
+        for (at, path) in self.paths.iter().enumerate() {
+            let name = path.file_name().map_or(path.as_path(), Path::new);
+            let before = if at == 0 { ": " } else { ", " };
+            write!(f, "{before}{}", name.display())?;
+        }
+        Ok(())
+    }
 }
 
 /// Why a model could not be opened.

@@ -3,6 +3,7 @@ use proptest::collection::{hash_map, hash_set, vec};
 use proptest::prelude::*;
 use proptest::sample::{Index, select};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 /// A tensor to write into a test file.
@@ -400,15 +401,135 @@ fn a_split_model_reads_as_one_from_any_shard() {
     }
 }
 
+/// Any of the shards after the first may be absent: the model opens from every shard on disk with
+/// the tensors those hold, names the absent ones, and counts its files as `locate` does.
 #[test]
-fn a_missing_shard_is_named() {
+fn later_shards_may_be_absent() {
+    let names = ["a", "b", "c"];
+    for gone in [&[][..], &[1], &[2], &[1, 2]] {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = three_shards(dir.path());
+        for &no in gone {
+            fs::remove_file(&paths[no]).unwrap();
+        }
+        let kept: Vec<usize> = (0..3).filter(|no| !gone.contains(no)).collect();
+        let kept_paths: Vec<&Path> = kept.iter().map(|&no| paths[no].as_path()).collect();
+        let gone_paths: Vec<PathBuf> = gone.iter().map(|&no| paths[no].clone()).collect();
+        for &from in &kept {
+            let model = Gguf::open(&paths[from]).unwrap();
+            assert_eq!(model.absent().is_some(), !gone.is_empty(), "{gone:?}");
+            if let Some(absent) = model.absent() {
+                assert_eq!(absent.paths, gone_paths);
+                assert_eq!(absent.shards, 3);
+                assert_eq!(absent.total, Some(3));
+                assert_eq!(absent.present, u64::try_from(kept.len()).unwrap());
+            }
+            assert_eq!(model.paths().collect::<Vec<_>>(), kept_paths);
+            let mut held: Vec<&str> = model.tensors().map(|(name, _)| name).collect();
+            held.sort_unstable();
+            assert_eq!(held, kept.iter().map(|&no| names[no]).collect::<Vec<_>>());
+            for (name, tensor) in model.tensors() {
+                let Location { file, at } = model.locate(tensor.bytes).unwrap();
+                let at = usize::try_from(at).unwrap();
+                let file = fs::read(kept_paths[file]).unwrap();
+                assert_eq!(&file[at..at + tensor.bytes.len()], tensor.bytes, "{name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn absent_shards_are_told_by_count_tensors_and_name() {
     let dir = tempfile::tempdir().unwrap();
     let paths = three_shards(dir.path());
+    fs::remove_file(&paths[2]).unwrap();
+    assert_eq!(
+        Gguf::open(&paths[0]).unwrap().absent().unwrap().to_string(),
+        "1 of 3 shards is not on disk, with 1 of the model's 3 tensors: m-00003-of-00003.gguf"
+    );
     fs::remove_file(&paths[1]).unwrap();
-    match Gguf::open(&paths[0]) {
-        Err(GgufError::Io { path, .. }) => assert_eq!(path, paths[1]),
-        other => panic!("expected the missing shard, got {:?}", other.err()),
+    assert_eq!(
+        Gguf::open(&paths[0]).unwrap().absent().unwrap().to_string(),
+        "2 of 3 shards are not on disk, with 2 of the model's 3 tensors: \
+         m-00002-of-00003.gguf, m-00003-of-00003.gguf"
+    );
+
+    let untold = [
+        ("split.no".into(), Value::U16(0)),
+        ("split.count".into(), Value::U16(2)),
+    ];
+    let path = write(dir.path(), "u-00001-of-00002.gguf", &gguf(&untold, &[]));
+    assert_eq!(
+        Gguf::open(&path).unwrap().absent().unwrap().to_string(),
+        "1 of 2 shards is not on disk: u-00002-of-00002.gguf"
+    );
+}
+
+#[test]
+fn a_first_shard_not_on_disk_is_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = three_shards(dir.path());
+    fs::remove_file(&paths[0]).unwrap();
+    match Gguf::open(&paths[1]) {
+        Err(GgufError::Io { path, source }) => {
+            assert_eq!(
+                (path, source.kind()),
+                (paths[0].clone(), ErrorKind::NotFound)
+            );
+        }
+        other => panic!("expected the first shard, got {:?}", other.err()),
     }
+}
+
+#[test]
+fn shards_on_disk_that_cannot_be_read_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = three_shards(dir.path());
+    fs::write(&paths[1], b"no model").unwrap();
+    match Gguf::open(&paths[0]) {
+        Err(GgufError::Invalid { path, problem }) => {
+            assert_eq!((path, problem), (paths[1].clone(), Problem::Magic));
+        }
+        other => panic!("expected an invalid shard, got {:?}", other.err()),
+    }
+
+    let paths = three_shards(dir.path());
+    fs::remove_file(&paths[2]).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("elsewhere.gguf"), &paths[2]).unwrap();
+    match Gguf::open(&paths[0]) {
+        Err(GgufError::Io { path, source }) => {
+            assert_eq!(
+                (path, source.kind()),
+                (paths[2].clone(), ErrorKind::NotFound)
+            );
+        }
+        other => panic!("expected the dangling link, got {:?}", other.err()),
+    }
+}
+
+#[test]
+fn shards_on_disk_hold_at_most_the_splits_total() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = three_shards(dir.path());
+    fs::remove_file(&paths[2]).unwrap();
+    let (b, c, d) = (
+        f32_tensor("b", &[3.0]),
+        f32_tensor("c", &[4.0]),
+        f32_tensor("d", &[5.0]),
+    );
+    fs::write(&paths[1], shard(1, 3, 3, &[], &[b.clone(), c.clone()])).unwrap();
+    let model = Gguf::open(&paths[0]).unwrap();
+    assert_eq!(model.absent().unwrap().present, 3);
+
+    fs::write(&paths[1], shard(1, 3, 3, &[], &[b, c, d])).unwrap();
+    assert_eq!(
+        problem(Gguf::open(&paths[0])),
+        Problem::Split {
+            key: "split.tensors.count",
+            expected: 3,
+            found: 4
+        }
+    );
 }
 
 #[test]
