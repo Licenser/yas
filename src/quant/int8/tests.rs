@@ -7,7 +7,7 @@ use proptest::prelude::*;
 use std::ops::Range;
 
 /// The kinds with an integer product.
-const KINDS: [GgmlType; 7] = [
+const KINDS: [GgmlType; 8] = [
     GgmlType::IQ2_XXS,
     GgmlType::IQ2_XS,
     GgmlType::IQ1_M,
@@ -15,6 +15,7 @@ const KINDS: [GgmlType; 7] = [
     GgmlType::IQ3_XXS,
     GgmlType::IQ1_S,
     GgmlType::IQ3_S,
+    GgmlType::IQ2_S,
 ];
 
 /// Activations spread over magnitudes, in `blocks` whole blocks.

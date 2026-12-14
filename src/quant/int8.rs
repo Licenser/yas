@@ -712,6 +712,43 @@ unsafe fn iq3_s<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     unsafe { products(row, tokens, out, scale, unpack, decode) }
 }
 
+/// Products of `IQ2_S` rows: per 8 values, a 10-bit grid index, its low byte in `qs` and two bits
+/// in `qh`, and a byte of signs; per 16, a 4-bit scale.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn iq2_s<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+    let scale = |block: &[u8; 82]| u16_at(block, 0);
+    // SAFETY: the CPU has `S`'s instruction set.
+    let unpack = |block: &[u8; 82]| unsafe {
+        S::nibble_scales(*block.last_chunk::<8>().expect("8 bytes of scales"))
+    };
+    let decode = |block: &[u8; 82], scales: &S::BlockScales, ib: usize| {
+        let (low, high) = (
+            alone::<4>(block, 2 + 4 * ib),
+            usize::from(apart(&block[66 + ib])),
+        );
+        let index = |l: usize| usize::from(low[l]) | (high << (8 - 2 * l) & 0x300);
+        let signs = alone(block, 34 + 4 * ib);
+        // SAFETY: the CPU has `S`'s instruction set.
+        unsafe {
+            Weights::<S> {
+                magnitudes: S::words(std::array::from_fn(|l| super::grids::IQ2S_GRID[index(l)])),
+                signs: S::bit_signs(signs),
+                scales: S::scales_of(*scales, ib),
+            }
+        }
+    };
+    // SAFETY: the CPU has `S`'s instruction set.
+    unsafe { products(row, tokens, out, scale, unpack, decode) }
+}
+
 /// Defines `product`, the integer product for rows of a kind in `$simd`'s operations, compiled
 /// with `$feature`s enabled.
 macro_rules! products_in {
@@ -753,6 +790,11 @@ macro_rules! products_in {
                 // SAFETY: compiled with the instruction set the operations use.
                 unsafe { super::iq3_s::<$simd>(row, tokens, out) }
             }
+            $(#[target_feature(enable = $feature)])*
+            unsafe fn iq2_s(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+                // SAFETY: compiled with the instruction set the operations use.
+                unsafe { super::iq2_s::<$simd>(row, tokens, out) }
+            }
             // SAFETY: `super::product` hands these out only where the CPU has the instruction set.
             Some(match kind {
                 GgmlType::IQ2_XXS => |row, tokens, out| unsafe { iq2_xxs(row, tokens, out) },
@@ -762,6 +804,7 @@ macro_rules! products_in {
                 GgmlType::IQ3_XXS => |row, tokens, out| unsafe { iq3_xxs(row, tokens, out) },
                 GgmlType::IQ1_S => |row, tokens, out| unsafe { iq1_s(row, tokens, out) },
                 GgmlType::IQ3_S => |row, tokens, out| unsafe { iq3_s(row, tokens, out) },
+                GgmlType::IQ2_S => |row, tokens, out| unsafe { iq2_s(row, tokens, out) },
                 _ => return None,
             })
         }
