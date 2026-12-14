@@ -1,6 +1,7 @@
 use super::{Config, ConfigError, Mixer};
 use crate::gguf::{Metadata, Value};
-use crate::tokens::TokenId;
+use crate::gpu::Bytes;
+use crate::tokens::{TokenCount, TokenId};
 
 fn u32s(values: &[u32]) -> Value {
     Value::Array(values.iter().copied().map(Value::U32).collect())
@@ -158,4 +159,21 @@ fn shapes_the_engine_does_not_run_are_named() {
         refused(&[("ssm.state_size", None)]),
         ConfigError::Metadata(_)
     ));
+}
+
+/// A conversation holds the model's context where the memory takes all its attention rows, else
+/// as many tokens as the memory takes rows of.
+#[test]
+fn the_context_is_what_the_attention_rows_fit_in() {
+    let config = Config::from_metadata(&qwen4(&[])).unwrap();
+    let whole = TokenCount(u32::try_from(config.context).unwrap());
+    let row = config.row_bytes().0;
+    assert_eq!(row, 10 * 2 * 2 * 256 * 4);
+    assert_eq!(config.context_within(Bytes(usize::MAX)), whole);
+    assert_eq!(config.context_within(Bytes(row * config.context)), whole);
+    assert_eq!(
+        config.context_within(Bytes(row * 1000 + row - 1)),
+        TokenCount(1000)
+    );
+    assert_eq!(config.context_within(Bytes(0)), TokenCount(0));
 }

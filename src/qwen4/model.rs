@@ -9,7 +9,7 @@ use crate::ngram::{Before, HashTables, Lookback, NgramHash, NgramRules};
 use crate::qwen4::config::{Config, ConfigError, Mixer};
 use crate::qwen4::kernels::{HeadsIn, Kernels, Prepare};
 use crate::qwen4::moe::Moe;
-use crate::tokens::TokenId;
+use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
 use crate::weights::plan::{Plan, Planned, ReadError, Readers};
 use cudarc::driver::{CudaSlice, CudaView};
@@ -82,9 +82,15 @@ struct Ple<'a> {
     conv: Buffer<f16>,
 }
 
+/// GPU memory kept beside the weights and the attention rows: a pass's buffers, the delta nets'
+/// states and their marks.
+const RESERVE: Bytes = Bytes(2 << 30);
+
 /// A Qwen4 model, its weights on one GPU.
 pub struct Model<'a> {
     config: Config,
+    /// The most tokens a sequence holds: as many as the GPU has room for the rows of.
+    context: TokenCount,
     gpu: &'a Gpu,
     kernels: Kernels<'a>,
     delta: Delta<'a>,
@@ -112,8 +118,23 @@ pub struct Sequence {
     position: usize,
     /// Rows the attention layers' keys and values have room for.
     room: usize,
+    /// Each layer's state, from the sequence's first pass on.
     layers: Vec<LayerState>,
-    /// The per-layer embedding's last normed rows, oldest first.
+    /// The per-layer embedding's last normed rows, oldest first, from the first pass on.
+    history: Option<Buffer<f32>>,
+    lookback: Lookback,
+    /// Where it can go back to, earliest first.
+    marks: Vec<Mark>,
+}
+
+/// How many marks a sequence keeps: its latest.
+const MARKS: usize = 3;
+
+/// What a sequence held between two passes, `at` the position of its next token. The attention
+/// layers' rows up to there stay as they are, so a mark holds the rest of its state.
+struct Mark {
+    at: Position,
+    deltas: Vec<DeltaState>,
     history: Buffer<f32>,
     lookback: Lookback,
 }
@@ -220,9 +241,12 @@ impl<'a> Model<'a> {
             table,
             layers,
             gpu,
+            context: TokenCount(0),
             config,
         };
         model.place(gguf, &experts)?;
+        let room = Bytes(gpu.free()?.0.saturating_sub(RESERVE.0));
+        model.context = model.config.context_within(room);
         Ok(model)
     }
 
@@ -447,12 +471,30 @@ impl<'a> Model<'a> {
         &self.config
     }
 
-    /// A fresh sequence.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot hold its state.
-    pub fn sequence(&self) -> Result<Sequence, GpuError> {
+    /// The most tokens a sequence holds, prompt and answer together.
+    #[must_use]
+    pub fn context(&self) -> TokenCount {
+        self.context
+    }
+
+    /// A sequence that holds no tokens yet.
+    #[must_use]
+    pub fn sequence(&self) -> Sequence {
+        Sequence {
+            position: 0,
+            room: 0,
+            layers: Vec::new(),
+            history: None,
+            lookback: Lookback::default(),
+            marks: Vec::new(),
+        }
+    }
+
+    /// Gives a sequence the GPU state of its first pass.
+    fn ready(&self, sequence: &mut Sequence) -> Result<(), GpuError> {
+        if sequence.history.is_some() {
+            return Ok(());
+        }
         let layers = (self.config.layers.iter())
             .map(|mixer| match mixer {
                 Mixer::Delta => Ok(LayerState::Delta(self.delta.state()?)),
@@ -462,17 +504,94 @@ impl<'a> Model<'a> {
                 }),
             })
             .collect::<Result<_, GpuError>>()?;
+        sequence.layers = layers;
+        sequence.history = Some(self.gpu.lasting_zeros(self.history_len())?);
+        Ok(())
+    }
+
+    /// Floats of the per-layer embedding's history.
+    fn history_len(&self) -> usize {
         let p = &self.config.ple;
-        let held = (p.taps - 1) * p.ngram;
-        Ok(Sequence {
-            position: 0,
-            room: 0,
-            layers,
-            history: self
-                .gpu
-                .lasting_zeros(held * self.config.hyper.copies * self.config.dim)?,
-            lookback: Lookback::default(),
+        (p.taps - 1) * p.ngram * self.config.hyper.copies * self.config.dim
+    }
+
+    /// The delta layers' states of a readied sequence, in layer order.
+    fn deltas(layers: &mut [LayerState]) -> impl Iterator<Item = &mut DeltaState> {
+        layers.iter_mut().filter_map(|state| match state {
+            LayerState::Delta(state) => Some(state),
+            LayerState::Attention { .. } => None,
         })
+    }
+
+    /// Marks where `sequence` stands between two passes, to go back to. A sequence keeps its
+    /// `MARKS` latest marks, each at a position of its own; one that has read nothing has none.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold the mark; the sequence goes on without it.
+    pub fn mark(&self, sequence: &mut Sequence) -> Result<(), GpuError> {
+        let at = position(sequence.position);
+        let Some(history) = &sequence.history else {
+            return Ok(());
+        };
+        if sequence.marks.last().is_some_and(|mark| mark.at == at) {
+            return Ok(());
+        }
+        // The earliest leaves first, and its memory holds the new mark.
+        let mut mark = if sequence.marks.len() == MARKS {
+            sequence.marks.remove(0)
+        } else {
+            let deltas = Self::deltas(&mut sequence.layers).count();
+            Mark {
+                at,
+                deltas: (0..deltas)
+                    .map(|_| self.delta.state())
+                    .collect::<Result<_, _>>()?,
+                history: self.gpu.lasting_zeros(self.history_len())?,
+                lookback: Lookback::default(),
+            }
+        };
+        self.gpu
+            .copy_into(&history.slice(..), &mut mark.history.slice_mut(..))?;
+        for (to, from) in mark
+            .deltas
+            .iter_mut()
+            .zip(Self::deltas(&mut sequence.layers))
+        {
+            self.delta.copy_state(from, to)?;
+        }
+        mark.lookback.clone_from(&sequence.lookback);
+        mark.at = at;
+        sequence.marks.push(mark);
+        Ok(())
+    }
+
+    /// Takes `sequence` back to its last mark at or before `to`, without what it read since and
+    /// its later marks, and gives the mark's position; `None`, the sequence left as it is, when
+    /// it has no such mark.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot copy the mark back; the sequence is then of no use.
+    pub fn rewind(
+        &self,
+        sequence: &mut Sequence,
+        to: Position,
+    ) -> Result<Option<Position>, GpuError> {
+        let found = sequence.marks.iter().rposition(|mark| mark.at <= to);
+        let (Some(last), Some(history)) = (found, sequence.history.as_mut()) else {
+            return Ok(None);
+        };
+        sequence.marks.truncate(last + 1);
+        let mark = &sequence.marks[last];
+        self.gpu
+            .copy_into(&mark.history.slice(..), &mut history.slice_mut(..))?;
+        for (from, to) in mark.deltas.iter().zip(Self::deltas(&mut sequence.layers)) {
+            self.delta.copy_state(from, to)?;
+        }
+        sequence.lookback.clone_from(&mark.lookback);
+        sequence.position = mark.at.0 as usize;
+        Ok(Some(mark.at))
     }
 
     /// Runs `tokens` through the model after the sequence's earlier tokens; the next token's logits.
@@ -489,6 +608,7 @@ impl<'a> Model<'a> {
         let config = &self.config;
         let (dim, copies) = (config.dim, config.hyper.copies);
         let count = tokens.len();
+        self.ready(sequence)?;
         self.make_room(sequence, sequence.position + count)?;
         let mut row = vec![0.0; dim];
         let mut streams = Vec::with_capacity(count * copies * dim);
@@ -667,6 +787,10 @@ impl<'a> Model<'a> {
         let values = self.ple.value.apply_on_gpu(gpu, &*looked_up)?;
         let norms = self.ple.norms.each_ref().map(|n| &**n);
         let copies = self.config.hyper.copies;
+        let history = sequence
+            .history
+            .as_mut()
+            .expect("a sequence readied by its pass");
         let [gated, normed] =
             self.kernels
                 .ple_gate(&keys, streams, &values, norms, copies, self.config.norm_eps)?;
@@ -674,13 +798,13 @@ impl<'a> Model<'a> {
             streams,
             &gated,
             &normed,
-            &sequence.history,
+            history,
             &self.ple.conv,
             p.taps,
             p.ngram,
         )?;
         self.kernels
-            .ple_history(&mut sequence.history, &normed, copies * self.config.dim)
+            .ple_history(history, &normed, copies * self.config.dim)
     }
 
     /// Grows the attention layers' keys and values to hold `rows` positions.
@@ -688,7 +812,8 @@ impl<'a> Model<'a> {
         if rows <= sequence.room {
             return Ok(());
         }
-        let room = rows.next_power_of_two().max(1024);
+        let most = self.context.0 as usize;
+        let room = rows.next_power_of_two().max(1024).min(most).max(rows);
         let a = &self.config.attention;
         let width = a.kv_heads * a.head_dim;
         let held = sequence.position * width;
@@ -707,6 +832,11 @@ impl<'a> Model<'a> {
         sequence.room = room;
         Ok(())
     }
+}
+
+/// The position of the token after `tokens` tokens.
+fn position(tokens: usize) -> Position {
+    Position(u32::try_from(tokens).expect("positions fit in u32"))
 }
 
 /// The delta net's sizes in a model of `config`.

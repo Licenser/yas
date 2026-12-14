@@ -103,6 +103,11 @@ impl Prompter {
         Ok(tokens)
     }
 
+    /// Bounds a prompt and its answer together to `context` tokens, where that is fewer.
+    pub fn limit(&mut self, context: TokenCount) {
+        self.context = self.context.min(context);
+    }
+
     /// The tokens of `messages` rendered by the template.
     fn tokens(&self, messages: &[Message]) -> Result<Vec<TokenId>, PromptError> {
         let text = self.template.render(messages, true)?;

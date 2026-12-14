@@ -4,7 +4,11 @@
 mod tests;
 
 use crate::gguf::{Metadata, MetadataError, Value};
-use crate::tokens::TokenId;
+use crate::gpu::Bytes;
+use crate::tokens::{TokenCount, TokenId};
+
+/// The `general.architecture` of Qwen4's GGUFs, which prefixes its settings.
+pub const ARCHITECTURE: &str = "qwen4exp";
 
 /// The shape and settings of a Qwen4 model.
 #[derive(Clone, Debug, PartialEq)]
@@ -149,6 +153,30 @@ impl Config {
             layers: read.layers()?,
         })
     }
+
+    /// The most tokens a conversation holds, prompt and answer together.
+    #[must_use]
+    pub fn context_tokens(&self) -> TokenCount {
+        TokenCount(u32::try_from(self.context).unwrap_or(u32::MAX))
+    }
+
+    /// GPU memory a token's keys and values take across the attention layers, in f32.
+    #[must_use]
+    pub fn row_bytes(&self) -> Bytes {
+        let layers = (self.layers.iter())
+            .filter(|&&mixer| mixer == Mixer::Attention)
+            .count();
+        let a = &self.attention;
+        Bytes(layers * 2 * a.kv_heads * a.head_dim * size_of::<f32>())
+    }
+
+    /// The most tokens a conversation holds when `room` holds its attention rows: the model's
+    /// context, or as many tokens as `room` takes rows of.
+    #[must_use]
+    pub fn context_within(&self, room: Bytes) -> TokenCount {
+        let rows = room.0 / self.row_bytes().0.max(1);
+        TokenCount(u32::try_from(rows.min(self.context)).unwrap_or(u32::MAX))
+    }
 }
 
 /// Reads keys of the `qwen4exp` architecture.
@@ -156,7 +184,7 @@ struct Reader<'a>(&'a Metadata);
 
 impl Reader<'_> {
     fn key(name: &str) -> String {
-        format!("qwen4exp.{name}")
+        format!("{ARCHITECTURE}.{name}")
     }
 
     fn invalid(name: &str, reason: &'static str) -> ConfigError {
