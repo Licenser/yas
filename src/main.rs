@@ -14,7 +14,9 @@ use yas::cli::Cli;
 use yas::console::Console;
 use yas::deepseek41::config::{Config, ConfigError};
 use yas::deepseek41::load::LoadError;
-use yas::deepseek41::model::draft::{DraftError, Drafter, Drafting, Verify, vocabulary};
+use yas::deepseek41::model::draft::{
+    Breaker, DraftError, Drafter, Drafting, Kind, Verify, vocabulary,
+};
 use yas::deepseek41::model::{Model, PASS, gpu_context};
 use yas::deepseek41::moe::ExpertBonus;
 use yas::deepseek41::profile::{Profile, ProfileError};
@@ -88,6 +90,8 @@ enum StartError {
     DraftFile(#[source] GgufError),
     #[error("cannot load the drafter: {0}")]
     Draft(#[from] DraftError),
+    #[error("--drafter-out needs a gated rule: --drafts gated:<kept>:<chance>")]
+    Ungated,
     #[error("cannot start a thread: {0}")]
     Spawn(#[source] io::Error),
     #[error("the engine thread stopped while loading the model")]
@@ -259,11 +263,13 @@ struct Loading {
     drafts: Option<Drafts>,
 }
 
-/// A drafter's file, the ordinal of its GPU when one is named, and the rule its drafts are read by.
+/// A drafter's file, the ordinal of its GPU when one is named, the rule its drafts are read by,
+/// and the breaker that rests it when one is asked for.
 struct Drafts {
     gguf: Gguf,
     card: Option<usize>,
     rule: Verify,
+    breaker: Option<Breaker>,
 }
 
 impl Loading {
@@ -310,8 +316,10 @@ impl Loading {
             }
             None => None,
         };
-        let drafts = (drafter.as_ref().zip(self.drafts.as_ref()))
-            .map(|(drafter, drafts)| (drafter, Drafting::new(drafter, drafts.rule, self.context)));
+        let drafts = (drafter.as_ref().zip(self.drafts.as_ref())).map(|(drafter, drafts)| {
+            let drafting = Drafting::new(drafter, drafts.rule, self.context);
+            (drafter, drafting, drafts.breaker(drafter))
+        });
         let reading = Reading {
             readers: Readers::default(),
             progress: Some(&self.progress),
@@ -365,14 +373,33 @@ impl Drafts {
         tracing::info!("drafting on GPU {}", gpu.ordinal());
         Ok(drafter)
     }
+
+    /// The breaker that rests `drafter`, when one is asked for and a test can score the drafter:
+    /// a `DFly2` drafter hands a ring no rows.
+    fn breaker(&self, drafter: &Drafter) -> Option<Breaker> {
+        let breaker = self.breaker.clone()?;
+        if drafter.settings().kind == Kind::DFly2 {
+            tracing::warn!("--drafter-out leaves a DFly2 drafter drafting: a test cannot score it");
+            return None;
+        }
+        Some(breaker)
+    }
 }
 
-/// Opens the drafter at a path with the card and the rule `cli` names.
+/// Opens the drafter at a path with the card, the rule and the breaker `cli` names; a breaker
+/// needs a gated rule.
 fn drafts(cli: &Cli) -> impl Fn(&Path) -> Result<Drafts, StartError> {
-    let (card, rule) = (cli.draft_card(), cli.drafts());
+    let (card, rule, out) = (cli.draft_card(), cli.drafts(), cli.drafter_out());
     move |path| {
+        let breaker = (out.map(|limits| Breaker::new(limits, rule).ok_or(StartError::Ungated)))
+            .transpose()?;
         let gguf = Gguf::open(path).map_err(StartError::DraftFile)?;
-        Ok(Drafts { gguf, card, rule })
+        Ok(Drafts {
+            gguf,
+            card,
+            rule,
+            breaker,
+        })
     }
 }
 

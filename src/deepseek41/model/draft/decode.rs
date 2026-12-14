@@ -342,6 +342,12 @@ impl Drafting {
         self.counts
     }
 
+    /// The rule its drafts are read by.
+    #[must_use]
+    pub const fn verify(&self) -> Verify {
+        self.verify
+    }
+
     /// Feeds `tokens` of a prompt to `sequence` in `model`, keeps what `drafter` reads of them,
     /// in the ring at rest, and gives the logits after the last.
     ///

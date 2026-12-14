@@ -1,5 +1,5 @@
 use super::Cli;
-use crate::deepseek41::model::draft::Verify;
+use crate::deepseek41::model::draft::{Limits, Verify};
 use clap::Parser;
 use clap::error::ErrorKind;
 
@@ -55,4 +55,20 @@ fn a_rule_needs_a_drafter_and_one_of_the_forms() {
     ] {
         assert!(told.contains(form), "{told}");
     }
+}
+
+/// A server with a drafter reads the limits that rest it when they are given, and none else; the
+/// limits are turned down without a drafter, and limits that do not parse are turned down.
+#[test]
+fn drafter_out_reads_its_limits_beside_a_drafter() {
+    let out = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.drafter_out());
+    let limits: Limits = "3:256:4096".parse().unwrap();
+    let drafter = ["yas", "--drafter", "d.gguf"];
+    assert_eq!(out(&drafter).unwrap(), None);
+    let given = [&drafter[..], &["--drafter-out", "3:256:4096"]].concat();
+    assert_eq!(out(&given).unwrap(), Some(limits));
+    let alone = out(&["yas", "--drafter-out", "3:256:4096"]).unwrap_err();
+    assert_eq!(alone.kind(), ErrorKind::MissingRequiredArgument);
+    let short = [&drafter[..], &["--drafter-out", "3:256"]].concat();
+    assert_eq!(out(&short).unwrap_err().kind(), ErrorKind::ValueValidation);
 }

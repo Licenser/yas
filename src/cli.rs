@@ -4,7 +4,7 @@
 mod tests;
 
 use crate::api::ApiKey;
-use crate::deepseek41::model::draft::Verify;
+use crate::deepseek41::model::draft::{Limits, Verify};
 use crate::deepseek41::moe::ExpertBonus;
 use clap::Parser;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -74,6 +74,13 @@ pub struct Cli {
     #[arg(long, env = "YAS_DRAFTS", requires = "drafter", default_value = Verify::DEFAULT)]
     #[arg(verbatim_doc_comment)]
     drafts: Verify,
+
+    /// Rests a drafter whose answers keep failing, by <failed answers>:<first wait>:<longest
+    /// wait>: after that many failed answers in a row it stops drafting, and tests between
+    /// requests bring it back, the wait before a test doubling from the first to the longest while
+    /// they fail; the waits count tokens decoded. Needs a gated rule.
+    #[arg(long, env = "YAS_DRAFTER_OUT", requires = "drafter")]
+    drafter_out: Option<Limits>,
 }
 
 impl Cli {
@@ -147,5 +154,11 @@ impl Cli {
     #[must_use]
     pub fn drafts(&self) -> Verify {
         self.drafts
+    }
+
+    /// The limits that rest a failing drafter, if they are given.
+    #[must_use]
+    pub fn drafter_out(&self) -> Option<Limits> {
+        self.drafter_out
     }
 }
