@@ -10,14 +10,7 @@
 #include <type_traits>
 
 #include "architecture.cuh"
-
-// The sum of `value` over the warp's lanes, in every lane.
-__device__ __forceinline__ float warp_sum(float value) {
-    for (int offset = 16; offset > 0; offset /= 2) {
-        value += __shfl_xor_sync(0xffffffffu, value, offset);
-    }
-    return value;
-}
+#include "int8.cuh"
 
 // A bfloat16 is the top half of an f32.
 __device__ __forceinline__ float from_bf16(uint16_t bits) {
@@ -634,10 +627,6 @@ extern "C" __global__ void FOUR_BLOCKS matrix_iq1_m(const BlockIQ1_M* w, const f
 
 // Int8 products of a chunk's tokens on the tensor cores, for GPUs of compute capability 8 and later.
 
-// Bytes of a token's row of int8 values: `cols` values, then a scale and a sum for each 32 of them.
-__host__ __device__ constexpr size_t int8_row_bytes(int cols) {
-    return static_cast<size_t>(cols) + static_cast<size_t>(cols) / 32 * 2 * sizeof(float);
-}
 
 // Thread a float: sums the `count` parts of the products, `n` floats apart in `parts`, into `out`, in order.
 extern "C" __global__ void sum_parts(const float* __restrict__ parts, float* __restrict__ out, int n, int count) {
@@ -660,20 +649,7 @@ extern "C" __global__ void __launch_bounds__(256) round_to_int8(uint8_t* out, co
         return;
     }
     const float value = x[static_cast<size_t>(blockIdx.x) * cols + group * 32 + lane];
-    float amax = fabsf(value);
-    for (int offset = 16; offset > 0; offset /= 2) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
-    }
-    const float scale = amax / 127.0f;
-    const int level = amax == 0.0f ? 0 : __float2int_rn(value / scale);
-    uint8_t* row = out + static_cast<size_t>(blockIdx.x) * int8_row_bytes(cols);
-    row[group * 32 + lane] = static_cast<uint8_t>(static_cast<int8_t>(level));
-    const float sum = warp_sum(static_cast<float>(level)) * scale;
-    if (lane == 0) {
-        float* scales = reinterpret_cast<float*>(row + cols);
-        scales[group] = scale;
-        scales[cols / 32 + group] = sum;
-    }
+    round_group(value, out + static_cast<size_t>(blockIdx.x) * int8_row_bytes(cols), cols, group, lane);
 }
 
 // The four bytes of `grid` negated where their bits of `signs` are set.
