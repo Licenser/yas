@@ -8,7 +8,7 @@ use crate::matrix::{Matrix, MatrixError};
 use crate::ngram::{Before, HashTables, Lookback, NgramHash, NgramRules};
 use crate::qwen4::config::{Config, ConfigError, Mixer};
 use crate::qwen4::kernels::{HeadsIn, Kernels, Prepare};
-use crate::qwen4::moe::Moe;
+use crate::qwen4::moe::{Moe, Picked};
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
 use crate::weights::plan::{Plan, Planned, ReadError, Readers};
@@ -330,6 +330,7 @@ impl<'a> Model<'a> {
                 shared: [gate?, up_shared?, down?],
                 shared_gate: up(tensors.floats(&name("ffn_gate_inp_shexp.weight"), &[dim])?)?,
                 used: m.used,
+                picked: None,
             },
         };
         Ok((layer, experts))
@@ -432,6 +433,7 @@ impl<'a> Model<'a> {
                 .into_iter()
                 .map(|p| p.map(|p| placed.take(p)))
                 .collect();
+            layer.moe.picked = Picked::of(&layer.moe, gpu)?;
         }
         for (weights, planned) in self.weights_mut().zip(others) {
             *weights = placed.take(planned);

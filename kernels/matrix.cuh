@@ -1379,7 +1379,8 @@ struct Matrices {
 };
 
 // The grouped single-token kernel multiplies matrix `blockIdx.y` with the int8 row `blockIdx.y * x_stride` bytes
-// into `x`, into its `rows` floats of `out`, a matrix's after another's.
+// into `x`, into its `rows` floats of `out`, a matrix's after another's; the picked one takes as matrix `m` the one of
+// `table` that `picks[m]` names.
 #define SINGLE_PRODUCTS(name, Levels)                                                                            \
     extern "C" __global__ void __launch_bounds__(Levels::ROWS * 32)                                              \
         int8_##name##_1(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols) {              \
@@ -1392,6 +1393,13 @@ struct Matrices {
         const auto* w = static_cast<const Levels::Block*>(matrices.pick(m));                                     \
         single_products<Levels>(w, x + static_cast<size_t>(m) * x_stride, out + static_cast<size_t>(m) * rows,   \
                                 rows, cols);                                                                     \
+    }                                                                                                            \
+    extern "C" __global__ void __launch_bounds__(Levels::ROWS * 32)                                              \
+        int8_picked_##name##_1(const Levels::Block* const* table, const unsigned* picks, const uint8_t* x,       \
+                               float* out, int rows, int cols, int x_stride) {                                   \
+        const int m = blockIdx.y;                                                                                \
+        single_products<Levels>(table[picks[m]], x + static_cast<size_t>(m) * x_stride,                          \
+                                out + static_cast<size_t>(m) * rows, rows, cols);                                \
     }
 
 SINGLE_PRODUCTS(iq2_xxs, Iq2XxsLevels)

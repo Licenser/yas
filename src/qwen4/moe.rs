@@ -1,6 +1,6 @@
 //! Qwen4's routed experts and its shared expert, all on one GPU.
 
-use crate::gpu::{Buffer, Gpu, GpuError, GpuMatrix, int8_row_bytes};
+use crate::gpu::{Buffer, Gpu, GpuError, GpuMatrix, MatrixTable, int8_row_bytes};
 use crate::qwen4::kernels::Kernels;
 use crate::rows::Score;
 use crate::weights::Weights;
@@ -15,6 +15,44 @@ pub struct Moe<'a> {
     pub(crate) shared: [Weights<'a>; 3],
     pub(crate) shared_gate: Buffer<f32>,
     pub(crate) used: usize,
+    /// The experts in tables on the GPU, where it multiplies a single token with them in int8.
+    pub(crate) picked: Option<Picked>,
+}
+
+/// A layer's experts' gate, up and down matrices in tables on the GPU, for a single token's picks
+/// to multiply without the host.
+pub struct Picked {
+    tables: [MatrixTable; 3],
+    /// The picks in their order, for `add_picks`.
+    order: Buffer<u32>,
+}
+
+impl Picked {
+    /// The tables of `moe`'s experts, where the GPU multiplies a single token with them in int8.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold the tables.
+    pub(crate) fn of(moe: &Moe, gpu: &Gpu) -> Result<Option<Self>, GpuError> {
+        let steps = [0, 1, 2].map(|step| {
+            (moe.experts.iter())
+                .map(|e| e[step].matrix_on(gpu).expect("experts on the GPU"))
+                .collect::<Vec<&GpuMatrix>>()
+        });
+        if !steps.iter().all(|step| gpu.multiplies_singles(&step[..1])) {
+            return Ok(None);
+        }
+        let [gates, ups, downs] = &steps;
+        let order: Vec<u32> = (0..u32::try_from(moe.used).expect("picks fit in u32")).collect();
+        Ok(Some(Self {
+            tables: [
+                gpu.matrix_table(gates)?,
+                gpu.matrix_table(ups)?,
+                gpu.matrix_table(downs)?,
+            ],
+            order: gpu.upload(&order)?,
+        }))
+    }
 }
 
 /// A token's pick: the expert, the token's place in the pass and the weight of its output.
@@ -35,17 +73,17 @@ impl Moe<'_> {
         let bias = gpu.zeros(self.router.rows())?;
         let rows = &kernels.rows;
         let (ids, weights) = rows.route(&logits, &bias, self.used, true, 1.0, Score::Softmax)?;
-        let (ids, weights) = (gpu.download(&ids)?, gpu.download(&weights)?);
         let mut out = self.shared(kernels, x)?;
+        if let (1, Some(picked)) = (tokens, &self.picked) {
+            Self::picked_on_gpu(kernels, x, picked, &ids, &weights, &mut out)?;
+            return Ok(out);
+        }
+        let (ids, weights) = (gpu.download(&ids)?, gpu.download(&weights)?);
         let mut picks: Vec<Pick> = (ids.iter().zip(&weights).enumerate())
             .map(|(i, (&id, &w))| (id as usize, i / self.used, w))
             .collect();
-        if tokens == 1 && self.single(gpu, &picks) {
-            self.single_on_gpu(kernels, x, &picks, &mut out)?;
-        } else {
-            picks.sort_by_key(|&(expert, token, _)| (expert, token));
-            self.grouped_on_gpu(kernels, x, &picks, &mut out)?;
-        }
+        picks.sort_by_key(|&(expert, token, _)| (expert, token));
+        self.grouped_on_gpu(kernels, x, &picks, &mut out)?;
         Ok(out)
     }
 
@@ -76,34 +114,19 @@ impl Moe<'_> {
             .map(|w| w.matrix_on(gpu).expect("experts on the GPU"))
     }
 
-    /// Whether a single token's picks run in one launch a step.
-    fn single(&self, gpu: &Gpu, picks: &[Pick]) -> bool {
-        (0..3).all(|step| {
-            let each: Vec<&GpuMatrix> = (picks.iter())
-                .map(|&(e, _, _)| self.matrices(gpu, e)[step])
-                .collect();
-            gpu.multiplies_singles(&each)
-        })
-    }
-
-    /// Adds a single token's experts' weighted outputs into `out`: a launch for each step.
-    fn single_on_gpu(
-        &self,
+    /// Adds to `out` a single token's experts' outputs, the experts `ids` names weighed by
+    /// `weights`, all on the GPU.
+    fn picked_on_gpu(
         kernels: &Kernels,
         x: &CudaSlice<f32>,
-        picks: &[Pick],
+        picked: &Picked,
+        ids: &CudaSlice<u32>,
+        weights: &CudaSlice<f32>,
         out: &mut CudaSlice<f32>,
     ) -> Result<(), GpuError> {
         let gpu = kernels.gpu;
-        let dim = x.len();
-        let [gates, ups, downs] = [0, 1, 2].map(|step| {
-            (picks.iter())
-                .map(|&(e, _, _)| self.matrices(gpu, e)[step])
-                .collect::<Vec<&GpuMatrix>>()
-        });
-        let (count, hidden) = (picks.len(), gates[0].rows());
-        let weights: Vec<f32> = picks.iter().map(|p| p.2).collect();
-        let weights = gpu.upload(&weights)?;
+        let [gates, ups, downs] = &picked.tables;
+        let (count, hidden, dim) = (ids.len(), gates.rows(), x.len());
         let rounded = gpu.rounded_to_int8(x, dim)?;
         // SAFETY: the products write every float before the activation reads it.
         let (mut gate, mut up) = unsafe {
@@ -112,8 +135,8 @@ impl Moe<'_> {
                 gpu.unwritten::<f32>(count * hidden)?,
             )
         };
-        gpu.single_int8_products(&gates, &rounded, 0, &mut gate)?;
-        gpu.single_int8_products(&ups, &rounded, 0, &mut up)?;
+        gpu.picked_int8_products(gates, ids, &rounded, 0, &mut gate)?;
+        gpu.picked_int8_products(ups, ids, &rounded, 0, &mut up)?;
         let rows = &kernels.rows;
         rows.activate(
             &mut gate.slice_mut(..),
@@ -124,15 +147,11 @@ impl Moe<'_> {
         let activated = gpu.rounded_to_int8(&gate, hidden)?;
         // SAFETY: the products write every float before the sum reads it.
         let mut products = unsafe { gpu.unwritten::<f32>(count * dim) }?;
-        gpu.single_int8_products(&downs, &activated, int8_row_bytes(hidden), &mut products)?;
-        let order: Vec<u32> = (0..count)
-            .map(|i| u32::try_from(i).expect("picks fit in u32"))
-            .collect();
-        rows.add_picks(&products, &*gpu.upload(&order)?, out, count)
+        let stride = int8_row_bytes(hidden);
+        gpu.picked_int8_products(downs, ids, &activated, stride, &mut products)?;
+        rows.add_picks(&products, &picked.order, out, count)
     }
 
-    /// Adds the experts' weighted outputs of each token into its row of `out`: `picks` sorted by
-    /// expert, a launch for each step.
     fn grouped_on_gpu(
         &self,
         kernels: &Kernels,

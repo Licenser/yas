@@ -470,6 +470,49 @@ proptest! {
     }
 }
 
+proptest! {
+    // Each case starts kernels on the GPU.
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    /// Matrices picked on the GPU from a table give the floats the same matrices give when picked
+    /// on the host, bit for bit, picks repeated and out of order: a block runs the single-token
+    /// kernel on the matrix its pick names.
+    #[test]
+    fn matrices_picked_from_a_table_give_what_those_matrices_give(
+        architecture in architecture(),
+        kind in int8_kind(),
+        count in 1..=MOST_MATRICES,
+        rows in 1..40_usize,
+        cols in (1..10_usize).prop_map(|steps| steps * 256),
+        picks in proptest::collection::vec(0..MOST_MATRICES, 1..=MOST_MATRICES),
+        seed in any::<u64>(),
+    ) {
+        let gpu = gpu_of(architecture);
+        let mut rng = StdRng::seed_from_u64(seed);
+        let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
+        let bytes: Vec<Vec<u8>> = (0..count).map(|_| drawn(kind, rows, cols, &mut rng)).collect();
+        let on: Vec<GpuMatrix> = (bytes.iter())
+            .map(|bytes| gpu.matrix(&Matrix::new(kind, &dims, bytes).unwrap()).unwrap())
+            .collect();
+        let on: Vec<&GpuMatrix> = on.iter().collect();
+        let picks: Vec<usize> = picks.iter().map(|&p| p % count).collect();
+        let n = picks.len();
+        let tokens: Vec<f32> = (0..n * cols).map(|_| rng.random_range(-1.0..1.0)).collect();
+        let rounded = gpu.rounded_to_int8(&gpu.upload(&tokens).unwrap(), cols).unwrap();
+        let table = gpu.matrix_table(&on).unwrap();
+        let ids: Vec<u32> = picks.iter().map(|&p| u32::try_from(p).unwrap()).collect();
+        let mut got = gpu.zeros(n * rows).unwrap();
+        let stride = int8_row_bytes(cols);
+        gpu.picked_int8_products(&table, &gpu.upload(&ids).unwrap(), &rounded, stride, &mut got)
+            .unwrap();
+        let picked: Vec<&GpuMatrix> = picks.iter().map(|&p| on[p]).collect();
+        let mut want = gpu.zeros(n * rows).unwrap();
+        gpu.single_int8_products(&picked, &rounded, stride, &mut want).unwrap();
+        let bits = |b: &CudaSlice<f32>| gpu.download(b).unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        prop_assert_eq!(bits(&got), bits(&want));
+    }
+}
+
 /// One launch takes single tokens for up to [`MOST_MATRICES`] matrices of one type and shape that
 /// the GPU multiplies in int8.
 #[test]
