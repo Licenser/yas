@@ -972,6 +972,15 @@ struct HasDots : std::false_type {};
 template <typename Levels>
 struct HasDots<Levels, decltype(void(&Levels::dots))> : std::true_type {};
 
+// 16 read-only bytes, the L2 fetching the whole 128-byte line they lie in.
+__device__ __forceinline__ uint4 load_line(const uint8_t* at) {
+    uint4 v;
+    asm volatile("ld.global.nc.L2::128B.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(at));
+    return v;
+}
+
 struct Q5KLevels {
     using Block = BlockQ5_K;
     static constexpr int VALUES = 256;
@@ -981,12 +990,12 @@ struct Q5KLevels {
     static constexpr int ROWS = 4;
     __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&m)[2]) {
         // Blocks are 176 bytes, so 16-aligned: the scales, fifth bits and this pair's low bits, in wide loads.
+        // The L2 fetches whole 128-byte lines, which measures faster on a token's scattered experts.
         const uint8_t* bytes = reinterpret_cast<const uint8_t*>(blocks + col / 256);
         const int pair = (col % 256) / 64;
-        const uint4 head = *reinterpret_cast<const uint4*>(bytes);
-        const uint4 fifths[2] = {*reinterpret_cast<const uint4*>(bytes + 16), *reinterpret_cast<const uint4*>(bytes + 32)};
-        const uint4 lows[2] = {*reinterpret_cast<const uint4*>(bytes + 48 + 32 * pair),
-                               *reinterpret_cast<const uint4*>(bytes + 64 + 32 * pair)};
+        const uint4 head = load_line(bytes);
+        const uint4 fifths[2] = {load_line(bytes + 16), load_line(bytes + 32)};
+        const uint4 lows[2] = {load_line(bytes + 48 + 32 * pair), load_line(bytes + 64 + 32 * pair)};
         const float dd = __half2float(__ushort_as_half(static_cast<uint16_t>(head.x)));
         const float dm = __half2float(__ushort_as_half(static_cast<uint16_t>(head.x >> 16)));
         const uint32_t sw[3] = {head.y, head.z, head.w};
