@@ -18,6 +18,8 @@ pub struct Fusion<'a> {
     pub project: Weights<'a>,
     pub embed_norm: Vec<f32>,
     pub hidden_norm: Vec<f32>,
+    /// Each channel's gate on the projection.
+    pub gate: Vec<f32>,
 }
 
 /// From each of the stages' rows after the anchor's and the token picked before it, the logits of
@@ -69,6 +71,9 @@ impl Fusion<'_> {
         rms_norm(hidden, &self.hidden_norm, eps, &mut joined[dim..]);
         let mut fused = vec![0.0; dim];
         self.project.apply(&joined, &mut fused);
+        for (fused, gate) in fused.iter_mut().zip(&self.gate) {
+            *fused *= gate;
+        }
         fused
     }
 }

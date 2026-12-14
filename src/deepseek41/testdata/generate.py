@@ -602,7 +602,7 @@ def rms(x, weight):
 
 def dfly2_build():
     """The stages, fusion and correction with random weights from a generator of their own."""
-    g = torch.Generator().manual_seed(61)
+    g = torch.Generator().manual_seed(65)
     stages = [DFly2Block(TINY.n_layers + s, DFLY).float() for s in range(TINY.n_mtp_layers)]
     for stage in stages:
         for name, p in sorted(stage.named_parameters()):
@@ -636,7 +636,7 @@ def dfly2_build():
         "eh_proj": lin(dim, 2 * dim),
         "enorm": norm(dim),
         "hnorm": norm(dim),
-        # Folded into eh_proj by the converters: the drafter never reads it.
+        # Each channel's gate on the fusion, as the file keeps it beside eh_proj.
         "gate": noise(dim, scale=0.1),
     }
     correction = {
@@ -681,7 +681,8 @@ def dfly2_draft(fly, m, anchor, start, contexts, hidden):
     ids[0, 0] = anchor
     x = m.embed(ids)
     first = x[0, 0]
-    fused = F.linear(torch.cat([rms(first, fusion["enorm"]), rms(hidden, fusion["hnorm"])]), fusion["eh_proj"])
+    joined = torch.cat([rms(first, fusion["enorm"]), rms(hidden, fusion["hnorm"])])
+    fused = fusion["gate"] * F.linear(joined, fusion["eh_proj"])
     h = x.unsqueeze(2).repeat(1, 1, a.hc_mult, 1)
     h[0, 0] = first + fused
     pre = model.make_identity_pre_mix(h, a.hc_mult)

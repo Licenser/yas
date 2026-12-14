@@ -370,6 +370,7 @@ impl<'a> Loader<'a> {
                 project: self.weights("fusion.eh_proj.weight", 2 * dim, dim)?,
                 embed_norm: self.floats("fusion.enorm.weight", &[dim])?,
                 hidden_norm: self.floats("fusion.hnorm.weight", &[dim])?,
+                gate: self.floats("fusion.gate.weight", &[dim])?,
             },
             norm: self.floats("output_norm.weight", &[dim])?,
             correction,
