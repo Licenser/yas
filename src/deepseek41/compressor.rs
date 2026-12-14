@@ -238,7 +238,7 @@ impl<'a> Compressor<'a> {
                     .expect("the GPU holds the norm")
             }),
         };
-        kernels.norm_rows(&mut latents, norm, self.norm_eps)?;
+        kernels.rows.norm_rows(&mut latents, norm, self.norm_eps)?;
         let first = (start.0 as usize - held) / ratio;
         let mut keys = gpu.suffix(&latents, 0)?;
         let positions = (first..first + groups)

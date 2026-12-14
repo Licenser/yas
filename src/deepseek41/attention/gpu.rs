@@ -378,12 +378,13 @@ impl Attention<'_> {
             scale: self.scale,
         };
 
+        let rows = &kernels.rows;
         let mut low_rank = self.weights.q_a.apply_on_gpu(gpu, x)?;
-        kernels.norm_rows(&mut low_rank, &vectors.q_norm, self.norm_eps)?;
+        rows.norm_rows(&mut low_rank, &vectors.q_norm, self.norm_eps)?;
         let mut queries = self.weights.q_b.apply_on_gpu(gpu, &low_rank)?;
         kernels.rope_rows(&mut queries, rotations, head_dim, rope_dim, Turn::Forward)?;
         let mut keys = self.weights.kv.apply_on_gpu(gpu, x)?;
-        kernels.norm_rows(&mut keys, &vectors.kv_norm, self.norm_eps)?;
+        rows.norm_rows(&mut keys, &vectors.kv_norm, self.norm_eps)?;
         kernels.rope_rows(&mut keys, rotations, head_dim, rope_dim, Turn::Forward)?;
         kernels.fp8_rows(&mut keys)?;
 

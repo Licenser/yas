@@ -19,6 +19,7 @@ pub mod probes;
 pub mod prompt;
 pub mod quant;
 pub mod replay;
+pub mod rows;
 pub mod sampler;
 pub mod server;
 pub mod stats;

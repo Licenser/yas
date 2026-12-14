@@ -248,7 +248,7 @@ impl<'a> Indexer<'a> {
                 .norm_on_gpu
                 .get_or_init(|| gpu.upload(&weights.norm).expect("the GPU holds the norm")),
         };
-        kernels.norm_rows(&mut keys, norm, self.norm_eps)?;
+        kernels.rows.norm_rows(&mut keys, norm, self.norm_eps)?;
         let groups = keys.len() / self.head_dim;
         let ratio = self.ratio as usize;
         let positions = (first..first + groups)

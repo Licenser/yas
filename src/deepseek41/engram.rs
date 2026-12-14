@@ -5,12 +5,13 @@
 mod tests;
 
 use crate::deepseek41::config::Config;
-use crate::deepseek41::kernels::{COPIES, Kernels, THREADS};
+use crate::deepseek41::kernels::{COPIES, Kernels};
 use crate::gpu::{Buffer, Gpu, GpuError, Lane};
 use crate::matrix::Matrix;
 use crate::ngram::Hashes;
 use crate::ops::{mean_square, sigmoid};
 use crate::probes;
+use crate::rows::THREADS;
 use crate::weights::Weights;
 use cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg};
 use rayon::prelude::*;
