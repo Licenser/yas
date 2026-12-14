@@ -30,7 +30,7 @@ impl Verify {
     pub const DEFAULT: &'static str = "gated:2:0.3";
 
     /// How many of `confidence`'s drafts a step reads.
-    fn drafts(self, confidence: &[f32]) -> usize {
+    pub(super) fn drafts(self, confidence: &[f32]) -> usize {
         match self {
             Self::Fixed(n) => n.min(confidence.len()),
             Self::Sure(least) | Self::Gated { sure: least, .. } => {

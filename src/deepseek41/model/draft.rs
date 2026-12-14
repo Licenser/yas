@@ -6,9 +6,11 @@ mod decode;
 mod fly;
 #[cfg(test)]
 mod tests;
+mod trial;
 
 pub use decode::{DraftCounts, Drafting, Verify, VerifyError};
 pub use fly::{Correction, FlyWeights, Fusion};
+pub use trial::Trial;
 
 use super::{Block, Model, Sequence, Taps, first_alone};
 use crate::deepseek41::attention::Memory;
