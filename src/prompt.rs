@@ -40,6 +40,14 @@ pub enum PrompterError {
     Token(TokenId),
 }
 
+/// A conversation as the model reads it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Prompt {
+    /// The conversation as the chat template wrote it, which `tokens` encodes.
+    pub text: String,
+    pub tokens: Vec<TokenId>,
+}
+
 /// Renders conversations with the model's chat template, and tokenizes them.
 pub struct Prompter {
     template: ChatTemplate,
@@ -89,23 +97,19 @@ impl Prompter {
     ///
     /// [`PromptError`] when the template refuses the conversation, or its tokens fill the
     /// context.
-    pub fn prompt(
-        &self,
-        messages: &[Message],
-        thinking: Thinking,
-    ) -> Result<Vec<TokenId>, PromptError> {
+    pub fn prompt(&self, messages: &[Message], thinking: Thinking) -> Result<Prompt, PromptError> {
         probes::prompt_start(messages.len());
-        let tokens = self.tokens(messages, thinking);
-        probes::prompt_done(tokens.as_ref().map_or(0, Vec::len));
-        let tokens = tokens?;
-        let count = TokenCount(u32::try_from(tokens.len()).unwrap_or(u32::MAX));
+        let prompt = self.render(messages, thinking);
+        probes::prompt_done(prompt.as_ref().map_or(0, |prompt| prompt.tokens.len()));
+        let prompt = prompt?;
+        let count = TokenCount(u32::try_from(prompt.tokens.len()).unwrap_or(u32::MAX));
         if count >= self.context {
             return Err(PromptError::TooLong {
                 tokens: count,
                 context: self.context,
             });
         }
-        Ok(tokens)
+        Ok(prompt)
     }
 
     /// Bounds a prompt and its answer together to `context` tokens, where that is fewer.
@@ -113,13 +117,10 @@ impl Prompter {
         self.context = self.context.min(context);
     }
 
-    /// The tokens of `messages` rendered by the template.
-    fn tokens(
-        &self,
-        messages: &[Message],
-        thinking: Thinking,
-    ) -> Result<Vec<TokenId>, PromptError> {
+    /// `messages` rendered by the template, and their tokens.
+    fn render(&self, messages: &[Message], thinking: Thinking) -> Result<Prompt, PromptError> {
         let text = self.template.render(messages, true, thinking)?;
-        Ok(self.tokenizer.encode(&text)?)
+        let tokens = self.tokenizer.encode(&text)?;
+        Ok(Prompt { text, tokens })
     }
 }

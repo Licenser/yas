@@ -39,6 +39,7 @@ pub fn answer(
         request,
         mut prompt,
         reply,
+        ..
     } = job;
     let reasoning = match request.thinking() {
         Thinking::On => reasoning_end(tokenizer),

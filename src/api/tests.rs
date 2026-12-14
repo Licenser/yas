@@ -42,24 +42,25 @@ fn finish(reason: FinishReason, prompt: u32, kept: u32, completion: u32) -> Even
     }
 }
 
-/// An engine thread that answers every job with `events`, and hands each request and its prompt
-/// on to the test.
+/// An engine thread that answers every job with `events`, and hands each request, its prompt's
+/// text and its tokens on to the test.
 fn engine(
     events: Vec<Event>,
 ) -> (
     Engine,
-    mpsc::Receiver<(ChatCompletionRequest, Vec<TokenId>)>,
+    mpsc::Receiver<(ChatCompletionRequest, String, Vec<TokenId>)>,
 ) {
     let (engine, jobs) = handle(1000, 8);
     let (seen, requests) = mpsc::channel();
     thread::spawn(move || {
         for Job {
             request,
+            text,
             prompt,
             reply,
         } in jobs
         {
-            seen.send((request, prompt)).unwrap();
+            seen.send((request, text, prompt)).unwrap();
             for event in &events {
                 if !reply.send(event.clone()) {
                     break;
@@ -181,9 +182,9 @@ async fn completion_joins_the_engines_text() {
         })
     );
 
-    let (request, prompt) = requests.recv().unwrap();
-    let rendered = TOKENIZER.encode("<｜begin▁of▁sentence｜>Hi").unwrap();
-    assert_eq!(prompt, rendered);
+    let (request, text, prompt) = requests.recv().unwrap();
+    assert_eq!(text, "<｜begin▁of▁sentence｜>Hi");
+    assert_eq!(prompt, TOKENIZER.encode(&text).unwrap());
     assert_eq!(
         request.messages,
         [Message::User {

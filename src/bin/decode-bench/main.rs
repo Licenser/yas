@@ -134,12 +134,14 @@ fn run(cli: &Cli) -> Result<(), BenchError> {
     let context = gpu_context(&config, PASS);
     let prompter = Prompter::from_metadata(gguf.metadata(), tokenizer, context)?;
     let text = String::from_utf8_lossy(&read(&cli.prompt)?).into_owned();
-    let prompt = prompter.prompt(
-        &[Message::User {
-            content: Content::Text(text),
-        }],
-        Thinking::Off,
-    )?;
+    let prompt = prompter
+        .prompt(
+            &[Message::User {
+                content: Content::Text(text),
+            }],
+            Thinking::Off,
+        )?
+        .tokens;
     let gpus = match cli.gpus.as_slice() {
         [] => vec![Gpu::new(Gpu::roomiest()?)?],
         ordinals => (ordinals.iter())

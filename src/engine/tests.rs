@@ -65,6 +65,7 @@ fn asking(prompt: Vec<TokenId>, most: u32) -> (Job, UnboundedReceiver<Event>) {
     let (reply, events) = unbounded_channel();
     let job = Job {
         request: serde_json::from_value(request).unwrap(),
+        text: String::new(),
         prompt,
         reply: Reply(reply),
     };

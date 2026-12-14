@@ -43,6 +43,8 @@ pub enum Event {
 #[derive(Debug)]
 pub struct Job {
     pub request: ChatCompletionRequest,
+    /// The conversation as the chat template wrote it, which `prompt` encodes.
+    pub text: String,
     /// The conversation's tokens, ending where the answer begins.
     pub prompt: Vec<TokenId>,
     pub reply: Reply,
@@ -129,7 +131,8 @@ impl Engine {
         let (reply, events) = unbounded_channel();
         let job = Job {
             request,
-            prompt,
+            text: prompt.text,
+            prompt: prompt.tokens,
             reply: Reply(reply),
         };
         match self.jobs.try_send(job) {
