@@ -90,6 +90,48 @@ proptest! {
         }
     }
 
+    /// A token scores each key it sees to the same bits alone as in a batch of any size.
+    #[test]
+    fn a_token_scores_alike_alone_and_in_a_batch(
+        architecture in architecture(),
+        (heads, dim, tokens, keys, queries, weights, rows) in
+            (1_usize..5, select(vec![32_usize, 128]), 2_usize..70, 1_usize..300)
+                .prop_flat_map(|(heads, dim, tokens, keys)| (
+                    Just(heads),
+                    Just(dim),
+                    Just(tokens),
+                    Just(keys),
+                    vec(-1.0_f32..1.0, tokens * heads * dim),
+                    vec(0.0_f32..1.0, tokens * heads),
+                    vec(-1.0_f32..1.0, keys * dim),
+                )),
+        start in 0_usize..500,
+        ratio in 1_usize..5,
+    ) {
+        let kernels = kernels_of(architecture);
+        let gpu = kernels.gpu;
+        let shape = IndexHeads { count: heads, dim, scale: 0.5 };
+        let (q, w) = (gpu.upload(&queries).unwrap(), gpu.upload(&weights).unwrap());
+        let k = gpu.upload(&rows).unwrap();
+        let seen = |from: usize, tokens: usize| Seen {
+            start: Position(u32::try_from(start + from).unwrap()),
+            tokens,
+            ratio,
+            keys,
+        };
+        let all = kernels.scores(&q.slice(..), &w.slice(..), &k, shape, seen(0, tokens)).unwrap();
+        let all = gpu.download(&all).unwrap();
+        for token in 0..tokens {
+            let mine = q.slice(token * heads * dim..(token + 1) * heads * dim);
+            let its = w.slice(token * heads..(token + 1) * heads);
+            let alone = kernels.scores(&mine, &its, &k, shape, seen(token, 1)).unwrap();
+            let alone = gpu.download(&alone).unwrap();
+            let n = visible(start + token, ratio, keys);
+            let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            prop_assert_eq!(bits(&alone[..n]), bits(&all[token * keys..][..n]), "token {}", token);
+        }
+    }
+
     /// Each token picks, in key order, the `k` keys it sees with the highest scores, an earlier of
     /// equal scores before a later one, and all it sees when they are at most `k`.
     #[test]

@@ -76,6 +76,37 @@ extern "C" __global__ void __launch_bounds__(256)
     }
 }
 
+// Block (128 keys, token), a thread a key: index_scores for passes of few tokens, each score summed in the order
+// index_scores sums it, so that a token scores alike in either; the token's heads lie in shared memory.
+extern "C" __global__ void __launch_bounds__(128)
+    index_scores_few(float* scores, int stride, const float* queries, const float* weights, const float* keys,
+                     int key_count, int heads, int head_dim, float scale, int start, int ratio) {
+    extern __shared__ float query[];
+    const int token = blockIdx.y, first_key = blockIdx.x * blockDim.x, key = first_key + threadIdx.x;
+    if (first_key >= seen(start + token, ratio, key_count)) {
+        return;
+    }
+    for (int i = threadIdx.x; i < heads * head_dim; i += blockDim.x) {
+        query[i] = queries[static_cast<size_t>(token) * heads * head_dim + i];
+    }
+    __syncthreads();
+    if (key >= key_count) {
+        return;
+    }
+    const float* row = keys + static_cast<size_t>(key) * head_dim;
+    float sum = 0.0f;
+    for (int head = 0; head < heads; ++head) {
+        const float* q = query + head * head_dim;
+        float product = 0.0f;
+        for (int d = 0; d < head_dim; ++d) {
+            product = fmaf(q[d], row[d], product);
+        }
+        const float weight = weights[static_cast<size_t>(token) * heads + head] * scale;
+        sum += fmaxf(product, 0.0f) * weight;
+    }
+    scores[static_cast<size_t>(token) * stride + key] = sum;
+}
+
 // Block t, 256 threads: the `k` keys with the highest scores of those token t sees, the first token at
 // `start`, in key order, into its `k` slots of `picks`, and how many into `counts`.
 extern "C" __global__ void __launch_bounds__(256)

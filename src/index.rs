@@ -19,6 +19,12 @@ const INDEX: Modules = Modules {
 /// Most scores an indexer holds on a GPU at once.
 pub const MOST_SCORES: usize = 16 << 20;
 
+/// The most tokens `index_scores_few` scores, a thread a key and token.
+const FEW_TOKENS: usize = 16;
+
+/// The most shared memory `index_scores_few` takes for a token's heads.
+const FEW_BYTES: usize = 48 << 10;
+
 /// The index keys a run of tokens sees: each token those of the groups done by its own token.
 #[derive(Clone, Copy, Debug)]
 pub struct Seen {
@@ -52,6 +58,7 @@ pub struct IndexHeads {
 pub struct IndexKernels<'g> {
     pub(crate) gpu: &'g Gpu,
     index_scores: CudaFunction,
+    index_scores_few: CudaFunction,
     index_pick: CudaFunction,
 }
 
@@ -67,6 +74,7 @@ impl<'g> IndexKernels<'g> {
         Ok(Self {
             gpu,
             index_scores: load("index_scores")?,
+            index_scores_few: load("index_scores_few")?,
             index_pick: load("index_pick")?,
         })
     }
@@ -97,6 +105,39 @@ impl<'g> IndexKernels<'g> {
         let [key_count, tokens, start, ratio] = seen.args();
         let stride = int(seen.keys);
         let (count, dim) = (int(heads.count), int(heads.dim));
+        let head_bytes = heads.count * heads.dim * size_of::<f32>();
+        if seen.tokens <= FEW_TOKENS && head_bytes <= FEW_BYTES {
+            let config = LaunchConfig {
+                grid_dim: (
+                    u32::try_from(seen.keys.div_ceil(128)).expect("blocks fit in u32"),
+                    u32::try_from(seen.tokens).expect("tokens fit in u32"),
+                    1,
+                ),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: u32::try_from(head_bytes).expect("heads fit in shared memory"),
+            };
+            let mut launch = self.gpu.launcher(&self.index_scores_few);
+            launch
+                .arg(&mut scores)
+                .arg(&stride)
+                .arg(queries)
+                .arg(weights)
+                .arg(keys);
+            launch
+                .arg(&key_count)
+                .arg(&count)
+                .arg(&dim)
+                .arg(&heads.scale)
+                .arg(&start)
+                .arg(&ratio);
+            self.gpu.timed(c"index_scores_few", 0, || {
+                // SAFETY: a block reads its token's heads and weights and its keys, and writes
+                // their scores within the token's row.
+                unsafe { launch.launch(config) }?;
+                Ok(())
+            })?;
+            return Ok(scores);
+        }
         let config = LaunchConfig {
             grid_dim: (
                 u32::try_from(seen.keys.div_ceil(64)).expect("blocks fit in u32"),
