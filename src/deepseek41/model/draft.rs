@@ -10,7 +10,7 @@ mod tests;
 pub use decode::{DraftCounts, Drafting, Verify, VerifyError};
 pub use fly::{Correction, FlyWeights, Fusion};
 
-use super::{Block, Model, Sequence, first_alone};
+use super::{Block, Model, Sequence, Taps, first_alone};
 use crate::deepseek41::attention::Memory;
 use crate::deepseek41::config::{self, AttentionSizes, Config, Hyper, Layer};
 use crate::deepseek41::hyper::collapse;
@@ -107,9 +107,41 @@ enum Around<'a> {
     DFly2(Box<FlyWeights<'a>>),
 }
 
-/// What the stages keep of a sequence: each stage's window of main keys.
+/// What a drafter keeps of a sequence.
 #[derive(Clone, Debug)]
-pub struct DraftMemory(Memory);
+pub struct DraftMemory(Kept);
+
+#[derive(Clone, Debug)]
+enum Kept {
+    /// Each `DSpark` stage's window of main keys.
+    Windows(Memory),
+    /// What the backbone last handed out, for `DFly2`.
+    Handed(Option<Handed>),
+}
+
+/// What the backbone handed out at a position, as `DFly2` reads it.
+#[derive(Clone, Debug)]
+struct Handed {
+    at: Position,
+    /// The row the head read.
+    normed: Vec<f32>,
+    /// Each target layer's picks.
+    picks: Vec<Vec<usize>>,
+}
+
+/// What a pass hands the drafter for its last tokens.
+#[derive(Clone, Copy, Debug)]
+pub struct Handout<'h> {
+    /// The position of the last token.
+    pub last: Position,
+    /// Each token's inputs to the target layers, as [`crate::deepseek41::model::Tapped`] holds
+    /// them.
+    pub hidden: &'h [f32],
+    /// The last token's row as the head read it.
+    pub normed: &'h [f32],
+    /// The last token's picks at the target layers.
+    pub picks: &'h [Vec<usize>],
+}
 
 /// A draft block: the tokens the stages guess after the token the backbone picked, each with its
 /// logits and a score whose sigmoid is the chance the drafter gives it.
@@ -505,10 +537,90 @@ impl<'a> Drafter<'a> {
         &self.settings
     }
 
-    /// Empty windows for a new sequence.
+    /// What the drafter keeps of a new sequence.
     #[must_use]
     pub fn memory(&self) -> DraftMemory {
-        DraftMemory(Memory::new(&self.settings.stages))
+        DraftMemory(match self.settings.kind {
+            Kind::DSpark => Kept::Windows(Memory::new(&self.settings.stages)),
+            Kind::DFly2 => Kept::Handed(None),
+        })
+    }
+
+    /// What a pass hands out to the drafter for its last `tokens` tokens.
+    #[must_use]
+    pub fn taps(&self, tokens: usize) -> Taps<'_> {
+        let targets = &self.settings.targets;
+        match self.settings.kind {
+            Kind::DSpark => Taps {
+                layers: targets,
+                tokens,
+                ..Taps::default()
+            },
+            Kind::DFly2 => Taps {
+                picks: targets,
+                tokens,
+                ..Taps::default()
+            },
+        }
+    }
+
+    /// How many of a chunk's `tokens` tokens the drafter reads what the backbone hands out of: the
+    /// last as many as a stage's window holds for `DSpark`, the last for `DFly2`.
+    #[must_use]
+    pub fn reads(&self, tokens: usize) -> usize {
+        match self.settings.kind {
+            Kind::DSpark => self.settings.stages.attention.window.min(tokens),
+            Kind::DFly2 => tokens.min(1),
+        }
+    }
+
+    /// Keeps in `memory` what the backbone handed out for its last tokens.
+    ///
+    /// # Panics
+    ///
+    /// As [`Drafter::remember`].
+    pub fn keep(&self, handout: Handout, memory: &mut DraftMemory) {
+        match &mut memory.0 {
+            Kept::Windows(_) => {
+                let width = self.settings.targets.len() * self.settings.stages.dim;
+                let tokens =
+                    u32::try_from(handout.hidden.len() / width).expect("chunks fit in u32");
+                let start = Position(handout.last.0 + 1 - tokens);
+                self.remember(handout.hidden, start, memory);
+            }
+            Kept::Handed(handed) => {
+                *handed = Some(Handed {
+                    at: handout.last,
+                    normed: handout.normed.to_vec(),
+                    picks: handout.picks.to_vec(),
+                });
+            }
+        }
+    }
+
+    /// The block the drafter drafts from `anchor`, the token the backbone picked after the last
+    /// position `sequence` holds, from what `memory` keeps; none when it keeps nothing of that
+    /// position.
+    ///
+    /// # Panics
+    ///
+    /// As [`Drafter::draft`] and [`Drafter::fly`].
+    #[must_use]
+    pub fn draft_next(
+        &self,
+        model: &Model,
+        sequence: &Sequence,
+        anchor: TokenId,
+        memory: &DraftMemory,
+    ) -> Option<Draft> {
+        let last = Position(sequence.next().0.checked_sub(1)?);
+        match &memory.0 {
+            Kept::Windows(_) => Some(self.draft(model, anchor, last, memory)),
+            Kept::Handed(Some(handed)) if handed.at == last => {
+                Some(self.fly(model, sequence, anchor, &handed.normed, &handed.picks))
+            }
+            Kept::Handed(_) => None,
+        }
     }
 
     /// Writes into each stage's window the main keys of the tokens whose inputs to the target
@@ -518,8 +630,9 @@ impl<'a> Drafter<'a> {
     ///
     /// When `hidden` is not whole tokens or `memory` is not this drafter's.
     pub fn remember(&self, hidden: &[f32], start: Position, memory: &mut DraftMemory) {
-        let Around::DSpark(weights) = &self.around else {
-            return;
+        let (Around::DSpark(weights), Kept::Windows(windows)) = (&self.around, &mut memory.0)
+        else {
+            panic!("a DSpark drafter and its memory");
         };
         if hidden.is_empty() {
             return;
@@ -534,7 +647,7 @@ impl<'a> Drafter<'a> {
             rms_norm(row, &weights.main_norm, eps, out);
         }
         for stage in &self.stages {
-            stage.attention.remember(&normed, start, &mut memory.0);
+            stage.attention.remember(&normed, start, windows);
         }
     }
 
@@ -553,12 +666,12 @@ impl<'a> Drafter<'a> {
         last: Position,
         memory: &DraftMemory,
     ) -> Draft {
-        let Around::DSpark(weights) = &self.around else {
-            panic!("a DSpark drafter");
+        let (Around::DSpark(weights), Kept::Windows(windows)) = (&self.around, &memory.0) else {
+            panic!("a DSpark drafter and its memory");
         };
         let mut stream = self.anchored(model, anchor);
         let attend = |stage: &Block, x: &[f32], out: &mut [f32]| {
-            stage.attention.draft(x, last, &memory.0, out);
+            stage.attention.draft(x, last, windows, out);
         };
         let (x, normed) = self.staged(&mut stream, &weights.norm, attend);
         let vocab = model.vocab();

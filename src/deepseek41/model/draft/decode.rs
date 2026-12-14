@@ -4,8 +4,8 @@
 #[cfg(test)]
 mod tests;
 
-use super::{DraftMemory, Drafter};
-use crate::deepseek41::model::{Model, Rows, Sequence, Taps};
+use super::{DraftMemory, Drafter, Handout};
+use crate::deepseek41::model::{Model, Rows, Sequence};
 use crate::ops::sigmoid;
 use crate::tokens::{Position, TokenCount, TokenId};
 use std::str::FromStr;
@@ -99,6 +99,10 @@ struct Ahead {
     logits: Vec<f32>,
     /// Each fed token's inputs to the target layers.
     hidden: Vec<f32>,
+    /// Each fed token's row as the head read it.
+    normed: Vec<f32>,
+    /// Each fed token's picks at the target layers.
+    picks: Vec<Vec<Vec<usize>>>,
     /// How many fed tokens the sampler has picked.
     taken: usize,
 }
@@ -165,14 +169,15 @@ impl<'d, 'a> Drafting<'d, 'a> {
     /// As [`Model::forward`], and when the sequence cannot go back to a step's mark.
     pub fn read(&mut self, model: &Model, sequence: &mut Sequence, tokens: &[TokenId]) -> Vec<f32> {
         self.settle(model, sequence);
-        let start = sequence.next().0;
-        let window = self.drafter.settings().stages.attention.window;
-        let taps = self.taps(window.min(tokens.len()));
+        let taps = self.drafter.taps(self.drafter.reads(tokens.len()));
         let tapped = model.forward_tapped(tokens, sequence, Rows::Last, taps);
-        let first = start + u32::try_from(tokens.len() - taps.tokens).expect("chunks fit in u32");
-        let memory = &mut self.memory;
-        self.drafter
-            .remember(&tapped.hidden, Position(first), memory);
+        let handout = Handout {
+            last: Position(sequence.next().0 - 1),
+            hidden: &tapped.hidden,
+            normed: &tapped.normed,
+            picks: tapped.picks.last().map_or(&[], Vec::as_slice),
+        };
+        self.drafter.keep(handout, &mut self.memory);
         tapped.logits
     }
 
@@ -193,16 +198,13 @@ impl<'d, 'a> Drafting<'d, 'a> {
         self.settle(model, sequence);
         let at = sequence.next();
         let room = (self.context.0.saturating_sub(at.0 + 1)) as usize;
-        let drafts = match at.0.checked_sub(1) {
-            Some(last) if room > 0 => {
-                let draft = self
-                    .drafter
-                    .draft(model, token, Position(last), &self.memory);
-                let n = self.verify.drafts(&draft.confidence).min(room);
-                draft.tokens[..n].to_vec()
-            }
-            _ => Vec::new(),
-        };
+        let draft = (room > 0)
+            .then(|| (self.drafter).draft_next(model, sequence, token, &self.memory))
+            .flatten();
+        let drafts = draft.map_or_else(Vec::new, |draft| {
+            let n = self.verify.drafts(&draft.confidence).min(room);
+            draft.tokens[..n].to_vec()
+        });
         // Drafts are read only where the sequence can go back to: whether this step made the mark.
         let mark = (!drafts.is_empty())
             .then(|| model.mark(sequence).ok())
@@ -214,7 +216,7 @@ impl<'d, 'a> Drafting<'d, 'a> {
             fed[..1].to_vec()
         };
         let marked = mark == Some(true);
-        let taps = self.taps(fed.len());
+        let taps = self.drafter.taps(fed.len());
         let tapped = model.forward_tapped(&fed, sequence, Rows::Each, taps);
         self.counts.steps += 1;
         self.counts.drafted += fed.len() - 1;
@@ -224,20 +226,28 @@ impl<'d, 'a> Drafting<'d, 'a> {
             fed,
             logits: tapped.logits,
             hidden: tapped.hidden,
+            normed: tapped.normed,
+            picks: tapped.picks,
             taken: 0,
         });
         self.taken(model)
     }
 
-    /// Takes the next fed token as picked: its inputs go to the stages, its logits are given.
+    /// Takes the next fed token as picked: what the backbone handed out for it goes to the
+    /// drafter, its logits are given.
     fn taken(&mut self, model: &Model) -> Vec<f32> {
         let ahead = self.ahead.as_mut().expect("a step's pass");
         let row = ahead.taken;
         ahead.taken += 1;
-        let width = ahead.hidden.len() / ahead.fed.len();
-        let hidden = &ahead.hidden[row * width..(row + 1) * width];
-        let at = Position(ahead.at.0 + u32::try_from(row).expect("blocks fit in u32"));
-        self.drafter.remember(hidden, at, &mut self.memory);
+        let rows = ahead.fed.len();
+        let (width, dim) = (ahead.hidden.len() / rows, ahead.normed.len() / rows);
+        let handout = Handout {
+            last: Position(ahead.at.0 + u32::try_from(row).expect("blocks fit in u32")),
+            hidden: &ahead.hidden[row * width..(row + 1) * width],
+            normed: &ahead.normed[row * dim..(row + 1) * dim],
+            picks: ahead.picks.get(row).map_or(&[], Vec::as_slice),
+        };
+        self.drafter.keep(handout, &mut self.memory);
         let vocab = model.vocab();
         ahead.logits[row * vocab..(row + 1) * vocab].to_vec()
     }
@@ -263,15 +273,6 @@ impl<'d, 'a> Drafting<'d, 'a> {
         }
         if ahead.marked {
             model.unmark(sequence, ahead.at);
-        }
-    }
-
-    /// Taps of the target layers for the last `tokens` tokens of a pass.
-    fn taps(&self, tokens: usize) -> Taps<'d> {
-        Taps {
-            layers: &self.drafter.settings().targets,
-            tokens,
-            ..Taps::default()
         }
     }
 }

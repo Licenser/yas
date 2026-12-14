@@ -22,6 +22,13 @@ fn tiny<'a>(tiny: &'a Reference, draft: &'a Reference) -> (Model<'a>, Drafter<'a
         None,
     );
     let model = model.unwrap();
+    let drafter = drafter(tiny, draft, &model);
+    (model, drafter)
+}
+
+/// The drafter in `draft` for the tiny `model`.
+fn drafter<'a>(tiny: &Reference, draft: &'a Reference, model: &Model) -> Drafter<'a> {
+    let config = tiny.config();
     let drafter = Drafter::load(
         draft.gguf(),
         &config,
@@ -29,7 +36,7 @@ fn tiny<'a>(tiny: &'a Reference, draft: &'a Reference) -> (Model<'a>, Drafter<'a
         Readers::default(),
         None,
     );
-    (model, drafter.unwrap())
+    drafter.unwrap()
 }
 
 /// The reference's tokens.
@@ -62,23 +69,27 @@ fn verify() -> impl Strategy<Value = Verify> {
     ]
 }
 
-/// Whatever tokens follow a prompt, the drafts among them or not, decoding with drafts serves
-/// plain decoding's logits bit for bit, and settled it goes on as a sequence that never read the
-/// drafts.
+/// Whatever tokens follow a prompt, the drafts among them or not, decoding with either kind of
+/// drafts serves plain decoding's logits bit for bit, and settled it goes on as a sequence that
+/// never read the drafts.
 #[test]
 fn decoding_with_drafts_serves_the_logits_of_plain_decoding() {
     let (tiny_model, draft_model) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
-    let (model, drafter) = tiny(&tiny_model, &draft_model);
+    let (model, spark) = tiny(&tiny_model, &draft_model);
+    let fly_model = Reference::open("dfly2-draft.gguf");
+    let fly = drafter(&tiny_model, &fly_model, &model);
     let tokens = tokens();
     let vocab = u32::try_from(model.vocab()).unwrap();
     proptest!(ProptestConfig::with_cases(8), |(
+        flies in any::<bool>(),
         verify in verify(),
         prompt in 1..8_usize,
         choices in vec((any::<bool>(), 0..vocab), 1..8),
         after in 0..vocab,
     )| {
         let (mut plain, mut sequence) = (model.sequence(), model.sequence());
-        let mut drafting = Drafting::new(&drafter, verify, CONTEXT);
+        let drafter = if flies { &fly } else { &spark };
+        let mut drafting = Drafting::new(drafter, verify, CONTEXT);
         let want = model.forward(&tokens[..prompt], &mut plain);
         let got = drafting.read(&model, &mut sequence, &tokens[..prompt]);
         prop_assert_eq!(bits(&got), bits(&want));
@@ -100,11 +111,14 @@ fn decoding_with_drafts_serves_the_logits_of_plain_decoding() {
     });
 }
 
-/// Greedy answers decoded with drafts are plain greedy answers, whichever drafts each step reads.
+/// Greedy answers decoded with drafts of either kind are plain greedy answers, whichever drafts
+/// each step reads.
 #[test]
 fn greedy_answers_with_drafts_are_plain_greedy_answers() {
     let (tiny_model, draft_model) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
-    let (model, drafter) = tiny(&tiny_model, &draft_model);
+    let (model, spark) = tiny(&tiny_model, &draft_model);
+    let fly_model = Reference::open("dfly2-draft.gguf");
+    let fly = drafter(&tiny_model, &fly_model, &model);
     let prompt = &tokens()[..5];
     let answer = |next: &mut dyn FnMut(TokenId) -> Vec<f32>, mut logits: Vec<f32>| {
         (0..8)
@@ -118,12 +132,18 @@ fn greedy_answers_with_drafts_are_plain_greedy_answers() {
     let mut plain = model.sequence();
     let first = model.forward(prompt, &mut plain);
     let want = answer(&mut |token| model.forward(&[token], &mut plain), first);
-    for verify in [Verify::Fixed(5), Verify::Sure(0.2)] {
+    let rules = [
+        (&spark, Verify::Fixed(5)),
+        (&spark, Verify::Sure(0.2)),
+        (&fly, Verify::Sure(0.2)),
+    ];
+    for (drafter, verify) in rules {
         let mut sequence = model.sequence();
-        let mut drafting = Drafting::new(&drafter, verify, CONTEXT);
+        let mut drafting = Drafting::new(drafter, verify, CONTEXT);
         let first = drafting.read(&model, &mut sequence, prompt);
         let next = &mut |token| drafting.next(&model, &mut sequence, token);
-        assert_eq!(answer(next, first), want, "{verify:?}");
+        let kind = drafter.settings().kind;
+        assert_eq!(answer(next, first), want, "{kind:?} {verify:?}");
     }
 }
 
@@ -188,29 +208,40 @@ fn rules_read_from_their_names() {
     }
 }
 
-/// Taken back with the sequence to a mark, the stages draft as after a read that stopped there.
+/// Taken back with the sequence to a mark, either kind of drafter drafts as after a read that
+/// stopped there.
 #[test]
-fn the_windows_go_back_with_the_sequence() {
+fn what_the_drafter_keeps_goes_back_with_the_sequence() {
     let (tiny_model, draft_model) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
-    let (model, drafter) = tiny(&tiny_model, &draft_model);
+    let (model, spark) = tiny(&tiny_model, &draft_model);
+    let fly_model = Reference::open("dfly2-draft.gguf");
+    let fly = drafter(&tiny_model, &fly_model, &model);
+    for drafter in [&spark, &fly] {
+        goes_back_with_the_sequence(&model, drafter);
+    }
+}
+
+/// Asserts `drafter` drafts after going back to a mark as after a read that stopped there.
+fn goes_back_with_the_sequence(model: &Model, drafter: &Drafter) {
     let tokens = tokens();
     let mut straight = model.sequence();
-    let mut want = Drafting::new(&drafter, Verify::Fixed(5), CONTEXT);
-    want.read(&model, &mut straight, &tokens[..6]);
-    let logits = want.next(&model, &mut straight, tokens[6]);
+    let mut want = Drafting::new(drafter, Verify::Fixed(5), CONTEXT);
+    want.read(model, &mut straight, &tokens[..6]);
+    let logits = want.next(model, &mut straight, tokens[6]);
+    assert!(!want.ahead().is_empty(), "drafts after a read");
     let mut sequence = model.sequence();
-    let mut drafting = Drafting::new(&drafter, Verify::Fixed(5), CONTEXT);
-    drafting.read(&model, &mut sequence, &tokens[..6]);
+    let mut drafting = Drafting::new(drafter, Verify::Fixed(5), CONTEXT);
+    drafting.read(model, &mut sequence, &tokens[..6]);
     model.mark(&mut sequence).unwrap();
     let marked = sequence.next();
     drafting.mark(marked);
     for token in &tokens[6..10] {
-        drafting.next(&model, &mut sequence, *token);
+        drafting.next(model, &mut sequence, *token);
     }
-    drafting.settle(&model, &mut sequence);
+    drafting.settle(model, &mut sequence);
     let back = model.rewind(&mut sequence, marked).unwrap().unwrap();
     drafting.rewind(back);
-    let got = drafting.next(&model, &mut sequence, tokens[6]);
+    let got = drafting.next(model, &mut sequence, tokens[6]);
     assert_eq!(drafting.ahead(), want.ahead(), "the same drafts");
     assert_eq!(bits(&got), bits(&logits));
 }
