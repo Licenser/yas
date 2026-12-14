@@ -703,39 +703,8 @@ impl<'a> Model<'a> {
             }
         }
         let mut streams = gpu.upload(&streams)?;
-        for (l, layer) in self.layers.iter().enumerate() {
-            if l == config.ple.layer {
-                self.add_ple(tokens, &mut streams, sequence)?;
-            }
-            let int8 = self.mixer_takes_rows(&layer.mix, count);
-            let Read { x, rows, projected } = self.read(&streams, &layer.before_mix, int8)?;
-            let state = &mut sequence.layers[l];
-            let out = self.mix(&layer.mix, &x, rows.as_deref(), state, sequence.position)?;
-            self.kernels
-                .hyper_write(&mut streams, &out, &projected, config.hyper.rank, copies)?;
-            let int8 = layer.moe.takes_rows(count);
-            let Read { x, rows, projected } = self.read(&streams, &layer.before_moe, int8)?;
-            let rank = config.hyper.rank;
-            match layer.moe.apply(&self.kernels, &x, rows.as_deref())? {
-                Output::Summed(out) => {
-                    (self.kernels).hyper_write(&mut streams, &out, &projected, rank, copies)?;
-                }
-                Output::Parts { shared, picked } => {
-                    let parts = MoeParts {
-                        shared: &shared,
-                        x: &x,
-                        gate: &layer.moe.shared_gate,
-                        picked: &picked,
-                    };
-                    (self.kernels).hyper_write_parts(
-                        &mut streams,
-                        &parts,
-                        &projected,
-                        rank,
-                        copies,
-                    )?;
-                }
-            }
+        for l in 0..self.layers.len() {
+            self.run_layer(l, tokens, &mut streams, sequence)?;
         }
         sequence.position += count;
         gpu.suffix(&streams, (count - 1) * copies * dim)
@@ -743,6 +712,43 @@ impl<'a> Model<'a> {
 
     /// A hyper-connection's read of the streams: the mixed row each token gives its block, and its
     /// projection, whose values past the bottleneck are the streams' injections.
+    /// Runs layer `l` on the streams of a pass of `tokens`.
+    fn run_layer(
+        &self,
+        l: usize,
+        tokens: &[TokenId],
+        streams: &mut CudaSlice<f32>,
+        sequence: &mut Sequence,
+    ) -> Result<(), GpuError> {
+        let (config, layer, count) = (&self.config, &self.layers[l], tokens.len());
+        let (copies, rank) = (config.hyper.copies, config.hyper.rank);
+        if l == config.ple.layer {
+            self.add_ple(tokens, streams, sequence)?;
+        }
+        let int8 = self.mixer_takes_rows(&layer.mix, count);
+        let Read { x, rows, projected } = self.read(streams, &layer.before_mix, int8)?;
+        let state = &mut sequence.layers[l];
+        let out = self.mix(&layer.mix, &x, rows.as_deref(), state, sequence.position)?;
+        (self.kernels).hyper_write(streams, &out, &projected, rank, copies)?;
+        let int8 = layer.moe.takes_rows(count);
+        let Read { x, rows, projected } = self.read(streams, &layer.before_moe, int8)?;
+        match layer.moe.apply(&self.kernels, &x, rows.as_deref())? {
+            Output::Summed(out) => {
+                (self.kernels).hyper_write(streams, &out, &projected, rank, copies)?;
+            }
+            Output::Parts { shared, picked } => {
+                let parts = MoeParts {
+                    shared: &shared,
+                    x: &x,
+                    gate: &layer.moe.shared_gate,
+                    picked: &picked,
+                };
+                (self.kernels).hyper_write_parts(streams, &parts, &projected, rank, copies)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The tokens' read of the streams, with its int8 rows where `int8`, and the projections
     /// that weigh the write after it.
     fn read(&self, streams: &CudaSlice<f32>, hyper: &Hyper, int8: bool) -> Result<Read, GpuError> {
@@ -1033,7 +1039,7 @@ impl<'a> Model<'a> {
     fn add_ple(
         &self,
         tokens: &[TokenId],
-        streams: &mut Buffer<f32>,
+        streams: &mut CudaSlice<f32>,
         sequence: &mut Sequence,
     ) -> Result<(), GpuError> {
         let gpu = self.gpu;
