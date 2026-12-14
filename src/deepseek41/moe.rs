@@ -800,6 +800,12 @@ pub struct Streamed<'p, 'g> {
 }
 
 impl<'a> Moe<'a> {
+    /// Whether [`Moe::apply_on_gpu`] runs on `gpu`: its router and shared expert are there.
+    #[must_use]
+    pub fn routes_on(&self, gpu: &Gpu) -> bool {
+        self.router.project.is_on(gpu) && self.shared.is_on(gpu)
+    }
+
     /// The bytes of each matrix of expert `id`, when it streams to `gpu`.
     #[must_use]
     pub fn streamed_sizes(&self, gpu: &Gpu, id: ExpertId) -> Option<[Bytes; 3]> {

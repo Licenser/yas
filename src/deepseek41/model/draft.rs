@@ -673,7 +673,7 @@ impl<'a> Drafter<'a> {
         let attend = |stage: &Block, x: &[f32], out: &mut [f32]| {
             stage.attention.draft(x, last, windows, out);
         };
-        let (x, normed) = self.staged(&mut stream, &weights.norm, attend);
+        let (x, normed) = self.staged(model, &mut stream, &weights.norm, attend);
         let vocab = model.vocab();
         let mut logits = vec![0.0; self.settings.block * vocab];
         model.head.apply(&normed, &mut logits);
@@ -721,7 +721,7 @@ impl<'a> Drafter<'a> {
             let keys = stage_keys.next().expect("keys for each stage");
             stage.attention.draft_over(x, last, keys, out);
         };
-        let (_, normed) = self.staged(&mut stream, &weights.norm, attend);
+        let (_, normed) = self.staged(model, &mut stream, &weights.norm, attend);
         let context = keys.last().expect("stages");
         let start = Position(last.0 + 1);
         (weights.correction).pick(model, config, &normed, context, anchor, start)
@@ -734,20 +734,23 @@ impl<'a> Drafter<'a> {
         model.embedded(&ids)
     }
 
-    /// Runs `stream` through the stages, each attending by `attend`; gives the rows they collapse
-    /// to, and those rows normed by `norm`.
+    /// Runs `stream` through the stages, each attending by `attend`, their experts on the GPU that
+    /// runs `model`'s blocks where they route there; gives the rows they collapse to, and those
+    /// rows normed by `norm`.
     fn staged(
         &self,
+        model: &Model,
         stream: &mut [f32],
         norm: &[f32],
         mut attend: impl FnMut(&Block, &[f32], &mut [f32]),
     ) -> (Vec<f32>, Vec<f32>) {
+        let kernels = model.on_gpu.as_ref().map(|on_gpu| &on_gpu.kernels);
         let config = &self.settings.stages;
         let (block, copies, dim) = (self.settings.block, config.hyper.copies, config.dim);
         let mut pre = first_alone(block, copies);
         for stage in &self.stages {
             let attend = |x: &[f32], out: &mut [f32]| attend(stage, x, out);
-            pre = stage.around(stream, &pre, config, attend);
+            pre = stage.around(stream, &pre, config, attend, kernels);
         }
         let mut x = vec![0.0; block * dim];
         let tokens = stream

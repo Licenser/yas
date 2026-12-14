@@ -147,6 +147,56 @@ fn a_drafter_on_a_card_drafts_as_in_memory() {
     assert_close(&logits(&got), &logits(&want), 4e-6, "logits");
 }
 
+/// A drafter on the GPU that runs the model's blocks drafts what it drafts in memory beside the
+/// model in memory, its experts run in the model's queue there.
+#[test]
+fn a_drafter_beside_the_model_on_its_gpu_drafts_as_in_memory() {
+    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
+    let (tiny_model, draft_model) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
+    let (alone, in_memory) = tiny(&tiny_model, &draft_model);
+    let config = tiny_model.config();
+    let (gpus, readers) = (std::slice::from_ref(&gpu), Readers::default());
+    let model = Model::load(
+        tiny_model.gguf(),
+        config.clone(),
+        gpus,
+        readers,
+        TokenCount(64),
+        None,
+    );
+    let model = model.unwrap();
+    // Some of each stage's experts on the GPU, the others in memory.
+    let hot = vec![
+        vec![ExpertId(0), ExpertId(3)],
+        vec![ExpertId(1)],
+        vec![ExpertId(5), ExpertId(2)],
+    ];
+    let card = Card { gpu: &gpu, hot };
+    let beside = Drafter::load(
+        draft_model.gguf(),
+        &config,
+        model.vocab(),
+        readers,
+        Some(&card),
+    );
+    let beside = beside.unwrap();
+    let (want, got) = (drafts(&in_memory, &alone, 0), drafts(&beside, &model, 0));
+    let tokens = |drafts: &[Draft]| {
+        drafts
+            .iter()
+            .flat_map(|d| d.tokens.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(tokens(&got), tokens(&want));
+    let logits = |drafts: &[Draft]| {
+        drafts
+            .iter()
+            .flat_map(|d| d.logits.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_close(&logits(&got), &logits(&want), 4e-6, "logits");
+}
+
 /// Each stage keeps its hottest experts by the profile's rows after the backbone's layers, as many
 /// as take the share asked for of the stage's picks; a stage without picks keeps none.
 #[test]

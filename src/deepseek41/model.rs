@@ -1888,17 +1888,19 @@ impl Block<'_> {
         let attend = |x: &[f32], out: &mut [f32]| {
             self.attention.forward(x, start, memory, handoff, out);
         };
-        self.around(stream, pre, config, attend)
+        self.around(stream, pre, config, attend, None)
     }
 
     /// Runs the tokens of `stream` through `attend`, its copies collapsed by `pre`, then through
-    /// the experts; gives the weights that collapse the copies for the next block.
+    /// the experts, on the GPU of `kernels` where their router is; gives the weights that
+    /// collapse the copies for the next block.
     fn around(
         &self,
         stream: &mut [f32],
         pre: &[f32],
         config: &Config,
         attend: impl FnOnce(&[f32], &mut [f32]),
+        kernels: Option<&Kernels>,
     ) -> Vec<f32> {
         let (copies, eps) = (config.hyper.copies, config.norm_eps);
         let tokens = stream.len() / (copies * config.dim);
@@ -1913,10 +1915,25 @@ impl Block<'_> {
         let moe_mixes = self.moe_hyper.mix(stream);
         // The experts read the copies as attention's coefficients collapse them.
         let x = collapsed(stream, &pres(&attention_mixes), copies, &self.moe_norm, eps);
-        self.moe.apply(&x, &mut out);
+        match kernels.filter(|kernels| self.moe.routes_on(kernels.gpu)) {
+            Some(kernels) => self.experts_on_gpu(kernels, &x, &mut out),
+            None => self.moe.apply(&x, &mut out),
+        }
         expand(&moe_mixes, &out, stream);
         probes::moe_done(self.layer);
         pres(&moe_mixes)
+    }
+}
+
+impl Block<'_> {
+    /// The experts' outputs for the tokens of `x` into `out`, run on the GPU of `kernels` as a
+    /// pass there runs them: one upload, one queue, one download.
+    fn experts_on_gpu(&self, kernels: &Kernels, x: &[f32], out: &mut [f32]) {
+        let gpu = kernels.gpu;
+        let x = gpu.upload(x).expect("the GPU takes the tokens");
+        let (sums, _) =
+            (self.moe.apply_on_gpu(kernels, &x, None)).expect("the GPU runs the experts");
+        out.copy_from_slice(&gpu.download(&sums).expect("the GPU gives the sums"));
     }
 }
 
