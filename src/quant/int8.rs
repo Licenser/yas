@@ -523,6 +523,51 @@ unsafe fn mxfp4<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     }
 }
 
+/// [`IQ3XXS_GRID`](super::grids::IQ3XXS_GRID) doubled, so that `IQ3_XXS` weights count eighths
+/// of the block scale as `IQ2_XXS` weights do.
+static IQ3XXS_DOUBLED: [u32; 256] = {
+    let mut grid = [0; 256];
+    let mut i = 0;
+    while i < 256 {
+        grid[i] = super::grids::IQ3XXS_GRID[i] * 2;
+        i += 1;
+    }
+    grid
+};
+
+/// Products of `IQ3_XXS` rows: per 32 values, eight grid indices and a word of 7-bit sign indices
+/// topped by a 4-bit scale.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn iq3_xxs<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+    let scale = |block: &[u8; 98]| u16_at(block, 0);
+    let decode = |block: &[u8; 98], (): &(), ib: usize| {
+        // The 8 bytes ending in the sub-block's word, which ends an `IQ2_XXS` record too.
+        let record = block[62 + 4 * ib..70 + 4 * ib]
+            .first_chunk::<8>()
+            .expect("8 bytes");
+        let indices = &block[2 + 8 * ib..10 + 8 * ib];
+        let four = |k: usize| u64::from(IQ3XXS_DOUBLED[usize::from(apart(&indices[k]))]);
+        // SAFETY: the CPU has `S`'s instruction set.
+        unsafe {
+            Weights::<S> {
+                magnitudes: S::words(std::array::from_fn(|l| four(2 * l) | four(2 * l + 1) << 32)),
+                signs: S::signs(*record, &IQ2_XXS_SIGNS),
+                scales: S::record_scale(*record),
+            }
+        }
+    };
+    // SAFETY: the CPU has `S`'s instruction set.
+    unsafe { products(row, tokens, out, scale, |_| (), decode) }
+}
+
 /// Defines `product`, the integer product for rows of a kind in `$simd`'s operations, compiled
 /// with `$feature`s enabled.
 macro_rules! products_in {
@@ -549,12 +594,18 @@ macro_rules! products_in {
                 // SAFETY: compiled with the instruction set the operations use.
                 unsafe { super::mxfp4::<$simd>(row, tokens, out) }
             }
+            $(#[target_feature(enable = $feature)])*
+            unsafe fn iq3_xxs(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+                // SAFETY: compiled with the instruction set the operations use.
+                unsafe { super::iq3_xxs::<$simd>(row, tokens, out) }
+            }
             // SAFETY: `super::product` hands these out only where the CPU has the instruction set.
             Some(match kind {
                 GgmlType::IQ2_XXS => |row, tokens, out| unsafe { iq2_xxs(row, tokens, out) },
                 GgmlType::IQ2_XS => |row, tokens, out| unsafe { iq2_xs(row, tokens, out) },
                 GgmlType::IQ1_M => |row, tokens, out| unsafe { iq1_m(row, tokens, out) },
                 GgmlType::MXFP4 => |row, tokens, out| unsafe { mxfp4(row, tokens, out) },
+                GgmlType::IQ3_XXS => |row, tokens, out| unsafe { iq3_xxs(row, tokens, out) },
                 _ => return None,
             })
         }
