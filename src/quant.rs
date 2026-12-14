@@ -50,6 +50,7 @@ pub fn decoder(kind: GgmlType) -> Option<Decode> {
         GgmlType::IQ1_M => |bytes, out| each(bytes, out, iq1_m),
         GgmlType::MXFP4 => |bytes, out| each(bytes, out, mxfp4),
         GgmlType::IQ3_XXS => |bytes, out| each(bytes, out, iq3_xxs),
+        GgmlType::IQ1_S => |bytes, out| each(bytes, out, iq1_s),
         _ => return None,
     })
 }
@@ -272,6 +273,28 @@ fn iq3_xxs(block: &[u8; 98], out: &mut [f32; 256]) {
             let sign = KSIGNS_IQ2XS[((signs >> (7 * l)) & 127) as usize];
             let half = |k: usize| u64::from(grids::IQ3XXS_GRID[usize::from(q[2 * l + k])]);
             signed_grid(eight, db, half(0) | half(1) << 32, sign);
+        }
+    }
+}
+
+/// `d: f16, qs: [u8; 32], qh: [u16; 8]`: per 32 values a word of four indices' top 3 bits, a 3-bit
+/// scale and the shift's sign.
+fn iq1_s(block: &[u8; 50], out: &mut [f32; 256]) {
+    let d = f16_at(block, 0);
+    for (ib, values) in out.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+        let qh = u16_at(block, 34 + 2 * ib);
+        let dl = d * f32::from(2 * ((qh >> 12) & 7) + 1);
+        let delta = if qh & 0x8000 != 0 {
+            -IQ1_DELTA
+        } else {
+            IQ1_DELTA
+        };
+        for (l, eight) in values.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            let index = u16::from(block[2 + 4 * ib + l]) | ((qh >> (3 * l)) & 7) << 8;
+            let grid = IQ1S_GRID[usize::from(index)].to_le_bytes();
+            for (value, level) in eight.iter_mut().zip(grid) {
+                *value = dl * (f32::from(level.cast_signed()) + delta);
+            }
         }
     }
 }

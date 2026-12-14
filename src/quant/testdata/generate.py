@@ -38,10 +38,12 @@ def finite_scales(kind, block):
         block[48:56] = scales.view(np.uint8)
     elif kind == T.MXFP4:
         block[0] = next(MXFP4_EXPONENTS)
+    elif kind == T.IQ1_S:
+        put_f16(block, 0)
 
 
 out = Path(sys.argv[1])
-for kind in (T.F16, T.BF16, T.Q8_0, T.Q5_K, T.Q6_K, T.IQ2_XXS, T.IQ2_XS, T.IQ1_M, T.MXFP4, T.IQ3_XXS):
+for kind in (T.F16, T.BF16, T.Q8_0, T.Q5_K, T.Q6_K, T.IQ2_XXS, T.IQ2_XS, T.IQ1_M, T.MXFP4, T.IQ3_XXS, T.IQ1_S):
     elements, size = GGML_QUANT_SIZES[kind]
     if elements == 1:
         values = rng.uniform(-1e3, 1e3, 256 * BLOCKS).astype(np.float32)
