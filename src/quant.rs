@@ -4,7 +4,7 @@ pub(crate) mod grids;
 pub mod int8;
 
 use crate::gguf::GgmlType;
-use grids::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS};
+use grids::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL};
 use half::{bf16, f16};
 
 /// Why values could not be decoded.
@@ -49,6 +49,7 @@ pub fn decoder(kind: GgmlType) -> Option<Decode> {
         GgmlType::IQ2_XXS => |bytes, out| each(bytes, out, iq2_xxs),
         GgmlType::IQ2_XS => |bytes, out| each(bytes, out, iq2_xs),
         GgmlType::IQ1_M => |bytes, out| each(bytes, out, iq1_m),
+        GgmlType::IQ4_NL => |bytes, out| each(bytes, out, iq4_nl),
         _ => return None,
     })
 }
@@ -251,6 +252,17 @@ fn iq1_m(block: &[u8; 56], out: &mut [f32; 256]) {
                 *value = dl[l / 2] * (f32::from(level.cast_signed()) + delta[l]);
             }
         }
+    }
+}
+
+/// `d: f16, qs: [u8; 16]`: value `j` from the low nibble of byte `j`, value `j + 16` from its high
+/// nibble, each an index into the non-linear levels.
+fn iq4_nl(block: &[u8; 18], out: &mut [f32; 32]) {
+    let d = f16_at(block, 0);
+    let (low, high) = out.split_at_mut(16);
+    for ((low, high), &q) in low.iter_mut().zip(high).zip(&block[2..]) {
+        *low = d * f32::from(KVALUES_IQ4NL[usize::from(q & 0xF)]);
+        *high = d * f32::from(KVALUES_IQ4NL[usize::from(q >> 4)]);
     }
 }
 

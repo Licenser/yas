@@ -4,7 +4,7 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 
 /// Blocks, and the values gguf-py decodes them to, written by `testdata/generate.py`.
-const VECTORS: [(GgmlType, &[u8], &[u8]); 9] = [
+const VECTORS: [(GgmlType, &[u8], &[u8]); 10] = [
     (
         GgmlType::F16,
         include_bytes!("testdata/F16.blocks"),
@@ -50,6 +50,11 @@ const VECTORS: [(GgmlType, &[u8], &[u8]); 9] = [
         include_bytes!("testdata/Q4_K.blocks"),
         include_bytes!("testdata/Q4_K.values"),
     ),
+    (
+        GgmlType::IQ4_NL,
+        include_bytes!("testdata/IQ4_NL.blocks"),
+        include_bytes!("testdata/IQ4_NL.values"),
+    ),
 ];
 
 fn floats(bytes: &[u8]) -> Vec<f32> {
@@ -81,12 +86,7 @@ fn decoders_decode_as_dequantize_does() {
 
 #[test]
 fn types_without_a_decoder_have_none() {
-    for kind in [
-        GgmlType::Q4_0,
-        GgmlType::IQ4_NL,
-        GgmlType::MXFP4,
-        GgmlType::I32,
-    ] {
+    for kind in [GgmlType::Q4_0, GgmlType::MXFP4, GgmlType::I32] {
         assert!(decoder(kind).is_none(), "{kind}");
     }
 }
@@ -169,6 +169,7 @@ fn scaled_kind() -> impl Strategy<Value = (GgmlType, Vec<u8>)> {
         Just(GgmlType::Q6_K),
         Just(GgmlType::IQ2_XXS),
         Just(GgmlType::IQ2_XS),
+        Just(GgmlType::IQ4_NL),
     ]
     .prop_flat_map(|kind| (Just(kind), scaled_block(kind)))
 }

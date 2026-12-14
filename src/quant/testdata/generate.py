@@ -21,7 +21,7 @@ def put_f16(block, at, lo=-2.0, hi=2.0):
 
 def finite_scales(kind, block):
     # Scale fields get finite values, so every decoded value is finite.
-    if kind in (T.Q8_0, T.IQ2_XXS, T.IQ2_XS):
+    if kind in (T.Q8_0, T.IQ2_XXS, T.IQ2_XS, T.IQ4_NL):
         put_f16(block, 0)
     elif kind in (T.Q4_K, T.Q5_K):
         put_f16(block, 0)
@@ -37,7 +37,7 @@ def finite_scales(kind, block):
 
 
 out = Path(sys.argv[1])
-for kind in (T.F16, T.BF16, T.Q8_0, T.Q5_K, T.Q6_K, T.IQ2_XXS, T.IQ2_XS, T.IQ1_M, T.Q4_K):
+for kind in (T.F16, T.BF16, T.Q8_0, T.Q5_K, T.Q6_K, T.IQ2_XXS, T.IQ2_XS, T.IQ1_M, T.Q4_K, T.IQ4_NL):
     elements, size = GGML_QUANT_SIZES[kind]
     if elements == 1:
         values = rng.uniform(-1e3, 1e3, 256 * BLOCKS).astype(np.float32)

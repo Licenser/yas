@@ -1,5 +1,10 @@
 //! Lookup tables from ggml's `ggml-common.h`, under ggml's MIT licence in `third_party/ggml/LICENSE`.
 
+/// `IQ4_NL`'s 16 non-linear levels, in order.
+pub(crate) static KVALUES_IQ4NL: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
 pub(crate) static KSIGNS_IQ2XS: [u8; 128] = [
     0, 129, 130, 3, 132, 5, 6, 135, 136, 9, 10, 139, 12, 141, 142, 15, 144, 17, 18, 147, 20, 149,
     150, 23, 24, 153, 154, 27, 156, 29, 30, 159, 160, 33, 34, 163, 36, 165, 166, 39, 40, 169, 170,
