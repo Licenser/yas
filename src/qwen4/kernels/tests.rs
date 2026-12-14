@@ -42,6 +42,15 @@ fn floats(buffer: &cudarc::driver::CudaSlice<f32>) -> Vec<f32> {
     GPU.download(buffer).unwrap()
 }
 
+fn halves(values: &[f32]) -> Vec<f16> {
+    values.iter().copied().map(f16::from_f32).collect()
+}
+
+/// `values` as the f16 the kernels read them in.
+fn rounded(values: &[f32]) -> Vec<f32> {
+    values.iter().map(|&v| f16::from_f32(v).to_f32()).collect()
+}
+
 /// A hyper-connection's read normalizes each stream by its own part of the weight, squeezes the
 /// bottleneck through silu over the copies, and averages the gated streams; its write adds the
 /// output to each stream weighted by twice the sigmoid of the stream's injection over the copies.
@@ -145,7 +154,7 @@ fn heads_are_normed_and_turned_into_their_rows() {
             want[((start + t) * heads + h) * dim..][..dim].copy_from_slice(&row);
         }
     }
-    let mut got = GPU.upload(&vec![0.0_f32; want.len()]).unwrap();
+    let mut got = GPU.upload(&vec![f16::ZERO; want.len()]).unwrap();
     let weight_on = GPU.upload(&weight).unwrap();
     let prepare = Prepare {
         norm: Some(&weight_on),
@@ -170,7 +179,10 @@ fn heads_are_normed_and_turned_into_their_rows() {
             tokens,
         )
         .unwrap();
-    assert_close(&floats(&got), &want, 2e-5, "prepared heads");
+    let got: Vec<f32> = (GPU.download(&got).unwrap().iter())
+        .map(|v| v.to_f32())
+        .collect();
+    assert_close(&got, &rounded(&want), 2e-3, "prepared heads");
 }
 
 /// Each query attends over the rows up to its own position, its group's key head, and its output
@@ -179,9 +191,9 @@ fn heads_are_normed_and_turned_into_their_rows() {
 fn queries_attend_over_the_rows_up_to_their_own() {
     let (tokens, heads, kv_heads, dim, start) = (3, 4, 2, 64, 4);
     let rows = start + tokens;
-    let queries = values(8, tokens * heads * dim, 1.0);
-    let keys = values(9, rows * kv_heads * dim, 1.0);
-    let cache = values(10, rows * kv_heads * dim, 1.0);
+    let queries = rounded(&values(8, tokens * heads * dim, 1.0));
+    let keys = rounded(&values(9, rows * kv_heads * dim, 1.0));
+    let cache = rounded(&values(10, rows * kv_heads * dim, 1.0));
     let gates = values(11, tokens * heads * 2 * dim, 3.0);
     #[allow(clippy::cast_precision_loss)]
     let scale = 1.0 / (dim as f32).sqrt();
@@ -215,9 +227,9 @@ fn queries_attend_over_the_rows_up_to_their_own() {
     };
     let got = KERNELS
         .attend(
-            &GPU.upload(&queries).unwrap(),
-            &GPU.upload(&keys).unwrap(),
-            &GPU.upload(&cache).unwrap(),
+            &GPU.upload(&halves(&queries)).unwrap(),
+            &GPU.upload(&halves(&keys)).unwrap(),
+            &GPU.upload(&halves(&cache)).unwrap(),
             &GPU.upload(&gates).unwrap(),
             layout,
             kv_heads,

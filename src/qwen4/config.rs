@@ -6,6 +6,7 @@ mod tests;
 use crate::gguf::{Metadata, MetadataError, Value};
 use crate::gpu::Bytes;
 use crate::tokens::{TokenCount, TokenId};
+use half::f16;
 
 /// The `general.architecture` of Qwen4's GGUFs, which prefixes its settings.
 pub const ARCHITECTURE: &str = "qwen4exp";
@@ -160,14 +161,14 @@ impl Config {
         TokenCount(u32::try_from(self.context).unwrap_or(u32::MAX))
     }
 
-    /// GPU memory a token's keys and values take across the attention layers, in f32.
+    /// GPU memory a token's keys and values take across the attention layers, in f16.
     #[must_use]
     pub fn row_bytes(&self) -> Bytes {
         let layers = (self.layers.iter())
             .filter(|&&mixer| mixer == Mixer::Attention)
             .count();
         let a = &self.attention;
-        Bytes(layers * 2 * a.kv_heads * a.head_dim * size_of::<f32>())
+        Bytes(layers * 2 * a.kv_heads * a.head_dim * size_of::<f16>())
     }
 
     /// The most tokens a conversation holds when `room` holds its attention rows: the model's

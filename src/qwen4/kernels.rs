@@ -240,8 +240,8 @@ impl<'g> Kernels<'g> {
         })
     }
 
-    /// Copies `tokens` tokens' heads, `head_dim` wide and as `from` lays them out, into `to` from
-    /// row `first_row` on, `heads` a row, prepared as `prepare` says for positions from `start`.
+    /// Copies `tokens` tokens' heads, `head_dim` wide and as `from` lays them out, as f16 into `to`
+    /// from row `first_row` on, `heads` a row, prepared as `prepare` says for positions from `start`.
     ///
     /// # Errors
     ///
@@ -256,7 +256,7 @@ impl<'g> Kernels<'g> {
         from: &CudaSlice<f32>,
         layout: HeadsIn,
         prepare: Prepare,
-        to: &mut CudaSlice<f32>,
+        to: &mut CudaSlice<f16>,
         head_dim: usize,
         first_row: usize,
         start: usize,
@@ -329,9 +329,9 @@ impl<'g> Kernels<'g> {
     #[allow(clippy::too_many_arguments)]
     pub fn attend(
         &self,
-        queries: &CudaSlice<f32>,
-        keys: &CudaSlice<f32>,
-        values: &CudaSlice<f32>,
+        queries: &CudaSlice<f16>,
+        keys: &CudaSlice<f16>,
+        values: &CudaSlice<f16>,
         gates: &CudaSlice<f32>,
         gate_layout: HeadsIn,
         kv_heads: usize,

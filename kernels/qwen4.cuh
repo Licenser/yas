@@ -70,11 +70,11 @@ extern "C" __global__ void hyper_write(float* __restrict__ streams, const float*
 }
 
 // Block (token), a warp a head: copies each of the token's `heads` heads of `head_dim` values from `from`, a head
-// every `from_stride` floats from `from_offset` on and a token every `from_heads` of those, into `to` from row
+// every `from_stride` floats from `from_offset` on and a token every `from_heads` of those, as f16 into `to` from row
 // `first_row + token` on, scaled to a root mean square of one and by `weight` unless it is null, its first
 // `rope_dim` values turned by its position `start + token` as halves `rope_dim / 2` apart.
 extern "C" __global__ void prepare_heads(const float* __restrict__ from, int from_stride, int from_offset,
-                                         int from_heads, const float* __restrict__ weight, float* __restrict__ to,
+                                         int from_heads, const float* __restrict__ weight, __half* __restrict__ to,
                                          int heads, int head_dim, int rope_dim, float base, int first_row, int start,
                                          float eps) {
     const int token = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -83,7 +83,7 @@ extern "C" __global__ void prepare_heads(const float* __restrict__ from, int fro
     for (int head = warp; head < heads; head += blockDim.x / 32) {
         const float* in = from + static_cast<size_t>(token) * from_heads * from_stride + head * from_stride +
                           from_offset;
-        float* out = to + (static_cast<size_t>(first_row + token) * heads + head) * head_dim;
+        __half* out = to + (static_cast<size_t>(first_row + token) * heads + head) * head_dim;
         float scale = 1.0f;
         if (weight != nullptr) {
             float squares = 0.0f;
@@ -102,9 +102,9 @@ extern "C" __global__ void prepare_heads(const float* __restrict__ from, int fro
                 float sin, cos;
                 sincosf(theta, &sin, &cos);
                 const float a = value(pair), b = value(pair + half);
-                out[d] = d < half ? a * cos - b * sin : a * sin + b * cos;
+                out[d] = __float2half_rn(d < half ? a * cos - b * sin : a * sin + b * cos);
             } else {
-                out[d] = value(d);
+                out[d] = __float2half_rn(value(d));
             }
         }
     }
@@ -116,36 +116,36 @@ constexpr int MOST_EACH = 8;
 // Block (token, key head), a warp a query head of the group that reads the key head: each query attends over the
 // keys and values of rows 0 to `start + token` of `keys` and `values`, scaled by `scale`; its output, gated by the
 // sigmoid of its gate, a head every `gate_stride` floats from `gate_offset` on in `gates`, goes to its head of `out`.
-extern "C" __global__ void attend_heads(const float* __restrict__ queries, const float* __restrict__ keys,
-                                        const float* __restrict__ values, const float* __restrict__ gates,
+extern "C" __global__ void attend_heads(const __half* __restrict__ queries, const __half* __restrict__ keys,
+                                        const __half* __restrict__ values, const float* __restrict__ gates,
                                         int gate_stride, int gate_offset, float* __restrict__ out, int heads,
                                         int kv_heads, int head_dim, int start, float scale) {
     const int token = blockIdx.x, kv = blockIdx.y, lane = threadIdx.x % 32;
     const int group = heads / kv_heads, head = kv * group + threadIdx.x / 32;
     const int each = head_dim / 32;
     float q[MOST_EACH], o[MOST_EACH];
-    const float* query = queries + (static_cast<size_t>(token) * heads + head) * head_dim;
+    const __half* query = queries + (static_cast<size_t>(token) * heads + head) * head_dim;
 #pragma unroll
     for (int k = 0; k < MOST_EACH; ++k) {
-        q[k] = k < each ? query[lane * each + k] * scale : 0.0f;
+        q[k] = k < each ? __half2float(query[lane * each + k]) * scale : 0.0f;
         o[k] = 0.0f;
     }
     float most = -INFINITY, total = 0.0f;
     const int count = start + token + 1;
     for (int row = 0; row < count; ++row) {
-        const float* key = keys + (static_cast<size_t>(row) * kv_heads + kv) * head_dim + lane * each;
+        const __half* key = keys + (static_cast<size_t>(row) * kv_heads + kv) * head_dim + lane * each;
         float dot = 0.0f;
 #pragma unroll
         for (int k = 0; k < MOST_EACH; ++k) {
-            dot += k < each ? q[k] * key[k] : 0.0f;
+            dot += k < each ? q[k] * __half2float(key[k]) : 0.0f;
         }
         dot = warp_sum(dot);
         const float next = fmaxf(most, dot);
         const float fade = expf(most - next), weight = expf(dot - next);
-        const float* value = values + (static_cast<size_t>(row) * kv_heads + kv) * head_dim + lane * each;
+        const __half* value = values + (static_cast<size_t>(row) * kv_heads + kv) * head_dim + lane * each;
 #pragma unroll
         for (int k = 0; k < MOST_EACH; ++k) {
-            o[k] = k < each ? o[k] * fade + weight * value[k] : 0.0f;
+            o[k] = k < each ? o[k] * fade + weight * __half2float(value[k]) : 0.0f;
         }
         total = total * fade + weight;
         most = next;

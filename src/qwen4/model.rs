@@ -108,8 +108,8 @@ enum LayerState {
     Delta(DeltaState),
     /// The keys and values of every position so far, rows of the key heads.
     Attention {
-        keys: Buffer<f32>,
-        values: Buffer<f32>,
+        keys: Buffer<f16>,
+        values: Buffer<f16>,
     },
 }
 
@@ -714,7 +714,7 @@ impl<'a> Model<'a> {
                     heads: a.heads,
                 };
                 // SAFETY: preparing writes every head of every token.
-                let mut queries = unsafe { gpu.unwritten::<f32>(tokens * a.heads * hd) }?;
+                let mut queries = unsafe { gpu.unwritten::<f16>(tokens * a.heads * hd) }?;
                 let k = &self.kernels;
                 k.prepare_heads(
                     &full,
@@ -822,7 +822,7 @@ impl<'a> Model<'a> {
                 for buffer in [keys, values] {
                     let mut grown = self.gpu.lasting_zeros(room * width)?;
                     if held > 0 {
-                        let from: CudaView<f32> = buffer.slice(..held);
+                        let from: CudaView<f16> = buffer.slice(..held);
                         self.gpu.copy_into(&from, &mut grown.slice_mut(..held))?;
                     }
                     *buffer = grown;

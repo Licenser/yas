@@ -168,7 +168,7 @@ fn the_context_is_what_the_attention_rows_fit_in() {
     let config = Config::from_metadata(&qwen4(&[])).unwrap();
     let whole = TokenCount(u32::try_from(config.context).unwrap());
     let row = config.row_bytes().0;
-    assert_eq!(row, 10 * 2 * 2 * 256 * 4);
+    assert_eq!(row, 10 * 2 * 2 * 256 * 2);
     assert_eq!(config.context_within(Bytes(usize::MAX)), whole);
     assert_eq!(config.context_within(Bytes(row * config.context)), whole);
     assert_eq!(
