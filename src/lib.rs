@@ -11,6 +11,7 @@ pub mod generate;
 pub mod gguf;
 pub mod gpu;
 pub mod gui;
+pub mod index;
 pub mod markdown;
 pub mod matrix;
 pub mod model;

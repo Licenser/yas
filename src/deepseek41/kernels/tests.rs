@@ -1,12 +1,10 @@
-use super::{
-    Attended, Columns, CompressedRows, Heads, IndexHeads, Kernels, KeyRows, Picked, Seen, Split,
-    Turn,
-};
+use super::{Attended, Columns, CompressedRows, Heads, Kernels, KeyRows, Picked, Split, Turn};
 use crate::deepseek41::attention::attend;
 use crate::deepseek41::fixture::assert_close;
 use crate::deepseek41::rope::Rope;
 use crate::deepseek41::rounding;
 use crate::gpu::{Architecture, Gpu};
+use crate::index::{IndexHeads, Seen};
 use crate::ops::dot;
 use crate::tokens::Position;
 use cudarc::driver::CudaSlice;

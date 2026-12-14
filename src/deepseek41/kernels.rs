@@ -4,6 +4,7 @@
 mod tests;
 
 use crate::gpu::{Architecture, Buffer, Gpu, GpuError, Modules, Tokens};
+use crate::index::{IndexHeads, IndexKernels, Seen};
 use crate::rows::{RowKernels, THREADS, int, spread};
 use crate::tokens::Position;
 use cudarc::driver::sys::CUfunction_attribute;
@@ -178,6 +179,8 @@ pub struct Kernels<'g> {
     pub(crate) engram_gate: CudaFunction,
     /// The kernels over rows that any model runs.
     pub(crate) rows: RowKernels<'g>,
+    /// The indexer's kernels that any model runs.
+    index: IndexKernels<'g>,
     rope_rows: CudaFunction,
     fp8_rows: CudaFunction,
     copy_columns: CudaFunction,
@@ -186,8 +189,6 @@ pub struct Kernels<'g> {
     store_window: CudaFunction,
     fp4_rows: CudaFunction,
     pool_groups: CudaFunction,
-    index_scores: CudaFunction,
-    index_pick: CudaFunction,
     candidate_pick: CudaFunction,
     block_best: CudaFunction,
     candidate_blocks: CudaFunction,
@@ -207,26 +208,6 @@ struct Tiles {
     index: CudaFunction,
 }
 
-/// The index keys a run of tokens sees: each token those of the groups done by its own token.
-#[derive(Clone, Copy, Debug)]
-pub struct Seen {
-    /// The first token's position.
-    pub start: Position,
-    pub tokens: usize,
-    /// Tokens a group.
-    pub ratio: usize,
-    /// The index keys there are.
-    pub keys: usize,
-}
-
-/// An indexer's query heads, and the scale of their weights.
-#[derive(Clone, Copy, Debug)]
-pub struct IndexHeads {
-    pub count: usize,
-    pub dim: usize,
-    pub scale: f32,
-}
-
 /// The blocks of index keys each token may pick from, `keep` slots a token, of `block` keys each.
 #[derive(Clone, Copy, Debug)]
 pub struct Blocks<'b> {
@@ -242,13 +223,6 @@ pub struct Picked<'p> {
     pub rows: &'p CudaSlice<u32>,
     pub counts: &'p CudaSlice<i32>,
     pub per_token: usize,
-}
-
-impl Seen {
-    fn args(self) -> [i32; 4] {
-        let start = i32::try_from(self.start.0).expect("positions fit in i32");
-        [int(self.keys), int(self.tokens), start, int(self.ratio)]
-    }
 }
 
 /// Which way [`Kernels::rope_rows`] turns.
@@ -336,6 +310,7 @@ impl<'g> Kernels<'g> {
             hyper_finish: load("hyper_finish")?,
             engram_gate: load("engram_gate")?,
             rows: RowKernels::new(gpu)?,
+            index: IndexKernels::new(gpu)?,
             rope_rows: load("rope_rows")?,
             fp8_rows: load("fp8_rows")?,
             copy_columns: load("copy_columns")?,
@@ -344,8 +319,6 @@ impl<'g> Kernels<'g> {
             store_window: load("store_window")?,
             fp4_rows: load("fp4_rows")?,
             pool_groups: load("pool_groups")?,
-            index_scores: load("index_scores")?,
-            index_pick: load("index_pick")?,
             candidate_pick: load("candidate_pick")?,
             block_best: load("block_best")?,
             candidate_blocks: load("candidate_blocks")?,
@@ -515,63 +488,30 @@ impl<'g> Kernels<'g> {
         heads: IndexHeads,
         seen: Seen,
     ) -> Result<Buffer<f32>, GpuError> {
-        assert!(heads.dim.is_multiple_of(32), "heads of whole blocks of 32");
+        let Some(tiles) = self.tiles.as_ref().filter(|_| heads.dim == INDEX_TILE_DIMS) else {
+            return self.index.scores(queries, weights, keys, heads, seen);
+        };
         // SAFETY: each score of a key its token sees, the scores read, is written below: a block
         // stops early only when none of its tokens sees its keys.
         let mut scores = unsafe { self.gpu.unwritten((seen.tokens * seen.keys).max(1)) }?;
         let [key_count, tokens, start, ratio] = seen.args();
         let stride = int(seen.keys);
-        let (count, dim) = (int(heads.count), int(heads.dim));
-        if let Some(tiles) = &self.tiles
-            && heads.dim == INDEX_TILE_DIMS
-        {
-            let config = LaunchConfig {
-                grid_dim: (
-                    u32::try_from(seen.keys.div_ceil(INDEX_TILE_KEYS)).expect("blocks fit in u32"),
-                    u32::try_from(seen.tokens.div_ceil(INDEX_TILE_TOKENS))
-                        .expect("blocks fit in u32"),
-                    1,
-                ),
-                block_dim: (THREADS, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            let mut launch = self.gpu.launcher(&tiles.index);
-            launch.arg(&mut scores).arg(&stride).arg(queries);
-            launch.arg(weights).arg(keys).arg(&key_count);
-            launch.arg(&tokens).arg(&count).arg(&heads.scale);
-            launch.arg(&start).arg(&ratio);
-            self.gpu.timed(c"index_tiles", 0, || {
-                // SAFETY: a block reads its tokens' heads and weights and its keys, and writes
-                // their scores within the tokens' rows.
-                unsafe { launch.launch(config) }?;
-                Ok(())
-            })?;
-            return Ok(scores);
-        }
+        let count = int(heads.count);
         let config = LaunchConfig {
             grid_dim: (
-                u32::try_from(seen.keys.div_ceil(64)).expect("blocks fit in u32"),
-                u32::try_from(seen.tokens.div_ceil(64)).expect("blocks fit in u32"),
+                u32::try_from(seen.keys.div_ceil(INDEX_TILE_KEYS)).expect("blocks fit in u32"),
+                u32::try_from(seen.tokens.div_ceil(INDEX_TILE_TOKENS)).expect("blocks fit in u32"),
                 1,
             ),
             block_dim: (THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut launch = self.gpu.launcher(&self.index_scores);
-        launch
-            .arg(&mut scores)
-            .arg(&stride)
-            .arg(queries)
-            .arg(weights)
-            .arg(keys);
-        launch
-            .arg(&key_count)
-            .arg(&tokens)
-            .arg(&count)
-            .arg(&dim)
-            .arg(&heads.scale);
+        let mut launch = self.gpu.launcher(&tiles.index);
+        launch.arg(&mut scores).arg(&stride).arg(queries);
+        launch.arg(weights).arg(keys).arg(&key_count);
+        launch.arg(&tokens).arg(&count).arg(&heads.scale);
         launch.arg(&start).arg(&ratio);
-        self.gpu.timed(c"index_scores", 0, || {
+        self.gpu.timed(c"index_tiles", 0, || {
             // SAFETY: a block reads its tokens' heads and weights and its keys, and writes their
             // scores within the tokens' rows.
             unsafe { launch.launch(config) }?;
@@ -596,24 +536,20 @@ impl<'g> Kernels<'g> {
         picks: &mut CudaViewMut<u32>,
         counts: &mut CudaViewMut<i32>,
     ) -> Result<(), GpuError> {
+        let Some(blocks) = blocks else {
+            return self.index.pick(scores, seen, k, picks, counts);
+        };
         let [key_count, _, start, ratio] = seen.args();
         let (stride, k) = (int(seen.keys), int(k));
+        let (keep, block) = (int(blocks.keep), int(blocks.block));
         let config = per_token(seen.tokens);
-        let function = if blocks.is_some() {
-            &self.candidate_pick
-        } else {
-            &self.index_pick
-        };
-        let mut launch = self.gpu.launcher(function);
+        let mut launch = self.gpu.launcher(&self.candidate_pick);
         launch.arg(scores).arg(&stride);
-        let sizes = blocks.map(|b| [int(b.keep), int(b.block)]);
-        if let (Some(blocks), Some([keep, block])) = (&blocks, &sizes) {
-            launch
-                .arg(blocks.list)
-                .arg(blocks.counts)
-                .arg(keep)
-                .arg(block);
-        }
+        launch
+            .arg(blocks.list)
+            .arg(blocks.counts)
+            .arg(&keep)
+            .arg(&block);
         launch
             .arg(picks)
             .arg(counts)
@@ -621,8 +557,8 @@ impl<'g> Kernels<'g> {
             .arg(&key_count)
             .arg(&start)
             .arg(&ratio);
-        self.gpu.timed(c"index_pick", 0, || {
-            // SAFETY: a block reads its token's scores (and blocks) and writes its picks and count.
+        self.gpu.timed(c"candidate_pick", 0, || {
+            // SAFETY: a block reads its token's scores and blocks and writes its picks and count.
             unsafe { launch.launch(config) }?;
             Ok(())
         })
