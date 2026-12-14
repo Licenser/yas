@@ -468,6 +468,88 @@ impl<'a> Attention<'a> {
         self.project_out(&heads_out, out);
     }
 
+    /// Writes the key of each token of `x`, at positions from `start` on, into the layer's window
+    /// in `memory`, as [`Attention::forward`] writes it.
+    ///
+    /// # Panics
+    ///
+    /// When `x` is not whole tokens or `memory` is not for this layer's model.
+    pub fn remember(&self, x: &[f32], start: Position, memory: &mut Memory) {
+        let window = &mut memory.windows[self.layer];
+        let keys = self.keys(x, start);
+        for (key, position) in keys
+            .chunks_exact(self.sizes.head_dim)
+            .zip(start.0 as usize..)
+        {
+            window.slot(position).copy_from_slice(key);
+        }
+    }
+
+    /// Attends each token of the block `x`, at positions after `last`, over the layer's window in
+    /// `memory` up to `last` and over every key of the block, as a draft stage does; writes each
+    /// token's output into `out`.
+    ///
+    /// # Panics
+    ///
+    /// When `x` is not whole tokens, `out` differs from it in length, or `memory` is not for this
+    /// layer's model.
+    pub fn draft(&self, x: &[f32], last: Position, memory: &Memory, out: &mut [f32]) {
+        let AttentionSizes {
+            heads,
+            head_dim,
+            rope_dim,
+            ..
+        } = self.sizes;
+        let dim = self.weights.q_a.cols();
+        assert!(
+            x.len().is_multiple_of(dim) && out.len() == x.len(),
+            "whole tokens"
+        );
+        let start = Position(last.0 + 1);
+        let rotations: Vec<Rotation> = (start.0..)
+            .take(x.len() / dim)
+            .map(|p| self.rope.at(Position(p)))
+            .collect();
+        let tail = head_dim - rope_dim;
+        let low_rank = self.project_normed(&self.weights.q_a, &self.weights.q_norm, x);
+        let mut queries = vec![0.0; rotations.len() * heads * head_dim];
+        self.weights.q_b.apply(&low_rank, &mut queries);
+        let block = self.keys(x, start);
+        let window = memory.windows[self.layer].keys(last.0 as usize);
+        let keys: Vec<&[f32]> = window.chain(block.chunks_exact(head_dim)).collect();
+        let mut heads_out = vec![0.0; queries.len()];
+        let per_token = (queries.chunks_exact_mut(heads * head_dim))
+            .zip(heads_out.chunks_exact_mut(heads * head_dim))
+            .zip(&rotations);
+        for ((query, out), rotation) in per_token {
+            for head in query.chunks_exact_mut(head_dim) {
+                rotation.apply(&mut head[tail..]);
+            }
+            attend(query, &keys, &self.weights.sinks, self.scale, out);
+            for head in out.chunks_exact_mut(head_dim) {
+                rotation.undo(&mut head[tail..]);
+            }
+            rounding::fp8(out);
+        }
+        self.project_out(&heads_out, out);
+    }
+
+    /// Each token's key of `x`, at positions from `start` on, rotated and rounded as a window
+    /// holds it.
+    fn keys(&self, x: &[f32], start: Position) -> Vec<f32> {
+        let AttentionSizes {
+            head_dim, rope_dim, ..
+        } = self.sizes;
+        let mut keys = self.project_normed(&self.weights.kv, &self.weights.kv_norm, x);
+        for (key, position) in keys.chunks_exact_mut(head_dim).zip(start.0..) {
+            self.rope
+                .at(Position(position))
+                .apply(&mut key[head_dim - rope_dim..]);
+            rounding::fp8(key);
+        }
+        keys
+    }
+
     /// Feeds the chunk `x` to the compressor where the layer compresses, and has its indexer pick
     /// each token's compressed positions into `handoff` where it indexes.
     fn reach_back(

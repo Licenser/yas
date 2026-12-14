@@ -1,6 +1,7 @@
 //! The DeepSeek-V4.1 model: runs a sequence's tokens through every block and gives each the
 //! logits of the token after it.
 
+pub mod draft;
 #[cfg(test)]
 mod tests;
 

@@ -10,6 +10,7 @@ use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::engram::{Engram, EngramWeights, HashTables, NgramHash};
 use crate::deepseek41::hyper::HyperConnection;
 use crate::deepseek41::indexer::{IndexerWeights, KeyWeights};
+use crate::deepseek41::model::draft::DraftWeights;
 use crate::deepseek41::moe::{Expert, Moe, Router};
 use crate::gguf::{GgmlType, Gguf, TensorRef};
 use crate::gpu::GpuError;
@@ -304,6 +305,26 @@ impl<'a> Loader<'a> {
         Ok(Moe::new(router, experts.collect(), shared))
     }
 
+    /// What a drafter's stages share around their blocks: they read the inputs of `targets` of the
+    /// backbone's layers and give logits over `vocab` tokens.
+    ///
+    /// # Errors
+    ///
+    /// [`LoadError`] naming the tensor at fault.
+    pub fn draft(&self, targets: usize, vocab: usize) -> Result<DraftWeights<'a>, LoadError> {
+        let dim = self.config.dim;
+        let embed = "markov_w1.weight";
+        let rank = count(self.get(embed)?.shape.dims().first().copied().unwrap_or(0));
+        Ok(DraftWeights {
+            main: self.weights("fc.weight", targets * dim, dim)?,
+            main_norm: self.floats("enc.output_norm.weight", &[dim])?,
+            norm: self.floats("output_norm.weight", &[dim])?,
+            markov_embed: self.weights(embed, rank, vocab)?,
+            markov_head: self.weights("markov_w2.weight", rank, vocab)?,
+            confidence: self.floats("conf_proj.weight", &[dim + rank, 1])?,
+        })
+    }
+
     /// How the engram hashes n-grams, when the model has one.
     ///
     /// # Errors
@@ -442,6 +463,8 @@ impl<'a> Loader<'a> {
         Ok(matrices.into_iter().map(Weights::Mapped).collect())
     }
 
+    /// The `count` matrices stacked in `name`, or laid flat in it as one matrix of all their rows,
+    /// the first's first.
     fn stack(
         &self,
         name: &str,
@@ -449,8 +472,12 @@ impl<'a> Loader<'a> {
         rows: usize,
         count: usize,
     ) -> Result<Vec<Matrix<'a>>, LoadError> {
-        let tensor = self.shaped(name, &[cols, rows, count])?;
-        Matrix::stack(tensor.kind, tensor.shape.dims(), tensor.bytes).map_err(undecodable(name))
+        let dims = [cols, rows, count].map(width);
+        let tensor = match self.shaped(name, &[cols, rows * count]) {
+            Ok(flat) => flat,
+            Err(_) => self.shaped(name, &[cols, rows, count])?,
+        };
+        Matrix::stack(tensor.kind, &dims, tensor.bytes).map_err(undecodable(name))
     }
 
     /// Tensor `name`'s values decoded to f32, innermost dimension first.

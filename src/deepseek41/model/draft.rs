@@ -1,0 +1,423 @@
+//! The draft stages (`DSpark`): from the backbone's inputs to a few of its layers at a token, and
+//! the token the backbone picked after it, they guess a block of the tokens that follow, which the
+//! backbone then checks in one pass.
+
+#[cfg(test)]
+mod tests;
+
+use super::{Block, Model, first_alone};
+use crate::deepseek41::attention::Memory;
+use crate::deepseek41::config::{self, AttentionSizes, Config, Hyper, Layer};
+use crate::deepseek41::hyper::collapse;
+use crate::deepseek41::load::{LoadError, Loader};
+use crate::gguf::{Gguf, Metadata, MetadataError};
+use crate::matrix::Matrix;
+use crate::ops::{dot, rms_norm};
+use crate::tokens::{Position, TokenId};
+use crate::weights::Weights;
+use crate::weights::plan::{Plan, ReadError, Readers};
+
+/// How llama.cpp's GGUFs name the square root of the softplus as the experts' scoring.
+const SQRT_SOFTPLUS: u64 = 4;
+
+/// Why a drafter cannot be read.
+#[derive(Debug, thiserror::Error)]
+pub enum DraftError {
+    #[error(transparent)]
+    Metadata(#[from] MetadataError),
+    #[error("metadata `{key}` {reason}")]
+    Invalid { key: String, reason: &'static str },
+    #[error(transparent)]
+    Load(#[from] LoadError),
+    #[error(transparent)]
+    Read(#[from] ReadError),
+}
+
+/// A drafter's settings.
+#[derive(Clone, Debug)]
+pub struct DraftSettings {
+    /// Tokens a draft block holds: the token the backbone picked, then those the stages fill in.
+    pub block: usize,
+    /// The backbone's layers whose inputs the stages read, in the order they read them.
+    pub targets: Vec<usize>,
+    /// The token that holds each place of a block after the first.
+    pub noise: TokenId,
+    /// The stages as a model of window layers.
+    pub stages: Config,
+}
+
+/// What the stages share around their blocks.
+#[derive(Debug)]
+pub struct DraftWeights<'a> {
+    /// Projects the inputs of the target layers, one after another, to the stages' main input.
+    pub main: Weights<'a>,
+    pub main_norm: Vec<f32>,
+    /// The norm before the backbone's head.
+    pub norm: Vec<f32>,
+    /// A row a token: what the token before tells of the next.
+    pub markov_embed: Weights<'a>,
+    /// Projects a Markov row to a bias on each logit.
+    pub markov_head: Weights<'a>,
+    /// Weighs the stages' output and the Markov row into a token's confidence.
+    pub confidence: Vec<f32>,
+}
+
+/// The draft stages of a backbone, their weights in memory.
+#[derive(Debug)]
+pub struct Drafter<'a> {
+    settings: DraftSettings,
+    stages: Vec<Block<'a>>,
+    weights: DraftWeights<'a>,
+}
+
+/// What the stages keep of a sequence: each stage's window of main keys.
+#[derive(Clone, Debug)]
+pub struct DraftMemory(Memory);
+
+/// A draft block: the tokens the stages guess after the token the backbone picked, each with its
+/// logits and the confidence head's score.
+#[derive(Clone, Debug)]
+pub struct Draft {
+    pub tokens: Vec<TokenId>,
+    /// A row of logits a token, the Markov bias of the token before added.
+    pub logits: Vec<f32>,
+    pub confidence: Vec<f32>,
+}
+
+impl DraftSettings {
+    /// Reads the settings of a `dflash` drafter for `backbone`.
+    ///
+    /// # Errors
+    ///
+    /// [`DraftError`] when a setting is missing, malformed or outside what the engine runs.
+    pub fn from_metadata(metadata: &Metadata, backbone: &Config) -> Result<Self, DraftError> {
+        let read = Reader(metadata);
+        Reader::check(
+            "general.architecture",
+            metadata.str("general.architecture")? == "dflash",
+            "must be dflash",
+        )?;
+        let stages = read.size("block_count")?;
+        let limits = |name| -> Result<Vec<f32>, DraftError> {
+            let limits = metadata.f32s(&Reader::key(name))?;
+            Reader::check(
+                name,
+                limits.len() == stages,
+                "must give every stage a limit",
+            )?;
+            Ok(limits)
+        };
+        let (limits, shared) = (limits("swiglu_clamp_exp")?, limits("swiglu_clamp_shexp")?);
+        let windows = read.sizes("attention.compress_ratios")?;
+        Reader::check(
+            "attention.compress_ratios",
+            windows.len() == stages && windows.iter().all(|ratio| *ratio == 0),
+            "must make every stage a window layer",
+        )?;
+        for flag in ["sample_from_anchor", "has_confidence_head"] {
+            Reader::check(flag, metadata.bool(&Reader::key(flag))?, "must be set")?;
+        }
+        let targets = read.sizes("target_layers")?;
+        Reader::check(
+            "target_layers",
+            !targets.is_empty() && targets.iter().all(|t| *t < backbone.layers.len()),
+            "must name layers of the backbone",
+        )?;
+        Reader::check(
+            "embedding_length",
+            read.size("embedding_length")? == backbone.dim,
+            "must be the backbone's width",
+        )?;
+        let noise = metadata.u64("tokenizer.ggml.mask_token_id")?;
+        let layers = limits.iter().zip(&shared).map(|(&limit, &shared)| Layer {
+            attention: config::Attention::Window,
+            engram: false,
+            swiglu_limit: limit,
+            shared_swiglu_limit: shared,
+        });
+        let stages = Config {
+            norm_eps: read.float("attention.layer_norm_rms_epsilon")?,
+            attention: read.attention()?,
+            rope: config::Rope {
+                window_theta: read.float("rope.freq_base")?,
+                ..backbone.rope.clone()
+            },
+            moe: read.moe()?,
+            hyper: Hyper {
+                copies: read.size("hyper_connection.count")?,
+                iterations: read.size("hyper_connection.sinkhorn_iterations")?,
+                eps: read.float("hyper_connection.epsilon")?,
+            },
+            engram: None,
+            layers: layers.collect(),
+            ..backbone.clone()
+        };
+        Ok(Self {
+            block: read.size("block_size")?,
+            targets,
+            noise: TokenId(
+                u32::try_from(noise).map_err(|_| Reader::invalid("noise", "is too large"))?,
+            ),
+            stages,
+        })
+    }
+}
+
+/// Reads keys of the `dflash` architecture.
+struct Reader<'a>(&'a Metadata);
+
+impl Reader<'_> {
+    fn key(name: &str) -> String {
+        format!("dflash.{name}")
+    }
+
+    fn invalid(name: &str, reason: &'static str) -> DraftError {
+        DraftError::Invalid {
+            key: Self::key(name),
+            reason,
+        }
+    }
+
+    fn check(name: &str, holds: bool, reason: &'static str) -> Result<(), DraftError> {
+        if holds {
+            Ok(())
+        } else {
+            Err(Self::invalid(name, reason))
+        }
+    }
+
+    fn size(&self, name: &str) -> Result<usize, DraftError> {
+        let n = self.0.u64(&Self::key(name))?;
+        usize::try_from(n).map_err(|_| Self::invalid(name, "is too large"))
+    }
+
+    fn sizes(&self, name: &str) -> Result<Vec<usize>, DraftError> {
+        (self.0.u64s(&Self::key(name))?.into_iter())
+            .map(|n| usize::try_from(n).map_err(|_| Self::invalid(name, "is too large")))
+            .collect()
+    }
+
+    fn float(&self, name: &str) -> Result<f32, DraftError> {
+        Ok(self.0.f32(&Self::key(name))?)
+    }
+
+    fn attention(&self) -> Result<AttentionSizes, DraftError> {
+        let head_dim = self.size("attention.key_length")?;
+        Self::check(
+            "attention.value_length",
+            self.size("attention.value_length")? == head_dim,
+            "must equal the key length",
+        )?;
+        Self::check(
+            "attention.head_count_kv",
+            self.size("attention.head_count_kv")? == 1,
+            "must be 1",
+        )?;
+        Ok(AttentionSizes {
+            heads: self.size("attention.head_count")?,
+            head_dim,
+            rope_dim: self.size("rope.dimension_count")?,
+            q_rank: self.size("attention.q_lora_rank")?,
+            out_groups: self.size("attention.output_group_count")?,
+            out_rank: self.size("attention.output_lora_rank")?,
+            window: self.size("attention.sliding_window")?,
+        })
+    }
+
+    fn moe(&self) -> Result<config::Moe, DraftError> {
+        Self::check(
+            "expert_gating_func",
+            self.0.u64(&Self::key("expert_gating_func"))? == SQRT_SOFTPLUS,
+            "is unsupported",
+        )?;
+        Self::check(
+            "expert_shared_count",
+            self.size("expert_shared_count")? == 1,
+            "must be 1",
+        )?;
+        let (experts, used) = (self.size("expert_count")?, self.size("expert_used_count")?);
+        Self::check(
+            "expert_used_count",
+            0 < used && used <= experts,
+            "must be between 1 and the experts",
+        )?;
+        Ok(config::Moe {
+            experts,
+            used,
+            hidden: self.size("expert_feed_forward_length")?,
+            scale: self.float("expert_weights_scale")?,
+            normalize: self.0.bool(&Self::key("expert_weights_norm"))?,
+        })
+    }
+}
+
+impl<'a> Drafter<'a> {
+    /// The drafter in `gguf` for the backbone `config`, whose vocabulary holds `vocab` tokens,
+    /// its weights read into memory by `readers`.
+    ///
+    /// # Errors
+    ///
+    /// [`DraftError`] when the settings or a tensor do not fit, or the weights cannot be read.
+    pub fn load(
+        gguf: &'a Gguf,
+        backbone: &Config,
+        vocab: usize,
+        readers: Readers,
+    ) -> Result<Self, DraftError> {
+        let settings = DraftSettings::from_metadata(gguf.metadata(), backbone)?;
+        let loader = Loader::new(gguf, settings.stages.clone());
+        let mut stages = (0..settings.stages.layers.len())
+            .map(|stage| Block::load(&loader, stage, None))
+            .collect::<Result<Vec<_>, LoadError>>()?;
+        let mut weights = loader.draft(settings.targets.len(), vocab)?;
+        let mut plan = Plan::new(gguf);
+        let mut matrices: Vec<&mut Weights<'a>> = vec![
+            &mut weights.main,
+            &mut weights.markov_embed,
+            &mut weights.markov_head,
+        ];
+        for stage in &mut stages {
+            let (always, experts) = stage.weights_mut();
+            matrices.extend(always);
+            matrices.extend(experts.into_iter().flatten());
+        }
+        let mapped: Vec<(&mut Weights<'a>, Matrix<'a>)> = (matrices.into_iter())
+            .filter_map(|weights| weights.mapped().map(|matrix| (weights, matrix)))
+            .collect();
+        let planned: Vec<_> = (mapped.iter())
+            .map(|(_, matrix)| plan.memory(*matrix))
+            .collect();
+        let mut placed = plan.read(readers)?;
+        for ((weights, _), planned) in mapped.into_iter().zip(planned) {
+            *weights = placed.take(planned);
+        }
+        Ok(Self {
+            settings,
+            stages,
+            weights,
+        })
+    }
+
+    #[must_use]
+    pub fn settings(&self) -> &DraftSettings {
+        &self.settings
+    }
+
+    /// Empty windows for a new sequence.
+    #[must_use]
+    pub fn memory(&self) -> DraftMemory {
+        DraftMemory(Memory::new(&self.settings.stages))
+    }
+
+    /// Writes into each stage's window the main keys of the tokens whose inputs to the target
+    /// layers `hidden` holds, as the backbone hands them out, at positions from `start` on.
+    ///
+    /// # Panics
+    ///
+    /// When `hidden` is not whole tokens or `memory` is not this drafter's.
+    pub fn remember(&self, hidden: &[f32], start: Position, memory: &mut DraftMemory) {
+        if hidden.is_empty() {
+            return;
+        }
+        let main = &self.weights.main;
+        let mut projected = vec![0.0; hidden.len() / main.cols() * main.rows()];
+        main.apply(hidden, &mut projected);
+        let mut normed = vec![0.0; projected.len()];
+        let eps = self.settings.stages.norm_eps;
+        let rows = projected.chunks_exact(main.rows());
+        for (row, out) in rows.zip(normed.chunks_exact_mut(main.rows())) {
+            rms_norm(row, &self.weights.main_norm, eps, out);
+        }
+        for stage in &self.stages {
+            stage.attention.remember(&normed, start, &mut memory.0);
+        }
+    }
+
+    /// The block the stages draft after `last`, the last position the windows of `memory` hold,
+    /// from `anchor`, the token the backbone picked after it: each token picked as the likeliest.
+    ///
+    /// # Panics
+    ///
+    /// When `model` is not the backbone or `memory` is not this drafter's.
+    #[must_use]
+    pub fn draft(
+        &self,
+        model: &Model,
+        anchor: TokenId,
+        last: Position,
+        memory: &DraftMemory,
+    ) -> Draft {
+        let config = &self.settings.stages;
+        let (block, copies) = (self.settings.block, config.hyper.copies);
+        let mut ids = vec![self.settings.noise; block];
+        ids[0] = anchor;
+        let mut stream = model.embedded(&ids);
+        let mut pre = first_alone(block, copies);
+        for stage in &self.stages {
+            let attend =
+                |x: &[f32], out: &mut [f32]| stage.attention.draft(x, last, &memory.0, out);
+            pre = stage.around(&mut stream, &pre, config, attend);
+        }
+        let dim = config.dim;
+        let mut x = vec![0.0; block * dim];
+        let tokens = stream
+            .chunks_exact(copies * dim)
+            .zip(pre.chunks_exact(copies));
+        for ((token, pre), x) in tokens.zip(x.chunks_exact_mut(dim)) {
+            collapse(token, pre, x);
+        }
+        let mut normed = vec![0.0; x.len()];
+        for (x, out) in x.chunks_exact(dim).zip(normed.chunks_exact_mut(dim)) {
+            rms_norm(x, &self.weights.norm, config.norm_eps, out);
+        }
+        let vocab = model.vocab();
+        let mut logits = vec![0.0; block * vocab];
+        model.head.apply(&normed, &mut logits);
+        self.markov(anchor, &x, logits)
+    }
+
+    /// Picks each token of a block in turn from its `logits` with the Markov bias of the token
+    /// before, the first's `anchor`, and scores it from the stages' output `x` and that token.
+    fn markov(&self, anchor: TokenId, x: &[f32], mut logits: Vec<f32>) -> Draft {
+        let DraftWeights {
+            markov_embed,
+            markov_head,
+            confidence: weights,
+            ..
+        } = &self.weights;
+        let embed = markov_embed.in_memory().expect("the Markov rows in memory");
+        let (rank, vocab) = (markov_embed.cols(), markov_head.rows());
+        let dim = x.len() / (logits.len() / vocab);
+        let (mut tokens, mut confidence) = (Vec::new(), Vec::new());
+        let mut previous = anchor;
+        let mut joined = vec![0.0; dim + rank];
+        let mut bias = vec![0.0; vocab];
+        for (x, logits) in x.chunks_exact(dim).zip(logits.chunks_exact_mut(vocab)) {
+            joined[..dim].copy_from_slice(x);
+            embed.row(previous.0 as usize, &mut joined[dim..]);
+            markov_head.apply(&joined[dim..], &mut bias);
+            for (logit, bias) in logits.iter_mut().zip(&bias) {
+                *logit += bias;
+            }
+            confidence.push(dot(weights, &joined));
+            previous = TokenId(u32::try_from(likeliest(logits)).expect("vocabularies fit in u32"));
+            tokens.push(previous);
+        }
+        Draft {
+            tokens,
+            logits,
+            confidence,
+        }
+    }
+}
+
+/// The index of the largest of `logits`, the first of equals.
+fn likeliest(logits: &[f32]) -> usize {
+    let mut best = 0;
+    for (i, logit) in logits.iter().enumerate() {
+        if *logit > logits[best] {
+            best = i;
+        }
+    }
+    best
+}
