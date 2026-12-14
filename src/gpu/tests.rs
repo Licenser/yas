@@ -240,6 +240,36 @@ proptest! {
         }
     }
 
+    /// Tokens given with their int8 rows multiply to the bits they give alone, the rows used
+    /// where the GPU multiplies the type in int8 and the floats elsewhere.
+    #[test]
+    fn tokens_rounded_beforehand_multiply_as_alone(
+        architecture in architecture(),
+        kind in kind(),
+        (rows, wanted) in (1..300_usize, 1..300_usize),
+        tokens in prop_oneof![Just(1_usize), 2..33_usize, 33..160_usize],
+        seed in any::<u64>(),
+    ) {
+        // Rows round in groups of 128 columns.
+        let step = kind.layout().unwrap().block.max(128);
+        let cols = wanted.div_ceil(step) * step;
+        let mut rng = StdRng::seed_from_u64(seed);
+        let bytes = drawn(kind, rows, cols, &mut rng);
+        let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
+        let matrix = Matrix::new(kind, &dims, &bytes).unwrap();
+        let x: Vec<f32> = (0..tokens * cols).map(|_| rng.random_range(-1.0..1.0)).collect();
+        let gpu = gpu_of(architecture);
+        let weights = gpu.matrix(&matrix).unwrap();
+        let x = gpu.upload(&x).unwrap();
+        let rounded = gpu.rounded_to_int8(&x, cols).unwrap();
+        let mut alone = gpu.zeros(tokens * rows).unwrap();
+        weights.apply(gpu, &x, &mut alone).unwrap();
+        let mut given = gpu.zeros(tokens * rows).unwrap();
+        weights.apply(gpu, Tokens::Rounded(&x, &rounded), &mut given).unwrap();
+        let bits = |out| gpu.download(out).unwrap().iter().map(|v: &f32| v.to_bits()).collect::<Vec<_>>();
+        prop_assert_eq!(bits(&given), bits(&alone));
+    }
+
     /// The GPU's products are the decoded rows' dot products, up to f32 rounding; a chunk of
     /// tokens is rounded to int8 first where the GPU multiplies the type in int8.
     #[test]

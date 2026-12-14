@@ -3,7 +3,7 @@
 
 use crate::delta::{self, Delta, DeltaState, DeltaWeights};
 use crate::gguf::{Gguf, TensorRef};
-use crate::gpu::{Arena, Buffer, Bytes, Gpu, GpuError};
+use crate::gpu::{Arena, Buffer, Bytes, Gpu, GpuError, Tokens};
 use crate::index::{IndexHeads, MOST_SCORES, Seen};
 use crate::matrix::{Matrix, MatrixError};
 use crate::ngram::{Before, HashTables, Lookback, NgramHash, NgramRules};
@@ -754,8 +754,9 @@ impl<'a> Model<'a> {
                 },
                 LayerState::Delta(state),
             ) => {
-                let projected = projection.apply_on_gpu(gpu, x)?;
-                let gates = gates.apply_on_gpu(gpu, x)?;
+                let rows = self.rows_for(x, &[projection, gates])?;
+                let projected = projection.apply_on_gpu(gpu, with_rows(x, rows.as_deref()))?;
+                let gates = gates.apply_on_gpu(gpu, with_rows(x, rows.as_deref()))?;
                 let y = self
                     .delta
                     .forward(weights, &projected, &gates, tokens, state)?;
@@ -796,9 +797,10 @@ impl<'a> Model<'a> {
         let a = &self.config.attention;
         let hd = a.head_dim;
         let mask = self.index(indexer, x, index_keys, blocks, start)?;
-        let full = q.apply_on_gpu(gpu, x)?;
-        let new_keys = k.apply_on_gpu(gpu, x)?;
-        let new_values = v.apply_on_gpu(gpu, x)?;
+        let rows = self.rows_for(x, &[q, k, v])?;
+        let full = q.apply_on_gpu(gpu, with_rows(x, rows.as_deref()))?;
+        let new_keys = k.apply_on_gpu(gpu, with_rows(x, rows.as_deref()))?;
+        let new_values = v.apply_on_gpu(gpu, with_rows(x, rows.as_deref()))?;
         let prepare = |norm, rope_dim| Prepare {
             norm,
             rope_dim,
@@ -860,6 +862,23 @@ impl<'a> Model<'a> {
             mask.as_ref(),
         )?;
         out.apply_on_gpu(gpu, &*attended)
+    }
+
+    /// The int8 rows of `x` where each of `matrices`, which all read it, multiplies its tokens
+    /// from them: rounded once for all of them.
+    fn rows_for(
+        &self,
+        x: &CudaSlice<f32>,
+        matrices: &[&Weights],
+    ) -> Result<Option<Buffer<u8>>, GpuError> {
+        let gpu = self.gpu;
+        let Some(cols) = matrices.first().map(|w| w.cols()) else {
+            return Ok(None);
+        };
+        let tokens = x.len() / cols;
+        let int8 = |w: &&Weights| w.matrix_on(gpu).is_some_and(|m| gpu.takes_int8(m, tokens));
+        let shared = matrices.len() > 1 && matrices.iter().all(int8);
+        shared.then(|| gpu.rounded_to_int8(x, cols)).transpose()
     }
 
     /// Writes the index keys of the tokens of `x`, from row `start` on, and pools the blocks they
@@ -961,8 +980,9 @@ impl<'a> Model<'a> {
             self.table.row(*row, out);
         }
         let looked_up = gpu.upload(&looked_up)?;
-        let keys = self.ple.key.apply_on_gpu(gpu, &*looked_up)?;
-        let values = self.ple.value.apply_on_gpu(gpu, &*looked_up)?;
+        let rows = self.rows_for(&looked_up, &[&self.ple.key, &self.ple.value])?;
+        let keys = (self.ple.key).apply_on_gpu(gpu, with_rows(&looked_up, rows.as_deref()))?;
+        let values = (self.ple.value).apply_on_gpu(gpu, with_rows(&looked_up, rows.as_deref()))?;
         let norms = self.ple.norms.each_ref().map(|n| &**n);
         let copies = self.config.hyper.copies;
         let history = sequence
@@ -1014,6 +1034,11 @@ impl<'a> Model<'a> {
         sequence.room = room;
         Ok(())
     }
+}
+
+/// The tokens of `x`, with their int8 rows where given.
+fn with_rows<'x>(x: &'x CudaSlice<f32>, rows: Option<&'x CudaSlice<u8>>) -> Tokens<'x> {
+    rows.map_or(Tokens::Floats(x), |rows| Tokens::Rounded(x, rows))
 }
 
 /// Replaces `buffer` with one of `len` zeros that starts with its first `held` values.

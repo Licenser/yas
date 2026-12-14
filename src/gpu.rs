@@ -926,13 +926,14 @@ pub(crate) enum TokenRows {
     Half(Buffer<f16>),
 }
 
-/// A chunk's tokens as a product takes them: in f32, in f16 as the f16 products read them, or in
-/// both.
+/// A chunk's tokens as a product takes them: in f32, in f16 as the f16 products read them, in
+/// both, or in f32 with their int8 rows as [`Gpu::rounded_to_int8`] gives them.
 #[derive(Clone, Copy)]
 pub enum Tokens<'a> {
     Floats(&'a CudaSlice<f32>),
     Halves(&'a CudaSlice<f16>),
     Both(&'a CudaSlice<f32>, &'a CudaSlice<f16>),
+    Rounded(&'a CudaSlice<f32>, &'a CudaSlice<u8>),
 }
 
 impl<'a> Tokens<'a> {
@@ -944,7 +945,7 @@ impl<'a> Tokens<'a> {
     #[must_use]
     pub(crate) fn len(self) -> usize {
         match self {
-            Self::Floats(floats) => floats.len(),
+            Self::Floats(floats) | Self::Rounded(floats, _) => floats.len(),
             Self::Halves(halves) => halves.len(),
             Self::Both(floats, halves) => {
                 assert_eq!(floats.len(), halves.len(), "an f16 a float");
@@ -957,7 +958,7 @@ impl<'a> Tokens<'a> {
     #[must_use]
     pub fn floats(self) -> Option<&'a CudaSlice<f32>> {
         match self {
-            Self::Floats(floats) | Self::Both(floats, _) => Some(floats),
+            Self::Floats(floats) | Self::Both(floats, _) | Self::Rounded(floats, _) => Some(floats),
             Self::Halves(_) => None,
         }
     }
@@ -967,7 +968,7 @@ impl<'a> Tokens<'a> {
     pub fn halves(self) -> Option<&'a CudaSlice<f16>> {
         match self {
             Self::Halves(halves) | Self::Both(_, halves) => Some(halves),
-            Self::Floats(_) => None,
+            Self::Floats(_) | Self::Rounded(..) => None,
         }
     }
 }
@@ -1524,6 +1525,13 @@ impl Gpu {
         let mut half = unsafe { self.unwritten::<f16>(len) }?;
         self.halve(x, &mut half.slice_mut(..))?;
         Ok(half)
+    }
+
+    /// Whether `matrix` multiplies `tokens` tokens from their int8 rows.
+    pub(crate) fn takes_int8(&self, matrix: &GpuMatrix, tokens: usize) -> bool {
+        let (kind, cols) = (matrix.kind, matrix.cols());
+        self.decode_half_for(kind, tokens, cols).is_none()
+            && self.int8_for(kind, tokens, cols).is_some()
     }
 
     /// The kernel that decodes matrices of `kind` with `cols` columns to f16 for `tokens` tokens,
@@ -3011,9 +3019,13 @@ impl GpuMatrix {
         if let Some(decode) = gpu.decode_half_for(self.kind, tokens, cols) {
             return self.apply_in_half(gpu, decode, x, out, tokens);
         }
+        let rounded = match x {
+            Tokens::Rounded(_, rounded) => Some(rounded),
+            _ => None,
+        };
         let x = x.floats().expect("tokens in f32 for products outside f16");
         if let Some(kernels) = gpu.int8_for(self.kind, tokens, cols) {
-            return self.apply_in_int8(gpu, kernels, x, out, tokens);
+            return self.apply_in_int8(gpu, kernels, x, rounded, out, tokens);
         }
         if self.kind == GgmlType::F32 && rows <= FEW_ROWS && tokens >= FEW_ROWS_FROM {
             return self.apply_to_few_rows(gpu, x, out);
@@ -3080,7 +3092,9 @@ impl GpuMatrix {
         let (rows, cols) = (self.rows(), self.cols());
         let too_large = || GpuError::TooLarge { rows, cols };
         let converted = match x {
-            Tokens::Floats(floats) => Some(gpu.halved(&floats.slice(..), floats.len())?),
+            Tokens::Floats(floats) | Tokens::Rounded(floats, _) => {
+                Some(gpu.halved(&floats.slice(..), floats.len())?)
+            }
             Tokens::Halves(_) | Tokens::Both(..) => None,
         };
         let half = (converted.as_deref().or(x.halves())).expect("tokens in f16 or converted");
@@ -3135,20 +3149,30 @@ impl GpuMatrix {
         })
     }
 
-    /// Queues on `gpu` the rounding of `x`'s tokens to int8 and their products on the tensor
-    /// cores with every row, into `out` a token's outputs after another's.
+    /// Queues on `gpu` the rounding of `x`'s tokens to int8, unless `given` holds them, and
+    /// their products on the tensor cores with every row, into `out` a token's outputs after
+    /// another's.
     fn apply_in_int8(
         &self,
         gpu: &Gpu,
         kernels: &Int8Kernels,
         x: &CudaSlice<f32>,
+        given: Option<&CudaSlice<u8>>,
         out: &mut CudaSlice<f32>,
         tokens: usize,
     ) -> Result<(), GpuError> {
         let (rows, cols) = (self.rows(), self.cols());
         let too_large = || GpuError::TooLarge { rows, cols };
         let count = u32::try_from(tokens).map_err(|_| too_large())?;
-        let rounded = gpu.rounded_to_int8(x, cols)?;
+        let ours = given
+            .is_none()
+            .then(|| gpu.rounded_to_int8(x, cols))
+            .transpose()?;
+        let rounded = match (given, &ours) {
+            (Some(given), _) => given,
+            (None, Some(ours)) => ours,
+            (None, None) => unreachable!("rows given or rounded"),
+        };
         let bytes = self.bytes();
         if tokens == 1 {
             let (name, function) = &kernels.single;
@@ -3161,7 +3185,7 @@ impl GpuMatrix {
             let mut launch = gpu.stream.launch_builder(function);
             launch
                 .arg(&bytes)
-                .arg(&rounded)
+                .arg(rounded)
                 .arg(out)
                 .arg(&self.rows)
                 .arg(&self.cols);
@@ -3198,7 +3222,7 @@ impl GpuMatrix {
         let tokens = i32::try_from(tokens).map_err(|_| too_large())?;
         let steps = steps.cast_signed();
         let mut launch = gpu.stream.launch_builder(function);
-        launch.arg(&bytes).arg(&rounded);
+        launch.arg(&bytes).arg(rounded);
         match split.as_mut() {
             Some(split) => launch.arg(&mut **split),
             None => launch.arg(&mut *out),
