@@ -3,3 +3,5 @@
 
 pub mod config;
 pub mod kernels;
+pub mod model;
+pub mod moe;

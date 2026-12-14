@@ -71,18 +71,19 @@ extern "C" __global__ void hyper_write(float* __restrict__ streams, const float*
 
 // Block (token), a warp a head: copies each of the token's `heads` heads of `head_dim` values from `from`, a head
 // every `from_stride` floats from `from_offset` on and a token every `from_heads` of those, into `to` from row
-// `start + token` on, scaled to a root mean square of one and by `weight` unless it is null, its first `rope_dim`
-// values turned by position as halves `rope_dim / 2` apart.
+// `first_row + token` on, scaled to a root mean square of one and by `weight` unless it is null, its first
+// `rope_dim` values turned by its position `start + token` as halves `rope_dim / 2` apart.
 extern "C" __global__ void prepare_heads(const float* __restrict__ from, int from_stride, int from_offset,
                                          int from_heads, const float* __restrict__ weight, float* __restrict__ to,
-                                         int heads, int head_dim, int rope_dim, float base, int start, float eps) {
+                                         int heads, int head_dim, int rope_dim, float base, int first_row, int start,
+                                         float eps) {
     const int token = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int each = head_dim / 32;
     const float position = static_cast<float>(start + token);
     for (int head = warp; head < heads; head += blockDim.x / 32) {
         const float* in = from + static_cast<size_t>(token) * from_heads * from_stride + head * from_stride +
                           from_offset;
-        float* out = to + (static_cast<size_t>(start + token) * heads + head) * head_dim;
+        float* out = to + (static_cast<size_t>(first_row + token) * heads + head) * head_dim;
         float scale = 1.0f;
         if (weight != nullptr) {
             float squares = 0.0f;

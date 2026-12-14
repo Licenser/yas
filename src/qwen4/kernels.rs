@@ -4,7 +4,7 @@
 mod tests;
 
 use crate::gpu::{Buffer, Gpu, GpuError, Modules};
-use crate::rows::{THREADS, int, spread};
+use crate::rows::{RowKernels, THREADS, int, spread};
 use cudarc::driver::{CudaFunction, CudaSlice, LaunchConfig, PushKernelArg};
 use half::f16;
 
@@ -50,6 +50,7 @@ pub struct Prepare<'w> {
 #[derive(Debug)]
 pub struct Kernels<'g> {
     pub(crate) gpu: &'g Gpu,
+    pub(crate) rows: RowKernels<'g>,
     group_norm: CudaFunction,
     hyper_low: CudaFunction,
     hyper_mix: CudaFunction,
@@ -83,6 +84,7 @@ impl<'g> Kernels<'g> {
         let load = |name: &str| module.load_function(name);
         Ok(Self {
             gpu,
+            rows: RowKernels::new(gpu)?,
             group_norm: load("group_norm")?,
             hyper_low: load("hyper_low")?,
             hyper_mix: load("hyper_mix")?,
@@ -239,7 +241,7 @@ impl<'g> Kernels<'g> {
     }
 
     /// Copies `tokens` tokens' heads, `head_dim` wide and as `from` lays them out, into `to` from
-    /// row `start` on, `heads` a row, prepared as `prepare` says.
+    /// row `first_row` on, `heads` a row, prepared as `prepare` says for positions from `start`.
     ///
     /// # Errors
     ///
@@ -256,6 +258,7 @@ impl<'g> Kernels<'g> {
         prepare: Prepare,
         to: &mut CudaSlice<f32>,
         head_dim: usize,
+        first_row: usize,
         start: usize,
         tokens: usize,
     ) -> Result<(), GpuError> {
@@ -265,16 +268,26 @@ impl<'g> Kernels<'g> {
         );
         let heads = layout.heads;
         assert!(
-            to.len() >= (start + tokens) * heads * head_dim,
+            to.len() >= (first_row + tokens) * heads * head_dim,
             "rows for the tokens"
         );
-        let [stride, offset, from_heads, heads, head_dim, rope_dim, start] = [
+        let [
+            stride,
+            offset,
+            from_heads,
+            heads,
+            head_dim,
+            rope_dim,
+            first_row,
+            start,
+        ] = [
             layout.stride,
             layout.offset,
             layout.heads,
             heads,
             head_dim,
             prepare.rope_dim,
+            first_row,
             start,
         ]
         .map(int);
@@ -292,6 +305,7 @@ impl<'g> Kernels<'g> {
             .arg(&head_dim)
             .arg(&rope_dim)
             .arg(&prepare.rope_base)
+            .arg(&first_row)
             .arg(&start)
             .arg(&prepare.eps);
         self.gpu.timed(c"prepare_heads", 0, || {

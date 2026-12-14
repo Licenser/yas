@@ -166,6 +166,7 @@ fn heads_are_normed_and_turned_into_their_rows() {
             &mut got,
             dim,
             start,
+            start,
             tokens,
         )
         .unwrap();
