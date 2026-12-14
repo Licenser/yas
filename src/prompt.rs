@@ -59,7 +59,7 @@ impl Prompter {
     }
 
     /// The prompter of the model whose metadata is `metadata`: its chat template, given the texts
-    /// of `tokenizer`'s sentence start and end.
+    /// of `tokenizer`'s sentence start, empty without one, and end.
     ///
     /// # Errors
     ///
@@ -75,7 +75,8 @@ impl Prompter {
             Some(Value::String(text)) => Ok(text.as_str()),
             _ => Err(PrompterError::Token(token)),
         };
-        let (bos, eos) = (text(tokenizer.bos())?, text(tokenizer.eos())?);
+        let bos = tokenizer.bos().map(text).transpose()?.unwrap_or_default();
+        let eos = text(tokenizer.eos())?;
         let source = metadata.str("tokenizer.chat_template")?.to_owned();
         let template = ChatTemplate::new(source, bos, eos)?;
         Ok(Self::new(template, tokenizer, context))

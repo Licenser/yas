@@ -441,7 +441,7 @@ type Turn = (Vec<TokenId>, Vec<TokenId>, Vec<TokenId>);
 /// trailer starts in it: at the control token of its own, or the one of the message it joins.
 fn prompted(turns: &[Turn], form: Form) -> (Vec<TokenId>, usize) {
     let (last, before) = turns.split_last().unwrap();
-    let mut prompt = vec![TOKENIZER.bos()];
+    let mut prompt = vec![TOKENIZER.bos().unwrap()];
     for (message, _, answer) in before {
         prompt.push(USER);
         prompt.extend(message);
@@ -552,7 +552,7 @@ fn a_prompt_that_ends_unlike_the_tail_it_went_on_without_shows_no_trailer() {
         let (prompt, _) = prompted(&turns, Form::Absent);
         assert_eq!(taken(&before, &prompt), None, "{form:?}");
     }
-    let (bos, eos) = (TOKENIZER.bos(), TOKENIZER.eos());
+    let (bos, eos) = (TOKENIZER.bos().unwrap(), TOKENIZER.eos());
     let text = TokenId;
     let before = [bos, SYSTEM, text(3), USER, text(4), ASSISTANT, ANSWERING];
     let mut prompt = vec![bos, SYSTEM, text(5), USER, text(4), ASSISTANT, ANSWERING];

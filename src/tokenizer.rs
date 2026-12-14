@@ -17,6 +17,11 @@ const JOYAI_LLM: [&str; 3] = [
     r##"[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"##,
 ];
 
+/// The split Qwen4's `tokenizer.json` makes before BPE, which GGUF names `qwen4`.
+const QWEN4: [&str; 1] = [
+    r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+];
+
 /// GGUF's `tokenizer.ggml.token_type` for tokens that steer the model and are never text.
 const CONTROL: i32 = 3;
 /// GGUF's `tokenizer.ggml.token_type` for tokens matched whole in text.
@@ -49,7 +54,7 @@ pub struct Tokenizer {
     /// Every token's text, token `i` at `text[offsets[i]..offsets[i + 1]]`.
     text: Vec<u8>,
     offsets: Vec<usize>,
-    bos: TokenId,
+    bos: Option<TokenId>,
     eos: TokenId,
     /// Whether each token is a control token, by its id.
     control: Vec<bool>,
@@ -67,8 +72,9 @@ impl Tokenizer {
         if model != "gpt2" {
             return Err(TokenizerError::Model(model.to_owned()));
         }
-        let splits = match metadata.str("tokenizer.ggml.pre")? {
-            "joyai-llm" => JOYAI_LLM,
+        let splits: &[&str] = match metadata.str("tokenizer.ggml.pre")? {
+            "joyai-llm" => &JOYAI_LLM,
+            "qwen4" => &QWEN4,
             other => return Err(TokenizerError::PreTokenizer(other.to_owned())),
         };
         let tokens = strings(metadata, "tokenizer.ggml.tokens")?;
@@ -149,7 +155,9 @@ impl Tokenizer {
             }
         };
         Ok(Self {
-            bos: id("tokenizer.ggml.bos_token_id")?,
+            bos: (metadata.get("tokenizer.ggml.bos_token_id").is_some())
+                .then(|| id("tokenizer.ggml.bos_token_id"))
+                .transpose()?,
             eos: id("tokenizer.ggml.eos_token_id")?,
             control: types.iter().map(|&kind| kind == CONTROL).collect(),
             encoder,
@@ -180,9 +188,9 @@ impl Tokenizer {
         }
     }
 
-    /// The token that begins a sequence.
+    /// The token that begins a sequence, when the vocabulary has one.
     #[must_use]
-    pub fn bos(&self) -> TokenId {
+    pub fn bos(&self) -> Option<TokenId> {
         self.bos
     }
 
