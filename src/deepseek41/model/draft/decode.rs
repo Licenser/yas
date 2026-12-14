@@ -8,6 +8,7 @@ use super::{DraftMemory, Drafter, Handout};
 use crate::deepseek41::model::{Model, Rows, Sequence};
 use crate::ops::sigmoid;
 use crate::tokens::{Position, TokenCount, TokenId};
+use std::collections::VecDeque;
 use std::str::FromStr;
 
 /// How many of a block's drafts a step reads.
@@ -17,6 +18,9 @@ pub enum Verify {
     Fixed(usize),
     /// Those the confidence head gives at least this chance that they and all before them hit.
     Sure(f32),
+    /// As `Sure(sure)` while the latest steps that read drafts kept `least` of them on average;
+    /// else the drafter drafts at one step in [`PROBE`].
+    Gated { least: f32, sure: f32 },
 }
 
 impl Verify {
@@ -24,7 +28,7 @@ impl Verify {
     fn drafts(self, confidence: &[f32]) -> usize {
         match self {
             Self::Fixed(n) => n.min(confidence.len()),
-            Self::Sure(least) => {
+            Self::Sure(least) | Self::Gated { sure: least, .. } => {
                 let mut survive = 1.0;
                 (confidence.iter())
                     .take_while(|c| {
@@ -37,9 +41,12 @@ impl Verify {
     }
 }
 
-/// A rule that is neither `fixed:<drafts>` nor `sure:<chance from 0 to 1>`.
+/// A rule that is none of `fixed:<drafts>`, `sure:<chance from 0 to 1>` and
+/// `gated:<drafts kept>:<chance>`.
 #[derive(Debug, thiserror::Error)]
-#[error("`{0}` is neither fixed:<drafts> nor sure:<chance from 0 to 1>")]
+#[error(
+    "`{0}` is none of fixed:<drafts>, sure:<chance from 0 to 1> and gated:<drafts kept>:<chance>"
+)]
 pub struct VerifyError(String);
 
 impl FromStr for Verify {
@@ -47,11 +54,16 @@ impl FromStr for Verify {
 
     fn from_str(rule: &str) -> Result<Self, Self::Err> {
         let invalid = || VerifyError(rule.to_owned());
+        let chance = |p: &str| p.parse::<f32>().ok().filter(|p| (0.0..=1.0).contains(p));
+        let kept = |k: &str| k.parse::<f32>().ok().filter(|k| *k >= 0.0);
         match rule.split_once(':') {
             Some(("fixed", n)) => n.parse().map(Self::Fixed).map_err(|_| invalid()),
-            Some(("sure", p)) => match p.parse::<f32>() {
-                Ok(p) if (0.0..=1.0).contains(&p) => Ok(Self::Sure(p)),
-                _ => Err(invalid()),
+            Some(("sure", p)) => chance(p).map(Self::Sure).ok_or_else(invalid),
+            Some(("gated", rest)) => match rest.split_once(':') {
+                Some((k, p)) => (kept(k).zip(chance(p)))
+                    .map(|(least, sure)| Self::Gated { least, sure })
+                    .ok_or_else(invalid),
+                None => Err(invalid()),
             },
             _ => Err(invalid()),
         }
@@ -81,10 +93,51 @@ pub struct Drafting<'d, 'a> {
     marks: Vec<(Position, DraftMemory)>,
     ahead: Option<Ahead>,
     counts: DraftCounts,
+    history: History,
 }
 
 /// How many marks of the windows a sequence decoded with drafts keeps: its latest.
 const MARKS: usize = 4;
+
+/// How many of the latest steps that read drafts a gated rule weighs.
+const LATEST: u8 = 8;
+
+/// A gated rule's drafter, while the drafts were not kept, drafts at one step in this many.
+const PROBE: usize = 16;
+
+/// What the latest steps that read drafts kept, for a gated rule.
+#[derive(Debug, Default)]
+struct History {
+    /// The drafts each kept, oldest first.
+    kept: VecDeque<f32>,
+    /// Steps since the drafter last drafted.
+    resting: usize,
+}
+
+impl History {
+    /// Whether the next step drafts under `verify`; counts it.
+    fn drafts(&mut self, verify: Verify) -> bool {
+        let drafts = match verify {
+            Verify::Gated { least, .. } => {
+                self.kept.len() < usize::from(LATEST)
+                    || self.kept.iter().sum::<f32>() >= least * f32::from(LATEST)
+                    || self.resting + 1 >= PROBE
+            }
+            Verify::Fixed(_) | Verify::Sure(_) => true,
+        };
+        self.resting = if drafts { 0 } else { self.resting + 1 };
+        drafts
+    }
+
+    /// Adds a step that kept `kept` of the drafts it read.
+    fn push(&mut self, kept: usize) {
+        if self.kept.len() == usize::from(LATEST) {
+            self.kept.pop_front();
+        }
+        self.kept
+            .push_back(u16::try_from(kept).map_or(f32::MAX, f32::from));
+    }
+}
 
 /// A step's pass: the tokens it read past those the sampler has picked.
 #[derive(Debug)]
@@ -119,6 +172,7 @@ impl<'d, 'a> Drafting<'d, 'a> {
             marks: Vec::new(),
             ahead: None,
             counts: DraftCounts::default(),
+            history: History::default(),
         }
     }
 
@@ -198,7 +252,7 @@ impl<'d, 'a> Drafting<'d, 'a> {
         self.settle(model, sequence);
         let at = sequence.next();
         let room = (self.context.0.saturating_sub(at.0 + 1)) as usize;
-        let draft = (room > 0)
+        let draft = (room > 0 && self.history.drafts(self.verify))
             .then(|| (self.drafter).draft_next(model, sequence, token, &self.memory))
             .flatten();
         let drafts = draft.map_or_else(Vec::new, |draft| {
@@ -263,6 +317,9 @@ impl<'d, 'a> Drafting<'d, 'a> {
         let Some(ahead) = self.ahead.take() else {
             return;
         };
+        if ahead.fed.len() > 1 {
+            self.history.push(ahead.taken - 1);
+        }
         if ahead.taken < ahead.fed.len() {
             let picked = &ahead.fed[..ahead.taken];
             let to = Position(ahead.at.0 + u32::try_from(ahead.taken).expect("blocks fit in u32"));

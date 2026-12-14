@@ -1,4 +1,4 @@
-use super::{DraftCounts, Drafting, Verify};
+use super::{DraftCounts, Drafting, LATEST, PROBE, Verify};
 use crate::deepseek41::fixture::Reference;
 use crate::deepseek41::model::Model;
 use crate::deepseek41::model::draft::Drafter;
@@ -66,6 +66,7 @@ fn verify() -> impl Strategy<Value = Verify> {
     prop_oneof![
         (0..=6_usize).prop_map(Verify::Fixed),
         (0.0..1.0_f32).prop_map(Verify::Sure),
+        (0.0..6.0_f32, 0.0..1.0_f32).prop_map(|(least, sure)| Verify::Gated { least, sure }),
     ]
 }
 
@@ -198,14 +199,60 @@ fn drafts_stay_within_the_context() {
     assert_eq!(sequence.next().0, 7);
 }
 
-/// A rule reads as `fixed:<drafts>` or `sure:<chance from 0 to 1>`.
+/// A rule reads as `fixed:<drafts>`, `sure:<chance from 0 to 1>` or `gated:<drafts kept>:<chance>`.
 #[test]
 fn rules_read_from_their_names() {
     assert_eq!("fixed:3".parse::<Verify>().unwrap(), Verify::Fixed(3));
     assert_eq!("sure:0.25".parse::<Verify>().unwrap(), Verify::Sure(0.25));
-    for wrong in ["3", "fixed:-1", "sure:1.5", "sure:x", "most:2"] {
+    let gated = Verify::Gated {
+        least: 2.5,
+        sure: 0.3,
+    };
+    assert_eq!("gated:2.5:0.3".parse::<Verify>().unwrap(), gated);
+    let wrong = [
+        "3",
+        "fixed:-1",
+        "sure:1.5",
+        "sure:x",
+        "most:2",
+        "gated:2",
+        "gated:-1:0.3",
+    ];
+    for wrong in wrong
+        .into_iter()
+        .chain(["gated:x:0.3", "gated:2:1.5", "gated:NaN:0.3"])
+    {
         assert!(wrong.parse::<Verify>().is_err(), "{wrong}");
     }
+}
+
+/// Under a gated rule the drafter drafts while the latest steps that read drafts kept enough of
+/// them, and while they did not, at one step in `PROBE`.
+#[test]
+fn a_gated_rule_drafts_while_drafts_were_kept_and_else_probes() {
+    let (tiny_model, draft_model) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
+    let (model, drafter) = tiny(&tiny_model, &draft_model);
+    let (tokens, vocab) = (tokens(), u32::try_from(model.vocab()).unwrap());
+    let mut sequence = model.sequence();
+    let gated = Verify::Gated {
+        least: 0.5,
+        sure: 0.0,
+    };
+    let mut drafting = Drafting::new(&drafter, gated, CONTEXT);
+    drafting.read(&model, &mut sequence, &tokens[..4]);
+    let mut steps = Vec::new();
+    for step in 0..usize::from(LATEST) + 2 * PROBE {
+        // Every pick is off the drafts: no step keeps one.
+        let token = match drafting.ahead().first() {
+            Some(draft) => TokenId((draft.0 + 1) % vocab),
+            None => tokens[step % tokens.len()],
+        };
+        drafting.next(&model, &mut sequence, token);
+        steps.push(!drafting.ahead().is_empty());
+    }
+    let resting = [vec![false; PROBE - 1], vec![true]].concat();
+    let want = [vec![true; usize::from(LATEST)], resting.clone(), resting].concat();
+    assert_eq!(steps, want, "whether each step drafted");
 }
 
 /// Taken back with the sequence to a mark, either kind of drafter drafts as after a read that

@@ -266,8 +266,11 @@ struct Drafts {
 }
 
 /// How many drafts a step of the server's decoding reads: those the confidence head gives at
-/// least this chance that they and all before them hit.
-const DRAFTS: Verify = Verify::Sure(0.3);
+/// least a 0.3 chance that they and all before them hit, while the latest steps kept 2 a step.
+const DRAFTS: Verify = Verify::Gated {
+    least: 2.0,
+    sure: 0.3,
+};
 
 impl Loading {
     /// Opens the GPUs and loads the model on this thread, so their contexts are current here;
