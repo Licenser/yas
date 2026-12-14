@@ -1,11 +1,13 @@
 //! Decoding with drafts: the backbone reads the token the sampler picked and the drafts after it
 //! in one pass, and serves the logits after each draft the sampler then picks from that pass.
+//! While the drafter rests, a step reads the picked token alone, and a ring keeps of the latest
+//! tokens what the drafter reads of them.
 
 #[cfg(test)]
 mod tests;
 
 use super::{DraftMemory, Drafter, Handout};
-use crate::deepseek41::model::{Model, Rows, Sequence};
+use crate::deepseek41::model::{Model, Rows, Sequence, Taps};
 use crate::ops::sigmoid;
 use crate::tokens::{Position, TokenCount, TokenId};
 use std::collections::VecDeque;
@@ -96,6 +98,73 @@ pub struct Drafting {
     ahead: Option<Ahead>,
     counts: DraftCounts,
     history: History,
+    /// What its steps keep of the tokens they read while the drafter rests.
+    ring: Option<Ring>,
+}
+
+/// The latest tokens a drafting at rest read, at positions one after another, oldest first.
+#[derive(Debug, Default)]
+pub struct Ring {
+    /// The tokens it holds at most.
+    room: TokenCount,
+    rows: VecDeque<Row>,
+}
+
+/// A token a drafting at rest read.
+#[derive(Debug)]
+pub struct Row {
+    pub at: Position,
+    pub token: TokenId,
+    /// Its inputs to the drafter's target layers, as the backbone handed them out.
+    pub hidden: Vec<f32>,
+}
+
+impl Ring {
+    /// Its tokens, oldest first.
+    #[must_use]
+    pub fn rows(&self) -> &VecDeque<Row> {
+        &self.rows
+    }
+
+    /// What a pass of `tokens` tokens hands out for the ring: the inputs to `drafter`'s target
+    /// layers of its last tokens, as many as the drafter reads of a chunk and the ring holds.
+    fn taps<'d>(&self, drafter: &'d Drafter, tokens: usize) -> Taps<'d> {
+        let read = drafter.taps(drafter.reads(tokens).min(self.room.0 as usize));
+        Taps { picks: &[], ..read }
+    }
+
+    /// Keeps `tokens`, the last a pass read before position `next`, with a row of `hidden` each.
+    /// Tokens that do not follow its latest take the place of all it holds.
+    fn keep(&mut self, next: Position, tokens: &[TokenId], hidden: &[f32]) {
+        if hidden.is_empty() {
+            return;
+        }
+        let width = hidden.len() / tokens.len();
+        let first = next.0 - u32::try_from(tokens.len()).expect("chunks fit in u32");
+        if (self.rows.back()).is_some_and(|latest| latest.at.0 + 1 != first) {
+            self.rows.clear();
+        }
+        let rows = tokens.iter().zip(hidden.chunks_exact(width)).zip(first..);
+        self.rows.extend(rows.map(|((token, hidden), at)| Row {
+            at: Position(at),
+            token: *token,
+            hidden: hidden.to_vec(),
+        }));
+        self.trim();
+    }
+
+    /// Drops its oldest tokens past its room.
+    fn trim(&mut self) {
+        let over = self.rows.len().saturating_sub(self.room.0 as usize);
+        self.rows.drain(..over);
+    }
+
+    /// Drops the tokens from `to` on, where the sequence went back to.
+    fn rewind(&mut self, to: Position) {
+        while self.rows.back().is_some_and(|row| row.at >= to) {
+            self.rows.pop_back();
+        }
+    }
 }
 
 /// How many marks of the windows a sequence decoded with drafts keeps: its latest.
@@ -174,11 +243,56 @@ impl Drafting {
             ahead: None,
             counts: DraftCounts::default(),
             history: History::default(),
+            ring: None,
         }
     }
 
-    /// Keeps the windows as they stand at `at`, where the sequence is marked, to go back to.
+    /// Rests the drafter: a step reads the picked token alone, a ring keeps the latest `room`
+    /// tokens read with what the drafter reads of them, and the marks of the windows are dropped.
+    pub fn rest(&mut self, room: TokenCount) {
+        let ring = self.ring.get_or_insert_with(Ring::default);
+        ring.room = room;
+        ring.trim();
+        self.marks.clear();
+    }
+
+    /// Ends a rest: the windows start anew with the ring's latest tokens as `drafter` reads them,
+    /// and steps draft again, a gated rule weighing them from the start.
+    pub fn wake(&mut self, drafter: &Drafter) {
+        let Some(ring) = self.ring.take() else {
+            return;
+        };
+        self.memory = drafter.memory();
+        self.history = History::default();
+        let Some(latest) = ring.rows.back() else {
+            return;
+        };
+        let first = ring.rows.len() - drafter.reads(ring.rows.len());
+        let hidden: Vec<f32> = (ring.rows.range(first..))
+            .flat_map(|row| &row.hidden)
+            .copied()
+            .collect();
+        let handout = Handout {
+            last: latest.at,
+            hidden: &hidden,
+            normed: &[],
+            picks: &[],
+        };
+        drafter.keep(handout, &mut self.memory);
+    }
+
+    /// The ring of a drafting at rest.
+    #[must_use]
+    pub fn ring(&self) -> Option<&Ring> {
+        self.ring.as_ref()
+    }
+
+    /// Keeps the windows as they stand at `at`, where the sequence is marked, to go back to; at
+    /// rest the ring alone follows the sequence.
     pub fn mark(&mut self, at: Position) {
+        if self.ring.is_some() {
+            return;
+        }
         self.marks.retain(|(marked, _)| *marked < at);
         if self.marks.len() == MARKS {
             self.marks.remove(0);
@@ -188,8 +302,13 @@ impl Drafting {
 
     /// Takes the windows back to the latest mark at or before `to`, where the sequence went back
     /// to, or without one to those `drafter` starts with; the drafts read ahead are left behind.
+    /// At rest the ring drops its tokens from `to` on.
     pub fn rewind(&mut self, drafter: &Drafter, to: Position) {
         self.ahead = None;
+        if let Some(ring) = &mut self.ring {
+            ring.rewind(to);
+            return;
+        }
         self.marks.retain(|(marked, _)| *marked <= to);
         self.memory = match self.marks.last() {
             Some((at, memory)) if *at == to => memory.clone(),
@@ -197,12 +316,15 @@ impl Drafting {
         };
     }
 
-    /// Takes the windows back to those `drafter` starts with, and drops their marks, for a new
-    /// sequence.
+    /// Takes the windows back to those `drafter` starts with, drops their marks and empties the
+    /// ring, for a new sequence.
     pub fn restart(&mut self, drafter: &Drafter) {
         self.ahead = None;
         self.marks.clear();
         self.memory = drafter.memory();
+        if let Some(ring) = &mut self.ring {
+            ring.rows.clear();
+        }
     }
 
     /// The drafts read ahead that the sampler has yet to pick.
@@ -218,8 +340,8 @@ impl Drafting {
         self.counts
     }
 
-    /// Feeds `tokens` of a prompt to `sequence` in `model`, keeps what `drafter` reads of them
-    /// and gives the logits after the last.
+    /// Feeds `tokens` of a prompt to `sequence` in `model`, keeps what `drafter` reads of them,
+    /// in the ring at rest, and gives the logits after the last.
     ///
     /// # Panics
     ///
@@ -232,6 +354,13 @@ impl Drafting {
         tokens: &[TokenId],
     ) -> Vec<f32> {
         self.settle(model, sequence);
+        if let Some(ring) = &mut self.ring {
+            let taps = ring.taps(drafter, tokens.len());
+            let tapped = model.forward_tapped(tokens, sequence, Rows::Last, taps);
+            let kept = &tokens[tokens.len() - taps.tokens..];
+            ring.keep(sequence.next(), kept, &tapped.hidden);
+            return tapped.logits;
+        }
         let taps = drafter.taps(drafter.reads(tokens.len()));
         let tapped = model.forward_tapped(tokens, sequence, Rows::Last, taps);
         let handout = Handout {
@@ -246,7 +375,7 @@ impl Drafting {
 
     /// Feeds `token`, the one the sampler picked, to `sequence` in `model` and gives the logits
     /// after it: from the step's pass when it is the next draft read, else from a pass of it and
-    /// the drafts `drafter` makes after it.
+    /// the drafts `drafter` makes after it. At rest the pass reads it alone, for the ring to keep.
     ///
     /// # Panics
     ///
@@ -258,13 +387,21 @@ impl Drafting {
         sequence: &mut Sequence,
         token: TokenId,
     ) -> Vec<f32> {
-        if let Some(ahead) = self.ahead.as_mut()
+        if self.ring.is_none()
+            && let Some(ahead) = self.ahead.as_mut()
             && ahead.fed.get(ahead.taken) == Some(&token)
         {
             self.counts.kept += 1;
             return self.taken(drafter, model);
         }
         self.settle(model, sequence);
+        if let Some(ring) = &mut self.ring {
+            let taps = ring.taps(drafter, 1);
+            let tapped = model.forward_tapped(&[token], sequence, Rows::Last, taps);
+            ring.keep(sequence.next(), &[token][..taps.tokens], &tapped.hidden);
+            self.counts.steps += 1;
+            return tapped.logits;
+        }
         let at = sequence.next();
         let room = (self.context.0.saturating_sub(at.0 + 1)) as usize;
         let draft = (room > 0 && self.history.drafts(self.verify))
