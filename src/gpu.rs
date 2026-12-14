@@ -1405,7 +1405,8 @@ impl Gpu {
 
     /// Multiplies the matrix of `table` that each of `picks` names with an int8 row of `rounded`,
     /// `stride` bytes after the row of the pick before, into its rows of `out`, a pick's after
-    /// another's: one launch.
+    /// another's: one launch. The picks name matrices in each of `runs` equal runs of `table` in
+    /// turn, a run's products after the run's before.
     ///
     /// # Errors
     ///
@@ -1413,17 +1414,23 @@ impl Gpu {
     ///
     /// # Panics
     ///
-    /// When `picks` is empty, `rounded` does not hold their rows, or `out` does not hold their
-    /// products.
+    /// When `picks` is empty, `table` is not `runs` equal runs, `rounded` does not hold the picks'
+    /// rows, or `out` does not hold their products.
     pub(crate) fn picked_int8_products(
         &self,
         table: &MatrixTable,
         picks: &CudaSlice<u32>,
         rounded: &CudaSlice<u8>,
         stride: usize,
+        runs: usize,
         out: &mut CudaSlice<f32>,
     ) -> Result<(), GpuError> {
         let count = picks.len();
+        let matrices = table.addresses.len();
+        assert!(
+            runs > 0 && matrices.is_multiple_of(runs),
+            "{runs} equal runs of {matrices} matrices"
+        );
         let (rows, cols) = (
             table.rows.unsigned_abs(),
             table.cols.unsigned_abs() as usize,
@@ -1432,20 +1439,22 @@ impl Gpu {
             count > 0 && rounded.len() >= (count - 1) * stride + int8_row_bytes(cols),
             "an int8 row for each pick"
         );
-        assert_eq!(out.len(), count * rows as usize, "the picks' rows");
+        assert_eq!(out.len(), runs * count * rows as usize, "the picks' rows");
         let kernels = (self.int8_for(table.kind, 1, cols)).expect("checked by the table");
         let (name, function) = &kernels.picked_single;
         let block_rows = single_int8_rows(table.kind);
         let config = LaunchConfig {
             grid_dim: (
                 rows.div_ceil(block_rows),
-                u32::try_from(count).expect("picks fit in u32"),
+                u32::try_from(runs * count).expect("picks fit in u32"),
                 1,
             ),
             block_dim: (block_rows * 32, 1, 1),
             shared_mem_bytes: 0,
         };
         let stride = i32::try_from(stride).expect("a row's bytes fit in i32");
+        let [count_arg, span] =
+            [count, matrices / runs].map(|n| i32::try_from(n).expect("fits in i32"));
         let mut launch = self.stream.launch_builder(function);
         launch
             .arg(&*table.addresses)
@@ -1454,11 +1463,13 @@ impl Gpu {
             .arg(out)
             .arg(&table.rows)
             .arg(&table.cols)
-            .arg(&stride);
-        self.timed(name, count * table.bytes, || {
-            // SAFETY: each block reads the matrix its pick names, held by the table, `rows` rows of
-            // `cols` values of their type, and its int8 row of `rounded`, and writes its pick's
-            // `rows` floats of `out`.
+            .arg(&stride)
+            .arg(&count_arg)
+            .arg(&span);
+        self.timed(name, runs * count * table.bytes, || {
+            // SAFETY: each block reads the matrix its pick names in its run, held by the table, `rows`
+            // rows of `cols` values of their type, and its int8 row of `rounded`, and writes its
+            // pick's `rows` floats of `out`.
             unsafe { launch.launch(config) }?;
             Ok(())
         })

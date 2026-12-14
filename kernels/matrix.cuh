@@ -1367,8 +1367,9 @@ struct Matrices {
 };
 
 // The grouped single-token kernel multiplies matrix `blockIdx.y` with the int8 row `blockIdx.y * x_stride` bytes
-// into `x`, into its `rows` floats of `out`, a matrix's after another's; the picked one takes as matrix `m` the one of
-// `table` that `picks[m]` names.
+// into `x`, into its `rows` floats of `out`, a matrix's after another's; the picked one goes over its `count` picks
+// once a run of `span` matrices of `table`, pick `p` of run `r` taking the matrix `picks[p]` names in its run and the
+// int8 row `p * x_stride` bytes into `x`.
 #define SINGLE_PRODUCTS(name, Levels)                                                                            \
     extern "C" __global__ void __launch_bounds__(Levels::ROWS * 32)                                              \
         int8_##name##_1(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols) {              \
@@ -1384,9 +1385,9 @@ struct Matrices {
     }                                                                                                            \
     extern "C" __global__ void __launch_bounds__(Levels::ROWS * 32)                                              \
         int8_picked_##name##_1(const Levels::Block* const* table, const unsigned* picks, const uint8_t* x,       \
-                               float* out, int rows, int cols, int x_stride) {                                   \
-        const int m = blockIdx.y;                                                                                \
-        single_products<Levels>(table[picks[m]], x + static_cast<size_t>(m) * x_stride,                          \
+                               float* out, int rows, int cols, int x_stride, int count, int span) {              \
+        const int m = blockIdx.y, pick = m % count;                                                              \
+        single_products<Levels>(table[m / count * span + picks[pick]], x + static_cast<size_t>(pick) * x_stride, \
                                 out + static_cast<size_t>(m) * rows, rows, cols);                                \
     }
 

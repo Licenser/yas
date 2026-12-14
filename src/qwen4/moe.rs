@@ -24,7 +24,9 @@ pub struct Moe<'a> {
 /// A layer's experts' gate, up and down matrices in tables on the GPU, for a single token's picks
 /// to multiply without the host.
 pub struct Picked {
-    tables: [MatrixTable; 3],
+    /// The gates, then the ups, for one launch to multiply a token's picks with both.
+    gates_ups: MatrixTable,
+    downs: MatrixTable,
     /// The picks in their order, for `add_picks`.
     order: Buffer<u32>,
     /// A one, the weight of a single token's shared expert.
@@ -32,7 +34,8 @@ pub struct Picked {
 }
 
 impl Picked {
-    /// The tables of `moe`'s experts, where the GPU multiplies a single token with them in int8.
+    /// The tables of `moe`'s experts, where the GPU multiplies a single token with them in int8
+    /// and their gates and ups are of one type and shape.
     ///
     /// # Errors
     ///
@@ -43,17 +46,17 @@ impl Picked {
                 .map(|e| e[step].matrix_on(gpu).expect("experts on the GPU"))
                 .collect::<Vec<&GpuMatrix>>()
         });
-        if !steps.iter().all(|step| gpu.multiplies_singles(&step[..1])) {
+        let [gates, ups, downs] = &steps;
+        let shape = |m: &GpuMatrix| (m.kind(), m.rows(), m.cols());
+        if !steps.iter().all(|step| gpu.multiplies_singles(&step[..1]))
+            || shape(gates[0]) != shape(ups[0])
+        {
             return Ok(None);
         }
-        let [gates, ups, downs] = &steps;
         let order: Vec<u32> = (0..u32::try_from(moe.used).expect("picks fit in u32")).collect();
         Ok(Some(Self {
-            tables: [
-                gpu.matrix_table(gates)?,
-                gpu.matrix_table(ups)?,
-                gpu.matrix_table(downs)?,
-            ],
+            gates_ups: gpu.matrix_table(&[&gates[..], &ups[..]].concat())?,
+            downs: gpu.matrix_table(downs)?,
             order: gpu.upload(&order)?,
             one: gpu.upload(&[1.0_f32])?,
         }))
@@ -192,32 +195,27 @@ impl Moe<'_> {
         out: &mut CudaSlice<f32>,
     ) -> Result<(), GpuError> {
         let gpu = kernels.gpu;
-        let [gates, ups, downs] = &picked.tables;
-        let (count, hidden) = (ids.len(), gates.rows());
+        let (count, hidden) = (ids.len(), picked.gates_ups.rows());
         let dim = out.len();
         // SAFETY: the products write every float before the activation reads it.
-        let (mut gate, mut up) = unsafe {
-            (
-                gpu.unwritten::<f32>(count * hidden)?,
-                gpu.unwritten::<f32>(count * hidden)?,
-            )
-        };
-        gpu.picked_int8_products(gates, ids, rounded, 0, &mut gate)?;
-        gpu.picked_int8_products(ups, ids, rounded, 0, &mut up)?;
+        let mut both = unsafe { gpu.unwritten::<f32>(2 * count * hidden) }?;
+        gpu.picked_int8_products(&picked.gates_ups, ids, rounded, 0, 2, &mut both)?;
+        let (mut gate, up) = both.split_at_mut(count * hidden);
         let stride = int8_row_bytes(hidden);
         // SAFETY: the activation writes every group of every row.
         let mut activated = unsafe { gpu.unwritten::<u8>(count * stride) }?;
         let rows = &kernels.rows;
         rows.activate(
-            &mut gate.slice_mut(..),
-            &up.slice(..),
+            &mut gate,
+            &up.as_view(),
             &weights.slice(..),
             0.0,
             Some(&mut activated.slice_mut(..)),
         )?;
         // SAFETY: the products write every float before the sum reads it.
         let mut products = unsafe { gpu.unwritten::<f32>(count * dim) }?;
-        gpu.picked_int8_products(downs, ids, &activated, stride, &mut products)?;
+        let downs = &picked.downs;
+        gpu.picked_int8_products(downs, ids, &activated, stride, 1, &mut products)?;
         rows.add_picks(&products, &picked.order, out, count)
     }
 
