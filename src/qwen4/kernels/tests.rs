@@ -1,4 +1,4 @@
-use super::{GROUP_KEYS, HeadsIn, Kernels, MASK_BLOCK, Mask, MoeParts, Prepare};
+use super::{GROUP_KEYS, HeadsIn, Kernels, MASK_BLOCK, Mask, MoeParts, Picks, Prepare};
 use crate::deepseek41::fixture::assert_close;
 use crate::gpu::{Buffer, Gpu, int8_row_bytes};
 use cudarc::driver::CudaSlice;
@@ -413,11 +413,21 @@ fn picked(t: usize, block: usize, start: usize) -> bool {
         || (block % (3 * per) < per && (block * 7 + t * 3).is_multiple_of(5))
 }
 
+/// The rows the tokens of a test attend over: every row, or the blocks [`picked`] gives them in a
+/// mask, or a single token's blocks gathered.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Over {
+    All,
+    Masked,
+    Gathered,
+}
+
 /// The attention of `tokens` tokens after `start` rows, its rows split in parts of `part`, against
 /// the host's: each query attends over the rows up to its own position, of the blocks [`picked`]
-/// gives it where `masked`, its group's key head, and its output is gated by the sigmoid of its
-/// gate.
-fn attends_as_the_host(tokens: usize, start: usize, part: Option<usize>, masked: bool) {
+/// gives it but for [`Over::All`], its group's key head, and its output is gated by the sigmoid of
+/// its gate.
+fn attends_as_the_host(tokens: usize, start: usize, part: Option<usize>, over: Over) {
+    let masked = over != Over::All;
     let (heads, kv_heads, dim) = (16, 2, 256);
     let rows = start + tokens;
     let queries = rounded(&values(8, tokens * heads * dim, 3.0));
@@ -457,23 +467,16 @@ fn attends_as_the_host(tokens: usize, start: usize, part: Option<usize>, masked:
         heads,
     };
     let [queries, keys, cache] = [queries, keys, cache].map(|x| GPU.upload(&halves(&x)).unwrap());
-    let mask = masked.then(|| {
-        let stride = tokens.next_multiple_of(8);
-        let per = GROUP_KEYS / MASK_BLOCK;
-        let mut bytes = vec![0_u8; rows.div_ceil(GROUP_KEYS) * stride];
-        for (i, byte) in bytes.iter_mut().enumerate() {
-            let (tile, t) = (i / stride, (i % stride).min(tokens - 1));
-            for bit in 0..per {
-                if picked(t, tile * per + bit, start) {
-                    *byte |= 1 << bit;
-                }
-            }
-        }
-        Mask {
-            bytes: GPU.upload(&bytes).unwrap(),
-            stride,
-        }
-    });
+    // A single token's blocks before its unfinished one, in key order.
+    let gathered = (0..(start + 1) / MASK_BLOCK)
+        .filter(|&block| picked(0, block, start))
+        .map(|block| u32::try_from(block).unwrap())
+        .collect::<Vec<_>>();
+    let picks = match over {
+        Over::All => None,
+        Over::Gathered => Some(Picks::Blocks(GPU.upload(&gathered).unwrap())),
+        Over::Masked => Some(Picks::Mask(mask_of(tokens, start))),
+    };
     let got = KERNELS
         .attend_split(
             [&queries, &keys, &cache],
@@ -483,40 +486,70 @@ fn attends_as_the_host(tokens: usize, start: usize, part: Option<usize>, masked:
             dim,
             start,
             part,
-            mask.as_ref(),
+            picks.as_ref(),
         )
         .unwrap();
-    let what = format!("{tokens} tokens after {start} rows in parts of {part:?}, masked {masked}");
+    let what = format!("{tokens} tokens after {start} rows in parts of {part:?}, over {over:?}");
     assert_close(&floats(&got), &want, 2e-3, &what);
+}
+
+/// The mask of the blocks [`picked`] gives `tokens` tokens after `start` rows.
+fn mask_of(tokens: usize, start: usize) -> Mask {
+    let rows = start + tokens;
+    let stride = tokens.next_multiple_of(8);
+    let per = GROUP_KEYS / MASK_BLOCK;
+    let mut bytes = vec![0_u8; rows.div_ceil(GROUP_KEYS) * stride];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        let (tile, t) = (i / stride, (i % stride).min(tokens - 1));
+        for bit in 0..per {
+            if picked(t, tile * per + bit, start) {
+                *byte |= 1 << bit;
+            }
+        }
+    }
+    Mask {
+        bytes: GPU.upload(&bytes).unwrap(),
+        stride,
+    }
 }
 
 /// One token over one row, and over rows that end mid-tile, whole and split at tile edges and
 /// between them.
 #[test]
 fn a_token_attends_over_its_rows_whole_or_split() {
-    attends_as_the_host(1, 0, None, false);
-    attends_as_the_host(1, 300, None, false);
-    attends_as_the_host(1, 300, Some(32), false);
-    attends_as_the_host(1, 300, Some(96), false);
+    attends_as_the_host(1, 0, None, Over::All);
+    attends_as_the_host(1, 300, None, Over::All);
+    attends_as_the_host(1, 300, Some(32), Over::All);
+    attends_as_the_host(1, 300, Some(96), Over::All);
 }
 
 /// Tokens that fill no whole block, starting mid-tile, see only the rows up to their own, whole
 /// and split; a split can hold no row a token sees.
 #[test]
 fn tokens_attend_over_the_rows_up_to_their_own() {
-    attends_as_the_host(13, 21, None, false);
-    attends_as_the_host(13, 21, Some(32), false);
-    attends_as_the_host(19, 45, Some(64), false);
+    attends_as_the_host(13, 21, None, Over::All);
+    attends_as_the_host(13, 21, Some(32), Over::All);
+    attends_as_the_host(19, 45, Some(64), Over::All);
 }
 
 /// Tokens attend over the rows of the blocks their masks pick alone, whole and split, past tiles
 /// that no token of a block picks; a split can hold no row a token picks.
 #[test]
 fn tokens_attend_over_the_blocks_they_pick() {
-    attends_as_the_host(1, 600, None, true);
-    attends_as_the_host(1, 600, Some(96), true);
-    attends_as_the_host(9, 600, None, true);
-    attends_as_the_host(9, 600, Some(128), true);
+    attends_as_the_host(1, 600, None, Over::Masked);
+    attends_as_the_host(1, 600, Some(96), Over::Masked);
+    attends_as_the_host(9, 600, None, Over::Masked);
+    attends_as_the_host(9, 600, Some(128), Over::Masked);
+}
+
+/// A single token attends over its picked blocks gathered and its unfinished block's rows, whole
+/// and split, its own block one to three rows in or just done.
+#[test]
+fn a_token_attends_over_the_blocks_it_picks_gathered() {
+    for start in 600..604 {
+        attends_as_the_host(1, start, None, Over::Gathered);
+        attends_as_the_host(1, start, Some(32), Over::Gathered);
+    }
 }
 
 /// The shared expert's output adds gated by the sigmoid of the token's product with the weight.

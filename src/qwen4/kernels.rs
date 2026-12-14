@@ -39,6 +39,16 @@ pub struct Mask {
     pub(crate) stride: usize,
 }
 
+/// The blocks of [`MASK_BLOCK`] rows the tokens of a pass attend over where they see more blocks
+/// than they pick, beside their unfinished ones.
+#[derive(Debug)]
+pub enum Picks {
+    /// Each token's blocks, a bit a block.
+    Mask(Mask),
+    /// A single token's blocks in key order, as many as the buffer holds, gathered.
+    Blocks(Buffer<u32>),
+}
+
 /// Shared memory of a block of `attend_groups`: its tokens' queries, a tile of keys and one of
 /// values.
 const GROUP_BYTES: u32 = (8 * 8 + 2 * 32) * 256 * 2;
@@ -607,8 +617,8 @@ impl<'g> Kernels<'g> {
     }
 
     /// Each of `tokens` tokens' queries, `heads` heads of `head_dim`, attending over the rows of
-    /// `keys` and `values` up to its own, `start + token`, those of the blocks it picks in `mask`
-    /// where given; its output gated by the sigmoid of its gate, laid out in `gates` as
+    /// `keys` and `values` up to its own, `start + token`, those of the blocks it picks where
+    /// `picked` is given; its output gated by the sigmoid of its gate, laid out in `gates` as
     /// `gate_layout` says.
     ///
     /// # Errors
@@ -617,8 +627,8 @@ impl<'g> Kernels<'g> {
     ///
     /// # Panics
     ///
-    /// When heads are not 256 wide and 8 to a key head, the rows end before the last token's, or
-    /// the mask is of other tokens or fewer rows.
+    /// When heads are not 256 wide and 8 to a key head, the rows end before the last token's, the
+    /// mask is of other tokens or fewer rows, or blocks are picked for more than one token.
     #[allow(clippy::too_many_arguments)]
     pub fn attend(
         &self,
@@ -630,7 +640,7 @@ impl<'g> Kernels<'g> {
         kv_heads: usize,
         head_dim: usize,
         start: usize,
-        mask: Option<&Mask>,
+        picked: Option<&Picks>,
     ) -> Result<Buffer<f32>, GpuError> {
         let tokens = queries.len() / (gate_layout.heads * head_dim);
         // Splits of the rows fill the multiprocessors where the tokens' blocks alone leave some idle.
@@ -638,7 +648,8 @@ impl<'g> Kernels<'g> {
         let processors = self.gpu.multiprocessors() as usize;
         let part = (blocks < processors).then(|| {
             let splits = processors.div_ceil(blocks);
-            (start + tokens)
+            Self::attended(tokens, start, picked)
+                .0
                 .div_ceil(splits)
                 .next_multiple_of(GROUP_KEYS)
         });
@@ -651,8 +662,21 @@ impl<'g> Kernels<'g> {
             head_dim,
             start,
             part,
-            mask,
+            picked,
         )
+    }
+
+    /// How many rows the last of `tokens` tokens from row `start` attends over as the kernel
+    /// numbers them, its own included, and the row a gathered token's own block starts at.
+    fn attended(tokens: usize, start: usize, picked: Option<&Picks>) -> (usize, usize) {
+        match picked {
+            Some(Picks::Blocks(blocks)) => {
+                assert_eq!(tokens, 1, "blocks picked for a single token");
+                let own = (start + 1) / MASK_BLOCK * MASK_BLOCK;
+                (blocks.len() * MASK_BLOCK + start + 1 - own, own)
+            }
+            _ => (start + tokens, 0),
+        }
     }
 
     /// [`Self::attend`] with the rows split in parts of `part`, merged after, or whole.
@@ -666,7 +690,7 @@ impl<'g> Kernels<'g> {
         head_dim: usize,
         start: usize,
         part: Option<usize>,
-        mask: Option<&Mask>,
+        picked: Option<&Picks>,
     ) -> Result<Buffer<f32>, GpuError> {
         let heads = gate_layout.heads;
         assert!(
@@ -674,12 +698,19 @@ impl<'g> Kernels<'g> {
             "heads of 256, 8 a key head"
         );
         let tokens = queries.len() / (heads * head_dim);
-        let rows = start + tokens;
         let width = kv_heads * head_dim;
         assert!(
-            keys.len().min(values.len()) >= rows * width,
+            keys.len().min(values.len()) >= (start + tokens) * width,
             "rows up to the last token's"
         );
+        let (rows, own) = Self::attended(tokens, start, picked);
+        let (mask, blocks) = match picked {
+            Some(Picks::Mask(mask)) => (Some(mask), None),
+            Some(Picks::Blocks(blocks)) => (None, Some(blocks)),
+            None => (None, None),
+        };
+        // The first token's row as the kernel numbers them.
+        let start = rows - tokens;
         if let Some(mask) = mask {
             let tiles = rows.div_ceil(GROUP_KEYS);
             assert!(
@@ -741,6 +772,13 @@ impl<'g> Kernels<'g> {
             None => launch.arg(&null),
         };
         launch.arg(&mask_stride);
+        // A null list of blocks numbers the rows as they lie.
+        match blocks {
+            Some(blocks) => launch.arg(&**blocks),
+            None => launch.arg(&null),
+        };
+        let [block_count, own] = [blocks.map_or(0, |blocks| blocks.len()), own].map(int);
+        launch.arg(&block_count).arg(&own);
         let dim = |n: usize| u32::try_from(n).expect("blocks fit in u32");
         let config = LaunchConfig {
             grid_dim: (

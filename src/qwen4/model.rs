@@ -8,7 +8,7 @@ use crate::index::{IndexHeads, MOST_SCORES, Seen};
 use crate::matrix::{Matrix, MatrixError};
 use crate::ngram::{Before, HashTables, Lookback, NgramHash, NgramRules};
 use crate::qwen4::config::{Config, ConfigError, Mixer};
-use crate::qwen4::kernels::{HeadsIn, Kernels, Mask, MoeParts, Prepare};
+use crate::qwen4::kernels::{HeadsIn, Kernels, MoeParts, Picks, Prepare};
 use crate::qwen4::moe::{Moe, Output, Picked};
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
@@ -882,7 +882,7 @@ impl<'a> Model<'a> {
         } = rows;
         let a = &self.config.attention;
         let hd = a.head_dim;
-        let mask = self.index(indexer, x, index_keys, blocks, start)?;
+        let picks = self.index(indexer, x, index_keys, blocks, start)?;
         let [full, new_keys, new_values] = self.products([q, k, v], x, x_rows)?;
         let prepare = |norm, rope_dim| Prepare {
             norm,
@@ -942,7 +942,7 @@ impl<'a> Model<'a> {
             a.kv_heads,
             hd,
             start,
-            mask.as_ref(),
+            picks.as_ref(),
         )?;
         out.apply_on_gpu(gpu, &*attended)
     }
@@ -1002,8 +1002,9 @@ impl<'a> Model<'a> {
     }
 
     /// Writes the index keys of the tokens of `x`, from row `start` on, and pools the blocks they
-    /// complete; where the last token sees more blocks than the indexer's budget, the mask of the
-    /// blocks each token attends over: those its queries score highest, and its unfinished one.
+    /// complete; where the last token sees more blocks than the indexer's budget, the blocks each
+    /// token attends over beside its unfinished one, those its queries score highest: a single
+    /// token's list, or a mask of every token's.
     fn index(
         &self,
         indexer: &Indexer,
@@ -1011,7 +1012,7 @@ impl<'a> Model<'a> {
         index_keys: &mut Buffer<f16>,
         blocks: &mut Buffer<f32>,
         start: usize,
-    ) -> Result<Option<Mask>, GpuError> {
+    ) -> Result<Option<Picks>, GpuError> {
         let (gpu, k) = (self.gpu, &self.kernels);
         let (a, i) = (&self.config.attention, &self.config.indexer);
         let tokens = x.len() / self.config.dim;
@@ -1079,9 +1080,13 @@ impl<'a> Model<'a> {
             let mut my_counts = counts.slice_mut(from..to);
             (k.index).pick(&scores, run, budget, &mut my_picks, &mut my_counts)?;
         }
+        // A single token sees more blocks than the budget, so it picks as many as the list holds.
+        if tokens == 1 {
+            return Ok(Some(Picks::Blocks(picks)));
+        }
         let rows = start + tokens;
-        k.pick_mask(&picks, &counts, budget, tokens, rows, start, i.ratio)
-            .map(Some)
+        let mask = k.pick_mask(&picks, &counts, budget, tokens, rows, start, i.ratio)?;
+        Ok(Some(Picks::Mask(mask)))
     }
 
     /// Adds the per-layer embedding of the tokens' n-grams to their streams.

@@ -258,14 +258,17 @@ __device__ __forceinline__ uint32_t pack_halves(float lo, float hi) {
 // Block (8 tokens, key head, split) of 4 warps, the last tokens first: attention on the tensor cores, f16 in, f32 sums.
 // Each query head of the key head attends over the rows from `split * part` on up to its token's own, `start + token`,
 // those of the blocks its bits of `mask` set where there is one (as pick_mask lays it out, `mask_stride` tokens a
-// tile), scaled by `scale`; tiles no token of the block picks are passed over. Unsplit, the output, gated by the sigmoid of its gate (a head every `gate_stride` floats from
-// `gate_offset` on in `gates`), goes to its head of `out`; split, the block leaves each head's running maximum (in
-// base 2), sum and output in its slot of `parts` for merge_groups.
+// tile), scaled by `scale`; tiles no token of the block picks are passed over. Where `blocks` is given, a single
+// token's rows are numbered in the order it attends over them: those of its `block_count` blocks of MASK_BLOCK rows
+// in `blocks`, then its own from row `own` on. Unsplit, the output, gated by the sigmoid of its gate (a head every
+// `gate_stride` floats from `gate_offset` on in `gates`), goes to its head of `out`; split, the block leaves each
+// head's running maximum (in base 2), sum and output in its slot of `parts` for merge_groups.
 template <Architecture Arch>
 __device__ __forceinline__ void attend_groups_block(const __half* queries, const __half* keys, const __half* values,
                                                     const float* gates, int gate_stride, int gate_offset, float* out,
                                                     int heads, int kv_heads, int tokens, int start, float scale,
-                                                    float* parts, int part, const uint8_t* mask, int mask_stride) {
+                                                    float* parts, int part, const uint8_t* mask, int mask_stride,
+                                                    const unsigned* blocks, int block_count, int own) {
     constexpr int D = GROUP_DIM, T = GROUP_KEYS, M = GROUP * GROUP_TOKENS, CHUNKS = D / 8;
     constexpr int THREADS = 32 * GROUP_WARPS;
     extern __shared__ __align__(16) uint16_t group_tiles[];
@@ -294,7 +297,13 @@ __device__ __forceinline__ void attend_groups_block(const __half* queries, const
         for (int k = 0; k < T * CHUNKS / THREADS; k++) {
             const int i = tid + k * THREADS, r = i / CHUNKS, c = i % CHUNKS, row = first + r;
             const bool in = row < end;
-            const __half* from = rows + (static_cast<size_t>(in ? row : 0) * kv_heads + kv) * D + 8 * c;
+            int at = row;
+            if (blocks != nullptr) {
+                const int gathered = MASK_BLOCK * block_count;
+                at = row < gathered ? MASK_BLOCK * static_cast<int>(blocks[row / MASK_BLOCK]) + row % MASK_BLOCK
+                                    : own + row - gathered;
+            }
+            const __half* from = rows + (static_cast<size_t>(in ? at : 0) * kv_heads + kv) * D + 8 * c;
             Arch::copy_16(to + chunk_at(r, c), from, in ? 16 : 0);
         }
     };
@@ -452,9 +461,10 @@ __device__ __forceinline__ void attend_groups_block(const __half* queries, const
     extern "C" __global__ void __launch_bounds__(32 * GROUP_WARPS, 1)                                             \
         attend_groups(const __half* queries, const __half* keys, const __half* values, const float* gates,        \
                       int gate_stride, int gate_offset, float* out, int heads, int kv_heads, int tokens, int start, \
-                      float scale, float* parts, int part, const uint8_t* mask, int mask_stride) {                \
+                      float scale, float* parts, int part, const uint8_t* mask, int mask_stride,                  \
+                      const unsigned* blocks, int block_count, int own) {                                         \
         attend_groups_block<Arch>(queries, keys, values, gates, gate_stride, gate_offset, out, heads, kv_heads,  \
-                                  tokens, start, scale, parts, part, mask, mask_stride);                          \
+                                  tokens, start, scale, parts, part, mask, mask_stride, blocks, block_count, own); \
     }
 
 // Block (token, head), a thread a dim: merges the parts attend_groups left of the head, `splits` slots of up to `part`
