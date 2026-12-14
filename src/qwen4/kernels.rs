@@ -101,6 +101,9 @@ pub struct Kernels<'g> {
     ple_history: CudaFunction,
 }
 
+/// The blocks a norm of few rows spreads its rows over.
+const SPREAD_BLOCKS: usize = 64;
+
 /// A single token's output of a mixture of experts in its parts: its shared expert's output,
 /// ungated, with the token and the weight that gate it, and its picked experts' outputs, weighted,
 /// a row each.
@@ -207,9 +210,12 @@ impl<'g> Kernels<'g> {
             Some(rows) => launch.arg(int8_rows(rows, x.len(), weight.len())),
             None => launch.arg(&null),
         };
+        // Few rows spread over blocks, each summing its row; many take a block each, reading it once.
+        let count = x.len() / n;
+        let parts = (SPREAD_BLOCKS / count).clamp(1, n.div_ceil(THREADS as usize));
         self.gpu.timed(c"group_norm", 0, || {
-            // SAFETY: a block reads and writes one row, and reads its part of `weight`.
-            unsafe { launch.launch(blocks((x.len() / n, 1))) }?;
+            // SAFETY: a block reads one row and its part of `weight`, and writes its part of the row.
+            unsafe { launch.launch(blocks((count, parts))) }?;
             Ok(())
         })?;
         Ok(out)

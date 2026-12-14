@@ -141,6 +141,30 @@ fn rows_and_rounded(out: &CudaSlice<f32>, rows: &CudaSlice<u8>, cols: usize) -> 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(8))]
 
+    /// A token's streams norm to the same bits and int8 row alone, where a row spreads over
+    /// blocks, as among enough tokens to take a block a row.
+    #[test]
+    fn few_rows_norm_as_in_a_batch(
+        copies in 1_usize..5,
+        dim in (1_usize..65).prop_map(|n| 32 * n),
+        seed in any::<u64>(),
+    ) {
+        let tokens = 64;
+        let streams = values(seed, tokens * copies * dim, 3.0);
+        let weight = GPU.upload(&values(seed ^ 1, copies * dim, 1.5)).unwrap();
+        let normed = |streams: &[f32]| {
+            let mut rows = int8_rows(streams.len(), copies * dim);
+            let streams = GPU.upload(streams).unwrap();
+            let out = KERNELS.group_norm(&streams, &weight, dim, 1e-6, Some(&mut *rows)).unwrap();
+            let bits: Vec<u32> = floats(&out).iter().map(|f| f.to_bits()).collect();
+            (bits, GPU.download(&rows).unwrap())
+        };
+        let (all, all_rows) = normed(&streams);
+        let (one, one_rows) = normed(&streams[..copies * dim]);
+        prop_assert_eq!(&one[..], &all[..copies * dim], "floats");
+        prop_assert_eq!(&one_rows[..], &all_rows[..int8_row_bytes(copies * dim)], "int8 row");
+    }
+
     /// A hyper read's kernels write the int8 rows of the floats they write, as `round_to_int8`
     /// rounds them, and the same floats as without the rows.
     #[test]

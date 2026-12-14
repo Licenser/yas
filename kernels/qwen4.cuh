@@ -13,9 +13,11 @@
 
 __device__ __forceinline__ float silu(float x) { return x / (1.0f + expf(-x)); }
 
-// Block (row): scales row blockIdx.x of `x`, `n` floats, to a root mean square of one, then by the `n` floats of
-// `weight` from (row % groups) * n on, into `out`; a token's streams are `groups` rows of one weight. Unless `rows`
-// is null, each token's `groups` rows also go there as one int8 row, `n` a multiple of 32.
+// Block (row, part): scales row blockIdx.x of `x`, `n` floats, to a root mean square of one, then by the `n` floats
+// of `weight` from (row % groups) * n on, into `out`; a token's streams are `groups` rows of one weight. Unless `rows`
+// is null, each token's `groups` rows also go there as one int8 row, `n` a multiple of 32. Each block sums its row's
+// squares itself and writes every gridDim.y-th stretch of blockDim.x values from its part on, so a row's values are
+// the same in any number of parts.
 extern "C" __global__ void group_norm(const float* __restrict__ x, const float* __restrict__ weight,
                                       float* __restrict__ out, int n, int groups, float eps, uint8_t* rows) {
     const size_t row = blockIdx.x;
@@ -28,7 +30,7 @@ extern "C" __global__ void group_norm(const float* __restrict__ x, const float* 
     const float factor = rsqrtf(block_sum(squares) / n + eps);
     const int cols = groups * n;
     uint8_t* token_row = rows == nullptr ? nullptr : rows + row / groups * int8_row_bytes(cols);
-    for (int j = threadIdx.x; j < n; j += blockDim.x) {
+    for (int j = blockIdx.y * blockDim.x + threadIdx.x; j < n; j += gridDim.y * blockDim.x) {
         const float value = from[j] * factor * scale[j];
         out[row * n + j] = value;
         if (token_row != nullptr) {
