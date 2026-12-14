@@ -1,7 +1,8 @@
 use super::{
     Block, ExpertPlace, Held, LEAST_KEPT, LOCKED_PER_TABLE_BYTE, MARKS, MISSES_WITHIN, Model, Move,
-    PREFETCH_TOKENS, Place, Recency, Share, even_pass_tokens, fits, hottest, kept, moves,
-    pass_tokens, placement, plan_dense, plan_experts, ranked, reaching, sequence_tokens, shares,
+    PREFETCH_TOKENS, Place, Recency, Rows, Share, Taps, even_pass_tokens, fits, hottest, kept,
+    moves, pass_tokens, placement, plan_dense, plan_experts, ranked, reaching, sequence_tokens,
+    shares,
 };
 use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::{Reference, assert_close};
@@ -144,6 +145,74 @@ fn a_chunk_gives_the_logits_after_each_of_its_tokens() {
     let tokens = tokens(&Reference::open("model.gguf"));
     let got = each(&model, &tokens, &[1, 3, 5, 11]);
     assert_eq!(bits(&got), bits(&ALONE));
+}
+
+/// The layers whose inputs the generator's draft stages read: two take an engram lookup first.
+const TARGETS: [usize; 3] = [1, 4, 6];
+
+/// The logits after each token, or the last of each chunk, and the inputs of the [`TARGETS`] for
+/// the last `tapped` tokens of each chunk.
+fn tapped(
+    model: &Model,
+    tokens: &[TokenId],
+    chunks: &[usize],
+    rows: Rows,
+    tapped: usize,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut sequence = model.sequence();
+    let (mut logits, mut hidden) = (Vec::new(), Vec::new());
+    let mut start = 0;
+    for &chunk in chunks {
+        let taps = Taps {
+            layers: &TARGETS,
+            tokens: tapped.min(chunk),
+        };
+        let got = model.forward_tapped(&tokens[start..start + chunk], &mut sequence, rows, taps);
+        logits.extend(got.logits);
+        hidden.extend(got.hidden);
+        start += chunk;
+    }
+    (logits, hidden)
+}
+
+/// The rows of `hidden`, a row per token, of each chunk's last `tapped` tokens.
+fn last_rows(hidden: &[f32], chunks: &[usize], tapped: usize) -> Vec<f32> {
+    let width = hidden.len() / TOKENS;
+    let mut end = 0;
+    let mut rows = Vec::new();
+    for chunk in chunks {
+        end += chunk;
+        rows.extend_from_slice(&hidden[(end - tapped.min(*chunk)) * width..end * width]);
+    }
+    rows
+}
+
+/// A forward hands out its last tokens' inputs to the tapped layers, averaged over their copies,
+/// as the reference's draft stages read them; the logits stay those of a forward without taps.
+#[test]
+fn a_forward_hands_out_the_inputs_of_the_layers_it_taps() {
+    let tiny = Reference::open("tiny.gguf");
+    let readers = Readers::default();
+    let pass = TokenCount(4);
+    let model = Model::load(tiny.gguf(), tiny.config(), &[], readers, pass, None).unwrap();
+    let tokens = tokens(&Reference::open("model.gguf"));
+    let want = Reference::open("dspark.gguf").floats("draft.hidden");
+    let chunks = [1, 3, 5, 11];
+    let (logits, hidden) = tapped(&model, &tokens, &chunks, Rows::Each, TOKENS);
+    assert_eq!(bits(&logits), bits(&ALONE));
+    assert_close(&hidden, &want, 4e-6, "each token's");
+    // Five tokens of the last chunk, which takes three passes, so two of the second pass.
+    let (logits, hidden) = tapped(&model, &tokens, &chunks, Rows::Last, 5);
+    assert_eq!(bits(&logits), bits(&ends(&ALONE, &chunks)));
+    assert_eq!(
+        bits(&hidden),
+        bits(&last_rows(&want_of(&model, &tokens), &chunks, 5))
+    );
+}
+
+/// Each token's inputs to the [`TARGETS`], fed one at a time.
+fn want_of(model: &Model, tokens: &[TokenId]) -> Vec<f32> {
+    tapped(model, tokens, &[1; TOKENS], Rows::Each, 1).1
 }
 
 /// The model hands out each layer's picks of each expert once, a single token's as `SINGLE` each.
@@ -347,7 +416,20 @@ fn a_model_on_the_gpu_gives_the_references_logits() {
     let chunks = [1, 3, 5, 11];
     let got = logits(&model, &tokens, &chunks);
     assert_close(&got, &ends(&want, &chunks), 4e-6, "chunked");
-    assert_close(&each(&model, &tokens, &chunks), &want, 4e-6, "each");
+    let each = each(&model, &tokens, &chunks);
+    assert_close(&each, &want, 4e-6, "each");
+    let (logits, hidden) = tapped(&model, &tokens, &chunks, Rows::Each, TOKENS);
+    assert_eq!(
+        bits(&logits),
+        bits(&each),
+        "the logits of a forward without taps"
+    );
+    let reference = Reference::open("dspark.gguf").floats("draft.hidden");
+    assert_close(&hidden, &reference, 4e-6, "the tapped inputs");
+    // A single token's pass taps without its graphs.
+    let (logits, hidden) = tapped(&model, &tokens, &[1; TOKENS], Rows::Each, 1);
+    assert_close(&logits, &want, 4e-6, "alone");
+    assert_close(&hidden, &reference, 4e-6, "the tapped inputs alone");
 }
 
 /// Single tokens on the GPU, each block's work up to its routes captured into a graph, give the
