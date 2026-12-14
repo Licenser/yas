@@ -316,6 +316,41 @@ impl Simd for Avx2 {
         let odd = _mm_add_epi16(_mm_add_epi16(scales, scales), _mm_set1_epi16(1));
         _mm256_set_m128i(odd, odd)
     }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn bit_signs(bits: [u8; 4]) -> __m256i {
+        // SAFETY: the CPU has AVX2.
+        let spread = unsafe { Self::spread(u32::from_le_bytes(bits)) };
+        // Byte `j` keeps bit `j % 8` of its byte of `bits`.
+        let bit = _mm256_set1_epi64x(0x8040_2010_0804_0201_u64.cast_signed());
+        let set = _mm256_cmpeq_epi8(_mm256_and_si256(spread, bit), bit);
+        _mm256_or_si256(set, _mm256_set1_epi8(1))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn nine_bit_indices(low: &[u8; 64], high: [u8; 8]) -> [u16; 64] {
+        use std::arch::x86_64::{_mm256_cmpeq_epi16, _mm256_cvtepu8_epi16};
+        // Lane `j` of each 16 indices keeps bit `j` of their two bytes of `high`.
+        let bit = _mm256_set_epi64x(
+            0x8000_4000_2000_1000_u64.cast_signed(),
+            0x0800_0400_0200_0100,
+            0x0080_0040_0020_0010,
+            0x0008_0004_0002_0001,
+        );
+        let ninth = _mm256_set1_epi16(0x100);
+        let mut quarters = [_mm256_setzero_si256(); 4];
+        for (q, quarter) in quarters.iter_mut().enumerate() {
+            // SAFETY: `low` holds the 16 bytes read.
+            let bytes = unsafe { _mm_loadu_si128(low[16 * q..].as_ptr().cast()) };
+            let tops = _mm256_set1_epi16(i16::from_le_bytes([high[2 * q], high[2 * q + 1]]));
+            let set = _mm256_cmpeq_epi16(_mm256_and_si256(tops, bit), bit);
+            *quarter = _mm256_or_si256(_mm256_cvtepu8_epi16(bytes), _mm256_and_si256(set, ninth));
+        }
+        // SAFETY: an array of integers of the same size holds any bits.
+        unsafe { std::mem::transmute::<[__m256i; 4], [u16; 64]>(quarters) }
+    }
 }
 
 products_in!(Avx2, "avx2", "f16c");

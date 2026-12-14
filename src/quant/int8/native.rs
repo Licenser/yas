@@ -154,6 +154,20 @@ impl Simd for Native {
     unsafe fn word_scales(words: &[u8; 16]) -> [[i32; 2]; 8] {
         std::array::from_fn(|ib| [2 * i32::from((words[2 * ib + 1] >> 4) & 7) + 1; 2])
     }
+
+    unsafe fn bit_signs(bits: [u8; 4]) -> [i8; SUB] {
+        std::array::from_fn(|j| {
+            if (bits[j / 8] >> (j % 8)) & 1 == 0 {
+                1
+            } else {
+                -1
+            }
+        })
+    }
+
+    unsafe fn nine_bit_indices(low: &[u8; 64], high: [u8; 8]) -> [u16; 64] {
+        std::array::from_fn(|k| u16::from(low[k]) | u16::from((high[k / 8] >> (k % 8)) & 1) << 8)
+    }
 }
 
 products_in!(Native);

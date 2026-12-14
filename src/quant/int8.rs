@@ -164,6 +164,12 @@ trait Simd {
     /// Per sub-block, the odd scale `2 s + 1` of both halves, from bits 12 to 14 of its 16-bit
     /// word of `words`.
     unsafe fn word_scales(words: &[u8; 16]) -> Self::BlockScales;
+    /// A sub-block's signs from a bit each, the first byte's lowest first: a byte -1 for each set
+    /// bit and 1 for each clear one.
+    unsafe fn bit_signs(bits: [u8; 4]) -> Self::Bytes;
+    /// Per 4 values of a block, the grid index: its byte of `low`, topped by its bit of `high`, the
+    /// first byte's lowest first.
+    unsafe fn nine_bit_indices(low: &[u8; 64], high: [u8; 8]) -> [u16; 64];
 }
 
 /// A sub-block's weights, as magnitudes and bytes whose signs are the weights', and the scales of
@@ -623,6 +629,89 @@ unsafe fn iq1_s<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     unsafe { products(row, tokens, out, scale, unpack, decode) }
 }
 
+/// [`grids::IQ3S_GRID`](super::grids::IQ3S_GRID) in eighths: each magnitude times 8, at most 120.
+static IQ3S_EIGHTHS: [u32; 512] = {
+    let mut grid = [0; 512];
+    let mut i = 0;
+    while i < 512 {
+        grid[i] = super::grids::IQ3S_GRID[i] * 8;
+        i += 1;
+    }
+    grid
+};
+
+/// Each of the eight nibbles of `four`, the first byte's low nibble first, in both nibbles of a
+/// byte of its own.
+fn nibbles_doubled(four: [u8; 4]) -> [u8; 8] {
+    let mut x = u64::from(u32::from_le_bytes(four));
+    x = (x | x << 16) & 0x0000_FFFF_0000_FFFF;
+    x = (x | x << 8) & 0x00FF_00FF_00FF_00FF;
+    x = (x | x << 4) & 0x0F0F_0F0F_0F0F_0F0F;
+    (x * 0x11).to_le_bytes()
+}
+
+/// An `IQ3_S` block's parts per [`Simd::nine_bit_indices`] and [`Simd::nibble_scales`], the
+/// indices read [`apart`] by its sub-blocks.
+struct Iq3s<S: Simd> {
+    indices: [u16; 64],
+    scales: S::BlockScales,
+}
+
+/// Products of `IQ3_S` rows: per 4 values, a grid index topped by a bit of its own; per value, a
+/// sign bit; per 32, a 4-bit scale `s`. Weights count eighths, so both halves take the odd scale
+/// `2 s + 1`.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn iq3_s<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+    let scale = |block: &[u8; 110]| u16_at(block, 0);
+    let unpack = |block: &[u8; 110]| {
+        let low = block[2..66]
+            .first_chunk::<64>()
+            .expect("64 bytes of indices");
+        let high = *block[66..74]
+            .first_chunk::<8>()
+            .expect("8 bytes of top bits");
+        let scales = *block.last_chunk::<4>().expect("4 bytes of scales");
+        // SAFETY: the CPU has `S`'s instruction set.
+        unsafe {
+            Iq3s::<S> {
+                indices: S::nine_bit_indices(low, high),
+                scales: S::nibble_scales(nibbles_doubled(scales)),
+            }
+        }
+    };
+    let decode = |block: &[u8; 110], unpacked: &Iq3s<S>, ib: usize| {
+        // SAFETY: each index is 9 bits, within the grid.
+        let level = |k: usize| unsafe {
+            u64::from(
+                *IQ3S_EIGHTHS.get_unchecked(usize::from(apart(&unpacked.indices[8 * ib + k]))),
+            )
+        };
+        let signs = block[74 + 4 * ib..78 + 4 * ib]
+            .first_chunk::<4>()
+            .expect("4 bytes");
+        // SAFETY: the CPU has `S`'s instruction set.
+        unsafe {
+            Weights::<S> {
+                magnitudes: S::words(std::array::from_fn(|l| {
+                    level(2 * l) | level(2 * l + 1) << 32
+                })),
+                signs: S::bit_signs(*signs),
+                scales: S::scales_of(unpacked.scales, ib),
+            }
+        }
+    };
+    // SAFETY: the CPU has `S`'s instruction set.
+    unsafe { products(row, tokens, out, scale, unpack, decode) }
+}
+
 /// Defines `product`, the integer product for rows of a kind in `$simd`'s operations, compiled
 /// with `$feature`s enabled.
 macro_rules! products_in {
@@ -659,6 +748,11 @@ macro_rules! products_in {
                 // SAFETY: compiled with the instruction set the operations use.
                 unsafe { super::iq1_s::<$simd>(row, tokens, out) }
             }
+            $(#[target_feature(enable = $feature)])*
+            unsafe fn iq3_s(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+                // SAFETY: compiled with the instruction set the operations use.
+                unsafe { super::iq3_s::<$simd>(row, tokens, out) }
+            }
             // SAFETY: `super::product` hands these out only where the CPU has the instruction set.
             Some(match kind {
                 GgmlType::IQ2_XXS => |row, tokens, out| unsafe { iq2_xxs(row, tokens, out) },
@@ -667,6 +761,7 @@ macro_rules! products_in {
                 GgmlType::MXFP4 => |row, tokens, out| unsafe { mxfp4(row, tokens, out) },
                 GgmlType::IQ3_XXS => |row, tokens, out| unsafe { iq3_xxs(row, tokens, out) },
                 GgmlType::IQ1_S => |row, tokens, out| unsafe { iq1_s(row, tokens, out) },
+                GgmlType::IQ3_S => |row, tokens, out| unsafe { iq3_s(row, tokens, out) },
                 _ => return None,
             })
         }
