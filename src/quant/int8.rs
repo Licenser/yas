@@ -155,6 +155,15 @@ trait Simd {
     unsafe fn ones() -> Self::Scales;
     /// The sum of each total's lanes.
     unsafe fn sums(totals: [Self::Total; 8]) -> [i32; 8];
+    /// Per 8 values of a block, the grid index: its byte of `low`, topped by 3 bits of its
+    /// sub-block's 16-bit word of `words`, the sub-block's first 8 values taking bits 0 to 2.
+    unsafe fn word_indices(low: &[u8; 32], words: &[u8; 16]) -> [u16; 32];
+    /// Per sub-block, four bytes 1 where bit 15 of its 16-bit word of `words` is clear and -1
+    /// where it is set.
+    unsafe fn word_deltas(words: &[u8; 16]) -> [u32; 8];
+    /// Per sub-block, the odd scale `2 s + 1` of both halves, from bits 12 to 14 of its 16-bit
+    /// word of `words`.
+    unsafe fn word_scales(words: &[u8; 16]) -> Self::BlockScales;
 }
 
 /// A sub-block's weights, as magnitudes and bytes whose signs are the weights', and the scales of
@@ -404,7 +413,7 @@ unsafe fn iq2_xs<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
 }
 
 /// An `IQ1_M` block's parts per [`Simd::indices`], [`Simd::deltas`] and [`Simd::odd_scales`], the
-/// indices and deltas read [`apart`] by its sub-blocks.
+/// indices and deltas read [`apart`] by its sub-blocks; an `IQ1_S` block's per the `word_` ones.
 struct Iq1m<S: Simd> {
     indices: [u16; 32],
     deltas: [u32; 8],
@@ -568,6 +577,52 @@ unsafe fn iq3_xxs<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     unsafe { products(row, tokens, out, scale, |_| (), decode) }
 }
 
+/// Products of `IQ1_S` rows: per 8 values, an 11-bit index of levels in {-1, 0, 1}; per 32, a 3-bit
+/// scale and the sign of an eighth added to them. Weights count eighths, so the shift is ±1.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn iq1_s<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+    let scale = |block: &[u8; 50]| u16_at(block, 0);
+    let unpack = |block: &[u8; 50]| {
+        let (low, words) = block[2..]
+            .split_first_chunk::<32>()
+            .expect("32 bytes of indices");
+        let words = words.first_chunk::<16>().expect("16 bytes of words");
+        // SAFETY: the CPU has `S`'s instruction set.
+        unsafe {
+            Iq1m::<S> {
+                indices: S::word_indices(low, words),
+                deltas: S::word_deltas(words),
+                scales: S::word_scales(words),
+            }
+        }
+    };
+    let decode = |_: &[u8; 50], unpacked: &Iq1m<S>, ib: usize| {
+        let index = |l: usize| usize::from(apart(&unpacked.indices[4 * ib + l]));
+        // SAFETY: the CPU has `S`'s instruction set; each index is 11 bits, within the grid.
+        unsafe {
+            let levels = S::words(std::array::from_fn(|l| {
+                *IQ1S_EIGHTHS.get_unchecked(index(l))
+            }));
+            let weights = S::plus(levels, S::spread(apart(&unpacked.deltas[ib])));
+            Weights::<S> {
+                magnitudes: S::abs(weights),
+                signs: weights,
+                scales: S::scales_of(unpacked.scales, ib),
+            }
+        }
+    };
+    // SAFETY: the CPU has `S`'s instruction set.
+    unsafe { products(row, tokens, out, scale, unpack, decode) }
+}
+
 /// Defines `product`, the integer product for rows of a kind in `$simd`'s operations, compiled
 /// with `$feature`s enabled.
 macro_rules! products_in {
@@ -599,6 +654,11 @@ macro_rules! products_in {
                 // SAFETY: compiled with the instruction set the operations use.
                 unsafe { super::iq3_xxs::<$simd>(row, tokens, out) }
             }
+            $(#[target_feature(enable = $feature)])*
+            unsafe fn iq1_s(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+                // SAFETY: compiled with the instruction set the operations use.
+                unsafe { super::iq1_s::<$simd>(row, tokens, out) }
+            }
             // SAFETY: `super::product` hands these out only where the CPU has the instruction set.
             Some(match kind {
                 GgmlType::IQ2_XXS => |row, tokens, out| unsafe { iq2_xxs(row, tokens, out) },
@@ -606,6 +666,7 @@ macro_rules! products_in {
                 GgmlType::IQ1_M => |row, tokens, out| unsafe { iq1_m(row, tokens, out) },
                 GgmlType::MXFP4 => |row, tokens, out| unsafe { mxfp4(row, tokens, out) },
                 GgmlType::IQ3_XXS => |row, tokens, out| unsafe { iq3_xxs(row, tokens, out) },
+                GgmlType::IQ1_S => |row, tokens, out| unsafe { iq1_s(row, tokens, out) },
                 _ => return None,
             })
         }

@@ -133,6 +133,27 @@ impl Simd for Native {
     unsafe fn sums(totals: [i32; 8]) -> [i32; 8] {
         totals
     }
+
+    unsafe fn word_indices(low: &[u8; 32], words: &[u8; 16]) -> [u16; 32] {
+        std::array::from_fn(|k| {
+            let word = u16::from_le_bytes([words[2 * (k / 4)], words[2 * (k / 4) + 1]]);
+            u16::from(low[k]) | ((word >> (3 * (k % 4))) & 7) << 8
+        })
+    }
+
+    unsafe fn word_deltas(words: &[u8; 16]) -> [u32; 8] {
+        std::array::from_fn(|ib| {
+            if words[2 * ib + 1] & 0x80 == 0 {
+                0x0101_0101
+            } else {
+                u32::MAX
+            }
+        })
+    }
+
+    unsafe fn word_scales(words: &[u8; 16]) -> [[i32; 2]; 8] {
+        std::array::from_fn(|ib| [2 * i32::from((words[2 * ib + 1] >> 4) & 7) + 1; 2])
+    }
 }
 
 products_in!(Native);
