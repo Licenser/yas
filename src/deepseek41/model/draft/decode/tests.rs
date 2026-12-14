@@ -92,7 +92,7 @@ fn decoding_with_drafts_serves_the_logits_of_plain_decoding() {
         let drafter = if flies { &fly } else { &spark };
         let mut drafting = Drafting::new(drafter, verify, CONTEXT);
         let want = model.forward(&tokens[..prompt], &mut plain);
-        let got = drafting.read(&model, &mut sequence, &tokens[..prompt]);
+        let got = drafting.read(drafter, &model, &mut sequence, &tokens[..prompt]);
         prop_assert_eq!(bits(&got), bits(&want));
         // Each choice feeds the first draft ahead, when it takes one and there is one, or its token.
         for (take, token) in choices {
@@ -101,7 +101,7 @@ fn decoding_with_drafts_serves_the_logits_of_plain_decoding() {
                 _ => TokenId(token),
             };
             let want = model.forward(&[token], &mut plain);
-            let got = drafting.next(&model, &mut sequence, token);
+            let got = drafting.next(drafter, &model, &mut sequence, token);
             prop_assert_eq!(bits(&got), bits(&want), "after {:?}", token);
         }
         drafting.settle(&model, &mut sequence);
@@ -141,8 +141,8 @@ fn greedy_answers_with_drafts_are_plain_greedy_answers() {
     for (drafter, verify) in rules {
         let mut sequence = model.sequence();
         let mut drafting = Drafting::new(drafter, verify, CONTEXT);
-        let first = drafting.read(&model, &mut sequence, prompt);
-        let next = &mut |token| drafting.next(&model, &mut sequence, token);
+        let first = drafting.read(drafter, &model, &mut sequence, prompt);
+        let next = &mut |token| drafting.next(drafter, &model, &mut sequence, token);
         let kind = drafter.settings().kind;
         assert_eq!(answer(next, first), want, "{kind:?} {verify:?}");
     }
@@ -157,12 +157,12 @@ fn a_step_serves_the_drafts_the_sampler_picks_from_its_pass() {
     let tokens = tokens();
     let mut sequence = model.sequence();
     let mut drafting = Drafting::new(&drafter, Verify::Fixed(3), CONTEXT);
-    drafting.read(&model, &mut sequence, &tokens[..4]);
-    drafting.next(&model, &mut sequence, tokens[4]);
+    drafting.read(&drafter, &model, &mut sequence, &tokens[..4]);
+    drafting.next(&drafter, &model, &mut sequence, tokens[4]);
     let drafts = drafting.ahead().to_vec();
     assert_eq!(drafts.len(), 3, "the drafts the rule takes");
     assert_eq!(sequence.next().0, 8, "read with the token in one pass");
-    drafting.next(&model, &mut sequence, drafts[0]);
+    drafting.next(&drafter, &model, &mut sequence, drafts[0]);
     assert_eq!(drafting.ahead(), &drafts[1..]);
     let counts = DraftCounts {
         steps: 1,
@@ -171,7 +171,7 @@ fn a_step_serves_the_drafts_the_sampler_picks_from_its_pass() {
     };
     assert_eq!(drafting.counts(), counts);
     let other = TokenId((drafts[1].0 + 1) % u32::try_from(model.vocab()).unwrap());
-    drafting.next(&model, &mut sequence, other);
+    drafting.next(&drafter, &model, &mut sequence, other);
     assert_eq!(
         drafting.counts().steps,
         2,
@@ -189,8 +189,8 @@ fn drafts_stay_within_the_context() {
     let mut sequence = model.sequence();
     let context = TokenCount(7);
     let mut drafting = Drafting::new(&drafter, Verify::Fixed(5), context);
-    drafting.read(&model, &mut sequence, &tokens[..4]);
-    drafting.next(&model, &mut sequence, tokens[4]);
+    drafting.read(&drafter, &model, &mut sequence, &tokens[..4]);
+    drafting.next(&drafter, &model, &mut sequence, tokens[4]);
     assert_eq!(
         drafting.ahead().len(),
         2,
@@ -239,7 +239,7 @@ fn a_gated_rule_drafts_while_drafts_were_kept_and_else_probes() {
         sure: 0.0,
     };
     let mut drafting = Drafting::new(&drafter, gated, CONTEXT);
-    drafting.read(&model, &mut sequence, &tokens[..4]);
+    drafting.read(&drafter, &model, &mut sequence, &tokens[..4]);
     let mut steps = Vec::new();
     for step in 0..usize::from(LATEST) + 2 * PROBE {
         // Every pick is off the drafts: no step keeps one.
@@ -247,7 +247,7 @@ fn a_gated_rule_drafts_while_drafts_were_kept_and_else_probes() {
             Some(draft) => TokenId((draft.0 + 1) % vocab),
             None => tokens[step % tokens.len()],
         };
-        drafting.next(&model, &mut sequence, token);
+        drafting.next(&drafter, &model, &mut sequence, token);
         steps.push(!drafting.ahead().is_empty());
     }
     let resting = [vec![false; PROBE - 1], vec![true]].concat();
@@ -273,22 +273,22 @@ fn goes_back_with_the_sequence(model: &Model, drafter: &Drafter) {
     let tokens = tokens();
     let mut straight = model.sequence();
     let mut want = Drafting::new(drafter, Verify::Fixed(5), CONTEXT);
-    want.read(model, &mut straight, &tokens[..6]);
-    let logits = want.next(model, &mut straight, tokens[6]);
+    want.read(drafter, model, &mut straight, &tokens[..6]);
+    let logits = want.next(drafter, model, &mut straight, tokens[6]);
     assert!(!want.ahead().is_empty(), "drafts after a read");
     let mut sequence = model.sequence();
     let mut drafting = Drafting::new(drafter, Verify::Fixed(5), CONTEXT);
-    drafting.read(model, &mut sequence, &tokens[..6]);
+    drafting.read(drafter, model, &mut sequence, &tokens[..6]);
     model.mark(&mut sequence).unwrap();
     let marked = sequence.next();
     drafting.mark(marked);
     for token in &tokens[6..10] {
-        drafting.next(model, &mut sequence, *token);
+        drafting.next(drafter, model, &mut sequence, *token);
     }
     drafting.settle(model, &mut sequence);
     let back = model.rewind(&mut sequence, marked).unwrap().unwrap();
-    drafting.rewind(back);
-    let got = drafting.next(model, &mut sequence, tokens[6]);
+    drafting.rewind(drafter, back);
+    let got = drafting.next(drafter, model, &mut sequence, tokens[6]);
     assert_eq!(drafting.ahead(), want.ahead(), "the same drafts");
     assert_eq!(bits(&got), bits(&logits));
 }

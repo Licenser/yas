@@ -84,10 +84,9 @@ pub struct DraftCounts {
     pub kept: usize,
 }
 
-/// A sequence decoded with drafts.
+/// A sequence decoded with one drafter's drafts; each call is handed that drafter.
 #[derive(Debug)]
-pub struct Drafting<'d, 'a> {
-    drafter: &'d Drafter<'a>,
+pub struct Drafting {
     verify: Verify,
     /// The positions a sequence holds at most.
     context: TokenCount,
@@ -163,12 +162,11 @@ struct Ahead {
     taken: usize,
 }
 
-impl<'d, 'a> Drafting<'d, 'a> {
+impl Drafting {
     /// Decoding with `drafter`'s drafts, as many a step as `verify` takes, within `context`.
     #[must_use]
-    pub fn new(drafter: &'d Drafter<'a>, verify: Verify, context: TokenCount) -> Self {
+    pub fn new(drafter: &Drafter, verify: Verify, context: TokenCount) -> Self {
         Self {
-            drafter,
             verify,
             context,
             memory: drafter.memory(),
@@ -189,21 +187,22 @@ impl<'d, 'a> Drafting<'d, 'a> {
     }
 
     /// Takes the windows back to the latest mark at or before `to`, where the sequence went back
-    /// to, or empties them without one; the drafts read ahead are left behind.
-    pub fn rewind(&mut self, to: Position) {
+    /// to, or without one to those `drafter` starts with; the drafts read ahead are left behind.
+    pub fn rewind(&mut self, drafter: &Drafter, to: Position) {
         self.ahead = None;
         self.marks.retain(|(marked, _)| *marked <= to);
         self.memory = match self.marks.last() {
             Some((at, memory)) if *at == to => memory.clone(),
-            _ => self.drafter.memory(),
+            _ => drafter.memory(),
         };
     }
 
-    /// Empties the windows and their marks, for a new sequence.
-    pub fn restart(&mut self) {
+    /// Takes the windows back to those `drafter` starts with, and drops their marks, for a new
+    /// sequence.
+    pub fn restart(&mut self, drafter: &Drafter) {
         self.ahead = None;
         self.marks.clear();
-        self.memory = self.drafter.memory();
+        self.memory = drafter.memory();
     }
 
     /// The drafts read ahead that the sampler has yet to pick.
@@ -219,14 +218,21 @@ impl<'d, 'a> Drafting<'d, 'a> {
         self.counts
     }
 
-    /// Feeds `tokens` of a prompt to `sequence` in `model` and gives the logits after the last.
+    /// Feeds `tokens` of a prompt to `sequence` in `model`, keeps what `drafter` reads of them
+    /// and gives the logits after the last.
     ///
     /// # Panics
     ///
     /// As [`Model::forward`], and when the sequence cannot go back to a step's mark.
-    pub fn read(&mut self, model: &Model, sequence: &mut Sequence, tokens: &[TokenId]) -> Vec<f32> {
+    pub fn read(
+        &mut self,
+        drafter: &Drafter,
+        model: &Model,
+        sequence: &mut Sequence,
+        tokens: &[TokenId],
+    ) -> Vec<f32> {
         self.settle(model, sequence);
-        let taps = self.drafter.taps(self.drafter.reads(tokens.len()));
+        let taps = drafter.taps(drafter.reads(tokens.len()));
         let tapped = model.forward_tapped(tokens, sequence, Rows::Last, taps);
         let handout = Handout {
             last: Position(sequence.next().0 - 1),
@@ -234,29 +240,35 @@ impl<'d, 'a> Drafting<'d, 'a> {
             normed: &tapped.normed,
             picks: tapped.picks.last().map_or(&[], Vec::as_slice),
         };
-        self.drafter.keep(handout, &mut self.memory);
+        drafter.keep(handout, &mut self.memory);
         tapped.logits
     }
 
     /// Feeds `token`, the one the sampler picked, to `sequence` in `model` and gives the logits
     /// after it: from the step's pass when it is the next draft read, else from a pass of it and
-    /// the drafts the stages make after it.
+    /// the drafts `drafter` makes after it.
     ///
     /// # Panics
     ///
     /// As [`Drafting::read`].
-    pub fn next(&mut self, model: &Model, sequence: &mut Sequence, token: TokenId) -> Vec<f32> {
+    pub fn next(
+        &mut self,
+        drafter: &Drafter,
+        model: &Model,
+        sequence: &mut Sequence,
+        token: TokenId,
+    ) -> Vec<f32> {
         if let Some(ahead) = self.ahead.as_mut()
             && ahead.fed.get(ahead.taken) == Some(&token)
         {
             self.counts.kept += 1;
-            return self.taken(model);
+            return self.taken(drafter, model);
         }
         self.settle(model, sequence);
         let at = sequence.next();
         let room = (self.context.0.saturating_sub(at.0 + 1)) as usize;
         let draft = (room > 0 && self.history.drafts(self.verify))
-            .then(|| (self.drafter).draft_next(model, sequence, token, &self.memory))
+            .then(|| drafter.draft_next(model, sequence, token, &self.memory))
             .flatten();
         let drafts = draft.map_or_else(Vec::new, |draft| {
             let n = self.verify.drafts(&draft.confidence).min(room);
@@ -273,7 +285,7 @@ impl<'d, 'a> Drafting<'d, 'a> {
             fed[..1].to_vec()
         };
         let marked = mark == Some(true);
-        let taps = self.drafter.taps(fed.len());
+        let taps = drafter.taps(fed.len());
         let tapped = model.forward_tapped(&fed, sequence, Rows::Each, taps);
         self.counts.steps += 1;
         self.counts.drafted += fed.len() - 1;
@@ -287,12 +299,12 @@ impl<'d, 'a> Drafting<'d, 'a> {
             picks: tapped.picks,
             taken: 0,
         });
-        self.taken(model)
+        self.taken(drafter, model)
     }
 
-    /// Takes the next fed token as picked: what the backbone handed out for it goes to the
-    /// drafter, its logits are given.
-    fn taken(&mut self, model: &Model) -> Vec<f32> {
+    /// Takes the next fed token as picked: what the backbone handed out for it goes to
+    /// `drafter`, its logits are given.
+    fn taken(&mut self, drafter: &Drafter, model: &Model) -> Vec<f32> {
         let ahead = self.ahead.as_mut().expect("a step's pass");
         let row = ahead.taken;
         ahead.taken += 1;
@@ -304,7 +316,7 @@ impl<'d, 'a> Drafting<'d, 'a> {
             normed: &ahead.normed[row * dim..(row + 1) * dim],
             picks: ahead.picks.get(row).map_or(&[], Vec::as_slice),
         };
-        self.drafter.keep(handout, &mut self.memory);
+        drafter.keep(handout, &mut self.memory);
         let vocab = model.vocab();
         ahead.logits[row * vocab..(row + 1) * vocab].to_vec()
     }

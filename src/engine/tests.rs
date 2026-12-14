@@ -272,8 +272,9 @@ fn follows(
     drafter: Option<&Drafter>,
     steps: &[Step],
 ) -> Result<Vec<Read>, TestCaseError> {
-    let drafting = drafter.map(|drafter| Drafting::new(drafter, Verify::Fixed(3), CONTEXT));
-    let mut conversation = Conversation::new(model, drafting);
+    let drafts =
+        drafter.map(|drafter| (drafter, Drafting::new(drafter, Verify::Fixed(3), CONTEXT)));
+    let mut conversation = Conversation::new(model, drafts);
     let (mut before, mut reads) = (0, Vec::new());
     for (kept, tail, answer) in steps {
         let read = &conversation.read;

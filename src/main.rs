@@ -310,8 +310,8 @@ impl Loading {
             }
             None => None,
         };
-        let drafting = (drafter.as_ref().zip(self.drafts.as_ref()))
-            .map(|(drafter, drafts)| Drafting::new(drafter, drafts.rule, self.context));
+        let drafts = (drafter.as_ref().zip(self.drafts.as_ref()))
+            .map(|(drafter, drafts)| (drafter, Drafting::new(drafter, drafts.rule, self.context)));
         let reading = Reading {
             readers: Readers::default(),
             progress: Some(&self.progress),
@@ -333,7 +333,7 @@ impl Loading {
                     &self.tokenizer,
                     self.context,
                     self.learned,
-                    drafting,
+                    drafts,
                     |answered, model| {
                         board.record(answered.into());
                         board.gpus(memory(&gpus));

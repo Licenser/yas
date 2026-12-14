@@ -5,7 +5,7 @@
 mod tests;
 
 use crate::deepseek41::model::Model;
-use crate::deepseek41::model::draft::Drafting;
+use crate::deepseek41::model::draft::{Drafter, Drafting};
 use crate::gpu::{Gpu, GpuError};
 use crate::tokens::{TokenCount, TokenId};
 use std::hash::{DefaultHasher, Hasher};
@@ -98,27 +98,29 @@ pub fn replay(
     })
 }
 
-/// Reads `prompt` through `drafting`, then feeds each token of `answer` as a sampler that picks it
-/// would, timing each: the drafts that are the answer's tokens come from their step's pass.
+/// Reads `prompt` through `drafting` with `drafter`'s drafts, then feeds each token of `answer` as
+/// a sampler that picks it would, timing each: the drafts that are the answer's tokens come from
+/// their step's pass.
 ///
 /// # Panics
 ///
 /// As [`Drafting::next`].
 pub fn replay_drafted(
     model: &Model,
+    drafter: &Drafter,
     drafting: &mut Drafting,
     prompt: &[TokenId],
     answer: &[TokenId],
 ) -> Replay {
     let mut sequence = model.sequence();
     let start = Instant::now();
-    let mut last = drafting.read(model, &mut sequence, prompt);
+    let mut last = drafting.read(drafter, model, &mut sequence, prompt);
     let read = start.elapsed();
     let (mut steps, mut agreed) = (Vec::with_capacity(answer.len()), 0);
     for &token in answer {
         agreed += u32::from(best(&last) == token);
         let start = Instant::now();
-        last = drafting.next(model, &mut sequence, token);
+        last = drafting.next(drafter, model, &mut sequence, token);
         steps.push(start.elapsed());
     }
     drafting.settle(model, &mut sequence);
@@ -130,7 +132,8 @@ pub fn replay_drafted(
     }
 }
 
-/// The greedy answer to `prompt` decoded through `drafting`, `count` tokens long.
+/// The greedy answer to `prompt` decoded through `drafting` with `drafter`'s drafts, `count`
+/// tokens long.
 ///
 /// # Panics
 ///
@@ -138,18 +141,19 @@ pub fn replay_drafted(
 #[must_use]
 pub fn greedy_drafted(
     model: &Model,
+    drafter: &Drafter,
     drafting: &mut Drafting,
     prompt: &[TokenId],
     count: TokenCount,
 ) -> Vec<TokenId> {
     let mut sequence = model.sequence();
-    let mut logits = drafting.read(model, &mut sequence, prompt);
+    let mut logits = drafting.read(drafter, model, &mut sequence, prompt);
     let mut answer = Vec::new();
     while answer.len() < count.0 as usize {
         let token = best(&logits);
         answer.push(token);
         if answer.len() < count.0 as usize {
-            logits = drafting.next(model, &mut sequence, token);
+            logits = drafting.next(drafter, model, &mut sequence, token);
         }
     }
     drafting.settle(model, &mut sequence);

@@ -259,7 +259,7 @@ fn drafted(
     let (mut ms, mut kept, mut drafts) = (0.0, 0, 0);
     for repeat in 1..=repeats {
         let mut drafting = Drafting::new(drafter, verify, context);
-        let replayed = replay_drafted(model, &mut drafting, prompt, answer);
+        let replayed = replay_drafted(model, drafter, &mut drafting, prompt, answer);
         let (read, per_token) = (speed(prompt.len(), replayed.prompt), per_token(&replayed));
         let counts = drafting.counts();
         println!(
@@ -282,7 +282,7 @@ fn drafted(
     );
     let count = TokenCount(u32::try_from(answer.len()).expect("answers fit in u32"));
     let mut drafting = Drafting::new(drafter, verify, context);
-    let decoded = greedy_drafted(model, &mut drafting, prompt, count);
+    let decoded = greedy_drafted(model, drafter, &mut drafting, prompt, count);
     match decoded.iter().zip(answer).position(|(a, b)| a != b) {
         None => println!("greedy with drafts: the answer's {} tokens", answer.len()),
         Some(at) => println!("greedy with drafts: parts from the answer at token {at}"),
