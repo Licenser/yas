@@ -557,6 +557,275 @@ def write_draft(m):
     writer.close()
 
 
+# DFly2, written here from its description: three stages that attend over the keys of three backbone
+# layers (their window and their indexer's compressed picks) beside the block's own, the anchor slot
+# fused with the backbone's last hidden state, and a correction that picks each draft in turn.
+DFLY_BLOCK = 4
+DFLY_LAYERS = (2, 4, 6)
+DFLY_SOURCES = (2, 4, 4)
+DFLY_SLOTS = 16
+# The stages rotate as the compressed layers whose keys they read.
+DFLY = dataclasses.replace(TINY, compress_ratios=TINY.compress_ratios[: TINY.n_layers] + (2,) * TINY.n_mtp_layers)
+dfly_closest = {}
+
+
+class DFly2Attention(model.Attention):
+    """A stage's attention over the keys handed to it and the block's own, each token seeing all."""
+
+    def forward(self, x, start_pos, context):
+        bsz, block, _ = x.size()
+        rd = self.rope_head_dim
+        freqs_cis = self.freqs_cis[start_pos : start_pos + block]
+        q = self.wq_b(self.q_norm(self.wq_a(x))).unflatten(-1, (self.n_local_heads, self.head_dim))
+        model.apply_rotary_emb(q[..., -rd:], freqs_cis)
+        kv = self.kv_norm(self.wkv(x))
+        model.apply_rotary_emb(kv[..., -rd:], freqs_cis)
+        act_quant(kv, model.fp8_block_size, model.scale_fmt, model.scale_dtype, True)
+        keys = torch.cat([context.unsqueeze(0), kv], dim=1)
+        every = torch.arange(keys.size(1), dtype=torch.int32).view(1, 1, -1).expand(bsz, block, -1).contiguous()
+        o = sparse_attn(q, keys, self.attn_sink, every, self.softmax_scale)
+        model.apply_rotary_emb(o[..., -rd:], freqs_cis, True)
+        o = o.view(bsz, block, self.n_local_groups, -1)
+        act_quant(o, model.fp8_block_size, model.scale_fmt, model.scale_dtype, True)
+        wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
+        return self.wo_b(torch.einsum("bsgd,grd->bsgr", o, wo_a).flatten(2))
+
+
+class DFly2Block(model.Block):
+    attention_cls = DFly2Attention
+
+
+def rms(x, weight):
+    x = x.float()
+    return weight * (x * torch.rsqrt(x.square().mean(-1, keepdim=True) + TINY.norm_eps))
+
+
+def dfly2_build():
+    """The stages, fusion and correction with random weights from a generator of their own."""
+    g = torch.Generator().manual_seed(61)
+    stages = [DFly2Block(TINY.n_layers + s, DFLY).float() for s in range(TINY.n_mtp_layers)]
+    for stage in stages:
+        for name, p in sorted(stage.named_parameters()):
+            last = name.split(".")[-2] if name.endswith(".weight") else name.split(".")[-1]
+            if "norm" in last:
+                value = 1 + 0.1 * torch.randn(p.shape, generator=g)
+            elif last == "attn_sink":
+                value = torch.randn(p.shape, generator=g)
+            elif last.endswith("_base"):
+                value = 0.5 * torch.randn(p.shape, generator=g)
+            elif last.endswith("_scale"):
+                value = 1 + 0.2 * torch.randn(p.shape, generator=g)
+            elif last == "bias":
+                value = 0.1 * torch.randn(p.shape, generator=g)
+            else:
+                value = torch.randn(p.shape, generator=g) / p.shape[-1] ** 0.5
+            p.data = bf16_exact(value)
+    a = TINY
+    dim, heads, hd = a.dim, a.n_heads, a.head_dim
+
+    def lin(rows, cols):
+        return bf16_exact(torch.randn(rows, cols, generator=g) / cols**0.5)
+
+    def norm(n):
+        return bf16_exact(1 + 0.1 * torch.randn(n, generator=g))
+
+    def noise(*shape, scale=1.0):
+        return bf16_exact(scale * torch.randn(*shape, generator=g))
+
+    fusion = {
+        "eh_proj": lin(dim, 2 * dim),
+        "enorm": norm(dim),
+        "hnorm": norm(dim),
+        # Folded into eh_proj by the converters: the drafter never reads it.
+        "gate": noise(dim, scale=0.1),
+    }
+    correction = {
+        "hidden_norm": norm(dim),
+        "embed_norm": norm(dim),
+        "ffn_gate": lin(dim, 2 * dim),
+        "ffn_up": lin(dim, 2 * dim),
+        "ffn_down": lin(dim, dim),
+        "attn_q_a": lin(a.q_lora_rank, 2 * dim),
+        "attn_q_a_norm": norm(a.q_lora_rank),
+        "attn_q_b": lin(heads * hd, a.q_lora_rank),
+        "attn_kv": lin(hd, 2 * dim),
+        "attn_kv_a_norm": norm(hd),
+        "attn_sinks": noise(heads),
+        "block_sinks": noise(heads),
+        "block_rel_bias": noise(heads, DFLY_SLOTS, scale=0.5),
+        "block_gate": lin(heads, 2 * dim),
+        "block_gate_bias": noise(heads, DFLY_SLOTS, scale=0.5),
+        "attn_output_a": lin(a.o_groups * a.o_lora_rank, heads * hd // a.o_groups),
+        "attn_output_b": lin(dim, a.o_groups * a.o_lora_rank),
+    }
+    return stages, fusion, correction, norm(dim)
+
+
+def dfly2_context(m, layer, source, picked, last):
+    """The keys a stage reads at backbone `layer` after position `last`: its window, oldest first,
+    then the compressed keys of `source` at the indexer's picks."""
+    win = TINY.window_size
+    ring = m.layers[layer].attn.window_kv_cache[0]
+    window = [ring[p % win] for p in range(max(0, last + 1 - win), last + 1)]
+    cache = m.layers[source].attn.compress_kv_cache[0]
+    return torch.stack(window + [cache[p] for p in picked])
+
+
+def dfly2_draft(fly, m, anchor, start, contexts, hidden):
+    """What DFly2 drafts at positions from `start` after the anchor token there: the stages' rows
+    for the head, then each slot's logits, pick and the pick's probability."""
+    stages, fusion, c, output_norm = fly
+    a = TINY
+    heads, hd, rd = a.n_heads, a.head_dim, a.rope_head_dim
+    ids = torch.full((1, DFLY_BLOCK), a.dspark_noise_token_id)
+    ids[0, 0] = anchor
+    x = m.embed(ids)
+    first = x[0, 0]
+    fused = F.linear(torch.cat([rms(first, fusion["enorm"]), rms(hidden, fusion["hnorm"])]), fusion["eh_proj"])
+    h = x.unsqueeze(2).repeat(1, 1, a.hc_mult, 1)
+    h[0, 0] = first + fused
+    pre = model.make_identity_pre_mix(h, a.hc_mult)
+    for stage, context in zip(stages, contexts):
+        h, pre = stage(h, start, pre, None, context)
+    rows = rms(stages[-1].hc_pre(h, pre), output_norm)[0]
+    freqs = stages[0].attn.freqs_cis
+    scale = hd**-0.5
+
+    def embedded(token):
+        return m.embed(torch.tensor([[token]]))[0, 0]
+
+    def joined(k, token):
+        return torch.cat([rms(rows[k], c["hidden_norm"]), rms(embedded(token), c["embed_norm"])])
+
+    def block_key(inputs, position):
+        kv = rms(F.linear(inputs, c["attn_kv"]), c["attn_kv_a_norm"]).view(1, 1, hd)
+        model.apply_rotary_emb(kv[..., -rd:], freqs[position : position + 1])
+        return kv[0, 0]
+
+    keys = [block_key(joined(0, anchor), start)]
+    previous, logits_out, picks, probs = anchor, [], [], []
+    for k in range(1, DFLY_BLOCK):
+        position = start + k
+        inputs = joined(k, previous)
+        mlp = F.linear(F.silu(F.linear(inputs, c["ffn_gate"])) * F.linear(inputs, c["ffn_up"]), c["ffn_down"])
+        q = F.linear(rms(F.linear(inputs, c["attn_q_a"]), c["attn_q_a_norm"]), c["attn_q_b"]).view(1, 1, heads, hd)
+        model.apply_rotary_emb(q[..., -rd:], freqs[position : position + 1])
+        keys.append(block_key(inputs, position))
+        context = contexts[-1]
+        every = torch.arange(context.size(0), dtype=torch.int32).view(1, 1, -1)
+        read = sparse_attn(q, context.unsqueeze(0), c["attn_sinks"], every, scale)[0, 0]
+        block = torch.stack(keys)
+        back = k - torch.arange(k + 1)
+        scores = torch.einsum("hd,jd->hj", q[0, 0], block) * scale + c["block_rel_bias"][:, back]
+        top = torch.maximum(scores.amax(-1), c["block_sinks"])
+        weights = (scores - top[:, None]).exp()
+        total = weights.sum(-1) + (c["block_sinks"] - top).exp()
+        gate = torch.tanh(F.linear(inputs, c["block_gate"]) + c["block_gate_bias"][:, k])
+        o = (read + gate[:, None] * (weights @ block) / total[:, None]).view(1, 1, heads, hd)
+        model.apply_rotary_emb(o[..., -rd:], freqs[position : position + 1], True)
+        wo_a = c["attn_output_a"].view(a.o_groups, a.o_lora_rank, -1)
+        o = torch.einsum("gd,grd->gr", o.view(a.o_groups, -1), wo_a).flatten()
+        y = mlp + F.linear(o, c["attn_output_b"]) + rows[k]
+        logits = F.linear(y, m.head.weight)
+        best = logits.topk(2).values
+        dfly_closest["argmax"] = min(dfly_closest.get("argmax", 1.0), float((best[0] - best[1]) / best[0].abs()))
+        previous = int(logits.argmax())
+        logits_out.append(logits)
+        picks.append(previous)
+        probs.append(float(torch.softmax(logits, -1)[previous]))
+    return rows, torch.stack(logits_out), torch.tensor(picks, dtype=torch.int32), torch.tensor(probs)
+
+
+def write_dfly2(fly):
+    """The DFly2 drafter as its GGUF lays it out: the `dflash` architecture of kind `dfly2`, each
+    stage a `blk`, then `fusion.*`, `corr.*` and `output_norm`."""
+    stages, fusion, correction, output_norm = fly
+    writer = GGUFWriter(str(HERE / "dfly2-draft.gguf"), "dflash")
+    a = TINY
+    count = len(stages)
+    keys = {
+        "kind": "dfly2",
+        "block_count": count,
+        "context_length": a.max_seq_len,
+        "embedding_length": a.dim,
+        "feed_forward_length": a.moe_inter_dim,
+        "attention.head_count": a.n_heads,
+        "attention.head_count_kv": 1,
+        "attention.key_length": a.head_dim,
+        "attention.value_length": a.head_dim,
+        "rope.dimension_count": a.rope_head_dim,
+        "rope.freq_base": a.compress_rope_theta,
+        "rope.scaling.type": "yarn",
+        "rope.scaling.factor": a.rope_factor,
+        "rope.scaling.original_context_length": a.original_seq_len,
+        "rope.scaling.yarn_beta_fast": float(a.beta_fast),
+        "rope.scaling.yarn_beta_slow": float(a.beta_slow),
+        "attention.layer_norm_rms_epsilon": a.norm_eps,
+        "attention.q_lora_rank": a.q_lora_rank,
+        "attention.sliding_window": a.window_size,
+        "attention.indexer.top_k": a.index_topk,
+        "expert_count": a.dspark_n_routed_experts,
+        "expert_used_count": a.dspark_n_activated_experts,
+        "expert_feed_forward_length": a.moe_inter_dim,
+        "expert_shared_count": a.n_shared_experts,
+        "expert_weights_scale": a.route_scale,
+        "expert_weights_norm": a.norm_topk_prob,
+        "expert_gating_func": 4,
+        "swiglu_clamp_exp": [a.swiglu_limit] * count,
+        "swiglu_clamp_shexp": [a.swiglu_limit] * count,
+        "attention.output_group_count": a.o_groups,
+        "attention.output_lora_rank": a.o_lora_rank,
+        "attention.compress_ratios": [0] * count,
+        "hyper_connection.count": a.hc_mult,
+        "hyper_connection.sinkhorn_iterations": a.hc_sinkhorn_iters,
+        "hyper_connection.epsilon": a.hc_eps,
+        "hyper_connection.single_pass": True,
+        "block_size": DFLY_BLOCK,
+        "attention.causal": False,
+        "target_kv_layers": list(DFLY_LAYERS),
+        "target_index_layers": list(DFLY_LAYERS),
+        "sample_from_anchor": False,
+        "has_confidence_head": False,
+    }
+    for key, value in keys.items():
+        writer.add_key_value(f"dflash.{key}", value, *value_type(value))
+    writer.add_key_value("tokenizer.ggml.mask_token_id", a.dspark_noise_token_id, GGUFValueType.UINT32)
+
+    def matrix(name, value):
+        bits = value.to(torch.bfloat16).view(torch.int16).numpy()
+        writer.add_tensor(name, bits, raw_shape=bits.shape, raw_dtype=GGMLQuantizationType.BF16)
+
+    def vector(name, value):
+        writer.add_tensor(name, np.ascontiguousarray(value.float().numpy()))
+
+    for s, stage in enumerate(stages):
+        params = dict(stage.named_parameters())
+        for official, name in NAMES.items():
+            p = params.get(official)
+            if p is None:
+                continue
+            if p.dim() == 1 or official.startswith("hc_"):
+                vector(f"blk.{s}.{name}", p.data)
+            else:
+                matrix(f"blk.{s}.{name}", p.data)
+        for w, name in EXPERTS.items():
+            stack = [params[f"ffn.experts.{e}.{w}.weight"].data for e in range(a.dspark_n_routed_experts)]
+            matrix(f"blk.{s}.{name}", torch.stack(stack))
+    vector("output_norm.weight", output_norm)
+    matrix("fusion.eh_proj.weight", fusion["eh_proj"])
+    for name in ("enorm", "hnorm", "gate"):
+        vector(f"fusion.{name}.weight", fusion[name])
+    for name, value in correction.items():
+        if value.dim() == 2 and name not in ("block_rel_bias", "block_gate_bias"):
+            matrix(f"corr.{name}.weight", value)
+        else:
+            vector(f"corr.{name}.weight", value)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+
 def value_type(value):
     def of(v):
         if isinstance(v, bool):
@@ -675,6 +944,18 @@ record_calls(model.MoE, "forward", record_moe)
 record_calls(model.Attention, "forward", record_attention, positions=TOKENS)
 record_calls(model.Compressor, "forward", record_compressor, positions=TOKENS)
 record_calls(model.Indexer, "forward", record_indexer, positions=TOKENS)
+# The backbone's last hidden state, after its final norm, as the head reads it at each position.
+heads_read = []
+_head_forward = model.ParallelHead.forward
+
+
+def head_forward(self, x, full_logits=False):
+    if running["position"] is not None and not running["drafting"]:
+        heads_read.append(x[0, -1].clone())
+    return _head_forward(self, x, full_logits)
+
+
+model.ParallelHead.forward = head_forward
 record_calls(engram.NgramHashState, "forward", record_hashes, positions=TOKENS)
 record_calls(model.Engram, "forward", record_engram, positions=TOKENS)
 record_calls(model.Expert, "forward", count_clamps)
@@ -729,6 +1010,27 @@ def prefill_drafts_match(m, tokens, drafts, split):
     return worst
 
 
+def dfly2_step(fly, m, tokens, last):
+    """DFly2's draft after position `last` from the anchor, the token after it, its rounding calls
+    kept apart from the backbone's."""
+    saved = dict(closest)
+    closest.clear()
+    running["drafting"] = True
+    none = torch.full((TINY.index_topk,), -1)
+    picked = [picks[layer][last] if layer in picks else none for layer in DFLY_LAYERS]
+    contexts = [
+        dfly2_context(m, layer, source, [int(p) for p in chosen if p >= 0], last)
+        for layer, source, chosen in zip(DFLY_LAYERS, DFLY_SOURCES, picked)
+    ]
+    drafted = dfly2_draft(fly, m, int(tokens[0, last + 1]), last + 1, contexts, heads_read[last])
+    running["drafting"] = False
+    for kind, distance in closest.items():
+        dfly_closest[kind] = min(dfly_closest.get(kind, 1.0), distance)
+    closest.clear()
+    closest.update(saved)
+    return drafted
+
+
 def run_tiny():
     g = torch.Generator().manual_seed(43)
     m, token_map = build(g)
@@ -741,6 +1043,8 @@ def run_tiny():
         if layer.attn.indexer is not None:
             layer.attn.indexer.layer_id = i
     logits, hidden, drafts = [], [], []
+    fly, flown = dfly2_build(), []
+    write_dfly2(fly)
     for position in range(TOKENS):
         running["position"] = position
         _, out, main_hidden = m(tokens[:, position : position + 1], position)
@@ -750,6 +1054,7 @@ def run_tiny():
             drafted = draft(m, tokens[:, position + 1 : position + 2], main_hidden, position)
             if drafted is not None:
                 drafts.append(drafted)
+            flown.append(dfly2_step(fly, m, tokens, position))
     running["position"] = None
     assert min(closest.values()) >= MARGIN, closest
     write("hyper.gguf", stacked(("blk.", "collapse.", "expand.")))
@@ -782,6 +1087,20 @@ def run_tiny():
         },
     )
     print("drafts after a prefill against single tokens, worst:", prefill_drafts_match(m, tokens, drafts, split=11))
+    rows, flown_logits, picked, probs = (torch.stack(part) for part in zip(*flown))
+    write(
+        "dfly2.gguf",
+        {
+            "dfly2.hidden": torch.stack(heads_read),
+            "dfly2.positions": torch.arange(1, TOKENS, dtype=torch.int32),
+            "dfly2.rows": rows,
+            "dfly2.logits": flown_logits,
+            "dfly2.tokens": picked,
+            "dfly2.probs": probs,
+        },
+    )
+    assert min(dfly_closest.values()) >= MARGIN, dfly_closest
+    print("DFly2 closest calls:", dfly_closest)
     accepted = [int(d[0][1] == tokens[0, p + 2]) for p, d in enumerate(drafts, start=1) if p + 2 < TOKENS]
     print("closest calls:", closest, "first drafts equal to the next token:", sum(accepted), "of", len(accepted))
 

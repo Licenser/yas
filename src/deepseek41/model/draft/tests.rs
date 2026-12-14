@@ -1,4 +1,5 @@
-use super::{Card, Draft, Drafter, hottest};
+use super::{Card, Draft, DraftSettings, Drafter, Kind, hottest};
+use crate::deepseek41::config;
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::model::Model;
 use crate::deepseek41::moe::ExpertId;
@@ -158,4 +159,39 @@ fn each_stage_keeps_the_hottest_experts_that_take_the_share_asked_for() {
     assert_eq!(kept(0.5), [ids(&[1]), ids(&[]), ids(&[])]);
     assert_eq!(kept(0.75), [ids(&[1, 3]), ids(&[]), ids(&[])]);
     assert_eq!(kept(1.0), [ids(&[1, 3, 0, 4]), ids(&[]), ids(&[])]);
+}
+
+/// A file of kind `dfly2` holds stages that each attend over the keys a target layer of the
+/// backbone reads, rotated as those layers rotate theirs; a file without a kind holds `DSpark`.
+#[test]
+fn a_dfly2_file_reads_as_stages_over_the_keys_of_its_targets() {
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    let read =
+        |name| DraftSettings::from_metadata(Reference::open(name).gguf().metadata(), &config);
+    let fly = read("dfly2-draft.gguf").unwrap();
+    assert_eq!(fly.kind, Kind::DFly2);
+    assert_eq!(
+        (fly.targets.as_slice(), fly.block),
+        ([2, 4, 6].as_slice(), 4)
+    );
+    let layers = &fly.stages.layers;
+    assert!(
+        layers
+            .iter()
+            .all(|l| l.attention == config::Attention::Handed)
+    );
+    assert_eq!(
+        fly.stages.rope.compressed_theta,
+        config.rope.compressed_theta
+    );
+    assert_eq!(fly.stages.rope.yarn, config.rope.yarn);
+    let spark = read("draft.gguf").unwrap();
+    assert_eq!(spark.kind, Kind::DSpark);
+    let layers = &spark.stages.layers;
+    assert!(
+        layers
+            .iter()
+            .all(|l| l.attention == config::Attention::Window)
+    );
 }

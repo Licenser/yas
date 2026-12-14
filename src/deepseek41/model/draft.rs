@@ -48,12 +48,25 @@ pub struct Card<'a> {
     pub hot: Vec<Vec<ExpertId>>,
 }
 
+/// Which drafter a file holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Stages over windows of their own, fed the inputs of the backbone's target layers, and a
+    /// confidence head.
+    DSpark,
+    /// Stages each over the keys a target layer of the backbone reads, and a correction that picks
+    /// each draft in turn.
+    DFly2,
+}
+
 /// A drafter's settings.
 #[derive(Clone, Debug)]
 pub struct DraftSettings {
+    pub kind: Kind,
     /// Tokens a draft block holds: the token the backbone picked, then those the stages fill in.
     pub block: usize,
-    /// The backbone's layers whose inputs the stages read, in the order they read them.
+    /// The backbone's layers the stages read, in the order they read them: their inputs for
+    /// [`Kind::DSpark`], the keys and picks they attend over for [`Kind::DFly2`].
     pub targets: Vec<usize>,
     /// The token that holds each place of a block after the first.
     pub noise: TokenId,
@@ -129,23 +142,19 @@ impl DraftSettings {
             windows.len() == stages && windows.iter().all(|ratio| *ratio == 0),
             "must make every stage a window layer",
         )?;
-        for flag in ["sample_from_anchor", "has_confidence_head"] {
-            Reader::check(flag, metadata.bool(&Reader::key(flag))?, "must be set")?;
-        }
-        let targets = read.sizes("target_layers")?;
-        Reader::check(
-            "target_layers",
-            !targets.is_empty() && targets.iter().all(|t| *t < backbone.layers.len()),
-            "must name layers of the backbone",
-        )?;
+        let (kind, targets) = read.targets(backbone, stages)?;
         Reader::check(
             "embedding_length",
             read.size("embedding_length")? == backbone.dim,
             "must be the backbone's width",
         )?;
         let noise = metadata.u64("tokenizer.ggml.mask_token_id")?;
+        let attention = match kind {
+            Kind::DSpark => config::Attention::Window,
+            Kind::DFly2 => config::Attention::Handed,
+        };
         let layers = limits.iter().zip(&shared).map(|(&limit, &shared)| Layer {
-            attention: config::Attention::Window,
+            attention,
             engram: false,
             swiglu_limit: limit,
             shared_swiglu_limit: shared,
@@ -153,10 +162,7 @@ impl DraftSettings {
         let stages = Config {
             norm_eps: read.float("attention.layer_norm_rms_epsilon")?,
             attention: read.attention()?,
-            rope: config::Rope {
-                window_theta: read.float("rope.freq_base")?,
-                ..backbone.rope.clone()
-            },
+            rope: read.rope(kind, backbone)?,
             moe: read.moe()?,
             hyper: Hyper {
                 copies: read.size("hyper_connection.count")?,
@@ -168,6 +174,7 @@ impl DraftSettings {
             ..backbone.clone()
         };
         Ok(Self {
+            kind,
             block: read.size("block_size")?,
             targets,
             noise: TokenId(
@@ -214,6 +221,75 @@ impl Reader<'_> {
 
     fn float(&self, name: &str) -> Result<f32, DraftError> {
         Ok(self.0.f32(&Self::key(name))?)
+    }
+
+    /// The drafter's kind and the layers of `backbone` its `stages` stages read.
+    fn targets(&self, backbone: &Config, stages: usize) -> Result<(Kind, Vec<usize>), DraftError> {
+        let kind = match self.0.get(&Self::key("kind")) {
+            None => Kind::DSpark,
+            Some(_) if self.0.str(&Self::key("kind"))? == "dfly2" => Kind::DFly2,
+            Some(_) => return Err(Self::invalid("kind", "is unsupported")),
+        };
+        let spark = kind == Kind::DSpark;
+        for flag in ["sample_from_anchor", "has_confidence_head"] {
+            let reason = if spark {
+                "must be set"
+            } else {
+                "must be unset"
+            };
+            Self::check(flag, self.0.bool(&Self::key(flag))? == spark, reason)?;
+        }
+        if spark {
+            let targets = self.sizes("target_layers")?;
+            Self::check(
+                "target_layers",
+                !targets.is_empty() && targets.iter().all(|t| *t < backbone.layers.len()),
+                "must name layers of the backbone",
+            )?;
+            return Ok((kind, targets));
+        }
+        let targets = self.sizes("target_kv_layers")?;
+        Self::check(
+            "target_index_layers",
+            self.sizes("target_index_layers")? == targets,
+            "must be the layers whose keys the stages read",
+        )?;
+        let compressed = |t: &usize| {
+            (backbone.layers.get(*t))
+                .is_some_and(|l| matches!(l.attention, config::Attention::Compressed { .. }))
+        };
+        Self::check(
+            "target_kv_layers",
+            targets.len() == stages && targets.iter().all(compressed),
+            "must name a compressed layer of the backbone for each stage",
+        )?;
+        Ok((kind, targets))
+    }
+
+    /// How the stages rotate: [`Kind::DFly2`]'s as the compressed layers whose keys they read.
+    fn rope(&self, kind: Kind, backbone: &Config) -> Result<config::Rope, DraftError> {
+        let theta = self.float("rope.freq_base")?;
+        if kind == Kind::DSpark {
+            return Ok(config::Rope {
+                window_theta: theta,
+                ..backbone.rope.clone()
+            });
+        }
+        Self::check(
+            "rope.scaling.type",
+            self.0.str(&Self::key("rope.scaling.type"))? == "yarn",
+            "is unsupported",
+        )?;
+        Ok(config::Rope {
+            window_theta: theta,
+            compressed_theta: theta,
+            yarn: config::Yarn {
+                factor: self.float("rope.scaling.factor")?,
+                original_context: self.size("rope.scaling.original_context_length")?,
+                beta_fast: self.float("rope.scaling.yarn_beta_fast")?,
+                beta_slow: self.float("rope.scaling.yarn_beta_slow")?,
+            },
+        })
     }
 
     fn attention(&self) -> Result<AttentionSizes, DraftError> {
