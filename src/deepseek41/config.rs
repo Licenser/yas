@@ -133,6 +133,8 @@ pub struct Layer {
 pub enum Attention {
     /// The sliding window only.
     Window,
+    /// Keys another model's layer hands over, rotated as its compressed layers rotate theirs.
+    Handed,
     /// The window and compressed positions, each standing for `ratio` tokens.
     Compressed {
         ratio: usize,

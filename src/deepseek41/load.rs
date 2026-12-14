@@ -153,7 +153,7 @@ impl<'a> Loader<'a> {
             sinks: self.floats(&name("attn_sinks"), &[sizes.heads])?,
         };
         let (compressor, indexer) = match config.layers[layer].attention {
-            config::Attention::Window => (None, None),
+            config::Attention::Window | config::Attention::Handed => (None, None),
             config::Attention::Compressed {
                 ratio,
                 compresses,

@@ -349,7 +349,8 @@ impl<'a> Attention<'a> {
         assert_eq!(weights.kv_norm.len(), head_dim, "kv_norm");
         assert_eq!(weights.sinks.len(), heads, "sinks");
         let reach = Reach::new(compressor, indexer, config, layer);
-        let rope = if reach.is_some() {
+        let handed = config.layers[layer].attention == config::Attention::Handed;
+        let rope = if reach.is_some() || handed {
             Rope::new(
                 sizes.rope_dim,
                 config.rope.compressed_theta,
@@ -500,6 +501,17 @@ impl<'a> Attention<'a> {
     /// When `x` is not whole tokens, `out` differs from it in length, or `memory` is not for this
     /// layer's model.
     pub fn draft(&self, x: &[f32], last: Position, memory: &Memory, out: &mut [f32]) {
+        let window: Vec<&[f32]> = memory.windows[self.layer].keys(last.0 as usize).collect();
+        self.draft_over(x, last, &window, out);
+    }
+
+    /// Attends each token of the block `x`, at positions after `last`, over the keys of `context`
+    /// and every key of the block; writes each token's output into `out`.
+    ///
+    /// # Panics
+    ///
+    /// When `x` is not whole tokens or `out` differs from it in length.
+    pub fn draft_over(&self, x: &[f32], last: Position, context: &[&[f32]], out: &mut [f32]) {
         let AttentionSizes {
             heads,
             head_dim,
@@ -521,8 +533,9 @@ impl<'a> Attention<'a> {
         let mut queries = vec![0.0; rotations.len() * heads * head_dim];
         self.weights.q_b.apply(&low_rank, &mut queries);
         let block = self.keys(x, start);
-        let window = memory.windows[self.layer].keys(last.0 as usize);
-        let keys: Vec<&[f32]> = window.chain(block.chunks_exact(head_dim)).collect();
+        let keys: Vec<&[f32]> = (context.iter().copied())
+            .chain(block.chunks_exact(head_dim))
+            .collect();
         let mut heads_out = vec![0.0; queries.len()];
         let per_token = (queries.chunks_exact_mut(heads * head_dim))
             .zip(heads_out.chunks_exact_mut(heads * head_dim))
