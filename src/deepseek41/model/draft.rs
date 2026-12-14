@@ -10,7 +10,9 @@ use crate::deepseek41::attention::Memory;
 use crate::deepseek41::config::{self, AttentionSizes, Config, Hyper, Layer};
 use crate::deepseek41::hyper::collapse;
 use crate::deepseek41::load::{LoadError, Loader};
+use crate::deepseek41::moe::ExpertId;
 use crate::gguf::{Gguf, Metadata, MetadataError};
+use crate::gpu::{Gpu, GpuError};
 use crate::matrix::Matrix;
 use crate::ops::{dot, rms_norm};
 use crate::tokens::{Position, TokenId};
@@ -31,6 +33,15 @@ pub enum DraftError {
     Load(#[from] LoadError),
     #[error(transparent)]
     Read(#[from] ReadError),
+    #[error(transparent)]
+    Gpu(#[from] GpuError),
+}
+
+/// A GPU that holds a drafter's dense weights and the `hot` experts of each stage.
+#[derive(Debug)]
+pub struct Card<'a> {
+    pub gpu: &'a Gpu,
+    pub hot: Vec<Vec<ExpertId>>,
 }
 
 /// A drafter's settings.
@@ -252,17 +263,19 @@ impl Reader<'_> {
 }
 
 impl<'a> Drafter<'a> {
-    /// The drafter in `gguf` for the backbone `config`, whose vocabulary holds `vocab` tokens,
-    /// its weights read into memory by `readers`.
+    /// The drafter in `gguf` for the backbone `config`, whose vocabulary holds `vocab` tokens:
+    /// on `card` its dense weights and hot experts, the rest read into memory by `readers`.
     ///
     /// # Errors
     ///
-    /// [`DraftError`] when the settings or a tensor do not fit, or the weights cannot be read.
+    /// [`DraftError`] when the settings or a tensor do not fit, or the weights cannot be read or
+    /// placed.
     pub fn load(
         gguf: &'a Gguf,
         backbone: &Config,
         vocab: usize,
         readers: Readers,
+        card: Option<&Card<'a>>,
     ) -> Result<Self, DraftError> {
         let settings = DraftSettings::from_metadata(gguf.metadata(), backbone)?;
         let loader = Loader::new(gguf, settings.stages.clone());
@@ -270,25 +283,33 @@ impl<'a> Drafter<'a> {
             .map(|stage| Block::load(&loader, stage, None))
             .collect::<Result<Vec<_>, LoadError>>()?;
         let mut weights = loader.draft(settings.targets.len(), vocab)?;
-        let mut plan = Plan::new(gguf);
-        let mut matrices: Vec<&mut Weights<'a>> = vec![
-            &mut weights.main,
-            &mut weights.markov_embed,
-            &mut weights.markov_head,
+        // Each matrix with whether it goes on the card; the Markov rows are read a row at a time.
+        let mut matrices: Vec<(&mut Weights<'a>, bool)> = vec![
+            (&mut weights.main, true),
+            (&mut weights.markov_embed, false),
+            (&mut weights.markov_head, true),
         ];
-        for stage in &mut stages {
-            let (always, experts) = stage.weights_mut();
-            matrices.extend(always);
-            matrices.extend(experts.into_iter().flatten());
+        for (stage, block) in stages.iter_mut().enumerate() {
+            let (always, experts) = block.weights_mut();
+            matrices.extend(always.map(|weights| (weights, true)));
+            for (id, expert) in experts.enumerate() {
+                let hot = card.and_then(|card| card.hot.get(stage));
+                let hot = hot.is_some_and(|hot| hot.contains(&ExpertId(id)));
+                matrices.extend(expert.map(|weights| (weights, hot)));
+            }
         }
-        let mapped: Vec<(&mut Weights<'a>, Matrix<'a>)> = (matrices.into_iter())
-            .filter_map(|weights| weights.mapped().map(|matrix| (weights, matrix)))
+        let mapped: Vec<(&mut Weights<'a>, Matrix<'a>, bool)> = (matrices.into_iter())
+            .filter_map(|(weights, on)| weights.mapped().map(|matrix| (weights, matrix, on)))
             .collect();
-        let planned: Vec<_> = (mapped.iter())
-            .map(|(_, matrix)| plan.memory(*matrix))
-            .collect();
+        let mut plan = Plan::new(gguf);
+        let planned = (mapped.iter())
+            .map(|(_, matrix, on)| match card {
+                Some(card) if *on => plan.gpu(card.gpu, *matrix),
+                _ => Ok(plan.memory(*matrix)),
+            })
+            .collect::<Result<Vec<_>, GpuError>>()?;
         let mut placed = plan.read(readers)?;
-        for ((weights, _), planned) in mapped.into_iter().zip(planned) {
+        for ((weights, ..), planned) in mapped.into_iter().zip(planned) {
             *weights = placed.take(planned);
         }
         Ok(Self {

@@ -1,6 +1,8 @@
-use super::{Draft, Drafter};
+use super::{Card, Draft, Drafter};
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::model::Model;
+use crate::deepseek41::moe::ExpertId;
+use crate::gpu::Gpu;
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::plan::Readers;
 
@@ -16,8 +18,14 @@ fn tiny<'a>(tiny: &'a Reference, draft: &'a Reference) -> (Model<'a>, Drafter<'a
         None,
     );
     let model = model.unwrap();
-    let drafter = Drafter::load(draft.gguf(), &config, model.vocab(), Readers::default()).unwrap();
-    (model, drafter)
+    let drafter = Drafter::load(
+        draft.gguf(),
+        &config,
+        model.vocab(),
+        Readers::default(),
+        None,
+    );
+    (model, drafter.unwrap())
 }
 
 /// The reference's tokens.
@@ -94,4 +102,44 @@ fn stages_draft_what_the_reference_drafts() {
             .collect()
     };
     assert_eq!(bits(&prefilled), bits(&got[got.len() - prefilled.len()..]));
+}
+
+/// A drafter whose dense weights and some experts sit on a card drafts what it drafts in memory.
+#[test]
+fn a_drafter_on_a_card_drafts_as_in_memory() {
+    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
+    let (tiny_model, draft_model) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
+    let (model, in_memory) = tiny(&tiny_model, &draft_model);
+    let config = tiny_model.config();
+    // Some of each stage's experts on the card, the others in memory.
+    let hot = vec![
+        vec![ExpertId(0), ExpertId(3)],
+        vec![ExpertId(1)],
+        vec![ExpertId(5), ExpertId(2)],
+    ];
+    let card = Card { gpu: &gpu, hot };
+    let readers = Readers::default();
+    let on_card = Drafter::load(
+        draft_model.gguf(),
+        &config,
+        model.vocab(),
+        readers,
+        Some(&card),
+    );
+    let on_card = on_card.unwrap();
+    let (want, got) = (drafts(&in_memory, &model, 0), drafts(&on_card, &model, 0));
+    let tokens = |drafts: &[Draft]| {
+        drafts
+            .iter()
+            .flat_map(|d| d.tokens.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(tokens(&got), tokens(&want));
+    let logits = |drafts: &[Draft]| {
+        drafts
+            .iter()
+            .flat_map(|d| d.logits.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_close(&logits(&got), &logits(&want), 4e-6, "logits");
 }
