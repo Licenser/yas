@@ -5,6 +5,7 @@ mod tests;
 
 use crate::gpu::{Buffer, Gpu, GpuError, Modules};
 use crate::rows::{RowKernels, THREADS, int, spread};
+use cudarc::driver::sys::CUfunction_attribute;
 use cudarc::driver::{CudaFunction, CudaSlice, LaunchConfig, PushKernelArg};
 use half::f16;
 
@@ -14,6 +15,23 @@ const QWEN4: Modules = Modules {
     ampere: include_bytes!(concat!(env!("OUT_DIR"), "/ampere/qwen4.fatbin")),
     turing: include_bytes!(concat!(env!("OUT_DIR"), "/turing/qwen4.fatbin")),
 };
+
+/// The head width `attend_groups` takes, and the query heads that share a key head.
+const GROUP_DIM: usize = 256;
+const GROUP: usize = 8;
+
+/// The warps of a block of `attend_groups`, and the tokens and keys it takes at a time: a warp's
+/// rows of the products are two tokens' query heads.
+const GROUP_WARPS: usize = 4;
+const GROUP_TOKENS: usize = 2 * GROUP_WARPS;
+const GROUP_KEYS: usize = 32;
+
+/// Shared memory of a block of `attend_groups`: its tokens' queries, a tile of keys and one of
+/// values.
+const GROUP_BYTES: u32 = (8 * 8 + 2 * 32) * 256 * 2;
+const _: () = assert!(
+    GROUP_BYTES as usize == (GROUP * GROUP_TOKENS + 2 * GROUP_KEYS) * GROUP_DIM * size_of::<f16>()
+);
 
 /// Where a pass's heads lie in a buffer: a head every `stride` floats from `offset` on, `heads` of
 /// those strides a token.
@@ -56,7 +74,8 @@ pub struct Kernels<'g> {
     hyper_mix: CudaFunction,
     hyper_write: CudaFunction,
     prepare_heads: CudaFunction,
-    attend_heads: CudaFunction,
+    attend_groups: CudaFunction,
+    merge_groups: CudaFunction,
     add_gated: CudaFunction,
     ple_gate: CudaFunction,
     ple_conv: CudaFunction,
@@ -82,6 +101,11 @@ impl<'g> Kernels<'g> {
     pub fn new(gpu: &'g Gpu) -> Result<Self, GpuError> {
         let module = gpu.module(&QWEN4)?;
         let load = |name: &str| module.load_function(name);
+        let attend_groups = load("attend_groups")?;
+        attend_groups.set_attribute(
+            CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+            GROUP_BYTES.cast_signed(),
+        )?;
         Ok(Self {
             gpu,
             rows: RowKernels::new(gpu)?,
@@ -90,7 +114,8 @@ impl<'g> Kernels<'g> {
             hyper_mix: load("hyper_mix")?,
             hyper_write: load("hyper_write")?,
             prepare_heads: load("prepare_heads")?,
-            attend_heads: load("attend_heads")?,
+            attend_groups,
+            merge_groups: load("merge_groups")?,
             add_gated: load("add_gated")?,
             ple_gate: load("ple_gate")?,
             ple_conv: load("ple_conv")?,
@@ -325,7 +350,7 @@ impl<'g> Kernels<'g> {
     ///
     /// # Panics
     ///
-    /// When the heads do not group evenly over the key heads, or a head is too wide for a warp.
+    /// When heads are not 256 wide and 8 to a key head, or the rows end before the last token's.
     #[allow(clippy::too_many_arguments)]
     pub fn attend(
         &self,
@@ -338,50 +363,130 @@ impl<'g> Kernels<'g> {
         head_dim: usize,
         start: usize,
     ) -> Result<Buffer<f32>, GpuError> {
+        let tokens = queries.len() / (gate_layout.heads * head_dim);
+        // Splits of the rows fill the multiprocessors where the tokens' blocks alone leave some idle.
+        let blocks = tokens.div_ceil(GROUP_TOKENS) * kv_heads;
+        let processors = self.gpu.multiprocessors() as usize;
+        let part = (blocks < processors).then(|| {
+            let splits = processors.div_ceil(blocks);
+            (start + tokens)
+                .div_ceil(splits)
+                .next_multiple_of(GROUP_KEYS)
+        });
+        let heads = [queries, keys, values];
+        self.attend_split(heads, gates, gate_layout, kv_heads, head_dim, start, part)
+    }
+
+    /// [`Self::attend`] with the rows split in parts of `part`, merged after, or whole.
+    #[allow(clippy::too_many_arguments)]
+    fn attend_split(
+        &self,
+        [queries, keys, values]: [&CudaSlice<f16>; 3],
+        gates: &CudaSlice<f32>,
+        gate_layout: HeadsIn,
+        kv_heads: usize,
+        head_dim: usize,
+        start: usize,
+        part: Option<usize>,
+    ) -> Result<Buffer<f32>, GpuError> {
         let heads = gate_layout.heads;
+        assert!(
+            head_dim == GROUP_DIM && heads == GROUP * kv_heads,
+            "heads of 256, 8 a key head"
+        );
         let tokens = queries.len() / (heads * head_dim);
-        assert!(heads.is_multiple_of(kv_heads) && head_dim.is_multiple_of(32) && head_dim <= 256);
-        // SAFETY: a warp writes each head of each token.
+        let rows = start + tokens;
+        let width = kv_heads * head_dim;
+        assert!(
+            keys.len().min(values.len()) >= rows * width,
+            "rows up to the last token's"
+        );
+        let part = part.filter(|&part| part < rows);
+        let splits = part.map_or(1, |part| rows.div_ceil(part));
+        // SAFETY: a block writes each head of its tokens, or the merge does from the parts.
         let mut out = unsafe { self.gpu.unwritten::<f32>(tokens * heads * head_dim) }?;
+        let slots = tokens * heads * splits * (GROUP_DIM + 2);
+        // SAFETY: the blocks write every slot the merge reads: those of the parts up to a token's row.
+        let mut parts = (part.is_some())
+            .then(|| unsafe { self.gpu.unwritten::<f32>(slots) })
+            .transpose()?;
         #[allow(clippy::cast_precision_loss)]
         let scale = 1.0 / (head_dim as f32).sqrt();
-        let [stride, offset, heads, kv, dim, start] = [
+        let [
+            stride,
+            offset,
+            heads_arg,
+            kv,
+            count,
+            start,
+            part,
+            splits_arg,
+        ] = [
             gate_layout.stride,
             gate_layout.offset,
             heads,
             kv_heads,
-            head_dim,
+            tokens,
             start,
+            part.unwrap_or(rows),
+            splits,
         ]
         .map(int);
-        let mut launch = self.gpu.launcher(&self.attend_heads);
+        let mut launch = self.gpu.launcher(&self.attend_groups);
+        launch.arg(queries).arg(keys).arg(values).arg(gates);
+        launch.arg(&stride).arg(&offset).arg(&mut out);
         launch
-            .arg(queries)
-            .arg(keys)
-            .arg(values)
-            .arg(gates)
-            .arg(&stride)
-            .arg(&offset)
-            .arg(&mut out)
-            .arg(&heads)
+            .arg(&heads_arg)
             .arg(&kv)
-            .arg(&dim)
+            .arg(&count)
             .arg(&start)
             .arg(&scale);
+        // A null pointer for parts writes the output whole.
+        let null: u64 = 0;
+        match parts.as_mut() {
+            Some(parts) => launch.arg(&mut **parts),
+            None => launch.arg(&null),
+        };
+        launch.arg(&part);
+        let dim = |n: usize| u32::try_from(n).expect("blocks fit in u32");
         let config = LaunchConfig {
             grid_dim: (
-                u32::try_from(tokens).expect("tokens fit in u32"),
-                u32::try_from(kv_heads).expect("heads fit in u32"),
-                1,
+                dim(tokens.div_ceil(GROUP_TOKENS)),
+                dim(kv_heads),
+                dim(splits),
             ),
-            block_dim: (u32::try_from(32 * heads / kv).expect("a warp a head"), 1, 1),
-            shared_mem_bytes: 0,
+            block_dim: (dim(32 * GROUP_WARPS), 1, 1),
+            shared_mem_bytes: GROUP_BYTES,
         };
-        self.gpu.timed(c"attend_heads", 0, || {
-            // SAFETY: a warp reads its query and the rows up to its token, and writes its head.
+        self.gpu.timed(c"attend_groups", 0, || {
+            // SAFETY: a block reads its tokens' queries and the rows they see, and writes their heads.
             unsafe { launch.launch(config) }?;
             Ok(())
         })?;
+        if let Some(parts) = parts {
+            let mut launch = self.gpu.launcher(&self.merge_groups);
+            launch
+                .arg(&*parts)
+                .arg(gates)
+                .arg(&stride)
+                .arg(&offset)
+                .arg(&mut out);
+            launch
+                .arg(&heads_arg)
+                .arg(&splits_arg)
+                .arg(&part)
+                .arg(&start);
+            let config = LaunchConfig {
+                grid_dim: (dim(tokens), dim(heads), 1),
+                block_dim: (dim(GROUP_DIM), 1, 1),
+                shared_mem_bytes: 0,
+            };
+            self.gpu.timed(c"merge_groups", 0, || {
+                // SAFETY: a block reads its head's parts and gate, and writes its head.
+                unsafe { launch.launch(config) }?;
+                Ok(())
+            })?;
+        }
         Ok(out)
     }
 

@@ -185,13 +185,13 @@ fn heads_are_normed_and_turned_into_their_rows() {
     assert_close(&got, &rounded(&want), 2e-3, "prepared heads");
 }
 
-/// Each query attends over the rows up to its own position, its group's key head, and its output
-/// is gated by the sigmoid of its gate.
-#[test]
-fn queries_attend_over_the_rows_up_to_their_own() {
-    let (tokens, heads, kv_heads, dim, start) = (3, 4, 2, 64, 4);
+/// The attention of `tokens` tokens after `start` rows, its rows split in parts of `part`, against
+/// the host's: each query attends over the rows up to its own position, its group's key head, and
+/// its output is gated by the sigmoid of its gate.
+fn attends_as_the_host(tokens: usize, start: usize, part: Option<usize>) {
+    let (heads, kv_heads, dim) = (16, 2, 256);
     let rows = start + tokens;
-    let queries = rounded(&values(8, tokens * heads * dim, 1.0));
+    let queries = rounded(&values(8, tokens * heads * dim, 3.0));
     let keys = rounded(&values(9, rows * kv_heads * dim, 1.0));
     let cache = rounded(&values(10, rows * kv_heads * dim, 1.0));
     let gates = values(11, tokens * heads * 2 * dim, 3.0);
@@ -225,19 +225,39 @@ fn queries_attend_over_the_rows_up_to_their_own() {
         offset: dim,
         heads,
     };
+    let [queries, keys, cache] = [queries, keys, cache].map(|x| GPU.upload(&halves(&x)).unwrap());
     let got = KERNELS
-        .attend(
-            &GPU.upload(&halves(&queries)).unwrap(),
-            &GPU.upload(&halves(&keys)).unwrap(),
-            &GPU.upload(&halves(&cache)).unwrap(),
+        .attend_split(
+            [&queries, &keys, &cache],
             &GPU.upload(&gates).unwrap(),
             layout,
             kv_heads,
             dim,
             start,
+            part,
         )
         .unwrap();
-    assert_close(&floats(&got), &want, 1e-5, "attended");
+    let what = format!("{tokens} tokens after {start} rows in parts of {part:?}");
+    assert_close(&floats(&got), &want, 2e-3, &what);
+}
+
+/// One token over one row, and over rows that end mid-tile, whole and split at tile edges and
+/// between them.
+#[test]
+fn a_token_attends_over_its_rows_whole_or_split() {
+    attends_as_the_host(1, 0, None);
+    attends_as_the_host(1, 300, None);
+    attends_as_the_host(1, 300, Some(32));
+    attends_as_the_host(1, 300, Some(96));
+}
+
+/// Tokens that fill no whole block, starting mid-tile, see only the rows up to their own, whole
+/// and split; a split can hold no row a token sees.
+#[test]
+fn tokens_attend_over_the_rows_up_to_their_own() {
+    attends_as_the_host(13, 21, None);
+    attends_as_the_host(13, 21, Some(32));
+    attends_as_the_host(19, 45, Some(64));
 }
 
 /// The shared expert's output adds gated by the sigmoid of the token's product with the weight.
