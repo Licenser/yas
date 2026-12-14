@@ -76,7 +76,7 @@ const MATRIX: Modules = Modules {
 };
 
 /// The kernels of `kernels/matrix.cuh`, by the type of the matrices they read.
-const MATRIX_KERNELS: [(GgmlType, &CStr); 10] = [
+const MATRIX_KERNELS: [(GgmlType, &CStr); 11] = [
     (GgmlType::F32, c"matrix_f32"),
     (GgmlType::BF16, c"matrix_bf16"),
     (GgmlType::Q8_0, c"matrix_q8_0"),
@@ -87,6 +87,7 @@ const MATRIX_KERNELS: [(GgmlType, &CStr); 10] = [
     (GgmlType::IQ1_M, c"matrix_iq1_m"),
     (GgmlType::MXFP4, c"matrix_mxfp4"),
     (GgmlType::IQ3_XXS, c"matrix_iq3_xxs"),
+    (GgmlType::IQ1_S, c"matrix_iq1_s"),
 ];
 
 /// The kernels of `kernels/matrix.cuh` that multiply many tokens with float matrices in tiles,
@@ -117,7 +118,7 @@ const TILED_FROM: usize = 512;
 /// The kernels of `kernels/matrix.cuh` that multiply a chunk's tokens in int8 on the tensor cores,
 /// by the type of the matrices they read: in tiles of 128 tokens and of 32, alone and grouped, then
 /// a single token's, alone and grouped.
-const INT8_KERNELS: [(GgmlType, &CStr, &CStr, &CStr, &CStr, &CStr, &CStr); 8] = [
+const INT8_KERNELS: [(GgmlType, &CStr, &CStr, &CStr, &CStr, &CStr, &CStr); 9] = [
     (
         GgmlType::IQ2_XXS,
         c"int8_iq2_xxs",
@@ -190,12 +191,21 @@ const INT8_KERNELS: [(GgmlType, &CStr, &CStr, &CStr, &CStr, &CStr, &CStr); 8] = 
         c"int8_iq3_xxs_1",
         c"int8_grouped_iq3_xxs_1",
     ),
+    (
+        GgmlType::IQ1_S,
+        c"int8_iq1_s",
+        c"int8_iq1_s_32",
+        c"int8_grouped_iq1_s",
+        c"int8_grouped_iq1_s_128",
+        c"int8_iq1_s_1",
+        c"int8_grouped_iq1_s_1",
+    ),
 ];
 
 /// The kernels of `kernels/matrix.cuh` that multiply a chunk's tokens in f16 on the tensor cores,
 /// grouped, by the type of the matrices they read: in tiles of 32 tokens and of 128. They serve the
 /// types whose f16 kernels outrun their int8 ones.
-const HALF_KERNELS: [(GgmlType, &CStr, &CStr); 4] = [
+const HALF_KERNELS: [(GgmlType, &CStr, &CStr); 5] = [
     (
         GgmlType::IQ2_XXS,
         c"half_grouped_iq2_xxs",
@@ -215,6 +225,11 @@ const HALF_KERNELS: [(GgmlType, &CStr, &CStr); 4] = [
         GgmlType::IQ3_XXS,
         c"half_grouped_iq3_xxs",
         c"half_grouped_iq3_xxs_128",
+    ),
+    (
+        GgmlType::IQ1_S,
+        c"half_grouped_iq1_s",
+        c"half_grouped_iq1_s_128",
     ),
 ];
 

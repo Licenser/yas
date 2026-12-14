@@ -59,7 +59,11 @@ fn encoded(kind: GgmlType, values: &[f32]) -> Vec<u8> {
 /// Byte offsets of the f16 scales in a block of `kind`, which must stay finite.
 fn scales(kind: GgmlType) -> &'static [usize] {
     match kind {
-        GgmlType::Q8_0 | GgmlType::IQ2_XXS | GgmlType::IQ2_XS | GgmlType::IQ3_XXS => &[0],
+        GgmlType::Q8_0
+        | GgmlType::IQ2_XXS
+        | GgmlType::IQ2_XS
+        | GgmlType::IQ3_XXS
+        | GgmlType::IQ1_S => &[0],
         GgmlType::Q5_K => &[0, 2],
         GgmlType::Q6_K => &[208],
         GgmlType::IQ1_M | GgmlType::MXFP4 => &[],
@@ -181,6 +185,7 @@ fn kind() -> impl Strategy<Value = GgmlType> {
         Just(GgmlType::IQ1_M),
         Just(GgmlType::MXFP4),
         Just(GgmlType::IQ3_XXS),
+        Just(GgmlType::IQ1_S),
     ]
 }
 
@@ -282,6 +287,7 @@ fn chunks_of_every_int8_type_are_the_decoded_dot_products() {
         GgmlType::Q8_0,
         GgmlType::MXFP4,
         GgmlType::IQ3_XXS,
+        GgmlType::IQ1_S,
     ];
     for gpu in GPUS.iter() {
         for (kind, tokens) in kinds.into_iter().flat_map(|kind| [(kind, 20), (kind, 130)]) {
@@ -321,6 +327,7 @@ fn single_tokens_of_every_int8_type_are_int8_dot_products() {
         GgmlType::Q8_0,
         GgmlType::MXFP4,
         GgmlType::IQ3_XXS,
+        GgmlType::IQ1_S,
     ];
     // The last two rows are as wide as the kernels stage a token, and wider.
     let shapes = [(13, 256), (130, 2304), (9, 5120), (2, 8192), (3, 8448)];
@@ -358,6 +365,7 @@ fn single_tokens_of_every_int8_type_together_are_int8_dot_products() {
         GgmlType::Q8_0,
         GgmlType::MXFP4,
         GgmlType::IQ3_XXS,
+        GgmlType::IQ1_S,
     ];
     // 35 rows fill no block of 2, 4 or 8; 2,304 columns take lanes 0 to 3 a second step.
     let (count, rows, cols) = (3, 35, 2304);
@@ -401,6 +409,7 @@ fn int8_kind() -> impl Strategy<Value = GgmlType> {
         Just(GgmlType::IQ1_M),
         Just(GgmlType::MXFP4),
         Just(GgmlType::IQ3_XXS),
+        Just(GgmlType::IQ1_S),
     ]
 }
 
@@ -509,13 +518,18 @@ fn single_tokens_multiply_together_with_matrices_of_one_int8_type_and_shape() {
 fn grouped_products_of_listed_rows_are_those_of_the_rows_gathered() {
     let mut rng = StdRng::seed_from_u64(12);
     let (rows, cols, tokens) = (130, 256, 50);
-    let kinds = [GgmlType::IQ1_M, GgmlType::Q5_K, GgmlType::IQ2_XXS];
+    let kinds = [
+        GgmlType::IQ1_M,
+        GgmlType::Q5_K,
+        GgmlType::IQ2_XXS,
+        GgmlType::IQ1_S,
+    ];
     let bytes: Vec<Vec<u8>> = kinds
         .iter()
         .map(|&k| drawn(k, rows, cols, &mut rng))
         .collect();
-    let spans = [(0, 3), (3, 140), (143, 30)];
-    let listed: Vec<u32> = (0..173)
+    let spans = [(0, 3), (3, 140), (143, 30), (173, 20)];
+    let listed: Vec<u32> = (0..193)
         .map(|i| i * 37 % u32::try_from(tokens).unwrap())
         .collect();
     let x: Vec<f32> = (0..tokens * cols)
@@ -617,9 +631,10 @@ fn half_products_are_the_f16_rounded_products() {
         GgmlType::IQ2_XXS,
         GgmlType::IQ2_XS,
         GgmlType::IQ3_XXS,
+        GgmlType::IQ1_S,
     ];
-    let spans = [(0, 1), (1, 130), (131, 33), (164, 33)];
-    let tokens = 197;
+    let spans = [(0, 1), (1, 130), (131, 33), (164, 33), (197, 20)];
+    let tokens = 217;
     let bytes: Vec<Vec<u8>> = (kinds.iter())
         .map(|&kind| drawn(kind, rows, cols, &mut rng))
         .collect();
@@ -684,7 +699,12 @@ fn half_products_are_the_f16_rounded_products() {
 fn half_products_of_listed_rows_are_those_of_the_rows_gathered() {
     let mut rng = StdRng::seed_from_u64(13);
     let (rows, cols, tokens) = (130, 256, 50);
-    let kinds = [GgmlType::IQ1_M, GgmlType::IQ2_XS, GgmlType::IQ2_XXS];
+    let kinds = [
+        GgmlType::IQ1_M,
+        GgmlType::IQ2_XS,
+        GgmlType::IQ2_XXS,
+        GgmlType::IQ1_S,
+    ];
     let bytes: Vec<Vec<u8>> = kinds
         .iter()
         .map(|&k| drawn(k, rows, cols, &mut rng))
@@ -696,8 +716,8 @@ fn half_products_of_listed_rows_are_those_of_the_rows_gathered() {
         })
         .collect();
     let on: Vec<&GpuMatrix> = on.iter().collect();
-    let spans = [(0, 3), (3, 140), (143, 30)];
-    let listed: Vec<u32> = (0..173)
+    let spans = [(0, 3), (3, 140), (143, 30), (173, 20)];
+    let listed: Vec<u32> = (0..193)
         .map(|i| u32::try_from(i * 37 % tokens).unwrap())
         .collect();
     let x: Vec<f32> = (0..tokens * cols)
@@ -833,6 +853,7 @@ fn grouped_products_are_each_matrixs_own(gpu: &Gpu, rng: &mut StdRng) {
         GgmlType::IQ2_XS,
         GgmlType::MXFP4,
         GgmlType::IQ3_XXS,
+        GgmlType::IQ1_S,
     ];
     let matrices: Vec<Vec<u8>> = (kinds.iter())
         .map(|&kind| drawn(kind, rows, cols, rng))
@@ -850,8 +871,9 @@ fn grouped_products_are_each_matrixs_own(gpu: &Gpu, rng: &mut StdRng) {
         (96, 130),
         (226, 5),
         (231, 33),
+        (264, 20),
     ];
-    let tokens = 264;
+    let tokens = 284;
     let x: Vec<f32> = (0..tokens * cols)
         .map(|_| rng.random_range(-1.0..1.0))
         .collect();
@@ -905,6 +927,7 @@ fn matrices_copied_in_spans_multiply_as_copied_alone() {
         GgmlType::Q6_K,
         GgmlType::IQ1_M,
         GgmlType::Q8_0,
+        GgmlType::IQ1_S,
     ];
     let (mut span, mut places) = (Vec::new(), Vec::new());
     for &kind in &kinds {
@@ -940,12 +963,12 @@ fn matrices_copied_in_spans_multiply_as_copied_alone() {
             assert_eq!(products(copy), products(alone), "{:?}", matrix.kind());
         }
     }
-    let tokens = 40;
+    let tokens = 42;
     let x: Vec<f32> = (0..tokens * cols)
         .map(|_| rng.random_range(-1.0..1.0))
         .collect();
     let rounded = GPU.rounded_to_int8(&GPU.upload(&x).unwrap(), cols).unwrap();
-    let spans = [(0, 3), (3, 1), (4, 33), (37, 3)];
+    let spans = [(0, 3), (3, 1), (4, 33), (37, 3), (40, 2)];
     let grouped = |matrices: &[GpuMatrix]| {
         let mut out = GPU.zeros(tokens * rows).unwrap();
         GPU.grouped_products(
