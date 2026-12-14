@@ -781,6 +781,22 @@ impl<'a> Model<'a> {
             let rows = || unsafe { gpu.unwritten::<u8>(tokens * int8_row_bytes(cols)) };
             wanted.then(rows).transpose()
         };
+        let k = &self.kernels;
+        let matrices = [&hyper.down, &hyper.up].map(|w| w.matrix_on(gpu));
+        if let [Some(down), Some(up)] = matrices
+            && tokens == 1
+            && k.reads_persistent(down, up, dim, copies)
+        {
+            let mut rows = rows_of(int8, dim)?;
+            let (norm, eps) = (&hyper.norm, config.norm_eps);
+            let read =
+                k.hyper_read_persistent(streams, norm, [down, up], dim, eps, rows.as_deref_mut())?;
+            return Ok(Read {
+                x: read.mixed,
+                rows,
+                projected: read.projected,
+            });
+        }
         let mut rows = rows_of(self.takes_rows(&[&hyper.down], tokens), copies * dim)?;
         let normed = (self.kernels).group_norm(
             streams,
@@ -790,7 +806,6 @@ impl<'a> Model<'a> {
             rows.as_deref_mut(),
         )?;
         let projected = (hyper.down).apply_on_gpu(gpu, with_rows(&normed, rows.as_deref()))?;
-        let k = &self.kernels;
         let single = tokens == 1 && self.takes_rows(&[&hyper.up], tokens);
         let one_launch =
             (hyper.up.matrix_on(gpu)).filter(|up| single && k.reads_up(up, dim, copies));

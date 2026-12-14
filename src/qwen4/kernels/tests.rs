@@ -368,6 +368,66 @@ fn a_read_through_up_in_one_launch_takes_what_a_block_holds() {
     assert!(!KERNELS.reads_up(&drawn(GgmlType::Q8_0, 4 * dim, 64, 5), dim, 4));
 }
 
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(8))]
+
+    /// A single token's hyper read in one persistent launch gives the bits of the norm, the down
+    /// projection's product and the read through up one after another: the projection with its
+    /// injections where it has them, the mix and the mix's int8 row. The shapes span each count of
+    /// a warp's steps over the streams, mostly several, whose order of sums a row's bits show.
+    #[test]
+    fn a_tokens_read_in_one_persistent_launch_as_in_three(
+        (copies, dim) in prop_oneof![
+            1 => Just((1_usize, 2048_usize)),
+            1 => Just((4, 512)),
+            3 => Just((2, 2048)),
+            3 => Just((4, 1024)),
+            3 => Just((4, 2048)),
+        ],
+        rank in prop_oneof![Just(128_usize), Just(256)],
+        injects in any::<bool>(),
+        seed in any::<u64>(),
+    ) {
+        let bits = |v: &CudaSlice<f32>| floats(v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        let width = copies * dim;
+        let down = drawn(GgmlType::Q8_0, rank + if injects { copies } else { 0 }, width, seed);
+        let up = drawn(GgmlType::Q8_0, width, rank, seed ^ 1);
+        prop_assert!(KERNELS.reads_persistent(&down, &up, dim, copies));
+        let streams = GPU.upload(&values(seed ^ 2, width, 3.0)).unwrap();
+        let weight = GPU.upload(&values(seed ^ 3, width, 1.5)).unwrap();
+
+        let mut x_rows = int8_rows(width, width);
+        let normed = KERNELS.group_norm(&streams, &weight, dim, 1e-6, Some(&mut *x_rows)).unwrap();
+        let mut projected = GPU.zeros(down.rows()).unwrap();
+        down.apply(&GPU, Tokens::Rounded(&normed, &x_rows), &mut projected).unwrap();
+        let mut want_rows = int8_rows(dim, dim);
+        let want = KERNELS
+            .hyper_read_up(&projected, &up, &normed, dim, copies, Some(&mut *want_rows))
+            .unwrap();
+
+        let mut got_rows = int8_rows(dim, dim);
+        let got = KERNELS
+            .hyper_read_persistent(&streams, &weight, [&down, &up], dim, 1e-6, Some(&mut *got_rows))
+            .unwrap();
+        prop_assert_eq!(bits(&got.projected), bits(&projected), "projected");
+        prop_assert_eq!(bits(&got.mixed), bits(&want), "mixed");
+        prop_assert_eq!(GPU.download(&got_rows).unwrap(), GPU.download(&want_rows).unwrap(), "int8 row");
+    }
+}
+
+/// The persistent read takes [`GgmlType::Q8_0`] projections of streams whole steps of a warp wide,
+/// whose rows of up a block's warps hold, and leaves the rest to the three kernels.
+#[test]
+fn a_persistent_read_takes_what_its_blocks_hold() {
+    let q8 = |rows, cols, seed| drawn(GgmlType::Q8_0, rows, cols, seed);
+    let (down, up) = (q8(260, 8192, 1), q8(8192, 256, 2));
+    assert!(KERNELS.reads_persistent(&down, &up, 2048, 4));
+    let q4_up = drawn(GgmlType::Q4_K, 8192, 256, 3);
+    assert!(!KERNELS.reads_persistent(&down, &q4_up, 2048, 4));
+    assert!(!KERNELS.reads_persistent(&q8(259, 6144, 4), &q8(6144, 256, 5), 2048, 3));
+    assert!(!KERNELS.reads_persistent(&q8(516, 8192, 6), &q8(8192, 512, 7), 2048, 4));
+}
+
 /// The host's query or key head: normed, then its first `rope_dim` values turned as halves apart
 /// by `position` with the angles of `base`.
 fn prepared(head: &[f32], weight: &[f32], rope_dim: usize, base: f32, position: usize) -> Vec<f32> {

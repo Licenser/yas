@@ -10,7 +10,7 @@ use crate::gpu::{
 use crate::index::IndexKernels;
 use crate::rows::{RowKernels, THREADS, int, spread};
 use cudarc::driver::sys::CUfunction_attribute;
-use cudarc::driver::{CudaFunction, CudaSlice, DeviceRepr, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaFunction, CudaSlice, CudaView, DeviceRepr, LaunchConfig, PushKernelArg};
 use half::f16;
 
 /// The kernels of `kernels/qwen4.cuh`, compiled from `kernels/<architecture>/qwen4.cu` by the build
@@ -114,6 +114,10 @@ pub struct Kernels<'g> {
     ple_history: CudaFunction,
     read_up: Vec<(GgmlType, CudaFunction)>,
     write_out: Vec<(GgmlType, CudaFunction)>,
+    hyper_read_persistent: CudaFunction,
+    /// The count of the persistent read's grid barriers, which each launch leaves as a later one
+    /// reads it, then a word its warming blocks may write.
+    arrived: Buffer<u32>,
 }
 
 /// The blocks a norm of few rows spreads its rows over.
@@ -139,6 +143,39 @@ const WRITE_OUT: [(GgmlType, &str); 4] = [
 /// a block of `hyper_read_up` takes: the kernels' `MOST_COPIES` and `READ_UP_THREADS`.
 const MOST_COPIES: usize = 8;
 const READ_UP_THREADS: usize = 512;
+
+/// Warps of a block of `hyper_read_persistent` that work, its threads with the warp that waits at
+/// the grid's barriers, and the widest streams it stages: the kernel's `PERSIST_WARPS`,
+/// `PERSIST_THREADS` and `PERSIST_WIDTH`.
+const PERSIST_WARPS: usize = 16;
+const PERSIST_THREADS: usize = 32 * PERSIST_WARPS + 32;
+const PERSIST_WIDTH: usize = 8192;
+
+/// Columns of the streams a warp's step of the persistent read's down projection takes, 64 a lane:
+/// the kernel's `DOWN_STEP`.
+const DOWN_STEP: usize = 2048;
+
+/// Values of a stream a thread of `group_norm` sums in one pass, and the warps of its blocks: the
+/// kernels' `NORM_LOADS` and `NORM_WARPS`.
+const NORM_LOADS: usize = 8;
+const NORM_WARPS: usize = THREADS as usize / 32;
+
+/// A single token's hyper read: its mix, and its projection, whose values past the bottleneck are
+/// the streams' injections.
+pub struct HyperRead {
+    pub mixed: Buffer<f32>,
+    pub projected: Buffer<f32>,
+}
+
+/// The blocks of the persistent read that wait at its barriers: enough for the rows of the down
+/// projection, `PERSIST_WARPS` steps a block, for the 32 columns of the mix each takes, and for
+/// each stream's warps of norm sums.
+fn persistent_blocks(down_rows: usize, dim: usize, copies: usize) -> usize {
+    let rows = PERSIST_WARPS / (copies * dim / DOWN_STEP);
+    (down_rows.div_ceil(rows))
+        .max(dim / 32)
+        .max(copies * NORM_WARPS)
+}
 
 /// A single token's output of a mixture of experts in its parts: its shared expert's output,
 /// ungated, with the token and the weight that gate it, and its picked experts' outputs, weighted,
@@ -210,6 +247,8 @@ impl<'g> Kernels<'g> {
             write_out: (WRITE_OUT.iter())
                 .map(|&(kind, name)| load(name).map(|function| (kind, function)))
                 .collect::<Result<_, _>>()?,
+            hyper_read_persistent: load("hyper_read_persistent")?,
+            arrived: gpu.lasting_zeros(2)?,
         })
     }
 
@@ -424,6 +463,118 @@ impl<'g> Kernels<'g> {
             Ok(())
         })?;
         Ok(mixed)
+    }
+
+    /// Whether [`Kernels::hyper_read_persistent`] reads a single token's `copies` streams of `dim`
+    /// values through `down` and `up`: [`GgmlType::Q8_0`] projections the GPU multiplies a token
+    /// with in int8, streams whole steps of a warp wide that a block stages, the rows of up a
+    /// block's warps hold, and no more blocks to wait at the barriers than the GPU runs at once,
+    /// one a multiprocessor.
+    #[must_use]
+    pub fn reads_persistent(
+        &self,
+        down: &GpuMatrix,
+        up: &GpuMatrix,
+        dim: usize,
+        copies: usize,
+    ) -> bool {
+        let (width, rank) = (copies * dim, up.cols());
+        let int8 = |m: &&GpuMatrix| m.kind() == GgmlType::Q8_0 && self.gpu.takes_int8(m, 1);
+        let lanes = rank / 64;
+        [down, up].iter().all(int8)
+            && (down.cols(), up.rows()) == (width, width)
+            && down.rows() >= rank
+            && width.is_multiple_of(DOWN_STEP)
+            && width <= PERSIST_WIDTH
+            && PERSIST_WARPS.is_multiple_of(width / DOWN_STEP)
+            && dim.is_multiple_of(32)
+            && dim <= NORM_LOADS * THREADS as usize
+            && copies <= MOST_COPIES
+            && rank.is_multiple_of(128)
+            && lanes.is_power_of_two()
+            && 32 * copies * lanes <= 32 * PERSIST_WARPS
+            && rank <= 32 * PERSIST_WARPS
+            && persistent_blocks(down.rows(), dim, copies) <= self.gpu.multiprocessors() as usize
+    }
+
+    /// A single token's hyper read in one launch whose blocks wait for each other between its
+    /// steps: `streams` normed by `norm`, their int8 row through `down`, then the read through `up`,
+    /// the bits of [`Kernels::group_norm`], the down projection's product and
+    /// [`Kernels::hyper_read_up`]. The grid's spare blocks load the weights into the L2 meanwhile.
+    /// The mix's int8 row goes to `rows` where given.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When [`Kernels::reads_persistent`] refuses the projections, `norm` is not a weight a value
+    /// of `streams`, or `rows` not the mix's int8 row.
+    pub fn hyper_read_persistent(
+        &self,
+        streams: &CudaSlice<f32>,
+        norm: &CudaSlice<f32>,
+        [down, up]: [&GpuMatrix; 2],
+        dim: usize,
+        eps: f32,
+        rows: Option<&mut CudaSlice<u8>>,
+    ) -> Result<HyperRead, GpuError> {
+        let copies = streams.len() / dim;
+        assert!(
+            self.reads_persistent(down, up, dim, copies),
+            "a shape and type the blocks read"
+        );
+        assert_eq!(norm.len(), streams.len(), "a weight a value");
+        let (width, rank, down_rows) = (copies * dim, up.cols(), down.rows());
+        let blocks = persistent_blocks(down_rows, dim, copies);
+        // SAFETY: the kernel writes each value before it reads it.
+        let (mut mixed, mut projected, mut x_row, mut sums) = unsafe {
+            (
+                self.gpu.unwritten::<f32>(dim)?,
+                self.gpu.unwritten::<f32>(down_rows)?,
+                self.gpu.unwritten::<u8>(int8_row_bytes(width))?,
+                self.gpu.unwritten::<f32>(copies * NORM_WARPS)?,
+            )
+        };
+        let weights = [down.bytes(), up.bytes()];
+        let sizes = [dim, copies, rank, down_rows, blocks].map(int);
+        let mut launch = self.gpu.launcher(&self.hyper_read_persistent);
+        launch
+            .arg(streams)
+            .arg(norm)
+            .arg(&weights[0])
+            .arg(&weights[1]);
+        launch.arg(&mut projected).arg(&mut mixed);
+        let null: u64 = 0;
+        match rows {
+            Some(rows) => launch.arg(int8_rows(rows, dim, dim)),
+            None => launch.arg(&null),
+        };
+        // Each launch leaves the barrier's count ready for the next, so all launches share it.
+        launch.arg(&mut x_row).arg(&mut sums).arg(&*self.arrived);
+        for size in &sizes {
+            launch.arg(size);
+        }
+        launch.arg(&eps);
+        let config = LaunchConfig {
+            grid_dim: (self.gpu.multiprocessors(), 1, 1),
+            block_dim: (
+                u32::try_from(PERSIST_THREADS).expect("threads fit in u32"),
+                1,
+                1,
+            ),
+            shared_mem_bytes: 0,
+        };
+        let bytes = weights.iter().map(CudaView::len).sum();
+        self.gpu.timed(c"hyper_read_persistent", bytes, || {
+            // SAFETY: the blocks read the streams, the weights and what the blocks wrote before
+            // the barrier they passed; a cooperative launch runs them all at once, as the
+            // barriers need, and launches on the one stream run one after another.
+            unsafe { launch.launch_cooperative(config) }?;
+            Ok(())
+        })?;
+        Ok(HyperRead { mixed, projected })
     }
 
     /// Whether [`Kernels::hyper_write_out`] adds a single token's products with `out` to its
