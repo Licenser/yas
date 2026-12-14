@@ -336,7 +336,7 @@ pub struct Gpu {
     copies_filled: Mutex<Filled>,
     /// Page-locked memory that queued downloads copy into, kept for later ones.
     landings: Mutex<Vec<PinnedHostSlice<u8>>>,
-    /// Memory freed in single tokens' passes, for the next to take.
+    /// Memory freed in untracked passes, for the next to take.
     spare: Arc<Mutex<Spare>>,
     /// The memory of buffers that outlast passes.
     lasting: Pool,
@@ -425,8 +425,8 @@ impl Drop for Untracked<'_> {
     }
 }
 
-/// Values in GPU memory; dropped, freed, or kept for the next allocation of their size while a
-/// single token's pass runs.
+/// Values in GPU memory; dropped, freed, or kept for the next allocation of their size while an
+/// untracked pass runs.
 pub struct Buffer<T> {
     slice: ManuallyDrop<CudaSlice<T>>,
     spare: Arc<Mutex<Spare>>,
@@ -486,11 +486,11 @@ unsafe impl<'a, 'b: 'a, T> PushKernelArg<&'b mut Buffer<T>> for LaunchArgs<'a> {
     }
 }
 
-/// Memory of the work's queue freed during single tokens' passes, by size, for the allocations of
-/// the next.
+/// Memory of the work's queue freed during untracked passes, by size, for the allocations of the
+/// next.
 struct Spare {
     stream: Arc<CudaStream>,
-    /// Whether a single token's pass runs.
+    /// Whether an untracked pass runs.
     open: bool,
     /// Freed in the running pass.
     now: BTreeMap<Bytes, Vec<sys::CUdeviceptr>>,
@@ -2205,7 +2205,13 @@ impl Gpu {
         Untracked(self)
     }
 
-    /// Frees the memory kept from single tokens' passes, for a pass of many tokens to use.
+    /// Whether cudarc syncs the queues of work and copies, as it does outside [`Gpu::untracked`].
+    #[must_use]
+    pub fn tracks(&self) -> bool {
+        self.stream.context().is_event_tracking()
+    }
+
+    /// Frees the memory kept from untracked passes, for a pass of many tokens to use.
     pub fn free_spare(&self) {
         self.spare
             .lock()

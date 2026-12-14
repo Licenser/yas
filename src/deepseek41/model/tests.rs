@@ -629,6 +629,27 @@ fn single_tokens_tapped_through_graphs_give_what_their_work_queued_gives() {
     assert_eq!(bits(&captured.1), bits(&queued.1), "the same taps");
 }
 
+/// Passes of a few tokens on the GPU, its room too small for every expert, give the reference's
+/// logits after each; untracked, they stream none of the experts in memory to the GPU.
+#[test]
+fn few_tokens_beside_experts_in_memory_give_the_references_logits() {
+    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    // A routed expert of the tiny model is three BF16 matrices.
+    let expert = 3 * config.dim * config.moe.hidden * 2;
+    let room = Bytes(2 * config.moe.experts * expert);
+    let gpus = std::slice::from_ref(&gpu);
+    let readers = Readers::default();
+    let model = Model::load_within(tiny.gguf(), config, gpus, readers.into(), WHOLE, None, room);
+    let model = model.unwrap();
+    let reference = Reference::open("model.gguf");
+    let want = reference.floats("model.logits");
+    let chunks = [8, 8, 4];
+    let got = logits(&model, &tokens(&reference), &chunks);
+    assert_close(&got, &ends(&want, &chunks), 4e-6, "few tokens a pass");
+}
+
 /// On the GPU, where a chunk's earlier passes stop before the last block, a sequence taken back
 /// to a mark goes on as one that stopped there: to a mark inside a group after a detour past the
 /// window, to the earlier of two marks, and to a mark before its first token.

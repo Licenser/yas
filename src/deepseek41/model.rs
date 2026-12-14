@@ -523,6 +523,9 @@ impl<'t> Tapping<'t> {
 /// all of them run.
 const PREFETCH_TOKENS: usize = 1024;
 
+/// Passes of up to this many tokens run untracked: a single token's, and a step's with its drafts.
+const UNTRACKED_TOKENS: usize = 8;
+
 /// The share of a layer's streamed experts copied ahead of it, the hottest by the profile; the
 /// others its routes pick are copied once they are known.
 const AHEAD_SHARE: Share = Share { part: 1, whole: 2 };
@@ -1171,7 +1174,7 @@ impl<'a> Model<'a> {
             routed,
             kept,
         } = copies;
-        if tokens > 1 {
+        if tokens > UNTRACKED_TOKENS {
             gpu.free_spare();
         }
         if tokens >= PREFETCH_TOKENS {
@@ -1611,9 +1614,9 @@ impl<'a> Model<'a> {
         let mut next = None;
         let mut copies = on_gpu.copies.lock().unwrap_or_else(PoisonError::into_inner);
         self.keep_for(gpu, tokens.len(), &mut copies)?;
-        // SAFETY: a single token's pass reads kept copies once their markers are reached and
-        // copies only over them.
-        let _untracked = (tokens.len() == 1).then(|| unsafe { gpu.untracked() });
+        // SAFETY: a pass of a few tokens reads kept copies once their markers are reached, copies
+        // only over them, and streams no experts while untracked.
+        let _untracked = (tokens.len() <= UNTRACKED_TOKENS).then(|| unsafe { gpu.untracked() });
         let Copies {
             ahead: buffers,
             routed,

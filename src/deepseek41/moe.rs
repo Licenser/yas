@@ -477,6 +477,10 @@ impl<'a> Expert<'a> {
     ///
     /// The expert's memory stays until the GPU has done the copies.
     unsafe fn copied<'g>(&self, gpu: &'g Gpu) -> Result<Expert<'g>, GpuError> {
+        debug_assert!(
+            gpu.tracks(),
+            "an untracked pass copies only over kept copies"
+        );
         let [gate, up, down] = self
             .in_memory()
             .expect("an expert in memory")
@@ -1235,8 +1239,9 @@ impl<'a> Moe<'a> {
                 .or_else(|| ahead.and_then(|a| a.experts[id.0].as_ref()))
         };
         let on = |id: ExpertId| copy(id).unwrap_or(&self.experts[id.0]);
-        // A chunk's experts in memory pass through the GPU; a single token's are quicker on the host.
-        let streams = |expert: &Expert| tokens > 1 && expert.streams_to(gpu);
+        // A chunk's experts in memory pass through the GPU while the queues are tracked; a single
+        // token's are quicker on the host, and an untracked pass copies only over kept copies.
+        let streams = |expert: &Expert| tokens > 1 && gpu.tracks() && expert.streams_to(gpu);
         let (here, elsewhere): (Vec<&[Pick]>, Vec<&[Pick]>) =
             picks.chunk_by(|a, b| a.0 == b.0).partition(|group| {
                 let expert = on(group[0].0);
