@@ -62,13 +62,13 @@ fn scales(kind: GgmlType) -> &'static [usize] {
         GgmlType::Q8_0 | GgmlType::IQ2_XXS | GgmlType::IQ2_XS => &[0],
         GgmlType::Q5_K => &[0, 2],
         GgmlType::Q6_K => &[208],
-        GgmlType::IQ1_M => &[],
+        GgmlType::IQ1_M | GgmlType::MXFP4 => &[],
         other => panic!("no scales known for {other:?}"),
     }
 }
 
 /// `rows` rows of `cols` values of `kind` drawn from `rng`: floats spread over magnitudes, or
-/// random blocks whose scales lie within ±1.
+/// random blocks whose scales lie within ±1, `MXFP4`'s from 2^-8 to 1.
 fn drawn(kind: GgmlType, rows: usize, cols: usize, rng: &mut StdRng) -> Vec<u8> {
     let layout = kind.layout().unwrap();
     if layout.block == 1 {
@@ -91,6 +91,9 @@ fn drawn(kind: GgmlType, rows: usize, cols: usize, rng: &mut StdRng) -> Vec<u8> 
                 let word = word | (scale >> (4 * i) & 0xF) << 12;
                 block[at..at + 2].copy_from_slice(&word.to_le_bytes());
             }
+        }
+        if kind == GgmlType::MXFP4 {
+            block[0] = 120 + block[0] % 9;
         }
     }
     bytes
@@ -176,6 +179,7 @@ fn kind() -> impl Strategy<Value = GgmlType> {
         Just(GgmlType::IQ2_XXS),
         Just(GgmlType::IQ2_XS),
         Just(GgmlType::IQ1_M),
+        Just(GgmlType::MXFP4),
     ]
 }
 
@@ -275,6 +279,7 @@ fn chunks_of_every_int8_type_are_the_decoded_dot_products() {
         GgmlType::Q5_K,
         GgmlType::Q6_K,
         GgmlType::Q8_0,
+        GgmlType::MXFP4,
     ];
     for gpu in GPUS.iter() {
         for (kind, tokens) in kinds.into_iter().flat_map(|kind| [(kind, 20), (kind, 130)]) {
@@ -312,6 +317,7 @@ fn single_tokens_of_every_int8_type_are_int8_dot_products() {
         GgmlType::Q5_K,
         GgmlType::Q6_K,
         GgmlType::Q8_0,
+        GgmlType::MXFP4,
     ];
     // The last two rows are as wide as the kernels stage a token, and wider.
     let shapes = [(13, 256), (130, 2304), (9, 5120), (2, 8192), (3, 8448)];
@@ -347,6 +353,7 @@ fn single_tokens_of_every_int8_type_together_are_int8_dot_products() {
         GgmlType::Q5_K,
         GgmlType::Q6_K,
         GgmlType::Q8_0,
+        GgmlType::MXFP4,
     ];
     // 35 rows fill no block of 2, 4 or 8; 2,304 columns take lanes 0 to 3 a second step.
     let (count, rows, cols) = (3, 35, 2304);
@@ -388,6 +395,7 @@ fn int8_kind() -> impl Strategy<Value = GgmlType> {
         Just(GgmlType::IQ2_XXS),
         Just(GgmlType::IQ2_XS),
         Just(GgmlType::IQ1_M),
+        Just(GgmlType::MXFP4),
     ]
 }
 
@@ -813,6 +821,7 @@ fn grouped_products_are_each_matrixs_own(gpu: &Gpu, rng: &mut StdRng) {
         GgmlType::Q6_K,
         GgmlType::Q8_0,
         GgmlType::IQ2_XS,
+        GgmlType::MXFP4,
     ];
     let matrices: Vec<Vec<u8>> = (kinds.iter())
         .map(|&kind| drawn(kind, rows, cols, rng))
@@ -828,8 +837,9 @@ fn grouped_products_are_each_matrixs_own(gpu: &Gpu, rng: &mut StdRng) {
         (61, 33),
         (94, 2),
         (96, 130),
+        (226, 5),
     ];
-    let tokens = 226;
+    let tokens = 231;
     let x: Vec<f32> = (0..tokens * cols)
         .map(|_| rng.random_range(-1.0..1.0))
         .collect();

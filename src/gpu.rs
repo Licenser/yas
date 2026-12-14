@@ -76,7 +76,7 @@ const MATRIX: Modules = Modules {
 };
 
 /// The kernels of `kernels/matrix.cuh`, by the type of the matrices they read.
-const MATRIX_KERNELS: [(GgmlType, &CStr); 8] = [
+const MATRIX_KERNELS: [(GgmlType, &CStr); 9] = [
     (GgmlType::F32, c"matrix_f32"),
     (GgmlType::BF16, c"matrix_bf16"),
     (GgmlType::Q8_0, c"matrix_q8_0"),
@@ -85,6 +85,7 @@ const MATRIX_KERNELS: [(GgmlType, &CStr); 8] = [
     (GgmlType::IQ2_XXS, c"matrix_iq2_xxs"),
     (GgmlType::IQ2_XS, c"matrix_iq2_xs"),
     (GgmlType::IQ1_M, c"matrix_iq1_m"),
+    (GgmlType::MXFP4, c"matrix_mxfp4"),
 ];
 
 /// The kernels of `kernels/matrix.cuh` that multiply many tokens with float matrices in tiles,
@@ -115,7 +116,7 @@ const TILED_FROM: usize = 512;
 /// The kernels of `kernels/matrix.cuh` that multiply a chunk's tokens in int8 on the tensor cores,
 /// by the type of the matrices they read: in tiles of 128 tokens and of 32, alone and grouped, then
 /// a single token's, alone and grouped.
-const INT8_KERNELS: [(GgmlType, &CStr, &CStr, &CStr, &CStr, &CStr, &CStr); 6] = [
+const INT8_KERNELS: [(GgmlType, &CStr, &CStr, &CStr, &CStr, &CStr, &CStr); 7] = [
     (
         GgmlType::IQ2_XXS,
         c"int8_iq2_xxs",
@@ -169,6 +170,15 @@ const INT8_KERNELS: [(GgmlType, &CStr, &CStr, &CStr, &CStr, &CStr, &CStr); 6] = 
         c"int8_grouped_q8_0_128",
         c"int8_q8_0_1",
         c"int8_grouped_q8_0_1",
+    ),
+    (
+        GgmlType::MXFP4,
+        c"int8_mxfp4",
+        c"int8_mxfp4_32",
+        c"int8_grouped_mxfp4",
+        c"int8_grouped_mxfp4_128",
+        c"int8_mxfp4_1",
+        c"int8_grouped_mxfp4_1",
     ),
 ];
 
@@ -244,7 +254,7 @@ const AMPERE_CAPABILITY: i32 = 8;
 /// the `ROWS` of the type's levels in `kernels/matrix.cuh`.
 const fn single_int8_rows(kind: GgmlType) -> u32 {
     match kind {
-        GgmlType::Q6_K | GgmlType::Q8_0 => 1,
+        GgmlType::Q6_K | GgmlType::Q8_0 | GgmlType::MXFP4 => 1,
         GgmlType::Q5_K => 4,
         _ => 8,
     }

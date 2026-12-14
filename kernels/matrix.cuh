@@ -477,6 +477,44 @@ extern "C" __global__ void FOUR_BLOCKS matrix_iq1_m(const BlockIQ1_M* w, const f
         row, x, out, rows, cols, tokens);
 }
 
+// 32 values: an E8M0 exponent, then each value's 4-bit code, values `j` and `j + 16` in byte `j`'s nibbles.
+struct BlockMXFP4 {
+    uint8_t e;
+    uint8_t qs[16];
+};
+static_assert(sizeof(BlockMXFP4) == 17, "an MXFP4 block is 17 bytes");
+
+// The scale of MXFP4's levels, 2^(e - 128), from its E8M0 exponent `e`; subnormal below 2.
+__device__ __forceinline__ float e8m0_half(uint32_t e) {
+    return __uint_as_float(e < 2 ? 0x00200000u << e : (e - 1) << 23);
+}
+
+// MXFP4's level of the 4-bit `code`: twice an E2M1 value, the sign in bit 3.
+__device__ __forceinline__ int mxfp4_level(uint32_t code) {
+    const int magnitude = static_cast<int>(__byte_perm(0x03020100u, 0x0C080604u, code) & 0xFF);
+    return code & 8 ? -magnitude : magnitude;
+}
+
+extern "C" __global__ void FOUR_BLOCKS matrix_mxfp4(const BlockMXFP4* w, const float* x, float* out, int rows,
+                                                    int cols, int tokens) {
+    const int row = warp_row();
+    if (row >= rows) {
+        return;
+    }
+    const BlockMXFP4* blocks = w + static_cast<size_t>(row) * (cols / 32);
+    products<8>(
+        [=](int col, float (&run)[8]) {
+            const BlockMXFP4& block = blocks[col / 32];
+            const int v = col % 32, shift = v < 16 ? 0 : 4;
+            const float d = e8m0_half(block.e);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                run[k] = d * mxfp4_level((block.qs[v % 16 + k] >> shift) & 0xF);
+            }
+        },
+        row, x, out, rows, cols, tokens);
+}
+
 // Int8 products of a chunk's tokens on the tensor cores, for GPUs of compute capability 8 and later.
 
 // Bytes of a token's row of int8 values: `cols` values, then a scale and a sum for each 32 of them.
@@ -959,6 +997,53 @@ struct Q8_0Levels {
     }
 };
 
+// The levels of eight MXFP4 codes, a byte of `codes` holding two: its low nibbles' levels to `low`, its high
+// nibbles' to `high`, each in the bytes' order.
+__device__ __forceinline__ void mxfp4_levels(uint32_t codes, int& low, int& high) {
+    // A selector nibble's bit 3 takes the byte from the negative levels.
+    const uint32_t signs = 0x32103210u | ((codes & 0x88888888u) >> 1);
+    uint32_t pairs[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const uint32_t two = codes >> (16 * i);
+        const uint32_t positive = __byte_perm(0x03020100u, 0x0C080604u, two);
+        const uint32_t negative = __byte_perm(0xFDFEFF00u, 0xF4F8FAFCu, two);
+        pairs[i] = __byte_perm(positive, negative, signs >> (16 * i));
+    }
+    low = static_cast<int>(__byte_perm(pairs[0], pairs[1], 0x6420));
+    high = static_cast<int>(__byte_perm(pairs[0], pairs[1], 0x7531));
+}
+
+// MXFP4's levels are its codes' doubled E2M1 values, with a power of two to each block of 32.
+struct Mxfp4Levels {
+    using Block = BlockMXFP4;
+    static constexpr int VALUES = 32;
+    static constexpr int SCALE = 32;
+    static constexpr bool MINIMUMS = false;
+    // A warp a block: single tokens run faster than with eight.
+    static constexpr int ROWS = 1;
+    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&)[2]) {
+        // Two blocks are 34 bytes, 2-aligned as rows are whole 68 bytes; the nine aligned words from below them
+        // end within the row, whose last pair starts 2 past a word.
+        const uint8_t* at = reinterpret_cast<const uint8_t*>(blocks + col / 32);
+        const uint32_t misaligned = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(at) & 2);
+        const uint32_t* words = reinterpret_cast<const uint32_t*>(at - misaligned);
+        uint32_t w[9];
+#pragma unroll
+        for (int k = 0; k < 9; ++k) {
+            w[k] = words[k];
+        }
+        const uint32_t shift = 8 * misaligned;
+        d[0] = e8m0_half((w[0] >> shift) & 0xFF);
+        d[1] = e8m0_half((w[4] >> (shift + 8)) & 0xFF);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            mxfp4_levels(__funnelshift_rc(w[i], w[i + 1], shift + 8), q[i], q[4 + i]);
+            mxfp4_levels(__funnelshift_rc(w[4 + i], w[5 + i], shift + 16), q[8 + i], q[12 + i]);
+        }
+    }
+};
+
 // The widest token row the single-token int8 kernels stage in shared memory.
 constexpr int STAGED_COLS = 8192;
 
@@ -1209,6 +1294,7 @@ SINGLE_PRODUCTS(iq1_m, Iq1MLevels)
 SINGLE_PRODUCTS(q5_k, Q5KLevels)
 SINGLE_PRODUCTS(q6_k, Q6KLevels)
 SINGLE_PRODUCTS(q8_0, Q8_0Levels)
+SINGLE_PRODUCTS(mxfp4, Mxfp4Levels)
 
 // The int8 kernels of several tokens on the tensor cores of `Arch`. Each tile of the grouped kernels is three ints:
 // the matrix of `matrices`, its first token and its count; token `i` reads int8 row `x_rows[i]` of `x`, or row `i`
