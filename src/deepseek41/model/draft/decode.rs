@@ -252,8 +252,9 @@ impl<'d, 'a> Drafting<'d, 'a> {
         ahead.logits[row * vocab..(row + 1) * vocab].to_vec()
     }
 
-    /// Takes the drafts the sampler passed over out of `sequence` in `model`: back to the step's
-    /// mark, then the tokens it picked read again.
+    /// Takes the drafts the sampler passed over out of `sequence` in `model`: the step's pass cut
+    /// back after the tokens it picked, or where the model cannot, back to the step's mark and
+    /// those tokens read again.
     ///
     /// # Panics
     ///
@@ -263,13 +264,18 @@ impl<'d, 'a> Drafting<'d, 'a> {
             return;
         };
         if ahead.taken < ahead.fed.len() {
-            let back = model.rewind(sequence, ahead.at);
-            assert_eq!(
-                back.expect("the GPU copies the mark back"),
-                Some(ahead.at),
-                "the step's mark"
-            );
-            model.forward(&ahead.fed[..ahead.taken], sequence);
+            let picked = &ahead.fed[..ahead.taken];
+            let to = Position(ahead.at.0 + u32::try_from(ahead.taken).expect("blocks fit in u32"));
+            let cut = model.cut(sequence, to, picked);
+            if !cut.expect("the GPU copies the keys back") {
+                let back = model.rewind(sequence, ahead.at);
+                assert_eq!(
+                    back.expect("the GPU copies the mark back"),
+                    Some(ahead.at),
+                    "the step's mark"
+                );
+                model.forward(picked, sequence);
+            }
         }
         if ahead.marked {
             model.unmark(sequence, ahead.at);

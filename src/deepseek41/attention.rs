@@ -109,6 +109,8 @@ pub struct Memory {
     compressed: Vec<Option<CompressedKeys>>,
     /// The same keys on the GPU that runs attention, once it has.
     gpu: Option<gpu::GpuKeys>,
+    /// Whether the next pass keeps the rows it joins to the unfinished groups, for a cut.
+    keep: bool,
 }
 
 /// The keys a compressing layer has written for a sequence, a row per group, and the group it is
@@ -173,6 +175,7 @@ impl Memory {
             windows: vec![Window::new(&config.attention); config.layers.len()],
             compressed: compressed.collect(),
             gpu: None,
+            keep: false,
         }
     }
 }
@@ -199,6 +202,51 @@ impl Memory {
             windows: self.windows.clone(),
             compressed: compressed.collect(),
         }))
+    }
+
+    /// Has the next passes keep the rows they join to the unfinished groups, for
+    /// [`Memory::cut`], or not.
+    pub fn keep_recent(&mut self, keep: bool) {
+        self.keep = keep;
+    }
+
+    /// Takes the memory back from `next` to `to`, inside the pass it read last after `mark`, on
+    /// `gpu`, the GPU that runs attention, keeping what that pass wrote before `to`; gives whether
+    /// it could, the memory left as it is when it could not: its keys on the host, the pass's
+    /// rows not kept, or the mark more than a window back.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot copy the keys back.
+    ///
+    /// # Panics
+    ///
+    /// When `to` lies outside `at..=next`.
+    pub fn cut(
+        &mut self,
+        mark: &Mark,
+        (at, to, next): (Position, Position, Position),
+        config: &Config,
+        gpu: Option<&Gpu>,
+    ) -> Result<bool, GpuError> {
+        assert!(at <= to && to <= next, "a cut inside the last pass");
+        let (Marked::Gpu(marked), Some(keys), Some(gpu)) = (&mark.0, self.gpu.as_mut(), gpu) else {
+            return Ok(false);
+        };
+        if (next.0 - at.0) as usize > config.attention.window {
+            return Ok(false);
+        }
+        let ratios: Vec<Option<usize>> = (config.layers.iter())
+            .map(|layer| match layer.attention {
+                config::Attention::Compressed {
+                    ratio,
+                    compresses: true,
+                    ..
+                } => Some(ratio),
+                _ => None,
+            })
+            .collect();
+        keys.cut(gpu, marked, (to, next), &ratios, config.attention.head_dim)
     }
 
     /// Takes the memory back to `mark`, which it made and has grown from since; on `gpu`, the GPU

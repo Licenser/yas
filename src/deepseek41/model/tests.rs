@@ -636,6 +636,43 @@ fn a_sequence_on_the_gpu_goes_on_from_a_mark_as_one_that_stopped_there() {
     }
 }
 
+/// A sequence on the GPU cut back inside the pass it read after a mark goes on as one that read
+/// up to the cut: cuts inside a group, at a group's end and at the mark; a cut past the window
+/// leaves the sequence as it is.
+#[test]
+fn a_sequence_on_the_gpu_cut_inside_its_last_pass_goes_on_as_one_that_read_up_to_the_cut() {
+    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
+    let tiny = Reference::open("tiny.gguf");
+    let (gpus, readers) = (std::slice::from_ref(&gpu), Readers::default());
+    let pass = TokenCount(4);
+    let model = Model::load(tiny.gguf(), tiny.config(), gpus, readers, pass, None).unwrap();
+    let tokens = tokens(&Reference::open("model.gguf"));
+    let position = |at: usize| Position(u32::try_from(at).unwrap());
+    for (at, read, to) in [(7, 4, 9), (7, 4, 8), (10, 3, 10), (5, 4, 8), (12, 2, 13)] {
+        let mut sequence = model.sequence();
+        model.forward(&tokens[..at], &mut sequence);
+        assert!(model.mark(&mut sequence).unwrap());
+        model.forward(&tokens[at..at + read], &mut sequence);
+        let cut = model.cut(&mut sequence, position(to), &tokens[at..to]);
+        assert!(cut.unwrap(), "{at} {read} {to}");
+        let went = model.forward(&tokens[to..], &mut sequence);
+        let chunks = [at, to - at, TOKENS - to].into_iter().filter(|c| *c > 0);
+        let straight = logits(&model, &tokens, &chunks.collect::<Vec<_>>());
+        let straight = bits(&straight[straight.len() - model.vocab()..]);
+        assert_eq!(bits(&went), straight, "{at} {read} {to}");
+    }
+    let mut sequence = model.sequence();
+    model.forward(&tokens[..7], &mut sequence);
+    model.mark(&mut sequence).unwrap();
+    model.forward(&tokens[7..13], &mut sequence);
+    assert!(
+        !model
+            .cut(&mut sequence, position(9), &tokens[7..9])
+            .unwrap()
+    );
+    assert_eq!(sequence.next(), position(13), "left as it is");
+}
+
 /// A model on the GPU counts each layer's picks of the tokens the layer runs: a single token's as
 /// `SINGLE` each, and of a longer pass those of the last tokens the layer reaches.
 #[test]

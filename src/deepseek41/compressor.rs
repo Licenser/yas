@@ -14,6 +14,7 @@ use crate::tokens::Position;
 use crate::weights::Weights;
 use cudarc::driver::CudaSlice;
 use std::iter;
+use std::ops::Range;
 use std::sync::OnceLock;
 
 /// The weights of one layer's compressor.
@@ -72,6 +73,67 @@ impl GpuPending {
     pub fn copy_from(&mut self, gpu: &Gpu, other: &Self) -> Result<(), GpuError> {
         gpu.copy_into(&other.keys.slice(..), &mut self.keys.slice_mut(..))?;
         gpu.copy_into(&other.scores.slice(..), &mut self.scores.slice_mut(..))
+    }
+}
+
+/// The rows of keys and scores a pass on a GPU joined to a layer's unfinished group, from the
+/// group's first position on, kept to take the group back to any position of the pass.
+#[derive(Clone, Debug)]
+pub struct GpuRecent {
+    from: Position,
+    keys: Buffer<f32>,
+    scores: Buffer<f32>,
+}
+
+impl GpuPending {
+    /// Where in `recent`, the rows a layer's last pass joined to its groups of `ratio`, the
+    /// group's rows before `to` lie, when they all do.
+    fn rows_before(
+        &self,
+        recent: Option<&GpuRecent>,
+        to: Position,
+        ratio: usize,
+    ) -> Option<Range<usize>> {
+        let (held, width) = (to.0 as usize % ratio, self.keys.len() / ratio);
+        let recent = recent?;
+        let first = (to.0 as usize - held).checked_sub(recent.from.0 as usize)?;
+        let rows = (first * width)..((first + held) * width);
+        (rows.end <= recent.keys.len()).then_some(rows)
+    }
+
+    /// Whether [`GpuPending::take_back`] can take the group back to `to` from `recent`.
+    #[must_use]
+    pub fn can_take_back(&self, recent: Option<&GpuRecent>, to: Position, ratio: usize) -> bool {
+        (to.0 as usize).is_multiple_of(ratio) || self.rows_before(recent, to, ratio).is_some()
+    }
+
+    /// Takes the group back to where it stood before `to`, from `recent`, the rows a layer's last
+    /// pass joined to its groups of `ratio`; gives whether `recent` holds the group's rows before
+    /// `to`, the group left as it is when it does not.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot copy them.
+    pub fn take_back(
+        &mut self,
+        gpu: &Gpu,
+        recent: Option<&GpuRecent>,
+        to: Position,
+        ratio: usize,
+    ) -> Result<bool, GpuError> {
+        if (to.0 as usize).is_multiple_of(ratio) {
+            return Ok(true);
+        }
+        let (Some(rows), Some(recent)) = (self.rows_before(recent, to, ratio), recent) else {
+            return Ok(false);
+        };
+        let held = 0..rows.len();
+        gpu.copy_into(
+            &recent.keys.slice(rows.clone()),
+            &mut self.keys.slice_mut(held.clone()),
+        )?;
+        gpu.copy_into(&recent.scores.slice(rows), &mut self.scores.slice_mut(held))?;
+        Ok(true)
     }
 }
 
@@ -168,7 +230,8 @@ impl<'a> Compressor<'a> {
     }
 
     /// [`Compressor::compress`] for the tokens of `x` on the GPU of `kernels`; gives the groups
-    /// they complete, when they complete any.
+    /// they complete, when they complete any, and, when `keep` asks and groups hold more than one
+    /// token, the rows they joined to the unfinished group.
     ///
     /// # Errors
     ///
@@ -183,7 +246,8 @@ impl<'a> Compressor<'a> {
         x: &CudaSlice<f32>,
         start: Position,
         pending: &mut GpuPending,
-    ) -> Result<Option<GpuGroups>, GpuError> {
+        keep: bool,
+    ) -> Result<(Option<GpuGroups>, Option<GpuRecent>), GpuError> {
         let gpu = kernels.gpu;
         let (dim, width) = (self.weights.kv.cols(), self.weights.kv.rows());
         let ratio = self.ratio as usize;
@@ -218,17 +282,23 @@ impl<'a> Compressor<'a> {
                 )?;
             }
         }
+        let from = Position(start.0 - u32::try_from(held).expect("groups fit in u32"));
+        let recent = |keys, scores| (keep && ratio > 1).then_some(GpuRecent { from, keys, scores });
         if groups == 0 {
-            return Ok(None);
+            let scores = scores.expect("a group of more than one token has scores");
+            return Ok((None, recent(keys, scores)));
         }
-        let mut latents = match &scores {
-            Some(scores) => kernels.pool_groups(
-                &keys.slice(..done * width),
-                &scores.slice(..done * width),
-                width,
-                ratio,
-            )?,
-            None if ratio == 1 => keys,
+        let (mut latents, recent) = match scores {
+            Some(scores) => {
+                let latents = kernels.pool_groups(
+                    &keys.slice(..done * width),
+                    &scores.slice(..done * width),
+                    width,
+                    ratio,
+                )?;
+                (latents, recent(keys, scores))
+            }
+            None if ratio == 1 => (keys, None),
             None => panic!("a group of more than one token has scores"),
         };
         let norm = match self.norm_on_gpu.get() {
@@ -246,11 +316,12 @@ impl<'a> Compressor<'a> {
         let rotations = gpu.upload(&self.rope.table_at(positions))?;
         kernels.rope_rows(&mut keys, &rotations, width, self.rope_dim, Turn::Forward)?;
         kernels.fp4_rows(&mut keys, true)?;
-        Ok(Some(GpuGroups {
+        let groups = GpuGroups {
             latents,
             keys,
             first,
-        }))
+        };
+        Ok((Some(groups), recent))
     }
 
     /// The matrices the compressor multiplies with.

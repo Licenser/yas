@@ -993,6 +993,9 @@ impl Sequence {
 /// How many marks a sequence keeps: its latest.
 const MARKS: usize = 3;
 
+/// The most tokens a pass after a mark reads for [`Model::cut`] to take it back.
+pub const KEPT_TOKENS: usize = 16;
+
 /// What a sequence held between two chunks, with `at` the position of its next token.
 #[derive(Clone, Debug)]
 struct Mark {
@@ -1369,6 +1372,42 @@ impl<'a> Model<'a> {
             lookback,
             memory,
         });
+        Ok(true)
+    }
+
+    /// Takes `sequence` back to `to`, inside the pass it read last after its latest mark, keeping
+    /// what that pass wrote before `to`, without reading `kept`, the tokens from the mark to `to`,
+    /// again; gives whether it could, the sequence left as it is when it could not: a pass of more
+    /// than [`KEPT_TOKENS`] tokens, a mark more than a window back, or keys on the host.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot copy the keys back; the sequence is then of no use.
+    ///
+    /// # Panics
+    ///
+    /// When `to` lies outside the tokens read since the latest mark, or `kept` is not as long as
+    /// the tokens before it.
+    pub fn cut(
+        &self,
+        sequence: &mut Sequence,
+        to: Position,
+        kept: &[TokenId],
+    ) -> Result<bool, GpuError> {
+        let Some(mark) = sequence.marks.last() else {
+            return Ok(false);
+        };
+        assert_eq!(kept.len(), (to.0 - mark.at.0) as usize, "the tokens kept");
+        let positions = (mark.at, to, sequence.next);
+        let memory = &mut sequence.memory;
+        if !memory.cut(&mark.memory, positions, &self.config, self.gpu())? {
+            return Ok(false);
+        }
+        sequence.lookback.clone_from(&mark.lookback);
+        if let Some(ngrams) = &self.ngrams {
+            ngrams.follow(kept, &mut sequence.lookback);
+        }
+        sequence.next = to;
         Ok(true)
     }
 
@@ -1815,6 +1854,9 @@ impl<'a> Model<'a> {
             .ngrams
             .as_ref()
             .map(|n| n.hash(tokens, &mut sequence.lookback));
+        // A short pass right after a mark keeps what a cut takes its groups back from.
+        let marked = (sequence.marks.last()).is_some_and(|mark| mark.at == sequence.next);
+        (sequence.memory).keep_recent(marked && tokens.len() <= KEPT_TOKENS);
         let x = match &self.on_gpu {
             Some(on_gpu) => {
                 // A single token's layers ask the crew for their host experts in quick succession.

@@ -5,7 +5,7 @@
 mod tests;
 
 use super::{Attention, Memory, Window};
-use crate::deepseek41::compressor::GpuPending;
+use crate::deepseek41::compressor::{Compressor, GpuPending, GpuRecent};
 use crate::deepseek41::config::{self, AttentionSizes, Config};
 use crate::deepseek41::indexer::GpuLists;
 use crate::deepseek41::kernels::{
@@ -41,6 +41,21 @@ struct Compressed {
     /// What indexers read.
     index_keys: Rows<f32>,
     pending: GpuPending,
+    /// The rows the last pass joined to the unfinished group, when it kept them.
+    recent: Option<GpuRecent>,
+}
+
+impl Compressed {
+    /// Empty rows in the forms the kernels of `kernels` read for heads of `heads`, and an empty
+    /// group for `compressor`.
+    fn new(kernels: &Kernels, heads: Heads, compressor: &Compressor) -> Result<Self, GpuError> {
+        Ok(Self {
+            keys: Keys::new(kernels, heads)?,
+            index_keys: Rows::new(kernels.gpu)?,
+            pending: compressor.pending_on(kernels.gpu)?,
+            recent: None,
+        })
+    }
 }
 
 /// What a sequence's keys on a GPU held between two chunks, in memory that outlasts passes: the
@@ -286,6 +301,59 @@ impl GpuKeys {
         })
     }
 
+    /// Takes the keys back from `next` to `to`, both after `mark`: the window's slots of the
+    /// positions from `to` on as the mark holds them, and each compressing layer, its groups of
+    /// `ratios[layer]` keys `head_dim` wide, to the groups before `to` and the unfinished group
+    /// from the rows its last pass kept. Gives whether every layer kept them, the keys left as
+    /// they are when one did not.
+    pub(super) fn cut(
+        &mut self,
+        gpu: &Gpu,
+        mark: &GpuMark,
+        (to, next): (Position, Position),
+        ratios: &[Option<usize>],
+        head_dim: usize,
+    ) -> Result<bool, GpuError> {
+        let layers = || self.compressed.iter().zip(ratios);
+        let kept = layers().all(|(layer, ratio)| match (layer, ratio) {
+            (Some(layer), Some(ratio)) => {
+                (layer.pending).can_take_back(layer.recent.as_ref(), to, *ratio)
+            }
+            _ => true,
+        });
+        if !kept {
+            return Ok(false);
+        }
+        let (count, mut start) = ((next.0 - to.0) as usize, 0);
+        for ring in &mut self.rings {
+            let slots = ring.len() / head_dim;
+            assert!(count <= slots, "a cut within the window");
+            // The slots of the cut positions, a run to the ring's end and one from its start.
+            let first = to.0 as usize % slots;
+            let runs = [
+                (first, count.min(slots - first)),
+                (0, count.saturating_sub(slots - first)),
+            ];
+            for (slot, slots) in runs.into_iter().filter(|run| run.1 > 0) {
+                let values = (slot * head_dim)..((slot + slots) * head_dim);
+                let marked = (start + values.start)..(start + values.end);
+                gpu.copy_into(&mark.rings.slice(marked), &mut ring.slice_mut(values))?;
+            }
+            start += ring.len();
+        }
+        for (layer, ratio) in self.compressed.iter_mut().zip(ratios) {
+            if let (Some(layer), Some(ratio)) = (layer, ratio) {
+                let (groups, rows) = (to.0 as usize / ratio, layer.keys.len() / head_dim);
+                let index_width = layer.index_keys.len.checked_div(rows).unwrap_or(0);
+                layer.keys.truncate(groups * head_dim);
+                layer.index_keys.len = groups * index_width;
+                let taken = (layer.pending).take_back(gpu, layer.recent.as_ref(), to, *ratio)?;
+                assert!(taken, "the rows checked above");
+            }
+        }
+        Ok(true)
+    }
+
     /// Takes the keys back to `mark`, which they have grown from.
     pub(super) fn rewind(&mut self, gpu: &Gpu, mark: &GpuMark) -> Result<(), GpuError> {
         let mut start = 0;
@@ -428,6 +496,7 @@ impl Attention<'_> {
         kernels.rope_rows(&mut keys, rotations, head_dim, rope_dim, Turn::Forward)?;
         kernels.fp8_rows(&mut keys)?;
 
+        let keep = memory.keep;
         if memory.gpu.is_none() {
             memory.gpu = Some(GpuKeys::new(gpu, &memory.windows)?);
         }
@@ -435,17 +504,15 @@ impl Attention<'_> {
         let reaching = self.reach.as_ref();
         if let Some(reach) = reaching {
             if let Some(compressor) = &reach.compressor {
-                if on_gpu.compressed[self.layer].is_none() {
-                    on_gpu.compressed[self.layer] = Some(Compressed {
-                        keys: Keys::new(kernels, shape)?,
-                        index_keys: Rows::new(gpu)?,
-                        pending: compressor.pending_on(gpu)?,
-                    });
-                }
-                let cache = on_gpu.compressed[self.layer].as_mut().expect("made above");
-                if let Some(groups) =
-                    compressor.compress_on_gpu(kernels, x, start, &mut cache.pending)?
-                {
+                let cache = match &mut on_gpu.compressed[self.layer] {
+                    Some(cache) => cache,
+                    empty => empty.insert(Compressed::new(kernels, shape, compressor)?),
+                };
+                let pending = &mut cache.pending;
+                let (groups, recent) =
+                    compressor.compress_on_gpu(kernels, x, start, pending, keep)?;
+                cache.recent = recent;
+                if let Some(groups) = groups {
                     cache.keys.append(kernels, &groups.keys)?;
                     let indexer = reach.indexer.as_ref().expect("layers that compress index");
                     let index_keys = indexer.keys_on_gpu(kernels, &groups.latents, groups.first)?;

@@ -131,6 +131,22 @@ impl NgramHash {
         usize::try_from(ends.max().unwrap_or(0)).expect("rows are non-negative")
     }
 
+    /// Moves `lookback` on past `tokens`, as [`NgramHash::hash`] does.
+    pub fn follow(&self, tokens: &[TokenId], lookback: &mut Lookback) {
+        for token in tokens {
+            self.push(lookback, i64::from(self.tables.token_map[token.0 as usize]));
+        }
+    }
+
+    /// Adds `id` to `lookback` as the newest, keeping the ids of the longest n-gram's earlier
+    /// tokens.
+    fn push(&self, lookback: &mut Lookback, id: i64) {
+        lookback.0.push(id);
+        if lookback.0.len() == self.max_ngram {
+            lookback.0.remove(0);
+        }
+    }
+
     /// The rows of the n-grams that end at each of `tokens`, which follow those in `lookback`;
     /// the tokens join `lookback`.
     ///
@@ -155,10 +171,7 @@ impl NgramHash {
                 let out = (layer * tokens.len() + t) * cols;
                 self.rows_of(layer, &ngram, &mut rows[out..out + cols]);
             }
-            lookback.0.push(ngram[0]);
-            if lookback.0.len() == self.max_ngram {
-                lookback.0.remove(0);
-            }
+            self.push(lookback, ngram[0]);
         }
         Hashes {
             rows,
