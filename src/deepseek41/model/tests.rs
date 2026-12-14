@@ -629,6 +629,25 @@ fn single_tokens_tapped_through_graphs_give_what_their_work_queued_gives() {
     assert_eq!(bits(&captured.1), bits(&queued.1), "the same taps");
 }
 
+/// Passes of a few tokens on the GPU, of changing sizes, that tap each token capture each block's
+/// work up to its routes into a graph, and give the logits and taps of that work queued directly.
+#[test]
+fn few_tokens_tapped_through_graphs_give_what_their_work_queued_gives() {
+    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
+    let tiny = Reference::open("tiny.gguf");
+    let (gpus, readers) = (std::slice::from_ref(&gpu), Readers::default());
+    let pass = TokenCount(4);
+    let model = Model::load(tiny.gguf(), tiny.config(), gpus, readers, pass, None).unwrap();
+    let tokens = tokens(&Reference::open("model.gguf"));
+    let chunks = [3, 2, 4, 3, 4, 4];
+    let captured = tapped(&model, &tokens, &chunks, Rows::Each, 4);
+    assert!(format!("{model:?}").contains("captured: true"), "captured");
+    gpu.set_captures(false);
+    let queued = tapped(&model, &tokens, &chunks, Rows::Each, 4);
+    assert_eq!(bits(&captured.0), bits(&queued.0), "the same logits");
+    assert_eq!(bits(&captured.1), bits(&queued.1), "the same taps");
+}
+
 /// Passes of a few tokens on the GPU, its room too small for every expert, give the reference's
 /// logits after each; untracked, they stream none of the experts in memory to the GPU.
 #[test]

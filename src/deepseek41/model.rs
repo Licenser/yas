@@ -78,7 +78,7 @@ struct OnGpu<'a> {
     norm: Buffer<f32>,
     eps: f32,
     copies: Mutex<Copies<'a>>,
-    /// Per block, its work up to its routes for a single token, captured.
+    /// Per block, its work up to its routes for a pass of a few tokens, captured.
     graphs: Mutex<Vec<Graph>>,
 }
 
@@ -523,7 +523,8 @@ impl<'t> Tapping<'t> {
 /// all of them run.
 const PREFETCH_TOKENS: usize = 1024;
 
-/// Passes of up to this many tokens run untracked: a single token's, and a step's with its drafts.
+/// Passes of up to this many tokens run untracked and through graphs: a single token's, and a
+/// step's with its drafts.
 const UNTRACKED_TOKENS: usize = 8;
 
 /// The share of a layer's streamed experts copied ahead of it, the hottest by the profile; the
@@ -1624,8 +1625,7 @@ impl<'a> Model<'a> {
         } = &mut *copies;
         let (mut done, lane) = done(copies_kept.as_mut())?;
         let mut looked_up = LookedUp::new(gpu, &self.blocks, hashes, lane);
-        // Picks are read between two blocks, where the next block's capture has replaced them.
-        let captures = tokens.len() == 1 && ahead == 0 && tapping.picks_none() && gpu.captures();
+        let captures = self.captures(gpu, tokens.len(), ahead, tapping);
         let mut layers = Layers::new(on_gpu, &self.blocks, captures, tapping.layers());
         for (i, (block, [attention_norm, _])) in self.blocks.iter().zip(&on_gpu.norms).enumerate() {
             let tail = reaching(&self.config, block.layer, ahead);
@@ -1703,6 +1703,19 @@ impl<'a> Model<'a> {
         let x = expand_and_collapse(kernels, output, &mut streams, &coefficients, norm, eps)?;
         let mut x = gpu.download(&x)?;
         Ok(x.split_off(rows.first(kept) * self.config.dim))
+    }
+
+    /// Whether a pass of `tokens` tokens on `gpu`, `ahead` more of the prompt after them, captures
+    /// each block's work up to its routes into a graph.
+    fn captures(&self, gpu: &Gpu, tokens: usize, ahead: usize, tapping: &Tapping) -> bool {
+        // Picks are read between two blocks, where the next block's capture has replaced them; a
+        // block's capture runs every token of the pass, so each block must reach them all.
+        let reached = |block: &Block| reaching(&self.config, block.layer, ahead) >= tokens;
+        tokens <= UNTRACKED_TOKENS
+            && ahead == 0
+            && self.blocks.iter().all(reached)
+            && tapping.picks_none()
+            && gpu.captures()
     }
 
     /// On the GPU of `kernels`, each of `tokens`' embedding in each copy of its stream.
