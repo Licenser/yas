@@ -19,7 +19,7 @@ use crate::deepseek41::load::{LoadError, Loader};
 use crate::deepseek41::moe::ExpertId;
 use crate::deepseek41::profile::Profile;
 use crate::gguf::{Gguf, Metadata, MetadataError};
-use crate::gpu::{Gpu, GpuError};
+use crate::gpu::{Buffer, Gpu, GpuError};
 use crate::matrix::Matrix;
 use crate::ops::{dot, rms_norm};
 use crate::tokens::{Position, TokenId};
@@ -146,12 +146,35 @@ pub struct Handout<'h> {
 
 /// A draft block: the tokens the stages guess after the token the backbone picked, each with its
 /// logits and a score whose sigmoid is the chance the drafter gives it.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Draft {
     pub tokens: Vec<TokenId>,
-    /// A row of logits a token.
-    pub logits: Vec<f32>,
+    logits: Logits,
     pub confidence: Vec<f32>,
+}
+
+/// A row of logits a token, where the drafter left them.
+#[derive(Debug)]
+enum Logits {
+    Host(Vec<f32>),
+    Gpu(Buffer<f32>),
+}
+
+impl Draft {
+    /// A row of logits a token.
+    ///
+    /// # Panics
+    ///
+    /// When the GPU that holds them cannot give them.
+    #[must_use]
+    pub fn logits(&self) -> Vec<f32> {
+        match &self.logits {
+            Logits::Host(logits) => logits.clone(),
+            Logits::Gpu(logits) => {
+                (logits.stream().clone_dtoh(&**logits)).expect("the GPU gives the draft's logits")
+            }
+        }
+    }
 }
 
 impl DraftSettings {
@@ -804,7 +827,7 @@ fn markov(weights: &DraftWeights, anchor: TokenId, x: &[f32], mut logits: Vec<f3
     }
     Draft {
         tokens,
-        logits,
+        logits: Logits::Host(logits),
         confidence,
     }
 }
@@ -846,7 +869,7 @@ fn markov_on_gpu(
     }
     Ok(Draft {
         tokens,
-        logits: gpu.download(&logits)?,
+        logits: Logits::Gpu(logits),
         confidence,
     })
 }

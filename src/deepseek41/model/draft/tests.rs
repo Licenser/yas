@@ -84,7 +84,7 @@ fn stages_draft_what_the_reference_drafts() {
         .flat_map(|draft| draft[1..].to_vec())
         .collect();
     assert_eq!(tokens, want);
-    let logits: Vec<f32> = got.iter().flat_map(|d| d.logits.iter().copied()).collect();
+    let logits: Vec<f32> = got.iter().flat_map(Draft::logits).collect();
     assert_close(&logits, &reference.floats("draft.logits"), 4e-6, "logits");
     let confidence: Vec<f32> = got
         .iter()
@@ -101,7 +101,7 @@ fn stages_draft_what_the_reference_drafts() {
     let bits = |drafts: &[Draft]| -> Vec<u32> {
         drafts
             .iter()
-            .flat_map(|d| d.logits.iter().map(|l| l.to_bits()))
+            .flat_map(|d| d.logits().into_iter().map(f32::to_bits))
             .collect()
     };
     assert_eq!(bits(&prefilled), bits(&got[got.len() - prefilled.len()..]));
@@ -138,12 +138,7 @@ fn a_drafter_on_a_card_drafts_as_in_memory() {
             .collect::<Vec<_>>()
     };
     assert_eq!(tokens(&got), tokens(&want));
-    let logits = |drafts: &[Draft]| {
-        drafts
-            .iter()
-            .flat_map(|d| d.logits.clone())
-            .collect::<Vec<_>>()
-    };
+    let logits = |drafts: &[Draft]| drafts.iter().flat_map(Draft::logits).collect::<Vec<_>>();
     assert_close(&logits(&got), &logits(&want), 4e-6, "logits");
 }
 
@@ -188,12 +183,7 @@ fn a_drafter_beside_the_model_on_its_gpu_drafts_as_in_memory() {
             .collect::<Vec<_>>()
     };
     assert_eq!(tokens(&got), tokens(&want));
-    let logits = |drafts: &[Draft]| {
-        drafts
-            .iter()
-            .flat_map(|d| d.logits.clone())
-            .collect::<Vec<_>>()
-    };
+    let logits = |drafts: &[Draft]| drafts.iter().flat_map(Draft::logits).collect::<Vec<_>>();
     assert_close(&logits(&got), &logits(&want), 4e-6, "logits");
 }
 
@@ -282,7 +272,7 @@ fn dfly2_drafts_what_the_reference_drafts() {
         .map(|t| i32::try_from(t.0).unwrap())
         .collect();
     assert_eq!(picked, reference.ints("dfly2.tokens"));
-    let logits: Vec<f32> = got.iter().flat_map(|d| d.logits.iter().copied()).collect();
+    let logits: Vec<f32> = got.iter().flat_map(Draft::logits).collect();
     assert_close(&logits, &reference.floats("dfly2.logits"), 1e-5, "logits");
     let chances: Vec<f32> = (got.iter().flat_map(|d| &d.confidence))
         .map(|c| sigmoid(*c))

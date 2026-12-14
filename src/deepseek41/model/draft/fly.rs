@@ -1,7 +1,7 @@
 //! `DFly2`'s parts around its stages: the anchor's row fused with the backbone's last row, and the
 //! correction that picks each draft in turn from the stages' rows.
 
-use super::{Draft, likeliest};
+use super::{Draft, Logits, likeliest};
 use crate::deepseek41::attention::attend;
 use crate::deepseek41::config::{AttentionSizes, Config};
 use crate::deepseek41::model::Model;
@@ -148,7 +148,7 @@ impl Correction<'_> {
         }
         Draft {
             tokens,
-            logits,
+            logits: Logits::Host(logits),
             confidence,
         }
     }
