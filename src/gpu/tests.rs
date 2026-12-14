@@ -504,6 +504,58 @@ proptest! {
     // Each case starts kernels on the GPU.
     #![proptest_config(ProptestConfig::with_cases(16))]
 
+    /// A single token's q8_0 products at any width are a warp's sums: each of 32 lanes adds its
+    /// steps of 64 columns, 2048 apart, in turn, then the lanes add pairwise, 16 apart down to 1.
+    #[test]
+    fn single_q8_0_products_sum_as_a_warp(
+        architecture in architecture(),
+        rows in 1..40_usize,
+        cols in select(vec![128_usize, 256, 512, 768, 1024, 2048, 2304, 4096]),
+        seed in any::<u64>(),
+    ) {
+        let gpu = gpu_of(architecture);
+        let mut rng = StdRng::seed_from_u64(seed);
+        let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
+        let bytes = drawn(GgmlType::Q8_0, rows, cols, &mut rng);
+        let matrix = gpu.matrix(&Matrix::new(GgmlType::Q8_0, &dims, &bytes).unwrap()).unwrap();
+        let token: Vec<f32> = (0..cols).map(|_| rng.random_range(-1.0..1.0)).collect();
+        let token = gpu.upload(&token).unwrap();
+        let rounded = gpu.download(&gpu.rounded_to_int8(&token, cols).unwrap()).unwrap();
+        let (levels, scales) = rounded.split_at(cols);
+        let scale = |group: usize| f32::from_le_bytes(scales[4 * group..][..4].try_into().unwrap());
+        let mut out = gpu.zeros(rows).unwrap();
+        matrix.apply(gpu, &token, &mut out).unwrap();
+        let got: Vec<u32> = gpu.download(&out).unwrap().iter().map(|v| v.to_bits()).collect();
+        let want: Vec<u32> = bytes
+            .chunks_exact(cols / 32 * 34)
+            .map(|row| {
+                let mut lanes = [0.0_f32; 32];
+                for (lane, sum) in lanes.iter_mut().enumerate() {
+                    for group in (2 * lane..cols / 32).step_by(64).flat_map(|g| [g, g + 1]) {
+                        let block = &row[group * 34..][..34];
+                        let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
+                        let dot: i32 = (block[2..].iter().zip(&levels[group * 32..][..32]))
+                            .map(|(&q, &l)| i32::from(q.cast_signed()) * i32::from(l.cast_signed()))
+                            .sum();
+                        #[expect(clippy::cast_precision_loss, reason = "32 products of levels fit in 24 bits")]
+                        let product = dot as f32 * scale(group);
+                        *sum = product.mul_add(d, *sum);
+                    }
+                }
+                for offset in [16, 8, 4, 2, 1] {
+                    lanes = std::array::from_fn(|lane| lanes[lane] + lanes[lane ^ offset]);
+                }
+                lanes[0].to_bits()
+            })
+            .collect();
+        prop_assert_eq!(got, want);
+    }
+}
+
+proptest! {
+    // Each case starts kernels on the GPU.
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
     /// Matrices picked on the GPU from a table give the floats the same matrices give when picked
     /// on the host, bit for bit, picks repeated and out of order, in each run of the table the
     /// picks go over: a block runs the single-token kernel on the matrix its pick names.

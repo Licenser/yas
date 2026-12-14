@@ -297,6 +297,19 @@ const fn single_int8_rows(kind: GgmlType) -> u32 {
     }
 }
 
+/// Blocks the single-token int8 kernels take for `rows` rows of `cols` columns of `kind`: a warp
+/// holds `32 / single_lanes` rows, as `single_lanes` in `kernels/matrix.cuh` gives them.
+fn single_blocks(kind: GgmlType, rows: usize, cols: usize) -> u32 {
+    let steps = cols / 64;
+    let lanes = if steps < 32 && steps.is_power_of_two() {
+        steps
+    } else {
+        32
+    };
+    let rows_a_block = single_int8_rows(kind) as usize * (32 / lanes);
+    u32::try_from(rows.div_ceil(rows_a_block)).expect("blocks fit in u32")
+}
+
 /// Most matrices a launch of the grouped single-token int8 kernels takes, the kernels'
 /// `MOST_MATRICES`.
 const MOST_MATRICES: usize = 8;
@@ -1345,7 +1358,7 @@ impl Gpu {
         let block_rows = single_int8_rows(first.kind);
         let config = LaunchConfig {
             grid_dim: (
-                first.rows.unsigned_abs().div_ceil(block_rows),
+                single_blocks(first.kind, rows, cols),
                 u32::try_from(matrices.len()).expect("at most MOST_MATRICES"),
                 1,
             ),
@@ -1445,7 +1458,7 @@ impl Gpu {
         let block_rows = single_int8_rows(table.kind);
         let config = LaunchConfig {
             grid_dim: (
-                rows.div_ceil(block_rows),
+                single_blocks(table.kind, rows as usize, cols),
                 u32::try_from(runs * count).expect("picks fit in u32"),
                 1,
             ),
@@ -3189,7 +3202,7 @@ impl GpuMatrix {
             let (name, function) = &kernels.single;
             let block_rows = single_int8_rows(self.kind);
             let config = LaunchConfig {
-                grid_dim: (self.rows.unsigned_abs().div_ceil(block_rows), 1, 1),
+                grid_dim: (single_blocks(self.kind, rows, cols), 1, 1),
                 block_dim: (block_rows * 32, 1, 1),
                 shared_mem_bytes: 0,
             };

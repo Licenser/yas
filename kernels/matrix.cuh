@@ -1141,9 +1141,16 @@ struct Q8_0Levels {
 // The widest token row the single-token int8 kernels stage in shared memory.
 constexpr int STAGED_COLS = 8192;
 
-// Block of `Levels::ROWS` warps, a warp per row: the products of the matrix's rows with one token's
-// int8 row `x`, into `out`. Each lane decodes 64 columns a step, every 32nd step, and adds their
-// levels' dot product with the token's, a scale's worth at a time, times both scales.
+// Lanes a row of the single-token kernels takes: a step of 64 columns each where the steps are a power of two
+// below 32, else a warp. Idle lanes would add only zeros, so a row's sum is the same either way.
+__device__ __forceinline__ int single_lanes(int cols) {
+    const int steps = cols / 64;
+    return steps < 32 && (steps & (steps - 1)) == 0 ? steps : 32;
+}
+
+// Block of `Levels::ROWS` warps, `single_lanes` lanes a row: the products of the matrix's rows with one
+// token's int8 row `x`, into `out`. Each lane decodes 64 columns a step, every `single_lanes`th step, and adds
+// their levels' dot product with the token's, a scale's worth at a time, times both scales.
 template <typename Levels>
 __device__ __forceinline__ void single_products(const typename Levels::Block* w, const uint8_t* x, float* out,
                                                 int rows, int cols) {
@@ -1160,15 +1167,14 @@ __device__ __forceinline__ void single_products(const typename Levels::Block* w,
         }
         __syncthreads();
     }
-    const int row = blockIdx.x * Levels::ROWS + threadIdx.x / 32, lane = threadIdx.x % 32;
-    if (row >= rows) {
-        return;
-    }
+    const int lanes = single_lanes(cols), lane = threadIdx.x % lanes;
+    const int row = (blockIdx.x * Levels::ROWS + threadIdx.x / 32) * (32 / lanes) + threadIdx.x % 32 / lanes;
     const typename Levels::Block* blocks = w + static_cast<size_t>(row) * (cols / Levels::VALUES);
     const float* x_scales = reinterpret_cast<const float*>(x + cols);
     const float* x_sums = x_scales + cols / 32;
     float sum = 0.0f;
-    for (int col = 64 * lane; col < cols; col += 64 * 32) {
+    // Rows past the matrix's add nothing: every lane reaches the shuffles.
+    for (int col = 64 * lane; row < rows && col < cols; col += 64 * lanes) {
         // The token's 64 levels from `col`, 16-aligned as `col` is a multiple of 64.
         const int4* quads = reinterpret_cast<const int4*>(x + col);
         int levels[16];
@@ -1208,8 +1214,10 @@ __device__ __forceinline__ void single_products(const typename Levels::Block* w,
             }
         }
     }
-    sum = warp_sum(sum);
-    if (lane == 0) {
+    for (int offset = lanes / 2; offset > 0; offset /= 2) {
+        sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+    }
+    if (lane == 0 && row < rows) {
         out[row] = sum;
     }
 }
