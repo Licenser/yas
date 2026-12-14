@@ -2,12 +2,14 @@
 //! token the backbone picked after it, they guess a block of the tokens that follow, which the
 //! backbone then checks in one pass.
 
+mod breaker;
 mod decode;
 mod fly;
 #[cfg(test)]
 mod tests;
 mod trial;
 
+pub use breaker::{Breaker, Due, Limits, LimitsError};
 pub use decode::{DraftCounts, Drafting, Verify, VerifyError};
 pub use fly::{Correction, FlyWeights, Fusion};
 pub use trial::Trial;
