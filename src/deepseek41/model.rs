@@ -8,7 +8,7 @@ use crate::deepseek41::attention::{
     self, Attention, GpuHandoff, Handoff, Memory, Vectors, key_bytes,
 };
 use crate::deepseek41::config::{self, Config};
-use crate::deepseek41::engram::{self, Engram, Hashes, Lookback, NgramHash};
+use crate::deepseek41::engram::{self, Engram};
 use crate::deepseek41::hyper::{
     HyperConnection, Mix, collapse, expand_and_collapse, expand_collapse_and_mix,
 };
@@ -24,6 +24,7 @@ use crate::gpu::{
     Arena, Buffer, Bytes, CopyMemory, Gpu, GpuError, Graph, Lane, Marker, SPAN_ALIGN,
 };
 use crate::matrix::{Matrix, Resident};
+use crate::ngram::{Hashes, Lookback, NgramHash};
 use crate::ops::rms_norm;
 use crate::probes;
 use crate::threads::crew;

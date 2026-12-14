@@ -1,9 +1,9 @@
-use super::{Lookback, NgramHash};
 use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::{Reference, assert_close, onto};
 use crate::deepseek41::kernels::Kernels;
 use crate::deepseek41::load::Loader;
 use crate::gpu::{Gpu, Lane};
+use crate::ngram::{Lookback, NgramHash};
 use crate::tokens::TokenId;
 use crate::weights::read_in;
 use proptest::prelude::*;
@@ -25,8 +25,8 @@ fn rows(ngrams: &NgramHash, tokens: &[TokenId], chunks: &[usize]) -> Vec<usize> 
     for &chunk in chunks {
         let hashes = ngrams.hash(&tokens[start..start + chunk], &mut lookback);
         for t in 0..chunk {
-            for layer in 0..ngrams.layers {
-                rows.extend(&hashes.layer(layer)[t * hashes.cols..(t + 1) * hashes.cols]);
+            for layer in 0..ngrams.layers() {
+                rows.extend(&hashes.layer(layer)[t * hashes.cols()..(t + 1) * hashes.cols()]);
             }
         }
         start += chunk;
@@ -152,7 +152,7 @@ proptest! {
         prop_assert_eq!(&rows(&ngrams, &tokens, &chunks), &alone);
         let mut lookback = Lookback::default();
         let _ = ngrams.hash(&tokens, &mut lookback);
-        prop_assert_eq!(lookback.0.len(), tokens.len().min(ngrams.max_ngram - 1));
+        prop_assert_eq!(lookback.0.len(), tokens.len().min(ngrams.max_ngram() - 1));
         let tables = [0, 1].map(|index| ngrams.reach(index));
         let per_layer = alone.len() / tokens.len() / tables.len();
         for (i, row) in alone.iter().enumerate() {

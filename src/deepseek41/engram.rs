@@ -4,13 +4,13 @@
 #[cfg(test)]
 mod tests;
 
-use crate::deepseek41::config::{Config, EngramSizes};
+use crate::deepseek41::config::Config;
 use crate::deepseek41::kernels::{COPIES, Kernels, THREADS};
 use crate::gpu::{Buffer, Gpu, GpuError, Lane};
 use crate::matrix::Matrix;
+use crate::ngram::Hashes;
 use crate::ops::{mean_square, sigmoid};
 use crate::probes;
-use crate::tokens::TokenId;
 use crate::weights::Weights;
 use cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg};
 use rayon::prelude::*;
@@ -39,158 +39,6 @@ static READ_AHEAD: LazyLock<ThreadPool> = LazyLock::new(|| {
 
 /// The smallest magnitude the gate's signed square root takes, as the reference trains with.
 const GATE_FLOOR: f32 = 1e-6;
-
-/// The tables that turn n-grams into rows of each engram layer's table.
-#[derive(Clone, Debug)]
-pub struct HashTables {
-    /// Each token's id among the tokens that normalize alike.
-    pub token_map: Vec<u32>,
-    /// Per engram layer, an odd multiplier per token of the longest n-gram.
-    pub multipliers: Vec<i64>,
-    /// Per engram layer, n-gram length and head: how many rows its range holds.
-    pub primes: Vec<i64>,
-    /// Per engram layer, n-gram length and head: the first row of its range.
-    pub offsets: Vec<i64>,
-}
-
-/// Hashes the n-grams that end at each token into the rows each engram layer reads.
-#[derive(Debug)]
-pub struct NgramHash {
-    tables: HashTables,
-    /// The id that stands in for tokens before the sequence starts.
-    pad: i64,
-    max_ngram: usize,
-    heads: usize,
-    layers: usize,
-}
-
-/// The ids of a sequence's last tokens, oldest first, as far back as the longest n-gram reaches.
-#[derive(Clone, Debug, Default)]
-pub struct Lookback(Vec<i64>);
-
-/// The rows each engram layer reads for a chunk's tokens.
-#[derive(Clone, Debug)]
-pub struct Hashes {
-    /// Per engram layer, per token, a row per n-gram length and head.
-    rows: Vec<usize>,
-    tokens: usize,
-    cols: usize,
-}
-
-impl Hashes {
-    /// The rows engram layer `index` reads, `cols` per token.
-    fn layer(&self, index: usize) -> &[usize] {
-        let width = self.tokens * self.cols;
-        &self.rows[index * width..(index + 1) * width]
-    }
-}
-
-impl NgramHash {
-    /// A hasher over `tables`, laid out for `sizes`.
-    ///
-    /// # Panics
-    ///
-    /// When the tables do not fit `sizes` or each other.
-    #[must_use]
-    pub fn new(tables: HashTables, sizes: &EngramSizes) -> Self {
-        let max_ngram = sizes.max_ngram;
-        let layers = tables.multipliers.len() / max_ngram;
-        let cols = (max_ngram - 1) * sizes.heads;
-        assert!(
-            layers > 0 && tables.multipliers.len() == layers * max_ngram,
-            "multipliers"
-        );
-        assert_eq!(tables.primes.len(), layers * cols, "primes");
-        assert_eq!(tables.offsets.len(), layers * cols, "offsets");
-        assert!(tables.primes.iter().all(|p| *p > 0), "primes");
-        assert!(tables.offsets.iter().all(|o| *o >= 0), "offsets");
-        let pad = tables.token_map[sizes.pad.0 as usize];
-        Self {
-            tables,
-            pad: i64::from(pad),
-            max_ngram,
-            heads: sizes.heads,
-            layers,
-        }
-    }
-
-    /// How many rows engram layer `index`'s table needs to hold every row its hashes reach.
-    ///
-    /// # Panics
-    ///
-    /// When `index` is not one of the tables' engram layers.
-    #[must_use]
-    pub fn reach(&self, index: usize) -> usize {
-        let cols = (self.max_ngram - 1) * self.heads;
-        let primes = &self.tables.primes[index * cols..][..cols];
-        let offsets = &self.tables.offsets[index * cols..][..cols];
-        let ends = primes
-            .iter()
-            .zip(offsets)
-            .map(|(p, o)| p.saturating_add(*o));
-        usize::try_from(ends.max().unwrap_or(0)).expect("rows are non-negative")
-    }
-
-    /// The rows of the n-grams that end at each of `tokens`, which follow those in `lookback`;
-    /// the tokens join `lookback`.
-    ///
-    /// # Panics
-    ///
-    /// When a token is outside the vocabulary.
-    #[must_use]
-    pub fn hash(&self, tokens: &[TokenId], lookback: &mut Lookback) -> Hashes {
-        let cols = (self.max_ngram - 1) * self.heads;
-        let mut rows = vec![0; self.layers * tokens.len() * cols];
-        let mut ngram = vec![0; self.max_ngram];
-        for (t, token) in tokens.iter().enumerate() {
-            ngram[0] = i64::from(self.tables.token_map[token.0 as usize]);
-            let earlier = &lookback.0;
-            for (back, id) in ngram.iter_mut().enumerate().skip(1) {
-                *id = earlier
-                    .len()
-                    .checked_sub(back)
-                    .map_or(self.pad, |i| earlier[i]);
-            }
-            for layer in 0..self.layers {
-                let out = (layer * tokens.len() + t) * cols;
-                self.rows_of(layer, &ngram, &mut rows[out..out + cols]);
-            }
-            lookback.0.push(ngram[0]);
-            if lookback.0.len() == self.max_ngram {
-                lookback.0.remove(0);
-            }
-        }
-        Hashes {
-            rows,
-            tokens: tokens.len(),
-            cols,
-        }
-    }
-
-    /// The rows engram layer `layer` reads for `ngram`, the ids of a token and of those before it,
-    /// newest first: per n-gram length, a row per head.
-    fn rows_of(&self, layer: usize, ngram: &[i64], out: &mut [usize]) {
-        let cols = out.len();
-        let multipliers = &self.tables.multipliers[layer * self.max_ngram..][..self.max_ngram];
-        let primes = &self.tables.primes[layer * cols..][..cols];
-        let offsets = &self.tables.offsets[layer * cols..][..cols];
-        let per_length = out
-            .chunks_exact_mut(self.heads)
-            .zip(primes.chunks_exact(self.heads))
-            .zip(offsets.chunks_exact(self.heads));
-        let mut rolling = ngram[0].wrapping_mul(multipliers[0]);
-        for (((out, primes), offsets), (id, multiplier)) in
-            per_length.zip(ngram.iter().zip(multipliers).skip(1))
-        {
-            // Each token further back makes `rolling` the hash of an n-gram one longer.
-            rolling ^= id.wrapping_mul(*multiplier);
-            for ((row, prime), offset) in out.iter_mut().zip(primes).zip(offsets) {
-                *row = usize::try_from(rolling.rem_euclid(*prime) + offset)
-                    .expect("rows are non-negative");
-            }
-        }
-    }
-}
 
 /// The weights of one layer's engram.
 #[derive(Debug)]
@@ -274,10 +122,10 @@ impl<'a> Engram<'a> {
         let dim = self.weight.len() / self.copies;
         assert_eq!(
             stream.len(),
-            hashes.tokens * self.weight.len(),
+            hashes.tokens() * self.weight.len(),
             "a stream per token"
         );
-        let mut kv = vec![0.0; hashes.tokens * self.kv.rows()];
+        let mut kv = vec![0.0; hashes.tokens() * self.kv.rows()];
         self.kv.apply(&looked_up, &mut kv);
         let per_token = stream
             .chunks_exact_mut(self.weight.len())
@@ -338,7 +186,7 @@ impl<'a> Engram<'a> {
         assert_eq!(self.copies, COPIES, "the kernels' copies");
         assert_eq!(
             streams.len(),
-            hashes.tokens * self.weight.len(),
+            hashes.tokens() * self.weight.len(),
             "a stream per token"
         );
         let keys_and_values = self.kv.apply_on_gpu(gpu, looked_up)?;
@@ -349,7 +197,7 @@ impl<'a> Engram<'a> {
         let config = LaunchConfig {
             grid_dim: (
                 u32::try_from(COPIES).expect("copies fit in u32"),
-                u32::try_from(hashes.tokens).expect("tokens fit in u32"),
+                u32::try_from(hashes.tokens()).expect("tokens fit in u32"),
                 1,
             ),
             block_dim: (THREADS, 1, 1),

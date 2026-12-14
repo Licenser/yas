@@ -1,8 +1,8 @@
 use super::{LoadError, Loader, Sublayer};
 use crate::deepseek41::config::Config;
-use crate::deepseek41::engram::NgramHash;
 use crate::deepseek41::fixture::Reference;
 use crate::gguf::{GgmlType, TensorRef};
+use crate::ngram::NgramHash;
 use crate::tokens::TokenId;
 use proptest::prelude::*;
 

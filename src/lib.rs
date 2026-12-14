@@ -12,6 +12,7 @@ pub mod gpu;
 pub mod gui;
 pub mod markdown;
 pub mod matrix;
+pub mod ngram;
 pub mod openai;
 pub mod ops;
 pub mod probes;

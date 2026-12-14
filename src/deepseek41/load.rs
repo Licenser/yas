@@ -7,13 +7,14 @@ mod tests;
 use crate::deepseek41::attention::{Attention, AttentionWeights};
 use crate::deepseek41::compressor::CompressorWeights;
 use crate::deepseek41::config::{self, Config};
-use crate::deepseek41::engram::{Engram, EngramWeights, HashTables, NgramHash};
+use crate::deepseek41::engram::{Engram, EngramWeights};
 use crate::deepseek41::hyper::HyperConnection;
 use crate::deepseek41::indexer::{IndexerWeights, KeyWeights};
 use crate::deepseek41::moe::{Expert, Moe, Router};
 use crate::gguf::{GgmlType, Gguf, TensorRef};
 use crate::gpu::GpuError;
 use crate::matrix::{Matrix, MatrixError};
+use crate::ngram::{Before, HashTables, NgramHash, NgramRules};
 use crate::weights::Weights;
 use crate::weights::plan::ReadError;
 
@@ -333,7 +334,7 @@ impl<'a> Loader<'a> {
             });
         }
         let tables = HashTables {
-            token_map,
+            token_map: Some(token_map),
             multipliers: self.integers("engram_multipliers.weight", &[sizes.max_ngram, layers])?,
             primes: self.bounded(
                 "engram_primes.weight",
@@ -348,7 +349,12 @@ impl<'a> Loader<'a> {
                 "first rows are not negative",
             )?,
         };
-        Ok(Some(NgramHash::new(tables, sizes)))
+        let rules = NgramRules {
+            max_ngram: sizes.max_ngram,
+            heads: sizes.heads,
+            before: Before::Pad(sizes.pad),
+        };
+        Ok(Some(NgramHash::new(tables, &rules)))
     }
 
     /// Layer `layer`'s engram, whose table must hold every row `ngrams` hashes to, when the layer
