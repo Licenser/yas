@@ -1,5 +1,8 @@
 //! `DFly2`'s parts around its stages: the anchor's row fused with the backbone's last row, and the
 //! correction that picks each draft in turn from the stages' rows.
+//!
+//! Its parts, the fusion's slot-0 gate and the correction follow `AngelSpec`, Apache-2.0.
+//! Its reading of the backbone's picks, keys and last row follows Jucee, Apache-2.0.
 
 use super::{Draft, Logits, likeliest};
 use crate::deepseek41::attention::attend;

@@ -560,6 +560,7 @@ def write_draft(m):
 # DFly2, written here from its description: three stages that attend over the keys of three backbone
 # layers (their window and their indexer's compressed picks) beside the block's own, the anchor slot
 # fused with the backbone's last hidden state, and a correction that picks each draft in turn.
+# Its parts follow AngelSpec and its reading of the backbone follows Jucee, both Apache-2.0.
 DFLY_BLOCK = 4
 DFLY_LAYERS = (2, 4, 6)
 DFLY_SOURCES = (2, 4, 4)
