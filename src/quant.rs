@@ -48,6 +48,7 @@ pub fn decoder(kind: GgmlType) -> Option<Decode> {
         GgmlType::IQ2_XXS => |bytes, out| each(bytes, out, iq2_xxs),
         GgmlType::IQ2_XS => |bytes, out| each(bytes, out, iq2_xs),
         GgmlType::IQ1_M => |bytes, out| each(bytes, out, iq1_m),
+        GgmlType::MXFP4 => |bytes, out| each(bytes, out, mxfp4),
         _ => return None,
     })
 }
@@ -231,6 +232,29 @@ fn iq1_m(block: &[u8; 56], out: &mut [f32; 256]) {
                 *value = dl[l / 2] * (f32::from(level.cast_signed()) + delta[l]);
             }
         }
+    }
+}
+
+/// MXFP4's levels by 4-bit code: twice the E2M1 values, the sign in bit 3.
+const MXFP4_LEVELS: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+
+/// The scale of MXFP4's doubled levels, `2^(e - 128)`, from the E8M0 exponent `e`; subnormal below 2.
+fn e8m0_half(e: u8) -> f32 {
+    f32::from_bits(if e < 2 {
+        0x0020_0000 << e
+    } else {
+        u32::from(e - 1) << 23
+    })
+}
+
+/// `e: u8, qs: [u8; 16]`: byte `j` of `qs` holds the codes of values `j` and `j + 16` in its low and
+/// high nibbles.
+fn mxfp4(block: &[u8; 17], out: &mut [f32; 32]) {
+    let d = e8m0_half(block[0]);
+    let (low, high) = out.split_at_mut(16);
+    for ((low, high), &q) in low.iter_mut().zip(high).zip(&block[1..]) {
+        *low = f32::from(MXFP4_LEVELS[usize::from(q & 0xF)]) * d;
+        *high = f32::from(MXFP4_LEVELS[usize::from(q >> 4)]) * d;
     }
 }
 

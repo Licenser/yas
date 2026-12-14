@@ -13,6 +13,8 @@ from gguf.quants import dequantize
 
 BLOCKS = 4
 rng = np.random.default_rng(20261209)
+# MXFP4 exponents: subnormal scales, a scale of 1/2, and the largest whose levels stay finite.
+MXFP4_EXPONENTS = iter((0, 1, 127, 252))
 
 
 def put_f16(block, at, lo=-2.0, hi=2.0):
@@ -34,10 +36,12 @@ def finite_scales(kind, block):
         for i in range(4):
             scales[i] = (scales[i] & 0x0FFF) | (((bits >> (4 * i)) & 0xF) << 12)
         block[48:56] = scales.view(np.uint8)
+    elif kind == T.MXFP4:
+        block[0] = next(MXFP4_EXPONENTS)
 
 
 out = Path(sys.argv[1])
-for kind in (T.F16, T.BF16, T.Q8_0, T.Q5_K, T.Q6_K, T.IQ2_XXS, T.IQ2_XS, T.IQ1_M):
+for kind in (T.F16, T.BF16, T.Q8_0, T.Q5_K, T.Q6_K, T.IQ2_XXS, T.IQ2_XS, T.IQ1_M, T.MXFP4):
     elements, size = GGML_QUANT_SIZES[kind]
     if elements == 1:
         values = rng.uniform(-1e3, 1e3, 256 * BLOCKS).astype(np.float32)

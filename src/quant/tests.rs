@@ -4,7 +4,7 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 
 /// Blocks, and the values gguf-py decodes them to, written by `testdata/generate.py`.
-const VECTORS: [(GgmlType, &[u8], &[u8]); 8] = [
+const VECTORS: [(GgmlType, &[u8], &[u8]); 9] = [
     (
         GgmlType::F16,
         include_bytes!("testdata/F16.blocks"),
@@ -45,6 +45,11 @@ const VECTORS: [(GgmlType, &[u8], &[u8]); 8] = [
         include_bytes!("testdata/IQ1_M.blocks"),
         include_bytes!("testdata/IQ1_M.values"),
     ),
+    (
+        GgmlType::MXFP4,
+        include_bytes!("testdata/MXFP4.blocks"),
+        include_bytes!("testdata/MXFP4.values"),
+    ),
 ];
 
 fn floats(bytes: &[u8]) -> Vec<f32> {
@@ -76,12 +81,7 @@ fn decoders_decode_as_dequantize_does() {
 
 #[test]
 fn types_without_a_decoder_have_none() {
-    for kind in [
-        GgmlType::Q4_0,
-        GgmlType::IQ4_NL,
-        GgmlType::MXFP4,
-        GgmlType::I32,
-    ] {
+    for kind in [GgmlType::Q4_0, GgmlType::IQ4_NL, GgmlType::I32] {
         assert!(decoder(kind).is_none(), "{kind}");
     }
 }
@@ -187,6 +187,19 @@ proptest! {
         prop_assert_eq!(together.len(), alone.len());
         for (a, b) in together.iter().zip(&alone) {
             prop_assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
+
+    /// An `MXFP4` block's exponent is a power of two: one more doubles every value, from the
+    /// subnormal scales of exponents 0 and 1 on.
+    #[test]
+    fn mxfp4_values_double_with_the_exponent(mut block in vec(any::<u8>(), 17), e in 0_u8..252) {
+        block[0] = e;
+        let once = decode(GgmlType::MXFP4, &block);
+        block[0] = e + 1;
+        let twice = decode(GgmlType::MXFP4, &block);
+        for (a, b) in once.iter().zip(&twice) {
+            prop_assert_eq!((a * 2.0).to_bits(), b.to_bits());
         }
     }
 }
