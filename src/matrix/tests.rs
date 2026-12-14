@@ -6,7 +6,13 @@ use half::{bf16, f16};
 use proptest::collection::vec;
 use proptest::prelude::*;
 
-/// Encodes `values` as `kind`; `Q8_0` blocks take the scale that fits their largest value.
+/// MXFP4's levels by code, as an exponent of 128 scales them: by 1.
+const MXFP4_LEVELS: [f32; 16] = [
+    0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 0.0, -1.0, -2.0, -3.0, -4.0, -6.0, -8.0, -12.0,
+];
+
+/// Encodes `values` as `kind`; `Q8_0` blocks take the scale that fits their largest value,
+/// `MXFP4` values the nearest level at a scale of 1.
 fn encode(kind: GgmlType, values: &[f32]) -> Vec<u8> {
     match kind {
         GgmlType::F32 => values.iter().flat_map(|v| v.to_le_bytes()).collect(),
@@ -30,7 +36,21 @@ fn encode(kind: GgmlType, values: &[f32]) -> Vec<u8> {
                 d.to_le_bytes().into_iter().chain(qs).collect::<Vec<u8>>()
             })
             .collect(),
-        _ => unreachable!("tests encode F32, BF16 and Q8_0"),
+        GgmlType::MXFP4 => values
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .flat_map(|block| {
+                let code = |v: f32| {
+                    let off = |c: &u8| (MXFP4_LEVELS[usize::from(*c)] - v).abs();
+                    (0..16).min_by(|a, b| off(a).total_cmp(&off(b))).unwrap()
+                };
+                let (low, high) = block.split_at(16);
+                let qs = low.iter().zip(high).map(|(l, h)| code(*l) | code(*h) << 4);
+                std::iter::once(128).chain(qs).collect::<Vec<u8>>()
+            })
+            .collect(),
+        _ => unreachable!("tests encode F32, BF16, Q8_0 and MXFP4"),
     }
 }
 
@@ -46,6 +66,7 @@ fn kind_and_cols() -> impl Strategy<Value = (GgmlType, usize)> {
         (1_usize..40).prop_map(|cols| (GgmlType::F32, cols)),
         (1_usize..40).prop_map(|cols| (GgmlType::BF16, cols)),
         (1_usize..4).prop_map(|blocks| (GgmlType::Q8_0, 32 * blocks)),
+        (1_usize..4).prop_map(|blocks| (GgmlType::MXFP4, 32 * blocks)),
     ]
 }
 
@@ -65,11 +86,12 @@ fn integer_product() -> impl Strategy<Value = (GgmlType, usize, usize, Vec<u8>, 
     let kind = prop_oneof![
         Just(GgmlType::IQ2_XXS),
         Just(GgmlType::IQ2_XS),
-        Just(GgmlType::IQ1_M)
+        Just(GgmlType::IQ1_M),
+        Just(GgmlType::MXFP4),
     ];
     (kind, 1_usize..6, 1_usize..3, 1_usize..4).prop_flat_map(|(kind, rows, blocks, tokens)| {
         let cols = blocks * BLOCK;
-        let size = rows * blocks * kind.layout().unwrap().bytes;
+        let size = rows * cols / kind.layout().unwrap().block * kind.layout().unwrap().bytes;
         (vec(any::<u8>(), size), vec(-2.0_f32..2.0, tokens * cols))
             .prop_map(move |(bytes, x)| (kind, rows, cols, bytes, x))
     })
@@ -161,13 +183,14 @@ proptest! {
     #[test]
     fn integer_rows_multiply_quantized_tokens(
         (kind, rows, blocks, bytes, x) in (
-            prop_oneof![Just(GgmlType::IQ2_XXS), Just(GgmlType::IQ2_XS), Just(GgmlType::IQ1_M)],
+            prop_oneof![Just(GgmlType::IQ2_XXS), Just(GgmlType::IQ2_XS), Just(GgmlType::IQ1_M), Just(GgmlType::MXFP4)],
             1_usize..5,
             1_usize..3,
             1_usize..4,
         )
             .prop_flat_map(|(kind, rows, blocks, tokens)| {
-                let size = rows * blocks * kind.layout().unwrap().bytes;
+                let layout = kind.layout().unwrap();
+                let size = rows * blocks * BLOCK / layout.block * layout.bytes;
                 (Just(kind), Just(rows), Just(blocks), vec(any::<u8>(), size), vec(-2.0_f32..2.0, tokens * blocks * BLOCK))
             }),
     ) {

@@ -7,7 +7,12 @@ use proptest::prelude::*;
 use std::ops::Range;
 
 /// The kinds with an integer product.
-const KINDS: [GgmlType; 3] = [GgmlType::IQ2_XXS, GgmlType::IQ2_XS, GgmlType::IQ1_M];
+const KINDS: [GgmlType; 4] = [
+    GgmlType::IQ2_XXS,
+    GgmlType::IQ2_XS,
+    GgmlType::IQ1_M,
+    GgmlType::MXFP4,
+];
 
 /// Activations spread over magnitudes, in `blocks` whole blocks.
 fn activations(blocks: usize) -> impl Strategy<Value = Vec<f32>> {
@@ -15,11 +20,14 @@ fn activations(blocks: usize) -> impl Strategy<Value = Vec<f32>> {
     vec(value, blocks * BLOCK)
 }
 
-/// `bytes`, blocks of `kind`, with each super-block scale set to `scale`.
+/// `bytes`, blocks of `kind`, with each super-block scale set to `scale`; `MXFP4` blocks keep
+/// exponents of their own, of scales from 2^-8 to 2^7.
 fn scaled(kind: GgmlType, mut bytes: Vec<u8>, scale: f16) -> Vec<u8> {
     let size = kind.layout().unwrap().bytes;
     for block in bytes.chunks_exact_mut(size) {
-        if kind == GgmlType::IQ1_M {
+        if kind == GgmlType::MXFP4 {
+            block[0] = 120 + block[0] % 16;
+        } else if kind == GgmlType::IQ1_M {
             // The scale's four nibbles top the block's last four 16-bit words.
             for i in 0..4 {
                 let at = 48 + 2 * i;
@@ -37,7 +45,8 @@ fn scaled(kind: GgmlType, mut bytes: Vec<u8>, scale: f16) -> Vec<u8> {
 /// A kind with an integer product, a row of it with a scale within ±1, and tokens as long.
 fn case(tokens: Range<usize>) -> impl Strategy<Value = (GgmlType, Vec<u8>, Vec<Q8Token>)> {
     (prop::sample::select(&KINDS[..]), 1_usize..4).prop_flat_map(move |(kind, blocks)| {
-        let size = blocks * kind.layout().unwrap().bytes;
+        let layout = kind.layout().unwrap();
+        let size = blocks * BLOCK / layout.block * layout.bytes;
         (
             Just(kind),
             (vec(any::<u8>(), size), -1.0_f32..1.0)

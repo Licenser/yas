@@ -118,6 +118,21 @@ impl Simd for Native {
     unsafe fn half(bits: u16) -> f32 {
         f16::from_bits(bits).to_f32()
     }
+
+    unsafe fn nibble_levels(codes: &[u8; 16], table: &[i8; 16]) -> [i8; SUB] {
+        std::array::from_fn(|i| {
+            let code = codes[i % 16] >> (4 * (i / 16));
+            table[usize::from(code & 0xF)]
+        })
+    }
+
+    unsafe fn ones() -> [i32; 2] {
+        [1; 2]
+    }
+
+    unsafe fn sums(totals: [i32; 8]) -> [i32; 8] {
+        totals
+    }
 }
 
 products_in!(Native);

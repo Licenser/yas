@@ -2,6 +2,7 @@
 
 use super::grids::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID};
 use super::u16_at;
+use super::{MXFP4_LEVELS, e8m0_half};
 use crate::gguf::GgmlType;
 
 #[cfg(target_arch = "x86_64")]
@@ -148,6 +149,12 @@ trait Simd {
     unsafe fn sum(total: Self::Total) -> i32;
     /// The f16 of `bits` as an f32.
     unsafe fn half(bits: u16) -> f32;
+    /// `table`'s entries for the low nibbles of `codes`, then for their high nibbles.
+    unsafe fn nibble_levels(codes: &[u8; 16], table: &[i8; 16]) -> Self::Bytes;
+    /// Scales of 1 for both halves.
+    unsafe fn ones() -> Self::Scales;
+    /// The sum of each total's lanes.
+    unsafe fn sums(totals: [Self::Total; 8]) -> [i32; 8];
 }
 
 /// A sub-block's weights, as magnitudes and bytes whose signs are the weights', and the scales of
@@ -455,6 +462,67 @@ unsafe fn iq1_m<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     unsafe { products(row, tokens, out, scale, unpack, decode) }
 }
 
+/// Bytes of the `MXFP4` blocks under a token's block of [`BLOCK`] values: 8 of 17.
+const MXFP4_SPAN: usize = 136;
+
+/// A token block's part of an `MXFP4` row: its 8 blocks' scaled integer totals `totals`, summed in
+/// one order for every kernel; the products with the scales `d`, powers of two, are exact.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+fn mxfp4_span(totals: [i32; 8], d: &[f32; 8]) -> f32 {
+    let mut scaled = [0.0_f32; 8];
+    for ((scaled, &total), d) in scaled.iter_mut().zip(&totals).zip(d) {
+        #[expect(clippy::cast_precision_loss, reason = "a total is under 2^16, exact")]
+        let total = total as f32;
+        *scaled = total * d;
+    }
+    let pairs: [f32; 4] = std::array::from_fn(|i| scaled[i] + scaled[i + 4]);
+    (pairs[0] + pairs[2]) + (pairs[1] + pairs[3])
+}
+
+/// Products of `MXFP4` rows: per 32 values, an E8M0 exponent and 4-bit codes of signed levels.
+/// Each 32 values' integer total takes its own scale, a power of two, exactly in floats.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn mxfp4<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+    let (spans, _) = row.as_chunks::<MXFP4_SPAN>();
+    for (tokens, out) in tokens.chunks(GROUP).zip(out.chunks_mut(GROUP)) {
+        let mut sums = [0.0_f32; GROUP];
+        for (b, span) in spans.iter().enumerate() {
+            let (blocks, _) = span.as_chunks::<17>();
+            let d: [f32; 8] = std::array::from_fn(|ib| e8m0_half(blocks[ib][0]));
+            let levels: [S::Bytes; 8] = std::array::from_fn(|ib| {
+                let codes = blocks[ib][1..]
+                    .first_chunk::<16>()
+                    .expect("16 bytes of codes");
+                // SAFETY: the CPU has `S`'s instruction set, as for each call below.
+                unsafe { S::nibble_levels(codes, &MXFP4_LEVELS) }
+            });
+            let magnitudes = levels.map(|levels| unsafe { S::abs(levels) });
+            for (sum, token) in sums.iter_mut().zip(tokens) {
+                let (values, _) = token.values.as_chunks::<SUB>();
+                let values = &values[b * BLOCK / SUB..(b + 1) * BLOCK / SUB];
+                let totals = std::array::from_fn(|ib| unsafe {
+                    let signed = S::sign(S::load(&values[ib]), levels[ib]);
+                    S::add(S::zero(), magnitudes[ib], signed, S::ones())
+                });
+                *sum += token.scales[b] * mxfp4_span(unsafe { S::sums(totals) }, &d);
+            }
+        }
+        out.copy_from_slice(&sums[..out.len()]);
+    }
+}
+
 /// Defines `product`, the integer product for rows of a kind in `$simd`'s operations, compiled
 /// with `$feature`s enabled.
 macro_rules! products_in {
@@ -476,11 +544,17 @@ macro_rules! products_in {
                 // SAFETY: compiled with the instruction set the operations use.
                 unsafe { super::iq1_m::<$simd>(row, tokens, out) }
             }
+            $(#[target_feature(enable = $feature)])*
+            unsafe fn mxfp4(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+                // SAFETY: compiled with the instruction set the operations use.
+                unsafe { super::mxfp4::<$simd>(row, tokens, out) }
+            }
             // SAFETY: `super::product` hands these out only where the CPU has the instruction set.
             Some(match kind {
                 GgmlType::IQ2_XXS => |row, tokens, out| unsafe { iq2_xxs(row, tokens, out) },
                 GgmlType::IQ2_XS => |row, tokens, out| unsafe { iq2_xs(row, tokens, out) },
                 GgmlType::IQ1_M => |row, tokens, out| unsafe { iq1_m(row, tokens, out) },
+                GgmlType::MXFP4 => |row, tokens, out| unsafe { mxfp4(row, tokens, out) },
                 _ => return None,
             })
         }

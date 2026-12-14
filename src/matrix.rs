@@ -218,7 +218,9 @@ impl<'a> Matrix<'a> {
             layout: Layout {
                 kind,
                 decode,
-                product: int8::product(kind),
+                // Tokens quantize in whole blocks of `int8::BLOCK` values.
+                product: int8::product(kind)
+                    .filter(|_| (blocks * layout.block).is_multiple_of(int8::BLOCK)),
                 rows: total,
                 cols: blocks * layout.block,
                 row_bytes,
