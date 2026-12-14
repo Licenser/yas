@@ -177,3 +177,13 @@ fn drafts_stay_within_the_context() {
     );
     assert_eq!(sequence.next().0, 7);
 }
+
+/// A rule reads as `fixed:<drafts>` or `sure:<chance from 0 to 1>`.
+#[test]
+fn rules_read_from_their_names() {
+    assert_eq!("fixed:3".parse::<Verify>().unwrap(), Verify::Fixed(3));
+    assert_eq!("sure:0.25".parse::<Verify>().unwrap(), Verify::Sure(0.25));
+    for wrong in ["3", "fixed:-1", "sure:1.5", "sure:x", "most:2"] {
+        assert!(wrong.parse::<Verify>().is_err(), "{wrong}");
+    }
+}

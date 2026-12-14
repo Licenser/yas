@@ -8,6 +8,7 @@ use super::{DraftMemory, Drafter};
 use crate::deepseek41::model::{Model, Rows, Sequence, Taps};
 use crate::ops::sigmoid;
 use crate::tokens::{Position, TokenCount, TokenId};
+use std::str::FromStr;
 
 /// How many of a block's drafts a step reads.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -32,6 +33,27 @@ impl Verify {
                     })
                     .count()
             }
+        }
+    }
+}
+
+/// A rule that is neither `fixed:<drafts>` nor `sure:<chance from 0 to 1>`.
+#[derive(Debug, thiserror::Error)]
+#[error("`{0}` is neither fixed:<drafts> nor sure:<chance from 0 to 1>")]
+pub struct VerifyError(String);
+
+impl FromStr for Verify {
+    type Err = VerifyError;
+
+    fn from_str(rule: &str) -> Result<Self, Self::Err> {
+        let invalid = || VerifyError(rule.to_owned());
+        match rule.split_once(':') {
+            Some(("fixed", n)) => n.parse().map(Self::Fixed).map_err(|_| invalid()),
+            Some(("sure", p)) => match p.parse::<f32>() {
+                Ok(p) if (0.0..=1.0).contains(&p) => Ok(Self::Sure(p)),
+                _ => Err(invalid()),
+            },
+            _ => Err(invalid()),
         }
     }
 }

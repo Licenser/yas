@@ -6,7 +6,7 @@ mod decode;
 #[cfg(test)]
 mod tests;
 
-pub use decode::{DraftCounts, Drafting, Verify};
+pub use decode::{DraftCounts, Drafting, Verify, VerifyError};
 
 use super::{Block, Model, first_alone};
 use crate::deepseek41::attention::Memory;
@@ -14,6 +14,7 @@ use crate::deepseek41::config::{self, AttentionSizes, Config, Hyper, Layer};
 use crate::deepseek41::hyper::collapse;
 use crate::deepseek41::load::{LoadError, Loader};
 use crate::deepseek41::moe::ExpertId;
+use crate::deepseek41::profile::Profile;
 use crate::gguf::{Gguf, Metadata, MetadataError};
 use crate::gpu::{Gpu, GpuError};
 use crate::matrix::Matrix;
@@ -265,6 +266,54 @@ impl Reader<'_> {
     }
 }
 
+/// The share of each stage's picks its experts on a drafter's card take.
+pub const HOT_SHARE: f64 = 0.98;
+
+/// The vocabulary of the backbone in `gguf`: its head's rows.
+///
+/// # Panics
+///
+/// When the rows do not fit in `usize`.
+#[must_use]
+pub fn vocabulary(gguf: &Gguf) -> usize {
+    let rows = gguf
+        .tensor("output.weight")
+        .map_or(0, |head| head.shape.dims()[1]);
+    usize::try_from(rows).expect("vocabularies fit in usize")
+}
+
+/// Each of `stages` stages' hottest experts of `experts`, by `profile`'s rows after the backbone's
+/// `layers`: hottest first, as many as take `share` of the stage's picks.
+#[must_use]
+pub fn hottest(
+    profile: &Profile,
+    layers: usize,
+    stages: usize,
+    experts: usize,
+    share: f64,
+) -> Vec<Vec<ExpertId>> {
+    (0..stages)
+        .map(|stage| {
+            let of = |id: &ExpertId| profile.share(layers + stage, *id);
+            let mut ids: Vec<ExpertId> = (0..experts)
+                .map(ExpertId)
+                .filter(|id| of(id) > 0.0)
+                .collect();
+            ids.sort_by(|a, b| of(b).total_cmp(&of(a)));
+            let mut taken = 0.0;
+            let kept = (ids.iter())
+                .take_while(|id| {
+                    let short = taken < share;
+                    taken += of(id);
+                    short
+                })
+                .count();
+            ids.truncate(kept);
+            ids
+        })
+        .collect()
+}
+
 impl<'a> Drafter<'a> {
     /// The drafter in `gguf` for the backbone `config`, whose vocabulary holds `vocab` tokens:
     /// on `card` its dense weights and hot experts, the rest read into memory by `readers`.
@@ -320,6 +369,31 @@ impl<'a> Drafter<'a> {
             stages,
             weights,
         })
+    }
+
+    /// The drafter in `gguf` for the backbone `config` with `vocab` tokens: its dense weights
+    /// and each stage's hottest experts by `profile`, those that take [`HOT_SHARE`] of its picks,
+    /// on `gpu`, the rest in memory.
+    ///
+    /// # Errors
+    ///
+    /// As [`Drafter::load`].
+    pub fn load_on(
+        gguf: &'a Gguf,
+        backbone: &Config,
+        vocab: usize,
+        profile: Option<&Profile>,
+        gpu: &'a Gpu,
+    ) -> Result<Self, DraftError> {
+        let settings = DraftSettings::from_metadata(gguf.metadata(), backbone)?;
+        let (stages, experts) = (settings.stages.layers.len(), settings.stages.moe.experts);
+        let layers = backbone.layers.len();
+        let hot = profile.map_or_else(
+            || vec![Vec::new(); stages],
+            |profile| hottest(profile, layers, stages, experts, HOT_SHARE),
+        );
+        let card = Card { gpu, hot };
+        Self::load(gguf, backbone, vocab, Readers::default(), Some(&card))
     }
 
     #[must_use]

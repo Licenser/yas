@@ -1,7 +1,8 @@
-use super::{Card, Draft, Drafter};
+use super::{Card, Draft, Drafter, hottest};
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::model::Model;
 use crate::deepseek41::moe::ExpertId;
+use crate::deepseek41::profile::Profile;
 use crate::gpu::Gpu;
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::plan::Readers;
@@ -142,4 +143,19 @@ fn a_drafter_on_a_card_drafts_as_in_memory() {
             .collect::<Vec<_>>()
     };
     assert_close(&logits(&got), &logits(&want), 4e-6, "logits");
+}
+
+/// Each stage keeps its hottest experts by the profile's rows after the backbone's layers, as many
+/// as take the share asked for of the stage's picks; a stage without picks keeps none.
+#[test]
+fn each_stage_keeps_the_hottest_experts_that_take_the_share_asked_for() {
+    // One backbone layer, then two of three stages' rows, of five experts.
+    let counts: [u32; 15] = [9, 9, 9, 9, 9, 2, 8, 0, 4, 2, 0, 0, 0, 0, 0];
+    let bytes: Vec<u8> = counts.iter().flat_map(|c| c.to_le_bytes()).collect();
+    let profile = Profile::from_bytes(&bytes, 5).unwrap();
+    let ids = |ids: &[usize]| ids.iter().copied().map(ExpertId).collect::<Vec<_>>();
+    let kept = |share| hottest(&profile, 1, 3, 5, share);
+    assert_eq!(kept(0.5), [ids(&[1]), ids(&[]), ids(&[])]);
+    assert_eq!(kept(0.75), [ids(&[1, 3]), ids(&[]), ids(&[])]);
+    assert_eq!(kept(1.0), [ids(&[1, 3, 0, 4]), ids(&[]), ids(&[])]);
 }
