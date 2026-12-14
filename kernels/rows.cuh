@@ -44,22 +44,41 @@ extern "C" __global__ void scatter_add_rows(const float* from, const unsigned* r
 }
 
 // Routes each of `tokens` tokens, a warp each: the `used` experts of `experts` (at most 32 * 16) with the highest
-// sqrt(softplus(logit)) + bias, the lower index first on ties, highest first, each weighed by its score, normalized
-// to sum to one when `normalize` and more than one is used, times `scale`.
+// score + bias, the lower index first on ties, highest first, each weighed by its score, normalized to sum to one
+// when `normalize` and more than one is used, times `scale`. A score is the expert's share of the softmax of the
+// logits when `softmax`, else sqrt(softplus(logit)).
 extern "C" __global__ void route(const float* logits, const float* bias, unsigned* ids, float* weights, int experts,
-                                 int used, int normalize, float scale, int tokens) {
+                                 int used, int normalize, float scale, int tokens, int softmax) {
     const int token = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x % 32;
     if (token >= tokens) {
         return;
     }
     constexpr int EACH = 16;
     float scores[EACH], biased[EACH];
+    float most = -INFINITY;
+    if (softmax) {
+#pragma unroll
+        for (int k = 0; k < EACH; ++k) {
+            const int e = lane + 32 * k;
+            most = e < experts ? fmaxf(most, logits[static_cast<size_t>(token) * experts + e]) : most;
+        }
+        most = warp_max(most);
+    }
+    float sum = 0.0f;
+    if (softmax) {
+#pragma unroll
+        for (int k = 0; k < EACH; ++k) {
+            const int e = lane + 32 * k;
+            sum += e < experts ? expf(logits[static_cast<size_t>(token) * experts + e] - most) : 0.0f;
+        }
+        sum = warp_sum(sum);
+    }
 #pragma unroll
     for (int k = 0; k < EACH; ++k) {
         const int e = lane + 32 * k;
         if (e < experts) {
             const float logit = logits[static_cast<size_t>(token) * experts + e];
-            scores[k] = sqrtf(logit > 20.0f ? logit : log1pf(expf(logit)));
+            scores[k] = softmax ? expf(logit - most) / sum : sqrtf(logit > 20.0f ? logit : log1pf(expf(logit)));
             biased[k] = scores[k] + bias[e];
         } else {
             scores[k] = 0.0f;

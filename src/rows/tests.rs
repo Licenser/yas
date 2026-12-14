@@ -1,4 +1,4 @@
-use super::RowKernels;
+use super::{RowKernels, Score};
 use crate::deepseek41::fixture::assert_close;
 use crate::deepseek41::moe::activate;
 use crate::gpu::{Architecture, Gpu};
@@ -195,7 +195,7 @@ proptest! {
         let kernels = kernels_of(architecture);
         let gpu = kernels.gpu;
         let (logits, bias) = (gpu.upload(&logits).unwrap(), gpu.upload(&[0.0; 64]).unwrap());
-        let (ids, weights) = kernels.route(&logits, &bias, used, true, 1.5).unwrap();
+        let (ids, weights) = kernels.route(&logits, &bias, used, true, 1.5, Score::SqrtSoftplus).unwrap();
         let (ids, weights) = (gpu.download(&ids).unwrap(), gpu.download(&weights).unwrap());
         prop_assert_eq!(ids.len(), tokens * used);
         for (ids, weights) in ids.chunks_exact(used).zip(weights.chunks_exact(used)) {
@@ -207,5 +207,29 @@ proptest! {
             let total: f32 = weights.iter().sum();
             prop_assert!(used == 1 || (total - 1.5).abs() <= 1e-5, "{total}");
         }
+    }
+
+    /// Softmax routes pick the experts of the highest logits, highest first, each weighed by its
+    /// share of the softmax over all logits.
+    #[test]
+    fn softmax_routes_weigh_experts_by_their_share(
+        architecture in architecture(),
+        logits in vec(-8.0_f32..8.0, 64),
+        used in 1_usize..9,
+    ) {
+        let kernels = kernels_of(architecture);
+        let gpu = kernels.gpu;
+        let mut order: Vec<usize> = (0..64).collect();
+        order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
+        let most = logits[order[0]];
+        let total: f32 = logits.iter().map(|l| (l - most).exp()).sum();
+        let (on_gpu, bias) = (gpu.upload(&logits).unwrap(), gpu.upload(&[0.0; 64]).unwrap());
+        let (ids, weights) =
+            kernels.route(&on_gpu, &bias, used, false, 1.0, Score::Softmax).unwrap();
+        let (ids, weights) = (gpu.download(&ids).unwrap(), gpu.download(&weights).unwrap());
+        let want: Vec<u32> = order[..used].iter().map(|&e| u32::try_from(e).unwrap()).collect();
+        prop_assert_eq!(ids, want);
+        let shares: Vec<f32> = order[..used].iter().map(|&e| (logits[e] - most).exp() / total).collect();
+        assert_close(&weights, &shares, 1e-6, "shares");
     }
 }

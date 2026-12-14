@@ -10,6 +10,7 @@ use crate::gguf::GgmlType;
 use crate::gpu::{
     Arena, Buffer, Bytes, CopyMemory, Download, Gpu, GpuError, GpuMatrix, TokenRows, int8_row_bytes,
 };
+use crate::rows::Score;
 
 use crate::matrix::{Matrix, Region, Resident, Split, Tokens};
 use crate::probes;
@@ -250,10 +251,9 @@ impl<'a> Router<'a> {
                 .bias_on_gpu
                 .get_or_init(|| gpu.upload(&self.bias).expect("the GPU holds the bias")),
         };
+        let score = Score::SqrtSoftplus;
         let (ids, weights) =
-            kernels
-                .rows
-                .route(logits, bias, self.used, self.normalize, self.scale)?;
+            (kernels.rows).route(logits, bias, self.used, self.normalize, self.scale, score)?;
         Ok(Routes {
             ids: gpu.queue_download(&ids)?,
             weights: gpu.queue_download(&weights)?,

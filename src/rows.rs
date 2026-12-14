@@ -32,6 +32,15 @@ pub(crate) fn spread(threads: usize) -> LaunchConfig {
     }
 }
 
+/// What a router scores each expert by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Score {
+    /// The square root of the softplus of its logit.
+    SqrtSoftplus,
+    /// Its share of the softmax over the logits.
+    Softmax,
+}
+
 /// The kernels over rows, loaded onto one GPU.
 #[derive(Debug)]
 pub struct RowKernels<'g> {
@@ -172,7 +181,7 @@ impl<'g> RowKernels<'g> {
     }
 
     /// Each token's `used` experts of the router's `logits`, highest biased score first, and their
-    /// weights: a row of ids and a row of weights a token.
+    /// weights: a row of ids and a row of weights a token. Scores are as `score` says.
     ///
     /// # Errors
     ///
@@ -188,6 +197,7 @@ impl<'g> RowKernels<'g> {
         used: usize,
         normalize: bool,
         scale: f32,
+        score: Score,
     ) -> Result<(Buffer<u32>, Buffer<f32>), GpuError> {
         let experts = bias.len();
         let tokens = logits.len() / experts;
@@ -209,8 +219,9 @@ impl<'g> RowKernels<'g> {
             block_dim: (THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
-        let [experts, used, normalize, tokens] =
-            [experts, used, usize::from(normalize), tokens].map(int);
+        let softmax = usize::from(score == Score::Softmax);
+        let [experts, used, normalize, tokens, softmax] =
+            [experts, used, usize::from(normalize), tokens, softmax].map(int);
         let mut launch = self.gpu.launcher(&self.route);
         launch
             .arg(logits)
@@ -221,7 +232,8 @@ impl<'g> RowKernels<'g> {
             .arg(&used)
             .arg(&normalize)
             .arg(&scale)
-            .arg(&tokens);
+            .arg(&tokens)
+            .arg(&softmax);
         self.gpu.timed(c"route", 0, || {
             // SAFETY: a warp reads its token's logits and writes its token's ids and weights.
             unsafe { launch.launch(config) }?;
