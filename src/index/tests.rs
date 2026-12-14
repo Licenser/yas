@@ -137,11 +137,15 @@ proptest! {
     #[test]
     fn tokens_pick_their_best_keys_earliest_first(
         architecture in architecture(),
-        (tokens, keys, scores) in (1_usize..20, 1_usize..3000).prop_flat_map(|(tokens, keys)| (
+        (tokens, keys, scores) in (1_usize..20, 1_usize..3000, any::<bool>()).prop_flat_map(|(tokens, keys, few)| (
             Just(tokens),
             Just(keys),
-            // Few values, so that equal scores are common.
-            vec((0_u8..8).prop_map(f32::from), tokens * keys),
+            // Few values, so that equal scores are common, or any of a range.
+            if few {
+                vec((0_u8..8).prop_map(f32::from), tokens * keys).boxed()
+            } else {
+                vec(-100.0_f32..100.0, tokens * keys).boxed()
+            },
         )),
         k in 1_usize..600,
         start in 0_usize..3000,
