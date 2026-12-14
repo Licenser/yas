@@ -295,8 +295,8 @@ const HALF_THREADS: u32 = 256;
 const AMPERE_CAPABILITY: i32 = 8;
 
 /// Rows a block of the single-token int8 kernels multiplies for matrices of `kind`, a warp each:
-/// the `ROWS` of the type's levels in `kernels/matrix.cuh`.
-const fn single_int8_rows(kind: GgmlType) -> u32 {
+/// the `ROWS` of the type's levels in `kernels/levels.cuh` and `kernels/matrix.cuh`.
+pub(crate) const fn single_int8_rows(kind: GgmlType) -> u32 {
     match kind {
         GgmlType::Q6_K | GgmlType::Q8_0 => 1,
         GgmlType::Q4_K => 2,
@@ -307,7 +307,7 @@ const fn single_int8_rows(kind: GgmlType) -> u32 {
 
 /// Blocks the single-token int8 kernels take for `rows` rows of `cols` columns of `kind`: a warp
 /// holds `32 / single_lanes` rows, as `single_lanes` in `kernels/matrix.cuh` gives them.
-fn single_blocks(kind: GgmlType, rows: usize, cols: usize) -> u32 {
+pub(crate) fn single_blocks(kind: GgmlType, rows: usize, cols: usize) -> u32 {
     let steps = cols / 64;
     let lanes = if steps < 32 && steps.is_power_of_two() {
         steps

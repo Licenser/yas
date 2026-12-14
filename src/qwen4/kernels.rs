@@ -4,7 +4,9 @@
 mod tests;
 
 use crate::gguf::GgmlType;
-use crate::gpu::{Buffer, Gpu, GpuError, GpuMatrix, Modules, int8_row_bytes};
+use crate::gpu::{
+    Buffer, Gpu, GpuError, GpuMatrix, Modules, int8_row_bytes, single_blocks, single_int8_rows,
+};
 use crate::index::IndexKernels;
 use crate::rows::{RowKernels, THREADS, int, spread};
 use cudarc::driver::sys::CUfunction_attribute;
@@ -111,6 +113,7 @@ pub struct Kernels<'g> {
     ple_conv: CudaFunction,
     ple_history: CudaFunction,
     read_up: Vec<(GgmlType, CudaFunction)>,
+    write_out: Vec<(GgmlType, CudaFunction)>,
 }
 
 /// The blocks a norm of few rows spreads its rows over.
@@ -124,9 +127,17 @@ const READ_UP: [(GgmlType, &str); 4] = [
     (GgmlType::Q8_0, "hyper_read_up_q8_0"),
 ];
 
-/// The most copies of the streams, and threads, a block of `hyper_read_up` takes: the kernels'
-/// `READ_UP_COPIES` and `READ_UP_THREADS`.
-const READ_UP_COPIES: usize = 8;
+/// The kernels of `hyper_write_out` by the type of the out projection they read.
+const WRITE_OUT: [(GgmlType, &str); 4] = [
+    (GgmlType::Q4_K, "hyper_write_out_q4_k"),
+    (GgmlType::Q5_K, "hyper_write_out_q5_k"),
+    (GgmlType::Q6_K, "hyper_write_out_q6_k"),
+    (GgmlType::Q8_0, "hyper_write_out_q8_0"),
+];
+
+/// The most copies of the streams a single token's read or write in one launch takes, and threads
+/// a block of `hyper_read_up` takes: the kernels' `MOST_COPIES` and `READ_UP_THREADS`.
+const MOST_COPIES: usize = 8;
 const READ_UP_THREADS: usize = 512;
 
 /// A single token's output of a mixture of experts in its parts: its shared expert's output,
@@ -194,6 +205,9 @@ impl<'g> Kernels<'g> {
             ple_conv: load("ple_conv")?,
             ple_history: load("ple_history")?,
             read_up: (READ_UP.iter())
+                .map(|&(kind, name)| load(name).map(|function| (kind, function)))
+                .collect::<Result<_, _>>()?,
+            write_out: (WRITE_OUT.iter())
                 .map(|&(kind, name)| load(name).map(|function| (kind, function)))
                 .collect::<Result<_, _>>()?,
         })
@@ -343,7 +357,7 @@ impl<'g> Kernels<'g> {
             && dim.is_multiple_of(32)
             && up.cols().is_multiple_of(128)
             && lanes.is_power_of_two()
-            && copies <= READ_UP_COPIES
+            && copies <= MOST_COPIES
             && 32 * copies * lanes <= READ_UP_THREADS
     }
 
@@ -410,6 +424,68 @@ impl<'g> Kernels<'g> {
             Ok(())
         })?;
         Ok(mixed)
+    }
+
+    /// Whether [`Kernels::hyper_write_out`] adds a single token's products with `out` to its
+    /// `copies` streams: of a type it has a kernel for, which the GPU multiplies a single token
+    /// with in int8.
+    #[must_use]
+    pub fn writes_out(&self, out: &GpuMatrix, copies: usize) -> bool {
+        self.write_out.iter().any(|(kind, _)| *kind == out.kind())
+            && self.gpu.takes_int8(out, 1)
+            && copies <= MOST_COPIES
+    }
+
+    /// Adds the products of `out` with a single token's int8 row `x` to the token's `copies`
+    /// streams, as [`Kernels::hyper_write`] adds a block's output with the injections from `rank`
+    /// on in `projected`: the bits of the single-token product and [`Kernels::hyper_write`].
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When [`Kernels::writes_out`] refuses `out`, `x` is not a token's int8 row of its columns,
+    /// `streams` not the token's streams of its rows, or `projected` holds no injections.
+    pub fn hyper_write_out(
+        &self,
+        streams: &mut CudaSlice<f32>,
+        out: &GpuMatrix,
+        x: &CudaSlice<u8>,
+        projected: &CudaSlice<f32>,
+        rank: usize,
+        copies: usize,
+    ) -> Result<(), GpuError> {
+        assert!(
+            self.writes_out(out, copies),
+            "a type and copies a block writes"
+        );
+        let (rows, cols) = (out.rows(), out.cols());
+        assert_eq!(x.len(), int8_row_bytes(cols), "a token's int8 row");
+        assert_eq!(streams.len(), copies * rows, "a token's streams");
+        assert!(projected.len() >= rank + copies, "the injections");
+        let (_, function) = (self.write_out.iter())
+            .find(|(kind, _)| *kind == out.kind())
+            .expect("checked above");
+        let weights = out.bytes();
+        let sizes = [rows, cols, copies, rank].map(int);
+        let mut launch = self.gpu.launcher(function);
+        launch.arg(streams).arg(&weights).arg(x).arg(projected);
+        for size in &sizes {
+            launch.arg(size);
+        }
+        let config = LaunchConfig {
+            grid_dim: (single_blocks(out.kind(), rows, cols), 1, 1),
+            block_dim: (single_int8_rows(out.kind()) * 32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        self.gpu.timed(c"hyper_write_out", weights.len(), || {
+            // SAFETY: a block reads its rows of `out`, the int8 row and the injections, and adds to
+            // its rows of each stream.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })
     }
 
     /// Adds a block's output `out` to each of a token's `copies` streams, weighted by 2 sigmoid of

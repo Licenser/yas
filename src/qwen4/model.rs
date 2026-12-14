@@ -749,8 +749,8 @@ impl<'a> Model<'a> {
         let int8 = self.mixer_takes_rows(&layer.mix, count);
         let Read { x, rows, projected } = self.read(streams, &layer.before_mix, int8)?;
         let state = &mut sequence.layers[l];
-        let out = self.mix(&layer.mix, &x, rows.as_deref(), state, sequence.position)?;
-        (self.kernels).hyper_write(streams, &out, &projected, rank, copies)?;
+        let (y, out) = self.mix(&layer.mix, &x, rows.as_deref(), state, sequence.position)?;
+        self.write_out(streams, out, &y, &projected)?;
         let int8 = layer.moe.takes_rows(count);
         let Read { x, rows, projected } = self.read(streams, &layer.before_moe, int8)?;
         match layer.moe.apply(&self.kernels, &x, rows.as_deref())? {
@@ -830,15 +830,15 @@ impl<'a> Model<'a> {
         }
     }
 
-    fn mix(
+    /// The mixer's outputs for the tokens of `x`, and the out projection that takes them.
+    fn mix<'m>(
         &self,
-        mix: &Mix,
+        mix: &'m Mix<'a>,
         x: &CudaSlice<f32>,
         x_rows: Option<&CudaSlice<u8>>,
         state: &mut LayerState,
         start: usize,
-    ) -> Result<Buffer<f32>, GpuError> {
-        let gpu = self.gpu;
+    ) -> Result<(Buffer<f32>, &'m Weights<'a>), GpuError> {
         let tokens = x.len() / self.config.dim;
         match (mix, state) {
             (
@@ -854,16 +854,18 @@ impl<'a> Model<'a> {
                 let y = self
                     .delta
                     .forward(weights, &projected, &gated, tokens, state)?;
-                out.apply_on_gpu(gpu, &*y)
+                Ok((y, out))
             }
-            (Mix::Attention(weights), LayerState::Attention(rows)) => {
-                self.attention(weights, rows, x, x_rows, start)
-            }
+            (Mix::Attention(weights), LayerState::Attention(rows)) => Ok((
+                self.attention(weights, rows, x, x_rows, start)?,
+                &weights.out,
+            )),
             _ => unreachable!("a layer's state is of its mixer"),
         }
     }
 
-    /// Attention of the tokens of `x`, from row `start` on, over the rows so far and theirs.
+    /// Attention of the tokens of `x`, from row `start` on, over the rows so far and theirs: the
+    /// heads' gated outputs, which the out projection takes.
     fn attention(
         &self,
         weights: &Attention,
@@ -878,7 +880,7 @@ impl<'a> Model<'a> {
             q,
             k,
             v,
-            out,
+            out: _,
             q_norm,
             k_norm,
             indexer,
@@ -953,7 +955,27 @@ impl<'a> Model<'a> {
             start,
             picks.as_ref(),
         )?;
-        out.apply_on_gpu(gpu, &*attended)
+        Ok(attended)
+    }
+
+    /// Adds the products of `out` with the tokens of `y` to the streams, weighted by the write's
+    /// injections in `projected`: one launch for a single token that `out` multiplies in int8.
+    fn write_out(
+        &self,
+        streams: &mut CudaSlice<f32>,
+        out: &Weights,
+        y: &CudaSlice<f32>,
+        projected: &CudaSlice<f32>,
+    ) -> Result<(), GpuError> {
+        let (gpu, k) = (self.gpu, &self.kernels);
+        let (copies, rank) = (self.config.hyper.copies, self.config.hyper.rank);
+        let single = y.len() == out.cols();
+        if let Some(matrix) = (out.matrix_on(gpu)).filter(|m| single && k.writes_out(m, copies)) {
+            let rows = gpu.rounded_to_int8(y, out.cols())?;
+            return k.hyper_write_out(streams, matrix, &rows, projected, rank, copies);
+        }
+        let products = out.apply_on_gpu(gpu, y)?;
+        k.hyper_write(streams, &products, projected, rank, copies)
     }
 
     /// The products of the tokens of `x` with each of `matrices`, which all read them: one launch

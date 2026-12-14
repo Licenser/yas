@@ -324,6 +324,38 @@ proptest! {
     }
 }
 
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(8))]
+
+    /// A single token's products with an out projection, added to its streams in one launch, give
+    /// the bits of the single-token product and then `hyper_write`.
+    #[test]
+    fn a_tokens_out_products_write_the_streams_as_hyper_write(
+        kind in prop_oneof![Just(GgmlType::Q8_0), Just(GgmlType::Q4_K)],
+        dim in 1_usize..300,
+        cols in (1_usize..17).prop_map(|n| 256 * n),
+        copies in 1_usize..5,
+        rank in 1_usize..40,
+        seed in any::<u64>(),
+    ) {
+        let bits = |v: &CudaSlice<f32>| floats(v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        let out = drawn(kind, dim, cols, seed);
+        prop_assert!(KERNELS.writes_out(&out, copies));
+        let y = GPU.upload(&values(seed ^ 1, cols, 1.0)).unwrap();
+        let rows = GPU.rounded_to_int8(&y, cols).unwrap();
+        let projected = GPU.upload(&values(seed ^ 2, rank + copies, 3.0)).unwrap();
+        let streams = values(seed ^ 3, copies * dim, 4.0);
+
+        let mut products = GPU.zeros(dim).unwrap();
+        out.apply(&GPU, Tokens::Rounded(&y, &rows), &mut products).unwrap();
+        let mut want = GPU.upload(&streams).unwrap();
+        KERNELS.hyper_write(&mut want, &products, &projected, rank, copies).unwrap();
+        let mut got = GPU.upload(&streams).unwrap();
+        KERNELS.hyper_write_out(&mut got, &out, &rows, &projected, rank, copies).unwrap();
+        prop_assert_eq!(bits(&got), bits(&want));
+    }
+}
+
 /// The read through the up projection in one launch takes only the shapes and types its kernels
 /// multiply in a block, and leaves the rest to the three kernels.
 #[test]

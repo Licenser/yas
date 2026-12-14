@@ -95,8 +95,9 @@ extern "C" __global__ void hyper_mix(const float* __restrict__ normed, const flo
     }
 }
 
-// The most copies of the streams and threads a block of `hyper_read_up` takes.
-constexpr int READ_UP_COPIES = 8;
+// The most copies of the streams a single token's read or write in one launch takes, and threads a block of
+// `hyper_read_up` takes.
+constexpr int MOST_COPIES = 8;
 constexpr int READ_UP_THREADS = 512;
 
 // Block (32 columns) of `copies * lanes` warps, `lanes = rank / 64` lanes a row of `up`: a single token's hyper read
@@ -122,10 +123,10 @@ __device__ __forceinline__ void hyper_read_up(const float* __restrict__ projecte
     if constexpr (!HasDots<Levels>::value) {
         Levels::decode(blocks, col, q, d, m);
     }
-    float own[READ_UP_COPIES];
+    float own[MOST_COPIES];
     if (warp == 0) {
 #pragma unroll
-        for (int c = 0; c < READ_UP_COPIES; ++c) {
+        for (int c = 0; c < MOST_COPIES; ++c) {
             own[c] = c < copies ? normed[static_cast<size_t>(c) * dim + first + lane] : 0.0f;
         }
     }
@@ -150,7 +151,7 @@ __device__ __forceinline__ void hyper_read_up(const float* __restrict__ projecte
     if (warp == 0) {
         float total = 0.0f;
 #pragma unroll
-        for (int c = 0; c < READ_UP_COPIES; ++c) {
+        for (int c = 0; c < MOST_COPIES; ++c) {
             if (c < copies) {
                 total += own[c] * sigmoid(gates[32 * c + lane]);
             }
@@ -174,6 +175,49 @@ HYPER_READ_UP(q4_k, Q4KLevels)
 HYPER_READ_UP(q5_k, Q5KLevels)
 HYPER_READ_UP(q6_k, Q6KLevels)
 HYPER_READ_UP(q8_0, Q8_0Levels)
+
+// Block `blockIdx.x` of `Levels::ROWS` warps, `single_lanes` lanes a row: a single token's products of the rows of `w`
+// with its int8 row `x`, as single_products gives them, each added to the token's `copies` streams as hyper_write adds
+// a block's output, weighted by 2 sigmoid of the stream's injection, from `rank` on in `projected`, over `copies`.
+template <typename Levels>
+__device__ __forceinline__ void hyper_write_out(float* __restrict__ streams, const typename Levels::Block* w,
+                                                const uint8_t* x, const float* __restrict__ projected, int rows,
+                                                int cols, int copies, int rank) {
+    const int lanes = single_lanes(cols);
+    const int first = (blockIdx.x * Levels::ROWS + threadIdx.x / 32) * (32 / lanes) + threadIdx.x % 32 / lanes;
+    const bool writes = threadIdx.x % lanes == 0 && first < rows;
+    // The row's streams and injections load while the product sums; their weights follow it.
+    float before[MOST_COPIES], injections[MOST_COPIES];
+#pragma unroll
+    for (int copy = 0; copy < MOST_COPIES; ++copy) {
+        const bool here = writes && copy < copies;
+        before[copy] = here ? streams[static_cast<size_t>(copy) * rows + first] : 0.0f;
+        injections[copy] = here ? projected[rank + copy] : 0.0f;
+    }
+    int row;
+    const float sum = single_product<Levels>(w, x, rows, cols, blockIdx.x, row);
+    if (writes) {
+#pragma unroll
+        for (int copy = 0; copy < MOST_COPIES; ++copy) {
+            if (copy < copies) {
+                const float weight = 2.0f * sigmoid(injections[copy] / copies);
+                streams[static_cast<size_t>(copy) * rows + row] = before[copy] + sum * weight;
+            }
+        }
+    }
+}
+
+#define HYPER_WRITE_OUT(name, Levels)                                                                                  \
+    extern "C" __global__ void __launch_bounds__(Levels::ROWS * 32)                                                    \
+        hyper_write_out_##name(float* streams, const Levels::Block* w, const uint8_t* x, const float* projected,       \
+                               int rows, int cols, int copies, int rank) {                                             \
+        hyper_write_out<Levels>(streams, w, x, projected, rows, cols, copies, rank);                                   \
+    }
+
+HYPER_WRITE_OUT(q4_k, Q4KLevels)
+HYPER_WRITE_OUT(q5_k, Q5KLevels)
+HYPER_WRITE_OUT(q6_k, Q6KLevels)
+HYPER_WRITE_OUT(q8_0, Q8_0Levels)
 
 // The write of a hyper-connection: adds a block's output `out`, `dim` a token, to each of the token's `copies`
 // streams, weighted by 2 sigmoid of the stream's injection over `copies`; the injections are the `copies` values from
