@@ -22,9 +22,11 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueueDepth(pub usize);
 
-/// What the engine produces for a job, in order: text, then one `Finish`.
+/// What the engine produces for a job, in order: reasoning and text, then one `Finish`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
+    /// The next piece of the reasoning the model writes before its answer, when asked to think.
+    Reasoning(String),
     /// The next piece of the answer.
     Text(String),
     /// The answer is complete.

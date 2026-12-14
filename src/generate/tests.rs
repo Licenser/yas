@@ -33,7 +33,15 @@ impl Run {
     fn text(&self) -> String {
         let texts = self.events.iter().filter_map(|event| match event {
             Event::Text(text) => Some(text.as_str()),
-            Event::Finish { .. } => None,
+            Event::Reasoning(_) | Event::Finish { .. } => None,
+        });
+        texts.collect()
+    }
+
+    fn reasoning(&self) -> String {
+        let texts = self.events.iter().filter_map(|event| match event {
+            Event::Reasoning(text) => Some(text.as_str()),
+            Event::Text(_) | Event::Finish { .. } => None,
         });
         texts.collect()
     }
@@ -46,7 +54,7 @@ impl Run {
                 completion,
                 ..
             } => Some((*reason, *prompt, *completion)),
-            Event::Text(_) => None,
+            Event::Reasoning(_) | Event::Text(_) => None,
         }
     }
 
@@ -54,7 +62,7 @@ impl Run {
     fn take_kept(&mut self) -> Option<TokenCount> {
         match self.events.last_mut()? {
             Event::Finish { kept, .. } => Some(std::mem::take(kept)),
-            Event::Text(_) => None,
+            Event::Reasoning(_) | Event::Text(_) => None,
         }
     }
 }
@@ -118,6 +126,23 @@ fn ids(text: &str) -> Vec<u32> {
         .collect()
 }
 
+/// The text of `tokens` as the answer gives it, an unfinished character at the end as U+FFFD.
+fn decoded(tokens: &[u32]) -> String {
+    let mut decoder = TOKENIZER.decoder();
+    let mut text: String = (tokens.iter())
+        .map(|&t| decoder.push(TokenId(t)).unwrap())
+        .collect();
+    text.push_str(&decoder.finish());
+    text
+}
+
+/// The fixture's one token for `</think>`, which ends an answer's reasoning.
+fn reasoning_end() -> u32 {
+    let end = ids("</think>");
+    assert_eq!(end.len(), 1);
+    end[0]
+}
+
 fn prompt() -> Vec<TokenId> {
     TOKENIZER.encode("<｜begin▁of▁sentence｜>Hi").unwrap()
 }
@@ -169,6 +194,18 @@ fn a_stop_sequence_ends_the_answer_before_it() {
         assert_eq!(run.fed.len(), completion.0 as usize);
         assert!(completion.0 < u32::try_from(script.len()).unwrap());
     }
+}
+
+#[test]
+fn stop_sequences_end_the_answer_and_pass_over_its_reasoning() {
+    let mut script = ids("Hello world");
+    script.push(reasoning_end());
+    script.extend(ids("Hello world, and more"));
+    let thinking = json!({"stop": "o w", "chat_template_kwargs": {"enable_thinking": true}});
+    let run = run(&thinking, &script, 100, true);
+    assert_eq!(run.reasoning(), "Hello world");
+    assert_eq!(run.text(), "Hell");
+    assert_eq!(run.finish().unwrap().0, FinishReason::Stop);
 }
 
 #[test]
@@ -246,6 +283,34 @@ proptest! {
         let reason = if ended { FinishReason::Stop } else { FinishReason::Length };
         prop_assert_eq!(run.finish(), Some((reason, count(prompt().len()), count(sampled))));
         prop_assert_eq!(run.fed.len(), sampled);
+    }
+
+    /// With thinking on, the tokens before `</think>` are the answer's reasoning and those after
+    /// it its text, whatever token ends it; with thinking off `</think>` is text like any other.
+    #[test]
+    fn a_thinking_answer_gives_its_reasoning_apart_from_its_text(
+        thought in vec(2..738_u32, 0..8),
+        said in vec(2..738_u32, 0..8),
+        limit in 0..20_usize,
+    ) {
+        let end = reasoning_end();
+        let script = [thought, vec![end], said, vec![EOS]].concat();
+        let asked = json!({"max_tokens": limit, "chat_template_kwargs": {"enable_thinking": true}});
+        let thinking = run(&asked, &script, 1000, true);
+        let sampled = &script[..limit.min(script.len())];
+        let words: Vec<u32> = sampled.iter().copied().take_while(|&t| t != EOS).collect();
+        let (reasoning, text) = match words.iter().position(|&t| t == end) {
+            Some(at) => (&words[..at], &words[at + 1..]),
+            None => (&words[..], &[][..]),
+        };
+        prop_assert_eq!(thinking.reasoning(), decoded(reasoning));
+        prop_assert_eq!(thinking.text(), decoded(text));
+        let reason = if sampled.len() == script.len() { FinishReason::Stop } else { FinishReason::Length };
+        prop_assert_eq!(thinking.finish(), Some((reason, count(prompt().len()), count(sampled.len()))));
+
+        let plain = run(&json!({"max_tokens": limit}), &script, 1000, true);
+        prop_assert_eq!(plain.reasoning(), "");
+        prop_assert_eq!(plain.text(), decoded(&words));
     }
 
     /// The prompt tokens the model has read stay out of its first call and are counted as kept;

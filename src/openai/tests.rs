@@ -229,6 +229,7 @@ proptest! {
         created in any::<u64>(),
         model in any::<String>(),
         content in any::<String>(),
+        reasoning in option::of(any::<String>()),
         (finish_reason, finish_name) in finish_reason(),
         prompt in token_count(),
         kept in token_count(),
@@ -240,11 +241,18 @@ proptest! {
             model: ModelId(model.clone()),
             choices: vec![Choice {
                 index: ChoiceIndex(0),
-                message: AssistantMessage { content: content.clone() },
+                message: AssistantMessage {
+                    content: content.clone(),
+                    reasoning_content: reasoning.clone(),
+                },
                 finish_reason,
             }],
             usage: Usage::new(prompt, kept, completion),
         });
+        let mut message = json!({"role": "assistant", "content": content});
+        if let Some(reasoning) = reasoning {
+            message["reasoning_content"] = json!(reasoning);
+        }
         prop_assert_eq!(written, json!({
             "id": id,
             "object": "chat.completion",
@@ -252,7 +260,7 @@ proptest! {
             "model": model,
             "choices": [{
                 "index": 0,
-                "message": {"role": "assistant", "content": content},
+                "message": message,
                 "finish_reason": finish_name
             }],
             "usage": usage_json(prompt, kept, completion)
@@ -266,6 +274,7 @@ proptest! {
         model in any::<String>(),
         first in any::<bool>(),
         content in option::of(any::<String>()),
+        reasoning in option::of(any::<String>()),
         finish in option::of(finish_reason()),
         usage in option::of((token_count(), token_count(), token_count())),
     ) {
@@ -278,6 +287,7 @@ proptest! {
                 delta: Delta {
                     role: first.then_some(Role::Assistant),
                     content: content.clone(),
+                    reasoning_content: reasoning.clone(),
                 },
                 finish_reason: finish.map(|(reason, _)| reason),
             }],
@@ -290,6 +300,9 @@ proptest! {
         }
         if let Some(content) = content {
             delta.insert("content".into(), json!(content));
+        }
+        if let Some(reasoning) = reasoning {
+            delta.insert("reasoning_content".into(), json!(reasoning));
         }
         let mut expected = json!({
             "id": id,

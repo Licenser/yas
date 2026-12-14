@@ -256,8 +256,10 @@ async fn complete(
     mut events: UnboundedReceiver<Event>,
 ) -> Result<ChatCompletion, ApiError> {
     let mut content = String::new();
+    let mut reasoning: Option<String> = None;
     while let Some(event) = events.recv().await {
         match event {
+            Event::Reasoning(text) => reasoning.get_or_insert_default().push_str(&text),
             Event::Text(text) => content.push_str(&text),
             Event::Finish {
                 reason,
@@ -271,7 +273,10 @@ async fn complete(
                     model: answer.model,
                     choices: vec![Choice {
                         index: ChoiceIndex(0),
-                        message: AssistantMessage { content },
+                        message: AssistantMessage {
+                            content,
+                            reasoning_content: reasoning,
+                        },
                         finish_reason: reason,
                     }],
                     usage: Usage::new(prompt, kept, completion),
@@ -317,15 +322,24 @@ fn chunks(
                 let delta = Delta {
                     role: Some(Role::Assistant),
                     content: Some(String::new()),
+                    reasoning_content: None,
                 };
                 streaming.answer.delta(delta, None)
             }
             Phase::Generating => match streaming.events.recv().await {
+                Some(Event::Reasoning(text)) => {
+                    streaming.phase = Phase::Generating;
+                    let delta = Delta {
+                        reasoning_content: Some(text),
+                        ..Delta::default()
+                    };
+                    streaming.answer.delta(delta, None)
+                }
                 Some(Event::Text(text)) => {
                     streaming.phase = Phase::Generating;
                     let delta = Delta {
-                        role: None,
                         content: Some(text),
+                        ..Delta::default()
                     };
                     streaming.answer.delta(delta, None)
                 }

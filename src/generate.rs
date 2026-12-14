@@ -5,13 +5,14 @@
 mod tests;
 
 use crate::engine::{Event, Job, Reply};
-use crate::openai::{FinishReason, Stop};
+use crate::openai::{FinishReason, Stop, Thinking};
 use crate::probes;
 use crate::sampler::Sampler;
 use crate::stop::{Passed, StopFilter};
 use crate::tokenizer::{Decoder, Tokenizer, TokenizerError};
 use crate::tokens::{TokenCount, TokenId};
 use std::fmt;
+use std::mem;
 use std::time::{Duration, Instant};
 
 /// What an answer came to.
@@ -39,6 +40,10 @@ pub fn answer(
         mut prompt,
         reply,
     } = job;
+    let reasoning = match request.thinking() {
+        Thinking::On => reasoning_end(tokenizer),
+        Thinking::Off => None,
+    };
     let prompted = TokenCount(u32::try_from(prompt.len()).unwrap_or(u32::MAX));
     probes::answer_start(prompted);
     let room = TokenCount(context.0.saturating_sub(prompted.0));
@@ -51,6 +56,7 @@ pub fn answer(
             request.seed,
         ),
         decoder: tokenizer.decoder(),
+        reasoning,
         filter: StopFilter::new(sequences(request.stop)),
         limit: request
             .max_completion_tokens
@@ -192,6 +198,8 @@ struct Generation<'a> {
     reply: &'a Reply,
     sampler: Sampler,
     decoder: Decoder<'a>,
+    /// The token that ends the answer's reasoning, while the answer is still in it.
+    reasoning: Option<TokenId>,
     filter: StopFilter,
     /// The most tokens the answer may take.
     limit: TokenCount,
@@ -220,12 +228,22 @@ impl Generation<'_> {
             if token == self.tokenizer.eos() {
                 return self.end(FinishReason::Stop);
             }
-            let piece = self.decoder.push(token).map_err(Cut::Unknown)?;
-            match self.filter.push(&piece) {
-                Passed::Text(text) => send(self.reply, text)?,
-                Passed::Stopped(text) => {
-                    send(self.reply, text)?;
-                    return Ok((FinishReason::Stop, self.completion));
+            if self.reasoning == Some(token) {
+                self.reasoning = None;
+                let rest = mem::replace(&mut self.decoder, self.tokenizer.decoder()).finish();
+                send(self.reply, rest, Event::Reasoning)?;
+            } else {
+                let piece = self.decoder.push(token).map_err(Cut::Unknown)?;
+                if self.reasoning.is_some() {
+                    send(self.reply, piece, Event::Reasoning)?;
+                } else {
+                    match self.filter.push(&piece) {
+                        Passed::Text(text) => send(self.reply, text, Event::Text)?,
+                        Passed::Stopped(text) => {
+                            send(self.reply, text, Event::Text)?;
+                            return Ok((FinishReason::Stop, self.completion));
+                        }
+                    }
                 }
             }
             fed.clear();
@@ -238,27 +256,40 @@ impl Generation<'_> {
         let Self {
             reply,
             decoder,
+            reasoning,
             mut filter,
             completion,
             ..
         } = self;
+        if reasoning.is_some() {
+            send(reply, decoder.finish(), Event::Reasoning)?;
+            return Ok((reason, completion));
+        }
         let text = match filter.push(&decoder.finish()) {
             Passed::Text(text) => match filter.finish() {
                 Passed::Text(rest) | Passed::Stopped(rest) => text + &rest,
             },
             Passed::Stopped(text) => text,
         };
-        send(reply, text)?;
+        send(reply, text, Event::Text)?;
         Ok((reason, completion))
     }
 }
 
-/// Sends `text` unless it is empty.
-fn send(reply: &Reply, text: String) -> Result<(), Cut> {
-    if text.is_empty() || reply.send(Event::Text(text)) {
+/// Sends `text` as the event `kind` makes of it, unless it is empty.
+fn send(reply: &Reply, text: String, kind: fn(String) -> Event) -> Result<(), Cut> {
+    if text.is_empty() || reply.send(kind(text)) {
         Ok(())
     } else {
         Err(Cut::Gone)
+    }
+}
+
+/// The token that ends an answer's reasoning, when the vocabulary holds `</think>` as one.
+fn reasoning_end(tokenizer: &Tokenizer) -> Option<TokenId> {
+    match tokenizer.encode("</think>").ok()?.as_slice() {
+        &[token] => Some(token),
+        _ => None,
     }
 }
 

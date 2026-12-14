@@ -471,17 +471,23 @@ fn finish_reason() -> impl Strategy<Value = FinishReason> {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
-    /// A client gets the same answer whether it streams or not.
+    /// A client gets the same answer and reasoning whether it streams or not.
     #[test]
     fn streamed_and_plain_answers_agree(
-        texts in vec(any::<String>(), 0..8),
+        pieces in vec((any::<bool>(), any::<String>()), 0..8),
         reason in finish_reason(),
         prompt in 0..100_000_u32,
         kept in 0..100_000_u32,
         completion in 0..100_000_u32,
         include_usage in any::<bool>(),
     ) {
-        let mut events: Vec<Event> = texts.iter().cloned().map(Event::Text).collect();
+        let joined = |reasoning: bool| -> String {
+            pieces.iter().filter(|(r, _)| *r == reasoning).map(|(_, text)| text.as_str()).collect()
+        };
+        let (texts, thought) = (joined(false), joined(true));
+        let mut events: Vec<Event> = (pieces.iter().cloned())
+            .map(|(reasoning, text)| if reasoning { Event::Reasoning(text) } else { Event::Text(text) })
+            .collect();
         events.push(finish(reason, prompt, kept, completion));
         let (plain, streamed) = runtime().unwrap().block_on(async {
             let (engine, _requests) = engine(events);
@@ -500,8 +506,17 @@ proptest! {
             .iter()
             .filter_map(|chunk| chunk["choices"][0]["delta"]["content"].as_str())
             .collect();
-        prop_assert_eq!(&streamed_text, &texts.concat());
-        prop_assert_eq!(&plain["choices"][0]["message"]["content"], &json!(texts.concat()));
+        prop_assert_eq!(&streamed_text, &texts);
+        prop_assert_eq!(&plain["choices"][0]["message"]["content"], &json!(texts));
+
+        let streamed_reasoning: Vec<&str> = chunks
+            .iter()
+            .filter_map(|chunk| chunk["choices"][0]["delta"]["reasoning_content"].as_str())
+            .collect();
+        prop_assert_eq!(streamed_reasoning.concat(), thought.clone());
+        let reasoned = pieces.iter().any(|(reasoning, _)| *reasoning);
+        let plain_reasoning = plain["choices"][0]["message"].get("reasoning_content").cloned();
+        prop_assert_eq!(plain_reasoning, reasoned.then(|| json!(thought)));
 
         let finish_reasons: Vec<&Value> = chunks
             .iter()

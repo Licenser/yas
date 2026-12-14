@@ -234,6 +234,9 @@ pub struct Choice {
 #[serde(tag = "role", rename = "assistant")]
 pub struct AssistantMessage {
     pub content: String,
+    /// The reasoning the model wrote before its answer, when the request asked it to think.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 /// Why generation stopped.
@@ -308,6 +311,8 @@ pub struct Delta {
     pub role: Option<Role>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 /// Who wrote a streamed answer.
