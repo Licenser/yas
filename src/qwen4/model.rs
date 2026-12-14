@@ -3,7 +3,7 @@
 
 use crate::delta::{self, Delta, DeltaState, DeltaWeights};
 use crate::gguf::{Gguf, TensorRef};
-use crate::gpu::{Arena, Buffer, Bytes, Gpu, GpuError, Tokens};
+use crate::gpu::{Arena, Buffer, Bytes, Gpu, GpuError, Tokens, int8_row_bytes};
 use crate::index::{IndexHeads, MOST_SCORES, Seen};
 use crate::matrix::{Matrix, MatrixError};
 use crate::ngram::{Before, HashTables, Lookback, NgramHash, NgramRules};
@@ -680,8 +680,9 @@ impl<'a> Model<'a> {
             self.pass(pass, sequence)?;
         }
         let last = self.pass(last, sequence)?;
-        let (mixed, _) = self.read(&last, &self.head)?;
-        let logits = self.output.apply_on_gpu(self.gpu, &*mixed)?;
+        let int8 = self.takes_rows(&[&self.output], 1);
+        let Read { x: mixed, rows, .. } = self.read(&last, &self.head, int8)?;
+        let logits = (self.output).apply_on_gpu(self.gpu, with_rows(&mixed, rows.as_deref()))?;
         self.gpu.download(&logits)
     }
 
@@ -706,12 +707,15 @@ impl<'a> Model<'a> {
             if l == config.ple.layer {
                 self.add_ple(tokens, &mut streams, sequence)?;
             }
-            let (x, projected) = self.read(&streams, &layer.before_mix)?;
-            let out = self.mix(&layer.mix, &x, &mut sequence.layers[l], sequence.position)?;
+            let int8 = self.mixer_takes_rows(&layer.mix, count);
+            let Read { x, rows, projected } = self.read(&streams, &layer.before_mix, int8)?;
+            let state = &mut sequence.layers[l];
+            let out = self.mix(&layer.mix, &x, rows.as_deref(), state, sequence.position)?;
             self.kernels
                 .hyper_write(&mut streams, &out, &projected, config.hyper.rank, copies)?;
-            let (x, projected) = self.read(&streams, &layer.before_moe)?;
-            let out = layer.moe.apply(&self.kernels, &x)?;
+            let int8 = layer.moe.takes_rows(count);
+            let Read { x, rows, projected } = self.read(&streams, &layer.before_moe, int8)?;
+            let out = layer.moe.apply(&self.kernels, &x, rows.as_deref())?;
             self.kernels
                 .hyper_write(&mut streams, &out, &projected, config.hyper.rank, copies)?;
         }
@@ -721,29 +725,62 @@ impl<'a> Model<'a> {
 
     /// A hyper-connection's read of the streams: the mixed row each token gives its block, and its
     /// projection, whose values past the bottleneck are the streams' injections.
-    fn read(
-        &self,
-        streams: &CudaSlice<f32>,
-        hyper: &Hyper,
-    ) -> Result<(Buffer<f32>, Buffer<f32>), GpuError> {
-        let config = &self.config;
+    /// The tokens' read of the streams, with its int8 rows where `int8`, and the projections
+    /// that weigh the write after it.
+    fn read(&self, streams: &CudaSlice<f32>, hyper: &Hyper, int8: bool) -> Result<Read, GpuError> {
+        let (gpu, config) = (self.gpu, &self.config);
         let (dim, copies, rank) = (config.dim, config.hyper.copies, config.hyper.rank);
-        let normed = self
-            .kernels
-            .group_norm(streams, &hyper.norm, dim, config.norm_eps)?;
-        let projected = hyper.down.apply_on_gpu(self.gpu, &*normed)?;
-        let low = self
-            .kernels
-            .hyper_low(&projected, hyper.down.rows(), rank, copies)?;
-        let gates = hyper.up.apply_on_gpu(self.gpu, &*low)?;
-        let mixed = self.kernels.hyper_mix(&normed, &gates, dim, copies)?;
-        Ok((mixed, projected))
+        let tokens = streams.len() / (copies * dim);
+        let rows_of = |wanted: bool, cols: usize| {
+            // SAFETY: the kernel given them writes every group of every row.
+            let rows = || unsafe { gpu.unwritten::<u8>(tokens * int8_row_bytes(cols)) };
+            wanted.then(rows).transpose()
+        };
+        let mut rows = rows_of(self.takes_rows(&[&hyper.down], tokens), copies * dim)?;
+        let normed = (self.kernels).group_norm(
+            streams,
+            &hyper.norm,
+            dim,
+            config.norm_eps,
+            rows.as_deref_mut(),
+        )?;
+        let projected = (hyper.down).apply_on_gpu(gpu, with_rows(&normed, rows.as_deref()))?;
+        let mut rows = rows_of(self.takes_rows(&[&hyper.up], tokens), rank)?;
+        let low = (self.kernels).hyper_low(
+            &projected,
+            hyper.down.rows(),
+            rank,
+            copies,
+            rows.as_deref_mut(),
+        )?;
+        let gates = hyper
+            .up
+            .apply_on_gpu(gpu, with_rows(&low, rows.as_deref()))?;
+        let mut rows = rows_of(int8, dim)?;
+        let mixed = (self.kernels).hyper_mix(&normed, &gates, dim, copies, rows.as_deref_mut())?;
+        Ok(Read {
+            x: mixed,
+            rows,
+            projected,
+        })
+    }
+
+    /// Whether every matrix of `mix` that reads its input multiplies `tokens` tokens from int8
+    /// rows.
+    fn mixer_takes_rows(&self, mix: &Mix, tokens: usize) -> bool {
+        match mix {
+            Mix::Delta {
+                projection, gates, ..
+            } => self.takes_rows(&[projection, gates], tokens),
+            Mix::Attention(a) => self.takes_rows(&[&a.q, &a.k, &a.v], tokens),
+        }
     }
 
     fn mix(
         &self,
         mix: &Mix,
         x: &CudaSlice<f32>,
+        x_rows: Option<&CudaSlice<u8>>,
         state: &mut LayerState,
         start: usize,
     ) -> Result<Buffer<f32>, GpuError> {
@@ -759,16 +796,15 @@ impl<'a> Model<'a> {
                 },
                 LayerState::Delta(state),
             ) => {
-                let rows = self.rows_for(x, &[projection, gates])?;
-                let projected = projection.apply_on_gpu(gpu, with_rows(x, rows.as_deref()))?;
-                let gates = gates.apply_on_gpu(gpu, with_rows(x, rows.as_deref()))?;
+                let projected = projection.apply_on_gpu(gpu, with_rows(x, x_rows))?;
+                let gates = gates.apply_on_gpu(gpu, with_rows(x, x_rows))?;
                 let y = self
                     .delta
                     .forward(weights, &projected, &gates, tokens, state)?;
                 out.apply_on_gpu(gpu, &*y)
             }
             (Mix::Attention(weights), LayerState::Attention(rows)) => {
-                self.attention(weights, rows, x, start)
+                self.attention(weights, rows, x, x_rows, start)
             }
             _ => unreachable!("a layer's state is of its mixer"),
         }
@@ -780,6 +816,7 @@ impl<'a> Model<'a> {
         weights: &Attention,
         rows: &mut Rows,
         x: &CudaSlice<f32>,
+        x_rows: Option<&CudaSlice<u8>>,
         start: usize,
     ) -> Result<Buffer<f32>, GpuError> {
         let gpu = self.gpu;
@@ -802,10 +839,9 @@ impl<'a> Model<'a> {
         let a = &self.config.attention;
         let hd = a.head_dim;
         let mask = self.index(indexer, x, index_keys, blocks, start)?;
-        let rows = self.rows_for(x, &[q, k, v])?;
-        let full = q.apply_on_gpu(gpu, with_rows(x, rows.as_deref()))?;
-        let new_keys = k.apply_on_gpu(gpu, with_rows(x, rows.as_deref()))?;
-        let new_values = v.apply_on_gpu(gpu, with_rows(x, rows.as_deref()))?;
+        let full = q.apply_on_gpu(gpu, with_rows(x, x_rows))?;
+        let new_keys = k.apply_on_gpu(gpu, with_rows(x, x_rows))?;
+        let new_values = v.apply_on_gpu(gpu, with_rows(x, x_rows))?;
         let prepare = |norm, rope_dim| Prepare {
             norm,
             rope_dim,
@@ -876,14 +912,20 @@ impl<'a> Model<'a> {
         x: &CudaSlice<f32>,
         matrices: &[&Weights],
     ) -> Result<Option<Buffer<u8>>, GpuError> {
-        let gpu = self.gpu;
         let Some(cols) = matrices.first().map(|w| w.cols()) else {
             return Ok(None);
         };
-        let tokens = x.len() / cols;
+        let shared = matrices.len() > 1 && self.takes_rows(matrices, x.len() / cols);
+        shared
+            .then(|| self.gpu.rounded_to_int8(x, cols))
+            .transpose()
+    }
+
+    /// Whether each of `matrices` multiplies `tokens` tokens from their int8 rows.
+    fn takes_rows(&self, matrices: &[&Weights], tokens: usize) -> bool {
+        let gpu = self.gpu;
         let int8 = |w: &&Weights| w.matrix_on(gpu).is_some_and(|m| gpu.takes_int8(m, tokens));
-        let shared = matrices.len() > 1 && matrices.iter().all(int8);
-        shared.then(|| gpu.rounded_to_int8(x, cols)).transpose()
+        matrices.iter().all(int8)
     }
 
     /// Writes the index keys of the tokens of `x`, from row `start` on, and pools the blocks they
@@ -1039,6 +1081,14 @@ impl<'a> Model<'a> {
         sequence.room = room;
         Ok(())
     }
+}
+
+/// A read of the hyper streams: the tokens' input to a block, its int8 rows where asked, and the
+/// projections that weigh the write after the block.
+struct Read {
+    x: Buffer<f32>,
+    rows: Option<Buffer<u8>>,
+    projected: Buffer<f32>,
 }
 
 /// The tokens of `x`, with their int8 rows where given.

@@ -8,14 +8,16 @@
 #include <cuda_fp16.h>
 
 #include "architecture.cuh"
+#include "int8.cuh"
 #include "reduce.cuh"
 
 __device__ __forceinline__ float silu(float x) { return x / (1.0f + expf(-x)); }
 
 // Block (row): scales row blockIdx.x of `x`, `n` floats, to a root mean square of one, then by the `n` floats of
-// `weight` from (row % groups) * n on, into `out`; a token's streams are `groups` rows of one weight.
+// `weight` from (row % groups) * n on, into `out`; a token's streams are `groups` rows of one weight. Unless `rows`
+// is null, each token's `groups` rows also go there as one int8 row, `n` a multiple of 32.
 extern "C" __global__ void group_norm(const float* __restrict__ x, const float* __restrict__ weight,
-                                      float* __restrict__ out, int n, int groups, float eps) {
+                                      float* __restrict__ out, int n, int groups, float eps, uint8_t* rows) {
     const size_t row = blockIdx.x;
     const float* from = x + row * n;
     const float* scale = weight + (row % groups) * n;
@@ -24,25 +26,38 @@ extern "C" __global__ void group_norm(const float* __restrict__ x, const float* 
         squares += from[j] * from[j];
     }
     const float factor = rsqrtf(block_sum(squares) / n + eps);
+    const int cols = groups * n;
+    uint8_t* token_row = rows == nullptr ? nullptr : rows + row / groups * int8_row_bytes(cols);
     for (int j = threadIdx.x; j < n; j += blockDim.x) {
-        out[row * n + j] = from[j] * factor * scale[j];
+        const float value = from[j] * factor * scale[j];
+        out[row * n + j] = value;
+        if (token_row != nullptr) {
+            round_group(value, token_row, cols, (static_cast<int>(row % groups) * n + j) / 32, threadIdx.x % 32);
+        }
     }
 }
 
 // The bottleneck of a hyper-connection read: for each of `tokens` rows of `projected`, `stride` floats each, silu of
-// its first `rank` values over `copies`, into a row of `rank` in `low`. A thread a value.
+// its first `rank` values over `copies`, into a row of `rank` in `low`, and unless `rows` is null its int8 row there,
+// `rank` a multiple of 32. A thread a value.
 extern "C" __global__ void hyper_low(const float* __restrict__ projected, float* __restrict__ low, int rank,
-                                     int stride, int copies, int tokens) {
+                                     int stride, int copies, int tokens, uint8_t* rows) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < static_cast<size_t>(tokens) * rank) {
-        low[i] = silu(projected[i / rank * stride + i % rank] / copies);
+        const float value = silu(projected[i / rank * stride + i % rank] / copies);
+        low[i] = value;
+        if (rows != nullptr) {
+            const int col = static_cast<int>(i % rank);
+            round_group(value, rows + i / rank * int8_row_bytes(rank), rank, col / 32, threadIdx.x % 32);
+        }
     }
 }
 
 // The read of a hyper-connection: each of a token's `dim` values is the mean over its `copies` streams of the normed
-// stream `normed` gated by the sigmoid of `gates`. A thread a value.
+// stream `normed` gated by the sigmoid of `gates`; unless `rows` is null, the token's int8 row goes there, `dim` a
+// multiple of 32. A thread a value.
 extern "C" __global__ void hyper_mix(const float* __restrict__ normed, const float* __restrict__ gates,
-                                     float* __restrict__ mixed, int dim, int copies, int tokens) {
+                                     float* __restrict__ mixed, int dim, int copies, int tokens, uint8_t* rows) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < static_cast<size_t>(tokens) * dim) {
         const size_t token = i / dim, j = i % dim;
@@ -51,7 +66,11 @@ extern "C" __global__ void hyper_mix(const float* __restrict__ normed, const flo
             const size_t at = (token * copies + c) * dim + j;
             sum += normed[at] * sigmoid(gates[at]);
         }
-        mixed[i] = sum / copies;
+        const float value = sum / copies;
+        mixed[i] = value;
+        if (rows != nullptr) {
+            round_group(value, rows + token * int8_row_bytes(dim), dim, static_cast<int>(j) / 32, threadIdx.x % 32);
+        }
     }
 }
 

@@ -64,13 +64,25 @@ impl Picked {
 type Pick = (usize, usize, f32);
 
 impl Moe<'_> {
+    /// Whether a pass of `tokens` tokens multiplies them from their int8 rows, which
+    /// [`Moe::apply`] then takes.
+    #[must_use]
+    pub fn takes_rows(&self, tokens: usize) -> bool {
+        tokens == 1 && self.picked.is_some()
+    }
+
     /// The sum of each token's experts' outputs, weighed as the router says, and of its shared
-    /// expert's output.
+    /// expert's output; a single token's experts read its int8 row `x_rows` where given.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot do the work.
-    pub fn apply(&self, kernels: &Kernels, x: &CudaSlice<f32>) -> Result<Buffer<f32>, GpuError> {
+    pub fn apply(
+        &self,
+        kernels: &Kernels,
+        x: &CudaSlice<f32>,
+        x_rows: Option<&CudaSlice<u8>>,
+    ) -> Result<Buffer<f32>, GpuError> {
         let gpu = kernels.gpu;
         let dim = self.router.cols();
         let tokens = x.len() / dim;
@@ -79,9 +91,15 @@ impl Moe<'_> {
         let (ids, weights) =
             rows.route(&logits, &self.bias, self.used, true, 1.0, Score::Softmax)?;
         if let (1, Some(picked)) = (tokens, &self.picked) {
-            let rounded = gpu.rounded_to_int8(x, dim)?;
-            let mut out = self.shared_single(kernels, x, &rounded, picked)?;
-            Self::picked_on_gpu(kernels, &rounded, picked, &ids, &weights, &mut out)?;
+            let ours;
+            let rounded = if let Some(rows) = x_rows {
+                rows
+            } else {
+                ours = gpu.rounded_to_int8(x, dim)?;
+                &ours
+            };
+            let mut out = self.shared_single(kernels, x, rounded, picked)?;
+            Self::picked_on_gpu(kernels, rounded, picked, &ids, &weights, &mut out)?;
             return Ok(out);
         }
         let mut out = self.shared(kernels, x)?;

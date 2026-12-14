@@ -1,7 +1,9 @@
 use super::{GROUP_KEYS, HeadsIn, Kernels, MASK_BLOCK, Mask, Prepare};
 use crate::deepseek41::fixture::assert_close;
-use crate::gpu::Gpu;
+use crate::gpu::{Buffer, Gpu, int8_row_bytes};
+use cudarc::driver::CudaSlice;
 use half::f16;
+use proptest::prelude::*;
 use std::sync::LazyLock;
 
 static GPU: LazyLock<Gpu> = LazyLock::new(|| Gpu::new(Gpu::roomiest().unwrap()).unwrap());
@@ -74,6 +76,7 @@ fn hyper_connections_read_and_write_as_on_the_host() {
             &GPU.upload(&weight).unwrap(),
             dim,
             1e-6,
+            None,
         )
         .unwrap();
     assert_close(&floats(&got), &normed, 1e-5, "normed streams");
@@ -84,7 +87,7 @@ fn hyper_connections_read_and_write_as_on_the_host() {
         .collect();
     let projected_on = GPU.upload(&projected).unwrap();
     let got = KERNELS
-        .hyper_low(&projected_on, stride, rank, copies)
+        .hyper_low(&projected_on, stride, rank, copies, None)
         .unwrap();
     assert_close(&floats(&got), &low, 1e-5, "bottleneck");
 
@@ -104,7 +107,7 @@ fn hyper_connections_read_and_write_as_on_the_host() {
     }
     let normed_on = GPU.upload(&normed).unwrap();
     let got = KERNELS
-        .hyper_mix(&normed_on, &GPU.upload(&gates).unwrap(), dim, copies)
+        .hyper_mix(&normed_on, &GPU.upload(&gates).unwrap(), dim, copies, None)
         .unwrap();
     assert_close(&floats(&got), &mixed, 1e-5, "mixed");
 
@@ -121,6 +124,60 @@ fn hyper_connections_read_and_write_as_on_the_host() {
         .hyper_write(&mut got, &out_on, &projected_on, rank, copies)
         .unwrap();
     assert_close(&floats(&got), &written, 1e-5, "written");
+}
+
+/// Room for the int8 rows of the tokens of `floats`, `cols` values each.
+fn int8_rows(floats: usize, cols: usize) -> Buffer<u8> {
+    GPU.zeroed::<u8>(floats / cols * int8_row_bytes(cols))
+        .unwrap()
+}
+
+/// What `out` and its int8 `rows` hold, beside what `round_to_int8` makes of `out`'s floats.
+fn rows_and_rounded(out: &CudaSlice<f32>, rows: &CudaSlice<u8>, cols: usize) -> (Vec<u8>, Vec<u8>) {
+    let rounded = GPU.rounded_to_int8(out, cols).unwrap();
+    (GPU.download(rows).unwrap(), GPU.download(&rounded).unwrap())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(8))]
+
+    /// A hyper read's kernels write the int8 rows of the floats they write, as `round_to_int8`
+    /// rounds them, and the same floats as without the rows.
+    #[test]
+    fn hyper_reads_round_what_they_write(
+        tokens in 1_usize..5,
+        copies in 1_usize..5,
+        dim in (1_usize..5).prop_map(|n| 32 * n),
+        rank in (1_usize..9).prop_map(|n| 32 * n),
+        seed in any::<u64>(),
+    ) {
+        let bits = |v: &CudaSlice<f32>| floats(v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        let streams = GPU.upload(&values(seed, tokens * copies * dim, 3.0)).unwrap();
+        let weight = GPU.upload(&values(seed ^ 1, copies * dim, 1.5)).unwrap();
+        let mut rows = int8_rows(streams.len(), copies * dim);
+        let normed = KERNELS.group_norm(&streams, &weight, dim, 1e-6, Some(&mut *rows)).unwrap();
+        let alone = KERNELS.group_norm(&streams, &weight, dim, 1e-6, None).unwrap();
+        prop_assert_eq!(bits(&normed), bits(&alone), "normed floats");
+        let (got, want) = rows_and_rounded(&normed, &rows, copies * dim);
+        prop_assert_eq!(got, want, "normed rows");
+
+        let stride = rank + copies;
+        let projected = GPU.upload(&values(seed ^ 2, tokens * stride, 6.0)).unwrap();
+        let mut rows = int8_rows(tokens * rank, rank);
+        let low = KERNELS.hyper_low(&projected, stride, rank, copies, Some(&mut *rows)).unwrap();
+        let alone = KERNELS.hyper_low(&projected, stride, rank, copies, None).unwrap();
+        prop_assert_eq!(bits(&low), bits(&alone), "bottleneck floats");
+        let (got, want) = rows_and_rounded(&low, &rows, rank);
+        prop_assert_eq!(got, want, "bottleneck rows");
+
+        let gates = GPU.upload(&values(seed ^ 3, tokens * copies * dim, 4.0)).unwrap();
+        let mut rows = int8_rows(tokens * dim, dim);
+        let mixed = KERNELS.hyper_mix(&normed, &gates, dim, copies, Some(&mut *rows)).unwrap();
+        let alone = KERNELS.hyper_mix(&normed, &gates, dim, copies, None).unwrap();
+        prop_assert_eq!(bits(&mixed), bits(&alone), "mixed floats");
+        let (got, want) = rows_and_rounded(&mixed, &rows, dim);
+        prop_assert_eq!(got, want, "mixed rows");
+    }
 }
 
 /// The host's query or key head: normed, then its first `rope_dim` values turned as halves apart

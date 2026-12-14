@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::gpu::{Buffer, Gpu, GpuError, Modules};
+use crate::gpu::{Buffer, Gpu, GpuError, Modules, int8_row_bytes};
 use crate::index::IndexKernels;
 use crate::rows::{RowKernels, THREADS, int, spread};
 use cudarc::driver::sys::CUfunction_attribute;
@@ -100,6 +100,17 @@ pub struct Kernels<'g> {
     ple_history: CudaFunction,
 }
 
+/// `rows`, checked to hold the int8 rows of `floats` values `cols` to a token, in whole groups.
+fn int8_rows(rows: &mut CudaSlice<u8>, floats: usize, cols: usize) -> &mut CudaSlice<u8> {
+    assert!(cols.is_multiple_of(32), "whole groups of 32");
+    assert_eq!(
+        rows.len(),
+        floats / cols * int8_row_bytes(cols),
+        "a token's int8 row"
+    );
+    rows
+}
+
 /// A block of [`THREADS`] threads for each of `blocks`.
 fn blocks(blocks: (usize, usize)) -> LaunchConfig {
     let count = |n: usize| u32::try_from(n).expect("blocks fit in u32");
@@ -146,7 +157,8 @@ impl<'g> Kernels<'g> {
     }
 
     /// Each row of `n` floats of `x` scaled to a root mean square of one, then by its part of
-    /// `weight`: rows take the parts of `weight`, `n` floats each, in turn.
+    /// `weight`: rows take the parts of `weight`, `n` floats each, in turn. A token's rows, one to
+    /// a part, also go to `rows` as one int8 row where given.
     ///
     /// # Errors
     ///
@@ -154,13 +166,14 @@ impl<'g> Kernels<'g> {
     ///
     /// # Panics
     ///
-    /// When `x` is not whole rows or `weight` not whole parts.
+    /// When `x` is not whole rows or `weight` not whole parts, or `rows` not the tokens' int8 rows.
     pub fn group_norm(
         &self,
         x: &CudaSlice<f32>,
         weight: &CudaSlice<f32>,
         n: usize,
         eps: f32,
+        rows: Option<&mut CudaSlice<u8>>,
     ) -> Result<Buffer<f32>, GpuError> {
         assert!(
             x.len().is_multiple_of(n) && weight.len().is_multiple_of(n),
@@ -177,6 +190,11 @@ impl<'g> Kernels<'g> {
             .arg(&width)
             .arg(&groups)
             .arg(&eps);
+        let null: u64 = 0;
+        match rows {
+            Some(rows) => launch.arg(int8_rows(rows, x.len(), weight.len())),
+            None => launch.arg(&null),
+        };
         self.gpu.timed(c"group_norm", 0, || {
             // SAFETY: a block reads and writes one row, and reads its part of `weight`.
             unsafe { launch.launch(blocks((x.len() / n, 1))) }?;
@@ -187,16 +205,22 @@ impl<'g> Kernels<'g> {
 
     /// The bottleneck of a hyper-connection's read: silu of the first `rank` values of each row of
     /// `projected` over `copies`; rows are `rank + copies` wide when they carry the injections.
+    /// Its int8 rows go to `rows` where given.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `rows` is not the tokens' int8 rows.
     pub fn hyper_low(
         &self,
         projected: &CudaSlice<f32>,
         stride: usize,
         rank: usize,
         copies: usize,
+        rows: Option<&mut CudaSlice<u8>>,
     ) -> Result<Buffer<f32>, GpuError> {
         let tokens = projected.len() / stride;
         // SAFETY: the kernel writes every value.
@@ -207,6 +231,11 @@ impl<'g> Kernels<'g> {
         for size in &sizes {
             launch.arg(size);
         }
+        let null: u64 = 0;
+        match rows {
+            Some(rows) => launch.arg(int8_rows(rows, tokens * rank, rank)),
+            None => launch.arg(&null),
+        };
         self.gpu.timed(c"hyper_low", 0, || {
             // SAFETY: a thread reads a value of `projected` and writes one of `low`.
             unsafe { launch.launch(spread(tokens * rank)) }?;
@@ -216,7 +245,7 @@ impl<'g> Kernels<'g> {
     }
 
     /// A token's `dim` values: the mean over its `copies` normed streams, each gated by the
-    /// sigmoid of its gates.
+    /// sigmoid of its gates; its int8 row goes to `rows` where given.
     ///
     /// # Errors
     ///
@@ -224,13 +253,14 @@ impl<'g> Kernels<'g> {
     ///
     /// # Panics
     ///
-    /// When there is not a gate for each value.
+    /// When there is not a gate for each value, or `rows` is not the tokens' int8 rows.
     pub fn hyper_mix(
         &self,
         normed: &CudaSlice<f32>,
         gates: &CudaSlice<f32>,
         dim: usize,
         copies: usize,
+        rows: Option<&mut CudaSlice<u8>>,
     ) -> Result<Buffer<f32>, GpuError> {
         assert_eq!(normed.len(), gates.len(), "a gate a value");
         let tokens = normed.len() / (dim * copies);
@@ -242,6 +272,11 @@ impl<'g> Kernels<'g> {
         for size in &sizes {
             launch.arg(size);
         }
+        let null: u64 = 0;
+        match rows {
+            Some(rows) => launch.arg(int8_rows(rows, tokens * dim, dim)),
+            None => launch.arg(&null),
+        };
         self.gpu.timed(c"hyper_mix", 0, || {
             // SAFETY: a thread reads a value of each stream and writes one of `mixed`.
             unsafe { launch.launch(spread(tokens * dim)) }?;
