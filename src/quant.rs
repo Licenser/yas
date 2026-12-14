@@ -51,6 +51,7 @@ pub fn decoder(kind: GgmlType) -> Option<Decode> {
         GgmlType::MXFP4 => |bytes, out| each(bytes, out, mxfp4),
         GgmlType::IQ3_XXS => |bytes, out| each(bytes, out, iq3_xxs),
         GgmlType::IQ1_S => |bytes, out| each(bytes, out, iq1_s),
+        GgmlType::IQ3_S => |bytes, out| each(bytes, out, iq3_s),
         _ => return None,
     })
 }
@@ -295,6 +296,26 @@ fn iq1_s(block: &[u8; 50], out: &mut [f32; 256]) {
             for (value, level) in eight.iter_mut().zip(grid) {
                 *value = dl * (f32::from(level.cast_signed()) + delta);
             }
+        }
+    }
+}
+
+/// `d: f16, qs: [u8; 64], qh: [u8; 8], signs: [u8; 32], scales: [u8; 4]`: per 4 values a grid
+/// index topped by a bit of `qh`, per value a sign bit, per 32 a 4-bit scale.
+fn iq3_s(block: &[u8; 110], out: &mut [f32; 256]) {
+    let d = f16_at(block, 0);
+    for (ib, values) in out.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+        let s = (block[106 + ib / 2] >> (4 * (ib % 2))) & 0xF;
+        let db = d * f32::from(2 * s + 1);
+        let high = block[66 + ib];
+        for (l, eight) in values.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            let index = |k: usize| {
+                usize::from(block[2 + 8 * ib + 2 * l + k])
+                    | usize::from((high >> (2 * l + k)) & 1) << 8
+            };
+            let grid = |k: usize| u64::from(grids::IQ3S_GRID[index(k)]);
+            let grid = grid(0) | grid(1) << 32;
+            signed_grid(eight, db, grid, block[74 + 4 * ib + l]);
         }
     }
 }
