@@ -207,14 +207,17 @@ struct Q8_0Levels {
     static constexpr bool MINIMUMS = false;
     // A warp a block lets nvcc keep the loads of all a lane's steps in flight at once.
     static constexpr int ROWS = 1;
-    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&)[2]) {
+    // The 17 words of the two blocks at `col`, loaded apart from their decoding so the loads can go out early.
+    __device__ static void load(const Block* blocks, int col, uint32_t (&w)[17]) {
         // Two blocks are 68 bytes and a row holds a multiple of four blocks, so the pair is 4-aligned.
         const uint32_t* words = reinterpret_cast<const uint32_t*>(blocks + col / 32);
-        uint32_t w[17];
 #pragma unroll
         for (int k = 0; k < 17; ++k) {
             w[k] = words[k];
         }
+    }
+    // The levels and scales of the two blocks `load` gives.
+    __device__ static void unpack(const uint32_t (&w)[17], int (&q)[16], float (&d)[2]) {
         d[0] = __half2float(__ushort_as_half(static_cast<uint16_t>(w[0])));
         d[1] = __half2float(__ushort_as_half(static_cast<uint16_t>(w[8] >> 16)));
 #pragma unroll
@@ -222,6 +225,11 @@ struct Q8_0Levels {
             q[k] = static_cast<int>(__byte_perm(w[k], w[k + 1], 0x5432));
             q[8 + k] = static_cast<int>(w[9 + k]);
         }
+    }
+    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&)[2]) {
+        uint32_t w[17];
+        load(blocks, col, w);
+        unpack(w, q, d);
     }
 };
 
