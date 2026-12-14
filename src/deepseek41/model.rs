@@ -421,6 +421,20 @@ impl<'t> Tapping<'t> {
         tapped.iter().position(|tapped| *tapped == layer)
     }
 
+    /// The layers whose inputs the pass taps.
+    fn layers(&self) -> &'t [usize] {
+        if self.is_empty() {
+            &[]
+        } else {
+            self.taps.layers
+        }
+    }
+
+    /// Whether the pass hands out no picks.
+    const fn picks_none(&self) -> bool {
+        self.is_empty() || self.taps.picks.is_empty()
+    }
+
     /// Which of the taps hands out `layer`'s picks, when one does.
     fn picks_of(&self, layer: usize) -> Option<usize> {
         let tapped = (!self.is_empty()).then_some(self.taps.picks)?;
@@ -1607,9 +1621,9 @@ impl<'a> Model<'a> {
         } = &mut *copies;
         let (mut done, lane) = done(copies_kept.as_mut())?;
         let mut looked_up = LookedUp::new(gpu, &self.blocks, hashes, lane);
-        // A tap reads the streams between two blocks, which a graph leaves unwritten.
-        let captures = tokens.len() == 1 && ahead == 0 && tapping.is_empty() && gpu.captures();
-        let mut layers = Layers::new(on_gpu, &self.blocks, captures);
+        // Picks are read between two blocks, where the next block's capture has replaced them.
+        let captures = tokens.len() == 1 && ahead == 0 && tapping.picks_none() && gpu.captures();
+        let mut layers = Layers::new(on_gpu, &self.blocks, captures, tapping.layers());
         for (i, (block, [attention_norm, _])) in self.blocks.iter().zip(&on_gpu.norms).enumerate() {
             let tail = reaching(&self.config, block.layer, ahead);
             if tail == 0 {
@@ -2026,16 +2040,24 @@ struct Layers<'p, 'a> {
     graphs: Option<MutexGuard<'p, Vec<Graph>>>,
     /// The next block's work up to its routes, captured into its graph.
     captured: Option<Started<'a>>,
+    /// The layers whose input the pass taps, which the pass adds to the streams ahead of them.
+    tapped: &'p [usize],
 }
 
 impl<'p, 'a> Layers<'p, 'a> {
-    fn new(on_gpu: &'p OnGpu<'a>, blocks: &'p [Block<'a>], captures: bool) -> Self {
+    fn new(
+        on_gpu: &'p OnGpu<'a>,
+        blocks: &'p [Block<'a>],
+        captures: bool,
+        tapped: &'p [usize],
+    ) -> Self {
         let graphs = (on_gpu.graphs.lock()).unwrap_or_else(PoisonError::into_inner);
         Self {
             on_gpu,
             blocks,
             graphs: captures.then_some(graphs),
             captured: None,
+            tapped,
         }
     }
 
@@ -2066,16 +2088,10 @@ impl<'p, 'a> Layers<'p, 'a> {
                 block.start_on_gpu(on_gpu, streams, output, c, start, memory, handoff)?
             };
         if let (Some(graphs), Some(following)) = (&mut self.graphs, self.blocks.get(i + 1)) {
-            // An engram's step adds the output to the streams ahead of its block.
-            let output = match following.engram {
-                Some(_) => None,
-                None => Some(
-                    started
-                        .experts
-                        .output()
-                        .expect("a single token's shared expert"),
-                ),
-            };
+            // An engram's step and a tap add the output to the streams ahead of their block.
+            let added = following.engram.is_some() || self.tapped.contains(&following.layer);
+            let output = (!added)
+                .then(|| (started.experts.output()).expect("a single token's shared expert"));
             let (output, c) = (output.map(|o| &**o), &started.mixes);
             let work =
                 || following.start_on_gpu(on_gpu, streams, output, c, start, memory, handoff);

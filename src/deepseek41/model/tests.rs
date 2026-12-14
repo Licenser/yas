@@ -573,7 +573,7 @@ fn a_model_on_the_gpu_gives_the_references_logits() {
     );
     let reference = Reference::open("dspark.gguf").floats("draft.hidden");
     assert_close(&hidden, &reference, 4e-6, "the tapped inputs");
-    // A single token's pass taps without its graphs.
+    // A single token's pass taps.
     let (logits, hidden) = tapped(&model, &tokens, &[1; TOKENS], Rows::Each, 1);
     assert_close(&logits, &want, 4e-6, "alone");
     assert_close(&hidden, &reference, 4e-6, "the tapped inputs alone");
@@ -609,6 +609,24 @@ fn single_tokens_through_graphs_give_the_logits_of_their_work_queued() {
     gpu.set_captures(false);
     let queued = logits(&model, &tokens, &[1; TOKENS]);
     assert!(bits(&captured) == bits(&queued), "the same logits");
+}
+
+/// Single tokens on the GPU that hand out the inputs of the layers they tap capture each block's
+/// work up to its routes into a graph, and give the logits and taps of that work queued directly.
+#[test]
+fn single_tokens_tapped_through_graphs_give_what_their_work_queued_gives() {
+    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
+    let tiny = Reference::open("tiny.gguf");
+    let (gpus, readers) = (std::slice::from_ref(&gpu), Readers::default());
+    let pass = TokenCount(4);
+    let model = Model::load(tiny.gguf(), tiny.config(), gpus, readers, pass, None).unwrap();
+    let tokens = tokens(&Reference::open("model.gguf"));
+    let captured = tapped(&model, &tokens, &[1; TOKENS], Rows::Each, 1);
+    assert!(format!("{model:?}").contains("captured: true"), "captured");
+    gpu.set_captures(false);
+    let queued = tapped(&model, &tokens, &[1; TOKENS], Rows::Each, 1);
+    assert_eq!(bits(&captured.0), bits(&queued.0), "the same logits");
+    assert_eq!(bits(&captured.1), bits(&queued.1), "the same taps");
 }
 
 /// On the GPU, where a chunk's earlier passes stop before the last block, a sequence taken back
