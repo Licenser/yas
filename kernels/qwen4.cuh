@@ -327,48 +327,72 @@ __device__ __forceinline__ void persist_mix(const float* projected, const BlockQ
 }
 
 // A single token's hyper read through q8_0 `down` and `up` in one launch, the bits of group_norm, the single-token
-// product and hyper_read_up: the first `blocks` blocks norm the `copies` streams of `dim`, project their int8 row
-// `x_row` through `down` into `projected` and mix the columns, with a grid barrier after each step; the grid's later
-// blocks load the weights into the L2 meanwhile. `sums` holds each stream's partial sums of squares, `arrived` the
-// barrier's count, then the warming's sink; unless `rows` is null, the mix's int8 row goes there.
-extern "C" __global__ void __launch_bounds__(PERSIST_THREADS, 1)
-    hyper_read_persistent(const float* __restrict__ streams, const float* __restrict__ weight,
-                          const BlockQ8_0* __restrict__ down, const BlockQ8_0* __restrict__ up, float* projected,
-                          float* __restrict__ mixed, uint8_t* __restrict__ rows, uint8_t* x_row, float* sums,
-                          unsigned* arrived, int dim, int copies, int rank, int down_rows, int blocks, float eps) {
-    const int width = copies * dim, b = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+// product and hyper_read_up: the first `blocks` blocks norm the `COPIES` streams of `DIM`, project their int8 row
+// `x_row` through `down` into `projected` and mix the columns through a bottleneck of `RANK`, with a grid barrier after
+// each step; the grid's later blocks load the weights into the L2 meanwhile. `sums` holds each stream's partial sums
+// of squares, `arrived` the barrier's count, then the warming's sink; unless `rows` is null, the mix's int8 row goes
+// there. The shape is a constant so the compiler folds it into every step's indices.
+template <int COPIES, int DIM, int RANK>
+__device__ __forceinline__ void hyper_read_persistent(const float* __restrict__ streams,
+                                                      const float* __restrict__ weight,
+                                                      const BlockQ8_0* __restrict__ down,
+                                                      const BlockQ8_0* __restrict__ up, float* projected,
+                                                      float* __restrict__ mixed, uint8_t* __restrict__ rows,
+                                                      uint8_t* x_row, float* sums, unsigned* arrived, int down_rows,
+                                                      int blocks, float eps) {
+    constexpr int WIDTH = COPIES * DIM;
+    static_assert(WIDTH % DOWN_STEP == 0 && WIDTH <= PERSIST_WIDTH && PERSIST_WARPS % (WIDTH / DOWN_STEP) == 0,
+                  "streams whole steps of a warp wide, a row's steps in a block");
+    static_assert(DIM % 32 == 0 && DIM <= NORM_LOADS * 32 * NORM_WARPS, "streams group_norm's blocks sum");
+    static_assert(COPIES <= MOST_COPIES, "copies a block's mix holds");
+    static_assert(RANK % 128 == 0 && ((RANK / 64) & (RANK / 64 - 1)) == 0 && RANK <= PERSIST_RANK &&
+                      COPIES * (RANK / 64) <= PERSIST_WARPS,
+                  "a bottleneck whose rows of up a block's warps hold");
+    const int b = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     if (b >= blocks) {
         constexpr size_t QUAD = 16;
-        const size_t down_quads = static_cast<size_t>(down_rows) * (width / 32) * sizeof(BlockQ8_0) / QUAD;
-        const size_t up_quads = static_cast<size_t>(width) * (rank / 32) * sizeof(BlockQ8_0) / QUAD;
+        const size_t down_quads = static_cast<size_t>(down_rows) * (WIDTH / 32) * sizeof(BlockQ8_0) / QUAD;
+        constexpr size_t up_quads = static_cast<size_t>(WIDTH) * (RANK / 32) * sizeof(BlockQ8_0) / QUAD;
         const uint4* weights[2] = {reinterpret_cast<const uint4*>(down), reinterpret_cast<const uint4*>(up)};
         warm_l2(weights[0], down_quads, weights[1], up_quads, blocks, arrived + 1);
         return;
     }
     __shared__ float normed[MOST_COPIES][32];
     unsigned sense = threadIdx.x == PERSIST_WAITER ? barrier_sense(arrived) : 0u;
-    const bool own = warp < copies && b < dim / 32;
+    const bool own = warp < COPIES && b < DIM / 32;
     float value = 0.0f, scale = 0.0f;
     if (own) {
-        value = streams[warp * dim + 32 * b + lane];
-        scale = weight[warp * dim + 32 * b + lane];
+        value = streams[warp * DIM + 32 * b + lane];
+        scale = weight[warp * DIM + 32 * b + lane];
     }
-    persist_norm_sums(streams, sums, dim, copies);
+    persist_norm_sums(streams, sums, DIM, COPIES);
     grid_barrier(arrived, sense, blocks, PERSIST_WAITER);
     if (own) {
         const float part = lane < NORM_WARPS ? __ldcg(sums + NORM_WARPS * warp + lane) : 0.0f;
-        const float factor = rsqrtf(warp_sum(part) / dim + eps);
+        const float factor = rsqrtf(warp_sum(part) / DIM + eps);
         const float normed_value = value * factor * scale;
         normed[warp][lane] = normed_value;
-        round_group(normed_value, x_row, width, warp * (dim / 32) + b, lane);
+        round_group(normed_value, x_row, WIDTH, warp * (DIM / 32) + b, lane);
     }
     grid_barrier(arrived, sense, blocks, PERSIST_WAITER);
-    persist_down(down, x_row, projected, width, down_rows);
+    persist_down(down, x_row, projected, WIDTH, down_rows);
     grid_barrier(arrived, sense, blocks, PERSIST_WAITER);
-    if (b < dim / 32) {
-        persist_mix(projected, up, normed, mixed, rows, dim, copies, rank);
+    if (b < DIM / 32) {
+        persist_mix(projected, up, normed, mixed, rows, DIM, COPIES, RANK);
     }
 }
+
+#define HYPER_READ_PERSISTENT(copies, dim, rank)                                                                       \
+    extern "C" __global__ void __launch_bounds__(PERSIST_THREADS, 1) hyper_read_persistent_##copies##_##dim##_##rank( \
+        const float* __restrict__ streams, const float* __restrict__ weight, const BlockQ8_0* __restrict__ down,       \
+        const BlockQ8_0* __restrict__ up, float* projected, float* __restrict__ mixed, uint8_t* __restrict__ rows,     \
+        uint8_t* x_row, float* sums, unsigned* arrived, int down_rows, int blocks, float eps) {                        \
+        hyper_read_persistent<copies, dim, rank>(streams, weight, down, up, projected, mixed, rows, x_row, sums,       \
+                                                 arrived, down_rows, blocks, eps);                                     \
+    }
+
+// Qwen4-35B-A3B's streams: 4 copies of 2048, through a bottleneck of 256.
+HYPER_READ_PERSISTENT(4, 2048, 256)
 
 // Block `blockIdx.x` of `Levels::ROWS` warps, `single_lanes` lanes a row: a single token's products of the rows of `w`
 // with its int8 row `x`, as single_products gives them, each added to the token's `copies` streams as hyper_write adds

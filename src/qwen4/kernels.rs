@@ -114,7 +114,7 @@ pub struct Kernels<'g> {
     ple_history: CudaFunction,
     read_up: Vec<(GgmlType, CudaFunction)>,
     write_out: Vec<(GgmlType, CudaFunction)>,
-    hyper_read_persistent: CudaFunction,
+    hyper_read_persistent: Vec<(ReadShape, CudaFunction)>,
     /// The count of the persistent read's grid barriers, which each launch leaves as a later one
     /// reads it, then a word its warming blocks may write.
     arrived: Buffer<u32>,
@@ -144,21 +144,36 @@ const WRITE_OUT: [(GgmlType, &str); 4] = [
 const MOST_COPIES: usize = 8;
 const READ_UP_THREADS: usize = 512;
 
-/// Warps of a block of `hyper_read_persistent` that work, its threads with the warp that waits at
-/// the grid's barriers, and the widest streams it stages: the kernel's `PERSIST_WARPS`,
-/// `PERSIST_THREADS` and `PERSIST_WIDTH`.
+/// Warps of a block of `hyper_read_persistent` that work, and its threads with the warp that waits
+/// at the grid's barriers: the kernel's `PERSIST_WARPS` and `PERSIST_THREADS`.
 const PERSIST_WARPS: usize = 16;
 const PERSIST_THREADS: usize = 32 * PERSIST_WARPS + 32;
-const PERSIST_WIDTH: usize = 8192;
 
 /// Columns of the streams a warp's step of the persistent read's down projection takes, 64 a lane:
 /// the kernel's `DOWN_STEP`.
 const DOWN_STEP: usize = 2048;
 
-/// Values of a stream a thread of `group_norm` sums in one pass, and the warps of its blocks: the
-/// kernels' `NORM_LOADS` and `NORM_WARPS`.
-const NORM_LOADS: usize = 8;
+/// The warps of the blocks `group_norm` sums a stream in: the kernels' `NORM_WARPS`.
 const NORM_WARPS: usize = THREADS as usize / 32;
+
+/// A shape of streams the persistent read has a kernel for: `copies` streams of `dim` values,
+/// projected through a bottleneck of `rank`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReadShape {
+    copies: usize,
+    dim: usize,
+    rank: usize,
+}
+
+/// The shapes the persistent read has kernels for, each with its kernel's name.
+const READ_SHAPES: [(ReadShape, &str); 1] = [(
+    ReadShape {
+        copies: 4,
+        dim: 2048,
+        rank: 256,
+    },
+    "hyper_read_persistent_4_2048_256",
+)];
 
 /// A single token's hyper read: its mix, and its projection, whose values past the bottleneck are
 /// the streams' injections.
@@ -247,7 +262,9 @@ impl<'g> Kernels<'g> {
             write_out: (WRITE_OUT.iter())
                 .map(|&(kind, name)| load(name).map(|function| (kind, function)))
                 .collect::<Result<_, _>>()?,
-            hyper_read_persistent: load("hyper_read_persistent")?,
+            hyper_read_persistent: (READ_SHAPES.iter())
+                .map(|&(shape, name)| load(name).map(|function| (shape, function)))
+                .collect::<Result<_, _>>()?,
             arrived: gpu.lasting_zeros(2)?,
         })
     }
@@ -467,9 +484,8 @@ impl<'g> Kernels<'g> {
 
     /// Whether [`Kernels::hyper_read_persistent`] reads a single token's `copies` streams of `dim`
     /// values through `down` and `up`: [`GgmlType::Q8_0`] projections the GPU multiplies a token
-    /// with in int8, streams whole steps of a warp wide that a block stages, the rows of up a
-    /// block's warps hold, and no more blocks to wait at the barriers than the GPU runs at once,
-    /// one a multiprocessor.
+    /// with in int8, of a shape it has a kernel for, and no more blocks to wait at the barriers
+    /// than the GPU runs at once, one a multiprocessor.
     #[must_use]
     pub fn reads_persistent(
         &self,
@@ -480,21 +496,20 @@ impl<'g> Kernels<'g> {
     ) -> bool {
         let (width, rank) = (copies * dim, up.cols());
         let int8 = |m: &&GpuMatrix| m.kind() == GgmlType::Q8_0 && self.gpu.takes_int8(m, 1);
-        let lanes = rank / 64;
         [down, up].iter().all(int8)
             && (down.cols(), up.rows()) == (width, width)
             && down.rows() >= rank
-            && width.is_multiple_of(DOWN_STEP)
-            && width <= PERSIST_WIDTH
-            && PERSIST_WARPS.is_multiple_of(width / DOWN_STEP)
-            && dim.is_multiple_of(32)
-            && dim <= NORM_LOADS * THREADS as usize
-            && copies <= MOST_COPIES
-            && rank.is_multiple_of(128)
-            && lanes.is_power_of_two()
-            && 32 * copies * lanes <= 32 * PERSIST_WARPS
-            && rank <= 32 * PERSIST_WARPS
+            && self
+                .persistent_read(ReadShape { copies, dim, rank })
+                .is_some()
             && persistent_blocks(down.rows(), dim, copies) <= self.gpu.multiprocessors() as usize
+    }
+
+    /// The persistent read's kernel for `shape`, where it has one.
+    fn persistent_read(&self, shape: ReadShape) -> Option<&CudaFunction> {
+        (self.hyper_read_persistent.iter())
+            .find(|(read, _)| *read == shape)
+            .map(|(_, function)| function)
     }
 
     /// A single token's hyper read in one launch whose blocks wait for each other between its
@@ -527,6 +542,8 @@ impl<'g> Kernels<'g> {
         );
         assert_eq!(norm.len(), streams.len(), "a weight a value");
         let (width, rank, down_rows) = (copies * dim, up.cols(), down.rows());
+        let function = (self.persistent_read(ReadShape { copies, dim, rank }))
+            .expect("a kernel for the shape reads_persistent takes");
         let blocks = persistent_blocks(down_rows, dim, copies);
         // SAFETY: the kernel writes each value before it reads it.
         let (mut mixed, mut projected, mut x_row, mut sums) = unsafe {
@@ -538,8 +555,8 @@ impl<'g> Kernels<'g> {
             )
         };
         let weights = [down.bytes(), up.bytes()];
-        let sizes = [dim, copies, rank, down_rows, blocks].map(int);
-        let mut launch = self.gpu.launcher(&self.hyper_read_persistent);
+        let sizes = [down_rows, blocks].map(int);
+        let mut launch = self.gpu.launcher(function);
         launch
             .arg(streams)
             .arg(norm)

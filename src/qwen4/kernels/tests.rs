@@ -1,4 +1,7 @@
-use super::{GROUP_KEYS, HeadsIn, Kernels, MASK_BLOCK, Mask, MoeParts, Picks, Prepare};
+use super::{
+    GROUP_KEYS, HeadsIn, Kernels, MASK_BLOCK, Mask, MoeParts, Picks, Prepare, READ_SHAPES,
+    ReadShape,
+};
 use crate::deepseek41::fixture::assert_close;
 use crate::gguf::GgmlType;
 use crate::gpu::{Buffer, Gpu, GpuMatrix, Tokens, int8_row_bytes};
@@ -372,19 +375,11 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(8))]
 
     /// A single token's hyper read in one persistent launch gives the bits of the norm, the down
-    /// projection's product and the read through up one after another: the projection with its
-    /// injections where it has them, the mix and the mix's int8 row. The shapes span each count of
-    /// a warp's steps over the streams, mostly several, whose order of sums a row's bits show.
+    /// projection's product and the read through up one after another, at each shape it has a
+    /// kernel for: the projection with its injections where it has them, the mix and its int8 row.
     #[test]
     fn a_tokens_read_in_one_persistent_launch_as_in_three(
-        (copies, dim) in prop_oneof![
-            1 => Just((1_usize, 2048_usize)),
-            1 => Just((4, 512)),
-            3 => Just((2, 2048)),
-            3 => Just((4, 1024)),
-            3 => Just((4, 2048)),
-        ],
-        rank in prop_oneof![Just(128_usize), Just(256)],
+        ReadShape { copies, dim, rank } in proptest::sample::select(READ_SHAPES.map(|(shape, _)| shape).to_vec()),
         injects in any::<bool>(),
         seed in any::<u64>(),
     ) {
@@ -415,17 +410,17 @@ proptest! {
     }
 }
 
-/// The persistent read takes [`GgmlType::Q8_0`] projections of streams whole steps of a warp wide,
-/// whose rows of up a block's warps hold, and leaves the rest to the three kernels.
+/// The persistent read takes [`GgmlType::Q8_0`] projections of the shapes it has a kernel for and
+/// leaves the rest to the three kernels.
 #[test]
-fn a_persistent_read_takes_what_its_blocks_hold() {
+fn a_persistent_read_takes_the_shapes_it_has_kernels_for() {
     let q8 = |rows, cols, seed| drawn(GgmlType::Q8_0, rows, cols, seed);
     let (down, up) = (q8(260, 8192, 1), q8(8192, 256, 2));
     assert!(KERNELS.reads_persistent(&down, &up, 2048, 4));
     let q4_up = drawn(GgmlType::Q4_K, 8192, 256, 3);
     assert!(!KERNELS.reads_persistent(&down, &q4_up, 2048, 4));
-    assert!(!KERNELS.reads_persistent(&q8(259, 6144, 4), &q8(6144, 256, 5), 2048, 3));
-    assert!(!KERNELS.reads_persistent(&q8(516, 8192, 6), &q8(8192, 512, 7), 2048, 4));
+    assert!(!KERNELS.reads_persistent(&q8(258, 4096, 4), &q8(4096, 256, 5), 2048, 2));
+    assert!(!KERNELS.reads_persistent(&q8(132, 8192, 6), &q8(8192, 128, 7), 2048, 4));
 }
 
 /// The host's query or key head: normed, then its first `rope_dim` values turned as halves apart
