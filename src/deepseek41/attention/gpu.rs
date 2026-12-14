@@ -229,6 +229,38 @@ impl GpuKeys {
         })
     }
 
+    /// The keys a draft reads at `layer` after `last`, from `gpu`: the window's up to `last`, oldest
+    /// first, then the rows of layer `source`'s compressed keys at `picks`.
+    pub(super) fn context(
+        &self,
+        gpu: &Gpu,
+        layer: usize,
+        source: Option<usize>,
+        last: Position,
+        picks: &[usize],
+        head_dim: usize,
+    ) -> Result<Vec<f32>, GpuError> {
+        let ring = gpu.download(&self.rings[layer])?;
+        let (slots, last) = (ring.len() / head_dim, last.0 as usize);
+        let window = ((last + 1).saturating_sub(slots)..=last).map(|p| p % slots * head_dim);
+        let mut context: Vec<f32> = window
+            .flat_map(|at| ring[at..at + head_dim].to_vec())
+            .collect();
+        let Some(compressed) = source.and_then(|source| self.compressed[source].as_ref()) else {
+            return Ok(context);
+        };
+        let rows: Vec<f32> = match &compressed.keys {
+            Keys::Floats(rows) => gpu.download(&rows.rows)?,
+            Keys::Halves(rows) => (gpu.download(&rows.rows)?.into_iter())
+                .map(|bits| half::f16::from_bits(bits).to_f32())
+                .collect(),
+        };
+        for pick in picks {
+            context.extend_from_slice(&rows[pick * head_dim..(pick + 1) * head_dim]);
+        }
+        Ok(context)
+    }
+
     /// What the keys hold, in memory of `gpu` that outlasts passes, to take them back to.
     pub(super) fn mark(&self, gpu: &Gpu) -> Result<GpuMark, GpuError> {
         let mut rings = gpu.lasting_zeros(self.rings.iter().map(|ring| ring.len()).sum())?;
@@ -311,6 +343,15 @@ impl GpuHandoff {
         }
         self.tokens = count;
         Ok(())
+    }
+
+    /// Each token's compressed positions, as the last indexer picked them, on the host.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hand them over.
+    pub fn picks(&self, gpu: &Gpu) -> Result<Vec<Vec<usize>>, GpuError> {
+        (self.picks.as_ref()).map_or_else(|| Ok(vec![Vec::new(); self.tokens]), |l| l.download(gpu))
     }
 
     /// Each token's picks and candidate blocks, on the host.

@@ -271,6 +271,7 @@ impl<'d, 'a> Drafting<'d, 'a> {
         Taps {
             layers: &self.drafter.settings().targets,
             tokens,
+            ..Taps::default()
         }
     }
 }

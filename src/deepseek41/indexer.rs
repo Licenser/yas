@@ -119,8 +119,15 @@ impl GpuLists {
     }
 
     /// Each token's rows, on the host.
-    #[cfg(test)]
-    pub(crate) fn download(&self, gpu: &Gpu) -> Result<Vec<Vec<usize>>, GpuError> {
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hand them over.
+    ///
+    /// # Panics
+    ///
+    /// When a count is negative.
+    pub fn download(&self, gpu: &Gpu) -> Result<Vec<Vec<usize>>, GpuError> {
         let (rows, counts) = (gpu.download(&self.rows)?, gpu.download(&self.counts)?);
         let lists = counts.iter().enumerate().map(|(t, &count)| {
             let count = usize::try_from(count).expect("counts are not negative");

@@ -238,6 +238,12 @@ impl Memory {
 }
 
 impl Handoff {
+    /// Each token's compressed positions, as the last indexer picked them.
+    #[must_use]
+    pub fn picks(&self) -> &[Vec<usize>] {
+        &self.picks
+    }
+
     /// An empty handoff for a chunk of `tokens`.
     #[must_use]
     pub fn new(tokens: usize) -> Self {
@@ -532,6 +538,39 @@ impl<'a> Attention<'a> {
             rounding::fp8(out);
         }
         self.project_out(&heads_out, out);
+    }
+
+    /// The keys a draft reads at this layer after `last`: the window's up to `last`, oldest first,
+    /// then the compressed keys the layer reads at `picks`; from `gpu` when the keys are there.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hand the keys over.
+    ///
+    /// # Panics
+    ///
+    /// When `memory` is not for this layer's model or a pick is past its compressed keys.
+    pub fn context(
+        &self,
+        memory: &Memory,
+        last: Position,
+        picks: &[usize],
+        gpu: Option<&Gpu>,
+    ) -> Result<Vec<f32>, GpuError> {
+        let head_dim = self.sizes.head_dim;
+        let source = self.reach.as_ref().map(|reach| reach.source);
+        if let (Some(keys), Some(gpu)) = (&memory.gpu, gpu) {
+            return keys.context(gpu, self.layer, source, last, picks, head_dim);
+        }
+        let window = memory.windows[self.layer].keys(last.0 as usize);
+        let mut context: Vec<f32> = window.flatten().copied().collect();
+        if let Some(source) = source {
+            let rows = &memory.compressed[source].as_ref().expect("keys").keys;
+            for pick in picks {
+                context.extend_from_slice(&rows[pick * head_dim..(pick + 1) * head_dim]);
+            }
+        }
+        Ok(context)
     }
 
     /// Each token's key of `x`, at positions from `start` on, rotated and rounded as a window

@@ -166,6 +166,7 @@ fn tapped(
         let taps = Taps {
             layers: &TARGETS,
             tokens: tapped.min(chunk),
+            ..Taps::default()
         };
         let got = model.forward_tapped(&tokens[start..start + chunk], &mut sequence, rows, taps);
         logits.extend(got.logits);
@@ -208,6 +209,120 @@ fn a_forward_hands_out_the_inputs_of_the_layers_it_taps() {
         bits(&hidden),
         bits(&last_rows(&want_of(&model, &tokens), &chunks, 5))
     );
+}
+
+/// The layers whose picks the generator records: those that index.
+const INDEXERS: [usize; 3] = [2, 4, 6];
+
+/// Each layer of [`INDEXERS`]'s picks of each token, the rows the head read and the logits, the
+/// tokens fed a chunk of `chunks` at a time with every token tapped.
+fn handed(
+    model: &Model,
+    tokens: &[TokenId],
+    chunks: &[usize],
+) -> (Vec<Vec<Vec<usize>>>, Vec<f32>, Vec<f32>) {
+    let mut sequence = model.sequence();
+    let mut picks = vec![Vec::new(); INDEXERS.len()];
+    let (mut normed, mut logits) = (Vec::new(), Vec::new());
+    let mut start = 0;
+    for &chunk in chunks {
+        let taps = Taps {
+            picks: &INDEXERS,
+            tokens: chunk,
+            ..Taps::default()
+        };
+        let chunk = &tokens[start..start + chunk];
+        let got = model.forward_tapped(chunk, &mut sequence, Rows::Each, taps);
+        for token in got.picks {
+            for (layer, token) in picks.iter_mut().zip(token) {
+                layer.push(token);
+            }
+        }
+        normed.extend(got.normed);
+        logits.extend(got.logits);
+        start += chunk.len();
+    }
+    (picks, normed, logits)
+}
+
+/// Each layer of [`INDEXERS`]'s picks as the reference recorded them, a list a position.
+fn recorded_picks(top_k: usize) -> Vec<Vec<Vec<usize>>> {
+    let indexer = Reference::open("indexer.gguf");
+    let rows = |layer: usize| -> Vec<Vec<usize>> {
+        let ints = indexer.ints(&format!("indexer.{layer}.picks"));
+        let kept = |row: &[i32]| {
+            row.iter()
+                .filter_map(|p| usize::try_from(*p).ok())
+                .collect()
+        };
+        ints.chunks_exact(top_k).map(kept).collect()
+    };
+    INDEXERS.iter().map(|layer| rows(*layer)).collect()
+}
+
+/// A forward hands out its tokens' picks at the layers asked for, as the reference's indexers
+/// picked them, and the rows its head reads, which give its logits.
+#[test]
+fn a_forward_hands_out_the_picks_and_the_rows_its_head_reads() {
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    let readers = Readers::default();
+    let model = Model::load(
+        tiny.gguf(),
+        config.clone(),
+        &[],
+        readers,
+        TokenCount(4),
+        None,
+    )
+    .unwrap();
+    let tokens = tokens(&Reference::open("model.gguf"));
+    let (picks, normed, logits) = handed(&model, &tokens, &[1, 3, 5, 11]);
+    assert_eq!(picks, recorded_picks(config.indexer.top_k));
+    let mut read = vec![0.0; logits.len()];
+    model.head.apply(&normed, &mut read);
+    assert_eq!(bits(&read), bits(&logits));
+    assert_eq!(bits(&logits), bits(&ALONE));
+}
+
+/// After the reference's tokens, the keys a draft reads at each of [`INDEXERS`]: the window's,
+/// oldest first, then the compressed keys the layer reads at its last picks, as the reference's
+/// compressor wrote them; on the GPU the same within its rounding.
+#[test]
+fn a_sequence_hands_out_the_keys_a_layer_reads() {
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    let tokens = tokens(&Reference::open("model.gguf"));
+    let picks = recorded_picks(config.indexer.top_k);
+    let compressor = Reference::open("compressor.gguf");
+    let head_dim = config.attention.head_dim;
+    let window = config.attention.window.min(TOKENS);
+    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
+    let readers = Readers::default;
+    let host = Model::load(tiny.gguf(), config.clone(), &[], readers(), WHOLE, None).unwrap();
+    let on_gpu = std::slice::from_ref(&gpu);
+    let model = Model::load(tiny.gguf(), config.clone(), on_gpu, readers(), WHOLE, None).unwrap();
+    let (mut sequence, mut held) = (host.sequence(), model.sequence());
+    host.forward(&tokens, &mut sequence);
+    model.forward(&tokens, &mut held);
+    // Layer 6 reads the keys layer 4 compresses.
+    for (layer, source, picks) in [(2, 2, &picks[0]), (4, 4, &picks[1]), (6, 4, &picks[2])] {
+        let picks = &picks[TOKENS - 1];
+        let keys = host.context(&sequence, layer, picks);
+        assert_eq!(
+            keys.len(),
+            (window + picks.len()) * head_dim,
+            "layer {layer}"
+        );
+        let rows = compressor.floats(&format!("compressor.{source}.keys"));
+        let want: Vec<f32> = (picks.iter())
+            .flat_map(|p| rows[p * head_dim..(p + 1) * head_dim].iter().copied())
+            .collect();
+        let named = format!("layer {layer} compressed keys");
+        assert_close(&keys[window * head_dim..], &want, 1e-5, &named);
+        let named = format!("layer {layer} on the GPU");
+        assert_close(&model.context(&held, layer, picks), &keys, 1e-5, &named);
+    }
 }
 
 /// Each token's inputs to the [`TARGETS`], fed one at a time.
@@ -462,6 +577,19 @@ fn a_model_on_the_gpu_gives_the_references_logits() {
     let (logits, hidden) = tapped(&model, &tokens, &[1; TOKENS], Rows::Each, 1);
     assert_close(&logits, &want, 4e-6, "alone");
     assert_close(&hidden, &reference, 4e-6, "the tapped inputs alone");
+    let (picks, normed, logits) = handed(&model, &tokens, &[1, 3, 5, 11]);
+    assert_eq!(picks, recorded_picks(model.config.indexer.top_k));
+    let host = Model::load(
+        tiny.gguf(),
+        tiny.config(),
+        &[],
+        Readers::default(),
+        WHOLE,
+        None,
+    );
+    let host_rows = handed(&host.unwrap(), &tokens, &[TOKENS]).1;
+    assert_close(&normed, &host_rows, 4e-6, "the head's rows");
+    assert_close(&logits, &want, 4e-6, "handed out");
 }
 
 /// Single tokens on the GPU, each block's work up to its routes captured into a graph, give the

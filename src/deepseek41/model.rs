@@ -367,12 +367,13 @@ impl Pending {
     }
 }
 
-/// Layers whose inputs a forward hands out: for its last `tokens` tokens, each layer's input
-/// after its engram, averaged over the copies of the token's stream, as the draft stages read
-/// them.
+/// What a forward hands out for its last `tokens` tokens: each of `layers`' input after its
+/// engram, averaged over the copies of the token's stream, as the `DSpark` stages read them; and
+/// the compressed positions each of `picks` attended to, as the `DFly2` stages read them.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Taps<'t> {
     pub layers: &'t [usize],
+    pub picks: &'t [usize],
     pub tokens: usize,
 }
 
@@ -381,15 +382,21 @@ pub struct Taps<'t> {
 pub struct Tapped {
     /// The logits after the tokens asked for, a row of [`Model::vocab`] values a token.
     pub logits: Vec<f32>,
+    /// The rows the head read for those logits: the streams collapsed and normalized.
+    pub normed: Vec<f32>,
     /// The tapped tokens' inputs, the layers' one after another: a row of `layers × dim` a token.
     pub hidden: Vec<f32>,
+    /// The tapped tokens' picks: a list a layer of [`Taps::picks`], a token after another.
+    pub picks: Vec<Vec<Vec<usize>>>,
 }
 
-/// A pass's taps as it runs: the streams of its tapped tokens at each tapped layer.
+/// A pass's taps as it runs: the streams of its tapped tokens at each tapped layer, and their
+/// picks at each layer whose picks it hands out.
 struct Tapping<'t> {
     taps: Taps<'t>,
     streams: Vec<Option<Vec<f32>>>,
     on_gpu: Vec<(usize, Buffer<f32>)>,
+    picks: Vec<Option<Vec<Vec<usize>>>>,
 }
 
 impl<'t> Tapping<'t> {
@@ -399,18 +406,42 @@ impl<'t> Tapping<'t> {
             taps: Taps { tokens, ..taps },
             streams: taps.layers.iter().map(|_| None).collect(),
             on_gpu: Vec::new(),
+            picks: taps.picks.iter().map(|_| None).collect(),
         }
     }
 
     /// Whether the pass taps nothing.
     const fn is_empty(&self) -> bool {
-        self.taps.tokens == 0 || self.taps.layers.is_empty()
+        self.taps.tokens == 0 || (self.taps.layers.is_empty() && self.taps.picks.is_empty())
     }
 
     /// Which of the taps reads `layer`'s input, when one does.
     fn of(&self, layer: usize) -> Option<usize> {
         let tapped = (!self.is_empty()).then_some(self.taps.layers)?;
         tapped.iter().position(|tapped| *tapped == layer)
+    }
+
+    /// Which of the taps hands out `layer`'s picks, when one does.
+    fn picks_of(&self, layer: usize) -> Option<usize> {
+        let tapped = (!self.is_empty()).then_some(self.taps.picks)?;
+        tapped.iter().position(|tapped| *tapped == layer)
+    }
+
+    /// Takes tap `tap`'s picks from a list a token of the pass.
+    fn take_picks(&mut self, tap: usize, picks: &[Vec<usize>]) {
+        let taken = self.taps.tokens;
+        assert!(taken <= picks.len(), "the layer runs the tapped tokens");
+        self.picks[tap] = Some(picks[picks.len() - taken..].to_vec());
+    }
+
+    /// The tapped tokens' picks, a list a layer of `picks` for each token.
+    fn token_picks(&mut self) -> Vec<Vec<Vec<usize>>> {
+        let layers: Vec<Vec<Vec<usize>>> = (self.picks.iter_mut())
+            .map(|p| p.take().expect("each layer whose picks are tapped runs"))
+            .collect();
+        (0..self.taps.tokens)
+            .map(|token| layers.iter().map(|layer| layer[token].clone()).collect())
+            .collect()
     }
 
     /// Takes tap `tap` from the tokens' streams, `width` values a token.
@@ -445,11 +476,15 @@ impl<'t> Tapping<'t> {
 
     /// Each tapped token's row: its streams' `copies` copies of `dim` values averaged, at each
     /// tapped layer in turn.
-    fn hidden(self, copies: usize, dim: usize) -> Vec<f32> {
-        let streams: Vec<Vec<f32>> = (self.streams.into_iter())
+    fn hidden(&mut self, copies: usize, dim: usize) -> Vec<f32> {
+        let streams: Vec<Vec<f32>> = (self.streams.iter_mut())
+            .map(Option::take)
             .map(|s| s.expect("each tapped layer runs"))
             .collect();
         let layers = streams.len();
+        if layers == 0 {
+            return Vec::new();
+        }
         #[expect(clippy::cast_precision_loss, reason = "copies are few")]
         let count = copies as f32;
         let mut hidden = vec![0.0; self.taps.tokens * layers * dim];
@@ -1483,6 +1518,9 @@ impl<'a> Model<'a> {
                 &mut handoff,
                 &self.config,
             );
+            if let Some(tap) = tapping.picks_of(block.layer) {
+                tapping.take_picks(tap, handoff.picks());
+            }
         }
         head_start(ahead);
         let first = rows.first(tokens.len());
@@ -1579,6 +1617,9 @@ impl<'a> Model<'a> {
                 &mut handoff,
                 streamed(prefetched.as_ref(), routed, done.as_deref(), i),
             )?;
+            if let Some(tap) = tapping.picks_of(block.layer) {
+                tapping.take_picks(tap, &handoff.picks(gpu)?);
+            }
             // The next engram's rows go over before the next layer's experts, which would hold them up.
             looked_up.copy(i + 1)?;
             if let Some(kept) = done.as_deref_mut().filter(|_| tokens.len() == 1) {
@@ -1697,7 +1738,7 @@ impl<'a> Model<'a> {
         assert!(taps.tokens <= tokens.len(), "taps of the chunk's tokens");
         probes::forward_start(tokens.len(), sequence.next);
         let passes = |sequence: &mut Sequence| {
-            let (mut x, mut hidden) = (Vec::new(), Vec::new());
+            let (mut x, mut hidden, mut picks) = (Vec::new(), Vec::new(), Vec::new());
             let mut rest = tokens;
             while !rest.is_empty() {
                 let (pass, after) = rest.split_at(self.next_pass(sequence.next, rest.len()));
@@ -1714,17 +1755,18 @@ impl<'a> Model<'a> {
                 }
                 if !tapping.is_empty() {
                     hidden.extend(tapping.hidden(self.config.hyper.copies, self.config.dim));
+                    picks.extend(tapping.token_picks());
                 }
                 rest = after;
             }
-            (x, hidden)
+            (x, hidden, picks)
         };
         let engrams: Vec<&Engram> = self
             .blocks
             .iter()
             .filter_map(|b| b.engram.as_ref())
             .collect();
-        let (x, hidden) = match &self.ngrams {
+        let (x, hidden, picks) = match &self.ngrams {
             Some(ngrams) if tokens.len() > 1 && !engrams.is_empty() => {
                 let hashes = ngrams.hash(tokens, &mut sequence.lookback.clone());
                 engram::reading_ahead(&engrams, &hashes, || passes(sequence))
@@ -1735,7 +1777,27 @@ impl<'a> Model<'a> {
         self.head.apply(&x, &mut logits);
         probes::head_done();
         probes::forward_done(tokens.len());
-        Tapped { logits, hidden }
+        Tapped {
+            logits,
+            normed: x,
+            hidden,
+            picks,
+        }
+    }
+
+    /// The keys a draft reads at `layer` after the last token `sequence` holds: the layer's
+    /// window, oldest first, then the compressed keys the layer reads at `picks`, as stored.
+    ///
+    /// # Panics
+    ///
+    /// When `sequence` holds no token or is not of this model, the model lacks `layer`, a pick is
+    /// past the compressed keys, or the GPU cannot hand the keys over.
+    #[must_use]
+    pub fn context(&self, sequence: &Sequence, layer: usize, picks: &[usize]) -> Vec<f32> {
+        let block = (self.blocks.iter().find(|block| block.layer == layer)).expect("the layer");
+        let last = Position(sequence.next.0.checked_sub(1).expect("a token held"));
+        let memory = &sequence.memory;
+        (block.attention.context(memory, last, picks, self.gpu())).expect("the GPU's keys")
     }
 
     /// Feeds `tokens` to `sequence` in one pass through the blocks, `ahead` more of the prompt
