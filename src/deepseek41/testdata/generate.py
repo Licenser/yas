@@ -256,13 +256,14 @@ COMPRESSED_VOCAB = 200
 TINY = model.ModelArgs(
     max_batch_size=1,
     max_seq_len=64,
+    temperature=0,
     dtype="bf16",
     expert_dtype=None,
     vocab_size=VOCAB,
     dim=64,
     moe_inter_dim=16,
     n_layers=8,
-    n_mtp_layers=0,
+    n_mtp_layers=3,
     n_heads=4,
     n_routed_experts=8,
     n_activated_experts=2,
@@ -274,7 +275,8 @@ TINY = model.ModelArgs(
     o_groups=2,
     o_lora_rank=16,
     window_size=4,
-    compress_ratios=(0, 0, 2, 2, 1, 1, 1, 1),
+    # The backbone's eight layers, then the draft stages', which attend over their window alone.
+    compress_ratios=(0, 0, 2, 2, 1, 1, 1, 1, 0, 0, 0),
     kv_source_layers=(2, 4),
     index_source_layers=(2, 4, 6),
     compress_rope_theta=160000.0,
@@ -292,6 +294,13 @@ TINY = model.ModelArgs(
     engram_n_heads=2,
     engram_head_dim=32,
     engram_compressed_vocab_size=COMPRESSED_VOCAB,
+    # Two of the target layers take an engram lookup first, which their inputs include.
+    dspark_block_size=4,
+    dspark_noise_token_id=VOCAB - 1,
+    dspark_target_layer_ids=(1, 4, 6),
+    dspark_markov_rank=8,
+    dspark_n_routed_experts=6,
+    dspark_n_activated_experts=3,
 )
 LAYOUT = engram.EngramLayout.from_args(TINY)
 TINY = dataclasses.replace(
@@ -311,7 +320,13 @@ def build(g):
     # The tables are written dequantized, so a lookup reads its row as stored.
     model.ParallelEngramEmbedding.forward = lambda self, ids: F.embedding(ids, self.weight)
     m = model.Transformer(TINY).float()
-    for name, p in sorted(m.named_parameters()):
+    # The draft stages draw from a generator of their own, after the backbone, which so keeps the
+    # weights and tokens it had without them.
+    params = sorted(m.named_parameters())
+    backbone = [(name, p, g) for name, p in params if not name.startswith("mtp.")]
+    stages = torch.Generator().manual_seed(52)
+    drafter = [(name, p, stages) for name, p in params if name.startswith("mtp.")]
+    for name, p, g in backbone + drafter:
         if name.endswith("engram.embed.scale"):
             continue
         last = name.split(".")[-2] if name.endswith(".weight") else name.split(".")[-1]
@@ -405,7 +420,7 @@ def write_tiny(m, token_map):
         "attention.indexer.head_count": a.index_n_heads,
         "attention.indexer.key_length": a.index_head_dim,
         "attention.indexer.top_k": a.index_topk,
-        "attention.compress_ratios": list(a.compress_ratios),
+        "attention.compress_ratios": list(a.compress_ratios[: a.n_layers]),
         "kv_source_layer_ids": list(a.kv_source_layers),
         "index_source_layer_ids": list(a.index_source_layers),
         "attention.candidate_source_layer_id": a.candidate_source_layer,
@@ -465,6 +480,83 @@ def write_tiny(m, token_map):
     writer.close()
 
 
+def write_draft(m):
+    """The draft stages as the drafter's own GGUF lays them out: the `dflash` architecture, each
+    stage a `blk`, the output projection's groups in one 2-D matrix, and the noise token as the
+    tokenizer's mask token."""
+    writer = GGUFWriter(str(HERE / "draft.gguf"), "dflash")
+    a = TINY
+    stages = a.n_mtp_layers
+    keys = {
+        "block_count": stages,
+        "context_length": a.max_seq_len,
+        "embedding_length": a.dim,
+        "attention.head_count": a.n_heads,
+        "attention.head_count_kv": 1,
+        "attention.key_length": a.head_dim,
+        "attention.value_length": a.head_dim,
+        "rope.dimension_count": a.rope_head_dim,
+        "rope.freq_base": a.rope_theta,
+        "attention.layer_norm_rms_epsilon": a.norm_eps,
+        "attention.q_lora_rank": a.q_lora_rank,
+        "attention.sliding_window": a.window_size,
+        "expert_count": a.dspark_n_routed_experts,
+        "expert_used_count": a.dspark_n_activated_experts,
+        "expert_feed_forward_length": a.moe_inter_dim,
+        "expert_shared_count": a.n_shared_experts,
+        "expert_weights_scale": a.route_scale,
+        "expert_weights_norm": a.norm_topk_prob,
+        "expert_gating_func": 4,
+        "swiglu_clamp_exp": [a.swiglu_limit] * stages,
+        "swiglu_clamp_shexp": [a.swiglu_limit] * stages,
+        "attention.output_group_count": a.o_groups,
+        "attention.output_lora_rank": a.o_lora_rank,
+        "attention.compress_ratios": list(a.compress_ratios[a.n_layers :]),
+        "hyper_connection.count": a.hc_mult,
+        "hyper_connection.sinkhorn_iterations": a.hc_sinkhorn_iters,
+        "hyper_connection.epsilon": a.hc_eps,
+        "block_size": a.dspark_block_size,
+        "target_layers": list(a.dspark_target_layer_ids),
+        "sample_from_anchor": True,
+        "has_confidence_head": True,
+    }
+    for key, value in keys.items():
+        writer.add_key_value(f"dflash.{key}", value, *value_type(value))
+    writer.add_key_value("tokenizer.ggml.mask_token_id", a.dspark_noise_token_id, GGUFValueType.UINT32)
+
+    def matrix(name, value):
+        bits = value.to(torch.bfloat16).view(torch.int16).numpy()
+        writer.add_tensor(name, bits, raw_shape=bits.shape, raw_dtype=GGMLQuantizationType.BF16)
+
+    def vector(name, value):
+        writer.add_tensor(name, np.ascontiguousarray(value.float().numpy()))
+
+    params = dict(m.named_parameters())
+    last = f"mtp.{stages - 1}"
+    matrix("fc.weight", params["mtp.0.main_proj.weight"].data)
+    vector("enc.output_norm.weight", params["mtp.0.main_norm.weight"].data)
+    vector("output_norm.weight", params[f"{last}.norm.weight"].data)
+    matrix("markov_w1.weight", params[f"{last}.markov_head.embed.weight"].data)
+    matrix("markov_w2.weight", params[f"{last}.markov_head.head.weight"].data)
+    vector("conf_proj.weight", params[f"{last}.confidence_head.proj.weight"].data)
+    for s in range(stages):
+        for official, name in NAMES.items():
+            p = params.get(f"mtp.{s}.{official}")
+            if p is None:
+                continue
+            if p.dim() == 1 or official.startswith("hc_"):
+                vector(f"blk.{s}.{name}", p.data)
+            else:
+                matrix(f"blk.{s}.{name}", p.data)
+        for w, name in EXPERTS.items():
+            stack = [params[f"mtp.{s}.ffn.experts.{e}.{w}.weight"].data for e in range(a.dspark_n_routed_experts)]
+            matrix(f"blk.{s}.{name}", torch.stack(stack))
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+
 def value_type(value):
     def of(v):
         if isinstance(v, bool):
@@ -482,17 +574,17 @@ def value_type(value):
 
 # Records of what the reference computes inside the model, by name, one entry per call.
 records = defaultdict(list)
-# The position of the token running, while the model runs.
-running = {"position": None}
+# The position of the token running, while the model runs, and whether the draft stages run.
+running = {"position": None, "drafting": False}
 
 
 def record_calls(cls, method, record, positions=4):
-    """Records calls to `method` for the first `positions` tokens."""
+    """Records calls to `method` for the first `positions` tokens, outside the draft stages."""
     original = getattr(cls, method)
 
     def wrapper(self, *args, **kwargs):
         result = original(self, *args, **kwargs)
-        if running["position"] is not None and running["position"] < positions:
+        if running["position"] is not None and running["position"] < positions and not running["drafting"]:
             record(self, args, result)
         return result
 
@@ -605,20 +697,59 @@ def prefill_matches_decode(m, tokens, logits, split):
     return worst
 
 
+def draft(m, token, main_hidden, position):
+    """What the stages draft after `position` from the backbone's next `token`: the block's tokens,
+    its logits and its confidences; none at the first position, which only fills their windows.
+    Notes how near each draft's pick comes to the logit after it."""
+    running["drafting"] = True
+    drafted = m.forward_spec(token, main_hidden, position)
+    running["drafting"] = False
+    if drafted is None:
+        return None
+    ids, logits, confidence = drafted
+    logits[0].topk(1, dim=-1)
+    return ids[0].clone(), logits[0].clone(), confidence[0].clone()
+
+
+def prefill_drafts_match(m, tokens, drafts, split):
+    """Whether the stages draft what they drafted after single tokens once their windows are filled
+    from a prefilled chunk."""
+    fresh = model.Transformer(TINY).float()
+    fresh.load_state_dict(m.state_dict())
+    _, _, main_hidden = fresh(tokens[:, :split], 0)
+    assert fresh.forward_spec(tokens[:, split : split + 1], main_hidden, 0) is None
+    worst = 0.0
+    for p in range(split, TOKENS - 1):
+        _, _, main_hidden = fresh(tokens[:, p : p + 1], p)
+        ids, logits, _ = fresh.forward_spec(tokens[:, p + 1 : p + 2], main_hidden, p)
+        want_ids, want_logits, _ = drafts[p - 1]
+        assert torch.equal(ids[0], want_ids), (p, ids, want_ids)
+        worst = max(worst, float(((logits[0] - want_logits).abs() / want_logits.abs().clamp_min(1)).max()))
+    assert worst < 1e-5, worst
+    return worst
+
+
 def run_tiny():
     g = torch.Generator().manual_seed(43)
     m, token_map = build(g)
     write_tiny(m, token_map)
+    write_draft(m)
     tokens = torch.randint(0, VOCAB, (1, TOKENS), generator=g)
     for i, layer in enumerate(m.layers):
         if layer.attn.compressor is not None:
             layer.attn.compressor.layer_id = i
         if layer.attn.indexer is not None:
             layer.attn.indexer.layer_id = i
-    logits = []
+    logits, hidden, drafts = [], [], []
     for position in range(TOKENS):
         running["position"] = position
-        logits.append(m(tokens[:, position : position + 1], position)[1][0].clone())
+        _, out, main_hidden = m(tokens[:, position : position + 1], position)
+        logits.append(out[0].clone())
+        hidden.append(main_hidden[0, 0].clone())
+        if position + 1 < TOKENS:
+            drafted = draft(m, tokens[:, position + 1 : position + 2], main_hidden, position)
+            if drafted is not None:
+                drafts.append(drafted)
     running["position"] = None
     assert min(closest.values()) >= MARGIN, closest
     write("hyper.gguf", stacked(("blk.", "collapse.", "expand.")))
@@ -639,6 +770,20 @@ def run_tiny():
     write("engram.gguf", stacked(("engram.",)))
     write("model.gguf", {"model.tokens": tokens[0].int(), "model.logits": torch.stack(logits)})
     print("prefill against decode, worst:", prefill_matches_decode(m, tokens, logits, split=11))
+    # A draft at each position from the second, made from the token after it.
+    write(
+        "dspark.gguf",
+        {
+            "draft.hidden": torch.stack(hidden),
+            "draft.positions": torch.arange(1, TOKENS - 1, dtype=torch.int32),
+            "draft.tokens": torch.stack([d[0] for d in drafts]).int(),
+            "draft.logits": torch.stack([d[1] for d in drafts]),
+            "draft.confidence": torch.stack([d[2] for d in drafts]),
+        },
+    )
+    print("drafts after a prefill against single tokens, worst:", prefill_drafts_match(m, tokens, drafts, split=11))
+    accepted = [int(d[0][1] == tokens[0, p + 2]) for p, d in enumerate(drafts, start=1) if p + 2 < TOKENS]
+    print("closest calls:", closest, "first drafts equal to the next token:", sum(accepted), "of", len(accepted))
 
 
 write("ops.gguf", ops())
