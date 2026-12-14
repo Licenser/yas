@@ -86,6 +86,9 @@ struct Ple<'a> {
 /// states and their marks.
 const RESERVE: Bytes = Bytes(2 << 30);
 
+/// The most tokens a pass through the layers takes; a longer input runs in passes of these.
+pub const PASS: usize = 2048;
+
 /// A Qwen4 model, its weights on one GPU.
 pub struct Model<'a> {
     config: Config,
@@ -599,7 +602,8 @@ impl<'a> Model<'a> {
         Ok(Some(mark.at))
     }
 
-    /// Runs `tokens` through the model after the sequence's earlier tokens; the next token's logits.
+    /// Runs `tokens` through the model after the sequence's earlier tokens, in passes of at most
+    /// [`PASS`]; the next token's logits.
     ///
     /// # Errors
     ///
@@ -609,6 +613,21 @@ impl<'a> Model<'a> {
         tokens: &[TokenId],
         sequence: &mut Sequence,
     ) -> Result<Vec<f32>, GpuError> {
+        let mut passes = tokens.chunks(PASS);
+        let Some(last) = passes.next_back() else {
+            return Ok(Vec::new());
+        };
+        for pass in passes {
+            self.pass(pass, sequence)?;
+        }
+        let last = self.pass(last, sequence)?;
+        let (mixed, _) = self.read(&last, &self.head)?;
+        let logits = self.output.apply_on_gpu(self.gpu, &*mixed)?;
+        self.gpu.download(&logits)
+    }
+
+    /// Runs one pass of `tokens`, at least one; the streams of the last of them.
+    fn pass(&self, tokens: &[TokenId], sequence: &mut Sequence) -> Result<Buffer<f32>, GpuError> {
         let gpu = self.gpu;
         let config = &self.config;
         let (dim, copies) = (config.dim, config.hyper.copies);
@@ -638,10 +657,7 @@ impl<'a> Model<'a> {
                 .hyper_write(&mut streams, &out, &projected, config.hyper.rank, copies)?;
         }
         sequence.position += count;
-        let last = gpu.suffix(&streams, (count - 1) * copies * dim)?;
-        let (mixed, _) = self.read(&last, &self.head)?;
-        let logits = self.output.apply_on_gpu(gpu, &*mixed)?;
-        gpu.download(&logits)
+        gpu.suffix(&streams, (count - 1) * copies * dim)
     }
 
     /// A hyper-connection's read of the streams: the mixed row each token gives its block, and its
