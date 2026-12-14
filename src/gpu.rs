@@ -565,10 +565,19 @@ struct Spare {
     before: BTreeMap<Bytes, Vec<sys::CUdeviceptr>>,
     /// Freed while work is captured, for the captured work alone until its launch.
     held: Option<Freed>,
+    /// Freed while work runs beside other work, for the work queued after both.
+    aside: Option<Freed>,
 }
 
 /// GPU memory freed, by size.
 type Freed = BTreeMap<Bytes, Vec<sys::CUdeviceptr>>;
+
+/// Adds `freed` to the memory `kept`.
+fn add(kept: &mut Freed, freed: Freed) {
+    for (bytes, mut memory) in freed {
+        kept.entry(bytes).or_default().append(&mut memory);
+    }
+}
 
 impl Spare {
     fn new(stream: Arc<CudaStream>) -> Self {
@@ -578,6 +587,7 @@ impl Spare {
             now: BTreeMap::new(),
             before: BTreeMap::new(),
             held: None,
+            aside: None,
         }
     }
 
@@ -609,7 +619,11 @@ impl Spare {
             return Some(slice);
         }
         let bytes = Bytes(slice.len() * size_of::<T>());
-        let kept = self.held.as_mut().unwrap_or(&mut self.now);
+        let kept = match (&mut self.aside, &mut self.held) {
+            (Some(aside), _) => aside,
+            (None, Some(held)) => held,
+            (None, None) => &mut self.now,
+        };
         kept.entry(bytes).or_default().push(slice.leak());
         None
     }
@@ -626,9 +640,19 @@ impl Spare {
 
     /// Gives `freed` to the work queued from now on.
     fn give(&mut self, freed: Freed) {
-        for (bytes, mut memory) in freed {
-            self.now.entry(bytes).or_default().append(&mut memory);
-        }
+        add(&mut self.now, freed);
+    }
+
+    /// Sets the memory freed from now on aside from all work, until [`Spare::rejoin`].
+    fn set_aside(&mut self) {
+        assert!(self.aside.is_none(), "one side at a time");
+        self.aside = Some(Freed::new());
+    }
+
+    /// Gives the memory set aside to the work queued from now on, captured or not.
+    fn rejoin(&mut self) {
+        let aside = self.aside.take().unwrap_or_default();
+        add(self.held.as_mut().unwrap_or(&mut self.now), aside);
     }
 
     /// Frees all the memory kept.
@@ -660,6 +684,7 @@ impl Spare {
 
 impl Drop for Spare {
     fn drop(&mut self) {
+        self.rejoin();
         let held = self.held();
         self.give(held);
         self.free_all();

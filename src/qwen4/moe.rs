@@ -102,10 +102,11 @@ impl Moe<'_> {
         let gpu = kernels.gpu;
         let dim = self.router.cols();
         let tokens = x.len() / dim;
-        let logits = self.router.apply_on_gpu(gpu, x)?;
         let rows = &kernels.rows;
-        let (ids, weights) =
-            rows.route(&logits, &self.bias, self.used, true, 1.0, Score::Softmax)?;
+        let route = || {
+            let logits = self.router.apply_on_gpu(gpu, x)?;
+            rows.route(&logits, &self.bias, self.used, true, 1.0, Score::Softmax)
+        };
         if let (1, Some(picked)) = (tokens, &self.picked) {
             let ours;
             let rounded = if let Some(rows) = x_rows {
@@ -114,8 +115,14 @@ impl Moe<'_> {
                 ours = gpu.rounded_to_int8(x, dim)?;
                 &ours
             };
-            let shared = self.shared_single(kernels, rounded, picked)?;
-            let products = Self::picked_on_gpu(kernels, rounded, picked, &ids, &weights, dim)?;
+            // The shared expert reads the token alone, so it runs beside the routing.
+            let (shared, products) = gpu.beside(
+                || self.shared_single(kernels, rounded, picked),
+                || {
+                    let (ids, weights) = route()?;
+                    Self::picked_on_gpu(kernels, rounded, picked, &ids, &weights, dim)
+                },
+            )?;
             if let Some(shared) = shared {
                 return Ok(Output::Parts {
                     shared,
@@ -126,6 +133,7 @@ impl Moe<'_> {
             rows.add_picks(&products, &picked.order, &mut out, self.used)?;
             return Ok(Output::Summed(out));
         }
+        let (ids, weights) = route()?;
         let mut out = self.shared(kernels, x)?;
         let (ids, weights) = (gpu.download(&ids)?, gpu.download(&weights)?);
         let mut picks: Vec<Pick> = (ids.iter().zip(&weights).enumerate())
