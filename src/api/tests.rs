@@ -1,8 +1,10 @@
-use super::{ApiKey, router};
+use super::{ApiKey, Load, router};
 use crate::chat::ChatTemplate;
 use crate::engine::{Engine, Event, Job, QueueDepth};
+use crate::gpu::Bytes;
 use crate::markdown::to_html;
 use crate::openai::{ChatCompletionRequest, Content, FinishReason, Message, ModelId};
+use crate::progress::Phase;
 use crate::prompt::Prompter;
 use crate::server::runtime;
 use crate::stats::fixture::placement;
@@ -68,6 +70,13 @@ fn engine(
     (engine, requests)
 }
 
+/// A load that has handed the API `engine`.
+fn loaded(engine: Engine) -> Arc<Load> {
+    let load = Arc::new(Load::default());
+    load.ready(engine);
+    load
+}
+
 fn chat(extra: &Value) -> Request<Body> {
     let mut body = json!({"model": "any", "messages": [{"role": "user", "content": "Hi"}]});
     body.as_object_mut()
@@ -92,6 +101,10 @@ fn markdown(body: &str) -> Request<Body> {
 
 fn stats() -> Request<Body> {
     Request::get("/api/stats").body(Body::empty()).unwrap()
+}
+
+fn loading() -> Request<Body> {
+    Request::get("/api/loading").body(Body::empty()).unwrap()
 }
 
 /// A request for the experts, with `query` after the path.
@@ -123,7 +136,7 @@ fn json_of(text: &str) -> Value {
 async fn models_lists_the_loaded_model() {
     let (engine, _jobs) = handle(1000, 1);
     let models = Request::get("/v1/models").body(Body::empty()).unwrap();
-    let (status, body) = call(router(Some(engine), None), models).await;
+    let (status, body) = call(router(Some(loaded(engine)), None), models).await;
     assert_eq!(status, StatusCode::OK);
     let list = json_of(&body);
     assert_eq!(list["data"].as_array().unwrap().len(), 1);
@@ -146,7 +159,11 @@ async fn completion_joins_the_engines_text() {
         Event::Text("lo".into()),
         finish(FinishReason::Length, 3, 1, 2),
     ]);
-    let (status, body) = call(router(Some(engine), None), chat(&json!({"max_tokens": 2}))).await;
+    let (status, body) = call(
+        router(Some(loaded(engine)), None),
+        chat(&json!({"max_tokens": 2})),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     let completion = json_of(&body);
     assert_eq!(completion["model"], MODEL);
@@ -179,7 +196,7 @@ async fn completion_joins_the_engines_text() {
 #[tokio::test]
 async fn completions_get_distinct_ids() {
     let (engine, _requests) = engine(vec![finish(FinishReason::Stop, 1, 0, 0)]);
-    let app = router(Some(engine), None);
+    let app = router(Some(loaded(engine)), None);
     let (_, first) = call(app.clone(), chat(&json!({}))).await;
     let (_, second) = call(app, chat(&json!({}))).await;
     let (first, second) = (json_of(&first), json_of(&second));
@@ -195,7 +212,7 @@ async fn stream_sends_role_text_finish_and_usage_then_done() {
         finish(FinishReason::Stop, 3, 1, 2),
     ]);
     let request = chat(&json!({"stream": true, "stream_options": {"include_usage": true}}));
-    let (status, body) = call(router(Some(engine), None), request).await;
+    let (status, body) = call(router(Some(loaded(engine)), None), request).await;
     assert_eq!(status, StatusCode::OK);
 
     let data = sse_data(&body);
@@ -274,7 +291,7 @@ async fn markdown_that_is_no_request_is_refused_with_the_reason() {
 #[tokio::test]
 async fn stats_count_the_jobs_the_queue_took_and_turned_away() {
     let (engine, _jobs) = handle(1000, 1);
-    let app = router(Some(engine), None);
+    let app = router(Some(loaded(engine)), None);
     let taken = chat(&json!({"stream": true}));
     let taken = app.clone().oneshot(taken).await.unwrap();
     assert_eq!(taken.status(), StatusCode::OK);
@@ -300,7 +317,7 @@ async fn stats_without_a_model_are_unavailable() {
 async fn experts_are_given_by_the_heat_asked_for() {
     let (engine, _jobs) = handle(1000, 1);
     let board = Arc::clone(engine.board());
-    let app = router(Some(engine), None);
+    let app = router(Some(loaded(engine)), None);
     let untold =
         json!({"version": 0, "heat": "session", "heats": [], "sections": [], "layers": []});
     let (status, body) = call(app.clone(), experts("")).await;
@@ -322,7 +339,7 @@ async fn experts_are_given_by_the_heat_asked_for() {
 #[tokio::test]
 async fn experts_by_an_unknown_heat_are_a_bad_request() {
     let (engine, _jobs) = handle(1000, 1);
-    let (status, error) = call(router(Some(engine), None), experts("?heat=lava")).await;
+    let (status, error) = call(router(Some(loaded(engine)), None), experts("?heat=lava")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let error = json_of(&error);
     assert_eq!(error["error"]["type"], "invalid_request_error");
@@ -345,9 +362,54 @@ async fn completion_without_a_model_is_unavailable() {
 }
 
 #[tokio::test]
+async fn completion_waits_until_the_model_is_loaded() {
+    let (engine, _requests) = engine(vec![finish(FinishReason::Stop, 3, 3, 0)]);
+    let load = Arc::new(Load::default());
+    let app = router(Some(Arc::clone(&load)), None);
+    let (status, error) = call(app.clone(), chat(&json!({}))).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(json_of(&error)["error"]["message"], "the model is loading");
+    let models = Request::get("/v1/models").body(Body::empty()).unwrap();
+    assert_eq!(
+        json_of(&call(app.clone(), models).await.1)["data"],
+        json!([])
+    );
+    load.ready(engine);
+    assert_eq!(call(app.clone(), chat(&json!({}))).await.0, StatusCode::OK);
+    assert_eq!(json_of(&call(app, loading()).await.1)["phase"], "ready");
+}
+
+#[tokio::test]
+async fn loading_tells_the_step_and_the_bytes_placed() {
+    let load = Arc::new(Load::default());
+    let progress = load.progress();
+    progress.expect(Bytes(4 << 30), Bytes(0));
+    progress.enter(Phase::Reading);
+    progress.in_memory(Bytes(1 << 30));
+    let (status, body) = call(router(Some(load), None), loading()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        json_of(&body),
+        json!({
+            "phase": "reading",
+            "step": "reading the weights",
+            "memory": {"fraction": 0.25, "text": "1.00 GiB of 4.00 GiB"},
+            "gpus": null
+        })
+    );
+}
+
+#[tokio::test]
+async fn loading_without_a_model_is_unavailable() {
+    let (status, error) = call(router(None, None), loading()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(json_of(&error)["error"]["message"], "no model is loaded");
+}
+
+#[tokio::test]
 async fn completion_with_a_full_queue_is_unavailable() {
     let (engine, _jobs) = handle(1000, 0);
-    let (status, error) = call(router(Some(engine), None), chat(&json!({}))).await;
+    let (status, error) = call(router(Some(loaded(engine)), None), chat(&json!({}))).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(json_of(&error)["error"]["type"], "server_error");
 }
@@ -356,7 +418,7 @@ async fn completion_with_a_full_queue_is_unavailable() {
 async fn a_prompt_the_model_cannot_take_is_a_bad_request() {
     // With no room in the queue, only a refusal before queueing answers 400.
     let (engine, _jobs) = handle(2, 0);
-    let (status, error) = call(router(Some(engine), None), chat(&json!({}))).await;
+    let (status, error) = call(router(Some(loaded(engine)), None), chat(&json!({}))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let error = json_of(&error);
     assert_eq!(error["error"]["type"], "invalid_request_error");
@@ -368,7 +430,7 @@ async fn a_prompt_the_model_cannot_take_is_a_bad_request() {
 async fn completion_from_a_stopped_engine_is_a_server_error() {
     let (engine, jobs) = handle(1000, 1);
     drop(jobs);
-    let (status, error) = call(router(Some(engine), None), chat(&json!({}))).await;
+    let (status, error) = call(router(Some(loaded(engine)), None), chat(&json!({}))).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(json_of(&error)["error"]["type"], "server_error");
 }
@@ -376,7 +438,7 @@ async fn completion_from_a_stopped_engine_is_a_server_error() {
 #[tokio::test]
 async fn engine_stopping_mid_answer_is_a_server_error() {
     let (engine, _requests) = engine(vec![Event::Text("Hel".into())]);
-    let app = router(Some(engine), None);
+    let app = router(Some(loaded(engine)), None);
 
     let (status, error) = call(app.clone(), chat(&json!({}))).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
@@ -392,7 +454,7 @@ async fn engine_stopping_mid_answer_is_a_server_error() {
 #[tokio::test]
 async fn engine_learns_when_a_streaming_client_goes() {
     let (engine, jobs) = handle(1000, 1);
-    let response = router(Some(engine), None)
+    let response = router(Some(loaded(engine)), None)
         .oneshot(chat(&json!({"stream": true})))
         .await
         .unwrap();
@@ -423,7 +485,7 @@ proptest! {
         events.push(finish(reason, prompt, kept, completion));
         let (plain, streamed) = runtime().unwrap().block_on(async {
             let (engine, _requests) = engine(events);
-            let app = router(Some(engine), None);
+            let app = router(Some(loaded(engine)), None);
             let (_, plain) = call(app.clone(), chat(&json!({}))).await;
             let stream = json!({"stream": true, "stream_options": {"include_usage": include_usage}});
             let (_, streamed) = call(app, chat(&stream)).await;

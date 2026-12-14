@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 use tokio::sync::oneshot;
 use tracing_subscriber::EnvFilter;
-use yas::api;
+use yas::api::{self, Load};
 use yas::cli::Cli;
 use yas::console::Console;
 use yas::deepseek41::config::{Config, ConfigError};
@@ -22,7 +22,7 @@ use yas::gguf::{Gguf, GgufError, MetadataError};
 use yas::gpu::{Gpu, GpuError};
 use yas::gui::{self, Files, NoPage};
 use yas::openai::ModelId;
-use yas::progress::LoadProgress;
+use yas::progress::{LoadProgress, Phase};
 use yas::prompt::{Prompter, PrompterError};
 use yas::server::{self, ServeError};
 use yas::stats::{Board, GpuMemory, Placement};
@@ -37,7 +37,7 @@ const WAITING: QueueDepth = QueueDepth(16);
 const TICK: Duration = Duration::from_millis(100);
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = Arc::new(Cli::parse());
     let console = Console::stderr();
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -83,7 +83,7 @@ enum StartError {
     Gpu(#[from] GpuError),
     #[error("cannot load the model: {0}")]
     Load(#[from] LoadError),
-    #[error("cannot start the engine thread: {0}")]
+    #[error("cannot start a thread: {0}")]
     Spawn(#[source] io::Error),
     #[error("the engine thread stopped while loading the model")]
     Stopped,
@@ -91,38 +91,69 @@ enum StartError {
     EngineStopped,
 }
 
-/// Serves the API until Ctrl-C, with the model `cli` names loaded while `console` shows how far.
-fn run(cli: &Cli, console: &Console) -> Result<(), StartError> {
+/// Serves the API until Ctrl-C, while the model `cli` names loads and `console` shows how far, then
+/// with that model.
+fn run(cli: &Arc<Cli>, console: &Console) -> Result<(), StartError> {
     let files = Files::new(cli.gui())?;
     if let Files::Dir(dir) = &files {
         tracing::info!("serving the GUI from {}", dir.display());
     }
     let runtime = server::runtime()?;
     let listener = runtime.block_on(server::bind(cli.addr()))?;
-    let (engine, gone) = match cli.model() {
+    let (load, loading) = match cli.model() {
         Some(path) => {
-            let (engine, gone) = start(cli, path, console)?;
-            (Some(engine), Some(gone))
+            let load = Arc::new(Load::default());
+            let loading = spawn_load(cli, path, console, &load)?;
+            (Some(load), Some(loading))
         }
         None => (None, None),
     };
     tracing::info!("listening on {}", cli.addr());
-    let routes = api::router(engine, cli.api_key().cloned()).merge(gui::router(files));
+    let routes = api::router(load, cli.api_key().cloned()).merge(gui::router(files));
     let (report, mut reported) = oneshot::channel();
-    runtime.block_on(server::serve(listener, routes, stopped(gone, report)))?;
+    runtime.block_on(server::serve(listener, routes, stopped(loading, report)))?;
     match reported.try_recv() {
-        Ok(()) => Err(StartError::EngineStopped),
+        Ok(error) => Err(error),
         Err(_) => Ok(()),
     }
 }
 
-/// The engine of the model at `path`, loaded on a thread of its own that then answers its jobs,
-/// and the receiver that completes once that thread has ended.
+/// How a model's load ended: with the receiver that completes once its engine thread has ended,
+/// or with why it failed.
+type Loaded = Result<oneshot::Receiver<()>, StartError>;
+
+/// Loads the model at `path` into `load` on a thread of its own; the receiver tells how that went.
+fn spawn_load(
+    cli: &Arc<Cli>,
+    path: &Path,
+    console: &Console,
+    load: &Arc<Load>,
+) -> Result<oneshot::Receiver<Loaded>, StartError> {
+    let (told, loaded) = oneshot::channel();
+    let (cli, path) = (Arc::clone(cli), path.to_owned());
+    let (console, load) = (console.clone(), Arc::clone(load));
+    thread::Builder::new()
+        .name("load".into())
+        .spawn(move || {
+            let started = start(&cli, &path, &console, &load);
+            if started.is_err() {
+                load.progress().enter(Phase::Failed);
+            }
+            // A send that fails finds the server gone, with no one left to tell.
+            let _ = told.send(started);
+        })
+        .map_err(StartError::Spawn)?;
+    Ok(loaded)
+}
+
+/// Loads the model at `path` on a thread of its own that then answers its jobs, and hands its
+/// engine to `load`; the receiver completes once that thread has ended.
 fn start(
     cli: &Cli,
     path: &Path,
     console: &Console,
-) -> Result<(Engine, oneshot::Receiver<()>), StartError> {
+    load: &Load,
+) -> Result<oneshot::Receiver<()>, StartError> {
     let started = Instant::now();
     tracing::info!("loading {}", path.display());
     threads::start(&threads::engine_cpus()?)?;
@@ -152,9 +183,8 @@ fn start(
         ordinals => ordinals.to_vec(),
     };
     let (engine, queue) = Engine::new(id, prompter, WAITING);
-    let progress = Arc::new(LoadProgress::default());
     let loading = Loading {
-        progress: Arc::clone(&progress),
+        progress: Arc::clone(load.progress()),
         board: Arc::clone(engine.board()),
         gguf,
         config,
@@ -165,17 +195,18 @@ fn start(
         tokenizer,
         context,
     };
-    let (loaded, load) = mpsc::sync_channel(1);
+    let (loaded, outcome) = mpsc::sync_channel(1);
     let (alive, gone) = oneshot::channel::<()>();
     thread::Builder::new()
         .name("engine".into())
         .spawn(move || loading.run(queue, &loaded, alive))
         .map_err(StartError::Spawn)?;
-    wait(&load, &progress, console)?;
+    wait(&outcome, load.progress(), console)?;
     let seconds = started.elapsed().as_secs_f64();
     let (model, context) = (&engine.model().0, context.0);
     tracing::info!("loaded {model} in {seconds:.1} s, for up to {context} tokens a conversation");
-    Ok((engine, gone))
+    load.ready(engine);
+    Ok(gone)
 }
 
 /// Waits for the engine thread to tell how the load went, drawing its `progress` on `console`.
@@ -279,20 +310,32 @@ fn memory(gpus: &[Gpu]) -> Vec<GpuMemory> {
     told.filter_map(Result::ok).collect()
 }
 
-/// Completes on Ctrl-C, or once the engine thread `gone` waits on has ended, which it tells `report`.
-async fn stopped(gone: Option<oneshot::Receiver<()>>, report: oneshot::Sender<()>) {
-    let engine = async {
-        match gone {
-            Some(gone) => drop(gone.await),
+/// Completes on Ctrl-C, or once the model of `loading` failed to load or its engine thread has
+/// ended, which it tells `report`.
+async fn stopped(loading: Option<oneshot::Receiver<Loaded>>, report: oneshot::Sender<StartError>) {
+    let ended = async {
+        match loading {
+            Some(loading) => ended(loading).await,
             None => std::future::pending().await,
         }
     };
     tokio::select! {
         () = ctrl_c() => {}
-        () = engine => {
-            tracing::error!("the engine thread has stopped");
-            let _ = report.send(());
+        error = ended => {
+            let _ = report.send(error);
         }
+    }
+}
+
+/// Why the model of `loading` cannot answer: its load failed, or its engine thread has ended.
+async fn ended(loading: oneshot::Receiver<Loaded>) -> StartError {
+    match loading.await {
+        Ok(Ok(gone)) => {
+            drop(gone.await);
+            StartError::EngineStopped
+        }
+        Ok(Err(error)) => error,
+        Err(_) => StartError::Stopped,
     }
 }
 

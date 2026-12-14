@@ -28,20 +28,26 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use tokio::sync::mpsc::UnboundedReceiver;
 
+mod loading;
+
+pub use loading::Load;
+use loading::Shown;
+
 /// The owner `/v1/models` names for the loaded model.
 const OWNER: &str = "yas";
 
 /// What every request handler shares.
 struct Api {
-    engine: Option<Engine>,
+    load: Option<Arc<Load>>,
     started: UnixSeconds,
     completions: AtomicU64,
 }
 
-/// The API's routes, answered by `engine` (503 while there is none) and guarded by `key` if set.
-pub fn router(engine: Option<Engine>, key: Option<ApiKey>) -> Router {
+/// The API's routes, answered by the model of `load` once it is loaded (503 until then, and
+/// without one), and guarded by `key` if set.
+pub fn router(load: Option<Arc<Load>>, key: Option<ApiKey>) -> Router {
     let api = Api {
-        engine,
+        load,
         started: now(),
         completions: AtomicU64::new(0),
     };
@@ -51,10 +57,19 @@ pub fn router(engine: Option<Engine>, key: Option<ApiKey>) -> Router {
         .route("/api/markdown", post(markdown))
         .route("/api/stats", get(stats))
         .route("/api/experts", get(experts))
+        .route("/api/loading", get(loading))
         .with_state(Arc::new(api));
     match key {
         Some(key) => routes.layer(middleware::from_fn_with_state(key, authorize)),
         None => routes,
+    }
+}
+
+impl Api {
+    /// The engine that answers, once the model is loaded.
+    fn engine(&self) -> Result<&Engine, ApiError> {
+        let load = self.load.as_ref().ok_or(ApiError::NoModel)?;
+        load.engine().ok_or(ApiError::Loading)
     }
 }
 
@@ -114,9 +129,7 @@ fn bearer_token(authorization: &str) -> Option<&str> {
 }
 
 async fn models(State(api): State<Arc<Api>>) -> Json<ModelList> {
-    let data = api
-        .engine
-        .iter()
+    let data = (api.engine().ok().into_iter())
         .map(|engine| Model {
             id: engine.model().clone(),
             created: api.started,
@@ -132,7 +145,7 @@ async fn chat_completions(State(api): State<Arc<Api>>, body: Bytes) -> Result<Re
     if request.messages.is_empty() {
         return Err(ApiError::BadRequest("`messages` must not be empty".into()));
     }
-    let engine = api.engine.as_ref().ok_or(ApiError::NoModel)?;
+    let engine = api.engine()?;
     let stream = request.stream;
     let include_usage = request
         .stream_options
@@ -156,8 +169,13 @@ async fn chat_completions(State(api): State<Arc<Api>>, body: Bytes) -> Result<Re
 
 /// What the engine has counted and measured of its answers.
 async fn stats(State(api): State<Arc<Api>>) -> Result<Json<Stats>, ApiError> {
-    let engine = api.engine.as_ref().ok_or(ApiError::NoModel)?;
-    Ok(Json(engine.board().stats()))
+    Ok(Json(api.engine()?.board().stats()))
+}
+
+/// How far the model's load has come.
+async fn loading(State(api): State<Arc<Api>>) -> Result<Json<Shown>, ApiError> {
+    let load = api.load.as_ref().ok_or(ApiError::NoModel)?;
+    Ok(Json(load.progress().snapshot().into()))
 }
 
 /// What the experts are asked by.
@@ -173,8 +191,7 @@ async fn experts(
     asked: Result<Query<Asked>, QueryRejection>,
 ) -> Result<Json<Experts>, ApiError> {
     let Query(Asked { heat }) = asked.map_err(|err| ApiError::BadRequest(err.body_text()))?;
-    let engine = api.engine.as_ref().ok_or(ApiError::NoModel)?;
-    Ok(Json(engine.board().experts(heat)))
+    Ok(Json(api.engine()?.board().experts(heat)))
 }
 
 /// A markdown text to translate.
@@ -351,6 +368,8 @@ enum ApiError {
     Unauthorized,
     #[error("no model is loaded")]
     NoModel,
+    #[error("the model is loading")]
+    Loading,
     #[error(transparent)]
     Submit(#[from] SubmitError),
     #[error("the engine stopped before the answer was complete")]
@@ -362,7 +381,9 @@ impl ApiError {
         match self {
             Self::BadRequest(_) | Self::Submit(SubmitError::Prompt(_)) => StatusCode::BAD_REQUEST,
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
-            Self::NoModel | Self::Submit(SubmitError::Full) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::NoModel | Self::Loading | Self::Submit(SubmitError::Full) => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             Self::Submit(SubmitError::Stopped) | Self::Interrupted => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
@@ -375,7 +396,9 @@ impl ApiError {
                 (ErrorKind::InvalidRequestError, None)
             }
             Self::Unauthorized => (ErrorKind::InvalidRequestError, Some("invalid_api_key")),
-            Self::NoModel | Self::Submit(_) | Self::Interrupted => (ErrorKind::ServerError, None),
+            Self::NoModel | Self::Loading | Self::Submit(_) | Self::Interrupted => {
+                (ErrorKind::ServerError, None)
+            }
         };
         ErrorResponse {
             error: ErrorBody {

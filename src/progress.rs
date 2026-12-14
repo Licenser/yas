@@ -1,10 +1,12 @@
 //! How far a model's load has come, told by the thread that loads it to any thread that watches.
 
 use crate::gpu::Bytes;
+use serde::Serialize;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 /// The steps of a model's load, in order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 #[repr(u8)]
 pub enum Phase {
     /// Opening the model's files and the GPUs, and placing the weights.
