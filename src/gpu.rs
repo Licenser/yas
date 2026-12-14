@@ -76,7 +76,7 @@ const MATRIX: Modules = Modules {
 };
 
 /// The kernels of `kernels/matrix.cuh`, by the type of the matrices they read.
-const MATRIX_KERNELS: [(GgmlType, &CStr); 9] = [
+const MATRIX_KERNELS: [(GgmlType, &CStr); 10] = [
     (GgmlType::F32, c"matrix_f32"),
     (GgmlType::BF16, c"matrix_bf16"),
     (GgmlType::Q8_0, c"matrix_q8_0"),
@@ -86,6 +86,7 @@ const MATRIX_KERNELS: [(GgmlType, &CStr); 9] = [
     (GgmlType::IQ2_XS, c"matrix_iq2_xs"),
     (GgmlType::IQ1_M, c"matrix_iq1_m"),
     (GgmlType::MXFP4, c"matrix_mxfp4"),
+    (GgmlType::IQ3_XXS, c"matrix_iq3_xxs"),
 ];
 
 /// The kernels of `kernels/matrix.cuh` that multiply many tokens with float matrices in tiles,
@@ -116,7 +117,7 @@ const TILED_FROM: usize = 512;
 /// The kernels of `kernels/matrix.cuh` that multiply a chunk's tokens in int8 on the tensor cores,
 /// by the type of the matrices they read: in tiles of 128 tokens and of 32, alone and grouped, then
 /// a single token's, alone and grouped.
-const INT8_KERNELS: [(GgmlType, &CStr, &CStr, &CStr, &CStr, &CStr, &CStr); 7] = [
+const INT8_KERNELS: [(GgmlType, &CStr, &CStr, &CStr, &CStr, &CStr, &CStr); 8] = [
     (
         GgmlType::IQ2_XXS,
         c"int8_iq2_xxs",
@@ -180,12 +181,21 @@ const INT8_KERNELS: [(GgmlType, &CStr, &CStr, &CStr, &CStr, &CStr, &CStr); 7] = 
         c"int8_mxfp4_1",
         c"int8_grouped_mxfp4_1",
     ),
+    (
+        GgmlType::IQ3_XXS,
+        c"int8_iq3_xxs",
+        c"int8_iq3_xxs_32",
+        c"int8_grouped_iq3_xxs",
+        c"int8_grouped_iq3_xxs_128",
+        c"int8_iq3_xxs_1",
+        c"int8_grouped_iq3_xxs_1",
+    ),
 ];
 
 /// The kernels of `kernels/matrix.cuh` that multiply a chunk's tokens in f16 on the tensor cores,
 /// grouped, by the type of the matrices they read: in tiles of 32 tokens and of 128. They serve the
 /// types whose f16 kernels outrun their int8 ones.
-const HALF_KERNELS: [(GgmlType, &CStr, &CStr); 3] = [
+const HALF_KERNELS: [(GgmlType, &CStr, &CStr); 4] = [
     (
         GgmlType::IQ2_XXS,
         c"half_grouped_iq2_xxs",
@@ -200,6 +210,11 @@ const HALF_KERNELS: [(GgmlType, &CStr, &CStr); 3] = [
         GgmlType::IQ1_M,
         c"half_grouped_iq1_m",
         c"half_grouped_iq1_m_128",
+    ),
+    (
+        GgmlType::IQ3_XXS,
+        c"half_grouped_iq3_xxs",
+        c"half_grouped_iq3_xxs_128",
     ),
 ];
 
@@ -2542,11 +2557,18 @@ fn timed_on<R>(
 
 /// Copies the tables the IQ kernels decode with into `matrix`'s globals.
 fn upload_grids(matrix: &Arc<CudaModule>, stream: &Arc<CudaStream>) -> Result<(), DriverError> {
-    let grids: [(&str, Vec<u8>); 4] = [
+    let grids: [(&str, Vec<u8>); 5] = [
         ("ksigns_iq2xs", grids::KSIGNS_IQ2XS.to_vec()),
         ("iq2xxs_grid", le_bytes(&grids::IQ2XXS_GRID)),
         ("iq2xs_grid", le_bytes(&grids::IQ2XS_GRID)),
         ("iq1s_grid", le_bytes(&grids::IQ1S_GRID)),
+        (
+            "iq3xxs_grid",
+            grids::IQ3XXS_GRID
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect(),
+        ),
     ];
     for (name, bytes) in grids {
         let mut global = matrix.get_global(name, stream)?;

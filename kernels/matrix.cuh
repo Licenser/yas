@@ -515,6 +515,38 @@ extern "C" __global__ void FOUR_BLOCKS matrix_mxfp4(const BlockMXFP4* w, const f
         row, x, out, rows, cols, tokens);
 }
 
+// ggml's IQ3_XXS grid, four magnitudes to an entry, filled when the host loads the module.
+__device__ uint32_t iq3xxs_grid[256];
+
+// 256 values: a scale, per 32 values eight grid indices, then per 32 a word of signs and sub-scale.
+struct BlockIQ3_XXS {
+    __half d;
+    uint8_t qs[64];
+    uint16_t signs[16];
+};
+static_assert(sizeof(BlockIQ3_XXS) == 98, "an IQ3_XXS block is 98 bytes");
+
+extern "C" __global__ void FOUR_BLOCKS matrix_iq3_xxs(const BlockIQ3_XXS* w, const float* x,
+                                                      float* out, int rows, int cols,
+                                                      int tokens) {
+    const int row = warp_row();
+    if (row >= rows) {
+        return;
+    }
+    const BlockIQ3_XXS* blocks = w + static_cast<size_t>(row) * (cols / 256);
+    products<8>(
+        [=](int col, float (&run)[8]) {
+            const BlockIQ3_XXS& block = blocks[col / 256];
+            const int v = col % 256, sub = v / 32, eighth = (v % 32) / 8;
+            const uint32_t signs = block.signs[2 * sub] | static_cast<uint32_t>(block.signs[2 * sub + 1]) << 16;
+            const float scale = __half2float(block.d) * (0.5f + (signs >> 28)) * 0.5f;
+            const uint8_t* q = block.qs + 8 * sub + 2 * eighth;
+            const uint64_t grid = iq3xxs_grid[q[0]] | static_cast<uint64_t>(iq3xxs_grid[q[1]]) << 32;
+            signed_grid(scale, grid, ksigns_iq2xs[(signs >> (7 * eighth)) & 127], run);
+        },
+        row, x, out, rows, cols, tokens);
+}
+
 // Int8 products of a chunk's tokens on the tensor cores, for GPUs of compute capability 8 and later.
 
 // Bytes of a token's row of int8 values: `cols` values, then a scale and a sum for each 32 of them.
@@ -857,6 +889,81 @@ struct Iq1MLevels {
             }
             dot[2 * i] = part[0] + part[1];
             dot[2 * i + 1] = part[2] + part[3];
+        }
+    }
+};
+
+// IQ3_XXS's levels are its grid's magnitudes, up to 62, signed as IQ2_XXS's are.
+struct Iq3XxsLevels {
+    using Block = BlockIQ3_XXS;
+    static constexpr int VALUES = 256;
+    static constexpr int SCALE = 32;
+    static constexpr bool MINIMUMS = false;
+    static constexpr int STAGED = 0;
+    // Eight rows a block share one staging of the token.
+    static constexpr int ROWS = 8;
+    // Decodes straight to f16 from the grid as f16 in shared memory, which `fill` writes.
+    using Entry = uint2;
+    static constexpr int ENTRIES = 256;
+    __device__ static void fill(Entry* table) {
+        for (int i = threadIdx.x; i < ENTRIES; i += blockDim.x) {
+            const uint32_t entry = iq3xxs_grid[i];
+            const __half2 low = __floats2half2_rn(static_cast<float>(entry & 0xFF), static_cast<float>((entry >> 8) & 0xFF));
+            const __half2 high = __floats2half2_rn(static_cast<float>((entry >> 16) & 0xFF), static_cast<float>(entry >> 24));
+            table[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&low), *reinterpret_cast<const uint32_t*>(&high));
+        }
+    }
+    // The 32 values of a row's blocks `bytes` from `col` as f16 pairs: d (2s + 1) / 4 times signed grid values.
+    __device__ static void decode_halves(const uint8_t* bytes, int col, const Entry* table, uint32_t (&h)[16]) {
+        const Block& block = reinterpret_cast<const Block*>(bytes)[col / 256];
+        const int sub = (col % 256) / 32;
+        const uint16_t* pairs = reinterpret_cast<const uint16_t*>(block.qs + 8 * sub);
+        const uint32_t signs = block.signs[2 * sub] | static_cast<uint32_t>(block.signs[2 * sub + 1]) << 16;
+        const __half2 k = __float2half2_rn(0.25f * (2 * (signs >> 28) + 1)), scale = __half2half2(block.d);
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint2 first = table[pairs[l] & 0xFF], second = table[pairs[l] >> 8];
+            signed_halves(make_uint4(first.x, first.y, second.x, second.y), k, scale, (signs >> (7 * l)) & 127,
+                          h + 4 * l);
+        }
+    }
+    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&)[2]) {
+        const Block& block = blocks[col / 256];
+        const int first = (col % 256) / 32;
+        const float scale = __half2float(block.d) * 0.5f;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const uint16_t* pairs = reinterpret_cast<const uint16_t*>(block.qs + 8 * (first + i));
+            const uint16_t* words = block.signs + 2 * (first + i);
+            const uint32_t signs = words[0] | static_cast<uint32_t>(words[1]) << 16;
+            d[i] = scale * (0.5f + (signs >> 28));
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t sign = with_parity((signs >> (7 * l)) & 127);
+                q[8 * i + 2 * l] = signed_bytes(iq3xxs_grid[pairs[l] & 0xFF], sign & 0xF);
+                q[8 * i + 2 * l + 1] = signed_bytes(iq3xxs_grid[pairs[l] >> 8], sign >> 4);
+            }
+        }
+    }
+    // The dot products of each 32 levels from `col` with the token's levels `x`, and their scales.
+    __device__ static void dots(const Block* blocks, int col, const int (&x)[16], int (&dot)[2], float (&d)[2]) {
+        const Block& block = blocks[col / 256];
+        const int first = (col % 256) / 32;
+        const float scale = __half2float(block.d) * 0.5f;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const uint16_t* pairs = reinterpret_cast<const uint16_t*>(block.qs + 8 * (first + i));
+            const uint16_t* words = block.signs + 2 * (first + i);
+            const uint32_t signs = words[0] | static_cast<uint32_t>(words[1]) << 16;
+            d[i] = scale * (0.5f + (signs >> 28));
+            int acc = 0;
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t sign = with_parity((signs >> (7 * l)) & 127);
+                acc = signed_dot(iq3xxs_grid[pairs[l] & 0xFF], sign & 0xF, x[8 * i + 2 * l], acc);
+                acc = signed_dot(iq3xxs_grid[pairs[l] >> 8], sign >> 4, x[8 * i + 2 * l + 1], acc);
+            }
+            dot[i] = acc;
         }
     }
 };
@@ -1295,6 +1402,7 @@ SINGLE_PRODUCTS(q5_k, Q5KLevels)
 SINGLE_PRODUCTS(q6_k, Q6KLevels)
 SINGLE_PRODUCTS(q8_0, Q8_0Levels)
 SINGLE_PRODUCTS(mxfp4, Mxfp4Levels)
+SINGLE_PRODUCTS(iq3_xxs, Iq3XxsLevels)
 
 // The int8 kernels of several tokens on the tensor cores of `Arch`. Each tile of the grouped kernels is three ints:
 // the matrix of `matrices`, its first token and its count; token `i` reads int8 row `x_rows[i]` of `x`, or row `i`
