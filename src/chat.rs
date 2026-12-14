@@ -40,7 +40,7 @@ impl ChatTemplate {
         env.add_function("raise_exception", raise_exception);
         env.add_global("bos_token", bos_token);
         env.add_global("eos_token", eos_token);
-        env.add_template_owned(NAME, source)?;
+        env.add_template_owned(NAME, with_generation_as_if(source))?;
         Ok(Self { env })
     }
 
@@ -63,6 +63,48 @@ impl ChatTemplate {
             add_generation_prompt,
         })?)
     }
+}
+
+/// `source` with transformers' `generation` block tags as `if true` and `endif`, which render the
+/// block's body in place and keep the tags' whitespace control.
+fn with_generation_as_if(source: String) -> String {
+    if !source.contains("generation") {
+        return source;
+    }
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source.as_str();
+    while let Some(at) = rest.find("{%") {
+        let (before, tag) = rest.split_at(at);
+        out.push_str(before);
+        let open = 2 + usize::from(tag[2..].starts_with(['-', '+']));
+        let name_at = open + (tag[open..].len() - tag[open..].trim_start().len());
+        let name = &tag[name_at..];
+        let word = name.find(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+        let replaced = match word.map(|end| &name[..end]) {
+            Some("generation") => Some(("generation", "if true")),
+            Some("endgeneration") => Some(("endgeneration", "endif")),
+            _ => None,
+        };
+        let closes = |after: &str| {
+            after
+                .trim_start()
+                .trim_start_matches(['-', '+'])
+                .starts_with("%}")
+        };
+        match replaced {
+            Some((word, with)) if closes(&name[word.len()..]) => {
+                out.push_str(&tag[..name_at]);
+                out.push_str(with);
+                rest = &name[word.len()..];
+            }
+            _ => {
+                out.push_str("{%");
+                rest = &tag[2..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Python's `json.dumps(value, ensure_ascii=False, indent=indent)`, transformers' `tojson`.

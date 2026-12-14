@@ -55,6 +55,27 @@ fn conversations_render_as_transformers_renders_them() {
     }
 }
 
+/// Transformers' `generation` block marks the reply for training and renders its body in place,
+/// with the whitespace control of any block tag.
+#[test]
+fn a_generation_block_renders_its_body() {
+    let messages: Vec<Message> =
+        serde_json::from_str(r#"[{"role": "user", "content": "hi"}]"#).unwrap();
+    let render = |source: &str| {
+        let template = ChatTemplate::new(source.to_owned(), BOS, EOS).unwrap();
+        template.render(&messages, false).unwrap()
+    };
+    let each = |body: &str| format!("{{% for m in messages %}}<{body}>{{% endfor %}}");
+    let trimmed = "{%- generation -%} {{ m.content }} {%- endgeneration -%}";
+    assert_eq!(render(&each(trimmed)), "<hi>");
+    let kept = "{% generation %} {{ m.content }} {% endgeneration %}";
+    assert_eq!(render(&each(kept)), "< hi >");
+    assert_eq!(
+        render("{{ 'generation' }}{% set generation = 1 %}{{ generation }}"),
+        "generation1"
+    );
+}
+
 #[test]
 fn syntax_errors_are_found_when_the_template_is_read() {
     assert!(ChatTemplate::new("{% if %}".to_owned(), BOS, EOS).is_err());
