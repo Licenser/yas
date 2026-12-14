@@ -63,7 +63,8 @@ fn scales(kind: GgmlType) -> &'static [usize] {
         | GgmlType::IQ2_XXS
         | GgmlType::IQ2_XS
         | GgmlType::IQ3_XXS
-        | GgmlType::IQ1_S => &[0],
+        | GgmlType::IQ1_S
+        | GgmlType::IQ3_S => &[0],
         GgmlType::Q5_K => &[0, 2],
         GgmlType::Q6_K => &[208],
         GgmlType::IQ1_M | GgmlType::MXFP4 => &[],
@@ -186,6 +187,7 @@ fn kind() -> impl Strategy<Value = GgmlType> {
         Just(GgmlType::MXFP4),
         Just(GgmlType::IQ3_XXS),
         Just(GgmlType::IQ1_S),
+        Just(GgmlType::IQ3_S),
     ]
 }
 
@@ -288,6 +290,7 @@ fn chunks_of_every_int8_type_are_the_decoded_dot_products() {
         GgmlType::MXFP4,
         GgmlType::IQ3_XXS,
         GgmlType::IQ1_S,
+        GgmlType::IQ3_S,
     ];
     for gpu in GPUS.iter() {
         for (kind, tokens) in kinds.into_iter().flat_map(|kind| [(kind, 20), (kind, 130)]) {
@@ -328,6 +331,7 @@ fn single_tokens_of_every_int8_type_are_int8_dot_products() {
         GgmlType::MXFP4,
         GgmlType::IQ3_XXS,
         GgmlType::IQ1_S,
+        GgmlType::IQ3_S,
     ];
     // The last two rows are as wide as the kernels stage a token, and wider.
     let shapes = [(13, 256), (130, 2304), (9, 5120), (2, 8192), (3, 8448)];
@@ -366,6 +370,7 @@ fn single_tokens_of_every_int8_type_together_are_int8_dot_products() {
         GgmlType::MXFP4,
         GgmlType::IQ3_XXS,
         GgmlType::IQ1_S,
+        GgmlType::IQ3_S,
     ];
     // 35 rows fill no block of 2, 4 or 8; 2,304 columns take lanes 0 to 3 a second step.
     let (count, rows, cols) = (3, 35, 2304);
@@ -410,6 +415,7 @@ fn int8_kind() -> impl Strategy<Value = GgmlType> {
         Just(GgmlType::MXFP4),
         Just(GgmlType::IQ3_XXS),
         Just(GgmlType::IQ1_S),
+        Just(GgmlType::IQ3_S),
     ]
 }
 
@@ -854,6 +860,7 @@ fn grouped_products_are_each_matrixs_own(gpu: &Gpu, rng: &mut StdRng) {
         GgmlType::MXFP4,
         GgmlType::IQ3_XXS,
         GgmlType::IQ1_S,
+        GgmlType::IQ3_S,
     ];
     let matrices: Vec<Vec<u8>> = (kinds.iter())
         .map(|&kind| drawn(kind, rows, cols, rng))
@@ -872,8 +879,9 @@ fn grouped_products_are_each_matrixs_own(gpu: &Gpu, rng: &mut StdRng) {
         (226, 5),
         (231, 33),
         (264, 20),
+        (284, 3),
     ];
-    let tokens = 284;
+    let tokens = 287;
     let x: Vec<f32> = (0..tokens * cols)
         .map(|_| rng.random_range(-1.0..1.0))
         .collect();

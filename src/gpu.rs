@@ -76,7 +76,7 @@ const MATRIX: Modules = Modules {
 };
 
 /// The kernels of `kernels/matrix.cuh`, by the type of the matrices they read.
-const MATRIX_KERNELS: [(GgmlType, &CStr); 11] = [
+const MATRIX_KERNELS: [(GgmlType, &CStr); 12] = [
     (GgmlType::F32, c"matrix_f32"),
     (GgmlType::BF16, c"matrix_bf16"),
     (GgmlType::Q8_0, c"matrix_q8_0"),
@@ -88,6 +88,7 @@ const MATRIX_KERNELS: [(GgmlType, &CStr); 11] = [
     (GgmlType::MXFP4, c"matrix_mxfp4"),
     (GgmlType::IQ3_XXS, c"matrix_iq3_xxs"),
     (GgmlType::IQ1_S, c"matrix_iq1_s"),
+    (GgmlType::IQ3_S, c"matrix_iq3_s"),
 ];
 
 /// The kernels of `kernels/matrix.cuh` that multiply many tokens with float matrices in tiles,
@@ -118,7 +119,7 @@ const TILED_FROM: usize = 512;
 /// The kernels of `kernels/matrix.cuh` that multiply a chunk's tokens in int8 on the tensor cores,
 /// by the type of the matrices they read: in tiles of 128 tokens and of 32, alone and grouped, then
 /// a single token's, alone and grouped.
-const INT8_KERNELS: [(GgmlType, &CStr, &CStr, &CStr, &CStr, &CStr, &CStr); 9] = [
+const INT8_KERNELS: [(GgmlType, &CStr, &CStr, &CStr, &CStr, &CStr, &CStr); 10] = [
     (
         GgmlType::IQ2_XXS,
         c"int8_iq2_xxs",
@@ -199,6 +200,15 @@ const INT8_KERNELS: [(GgmlType, &CStr, &CStr, &CStr, &CStr, &CStr, &CStr); 9] = 
         c"int8_grouped_iq1_s_128",
         c"int8_iq1_s_1",
         c"int8_grouped_iq1_s_1",
+    ),
+    (
+        GgmlType::IQ3_S,
+        c"int8_iq3_s",
+        c"int8_iq3_s_32",
+        c"int8_grouped_iq3_s",
+        c"int8_grouped_iq3_s_128",
+        c"int8_iq3_s_1",
+        c"int8_grouped_iq3_s_1",
     ),
 ];
 
@@ -2572,7 +2582,7 @@ fn timed_on<R>(
 
 /// Copies the tables the IQ kernels decode with into `matrix`'s globals.
 fn upload_grids(matrix: &Arc<CudaModule>, stream: &Arc<CudaStream>) -> Result<(), DriverError> {
-    let grids: [(&str, Vec<u8>); 5] = [
+    let grids: [(&str, Vec<u8>); 6] = [
         ("ksigns_iq2xs", grids::KSIGNS_IQ2XS.to_vec()),
         ("iq2xxs_grid", le_bytes(&grids::IQ2XXS_GRID)),
         ("iq2xs_grid", le_bytes(&grids::IQ2XS_GRID)),
@@ -2582,6 +2592,12 @@ fn upload_grids(matrix: &Arc<CudaModule>, stream: &Arc<CudaStream>) -> Result<()
             grids::IQ3XXS_GRID
                 .iter()
                 .flat_map(|w| w.to_le_bytes())
+                .collect(),
+        ),
+        (
+            "iq3s_grid",
+            (grids::IQ3S_GRID.iter())
+                .flat_map(|word| word.to_le_bytes())
                 .collect(),
         ),
     ];
