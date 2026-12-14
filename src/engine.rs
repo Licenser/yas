@@ -3,9 +3,10 @@
 #[cfg(test)]
 mod tests;
 
+use crate::calls::{Call, CallLog};
 use crate::deepseek41::moe::Picks;
 use crate::deepseek41::profile::{Profile, ProfileError};
-use crate::generate::{self, Answered};
+use crate::generate::{self, Answered, Span};
 use crate::model::{Model, Sequence};
 use crate::openai::{ChatCompletionRequest, FinishReason, ModelId};
 use crate::prompt::{PromptError, Prompter};
@@ -15,7 +16,8 @@ use crate::tokens::{Position, TokenCount, TokenId};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::{fs, io};
+use std::time::SystemTime;
+use std::{fs, io, mem};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 /// How many jobs may wait for the engine before new ones are turned away.
@@ -405,20 +407,40 @@ fn position(tokens: usize) -> Position {
 }
 
 /// Answers the jobs of `queue` in turn until every handle on the engine has gone; `context` bounds
-/// a job's prompt and answer together, `learned` learns each answer's picks, and `watch` is told
-/// what each answer came to, with the model as the answer left it.
+/// a job's prompt and answer together, `learned` learns each answer's picks, `log` gets a line for
+/// each answer, and `watch` is told what each answer came to, with the model as the answer left it.
 pub fn serve(
     queue: Receiver<Job>,
     model: &mut Model,
     tokenizer: &Tokenizer,
     context: TokenCount,
     mut learned: Option<Learned>,
+    mut log: Option<CallLog>,
     mut watch: impl FnMut(&Answered, &Model),
 ) {
     let mut conversation = Conversation::new(model);
-    for job in queue {
+    for mut job in queue {
+        let (at, prompt, length) = (
+            SystemTime::now(),
+            mem::take(&mut job.text),
+            job.prompt.len(),
+        );
         let learned = learned.as_mut();
         let answered = answer(job, model, &mut conversation, tokenizer, context, learned);
+        if let Some(log) = &mut log {
+            let call = Call {
+                at,
+                prompt: &prompt,
+                kept: answered.pace.kept,
+                answer: conversation.read.get(length..).unwrap_or_default(),
+                finish: answered.finish.map(|(reason, _)| reason),
+                prefill: answered.pace.prefill.as_ref().map(Span::time),
+                decode: answered.pace.decode.as_ref().map(Span::time),
+            };
+            if let Err(err) = log.record(&call, tokenizer) {
+                tracing::warn!("cannot write to the call log: {err}");
+            }
+        }
         watch(&answered, model);
     }
 }

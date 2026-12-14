@@ -1,6 +1,7 @@
 use super::{
     Conversation, ENDS, Event, Job, Learned, LearnedError, Reply, START, Trailer, answer, serve,
 };
+use crate::calls::CallLog;
 use crate::deepseek41::fixture::Reference;
 use crate::deepseek41::model::Model as DeepSeek;
 use crate::deepseek41::moe::{Picks, SINGLE};
@@ -79,7 +80,7 @@ fn served(model: &mut Model, jobs: Vec<Job>) {
         sender.send(job).unwrap();
     }
     drop(sender);
-    serve(queue, model, &TOKENIZER, CONTEXT, None, |_, _| {});
+    serve(queue, model, &TOKENIZER, CONTEXT, None, None, |_, _| {});
 }
 
 /// The events of a job that asks for up to `most` tokens after `prompt`, answered in a
@@ -123,6 +124,7 @@ fn each_answer_is_told_with_what_it_came_to() {
         &TOKENIZER,
         CONTEXT,
         None,
+        None,
         |answered, _| {
             let Measured {
                 prompt,
@@ -142,6 +144,59 @@ fn each_answer_is_told_with_what_it_came_to() {
         (9, 6, [Some(3), None], Some(1)),
     ];
     assert_eq!(told, expected);
+}
+
+/// The call log gets a line for each answer, in turn: the prompt's text, how many of its tokens the
+/// model held, and the answer as the model holds it, every token it sampled but the last.
+#[test]
+fn each_answer_is_logged_with_what_the_model_holds() {
+    let tiny = Reference::open("tiny.gguf");
+    let mut model = host(&tiny);
+    let first: Vec<TokenId> = (2..7).map(TokenId).collect();
+    let fed = greedy(deepseek(&model), &first, TokenCount(1));
+    let second = [first.clone(), fed.clone(), (7..10).map(TokenId).collect()].concat();
+    let (mut opening, _events) = asking(first, 2);
+    let (mut turn, _more) = asking(second, 1);
+    opening.text = "the first prompt".into();
+    turn.text = "the second prompt".into();
+    let (sender, queue) = sync_channel(2);
+    sender.send(opening).unwrap();
+    sender.send(turn).unwrap();
+    drop(sender);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("calls.jsonl");
+    let log = CallLog::open(&path).unwrap();
+
+    serve(
+        queue,
+        &mut model,
+        &TOKENIZER,
+        CONTEXT,
+        None,
+        Some(log),
+        |_, _| {},
+    );
+    let lines: Vec<serde_json::Value> = (fs::read_to_string(&path).unwrap().lines())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let held = |line: &serde_json::Value| line["answer_ids"].as_array().unwrap().len();
+    let told = |line: &serde_json::Value| {
+        (
+            line["prompt"].clone(),
+            line["kept"].clone(),
+            held(line),
+            line["finish"].clone(),
+        )
+    };
+    assert_eq!(
+        lines.iter().map(told).collect::<Vec<_>>(),
+        [
+            (json!("the first prompt"), json!(0), 1, json!("length")),
+            (json!("the second prompt"), json!(6), 0, json!("length")),
+        ]
+    );
+    assert_eq!(lines[0]["answer_ids"], json!([fed[0].0]));
+    assert!(lines[0]["decode_ms"].is_number() && lines[1]["decode_ms"].is_null());
 }
 
 /// A prompt that goes on after what the model has read, another prompt and its answer, is read
@@ -652,6 +707,7 @@ fn each_answers_picks_are_in_the_learned_profiles_file() {
         &TOKENIZER,
         context,
         Some(learned),
+        None,
         |_, _| {},
     );
     answered();
@@ -681,6 +737,7 @@ fn a_watcher_is_given_the_model_with_the_answers_picks() {
         &TOKENIZER,
         context,
         Some(learned),
+        None,
         |_, model| seen.push(model.picked()),
     );
     let [picked] = &seen[..] else {

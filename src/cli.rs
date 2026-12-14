@@ -56,6 +56,11 @@ pub struct Cli {
     /// A directory to serve the GUI's files from, in place of those built into the binary.
     #[arg(long, env = "YAS_GUI")]
     gui: Option<PathBuf>,
+
+    /// A file to append a line of JSON to for each answered request: its prompt, how many of its
+    /// tokens the model held, its answer and its timing.
+    #[arg(long, env = "YAS_LOG")]
+    log: Option<PathBuf>,
 }
 
 impl Cli {
@@ -111,5 +116,11 @@ impl Cli {
     #[must_use]
     pub fn gui(&self) -> Option<&Path> {
         self.gui.as_deref()
+    }
+
+    /// The file to log each answered request in, if one is given.
+    #[must_use]
+    pub fn log(&self) -> Option<&Path> {
+        self.log.as_deref()
     }
 }

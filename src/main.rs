@@ -1,7 +1,7 @@
 #![deny(clippy::pedantic)]
 
 use clap::Parser;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
@@ -10,6 +10,7 @@ use std::{fs, io, thread};
 use tokio::sync::oneshot;
 use tracing_subscriber::EnvFilter;
 use yas::api::{self, Load};
+use yas::calls::CallLog;
 use yas::cli::Cli;
 use yas::console::Console;
 use yas::deepseek41::config::{Config, ConfigError};
@@ -79,6 +80,8 @@ enum StartError {
     Prompter(#[from] PrompterError),
     #[error("cannot read the expert profile: {0}")]
     ProfileFile(#[source] io::Error),
+    #[error("cannot open the call log {}: {source}", path.display())]
+    Log { path: PathBuf, source: io::Error },
     #[error("the expert profile does not fit the model: {0}")]
     Profile(#[from] ProfileError),
     #[error(transparent)]
@@ -179,6 +182,14 @@ fn start(
     load: &Load,
 ) -> Result<oneshot::Receiver<()>, StartError> {
     let started = Instant::now();
+    let log = (cli.log())
+        .map(|path| {
+            CallLog::open(path).map_err(|source| StartError::Log {
+                path: path.to_owned(),
+                source,
+            })
+        })
+        .transpose()?;
     tracing::info!("loading {}", path.display());
     threads::start(&threads::engine_cpus()?)?;
     let mut gguf = Gguf::open(path)?;
@@ -225,6 +236,7 @@ fn start(
         profile,
         learned,
         bonus: cli.expert_bonus(),
+        log,
         tokenizer,
         context,
     };
@@ -303,6 +315,8 @@ struct Loading {
     learned: Option<Learned>,
     /// The bonus that steers an answer's picks toward the experts on the first GPU.
     bonus: Option<ExpertBonus>,
+    /// Where the engine thread logs each answered request.
+    log: Option<CallLog>,
     tokenizer: Arc<Tokenizer>,
     context: TokenCount,
 }
@@ -367,6 +381,7 @@ impl Loading {
                     &self.tokenizer,
                     context,
                     self.learned,
+                    self.log,
                     |answered, model| {
                         board.record(answered.into());
                         place(model);
