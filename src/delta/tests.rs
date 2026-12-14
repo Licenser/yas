@@ -33,6 +33,32 @@ const MODEL: DeltaSizes = DeltaSizes {
     taps: 4,
 };
 
+/// The model's head width with few heads, for calls long enough for the chunked form.
+const FEW_HEADS: DeltaSizes = DeltaSizes {
+    key_heads: 2,
+    value_heads: 4,
+    ..MODEL
+};
+
+/// The largest normalized error allowed in the outputs and in the state.
+#[derive(Clone, Copy)]
+struct Tolerance {
+    output: f64,
+    state: f64,
+}
+
+/// For work in f32.
+const SINGLE: Tolerance = Tolerance {
+    output: 1e-5,
+    state: 1e-5,
+};
+
+/// For f16 products on the tensor cores.
+const HALVES: Tolerance = Tolerance {
+    output: 2e-3,
+    state: 1e-4,
+};
+
 /// A layer's weights in memory.
 struct Weights {
     conv: Vec<f32>,
@@ -256,7 +282,7 @@ fn forward(
 
 /// Calls of `calls` tokens one after another on each GPU match the reference's outputs and its
 /// state after the last.
-fn matches_the_reference(sizes: DeltaSizes, calls: &[usize]) {
+fn matches_the_reference(sizes: DeltaSizes, calls: &[usize], tolerance: Tolerance) {
     let mut rng = StdRng::seed_from_u64(7);
     let weights = Weights::drawn(sizes, &mut rng);
     let tokens = calls.iter().sum();
@@ -283,7 +309,7 @@ fn matches_the_reference(sizes: DeltaSizes, calls: &[usize]) {
             );
             let error = normalized_max(&got, &want);
             assert!(
-                error < 1e-5,
+                error < tolerance.output,
                 "{:?} {sizes:?}, {call} tokens from {from}: {error}",
                 gpu.architecture()
             );
@@ -292,7 +318,7 @@ fn matches_the_reference(sizes: DeltaSizes, calls: &[usize]) {
         let recurrent = gpu.download(&state.recurrent).unwrap();
         let error = normalized_max(&recurrent, &reference.recurrent);
         assert!(
-            error < 1e-5,
+            error < tolerance.state,
             "{:?} {sizes:?} state: {error}",
             gpu.architecture()
         );
@@ -302,12 +328,20 @@ fn matches_the_reference(sizes: DeltaSizes, calls: &[usize]) {
 /// A first token from a zero history, fewer tokens than the history holds, then more.
 #[test]
 fn small_heads_match_the_reference() {
-    matches_the_reference(SMALL, &[1, 2, 5, 1]);
+    matches_the_reference(SMALL, &[1, 2, 5, 1], SINGLE);
 }
 
 #[test]
 fn model_heads_match_the_reference() {
-    matches_the_reference(MODEL, &[1, 2, 5, 1]);
+    matches_the_reference(MODEL, &[1, 2, 5, 1], SINGLE);
+}
+
+/// Calls in chunks, each with a part chunk last, around a token alone: the history passes between
+/// the two forms.
+#[test]
+fn chunked_calls_match_the_reference() {
+    let long = super::CHUNKED_FROM;
+    matches_the_reference(FEW_HEADS, &[long + 36, 1, long + 6], HALVES);
 }
 
 /// A copied state goes on as the original does.
