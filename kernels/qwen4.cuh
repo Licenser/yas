@@ -13,6 +13,9 @@
 
 __device__ __forceinline__ float silu(float x) { return x / (1.0f + expf(-x)); }
 
+// Values of its row a thread of `group_norm` loads before summing their squares.
+constexpr int NORM_LOADS = 8;
+
 // Block (row, part): scales row blockIdx.x of `x`, `n` floats, to a root mean square of one, then by the `n` floats
 // of `weight` from (row % groups) * n on, into `out`; a token's streams are `groups` rows of one weight. Unless `rows`
 // is null, each token's `groups` rows also go there as one int8 row, `n` a multiple of 32. Each block sums its row's
@@ -23,15 +26,30 @@ extern "C" __global__ void group_norm(const float* __restrict__ x, const float* 
     const size_t row = blockIdx.x;
     const float* from = x + row * n;
     const float* scale = weight + (row % groups) * n;
+    // The thread's first values and its first value's scale load at once, then sum in order.
+    float values[NORM_LOADS];
+#pragma unroll
+    for (int k = 0; k < NORM_LOADS; ++k) {
+        const int j = threadIdx.x + k * blockDim.x;
+        values[k] = j < n ? from[j] : 0.0f;
+    }
+    const int first = blockIdx.y * blockDim.x + threadIdx.x;
+    const float first_scale = first < n ? scale[first] : 0.0f;
     float squares = 0.0f;
-    for (int j = threadIdx.x; j < n; j += blockDim.x) {
+#pragma unroll
+    for (int k = 0; k < NORM_LOADS; ++k) {
+        if (threadIdx.x + k * blockDim.x < n) {
+            squares += values[k] * values[k];
+        }
+    }
+    for (int j = threadIdx.x + NORM_LOADS * blockDim.x; j < n; j += blockDim.x) {
         squares += from[j] * from[j];
     }
     const float factor = rsqrtf(block_sum(squares) / n + eps);
     const int cols = groups * n;
     uint8_t* token_row = rows == nullptr ? nullptr : rows + row / groups * int8_row_bytes(cols);
-    for (int j = blockIdx.y * blockDim.x + threadIdx.x; j < n; j += gridDim.y * blockDim.x) {
-        const float value = from[j] * factor * scale[j];
+    for (int j = first; j < n; j += gridDim.y * blockDim.x) {
+        const float value = from[j] * factor * (j == first ? first_scale : scale[j]);
         out[row * n + j] = value;
         if (token_row != nullptr) {
             round_group(value, token_row, cols, (static_cast<int>(row % groups) * n + j) / 32, threadIdx.x % 32);
@@ -91,6 +109,9 @@ extern "C" __global__ void hyper_write(float* __restrict__ streams, const float*
     }
 }
 
+// Values of each sum a thread of `hyper_write_parts` loads before it sums them.
+constexpr int PARTS_LOADS = 8;
+
 // The write of a hyper-connection of a single token's MoE output from its parts, summed as add_gated and add_picks
 // sum them: the shared expert's `shared` gated by the sigmoid of `x` dot `gate`, then each of the `count` rows of
 // `picked` in order; added to the token's `copies` streams as hyper_write adds. Blocks of 256 threads, a thread a value
@@ -99,21 +120,46 @@ extern "C" __global__ void hyper_write_parts(float* __restrict__ streams, const 
                                              const float* __restrict__ x, const float* __restrict__ gate,
                                              const float* __restrict__ picked, int count,
                                              const float* __restrict__ projected, int dim, int copies, int rank) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const bool here = i < copies * dim;
+    const int j = i % dim, copy = i / dim;
+    // Every load the sums take, up to PARTS_LOADS a sum, goes out before the first sum waits on one.
+    float xs[PARTS_LOADS], gates[PARTS_LOADS], picks[PARTS_LOADS];
+#pragma unroll
+    for (int k = 0; k < PARTS_LOADS; ++k) {
+        const int at = threadIdx.x + k * blockDim.x;
+        xs[k] = at < dim ? x[at] : 0.0f;
+        gates[k] = at < dim ? gate[at] : 0.0f;
+        picks[k] = here && k < count ? picked[static_cast<size_t>(k) * dim + j] : 0.0f;
+    }
+    const float own = here ? shared[j] : 0.0f;
+    const float injection = here ? projected[rank + copy] : 0.0f;
+    const float before = here ? streams[i] : 0.0f;
     float dot = 0.0f;
-    for (int j = threadIdx.x; j < dim; j += blockDim.x) {
-        dot += x[j] * gate[j];
+#pragma unroll
+    for (int k = 0; k < PARTS_LOADS; ++k) {
+        if (threadIdx.x + k * blockDim.x < dim) {
+            dot += xs[k] * gates[k];
+        }
+    }
+    for (int at = threadIdx.x + PARTS_LOADS * blockDim.x; at < dim; at += blockDim.x) {
+        dot += x[at] * gate[at];
     }
     const float gated = sigmoid(block_sum(dot));
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < copies * dim) {
-        const int j = i % dim, copy = i / dim;
+    if (here) {
         float out = 0.0f;
-        out += gated * shared[j];
-        for (int k = 0; k < count; ++k) {
+        out += gated * own;
+#pragma unroll
+        for (int k = 0; k < PARTS_LOADS; ++k) {
+            if (k < count) {
+                out = __fadd_rn(out, picks[k]);
+            }
+        }
+        for (int k = PARTS_LOADS; k < count; ++k) {
             out = __fadd_rn(out, picked[static_cast<size_t>(k) * dim + j]);
         }
-        const float weight = 2.0f * sigmoid(projected[rank + copy] / copies);
-        streams[i] += out * weight;
+        const float weight = 2.0f * sigmoid(injection / copies);
+        streams[i] = before + out * weight;
     }
 }
 

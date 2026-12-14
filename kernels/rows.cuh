@@ -57,6 +57,7 @@ extern "C" __global__ void route(const float* logits, const float* bias, unsigne
     const int e = threadIdx.x, lane = e % 32, warps = blockDim.x / 32;
     const size_t token = blockIdx.x;
     const float logit = e < experts ? logits[token * experts + e] : -INFINITY;
+    const float own_bias = e < experts ? bias[e] : 0.0f;
     if (e < 32) {
         picked[e] = 0.0f;
         picked_id[e] = 0x7fffffffu;
@@ -90,7 +91,7 @@ extern "C" __global__ void route(const float* logits, const float* bias, unsigne
     } else {
         score = sqrtf(logit > 20.0f ? logit : log1pf(expf(logit)));
     }
-    const float mine = e < experts ? score + bias[e] : -INFINITY;
+    const float mine = e < experts ? score + own_bias : -INFINITY;
     shared[e] = mine;
     __syncthreads();
     // Experts of the warps before win ties, those of the warps after lose them; padding is -INFINITY.

@@ -141,6 +141,25 @@ fn rows_and_rounded(out: &CudaSlice<f32>, rows: &CudaSlice<u8>, cols: usize) -> 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(8))]
 
+    /// Each stream norms as on the host, up to twice the width a block's threads load at once.
+    #[test]
+    fn streams_norm_as_on_the_host(
+        tokens in 1_usize..3,
+        copies in 1_usize..5,
+        dim in (1_usize..129).prop_map(|n| 32 * n),
+        seed in any::<u64>(),
+    ) {
+        let streams = values(seed, tokens * copies * dim, 3.0);
+        let weight = values(seed ^ 1, copies * dim, 1.5);
+        let mut want = Vec::new();
+        for (row, stream) in streams.chunks_exact(dim).enumerate() {
+            want.extend(norm(stream, &weight[row % copies * dim..][..dim], 1e-6));
+        }
+        let (on, weight) = (GPU.upload(&streams).unwrap(), GPU.upload(&weight).unwrap());
+        let got = KERNELS.group_norm(&on, &weight, dim, 1e-6, None).unwrap();
+        assert_close(&floats(&got), &want, 1e-5, "normed streams");
+    }
+
     /// A token's streams norm to the same bits and int8 row alone, where a row spreads over
     /// blocks, as among enough tokens to take a block a row.
     #[test]
@@ -212,8 +231,8 @@ proptest! {
     #[test]
     fn moe_parts_write_as_their_sum(
         copies in 1_usize..5,
-        dim in 1_usize..700,
-        count in 1_usize..9,
+        dim in 1_usize..2600,
+        count in 1_usize..13,
         rank in 1_usize..40,
         seed in any::<u64>(),
     ) {
