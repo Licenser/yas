@@ -14,6 +14,7 @@ use yas::cli::Cli;
 use yas::console::Console;
 use yas::deepseek41::config::{Config, ConfigError};
 use yas::deepseek41::load::LoadError;
+use yas::deepseek41::model::draft::{DraftError, Drafter, Drafting, Verify, vocabulary};
 use yas::deepseek41::model::{Model, PASS, gpu_context};
 use yas::deepseek41::moe::ExpertBonus;
 use yas::deepseek41::profile::{Profile, ProfileError};
@@ -83,6 +84,10 @@ enum StartError {
     Gpu(#[from] GpuError),
     #[error("cannot load the model: {0}")]
     Load(#[from] LoadError),
+    #[error("cannot open the drafter: {0}")]
+    DraftFile(#[source] GgufError),
+    #[error("cannot load the drafter: {0}")]
+    Draft(#[from] DraftError),
     #[error("cannot start a thread: {0}")]
     Spawn(#[source] io::Error),
     #[error("the engine thread stopped while loading the model")]
@@ -194,6 +199,7 @@ fn start(
         bonus: cli.expert_bonus(),
         tokenizer,
         context,
+        drafts: cli.drafter().map(drafts(cli)).transpose()?,
     };
     let (loaded, outcome) = mpsc::sync_channel(1);
     let (alive, gone) = oneshot::channel::<()>();
@@ -249,7 +255,19 @@ struct Loading {
     bonus: Option<ExpertBonus>,
     tokenizer: Arc<Tokenizer>,
     context: TokenCount,
+    /// The drafter, when the model decodes with drafts.
+    drafts: Option<Drafts>,
 }
+
+/// A drafter's file and the ordinal of its GPU, when one is named.
+struct Drafts {
+    gguf: Gguf,
+    card: Option<usize>,
+}
+
+/// How many drafts a step of the server's decoding reads: those the confidence head gives at
+/// least this chance that they and all before them hit.
+const DRAFTS: Verify = Verify::Sure(0.3);
 
 impl Loading {
     /// Opens the GPUs and loads the model on this thread, so their contexts are current here;
@@ -268,11 +286,39 @@ impl Loading {
                 return;
             }
         };
+        // The drafter loads first, so the model places its experts in the room it leaves.
+        let own_card = match &self.drafts {
+            Some(Drafts {
+                card: Some(ordinal),
+                ..
+            }) if !gpus.iter().any(|gpu| gpu.ordinal() == *ordinal) => match Gpu::new(*ordinal) {
+                Ok(gpu) => Some(gpu),
+                Err(err) => {
+                    let _ = loaded.send(Err(StartError::Gpu(err)));
+                    return;
+                }
+            },
+            _ => None,
+        };
+        let profile = self.profile.as_ref();
+        let drafter = match &self.drafts {
+            Some(drafts) => {
+                match drafts.load(&self.gguf, &self.config, profile, &gpus, own_card.as_ref()) {
+                    Ok(drafter) => Some(drafter),
+                    Err(err) => {
+                        let _ = loaded.send(Err(StartError::Draft(err)));
+                        return;
+                    }
+                }
+            }
+            None => None,
+        };
+        let drafting =
+            (drafter.as_ref()).map(|drafter| Drafting::new(drafter, DRAFTS, self.context));
         let reading = Reading {
             readers: Readers::default(),
             progress: Some(&self.progress),
         };
-        let profile = self.profile.as_ref();
         match Model::load(&self.gguf, self.config, &gpus, reading, PASS, profile) {
             Ok(mut model) => {
                 // Dropped before the model, whose memory takes seconds to free, also in a panic.
@@ -290,6 +336,7 @@ impl Loading {
                     &self.tokenizer,
                     self.context,
                     self.learned,
+                    drafting,
                     |answered, model| {
                         board.record(answered.into());
                         board.gpus(memory(&gpus));
@@ -301,6 +348,34 @@ impl Loading {
                 let _ = loaded.send(Err(StartError::Load(err)));
             }
         }
+    }
+}
+
+impl Drafts {
+    /// The drafter for the backbone in `backbone` of `config`: on the GPU of `gpus` with the
+    /// ordinal named, or on `own`, or on the first of `gpus`.
+    fn load<'a>(
+        &'a self,
+        backbone: &Gguf,
+        config: &Config,
+        profile: Option<&Profile>,
+        gpus: &'a [Gpu],
+        own: Option<&'a Gpu>,
+    ) -> Result<Drafter<'a>, DraftError> {
+        let named = |gpu: &&Gpu| self.card.is_none_or(|ordinal| gpu.ordinal() == ordinal);
+        let gpu = own.or_else(|| gpus.iter().find(named)).unwrap_or(&gpus[0]);
+        let drafter = Drafter::load_on(&self.gguf, config, vocabulary(backbone), profile, gpu)?;
+        tracing::info!("drafting on GPU {}", gpu.ordinal());
+        Ok(drafter)
+    }
+}
+
+/// Opens the drafter at a path with the card `cli` names.
+fn drafts(cli: &Cli) -> impl Fn(&Path) -> Result<Drafts, StartError> {
+    let card = cli.draft_card();
+    move |path| {
+        let gguf = Gguf::open(path).map_err(StartError::DraftFile)?;
+        Ok(Drafts { gguf, card })
     }
 }
 

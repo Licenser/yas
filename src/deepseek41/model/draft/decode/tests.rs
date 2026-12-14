@@ -187,3 +187,30 @@ fn rules_read_from_their_names() {
         assert!(wrong.parse::<Verify>().is_err(), "{wrong}");
     }
 }
+
+/// Taken back with the sequence to a mark, the stages draft as after a read that stopped there.
+#[test]
+fn the_windows_go_back_with_the_sequence() {
+    let (tiny_model, draft_model) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
+    let (model, drafter) = tiny(&tiny_model, &draft_model);
+    let tokens = tokens();
+    let mut straight = model.sequence();
+    let mut want = Drafting::new(&drafter, Verify::Fixed(5), CONTEXT);
+    want.read(&model, &mut straight, &tokens[..6]);
+    let logits = want.next(&model, &mut straight, tokens[6]);
+    let mut sequence = model.sequence();
+    let mut drafting = Drafting::new(&drafter, Verify::Fixed(5), CONTEXT);
+    drafting.read(&model, &mut sequence, &tokens[..6]);
+    model.mark(&mut sequence).unwrap();
+    let marked = sequence.next();
+    drafting.mark(marked);
+    for token in &tokens[6..10] {
+        drafting.next(&model, &mut sequence, *token);
+    }
+    drafting.settle(&model, &mut sequence);
+    let back = model.rewind(&mut sequence, marked).unwrap().unwrap();
+    drafting.rewind(back);
+    let got = drafting.next(&model, &mut sequence, tokens[6]);
+    assert_eq!(drafting.ahead(), want.ahead(), "the same drafts");
+    assert_eq!(bits(&got), bits(&logits));
+}

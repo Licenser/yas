@@ -77,9 +77,14 @@ pub struct Drafting<'d, 'a> {
     /// The positions a sequence holds at most.
     context: TokenCount,
     memory: DraftMemory,
+    /// The windows at the latest positions the sequence was marked at, earliest first.
+    marks: Vec<(Position, DraftMemory)>,
     ahead: Option<Ahead>,
     counts: DraftCounts,
 }
+
+/// How many marks of the windows a sequence decoded with drafts keeps: its latest.
+const MARKS: usize = 4;
 
 /// A step's pass: the tokens it read past those the sampler has picked.
 #[derive(Debug)]
@@ -107,9 +112,37 @@ impl<'d, 'a> Drafting<'d, 'a> {
             verify,
             context,
             memory: drafter.memory(),
+            marks: Vec::new(),
             ahead: None,
             counts: DraftCounts::default(),
         }
+    }
+
+    /// Keeps the windows as they stand at `at`, where the sequence is marked, to go back to.
+    pub fn mark(&mut self, at: Position) {
+        self.marks.retain(|(marked, _)| *marked < at);
+        if self.marks.len() == MARKS {
+            self.marks.remove(0);
+        }
+        self.marks.push((at, self.memory.clone()));
+    }
+
+    /// Takes the windows back to the latest mark at or before `to`, where the sequence went back
+    /// to, or empties them without one; the drafts read ahead are left behind.
+    pub fn rewind(&mut self, to: Position) {
+        self.ahead = None;
+        self.marks.retain(|(marked, _)| *marked <= to);
+        self.memory = match self.marks.last() {
+            Some((at, memory)) if *at == to => memory.clone(),
+            _ => self.drafter.memory(),
+        };
+    }
+
+    /// Empties the windows and their marks, for a new sequence.
+    pub fn restart(&mut self) {
+        self.ahead = None;
+        self.marks.clear();
+        self.memory = self.drafter.memory();
     }
 
     /// The drafts read ahead that the sampler has yet to pick.

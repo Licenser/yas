@@ -3,6 +3,7 @@ use super::{
 };
 use crate::deepseek41::fixture::Reference;
 use crate::deepseek41::model::Model;
+use crate::deepseek41::model::draft::{DraftCounts, Drafter, Drafting, Verify};
 use crate::deepseek41::moe::{Picks, SINGLE};
 use crate::deepseek41::profile::Profile;
 use crate::replay::greedy;
@@ -68,14 +69,14 @@ fn served(model: &mut Model, jobs: Vec<Job>) {
         sender.send(job).unwrap();
     }
     drop(sender);
-    serve(queue, model, &TOKENIZER, CONTEXT, None, |_, _| {});
+    serve(queue, model, &TOKENIZER, CONTEXT, None, None, |_, _| {});
 }
 
 /// The events of a job that asks for up to `most` tokens after `prompt`, answered in a
 /// conversation of its own; the picks it counted are taken.
 fn alone(model: &mut Model, prompt: Vec<TokenId>, most: u32) -> Vec<Event> {
     let (job, events) = asking(prompt, most);
-    let mut fresh = Conversation::new(model);
+    let mut fresh = Conversation::new(model, None);
     answer(job, model, &mut fresh, &TOKENIZER, CONTEXT, None);
     let _ = model.take_picks();
     sent(events)
@@ -112,6 +113,7 @@ fn each_answer_is_told_with_what_it_came_to() {
         &TOKENIZER,
         CONTEXT,
         None,
+        None,
         |answered, _| {
             let Measured {
                 prompt,
@@ -119,6 +121,7 @@ fn each_answer_is_told_with_what_it_came_to() {
                 read,
                 decode,
                 finish,
+                ..
             } = answered.into();
             let tokens = [read, decode].map(|stretch| stretch.map(|stretch| stretch.tokens.0));
             let sampled = finish.map(|(_, sampled)| sampled.0);
@@ -261,10 +264,16 @@ fn bits(logits: &[f32]) -> Vec<u32> {
 /// How many tokens of a prompt its sequence held, and where its read marked a trailer's start.
 type Read = (usize, Option<Position>);
 
-/// Has one conversation of `model` read the prompts of `steps` in turn and gives how each was
-/// read: from a start of the prompt its sequence held, on to a new sequence's logits.
-fn follows(model: &Model, steps: &[Step]) -> Result<Vec<Read>, TestCaseError> {
-    let mut conversation = Conversation::new(model);
+/// Has one conversation of `model` read the prompts of `steps` in turn, its answers decoded with
+/// the drafts of `drafter`, and gives how each was read: from a start of the prompt its sequence
+/// held, on to a new sequence's logits.
+fn follows(
+    model: &Model,
+    drafter: Option<&Drafter>,
+    steps: &[Step],
+) -> Result<Vec<Read>, TestCaseError> {
+    let drafting = drafter.map(|drafter| Drafting::new(drafter, Verify::Fixed(3), CONTEXT));
+    let mut conversation = Conversation::new(model, drafting);
     let (mut before, mut reads) = (0, Vec::new());
     for (kept, tail, answer) in steps {
         let read = &conversation.read;
@@ -287,6 +296,7 @@ fn follows(model: &Model, steps: &[Step]) -> Result<Vec<Read>, TestCaseError> {
         for token in answer {
             conversation.feed(slice::from_ref(token), model, marks);
         }
+        conversation.settle(model, DraftCounts::default());
         before = prompt.len();
         reads.push((held, marks.trailer));
     }
@@ -299,13 +309,44 @@ fn whole(helds: &[usize]) -> Vec<Read> {
 }
 
 /// Whatever prompts follow one another in a conversation, each is answered as in a new sequence:
-/// a kept sequence, its marks and their logits change no logits. A prompt that parts from the
-/// conversation is read from the latest mark it shares, and one that ends at a mark reads nothing.
-/// Only a conversation whose prompts hold a trailer has them marked in front of it.
+/// a kept sequence, its marks and their logits change no logits, nor do answers decoded with
+/// drafts. A prompt that parts from the conversation is read from the latest mark it shares, and
+/// one that ends at a mark reads nothing. Only a conversation whose prompts hold a trailer has
+/// them marked in front of it.
 #[test]
 fn a_kept_conversation_reads_each_prompt_as_a_new_sequence_would() {
-    let tiny = Reference::open("tiny.gguf");
+    let (tiny, draft) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
     let model = host(&tiny);
+    let config = tiny.config();
+    let drafter = Drafter::load(
+        draft.gguf(),
+        &config,
+        model.vocab(),
+        Readers::default(),
+        None,
+    );
+    let drafter = drafter.unwrap();
+    for drafter in [None, Some(&drafter)] {
+        follows_each(&model, drafter);
+    }
+    let kept = prop_oneof![
+        Just(Kept::Prompt),
+        Just(Kept::All),
+        (0..12_usize).prop_map(Kept::Start)
+    ];
+    // Few token values, an answer's end and a control token among them, so prompts share starts
+    // and hold trailers by chance too.
+    let some = |most| vec((1..5_u32).prop_map(TokenId), 0..most);
+    let steps = vec((kept, some(4), some(3)), 2..5);
+    proptest!(ProptestConfig::with_cases(3), |(steps in steps, drafted: bool)| {
+        follows(&model, drafted.then_some(&drafter), &steps)?;
+    });
+}
+
+/// The prompts of `a_kept_conversation_reads_each_prompt_as_a_new_sequence_would`, read by a
+/// conversation of `model` whose answers `drafter` drafts.
+fn follows_each(model: &Model, drafter: Option<&Drafter>) {
+    let follows = |steps: &[Step]| follows(model, drafter, steps);
     let tokens = |ids: std::ops::Range<u32>| ids.map(TokenId).collect::<Vec<_>>();
     let none = Vec::new;
     // Each prompt goes on without the trailer before; then the third again, and the third with
@@ -326,7 +367,7 @@ fn a_kept_conversation_reads_each_prompt_as_a_new_sequence_would() {
         (15, marked(12)),
         (7, None),
     ];
-    assert_eq!(follows(&model, &trailers).unwrap(), reads);
+    assert_eq!(follows(&trailers).unwrap(), reads);
     // The prompt again after an answer of three tokens, two prompts that go on, one that parts in
     // the last message, and the first again.
     let parting = [
@@ -337,10 +378,7 @@ fn a_kept_conversation_reads_each_prompt_as_a_new_sequence_would() {
         (Kept::Start(4), tokens(20..21), none()),
         (Kept::Start(2), none(), none()),
     ];
-    assert_eq!(
-        follows(&model, &parting).unwrap(),
-        whole(&[0, 2, 2, 3, 3, 2])
-    );
+    assert_eq!(follows(&parting).unwrap(), whole(&[0, 2, 2, 3, 3, 2]));
     // A fourth mark takes the first one's place: the third prompt again, then the first.
     let many = [
         (Kept::All, tokens(2..3), none()),
@@ -350,18 +388,7 @@ fn a_kept_conversation_reads_each_prompt_as_a_new_sequence_would() {
         (Kept::Start(3), none(), none()),
         (Kept::Start(1), none(), none()),
     ];
-    assert_eq!(follows(&model, &many).unwrap(), whole(&[0, 1, 2, 3, 3, 0]));
-    let kept = prop_oneof![
-        Just(Kept::Prompt),
-        Just(Kept::All),
-        (0..12_usize).prop_map(Kept::Start)
-    ];
-    // Few token values, an answer's end and a control token among them, so prompts share starts
-    // and hold trailers by chance too.
-    let some = |most| vec((1..5_u32).prop_map(TokenId), 0..most);
-    proptest!(ProptestConfig::with_cases(3), |(steps in vec((kept, some(4), some(3)), 2..5))| {
-        follows(&model, &steps)?;
-    });
+    assert_eq!(follows(&many).unwrap(), whole(&[0, 1, 2, 3, 3, 0]));
 }
 
 /// A prompt that ends at a mark whose logits are gone has a token left to read.
@@ -370,7 +397,7 @@ fn a_prompt_that_ends_at_a_mark_without_its_logits_is_read_from_before_it() {
     let tiny = Reference::open("tiny.gguf");
     let model = host(&tiny);
     let prompt: Vec<TokenId> = (2..7).map(TokenId).collect();
-    let mut conversation = Conversation::new(&model);
+    let mut conversation = Conversation::new(&model, None);
     let (_, marks) = conversation.resume(&prompt, &model, &TOKENIZER);
     let first = conversation.feed(&prompt, &model, marks);
     conversation.marked.clear();
@@ -391,7 +418,7 @@ fn where_a_prompt_parts_shows_whether_prompts_hold_a_trailer() {
     let [first, second, _] = trailed();
     let read = [&first[..], &ids(&[30])].concat();
     let shown = |known: Option<Trailer>, prompt: &[TokenId]| {
-        let mut conversation = Conversation::new(&model);
+        let mut conversation = Conversation::new(&model, None);
         conversation.read.clone_from(&read);
         conversation.marked.push((Position(5), Vec::new()));
         conversation.trailer = known;
@@ -613,7 +640,7 @@ fn each_answers_picks_are_in_the_learned_profiles_file() {
     let path = dir.path().join("learned.bin");
     let (mut learned, _) = Learned::open(&path, None, experts).unwrap();
     let (unlearned, _events) = job();
-    let mut fresh = Conversation::new(&model);
+    let mut fresh = Conversation::new(&model, None);
     answer(unlearned, &mut model, &mut fresh, &TOKENIZER, context, None);
     let picks = model.take_picks();
     assert!(picks.iter().flatten().any(|picks| *picks != Picks(0)));
@@ -626,7 +653,7 @@ fn each_answers_picks_are_in_the_learned_profiles_file() {
         assert_eq!(written, learnt);
     };
     let (alone, _events) = job();
-    let mut fresh = Conversation::new(&model);
+    let mut fresh = Conversation::new(&model, None);
     let learning = Some(&mut learned);
     answer(alone, &mut model, &mut fresh, &TOKENIZER, context, learning);
     answered();
@@ -640,6 +667,7 @@ fn each_answers_picks_are_in_the_learned_profiles_file() {
         &TOKENIZER,
         context,
         Some(learned),
+        None,
         |_, _| {},
     );
     answered();
@@ -668,6 +696,7 @@ fn a_watcher_is_given_the_model_with_the_answers_picks() {
         &TOKENIZER,
         context,
         Some(learned),
+        None,
         |_, model| seen.push(model.picked()),
     );
     let [picked] = &seen[..] else {

@@ -56,6 +56,15 @@ pub struct Cli {
     /// A directory to serve the GUI's files from, in place of those built into the binary.
     #[arg(long, env = "YAS_GUI")]
     gui: Option<PathBuf>,
+
+    /// A drafter's GGUF file, whose drafts of the tokens to come the model reads ahead.
+    #[arg(long, env = "YAS_DRAFTER")]
+    drafter: Option<PathBuf>,
+
+    /// The ordinal of the GPU that holds the drafter's dense weights and hottest experts; the
+    /// first of `--gpu` when none is given, shared with the model on a GPU it uses.
+    #[arg(long, env = "YAS_DRAFT_CARD", requires = "drafter")]
+    draft_card: Option<usize>,
 }
 
 impl Cli {
@@ -111,5 +120,17 @@ impl Cli {
     #[must_use]
     pub fn gui(&self) -> Option<&Path> {
         self.gui.as_deref()
+    }
+
+    /// The drafter's file, if one is given.
+    #[must_use]
+    pub fn drafter(&self) -> Option<&Path> {
+        self.drafter.as_deref()
+    }
+
+    /// The ordinal of the drafter's GPU, if one is given.
+    #[must_use]
+    pub fn draft_card(&self) -> Option<usize> {
+        self.draft_card
     }
 }

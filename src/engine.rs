@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod tests;
 
+use crate::deepseek41::model::draft::{DraftCounts, Drafting};
 use crate::deepseek41::model::{Model, Sequence};
 use crate::deepseek41::moe::Picks;
 use crate::deepseek41::profile::{Profile, ProfileError};
@@ -251,8 +252,10 @@ struct Marks {
 }
 
 /// The conversation the engine answered last, as the model holds it.
-struct Conversation {
+struct Conversation<'d, 'a> {
     sequence: Sequence,
+    /// What decodes its answers with drafts, when a drafter does.
+    drafting: Option<Drafting<'d, 'a>>,
     /// The tokens the sequence has read.
     read: Vec<TokenId>,
     /// The logits at the ends of the latest prompts the sequence holds, by their positions,
@@ -262,11 +265,12 @@ struct Conversation {
     trailer: Option<Trailer>,
 }
 
-impl Conversation {
-    /// A conversation `model` has read nothing of.
-    fn new(model: &Model) -> Self {
+impl<'d, 'a> Conversation<'d, 'a> {
+    /// A conversation `model` has read nothing of, its answers decoded through `drafting`.
+    fn new(model: &Model, drafting: Option<Drafting<'d, 'a>>) -> Self {
         Self {
             sequence: model.sequence(),
+            drafting,
             read: Vec::new(),
             marked: Vec::new(),
             trailer: None,
@@ -275,9 +279,13 @@ impl Conversation {
 
     /// Starts a new sequence of `model` for the conversation, whose trailer stays known.
     fn restart(&mut self, model: &Model) {
+        let mut drafting = self.drafting.take();
+        if let Some(drafting) = &mut drafting {
+            drafting.restart();
+        }
         *self = Self {
             trailer: self.trailer,
-            ..Self::new(model)
+            ..Self::new(model, drafting)
         };
     }
 
@@ -320,6 +328,9 @@ impl Conversation {
                 Ok(Some(mark)) => {
                     self.read.truncate(mark.0 as usize);
                     self.marked.retain(|(at, _)| *at <= mark);
+                    if let Some(drafting) = &mut self.drafting {
+                        drafting.rewind(mark);
+                    }
                 }
                 Ok(None) => self.restart(model),
                 Err(err) => {
@@ -356,16 +367,22 @@ impl Conversation {
                 .clone();
         }
         self.read.extend_from_slice(tokens);
+        // A token past the prompt's end is one the sampler picked.
+        if let (Some(drafting), [token]) = (&mut self.drafting, tokens)
+            && held >= marks.end.0 as usize
+        {
+            return drafting.next(model, &mut self.sequence, *token);
+        }
         // A mark stands between two passes, so the tokens in front of a trailer are read first.
         let front = (marks.trailer)
             .and_then(|start| (start.0 as usize).checked_sub(held))
             .filter(|front| (1..tokens.len()).contains(front));
         let (front, rest) = tokens.split_at(front.unwrap_or(0));
         if !front.is_empty() {
-            model.forward(front, &mut self.sequence);
+            self.read_part(front, model);
             self.mark(model);
         }
-        let logits = model.forward(rest, &mut self.sequence);
+        let logits = self.read_part(rest, model);
         if reached == marks.end && self.mark(model) {
             // The earliest leaves first, as the sequence's marks do.
             if self.marked.len() == ENDS {
@@ -376,12 +393,47 @@ impl Conversation {
         logits
     }
 
+    /// Feeds `tokens` of a prompt to the sequence in `model` and gives the logits after the last.
+    fn read_part(&mut self, tokens: &[TokenId], model: &Model) -> Vec<f32> {
+        match &mut self.drafting {
+            Some(drafting) => drafting.read(model, &mut self.sequence, tokens),
+            None => model.forward(tokens, &mut self.sequence),
+        }
+    }
+
     /// Marks the sequence in `model` where it stands, and says whether it could.
     fn mark(&mut self, model: &Model) -> bool {
-        model
+        let marked = model
             .mark(&mut self.sequence)
             .inspect_err(|err| tracing::warn!("cannot mark the conversation: {err}"))
-            .is_ok()
+            .is_ok();
+        if let Some(drafting) = self.drafting.as_mut().filter(|_| marked) {
+            drafting.mark(self.sequence.next());
+        }
+        marked
+    }
+
+    /// Takes the drafts the answer passed over out of the sequence in `model`, and gives the
+    /// drafts read and kept since the counts `before`.
+    fn settle(&mut self, model: &Model, before: DraftCounts) -> DraftCounts {
+        let Some(drafting) = &mut self.drafting else {
+            return DraftCounts::default();
+        };
+        drafting.settle(model, &mut self.sequence);
+        let now = drafting.counts();
+        DraftCounts {
+            steps: now.steps - before.steps,
+            drafted: now.drafted - before.drafted,
+            kept: now.kept - before.kept,
+        }
+    }
+
+    /// The drafts read and kept so far.
+    fn counts(&self) -> DraftCounts {
+        self.drafting
+            .as_ref()
+            .map(Drafting::counts)
+            .unwrap_or_default()
     }
 }
 
@@ -391,17 +443,18 @@ fn position(tokens: usize) -> Position {
 }
 
 /// Answers the jobs of `queue` in turn until every handle on the engine has gone; `context` bounds
-/// a job's prompt and answer together, `learned` learns each answer's picks, and `watch` is told
-/// what each answer came to, with the model as the answer left it.
+/// a job's prompt and answer together, `learned` learns each answer's picks, `drafting` decodes
+/// with drafts, and `watch` is told what each answer came to, with the model as the answer left it.
 pub fn serve(
     queue: Receiver<Job>,
     model: &mut Model,
     tokenizer: &Tokenizer,
     context: TokenCount,
     mut learned: Option<Learned>,
+    drafting: Option<Drafting>,
     mut watch: impl FnMut(&Answered, &Model),
 ) {
-    let mut conversation = Conversation::new(model);
+    let mut conversation = Conversation::new(model, drafting);
     for job in queue {
         let learned = learned.as_mut();
         let answered = answer(job, model, &mut conversation, tokenizer, context, learned);
@@ -414,15 +467,19 @@ pub fn serve(
 fn answer(
     job: Job,
     model: &mut Model,
-    conversation: &mut Conversation,
+    conversation: &mut Conversation<'_, '_>,
     tokenizer: &Tokenizer,
     context: TokenCount,
     learned: Option<&mut Learned>,
 ) -> Answered {
     let (read, marks) = conversation.resume(&job.prompt, model, tokenizer);
-    let answered = generate::answer(job, read, tokenizer, context, |tokens| {
+    let before = conversation.counts();
+    let mut answered = generate::answer(job, read, tokenizer, context, |tokens| {
         conversation.feed(tokens, model, marks)
     });
+    let drafts = conversation.settle(model, before);
+    answered.drafted = TokenCount(u32::try_from(drafts.drafted).unwrap_or(u32::MAX));
+    answered.drafts_kept = TokenCount(u32::try_from(drafts.kept).unwrap_or(u32::MAX));
     if let Some(learned) = learned {
         learned.learn(model);
     }
