@@ -2,7 +2,7 @@ use super::{
     AssistantMessage, ChatCompletion, ChatCompletionChunk, ChatCompletionRequest, Choice,
     ChoiceIndex, ChunkChoice, CompletionId, Content, ContentPart, Delta, ErrorBody, ErrorKind,
     ErrorResponse, FinishReason, Message, Model, ModelId, ModelList, Role, Seed, Stop,
-    StreamOptions, Temperature, TopP, UnixSeconds, Usage,
+    StreamOptions, Temperature, Thinking, TopP, UnixSeconds, Usage,
 };
 use crate::tokens::TokenCount;
 use proptest::collection::vec;
@@ -29,6 +29,22 @@ fn usage_json(prompt: TokenCount, kept: TokenCount, completion: TokenCount) -> V
         "total_tokens": u64::from(prompt.0) + u64::from(completion.0),
         "prompt_tokens_details": {"cached_tokens": kept.0}
     })
+}
+
+/// `chat_template_kwargs` as a client may write it, with whether it asks for thinking.
+fn template_kwargs() -> impl Strategy<Value = (Option<Value>, Thinking)> {
+    prop_oneof![
+        Just((None, Thinking::Off)),
+        Just((Some(json!(null)), Thinking::Off)),
+        Just((Some(json!({})), Thinking::Off)),
+        Just((Some(json!({"enable_thinking": null})), Thinking::Off)),
+        Just((Some(json!({"enable_thinking": false})), Thinking::Off)),
+        Just((Some(json!({"enable_thinking": true})), Thinking::On)),
+        Just((
+            Some(json!({"enable_thinking": true, "reasoning_effort": "high"})),
+            Thinking::On
+        )),
+    ]
 }
 
 /// Message content as OpenAI writes it, with the value it must read as.
@@ -130,6 +146,7 @@ proptest! {
         top_p in option::of(0.0_f32..=1.0),
         stop in option::of(stop()),
         seed in option::of(any::<i64>()),
+        (kwargs, thinking) in template_kwargs(),
     ) {
         let mut body = Map::new();
         body.insert("model".into(), json!("any-model"));
@@ -159,8 +176,12 @@ proptest! {
         if let Some(seed) = seed {
             body.insert("seed".into(), json!(seed));
         }
+        if let Some(kwargs) = kwargs {
+            body.insert("chat_template_kwargs".into(), kwargs);
+        }
 
         let request: ChatCompletionRequest = serde_json::from_value(Value::Object(body)).unwrap();
+        prop_assert_eq!(request.thinking(), thinking);
         prop_assert_eq!(
             request.messages,
             messages.into_iter().map(|(_, message)| message).collect::<Vec<_>>()

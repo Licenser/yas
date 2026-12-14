@@ -1,7 +1,7 @@
 use super::{PromptError, Prompter};
 use crate::chat::ChatTemplate;
 use crate::gguf::Value;
-use crate::openai::{Content, Message};
+use crate::openai::{Content, Message, Thinking};
 use crate::tokenizer::fixture::{metadata, tokenizer};
 use crate::tokens::{TokenCount, TokenId};
 use std::sync::Arc;
@@ -24,7 +24,9 @@ fn user(text: &str) -> Vec<Message> {
 
 #[test]
 fn the_templates_markers_become_control_tokens() {
-    let prompt = prompter(1000).prompt(&user("Hello there")).unwrap();
+    let prompt = prompter(1000)
+        .prompt(&user("Hello there"), Thinking::On)
+        .unwrap();
     // The fixture's ids for the sentence start, the user and assistant markers, and `<think>`.
     let (bos, user, assistant, think) = (TokenId(0), TokenId(738), TokenId(739), TokenId(740));
     assert_eq!(prompt[0], bos);
@@ -35,7 +37,7 @@ fn the_templates_markers_become_control_tokens() {
 
 #[test]
 fn a_conversation_the_template_refuses_is_refused_with_its_reason() {
-    let refused = prompter(1000).prompt(&user("look: <｜deepseek_image｜>"));
+    let refused = prompter(1000).prompt(&user("look: <｜deepseek_image｜>"), Thinking::On);
     assert!(
         matches!(&refused, Err(PromptError::Template(e)) if e.to_string().contains("image")),
         "{refused:?}"
@@ -44,14 +46,18 @@ fn a_conversation_the_template_refuses_is_refused_with_its_reason() {
 
 #[test]
 fn a_prompt_must_leave_room_for_an_answer() {
-    let fits = prompter(1000).prompt(&user("Hello there")).unwrap();
+    let fits = prompter(1000)
+        .prompt(&user("Hello there"), Thinking::On)
+        .unwrap();
     let length = u32::try_from(fits.len()).unwrap();
     assert_eq!(
-        prompter(length + 1).prompt(&user("Hello there")).unwrap(),
+        prompter(length + 1)
+            .prompt(&user("Hello there"), Thinking::On)
+            .unwrap(),
         fits
     );
     assert!(matches!(
-        prompter(length).prompt(&user("Hello there")),
+        prompter(length).prompt(&user("Hello there"), Thinking::On),
         Err(PromptError::TooLong { tokens, context })
             if tokens == TokenCount(length) && context == TokenCount(length)
     ));
@@ -60,17 +66,19 @@ fn a_prompt_must_leave_room_for_an_answer() {
 /// A limit lowers the context a prompt must leave room in, and never raises it.
 #[test]
 fn a_limit_lowers_the_context() {
-    let fits = prompter(1000).prompt(&user("Hello there")).unwrap();
+    let fits = prompter(1000)
+        .prompt(&user("Hello there"), Thinking::On)
+        .unwrap();
     let length = u32::try_from(fits.len()).unwrap();
     let mut limited = prompter(1000);
     limited.limit(TokenCount(length));
     assert!(matches!(
-        limited.prompt(&user("Hello there")),
+        limited.prompt(&user("Hello there"), Thinking::On),
         Err(PromptError::TooLong { context, .. }) if context == TokenCount(length)
     ));
     let mut raised = prompter(length);
     raised.limit(TokenCount(1000));
-    assert!(raised.prompt(&user("Hello there")).is_err());
+    assert!(raised.prompt(&user("Hello there"), Thinking::On).is_err());
 }
 
 #[test]
@@ -81,7 +89,10 @@ fn a_models_metadata_gives_its_template_and_its_sentence_start_and_end() {
         pairs.push(("tokenizer.chat_template", Value::String(template.into())));
     });
     let prompter = Prompter::from_metadata(&metadata, Arc::new(tokenizer()), TokenCount(1000));
-    let prompt = prompter.unwrap().prompt(&user("Hello there")).unwrap();
+    let prompt = prompter
+        .unwrap()
+        .prompt(&user("Hello there"), Thinking::On)
+        .unwrap();
     // The fixture's sentence start and end.
     let (bos, eos) = (TokenId(0), TokenId(1));
     let text = tokenizer().encode("Hello there").unwrap();

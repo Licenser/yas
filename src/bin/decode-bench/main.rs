@@ -18,7 +18,7 @@ use yas::deepseek41::model::{Model, PASS, gpu_context};
 use yas::deepseek41::profile::{Profile, ProfileError};
 use yas::gguf::{Gguf, GgufError};
 use yas::gpu::{Gpu, GpuError};
-use yas::openai::{Content, Message};
+use yas::openai::{Content, Message, Thinking};
 use yas::prompt::{PromptError, Prompter, PrompterError};
 use yas::replay::{Logits, Replay, from_bytes, greedy, replay, to_bytes};
 use yas::threads::{self, ThreadsError};
@@ -134,9 +134,12 @@ fn run(cli: &Cli) -> Result<(), BenchError> {
     let context = gpu_context(&config, PASS);
     let prompter = Prompter::from_metadata(gguf.metadata(), tokenizer, context)?;
     let text = String::from_utf8_lossy(&read(&cli.prompt)?).into_owned();
-    let prompt = prompter.prompt(&[Message::User {
-        content: Content::Text(text),
-    }])?;
+    let prompt = prompter.prompt(
+        &[Message::User {
+            content: Content::Text(text),
+        }],
+        Thinking::Off,
+    )?;
     let gpus = match cli.gpus.as_slice() {
         [] => vec![Gpu::new(Gpu::roomiest()?)?],
         ordinals => (ordinals.iter())

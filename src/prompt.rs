@@ -5,7 +5,7 @@ mod tests;
 
 use crate::chat::{ChatTemplate, TemplateError};
 use crate::gguf::{Metadata, MetadataError, Value};
-use crate::openai::Message;
+use crate::openai::{Message, Thinking};
 use crate::probes;
 use crate::tokenizer::{Tokenizer, TokenizerError};
 use crate::tokens::{TokenCount, TokenId};
@@ -82,15 +82,20 @@ impl Prompter {
         Ok(Self::new(template, tokenizer, context))
     }
 
-    /// The tokens of `messages`, ending where the assistant's answer begins.
+    /// The tokens of `messages`, ending where the assistant's answer begins, with its reasoning when
+    /// `thinking` is on.
     ///
     /// # Errors
     ///
     /// [`PromptError`] when the template refuses the conversation, or its tokens fill the
     /// context.
-    pub fn prompt(&self, messages: &[Message]) -> Result<Vec<TokenId>, PromptError> {
+    pub fn prompt(
+        &self,
+        messages: &[Message],
+        thinking: Thinking,
+    ) -> Result<Vec<TokenId>, PromptError> {
         probes::prompt_start(messages.len());
-        let tokens = self.tokens(messages);
+        let tokens = self.tokens(messages, thinking);
         probes::prompt_done(tokens.as_ref().map_or(0, Vec::len));
         let tokens = tokens?;
         let count = TokenCount(u32::try_from(tokens.len()).unwrap_or(u32::MAX));
@@ -109,8 +114,12 @@ impl Prompter {
     }
 
     /// The tokens of `messages` rendered by the template.
-    fn tokens(&self, messages: &[Message]) -> Result<Vec<TokenId>, PromptError> {
-        let text = self.template.render(messages, true)?;
+    fn tokens(
+        &self,
+        messages: &[Message],
+        thinking: Thinking,
+    ) -> Result<Vec<TokenId>, PromptError> {
+        let text = self.template.render(messages, true, thinking)?;
         Ok(self.tokenizer.encode(&text)?)
     }
 }

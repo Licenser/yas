@@ -121,7 +121,9 @@ impl Engine {
         &self,
         request: ChatCompletionRequest,
     ) -> Result<UnboundedReceiver<Event>, SubmitError> {
-        let prompt = self.prompter.prompt(&request.messages)?;
+        let prompt = self
+            .prompter
+            .prompt(&request.messages, request.thinking())?;
         let (reply, events) = unbounded_channel();
         let job = Job {
             request,

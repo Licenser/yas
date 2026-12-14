@@ -1,5 +1,5 @@
 use super::{ChatTemplate, tojson};
-use crate::openai::{Content, Message};
+use crate::openai::{Content, Message, Thinking};
 use minijinja::value::{Kwargs, Serde, Value};
 use proptest::collection::vec;
 use proptest::option;
@@ -37,7 +37,8 @@ fn conversations_render_as_transformers_renders_them() {
     let cases: Vec<Case> = serde_json::from_str(include_str!("testdata/rendered.json")).unwrap();
     for case in cases {
         let template = ChatTemplate::new(source(&case.template).to_owned(), BOS, EOS).unwrap();
-        let rendered = template.render(&case.messages, case.add_generation_prompt);
+        // transformers rendered the cases with each template's default, thinking for DeepSeek's.
+        let rendered = template.render(&case.messages, case.add_generation_prompt, Thinking::On);
         let what = format!(
             "{} with {} messages, generation prompt {}",
             case.template,
@@ -63,7 +64,7 @@ fn a_generation_block_renders_its_body() {
         serde_json::from_str(r#"[{"role": "user", "content": "hi"}]"#).unwrap();
     let render = |source: &str| {
         let template = ChatTemplate::new(source.to_owned(), BOS, EOS).unwrap();
-        template.render(&messages, false).unwrap()
+        template.render(&messages, false, Thinking::Off).unwrap()
     };
     let each = |body: &str| format!("{{% for m in messages %}}<{body}>{{% endfor %}}");
     let trimmed = "{%- generation -%} {{ m.content }} {%- endgeneration -%}";
@@ -98,6 +99,10 @@ fn json() -> impl Strategy<Value = serde_json::Value> {
     })
 }
 
+fn thinking() -> impl Strategy<Value = Thinking> {
+    prop_oneof![Just(Thinking::Off), Just(Thinking::On)]
+}
+
 proptest! {
     /// `tojson` writes JSON that reads back as the value, compact or indented.
     #[test]
@@ -110,9 +115,27 @@ proptest! {
 
     /// The text of a message reaches the prompt as written, never escaped.
     #[test]
-    fn message_text_reaches_the_prompt_verbatim(text in any::<String>()) {
+    fn message_text_reaches_the_prompt_verbatim(text in any::<String>(), thinking in thinking()) {
         let messages = [Message::User { content: Content::Text(text.clone()) }];
-        let prompt = DEEPSEEK_TEMPLATE.render(&messages, true).unwrap();
+        let prompt = DEEPSEEK_TEMPLATE.render(&messages, true, thinking).unwrap();
         prop_assert!(prompt.contains(&text), "{:?}", prompt);
+    }
+
+    /// The answer begins inside the model's reasoning when thinking is on, and after it when off.
+    #[test]
+    fn the_answer_begins_in_reasoning_only_when_thinking_is_on(
+        turns in vec((any::<String>(), any::<String>()), 0..3),
+        last in any::<String>(),
+    ) {
+        let mut messages = Vec::new();
+        for (asked, answered) in turns {
+            messages.push(Message::User { content: Content::Text(asked) });
+            messages.push(Message::Assistant { content: Some(Content::Text(answered)) });
+        }
+        messages.push(Message::User { content: Content::Text(last) });
+        let on = DEEPSEEK_TEMPLATE.render(&messages, true, Thinking::On).unwrap();
+        let off = DEEPSEEK_TEMPLATE.render(&messages, true, Thinking::Off).unwrap();
+        prop_assert!(on.ends_with("<｜Assistant｜><think>"), "{:?}", on);
+        prop_assert!(off.ends_with("<｜Assistant｜></think>"), "{:?}", off);
     }
 }

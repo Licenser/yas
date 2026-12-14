@@ -1,7 +1,7 @@
 //! Renders a conversation into prompt text with a model's Jinja chat template, as Hugging Face's
 //! `apply_chat_template` does.
 
-use crate::openai::Message;
+use crate::openai::{Message, Thinking};
 use minijinja::syntax::SyntaxConfig;
 use minijinja::value::{Kwargs, Serde, Value};
 use minijinja::{Environment, Error, ErrorKind, context};
@@ -45,7 +45,7 @@ impl ChatTemplate {
     }
 
     /// The prompt for `messages`, ending with the start of the assistant's reply when
-    /// `add_generation_prompt` is set.
+    /// `add_generation_prompt` is set, which opens with its reasoning when `thinking` is on.
     ///
     /// # Errors
     ///
@@ -54,6 +54,7 @@ impl ChatTemplate {
         &self,
         messages: &[Message],
         add_generation_prompt: bool,
+        thinking: Thinking,
     ) -> Result<String, TemplateError> {
         let template = self.env.get_template(NAME)?;
         Ok(template.render(context! {
@@ -61,6 +62,7 @@ impl ChatTemplate {
             tools => (),
             documents => (),
             add_generation_prompt,
+            enable_thinking => thinking == Thinking::On,
         })?)
     }
 }

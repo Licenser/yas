@@ -122,6 +122,43 @@ pub struct ChatCompletionRequest {
     pub top_p: Option<TopP>,
     pub stop: Option<Stop>,
     pub seed: Option<Seed>,
+    pub chat_template_kwargs: Option<TemplateKwargs>,
+}
+
+impl ChatCompletionRequest {
+    /// Whether the request asks the model to reason before it answers.
+    #[must_use]
+    pub fn thinking(&self) -> Thinking {
+        (self.chat_template_kwargs.as_ref())
+            .map(|kwargs| kwargs.enable_thinking)
+            .unwrap_or_default()
+    }
+}
+
+/// Values a request gives the chat template, under the names vLLM and llama.cpp's server read.
+#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct TemplateKwargs {
+    #[serde(default)]
+    pub enable_thinking: Thinking,
+}
+
+/// Whether the model reasons before it answers; off unless a request asks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(from = "Option<bool>")]
+pub enum Thinking {
+    #[default]
+    Off,
+    On,
+}
+
+impl From<Option<bool>> for Thinking {
+    fn from(enable: Option<bool>) -> Self {
+        if enable == Some(true) {
+            Self::On
+        } else {
+            Self::Off
+        }
+    }
 }
 
 /// Settings for a streamed answer.
