@@ -4,13 +4,14 @@ use clap::Parser;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::time::Instant;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 use tokio::sync::oneshot;
 use tracing_subscriber::EnvFilter;
 use yas::api;
 use yas::cli::Cli;
+use yas::console::Console;
 use yas::deepseek41::config::{Config, ConfigError};
 use yas::deepseek41::load::LoadError;
 use yas::deepseek41::model::{Model, PASS, gpu_context};
@@ -21,26 +22,30 @@ use yas::gguf::{Gguf, GgufError, MetadataError};
 use yas::gpu::{Gpu, GpuError};
 use yas::gui::{self, Files, NoPage};
 use yas::openai::ModelId;
+use yas::progress::LoadProgress;
 use yas::prompt::{Prompter, PrompterError};
 use yas::server::{self, ServeError};
 use yas::stats::{Board, GpuMemory, Placement};
 use yas::threads::{self, ThreadsError};
 use yas::tokenizer::{Tokenizer, TokenizerError};
 use yas::tokens::TokenCount;
-use yas::weights::plan::Readers;
+use yas::weights::plan::{Readers, Reading};
 
 /// How many jobs may wait while the engine answers another.
 const WAITING: QueueDepth = QueueDepth(16);
+/// How often the console's bars catch up with the load.
+const TICK: Duration = Duration::from_millis(100);
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let console = Console::stderr();
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
-        .with_writer(std::io::stderr)
+        .with_writer(console.clone())
         .init();
-    match run(&cli) {
+    match run(&cli, &console) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             tracing::error!("{err}");
@@ -86,8 +91,8 @@ enum StartError {
     EngineStopped,
 }
 
-/// Serves the API until Ctrl-C, with the model `cli` names loaded.
-fn run(cli: &Cli) -> Result<(), StartError> {
+/// Serves the API until Ctrl-C, with the model `cli` names loaded while `console` shows how far.
+fn run(cli: &Cli, console: &Console) -> Result<(), StartError> {
     let files = Files::new(cli.gui())?;
     if let Files::Dir(dir) = &files {
         tracing::info!("serving the GUI from {}", dir.display());
@@ -96,7 +101,7 @@ fn run(cli: &Cli) -> Result<(), StartError> {
     let listener = runtime.block_on(server::bind(cli.addr()))?;
     let (engine, gone) = match cli.model() {
         Some(path) => {
-            let (engine, gone) = start(cli, path)?;
+            let (engine, gone) = start(cli, path, console)?;
             (Some(engine), Some(gone))
         }
         None => (None, None),
@@ -113,7 +118,11 @@ fn run(cli: &Cli) -> Result<(), StartError> {
 
 /// The engine of the model at `path`, loaded on a thread of its own that then answers its jobs,
 /// and the receiver that completes once that thread has ended.
-fn start(cli: &Cli, path: &Path) -> Result<(Engine, oneshot::Receiver<()>), StartError> {
+fn start(
+    cli: &Cli,
+    path: &Path,
+    console: &Console,
+) -> Result<(Engine, oneshot::Receiver<()>), StartError> {
     let started = Instant::now();
     tracing::info!("loading {}", path.display());
     threads::start(&threads::engine_cpus()?)?;
@@ -143,7 +152,9 @@ fn start(cli: &Cli, path: &Path) -> Result<(Engine, oneshot::Receiver<()>), Star
         ordinals => ordinals.to_vec(),
     };
     let (engine, queue) = Engine::new(id, prompter, WAITING);
+    let progress = Arc::new(LoadProgress::default());
     let loading = Loading {
+        progress: Arc::clone(&progress),
         board: Arc::clone(engine.board()),
         gguf,
         config,
@@ -160,11 +171,28 @@ fn start(cli: &Cli, path: &Path) -> Result<(Engine, oneshot::Receiver<()>), Star
         .name("engine".into())
         .spawn(move || loading.run(queue, &loaded, alive))
         .map_err(StartError::Spawn)?;
-    load.recv().map_err(|_| StartError::Stopped)??;
+    wait(&load, &progress, console)?;
     let seconds = started.elapsed().as_secs_f64();
     let (model, context) = (&engine.model().0, context.0);
     tracing::info!("loaded {model} in {seconds:.1} s, for up to {context} tokens a conversation");
     Ok((engine, gone))
+}
+
+/// Waits for the engine thread to tell how the load went, drawing its `progress` on `console`.
+fn wait(
+    load: &Receiver<Result<(), StartError>>,
+    progress: &LoadProgress,
+    console: &Console,
+) -> Result<(), StartError> {
+    let mut bars = console.load();
+    loop {
+        bars.show(progress.snapshot());
+        match load.recv_timeout(TICK) {
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Err(StartError::Stopped),
+            Ok(loaded) => return loaded,
+        }
+    }
 }
 
 /// The profile in the file at `path`, for layers of `experts` routed experts.
@@ -175,6 +203,8 @@ fn profile_in(path: &Path, experts: usize) -> Result<Profile, StartError> {
 
 /// What the engine thread loads the model from, and reads its jobs with.
 struct Loading {
+    /// Where the engine thread tells how far the load has come.
+    progress: Arc<LoadProgress>,
     /// Where the engine thread tells what its answers came to.
     board: Arc<Board>,
     gguf: Gguf,
@@ -207,8 +237,12 @@ impl Loading {
                 return;
             }
         };
-        let (readers, profile) = (Readers::default(), self.profile.as_ref());
-        match Model::load(&self.gguf, self.config, &gpus, readers, PASS, profile) {
+        let reading = Reading {
+            readers: Readers::default(),
+            progress: Some(&self.progress),
+        };
+        let profile = self.profile.as_ref();
+        match Model::load(&self.gguf, self.config, &gpus, reading, PASS, profile) {
             Ok(mut model) => {
                 // Dropped before the model, whose memory takes seconds to free, also in a panic.
                 let _alive = alive;

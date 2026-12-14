@@ -4,6 +4,7 @@
 pub mod api;
 pub mod chat;
 pub mod cli;
+pub mod console;
 pub mod deepseek41;
 pub mod engine;
 pub mod generate;
