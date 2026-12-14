@@ -40,6 +40,7 @@ fn flash(changes: &[(&str, Option<Value>)]) -> Metadata {
         ("expert_shared_count", Value::U32(1)),
         ("expert_weights_scale", Value::F32(1.5)),
         ("expert_weights_norm", Value::Bool(true)),
+        ("expert_gating_func", Value::U32(4)),
         ("expert_scoring_func", Value::String("sqrtsoftplus".into())),
         ("swiglu_clamp_exp", Value::Array(vec![Value::F32(10.0); 40])),
         (
@@ -82,10 +83,66 @@ fn flash(changes: &[(&str, Option<Value>)]) -> Metadata {
     pairs.into_iter().collect()
 }
 
-fn layer_error(changes: &[(&str, Option<Value>)]) -> usize {
-    match Config::from_metadata(&flash(changes)) {
+/// The settings newer conversions name otherwise, as llama.cpp's gguf-py does: (older, newer).
+const RENAMED: [(&str, &str); 10] = [
+    ("kv_source_layer_ids", "attention.kv_source_layers"),
+    ("index_source_layer_ids", "attention.indexer.source_layers"),
+    (
+        "attention.candidate_source_layer_id",
+        "attention.indexer.candidate_source_layer",
+    ),
+    (
+        "attention.candidate_topk_blocks",
+        "attention.indexer.candidate_top_k_blocks",
+    ),
+    (
+        "attention.candidate_block_size",
+        "attention.indexer.candidate_block_size",
+    ),
+    ("engram.layer_ids", "ple.layers"),
+    ("engram_max_ngram_size", "ple.ngram_size"),
+    ("engram_n_heads", "ple.heads_per_ngram"),
+    ("engram_head_dim", "embedding_length_per_layer_input"),
+    ("engram_pad_token_id", "engram.pad_token_id"),
+];
+
+/// The changes that move the settings of `RENAMED` that `which` picks to their newer names.
+fn renamed(which: impl Fn(usize) -> bool) -> Vec<(&'static str, Option<Value>)> {
+    let older = flash(&[]);
+    let mut changes = Vec::new();
+    for (i, (old, new)) in RENAMED.into_iter().enumerate() {
+        if which(i) {
+            let value = older.get(&format!("deepseek41.{old}")).unwrap().clone();
+            changes.extend([(old, None), (new, Some(value))]);
+        }
+    }
+    changes
+}
+
+/// DeepSeek-V4.1-Flash's metadata as newer conversions write it, with `changes` applied.
+fn newer(changes: &[(&str, Option<Value>)]) -> Metadata {
+    let mut all = renamed(|_| true);
+    all.extend([("engram.present", None), ("expert_scoring_func", None)]);
+    all.extend(changes.iter().cloned());
+    flash(&all)
+}
+
+fn layer_error_in(metadata: &Metadata) -> usize {
+    match Config::from_metadata(metadata) {
         Err(ConfigError::Layer { layer, .. }) => layer,
         other => panic!("expected a layer error, got {other:?}"),
+    }
+}
+
+fn layer_error(changes: &[(&str, Option<Value>)]) -> usize {
+    layer_error_in(&flash(changes))
+}
+
+/// The key `metadata` holds where its setting is refused.
+fn refused_key(metadata: &Metadata) -> String {
+    match Config::from_metadata(metadata) {
+        Err(ConfigError::Invalid { key, .. }) => key,
+        other => panic!("expected it refused, got {other:?}"),
     }
 }
 
@@ -196,8 +253,117 @@ fn engram_is_optional() {
     .unwrap();
     assert!(config.engram.is_none());
     assert!(config.layers.iter().all(|layer| !layer.engram));
-    let config = Config::from_metadata(&flash(&[("engram.present", None)])).unwrap();
+    let config = Config::from_metadata(&flash(&[
+        ("engram.present", None),
+        ("engram.layer_ids", None),
+    ]))
+    .unwrap();
     assert!(config.engram.is_none());
+    let config = Config::from_metadata(&newer(&[("ple.layers", None)])).unwrap();
+    assert!(config.engram.is_none());
+    assert!(config.layers.iter().all(|layer| !layer.engram));
+}
+
+#[test]
+fn the_engram_layer_list_turns_the_engram_on_where_no_flag_says() {
+    let older = Config::from_metadata(&flash(&[])).unwrap();
+    let unflagged = Config::from_metadata(&flash(&[("engram.present", None)])).unwrap();
+    assert_eq!(unflagged, older);
+}
+
+#[test]
+fn the_newer_layout_reads_as_the_older() {
+    let older = Config::from_metadata(&flash(&[])).unwrap();
+    assert_eq!(Config::from_metadata(&newer(&[])).unwrap(), older);
+}
+
+/// Each renamed setting reads alike under either name, with the others under their older names
+/// and under their newer ones.
+#[test]
+fn renamed_settings_read_alike_under_either_name() {
+    let older = Config::from_metadata(&flash(&[])).unwrap();
+    for (one, names) in RENAMED.iter().enumerate() {
+        for others in [false, true] {
+            let metadata = flash(&renamed(|i| (i == one) != others));
+            assert_eq!(
+                Config::from_metadata(&metadata).unwrap(),
+                older,
+                "{names:?}, the others newer: {others}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_missing_setting_names_every_key_it_may_come_under() {
+    let missing = |metadata: &Metadata| Config::from_metadata(metadata).unwrap_err().to_string();
+    // The candidate source and, in newer files, the engram's layer list are optional.
+    let required = |old: &str| old != "attention.candidate_source_layer_id";
+    for (old, new) in RENAMED.into_iter().filter(|(old, _)| required(old)) {
+        let want = format!("metadata `deepseek41.{new}` or `deepseek41.{old}` is missing");
+        assert_eq!(missing(&flash(&[(old, None)])), want, "older");
+        if new != "ple.layers" {
+            assert_eq!(missing(&newer(&[(new, None)])), want, "newer");
+        }
+    }
+    assert_eq!(
+        missing(&flash(&[("embedding_length", None)])),
+        "metadata `deepseek41.embedding_length` is missing"
+    );
+}
+
+#[test]
+fn the_scoring_function_reads_from_either_setting() {
+    for gone in ["expert_gating_func", "expert_scoring_func"] {
+        let config = Config::from_metadata(&flash(&[(gone, None)])).unwrap();
+        assert_eq!(
+            config,
+            Config::from_metadata(&flash(&[])).unwrap(),
+            "{gone}"
+        );
+    }
+    let error = Config::from_metadata(&flash(&[
+        ("expert_gating_func", None),
+        ("expert_scoring_func", None),
+    ]))
+    .unwrap_err();
+    assert!(matches!(error, ConfigError::Missing { .. }), "{error:?}");
+    assert_eq!(
+        error.to_string(),
+        "metadata `deepseek41.expert_gating_func` or `deepseek41.expert_scoring_func` is missing"
+    );
+}
+
+#[test]
+fn refusals_name_the_key_the_file_holds() {
+    let key = |name: &str| format!("deepseek41.{name}");
+    assert_eq!(
+        refused_key(&newer(&[("ple.ngram_size", Some(Value::U32(1)))])),
+        key("ple.ngram_size")
+    );
+    assert_eq!(
+        refused_key(&flash(&[("engram_max_ngram_size", Some(Value::U32(1)))])),
+        key("engram_max_ngram_size")
+    );
+    assert_eq!(
+        refused_key(&newer(&[(
+            "attention.indexer.candidate_block_size",
+            Some(Value::U32(0))
+        )])),
+        key("attention.indexer.candidate_block_size")
+    );
+    assert_eq!(
+        refused_key(&newer(&[("expert_gating_func", Some(Value::U32(1)))])),
+        key("expert_gating_func")
+    );
+    // Layer 20 reads layer 14's cache, compressed at another ratio.
+    assert_eq!(
+        layer_error_in(&newer(&[(
+            "attention.kv_source_layers",
+            Some(ints(&[2, 8, 14]))
+        )])),
+        20
+    );
 }
 
 #[test]
@@ -259,6 +425,7 @@ fn unsupported_settings_are_refused() {
     refused("attention.head_count_kv", Value::U32(2));
     refused("attention.value_length", Value::U32(256));
     refused("expert_scoring_func", Value::String("softmax".into()));
+    refused("expert_gating_func", Value::U32(1));
     refused("expert_shared_count", Value::U32(2));
     refused("rope.scaling.type", Value::String("linear".into()));
     refused("hash_layer_count", Value::U32(3));
@@ -273,6 +440,10 @@ fn unsupported_settings_are_refused() {
     refused("engram_max_ngram_size", Value::U32(1));
     assert!(matches!(
         Config::from_metadata(&flash(&[("embedding_length", None)])),
+        Err(ConfigError::Missing { .. })
+    ));
+    assert!(matches!(
+        Config::from_metadata(&flash(&[("embedding_length", Some(Value::Bool(true)))])),
         Err(ConfigError::Metadata(_))
     ));
 }

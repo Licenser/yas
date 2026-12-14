@@ -10,6 +10,32 @@ use std::collections::BTreeSet;
 /// Activations are quantized in blocks of this many values wherever the reference rounds them.
 const QUANT_BLOCK: usize = 32;
 
+/// Settings that older conversions store under another name: (name, older name).
+const OLDER_NAMES: [(&str, &str); 10] = [
+    ("attention.kv_source_layers", "kv_source_layer_ids"),
+    ("attention.indexer.source_layers", "index_source_layer_ids"),
+    (
+        "attention.indexer.candidate_source_layer",
+        "attention.candidate_source_layer_id",
+    ),
+    (
+        "attention.indexer.candidate_top_k_blocks",
+        "attention.candidate_topk_blocks",
+    ),
+    (
+        "attention.indexer.candidate_block_size",
+        "attention.candidate_block_size",
+    ),
+    ("ple.layers", "engram.layer_ids"),
+    ("ple.ngram_size", "engram_max_ngram_size"),
+    ("ple.heads_per_ngram", "engram_n_heads"),
+    ("embedding_length_per_layer_input", "engram_head_dim"),
+    ("engram.pad_token_id", "engram_pad_token_id"),
+];
+
+/// The id `expert_gating_func` gives the square root of softplus as the experts' score.
+const SQRT_SOFTPLUS: u64 = 4;
+
 /// The shape and settings of a DeepSeek-V4.1 model.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Config {
@@ -159,6 +185,8 @@ pub enum Indexer {
 pub enum ConfigError {
     #[error(transparent)]
     Metadata(#[from] MetadataError),
+    #[error("metadata {} is missing", either(.keys))]
+    Missing { keys: Vec<String> },
     #[error("metadata `{key}` {reason}")]
     Invalid { key: String, reason: &'static str },
     #[error("layer {layer}: {reason}")]
@@ -174,9 +202,10 @@ impl Config {
     pub fn from_metadata(metadata: &Metadata) -> Result<Self, ConfigError> {
         let read = Reader(metadata);
         let count = read.size("block_count")?;
-        Reader::check("block_count", count > 0, "must be at least 1")?;
+        read.check("block_count", count > 0, "must be at least 1")?;
         let attention = read.attention()?;
         let candidates = read.candidates()?;
+        let engram_layers = read.engram_layers()?;
         let config = Self {
             dim: read.size("embedding_length")?,
             context: read.size("context_length")?,
@@ -186,13 +215,16 @@ impl Config {
             attention,
             moe: read.moe()?,
             hyper: read.hyper()?,
-            engram: read.engram()?,
-            layers: read.layers(count, candidates.map(|(layer, _)| layer))?,
+            engram: engram_layers.is_some().then(|| read.engram()).transpose()?,
+            layers: read.layers(
+                count,
+                candidates.map(|(layer, _)| layer),
+                engram_layers.unwrap_or_default(),
+            )?,
         };
-        Reader::check(
+        read.check(
             "hash_layer_count",
-            read.0.get(&Reader::key("hash_layer_count")).is_none()
-                || read.size("hash_layer_count")? == 0,
+            read.found("hash_layer_count").is_none() || read.size("hash_layer_count")? == 0,
             "is unsupported",
         )?;
         Ok(config)
@@ -207,44 +239,69 @@ impl Reader<'_> {
         format!("deepseek41.{name}")
     }
 
-    fn invalid(name: &str, reason: &'static str) -> ConfigError {
+    /// The keys setting `name` may be stored under, its own first.
+    fn keys(name: &str) -> impl Iterator<Item = String> {
+        let older = OLDER_NAMES.iter().filter(move |(newer, _)| *newer == name);
+        std::iter::once(name)
+            .chain(older.map(|(_, older)| *older))
+            .map(Self::key)
+    }
+
+    /// The key that holds setting `name`, when the metadata has it.
+    fn found(&self, name: &str) -> Option<String> {
+        Self::keys(name).find(|key| self.0.get(key).is_some())
+    }
+
+    /// The key that holds setting `name`.
+    fn require(&self, name: &str) -> Result<String, ConfigError> {
+        self.found(name).ok_or_else(|| ConfigError::Missing {
+            keys: Self::keys(name).collect(),
+        })
+    }
+
+    fn invalid(&self, name: &str, reason: &'static str) -> ConfigError {
         ConfigError::Invalid {
-            key: Self::key(name),
+            key: self.found(name).unwrap_or_else(|| Self::key(name)),
             reason,
         }
     }
 
-    fn check(name: &str, holds: bool, reason: &'static str) -> Result<(), ConfigError> {
+    fn check(&self, name: &str, holds: bool, reason: &'static str) -> Result<(), ConfigError> {
         if holds {
             Ok(())
         } else {
-            Err(Self::invalid(name, reason))
+            Err(self.invalid(name, reason))
         }
     }
 
     fn size(&self, name: &str) -> Result<usize, ConfigError> {
-        let n = self.0.u64(&Self::key(name))?;
-        usize::try_from(n).map_err(|_| Self::invalid(name, "is too large"))
+        let n = self.0.u64(&self.require(name)?)?;
+        usize::try_from(n).map_err(|_| self.invalid(name, "is too large"))
     }
 
     fn sizes(&self, name: &str) -> Result<Vec<usize>, ConfigError> {
         self.0
-            .u64s(&Self::key(name))?
+            .u64s(&self.require(name)?)?
             .into_iter()
-            .map(|n| usize::try_from(n).map_err(|_| Self::invalid(name, "is too large")))
+            .map(|n| usize::try_from(n).map_err(|_| self.invalid(name, "is too large")))
             .collect()
     }
 
     fn float(&self, name: &str) -> Result<f32, ConfigError> {
-        Ok(self.0.f32(&Self::key(name))?)
+        Ok(self.0.f32(&self.require(name)?)?)
     }
 
-    /// Whether `name` is set and true.
-    fn flag(&self, name: &str) -> Result<bool, ConfigError> {
-        match self.0.get(&Self::key(name)) {
-            None => Ok(false),
-            Some(_) => Ok(self.0.bool(&Self::key(name))?),
-        }
+    fn floats(&self, name: &str) -> Result<Vec<f32>, ConfigError> {
+        Ok(self.0.f32s(&self.require(name)?)?)
+    }
+
+    fn string(&self, name: &str) -> Result<&str, ConfigError> {
+        Ok(self.0.str(&self.require(name)?)?)
+    }
+
+    /// Setting `name`, a flag, when the metadata has it.
+    fn flag(&self, name: &str) -> Result<Option<bool>, ConfigError> {
+        Ok(self.found(name).map(|key| self.0.bool(&key)).transpose()?)
     }
 
     fn attention(&self) -> Result<AttentionSizes, ConfigError> {
@@ -252,27 +309,27 @@ impl Reader<'_> {
         let head_dim = self.size("attention.key_length")?;
         let rope_dim = self.size("rope.dimension_count")?;
         let out_groups = self.size("attention.output_group_count")?;
-        Self::check(
+        self.check(
             "attention.head_count_kv",
             self.size("attention.head_count_kv")? == 1,
             "must be 1",
         )?;
-        Self::check(
+        self.check(
             "attention.key_length",
             head_dim > 0 && head_dim.is_multiple_of(QUANT_BLOCK),
             "must be a positive multiple of 32",
         )?;
-        Self::check(
+        self.check(
             "attention.value_length",
             self.size("attention.value_length")? == head_dim,
             "must equal the key length",
         )?;
-        Self::check(
+        self.check(
             "rope.dimension_count",
             rope_dim.is_multiple_of(2) && rope_dim <= head_dim,
             "must be even and fit a head",
         )?;
-        Self::check(
+        self.check(
             "attention.output_group_count",
             out_groups > 0
                 && heads.is_multiple_of(out_groups)
@@ -280,7 +337,7 @@ impl Reader<'_> {
             "must split the heads evenly",
         )?;
         let window = self.size("attention.sliding_window")?;
-        Self::check("attention.sliding_window", window > 0, "must be positive")?;
+        self.check("attention.sliding_window", window > 0, "must be positive")?;
         Ok(AttentionSizes {
             heads,
             head_dim,
@@ -293,9 +350,9 @@ impl Reader<'_> {
     }
 
     fn rope(&self) -> Result<Rope, ConfigError> {
-        Self::check(
+        self.check(
             "rope.scaling.type",
-            self.0.str(&Self::key("rope.scaling.type"))? == "yarn",
+            self.string("rope.scaling.type")? == "yarn",
             "is unsupported",
         )?;
         Ok(Rope {
@@ -312,19 +369,19 @@ impl Reader<'_> {
 
     /// The candidate source layer and the candidate blocks, when candidates are on.
     fn candidates(&self) -> Result<Option<(usize, Candidates)>, ConfigError> {
-        let name = "attention.candidate_source_layer_id";
-        let Some(value) = self.0.get(&Self::key(name)) else {
+        let name = "attention.indexer.candidate_source_layer";
+        let Some(value) = self.found(name).and_then(|key| self.0.get(&key)) else {
             return Ok(None);
         };
         if negative(value) {
             return Ok(None);
         }
         let candidates = Candidates {
-            blocks: self.size("attention.candidate_topk_blocks")?,
-            block_size: self.size("attention.candidate_block_size")?,
+            blocks: self.size("attention.indexer.candidate_top_k_blocks")?,
+            block_size: self.size("attention.indexer.candidate_block_size")?,
         };
-        Self::check(
-            "attention.candidate_block_size",
+        self.check(
+            "attention.indexer.candidate_block_size",
             candidates.blocks > 0 && candidates.block_size > 0,
             "must be positive, as must the candidate blocks",
         )?;
@@ -337,13 +394,13 @@ impl Reader<'_> {
         candidates: Option<Candidates>,
     ) -> Result<IndexerSizes, ConfigError> {
         let head_dim = self.size("attention.indexer.key_length")?;
-        Self::check(
+        self.check(
             "attention.indexer.key_length",
             head_dim.is_multiple_of(QUANT_BLOCK) && head_dim >= attention.rope_dim,
             "must be a multiple of 32 that holds the rotated dimensions",
         )?;
         let top_k = self.size("attention.indexer.top_k")?;
-        Self::check("attention.indexer.top_k", top_k > 0, "must be positive")?;
+        self.check("attention.indexer.top_k", top_k > 0, "must be positive")?;
         Ok(IndexerSizes {
             heads: self.size("attention.indexer.head_count")?,
             head_dim,
@@ -352,20 +409,36 @@ impl Reader<'_> {
         })
     }
 
+    /// Checks the experts' score is the square root of softplus, by whichever settings say it.
+    fn scoring(&self) -> Result<(), ConfigError> {
+        let (gating, scoring) = ("expert_gating_func", "expert_scoring_func");
+        let (by_id, by_name) = (self.found(gating), self.found(scoring));
+        if by_id.is_none() && by_name.is_none() {
+            return Err(ConfigError::Missing {
+                keys: vec![Self::key(gating), Self::key(scoring)],
+            });
+        }
+        if let Some(key) = by_id {
+            let id = self.0.u64(&key)?;
+            self.check(gating, id == SQRT_SOFTPLUS, "is unsupported")?;
+        }
+        if let Some(key) = by_name {
+            let name = self.0.str(&key)?;
+            self.check(scoring, name == "sqrtsoftplus", "is unsupported")?;
+        }
+        Ok(())
+    }
+
     fn moe(&self) -> Result<Moe, ConfigError> {
-        Self::check(
-            "expert_scoring_func",
-            self.0.str(&Self::key("expert_scoring_func"))? == "sqrtsoftplus",
-            "is unsupported",
-        )?;
-        Self::check(
+        self.scoring()?;
+        self.check(
             "expert_shared_count",
             self.size("expert_shared_count")? == 1,
             "must be 1",
         )?;
         let experts = self.size("expert_count")?;
         let used = self.size("expert_used_count")?;
-        Self::check(
+        self.check(
             "expert_used_count",
             0 < used && used <= experts,
             "must be between 1 and the experts",
@@ -375,15 +448,15 @@ impl Reader<'_> {
             used,
             hidden: self.size("expert_feed_forward_length")?,
             scale: self.float("expert_weights_scale")?,
-            normalize: self.flag("expert_weights_norm")?,
+            normalize: self.flag("expert_weights_norm")?.unwrap_or(false),
         })
     }
 
     fn hyper(&self) -> Result<Hyper, ConfigError> {
         let copies = self.size("hyper_connection.count")?;
-        Self::check("hyper_connection.count", copies > 0, "must be positive")?;
+        self.check("hyper_connection.count", copies > 0, "must be positive")?;
         let iterations = self.size("hyper_connection.sinkhorn_iterations")?;
-        Self::check(
+        self.check(
             "hyper_connection.sinkhorn_iterations",
             iterations > 0,
             "must be positive",
@@ -395,26 +468,29 @@ impl Reader<'_> {
         })
     }
 
-    fn engram(&self) -> Result<Option<EngramSizes>, ConfigError> {
-        if !self.flag("engram.present")? {
-            return Ok(None);
-        }
-        let max_ngram = self.size("engram_max_ngram_size")?;
-        Self::check(
-            "engram_max_ngram_size",
-            max_ngram >= 2,
-            "must be at least 2",
-        )?;
-        let pad = self.0.u64(&Self::key("engram_pad_token_id"))?;
-        Ok(Some(EngramSizes {
+    /// The layers with an engram, as `engram.present` and the layer list say; newer files mark the
+    /// engram by the list alone.
+    fn engram_layers(&self) -> Result<Option<Vec<usize>>, ConfigError> {
+        let present = match self.flag("engram.present")? {
+            Some(present) => present,
+            None => self.found("ple.layers").is_some(),
+        };
+        present.then(|| self.sizes("ple.layers")).transpose()
+    }
+
+    fn engram(&self) -> Result<EngramSizes, ConfigError> {
+        let max_ngram = self.size("ple.ngram_size")?;
+        self.check("ple.ngram_size", max_ngram >= 2, "must be at least 2")?;
+        let pad = self.0.u64(&self.require("engram.pad_token_id")?)?;
+        Ok(EngramSizes {
             max_ngram,
-            heads: self.size("engram_n_heads")?,
-            head_dim: self.size("engram_head_dim")?,
+            heads: self.size("ple.heads_per_ngram")?,
+            head_dim: self.size("embedding_length_per_layer_input")?,
             pad: TokenId(
                 u32::try_from(pad)
-                    .map_err(|_| Self::invalid("engram_pad_token_id", "is too large"))?,
+                    .map_err(|_| self.invalid("engram.pad_token_id", "is too large"))?,
             ),
-        }))
+        })
     }
 
     /// Each layer's settings, with its role in the attention state that layers share.
@@ -422,21 +498,22 @@ impl Reader<'_> {
         &self,
         count: usize,
         candidate_source: Option<usize>,
+        engram: Vec<usize>,
     ) -> Result<Vec<Layer>, ConfigError> {
         let ratios = self.sizes("attention.compress_ratios")?;
-        Self::check(
+        self.check(
             "attention.compress_ratios",
             ratios.len() >= count,
             "must give every layer a ratio",
         )?;
-        let limits = self.0.f32s(&Self::key("swiglu_clamp_exp"))?;
-        Self::check(
+        let limits = self.floats("swiglu_clamp_exp")?;
+        self.check(
             "swiglu_clamp_exp",
             limits.len() == count,
             "must give every layer a limit",
         )?;
-        let shared_limits = self.0.f32s(&Self::key("swiglu_clamp_shexp"))?;
-        Self::check(
+        let shared_limits = self.floats("swiglu_clamp_shexp")?;
+        self.check(
             "swiglu_clamp_shexp",
             shared_limits.len() == count,
             "must give every layer a limit",
@@ -450,14 +527,10 @@ impl Reader<'_> {
                 None => Ok(ids.into_iter().collect()),
             }
         };
-        let sources = within(self.sizes("kv_source_layer_ids")?)?;
-        let indexers = within(self.sizes("index_source_layer_ids")?)?;
+        let sources = within(self.sizes("attention.kv_source_layers")?)?;
+        let indexers = within(self.sizes("attention.indexer.source_layers")?)?;
         within(candidate_source.into_iter().collect())?;
-        let engram = if self.flag("engram.present")? {
-            within(self.sizes("engram.layer_ids")?)?
-        } else {
-            BTreeSet::new()
-        };
+        let engram = within(engram)?;
         let mut layers = Vec::with_capacity(count);
         for (layer, &ratio) in ratios[..count].iter().enumerate() {
             let fail = |reason| ConfigError::Layer { layer, reason };
@@ -510,6 +583,12 @@ impl Reader<'_> {
         }
         Ok(layers)
     }
+}
+
+/// `keys` as one may name a setting stored under any of them.
+fn either(keys: &[String]) -> String {
+    let quoted: Vec<String> = keys.iter().map(|key| format!("`{key}`")).collect();
+    quoted.join(" or ")
 }
 
 /// Whether `value` is a negative integer, which turns a layer setting off.
