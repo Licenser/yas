@@ -11,6 +11,7 @@ pub use gpu::{GpuHandoff, Vectors, key_bytes};
 use crate::deepseek41::compressor::{Compressor, CompressorWeights, Pending};
 use crate::deepseek41::config::{self, AttentionSizes, Config};
 use crate::deepseek41::indexer::{Indexer, IndexerWeights};
+use crate::deepseek41::kernels::Kernels;
 use crate::deepseek41::rope::{Rope, Rotation};
 use crate::deepseek41::rounding;
 use crate::gpu::{Gpu, GpuError};
@@ -109,6 +110,8 @@ pub struct Memory {
     compressed: Vec<Option<CompressedKeys>>,
     /// The same keys on the GPU that runs attention, once it has.
     gpu: Option<gpu::GpuKeys>,
+    /// Whether the next pass keeps the rows it joins to the unfinished groups, for a cut.
+    keep: bool,
 }
 
 /// The keys a compressing layer has written for a sequence, a row per group, and the group it is
@@ -173,6 +176,7 @@ impl Memory {
             windows: vec![Window::new(&config.attention); config.layers.len()],
             compressed: compressed.collect(),
             gpu: None,
+            keep: false,
         }
     }
 }
@@ -199,6 +203,51 @@ impl Memory {
             windows: self.windows.clone(),
             compressed: compressed.collect(),
         }))
+    }
+
+    /// Has the next passes keep the rows they join to the unfinished groups, for
+    /// [`Memory::cut`], or not.
+    pub fn keep_recent(&mut self, keep: bool) {
+        self.keep = keep;
+    }
+
+    /// Takes the memory back from `next` to `to`, inside the pass it read last after `mark`, on
+    /// `gpu`, the GPU that runs attention, keeping what that pass wrote before `to`; gives whether
+    /// it could, the memory left as it is when it could not: its keys on the host, the pass's
+    /// rows not kept, or the mark more than a window back.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot copy the keys back.
+    ///
+    /// # Panics
+    ///
+    /// When `to` lies outside `at..=next`.
+    pub fn cut(
+        &mut self,
+        mark: &Mark,
+        (at, to, next): (Position, Position, Position),
+        config: &Config,
+        gpu: Option<&Gpu>,
+    ) -> Result<bool, GpuError> {
+        assert!(at <= to && to <= next, "a cut inside the last pass");
+        let (Marked::Gpu(marked), Some(keys), Some(gpu)) = (&mark.0, self.gpu.as_mut(), gpu) else {
+            return Ok(false);
+        };
+        if (next.0 - at.0) as usize > config.attention.window {
+            return Ok(false);
+        }
+        let ratios: Vec<Option<usize>> = (config.layers.iter())
+            .map(|layer| match layer.attention {
+                config::Attention::Compressed {
+                    ratio,
+                    compresses: true,
+                    ..
+                } => Some(ratio),
+                _ => None,
+            })
+            .collect();
+        keys.cut(gpu, marked, (to, next), &ratios, config.attention.head_dim)
     }
 
     /// Takes the memory back to `mark`, which it made and has grown from since; on `gpu`, the GPU
@@ -238,6 +287,12 @@ impl Memory {
 }
 
 impl Handoff {
+    /// Each token's compressed positions, as the last indexer picked them.
+    #[must_use]
+    pub fn picks(&self) -> &[Vec<usize>] {
+        &self.picks
+    }
+
     /// An empty handoff for a chunk of `tokens`.
     #[must_use]
     pub fn new(tokens: usize) -> Self {
@@ -343,7 +398,8 @@ impl<'a> Attention<'a> {
         assert_eq!(weights.kv_norm.len(), head_dim, "kv_norm");
         assert_eq!(weights.sinks.len(), heads, "sinks");
         let reach = Reach::new(compressor, indexer, config, layer);
-        let rope = if reach.is_some() {
+        let handed = config.layers[layer].attention == config::Attention::Handed;
+        let rope = if reach.is_some() || handed {
             Rope::new(
                 sizes.rope_dim,
                 config.rope.compressed_theta,
@@ -468,6 +524,173 @@ impl<'a> Attention<'a> {
         self.project_out(&heads_out, out);
     }
 
+    /// Writes the key of each token of `x`, at positions from `start` on, into the layer's window
+    /// in `memory`, as [`Attention::forward`] writes it.
+    ///
+    /// # Panics
+    ///
+    /// When `x` is not whole tokens or `memory` is not for this layer's model.
+    pub fn remember(&self, x: &[f32], start: Position, memory: &mut Memory) {
+        let window = &mut memory.windows[self.layer];
+        let keys = self.keys(x, start);
+        for (key, position) in keys
+            .chunks_exact(self.sizes.head_dim)
+            .zip(start.0 as usize..)
+        {
+            window.slot(position).copy_from_slice(key);
+        }
+    }
+
+    /// Attends each token of the block `x`, at positions after `last`, over the layer's window in
+    /// `memory` up to `last` and over every key of the block, as a draft stage does, its products
+    /// queued on the GPU of `kernels` where its weights are; writes each token's output into `out`.
+    ///
+    /// # Panics
+    ///
+    /// When `x` is not whole tokens, `out` differs from it in length, `memory` is not for this
+    /// layer's model, or the GPU fails.
+    pub fn draft(
+        &self,
+        x: &[f32],
+        last: Position,
+        memory: &Memory,
+        out: &mut [f32],
+        kernels: Option<&Kernels>,
+    ) {
+        let window: Vec<&[f32]> = memory.windows[self.layer].keys(last.0 as usize).collect();
+        self.draft_over(x, last, &window, out, kernels);
+    }
+
+    /// Attends each token of the block `x`, at positions after `last`, over the keys of `context`
+    /// and every key of the block, its products queued on the GPU of `kernels` where its weights
+    /// are; writes each token's output into `out`.
+    ///
+    /// # Panics
+    ///
+    /// When `x` is not whole tokens, `out` differs from it in length, or the GPU fails.
+    pub fn draft_over(
+        &self,
+        x: &[f32],
+        last: Position,
+        context: &[&[f32]],
+        out: &mut [f32],
+        kernels: Option<&Kernels>,
+    ) {
+        let AttentionSizes {
+            heads,
+            head_dim,
+            rope_dim,
+            ..
+        } = self.sizes;
+        let dim = self.weights.q_a.cols();
+        assert!(
+            x.len().is_multiple_of(dim) && out.len() == x.len(),
+            "whole tokens"
+        );
+        let start = Position(last.0 + 1);
+        let rotations: Vec<Rotation> = (start.0..)
+            .take(x.len() / dim)
+            .map(|p| self.rope.at(Position(p)))
+            .collect();
+        let tail = head_dim - rope_dim;
+        // A single token's heads go out whole on the GPU, so only blocks queue there.
+        let blocks = rotations.len() > 1;
+        let kernels = kernels.filter(|kernels| blocks && self.drafts_on(kernels.gpu));
+        let (low_rank, block) = if let Some(kernels) = kernels {
+            let (low_rank, keys) = (self.projected_on_gpu(kernels, x)).expect("the GPU projects");
+            let low_rank = self.normed(&low_rank, self.weights.q_a.rows(), &self.weights.q_norm);
+            (low_rank, self.placed(&keys, start))
+        } else {
+            let low_rank = self.project_normed(&self.weights.q_a, &self.weights.q_norm, x);
+            (low_rank, self.keys(x, start))
+        };
+        let mut queries = vec![0.0; rotations.len() * heads * head_dim];
+        self.weights.q_b.apply(&low_rank, &mut queries);
+        let keys: Vec<&[f32]> = (context.iter().copied())
+            .chain(block.chunks_exact(head_dim))
+            .collect();
+        let mut heads_out = vec![0.0; queries.len()];
+        let per_token = (queries.chunks_exact_mut(heads * head_dim))
+            .zip(heads_out.chunks_exact_mut(heads * head_dim))
+            .zip(&rotations);
+        for ((query, out), rotation) in per_token {
+            for head in query.chunks_exact_mut(head_dim) {
+                rotation.apply(&mut head[tail..]);
+            }
+            attend(query, &keys, &self.weights.sinks, self.scale, out);
+            for head in out.chunks_exact_mut(head_dim) {
+                rotation.undo(&mut head[tail..]);
+            }
+            // On the GPU the heads round in the out projection's queue.
+            if kernels.is_none() {
+                rounding::fp8(out);
+            }
+        }
+        if let Some(kernels) = kernels {
+            let projected = self.project_out_from(kernels, &heads_out);
+            out.copy_from_slice(&projected.expect("the GPU projects"));
+        } else {
+            self.project_out(&heads_out, out);
+        }
+    }
+
+    /// The keys a draft reads at this layer after `last`: the window's up to `last`, oldest first,
+    /// then the compressed keys the layer reads at `picks`; from `gpu` when the keys are there.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hand the keys over.
+    ///
+    /// # Panics
+    ///
+    /// When `memory` is not for this layer's model or a pick is past its compressed keys.
+    pub fn context(
+        &self,
+        memory: &Memory,
+        last: Position,
+        picks: &[usize],
+        gpu: Option<&Gpu>,
+    ) -> Result<Vec<f32>, GpuError> {
+        let head_dim = self.sizes.head_dim;
+        let source = self.reach.as_ref().map(|reach| reach.source);
+        if let (Some(keys), Some(gpu)) = (&memory.gpu, gpu) {
+            return keys.context(gpu, self.layer, source, last, picks, head_dim);
+        }
+        let window = memory.windows[self.layer].keys(last.0 as usize);
+        let mut context: Vec<f32> = window.flatten().copied().collect();
+        if let Some(source) = source {
+            let rows = &memory.compressed[source].as_ref().expect("keys").keys;
+            for pick in picks {
+                context.extend_from_slice(&rows[pick * head_dim..(pick + 1) * head_dim]);
+            }
+        }
+        Ok(context)
+    }
+
+    /// Each token's key of `x`, at positions from `start` on, rotated and rounded as a window
+    /// holds it.
+    fn keys(&self, x: &[f32], start: Position) -> Vec<f32> {
+        let mut raw = vec![0.0; x.len() / self.weights.kv.cols() * self.weights.kv.rows()];
+        self.weights.kv.apply(x, &mut raw);
+        self.placed(&raw, start)
+    }
+
+    /// The keys `raw` projects to, at positions from `start` on, normed, rotated and rounded as a
+    /// window holds them.
+    fn placed(&self, raw: &[f32], start: Position) -> Vec<f32> {
+        let AttentionSizes {
+            head_dim, rope_dim, ..
+        } = self.sizes;
+        let mut keys = self.normed(raw, self.weights.kv.rows(), &self.weights.kv_norm);
+        for (key, position) in keys.chunks_exact_mut(head_dim).zip(start.0..) {
+            self.rope
+                .at(Position(position))
+                .apply(&mut key[head_dim - rope_dim..]);
+            rounding::fp8(key);
+        }
+        keys
+    }
+
     /// Feeds the chunk `x` to the compressor where the layer compresses, and has its indexer pick
     /// each token's compressed positions into `handoff` where it indexes.
     fn reach_back(
@@ -533,6 +756,11 @@ impl<'a> Attention<'a> {
         let rows = matrix.rows();
         let mut raw = vec![0.0; x.len() / matrix.cols() * rows];
         matrix.apply(x, &mut raw);
+        self.normed(&raw, rows, weight)
+    }
+
+    /// Each row of `raw`, `rows` long, normed by `weight`.
+    fn normed(&self, raw: &[f32], rows: usize, weight: &[f32]) -> Vec<f32> {
         let mut normed = vec![0.0; raw.len()];
         for (raw, normed) in raw.chunks_exact(rows).zip(normed.chunks_exact_mut(rows)) {
             rms_norm(raw, weight, self.norm_eps, normed);

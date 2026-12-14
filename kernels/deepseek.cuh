@@ -552,6 +552,42 @@ extern "C" __global__ void store_window(float* ring, const float* chunk, int sta
     }
 }
 
+// Adds `bias` to the `n` floats of `row` in place, then writes the index of the row's largest, the first of
+// equals, to `best`. One block of 256 threads.
+extern "C" __global__ void __launch_bounds__(256) add_likeliest(float* row, const float* bias, int n, unsigned* best) {
+    __shared__ float most[256];
+    __shared__ int at[256];
+    const int thread = threadIdx.x;
+    float top = -INFINITY;
+    int where = n;
+    for (int i = thread; i < n; i += blockDim.x) {
+        const float value = __fadd_rn(row[i], bias[i]);
+        row[i] = value;
+        if (where == n || value > top) {
+            top = value;
+            where = i;
+        }
+    }
+    most[thread] = top;
+    at[thread] = where;
+    __syncthreads();
+    for (int half = blockDim.x / 2; half > 0; half /= 2) {
+        if (thread < half) {
+            const float other = most[thread + half];
+            const int there = at[thread + half];
+            const bool better = other > most[thread] || (other == most[thread] && there < at[thread]);
+            if (there < n && (at[thread] == n || better)) {
+                most[thread] = other;
+                at[thread] = there;
+            }
+        }
+        __syncthreads();
+    }
+    if (thread == 0) {
+        *best = static_cast<unsigned>(at[0]);
+    }
+}
+
 constexpr float FP4_MAX = 6.0f;
 
 // The e2m1 value nearest `x`, ties to even, for magnitudes up to 6.

@@ -158,6 +158,44 @@ fn the_gpu_keeps_the_compressed_rows_counted() {
     assert!(key_bytes(&config, tokens) >= Bytes(bytes.sum()));
 }
 
+/// A layer over handed keys, given a compressed layer's window before a token but its oldest key
+/// and the groups the token picks, gives that layer's output for the token: it rotates as
+/// compressed layers do.
+#[test]
+fn a_layer_over_handed_keys_attends_as_the_compressed_layer_it_reads() {
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    let (dim, top_k) = (config.dim, config.indexer.top_k);
+    let inputs = inputs(&config);
+    let indexer = Reference::open("indexer.gguf");
+    let picks = indexer.ints("indexer.2.picks");
+    let reference = Reference::open("attention.gguf");
+    // Positions where the groups a token sees are those its predecessors completed.
+    for at in [8, 10, 16] {
+        let before: Vec<Vec<f32>> = inputs.iter().map(|x| x[..at * dim].to_vec()).collect();
+        let (_, memory) = run_keeping(&tiny, &config, &before, &[at], None);
+        let last = Position(u32::try_from(at - 1).unwrap());
+        let chosen: Vec<usize> = (picks[at * top_k..(at + 1) * top_k].iter())
+            .filter_map(|p| usize::try_from(*p).ok())
+            .collect();
+        for layer in [2, 3] {
+            let context = attention(&tiny, &config, layer)
+                .context(&memory, last, &chosen, None)
+                .unwrap();
+            let mut handed = config.clone();
+            handed.layers[layer].attention = config::Attention::Handed;
+            let rows: Vec<&[f32]> = context.chunks_exact(config.attention.head_dim).collect();
+            let rows = &rows[1..];
+            let x = &inputs[layer][at * dim..(at + 1) * dim];
+            let mut out = vec![0.0; dim];
+            attention(&tiny, &handed, layer).draft_over(x, last, rows, &mut out, None);
+            let want = reference.floats(&format!("attn.{layer}.output"));
+            let want = &want[at * dim..(at + 1) * dim];
+            assert_close(&out, want, 1e-6, &format!("layer {layer} at {at}"));
+        }
+    }
+}
+
 /// Asserts each layer's outputs are within `tolerance` of the reference's, and the picks and
 /// candidates are the reference's.
 fn assert_matches_the_reference(run: &Run, config: &Config, tolerance: f32) {

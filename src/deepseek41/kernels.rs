@@ -187,6 +187,7 @@ pub struct Kernels<'g> {
     attend_part: CudaFunction,
     attend_merge: CudaFunction,
     store_window: CudaFunction,
+    add_likeliest: CudaFunction,
     fp4_rows: CudaFunction,
     pool_groups: CudaFunction,
     candidate_pick: CudaFunction,
@@ -317,6 +318,7 @@ impl<'g> Kernels<'g> {
             attend_part: load("attend_part")?,
             attend_merge: load("attend_merge")?,
             store_window: load("store_window")?,
+            add_likeliest: load("add_likeliest")?,
             fp4_rows: load("fp4_rows")?,
             pool_groups: load("pool_groups")?,
             candidate_pick: load("candidate_pick")?,
@@ -1120,6 +1122,38 @@ impl<'g> Kernels<'g> {
         }
         self.gpu.timed(c"store_window", 0, || {
             // SAFETY: a thread copies a float of one of the chunk's last keys to its ring slot.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })
+    }
+
+    /// Adds `bias` to `row`, then writes to `best` the index of the row's largest float, the
+    /// first of equals.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When the two differ in length.
+    pub fn add_likeliest(
+        &self,
+        row: &mut CudaViewMut<f32>,
+        bias: &CudaSlice<f32>,
+        best: &mut CudaSlice<u32>,
+    ) -> Result<(), GpuError> {
+        assert_eq!(row.len(), bias.len(), "as long");
+        let n = int(row.len());
+        let mut launch = self.gpu.launcher(&self.add_likeliest);
+        launch.arg(row).arg(bias).arg(&n).arg(best);
+        let config = LaunchConfig {
+            grid_dim: (1, 1, 1),
+            block_dim: (THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        self.gpu.timed(c"add_likeliest", 0, || {
+            // SAFETY: one block adds within both rows, then writes the one index of `best`.
             unsafe { launch.launch(config) }?;
             Ok(())
         })

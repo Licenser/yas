@@ -14,13 +14,16 @@ use std::{fs, io};
 use tracing_subscriber::EnvFilter;
 use yas::deepseek41::config::{Config, ConfigError};
 use yas::deepseek41::load::LoadError;
+use yas::deepseek41::model::draft::{DraftError, Drafter, Drafting, Verify, vocabulary};
 use yas::deepseek41::model::{Model, PASS, gpu_context};
 use yas::deepseek41::profile::{Profile, ProfileError};
 use yas::gguf::{Gguf, GgufError};
 use yas::gpu::{Gpu, GpuError};
 use yas::openai::{Content, Message, Thinking};
 use yas::prompt::{PromptError, Prompter, PrompterError};
-use yas::replay::{Logits, Replay, from_bytes, greedy, replay, to_bytes};
+use yas::replay::{
+    Logits, Replay, from_bytes, greedy, greedy_drafted, replay, replay_drafted, to_bytes,
+};
 use yas::threads::{self, ThreadsError};
 use yas::tokenizer::{Tokenizer, TokenizerError};
 use yas::tokens::{TokenCount, TokenId};
@@ -60,6 +63,17 @@ struct Cli {
     /// Times versions A and B of the code in turn, after comparing their logits.
     #[arg(long)]
     ab: bool,
+    /// A drafter's GGUF file: the answer is decoded with its drafts.
+    #[arg(long)]
+    drafter: Option<PathBuf>,
+    /// The CUDA ordinal of the GPU that holds the drafter's dense weights and hot experts; the
+    /// first of `--gpu` when not given.
+    #[arg(long)]
+    draft_card: Option<usize>,
+    /// The rules timed in turn after plain decoding, each telling how many drafts a step reads:
+    /// fixed:<drafts>, sure:<chance from 0 to 1> or gated:<drafts kept>:<chance>.
+    #[arg(long, value_delimiter = ',', default_value = Verify::DEFAULT)]
+    drafts: Vec<Verify>,
 }
 
 /// Why the benchmark did not run.
@@ -91,6 +105,8 @@ enum BenchError {
     },
     #[error("{0} does not hold whole tokens")]
     Answer(PathBuf),
+    #[error("cannot load the drafter: {0}")]
+    Draft(#[from] DraftError),
 }
 
 fn main() -> ExitCode {
@@ -148,6 +164,28 @@ fn run(cli: &Cli) -> Result<(), BenchError> {
             .map(|&o| Gpu::new(o))
             .collect::<Result<_, _>>()?,
     };
+    // The drafter loads first, so the backbone places its experts in the room it leaves.
+    let draft_gguf = cli.drafter.as_deref().map(Gguf::open).transpose()?;
+    // The drafter's card is the first GPU unless named; a GPU outside `--gpu` is the drafter's.
+    let shared = |ordinal: usize| cli.gpus.iter().position(|o| *o == ordinal);
+    let own_card = match cli.draft_card {
+        Some(ordinal) if draft_gguf.is_some() && shared(ordinal).is_none() => {
+            Some(Gpu::new(ordinal)?)
+        }
+        _ => None,
+    };
+    let card = own_card
+        .as_ref()
+        .unwrap_or(&gpus[cli.draft_card.and_then(shared).unwrap_or(0)]);
+    let drafter = match &draft_gguf {
+        Some(draft_gguf) => {
+            let vocab = vocabulary(&gguf);
+            let drafter = Drafter::load_on(draft_gguf, &config, vocab, placing.as_ref(), card)?;
+            println!("drafter on GPU {}", card.ordinal());
+            Some(drafter)
+        }
+        None => None,
+    };
     let readers = Readers::default();
     let mut model = Model::load(&gguf, config, &gpus, readers, PASS, placing.as_ref())?;
     threads::pin(threads::ENGINE_CPU);
@@ -202,7 +240,58 @@ fn run(cli: &Cli) -> Result<(), BenchError> {
         1000.0 * repeats / ms,
         f64::from(agreed) / repeats
     );
+    for verify in drafter.iter().flat_map(|_| &cli.drafts) {
+        let drafter = drafter.as_ref().expect("rules with a drafter");
+        drafted(
+            &model, drafter, *verify, cli.repeat, &prompt, &answer, context,
+        );
+    }
     Ok(())
+}
+
+/// Replays `answer` to `prompt` `repeats` times through `drafter`'s drafts, as many a step as
+/// `verify` reads, and prints its speeds and counts, then
+/// decodes greedily with drafts and tells where that answer first parts from `answer`.
+fn drafted(
+    model: &Model,
+    drafter: &Drafter,
+    verify: Verify,
+    repeats: usize,
+    prompt: &[TokenId],
+    answer: &[TokenId],
+    context: TokenCount,
+) {
+    let (mut ms, mut kept, mut drafts) = (0.0, 0, 0);
+    for repeat in 1..=repeats {
+        let mut drafting = Drafting::new(drafter, verify, context);
+        let replayed = replay_drafted(model, drafter, &mut drafting, prompt, answer);
+        let (read, per_token) = (speed(prompt.len(), replayed.prompt), per_token(&replayed));
+        let counts = drafting.counts();
+        println!(
+            "repeat {repeat}: prompt at {read:.1} tok/s; decode of {} tokens at {per_token:.2} ms a token ({:.1} tok/s) in {} steps, {} drafted, {} kept",
+            replayed.steps.len(),
+            1000.0 / per_token,
+            counts.steps,
+            counts.drafted,
+            counts.kept,
+        );
+        (ms, kept, drafts) = (ms + per_token, kept + counts.kept, drafts + counts.drafted);
+    }
+    let repeats = repeats.max(1) as f64;
+    println!(
+        "mean with {verify:?}: decode at {:.2} ms a token ({:.1} tok/s), {:.1} drafted, {:.1} kept",
+        ms / repeats,
+        1000.0 * repeats / ms,
+        drafts as f64 / repeats,
+        kept as f64 / repeats,
+    );
+    let count = TokenCount(u32::try_from(answer.len()).expect("answers fit in u32"));
+    let mut drafting = Drafting::new(drafter, verify, context);
+    let decoded = greedy_drafted(model, drafter, &mut drafting, prompt, count);
+    match decoded.iter().zip(answer).position(|(a, b)| a != b) {
+        None => println!("greedy with drafts: the answer's {} tokens", answer.len()),
+        Some(at) => println!("greedy with drafts: parts from the answer at token {at}"),
+    }
 }
 
 /// Times versions A and B of the code on the same answer, `pairs` pairs of replays, after replays

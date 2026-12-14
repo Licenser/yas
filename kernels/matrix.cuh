@@ -1349,6 +1349,71 @@ struct Iq2SLevels {
         }
     }
 };
+
+// Most tokens a launch of the few-token int8 kernels multiplies.
+constexpr int FEW_TOKENS = 8;
+
+// Block of `Levels::ROWS` warps, a warp per row: as `single_products`, for the `count` int8 rows of `x`, at most
+// `FEW_TOKENS`, a token's outputs after another's. Each lane decodes its 64 columns once a step for all the tokens.
+template <typename Levels>
+__device__ __forceinline__ void few_products(const typename Levels::Block* w, const uint8_t* x, float* out, int rows,
+                                             int cols, int count) {
+    constexpr int SCALE = Levels::SCALE, SCALES = 64 / SCALE;
+    const int row = blockIdx.x * Levels::ROWS + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (row >= rows) {
+        return;
+    }
+    const typename Levels::Block* blocks = w + static_cast<size_t>(row) * (cols / Levels::VALUES);
+    const size_t row_bytes = cols + cols / 32 * 2 * sizeof(float);
+    float sums[FEW_TOKENS] = {};
+    for (int col = 64 * lane; col < cols; col += 64 * 32) {
+        int q[16];
+        float d[SCALES], m[SCALES];
+        Levels::decode(blocks, col, q, d, m);
+#pragma unroll
+        for (int t = 0; t < FEW_TOKENS; ++t) {
+            if (t < count) {
+                const uint8_t* token = x + t * row_bytes;
+                const float* x_scales = reinterpret_cast<const float*>(token + cols);
+                const float* x_sums = x_scales + cols / 32;
+                // The token's 64 levels from `col`, 16-aligned as `col` and a row's bytes are multiples of 16.
+                const int4* quads = reinterpret_cast<const int4*>(token + col);
+                int levels[16];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int4 quad = quads[i];
+                    levels[4 * i] = quad.x;
+                    levels[4 * i + 1] = quad.y;
+                    levels[4 * i + 2] = quad.z;
+                    levels[4 * i + 3] = quad.w;
+                }
+#pragma unroll
+                for (int h = 0; h < SCALES; ++h) {
+                    int dot = 0;
+#pragma unroll
+                    for (int k = 0; k < SCALE / 4; ++k) {
+                        dot = __dp4a(q[h * SCALE / 4 + k], levels[h * SCALE / 4 + k], dot);
+                    }
+                    const int group = (col + h * SCALE) / 32;
+                    sums[t] = fmaf(static_cast<float>(dot) * x_scales[group], d[h], sums[t]);
+                    if constexpr (Levels::MINIMUMS) {
+                        sums[t] = fmaf(-x_sums[group], m[h], sums[t]);
+                    }
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < FEW_TOKENS; ++t) {
+        if (t < count) {
+            const float sum = warp_sum(sums[t]);
+            if (lane == 0) {
+                out[static_cast<size_t>(t) * rows + row] = sum;
+            }
+        }
+    }
+}
+
 // Block (`Arch::ROWS` rows, `TOKENS` tokens) of 8 warps: the products of the matrix's rows with the tokens'
 // int8 rows in `x`, the rows `x_rows` names when given, over the steps of 128 columns from `first_step` to
 // `last_step`, into `out`, a token's outputs after another's. Each pair of
@@ -1551,6 +1616,26 @@ struct OneRow {
         __builtin_assume(__isGlobal(w));                                                                         \
         single_products<Levels>(static_cast<const Levels::Block*>(w), x, out, rows, cols, block - first);        \
     }
+
+// The few-token kernel: `tokens` rows of `x`, at most `FEW_TOKENS`.
+#define FEW_PRODUCTS(name, Levels)                                                                               \
+    extern "C" __global__ void __launch_bounds__(Levels::ROWS * 32)                                              \
+        int8_##name##_8(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols, int tokens) {  \
+        few_products<Levels>(w, x, out, rows, cols, tokens);                                                     \
+    }
+
+FEW_PRODUCTS(iq2_xxs, Iq2XxsLevels)
+FEW_PRODUCTS(iq2_xs, Iq2XsLevels)
+FEW_PRODUCTS(iq1_m, Iq1MLevels)
+FEW_PRODUCTS(q4_k, Q4KLevels)
+FEW_PRODUCTS(q5_k, Q5KLevels)
+FEW_PRODUCTS(q6_k, Q6KLevels)
+FEW_PRODUCTS(q8_0, Q8_0Levels)
+FEW_PRODUCTS(mxfp4, Mxfp4Levels)
+FEW_PRODUCTS(iq3_xxs, Iq3XxsLevels)
+FEW_PRODUCTS(iq1_s, Iq1SLevels)
+FEW_PRODUCTS(iq3_s, Iq3SLevels)
+FEW_PRODUCTS(iq2_s, Iq2SLevels)
 
 SINGLE_PRODUCTS(iq2_xxs, Iq2XxsLevels)
 SINGLE_PRODUCTS(iq2_xs, Iq2XsLevels)

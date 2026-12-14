@@ -10,6 +10,7 @@ use crate::deepseek41::config::{self, Config, EngramSizes};
 use crate::deepseek41::engram::{Engram, EngramWeights};
 use crate::deepseek41::hyper::HyperConnection;
 use crate::deepseek41::indexer::{IndexerWeights, KeyWeights};
+use crate::deepseek41::model::draft::{Correction, DraftWeights, FlyWeights, Fusion};
 use crate::deepseek41::moe::{Expert, Moe, Router};
 use crate::gguf::{GgmlType, Gguf, Metadata, MetadataError, TensorRef};
 use crate::gpu::GpuError;
@@ -177,7 +178,7 @@ impl<'a> Loader<'a> {
             sinks: self.floats(&name("attn_sinks"), &[sizes.heads])?,
         };
         let (compressor, indexer) = match config.layers[layer].attention {
-            config::Attention::Window => (None, None),
+            config::Attention::Window | config::Attention::Handed => (None, None),
             config::Attention::Compressed {
                 ratio,
                 compresses,
@@ -327,6 +328,78 @@ impl<'a> Loader<'a> {
             sizes,
         );
         Ok(Moe::new(router, experts.collect(), shared))
+    }
+
+    /// What a drafter's stages share around their blocks: they read the inputs of `targets` of the
+    /// backbone's layers and give logits over `vocab` tokens.
+    ///
+    /// # Errors
+    ///
+    /// [`LoadError`] naming the tensor at fault.
+    pub fn draft(&self, targets: usize, vocab: usize) -> Result<DraftWeights<'a>, LoadError> {
+        let dim = self.config.dim;
+        let embed = "markov_w1.weight";
+        let rank = count(self.get(embed)?.shape.dims().first().copied().unwrap_or(0));
+        Ok(DraftWeights {
+            main: self.weights("fc.weight", targets * dim, dim)?,
+            main_norm: self.floats("enc.output_norm.weight", &[dim])?,
+            norm: self.floats("output_norm.weight", &[dim])?,
+            markov_embed: self.weights(embed, rank, vocab)?,
+            markov_head: self.weights("markov_w2.weight", rank, vocab)?,
+            confidence: self.floats("conf_proj.weight", &[dim + rank, 1])?,
+        })
+    }
+
+    /// What `DFly2` adds around its stages: the anchor's fusion with the backbone's last row, the
+    /// norm after the stages, and the correction.
+    ///
+    /// # Errors
+    ///
+    /// [`LoadError`] naming the tensor at fault.
+    pub fn fly(&self) -> Result<FlyWeights<'a>, LoadError> {
+        let (dim, sizes) = (self.config.dim, &self.config.attention);
+        let (heads, head_dim) = (sizes.heads, sizes.head_dim);
+        let width = heads * head_dim;
+        let corr = |part: &str| format!("corr.{part}.weight");
+        let slots = count(self.get(&corr("block_rel_bias"))?.shape.dims()[0]);
+        let correction = Correction {
+            hidden_norm: self.floats(&corr("hidden_norm"), &[dim])?,
+            embed_norm: self.floats(&corr("embed_norm"), &[dim])?,
+            gate: self.weights(&corr("ffn_gate"), 2 * dim, dim)?,
+            up: self.weights(&corr("ffn_up"), 2 * dim, dim)?,
+            down: self.weights(&corr("ffn_down"), dim, dim)?,
+            q_a: self.weights(&corr("attn_q_a"), 2 * dim, sizes.q_rank)?,
+            q_norm: self.floats(&corr("attn_q_a_norm"), &[sizes.q_rank])?,
+            q_b: self.weights(&corr("attn_q_b"), sizes.q_rank, width)?,
+            kv: self.weights(&corr("attn_kv"), 2 * dim, head_dim)?,
+            kv_norm: self.floats(&corr("attn_kv_a_norm"), &[head_dim])?,
+            sinks: self.floats(&corr("attn_sinks"), &[heads])?,
+            block_sinks: self.floats(&corr("block_sinks"), &[heads])?,
+            distance_bias: self.floats(&corr("block_rel_bias"), &[slots, heads])?,
+            block_gate: self.weights(&corr("block_gate"), 2 * dim, heads)?,
+            gate_bias: self.floats(&corr("block_gate_bias"), &[slots, heads])?,
+            out_a: self.stacked_weights(
+                &corr("attn_output_a"),
+                width / sizes.out_groups,
+                sizes.out_rank,
+                sizes.out_groups,
+            )?,
+            out_b: self.weights(
+                &corr("attn_output_b"),
+                sizes.out_groups * sizes.out_rank,
+                dim,
+            )?,
+        };
+        Ok(FlyWeights {
+            fusion: Fusion {
+                project: self.weights("fusion.eh_proj.weight", 2 * dim, dim)?,
+                embed_norm: self.floats("fusion.enorm.weight", &[dim])?,
+                hidden_norm: self.floats("fusion.hnorm.weight", &[dim])?,
+                gate: self.floats("fusion.gate.weight", &[dim])?,
+            },
+            norm: self.floats("output_norm.weight", &[dim])?,
+            correction,
+        })
     }
 
     /// How the engram hashes n-grams, when the model has one.
@@ -586,6 +659,8 @@ impl<'a> Loader<'a> {
         Ok(matrices.into_iter().map(Weights::Mapped).collect())
     }
 
+    /// The `count` matrices stacked in `name`, or laid flat in it as one matrix of all their rows,
+    /// the first's first.
     fn stack(
         &self,
         name: &str,
@@ -593,8 +668,12 @@ impl<'a> Loader<'a> {
         rows: usize,
         count: usize,
     ) -> Result<Vec<Matrix<'a>>, LoadError> {
-        let tensor = self.shaped(name, &[cols, rows, count])?;
-        Matrix::stack(tensor.kind, tensor.shape.dims(), tensor.bytes).map_err(undecodable(name))
+        let dims = [cols, rows, count].map(width);
+        let tensor = match self.shaped(name, &[cols, rows * count]) {
+            Ok(flat) => flat,
+            Err(_) => self.shaped(name, &[cols, rows, count])?,
+        };
+        Matrix::stack(tensor.kind, &dims, tensor.bytes).map_err(undecodable(name))
     }
 
     /// Tensor `name`'s values decoded to f32, innermost dimension first.

@@ -1,9 +1,13 @@
 use super::{
-    Conversation, ENDS, Event, Job, Learned, LearnedError, Reply, START, Trailer, answer, serve,
+    Conversation, ENDS, Event, Job, Learned, LearnedError, Next, Reply, Rest, START, Test, Tested,
+    Trailer, answer, next, position, room, serve,
 };
 use crate::calls::CallLog;
 use crate::deepseek41::fixture::Reference;
 use crate::deepseek41::model::Model as DeepSeek;
+use crate::deepseek41::model::draft::{
+    Breaker, DraftCounts, Drafter, Drafting, Due, Trial, Verify,
+};
 use crate::deepseek41::moe::{Picks, SINGLE};
 use crate::deepseek41::profile::Profile;
 use crate::model::Model;
@@ -17,7 +21,9 @@ use proptest::prelude::*;
 use serde_json::json;
 use std::fs;
 use std::slice;
-use std::sync::mpsc::sync_channel;
+use std::sync::mpsc::{TrySendError, channel, sync_channel};
+use std::thread;
+use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 /// Every event sent so far.
@@ -80,15 +86,24 @@ fn served(model: &mut Model, jobs: Vec<Job>) {
         sender.send(job).unwrap();
     }
     drop(sender);
-    serve(queue, model, &TOKENIZER, CONTEXT, None, None, |_, _| {});
+    serve(
+        queue,
+        model,
+        &TOKENIZER,
+        CONTEXT,
+        None,
+        None,
+        None,
+        |_, _| {},
+    );
 }
 
 /// The events of a job that asks for up to `most` tokens after `prompt`, answered in a
 /// conversation of its own; the picks it counted are taken.
 fn alone(model: &mut Model, prompt: Vec<TokenId>, most: u32) -> Vec<Event> {
     let (job, events) = asking(prompt, most);
-    let mut fresh = Conversation::new(model);
-    answer(job, model, &mut fresh, &TOKENIZER, CONTEXT, None);
+    let mut fresh = Conversation::new(model, None);
+    answer(job, model, &mut fresh, &TOKENIZER, CONTEXT, None, None);
     let _ = model.take_picks();
     sent(events)
 }
@@ -125,6 +140,7 @@ fn each_answer_is_told_with_what_it_came_to() {
         CONTEXT,
         None,
         None,
+        None,
         |answered, _| {
             let Measured {
                 prompt,
@@ -132,6 +148,7 @@ fn each_answer_is_told_with_what_it_came_to() {
                 read,
                 decode,
                 finish,
+                ..
             } = answered.into();
             let tokens = [read, decode].map(|stretch| stretch.map(|stretch| stretch.tokens.0));
             let sampled = finish.map(|(_, sampled)| sampled.0);
@@ -174,6 +191,7 @@ fn each_answer_is_logged_with_what_the_model_holds() {
         CONTEXT,
         None,
         Some(log),
+        None,
         |_, _| {},
     );
     let lines: Vec<serde_json::Value> = (fs::read_to_string(&path).unwrap().lines())
@@ -327,10 +345,17 @@ fn bits(logits: &[f32]) -> Vec<u32> {
 /// How many tokens of a prompt its sequence held, and where its read marked a trailer's start.
 type Read = (usize, Option<Position>);
 
-/// Has one conversation of `model` read the prompts of `steps` in turn and gives how each was
-/// read: from a start of the prompt its sequence held, on to a new sequence's logits.
-fn follows(model: &Model, steps: &[Step]) -> Result<Vec<Read>, TestCaseError> {
-    let mut conversation = Conversation::new(model);
+/// Has one conversation of `model` read the prompts of `steps` in turn, its answers decoded with
+/// the drafts of `drafter`, and gives how each was read: from a start of the prompt its sequence
+/// held, on to a new sequence's logits.
+fn follows(
+    model: &Model,
+    drafter: Option<&Drafter>,
+    steps: &[Step],
+) -> Result<Vec<Read>, TestCaseError> {
+    let drafts =
+        drafter.map(|drafter| (drafter, Drafting::new(drafter, Verify::Fixed(3), CONTEXT)));
+    let mut conversation = Conversation::new(model, drafts);
     let (mut before, mut reads) = (0, Vec::new());
     for (kept, tail, answer) in steps {
         let read = &conversation.read;
@@ -353,6 +378,7 @@ fn follows(model: &Model, steps: &[Step]) -> Result<Vec<Read>, TestCaseError> {
         for token in answer {
             conversation.feed(slice::from_ref(token), model, marks);
         }
+        conversation.settle(model, DraftCounts::default());
         before = prompt.len();
         reads.push((held, marks.trailer));
     }
@@ -365,13 +391,44 @@ fn whole(helds: &[usize]) -> Vec<Read> {
 }
 
 /// Whatever prompts follow one another in a conversation, each is answered as in a new sequence:
-/// a kept sequence, its marks and their logits change no logits. A prompt that parts from the
-/// conversation is read from the latest mark it shares, and one that ends at a mark reads nothing.
-/// Only a conversation whose prompts hold a trailer has them marked in front of it.
+/// a kept sequence, its marks and their logits change no logits, nor do answers decoded with
+/// drafts. A prompt that parts from the conversation is read from the latest mark it shares, and
+/// one that ends at a mark reads nothing. Only a conversation whose prompts hold a trailer has
+/// them marked in front of it.
 #[test]
 fn a_kept_conversation_reads_each_prompt_as_a_new_sequence_would() {
-    let tiny = Reference::open("tiny.gguf");
+    let (tiny, draft) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
     let model = host(&tiny);
+    let config = tiny.config();
+    let drafter = Drafter::load(
+        draft.gguf(),
+        &config,
+        deepseek(&model).vocab(),
+        Readers::default(),
+        None,
+    );
+    let drafter = drafter.unwrap();
+    for drafter in [None, Some(&drafter)] {
+        follows_each(&model, drafter);
+    }
+    let kept = prop_oneof![
+        Just(Kept::Prompt),
+        Just(Kept::All),
+        (0..12_usize).prop_map(Kept::Start)
+    ];
+    // Few token values, an answer's end and a control token among them, so prompts share starts
+    // and hold trailers by chance too.
+    let some = |most| vec((1..5_u32).prop_map(TokenId), 0..most);
+    let steps = vec((kept, some(4), some(3)), 2..5);
+    proptest!(ProptestConfig::with_cases(3), |(steps in steps, drafted: bool)| {
+        follows(&model, drafted.then_some(&drafter), &steps)?;
+    });
+}
+
+/// The prompts of `a_kept_conversation_reads_each_prompt_as_a_new_sequence_would`, read by a
+/// conversation of `model` whose answers `drafter` drafts.
+fn follows_each(model: &Model, drafter: Option<&Drafter>) {
+    let follows = |steps: &[Step]| follows(model, drafter, steps);
     let tokens = |ids: std::ops::Range<u32>| ids.map(TokenId).collect::<Vec<_>>();
     let none = Vec::new;
     // Each prompt goes on without the trailer before; then the third again, and the third with
@@ -392,7 +449,7 @@ fn a_kept_conversation_reads_each_prompt_as_a_new_sequence_would() {
         (15, marked(12)),
         (7, None),
     ];
-    assert_eq!(follows(&model, &trailers).unwrap(), reads);
+    assert_eq!(follows(&trailers).unwrap(), reads);
     // The prompt again after an answer of three tokens, two prompts that go on, one that parts in
     // the last message, and the first again.
     let parting = [
@@ -403,10 +460,7 @@ fn a_kept_conversation_reads_each_prompt_as_a_new_sequence_would() {
         (Kept::Start(4), tokens(20..21), none()),
         (Kept::Start(2), none(), none()),
     ];
-    assert_eq!(
-        follows(&model, &parting).unwrap(),
-        whole(&[0, 2, 2, 3, 3, 2])
-    );
+    assert_eq!(follows(&parting).unwrap(), whole(&[0, 2, 2, 3, 3, 2]));
     // A fourth mark takes the first one's place: the third prompt again, then the first.
     let many = [
         (Kept::All, tokens(2..3), none()),
@@ -416,18 +470,7 @@ fn a_kept_conversation_reads_each_prompt_as_a_new_sequence_would() {
         (Kept::Start(3), none(), none()),
         (Kept::Start(1), none(), none()),
     ];
-    assert_eq!(follows(&model, &many).unwrap(), whole(&[0, 1, 2, 3, 3, 0]));
-    let kept = prop_oneof![
-        Just(Kept::Prompt),
-        Just(Kept::All),
-        (0..12_usize).prop_map(Kept::Start)
-    ];
-    // Few token values, an answer's end and a control token among them, so prompts share starts
-    // and hold trailers by chance too.
-    let some = |most| vec((1..5_u32).prop_map(TokenId), 0..most);
-    proptest!(ProptestConfig::with_cases(3), |(steps in vec((kept, some(4), some(3)), 2..5))| {
-        follows(&model, &steps)?;
-    });
+    assert_eq!(follows(&many).unwrap(), whole(&[0, 1, 2, 3, 3, 0]));
 }
 
 /// A prompt that ends at a mark whose logits are gone has a token left to read.
@@ -436,7 +479,7 @@ fn a_prompt_that_ends_at_a_mark_without_its_logits_is_read_from_before_it() {
     let tiny = Reference::open("tiny.gguf");
     let model = host(&tiny);
     let prompt: Vec<TokenId> = (2..7).map(TokenId).collect();
-    let mut conversation = Conversation::new(&model);
+    let mut conversation = Conversation::new(&model, None);
     let (_, marks) = conversation.resume(&prompt, &model, &TOKENIZER);
     let first = conversation.feed(&prompt, &model, marks);
     conversation.marked.clear();
@@ -445,6 +488,52 @@ fn a_prompt_that_ends_at_a_mark_without_its_logits_is_read_from_before_it() {
     assert!(held < prompt.len(), "{held}");
     let again = conversation.feed(&prompt[held..], &model, marks);
     assert_eq!(bits(&again), bits(&first));
+}
+
+/// An answer's draft counts are those its decoding added to the conversation's: the counts of two
+/// answers in turn, each of which read drafts, add up to the conversation's, field by field.
+#[test]
+fn an_answers_draft_counts_are_those_its_decoding_added() {
+    let (tiny, draft) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
+    let model = host(&tiny);
+    let config = tiny.config();
+    let drafter = Drafter::load(
+        draft.gguf(),
+        &config,
+        deepseek(&model).vocab(),
+        Readers::default(),
+        None,
+    );
+    let drafter = drafter.unwrap();
+    let drafting = Drafting::new(&drafter, Verify::Fixed(3), CONTEXT);
+    let mut conversation = Conversation::new(&model, Some((&drafter, drafting)));
+    let tokens = |ids: std::ops::Range<u32>| ids.map(TokenId).collect::<Vec<_>>();
+    // Each turn's message goes on after the conversation, the answer before it included.
+    let turns = [
+        (tokens(3..6), tokens(6..9)),
+        (tokens(9..11), tokens(11..14)),
+    ];
+    let [first, second] = turns.map(|(message, answer)| {
+        let prompt = [&conversation.read[..], &message[..]].concat();
+        let (held, marks) = conversation.resume(&prompt, &model, &TOKENIZER);
+        let before = conversation.counts();
+        conversation.feed(&prompt[held.0 as usize..], &model, marks);
+        for token in &answer {
+            conversation.feed(slice::from_ref(token), &model, marks);
+        }
+        conversation.settle(&model, before)
+    });
+    assert!(
+        first.read > 0 && second.read > 0,
+        "drafts read in each answer: {first:?} {second:?}"
+    );
+    let sum = DraftCounts {
+        steps: first.steps + second.steps,
+        read: first.read + second.read,
+        drafted: first.drafted + second.drafted,
+        kept: first.kept + second.kept,
+    };
+    assert_eq!(sum, conversation.counts());
 }
 
 /// A prompt that parts within the prompt before it shows whether the conversation's prompts hold
@@ -457,7 +546,7 @@ fn where_a_prompt_parts_shows_whether_prompts_hold_a_trailer() {
     let [first, second, _] = trailed();
     let read = [&first[..], &ids(&[30])].concat();
     let shown = |known: Option<Trailer>, prompt: &[TokenId]| {
-        let mut conversation = Conversation::new(&model);
+        let mut conversation = Conversation::new(&model, None);
         conversation.read.clone_from(&read);
         conversation.marked.push((Position(5), Vec::new()));
         conversation.trailer = known;
@@ -680,8 +769,10 @@ fn each_answers_picks_are_in_the_learned_profiles_file() {
     let path = dir.path().join("learned.bin");
     let (mut learned, _) = Learned::open(&path, None, experts).unwrap();
     let (unlearned, _events) = job();
-    let mut fresh = Conversation::new(&model);
-    answer(unlearned, &mut model, &mut fresh, &TOKENIZER, context, None);
+    let mut fresh = Conversation::new(&model, None);
+    answer(
+        unlearned, &mut model, &mut fresh, &TOKENIZER, context, None, None,
+    );
     let picks = model.take_picks();
     assert!(picks.iter().flatten().any(|picks| *picks != Picks(0)));
     let mut learnt = profile(&[], experts);
@@ -693,9 +784,11 @@ fn each_answers_picks_are_in_the_learned_profiles_file() {
         assert_eq!(written, learnt);
     };
     let (alone, _events) = job();
-    let mut fresh = Conversation::new(&model);
+    let mut fresh = Conversation::new(&model, None);
     let learning = Some(&mut learned);
-    answer(alone, &mut model, &mut fresh, &TOKENIZER, context, learning);
+    answer(
+        alone, &mut model, &mut fresh, &TOKENIZER, context, learning, None,
+    );
     answered();
     let (jobs, queue) = sync_channel(1);
     let (queued, _events) = job();
@@ -707,6 +800,7 @@ fn each_answers_picks_are_in_the_learned_profiles_file() {
         &TOKENIZER,
         context,
         Some(learned),
+        None,
         None,
         |_, _| {},
     );
@@ -738,6 +832,7 @@ fn a_watcher_is_given_the_model_with_the_answers_picks() {
         context,
         Some(learned),
         None,
+        None,
         |_, model| seen.push(model.picked()),
     );
     let [picked] = &seen[..] else {
@@ -748,4 +843,498 @@ fn a_watcher_is_given_the_model_with_the_answers_picks() {
         let all: f64 = shares.iter().sum();
         assert!((all - 1.0).abs() < 1e-9, "layer {layer} shares {all}");
     }
+}
+
+/// A rule that reads every draft of a block, under which counts that read a draft pay.
+const PAYING: Verify = Verify::Gated {
+    least: 0.0,
+    sure: 0.0,
+};
+
+/// A rule that reads every draft of a block, under which no counts pay.
+const FAILING: Verify = Verify::Gated {
+    least: 100.0,
+    sure: 0.0,
+};
+
+/// What an answer of 64 steps that read no drafts counted.
+const UNREAD: DraftCounts = DraftCounts {
+    steps: 64,
+    read: 0,
+    drafted: 0,
+    kept: 0,
+};
+
+/// The tokens of an answer long enough to be judged.
+const JUDGED: TokenCount = TokenCount(64);
+
+/// The tiny model's drafter.
+fn spark<'a>(tiny: &Reference, draft: &'a Reference, model: &Model) -> Drafter<'a> {
+    let config = tiny.config();
+    let drafter = Drafter::load(
+        draft.gguf(),
+        &config,
+        deepseek(model).vocab(),
+        Readers::default(),
+        None,
+    );
+    drafter.unwrap()
+}
+
+/// A breaker under `verify` by `limits`, its drafter in.
+fn breaker(limits: &str, verify: Verify) -> Breaker {
+    Breaker::new(limits.parse().unwrap(), verify).expect("a gated rule")
+}
+
+/// Has `rest`, whose limits send a drafter out after one failed answer, send the drafter of
+/// `drafts` out as the end of an answer of 64 tokens that read no drafts does.
+fn leave(rest: &mut Rest, drafts: &mut (&Drafter, Drafting)) {
+    rest.answered(Some(drafts), UNREAD, JUDGED, Position(0));
+    assert!(drafts.1.ring().is_some(), "the drafting rests");
+}
+
+/// Answers a job that asks for up to `most` tokens after `prompt` in `conversation` of `model`,
+/// whose drafter `rest` weighs; gives its events.
+fn turn(
+    model: &mut Model,
+    conversation: &mut Conversation<'_, '_>,
+    rest: &mut Rest,
+    prompt: Vec<TokenId>,
+    most: u32,
+) -> Vec<Event> {
+    let (job, events) = asking(prompt, most);
+    answer(
+        job,
+        model,
+        conversation,
+        &TOKENIZER,
+        CONTEXT,
+        None,
+        Some(rest),
+    );
+    sent(events)
+}
+
+/// A prompt that goes on after what `conversation` read, with `token`.
+fn after(conversation: &Conversation<'_, '_>, token: u32) -> Vec<TokenId> {
+    [&conversation.read[..], &[TokenId(token)]].concat()
+}
+
+/// Runs the test of `rest` over the ring of `drafts` in `model` to its end, asserting that each
+/// slice makes a step at most; gives how it ended.
+fn tested(rest: &mut Rest, model: &Model, drafts: &mut (&Drafter, Drafting)) -> Tested {
+    let mut steps = 0;
+    for _ in 0..256 {
+        let ended = rest.slice(model, Some(drafts));
+        let now = match (&ended, &rest.test) {
+            (Some(ended), _) => ended.counts.steps,
+            (None, Some(test)) => test.trial.counts().steps,
+            (None, None) => panic!("a test runs until it ends"),
+        };
+        assert!(
+            now <= steps + 1,
+            "a step a slice at most: {steps} then {now}"
+        );
+        steps = now;
+        if let Some(ended) = ended {
+            return ended;
+        }
+    }
+    panic!("a test ends within 256 slices");
+}
+
+/// With a test running, a job that waits comes before the next slice and drops the test
+/// unweighed; with no job waiting a slice is next. Without a test the engine waits for a job.
+/// Once every handle on the engine has gone serving ends, with a test running or not.
+#[test]
+fn a_waiting_job_comes_before_a_slice_and_drops_the_test() {
+    let (tiny, draft) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
+    let model = host(&tiny);
+    let drafter = spark(&tiny, &draft, &model);
+    let mut drafting = Drafting::new(&drafter, FAILING, CONTEXT);
+    drafting.rest(room(&drafter));
+    let ring = drafting.ring().unwrap();
+    let running = || Some(Test::new(Trial::new(&drafter, FAILING, ring, Position(0))));
+    let mut rest = Rest::new(breaker("1:1:64", FAILING));
+    rest.test = running();
+    let before = rest.breaker.clone();
+    let (sender, queue) = sync_channel(2);
+    let (waiting, _events) = job();
+    sender.send(waiting).unwrap();
+    let taken = next(&queue, Some(&mut rest));
+    assert!(
+        matches!(taken, Next::Job(_)),
+        "the job that waits: {taken:?}"
+    );
+    assert!(rest.test.is_none(), "the test dropped");
+    assert_eq!(rest.breaker, before, "the breaker not told");
+    rest.test = running();
+    let taken = next(&queue, Some(&mut rest));
+    assert!(
+        matches!(taken, Next::Slice),
+        "a slice, no job waiting: {taken:?}"
+    );
+    assert!(rest.test.is_some(), "the test runs on");
+    rest.test = None;
+    let (later, _events) = job();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            thread::sleep(Duration::from_millis(20));
+            sender.send(later).unwrap();
+        });
+        let taken = next(&queue, Some(&mut rest));
+        assert!(
+            matches!(taken, Next::Job(_)),
+            "the job sent later: {taken:?}"
+        );
+    });
+    rest.test = running();
+    drop(sender);
+    let taken = next(&queue, Some(&mut rest));
+    assert!(
+        matches!(taken, Next::Closed),
+        "closed, a test running: {taken:?}"
+    );
+    rest.test = None;
+    assert!(
+        matches!(next(&queue, Some(&mut rest)), Next::Closed),
+        "closed"
+    );
+    assert!(
+        matches!(next(&queue, None), Next::Closed),
+        "closed, no breaker"
+    );
+}
+
+/// An answer that sends the drafter out rests the drafting: the answers decoded while it is out
+/// read no drafts, and its ring keeps their tokens after the prompt's last window.
+#[test]
+fn a_drafter_that_leaves_rests_and_its_answers_read_no_drafts() {
+    let (tiny, draft) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
+    let mut model = host(&tiny);
+    let drafter = spark(&tiny, &draft, &model);
+    let drafting = Drafting::new(&drafter, FAILING, CONTEXT);
+    let mut conversation = Conversation::new(&model, Some((&drafter, drafting)));
+    // A first wait longer than the answer, so no test starts.
+    let mut rest = Rest::new(breaker("1:64:64", FAILING));
+    leave(&mut rest, conversation.drafts.as_mut().unwrap());
+    let prompt: Vec<TokenId> = (2..9).map(TokenId).collect();
+    let (job, _events) = asking(prompt.clone(), 6);
+    let rest = Some(&mut rest);
+    let answered = answer(
+        job,
+        &mut model,
+        &mut conversation,
+        &TOKENIZER,
+        CONTEXT,
+        None,
+        rest,
+    );
+    assert_eq!(answered.drafted, TokenCount(0), "drafts read at rest");
+    assert_eq!(conversation.counts().read, 0, "steps that read drafts");
+    let held = conversation.read.len();
+    assert!(held > prompt.len() + 1, "an answer of more tokens than one");
+    let (_, drafting) = conversation.drafts.as_ref().unwrap();
+    let ring = drafting.ring().expect("a ring at rest");
+    let at: Vec<Position> = ring.rows().iter().map(|row| row.at).collect();
+    let window = drafter.reads(usize::MAX);
+    let want: Vec<Position> = (prompt.len() - window..held).map(position).collect();
+    assert_eq!(at, want, "the prompt's last window and the answer's tokens");
+}
+
+/// While the drafter is out, an answer gives the breaker the tokens it decoded past the prompt,
+/// and the answer whose tokens reach the wait starts a test at its start. A job taken
+/// in the middle of a test drops it, so a test starts again at the start of the job's answer: run
+/// to where the ring has no step left, it counts what a trial from there counts.
+#[test]
+fn an_answer_whose_tokens_reach_the_wait_starts_a_test_at_its_start() {
+    let (tiny, draft) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
+    let mut model = host(&tiny);
+    let drafter = spark(&tiny, &draft, &model);
+    let drafting = Drafting::new(&drafter, FAILING, CONTEXT);
+    let mut conversation = Conversation::new(&model, Some((&drafter, drafting)));
+    let mut rest = Rest::new(breaker("1:6:64", FAILING));
+    leave(&mut rest, conversation.drafts.as_mut().unwrap());
+    // A prompt shorter than a window: the ring holds the sequence from its start.
+    let first: Vec<TokenId> = (2..5).map(TokenId).collect();
+    let mut want = rest.breaker.clone();
+    turn(&mut model, &mut conversation, &mut rest, first.clone(), 6);
+    let decoded = conversation.read.len() - first.len();
+    assert_eq!(
+        decoded, 5,
+        "short of the wait, but not with the prompt's tokens"
+    );
+    assert_eq!(want.answered(DraftCounts::default(), TokenCount(5)), None);
+    assert_eq!(rest.breaker, want, "the breaker given the tokens decoded");
+    assert!(rest.test.is_none(), "no test short of the wait");
+    let second = after(&conversation, 9);
+    turn(&mut model, &mut conversation, &mut rest, second, 6);
+    assert!(rest.test.is_some(), "a test once the tokens reach the wait");
+    let ended = rest.slice(&model, conversation.drafts.as_mut());
+    assert!(ended.is_none(), "the test goes on: {ended:?}");
+    let third = after(&conversation, 10);
+    let start = position(third.len());
+    let (sender, queue) = sync_channel(1);
+    let (job, _events) = asking(third, 6);
+    sender.send(job).unwrap();
+    let Next::Job(job) = next(&queue, Some(&mut rest)) else {
+        panic!("the job that waits");
+    };
+    assert!(rest.test.is_none(), "the test dropped");
+    let weighing = Some(&mut rest);
+    answer(
+        job,
+        &mut model,
+        &mut conversation,
+        &TOKENIZER,
+        CONTEXT,
+        None,
+        weighing,
+    );
+    assert!(rest.test.is_some(), "a test again after the job's answer");
+    let got = tested(&mut rest, &model, conversation.drafts.as_mut().unwrap());
+    let (drafter, drafting) = conversation.drafts.as_ref().unwrap();
+    let ring = drafting.ring().unwrap();
+    let mut trial = Trial::new(drafter, FAILING, ring, start);
+    while trial.slice(drafter, deepseek(&model), ring) {}
+    assert_eq!(
+        got.counts,
+        trial.counts(),
+        "the test from the answer's start"
+    );
+    assert!(
+        got.counts.steps > 0 && !got.back,
+        "steps, no verdict: {got:?}"
+    );
+}
+
+/// A test ends with the steps of a verdict, a slice a step once its windows are full, and the
+/// breaker weighs it once: one that does not pay leaves the drafting at rest, its next step
+/// reading no drafts.
+#[test]
+fn a_test_that_does_not_pay_leaves_the_drafting_at_rest() {
+    let (tiny, draft) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
+    let model = host(&tiny);
+    let drafter = spark(&tiny, &draft, &model);
+    let mut drafts = (&drafter, Drafting::new(&drafter, FAILING, CONTEXT));
+    let mut rest = Rest::new(breaker("1:1:64", FAILING));
+    leave(&mut rest, &mut drafts);
+    // Chunks the ring keeps whole, so it holds every token from the sequence's start.
+    let tokens: Vec<TokenId> = (2..22).map(TokenId).collect();
+    let backbone = deepseek(&model);
+    let mut sequence = backbone.sequence();
+    for chunk in tokens.chunks(drafter.reads(usize::MAX)) {
+        drafts.1.read(&drafter, backbone, &mut sequence, chunk);
+    }
+    rest.answered(Some(&mut drafts), UNREAD, TokenCount(1), Position(1));
+    let mut want = rest.breaker.clone();
+    let got = tested(&mut rest, &model, &mut drafts);
+    let steps = (got.counts.steps, got.slices);
+    assert_eq!(steps, (Breaker::TEST, Breaker::TEST), "a slice a step");
+    assert!(
+        !want.tested(got.counts),
+        "a test that does not pay: {got:?}"
+    );
+    assert_eq!((&rest.breaker, got.back), (&want, false), "weighed once");
+    assert!(drafts.1.ring().is_some(), "the drafting rests");
+    let read = drafts.1.counts().read;
+    drafts.1.next(&drafter, backbone, &mut sequence, TokenId(3));
+    assert_eq!(drafts.1.counts().read, read, "no drafts read at rest");
+}
+
+/// Answers come to the same tokens with a breaker as without one, across the drafter leaving, a
+/// test at rest and its coming back: a test that pays ends with the steps of a verdict and wakes
+/// the drafting, and the next answer reads drafts again.
+#[test]
+fn answers_are_the_same_across_leaving_a_test_and_coming_back() {
+    let (tiny, draft) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
+    let mut model = host(&tiny);
+    let drafter = spark(&tiny, &draft, &model);
+    let drafting = Drafting::new(&drafter, PAYING, CONTEXT);
+    let mut conversation = Conversation::new(&model, Some((&drafter, drafting)));
+    let mut rest = Rest::new(breaker("1:1:64", PAYING));
+    let mut turns = Vec::new();
+    let first: Vec<TokenId> = (2..7).map(TokenId).collect();
+    let events = turn(&mut model, &mut conversation, &mut rest, first.clone(), 3);
+    turns.push((first, 3, events));
+    assert!(conversation.counts().read > 0, "drafts read awake");
+    leave(&mut rest, conversation.drafts.as_mut().unwrap());
+    let second = after(&conversation, 9);
+    let events = turn(&mut model, &mut conversation, &mut rest, second.clone(), 20);
+    turns.push((second, 20, events));
+    let got = tested(&mut rest, &model, conversation.drafts.as_mut().unwrap());
+    assert!(
+        got.counts.steps == Breaker::TEST && got.back,
+        "a test that pays: {got:?}"
+    );
+    let read = conversation.counts().read;
+    let third = after(&conversation, 10);
+    let events = turn(&mut model, &mut conversation, &mut rest, third.clone(), 3);
+    turns.push((third, 3, events));
+    assert!(conversation.counts().read > read, "drafts read again");
+    for (prompt, most, events) in turns {
+        let plain = alone(&mut model, prompt.clone(), most);
+        assert_eq!(apart(events).0, apart(plain).0, "{prompt:?}");
+    }
+}
+
+/// The breaker weighs an answer by that answer's own counts: an answer of 64 tokens that read no
+/// drafts sends the drafter out, though the answer before it read drafts that pay.
+#[test]
+fn the_breaker_weighs_an_answer_by_its_own_counts() {
+    let (tiny, draft) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
+    // Room for an answer long enough to be judged.
+    let context = TokenCount(80);
+    let (gguf, config) = (tiny.gguf(), tiny.config());
+    let model = DeepSeek::load(gguf, config, &[], Readers::default(), context, None).unwrap();
+    let mut model = Model::DeepSeek(Box::new(model));
+    let drafter = spark(&tiny, &draft, &model);
+    let drafting = Drafting::new(&drafter, PAYING, context);
+    let mut conversation = Conversation::new(&model, Some((&drafter, drafting)));
+    let mut rest = Rest::new(breaker("1:1:64", PAYING));
+    let (job, _events) = asking((2..5).map(TokenId).collect(), 3);
+    let weighing = Some(&mut rest);
+    answer(
+        job,
+        &mut model,
+        &mut conversation,
+        &TOKENIZER,
+        context,
+        None,
+        weighing,
+    );
+    assert!(conversation.counts().read > 0, "drafts read");
+    assert!(!rest.breaker.out(), "a short answer is not judged");
+    // A drafting at rest: the next answer's steps read no drafts.
+    conversation.drafts.as_mut().unwrap().1.rest(room(&drafter));
+    let prompt = after(&conversation, 9);
+    let (job, _events) = asking(prompt.clone(), 66);
+    let weighing = Some(&mut rest);
+    answer(
+        job,
+        &mut model,
+        &mut conversation,
+        &TOKENIZER,
+        context,
+        None,
+        weighing,
+    );
+    let decoded = conversation.read.len() - prompt.len();
+    assert!(
+        decoded >= JUDGED.0 as usize,
+        "a judged answer: {decoded} tokens"
+    );
+    assert!(
+        rest.breaker.out(),
+        "an answer that read no drafts sends the drafter out"
+    );
+}
+
+/// An answer beside no drafter leaves the breaker as it was, though it is out and would count the
+/// answer's tokens.
+#[test]
+fn a_breaker_beside_no_drafter_stays_as_it_was() {
+    let tiny = Reference::open("tiny.gguf");
+    let mut model = host(&tiny);
+    let mut conversation = Conversation::new(&model, None);
+    let mut rest = Rest::new(breaker("1:64:64", FAILING));
+    assert_eq!(rest.breaker.answered(UNREAD, JUDGED), Some(Due::Leave));
+    let before = rest.breaker.clone();
+    let prompt = (2..7).map(TokenId).collect();
+    turn(&mut model, &mut conversation, &mut rest, prompt, 3);
+    assert_eq!(rest.breaker, before);
+    assert!(rest.test.is_none(), "no test");
+}
+
+/// Serving with a drafter at rest answers each job as without one, a job that waits taking the
+/// place of the test the answer before it started, and ends once every handle on the engine has
+/// gone, with a test running.
+#[test]
+fn serving_with_a_drafter_at_rest_answers_as_without_one() {
+    let (tiny, draft) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
+    let mut model = host(&tiny);
+    let drafter = spark(&tiny, &draft, &model);
+    let mut drafting = Drafting::new(&drafter, FAILING, CONTEXT);
+    drafting.rest(room(&drafter));
+    let mut out = breaker("1:1:64", FAILING);
+    assert_eq!(out.answered(UNREAD, JUDGED), Some(Due::Leave));
+    let prompts: [Vec<TokenId>; 2] = [(2..7), (3..9)].map(|ids| ids.map(TokenId).collect());
+    let (jobs, answers): (Vec<Job>, Vec<_>) = (prompts.iter())
+        .map(|prompt| asking(prompt.clone(), 4))
+        .unzip();
+    let (sender, queue) = sync_channel(jobs.len());
+    for job in jobs {
+        sender.send(job).unwrap();
+    }
+    drop(sender);
+    let drafts = Some((&drafter, drafting, Some(out)));
+    let mut told = 0;
+    serve(
+        queue,
+        &mut model,
+        &TOKENIZER,
+        CONTEXT,
+        None,
+        None,
+        drafts,
+        |_, _| {
+            told += 1;
+        },
+    );
+    assert_eq!(told, 2, "each job answered");
+    for (prompt, events) in prompts.into_iter().zip(answers) {
+        let plain = alone(&mut model, prompt, 4);
+        assert_eq!(apart(sent(events)).0, apart(plain).0);
+    }
+}
+
+/// Serving runs the test an answer started while no job waits, a slice at a time: one that pays
+/// brings the drafter back, so the answer after it reads drafts.
+#[test]
+fn serving_runs_a_test_between_jobs_until_the_drafter_is_back() {
+    let (tiny, draft) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
+    let mut model = host(&tiny);
+    let drafter = spark(&tiny, &draft, &model);
+    let mut drafting = Drafting::new(&drafter, PAYING, CONTEXT);
+    drafting.rest(room(&drafter));
+    let mut out = breaker("1:1:64", PAYING);
+    assert_eq!(out.answered(UNREAD, JUDGED), Some(Due::Leave));
+    // A queue without room hands a job over only to an engine that waits for one, its test ended.
+    let (sender, queue) = sync_channel(0);
+    let (told, counts) = channel();
+    let read = thread::scope(|scope| {
+        let jobs = scope.spawn(move || {
+            let prompt: Vec<TokenId> = (2..7).map(TokenId).collect();
+            [20, 2].map(|most| {
+                let (mut job, _events) = asking(prompt.clone(), most);
+                let mut tries = 0;
+                while let Err(TrySendError::Full(back)) = sender.try_send(job) {
+                    job = back;
+                    tries += 1;
+                    assert!(
+                        tries < 4000,
+                        "the engine waits for a job once its test ended"
+                    );
+                    thread::sleep(Duration::from_millis(1));
+                }
+                counts.recv().unwrap()
+            })
+        });
+        let drafts = Some((&drafter, drafting, Some(out)));
+        serve(
+            queue,
+            &mut model,
+            &TOKENIZER,
+            CONTEXT,
+            None,
+            None,
+            drafts,
+            |answered, _| {
+                told.send(answered.drafted).unwrap();
+            },
+        );
+        jobs.join().unwrap()
+    });
+    assert_eq!(read[0], TokenCount(0), "drafts read at rest");
+    assert!(read[1] > TokenCount(0), "drafts read again: {read:?}");
 }

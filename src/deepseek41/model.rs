@@ -1,6 +1,7 @@
 //! The DeepSeek-V4.1 model: runs a sequence's tokens through every block and gives each the
 //! logits of the token after it.
 
+pub mod draft;
 #[cfg(test)]
 mod tests;
 
@@ -78,7 +79,7 @@ struct OnGpu<'a> {
     norm: Buffer<f32>,
     eps: f32,
     copies: Mutex<Copies<'a>>,
-    /// Per block, its work up to its routes for a single token, captured.
+    /// Per block, its work up to its routes for a pass of a few tokens, captured.
     graphs: Mutex<Vec<Graph>>,
 }
 
@@ -349,9 +350,183 @@ struct Pending {
     coefficients: Buffer<f32>,
 }
 
+impl Pending {
+    /// Adds the output, when it is still to be added, to `streams`; the next block reads them as
+    /// they are then. `norm` is the next block's attention norm.
+    fn add(
+        &mut self,
+        kernels: &Kernels,
+        streams: &mut CudaSlice<f32>,
+        norm: &CudaSlice<f32>,
+        eps: f32,
+    ) -> Result<(), GpuError> {
+        if let Some(output) = self.output.take() {
+            let c = &self.coefficients;
+            expand_and_collapse(kernels, Some(&output), streams, c, norm, eps)?;
+        }
+        Ok(())
+    }
+}
+
+/// What a forward hands out for its last `tokens` tokens: each of `layers`' input after its
+/// engram, averaged over the copies of the token's stream, as the `DSpark` stages read them; and
+/// the compressed positions each of `picks` attended to, as the `DFly2` stages read them.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Taps<'t> {
+    pub layers: &'t [usize],
+    pub picks: &'t [usize],
+    pub tokens: usize,
+}
+
+/// What a tapped forward gives.
+#[derive(Debug)]
+pub struct Tapped {
+    /// The logits after the tokens asked for, a row of [`Model::vocab`] values a token.
+    pub logits: Vec<f32>,
+    /// The rows the head read for those logits: the streams collapsed and normalized.
+    pub normed: Vec<f32>,
+    /// The tapped tokens' inputs, the layers' one after another: a row of `layers × dim` a token.
+    pub hidden: Vec<f32>,
+    /// The tapped tokens' picks: a list a layer of [`Taps::picks`], a token after another.
+    pub picks: Vec<Vec<Vec<usize>>>,
+}
+
+/// A pass's taps as it runs: the streams of its tapped tokens at each tapped layer, and their
+/// picks at each layer whose picks it hands out.
+struct Tapping<'t> {
+    taps: Taps<'t>,
+    streams: Vec<Option<Vec<f32>>>,
+    on_gpu: Vec<(usize, Buffer<f32>)>,
+    picks: Vec<Option<Vec<Vec<usize>>>>,
+}
+
+impl<'t> Tapping<'t> {
+    /// `taps` for a pass whose last `tokens` they take.
+    fn new(taps: Taps<'t>, tokens: usize) -> Self {
+        Self {
+            taps: Taps { tokens, ..taps },
+            streams: taps.layers.iter().map(|_| None).collect(),
+            on_gpu: Vec::new(),
+            picks: taps.picks.iter().map(|_| None).collect(),
+        }
+    }
+
+    /// Whether the pass taps nothing.
+    const fn is_empty(&self) -> bool {
+        self.taps.tokens == 0 || (self.taps.layers.is_empty() && self.taps.picks.is_empty())
+    }
+
+    /// Which of the taps reads `layer`'s input, when one does.
+    fn of(&self, layer: usize) -> Option<usize> {
+        let tapped = (!self.is_empty()).then_some(self.taps.layers)?;
+        tapped.iter().position(|tapped| *tapped == layer)
+    }
+
+    /// The layers whose inputs the pass taps.
+    fn layers(&self) -> &'t [usize] {
+        if self.is_empty() {
+            &[]
+        } else {
+            self.taps.layers
+        }
+    }
+
+    /// Whether the pass hands out no picks.
+    const fn picks_none(&self) -> bool {
+        self.is_empty() || self.taps.picks.is_empty()
+    }
+
+    /// Which of the taps hands out `layer`'s picks, when one does.
+    fn picks_of(&self, layer: usize) -> Option<usize> {
+        let tapped = (!self.is_empty()).then_some(self.taps.picks)?;
+        tapped.iter().position(|tapped| *tapped == layer)
+    }
+
+    /// Takes tap `tap`'s picks from a list a token of the pass.
+    fn take_picks(&mut self, tap: usize, picks: &[Vec<usize>]) {
+        let taken = self.taps.tokens;
+        assert!(taken <= picks.len(), "the layer runs the tapped tokens");
+        self.picks[tap] = Some(picks[picks.len() - taken..].to_vec());
+    }
+
+    /// The tapped tokens' picks, a list a layer of `picks` for each token.
+    fn token_picks(&mut self) -> Vec<Vec<Vec<usize>>> {
+        let layers: Vec<Vec<Vec<usize>>> = (self.picks.iter_mut())
+            .map(|p| p.take().expect("each layer whose picks are tapped runs"))
+            .collect();
+        (0..self.taps.tokens)
+            .map(|token| layers.iter().map(|layer| layer[token].clone()).collect())
+            .collect()
+    }
+
+    /// Takes tap `tap` from the tokens' streams, `width` values a token.
+    fn take(&mut self, tap: usize, streams: &[f32], width: usize) {
+        let taken = self.taps.tokens * width;
+        assert!(taken <= streams.len(), "the layer runs the tapped tokens");
+        self.streams[tap] = Some(streams[streams.len() - taken..].to_vec());
+    }
+
+    /// [`Tapping::take`] from streams on `gpu`, which [`Tapping::download`] then brings over.
+    fn take_on_gpu(
+        &mut self,
+        gpu: &Gpu,
+        tap: usize,
+        streams: &CudaSlice<f32>,
+        width: usize,
+    ) -> Result<(), GpuError> {
+        let taken = self.taps.tokens * width;
+        assert!(taken <= streams.len(), "the layer runs the tapped tokens");
+        self.on_gpu
+            .push((tap, gpu.suffix(streams, streams.len() - taken)?));
+        Ok(())
+    }
+
+    /// Brings the taps taken on `gpu` over.
+    fn download(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
+        for (tap, streams) in self.on_gpu.drain(..) {
+            self.streams[tap] = Some(gpu.download(&streams)?);
+        }
+        Ok(())
+    }
+
+    /// Each tapped token's row: its streams' `copies` copies of `dim` values averaged, at each
+    /// tapped layer in turn.
+    fn hidden(&mut self, copies: usize, dim: usize) -> Vec<f32> {
+        let streams: Vec<Vec<f32>> = (self.streams.iter_mut())
+            .map(Option::take)
+            .map(|s| s.expect("each tapped layer runs"))
+            .collect();
+        let layers = streams.len();
+        if layers == 0 {
+            return Vec::new();
+        }
+        #[expect(clippy::cast_precision_loss, reason = "copies are few")]
+        let count = copies as f32;
+        let mut hidden = vec![0.0; self.taps.tokens * layers * dim];
+        for (token, row) in hidden.chunks_exact_mut(layers * dim).enumerate() {
+            for (tap, row) in streams.iter().zip(row.chunks_exact_mut(dim)) {
+                let token = &tap[token * copies * dim..(token + 1) * copies * dim];
+                for copy in token.chunks_exact(dim) {
+                    row.iter_mut()
+                        .zip(copy)
+                        .for_each(|(row, value)| *row += value);
+                }
+                for value in row {
+                    *value /= count;
+                }
+            }
+        }
+        hidden
+    }
+}
+
 /// Tokens of a pass from which each layer's streamed experts are copied a layer ahead, as nearly
 /// all of them run.
 const PREFETCH_TOKENS: usize = 1024;
+
+/// Passes of up to this many tokens run untracked, through graphs and with the crew awake: a single
+/// token's, and a step's with its drafts.
+const UNTRACKED_TOKENS: usize = 8;
 
 /// The share of a layer's streamed experts copied ahead of it, the hottest by the profile; the
 /// others its routes pick are copied once they are known.
@@ -826,8 +1001,19 @@ pub struct Sequence {
     marks: Vec<Mark>,
 }
 
+impl Sequence {
+    /// The position of the sequence's next token.
+    #[must_use]
+    pub const fn next(&self) -> Position {
+        self.next
+    }
+}
+
 /// How many marks a sequence keeps: its latest.
 const MARKS: usize = 3;
+
+/// The most tokens a pass after a mark reads for [`Model::cut`] to take it back.
+pub const KEPT_TOKENS: usize = 16;
 
 /// What a sequence held between two chunks, with `at` the position of its next token.
 #[derive(Clone, Debug)]
@@ -990,7 +1176,7 @@ impl<'a> Model<'a> {
             routed,
             kept,
         } = copies;
-        if tokens > 1 {
+        if tokens > UNTRACKED_TOKENS {
             gpu.free_spare();
         }
         if tokens >= PREFETCH_TOKENS {
@@ -1183,16 +1369,16 @@ impl<'a> Model<'a> {
         }
     }
 
-    /// Marks where `sequence` stands between two chunks, to go back to. A sequence keeps its
-    /// `MARKS` latest marks, each at a position of its own.
+    /// Marks where `sequence` stands between two chunks, to go back to, and gives whether it made
+    /// a mark there: a sequence keeps its `MARKS` latest marks, each at a position of its own.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot hold the mark; the sequence goes on without it.
-    pub fn mark(&self, sequence: &mut Sequence) -> Result<(), GpuError> {
+    pub fn mark(&self, sequence: &mut Sequence) -> Result<bool, GpuError> {
         let at = sequence.next;
         if sequence.marks.last().is_some_and(|mark| mark.at == at) {
-            return Ok(());
+            return Ok(false);
         }
         // The earliest leaves first: the GPU's room counts `MARKS` of them.
         if sequence.marks.len() == MARKS {
@@ -1205,7 +1391,50 @@ impl<'a> Model<'a> {
             lookback,
             memory,
         });
-        Ok(())
+        Ok(true)
+    }
+
+    /// Takes `sequence` back to `to`, inside the pass it read last after its latest mark, keeping
+    /// what that pass wrote before `to`, without reading `kept`, the tokens from the mark to `to`,
+    /// again; gives whether it could, the sequence left as it is when it could not: a pass of more
+    /// than [`KEPT_TOKENS`] tokens, a mark more than a window back, or keys on the host.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot copy the keys back; the sequence is then of no use.
+    ///
+    /// # Panics
+    ///
+    /// When `to` lies outside the tokens read since the latest mark, or `kept` is not as long as
+    /// the tokens before it.
+    pub fn cut(
+        &self,
+        sequence: &mut Sequence,
+        to: Position,
+        kept: &[TokenId],
+    ) -> Result<bool, GpuError> {
+        let Some(mark) = sequence.marks.last() else {
+            return Ok(false);
+        };
+        assert_eq!(kept.len(), (to.0 - mark.at.0) as usize, "the tokens kept");
+        let positions = (mark.at, to, sequence.next);
+        let memory = &mut sequence.memory;
+        if !memory.cut(&mark.memory, positions, &self.config, self.gpu())? {
+            return Ok(false);
+        }
+        sequence.lookback.clone_from(&mark.lookback);
+        if let Some(ngrams) = &self.ngrams {
+            ngrams.follow(kept, &mut sequence.lookback);
+        }
+        sequence.next = to;
+        Ok(true)
+    }
+
+    /// Drops the latest mark of `sequence` when it stands at `at`.
+    pub fn unmark(&self, sequence: &mut Sequence, at: Position) {
+        if sequence.marks.last().is_some_and(|mark| mark.at == at) {
+            sequence.marks.pop();
+        }
     }
 
     /// Takes `sequence` back to its last mark at or before `to`, without what it read since and
@@ -1315,14 +1544,16 @@ impl<'a> Model<'a> {
         self.blocks.iter().enumerate().map(places).collect()
     }
 
-    /// Runs `tokens` through the blocks on the host, `ahead` more of the prompt after them; gives
-    /// the last one's streams collapsed and normalized for the head.
+    /// Runs `tokens` through the blocks on the host, `ahead` more of the prompt after them, into
+    /// `tapping`; gives the `rows` tokens' streams collapsed and normalized for the head.
     fn run(
         &self,
         tokens: &[TokenId],
         hashes: Option<&Hashes>,
         sequence: &mut Sequence,
         ahead: usize,
+        rows: Rows,
+        tapping: &mut Tapping,
     ) -> Vec<f32> {
         let (dim, copies) = (self.config.dim, self.config.hyper.copies);
         let mut stream = self.embedded(tokens);
@@ -1334,6 +1565,9 @@ impl<'a> Model<'a> {
                 engram.apply(hashes.expect("a model with an engram hashes"), &mut stream);
                 probes::engram_done(block.layer);
             }
+            if let Some(tap) = tapping.of(block.layer) {
+                tapping.take(tap, &stream, copies * dim);
+            }
             pre = block.forward(
                 &mut stream,
                 &pre,
@@ -1342,15 +1576,22 @@ impl<'a> Model<'a> {
                 &mut handoff,
                 &self.config,
             );
+            if let Some(tap) = tapping.picks_of(block.layer) {
+                tapping.take_picks(tap, handoff.picks());
+            }
         }
         head_start(ahead);
-        let last = tokens.len() - 1;
-        let stream = &stream[last * copies * dim..];
-        let pre = &pre[last * copies..];
+        let first = rows.first(tokens.len());
+        let stream = &stream[first * copies * dim..];
+        let pre = &pre[first * copies..];
         collapsed(stream, pre, copies, &self.norm, self.config.norm_eps)
     }
 
     /// [`Model::run`] with the streams on the GPU of `on_gpu`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the pass's tokens and what it hands out"
+    )]
     fn run_on_gpu(
         &self,
         on_gpu: &OnGpu<'a>,
@@ -1358,6 +1599,8 @@ impl<'a> Model<'a> {
         hashes: Option<&Hashes>,
         sequence: &mut Sequence,
         ahead: usize,
+        rows: Rows,
+        tapping: &mut Tapping,
     ) -> Result<Vec<f32>, GpuError> {
         let (kernels, eps) = (&on_gpu.kernels, on_gpu.eps);
         let (dim, width) = (self.config.dim, self.config.hyper.copies * self.config.dim);
@@ -1373,9 +1616,9 @@ impl<'a> Model<'a> {
         let mut next = None;
         let mut copies = on_gpu.copies.lock().unwrap_or_else(PoisonError::into_inner);
         self.keep_for(gpu, tokens.len(), &mut copies)?;
-        // SAFETY: a single token's pass reads kept copies once their markers are reached and
-        // copies only over them.
-        let _untracked = (tokens.len() == 1).then(|| unsafe { gpu.untracked() });
+        // SAFETY: a pass of a few tokens reads kept copies once their markers are reached, copies
+        // only over them, and streams no experts while untracked.
+        let _untracked = (tokens.len() <= UNTRACKED_TOKENS).then(|| unsafe { gpu.untracked() });
         let Copies {
             ahead: buffers,
             routed,
@@ -1383,8 +1626,8 @@ impl<'a> Model<'a> {
         } = &mut *copies;
         let (mut done, lane) = done(copies_kept.as_mut())?;
         let mut looked_up = LookedUp::new(gpu, &self.blocks, hashes, lane);
-        let captures = tokens.len() == 1 && ahead == 0 && gpu.captures();
-        let mut layers = Layers::new(on_gpu, &self.blocks, captures);
+        let captures = self.captures(gpu, tokens.len(), ahead, tapping);
+        let mut layers = Layers::new(on_gpu, &self.blocks, captures, tapping.layers());
         for (i, (block, [attention_norm, _])) in self.blocks.iter().zip(&on_gpu.norms).enumerate() {
             let tail = reaching(&self.config, block.layer, ahead);
             if tail == 0 {
@@ -1409,16 +1652,17 @@ impl<'a> Model<'a> {
                 }
                 None => None,
             };
+            let tap = tapping.of(block.layer);
             if let Some(engram) = &block.engram {
                 probes::engram_start(block.layer, tokens.len());
-                if let Some(output) = last.output.take() {
-                    let streams = &mut streams;
-                    let c = &last.coefficients;
-                    expand_and_collapse(kernels, Some(&output), streams, c, attention_norm, eps)?;
-                }
+                last.add(kernels, &mut streams, attention_norm, eps)?;
                 let hashes = hashes.expect("a model with an engram hashes");
                 engram.apply_on_gpu(kernels, hashes, &*looked_up.take(i)?, &mut streams)?;
                 probes::engram_done(block.layer);
+            }
+            if let Some(tap) = tap {
+                last.add(kernels, &mut streams, attention_norm, eps)?;
+                tapping.take_on_gpu(gpu, tap, &streams, width)?;
             }
             let picked;
             (last, picked) = layers.forward(
@@ -1430,6 +1674,9 @@ impl<'a> Model<'a> {
                 &mut handoff,
                 streamed(prefetched.as_ref(), routed, done.as_deref(), i),
             )?;
+            if let Some(tap) = tapping.picks_of(block.layer) {
+                tapping.take_picks(tap, &handoff.picks(gpu)?);
+            }
             // The next engram's rows go over before the next layer's experts, which would hold them up.
             looked_up.copy(i + 1)?;
             if let Some(kept) = done.as_deref_mut().filter(|_| tokens.len() == 1) {
@@ -1448,20 +1695,28 @@ impl<'a> Model<'a> {
             }
         }
         head_start(ahead);
+        tapping.download(gpu)?;
         let Pending {
             output,
             coefficients,
         } = last;
-        let x = expand_and_collapse(
-            kernels,
-            output.as_deref(),
-            &mut streams,
-            &coefficients,
-            &on_gpu.norm,
-            eps,
-        )?;
+        let (output, norm) = (output.as_deref(), &on_gpu.norm);
+        let x = expand_and_collapse(kernels, output, &mut streams, &coefficients, norm, eps)?;
         let mut x = gpu.download(&x)?;
-        Ok(x.split_off((kept - 1) * self.config.dim))
+        Ok(x.split_off(rows.first(kept) * self.config.dim))
+    }
+
+    /// Whether a pass of `tokens` tokens on `gpu`, `ahead` more of the prompt after them, captures
+    /// each block's work up to its routes into a graph.
+    fn captures(&self, gpu: &Gpu, tokens: usize, ahead: usize, tapping: &Tapping) -> bool {
+        // Picks are read between two blocks, where the next block's capture has replaced them; a
+        // block's capture runs every token of the pass, so each block must reach them all.
+        let reached = |block: &Block| reaching(&self.config, block.layer, ahead) >= tokens;
+        tokens <= UNTRACKED_TOKENS
+            && ahead == 0
+            && self.blocks.iter().all(reached)
+            && tapping.picks_none()
+            && gpu.captures()
     }
 
     /// On the GPU of `kernels`, each of `tokens`' embedding in each copy of its stream.
@@ -1522,52 +1777,126 @@ impl<'a> Model<'a> {
     /// When `tokens` is empty, a token is outside the vocabulary, `sequence` is not of this model,
     /// or the tokens take it past [`gpu_context`] on a GPU.
     pub fn forward(&self, tokens: &[TokenId], sequence: &mut Sequence) -> Vec<f32> {
+        (self.forward_tapped(tokens, sequence, Rows::Last, Taps::default())).logits
+    }
+
+    /// Feeds `tokens` to `sequence` and gives the logits after each of them, a row of
+    /// [`Model::vocab`] values a token.
+    ///
+    /// # Panics
+    ///
+    /// As [`Model::forward`].
+    pub fn forward_each(&self, tokens: &[TokenId], sequence: &mut Sequence) -> Vec<f32> {
+        (self.forward_tapped(tokens, sequence, Rows::Each, Taps::default())).logits
+    }
+
+    /// Feeds `tokens` to `sequence` and gives the logits after the `rows` tokens, and what `taps`
+    /// take.
+    ///
+    /// # Panics
+    ///
+    /// As [`Model::forward`], and when `taps` take more tokens than `tokens`, or a layer the model
+    /// lacks or one that runs only the last tokens of a pass.
+    pub fn forward_tapped(
+        &self,
+        tokens: &[TokenId],
+        sequence: &mut Sequence,
+        rows: Rows,
+        taps: Taps,
+    ) -> Tapped {
         assert!(!tokens.is_empty(), "a chunk holds a token");
+        assert!(taps.tokens <= tokens.len(), "taps of the chunk's tokens");
         probes::forward_start(tokens.len(), sequence.next);
         let passes = |sequence: &mut Sequence| {
-            let mut x = Vec::new();
+            let (mut x, mut hidden, mut picks) = (Vec::new(), Vec::new(), Vec::new());
             let mut rest = tokens;
             while !rest.is_empty() {
                 let (pass, after) = rest.split_at(self.next_pass(sequence.next, rest.len()));
-                x = self.pass(pass, sequence, after.len());
+                let taken = taps.tokens.saturating_sub(after.len()).min(pass.len());
+                let mut tapping = Tapping::new(taps, taken);
+                match rows {
+                    Rows::Last => x = self.pass(pass, sequence, after.len(), rows, &mut tapping),
+                    Rows::Each => {
+                        // Every block runs each token whose row the head reads.
+                        let each = self.pass(pass, sequence, 0, rows, &mut tapping);
+                        assert_eq!(each.len(), pass.len() * self.config.dim, "a row a token");
+                        x.extend(each);
+                    }
+                }
+                if !tapping.is_empty() {
+                    hidden.extend(tapping.hidden(self.config.hyper.copies, self.config.dim));
+                    picks.extend(tapping.token_picks());
+                }
                 rest = after;
             }
-            x
+            (x, hidden, picks)
         };
         let engrams: Vec<&Engram> = self
             .blocks
             .iter()
             .filter_map(|b| b.engram.as_ref())
             .collect();
-        let x = match &self.ngrams {
+        let (x, hidden, picks) = match &self.ngrams {
             Some(ngrams) if tokens.len() > 1 && !engrams.is_empty() => {
                 let hashes = ngrams.hash(tokens, &mut sequence.lookback.clone());
                 engram::reading_ahead(&engrams, &hashes, || passes(sequence))
             }
             _ => passes(sequence),
         };
-        let mut logits = vec![0.0; self.vocab()];
+        let mut logits = vec![0.0; x.len() / self.config.dim * self.vocab()];
         self.head.apply(&x, &mut logits);
         probes::head_done();
         probes::forward_done(tokens.len());
-        logits
+        Tapped {
+            logits,
+            normed: x,
+            hidden,
+            picks,
+        }
+    }
+
+    /// The keys a draft reads at `layer` after the last token `sequence` holds: the layer's
+    /// window, oldest first, then the compressed keys the layer reads at `picks`, as stored.
+    ///
+    /// # Panics
+    ///
+    /// When `sequence` holds no token or is not of this model, the model lacks `layer`, a pick is
+    /// past the compressed keys, or the GPU cannot hand the keys over.
+    #[must_use]
+    pub fn context(&self, sequence: &Sequence, layer: usize, picks: &[usize]) -> Vec<f32> {
+        let block = (self.blocks.iter().find(|block| block.layer == layer)).expect("the layer");
+        let last = Position(sequence.next.0.checked_sub(1).expect("a token held"));
+        let memory = &sequence.memory;
+        (block.attention.context(memory, last, picks, self.gpu())).expect("the GPU's keys")
     }
 
     /// Feeds `tokens` to `sequence` in one pass through the blocks, `ahead` more of the prompt
-    /// after them; gives the last one's streams collapsed and normalized for the head.
-    fn pass(&self, tokens: &[TokenId], sequence: &mut Sequence, ahead: usize) -> Vec<f32> {
+    /// after them, into `tapping`; gives the `rows` tokens' streams collapsed and normalized for
+    /// the head.
+    fn pass(
+        &self,
+        tokens: &[TokenId],
+        sequence: &mut Sequence,
+        ahead: usize,
+        rows: Rows,
+        tapping: &mut Tapping,
+    ) -> Vec<f32> {
         let hashes = self
             .ngrams
             .as_ref()
             .map(|n| n.hash(tokens, &mut sequence.lookback));
+        // A short pass right after a mark keeps what a cut takes its groups back from.
+        let marked = (sequence.marks.last()).is_some_and(|mark| mark.at == sequence.next);
+        (sequence.memory).keep_recent(marked && tokens.len() <= KEPT_TOKENS);
         let x = match &self.on_gpu {
             Some(on_gpu) => {
-                // A single token's layers ask the crew for their host experts in quick succession.
-                let _awake = (tokens.len() == 1).then(|| crew().awake());
-                self.run_on_gpu(on_gpu, tokens, hashes.as_ref(), sequence, ahead)
+                // A few tokens' layers ask the crew for their host experts in quick succession.
+                let _awake = (tokens.len() <= UNTRACKED_TOKENS).then(|| crew().awake());
+                let hashes = hashes.as_ref();
+                (self.run_on_gpu(on_gpu, tokens, hashes, sequence, ahead, rows, tapping))
                     .expect("the GPU runs the blocks")
             }
-            None => self.run(tokens, hashes.as_ref(), sequence, ahead),
+            None => self.run(tokens, hashes.as_ref(), sequence, ahead, rows, tapping),
         };
         let fed = u32::try_from(tokens.len()).expect("passes fit in u32");
         sequence.next = Position(sequence.next.0 + fed);
@@ -1587,23 +1916,55 @@ impl Block<'_> {
         handoff: &mut Handoff,
         config: &Config,
     ) -> Vec<f32> {
+        let attend = |x: &[f32], out: &mut [f32]| {
+            self.attention.forward(x, start, memory, handoff, out);
+        };
+        self.around(stream, pre, config, attend, None)
+    }
+
+    /// Runs the tokens of `stream` through `attend`, its copies collapsed by `pre`, then through
+    /// the experts, on the GPU of `kernels` where their router is; gives the weights that
+    /// collapse the copies for the next block.
+    fn around(
+        &self,
+        stream: &mut [f32],
+        pre: &[f32],
+        config: &Config,
+        attend: impl FnOnce(&[f32], &mut [f32]),
+        kernels: Option<&Kernels>,
+    ) -> Vec<f32> {
         let (copies, eps) = (config.hyper.copies, config.norm_eps);
         let tokens = stream.len() / (copies * config.dim);
         probes::attention_start(self.layer, tokens);
         let attention_mixes = self.attention_hyper.mix(stream);
         let x = collapsed(stream, pre, copies, &self.attention_norm, eps);
         let mut out = vec![0.0; x.len()];
-        self.attention.forward(&x, start, memory, handoff, &mut out);
+        attend(&x, &mut out);
         expand(&attention_mixes, &out, stream);
         probes::attention_done(self.layer);
         probes::moe_start(self.layer, tokens);
         let moe_mixes = self.moe_hyper.mix(stream);
         // The experts read the copies as attention's coefficients collapse them.
         let x = collapsed(stream, &pres(&attention_mixes), copies, &self.moe_norm, eps);
-        self.moe.apply(&x, &mut out);
+        match kernels.filter(|kernels| self.moe.routes_on(kernels.gpu)) {
+            Some(kernels) => self.experts_on_gpu(kernels, &x, &mut out),
+            None => self.moe.apply(&x, &mut out),
+        }
         expand(&moe_mixes, &out, stream);
         probes::moe_done(self.layer);
         pres(&moe_mixes)
+    }
+}
+
+impl Block<'_> {
+    /// The experts' outputs for the tokens of `x` into `out`, run on the GPU of `kernels` as a
+    /// pass there runs them: one upload, one queue, one download.
+    fn experts_on_gpu(&self, kernels: &Kernels, x: &[f32], out: &mut [f32]) {
+        let gpu = kernels.gpu;
+        let x = gpu.upload(x).expect("the GPU takes the tokens");
+        let (sums, _) =
+            (self.moe.apply_on_gpu(kernels, &x, None)).expect("the GPU runs the experts");
+        out.copy_from_slice(&gpu.download(&sums).expect("the GPU gives the sums"));
     }
 }
 
@@ -1696,16 +2057,24 @@ struct Layers<'p, 'a> {
     graphs: Option<MutexGuard<'p, Vec<Graph>>>,
     /// The next block's work up to its routes, captured into its graph.
     captured: Option<Started<'a>>,
+    /// The layers whose input the pass taps, which the pass adds to the streams ahead of them.
+    tapped: &'p [usize],
 }
 
 impl<'p, 'a> Layers<'p, 'a> {
-    fn new(on_gpu: &'p OnGpu<'a>, blocks: &'p [Block<'a>], captures: bool) -> Self {
+    fn new(
+        on_gpu: &'p OnGpu<'a>,
+        blocks: &'p [Block<'a>],
+        captures: bool,
+        tapped: &'p [usize],
+    ) -> Self {
         let graphs = (on_gpu.graphs.lock()).unwrap_or_else(PoisonError::into_inner);
         Self {
             on_gpu,
             blocks,
             graphs: captures.then_some(graphs),
             captured: None,
+            tapped,
         }
     }
 
@@ -1736,16 +2105,10 @@ impl<'p, 'a> Layers<'p, 'a> {
                 block.start_on_gpu(on_gpu, streams, output, c, start, memory, handoff)?
             };
         if let (Some(graphs), Some(following)) = (&mut self.graphs, self.blocks.get(i + 1)) {
-            // An engram's step adds the output to the streams ahead of its block.
-            let output = match following.engram {
-                Some(_) => None,
-                None => Some(
-                    started
-                        .experts
-                        .output()
-                        .expect("a single token's shared expert"),
-                ),
-            };
+            // An engram's step and a tap add the output to the streams ahead of their block.
+            let added = following.engram.is_some() || self.tapped.contains(&following.layer);
+            let output = (!added)
+                .then(|| (started.experts.output()).expect("a single token's shared expert"));
             let (output, c) = (output.map(|o| &**o), &started.mixes);
             let work =
                 || following.start_on_gpu(on_gpu, streams, output, c, start, memory, handoff);
@@ -1826,6 +2189,23 @@ fn first_alone(tokens: usize, stride: usize) -> Vec<f32> {
         .step_by(stride)
         .for_each(|weight| *weight = 1.0);
     weights
+}
+
+/// The tokens of a forward whose logits it gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rows {
+    Last,
+    Each,
+}
+
+impl Rows {
+    /// The first of these among `tokens` tokens.
+    const fn first(self, tokens: usize) -> usize {
+        match self {
+            Self::Last => tokens - 1,
+            Self::Each => 0,
+        }
+    }
 }
 
 /// Opens the head's lane in a forward's last pass, which has none of the prompt `ahead`: the head

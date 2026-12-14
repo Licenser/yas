@@ -4,6 +4,7 @@
 mod tests;
 
 use crate::calls::{Call, CallLog};
+use crate::deepseek41::model::draft::{Breaker, DraftCounts, Drafter, Drafting, Due, Trial};
 use crate::deepseek41::moe::Picks;
 use crate::deepseek41::profile::{Profile, ProfileError};
 use crate::generate::{self, Answered, Span};
@@ -15,9 +16,9 @@ use crate::tokenizer::Tokenizer;
 use crate::tokens::{Position, TokenCount, TokenId};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::time::SystemTime;
-use std::{fs, io, mem};
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
+use std::time::{Duration, Instant, SystemTime};
+use std::{fmt, fs, io, mem};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 /// How many jobs may wait for the engine before new ones are turned away.
@@ -267,8 +268,10 @@ struct Marks {
 }
 
 /// The conversation the engine answered last, as the model holds it.
-struct Conversation {
+struct Conversation<'d, 'a> {
     sequence: Sequence,
+    /// A drafter and what decodes the answers with its drafts, when one does.
+    drafts: Option<(&'d Drafter<'a>, Drafting)>,
     /// The tokens the sequence has read.
     read: Vec<TokenId>,
     /// The logits at the ends of the latest prompts the sequence holds, by their positions,
@@ -278,11 +281,12 @@ struct Conversation {
     trailer: Option<Trailer>,
 }
 
-impl Conversation {
-    /// A conversation `model` has read nothing of.
-    fn new(model: &Model) -> Self {
+impl<'d, 'a> Conversation<'d, 'a> {
+    /// A conversation `model` has read nothing of, its answers decoded by `drafts`.
+    fn new(model: &Model, drafts: Option<(&'d Drafter<'a>, Drafting)>) -> Self {
         Self {
             sequence: model.sequence(),
+            drafts,
             read: Vec::new(),
             marked: Vec::new(),
             trailer: None,
@@ -291,9 +295,13 @@ impl Conversation {
 
     /// Starts a new sequence of `model` for the conversation, whose trailer stays known.
     fn restart(&mut self, model: &Model) {
+        let mut drafts = self.drafts.take();
+        if let Some((drafter, drafting)) = &mut drafts {
+            drafting.restart(drafter);
+        }
         *self = Self {
             trailer: self.trailer,
-            ..Self::new(model)
+            ..Self::new(model, drafts)
         };
     }
 
@@ -336,6 +344,9 @@ impl Conversation {
                 Ok(Some(mark)) => {
                     self.read.truncate(mark.0 as usize);
                     self.marked.retain(|(at, _)| *at <= mark);
+                    if let Some((drafter, drafting)) = &mut self.drafts {
+                        drafting.rewind(drafter, mark);
+                    }
                 }
                 Ok(None) => self.restart(model),
                 Err(err) => {
@@ -372,16 +383,24 @@ impl Conversation {
                 .clone();
         }
         self.read.extend_from_slice(tokens);
+        // A token past the prompt's end is one the sampler picked.
+        if let (Some((drafter, drafting)), [token]) = (&mut self.drafts, tokens)
+            && held >= marks.end.0 as usize
+            && let (Model::DeepSeek(model), Sequence::DeepSeek(sequence)) =
+                (model, &mut self.sequence)
+        {
+            return drafting.next(drafter, model, sequence, *token);
+        }
         // A mark stands between two passes, so the tokens in front of a trailer are read first.
         let front = (marks.trailer)
             .and_then(|start| (start.0 as usize).checked_sub(held))
             .filter(|front| (1..tokens.len()).contains(front));
         let (front, rest) = tokens.split_at(front.unwrap_or(0));
         if !front.is_empty() {
-            model.forward(front, &mut self.sequence);
+            self.read_part(front, model);
             self.mark(model);
         }
-        let logits = model.forward(rest, &mut self.sequence);
+        let logits = self.read_part(rest, model);
         if reached == marks.end && self.mark(model) {
             // The earliest leaves first, as the sequence's marks do.
             if self.marked.len() == ENDS {
@@ -392,12 +411,54 @@ impl Conversation {
         logits
     }
 
+    /// Feeds `tokens` of a prompt to the sequence in `model` and gives the logits after the last.
+    fn read_part(&mut self, tokens: &[TokenId], model: &Model) -> Vec<f32> {
+        match (&mut self.drafts, model, &mut self.sequence) {
+            (Some((drafter, drafting)), Model::DeepSeek(model), Sequence::DeepSeek(sequence)) => {
+                drafting.read(drafter, model, sequence, tokens)
+            }
+            (_, model, sequence) => model.forward(tokens, sequence),
+        }
+    }
+
     /// Marks the sequence in `model` where it stands, and says whether it could.
     fn mark(&mut self, model: &Model) -> bool {
-        model
+        let marked = model
             .mark(&mut self.sequence)
             .inspect_err(|err| tracing::warn!("cannot mark the conversation: {err}"))
-            .is_ok()
+            .is_ok();
+        if let (Some((_, drafting)), Sequence::DeepSeek(sequence)) =
+            (self.drafts.as_mut().filter(|_| marked), &self.sequence)
+        {
+            drafting.mark(sequence.next());
+        }
+        marked
+    }
+
+    /// Takes the drafts the answer passed over out of the sequence in `model`, and gives the
+    /// drafts read and kept since the counts `before`.
+    fn settle(&mut self, model: &Model, before: DraftCounts) -> DraftCounts {
+        let (Some((_, drafting)), Model::DeepSeek(model), Sequence::DeepSeek(sequence)) =
+            (&mut self.drafts, model, &mut self.sequence)
+        else {
+            return DraftCounts::default();
+        };
+        drafting.settle(model, sequence);
+        let now = drafting.counts();
+        DraftCounts {
+            steps: now.steps - before.steps,
+            read: now.read - before.read,
+            drafted: now.drafted - before.drafted,
+            kept: now.kept - before.kept,
+        }
+    }
+
+    /// The drafts read and kept so far.
+    fn counts(&self) -> DraftCounts {
+        self.drafts
+            .as_ref()
+            .map(|(_, drafting)| drafting.counts())
+            .unwrap_or_default()
     }
 }
 
@@ -406,9 +467,198 @@ fn position(tokens: usize) -> Position {
     Position(u32::try_from(tokens).unwrap_or(u32::MAX))
 }
 
+/// A drafter's breaker, which weighs its answers, and the test of the drafter at rest that runs
+/// between jobs.
+struct Rest {
+    breaker: Breaker,
+    test: Option<Test>,
+}
+
+/// A test of a drafter at rest, run a slice at a time.
+struct Test {
+    trial: Trial,
+    /// The slices run so far.
+    slices: usize,
+    /// The longest of them.
+    longest: Duration,
+}
+
+/// How a test ended.
+#[derive(Debug)]
+struct Tested {
+    counts: DraftCounts,
+    slices: usize,
+    /// The longest slice.
+    longest: Duration,
+    /// Whether the drafter came back in.
+    back: bool,
+}
+
+/// What the engine does next.
+#[derive(Debug)]
+enum Next {
+    /// A job to answer.
+    Job(Job),
+    /// A slice of the running test.
+    Slice,
+    /// Nothing more: every handle on the engine has gone.
+    Closed,
+}
+
+/// The tokens the ring of `drafter` at rest holds: a window before a test's first step, and the
+/// tokens of a test's steps, each the token drafted after and a block.
+fn room(drafter: &Drafter) -> TokenCount {
+    let tokens = drafter.reads(usize::MAX) + Breaker::TEST * (drafter.settings().block + 1);
+    TokenCount(u32::try_from(tokens).unwrap_or(u32::MAX))
+}
+
+impl Test {
+    /// A test that runs `trial`.
+    fn new(trial: Trial) -> Self {
+        Self {
+            trial,
+            slices: 0,
+            longest: Duration::ZERO,
+        }
+    }
+}
+
+impl Rest {
+    /// Rests and tests a drafter by `breaker`, no test running.
+    fn new(breaker: Breaker) -> Self {
+        Self {
+            breaker,
+            test: None,
+        }
+    }
+
+    /// Weighs an answer of the drafter of `drafts`, when there is one, that began at `from` and
+    /// decoded `tokens` tokens with the drafts `counts` counts: rests the drafting when the drafter
+    /// leaves, and starts a test over its ring when one is due.
+    fn answered(
+        &mut self,
+        drafts: Option<&mut (&Drafter, Drafting)>,
+        counts: DraftCounts,
+        tokens: TokenCount,
+        from: Position,
+    ) {
+        let Some(drafts) = drafts else {
+            return;
+        };
+        let (drafter, drafting) = drafts;
+        match self.breaker.answered(counts, tokens) {
+            Some(Due::Leave) => {
+                drafting.rest(room(drafter));
+                tracing::info!(
+                    "the drafter rests: an answer of {} tokens kept {} of {} drafts read at {} of \
+                     {} steps",
+                    tokens.0,
+                    counts.kept,
+                    counts.drafted,
+                    counts.read,
+                    counts.steps
+                );
+            }
+            Some(Due::Test) => {
+                let verify = drafting.verify();
+                let trial = |ring| Test::new(Trial::new(drafter, verify, ring, from));
+                self.test = drafting.ring().map(trial);
+            }
+            None => {}
+        }
+    }
+
+    /// Runs a slice of the running test over the ring of the drafting of `drafts`, in `model`. The
+    /// test ends with the steps of a verdict or where the ring has no step left: the breaker weighs
+    /// it, and one that pays wakes the drafting. Gives how an ended test went.
+    fn slice(
+        &mut self,
+        model: &Model,
+        drafts: Option<&mut (&Drafter, Drafting)>,
+    ) -> Option<Tested> {
+        let (Some(test), Some((drafter, drafting)), Model::DeepSeek(model)) =
+            (self.test.as_mut(), drafts, model)
+        else {
+            return None;
+        };
+        let started = Instant::now();
+        // A drafting awake holds no ring, which leaves its test no step.
+        let left = (drafting.ring()).is_some_and(|ring| test.trial.slice(drafter, model, ring));
+        test.slices += 1;
+        test.longest = test.longest.max(started.elapsed());
+        let counts = test.trial.counts();
+        if left && counts.steps < Breaker::TEST {
+            return None;
+        }
+        let Test {
+            slices, longest, ..
+        } = self.test.take()?;
+        let back = self.breaker.tested(counts);
+        if back {
+            drafting.wake(drafter);
+        }
+        let tested = Tested {
+            counts,
+            slices,
+            longest,
+            back,
+        };
+        tracing::info!("{tested}");
+        Some(tested)
+    }
+}
+
+impl fmt::Display for Tested {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            counts,
+            slices,
+            longest,
+            back,
+        } = self;
+        let ms = longest.as_secs_f64() * 1e3;
+        let state = if *back { "back" } else { "at rest" };
+        write!(
+            f,
+            "a test of the drafter: {} steps, {} of them read drafts, {} drafts read, {} kept; \
+             {slices} slices, the longest {ms:.1} ms; the drafter is {state}",
+            counts.steps, counts.read, counts.drafted, counts.kept
+        )
+    }
+}
+
+/// What the engine does next: the job that waits, else a slice of the test `rest` runs, else the
+/// next job once one comes. A job taken drops the running test unweighed, so a test is due again
+/// after the job's answer.
+fn next(queue: &Receiver<Job>, rest: Option<&mut Rest>) -> Next {
+    let Some(rest) = rest.filter(|rest| rest.test.is_some()) else {
+        return queue.recv().map_or(Next::Closed, Next::Job);
+    };
+    match queue.try_recv() {
+        Ok(job) => {
+            if let Some(test) = rest.test.take() {
+                let (slices, steps) = (test.slices, test.trial.counts().steps);
+                tracing::debug!(
+                    "a job drops the test of the drafter after {slices} slices, {steps} steps"
+                );
+            }
+            Next::Job(job)
+        }
+        Err(TryRecvError::Empty) => Next::Slice,
+        Err(TryRecvError::Disconnected) => Next::Closed,
+    }
+}
+
 /// Answers the jobs of `queue` in turn until every handle on the engine has gone; `context` bounds
 /// a job's prompt and answer together, `learned` learns each answer's picks, `log` gets a line for
-/// each answer, and `watch` is told what each answer came to, with the model as the answer left it.
+/// each answer, `drafts` hold a drafter, what decodes with its drafts and the breaker that rests
+/// it, for a model that decodes with drafts, and `watch` is told what each answer came to, with
+/// the model as the answer left it. While the drafter rests, its tests run between jobs, a slice at
+/// a time while no job waits.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the jobs and the model, then what answers are read, learned, logged and drafted with"
+)]
 pub fn serve(
     queue: Receiver<Job>,
     model: &mut Model,
@@ -416,17 +666,43 @@ pub fn serve(
     context: TokenCount,
     mut learned: Option<Learned>,
     mut log: Option<CallLog>,
+    drafts: Option<(&Drafter, Drafting, Option<Breaker>)>,
     mut watch: impl FnMut(&Answered, &Model),
 ) {
-    let mut conversation = Conversation::new(model);
-    for mut job in queue {
+    // DeepSeek's model alone decodes with drafts.
+    let drafts = drafts.filter(|_| matches!(model, Model::DeepSeek(_)));
+    let (drafts, breaker) = match drafts {
+        Some((drafter, drafting, breaker)) => (Some((drafter, drafting)), breaker),
+        None => (None, None),
+    };
+    let mut conversation = Conversation::new(model, drafts);
+    let mut rest = breaker.map(Rest::new);
+    loop {
+        let mut job = match next(&queue, rest.as_mut()) {
+            Next::Job(job) => job,
+            Next::Slice => {
+                if let Some(rest) = &mut rest {
+                    rest.slice(model, conversation.drafts.as_mut());
+                }
+                continue;
+            }
+            Next::Closed => break,
+        };
         let (at, prompt, length) = (
             SystemTime::now(),
             mem::take(&mut job.text),
             job.prompt.len(),
         );
-        let learned = learned.as_mut();
-        let answered = answer(job, model, &mut conversation, tokenizer, context, learned);
+        let (learned, rest) = (learned.as_mut(), rest.as_mut());
+        let answered = answer(
+            job,
+            model,
+            &mut conversation,
+            tokenizer,
+            context,
+            learned,
+            rest,
+        );
         if let Some(log) = &mut log {
             let call = Call {
                 at,
@@ -443,24 +719,37 @@ pub fn serve(
         }
         watch(&answered, model);
     }
+    // Serving takes the queue: the engine alone answers its jobs.
+    drop(queue);
 }
 
 /// Answers `job` after what `conversation` holds of its prompt, in `model`, whose picks `learned`
-/// then learns, and gives what the answer came to.
+/// then learns and whose drafter `rest` weighs, and gives what the answer came to.
 fn answer(
     job: Job,
     model: &mut Model,
-    conversation: &mut Conversation,
+    conversation: &mut Conversation<'_, '_>,
     tokenizer: &Tokenizer,
     context: TokenCount,
     learned: Option<&mut Learned>,
+    rest: Option<&mut Rest>,
 ) -> Answered {
     let (read, marks) = conversation.resume(&job.prompt, model, tokenizer);
-    let answered = generate::answer(job, read, tokenizer, context, |tokens| {
+    let before = conversation.counts();
+    let mut answered = generate::answer(job, read, tokenizer, context, |tokens| {
         conversation.feed(tokens, model, marks)
     });
+    let drafts = conversation.settle(model, before);
+    answered.drafted = TokenCount(u32::try_from(drafts.drafted).unwrap_or(u32::MAX));
+    answered.drafts_kept = TokenCount(u32::try_from(drafts.kept).unwrap_or(u32::MAX));
     if let Some(learned) = learned {
         learned.learn(model);
+    }
+    if let Some(rest) = rest {
+        // The answer decoded the tokens the sequence read past the prompt's end.
+        let decoded = conversation.read.len().saturating_sub(marks.end.0 as usize);
+        let decoded = TokenCount(u32::try_from(decoded).unwrap_or(u32::MAX));
+        rest.answered(conversation.drafts.as_mut(), drafts, decoded, marks.end);
     }
     answered
 }

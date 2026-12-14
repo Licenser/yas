@@ -351,6 +351,7 @@ fn an_answer_cut_short_comes_to_no_finish() {
             prompt: prompted,
             pace,
             finish,
+            ..
         } = run.answered;
         assert_eq!((prompted, finish), (count(prompt().len()), None));
         assert_eq!(pace.prefill.map(|span| span.tokens), Some(prompted));
@@ -371,7 +372,12 @@ proptest! {
         let read = read.index(prompted + 1);
         let run = run_after(read, &json!({"max_tokens": limit}), &script, 1000, true);
         let calls = run.fed.len();
-        let Answered { prompt, pace, finish } = &run.answered;
+        let Answered {
+            prompt,
+            pace,
+            finish,
+            ..
+        } = &run.answered;
         prop_assert_eq!((*prompt, pace.kept), (count(prompted), count(read)));
         let prefill = (calls > 0).then(|| count(prompted - read));
         prop_assert_eq!(pace.prefill.as_ref().map(|span| span.tokens), prefill);

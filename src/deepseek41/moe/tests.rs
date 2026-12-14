@@ -156,6 +156,10 @@ fn layers_on_the_gpu_give_the_references_outputs() {
             GPU.download(&got.unwrap().0).unwrap()
         };
         assert_close(&run(&input), &want, 2e-6, &format!("layer {i}"));
+        // Three copies of the tokens are a chunk, whose rows the host fetches by token.
+        let chunk = |x: &[f32]| x.repeat(3);
+        let (thrice, wanted) = (chunk(&input), chunk(&want));
+        assert_close(&run(&thrice), &wanted, 2e-6, &format!("layer {i}, a chunk"));
         let tokens = input
             .chunks_exact(config.dim)
             .zip(want.chunks_exact(config.dim));
@@ -1045,7 +1049,8 @@ fn cached_experts_run_together_on_their_cache_gpu_before_the_host() {
     let (mut got, mut expected) = (vec![0.0; x.len()], vec![0.0; x.len()]);
     moe.apply(&x, &mut got);
     want.apply(&x, &mut expected);
-    assert_close(&got, &expected, 1e-6, "outputs");
+    // The copies run together in the tile kernels, the experts alone in the few-token kernel.
+    assert_close(&got, &expected, 1e-4, "outputs");
 }
 
 /// A single token's picks with copies on a cache GPU run together there, a launch for each step,

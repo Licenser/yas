@@ -162,4 +162,20 @@ proptest! {
         parts.extend(rows(&ngrams, &ids[at..], &mut lookback));
         prop_assert_eq!(parts, whole);
     }
+
+    /// Tokens followed stand in the lookback as tokens hashed do: those after them hash as in
+    /// one call over the whole sequence.
+    #[test]
+    fn tokens_after_followed_ones_hash_as_after_hashed_ones(
+        ids in proptest::collection::vec(prop_oneof![0_u32..50, Just(EOS)], 1..20),
+        at in 0_usize..20,
+    ) {
+        let ngrams = qwen4();
+        let whole = rows(&ngrams, &ids, &mut Lookback::default());
+        let at = at.min(ids.len());
+        let passed: Vec<TokenId> = ids[..at].iter().copied().map(TokenId).collect();
+        let mut lookback = Lookback::default();
+        ngrams.follow(&passed, &mut lookback);
+        prop_assert_eq!(rows(&ngrams, &ids[at..], &mut lookback), &whole[at..]);
+    }
 }

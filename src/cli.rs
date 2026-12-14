@@ -4,6 +4,7 @@
 mod tests;
 
 use crate::api::ApiKey;
+use crate::deepseek41::model::draft::{Limits, Verify};
 use crate::deepseek41::moe::ExpertBonus;
 use clap::Parser;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -61,6 +62,30 @@ pub struct Cli {
     /// tokens the model held, its answer and its timing.
     #[arg(long, env = "YAS_LOG")]
     log: Option<PathBuf>,
+
+    /// A drafter's GGUF file, whose drafts of the tokens to come the model reads ahead.
+    #[arg(long, env = "YAS_DRAFTER")]
+    drafter: Option<PathBuf>,
+
+    /// The ordinal of the GPU that holds the drafter's dense weights and hottest experts; the
+    /// first of `--gpu` when none is given, shared with the model on a GPU it uses.
+    #[arg(long, env = "YAS_DRAFT_CARD", requires = "drafter")]
+    draft_card: Option<usize>,
+
+    /// How many of a block's drafts a step reads, by one of these rules:
+    ///   fixed:<n> the first n;
+    ///   sure:<chance> those the drafter gives this chance to hit, with all before them;
+    ///   gated:<kept>:<chance> as sure while the last 8 steps kept <kept> a step; else 1 in 16.
+    #[arg(long, env = "YAS_DRAFTS", requires = "drafter", default_value = Verify::DEFAULT)]
+    #[arg(verbatim_doc_comment)]
+    drafts: Verify,
+
+    /// Rests a drafter whose answers keep failing, by <failed answers>:<first wait>:<longest
+    /// wait>: after that many failed answers in a row it stops drafting, and tests between
+    /// requests bring it back, the wait before a test doubling from the first to the longest while
+    /// they fail; the waits count tokens decoded. Needs a gated rule.
+    #[arg(long, env = "YAS_DRAFTER_OUT", requires = "drafter")]
+    drafter_out: Option<Limits>,
 }
 
 impl Cli {
@@ -122,5 +147,29 @@ impl Cli {
     #[must_use]
     pub fn log(&self) -> Option<&Path> {
         self.log.as_deref()
+    }
+
+    /// The drafter's file, if one is given.
+    #[must_use]
+    pub fn drafter(&self) -> Option<&Path> {
+        self.drafter.as_deref()
+    }
+
+    /// The ordinal of the drafter's GPU, if one is given.
+    #[must_use]
+    pub fn draft_card(&self) -> Option<usize> {
+        self.draft_card
+    }
+
+    /// The rule the drafter's drafts are read by.
+    #[must_use]
+    pub fn drafts(&self) -> Verify {
+        self.drafts
+    }
+
+    /// The limits that rest a failing drafter, if they are given.
+    #[must_use]
+    pub fn drafter_out(&self) -> Option<Limits> {
+        self.drafter_out
     }
 }

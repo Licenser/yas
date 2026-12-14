@@ -80,6 +80,9 @@ pub struct Measured {
     pub decode: Option<Stretch>,
     /// Why the answer ended and the tokens it sampled; none for an answer cut short.
     pub finish: Option<(FinishReason, TokenCount)>,
+    /// The drafts the model read ahead of the sampler, and those of them the sampler picked.
+    pub drafted: TokenCount,
+    pub drafts_kept: TokenCount,
 }
 
 impl From<&Answered> for Measured {
@@ -94,6 +97,8 @@ impl From<&Answered> for Measured {
             read: answered.pace.prefill.as_ref().map(stretch),
             decode: answered.pace.decode.as_ref().map(stretch),
             finish: answered.finish,
+            drafted: answered.drafted,
+            drafts_kept: answered.drafts_kept,
         }
     }
 }
@@ -142,6 +147,9 @@ pub struct Sample {
     /// The tokens the answer sampled, or of one cut short those the model went on from.
     answer: TokenCount,
     decoded: TokenCount,
+    /// The drafts the model read ahead of the sampler, and those of them the sampler picked.
+    drafted: TokenCount,
+    drafts_kept: TokenCount,
     #[serde(flatten)]
     speeds: Speeds,
     /// Why the answer ended; none for one cut short.
@@ -175,6 +183,9 @@ pub struct Tokens {
     answer: TokenTotal,
     /// The tokens the model went on from.
     decoded: TokenTotal,
+    /// The drafts the model read ahead of the sampler, and those of them the sampler picked.
+    drafted: TokenTotal,
+    drafts_kept: TokenTotal,
 }
 
 /// A GPU's memory.
@@ -505,6 +516,8 @@ impl Board {
             read: read.tokens,
             answer: own,
             decoded: decode.tokens,
+            drafted: answer.drafted,
+            drafts_kept: answer.drafts_kept,
             speeds: Speeds::of(reads, read.time, decodes, decode.time),
             finish: answer.finish.map(|(reason, _)| reason),
         };
@@ -518,6 +531,8 @@ impl Board {
         state.tokens.read.0 += reads;
         state.tokens.answer.0 += count(own);
         state.tokens.decoded.0 += decodes;
+        state.tokens.drafted.0 += count(answer.drafted);
+        state.tokens.drafts_kept.0 += count(answer.drafts_kept);
         state.reading += read.time;
         state.decoding += decode.time;
         if state.recent.len() == RECENT {

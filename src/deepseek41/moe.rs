@@ -486,6 +486,10 @@ impl<'a> Expert<'a> {
     ///
     /// The expert's memory stays until the GPU has done the copies.
     unsafe fn copied<'g>(&self, gpu: &'g Gpu) -> Result<Expert<'g>, GpuError> {
+        debug_assert!(
+            gpu.tracks(),
+            "an untracked pass copies only over kept copies"
+        );
         let [gate, up, down] = self
             .in_memory()
             .expect("an expert in memory")
@@ -624,6 +628,9 @@ fn activated(gate: f32, up: f32, weight: f32, limit: f32) -> f32 {
 /// being copied to the GPU.
 const HOST_TOKENS: usize = 4;
 
+/// Passes of up to this many tokens send all their rows to the host while their routes come back.
+const EARLY_TOKENS: usize = 8;
+
 /// What the steps of one crew job share: a step that fails fails the steps waiting on it, so the
 /// job ends.
 #[derive(Default)]
@@ -701,11 +708,11 @@ enum Routing<'g> {
 /// The work of a layer's experts queued ahead of its routes, and what comes back of it.
 pub struct Early<'g> {
     routing: Routing<'g>,
-    /// A single token's row, on its way to the host.
+    /// A few tokens' rows, on their way to the host.
     row: Option<Download<'g, f32>>,
     /// A single token's int8 row, which the shared expert and the routed experts read.
     rounded: Option<Buffer<u8>>,
-    /// A single token's shared expert's outputs, which the routed experts' are added to.
+    /// A few tokens' shared expert's outputs, which the routed experts' are added to.
     shared: Option<Buffer<f32>>,
 }
 
@@ -811,6 +818,12 @@ pub struct Streamed<'p, 'g> {
 }
 
 impl<'a> Moe<'a> {
+    /// Whether [`Moe::apply_on_gpu`] runs on `gpu`: its router and shared expert are there.
+    #[must_use]
+    pub fn routes_on(&self, gpu: &Gpu) -> bool {
+        self.router.project.is_on(gpu) && self.shared.is_on(gpu)
+    }
+
     /// The bytes of each matrix of expert `id`, when it streams to `gpu`.
     #[must_use]
     pub fn streamed_sizes(&self, gpu: &Gpu, id: ExpertId) -> Option<[Bytes; 3]> {
@@ -1148,8 +1161,8 @@ impl<'a> Moe<'a> {
     }
 
     /// The work of [`Moe::apply_on_gpu`] that waits for no routes, queued on the GPU of `kernels`:
-    /// the router's and the routes' way back; a single token's row on its way to the host too, and
-    /// its shared expert.
+    /// the router's and the routes' way back; a few tokens' rows on their way to the host too, and
+    /// their shared expert.
     ///
     /// # Errors
     ///
@@ -1169,13 +1182,13 @@ impl<'a> Moe<'a> {
         assert_eq!(x.len(), tokens * dim, "whole tokens");
         let logits = self.router.project.apply_on_gpu(gpu, x)?;
         let routing = self.routing(kernels, &logits, tokens)?;
-        // A single token's row goes to the host whole, and its shared expert runs while the routes
+        // A few tokens' rows go to the host whole, and their shared expert runs while the routes
         // come back.
-        let early = tokens == 1;
+        let early = tokens <= EARLY_TOKENS;
         let row = early.then(|| gpu.queue_download(x)).transpose()?;
-        // Its int8 row is rounded once where the shared expert's gate and up read it in one launch,
-        // and the routed experts read it too.
-        let rounded = (early && self.shared.single_matrices(gpu).is_some())
+        // A single token's int8 row is rounded once where the shared expert's gate and up read it
+        // in one launch, and the routed experts read it too.
+        let rounded = (tokens == 1 && self.shared.single_matrices(gpu).is_some())
             .then(|| gpu.rounded_to_int8(x, dim))
             .transpose()?;
         let shared = early
@@ -1237,14 +1250,15 @@ impl<'a> Moe<'a> {
                 .or_else(|| ahead.and_then(|a| a.experts[id.0].as_ref()))
         };
         let on = |id: ExpertId| copy(id).unwrap_or(&self.experts[id.0]);
-        // A chunk's experts in memory pass through the GPU; a single token's are quicker on the host.
-        let streams = |expert: &Expert| tokens > 1 && expert.streams_to(gpu);
+        // A chunk's experts in memory pass through the GPU while the queues are tracked; a single
+        // token's are quicker on the host, and an untracked pass copies only over kept copies.
+        let streams = |expert: &Expert| tokens > 1 && gpu.tracks() && expert.streams_to(gpu);
         let (here, elsewhere): (Vec<&[Pick]>, Vec<&[Pick]>) =
             picks.chunk_by(|a, b| a.0 == b.0).partition(|group| {
                 let expert = on(group[0].0);
                 expert.is_on(gpu) || (streams(expert) && group.len() >= HOST_TOKENS)
             });
-        // The host's experts read their tokens' rows: a single token's as queued above, a chunk's
+        // The host's experts read their tokens' rows: a few tokens' as queued above, a chunk's
         // fetched while the GPU waits on the routes anyway.
         let on_host = match row {
             _ if elsewhere.is_empty() => None,

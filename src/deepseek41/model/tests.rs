@@ -1,7 +1,8 @@
 use super::{
     Block, ExpertPlace, Held, LEAST_KEPT, LOCKED_PER_TABLE_BYTE, MARKS, MISSES_WITHIN, Model, Move,
-    PREFETCH_TOKENS, Place, Recency, Share, even_pass_tokens, fits, hottest, kept, moves,
-    pass_tokens, placement, plan_dense, plan_experts, ranked, reaching, sequence_tokens, shares,
+    PREFETCH_TOKENS, Place, Recency, Rows, Share, Taps, even_pass_tokens, fits, hottest, kept,
+    moves, pass_tokens, placement, plan_dense, plan_experts, ranked, reaching, sequence_tokens,
+    shares,
 };
 use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::{Reference, assert_close};
@@ -48,6 +49,18 @@ fn logits(model: &Model, tokens: &[TokenId], chunks: &[usize]) -> Vec<f32> {
     let mut start = 0;
     for &chunk in chunks {
         logits.extend(model.forward(&tokens[start..start + chunk], &mut sequence));
+        start += chunk;
+    }
+    logits
+}
+
+/// The logits after each token, `tokens` fed to a new sequence a chunk of `chunks` tokens at a time.
+fn each(model: &Model, tokens: &[TokenId], chunks: &[usize]) -> Vec<f32> {
+    let mut sequence = model.sequence();
+    let mut logits = Vec::new();
+    let mut start = 0;
+    for &chunk in chunks {
+        logits.extend(model.forward_each(&tokens[start..start + chunk], &mut sequence));
         start += chunk;
     }
     logits
@@ -119,6 +132,202 @@ fn logits_match_the_reference() {
         .collect()
     };
     assert_eq!(likeliest(&ALONE), likeliest(&want));
+}
+
+/// A chunk gives the logits after each of its tokens that each gets fed alone, also where it
+/// takes several passes.
+#[test]
+fn a_chunk_gives_the_logits_after_each_of_its_tokens() {
+    let tiny = Reference::open("tiny.gguf");
+    let readers = Readers::default();
+    let pass = TokenCount(4);
+    let model = Model::load(tiny.gguf(), tiny.config(), &[], readers, pass, None).unwrap();
+    let tokens = tokens(&Reference::open("model.gguf"));
+    let got = each(&model, &tokens, &[1, 3, 5, 11]);
+    assert_eq!(bits(&got), bits(&ALONE));
+}
+
+/// The layers whose inputs the generator's draft stages read: two take an engram lookup first.
+const TARGETS: [usize; 3] = [1, 4, 6];
+
+/// The logits after each token, or the last of each chunk, and the inputs of the [`TARGETS`] for
+/// the last `tapped` tokens of each chunk.
+fn tapped(
+    model: &Model,
+    tokens: &[TokenId],
+    chunks: &[usize],
+    rows: Rows,
+    tapped: usize,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut sequence = model.sequence();
+    let (mut logits, mut hidden) = (Vec::new(), Vec::new());
+    let mut start = 0;
+    for &chunk in chunks {
+        let taps = Taps {
+            layers: &TARGETS,
+            tokens: tapped.min(chunk),
+            ..Taps::default()
+        };
+        let got = model.forward_tapped(&tokens[start..start + chunk], &mut sequence, rows, taps);
+        logits.extend(got.logits);
+        hidden.extend(got.hidden);
+        start += chunk;
+    }
+    (logits, hidden)
+}
+
+/// The rows of `hidden`, a row per token, of each chunk's last `tapped` tokens.
+fn last_rows(hidden: &[f32], chunks: &[usize], tapped: usize) -> Vec<f32> {
+    let width = hidden.len() / TOKENS;
+    let mut end = 0;
+    let mut rows = Vec::new();
+    for chunk in chunks {
+        end += chunk;
+        rows.extend_from_slice(&hidden[(end - tapped.min(*chunk)) * width..end * width]);
+    }
+    rows
+}
+
+/// A forward hands out its last tokens' inputs to the tapped layers, averaged over their copies,
+/// as the reference's draft stages read them; the logits stay those of a forward without taps.
+#[test]
+fn a_forward_hands_out_the_inputs_of_the_layers_it_taps() {
+    let tiny = Reference::open("tiny.gguf");
+    let readers = Readers::default();
+    let pass = TokenCount(4);
+    let model = Model::load(tiny.gguf(), tiny.config(), &[], readers, pass, None).unwrap();
+    let tokens = tokens(&Reference::open("model.gguf"));
+    let want = Reference::open("dspark.gguf").floats("draft.hidden");
+    let chunks = [1, 3, 5, 11];
+    let (logits, hidden) = tapped(&model, &tokens, &chunks, Rows::Each, TOKENS);
+    assert_eq!(bits(&logits), bits(&ALONE));
+    assert_close(&hidden, &want, 4e-6, "each token's");
+    // Five tokens of the last chunk, which takes three passes, so two of the second pass.
+    let (logits, hidden) = tapped(&model, &tokens, &chunks, Rows::Last, 5);
+    assert_eq!(bits(&logits), bits(&ends(&ALONE, &chunks)));
+    assert_eq!(
+        bits(&hidden),
+        bits(&last_rows(&want_of(&model, &tokens), &chunks, 5))
+    );
+}
+
+/// The layers whose picks the generator records: those that index.
+const INDEXERS: [usize; 3] = [2, 4, 6];
+
+/// Each layer of [`INDEXERS`]'s picks of each token, the rows the head read and the logits, the
+/// tokens fed a chunk of `chunks` at a time with every token tapped.
+fn handed(
+    model: &Model,
+    tokens: &[TokenId],
+    chunks: &[usize],
+) -> (Vec<Vec<Vec<usize>>>, Vec<f32>, Vec<f32>) {
+    let mut sequence = model.sequence();
+    let mut picks = vec![Vec::new(); INDEXERS.len()];
+    let (mut normed, mut logits) = (Vec::new(), Vec::new());
+    let mut start = 0;
+    for &chunk in chunks {
+        let taps = Taps {
+            picks: &INDEXERS,
+            tokens: chunk,
+            ..Taps::default()
+        };
+        let chunk = &tokens[start..start + chunk];
+        let got = model.forward_tapped(chunk, &mut sequence, Rows::Each, taps);
+        for token in got.picks {
+            for (layer, token) in picks.iter_mut().zip(token) {
+                layer.push(token);
+            }
+        }
+        normed.extend(got.normed);
+        logits.extend(got.logits);
+        start += chunk.len();
+    }
+    (picks, normed, logits)
+}
+
+/// Each layer of [`INDEXERS`]'s picks as the reference recorded them, a list a position.
+fn recorded_picks(top_k: usize) -> Vec<Vec<Vec<usize>>> {
+    let indexer = Reference::open("indexer.gguf");
+    let rows = |layer: usize| -> Vec<Vec<usize>> {
+        let ints = indexer.ints(&format!("indexer.{layer}.picks"));
+        let kept = |row: &[i32]| {
+            row.iter()
+                .filter_map(|p| usize::try_from(*p).ok())
+                .collect()
+        };
+        ints.chunks_exact(top_k).map(kept).collect()
+    };
+    INDEXERS.iter().map(|layer| rows(*layer)).collect()
+}
+
+/// A forward hands out its tokens' picks at the layers asked for, as the reference's indexers
+/// picked them, and the rows its head reads, which give its logits.
+#[test]
+fn a_forward_hands_out_the_picks_and_the_rows_its_head_reads() {
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    let readers = Readers::default();
+    let model = Model::load(
+        tiny.gguf(),
+        config.clone(),
+        &[],
+        readers,
+        TokenCount(4),
+        None,
+    )
+    .unwrap();
+    let tokens = tokens(&Reference::open("model.gguf"));
+    let (picks, normed, logits) = handed(&model, &tokens, &[1, 3, 5, 11]);
+    assert_eq!(picks, recorded_picks(config.indexer.top_k));
+    let mut read = vec![0.0; logits.len()];
+    model.head.apply(&normed, &mut read);
+    assert_eq!(bits(&read), bits(&logits));
+    assert_eq!(bits(&logits), bits(&ALONE));
+}
+
+/// After the reference's tokens, the keys a draft reads at each of [`INDEXERS`]: the window's,
+/// oldest first, then the compressed keys the layer reads at its last picks, as the reference's
+/// compressor wrote them; on the GPU the same within its rounding.
+#[test]
+fn a_sequence_hands_out_the_keys_a_layer_reads() {
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    let tokens = tokens(&Reference::open("model.gguf"));
+    let picks = recorded_picks(config.indexer.top_k);
+    let compressor = Reference::open("compressor.gguf");
+    let head_dim = config.attention.head_dim;
+    let window = config.attention.window.min(TOKENS);
+    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
+    let readers = Readers::default;
+    let host = Model::load(tiny.gguf(), config.clone(), &[], readers(), WHOLE, None).unwrap();
+    let on_gpu = std::slice::from_ref(&gpu);
+    let model = Model::load(tiny.gguf(), config.clone(), on_gpu, readers(), WHOLE, None).unwrap();
+    let (mut sequence, mut held) = (host.sequence(), model.sequence());
+    host.forward(&tokens, &mut sequence);
+    model.forward(&tokens, &mut held);
+    // Layer 6 reads the keys layer 4 compresses.
+    for (layer, source, picks) in [(2, 2, &picks[0]), (4, 4, &picks[1]), (6, 4, &picks[2])] {
+        let picks = &picks[TOKENS - 1];
+        let keys = host.context(&sequence, layer, picks);
+        assert_eq!(
+            keys.len(),
+            (window + picks.len()) * head_dim,
+            "layer {layer}"
+        );
+        let rows = compressor.floats(&format!("compressor.{source}.keys"));
+        let want: Vec<f32> = (picks.iter())
+            .flat_map(|p| rows[p * head_dim..(p + 1) * head_dim].iter().copied())
+            .collect();
+        let named = format!("layer {layer} compressed keys");
+        assert_close(&keys[window * head_dim..], &want, 1e-5, &named);
+        let named = format!("layer {layer} on the GPU");
+        assert_close(&model.context(&held, layer, picks), &keys, 1e-5, &named);
+    }
+}
+
+/// Each token's inputs to the [`TARGETS`], fed one at a time.
+fn want_of(model: &Model, tokens: &[TokenId]) -> Vec<f32> {
+    tapped(model, tokens, &[1; TOKENS], Rows::Each, 1).1
 }
 
 /// The model hands out each layer's picks of each expert once, a single token's as `SINGLE` each.
@@ -232,6 +441,38 @@ fn a_sequence_goes_back_to_the_last_of_its_latest_marks_at_or_before_a_position(
     assert_eq!(back(2), Some(Position(2)), "the earliest mark kept");
 }
 
+/// A sequence drops its latest mark only at the position asked for, and then goes back to the
+/// marks before it; it tells the position of its next token throughout.
+#[test]
+fn a_sequence_drops_its_latest_mark_and_keeps_the_earlier_ones() {
+    let tiny = Reference::open("tiny.gguf");
+    let readers = Readers::default();
+    let model = Model::load(tiny.gguf(), tiny.config(), &[], readers, WHOLE, None).unwrap();
+    let tokens = tokens(&Reference::open("model.gguf"));
+    let mut sequence = model.sequence();
+    assert_eq!(sequence.next(), Position(0));
+    model.forward(&tokens[..2], &mut sequence);
+    model.mark(&mut sequence).unwrap();
+    model.forward(&tokens[2..5], &mut sequence);
+    assert_eq!(sequence.next(), Position(5));
+    assert!(model.mark(&mut sequence).unwrap(), "a new mark");
+    assert!(!model.mark(&mut sequence).unwrap(), "one mark a position");
+    model.unmark(&mut sequence, Position(4));
+    model.forward(&tokens[5..7], &mut sequence);
+    assert_eq!(
+        model.rewind(&mut sequence, Position(6)).unwrap(),
+        Some(Position(5)),
+        "a mark at another position stays"
+    );
+    model.unmark(&mut sequence, Position(5));
+    assert_eq!(
+        model.rewind(&mut sequence, Position(6)).unwrap(),
+        Some(Position(2)),
+        "the mark before the dropped one"
+    );
+    assert_eq!(sequence.next(), Position(2));
+}
+
 /// A sequence taken back to a mark goes on as one that stopped there: whatever it read past the
 /// mark, the rest of its tokens gets the logits of a sequence that read them once, and gets them
 /// again from the same mark.
@@ -322,6 +563,33 @@ fn a_model_on_the_gpu_gives_the_references_logits() {
     let chunks = [1, 3, 5, 11];
     let got = logits(&model, &tokens, &chunks);
     assert_close(&got, &ends(&want, &chunks), 4e-6, "chunked");
+    let each = each(&model, &tokens, &chunks);
+    assert_close(&each, &want, 4e-6, "each");
+    let (logits, hidden) = tapped(&model, &tokens, &chunks, Rows::Each, TOKENS);
+    assert_eq!(
+        bits(&logits),
+        bits(&each),
+        "the logits of a forward without taps"
+    );
+    let reference = Reference::open("dspark.gguf").floats("draft.hidden");
+    assert_close(&hidden, &reference, 4e-6, "the tapped inputs");
+    // A single token's pass taps.
+    let (logits, hidden) = tapped(&model, &tokens, &[1; TOKENS], Rows::Each, 1);
+    assert_close(&logits, &want, 4e-6, "alone");
+    assert_close(&hidden, &reference, 4e-6, "the tapped inputs alone");
+    let (picks, normed, logits) = handed(&model, &tokens, &[1, 3, 5, 11]);
+    assert_eq!(picks, recorded_picks(model.config.indexer.top_k));
+    let host = Model::load(
+        tiny.gguf(),
+        tiny.config(),
+        &[],
+        Readers::default(),
+        WHOLE,
+        None,
+    );
+    let host_rows = handed(&host.unwrap(), &tokens, &[TOKENS]).1;
+    assert_close(&normed, &host_rows, 4e-6, "the head's rows");
+    assert_close(&logits, &want, 4e-6, "handed out");
 }
 
 /// Single tokens on the GPU, each block's work up to its routes captured into a graph, give the
@@ -341,6 +609,64 @@ fn single_tokens_through_graphs_give_the_logits_of_their_work_queued() {
     gpu.set_captures(false);
     let queued = logits(&model, &tokens, &[1; TOKENS]);
     assert!(bits(&captured) == bits(&queued), "the same logits");
+}
+
+/// Single tokens on the GPU that hand out the inputs of the layers they tap capture each block's
+/// work up to its routes into a graph, and give the logits and taps of that work queued directly.
+#[test]
+fn single_tokens_tapped_through_graphs_give_what_their_work_queued_gives() {
+    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
+    let tiny = Reference::open("tiny.gguf");
+    let (gpus, readers) = (std::slice::from_ref(&gpu), Readers::default());
+    let pass = TokenCount(4);
+    let model = Model::load(tiny.gguf(), tiny.config(), gpus, readers, pass, None).unwrap();
+    let tokens = tokens(&Reference::open("model.gguf"));
+    let captured = tapped(&model, &tokens, &[1; TOKENS], Rows::Each, 1);
+    assert!(format!("{model:?}").contains("captured: true"), "captured");
+    gpu.set_captures(false);
+    let queued = tapped(&model, &tokens, &[1; TOKENS], Rows::Each, 1);
+    assert_eq!(bits(&captured.0), bits(&queued.0), "the same logits");
+    assert_eq!(bits(&captured.1), bits(&queued.1), "the same taps");
+}
+
+/// Passes of a few tokens on the GPU, of changing sizes, that tap each token capture each block's
+/// work up to its routes into a graph, and give the logits and taps of that work queued directly.
+#[test]
+fn few_tokens_tapped_through_graphs_give_what_their_work_queued_gives() {
+    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
+    let tiny = Reference::open("tiny.gguf");
+    let (gpus, readers) = (std::slice::from_ref(&gpu), Readers::default());
+    let pass = TokenCount(4);
+    let model = Model::load(tiny.gguf(), tiny.config(), gpus, readers, pass, None).unwrap();
+    let tokens = tokens(&Reference::open("model.gguf"));
+    let chunks = [3, 2, 4, 3, 4, 4];
+    let captured = tapped(&model, &tokens, &chunks, Rows::Each, 4);
+    assert!(format!("{model:?}").contains("captured: true"), "captured");
+    gpu.set_captures(false);
+    let queued = tapped(&model, &tokens, &chunks, Rows::Each, 4);
+    assert_eq!(bits(&captured.0), bits(&queued.0), "the same logits");
+    assert_eq!(bits(&captured.1), bits(&queued.1), "the same taps");
+}
+
+/// Passes of a few tokens on the GPU, its room too small for every expert, give the reference's
+/// logits after each; untracked, they stream none of the experts in memory to the GPU.
+#[test]
+fn few_tokens_beside_experts_in_memory_give_the_references_logits() {
+    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    // A routed expert of the tiny model is three BF16 matrices.
+    let expert = 3 * config.dim * config.moe.hidden * 2;
+    let room = Bytes(2 * config.moe.experts * expert);
+    let gpus = std::slice::from_ref(&gpu);
+    let readers = Readers::default();
+    let model = Model::load_within(tiny.gguf(), config, gpus, readers.into(), WHOLE, None, room);
+    let model = model.unwrap();
+    let reference = Reference::open("model.gguf");
+    let want = reference.floats("model.logits");
+    let chunks = [8, 8, 4];
+    let got = logits(&model, &tokens(&reference), &chunks);
+    assert_close(&got, &ends(&want, &chunks), 4e-6, "few tokens a pass");
 }
 
 /// On the GPU, where a chunk's earlier passes stop before the last block, a sequence taken back
@@ -366,6 +692,43 @@ fn a_sequence_on_the_gpu_goes_on_from_a_mark_as_one_that_stopped_there() {
             assert_eq!(bits(logits), straight, "{marks:?}");
         }
     }
+}
+
+/// A sequence on the GPU cut back inside the pass it read after a mark goes on as one that read
+/// up to the cut: cuts inside a group, at a group's end and at the mark; a cut past the window
+/// leaves the sequence as it is.
+#[test]
+fn a_sequence_on_the_gpu_cut_inside_its_last_pass_goes_on_as_one_that_read_up_to_the_cut() {
+    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
+    let tiny = Reference::open("tiny.gguf");
+    let (gpus, readers) = (std::slice::from_ref(&gpu), Readers::default());
+    let pass = TokenCount(4);
+    let model = Model::load(tiny.gguf(), tiny.config(), gpus, readers, pass, None).unwrap();
+    let tokens = tokens(&Reference::open("model.gguf"));
+    let position = |at: usize| Position(u32::try_from(at).unwrap());
+    for (at, read, to) in [(7, 4, 9), (7, 4, 8), (10, 3, 10), (5, 4, 8), (12, 2, 13)] {
+        let mut sequence = model.sequence();
+        model.forward(&tokens[..at], &mut sequence);
+        assert!(model.mark(&mut sequence).unwrap());
+        model.forward(&tokens[at..at + read], &mut sequence);
+        let cut = model.cut(&mut sequence, position(to), &tokens[at..to]);
+        assert!(cut.unwrap(), "{at} {read} {to}");
+        let went = model.forward(&tokens[to..], &mut sequence);
+        let chunks = [at, to - at, TOKENS - to].into_iter().filter(|c| *c > 0);
+        let straight = logits(&model, &tokens, &chunks.collect::<Vec<_>>());
+        let straight = bits(&straight[straight.len() - model.vocab()..]);
+        assert_eq!(bits(&went), straight, "{at} {read} {to}");
+    }
+    let mut sequence = model.sequence();
+    model.forward(&tokens[..7], &mut sequence);
+    model.mark(&mut sequence).unwrap();
+    model.forward(&tokens[7..13], &mut sequence);
+    assert!(
+        !model
+            .cut(&mut sequence, position(9), &tokens[7..9])
+            .unwrap()
+    );
+    assert_eq!(sequence.next(), position(13), "left as it is");
 }
 
 /// A model on the GPU counts each layer's picks of the tokens the layer runs: a single token's as

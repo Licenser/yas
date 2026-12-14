@@ -56,7 +56,9 @@ impl Model<'_> {
     /// When `sequence` is of another model.
     pub fn mark(&self, sequence: &mut Sequence) -> Result<(), GpuError> {
         match (self, sequence) {
-            (Self::DeepSeek(model), Sequence::DeepSeek(sequence)) => model.mark(sequence),
+            (Self::DeepSeek(model), Sequence::DeepSeek(sequence)) => {
+                model.mark(sequence).map(|_| ())
+            }
             (Self::Qwen4(model), Sequence::Qwen4(sequence)) => model.mark(sequence),
             _ => panic!("a sequence of another model"),
         }

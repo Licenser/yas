@@ -15,6 +15,9 @@ use yas::cli::Cli;
 use yas::console::Console;
 use yas::deepseek41::config::{Config, ConfigError};
 use yas::deepseek41::load::LoadError;
+use yas::deepseek41::model::draft::{
+    Breaker, DraftError, Drafter, Drafting, Kind, Verify, vocabulary,
+};
 use yas::deepseek41::model::{Model as DeepSeek, PASS, gpu_context};
 use yas::deepseek41::moe::ExpertBonus;
 use yas::deepseek41::profile::{Profile, ProfileError};
@@ -97,6 +100,12 @@ enum StartError {
     },
     #[error("cannot load the model: {0}")]
     Qwen4Load(#[from] qwen4::model::LoadError),
+    #[error("cannot open the drafter: {0}")]
+    DraftFile(#[source] GgufError),
+    #[error("cannot load the drafter: {0}")]
+    Draft(#[from] DraftError),
+    #[error("--drafter-out needs a gated rule: --drafts gated:<kept>:<chance>")]
+    Ungated,
     #[error("cannot start a thread: {0}")]
     Spawn(#[source] io::Error),
     #[error("the engine thread stopped while loading the model")]
@@ -222,6 +231,15 @@ fn start(
             (None, None)
         }
     };
+    let drafts = match &architecture {
+        Architecture::DeepSeek(_) => cli.drafter().map(drafts(cli)).transpose()?,
+        Architecture::Qwen4(_) => {
+            if cli.drafter().is_some() {
+                tracing::warn!("a drafter drafts for DeepSeek's models; this model ignores it");
+            }
+            None
+        }
+    };
     let ordinals = match cli.gpus() {
         [] => vec![Gpu::roomiest()?],
         ordinals => ordinals.to_vec(),
@@ -239,6 +257,7 @@ fn start(
         log,
         tokenizer,
         context,
+        drafts,
     };
     let (loaded, outcome) = mpsc::sync_channel(1);
     let (alive, gone) = oneshot::channel::<()>();
@@ -319,6 +338,17 @@ struct Loading {
     log: Option<CallLog>,
     tokenizer: Arc<Tokenizer>,
     context: TokenCount,
+    /// The drafter, when the model decodes with drafts.
+    drafts: Option<Drafts>,
+}
+
+/// A drafter's file, the ordinal of its GPU when one is named, the rule its drafts are read by,
+/// and the breaker that rests it when one is asked for.
+struct Drafts {
+    gguf: Gguf,
+    card: Option<usize>,
+    rule: Verify,
+    breaker: Option<Breaker>,
 }
 
 impl Loading {
@@ -338,11 +368,41 @@ impl Loading {
                 return;
             }
         };
+        // The drafter loads first, so the model places its experts in the room it leaves.
+        let own_card = match &self.drafts {
+            Some(Drafts {
+                card: Some(ordinal),
+                ..
+            }) if !gpus.iter().any(|gpu| gpu.ordinal() == *ordinal) => match Gpu::new(*ordinal) {
+                Ok(gpu) => Some(gpu),
+                Err(err) => {
+                    let _ = loaded.send(Err(StartError::Gpu(err)));
+                    return;
+                }
+            },
+            _ => None,
+        };
+        let profile = self.profile.as_ref();
+        let drafter = match (&self.drafts, &self.architecture) {
+            (Some(drafts), Architecture::DeepSeek(config)) => {
+                match drafts.load(&self.gguf, config, profile, &gpus, own_card.as_ref()) {
+                    Ok(drafter) => Some(drafter),
+                    Err(err) => {
+                        let _ = loaded.send(Err(StartError::Draft(err)));
+                        return;
+                    }
+                }
+            }
+            _ => None,
+        };
+        let drafts = (drafter.as_ref().zip(self.drafts.as_ref())).map(|(drafter, drafts)| {
+            let drafting = Drafting::new(drafter, drafts.rule, self.context);
+            (drafter, drafting, drafts.breaker(drafter))
+        });
         let reading = Reading {
             readers: Readers::default(),
             progress: Some(&self.progress),
         };
-        let profile = self.profile.as_ref();
         let loading = match self.architecture {
             Architecture::DeepSeek(config) => {
                 DeepSeek::load(&self.gguf, config, &gpus, reading, PASS, profile)
@@ -382,6 +442,7 @@ impl Loading {
                     context,
                     self.learned,
                     self.log,
+                    drafts,
                     |answered, model| {
                         board.record(answered.into());
                         place(model);
@@ -392,6 +453,53 @@ impl Loading {
                 let _ = loaded.send(Err(err));
             }
         }
+    }
+}
+
+impl Drafts {
+    /// The drafter for the backbone in `backbone` of `config`: on the GPU of `gpus` with the
+    /// ordinal named, or on `own`, or on the first of `gpus`.
+    fn load<'a>(
+        &'a self,
+        backbone: &Gguf,
+        config: &Config,
+        profile: Option<&Profile>,
+        gpus: &'a [Gpu],
+        own: Option<&'a Gpu>,
+    ) -> Result<Drafter<'a>, DraftError> {
+        let named = |gpu: &&Gpu| self.card.is_none_or(|ordinal| gpu.ordinal() == ordinal);
+        let gpu = own.or_else(|| gpus.iter().find(named)).unwrap_or(&gpus[0]);
+        let drafter = Drafter::load_on(&self.gguf, config, vocabulary(backbone), profile, gpu)?;
+        tracing::info!("drafting on GPU {}", gpu.ordinal());
+        Ok(drafter)
+    }
+
+    /// The breaker that rests `drafter`, when one is asked for and a test can score the drafter:
+    /// a `DFly2` drafter hands a ring no rows.
+    fn breaker(&self, drafter: &Drafter) -> Option<Breaker> {
+        let breaker = self.breaker.clone()?;
+        if drafter.settings().kind == Kind::DFly2 {
+            tracing::warn!("--drafter-out leaves a DFly2 drafter drafting: a test cannot score it");
+            return None;
+        }
+        Some(breaker)
+    }
+}
+
+/// Opens the drafter at a path with the card, the rule and the breaker `cli` names; a breaker
+/// needs a gated rule.
+fn drafts(cli: &Cli) -> impl Fn(&Path) -> Result<Drafts, StartError> {
+    let (card, rule, out) = (cli.draft_card(), cli.drafts(), cli.drafter_out());
+    move |path| {
+        let breaker = (out.map(|limits| Breaker::new(limits, rule).ok_or(StartError::Ungated)))
+            .transpose()?;
+        let gguf = Gguf::open(path).map_err(StartError::DraftFile)?;
+        Ok(Drafts {
+            gguf,
+            card,
+            rule,
+            breaker,
+        })
     }
 }
 

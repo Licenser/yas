@@ -23,7 +23,7 @@ fn stretch(tokens: u32, millis: u32) -> Stretch {
 }
 
 /// An answer to a prompt of 12 tokens, 8 of them kept and 4 read in 2 s, that sampled 9 tokens
-/// and went on from 8 of them in 2 s.
+/// and went on from 8 of them in 2 s, 3 of them drafts of the 5 read ahead.
 fn answer() -> Measured {
     Measured {
         prompt: TokenCount(12),
@@ -31,6 +31,8 @@ fn answer() -> Measured {
         read: Some(stretch(4, 2000)),
         decode: Some(stretch(8, 2000)),
         finish: Some((FinishReason::Stop, TokenCount(9))),
+        drafted: TokenCount(5),
+        drafts_kept: TokenCount(3),
     }
 }
 
@@ -56,7 +58,15 @@ fn an_answer_is_counted_with_its_tokens_and_speeds() {
     board.record(answer());
     let expected = json!({
         "answers": {"asked": 1, "finished": 1, "cut": 0, "turned_away": 0, "in_flight": 0},
-        "tokens": {"prompt": 12, "kept": 8, "read": 4, "answer": 9, "decoded": 8},
+        "tokens": {
+            "prompt": 12,
+            "kept": 8,
+            "read": 4,
+            "answer": 9,
+            "decoded": 8,
+            "drafted": 5,
+            "drafts_kept": 3,
+        },
         "prompt_tokens_per_second": 2.0,
         "decode_ms_per_token": 250.0,
         "decode_tokens_per_second": 4.0,
@@ -66,6 +76,8 @@ fn an_answer_is_counted_with_its_tokens_and_speeds() {
             "read": 4,
             "answer": 9,
             "decoded": 8,
+            "drafted": 5,
+            "drafts_kept": 3,
             "prompt_tokens_per_second": 2.0,
             "decode_ms_per_token": 250.0,
             "decode_tokens_per_second": 4.0,

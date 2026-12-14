@@ -120,7 +120,7 @@ const TILED_FROM: usize = 512;
 
 /// The kernels of `kernels/matrix.cuh` that multiply a chunk's tokens in int8 on the tensor cores,
 /// by the type of the matrices they read: in tiles of 128 tokens and of 32, alone and grouped, then
-/// a single token's, alone, grouped and picked from a table.
+/// a single token's, alone, grouped and picked from a table, and a few tokens'.
 const INT8_KERNELS: [Int8Names; 12] = [
     Int8Names {
         kind: GgmlType::IQ2_XXS,
@@ -132,6 +132,7 @@ const INT8_KERNELS: [Int8Names; 12] = [
         grouped_single: c"int8_grouped_iq2_xxs_1",
         picked: c"int8_picked_iq2_xxs_1",
         one_row: c"int8_one_row_iq2_xxs_1",
+        few: c"int8_iq2_xxs_8",
     },
     Int8Names {
         kind: GgmlType::IQ2_XS,
@@ -143,6 +144,7 @@ const INT8_KERNELS: [Int8Names; 12] = [
         grouped_single: c"int8_grouped_iq2_xs_1",
         picked: c"int8_picked_iq2_xs_1",
         one_row: c"int8_one_row_iq2_xs_1",
+        few: c"int8_iq2_xs_8",
     },
     Int8Names {
         kind: GgmlType::IQ1_M,
@@ -154,6 +156,7 @@ const INT8_KERNELS: [Int8Names; 12] = [
         grouped_single: c"int8_grouped_iq1_m_1",
         picked: c"int8_picked_iq1_m_1",
         one_row: c"int8_one_row_iq1_m_1",
+        few: c"int8_iq1_m_8",
     },
     Int8Names {
         kind: GgmlType::Q4_K,
@@ -165,6 +168,7 @@ const INT8_KERNELS: [Int8Names; 12] = [
         grouped_single: c"int8_grouped_q4_k_1",
         picked: c"int8_picked_q4_k_1",
         one_row: c"int8_one_row_q4_k_1",
+        few: c"int8_q4_k_8",
     },
     Int8Names {
         kind: GgmlType::Q5_K,
@@ -176,6 +180,7 @@ const INT8_KERNELS: [Int8Names; 12] = [
         grouped_single: c"int8_grouped_q5_k_1",
         picked: c"int8_picked_q5_k_1",
         one_row: c"int8_one_row_q5_k_1",
+        few: c"int8_q5_k_8",
     },
     Int8Names {
         kind: GgmlType::Q6_K,
@@ -187,6 +192,7 @@ const INT8_KERNELS: [Int8Names; 12] = [
         grouped_single: c"int8_grouped_q6_k_1",
         picked: c"int8_picked_q6_k_1",
         one_row: c"int8_one_row_q6_k_1",
+        few: c"int8_q6_k_8",
     },
     Int8Names {
         kind: GgmlType::Q8_0,
@@ -198,6 +204,7 @@ const INT8_KERNELS: [Int8Names; 12] = [
         grouped_single: c"int8_grouped_q8_0_1",
         picked: c"int8_picked_q8_0_1",
         one_row: c"int8_one_row_q8_0_1",
+        few: c"int8_q8_0_8",
     },
     Int8Names {
         kind: GgmlType::MXFP4,
@@ -209,6 +216,7 @@ const INT8_KERNELS: [Int8Names; 12] = [
         grouped_single: c"int8_grouped_mxfp4_1",
         picked: c"int8_picked_mxfp4_1",
         one_row: c"int8_one_row_mxfp4_1",
+        few: c"int8_mxfp4_8",
     },
     Int8Names {
         kind: GgmlType::IQ3_XXS,
@@ -220,6 +228,7 @@ const INT8_KERNELS: [Int8Names; 12] = [
         grouped_single: c"int8_grouped_iq3_xxs_1",
         picked: c"int8_picked_iq3_xxs_1",
         one_row: c"int8_one_row_iq3_xxs_1",
+        few: c"int8_iq3_xxs_8",
     },
     Int8Names {
         kind: GgmlType::IQ1_S,
@@ -231,6 +240,7 @@ const INT8_KERNELS: [Int8Names; 12] = [
         grouped_single: c"int8_grouped_iq1_s_1",
         picked: c"int8_picked_iq1_s_1",
         one_row: c"int8_one_row_iq1_s_1",
+        few: c"int8_iq1_s_8",
     },
     Int8Names {
         kind: GgmlType::IQ3_S,
@@ -242,6 +252,7 @@ const INT8_KERNELS: [Int8Names; 12] = [
         grouped_single: c"int8_grouped_iq3_s_1",
         picked: c"int8_picked_iq3_s_1",
         one_row: c"int8_one_row_iq3_s_1",
+        few: c"int8_iq3_s_8",
     },
     Int8Names {
         kind: GgmlType::IQ2_S,
@@ -253,6 +264,7 @@ const INT8_KERNELS: [Int8Names; 12] = [
         grouped_single: c"int8_grouped_iq2_s_1",
         picked: c"int8_picked_iq2_s_1",
         one_row: c"int8_one_row_iq2_s_1",
+        few: c"int8_iq2_s_8",
     },
 ];
 
@@ -267,7 +279,11 @@ struct Int8Names {
     grouped_single: &'static CStr,
     picked: &'static CStr,
     one_row: &'static CStr,
+    few: &'static CStr,
 }
+
+/// Most tokens the few-token int8 kernels multiply, the kernels' `FEW_TOKENS`.
+const FEW_TOKENS: usize = 8;
 
 /// The kernels of `kernels/matrix.cuh` that multiply a chunk's tokens in f16 on the tensor cores,
 /// grouped, by the type of the matrices they read: in tiles of 32 tokens and of 128. They serve the
@@ -458,7 +474,7 @@ pub struct Gpu {
     copies_filled: Mutex<Filled>,
     /// Page-locked memory that queued downloads copy into, kept for later ones.
     landings: Mutex<Vec<PinnedHostSlice<u8>>>,
-    /// Memory freed in single tokens' passes, for the next to take.
+    /// Memory freed in untracked passes, for the next to take.
     spare: Arc<Mutex<Spare>>,
     /// The memory of buffers that outlast passes.
     lasting: Pool,
@@ -549,8 +565,8 @@ impl Drop for Untracked<'_> {
     }
 }
 
-/// Values in GPU memory; dropped, freed, or kept for the next allocation of their size while a
-/// single token's pass runs.
+/// Values in GPU memory; dropped, freed, or kept for the next allocation of their size while an
+/// untracked pass runs.
 pub struct Buffer<T> {
     slice: ManuallyDrop<CudaSlice<T>>,
     spare: Arc<Mutex<Spare>>,
@@ -610,11 +626,11 @@ unsafe impl<'a, 'b: 'a, T> PushKernelArg<&'b mut Buffer<T>> for LaunchArgs<'a> {
     }
 }
 
-/// Memory of the work's queue freed during single tokens' passes, by size, for the allocations of
-/// the next.
+/// Memory of the work's queue freed during untracked passes, by size, for the allocations of the
+/// next.
 struct Spare {
     stream: Arc<CudaStream>,
-    /// Whether a single token's pass runs.
+    /// Whether an untracked pass runs.
     open: bool,
     /// Freed in the running pass.
     now: BTreeMap<Bytes, Vec<sys::CUdeviceptr>>,
@@ -926,6 +942,8 @@ struct Int8Kernels {
     picked_single: (&'static CStr, CudaFunction),
     /// The single-token kernel over matrices of any rows that read one token.
     one_row: (&'static CStr, CudaFunction),
+    /// The kernel of up to [`FEW_TOKENS`] tokens.
+    few: (&'static CStr, CudaFunction),
     /// The kernels of several tokens, where the GPU's module holds them.
     tiles: Option<Int8Tiles>,
 }
@@ -946,6 +964,7 @@ impl Int8Kernels {
                 grouped_single,
                 picked,
                 one_row,
+                few,
             } = *names;
             // A module holds all four tile kernels of a type, or none.
             let tile_kernels = |wide_kernel| {
@@ -962,6 +981,7 @@ impl Int8Kernels {
                 grouped_single: (grouped_single, function(grouped_single)?),
                 picked_single: (picked, function(picked)?),
                 one_row: (one_row, function(one_row)?),
+                few: (few, function(few)?),
                 tiles: held(module, wide)?.map(tile_kernels).transpose()?,
             })
         };
@@ -1255,7 +1275,7 @@ impl Gpu {
     /// on any GPU, several tokens' on one whose module holds the tile kernels.
     fn int8_kernels(&self, kind: GgmlType, tokens: usize) -> Option<&Int8Kernels> {
         let kernels = (self.int8_kernels.iter()).find(|kernels| kernels.kind == kind)?;
-        (tokens == 1 || (tokens > 1 && kernels.tiles.is_some())).then_some(kernels)
+        (tokens <= FEW_TOKENS || kernels.tiles.is_some()).then_some(kernels)
     }
 
     /// The GPU's multiprocessors, each running at least one block at a time.
@@ -1265,7 +1285,8 @@ impl Gpu {
 
     /// Whether [`Gpu::grouped_products`] takes matrices of `kind`.
     pub(crate) fn groups(&self, kind: GgmlType) -> bool {
-        self.int8_kernels(kind, 2).is_some()
+        self.int8_kernels(kind, 2)
+            .is_some_and(|kernels| kernels.tiles.is_some())
     }
 
     /// The int8 kernels for `tokens` tokens of a matrix of `kind` with `cols` columns, which the
@@ -2608,7 +2629,13 @@ impl Gpu {
         Untracked(self)
     }
 
-    /// Frees the memory kept from single tokens' passes, for a pass of many tokens to use.
+    /// Whether cudarc syncs the queues of work and copies, as it does outside [`Gpu::untracked`].
+    #[must_use]
+    pub fn tracks(&self) -> bool {
+        self.stream.context().is_event_tracking()
+    }
+
+    /// Frees the memory kept from untracked passes, for a pass of many tokens to use.
     pub fn free_spare(&self) {
         self.spare
             .lock()
@@ -3417,6 +3444,31 @@ impl GpuMatrix {
                 // SAFETY: the kernel reads `rows` rows of `cols` values of the matrix's type from
                 // `bytes` and one int8 row from `rounded`, and writes `rows` floats to `out`, which
                 // are the sizes of the buffers given.
+                unsafe { launch.launch(config) }?;
+                Ok(())
+            });
+        }
+        if tokens <= FEW_TOKENS {
+            let (name, function) = &kernels.few;
+            let block_rows = single_int8_rows(self.kind);
+            let config = LaunchConfig {
+                grid_dim: (self.rows.unsigned_abs().div_ceil(block_rows), 1, 1),
+                block_dim: (block_rows * 32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let tokens = i32::try_from(tokens).map_err(|_| too_large())?;
+            let mut launch = gpu.stream.launch_builder(function);
+            launch
+                .arg(&bytes)
+                .arg(rounded)
+                .arg(out)
+                .arg(&self.rows)
+                .arg(&self.cols)
+                .arg(&tokens);
+            return gpu.timed(name, self.at.len(), || {
+                // SAFETY: the kernel reads `rows` rows of `cols` values of the matrix's type from
+                // `bytes`, `tokens` int8 rows from `rounded`, and writes `tokens` × `rows` floats
+                // to `out`, which are the sizes of the buffers given.
                 unsafe { launch.launch(config) }?;
                 Ok(())
             });

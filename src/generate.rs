@@ -23,6 +23,9 @@ pub struct Answered {
     pub pace: Pace,
     /// Why the answer ended and the tokens it sampled; none for an answer cut short.
     pub finish: Option<(FinishReason, TokenCount)>,
+    /// The drafts the model read ahead of the sampler, and those of them the sampler picked.
+    pub drafted: TokenCount,
+    pub drafts_kept: TokenCount,
 }
 
 /// Answers `job` with the model behind `next`, which has read the prompt's first `read` tokens,
@@ -95,6 +98,8 @@ pub fn answer(
         prompt: prompted,
         pace,
         finish,
+        drafted: TokenCount(0),
+        drafts_kept: TokenCount(0),
     }
 }
 
