@@ -2,8 +2,11 @@
 //! the token the backbone picked after it, they guess a block of the tokens that follow, which the
 //! backbone then checks in one pass.
 
+mod decode;
 #[cfg(test)]
 mod tests;
+
+pub use decode::{DraftCounts, Drafting, Verify};
 
 use super::{Block, Model, first_alone};
 use crate::deepseek41::attention::Memory;

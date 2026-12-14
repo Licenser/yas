@@ -1,0 +1,221 @@
+//! Decoding with drafts: the backbone reads the token the sampler picked and the drafts after it
+//! in one pass, and serves the logits after each draft the sampler then picks from that pass.
+
+#[cfg(test)]
+mod tests;
+
+use super::{DraftMemory, Drafter};
+use crate::deepseek41::model::{Model, Rows, Sequence, Taps};
+use crate::ops::sigmoid;
+use crate::tokens::{Position, TokenCount, TokenId};
+
+/// How many of a block's drafts a step reads.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Verify {
+    /// This many, or all the block holds.
+    Fixed(usize),
+    /// Those the confidence head gives at least this chance that they and all before them hit.
+    Sure(f32),
+}
+
+impl Verify {
+    /// How many of `confidence`'s drafts a step reads.
+    fn drafts(self, confidence: &[f32]) -> usize {
+        match self {
+            Self::Fixed(n) => n.min(confidence.len()),
+            Self::Sure(least) => {
+                let mut survive = 1.0;
+                (confidence.iter())
+                    .take_while(|c| {
+                        survive *= sigmoid(**c);
+                        survive >= least
+                    })
+                    .count()
+            }
+        }
+    }
+}
+
+/// What decoding with drafts has done.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DraftCounts {
+    /// Passes after a sampled token, each with the drafts it read.
+    pub steps: usize,
+    /// Drafts read.
+    pub drafted: usize,
+    /// Drafts the sampler picked.
+    pub kept: usize,
+}
+
+/// A sequence decoded with drafts.
+#[derive(Debug)]
+pub struct Drafting<'d, 'a> {
+    drafter: &'d Drafter<'a>,
+    verify: Verify,
+    /// The positions a sequence holds at most.
+    context: TokenCount,
+    memory: DraftMemory,
+    ahead: Option<Ahead>,
+    counts: DraftCounts,
+}
+
+/// A step's pass: the tokens it read past those the sampler has picked.
+#[derive(Debug)]
+struct Ahead {
+    /// The position of the sampled token that starts the step.
+    at: Position,
+    /// Whether the step marked the sequence there.
+    marked: bool,
+    /// The sampled token, then the drafts.
+    fed: Vec<TokenId>,
+    /// The logits after each fed token.
+    logits: Vec<f32>,
+    /// Each fed token's inputs to the target layers.
+    hidden: Vec<f32>,
+    /// How many fed tokens the sampler has picked.
+    taken: usize,
+}
+
+impl<'d, 'a> Drafting<'d, 'a> {
+    /// Decoding with `drafter`'s drafts, as many a step as `verify` takes, within `context`.
+    #[must_use]
+    pub fn new(drafter: &'d Drafter<'a>, verify: Verify, context: TokenCount) -> Self {
+        Self {
+            drafter,
+            verify,
+            context,
+            memory: drafter.memory(),
+            ahead: None,
+            counts: DraftCounts::default(),
+        }
+    }
+
+    /// The drafts read ahead that the sampler has yet to pick.
+    #[must_use]
+    pub fn ahead(&self) -> &[TokenId] {
+        self.ahead
+            .as_ref()
+            .map_or(&[], |ahead| &ahead.fed[ahead.taken..])
+    }
+
+    #[must_use]
+    pub const fn counts(&self) -> DraftCounts {
+        self.counts
+    }
+
+    /// Feeds `tokens` of a prompt to `sequence` in `model` and gives the logits after the last.
+    ///
+    /// # Panics
+    ///
+    /// As [`Model::forward`], and when the sequence cannot go back to a step's mark.
+    pub fn read(&mut self, model: &Model, sequence: &mut Sequence, tokens: &[TokenId]) -> Vec<f32> {
+        self.settle(model, sequence);
+        let start = sequence.next().0;
+        let window = self.drafter.settings().stages.attention.window;
+        let taps = self.taps(window.min(tokens.len()));
+        let tapped = model.forward_tapped(tokens, sequence, Rows::Last, taps);
+        let first = start + u32::try_from(tokens.len() - taps.tokens).expect("chunks fit in u32");
+        let memory = &mut self.memory;
+        self.drafter
+            .remember(&tapped.hidden, Position(first), memory);
+        tapped.logits
+    }
+
+    /// Feeds `token`, the one the sampler picked, to `sequence` in `model` and gives the logits
+    /// after it: from the step's pass when it is the next draft read, else from a pass of it and
+    /// the drafts the stages make after it.
+    ///
+    /// # Panics
+    ///
+    /// As [`Drafting::read`].
+    pub fn next(&mut self, model: &Model, sequence: &mut Sequence, token: TokenId) -> Vec<f32> {
+        if let Some(ahead) = self.ahead.as_mut()
+            && ahead.fed.get(ahead.taken) == Some(&token)
+        {
+            self.counts.kept += 1;
+            return self.taken(model);
+        }
+        self.settle(model, sequence);
+        let at = sequence.next();
+        let room = (self.context.0.saturating_sub(at.0 + 1)) as usize;
+        let drafts = match at.0.checked_sub(1) {
+            Some(last) if room > 0 => {
+                let draft = self
+                    .drafter
+                    .draft(model, token, Position(last), &self.memory);
+                let n = self.verify.drafts(&draft.confidence).min(room);
+                draft.tokens[..n].to_vec()
+            }
+            _ => Vec::new(),
+        };
+        // Drafts are read only where the sequence can go back to: whether this step made the mark.
+        let mark = (!drafts.is_empty())
+            .then(|| model.mark(sequence).ok())
+            .flatten();
+        let fed: Vec<TokenId> = [token].into_iter().chain(drafts).collect();
+        let fed = if mark.is_some() {
+            fed
+        } else {
+            fed[..1].to_vec()
+        };
+        let marked = mark == Some(true);
+        let taps = self.taps(fed.len());
+        let tapped = model.forward_tapped(&fed, sequence, Rows::Each, taps);
+        self.counts.steps += 1;
+        self.counts.drafted += fed.len() - 1;
+        self.ahead = Some(Ahead {
+            at,
+            marked,
+            fed,
+            logits: tapped.logits,
+            hidden: tapped.hidden,
+            taken: 0,
+        });
+        self.taken(model)
+    }
+
+    /// Takes the next fed token as picked: its inputs go to the stages, its logits are given.
+    fn taken(&mut self, model: &Model) -> Vec<f32> {
+        let ahead = self.ahead.as_mut().expect("a step's pass");
+        let row = ahead.taken;
+        ahead.taken += 1;
+        let width = ahead.hidden.len() / ahead.fed.len();
+        let hidden = &ahead.hidden[row * width..(row + 1) * width];
+        let at = Position(ahead.at.0 + u32::try_from(row).expect("blocks fit in u32"));
+        self.drafter.remember(hidden, at, &mut self.memory);
+        let vocab = model.vocab();
+        ahead.logits[row * vocab..(row + 1) * vocab].to_vec()
+    }
+
+    /// Takes the drafts the sampler passed over out of `sequence` in `model`: back to the step's
+    /// mark, then the tokens it picked read again.
+    ///
+    /// # Panics
+    ///
+    /// When the sequence cannot go back to the step's mark.
+    pub fn settle(&mut self, model: &Model, sequence: &mut Sequence) {
+        let Some(ahead) = self.ahead.take() else {
+            return;
+        };
+        if ahead.taken < ahead.fed.len() {
+            let back = model.rewind(sequence, ahead.at);
+            assert_eq!(
+                back.expect("the GPU copies the mark back"),
+                Some(ahead.at),
+                "the step's mark"
+            );
+            model.forward(&ahead.fed[..ahead.taken], sequence);
+        }
+        if ahead.marked {
+            model.unmark(sequence, ahead.at);
+        }
+    }
+
+    /// Taps of the target layers for the last `tokens` tokens of a pass.
+    fn taps(&self, tokens: usize) -> Taps<'d> {
+        Taps {
+            layers: &self.drafter.settings().targets,
+            tokens,
+        }
+    }
+}

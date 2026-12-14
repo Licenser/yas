@@ -1,0 +1,179 @@
+use super::{DraftCounts, Drafting, Verify};
+use crate::deepseek41::fixture::Reference;
+use crate::deepseek41::model::Model;
+use crate::deepseek41::model::draft::Drafter;
+use crate::tokens::{TokenCount, TokenId};
+use crate::weights::plan::Readers;
+use proptest::collection::vec;
+use proptest::prelude::*;
+
+/// Room for a test's tokens and the drafts ahead of them.
+const CONTEXT: TokenCount = TokenCount(64);
+
+/// The tiny model and its drafter.
+fn tiny<'a>(tiny: &'a Reference, draft: &'a Reference) -> (Model<'a>, Drafter<'a>) {
+    let config = tiny.config();
+    let model = Model::load(
+        tiny.gguf(),
+        config.clone(),
+        &[],
+        Readers::default(),
+        CONTEXT,
+        None,
+    );
+    let model = model.unwrap();
+    let drafter = Drafter::load(
+        draft.gguf(),
+        &config,
+        model.vocab(),
+        Readers::default(),
+        None,
+    );
+    (model, drafter.unwrap())
+}
+
+/// The reference's tokens.
+fn tokens() -> Vec<TokenId> {
+    let ids = Reference::open("model.gguf")
+        .ints("model.tokens")
+        .into_iter();
+    ids.map(|t| TokenId(u32::try_from(t).unwrap())).collect()
+}
+
+fn bits(logits: &[f32]) -> Vec<u32> {
+    logits.iter().copied().map(f32::to_bits).collect()
+}
+
+/// The token of the highest logit, the first of equals.
+fn best(logits: &[f32]) -> TokenId {
+    let mut best = 0;
+    for (i, logit) in logits.iter().enumerate() {
+        if *logit > logits[best] {
+            best = i;
+        }
+    }
+    TokenId(u32::try_from(best).unwrap())
+}
+
+fn verify() -> impl Strategy<Value = Verify> {
+    prop_oneof![
+        (0..=6_usize).prop_map(Verify::Fixed),
+        (0.0..1.0_f32).prop_map(Verify::Sure),
+    ]
+}
+
+/// Whatever tokens follow a prompt, the drafts among them or not, decoding with drafts serves
+/// plain decoding's logits bit for bit, and settled it goes on as a sequence that never read the
+/// drafts.
+#[test]
+fn decoding_with_drafts_serves_the_logits_of_plain_decoding() {
+    let (tiny_model, draft_model) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
+    let (model, drafter) = tiny(&tiny_model, &draft_model);
+    let tokens = tokens();
+    let vocab = u32::try_from(model.vocab()).unwrap();
+    proptest!(ProptestConfig::with_cases(8), |(
+        verify in verify(),
+        prompt in 1..8_usize,
+        choices in vec((any::<bool>(), 0..vocab), 1..8),
+        after in 0..vocab,
+    )| {
+        let (mut plain, mut sequence) = (model.sequence(), model.sequence());
+        let mut drafting = Drafting::new(&drafter, verify, CONTEXT);
+        let want = model.forward(&tokens[..prompt], &mut plain);
+        let got = drafting.read(&model, &mut sequence, &tokens[..prompt]);
+        prop_assert_eq!(bits(&got), bits(&want));
+        // Each choice feeds the first draft ahead, when it takes one and there is one, or its token.
+        for (take, token) in choices {
+            let token = match drafting.ahead().first() {
+                Some(draft) if take => *draft,
+                _ => TokenId(token),
+            };
+            let want = model.forward(&[token], &mut plain);
+            let got = drafting.next(&model, &mut sequence, token);
+            prop_assert_eq!(bits(&got), bits(&want), "after {:?}", token);
+        }
+        drafting.settle(&model, &mut sequence);
+        prop_assert_eq!(sequence.next(), plain.next());
+        let want = model.forward(&[TokenId(after)], &mut plain);
+        let got = model.forward(&[TokenId(after)], &mut sequence);
+        prop_assert_eq!(bits(&got), bits(&want));
+    });
+}
+
+/// Greedy answers decoded with drafts are plain greedy answers, whichever drafts each step reads.
+#[test]
+fn greedy_answers_with_drafts_are_plain_greedy_answers() {
+    let (tiny_model, draft_model) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
+    let (model, drafter) = tiny(&tiny_model, &draft_model);
+    let prompt = &tokens()[..5];
+    let answer = |next: &mut dyn FnMut(TokenId) -> Vec<f32>, mut logits: Vec<f32>| {
+        (0..8)
+            .map(|_| {
+                let token = best(&logits);
+                logits = next(token);
+                token
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut plain = model.sequence();
+    let first = model.forward(prompt, &mut plain);
+    let want = answer(&mut |token| model.forward(&[token], &mut plain), first);
+    for verify in [Verify::Fixed(5), Verify::Sure(0.2)] {
+        let mut sequence = model.sequence();
+        let mut drafting = Drafting::new(&drafter, verify, CONTEXT);
+        let first = drafting.read(&model, &mut sequence, prompt);
+        let next = &mut |token| drafting.next(&model, &mut sequence, token);
+        assert_eq!(answer(next, first), want, "{verify:?}");
+    }
+}
+
+/// A step reads the token the sampler picked and the drafts the rule takes in one pass, serves
+/// the logits after the drafts the sampler then picks from that pass, and counts them.
+#[test]
+fn a_step_serves_the_drafts_the_sampler_picks_from_its_pass() {
+    let (tiny_model, draft_model) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
+    let (model, drafter) = tiny(&tiny_model, &draft_model);
+    let tokens = tokens();
+    let mut sequence = model.sequence();
+    let mut drafting = Drafting::new(&drafter, Verify::Fixed(3), CONTEXT);
+    drafting.read(&model, &mut sequence, &tokens[..4]);
+    drafting.next(&model, &mut sequence, tokens[4]);
+    let drafts = drafting.ahead().to_vec();
+    assert_eq!(drafts.len(), 3, "the drafts the rule takes");
+    assert_eq!(sequence.next().0, 8, "read with the token in one pass");
+    drafting.next(&model, &mut sequence, drafts[0]);
+    assert_eq!(drafting.ahead(), &drafts[1..]);
+    let counts = DraftCounts {
+        steps: 1,
+        drafted: 3,
+        kept: 1,
+    };
+    assert_eq!(drafting.counts(), counts);
+    let other = TokenId((drafts[1].0 + 1) % u32::try_from(model.vocab()).unwrap());
+    drafting.next(&model, &mut sequence, other);
+    assert_eq!(
+        drafting.counts().steps,
+        2,
+        "a pick off the drafts starts a step"
+    );
+    assert_eq!(drafting.counts().kept, 1);
+}
+
+/// Drafts stop short of the context's end.
+#[test]
+fn drafts_stay_within_the_context() {
+    let (tiny_model, draft_model) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
+    let (model, drafter) = tiny(&tiny_model, &draft_model);
+    let tokens = tokens();
+    let mut sequence = model.sequence();
+    let context = TokenCount(7);
+    let mut drafting = Drafting::new(&drafter, Verify::Fixed(5), context);
+    drafting.read(&model, &mut sequence, &tokens[..4]);
+    drafting.next(&model, &mut sequence, tokens[4]);
+    assert_eq!(
+        drafting.ahead().len(),
+        2,
+        "two drafts after the token at position 4"
+    );
+    assert_eq!(sequence.next().0, 7);
+}
