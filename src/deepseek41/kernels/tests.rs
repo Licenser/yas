@@ -415,6 +415,31 @@ proptest! {
         prop_assert_eq!(bits(&gpu.download(&got).unwrap()), bits(&want));
     }
 
+    /// A row of a buffer takes its bias to the host's bits, its pick is the first of its largest,
+    /// and the rest of the buffer stays; values from a few make ties.
+    #[test]
+    fn a_row_takes_its_bias_and_picks_its_first_largest(
+        architecture in architecture(),
+        (row, bias) in select(vec![1_usize, 255, 256, 1000, 4099]).prop_flat_map(|n| {
+            let few = || vec(select(vec![-1.5_f32, 0.25, 0.5, 2.0, 3.75]), n);
+            (few(), few())
+        }),
+        (before, after) in (0_usize..300, 0_usize..300),
+    ) {
+        let kernels = kernels_of(architecture);
+        let gpu = kernels.gpu;
+        let sum: Vec<f32> = row.iter().zip(&bias).map(|(r, b)| r + b).collect();
+        let first_largest = (0..sum.len()).fold(0, |best, i| if sum[i] > sum[best] { i } else { best });
+        let around = |row: &[f32]| [vec![7.0; before], row.to_vec(), vec![-7.0; after]].concat();
+        let mut got = gpu.upload(&around(&row)).unwrap();
+        let mut best = gpu.upload(&[u32::MAX]).unwrap();
+        let mut view = got.slice_mut(before..before + row.len());
+        let bias = gpu.upload(&bias).unwrap();
+        kernels.add_likeliest(&mut view, &bias, &mut best).unwrap();
+        prop_assert_eq!(bits(&gpu.download(&got).unwrap()), bits(&around(&sum)));
+        prop_assert_eq!(gpu.download(&best).unwrap(), vec![u32::try_from(first_largest).unwrap()]);
+    }
+
     /// Columns land where they are sent, and the rest of the rows stay.
     #[test]
     fn columns_copy_to_their_places(

@@ -14,6 +14,7 @@ use super::{Block, Model, Sequence, Taps, first_alone};
 use crate::deepseek41::attention::Memory;
 use crate::deepseek41::config::{self, AttentionSizes, Config, Hyper, Layer};
 use crate::deepseek41::hyper::collapse;
+use crate::deepseek41::kernels::Kernels;
 use crate::deepseek41::load::{LoadError, Loader};
 use crate::deepseek41::moe::ExpertId;
 use crate::deepseek41::profile::Profile;
@@ -675,6 +676,11 @@ impl<'a> Drafter<'a> {
             stage.attention.draft(x, last, windows, out, kernels);
         };
         let (x, normed) = self.staged(model, &mut stream, &weights.norm, attend);
+        let both = |k: &&Kernels| model.head.is_on(k.gpu) && weights.markov_head.is_on(k.gpu);
+        if let Some(kernels) = kernels.filter(both) {
+            return markov_on_gpu(weights, &model.head, kernels, anchor, &x, &normed)
+                .expect("the GPU picks the drafts");
+        }
         let vocab = model.vocab();
         let mut logits = vec![0.0; self.settings.block * vocab];
         model.head.apply(&normed, &mut logits);
@@ -801,6 +807,48 @@ fn markov(weights: &DraftWeights, anchor: TokenId, x: &[f32], mut logits: Vec<f3
         logits,
         confidence,
     }
+}
+
+/// As [`markov`], on the GPU of `kernels`, which holds the backbone's `head` and the Markov head:
+/// the stages' `normed` output goes through `head` there, and each token's pick alone comes back.
+fn markov_on_gpu(
+    weights: &DraftWeights,
+    head: &Weights,
+    kernels: &Kernels,
+    anchor: TokenId,
+    x: &[f32],
+    normed: &[f32],
+) -> Result<Draft, GpuError> {
+    let DraftWeights {
+        markov_embed,
+        markov_head,
+        confidence: weights,
+        ..
+    } = weights;
+    let gpu = kernels.gpu;
+    let embed = markov_embed.in_memory().expect("the Markov rows in memory");
+    let (rank, vocab) = (markov_embed.cols(), markov_head.rows());
+    let mut logits = head.apply_on_gpu(gpu, &gpu.upload(normed)?)?;
+    let dim = x.len() / (logits.len() / vocab);
+    let mut best = gpu.upload(&[0_u32])?;
+    let (mut tokens, mut confidence) = (Vec::new(), Vec::new());
+    let mut previous = anchor;
+    let mut joined = vec![0.0; dim + rank];
+    for (i, x) in x.chunks_exact(dim).enumerate() {
+        joined[..dim].copy_from_slice(x);
+        embed.row(previous.0 as usize, &mut joined[dim..]);
+        let bias = markov_head.apply_on_gpu(gpu, &gpu.upload(&joined[dim..])?)?;
+        let mut row = logits.slice_mut(i * vocab..(i + 1) * vocab);
+        kernels.add_likeliest(&mut row, &bias, &mut best)?;
+        confidence.push(dot(weights, &joined));
+        previous = TokenId(gpu.download(&best)?[0]);
+        tokens.push(previous);
+    }
+    Ok(Draft {
+        tokens,
+        logits: gpu.download(&logits)?,
+        confidence,
+    })
 }
 
 /// The index of the largest of `logits`, the first of equals.
