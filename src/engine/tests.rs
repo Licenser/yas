@@ -409,6 +409,52 @@ fn a_prompt_that_ends_at_a_mark_without_its_logits_is_read_from_before_it() {
     assert_eq!(bits(&again), bits(&first));
 }
 
+/// An answer's draft counts are those its decoding added to the conversation's: the counts of two
+/// answers in turn, each of which read drafts, add up to the conversation's, field by field.
+#[test]
+fn an_answers_draft_counts_are_those_its_decoding_added() {
+    let (tiny, draft) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
+    let model = host(&tiny);
+    let config = tiny.config();
+    let drafter = Drafter::load(
+        draft.gguf(),
+        &config,
+        model.vocab(),
+        Readers::default(),
+        None,
+    );
+    let drafter = drafter.unwrap();
+    let drafting = Drafting::new(&drafter, Verify::Fixed(3), CONTEXT);
+    let mut conversation = Conversation::new(&model, Some((&drafter, drafting)));
+    let tokens = |ids: std::ops::Range<u32>| ids.map(TokenId).collect::<Vec<_>>();
+    // Each turn's message goes on after the conversation, the answer before it included.
+    let turns = [
+        (tokens(3..6), tokens(6..9)),
+        (tokens(9..11), tokens(11..14)),
+    ];
+    let [first, second] = turns.map(|(message, answer)| {
+        let prompt = [&conversation.read[..], &message[..]].concat();
+        let (held, marks) = conversation.resume(&prompt, &model, &TOKENIZER);
+        let before = conversation.counts();
+        conversation.feed(&prompt[held.0 as usize..], &model, marks);
+        for token in &answer {
+            conversation.feed(slice::from_ref(token), &model, marks);
+        }
+        conversation.settle(&model, before)
+    });
+    assert!(
+        first.read > 0 && second.read > 0,
+        "drafts read in each answer: {first:?} {second:?}"
+    );
+    let sum = DraftCounts {
+        steps: first.steps + second.steps,
+        read: first.read + second.read,
+        drafted: first.drafted + second.drafted,
+        kept: first.kept + second.kept,
+    };
+    assert_eq!(sum, conversation.counts());
+}
+
 /// A prompt that parts within the prompt before it shows whether the conversation's prompts hold
 /// a trailer, and one that goes on after it that they hold none; the same prompt again shows
 /// nothing.

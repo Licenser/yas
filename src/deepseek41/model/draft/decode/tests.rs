@@ -167,6 +167,7 @@ fn a_step_serves_the_drafts_the_sampler_picks_from_its_pass() {
     assert_eq!(drafting.ahead(), &drafts[1..]);
     let counts = DraftCounts {
         steps: 1,
+        read: 1,
         drafted: 3,
         kept: 1,
     };
@@ -179,6 +180,67 @@ fn a_step_serves_the_drafts_the_sampler_picks_from_its_pass() {
         "a pick off the drafts starts a step"
     );
     assert_eq!(drafting.counts().kept, 1);
+}
+
+/// A step that read drafts adds one to the steps that read drafts, however many it read; under a
+/// rule that reads none every step is counted and none of them read drafts.
+#[test]
+fn a_step_that_read_drafts_counts_once() {
+    let (tiny_model, draft_model) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
+    let (model, drafter) = tiny(&tiny_model, &draft_model);
+    let (tokens, vocab) = (tokens(), u32::try_from(model.vocab()).unwrap());
+    let block = drafter.settings().block;
+    for (drafts, read) in [(0, 0), (block, 3)] {
+        let mut sequence = model.sequence();
+        let mut drafting = Drafting::new(&drafter, Verify::Fixed(drafts), CONTEXT);
+        drafting.read(&drafter, &model, &mut sequence, &tokens[..4]);
+        for token in &tokens[4..7] {
+            // Every pick is off the drafts: each starts a step.
+            let token = match drafting.ahead().first() {
+                Some(draft) => TokenId((draft.0 + 1) % vocab),
+                None => *token,
+            };
+            drafting.next(&drafter, &model, &mut sequence, token);
+        }
+        let counts = drafting.counts();
+        let got = (counts.steps, counts.read, counts.drafted);
+        assert_eq!(got, (3, read, read * drafts), "{drafts} drafts a step");
+    }
+}
+
+/// Whatever the rule and the picks, the steps counted as reading drafts are those that left
+/// drafts ahead, and the drafts counted are those they left: a step's drafts stay ahead until the
+/// sampler picks them, so right after a step the drafts ahead are those its pass read.
+#[test]
+fn the_steps_that_read_drafts_are_those_that_left_drafts_ahead() {
+    let (tiny_model, draft_model) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
+    let (model, drafter) = tiny(&tiny_model, &draft_model);
+    let tokens = tokens();
+    let vocab = u32::try_from(model.vocab()).unwrap();
+    proptest!(ProptestConfig::with_cases(4), |(
+        verify in verify(),
+        prompt in 1..8_usize,
+        choices in vec((any::<bool>(), 0..vocab), 1..8),
+    )| {
+        let mut sequence = model.sequence();
+        let mut drafting = Drafting::new(&drafter, verify, CONTEXT);
+        drafting.read(&drafter, &model, &mut sequence, &tokens[..prompt]);
+        let (mut read, mut drafts) = (0, 0);
+        for (take, token) in choices {
+            let token = match drafting.ahead().first() {
+                Some(draft) if take => *draft,
+                _ => TokenId(token),
+            };
+            let steps = drafting.counts().steps;
+            drafting.next(&drafter, &model, &mut sequence, token);
+            if drafting.counts().steps > steps {
+                read += usize::from(!drafting.ahead().is_empty());
+                drafts += drafting.ahead().len();
+            }
+        }
+        let counts = drafting.counts();
+        prop_assert_eq!((counts.read, counts.drafted), (read, drafts));
+    });
 }
 
 /// Drafts stop short of the context's end.

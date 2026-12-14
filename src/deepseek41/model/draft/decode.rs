@@ -80,6 +80,8 @@ impl FromStr for Verify {
 pub struct DraftCounts {
     /// Passes after a sampled token, each with the drafts it read.
     pub steps: usize,
+    /// Steps that read drafts.
+    pub read: usize,
     /// Drafts read.
     pub drafted: usize,
     /// Drafts the sampler picked.
@@ -425,6 +427,7 @@ impl Drafting {
         let taps = drafter.taps(fed.len());
         let tapped = model.forward_tapped(&fed, sequence, Rows::Each, taps);
         self.counts.steps += 1;
+        self.counts.read += usize::from(fed.len() > 1);
         self.counts.drafted += fed.len() - 1;
         self.ahead = Some(Ahead {
             at,

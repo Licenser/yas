@@ -104,6 +104,7 @@ impl Trial {
             .take_while(|(draft, token)| draft == token)
             .count();
         self.counts.steps += 1;
+        self.counts.read += usize::from(read > 0);
         self.counts.drafted += read;
         self.counts.kept += kept;
         self.anchor = after(anchor + kept);

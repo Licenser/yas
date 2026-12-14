@@ -423,6 +423,7 @@ impl<'d, 'a> Conversation<'d, 'a> {
         let now = drafting.counts();
         DraftCounts {
             steps: now.steps - before.steps,
+            read: now.read - before.read,
             drafted: now.drafted - before.drafted,
             kept: now.kept - before.kept,
         }

@@ -202,6 +202,7 @@ fn a_step_keeps_its_drafts_up_to_the_first_passed_over() {
     let counts = counts_as_decoded(&model, &drafter, whole, &tokens[..4], &picks).unwrap();
     let want = DraftCounts {
         steps: 4,
+        read: 4,
         drafted: 4 * block,
         kept: block,
     };
