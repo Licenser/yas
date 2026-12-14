@@ -18,7 +18,7 @@ use yas::deepseek41::model::{Model, PASS, gpu_context};
 use yas::deepseek41::moe::ExpertBonus;
 use yas::deepseek41::profile::{Profile, ProfileError};
 use yas::engine::{self, Engine, Job, Learned, LearnedError, QueueDepth};
-use yas::gguf::{Gguf, GgufError, MetadataError};
+use yas::gguf::{Absent, Gguf, GgufError, MetadataError};
 use yas::gpu::{Gpu, GpuError};
 use yas::gui::{self, Files, NoPage};
 use yas::openai::ModelId;
@@ -83,12 +83,30 @@ enum StartError {
     Gpu(#[from] GpuError),
     #[error("cannot load the model: {0}")]
     Load(#[from] LoadError),
+    #[error("cannot load the model: {source}, and {absent}")]
+    Absent {
+        source: LoadError,
+        absent: Box<Absent>,
+    },
     #[error("cannot start a thread: {0}")]
     Spawn(#[source] io::Error),
     #[error("the engine thread stopped while loading the model")]
     Stopped,
     #[error("the engine thread stopped, so the server has stopped too")]
     EngineStopped,
+}
+
+impl StartError {
+    /// The load's failure, told with the shards not on disk when it misses a tensor.
+    fn load(err: LoadError, absent: Option<&Absent>) -> Self {
+        match (err, absent) {
+            (source @ LoadError::Missing { .. }, Some(absent)) => Self::Absent {
+                source,
+                absent: Box::new(absent.clone()),
+            },
+            (err, _) => Self::Load(err),
+        }
+    }
 }
 
 /// Serves the API until Ctrl-C, while the model `cli` names loads and `console` shows how far, then
@@ -158,6 +176,9 @@ fn start(
     tracing::info!("loading {}", path.display());
     threads::start(&threads::engine_cpus()?)?;
     let mut gguf = Gguf::open(path)?;
+    if let Some(absent) = gguf.absent() {
+        tracing::warn!("{absent}");
+    }
     for tables in cli.tables() {
         gguf.add(tables)?;
     }
@@ -298,7 +319,7 @@ impl Loading {
                 );
             }
             Err(err) => {
-                let _ = loaded.send(Err(StartError::Load(err)));
+                let _ = loaded.send(Err(StartError::load(err, self.gguf.absent())));
             }
         }
     }
