@@ -938,16 +938,7 @@ impl Gpu {
         let matrix = context.load_module(Ptx::from_binary(MATRIX.of(architecture).to_vec()))?;
         let stream = first_stream(&context)?;
         let copies = context.new_stream()?;
-        let grids: [(&str, Vec<u8>); 4] = [
-            ("ksigns_iq2xs", grids::KSIGNS_IQ2XS.to_vec()),
-            ("iq2xxs_grid", le_bytes(&grids::IQ2XXS_GRID)),
-            ("iq2xs_grid", le_bytes(&grids::IQ2XS_GRID)),
-            ("iq1s_grid", le_bytes(&grids::IQ1S_GRID)),
-        ];
-        for (name, bytes) in grids {
-            let mut global = matrix.get_global(name, &stream)?;
-            stream.memcpy_htod(&bytes, &mut global)?;
-        }
+        upload_grids(&matrix, &stream)?;
         let load = |&(kind, name): &(GgmlType, &'static CStr)| -> Result<Kernel, GpuError> {
             let function = matrix.load_function(&name.to_string_lossy())?;
             Ok(Kernel {
@@ -2547,6 +2538,21 @@ fn timed_on<R>(
     }
     let mut timing = timing.lock().unwrap_or_else(PoisonError::into_inner);
     timing.time(stream, name, bytes, work)
+}
+
+/// Copies the tables the IQ kernels decode with into `matrix`'s globals.
+fn upload_grids(matrix: &Arc<CudaModule>, stream: &Arc<CudaStream>) -> Result<(), DriverError> {
+    let grids: [(&str, Vec<u8>); 4] = [
+        ("ksigns_iq2xs", grids::KSIGNS_IQ2XS.to_vec()),
+        ("iq2xxs_grid", le_bytes(&grids::IQ2XXS_GRID)),
+        ("iq2xs_grid", le_bytes(&grids::IQ2XS_GRID)),
+        ("iq1s_grid", le_bytes(&grids::IQ1S_GRID)),
+    ];
+    for (name, bytes) in grids {
+        let mut global = matrix.get_global(name, stream)?;
+        stream.memcpy_htod(&bytes, &mut global)?;
+    }
+    Ok(())
 }
 
 /// `words` as the GPU reads them: each one's bytes, least significant first.
