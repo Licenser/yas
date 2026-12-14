@@ -1765,13 +1765,28 @@ impl Block<'_> {
         handoff: &mut Handoff,
         config: &Config,
     ) -> Vec<f32> {
+        let attend = |x: &[f32], out: &mut [f32]| {
+            self.attention.forward(x, start, memory, handoff, out);
+        };
+        self.around(stream, pre, config, attend)
+    }
+
+    /// Runs the tokens of `stream` through `attend`, its copies collapsed by `pre`, then through
+    /// the experts; gives the weights that collapse the copies for the next block.
+    fn around(
+        &self,
+        stream: &mut [f32],
+        pre: &[f32],
+        config: &Config,
+        attend: impl FnOnce(&[f32], &mut [f32]),
+    ) -> Vec<f32> {
         let (copies, eps) = (config.hyper.copies, config.norm_eps);
         let tokens = stream.len() / (copies * config.dim);
         probes::attention_start(self.layer, tokens);
         let attention_mixes = self.attention_hyper.mix(stream);
         let x = collapsed(stream, pre, copies, &self.attention_norm, eps);
         let mut out = vec![0.0; x.len()];
-        self.attention.forward(&x, start, memory, handoff, &mut out);
+        attend(&x, &mut out);
         expand(&attention_mixes, &out, stream);
         probes::attention_done(self.layer);
         probes::moe_start(self.layer, tokens);
