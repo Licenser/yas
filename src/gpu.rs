@@ -334,6 +334,8 @@ pub enum GpuError {
     TooLarge { rows: usize, cols: usize },
     #[error("host memory the GPU copies into is not page-locked for it")]
     Unlocked,
+    #[error("the GPU has no kernel for a {0}")]
+    Shape(String),
 }
 
 /// A GPU, with a stream and the kernels loaded onto it.

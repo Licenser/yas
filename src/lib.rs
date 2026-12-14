@@ -5,6 +5,7 @@ pub mod api;
 pub mod chat;
 pub mod cli;
 pub mod deepseek41;
+pub mod delta;
 pub mod engine;
 pub mod generate;
 pub mod gguf;
