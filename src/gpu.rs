@@ -172,6 +172,20 @@ const INT8_KERNELS: [(GgmlType, &CStr, &CStr, &CStr, &CStr, &CStr, &CStr); 6] = 
     ),
 ];
 
+/// The kernels of `kernels/matrix.cuh` that multiply a few tokens in int8, a warp a row, by the type
+/// of the matrices they read.
+const FEW_KERNELS: [(GgmlType, &CStr); 6] = [
+    (GgmlType::IQ2_XXS, c"int8_iq2_xxs_8"),
+    (GgmlType::IQ2_XS, c"int8_iq2_xs_8"),
+    (GgmlType::IQ1_M, c"int8_iq1_m_8"),
+    (GgmlType::Q5_K, c"int8_q5_k_8"),
+    (GgmlType::Q6_K, c"int8_q6_k_8"),
+    (GgmlType::Q8_0, c"int8_q8_0_8"),
+];
+
+/// Most tokens the few-token int8 kernels multiply, the kernels' `FEW_TOKENS`.
+const FEW_TOKENS: usize = 8;
+
 /// The kernels of `kernels/matrix.cuh` that multiply a chunk's tokens in f16 on the tensor cores,
 /// grouped, by the type of the matrices they read: in tiles of 32 tokens and of 128. They serve the
 /// types whose f16 kernels outrun their int8 ones.
@@ -759,6 +773,8 @@ struct Int8Kernels {
     single: (&'static CStr, CudaFunction),
     /// The single-token kernel over several matrices, a token each.
     grouped_single: (&'static CStr, CudaFunction),
+    /// The kernel of up to [`FEW_TOKENS`] tokens.
+    few: (&'static CStr, CudaFunction),
     /// The kernels of several tokens, where the GPU's module holds them.
     tiles: Option<Int8Tiles>,
 }
@@ -786,10 +802,14 @@ impl Int8Kernels {
                     grouped_wide: (grouped_wide, function(grouped_wide)?),
                 })
             };
+            let &(_, few) = (FEW_KERNELS.iter())
+                .find(|few| few.0 == kind)
+                .expect("a few-token kernel for each int8 type");
             Ok(Self {
                 kind,
                 single: (single, function(single)?),
                 grouped_single: (grouped_single, function(grouped_single)?),
+                few: (few, function(few)?),
                 tiles: held(module, wide)?.map(tile_kernels).transpose()?,
             })
         };
@@ -1047,7 +1067,7 @@ impl Gpu {
     /// on any GPU, several tokens' on one whose module holds the tile kernels.
     fn int8_kernels(&self, kind: GgmlType, tokens: usize) -> Option<&Int8Kernels> {
         let kernels = (self.int8_kernels.iter()).find(|kernels| kernels.kind == kind)?;
-        (tokens == 1 || (tokens > 1 && kernels.tiles.is_some())).then_some(kernels)
+        (tokens <= FEW_TOKENS || kernels.tiles.is_some()).then_some(kernels)
     }
 
     /// The GPU's multiprocessors, each running at least one block at a time.
@@ -1057,7 +1077,8 @@ impl Gpu {
 
     /// Whether [`Gpu::grouped_products`] takes matrices of `kind`.
     pub(crate) fn groups(&self, kind: GgmlType) -> bool {
-        self.int8_kernels(kind, 2).is_some()
+        self.int8_kernels(kind, 2)
+            .is_some_and(|kernels| kernels.tiles.is_some())
     }
 
     /// The int8 kernels for `tokens` tokens of a matrix of `kind` with `cols` columns, which the
@@ -2934,6 +2955,31 @@ impl GpuMatrix {
                 // SAFETY: the kernel reads `rows` rows of `cols` values of the matrix's type from
                 // `bytes` and one int8 row from `rounded`, and writes `rows` floats to `out`, which
                 // are the sizes of the buffers given.
+                unsafe { launch.launch(config) }?;
+                Ok(())
+            });
+        }
+        if tokens <= FEW_TOKENS {
+            let (name, function) = &kernels.few;
+            let block_rows = single_int8_rows(self.kind);
+            let config = LaunchConfig {
+                grid_dim: (self.rows.unsigned_abs().div_ceil(block_rows), 1, 1),
+                block_dim: (block_rows * 32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let tokens = i32::try_from(tokens).map_err(|_| too_large())?;
+            let mut launch = gpu.stream.launch_builder(function);
+            launch
+                .arg(&bytes)
+                .arg(&rounded)
+                .arg(out)
+                .arg(&self.rows)
+                .arg(&self.cols)
+                .arg(&tokens);
+            return gpu.timed(name, self.at.len(), || {
+                // SAFETY: the kernel reads `rows` rows of `cols` values of the matrix's type from
+                // `bytes`, `tokens` int8 rows from `rounded`, and writes `tokens` × `rows` floats
+                // to `out`, which are the sizes of the buffers given.
                 unsafe { launch.launch(config) }?;
                 Ok(())
             });

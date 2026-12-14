@@ -1,5 +1,5 @@
 use super::{
-    Architecture, Buffer, Bytes, CopyMemory, Gpu, GpuError, GpuMatrix, HALF_GEMM_FROM,
+    Architecture, Buffer, Bytes, CopyMemory, FEW_TOKENS, Gpu, GpuError, GpuMatrix, HALF_GEMM_FROM,
     INLINE_PIECE, MATRIX_ALIGN, MOST_MATRICES, SPAN_ALIGN, STAGE, Timing, TokenRows, Tokens,
     int8_row_bytes, monotonic_ns, retrying,
 };
@@ -206,8 +206,8 @@ proptest! {
         prop_assert_eq!(GPU.download(&GPU.upload(&signed).unwrap()).unwrap(), signed);
     }
 
-    /// Tokens never mix on the GPU: a batch gives each token what it gets beside a copy of
-    /// itself, bit for bit, however its blocks share the tokens, a group or several each.
+    /// Tokens never mix on the GPU: a batch gives each token what it gets beside copies of itself
+    /// in a batch the same kernels take, bit for bit, however its blocks share the tokens.
     #[test]
     fn tokens_of_a_batch_multiply_as_in_any_other(
         architecture in architecture(),
@@ -232,7 +232,8 @@ proptest! {
         };
         let batch = products(&x);
         for (t, token) in x.chunks_exact(cols).enumerate() {
-            let pair = products(&[token, token].concat());
+            let copies = if tokens > FEW_TOKENS { FEW_TOKENS + 1 } else { 2 };
+            let pair = products(&token.repeat(copies));
             let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
             let (got, want) = (&batch[t * rows..(t + 1) * rows], &pair[..rows]);
             prop_assert_eq!(bits(got), bits(want), "token {}", t);
@@ -296,6 +297,42 @@ fn chunks_of_every_int8_type_are_the_decoded_dot_products() {
             );
         }
         grouped_products_are_each_matrixs_own(gpu, &mut rng);
+    }
+}
+
+/// On each architecture, each of a few tokens of each int8 type gives the products a single token
+/// gives alone, bit for bit, so a pass of a few tokens reads what one-token passes read.
+#[test]
+fn a_few_tokens_give_each_tokens_single_products() {
+    let mut rng = StdRng::seed_from_u64(9);
+    let kinds = [
+        GgmlType::IQ2_XXS,
+        GgmlType::IQ2_XS,
+        GgmlType::IQ1_M,
+        GgmlType::Q5_K,
+        GgmlType::Q6_K,
+        GgmlType::Q8_0,
+    ];
+    let shapes = [(13, 256), (130, 2304), (3, 8448)];
+    for gpu in GPUS.iter() {
+        for (kind, (rows, cols)) in kinds.into_iter().flat_map(|k| shapes.map(|s| (k, s))) {
+            let bytes = drawn(kind, rows, cols, &mut rng);
+            let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
+            for tokens in [2, 5, 8] {
+                let x: Vec<f32> = (0..tokens * cols)
+                    .map(|_| rng.random_range(-1.0..1.0))
+                    .collect();
+                let together = products_on(gpu, &matrix, &x);
+                for (t, token) in x.chunks_exact(cols).enumerate() {
+                    let alone = products_on(gpu, &matrix, token);
+                    assert_eq!(
+                        together[t * rows..(t + 1) * rows],
+                        alone[..],
+                        "{kind:?}, token {t} of {tokens}, {rows}x{cols} on {gpu:?}"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -858,8 +895,9 @@ fn grouped_products_are_each_matrixs_own(gpu: &Gpu, rng: &mut StdRng) {
             );
             continue;
         }
-        // Beside another, a single token takes the tile kernels, whose sums the grouped ones match.
-        let alone = products_on(gpu, matrix, &[span, span].concat());
+        // Beside copies past the few-token kernels' reach, a span takes the tile kernels, whose sums
+        // the grouped ones match.
+        let alone = products_on(gpu, matrix, &span.repeat(FEW_TOKENS + 1));
         let want = &alone[..count * rows];
         let got = &got[first * rows..(first + count) * rows];
         assert_eq!(
