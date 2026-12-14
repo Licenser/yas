@@ -66,7 +66,7 @@ fn scales(kind: GgmlType) -> &'static [usize] {
         | GgmlType::IQ1_S
         | GgmlType::IQ3_S
         | GgmlType::IQ2_S => &[0],
-        GgmlType::Q5_K => &[0, 2],
+        GgmlType::Q4_K | GgmlType::Q5_K => &[0, 2],
         GgmlType::Q6_K => &[208],
         GgmlType::IQ1_M | GgmlType::MXFP4 => &[],
         other => panic!("no scales known for {other:?}"),
@@ -180,6 +180,7 @@ fn kind() -> impl Strategy<Value = GgmlType> {
         Just(GgmlType::F32),
         Just(GgmlType::BF16),
         Just(GgmlType::Q8_0),
+        Just(GgmlType::Q4_K),
         Just(GgmlType::Q5_K),
         Just(GgmlType::Q6_K),
         Just(GgmlType::IQ2_XXS),
@@ -253,6 +254,36 @@ proptest! {
         }
     }
 
+    /// Tokens given with their int8 rows multiply to the bits they give alone, the rows used
+    /// where the GPU multiplies the type in int8 and the floats elsewhere.
+    #[test]
+    fn tokens_rounded_beforehand_multiply_as_alone(
+        architecture in architecture(),
+        kind in kind(),
+        (rows, wanted) in (1..300_usize, 1..300_usize),
+        tokens in prop_oneof![Just(1_usize), 2..33_usize, 33..160_usize],
+        seed in any::<u64>(),
+    ) {
+        // Rows round in groups of 128 columns.
+        let step = kind.layout().unwrap().block.max(128);
+        let cols = wanted.div_ceil(step) * step;
+        let mut rng = StdRng::seed_from_u64(seed);
+        let bytes = drawn(kind, rows, cols, &mut rng);
+        let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
+        let matrix = Matrix::new(kind, &dims, &bytes).unwrap();
+        let x: Vec<f32> = (0..tokens * cols).map(|_| rng.random_range(-1.0..1.0)).collect();
+        let gpu = gpu_of(architecture);
+        let weights = gpu.matrix(&matrix).unwrap();
+        let x = gpu.upload(&x).unwrap();
+        let rounded = gpu.rounded_to_int8(&x, cols).unwrap();
+        let mut alone = gpu.zeros(tokens * rows).unwrap();
+        weights.apply(gpu, &x, &mut alone).unwrap();
+        let mut given = gpu.zeros(tokens * rows).unwrap();
+        weights.apply(gpu, Tokens::Rounded(&x, &rounded), &mut given).unwrap();
+        let bits = |out| gpu.download(out).unwrap().iter().map(|v: &f32| v.to_bits()).collect::<Vec<_>>();
+        prop_assert_eq!(bits(&given), bits(&alone));
+    }
+
     /// The GPU's products are the decoded rows' dot products, up to f32 rounding; a chunk of
     /// tokens is rounded to int8 first where the GPU multiplies the type in int8.
     #[test]
@@ -286,6 +317,7 @@ fn chunks_of_every_int8_type_are_the_decoded_dot_products() {
         GgmlType::IQ2_XXS,
         GgmlType::IQ2_XS,
         GgmlType::IQ1_M,
+        GgmlType::Q4_K,
         GgmlType::Q5_K,
         GgmlType::Q6_K,
         GgmlType::Q8_0,
@@ -328,6 +360,7 @@ fn single_tokens_of_every_int8_type_are_int8_dot_products() {
         GgmlType::IQ2_XXS,
         GgmlType::IQ2_XS,
         GgmlType::IQ1_M,
+        GgmlType::Q4_K,
         GgmlType::Q5_K,
         GgmlType::Q6_K,
         GgmlType::Q8_0,
@@ -368,6 +401,7 @@ fn single_tokens_of_every_int8_type_together_are_int8_dot_products() {
         GgmlType::IQ2_XXS,
         GgmlType::IQ2_XS,
         GgmlType::IQ1_M,
+        GgmlType::Q4_K,
         GgmlType::Q5_K,
         GgmlType::Q6_K,
         GgmlType::Q8_0,
@@ -412,6 +446,7 @@ fn single_tokens_of_every_int8_type_together_are_int8_dot_products() {
 fn int8_kind() -> impl Strategy<Value = GgmlType> {
     prop_oneof![
         Just(GgmlType::Q8_0),
+        Just(GgmlType::Q4_K),
         Just(GgmlType::Q5_K),
         Just(GgmlType::Q6_K),
         Just(GgmlType::IQ2_XXS),
@@ -464,6 +499,41 @@ proptest! {
         }
     }
 
+    /// Matrices of one type and width but any rows, multiplied with one rounded row in one launch,
+    /// each give the floats they give alone: a block runs the single-token kernel on its matrix.
+    #[test]
+    fn matrices_of_any_rows_reading_one_row_together_give_their_own_products(
+        architecture in architecture(),
+        kind in int8_kind(),
+        rows in proptest::collection::vec(1..40_usize, 1..=MOST_MATRICES),
+        cols in (1..10_usize).prop_map(|steps| steps * 256),
+        seed in any::<u64>(),
+    ) {
+        let gpu = gpu_of(architecture);
+        let mut rng = StdRng::seed_from_u64(seed);
+        let on: Vec<GpuMatrix> = (rows.iter())
+            .map(|&r| {
+                let dims = [u64::try_from(cols).unwrap(), u64::try_from(r).unwrap()];
+                let bytes = drawn(kind, r, cols, &mut rng);
+                gpu.matrix(&Matrix::new(kind, &dims, &bytes).unwrap()).unwrap()
+            })
+            .collect();
+        let on: Vec<&GpuMatrix> = on.iter().collect();
+        prop_assert!(gpu.multiplies_one_row(&on));
+        let token: Vec<f32> = (0..cols).map(|_| rng.random_range(-1.0..1.0)).collect();
+        let token = gpu.upload(&token).unwrap();
+        let rounded = gpu.rounded_to_int8(&token, cols).unwrap();
+        let mut outs: Vec<Buffer<f32>> = rows.iter().map(|&r| gpu.zeros(r).unwrap()).collect();
+        let mut each: Vec<&mut CudaSlice<f32>> = outs.iter_mut().map(|out| &mut **out).collect();
+        gpu.one_row_int8_products(&on, &rounded, &mut each).unwrap();
+        let bits = |b: &CudaSlice<f32>| gpu.download(b).unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        for (m, (matrix, got)) in on.iter().zip(&outs).enumerate() {
+            let mut alone = gpu.zeros(matrix.rows()).unwrap();
+            matrix.apply(gpu, &token, &mut alone).unwrap();
+            prop_assert_eq!(bits(got), bits(&alone), "matrix {}", m);
+        }
+    }
+
     /// Matrices that read one rounded row, at a stride of 0, each give the floats they give that
     /// row's token alone, whatever their count, type and shape: every block reads the same row.
     #[test]
@@ -496,6 +566,149 @@ proptest! {
             let want = gpu.download(&alone).unwrap();
             prop_assert_eq!(bits(&got[m * rows..(m + 1) * rows]), bits(&want), "matrix {}", m);
         }
+    }
+}
+
+proptest! {
+    // Each case starts kernels on the GPU.
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    /// A single token's q8_0 products at any width are a warp's sums: each of 32 lanes adds its
+    /// steps of 64 columns, 2048 apart, in turn, then the lanes add pairwise, 16 apart down to 1.
+    #[test]
+    fn single_q8_0_products_sum_as_a_warp(
+        architecture in architecture(),
+        rows in 1..40_usize,
+        cols in select(vec![128_usize, 256, 512, 768, 1024, 2048, 2304, 4096]),
+        seed in any::<u64>(),
+    ) {
+        let gpu = gpu_of(architecture);
+        let mut rng = StdRng::seed_from_u64(seed);
+        let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
+        let bytes = drawn(GgmlType::Q8_0, rows, cols, &mut rng);
+        let matrix = gpu.matrix(&Matrix::new(GgmlType::Q8_0, &dims, &bytes).unwrap()).unwrap();
+        let token: Vec<f32> = (0..cols).map(|_| rng.random_range(-1.0..1.0)).collect();
+        let token = gpu.upload(&token).unwrap();
+        let rounded = gpu.download(&gpu.rounded_to_int8(&token, cols).unwrap()).unwrap();
+        let (levels, scales) = rounded.split_at(cols);
+        let scale = |group: usize| f32::from_le_bytes(scales[4 * group..][..4].try_into().unwrap());
+        let mut out = gpu.zeros(rows).unwrap();
+        matrix.apply(gpu, &token, &mut out).unwrap();
+        let got: Vec<u32> = gpu.download(&out).unwrap().iter().map(|v| v.to_bits()).collect();
+        let want: Vec<u32> = bytes
+            .chunks_exact(cols / 32 * 34)
+            .map(|row| {
+                let mut lanes = [0.0_f32; 32];
+                for (lane, sum) in lanes.iter_mut().enumerate() {
+                    for group in (2 * lane..cols / 32).step_by(64).flat_map(|g| [g, g + 1]) {
+                        let block = &row[group * 34..][..34];
+                        let d = f16::from_le_bytes([block[0], block[1]]).to_f32();
+                        let dot: i32 = (block[2..].iter().zip(&levels[group * 32..][..32]))
+                            .map(|(&q, &l)| i32::from(q.cast_signed()) * i32::from(l.cast_signed()))
+                            .sum();
+                        #[expect(clippy::cast_precision_loss, reason = "32 products of levels fit in 24 bits")]
+                        let product = dot as f32 * scale(group);
+                        *sum = product.mul_add(d, *sum);
+                    }
+                }
+                for offset in [16, 8, 4, 2, 1] {
+                    lanes = std::array::from_fn(|lane| lanes[lane] + lanes[lane ^ offset]);
+                }
+                lanes[0].to_bits()
+            })
+            .collect();
+        prop_assert_eq!(got, want);
+    }
+}
+
+proptest! {
+    // Each case starts kernels on the GPU.
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    /// Matrices picked on the GPU from a table give the floats the same matrices give when picked
+    /// on the host, bit for bit, picks repeated and out of order, in each run of the table the
+    /// picks go over: a block runs the single-token kernel on the matrix its pick names.
+    #[test]
+    fn matrices_picked_from_a_table_give_what_those_matrices_give(
+        architecture in architecture(),
+        kind in int8_kind(),
+        count in 1..=MOST_MATRICES,
+        runs in 1..=3_usize,
+        rows in 1..40_usize,
+        cols in (1..10_usize).prop_map(|steps| steps * 256),
+        picks in proptest::collection::vec(0..MOST_MATRICES, 1..=MOST_MATRICES),
+        seed in any::<u64>(),
+    ) {
+        let gpu = gpu_of(architecture);
+        let mut rng = StdRng::seed_from_u64(seed);
+        let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
+        let bytes: Vec<Vec<u8>> =
+            (0..runs * count).map(|_| drawn(kind, rows, cols, &mut rng)).collect();
+        let on: Vec<GpuMatrix> = (bytes.iter())
+            .map(|bytes| gpu.matrix(&Matrix::new(kind, &dims, bytes).unwrap()).unwrap())
+            .collect();
+        let on: Vec<&GpuMatrix> = on.iter().collect();
+        let picks: Vec<usize> = picks.iter().map(|&p| p % count).collect();
+        let n = picks.len();
+        let tokens: Vec<f32> = (0..n * cols).map(|_| rng.random_range(-1.0..1.0)).collect();
+        let rounded = gpu.rounded_to_int8(&gpu.upload(&tokens).unwrap(), cols).unwrap();
+        let table = gpu.matrix_table(&on).unwrap();
+        let ids: Vec<u32> = picks.iter().map(|&p| u32::try_from(p).unwrap()).collect();
+        let mut got = gpu.zeros(runs * n * rows).unwrap();
+        let stride = int8_row_bytes(cols);
+        let ids = gpu.upload(&ids).unwrap();
+        gpu.picked_int8_products(&table, &ids, &rounded, stride, runs, &mut got).unwrap();
+        let bits = |b: &CudaSlice<f32>| gpu.download(b).unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let got = bits(&got);
+        for run in 0..runs {
+            let picked: Vec<&GpuMatrix> = picks.iter().map(|&p| on[run * count + p]).collect();
+            let mut want = gpu.zeros(n * rows).unwrap();
+            gpu.single_int8_products(&picked, &rounded, stride, &mut want).unwrap();
+            prop_assert_eq!(&got[run * n * rows..][..n * rows], &bits(&want)[..], "run {}", run);
+        }
+    }
+}
+
+proptest! {
+    // Each case starts kernels on the GPU.
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    /// A matrix whose columns split into parts gives each token the products the whole matrix
+    /// gives, up to the order of the sums, and gives it bit for bit in any batch: its parts hang
+    /// on its shape alone.
+    #[test]
+    fn a_matrix_split_by_columns_multiplies_as_a_whole_in_any_batch(
+        architecture in architecture(),
+        kind in int8_kind(),
+        rows in 1..300_usize,
+        cols in (8..40_usize).prop_map(|steps| steps * 256),
+        tokens in 2..200_usize,
+        seed in any::<u64>(),
+    ) {
+        let gpu = gpu_of(architecture);
+        let mut rng = StdRng::seed_from_u64(seed);
+        let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
+        let bytes = drawn(kind, rows, cols, &mut rng);
+        let matrix = Matrix::new(kind, &dims, &bytes).unwrap();
+        let whole = gpu.matrix(&matrix).unwrap();
+        let mut split = gpu.matrix(&matrix).unwrap();
+        split.split_columns();
+        prop_assert!(split.column_parts > 1);
+        let x: Vec<f32> = (0..tokens * cols).map(|_| rng.random_range(-1.0..1.0)).collect();
+        let products = |weights: &GpuMatrix, x: &[f32]| {
+            let mut out = gpu.zeros(x.len() / cols * rows).unwrap();
+            weights.apply(gpu, &gpu.upload(x).unwrap(), &mut out).unwrap();
+            gpu.download(&out).unwrap()
+        };
+        let (got, want) = (products(&split, &x), products(&whole, &x));
+        let scale = want.iter().fold(1.0_f32, |m, v| m.max(v.abs()));
+        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+            prop_assert!((g - w).abs() <= 1e-5 * scale, "{}: {} against {}", i, g, w);
+        }
+        let token = &x[..cols];
+        let pair = products(&split, &[token, token].concat());
+        let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        prop_assert_eq!(bits(&got[..rows]), bits(&pair[..rows]));
     }
 }
 
@@ -762,7 +975,12 @@ fn many_tokens_multiply_the_matrix_decoded_to_f16() {
     let (rows, cols, tokens) = (130, 256, HALF_GEMM_FROM + 6);
     let to_half = |v: &f32| f64::from(f16::from_f32(*v).to_f32());
     let roundings = f64::from(u32::try_from(cols + 2).unwrap()) * f64::from(f32::EPSILON);
-    for kind in [GgmlType::Q5_K, GgmlType::Q6_K, GgmlType::Q8_0] {
+    for kind in [
+        GgmlType::Q4_K,
+        GgmlType::Q5_K,
+        GgmlType::Q6_K,
+        GgmlType::Q8_0,
+    ] {
         let bytes = drawn(kind, rows, cols, &mut rng);
         let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
         let x: Vec<f32> = (0..tokens * cols)
@@ -870,6 +1088,7 @@ fn grouped_products_are_each_matrixs_own(gpu: &Gpu, rng: &mut StdRng) {
         GgmlType::IQ1_S,
         GgmlType::IQ3_S,
         GgmlType::IQ2_S,
+        GgmlType::Q4_K,
     ];
     let matrices: Vec<Vec<u8>> = (kinds.iter())
         .map(|&kind| drawn(kind, rows, cols, rng))
@@ -890,8 +1109,9 @@ fn grouped_products_are_each_matrixs_own(gpu: &Gpu, rng: &mut StdRng) {
         (264, 20),
         (284, 3),
         (287, 40),
+        (327, 33),
     ];
-    let tokens = 327;
+    let tokens = 360;
     let x: Vec<f32> = (0..tokens * cols)
         .map(|_| rng.random_range(-1.0..1.0))
         .collect();

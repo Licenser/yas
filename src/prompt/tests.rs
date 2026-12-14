@@ -57,6 +57,22 @@ fn a_prompt_must_leave_room_for_an_answer() {
     ));
 }
 
+/// A limit lowers the context a prompt must leave room in, and never raises it.
+#[test]
+fn a_limit_lowers_the_context() {
+    let fits = prompter(1000).prompt(&user("Hello there")).unwrap();
+    let length = u32::try_from(fits.len()).unwrap();
+    let mut limited = prompter(1000);
+    limited.limit(TokenCount(length));
+    assert!(matches!(
+        limited.prompt(&user("Hello there")),
+        Err(PromptError::TooLong { context, .. }) if context == TokenCount(length)
+    ));
+    let mut raised = prompter(length);
+    raised.limit(TokenCount(1000));
+    assert!(raised.prompt(&user("Hello there")).is_err());
+}
+
 #[test]
 fn a_models_metadata_gives_its_template_and_its_sentence_start_and_end() {
     let template =

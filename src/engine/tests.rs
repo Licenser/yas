@@ -2,9 +2,10 @@ use super::{
     Conversation, ENDS, Event, Job, Learned, LearnedError, Reply, START, Trailer, answer, serve,
 };
 use crate::deepseek41::fixture::Reference;
-use crate::deepseek41::model::Model;
+use crate::deepseek41::model::Model as DeepSeek;
 use crate::deepseek41::moe::{Picks, SINGLE};
 use crate::deepseek41::profile::Profile;
+use crate::model::Model;
 use crate::replay::greedy;
 use crate::stats::Measured;
 use crate::tokenizer::fixture::TOKENIZER;
@@ -42,7 +43,16 @@ const CONTEXT: TokenCount = TokenCount(64);
 /// The model of `tiny` on the host.
 fn host(tiny: &Reference) -> Model<'_> {
     let (gguf, config) = (tiny.gguf(), tiny.config());
-    Model::load(gguf, config, &[], Readers::default(), CONTEXT, None).unwrap()
+    let model = DeepSeek::load(gguf, config, &[], Readers::default(), CONTEXT, None).unwrap();
+    Model::DeepSeek(Box::new(model))
+}
+
+/// The [`DeepSeek`] model that `model` holds.
+fn deepseek<'m, 'a>(model: &'m Model<'a>) -> &'m DeepSeek<'a> {
+    let Model::DeepSeek(model) = model else {
+        panic!("a DeepSeek model");
+    };
+    model
 }
 
 /// A job that asks for up to `most` tokens after `prompt`, and the receiver of its events.
@@ -96,7 +106,7 @@ fn each_answer_is_told_with_what_it_came_to() {
     let tiny = Reference::open("tiny.gguf");
     let mut model = host(&tiny);
     let first: Vec<TokenId> = (2..7).map(TokenId).collect();
-    let fed = greedy(&model, &first, TokenCount(1));
+    let fed = greedy(deepseek(&model), &first, TokenCount(1));
     let second = [first.clone(), fed, (7..10).map(TokenId).collect()].concat();
     let (opening, _events) = asking(first, 2);
     let (turn, _more) = asking(second, 1);
@@ -142,7 +152,7 @@ fn a_prompt_that_extends_the_conversation_is_read_from_its_end() {
     let first: Vec<TokenId> = (2..7).map(TokenId).collect();
     let added: Vec<TokenId> = (7..10).map(TokenId).collect();
     // An answer's last token is sampled and never fed.
-    let fed = greedy(&model, &first, TokenCount(1));
+    let fed = greedy(deepseek(&model), &first, TokenCount(1));
     let second = [first.clone(), fed.clone(), added.clone()].concat();
     let expected = alone(&mut model, second.clone(), 1);
 
@@ -203,7 +213,7 @@ fn a_prompt_with_another_last_message_is_read_from_the_prompt_before() {
     let tiny = Reference::open("tiny.gguf");
     let mut model = host(&tiny);
     let first: Vec<TokenId> = (2..7).map(TokenId).collect();
-    let fed = greedy(&model, &first, TokenCount(1));
+    let fed = greedy(deepseek(&model), &first, TokenCount(1));
     let message = |ids: std::ops::Range<u32>| ids.map(TokenId).collect::<Vec<_>>();
     let (asked, edit) = (message(7..10), message(10..12));
     let turn = |message: &[TokenId]| [&first[..], &fed[..], message].concat();
@@ -441,7 +451,7 @@ type Turn = (Vec<TokenId>, Vec<TokenId>, Vec<TokenId>);
 /// trailer starts in it: at the control token of its own, or the one of the message it joins.
 fn prompted(turns: &[Turn], form: Form) -> (Vec<TokenId>, usize) {
     let (last, before) = turns.split_last().unwrap();
-    let mut prompt = vec![TOKENIZER.bos()];
+    let mut prompt = vec![TOKENIZER.bos().unwrap()];
     for (message, _, answer) in before {
         prompt.push(USER);
         prompt.extend(message);
@@ -552,7 +562,7 @@ fn a_prompt_that_ends_unlike_the_tail_it_went_on_without_shows_no_trailer() {
         let (prompt, _) = prompted(&turns, Form::Absent);
         assert_eq!(taken(&before, &prompt), None, "{form:?}");
     }
-    let (bos, eos) = (TOKENIZER.bos(), TOKENIZER.eos());
+    let (bos, eos) = (TOKENIZER.bos().unwrap(), TOKENIZER.eos());
     let text = TokenId;
     let before = [bos, SYSTEM, text(3), USER, text(4), ASSISTANT, ANSWERING];
     let mut prompt = vec![bos, SYSTEM, text(5), USER, text(4), ASSISTANT, ANSWERING];
@@ -607,8 +617,9 @@ fn each_answers_picks_are_in_the_learned_profiles_file() {
     let tiny = Reference::open("tiny.gguf");
     let (config, context) = (tiny.config(), TokenCount(64));
     let experts = config.moe.experts;
-    let mut model =
-        Model::load(tiny.gguf(), config, &[], Readers::default(), context, None).unwrap();
+    let mut model = Model::DeepSeek(Box::new(
+        DeepSeek::load(tiny.gguf(), config, &[], Readers::default(), context, None).unwrap(),
+    ));
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("learned.bin");
     let (mut learned, _) = Learned::open(&path, None, experts).unwrap();
@@ -652,8 +663,9 @@ fn a_watcher_is_given_the_model_with_the_answers_picks() {
     let tiny = Reference::open("tiny.gguf");
     let (config, context) = (tiny.config(), TokenCount(64));
     let (layers, experts) = (config.layers.len(), config.moe.experts);
-    let mut model =
-        Model::load(tiny.gguf(), config, &[], Readers::default(), context, None).unwrap();
+    let mut model = Model::DeepSeek(Box::new(
+        DeepSeek::load(tiny.gguf(), config, &[], Readers::default(), context, None).unwrap(),
+    ));
     let dir = tempfile::tempdir().unwrap();
     let (learned, _) = Learned::open(&dir.path().join("learned.bin"), None, experts).unwrap();
     assert_eq!(model.picked(), vec![vec![0.0; experts]; layers]);

@@ -8,46 +8,13 @@
 #include <cstdint>
 
 #include "architecture.cuh"
+#include "reduce.cuh"
+#include "select.cuh"
 
 // The copies of a token's residual stream.
 constexpr int COPIES = 4;
 // A token's coefficients: COPIES pre, COPIES post, then comb by source copy and target copy.
 constexpr int COEFFICIENTS = (2 + COPIES) * COPIES;
-
-// The sum of `value` over the warp's lanes, in every lane.
-template <typename T>
-__device__ __forceinline__ T warp_sum(T value) {
-    for (int offset = 16; offset > 0; offset /= 2) {
-        value += __shfl_xor_sync(0xffffffffu, value, offset);
-    }
-    return value;
-}
-
-// The largest `value` over the warp's lanes, in every lane.
-__device__ __forceinline__ float warp_max(float value) {
-    for (int offset = 16; offset > 0; offset /= 2) {
-        value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, offset));
-    }
-    return value;
-}
-
-// The sum of `value` over a block of whole warps, in every thread.
-template <typename T>
-__device__ T block_sum(T value) {
-    __shared__ T partial[32];
-    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    value = warp_sum(value);
-    if (lane == 0) {
-        partial[warp] = value;
-    }
-    __syncthreads();
-    value = warp_sum(lane < static_cast<int>(blockDim.x / 32) ? partial[lane] : T(0));
-    // The next sum may overwrite `partial` only once every thread has read it.
-    __syncthreads();
-    return value;
-}
-
-__device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 
 // What a hyper-connection adds to its projected values: a scale for pre, post and comb, and a base
 // value for each coefficient.
@@ -306,21 +273,6 @@ extern "C" __global__ void engram_gate(float* x, const float* kv, const float* w
     const float* value = kv + token * (COPIES + 1) * n + static_cast<size_t>(COPIES) * n;
     for (int j = threadIdx.x; j < n; j += blockDim.x) {
         stream[j] += gate * value[j];
-    }
-}
-
-// Scales row blockIdx.x of `x`, `n` floats, to a root mean square of one, then by `weight`, in place,
-// rounding as the host does: its squares summed in double, no product fused with a sum.
-extern "C" __global__ void norm_rows(float* x, const float* weight, int n, float eps) {
-    float* row = x + static_cast<size_t>(blockIdx.x) * n;
-    double squares = 0.0;
-    for (int j = threadIdx.x; j < n; j += blockDim.x) {
-        squares += static_cast<double>(row[j]) * static_cast<double>(row[j]);
-    }
-    const float mean = static_cast<float>(block_sum(squares) / n);
-    const float scale = 1.0f / sqrtf(mean + eps);
-    for (int j = threadIdx.x; j < n; j += blockDim.x) {
-        row[j] = __fmul_rn(weight[j], __fmul_rn(row[j], scale));
     }
 }
 
@@ -600,133 +552,6 @@ extern "C" __global__ void store_window(float* ring, const float* chunk, int sta
     }
 }
 
-// Copies the `count` rows of `from` that `rows` names, `width` floats each, into `to` in the
-// list's order. A thread a float.
-extern "C" __global__ void gather_rows(const float* from, const unsigned* rows, float* to, int count, int width) {
-    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < static_cast<size_t>(count) * width) {
-        to[i] = from[static_cast<size_t>(rows[i / width]) * width + i % width];
-    }
-}
-
-// Adds each of the `count` rows of `from` to the row of `to` that `rows` names; no two name the
-// same row. A thread a float.
-extern "C" __global__ void scatter_add_rows(const float* from, const unsigned* rows, float* to, int count,
-                                            int width) {
-    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < static_cast<size_t>(count) * width) {
-        float* at = to + static_cast<size_t>(rows[i / width]) * width + i % width;
-        *at = __fadd_rn(*at, from[i]);
-    }
-}
-
-// Routes each of `tokens` tokens, a warp each: the `used` experts of `experts` (at most 32 * 16) with the highest
-// sqrt(softplus(logit)) + bias, the lower index first on ties, highest first, each weighed by its score, normalized
-// to sum to one when `normalize` and more than one is used, times `scale`.
-extern "C" __global__ void route(const float* logits, const float* bias, unsigned* ids, float* weights, int experts,
-                                 int used, int normalize, float scale, int tokens) {
-    const int token = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x % 32;
-    if (token >= tokens) {
-        return;
-    }
-    constexpr int EACH = 16;
-    float scores[EACH], biased[EACH];
-#pragma unroll
-    for (int k = 0; k < EACH; ++k) {
-        const int e = lane + 32 * k;
-        if (e < experts) {
-            const float logit = logits[static_cast<size_t>(token) * experts + e];
-            scores[k] = sqrtf(logit > 20.0f ? logit : log1pf(expf(logit)));
-            biased[k] = scores[k] + bias[e];
-        } else {
-            scores[k] = 0.0f;
-            biased[k] = -INFINITY;
-        }
-    }
-    float total = 0.0f, chosen_score = 0.0f;
-    int chosen = -1;
-    for (int pick = 0; pick < used; ++pick) {
-        float best = -INFINITY;
-        int at = 0x7fffffff;
-#pragma unroll
-        for (int k = 0; k < EACH; ++k) {
-            if (biased[k] > best) {
-                best = biased[k];
-                at = lane + 32 * k;
-            }
-        }
-        for (int offset = 16; offset > 0; offset /= 2) {
-            const float other = __shfl_xor_sync(0xffffffffu, best, offset);
-            const int other_at = __shfl_xor_sync(0xffffffffu, at, offset);
-            if (other > best || (other == best && other_at < at)) {
-                best = other;
-                at = other_at;
-            }
-        }
-        float mine = 0.0f;
-#pragma unroll
-        for (int k = 0; k < EACH; ++k) {
-            if (lane + 32 * k == at) {
-                mine = scores[k];
-                biased[k] = -INFINITY;
-            }
-        }
-        const float winner = warp_sum(mine);
-        if (lane == pick) {
-            chosen = at;
-            chosen_score = winner;
-        }
-        total += winner;
-    }
-    const float divisor = normalize && used > 1 ? total + 1e-20f : 1.0f;
-    if (lane < used) {
-        ids[static_cast<size_t>(token) * used + lane] = static_cast<unsigned>(chosen);
-        weights[static_cast<size_t>(token) * used + lane] = chosen_score / divisor * scale;
-    }
-}
-
-// Adds to each of `tokens` rows of `to` its `picks` rows of `from` in order; an index past `count` ends them.
-extern "C" __global__ void add_picks(const float* from, const unsigned* picks, float* to, int per_token, int count,
-                                     int width, int tokens) {
-    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < static_cast<size_t>(tokens) * width) {
-        const size_t token = i / width, column = i % width;
-        float sum = to[i];
-        for (int k = 0; k < per_token; ++k) {
-            const unsigned row = picks[token * per_token + k];
-            if (row >= static_cast<unsigned>(count)) {
-                break;
-            }
-            sum = __fadd_rn(sum, from[static_cast<size_t>(row) * width + column]);
-        }
-        to[i] = sum;
-    }
-}
-
-// Turns each of the `n` gate values into its row's weight times silu(gate) * up, the two clamped
-// to `limit` when it is positive. Rows are `hidden` wide; a thread a value.
-extern "C" __global__ void activate(float* gate, const float* up, const float* weights, int hidden, size_t n,
-                                    float limit) {
-    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n) {
-        float g = gate[i], u = up[i];
-        if (limit > 0.0f) {
-            g = fminf(g, limit);
-            u = fminf(fmaxf(u, -limit), limit);
-        }
-        const float silu = __fdiv_rn(g, __fadd_rn(1.0f, expf(-g)));
-        gate[i] = __fmul_rn(weights[i / hidden], __fmul_rn(silu, u));
-    }
-}
-
-// Adds `from` to `to`, `n` floats, in place.
-extern "C" __global__ void add(float* to, const float* from, size_t n) {
-    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < n) {
-        to[i] = __fadd_rn(to[i], from[i]);
-    }
-}
-
 constexpr float FP4_MAX = 6.0f;
 
 // The e2m1 value nearest `x`, ties to even, for magnitudes up to 6.
@@ -786,149 +611,6 @@ extern "C" __global__ void pool_groups(const float* keys, const float* scores, f
     out[i] = pooled;
 }
 
-// How many index keys a query at `position` sees: those of the groups done by its own token.
-__device__ __forceinline__ int seen(int position, int ratio, int key_count) {
-    return min((position + 1) / ratio, key_count);
-}
-
-// The score of each of `tokens` queries, the first at `start`, against each index key it sees: over its
-// `heads` heads, the head's product with the key, below zero taken as zero, times the head's weight times
-// `scale`. Block (64 keys, 64 tokens), a thread 4 tokens by 4 keys; heads are whole blocks of 32 values.
-extern "C" __global__ void __launch_bounds__(256)
-    index_scores(float* scores, int stride, const float* queries, const float* weights, const float* keys,
-                 int key_count, int tokens, int heads, int head_dim, float scale, int start, int ratio) {
-    constexpr int SIDE = 64, DEPTH = 32;
-    __shared__ float query_tile[SIDE][DEPTH + 1], key_tile[SIDE][DEPTH + 1];
-    const int first_token = blockIdx.y * SIDE, first_key = blockIdx.x * SIDE;
-    const int last_token = min(tokens, first_token + SIDE) - 1;
-    if (first_key >= seen(start + last_token, ratio, key_count)) {
-        return;
-    }
-    const int across = threadIdx.x % 16, down = threadIdx.x / 16;
-    float sums[4][4] = {};
-    for (int head = 0; head < heads; ++head) {
-        float products[4][4] = {};
-        for (int depth = 0; depth < head_dim; depth += DEPTH) {
-            for (int i = threadIdx.x; i < SIDE * DEPTH; i += blockDim.x) {
-                const int row = i / DEPTH, column = i % DEPTH;
-                const int token = first_token + row, key = first_key + row;
-                query_tile[row][column] =
-                    token < tokens ? queries[(static_cast<size_t>(token) * heads + head) * head_dim + depth + column]
-                                   : 0.0f;
-                key_tile[row][column] =
-                    key < key_count ? keys[static_cast<size_t>(key) * head_dim + depth + column] : 0.0f;
-            }
-            __syncthreads();
-#pragma unroll 8
-            for (int column = 0; column < DEPTH; ++column) {
-                float a[4], b[4];
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    a[i] = query_tile[down + 16 * i][column];
-                    b[i] = key_tile[across + 16 * i][column];
-                }
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        products[i][j] = fmaf(a[i], b[j], products[i][j]);
-                    }
-                }
-            }
-            __syncthreads();
-        }
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int token = first_token + down + 16 * i;
-            const float weight = token < tokens ? weights[static_cast<size_t>(token) * heads + head] * scale : 0.0f;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                sums[i][j] += fmaxf(products[i][j], 0.0f) * weight;
-            }
-        }
-    }
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int token = first_token + down + 16 * i;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int key = first_key + across + 16 * j;
-            if (token < tokens && key < key_count) {
-                scores[static_cast<size_t>(token) * stride + key] = sums[i][j];
-            }
-        }
-    }
-}
-
-// A float as an unsigned integer in the same order.
-__device__ __forceinline__ unsigned ordered(float value) {
-    const unsigned bits = __float_as_uint(value);
-    return (bits & 0x80000000u) != 0 ? ~bits : bits | 0x80000000u;
-}
-
-// The places `place(i)` of the `k` highest of `values[place(i)]`, i below `n`, in order of i, into `out`, the
-// first equals of the k-th highest before later ones; a block of 256 threads finds the k-th in four passes of
-// 8 bits.
-template <typename Place>
-__device__ void highest(const float* values, int n, Place place, unsigned* out, int k) {
-    __shared__ int count[256], equal[256];
-    const int thread = threadIdx.x;
-    if (n <= k) {
-        for (int i = thread; i < n; i += blockDim.x) {
-            out[i] = place(i);
-        }
-        return;
-    }
-    if (k == 0) {
-        return;
-    }
-    unsigned kth = 0;
-    int need = k;
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        count[thread] = 0;
-        __syncthreads();
-        for (int i = thread; i < n; i += blockDim.x) {
-            const unsigned u = ordered(values[place(i)]);
-            if (shift == 24 || u >> (shift + 8) == kth) {
-                atomicAdd(&count[u >> shift & 255u], 1);
-            }
-        }
-        __syncthreads();
-        int bucket = 255;
-        while (bucket > 0 && count[bucket] < need) {
-            need -= count[bucket--];
-        }
-        kth = kth << 8 | static_cast<unsigned>(bucket);
-        __syncthreads();
-    }
-    const int per = (n + 255) / 256, from = min(n, thread * per), to = min(n, from + per);
-    int above = 0, equals = 0;
-    for (int i = from; i < to; ++i) {
-        const unsigned u = ordered(values[place(i)]);
-        above += u > kth;
-        equals += u == kth;
-    }
-    count[thread] = above;
-    equal[thread] = equals;
-    __syncthreads();
-    int at = 0, equals_before = 0;
-    for (int other = 0; other < thread; ++other) {
-        at += count[other];
-        equals_before += equal[other];
-    }
-    at += min(equals_before, need);
-    for (int i = from; i < to; ++i) {
-        const unsigned u = ordered(values[place(i)]);
-        if (u > kth || (u == kth && equals_before++ < need)) {
-            out[at++] = place(i);
-        }
-    }
-}
-
-struct Plain {
-    __device__ unsigned operator()(int i) const { return static_cast<unsigned>(i); }
-};
-
 // The rows of a token's candidate blocks, in order: row i is in its (i / block)-th block.
 struct InBlocks {
     const unsigned* blocks;
@@ -936,19 +618,7 @@ struct InBlocks {
     __device__ unsigned operator()(int i) const { return blocks[i / block] * block + i % block; }
 };
 
-// Block t, 256 threads: the `k` keys with the highest scores of those token t sees, the first token at
-// `start`, in key order, into its `k` slots of `picks`, and how many into `counts`.
-extern "C" __global__ void __launch_bounds__(256)
-    index_pick(const float* scores, int stride, unsigned* picks, int* counts, int k, int key_count, int start,
-               int ratio) {
-    const int token = blockIdx.x, n = seen(start + token, ratio, key_count);
-    highest(scores + static_cast<size_t>(token) * stride, n, Plain{}, picks + static_cast<size_t>(token) * k, k);
-    if (threadIdx.x == 0) {
-        counts[token] = min(n, k);
-    }
-}
-
-// As `index_pick`, among the rows of the token's `candidate_counts[t]` blocks of `block` rows in its `keep`
+// As the shared `index_pick`, among the rows of the token's `candidate_counts[t]` blocks of `block` rows in its `keep`
 // slots of `candidates` alone.
 extern "C" __global__ void __launch_bounds__(256)
     candidate_pick(const float* scores, int stride, const unsigned* candidates, const int* candidate_counts, int keep,

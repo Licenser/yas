@@ -6,12 +6,15 @@ mod tests;
 
 use crate::gpu::{Freed, Gpu, GpuError, LANDED, Spare};
 use crate::probes;
-use cudarc::driver::sys::{self, CUstreamCaptureMode};
+use cudarc::driver::sys::CUstreamUpdateCaptureDependencies_flags::{
+    self, CU_STREAM_ADD_CAPTURE_DEPENDENCIES, CU_STREAM_SET_CAPTURE_DEPENDENCIES,
+};
+use cudarc::driver::sys::{self, CUstreamCaptureMode, CUstreamCaptureStatus};
 use cudarc::driver::{CudaContext, CudaEvent, CudaStream, DriverError, PinnedHostSlice};
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::{fmt, mem, ptr};
+use std::{fmt, mem, ptr, slice};
 
 /// Work captured from a GPU's stream, to be launched as one; each capture updates it.
 #[derive(Default)]
@@ -271,6 +274,93 @@ impl Gpu {
         }
         graph.give_freed();
         Ok(())
+    }
+
+    /// Runs `side`, then `main`; in a capture, the work each queues runs at once, both after the
+    /// work queued before, and the work queued after waits for both.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot order the work, and the closures' own errors.
+    pub fn beside<S, M>(
+        &self,
+        side: impl FnOnce() -> Result<S, GpuError>,
+        main: impl FnOnce() -> Result<M, GpuError>,
+    ) -> Result<(S, M), GpuError> {
+        let Some(start) = self.dependencies()? else {
+            return Ok((side()?, main()?));
+        };
+        // Each may still read memory the other frees, until both are done.
+        self.spare().set_aside();
+        let both = (|| {
+            let side = side()?;
+            let end = self.dependencies()?.unwrap_or_default();
+            self.depend_on(&start, CU_STREAM_SET_CAPTURE_DEPENDENCIES)?;
+            let main = main()?;
+            let after_main = self.dependencies()?.unwrap_or_default();
+            let joining: Vec<_> = (end.into_iter())
+                .filter(|node| !after_main.contains(node))
+                .collect();
+            self.depend_on(&joining, CU_STREAM_ADD_CAPTURE_DEPENDENCIES)?;
+            Ok((side, main))
+        })();
+        self.spare().rejoin();
+        both
+    }
+
+    /// The nodes the stream's next captured work depends on, while the stream captures.
+    fn dependencies(&self) -> Result<Option<Vec<sys::CUgraphNode>>, GpuError> {
+        let mut status = CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
+        let (mut nodes, mut count) = (ptr::null(), 0);
+        // SAFETY: the driver writes the stream's status and, while it captures, where its
+        // dependencies lie, until the next call on the stream.
+        let found = unsafe {
+            sys::cuStreamGetCaptureInfo_v3(
+                self.stream.cu_stream(),
+                &raw mut status,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &raw mut nodes,
+                ptr::null_mut(),
+                &raw mut count,
+            )
+        };
+        found.result()?;
+        if status != CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_ACTIVE {
+            return Ok(None);
+        }
+        if count == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        // SAFETY: the driver gave `count` nodes at `nodes`.
+        Ok(Some(
+            unsafe { slice::from_raw_parts(nodes, count) }.to_vec(),
+        ))
+    }
+
+    /// Sets the dependencies of the stream's next captured work to `nodes`, or adds `nodes` to
+    /// them, as `how` says.
+    fn depend_on(
+        &self,
+        nodes: &[sys::CUgraphNode],
+        how: CUstreamUpdateCaptureDependencies_flags,
+    ) -> Result<(), GpuError> {
+        let at = if nodes.is_empty() {
+            ptr::null_mut()
+        } else {
+            nodes.as_ptr().cast_mut()
+        };
+        // SAFETY: the nodes are of the stream's capture; the driver reads `nodes.len()` of them.
+        let updated = unsafe {
+            sys::cuStreamUpdateCaptureDependencies_v2(
+                self.stream.cu_stream(),
+                at,
+                ptr::null(),
+                nodes.len(),
+                how as u32,
+            )
+        };
+        Ok(updated.result()?)
     }
 
     /// What the running capture holds, while one runs.

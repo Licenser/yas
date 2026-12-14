@@ -146,6 +146,8 @@ fn block_layouts_follow_the_ggml_block_structs() {
         (GgmlType::I64, 1, 8),
         // d, qs[32]
         (GgmlType::Q8_0, 32, 2 + 32),
+        // d, dmin, scales[12], qs[128]
+        (GgmlType::Q4_K, 256, 2 + 2 + 12 + 128),
         // d, dmin, scales[12], qh[32], qs[128]
         (GgmlType::Q5_K, 256, 2 + 2 + 12 + 32 + 128),
         // ql[128], qh[64], scales[16], d
@@ -156,6 +158,8 @@ fn block_layouts_follow_the_ggml_block_structs() {
         (GgmlType::IQ2_XS, 256, 2 + 64 + 8),
         // qs[32], qh[16], scales[8]
         (GgmlType::IQ1_M, 256, 32 + 16 + 8),
+        // d, qs[16]
+        (GgmlType::IQ4_NL, 32, 2 + 16),
         // e, qs[16]
         (GgmlType::MXFP4, 32, 1 + 16),
     ];
@@ -206,18 +210,20 @@ fn value() -> impl Strategy<Value = Value> {
     ]
 }
 
-const TYPES: [GgmlType; 12] = [
+const TYPES: [GgmlType; 14] = [
     GgmlType::F32,
     GgmlType::F16,
     GgmlType::BF16,
     GgmlType::I32,
     GgmlType::I64,
     GgmlType::Q8_0,
+    GgmlType::Q4_K,
     GgmlType::Q5_K,
     GgmlType::Q6_K,
     GgmlType::IQ2_XXS,
     GgmlType::IQ2_XS,
     GgmlType::IQ1_M,
+    GgmlType::IQ4_NL,
     GgmlType::MXFP4,
 ];
 

@@ -1,0 +1,344 @@
+//! Kernels over rows of floats that any model runs: norms, gathers and sums of rows, and the
+//! routing and activation of experts.
+
+#[cfg(test)]
+mod tests;
+
+use crate::gpu::{Buffer, Gpu, GpuError, Modules, int8_row_bytes};
+use cudarc::driver::{CudaFunction, CudaSlice, CudaView, CudaViewMut, LaunchConfig, PushKernelArg};
+
+/// The kernels of `kernels/rows.cuh`, compiled from `kernels/<architecture>/rows.cu` by the build
+/// script.
+const ROWS: Modules = Modules {
+    ampere: include_bytes!(concat!(env!("OUT_DIR"), "/ampere/rows.fatbin")),
+    turing: include_bytes!(concat!(env!("OUT_DIR"), "/turing/rows.fatbin")),
+};
+
+/// Threads of a block of the kernels that walk a token's floats.
+pub(crate) const THREADS: u32 = 256;
+
+/// `n` as the kernels take sizes.
+pub(crate) fn int(n: usize) -> i32 {
+    i32::try_from(n).expect("sizes fit in i32")
+}
+
+/// Blocks of [`THREADS`] threads, enough for `threads` of them.
+pub(crate) fn spread(threads: usize) -> LaunchConfig {
+    let blocks = threads.div_ceil(THREADS as usize);
+    LaunchConfig {
+        grid_dim: (u32::try_from(blocks).expect("blocks fit in u32"), 1, 1),
+        block_dim: (THREADS, 1, 1),
+        shared_mem_bytes: 0,
+    }
+}
+
+/// What a router scores each expert by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Score {
+    /// The square root of the softplus of its logit.
+    SqrtSoftplus,
+    /// Its share of the softmax over the logits.
+    Softmax,
+}
+
+/// The kernels over rows, loaded onto one GPU.
+#[derive(Debug)]
+pub struct RowKernels<'g> {
+    pub(crate) gpu: &'g Gpu,
+    norm_rows: CudaFunction,
+    gather_rows: CudaFunction,
+    scatter_add_rows: CudaFunction,
+    add_picks: CudaFunction,
+    route: CudaFunction,
+    activate: CudaFunction,
+    add: CudaFunction,
+}
+
+impl<'g> RowKernels<'g> {
+    /// The kernels, loaded onto `gpu`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when CUDA cannot load them.
+    pub fn new(gpu: &'g Gpu) -> Result<Self, GpuError> {
+        let module = gpu.module(&ROWS)?;
+        let load = |name: &str| module.load_function(name);
+        Ok(Self {
+            gpu,
+            norm_rows: load("norm_rows")?,
+            gather_rows: load("gather_rows")?,
+            scatter_add_rows: load("scatter_add_rows")?,
+            add_picks: load("add_picks")?,
+            route: load("route")?,
+            activate: load("activate")?,
+            add: load("add")?,
+        })
+    }
+
+    /// Scales each row of `x`, as wide as `weight`, to a root mean square of one, then by
+    /// `weight`, in place, as `ops::rms_norm` does.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `x` is not whole rows.
+    pub fn norm_rows(
+        &self,
+        x: &mut CudaSlice<f32>,
+        weight: &CudaSlice<f32>,
+        eps: f32,
+    ) -> Result<(), GpuError> {
+        let n = weight.len();
+        let rows = x.len() / n;
+        assert_eq!(x.len(), rows * n, "whole rows");
+        let config = LaunchConfig {
+            grid_dim: (u32::try_from(rows).expect("rows fit in u32"), 1, 1),
+            block_dim: (THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let n = int(n);
+        let mut launch = self.gpu.launcher(&self.norm_rows);
+        launch.arg(x).arg(weight).arg(&n).arg(&eps);
+        self.gpu.timed(c"norm_rows", 0, || {
+            // SAFETY: a block reads and writes its row of `x` and reads `weight`, all `n` long.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })
+    }
+
+    /// The rows of `from`, `width` floats each, that `rows` names, in its order.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `from` is not whole rows.
+    pub fn gather_rows(
+        &self,
+        from: &CudaSlice<f32>,
+        rows: &CudaView<u32>,
+        width: usize,
+    ) -> Result<Buffer<f32>, GpuError> {
+        assert!(from.len().is_multiple_of(width), "whole rows");
+        let mut to = self.gpu.zeros(rows.len() * width)?;
+        if rows.is_empty() {
+            return Ok(to);
+        }
+        let config = spread(to.len());
+        let [count, width] = [rows.len(), width].map(int);
+        let mut launch = self.gpu.launcher(&self.gather_rows);
+        launch
+            .arg(from)
+            .arg(rows)
+            .arg(&mut to)
+            .arg(&count)
+            .arg(&width);
+        self.gpu.timed(c"gather_rows", 0, || {
+            // SAFETY: a thread copies a float of a listed row, each a row of `from`.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })?;
+        Ok(to)
+    }
+
+    /// Adds each row of `from` to the row of `to` that `rows` names in its place; no two name the
+    /// same row.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `from` is not a row per name, or `to` not whole rows as wide.
+    pub fn scatter_add_rows(
+        &self,
+        from: &CudaSlice<f32>,
+        rows: &CudaView<u32>,
+        to: &mut CudaSlice<f32>,
+    ) -> Result<(), GpuError> {
+        if rows.is_empty() {
+            assert!(from.is_empty(), "a row per name");
+            return Ok(());
+        }
+        let width = from.len() / rows.len();
+        assert_eq!(from.len(), rows.len() * width, "a row per name");
+        assert!(to.len().is_multiple_of(width), "whole rows");
+        let config = spread(from.len());
+        let [count, width] = [rows.len(), width].map(int);
+        let mut launch = self.gpu.launcher(&self.scatter_add_rows);
+        launch.arg(from).arg(rows).arg(to).arg(&count).arg(&width);
+        self.gpu.timed(c"scatter_add_rows", 0, || {
+            // SAFETY: a thread adds a float to a named row of `to`, which no other thread writes.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })
+    }
+
+    /// Each token's `used` experts of the router's `logits`, highest biased score first, and their
+    /// weights: a row of ids and a row of weights a token. Scores are as `score` says.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When the tokens need more blocks than a launch takes, a token uses more than 32 experts, or
+    /// there are more experts than a block has threads.
+    pub fn route(
+        &self,
+        logits: &CudaSlice<f32>,
+        bias: &CudaSlice<f32>,
+        used: usize,
+        normalize: bool,
+        scale: f32,
+        score: Score,
+    ) -> Result<(Buffer<u32>, Buffer<f32>), GpuError> {
+        let experts = bias.len();
+        let tokens = logits.len() / experts;
+        assert!(used <= 32, "a lane for each expert a token uses");
+        assert!(experts <= 1024, "a thread for each expert");
+        // SAFETY: route writes each token's ids and weights, a thread each.
+        let (mut ids, mut weights) = unsafe {
+            (
+                self.gpu.unwritten::<u32>(tokens * used)?,
+                self.gpu.unwritten::<f32>(tokens * used)?,
+            )
+        };
+        let config = LaunchConfig {
+            grid_dim: (u32::try_from(tokens).expect("blocks fit in u32"), 1, 1),
+            block_dim: (int(experts.next_multiple_of(32)).cast_unsigned(), 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let softmax = usize::from(score == Score::Softmax);
+        let [experts, used, normalize, softmax] =
+            [experts, used, usize::from(normalize), softmax].map(int);
+        let mut launch = self.gpu.launcher(&self.route);
+        launch
+            .arg(logits)
+            .arg(bias)
+            .arg(&mut ids)
+            .arg(&mut weights)
+            .arg(&experts)
+            .arg(&used)
+            .arg(&normalize)
+            .arg(&scale)
+            .arg(&softmax);
+        self.gpu.timed(c"route", 0, || {
+            // SAFETY: a block reads its token's logits and writes its token's ids and weights.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })?;
+        Ok((ids, weights))
+    }
+
+    /// Adds to each token's row of `to` the rows of `from` its `per_token` entries of `picks`
+    /// name, in order; an entry past the rows of `from` ends a token's.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub fn add_picks(
+        &self,
+        from: &CudaSlice<f32>,
+        picks: &CudaSlice<u32>,
+        to: &mut CudaSlice<f32>,
+        per_token: usize,
+    ) -> Result<(), GpuError> {
+        let tokens = picks.len() / per_token;
+        let width = to.len() / tokens;
+        let count = from.len() / width;
+        let config = spread(to.len());
+        let [per_token, count, width, tokens] = [per_token, count, width, tokens].map(int);
+        let mut launch = self.gpu.launcher(&self.add_picks);
+        launch
+            .arg(from)
+            .arg(picks)
+            .arg(to)
+            .arg(&per_token)
+            .arg(&count)
+            .arg(&width)
+            .arg(&tokens);
+        self.gpu.timed(c"add_picks", 0, || {
+            // SAFETY: a thread reads its token's picked rows of `from` and writes one value of `to`.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })
+    }
+
+    /// Turns each row of `gate` into its `weights` entry times `silu(gate) * up`, the two clamped
+    /// to `limit` when it is positive, as [`crate::deepseek41::moe::activate`] does; each row's
+    /// int8 row goes to `rows` where given.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `gate` and `up` differ in length or are not a row per weight, or `rows` is not their
+    /// int8 rows in whole groups of 32.
+    pub fn activate(
+        &self,
+        gate: &mut CudaViewMut<f32>,
+        up: &CudaView<f32>,
+        weights: &CudaView<f32>,
+        limit: f32,
+        rows: Option<&mut CudaViewMut<u8>>,
+    ) -> Result<(), GpuError> {
+        let hidden = gate.len() / weights.len();
+        assert!(
+            gate.len() == up.len() && gate.len() == weights.len() * hidden,
+            "a row per weight"
+        );
+        let config = spread(gate.len());
+        let n = gate.len();
+        let mut launch = self.gpu.launcher(&self.activate);
+        launch.arg(gate).arg(up).arg(weights);
+        let null: u64 = 0;
+        let int_hidden = int(hidden);
+        launch.arg(&int_hidden).arg(&n).arg(&limit);
+        match rows {
+            Some(rows) => {
+                assert!(hidden.is_multiple_of(32), "whole groups of 32");
+                let len = weights.len() * int8_row_bytes(hidden);
+                assert_eq!(rows.len(), len, "a row's int8 row");
+                launch.arg(rows)
+            }
+            None => launch.arg(&null),
+        };
+        self.gpu.timed(c"activate", 0, || {
+            // SAFETY: a thread turns a value of `gate`, reading the same place of `up`.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })
+    }
+
+    /// Adds `from` to `to` in place.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When the two differ in length.
+    pub fn add(&self, to: &mut CudaSlice<f32>, from: &CudaSlice<f32>) -> Result<(), GpuError> {
+        assert_eq!(to.len(), from.len(), "as long");
+        let config = spread(to.len());
+        let n = to.len();
+        let mut launch = self.gpu.launcher(&self.add);
+        launch.arg(to).arg(from).arg(&n);
+        self.gpu.timed(c"add", 0, || {
+            // SAFETY: a thread adds a float within both buffers.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })
+    }
+}

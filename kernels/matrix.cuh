@@ -10,14 +10,8 @@
 #include <type_traits>
 
 #include "architecture.cuh"
-
-// The sum of `value` over the warp's lanes, in every lane.
-__device__ __forceinline__ float warp_sum(float value) {
-    for (int offset = 16; offset > 0; offset /= 2) {
-        value += __shfl_xor_sync(0xffffffffu, value, offset);
-    }
-    return value;
-}
+#include "int8.cuh"
+#include "levels.cuh"
 
 // A bfloat16 is the top half of an f32.
 __device__ __forceinline__ float from_bf16(uint16_t bits) {
@@ -250,12 +244,6 @@ extern "C" __global__ void __launch_bounds__(256) tiled_bf16(const uint16_t* w, 
     tiled_products(load, x, out, rows, cols, tokens);
 }
 
-// 32 values: a scale, then each value's level.
-struct BlockQ8_0 {
-    __half d;
-    int8_t qs[32];
-};
-static_assert(sizeof(BlockQ8_0) == 34, "a Q8_0 block is 34 bytes");
 
 extern "C" __global__ void FOUR_BLOCKS matrix_q8_0(const BlockQ8_0* w, const float* x, float* out, int rows,
                                        int cols, int tokens) {
@@ -277,16 +265,6 @@ extern "C" __global__ void FOUR_BLOCKS matrix_q8_0(const BlockQ8_0* w, const flo
         },
         row, x, out, rows, cols, tokens);
 }
-
-// 256 values in 8 sub-blocks of 32: scales, mins, and each value's low 4 bits and fifth bit.
-struct BlockQ5_K {
-    __half d;
-    __half dmin;
-    uint8_t scales[12];
-    uint8_t qh[32];
-    uint8_t qs[128];
-};
-static_assert(sizeof(BlockQ5_K) == 176, "a Q5_K block is 176 bytes");
 
 // The 6-bit scale and min of sub-block `j` of a K-quant super-block.
 __device__ __forceinline__ void scale_min_k4(int j, const uint8_t* q, int& scale, int& min) {
@@ -330,14 +308,31 @@ extern "C" __global__ void matrix_q5_k(const BlockQ5_K* w, const float* x, float
                 out, rows, cols, tokens);
 }
 
-// 256 values in 16 sub-blocks of 16: each value's low 4 bits and high 2 bits, and scales.
-struct BlockQ6_K {
-    uint8_t ql[128];
-    uint8_t qh[64];
-    int8_t scales[16];
-    __half d;
-};
-static_assert(sizeof(BlockQ6_K) == 210, "a Q6_K block is 210 bytes");
+// Values `v` to `v + 7` of a Q4_K block, paired as Q5_K's: 16-aligned blocks make the eight bytes one load.
+__device__ __forceinline__ void q4_k(const BlockQ4_K& block, int v, float (&run)[8]) {
+    const int pair = v / 64, high = (v / 32) % 2, l = v % 32;
+    const uint2 nibbles = *reinterpret_cast<const uint2*>(block.qs + 32 * pair + l);
+    int scale, min;
+    scale_min_k4(2 * pair + high, block.scales, scale, min);
+    const float d = __half2float(block.d) * scale;
+    const float m = __half2float(block.dmin) * min;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const uint32_t word = (k < 4 ? nibbles.x : nibbles.y) >> (8 * (k % 4) + 4 * high);
+        run[k] = d * static_cast<int>(word & 0xF) - m;
+    }
+}
+
+extern "C" __global__ void FOUR_BLOCKS matrix_q4_k(const BlockQ4_K* w, const float* x, float* out, int rows,
+                                                  int cols, int tokens) {
+    const int row = warp_row();
+    if (row >= rows) {
+        return;
+    }
+    const BlockQ4_K* blocks = w + static_cast<size_t>(row) * (cols / 256);
+    products<8>([=](int col, float (&run)[8]) { q4_k(blocks[col / 256], col % 256, run); }, row, x,
+                out, rows, cols, tokens);
+}
 
 // Values `v` to `v + 7` of a Q6_K block: each half's four quarters share bytes of low and high
 // bits, and the eight share a scale.
@@ -651,9 +646,17 @@ extern "C" __global__ void FOUR_BLOCKS matrix_iq2_s(const BlockIQ2_S* w, const f
 
 // Int8 products of a chunk's tokens on the tensor cores, for GPUs of compute capability 8 and later.
 
-// Bytes of a token's row of int8 values: `cols` values, then a scale and a sum for each 32 of them.
-__host__ __device__ constexpr size_t int8_row_bytes(int cols) {
-    return static_cast<size_t>(cols) + static_cast<size_t>(cols) / 32 * 2 * sizeof(float);
+
+// Thread a float: sums the `count` parts of the products, `n` floats apart in `parts`, into `out`, in order.
+extern "C" __global__ void sum_parts(const float* __restrict__ parts, float* __restrict__ out, int n, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float sum = 0.0f;
+        for (int p = 0; p < count; ++p) {
+            sum += parts[static_cast<size_t>(p) * n + i];
+        }
+        out[i] = sum;
+    }
 }
 
 // Block (token, eight groups of 32 values), a warp a group: rounds the token's row of `cols` floats
@@ -665,20 +668,7 @@ extern "C" __global__ void __launch_bounds__(256) round_to_int8(uint8_t* out, co
         return;
     }
     const float value = x[static_cast<size_t>(blockIdx.x) * cols + group * 32 + lane];
-    float amax = fabsf(value);
-    for (int offset = 16; offset > 0; offset /= 2) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
-    }
-    const float scale = amax / 127.0f;
-    const int level = amax == 0.0f ? 0 : __float2int_rn(value / scale);
-    uint8_t* row = out + static_cast<size_t>(blockIdx.x) * int8_row_bytes(cols);
-    row[group * 32 + lane] = static_cast<uint8_t>(static_cast<int8_t>(level));
-    const float sum = warp_sum(static_cast<float>(level)) * scale;
-    if (lane == 0) {
-        float* scales = reinterpret_cast<float*>(row + cols);
-        scales[group] = scale;
-        scales[cols / 32 + group] = sum;
-    }
+    round_group(value, out + static_cast<size_t>(blockIdx.x) * int8_row_bytes(cols), cols, group, lane);
 }
 
 // The four bytes of `grid` negated where their bits of `signs` are set.
@@ -1070,142 +1060,6 @@ struct Iq3XxsLevels {
     }
 };
 
-// Whether `Levels` gives a single token's dot products itself, from its grid's values.
-template <typename Levels, typename = void>
-struct HasDots : std::false_type {};
-template <typename Levels>
-struct HasDots<Levels, decltype(void(&Levels::dots))> : std::true_type {};
-
-struct Q5KLevels {
-    using Block = BlockQ5_K;
-    static constexpr int VALUES = 256;
-    static constexpr int SCALE = 32;
-    static constexpr bool MINIMUMS = true;
-    // Blocks of four rows leave a shorter tail at a launch's end than blocks of eight.
-    static constexpr int ROWS = 4;
-    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&m)[2]) {
-        // Blocks are 176 bytes, so 16-aligned: the scales, fifth bits and this pair's low bits, in wide loads.
-        const uint8_t* bytes = reinterpret_cast<const uint8_t*>(blocks + col / 256);
-        const int pair = (col % 256) / 64;
-        const uint4 head = *reinterpret_cast<const uint4*>(bytes);
-        const uint4 fifths[2] = {*reinterpret_cast<const uint4*>(bytes + 16), *reinterpret_cast<const uint4*>(bytes + 32)};
-        const uint4 lows[2] = {*reinterpret_cast<const uint4*>(bytes + 48 + 32 * pair),
-                               *reinterpret_cast<const uint4*>(bytes + 64 + 32 * pair)};
-        const float dd = __half2float(__ushort_as_half(static_cast<uint16_t>(head.x)));
-        const float dm = __half2float(__ushort_as_half(static_cast<uint16_t>(head.x >> 16)));
-        const uint32_t sw[3] = {head.y, head.z, head.w};
-        auto byte = [&](int k) { return static_cast<int>((sw[k / 4] >> (8 * (k % 4))) & 0xFF); };
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int j = 2 * pair + i;
-            int scale, min;
-            if (j < 4) {
-                scale = byte(j) & 63;
-                min = byte(j + 4) & 63;
-            } else {
-                scale = (byte(j + 4) & 0xF) | ((byte(j - 4) >> 6) << 4);
-                min = (byte(j + 4) >> 4) | ((byte(j) >> 6) << 4);
-            }
-            d[i] = dd * scale;
-            m[i] = dm * min;
-        }
-        const uint32_t lw[8] = {lows[0].x, lows[0].y, lows[0].z, lows[0].w, lows[1].x, lows[1].y, lows[1].z, lows[1].w};
-        const uint32_t fw[8] = {fifths[0].x, fifths[0].y, fifths[0].z, fifths[0].w,
-                                fifths[1].x, fifths[1].y, fifths[1].z, fifths[1].w};
-#pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            const uint32_t low = lw[k], fifth = fw[k];
-            q[k] = static_cast<int>((low & 0x0F0F0F0Fu) | (((fifth >> (2 * pair)) & 0x01010101u) << 4));
-            q[8 + k] =
-                static_cast<int>(((low >> 4) & 0x0F0F0F0Fu) | (((fifth >> (2 * pair + 1)) & 0x01010101u) << 4));
-        }
-    }
-};
-
-// Four bytes from two 16-bit words, as blocks of an odd number of words align only to 2 bytes.
-__device__ __forceinline__ uint32_t two_words(const uint16_t* words) {
-    return words[0] | static_cast<uint32_t>(words[1]) << 16;
-}
-
-// The `N` words of bytes from `at`, 2-byte aligned, read as `N + 1` aligned words and shifted into
-// place; the word past them must lie in the same allocation.
-template <int N>
-__device__ __forceinline__ void aligned_words(const uint8_t* at, uint32_t (&out)[N]) {
-    // Stepping back from `at` as a pointer keeps the loads global ones (`LDG`).
-    const uint32_t misaligned = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(at) & 2);
-    const uint32_t* words = reinterpret_cast<const uint32_t*>(at - misaligned);
-    const uint32_t shift = misaligned * 8;
-    uint32_t w[N + 1];
-#pragma unroll
-    for (int k = 0; k <= N; ++k) {
-        w[k] = words[k];
-    }
-#pragma unroll
-    for (int k = 0; k < N; ++k) {
-        out[k] = __funnelshift_r(w[k], w[k + 1], shift);
-    }
-}
-
-// Q6_K's levels less 32 fit in int8: each 64 of a block take the low or high nibbles of one half's
-// low bits, with their two high bits.
-struct Q6KLevels {
-    using Block = BlockQ6_K;
-    static constexpr int VALUES = 256;
-    static constexpr int SCALE = 16;
-    static constexpr bool MINIMUMS = false;
-    // A warp a block lets nvcc keep the loads of all a lane's steps in flight at once.
-    static constexpr int ROWS = 1;
-    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[4], float (&)[4]) {
-        const Block& block = blocks[col / 256];
-        const int part = (col % 256) / 64, half = part / 2, nibble = part % 2;
-        const float scale = __half2float(block.d);
-        const uint32_t scales = two_words(reinterpret_cast<const uint16_t*>(block.scales + 8 * half + 4 * nibble));
-#pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            d[g] = scale * static_cast<int8_t>(scales >> (8 * g));
-        }
-        // Blocks are 210 bytes, so 2-aligned; the word past the low and high bits is the block's own.
-        uint32_t lows[16], highs[8];
-        aligned_words(block.ql + 64 * half, lows);
-        aligned_words(block.qh + 32 * half, highs);
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-#pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                const uint32_t low = (lows[8 * i + k] >> (4 * nibble)) & 0x0F0F0F0Fu;
-                const uint32_t high = (highs[k] >> (2 * (2 * nibble + i))) & 0x03030303u;
-                q[8 * i + k] = static_cast<int>(__vsub4(low | high << 4, 0x20202020u));
-            }
-        }
-    }
-};
-
-// Q8_0's levels are its bytes, with a scale to each block of 32.
-struct Q8_0Levels {
-    using Block = BlockQ8_0;
-    static constexpr int VALUES = 32;
-    static constexpr int SCALE = 32;
-    static constexpr bool MINIMUMS = false;
-    // A warp a block lets nvcc keep the loads of all a lane's steps in flight at once.
-    static constexpr int ROWS = 1;
-    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&)[2]) {
-        // Two blocks are 68 bytes and a row holds a multiple of four blocks, so the pair is 4-aligned.
-        const uint32_t* words = reinterpret_cast<const uint32_t*>(blocks + col / 32);
-        uint32_t w[17];
-#pragma unroll
-        for (int k = 0; k < 17; ++k) {
-            w[k] = words[k];
-        }
-        d[0] = __half2float(__ushort_as_half(static_cast<uint16_t>(w[0])));
-        d[1] = __half2float(__ushort_as_half(static_cast<uint16_t>(w[8] >> 16)));
-#pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            q[k] = static_cast<int>(__byte_perm(w[k], w[k + 1], 0x5432));
-            q[8 + k] = static_cast<int>(w[9 + k]);
-        }
-    }
-};
-
 // The levels of eight MXFP4 codes, a byte of `codes` holding two: its low nibbles' levels to `low`, its high
 // nibbles' to `high`, each in the bytes' order.
 __device__ __forceinline__ void mxfp4_levels(uint32_t codes, int& low, int& high) {
@@ -1495,92 +1349,15 @@ struct Iq2SLevels {
         }
     }
 };
-
-// The widest token row the single-token int8 kernels stage in shared memory.
-constexpr int STAGED_COLS = 8192;
-
-// Block of `Levels::ROWS` warps, a warp per row: the products of the matrix's rows with one token's
-// int8 row `x`, into `out`. Each lane decodes 64 columns a step, every 32nd step, and adds their
-// levels' dot product with the token's, a scale's worth at a time, times both scales.
-template <typename Levels>
-__device__ __forceinline__ void single_products(const typename Levels::Block* w, const uint8_t* x, float* out,
-                                                int rows, int cols) {
-    constexpr int SCALE = Levels::SCALE, SCALES = 64 / SCALE;
-    // The IQ types read few weight bytes a level, so the token's levels come from shared memory.
-    constexpr bool STAGE = HasDots<Levels>::value;
-    __shared__ int4 staged[STAGE ? STAGED_COLS / 16 : 1];
-    const bool staging = STAGE && cols <= STAGED_COLS;
-    if (staging) {
-        const int4* from = reinterpret_cast<const int4*>(x);
-        // Each 16 bytes go where a quarter warp's reads fall in distinct banks.
-        for (int c = threadIdx.x; c < cols / 16; c += blockDim.x) {
-            staged[c ^ ((c >> 3) & 3)] = from[c];
-        }
-        __syncthreads();
-    }
-    const int row = blockIdx.x * Levels::ROWS + threadIdx.x / 32, lane = threadIdx.x % 32;
-    if (row >= rows) {
-        return;
-    }
-    const typename Levels::Block* blocks = w + static_cast<size_t>(row) * (cols / Levels::VALUES);
-    const float* x_scales = reinterpret_cast<const float*>(x + cols);
-    const float* x_sums = x_scales + cols / 32;
-    float sum = 0.0f;
-    for (int col = 64 * lane; col < cols; col += 64 * 32) {
-        // The token's 64 levels from `col`, 16-aligned as `col` is a multiple of 64.
-        const int4* quads = reinterpret_cast<const int4*>(x + col);
-        int levels[16];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int c = col / 16 + i;
-            const int4 quad = staging ? staged[c ^ ((c >> 3) & 3)] : quads[i];
-            levels[4 * i] = quad.x;
-            levels[4 * i + 1] = quad.y;
-            levels[4 * i + 2] = quad.z;
-            levels[4 * i + 3] = quad.w;
-        }
-        int dots[SCALES];
-        float d[SCALES], m[SCALES];
-        if constexpr (HasDots<Levels>::value) {
-            Levels::dots(blocks, col, levels, dots, d);
-            (void)m;
-        } else {
-            int q[16];
-            Levels::decode(blocks, col, q, d, m);
-#pragma unroll
-            for (int h = 0; h < SCALES; ++h) {
-                dots[h] = 0;
-#pragma unroll
-                for (int k = 0; k < SCALE / 4; ++k) {
-                    dots[h] = __dp4a(q[h * SCALE / 4 + k], levels[h * SCALE / 4 + k], dots[h]);
-                }
-            }
-        }
-#pragma unroll
-        for (int h = 0; h < SCALES; ++h) {
-            const int dot = dots[h];
-            const int group = (col + h * SCALE) / 32;
-            sum = fmaf(static_cast<float>(dot) * x_scales[group], d[h], sum);
-            if constexpr (Levels::MINIMUMS) {
-                sum = fmaf(-x_sums[group], m[h], sum);
-            }
-        }
-    }
-    sum = warp_sum(sum);
-    if (lane == 0) {
-        out[row] = sum;
-    }
-}
-
 // Block (`Arch::ROWS` rows, `TOKENS` tokens) of 8 warps: the products of the matrix's rows with the tokens'
-// int8 rows in `x`, the rows `x_rows` names when given, 128 columns a step, into `out`, a token's
-// outputs after another's. Each pair of
+// int8 rows in `x`, the rows `x_rows` names when given, over the steps of 128 columns from `first_step` to
+// `last_step`, into `out`, a token's outputs after another's. Each pair of
 // threads decodes a row's 128 levels of the step; the warps then multiply the levels on the tensor
 // cores, a scale's worth at a time, and add each product times its scales.
 template <Architecture Arch, typename Levels, int TOKENS>
 __device__ __forceinline__ void int8_products(const typename Levels::Block* w, const uint8_t* x,
                                               const unsigned* x_rows, float* out, int rows, int cols,
-                                              int first_token, int count) {
+                                              int first_token, int count, int first_step, int last_step) {
     constexpr int ROWS = Arch::ROWS, SCALE = Levels::SCALE, SCALES = 128 / SCALE, M_TILES = TOKENS == 32 ? 2 : 4,
                   N_TILES = TOKENS == 32 ? 2 : 4;
     static_assert(ROWS == 128, "the warps' tiles cover 128 rows");
@@ -1600,7 +1377,7 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
     const typename Levels::Block* blocks =
         w + static_cast<size_t>(min(first_row + decoded_row, rows - 1)) * (cols / Levels::VALUES);
     float acc[M_TILES][N_TILES][4] = {};
-    for (int step = 0; step < cols / 128; ++step) {
+    for (int step = first_step; step < last_step; ++step) {
         for (int i = threadIdx.x; i < TOKENS * 8; i += blockDim.x) {
             const int r = i / 8, chunk = i % 8;
             int4 values = make_int4(0, 0, 0, 0);
@@ -1724,12 +1501,23 @@ struct Matrices {
     }
 };
 
+// The matrices of a launch of the single-token kernels that read one int8 row, each into its own floats, taken by
+// value: matrix `m` takes the blocks from `first[m]` on, an unused one none.
+struct OneRow {
+    const void* at[MOST_MATRICES];
+    float* out[MOST_MATRICES];
+    int rows[MOST_MATRICES];
+    int first[MOST_MATRICES];
+};
+
 // The grouped single-token kernel multiplies matrix `blockIdx.y` with the int8 row `blockIdx.y * x_stride` bytes
-// into `x`, into its `rows` floats of `out`, a matrix's after another's.
+// into `x`, into its `rows` floats of `out`, a matrix's after another's; the picked one goes over its `count` picks
+// once a run of `span` matrices of `table`, pick `p` of run `r` taking the matrix `picks[p]` names in its run and the
+// int8 row `p * x_stride` bytes into `x`; the one-row one multiplies each matrix of `matrices` with the int8 row `x`.
 #define SINGLE_PRODUCTS(name, Levels)                                                                            \
     extern "C" __global__ void __launch_bounds__(Levels::ROWS * 32)                                              \
         int8_##name##_1(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols) {              \
-        single_products<Levels>(w, x, out, rows, cols);                                                          \
+        single_products<Levels>(w, x, out, rows, cols, blockIdx.x);                                              \
     }                                                                                                            \
     extern "C" __global__ void __launch_bounds__(Levels::ROWS * 32)                                              \
         int8_grouped_##name##_1(Matrices matrices, const uint8_t* x, float* out, int rows, int cols,             \
@@ -1737,12 +1525,37 @@ struct Matrices {
         const int m = blockIdx.y;                                                                                \
         const auto* w = static_cast<const Levels::Block*>(matrices.pick(m));                                     \
         single_products<Levels>(w, x + static_cast<size_t>(m) * x_stride, out + static_cast<size_t>(m) * rows,   \
-                                rows, cols);                                                                     \
+                                rows, cols, blockIdx.x);                                                         \
+    }                                                                                                            \
+    extern "C" __global__ void __launch_bounds__(Levels::ROWS * 32)                                              \
+        int8_picked_##name##_1(const Levels::Block* const* table, const unsigned* picks, const uint8_t* x,       \
+                               float* out, int rows, int cols, int x_stride, int count, int span) {              \
+        const int m = blockIdx.y, pick = m % count;                                                              \
+        single_products<Levels>(table[m / count * span + picks[pick]], x + static_cast<size_t>(pick) * x_stride, \
+                                out + static_cast<size_t>(m) * rows, rows, cols, blockIdx.x);                    \
+    }                                                                                                            \
+    extern "C" __global__ void __launch_bounds__(Levels::ROWS * 32)                                              \
+        int8_one_row_##name##_1(OneRow matrices, const uint8_t* x, int cols) {                                   \
+        const int block = blockIdx.x;                                                                            \
+        const void* w = matrices.at[0];                                                                          \
+        float* out = matrices.out[0];                                                                            \
+        int rows = matrices.rows[0], first = 0;                                                                  \
+        /* Selects keep the struct in the parameter bank. */                                                     \
+        _Pragma("unroll") for (int i = 1; i < MOST_MATRICES; ++i) {                                              \
+            const bool here = block >= matrices.first[i];                                                        \
+            w = here ? matrices.at[i] : w;                                                                       \
+            out = here ? matrices.out[i] : out;                                                                  \
+            rows = here ? matrices.rows[i] : rows;                                                               \
+            first = here ? matrices.first[i] : first;                                                            \
+        }                                                                                                        \
+        __builtin_assume(__isGlobal(w));                                                                         \
+        single_products<Levels>(static_cast<const Levels::Block*>(w), x, out, rows, cols, block - first);        \
     }
 
 SINGLE_PRODUCTS(iq2_xxs, Iq2XxsLevels)
 SINGLE_PRODUCTS(iq2_xs, Iq2XsLevels)
 SINGLE_PRODUCTS(iq1_m, Iq1MLevels)
+SINGLE_PRODUCTS(q4_k, Q4KLevels)
 SINGLE_PRODUCTS(q5_k, Q5KLevels)
 SINGLE_PRODUCTS(q6_k, Q6KLevels)
 SINGLE_PRODUCTS(q8_0, Q8_0Levels)
@@ -1754,29 +1567,38 @@ SINGLE_PRODUCTS(iq2_s, Iq2SLevels)
 
 // The int8 kernels of several tokens on the tensor cores of `Arch`. Each tile of the grouped kernels is three ints:
 // the matrix of `matrices`, its first token and its count; token `i` reads int8 row `x_rows[i]` of `x`, or row `i`
-// without a list.
+// without a list. The others take `steps` steps of 128 columns a block from `blockIdx.z * steps` on, into their
+// part of `out`, `tokens` outputs of the rows each.
 #define INT8_PRODUCTS(Arch, name, Levels)                                                                        \
     extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
-        int8_##name(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols, int tokens) {      \
-        const int first = blockIdx.y * 128;                                                                      \
-        int8_products<Arch, Levels, 128>(w, x, nullptr, out, rows, cols, first, min(128, tokens - first));       \
+        int8_##name(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols, int tokens,        \
+                    int steps) {                                                                                 \
+        const int first = blockIdx.y * 128, step = blockIdx.z * steps;                                           \
+        int8_products<Arch, Levels, 128>(w, x, nullptr, out + blockIdx.z * static_cast<size_t>(tokens) * rows,   \
+                                         rows, cols, first, min(128, tokens - first), step,                      \
+                                         min(step + steps, cols / 128));                                         \
     }                                                                                                            \
     extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
-        int8_##name##_32(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols, int tokens) { \
-        const int first = blockIdx.y * 32;                                                                       \
-        int8_products<Arch, Levels, 32>(w, x, nullptr, out, rows, cols, first, min(32, tokens - first));         \
+        int8_##name##_32(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols, int tokens,   \
+                         int steps) {                                                                            \
+        const int first = blockIdx.y * 32, step = blockIdx.z * steps;                                            \
+        int8_products<Arch, Levels, 32>(w, x, nullptr, out + blockIdx.z * static_cast<size_t>(tokens) * rows,    \
+                                        rows, cols, first, min(32, tokens - first), step,                        \
+                                        min(step + steps, cols / 128));                                          \
     }                                                                                                            \
     extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
         int8_grouped_##name(const Levels::Block* const* matrices, const int* tiles, const uint8_t* x,            \
                             const unsigned* x_rows, float* out, int rows, int cols) {                            \
         const int* tile = tiles + 3 * blockIdx.y;                                                                \
-        int8_products<Arch, Levels, 32>(matrices[tile[0]], x, x_rows, out, rows, cols, tile[1], tile[2]);        \
+        int8_products<Arch, Levels, 32>(matrices[tile[0]], x, x_rows, out, rows, cols, tile[1], tile[2], 0,      \
+                                        cols / 128);                                                             \
     }                                                                                                            \
     extern "C" __global__ void __launch_bounds__(256, 2)                                                         \
-        int8_grouped_##name##_128(const Levels::Block* const* matrices, const int* tiles, const uint8_t* x,       \
+        int8_grouped_##name##_128(const Levels::Block* const* matrices, const int* tiles, const uint8_t* x,      \
                                   const unsigned* x_rows, float* out, int rows, int cols) {                      \
         const int* tile = tiles + 3 * blockIdx.y;                                                                \
-        int8_products<Arch, Levels, 128>(matrices[tile[0]], x, x_rows, out, rows, cols, tile[1], tile[2]);       \
+        int8_products<Arch, Levels, 128>(matrices[tile[0]], x, x_rows, out, rows, cols, tile[1], tile[2], 0,     \
+                                         cols / 128);                                                            \
     }
 
 // f16 products of a chunk's tokens on the tensor cores, with each weight's scales folded in.
@@ -1961,6 +1783,7 @@ __device__ __forceinline__ void decode_to_half(const typename Levels::Block* w, 
         decode_to_half<Levels>(w, out, rows, cols);                                                              \
     }
 
+DECODE_TO_HALF(q4_k, Q4KLevels)
 DECODE_TO_HALF(q5_k, Q5KLevels)
 DECODE_TO_HALF(q6_k, Q6KLevels)
 DECODE_TO_HALF(q8_0, Q8_0Levels)

@@ -10,6 +10,7 @@ use crate::gguf::GgmlType;
 use crate::gpu::{
     Arena, Buffer, Bytes, CopyMemory, Download, Gpu, GpuError, GpuMatrix, TokenRows, int8_row_bytes,
 };
+use crate::rows::Score;
 
 use crate::matrix::{Matrix, Region, Resident, Split, Tokens};
 use crate::probes;
@@ -250,7 +251,9 @@ impl<'a> Router<'a> {
                 .bias_on_gpu
                 .get_or_init(|| gpu.upload(&self.bias).expect("the GPU holds the bias")),
         };
-        let (ids, weights) = kernels.route(logits, bias, self.used, self.normalize, self.scale)?;
+        let score = Score::SqrtSoftplus;
+        let (ids, weights) =
+            (kernels.rows).route(logits, bias, self.used, self.normalize, self.scale, score)?;
         Ok(Routes {
             ids: gpu.queue_download(&ids)?,
             weights: gpu.queue_download(&weights)?,
@@ -406,7 +409,13 @@ impl<'a> Expert<'a> {
         );
         let mut gate = self.gate.apply_on_gpu(gpu, x)?;
         let up = self.up.apply_on_gpu(gpu, x)?;
-        kernels.activate(&mut gate.slice_mut(..), &up.slice(..), weights, self.limit)?;
+        kernels.rows.activate(
+            &mut gate.slice_mut(..),
+            &up.slice(..),
+            weights,
+            self.limit,
+            None,
+        )?;
         self.down.apply_on_gpu(gpu, &gate)
     }
 
@@ -576,7 +585,9 @@ impl<'a> Expert<'a> {
         let mut activated = unsafe { gpu.unwritten::<u8>(int8_row_bytes(hidden)) }?;
         {
             let (mut gates, ups) = both.split_at_mut(hidden);
-            kernels.activate(&mut gates, &ups.as_view(), weights, self.limit)?;
+            kernels
+                .rows
+                .activate(&mut gates, &ups.as_view(), weights, self.limit, None)?;
             gpu.round_to_int8(&gates.as_view(), hidden, &mut activated.slice_mut(..))?;
         }
         drop(both);
@@ -733,7 +744,7 @@ impl OnHost {
             });
         }
         let on_gpu = gpu.upload(&listed)?;
-        let rows = gpu.download(&*kernels.gather_rows(x, &on_gpu.slice(..), dim)?)?;
+        let rows = gpu.download(&*kernels.rows.gather_rows(x, &on_gpu.slice(..), dim)?)?;
         Ok(Self {
             rows,
             listed: Some((listed, on_gpu)),
@@ -1291,8 +1302,10 @@ impl<'a> Moe<'a> {
         )?;
         let sums = gpu.upload_filled(sums.len(), |to| to.copy_from_slice(&sums))?;
         match &on_host.listed {
-            Some((_, listed)) => kernels.scatter_add_rows(&sums, &listed.slice(..), &mut out),
-            None => kernels.add(&mut out, &sums),
+            Some((_, listed)) => kernels
+                .rows
+                .scatter_add_rows(&sums, &listed.slice(..), &mut out),
+            None => kernels.rows.add(&mut out, &sums),
         }?;
         Ok((out, picked))
     }
@@ -1347,10 +1360,10 @@ impl<'a> Moe<'a> {
             let span = at..at + group.len();
             at = span.end;
             let rows = rows.slice(span.clone());
-            let inputs = kernels.gather_rows(x, &rows, dim)?;
+            let inputs = kernels.rows.gather_rows(x, &rows, dim)?;
             let expert = copy.as_ref().unwrap_or_else(|| on(group[0].0));
             let outputs = expert.apply_on_gpu(kernels, &inputs, &weights.slice(span))?;
-            kernels.scatter_add_rows(&outputs, &rows, out)?;
+            kernels.rows.scatter_add_rows(&outputs, &rows, out)?;
         }
         Ok(())
     }
@@ -1393,11 +1406,12 @@ impl<'a> Moe<'a> {
         gpu.single_int8_products(&gates, rounded, 0, &mut gate)?;
         gpu.single_int8_products(&ups, rounded, 0, &mut up)?;
         drop(own);
-        kernels.activate(
+        kernels.rows.activate(
             &mut gate.slice_mut(..),
             &up.slice(..),
             &weights.slice(..),
             limit,
+            None,
         )?;
         drop(up);
         // Each down reads its expert's int8 row of activations.
@@ -1410,7 +1424,9 @@ impl<'a> Moe<'a> {
         let order: Vec<u32> = (0..count)
             .map(|i| u32::try_from(i).expect("picks fit in u32"))
             .collect();
-        kernels.add_picks(&products, &*gpu.upload(&order)?, out, count)
+        kernels
+            .rows
+            .add_picks(&products, &*gpu.upload(&order)?, out, count)
     }
 
     /// Adds into `out` the weighted outputs of the experts on the GPU of `groups`, each an
@@ -1481,11 +1497,12 @@ impl<'a> Moe<'a> {
         )?;
         drop((gate_rows, up_rows));
         let ups = up.slice(..count * hidden);
-        kernels.activate(
+        kernels.rows.activate(
             &mut gate.slice_mut(..count * hidden),
             &ups,
             &weights.slice(..),
             limit,
+            None,
         )?;
         drop(up);
         let activated =
@@ -1493,7 +1510,9 @@ impl<'a> Moe<'a> {
         drop(gate);
         let products = step(2, &activated, None, dim)?;
         drop(activated);
-        kernels.add_picks(&products, &*gpu.upload(&picks)?, out, most)
+        kernels
+            .rows
+            .add_picks(&products, &*gpu.upload(&picks)?, out, most)
     }
 
     /// Adds into `out` the weighted outputs of the experts of `groups`, each an expert's picks,

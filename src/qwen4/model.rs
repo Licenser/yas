@@ -1,0 +1,1238 @@
+//! A Qwen4 model on one GPU: its weights, a sequence's state, and the pass that turns tokens into
+//! the next token's logits.
+
+use crate::delta::{self, Delta, DeltaState, DeltaWeights};
+use crate::gguf::{Gguf, TensorRef};
+use crate::gpu::{Arena, Buffer, Bytes, Gpu, GpuError, GpuMatrix, Graph, Tokens, int8_row_bytes};
+use crate::index::{IndexHeads, MOST_SCORES, Seen};
+use crate::matrix::{Matrix, MatrixError};
+use crate::ngram::{Before, HashTables, Lookback, NgramHash, NgramRules};
+use crate::qwen4::config::{Config, ConfigError, Mixer};
+use crate::qwen4::kernels::{HeadsIn, Kernels, MoeParts, Picks, Prepare};
+use crate::qwen4::moe::{Moe, Output, Picked};
+use crate::tokens::{Position, TokenCount, TokenId};
+use crate::weights::Weights;
+use crate::weights::plan::{Plan, Planned, ReadError, Readers};
+use cudarc::driver::{CudaSlice, CudaView, DeviceRepr, ValidAsZeroBits};
+use half::f16;
+use std::sync::{Mutex, PoisonError};
+
+/// Why a Qwen4 model cannot be loaded.
+#[derive(Debug, thiserror::Error)]
+pub enum LoadError {
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error("the model has no tensor {0}")]
+    Missing(String),
+    #[error("tensor {name} is {found:?}, where the model's settings make it {expected:?}")]
+    Shape {
+        name: String,
+        found: Vec<u64>,
+        expected: Vec<u64>,
+    },
+    #[error("tensor {name}: {source}")]
+    Matrix {
+        name: String,
+        #[source]
+        source: MatrixError,
+    },
+    #[error("the GPU cannot take the weights: {0}")]
+    Gpu(#[from] GpuError),
+    #[error(transparent)]
+    Read(#[from] ReadError),
+}
+
+/// The weights of a hyper-connection's read: each stream's norm, the projection to the bottleneck
+/// (and to each stream's injection, where the read has a write), and back up to each stream's gates.
+struct Hyper<'a> {
+    norm: Buffer<f32>,
+    down: Weights<'a>,
+    up: Weights<'a>,
+}
+
+/// A layer's token mixer.
+enum Mix<'a> {
+    Delta {
+        projection: Weights<'a>,
+        gates: Weights<'a>,
+        out: Weights<'a>,
+        weights: DeltaWeights,
+    },
+    Attention(Attention<'a>),
+}
+
+/// The weights of an attention layer.
+struct Attention<'a> {
+    q: Weights<'a>,
+    k: Weights<'a>,
+    v: Weights<'a>,
+    out: Weights<'a>,
+    q_norm: Buffer<f32>,
+    k_norm: Buffer<f32>,
+    indexer: Box<Indexer<'a>>,
+}
+
+/// The weights of an attention layer's indexer, which picks the blocks of rows each token attends
+/// over once there are more than its budget.
+struct Indexer<'a> {
+    q: Weights<'a>,
+    k: Weights<'a>,
+    q_norm: Buffer<f32>,
+    k_norm: Buffer<f32>,
+}
+
+struct Layer<'a> {
+    before_mix: Hyper<'a>,
+    mix: Mix<'a>,
+    before_moe: Hyper<'a>,
+    moe: Moe<'a>,
+}
+
+/// The per-layer embedding: the projections of the looked-up rows to keys and values, the norms of
+/// the keys, the streams and the gated values, and the convolution's taps.
+struct Ple<'a> {
+    key: Weights<'a>,
+    value: Weights<'a>,
+    norms: [Buffer<f32>; 3],
+    conv: Buffer<f16>,
+}
+
+/// GPU memory kept beside the weights and the attention rows: a pass's buffers, the delta nets'
+/// states and their marks.
+const RESERVE: Bytes = Bytes(2 << 30);
+
+/// The most tokens a pass through the layers takes; a longer input runs in passes of these.
+pub const PASS: usize = 2048;
+
+/// A Qwen4 model, its weights on one GPU.
+pub struct Model<'a> {
+    config: Config,
+    /// The most tokens a sequence holds: as many as the GPU has room for the rows of.
+    context: TokenCount,
+    gpu: &'a Gpu,
+    kernels: Kernels<'a>,
+    delta: Delta<'a>,
+    embedding: Matrix<'a>,
+    table: Matrix<'a>,
+    ngrams: NgramHash,
+    ple: Ple<'a>,
+    layers: Vec<Layer<'a>>,
+    head: Hyper<'a>,
+    output: Weights<'a>,
+    /// A one for each indexer head of each token of a pass: the heads' weights.
+    ones: Buffer<f32>,
+    /// Each layer's graph, which a single token's pass captures and launches.
+    graphs: Mutex<Vec<Graph>>,
+}
+
+/// A layer's part of a sequence's state.
+enum LayerState {
+    Delta(DeltaState),
+    Attention(Rows),
+}
+
+/// An attention layer's rows: the keys and values of every position so far, rows of the key heads;
+/// each position's index key, and the pooled key of each whole block of them.
+struct Rows {
+    keys: Buffer<f16>,
+    values: Buffer<f16>,
+    index_keys: Buffer<f16>,
+    blocks: Buffer<f32>,
+}
+
+/// What a sequence carries from token to token.
+pub struct Sequence {
+    position: usize,
+    /// Rows the attention layers' keys and values have room for.
+    room: usize,
+    /// Each layer's state, from the sequence's first pass on.
+    layers: Vec<LayerState>,
+    /// The per-layer embedding's last normed rows, oldest first, from the first pass on.
+    history: Option<Buffer<f32>>,
+    lookback: Lookback,
+    /// Where it can go back to, earliest first.
+    marks: Vec<Mark>,
+}
+
+/// How many marks a sequence keeps: its latest.
+const MARKS: usize = 3;
+
+/// What a sequence held between two passes, `at` the position of its next token. The attention
+/// layers' rows up to there stay as they are, so a mark holds the rest of its state.
+struct Mark {
+    at: Position,
+    deltas: Vec<DeltaState>,
+    history: Buffer<f32>,
+    lookback: Lookback,
+}
+
+/// Finds tensors in a model's files.
+struct Tensors<'a>(&'a Gguf);
+
+impl<'a> Tensors<'a> {
+    fn get(&self, name: &str) -> Result<TensorRef<'a>, LoadError> {
+        self.0
+            .tensor(name)
+            .ok_or_else(|| LoadError::Missing(name.to_owned()))
+    }
+
+    /// Tensor `name`, whose dimensions, innermost first, must be `expected`.
+    fn shaped(&self, name: &str, expected: &[usize]) -> Result<TensorRef<'a>, LoadError> {
+        let tensor = self.get(name)?;
+        let expected: Vec<u64> = expected.iter().map(|&n| n as u64).collect();
+        if tensor.shape.dims() != expected {
+            return Err(LoadError::Shape {
+                name: name.to_owned(),
+                found: tensor.shape.dims().to_vec(),
+                expected,
+            });
+        }
+        Ok(tensor)
+    }
+
+    fn matrix(&self, name: &str, cols: usize, rows: usize) -> Result<Matrix<'a>, LoadError> {
+        let tensor = self.shaped(name, &[cols, rows])?;
+        Matrix::new(tensor.kind, tensor.shape.dims(), tensor.bytes).map_err(undecodable(name))
+    }
+
+    fn weights(&self, name: &str, cols: usize, rows: usize) -> Result<Weights<'a>, LoadError> {
+        Ok(Weights::Mapped(self.matrix(name, cols, rows)?))
+    }
+
+    fn stack(
+        &self,
+        name: &str,
+        cols: usize,
+        rows: usize,
+        count: usize,
+    ) -> Result<Vec<Matrix<'a>>, LoadError> {
+        let tensor = self.shaped(name, &[cols, rows, count])?;
+        Matrix::stack(tensor.kind, tensor.shape.dims(), tensor.bytes).map_err(undecodable(name))
+    }
+
+    /// Tensor `name`'s values decoded to f32, innermost dimension first.
+    fn floats(&self, name: &str, expected: &[usize]) -> Result<Vec<f32>, LoadError> {
+        let tensor = self.shaped(name, expected)?;
+        let cols = expected[0];
+        let rows: usize = expected[1..].iter().product();
+        let matrix = Matrix::new(tensor.kind, &[cols as u64, rows as u64], tensor.bytes)
+            .map_err(undecodable(name))?;
+        let mut values = vec![0.0; cols * rows];
+        for (row, out) in values.chunks_exact_mut(cols).enumerate() {
+            matrix.row(row, out);
+        }
+        Ok(values)
+    }
+}
+
+/// Names tensor `name` in the reason it cannot be decoded.
+fn undecodable(name: &str) -> impl FnOnce(MatrixError) -> LoadError + '_ {
+    move |source| LoadError::Matrix {
+        name: name.to_owned(),
+        source,
+    }
+}
+
+impl<'a> Model<'a> {
+    /// The model in `gguf`, its weights read onto `gpu`.
+    ///
+    /// # Errors
+    ///
+    /// [`LoadError`] when the model's settings or tensors are not what this engine runs, or the
+    /// GPU cannot hold them.
+    pub fn load(gguf: &'a Gguf, gpu: &'a Gpu) -> Result<Self, LoadError> {
+        let config = Config::from_metadata(gguf.metadata())?;
+        let tensors = Tensors(gguf);
+        let mut layers = Vec::with_capacity(config.layers.len());
+        let mut experts = Vec::with_capacity(config.layers.len());
+        for l in 0..config.layers.len() {
+            let (layer, its_experts) = Self::layer(&tensors, &config, l, gpu)?;
+            layers.push(layer);
+            experts.push(its_experts);
+        }
+        let embedding = tensors.get("token_embd.weight")?;
+        let embedding = Matrix::new(embedding.kind, embedding.shape.dims(), embedding.bytes)
+            .map_err(undecodable("token_embd.weight"))?;
+        let table = tensors.get("per_layer_token_embd.weight")?;
+        let table = Matrix::new(table.kind, table.shape.dims(), table.bytes)
+            .map_err(undecodable("per_layer_token_embd.weight"))?;
+        let vocab = embedding.rows();
+        let mut model = Self {
+            ngrams: Self::ngrams(&config),
+            ple: Self::ple(&tensors, &config, gpu)?,
+            head: Self::hyper(&tensors, &config, "output_hc", false, gpu)?,
+            output: tensors.weights("output.weight", config.dim, vocab)?,
+            kernels: Kernels::new(gpu)?,
+            delta: Delta::new(gpu, delta_sizes(&config), config.norm_eps)?,
+            embedding,
+            table,
+            layers,
+            gpu,
+            context: TokenCount(0),
+            ones: gpu.upload(&vec![1.0_f32; PASS * config.indexer.heads])?,
+            graphs: Mutex::new(config.layers.iter().map(|_| Graph::default()).collect()),
+            config,
+        };
+        model.place(gguf, &experts)?;
+        let room = Bytes(gpu.free()?.0.saturating_sub(RESERVE.0));
+        model.context = model.config.context_within(room);
+        Ok(model)
+    }
+
+    /// The weights of layer `l`'s indexer.
+    fn indexer(
+        tensors: &Tensors<'a>,
+        config: &Config,
+        l: usize,
+        gpu: &Gpu,
+    ) -> Result<Indexer<'a>, LoadError> {
+        let name = |part: &str| format!("blk.{l}.indexer.{part}");
+        let i = &config.indexer;
+        let up = |values: Vec<f32>| gpu.upload(&values);
+        Ok(Indexer {
+            q: tensors.weights(&name("q_proj.weight"), config.dim, i.heads * i.head_dim)?,
+            k: tensors.weights(&name("k_proj.weight"), config.dim, i.head_dim)?,
+            q_norm: up(tensors.floats(&name("q_norm.weight"), &[i.head_dim])?)?,
+            k_norm: up(tensors.floats(&name("k_norm.weight"), &[i.head_dim])?)?,
+        })
+    }
+
+    /// The weights of a hyper-connection's read, `part` naming them; with an injection where the
+    /// read has a write.
+    fn hyper(
+        tensors: &Tensors<'a>,
+        config: &Config,
+        part: &str,
+        inject: bool,
+        gpu: &Gpu,
+    ) -> Result<Hyper<'a>, LoadError> {
+        let (rank, width) = (config.hyper.rank, config.hyper.copies * config.dim);
+        let (down, rows) = if inject {
+            (format!("{part}_down_inject"), rank + config.hyper.copies)
+        } else {
+            (format!("{part}_down"), rank)
+        };
+        Ok(Hyper {
+            norm: gpu.upload(&tensors.floats(&format!("{part}_norm.weight"), &[width])?)?,
+            down: tensors.weights(&format!("{down}.weight"), width, rows)?,
+            up: tensors.weights(&format!("{part}_up.weight"), rank, width)?,
+        })
+    }
+
+    /// Layer `l`'s weights but its experts, and its experts' matrices, still in the files.
+    fn layer(
+        tensors: &Tensors<'a>,
+        config: &Config,
+        l: usize,
+        gpu: &Gpu,
+    ) -> Result<(Layer<'a>, Vec<[Matrix<'a>; 3]>), LoadError> {
+        let name = |part: &str| format!("blk.{l}.{part}");
+        let dim = config.dim;
+        let up = |values: Vec<f32>| gpu.upload(&values);
+        let mix = match config.layers[l] {
+            Mixer::Delta => Self::delta_mix(tensors, config, l, gpu)?,
+            Mixer::Attention => {
+                let a = &config.attention;
+                let (q, kv) = (a.heads * a.head_dim, a.kv_heads * a.head_dim);
+                Mix::Attention(Attention {
+                    q: tensors.weights(&name("attn_q.weight"), dim, 2 * q)?,
+                    k: tensors.weights(&name("attn_k.weight"), dim, kv)?,
+                    v: tensors.weights(&name("attn_v.weight"), dim, kv)?,
+                    out: tensors.weights(&name("attn_output.weight"), q, dim)?,
+                    q_norm: up(tensors.floats(&name("attn_q_norm.weight"), &[a.head_dim])?)?,
+                    k_norm: up(tensors.floats(&name("attn_k_norm.weight"), &[a.head_dim])?)?,
+                    indexer: Box::new(Self::indexer(tensors, config, l, gpu)?),
+                })
+            }
+        };
+        let m = &config.moe;
+        let shapes = |hidden| {
+            [
+                ("gate", dim, hidden),
+                ("up", dim, hidden),
+                ("down", hidden, dim),
+            ]
+        };
+        let [gates, ups, downs] = shapes(m.hidden).map(|(part, cols, rows)| {
+            tensors.stack(
+                &name(&format!("ffn_{part}_exps.weight")),
+                cols,
+                rows,
+                m.experts,
+            )
+        });
+        let (gates, ups, downs) = (gates?, ups?, downs?);
+        let experts = (0..m.experts)
+            .map(|e| [gates[e], ups[e], downs[e]])
+            .collect();
+        let [gate, up_shared, down] = shapes(m.shared_hidden).map(|(part, cols, rows)| {
+            tensors.weights(&name(&format!("ffn_{part}_shexp.weight")), cols, rows)
+        });
+        let layer = Layer {
+            before_mix: Self::hyper(tensors, config, &name("hc_attn"), true, gpu)?,
+            mix,
+            before_moe: Self::hyper(tensors, config, &name("hc_ffn"), true, gpu)?,
+            moe: Moe {
+                router: tensors.weights(&name("ffn_gate_inp.weight"), dim, m.experts)?,
+                experts: Vec::new(),
+                shared: [gate?, up_shared?, down?],
+                shared_gate: up(tensors.floats(&name("ffn_gate_inp_shexp.weight"), &[dim])?)?,
+                used: m.used,
+                bias: gpu.zeros(m.experts)?,
+                picked: None,
+            },
+        };
+        Ok((layer, experts))
+    }
+
+    fn ple(tensors: &Tensors<'a>, config: &Config, gpu: &Gpu) -> Result<Ple<'a>, LoadError> {
+        let (p, dim) = (&config.ple, config.dim);
+        let width = config.hyper.copies * dim;
+        let name = |part: &str| format!("blk.{}.ple_{part}.weight", p.layer);
+        let norm = |part: &str| {
+            gpu.upload(&tensors.floats(&name(part), &[width])?)
+                .map_err(LoadError::from)
+        };
+        let conv = tensors.floats(&name("conv1d"), &[p.taps, width])?;
+        Ok(Ple {
+            key: tensors.weights(&name("key"), dim, width)?,
+            value: tensors.weights(&name("value"), dim, dim)?,
+            norms: [norm("norm_key")?, norm("norm_query")?, norm("norm_conv")?],
+            conv: gpu.upload(&conv.iter().map(|&w| f16::from_f32(w)).collect::<Vec<_>>())?,
+        })
+    }
+
+    fn delta_mix(
+        tensors: &Tensors<'a>,
+        config: &Config,
+        l: usize,
+        gpu: &Gpu,
+    ) -> Result<Mix<'a>, LoadError> {
+        let name = |part: &str| format!("blk.{l}.{part}");
+        let sizes = delta_sizes(config);
+        let up = |values: Vec<f32>| gpu.upload(&values);
+        let heads = sizes.value_heads;
+        Ok(Mix::Delta {
+            projection: tensors.weights(
+                &name("attn_qkv_gate.weight"),
+                config.dim,
+                sizes.projected(),
+            )?,
+            gates: tensors.weights(&name("ssm_beta_alpha.weight"), config.dim, sizes.gates())?,
+            out: tensors.weights(&name("ssm_out.weight"), sizes.output(), config.dim)?,
+            weights: DeltaWeights {
+                conv: up(
+                    tensors.floats(&name("ssm_conv1d.weight"), &[sizes.taps, sizes.channels()])?
+                )?,
+                dt: up(tensors.floats(&name("ssm_dt.bias"), &[heads])?)?,
+                a: up(tensors.floats(&name("ssm_a"), &[heads])?)?,
+                norm: up(tensors.floats(&name("ssm_norm.weight"), &[sizes.head_dim])?)?,
+            },
+        })
+    }
+
+    fn ngrams(config: &Config) -> NgramHash {
+        let p = &config.ple;
+        let tables = HashTables {
+            token_map: None,
+            multipliers: p.multipliers.clone(),
+            primes: p.buckets.clone(),
+            offsets: p.offsets.clone(),
+        };
+        let rules = NgramRules {
+            max_ngram: p.ngram,
+            heads: p.heads,
+            before: Before::Cut(p.eos),
+        };
+        NgramHash::new(tables, &rules)
+    }
+
+    /// Reads every matrix onto the GPU in one pass over the files: the experts into one arena.
+    fn place(&mut self, gguf: &'a Gguf, experts: &[Vec<[Matrix<'a>; 3]>]) -> Result<(), LoadError> {
+        let gpu = self.gpu;
+        let mut plan = Plan::new(gguf);
+        let span = |e: &[Matrix; 3]| Arena::span(e.each_ref().map(|m| Bytes(m.bytes().len())));
+        let total: usize = experts.iter().flatten().map(|e| span(e).0).sum();
+        let mut arena = gpu.arena(Bytes(total))?;
+        let mut expert_places: Vec<Vec<[Planned; 3]>> = Vec::new();
+        for layer in experts {
+            let mut places = Vec::with_capacity(layer.len());
+            for expert in layer {
+                let copies = arena
+                    .place(gpu, expert)?
+                    .expect("an arena that holds every expert");
+                let [g, u, d] = copies;
+                let [mg, mu, md] = *expert;
+                places.push([
+                    plan.gpu_in(gpu, mg, g),
+                    plan.gpu_in(gpu, mu, u),
+                    plan.gpu_in(gpu, md, d),
+                ]);
+            }
+            expert_places.push(places);
+        }
+        let mut others = Vec::new();
+        for weights in self.weights_mut() {
+            let matrix = weights.mapped().expect("weights still in the files");
+            others.push(plan.gpu(gpu, matrix)?);
+        }
+        let mut placed = plan.read(Readers::default())?;
+        for (layer, places) in self.layers.iter_mut().zip(expert_places) {
+            layer.moe.experts = places
+                .into_iter()
+                .map(|p| p.map(|p| placed.take(p)))
+                .collect();
+            layer.moe.picked = Picked::of(&layer.moe, gpu)?;
+        }
+        for (weights, planned) in self.weights_mut().zip(others) {
+            *weights = placed.take(planned);
+            if let Weights::Gpu(_, matrix) = weights {
+                matrix.split_columns();
+            }
+        }
+        Ok(())
+    }
+
+    /// Every matrix but the experts'.
+    fn weights_mut(&mut self) -> impl Iterator<Item = &mut Weights<'a>> {
+        fn hyper<'h, 'a>(h: &'h mut Hyper<'a>) -> [&'h mut Weights<'a>; 2] {
+            [&mut h.down, &mut h.up]
+        }
+        let mut all: Vec<&mut Weights<'a>> = Vec::new();
+        for layer in &mut self.layers {
+            all.extend(hyper(&mut layer.before_mix));
+            match &mut layer.mix {
+                Mix::Delta {
+                    projection,
+                    gates,
+                    out,
+                    ..
+                } => all.extend([projection, gates, out]),
+                Mix::Attention(a) => {
+                    let Attention {
+                        q,
+                        k,
+                        v,
+                        out,
+                        indexer,
+                        ..
+                    } = a;
+                    all.extend([q, k, v, out, &mut indexer.q, &mut indexer.k]);
+                }
+            }
+            all.extend(hyper(&mut layer.before_moe));
+            all.push(&mut layer.moe.router);
+            all.extend(layer.moe.shared.iter_mut());
+        }
+        all.extend([&mut self.ple.key, &mut self.ple.value]);
+        all.extend(hyper(&mut self.head));
+        all.push(&mut self.output);
+        all.into_iter()
+    }
+
+    #[must_use]
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// The most tokens a sequence holds, prompt and answer together.
+    #[must_use]
+    pub fn context(&self) -> TokenCount {
+        self.context
+    }
+
+    /// A sequence that holds no tokens yet.
+    #[must_use]
+    pub fn sequence(&self) -> Sequence {
+        Sequence {
+            position: 0,
+            room: 0,
+            layers: Vec::new(),
+            history: None,
+            lookback: Lookback::default(),
+            marks: Vec::new(),
+        }
+    }
+
+    /// Gives a sequence the GPU state of its first pass.
+    fn ready(&self, sequence: &mut Sequence) -> Result<(), GpuError> {
+        if sequence.history.is_some() {
+            return Ok(());
+        }
+        let layers = (self.config.layers.iter())
+            .map(|mixer| match mixer {
+                Mixer::Delta => Ok(LayerState::Delta(self.delta.state()?)),
+                Mixer::Attention => Ok(LayerState::Attention(Rows {
+                    keys: self.gpu.lasting_zeros(0)?,
+                    values: self.gpu.lasting_zeros(0)?,
+                    index_keys: self.gpu.lasting_zeros(0)?,
+                    blocks: self.gpu.lasting_zeros(0)?,
+                })),
+            })
+            .collect::<Result<_, GpuError>>()?;
+        sequence.layers = layers;
+        sequence.history = Some(self.gpu.lasting_zeros(self.history_len())?);
+        Ok(())
+    }
+
+    /// Floats of the per-layer embedding's history.
+    fn history_len(&self) -> usize {
+        let p = &self.config.ple;
+        (p.taps - 1) * p.ngram * self.config.hyper.copies * self.config.dim
+    }
+
+    /// The delta layers' states of a readied sequence, in layer order.
+    fn deltas(layers: &mut [LayerState]) -> impl Iterator<Item = &mut DeltaState> {
+        layers.iter_mut().filter_map(|state| match state {
+            LayerState::Delta(state) => Some(state),
+            LayerState::Attention(_) => None,
+        })
+    }
+
+    /// Marks where `sequence` stands between two passes, to go back to. A sequence keeps its
+    /// `MARKS` latest marks, each at a position of its own; one that has read nothing has none.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold the mark; the sequence goes on without it.
+    pub fn mark(&self, sequence: &mut Sequence) -> Result<(), GpuError> {
+        let at = position(sequence.position);
+        let Some(history) = &sequence.history else {
+            return Ok(());
+        };
+        if sequence.marks.last().is_some_and(|mark| mark.at == at) {
+            return Ok(());
+        }
+        // The earliest leaves first, and its memory holds the new mark.
+        let mut mark = if sequence.marks.len() == MARKS {
+            sequence.marks.remove(0)
+        } else {
+            let deltas = Self::deltas(&mut sequence.layers).count();
+            Mark {
+                at,
+                deltas: (0..deltas)
+                    .map(|_| self.delta.state())
+                    .collect::<Result<_, _>>()?,
+                history: self.gpu.lasting_zeros(self.history_len())?,
+                lookback: Lookback::default(),
+            }
+        };
+        self.gpu
+            .copy_into(&history.slice(..), &mut mark.history.slice_mut(..))?;
+        for (to, from) in mark
+            .deltas
+            .iter_mut()
+            .zip(Self::deltas(&mut sequence.layers))
+        {
+            self.delta.copy_state(from, to)?;
+        }
+        mark.lookback.clone_from(&sequence.lookback);
+        mark.at = at;
+        sequence.marks.push(mark);
+        Ok(())
+    }
+
+    /// Takes `sequence` back to its last mark at or before `to`, without what it read since and
+    /// its later marks, and gives the mark's position; `None`, the sequence left as it is, when
+    /// it has no such mark.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot copy the mark back; the sequence is then of no use.
+    pub fn rewind(
+        &self,
+        sequence: &mut Sequence,
+        to: Position,
+    ) -> Result<Option<Position>, GpuError> {
+        let found = sequence.marks.iter().rposition(|mark| mark.at <= to);
+        let (Some(last), Some(history)) = (found, sequence.history.as_mut()) else {
+            return Ok(None);
+        };
+        sequence.marks.truncate(last + 1);
+        let mark = &sequence.marks[last];
+        self.gpu
+            .copy_into(&mark.history.slice(..), &mut history.slice_mut(..))?;
+        for (from, to) in mark.deltas.iter().zip(Self::deltas(&mut sequence.layers)) {
+            self.delta.copy_state(from, to)?;
+        }
+        sequence.lookback.clone_from(&mark.lookback);
+        sequence.position = mark.at.0 as usize;
+        Ok(Some(mark.at))
+    }
+
+    /// Runs `tokens` through the model after the sequence's earlier tokens, in passes of at most
+    /// [`PASS`]; the next token's logits.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub fn forward(
+        &self,
+        tokens: &[TokenId],
+        sequence: &mut Sequence,
+    ) -> Result<Vec<f32>, GpuError> {
+        let mut passes = tokens.chunks(PASS);
+        let Some(last) = passes.next_back() else {
+            return Ok(Vec::new());
+        };
+        if tokens.len() > 1 {
+            self.gpu.free_spare();
+        }
+        // SAFETY: a single token's pass queues its work and copies on the work's queue alone.
+        let _untracked = (tokens.len() == 1).then(|| unsafe { self.gpu.untracked() });
+        for pass in passes {
+            self.pass(pass, sequence, false)?;
+        }
+        let captures = tokens.len() == 1 && self.gpu.captures();
+        let last = self.pass(last, sequence, captures)?;
+        let int8 = self.takes_rows(&[&self.output], 1);
+        let Read { x: mixed, rows, .. } = self.read(&last, &self.head, int8)?;
+        let logits = (self.output).apply_on_gpu(self.gpu, with_rows(&mixed, rows.as_deref()))?;
+        self.gpu.download(&logits)
+    }
+
+    /// Runs one pass of `tokens`, at least one, each layer captured into its graph and launched
+    /// where `captures`; the streams of the last of them.
+    fn pass(
+        &self,
+        tokens: &[TokenId],
+        sequence: &mut Sequence,
+        captures: bool,
+    ) -> Result<Buffer<f32>, GpuError> {
+        let gpu = self.gpu;
+        let config = &self.config;
+        let (dim, copies) = (config.dim, config.hyper.copies);
+        let count = tokens.len();
+        self.ready(sequence)?;
+        self.make_room(sequence, sequence.position + count)?;
+        let mut row = vec![0.0; dim];
+        let mut streams = Vec::with_capacity(count * copies * dim);
+        for token in tokens {
+            self.embedding.row(token.0 as usize, &mut row);
+            for _ in 0..copies {
+                streams.extend_from_slice(&row);
+            }
+        }
+        let mut streams = gpu.upload(&streams)?;
+        let mut graphs =
+            captures.then(|| self.graphs.lock().unwrap_or_else(PoisonError::into_inner));
+        for l in 0..self.layers.len() {
+            let mut work = || self.run_layer(l, tokens, &mut streams, sequence);
+            match graphs.as_mut() {
+                // The host captures a layer while the GPU runs the one before.
+                Some(graphs) => {
+                    gpu.capture(&mut graphs[l], work)?;
+                    gpu.launch(&mut graphs[l])?;
+                }
+                None => work()?,
+            }
+        }
+        sequence.position += count;
+        gpu.suffix(&streams, (count - 1) * copies * dim)
+    }
+
+    /// A hyper-connection's read of the streams: the mixed row each token gives its block, and its
+    /// projection, whose values past the bottleneck are the streams' injections.
+    /// Runs layer `l` on the streams of a pass of `tokens`.
+    fn run_layer(
+        &self,
+        l: usize,
+        tokens: &[TokenId],
+        streams: &mut CudaSlice<f32>,
+        sequence: &mut Sequence,
+    ) -> Result<(), GpuError> {
+        let (config, layer, count) = (&self.config, &self.layers[l], tokens.len());
+        let (copies, rank) = (config.hyper.copies, config.hyper.rank);
+        if l == config.ple.layer {
+            self.add_ple(tokens, streams, sequence)?;
+        }
+        let int8 = self.mixer_takes_rows(&layer.mix, count);
+        let Read { x, rows, projected } = self.read(streams, &layer.before_mix, int8)?;
+        let state = &mut sequence.layers[l];
+        let (y, out) = self.mix(&layer.mix, &x, rows.as_deref(), state, sequence.position)?;
+        self.write_out(streams, out, &y, &projected)?;
+        let int8 = layer.moe.takes_rows(count);
+        let Read { x, rows, projected } = self.read(streams, &layer.before_moe, int8)?;
+        match layer.moe.apply(&self.kernels, &x, rows.as_deref())? {
+            Output::Summed(out) => {
+                (self.kernels).hyper_write(streams, &out, &projected, rank, copies)?;
+            }
+            Output::Parts { shared, picked } => {
+                let parts = MoeParts {
+                    shared: &shared,
+                    x: &x,
+                    gate: &layer.moe.shared_gate,
+                    picked: &picked,
+                };
+                (self.kernels).hyper_write_parts(streams, &parts, &projected, rank, copies)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The tokens' read of the streams, with its int8 rows where `int8`, and the projections
+    /// that weigh the write after it.
+    fn read(&self, streams: &CudaSlice<f32>, hyper: &Hyper, int8: bool) -> Result<Read, GpuError> {
+        let (gpu, config) = (self.gpu, &self.config);
+        let (dim, copies, rank) = (config.dim, config.hyper.copies, config.hyper.rank);
+        let tokens = streams.len() / (copies * dim);
+        let rows_of = |wanted: bool, cols: usize| {
+            // SAFETY: the kernel given them writes every group of every row.
+            let rows = || unsafe { gpu.unwritten::<u8>(tokens * int8_row_bytes(cols)) };
+            wanted.then(rows).transpose()
+        };
+        let mut rows = rows_of(self.takes_rows(&[&hyper.down], tokens), copies * dim)?;
+        let normed = (self.kernels).group_norm(
+            streams,
+            &hyper.norm,
+            dim,
+            config.norm_eps,
+            rows.as_deref_mut(),
+        )?;
+        let projected = (hyper.down).apply_on_gpu(gpu, with_rows(&normed, rows.as_deref()))?;
+        let k = &self.kernels;
+        let single = tokens == 1 && self.takes_rows(&[&hyper.up], tokens);
+        let one_launch =
+            (hyper.up.matrix_on(gpu)).filter(|up| single && k.reads_up(up, dim, copies));
+        if let Some(up) = one_launch {
+            let mut rows = rows_of(int8, dim)?;
+            let x = k.hyper_read_up(&projected, up, &normed, dim, copies, rows.as_deref_mut())?;
+            return Ok(Read { x, rows, projected });
+        }
+        let mut rows = rows_of(self.takes_rows(&[&hyper.up], tokens), rank)?;
+        let low = (self.kernels).hyper_low(
+            &projected,
+            hyper.down.rows(),
+            rank,
+            copies,
+            rows.as_deref_mut(),
+        )?;
+        let gates = hyper
+            .up
+            .apply_on_gpu(gpu, with_rows(&low, rows.as_deref()))?;
+        let mut rows = rows_of(int8, dim)?;
+        let mixed = (self.kernels).hyper_mix(&normed, &gates, dim, copies, rows.as_deref_mut())?;
+        Ok(Read {
+            x: mixed,
+            rows,
+            projected,
+        })
+    }
+
+    /// Whether every matrix of `mix` that reads its input multiplies `tokens` tokens from int8
+    /// rows.
+    fn mixer_takes_rows(&self, mix: &Mix, tokens: usize) -> bool {
+        match mix {
+            Mix::Delta {
+                projection, gates, ..
+            } => self.takes_rows(&[projection, gates], tokens),
+            Mix::Attention(a) => self.takes_rows(&[&a.q, &a.k, &a.v], tokens),
+        }
+    }
+
+    /// The mixer's outputs for the tokens of `x`, and the out projection that takes them.
+    fn mix<'m>(
+        &self,
+        mix: &'m Mix<'a>,
+        x: &CudaSlice<f32>,
+        x_rows: Option<&CudaSlice<u8>>,
+        state: &mut LayerState,
+        start: usize,
+    ) -> Result<(Buffer<f32>, &'m Weights<'a>), GpuError> {
+        let tokens = x.len() / self.config.dim;
+        match (mix, state) {
+            (
+                Mix::Delta {
+                    projection,
+                    gates,
+                    out,
+                    weights,
+                },
+                LayerState::Delta(state),
+            ) => {
+                let [projected, gated] = self.products([projection, gates], x, x_rows)?;
+                let y = self
+                    .delta
+                    .forward(weights, &projected, &gated, tokens, state)?;
+                Ok((y, out))
+            }
+            (Mix::Attention(weights), LayerState::Attention(rows)) => Ok((
+                self.attention(weights, rows, x, x_rows, start)?,
+                &weights.out,
+            )),
+            _ => unreachable!("a layer's state is of its mixer"),
+        }
+    }
+
+    /// Attention of the tokens of `x`, from row `start` on, over the rows so far and theirs: the
+    /// heads' gated outputs, which the out projection takes.
+    fn attention(
+        &self,
+        weights: &Attention,
+        rows: &mut Rows,
+        x: &CudaSlice<f32>,
+        x_rows: Option<&CudaSlice<u8>>,
+        start: usize,
+    ) -> Result<Buffer<f32>, GpuError> {
+        let gpu = self.gpu;
+        let tokens = x.len() / self.config.dim;
+        let Attention {
+            q,
+            k,
+            v,
+            out: _,
+            q_norm,
+            k_norm,
+            indexer,
+        } = weights;
+        let Rows {
+            keys,
+            values,
+            index_keys,
+            blocks,
+        } = rows;
+        let a = &self.config.attention;
+        let hd = a.head_dim;
+        let picks = self.index(indexer, x, index_keys, blocks, start)?;
+        let [full, new_keys, new_values] = self.products([q, k, v], x, x_rows)?;
+        let prepare = |norm, rope_dim| Prepare {
+            norm,
+            rope_dim,
+            rope_base: a.rope_base,
+            eps: self.config.norm_eps,
+        };
+        let paired = HeadsIn {
+            stride: 2 * hd,
+            offset: 0,
+            heads: a.heads,
+        };
+        // SAFETY: preparing writes every head of every token.
+        let mut queries = unsafe { gpu.unwritten::<f16>(tokens * a.heads * hd) }?;
+        let k = &self.kernels;
+        k.prepare_heads(
+            &full,
+            paired,
+            prepare(Some(q_norm), a.rope_dim),
+            &mut queries,
+            hd,
+            0,
+            start,
+            tokens,
+        )?;
+        let packed = HeadsIn::packed(a.kv_heads, hd);
+        k.prepare_heads(
+            &new_keys,
+            packed,
+            prepare(Some(k_norm), a.rope_dim),
+            keys,
+            hd,
+            start,
+            start,
+            tokens,
+        )?;
+        k.prepare_heads(
+            &new_values,
+            packed,
+            prepare(None, 0),
+            values,
+            hd,
+            start,
+            start,
+            tokens,
+        )?;
+        let gate_layout = HeadsIn {
+            offset: hd,
+            ..paired
+        };
+        let attended = k.attend(
+            &queries,
+            keys,
+            values,
+            &full,
+            gate_layout,
+            a.kv_heads,
+            hd,
+            start,
+            picks.as_ref(),
+        )?;
+        Ok(attended)
+    }
+
+    /// Adds the products of `out` with the tokens of `y` to the streams, weighted by the write's
+    /// injections in `projected`: one launch for a single token that `out` multiplies in int8.
+    fn write_out(
+        &self,
+        streams: &mut CudaSlice<f32>,
+        out: &Weights,
+        y: &CudaSlice<f32>,
+        projected: &CudaSlice<f32>,
+    ) -> Result<(), GpuError> {
+        let (gpu, k) = (self.gpu, &self.kernels);
+        let (copies, rank) = (self.config.hyper.copies, self.config.hyper.rank);
+        let single = y.len() == out.cols();
+        if let Some(matrix) = (out.matrix_on(gpu)).filter(|m| single && k.writes_out(m, copies)) {
+            let rows = gpu.rounded_to_int8(y, out.cols())?;
+            return k.hyper_write_out(streams, matrix, &rows, projected, rank, copies);
+        }
+        let products = out.apply_on_gpu(gpu, y)?;
+        k.hyper_write(streams, &products, projected, rank, copies)
+    }
+
+    /// The products of the tokens of `x` with each of `matrices`, which all read them: one launch
+    /// for a single token that all multiply from its int8 row, else a launch each.
+    fn products<const N: usize>(
+        &self,
+        matrices: [&Weights; N],
+        x: &CudaSlice<f32>,
+        x_rows: Option<&CudaSlice<u8>>,
+    ) -> Result<[Buffer<f32>; N], GpuError> {
+        let gpu = self.gpu;
+        let on: Option<Vec<&GpuMatrix>> = matrices.iter().map(|w| w.matrix_on(gpu)).collect();
+        let single = matrices.first().is_some_and(|w| x.len() == w.cols());
+        let together = (x_rows.zip(on)).filter(|(_, on)| single && gpu.multiplies_one_row(on));
+        let mut outs = Vec::with_capacity(N);
+        if let Some((rows, on)) = together {
+            for matrix in &on {
+                // SAFETY: the launch below writes every product.
+                outs.push(unsafe { gpu.unwritten::<f32>(matrix.rows()) }?);
+            }
+            let mut each: Vec<&mut CudaSlice<f32>> =
+                outs.iter_mut().map(|out| &mut **out).collect();
+            gpu.one_row_int8_products(&on, rows, &mut each)?;
+        } else {
+            for matrix in matrices {
+                outs.push(matrix.apply_on_gpu(gpu, with_rows(x, x_rows))?);
+            }
+        }
+        Ok(outs
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("an output for each matrix")))
+    }
+
+    /// The int8 rows of `x` where each of `matrices`, which all read it, multiplies its tokens
+    /// from them: rounded once for all of them.
+    fn rows_for(
+        &self,
+        x: &CudaSlice<f32>,
+        matrices: &[&Weights],
+    ) -> Result<Option<Buffer<u8>>, GpuError> {
+        let Some(cols) = matrices.first().map(|w| w.cols()) else {
+            return Ok(None);
+        };
+        let shared = matrices.len() > 1 && self.takes_rows(matrices, x.len() / cols);
+        shared
+            .then(|| self.gpu.rounded_to_int8(x, cols))
+            .transpose()
+    }
+
+    /// Whether each of `matrices` multiplies `tokens` tokens from their int8 rows.
+    fn takes_rows(&self, matrices: &[&Weights], tokens: usize) -> bool {
+        let gpu = self.gpu;
+        let int8 = |w: &&Weights| w.matrix_on(gpu).is_some_and(|m| gpu.takes_int8(m, tokens));
+        matrices.iter().all(int8)
+    }
+
+    /// Writes the index keys of the tokens of `x`, from row `start` on, and pools the blocks they
+    /// complete; where the last token sees more blocks than the indexer's budget, the blocks each
+    /// token attends over beside its unfinished one, those its queries score highest: a single
+    /// token's list, or a mask of every token's.
+    fn index(
+        &self,
+        indexer: &Indexer,
+        x: &CudaSlice<f32>,
+        index_keys: &mut Buffer<f16>,
+        blocks: &mut Buffer<f32>,
+        start: usize,
+    ) -> Result<Option<Picks>, GpuError> {
+        let (gpu, k) = (self.gpu, &self.kernels);
+        let (a, i) = (&self.config.attention, &self.config.indexer);
+        let tokens = x.len() / self.config.dim;
+        let prepare = |norm, rope_dim| Prepare {
+            norm,
+            rope_dim,
+            rope_base: a.rope_base,
+            eps: self.config.norm_eps,
+        };
+        let raw = indexer.k.apply_on_gpu(gpu, x)?;
+        let one = HeadsIn::packed(1, i.head_dim);
+        let unturned = prepare(None, 0);
+        k.prepare_heads(
+            &raw, one, unturned, index_keys, i.head_dim, start, start, tokens,
+        )?;
+        let (done, seen) = (start / i.ratio, (start + tokens) / i.ratio);
+        let pooled = prepare(Some(&indexer.k_norm), a.rope_dim);
+        let (raw, dim) = (&*index_keys, i.head_dim);
+        k.pool_blocks(raw, pooled, blocks, dim, i.ratio, done, seen - done)?;
+        let budget = i.top_k / i.ratio;
+        if seen <= budget {
+            return Ok(None);
+        }
+        let width = i.heads * i.head_dim;
+        let projected = indexer.q.apply_on_gpu(gpu, x)?;
+        // SAFETY: preparing writes every head of every token.
+        let mut queries = unsafe { gpu.unwritten::<f32>(tokens * width) }?;
+        let heads = HeadsIn::packed(i.heads, i.head_dim);
+        let turned = prepare(Some(&indexer.q_norm), a.rope_dim);
+        k.prepare_heads_f32(
+            &projected,
+            heads,
+            turned,
+            &mut queries,
+            dim,
+            0,
+            start,
+            tokens,
+        )?;
+        // SAFETY: the picks write each token's count and as many picks, all the mask reads.
+        let (mut picks, mut counts) = unsafe {
+            (
+                gpu.unwritten::<u32>(tokens * budget)?,
+                gpu.unwritten::<i32>(tokens)?,
+            )
+        };
+        let shape = IndexHeads {
+            count: i.heads,
+            dim,
+            scale: 1.0,
+        };
+        let each = (MOST_SCORES / seen).clamp(1, tokens);
+        for from in (0..tokens).step_by(each) {
+            let to = (from + each).min(tokens);
+            let run = Seen {
+                start: position(start + from),
+                tokens: to - from,
+                ratio: i.ratio,
+                keys: seen,
+            };
+            let ones = self.ones.slice(..(to - from) * i.heads);
+            let mine = queries.slice(from * width..to * width);
+            let scores = (k.index).scores(&mine, &ones, blocks, shape, run)?;
+            let mut my_picks = picks.slice_mut(from * budget..to * budget);
+            let mut my_counts = counts.slice_mut(from..to);
+            (k.index).pick(&scores, run, budget, &mut my_picks, &mut my_counts)?;
+        }
+        // A single token sees more blocks than the budget, so it picks as many as the list holds.
+        if tokens == 1 {
+            return Ok(Some(Picks::Blocks(picks)));
+        }
+        let rows = start + tokens;
+        let mask = k.pick_mask(&picks, &counts, budget, tokens, rows, start, i.ratio)?;
+        Ok(Some(Picks::Mask(mask)))
+    }
+
+    /// Adds the per-layer embedding of the tokens' n-grams to their streams.
+    fn add_ple(
+        &self,
+        tokens: &[TokenId],
+        streams: &mut CudaSlice<f32>,
+        sequence: &mut Sequence,
+    ) -> Result<(), GpuError> {
+        let gpu = self.gpu;
+        let p = &self.config.ple;
+        let hashes = self.ngrams.hash(tokens, &mut sequence.lookback);
+        let rows = hashes.layer(0);
+        let mut looked_up = vec![0.0; rows.len() * p.head_dim];
+        for (row, out) in rows.iter().zip(looked_up.chunks_exact_mut(p.head_dim)) {
+            self.table.row(*row, out);
+        }
+        let looked_up = gpu.upload(&looked_up)?;
+        let rows = self.rows_for(&looked_up, &[&self.ple.key, &self.ple.value])?;
+        let keys = (self.ple.key).apply_on_gpu(gpu, with_rows(&looked_up, rows.as_deref()))?;
+        let values = (self.ple.value).apply_on_gpu(gpu, with_rows(&looked_up, rows.as_deref()))?;
+        let norms = self.ple.norms.each_ref().map(|n| &**n);
+        let copies = self.config.hyper.copies;
+        let history = sequence
+            .history
+            .as_mut()
+            .expect("a sequence readied by its pass");
+        let [gated, normed] =
+            self.kernels
+                .ple_gate(&keys, streams, &values, norms, copies, self.config.norm_eps)?;
+        self.kernels.ple_conv(
+            streams,
+            &gated,
+            &normed,
+            history,
+            &self.ple.conv,
+            p.taps,
+            p.ngram,
+        )?;
+        self.kernels
+            .ple_history(history, &normed, copies * self.config.dim)
+    }
+
+    /// Grows the attention layers' keys and values to hold `rows` positions.
+    fn make_room(&self, sequence: &mut Sequence, rows: usize) -> Result<(), GpuError> {
+        if rows <= sequence.room {
+            return Ok(());
+        }
+        let most = self.context.0 as usize;
+        let room = rows.next_power_of_two().max(1024).min(most).max(rows);
+        let (a, i) = (&self.config.attention, &self.config.indexer);
+        let width = a.kv_heads * a.head_dim;
+        let (position, gpu) = (sequence.position, self.gpu);
+        for state in &mut sequence.layers {
+            if let LayerState::Attention(Rows {
+                keys,
+                values,
+                index_keys,
+                blocks,
+            }) = state
+            {
+                for buffer in [keys, values] {
+                    grow(gpu, buffer, room * width, position * width)?;
+                }
+                grow(gpu, index_keys, room * i.head_dim, position * i.head_dim)?;
+                let whole = position / i.ratio * i.head_dim;
+                grow(gpu, blocks, room.div_ceil(i.ratio) * i.head_dim, whole)?;
+            }
+        }
+        sequence.room = room;
+        Ok(())
+    }
+}
+
+/// A read of the hyper streams: the tokens' input to a block, its int8 rows where asked, and the
+/// projections that weigh the write after the block.
+struct Read {
+    x: Buffer<f32>,
+    rows: Option<Buffer<u8>>,
+    projected: Buffer<f32>,
+}
+
+/// The tokens of `x`, with their int8 rows where given.
+fn with_rows<'x>(x: &'x CudaSlice<f32>, rows: Option<&'x CudaSlice<u8>>) -> Tokens<'x> {
+    rows.map_or(Tokens::Floats(x), |rows| Tokens::Rounded(x, rows))
+}
+
+/// Replaces `buffer` with one of `len` zeros that starts with its first `held` values.
+fn grow<T: DeviceRepr + ValidAsZeroBits>(
+    gpu: &Gpu,
+    buffer: &mut Buffer<T>,
+    len: usize,
+    held: usize,
+) -> Result<(), GpuError> {
+    let mut grown = gpu.lasting_zeros(len)?;
+    if held > 0 {
+        let from: CudaView<T> = buffer.slice(..held);
+        gpu.copy_into(&from, &mut grown.slice_mut(..held))?;
+    }
+    *buffer = grown;
+    Ok(())
+}
+
+/// The position of the token after `tokens` tokens.
+fn position(tokens: usize) -> Position {
+    Position(u32::try_from(tokens).expect("positions fit in u32"))
+}
+
+/// The delta net's sizes in a model of `config`.
+fn delta_sizes(config: &Config) -> delta::DeltaSizes {
+    let d = &config.delta;
+    delta::DeltaSizes {
+        head_dim: d.head_dim,
+        key_heads: d.key_heads,
+        value_heads: d.value_heads,
+        taps: d.taps,
+    }
+}

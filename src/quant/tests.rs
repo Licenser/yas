@@ -4,7 +4,7 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 
 /// Blocks, and the values gguf-py decodes them to, written by `testdata/generate.py`.
-const VECTORS: [(GgmlType, &[u8], &[u8]); 13] = [
+const VECTORS: [(GgmlType, &[u8], &[u8]); 15] = [
     (
         GgmlType::F16,
         include_bytes!("testdata/F16.blocks"),
@@ -70,6 +70,16 @@ const VECTORS: [(GgmlType, &[u8], &[u8]); 13] = [
         include_bytes!("testdata/IQ2_S.blocks"),
         include_bytes!("testdata/IQ2_S.values"),
     ),
+    (
+        GgmlType::Q4_K,
+        include_bytes!("testdata/Q4_K.blocks"),
+        include_bytes!("testdata/Q4_K.values"),
+    ),
+    (
+        GgmlType::IQ4_NL,
+        include_bytes!("testdata/IQ4_NL.blocks"),
+        include_bytes!("testdata/IQ4_NL.values"),
+    ),
 ];
 
 fn floats(bytes: &[u8]) -> Vec<f32> {
@@ -101,7 +111,7 @@ fn decoders_decode_as_dequantize_does() {
 
 #[test]
 fn types_without_a_decoder_have_none() {
-    for kind in [GgmlType::Q4_0, GgmlType::IQ4_NL, GgmlType::I32] {
+    for kind in [GgmlType::Q4_0, GgmlType::Q5_0, GgmlType::I32] {
         assert!(decoder(kind).is_none(), "{kind}");
     }
 }
@@ -149,7 +159,7 @@ fn lengths_must_match_whole_blocks() {
 /// Byte offsets of the f16 super-block scales each type multiplies all its values by.
 fn scale_offsets(kind: GgmlType) -> &'static [usize] {
     match kind {
-        GgmlType::Q5_K => &[0, 2],
+        GgmlType::Q4_K | GgmlType::Q5_K => &[0, 2],
         GgmlType::Q6_K => &[208],
         _ => &[0],
     }
@@ -179,6 +189,7 @@ fn doubled(kind: GgmlType, mut block: Vec<u8>) -> Vec<u8> {
 fn scaled_kind() -> impl Strategy<Value = (GgmlType, Vec<u8>)> {
     prop_oneof![
         Just(GgmlType::Q8_0),
+        Just(GgmlType::Q4_K),
         Just(GgmlType::Q5_K),
         Just(GgmlType::Q6_K),
         Just(GgmlType::IQ2_XXS),
@@ -187,6 +198,7 @@ fn scaled_kind() -> impl Strategy<Value = (GgmlType, Vec<u8>)> {
         Just(GgmlType::IQ1_S),
         Just(GgmlType::IQ3_S),
         Just(GgmlType::IQ2_S),
+        Just(GgmlType::IQ4_NL),
     ]
     .prop_flat_map(|kind| (Just(kind), scaled_block(kind)))
 }

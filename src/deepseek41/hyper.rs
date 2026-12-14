@@ -5,9 +5,10 @@
 mod tests;
 
 use crate::deepseek41::config::Hyper;
-use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Kernels, THREADS};
+use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Kernels};
 use crate::gpu::{Buffer, GpuError, GpuMatrix};
 use crate::ops::sigmoid;
+use crate::rows::THREADS;
 use crate::weights::Weights;
 use cudarc::driver::{CudaSlice, DeviceRepr, LaunchConfig, PushKernelArg};
 use std::ptr;

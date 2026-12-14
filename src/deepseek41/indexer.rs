@@ -5,18 +5,16 @@
 mod tests;
 
 use crate::deepseek41::config::{self, Config};
-use crate::deepseek41::kernels::{Blocks, IndexHeads, Kernels, Picked, Seen, Turn};
+use crate::deepseek41::kernels::{Blocks, Kernels, Picked, Turn};
 use crate::deepseek41::rope::Rope;
 use crate::deepseek41::rounding;
 use crate::gpu::{Buffer, Gpu, GpuError};
+use crate::index::{IndexHeads, MOST_SCORES, Seen};
 use crate::ops::{dot, rms_norm};
 use crate::tokens::Position;
 use crate::weights::Weights;
 use cudarc::driver::CudaSlice;
 use std::sync::OnceLock;
-
-/// Most scores an indexer holds on a GPU at once.
-const MOST_SCORES: usize = 16 << 20;
 
 /// The weights that turn compressed latents into index keys.
 #[derive(Debug)]
@@ -248,7 +246,7 @@ impl<'a> Indexer<'a> {
                 .norm_on_gpu
                 .get_or_init(|| gpu.upload(&weights.norm).expect("the GPU holds the norm")),
         };
-        kernels.norm_rows(&mut keys, norm, self.norm_eps)?;
+        kernels.rows.norm_rows(&mut keys, norm, self.norm_eps)?;
         let groups = keys.len() / self.head_dim;
         let ratio = self.ratio as usize;
         let positions = (first..first + groups)

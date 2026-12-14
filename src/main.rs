@@ -14,16 +14,18 @@ use yas::cli::Cli;
 use yas::console::Console;
 use yas::deepseek41::config::{Config, ConfigError};
 use yas::deepseek41::load::LoadError;
-use yas::deepseek41::model::{Model, PASS, gpu_context};
+use yas::deepseek41::model::{Model as DeepSeek, PASS, gpu_context};
 use yas::deepseek41::moe::ExpertBonus;
 use yas::deepseek41::profile::{Profile, ProfileError};
 use yas::engine::{self, Engine, Job, Learned, LearnedError, QueueDepth};
 use yas::gguf::{Absent, Gguf, GgufError, MetadataError};
 use yas::gpu::{Gpu, GpuError};
 use yas::gui::{self, Files, NoPage};
+use yas::model::Model;
 use yas::openai::ModelId;
 use yas::progress::{LoadProgress, Phase};
 use yas::prompt::{Prompter, PrompterError};
+use yas::qwen4;
 use yas::server::{self, ServeError};
 use yas::stats::{Board, GpuMemory, Placement};
 use yas::threads::{self, ThreadsError};
@@ -69,6 +71,8 @@ enum StartError {
     Metadata(#[from] MetadataError),
     #[error("cannot read the model's configuration: {0}")]
     Config(#[from] ConfigError),
+    #[error("cannot read the model's configuration: {0}")]
+    Qwen4Config(#[from] qwen4::config::ConfigError),
     #[error("cannot read the model's tokenizer: {0}")]
     Tokenizer(#[from] TokenizerError),
     #[error("cannot read the model's chat template: {0}")]
@@ -88,6 +92,8 @@ enum StartError {
         source: LoadError,
         absent: Box<Absent>,
     },
+    #[error("cannot load the model: {0}")]
+    Qwen4Load(#[from] qwen4::model::LoadError),
     #[error("cannot start a thread: {0}")]
     Spawn(#[source] io::Error),
     #[error("the engine thread stopped while loading the model")]
@@ -183,32 +189,38 @@ fn start(
         gguf.add(tables)?;
     }
     let metadata = gguf.metadata();
-    let config = Config::from_metadata(metadata)?;
-    let context = gpu_context(&config, PASS);
+    let architecture = match metadata.str("general.architecture")? {
+        qwen4::config::ARCHITECTURE => {
+            Architecture::Qwen4(qwen4::config::Config::from_metadata(metadata)?)
+        }
+        _ => Architecture::DeepSeek(Config::from_metadata(metadata)?),
+    };
+    let context = match &architecture {
+        Architecture::DeepSeek(config) => gpu_context(config, PASS),
+        Architecture::Qwen4(config) => config.context_tokens(),
+    };
     let tokenizer = Arc::new(Tokenizer::from_metadata(metadata)?);
     let prompter = Prompter::from_metadata(metadata, Arc::clone(&tokenizer), context)?;
     let id = ModelId(metadata.str("general.name")?.to_owned());
-    let experts = config.moe.experts;
-    let shipped = (cli.expert_profile())
-        .map(|path| profile_in(path, experts))
-        .transpose()?;
-    let (learned, profile) = match cli.learned_profile() {
-        Some(path) => {
-            let (learned, profile) = Learned::open(path, shipped, experts)?;
-            (Some(learned), profile)
+    let (learned, profile) = match &architecture {
+        Architecture::DeepSeek(config) => profiles(cli, config.moe.experts)?,
+        Architecture::Qwen4(_) => {
+            if cli.expert_profile().is_some() || cli.learned_profile().is_some() {
+                tracing::warn!("expert profiles place DeepSeek's experts; this model ignores them");
+            }
+            (None, None)
         }
-        None => (None, shipped),
     };
     let ordinals = match cli.gpus() {
         [] => vec![Gpu::roomiest()?],
         ordinals => ordinals.to_vec(),
     };
-    let (engine, queue) = Engine::new(id, prompter, WAITING);
+    let (mut engine, queue) = Engine::new(id, prompter, WAITING);
     let loading = Loading {
         progress: Arc::clone(load.progress()),
         board: Arc::clone(engine.board()),
         gguf,
-        config,
+        architecture,
         ordinals,
         profile,
         learned,
@@ -222,7 +234,8 @@ fn start(
         .name("engine".into())
         .spawn(move || loading.run(queue, &loaded, alive))
         .map_err(StartError::Spawn)?;
-    wait(&outcome, load.progress(), console)?;
+    let context = wait(&outcome, load.progress(), console)?;
+    engine.limit(context);
     let seconds = started.elapsed().as_secs_f64();
     let (model, context) = (&engine.model().0, context.0);
     tracing::info!("loaded {model} in {seconds:.1} s, for up to {context} tokens a conversation");
@@ -230,12 +243,13 @@ fn start(
     Ok(gone)
 }
 
-/// Waits for the engine thread to tell how the load went, drawing its `progress` on `console`.
+/// Waits for the engine thread to tell how the load went, drawing its `progress` on `console`: the
+/// most tokens a conversation holds.
 fn wait(
-    load: &Receiver<Result<(), StartError>>,
+    load: &Receiver<Result<TokenCount, StartError>>,
     progress: &LoadProgress,
     console: &Console,
-) -> Result<(), StartError> {
+) -> Result<TokenCount, StartError> {
     let mut bars = console.load();
     loop {
         bars.show(progress.snapshot());
@@ -245,6 +259,27 @@ fn wait(
             Ok(loaded) => return loaded,
         }
     }
+}
+
+/// The learned profile `cli` names and the profile that places the experts, for layers of
+/// `experts` routed experts.
+fn profiles(cli: &Cli, experts: usize) -> Result<(Option<Learned>, Option<Profile>), StartError> {
+    let shipped = (cli.expert_profile())
+        .map(|path| profile_in(path, experts))
+        .transpose()?;
+    Ok(match cli.learned_profile() {
+        Some(path) => {
+            let (learned, profile) = Learned::open(path, shipped, experts)?;
+            (Some(learned), profile)
+        }
+        None => (None, shipped),
+    })
+}
+
+/// The architecture of the model to load, with its settings.
+enum Architecture {
+    DeepSeek(Config),
+    Qwen4(qwen4::config::Config),
 }
 
 /// The profile in the file at `path`, for layers of `experts` routed experts.
@@ -260,7 +295,7 @@ struct Loading {
     /// Where the engine thread tells what its answers came to.
     board: Arc<Board>,
     gguf: Gguf,
-    config: Config,
+    architecture: Architecture,
     /// The GPUs to open, the first holding the weights every token needs.
     ordinals: Vec<usize>,
     /// The profile that places the experts.
@@ -278,7 +313,7 @@ impl Loading {
     fn run(
         self,
         queue: Receiver<Job>,
-        loaded: &SyncSender<Result<(), StartError>>,
+        loaded: &SyncSender<Result<TokenCount, StartError>>,
         alive: oneshot::Sender<()>,
     ) {
         // A send that fails finds the server gone, with no one left to tell.
@@ -294,32 +329,52 @@ impl Loading {
             progress: Some(&self.progress),
         };
         let profile = self.profile.as_ref();
-        match Model::load(&self.gguf, self.config, &gpus, reading, PASS, profile) {
+        let loading = match self.architecture {
+            Architecture::DeepSeek(config) => {
+                DeepSeek::load(&self.gguf, config, &gpus, reading, PASS, profile)
+                    .map(|model| Model::DeepSeek(Box::new(model)))
+                    .map_err(|err| StartError::load(err, self.gguf.absent()))
+            }
+            Architecture::Qwen4(_) => qwen4::model::Model::load(&self.gguf, &gpus[0])
+                .map(|model| Model::Qwen4(Box::new(model)))
+                .map_err(StartError::Qwen4Load),
+        };
+        match loading {
             Ok(mut model) => {
                 // Dropped before the model, whose memory takes seconds to free, also in a panic.
                 let _alive = alive;
-                let _ = loaded.send(Ok(()));
+                let context = match &model {
+                    Model::DeepSeek(_) => self.context,
+                    Model::Qwen4(model) => self.context.min(model.context()),
+                };
+                let _ = loaded.send(Ok(context));
                 // Pinned once the load's threads have started, which then keep every CPU.
                 threads::pin(threads::ENGINE_CPU);
-                model.steer(self.bonus);
+                if let Model::DeepSeek(model) = &mut model {
+                    model.steer(self.bonus);
+                }
                 let board = self.board;
-                board.gpus(memory(&gpus));
-                board.placement(Placement::of(&model, &gpus));
+                let place = |model: &Model| {
+                    board.gpus(memory(&gpus));
+                    if let Model::DeepSeek(model) = model {
+                        board.placement(Placement::of(model, &gpus));
+                    }
+                };
+                place(&model);
                 engine::serve(
                     queue,
                     &mut model,
                     &self.tokenizer,
-                    self.context,
+                    context,
                     self.learned,
                     |answered, model| {
                         board.record(answered.into());
-                        board.gpus(memory(&gpus));
-                        board.placement(Placement::of(model, &gpus));
+                        place(model);
                     },
                 );
             }
             Err(err) => {
-                let _ = loaded.send(Err(StartError::load(err, self.gguf.absent())));
+                let _ = loaded.send(Err(err));
             }
         }
     }

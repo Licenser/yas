@@ -1,9 +1,13 @@
-use crate::gpu::{Buffer, Bytes, Gpu, Graph, int8_row_bytes};
+use crate::gpu::{Buffer, Bytes, Gpu, GpuError, Graph, int8_row_bytes};
 use cudarc::driver::DevicePtr;
+use cudarc::driver::sys;
 use proptest::prelude::*;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
+use std::{mem, ptr};
 
 /// A GPU of its own, as a capture takes its stream from every other thread.
 fn own_gpu() -> Gpu {
@@ -200,4 +204,152 @@ fn another_gpus_work_leaves_a_capture_whole() {
     .unwrap();
     gpu.launch(&mut graph).unwrap();
     assert_eq!(gpu.download(&ones).unwrap(), [1.0; 64]);
+}
+
+/// The memsets of `graph` by their bytes, each with the bytes of the memsets it depends on.
+fn memsets(graph: sys::CUgraph) -> BTreeMap<usize, BTreeSet<usize>> {
+    let mut count = 0;
+    // SAFETY: the driver writes the graph's count of nodes.
+    unsafe { sys::cuGraphGetNodes(graph, ptr::null_mut(), &raw mut count) }
+        .result()
+        .unwrap();
+    let mut nodes = vec![ptr::null_mut(); count];
+    // SAFETY: the driver writes `count` nodes.
+    unsafe { sys::cuGraphGetNodes(graph, nodes.as_mut_ptr(), &raw mut count) }
+        .result()
+        .unwrap();
+    let bytes = |node: sys::CUgraphNode| {
+        // SAFETY: the driver fills in the params, all of whose fields may be zero.
+        let mut params: sys::CUDA_MEMSET_NODE_PARAMS = unsafe { mem::zeroed() };
+        // SAFETY: `node` is a memset of the live graph.
+        unsafe { sys::cuGraphMemsetNodeGetParams(node, &raw mut params) }
+            .result()
+            .unwrap();
+        params.width * params.height * params.elementSize as usize
+    };
+    let before = |node: sys::CUgraphNode| {
+        let mut count = 0;
+        // SAFETY: the driver writes the node's count of dependencies.
+        let counted = unsafe {
+            sys::cuGraphNodeGetDependencies_v2(
+                node,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &raw mut count,
+            )
+        };
+        counted.result().unwrap();
+        if count == 0 {
+            return BTreeSet::new();
+        }
+        let mut dependencies = vec![ptr::null_mut(); count];
+        // SAFETY: the driver writes `count` dependencies.
+        let written = unsafe {
+            sys::cuGraphNodeGetDependencies_v2(
+                node,
+                dependencies.as_mut_ptr(),
+                ptr::null_mut(),
+                &raw mut count,
+            )
+        };
+        written.result().unwrap();
+        dependencies.into_iter().map(bytes).collect()
+    };
+    nodes.into_iter().map(|n| (bytes(n), before(n))).collect()
+}
+
+/// Work beside other work starts with it, after the work queued before both, if any, and the
+/// work queued after both waits for the last of each.
+#[test]
+fn work_beside_starts_and_ends_with_the_other() {
+    let gpu = own_gpu();
+    // SAFETY: the test's work is on the work's queue alone.
+    let _untracked = unsafe { gpu.untracked() };
+    let mut buffers = [16, 32, 40, 48, 56, 64].map(|floats| gpu.zeros(floats).unwrap());
+    let [before, side, side_after, main, main_after, after] = &mut buffers;
+    let zero = |buffer: &mut Buffer<f32>| -> Result<(), GpuError> {
+        Ok(gpu.stream.memset_zeros(&mut **buffer)?)
+    };
+    let set = |bytes: &[usize]| bytes.iter().copied().collect::<BTreeSet<_>>();
+    for first in [true, false] {
+        let ((), captured) = gpu
+            .captured(|| {
+                if first {
+                    zero(before)?;
+                }
+                let both = || {
+                    zero(side)?;
+                    zero(side_after)
+                };
+                gpu.beside(both, || {
+                    zero(main)?;
+                    zero(main_after)
+                })?;
+                zero(after)
+            })
+            .unwrap();
+        let start = if first { set(&[64]) } else { set(&[]) };
+        let mut expected = BTreeMap::from([
+            (128, start.clone()),
+            (160, set(&[128])),
+            (192, start),
+            (224, set(&[192])),
+            (256, set(&[160, 224])),
+        ]);
+        if first {
+            expected.insert(64, set(&[]));
+        }
+        assert_eq!(memsets(captured.0), expected, "work before: {first}");
+    }
+}
+
+/// Memory freed while work runs beside other work goes to neither, which may still read it, but to
+/// the work queued after both; each gives its values at the launch.
+#[test]
+fn memory_freed_beside_waits_for_both() {
+    let gpu = own_gpu();
+    // SAFETY: the test's work is on the work's queue alone.
+    let _untracked = unsafe { gpu.untracked() };
+    let at = |buffer: &Buffer<u32>| buffer.device_ptr(&gpu.stream).0;
+    let mut graph = Graph::default();
+    let values: Vec<u32> = (0..256).collect();
+    let mut copies = [0, 1].map(|_| gpu.zeroed::<u32>(256).unwrap());
+    let [side_copy, main_copy] = &mut copies;
+    gpu.capture(&mut graph, || {
+        let read = gpu.upload(&values)?;
+        let (side_at, mut freed) = (Cell::new(0), [0; 3]);
+        let side = || {
+            let own = gpu.upload(&values)?;
+            gpu.copy_into(&own.slice(..), &mut side_copy.slice_mut(..))?;
+            side_at.set(at(&own));
+            Ok(())
+        };
+        gpu.beside(side, || {
+            gpu.copy_into(&read.slice(..), &mut main_copy.slice_mut(..))?;
+            let read_at = at(&read);
+            drop(read);
+            let fresh = gpu.upload(&[7_u32; 256])?;
+            let taken = at(&fresh);
+            assert!(
+                ![side_at.get(), read_at].contains(&taken),
+                "freed beside, taken before both end"
+            );
+            freed = [side_at.get(), read_at, taken];
+            Ok(())
+        })?;
+        let after = gpu.upload(&[9_u32; 256])?;
+        assert!(
+            freed.contains(&at(&after)),
+            "freed beside, taken after both"
+        );
+        Ok(())
+    })
+    .unwrap();
+    gpu.launch(&mut graph).unwrap();
+    assert_eq!(
+        gpu.download(&*side_copy).unwrap(),
+        values,
+        "the side's copy"
+    );
+    assert_eq!(gpu.download(&*main_copy).unwrap(), values, "main's copy");
 }

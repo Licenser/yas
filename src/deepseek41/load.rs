@@ -7,13 +7,14 @@ mod tests;
 use crate::deepseek41::attention::{Attention, AttentionWeights};
 use crate::deepseek41::compressor::CompressorWeights;
 use crate::deepseek41::config::{self, Config, EngramSizes};
-use crate::deepseek41::engram::{Engram, EngramWeights, HashTables, NgramHash};
+use crate::deepseek41::engram::{Engram, EngramWeights};
 use crate::deepseek41::hyper::HyperConnection;
 use crate::deepseek41::indexer::{IndexerWeights, KeyWeights};
 use crate::deepseek41::moe::{Expert, Moe, Router};
 use crate::gguf::{GgmlType, Gguf, Metadata, MetadataError, TensorRef};
 use crate::gpu::GpuError;
 use crate::matrix::{Matrix, MatrixError};
+use crate::ngram::{Before, HashTables, NgramHash, NgramRules};
 use crate::weights::Weights;
 use crate::weights::plan::ReadError;
 
@@ -350,7 +351,12 @@ impl<'a> Loader<'a> {
         } else {
             self.hash_settings(sizes, vocab)?
         };
-        Ok(Some(NgramHash::new(tables, sizes)))
+        let rules = NgramRules {
+            max_ngram: sizes.max_ngram,
+            heads: sizes.heads,
+            before: Before::Pad(sizes.pad),
+        };
+        Ok(Some(NgramHash::new(tables, &rules)))
     }
 
     /// How many layers have an engram, and each one's hash columns, per n-gram length and head.
@@ -372,7 +378,7 @@ impl<'a> Loader<'a> {
             })
         });
         Ok(HashTables {
-            token_map: token_map.collect::<Result<Vec<u32>, _>>()?,
+            token_map: Some(token_map.collect::<Result<Vec<u32>, _>>()?),
             multipliers: self.integers("engram_multipliers.weight", &[sizes.max_ngram, layers])?,
             primes: self.bounded(
                 "engram_primes.weight",
@@ -406,7 +412,12 @@ impl<'a> Loader<'a> {
             }
         }
         Ok(HashTables {
-            token_map: self.hash_setting("engram.token_map", vocab, 0, "token ids fit in u32")?,
+            token_map: Some(self.hash_setting(
+                "engram.token_map",
+                vocab,
+                0,
+                "token ids fit in u32",
+            )?),
             multipliers: self.hash_setting(
                 "ple.layer_multipliers",
                 sizes.max_ngram * layers,

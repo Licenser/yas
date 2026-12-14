@@ -3,10 +3,10 @@
 #[cfg(test)]
 mod tests;
 
-use crate::deepseek41::model::{Model, Sequence};
 use crate::deepseek41::moe::Picks;
 use crate::deepseek41::profile::{Profile, ProfileError};
 use crate::generate::{self, Answered};
+use crate::model::{Model, Sequence};
 use crate::openai::{ChatCompletionRequest, FinishReason, ModelId};
 use crate::prompt::{PromptError, Prompter};
 use crate::stats::Board;
@@ -90,6 +90,11 @@ impl Engine {
             board: Arc::new(Board::new()),
         };
         (engine, queue)
+    }
+
+    /// Bounds a job's prompt and answer together to `context` tokens, where that is fewer.
+    pub fn limit(&mut self, context: TokenCount) {
+        self.prompter.limit(context);
     }
 
     /// The model the engine has loaded.
@@ -189,7 +194,7 @@ impl Learned {
     }
 
     /// Adds the picks `model` made since the last call to the profile, writes it to its file, and
-    /// has the model follow it.
+    /// has a model that places its experts by a profile follow it.
     fn learn(&mut self, model: &mut Model) {
         for (layer, picks) in model.take_picks().iter().enumerate() {
             self.profile.add(layer, picks);
@@ -198,7 +203,9 @@ impl Learned {
             let path = self.path.display();
             tracing::warn!("cannot write the learned profile {path}: {err}");
         }
-        model.follow(&self.profile);
+        if let Model::DeepSeek(model) = model {
+            model.follow(&self.profile);
+        }
     }
 }
 

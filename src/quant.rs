@@ -4,7 +4,7 @@ pub(crate) mod grids;
 pub mod int8;
 
 use crate::gguf::GgmlType;
-use grids::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS};
+use grids::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL};
 use half::{bf16, f16};
 
 /// Why values could not be decoded.
@@ -43,6 +43,7 @@ pub fn decoder(kind: GgmlType) -> Option<Decode> {
             });
         },
         GgmlType::Q8_0 => |bytes, out| each(bytes, out, q8_0),
+        GgmlType::Q4_K => |bytes, out| each(bytes, out, q4_k),
         GgmlType::Q5_K => |bytes, out| each(bytes, out, q5_k),
         GgmlType::Q6_K => |bytes, out| each(bytes, out, q6_k),
         GgmlType::IQ2_XXS => |bytes, out| each(bytes, out, iq2_xxs),
@@ -53,6 +54,7 @@ pub fn decoder(kind: GgmlType) -> Option<Decode> {
         GgmlType::IQ1_S => |bytes, out| each(bytes, out, iq1_s),
         GgmlType::IQ3_S => |bytes, out| each(bytes, out, iq3_s),
         GgmlType::IQ2_S => |bytes, out| each(bytes, out, iq2_s),
+        GgmlType::IQ4_NL => |bytes, out| each(bytes, out, iq4_nl),
         _ => return None,
     })
 }
@@ -117,6 +119,25 @@ fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
             (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4),
             (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
         )
+    }
+}
+
+/// `d: f16, dmin: f16, scales: [u8; 12], qs: [u8; 128]`: `Q5_K` without the fifth bits.
+fn q4_k(block: &[u8; 144], out: &mut [f32; 256]) {
+    let d = f16_at(block, 0);
+    let min = f16_at(block, 2);
+    let scales = &block[4..16];
+    for (j, values) in out.as_chunks_mut::<64>().0.iter_mut().enumerate() {
+        let (sc1, m1) = scale_min_k4(2 * j, scales);
+        let (sc2, m2) = scale_min_k4(2 * j + 1, scales);
+        let (d1, m1) = (d * f32::from(sc1), min * f32::from(m1));
+        let (d2, m2) = (d * f32::from(sc2), min * f32::from(m2));
+        let qs = &block[16 + 32 * j..48 + 32 * j];
+        let (low, high) = values.split_at_mut(32);
+        for ((low, high), &q) in low.iter_mut().zip(high).zip(qs) {
+            *low = d1 * f32::from(q & 0xF) - m1;
+            *high = d2 * f32::from(q >> 4) - m2;
+        }
     }
 }
 
@@ -336,6 +357,17 @@ fn iq2_s(block: &[u8; 82], out: &mut [f32; 256]) {
             let grid = grids::IQ2S_GRID[usize::from(index)];
             signed_grid(eight, db[l / 2], grid, block[34 + 4 * ib + l]);
         }
+    }
+}
+
+/// `d: f16, qs: [u8; 16]`: value `j` from the low nibble of byte `j`, value `j + 16` from its high
+/// nibble, each an index into the non-linear levels.
+fn iq4_nl(block: &[u8; 18], out: &mut [f32; 32]) {
+    let d = f16_at(block, 0);
+    let (low, high) = out.split_at_mut(16);
+    for ((low, high), &q) in low.iter_mut().zip(high).zip(&block[2..]) {
+        *low = d * f32::from(KVALUES_IQ4NL[usize::from(q & 0xF)]);
+        *high = d * f32::from(KVALUES_IQ4NL[usize::from(q >> 4)]);
     }
 }
 
