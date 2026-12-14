@@ -1,4 +1,4 @@
-//! Room in GPU allocations for experts' matrices, taken and given back in ranges.
+//! Room in GPU allocations for matrices, taken and given back in ranges.
 
 #[cfg(test)]
 mod tests;
@@ -11,9 +11,9 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
-/// GPU memory that holds experts' matrices in extents, each one allocation. Its bytes count
-/// through the extents in turn, and an expert takes one range of them within an extent: its three
-/// matrices back to back, each at a multiple of [`SPAN_ALIGN`] as its own memory would be.
+/// GPU memory that holds matrices in extents, each one allocation. Its bytes count through the
+/// extents in turn, and matrices placed together, as an expert's three are, take one range of them
+/// within an extent: back to back, each at a multiple of [`SPAN_ALIGN`] as its own memory would be.
 pub struct Arena {
     /// Its extents, in the order of their bytes.
     extents: Vec<Extent>,
@@ -26,9 +26,9 @@ struct Extent {
     memory: Arc<CudaSlice<u8>>,
     /// Its bytes among the arena's, a gap from the next extent's, which keeps a hole within one.
     at: Range<usize>,
-    /// The bytes experts take in it.
+    /// The bytes matrices take in it.
     taken: usize,
-    /// Whether experts get new places in it.
+    /// Whether matrices get new places in it.
     open: bool,
 }
 
@@ -152,9 +152,9 @@ impl Gpu {
 }
 
 impl Arena {
-    /// The bytes an expert whose matrices hold `sizes` takes in an arena.
+    /// The bytes matrices that hold `sizes` take in an arena, placed together.
     #[must_use]
-    pub fn span(sizes: [Bytes; 3]) -> Bytes {
+    pub fn span<const N: usize>(sizes: [Bytes; N]) -> Bytes {
         Bytes(
             sizes
                 .iter()
@@ -163,19 +163,21 @@ impl Arena {
         )
     }
 
-    /// Places in it for the matrices of an expert, in the shortest hole that holds them, or none
-    /// when no hole does; they hold what the hole held until filled.
+    /// Places in it for `matrices` together, in the shortest hole that holds them, or none when no
+    /// hole does; they hold what the hole held until filled.
     ///
     /// # Errors
     ///
     /// As [`Gpu::reserve`].
-    pub fn place(
+    pub fn place<const N: usize>(
         &mut self,
         gpu: &Gpu,
-        matrices: &[Matrix; 3],
-    ) -> Result<Option<[GpuMatrix; 3]>, GpuError> {
-        let [gate, up, down] = matrices.each_ref().map(|matrix| gpu.shape(matrix));
-        let shapes = [gate?, up?, down?];
+        matrices: &[Matrix; N],
+    ) -> Result<Option<[GpuMatrix; N]>, GpuError> {
+        let mut shapes = [(0, 0); N];
+        for (shape, matrix) in shapes.iter_mut().zip(matrices) {
+            *shape = gpu.shape(matrix)?;
+        }
         let sizes = matrices
             .each_ref()
             .map(|matrix| Bytes(matrix.bytes().len()));
@@ -201,8 +203,8 @@ impl Arena {
         })))
     }
 
-    /// Copies of the matrices of an expert, placed in it as [`Arena::place`] places them, queued on
-    /// `gpu`'s stream after the work queued so far.
+    /// Copies of `matrices`, placed in it as [`Arena::place`] places them, queued on `gpu`'s stream
+    /// after the work queued so far.
     ///
     /// # Safety
     ///
@@ -212,11 +214,11 @@ impl Arena {
     ///
     /// As [`Gpu::reserve`], and [`GpuError::Driver`] when the copies cannot be queued, which leaves
     /// the place free.
-    pub unsafe fn copy_in(
+    pub unsafe fn copy_in<const N: usize>(
         &mut self,
         gpu: &Gpu,
-        matrices: &[Matrix; 3],
-    ) -> Result<Option<[GpuMatrix; 3]>, GpuError> {
+        matrices: &[Matrix; N],
+    ) -> Result<Option<[GpuMatrix; N]>, GpuError> {
         let Some(mut copies) = self.place(gpu, matrices)? else {
             return Ok(None);
         };
@@ -231,15 +233,17 @@ impl Arena {
         Ok(Some(copies))
     }
 
-    /// Gives back the range the matrices of an expert take in it: to its holes when the range's
+    /// Gives back the range `matrices`, placed together, take in it: to its holes when the range's
     /// extent is open.
     ///
     /// # Panics
     ///
     /// When they take no range in it.
-    pub fn free(&mut self, matrices: [GpuMatrix; 3]) {
-        let [gate, up, down] = matrices;
-        let (extent, range) = (self.find([&gate, &up, &down])).expect("an expert in the arena");
+    pub fn free<const N: usize>(&mut self, matrices: [GpuMatrix; N]) {
+        let found = self.find(&matrices.each_ref());
+        let (extent, range) = found.expect("matrices placed in the arena");
+        // Their handles end with the range they lie in.
+        drop(matrices);
         let extent = &mut self.extents[extent];
         extent.taken -= range.len();
         if extent.open {
@@ -247,19 +251,19 @@ impl Arena {
         }
     }
 
-    /// The range the matrices of an expert take in it, when they lie in one of its extents back
-    /// to back.
+    /// The range `matrices` take in it, when they lie in one of its extents back to back.
     #[must_use]
-    pub fn range(&self, matrices: [&GpuMatrix; 3]) -> Option<Range<usize>> {
-        self.find(matrices).map(|(_, range)| range)
+    pub fn range<const N: usize>(&self, matrices: [&GpuMatrix; N]) -> Option<Range<usize>> {
+        self.find(&matrices).map(|(_, range)| range)
     }
 
-    /// The index of the extent the matrices of an expert lie in back to back, and their range.
-    fn find(&self, matrices: [&GpuMatrix; 3]) -> Option<(usize, Range<usize>)> {
-        let memory = &matrices[0].memory;
+    /// The index of the extent `matrices` lie in back to back, and their range.
+    fn find(&self, matrices: &[&GpuMatrix]) -> Option<(usize, Range<usize>)> {
+        let first = matrices.first()?;
+        let memory = &first.memory;
         let (index, extent) = (self.extents.iter().enumerate())
             .find(|(_, extent)| Arc::ptr_eq(&extent.memory, memory))?;
-        let start = extent.at.start + matrices[0].at.start;
+        let start = extent.at.start + first.at.start;
         let mut end = start;
         for matrix in matrices {
             if !Arc::ptr_eq(&matrix.memory, memory) || extent.at.start + matrix.at.start != end {
@@ -350,7 +354,7 @@ impl Arena {
     ) -> Result<Bytes, GpuError> {
         let mut experts: Vec<(usize, Range<usize>, [&mut GpuMatrix; 3])> = (experts.into_iter())
             .map(|matrices| {
-                let found = self.find(matrices.each_ref().map(|matrix| &**matrix));
+                let found = self.find(&matrices.each_ref().map(|matrix| &**matrix));
                 let (extent, range) = found.expect("an expert in the arena");
                 (extent, range, matrices)
             })

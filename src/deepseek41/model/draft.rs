@@ -19,12 +19,12 @@ use crate::deepseek41::load::{LoadError, Loader};
 use crate::deepseek41::moe::ExpertId;
 use crate::deepseek41::profile::Profile;
 use crate::gguf::{Gguf, Metadata, MetadataError};
-use crate::gpu::{Buffer, Gpu, GpuError};
+use crate::gpu::{Arena, Buffer, Bytes, Gpu, GpuError};
 use crate::matrix::Matrix;
 use crate::ops::{dot, rms_norm};
 use crate::tokens::{Position, TokenId};
 use crate::weights::Weights;
-use crate::weights::plan::{Plan, ReadError, Readers};
+use crate::weights::plan::{Plan, Planned, ReadError, Readers};
 
 /// How llama.cpp's GGUFs name the square root of the softplus as the experts' scoring.
 const SQRT_SOFTPLUS: u64 = 4;
@@ -49,6 +49,32 @@ pub enum DraftError {
 pub struct Card<'a> {
     pub gpu: &'a Gpu,
     pub hot: Vec<Vec<ExpertId>>,
+}
+
+impl<'a> Card<'a> {
+    /// Places `matrices` in `plan`: those marked on the card's GPU, back to back in an arena of
+    /// their size, which it gives, the others in memory.
+    fn place(
+        &self,
+        plan: &mut Plan<'a>,
+        matrices: impl Iterator<Item = (Matrix<'a>, bool)> + Clone,
+    ) -> Result<(Vec<Planned>, Arena), GpuError> {
+        let span = |matrix: &Matrix| Arena::span([Bytes(matrix.bytes().len())]).0;
+        let marked = matrices.clone().filter(|(_, on)| *on);
+        let bytes = marked.map(|(matrix, _)| span(&matrix)).sum();
+        let mut arena = self.gpu.arena(Bytes(bytes))?;
+        let planned = matrices
+            .map(|(matrix, on)| {
+                if !on {
+                    return Ok(plan.memory(matrix));
+                }
+                let placed = arena.place(self.gpu, &[matrix])?;
+                let [copy] = placed.expect("an arena of the size of its matrices");
+                Ok(plan.gpu_in(self.gpu, matrix, copy))
+            })
+            .collect::<Result<Vec<_>, GpuError>>()?;
+        Ok((planned, arena))
+    }
 }
 
 /// Which drafter a file holds.
@@ -99,6 +125,8 @@ pub struct Drafter<'a> {
     settings: DraftSettings,
     stages: Vec<Block<'a>>,
     around: Around<'a>,
+    /// The GPU memory its matrices on a card lie in, back to back.
+    arena: Option<Arena>,
 }
 
 /// What a drafter adds around its stages, by its kind.
@@ -457,7 +485,8 @@ pub fn hottest(
 
 impl<'a> Drafter<'a> {
     /// The drafter in `gguf` for the backbone `config`, whose vocabulary holds `vocab` tokens:
-    /// on `card` its dense weights and hot experts, the rest read into memory by `readers`.
+    /// on `card`, in one arena, its dense weights and hot experts, the rest read into memory by
+    /// `readers`.
     ///
     /// # Errors
     ///
@@ -514,12 +543,14 @@ impl<'a> Drafter<'a> {
             .filter_map(|(weights, on)| weights.mapped().map(|matrix| (weights, matrix, on)))
             .collect();
         let mut plan = Plan::new(gguf);
-        let planned = (mapped.iter())
-            .map(|(_, matrix, on)| match card {
-                Some(card) if *on => plan.gpu(card.gpu, *matrix),
-                _ => Ok(plan.memory(*matrix)),
-            })
-            .collect::<Result<Vec<_>, GpuError>>()?;
+        let matrices = mapped.iter().map(|(_, matrix, on)| (*matrix, *on));
+        let (planned, arena) = if let Some(card) = card {
+            let (planned, arena) = card.place(&mut plan, matrices)?;
+            (planned, Some(arena))
+        } else {
+            let planned = matrices.map(|(matrix, _)| plan.memory(matrix));
+            (planned.collect(), None)
+        };
         let mut placed = plan.read(readers)?;
         for ((weights, ..), planned) in mapped.into_iter().zip(planned) {
             *weights = placed.take(planned);
@@ -528,6 +559,7 @@ impl<'a> Drafter<'a> {
             settings,
             stages,
             around,
+            arena,
         })
     }
 
@@ -554,6 +586,12 @@ impl<'a> Drafter<'a> {
         );
         let card = Card { gpu, hot };
         Self::load(gguf, backbone, vocab, Readers::default(), Some(&card))
+    }
+
+    /// The GPU memory its matrices on a card lie in, when it loaded with a card.
+    #[must_use]
+    pub fn arena(&self) -> Option<&Arena> {
+        self.arena.as_ref()
     }
 
     #[must_use]

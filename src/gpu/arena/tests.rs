@@ -350,6 +350,37 @@ fn extents_parted_with_an_expert_in_them_panic() {
     let _ = arena.part(&joined);
 }
 
+/// A matrix placed alone takes a range of its own beside an expert's, reads as it was and
+/// multiplies as a fresh copy does, and gives its range back when freed.
+#[test]
+fn a_matrix_placed_alone_lies_beside_an_expert() {
+    let alone = expert(28, 6);
+    let three = [expert(29, 4)];
+    let single = Arena::span([Bytes(alone[0].len())]).0;
+    let triple = spans(&three)[0];
+    let mut arena = GPU.arena(Bytes(single + triple)).unwrap();
+    let matrix = matrices(&alone)[0];
+    // SAFETY: the bytes outlive the copy, done below.
+    let placed = unsafe { arena.copy_in(&GPU, &[matrix]) };
+    let [copy] = placed.unwrap().unwrap();
+    let [beside] = copied_in(&mut arena, &three);
+    assert_eq!(arena.range([&copy]), Some(0..single));
+    assert_eq!(
+        arena.range(beside.each_ref()),
+        Some(single..single + triple)
+    );
+    let read = GPU.stream.clone_dtoh(&copy.bytes()).unwrap();
+    assert!(read == alone[0], "the matrix reads as it was");
+    let fresh = GPU.matrix(&matrix).unwrap();
+    assert_eq!(
+        products(std::slice::from_ref(&copy)),
+        products(std::slice::from_ref(&fresh))
+    );
+    assert_as_fresh(&beside, &three[0]);
+    arena.free([copy]);
+    assert_eq!(arena.holes().free(), Bytes(single));
+}
+
 /// What to do to the holes: take some bytes, or give back a taken range chosen by index.
 #[derive(Clone, Debug)]
 enum Step {
