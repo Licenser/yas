@@ -613,6 +613,9 @@ fn activated(gate: f32, up: f32, weight: f32, limit: f32) -> f32 {
 /// being copied to the GPU.
 const HOST_TOKENS: usize = 4;
 
+/// Passes of up to this many tokens send all their rows to the host while their routes come back.
+const EARLY_TOKENS: usize = 8;
+
 /// What the steps of one crew job share: a step that fails fails the steps waiting on it, so the
 /// job ends.
 #[derive(Default)]
@@ -690,11 +693,11 @@ enum Routing<'g> {
 /// The work of a layer's experts queued ahead of its routes, and what comes back of it.
 pub struct Early<'g> {
     routing: Routing<'g>,
-    /// A single token's row, on its way to the host.
+    /// A few tokens' rows, on their way to the host.
     row: Option<Download<'g, f32>>,
     /// A single token's int8 row, which the shared expert and the routed experts read.
     rounded: Option<Buffer<u8>>,
-    /// A single token's shared expert's outputs, which the routed experts' are added to.
+    /// A few tokens' shared expert's outputs, which the routed experts' are added to.
     shared: Option<Buffer<f32>>,
 }
 
@@ -1143,8 +1146,8 @@ impl<'a> Moe<'a> {
     }
 
     /// The work of [`Moe::apply_on_gpu`] that waits for no routes, queued on the GPU of `kernels`:
-    /// the router's and the routes' way back; a single token's row on its way to the host too, and
-    /// its shared expert.
+    /// the router's and the routes' way back; a few tokens' rows on their way to the host too, and
+    /// their shared expert.
     ///
     /// # Errors
     ///
@@ -1164,13 +1167,13 @@ impl<'a> Moe<'a> {
         assert_eq!(x.len(), tokens * dim, "whole tokens");
         let logits = self.router.project.apply_on_gpu(gpu, x)?;
         let routing = self.routing(kernels, &logits, tokens)?;
-        // A single token's row goes to the host whole, and its shared expert runs while the routes
+        // A few tokens' rows go to the host whole, and their shared expert runs while the routes
         // come back.
-        let early = tokens == 1;
+        let early = tokens <= EARLY_TOKENS;
         let row = early.then(|| gpu.queue_download(x)).transpose()?;
-        // Its int8 row is rounded once where the shared expert's gate and up read it in one launch,
-        // and the routed experts read it too.
-        let rounded = (early && self.shared.single_matrices(gpu).is_some())
+        // A single token's int8 row is rounded once where the shared expert's gate and up read it
+        // in one launch, and the routed experts read it too.
+        let rounded = (tokens == 1 && self.shared.single_matrices(gpu).is_some())
             .then(|| gpu.rounded_to_int8(x, dim))
             .transpose()?;
         let shared = early
@@ -1239,7 +1242,7 @@ impl<'a> Moe<'a> {
                 let expert = on(group[0].0);
                 expert.is_on(gpu) || (streams(expert) && group.len() >= HOST_TOKENS)
             });
-        // The host's experts read their tokens' rows: a single token's as queued above, a chunk's
+        // The host's experts read their tokens' rows: a few tokens' as queued above, a chunk's
         // fetched while the GPU waits on the routes anyway.
         let on_host = match row {
             _ if elsewhere.is_empty() => None,

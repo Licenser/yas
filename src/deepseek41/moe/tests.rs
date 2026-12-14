@@ -156,6 +156,10 @@ fn layers_on_the_gpu_give_the_references_outputs() {
             GPU.download(&got.unwrap().0).unwrap()
         };
         assert_close(&run(&input), &want, 2e-6, &format!("layer {i}"));
+        // Three copies of the tokens are a chunk, whose rows the host fetches by token.
+        let chunk = |x: &[f32]| x.repeat(3);
+        let (thrice, wanted) = (chunk(&input), chunk(&want));
+        assert_close(&run(&thrice), &wanted, 2e-6, &format!("layer {i}, a chunk"));
         let tokens = input
             .chunks_exact(config.dim)
             .zip(want.chunks_exact(config.dim));
