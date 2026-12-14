@@ -1157,13 +1157,86 @@ __device__ __forceinline__ int single_lanes(int cols) {
     return steps < 32 && (steps & (steps - 1)) == 0 ? steps : 32;
 }
 
-// Block `block` of `Levels::ROWS` warps, `single_lanes` lanes a row: the products of the matrix's rows with one
-// token's int8 row `x`, into `out`. Each lane decodes 64 columns a step, every `single_lanes`th step, and adds
-// their levels' dot product with the token's, a scale's worth at a time, times both scales.
+// The token's 64 levels from column `col` of its int8 row `x`, or of its copy `staged` in shared memory when `staging`.
+__device__ __forceinline__ void token_levels(const uint8_t* x, const int4* staged, bool staging, int col,
+                                             int (&levels)[16]) {
+    // 16-aligned, as `col` is a multiple of 64.
+    const int4* quads = reinterpret_cast<const int4*>(x + col);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int c = col / 16 + i;
+        const int4 quad = staging ? staged[c ^ ((c >> 3) & 3)] : quads[i];
+        levels[4 * i] = quad.x;
+        levels[4 * i + 1] = quad.y;
+        levels[4 * i + 2] = quad.z;
+        levels[4 * i + 3] = quad.w;
+    }
+}
+
+// Adds a row's dot products with the token at the 64 columns from `col`, a scale's worth each, times both scales.
 template <typename Levels>
-__device__ __forceinline__ void single_products(const typename Levels::Block* w, const uint8_t* x, float* out,
-                                                int rows, int cols, int block) {
+__device__ __forceinline__ void add_dots(const int (&dots)[64 / Levels::SCALE], const float (&d)[64 / Levels::SCALE],
+                                         const float (&m)[64 / Levels::SCALE], int col, const float* x_scales,
+                                         const float* x_sums, float& sum) {
+#pragma unroll
+    for (int h = 0; h < 64 / Levels::SCALE; ++h) {
+        const int group = (col + h * Levels::SCALE) / 32;
+        sum = fmaf(static_cast<float>(dots[h]) * x_scales[group], d[h], sum);
+        if constexpr (Levels::MINIMUMS) {
+            sum = fmaf(-x_sums[group], m[h], sum);
+        }
+    }
+}
+
+// Adds the products of a row's 64 columns from `col`, decoded into `q`, `d` and `m`, with the token's `levels` there.
+template <typename Levels>
+__device__ __forceinline__ void add_decoded(const int (&q)[16], const float (&d)[64 / Levels::SCALE],
+                                            const float (&m)[64 / Levels::SCALE], const int (&levels)[16], int col,
+                                            const float* x_scales, const float* x_sums, float& sum) {
     constexpr int SCALE = Levels::SCALE, SCALES = 64 / SCALE;
+    int dots[SCALES];
+#pragma unroll
+    for (int h = 0; h < SCALES; ++h) {
+        dots[h] = 0;
+#pragma unroll
+        for (int k = 0; k < SCALE / 4; ++k) {
+            dots[h] = __dp4a(q[h * SCALE / 4 + k], levels[h * SCALE / 4 + k], dots[h]);
+        }
+    }
+    add_dots<Levels>(dots, d, m, col, x_scales, x_sums, sum);
+}
+
+// Adds the products of the row of `blocks` at the 64 columns from `col` with the token's `levels` there.
+template <typename Levels>
+__device__ __forceinline__ void add_step(const typename Levels::Block* blocks, int col, const int (&levels)[16],
+                                         const float* x_scales, const float* x_sums, float& sum) {
+    constexpr int SCALES = 64 / Levels::SCALE;
+    float d[SCALES], m[SCALES];
+    if constexpr (HasDots<Levels>::value) {
+        int dots[SCALES];
+        Levels::dots(blocks, col, levels, dots, d);
+        add_dots<Levels>(dots, d, m, col, x_scales, x_sums, sum);
+    } else {
+        int q[16];
+        Levels::decode(blocks, col, q, d, m);
+        add_decoded<Levels>(q, d, m, levels, col, x_scales, x_sums, sum);
+    }
+}
+
+// The sum of `sum` over the `lanes` lanes of a row, in each of them.
+__device__ __forceinline__ float row_sum(float sum, int lanes) {
+    for (int offset = lanes / 2; offset > 0; offset /= 2) {
+        sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+    }
+    return sum;
+}
+
+// Block `block` of `Levels::ROWS` warps, `single_lanes` lanes a row: the product of the matrix's row `row` with one
+// token's int8 row `x`, in each of the row's lanes. Each lane decodes 64 columns a step, every `single_lanes`th step,
+// and adds their levels' dot product with the token's, a scale's worth at a time, times both scales.
+template <typename Levels>
+__device__ __forceinline__ float single_product(const typename Levels::Block* w, const uint8_t* x, int rows, int cols,
+                                                int block, int& row) {
     // The IQ types read few weight bytes a level, so the token's levels come from shared memory.
     constexpr bool STAGE = HasDots<Levels>::value;
     __shared__ int4 staged[STAGE ? STAGED_COLS / 16 : 1];
@@ -1177,56 +1250,27 @@ __device__ __forceinline__ void single_products(const typename Levels::Block* w,
         __syncthreads();
     }
     const int lanes = single_lanes(cols), lane = threadIdx.x % lanes;
-    const int row = (block * Levels::ROWS + threadIdx.x / 32) * (32 / lanes) + threadIdx.x % 32 / lanes;
+    row = (block * Levels::ROWS + threadIdx.x / 32) * (32 / lanes) + threadIdx.x % 32 / lanes;
     const typename Levels::Block* blocks = w + static_cast<size_t>(row) * (cols / Levels::VALUES);
     const float* x_scales = reinterpret_cast<const float*>(x + cols);
     const float* x_sums = x_scales + cols / 32;
     float sum = 0.0f;
     // Rows past the matrix's add nothing: every lane reaches the shuffles.
     for (int col = 64 * lane; row < rows && col < cols; col += 64 * lanes) {
-        // The token's 64 levels from `col`, 16-aligned as `col` is a multiple of 64.
-        const int4* quads = reinterpret_cast<const int4*>(x + col);
         int levels[16];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int c = col / 16 + i;
-            const int4 quad = staging ? staged[c ^ ((c >> 3) & 3)] : quads[i];
-            levels[4 * i] = quad.x;
-            levels[4 * i + 1] = quad.y;
-            levels[4 * i + 2] = quad.z;
-            levels[4 * i + 3] = quad.w;
-        }
-        int dots[SCALES];
-        float d[SCALES], m[SCALES];
-        if constexpr (HasDots<Levels>::value) {
-            Levels::dots(blocks, col, levels, dots, d);
-            (void)m;
-        } else {
-            int q[16];
-            Levels::decode(blocks, col, q, d, m);
-#pragma unroll
-            for (int h = 0; h < SCALES; ++h) {
-                dots[h] = 0;
-#pragma unroll
-                for (int k = 0; k < SCALE / 4; ++k) {
-                    dots[h] = __dp4a(q[h * SCALE / 4 + k], levels[h * SCALE / 4 + k], dots[h]);
-                }
-            }
-        }
-#pragma unroll
-        for (int h = 0; h < SCALES; ++h) {
-            const int dot = dots[h];
-            const int group = (col + h * SCALE) / 32;
-            sum = fmaf(static_cast<float>(dot) * x_scales[group], d[h], sum);
-            if constexpr (Levels::MINIMUMS) {
-                sum = fmaf(-x_sums[group], m[h], sum);
-            }
-        }
+        token_levels(x, staged, staging, col, levels);
+        add_step<Levels>(blocks, col, levels, x_scales, x_sums, sum);
     }
-    for (int offset = lanes / 2; offset > 0; offset /= 2) {
-        sum += __shfl_xor_sync(0xffffffffu, sum, offset);
-    }
-    if (lane == 0 && row < rows) {
+    return row_sum(sum, lanes);
+}
+
+// The products of block `block`'s rows with one token's int8 row `x`, as `single_product` gives them, into `out`.
+template <typename Levels>
+__device__ __forceinline__ void single_products(const typename Levels::Block* w, const uint8_t* x, float* out,
+                                                int rows, int cols, int block) {
+    int row;
+    const float sum = single_product<Levels>(w, x, rows, cols, block, row);
+    if (threadIdx.x % single_lanes(cols) == 0 && row < rows) {
         out[row] = sum;
     }
 }
