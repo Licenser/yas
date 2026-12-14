@@ -1,6 +1,8 @@
 use super::{GROUP_KEYS, HeadsIn, Kernels, MASK_BLOCK, Mask, MoeParts, Picks, Prepare};
 use crate::deepseek41::fixture::assert_close;
-use crate::gpu::{Buffer, Gpu, int8_row_bytes};
+use crate::gguf::GgmlType;
+use crate::gpu::{Buffer, Gpu, GpuMatrix, Tokens, int8_row_bytes};
+use crate::matrix::Matrix;
 use cudarc::driver::CudaSlice;
 use half::f16;
 use proptest::prelude::*;
@@ -256,6 +258,82 @@ proptest! {
         KERNELS.hyper_write_parts(&mut got, &parts, &projected, rank, copies).unwrap();
         prop_assert_eq!(bits(&got), bits(&want));
     }
+}
+
+/// A GPU matrix of `rows` rows of `cols` values of `kind`, random blocks whose scales lie within ±1.
+fn drawn(kind: GgmlType, rows: usize, cols: usize, seed: u64) -> GpuMatrix {
+    let layout = kind.layout().unwrap();
+    let scales: &[usize] = match kind {
+        GgmlType::Q8_0 => &[0],
+        GgmlType::Q4_K => &[0, 2],
+        _ => unreachable!("a type the property draws"),
+    };
+    let count = rows * cols / layout.block * layout.bytes;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let mut bytes: Vec<u8> = (values(seed, count, 1.0).iter())
+        .map(|v| ((v + 1.0) * 127.5) as u8)
+        .collect();
+    let scale_values = values(seed ^ 1, bytes.len() / layout.bytes * scales.len(), 1.0);
+    let mut scale_values = scale_values.into_iter();
+    for block in bytes.chunks_exact_mut(layout.bytes) {
+        for &at in scales {
+            let scale = f16::from_f32(scale_values.next().unwrap());
+            block[at..at + 2].copy_from_slice(&scale.to_le_bytes());
+        }
+    }
+    let dims = [cols, rows].map(|n| u64::try_from(n).unwrap());
+    GPU.matrix(&Matrix::new(kind, &dims, &bytes).unwrap())
+        .unwrap()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(8))]
+
+    /// A single token's bottleneck, gates and mix in one launch give the bits and int8 row that
+    /// `hyper_low`, the up projection's product and `hyper_mix` give one after another.
+    #[test]
+    fn a_tokens_read_through_up_in_one_launch_as_in_three(
+        (kind, rank) in prop_oneof![
+            (Just(GgmlType::Q8_0), prop_oneof![Just(128_usize), Just(256), Just(512)]),
+            (Just(GgmlType::Q4_K), prop_oneof![Just(256_usize), Just(512)]),
+        ],
+        copies in 1_usize..5,
+        dim in (1_usize..9).prop_map(|n| 32 * n),
+        seed in any::<u64>(),
+    ) {
+        let copies = copies.min(16 / (rank / 64));
+        let bits = |v: &CudaSlice<f32>| floats(v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        let up = drawn(kind, copies * dim, rank, seed);
+        prop_assert!(KERNELS.reads_up(&up, dim, copies));
+        let projected = GPU.upload(&values(seed ^ 2, rank + copies, 6.0)).unwrap();
+        let normed = GPU.upload(&values(seed ^ 3, copies * dim, 2.0)).unwrap();
+
+        let mut low_rows = int8_rows(rank, rank);
+        let low = KERNELS.hyper_low(&projected, rank + copies, rank, copies, Some(&mut *low_rows)).unwrap();
+        let mut gates = GPU.zeros(copies * dim).unwrap();
+        up.apply(&GPU, Tokens::Rounded(&low, &low_rows), &mut gates).unwrap();
+        let mut want_rows = int8_rows(dim, dim);
+        let want = KERNELS.hyper_mix(&normed, &gates, dim, copies, Some(&mut *want_rows)).unwrap();
+
+        let mut got_rows = int8_rows(dim, dim);
+        let got = KERNELS
+            .hyper_read_up(&projected, &up, &normed, dim, copies, Some(&mut *got_rows))
+            .unwrap();
+        prop_assert_eq!(bits(&got), bits(&want), "mixed");
+        prop_assert_eq!(GPU.download(&got_rows).unwrap(), GPU.download(&want_rows).unwrap(), "int8 row");
+    }
+}
+
+/// The read through the up projection in one launch takes only the shapes and types its kernels
+/// multiply in a block, and leaves the rest to the three kernels.
+#[test]
+fn a_read_through_up_in_one_launch_takes_what_a_block_holds() {
+    let (dim, rank) = (64, 256);
+    assert!(KERNELS.reads_up(&drawn(GgmlType::Q8_0, 4 * dim, rank, 1), dim, 4));
+    assert!(!KERNELS.reads_up(&drawn(GgmlType::Q8_0, 8 * dim, rank, 2), dim, 8));
+    assert!(!KERNELS.reads_up(&drawn(GgmlType::Q8_0, 2 * dim, 4096, 3), dim, 2));
+    assert!(!KERNELS.reads_up(&drawn(GgmlType::Q8_0, 4 * 48, rank, 4), 48, 4));
+    assert!(!KERNELS.reads_up(&drawn(GgmlType::Q8_0, 4 * dim, 64, 5), dim, 4));
 }
 
 /// The host's query or key head: normed, then its first `rope_dim` values turned as halves apart

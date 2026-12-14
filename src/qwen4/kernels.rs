@@ -3,7 +3,8 @@
 #[cfg(test)]
 mod tests;
 
-use crate::gpu::{Buffer, Gpu, GpuError, Modules, int8_row_bytes};
+use crate::gguf::GgmlType;
+use crate::gpu::{Buffer, Gpu, GpuError, GpuMatrix, Modules, int8_row_bytes};
 use crate::index::IndexKernels;
 use crate::rows::{RowKernels, THREADS, int, spread};
 use cudarc::driver::sys::CUfunction_attribute;
@@ -109,10 +110,24 @@ pub struct Kernels<'g> {
     ple_gate: CudaFunction,
     ple_conv: CudaFunction,
     ple_history: CudaFunction,
+    read_up: Vec<(GgmlType, CudaFunction)>,
 }
 
 /// The blocks a norm of few rows spreads its rows over.
 const SPREAD_BLOCKS: usize = 64;
+
+/// The kernels of `hyper_read_up` by the type of the up projection they read.
+const READ_UP: [(GgmlType, &str); 4] = [
+    (GgmlType::Q4_K, "hyper_read_up_q4_k"),
+    (GgmlType::Q5_K, "hyper_read_up_q5_k"),
+    (GgmlType::Q6_K, "hyper_read_up_q6_k"),
+    (GgmlType::Q8_0, "hyper_read_up_q8_0"),
+];
+
+/// The most copies of the streams, and threads, a block of `hyper_read_up` takes: the kernels'
+/// `READ_UP_COPIES` and `READ_UP_THREADS`.
+const READ_UP_COPIES: usize = 8;
+const READ_UP_THREADS: usize = 512;
 
 /// A single token's output of a mixture of experts in its parts: its shared expert's output,
 /// ungated, with the token and the weight that gate it, and its picked experts' outputs, weighted,
@@ -178,6 +193,9 @@ impl<'g> Kernels<'g> {
             ple_gate: load("ple_gate")?,
             ple_conv: load("ple_conv")?,
             ple_history: load("ple_history")?,
+            read_up: (READ_UP.iter())
+                .map(|&(kind, name)| load(name).map(|function| (kind, function)))
+                .collect::<Result<_, _>>()?,
         })
     }
 
@@ -308,6 +326,87 @@ impl<'g> Kernels<'g> {
         self.gpu.timed(c"hyper_mix", 0, || {
             // SAFETY: a thread reads a value of each stream and writes one of `mixed`.
             unsafe { launch.launch(spread(tokens * dim)) }?;
+            Ok(())
+        })?;
+        Ok(mixed)
+    }
+
+    /// Whether [`Kernels::hyper_read_up`] reads a single token through `up`, the up projection of
+    /// `copies` streams of `dim` values: of a type it has a kernel for, as wide as the single-token
+    /// int8 product takes, with a block's warps holding each copy's rows of 32 columns, a step of
+    /// 64 columns a lane.
+    #[must_use]
+    pub fn reads_up(&self, up: &GpuMatrix, dim: usize, copies: usize) -> bool {
+        let lanes = up.cols() / 64;
+        self.read_up.iter().any(|(kind, _)| *kind == up.kind())
+            && up.rows() == copies * dim
+            && dim.is_multiple_of(32)
+            && up.cols().is_multiple_of(128)
+            && lanes.is_power_of_two()
+            && copies <= READ_UP_COPIES
+            && 32 * copies * lanes <= READ_UP_THREADS
+    }
+
+    /// A single token's hyper read after its down projection in one launch: the bottleneck of
+    /// `projected`, the gates through `up` and the mix of its `normed` streams, the bits of
+    /// [`Kernels::hyper_low`], the up projection's product and [`Kernels::hyper_mix`]; the mix's
+    /// int8 row goes to `rows` where given.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When [`Kernels::reads_up`] refuses `up`, `projected` is narrower than its columns, `normed`
+    /// is not a token's streams, or `rows` not its int8 row.
+    pub fn hyper_read_up(
+        &self,
+        projected: &CudaSlice<f32>,
+        up: &GpuMatrix,
+        normed: &CudaSlice<f32>,
+        dim: usize,
+        copies: usize,
+        rows: Option<&mut CudaSlice<u8>>,
+    ) -> Result<Buffer<f32>, GpuError> {
+        assert!(
+            self.reads_up(up, dim, copies),
+            "a shape and type a block reads"
+        );
+        let rank = up.cols();
+        assert!(projected.len() >= rank, "the bottleneck's inputs");
+        assert_eq!(normed.len(), copies * dim, "a token's streams");
+        let (_, function) = (self.read_up.iter())
+            .find(|(kind, _)| *kind == up.kind())
+            .expect("checked above");
+        // SAFETY: the kernel writes every value.
+        let mut mixed = unsafe { self.gpu.unwritten::<f32>(dim) }?;
+        let weights = up.bytes();
+        let sizes = [dim, copies, rank].map(int);
+        let mut launch = self.gpu.launcher(function);
+        launch
+            .arg(projected)
+            .arg(&weights)
+            .arg(normed)
+            .arg(&mut mixed);
+        let null: u64 = 0;
+        match rows {
+            Some(rows) => launch.arg(int8_rows(rows, dim, dim)),
+            None => launch.arg(&null),
+        };
+        for size in &sizes {
+            launch.arg(size);
+        }
+        let count = |n: usize| u32::try_from(n).expect("a launch's sizes fit in u32");
+        let config = LaunchConfig {
+            grid_dim: (count(dim / 32), 1, 1),
+            block_dim: (count(32 * copies * (rank / 64)), 1, 1),
+            shared_mem_bytes: count(int8_row_bytes(rank) + 32 * copies * size_of::<f32>()),
+        };
+        self.gpu.timed(c"hyper_read_up", weights.len(), || {
+            // SAFETY: a block reads the bottleneck's inputs, its columns' rows of `up` and their
+            // normed streams, and writes its columns of `mixed` and their group of `rows`.
+            unsafe { launch.launch(config) }?;
             Ok(())
         })?;
         Ok(mixed)

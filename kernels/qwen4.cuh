@@ -9,6 +9,7 @@
 
 #include "architecture.cuh"
 #include "int8.cuh"
+#include "levels.cuh"
 #include "reduce.cuh"
 
 __device__ __forceinline__ float silu(float x) { return x / (1.0f + expf(-x)); }
@@ -93,6 +94,86 @@ extern "C" __global__ void hyper_mix(const float* __restrict__ normed, const flo
         }
     }
 }
+
+// The most copies of the streams and threads a block of `hyper_read_up` takes.
+constexpr int READ_UP_COPIES = 8;
+constexpr int READ_UP_THREADS = 512;
+
+// Block (32 columns) of `copies * lanes` warps, `lanes = rank / 64` lanes a row of `up`: a single token's hyper read
+// after its down projection. hyper_low's int8 row of `projected` goes to shared memory, the block's columns' gates of
+// each copy come from `up`, a step of 64 columns a lane, and hyper_mix writes each column's value to `mixed` and,
+// unless `rows` is null, its int8 row: the bits of hyper_low, the single-token product and hyper_mix.
+template <typename Levels>
+__device__ __forceinline__ void hyper_read_up(const float* __restrict__ projected, const typename Levels::Block* up,
+                                              const float* __restrict__ normed, float* __restrict__ mixed,
+                                              uint8_t* rows, int dim, int copies, int rank) {
+    constexpr int SCALES = 64 / Levels::SCALE;
+    extern __shared__ __align__(16) uint8_t low[];
+    float* gates = reinterpret_cast<float*>(low + int8_row_bytes(rank));
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, warps = blockDim.x / 32;
+    const int lanes = rank / 64, first = blockIdx.x * 32;
+    // The block's rows are each copy's 32 columns in turn, `32 / lanes` a warp.
+    const int at = warp * (32 / lanes) + lane / lanes, copy = at / 32, col = 64 * (lane % lanes);
+    const typename Levels::Block* blocks =
+        up + static_cast<size_t>(copy * dim + first + at % 32) * (rank / Levels::VALUES);
+    // The row's weights and warp 0's normed values load while the bottleneck's row is made.
+    int q[16];
+    float d[SCALES], m[SCALES];
+    if constexpr (!HasDots<Levels>::value) {
+        Levels::decode(blocks, col, q, d, m);
+    }
+    float own[READ_UP_COPIES];
+    if (warp == 0) {
+#pragma unroll
+        for (int c = 0; c < READ_UP_COPIES; ++c) {
+            own[c] = c < copies ? normed[static_cast<size_t>(c) * dim + first + lane] : 0.0f;
+        }
+    }
+    for (int g = warp; g < rank / 32; g += warps) {
+        round_group(silu(projected[32 * g + lane] / copies), low, rank, g, lane);
+    }
+    __syncthreads();
+    int levels[16];
+    token_levels(low, nullptr, false, col, levels);
+    const float* x_scales = reinterpret_cast<const float*>(low + rank);
+    float sum = 0.0f;
+    if constexpr (HasDots<Levels>::value) {
+        add_step<Levels>(blocks, col, levels, x_scales, x_scales + rank / 32, sum);
+    } else {
+        add_decoded<Levels>(q, d, m, levels, col, x_scales, x_scales + rank / 32, sum);
+    }
+    sum = row_sum(sum, lanes);
+    if (lane % lanes == 0) {
+        gates[at] = sum;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float total = 0.0f;
+#pragma unroll
+        for (int c = 0; c < READ_UP_COPIES; ++c) {
+            if (c < copies) {
+                total += own[c] * sigmoid(gates[32 * c + lane]);
+            }
+        }
+        const float value = total / copies;
+        mixed[first + lane] = value;
+        if (rows != nullptr) {
+            round_group(value, rows, dim, first / 32, lane);
+        }
+    }
+}
+
+#define HYPER_READ_UP(name, Levels)                                                                                    \
+    extern "C" __global__ void __launch_bounds__(READ_UP_THREADS)                                                      \
+        hyper_read_up_##name(const float* projected, const Levels::Block* up, const float* normed, float* mixed,        \
+                             uint8_t* rows, int dim, int copies, int rank) {                                           \
+        hyper_read_up<Levels>(projected, up, normed, mixed, rows, dim, copies, rank);                                  \
+    }
+
+HYPER_READ_UP(q4_k, Q4KLevels)
+HYPER_READ_UP(q5_k, Q5KLevels)
+HYPER_READ_UP(q6_k, Q6KLevels)
+HYPER_READ_UP(q8_0, Q8_0Levels)
 
 // The write of a hyper-connection: adds a block's output `out`, `dim` a token, to each of the token's `copies`
 // streams, weighted by 2 sigmoid of the stream's injection over `copies`; the injections are the `copies` values from

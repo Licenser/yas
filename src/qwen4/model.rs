@@ -790,6 +790,15 @@ impl<'a> Model<'a> {
             rows.as_deref_mut(),
         )?;
         let projected = (hyper.down).apply_on_gpu(gpu, with_rows(&normed, rows.as_deref()))?;
+        let k = &self.kernels;
+        let single = tokens == 1 && self.takes_rows(&[&hyper.up], tokens);
+        let one_launch =
+            (hyper.up.matrix_on(gpu)).filter(|up| single && k.reads_up(up, dim, copies));
+        if let Some(up) = one_launch {
+            let mut rows = rows_of(int8, dim)?;
+            let x = k.hyper_read_up(&projected, up, &normed, dim, copies, rows.as_deref_mut())?;
+            return Ok(Read { x, rows, projected });
+        }
         let mut rows = rows_of(self.takes_rows(&[&hyper.up], tokens), rank)?;
         let low = (self.kernels).hyper_low(
             &projected,
