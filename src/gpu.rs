@@ -313,6 +313,13 @@ const INT8_ROWS: u32 = 128;
 /// Threads in a block of the int8 kernels, and of the kernel rounding tokens for them.
 const INT8_THREADS: u32 = 256;
 
+/// The blocks of a tile of tokens that a matrix split by its columns fills: with a chunk's tiles,
+/// enough to keep each multiprocessor busy.
+const SPLIT_BLOCKS: u32 = 48;
+
+/// The fewest steps of 128 columns a part of a split matrix takes.
+const SPLIT_STEPS: u32 = 4;
+
 /// Values of a token that share an int8 scale.
 const INT8_GROUP: usize = 32;
 
@@ -381,6 +388,8 @@ pub struct Gpu {
     few_rows: CudaFunction,
     /// Rounds tokens to rows of int8 values for the int8 kernels.
     round_to_int8: CudaFunction,
+    /// Sums the parts of products split by columns.
+    sum_parts: CudaFunction,
     /// The architecture of the kernels loaded.
     architecture: Architecture,
     int8_kernels: Vec<Int8Kernels>,
@@ -1093,6 +1102,7 @@ impl Gpu {
             tiled_kernels: TILED_KERNELS.iter().map(load).collect::<Result<_, _>>()?,
             few_rows: function(FEW_ROWS_KERNEL)?,
             round_to_int8: function(c"round_to_int8")?,
+            sum_parts: function(c"sum_parts")?,
             architecture,
             int8_kernels,
             to_half: function(c"to_half")?,
@@ -1212,6 +1222,32 @@ impl Gpu {
         self.timed(c"round_to_int8", x.len() * size_of::<f32>(), || {
             // SAFETY: the kernel reads `tokens` tokens of `cols` floats from `x` and writes each
             // token's int8 row to `rounded`, which holds `tokens` of them.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })
+    }
+
+    /// Sums the `parts` parts of `split`, each as long as `out`, into `out`, in order.
+    fn sum_parts(
+        &self,
+        split: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        parts: u32,
+    ) -> Result<(), GpuError> {
+        let n = out.len();
+        assert_eq!(split.len(), parts as usize * n, "whole parts");
+        let too_large = || GpuError::TooLarge { rows: n, cols: 1 };
+        let count = i32::try_from(n).map_err(|_| too_large())?;
+        let config = LaunchConfig {
+            grid_dim: (count.unsigned_abs().div_ceil(INT8_THREADS), 1, 1),
+            block_dim: (INT8_THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let parts = parts.cast_signed();
+        let mut launch = self.stream.launch_builder(&self.sum_parts);
+        launch.arg(split).arg(&mut *out).arg(&count).arg(&parts);
+        self.timed(c"sum_parts", split.len() * size_of::<f32>(), || {
+            // SAFETY: a thread reads one float of each part of `split` and writes one of `out`.
             unsafe { launch.launch(config) }?;
             Ok(())
         })
@@ -2137,6 +2173,7 @@ impl Gpu {
             cols,
             memory: Arc::new(self.stream.alloc_zeros(len)?),
             at: 0..len,
+            column_parts: 1,
         })
     }
 
@@ -2169,6 +2206,7 @@ impl Gpu {
             cols,
             memory: Arc::new(bytes),
             at: 0..len,
+            column_parts: 1,
         })
     }
 
@@ -2243,6 +2281,7 @@ impl Gpu {
                 cols,
                 memory: Arc::clone(&memory),
                 at,
+                column_parts: 1,
             })
             .collect())
     }
@@ -2292,6 +2331,7 @@ impl Gpu {
             cols,
             memory: old.memory,
             at: old.at,
+            column_parts: 1,
         })
     }
 
@@ -2867,6 +2907,8 @@ pub struct GpuMatrix {
     memory: Arc<CudaSlice<u8>>,
     /// Where its bytes lie in `memory`.
     at: Range<usize>,
+    /// The parts the products of several tokens split its columns into, a block each.
+    column_parts: u32,
 }
 
 impl fmt::Debug for Gpu {
@@ -2888,6 +2930,18 @@ impl fmt::Debug for GpuMatrix {
 }
 
 impl GpuMatrix {
+    /// Lets the products of several tokens split its columns into parts, summed after, where its
+    /// rows alone leave too few blocks to keep the GPU busy. The parts hang on its shape alone, so
+    /// a token's products are the same in any batch.
+    pub(crate) fn split_columns(&mut self) {
+        let row_tiles = self.rows.unsigned_abs().div_ceil(INT8_ROWS);
+        let steps = self.cols.unsigned_abs() / 128;
+        self.column_parts = SPLIT_BLOCKS
+            .div_ceil(row_tiles)
+            .min(steps / SPLIT_STEPS)
+            .max(1);
+    }
+
     /// Its bytes on the GPU.
     pub(crate) fn bytes(&self) -> CudaView<'_, u8> {
         self.memory.slice(self.at.clone())
@@ -3125,31 +3179,46 @@ impl GpuMatrix {
         } else {
             (INT8_WIDE, &tiles.wide)
         };
+        let all_steps = self.cols.unsigned_abs() / 128;
+        let steps = all_steps.div_ceil(self.column_parts);
+        let parts = all_steps.div_ceil(steps);
         let config = LaunchConfig {
             grid_dim: (
                 self.rows.unsigned_abs().div_ceil(INT8_ROWS),
                 count.div_ceil(tile),
-                1,
+                parts,
             ),
             block_dim: (INT8_THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
+        // SAFETY: each part's blocks write all of its products before the sum reads them.
+        let mut split = (parts > 1)
+            .then(|| unsafe { gpu.unwritten::<f32>(parts as usize * out.len()) })
+            .transpose()?;
         let tokens = i32::try_from(tokens).map_err(|_| too_large())?;
+        let steps = steps.cast_signed();
         let mut launch = gpu.stream.launch_builder(function);
+        launch.arg(&bytes).arg(&rounded);
+        match split.as_mut() {
+            Some(split) => launch.arg(&mut **split),
+            None => launch.arg(&mut *out),
+        };
         launch
-            .arg(&bytes)
-            .arg(&rounded)
-            .arg(out)
             .arg(&self.rows)
             .arg(&self.cols)
-            .arg(&tokens);
+            .arg(&tokens)
+            .arg(&steps);
         gpu.timed(name, self.at.len(), || {
             // SAFETY: the kernel reads `rows` rows of `cols` values of the matrix's type from
             // `bytes`, `tokens` int8 rows from `rounded`, and writes `tokens` × `rows` floats to
-            // `out`, which are the sizes of the buffers given.
+            // `out` or to each part of `split`, which are the sizes of the buffers given.
             unsafe { launch.launch(config) }?;
             Ok(())
-        })
+        })?;
+        match split {
+            Some(split) => gpu.sum_parts(&split, out, parts),
+            None => Ok(()),
+        }
     }
 
     /// Queues on `gpu` the products of each token of `x` with every row of this f32 matrix of at

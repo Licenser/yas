@@ -513,6 +513,49 @@ proptest! {
     }
 }
 
+proptest! {
+    // Each case starts kernels on the GPU.
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    /// A matrix whose columns split into parts gives each token the products the whole matrix
+    /// gives, up to the order of the sums, and gives it bit for bit in any batch: its parts hang
+    /// on its shape alone.
+    #[test]
+    fn a_matrix_split_by_columns_multiplies_as_a_whole_in_any_batch(
+        architecture in architecture(),
+        kind in int8_kind(),
+        rows in 1..300_usize,
+        cols in (8..40_usize).prop_map(|steps| steps * 256),
+        tokens in 2..200_usize,
+        seed in any::<u64>(),
+    ) {
+        let gpu = gpu_of(architecture);
+        let mut rng = StdRng::seed_from_u64(seed);
+        let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
+        let bytes = drawn(kind, rows, cols, &mut rng);
+        let matrix = Matrix::new(kind, &dims, &bytes).unwrap();
+        let whole = gpu.matrix(&matrix).unwrap();
+        let mut split = gpu.matrix(&matrix).unwrap();
+        split.split_columns();
+        prop_assert!(split.column_parts > 1);
+        let x: Vec<f32> = (0..tokens * cols).map(|_| rng.random_range(-1.0..1.0)).collect();
+        let products = |weights: &GpuMatrix, x: &[f32]| {
+            let mut out = gpu.zeros(x.len() / cols * rows).unwrap();
+            weights.apply(gpu, &gpu.upload(x).unwrap(), &mut out).unwrap();
+            gpu.download(&out).unwrap()
+        };
+        let (got, want) = (products(&split, &x), products(&whole, &x));
+        let scale = want.iter().fold(1.0_f32, |m, v| m.max(v.abs()));
+        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+            prop_assert!((g - w).abs() <= 1e-5 * scale, "{}: {} against {}", i, g, w);
+        }
+        let token = &x[..cols];
+        let pair = products(&split, &[token, token].concat());
+        let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        prop_assert_eq!(bits(&got[..rows]), bits(&pair[..rows]));
+    }
+}
+
 /// One launch takes single tokens for up to [`MOST_MATRICES`] matrices of one type and shape that
 /// the GPU multiplies in int8.
 #[test]

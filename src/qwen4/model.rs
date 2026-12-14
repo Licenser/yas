@@ -437,6 +437,9 @@ impl<'a> Model<'a> {
         }
         for (weights, planned) in self.weights_mut().zip(others) {
             *weights = placed.take(planned);
+            if let Weights::Gpu(_, matrix) = weights {
+                matrix.split_columns();
+            }
         }
         Ok(())
     }

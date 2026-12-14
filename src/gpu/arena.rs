@@ -161,6 +161,7 @@ impl Arena {
                 cols,
                 memory: Arc::clone(&self.memory),
                 at: place,
+                column_parts: 1,
             }
         })))
     }
