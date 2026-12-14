@@ -671,6 +671,11 @@ impl<'a> Model<'a> {
         let Some(last) = passes.next_back() else {
             return Ok(Vec::new());
         };
+        if tokens.len() > 1 {
+            self.gpu.free_spare();
+        }
+        // SAFETY: a single token's pass queues its work and copies on the work's queue alone.
+        let _untracked = (tokens.len() == 1).then(|| unsafe { self.gpu.untracked() });
         for pass in passes {
             self.pass(pass, sequence)?;
         }
