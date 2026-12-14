@@ -60,7 +60,7 @@ fn encoded(kind: GgmlType, values: &[f32]) -> Vec<u8> {
 fn scales(kind: GgmlType) -> &'static [usize] {
     match kind {
         GgmlType::Q8_0 | GgmlType::IQ2_XXS | GgmlType::IQ2_XS => &[0],
-        GgmlType::Q5_K => &[0, 2],
+        GgmlType::Q4_K | GgmlType::Q5_K => &[0, 2],
         GgmlType::Q6_K => &[208],
         GgmlType::IQ1_M => &[],
         other => panic!("no scales known for {other:?}"),
@@ -171,6 +171,7 @@ fn kind() -> impl Strategy<Value = GgmlType> {
         Just(GgmlType::F32),
         Just(GgmlType::BF16),
         Just(GgmlType::Q8_0),
+        Just(GgmlType::Q4_K),
         Just(GgmlType::Q5_K),
         Just(GgmlType::Q6_K),
         Just(GgmlType::IQ2_XXS),
@@ -272,6 +273,7 @@ fn chunks_of_every_int8_type_are_the_decoded_dot_products() {
         GgmlType::IQ2_XXS,
         GgmlType::IQ2_XS,
         GgmlType::IQ1_M,
+        GgmlType::Q4_K,
         GgmlType::Q5_K,
         GgmlType::Q6_K,
         GgmlType::Q8_0,
@@ -309,6 +311,7 @@ fn single_tokens_of_every_int8_type_are_int8_dot_products() {
         GgmlType::IQ2_XXS,
         GgmlType::IQ2_XS,
         GgmlType::IQ1_M,
+        GgmlType::Q4_K,
         GgmlType::Q5_K,
         GgmlType::Q6_K,
         GgmlType::Q8_0,
@@ -344,6 +347,7 @@ fn single_tokens_of_every_int8_type_together_are_int8_dot_products() {
         GgmlType::IQ2_XXS,
         GgmlType::IQ2_XS,
         GgmlType::IQ1_M,
+        GgmlType::Q4_K,
         GgmlType::Q5_K,
         GgmlType::Q6_K,
         GgmlType::Q8_0,
@@ -383,6 +387,7 @@ fn single_tokens_of_every_int8_type_together_are_int8_dot_products() {
 fn int8_kind() -> impl Strategy<Value = GgmlType> {
     prop_oneof![
         Just(GgmlType::Q8_0),
+        Just(GgmlType::Q4_K),
         Just(GgmlType::Q5_K),
         Just(GgmlType::Q6_K),
         Just(GgmlType::IQ2_XXS),
@@ -710,7 +715,12 @@ fn many_tokens_multiply_the_matrix_decoded_to_f16() {
     let (rows, cols, tokens) = (130, 256, HALF_GEMM_FROM + 6);
     let to_half = |v: &f32| f64::from(f16::from_f32(*v).to_f32());
     let roundings = f64::from(u32::try_from(cols + 2).unwrap()) * f64::from(f32::EPSILON);
-    for kind in [GgmlType::Q5_K, GgmlType::Q6_K, GgmlType::Q8_0] {
+    for kind in [
+        GgmlType::Q4_K,
+        GgmlType::Q5_K,
+        GgmlType::Q6_K,
+        GgmlType::Q8_0,
+    ] {
         let bytes = drawn(kind, rows, cols, &mut rng);
         let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
         let x: Vec<f32> = (0..tokens * cols)
@@ -813,6 +823,7 @@ fn grouped_products_are_each_matrixs_own(gpu: &Gpu, rng: &mut StdRng) {
         GgmlType::Q6_K,
         GgmlType::Q8_0,
         GgmlType::IQ2_XS,
+        GgmlType::Q4_K,
     ];
     let matrices: Vec<Vec<u8>> = (kinds.iter())
         .map(|&kind| drawn(kind, rows, cols, rng))
@@ -828,8 +839,9 @@ fn grouped_products_are_each_matrixs_own(gpu: &Gpu, rng: &mut StdRng) {
         (61, 33),
         (94, 2),
         (96, 130),
+        (226, 33),
     ];
-    let tokens = 226;
+    let tokens = 259;
     let x: Vec<f32> = (0..tokens * cols)
         .map(|_| rng.random_range(-1.0..1.0))
         .collect();

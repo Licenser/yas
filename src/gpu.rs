@@ -76,10 +76,11 @@ const MATRIX: Modules = Modules {
 };
 
 /// The kernels of `kernels/matrix.cuh`, by the type of the matrices they read.
-const MATRIX_KERNELS: [(GgmlType, &CStr); 8] = [
+const MATRIX_KERNELS: [(GgmlType, &CStr); 9] = [
     (GgmlType::F32, c"matrix_f32"),
     (GgmlType::BF16, c"matrix_bf16"),
     (GgmlType::Q8_0, c"matrix_q8_0"),
+    (GgmlType::Q4_K, c"matrix_q4_k"),
     (GgmlType::Q5_K, c"matrix_q5_k"),
     (GgmlType::Q6_K, c"matrix_q6_k"),
     (GgmlType::IQ2_XXS, c"matrix_iq2_xxs"),
@@ -131,7 +132,7 @@ const FEW_ROWS_THREADS: u32 = 256;
 /// The kernels of `kernels/matrix.cuh` that multiply a chunk's tokens in int8 on the tensor cores,
 /// by the type of the matrices they read: in tiles of 128 tokens and of 32, alone and grouped, then
 /// a single token's, alone and grouped.
-const INT8_KERNELS: [(GgmlType, &CStr, &CStr, &CStr, &CStr, &CStr, &CStr); 6] = [
+const INT8_KERNELS: [(GgmlType, &CStr, &CStr, &CStr, &CStr, &CStr, &CStr); 7] = [
     (
         GgmlType::IQ2_XXS,
         c"int8_iq2_xxs",
@@ -158,6 +159,15 @@ const INT8_KERNELS: [(GgmlType, &CStr, &CStr, &CStr, &CStr, &CStr, &CStr); 6] = 
         c"int8_grouped_iq1_m_128",
         c"int8_iq1_m_1",
         c"int8_grouped_iq1_m_1",
+    ),
+    (
+        GgmlType::Q4_K,
+        c"int8_q4_k",
+        c"int8_q4_k_32",
+        c"int8_grouped_q4_k",
+        c"int8_grouped_q4_k_128",
+        c"int8_q4_k_1",
+        c"int8_grouped_q4_k_1",
     ),
     (
         GgmlType::Q5_K,
@@ -228,7 +238,8 @@ const WHOLE_TOKENS: usize = 64;
 
 /// The kernels of `kernels/matrix.cuh` that decode a whole matrix of a type to f16 rows, for
 /// [`HALF_GEMM`] to multiply.
-const DECODE_HALF_KERNELS: [(GgmlType, &CStr); 3] = [
+const DECODE_HALF_KERNELS: [(GgmlType, &CStr); 4] = [
+    (GgmlType::Q4_K, c"decode_half_q4_k"),
     (GgmlType::Q5_K, c"decode_half_q5_k"),
     (GgmlType::Q6_K, c"decode_half_q6_k"),
     (GgmlType::Q8_0, c"decode_half_q8_0"),
@@ -261,6 +272,7 @@ const AMPERE_CAPABILITY: i32 = 8;
 const fn single_int8_rows(kind: GgmlType) -> u32 {
     match kind {
         GgmlType::Q6_K | GgmlType::Q8_0 => 1,
+        GgmlType::Q4_K => 2,
         GgmlType::Q5_K => 4,
         _ => 8,
     }

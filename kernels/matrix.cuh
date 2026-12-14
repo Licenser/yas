@@ -450,6 +450,41 @@ extern "C" __global__ void matrix_q5_k(const BlockQ5_K* w, const float* x, float
                 out, rows, cols, tokens);
 }
 
+// 256 values in 8 sub-blocks of 32: scales, mins, and each value's 4 bits.
+struct BlockQ4_K {
+    __half d;
+    __half dmin;
+    uint8_t scales[12];
+    uint8_t qs[128];
+};
+static_assert(sizeof(BlockQ4_K) == 144, "a Q4_K block is 144 bytes");
+
+// Values `v` to `v + 7` of a Q4_K block, paired as Q5_K's: 16-aligned blocks make the eight bytes one load.
+__device__ __forceinline__ void q4_k(const BlockQ4_K& block, int v, float (&run)[8]) {
+    const int pair = v / 64, high = (v / 32) % 2, l = v % 32;
+    const uint2 nibbles = *reinterpret_cast<const uint2*>(block.qs + 32 * pair + l);
+    int scale, min;
+    scale_min_k4(2 * pair + high, block.scales, scale, min);
+    const float d = __half2float(block.d) * scale;
+    const float m = __half2float(block.dmin) * min;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const uint32_t word = (k < 4 ? nibbles.x : nibbles.y) >> (8 * (k % 4) + 4 * high);
+        run[k] = d * static_cast<int>(word & 0xF) - m;
+    }
+}
+
+extern "C" __global__ void FOUR_BLOCKS matrix_q4_k(const BlockQ4_K* w, const float* x, float* out, int rows,
+                                                  int cols, int tokens) {
+    const int row = warp_row();
+    if (row >= rows) {
+        return;
+    }
+    const BlockQ4_K* blocks = w + static_cast<size_t>(row) * (cols / 256);
+    products<8>([=](int col, float (&run)[8]) { q4_k(blocks[col / 256], col % 256, run); }, row, x,
+                out, rows, cols, tokens);
+}
+
 // 256 values in 16 sub-blocks of 16: each value's low 4 bits and high 2 bits, and scales.
 struct BlockQ6_K {
     uint8_t ql[128];
@@ -995,6 +1030,42 @@ struct Q5KLevels {
     }
 };
 
+// Q4_K's levels are its nibbles, 0 to 15, under Q5_K's scales and minimums.
+struct Q4KLevels {
+    using Block = BlockQ4_K;
+    static constexpr int VALUES = 256;
+    static constexpr int SCALE = 32;
+    static constexpr bool MINIMUMS = true;
+    // Blocks of two rows ran a single token through eight matrices of 512 rows of 2048 fastest.
+    static constexpr int ROWS = 2;
+    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&m)[2]) {
+        // Blocks are 144 bytes, so 16-aligned: the scales and this pair's nibbles, in wide loads.
+        const uint8_t* bytes = reinterpret_cast<const uint8_t*>(blocks + col / 256);
+        const int pair = (col % 256) / 64;
+        const uint4 head = *reinterpret_cast<const uint4*>(bytes);
+        const uint4 lows[2] = {*reinterpret_cast<const uint4*>(bytes + 16 + 32 * pair),
+                               *reinterpret_cast<const uint4*>(bytes + 32 + 32 * pair)};
+        const float dd = __half2float(__ushort_as_half(static_cast<uint16_t>(head.x)));
+        const float dm = __half2float(__ushort_as_half(static_cast<uint16_t>(head.x >> 16)));
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            // Sub-block `2 pair + i`'s bytes lie at byte `(2 pair + i) % 4` of each scale word, taken by shifts.
+            const int shift = 8 * (2 * (pair % 2) + i);
+            const uint32_t first = head.y >> shift, second = head.z >> shift, third = head.w >> shift;
+            const uint32_t scale = pair < 2 ? first & 63 : (third & 0xF) | (first >> 6 & 3) << 4;
+            const uint32_t min = pair < 2 ? second & 63 : (third >> 4 & 0xF) | (second >> 6 & 3) << 4;
+            d[i] = dd * static_cast<float>(scale);
+            m[i] = dm * static_cast<float>(min);
+        }
+        const uint32_t lw[8] = {lows[0].x, lows[0].y, lows[0].z, lows[0].w, lows[1].x, lows[1].y, lows[1].z, lows[1].w};
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            q[k] = static_cast<int>(lw[k] & 0x0F0F0F0Fu);
+            q[8 + k] = static_cast<int>((lw[k] >> 4) & 0x0F0F0F0Fu);
+        }
+    }
+};
+
 // Four bytes from two 16-bit words, as blocks of an odd number of words align only to 2 bytes.
 __device__ __forceinline__ uint32_t two_words(const uint16_t* words) {
     return words[0] | static_cast<uint32_t>(words[1]) << 16;
@@ -1326,6 +1397,7 @@ struct Matrices {
 SINGLE_PRODUCTS(iq2_xxs, Iq2XxsLevels)
 SINGLE_PRODUCTS(iq2_xs, Iq2XsLevels)
 SINGLE_PRODUCTS(iq1_m, Iq1MLevels)
+SINGLE_PRODUCTS(q4_k, Q4KLevels)
 SINGLE_PRODUCTS(q5_k, Q5KLevels)
 SINGLE_PRODUCTS(q6_k, Q6KLevels)
 SINGLE_PRODUCTS(q8_0, Q8_0Levels)
@@ -1539,6 +1611,7 @@ __device__ __forceinline__ void decode_to_half(const typename Levels::Block* w, 
         decode_to_half<Levels>(w, out, rows, cols);                                                              \
     }
 
+DECODE_TO_HALF(q4_k, Q4KLevels)
 DECODE_TO_HALF(q5_k, Q5KLevels)
 DECODE_TO_HALF(q6_k, Q6KLevels)
 DECODE_TO_HALF(q8_0, Q8_0Levels)

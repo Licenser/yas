@@ -43,6 +43,7 @@ pub fn decoder(kind: GgmlType) -> Option<Decode> {
             });
         },
         GgmlType::Q8_0 => |bytes, out| each(bytes, out, q8_0),
+        GgmlType::Q4_K => |bytes, out| each(bytes, out, q4_k),
         GgmlType::Q5_K => |bytes, out| each(bytes, out, q5_k),
         GgmlType::Q6_K => |bytes, out| each(bytes, out, q6_k),
         GgmlType::IQ2_XXS => |bytes, out| each(bytes, out, iq2_xxs),
@@ -112,6 +113,25 @@ fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
             (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4),
             (q[j + 4] >> 4) | ((q[j] >> 6) << 4),
         )
+    }
+}
+
+/// `d: f16, dmin: f16, scales: [u8; 12], qs: [u8; 128]`: `Q5_K` without the fifth bits.
+fn q4_k(block: &[u8; 144], out: &mut [f32; 256]) {
+    let d = f16_at(block, 0);
+    let min = f16_at(block, 2);
+    let scales = &block[4..16];
+    for (j, values) in out.as_chunks_mut::<64>().0.iter_mut().enumerate() {
+        let (sc1, m1) = scale_min_k4(2 * j, scales);
+        let (sc2, m2) = scale_min_k4(2 * j + 1, scales);
+        let (d1, m1) = (d * f32::from(sc1), min * f32::from(m1));
+        let (d2, m2) = (d * f32::from(sc2), min * f32::from(m2));
+        let qs = &block[16 + 32 * j..48 + 32 * j];
+        let (low, high) = values.split_at_mut(32);
+        for ((low, high), &q) in low.iter_mut().zip(high).zip(qs) {
+            *low = d1 * f32::from(q & 0xF) - m1;
+            *high = d2 * f32::from(q >> 4) - m2;
+        }
     }
 }
 

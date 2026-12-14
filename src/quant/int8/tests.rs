@@ -156,6 +156,7 @@ fn kinds_without_an_integer_product_have_none() {
     for kind in [
         GgmlType::F32,
         GgmlType::Q8_0,
+        GgmlType::Q4_K,
         GgmlType::Q5_K,
         GgmlType::Q6_K,
     ] {
