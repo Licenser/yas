@@ -3,7 +3,7 @@
 
 use crate::delta::{self, Delta, DeltaState, DeltaWeights};
 use crate::gguf::{Gguf, TensorRef};
-use crate::gpu::{Arena, Buffer, Bytes, Gpu, GpuError, Tokens, int8_row_bytes};
+use crate::gpu::{Arena, Buffer, Bytes, Gpu, GpuError, Graph, Tokens, int8_row_bytes};
 use crate::index::{IndexHeads, MOST_SCORES, Seen};
 use crate::matrix::{Matrix, MatrixError};
 use crate::ngram::{Before, HashTables, Lookback, NgramHash, NgramRules};
@@ -15,6 +15,7 @@ use crate::weights::Weights;
 use crate::weights::plan::{Plan, Planned, ReadError, Readers};
 use cudarc::driver::{CudaSlice, CudaView, DeviceRepr, ValidAsZeroBits};
 use half::f16;
+use std::sync::{Mutex, PoisonError};
 
 /// Why a Qwen4 model cannot be loaded.
 #[derive(Debug, thiserror::Error)]
@@ -120,6 +121,8 @@ pub struct Model<'a> {
     output: Weights<'a>,
     /// A one for each indexer head of each token of a pass: the heads' weights.
     ones: Buffer<f32>,
+    /// Each layer's graph, which a single token's pass captures and launches.
+    graphs: Mutex<Vec<Graph>>,
 }
 
 /// A layer's part of a sequence's state.
@@ -267,6 +270,7 @@ impl<'a> Model<'a> {
             gpu,
             context: TokenCount(0),
             ones: gpu.upload(&vec![1.0_f32; PASS * config.indexer.heads])?,
+            graphs: Mutex::new(config.layers.iter().map(|_| Graph::default()).collect()),
             config,
         };
         model.place(gguf, &experts)?;
@@ -677,17 +681,24 @@ impl<'a> Model<'a> {
         // SAFETY: a single token's pass queues its work and copies on the work's queue alone.
         let _untracked = (tokens.len() == 1).then(|| unsafe { self.gpu.untracked() });
         for pass in passes {
-            self.pass(pass, sequence)?;
+            self.pass(pass, sequence, false)?;
         }
-        let last = self.pass(last, sequence)?;
+        let captures = tokens.len() == 1 && self.gpu.captures();
+        let last = self.pass(last, sequence, captures)?;
         let int8 = self.takes_rows(&[&self.output], 1);
         let Read { x: mixed, rows, .. } = self.read(&last, &self.head, int8)?;
         let logits = (self.output).apply_on_gpu(self.gpu, with_rows(&mixed, rows.as_deref()))?;
         self.gpu.download(&logits)
     }
 
-    /// Runs one pass of `tokens`, at least one; the streams of the last of them.
-    fn pass(&self, tokens: &[TokenId], sequence: &mut Sequence) -> Result<Buffer<f32>, GpuError> {
+    /// Runs one pass of `tokens`, at least one, each layer captured into its graph and launched
+    /// where `captures`; the streams of the last of them.
+    fn pass(
+        &self,
+        tokens: &[TokenId],
+        sequence: &mut Sequence,
+        captures: bool,
+    ) -> Result<Buffer<f32>, GpuError> {
         let gpu = self.gpu;
         let config = &self.config;
         let (dim, copies) = (config.dim, config.hyper.copies);
@@ -703,8 +714,18 @@ impl<'a> Model<'a> {
             }
         }
         let mut streams = gpu.upload(&streams)?;
+        let mut graphs =
+            captures.then(|| self.graphs.lock().unwrap_or_else(PoisonError::into_inner));
         for l in 0..self.layers.len() {
-            self.run_layer(l, tokens, &mut streams, sequence)?;
+            let mut work = || self.run_layer(l, tokens, &mut streams, sequence);
+            match graphs.as_mut() {
+                // The host captures a layer while the GPU runs the one before.
+                Some(graphs) => {
+                    gpu.capture(&mut graphs[l], work)?;
+                    gpu.launch(&mut graphs[l])?;
+                }
+                None => work()?,
+            }
         }
         sequence.position += count;
         gpu.suffix(&streams, (count - 1) * copies * dim)
