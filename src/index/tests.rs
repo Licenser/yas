@@ -55,7 +55,7 @@ proptest! {
     fn tokens_score_the_keys_they_see_as_on_the_host(
         architecture in architecture(),
         (heads, dim, tokens, keys, queries, weights, rows) in
-            (1_usize..5, select(vec![32_usize, 128]), 1_usize..70, 1_usize..200)
+            (1_usize..9, select(vec![32_usize, 128]), 1_usize..70, 1_usize..200)
                 .prop_flat_map(|(heads, dim, tokens, keys)| (
                     Just(heads),
                     Just(dim),
@@ -95,7 +95,7 @@ proptest! {
     fn a_token_scores_alike_alone_and_in_a_batch(
         architecture in architecture(),
         (heads, dim, tokens, keys, queries, weights, rows) in
-            (1_usize..5, select(vec![32_usize, 128]), 2_usize..70, 1_usize..300)
+            (1_usize..9, select(vec![32_usize, 128]), 2_usize..70, 1_usize..300)
                 .prop_flat_map(|(heads, dim, tokens, keys)| (
                     Just(heads),
                     Just(dim),

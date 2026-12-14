@@ -76,12 +76,14 @@ extern "C" __global__ void __launch_bounds__(256)
     }
 }
 
-// Block (128 keys, token), a thread a key: index_scores for passes of few tokens, each score summed in the order
-// index_scores sums it, so that a token scores alike in either; the token's heads lie in shared memory.
-extern "C" __global__ void __launch_bounds__(128)
+// Block (keys, token), a thread a key: index_scores for passes of few tokens, each score summed in the order
+// index_scores sums it, so that a token scores alike in either; the token's heads lie in shared memory, and a key's
+// row is read once for every four heads, 16 bytes at a time.
+extern "C" __global__ void __launch_bounds__(64)
     index_scores_few(float* scores, int stride, const float* queries, const float* weights, const float* keys,
                      int key_count, int heads, int head_dim, float scale, int start, int ratio) {
-    extern __shared__ float query[];
+    constexpr int GROUP = 4;
+    extern __shared__ __align__(16) float query[];
     const int token = blockIdx.y, first_key = blockIdx.x * blockDim.x, key = first_key + threadIdx.x;
     if (first_key >= seen(start + token, ratio, key_count)) {
         return;
@@ -93,16 +95,32 @@ extern "C" __global__ void __launch_bounds__(128)
     if (key >= key_count) {
         return;
     }
-    const float* row = keys + static_cast<size_t>(key) * head_dim;
+    const float4* row = reinterpret_cast<const float4*>(keys + static_cast<size_t>(key) * head_dim);
     float sum = 0.0f;
-    for (int head = 0; head < heads; ++head) {
-        const float* q = query + head * head_dim;
-        float product = 0.0f;
-        for (int d = 0; d < head_dim; ++d) {
-            product = fmaf(q[d], row[d], product);
+    for (int first = 0; first < heads; first += GROUP) {
+        const int group = min(GROUP, heads - first);
+        float products[GROUP] = {};
+#pragma unroll 8
+        for (int c = 0; c < head_dim / 4; ++c) {
+            const float4 k = __ldg(row + c);
+#pragma unroll
+            for (int h = 0; h < GROUP; ++h) {
+                if (h < group) {
+                    const float4 q = *reinterpret_cast<const float4*>(query + (first + h) * head_dim + 4 * c);
+                    products[h] = fmaf(q.x, k.x, products[h]);
+                    products[h] = fmaf(q.y, k.y, products[h]);
+                    products[h] = fmaf(q.z, k.z, products[h]);
+                    products[h] = fmaf(q.w, k.w, products[h]);
+                }
+            }
         }
-        const float weight = weights[static_cast<size_t>(token) * heads + head] * scale;
-        sum += fmaxf(product, 0.0f) * weight;
+#pragma unroll
+        for (int h = 0; h < GROUP; ++h) {
+            if (h < group) {
+                const float weight = weights[static_cast<size_t>(token) * heads + first + h] * scale;
+                sum += fmaxf(products[h], 0.0f) * weight;
+            }
+        }
     }
     scores[static_cast<size_t>(token) * stride + key] = sum;
 }

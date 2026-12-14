@@ -25,6 +25,9 @@ const FEW_TOKENS: usize = 16;
 /// The most shared memory `index_scores_few` takes for a token's heads.
 const FEW_BYTES: usize = 48 << 10;
 
+/// The keys a block of `index_scores_few` scores, a thread a key.
+const FEW_KEYS: u32 = 64;
+
 /// The index keys a run of tokens sees: each token those of the groups done by its own token.
 #[derive(Clone, Copy, Debug)]
 pub struct Seen {
@@ -109,11 +112,12 @@ impl<'g> IndexKernels<'g> {
         if seen.tokens <= FEW_TOKENS && head_bytes <= FEW_BYTES {
             let config = LaunchConfig {
                 grid_dim: (
-                    u32::try_from(seen.keys.div_ceil(128)).expect("blocks fit in u32"),
+                    u32::try_from(seen.keys.div_ceil(FEW_KEYS as usize))
+                        .expect("blocks fit in u32"),
                     u32::try_from(seen.tokens).expect("tokens fit in u32"),
                     1,
                 ),
-                block_dim: (128, 1, 1),
+                block_dim: (FEW_KEYS, 1, 1),
                 shared_mem_bytes: u32::try_from(head_bytes).expect("heads fit in shared memory"),
             };
             let mut launch = self.gpu.launcher(&self.index_scores_few);
