@@ -8,8 +8,8 @@ use crate::index::{IndexHeads, MOST_SCORES, Seen};
 use crate::matrix::{Matrix, MatrixError};
 use crate::ngram::{Before, HashTables, Lookback, NgramHash, NgramRules};
 use crate::qwen4::config::{Config, ConfigError, Mixer};
-use crate::qwen4::kernels::{HeadsIn, Kernels, Mask, Prepare};
-use crate::qwen4::moe::{Moe, Picked};
+use crate::qwen4::kernels::{HeadsIn, Kernels, Mask, MoeParts, Prepare};
+use crate::qwen4::moe::{Moe, Output, Picked};
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
 use crate::weights::plan::{Plan, Planned, ReadError, Readers};
@@ -715,9 +715,27 @@ impl<'a> Model<'a> {
                 .hyper_write(&mut streams, &out, &projected, config.hyper.rank, copies)?;
             let int8 = layer.moe.takes_rows(count);
             let Read { x, rows, projected } = self.read(&streams, &layer.before_moe, int8)?;
-            let out = layer.moe.apply(&self.kernels, &x, rows.as_deref())?;
-            self.kernels
-                .hyper_write(&mut streams, &out, &projected, config.hyper.rank, copies)?;
+            let rank = config.hyper.rank;
+            match layer.moe.apply(&self.kernels, &x, rows.as_deref())? {
+                Output::Summed(out) => {
+                    (self.kernels).hyper_write(&mut streams, &out, &projected, rank, copies)?;
+                }
+                Output::Parts { shared, picked } => {
+                    let parts = MoeParts {
+                        shared: &shared,
+                        x: &x,
+                        gate: &layer.moe.shared_gate,
+                        picked: &picked,
+                    };
+                    (self.kernels).hyper_write_parts(
+                        &mut streams,
+                        &parts,
+                        &projected,
+                        rank,
+                        copies,
+                    )?;
+                }
+            }
         }
         sequence.position += count;
         gpu.suffix(&streams, (count - 1) * copies * dim)

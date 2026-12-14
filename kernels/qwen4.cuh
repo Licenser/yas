@@ -89,6 +89,32 @@ extern "C" __global__ void hyper_write(float* __restrict__ streams, const float*
     }
 }
 
+// The write of a hyper-connection of a single token's MoE output from its parts, summed as add_gated and add_picks
+// sum them: the shared expert's `shared` gated by the sigmoid of `x` dot `gate`, then each of the `count` rows of
+// `picked` in order; added to the token's `copies` streams as hyper_write adds. Blocks of 256 threads, a thread a value
+// of a stream, each block gating as add_gated's block does.
+extern "C" __global__ void hyper_write_parts(float* __restrict__ streams, const float* __restrict__ shared,
+                                             const float* __restrict__ x, const float* __restrict__ gate,
+                                             const float* __restrict__ picked, int count,
+                                             const float* __restrict__ projected, int dim, int copies, int rank) {
+    float dot = 0.0f;
+    for (int j = threadIdx.x; j < dim; j += blockDim.x) {
+        dot += x[j] * gate[j];
+    }
+    const float gated = sigmoid(block_sum(dot));
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < copies * dim) {
+        const int j = i % dim, copy = i / dim;
+        float out = 0.0f;
+        out += gated * shared[j];
+        for (int k = 0; k < count; ++k) {
+            out = __fadd_rn(out, picked[static_cast<size_t>(k) * dim + j]);
+        }
+        const float weight = 2.0f * sigmoid(projected[rank + copy] / copies);
+        streams[i] += out * weight;
+    }
+}
+
 // A warp: writes the head of `head_dim` values `in` gives to `out`, scaled to a root mean square of one and by
 // `weight` unless it is null, its first `rope_dim` values turned by `position` as halves `rope_dim / 2` apart.
 template <typename Out, typename In>

@@ -1,4 +1,4 @@
-use super::{GROUP_KEYS, HeadsIn, Kernels, MASK_BLOCK, Mask, Prepare};
+use super::{GROUP_KEYS, HeadsIn, Kernels, MASK_BLOCK, Mask, MoeParts, Prepare};
 use crate::deepseek41::fixture::assert_close;
 use crate::gpu::{Buffer, Gpu, int8_row_bytes};
 use cudarc::driver::CudaSlice;
@@ -177,6 +177,41 @@ proptest! {
         prop_assert_eq!(bits(&mixed), bits(&alone), "mixed floats");
         let (got, want) = rows_and_rounded(&mixed, &rows, dim);
         prop_assert_eq!(got, want, "mixed rows");
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(8))]
+
+    /// A single token's MoE output written in its parts adds to the streams the bits that
+    /// `add_gated`, `add_picks` and `hyper_write` add, one after another.
+    #[test]
+    fn moe_parts_write_as_their_sum(
+        copies in 1_usize..5,
+        dim in 1_usize..700,
+        count in 1_usize..9,
+        rank in 1_usize..40,
+        seed in any::<u64>(),
+    ) {
+        let bits = |v: &CudaSlice<f32>| floats(v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        let up = |s: u64, n, scale| GPU.upload(&values(seed ^ s, n, scale)).unwrap();
+        let (shared, x, gate) = (up(1, dim, 2.0), up(2, dim, 1.0), up(3, dim, 0.1));
+        let picked = up(4, count * dim, 1.0);
+        let projected = up(5, rank + copies, 3.0);
+        let streams = values(seed ^ 6, copies * dim, 4.0);
+
+        let mut want = GPU.upload(&streams).unwrap();
+        let mut out = GPU.zeros(dim).unwrap();
+        KERNELS.add_gated(&mut out, &shared, &x, &gate).unwrap();
+        let order: Vec<u32> = (0..u32::try_from(count).unwrap()).collect();
+        let order = GPU.upload(&order).unwrap();
+        KERNELS.rows.add_picks(&picked, &order, &mut out, count).unwrap();
+        KERNELS.hyper_write(&mut want, &out, &projected, rank, copies).unwrap();
+
+        let mut got = GPU.upload(&streams).unwrap();
+        let parts = MoeParts { shared: &shared, x: &x, gate: &gate, picked: &picked };
+        KERNELS.hyper_write_parts(&mut got, &parts, &projected, rank, copies).unwrap();
+        prop_assert_eq!(bits(&got), bits(&want));
     }
 }
 

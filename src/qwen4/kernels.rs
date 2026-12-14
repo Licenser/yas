@@ -88,6 +88,7 @@ pub struct Kernels<'g> {
     hyper_low: CudaFunction,
     hyper_mix: CudaFunction,
     hyper_write: CudaFunction,
+    hyper_write_parts: CudaFunction,
     prepare_heads: CudaFunction,
     prepare_heads_f32: CudaFunction,
     pool_blocks: CudaFunction,
@@ -98,6 +99,16 @@ pub struct Kernels<'g> {
     ple_gate: CudaFunction,
     ple_conv: CudaFunction,
     ple_history: CudaFunction,
+}
+
+/// A single token's output of a mixture of experts in its parts: its shared expert's output,
+/// ungated, with the token and the weight that gate it, and its picked experts' outputs, weighted,
+/// a row each.
+pub struct MoeParts<'a> {
+    pub shared: &'a CudaSlice<f32>,
+    pub x: &'a CudaSlice<f32>,
+    pub gate: &'a CudaSlice<f32>,
+    pub picked: &'a CudaSlice<f32>,
 }
 
 /// `rows`, checked to hold the int8 rows of `floats` values `cols` to a token, in whole groups.
@@ -143,6 +154,7 @@ impl<'g> Kernels<'g> {
             hyper_low: load("hyper_low")?,
             hyper_mix: load("hyper_mix")?,
             hyper_write: load("hyper_write")?,
+            hyper_write_parts: load("hyper_write_parts")?,
             prepare_heads: load("prepare_heads")?,
             prepare_heads_f32: load("prepare_heads_f32")?,
             pool_blocks: load("pool_blocks")?,
@@ -317,6 +329,51 @@ impl<'g> Kernels<'g> {
         }
         self.gpu.timed(c"hyper_write", 0, || {
             // SAFETY: a thread adds to one value of `streams`.
+            unsafe { launch.launch(spread(n)) }?;
+            Ok(())
+        })
+    }
+
+    /// Adds a single token's output of a mixture of experts, given in its `parts`, to each of its
+    /// `copies` streams as [`Kernels::hyper_write`] adds an output; the parts sum as
+    /// [`Kernels::add_gated`] and `add_picks` sum them.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When the parts, the streams and `projected` are not one token's.
+    pub fn hyper_write_parts(
+        &self,
+        streams: &mut CudaSlice<f32>,
+        parts: &MoeParts,
+        projected: &CudaSlice<f32>,
+        rank: usize,
+        copies: usize,
+    ) -> Result<(), GpuError> {
+        let dim = parts.gate.len();
+        assert!(
+            streams.len() == copies * dim
+                && parts.shared.len() == dim
+                && parts.x.len() == dim
+                && parts.picked.len().is_multiple_of(dim)
+                && projected.len() == rank + copies,
+            "a single token's parts"
+        );
+        let [count, dim, copies, rank] = [parts.picked.len() / dim, dim, copies, rank].map(int);
+        let n = streams.len();
+        let mut launch = self.gpu.launcher(&self.hyper_write_parts);
+        launch
+            .arg(streams)
+            .arg(parts.shared)
+            .arg(parts.x)
+            .arg(parts.gate);
+        launch.arg(parts.picked).arg(&count).arg(projected);
+        launch.arg(&dim).arg(&copies).arg(&rank);
+        self.gpu.timed(c"hyper_write_parts", 0, || {
+            // SAFETY: a thread reads the token's parts and adds to one value of `streams`.
             unsafe { launch.launch(spread(n)) }?;
             Ok(())
         })

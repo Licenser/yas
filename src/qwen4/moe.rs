@@ -66,6 +66,17 @@ impl Picked {
 /// A token's pick: the expert, the token's place in the pass and the weight of its output.
 type Pick = (usize, usize, f32);
 
+/// The output of a mixture of experts: summed, or a single token's in parts, which the write into
+/// the streams sums.
+pub enum Output {
+    Summed(Buffer<f32>),
+    /// The shared expert's output, ungated, and the picked experts' outputs, weighted, a row each.
+    Parts {
+        shared: Buffer<f32>,
+        picked: Buffer<f32>,
+    },
+}
+
 impl Moe<'_> {
     /// Whether a pass of `tokens` tokens multiplies them from their int8 rows, which
     /// [`Moe::apply`] then takes.
@@ -75,7 +86,9 @@ impl Moe<'_> {
     }
 
     /// The sum of each token's experts' outputs, weighed as the router says, and of its shared
-    /// expert's output; a single token's experts read its int8 row `x_rows` where given.
+    /// expert's output, gated by `shared_gate`; a single token's experts read its int8 row
+    /// `x_rows` where given, and its output comes in parts where its shared expert multiplies
+    /// it in int8.
     ///
     /// # Errors
     ///
@@ -85,7 +98,7 @@ impl Moe<'_> {
         kernels: &Kernels,
         x: &CudaSlice<f32>,
         x_rows: Option<&CudaSlice<u8>>,
-    ) -> Result<Buffer<f32>, GpuError> {
+    ) -> Result<Output, GpuError> {
         let gpu = kernels.gpu;
         let dim = self.router.cols();
         let tokens = x.len() / dim;
@@ -101,9 +114,17 @@ impl Moe<'_> {
                 ours = gpu.rounded_to_int8(x, dim)?;
                 &ours
             };
-            let mut out = self.shared_single(kernels, x, rounded, picked)?;
-            Self::picked_on_gpu(kernels, rounded, picked, &ids, &weights, &mut out)?;
-            return Ok(out);
+            let shared = self.shared_single(kernels, rounded, picked)?;
+            let products = Self::picked_on_gpu(kernels, rounded, picked, &ids, &weights, dim)?;
+            if let Some(shared) = shared {
+                return Ok(Output::Parts {
+                    shared,
+                    picked: products,
+                });
+            }
+            let mut out = self.shared(kernels, x)?;
+            rows.add_picks(&products, &picked.order, &mut out, self.used)?;
+            return Ok(Output::Summed(out));
         }
         let mut out = self.shared(kernels, x)?;
         let (ids, weights) = (gpu.download(&ids)?, gpu.download(&weights)?);
@@ -112,7 +133,7 @@ impl Moe<'_> {
             .collect();
         picks.sort_by_key(|&(expert, token, _)| (expert, token));
         self.grouped_on_gpu(kernels, x, &picks, &mut out)?;
-        Ok(out)
+        Ok(Output::Summed(out))
     }
 
     /// The shared expert's output, gated.
@@ -137,22 +158,21 @@ impl Moe<'_> {
         Ok(out)
     }
 
-    /// A single token's shared expert's output, gated, from its int8 row `rounded`: the gate and
-    /// up matrices in one launch where they share a type and shape.
+    /// A single token's shared expert's output, ungated, from its int8 row `rounded`, the gate
+    /// and up matrices in one launch, where the GPU multiplies them so.
     fn shared_single(
         &self,
         kernels: &Kernels,
-        x: &CudaSlice<f32>,
         rounded: &CudaSlice<u8>,
         picked: &Picked,
-    ) -> Result<Buffer<f32>, GpuError> {
+    ) -> Result<Option<Buffer<f32>>, GpuError> {
         let gpu = kernels.gpu;
         let [Some(gate), Some(up), Some(down)] = self.shared.each_ref().map(|w| w.matrix_on(gpu))
         else {
-            return self.shared(kernels, x);
+            return Ok(None);
         };
         if !(gpu.multiplies_singles(&[gate, up]) && gpu.multiplies_singles(&[down])) {
-            return self.shared(kernels, x);
+            return Ok(None);
         }
         let hidden = gate.rows();
         // SAFETY: each launch below writes every value of its output before the next reads it.
@@ -173,9 +193,7 @@ impl Moe<'_> {
             Some(&mut hidden_rounded.slice_mut(..)),
         )?;
         gpu.single_int8_products(&[down], &hidden_rounded, 0, &mut shared)?;
-        let mut out = gpu.zeros(shared.len())?;
-        kernels.add_gated(&mut out, &shared, x, &self.shared_gate)?;
-        Ok(out)
+        Ok(Some(shared))
     }
 
     fn matrices<'m>(&'m self, gpu: &Gpu, expert: usize) -> [&'m GpuMatrix; 3] {
@@ -184,7 +202,7 @@ impl Moe<'_> {
             .map(|w| w.matrix_on(gpu).expect("experts on the GPU"))
     }
 
-    /// Adds to `out` a single token's experts' outputs, the experts `ids` names weighed by
+    /// A single token's experts' outputs, `dim` floats each, the experts `ids` names weighed by
     /// `weights`, all on the GPU.
     fn picked_on_gpu(
         kernels: &Kernels,
@@ -192,11 +210,10 @@ impl Moe<'_> {
         picked: &Picked,
         ids: &CudaSlice<u32>,
         weights: &CudaSlice<f32>,
-        out: &mut CudaSlice<f32>,
-    ) -> Result<(), GpuError> {
+        dim: usize,
+    ) -> Result<Buffer<f32>, GpuError> {
         let gpu = kernels.gpu;
         let (count, hidden) = (ids.len(), picked.gates_ups.rows());
-        let dim = out.len();
         // SAFETY: the products write every float before the activation reads it.
         let mut both = unsafe { gpu.unwritten::<f32>(2 * count * hidden) }?;
         gpu.picked_int8_products(&picked.gates_ups, ids, rounded, 0, 2, &mut both)?;
@@ -216,7 +233,7 @@ impl Moe<'_> {
         let mut products = unsafe { gpu.unwritten::<f32>(count * dim) }?;
         let downs = &picked.downs;
         gpu.picked_int8_products(downs, ids, &activated, stride, 1, &mut products)?;
-        rows.add_picks(&products, &picked.order, out, count)
+        Ok(products)
     }
 
     fn grouped_on_gpu(
