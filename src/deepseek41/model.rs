@@ -1315,13 +1315,14 @@ impl<'a> Model<'a> {
     }
 
     /// Runs `tokens` through the blocks on the host, `ahead` more of the prompt after them; gives
-    /// the last one's streams collapsed and normalized for the head.
+    /// the `rows` tokens' streams collapsed and normalized for the head.
     fn run(
         &self,
         tokens: &[TokenId],
         hashes: Option<&Hashes>,
         sequence: &mut Sequence,
         ahead: usize,
+        rows: Rows,
     ) -> Vec<f32> {
         let (dim, copies) = (self.config.dim, self.config.hyper.copies);
         let mut stream = self.embedded(tokens);
@@ -1343,9 +1344,9 @@ impl<'a> Model<'a> {
             );
         }
         head_start(ahead);
-        let last = tokens.len() - 1;
-        let stream = &stream[last * copies * dim..];
-        let pre = &pre[last * copies..];
+        let first = rows.first(tokens.len());
+        let stream = &stream[first * copies * dim..];
+        let pre = &pre[first * copies..];
         collapsed(stream, pre, copies, &self.norm, self.config.norm_eps)
     }
 
@@ -1357,6 +1358,7 @@ impl<'a> Model<'a> {
         hashes: Option<&Hashes>,
         sequence: &mut Sequence,
         ahead: usize,
+        rows: Rows,
     ) -> Result<Vec<f32>, GpuError> {
         let (kernels, eps) = (&on_gpu.kernels, on_gpu.eps);
         let (dim, width) = (self.config.dim, self.config.hyper.copies * self.config.dim);
@@ -1460,7 +1462,7 @@ impl<'a> Model<'a> {
             eps,
         )?;
         let mut x = gpu.download(&x)?;
-        Ok(x.split_off((kept - 1) * self.config.dim))
+        Ok(x.split_off(rows.first(kept) * self.config.dim))
     }
 
     /// On the GPU of `kernels`, each of `tokens`' embedding in each copy of its stream.
@@ -1521,6 +1523,21 @@ impl<'a> Model<'a> {
     /// When `tokens` is empty, a token is outside the vocabulary, `sequence` is not of this model,
     /// or the tokens take it past [`gpu_context`] on a GPU.
     pub fn forward(&self, tokens: &[TokenId], sequence: &mut Sequence) -> Vec<f32> {
+        self.feed(tokens, sequence, Rows::Last)
+    }
+
+    /// Feeds `tokens` to `sequence` and gives the logits after each of them, a row of
+    /// [`Model::vocab`] values a token.
+    ///
+    /// # Panics
+    ///
+    /// As [`Model::forward`].
+    pub fn forward_each(&self, tokens: &[TokenId], sequence: &mut Sequence) -> Vec<f32> {
+        self.feed(tokens, sequence, Rows::Each)
+    }
+
+    /// Feeds `tokens` to `sequence` and gives the logits after the `rows` tokens.
+    fn feed(&self, tokens: &[TokenId], sequence: &mut Sequence, rows: Rows) -> Vec<f32> {
         assert!(!tokens.is_empty(), "a chunk holds a token");
         probes::forward_start(tokens.len(), sequence.next);
         let passes = |sequence: &mut Sequence| {
@@ -1528,7 +1545,15 @@ impl<'a> Model<'a> {
             let mut rest = tokens;
             while !rest.is_empty() {
                 let (pass, after) = rest.split_at(self.next_pass(sequence.next, rest.len()));
-                x = self.pass(pass, sequence, after.len());
+                match rows {
+                    Rows::Last => x = self.pass(pass, sequence, after.len(), rows),
+                    Rows::Each => {
+                        // Every block runs each token whose row the head reads.
+                        let each = self.pass(pass, sequence, 0, rows);
+                        assert_eq!(each.len(), pass.len() * self.config.dim, "a row a token");
+                        x.extend(each);
+                    }
+                }
                 rest = after;
             }
             x
@@ -1545,7 +1570,7 @@ impl<'a> Model<'a> {
             }
             _ => passes(sequence),
         };
-        let mut logits = vec![0.0; self.vocab()];
+        let mut logits = vec![0.0; x.len() / self.config.dim * self.vocab()];
         self.head.apply(&x, &mut logits);
         probes::head_done();
         probes::forward_done(tokens.len());
@@ -1553,8 +1578,14 @@ impl<'a> Model<'a> {
     }
 
     /// Feeds `tokens` to `sequence` in one pass through the blocks, `ahead` more of the prompt
-    /// after them; gives the last one's streams collapsed and normalized for the head.
-    fn pass(&self, tokens: &[TokenId], sequence: &mut Sequence, ahead: usize) -> Vec<f32> {
+    /// after them; gives the `rows` tokens' streams collapsed and normalized for the head.
+    fn pass(
+        &self,
+        tokens: &[TokenId],
+        sequence: &mut Sequence,
+        ahead: usize,
+        rows: Rows,
+    ) -> Vec<f32> {
         let hashes = self
             .ngrams
             .as_ref()
@@ -1563,10 +1594,10 @@ impl<'a> Model<'a> {
             Some(on_gpu) => {
                 // A single token's layers ask the crew for their host experts in quick succession.
                 let _awake = (tokens.len() == 1).then(|| crew().awake());
-                self.run_on_gpu(on_gpu, tokens, hashes.as_ref(), sequence, ahead)
+                self.run_on_gpu(on_gpu, tokens, hashes.as_ref(), sequence, ahead, rows)
                     .expect("the GPU runs the blocks")
             }
-            None => self.run(tokens, hashes.as_ref(), sequence, ahead),
+            None => self.run(tokens, hashes.as_ref(), sequence, ahead, rows),
         };
         let fed = u32::try_from(tokens.len()).expect("passes fit in u32");
         sequence.next = Position(sequence.next.0 + fed);
@@ -1825,6 +1856,23 @@ fn first_alone(tokens: usize, stride: usize) -> Vec<f32> {
         .step_by(stride)
         .for_each(|weight| *weight = 1.0);
     weights
+}
+
+/// The tokens of a pass whose rows the head reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rows {
+    Last,
+    Each,
+}
+
+impl Rows {
+    /// The first of these among `tokens` tokens.
+    const fn first(self, tokens: usize) -> usize {
+        match self {
+            Self::Last => tokens - 1,
+            Self::Each => 0,
+        }
+    }
 }
 
 /// Opens the head's lane in a forward's last pass, which has none of the prompt `ahead`: the head

@@ -53,6 +53,18 @@ fn logits(model: &Model, tokens: &[TokenId], chunks: &[usize]) -> Vec<f32> {
     logits
 }
 
+/// The logits after each token, `tokens` fed to a new sequence a chunk of `chunks` tokens at a time.
+fn each(model: &Model, tokens: &[TokenId], chunks: &[usize]) -> Vec<f32> {
+    let mut sequence = model.sequence();
+    let mut logits = Vec::new();
+    let mut start = 0;
+    for &chunk in chunks {
+        logits.extend(model.forward_each(&tokens[start..start + chunk], &mut sequence));
+        start += chunk;
+    }
+    logits
+}
+
 /// Each chunk's last row of `logits`, which holds a row per token.
 fn ends(logits: &[f32], chunks: &[usize]) -> Vec<f32> {
     let vocab = logits.len() / TOKENS;
@@ -119,6 +131,19 @@ fn logits_match_the_reference() {
         .collect()
     };
     assert_eq!(likeliest(&ALONE), likeliest(&want));
+}
+
+/// A chunk gives the logits after each of its tokens that each gets fed alone, also where it
+/// takes several passes.
+#[test]
+fn a_chunk_gives_the_logits_after_each_of_its_tokens() {
+    let tiny = Reference::open("tiny.gguf");
+    let readers = Readers::default();
+    let pass = TokenCount(4);
+    let model = Model::load(tiny.gguf(), tiny.config(), &[], readers, pass, None).unwrap();
+    let tokens = tokens(&Reference::open("model.gguf"));
+    let got = each(&model, &tokens, &[1, 3, 5, 11]);
+    assert_eq!(bits(&got), bits(&ALONE));
 }
 
 /// The model hands out each layer's picks of each expert once, a single token's as `SINGLE` each.
@@ -322,6 +347,7 @@ fn a_model_on_the_gpu_gives_the_references_logits() {
     let chunks = [1, 3, 5, 11];
     let got = logits(&model, &tokens, &chunks);
     assert_close(&got, &ends(&want, &chunks), 4e-6, "chunked");
+    assert_close(&each(&model, &tokens, &chunks), &want, 4e-6, "each");
 }
 
 /// Single tokens on the GPU, each block's work up to its routes captured into a graph, give the
