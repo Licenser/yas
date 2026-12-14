@@ -29,7 +29,7 @@ use crate::probes;
 use crate::threads::crew;
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
-use crate::weights::plan::{Plan, Planned, Readers};
+use crate::weights::plan::{Plan, Planned, Reading};
 use cudarc::driver::CudaSlice;
 use rayon::prelude::*;
 use std::cmp::Reverse;
@@ -840,23 +840,23 @@ impl<'a> Model<'a> {
     /// The model in `gguf`, which `config` describes: the weights it multiplies on the first of
     /// `gpus` where it has a kernel for them, then as many routed experts as fit on each of them in
     /// turn, from the last layer back, those of the last tokens' layers hottest first by `profile`;
-    /// the rest, and those on a later GPU as well, in memory. `readers` read the files at once. A pass through the blocks takes at most
-    /// `pass` tokens, and the first GPU keeps room for one.
+    /// the rest, and those on a later GPU as well, in memory. The files are read as `reading` says.
+    /// A pass through the blocks takes at most `pass` tokens, and the first GPU keeps room for one.
     ///
     /// # Errors
     ///
     /// [`LoadError`] naming the tensor at fault, or when the weights cannot be read to their
     /// places.
-    pub fn load(
+    pub fn load<'p>(
         gguf: &'a Gguf,
         config: Config,
         gpus: &'a [Gpu],
-        readers: Readers,
+        reading: impl Into<Reading<'p>>,
         pass: TokenCount,
         profile: Option<&Profile>,
     ) -> Result<Self, LoadError> {
         let most = Bytes(usize::MAX);
-        Self::load_within(gguf, config, gpus, readers, pass, profile, most)
+        Self::load_within(gguf, config, gpus, reading.into(), pass, profile, most)
     }
 
     /// [`Model::load`], the routed experts taking at most `most` bytes of each GPU.
@@ -864,7 +864,7 @@ impl<'a> Model<'a> {
         gguf: &'a Gguf,
         config: Config,
         gpus: &'a [Gpu],
-        readers: Readers,
+        reading: Reading,
         pass: TokenCount,
         profile: Option<&Profile>,
         most: Bytes,
@@ -928,7 +928,7 @@ impl<'a> Model<'a> {
             .map(|place| (place.matrices, place.cached))
             .unzip();
         planned.extend(matrices.into_iter().flatten());
-        let mut placed = plan.read(readers)?;
+        let mut placed = plan.read(reading)?;
         for (weights, planned) in dense
             .into_iter()
             .chain(routed.into_iter().flatten())

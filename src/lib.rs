@@ -15,6 +15,7 @@ pub mod matrix;
 pub mod openai;
 pub mod ops;
 pub mod probes;
+pub mod progress;
 pub mod prompt;
 pub mod quant;
 pub mod replay;

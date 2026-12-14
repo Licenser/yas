@@ -1,10 +1,12 @@
 use super::stream::{ALIGN, Sizes};
-use super::{Plan, ReadError, Readers};
+use super::{Plan, ReadError, Readers, Reading};
 use crate::deepseek41::fixture::Reference;
 use crate::gguf::GgmlType;
-use crate::gpu::{Gpu, GpuError};
+use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::matrix::Matrix;
+use crate::progress::{LoadProgress, Phase, Tally};
 use crate::weights::Weights;
+use proptest::prelude::*;
 use std::sync::LazyLock;
 
 /// The GPU with the most memory, shared by the tests of this process.
@@ -54,7 +56,7 @@ fn read_to_their_places(sizes: Sizes, readers: Readers) {
             _ => plan.gpu(&GPU, *m).unwrap(),
         })
         .collect();
-    let mut placed = plan.read_with(sizes, readers).unwrap();
+    let mut placed = plan.read_with(sizes, readers.into()).unwrap();
     for (i, (m, name)) in matrices.iter().zip(names).enumerate().rev() {
         let weights = placed.take(planned[i]);
         let (cols, rows) = (m.cols(), m.rows());
@@ -127,4 +129,63 @@ fn planned_weights_are_taken_once() {
     let mut placed = plan.read(Readers::default()).unwrap();
     placed.take(planned);
     placed.take(planned);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(8))]
+
+    /// However the reads split the matrices and whichever go where, a read tells its progress each
+    /// byte once it is in place, those in memory and those on the GPU apart, and that it locks the
+    /// memory for the GPU last.
+    #[test]
+    fn a_read_tells_each_byte_it_places(
+        chunks in 1..=4usize,
+        gap in 0..=1usize,
+        readers in 1..=3usize,
+        on_gpu in proptest::array::uniform4(any::<bool>()),
+    ) {
+        let tiny = Reference::open("tiny.gguf");
+        let names = [
+            "blk.0.attn_q_a.weight",
+            "blk.1.ffn_down_shexp.weight",
+            "output.weight",
+            "blk.2.attn_kv.weight",
+        ];
+        let matrices = names.map(|name| tiny.matrix(name));
+        let mut plan = Plan::new(tiny.gguf());
+        for (m, &gpu) in matrices.iter().zip(&on_gpu) {
+            if gpu {
+                plan.gpu(&GPU, *m).unwrap();
+            } else {
+                plan.memory(*m);
+            }
+        }
+        let progress = LoadProgress::default();
+        let sizes = Sizes {
+            chunk: chunks * ALIGN,
+            gap: gap * ALIGN,
+        };
+        let readers = Readers(readers.try_into().unwrap());
+        let reading = Reading {
+            readers,
+            progress: Some(&progress),
+        };
+        plan.read_with(sizes, reading).unwrap();
+        let placed = |gpu: bool| {
+            let bytes = (matrices.iter().zip(&on_gpu))
+                .filter(|&(_, &on)| on == gpu)
+                .map(|(m, _)| m.bytes().len());
+            let bytes = Bytes(bytes.sum());
+            Tally {
+                done: bytes,
+                total: bytes,
+            }
+        };
+        let told = progress.snapshot();
+        prop_assert_eq!(told.memory, placed(false));
+        prop_assert_eq!(told.gpus, placed(true));
+        let locks = on_gpu.contains(&true) && on_gpu.contains(&false);
+        let last = if locks { Phase::Locking } else { Phase::Reading };
+        prop_assert_eq!(told.phase, last);
+    }
 }
