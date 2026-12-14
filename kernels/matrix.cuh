@@ -615,6 +615,40 @@ extern "C" __global__ void FOUR_BLOCKS matrix_iq3_s(const BlockIQ3_S* w, const f
         row, x, out, rows, cols, tokens);
 }
 
+// 256 values: a scale, per 8 the low byte of a 10-bit grid index and a byte of signs, per 32 the
+// indices' top bits and two 4-bit sub-scales.
+struct BlockIQ2_S {
+    __half d;
+    uint8_t qs[32];
+    uint8_t signs[32];
+    uint8_t qh[8];
+    uint8_t scales[8];
+};
+static_assert(sizeof(BlockIQ2_S) == 82, "an IQ2_S block is 82 bytes");
+
+// IQ2_S's grid, filled from ggml's `iq2s_grid` when the host loads the module.
+__device__ uint64_t iq2s_grid[1024];
+
+extern "C" __global__ void FOUR_BLOCKS matrix_iq2_s(const BlockIQ2_S* w, const float* x, float* out, int rows,
+                                                    int cols, int tokens) {
+    const int row = warp_row();
+    if (row >= rows) {
+        return;
+    }
+    const BlockIQ2_S* blocks = w + static_cast<size_t>(row) * (cols / 256);
+    products<8>(
+        [=](int col, float (&run)[8]) {
+            const BlockIQ2_S& block = blocks[col / 256];
+            const int v = col % 256, sub = v / 32, eighth = (v % 32) / 8;
+            const uint8_t scales = block.scales[sub];
+            const int nibble = eighth < 2 ? scales & 0xF : scales >> 4;
+            const float scale = __half2float(block.d) * (0.5f + nibble) * 0.25f;
+            const int index = block.qs[4 * sub + eighth] | ((block.qh[sub] << (8 - 2 * eighth)) & 0x300);
+            signed_grid(scale, iq2s_grid[index], block.signs[4 * sub + eighth], run);
+        },
+        row, x, out, rows, cols, tokens);
+}
+
 // Int8 products of a chunk's tokens on the tensor cores, for GPUs of compute capability 8 and later.
 
 // Bytes of a token's row of int8 values: `cols` values, then a scale and a sum for each 32 of them.
@@ -1368,6 +1402,100 @@ struct Iq3SLevels {
     }
 };
 
+// Eight f16 grid values times `k`, exact in f16, negated where their bits of `signs` are set, times `scale`,
+// as four pairs.
+__device__ __forceinline__ void byte_signed_halves(uint4 grid, __half2 k, __half2 scale, uint32_t signs,
+                                                   uint32_t* h) {
+    const uint32_t g[4] = {grid.x, grid.y, grid.z, grid.w};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const __half2 product = __hmul2(*reinterpret_cast<const __half2*>(&g[j]), k);
+        const uint32_t negated = *reinterpret_cast<const uint32_t*>(&product) ^
+                                 (((signs >> (2 * j)) & 1) << 15) ^ (((signs >> (2 * j + 1)) & 1) << 31);
+        const __half2 value = __hmul2(*reinterpret_cast<const __half2*>(&negated), scale);
+        h[j] = *reinterpret_cast<const uint32_t*>(&value);
+    }
+}
+
+struct Iq2SLevels {
+    using Block = BlockIQ2_S;
+    static constexpr int VALUES = 256;
+    static constexpr int SCALE = 16;
+    static constexpr bool MINIMUMS = false;
+    static constexpr int STAGED = 0;
+    // Eight rows a block share one staging of the token.
+    static constexpr int ROWS = 8;
+    // Decodes straight to f16 from the grid as f16 in shared memory, which `fill` writes: its 16 KB bring the
+    // 128-token f16 kernel to the full 48 KB of static shared memory.
+    using Entry = uint4;
+    static constexpr int ENTRIES = 1024;
+    __device__ static void fill(Entry* table) { half_grid<ENTRIES>(iq2s_grid, table); }
+    // The 32 values of a row's blocks `bytes` from `col` as f16 pairs: d (2s + 1) / 8 times signed grid values.
+    __device__ static void decode_halves(const uint8_t* bytes, int col, const Entry* table, uint32_t (&h)[16]) {
+        const Block& block = reinterpret_cast<const Block*>(bytes)[col / 256];
+        const int sub = (col % 256) / 32;
+        const uint32_t indices = two_words(reinterpret_cast<const uint16_t*>(block.qs + 4 * sub));
+        const uint32_t signs = two_words(reinterpret_cast<const uint16_t*>(block.signs + 4 * sub));
+        const uint32_t high = block.qh[sub], nibbles = block.scales[sub];
+        const __half2 scale = __half2half2(block.d);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const __half2 k = __float2half2_rn(0.125f * (2 * ((nibbles >> (4 * (i / 2))) & 0xF) + 1));
+            const uint32_t index = ((indices >> (8 * i)) & 0xFF) | ((high >> (2 * i)) & 3) << 8;
+            byte_signed_halves(table[index], k, scale, signs >> (8 * i), h + 4 * i);
+        }
+    }
+    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[4], float (&)[4]) {
+        const Block& block = blocks[col / 256];
+        const int sub = (col % 256) / 32;
+        // The two sub-blocks' bytes in 16-bit words, as blocks are 2-aligned.
+        const uint16_t* indices = reinterpret_cast<const uint16_t*>(block.qs + 4 * sub);
+        const uint16_t* signs = reinterpret_cast<const uint16_t*>(block.signs + 4 * sub);
+        const uint32_t high = *reinterpret_cast<const uint16_t*>(block.qh + sub);
+        const uint32_t nibbles = *reinterpret_cast<const uint16_t*>(block.scales + sub);
+        const float scale = __half2float(block.d) * 0.25f;
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            d[g] = scale * (0.5f + ((nibbles >> (4 * g)) & 0xF));
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t index = ((indices[i / 2] >> (8 * (i % 2))) & 0xFF) | ((high >> (2 * i)) & 3) << 8;
+            const uint64_t grid = iq2s_grid[index];
+            const uint32_t sign = (signs[i / 2] >> (8 * (i % 2))) & 0xFF;
+            q[2 * i] = signed_bytes(static_cast<uint32_t>(grid), sign & 0xF);
+            q[2 * i + 1] = signed_bytes(static_cast<uint32_t>(grid >> 32), sign >> 4);
+        }
+    }
+    // The dot products of each 16 levels from `col` with the token's levels `x`, and their scales.
+    __device__ static void dots(const Block* blocks, int col, const int (&x)[16], int (&dot)[4], float (&d)[4]) {
+        const Block& block = blocks[col / 256];
+        const int sub = (col % 256) / 32;
+        const uint16_t* indices = reinterpret_cast<const uint16_t*>(block.qs + 4 * sub);
+        const uint16_t* signs = reinterpret_cast<const uint16_t*>(block.signs + 4 * sub);
+        const uint32_t high = *reinterpret_cast<const uint16_t*>(block.qh + sub);
+        const uint32_t nibbles = *reinterpret_cast<const uint16_t*>(block.scales + sub);
+        const float scale = __half2float(block.d) * 0.25f;
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            d[g] = scale * (0.5f + ((nibbles >> (4 * g)) & 0xF));
+        }
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            int acc = 0;
+#pragma unroll
+            for (int i = 2 * h; i < 2 * h + 2; ++i) {
+                const uint32_t index = ((indices[i / 2] >> (8 * (i % 2))) & 0xFF) | ((high >> (2 * i)) & 3) << 8;
+                const uint64_t grid = iq2s_grid[index];
+                const uint32_t sign = (signs[i / 2] >> (8 * (i % 2))) & 0xFF;
+                acc = signed_dot(static_cast<uint32_t>(grid), sign & 0xF, x[2 * i], acc);
+                acc = signed_dot(static_cast<uint32_t>(grid >> 32), sign >> 4, x[2 * i + 1], acc);
+            }
+            dot[h] = acc;
+        }
+    }
+};
+
 // The widest token row the single-token int8 kernels stage in shared memory.
 constexpr int STAGED_COLS = 8192;
 
@@ -1622,6 +1750,7 @@ SINGLE_PRODUCTS(mxfp4, Mxfp4Levels)
 SINGLE_PRODUCTS(iq3_xxs, Iq3XxsLevels)
 SINGLE_PRODUCTS(iq1_s, Iq1SLevels)
 SINGLE_PRODUCTS(iq3_s, Iq3SLevels)
+SINGLE_PRODUCTS(iq2_s, Iq2SLevels)
 
 // The int8 kernels of several tokens on the tensor cores of `Arch`. Each tile of the grouped kernels is three ints:
 // the matrix of `matrices`, its first token and its count; token `i` reads int8 row `x_rows[i]` of `x`, or row `i`
