@@ -416,6 +416,14 @@ impl Shape {
     }
 }
 
+/// Shapes of tensors a test makes up.
+#[cfg(test)]
+impl From<Vec<u64>> for Shape {
+    fn from(dims: Vec<u64>) -> Self {
+        Self(dims)
+    }
+}
+
 /// A metadata value.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {

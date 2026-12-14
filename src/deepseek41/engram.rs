@@ -199,9 +199,8 @@ pub struct EngramWeights<'a> {
     pub table: Matrix<'a>,
     /// Turns a token's rows into a key per copy of the stream and a value the copies share.
     pub kv: Weights<'a>,
-    /// Weigh how well each copy matches its key, per value; only their product counts.
-    pub q: Vec<f32>,
-    pub k: Vec<f32>,
+    /// Weighs how well each copy matches its key, per copy and value.
+    pub gate: Vec<f32>,
 }
 
 /// One layer's engram.
@@ -209,7 +208,7 @@ pub struct EngramWeights<'a> {
 pub struct Engram<'a> {
     table: Matrix<'a>,
     kv: Weights<'a>,
-    /// The product of the two match weights, per copy and value.
+    /// How much each copy's match with its key counts, per copy and value.
     weight: Vec<f32>,
     /// `weight` on the GPU, copied there at first use.
     weight_on_gpu: OnceLock<Buffer<f32>>,
@@ -228,7 +227,7 @@ impl<'a> Engram<'a> {
     /// When the layer has no engram or the weights do not fit `config`'s sizes.
     #[must_use]
     pub fn new(weights: EngramWeights<'a>, config: &Config, layer: usize) -> Self {
-        let EngramWeights { table, kv, q, k } = weights;
+        let EngramWeights { table, kv, gate } = weights;
         let sizes = config.engram.as_ref().expect("a model with an engram");
         assert!(config.layers[layer].engram, "layer {layer} has no engram");
         let copies = config.hyper.copies;
@@ -236,9 +235,7 @@ impl<'a> Engram<'a> {
         let looked_up = (sizes.max_ngram - 1) * sizes.heads * sizes.head_dim;
         let kv_rows = (copies + 1) * config.dim;
         assert!(kv.cols() == looked_up && kv.rows() == kv_rows, "kv: {kv:?}");
-        assert_eq!(q.len(), copies * config.dim, "q");
-        assert_eq!(k.len(), copies * config.dim, "k");
-        let weight = q.into_iter().zip(k).map(|(q, k)| q * k).collect();
+        assert_eq!(gate.len(), copies * config.dim, "gate");
         #[expect(clippy::cast_precision_loss, reason = "model widths are small")]
         #[expect(
             clippy::cast_possible_truncation,
@@ -248,7 +245,7 @@ impl<'a> Engram<'a> {
         Self {
             table,
             kv,
-            weight,
+            weight: gate,
             weight_on_gpu: OnceLock::new(),
             index: config.layers[..layer].iter().filter(|l| l.engram).count(),
             copies,

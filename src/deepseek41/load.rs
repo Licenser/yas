@@ -6,12 +6,12 @@ mod tests;
 
 use crate::deepseek41::attention::{Attention, AttentionWeights};
 use crate::deepseek41::compressor::CompressorWeights;
-use crate::deepseek41::config::{self, Config};
+use crate::deepseek41::config::{self, Config, EngramSizes};
 use crate::deepseek41::engram::{Engram, EngramWeights, HashTables, NgramHash};
 use crate::deepseek41::hyper::HyperConnection;
 use crate::deepseek41::indexer::{IndexerWeights, KeyWeights};
 use crate::deepseek41::moe::{Expert, Moe, Router};
-use crate::gguf::{GgmlType, Gguf, TensorRef};
+use crate::gguf::{GgmlType, Gguf, Metadata, MetadataError, TensorRef};
 use crate::gpu::GpuError;
 use crate::matrix::{Matrix, MatrixError};
 use crate::weights::Weights;
@@ -20,8 +20,8 @@ use crate::weights::plan::ReadError;
 /// Why a model's weights cannot be read.
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {
-    #[error("the model has no tensor {0}")]
-    Missing(String),
+    #[error("the model has no tensor {}", .0.join(" or "))]
+    Missing(Vec<String>),
     #[error("tensor {name} is {found:?}, where the model's settings make it {expected:?}")]
     Shape {
         name: String,
@@ -54,8 +54,26 @@ pub enum LoadError {
     #[error("the engram's pad token {pad} is outside the vocabulary of {vocab}")]
     Pad { pad: u32, vocab: usize },
     #[error(transparent)]
+    Metadata(#[from] MetadataError),
+    #[error("metadata `{key}` holds {found} values, where the model's settings make it {expected}")]
+    Count {
+        key: String,
+        found: usize,
+        expected: usize,
+    },
+    #[error("metadata `{key}` holds {value} at {index}, where {expected}")]
+    Setting {
+        key: String,
+        index: usize,
+        value: u64,
+        expected: &'static str,
+    },
+    #[error(transparent)]
     Read(#[from] ReadError),
 }
+
+/// The tensor older conversions store the engram's token map in.
+const TOKEN_MAP: &str = "engram_token_map.weight";
 
 /// Finds a model's tensors by name.
 type Lookup<'a> = dyn Fn(&str) -> Option<TensorRef<'a>> + 'a;
@@ -70,6 +88,8 @@ pub enum Sublayer {
 /// Reads a model's layers, each tensor checked against the model's settings.
 pub struct Loader<'a> {
     tensor: Box<Lookup<'a>>,
+    /// The model's metadata, which holds the engram's hash tables in newer conversions.
+    metadata: &'a Metadata,
     config: Config,
 }
 
@@ -77,12 +97,16 @@ impl<'a> Loader<'a> {
     /// A loader of the model in `gguf`, which `config` describes.
     #[must_use]
     pub fn new(gguf: &'a Gguf, config: Config) -> Self {
-        Self::with_lookup(Box::new(|name| gguf.tensor(name)), config)
+        Self::with_lookup(Box::new(|name| gguf.tensor(name)), gguf.metadata(), config)
     }
 
-    /// A loader that finds tensors with `tensor`.
-    fn with_lookup(tensor: Box<Lookup<'a>>, config: Config) -> Self {
-        Self { tensor, config }
+    /// A loader that finds tensors with `tensor`, of the model `metadata` describes.
+    fn with_lookup(tensor: Box<Lookup<'a>>, metadata: &'a Metadata, config: Config) -> Self {
+        Self {
+            tensor,
+            metadata,
+            config,
+        }
     }
 
     /// How many tokens the model embeds.
@@ -308,32 +332,47 @@ impl<'a> Loader<'a> {
     ///
     /// # Errors
     ///
-    /// [`LoadError`] naming the tensor at fault.
+    /// [`LoadError`] naming the tensor or setting at fault.
     pub fn ngram_hash(&self) -> Result<Option<NgramHash>, LoadError> {
         let Some(sizes) = &self.config.engram else {
             return Ok(None);
         };
-        let layers = self.config.layers.iter().filter(|l| l.engram).count();
-        let cols = (sizes.max_ngram - 1) * sizes.heads;
         let vocab = self.vocab()?;
-        let ids = self.integers("engram_token_map.weight", &[vocab])?;
-        let token_map = ids.iter().enumerate().map(|(index, id)| {
-            u32::try_from(*id).map_err(|_| LoadError::Value {
-                name: "engram_token_map.weight".to_owned(),
-                index,
-                value: *id,
-                expected: "token ids are not negative",
-            })
-        });
-        let token_map = token_map.collect::<Result<Vec<u32>, _>>()?;
         if sizes.pad.0 as usize >= vocab {
             return Err(LoadError::Pad {
                 pad: sizes.pad.0,
                 vocab,
             });
         }
-        let tables = HashTables {
-            token_map,
+        // Older conversions store the hash tables as tensors, newer ones as settings.
+        let tables = if (self.tensor)(TOKEN_MAP).is_some() {
+            self.hash_tensors(sizes, vocab)?
+        } else {
+            self.hash_settings(sizes, vocab)?
+        };
+        Ok(Some(NgramHash::new(tables, sizes)))
+    }
+
+    /// How many layers have an engram, and each one's hash columns, per n-gram length and head.
+    fn hash_layout(&self, sizes: &EngramSizes) -> (usize, usize) {
+        let layers = self.config.layers.iter().filter(|l| l.engram).count();
+        (layers, (sizes.max_ngram - 1) * sizes.heads)
+    }
+
+    /// The hash tables as older conversions store them, as tensors.
+    fn hash_tensors(&self, sizes: &EngramSizes, vocab: usize) -> Result<HashTables, LoadError> {
+        let (layers, cols) = self.hash_layout(sizes);
+        let ids = self.integers(TOKEN_MAP, &[vocab])?;
+        let token_map = ids.iter().enumerate().map(|(index, id)| {
+            u32::try_from(*id).map_err(|_| LoadError::Value {
+                name: TOKEN_MAP.to_owned(),
+                index,
+                value: *id,
+                expected: "token ids are not negative",
+            })
+        });
+        Ok(HashTables {
+            token_map: token_map.collect::<Result<Vec<u32>, _>>()?,
             multipliers: self.integers("engram_multipliers.weight", &[sizes.max_ngram, layers])?,
             primes: self.bounded(
                 "engram_primes.weight",
@@ -347,8 +386,71 @@ impl<'a> Loader<'a> {
                 0,
                 "first rows are not negative",
             )?,
-        };
-        Ok(Some(NgramHash::new(tables, sizes)))
+        })
+    }
+
+    /// The hash tables as newer conversions store them, as settings whose offsets run on through
+    /// one table of every layer's rows; each layer's offsets here count from its own first row.
+    fn hash_settings(&self, sizes: &EngramSizes, vocab: usize) -> Result<HashTables, LoadError> {
+        let (layers, cols) = self.hash_layout(sizes);
+        let mut offsets: Vec<i64> = self.hash_setting(
+            "ple.head_offsets",
+            cols * layers,
+            0,
+            "first rows fit in i64",
+        )?;
+        for layer in offsets.chunks_exact_mut(cols) {
+            let first = layer.iter().copied().min().unwrap_or(0);
+            for offset in layer {
+                *offset -= first;
+            }
+        }
+        Ok(HashTables {
+            token_map: self.hash_setting("engram.token_map", vocab, 0, "token ids fit in u32")?,
+            multipliers: self.hash_setting(
+                "ple.layer_multipliers",
+                sizes.max_ngram * layers,
+                0,
+                "multipliers fit in i64",
+            )?,
+            primes: self.hash_setting(
+                "ple.head_vocab_sizes",
+                cols * layers,
+                1,
+                "bucket counts are positive and fit in i64",
+            )?,
+            offsets,
+        })
+    }
+
+    /// Setting `name` of the engram's hash tables: `count` integers, each at least `least` and in
+    /// `T`'s range.
+    fn hash_setting<T: TryFrom<u64>>(
+        &self,
+        name: &str,
+        count: usize,
+        least: u64,
+        rule: &'static str,
+    ) -> Result<Vec<T>, LoadError> {
+        let key = format!("deepseek41.{name}");
+        let values = self.metadata.u64s(&key)?;
+        if values.len() != count {
+            return Err(LoadError::Count {
+                key,
+                found: values.len(),
+                expected: count,
+            });
+        }
+        let checked = values.iter().enumerate().map(|(index, &value)| {
+            let fits = (value >= least).then(|| T::try_from(value).ok()).flatten();
+            fits.ok_or_else(|| LoadError::Setting {
+                key: key.clone(),
+                index,
+                value,
+                expected: rule,
+            })
+        });
+        checked.collect()
     }
 
     /// Layer `layer`'s engram, whose table must hold every row `ngrams` hashes to, when the layer
@@ -392,17 +494,41 @@ impl<'a> Loader<'a> {
         let rows = count(dims[1]);
         let copies = config.hyper.copies;
         let looked_up = (sizes.max_ngram - 1) * sizes.heads * sizes.head_dim;
+        let kv = self.first(&[name("kv"), name("wkv")])?;
         let weights = EngramWeights {
             table: self.matrix(&table, sizes.head_dim, rows)?,
-            kv: self.weights(&name("wkv"), looked_up, (copies + 1) * config.dim)?,
-            q: self.floats(&name("q"), &[config.dim, copies])?,
-            k: self.floats(&name("k"), &[config.dim, copies])?,
+            kv: self.weights(&kv, looked_up, (copies + 1) * config.dim)?,
+            gate: self.engram_gate(layer)?,
         };
         Ok(Some(Engram::new(weights, config, layer)))
     }
 
+    /// Layer `layer`'s engram gate weights: one tensor in newer conversions, the product of two
+    /// in older ones.
+    fn engram_gate(&self, layer: usize) -> Result<Vec<f32>, LoadError> {
+        let name = |part: &str| format!("blk.{layer}.engram_{part}.weight");
+        let shape = [self.config.dim, self.config.hyper.copies];
+        let gate = name("gate");
+        if self.first(&[gate.clone(), name("q")])? == gate {
+            return self.floats(&gate, &shape);
+        }
+        let (q, k) = (
+            self.floats(&name("q"), &shape)?,
+            self.floats(&name("k"), &shape)?,
+        );
+        Ok(q.into_iter().zip(k).map(|(q, k)| q * k).collect())
+    }
+
     fn get(&self, name: &str) -> Result<TensorRef<'a>, LoadError> {
-        (self.tensor)(name).ok_or_else(|| LoadError::Missing(name.to_owned()))
+        (self.tensor)(name).ok_or_else(|| LoadError::Missing(vec![name.to_owned()]))
+    }
+
+    /// The first of `names`, each a name the same tensor may be stored under, that the model has.
+    fn first(&self, names: &[String]) -> Result<String, LoadError> {
+        let found = names.iter().find(|name| (self.tensor)(name).is_some());
+        found
+            .cloned()
+            .ok_or_else(|| LoadError::Missing(names.to_vec()))
     }
 
     /// Tensor `name`, whose dimensions, innermost first, must be `expected`.
@@ -429,8 +555,9 @@ impl<'a> Loader<'a> {
         Ok(Weights::Mapped(self.matrix(name, cols, rows)?))
     }
 
-    /// The `count` matrices stacked in `name`, which the model multiplies with, still in the
-    /// model's file.
+    /// The `count` matrices of `rows` rows in `name`, which the model multiplies with, still in
+    /// the model's file: stacked, or one after another in one matrix as newer conversions store
+    /// them.
     fn stacked_weights(
         &self,
         name: &str,
@@ -438,7 +565,13 @@ impl<'a> Loader<'a> {
         rows: usize,
         count: usize,
     ) -> Result<Vec<Weights<'a>>, LoadError> {
-        let matrices = self.stack(name, cols, rows, count)?;
+        let tensor = match self.get(name)?.shape.dims().len() {
+            2 => self.shaped(name, &[cols, rows * count])?,
+            _ => self.shaped(name, &[cols, rows, count])?,
+        };
+        let dims = [cols, rows, count].map(width);
+        let matrices =
+            Matrix::stack(tensor.kind, &dims, tensor.bytes).map_err(undecodable(name))?;
         Ok(matrices.into_iter().map(Weights::Mapped).collect())
     }
 

@@ -1,9 +1,10 @@
 use super::{LoadError, Loader, Sublayer};
 use crate::deepseek41::config::Config;
-use crate::deepseek41::engram::NgramHash;
+use crate::deepseek41::engram::{Lookback, NgramHash};
 use crate::deepseek41::fixture::Reference;
-use crate::gguf::{GgmlType, TensorRef};
+use crate::gguf::{GgmlType, Metadata, MetadataError, Shape, TensorRef, Value};
 use crate::tokens::TokenId;
+use crate::weights::{Weights, read_in};
 use proptest::prelude::*;
 
 /// How many of the weights `shown` by `Debug` are on a GPU, and how many on the host.
@@ -26,7 +27,304 @@ fn swapped<'a>(
         Some((_, tensor)) => *tensor,
         None => gguf.tensor(name),
     };
-    Loader::with_lookup(Box::new(lookup), config)
+    Loader::with_lookup(Box::new(lookup), gguf.metadata(), config)
+}
+
+/// The integers of tensor `name`.
+fn integers(tiny: &Reference, name: &str) -> Vec<i64> {
+    let tensor = tiny.gguf().tensor(name).unwrap();
+    if tensor.kind == GgmlType::I32 {
+        return tiny.ints(name).into_iter().map(i64::from).collect();
+    }
+    let (values, _) = tensor.bytes.as_chunks::<8>();
+    values.iter().map(|b| i64::from_le_bytes(*b)).collect()
+}
+
+/// The values of the 2-D tensor `name`, innermost dimension first.
+fn values(tiny: &Reference, name: &str) -> Vec<f32> {
+    let matrix = tiny.matrix(name);
+    let mut values = vec![0.0; matrix.rows() * matrix.cols()];
+    for (row, out) in values.chunks_exact_mut(matrix.cols()).enumerate() {
+        matrix.row(row, out);
+    }
+    values
+}
+
+/// The tensors only older conversions store.
+const OLDER_ONLY: [&str; 7] = [
+    "engram_token_map.weight",
+    "engram_multipliers.weight",
+    "engram_primes.weight",
+    "engram_offsets.weight",
+    ".engram_q.weight",
+    ".engram_k.weight",
+    ".engram_wkv.weight",
+];
+
+/// The tiny model as newer conversions store it: the hash tables as settings, each engram layer's
+/// rows running on after the rows of the layers before it, the engram's match weights as their
+/// product, its kv matrix under its newer name, and each output projection's groups as one matrix.
+struct Newer {
+    settings: Vec<(String, Value)>,
+    /// Per engram layer, the name of its gate and the gate's f32 bytes.
+    gates: Vec<(String, Vec<u8>)>,
+    /// The output projection's groups, one after another.
+    flat: Shape,
+}
+
+impl Newer {
+    fn of(tiny: &Reference) -> Self {
+        let config = tiny.config();
+        let sizes = config.engram.as_ref().unwrap();
+        let cols = (sizes.max_ngram - 1) * sizes.heads;
+        let longs = |values: &[i64]| {
+            let longs = values
+                .iter()
+                .map(|n| Value::U64(u64::try_from(*n).unwrap()));
+            Value::Array(longs.collect())
+        };
+        let primes = integers(tiny, "engram_primes.weight");
+        let offsets = integers(tiny, "engram_offsets.weight");
+        let running: Vec<i64> = (offsets.iter().enumerate())
+            .map(|(i, offset)| offset + primes[..i / cols * cols].iter().sum::<i64>())
+            .collect();
+        let map = tiny
+            .ints("engram_token_map.weight")
+            .into_iter()
+            .map(Value::I32);
+        let settings = [
+            ("engram.token_map", Value::Array(map.collect())),
+            (
+                "ple.layer_multipliers",
+                longs(&integers(tiny, "engram_multipliers.weight")),
+            ),
+            ("ple.head_vocab_sizes", longs(&primes)),
+            ("ple.head_offsets", longs(&running)),
+        ];
+        let gates = (0..config.layers.len())
+            .filter(|&layer| config.layers[layer].engram)
+            .map(|layer| {
+                let factor =
+                    |part: &str| values(tiny, &format!("blk.{layer}.engram_{part}.weight"));
+                let gate = factor("q").into_iter().zip(factor("k")).map(|(q, k)| q * k);
+                let bytes = gate.flat_map(f32::to_le_bytes).collect();
+                (format!("blk.{layer}.engram_gate.weight"), bytes)
+            })
+            .collect();
+        let attention = &config.attention;
+        let flat = Shape::from(vec![
+            u64::try_from(attention.heads * attention.head_dim / attention.out_groups).unwrap(),
+            u64::try_from(attention.out_rank * attention.out_groups).unwrap(),
+        ]);
+        Self {
+            settings: (settings.into_iter())
+                .map(|(key, value)| (format!("deepseek41.{key}"), value))
+                .collect(),
+            gates,
+            flat,
+        }
+    }
+
+    fn metadata(&self) -> Metadata {
+        self.settings.iter().cloned().collect()
+    }
+
+    /// The settings, with `key` set to `value`; `None` removes it.
+    fn changed(&self, key: &str, value: Option<Value>) -> Metadata {
+        let key = format!("deepseek41.{key}");
+        let mut settings: Vec<_> = (self.settings.iter())
+            .filter(|(k, _)| *k != key)
+            .cloned()
+            .collect();
+        settings.extend(value.map(|value| (key, value)));
+        settings.into_iter().collect()
+    }
+
+    /// A loader of the tiny model in the newer layout, with `settings`.
+    fn loader<'a>(&'a self, tiny: &'a Reference, settings: &'a Metadata) -> Loader<'a> {
+        let gguf = tiny.gguf();
+        let lookup = move |name: &str| {
+            if OLDER_ONLY.iter().any(|only| name.ends_with(only)) {
+                return None;
+            }
+            if let Some(layer) = name.strip_suffix(".engram_kv.weight") {
+                return gguf.tensor(&format!("{layer}.engram_wkv.weight"));
+            }
+            if let Some((_, bytes)) = self.gates.iter().find(|(gate, _)| gate == name) {
+                let q = gguf.tensor(&name.replace("engram_gate", "engram_q"))?;
+                return Some(TensorRef {
+                    kind: GgmlType::F32,
+                    shape: q.shape,
+                    bytes,
+                });
+            }
+            let tensor = gguf.tensor(name)?;
+            if name.ends_with(".attn_output_a.weight") {
+                return Some(TensorRef {
+                    shape: &self.flat,
+                    ..tensor
+                });
+            }
+            Some(tensor)
+        };
+        Loader::with_lookup(Box::new(lookup), settings, tiny.config())
+    }
+}
+
+#[test]
+fn the_hash_tables_read_alike_from_settings_and_from_tensors() {
+    let tiny = Reference::open("tiny.gguf");
+    let newer = Newer::of(&tiny);
+    let settings = newer.metadata();
+    let older = Loader::new(tiny.gguf(), tiny.config()).ngram_hash();
+    let from_settings = newer.loader(&tiny, &settings).ngram_hash();
+    assert_eq!(
+        format!("{:?}", from_settings.unwrap().unwrap()),
+        format!("{:?}", older.unwrap().unwrap())
+    );
+}
+
+#[test]
+fn every_layer_of_the_newer_layout_loads_as_the_older() {
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    let newer = Newer::of(&tiny);
+    let settings = newer.metadata();
+    let (older, newer) = (
+        Loader::new(tiny.gguf(), config.clone()),
+        newer.loader(&tiny, &settings),
+    );
+    let ngrams = older.ngram_hash().unwrap().unwrap();
+    let hashes = ngrams.hash(
+        &[TokenId(5), TokenId(7), TokenId(11)],
+        &mut Lookback::default(),
+    );
+    for layer in 0..config.layers.len() {
+        newer.attention(layer).unwrap();
+        newer.moe(layer).unwrap();
+        // Each group of the output projection is the same rows of the same bytes.
+        let sizes = &config.attention;
+        let width = sizes.heads * sizes.head_dim / sizes.out_groups;
+        let groups = |loader: &Loader| {
+            let name = format!("blk.{layer}.attn_output_a.weight");
+            let groups = loader.stacked_weights(&name, width, sizes.out_rank, sizes.out_groups);
+            let shown = groups.unwrap().into_iter().map(|weights| match weights {
+                Weights::Mapped(m) => (m.kind(), m.rows(), m.cols(), m.bytes().as_ptr_range()),
+                other => panic!("{other:?}"),
+            });
+            shown.collect::<Vec<_>>()
+        };
+        assert_eq!(groups(&newer), groups(&older), "layer {layer}");
+        let (Some(mut a), Some(mut b)) = (
+            older.engram(layer, &ngrams).unwrap(),
+            newer.engram(layer, &ngrams).unwrap(),
+        ) else {
+            assert!(!config.layers[layer].engram, "layer {layer}");
+            continue;
+        };
+        read_in(tiny.gguf(), [a.weights_mut(), b.weights_mut()].into_iter()).unwrap();
+        let width = config.hyper.copies * config.dim;
+        let stream: Vec<f32> = (0..3 * width)
+            .map(|i| (f32::from(u16::try_from(i).unwrap()) * 0.37).sin())
+            .collect();
+        let (mut sa, mut sb) = (stream.clone(), stream);
+        a.apply(&hashes, &mut sa);
+        b.apply(&hashes, &mut sb);
+        let bits = |s: &[f32]| s.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&sb), bits(&sa), "layer {layer}");
+    }
+}
+
+#[test]
+fn a_hash_setting_of_the_wrong_length_is_named() {
+    let tiny = Reference::open("tiny.gguf");
+    let newer = Newer::of(&tiny);
+    for key in [
+        "engram.token_map",
+        "ple.layer_multipliers",
+        "ple.head_vocab_sizes",
+        "ple.head_offsets",
+    ] {
+        let full = format!("deepseek41.{key}");
+        let (_, Value::Array(values)) = newer.settings.iter().find(|(k, _)| *k == full).unwrap()
+        else {
+            panic!("{key}");
+        };
+        let shorter = Value::Array(values[1..].to_vec());
+        let settings = newer.changed(key, Some(shorter));
+        let error = newer.loader(&tiny, &settings).ngram_hash().unwrap_err();
+        let LoadError::Count {
+            key: at,
+            found,
+            expected,
+        } = &error
+        else {
+            panic!("{key}: {error}");
+        };
+        assert_eq!(
+            (at.as_str(), *found, *expected),
+            (full.as_str(), values.len() - 1, values.len())
+        );
+        let settings = newer.changed(key, None);
+        let error = newer.loader(&tiny, &settings).ngram_hash().unwrap_err();
+        assert!(
+            matches!(&error, LoadError::Metadata(MetadataError::Missing { key }) if *key == full),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn hash_setting_values_out_of_range_are_named() {
+    let tiny = Reference::open("tiny.gguf");
+    let newer = Newer::of(&tiny);
+    let cases = [
+        ("ple.head_vocab_sizes", 3, 0),
+        ("ple.layer_multipliers", 1, u64::MAX),
+        ("ple.head_offsets", 2, u64::MAX),
+    ];
+    for (key, index, value) in cases {
+        let full = format!("deepseek41.{key}");
+        let (_, Value::Array(values)) = newer.settings.iter().find(|(k, _)| *k == full).unwrap()
+        else {
+            panic!("{key}");
+        };
+        let mut values = values.clone();
+        values[index] = Value::U64(value);
+        let settings = newer.changed(key, Some(Value::Array(values)));
+        let error = newer.loader(&tiny, &settings).ngram_hash().unwrap_err();
+        let LoadError::Setting {
+            key: at,
+            index: found,
+            value: held,
+            ..
+        } = &error
+        else {
+            panic!("{key}: {error}");
+        };
+        assert_eq!((at.as_str(), *found, *held), (full.as_str(), index, value));
+    }
+}
+
+#[test]
+fn a_tensor_missing_under_both_names_is_named_by_both() {
+    let tiny = Reference::open("tiny.gguf");
+    let ngrams = Loader::new(tiny.gguf(), tiny.config())
+        .ngram_hash()
+        .unwrap()
+        .unwrap();
+    let swaps = [
+        ("blk.1.engram_wkv.weight", None),
+        ("blk.4.engram_q.weight", None),
+    ];
+    let loader = swapped(&tiny, tiny.config(), &swaps);
+    for (layer, want) in [
+        (1, "blk.1.engram_kv.weight or blk.1.engram_wkv.weight"),
+        (4, "blk.4.engram_gate.weight or blk.4.engram_q.weight"),
+    ] {
+        let error = loader.engram(layer, &ngrams).unwrap_err();
+        assert_eq!(error.to_string(), format!("the model has no tensor {want}"));
+    }
 }
 
 #[test]
@@ -57,7 +355,7 @@ fn a_missing_tensor_is_named() {
     let error = swapped(&tiny, tiny.config(), &swaps)
         .attention(2)
         .unwrap_err();
-    assert!(matches!(&error, LoadError::Missing(missing) if missing == name));
+    assert!(matches!(&error, LoadError::Missing(missing) if *missing == [name]));
     assert_eq!(error.to_string(), format!("the model has no tensor {name}"));
 }
 
@@ -71,10 +369,15 @@ fn a_misshapen_tensor_is_named() {
         .ngram_hash()
         .unwrap()
         .unwrap();
-    let cases: [(&str, &str, Load); 3] = [
+    let cases: [(&str, &str, Load); 4] = [
         ("blk.0.attn_q_a.weight", "blk.0.attn_q_b.weight", |l, _| {
             l.attention(0).map(drop)
         }),
+        (
+            "blk.0.attn_output_a.weight",
+            "blk.0.attn_q_a.weight",
+            |l, _| l.attention(0).map(drop),
+        ),
         ("token_embd.weight", "output_norm.weight", |l, _| {
             l.embedding().map(drop)
         }),
