@@ -333,6 +333,7 @@ impl<'a> Model<'a> {
                 shared: [gate?, up_shared?, down?],
                 shared_gate: up(tensors.floats(&name("ffn_gate_inp_shexp.weight"), &[dim])?)?,
                 used: m.used,
+                bias: gpu.zeros(m.experts)?,
                 picked: None,
             },
         };

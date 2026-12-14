@@ -15,6 +15,8 @@ pub struct Moe<'a> {
     pub(crate) shared: [Weights<'a>; 3],
     pub(crate) shared_gate: Buffer<f32>,
     pub(crate) used: usize,
+    /// Zeros, the router's bias.
+    pub(crate) bias: Buffer<f32>,
     /// The experts in tables on the GPU, where it multiplies a single token with them in int8.
     pub(crate) picked: Option<Picked>,
 }
@@ -25,6 +27,8 @@ pub struct Picked {
     tables: [MatrixTable; 3],
     /// The picks in their order, for `add_picks`.
     order: Buffer<u32>,
+    /// A one, the weight of a single token's shared expert.
+    one: Buffer<f32>,
 }
 
 impl Picked {
@@ -51,6 +55,7 @@ impl Picked {
                 gpu.matrix_table(downs)?,
             ],
             order: gpu.upload(&order)?,
+            one: gpu.upload(&[1.0_f32])?,
         }))
     }
 }
@@ -70,14 +75,16 @@ impl Moe<'_> {
         let dim = self.router.cols();
         let tokens = x.len() / dim;
         let logits = self.router.apply_on_gpu(gpu, x)?;
-        let bias = gpu.zeros(self.router.rows())?;
         let rows = &kernels.rows;
-        let (ids, weights) = rows.route(&logits, &bias, self.used, true, 1.0, Score::Softmax)?;
-        let mut out = self.shared(kernels, x)?;
+        let (ids, weights) =
+            rows.route(&logits, &self.bias, self.used, true, 1.0, Score::Softmax)?;
         if let (1, Some(picked)) = (tokens, &self.picked) {
-            Self::picked_on_gpu(kernels, x, picked, &ids, &weights, &mut out)?;
+            let rounded = gpu.rounded_to_int8(x, dim)?;
+            let mut out = self.shared_single(kernels, x, &rounded, picked)?;
+            Self::picked_on_gpu(kernels, &rounded, picked, &ids, &weights, &mut out)?;
             return Ok(out);
         }
+        let mut out = self.shared(kernels, x)?;
         let (ids, weights) = (gpu.download(&ids)?, gpu.download(&weights)?);
         let mut picks: Vec<Pick> = (ids.iter().zip(&weights).enumerate())
             .map(|(i, (&id, &w))| (id as usize, i / self.used, w))
@@ -108,6 +115,48 @@ impl Moe<'_> {
         Ok(out)
     }
 
+    /// A single token's shared expert's output, gated, from its int8 row `rounded`: the gate and
+    /// up matrices in one launch where they share a type and shape.
+    fn shared_single(
+        &self,
+        kernels: &Kernels,
+        x: &CudaSlice<f32>,
+        rounded: &CudaSlice<u8>,
+        picked: &Picked,
+    ) -> Result<Buffer<f32>, GpuError> {
+        let gpu = kernels.gpu;
+        let [Some(gate), Some(up), Some(down)] = self.shared.each_ref().map(|w| w.matrix_on(gpu))
+        else {
+            return self.shared(kernels, x);
+        };
+        if !(gpu.multiplies_singles(&[gate, up]) && gpu.multiplies_singles(&[down])) {
+            return self.shared(kernels, x);
+        }
+        let hidden = gate.rows();
+        // SAFETY: each launch below writes every value of its output before the next reads it.
+        let (mut both, mut hidden_rounded, mut shared) = unsafe {
+            (
+                gpu.unwritten::<f32>(2 * hidden)?,
+                gpu.unwritten::<u8>(int8_row_bytes(hidden))?,
+                gpu.unwritten::<f32>(down.rows())?,
+            )
+        };
+        gpu.single_int8_products(&[gate, up], rounded, 0, &mut both)?;
+        let (mut gates, ups) = both.split_at_mut(hidden);
+        kernels
+            .rows
+            .activate(&mut gates, &ups.as_view(), &picked.one.slice(..), 0.0)?;
+        gpu.round_to_int8(
+            &both.slice(..hidden),
+            hidden,
+            &mut hidden_rounded.slice_mut(..),
+        )?;
+        gpu.single_int8_products(&[down], &hidden_rounded, 0, &mut shared)?;
+        let mut out = gpu.zeros(shared.len())?;
+        kernels.add_gated(&mut out, &shared, x, &self.shared_gate)?;
+        Ok(out)
+    }
+
     fn matrices<'m>(&'m self, gpu: &Gpu, expert: usize) -> [&'m GpuMatrix; 3] {
         self.experts[expert]
             .each_ref()
@@ -118,7 +167,7 @@ impl Moe<'_> {
     /// `weights`, all on the GPU.
     fn picked_on_gpu(
         kernels: &Kernels,
-        x: &CudaSlice<f32>,
+        rounded: &CudaSlice<u8>,
         picked: &Picked,
         ids: &CudaSlice<u32>,
         weights: &CudaSlice<f32>,
@@ -126,8 +175,8 @@ impl Moe<'_> {
     ) -> Result<(), GpuError> {
         let gpu = kernels.gpu;
         let [gates, ups, downs] = &picked.tables;
-        let (count, hidden, dim) = (ids.len(), gates.rows(), x.len());
-        let rounded = gpu.rounded_to_int8(x, dim)?;
+        let (count, hidden) = (ids.len(), gates.rows());
+        let dim = out.len();
         // SAFETY: the products write every float before the activation reads it.
         let (mut gate, mut up) = unsafe {
             (
@@ -135,8 +184,8 @@ impl Moe<'_> {
                 gpu.unwritten::<f32>(count * hidden)?,
             )
         };
-        gpu.picked_int8_products(gates, ids, &rounded, 0, &mut gate)?;
-        gpu.picked_int8_products(ups, ids, &rounded, 0, &mut up)?;
+        gpu.picked_int8_products(gates, ids, rounded, 0, &mut gate)?;
+        gpu.picked_int8_products(ups, ids, rounded, 0, &mut up)?;
         let rows = &kernels.rows;
         rows.activate(
             &mut gate.slice_mut(..),
