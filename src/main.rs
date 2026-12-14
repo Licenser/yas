@@ -245,11 +245,11 @@ impl Loading {
         let loading = match self.architecture {
             Architecture::DeepSeek(config) => {
                 DeepSeek::load(&self.gguf, config, &gpus, readers, PASS, profile)
-                    .map(Model::DeepSeek)
+                    .map(|model| Model::DeepSeek(Box::new(model)))
                     .map_err(StartError::Load)
             }
             Architecture::Qwen4(_) => qwen4::model::Model::load(&self.gguf, &gpus[0])
-                .map(Model::Qwen4)
+                .map(|model| Model::Qwen4(Box::new(model)))
                 .map_err(StartError::Qwen4Load),
         };
         match loading {

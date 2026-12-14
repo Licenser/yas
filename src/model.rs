@@ -8,8 +8,8 @@ use crate::tokens::{Position, TokenId};
 
 /// A loaded model of one of the architectures yas runs.
 pub enum Model<'a> {
-    DeepSeek(deepseek41::model::Model<'a>),
-    Qwen4(qwen4::model::Model<'a>),
+    DeepSeek(Box<deepseek41::model::Model<'a>>),
+    Qwen4(Box<qwen4::model::Model<'a>>),
 }
 
 /// What a sequence of a [`Model`] carries from pass to pass.

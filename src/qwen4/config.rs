@@ -161,14 +161,17 @@ impl Config {
         TokenCount(u32::try_from(self.context).unwrap_or(u32::MAX))
     }
 
-    /// GPU memory a token's keys and values take across the attention layers, in f16.
+    /// GPU memory a token takes across the attention layers: its keys and values and its index key
+    /// in f16, and its share of its block's pooled key in f32.
     #[must_use]
     pub fn row_bytes(&self) -> Bytes {
         let layers = (self.layers.iter())
             .filter(|&&mixer| mixer == Mixer::Attention)
             .count();
-        let a = &self.attention;
-        Bytes(layers * 2 * a.kv_heads * a.head_dim * size_of::<f16>())
+        let (a, i) = (&self.attention, &self.indexer);
+        let rows = 2 * a.kv_heads * a.head_dim * size_of::<f16>();
+        let index = i.head_dim * size_of::<f16>() + i.head_dim * size_of::<f32>() / i.ratio;
+        Bytes(layers * (rows + index))
     }
 
     /// The most tokens a conversation holds when `room` holds its attention rows: the model's

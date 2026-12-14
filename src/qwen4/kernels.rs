@@ -4,9 +4,10 @@
 mod tests;
 
 use crate::gpu::{Buffer, Gpu, GpuError, Modules};
+use crate::index::IndexKernels;
 use crate::rows::{RowKernels, THREADS, int, spread};
 use cudarc::driver::sys::CUfunction_attribute;
-use cudarc::driver::{CudaFunction, CudaSlice, LaunchConfig, PushKernelArg};
+use cudarc::driver::{CudaFunction, CudaSlice, DeviceRepr, LaunchConfig, PushKernelArg};
 use half::f16;
 
 /// The kernels of `kernels/qwen4.cuh`, compiled from `kernels/<architecture>/qwen4.cu` by the build
@@ -24,7 +25,19 @@ const GROUP: usize = 8;
 /// rows of the products are two tokens' query heads.
 const GROUP_WARPS: usize = 4;
 const GROUP_TOKENS: usize = 2 * GROUP_WARPS;
-const GROUP_KEYS: usize = 32;
+pub(crate) const GROUP_KEYS: usize = 32;
+
+/// Rows a bit of a [`Mask`] stands for: a byte covers a tile of [`GROUP_KEYS`] rows.
+pub(crate) const MASK_BLOCK: usize = GROUP_KEYS / 8;
+
+/// The blocks of [`MASK_BLOCK`] rows each token attends over, a bit a block: a byte a tile of
+/// [`GROUP_KEYS`] rows and token, `stride` tokens a tile.
+#[derive(Debug)]
+pub struct Mask {
+    pub(crate) bytes: Buffer<u8>,
+    /// The tokens, rounded up to whole blocks of [`GROUP_TOKENS`].
+    pub(crate) stride: usize,
+}
 
 /// Shared memory of a block of `attend_groups`: its tokens' queries, a tile of keys and one of
 /// values.
@@ -69,11 +82,16 @@ pub struct Prepare<'w> {
 pub struct Kernels<'g> {
     pub(crate) gpu: &'g Gpu,
     pub(crate) rows: RowKernels<'g>,
+    /// The indexer's kernels that any model runs.
+    pub(crate) index: IndexKernels<'g>,
     group_norm: CudaFunction,
     hyper_low: CudaFunction,
     hyper_mix: CudaFunction,
     hyper_write: CudaFunction,
     prepare_heads: CudaFunction,
+    prepare_heads_f32: CudaFunction,
+    pool_blocks: CudaFunction,
+    pick_mask: CudaFunction,
     attend_groups: CudaFunction,
     merge_groups: CudaFunction,
     add_gated: CudaFunction,
@@ -109,11 +127,15 @@ impl<'g> Kernels<'g> {
         Ok(Self {
             gpu,
             rows: RowKernels::new(gpu)?,
+            index: IndexKernels::new(gpu)?,
             group_norm: load("group_norm")?,
             hyper_low: load("hyper_low")?,
             hyper_mix: load("hyper_mix")?,
             hyper_write: load("hyper_write")?,
             prepare_heads: load("prepare_heads")?,
+            prepare_heads_f32: load("prepare_heads_f32")?,
+            pool_blocks: load("pool_blocks")?,
+            pick_mask: load("pick_mask")?,
             attend_groups,
             merge_groups: load("merge_groups")?,
             add_gated: load("add_gated")?,
@@ -287,6 +309,48 @@ impl<'g> Kernels<'g> {
         start: usize,
         tokens: usize,
     ) -> Result<(), GpuError> {
+        let function = &self.prepare_heads;
+        let rows = [head_dim, first_row, start, tokens];
+        self.prepare_into(function, from, layout, prepare, to, rows)
+    }
+
+    /// [`Self::prepare_heads`] into f32.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `to` holds too few rows, or heads are not whole warps of at most 256 values.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_heads_f32(
+        &self,
+        from: &CudaSlice<f32>,
+        layout: HeadsIn,
+        prepare: Prepare,
+        to: &mut CudaSlice<f32>,
+        head_dim: usize,
+        first_row: usize,
+        start: usize,
+        tokens: usize,
+    ) -> Result<(), GpuError> {
+        let function = &self.prepare_heads_f32;
+        let rows = [head_dim, first_row, start, tokens];
+        self.prepare_into(function, from, layout, prepare, to, rows)
+    }
+
+    /// Launches `function`, a kernel of `prepare_heads_into`, with `[head_dim, first_row, start,
+    /// tokens]`.
+    fn prepare_into<T: DeviceRepr>(
+        &self,
+        function: &CudaFunction,
+        from: &CudaSlice<f32>,
+        layout: HeadsIn,
+        prepare: Prepare,
+        to: &mut CudaSlice<T>,
+        [head_dim, first_row, start, tokens]: [usize; 4],
+    ) -> Result<(), GpuError> {
         assert!(
             head_dim.is_multiple_of(32) && head_dim <= 256,
             "whole warps"
@@ -316,7 +380,7 @@ impl<'g> Kernels<'g> {
             start,
         ]
         .map(int);
-        let mut launch = self.gpu.launcher(&self.prepare_heads);
+        let mut launch = self.gpu.launcher(function);
         launch.arg(from).arg(&stride).arg(&offset).arg(&from_heads);
         // A null weight leaves the heads unnormed.
         let null: u64 = 0;
@@ -340,9 +404,9 @@ impl<'g> Kernels<'g> {
         })
     }
 
-    /// Each of `tokens` tokens' queries, `heads` heads of `head_dim`, attending over the rows of
-    /// `keys` and `values` up to its own, `start + token`; its output gated by the sigmoid of its
-    /// gate, laid out in `gates` as `gate_layout` says.
+    /// The pooled index keys of the `count` blocks from `first` into their rows of `blocks`: each
+    /// the mean of its `ratio` rows of `raw`, `head_dim` f16 a row, prepared as `prepare` says for
+    /// the block's first position.
     ///
     /// # Errors
     ///
@@ -350,7 +414,113 @@ impl<'g> Kernels<'g> {
     ///
     /// # Panics
     ///
-    /// When heads are not 256 wide and 8 to a key head, or the rows end before the last token's.
+    /// When `raw` or `blocks` hold too few rows, or heads are not whole warps.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pool_blocks(
+        &self,
+        raw: &CudaSlice<f16>,
+        prepare: Prepare,
+        blocks: &mut CudaSlice<f32>,
+        head_dim: usize,
+        ratio: usize,
+        first: usize,
+        count: usize,
+    ) -> Result<(), GpuError> {
+        assert!(head_dim.is_multiple_of(32), "whole warps");
+        let end = first + count;
+        assert!(raw.len() >= end * ratio * head_dim, "the blocks' rows");
+        assert!(blocks.len() >= end * head_dim, "room for the blocks");
+        if count == 0 {
+            return Ok(());
+        }
+        let [head_dim, ratio, first, rope_dim] =
+            [head_dim, ratio, first, prepare.rope_dim].map(int);
+        let mut launch = self.gpu.launcher(&self.pool_blocks);
+        launch.arg(raw);
+        // A null weight leaves the keys unnormed.
+        let null: u64 = 0;
+        match prepare.norm {
+            Some(norm) => launch.arg(norm),
+            None => launch.arg(&null),
+        };
+        launch.arg(blocks).arg(&head_dim).arg(&ratio).arg(&first);
+        launch
+            .arg(&rope_dim)
+            .arg(&prepare.rope_base)
+            .arg(&prepare.eps);
+        let config = LaunchConfig {
+            grid_dim: (u32::try_from(count).expect("blocks fit in u32"), 1, 1),
+            block_dim: (32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        self.gpu.timed(c"pool_blocks", 0, || {
+            // SAFETY: a warp reads its block's rows of `raw` and writes its row of `blocks`.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })
+    }
+
+    /// The mask of `tokens` tokens from `start` over `rows` rows: each token's bits set for the
+    /// blocks of [`MASK_BLOCK`] rows it picks, its `counts` picks in key order in its `k` slots of
+    /// `picks`, and for those it does not see yet.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or do the work.
+    ///
+    /// # Panics
+    ///
+    /// When the blocks picked are not of [`MASK_BLOCK`] rows, or the picks do not hold `k` for
+    /// each token.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pick_mask(
+        &self,
+        picks: &CudaSlice<u32>,
+        counts: &CudaSlice<i32>,
+        k: usize,
+        tokens: usize,
+        rows: usize,
+        start: usize,
+        ratio: usize,
+    ) -> Result<Mask, GpuError> {
+        assert_eq!(ratio, MASK_BLOCK, "a bit a block");
+        assert!(
+            picks.len() >= tokens * k && counts.len() >= tokens,
+            "k picks a token"
+        );
+        let stride = tokens.next_multiple_of(GROUP_TOKENS);
+        let tiles = rows.div_ceil(GROUP_KEYS);
+        // SAFETY: a block writes its slot of every tile.
+        let mut bytes = unsafe { self.gpu.unwritten::<u8>(tiles * stride) }?;
+        let [k, stride_arg, tiles_arg, tokens, start] = [k, stride, tiles, tokens, start].map(int);
+        let mut launch = self.gpu.launcher(&self.pick_mask);
+        launch.arg(picks).arg(counts).arg(&k).arg(&mut bytes);
+        launch
+            .arg(&stride_arg)
+            .arg(&tiles_arg)
+            .arg(&tokens)
+            .arg(&start);
+        self.gpu.timed(c"pick_mask", 0, || {
+            // SAFETY: a block reads its token's picks and writes its slot of each tile.
+            unsafe { launch.launch(blocks((stride, 1))) }?;
+            Ok(())
+        })?;
+        Ok(Mask { bytes, stride })
+    }
+
+    /// Each of `tokens` tokens' queries, `heads` heads of `head_dim`, attending over the rows of
+    /// `keys` and `values` up to its own, `start + token`, those of the blocks it picks in `mask`
+    /// where given; its output gated by the sigmoid of its gate, laid out in `gates` as
+    /// `gate_layout` says.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When heads are not 256 wide and 8 to a key head, the rows end before the last token's, or
+    /// the mask is of other tokens or fewer rows.
     #[allow(clippy::too_many_arguments)]
     pub fn attend(
         &self,
@@ -362,6 +532,7 @@ impl<'g> Kernels<'g> {
         kv_heads: usize,
         head_dim: usize,
         start: usize,
+        mask: Option<&Mask>,
     ) -> Result<Buffer<f32>, GpuError> {
         let tokens = queries.len() / (gate_layout.heads * head_dim);
         // Splits of the rows fill the multiprocessors where the tokens' blocks alone leave some idle.
@@ -374,7 +545,16 @@ impl<'g> Kernels<'g> {
                 .next_multiple_of(GROUP_KEYS)
         });
         let heads = [queries, keys, values];
-        self.attend_split(heads, gates, gate_layout, kv_heads, head_dim, start, part)
+        self.attend_split(
+            heads,
+            gates,
+            gate_layout,
+            kv_heads,
+            head_dim,
+            start,
+            part,
+            mask,
+        )
     }
 
     /// [`Self::attend`] with the rows split in parts of `part`, merged after, or whole.
@@ -388,6 +568,7 @@ impl<'g> Kernels<'g> {
         head_dim: usize,
         start: usize,
         part: Option<usize>,
+        mask: Option<&Mask>,
     ) -> Result<Buffer<f32>, GpuError> {
         let heads = gate_layout.heads;
         assert!(
@@ -401,6 +582,13 @@ impl<'g> Kernels<'g> {
             keys.len().min(values.len()) >= rows * width,
             "rows up to the last token's"
         );
+        if let Some(mask) = mask {
+            let tiles = rows.div_ceil(GROUP_KEYS);
+            assert!(
+                mask.stride >= tokens && mask.bytes.len() >= tiles * mask.stride,
+                "a byte a tile and token"
+            );
+        }
         let part = part.filter(|&part| part < rows);
         let splits = part.map_or(1, |part| rows.div_ceil(part));
         // SAFETY: a block writes each head of its tokens, or the merge does from the parts.
@@ -448,6 +636,13 @@ impl<'g> Kernels<'g> {
             None => launch.arg(&null),
         };
         launch.arg(&part);
+        // A null mask attends over every row.
+        let mask_stride = int(mask.map_or(0, |mask| mask.stride));
+        match mask {
+            Some(mask) => launch.arg(&mask.bytes),
+            None => launch.arg(&null),
+        };
+        launch.arg(&mask_stride);
         let dim = |n: usize| u32::try_from(n).expect("blocks fit in u32");
         let config = LaunchConfig {
             grid_dim: (
@@ -464,30 +659,43 @@ impl<'g> Kernels<'g> {
             Ok(())
         })?;
         if let Some(parts) = parts {
-            let mut launch = self.gpu.launcher(&self.merge_groups);
-            launch
-                .arg(&*parts)
-                .arg(gates)
-                .arg(&stride)
-                .arg(&offset)
-                .arg(&mut out);
-            launch
-                .arg(&heads_arg)
-                .arg(&splits_arg)
-                .arg(&part)
-                .arg(&start);
-            let config = LaunchConfig {
-                grid_dim: (dim(tokens), dim(heads), 1),
-                block_dim: (dim(GROUP_DIM), 1, 1),
-                shared_mem_bytes: 0,
-            };
-            self.gpu.timed(c"merge_groups", 0, || {
-                // SAFETY: a block reads its head's parts and gate, and writes its head.
-                unsafe { launch.launch(config) }?;
-                Ok(())
-            })?;
+            let sizes = [stride, offset, heads_arg, splits_arg, part, start];
+            self.merge_groups(&parts, gates, &mut out, sizes, tokens)?;
         }
         Ok(out)
+    }
+
+    /// Merges the `splits` parts of `part` rows `attend_groups` left in `parts` into `out`, gated
+    /// by `gates`; `sizes` are the gates' stride and offset, the heads, the splits, the part and
+    /// the start.
+    fn merge_groups(
+        &self,
+        parts: &CudaSlice<f32>,
+        gates: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        sizes: [i32; 6],
+        tokens: usize,
+    ) -> Result<(), GpuError> {
+        let [stride, offset, heads, splits, part, start] = sizes;
+        let mut launch = self.gpu.launcher(&self.merge_groups);
+        launch
+            .arg(parts)
+            .arg(gates)
+            .arg(&stride)
+            .arg(&offset)
+            .arg(out);
+        launch.arg(&heads).arg(&splits).arg(&part).arg(&start);
+        let dim = |n: usize| u32::try_from(n).expect("blocks fit in u32");
+        let config = LaunchConfig {
+            grid_dim: (dim(tokens), heads.unsigned_abs(), 1),
+            block_dim: (dim(GROUP_DIM), 1, 1),
+            shared_mem_bytes: 0,
+        };
+        self.gpu.timed(c"merge_groups", 0, || {
+            // SAFETY: a block reads its head's parts and gate, and writes its head.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })
     }
 
     /// Adds to `out` the shared expert's output `shared`, each token's row times the sigmoid of

@@ -43,7 +43,8 @@ const CONTEXT: TokenCount = TokenCount(64);
 /// The model of `tiny` on the host.
 fn host(tiny: &Reference) -> Model<'_> {
     let (gguf, config) = (tiny.gguf(), tiny.config());
-    Model::DeepSeek(DeepSeek::load(gguf, config, &[], Readers::default(), CONTEXT, None).unwrap())
+    let model = DeepSeek::load(gguf, config, &[], Readers::default(), CONTEXT, None).unwrap();
+    Model::DeepSeek(Box::new(model))
 }
 
 /// The [`DeepSeek`] model that `model` holds.
@@ -616,9 +617,9 @@ fn each_answers_picks_are_in_the_learned_profiles_file() {
     let tiny = Reference::open("tiny.gguf");
     let (config, context) = (tiny.config(), TokenCount(64));
     let experts = config.moe.experts;
-    let mut model = Model::DeepSeek(
+    let mut model = Model::DeepSeek(Box::new(
         DeepSeek::load(tiny.gguf(), config, &[], Readers::default(), context, None).unwrap(),
-    );
+    ));
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("learned.bin");
     let (mut learned, _) = Learned::open(&path, None, experts).unwrap();
@@ -662,9 +663,9 @@ fn a_watcher_is_given_the_model_with_the_answers_picks() {
     let tiny = Reference::open("tiny.gguf");
     let (config, context) = (tiny.config(), TokenCount(64));
     let (layers, experts) = (config.layers.len(), config.moe.experts);
-    let mut model = Model::DeepSeek(
+    let mut model = Model::DeepSeek(Box::new(
         DeepSeek::load(tiny.gguf(), config, &[], Readers::default(), context, None).unwrap(),
-    );
+    ));
     let dir = tempfile::tempdir().unwrap();
     let (learned, _) = Learned::open(&dir.path().join("learned.bin"), None, experts).unwrap();
     assert_eq!(model.picked(), vec![vec![0.0; experts]; layers]);

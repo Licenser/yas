@@ -1,4 +1,4 @@
-use super::{HeadsIn, Kernels, Prepare};
+use super::{GROUP_KEYS, HeadsIn, Kernels, MASK_BLOCK, Mask, Prepare};
 use crate::deepseek41::fixture::assert_close;
 use crate::gpu::Gpu;
 use half::f16;
@@ -183,12 +183,125 @@ fn heads_are_normed_and_turned_into_their_rows() {
         .map(|v| v.to_f32())
         .collect();
     assert_close(&got, &rounded(&want), 2e-3, "prepared heads");
+    let mut got = GPU.zeros(want.len()).unwrap();
+    KERNELS
+        .prepare_heads_f32(
+            &GPU.upload(&from).unwrap(),
+            layout,
+            prepare,
+            &mut got,
+            dim,
+            start,
+            start,
+            tokens,
+        )
+        .unwrap();
+    assert_close(&floats(&got), &want, 1e-4, "prepared heads in f32");
+}
+
+/// The pooled key of each block a pass completes: the mean of its rows' index keys, normed and
+/// turned by the block's first position.
+#[test]
+fn blocks_pool_their_rows_normed_and_turned() {
+    let (dim, rope_dim, ratio, rows) = (128, 64, 4, 43);
+    let raw = rounded(&values(12, rows * dim, 2.0));
+    let weight = values(13, dim, 1.5);
+    let (first, count) = (3, 7);
+    let mut want = vec![0.0; (first + count) * dim];
+    for b in first..first + count {
+        let mut mean = vec![0.0_f32; dim];
+        for r in b * ratio..(b + 1) * ratio {
+            for (m, v) in mean.iter_mut().zip(&raw[r * dim..][..dim]) {
+                *m += v;
+            }
+        }
+        for m in &mut mean {
+            #[allow(clippy::cast_precision_loss)]
+            let share = *m / ratio as f32;
+            *m = share;
+        }
+        let key = prepared(&mean, &weight, rope_dim, 1e4, b * ratio);
+        want[b * dim..][..dim].copy_from_slice(&key);
+    }
+    let weight_on = GPU.upload(&weight).unwrap();
+    let prepare = Prepare {
+        norm: Some(&weight_on),
+        rope_dim,
+        rope_base: 1e4,
+        eps: 1e-6,
+    };
+    let mut got = GPU.zeros(want.len()).unwrap();
+    let raw_on = GPU.upload(&halves(&raw)).unwrap();
+    (KERNELS.pool_blocks(&raw_on, prepare, &mut got, dim, ratio, first, count)).unwrap();
+    let got = floats(&got);
+    assert_close(
+        &got[first * dim..],
+        &want[first * dim..],
+        1e-4,
+        "pooled keys",
+    );
+}
+
+/// The host's mask bytes, a byte a tile of rows and token: a token's bits are its picked blocks and
+/// every block from the first it does not see on.
+fn mask_on_host(picks: &[Vec<u32>], rows: usize, start: usize, stride: usize) -> Vec<u8> {
+    let tiles = rows.div_ceil(GROUP_KEYS);
+    let per = GROUP_KEYS / MASK_BLOCK;
+    let mut bytes = vec![0_u8; tiles * stride];
+    for slot in 0..stride {
+        let t = slot.min(picks.len() - 1);
+        let open = (start + t + 1) / MASK_BLOCK;
+        for block in 0..tiles * per {
+            if block >= open || picks[t].contains(&u32::try_from(block).unwrap()) {
+                bytes[block / per * stride + slot] |= 1 << (block % per);
+            }
+        }
+    }
+    bytes
+}
+
+/// Each token's picks, in key order, set its bits of the mask, and so do the blocks from its own
+/// unfinished one on; the slots past the tokens take the last token's bits.
+#[test]
+fn picks_set_their_tokens_bits() {
+    let (tokens, start, k) = (11, 300, 20);
+    let rows = start + tokens;
+    let picks: Vec<Vec<u32>> = (0..tokens)
+        .map(|t| {
+            let open = u32::try_from((start + t + 1) / MASK_BLOCK).unwrap();
+            let step = u32::try_from(3 + t % 4).unwrap();
+            (0..open).step_by(step as usize).take(k).collect()
+        })
+        .collect();
+    let mut flat = vec![0_u32; tokens * k];
+    for (t, row) in picks.iter().enumerate() {
+        flat[t * k..][..row.len()].copy_from_slice(row);
+    }
+    let counts: Vec<i32> = picks
+        .iter()
+        .map(|row| i32::try_from(row.len()).unwrap())
+        .collect();
+    let (flat, counts) = (GPU.upload(&flat).unwrap(), GPU.upload(&counts).unwrap());
+    let mask = KERNELS
+        .pick_mask(&flat, &counts, k, tokens, rows, start, MASK_BLOCK)
+        .unwrap();
+    let got = GPU.download(&mask.bytes).unwrap();
+    assert_eq!(got, mask_on_host(&picks, rows, start, mask.stride));
+}
+
+/// Whether token `t` of a masked test attends over the rows of `block`: its own block, and a fifth
+/// of the blocks in the first of every three tiles, so that whole tiles go unpicked.
+fn picked(t: usize, block: usize, start: usize) -> bool {
+    let per = GROUP_KEYS / MASK_BLOCK;
+    block == (start + t) / MASK_BLOCK
+        || (block % (3 * per) < per && (block * 7 + t * 3).is_multiple_of(5))
 }
 
 /// The attention of `tokens` tokens after `start` rows, its rows split in parts of `part`, against
-/// the host's: each query attends over the rows up to its own position, its group's key head, and
-/// its output is gated by the sigmoid of its gate.
-fn attends_as_the_host(tokens: usize, start: usize, part: Option<usize>) {
+/// the host's: each query attends over the rows up to its own position, of the blocks [`picked`]
+/// gives it where `masked`, its group's key head, and its output is gated by the sigmoid of its
+/// gate.
+fn attends_as_the_host(tokens: usize, start: usize, part: Option<usize>, masked: bool) {
     let (heads, kv_heads, dim) = (16, 2, 256);
     let rows = start + tokens;
     let queries = rounded(&values(8, tokens * heads * dim, 3.0));
@@ -202,10 +315,12 @@ fn attends_as_the_host(tokens: usize, start: usize, part: Option<usize>) {
         for h in 0..heads {
             let kv = h / (heads / kv_heads);
             let query = &queries[(t * heads + h) * dim..][..dim];
-            let scores: Vec<f32> = (0..=start + t)
+            let seen = |r: usize| r <= start + t && (!masked || picked(t, r / MASK_BLOCK, start));
+            let scores: Vec<f32> = (0..rows)
                 .map(|r| {
                     let key = &keys[(r * kv_heads + kv) * dim..][..dim];
-                    query.iter().zip(key).map(|(q, k)| q * k).sum::<f32>() * scale
+                    let score = query.iter().zip(key).map(|(q, k)| q * k).sum::<f32>() * scale;
+                    if seen(r) { score } else { f32::NEG_INFINITY }
                 })
                 .collect();
             let most = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -226,6 +341,23 @@ fn attends_as_the_host(tokens: usize, start: usize, part: Option<usize>) {
         heads,
     };
     let [queries, keys, cache] = [queries, keys, cache].map(|x| GPU.upload(&halves(&x)).unwrap());
+    let mask = masked.then(|| {
+        let stride = tokens.next_multiple_of(8);
+        let per = GROUP_KEYS / MASK_BLOCK;
+        let mut bytes = vec![0_u8; rows.div_ceil(GROUP_KEYS) * stride];
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            let (tile, t) = (i / stride, (i % stride).min(tokens - 1));
+            for bit in 0..per {
+                if picked(t, tile * per + bit, start) {
+                    *byte |= 1 << bit;
+                }
+            }
+        }
+        Mask {
+            bytes: GPU.upload(&bytes).unwrap(),
+            stride,
+        }
+    });
     let got = KERNELS
         .attend_split(
             [&queries, &keys, &cache],
@@ -235,9 +367,10 @@ fn attends_as_the_host(tokens: usize, start: usize, part: Option<usize>) {
             dim,
             start,
             part,
+            mask.as_ref(),
         )
         .unwrap();
-    let what = format!("{tokens} tokens after {start} rows in parts of {part:?}");
+    let what = format!("{tokens} tokens after {start} rows in parts of {part:?}, masked {masked}");
     assert_close(&floats(&got), &want, 2e-3, &what);
 }
 
@@ -245,19 +378,29 @@ fn attends_as_the_host(tokens: usize, start: usize, part: Option<usize>) {
 /// between them.
 #[test]
 fn a_token_attends_over_its_rows_whole_or_split() {
-    attends_as_the_host(1, 0, None);
-    attends_as_the_host(1, 300, None);
-    attends_as_the_host(1, 300, Some(32));
-    attends_as_the_host(1, 300, Some(96));
+    attends_as_the_host(1, 0, None, false);
+    attends_as_the_host(1, 300, None, false);
+    attends_as_the_host(1, 300, Some(32), false);
+    attends_as_the_host(1, 300, Some(96), false);
 }
 
 /// Tokens that fill no whole block, starting mid-tile, see only the rows up to their own, whole
 /// and split; a split can hold no row a token sees.
 #[test]
 fn tokens_attend_over_the_rows_up_to_their_own() {
-    attends_as_the_host(13, 21, None);
-    attends_as_the_host(13, 21, Some(32));
-    attends_as_the_host(19, 45, Some(64));
+    attends_as_the_host(13, 21, None, false);
+    attends_as_the_host(13, 21, Some(32), false);
+    attends_as_the_host(19, 45, Some(64), false);
+}
+
+/// Tokens attend over the rows of the blocks their masks pick alone, whole and split, past tiles
+/// that no token of a block picks; a split can hold no row a token picks.
+#[test]
+fn tokens_attend_over_the_blocks_they_pick() {
+    attends_as_the_host(1, 600, None, true);
+    attends_as_the_host(1, 600, Some(96), true);
+    attends_as_the_host(9, 600, None, true);
+    attends_as_the_host(9, 600, Some(128), true);
 }
 
 /// The shared expert's output adds gated by the sigmoid of the token's product with the weight.

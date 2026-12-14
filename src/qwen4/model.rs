@@ -4,15 +4,16 @@
 use crate::delta::{self, Delta, DeltaState, DeltaWeights};
 use crate::gguf::{Gguf, TensorRef};
 use crate::gpu::{Arena, Buffer, Bytes, Gpu, GpuError};
+use crate::index::{IndexHeads, MOST_SCORES, Seen};
 use crate::matrix::{Matrix, MatrixError};
 use crate::ngram::{Before, HashTables, Lookback, NgramHash, NgramRules};
 use crate::qwen4::config::{Config, ConfigError, Mixer};
-use crate::qwen4::kernels::{HeadsIn, Kernels, Prepare};
+use crate::qwen4::kernels::{HeadsIn, Kernels, Mask, Prepare};
 use crate::qwen4::moe::{Moe, Picked};
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
 use crate::weights::plan::{Plan, Planned, ReadError, Readers};
-use cudarc::driver::{CudaSlice, CudaView};
+use cudarc::driver::{CudaSlice, CudaView, DeviceRepr, ValidAsZeroBits};
 use half::f16;
 
 /// Why a Qwen4 model cannot be loaded.
@@ -56,14 +57,27 @@ enum Mix<'a> {
         out: Weights<'a>,
         weights: DeltaWeights,
     },
-    Attention {
-        q: Weights<'a>,
-        k: Weights<'a>,
-        v: Weights<'a>,
-        out: Weights<'a>,
-        q_norm: Buffer<f32>,
-        k_norm: Buffer<f32>,
-    },
+    Attention(Attention<'a>),
+}
+
+/// The weights of an attention layer.
+struct Attention<'a> {
+    q: Weights<'a>,
+    k: Weights<'a>,
+    v: Weights<'a>,
+    out: Weights<'a>,
+    q_norm: Buffer<f32>,
+    k_norm: Buffer<f32>,
+    indexer: Box<Indexer<'a>>,
+}
+
+/// The weights of an attention layer's indexer, which picks the blocks of rows each token attends
+/// over once there are more than its budget.
+struct Indexer<'a> {
+    q: Weights<'a>,
+    k: Weights<'a>,
+    q_norm: Buffer<f32>,
+    k_norm: Buffer<f32>,
 }
 
 struct Layer<'a> {
@@ -104,16 +118,23 @@ pub struct Model<'a> {
     layers: Vec<Layer<'a>>,
     head: Hyper<'a>,
     output: Weights<'a>,
+    /// A one for each indexer head of each token of a pass: the heads' weights.
+    ones: Buffer<f32>,
 }
 
 /// A layer's part of a sequence's state.
 enum LayerState {
     Delta(DeltaState),
-    /// The keys and values of every position so far, rows of the key heads.
-    Attention {
-        keys: Buffer<f16>,
-        values: Buffer<f16>,
-    },
+    Attention(Rows),
+}
+
+/// An attention layer's rows: the keys and values of every position so far, rows of the key heads;
+/// each position's index key, and the pooled key of each whole block of them.
+struct Rows {
+    keys: Buffer<f16>,
+    values: Buffer<f16>,
+    index_keys: Buffer<f16>,
+    blocks: Buffer<f32>,
 }
 
 /// What a sequence carries from token to token.
@@ -245,12 +266,31 @@ impl<'a> Model<'a> {
             layers,
             gpu,
             context: TokenCount(0),
+            ones: gpu.upload(&vec![1.0_f32; PASS * config.indexer.heads])?,
             config,
         };
         model.place(gguf, &experts)?;
         let room = Bytes(gpu.free()?.0.saturating_sub(RESERVE.0));
         model.context = model.config.context_within(room);
         Ok(model)
+    }
+
+    /// The weights of layer `l`'s indexer.
+    fn indexer(
+        tensors: &Tensors<'a>,
+        config: &Config,
+        l: usize,
+        gpu: &Gpu,
+    ) -> Result<Indexer<'a>, LoadError> {
+        let name = |part: &str| format!("blk.{l}.indexer.{part}");
+        let i = &config.indexer;
+        let up = |values: Vec<f32>| gpu.upload(&values);
+        Ok(Indexer {
+            q: tensors.weights(&name("q_proj.weight"), config.dim, i.heads * i.head_dim)?,
+            k: tensors.weights(&name("k_proj.weight"), config.dim, i.head_dim)?,
+            q_norm: up(tensors.floats(&name("q_norm.weight"), &[i.head_dim])?)?,
+            k_norm: up(tensors.floats(&name("k_norm.weight"), &[i.head_dim])?)?,
+        })
     }
 
     /// The weights of a hyper-connection's read, `part` naming them; with an injection where the
@@ -290,14 +330,15 @@ impl<'a> Model<'a> {
             Mixer::Attention => {
                 let a = &config.attention;
                 let (q, kv) = (a.heads * a.head_dim, a.kv_heads * a.head_dim);
-                Mix::Attention {
+                Mix::Attention(Attention {
                     q: tensors.weights(&name("attn_q.weight"), dim, 2 * q)?,
                     k: tensors.weights(&name("attn_k.weight"), dim, kv)?,
                     v: tensors.weights(&name("attn_v.weight"), dim, kv)?,
                     out: tensors.weights(&name("attn_output.weight"), q, dim)?,
                     q_norm: up(tensors.floats(&name("attn_q_norm.weight"), &[a.head_dim])?)?,
                     k_norm: up(tensors.floats(&name("attn_k_norm.weight"), &[a.head_dim])?)?,
-                }
+                    indexer: Box::new(Self::indexer(tensors, config, l, gpu)?),
+                })
             }
         };
         let m = &config.moe;
@@ -463,7 +504,17 @@ impl<'a> Model<'a> {
                     out,
                     ..
                 } => all.extend([projection, gates, out]),
-                Mix::Attention { q, k, v, out, .. } => all.extend([q, k, v, out]),
+                Mix::Attention(a) => {
+                    let Attention {
+                        q,
+                        k,
+                        v,
+                        out,
+                        indexer,
+                        ..
+                    } = a;
+                    all.extend([q, k, v, out, &mut indexer.q, &mut indexer.k]);
+                }
             }
             all.extend(hyper(&mut layer.before_moe));
             all.push(&mut layer.moe.router);
@@ -507,10 +558,12 @@ impl<'a> Model<'a> {
         let layers = (self.config.layers.iter())
             .map(|mixer| match mixer {
                 Mixer::Delta => Ok(LayerState::Delta(self.delta.state()?)),
-                Mixer::Attention => Ok(LayerState::Attention {
+                Mixer::Attention => Ok(LayerState::Attention(Rows {
                     keys: self.gpu.lasting_zeros(0)?,
                     values: self.gpu.lasting_zeros(0)?,
-                }),
+                    index_keys: self.gpu.lasting_zeros(0)?,
+                    blocks: self.gpu.lasting_zeros(0)?,
+                })),
             })
             .collect::<Result<_, GpuError>>()?;
         sequence.layers = layers;
@@ -528,7 +581,7 @@ impl<'a> Model<'a> {
     fn deltas(layers: &mut [LayerState]) -> impl Iterator<Item = &mut DeltaState> {
         layers.iter_mut().filter_map(|state| match state {
             LayerState::Delta(state) => Some(state),
-            LayerState::Attention { .. } => None,
+            LayerState::Attention(_) => None,
         })
     }
 
@@ -708,85 +761,188 @@ impl<'a> Model<'a> {
                     .forward(weights, &projected, &gates, tokens, state)?;
                 out.apply_on_gpu(gpu, &*y)
             }
-            (
-                Mix::Attention {
-                    q,
-                    k,
-                    v,
-                    out,
-                    q_norm,
-                    k_norm,
-                },
-                LayerState::Attention { keys, values },
-            ) => {
-                let a = &self.config.attention;
-                let hd = a.head_dim;
-                let full = q.apply_on_gpu(gpu, x)?;
-                let new_keys = k.apply_on_gpu(gpu, x)?;
-                let new_values = v.apply_on_gpu(gpu, x)?;
-                let prepare = |norm, rope_dim| Prepare {
-                    norm,
-                    rope_dim,
-                    rope_base: a.rope_base,
-                    eps: self.config.norm_eps,
-                };
-                let paired = HeadsIn {
-                    stride: 2 * hd,
-                    offset: 0,
-                    heads: a.heads,
-                };
-                // SAFETY: preparing writes every head of every token.
-                let mut queries = unsafe { gpu.unwritten::<f16>(tokens * a.heads * hd) }?;
-                let k = &self.kernels;
-                k.prepare_heads(
-                    &full,
-                    paired,
-                    prepare(Some(q_norm), a.rope_dim),
-                    &mut queries,
-                    hd,
-                    0,
-                    start,
-                    tokens,
-                )?;
-                let packed = HeadsIn::packed(a.kv_heads, hd);
-                k.prepare_heads(
-                    &new_keys,
-                    packed,
-                    prepare(Some(k_norm), a.rope_dim),
-                    keys,
-                    hd,
-                    start,
-                    start,
-                    tokens,
-                )?;
-                k.prepare_heads(
-                    &new_values,
-                    packed,
-                    prepare(None, 0),
-                    values,
-                    hd,
-                    start,
-                    start,
-                    tokens,
-                )?;
-                let gate_layout = HeadsIn {
-                    offset: hd,
-                    ..paired
-                };
-                let attended = k.attend(
-                    &queries,
-                    keys,
-                    values,
-                    &full,
-                    gate_layout,
-                    a.kv_heads,
-                    hd,
-                    start,
-                )?;
-                out.apply_on_gpu(gpu, &*attended)
+            (Mix::Attention(weights), LayerState::Attention(rows)) => {
+                self.attention(weights, rows, x, start)
             }
             _ => unreachable!("a layer's state is of its mixer"),
         }
+    }
+
+    /// Attention of the tokens of `x`, from row `start` on, over the rows so far and theirs.
+    fn attention(
+        &self,
+        weights: &Attention,
+        rows: &mut Rows,
+        x: &CudaSlice<f32>,
+        start: usize,
+    ) -> Result<Buffer<f32>, GpuError> {
+        let gpu = self.gpu;
+        let tokens = x.len() / self.config.dim;
+        let Attention {
+            q,
+            k,
+            v,
+            out,
+            q_norm,
+            k_norm,
+            indexer,
+        } = weights;
+        let Rows {
+            keys,
+            values,
+            index_keys,
+            blocks,
+        } = rows;
+        let a = &self.config.attention;
+        let hd = a.head_dim;
+        let mask = self.index(indexer, x, index_keys, blocks, start)?;
+        let full = q.apply_on_gpu(gpu, x)?;
+        let new_keys = k.apply_on_gpu(gpu, x)?;
+        let new_values = v.apply_on_gpu(gpu, x)?;
+        let prepare = |norm, rope_dim| Prepare {
+            norm,
+            rope_dim,
+            rope_base: a.rope_base,
+            eps: self.config.norm_eps,
+        };
+        let paired = HeadsIn {
+            stride: 2 * hd,
+            offset: 0,
+            heads: a.heads,
+        };
+        // SAFETY: preparing writes every head of every token.
+        let mut queries = unsafe { gpu.unwritten::<f16>(tokens * a.heads * hd) }?;
+        let k = &self.kernels;
+        k.prepare_heads(
+            &full,
+            paired,
+            prepare(Some(q_norm), a.rope_dim),
+            &mut queries,
+            hd,
+            0,
+            start,
+            tokens,
+        )?;
+        let packed = HeadsIn::packed(a.kv_heads, hd);
+        k.prepare_heads(
+            &new_keys,
+            packed,
+            prepare(Some(k_norm), a.rope_dim),
+            keys,
+            hd,
+            start,
+            start,
+            tokens,
+        )?;
+        k.prepare_heads(
+            &new_values,
+            packed,
+            prepare(None, 0),
+            values,
+            hd,
+            start,
+            start,
+            tokens,
+        )?;
+        let gate_layout = HeadsIn {
+            offset: hd,
+            ..paired
+        };
+        let attended = k.attend(
+            &queries,
+            keys,
+            values,
+            &full,
+            gate_layout,
+            a.kv_heads,
+            hd,
+            start,
+            mask.as_ref(),
+        )?;
+        out.apply_on_gpu(gpu, &*attended)
+    }
+
+    /// Writes the index keys of the tokens of `x`, from row `start` on, and pools the blocks they
+    /// complete; where the last token sees more blocks than the indexer's budget, the mask of the
+    /// blocks each token attends over: those its queries score highest, and its unfinished one.
+    fn index(
+        &self,
+        indexer: &Indexer,
+        x: &CudaSlice<f32>,
+        index_keys: &mut Buffer<f16>,
+        blocks: &mut Buffer<f32>,
+        start: usize,
+    ) -> Result<Option<Mask>, GpuError> {
+        let (gpu, k) = (self.gpu, &self.kernels);
+        let (a, i) = (&self.config.attention, &self.config.indexer);
+        let tokens = x.len() / self.config.dim;
+        let prepare = |norm, rope_dim| Prepare {
+            norm,
+            rope_dim,
+            rope_base: a.rope_base,
+            eps: self.config.norm_eps,
+        };
+        let raw = indexer.k.apply_on_gpu(gpu, x)?;
+        let one = HeadsIn::packed(1, i.head_dim);
+        let unturned = prepare(None, 0);
+        k.prepare_heads(
+            &raw, one, unturned, index_keys, i.head_dim, start, start, tokens,
+        )?;
+        let (done, seen) = (start / i.ratio, (start + tokens) / i.ratio);
+        let pooled = prepare(Some(&indexer.k_norm), a.rope_dim);
+        let (raw, dim) = (&*index_keys, i.head_dim);
+        k.pool_blocks(raw, pooled, blocks, dim, i.ratio, done, seen - done)?;
+        let budget = i.top_k / i.ratio;
+        if seen <= budget {
+            return Ok(None);
+        }
+        let width = i.heads * i.head_dim;
+        let projected = indexer.q.apply_on_gpu(gpu, x)?;
+        // SAFETY: preparing writes every head of every token.
+        let mut queries = unsafe { gpu.unwritten::<f32>(tokens * width) }?;
+        let heads = HeadsIn::packed(i.heads, i.head_dim);
+        let turned = prepare(Some(&indexer.q_norm), a.rope_dim);
+        k.prepare_heads_f32(
+            &projected,
+            heads,
+            turned,
+            &mut queries,
+            dim,
+            0,
+            start,
+            tokens,
+        )?;
+        // SAFETY: the picks write each token's count and as many picks, all the mask reads.
+        let (mut picks, mut counts) = unsafe {
+            (
+                gpu.unwritten::<u32>(tokens * budget)?,
+                gpu.unwritten::<i32>(tokens)?,
+            )
+        };
+        let shape = IndexHeads {
+            count: i.heads,
+            dim,
+            scale: 1.0,
+        };
+        let each = (MOST_SCORES / seen).clamp(1, tokens);
+        for from in (0..tokens).step_by(each) {
+            let to = (from + each).min(tokens);
+            let run = Seen {
+                start: position(start + from),
+                tokens: to - from,
+                ratio: i.ratio,
+                keys: seen,
+            };
+            let ones = self.ones.slice(..(to - from) * i.heads);
+            let mine = queries.slice(from * width..to * width);
+            let scores = (k.index).scores(&mine, &ones, blocks, shape, run)?;
+            let mut my_picks = picks.slice_mut(from * budget..to * budget);
+            let mut my_counts = counts.slice_mut(from..to);
+            (k.index).pick(&scores, run, budget, &mut my_picks, &mut my_counts)?;
+        }
+        let rows = start + tokens;
+        k.pick_mask(&picks, &counts, budget, tokens, rows, start, i.ratio)
+            .map(Some)
     }
 
     /// Adds the per-layer embedding of the tokens' n-grams to their streams.
@@ -836,24 +992,44 @@ impl<'a> Model<'a> {
         }
         let most = self.context.0 as usize;
         let room = rows.next_power_of_two().max(1024).min(most).max(rows);
-        let a = &self.config.attention;
+        let (a, i) = (&self.config.attention, &self.config.indexer);
         let width = a.kv_heads * a.head_dim;
-        let held = sequence.position * width;
+        let (position, gpu) = (sequence.position, self.gpu);
         for state in &mut sequence.layers {
-            if let LayerState::Attention { keys, values } = state {
+            if let LayerState::Attention(Rows {
+                keys,
+                values,
+                index_keys,
+                blocks,
+            }) = state
+            {
                 for buffer in [keys, values] {
-                    let mut grown = self.gpu.lasting_zeros(room * width)?;
-                    if held > 0 {
-                        let from: CudaView<f16> = buffer.slice(..held);
-                        self.gpu.copy_into(&from, &mut grown.slice_mut(..held))?;
-                    }
-                    *buffer = grown;
+                    grow(gpu, buffer, room * width, position * width)?;
                 }
+                grow(gpu, index_keys, room * i.head_dim, position * i.head_dim)?;
+                let whole = position / i.ratio * i.head_dim;
+                grow(gpu, blocks, room.div_ceil(i.ratio) * i.head_dim, whole)?;
             }
         }
         sequence.room = room;
         Ok(())
     }
+}
+
+/// Replaces `buffer` with one of `len` zeros that starts with its first `held` values.
+fn grow<T: DeviceRepr + ValidAsZeroBits>(
+    gpu: &Gpu,
+    buffer: &mut Buffer<T>,
+    len: usize,
+    held: usize,
+) -> Result<(), GpuError> {
+    let mut grown = gpu.lasting_zeros(len)?;
+    if held > 0 {
+        let from: CudaView<T> = buffer.slice(..held);
+        gpu.copy_into(&from, &mut grown.slice_mut(..held))?;
+    }
+    *buffer = grown;
+    Ok(())
 }
 
 /// The position of the token after `tokens` tokens.

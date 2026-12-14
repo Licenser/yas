@@ -70,50 +70,134 @@ extern "C" __global__ void hyper_write(float* __restrict__ streams, const float*
     }
 }
 
+// A warp: writes the head of `head_dim` values `in` gives to `out`, scaled to a root mean square of one and by
+// `weight` unless it is null, its first `rope_dim` values turned by `position` as halves `rope_dim / 2` apart.
+template <typename Out, typename In>
+__device__ __forceinline__ void prepare_head(In in, Out* out, const float* weight, int head_dim, int rope_dim,
+                                             float base, float position, float eps) {
+    const int lane = threadIdx.x % 32, each = head_dim / 32;
+    float scale = 1.0f;
+    if (weight != nullptr) {
+        float squares = 0.0f;
+        for (int k = 0; k < each; ++k) {
+            const float v = in(lane + 32 * k);
+            squares += v * v;
+        }
+        scale = rsqrtf(warp_sum(squares) / head_dim + eps);
+    }
+    auto value = [&](int d) { return in(d) * scale * (weight != nullptr ? weight[d] : 1.0f); };
+    const int half = rope_dim / 2;
+    for (int d = lane; d < head_dim; d += 32) {
+        float v;
+        if (d < rope_dim) {
+            const int pair = d % half;
+            const float theta = position * powf(base, -2.0f * pair / rope_dim);
+            float sin, cos;
+            sincosf(theta, &sin, &cos);
+            const float a = value(pair), b = value(pair + half);
+            v = d < half ? a * cos - b * sin : a * sin + b * cos;
+        } else {
+            v = value(d);
+        }
+        if constexpr (sizeof(Out) == 2) {
+            out[d] = __float2half_rn(v);
+        } else {
+            out[d] = v;
+        }
+    }
+}
+
 // Block (token), a warp a head: copies each of the token's `heads` heads of `head_dim` values from `from`, a head
-// every `from_stride` floats from `from_offset` on and a token every `from_heads` of those, as f16 into `to` from row
-// `first_row + token` on, scaled to a root mean square of one and by `weight` unless it is null, its first
-// `rope_dim` values turned by its position `start + token` as halves `rope_dim / 2` apart.
+// every `from_stride` floats from `from_offset` on and a token every `from_heads` of those, into `to` from row
+// `first_row + token` on, prepared as prepare_head says for the position `start + token`.
+template <typename Out>
+__device__ __forceinline__ void prepare_heads_into(const float* __restrict__ from, int from_stride, int from_offset,
+                                                   int from_heads, const float* __restrict__ weight, Out* to,
+                                                   int heads, int head_dim, int rope_dim, float base, int first_row,
+                                                   int start, float eps) {
+    const int token = blockIdx.x, warp = threadIdx.x / 32;
+    for (int head = warp; head < heads; head += blockDim.x / 32) {
+        const float* in = from + static_cast<size_t>(token) * from_heads * from_stride + head * from_stride +
+                          from_offset;
+        Out* out = to + (static_cast<size_t>(first_row + token) * heads + head) * head_dim;
+        prepare_head(
+            [&](int d) { return in[d]; }, out, weight, head_dim, rope_dim, base, static_cast<float>(start + token),
+            eps);
+    }
+}
+
 extern "C" __global__ void prepare_heads(const float* __restrict__ from, int from_stride, int from_offset,
                                          int from_heads, const float* __restrict__ weight, __half* __restrict__ to,
                                          int heads, int head_dim, int rope_dim, float base, int first_row, int start,
                                          float eps) {
-    const int token = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    const int each = head_dim / 32;
-    const float position = static_cast<float>(start + token);
-    for (int head = warp; head < heads; head += blockDim.x / 32) {
-        const float* in = from + static_cast<size_t>(token) * from_heads * from_stride + head * from_stride +
-                          from_offset;
-        __half* out = to + (static_cast<size_t>(first_row + token) * heads + head) * head_dim;
-        float scale = 1.0f;
-        if (weight != nullptr) {
-            float squares = 0.0f;
-            for (int k = 0; k < each; ++k) {
-                const float v = in[lane + 32 * k];
-                squares += v * v;
-            }
-            scale = rsqrtf(warp_sum(squares) / head_dim + eps);
+    prepare_heads_into(from, from_stride, from_offset, from_heads, weight, to, heads, head_dim, rope_dim, base,
+                       first_row, start, eps);
+}
+
+extern "C" __global__ void prepare_heads_f32(const float* __restrict__ from, int from_stride, int from_offset,
+                                             int from_heads, const float* __restrict__ weight, float* __restrict__ to,
+                                             int heads, int head_dim, int rope_dim, float base, int first_row,
+                                             int start, float eps) {
+    prepare_heads_into(from, from_stride, from_offset, from_heads, weight, to, heads, head_dim, rope_dim, base,
+                       first_row, start, eps);
+}
+
+// Block (block of keys), a warp: the pooled index key of block `first + blockIdx.x` into its row of `out`: the mean of
+// its `ratio` rows of `head_dim` f16 in `raw`, prepared as prepare_head says for the block's first position.
+extern "C" __global__ void pool_blocks(const __half* __restrict__ raw, const float* __restrict__ weight,
+                                       float* __restrict__ out, int head_dim, int ratio, int first, int rope_dim,
+                                       float base, float eps) {
+    const int block = first + blockIdx.x;
+    const __half* rows = raw + static_cast<size_t>(block) * ratio * head_dim;
+    const float share = 1.0f / ratio;
+    auto mean = [&](int d) {
+        float sum = 0.0f;
+        for (int r = 0; r < ratio; ++r) {
+            sum += __half2float(rows[r * head_dim + d]);
         }
-        auto value = [&](int d) { return in[d] * scale * (weight != nullptr ? weight[d] : 1.0f); };
-        const int half = rope_dim / 2;
-        for (int d = lane; d < head_dim; d += 32) {
-            if (d < rope_dim) {
-                const int pair = d % half;
-                const float theta = position * powf(base, -2.0f * pair / rope_dim);
-                float sin, cos;
-                sincosf(theta, &sin, &cos);
-                const float a = value(pair), b = value(pair + half);
-                out[d] = __float2half_rn(d < half ? a * cos - b * sin : a * sin + b * cos);
-            } else {
-                out[d] = __float2half_rn(value(d));
-            }
-        }
-    }
+        return sum * share;
+    };
+    prepare_head(mean, out + static_cast<size_t>(block) * head_dim, weight, head_dim, rope_dim, base,
+                 static_cast<float>(block * ratio), eps);
 }
 
 // The width of the heads attend_groups takes, the query heads that share a key head, and a block's keys a tile, warps
 // and tokens: a warp's 16 rows of the products are 2 tokens of the 8 query heads.
 constexpr int GROUP_DIM = 256, GROUP = 8, GROUP_KEYS = 32, GROUP_WARPS = 4, GROUP_TOKENS = 2 * GROUP_WARPS;
+
+// Rows a bit of a mask stands for: a byte covers a tile of GROUP_KEYS rows.
+constexpr int MASK_BLOCK = GROUP_KEYS / 8;
+
+// Block (slot of `stride`), a thread a tile of GROUP_KEYS rows: the token's byte of each tile of its mask, a byte a
+// tile and token, `stride` tokens a tile; a bit stands for a block of MASK_BLOCK rows, set where the token picks it,
+// its `counts[token]` picks in key order, or does not see it yet. A slot past the tokens takes the last token's.
+extern "C" __global__ void pick_mask(const unsigned* __restrict__ picks, const int* __restrict__ counts, int k,
+                                     uint8_t* __restrict__ mask, int stride, int tiles, int tokens, int start) {
+    constexpr int PER = GROUP_KEYS / MASK_BLOCK;
+    const int token = min(static_cast<int>(blockIdx.x), tokens - 1), count = counts[token];
+    const unsigned* row = picks + static_cast<size_t>(token) * k;
+    const int open = (start + token + 1) / MASK_BLOCK;
+    for (int tile = threadIdx.x; tile < tiles; tile += blockDim.x) {
+        const int first = tile * PER;
+        int lo = 0, hi = count;
+        while (lo < hi) {
+            const int mid = (lo + hi) / 2;
+            if (static_cast<int>(row[mid]) < first) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        unsigned bits = 0;
+        for (int i = lo; i < count && static_cast<int>(row[i]) < first + PER; ++i) {
+            bits |= 1u << (row[i] - first);
+        }
+        for (int b = max(first, open); b < first + PER; ++b) {
+            bits |= 1u << (b - first);
+        }
+        mask[static_cast<size_t>(tile) * stride + blockIdx.x] = static_cast<uint8_t>(bits);
+    }
+}
 
 // Chunk c of 8 halves of row r of a tile of rows GROUP_DIM wide, swizzled so that 8 rows at one chunk fall in distinct
 // banks.
@@ -126,14 +210,15 @@ __device__ __forceinline__ uint32_t pack_halves(float lo, float hi) {
 
 // Block (8 tokens, key head, split) of 4 warps, the last tokens first: attention on the tensor cores, f16 in, f32 sums.
 // Each query head of the key head attends over the rows from `split * part` on up to its token's own, `start + token`,
-// scaled by `scale`. Unsplit, the output, gated by the sigmoid of its gate (a head every `gate_stride` floats from
+// those of the blocks its bits of `mask` set where there is one (as pick_mask lays it out, `mask_stride` tokens a
+// tile), scaled by `scale`; tiles no token of the block picks are passed over. Unsplit, the output, gated by the sigmoid of its gate (a head every `gate_stride` floats from
 // `gate_offset` on in `gates`), goes to its head of `out`; split, the block leaves each head's running maximum (in
 // base 2), sum and output in its slot of `parts` for merge_groups.
 template <Architecture Arch>
 __device__ __forceinline__ void attend_groups_block(const __half* queries, const __half* keys, const __half* values,
                                                     const float* gates, int gate_stride, int gate_offset, float* out,
                                                     int heads, int kv_heads, int tokens, int start, float scale,
-                                                    float* parts, int part) {
+                                                    float* parts, int part, const uint8_t* mask, int mask_stride) {
     constexpr int D = GROUP_DIM, T = GROUP_KEYS, M = GROUP * GROUP_TOKENS, CHUNKS = D / 8;
     constexpr int THREADS = 32 * GROUP_WARPS;
     extern __shared__ __align__(16) uint16_t group_tiles[];
@@ -166,19 +251,40 @@ __device__ __forceinline__ void attend_groups_block(const __half* queries, const
             Arch::copy_16(to + chunk_at(r, c), from, in ? 16 : 0);
         }
     };
-    load(ks, keys, begin);
+    // The bits of the block's tokens for the tile of rows from `first`, a byte a token, every bit set without a mask.
+    const auto bits = [&](int first) -> uint64_t {
+        return mask == nullptr
+                   ? ~0ull
+                   : *reinterpret_cast<const uint64_t*>(mask + static_cast<size_t>(first / T) * mask_stride + t0);
+    };
+    // The first tile from `first` on that a token of the block picks.
+    const auto picked = [&](int first) {
+        while (first < end && bits(first) == 0) {
+            first += T;
+        }
+        return first;
+    };
+    int first = picked(begin);
+    if (first < end) {
+        load(ks, keys, first);
+    }
     Arch::copies_grouped();
     // The lane's two rows of the products: heads g of tokens t0 + 2 * warp and the one after, each seeing the keys up
     // to its own position; a row past the tokens sees those of the last.
-    int limit[2];
+    int limit[2], row_shift[2];
 #pragma unroll
     for (int i = 0; i < 2; i++) {
         limit[i] = min(start + min(t0 + 2 * warp + i, last), end - 1);
+        row_shift[i] = 8 * (min(t0 + 2 * warp + i, last) - t0);
     }
     const float factor = scale * 1.4426950408889634f;
     float o[D / 8][4] = {}, most[2] = {-INFINITY, -INFINITY}, sum[2] = {0.0f, 0.0f};
 #pragma unroll 1
-    for (int first = begin; first < end; first += T) {
+    while (first < end) {
+        const int following = picked(first + T);
+        const uint64_t tile_bits = bits(first);
+        const unsigned row_bits[2] = {static_cast<unsigned>(tile_bits >> row_shift[0]) & 0xffu,
+                                      static_cast<unsigned>(tile_bits >> row_shift[1]) & 0xffu};
         load(vs, values, first);
         Arch::copies_grouped();
         Arch::template copies_pending<1>();
@@ -198,8 +304,8 @@ __device__ __forceinline__ void attend_groups_block(const __half* queries, const
             }
         }
         __syncthreads();
-        if (first + T < end) {
-            load(ks, keys, first + T);
+        if (following < end) {
+            load(ks, keys, following);
         }
         Arch::copies_grouped();
         float top[2] = {most[0], most[1]};
@@ -208,7 +314,8 @@ __device__ __forceinline__ void attend_groups_block(const __half* queries, const
 #pragma unroll
             for (int e = 0; e < 4; e++) {
                 const int key = first + 8 * n + 2 * tq + (e & 1);
-                s[n][e] = key <= limit[e >> 1] ? s[n][e] * factor : -INFINITY;
+                const bool seen = key <= limit[e >> 1] && (row_bits[e >> 1] >> ((key % T) / MASK_BLOCK) & 1u) != 0;
+                s[n][e] = seen ? s[n][e] * factor : -INFINITY;
                 top[e >> 1] = fmaxf(top[e >> 1], s[n][e]);
             }
         }
@@ -259,6 +366,7 @@ __device__ __forceinline__ void attend_groups_block(const __half* queries, const
             }
         }
         __syncthreads();
+        first = following;
     }
 #pragma unroll
     for (int i = 0; i < 2; i++) {
@@ -297,9 +405,9 @@ __device__ __forceinline__ void attend_groups_block(const __half* queries, const
     extern "C" __global__ void __launch_bounds__(32 * GROUP_WARPS, 1)                                             \
         attend_groups(const __half* queries, const __half* keys, const __half* values, const float* gates,        \
                       int gate_stride, int gate_offset, float* out, int heads, int kv_heads, int tokens, int start, \
-                      float scale, float* parts, int part) {                                                      \
+                      float scale, float* parts, int part, const uint8_t* mask, int mask_stride) {                \
         attend_groups_block<Arch>(queries, keys, values, gates, gate_stride, gate_offset, out, heads, kv_heads,  \
-                                  tokens, start, scale, parts, part);                                             \
+                                  tokens, start, scale, parts, part, mask, mask_stride);                          \
     }
 
 // Block (token, head), a thread a dim: merges the parts attend_groups left of the head, `splits` slots of up to `part`
