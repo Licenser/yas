@@ -188,7 +188,7 @@ fn a_layer_over_handed_keys_attends_as_the_compressed_layer_it_reads() {
             let rows = &rows[1..];
             let x = &inputs[layer][at * dim..(at + 1) * dim];
             let mut out = vec![0.0; dim];
-            attention(&tiny, &handed, layer).draft_over(x, last, rows, &mut out);
+            attention(&tiny, &handed, layer).draft_over(x, last, rows, &mut out, None);
             let want = reference.floats(&format!("attn.{layer}.output"));
             let want = &want[at * dim..(at + 1) * dim];
             assert_close(&out, want, 1e-6, &format!("layer {layer} at {at}"));

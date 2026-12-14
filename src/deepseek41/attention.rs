@@ -11,6 +11,7 @@ pub use gpu::{GpuHandoff, Vectors, key_bytes};
 use crate::deepseek41::compressor::{Compressor, CompressorWeights, Pending};
 use crate::deepseek41::config::{self, AttentionSizes, Config};
 use crate::deepseek41::indexer::{Indexer, IndexerWeights};
+use crate::deepseek41::kernels::Kernels;
 use crate::deepseek41::rope::{Rope, Rotation};
 use crate::deepseek41::rounding;
 use crate::gpu::{Gpu, GpuError};
@@ -541,25 +542,40 @@ impl<'a> Attention<'a> {
     }
 
     /// Attends each token of the block `x`, at positions after `last`, over the layer's window in
-    /// `memory` up to `last` and over every key of the block, as a draft stage does; writes each
-    /// token's output into `out`.
+    /// `memory` up to `last` and over every key of the block, as a draft stage does, its products
+    /// queued on the GPU of `kernels` where its weights are; writes each token's output into `out`.
     ///
     /// # Panics
     ///
-    /// When `x` is not whole tokens, `out` differs from it in length, or `memory` is not for this
-    /// layer's model.
-    pub fn draft(&self, x: &[f32], last: Position, memory: &Memory, out: &mut [f32]) {
+    /// When `x` is not whole tokens, `out` differs from it in length, `memory` is not for this
+    /// layer's model, or the GPU fails.
+    pub fn draft(
+        &self,
+        x: &[f32],
+        last: Position,
+        memory: &Memory,
+        out: &mut [f32],
+        kernels: Option<&Kernels>,
+    ) {
         let window: Vec<&[f32]> = memory.windows[self.layer].keys(last.0 as usize).collect();
-        self.draft_over(x, last, &window, out);
+        self.draft_over(x, last, &window, out, kernels);
     }
 
     /// Attends each token of the block `x`, at positions after `last`, over the keys of `context`
-    /// and every key of the block; writes each token's output into `out`.
+    /// and every key of the block, its products queued on the GPU of `kernels` where its weights
+    /// are; writes each token's output into `out`.
     ///
     /// # Panics
     ///
-    /// When `x` is not whole tokens or `out` differs from it in length.
-    pub fn draft_over(&self, x: &[f32], last: Position, context: &[&[f32]], out: &mut [f32]) {
+    /// When `x` is not whole tokens, `out` differs from it in length, or the GPU fails.
+    pub fn draft_over(
+        &self,
+        x: &[f32],
+        last: Position,
+        context: &[&[f32]],
+        out: &mut [f32],
+        kernels: Option<&Kernels>,
+    ) {
         let AttentionSizes {
             heads,
             head_dim,
@@ -577,10 +593,19 @@ impl<'a> Attention<'a> {
             .map(|p| self.rope.at(Position(p)))
             .collect();
         let tail = head_dim - rope_dim;
-        let low_rank = self.project_normed(&self.weights.q_a, &self.weights.q_norm, x);
+        // A single token's heads go out whole on the GPU, so only blocks queue there.
+        let blocks = rotations.len() > 1;
+        let kernels = kernels.filter(|kernels| blocks && self.drafts_on(kernels.gpu));
+        let (low_rank, block) = if let Some(kernels) = kernels {
+            let (low_rank, keys) = (self.projected_on_gpu(kernels, x)).expect("the GPU projects");
+            let low_rank = self.normed(&low_rank, self.weights.q_a.rows(), &self.weights.q_norm);
+            (low_rank, self.placed(&keys, start))
+        } else {
+            let low_rank = self.project_normed(&self.weights.q_a, &self.weights.q_norm, x);
+            (low_rank, self.keys(x, start))
+        };
         let mut queries = vec![0.0; rotations.len() * heads * head_dim];
         self.weights.q_b.apply(&low_rank, &mut queries);
-        let block = self.keys(x, start);
         let keys: Vec<&[f32]> = (context.iter().copied())
             .chain(block.chunks_exact(head_dim))
             .collect();
@@ -598,7 +623,12 @@ impl<'a> Attention<'a> {
             }
             rounding::fp8(out);
         }
-        self.project_out(&heads_out, out);
+        if let Some(kernels) = kernels {
+            let projected = self.project_out_from(kernels, &heads_out);
+            out.copy_from_slice(&projected.expect("the GPU projects"));
+        } else {
+            self.project_out(&heads_out, out);
+        }
     }
 
     /// The keys a draft reads at this layer after `last`: the window's up to `last`, oldest first,
@@ -637,10 +667,18 @@ impl<'a> Attention<'a> {
     /// Each token's key of `x`, at positions from `start` on, rotated and rounded as a window
     /// holds it.
     fn keys(&self, x: &[f32], start: Position) -> Vec<f32> {
+        let mut raw = vec![0.0; x.len() / self.weights.kv.cols() * self.weights.kv.rows()];
+        self.weights.kv.apply(x, &mut raw);
+        self.placed(&raw, start)
+    }
+
+    /// The keys `raw` projects to, at positions from `start` on, normed, rotated and rounded as a
+    /// window holds them.
+    fn placed(&self, raw: &[f32], start: Position) -> Vec<f32> {
         let AttentionSizes {
             head_dim, rope_dim, ..
         } = self.sizes;
-        let mut keys = self.project_normed(&self.weights.kv, &self.weights.kv_norm, x);
+        let mut keys = self.normed(raw, self.weights.kv.rows(), &self.weights.kv_norm);
         for (key, position) in keys.chunks_exact_mut(head_dim).zip(start.0..) {
             self.rope
                 .at(Position(position))
@@ -715,6 +753,11 @@ impl<'a> Attention<'a> {
         let rows = matrix.rows();
         let mut raw = vec![0.0; x.len() / matrix.cols() * rows];
         matrix.apply(x, &mut raw);
+        self.normed(&raw, rows, weight)
+    }
+
+    /// Each row of `raw`, `rows` long, normed by `weight`.
+    fn normed(&self, raw: &[f32], rows: usize, weight: &[f32]) -> Vec<f32> {
         let mut normed = vec![0.0; raw.len()];
         for (raw, normed) in raw.chunks_exact(rows).zip(normed.chunks_exact_mut(rows)) {
             rms_norm(raw, weight, self.norm_eps, normed);

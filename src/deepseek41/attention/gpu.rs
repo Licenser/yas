@@ -571,6 +571,62 @@ impl Attention<'_> {
         self.project_out_on_gpu(kernels, &parts)
     }
 
+    /// Whether a draft's products run on `gpu`: its projections in and out are there.
+    pub(super) fn drafts_on(&self, gpu: &Gpu) -> bool {
+        let weights = &self.weights;
+        let ins = weights.q_a.is_on(gpu) && weights.kv.is_on(gpu);
+        ins && weights.out_b.is_on(gpu) && weights.out_a.iter().all(|w| w.is_on(gpu))
+    }
+
+    /// The low-rank queries and the keys of the tokens of `x`, before their norms, projected in
+    /// one queue on the GPU of `kernels`.
+    pub(super) fn projected_on_gpu(
+        &self,
+        kernels: &Kernels,
+        x: &[f32],
+    ) -> Result<(Vec<f32>, Vec<f32>), GpuError> {
+        let gpu = kernels.gpu;
+        let x = gpu.upload(x)?;
+        let low_rank = self.weights.q_a.apply_on_gpu(gpu, &x)?;
+        let keys = self.weights.kv.apply_on_gpu(gpu, &x)?;
+        Ok((gpu.download(&low_rank)?, gpu.download(&keys)?))
+    }
+
+    /// [`Attention::project_out`] of the heads' outputs `heads_out`, in one queue on the GPU of
+    /// `kernels`.
+    pub(super) fn project_out_from(
+        &self,
+        kernels: &Kernels,
+        heads_out: &[f32],
+    ) -> Result<Vec<f32>, GpuError> {
+        let gpu = kernels.gpu;
+        let AttentionSizes {
+            heads,
+            head_dim,
+            out_groups,
+            ..
+        } = self.sizes;
+        let (all, width) = (heads * head_dim, heads * head_dim / out_groups);
+        let tokens = heads_out.len() / all;
+        let heads_out = gpu.upload(heads_out)?;
+        let part = |g: usize| {
+            // SAFETY: the copy writes every column of the part.
+            let mut part = unsafe { gpu.unwritten(tokens * width) }?;
+            let from = Columns {
+                width: all,
+                offset: g * width,
+            };
+            let to = Columns { width, offset: 0 };
+            kernels.copy_columns(&heads_out, from, &mut part, to, width)?;
+            Ok(Attended::Floats(part))
+        };
+        let parts = (0..out_groups)
+            .map(part)
+            .collect::<Result<Vec<_>, GpuError>>()?;
+        let out = self.project_out_on_gpu(kernels, &parts)?;
+        gpu.download(&out)
+    }
+
     /// The groups' matrices on `gpu`, where one launch multiplies a single token's groups.
     fn single_groups(&self, gpu: &Gpu) -> Option<Vec<&GpuMatrix>> {
         let matrices = self.weights.out_a.iter().map(|w| w.matrix_on(gpu));

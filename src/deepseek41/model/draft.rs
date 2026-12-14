@@ -670,8 +670,9 @@ impl<'a> Drafter<'a> {
             panic!("a DSpark drafter and its memory");
         };
         let mut stream = self.anchored(model, anchor);
+        let kernels = model.on_gpu.as_ref().map(|on_gpu| &on_gpu.kernels);
         let attend = |stage: &Block, x: &[f32], out: &mut [f32]| {
-            stage.attention.draft(x, last, windows, out);
+            stage.attention.draft(x, last, windows, out, kernels);
         };
         let (x, normed) = self.staged(model, &mut stream, &weights.norm, attend);
         let vocab = model.vocab();
@@ -717,9 +718,10 @@ impl<'a> Drafter<'a> {
             .map(|context| context.chunks_exact(head_dim).collect())
             .collect();
         let mut stage_keys = keys.iter();
+        let kernels = model.on_gpu.as_ref().map(|on_gpu| &on_gpu.kernels);
         let attend = |stage: &Block, x: &[f32], out: &mut [f32]| {
             let keys = stage_keys.next().expect("keys for each stage");
-            stage.attention.draft_over(x, last, keys, out);
+            stage.attention.draft_over(x, last, keys, out, kernels);
         };
         let (_, normed) = self.staged(model, &mut stream, &weights.norm, attend);
         let context = keys.last().expect("stages");
