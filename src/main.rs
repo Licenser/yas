@@ -259,18 +259,12 @@ struct Loading {
     drafts: Option<Drafts>,
 }
 
-/// A drafter's file and the ordinal of its GPU, when one is named.
+/// A drafter's file, the ordinal of its GPU when one is named, and the rule its drafts are read by.
 struct Drafts {
     gguf: Gguf,
     card: Option<usize>,
+    rule: Verify,
 }
-
-/// How many drafts a step of the server's decoding reads: those the confidence head gives at
-/// least a 0.3 chance that they and all before them hit, while the latest steps kept 2 a step.
-const DRAFTS: Verify = Verify::Gated {
-    least: 2.0,
-    sure: 0.3,
-};
 
 impl Loading {
     /// Opens the GPUs and loads the model on this thread, so their contexts are current here;
@@ -316,8 +310,8 @@ impl Loading {
             }
             None => None,
         };
-        let drafting =
-            (drafter.as_ref()).map(|drafter| Drafting::new(drafter, DRAFTS, self.context));
+        let drafting = (drafter.as_ref().zip(self.drafts.as_ref()))
+            .map(|(drafter, drafts)| Drafting::new(drafter, drafts.rule, self.context));
         let reading = Reading {
             readers: Readers::default(),
             progress: Some(&self.progress),
@@ -373,12 +367,12 @@ impl Drafts {
     }
 }
 
-/// Opens the drafter at a path with the card `cli` names.
+/// Opens the drafter at a path with the card and the rule `cli` names.
 fn drafts(cli: &Cli) -> impl Fn(&Path) -> Result<Drafts, StartError> {
-    let card = cli.draft_card();
+    let (card, rule) = (cli.draft_card(), cli.drafts());
     move |path| {
         let gguf = Gguf::open(path).map_err(StartError::DraftFile)?;
-        Ok(Drafts { gguf, card })
+        Ok(Drafts { gguf, card, rule })
     }
 }
 

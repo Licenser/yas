@@ -4,6 +4,7 @@
 mod tests;
 
 use crate::api::ApiKey;
+use crate::deepseek41::model::draft::Verify;
 use crate::deepseek41::moe::ExpertBonus;
 use clap::Parser;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -65,6 +66,14 @@ pub struct Cli {
     /// first of `--gpu` when none is given, shared with the model on a GPU it uses.
     #[arg(long, env = "YAS_DRAFT_CARD", requires = "drafter")]
     draft_card: Option<usize>,
+
+    /// How many of a block's drafts a step reads, by one of these rules:
+    ///   fixed:<n> the first n;
+    ///   sure:<chance> those the drafter gives this chance to hit, with all before them;
+    ///   gated:<kept>:<chance> as sure while the last 8 steps kept <kept> a step; else 1 in 16.
+    #[arg(long, env = "YAS_DRAFTS", requires = "drafter", default_value = Verify::DEFAULT)]
+    #[arg(verbatim_doc_comment)]
+    drafts: Verify,
 }
 
 impl Cli {
@@ -132,5 +141,11 @@ impl Cli {
     #[must_use]
     pub fn draft_card(&self) -> Option<usize> {
         self.draft_card
+    }
+
+    /// The rule the drafter's drafts are read by.
+    #[must_use]
+    pub fn drafts(&self) -> Verify {
+        self.drafts
     }
 }

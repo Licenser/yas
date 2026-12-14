@@ -24,6 +24,9 @@ pub enum Verify {
 }
 
 impl Verify {
+    /// The rule the server and decode-bench read drafts by when none is given.
+    pub const DEFAULT: &'static str = "gated:2:0.3";
+
     /// How many of `confidence`'s drafts a step reads.
     fn drafts(self, confidence: &[f32]) -> usize {
         match self {

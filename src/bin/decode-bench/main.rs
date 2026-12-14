@@ -72,7 +72,7 @@ struct Cli {
     draft_card: Option<usize>,
     /// The rules timed in turn after plain decoding, each telling how many drafts a step reads:
     /// fixed:<drafts>, sure:<chance from 0 to 1> or gated:<drafts kept>:<chance>.
-    #[arg(long, value_delimiter = ',', default_value = "gated:2:0.3")]
+    #[arg(long, value_delimiter = ',', default_value = Verify::DEFAULT)]
     drafts: Vec<Verify>,
 }
 

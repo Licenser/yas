@@ -1,4 +1,5 @@
 use super::Cli;
+use crate::deepseek41::model::draft::Verify;
 use clap::Parser;
 use clap::error::ErrorKind;
 
@@ -17,4 +18,41 @@ fn an_expert_bonus_is_a_share_given_without_a_learned_profile() {
         "learned",
     ];
     assert_eq!(kind(&learning), ErrorKind::ArgumentConflict);
+}
+
+/// A server with a drafter reads its drafts by `gated:2:0.3` unless it is given another rule.
+#[test]
+fn a_drafter_reads_by_the_gated_rule_unless_given_another() {
+    let read = |args: &[&str]| Cli::try_parse_from(args).unwrap().drafts();
+    let gated = Verify::Gated {
+        least: 2.0,
+        sure: 0.3,
+    };
+    assert_eq!(read(&["yas", "--drafter", "d.gguf"]), gated);
+    let named = |rule| read(&["yas", "--drafter", "d.gguf", "--drafts", rule]);
+    assert_eq!(named("fixed:3"), Verify::Fixed(3));
+    assert_eq!(named("sure:0.5"), Verify::Sure(0.5));
+    let gated = Verify::Gated {
+        least: 1.5,
+        sure: 0.2,
+    };
+    assert_eq!(named("gated:1.5:0.2"), gated);
+}
+
+/// A rule is turned down without a drafter, and one of none of the forms with the forms named.
+#[test]
+fn a_rule_needs_a_drafter_and_one_of_the_forms() {
+    let alone = Cli::try_parse_from(["yas", "--drafts", "fixed:3"]).unwrap_err();
+    assert_eq!(alone.kind(), ErrorKind::MissingRequiredArgument);
+    let often = ["yas", "--drafter", "d.gguf", "--drafts", "often"];
+    let unknown = Cli::try_parse_from(often).unwrap_err();
+    assert_eq!(unknown.kind(), ErrorKind::ValueValidation);
+    let told = unknown.to_string();
+    for form in [
+        "fixed:<drafts>",
+        "sure:<chance from 0 to 1>",
+        "gated:<drafts kept>:<chance>",
+    ] {
+        assert!(told.contains(form), "{told}");
+    }
 }
