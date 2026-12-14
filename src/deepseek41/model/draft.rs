@@ -1,14 +1,16 @@
-//! The draft stages (`DSpark`): from the backbone's inputs to a few of its layers at a token, and
-//! the token the backbone picked after it, they guess a block of the tokens that follow, which the
+//! The draft stages (`DSpark`, `DFly2`): from what the backbone hands out at a token, and the
+//! token the backbone picked after it, they guess a block of the tokens that follow, which the
 //! backbone then checks in one pass.
 
 mod decode;
+mod fly;
 #[cfg(test)]
 mod tests;
 
 pub use decode::{DraftCounts, Drafting, Verify, VerifyError};
+pub use fly::{Correction, FlyWeights, Fusion};
 
-use super::{Block, Model, first_alone};
+use super::{Block, Model, Sequence, first_alone};
 use crate::deepseek41::attention::Memory;
 use crate::deepseek41::config::{self, AttentionSizes, Config, Hyper, Layer};
 use crate::deepseek41::hyper::collapse;
@@ -95,7 +97,14 @@ pub struct DraftWeights<'a> {
 pub struct Drafter<'a> {
     settings: DraftSettings,
     stages: Vec<Block<'a>>,
-    weights: DraftWeights<'a>,
+    around: Around<'a>,
+}
+
+/// What a drafter adds around its stages, by its kind.
+#[derive(Debug)]
+enum Around<'a> {
+    DSpark(Box<DraftWeights<'a>>),
+    DFly2(Box<FlyWeights<'a>>),
 }
 
 /// What the stages keep of a sequence: each stage's window of main keys.
@@ -103,11 +112,11 @@ pub struct Drafter<'a> {
 pub struct DraftMemory(Memory);
 
 /// A draft block: the tokens the stages guess after the token the backbone picked, each with its
-/// logits and the confidence head's score.
+/// logits and a score whose sigmoid is the chance the drafter gives it.
 #[derive(Clone, Debug)]
 pub struct Draft {
     pub tokens: Vec<TokenId>,
-    /// A row of logits a token, the Markov bias of the token before added.
+    /// A row of logits a token.
     pub logits: Vec<f32>,
     pub confidence: Vec<f32>,
 }
@@ -410,13 +419,32 @@ impl<'a> Drafter<'a> {
         let mut stages = (0..settings.stages.layers.len())
             .map(|stage| Block::load(&loader, stage, None))
             .collect::<Result<Vec<_>, LoadError>>()?;
-        let mut weights = loader.draft(settings.targets.len(), vocab)?;
+        let mut around = match settings.kind {
+            Kind::DSpark => Around::DSpark(Box::new(loader.draft(settings.targets.len(), vocab)?)),
+            Kind::DFly2 => Around::DFly2(Box::new(loader.fly()?)),
+        };
         // Each matrix with whether it goes on the card; the Markov rows are read a row at a time.
-        let mut matrices: Vec<(&mut Weights<'a>, bool)> = vec![
-            (&mut weights.main, true),
-            (&mut weights.markov_embed, false),
-            (&mut weights.markov_head, true),
-        ];
+        let mut matrices: Vec<(&mut Weights<'a>, bool)> = match &mut around {
+            Around::DSpark(weights) => vec![
+                (&mut weights.main, true),
+                (&mut weights.markov_embed, false),
+                (&mut weights.markov_head, true),
+            ],
+            Around::DFly2(weights) => {
+                let c = &mut weights.correction;
+                let dense = [
+                    &mut weights.fusion.project,
+                    &mut c.gate,
+                    &mut c.up,
+                    &mut c.down,
+                ];
+                let attention = [&mut c.q_a, &mut c.q_b, &mut c.kv, &mut c.block_gate];
+                (dense.into_iter().chain(attention).chain(&mut c.out_a))
+                    .chain([&mut c.out_b])
+                    .map(|weights| (weights, true))
+                    .collect()
+            }
+        };
         for (stage, block) in stages.iter_mut().enumerate() {
             let (always, experts) = block.weights_mut();
             matrices.extend(always.map(|weights| (weights, true)));
@@ -443,7 +471,7 @@ impl<'a> Drafter<'a> {
         Ok(Self {
             settings,
             stages,
-            weights,
+            around,
         })
     }
 
@@ -490,17 +518,20 @@ impl<'a> Drafter<'a> {
     ///
     /// When `hidden` is not whole tokens or `memory` is not this drafter's.
     pub fn remember(&self, hidden: &[f32], start: Position, memory: &mut DraftMemory) {
+        let Around::DSpark(weights) = &self.around else {
+            return;
+        };
         if hidden.is_empty() {
             return;
         }
-        let main = &self.weights.main;
+        let main = &weights.main;
         let mut projected = vec![0.0; hidden.len() / main.cols() * main.rows()];
         main.apply(hidden, &mut projected);
         let mut normed = vec![0.0; projected.len()];
         let eps = self.settings.stages.norm_eps;
         let rows = projected.chunks_exact(main.rows());
         for (row, out) in rows.zip(normed.chunks_exact_mut(main.rows())) {
-            rms_norm(row, &self.weights.main_norm, eps, out);
+            rms_norm(row, &weights.main_norm, eps, out);
         }
         for stage in &self.stages {
             stage.attention.remember(&normed, start, &mut memory.0);
@@ -512,7 +543,8 @@ impl<'a> Drafter<'a> {
     ///
     /// # Panics
     ///
-    /// When `model` is not the backbone or `memory` is not this drafter's.
+    /// When `model` is not the backbone, `memory` is not this drafter's, or the drafter is not
+    /// [`Kind::DSpark`].
     #[must_use]
     pub fn draft(
         &self,
@@ -521,18 +553,89 @@ impl<'a> Drafter<'a> {
         last: Position,
         memory: &DraftMemory,
     ) -> Draft {
+        let Around::DSpark(weights) = &self.around else {
+            panic!("a DSpark drafter");
+        };
+        let mut stream = self.anchored(model, anchor);
+        let attend = |stage: &Block, x: &[f32], out: &mut [f32]| {
+            stage.attention.draft(x, last, &memory.0, out);
+        };
+        let (x, normed) = self.staged(&mut stream, &weights.norm, attend);
+        let vocab = model.vocab();
+        let mut logits = vec![0.0; self.settings.block * vocab];
+        model.head.apply(&normed, &mut logits);
+        markov(weights, anchor, &x, logits)
+    }
+
+    /// The block `DFly2` drafts from `anchor`, the token the backbone picked after the last
+    /// position `sequence` holds, from what the backbone handed out there: its last row `hidden`,
+    /// as its head read it, and each target layer's `picks`.
+    ///
+    /// # Panics
+    ///
+    /// When `model` is not the backbone, `sequence` holds nothing, or the drafter is not
+    /// [`Kind::DFly2`].
+    #[must_use]
+    pub fn fly(
+        &self,
+        model: &Model,
+        sequence: &Sequence,
+        anchor: TokenId,
+        hidden: &[f32],
+        picks: &[Vec<usize>],
+    ) -> Draft {
+        let Around::DFly2(weights) = &self.around else {
+            panic!("a DFly2 drafter");
+        };
         let config = &self.settings.stages;
-        let (block, copies) = (self.settings.block, config.hyper.copies);
-        let mut ids = vec![self.settings.noise; block];
+        let (dim, head_dim) = (config.dim, config.attention.head_dim);
+        let last = Position(sequence.next().0.checked_sub(1).expect("a token held"));
+        let mut stream = self.anchored(model, anchor);
+        let fused = (weights.fusion).fused(&stream[..dim], hidden, config.norm_eps);
+        for copy in stream[..config.hyper.copies * dim].chunks_exact_mut(dim) {
+            for (x, fused) in copy.iter_mut().zip(&fused) {
+                *x += fused;
+            }
+        }
+        let contexts: Vec<Vec<f32>> = (self.settings.targets.iter().zip(picks))
+            .map(|(layer, picks)| model.context(sequence, *layer, picks))
+            .collect();
+        let keys: Vec<Vec<&[f32]>> = (contexts.iter())
+            .map(|context| context.chunks_exact(head_dim).collect())
+            .collect();
+        let mut stage_keys = keys.iter();
+        let attend = |stage: &Block, x: &[f32], out: &mut [f32]| {
+            let keys = stage_keys.next().expect("keys for each stage");
+            stage.attention.draft_over(x, last, keys, out);
+        };
+        let (_, normed) = self.staged(&mut stream, &weights.norm, attend);
+        let context = keys.last().expect("stages");
+        let start = Position(last.0 + 1);
+        (weights.correction).pick(model, config, &normed, context, anchor, start)
+    }
+
+    /// The stream of a block: `anchor`, then the mask in each other place.
+    fn anchored(&self, model: &Model, anchor: TokenId) -> Vec<f32> {
+        let mut ids = vec![self.settings.noise; self.settings.block];
         ids[0] = anchor;
-        let mut stream = model.embedded(&ids);
+        model.embedded(&ids)
+    }
+
+    /// Runs `stream` through the stages, each attending by `attend`; gives the rows they collapse
+    /// to, and those rows normed by `norm`.
+    fn staged(
+        &self,
+        stream: &mut [f32],
+        norm: &[f32],
+        mut attend: impl FnMut(&Block, &[f32], &mut [f32]),
+    ) -> (Vec<f32>, Vec<f32>) {
+        let config = &self.settings.stages;
+        let (block, copies, dim) = (self.settings.block, config.hyper.copies, config.dim);
         let mut pre = first_alone(block, copies);
         for stage in &self.stages {
-            let attend =
-                |x: &[f32], out: &mut [f32]| stage.attention.draft(x, last, &memory.0, out);
-            pre = stage.around(&mut stream, &pre, config, attend);
+            let attend = |x: &[f32], out: &mut [f32]| attend(stage, x, out);
+            pre = stage.around(stream, &pre, config, attend);
         }
-        let dim = config.dim;
         let mut x = vec![0.0; block * dim];
         let tokens = stream
             .chunks_exact(copies * dim)
@@ -542,46 +645,43 @@ impl<'a> Drafter<'a> {
         }
         let mut normed = vec![0.0; x.len()];
         for (x, out) in x.chunks_exact(dim).zip(normed.chunks_exact_mut(dim)) {
-            rms_norm(x, &self.weights.norm, config.norm_eps, out);
+            rms_norm(x, norm, config.norm_eps, out);
         }
-        let vocab = model.vocab();
-        let mut logits = vec![0.0; block * vocab];
-        model.head.apply(&normed, &mut logits);
-        self.markov(anchor, &x, logits)
+        (x, normed)
     }
+}
 
-    /// Picks each token of a block in turn from its `logits` with the Markov bias of the token
-    /// before, the first's `anchor`, and scores it from the stages' output `x` and that token.
-    fn markov(&self, anchor: TokenId, x: &[f32], mut logits: Vec<f32>) -> Draft {
-        let DraftWeights {
-            markov_embed,
-            markov_head,
-            confidence: weights,
-            ..
-        } = &self.weights;
-        let embed = markov_embed.in_memory().expect("the Markov rows in memory");
-        let (rank, vocab) = (markov_embed.cols(), markov_head.rows());
-        let dim = x.len() / (logits.len() / vocab);
-        let (mut tokens, mut confidence) = (Vec::new(), Vec::new());
-        let mut previous = anchor;
-        let mut joined = vec![0.0; dim + rank];
-        let mut bias = vec![0.0; vocab];
-        for (x, logits) in x.chunks_exact(dim).zip(logits.chunks_exact_mut(vocab)) {
-            joined[..dim].copy_from_slice(x);
-            embed.row(previous.0 as usize, &mut joined[dim..]);
-            markov_head.apply(&joined[dim..], &mut bias);
-            for (logit, bias) in logits.iter_mut().zip(&bias) {
-                *logit += bias;
-            }
-            confidence.push(dot(weights, &joined));
-            previous = TokenId(u32::try_from(likeliest(logits)).expect("vocabularies fit in u32"));
-            tokens.push(previous);
+/// Picks each token of a block in turn from its `logits` with the Markov bias of the token before,
+/// the first's `anchor`, and scores it from the stages' output `x` and that token.
+fn markov(weights: &DraftWeights, anchor: TokenId, x: &[f32], mut logits: Vec<f32>) -> Draft {
+    let DraftWeights {
+        markov_embed,
+        markov_head,
+        confidence: weights,
+        ..
+    } = weights;
+    let embed = markov_embed.in_memory().expect("the Markov rows in memory");
+    let (rank, vocab) = (markov_embed.cols(), markov_head.rows());
+    let dim = x.len() / (logits.len() / vocab);
+    let (mut tokens, mut confidence) = (Vec::new(), Vec::new());
+    let mut previous = anchor;
+    let mut joined = vec![0.0; dim + rank];
+    let mut bias = vec![0.0; vocab];
+    for (x, logits) in x.chunks_exact(dim).zip(logits.chunks_exact_mut(vocab)) {
+        joined[..dim].copy_from_slice(x);
+        embed.row(previous.0 as usize, &mut joined[dim..]);
+        markov_head.apply(&joined[dim..], &mut bias);
+        for (logit, bias) in logits.iter_mut().zip(&bias) {
+            *logit += bias;
         }
-        Draft {
-            tokens,
-            logits,
-            confidence,
-        }
+        confidence.push(dot(weights, &joined));
+        previous = TokenId(u32::try_from(likeliest(logits)).expect("vocabularies fit in u32"));
+        tokens.push(previous);
+    }
+    Draft {
+        tokens,
+        logits,
+        confidence,
     }
 }
 

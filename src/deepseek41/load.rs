@@ -10,7 +10,7 @@ use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::engram::{Engram, EngramWeights, HashTables, NgramHash};
 use crate::deepseek41::hyper::HyperConnection;
 use crate::deepseek41::indexer::{IndexerWeights, KeyWeights};
-use crate::deepseek41::model::draft::DraftWeights;
+use crate::deepseek41::model::draft::{Correction, DraftWeights, FlyWeights, Fusion};
 use crate::deepseek41::moe::{Expert, Moe, Router};
 use crate::gguf::{GgmlType, Gguf, TensorRef};
 use crate::gpu::GpuError;
@@ -322,6 +322,57 @@ impl<'a> Loader<'a> {
             markov_embed: self.weights(embed, rank, vocab)?,
             markov_head: self.weights("markov_w2.weight", rank, vocab)?,
             confidence: self.floats("conf_proj.weight", &[dim + rank, 1])?,
+        })
+    }
+
+    /// What `DFly2` adds around its stages: the anchor's fusion with the backbone's last row, the
+    /// norm after the stages, and the correction.
+    ///
+    /// # Errors
+    ///
+    /// [`LoadError`] naming the tensor at fault.
+    pub fn fly(&self) -> Result<FlyWeights<'a>, LoadError> {
+        let (dim, sizes) = (self.config.dim, &self.config.attention);
+        let (heads, head_dim) = (sizes.heads, sizes.head_dim);
+        let width = heads * head_dim;
+        let corr = |part: &str| format!("corr.{part}.weight");
+        let slots = count(self.get(&corr("block_rel_bias"))?.shape.dims()[0]);
+        let correction = Correction {
+            hidden_norm: self.floats(&corr("hidden_norm"), &[dim])?,
+            embed_norm: self.floats(&corr("embed_norm"), &[dim])?,
+            gate: self.weights(&corr("ffn_gate"), 2 * dim, dim)?,
+            up: self.weights(&corr("ffn_up"), 2 * dim, dim)?,
+            down: self.weights(&corr("ffn_down"), dim, dim)?,
+            q_a: self.weights(&corr("attn_q_a"), 2 * dim, sizes.q_rank)?,
+            q_norm: self.floats(&corr("attn_q_a_norm"), &[sizes.q_rank])?,
+            q_b: self.weights(&corr("attn_q_b"), sizes.q_rank, width)?,
+            kv: self.weights(&corr("attn_kv"), 2 * dim, head_dim)?,
+            kv_norm: self.floats(&corr("attn_kv_a_norm"), &[head_dim])?,
+            sinks: self.floats(&corr("attn_sinks"), &[heads])?,
+            block_sinks: self.floats(&corr("block_sinks"), &[heads])?,
+            distance_bias: self.floats(&corr("block_rel_bias"), &[slots, heads])?,
+            block_gate: self.weights(&corr("block_gate"), 2 * dim, heads)?,
+            gate_bias: self.floats(&corr("block_gate_bias"), &[slots, heads])?,
+            out_a: self.stacked_weights(
+                &corr("attn_output_a"),
+                width / sizes.out_groups,
+                sizes.out_rank,
+                sizes.out_groups,
+            )?,
+            out_b: self.weights(
+                &corr("attn_output_b"),
+                sizes.out_groups * sizes.out_rank,
+                dim,
+            )?,
+        };
+        Ok(FlyWeights {
+            fusion: Fusion {
+                project: self.weights("fusion.eh_proj.weight", 2 * dim, dim)?,
+                embed_norm: self.floats("fusion.enorm.weight", &[dim])?,
+                hidden_norm: self.floats("fusion.hnorm.weight", &[dim])?,
+            },
+            norm: self.floats("output_norm.weight", &[dim])?,
+            correction,
         })
     }
 

@@ -5,6 +5,7 @@ use crate::deepseek41::model::Model;
 use crate::deepseek41::moe::ExpertId;
 use crate::deepseek41::profile::Profile;
 use crate::gpu::Gpu;
+use crate::ops::sigmoid;
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::plan::Readers;
 
@@ -194,4 +195,47 @@ fn a_dfly2_file_reads_as_stages_over_the_keys_of_its_targets() {
             .iter()
             .all(|l| l.attention == config::Attention::Window)
     );
+}
+
+/// Handed the backbone's last row at each position as its head read it, and the keys and picks of
+/// the target layers there, `DFly2` drafts the reference's tokens with its logits and chances.
+#[test]
+fn dfly2_drafts_what_the_reference_drafts() {
+    let (tiny_model, fly_model) = (
+        Reference::open("tiny.gguf"),
+        Reference::open("dfly2-draft.gguf"),
+    );
+    let (model, drafter) = tiny(&tiny_model, &fly_model);
+    let reference = Reference::open("dfly2.gguf");
+    let tokens = tokens(&Reference::open("model.gguf"));
+    let hidden = reference.floats("dfly2.hidden");
+    let dim = hidden.len() / tokens.len();
+    let indexer = Reference::open("indexer.gguf");
+    let top_k = tiny_model.config().indexer.top_k;
+    let picks: Vec<Vec<i32>> = (drafter.settings().targets.iter())
+        .map(|layer| indexer.ints(&format!("indexer.{layer}.picks")))
+        .collect();
+    let mut sequence = model.sequence();
+    let mut got = Vec::new();
+    for p in 0..tokens.len() - 1 {
+        model.forward(&tokens[p..=p], &mut sequence);
+        let row = |picks: &Vec<i32>| -> Vec<usize> {
+            (picks[p * top_k..(p + 1) * top_k].iter())
+                .filter_map(|p| usize::try_from(*p).ok())
+                .collect()
+        };
+        let picks: Vec<Vec<usize>> = picks.iter().map(row).collect();
+        let row = &hidden[p * dim..(p + 1) * dim];
+        got.push(drafter.fly(&model, &sequence, tokens[p + 1], row, &picks));
+    }
+    let picked: Vec<i32> = (got.iter().flat_map(|d| &d.tokens))
+        .map(|t| i32::try_from(t.0).unwrap())
+        .collect();
+    assert_eq!(picked, reference.ints("dfly2.tokens"));
+    let logits: Vec<f32> = got.iter().flat_map(|d| d.logits.iter().copied()).collect();
+    assert_close(&logits, &reference.floats("dfly2.logits"), 1e-5, "logits");
+    let chances: Vec<f32> = (got.iter().flat_map(|d| &d.confidence))
+        .map(|c| sigmoid(*c))
+        .collect();
+    assert_close(&chances, &reference.floats("dfly2.probs"), 1e-5, "chances");
 }
