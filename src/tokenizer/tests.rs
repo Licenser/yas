@@ -111,6 +111,27 @@ fn qwen4_keeps_a_run_of_letters_of_any_script_whole() {
     );
 }
 
+/// `<think>` and `</think>` mark an answer's reasoning in its text: a vocabulary that types them
+/// as control tokens shows and matches them whole as one that types them as its own does.
+#[test]
+fn reasoning_marks_are_text_under_either_type() {
+    let marks = TOKENIZER.encode("<think></think>").unwrap();
+    assert_eq!(marks.len(), 2);
+    let retyped = Tokenizer::from_metadata(&metadata(|m| {
+        let typed = |(id, &kind): (usize, &i32)| {
+            let mark = marks.iter().any(|t| t.0 as usize == id);
+            Value::I32(if mark { 3 } else { kind })
+        };
+        let all = VOCABULARY.types.iter().enumerate().map(typed).collect();
+        set(m, "tokenizer.ggml.token_type", Value::Array(all));
+    }))
+    .unwrap();
+    assert_eq!(retyped.encode("<think></think>").unwrap(), marks);
+    assert!(marks.iter().all(|&mark| !retyped.is_control(mark)));
+    let text = "a<think>b</think>c";
+    assert_eq!(pieces(&retyped, text), pieces(&TOKENIZER, text));
+}
+
 /// The control tokens are the ones the metadata types so, of the tokens matched whole in text.
 #[test]
 fn control_tokens_are_the_ones_the_metadata_types_so() {

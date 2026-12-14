@@ -26,6 +26,8 @@ const QWEN4: [&str; 1] = [
 const CONTROL: i32 = 3;
 /// GGUF's `tokenizer.ggml.token_type` for tokens matched whole in text.
 const USER_DEFINED: i32 = 4;
+/// The tokens that mark an answer's reasoning, which its text shows, whatever their type.
+const REASONING: [&str; 2] = ["<think>", "</think>"];
 
 /// Why a tokenizer could not be built or used.
 #[derive(Debug, thiserror::Error)]
@@ -78,12 +80,17 @@ impl Tokenizer {
             other => return Err(TokenizerError::PreTokenizer(other.to_owned())),
         };
         let tokens = strings(metadata, "tokenizer.ggml.tokens")?;
-        let types = ints(metadata, "tokenizer.ggml.token_type")?;
+        let mut types = ints(metadata, "tokenizer.ggml.token_type")?;
         if types.len() != tokens.len() {
             return Err(TokenizerError::Types {
                 tokens: tokens.len(),
                 types: types.len(),
             });
+        }
+        for (token, kind) in tokens.iter().zip(&mut types) {
+            if *kind == CONTROL && REASONING.contains(token) {
+                *kind = USER_DEFINED;
+            }
         }
         let merges = strings(metadata, "tokenizer.ggml.merges")?
             .into_iter()
