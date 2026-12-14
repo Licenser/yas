@@ -44,87 +44,86 @@ extern "C" __global__ void scatter_add_rows(const float* from, const unsigned* r
     }
 }
 
-// Routes each of `tokens` tokens, a warp each: the `used` experts of `experts` (at most 32 * 16) with the highest
-// score + bias, the lower index first on ties, highest first, each weighed by its score, normalized to sum to one
-// when `normalize` and more than one is used, times `scale`. A score is the expert's share of the softmax of the
-// logits when `softmax`, else sqrt(softplus(logit)).
+// Block (token), a thread an expert, `experts` at most blockDim.x: writes the token's `used` experts of the highest
+// score + bias, the lower index first on ties, highest first, each weighed by its score, normalized to sum to one when
+// `normalize` and more than one is used, times `scale`. A score is the expert's share of the softmax of the logits
+// when `softmax`, else sqrt(softplus(logit)). An expert's place is the count of experts that beat it.
 extern "C" __global__ void route(const float* logits, const float* bias, unsigned* ids, float* weights, int experts,
-                                 int used, int normalize, float scale, int tokens, int softmax) {
-    const int token = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x % 32;
-    if (token >= tokens) {
-        return;
+                                 int used, int normalize, float scale, int softmax) {
+    __shared__ __align__(16) float shared[1024];
+    __shared__ float most_of[32];
+    __shared__ float picked[32];
+    __shared__ unsigned picked_id[32];
+    const int e = threadIdx.x, lane = e % 32, warps = blockDim.x / 32;
+    const size_t token = blockIdx.x;
+    const float logit = e < experts ? logits[token * experts + e] : -INFINITY;
+    if (e < 32) {
+        picked[e] = 0.0f;
+        picked_id[e] = 0x7fffffffu;
     }
-    constexpr int EACH = 16;
-    float scores[EACH], biased[EACH];
-    float most = -INFINITY;
+    float score = 0.0f;
     if (softmax) {
-#pragma unroll
-        for (int k = 0; k < EACH; ++k) {
-            const int e = lane + 32 * k;
-            most = e < experts ? fmaxf(most, logits[static_cast<size_t>(token) * experts + e]) : most;
+        const float warp_most = warp_max(logit);
+        if (lane == 0) {
+            most_of[e / 32] = warp_most;
         }
-        most = warp_max(most);
-    }
-    float sum = 0.0f;
-    if (softmax) {
-#pragma unroll
-        for (int k = 0; k < EACH; ++k) {
-            const int e = lane + 32 * k;
-            sum += e < experts ? expf(logits[static_cast<size_t>(token) * experts + e] - most) : 0.0f;
+        __syncthreads();
+        float most = -INFINITY;
+        for (int w = 0; w < warps; ++w) {
+            most = fmaxf(most, most_of[w]);
         }
-        sum = warp_sum(sum);
-    }
-#pragma unroll
-    for (int k = 0; k < EACH; ++k) {
-        const int e = lane + 32 * k;
-        if (e < experts) {
-            const float logit = logits[static_cast<size_t>(token) * experts + e];
-            scores[k] = softmax ? expf(logit - most) / sum : sqrtf(logit > 20.0f ? logit : log1pf(expf(logit)));
-            biased[k] = scores[k] + bias[e];
-        } else {
-            scores[k] = 0.0f;
-            biased[k] = -INFINITY;
-        }
-    }
-    float total = 0.0f, chosen_score = 0.0f;
-    int chosen = -1;
-    for (int pick = 0; pick < used; ++pick) {
-        float best = -INFINITY;
-        int at = 0x7fffffff;
-#pragma unroll
-        for (int k = 0; k < EACH; ++k) {
-            if (biased[k] > best) {
-                best = biased[k];
-                at = lane + 32 * k;
+        const float share = e < experts ? expf(logit - most) : 0.0f;
+        shared[e] = share;
+        __syncthreads();
+        if (e < 32) {
+            float sum = 0.0f;
+            for (int k = 0; k < warps; ++k) {
+                sum += shared[e + 32 * k];
+            }
+            sum = warp_sum(sum);
+            if (e == 0) {
+                most_of[0] = sum;
             }
         }
-        for (int offset = 16; offset > 0; offset /= 2) {
-            const float other = __shfl_xor_sync(0xffffffffu, best, offset);
-            const int other_at = __shfl_xor_sync(0xffffffffu, at, offset);
-            if (other > best || (other == best && other_at < at)) {
-                best = other;
-                at = other_at;
-            }
-        }
-        float mine = 0.0f;
-#pragma unroll
-        for (int k = 0; k < EACH; ++k) {
-            if (lane + 32 * k == at) {
-                mine = scores[k];
-                biased[k] = -INFINITY;
-            }
-        }
-        const float winner = warp_sum(mine);
-        if (lane == pick) {
-            chosen = at;
-            chosen_score = winner;
-        }
-        total += winner;
+        __syncthreads();
+        score = share / most_of[0];
+    } else {
+        score = sqrtf(logit > 20.0f ? logit : log1pf(expf(logit)));
     }
-    const float divisor = normalize && used > 1 ? total + 1e-20f : 1.0f;
-    if (lane < used) {
-        ids[static_cast<size_t>(token) * used + lane] = static_cast<unsigned>(chosen);
-        weights[static_cast<size_t>(token) * used + lane] = chosen_score / divisor * scale;
+    const float mine = e < experts ? score + bias[e] : -INFINITY;
+    shared[e] = mine;
+    __syncthreads();
+    // Experts of the warps before win ties, those of the warps after lose them; padding is -INFINITY.
+    const float4* fours = reinterpret_cast<const float4*>(shared);
+    const int start = e / 32 * 32, stop = start + 32;
+    int rank = 0;
+#pragma unroll 4
+    for (int j = 0; j < start; j += 4) {
+        const float4 other = fours[j / 4];
+        rank += (other.x >= mine) + (other.y >= mine) + (other.z >= mine) + (other.w >= mine);
+    }
+    for (int j = start; j < stop; ++j) {
+        const float other = shared[j];
+        rank += other > mine || (other == mine && j < e);
+    }
+#pragma unroll 4
+    for (int j = stop; j < static_cast<int>(blockDim.x); j += 4) {
+        const float4 other = fours[j / 4];
+        rank += (other.x > mine) + (other.y > mine) + (other.z > mine) + (other.w > mine);
+    }
+    if (rank < used && mine > -INFINITY) {
+        picked[rank] = score;
+        picked_id[rank] = e;
+    }
+    __syncthreads();
+    if (e < used) {
+        float total = 0.0f;
+        for (int pick = 0; pick < used; ++pick) {
+            total += picked[pick];
+        }
+        const float divisor = normalize && used > 1 ? total + 1e-20f : 1.0f;
+        ids[token * used + e] = picked_id[e];
+        weights[token * used + e] = picked[e] / divisor * scale;
     }
 }
 

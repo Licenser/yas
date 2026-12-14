@@ -268,3 +268,30 @@ proptest! {
         assert_close(&weights, &shares, 1e-6, "shares");
     }
 }
+
+proptest! {
+    /// Routes pick the experts of the highest scores, a tie to the lower index, at any count of
+    /// experts a block takes.
+    #[test]
+    fn routes_pick_the_highest_lower_index_first(
+        architecture in architecture(),
+        experts in select(vec![64_usize, 96, 256, 384]),
+        (tokens, levels) in (1_usize..6).prop_flat_map(|tokens| (Just(tokens), vec(-3_i8..3, tokens * 384))),
+        used in 1_usize..9,
+        softmax in any::<bool>(),
+    ) {
+        let kernels = kernels_of(architecture);
+        let gpu = kernels.gpu;
+        let logits: Vec<f32> = levels[..tokens * experts].iter().map(|&l| f32::from(l)).collect();
+        let score = if softmax { Score::Softmax } else { Score::SqrtSoftplus };
+        let (on_gpu, bias) = (gpu.upload(&logits).unwrap(), gpu.upload(&vec![0.0; experts]).unwrap());
+        let (ids, _) = kernels.route(&on_gpu, &bias, used, true, 1.0, score).unwrap();
+        let mut want = Vec::new();
+        for row in logits.chunks_exact(experts) {
+            let mut order: Vec<u32> = (0..u32::try_from(experts).unwrap()).collect();
+            order.sort_by(|&a, &b| row[b as usize].total_cmp(&row[a as usize]).then(a.cmp(&b)));
+            want.extend_from_slice(&order[..used]);
+        }
+        prop_assert_eq!(gpu.download(&ids).unwrap(), want);
+    }
+}

@@ -189,7 +189,8 @@ impl<'g> RowKernels<'g> {
     ///
     /// # Panics
     ///
-    /// When the tokens need more blocks than a launch takes, or a token uses more than 32 experts.
+    /// When the tokens need more blocks than a launch takes, a token uses more than 32 experts, or
+    /// there are more experts than a block has threads.
     pub fn route(
         &self,
         logits: &CudaSlice<f32>,
@@ -202,26 +203,22 @@ impl<'g> RowKernels<'g> {
         let experts = bias.len();
         let tokens = logits.len() / experts;
         assert!(used <= 32, "a lane for each expert a token uses");
-        // SAFETY: route writes each token's ids and weights, a lane each.
+        assert!(experts <= 1024, "a thread for each expert");
+        // SAFETY: route writes each token's ids and weights, a thread each.
         let (mut ids, mut weights) = unsafe {
             (
                 self.gpu.unwritten::<u32>(tokens * used)?,
                 self.gpu.unwritten::<f32>(tokens * used)?,
             )
         };
-        let warps = THREADS as usize / 32;
         let config = LaunchConfig {
-            grid_dim: (
-                u32::try_from(tokens.div_ceil(warps)).expect("blocks fit in u32"),
-                1,
-                1,
-            ),
-            block_dim: (THREADS, 1, 1),
+            grid_dim: (u32::try_from(tokens).expect("blocks fit in u32"), 1, 1),
+            block_dim: (int(experts.next_multiple_of(32)).cast_unsigned(), 1, 1),
             shared_mem_bytes: 0,
         };
         let softmax = usize::from(score == Score::Softmax);
-        let [experts, used, normalize, tokens, softmax] =
-            [experts, used, usize::from(normalize), tokens, softmax].map(int);
+        let [experts, used, normalize, softmax] =
+            [experts, used, usize::from(normalize), softmax].map(int);
         let mut launch = self.gpu.launcher(&self.route);
         launch
             .arg(logits)
@@ -232,10 +229,9 @@ impl<'g> RowKernels<'g> {
             .arg(&used)
             .arg(&normalize)
             .arg(&scale)
-            .arg(&tokens)
             .arg(&softmax);
         self.gpu.timed(c"route", 0, || {
-            // SAFETY: a warp reads its token's logits and writes its token's ids and weights.
+            // SAFETY: a block reads its token's logits and writes its token's ids and weights.
             unsafe { launch.launch(config) }?;
             Ok(())
         })?;
