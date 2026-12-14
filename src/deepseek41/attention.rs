@@ -621,7 +621,10 @@ impl<'a> Attention<'a> {
             for head in out.chunks_exact_mut(head_dim) {
                 rotation.undo(&mut head[tail..]);
             }
-            rounding::fp8(out);
+            // On the GPU the heads round in the out projection's queue.
+            if kernels.is_none() {
+                rounding::fp8(out);
+            }
         }
         if let Some(kernels) = kernels {
             let projected = self.project_out_from(kernels, &heads_out);

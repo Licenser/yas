@@ -592,8 +592,8 @@ impl Attention<'_> {
         Ok((gpu.download(&low_rank)?, gpu.download(&keys)?))
     }
 
-    /// [`Attention::project_out`] of the heads' outputs `heads_out`, in one queue on the GPU of
-    /// `kernels`.
+    /// [`Attention::project_out`] of the heads' outputs `heads_out`, rounded to fp8 first, in one
+    /// queue on the GPU of `kernels`.
     pub(super) fn project_out_from(
         &self,
         kernels: &Kernels,
@@ -608,7 +608,8 @@ impl Attention<'_> {
         } = self.sizes;
         let (all, width) = (heads * head_dim, heads * head_dim / out_groups);
         let tokens = heads_out.len() / all;
-        let heads_out = gpu.upload(heads_out)?;
+        let mut heads_out = gpu.upload(heads_out)?;
+        kernels.fp8_rows(&mut heads_out)?;
         let part = |g: usize| {
             // SAFETY: the copy writes every column of the part.
             let mut part = unsafe { gpu.unwritten(tokens * width) }?;
