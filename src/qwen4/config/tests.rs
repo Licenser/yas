@@ -1,0 +1,161 @@
+use super::{Config, ConfigError, Mixer};
+use crate::gguf::{Metadata, Value};
+use crate::tokens::TokenId;
+
+fn u32s(values: &[u32]) -> Value {
+    Value::Array(values.iter().copied().map(Value::U32).collect())
+}
+
+fn u64s(values: &[u64]) -> Value {
+    Value::Array(values.iter().copied().map(Value::U64).collect())
+}
+
+/// Qwen4-35B-A3B's metadata as its GGUFs carry it, with `changes` applied; `None` removes.
+fn qwen4(changes: &[(&str, Option<Value>)]) -> Metadata {
+    let recurrent = (0..41)
+        .map(|l| Value::Bool(l % 4 != 3 && l != 40))
+        .collect();
+    let ratios: Vec<u32> = (0..41)
+        .map(|l| if l % 4 == 3 || l == 40 { 4 } else { 0 })
+        .collect();
+    let mut pairs: Vec<(String, Value)> = [
+        ("block_count", Value::U32(41)),
+        ("context_length", Value::U32(1_048_576)),
+        ("embedding_length", Value::U32(2048)),
+        ("attention.head_count", Value::U32(16)),
+        ("attention.head_count_kv", Value::U32(2)),
+        ("attention.key_length", Value::U32(256)),
+        ("attention.value_length", Value::U32(256)),
+        ("attention.layer_norm_rms_epsilon", Value::F32(1e-6)),
+        ("rope.dimension_count", Value::U32(64)),
+        ("rope.freq_base", Value::F32(1e7)),
+        ("rope.dimension_sections", u32s(&[11, 11, 10, 0])),
+        ("expert_count", Value::U32(256)),
+        ("expert_used_count", Value::U32(8)),
+        ("expert_feed_forward_length", Value::U32(512)),
+        ("expert_shared_feed_forward_length", Value::U32(512)),
+        ("nextn_predict_layers", Value::U32(1)),
+        ("ssm.conv_kernel", Value::U32(4)),
+        ("ssm.state_size", Value::U32(128)),
+        ("ssm.group_count", Value::U32(16)),
+        ("ssm.time_step_rank", Value::U32(32)),
+        ("ssm.inner_size", Value::U32(4096)),
+        ("attention.recurrent_layers", Value::Array(recurrent)),
+        ("hyper_connection.count", Value::U32(4)),
+        ("hyper_connection.low_rank", Value::U32(256)),
+        ("attention.indexer.head_count", Value::U32(4)),
+        ("attention.indexer.key_length", Value::U32(128)),
+        ("attention.indexer.top_k", Value::U32(2048)),
+        ("attention.compress_ratios", u32s(&ratios)),
+        ("ple.layers", u32s(&[1])),
+        ("ple.ngram_size", Value::U32(3)),
+        ("ple.heads_per_ngram", Value::U32(8)),
+        ("ple.conv_kernel", Value::U32(4)),
+        ("ple.eos_token_id", Value::U32(248_044)),
+        ("embedding_length_per_layer_input", Value::U32(128)),
+        (
+            "ple.layer_multipliers",
+            u64s(&[23_703_573_157_769, 20_109_073_645_365, 8_052_911_324_071]),
+        ),
+        (
+            "ple.head_offsets",
+            u64s(&(0..16).map(|h| h * 10_000_000).collect::<Vec<_>>()),
+        ),
+        ("ple.head_vocab_sizes", u64s(&[10_000_019; 16])),
+    ]
+    .into_iter()
+    .map(|(k, v)| (format!("qwen4exp.{k}"), v))
+    .collect();
+    for (key, value) in changes {
+        let key = format!("qwen4exp.{key}");
+        pairs.retain(|(k, _)| *k != key);
+        if let Some(value) = value {
+            pairs.push((key, value.clone()));
+        }
+    }
+    pairs.into_iter().collect()
+}
+
+#[test]
+fn the_models_metadata_reads_as_its_shape() {
+    let config = Config::from_metadata(&qwen4(&[])).unwrap();
+    assert_eq!((config.dim, config.norm_eps), (2048, 1e-6));
+    assert_eq!(config.layers.len(), 40, "the next-token layer is apart");
+    let attended: Vec<usize> = (0..40)
+        .filter(|&l| config.layers[l] == Mixer::Attention)
+        .collect();
+    assert_eq!(attended, (0..10).map(|i| 4 * i + 3).collect::<Vec<_>>());
+    let attention = &config.attention;
+    assert_eq!(
+        (
+            attention.heads,
+            attention.kv_heads,
+            attention.head_dim,
+            attention.rope_dim,
+            attention.rope_base
+        ),
+        (16, 2, 256, 64, 1e7)
+    );
+    let delta = &config.delta;
+    assert_eq!(
+        (
+            delta.head_dim,
+            delta.key_heads,
+            delta.value_heads,
+            delta.taps
+        ),
+        (128, 16, 32, 4)
+    );
+    let moe = &config.moe;
+    assert_eq!(
+        (moe.experts, moe.used, moe.hidden, moe.shared_hidden),
+        (256, 8, 512, 512)
+    );
+    assert_eq!((config.hyper.copies, config.hyper.rank), (4, 256));
+    let indexer = &config.indexer;
+    assert_eq!(
+        (
+            indexer.heads,
+            indexer.head_dim,
+            indexer.top_k,
+            indexer.ratio
+        ),
+        (4, 128, 2048, 4)
+    );
+    let ple = &config.ple;
+    assert_eq!(
+        (ple.layer, ple.ngram, ple.heads, ple.taps, ple.head_dim),
+        (1, 3, 8, 4, 128)
+    );
+    assert_eq!(ple.eos, TokenId(248_044));
+    assert_eq!(ple.multipliers[2], 8_052_911_324_071);
+    assert_eq!((ple.offsets[1], ple.buckets[15]), (10_000_000, 10_000_019));
+}
+
+#[test]
+fn shapes_the_engine_does_not_run_are_named() {
+    let refused =
+        |changes: &[(&str, Option<Value>)]| Config::from_metadata(&qwen4(changes)).unwrap_err();
+    let key = |error: ConfigError| match error {
+        ConfigError::Invalid { key, .. } => key,
+        ConfigError::Metadata(error) => panic!("{error}"),
+    };
+    let cases: [(&str, Value); 6] = [
+        ("attention.head_count_kv", Value::U32(3)),
+        ("ssm.time_step_rank", Value::U32(24)),
+        ("ssm.inner_size", Value::U32(2048)),
+        ("rope.dimension_count", Value::U32(300)),
+        ("embedding_length_per_layer_input", Value::U32(100)),
+        ("ple.layers", u32s(&[1, 2])),
+    ];
+    for (name, value) in cases {
+        assert_eq!(
+            key(refused(&[(name, Some(value))])),
+            format!("qwen4exp.{name}")
+        );
+    }
+    assert!(matches!(
+        refused(&[("ssm.state_size", None)]),
+        ConfigError::Metadata(_)
+    ));
+}

@@ -18,6 +18,7 @@ pub mod ops;
 pub mod probes;
 pub mod prompt;
 pub mod quant;
+pub mod qwen4;
 pub mod replay;
 pub mod rows;
 pub mod sampler;

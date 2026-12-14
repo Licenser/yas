@@ -1,0 +1,4 @@
+//! Qwen4: gated delta nets and gated attention over a residual of hyper-connected streams, with
+//! routed experts and an embedding of hashed n-grams.
+
+pub mod config;
