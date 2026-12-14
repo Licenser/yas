@@ -1,7 +1,7 @@
 use super::{RowKernels, Score};
 use crate::deepseek41::fixture::assert_close;
 use crate::deepseek41::moe::activate;
-use crate::gpu::{Architecture, Gpu};
+use crate::gpu::{Architecture, Gpu, int8_row_bytes};
 use crate::ops::rms_norm;
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -162,8 +162,43 @@ proptest! {
         let mut got = gpu.upload(&gate).unwrap();
         let weights = gpu.upload(&weights).unwrap();
         let up = gpu.upload(&up).unwrap();
-        kernels.activate(&mut got.slice_mut(..), &up.slice(..), &weights.slice(..), limit).unwrap();
+        kernels
+            .activate(&mut got.slice_mut(..), &up.slice(..), &weights.slice(..), limit, None)
+            .unwrap();
         assert_close(&gpu.download(&got).unwrap(), &want, 1e-6, "activations");
+    }
+
+    /// Activations given room for their int8 rows write there what `round_to_int8` makes of
+    /// them, and the same floats as without.
+    #[test]
+    fn activations_round_what_they_write(
+        architecture in architecture(),
+        (hidden, gate, up, weights) in (1_usize..5, 1_usize..9).prop_flat_map(|(groups, rows)| (
+            Just(32 * groups),
+            vec(-30.0_f32..30.0, rows * 32 * groups),
+            vec(-30.0_f32..30.0, rows * 32 * groups),
+            vec(0.0_f32..2.0, rows),
+        )),
+        limit in select(vec![0.0, 7.0]),
+    ) {
+        let kernels = kernels_of(architecture);
+        let gpu = kernels.gpu;
+        let (up, weights) = (gpu.upload(&up).unwrap(), gpu.upload(&weights).unwrap());
+        let mut alone = gpu.upload(&gate).unwrap();
+        kernels
+            .activate(&mut alone.slice_mut(..), &up.slice(..), &weights.slice(..), limit, None)
+            .unwrap();
+        let mut got = gpu.upload(&gate).unwrap();
+        let mut rows = gpu.zeroed::<u8>(gate.len() / hidden * int8_row_bytes(hidden)).unwrap();
+        let mut view = rows.slice_mut(..);
+        let weights = weights.slice(..);
+        kernels
+            .activate(&mut got.slice_mut(..), &up.slice(..), &weights, limit, Some(&mut view))
+            .unwrap();
+        let floats = |v| bits(&gpu.download(v).unwrap());
+        prop_assert_eq!(floats(&got), floats(&alone), "floats");
+        let rounded = gpu.rounded_to_int8(&got, hidden).unwrap();
+        prop_assert_eq!(gpu.download(&rows).unwrap(), gpu.download(&rounded).unwrap(), "rows");
     }
 
     /// Sums add element by element in place.

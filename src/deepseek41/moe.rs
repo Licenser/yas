@@ -409,9 +409,13 @@ impl<'a> Expert<'a> {
         );
         let mut gate = self.gate.apply_on_gpu(gpu, x)?;
         let up = self.up.apply_on_gpu(gpu, x)?;
-        kernels
-            .rows
-            .activate(&mut gate.slice_mut(..), &up.slice(..), weights, self.limit)?;
+        kernels.rows.activate(
+            &mut gate.slice_mut(..),
+            &up.slice(..),
+            weights,
+            self.limit,
+            None,
+        )?;
         self.down.apply_on_gpu(gpu, &gate)
     }
 
@@ -583,7 +587,7 @@ impl<'a> Expert<'a> {
             let (mut gates, ups) = both.split_at_mut(hidden);
             kernels
                 .rows
-                .activate(&mut gates, &ups.as_view(), weights, self.limit)?;
+                .activate(&mut gates, &ups.as_view(), weights, self.limit, None)?;
             gpu.round_to_int8(&gates.as_view(), hidden, &mut activated.slice_mut(..))?;
         }
         drop(both);
@@ -1407,6 +1411,7 @@ impl<'a> Moe<'a> {
             &up.slice(..),
             &weights.slice(..),
             limit,
+            None,
         )?;
         drop(up);
         // Each down reads its expert's int8 row of activations.
@@ -1497,6 +1502,7 @@ impl<'a> Moe<'a> {
             &ups,
             &weights.slice(..),
             limit,
+            None,
         )?;
         drop(up);
         let activated =

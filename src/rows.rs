@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::gpu::{Buffer, Gpu, GpuError, Modules};
+use crate::gpu::{Buffer, Gpu, GpuError, Modules, int8_row_bytes};
 use cudarc::driver::{CudaFunction, CudaSlice, CudaView, CudaViewMut, LaunchConfig, PushKernelArg};
 
 /// The kernels of `kernels/rows.cuh`, compiled from `kernels/<architecture>/rows.cu` by the build
@@ -277,7 +277,8 @@ impl<'g> RowKernels<'g> {
     }
 
     /// Turns each row of `gate` into its `weights` entry times `silu(gate) * up`, the two clamped
-    /// to `limit` when it is positive, as [`crate::deepseek41::moe::activate`] does.
+    /// to `limit` when it is positive, as [`crate::deepseek41::moe::activate`] does; each row's
+    /// int8 row goes to `rows` where given.
     ///
     /// # Errors
     ///
@@ -285,13 +286,15 @@ impl<'g> RowKernels<'g> {
     ///
     /// # Panics
     ///
-    /// When `gate` and `up` differ in length or are not a row per weight.
+    /// When `gate` and `up` differ in length or are not a row per weight, or `rows` is not their
+    /// int8 rows in whole groups of 32.
     pub fn activate(
         &self,
         gate: &mut CudaViewMut<f32>,
         up: &CudaView<f32>,
         weights: &CudaView<f32>,
         limit: f32,
+        rows: Option<&mut CudaViewMut<u8>>,
     ) -> Result<(), GpuError> {
         let hidden = gate.len() / weights.len();
         assert!(
@@ -299,15 +302,21 @@ impl<'g> RowKernels<'g> {
             "a row per weight"
         );
         let config = spread(gate.len());
-        let (hidden, n) = (int(hidden), gate.len());
+        let n = gate.len();
         let mut launch = self.gpu.launcher(&self.activate);
-        launch
-            .arg(gate)
-            .arg(up)
-            .arg(weights)
-            .arg(&hidden)
-            .arg(&n)
-            .arg(&limit);
+        launch.arg(gate).arg(up).arg(weights);
+        let null: u64 = 0;
+        let int_hidden = int(hidden);
+        launch.arg(&int_hidden).arg(&n).arg(&limit);
+        match rows {
+            Some(rows) => {
+                assert!(hidden.is_multiple_of(32), "whole groups of 32");
+                let len = weights.len() * int8_row_bytes(hidden);
+                assert_eq!(rows.len(), len, "a row's int8 row");
+                launch.arg(rows)
+            }
+            None => launch.arg(&null),
+        };
         self.gpu.timed(c"activate", 0, || {
             // SAFETY: a thread turns a value of `gate`, reading the same place of `up`.
             unsafe { launch.launch(config) }?;

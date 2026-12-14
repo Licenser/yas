@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "int8.cuh"
 #include "reduce.cuh"
 
 // Scales row blockIdx.x of `x`, `n` floats, to a root mean square of one, then by `weight`, in place,
@@ -146,9 +147,10 @@ extern "C" __global__ void add_picks(const float* from, const unsigned* picks, f
 }
 
 // Turns each of the `n` gate values into its row's weight times silu(gate) * up, the two clamped
-// to `limit` when it is positive. Rows are `hidden` wide; a thread a value.
+// to `limit` when it is positive. Rows are `hidden` wide; unless `rows` is null, each row's int8 row
+// goes there, `hidden` a multiple of 32. A thread a value.
 extern "C" __global__ void activate(float* gate, const float* up, const float* weights, int hidden, size_t n,
-                                    float limit) {
+                                    float limit, uint8_t* rows) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) {
         float g = gate[i], u = up[i];
@@ -157,7 +159,12 @@ extern "C" __global__ void activate(float* gate, const float* up, const float* w
             u = fminf(fmaxf(u, -limit), limit);
         }
         const float silu = __fdiv_rn(g, __fadd_rn(1.0f, expf(-g)));
-        gate[i] = __fmul_rn(weights[i / hidden], __fmul_rn(silu, u));
+        const float value = __fmul_rn(weights[i / hidden], __fmul_rn(silu, u));
+        gate[i] = value;
+        if (rows != nullptr) {
+            const int col = static_cast<int>(i % hidden);
+            round_group(value, rows + i / hidden * int8_row_bytes(hidden), hidden, col / 32, threadIdx.x % 32);
+        }
     }
 }
 

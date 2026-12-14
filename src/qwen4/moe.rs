@@ -126,6 +126,7 @@ impl Moe<'_> {
             &ups.slice(..),
             &ones.slice(..),
             0.0,
+            None,
         )?;
         let shared = down.apply_on_gpu(gpu, &*hidden)?;
         let mut out = gpu.zeros(shared.len())?;
@@ -161,13 +162,12 @@ impl Moe<'_> {
         };
         gpu.single_int8_products(&[gate, up], rounded, 0, &mut both)?;
         let (mut gates, ups) = both.split_at_mut(hidden);
-        kernels
-            .rows
-            .activate(&mut gates, &ups.as_view(), &picked.one.slice(..), 0.0)?;
-        gpu.round_to_int8(
-            &both.slice(..hidden),
-            hidden,
-            &mut hidden_rounded.slice_mut(..),
+        kernels.rows.activate(
+            &mut gates,
+            &ups.as_view(),
+            &picked.one.slice(..),
+            0.0,
+            Some(&mut hidden_rounded.slice_mut(..)),
         )?;
         gpu.single_int8_products(&[down], &hidden_rounded, 0, &mut shared)?;
         let mut out = gpu.zeros(shared.len())?;
@@ -204,17 +204,19 @@ impl Moe<'_> {
         };
         gpu.picked_int8_products(gates, ids, rounded, 0, &mut gate)?;
         gpu.picked_int8_products(ups, ids, rounded, 0, &mut up)?;
+        let stride = int8_row_bytes(hidden);
+        // SAFETY: the activation writes every group of every row.
+        let mut activated = unsafe { gpu.unwritten::<u8>(count * stride) }?;
         let rows = &kernels.rows;
         rows.activate(
             &mut gate.slice_mut(..),
             &up.slice(..),
             &weights.slice(..),
             0.0,
+            Some(&mut activated.slice_mut(..)),
         )?;
-        let activated = gpu.rounded_to_int8(&gate, hidden)?;
         // SAFETY: the products write every float before the sum reads it.
         let mut products = unsafe { gpu.unwritten::<f32>(count * dim) }?;
-        let stride = int8_row_bytes(hidden);
         gpu.picked_int8_products(downs, ids, &activated, stride, &mut products)?;
         rows.add_picks(&products, &picked.order, out, count)
     }
@@ -279,6 +281,7 @@ impl Moe<'_> {
             &up.slice(..),
             &weights.slice(..),
             0.0,
+            None,
         )?;
         drop(up);
         let activated = gpu.token_rows(&gate.slice(..), hidden, count, halves(2))?;
