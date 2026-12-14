@@ -1,5 +1,5 @@
-// What the page asks of the server: its model, an answer as it is written, a text's HTML, its
-// stats and its experts.
+// What the page asks of the server: its model and how far its load has come, an answer as it is
+// written, a text's HTML, its stats and its experts.
 
 // Where the browser keeps the API key between visits.
 export const KEY = "yas-key";
@@ -39,6 +39,11 @@ export class Server {
   async model() {
     const list = await (await this.ask("/v1/models")).json();
     return list.data[0]?.id;
+  }
+
+  // How far the model's load has come: its step, and the share placed in memory and on the GPUs.
+  async loading() {
+    return (await this.ask("/api/loading")).json();
   }
 
   // What the engine has counted and measured of its answers.

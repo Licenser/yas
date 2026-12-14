@@ -656,6 +656,17 @@ button[type="submit"] {
   color: var(--plane);
 }
 
+/* The model's load, above the conversation until the model is ready. */
+.loading {
+  width: calc(100% - 32px);
+  max-width: 800px;
+  margin: 24px auto 0;
+}
+
+.loading .card__title::first-letter {
+  text-transform: uppercase;
+}
+
 /* A meter list: a name, a bar and a figure to each row, the bars aligned. */
 .meters {
   display: grid;

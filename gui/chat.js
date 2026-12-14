@@ -1,4 +1,5 @@
 // The chat: sends the conversation and shows each answer as the server writes it.
+import { loaded } from "./loading.js";
 import { KEY, Refused, Server } from "./server.js";
 
 // The pause between two translations of an answer that is still being written, in milliseconds.
@@ -36,9 +37,10 @@ function refused(error) {
   if (unkeyed) keyText.focus();
 }
 
-// Names the loaded model in the bar.
+// Names the model in the bar once its load is done, which is drawn until then.
 async function greet() {
   try {
+    await loaded(server);
     model.textContent = (await server.model()) ?? "no model loaded";
   } catch (error) {
     refused(error);

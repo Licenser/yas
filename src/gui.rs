@@ -29,6 +29,7 @@ const BUILT_IN: &[(&str, &[u8])] = &[
     ("chat.js", include_bytes!("../gui/chat.js")),
     ("experts.js", include_bytes!("../gui/experts.js")),
     (INDEX, include_bytes!("../gui/index.html")),
+    ("loading.js", include_bytes!("../gui/loading.js")),
     ("server.js", include_bytes!("../gui/server.js")),
     ("stats.js", include_bytes!("../gui/stats.js")),
 ];
