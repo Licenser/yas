@@ -1,4 +1,4 @@
-use super::{CUT, Sampler, heavy_floor, light_weight, pick};
+use super::{CUT, Sampler, greedy, heavy_floor, light_weight, pick};
 use crate::openai::{Seed, Temperature, TopP};
 use crate::tokens::TokenId;
 use proptest::collection::vec;
@@ -435,5 +435,47 @@ proptest! {
                 }
             }
         }
+    }
+}
+
+/// The likeliest token as a scan one logit at a time finds it.
+fn scanned(logits: &[f32]) -> TokenId {
+    let mut best = (f32::NEG_INFINITY, 0);
+    for (id, &logit) in logits.iter().enumerate() {
+        if logit > best.0 {
+            best = (logit, id);
+        }
+    }
+    id(best.1)
+}
+
+/// Logits with NaN, infinities and ties at the maximum: below 1 with 1 often the maximum, the same
+/// with a rare +inf, signed zeros among values below them, or none above -inf.
+fn greedy_logits() -> impl Strategy<Value = Vec<f32>> {
+    let below = || {
+        prop_oneof![
+            12 => -30.0_f32..1.0,
+            2 => Just(1.0_f32),
+            2 => Just(f32::NAN),
+            1 => Just(f32::NEG_INFINITY),
+        ]
+    };
+    let infinite = prop_oneof![19 => below(), 1 => Just(f32::INFINITY)];
+    let zeros = select(vec![0.0_f32, -0.0, -1.0, f32::NAN, f32::NEG_INFINITY]);
+    let none = select(vec![f32::NAN, f32::NEG_INFINITY]);
+    prop_oneof![
+        vec(below(), 0..300),
+        vec(infinite, 0..300),
+        vec(zeros, 0..300),
+        vec(none, 0..40),
+    ]
+}
+
+proptest! {
+    /// The greedy pick is the scan's on logits of any length: the first of the likeliest tokens,
+    /// never a NaN, or the first token where none is above -inf.
+    #[test]
+    fn the_greedy_pick_is_the_first_likeliest_token_a_scan_finds(logits in greedy_logits()) {
+        prop_assert_eq!(greedy(&logits), scanned(&logits));
     }
 }

@@ -14,7 +14,7 @@ const FIRST_CANDIDATES: usize = 64;
 /// a draw is first answered from the heavy tokens' weights alone.
 const CUT: f32 = 20.0;
 
-/// How many logits the scan for heavy tokens checks at once.
+/// How many logits the scans for the likeliest and the heavy tokens check at once.
 const RUN: usize = 16;
 
 /// The most a light token weighs: e^-CUT, raised by a millionth for f32 exp's rounding.
@@ -62,14 +62,33 @@ impl Sampler {
 }
 
 /// The likeliest token, the lowest id among equals; NaN never wins.
+#[expect(
+    clippy::float_cmp,
+    reason = "the maximum is one of the logits, found again by equality"
+)]
 pub(crate) fn greedy(logits: &[f32]) -> TokenId {
-    let mut best = (f32::NEG_INFINITY, 0);
-    for (id, &logit) in (0..).zip(logits) {
-        if logit > best.0 {
-            best = (logit, id);
+    // The maximum over runs, whose lanes the compiler keeps in vector registers, then its first id.
+    let (runs, rest) = logits.as_chunks::<RUN>();
+    let mut most = [f32::NEG_INFINITY; RUN];
+    for run in runs {
+        for (most, &logit) in most.iter_mut().zip(run) {
+            *most = if logit > *most { logit } else { *most };
         }
     }
-    TokenId(best.1)
+    let max =
+        (most.iter().chain(rest)).fold(f32::NEG_INFINITY, |max, &l| if l > max { l } else { max });
+    if max == f32::NEG_INFINITY {
+        return TokenId(0);
+    }
+    #[expect(
+        clippy::needless_bitwise_bool,
+        reason = "no branch per logit, so the check vectorizes"
+    )]
+    let first = (runs.iter()).position(|run| run.iter().fold(false, |hit, &l| hit | (l == max)));
+    let from = first.unwrap_or(runs.len()) * RUN;
+    let within = logits[from..].iter().position(|&l| l == max);
+    let at = from + within.expect("the maximum lies past the runs before");
+    TokenId(u32::try_from(at).expect("token ids fit in u32"))
 }
 
 /// The token draw `u`, uniform in [0, 1), lands on within the nucleus: the likeliest tokens,
