@@ -147,7 +147,10 @@ impl<'a> Kept<'a> {
             let Some(sizes) = moe.streamed_sizes(gpu, id) else {
                 continue;
             };
-            let Some(place) = self.recency.picked((layer, id), sizes) else {
+            if !self.recency.picked((layer, id)) {
+                continue;
+            }
+            let Some(place) = self.recency.place((layer, id), sizes) else {
                 continue;
             };
             let old = self.layers[place.0].take(place.1).expect("a kept copy");
@@ -197,23 +200,22 @@ impl Recency {
         self.pass += 1;
     }
 
-    /// Notes a pick of `expert`, of matrices of `sizes`; gives the kept copy whose place it takes,
-    /// let go of, when it is not kept and missed within [`MISSES_WITHIN`] passes before.
-    fn picked(
-        &mut self,
-        expert: (usize, ExpertId),
-        sizes: [Bytes; 3],
-    ) -> Option<(usize, ExpertId)> {
+    /// Notes a pick of `expert`: a kept copy as used, another as missed; gives whether it missed
+    /// within [`MISSES_WITHIN`] passes before too.
+    fn picked(&mut self, expert: (usize, ExpertId)) -> bool {
         if let Some((used, _)) = self.kept.get_mut(&expert) {
             if let Some(used) = used {
                 *used = self.pass;
             }
-            return None;
+            return false;
         }
-        let last = self.missed.insert(expert, self.pass)?;
-        if self.pass - last > MISSES_WITHIN {
-            return None;
-        }
+        (self.missed.insert(expert, self.pass))
+            .is_some_and(|last| self.pass - last <= MISSES_WITHIN)
+    }
+
+    /// Gives `expert`, of matrices of `sizes`, the place of the least recently used copy of those
+    /// sizes, which it lets go of; none while no copy of them is in use.
+    fn place(&mut self, expert: (usize, ExpertId), sizes: [Bytes; 3]) -> Option<(usize, ExpertId)> {
         let (&copy, _) = (self.kept.iter())
             .filter(|(_, (_, held))| *held == sizes)
             .filter_map(|(copy, (used, _))| Some((copy, (*used)?)))

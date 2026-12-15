@@ -1248,7 +1248,8 @@ proptest! {
             let picks: BTreeSet<(usize, ExpertId)> =
                 picks.into_iter().map(|(layer, e)| (layer, ExpertId(e))).collect();
             for expert in picks {
-                let taken = recency.picked(expert, sizes(expert));
+                let taken = (recency.picked(expert)).then(|| recency.place(expert, sizes(expert)));
+                let taken = taken.flatten();
                 if let Some(at) = used.get_mut(&expert) {
                     *at = pass;
                     prop_assert_eq!(taken, None);
