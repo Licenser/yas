@@ -9,6 +9,7 @@ use crate::gpu::{Architecture, Buffer, Bytes, Gpu, GpuError, Modules};
 use cudarc::driver::sys::CUfunction_attribute;
 use cudarc::driver::{CudaFunction, CudaSlice, LaunchConfig, PushKernelArg};
 use half::f16;
+use std::mem;
 
 /// The kernels of `kernels/delta.cuh`, compiled from `kernels/<architecture>/delta.cu` by the build
 /// script.
@@ -230,8 +231,8 @@ impl<'g> Delta<'g> {
         })
     }
 
-    /// Takes `state` back to where the last call that kept `steps` stood after its first `kept`
-    /// tokens, behind the work queued so far.
+    /// Takes `state` back to after the first `kept` tokens of the last call that kept `steps`;
+    /// a lone step trades buffers with `state`.
     ///
     /// # Errors
     ///
@@ -242,7 +243,7 @@ impl<'g> Delta<'g> {
     /// When `kept` is 0 or not before the steps' last token.
     pub fn take_step(
         &self,
-        steps: &DeltaSteps,
+        steps: &mut DeltaSteps,
         kept: usize,
         state: &mut DeltaState,
     ) -> Result<(), GpuError> {
@@ -250,6 +251,11 @@ impl<'g> Delta<'g> {
             kept > 0 && kept < steps.tokens,
             "a token kept and one dropped"
         );
+        if steps.tokens == 2 {
+            mem::swap(&mut steps.history, &mut state.history);
+            mem::swap(&mut steps.recurrent, &mut state.recurrent);
+            return Ok(());
+        }
         let (history, recurrent) = (self.sizes.history(), self.sizes.recurrent());
         let step = kept - 1;
         let gpu = self.gpu;

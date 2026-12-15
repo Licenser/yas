@@ -1001,7 +1001,7 @@ impl<'a> Model<'a> {
             return Ok(to == end);
         };
         let kept = to - undo.start;
-        for (state, steps) in sequence.layers.iter_mut().zip(&sequence.steps) {
+        for (state, steps) in sequence.layers.iter_mut().zip(&mut sequence.steps) {
             if let (LayerState::Delta(state), Some(steps)) = (state, steps) {
                 self.delta.take_step(steps, kept, state)?;
             }
