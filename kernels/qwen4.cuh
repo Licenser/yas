@@ -489,16 +489,26 @@ __device__ __forceinline__ void persist_mix_few(const float* projected, const Bl
     }
 }
 
+// Quads of 16 bytes of the persistent read's q8_0 `down`, of `down_rows` rows, and of its `up`, for warm_l2.
+template <int COPIES, int DIM>
+__device__ __forceinline__ size_t persist_down_quads(int down_rows) {
+    return static_cast<size_t>(down_rows) * (COPIES * DIM / 32) * sizeof(BlockQ8_0) / 16;
+}
+template <int COPIES, int DIM, int RANK>
+__device__ __forceinline__ constexpr size_t persist_up_quads() {
+    return static_cast<size_t>(COPIES * DIM) * (RANK / 32) * sizeof(BlockQ8_0) / 16;
+}
+
 // Each of `tokens` tokens' hyper read through q8_0 `down` and `up` in one launch, the bits of group_norm, the
-// single-token product and hyper_read_up; grid barriers between the steps, the spare blocks warm the L2.
+// single-token product and hyper_read_up; spare blocks warm the L2. Returns the sense of its grid barriers.
 template <int COPIES, int DIM, int RANK, int MOST>
-__device__ __forceinline__ void hyper_read_persistent(const float* __restrict__ streams,
-                                                      const float* __restrict__ weight,
-                                                      const BlockQ8_0* __restrict__ down,
-                                                      const BlockQ8_0* __restrict__ up, float* projected,
-                                                      float* __restrict__ mixed, uint8_t* __restrict__ rows,
-                                                      uint8_t* x_row, float* sums, unsigned* arrived, int down_rows,
-                                                      int blocks, float eps, int tokens) {
+__device__ __forceinline__ unsigned hyper_read_persistent(const float* __restrict__ streams,
+                                                          const float* __restrict__ weight,
+                                                          const BlockQ8_0* __restrict__ down,
+                                                          const BlockQ8_0* __restrict__ up, float* projected,
+                                                          float* __restrict__ mixed, uint8_t* __restrict__ rows,
+                                                          uint8_t* x_row, float* sums, unsigned* arrived,
+                                                          int down_rows, int blocks, float eps, int tokens) {
     constexpr int WIDTH = COPIES * DIM;
     static_assert(WIDTH % DOWN_STEP == 0 && WIDTH <= PERSIST_WIDTH && PERSIST_WARPS % (WIDTH / DOWN_STEP) == 0,
                   "streams whole steps of a warp wide, a row's steps in a block");
@@ -509,12 +519,10 @@ __device__ __forceinline__ void hyper_read_persistent(const float* __restrict__ 
                   "a bottleneck whose rows of up a block's warps hold");
     const int b = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     if (b >= blocks) {
-        constexpr size_t QUAD = 16;
-        const size_t down_quads = static_cast<size_t>(down_rows) * (WIDTH / 32) * sizeof(BlockQ8_0) / QUAD;
-        constexpr size_t up_quads = static_cast<size_t>(WIDTH) * (RANK / 32) * sizeof(BlockQ8_0) / QUAD;
         const uint4* weights[2] = {reinterpret_cast<const uint4*>(down), reinterpret_cast<const uint4*>(up)};
-        warm_l2(weights[0], down_quads, weights[1], up_quads, blocks, arrived + 1);
-        return;
+        const size_t quads[2] = {persist_down_quads<COPIES, DIM>(down_rows), persist_up_quads<COPIES, DIM, RANK>()};
+        warm_l2(weights, quads, blocks, arrived + 1);
+        return 0;
     }
     static_assert(MOST <= PERSIST_TOKENS && MOST <= PERSIST_WARPS, "tokens whose sums a block's warps add");
     __shared__ float normed[MOST][MOST_COPIES][32];
@@ -560,6 +568,7 @@ __device__ __forceinline__ void hyper_read_persistent(const float* __restrict__ 
             persist_mix_few<MOST>(projected, up, normed, mixed, rows, DIM, COPIES, RANK, down_rows, tokens);
         }
     }
+    return sense;
 }
 
 #define HYPER_READ_PERSISTENT(copies, dim, rank, most, suffix)                                                         \

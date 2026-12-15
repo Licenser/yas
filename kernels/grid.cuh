@@ -41,32 +41,34 @@ __device__ __forceinline__ unsigned touch(const uint4* at) {
     return v.x;
 }
 
-// Blocks from `first_block` on: load the `a_quads` quads of 16 bytes of `a`, then `b`'s, spread over their threads. Each
-// load of `b` waits for the data of the thread's loads of `a` before it, so `a` reaches the L2 first. The data goes to
-// `sink` only if it adds up to a chosen word, which keeps the loads in the code.
-__device__ __forceinline__ void warm_l2(const uint4* a, size_t a_quads, const uint4* b, size_t b_quads, int first_block,
+// Blocks from `first_block` on: load the `N` regions of `quads[r]` 16-byte quads in turn; `sink` keeps the loads.
+template <int N>
+__device__ __forceinline__ void warm_l2(const uint4* const (&regions)[N], const size_t (&quads)[N], int first_block,
                                         unsigned* sink) {
     constexpr unsigned CHOSEN = 0x9e3779b9u;
     const size_t loaders = static_cast<size_t>(gridDim.x - first_block) * blockDim.x;
     const size_t first = static_cast<size_t>(blockIdx.x - first_block) * blockDim.x + threadIdx.x;
+    size_t most = 0;
+#pragma unroll
+    for (int r = 0; r < N; ++r) {
+        most = quads[r] > most ? quads[r] : most;
+    }
     unsigned seen = 0;
-    for (size_t base = first; base < a_quads || base < b_quads; base += WARM_LOADS * loaders) {
-        unsigned got[WARM_LOADS], kept[WARM_LOADS];
+    for (size_t base = first; base < most; base += WARM_LOADS * loaders) {
+        unsigned got[WARM_LOADS] = {};
 #pragma unroll
-        for (int k = 0; k < WARM_LOADS; ++k) {
-            const size_t i = base + k * loaders;
-            got[k] = i < a_quads ? touch(a + i) : 0u;
+        for (int r = 0; r < N; ++r) {
+#pragma unroll
+            for (int k = 0; k < WARM_LOADS; ++k) {
+                const size_t i = base + k * loaders;
+                seen ^= got[k];
+                // The test of the data holds the load back until that data arrives.
+                got[k] = i < quads[r] && (r == 0 || seen != CHOSEN) ? touch(regions[r] + i) : 0u;
+            }
         }
 #pragma unroll
         for (int k = 0; k < WARM_LOADS; ++k) {
-            const size_t i = base + k * loaders;
             seen ^= got[k];
-            // The test of the data holds the load back until that data arrives.
-            kept[k] = i < b_quads && seen != CHOSEN ? touch(b + i) : 0u;
-        }
-#pragma unroll
-        for (int k = 0; k < WARM_LOADS; ++k) {
-            seen ^= kept[k];
         }
     }
     if (seen == CHOSEN) {
