@@ -4,13 +4,14 @@
 #[cfg(test)]
 mod tests;
 
-use crate::gpu::{Freed, Gpu, GpuError, LANDED, Spare};
+use crate::gpu::{Freed, Gpu, GpuError, INLINE_PIECE, LANDED, Spare};
 use crate::probes;
 use cudarc::driver::sys::CUstreamUpdateCaptureDependencies_flags::{
     self, CU_STREAM_ADD_CAPTURE_DEPENDENCIES, CU_STREAM_SET_CAPTURE_DEPENDENCIES,
 };
 use cudarc::driver::sys::{self, CUstreamCaptureMode, CUstreamCaptureStatus};
-use cudarc::driver::{CudaContext, CudaEvent, CudaStream, DriverError, PinnedHostSlice};
+use cudarc::driver::{CudaContext, CudaEvent, CudaStream, DriverError, result};
+use std::ops::Range;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -47,7 +48,7 @@ impl Drop for Graph {
 
 /// A GPU's means to capture its work.
 pub(super) struct Capture {
-    /// What the copies of the running capture read and record, while one runs.
+    /// What the launches of the running capture upload and record, while one runs.
     held: Mutex<Option<Held>>,
     /// A stream that allocates the memory a capture's work uses, outside the capture.
     pub(super) allocating: Arc<CudaStream>,
@@ -67,58 +68,32 @@ impl Capture {
     }
 }
 
-/// What the copies of a graph read and record, filled anew by each capture.
+/// What the launches of a graph upload and record, filled anew by each capture.
 #[derive(Default)]
 pub(super) struct Held {
-    /// Page-locked memory holding the values the graph uploads, back to back.
-    uploads: Option<PinnedHostSlice<u8>>,
-    /// Bytes of `uploads` the capture has filled.
-    filled: usize,
-    /// Memory of uploads an earlier part of the capture filled before `uploads` grew.
-    outgrown: Vec<PinnedHostSlice<u8>>,
+    /// The values to upload, back to back.
+    values: Vec<u8>,
+    /// Where each upload goes in the GPU's memory, and its bytes of `values`.
+    uploads: Vec<(sys::CUdeviceptr, Range<usize>)>,
     /// The events the graph's downloads record, in the order captured.
     events: Vec<Arc<CudaEvent>>,
     /// Events of `events` the capture has recorded.
     recorded: usize,
 }
 
-/// Where each upload of a capture starts in its memory: a multiple of the largest value's size.
-const UPLOAD_ALIGN: usize = 16;
-
-/// The least page-locked memory a graph's uploads take.
-const UPLOADS: usize = 16 << 10;
-
 impl Held {
     /// Empties it for a new capture, once the graph's launches are done.
     fn restart(&mut self) {
-        self.filled = 0;
+        self.values.clear();
+        self.uploads.clear();
         self.recorded = 0;
-        self.outgrown.clear();
     }
 
-    /// `bytes` copied into the page-locked memory of the uploads, which stays as long as the graph.
-    pub(super) fn staged(
-        &mut self,
-        context: &Arc<CudaContext>,
-        bytes: &[u8],
-    ) -> Result<&[u8], GpuError> {
-        let start = self.filled.next_multiple_of(UPLOAD_ALIGN);
-        let room = self.uploads.as_ref().map_or(0, PinnedHostSlice::len);
-        let start = if start + bytes.len() <= room {
-            start
-        } else {
-            let flags = sys::CU_MEMHOSTALLOC_PORTABLE;
-            let len = (2 * room).max(bytes.len()).max(UPLOADS);
-            // SAFETY: each upload writes its bytes before the graph copies them.
-            let grown = unsafe { context.alloc_pinned_with_flags::<u8>(len, flags) }?;
-            self.outgrown.extend(self.uploads.replace(grown));
-            0
-        };
-        let memory = self.uploads.as_mut().expect("grown above");
-        let to = &mut memory.as_mut_slice()?[start..start + bytes.len()];
-        to.copy_from_slice(bytes);
-        self.filled = start + bytes.len();
-        Ok(to)
+    /// Has each launch copy `bytes` to `to` ahead of the graph.
+    pub(super) fn upload(&mut self, to: sys::CUdeviceptr, bytes: &[u8]) {
+        let start = self.values.len();
+        self.values.extend_from_slice(bytes);
+        self.uploads.push((to, start..self.values.len()));
     }
 
     /// The event the next download of the capture records, the same at each capture.
@@ -254,7 +229,7 @@ impl Gpu {
         Ok((value, captured))
     }
 
-    /// Queues the work `graph` captured last.
+    /// Queues the work `graph` captured last, after its uploads.
     ///
     /// # Errors
     ///
@@ -266,6 +241,15 @@ impl Gpu {
     pub fn launch(&self, graph: &mut Graph) -> Result<(), GpuError> {
         let exec = graph.exec.as_ref().expect("a capture to launch");
         self.stream.context().bind_to_thread()?;
+        // Ahead of the graph, as a graph's own copies wait for those queued on the copy engine.
+        for (to, values) in &graph.held.uploads {
+            let mut to = *to;
+            for piece in graph.held.values[values.clone()].chunks(INLINE_PIECE) {
+                // SAFETY: the capture's work holds the memory at `to`, of as many bytes.
+                unsafe { result::memcpy_htod_async(to, piece, self.stream.cu_stream()) }?;
+                to += piece.len() as u64;
+            }
+        }
         // SAFETY: the graph is live, its memory held until its launch is done.
         unsafe { sys::cuGraphLaunch(exec.0, self.stream.cu_stream()) }.result()?;
         match &graph.launched {

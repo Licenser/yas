@@ -525,6 +525,10 @@ const INLINE_PIECE: usize = 64 << 10;
 /// The most bytes an upload sends in pieces of [`INLINE_PIECE`].
 const INLINE_UPLOADS: usize = 32 << 20;
 
+/// The most bytes [`Gpu::upload_filled`] sends in pieces of [`INLINE_PIECE`]: the rows of a few
+/// tokens' pass.
+const INLINE_FILLED: usize = 1 << 20;
+
 /// Bytes of a token's int8 row of `cols` values: the levels, then a scale and a sum to each group.
 pub(crate) fn int8_row_bytes(cols: usize) -> usize {
     cols + cols / INT8_GROUP * 2 * size_of::<f32>()
@@ -667,6 +671,11 @@ fn add(kept: &mut Freed, freed: Freed) {
     }
 }
 
+/// Memory of `bytes` taken from `kept`.
+fn pop(kept: &mut Freed, bytes: Bytes) -> Option<sys::CUdeviceptr> {
+    kept.get_mut(&bytes)?.pop()
+}
+
 impl Spare {
     fn new(stream: Arc<CudaStream>) -> Self {
         Self {
@@ -692,13 +701,21 @@ impl Spare {
 
     /// Memory of `bytes` of `stream` freed earlier, while a pass runs.
     fn take(&mut self, stream: &Arc<CudaStream>, bytes: Bytes) -> Option<sys::CUdeviceptr> {
+        if self.open
+            && Arc::ptr_eq(stream, &self.stream)
+            && let Some(at) = self.held.as_mut().and_then(|held| pop(held, bytes))
+        {
+            return Some(at);
+        }
+        self.take_ahead(stream, bytes)
+    }
+
+    /// [`Spare::take`], of memory the work captured has not used, which its uploads write first.
+    fn take_ahead(&mut self, stream: &Arc<CudaStream>, bytes: Bytes) -> Option<sys::CUdeviceptr> {
         if !self.open || !Arc::ptr_eq(stream, &self.stream) {
             return None;
         }
-        let pop = |kept: &mut BTreeMap<_, Vec<_>>| kept.get_mut(&bytes)?.pop();
-        (self.held.as_mut().and_then(pop))
-            .or_else(|| pop(&mut self.now))
-            .or_else(|| pop(&mut self.before))
+        pop(&mut self.now, bytes).or_else(|| pop(&mut self.before, bytes))
     }
 
     /// Keeps `slice`'s memory while a pass runs; else gives `slice` back, to be freed.
@@ -2107,7 +2124,7 @@ impl Gpu {
 
     /// Copies the `len` values `fill` writes into GPU memory, once the work queued before is done:
     /// `fill` writes them into page-locked memory, which the GPU copies from at full speed; values
-    /// that fit in a piece go over in one, past the copy engine's queue.
+    /// of up to [`INLINE_FILLED`] bytes go over in pieces, past the copy engine's queue.
     ///
     /// # Errors
     ///
@@ -2117,7 +2134,7 @@ impl Gpu {
         len: usize,
         fill: impl FnOnce(&mut [f32]),
     ) -> Result<Buffer<f32>, GpuError> {
-        if len * size_of::<f32>() <= INLINE_PIECE {
+        if len * size_of::<f32>() <= INLINE_FILLED {
             let mut values = vec![0.0; len];
             fill(&mut values);
             return self.upload(&values);
@@ -2241,6 +2258,21 @@ impl Gpu {
     ) -> Result<Buffer<T>, GpuError> {
         let bytes = Bytes(len * size_of::<T>());
         let kept = (self.spare.lock().unwrap_or_else(PoisonError::into_inner)).take(stream, bytes);
+        // SAFETY: the caller writes each value before reading it.
+        unsafe { self.alloc_or(kept, stream, len) }
+    }
+
+    /// `len` values in the memory `kept`, else in fresh memory of `stream`, as they happen to be.
+    ///
+    /// # Safety
+    ///
+    /// `kept` is of as many values, and the work queued next writes each before any work reads it.
+    unsafe fn alloc_or<T: DeviceRepr>(
+        &self,
+        kept: Option<sys::CUdeviceptr>,
+        stream: &Arc<CudaStream>,
+        len: usize,
+    ) -> Result<Buffer<T>, GpuError> {
         let slice = match kept {
             // SAFETY: the memory is `len` values of the stream's, after the work that used it.
             Some(at) => unsafe { stream.upgrade_device_ptr(at, len) },
@@ -2987,18 +3019,15 @@ impl Gpu {
 
     /// Copies `values` into memory allocated for them on the GPU, timing only the copy.
     fn copied<T: DeviceRepr>(&self, values: &[T]) -> Result<Buffer<T>, GpuError> {
-        // SAFETY: the copy below writes every value before any work can read one.
-        let mut copy = unsafe { self.alloc_on(&self.stream, values.len()) }?;
         let bytes = size_of_val(values);
+        let kept = (self.spare.lock().unwrap_or_else(PoisonError::into_inner))
+            .take_ahead(&self.stream, Bytes(bytes));
+        // SAFETY: the copy below writes every value before any work can read one.
+        let mut copy = unsafe { self.alloc_or(kept, &self.stream, values.len()) }?;
         if let Some(held) = self.capturing().as_mut() {
             // SAFETY: device values are plain bytes, read as the GPU reads them.
             let bytes = unsafe { slice::from_raw_parts(values.as_ptr().cast::<u8>(), bytes) };
-            let staged = held.staged(self.stream.context(), bytes)?;
-            {
-                let (to, _written) = copy.device_ptr_mut(&self.stream);
-                // SAFETY: the graph holds the staged bytes for as long as its launches copy them.
-                unsafe { result::memcpy_htod_async(to, staged, self.stream.cu_stream()) }?;
-            }
+            held.upload(copy.device_ptr_mut(&self.stream).0, bytes);
             return Ok(copy);
         }
         // A larger upload would wait behind every copy queued on the copy engine.

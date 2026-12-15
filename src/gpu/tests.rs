@@ -1,7 +1,7 @@
 use super::{
     Architecture, Buffer, Bytes, CopyMemory, FEW_TOKENS, Gpu, GpuError, GpuMatrix, HALF_GEMM_FROM,
-    INLINE_PIECE, MATRIX_ALIGN, MOST_MATRICES, SPAN_ALIGN, STAGE, Timing, TokenRows, Tokens,
-    int8_row_bytes, monotonic_ns, retrying,
+    INLINE_FILLED, INLINE_PIECE, MATRIX_ALIGN, MOST_MATRICES, SPAN_ALIGN, STAGE, Timing, TokenRows,
+    Tokens, int8_row_bytes, monotonic_ns, retrying,
 };
 use crate::deepseek41::fixture::Reference;
 use crate::gguf::GgmlType;
@@ -1696,14 +1696,15 @@ fn queued_downloads_give_the_values_before_them() {
 }
 
 /// Uploads filled in place each hold the values they were filled with, though each later one
-/// fills the same memory again, with more values and with fewer, the fewest going over in a piece.
+/// fills the same memory again, with more values and with fewer, the fewest going over in pieces.
 #[test]
 fn filled_uploads_hold_what_they_were_filled_with() {
-    let fills: Vec<Vec<f32>> = (0..4_u16)
-        .zip([1000_u16, 60_000, 10, 60_000])
+    let inline = INLINE_FILLED / size_of::<f32>();
+    let fills: Vec<Vec<f32>> = (0..5_u16)
+        .zip([inline + 1, 2 * inline, 10, inline, inline + 7])
         .map(|(i, len)| {
             (0..len)
-                .map(|j| f32::from(i) * 1e5 + f32::from(j))
+                .map(|j| f32::from(i) * 1e5 + f32::from(u16::try_from(j % 50_000).unwrap()))
                 .collect()
         })
         .collect();

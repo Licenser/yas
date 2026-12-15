@@ -1,4 +1,4 @@
-use crate::gpu::{Buffer, Bytes, Gpu, GpuError, Graph, int8_row_bytes};
+use crate::gpu::{Buffer, Bytes, Gpu, GpuError, Graph, INLINE_PIECE, int8_row_bytes};
 use cudarc::driver::DevicePtr;
 use cudarc::driver::sys;
 use proptest::prelude::*;
@@ -99,6 +99,52 @@ fn downloads_captured_land_at_each_launch() {
             .unwrap();
         gpu.launch(&mut graph).unwrap();
         assert_eq!(download.values().unwrap(), values, "round {round}");
+    }
+}
+
+/// Uploads captured hold, at each launch, the values they had at the capture, whatever their size.
+#[test]
+fn uploads_captured_come_whole_at_each_launch() {
+    let gpu = own_gpu();
+    // SAFETY: the test's work is on the work's queue alone.
+    let _untracked = unsafe { gpu.untracked() };
+    let mut graph = Graph::default();
+    let piece = u32::try_from(INLINE_PIECE / size_of::<u32>()).unwrap();
+    let lens = [1, piece - 1, piece, 2 * piece + 7];
+    let downloads = gpu
+        .capture(&mut graph, || {
+            let sent =
+                |len| gpu.queue_download(&*gpu.upload(&(len..2 * len).collect::<Vec<u32>>())?);
+            lens.map(sent).into_iter().collect::<Result<Vec<_>, _>>()
+        })
+        .unwrap();
+    gpu.launch(&mut graph).unwrap();
+    gpu.launch(&mut graph).unwrap();
+    for (len, download) in lens.into_iter().zip(downloads) {
+        let got = download.values().unwrap();
+        assert!(got.iter().copied().eq(len..2 * len), "{len} values");
+    }
+}
+
+/// An upload captured leaves the memory alone that the work captured before it read and freed.
+#[test]
+fn uploads_captured_leave_the_memory_of_earlier_work() {
+    let gpu = own_gpu();
+    // SAFETY: the test's work is on the work's queue alone.
+    let _untracked = unsafe { gpu.untracked() };
+    let mut graph = Graph::default();
+    let downloads = gpu
+        .capture(&mut graph, || {
+            let sent = |value: u32| gpu.queue_download(&*gpu.upload(&[value; 256])?);
+            [1, 2, 3]
+                .map(sent)
+                .into_iter()
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .unwrap();
+    gpu.launch(&mut graph).unwrap();
+    for (value, download) in [1, 2, 3].into_iter().zip(downloads) {
+        assert_eq!(download.values().unwrap(), [value; 256]);
     }
 }
 
@@ -328,7 +374,7 @@ fn memory_freed_beside_waits_for_both() {
             gpu.copy_into(&read.slice(..), &mut main_copy.slice_mut(..))?;
             let read_at = at(&read);
             drop(read);
-            let fresh = gpu.upload(&[7_u32; 256])?;
+            let fresh = gpu.zeroed::<u32>(256)?;
             let taken = at(&fresh);
             assert!(
                 ![side_at.get(), read_at].contains(&taken),
@@ -337,7 +383,7 @@ fn memory_freed_beside_waits_for_both() {
             freed = [side_at.get(), read_at, taken];
             Ok(())
         })?;
-        let after = gpu.upload(&[9_u32; 256])?;
+        let after = gpu.zeroed::<u32>(256)?;
         assert!(
             freed.contains(&at(&after)),
             "freed beside, taken after both"
