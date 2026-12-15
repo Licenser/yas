@@ -294,7 +294,7 @@ impl<'a> Model<'a> {
         };
         model.place(gguf, &experts)?;
         let room = Bytes(gpu.free()?.0.saturating_sub(RESERVE.0));
-        model.context = model.config.context_within(room);
+        model.context = model.config.context_within(room, false);
         Ok(model)
     }
 

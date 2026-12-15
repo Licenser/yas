@@ -26,8 +26,10 @@ pub struct Config {
     pub hyper: HyperSizes,
     pub indexer: IndexerSizes,
     pub ple: PleSizes,
-    /// How each layer mixes tokens, the next-token layer left out.
+    /// How each layer of the trunk mixes tokens.
     pub layers: Vec<Mixer>,
+    /// How the next-token layer after the trunk mixes tokens, where the model has one.
+    pub next: Option<Mixer>,
 }
 
 /// How a layer mixes tokens.
@@ -152,6 +154,7 @@ impl Config {
             indexer: read.indexer()?,
             ple: read.ple(dim)?,
             layers: read.layers()?,
+            next: read.next()?,
         })
     }
 
@@ -161,24 +164,24 @@ impl Config {
         TokenCount(u32::try_from(self.context).unwrap_or(u32::MAX))
     }
 
-    /// GPU memory a token takes across the attention layers: its keys and values and its index key
-    /// in f16, and its share of its block's pooled key in f32.
+    /// GPU memory a token takes across the attention layers, the next-token layer's too where
+    /// `next`: its keys and values and its index key in f16, and its share of its block's pooled
+    /// key in f32.
     #[must_use]
-    pub fn row_bytes(&self) -> Bytes {
-        let layers = (self.layers.iter())
-            .filter(|&&mixer| mixer == Mixer::Attention)
-            .count();
+    pub fn row_bytes(&self, next: bool) -> Bytes {
+        let mixers = self.layers.iter().chain(self.next.iter().filter(|_| next));
+        let layers = mixers.filter(|&&mixer| mixer == Mixer::Attention).count();
         let (a, i) = (&self.attention, &self.indexer);
         let rows = 2 * a.kv_heads * a.head_dim * size_of::<f16>();
         let index = i.head_dim * size_of::<f16>() + i.head_dim * size_of::<f32>() / i.ratio;
         Bytes(layers * (rows + index))
     }
 
-    /// The most tokens a conversation holds when `room` holds its attention rows: the model's
-    /// context, or as many tokens as `room` takes rows of.
+    /// The most tokens a conversation holds when `room` holds its attention rows, the next-token
+    /// layer's too where `next`: the model's context, or as many tokens as `room` takes rows of.
     #[must_use]
-    pub fn context_within(&self, room: Bytes) -> TokenCount {
-        let rows = room.0 / self.row_bytes().0.max(1);
+    pub fn context_within(&self, room: Bytes, next: bool) -> TokenCount {
+        let rows = room.0 / self.row_bytes(next).0.max(1);
         TokenCount(u32::try_from(rows.min(self.context)).unwrap_or(u32::MAX))
     }
 }
@@ -335,16 +338,33 @@ impl Reader<'_> {
 
     /// The mixer of each layer before the next-token layers.
     fn layers(&self) -> Result<Vec<Mixer>, ConfigError> {
+        let (count, next) = self.counts()?;
+        self.mixers(0..count - next)
+    }
+
+    /// The mixer of the first next-token layer, where the model has one.
+    fn next(&self) -> Result<Option<Mixer>, ConfigError> {
+        let (count, next) = self.counts()?;
+        Ok(self.mixers(count - next..count)?.first().copied())
+    }
+
+    /// The model's layers, and how many of them, the last, predict tokens further ahead.
+    fn counts(&self) -> Result<(usize, usize), ConfigError> {
         let count = self.size("block_count")?;
         let next = self.size("nextn_predict_layers").unwrap_or(0);
         Self::check("block_count", count > next, "must leave a layer")?;
+        Ok((count, next))
+    }
+
+    /// The mixers of `layers`.
+    fn mixers(&self, layers: std::ops::Range<usize>) -> Result<Vec<Mixer>, ConfigError> {
         let recurrent = self.0.array(&Self::key("attention.recurrent_layers"))?;
         Self::check(
             "attention.recurrent_layers",
-            recurrent.len() >= count - next,
+            recurrent.len() >= layers.end,
             "must cover every layer",
         )?;
-        recurrent[..count - next]
+        recurrent[layers]
             .iter()
             .map(|value| match value {
                 Value::Bool(true) => Ok(Mixer::Delta),

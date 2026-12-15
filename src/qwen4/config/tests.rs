@@ -133,6 +133,19 @@ fn the_models_metadata_reads_as_its_shape() {
     assert_eq!((ple.offsets[1], ple.buckets[15]), (10_000_000, 10_000_019));
 }
 
+/// The layer after the trunk is the next-token layer, read apart from the trunk's layers; a model
+/// that states none has none.
+#[test]
+fn the_next_token_layer_is_the_one_after_the_trunk() {
+    let config = Config::from_metadata(&qwen4(&[])).unwrap();
+    assert_eq!(config.next, Some(Mixer::Attention));
+    for absent in [None, Some(Value::U32(0))] {
+        let config = Config::from_metadata(&qwen4(&[("nextn_predict_layers", absent)])).unwrap();
+        assert_eq!(config.next, None);
+        assert_eq!(config.layers.len(), 41, "every layer in the trunk");
+    }
+}
+
 #[test]
 fn shapes_the_engine_does_not_run_are_named() {
     let refused =
@@ -167,15 +180,28 @@ fn shapes_the_engine_does_not_run_are_named() {
 fn the_context_is_what_the_attention_rows_fit_in() {
     let config = Config::from_metadata(&qwen4(&[])).unwrap();
     let whole = TokenCount(u32::try_from(config.context).unwrap());
-    let row = config.row_bytes().0;
+    let row = config.row_bytes(false).0;
     // Per attention layer: the key and value rows in f16, the index key in f16 and a quarter of
     // its block's pooled key in f32.
-    assert_eq!(row, 10 * (2 * 2 * 256 * 2 + 128 * 2 + 128 * 4 / 4));
-    assert_eq!(config.context_within(Bytes(usize::MAX)), whole);
-    assert_eq!(config.context_within(Bytes(row * config.context)), whole);
+    let layer = 2 * 2 * 256 * 2 + 128 * 2 + 128 * 4 / 4;
+    assert_eq!(row, 10 * layer);
     assert_eq!(
-        config.context_within(Bytes(row * 1000 + row - 1)),
+        config.row_bytes(true).0,
+        11 * layer,
+        "and the next-token layer's"
+    );
+    assert_eq!(config.context_within(Bytes(usize::MAX), false), whole);
+    assert_eq!(
+        config.context_within(Bytes(row * config.context), false),
+        whole
+    );
+    assert_eq!(
+        config.context_within(Bytes(row * 1000 + row - 1), false),
         TokenCount(1000)
     );
-    assert_eq!(config.context_within(Bytes(0)), TokenCount(0));
+    assert_eq!(
+        config.context_within(Bytes(11 * layer * 1000), true),
+        TokenCount(1000)
+    );
+    assert_eq!(config.context_within(Bytes(0), false), TokenCount(0));
 }
