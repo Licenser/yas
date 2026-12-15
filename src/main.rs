@@ -22,7 +22,7 @@ use yas::deepseek41::model::{Model as DeepSeek, PASS, gpu_context};
 use yas::deepseek41::moe::ExpertBonus;
 use yas::deepseek41::profile::{Profile, ProfileError};
 use yas::engine::{self, Engine, Holding, Job, Learned, LearnedError, QueueDepth, Slots};
-use yas::gguf::{Absent, Gguf, GgufError, MetadataError};
+use yas::gguf::{Absent, Gguf, GgufError, Metadata, MetadataError};
 use yas::gpu::{Bytes, Gpu, GpuError};
 use yas::gui::{self, Files, NoPage};
 use yas::model::Model;
@@ -81,6 +81,8 @@ enum StartError {
     Tokenizer(#[from] TokenizerError),
     #[error("cannot read the model's chat template: {0}")]
     Prompter(#[from] PrompterError),
+    #[error("cannot read the chat template {}: {source}", path.display())]
+    Template { path: PathBuf, source: io::Error },
     #[error("cannot read the expert profile: {0}")]
     ProfileFile(#[source] io::Error),
     #[error("cannot open the call log {}: {source}", path.display())]
@@ -220,7 +222,7 @@ fn start(
         Architecture::Qwen4(config) => config.context_tokens(),
     };
     let tokenizer = Arc::new(Tokenizer::from_metadata(metadata)?);
-    let prompter = Prompter::from_metadata(metadata, Arc::clone(&tokenizer), context)?;
+    let prompter = prompter(cli, metadata, Arc::clone(&tokenizer), context)?;
     let id = ModelId(metadata.str("general.name")?.to_owned());
     let (learned, profile) = match &architecture {
         Architecture::DeepSeek(config) => profiles(cli, config.moe.experts)?,
@@ -285,6 +287,27 @@ fn start(
     tracing::info!("loaded {model} in {seconds:.1} s, for up to {context} tokens a conversation");
     load.ready(engine);
     Ok(gone)
+}
+
+/// The prompter of the model whose metadata is `metadata`, with the chat template `cli` names in
+/// place of the model's, if any.
+fn prompter(
+    cli: &Cli,
+    metadata: &Metadata,
+    tokenizer: Arc<Tokenizer>,
+    context: TokenCount,
+) -> Result<Prompter, StartError> {
+    let Some(path) = cli.chat_template() else {
+        return Ok(Prompter::from_metadata(metadata, tokenizer, context)?);
+    };
+    let source = fs::read_to_string(path).map_err(|source| StartError::Template {
+        path: path.to_owned(),
+        source,
+    })?;
+    tracing::info!("writing prompts with the chat template {}", path.display());
+    Ok(Prompter::with_template(
+        source, metadata, tokenizer, context,
+    )?)
 }
 
 /// Waits for the engine thread to tell how the load went, drawing its `progress` on `console`: the

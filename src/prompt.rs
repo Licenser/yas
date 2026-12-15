@@ -34,7 +34,7 @@ pub enum PromptError {
 pub enum PrompterError {
     #[error(transparent)]
     Metadata(#[from] MetadataError),
-    #[error("the model's chat template does not compile: {0}")]
+    #[error("the chat template does not compile: {0}")]
     Template(#[from] TemplateError),
     #[error("the model's vocabulary holds no token {}", .0.0)]
     Token(TokenId),
@@ -72,14 +72,29 @@ impl Prompter {
         }
     }
 
-    /// The prompter of the model whose metadata is `metadata`: its chat template, given the texts
-    /// of `tokenizer`'s sentence start, empty without one, and end.
+    /// The prompter of the model whose metadata is `metadata`, with the chat template in it.
     ///
     /// # Errors
     ///
-    /// [`PrompterError`] when the metadata lacks the template or the vocabulary, the template does
-    /// not compile, or the vocabulary lacks the sentence start or end.
+    /// [`PrompterError`] when the metadata lacks the template, or as [`Self::with_template`].
     pub fn from_metadata(
+        metadata: &Metadata,
+        tokenizer: Arc<Tokenizer>,
+        context: TokenCount,
+    ) -> Result<Self, PrompterError> {
+        let source = metadata.str("tokenizer.chat_template")?.to_owned();
+        Self::with_template(source, metadata, tokenizer, context)
+    }
+
+    /// The prompter of the model whose metadata is `metadata`, with the chat template `source`,
+    /// given the texts of `tokenizer`'s sentence start, empty without one, and end.
+    ///
+    /// # Errors
+    ///
+    /// [`PrompterError`] when the template does not compile, or the metadata lacks the vocabulary
+    /// or the vocabulary the sentence start or end.
+    pub fn with_template(
+        source: String,
         metadata: &Metadata,
         tokenizer: Arc<Tokenizer>,
         context: TokenCount,
@@ -91,7 +106,6 @@ impl Prompter {
         };
         let bos = tokenizer.bos().map(text).transpose()?.unwrap_or_default();
         let eos = text(tokenizer.eos())?;
-        let source = metadata.str("tokenizer.chat_template")?.to_owned();
         let template = ChatTemplate::new(source, bos, eos)?;
         Ok(Self::new(template, tokenizer, context))
     }

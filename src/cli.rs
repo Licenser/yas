@@ -39,6 +39,10 @@ pub struct Cli {
     #[arg(long, env = "YAS_TABLES", value_delimiter = ',')]
     tables: Vec<PathBuf>,
 
+    /// A Jinja file to write prompts with, in place of the model's own chat template.
+    #[arg(long, env = "YAS_CHAT_TEMPLATE")]
+    chat_template: Option<PathBuf>,
+
     /// How often each expert was picked, which decides the experts the GPUs keep.
     #[arg(long, env = "YAS_EXPERT_PROFILE")]
     expert_profile: Option<PathBuf>,
@@ -136,6 +140,12 @@ impl Cli {
     #[must_use]
     pub fn tables(&self) -> &[PathBuf] {
         &self.tables
+    }
+
+    /// The file of the chat template that replaces the model's, if one is given.
+    #[must_use]
+    pub fn chat_template(&self) -> Option<&Path> {
+        self.chat_template.as_deref()
     }
 
     /// The expert profile to place the experts by, if any.

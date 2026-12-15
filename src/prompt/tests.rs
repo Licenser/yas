@@ -1,4 +1,4 @@
-use super::{PromptError, Prompter};
+use super::{PromptError, Prompter, PrompterError};
 use crate::chat::ChatTemplate;
 use crate::gguf::Value;
 use crate::openai::{Content, Message, Thinking};
@@ -105,6 +105,29 @@ fn a_models_metadata_gives_its_template_and_its_sentence_start_and_end() {
     let (bos, eos) = (TokenId(0), TokenId(1));
     let text = tokenizer().encode("Hello there").unwrap();
     assert_eq!(prompt.tokens, [vec![bos], text, vec![eos]].concat());
+}
+
+/// A template given beside the metadata writes the prompts, with the metadata's sentence start and
+/// end, and one that does not compile is refused.
+#[test]
+fn a_given_template_replaces_the_models() {
+    let metadata = metadata(|pairs| {
+        pairs.push((
+            "tokenizer.chat_template",
+            Value::String("the model's".into()),
+        ));
+    });
+    let given = |source: &str| {
+        let tokenizer = Arc::new(tokenizer());
+        Prompter::with_template(source.to_owned(), &metadata, tokenizer, TokenCount(1000))
+    };
+    let prompter = given("{{ bos_token }}{{ messages[0].content }}{{ eos_token }}").unwrap();
+    let prompt = prompter.prompt(&user("Hello"), Thinking::Off).unwrap();
+    assert_eq!(prompt.text, format!("{BOS}Hello{EOS}"));
+    assert!(matches!(
+        given("{{ broken"),
+        Err(PrompterError::Template(_))
+    ));
 }
 
 proptest! {
