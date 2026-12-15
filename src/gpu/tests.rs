@@ -351,12 +351,15 @@ fn chunks_of_every_int8_type_are_the_decoded_dot_products() {
     }
 }
 
-/// On each architecture, each of a few tokens of each int8 type gives the products a single token
-/// gives alone, bit for bit, so a pass of a few tokens reads what one-token passes read.
+/// On each architecture, each of a few tokens of each int8 type, f32 and bf16 gives the products
+/// a single token gives alone, bit for bit, so a pass of a few tokens reads what one-token passes
+/// read.
 #[test]
 fn a_few_tokens_give_each_tokens_single_products() {
     let mut rng = StdRng::seed_from_u64(9);
     let kinds = [
+        GgmlType::F32,
+        GgmlType::BF16,
         GgmlType::IQ2_XXS,
         GgmlType::IQ2_XS,
         GgmlType::IQ1_M,

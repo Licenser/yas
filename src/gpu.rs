@@ -3441,9 +3441,15 @@ impl GpuMatrix {
                 .matrix_kernel(self.kind)
                 .expect("every GPU loads the same kernels");
             let row_blocks = self.rows.unsigned_abs().div_ceil(ROWS_PER_BLOCK);
-            // Few rows leave the GPU idle, so blocks share the tokens until the GPU is full.
-            let groups = tokens.unsigned_abs().div_ceil(TOKENS_PER_WARP);
-            let token_blocks = (gpu.resident_blocks / row_blocks).clamp(1, groups.max(1));
+            // Few rows leave the GPU idle, so blocks share the tokens until the GPU is full: a
+            // token each where a warp's group of tokens fits a block a token.
+            let (tokens_in, room) = (tokens.unsigned_abs(), gpu.resident_blocks / row_blocks);
+            let groups = tokens_in.div_ceil(TOKENS_PER_WARP);
+            let token_blocks = if tokens_in <= TOKENS_PER_WARP && room >= tokens_in {
+                tokens_in.max(1)
+            } else {
+                room.clamp(1, groups.max(1))
+            };
             let config = LaunchConfig {
                 grid_dim: (row_blocks, token_blocks, 1),
                 block_dim: (ROWS_PER_BLOCK * 32, 1, 1),
