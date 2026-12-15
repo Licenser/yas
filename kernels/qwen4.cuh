@@ -1133,3 +1133,84 @@ extern "C" __global__ void ple_history(float* __restrict__ history, const float*
         }
     }
 }
+
+// Block (copy, token): the next-token layer's input, the token's embedding normed by `enorm` beside stream `copy`
+// normed by its part of `hnorm`; its int8 row goes to `rows` unless null.
+extern "C" __global__ void next_rows(const float* __restrict__ embedded, const float* __restrict__ streams,
+                                     const float* __restrict__ enorm, const float* __restrict__ hnorm,
+                                     float* __restrict__ out, int dim, float eps, uint8_t* rows) {
+    const size_t copy = blockIdx.x, token = blockIdx.y, row = token * gridDim.x + copy;
+    const float* e = embedded + token * dim;
+    const float* h = streams + row * dim;
+    float e_squares = 0.0f, h_squares = 0.0f;
+    for (int j = threadIdx.x; j < dim; j += blockDim.x) {
+        e_squares += e[j] * e[j];
+        h_squares += h[j] * h[j];
+    }
+    const float e_factor = rsqrtf(block_sum(e_squares) / dim + eps);
+    const float h_factor = rsqrtf(block_sum(h_squares) / dim + eps);
+    const int cols = 2 * dim;
+    float* to = out + row * cols;
+    uint8_t* int8_row = rows == nullptr ? nullptr : rows + row * int8_row_bytes(cols);
+    for (int j = threadIdx.x; j < cols; j += blockDim.x) {
+        const float value = j < dim ? e[j] * e_factor * enorm[j] : h[j - dim] * h_factor * hnorm[copy * dim + j - dim];
+        to[j] = value;
+        if (int8_row != nullptr) {
+            round_group(value, int8_row, cols, j / 32, threadIdx.x % 32);
+        }
+    }
+}
+
+// A logit's key for the largest of a row, the lowest index among equals: its value's order in the high half, the
+// index's complement in the low; zero, which every key beats, for a NaN and minus infinity, which never win.
+__device__ __forceinline__ unsigned long long likeliest_key(float value, unsigned index) {
+    if (!(value > -INFINITY)) {
+        return 0ull;
+    }
+    const unsigned bits = value == 0.0f ? 0u : __float_as_uint(value);
+    const unsigned order = (bits & 0x80000000u) != 0u ? ~bits : bits | 0x80000000u;
+    return (static_cast<unsigned long long>(order) << 32) | ~index;
+}
+
+// Block (part, row): the largest key, as likeliest_key makes them, of the row's logits its part holds, `n` a row,
+// raised into the row's `best`, which starts at zero. Blocks of 256 threads.
+extern "C" __global__ void __launch_bounds__(256) likeliest(const float* __restrict__ logits, int n,
+                                                            unsigned long long* best) {
+    __shared__ unsigned long long most[256];
+    const float* row = logits + static_cast<size_t>(blockIdx.y) * n;
+    unsigned long long key = 0ull;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        key = max(key, likeliest_key(row[i], static_cast<unsigned>(i)));
+    }
+    most[threadIdx.x] = key;
+    __syncthreads();
+    for (int half = blockDim.x / 2; half > 0; half /= 2) {
+        if (threadIdx.x < half) {
+            most[threadIdx.x] = max(most[threadIdx.x], most[threadIdx.x + half]);
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0 && most[0] != 0ull) {
+        atomicMax(best + blockIdx.y, most[0]);
+    }
+}
+
+// Block (part, row), 256 threads: its part of sum exp(logit - logit[best]) into `shares`, summed in order on the host.
+extern "C" __global__ void __launch_bounds__(256) likeliest_shares(const float* __restrict__ logits, int n,
+                                                                   const unsigned long long* __restrict__ best,
+                                                                   float* __restrict__ shares) {
+    const float* row = logits + static_cast<size_t>(blockIdx.y) * n;
+    const unsigned long long key = best[blockIdx.y];
+    const float top = key == 0ull ? 0.0f : row[~static_cast<unsigned>(key)];
+    float sum = 0.0f;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        const float value = row[i];
+        if (value > -INFINITY) {
+            sum += expf(value - top);
+        }
+    }
+    sum = block_sum(sum);
+    if (threadIdx.x == 0) {
+        shares[static_cast<size_t>(blockIdx.y) * gridDim.x + blockIdx.x] = sum;
+    }
+}

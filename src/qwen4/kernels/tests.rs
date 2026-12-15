@@ -6,6 +6,7 @@ use crate::deepseek41::fixture::assert_close;
 use crate::gguf::GgmlType;
 use crate::gpu::{Buffer, Gpu, GpuMatrix, Tokens, int8_row_bytes};
 use crate::matrix::Matrix;
+use crate::tokens::TokenId;
 use cudarc::driver::CudaSlice;
 use half::f16;
 use proptest::prelude::*;
@@ -893,4 +894,74 @@ fn the_per_layer_embedding_adds_as_on_the_host_across_chunks() {
     }
     assert_close(&got, &want, 2e-5, "streams");
     assert_close(&floats(&history_on), &want_history, 2e-5, "history");
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(8))]
+
+    /// A stream's input row pairs the normed embedding with the stream normed by its own part.
+    #[test]
+    fn next_rows_pair_the_normed_embedding_with_each_normed_stream(
+        tokens in 1_usize..4,
+        copies in 1_usize..5,
+        groups in 1_usize..70,
+        seed in any::<u64>(),
+    ) {
+        let dim = 32 * groups;
+        let embedded = values(seed, tokens * dim, 2.0);
+        let streams = values(seed ^ 1, tokens * copies * dim, 3.0);
+        let (enorm, hnorm) = (values(seed ^ 2, dim, 1.5), values(seed ^ 3, copies * dim, 1.5));
+        let mut want = Vec::new();
+        for (t, token) in streams.chunks_exact(copies * dim).enumerate() {
+            for (c, stream) in token.chunks_exact(dim).enumerate() {
+                want.extend(norm(&embedded[t * dim..][..dim], &enorm, 1e-6));
+                want.extend(norm(stream, &hnorm[c * dim..][..dim], 1e-6));
+            }
+        }
+        let up = |v: &[f32]| GPU.upload(v).unwrap();
+        let mut rows = int8_rows(tokens * copies * 2 * dim, 2 * dim);
+        let got = KERNELS
+            .next_rows(&up(&embedded), &up(&streams).slice(..), [&up(&enorm), &up(&hnorm)], 1e-6, Some(&mut *rows))
+            .unwrap();
+        assert_close(&floats(&got), &want, 1e-5, "next rows");
+        let (got_rows, want_rows) = rows_and_rounded(&got, &rows, 2 * dim);
+        prop_assert_eq!(got_rows, want_rows);
+    }
+
+    /// Each row's likeliest token is the host's greedy pick, its chance its share of the softmax.
+    #[test]
+    fn the_likeliest_of_each_row_is_the_greedy_pick_with_its_chance(
+        rows in 1_usize..4,
+        n in 1_usize..300_000,
+        ties in proptest::collection::vec((any::<proptest::sample::Index>(), any::<proptest::sample::Index>()), 0..4),
+        nans in proptest::collection::vec(any::<proptest::sample::Index>(), 0..4),
+        starved in any::<bool>(),
+        seed in any::<u64>(),
+    ) {
+        let mut logits = values(seed, rows * n, 20.0);
+        let total = logits.len();
+        for (from, to) in &ties {
+            logits[to.index(total)] = logits[from.index(total)];
+        }
+        for at in &nans {
+            logits[at.index(total)] = f32::NAN;
+        }
+        if starved {
+            logits[..n].fill(f32::NEG_INFINITY);
+            logits[n / 2] = f32::NAN;
+        }
+        let want: Vec<TokenId> = logits.chunks_exact(n).map(crate::sampler::greedy).collect();
+        let got = KERNELS.likeliest(&GPU.upload(&logits).unwrap(), rows).unwrap();
+        prop_assert_eq!(got.iter().map(|l| l.token).collect::<Vec<_>>(), want);
+        // The chance is the likeliest's share of the softmax over the row's finite logits.
+        for (row, got) in logits.chunks_exact(n).zip(&got) {
+            let top = row[got.token.0 as usize];
+            let sum: f64 = (row.iter().filter(|l| **l > f32::NEG_INFINITY))
+                .map(|l| f64::from(l - top).exp())
+                .sum();
+            #[allow(clippy::cast_possible_truncation)]
+            let chance = if sum > 0.0 { (1.0 / sum) as f32 } else { 0.0 };
+            prop_assert!((got.chance - chance).abs() <= 1e-4 * chance.max(1e-3), "{} against {}", got.chance, chance);
+        }
+    }
 }

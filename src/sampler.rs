@@ -62,7 +62,7 @@ impl Sampler {
 }
 
 /// The likeliest token, the lowest id among equals; NaN never wins.
-fn greedy(logits: &[f32]) -> TokenId {
+pub(crate) fn greedy(logits: &[f32]) -> TokenId {
     let mut best = (f32::NEG_INFINITY, 0);
     for (id, &logit) in (0..).zip(logits) {
         if logit > best.0 {
