@@ -1578,7 +1578,8 @@ struct OneRow {
 // The grouped single-token kernel multiplies matrix `blockIdx.y` with the int8 row `blockIdx.y * x_stride` bytes
 // into `x`, into its `rows` floats of `out`, a matrix's after another's; the picked one goes over its `count` picks
 // once a run of `span` matrices of `table`, pick `p` of run `r` taking the matrix `picks[p]` names in its run and the
-// int8 row `p * x_stride` bytes into `x`; the one-row one multiplies each matrix of `matrices` with the int8 row `x`.
+// int8 row `p / per_row * x_stride` bytes into `x`; the one-row one multiplies each matrix of `matrices` with the int8
+// row `x`.
 #define SINGLE_PRODUCTS(name, Levels)                                                                            \
     extern "C" __global__ void __launch_bounds__(Levels::ROWS * 32)                                              \
         int8_##name##_1(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols) {              \
@@ -1594,10 +1595,11 @@ struct OneRow {
     }                                                                                                            \
     extern "C" __global__ void __launch_bounds__(Levels::ROWS * 32)                                              \
         int8_picked_##name##_1(const Levels::Block* const* table, const unsigned* picks, const uint8_t* x,       \
-                               float* out, int rows, int cols, int x_stride, int count, int span) {              \
+                               float* out, int rows, int cols, int x_stride, int per_row, int count, int span) { \
         const int m = blockIdx.y, pick = m % count;                                                              \
-        single_products<Levels>(table[m / count * span + picks[pick]], x + static_cast<size_t>(pick) * x_stride, \
-                                out + static_cast<size_t>(m) * rows, rows, cols, blockIdx.x);                    \
+        const uint8_t* row = x + static_cast<size_t>(pick / per_row) * x_stride;                                 \
+        single_products<Levels>(table[m / count * span + picks[pick]], row, out + static_cast<size_t>(m) * rows, \
+                                rows, cols, blockIdx.x);                                                         \
     }                                                                                                            \
     extern "C" __global__ void __launch_bounds__(Levels::ROWS * 32)                                              \
         int8_one_row_##name##_1(OneRow matrices, const uint8_t* x, int cols) {                                   \

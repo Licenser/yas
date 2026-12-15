@@ -1612,9 +1612,9 @@ impl Gpu {
     }
 
     /// Multiplies the matrix of `table` that each of `picks` names with an int8 row of `rounded`,
-    /// `stride` bytes after the row of the pick before, into its rows of `out`, a pick's after
-    /// another's: one launch. The picks name matrices in each of `runs` equal runs of `table` in
-    /// turn, a run's products after the run's before.
+    /// each `per_row` picks in turn reading the row `stride` bytes after the row before, into its
+    /// rows of `out`, a pick's after another's: one launch. The picks name matrices in each of
+    /// `runs` equal runs of `table` in turn, a run's products after the run's before.
     ///
     /// # Errors
     ///
@@ -1629,7 +1629,7 @@ impl Gpu {
         table: &MatrixTable,
         picks: &CudaSlice<u32>,
         rounded: &CudaSlice<u8>,
-        stride: usize,
+        (stride, per_row): (usize, usize),
         runs: usize,
         out: &mut CudaSlice<f32>,
     ) -> Result<(), GpuError> {
@@ -1644,7 +1644,9 @@ impl Gpu {
             table.cols.unsigned_abs() as usize,
         );
         assert!(
-            count > 0 && rounded.len() >= (count - 1) * stride + int8_row_bytes(cols),
+            count > 0
+                && per_row > 0
+                && rounded.len() >= (count - 1) / per_row * stride + int8_row_bytes(cols),
             "an int8 row for each pick"
         );
         assert_eq!(out.len(), runs * count * rows as usize, "the picks' rows");
@@ -1661,8 +1663,8 @@ impl Gpu {
             shared_mem_bytes: 0,
         };
         let stride = i32::try_from(stride).expect("a row's bytes fit in i32");
-        let [count_arg, span] =
-            [count, matrices / runs].map(|n| i32::try_from(n).expect("fits in i32"));
+        let [per_row, count_arg, span] =
+            [per_row, count, matrices / runs].map(|n| i32::try_from(n).expect("fits in i32"));
         let mut launch = self.stream.launch_builder(function);
         launch
             .arg(&*table.addresses)
@@ -1672,6 +1674,7 @@ impl Gpu {
             .arg(&table.rows)
             .arg(&table.cols)
             .arg(&stride)
+            .arg(&per_row)
             .arg(&count_arg)
             .arg(&span);
         self.timed(name, runs * count * table.bytes, || {

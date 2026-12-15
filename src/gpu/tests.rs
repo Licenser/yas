@@ -700,7 +700,7 @@ proptest! {
         let mut got = gpu.zeros(runs * n * rows).unwrap();
         let stride = int8_row_bytes(cols);
         let ids = gpu.upload(&ids).unwrap();
-        gpu.picked_int8_products(&table, &ids, &rounded, stride, runs, &mut got).unwrap();
+        gpu.picked_int8_products(&table, &ids, &rounded, (stride, 1), runs, &mut got).unwrap();
         let bits = |b: &CudaSlice<f32>| gpu.download(b).unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
         let got = bits(&got);
         for run in 0..runs {

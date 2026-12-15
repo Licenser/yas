@@ -224,7 +224,7 @@ impl Moe<'_> {
         let (count, hidden) = (ids.len(), picked.gates_ups.rows());
         // SAFETY: the products write every float before the activation reads it.
         let mut both = unsafe { gpu.unwritten::<f32>(2 * count * hidden) }?;
-        gpu.picked_int8_products(&picked.gates_ups, ids, rounded, 0, 2, &mut both)?;
+        gpu.picked_int8_products(&picked.gates_ups, ids, rounded, (0, 1), 2, &mut both)?;
         let (mut gate, up) = both.split_at_mut(count * hidden);
         let stride = int8_row_bytes(hidden);
         // SAFETY: the activation writes every group of every row.
@@ -240,7 +240,7 @@ impl Moe<'_> {
         // SAFETY: the products write every float before the sum reads it.
         let mut products = unsafe { gpu.unwritten::<f32>(count * dim) }?;
         let downs = &picked.downs;
-        gpu.picked_int8_products(downs, ids, &activated, stride, 1, &mut products)?;
+        gpu.picked_int8_products(downs, ids, &activated, (stride, 1), 1, &mut products)?;
         Ok(products)
     }
 
