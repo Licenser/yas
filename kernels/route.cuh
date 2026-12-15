@@ -50,29 +50,46 @@ __device__ __forceinline__ void route_token(Logit logit, const float* bias, unsi
         score = sqrtf(own_logit > 20.0f ? own_logit : log1pf(expf(own_logit)));
     }
     const float mine = e < experts ? score + own_bias : -INFINITY;
-    shared[e] = mine;
+    // An expert's place among its warp's: the lanes that beat it, a tie to the lower lane.
+    int own = 0;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        const float other = __shfl_sync(0xffffffffu, mine, i);
+        own += (other > mine) | ((other == mine) & (i < lane));
+    }
+    // Only a warp's first `used` can be among the token's; each is a candidate, its value and expert.
+    __shared__ float2 candidates[1024];
+    const int warp = e / 32, count = warps * used;
+    if (own < used) {
+        candidates[warp * used + own] = make_float2(mine, __int_as_float(e));
+    }
     sync();
-    // Experts of the warps before win ties, those of the warps after lose them; padding is -INFINITY.
-    const float4* fours = reinterpret_cast<const float4*>(shared);
-    const int start = e / 32 * 32, stop = start + 32;
-    int rank = 0;
-#pragma unroll 4
-    for (int j = 0; j < start; j += 4) {
-        const float4 other = fours[j / 4];
-        rank += (other.x >= mine) + (other.y >= mine) + (other.z >= mine) + (other.w >= mine);
+    // A candidate's place among the candidates, counted in `parts` slices, a thread a slice; for a picked one it is its
+    // place among all experts, as every expert that beats it is a candidate.
+    int* places = reinterpret_cast<int*>(shared);
+    const int parts = static_cast<int>(threads) / count, slice = (count + parts - 1) / parts;
+    if (e < parts * count) {
+        const int c = e % count, from = e / count * slice, to = min(from + slice, count);
+        const float2 me = candidates[c];
+        int place = 0;
+#pragma unroll 8
+        for (int j = from; j < to; ++j) {
+            const float2 other = candidates[j];
+            place += (other.x > me.x) | ((other.x == me.x) & (__float_as_int(other.y) < __float_as_int(me.y)));
+        }
+        places[e] = place;
     }
-    for (int j = start; j < stop; ++j) {
-        const float other = shared[j];
-        rank += other > mine || (other == mine && j < e);
-    }
-#pragma unroll 4
-    for (int j = stop; j < static_cast<int>(threads); j += 4) {
-        const float4 other = fours[j / 4];
-        rank += (other.x > mine) + (other.y > mine) + (other.z > mine) + (other.w > mine);
-    }
-    if (rank < used && mine > -INFINITY) {
-        picked[rank] = score;
-        picked_id[rank] = e;
+    sync();
+    if (own < used) {
+        const int c = warp * used + own;
+        int rank = 0;
+        for (int part = 0; part < parts; ++part) {
+            rank += places[part * count + c];
+        }
+        if (rank < used && mine > -INFINITY) {
+            picked[rank] = score;
+            picked_id[rank] = e;
+        }
     }
     sync();
     if (e < used) {
