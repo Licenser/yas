@@ -101,6 +101,11 @@ fn integer_product() -> impl Strategy<Value = (GgmlType, usize, usize, Vec<u8>, 
     })
 }
 
+/// A value's bits, every NaN alike: which NaN an operation gives is unspecified.
+fn bits(value: f32) -> u32 {
+    if value.is_nan() { f32::NAN } else { value }.to_bits()
+}
+
 fn dims(rows: usize, cols: usize) -> [u64; 2] {
     [cols as u64, rows as u64]
 }
@@ -154,7 +159,7 @@ proptest! {
         matrix.products(first, &matrix.prepare(&x), &mut run);
         for (i, products) in run.chunks_exact(tokens).enumerate() {
             for (t, product) in products.iter().enumerate() {
-                prop_assert_eq!(product.to_bits(), whole[t * rows + first + i].to_bits(), "row {} token {}", first + i, t);
+                prop_assert_eq!(bits(*product), bits(whole[t * rows + first + i]), "row {} token {}", first + i, t);
             }
         }
     }
@@ -179,8 +184,8 @@ proptest! {
         }
         let jobs = matrices.iter().zip(&tokens).zip(&mut together);
         multiply_all(jobs.map(|((matrix, tokens), out)| Job { matrix: *matrix, tokens, out }).collect());
-        let bits = |runs: &[Vec<f32>]| runs.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>();
-        prop_assert_eq!(bits(&together), bits(&alone));
+        let all = |runs: &[Vec<f32>]| runs.iter().flatten().map(|v| bits(*v)).collect::<Vec<_>>();
+        prop_assert_eq!(all(&together), all(&alone));
     }
 
     /// Rows with an integer product multiply each token quantized to 8 bits.
@@ -208,7 +213,7 @@ proptest! {
             for (r, row) in bytes.chunks_exact(bytes.len() / rows).enumerate() {
                 let mut alone = [f32::NAN];
                 product(row, std::slice::from_ref(&token), &mut alone);
-                prop_assert_eq!(out[t * rows + r].to_bits(), alone[0].to_bits(), "token {} row {}", t, r);
+                prop_assert_eq!(bits(out[t * rows + r]), bits(alone[0]), "token {} row {}", t, r);
             }
         }
     }
