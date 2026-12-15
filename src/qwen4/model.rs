@@ -1,7 +1,7 @@
 //! A Qwen4 model on one GPU: its weights, a sequence's state, and the pass that turns tokens into
 //! the next token's logits.
 
-use crate::delta::{self, Delta, DeltaState, DeltaWeights};
+use crate::delta::{self, Delta, DeltaState, DeltaSteps, DeltaWeights};
 use crate::gguf::{Gguf, TensorRef};
 use crate::gpu::{Arena, Buffer, Bytes, Gpu, GpuError, GpuMatrix, Graph, Tokens, int8_row_bytes};
 use crate::index::{IndexHeads, MOST_SCORES, Seen};
@@ -153,6 +153,20 @@ pub struct Sequence {
     lookback: Lookback,
     /// Where it can go back to, earliest first.
     marks: Vec<Mark>,
+    /// What the last pass keeps to be taken back, where it was a few tokens whose every row was
+    /// read.
+    undo: Option<Box<Undo>>,
+    /// Each layer's room for the steps of such a pass, for its delta net.
+    steps: Vec<Option<DeltaSteps>>,
+}
+
+/// What a pass of a few tokens keeps so that it can be taken back after its first token.
+struct Undo {
+    start: usize,
+    tokens: Vec<TokenId>,
+    lookback: Lookback,
+    history: Buffer<f32>,
+    normed: Option<Buffer<f32>>,
 }
 
 /// How many marks a sequence keeps: its latest.
@@ -558,6 +572,8 @@ impl<'a> Model<'a> {
             history: None,
             lookback: Lookback::default(),
             marks: Vec::new(),
+            undo: None,
+            steps: Vec::new(),
         }
     }
 
@@ -656,6 +672,7 @@ impl<'a> Model<'a> {
             return Ok(None);
         };
         sequence.marks.truncate(last + 1);
+        sequence.undo = None;
         let mark = &sequence.marks[last];
         self.gpu
             .copy_into(&mark.history.slice(..), &mut history.slice_mut(..))?;
@@ -724,10 +741,16 @@ impl<'a> Model<'a> {
         }
         // SAFETY: a pass of a few tokens queues its work and copies on the work's queue alone.
         let _untracked = few.then(|| unsafe { self.gpu.untracked() });
+        sequence.undo = None;
         for pass in passes {
             self.pass(pass, sequence, false)?;
         }
         let captures = few && self.gpu.captures();
+        // A pass whose every row the caller reads can be taken back after its first token.
+        let undoes = each && few && last.len() > 1;
+        if undoes {
+            self.keep_undo(last, sequence)?;
+        }
         let streams = self.pass(last, sequence, captures)?;
         let width = self.config.hyper.copies * self.config.dim;
         let rows = if each { last.len() } else { 1 };
@@ -736,6 +759,72 @@ impl<'a> Model<'a> {
         let Read { x: mixed, rows, .. } = self.read(&last, &self.head, int8)?;
         let logits = (self.output).apply_on_gpu(self.gpu, with_rows(&mixed, rows.as_deref()))?;
         self.gpu.download_rows(&logits, last.len() / width)
+    }
+
+    /// Readies `sequence` to take back the pass of `tokens` it reads next: the n-grams' lookback
+    /// and room for each delta net's steps.
+    fn keep_undo(&self, tokens: &[TokenId], sequence: &mut Sequence) -> Result<(), GpuError> {
+        self.ready(sequence)?;
+        let room =
+            |steps: &Option<DeltaSteps>| steps.as_ref().is_some_and(|s| s.room() >= tokens.len());
+        if !sequence.steps.iter().any(room) {
+            sequence.steps = (self.config.layers.iter())
+                .map(|mixer| match mixer {
+                    Mixer::Delta => self.delta.steps(tokens.len()).map(Some),
+                    Mixer::Attention => Ok(None),
+                })
+                .collect::<Result<_, _>>()?;
+        }
+        let history = match sequence.undo.take() {
+            Some(undo) => undo.history,
+            None => self.gpu.lasting_zeros(self.history_len())?,
+        };
+        sequence.undo = Some(Box::new(Undo {
+            start: sequence.position,
+            tokens: tokens.to_vec(),
+            lookback: sequence.lookback.clone(),
+            history,
+            normed: None,
+        }));
+        Ok(())
+    }
+
+    /// Takes `sequence` back to `to` within its last pass, as if it had read only the tokens
+    /// before; whether it could, which needs a pass of a few tokens with every row read.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot copy the states back; the sequence is then of no
+    /// use.
+    pub fn cut(&self, sequence: &mut Sequence, to: Position) -> Result<bool, GpuError> {
+        let to = to.0 as usize;
+        let Some(undo) = sequence.undo.take() else {
+            return Ok(to == sequence.position);
+        };
+        let end = undo.start + undo.tokens.len();
+        let within = undo.start < to && to < end;
+        let Some(history) = sequence.history.as_mut().filter(|_| within) else {
+            sequence.undo = Some(undo);
+            return Ok(to == end);
+        };
+        let kept = to - undo.start;
+        for (state, steps) in sequence.layers.iter_mut().zip(&sequence.steps) {
+            if let (LayerState::Delta(state), Some(steps)) = (state, steps) {
+                self.delta.take_step(steps, kept, state)?;
+            }
+        }
+        self.gpu
+            .copy_into(&undo.history.slice(..), &mut history.slice_mut(..))?;
+        let width = self.config.hyper.copies * self.config.dim;
+        if let Some(normed) = &undo.normed {
+            let normed = normed.slice(..kept * width);
+            self.kernels.ple_history(history, &normed, width)?;
+        }
+        sequence.lookback = undo.lookback;
+        self.ngrams
+            .follow(&undo.tokens[..kept], &mut sequence.lookback);
+        sequence.position = to;
+        Ok(true)
     }
 
     /// Runs one pass of `tokens`, at least one, each layer captured into its graph and launched
@@ -791,15 +880,25 @@ impl<'a> Model<'a> {
             self.add_ple(tokens, streams, sequence)?;
         }
         let start = sequence.position;
-        self.run_block(&self.layers[l], &mut sequence.layers[l], streams, start)
+        let steps = (sequence.undo.is_some())
+            .then(|| sequence.steps.get_mut(l).and_then(Option::as_mut))
+            .flatten();
+        self.run_block(
+            &self.layers[l],
+            &mut sequence.layers[l],
+            steps,
+            streams,
+            start,
+        )
     }
 
     /// Runs `layer` with its part `state` of a sequence on the streams of tokens from position
-    /// `start` on.
+    /// `start` on, its delta net's state after each token but the last to `steps` where given.
     fn run_block(
         &self,
         layer: &Layer,
         state: &mut LayerState,
+        steps: Option<&mut DeltaSteps>,
         streams: &mut CudaSlice<f32>,
         start: usize,
     ) -> Result<(), GpuError> {
@@ -808,7 +907,7 @@ impl<'a> Model<'a> {
         let count = streams.len() / (copies * config.dim);
         let int8 = self.mixer_takes_rows(&layer.mix, count);
         let Read { x, rows, projected } = self.read(streams, &layer.before_mix, int8)?;
-        let (y, out) = self.mix(&layer.mix, &x, rows.as_deref(), state, start)?;
+        let (y, out) = self.mix(&layer.mix, &x, rows.as_deref(), (state, steps), start)?;
         self.write_out(streams, out, &y, &projected)?;
         let int8 = layer.moe.takes_rows(count);
         let Read { x, rows, projected } = self.read(streams, &layer.before_moe, int8)?;
@@ -911,13 +1010,14 @@ impl<'a> Model<'a> {
         }
     }
 
-    /// The mixer's outputs for the tokens of `x`, and the out projection that takes them.
+    /// The mixer's outputs for the tokens of `x`, and the out projection that takes them; a
+    /// delta net's state after each token but the last goes to `steps` where given.
     fn mix<'m>(
         &self,
         mix: &'m Mix<'a>,
         x: &CudaSlice<f32>,
         x_rows: Option<&CudaSlice<u8>>,
-        state: &mut LayerState,
+        (state, steps): (&mut LayerState, Option<&mut DeltaSteps>),
         start: usize,
     ) -> Result<(Buffer<f32>, &'m Weights<'a>), GpuError> {
         let tokens = x.len() / self.config.dim;
@@ -934,7 +1034,7 @@ impl<'a> Model<'a> {
                 let [projected, gated] = self.products([projection, gates], x, x_rows)?;
                 let y = self
                     .delta
-                    .forward(weights, &projected, &gated, tokens, state, None)?;
+                    .forward(weights, &projected, &gated, tokens, state, steps)?;
                 Ok((y, out))
             }
             (Mix::Attention(weights), LayerState::Attention(rows)) => Ok((
@@ -1266,6 +1366,11 @@ impl<'a> Model<'a> {
         let gpu = self.gpu;
         let p = &self.config.ple;
         let hashes = self.ngrams.hash(tokens, &mut sequence.lookback);
+        if let (Some(undo), Some(history)) = (sequence.undo.as_mut(), sequence.history.as_ref()) {
+            let before = history.slice(..);
+            self.gpu
+                .copy_into(&before, &mut undo.history.slice_mut(..))?;
+        }
         let rows = hashes.layer(0);
         let mut looked_up = vec![0.0; rows.len() * p.head_dim];
         for (row, out) in rows.iter().zip(looked_up.chunks_exact_mut(p.head_dim)) {
@@ -1294,7 +1399,11 @@ impl<'a> Model<'a> {
             p.ngram,
         )?;
         self.kernels
-            .ple_history(history, &normed, copies * self.config.dim)
+            .ple_history(history, &normed.slice(..), copies * self.config.dim)?;
+        if let Some(undo) = sequence.undo.as_mut() {
+            undo.normed = Some(normed);
+        }
+        Ok(())
     }
 
     /// Grows the attention layers' keys and values to hold `rows` positions.

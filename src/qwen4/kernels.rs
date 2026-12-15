@@ -1347,7 +1347,7 @@ impl<'g> Kernels<'g> {
     pub fn ple_history(
         &self,
         history: &mut CudaSlice<f32>,
-        normed: &CudaSlice<f32>,
+        normed: &CudaView<f32>,
         width: usize,
     ) -> Result<(), GpuError> {
         let held = history.len() / width;

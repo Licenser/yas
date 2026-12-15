@@ -887,7 +887,7 @@ fn the_per_layer_embedding_adds_as_on_the_host_across_chunks() {
             )
             .unwrap();
         KERNELS
-            .ple_history(&mut history_on, &normed, width)
+            .ple_history(&mut history_on, &normed.slice(..), width)
             .unwrap();
         got.extend(floats(&chunk));
     }
