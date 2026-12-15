@@ -12,6 +12,7 @@
 #include "int8.cuh"
 #include "levels.cuh"
 #include "reduce.cuh"
+#include "route.cuh"
 
 __device__ __forceinline__ float silu(float x) { return x / (1.0f + expf(-x)); }
 
@@ -584,6 +585,104 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* __restric
 // Qwen4-35B-A3B's streams: 4 copies of 2048, through a bottleneck of 256, for a single token and for a few.
 HYPER_READ_PERSISTENT(4, 2048, 256, 1, )
 HYPER_READ_PERSISTENT(4, 2048, 256, PERSIST_TOKENS, _few)
+
+// Rows of the router a block of the routed read multiplies, a warp a row, and the threads of the block that routes.
+constexpr int ROUTE_ROWS = 4, ROUTE_THREADS = 256;
+
+// The barrier of the routing block's first ROUTE_THREADS threads.
+__device__ __forceinline__ void route_sync() { asm volatile("bar.sync 1, %0;" ::"n"(ROUTE_THREADS) : "memory"); }
+
+// A token's hyper_read_persistent, then its route over the rows of the f32 `router`, the bits of matrix_f32 and route.
+template <int COPIES, int DIM, int RANK, int EXPERTS, int USED>
+__device__ __forceinline__ void hyper_read_routed(const float* __restrict__ streams, const float* __restrict__ weight,
+                                                  const BlockQ8_0* __restrict__ down, const BlockQ8_0* __restrict__ up,
+                                                  float* projected, float* __restrict__ mixed,
+                                                  uint8_t* __restrict__ rows, uint8_t* x_row, float* sums,
+                                                  unsigned* arrived, const float* __restrict__ router,
+                                                  const float* __restrict__ bias, float* logits, unsigned* ids,
+                                                  float* weights, int down_rows, int blocks, float eps) {
+    constexpr int ROUTERS = EXPERTS / ROUTE_ROWS;
+    static_assert(EXPERTS % ROUTE_ROWS == 0 && ROUTERS <= DIM / 32, "the router's rows in the mixing blocks");
+    static_assert(EXPERTS <= ROUTE_THREADS && ROUTE_THREADS <= 32 * PERSIST_WARPS && USED <= 32,
+                  "a thread an expert, a lane a pick");
+    const int b = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    // The spare blocks warm the router after the read's weights; the read then finds no spare block.
+    if (b >= blocks) {
+        const uint4* regions[3] = {reinterpret_cast<const uint4*>(down), reinterpret_cast<const uint4*>(up),
+                                   reinterpret_cast<const uint4*>(router)};
+        const size_t quads[3] = {persist_down_quads<COPIES, DIM>(down_rows), persist_up_quads<COPIES, DIM, RANK>(),
+                                 static_cast<size_t>(EXPERTS) * DIM * sizeof(float) / 16};
+        warm_l2(regions, quads, blocks, arrived + 1);
+        return;
+    }
+    unsigned sense = hyper_read_persistent<COPIES, DIM, RANK, 1>(streams, weight, down, up, projected, mixed, rows,
+                                                                 x_row, sums, arrived, down_rows, blocks, eps, 1);
+    if (b >= ROUTERS) {
+        return;
+    }
+    // Warp w < ROUTE_ROWS of block b loads router row ROUTE_ROWS b + w while the blocks wait for the whole mix.
+    const bool routes = warp < ROUTE_ROWS;
+    const float* row = router + static_cast<size_t>(ROUTE_ROWS * b + warp) * DIM;
+    float w[DIM / 32];
+    if (routes) {
+#pragma unroll
+        for (int k = 0; k < DIM / 32; ++k) {
+            w[k] = row[lane + 32 * k];
+        }
+    }
+    grid_barrier(arrived, sense, ROUTERS, PERSIST_WAITER);
+    // The mix, staged once a block, each block starting at its own place to spread the loads over the L2.
+    __shared__ __align__(16) float x[DIM];
+    for (int i = threadIdx.x; i < DIM / 4; i += PERSIST_THREADS) {
+        const int at = (i + 37 * b) % (DIM / 4);
+        reinterpret_cast<float4*>(x)[at] = __ldcg(reinterpret_cast<const float4*>(mixed) + at);
+    }
+    __syncthreads();
+    if (routes) {
+        // A lane sums its columns in order, as matrix_f32 sums a single token.
+        float sum = 0.0f;
+#pragma unroll
+        for (int k = 0; k < DIM / 32; ++k) {
+            sum += w[k] * x[lane + 32 * k];
+        }
+        sum = warp_sum(sum);
+        if (lane == 0) {
+            logits[ROUTE_ROWS * b + warp] = sum;
+        }
+    }
+    // The block's logits, then its ticket: the last block sees every block's logits and resets the count.
+    __shared__ bool last;
+    __syncthreads();
+    if (threadIdx.x == PERSIST_WAITER) {
+        unsigned before;
+        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(before) : "l"(arrived + 2) : "memory");
+        last = before == ROUTERS - 1;
+        if (last) {
+            arrived[2] = 0;
+        }
+    }
+    __syncthreads();
+    if (last && threadIdx.x < ROUTE_THREADS) {
+        route_token([=](int e) { return __ldcg(logits + e); }, bias, ids, weights, EXPERTS, USED, 1, 1.0f, 1,
+                    ROUTE_THREADS, route_sync);
+    }
+}
+
+#define HYPER_READ_ROUTED(copies, dim, rank, experts, used)                                                            \
+    extern "C" __global__ void __launch_bounds__(PERSIST_THREADS, 1)                                                   \
+        hyper_read_routed_##copies##_##dim##_##rank##_##experts##_##used(                                              \
+            const float* __restrict__ streams, const float* __restrict__ weight, const BlockQ8_0* __restrict__ down,   \
+            const BlockQ8_0* __restrict__ up, float* projected, float* __restrict__ mixed,                             \
+            uint8_t* __restrict__ rows, uint8_t* x_row, float* sums, unsigned* arrived,                                \
+            const float* __restrict__ router, const float* __restrict__ bias, float* logits, unsigned* ids,            \
+            float* weights, int down_rows, int blocks, float eps) {                                                    \
+        hyper_read_routed<copies, dim, rank, experts, used>(streams, weight, down, up, projected, mixed, rows,         \
+                                                            x_row, sums, arrived, router, bias, logits, ids, weights, \
+                                                            down_rows, blocks, eps);                                  \
+    }
+
+// Qwen4-35B-A3B's router: 256 experts, 8 picked a token.
+HYPER_READ_ROUTED(4, 2048, 256, 256, 8)
 
 // Block `blockIdx.x` of `Levels::ROWS` warps, `single_lanes` lanes a row: a single token's products of the rows of `w`
 // with its int8 row `x`, as single_products gives them, each added to the token's `copies` streams as hyper_write adds

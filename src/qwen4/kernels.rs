@@ -120,8 +120,9 @@ pub struct Kernels<'g> {
     write_out: Vec<(GgmlType, CudaFunction)>,
     /// For each shape, the persistent read's kernels for a single token and for a few.
     hyper_read_persistent: Vec<(ReadShape, [CudaFunction; 2])>,
-    /// The count of the persistent read's grid barriers, which each launch leaves as a later one
-    /// reads it, then a word its warming blocks may write.
+    hyper_read_routed: Vec<(RouteShape, CudaFunction)>,
+    /// The persistent read's barrier count, left as the next launch reads it, a word its warming
+    /// blocks may write, and the routed read's count of blocks done, which its last block resets.
     arrived: Buffer<u32>,
 }
 
@@ -201,6 +202,40 @@ const READ_SHAPES: [(ReadShape, [&str; 2]); 1] = [(
 pub struct HyperRead {
     pub mixed: Buffer<f32>,
     pub projected: Buffer<f32>,
+}
+
+/// A shape the routed read has a kernel for: the read's, the router's experts and a token's picks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RouteShape {
+    read: ReadShape,
+    experts: usize,
+    used: usize,
+}
+
+/// The shapes the routed read has kernels for, each with its kernel's name.
+const ROUTED_SHAPES: [(RouteShape, &str); 1] = [(
+    RouteShape {
+        read: ReadShape {
+            copies: 4,
+            dim: 2048,
+            rank: 256,
+        },
+        experts: 256,
+        used: 8,
+    },
+    "hyper_read_routed_4_2048_256_256_8",
+)];
+
+/// A token's picked experts, highest first, and the weights of their outputs.
+pub struct Route {
+    pub ids: Buffer<u32>,
+    pub weights: Buffer<f32>,
+}
+
+/// A single token's hyper read and its route over the experts after it.
+pub struct RoutedRead {
+    pub read: HyperRead,
+    pub route: Route,
 }
 
 /// The blocks of the persistent read that wait at its barriers: enough for the rows of the down
@@ -289,7 +324,10 @@ impl<'g> Kernels<'g> {
             hyper_read_persistent: (READ_SHAPES.iter())
                 .map(|&(shape, [one, few])| Ok((shape, [load(one)?, load(few)?])))
                 .collect::<Result<_, GpuError>>()?,
-            arrived: gpu.lasting_zeros(2)?,
+            hyper_read_routed: (ROUTED_SHAPES.iter())
+                .map(|&(shape, name)| load(name).map(|function| (shape, function)))
+                .collect::<Result<_, _>>()?,
+            arrived: gpu.lasting_zeros(3)?,
         })
     }
 
@@ -625,6 +663,141 @@ impl<'g> Kernels<'g> {
             Ok(())
         })?;
         Ok(HyperRead { mixed, projected })
+    }
+
+    /// Whether [`Kernels::hyper_read_routed`] takes this read and an f32 `router` of `used` picks.
+    #[must_use]
+    pub fn routes_in_read(
+        &self,
+        down: &GpuMatrix,
+        up: &GpuMatrix,
+        router: &GpuMatrix,
+        dim: usize,
+        copies: usize,
+        used: usize,
+    ) -> bool {
+        let shape = RouteShape {
+            read: ReadShape {
+                copies,
+                dim,
+                rank: up.cols(),
+            },
+            experts: router.rows(),
+            used,
+        };
+        self.reads_persistent(down, up, dim, copies)
+            && router.kind() == GgmlType::F32
+            && router.cols() == dim
+            && self.routed_read(shape).is_some()
+    }
+
+    /// The routed read's kernel for `shape`, where it has one.
+    fn routed_read(&self, shape: RouteShape) -> Option<&CudaFunction> {
+        (self.hyper_read_routed.iter())
+            .find(|(routed, _)| *routed == shape)
+            .map(|(_, function)| function)
+    }
+
+    /// A token's persistent read, then the bits of its mix's product with `router` and its route.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When [`Kernels::routes_in_read`] refuses the matrices, `norm` is not a weight a value of
+    /// `streams`, `bias` not a value an expert, or `rows` not the mix's int8 row.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the streams, the read's and the route's weights, and the outputs"
+    )]
+    pub fn hyper_read_routed(
+        &self,
+        streams: &CudaSlice<f32>,
+        norm: &CudaSlice<f32>,
+        [down, up]: [&GpuMatrix; 2],
+        router: &GpuMatrix,
+        bias: &CudaSlice<f32>,
+        used: usize,
+        eps: f32,
+        rows: Option<&mut CudaSlice<u8>>,
+    ) -> Result<RoutedRead, GpuError> {
+        let dim = router.cols();
+        let copies = streams.len() / dim;
+        assert!(
+            self.routes_in_read(down, up, router, dim, copies, used),
+            "a shape and type the blocks read and route"
+        );
+        assert_eq!(norm.len(), streams.len(), "a weight a value");
+        assert_eq!(bias.len(), router.rows(), "a bias an expert");
+        let (width, rank, down_rows) = (copies * dim, up.cols(), down.rows());
+        let shape = RouteShape {
+            read: ReadShape { copies, dim, rank },
+            experts: router.rows(),
+            used,
+        };
+        let function =
+            (self.routed_read(shape)).expect("a kernel for the shape routes_in_read takes");
+        let blocks = persistent_blocks(down_rows, dim, copies);
+        // SAFETY: the kernel writes each value before it reads it.
+        let (mut mixed, mut projected, mut x_row, mut sums, mut logits, mut ids, mut weights) = unsafe {
+            (
+                self.gpu.unwritten::<f32>(dim)?,
+                self.gpu.unwritten::<f32>(down_rows)?,
+                self.gpu.unwritten::<u8>(int8_row_bytes(width))?,
+                self.gpu.unwritten::<f32>(copies * NORM_WARPS)?,
+                self.gpu.unwritten::<f32>(router.rows())?,
+                self.gpu.unwritten::<u32>(used)?,
+                self.gpu.unwritten::<f32>(used)?,
+            )
+        };
+        let matrices = [down.bytes(), up.bytes(), router.bytes()];
+        let sizes = [down_rows, blocks].map(int);
+        let mut launch = self.gpu.launcher(function);
+        launch
+            .arg(streams)
+            .arg(norm)
+            .arg(&matrices[0])
+            .arg(&matrices[1]);
+        launch.arg(&mut projected).arg(&mut mixed);
+        let null: u64 = 0;
+        match rows {
+            Some(rows) => launch.arg(int8_rows(rows, dim, dim)),
+            None => launch.arg(&null),
+        };
+        // Each launch leaves the counts ready for the next, so all launches share them.
+        launch.arg(&mut x_row).arg(&mut sums).arg(&*self.arrived);
+        launch
+            .arg(&matrices[2])
+            .arg(bias)
+            .arg(&mut logits)
+            .arg(&mut ids)
+            .arg(&mut weights);
+        for size in &sizes {
+            launch.arg(size);
+        }
+        launch.arg(&eps);
+        let config = LaunchConfig {
+            grid_dim: (self.gpu.multiprocessors(), 1, 1),
+            block_dim: (
+                u32::try_from(PERSIST_THREADS).expect("threads fit in u32"),
+                1,
+                1,
+            ),
+            shared_mem_bytes: 0,
+        };
+        let bytes = matrices.iter().map(CudaView::len).sum();
+        self.gpu.timed(c"hyper_read_routed", bytes, || {
+            // SAFETY: the blocks read what the blocks wrote before the barrier or ticket they
+            // passed; a cooperative launch runs them all at once, as the barriers need.
+            unsafe { launch.launch_cooperative(config) }?;
+            Ok(())
+        })?;
+        Ok(RoutedRead {
+            read: HyperRead { mixed, projected },
+            route: Route { ids, weights },
+        })
     }
 
     /// Whether [`Kernels::hyper_write_out`] adds a single token's products with `out` to its

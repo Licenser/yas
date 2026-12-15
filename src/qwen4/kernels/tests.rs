@@ -1,11 +1,12 @@
 use super::{
     GROUP_KEYS, HeadsIn, Kernels, MASK_BLOCK, Mask, MoeParts, PERSIST_TOKENS, Picks, Prepare,
-    READ_SHAPES, ReadShape,
+    READ_SHAPES, ROUTED_SHAPES, ReadShape, Route, RouteShape,
 };
 use crate::deepseek41::fixture::assert_close;
 use crate::gguf::GgmlType;
 use crate::gpu::{Buffer, Gpu, GpuMatrix, Tokens, int8_row_bytes};
 use crate::matrix::Matrix;
+use crate::rows::Score;
 use crate::tokens::TokenId;
 use cudarc::driver::CudaSlice;
 use half::f16;
@@ -433,6 +434,79 @@ fn a_persistent_read_takes_the_shapes_it_has_kernels_for() {
     assert!(!KERNELS.reads_persistent(&down, &q4_up, 2048, 4));
     assert!(!KERNELS.reads_persistent(&q8(258, 4096, 4), &q8(4096, 256, 5), 2048, 2));
     assert!(!KERNELS.reads_persistent(&q8(132, 8192, 6), &q8(8192, 128, 7), 2048, 4));
+}
+
+/// An f32 GPU matrix of `rows` rows of `values`, as a router loads.
+fn f32_matrix(values: &[f32], rows: usize) -> GpuMatrix {
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let dims = [values.len() / rows, rows].map(|n| u64::try_from(n).unwrap());
+    GPU.matrix(&Matrix::new(GgmlType::F32, &dims, &bytes).unwrap())
+        .unwrap()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(8))]
+
+    /// The routed read gives a token the bits of the read, the router and the route, ties included.
+    #[test]
+    fn a_tokens_routed_read_picks_as_the_router_and_route(
+        RouteShape { read: ReadShape { copies, dim, rank }, experts, used }
+            in proptest::sample::select(ROUTED_SHAPES.map(|(shape, _)| shape).to_vec()),
+        twins in 0..=128_usize,
+        biased in any::<bool>(),
+        seed in any::<u64>(),
+    ) {
+        let bits = |v: &CudaSlice<f32>| floats(v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        let width = copies * dim;
+        let down = drawn(GgmlType::Q8_0, rank + copies, width, seed);
+        let up = drawn(GgmlType::Q8_0, width, rank, seed ^ 1);
+        let streams = GPU.upload(&values(seed ^ 2, width, 3.0)).unwrap();
+        let weight = GPU.upload(&values(seed ^ 3, width, 1.5)).unwrap();
+        let mut router = values(seed ^ 4, experts * dim, 0.05);
+        let mut bias = if biased { values(seed ^ 5, experts, 0.01) } else { vec![0.0; experts] };
+        // The last `twins` experts copy the first ones, so their logits tie across warps.
+        for twin in 0..twins.min(experts / 2) {
+            router.copy_within(twin * dim..(twin + 1) * dim, (experts - 1 - twin) * dim);
+            bias[experts - 1 - twin] = bias[twin];
+        }
+        let router = f32_matrix(&router, experts);
+        let bias = GPU.upload(&bias).unwrap();
+        prop_assert!(KERNELS.routes_in_read(&down, &up, &router, dim, copies, used));
+
+        let mut want_rows = int8_rows(dim, dim);
+        let want = KERNELS
+            .hyper_read_persistent(&streams, &weight, [&down, &up], dim, copies, 1e-6, Some(&mut *want_rows))
+            .unwrap();
+        let mut logits = GPU.zeros(experts).unwrap();
+        router.apply(&GPU, Tokens::Floats(&want.mixed), &mut logits).unwrap();
+        let (ids, weights) = KERNELS.rows.route(&logits, &bias, used, true, 1.0, Score::Softmax).unwrap();
+
+        let mut got_rows = int8_rows(dim, dim);
+        let got = KERNELS
+            .hyper_read_routed(&streams, &weight, [&down, &up], &router, &bias, used, 1e-6, Some(&mut *got_rows))
+            .unwrap();
+        let Route { ids: got_ids, weights: got_weights } = &got.route;
+        prop_assert_eq!(bits(&got.read.projected), bits(&want.projected), "projected");
+        prop_assert_eq!(bits(&got.read.mixed), bits(&want.mixed), "mixed");
+        prop_assert_eq!(GPU.download(&got_rows).unwrap(), GPU.download(&want_rows).unwrap(), "int8 row");
+        prop_assert_eq!(GPU.download(got_ids).unwrap(), GPU.download(&ids).unwrap(), "ids");
+        prop_assert_eq!(bits(got_weights), bits(&weights), "weights");
+    }
+}
+
+/// The routed read takes a read the persistent read takes and an f32 router it has a kernel for.
+#[test]
+fn a_routed_read_takes_the_routers_it_has_kernels_for() {
+    let q8 = |rows, cols, seed| drawn(GgmlType::Q8_0, rows, cols, seed);
+    let (down, up) = (q8(260, 8192, 1), q8(8192, 256, 2));
+    let router = f32_matrix(&values(3, 256 * 2048, 0.05), 256);
+    assert!(KERNELS.routes_in_read(&down, &up, &router, 2048, 4, 8));
+    assert!(!KERNELS.routes_in_read(&down, &up, &router, 2048, 4, 6));
+    let fewer = f32_matrix(&values(4, 128 * 2048, 0.05), 128);
+    assert!(!KERNELS.routes_in_read(&down, &up, &fewer, 2048, 4, 8));
+    assert!(!KERNELS.routes_in_read(&down, &up, &q8(256, 2048, 5), 2048, 4, 8));
+    let q4_up = drawn(GgmlType::Q4_K, 8192, 256, 6);
+    assert!(!KERNELS.routes_in_read(&down, &q4_up, &router, 2048, 4, 8));
 }
 
 /// The host's query or key head: normed, then its first `rope_dim` values turned as halves apart
