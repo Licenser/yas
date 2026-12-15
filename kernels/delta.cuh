@@ -44,14 +44,15 @@ __device__ __forceinline__ float sum_of(const float* at) {
 __device__ __forceinline__ float sigmoid_of(float x) { return __fdividef(1.0f, 1.0f + __expf(-x)); }
 
 // One sequence's tokens in order at one layer, a block of ROW_GROUPS * S threads a value head, layouts as in delta.rs.
-// A token's output is normalized behind the next token's barrier.
+// Outputs normalize behind the next token's barrier; with `steps_history`, each token's state but the last's is kept.
 template <int S, int K>
 __device__ __forceinline__ void delta_scan(const float* __restrict__ projected, const float* __restrict__ gates,
                                            const float* __restrict__ conv, const float* __restrict__ dt,
                                            const float* __restrict__ a, const float* __restrict__ norm,
                                            float* __restrict__ history, float* __restrict__ state,
                                            float* __restrict__ y, int key_heads, int value_heads, int tokens,
-                                           float eps) {
+                                           float eps, float* __restrict__ steps_history,
+                                           float* __restrict__ steps_state) {
     static_assert(S % 16 == 0 && (S < 32 ? 32 % S == 0 : S % 32 == 0), "whole warps of a head");
     constexpr int ROWS = S / ROW_GROUPS, LANES = S < 32 ? S : 32, PARTS = S / LANES, WARPS = S / WARP_COLUMNS;
     // A row group's queries or keys lie 4 floats past the group before's, so that the groups' loads take other banks.
@@ -184,6 +185,20 @@ __device__ __forceinline__ void delta_scan(const float* __restrict__ projected, 
         if (lane == 0) {
             outputs[p][warp] = o_squares;
         }
+        if (steps_history != nullptr && next) {
+            const size_t history_step = static_cast<size_t>(t) * value_heads * (K - 1) * 3 * S;
+            const size_t state_step = static_cast<size_t>(t) * value_heads * S * S;
+#pragma unroll
+            for (int r = 0; r < ROWS; ++r) {
+                (matrix - state + steps_state + state_step)[static_cast<size_t>(r) * S] = m[r];
+            }
+            if (convolves) {
+#pragma unroll
+                for (int i = 0; i < K - 1; ++i) {
+                    (held - history + steps_history + history_step)[i * 3 * S] = window[i];
+                }
+            }
+        }
         o_before = o;
         z_before = z;
         x = x_next;
@@ -213,9 +228,10 @@ __device__ __forceinline__ void delta_scan(const float* __restrict__ projected, 
         delta_scan_##S(const float* __restrict__ projected, const float* __restrict__ gates,                         \
                        const float* __restrict__ conv, const float* __restrict__ dt, const float* __restrict__ a,    \
                        const float* __restrict__ norm, float* __restrict__ history, float* __restrict__ state,       \
-                       float* __restrict__ y, int key_heads, int value_heads, int tokens, float eps) {               \
+                       float* __restrict__ y, int key_heads, int value_heads, int tokens, float eps,                 \
+                       float* __restrict__ steps_history, float* __restrict__ steps_state) {                         \
         delta_scan<S, K>(projected, gates, conv, dt, a, norm, history, state, y, key_heads, value_heads, tokens,     \
-                         eps);                                                                                       \
+                         eps, steps_history, steps_state);                                                           \
     }
 
 DELTA_SCAN(16, 4)

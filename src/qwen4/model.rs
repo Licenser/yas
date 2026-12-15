@@ -881,7 +881,7 @@ impl<'a> Model<'a> {
                 let [projected, gated] = self.products([projection, gates], x, x_rows)?;
                 let y = self
                     .delta
-                    .forward(weights, &projected, &gated, tokens, state)?;
+                    .forward(weights, &projected, &gated, tokens, state, None)?;
                 Ok((y, out))
             }
             (Mix::Attention(weights), LayerState::Attention(rows)) => Ok((

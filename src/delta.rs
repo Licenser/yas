@@ -117,6 +117,24 @@ pub struct DeltaState {
     recurrent: Buffer<f32>,
 }
 
+/// The states of a sequence at one layer after each token of a call but its last, the first
+/// token's first, in GPU memory that outlasts passes.
+#[derive(Debug)]
+pub struct DeltaSteps {
+    /// Room for the steps of this many tokens.
+    tokens: usize,
+    history: Buffer<f32>,
+    recurrent: Buffer<f32>,
+}
+
+impl DeltaSteps {
+    /// The most tokens a call keeps the steps of.
+    #[must_use]
+    pub fn room(&self) -> usize {
+        self.tokens
+    }
+}
+
 /// A delta net's kernels on a GPU.
 #[derive(Debug)]
 pub struct Delta<'g> {
@@ -198,6 +216,51 @@ impl<'g> Delta<'g> {
         })
     }
 
+    /// Room for the steps of a call of up to `tokens` tokens.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold them.
+    pub fn steps(&self, tokens: usize) -> Result<DeltaSteps, GpuError> {
+        let steps = tokens.saturating_sub(1);
+        Ok(DeltaSteps {
+            tokens,
+            history: self.gpu.lasting_zeros(steps * self.sizes.history())?,
+            recurrent: self.gpu.lasting_zeros(steps * self.sizes.recurrent())?,
+        })
+    }
+
+    /// Takes `state` back to where the last call that kept `steps` stood after its first `kept`
+    /// tokens, behind the work queued so far.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot copy it.
+    ///
+    /// # Panics
+    ///
+    /// When `kept` is 0 or not before the steps' last token.
+    pub fn take_step(
+        &self,
+        steps: &DeltaSteps,
+        kept: usize,
+        state: &mut DeltaState,
+    ) -> Result<(), GpuError> {
+        assert!(
+            kept > 0 && kept < steps.tokens,
+            "a token kept and one dropped"
+        );
+        let (history, recurrent) = (self.sizes.history(), self.sizes.recurrent());
+        let step = kept - 1;
+        let gpu = self.gpu;
+        let from = steps.history.slice(step * history..(step + 1) * history);
+        gpu.copy_into(&from, &mut state.history.slice_mut(..))?;
+        let from = steps
+            .recurrent
+            .slice(step * recurrent..(step + 1) * recurrent);
+        gpu.copy_into(&from, &mut state.recurrent.slice_mut(..))
+    }
+
     /// Copies `from` into `to`, behind the work queued so far.
     ///
     /// # Errors
@@ -210,7 +273,8 @@ impl<'g> Delta<'g> {
     }
 
     /// The outputs of `tokens` tokens of a sequence in order, a row a token, from their rows of
-    /// `projected` and `gates`, carrying `state` from the token before the first to the last.
+    /// `projected` and `gates`, carrying `state` from the token before the first to the last; the
+    /// state after each token but the last goes to `steps` where given.
     ///
     /// # Errors
     ///
@@ -218,7 +282,7 @@ impl<'g> Delta<'g> {
     ///
     /// # Panics
     ///
-    /// When `tokens` is 0, or the inputs are not `tokens` rows.
+    /// When `tokens` is 0, the inputs are not `tokens` rows, or `steps` has no room for them.
     pub fn forward(
         &self,
         weights: &DeltaWeights,
@@ -226,6 +290,7 @@ impl<'g> Delta<'g> {
         gates: &CudaSlice<f32>,
         tokens: usize,
         state: &mut DeltaState,
+        steps: Option<&mut DeltaSteps>,
     ) -> Result<Buffer<f32>, GpuError> {
         let sizes = self.sizes;
         assert!(tokens > 0, "a token");
@@ -234,21 +299,29 @@ impl<'g> Delta<'g> {
         // SAFETY: either form writes every token's every output.
         let mut y = unsafe { self.gpu.unwritten(tokens * sizes.output()) }?;
         let inputs = (projected, gates, tokens);
-        match &self.chunked {
-            Some(chunked) if tokens >= CHUNKED_FROM => {
+        match (&self.chunked, steps) {
+            (Some(chunked), None) if tokens >= CHUNKED_FROM => {
                 self.walk(chunked, weights, inputs, state, &mut y)?;
             }
-            _ => self.scan(weights, inputs, state, &mut y)?,
+            (_, steps) => {
+                assert!(
+                    steps.as_ref().is_none_or(|s| tokens <= s.tokens),
+                    "room for the steps"
+                );
+                self.scan(weights, inputs, state, steps, &mut y)?;
+            }
         }
         Ok(y)
     }
 
-    /// The tokens of `inputs` a token at a time.
+    /// The tokens of `inputs` a token at a time, the state after each but the last to `steps`
+    /// where given.
     fn scan(
         &self,
         weights: &DeltaWeights,
         (projected, gates, tokens): (&CudaSlice<f32>, &CudaSlice<f32>, usize),
         state: &mut DeltaState,
+        steps: Option<&mut DeltaSteps>,
         y: &mut Buffer<f32>,
     ) -> Result<(), GpuError> {
         let sizes = self.sizes;
@@ -275,7 +348,13 @@ impl<'g> Delta<'g> {
             .arg(&value_heads)
             .arg(&tokens_in)
             .arg(&self.eps);
-        let floats = 2 * sizes.recurrent() + tokens * (sizes.projected() + sizes.output());
+        let null: u64 = 0;
+        let kept = steps.as_ref().map_or(0, |_| tokens - 1);
+        match steps {
+            Some(steps) => launch.arg(&mut steps.history).arg(&mut steps.recurrent),
+            None => launch.arg(&null).arg(&null),
+        };
+        let floats = (2 + kept) * sizes.recurrent() + tokens * (sizes.projected() + sizes.output());
         self.gpu
             .timed(c"delta_scan", floats * size_of::<f32>(), || {
                 // SAFETY: a block reads its head's part of each row of `projected`, `gates` and

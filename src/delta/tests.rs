@@ -275,7 +275,7 @@ fn forward(
     let gates = &gates[tokens.start * sizes.gates()..tokens.end * sizes.gates()];
     let (projected, gates) = (gpu.upload(projected).unwrap(), gpu.upload(gates).unwrap());
     let y = delta
-        .forward(weights, &projected, &gates, tokens.len(), state)
+        .forward(weights, &projected, &gates, tokens.len(), state, None)
         .unwrap();
     gpu.download(&y).unwrap()
 }
@@ -393,5 +393,44 @@ proptest! {
             let states = [&once, &twice].map(|state| bits(&gpu.download(&state.recurrent).unwrap()));
             prop_assert_eq!(&states[0], &states[1]);
         }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(8))]
+
+    /// A call that keeps the state after each of its tokens, taken back to its first `kept`,
+    /// holds the bits of a call of those tokens alone, and goes on as that one does.
+    #[test]
+    fn a_call_taken_back_equals_a_shorter_call(tokens in 2_usize..9, kept in 1_usize..8, seed: u64) {
+        let kept = kept.min(tokens - 1);
+        let sizes = MODEL;
+        let mut rng = StdRng::seed_from_u64(seed);
+        let weights = Weights::drawn(sizes, &mut rng);
+        let (projected, gates) = inputs(sizes, tokens + 2, &mut rng);
+        let inputs = (projected.as_slice(), gates.as_slice());
+        let gpu = &GPUS[0];
+        let delta = Delta::new(gpu, sizes, EPS).unwrap();
+        let on_gpu = weights.on(gpu);
+        let mut short = delta.state().unwrap();
+        forward(&delta, &on_gpu, inputs, 0..1, &mut short);
+        let mut back = delta.state().unwrap();
+        delta.copy_state(&short, &mut back).unwrap();
+        forward(&delta, &on_gpu, inputs, 1..1 + kept, &mut short);
+
+        let mut steps = delta.steps(tokens).unwrap();
+        let (call, (projected, gates)) = (1..1 + tokens, (&projected, &gates));
+        let up = |values: &[f32], width: usize| gpu.upload(&values[call.start * width..call.end * width]).unwrap();
+        let (projected, gates) = (up(projected, sizes.projected()), up(gates, sizes.gates()));
+        delta.forward(&on_gpu, &projected, &gates, tokens, &mut back, Some(&mut steps)).unwrap();
+        delta.take_step(&steps, kept, &mut back).unwrap();
+        let state = |state: &DeltaState| {
+            [&state.history, &state.recurrent].map(|buffer| bits(&gpu.download(buffer).unwrap()))
+        };
+        prop_assert_eq!(state(&back), state(&short));
+        let after = 1 + kept..3 + kept;
+        let on_back = forward(&delta, &on_gpu, inputs, after.clone(), &mut back);
+        let on_short = forward(&delta, &on_gpu, inputs, after, &mut short);
+        prop_assert_eq!(bits(&on_back), bits(&on_short));
     }
 }
