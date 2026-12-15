@@ -132,6 +132,30 @@ fn reasoning_marks_are_text_under_either_type() {
     assert_eq!(pieces(&retyped, text), pieces(&TOKENIZER, text));
 }
 
+/// The marks of a tool call are text in a vocabulary that types them as control tokens, so that the
+/// answer's text shows where its calls are.
+#[test]
+fn the_marks_of_a_tool_call_are_text() {
+    let (open, close) = (TokenId(738), TokenId(739));
+    let renamed = Tokenizer::from_metadata(&metadata(|m| {
+        let mut tokens = VOCABULARY.tokens.clone();
+        tokens[open.0 as usize] = "<tool_call>".into();
+        tokens[close.0 as usize] = "</tool_call>".into();
+        set(m, "tokenizer.ggml.tokens", strings(&tokens));
+    }))
+    .unwrap();
+    assert!(TOKENIZER.is_control(open) && TOKENIZER.is_control(close));
+    assert_eq!(
+        renamed.encode("<tool_call></tool_call>").unwrap(),
+        [open, close]
+    );
+    assert!(!renamed.is_control(open) && !renamed.is_control(close));
+    assert_eq!(
+        pieces(&renamed, "<tool_call></tool_call>").concat(),
+        "<tool_call></tool_call>"
+    );
+}
+
 /// The control tokens are the ones the metadata types so, of the tokens matched whole in text.
 #[test]
 fn control_tokens_are_the_ones_the_metadata_types_so() {

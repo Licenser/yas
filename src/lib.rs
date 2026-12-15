@@ -34,5 +34,6 @@ pub mod stop;
 pub mod threads;
 pub mod tokenizer;
 pub mod tokens;
+pub mod tools;
 pub mod variant;
 pub mod weights;

@@ -1,0 +1,322 @@
+//! Finds the tool calls a model writes in its answer, in the syntax its chat template taught it.
+
+#[cfg(test)]
+mod tests;
+
+use crate::openai::{Arguments, FunctionCall, Tool};
+use crate::tokenizer::Tokenizer;
+use serde_json::{Map, Value};
+use std::mem;
+
+/// How a model writes its calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Syntax {
+    /// `<tool_call>` around `<function=name>` and a `<parameter=name>` a value, as Qwen4 writes.
+    Qwen,
+    /// `<｜DSML｜ calls>` around an `invoke` a call and a `parameter` a value, as DeepSeek-V4.1
+    /// writes, or the same without the spaces and around it `tool_calls`, as V4 does.
+    DeepSeek,
+}
+
+/// What an answer holds, in the order the model wrote it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Part {
+    Text(String),
+    Call(FunctionCall),
+}
+
+impl Syntax {
+    /// The syntax of the model whose vocabulary is `tokenizer`'s: the one whose mark is a token.
+    #[must_use]
+    pub fn of(tokenizer: &Tokenizer) -> Option<Self> {
+        let token = |text| tokenizer.encode(text).is_ok_and(|tokens| tokens.len() == 1);
+        [("<tool_call>", Self::Qwen), (DSML, Self::DeepSeek)]
+            .into_iter()
+            .find_map(|(mark, syntax)| token(mark).then_some(syntax))
+    }
+
+    /// The text every block of calls starts with.
+    fn opener(self) -> &'static str {
+        match self {
+            Self::Qwen => "<tool_call>",
+            Self::DeepSeek => "<｜DSML｜",
+        }
+    }
+
+    /// The texts a block of calls may end with, the one that ends every block first.
+    fn closers(self) -> &'static [&'static str] {
+        match self {
+            Self::Qwen => &["</tool_call>"],
+            Self::DeepSeek => &[
+                "</｜DSML｜ calls>",
+                "</｜DSML｜tool_calls>",
+                "</｜DSML｜ invoke>",
+                "</｜DSML｜invoke>",
+            ],
+        }
+    }
+
+    /// The calls of `block`, when it is a whole block of calls of `tools`.
+    fn calls(self, block: &str, tools: &[Tool]) -> Option<Vec<FunctionCall>> {
+        match self {
+            Self::Qwen => qwen_calls(block, tools),
+            Self::DeepSeek => deepseek_calls(block),
+        }
+    }
+}
+
+/// Splits an answer into its text and its calls as the model writes it. White space in front of a
+/// call and after the last one belongs to neither; a call that is malformed or cut short is text.
+pub struct CallReader<'a> {
+    syntax: Syntax,
+    tools: &'a [Tool],
+    /// Text not passed on yet: what may be in front of a call or its start, then a block.
+    held: String,
+    /// Where the block in `held` starts, once its opener is whole.
+    block: Option<usize>,
+    /// Up to where `held` has no closer that ends the block.
+    searched: usize,
+    /// Whether the answer has held a call.
+    called: bool,
+}
+
+impl<'a> CallReader<'a> {
+    /// A reader of an answer that may call `tools` in `syntax`.
+    #[must_use]
+    pub fn new(syntax: Syntax, tools: &'a [Tool]) -> Self {
+        Self {
+            syntax,
+            tools,
+            held: String::new(),
+            block: None,
+            searched: 0,
+            called: false,
+        }
+    }
+
+    /// Takes the next piece of the answer, and gives the parts that are settled.
+    #[must_use]
+    pub fn push(&mut self, piece: &str) -> Vec<Part> {
+        self.held.push_str(piece);
+        let mut parts = Vec::new();
+        self.settle(&mut parts);
+        parts
+    }
+
+    /// The parts held back when the answer ends.
+    #[must_use]
+    pub fn finish(mut self) -> Vec<Part> {
+        let mut parts = Vec::new();
+        while let Some(start) = self.block.take() {
+            // The model may leave out the last closer.
+            let closed = format!("{}{}", &self.held[start..], self.syntax.closers()[0]);
+            if let Some(calls) = self.syntax.calls(&closed, self.tools) {
+                parts.extend(calls.into_iter().map(Part::Call));
+                return parts;
+            }
+            let opened = start + self.syntax.opener().len();
+            self.pass(opened, &mut parts);
+            self.settle(&mut parts);
+        }
+        if !(self.called && self.held.trim().is_empty()) {
+            self.pass(self.held.len(), &mut parts);
+        }
+        parts
+    }
+
+    /// Moves what is settled of the held text to `parts`.
+    fn settle(&mut self, parts: &mut Vec<Part>) {
+        let (opener, closers) = (self.syntax.opener(), self.syntax.closers());
+        loop {
+            let Some(start) = self.block else {
+                let found = self.held.find(opener);
+                let before = found.unwrap_or(self.held.len() - begun(&self.held, opener));
+                let settled = self.held[..before].trim_end().len();
+                self.pass(settled, parts);
+                let Some(at) = found else {
+                    return;
+                };
+                self.block = Some(at - settled);
+                self.searched = at - settled + opener.len();
+                continue;
+            };
+            let ends = |closer: &&str| {
+                let at = self.held[self.searched..].find(closer)?;
+                Some(self.searched + at + closer.len())
+            };
+            let Some(end) = closers.iter().filter_map(ends).min() else {
+                let longest = closers.iter().map(|closer| closer.len()).max();
+                let tail = self.held.len().saturating_sub(longest.unwrap_or(0));
+                self.searched = self.searched.max(self.held.floor_char_boundary(tail));
+                return;
+            };
+            self.searched = end;
+            if let Some(calls) = self.syntax.calls(&self.held[start..end], self.tools) {
+                parts.extend(calls.into_iter().map(Part::Call));
+                self.held.drain(..end);
+                self.block = None;
+                self.called = true;
+            }
+        }
+    }
+
+    /// Passes the first `length` bytes of the held text on as text.
+    fn pass(&mut self, length: usize, parts: &mut Vec<Part>) {
+        let rest = self.held.split_off(length);
+        let text = mem::replace(&mut self.held, rest);
+        if !text.is_empty() {
+            parts.push(Part::Text(text));
+        }
+    }
+}
+
+/// How many bytes at the end of `text` may be the start of `mark`.
+fn begun(text: &str, mark: &str) -> usize {
+    (mark.char_indices().rev())
+        .map(|(length, _)| length)
+        .find(|&length| text.ends_with(&mark[..length]))
+        .unwrap_or(0)
+}
+
+/// The calls of a `<tool_call>` block, their values read by the schemas of `tools`.
+fn qwen_calls(block: &str, tools: &[Tool]) -> Option<Vec<FunctionCall>> {
+    const END: &str = "</parameter>";
+    let mut calls = Vec::new();
+    let mut rest = block.strip_prefix("<tool_call>")?.trim_start();
+    while rest != "</tool_call>" {
+        let (name, body) = rest.strip_prefix("<function=")?.split_once('>')?;
+        let schema = (tools.iter())
+            .find(|tool| tool.function.name == name)
+            .and_then(|tool| tool.function.parameters.as_ref());
+        let mut arguments = Map::new();
+        rest = body.trim_start();
+        while !rest.starts_with("</function>") {
+            let (key, body) = rest.strip_prefix("<parameter=")?.split_once('>')?;
+            // A value may hold the closing tag; its own has a tag of the call after it.
+            let (end, after) = body.match_indices(END).find_map(|(at, tag)| {
+                let after = body[at + tag.len()..].trim_start();
+                let tagged = ["<parameter=", "</function>"];
+                (tagged.iter().any(|tag| after.starts_with(tag))).then_some((at, after))
+            })?;
+            let written = &body[..end];
+            let written = written.strip_prefix('\n').unwrap_or(written);
+            let written = written.strip_suffix('\n').unwrap_or(written);
+            arguments.insert(key.to_owned(), qwen_value(written, key, schema));
+            rest = after;
+        }
+        calls.push(FunctionCall {
+            name: name.to_owned(),
+            arguments: Arguments(arguments),
+        });
+        rest = rest.strip_prefix("</function>")?.trim_start();
+    }
+    (!calls.is_empty()).then_some(calls)
+}
+
+/// The value `written` for the parameter `key` of a function whose parameters are `schema`: the
+/// text itself where the parameter takes one, else the JSON or Python literal it is.
+fn qwen_value(written: &str, key: &str, schema: Option<&Map<String, Value>>) -> Value {
+    let parameter = schema.and_then(|root| Some((root, root.get("properties")?.get(key)?)));
+    let allows = |kind| {
+        let mut steps = STEPS;
+        parameter.is_some_and(|(root, parameter)| takes(parameter, kind, root, &mut steps))
+    };
+    let literal = match written.trim() {
+        "True" => Some(Value::Bool(true)),
+        "False" => Some(Value::Bool(false)),
+        "None" => Some(Value::Null),
+        json => serde_json::from_str(json).ok(),
+    };
+    match literal {
+        Some(Value::Null) if allows("null") => Value::Null,
+        Some(literal) if !allows("string") => literal,
+        _ => Value::String(written.to_owned()),
+    }
+}
+
+/// How many schemas a look at one parameter reads at most, as references may lead in circles.
+const STEPS: usize = 256;
+
+/// Whether `schema`, within the schema `root`, names `kind` among the types of its values.
+fn takes(schema: &Value, kind: &str, root: &Map<String, Value>, steps: &mut usize) -> bool {
+    let Some(left) = steps.checked_sub(1) else {
+        return false;
+    };
+    *steps = left;
+    let is_kind = |value: &Value| match value {
+        Value::String(_) => kind == "string",
+        Value::Null => kind == "null",
+        _ => false,
+    };
+    if let Some(path) = schema.get("$ref").and_then(Value::as_str) {
+        let mut names = path.trim_start_matches("#/").split('/');
+        let first = names.next().and_then(|name| root.get(name));
+        let target = first.and_then(|first| names.try_fold(first, |at, name| at.get(name)));
+        return target.is_some_and(|target| takes(target, kind, root, steps));
+    }
+    match schema.get("type") {
+        Some(Value::String(name)) => return name == kind,
+        Some(Value::Array(names)) => return names.iter().any(|name| name == kind),
+        _ => {}
+    }
+    let list = |key| {
+        schema
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+    };
+    schema.get("const").is_some_and(is_kind)
+        || list("enum").any(is_kind)
+        || (["anyOf", "oneOf", "allOf"].into_iter().flat_map(list))
+            .any(|one| takes(one, kind, root, steps))
+}
+
+/// The token in each tag of DeepSeek-V4.1's calls.
+const DSML: &str = "｜DSML｜";
+
+/// What follows the tag that `open`, `<` or `</`, and `name` make with that token, at the start of
+/// `text`.
+fn after_tag<'t>(text: &'t str, open: &str, name: &str) -> Option<&'t str> {
+    let tag = text.strip_prefix(open)?.strip_prefix(DSML)?;
+    tag.strip_prefix(' ').unwrap_or(tag).strip_prefix(name)
+}
+
+/// The calls of a `calls` block, or the call of an `invoke` outside one.
+fn deepseek_calls(block: &str) -> Option<Vec<FunctionCall>> {
+    let opened = ["calls>", "tool_calls>"]
+        .into_iter()
+        .find_map(|name| Some((name, after_tag(block, "<", name)?)));
+    let mut rest = opened.map_or(block, |(_, rest)| rest).trim_start();
+    let mut calls = Vec::new();
+    loop {
+        let ended = match opened {
+            Some((name, _)) => after_tag(rest, "</", name),
+            None => Some(rest),
+        };
+        if ended == Some("") {
+            return (!calls.is_empty()).then_some(calls);
+        }
+        let (name, body) = after_tag(rest, "<", "invoke name=\"")?.split_once("\">")?;
+        let mut arguments = Map::new();
+        rest = body.trim_start();
+        while let Some(parameter) = after_tag(rest, "<", "parameter name=\"") {
+            let (key, parameter) = parameter.split_once("\" string=\"")?;
+            let (string, body) = parameter.split_once("\">")?;
+            let (end, after) = body.match_indices("</").find_map(|(at, _)| {
+                Some((at, after_tag(&body[at..], "</", "parameter>")?.trim_start()))
+            })?;
+            let written = &body[..end];
+            let json = (string == "false").then(|| serde_json::from_str(written).ok());
+            let value = json.flatten();
+            let value = value.unwrap_or_else(|| Value::String(written.to_owned()));
+            arguments.insert(key.to_owned(), value);
+            rest = after;
+        }
+        calls.push(FunctionCall {
+            name: name.to_owned(),
+            arguments: Arguments(arguments),
+        });
+        rest = after_tag(rest, "</", "invoke>")?.trim_start();
+    }
+}
