@@ -2353,6 +2353,36 @@ impl Gpu {
         Ok(values)
     }
 
+    /// As [`Gpu::download`], `values` split into `rows` equal rows, each copied into its own
+    /// vector.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when a copy or any work queued before it fails.
+    ///
+    /// # Panics
+    ///
+    /// When `values` is not `rows` whole rows.
+    pub fn download_rows<T: DeviceRepr>(
+        &self,
+        values: &CudaSlice<T>,
+        rows: usize,
+    ) -> Result<Vec<Vec<T>>, GpuError> {
+        assert!(rows > 0 && values.len().is_multiple_of(rows), "whole rows");
+        let n = values.len() / rows;
+        let copied = self.timed(c"download", values.len() * size_of::<T>(), || {
+            (0..rows)
+                .map(|row| {
+                    Ok(self
+                        .stream
+                        .clone_dtoh(&values.slice(row * n..(row + 1) * n))?)
+                })
+                .collect()
+        })?;
+        self.report()?;
+        Ok(copied)
+    }
+
     /// Queues a copy of `values` to the host behind the work queued so far; the host waits for it
     /// alone, while the work queued after runs on.
     ///

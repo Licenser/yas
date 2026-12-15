@@ -8,8 +8,8 @@ use crate::index::{IndexHeads, MOST_SCORES, Seen};
 use crate::matrix::{Matrix, MatrixError};
 use crate::ngram::{Before, HashTables, Lookback, NgramHash, NgramRules};
 use crate::qwen4::config::{Config, ConfigError, Mixer};
-use crate::qwen4::kernels::{HeadsIn, Kernels, MoeParts, Picks, Prepare};
-use crate::qwen4::moe::{Moe, Output, Picked};
+use crate::qwen4::kernels::{HeadsIn, Kernels, Mask, MoeParts, PERSIST_TOKENS, Picks, Prepare};
+use crate::qwen4::moe::{FEW, Moe, Output, Picked};
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
 use crate::weights::plan::{Plan, Planned, ReadError, Readers};
@@ -121,8 +121,9 @@ pub struct Model<'a> {
     output: Weights<'a>,
     /// A one for each indexer head of each token of a pass: the heads' weights.
     ones: Buffer<f32>,
-    /// Each layer's graph, which a single token's pass captures and launches.
-    graphs: Mutex<Vec<Graph>>,
+    /// For each count of tokens up to [`FEW`], each layer's graph, which a pass of that many
+    /// tokens captures and launches.
+    graphs: Mutex<Vec<Vec<Graph>>>,
 }
 
 /// A layer's part of a sequence's state.
@@ -270,7 +271,11 @@ impl<'a> Model<'a> {
             gpu,
             context: TokenCount(0),
             ones: gpu.upload(&vec![1.0_f32; PASS * config.indexer.heads])?,
-            graphs: Mutex::new(config.layers.iter().map(|_| Graph::default()).collect()),
+            graphs: Mutex::new(
+                (0..FEW)
+                    .map(|_| config.layers.iter().map(|_| Graph::default()).collect())
+                    .collect(),
+            ),
             config,
         };
         model.place(gguf, &experts)?;
@@ -673,28 +678,68 @@ impl<'a> Model<'a> {
         tokens: &[TokenId],
         sequence: &mut Sequence,
     ) -> Result<Vec<f32>, GpuError> {
+        let mut rows = self.forward_rows(tokens, sequence, false)?;
+        Ok(rows.pop().unwrap_or_default())
+    }
+
+    /// Runs `tokens` through the model after the sequence's earlier tokens, as
+    /// [`Model::forward`] does; the logits after each of them, a row of the vocabulary each.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub fn forward_each(
+        &self,
+        tokens: &[TokenId],
+        sequence: &mut Sequence,
+    ) -> Result<Vec<Vec<f32>>, GpuError> {
+        let mut logits = Vec::with_capacity(tokens.len());
+        for pass in tokens.chunks(PASS) {
+            logits.extend(self.forward_rows(pass, sequence, true)?);
+        }
+        Ok(logits)
+    }
+
+    /// Rows of the vocabulary the logits hold.
+    #[must_use]
+    pub fn vocab(&self) -> usize {
+        self.output.rows()
+    }
+
+    /// Runs `tokens` in passes of at most [`PASS`]; the logits after the last token, or after
+    /// each token of the last pass where `each`, a vector a row.
+    fn forward_rows(
+        &self,
+        tokens: &[TokenId],
+        sequence: &mut Sequence,
+        each: bool,
+    ) -> Result<Vec<Vec<f32>>, GpuError> {
         let mut passes = tokens.chunks(PASS);
         let Some(last) = passes.next_back() else {
             return Ok(Vec::new());
         };
-        if tokens.len() > 1 {
+        let few = tokens.len() <= FEW;
+        if !few {
             self.gpu.free_spare();
         }
-        // SAFETY: a single token's pass queues its work and copies on the work's queue alone.
-        let _untracked = (tokens.len() == 1).then(|| unsafe { self.gpu.untracked() });
+        // SAFETY: a pass of a few tokens queues its work and copies on the work's queue alone.
+        let _untracked = few.then(|| unsafe { self.gpu.untracked() });
         for pass in passes {
             self.pass(pass, sequence, false)?;
         }
-        let captures = tokens.len() == 1 && self.gpu.captures();
-        let last = self.pass(last, sequence, captures)?;
-        let int8 = self.takes_rows(&[&self.output], 1);
+        let captures = few && self.gpu.captures();
+        let streams = self.pass(last, sequence, captures)?;
+        let width = self.config.hyper.copies * self.config.dim;
+        let rows = if each { last.len() } else { 1 };
+        let last = self.gpu.suffix(&streams, (last.len() - rows) * width)?;
+        let int8 = self.takes_rows(&[&self.output], rows);
         let Read { x: mixed, rows, .. } = self.read(&last, &self.head, int8)?;
         let logits = (self.output).apply_on_gpu(self.gpu, with_rows(&mixed, rows.as_deref()))?;
-        self.gpu.download(&logits)
+        self.gpu.download_rows(&logits, last.len() / width)
     }
 
     /// Runs one pass of `tokens`, at least one, each layer captured into its graph and launched
-    /// where `captures`; the streams of the last of them.
+    /// where `captures`; the streams of all of them.
     fn pass(
         &self,
         tokens: &[TokenId],
@@ -723,14 +768,15 @@ impl<'a> Model<'a> {
             match graphs.as_mut() {
                 // The host captures a layer while the GPU runs the one before.
                 Some(graphs) => {
-                    gpu.capture(&mut graphs[l], work)?;
-                    gpu.launch(&mut graphs[l])?;
+                    let graph = &mut graphs[count - 1][l];
+                    gpu.capture(graph, work)?;
+                    gpu.launch(graph)?;
                 }
                 None => work()?,
             }
         }
         sequence.position += count;
-        gpu.suffix(&streams, (count - 1) * copies * dim)
+        Ok(streams)
     }
 
     /// Runs layer `l` on the streams of a pass of `tokens`.
@@ -797,13 +843,20 @@ impl<'a> Model<'a> {
         let k = &self.kernels;
         let matrices = [&hyper.down, &hyper.up].map(|w| w.matrix_on(gpu));
         if let [Some(down), Some(up)] = matrices
-            && tokens == 1
+            && tokens <= PERSIST_TOKENS
             && k.reads_persistent(down, up, dim, copies)
         {
             let mut rows = rows_of(int8, dim)?;
             let (norm, eps) = (&hyper.norm, config.norm_eps);
-            let read =
-                k.hyper_read_persistent(streams, norm, [down, up], dim, eps, rows.as_deref_mut())?;
+            let read = k.hyper_read_persistent(
+                streams,
+                norm,
+                [down, up],
+                dim,
+                copies,
+                eps,
+                rows.as_deref_mut(),
+            )?;
             return Ok(Read {
                 x: read.mixed,
                 rows,
@@ -921,7 +974,9 @@ impl<'a> Model<'a> {
         } = rows;
         let a = &self.config.attention;
         let hd = a.head_dim;
-        let picks = self.index(indexer, x, index_keys, blocks, start)?;
+        // A few tokens attend one by one, each as a single token, which gives their rows its bits.
+        let alone = (2..=FEW).contains(&tokens);
+        let index = self.index(indexer, x, index_keys, blocks, start, alone)?;
         let [full, new_keys, new_values] = self.products([q, k, v], x, x_rows)?;
         let prepare = |norm, rope_dim| Prepare {
             norm,
@@ -968,21 +1023,73 @@ impl<'a> Model<'a> {
             start,
             tokens,
         )?;
+        if alone {
+            return self.attend_alone(&queries, &full, [keys, values], start, index.as_ref());
+        }
         let gate_layout = HeadsIn {
             offset: hd,
             ..paired
         };
-        let attended = k.attend(
+        let picks = index.as_ref().map(Index::picks);
+        let (queries, gates) = (queries.slice(..), full.slice(..));
+        let kv = a.kv_heads;
+        k.attend(
             &queries,
             keys,
             values,
-            &full,
+            &gates,
             gate_layout,
-            a.kv_heads,
+            kv,
             hd,
             start,
             picks.as_ref(),
-        )?;
+        )
+    }
+
+    /// Each of a few tokens' attention from row `start` on, as its single-token step gives it.
+    fn attend_alone(
+        &self,
+        queries: &CudaSlice<f16>,
+        full: &CudaSlice<f32>,
+        [keys, values]: [&CudaSlice<f16>; 2],
+        start: usize,
+        index: Option<&Index>,
+    ) -> Result<Buffer<f32>, GpuError> {
+        let (a, i) = (&self.config.attention, &self.config.indexer);
+        let (hd, budget) = (a.head_dim, i.top_k / i.ratio);
+        let width = a.heads * hd;
+        let tokens = queries.len() / width;
+        let gate_layout = HeadsIn {
+            stride: 2 * hd,
+            offset: hd,
+            heads: a.heads,
+        };
+        // SAFETY: each token's attention is copied into its rows.
+        let mut attended = unsafe { self.gpu.unwritten::<f32>(tokens * width) }?;
+        for t in 0..tokens {
+            let at = start + t;
+            let picks = match index {
+                Some(Index::Lists(lists)) if (at + 1) / i.ratio > budget => {
+                    Some(Picks::Blocks(lists.slice(t * budget..(t + 1) * budget)))
+                }
+                _ => None,
+            };
+            let mine = queries.slice(t * width..(t + 1) * width);
+            let gates = full.slice(2 * t * width..2 * (t + 1) * width);
+            let one = self.kernels.attend(
+                &mine,
+                keys,
+                values,
+                &gates,
+                gate_layout,
+                a.kv_heads,
+                hd,
+                at,
+                picks.as_ref(),
+            )?;
+            let mut rows = attended.slice_mut(t * width..(t + 1) * width);
+            self.gpu.copy_into(&one.slice(..), &mut rows)?;
+        }
         Ok(attended)
     }
 
@@ -1007,7 +1114,7 @@ impl<'a> Model<'a> {
     }
 
     /// The products of the tokens of `x` with each of `matrices`, which all read them: one launch
-    /// for a single token that all multiply from its int8 row, else a launch each.
+    /// for a few tokens that all multiply from their int8 rows, else a launch each.
     fn products<const N: usize>(
         &self,
         matrices: [&Weights; N],
@@ -1016,17 +1123,17 @@ impl<'a> Model<'a> {
     ) -> Result<[Buffer<f32>; N], GpuError> {
         let gpu = self.gpu;
         let on: Option<Vec<&GpuMatrix>> = matrices.iter().map(|w| w.matrix_on(gpu)).collect();
-        let single = matrices.first().is_some_and(|w| x.len() == w.cols());
-        let together = (x_rows.zip(on)).filter(|(_, on)| single && gpu.multiplies_one_row(on, 1));
+        let tokens = matrices.first().map_or(0, |w| x.len() / w.cols());
+        let together = (x_rows.zip(on)).filter(|(_, on)| gpu.multiplies_one_row(on, tokens));
         let mut outs = Vec::with_capacity(N);
         if let Some((rows, on)) = together {
             for matrix in &on {
                 // SAFETY: the launch below writes every product.
-                outs.push(unsafe { gpu.unwritten::<f32>(matrix.rows()) }?);
+                outs.push(unsafe { gpu.unwritten::<f32>(tokens * matrix.rows()) }?);
             }
             let mut each: Vec<&mut CudaSlice<f32>> =
                 outs.iter_mut().map(|out| &mut **out).collect();
-            gpu.one_row_int8_products(&on, rows, 1, &mut each)?;
+            gpu.one_row_int8_products(&on, rows, tokens, &mut each)?;
         } else {
             for matrix in matrices {
                 outs.push(matrix.apply_on_gpu(gpu, with_rows(x, x_rows))?);
@@ -1062,8 +1169,8 @@ impl<'a> Model<'a> {
 
     /// Writes the index keys of the tokens of `x`, from row `start` on, and pools the blocks they
     /// complete; where the last token sees more blocks than the indexer's budget, the blocks each
-    /// token attends over beside its unfinished one, those its queries score highest: a single
-    /// token's list, or a mask of every token's.
+    /// token attends over beside its unfinished one, those its queries score highest: each
+    /// token's list for a single token or where `lists`, else a mask of every token's.
     fn index(
         &self,
         indexer: &Indexer,
@@ -1071,7 +1178,8 @@ impl<'a> Model<'a> {
         index_keys: &mut Buffer<f16>,
         blocks: &mut Buffer<f32>,
         start: usize,
-    ) -> Result<Option<Picks>, GpuError> {
+        lists: bool,
+    ) -> Result<Option<Index>, GpuError> {
         let (gpu, k) = (self.gpu, &self.kernels);
         let (a, i) = (&self.config.attention, &self.config.indexer);
         let tokens = x.len() / self.config.dim;
@@ -1139,13 +1247,13 @@ impl<'a> Model<'a> {
             let mut my_counts = counts.slice_mut(from..to);
             (k.index).pick(&scores, run, budget, &mut my_picks, &mut my_counts)?;
         }
-        // A single token sees more blocks than the budget, so it picks as many as the list holds.
-        if tokens == 1 {
-            return Ok(Some(Picks::Blocks(picks)));
+        // A token that sees more blocks than the budget picks as many as its list holds.
+        if tokens == 1 || lists {
+            return Ok(Some(Index::Lists(picks)));
         }
         let rows = start + tokens;
         let mask = k.pick_mask(&picks, &counts, budget, tokens, rows, start, i.ratio)?;
-        Ok(Some(Picks::Mask(mask)))
+        Ok(Some(Index::Mask(mask)))
     }
 
     /// Adds the per-layer embedding of the tokens' n-grams to their streams.
@@ -1217,6 +1325,23 @@ impl<'a> Model<'a> {
         }
         sequence.room = room;
         Ok(())
+    }
+}
+
+/// The blocks an attention layer's tokens pick where the last sees more than the indexer's budget:
+/// each token's list of the budget's blocks, or a mask of every token's.
+enum Index {
+    Lists(Buffer<u32>),
+    Mask(Mask),
+}
+
+impl Index {
+    /// The picks of a single token's list or of the mask.
+    fn picks(&self) -> Picks<'_> {
+        match self {
+            Self::Lists(lists) => Picks::Blocks(lists.slice(..)),
+            Self::Mask(mask) => Picks::Mask(mask),
+        }
     }
 }
 

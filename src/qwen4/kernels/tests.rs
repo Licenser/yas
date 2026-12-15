@@ -1,6 +1,6 @@
 use super::{
-    GROUP_KEYS, HeadsIn, Kernels, MASK_BLOCK, Mask, MoeParts, Picks, Prepare, READ_SHAPES,
-    ReadShape,
+    GROUP_KEYS, HeadsIn, Kernels, MASK_BLOCK, Mask, MoeParts, PERSIST_TOKENS, Picks, Prepare,
+    READ_SHAPES, ReadShape,
 };
 use crate::deepseek41::fixture::assert_close;
 use crate::gguf::GgmlType;
@@ -231,10 +231,11 @@ proptest! {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(8))]
 
-    /// A single token's MoE output written in its parts adds to the streams the bits that
+    /// Each token's MoE output written in its parts adds to its streams the bits that
     /// `add_gated`, `add_picks` and `hyper_write` add, one after another.
     #[test]
     fn moe_parts_write_as_their_sum(
+        tokens in 1_usize..4,
         copies in 1_usize..5,
         dim in 1_usize..2600,
         count in 1_usize..13,
@@ -243,15 +244,15 @@ proptest! {
     ) {
         let bits = |v: &CudaSlice<f32>| floats(v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
         let up = |s: u64, n, scale| GPU.upload(&values(seed ^ s, n, scale)).unwrap();
-        let (shared, x, gate) = (up(1, dim, 2.0), up(2, dim, 1.0), up(3, dim, 0.1));
-        let picked = up(4, count * dim, 1.0);
-        let projected = up(5, rank + copies, 3.0);
-        let streams = values(seed ^ 6, copies * dim, 4.0);
+        let (shared, x, gate) = (up(1, tokens * dim, 2.0), up(2, tokens * dim, 1.0), up(3, dim, 0.1));
+        let picked = up(4, tokens * count * dim, 1.0);
+        let projected = up(5, tokens * (rank + copies), 3.0);
+        let streams = values(seed ^ 6, tokens * copies * dim, 4.0);
 
         let mut want = GPU.upload(&streams).unwrap();
-        let mut out = GPU.zeros(dim).unwrap();
+        let mut out = GPU.zeros(tokens * dim).unwrap();
         KERNELS.add_gated(&mut out, &shared, &x, &gate).unwrap();
-        let order: Vec<u32> = (0..u32::try_from(count).unwrap()).collect();
+        let order: Vec<u32> = (0..u32::try_from(tokens * count).unwrap()).collect();
         let order = GPU.upload(&order).unwrap();
         KERNELS.rows.add_picks(&picked, &order, &mut out, count).unwrap();
         KERNELS.hyper_write(&mut want, &out, &projected, rank, copies).unwrap();
@@ -374,12 +375,14 @@ fn a_read_through_up_in_one_launch_takes_what_a_block_holds() {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(8))]
 
-    /// A single token's hyper read in one persistent launch gives the bits of the norm, the down
-    /// projection's product and the read through up one after another, at each shape it has a
-    /// kernel for: the projection with its injections where it has them, the mix and its int8 row.
+    /// A few tokens' hyper reads in one persistent launch give each token the bits of the norm,
+    /// the down projection's product and the read through up one after another, at each shape it
+    /// has a kernel for: the projection with its injections where it has them, the mix and its
+    /// int8 row.
     #[test]
-    fn a_tokens_read_in_one_persistent_launch_as_in_three(
+    fn a_few_tokens_read_in_one_persistent_launch_as_in_three(
         ReadShape { copies, dim, rank } in proptest::sample::select(READ_SHAPES.map(|(shape, _)| shape).to_vec()),
+        tokens in 1..=PERSIST_TOKENS,
         injects in any::<bool>(),
         seed in any::<u64>(),
     ) {
@@ -388,25 +391,33 @@ proptest! {
         let down = drawn(GgmlType::Q8_0, rank + if injects { copies } else { 0 }, width, seed);
         let up = drawn(GgmlType::Q8_0, width, rank, seed ^ 1);
         prop_assert!(KERNELS.reads_persistent(&down, &up, dim, copies));
-        let streams = GPU.upload(&values(seed ^ 2, width, 3.0)).unwrap();
+        let all = values(seed ^ 2, tokens * width, 3.0);
         let weight = GPU.upload(&values(seed ^ 3, width, 1.5)).unwrap();
 
-        let mut x_rows = int8_rows(width, width);
-        let normed = KERNELS.group_norm(&streams, &weight, dim, 1e-6, Some(&mut *x_rows)).unwrap();
-        let mut projected = GPU.zeros(down.rows()).unwrap();
-        down.apply(&GPU, Tokens::Rounded(&normed, &x_rows), &mut projected).unwrap();
-        let mut want_rows = int8_rows(dim, dim);
-        let want = KERNELS
-            .hyper_read_up(&projected, &up, &normed, dim, copies, Some(&mut *want_rows))
-            .unwrap();
+        let (mut projected, mut want, mut want_rows) = (Vec::new(), Vec::new(), Vec::new());
+        for stream in all.chunks_exact(width) {
+            let streams = GPU.upload(stream).unwrap();
+            let mut x_rows = int8_rows(width, width);
+            let normed = KERNELS.group_norm(&streams, &weight, dim, 1e-6, Some(&mut *x_rows)).unwrap();
+            let mut its = GPU.zeros(down.rows()).unwrap();
+            down.apply(&GPU, Tokens::Rounded(&normed, &x_rows), &mut its).unwrap();
+            let mut rows = int8_rows(dim, dim);
+            let mixed = KERNELS
+                .hyper_read_up(&its, &up, &normed, dim, copies, Some(&mut *rows))
+                .unwrap();
+            projected.extend(bits(&its));
+            want.extend(bits(&mixed));
+            want_rows.extend(GPU.download(&rows).unwrap());
+        }
 
-        let mut got_rows = int8_rows(dim, dim);
+        let streams = GPU.upload(&all).unwrap();
+        let mut got_rows = int8_rows(tokens * dim, dim);
         let got = KERNELS
-            .hyper_read_persistent(&streams, &weight, [&down, &up], dim, 1e-6, Some(&mut *got_rows))
+            .hyper_read_persistent(&streams, &weight, [&down, &up], dim, copies, 1e-6, Some(&mut *got_rows))
             .unwrap();
-        prop_assert_eq!(bits(&got.projected), bits(&projected), "projected");
-        prop_assert_eq!(bits(&got.mixed), bits(&want), "mixed");
-        prop_assert_eq!(GPU.download(&got_rows).unwrap(), GPU.download(&want_rows).unwrap(), "int8 row");
+        prop_assert_eq!(bits(&got.projected), projected, "projected");
+        prop_assert_eq!(bits(&got.mixed), want, "mixed");
+        prop_assert_eq!(GPU.download(&got_rows).unwrap(), want_rows, "int8 row");
     }
 }
 
@@ -656,15 +667,16 @@ fn attends_as_the_host(tokens: usize, start: usize, part: Option<usize>, over: O
         .filter(|&block| picked(0, block, start))
         .map(|block| u32::try_from(block).unwrap())
         .collect::<Vec<_>>();
+    let (gathered, mask) = (GPU.upload(&gathered).unwrap(), mask_of(tokens, start));
     let picks = match over {
         Over::All => None,
-        Over::Gathered => Some(Picks::Blocks(GPU.upload(&gathered).unwrap())),
-        Over::Masked => Some(Picks::Mask(mask_of(tokens, start))),
+        Over::Gathered => Some(Picks::Blocks(gathered.slice(..))),
+        Over::Masked => Some(Picks::Mask(&mask)),
     };
     let got = KERNELS
         .attend_split(
-            [&queries, &keys, &cache],
-            &GPU.upload(&gates).unwrap(),
+            (&queries.slice(..), [&keys, &cache]),
+            &GPU.upload(&gates).unwrap().slice(..),
             layout,
             kv_heads,
             dim,

@@ -45,11 +45,11 @@ pub struct Mask {
 /// The blocks of [`MASK_BLOCK`] rows the tokens of a pass attend over where they see more blocks
 /// than they pick, beside their unfinished ones.
 #[derive(Debug)]
-pub enum Picks {
+pub enum Picks<'a> {
     /// Each token's blocks, a bit a block.
-    Mask(Mask),
-    /// A single token's blocks in key order, as many as the buffer holds, gathered.
-    Blocks(Buffer<u32>),
+    Mask(&'a Mask),
+    /// A single token's blocks in key order, as many as the view holds, gathered.
+    Blocks(CudaView<'a, u32>),
 }
 
 /// Shared memory of a block of `attend_groups`: its tokens' queries, a tile of keys and one of
@@ -114,7 +114,8 @@ pub struct Kernels<'g> {
     ple_history: CudaFunction,
     read_up: Vec<(GgmlType, CudaFunction)>,
     write_out: Vec<(GgmlType, CudaFunction)>,
-    hyper_read_persistent: Vec<(ReadShape, CudaFunction)>,
+    /// For each shape, the persistent read's kernels for a single token and for a few.
+    hyper_read_persistent: Vec<(ReadShape, [CudaFunction; 2])>,
     /// The count of the persistent read's grid barriers, which each launch leaves as a later one
     /// reads it, then a word its warming blocks may write.
     arrived: Buffer<u32>,
@@ -153,6 +154,8 @@ const PERSIST_THREADS: usize = 32 * PERSIST_WARPS + 32;
 /// the kernel's `DOWN_STEP`.
 const DOWN_STEP: usize = 2048;
 
+/// Most tokens [`Kernels::hyper_read_persistent`] takes in a launch: the kernels' `PERSIST_TOKENS`.
+pub const PERSIST_TOKENS: usize = 8;
 /// The warps of the blocks `group_norm` sums a stream in: the kernels' `NORM_WARPS`.
 const NORM_WARPS: usize = THREADS as usize / 32;
 
@@ -166,13 +169,16 @@ struct ReadShape {
 }
 
 /// The shapes the persistent read has kernels for, each with its kernel's name.
-const READ_SHAPES: [(ReadShape, &str); 1] = [(
+const READ_SHAPES: [(ReadShape, [&str; 2]); 1] = [(
     ReadShape {
         copies: 4,
         dim: 2048,
         rank: 256,
     },
-    "hyper_read_persistent_4_2048_256",
+    [
+        "hyper_read_persistent_4_2048_256",
+        "hyper_read_persistent_4_2048_256_few",
+    ],
 )];
 
 /// A single token's hyper read: its mix, and its projection, whose values past the bottleneck are
@@ -263,8 +269,8 @@ impl<'g> Kernels<'g> {
                 .map(|&(kind, name)| load(name).map(|function| (kind, function)))
                 .collect::<Result<_, _>>()?,
             hyper_read_persistent: (READ_SHAPES.iter())
-                .map(|&(shape, name)| load(name).map(|function| (shape, function)))
-                .collect::<Result<_, _>>()?,
+                .map(|&(shape, [one, few])| Ok((shape, [load(one)?, load(few)?])))
+                .collect::<Result<_, GpuError>>()?,
             arrived: gpu.lasting_zeros(2)?,
         })
     }
@@ -500,23 +506,20 @@ impl<'g> Kernels<'g> {
             && (down.cols(), up.rows()) == (width, width)
             && down.rows() >= rank
             && self
-                .persistent_read(ReadShape { copies, dim, rank })
+                .persistent_read(ReadShape { copies, dim, rank }, 1)
                 .is_some()
             && persistent_blocks(down.rows(), dim, copies) <= self.gpu.multiprocessors() as usize
     }
 
-    /// The persistent read's kernel for `shape`, where it has one.
-    fn persistent_read(&self, shape: ReadShape) -> Option<&CudaFunction> {
+    /// The persistent read's kernel for `shape` and `tokens`, where it has one.
+    fn persistent_read(&self, shape: ReadShape, tokens: usize) -> Option<&CudaFunction> {
         (self.hyper_read_persistent.iter())
             .find(|(read, _)| *read == shape)
-            .map(|(_, function)| function)
+            .map(|(_, [one, few])| if tokens == 1 { one } else { few })
     }
 
-    /// A single token's hyper read in one launch whose blocks wait for each other between its
-    /// steps: `streams` normed by `norm`, their int8 row through `down`, then the read through `up`,
-    /// the bits of [`Kernels::group_norm`], the down projection's product and
-    /// [`Kernels::hyper_read_up`]. The grid's spare blocks load the weights into the L2 meanwhile.
-    /// The mix's int8 row goes to `rows` where given.
+    /// Up to [`PERSIST_TOKENS`] tokens' hyper reads in one cooperative launch, the bits of
+    /// [`Kernels::group_norm`], the down projection's product and [`Kernels::hyper_read_up`].
     ///
     /// # Errors
     ///
@@ -525,55 +528,49 @@ impl<'g> Kernels<'g> {
     /// # Panics
     ///
     /// When [`Kernels::reads_persistent`] refuses the projections, `norm` is not a weight a value
-    /// of `streams`, or `rows` not the mix's int8 row.
+    /// of `streams`, `streams` more tokens than [`PERSIST_TOKENS`], or `rows` not the mixes' int8
+    /// rows.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the streams' shape, weights and outputs"
+    )]
     pub fn hyper_read_persistent(
         &self,
         streams: &CudaSlice<f32>,
         norm: &CudaSlice<f32>,
         [down, up]: [&GpuMatrix; 2],
         dim: usize,
+        copies: usize,
         eps: f32,
-        rows: Option<&mut CudaSlice<u8>>,
+        mut rows: Option<&mut CudaSlice<u8>>,
     ) -> Result<HyperRead, GpuError> {
-        let copies = streams.len() / dim;
         assert!(
             self.reads_persistent(down, up, dim, copies),
             "a shape and type the blocks read"
         );
-        assert_eq!(norm.len(), streams.len(), "a weight a value");
         let (width, rank, down_rows) = (copies * dim, up.cols(), down.rows());
-        let function = (self.persistent_read(ReadShape { copies, dim, rank }))
+        assert_eq!(norm.len(), width, "a weight a value");
+        assert!(streams.len().is_multiple_of(width), "whole tokens");
+        let tokens = streams.len() / width;
+        assert!(tokens <= PERSIST_TOKENS, "tokens a launch takes");
+        if let Some(rows) = rows.as_deref_mut() {
+            int8_rows(rows, tokens * dim, dim);
+        }
+        let function = (self.persistent_read(ReadShape { copies, dim, rank }, tokens))
             .expect("a kernel for the shape reads_persistent takes");
         let blocks = persistent_blocks(down_rows, dim, copies);
         // SAFETY: the kernel writes each value before it reads it.
         let (mut mixed, mut projected, mut x_row, mut sums) = unsafe {
             (
-                self.gpu.unwritten::<f32>(dim)?,
-                self.gpu.unwritten::<f32>(down_rows)?,
-                self.gpu.unwritten::<u8>(int8_row_bytes(width))?,
-                self.gpu.unwritten::<f32>(copies * NORM_WARPS)?,
+                self.gpu.unwritten::<f32>(tokens * dim)?,
+                self.gpu.unwritten::<f32>(tokens * down_rows)?,
+                self.gpu.unwritten::<u8>(tokens * int8_row_bytes(width))?,
+                self.gpu.unwritten::<f32>(tokens * copies * NORM_WARPS)?,
             )
         };
         let weights = [down.bytes(), up.bytes()];
         let sizes = [down_rows, blocks].map(int);
-        let mut launch = self.gpu.launcher(function);
-        launch
-            .arg(streams)
-            .arg(norm)
-            .arg(&weights[0])
-            .arg(&weights[1]);
-        launch.arg(&mut projected).arg(&mut mixed);
-        let null: u64 = 0;
-        match rows {
-            Some(rows) => launch.arg(int8_rows(rows, dim, dim)),
-            None => launch.arg(&null),
-        };
-        // Each launch leaves the barrier's count ready for the next, so all launches share it.
-        launch.arg(&mut x_row).arg(&mut sums).arg(&*self.arrived);
-        for size in &sizes {
-            launch.arg(size);
-        }
-        launch.arg(&eps);
+        let count = int(tokens);
         let config = LaunchConfig {
             grid_dim: (self.gpu.multiprocessors(), 1, 1),
             block_dim: (
@@ -584,10 +581,28 @@ impl<'g> Kernels<'g> {
             shared_mem_bytes: 0,
         };
         let bytes = weights.iter().map(CudaView::len).sum();
+        let mut launch = self.gpu.launcher(function);
+        launch
+            .arg(streams)
+            .arg(norm)
+            .arg(&weights[0])
+            .arg(&weights[1]);
+        launch.arg(&mut projected).arg(&mut mixed);
+        let null: u64 = 0;
+        match rows {
+            Some(rows) => launch.arg(rows),
+            None => launch.arg(&null),
+        };
+        // Each launch leaves the barrier's count ready for the next, so all launches share it.
+        launch.arg(&mut x_row).arg(&mut sums).arg(&*self.arrived);
+        for size in &sizes {
+            launch.arg(size);
+        }
+        launch.arg(&eps).arg(&count);
         self.gpu.timed(c"hyper_read_persistent", bytes, || {
             // SAFETY: the blocks read the streams, the weights and what the blocks wrote before
             // the barrier they passed; a cooperative launch runs them all at once, as the
-            // barriers need, and launches on the one stream run one after another.
+            // barriers need.
             unsafe { launch.launch_cooperative(config) }?;
             Ok(())
         })?;
@@ -693,7 +708,7 @@ impl<'g> Kernels<'g> {
         })
     }
 
-    /// Adds a single token's output of a mixture of experts, given in its `parts`, to each of its
+    /// Adds each token's output of a mixture of experts, given in its `parts`, to each of its
     /// `copies` streams as [`Kernels::hyper_write`] adds an output; the parts sum as
     /// [`Kernels::add_gated`] and `add_picks` sum them.
     ///
@@ -703,7 +718,7 @@ impl<'g> Kernels<'g> {
     ///
     /// # Panics
     ///
-    /// When the parts, the streams and `projected` are not one token's.
+    /// When the parts, the streams and `projected` are not of the same tokens.
     pub fn hyper_write_parts(
         &self,
         streams: &mut CudaSlice<f32>,
@@ -713,16 +728,19 @@ impl<'g> Kernels<'g> {
         copies: usize,
     ) -> Result<(), GpuError> {
         let dim = parts.gate.len();
+        let tokens = parts.x.len() / dim;
         assert!(
-            streams.len() == copies * dim
-                && parts.shared.len() == dim
-                && parts.x.len() == dim
-                && parts.picked.len().is_multiple_of(dim)
-                && projected.len() == rank + copies,
-            "a single token's parts"
+            tokens > 0
+                && streams.len() == tokens * copies * dim
+                && parts.shared.len() == tokens * dim
+                && parts.x.len() == tokens * dim
+                && parts.picked.len().is_multiple_of(tokens * dim)
+                && projected.len() == tokens * (rank + copies),
+            "each token's parts"
         );
-        let [count, dim, copies, rank] = [parts.picked.len() / dim, dim, copies, rank].map(int);
-        let n = streams.len();
+        let count = parts.picked.len() / (tokens * dim);
+        let [count, dim, copies, rank] = [count, dim, copies, rank].map(int);
+        let n = streams.len() / tokens;
         let mut launch = self.gpu.launcher(&self.hyper_write_parts);
         launch
             .arg(streams)
@@ -731,9 +749,17 @@ impl<'g> Kernels<'g> {
             .arg(parts.gate);
         launch.arg(parts.picked).arg(&count).arg(projected);
         launch.arg(&dim).arg(&copies).arg(&rank);
+        let config = LaunchConfig {
+            grid_dim: (
+                spread(n).grid_dim.0,
+                u32::try_from(tokens).expect("tokens fit in u32"),
+                1,
+            ),
+            ..spread(n)
+        };
         self.gpu.timed(c"hyper_write_parts", 0, || {
-            // SAFETY: a thread reads the token's parts and adds to one value of `streams`.
-            unsafe { launch.launch(spread(n)) }?;
+            // SAFETY: a thread reads its token's parts and adds to one value of its streams.
+            unsafe { launch.launch(config) }?;
             Ok(())
         })
     }
@@ -975,10 +1001,10 @@ impl<'g> Kernels<'g> {
     #[allow(clippy::too_many_arguments)]
     pub fn attend(
         &self,
-        queries: &CudaSlice<f16>,
+        queries: &CudaView<f16>,
         keys: &CudaSlice<f16>,
         values: &CudaSlice<f16>,
-        gates: &CudaSlice<f32>,
+        gates: &CudaView<f32>,
         gate_layout: HeadsIn,
         kv_heads: usize,
         head_dim: usize,
@@ -996,9 +1022,8 @@ impl<'g> Kernels<'g> {
                 .div_ceil(splits)
                 .next_multiple_of(GROUP_KEYS)
         });
-        let heads = [queries, keys, values];
         self.attend_split(
-            heads,
+            (queries, [keys, values]),
             gates,
             gate_layout,
             kv_heads,
@@ -1026,8 +1051,8 @@ impl<'g> Kernels<'g> {
     #[allow(clippy::too_many_arguments)]
     fn attend_split(
         &self,
-        [queries, keys, values]: [&CudaSlice<f16>; 3],
-        gates: &CudaSlice<f32>,
+        (queries, [keys, values]): (&CudaView<f16>, [&CudaSlice<f16>; 2]),
+        gates: &CudaView<f32>,
         gate_layout: HeadsIn,
         kv_heads: usize,
         head_dim: usize,
@@ -1117,10 +1142,10 @@ impl<'g> Kernels<'g> {
         launch.arg(&mask_stride);
         // A null list of blocks numbers the rows as they lie.
         match blocks {
-            Some(blocks) => launch.arg(&**blocks),
+            Some(blocks) => launch.arg(blocks),
             None => launch.arg(&null),
         };
-        let [block_count, own] = [blocks.map_or(0, |blocks| blocks.len()), own].map(int);
+        let [block_count, own] = [blocks.map_or(0, CudaView::len), own].map(int);
         launch.arg(&block_count).arg(&own);
         let dim = |n: usize| u32::try_from(n).expect("blocks fit in u32");
         let config = LaunchConfig {
@@ -1150,7 +1175,7 @@ impl<'g> Kernels<'g> {
     fn merge_groups(
         &self,
         parts: &CudaSlice<f32>,
-        gates: &CudaSlice<f32>,
+        gates: &CudaView<f32>,
         out: &mut CudaSlice<f32>,
         sizes: [i32; 6],
         tokens: usize,
