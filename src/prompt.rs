@@ -5,7 +5,7 @@ mod tests;
 
 use crate::chat::{ChatTemplate, TemplateError};
 use crate::gguf::{Metadata, MetadataError, Value};
-use crate::openai::{Content, Message, Thinking};
+use crate::openai::{Content, Message, Thinking, Tool};
 use crate::probes;
 use crate::tokenizer::{Tokenizer, TokenizerError};
 use crate::tokens::{Position, TokenCount, TokenId};
@@ -110,16 +110,21 @@ impl Prompter {
         Ok(Self::new(template, tokenizer, context))
     }
 
-    /// The tokens of `messages`, ending where the assistant's answer begins, with its reasoning when
-    /// `thinking` is on.
+    /// The tokens of `messages` and the `tools` the model may call, ending where the assistant's
+    /// answer begins, with its reasoning when `thinking` is on.
     ///
     /// # Errors
     ///
     /// [`PromptError`] when the template refuses the conversation, or its tokens fill the
     /// context.
-    pub fn prompt(&self, messages: &[Message], thinking: Thinking) -> Result<Prompt, PromptError> {
+    pub fn prompt(
+        &self,
+        messages: &[Message],
+        tools: &[Tool],
+        thinking: Thinking,
+    ) -> Result<Prompt, PromptError> {
         probes::prompt_start(messages.len());
-        let prompt = self.render(messages, thinking);
+        let prompt = self.render(messages, tools, thinking);
         probes::prompt_done(prompt.as_ref().map_or(0, |prompt| prompt.tokens.len()));
         let prompt = prompt?;
         let count = TokenCount(u32::try_from(prompt.tokens.len()).unwrap_or(u32::MAX));
@@ -137,9 +142,15 @@ impl Prompter {
         self.context = self.context.min(context);
     }
 
-    /// `messages` rendered by the template, their tokens, and where their user turns start.
-    fn render(&self, messages: &[Message], thinking: Thinking) -> Result<Prompt, PromptError> {
-        let text = self.template.render(messages, true, thinking)?;
+    /// `messages` and `tools` rendered by the template, their tokens, and where their user turns
+    /// start.
+    fn render(
+        &self,
+        messages: &[Message],
+        tools: &[Tool],
+        thinking: Thinking,
+    ) -> Result<Prompt, PromptError> {
+        let text = self.template.render(messages, tools, true, thinking)?;
         let tokens = self.tokenizer.encode(&text)?;
         let users = (self.opening.as_ref())
             .map(|opening| opening.starts(&text, &tokens))
@@ -178,10 +189,12 @@ impl Opening {
         };
         let answer = Message::Assistant {
             content: Some(Content::Text(answered.into())),
+            reasoning_content: None,
+            tool_calls: None,
         };
         let conversations = [vec![user(asked), answer, user(again)], vec![user(again)]];
         let text = (conversations.iter())
-            .find_map(|messages| template.render(messages, false, Thinking::Off).ok())?;
+            .find_map(|messages| template.render(messages, &[], false, Thinking::Off).ok())?;
         let before = &text[..text.find(again)?];
         let tokens = tokenizer.encode(before).ok()?;
         let token = *tokens

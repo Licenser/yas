@@ -1,5 +1,5 @@
 use super::{ChatTemplate, tojson};
-use crate::openai::{Content, Message, Thinking};
+use crate::openai::{Content, Message, Thinking, Tool};
 use minijinja::value::{Kwargs, Serde, Value};
 use proptest::collection::vec;
 use proptest::option;
@@ -19,6 +19,8 @@ static DEEPSEEK_TEMPLATE: LazyLock<ChatTemplate> =
 struct Case {
     template: String,
     messages: Vec<Message>,
+    #[serde(default)]
+    tools: Vec<Tool>,
     add_generation_prompt: bool,
     prompt: Option<String>,
     error: Option<String>,
@@ -38,11 +40,17 @@ fn conversations_render_as_transformers_renders_them() {
     for case in cases {
         let template = ChatTemplate::new(source(&case.template).to_owned(), BOS, EOS).unwrap();
         // transformers rendered the cases with each template's default, thinking for DeepSeek's.
-        let rendered = template.render(&case.messages, case.add_generation_prompt, Thinking::On);
+        let rendered = template.render(
+            &case.messages,
+            &case.tools,
+            case.add_generation_prompt,
+            Thinking::On,
+        );
         let what = format!(
-            "{} with {} messages, generation prompt {}",
+            "{} with {} messages, {} tools, generation prompt {}",
             case.template,
             case.messages.len(),
+            case.tools.len(),
             case.add_generation_prompt
         );
         match (case.prompt, case.error) {
@@ -64,7 +72,9 @@ fn a_generation_block_renders_its_body() {
         serde_json::from_str(r#"[{"role": "user", "content": "hi"}]"#).unwrap();
     let render = |source: &str| {
         let template = ChatTemplate::new(source.to_owned(), BOS, EOS).unwrap();
-        template.render(&messages, false, Thinking::Off).unwrap()
+        template
+            .render(&messages, &[], false, Thinking::Off)
+            .unwrap()
     };
     let each = |body: &str| format!("{{% for m in messages %}}<{body}>{{% endfor %}}");
     let trimmed = "{%- generation -%} {{ m.content }} {%- endgeneration -%}";
@@ -117,7 +127,7 @@ proptest! {
     #[test]
     fn message_text_reaches_the_prompt_verbatim(text in any::<String>(), thinking in thinking()) {
         let messages = [Message::User { content: Content::Text(text.clone()) }];
-        let prompt = DEEPSEEK_TEMPLATE.render(&messages, true, thinking).unwrap();
+        let prompt = DEEPSEEK_TEMPLATE.render(&messages, &[], true, thinking).unwrap();
         prop_assert!(prompt.contains(&text), "{:?}", prompt);
     }
 
@@ -130,11 +140,15 @@ proptest! {
         let mut messages = Vec::new();
         for (asked, answered) in turns {
             messages.push(Message::User { content: Content::Text(asked) });
-            messages.push(Message::Assistant { content: Some(Content::Text(answered)) });
+            messages.push(Message::Assistant {
+                content: Some(Content::Text(answered)),
+                reasoning_content: None,
+                tool_calls: None,
+            });
         }
         messages.push(Message::User { content: Content::Text(last) });
-        let on = DEEPSEEK_TEMPLATE.render(&messages, true, Thinking::On).unwrap();
-        let off = DEEPSEEK_TEMPLATE.render(&messages, true, Thinking::Off).unwrap();
+        let on = DEEPSEEK_TEMPLATE.render(&messages, &[], true, Thinking::On).unwrap();
+        let off = DEEPSEEK_TEMPLATE.render(&messages, &[], true, Thinking::Off).unwrap();
         prop_assert!(on.ends_with("<｜Assistant｜><think>"), "{:?}", on);
         prop_assert!(off.ends_with("<｜Assistant｜></think>"), "{:?}", off);
     }

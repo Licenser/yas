@@ -155,6 +155,7 @@ fn run(cli: &Cli) -> Result<(), BenchError> {
             &[Message::User {
                 content: Content::Text(text),
             }],
+            &[],
             Thinking::Off,
         )?
         .tokens;

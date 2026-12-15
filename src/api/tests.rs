@@ -22,8 +22,9 @@ use tower::ServiceExt;
 
 const MODEL: &str = "test-model";
 
-/// Each message's text in turn, after the sentence start.
-const TEMPLATE: &str = "{{ bos_token }}{% for m in messages %}{{ m.content }}{% endfor %}";
+/// The name of each tool and each message's text in turn, after the sentence start.
+const TEMPLATE: &str = "{{ bos_token }}{% for t in tools or [] %}[{{ t.function.name }}]{% endfor %}\
+{% for m in messages %}{{ m.content }}{% endfor %}";
 
 /// An engine handle for a model that reads `context` tokens.
 fn handle(context: u32, depth: usize) -> (Engine, mpsc::Receiver<Job>) {
@@ -193,6 +194,24 @@ async fn completion_joins_the_engines_text() {
         }]
     );
     assert_eq!(request.max_completion_tokens, Some(TokenCount(2)));
+}
+
+#[tokio::test]
+async fn the_tools_a_request_offers_reach_the_prompt_unless_it_chooses_none() {
+    let (engine, requests) = engine(vec![finish(FinishReason::Stop, 1, 0, 0)]);
+    let app = router(Some(loaded(engine)), None);
+    let tools = json!([{"type": "function", "function": {"name": "ls"}}]);
+    for (choice, expected) in [("auto", "[ls]Hi"), ("none", "Hi")] {
+        let request = chat(&json!({"tools": tools, "tool_choice": choice}));
+        let (status, _) = call(app.clone(), request).await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, text, _) = requests.recv().unwrap();
+        assert_eq!(
+            text,
+            format!("<｜begin▁of▁sentence｜>{expected}"),
+            "{choice}"
+        );
+    }
 }
 
 #[tokio::test]

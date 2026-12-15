@@ -149,9 +149,9 @@ impl Engine {
         &self,
         request: ChatCompletionRequest,
     ) -> Result<UnboundedReceiver<Event>, SubmitError> {
-        let prompt = self
-            .prompter
-            .prompt(&request.messages, request.thinking())?;
+        let prompt =
+            self.prompter
+                .prompt(&request.messages, request.tools(), request.thinking())?;
         let (reply, events) = unbounded_channel();
         let job = Job {
             request,
@@ -717,7 +717,7 @@ struct Tested {
 #[derive(Debug)]
 enum Next {
     /// A job to answer.
-    Job(Job),
+    Job(Box<Job>),
     /// A slice of the running test.
     Slice,
     /// Nothing more: every handle on the engine has gone.
@@ -861,7 +861,9 @@ impl fmt::Display for Tested {
 /// after the job's answer.
 fn next(queue: &Receiver<Job>, rest: Option<&mut Rest>) -> Next {
     let Some(rest) = rest.filter(|rest| rest.test.is_some()) else {
-        return queue.recv().map_or(Next::Closed, Next::Job);
+        return queue
+            .recv()
+            .map_or(Next::Closed, |job| Next::Job(Box::new(job)));
     };
     match queue.try_recv() {
         Ok(job) => {
@@ -871,7 +873,7 @@ fn next(queue: &Receiver<Job>, rest: Option<&mut Rest>) -> Next {
                     "a job drops the test of the drafter after {slices} slices, {steps} steps"
                 );
             }
-            Next::Job(job)
+            Next::Job(Box::new(job))
         }
         Err(TryRecvError::Empty) => Next::Slice,
         Err(TryRecvError::Disconnected) => Next::Closed,
@@ -1100,7 +1102,7 @@ pub fn serve(
     let mut rest = breaker.map(Rest::new);
     loop {
         let mut job = match next(&queue, rest.as_mut()) {
-            Next::Job(job) => job,
+            Next::Job(job) => *job,
             Next::Slice => {
                 if let Some(rest) = &mut rest {
                     let latest = idle.latest().and_then(|latest| latest.drafts.as_mut());

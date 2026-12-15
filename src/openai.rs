@@ -2,6 +2,7 @@
 
 use crate::tokens::TokenCount;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 /// Names a model.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -123,6 +124,8 @@ pub struct ChatCompletionRequest {
     pub stop: Option<Stop>,
     pub seed: Option<Seed>,
     pub chat_template_kwargs: Option<TemplateKwargs>,
+    tools: Option<Vec<Tool>>,
+    tool_choice: Option<ToolChoice>,
 }
 
 impl ChatCompletionRequest {
@@ -132,6 +135,102 @@ impl ChatCompletionRequest {
         (self.chat_template_kwargs.as_ref())
             .map(|kwargs| kwargs.enable_thinking)
             .unwrap_or_default()
+    }
+
+    /// The tools the model may call in its answer.
+    #[must_use]
+    pub fn tools(&self) -> &[Tool] {
+        match self.tool_choice {
+            Some(ToolChoice::None) => &[],
+            Some(ToolChoice::Auto) | None => self.tools.as_deref().unwrap_or_default(),
+        }
+    }
+}
+
+/// A tool the client offers the model.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "type", rename = "function")]
+pub struct Tool {
+    pub function: Function,
+}
+
+/// A function the client runs when the model calls it.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Function {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// The JSON schema of its arguments.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<Map<String, Value>>,
+}
+
+/// Whether the model may call tools.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "Value")]
+pub enum ToolChoice {
+    /// The model decides.
+    Auto,
+    /// The model answers without them.
+    None,
+}
+
+/// A tool choice yas does not take.
+#[derive(Debug, thiserror::Error)]
+#[error("`tool_choice` must be \"auto\" or \"none\", got {0}")]
+pub struct UnknownToolChoice(Value);
+
+impl TryFrom<Value> for ToolChoice {
+    type Error = UnknownToolChoice;
+
+    fn try_from(choice: Value) -> Result<Self, Self::Error> {
+        match choice.as_str() {
+            Some("auto") => Ok(Self::Auto),
+            Some("none") => Ok(Self::None),
+            _ => Err(UnknownToolChoice(choice)),
+        }
+    }
+}
+
+/// Names a tool call, so that its result can refer to it.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(transparent)]
+pub struct ToolCallId(pub String);
+
+/// A call of a tool in an earlier answer, written as chat templates read it.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "type", rename = "function")]
+pub struct ToolCall {
+    pub id: ToolCallId,
+    pub function: FunctionCall,
+}
+
+/// The function a [`ToolCall`] calls, and what with.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct FunctionCall {
+    pub name: String,
+    pub arguments: Arguments,
+}
+
+/// A call's arguments by name: a JSON text in a request, an object in a chat template.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "String")]
+pub struct Arguments(pub Map<String, Value>);
+
+/// Arguments that are not the text of a JSON object.
+#[derive(Debug, thiserror::Error)]
+#[error("a tool call's `arguments` must be the text of a JSON object: {0}")]
+pub struct NotAnObject(#[from] serde_json::Error);
+
+impl TryFrom<String> for Arguments {
+    type Error = NotAnObject;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        // Some clients write no arguments as no text.
+        if text.trim().is_empty() {
+            return Ok(Self(Map::new()));
+        }
+        Ok(Self(serde_json::from_str(&text)?))
     }
 }
 
@@ -192,6 +291,16 @@ pub enum Message {
     Assistant {
         #[serde(default)]
         content: Option<Content>,
+        /// The reasoning the model wrote before this answer.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reasoning_content: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool_calls: Option<Vec<ToolCall>>,
+    },
+    /// What a tool call gave.
+    Tool {
+        content: Content,
+        tool_call_id: ToolCallId,
     },
 }
 

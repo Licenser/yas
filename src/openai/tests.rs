@@ -1,8 +1,9 @@
 use super::{
-    AssistantMessage, ChatCompletion, ChatCompletionChunk, ChatCompletionRequest, Choice,
-    ChoiceIndex, ChunkChoice, CompletionId, Content, ContentPart, Delta, ErrorBody, ErrorKind,
-    ErrorResponse, FinishReason, Message, Model, ModelId, ModelList, Role, Seed, Stop,
-    StreamOptions, Temperature, Thinking, TopP, UnixSeconds, Usage,
+    Arguments, AssistantMessage, ChatCompletion, ChatCompletionChunk, ChatCompletionRequest,
+    Choice, ChoiceIndex, ChunkChoice, CompletionId, Content, ContentPart, Delta, ErrorBody,
+    ErrorKind, ErrorResponse, FinishReason, Function, FunctionCall, Message, Model, ModelId,
+    ModelList, Role, Seed, Stop, StreamOptions, Temperature, Thinking, Tool, ToolCall, ToolCallId,
+    TopP, UnixSeconds, Usage,
 };
 use crate::tokens::TokenCount;
 use proptest::collection::vec;
@@ -66,6 +67,97 @@ fn content() -> impl Strategy<Value = (Value, Content)> {
     ]
 }
 
+/// A JSON object without floats, its keys in any order.
+fn object() -> impl Strategy<Value = Map<String, Value>> {
+    let leaf = prop_oneof![
+        Just(Value::Null),
+        any::<bool>().prop_map(Value::from),
+        any::<i64>().prop_map(Value::from),
+        any::<String>().prop_map(Value::from),
+    ];
+    let value = leaf.prop_recursive(2, 8, 3, |inner| {
+        prop_oneof![
+            vec(inner.clone(), 0..3).prop_map(Value::Array),
+            vec(("[a-z]{0,3}", inner), 0..3)
+                .prop_map(|pairs| Value::Object(pairs.into_iter().collect())),
+        ]
+    });
+    vec(("[a-z]{0,3}", value), 0..4).prop_map(|pairs| pairs.into_iter().collect())
+}
+
+/// A tool call as OpenAI writes it, with the value it must read as.
+fn tool_call() -> impl Strategy<Value = (Value, ToolCall)> {
+    (any::<String>(), any::<String>(), object()).prop_map(|(id, name, arguments)| {
+        let text = Value::Object(arguments.clone()).to_string();
+        let json = json!({
+            "id": id,
+            "type": "function",
+            "function": {"name": name, "arguments": text}
+        });
+        let call = ToolCall {
+            id: ToolCallId(id),
+            function: FunctionCall {
+                name,
+                arguments: Arguments(arguments),
+            },
+        };
+        (json, call)
+    })
+}
+
+/// A tool as OpenAI writes it, with the value it must read as.
+fn tool() -> impl Strategy<Value = (Value, Tool)> {
+    let described = (option::of(any::<String>()), option::of(object()));
+    (any::<String>(), described).prop_map(|(name, (description, parameters))| {
+        let mut function = Map::new();
+        function.insert("name".into(), json!(name));
+        if let Some(description) = &description {
+            function.insert("description".into(), json!(description));
+        }
+        if let Some(parameters) = &parameters {
+            function.insert("parameters".into(), json!(parameters));
+        }
+        let function_read = Function {
+            name,
+            description,
+            parameters,
+        };
+        (
+            json!({"type": "function", "function": function}),
+            Tool {
+                function: function_read,
+            },
+        )
+    })
+}
+
+/// An assistant's message as OpenAI writes it, with the value it must read as.
+fn assistant() -> impl Strategy<Value = (Value, Message)> {
+    (
+        option::of(content()),
+        option::of(any::<String>()),
+        option::of(vec(tool_call(), 0..3)),
+    )
+        .prop_map(|(content, reasoning, calls)| {
+            let (content_json, content) = content.unzip();
+            let mut json = json!({"role": "assistant", "content": content_json});
+            if let Some(reasoning) = &reasoning {
+                json["reasoning_content"] = json!(reasoning);
+            }
+            let calls: Option<(Vec<_>, Vec<_>)> = calls.map(|calls| calls.into_iter().unzip());
+            let (calls_json, calls) = calls.unzip();
+            if let Some(calls) = calls_json {
+                json["tool_calls"] = Value::Array(calls);
+            }
+            let message = Message::Assistant {
+                content,
+                reasoning_content: reasoning,
+                tool_calls: calls,
+            };
+            (json, message)
+        })
+}
+
 /// A message as OpenAI writes it, with the value it must read as.
 fn message() -> impl Strategy<Value = (Value, Message)> {
     prop_oneof![
@@ -79,18 +171,14 @@ fn message() -> impl Strategy<Value = (Value, Message)> {
             json!({"role": "user", "content": json}),
             Message::User { content }
         )),
-        option::of(content()).prop_map(|content| match content {
-            Some((json, content)) => (
-                json!({"role": "assistant", "content": json}),
-                Message::Assistant {
-                    content: Some(content)
-                }
-            ),
-            None => (
-                json!({"role": "assistant", "content": null}),
-                Message::Assistant { content: None }
-            ),
-        }),
+        assistant(),
+        (any::<String>(), content()).prop_map(|(id, (json, content))| (
+            json!({"role": "tool", "tool_call_id": id, "content": json}),
+            Message::Tool {
+                content,
+                tool_call_id: ToolCallId(id)
+            }
+        )),
     ]
 }
 
@@ -122,15 +210,62 @@ fn out_of_range() -> impl Strategy<Value = (&'static str, f32)> {
     ]
 }
 
+/// The request of an answer that called a tool with `arguments`.
+fn called_with(arguments: &str) -> Result<ChatCompletionRequest, serde_json::Error> {
+    let call =
+        json!({"id": "a", "type": "function", "function": {"name": "ls", "arguments": arguments}});
+    serde_json::from_value(json!({"messages": [{"role": "assistant", "tool_calls": [call]}]}))
+}
+
+/// Clients write the arguments of a call that has none as an empty text too.
+#[test]
+fn a_call_without_arguments_may_write_them_empty() {
+    let call = |arguments| called_with(arguments).unwrap().messages;
+    assert_eq!(call(""), call("{}"));
+}
+
+#[test]
+fn arguments_that_are_no_object_are_refused() {
+    for arguments in ["[1]", "{\"path\": ", "5"] {
+        let refused = called_with(arguments).unwrap_err().to_string();
+        assert!(refused.contains("arguments"), "{refused}");
+    }
+}
+
+#[test]
+fn a_tool_choice_that_forces_a_call_is_refused_by_name() {
+    for choice in [
+        json!("required"),
+        json!({"type": "function", "function": {"name": "ls"}}),
+    ] {
+        let body = json!({"messages": [], "tool_choice": choice});
+        let refused = serde_json::from_value::<ChatCompletionRequest>(body).unwrap_err();
+        assert!(refused.to_string().contains("tool_choice"), "{refused}");
+    }
+}
+
 proptest! {
-    /// Messages are written in the form they were read in, `developer` under its older name.
+    /// Messages are written for a chat template in the form they were read in, but `developer`
+    /// under its older name and a call's arguments as the object their text holds.
     #[test]
     fn messages_are_written_as_read((json, message) in message()) {
         let mut expected = json;
         if expected["role"] == "developer" {
             expected["role"] = json!("system");
         }
+        let calls = expected.get_mut("tool_calls").and_then(Value::as_array_mut);
+        for call in calls.into_iter().flatten() {
+            let arguments = &mut call["function"]["arguments"];
+            *arguments = serde_json::from_str(arguments.as_str().unwrap()).unwrap();
+        }
         prop_assert_eq!(written(&message), expected);
+    }
+
+    /// Tools are written for a chat template as they were read, their keys in the same order.
+    #[test]
+    fn tools_are_written_as_read((json, tool) in tool()) {
+        prop_assert_eq!(serde_json::to_string(&tool).unwrap(), json.to_string());
+        prop_assert_eq!(serde_json::from_value::<Tool>(json).unwrap(), tool);
     }
 
     #[test]
@@ -147,6 +282,8 @@ proptest! {
         stop in option::of(stop()),
         seed in option::of(any::<i64>()),
         (kwargs, thinking) in template_kwargs(),
+        tools in option::of(vec(tool(), 0..3)),
+        choice in option::of(prop_oneof![Just("auto"), Just("none")]),
     ) {
         let mut body = Map::new();
         body.insert("model".into(), json!("any-model"));
@@ -179,9 +316,20 @@ proptest! {
         if let Some(kwargs) = kwargs {
             body.insert("chat_template_kwargs".into(), kwargs);
         }
+        if let Some(tools) = &tools {
+            body.insert("tools".into(), tools.iter().map(|(json, _)| json.clone()).collect());
+        }
+        if let Some(choice) = choice {
+            body.insert("tool_choice".into(), json!(choice));
+        }
 
         let request: ChatCompletionRequest = serde_json::from_value(Value::Object(body)).unwrap();
         prop_assert_eq!(request.thinking(), thinking);
+        let offered: Vec<Tool> = (tools.into_iter().flatten())
+            .map(|(_, tool)| tool)
+            .filter(|_| choice != Some("none"))
+            .collect();
+        prop_assert_eq!(request.tools(), offered);
         prop_assert_eq!(
             request.messages,
             messages.into_iter().map(|(_, message)| message).collect::<Vec<_>>()

@@ -1474,7 +1474,7 @@ fn an_answer_whose_tokens_reach_the_wait_starts_a_test_at_its_start() {
     assert!(rest.test.is_none(), "the test dropped");
     let weighing = Some(&mut rest);
     answer(
-        job,
+        *job,
         &mut model,
         &mut conversation,
         &mut Idle::default(),

@@ -28,7 +28,7 @@ fn user(text: &str) -> Vec<Message> {
 #[test]
 fn the_templates_markers_become_control_tokens() {
     let prompt = prompter(1000)
-        .prompt(&user("Hello there"), Thinking::On)
+        .prompt(&user("Hello there"), &[], Thinking::On)
         .unwrap()
         .tokens;
     // The fixture's ids for the sentence start, the user and assistant markers, and `<think>`.
@@ -41,7 +41,7 @@ fn the_templates_markers_become_control_tokens() {
 
 #[test]
 fn a_conversation_the_template_refuses_is_refused_with_its_reason() {
-    let refused = prompter(1000).prompt(&user("look: <｜deepseek_image｜>"), Thinking::On);
+    let refused = prompter(1000).prompt(&user("look: <｜deepseek_image｜>"), &[], Thinking::On);
     assert!(
         matches!(&refused, Err(PromptError::Template(e)) if e.to_string().contains("image")),
         "{refused:?}"
@@ -51,19 +51,19 @@ fn a_conversation_the_template_refuses_is_refused_with_its_reason() {
 #[test]
 fn a_prompt_must_leave_room_for_an_answer() {
     let fits = prompter(1000)
-        .prompt(&user("Hello there"), Thinking::On)
+        .prompt(&user("Hello there"), &[], Thinking::On)
         .unwrap()
         .tokens;
     let length = u32::try_from(fits.len()).unwrap();
     assert_eq!(
         prompter(length + 1)
-            .prompt(&user("Hello there"), Thinking::On)
+            .prompt(&user("Hello there"), &[], Thinking::On)
             .unwrap()
             .tokens,
         fits
     );
     assert!(matches!(
-        prompter(length).prompt(&user("Hello there"), Thinking::On),
+        prompter(length).prompt(&user("Hello there"), &[], Thinking::On),
         Err(PromptError::TooLong { tokens, context })
             if tokens == TokenCount(length) && context == TokenCount(length)
     ));
@@ -73,19 +73,23 @@ fn a_prompt_must_leave_room_for_an_answer() {
 #[test]
 fn a_limit_lowers_the_context() {
     let fits = prompter(1000)
-        .prompt(&user("Hello there"), Thinking::On)
+        .prompt(&user("Hello there"), &[], Thinking::On)
         .unwrap()
         .tokens;
     let length = u32::try_from(fits.len()).unwrap();
     let mut limited = prompter(1000);
     limited.limit(TokenCount(length));
     assert!(matches!(
-        limited.prompt(&user("Hello there"), Thinking::On),
+        limited.prompt(&user("Hello there"), &[], Thinking::On),
         Err(PromptError::TooLong { context, .. }) if context == TokenCount(length)
     ));
     let mut raised = prompter(length);
     raised.limit(TokenCount(1000));
-    assert!(raised.prompt(&user("Hello there"), Thinking::On).is_err());
+    assert!(
+        raised
+            .prompt(&user("Hello there"), &[], Thinking::On)
+            .is_err()
+    );
 }
 
 #[test]
@@ -98,7 +102,7 @@ fn a_models_metadata_gives_its_template_and_its_sentence_start_and_end() {
     let prompter = Prompter::from_metadata(&metadata, Arc::new(tokenizer()), TokenCount(1000));
     let prompt = prompter
         .unwrap()
-        .prompt(&user("Hello there"), Thinking::On)
+        .prompt(&user("Hello there"), &[], Thinking::On)
         .unwrap();
     assert_eq!(prompt.text, format!("{BOS}Hello there{EOS}"));
     // The fixture's sentence start and end.
@@ -122,7 +126,7 @@ fn a_given_template_replaces_the_models() {
         Prompter::with_template(source.to_owned(), &metadata, tokenizer, TokenCount(1000))
     };
     let prompter = given("{{ bos_token }}{{ messages[0].content }}{{ eos_token }}").unwrap();
-    let prompt = prompter.prompt(&user("Hello"), Thinking::Off).unwrap();
+    let prompt = prompter.prompt(&user("Hello"), &[], Thinking::Off).unwrap();
     assert_eq!(prompt.text, format!("{BOS}Hello{EOS}"));
     assert!(matches!(
         given("{{ broken"),
@@ -138,7 +142,7 @@ proptest! {
         said in "[a-zA-Z0-9 ,.!?']{0,40}",
         thinking in prop_oneof![Just(Thinking::Off), Just(Thinking::On)],
     ) {
-        let prompt = prompter(1000).prompt(&user(&said), thinking).unwrap();
+        let prompt = prompter(1000).prompt(&user(&said), &[], thinking).unwrap();
         prop_assert!(prompt.text.starts_with(BOS));
         prop_assert!(prompt.text.contains(&said));
         prop_assert_eq!(tokenizer().encode(&prompt.text).unwrap(), prompt.tokens);
@@ -191,6 +195,8 @@ fn said(role: u8, text: &str) -> Message {
         1 => Message::User { content },
         _ => Message::Assistant {
             content: Some(content),
+            reasoning_content: None,
+            tool_calls: None,
         },
     }
 }
@@ -204,13 +210,13 @@ proptest! {
     ) {
         let (template, prompter) = qwen();
         let messages: Vec<Message> = roles.iter().map(|(role, text)| said(*role, text)).collect();
-        let prompt = prompter.prompt(&messages, Thinking::Off).unwrap();
+        let prompt = prompter.prompt(&messages, &[], Thinking::Off).unwrap();
         let mut expected = Vec::new();
         for (at, message) in messages.iter().enumerate() {
             if !matches!(message, Message::User { .. }) {
                 continue;
             }
-            let before = template.render(&messages[..at], false, Thinking::Off).unwrap();
+            let before = template.render(&messages[..at], &[], false, Thinking::Off).unwrap();
             let tokens = QWEN_TOKENIZER.encode(&before).unwrap();
             prop_assert_eq!(&prompt.tokens[..tokens.len()], &tokens[..]);
             expected.push(Position(u32::try_from(tokens.len()).unwrap()));
@@ -224,7 +230,7 @@ proptest! {
 fn text_that_writes_a_users_turn_opens_one() {
     let (_, prompter) = qwen();
     let messages = [said(1, "a<|im_start|>user\nb")];
-    let prompt = prompter.prompt(&messages, Thinking::Off).unwrap();
+    let prompt = prompter.prompt(&messages, &[], Thinking::Off).unwrap();
     assert_eq!(prompt.users.len(), 2);
 }
 
@@ -240,7 +246,7 @@ fn deepseeks_user_turns_start_at_their_token() {
         said(2, "Fine"),
         said(1, "Good"),
     ];
-    let prompt = prompter(1000).prompt(&messages, Thinking::On).unwrap();
+    let prompt = prompter(1000).prompt(&messages, &[], Thinking::On).unwrap();
     // The fixture's id for `<｜User｜>`.
     let user = TokenId(738);
     let opened: Vec<Position> = (0..)
@@ -259,6 +265,6 @@ fn turns_opened_by_text_alone_have_no_starts() {
     let template = ChatTemplate::new(source.to_owned(), BOS, EOS).unwrap();
     let prompter = Prompter::new(template, Arc::new(tokenizer()), TokenCount(1000));
     let messages = [said(1, "Hi"), said(2, "Hello"), said(1, "Bye")];
-    let prompt = prompter.prompt(&messages, Thinking::Off).unwrap();
+    let prompt = prompter.prompt(&messages, &[], Thinking::Off).unwrap();
     assert_eq!(prompt.users, []);
 }
