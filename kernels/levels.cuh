@@ -350,6 +350,46 @@ __device__ __forceinline__ float single_product(const typename Levels::Block* w,
     return row_sum(sum, lanes);
 }
 
+// Most tokens a launch of the few-token int8 kernels multiplies.
+constexpr int FEW_TOKENS = 8;
+
+// As `single_product` for `count` int8 rows of `x`, at most FEW_TOKENS, `row_bytes` apart; lanes decode once for all.
+template <typename Levels>
+__device__ __forceinline__ void few_product(const typename Levels::Block* w, const uint8_t* x, size_t row_bytes,
+                                            int rows, int cols, int block, int count, int& row,
+                                            float (&sums)[FEW_TOKENS]) {
+    constexpr int SCALES = 64 / Levels::SCALE;
+    const int lanes = single_lanes(cols), lane = threadIdx.x % lanes;
+    row = (block * Levels::ROWS + threadIdx.x / 32) * (32 / lanes) + threadIdx.x % 32 / lanes;
+    const typename Levels::Block* blocks = w + static_cast<size_t>(row) * (cols / Levels::VALUES);
+#pragma unroll
+    for (int t = 0; t < FEW_TOKENS; ++t) {
+        sums[t] = 0.0f;
+    }
+    // Rows past the matrix's add nothing: every lane reaches the shuffles.
+    for (int col = 64 * lane; row < rows && col < cols; col += 64 * lanes) {
+        int q[16];
+        float d[SCALES], m[SCALES];
+        Levels::decode(blocks, col, q, d, m);
+#pragma unroll
+        for (int t = 0; t < FEW_TOKENS; ++t) {
+            if (t < count) {
+                const uint8_t* token = x + t * row_bytes;
+                const float* x_scales = reinterpret_cast<const float*>(token + cols);
+                int levels[16];
+                token_levels(token, nullptr, false, col, levels);
+                add_decoded<Levels>(q, d, m, levels, col, x_scales, x_scales + cols / 32, sums[t]);
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < FEW_TOKENS; ++t) {
+        if (t < count) {
+            sums[t] = row_sum(sums[t], lanes);
+        }
+    }
+}
+
 // The products of block `block`'s rows with one token's int8 row `x`, as `single_product` gives them, into `out`.
 template <typename Levels>
 __device__ __forceinline__ void single_products(const typename Levels::Block* w, const uint8_t* x, float* out,

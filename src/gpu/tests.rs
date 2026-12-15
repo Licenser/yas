@@ -542,14 +542,16 @@ proptest! {
         }
     }
 
-    /// Matrices of one type and width but any rows, multiplied with one rounded row in one launch,
-    /// each give the floats they give alone: a block runs the single-token kernel on its matrix.
+    /// Matrices of one type and width but any rows, multiplied with a few rounded rows in one
+    /// launch, each give each token the floats they give it alone: a block runs the single-token
+    /// kernel's sums on its matrix for every token.
     #[test]
-    fn matrices_of_any_rows_reading_one_row_together_give_their_own_products(
+    fn matrices_of_any_rows_reading_a_few_rows_together_give_their_own_products(
         architecture in architecture(),
         kind in int8_kind(),
         rows in proptest::collection::vec(1..40_usize, 1..=MOST_MATRICES),
         cols in (1..10_usize).prop_map(|steps| steps * 256),
+        tokens in 1..=FEW_TOKENS,
         seed in any::<u64>(),
     ) {
         let gpu = gpu_of(architecture);
@@ -562,18 +564,21 @@ proptest! {
             })
             .collect();
         let on: Vec<&GpuMatrix> = on.iter().collect();
-        prop_assert!(gpu.multiplies_one_row(&on));
-        let token: Vec<f32> = (0..cols).map(|_| rng.random_range(-1.0..1.0)).collect();
-        let token = gpu.upload(&token).unwrap();
-        let rounded = gpu.rounded_to_int8(&token, cols).unwrap();
-        let mut outs: Vec<Buffer<f32>> = rows.iter().map(|&r| gpu.zeros(r).unwrap()).collect();
+        prop_assert!(gpu.multiplies_one_row(&on, tokens));
+        let all: Vec<f32> = (0..tokens * cols).map(|_| rng.random_range(-1.0..1.0)).collect();
+        let rounded = gpu.rounded_to_int8(&gpu.upload(&all).unwrap(), cols).unwrap();
+        let mut outs: Vec<Buffer<f32>> = rows.iter().map(|&r| gpu.zeros(tokens * r).unwrap()).collect();
         let mut each: Vec<&mut CudaSlice<f32>> = outs.iter_mut().map(|out| &mut **out).collect();
-        gpu.one_row_int8_products(&on, &rounded, &mut each).unwrap();
-        let bits = |b: &CudaSlice<f32>| gpu.download(b).unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        gpu.one_row_int8_products(&on, &rounded, tokens, &mut each).unwrap();
+        let bits = |values: Vec<f32>| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
         for (m, (matrix, got)) in on.iter().zip(&outs).enumerate() {
-            let mut alone = gpu.zeros(matrix.rows()).unwrap();
-            matrix.apply(gpu, &token, &mut alone).unwrap();
-            prop_assert_eq!(bits(got), bits(&alone), "matrix {}", m);
+            let got = gpu.download(got).unwrap();
+            for (t, token) in all.chunks_exact(cols).enumerate() {
+                let mut alone = gpu.zeros(matrix.rows()).unwrap();
+                matrix.apply(gpu, &gpu.upload(token).unwrap(), &mut alone).unwrap();
+                let own = got[t * matrix.rows()..(t + 1) * matrix.rows()].to_vec();
+                prop_assert_eq!(bits(own), bits(gpu.download(&alone).unwrap()), "matrix {} token {}", m, t);
+            }
         }
     }
 

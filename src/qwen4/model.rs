@@ -1017,7 +1017,7 @@ impl<'a> Model<'a> {
         let gpu = self.gpu;
         let on: Option<Vec<&GpuMatrix>> = matrices.iter().map(|w| w.matrix_on(gpu)).collect();
         let single = matrices.first().is_some_and(|w| x.len() == w.cols());
-        let together = (x_rows.zip(on)).filter(|(_, on)| single && gpu.multiplies_one_row(on));
+        let together = (x_rows.zip(on)).filter(|(_, on)| single && gpu.multiplies_one_row(on, 1));
         let mut outs = Vec::with_capacity(N);
         if let Some((rows, on)) = together {
             for matrix in &on {
@@ -1026,7 +1026,7 @@ impl<'a> Model<'a> {
             }
             let mut each: Vec<&mut CudaSlice<f32>> =
                 outs.iter_mut().map(|out| &mut **out).collect();
-            gpu.one_row_int8_products(&on, rows, &mut each)?;
+            gpu.one_row_int8_products(&on, rows, 1, &mut each)?;
         } else {
             for matrix in matrices {
                 outs.push(matrix.apply_on_gpu(gpu, with_rows(x, x_rows))?);

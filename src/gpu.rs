@@ -132,6 +132,7 @@ const INT8_KERNELS: [Int8Names; 12] = [
         grouped_single: c"int8_grouped_iq2_xxs_1",
         picked: c"int8_picked_iq2_xxs_1",
         one_row: c"int8_one_row_iq2_xxs_1",
+        one_row_few: c"int8_one_row_iq2_xxs_8",
         few: c"int8_iq2_xxs_8",
     },
     Int8Names {
@@ -144,6 +145,7 @@ const INT8_KERNELS: [Int8Names; 12] = [
         grouped_single: c"int8_grouped_iq2_xs_1",
         picked: c"int8_picked_iq2_xs_1",
         one_row: c"int8_one_row_iq2_xs_1",
+        one_row_few: c"int8_one_row_iq2_xs_8",
         few: c"int8_iq2_xs_8",
     },
     Int8Names {
@@ -156,6 +158,7 @@ const INT8_KERNELS: [Int8Names; 12] = [
         grouped_single: c"int8_grouped_iq1_m_1",
         picked: c"int8_picked_iq1_m_1",
         one_row: c"int8_one_row_iq1_m_1",
+        one_row_few: c"int8_one_row_iq1_m_8",
         few: c"int8_iq1_m_8",
     },
     Int8Names {
@@ -168,6 +171,7 @@ const INT8_KERNELS: [Int8Names; 12] = [
         grouped_single: c"int8_grouped_q4_k_1",
         picked: c"int8_picked_q4_k_1",
         one_row: c"int8_one_row_q4_k_1",
+        one_row_few: c"int8_one_row_q4_k_8",
         few: c"int8_q4_k_8",
     },
     Int8Names {
@@ -180,6 +184,7 @@ const INT8_KERNELS: [Int8Names; 12] = [
         grouped_single: c"int8_grouped_q5_k_1",
         picked: c"int8_picked_q5_k_1",
         one_row: c"int8_one_row_q5_k_1",
+        one_row_few: c"int8_one_row_q5_k_8",
         few: c"int8_q5_k_8",
     },
     Int8Names {
@@ -192,6 +197,7 @@ const INT8_KERNELS: [Int8Names; 12] = [
         grouped_single: c"int8_grouped_q6_k_1",
         picked: c"int8_picked_q6_k_1",
         one_row: c"int8_one_row_q6_k_1",
+        one_row_few: c"int8_one_row_q6_k_8",
         few: c"int8_q6_k_8",
     },
     Int8Names {
@@ -204,6 +210,7 @@ const INT8_KERNELS: [Int8Names; 12] = [
         grouped_single: c"int8_grouped_q8_0_1",
         picked: c"int8_picked_q8_0_1",
         one_row: c"int8_one_row_q8_0_1",
+        one_row_few: c"int8_one_row_q8_0_8",
         few: c"int8_q8_0_8",
     },
     Int8Names {
@@ -216,6 +223,7 @@ const INT8_KERNELS: [Int8Names; 12] = [
         grouped_single: c"int8_grouped_mxfp4_1",
         picked: c"int8_picked_mxfp4_1",
         one_row: c"int8_one_row_mxfp4_1",
+        one_row_few: c"int8_one_row_mxfp4_8",
         few: c"int8_mxfp4_8",
     },
     Int8Names {
@@ -228,6 +236,7 @@ const INT8_KERNELS: [Int8Names; 12] = [
         grouped_single: c"int8_grouped_iq3_xxs_1",
         picked: c"int8_picked_iq3_xxs_1",
         one_row: c"int8_one_row_iq3_xxs_1",
+        one_row_few: c"int8_one_row_iq3_xxs_8",
         few: c"int8_iq3_xxs_8",
     },
     Int8Names {
@@ -240,6 +249,7 @@ const INT8_KERNELS: [Int8Names; 12] = [
         grouped_single: c"int8_grouped_iq1_s_1",
         picked: c"int8_picked_iq1_s_1",
         one_row: c"int8_one_row_iq1_s_1",
+        one_row_few: c"int8_one_row_iq1_s_8",
         few: c"int8_iq1_s_8",
     },
     Int8Names {
@@ -252,6 +262,7 @@ const INT8_KERNELS: [Int8Names; 12] = [
         grouped_single: c"int8_grouped_iq3_s_1",
         picked: c"int8_picked_iq3_s_1",
         one_row: c"int8_one_row_iq3_s_1",
+        one_row_few: c"int8_one_row_iq3_s_8",
         few: c"int8_iq3_s_8",
     },
     Int8Names {
@@ -264,6 +275,7 @@ const INT8_KERNELS: [Int8Names; 12] = [
         grouped_single: c"int8_grouped_iq2_s_1",
         picked: c"int8_picked_iq2_s_1",
         one_row: c"int8_one_row_iq2_s_1",
+        one_row_few: c"int8_one_row_iq2_s_8",
         few: c"int8_iq2_s_8",
     },
 ];
@@ -279,6 +291,7 @@ struct Int8Names {
     grouped_single: &'static CStr,
     picked: &'static CStr,
     one_row: &'static CStr,
+    one_row_few: &'static CStr,
     few: &'static CStr,
 }
 
@@ -942,6 +955,8 @@ struct Int8Kernels {
     picked_single: (&'static CStr, CudaFunction),
     /// The single-token kernel over matrices of any rows that read one token.
     one_row: (&'static CStr, CudaFunction),
+    /// The kernel over matrices of any rows that read up to [`FEW_TOKENS`] tokens.
+    one_row_few: (&'static CStr, CudaFunction),
     /// The kernel of up to [`FEW_TOKENS`] tokens.
     few: (&'static CStr, CudaFunction),
     /// The kernels of several tokens, where the GPU's module holds them.
@@ -964,6 +979,7 @@ impl Int8Kernels {
                 grouped_single,
                 picked,
                 one_row,
+                one_row_few,
                 few,
             } = *names;
             // A module holds all four tile kernels of a type, or none.
@@ -981,6 +997,7 @@ impl Int8Kernels {
                 grouped_single: (grouped_single, function(grouped_single)?),
                 picked_single: (picked, function(picked)?),
                 one_row: (one_row, function(one_row)?),
+                one_row_few: (one_row_few, function(one_row_few)?),
                 few: (few, function(few)?),
                 tiles: held(module, wide)?.map(tile_kernels).transpose()?,
             })
@@ -1504,19 +1521,21 @@ impl Gpu {
         Ok(())
     }
 
-    /// Whether [`Gpu::one_row_int8_products`] takes `matrices`: up to [`MOST_MATRICES`] of one type
-    /// and width that the GPU multiplies a single token with in int8.
-    pub(crate) fn multiplies_one_row(&self, matrices: &[&GpuMatrix]) -> bool {
+    /// Whether [`Gpu::one_row_int8_products`] takes `matrices` and `tokens` tokens: up to
+    /// [`MOST_MATRICES`] of one type and width that the GPU multiplies a single token with in
+    /// int8, and up to [`FEW_TOKENS`].
+    pub(crate) fn multiplies_one_row(&self, matrices: &[&GpuMatrix], tokens: usize) -> bool {
         let Some(first) = matrices.first() else {
             return false;
         };
-        matrices.len() <= MOST_MATRICES
+        (1..=FEW_TOKENS).contains(&tokens)
+            && matrices.len() <= MOST_MATRICES
             && self.int8_for(first.kind, 1, first.cols()).is_some()
             && (matrices.iter()).all(|m| (m.kind, m.cols) == (first.kind, first.cols))
     }
 
-    /// Multiplies each of `matrices` with the int8 row `rounded` into its own of `outs`: one
-    /// launch.
+    /// Multiplies each of `matrices` with the `tokens` int8 rows of `rounded`, up to
+    /// [`FEW_TOKENS`], into its own of `outs`, a token's products after another's: one launch.
     ///
     /// # Errors
     ///
@@ -1524,22 +1543,26 @@ impl Gpu {
     ///
     /// # Panics
     ///
-    /// When [`Gpu::multiplies_one_row`] refuses `matrices`, `rounded` does not hold their row, or
+    /// When [`Gpu::multiplies_one_row`] refuses `matrices`, `rounded` does not hold their rows, or
     /// an output does not hold its matrix's products.
     pub(crate) fn one_row_int8_products(
         &self,
         matrices: &[&GpuMatrix],
         rounded: &CudaSlice<u8>,
+        tokens: usize,
         outs: &mut [&mut CudaSlice<f32>],
     ) -> Result<(), GpuError> {
         assert!(
-            self.multiplies_one_row(matrices),
-            "int8 matrices of one type and width"
+            self.multiplies_one_row(matrices, tokens),
+            "int8 matrices of one type and width, and a few tokens"
         );
         assert_eq!(matrices.len(), outs.len(), "an output for each matrix");
         let first = matrices[0];
         let cols = first.cols();
-        assert!(rounded.len() >= int8_row_bytes(cols), "an int8 row");
+        assert!(
+            rounded.len() >= tokens * int8_row_bytes(cols),
+            "an int8 row a token"
+        );
         let mut table = OneRow {
             at: [0; MOST_MATRICES],
             out: [0; MOST_MATRICES],
@@ -1549,7 +1572,7 @@ impl Gpu {
         let mut blocks = 0;
         let mut held = Vec::with_capacity(2 * matrices.len());
         for (m, (matrix, out)) in matrices.iter().zip(outs.iter_mut()).enumerate() {
-            assert_eq!(out.len(), matrix.rows(), "the matrix's products");
+            assert_eq!(out.len(), tokens * matrix.rows(), "the matrix's products");
             let (base, read) = matrix.memory.device_ptr(&self.stream);
             let (at, written) = out.device_ptr_mut(&self.stream);
             table.at[m] = base + matrix.at.start as u64;
@@ -1560,19 +1583,27 @@ impl Gpu {
             held.extend([read, written]);
         }
         let kernels = (self.int8_for(first.kind, 1, cols)).expect("checked above");
-        let (name, function) = &kernels.one_row;
+        let (name, function) = if tokens == 1 {
+            &kernels.one_row
+        } else {
+            &kernels.one_row_few
+        };
         let config = LaunchConfig {
             grid_dim: (blocks, 1, 1),
             block_dim: (single_int8_rows(first.kind) * 32, 1, 1),
             shared_mem_bytes: 0,
         };
+        let count = i32::try_from(tokens).expect("a few tokens fit in i32");
         let mut launch = self.stream.launch_builder(function);
         launch.arg(&table).arg(rounded).arg(&first.cols);
+        if tokens > 1 {
+            launch.arg(&count);
+        }
         let bytes = matrices.iter().map(|m| m.at.len()).sum();
         self.timed(name, bytes, || {
             // SAFETY: each block reads its matrix, `rows` rows of `cols` values of their type, and
-            // the int8 row of `rounded`, and writes its rows of its matrix's output, as long as the
-            // matrix's rows.
+            // the tokens' int8 rows of `rounded`, and writes its rows of its matrix's output for
+            // each token, which holds the matrix's rows a token.
             unsafe { launch.launch(config) }?;
             Ok(())
         })?;
