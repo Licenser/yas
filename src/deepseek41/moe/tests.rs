@@ -1,6 +1,7 @@
 use super::{
-    Choice, Expert, ExpertBonus, ExpertId, KEPT_PICKS, Moe, MoveError, Pick, Picks, Prefetched,
-    Router, Routes, SINGLE, Spare, Steps, Streamed, picks, prefetch_layers, score, together_on,
+    Choice, Expert, ExpertBonus, ExpertId, KEPT_PICKS, Moe, MoveError, Pick, Picked, Picks,
+    Prefetched, Router, Routes, SINGLE, Spare, Steps, Streamed, picks, prefetch_layers, score,
+    together_on,
 };
 use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::fixture::{Reference, assert_close, onto};
@@ -742,7 +743,7 @@ fn experts_copied_over_another_copy_run_as_held_on_the_gpu() {
     let (want, picked) = kept.apply_on_gpu(&kernels, &x, None).unwrap();
     let want = GPU.download(&want).unwrap();
     // A picked expert goes over a second copy of the one after it.
-    let promoted = picked[0];
+    let promoted = picked[0].expert;
     let other = ExpertId((promoted.0 + 1) % moe.experts.len());
     let rest: Vec<ExpertId> = moe.streamed(&GPU).filter(|&id| id != promoted).collect();
     let bytes: usize = (moe.experts.iter())
@@ -1364,8 +1365,13 @@ fn a_steered_layer_runs_the_picks_steered_to_its_gpu() {
             *sum += output;
         }
     }
-    let mut sorted: Vec<ExpertId> = steered.iter().map(|choice| choice.expert).collect();
-    sorted.sort_unstable();
+    let mut sorted: Vec<Picked> = (steered.iter().map(|choice| choice.expert))
+        .map(|expert| Picked {
+            expert,
+            tokens: Picks(1),
+        })
+        .collect();
+    sorted.sort_unstable_by_key(|picked| picked.expert);
     for (mut moe, ahead, what) in [(held, None, "held"), (copied, Some(&ahead), "copied")] {
         let streamed = || {
             let routed = None;

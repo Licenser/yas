@@ -34,6 +34,13 @@ pub struct ExpertId(pub usize);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Picks(pub u32);
 
+/// An expert a pass picked, and how many of the pass's tokens did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Picked {
+    pub expert: ExpertId,
+    pub tokens: Picks,
+}
+
 /// The picks a pick of a single token counts as: its experts off the GPUs run on the host.
 pub(crate) const SINGLE: Picks = Picks(16);
 
@@ -1140,8 +1147,8 @@ impl<'a> Moe<'a> {
     }
 
     /// [`Moe::apply`] for the tokens of `x` on the GPU of `kernels`; gives their outputs there and
-    /// the experts they picked. The routed experts held there run there, queued before the host
-    /// runs the others.
+    /// the experts they picked, each with how many of them did. The routed experts held there run
+    /// there, queued before the host runs the others.
     ///
     /// # Errors
     ///
@@ -1155,7 +1162,7 @@ impl<'a> Moe<'a> {
         kernels: &Kernels,
         x: &CudaSlice<f32>,
         streamed: Option<Streamed>,
-    ) -> Result<(Buffer<f32>, Vec<ExpertId>), GpuError> {
+    ) -> Result<(Buffer<f32>, Vec<Picked>), GpuError> {
         let early = self.start_on_gpu(kernels, x)?;
         self.finish_on_gpu(kernels, x, early, streamed)
     }
@@ -1214,7 +1221,7 @@ impl<'a> Moe<'a> {
         x: &CudaSlice<f32>,
         early: Early,
         streamed: Option<Streamed>,
-    ) -> Result<(Buffer<f32>, Vec<ExpertId>), GpuError> {
+    ) -> Result<(Buffer<f32>, Vec<Picked>), GpuError> {
         let gpu = kernels.gpu;
         let dim = self.router.project.cols();
         let tokens = x.len() / dim;
@@ -1226,7 +1233,10 @@ impl<'a> Moe<'a> {
         } = early;
         let rounded = rounded.as_deref();
         let picks = self.counted(&self.choices(routing, gpu, streamed.as_ref())?);
-        let picked = (picks.chunk_by(|a, b| a.0 == b.0)).map(|group| group[0].0);
+        let picked = (picks.chunk_by(|a, b| a.0 == b.0)).map(|group| Picked {
+            expert: group[0].0,
+            tokens: Picks(u32::try_from(group.len()).unwrap_or(u32::MAX)),
+        });
         let picked = picked.collect();
         let (ahead, routed) = match streamed {
             Some(Streamed {

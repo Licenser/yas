@@ -17,7 +17,7 @@ use crate::weights::Weights;
 use crate::weights::plan::{Placed, Plan, Planned, Readers};
 use proptest::collection::{btree_set, vec};
 use proptest::prelude::*;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::LazyLock;
 
 /// The reference's tokens.
@@ -1224,12 +1224,12 @@ proptest! {
         }
     }
 
-    /// A pick of an expert not kept takes the place of a kept copy only when it missed within
-    /// [`MISSES_WITHIN`] passes before, and then of the least recently used copy of its sizes; the
-    /// copies kept stay as many.
+    /// A pick of an expert not kept takes the place of a kept copy only when several tokens picked
+    /// it or it missed within [`MISSES_WITHIN`] passes before, and then of the least recently used
+    /// copy of its sizes; the copies kept stay as many.
     #[test]
     fn missed_experts_take_the_place_of_the_least_recently_used_copy_of_their_sizes(
-        passes in vec(vec((0_usize..3, 0_usize..10), 0..6), 1..80),
+        passes in vec(vec((0_usize..3, 0_usize..10, 1_u32..4), 0..6), 1..80),
     ) {
         let sizes = |(layer, _): (usize, ExpertId)| [Bytes(1 + layer % 2), Bytes(2), Bytes(3)];
         // Each layer's first four experts are kept, the first hottest.
@@ -1245,11 +1245,11 @@ proptest! {
                 recency.arrived(expert);
                 used.insert(expert, pass);
             }
-            let picks: BTreeSet<(usize, ExpertId)> =
-                picks.into_iter().map(|(layer, e)| (layer, ExpertId(e))).collect();
-            for expert in picks {
-                let taken = (recency.picked(expert)).then(|| recency.place(expert, sizes(expert)));
-                let taken = taken.flatten();
+            let picks: BTreeMap<(usize, ExpertId), u32> =
+                picks.into_iter().map(|(layer, e, tokens)| ((layer, ExpertId(e)), tokens)).collect();
+            for (expert, tokens) in picks {
+                let wanted = recency.picked(expert, Picks(tokens));
+                let taken = wanted.and_then(|_| recency.place(expert, sizes(expert)));
                 if let Some(at) = used.get_mut(&expert) {
                     *at = pass;
                     prop_assert_eq!(taken, None);
@@ -1259,8 +1259,9 @@ proptest! {
                     prop_assert_eq!(taken, None);
                     continue;
                 }
-                let within = i64::try_from(MISSES_WITHIN).unwrap();
+                let within = i64::from(MISSES_WITHIN);
                 let again = missed.insert(expert, pass).is_some_and(|last| pass - last <= within);
+                let again = again || tokens > 1;
                 let oldest = (used.iter())
                     .filter(|&(&k, _)| sizes(k) == sizes(expert))
                     .map(|(_, &at)| at)
@@ -1278,6 +1279,81 @@ proptest! {
             prop_assert_eq!(used.len() + arriving.len(), hottest.len());
         }
     }
+
+    /// Of two experts that miss, the one whose picks are more or later, all else the same, weighs
+    /// more.
+    #[test]
+    fn experts_picked_more_or_later_weigh_more(
+        picks in vec(0_u32..8, 1..40),
+        at in any::<prop::sample::Index>(),
+    ) {
+        let weight = |picks: &[u32]| {
+            let mut recency = Recency::new([]);
+            let mut weight = 0.0;
+            for &tokens in picks.iter().chain([&2]) {
+                recency.next();
+                if tokens > 0 {
+                    weight = recency.picked((0, ExpertId(0)), Picks(tokens)).unwrap_or(0.0);
+                }
+            }
+            weight
+        };
+        let at = at.index(picks.len());
+        let mut more = picks.clone();
+        more[at] += 1;
+        prop_assert!(weight(&more) > weight(&picks));
+        if at + 1 < picks.len() && picks[at] > 0 {
+            let mut later = picks.clone();
+            later[at] -= 1;
+            later[at + 1] += 1;
+            prop_assert!(weight(&later) > weight(&picks));
+        }
+    }
+}
+
+/// Passes of a few tokens make kept copies and replace them by the experts they miss, and each
+/// gives the reference's logits.
+#[test]
+fn passes_of_a_few_tokens_replace_kept_copies() {
+    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    let experts = config.moe.experts;
+    // The profile's hottest experts are kept first, whichever the tokens pick.
+    let profile = profile_by(&config, |_, e| 1 << (experts - 1 - e));
+    let gpus = std::slice::from_ref(&gpu);
+    let readers = Readers::default();
+    // A pass long enough to keep memory for copies, and no room for experts beside it.
+    let pass = TokenCount(u32::try_from(PREFETCH_TOKENS).unwrap());
+    let (profile, room) = (Some(&profile), Bytes(0));
+    let model = Model::load_within(
+        tiny.gguf(),
+        config,
+        gpus,
+        readers.into(),
+        pass,
+        profile,
+        room,
+    );
+    let model = model.unwrap();
+    let reference = Reference::open("model.gguf");
+    let (tokens, want) = (tokens(&reference), reference.floats("model.logits"));
+    let kept = || -> BTreeSet<(usize, ExpertId)> {
+        let copies = model.on_gpu.as_ref().unwrap().copies.lock().unwrap();
+        let kept = copies.kept.as_ref().expect("kept copies");
+        kept.recency.kept.keys().copied().collect()
+    };
+    // The first pass starts the copies, which later passes replace.
+    logits(&model, &tokens[..4], &[4]);
+    let first = kept();
+    let chunks = [4; TOKENS / 4];
+    for _ in 0..2 {
+        let got = logits(&model, &tokens, &chunks);
+        assert_close(&got, &ends(&want, &chunks), 4e-6, "few tokens a pass");
+    }
+    let then = kept();
+    assert_eq!(then.len(), first.len());
+    assert_ne!(then, first);
 }
 
 proptest! {
