@@ -9,7 +9,7 @@ use std::collections::HashSet;
 
 /// The ids of a draft head's rows: the first `first` ids, then each id past them that a sequence
 /// has read, once, in the order first read.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct HeadIds {
     first: usize,
     later: Vec<TokenId>,

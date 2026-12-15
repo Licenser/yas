@@ -13,7 +13,7 @@ pub const DEFAULT: &str = "fixed:1";
 pub const SURE_MOST: usize = 1;
 
 /// A sequence decoded with the next-token layer's drafts.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Drafting {
     /// The positions a sequence holds at most.
     context: TokenCount,
@@ -25,7 +25,7 @@ pub struct Drafting {
 
 /// A step's pass: where it started, the tokens it read, the logits after each, and how many of
 /// them the sampler took.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Ahead {
     at: Position,
     fed: Vec<TokenId>,

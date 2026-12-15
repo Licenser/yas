@@ -18,6 +18,32 @@ pub enum Sequence {
     Qwen4(qwen4::model::Sequence),
 }
 
+/// A sequence copied to host memory, with its marks, to go on with later.
+pub enum Saved {
+    DeepSeek(deepseek41::model::Saved),
+    Qwen4(qwen4::model::Saved),
+}
+
+impl Saved {
+    /// Where the sequence can go back to, earliest first.
+    #[must_use]
+    pub fn marks(&self) -> Vec<Position> {
+        match self {
+            Self::DeepSeek(saved) => saved.marks(),
+            Self::Qwen4(saved) => saved.marks(),
+        }
+    }
+
+    /// Host memory it takes.
+    #[must_use]
+    pub fn bytes(&self) -> Bytes {
+        match self {
+            Self::DeepSeek(saved) => saved.bytes(),
+            Self::Qwen4(saved) => saved.bytes(),
+        }
+    }
+}
+
 impl Model<'_> {
     /// A sequence that holds no tokens yet.
     #[must_use]
@@ -126,6 +152,44 @@ impl Model<'_> {
             (Self::Qwen4(model), Sequence::Qwen4(sequence)) => model.room(sequence, tokens),
             _ => panic!("a sequence of another model"),
         }
+    }
+
+    /// A copy of `sequence` in host memory, with its marks.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot copy it.
+    ///
+    /// # Panics
+    ///
+    /// When `sequence` is of another model.
+    pub fn save(&self, sequence: &Sequence) -> Result<Saved, GpuError> {
+        Ok(match (self, sequence) {
+            (Self::DeepSeek(model), Sequence::DeepSeek(sequence)) => {
+                Saved::DeepSeek(model.save(sequence)?)
+            }
+            (Self::Qwen4(model), Sequence::Qwen4(sequence)) => Saved::Qwen4(model.save(sequence)?),
+            _ => panic!("a sequence of another model"),
+        })
+    }
+
+    /// The sequence `saved` holds, back where the model runs it.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or take it.
+    ///
+    /// # Panics
+    ///
+    /// When `saved` is of another model.
+    pub fn restore(&self, saved: &Saved) -> Result<Sequence, GpuError> {
+        Ok(match (self, saved) {
+            (Self::DeepSeek(model), Saved::DeepSeek(saved)) => {
+                Sequence::DeepSeek(model.restore(saved)?)
+            }
+            (Self::Qwen4(model), Saved::Qwen4(saved)) => Sequence::Qwen4(model.restore(saved)?),
+            _ => panic!("a sequence of another model"),
+        })
     }
 
     /// How many marks a sequence keeps, its latest.

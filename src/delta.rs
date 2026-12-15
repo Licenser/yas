@@ -109,6 +109,21 @@ pub struct DeltaWeights {
     pub norm: Buffer<f32>,
 }
 
+/// A sequence's state at one layer, in host memory.
+#[derive(Clone, Debug)]
+pub struct SavedDelta {
+    history: Vec<f32>,
+    recurrent: Vec<f32>,
+}
+
+impl SavedDelta {
+    /// Host memory it takes.
+    #[must_use]
+    pub fn bytes(&self) -> Bytes {
+        Bytes((self.history.len() + self.recurrent.len()) * size_of::<f32>())
+    }
+}
+
 /// A sequence's state at one layer, in GPU memory that outlasts passes.
 #[derive(Debug)]
 pub struct DeltaState {
@@ -265,6 +280,31 @@ impl<'g> Delta<'g> {
             .recurrent
             .slice(step * recurrent..(step + 1) * recurrent);
         gpu.copy_into(&from, &mut state.recurrent.slice_mut(..))
+    }
+
+    /// A copy of `state` in host memory.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot copy it.
+    pub fn save(&self, state: &DeltaState) -> Result<SavedDelta, GpuError> {
+        Ok(SavedDelta {
+            history: self.gpu.download(&state.history)?,
+            recurrent: self.gpu.download(&state.recurrent)?,
+        })
+    }
+
+    /// The state `saved` holds, on the GPU.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or take it.
+    pub fn restore(&self, saved: &SavedDelta) -> Result<DeltaState, GpuError> {
+        let gpu = self.gpu;
+        Ok(DeltaState {
+            history: gpu.lasting_upload(&saved.history, saved.history.len())?,
+            recurrent: gpu.lasting_upload(&saved.recurrent, saved.recurrent.len())?,
+        })
     }
 
     /// Copies `from` into `to`, behind the work queued so far.

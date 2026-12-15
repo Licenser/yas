@@ -5,7 +5,7 @@
 mod tests;
 
 use super::{Attention, Memory, Window};
-use crate::deepseek41::compressor::{Compressor, GpuPending, GpuRecent};
+use crate::deepseek41::compressor::{Compressor, GpuPending, GpuRecent, SavedPending};
 use crate::deepseek41::config::{self, AttentionSizes, Config};
 use crate::deepseek41::indexer::GpuLists;
 use crate::deepseek41::kernels::{
@@ -72,6 +72,60 @@ struct MarkedRows {
     keys: usize,
     index_keys: usize,
     pending: GpuPending,
+}
+
+/// A sequence's keys on a GPU, copied to host memory: each layer's ring, and what each compressing
+/// layer has written.
+#[derive(Clone, Debug)]
+pub(super) struct SavedKeys {
+    rings: Vec<Vec<f32>>,
+    compressed: Vec<Option<SavedCompressed>>,
+}
+
+/// A compressing layer's rows, copied to host memory.
+#[derive(Clone, Debug)]
+struct SavedCompressed {
+    keys: SavedRows,
+    index_keys: Vec<f32>,
+    pending: SavedPending,
+}
+
+/// Keys attention reads, copied to host memory in their form.
+#[derive(Clone, Debug)]
+enum SavedRows {
+    Floats(Vec<f32>),
+    Halves(Vec<u16>),
+}
+
+/// A mark of keys on a GPU, copied to host memory.
+#[derive(Clone, Debug)]
+pub(super) struct SavedGpuMark {
+    rings: Vec<f32>,
+    compressed: Vec<Option<(usize, usize, SavedPending)>>,
+}
+
+impl SavedKeys {
+    /// Host memory they take.
+    pub(super) fn bytes(&self) -> usize {
+        let rings: usize = self.rings.iter().map(Vec::len).sum();
+        let layer = |layer: &SavedCompressed| {
+            let keys = match &layer.keys {
+                SavedRows::Floats(keys) => keys.len() * size_of::<f32>(),
+                SavedRows::Halves(keys) => keys.len() * size_of::<u16>(),
+            };
+            keys + layer.index_keys.len() * size_of::<f32>() + layer.pending.bytes()
+        };
+        let compressed: usize = self.compressed.iter().flatten().map(layer).sum();
+        rings * size_of::<f32>() + compressed
+    }
+}
+
+impl SavedGpuMark {
+    /// Host memory it takes.
+    pub(super) fn bytes(&self) -> usize {
+        let pending = self.compressed.iter().flatten().map(|(_, _, p)| p.bytes());
+        self.rings.len() * size_of::<f32>() + pending.sum::<usize>()
+    }
 }
 
 /// Values a row buffer grows by at the least.
@@ -151,6 +205,19 @@ impl<T: DeviceRepr + ValidAsZeroBits> Rows<T> {
     #[cfg(test)]
     fn held(&self) -> (usize, usize, usize) {
         (self.len, self.rows.len(), size_of::<T>())
+    }
+
+    /// A copy of the values the rows hold, in host memory.
+    fn save(&self, gpu: &Gpu) -> Result<Vec<T>, GpuError> {
+        gpu.download_first(&self.rows, self.len)
+    }
+
+    /// Rows on `gpu` that hold `values`, with room for more as rows grown to them have.
+    fn restore(gpu: &Gpu, values: &[T]) -> Result<Self, GpuError> {
+        Ok(Self {
+            rows: gpu.lasting_upload(values, room_for(values.len()))?,
+            len: values.len(),
+        })
     }
 }
 
@@ -354,6 +421,48 @@ impl GpuKeys {
         Ok(true)
     }
 
+    /// A copy of the keys in host memory.
+    pub(super) fn save(&self, gpu: &Gpu) -> Result<SavedKeys, GpuError> {
+        let layer = |layer: &Compressed| {
+            Ok(SavedCompressed {
+                keys: match &layer.keys {
+                    Keys::Floats(rows) => SavedRows::Floats(rows.save(gpu)?),
+                    Keys::Halves(rows) => SavedRows::Halves(rows.save(gpu)?),
+                },
+                index_keys: layer.index_keys.save(gpu)?,
+                pending: layer.pending.save(gpu)?,
+            })
+        };
+        Ok(SavedKeys {
+            rings: (self.rings.iter().map(|ring| gpu.download(ring))).collect::<Result<_, _>>()?,
+            compressed: (self.compressed.iter())
+                .map(|held| held.as_ref().map(layer).transpose())
+                .collect::<Result<_, GpuError>>()?,
+        })
+    }
+
+    /// The keys `saved` holds, on `gpu`.
+    pub(super) fn restore(gpu: &Gpu, saved: &SavedKeys) -> Result<Self, GpuError> {
+        let layer = |layer: &SavedCompressed| {
+            Ok(Compressed {
+                keys: match &layer.keys {
+                    SavedRows::Floats(keys) => Keys::Floats(Rows::restore(gpu, keys)?),
+                    SavedRows::Halves(keys) => Keys::Halves(Rows::restore(gpu, keys)?),
+                },
+                index_keys: Rows::restore(gpu, &layer.index_keys)?,
+                pending: GpuPending::restore(gpu, &layer.pending)?,
+                recent: None,
+            })
+        };
+        let ring = |ring: &Vec<f32>| gpu.lasting_upload(ring, ring.len());
+        Ok(Self {
+            rings: saved.rings.iter().map(ring).collect::<Result<_, _>>()?,
+            compressed: (saved.compressed.iter())
+                .map(|held| held.as_ref().map(layer).transpose())
+                .collect::<Result<_, GpuError>>()?,
+        })
+    }
+
     /// Takes the keys back to `mark`, which they have grown from.
     pub(super) fn rewind(&mut self, gpu: &Gpu, mark: &GpuMark) -> Result<(), GpuError> {
         let mut start = 0;
@@ -373,6 +482,37 @@ impl GpuKeys {
             }
         }
         Ok(())
+    }
+}
+
+impl GpuMark {
+    /// A copy of the mark in host memory.
+    pub(super) fn save(&self, gpu: &Gpu) -> Result<SavedGpuMark, GpuError> {
+        let layer =
+            |layer: &MarkedRows| Ok((layer.keys, layer.index_keys, layer.pending.save(gpu)?));
+        Ok(SavedGpuMark {
+            rings: gpu.download(&self.rings)?,
+            compressed: (self.compressed.iter())
+                .map(|held| held.as_ref().map(layer).transpose())
+                .collect::<Result<_, GpuError>>()?,
+        })
+    }
+
+    /// The mark `saved` holds, on `gpu`.
+    pub(super) fn restore(gpu: &Gpu, saved: &SavedGpuMark) -> Result<Self, GpuError> {
+        let layer = |(keys, index_keys, pending): &(usize, usize, SavedPending)| {
+            Ok(MarkedRows {
+                keys: *keys,
+                index_keys: *index_keys,
+                pending: GpuPending::restore(gpu, pending)?,
+            })
+        };
+        Ok(Self {
+            rings: gpu.lasting_upload(&saved.rings, saved.rings.len())?,
+            compressed: (saved.compressed.iter())
+                .map(|held| held.as_ref().map(layer).transpose())
+                .collect::<Result<_, GpuError>>()?,
+        })
     }
 }
 

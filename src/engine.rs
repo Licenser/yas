@@ -11,7 +11,7 @@ use crate::deepseek41::moe::Picks;
 use crate::deepseek41::profile::{Profile, ProfileError};
 use crate::generate::{self, Answered, Span};
 use crate::gpu::Bytes;
-use crate::model::{Model, Sequence};
+use crate::model::{Model, Saved, Sequence};
 use crate::openai::{ChatCompletionRequest, FinishReason, ModelId};
 use crate::prompt::{PromptError, Prompter};
 use crate::qwen4;
@@ -35,11 +35,13 @@ pub struct QueueDepth(pub usize);
 pub struct Slots(pub NonZeroUsize);
 
 /// What the engine holds: up to `context` tokens a conversation, prompt and answer together, in up
-/// to `slots` conversations on the GPU.
+/// to `slots` conversations on the GPU, and conversations that left the GPU in up to `saved` of
+/// host memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Holding {
     pub context: TokenCount,
     pub slots: Slots,
+    pub saved: Bytes,
 }
 
 /// What the engine produces for a job, in order: reasoning and text, then one `Finish`.
@@ -353,9 +355,10 @@ impl Spacing {
     }
 }
 
-/// The conversation the engine answered last, as the model holds it.
-struct Conversation<'d, 'a> {
-    sequence: Sequence,
+/// A conversation the engine answers in, as the model holds it: its sequence where the model runs
+/// it, or saved to host memory.
+struct Conversation<'d, 'a, S = Sequence> {
+    sequence: S,
     /// A drafter and what decodes the answers with its drafts, when one does.
     drafts: Option<(&'d Drafter<'a>, Drafting)>,
     /// What decodes the answers with the drafts of the model's own next-token layer, when it
@@ -483,48 +486,6 @@ impl<'d, 'a> Conversation<'d, 'a> {
         (TokenCount(u32::try_from(read).unwrap_or(u32::MAX)), marks)
     }
 
-    /// How many tokens the sequence has read as `prompt` starts.
-    fn shared(&self, prompt: &[TokenId]) -> usize {
-        (self.read.iter().zip(prompt))
-            .take_while(|(read, token)| read == token)
-            .count()
-    }
-
-    /// Where the sequence goes back to for `prompt`, which shares `shared` tokens with it: the
-    /// prompt's end where its logits are kept, else the last token it shares short of its end;
-    /// `None` when the prompt goes on after all it has read.
-    fn reach(&self, prompt: &[TokenId], shared: usize) -> Option<Position> {
-        if shared < self.read.len() || shared == prompt.len() {
-            let end = position(prompt.len());
-            let whole = shared == prompt.len() && self.marked.iter().any(|(at, _)| *at == end);
-            // A prompt whose end has no logits kept leaves a token to read.
-            let last = position(shared.min(prompt.len().saturating_sub(1)));
-            Some(if whole { end } else { last })
-        } else {
-            None
-        }
-    }
-
-    /// What the conversation offers `prompt`: the tokens [`Conversation::resume`] would keep of
-    /// it in `model`, those it holds, and whether the prompt goes on in it, sharing all in front of
-    /// the last user turn of the prompt before and that turn's start.
-    fn offer(&self, prompt: &[TokenId], model: &Model) -> Offer {
-        let shared = self.shared(prompt);
-        let keeps = match self.reach(prompt, shared) {
-            None => self.read.len(),
-            Some(to) => (model.marks(&self.sequence).into_iter().rev())
-                .find(|at| *at <= to)
-                .map_or(0, |at| at.0 as usize),
-        };
-        // A last turn at the very start tells no conversation from another.
-        let start = self.last_user.map_or(0, |start| start.0 as usize);
-        Offer {
-            keeps,
-            holds: self.read.len(),
-            continues: start > 0 && start < shared,
-        }
-    }
-
     /// Feeds `tokens` to the sequence in `model` and gives the logits after the last of them, or
     /// of no tokens those kept at its end. It marks the sequence at the places of `marks` among
     /// the tokens: in front of user turns and of a trailer, the tokens in front of each read in a
@@ -643,6 +604,80 @@ impl<'d, 'a> Conversation<'d, 'a> {
         let theirs = self.drafts.as_ref().map(|(_, drafting)| drafting.counts());
         let own = self.own.as_ref().map(qwen4::draft::Drafting::counts);
         theirs.or(own).unwrap_or_default()
+    }
+}
+
+impl<'d, 'a, S> Conversation<'d, 'a, S> {
+    /// The conversation with `sequence` in place of its own.
+    fn with<T>(self, sequence: T) -> Conversation<'d, 'a, T> {
+        Conversation {
+            sequence,
+            drafts: self.drafts,
+            own: self.own,
+            read: self.read,
+            marked: self.marked,
+            trailer: self.trailer,
+            last_user: self.last_user,
+            replaces: self.replaces,
+            spacing: self.spacing,
+        }
+    }
+
+    /// A copy of the conversation with `sequence` as its sequence.
+    fn copied<T>(&self, sequence: T) -> Conversation<'d, 'a, T> {
+        Conversation {
+            sequence,
+            drafts: self.drafts.clone(),
+            own: self.own.clone(),
+            read: self.read.clone(),
+            marked: self.marked.clone(),
+            trailer: self.trailer,
+            last_user: self.last_user,
+            replaces: self.replaces,
+            spacing: self.spacing,
+        }
+    }
+
+    /// How many tokens the sequence has read as `prompt` starts.
+    fn shared(&self, prompt: &[TokenId]) -> usize {
+        (self.read.iter().zip(prompt))
+            .take_while(|(read, token)| read == token)
+            .count()
+    }
+
+    /// Where the sequence goes back to for `prompt`, which shares `shared` tokens with it: the
+    /// prompt's end where its logits are kept, else the last token it shares short of its end;
+    /// `None` when the prompt goes on after all it has read.
+    fn reach(&self, prompt: &[TokenId], shared: usize) -> Option<Position> {
+        if shared < self.read.len() || shared == prompt.len() {
+            let end = position(prompt.len());
+            let whole = shared == prompt.len() && self.marked.iter().any(|(at, _)| *at == end);
+            // A prompt whose end has no logits kept leaves a token to read.
+            let last = position(shared.min(prompt.len().saturating_sub(1)));
+            Some(if whole { end } else { last })
+        } else {
+            None
+        }
+    }
+
+    /// What the conversation offers `prompt`, its sequence marked at `marks`: the tokens
+    /// [`Conversation::resume`] would keep of it, those it holds, and whether the prompt goes on in
+    /// it, sharing all in front of the last user turn of the prompt before and that turn's start.
+    fn offer(&self, prompt: &[TokenId], marks: &[Position]) -> Offer {
+        let shared = self.shared(prompt);
+        let keeps = match self.reach(prompt, shared) {
+            None => self.read.len(),
+            Some(to) => (marks.iter().rev())
+                .find(|at| **at <= to)
+                .map_or(0, |at| at.0 as usize),
+        };
+        // A last turn at the very start tells no conversation from another.
+        let start = self.last_user.map_or(0, |start| start.0 as usize);
+        Offer {
+            keeps,
+            holds: self.read.len(),
+            continues: start > 0 && start < shared,
+        }
     }
 }
 
@@ -854,32 +889,42 @@ struct Offer {
     continues: bool,
 }
 
+impl Offer {
+    /// Whether the prompt goes on in the conversation, or keeps at least half of what it holds.
+    fn home(self) -> bool {
+        self.continues || self.keeps * 2 >= self.holds
+    }
+}
+
 /// The kept conversation a prompt goes to, by their `offers`, least recently used first, with
 /// `slots` conversations on the GPU at most; `None` for a new one in a free slot. Of those it
 /// continues or keeps at least half of, the one that keeps the most; else a free slot; else the
 /// one that keeps the most, or the least recently used.
 fn chosen(offers: &[Offer], slots: usize) -> Option<usize> {
-    let home = |offer: &Offer| offer.continues || offer.keeps * 2 >= offer.holds;
-    // The latest of those that keep as much: the most recently used.
-    let most = |homes: bool| {
-        (offers.iter().enumerate())
-            .filter(|(_, offer)| !homes || home(offer))
-            .max_by_key(|(_, offer)| offer.keeps)
-    };
-    if let Some((index, _)) = most(true) {
+    if let Some(index) = best(offers) {
         return Some(index);
     }
     if offers.len() < slots {
         return None;
     }
-    match most(false) {
+    // The latest of those that keep as much: the most recently used.
+    let most = (offers.iter().enumerate()).max_by_key(|(_, offer)| offer.keeps);
+    match most {
         Some((index, offer)) if offer.keeps > 0 => Some(index),
         _ => Some(0),
     }
 }
 
-/// How many of the least recently used of conversations that hold `held` GPU memory each, least
-/// recently used first, leave the GPU so the others hold at most `room`.
+/// Of `offers`, least recently used first, the latest of the homes that keep the most.
+fn best(offers: &[Offer]) -> Option<usize> {
+    (offers.iter().enumerate())
+        .filter(|(_, offer)| offer.home())
+        .max_by_key(|(_, offer)| offer.keeps)
+        .map(|(index, _)| index)
+}
+
+/// How many of the least recently used of conversations that hold `held` memory each, least
+/// recently used first, leave so the others hold at most `room`.
 fn leaving(held: &[Bytes], room: Bytes) -> usize {
     let mut holding: usize = held.iter().map(|bytes| bytes.0).sum();
     let mut leave = 0;
@@ -893,50 +938,133 @@ fn leaving(held: &[Bytes], room: Bytes) -> usize {
     leave
 }
 
-/// The conversations the GPU keeps beside the one the engine answers in, least recently used
-/// first, each with the GPU memory it holds.
+/// The conversations the engine keeps beside the one it answers in, each least recently used
+/// first: those on the GPU with the GPU memory each holds, and those saved to host memory, in up
+/// to `room` of it, with the host memory each takes.
 #[derive(Default)]
-struct Idle<'d, 'a>(Vec<(Conversation<'d, 'a>, Bytes)>);
+struct Idle<'d, 'a> {
+    gpu: Vec<(Conversation<'d, 'a>, Bytes)>,
+    host: Vec<(Conversation<'d, 'a, Saved>, Bytes)>,
+    room: Bytes,
+}
 
 impl<'d, 'a> Idle<'d, 'a> {
+    /// No conversations yet, those that leave the GPU saved in up to `room` of host memory.
+    fn new(room: Bytes) -> Self {
+        Self {
+            room,
+            ..Self::default()
+        }
+    }
+
     /// Takes the conversation `prompt` goes to, of `model`, out of those kept, with `slots` on
-    /// the GPU at most; `None` for a new one in a free slot.
+    /// the GPU at most: one saved to host memory back on the GPU where it keeps more of the prompt
+    /// than the one on the GPU it would go to, a copy of that one saved first where the prompt
+    /// keeps less than half of it, or `None` for a new one in a free slot.
     fn take(
         &mut self,
         prompt: &[TokenId],
         model: &Model,
         slots: Slots,
     ) -> Option<Conversation<'d, 'a>> {
-        let offers: Vec<Offer> = (self.0.iter())
-            .map(|(conversation, _)| conversation.offer(prompt, model))
-            .collect();
-        chosen(&offers, slots.0.get()).map(|index| self.0.remove(index).0)
+        let offer = |conversation: &Conversation| {
+            conversation.offer(prompt, &model.marks(&conversation.sequence))
+        };
+        let on_gpu: Vec<Offer> = self.gpu.iter().map(|(c, _)| offer(c)).collect();
+        let choice = chosen(&on_gpu, slots.0.get());
+        let here = choice.map_or(0, |index| on_gpu[index].keeps);
+        let saved = |conversation: &Conversation<Saved>| {
+            conversation.offer(prompt, &conversation.sequence.marks())
+        };
+        let in_host: Vec<Offer> = self.host.iter().map(|(c, _)| saved(c)).collect();
+        if let Some(index) = best(&in_host).filter(|&index| in_host[index].keeps > here) {
+            let (conversation, _) = self.host.remove(index);
+            if self.gpu.len() >= slots.0.get() {
+                self.leave(model, 1);
+            }
+            let holds = TokenCount(u32::try_from(conversation.read.len()).unwrap_or(u32::MAX));
+            self.fit(model, model.room(&model.sequence(), holds));
+            let started = Instant::now();
+            return match model.restore(&conversation.sequence) {
+                Ok(sequence) => {
+                    let (tokens, ms) = (conversation.read.len(), started.elapsed().as_millis());
+                    tracing::info!(
+                        "a conversation of {tokens} tokens is back on the GPU in {ms} ms"
+                    );
+                    Some(conversation.with(sequence))
+                }
+                Err(err) => {
+                    tracing::warn!("cannot put a saved conversation back: {err}");
+                    self.take(prompt, model, slots)
+                }
+            };
+        }
+        let index = choice?;
+        let conversation = self.gpu.remove(index).0;
+        if !on_gpu[index].home() {
+            self.shelve(model, &conversation);
+        }
+        Some(conversation)
     }
 
     /// The conversation answered last.
     fn latest(&mut self) -> Option<&mut Conversation<'d, 'a>> {
-        self.0.last_mut().map(|(conversation, _)| conversation)
+        self.gpu.last_mut().map(|(conversation, _)| conversation)
     }
 
-    /// Keeps `conversation` of `model` as the most recently used.
+    /// Keeps `conversation` of `model` on the GPU as the most recently used.
     fn put(&mut self, conversation: Conversation<'d, 'a>, model: &Model) {
         let held = model.holds(&conversation.sequence);
-        self.0.push((conversation, held));
-        let mib = self.0.iter().map(|(_, held)| held.0).sum::<usize>() >> 20;
-        tracing::debug!("{} conversations on the GPU hold {mib} MiB", self.0.len());
+        self.gpu.push((conversation, held));
+        let mib = self.gpu.iter().map(|(_, held)| held.0).sum::<usize>() >> 20;
+        tracing::debug!("{} conversations on the GPU hold {mib} MiB", self.gpu.len());
     }
 
     /// Lets the least recently used conversations leave the GPU until the others hold at most
-    /// `room`.
-    fn fit(&mut self, room: Bytes) {
-        if self.0.iter().map(|(_, held)| held.0).sum::<usize>() <= room.0 {
+    /// `room`, saved to host memory.
+    fn fit(&mut self, model: &Model, room: Bytes) {
+        if self.gpu.iter().map(|(_, held)| held.0).sum::<usize>() <= room.0 {
             return;
         }
-        let held: Vec<Bytes> = self.0.iter().map(|(_, held)| *held).collect();
-        for (conversation, held) in self.0.drain(..leaving(&held, room)) {
+        let held: Vec<Bytes> = self.gpu.iter().map(|(_, held)| *held).collect();
+        self.leave(model, leaving(&held, room));
+    }
+
+    /// Lets the `count` least recently used conversations leave the GPU, saved to host memory.
+    fn leave(&mut self, model: &Model, count: usize) {
+        let leaving: Vec<_> = self.gpu.drain(..count).collect();
+        for (conversation, held) in leaving {
             let (tokens, mib) = (conversation.read.len(), held.0 >> 20);
             tracing::info!("a conversation of {tokens} tokens leaves the GPU, {mib} MiB");
+            self.shelve(model, &conversation);
         }
+    }
+
+    /// Saves a copy of `conversation` of `model` to host memory as the most recently used, where
+    /// it fits; the least recently used saved ones leave to make room.
+    fn shelve(&mut self, model: &Model, conversation: &Conversation<'d, 'a>) {
+        if self.room.0 == 0 || conversation.read.is_empty() {
+            return;
+        }
+        let started = Instant::now();
+        let saved = match model.save(&conversation.sequence) {
+            Ok(saved) => saved,
+            Err(err) => {
+                tracing::warn!("cannot save a conversation to host memory: {err}");
+                return;
+            }
+        };
+        let logits: usize = conversation.marked.iter().map(|(_, l)| l.len()).sum();
+        let drafts = (conversation.drafts.as_ref()).map_or(0, |(_, drafting)| drafting.bytes());
+        let bytes = saved.bytes().0
+            + drafts
+            + conversation.read.len() * size_of::<TokenId>()
+            + logits * size_of::<f32>();
+        let (mib, ms) = (bytes >> 20, started.elapsed().as_millis());
+        tracing::debug!("a conversation is saved to host memory in {ms} ms, {mib} MiB");
+        self.host.push((conversation.copied(saved), Bytes(bytes)));
+        let held: Vec<Bytes> = self.host.iter().map(|(_, bytes)| *bytes).collect();
+        self.host.drain(..leaving(&held, self.room));
     }
 }
 
@@ -968,7 +1096,7 @@ pub fn serve(
         Some((drafter, drafting, breaker)) => (Some((drafter, drafting)), breaker),
         None => (None, None),
     };
-    let mut idle = Idle::default();
+    let mut idle = Idle::new(holding.saved);
     let mut rest = breaker.map(Rest::new);
     loop {
         let mut job = match next(&queue, rest.as_mut()) {
@@ -1046,7 +1174,7 @@ fn answer<'d, 'a>(
     let mut answered = generate::answer(job, read, tokenizer, context, |tokens| {
         let holds = conversation.read.len() + tokens.len();
         let holds = TokenCount(u32::try_from(holds).unwrap_or(u32::MAX));
-        idle.fit(model.room(&conversation.sequence, holds));
+        idle.fit(model, model.room(&conversation.sequence, holds));
         conversation.feed(tokens, model, &marks)
     });
     let drafts = conversation.settle(model, before);

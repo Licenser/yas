@@ -139,6 +139,92 @@ enum Marked {
     Gpu(gpu::GpuMark),
 }
 
+/// What a sequence's attention holds, in host memory: the memory's own, and a copy of its keys on
+/// the GPU that runs attention.
+#[derive(Clone, Debug)]
+pub struct SavedMemory {
+    windows: Vec<Window>,
+    compressed: Vec<Option<CompressedKeys>>,
+    gpu: Option<gpu::SavedKeys>,
+}
+
+/// A mark in host memory.
+#[derive(Clone, Debug)]
+pub struct SavedMark(SavedMarked);
+
+/// A saved mark's keys: as they were on the host, or copied from the GPU.
+#[derive(Clone, Debug)]
+enum SavedMarked {
+    Host(Marked),
+    Gpu(gpu::SavedGpuMark),
+}
+
+/// Host memory of `windows` and `compressed`.
+fn host_bytes(windows: &[Window], compressed: &[Option<CompressedKeys>]) -> usize {
+    let windows: usize = windows.iter().map(|window| window.keys.len()).sum();
+    let layer = |layer: &CompressedKeys| layer.keys.len() + layer.index_keys.len();
+    let compressed: usize = compressed.iter().flatten().map(layer).sum();
+    (windows + compressed) * size_of::<f32>()
+}
+
+impl SavedMemory {
+    /// Host memory it takes.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        let keys = self.gpu.as_ref().map_or(0, gpu::SavedKeys::bytes);
+        host_bytes(&self.windows, &self.compressed) + keys
+    }
+}
+
+impl SavedMark {
+    /// Host memory it takes.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        match &self.0 {
+            SavedMarked::Host(Marked::Host { windows, .. }) => host_bytes(windows, &[]),
+            SavedMarked::Host(Marked::Gpu(_)) => 0,
+            SavedMarked::Gpu(mark) => mark.bytes(),
+        }
+    }
+}
+
+impl Mark {
+    /// A copy of the mark in host memory, its keys copied from `gpu` where they are there.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot copy them.
+    ///
+    /// # Panics
+    ///
+    /// When the mark's keys are on a GPU and `gpu` is `None`.
+    pub fn save(&self, gpu: Option<&Gpu>) -> Result<SavedMark, GpuError> {
+        Ok(SavedMark(match &self.0 {
+            Marked::Gpu(mark) => SavedMarked::Gpu(mark.save(gpu.expect("the GPU of the mark"))?),
+            host @ Marked::Host { .. } => SavedMarked::Host(host.clone()),
+        }))
+    }
+
+    /// The mark `saved` holds, its keys on `gpu` where they were on a GPU.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or take them.
+    ///
+    /// # Panics
+    ///
+    /// When the saved keys were on a GPU and `gpu` is `None`.
+    pub fn restore(saved: &SavedMark, gpu: Option<&Gpu>) -> Result<Self, GpuError> {
+        Ok(Self(match &saved.0 {
+            SavedMarked::Host(host) => host.clone(),
+            SavedMarked::Gpu(mark) => Marked::Gpu(gpu::GpuMark::restore(
+                gpu.expect("a GPU for the keys"),
+                mark,
+            )?),
+        }))
+    }
+}
+
 /// A compressing layer's part of a mark on the host: its unfinished group, and how many values
 /// its rows held.
 #[derive(Clone, Debug)]
@@ -182,6 +268,49 @@ impl Memory {
 }
 
 impl Memory {
+    /// A copy of the memory in host memory, its keys copied from `gpu`, the GPU that runs
+    /// attention, when they are there.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot copy them.
+    pub fn save(&self, gpu: Option<&Gpu>) -> Result<SavedMemory, GpuError> {
+        let keys = match (&self.gpu, gpu) {
+            (Some(keys), Some(gpu)) => Some(keys.save(gpu)?),
+            _ => None,
+        };
+        Ok(SavedMemory {
+            windows: self.windows.clone(),
+            compressed: self.compressed.clone(),
+            gpu: keys,
+        })
+    }
+
+    /// The memory `saved` holds, its keys on `gpu`, the GPU that runs attention, where they were
+    /// on a GPU.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or take them.
+    pub fn restore(saved: &SavedMemory, gpu: Option<&Gpu>) -> Result<Self, GpuError> {
+        let keys = match (&saved.gpu, gpu) {
+            (Some(keys), Some(gpu)) => Some(gpu::GpuKeys::restore(gpu, keys)?),
+            _ => None,
+        };
+        Ok(Self {
+            windows: saved.windows.clone(),
+            compressed: saved.compressed.clone(),
+            gpu: keys,
+            keep: false,
+        })
+    }
+
+    /// Host memory the memory's own keys take.
+    #[must_use]
+    pub fn host_bytes(&self) -> usize {
+        host_bytes(&self.windows, &self.compressed)
+    }
+
     /// What the memory holds between two chunks, to take it back to: its keys on `gpu`, the GPU
     /// that runs attention, when they are there, else those on the host.
     ///

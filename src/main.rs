@@ -23,7 +23,7 @@ use yas::deepseek41::moe::ExpertBonus;
 use yas::deepseek41::profile::{Profile, ProfileError};
 use yas::engine::{self, Engine, Holding, Job, Learned, LearnedError, QueueDepth, Slots};
 use yas::gguf::{Absent, Gguf, GgufError, MetadataError};
-use yas::gpu::{Gpu, GpuError};
+use yas::gpu::{Bytes, Gpu, GpuError};
 use yas::gui::{self, Files, NoPage};
 use yas::model::Model;
 use yas::openai::ModelId;
@@ -270,6 +270,7 @@ fn start(
         drafts,
         own_drafts: cli.own_drafts(),
         slots: cli.slots(),
+        saved: cli.cache_ram(),
     };
     let (loaded, outcome) = mpsc::sync_channel(1);
     let (alive, gone) = oneshot::channel::<()>();
@@ -355,6 +356,8 @@ struct Loading {
     /// The rule of the drafts of the model's own next-token layer, when it decodes with them.
     own_drafts: Option<Verify>,
     slots: Slots,
+    /// Host memory for conversations that left the GPU.
+    saved: Bytes,
 }
 
 /// A drafter's file, the ordinal of its GPU when one is named, the rule its drafts are read by,
@@ -456,6 +459,7 @@ impl Loading {
                 let holding = Holding {
                     context,
                     slots: self.slots,
+                    saved: self.saved,
                 };
                 engine::serve(
                     queue,

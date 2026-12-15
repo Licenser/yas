@@ -2404,8 +2404,25 @@ impl Gpu {
     ///
     /// [`GpuError::Driver`] when the copy or any work queued before it fails.
     pub fn download<T: DeviceRepr>(&self, values: &CudaSlice<T>) -> Result<Vec<T>, GpuError> {
-        let bytes = values.len() * size_of::<T>();
-        let values = self.timed(c"download", bytes, || Ok(self.stream.clone_dtoh(values)?))?;
+        self.download_first(values, values.len())
+    }
+
+    /// [`Gpu::download`] of the first `len` of `values`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the copy or any work queued before it fails.
+    ///
+    /// # Panics
+    ///
+    /// When `values` holds fewer than `len`.
+    pub fn download_first<T: DeviceRepr>(
+        &self,
+        values: &CudaSlice<T>,
+        len: usize,
+    ) -> Result<Vec<T>, GpuError> {
+        let (first, bytes) = (values.slice(..len), len * size_of::<T>());
+        let values = self.timed(c"download", bytes, || Ok(self.stream.clone_dtoh(&first)?))?;
         self.report()?;
         Ok(values)
     }
@@ -2438,6 +2455,27 @@ impl Gpu {
         })?;
         self.report()?;
         Ok(copied)
+    }
+
+    /// `len` values in GPU memory that outlasts passes, `values` first and zeros after them.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or take them.
+    ///
+    /// # Panics
+    ///
+    /// When `values` holds more than `len`.
+    pub fn lasting_upload<T: DeviceRepr + ValidAsZeroBits>(
+        &self,
+        values: &[T],
+        len: usize,
+    ) -> Result<Buffer<T>, GpuError> {
+        let mut buffer = self.lasting_zeros(len)?;
+        if !values.is_empty() {
+            self.upload_at(values, &mut buffer, 0)?;
+        }
+        Ok(buffer)
     }
 
     /// Queues a copy of `values` to the host behind the work queued so far; the host waits for it
@@ -3146,7 +3184,7 @@ fn le_bytes(words: &[u64]) -> Vec<u8> {
 }
 
 /// An amount of memory, in bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(transparent)]
 pub struct Bytes(pub usize);
 

@@ -1,7 +1,7 @@
 //! A Qwen4 model on one GPU: its weights, a sequence's state, and the pass that turns tokens into
 //! the next token's logits.
 
-use crate::delta::{self, Delta, DeltaState, DeltaSteps, DeltaWeights};
+use crate::delta::{self, Delta, DeltaState, DeltaSteps, DeltaWeights, SavedDelta};
 use crate::gguf::{Gguf, TensorRef};
 use crate::gpu::{Arena, Buffer, Bytes, Gpu, GpuError, GpuMatrix, Graph, Tokens, int8_row_bytes};
 use crate::index::{IndexHeads, MOST_SCORES, Seen};
@@ -205,6 +205,12 @@ impl Sequence {
     pub fn next(&self) -> Position {
         position(self.position)
     }
+
+    /// The positions the next-token layer may hold rows of: it reads a token ahead of the trunk
+    /// where it has room.
+    fn ahead(&self) -> usize {
+        (self.position + 1).min(self.room)
+    }
 }
 
 /// What a pass of a few tokens keeps so that it can be taken back after its first token.
@@ -228,6 +234,94 @@ struct Mark {
     history: Buffer<f32>,
     lookback: Lookback,
     next: Option<(Behind, Buffer<f32>)>,
+}
+
+/// A sequence in host memory, with its marks: the attention layers' rows up to its position, the
+/// next-token layer's part, and the state it and each mark keep.
+pub struct Saved {
+    position: usize,
+    layers: Vec<SavedLayer>,
+    history: Vec<f32>,
+    lookback: Lookback,
+    marks: Vec<SavedMark>,
+    next: Option<Box<SavedNext>>,
+}
+
+/// A layer's part of a saved sequence.
+enum SavedLayer {
+    Delta(SavedDelta),
+    Attention {
+        keys: Vec<f16>,
+        values: Vec<f16>,
+        index_keys: Vec<f16>,
+        blocks: Vec<f32>,
+    },
+}
+
+impl SavedLayer {
+    /// Host memory it takes.
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Delta(state) => state.bytes().0,
+            Self::Attention {
+                keys,
+                values,
+                index_keys,
+                blocks,
+            } => {
+                let halves = keys.len() + values.len() + index_keys.len();
+                halves * size_of::<f16>() + blocks.len() * size_of::<f32>()
+            }
+        }
+    }
+}
+
+/// A mark of a saved sequence.
+struct SavedMark {
+    at: Position,
+    deltas: Vec<SavedDelta>,
+    history: Vec<f32>,
+    lookback: Lookback,
+    next: Option<(Behind, Vec<f32>)>,
+}
+
+impl SavedMark {
+    /// Host memory it takes.
+    fn bytes(&self) -> usize {
+        let deltas = self.deltas.iter().map(|delta| delta.bytes().0);
+        let kept = self.next.as_ref().map_or(0, |(_, kept)| kept.len());
+        deltas.sum::<usize>() + (self.history.len() + kept) * size_of::<f32>()
+    }
+}
+
+/// The next-token layer's part of a saved sequence.
+struct SavedNext {
+    layer: SavedLayer,
+    /// The positions its layer holds rows of, the one it read ahead of the trunk among them.
+    rows: usize,
+    behind: Behind,
+    kept: Vec<f32>,
+    ids: HeadIds,
+}
+
+impl Saved {
+    /// Where the sequence can go back to, earliest first.
+    #[must_use]
+    pub fn marks(&self) -> Vec<Position> {
+        self.marks.iter().map(|mark| mark.at).collect()
+    }
+
+    /// Host memory it takes.
+    #[must_use]
+    pub fn bytes(&self) -> Bytes {
+        let layers = self.layers.iter().map(SavedLayer::bytes);
+        let marks = self.marks.iter().map(SavedMark::bytes);
+        let history = self.history.len() * size_of::<f32>();
+        let next = (self.next.as_ref()).map_or(0, |next| {
+            next.layer.bytes() + next.kept.len() * size_of::<f32>()
+        });
+        Bytes(layers.sum::<usize>() + history + marks.sum::<usize>() + next)
+    }
 }
 
 /// Finds tensors in a model's files.
@@ -765,6 +859,137 @@ impl<'a> Model<'a> {
         };
         let row = self.config.row_bytes(self.next.is_some()).0;
         Bytes((self.rows.0).saturating_sub(taken * row))
+    }
+
+    /// A copy of `sequence` in host memory, with its marks.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot copy it.
+    pub fn save(&self, sequence: &Sequence) -> Result<Saved, GpuError> {
+        let (gpu, position) = (self.gpu, sequence.position);
+        let mut saved = Saved {
+            position,
+            layers: Vec::new(),
+            history: Vec::new(),
+            lookback: sequence.lookback.clone(),
+            marks: Vec::new(),
+            next: None,
+        };
+        let Some(history) = &sequence.history else {
+            return Ok(saved);
+        };
+        saved.layers = (sequence.layers.iter())
+            .map(|layer| self.save_layer(layer, position))
+            .collect::<Result<_, _>>()?;
+        saved.history = gpu.download(history)?;
+        let mark = |mark: &Mark| {
+            let kept = |(behind, kept): &(Behind, Buffer<f32>)| {
+                Ok::<_, GpuError>((behind.clone(), gpu.download(kept)?))
+            };
+            Ok(SavedMark {
+                at: mark.at,
+                deltas: (mark.deltas.iter().map(|state| self.delta.save(state)))
+                    .collect::<Result<_, _>>()?,
+                history: gpu.download(&mark.history)?,
+                lookback: mark.lookback.clone(),
+                next: mark.next.as_ref().map(kept).transpose()?,
+            })
+        };
+        saved.marks = (sequence.marks.iter().map(mark)).collect::<Result<_, GpuError>>()?;
+        let rows = sequence.ahead();
+        let next = |next: &NextState| {
+            Ok::<_, GpuError>(Box::new(SavedNext {
+                layer: self.save_layer(&next.layer, rows)?,
+                rows,
+                behind: next.behind.clone(),
+                kept: gpu.download(&next.kept)?,
+                ids: next.ids.clone(),
+            }))
+        };
+        saved.next = (sequence.next.as_deref().map(next)).transpose()?;
+        Ok(saved)
+    }
+
+    /// The sequence `saved` holds, on the GPU, its rows with room to grow as a read would leave
+    /// them.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or take it.
+    pub fn restore(&self, saved: &Saved) -> Result<Sequence, GpuError> {
+        let mut sequence = self.sequence();
+        sequence.lookback.clone_from(&saved.lookback);
+        if saved.layers.is_empty() {
+            return Ok(sequence);
+        }
+        let floats = |values: &[f32]| self.gpu.lasting_upload(values, values.len());
+        let room = self.grown((saved.next.as_ref()).map_or(saved.position, |next| next.rows));
+        sequence.layers = (saved.layers.iter())
+            .map(|layer| self.restore_layer(layer, room))
+            .collect::<Result<_, _>>()?;
+        sequence.history = Some(floats(&saved.history)?);
+        let mark = |mark: &SavedMark| {
+            let kept = |(behind, kept): &(Behind, Vec<f32>)| {
+                Ok::<_, GpuError>((behind.clone(), floats(kept)?))
+            };
+            Ok(Mark {
+                at: mark.at,
+                deltas: (mark.deltas.iter().map(|state| self.delta.restore(state)))
+                    .collect::<Result<_, _>>()?,
+                history: floats(&mark.history)?,
+                lookback: mark.lookback.clone(),
+                next: mark.next.as_ref().map(kept).transpose()?,
+            })
+        };
+        sequence.marks = (saved.marks.iter().map(mark)).collect::<Result<_, GpuError>>()?;
+        let next = |next: &SavedNext| {
+            Ok::<_, GpuError>(Box::new(NextState {
+                layer: self.restore_layer(&next.layer, room)?,
+                behind: next.behind.clone(),
+                kept: floats(&next.kept)?,
+                ids: next.ids.clone(),
+                head: None,
+            }))
+        };
+        sequence.next = saved.next.as_deref().map(next).transpose()?;
+        (sequence.position, sequence.room) = (saved.position, room);
+        Ok(sequence)
+    }
+
+    /// A copy in host memory of a layer's `state` after `rows` positions.
+    fn save_layer(&self, state: &LayerState, rows: usize) -> Result<SavedLayer, GpuError> {
+        let (gpu, a, i) = (self.gpu, &self.config.attention, &self.config.indexer);
+        let width = a.kv_heads * a.head_dim;
+        Ok(match state {
+            LayerState::Delta(state) => SavedLayer::Delta(self.delta.save(state)?),
+            LayerState::Attention(held) => SavedLayer::Attention {
+                keys: gpu.download_first(&held.keys, rows * width)?,
+                values: gpu.download_first(&held.values, rows * width)?,
+                index_keys: gpu.download_first(&held.index_keys, rows * i.head_dim)?,
+                blocks: gpu.download_first(&held.blocks, rows / i.ratio * i.head_dim)?,
+            },
+        })
+    }
+
+    /// The state `saved` holds of a layer, on the GPU, with room for the rows of `room` positions.
+    fn restore_layer(&self, saved: &SavedLayer, room: usize) -> Result<LayerState, GpuError> {
+        let (gpu, a, i) = (self.gpu, &self.config.attention, &self.config.indexer);
+        let width = a.kv_heads * a.head_dim;
+        Ok(match saved {
+            SavedLayer::Delta(state) => LayerState::Delta(self.delta.restore(state)?),
+            SavedLayer::Attention {
+                keys,
+                values,
+                index_keys,
+                blocks,
+            } => LayerState::Attention(Rows {
+                keys: gpu.lasting_upload(keys, room * width)?,
+                values: gpu.lasting_upload(values, room * width)?,
+                index_keys: gpu.lasting_upload(index_keys, room * i.head_dim)?,
+                blocks: gpu.lasting_upload(blocks, room.div_ceil(i.ratio) * i.head_dim)?,
+            }),
+        })
     }
 
     /// GPU memory the state of a sequence or of a mark takes beside its rows: the delta nets'
@@ -1823,8 +2048,7 @@ impl<'a> Model<'a> {
         let (a, i) = (&self.config.attention, &self.config.indexer);
         let width = a.kv_heads * a.head_dim;
         let (position, gpu) = (sequence.position, self.gpu);
-        // The next-token layer reads a token ahead of the trunk where it had room.
-        let ahead = (position + 1).min(sequence.room);
+        let ahead = sequence.ahead();
         let next = sequence.next.as_mut().map(|next| (&mut next.layer, ahead));
         let trunk = sequence.layers.iter_mut().map(|state| (state, position));
         for (state, position) in trunk.chain(next) {

@@ -7,6 +7,7 @@ use crate::api::ApiKey;
 use crate::deepseek41::model::draft::{Limits, Verify};
 use crate::deepseek41::moe::ExpertBonus;
 use crate::engine::Slots;
+use crate::gpu::Bytes;
 use crate::qwen4;
 use clap::Parser;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -100,10 +101,17 @@ pub struct Cli {
     /// own; those not answering leave the GPU as an answer needs its memory.
     #[arg(long, env = "YAS_SLOTS", default_value_t = SLOTS)]
     slots: NonZeroUsize,
+
+    /// Host memory, in MiB, for conversations that left the GPU, to go on in later; 0 for none.
+    #[arg(long, env = "YAS_CACHE_RAM", default_value_t = CACHE_RAM)]
+    cache_ram: usize,
 }
 
 /// Conversations the GPU keeps at once unless told otherwise.
 const SLOTS: NonZeroUsize = NonZeroUsize::new(4).expect("more than none");
+
+/// MiB of host memory for conversations that left the GPU unless told otherwise.
+const CACHE_RAM: usize = 8192;
 
 impl Cli {
     /// The key requests must carry, if one is set.
@@ -200,5 +208,11 @@ impl Cli {
     #[must_use]
     pub fn slots(&self) -> Slots {
         Slots(self.slots)
+    }
+
+    /// Host memory for conversations that left the GPU.
+    #[must_use]
+    pub fn cache_ram(&self) -> Bytes {
+        Bytes::mib(self.cache_ram)
     }
 }

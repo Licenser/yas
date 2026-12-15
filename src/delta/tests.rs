@@ -364,6 +364,25 @@ fn a_copied_state_goes_on_alike() {
     }
 }
 
+/// A state saved to host memory and put back on the GPU goes on as the original does.
+#[test]
+fn a_saved_state_goes_on_alike() {
+    let sizes = SMALL;
+    let mut rng = StdRng::seed_from_u64(13);
+    let weights = Weights::drawn(sizes, &mut rng);
+    let (projected, gates) = inputs(sizes, 5, &mut rng);
+    for gpu in GPUS.iter() {
+        let delta = Delta::new(gpu, sizes, EPS).unwrap();
+        let on_gpu = weights.on(gpu);
+        let mut state = delta.state().unwrap();
+        forward(&delta, &on_gpu, (&projected, &gates), 0..3, &mut state);
+        let mut restored = delta.restore(&delta.save(&state).unwrap()).unwrap();
+        let original = forward(&delta, &on_gpu, (&projected, &gates), 3..5, &mut state);
+        let went_on = forward(&delta, &on_gpu, (&projected, &gates), 3..5, &mut restored);
+        assert_eq!(bits(&original), bits(&went_on), "{:?}", gpu.architecture());
+    }
+}
+
 fn bits(values: &[f32]) -> Vec<u32> {
     values.iter().map(|v| v.to_bits()).collect()
 }

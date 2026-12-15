@@ -65,6 +65,31 @@ impl GpuPending {
         })
     }
 
+    /// A copy of the group in host memory.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot copy it.
+    pub fn save(&self, gpu: &Gpu) -> Result<SavedPending, GpuError> {
+        Ok(SavedPending {
+            keys: gpu.download(&self.keys)?,
+            scores: gpu.download(&self.scores)?,
+        })
+    }
+
+    /// The group `saved` holds, in memory of `gpu` that outlasts passes.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or take it.
+    pub fn restore(gpu: &Gpu, saved: &SavedPending) -> Result<Self, GpuError> {
+        let lasting = |values: &[f32]| gpu.lasting_upload(values, values.len());
+        Ok(Self {
+            keys: lasting(&saved.keys)?,
+            scores: lasting(&saved.scores)?,
+        })
+    }
+
     /// Takes the values of `other`, a group of the same layer.
     ///
     /// # Errors
@@ -134,6 +159,21 @@ impl GpuPending {
         )?;
         gpu.copy_into(&recent.scores.slice(rows), &mut self.scores.slice_mut(held))?;
         Ok(true)
+    }
+}
+
+/// A sequence's unfinished group at one layer on a GPU, copied to host memory.
+#[derive(Clone, Debug)]
+pub struct SavedPending {
+    keys: Vec<f32>,
+    scores: Vec<f32>,
+}
+
+impl SavedPending {
+    /// Host memory it takes.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        (self.keys.len() + self.scores.len()) * size_of::<f32>()
     }
 }
 

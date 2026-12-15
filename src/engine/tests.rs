@@ -52,9 +52,15 @@ const CONTEXT: TokenCount = TokenCount(64);
 
 /// What the engine holds for the tiny model's jobs, `slots` conversations at once.
 fn holding(slots: usize) -> Holding {
+    holding_saved(slots, Bytes(0))
+}
+
+/// [`holding`], with up to `saved` of host memory for conversations that leave the GPU.
+fn holding_saved(slots: usize, saved: Bytes) -> Holding {
     Holding {
         context: CONTEXT,
         slots: Slots(NonZeroUsize::new(slots).unwrap()),
+        saved,
     }
 }
 
@@ -346,6 +352,16 @@ fn kept_in_slots(
     prompts: &[&[TokenId]],
     slots: usize,
 ) -> Vec<u32> {
+    kept_in(model, drafter, prompts, holding(slots))
+}
+
+/// [`kept_in_slots`] for an engine that holds as `holding` says.
+fn kept_in(
+    model: &mut Model,
+    drafter: Option<&Drafter>,
+    prompts: &[&[TokenId]],
+    holding: Holding,
+) -> Vec<u32> {
     let (jobs, events): (Vec<Job>, Vec<_>) = (prompts.iter())
         .map(|prompt| asking(prompt.to_vec(), 2))
         .unzip();
@@ -365,7 +381,7 @@ fn kept_in_slots(
         queue,
         model,
         &TOKENIZER,
-        holding(slots),
+        holding,
         None,
         None,
         drafts,
@@ -405,6 +421,38 @@ fn interleaved_conversations_each_go_on_in_their_own_slot() {
     assert_eq!(kept(Some(&drafter), &turns[..], 2), [0, 0, 6, 5]);
     assert_eq!(kept(None, &turns, 1), [0, 0, 0, 0]);
     assert_eq!(kept(None, &three, 2), [0, 0, 0, 5, 0]);
+}
+
+/// A conversation that left the GPU for host memory goes on from there as if it had stayed, in
+/// place of the least recently used one on the GPU, which takes its place in host memory; host
+/// memory too small for a conversation keeps none. Decoded with drafts or without.
+#[test]
+fn a_conversation_that_left_the_gpu_goes_on_from_host_memory() {
+    let (tiny, draft) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
+    let mut model = host(&tiny);
+    let drafter = spark(&tiny, &draft, &model);
+    let (a, b, c) = (
+        ids(&[2, 3, 4, 5, 6]),
+        ids(&[7, 8, 9, 10]),
+        ids(&[11, 12, 13]),
+    );
+    let next = |model: &Model, prompt: &[TokenId], added: &[u32]| {
+        [
+            prompt,
+            &greedy(deepseek(model), prompt, TokenCount(1)),
+            &ids(added),
+        ]
+        .concat()
+    };
+    let (a2, b2) = (next(&model, &a, &[14, 15]), next(&model, &b, &[16]));
+    let turns = [&a[..], &b, &a2, &b2];
+    let three = [&a[..], &b, &c, &b2, &a2];
+    let roomy = |slots| holding_saved(slots, Bytes::mib(64));
+    let small = holding_saved(1, Bytes(1));
+    let mut kept = |drafter, prompts, holding| kept_in(&mut model, drafter, prompts, holding);
+    assert_eq!(kept(None, &turns[..], roomy(1)), [0, 0, 6, 5]);
+    assert_eq!(kept(Some(&drafter), &three, roomy(2)), [0, 0, 0, 5, 6]);
+    assert_eq!(kept(None, &turns, small), [0, 0, 0, 0]);
 }
 
 /// What a kept conversation offers a prompt: it keeps `keeps` of its tokens, holds `holds`, and
@@ -541,7 +589,7 @@ fn follows_marking(
         if prompt.is_empty() {
             continue;
         }
-        let offered = conversation.offer(&prompt, model);
+        let offered = conversation.offer(&prompt, &model.marks(&conversation.sequence));
         let (held, marks) = conversation.resume(&prompt, &users(&prompt), model, &TOKENIZER);
         let held = held.0 as usize;
         prop_assert_eq!(

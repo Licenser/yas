@@ -1015,6 +1015,30 @@ pub const MARKS: usize = 3;
 /// The most tokens a pass after a mark reads for [`Model::cut`] to take it back.
 pub const KEPT_TOKENS: usize = 16;
 
+/// A sequence in host memory, with its marks.
+#[derive(Clone, Debug)]
+pub struct Saved {
+    memory: attention::SavedMemory,
+    lookback: Lookback,
+    next: Position,
+    marks: Vec<(Position, Lookback, attention::SavedMark)>,
+}
+
+impl Saved {
+    /// Where the sequence can go back to, earliest first.
+    #[must_use]
+    pub fn marks(&self) -> Vec<Position> {
+        self.marks.iter().map(|(at, _, _)| *at).collect()
+    }
+
+    /// Host memory it takes.
+    #[must_use]
+    pub fn bytes(&self) -> Bytes {
+        let marks = self.marks.iter().map(|(_, _, mark)| mark.bytes());
+        Bytes(self.memory.bytes() + marks.sum::<usize>())
+    }
+}
+
 /// What a sequence held between two chunks, with `at` the position of its next token.
 #[derive(Clone, Debug)]
 struct Mark {
@@ -1477,6 +1501,52 @@ impl<'a> Model<'a> {
         let a = &self.config.attention;
         let window = self.config.layers.len() * a.window * a.head_dim * size_of::<f32>();
         Bytes(key_bytes(&self.config, held).0 + (1 + sequence.marks.len()) * window)
+    }
+
+    /// A copy of `sequence` in host memory, with its marks.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot copy it.
+    pub fn save(&self, sequence: &Sequence) -> Result<Saved, GpuError> {
+        let gpu = self.gpu();
+        let mark = |mark: &Mark| Ok((mark.at, mark.lookback.clone(), mark.memory.save(gpu)?));
+        Ok(Saved {
+            memory: sequence.memory.save(gpu)?,
+            lookback: sequence.lookback.clone(),
+            next: sequence.next,
+            marks: sequence
+                .marks
+                .iter()
+                .map(mark)
+                .collect::<Result<_, GpuError>>()?,
+        })
+    }
+
+    /// The sequence `saved` holds, its keys on the GPU that runs the blocks where they were on one.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or take it.
+    pub fn restore(&self, saved: &Saved) -> Result<Sequence, GpuError> {
+        let gpu = self.gpu();
+        let mark = |(at, lookback, memory): &(Position, Lookback, attention::SavedMark)| {
+            Ok(Mark {
+                at: *at,
+                lookback: lookback.clone(),
+                memory: attention::Mark::restore(memory, gpu)?,
+            })
+        };
+        Ok(Sequence {
+            memory: Memory::restore(&saved.memory, gpu)?,
+            lookback: saved.lookback.clone(),
+            next: saved.next,
+            marks: saved
+                .marks
+                .iter()
+                .map(mark)
+                .collect::<Result<_, GpuError>>()?,
+        })
     }
 
     /// GPU memory other sequences may hold beside the one that answers: none on a GPU, whose room

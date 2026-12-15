@@ -1,8 +1,8 @@
 use super::{
     Block, ExpertPlace, Held, LEAST_KEPT, LOCKED_PER_TABLE_BYTE, MARKS, MISSES_WITHIN, Model, Move,
-    PREFETCH_TOKENS, Place, Recency, Rows, Share, Taps, even_pass_tokens, fits, hottest, kept,
-    moves, pass_tokens, placement, plan_dense, plan_experts, ranked, reaching, sequence_tokens,
-    shares,
+    PREFETCH_TOKENS, Place, Recency, Rows, Sequence, Share, Taps, even_pass_tokens, fits, hottest,
+    kept, moves, pass_tokens, placement, plan_dense, plan_experts, ranked, reaching,
+    sequence_tokens, shares,
 };
 use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::{Reference, assert_close};
@@ -392,6 +392,18 @@ fn detoured(
     detour: &[TokenId],
     to: usize,
 ) -> Option<(usize, [Vec<f32>; 2])> {
+    detoured_through(model, tokens, marks, detour, to, |sequence| sequence)
+}
+
+/// [`detoured`] with the sequence handed `through` after the detour.
+fn detoured_through(
+    model: &Model,
+    tokens: &[TokenId],
+    marks: &[usize],
+    detour: &[TokenId],
+    to: usize,
+    through: impl FnOnce(Sequence) -> Sequence,
+) -> Option<(usize, [Vec<f32>; 2])> {
     let position = |at: usize| Position(u32::try_from(at).unwrap());
     let mut sequence = model.sequence();
     let mut read = 0;
@@ -405,6 +417,7 @@ fn detoured(
     if !detour.is_empty() {
         model.forward(detour, &mut sequence);
     }
+    let mut sequence = through(sequence);
     let at = model.rewind(&mut sequence, position(to)).unwrap()?;
     let rest = &tokens[at.0 as usize..];
     let first = model.forward(rest, &mut sequence);
@@ -729,6 +742,48 @@ fn a_sequence_on_the_gpu_cut_inside_its_last_pass_goes_on_as_one_that_read_up_to
             .unwrap()
     );
     assert_eq!(sequence.next(), position(13), "left as it is");
+}
+
+/// A sequence saved to host memory, dropped from the GPU and put back goes on from its marks as one
+/// that stayed: the rest of its tokens gets the logits of a sequence that read them in the same
+/// chunks, on the GPU and on the host.
+#[test]
+fn a_sequence_saved_to_the_host_goes_on_from_its_marks_as_one_that_stayed() {
+    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
+    let tiny = Reference::open("tiny.gguf");
+    let tokens = tokens(&Reference::open("model.gguf"));
+    let detour: Vec<TokenId> = tokens.iter().rev().copied().collect();
+    // Saved where it stands, or past its marks after a detour.
+    let on_gpu = [(&[12][..], 0, 12), (&[0, 5, 9], 5, 6)];
+    let on_host = [(&[4, 10][..], 3, 9)];
+    let on = [(std::slice::from_ref(&gpu), &on_gpu[..]), (&[], &on_host)];
+    for (gpus, cases) in on {
+        let readers = Readers::default();
+        let model = Model::load(
+            tiny.gguf(),
+            tiny.config(),
+            gpus,
+            readers,
+            TokenCount(4),
+            None,
+        );
+        let model = model.unwrap();
+        let saved = |sequence: Sequence| {
+            let saved = model.save(&sequence).unwrap();
+            drop(sequence);
+            model.restore(&saved).unwrap()
+        };
+        for &(marks, away, to) in cases {
+            let went = detoured_through(&model, &tokens, marks, &detour[..away], to, saved);
+            let (at, went) = went.unwrap();
+            let chunks: Vec<usize> = [at, TOKENS - at].into_iter().filter(|c| *c > 0).collect();
+            let straight = logits(&model, &tokens, &chunks);
+            let straight = bits(&straight[straight.len() - model.vocab()..]);
+            for logits in &went {
+                assert_eq!(bits(logits), straight, "{marks:?} on {} GPUs", gpus.len());
+            }
+        }
+    }
 }
 
 /// A model on the GPU counts each layer's picks of the tokens the layer runs: a single token's as

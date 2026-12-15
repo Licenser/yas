@@ -163,6 +163,20 @@ struct Handed {
     picks: Vec<Vec<usize>>,
 }
 
+impl DraftMemory {
+    /// Host memory it takes.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        match &self.0 {
+            Kept::Windows(windows) => windows.host_bytes(),
+            Kept::Handed(handed) => {
+                let row = handed.as_ref().map_or(0, |handed| handed.normed.len());
+                row * size_of::<f32>()
+            }
+        }
+    }
+}
+
 /// What a pass hands the drafter for its last tokens.
 #[derive(Clone, Copy, Debug)]
 pub struct Handout<'h> {

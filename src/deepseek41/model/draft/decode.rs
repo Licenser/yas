@@ -342,6 +342,15 @@ impl Drafting {
         self.counts
     }
 
+    /// Host memory its windows, their marks and its ring take.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        let marks = self.marks.iter().map(|(_, memory)| memory.bytes());
+        let rows = self.ring.iter().flat_map(|ring| &ring.rows);
+        let ring: usize = rows.map(|row| row.hidden.len() * size_of::<f32>()).sum();
+        self.memory.bytes() + marks.sum::<usize>() + ring
+    }
+
     /// The rule its drafts are read by.
     #[must_use]
     pub const fn verify(&self) -> Verify {
