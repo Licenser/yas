@@ -502,6 +502,8 @@ pub struct Gpu {
     int8_kernels: Vec<Int8Kernels>,
     /// Converts tokens to f16 for the f16 kernels.
     to_half: CudaFunction,
+    /// Copies listed rows of a matrix into a matrix of their own.
+    gather_row_bytes: CudaFunction,
     /// The grouped f16 kernels, on the same GPUs as the int8 ones.
     half_kernels: Vec<HalfKernels>,
     /// The kernels of [`WHOLE_KERNELS`], on a GPU whose tensor cores multiply int8 tiles.
@@ -1255,6 +1257,7 @@ impl Gpu {
             architecture,
             int8_kernels,
             to_half: function(c"to_half")?,
+            gather_row_bytes: function(c"gather_row_bytes")?,
             half_kernels,
             whole_kernels,
             decode_half_kernels,
@@ -1826,6 +1829,60 @@ impl Gpu {
             // SAFETY: the kernel reads `len` floats from `x` and writes `len` f16 to `half`.
             unsafe { launch.launch(config) }?;
             Ok(())
+        })
+    }
+
+    /// A matrix of the rows of `matrix` that `rows` names, in the list's order, in memory of its
+    /// own.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or copy them.
+    ///
+    /// # Panics
+    ///
+    /// When the list is empty or names a row `matrix` does not have.
+    pub fn gathered_rows(&self, matrix: &GpuMatrix, rows: &[u32]) -> Result<GpuMatrix, GpuError> {
+        let held = matrix.rows();
+        assert!(!rows.is_empty(), "a row");
+        assert!(rows.iter().all(|&row| (row as usize) < held), "rows it has");
+        let width = matrix.at.len() / held;
+        let listed = self.upload(rows)?;
+        let len = rows.len() * width;
+        let mut to = self.stream.alloc_zeros::<u8>(len)?;
+        let blocks = len.div_ceil(HALF_THREADS as usize);
+        let config = LaunchConfig {
+            grid_dim: (u32::try_from(blocks).expect("blocks fit in u32"), 1, 1),
+            block_dim: (HALF_THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let [count, width_arg] =
+            [rows.len(), width].map(|n| i32::try_from(n).expect("fits in i32"));
+        let from = matrix.bytes();
+        let mut launch = self.stream.launch_builder(&self.gather_row_bytes);
+        launch
+            .arg(&from)
+            .arg(&*listed)
+            .arg(&mut to)
+            .arg(&count)
+            .arg(&width_arg);
+        self.timed(c"gather_row_bytes", len, || {
+            // SAFETY: a thread copies a byte of a listed row, each a row of `matrix`, into `to`,
+            // which holds a row a name.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })?;
+        let rows = i32::try_from(rows.len()).map_err(|_| GpuError::TooLarge {
+            rows: rows.len(),
+            cols: matrix.cols(),
+        })?;
+        Ok(GpuMatrix {
+            kind: matrix.kind,
+            rows,
+            cols: matrix.cols,
+            at: 0..len,
+            memory: Arc::new(to),
+            column_parts: 1,
         })
     }
 
@@ -3266,6 +3323,25 @@ impl GpuMatrix {
             .div_ceil(row_tiles)
             .min(steps / SPLIT_STEPS)
             .max(1);
+    }
+
+    /// Its first `rows` rows, a matrix in its memory.
+    ///
+    /// # Panics
+    ///
+    /// When it has fewer.
+    #[must_use]
+    pub fn first_rows(&self, rows: usize) -> Self {
+        assert!(rows <= self.rows(), "rows it has");
+        let bytes = self.at.len() / self.rows() * rows;
+        Self {
+            kind: self.kind,
+            rows: i32::try_from(rows).expect("fewer rows than it has"),
+            cols: self.cols,
+            memory: Arc::clone(&self.memory),
+            at: self.at.start..self.at.start + bytes,
+            column_parts: 1,
+        }
     }
 
     /// Its bytes on the GPU.

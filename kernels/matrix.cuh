@@ -1711,6 +1711,16 @@ SINGLE_PRODUCTS(iq2_s, Iq2SLevels)
                                          cols / 128);                                                            \
     }
 
+// Copies the `count` rows of `from` that `rows` names, `width` bytes each, into `to` in the list's order. A thread
+// a byte.
+extern "C" __global__ void gather_row_bytes(const uint8_t* from, const unsigned* rows, uint8_t* to, int count,
+                                            int width) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < static_cast<size_t>(count) * width) {
+        to[i] = from[static_cast<size_t>(rows[i / width]) * width + i % width];
+    }
+}
+
 // f16 products of a chunk's tokens on the tensor cores, with each weight's scales folded in.
 
 // Block of 256 threads: each thread converts eight floats of `x` to f16, `n` of them in all.

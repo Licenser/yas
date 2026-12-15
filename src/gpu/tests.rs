@@ -721,6 +721,40 @@ proptest! {
     // Each case starts kernels on the GPU.
     #![proptest_config(ProptestConfig::with_cases(16))]
 
+    /// A matrix's first rows, and its rows a list names gathered in the list's order, give a
+    /// token those rows' products of the whole matrix, bit for bit.
+    #[test]
+    fn rows_taken_from_a_matrix_multiply_as_in_the_whole(
+        kind in kind(),
+        rows in 1..40_usize,
+        cols in (1..4_usize).prop_map(|steps| steps * 256),
+        first in 1..40_usize,
+        listed in prop::collection::vec(any::<u32>(), 1..60),
+        seed in any::<u64>(),
+    ) {
+        let first = first.min(rows);
+        let listed: Vec<u32> = (listed.iter())
+            .map(|&row| row % u32::try_from(rows).unwrap())
+            .collect();
+        let mut rng = StdRng::seed_from_u64(seed);
+        let bytes = drawn(kind, rows, cols, &mut rng);
+        let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
+        let matrix = GPU.matrix(&Matrix::new(kind, &dims, &bytes).unwrap()).unwrap();
+        let token: Vec<f32> = (0..cols).map(|_| rng.random_range(-1.0..1.0)).collect();
+        let token = GPU.upload(&token).unwrap();
+        let products = |matrix: &GpuMatrix| {
+            let mut out = GPU.zeros(matrix.rows()).unwrap();
+            matrix.apply(&GPU, &token, &mut out).unwrap();
+            let got = GPU.download(&out).unwrap();
+            got.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        };
+        let whole = products(&matrix);
+        prop_assert_eq!(products(&matrix.first_rows(first)), &whole[..first]);
+        let gathered = GPU.gathered_rows(&matrix, &listed).unwrap();
+        let want: Vec<u32> = listed.iter().map(|&row| whole[row as usize]).collect();
+        prop_assert_eq!(products(&gathered), want);
+    }
+
     /// A matrix whose columns split into parts gives each token the products the whole matrix
     /// gives, up to the order of the sums, and gives it bit for bit in any batch the same kernels
     /// take: its parts hang on its shape alone.

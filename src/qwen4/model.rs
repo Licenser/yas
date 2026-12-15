@@ -9,6 +9,7 @@ use crate::matrix::{Matrix, MatrixError};
 use crate::ngram::{Before, HashTables, Lookback, NgramHash, NgramRules};
 use crate::qwen4::behind::Behind;
 use crate::qwen4::config::{Config, ConfigError, Mixer};
+use crate::qwen4::head_ids::HeadIds;
 use crate::qwen4::kernels::{
     HeadsIn, Kernels, Likeliest, Mask, MoeParts, PERSIST_TOKENS, Picks, Prepare,
 };
@@ -107,7 +108,15 @@ struct NextState {
     layer: LayerState,
     behind: Behind,
     kept: Buffer<f32>,
+    /// The ids a draft's head reads.
+    ids: HeadIds,
+    /// The output's rows of the ids read past the first, gathered when a draft asks after a
+    /// change.
+    head: Option<GpuMatrix>,
 }
+
+/// The ids a draft's head reads besides those its sequence has read: the vocabulary's first.
+const FIRST_IDS: usize = 32_768;
 
 /// The trunk's rows of streams a sequence keeps for the next-token layer at most: what a pass of a
 /// few tokens leaves before the layer catches up.
@@ -693,6 +702,8 @@ impl<'a> Model<'a> {
                 layer: state(&mixer)?,
                 behind: Behind::default(),
                 kept: self.gpu.lasting_zeros(KEPT * width)?,
+                ids: HeadIds::new(FIRST_IDS),
+                head: None,
             }));
         }
         Ok(())
@@ -878,8 +889,8 @@ impl<'a> Model<'a> {
         self.gpu.download_rows(&logits, last.len() / width)
     }
 
-    /// The next-token layer's drafts after `token`, the trunk's next, with their chances: up to
-    /// `most` while the chances' product is at least `least`.
+    /// The next-token layer's drafts after `token`, the trunk's next, with their chances among
+    /// the ids its head reads: up to `most` while the chances' product is at least `least`.
     ///
     /// # Errors
     ///
@@ -907,6 +918,8 @@ impl<'a> Model<'a> {
             layer,
             behind,
             kept,
+            ids,
+            head,
         } = state;
         let read = behind.read_with(token);
         let count = read.tokens.len();
@@ -922,8 +935,7 @@ impl<'a> Model<'a> {
         loop {
             let int8 = self.takes_rows(&[&self.output], 1);
             let Read { x, rows, .. } = self.read(&latest, &next.head, int8)?;
-            let logits = (self.output).apply_on_gpu(self.gpu, with_rows(&x, rows.as_deref()))?;
-            let Some(&drafted) = self.kernels.likeliest(&logits, 1)?.first() else {
+            let Some(drafted) = self.drafted(with_rows(&x, rows.as_deref()), ids, head)? else {
                 break;
             };
             chance *= drafted.chance;
@@ -1011,6 +1023,43 @@ impl<'a> Model<'a> {
         Ok(true)
     }
 
+    /// The likeliest id after the head's mixed row `x`, and its chance, over the rows of `ids`
+    /// where the output is on the GPU, else over every id.
+    fn drafted(
+        &self,
+        x: Tokens<'_>,
+        ids: &HeadIds,
+        head: &mut Option<GpuMatrix>,
+    ) -> Result<Option<Likeliest>, GpuError> {
+        let gpu = self.gpu;
+        let output = (self.output.matrix_on(gpu)).filter(|output| output.rows() > FIRST_IDS);
+        let Some(output) = output else {
+            let logits = self.output.apply_on_gpu(gpu, x)?;
+            return Ok(self.kernels.likeliest(&logits, 1)?.first().copied());
+        };
+        if head.is_none() && !ids.later().is_empty() {
+            let later: Vec<u32> = ids.later().iter().map(|token| token.0).collect();
+            *head = Some(gpu.gathered_rows(output, &later)?);
+        }
+        let first = output.first_rows(FIRST_IDS);
+        // SAFETY: the products and copies write every logit.
+        let mut logits = unsafe { gpu.unwritten::<f32>(ids.rows()) }?;
+        let mut at = 0;
+        for part in [Some(&first), head.as_ref()].into_iter().flatten() {
+            // SAFETY: `apply` writes every product.
+            let mut products = unsafe { gpu.unwritten::<f32>(part.rows()) }?;
+            part.apply(gpu, x, &mut products)?;
+            let mut to = logits.slice_mut(at..at + part.rows());
+            gpu.copy_into(&products.slice(..), &mut to)?;
+            at += part.rows();
+        }
+        let likeliest = self.kernels.likeliest(&logits, 1)?.first().copied();
+        Ok(likeliest.map(|drafted| Likeliest {
+            token: ids.id(drafted.token.0 as usize),
+            ..drafted
+        }))
+    }
+
     /// Keeps a trunk pass's `streams` of `tokens` for the next-token layer, which catches up on
     /// what it has yet to read once that is a few tokens or more.
     fn keep_for_next(
@@ -1023,6 +1072,9 @@ impl<'a> Model<'a> {
             return Ok(());
         };
         let gpu = self.gpu;
+        if state.ids.read(tokens) {
+            state.head = None;
+        }
         let width = self.config.hyper.copies * self.config.dim;
         let held = state.behind.rows();
         state.behind.passed(tokens);
