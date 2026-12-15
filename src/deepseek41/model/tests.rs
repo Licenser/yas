@@ -860,7 +860,7 @@ fn a_model_on_the_gpu_moves_toward_what_a_start_by_the_profile_holds() {
     let experts = config.moe.experts;
     // A routed expert of the tiny model is three BF16 matrices.
     let expert = 3 * config.dim * config.moe.hidden * 2;
-    // Layer 5 runs few tokens, so a start places its expert of a peaked profile first.
+    // Layer 5 picks its experts alike, so a start gives its room to other layers' hottest.
     let placing = profile_by(&config, |_, e| 1 << (experts - 1 - e));
     let followed = profile_by(&config, |layer, e| if layer == 5 { 1 } else { 1 << e });
     let load = |profile| {
@@ -1066,59 +1066,25 @@ fn matrices(planned: Vec<ExpertPlace>) -> Vec<[Planned; 3]> {
 static TINY: LazyLock<Config> = LazyLock::new(|| Reference::open("tiny.gguf").config());
 
 proptest! {
-    /// Without a profile, routed experts take GPU memory from the last on. With one, first the
-    /// experts of the layers that run a prompt's last tokens that a pass likely picks, by share; then
-    /// each other layer's experts, hottest first, a rank of every layer at a time; then the rest.
+    /// Without a profile, routed experts take GPU memory from the last on; with one, the largest
+    /// shares of their layers' picks first, the later of two equal ones before the other.
     #[test]
-    fn likely_last_experts_then_each_layers_hottest_take_the_gpu_first(
-        picks in vec(0_u32..100, 64),
-        pass in 1_usize..2048,
-    ) {
+    fn the_hottest_experts_take_the_gpu_first(picks in vec(0_u32..100, 64)) {
         let config = &*TINY;
         let experts = config.moe.experts;
         let owners: Vec<(usize, ExpertId)> = (0..config.layers.len())
             .flat_map(|layer| (0..experts).map(move |e| (layer, ExpertId(e))))
             .collect();
         let last_first: Vec<usize> = (0..owners.len()).rev().collect();
-        prop_assert_eq!(placement(config, None, &owners, pass), last_first);
+        prop_assert_eq!(placement(None, &owners), last_first);
         let bytes: Vec<u8> = picks.iter().flat_map(|p| p.to_le_bytes()).collect();
         let profile = Profile::from_bytes(&bytes, experts).unwrap();
-        let order = placement(config, Some(&profile), &owners, pass);
+        let order = placement(Some(&profile), &owners);
         let mut every = order.clone();
         every.sort_unstable();
         prop_assert_eq!(every, (0..owners.len()).collect::<Vec<_>>());
-        let layer = |i: &usize| owners[*i].0;
         let share = |i: &usize| profile.share(owners[*i].0, owners[*i].1);
-        let last_tokens = |i: &usize| reaching(config, layer(i), 0) < usize::MAX;
-        let first = order.iter().take_while(|i| last_tokens(i)).count();
-        let rest = order[first..].iter().take_while(|i| !last_tokens(i)).count();
-        let (likely, others, unlikely) = (
-            &order[..first],
-            &order[first..first + rest],
-            &order[first + rest..],
-        );
-        prop_assert!(unlikely.iter().all(last_tokens));
-        prop_assert_eq!(others.len(), order.iter().filter(|i| !last_tokens(i)).count());
-        for run in [likely, unlikely] {
-            prop_assert!(run.iter().map(share).is_sorted_by(|a, b| a >= b));
-        }
-        // A layer's experts a pass likely picks run more than those it likely leaves.
-        for (a, b) in likely.iter().flat_map(|a| unlikely.iter().map(move |b| (a, b))) {
-            prop_assert!(layer(a) != layer(b) || share(a) >= share(b));
-        }
-        // Each other layer holds its hottest first, one more than any other layer at most.
-        let layers = others.iter().map(layer).collect::<std::collections::BTreeSet<_>>();
-        let mut held = vec![0_usize; config.layers.len()];
-        for (n, i) in others.iter().enumerate() {
-            held[layer(i)] += 1;
-            let counts: Vec<usize> = layers.iter().map(|&l| held[l]).collect();
-            prop_assert!(counts.iter().max().unwrap() - counts.iter().min().unwrap() <= 1);
-            let earlier = &others[..n];
-            prop_assert!(earlier.iter().all(|e| layer(e) != layer(i) || share(e) >= share(i)));
-        }
-        // A rank goes from the later layers to the earlier.
-        let firsts: Vec<usize> = others.iter().take(layers.len()).map(layer).collect();
-        prop_assert!(firsts.is_sorted_by(|a, b| a > b));
+        prop_assert!(order.is_sorted_by(|a, b| (share(a), a) >= (share(b), b)));
     }
 }
 

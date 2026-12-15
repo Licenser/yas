@@ -34,7 +34,6 @@ use crate::weights::Weights;
 use crate::weights::plan::{Plan, Planned, Reading};
 use cudarc::driver::CudaSlice;
 use rayon::prelude::*;
-use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
 use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -855,49 +854,17 @@ fn plan_dense<'a>(
 /// 8-byte entry a 4 KiB page.
 const LOCKED_PER_TABLE_BYTE: usize = 512;
 
-/// The odds from which a pass likely picks an expert.
-const LIKELY: f64 = 0.9999;
-
 /// The order routed experts, each of `owners`' layer and id, take GPU memory in: from the last on,
-/// but with a `profile` first the experts of the last tokens' layers that a pass of `pass` tokens
-/// likely picks, by share; then each other layer's hottest, a rank at a time; then the rest.
-fn placement(
-    config: &Config,
-    profile: Option<&Profile>,
-    owners: &[(usize, ExpertId)],
-    pass: usize,
-) -> Vec<usize> {
-    // The last layers run a prompt's last tokens only, too few to hide the copies of their experts.
-    let last_first = (0..owners.len()).rev();
-    let Some(profile) = profile else {
-        return last_first.collect();
-    };
-    let shares: Vec<f64> = (owners.iter())
-        .map(|&(layer, expert)| profile.share(layer, expert))
-        .collect();
-    let by_share = |a: &usize, b: &usize| shares[*b].total_cmp(&shares[*a]);
-    let (last, mut rest): (Vec<usize>, Vec<usize>) =
-        last_first.partition(|&i| reaching(config, owners[i].0, 0) < usize::MAX);
-    // The odds that a pass picks an expert, of its layer's tokens each picking `used` at random.
-    let picked = |i: usize| {
-        let picks = config.moe.used * reaching(config, owners[i].0, 0).min(pass);
-        let picks = f64::from(u32::try_from(picks).unwrap_or(u32::MAX));
-        1.0 - (-picks * shares[i]).exp()
-    };
-    let (mut likely, mut unlikely): (Vec<usize>, Vec<usize>) =
-        last.into_iter().partition(|&i| picked(i) >= LIKELY);
-    likely.sort_by(by_share);
-    unlikely.sort_by(by_share);
-    // Every other layer copies all its experts a pass, so each holds its hottest in turn.
-    rest.sort_by(|a, b| owners[*a].0.cmp(&owners[*b].0).then(by_share(a, b)));
-    let mut rank = vec![0; owners.len()];
-    for layer in rest.chunk_by(|a, b| owners[*a].0 == owners[*b].0) {
-        for (r, &i) in layer.iter().enumerate() {
-            rank[i] = r;
-        }
+/// but with a `profile` those of the largest shares of their layers' picks first.
+fn placement(profile: Option<&Profile>, owners: &[(usize, ExpertId)]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..owners.len()).rev().collect();
+    if let Some(profile) = profile {
+        let shares: Vec<f64> = (owners.iter())
+            .map(|&(layer, expert)| profile.share(layer, expert))
+            .collect();
+        order.sort_by(|&a, &b| shares[b].total_cmp(&shares[a]));
     }
-    rest.sort_by_key(|&i| (rank[i], Reverse(owners[i].0)));
-    likely.into_iter().chain(rest).chain(unlikely).collect()
+    order
 }
 
 /// Each layer's experts, the hottest by its `shares` first.
@@ -1149,8 +1116,8 @@ struct Mark {
 impl<'a> Model<'a> {
     /// The model in `gguf`, which `config` describes: the weights it multiplies on the first of
     /// `gpus` where it has a kernel for them, then as many routed experts as fit on each of them in
-    /// turn, from the last layer back, those of the last tokens' layers hottest first by `profile`;
-    /// the rest, and those on a later GPU as well, in memory. The files are read as `reading` says.
+    /// turn, hottest first by `profile` or else from the last layer back; the rest, and those on a
+    /// later GPU as well, in memory. The files are read as `reading` says.
     /// A pass through the blocks takes at most `pass` tokens, and the first GPU keeps room for one.
     ///
     /// # Errors
@@ -1232,7 +1199,7 @@ impl<'a> Model<'a> {
                 ))
             })
             .collect::<Result<Vec<_>, GpuError>>()?;
-        let order = placement(&config, profile, &owners, pass);
+        let order = placement(profile, &owners);
         let (spots, arena) = plan_experts(&mut plan, &experts, &order, &mut rooms)?;
         let (matrices, cached): (Vec<_>, Vec<_>) = (spots.into_iter())
             .map(|place| (place.matrices, place.cached))
@@ -1424,7 +1391,7 @@ impl<'a> Model<'a> {
         };
         let held = self.held(gpu);
         let owners: Vec<(usize, ExpertId)> = held.iter().map(|held| held.expert).collect();
-        let order = placement(&self.config, Some(profile), &owners, self.pass);
+        let order = placement(Some(profile), &owners);
         let wanted = moves(&held, &order, arena.holes().free(), STAY, usize::MAX);
         let (made, result) = self.make(gpu, &wanted[..wanted.len().min(MOVES)]);
         if let Err(err) = result {
