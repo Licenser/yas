@@ -94,6 +94,7 @@ fn served(model: &mut Model, jobs: Vec<Job>) {
         None,
         None,
         None,
+        None,
         |_, _| {},
     );
 }
@@ -102,7 +103,7 @@ fn served(model: &mut Model, jobs: Vec<Job>) {
 /// conversation of its own; the picks it counted are taken.
 fn alone(model: &mut Model, prompt: Vec<TokenId>, most: u32) -> Vec<Event> {
     let (job, events) = asking(prompt, most);
-    let mut fresh = Conversation::new(model, None);
+    let mut fresh = Conversation::new(model, None, None);
     answer(job, model, &mut fresh, &TOKENIZER, CONTEXT, None, None);
     let _ = model.take_picks();
     sent(events)
@@ -138,6 +139,7 @@ fn each_answer_is_told_with_what_it_came_to() {
         &mut model,
         &TOKENIZER,
         CONTEXT,
+        None,
         None,
         None,
         None,
@@ -191,6 +193,7 @@ fn each_answer_is_logged_with_what_the_model_holds() {
         CONTEXT,
         None,
         Some(log),
+        None,
         None,
         |_, _| {},
     );
@@ -355,7 +358,7 @@ fn follows(
 ) -> Result<Vec<Read>, TestCaseError> {
     let drafts =
         drafter.map(|drafter| (drafter, Drafting::new(drafter, Verify::Fixed(3), CONTEXT)));
-    let mut conversation = Conversation::new(model, drafts);
+    let mut conversation = Conversation::new(model, drafts, None);
     let (mut before, mut reads) = (0, Vec::new());
     for (kept, tail, answer) in steps {
         let read = &conversation.read;
@@ -479,7 +482,7 @@ fn a_prompt_that_ends_at_a_mark_without_its_logits_is_read_from_before_it() {
     let tiny = Reference::open("tiny.gguf");
     let model = host(&tiny);
     let prompt: Vec<TokenId> = (2..7).map(TokenId).collect();
-    let mut conversation = Conversation::new(&model, None);
+    let mut conversation = Conversation::new(&model, None, None);
     let (_, marks) = conversation.resume(&prompt, &model, &TOKENIZER);
     let first = conversation.feed(&prompt, &model, marks);
     conversation.marked.clear();
@@ -506,7 +509,7 @@ fn an_answers_draft_counts_are_those_its_decoding_added() {
     );
     let drafter = drafter.unwrap();
     let drafting = Drafting::new(&drafter, Verify::Fixed(3), CONTEXT);
-    let mut conversation = Conversation::new(&model, Some((&drafter, drafting)));
+    let mut conversation = Conversation::new(&model, Some((&drafter, drafting)), None);
     let tokens = |ids: std::ops::Range<u32>| ids.map(TokenId).collect::<Vec<_>>();
     // Each turn's message goes on after the conversation, the answer before it included.
     let turns = [
@@ -546,7 +549,7 @@ fn where_a_prompt_parts_shows_whether_prompts_hold_a_trailer() {
     let [first, second, _] = trailed();
     let read = [&first[..], &ids(&[30])].concat();
     let shown = |known: Option<Trailer>, prompt: &[TokenId]| {
-        let mut conversation = Conversation::new(&model, None);
+        let mut conversation = Conversation::new(&model, None, None);
         conversation.read.clone_from(&read);
         conversation.marked.push((Position(5), Vec::new()));
         conversation.trailer = known;
@@ -769,7 +772,7 @@ fn each_answers_picks_are_in_the_learned_profiles_file() {
     let path = dir.path().join("learned.bin");
     let (mut learned, _) = Learned::open(&path, None, experts).unwrap();
     let (unlearned, _events) = job();
-    let mut fresh = Conversation::new(&model, None);
+    let mut fresh = Conversation::new(&model, None, None);
     answer(
         unlearned, &mut model, &mut fresh, &TOKENIZER, context, None, None,
     );
@@ -784,7 +787,7 @@ fn each_answers_picks_are_in_the_learned_profiles_file() {
         assert_eq!(written, learnt);
     };
     let (alone, _events) = job();
-    let mut fresh = Conversation::new(&model, None);
+    let mut fresh = Conversation::new(&model, None, None);
     let learning = Some(&mut learned);
     answer(
         alone, &mut model, &mut fresh, &TOKENIZER, context, learning, None,
@@ -800,6 +803,7 @@ fn each_answers_picks_are_in_the_learned_profiles_file() {
         &TOKENIZER,
         context,
         Some(learned),
+        None,
         None,
         None,
         |_, _| {},
@@ -831,6 +835,7 @@ fn a_watcher_is_given_the_model_with_the_answers_picks() {
         &TOKENIZER,
         context,
         Some(learned),
+        None,
         None,
         None,
         |_, model| seen.push(model.picked()),
@@ -1014,7 +1019,7 @@ fn a_drafter_that_leaves_rests_and_its_answers_read_no_drafts() {
     let mut model = host(&tiny);
     let drafter = spark(&tiny, &draft, &model);
     let drafting = Drafting::new(&drafter, FAILING, CONTEXT);
-    let mut conversation = Conversation::new(&model, Some((&drafter, drafting)));
+    let mut conversation = Conversation::new(&model, Some((&drafter, drafting)), None);
     // A first wait longer than the answer, so no test starts.
     let mut rest = Rest::new(breaker("1:64:64", FAILING));
     leave(&mut rest, conversation.drafts.as_mut().unwrap());
@@ -1052,7 +1057,7 @@ fn an_answer_whose_tokens_reach_the_wait_starts_a_test_at_its_start() {
     let mut model = host(&tiny);
     let drafter = spark(&tiny, &draft, &model);
     let drafting = Drafting::new(&drafter, FAILING, CONTEXT);
-    let mut conversation = Conversation::new(&model, Some((&drafter, drafting)));
+    let mut conversation = Conversation::new(&model, Some((&drafter, drafting)), None);
     let mut rest = Rest::new(breaker("1:6:64", FAILING));
     leave(&mut rest, conversation.drafts.as_mut().unwrap());
     // A prompt shorter than a window: the ring holds the sequence from its start.
@@ -1151,7 +1156,7 @@ fn answers_are_the_same_across_leaving_a_test_and_coming_back() {
     let mut model = host(&tiny);
     let drafter = spark(&tiny, &draft, &model);
     let drafting = Drafting::new(&drafter, PAYING, CONTEXT);
-    let mut conversation = Conversation::new(&model, Some((&drafter, drafting)));
+    let mut conversation = Conversation::new(&model, Some((&drafter, drafting)), None);
     let mut rest = Rest::new(breaker("1:1:64", PAYING));
     let mut turns = Vec::new();
     let first: Vec<TokenId> = (2..7).map(TokenId).collect();
@@ -1190,7 +1195,7 @@ fn the_breaker_weighs_an_answer_by_its_own_counts() {
     let mut model = Model::DeepSeek(Box::new(model));
     let drafter = spark(&tiny, &draft, &model);
     let drafting = Drafting::new(&drafter, PAYING, context);
-    let mut conversation = Conversation::new(&model, Some((&drafter, drafting)));
+    let mut conversation = Conversation::new(&model, Some((&drafter, drafting)), None);
     let mut rest = Rest::new(breaker("1:1:64", PAYING));
     let (job, _events) = asking((2..5).map(TokenId).collect(), 3);
     let weighing = Some(&mut rest);
@@ -1236,7 +1241,7 @@ fn the_breaker_weighs_an_answer_by_its_own_counts() {
 fn a_breaker_beside_no_drafter_stays_as_it_was() {
     let tiny = Reference::open("tiny.gguf");
     let mut model = host(&tiny);
-    let mut conversation = Conversation::new(&model, None);
+    let mut conversation = Conversation::new(&model, None, None);
     let mut rest = Rest::new(breaker("1:64:64", FAILING));
     assert_eq!(rest.breaker.answered(UNREAD, JUDGED), Some(Due::Leave));
     let before = rest.breaker.clone();
@@ -1277,6 +1282,7 @@ fn serving_with_a_drafter_at_rest_answers_as_without_one() {
         None,
         None,
         drafts,
+        None,
         |_, _| {
             told += 1;
         },
@@ -1329,6 +1335,7 @@ fn serving_runs_a_test_between_jobs_until_the_drafter_is_back() {
             None,
             None,
             drafts,
+            None,
             |answered, _| {
                 told.send(answered.drafted).unwrap();
             },

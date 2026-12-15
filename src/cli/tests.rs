@@ -72,3 +72,22 @@ fn drafter_out_reads_its_limits_beside_a_drafter() {
     let short = [&drafter[..], &["--drafter-out", "3:256"]].concat();
     assert_eq!(out(&short).unwrap_err().kind(), ErrorKind::ValueValidation);
 }
+
+/// A server drafts with the model's own next-token layer only when asked, a draft a step unless
+/// given another rule, and never beside a drafter, whose drafts a step would read in their place.
+#[test]
+fn own_drafts_are_asked_for_by_a_rule_and_stand_without_a_drafter() {
+    let own = |args: &[&str]| Cli::try_parse_from(args).unwrap().own_drafts();
+    assert_eq!(own(&["yas"]), None);
+    assert_eq!(own(&["yas", "--own-drafts"]), Some(Verify::Fixed(1)));
+    let gated = Verify::Gated {
+        least: 0.5,
+        sure: 0.2,
+    };
+    assert_eq!(own(&["yas", "--own-drafts=gated:0.5:0.2"]), Some(gated));
+    let both = ["yas", "--own-drafts", "--drafter", "d.gguf"];
+    let kind = Cli::try_parse_from(both).unwrap_err().kind();
+    assert_eq!(kind, ErrorKind::ArgumentConflict);
+    let often = Cli::try_parse_from(["yas", "--own-drafts=often"]).unwrap_err();
+    assert_eq!(often.kind(), ErrorKind::ValueValidation);
+}

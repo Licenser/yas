@@ -4,13 +4,16 @@
 mod tests;
 
 use crate::calls::{Call, CallLog};
-use crate::deepseek41::model::draft::{Breaker, DraftCounts, Drafter, Drafting, Due, Trial};
+use crate::deepseek41::model::draft::{
+    Breaker, DraftCounts, Drafter, Drafting, Due, Trial, Verify,
+};
 use crate::deepseek41::moe::Picks;
 use crate::deepseek41::profile::{Profile, ProfileError};
 use crate::generate::{self, Answered, Span};
 use crate::model::{Model, Sequence};
 use crate::openai::{ChatCompletionRequest, FinishReason, ModelId};
 use crate::prompt::{PromptError, Prompter};
+use crate::qwen4;
 use crate::stats::Board;
 use crate::tokenizer::Tokenizer;
 use crate::tokens::{Position, TokenCount, TokenId};
@@ -272,6 +275,9 @@ struct Conversation<'d, 'a> {
     sequence: Sequence,
     /// A drafter and what decodes the answers with its drafts, when one does.
     drafts: Option<(&'d Drafter<'a>, Drafting)>,
+    /// What decodes the answers with the drafts of the model's own next-token layer, when it
+    /// loaded one.
+    own: Option<qwen4::draft::Drafting>,
     /// The tokens the sequence has read.
     read: Vec<TokenId>,
     /// The logits at the ends of the latest prompts the sequence holds, by their positions,
@@ -282,11 +288,23 @@ struct Conversation<'d, 'a> {
 }
 
 impl<'d, 'a> Conversation<'d, 'a> {
-    /// A conversation `model` has read nothing of, its answers decoded by `drafts`.
-    fn new(model: &Model, drafts: Option<(&'d Drafter<'a>, Drafting)>) -> Self {
+    /// A conversation `model` has read nothing of, its answers decoded by `drafts`, or by the
+    /// drafts of its own next-token layer read by `own` where it loaded one.
+    fn new(
+        model: &Model,
+        drafts: Option<(&'d Drafter<'a>, Drafting)>,
+        own: Option<Verify>,
+    ) -> Self {
+        let own = match (model, own) {
+            (Model::Qwen4(model), Some(verify)) if model.drafts() => {
+                Some(qwen4::draft::Drafting::new(model.context(), verify))
+            }
+            _ => None,
+        };
         Self {
             sequence: model.sequence(),
             drafts,
+            own,
             read: Vec::new(),
             marked: Vec::new(),
             trailer: None,
@@ -299,9 +317,10 @@ impl<'d, 'a> Conversation<'d, 'a> {
         if let Some((drafter, drafting)) = &mut drafts {
             drafting.restart(drafter);
         }
+        let own = self.own.as_ref().map(qwen4::draft::Drafting::verify);
         *self = Self {
             trailer: self.trailer,
-            ..Self::new(model, drafts)
+            ..Self::new(model, drafts, own)
         };
     }
 
@@ -391,6 +410,13 @@ impl<'d, 'a> Conversation<'d, 'a> {
         {
             return drafting.next(drafter, model, sequence, *token);
         }
+        if let (Some(drafting), [token]) = (&mut self.own, tokens)
+            && held >= marks.end.0 as usize
+            && let (Model::Qwen4(model), Sequence::Qwen4(sequence)) = (model, &mut self.sequence)
+        {
+            return (drafting.next(model, sequence, *token))
+                .unwrap_or_else(|err| panic!("the GPU cannot run the pass: {err}"));
+        }
         // A mark stands between two passes, so the tokens in front of a trailer are read first.
         let front = (marks.trailer)
             .and_then(|start| (start.0 as usize).checked_sub(held))
@@ -417,6 +443,11 @@ impl<'d, 'a> Conversation<'d, 'a> {
             (Some((drafter, drafting)), Model::DeepSeek(model), Sequence::DeepSeek(sequence)) => {
                 drafting.read(drafter, model, sequence, tokens)
             }
+            (_, Model::Qwen4(model), Sequence::Qwen4(sequence)) if self.own.is_some() => {
+                let drafting = self.own.as_mut().expect("checked above");
+                (drafting.read(model, sequence, tokens))
+                    .unwrap_or_else(|err| panic!("the GPU cannot run the pass: {err}"))
+            }
             (_, model, sequence) => model.forward(tokens, sequence),
         }
     }
@@ -438,13 +469,17 @@ impl<'d, 'a> Conversation<'d, 'a> {
     /// Takes the drafts the answer passed over out of the sequence in `model`, and gives the
     /// drafts read and kept since the counts `before`.
     fn settle(&mut self, model: &Model, before: DraftCounts) -> DraftCounts {
-        let (Some((_, drafting)), Model::DeepSeek(model), Sequence::DeepSeek(sequence)) =
-            (&mut self.drafts, model, &mut self.sequence)
-        else {
-            return DraftCounts::default();
-        };
-        drafting.settle(model, sequence);
-        let now = drafting.counts();
+        match (&mut self.drafts, &mut self.own, model, &mut self.sequence) {
+            (Some((_, drafting)), _, Model::DeepSeek(model), Sequence::DeepSeek(sequence)) => {
+                drafting.settle(model, sequence);
+            }
+            (_, Some(drafting), Model::Qwen4(model), Sequence::Qwen4(sequence)) => {
+                (drafting.settle(model, sequence))
+                    .unwrap_or_else(|err| panic!("the GPU cannot take the drafts back: {err}"));
+            }
+            _ => return DraftCounts::default(),
+        }
+        let now = self.counts();
         DraftCounts {
             steps: now.steps - before.steps,
             read: now.read - before.read,
@@ -455,10 +490,9 @@ impl<'d, 'a> Conversation<'d, 'a> {
 
     /// The drafts read and kept so far.
     fn counts(&self) -> DraftCounts {
-        self.drafts
-            .as_ref()
-            .map(|(_, drafting)| drafting.counts())
-            .unwrap_or_default()
+        let theirs = self.drafts.as_ref().map(|(_, drafting)| drafting.counts());
+        let own = self.own.as_ref().map(qwen4::draft::Drafting::counts);
+        theirs.or(own).unwrap_or_default()
     }
 }
 
@@ -652,9 +686,10 @@ fn next(queue: &Receiver<Job>, rest: Option<&mut Rest>) -> Next {
 /// Answers the jobs of `queue` in turn until every handle on the engine has gone; `context` bounds
 /// a job's prompt and answer together, `learned` learns each answer's picks, `log` gets a line for
 /// each answer, `drafts` hold a drafter, what decodes with its drafts and the breaker that rests
-/// it, for a model that decodes with drafts, and `watch` is told what each answer came to, with
-/// the model as the answer left it. While the drafter rests, its tests run between jobs, a slice at
-/// a time while no job waits.
+/// it, for a model that decodes with drafts, `own` the rule of the drafts of the model's own
+/// next-token layer, and `watch` is told what each answer came to, with the model as the answer
+/// left it. While the drafter rests, its tests run between jobs, a slice at a time while no job
+/// waits.
 #[expect(
     clippy::too_many_arguments,
     reason = "the jobs and the model, then what answers are read, learned, logged and drafted with"
@@ -667,6 +702,7 @@ pub fn serve(
     mut learned: Option<Learned>,
     mut log: Option<CallLog>,
     drafts: Option<(&Drafter, Drafting, Option<Breaker>)>,
+    own: Option<Verify>,
     mut watch: impl FnMut(&Answered, &Model),
 ) {
     // DeepSeek's model alone decodes with drafts.
@@ -675,7 +711,7 @@ pub fn serve(
         Some((drafter, drafting, breaker)) => (Some((drafter, drafting)), breaker),
         None => (None, None),
     };
-    let mut conversation = Conversation::new(model, drafts);
+    let mut conversation = Conversation::new(model, drafts, own);
     let mut rest = breaker.map(Rest::new);
     loop {
         let mut job = match next(&queue, rest.as_mut()) {

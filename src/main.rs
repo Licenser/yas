@@ -232,10 +232,20 @@ fn start(
         }
     };
     let drafts = match &architecture {
-        Architecture::DeepSeek(_) => cli.drafter().map(drafts(cli)).transpose()?,
-        Architecture::Qwen4(_) => {
+        Architecture::DeepSeek(_) => {
+            if cli.own_drafts().is_some() {
+                tracing::warn!(
+                    "own drafts come from Qwen4's next-token layer; this model ignores them"
+                );
+            }
+            cli.drafter().map(drafts(cli)).transpose()?
+        }
+        Architecture::Qwen4(config) => {
             if cli.drafter().is_some() {
                 tracing::warn!("a drafter drafts for DeepSeek's models; this model ignores it");
+            }
+            if cli.own_drafts().is_some() && config.next.is_none() {
+                tracing::warn!("the model has no next-token layer to draft with");
             }
             None
         }
@@ -258,6 +268,7 @@ fn start(
         tokenizer,
         context,
         drafts,
+        own_drafts: cli.own_drafts(),
     };
     let (loaded, outcome) = mpsc::sync_channel(1);
     let (alive, gone) = oneshot::channel::<()>();
@@ -340,6 +351,8 @@ struct Loading {
     context: TokenCount,
     /// The drafter, when the model decodes with drafts.
     drafts: Option<Drafts>,
+    /// The rule of the drafts of the model's own next-token layer, when it decodes with them.
+    own_drafts: Option<Verify>,
 }
 
 /// A drafter's file, the ordinal of its GPU when one is named, the rule its drafts are read by,
@@ -409,9 +422,12 @@ impl Loading {
                     .map(|model| Model::DeepSeek(Box::new(model)))
                     .map_err(|err| StartError::load(err, self.gguf.absent()))
             }
-            Architecture::Qwen4(_) => qwen4::model::Model::load(&self.gguf, &gpus[0], false)
-                .map(|model| Model::Qwen4(Box::new(model)))
-                .map_err(StartError::Qwen4Load),
+            Architecture::Qwen4(_) => {
+                let next = self.own_drafts.is_some();
+                qwen4::model::Model::load(&self.gguf, &gpus[0], next)
+                    .map(|model| Model::Qwen4(Box::new(model)))
+                    .map_err(StartError::Qwen4Load)
+            }
         };
         match loading {
             Ok(mut model) => {
@@ -443,6 +459,7 @@ impl Loading {
                     self.learned,
                     self.log,
                     drafts,
+                    self.own_drafts,
                     |answered, model| {
                         board.record(answered.into());
                         place(model);
