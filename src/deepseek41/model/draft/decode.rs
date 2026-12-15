@@ -180,7 +180,7 @@ const PROBE: usize = 16;
 
 /// What the latest steps that read drafts kept, for a gated rule.
 #[derive(Debug, Default)]
-struct History {
+pub(crate) struct History {
     /// The drafts each kept, oldest first.
     kept: VecDeque<f32>,
     /// Steps since the drafter last drafted.
@@ -189,7 +189,7 @@ struct History {
 
 impl History {
     /// Whether the next step drafts under `verify`; counts it.
-    fn drafts(&mut self, verify: Verify) -> bool {
+    pub(crate) fn drafts(&mut self, verify: Verify) -> bool {
         let drafts = match verify {
             Verify::Gated { least, .. } => {
                 self.kept.len() < usize::from(LATEST)
@@ -203,7 +203,7 @@ impl History {
     }
 
     /// Adds a step that kept `kept` of the drafts it read.
-    fn push(&mut self, kept: usize) {
+    pub(crate) fn push(&mut self, kept: usize) {
         if self.kept.len() == usize::from(LATEST) {
             self.kept.pop_front();
         }

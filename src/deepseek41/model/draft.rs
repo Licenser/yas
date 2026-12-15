@@ -10,6 +10,7 @@ mod tests;
 mod trial;
 
 pub use breaker::{Breaker, Due, Limits, LimitsError};
+pub(crate) use decode::History;
 pub use decode::{DraftCounts, Drafting, Verify, VerifyError};
 pub use fly::{Correction, FlyWeights, Fusion};
 pub use trial::Trial;

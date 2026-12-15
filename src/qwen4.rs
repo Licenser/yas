@@ -3,6 +3,7 @@
 
 pub mod behind;
 pub mod config;
+pub mod draft;
 pub mod kernels;
 pub mod model;
 pub mod moe;
