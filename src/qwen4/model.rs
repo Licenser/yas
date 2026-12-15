@@ -214,8 +214,9 @@ struct Undo {
     normed: Option<Buffer<f32>>,
 }
 
-/// How many marks a sequence keeps: its latest.
-const MARKS: usize = 3;
+/// How many marks a sequence keeps: its latest, those of a few prompts with a mark in front of a
+/// user turn each.
+pub const MARKS: usize = 6;
 
 /// What a sequence held between two passes, `at` the position of its next token. The attention
 /// layers' rows up to there stay as they are, so a mark holds the rest of its state.

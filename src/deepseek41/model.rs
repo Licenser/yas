@@ -1010,7 +1010,7 @@ impl Sequence {
 }
 
 /// How many marks a sequence keeps: its latest.
-const MARKS: usize = 3;
+pub const MARKS: usize = 3;
 
 /// The most tokens a pass after a mark reads for [`Model::cut`] to take it back.
 pub const KEPT_TOKENS: usize = 16;

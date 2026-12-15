@@ -86,6 +86,15 @@ impl Model<'_> {
         }
     }
 
+    /// How many marks a sequence keeps, its latest.
+    #[must_use]
+    pub fn marks_kept(&self) -> usize {
+        match self {
+            Self::DeepSeek(_) => deepseek41::model::MARKS,
+            Self::Qwen4(_) => qwen4::model::MARKS,
+        }
+    }
+
     /// How often each layer picked each of its experts since the last call, of a model that
     /// counts its picks.
     #[must_use]

@@ -265,12 +265,78 @@ impl Trailer {
 }
 
 /// Where the read of a prompt marks its sequence.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Marks {
     /// In front of the prompt's trailer, in a conversation whose prompts hold one.
     trailer: Option<Position>,
+    /// In front of user turns, or where the read starts, earliest first.
+    users: Vec<Position>,
     /// At the prompt's end.
     end: Position,
+}
+
+/// How a conversation marks a read in front of the user turns it reads. A mark stands between two
+/// passes, and a pass costs about as much as reading a few hundred tokens more.
+#[derive(Clone, Copy, Debug)]
+struct Spacing {
+    /// The fewest tokens in front of a turn worth a pass of their own; a turn closer to where the
+    /// read starts is marked there.
+    front: usize,
+    /// The fewest tokens from the last turn to the prompt's end that earn it a mark, unless the
+    /// conversation's prompts replace their last turn.
+    rest: usize,
+    /// The fewest tokens between marks in front of earlier turns.
+    apart: usize,
+}
+
+/// How a conversation marks in front of user turns: a client's block of instructions as the last
+/// turn runs to thousands of tokens.
+const SPACING: Spacing = Spacing {
+    front: 256,
+    rest: 2048,
+    apart: 8192,
+};
+
+impl Spacing {
+    /// Where a read from `read` marks a prompt of `end` tokens in front of its user turns, which
+    /// start at `users`: in front of the last it reads where that leaves `rest` tokens or the
+    /// conversation's prompts replace it, or at `read` when the turn is closer than `front`; in
+    /// front of earlier turns `apart` from the read's start, each other and the last, the latest
+    /// `spare` of them.
+    fn marks(
+        self,
+        users: &[Position],
+        read: usize,
+        end: usize,
+        replaces: bool,
+        spare: usize,
+    ) -> Vec<Position> {
+        let unread: Vec<usize> = (users.iter().map(|start| start.0 as usize))
+            .filter(|start| (read..end).contains(start))
+            .collect();
+        let Some((&last, earlier)) = unread.split_last() else {
+            return Vec::new();
+        };
+        let mut marks = Vec::new();
+        let mut from = read;
+        for &start in earlier {
+            if start - from >= self.apart && last - start >= self.apart {
+                marks.push(start);
+                from = start;
+            }
+        }
+        marks.drain(..marks.len().saturating_sub(spare));
+        let from = marks.last().copied().unwrap_or(read);
+        if last - from < self.front {
+            // A mark where the read starts keeps the turn within a short read.
+            if from == read && read > 0 {
+                marks.push(read);
+            }
+        } else if end - last >= self.rest || replaces {
+            marks.push(last);
+        }
+        marks.into_iter().map(position).collect()
+    }
 }
 
 /// The conversation the engine answered last, as the model holds it.
@@ -288,6 +354,12 @@ struct Conversation<'d, 'a> {
     marked: Vec<(Position, Vec<f32>)>,
     /// The trailer its prompts hold, as the last prompt to part within the one before it showed.
     trailer: Option<Trailer>,
+    /// Where the last prompt's last user turn starts.
+    last_user: Option<Position>,
+    /// Whether its prompts replace their last user turn, as the last prompt to part within the one
+    /// before it showed.
+    replaces: bool,
+    spacing: Spacing,
 }
 
 impl<'d, 'a> Conversation<'d, 'a> {
@@ -311,10 +383,13 @@ impl<'d, 'a> Conversation<'d, 'a> {
             read: Vec::new(),
             marked: Vec::new(),
             trailer: None,
+            last_user: None,
+            replaces: false,
+            spacing: SPACING,
         }
     }
 
-    /// Starts a new sequence of `model` for the conversation, whose trailer stays known.
+    /// Starts a new sequence of `model` for the conversation, whose ways stay known.
     fn restart(&mut self, model: &Model) {
         let mut drafts = self.drafts.take();
         if let Some((drafter, drafting)) = &mut drafts {
@@ -323,13 +398,17 @@ impl<'d, 'a> Conversation<'d, 'a> {
         let own = self.own.as_ref().map(qwen4::draft::Drafting::verify);
         *self = Self {
             trailer: self.trailer,
+            last_user: self.last_user,
+            replaces: self.replaces,
+            spacing: self.spacing,
             ..Self::new(model, drafts, own)
         };
     }
 
     /// Learns from `prompt`, which shares `shared` tokens with the sequence, whether the
-    /// conversation's prompts hold a trailer: where it parts within the prompt before it shows
-    /// the trailer it went on without, and going on after that prompt shows that they hold none.
+    /// conversation's prompts hold a trailer or replace their last user turn: where it parts
+    /// within the prompt before it shows the trailer it went on without, or else whether it parts
+    /// within that prompt's last user turn; going on after that prompt shows that they do neither.
     fn notice(&mut self, shared: usize, prompt: &[TokenId], tokenizer: &Tokenizer) {
         // The latest logits kept are those at the end of the prompt before.
         let Some(&(Position(before), _)) = self.marked.last() else {
@@ -338,18 +417,23 @@ impl<'d, 'a> Conversation<'d, 'a> {
         let before = before as usize;
         if shared < before {
             self.trailer = Trailer::taken(&self.read[..before], shared, prompt, tokenizer);
+            let within = (self.last_user).is_some_and(|start| start.0 as usize <= shared);
+            self.replaces = self.trailer.is_none() && within;
         } else if prompt.len() > before {
             self.trailer = None;
+            self.replaces = false;
         }
     }
 
-    /// Readies the sequence for `prompt` and gives how many of its tokens the sequence has read,
-    /// and where the read of the others marks it. It has read all it holds when the prompt goes
-    /// on after them; else those up to its last mark among the tokens the prompt shares, all of
-    /// the prompt only at a mark whose logits are kept; or none, in a new sequence of `model`.
+    /// Readies the sequence for `prompt`, whose user turns start at `users`, and gives how many of
+    /// its tokens the sequence has read, and where the read of the others marks it. It has read
+    /// all it holds when the prompt goes on after them; else those up to its last mark among the
+    /// tokens the prompt shares, all of the prompt only at a mark whose logits are kept; or none,
+    /// in a new sequence of `model`.
     fn resume(
         &mut self,
         prompt: &[TokenId],
+        users: &[Position],
         model: &Model,
         tokenizer: &Tokenizer,
     ) -> (TokenCount, Marks) {
@@ -377,24 +461,29 @@ impl<'d, 'a> Conversation<'d, 'a> {
                 }
             }
         }
-        let read = TokenCount(u32::try_from(self.read.len()).unwrap_or(u32::MAX));
+        let read = self.read.len();
         let trailer = (self.trailer).and_then(|trailer| trailer.start(prompt, tokenizer));
+        // Room for the marks in front of the last turn, of the trailer and of the end.
+        let spare = model.marks_kept().saturating_sub(3);
+        let end = prompt.len();
         let marks = Marks {
             trailer: trailer.map(position),
-            end: position(prompt.len()),
+            users: (self.spacing).marks(users, read, end, self.replaces, spare),
+            end: position(end),
         };
-        (read, marks)
+        self.last_user = users.last().copied();
+        (TokenCount(u32::try_from(read).unwrap_or(u32::MAX)), marks)
     }
 
     /// Feeds `tokens` to the sequence in `model` and gives the logits after the last of them, or
     /// of no tokens those kept at its end. It marks the sequence at the places of `marks` among
-    /// the tokens: in front of a trailer, which it reads in a pass of its own, and at the end,
-    /// where it keeps the logits.
+    /// the tokens: in front of user turns and of a trailer, the tokens in front of each read in a
+    /// pass of their own, and at the end, where it keeps the logits.
     ///
     /// # Panics
     ///
     /// When no tokens are fed where no logits are kept.
-    fn feed(&mut self, tokens: &[TokenId], model: &Model, marks: Marks) -> Vec<f32> {
+    fn feed(&mut self, tokens: &[TokenId], model: &Model, marks: &Marks) -> Vec<f32> {
         let held = self.read.len();
         let reached = position(held + tokens.len());
         if tokens.is_empty() {
@@ -420,16 +509,24 @@ impl<'d, 'a> Conversation<'d, 'a> {
             return (drafting.next(model, sequence, *token))
                 .unwrap_or_else(|err| panic!("the GPU cannot run the pass: {err}"));
         }
-        // A mark stands between two passes, so the tokens in front of a trailer are read first.
-        let front = (marks.trailer)
-            .and_then(|start| (start.0 as usize).checked_sub(held))
-            .filter(|front| (1..tokens.len()).contains(front));
-        let (front, rest) = tokens.split_at(front.unwrap_or(0));
-        if !front.is_empty() {
-            self.read_part(front, model);
-            self.mark(model);
+        let mut from = 0;
+        if position(held) < marks.end {
+            // A mark stands between two passes, so the tokens in front of each are read first.
+            let at = |start: Position| (start.0 as usize).checked_sub(held);
+            let users = (marks.users.iter().copied().filter_map(at)).filter(|&f| f < tokens.len());
+            let trailer = (marks.trailer.and_then(at)).filter(|f| (1..tokens.len()).contains(f));
+            let mut cuts: Vec<usize> = users.chain(trailer).collect();
+            cuts.sort_unstable();
+            cuts.dedup();
+            for cut in cuts {
+                if cut > from {
+                    self.read_part(&tokens[from..cut], model);
+                    from = cut;
+                }
+                self.mark(model);
+            }
         }
-        let logits = self.read_part(rest, model);
+        let logits = self.read_part(&tokens[from..], model);
         if reached == marks.end && self.mark(model) {
             // The earliest leaves first, as the sequence's marks do.
             if self.marked.len() == ENDS {
@@ -773,10 +870,10 @@ fn answer(
     learned: Option<&mut Learned>,
     rest: Option<&mut Rest>,
 ) -> Answered {
-    let (read, marks) = conversation.resume(&job.prompt, model, tokenizer);
+    let (read, marks) = conversation.resume(&job.prompt, &job.users, model, tokenizer);
     let before = conversation.counts();
     let mut answered = generate::answer(job, read, tokenizer, context, |tokens| {
-        conversation.feed(tokens, model, marks)
+        conversation.feed(tokens, model, &marks)
     });
     let drafts = conversation.settle(model, before);
     answered.drafted = TokenCount(u32::try_from(drafts.drafted).unwrap_or(u32::MAX));

@@ -1,6 +1,6 @@
 use super::{
-    Conversation, ENDS, Event, Job, Learned, LearnedError, Next, Reply, Rest, START, Test, Tested,
-    Trailer, answer, next, position, room, serve,
+    Conversation, ENDS, Event, Job, Learned, LearnedError, Next, Reply, Rest, SPACING, START,
+    Spacing, Test, Tested, Trailer, answer, next, position, room, serve,
 };
 use crate::calls::CallLog;
 use crate::deepseek41::fixture::Reference;
@@ -357,9 +357,22 @@ fn follows(
     drafter: Option<&Drafter>,
     steps: &[Step],
 ) -> Result<Vec<Read>, TestCaseError> {
+    follows_marking(model, drafter, steps, SPACING, |_| Vec::new())
+}
+
+/// [`follows`] where the user turns of each prompt start where `users` says, and the conversation
+/// marks in front of them as `spacing` says.
+fn follows_marking(
+    model: &Model,
+    drafter: Option<&Drafter>,
+    steps: &[Step],
+    spacing: Spacing,
+    users: impl Fn(&[TokenId]) -> Vec<Position>,
+) -> Result<Vec<Read>, TestCaseError> {
     let drafts =
         drafter.map(|drafter| (drafter, Drafting::new(drafter, Verify::Fixed(3), CONTEXT)));
     let mut conversation = Conversation::new(model, drafts, None);
+    conversation.spacing = spacing;
     let (mut before, mut reads) = (0, Vec::new());
     for (kept, tail, answer) in steps {
         let read = &conversation.read;
@@ -372,15 +385,15 @@ fn follows(
         if prompt.is_empty() {
             continue;
         }
-        let (held, marks) = conversation.resume(&prompt, model, &TOKENIZER);
+        let (held, marks) = conversation.resume(&prompt, &users(&prompt), model, &TOKENIZER);
         let held = held.0 as usize;
         prop_assert_eq!(&conversation.read[..], &prompt[..held]);
-        let logits = conversation.feed(&prompt[held..], model, marks);
+        let logits = conversation.feed(&prompt[held..], model, &marks);
         let fresh = model.forward(&prompt, &mut model.sequence());
         prop_assert_eq!(bits(&logits), bits(&fresh), "{:?} from {}", prompt, held);
         prop_assert!(conversation.marked.len() <= ENDS);
         for token in answer {
-            conversation.feed(slice::from_ref(token), model, marks);
+            conversation.feed(slice::from_ref(token), model, &marks);
         }
         conversation.settle(model, DraftCounts::default());
         before = prompt.len();
@@ -423,9 +436,27 @@ fn a_kept_conversation_reads_each_prompt_as_a_new_sequence_would() {
     // Few token values, an answer's end and a control token among them, so prompts share starts
     // and hold trailers by chance too.
     let some = |most| vec((1..5_u32).prop_map(TokenId), 0..most);
-    let steps = vec((kept, some(4), some(3)), 2..5);
-    proptest!(ProptestConfig::with_cases(3), |(steps in steps, drafted: bool)| {
-        follows(&model, drafted.then_some(&drafter), &steps)?;
+    // User turns that open at every token 2, marked in front of when a few tokens apart.
+    let opened = |prompt: &[TokenId]| -> Vec<Position> {
+        (0..)
+            .zip(prompt)
+            .filter(|&(_, &token)| token == TokenId(2))
+            .map(|(at, _)| Position(at))
+            .collect()
+    };
+    let near = Spacing {
+        front: 1,
+        rest: 1,
+        apart: 2,
+    };
+    let steps = vec((kept, some(6), some(3)), 2..5);
+    proptest!(ProptestConfig::with_cases(4), |(steps in steps, drafted: bool, turns: bool)| {
+        let drafter = drafted.then_some(&drafter);
+        if turns {
+            follows_marking(&model, drafter, &steps, near, opened)?;
+        } else {
+            follows(&model, drafter, &steps)?;
+        }
     });
 }
 
@@ -477,6 +508,134 @@ fn follows_each(model: &Model, drafter: Option<&Drafter>) {
     assert_eq!(follows(&many).unwrap(), whole(&[0, 1, 2, 3, 3, 0]));
 }
 
+/// Marks in front of user turns as close together as the tiny model's prompts need.
+const CLOSE: Spacing = Spacing {
+    front: 2,
+    rest: 2,
+    apart: 100,
+};
+
+/// A prompt, where its user turns start, and the answer fed after it.
+type Asked = (Vec<TokenId>, Vec<Position>, Vec<TokenId>);
+
+/// Has one conversation of `model`, marking in front of user turns as `spacing` says, read each
+/// prompt of `asked` and feed its answer, and gives how many tokens of each its sequence held; each
+/// prompt is answered as in a new sequence.
+fn held(model: &Model, spacing: Spacing, asked: &[Asked]) -> Vec<usize> {
+    let mut conversation = Conversation::new(model, None, None);
+    conversation.spacing = spacing;
+    let mut helds = Vec::new();
+    for (prompt, users, answer) in asked {
+        let (held, marks) = conversation.resume(prompt, users, model, &TOKENIZER);
+        let held = held.0 as usize;
+        assert_eq!(&conversation.read[..], &prompt[..held]);
+        let logits = conversation.feed(&prompt[held..], model, &marks);
+        let fresh = model.forward(prompt, &mut model.sequence());
+        assert_eq!(bits(&logits), bits(&fresh), "{prompt:?} from {held}");
+        for token in answer {
+            conversation.feed(slice::from_ref(token), model, &marks);
+        }
+        helds.push(held);
+    }
+    helds
+}
+
+/// The positions `raw`.
+fn at(raw: &[u32]) -> Vec<Position> {
+    raw.iter().copied().map(Position).collect()
+}
+
+/// Three prompts of a client that ends each with a block of instructions in a user turn of its own,
+/// its last word changed each time, with where their user turns start and the answers fed after
+/// the first two. Token 2 opens a turn and token 1 ends one, as Qwen4's turns end.
+fn instructed() -> [Asked; 3] {
+    let first = [0, 2, 10, 11, 1, 2, 20, 21, 1, 2, 30, 31, 32, 33, 1, 2, 3];
+    let mut second = vec![0, 2, 10, 11, 1, 2, 20, 21, 1, 2, 3, 40, 41, 1];
+    second.extend([2, 22, 23, 1, 2, 30, 31, 32, 34, 1, 2, 3]);
+    let mut third = second[..18].to_vec();
+    third.extend([2, 3, 42, 1, 2, 24, 1, 2, 30, 31, 32, 35, 1, 2, 3]);
+    [
+        (ids(&first), at(&[5, 9]), ids(&[40, 41, 1])),
+        (ids(&second), at(&[5, 14, 18]), ids(&[42, 1])),
+        (ids(&third), at(&[5, 14, 22, 25]), Vec::new()),
+    ]
+}
+
+/// A client that ends each prompt with a block of instructions in a user turn of its own, its text
+/// changing a little each time, has the next prompt read from in front of the block; where the
+/// block is short, from the prompt after the one that showed it replaced. A prompt that edits the
+/// last message of the one before is read from in front of the message.
+#[test]
+fn a_prompt_is_read_from_in_front_of_the_user_turn_it_replaces() {
+    let tiny = Reference::open("tiny.gguf");
+    let model = host(&tiny);
+    let long = Spacing { rest: 100, ..CLOSE };
+    assert_eq!(held(&model, CLOSE, &instructed()), [0, 9, 18]);
+    assert_eq!(held(&model, long, &instructed()), [0, 0, 18]);
+    let first = [0, 2, 10, 11, 1, 2, 20, 21, 1, 2, 3];
+    let asked = [40, 41, 1, 2, 22, 23, 1, 2, 3];
+    let edited = [40, 41, 1, 2, 25, 26, 27, 1, 2, 3];
+    let after = |tail: &[u32]| ids(&[&first[..], tail].concat());
+    let asked = [
+        (ids(&first), at(&[5]), ids(&[40, 41, 1])),
+        (after(&asked), at(&[5, 14]), ids(&[42, 1])),
+        (after(&edited), at(&[5, 14]), Vec::new()),
+    ];
+    assert_eq!(held(&model, long, &asked), [0, 14, 14]);
+}
+
+/// A read marks in front of the last user turn it reads, where the turn leaves `rest` tokens or the
+/// conversation's prompts replace it, or where the read starts when the turn is closer than
+/// `front`; and in front of earlier turns `apart` from the read's start, from each other and from
+/// the last, the latest that `spare` allows.
+#[test]
+fn a_read_marks_in_front_of_its_last_user_turn_and_of_earlier_ones_apart() {
+    let spacing = Spacing {
+        front: 4,
+        rest: 6,
+        apart: 10,
+    };
+    let users = at(&[2, 5, 15, 22, 30]);
+    assert_eq!(spacing.marks(&users, 0, 40, false, 3), at(&[15, 30]));
+    assert_eq!(spacing.marks(&users, 0, 40, false, 0), at(&[30]));
+    assert_eq!(spacing.marks(&users, 16, 40, false, 3), at(&[30]));
+    assert_eq!(spacing.marks(&users, 30, 40, false, 3), at(&[30]));
+    assert_eq!(spacing.marks(&at(&[2, 12]), 10, 30, false, 3), at(&[10]));
+    assert_eq!(spacing.marks(&at(&[2]), 0, 30, false, 3), at(&[]));
+    assert_eq!(spacing.marks(&at(&[20]), 0, 25, false, 3), at(&[]));
+    assert_eq!(spacing.marks(&at(&[20]), 0, 25, true, 3), at(&[20]));
+    assert_eq!(spacing.marks(&at(&[5]), 10, 25, true, 3), at(&[]));
+    assert_eq!(spacing.marks(&[], 4, 25, true, 3), at(&[]));
+}
+
+proptest! {
+    /// A read's marks in front of user turns lie in what it reads, in order, each at a turn's start
+    /// or where the read starts; they are at most `spare` and one, and `apart` apart but for the
+    /// last.
+    #[test]
+    fn a_reads_marks_lie_at_turns_in_what_it_reads(
+        starts in vec(0..200_u32, 0..12),
+        read in 0..200_usize,
+        rest in 0..50_usize,
+        replaces in any::<bool>(),
+        spare in 0..4_usize,
+    ) {
+        let spacing = Spacing { front: 8, rest: 20, apart: 30 };
+        let mut users = at(&starts);
+        users.sort_unstable();
+        users.dedup();
+        let end = 200 + rest;
+        let marks = spacing.marks(&users, read, end, replaces, spare);
+        let read_at = Position(u32::try_from(read).unwrap());
+        prop_assert!(marks.iter().all(|at| *at >= read_at && at.0 as usize <= end));
+        prop_assert!(marks.windows(2).all(|pair| pair[0] < pair[1]));
+        prop_assert!(marks.iter().all(|at| users.contains(at) || *at == read_at));
+        prop_assert!(marks.len() <= spare + 1);
+        let spaced = &marks[..marks.len().saturating_sub(1)];
+        prop_assert!(spaced.windows(2).all(|pair| pair[1].0 - pair[0].0 >= 30));
+    }
+}
+
 /// A prompt that ends at a mark whose logits are gone has a token left to read.
 #[test]
 fn a_prompt_that_ends_at_a_mark_without_its_logits_is_read_from_before_it() {
@@ -484,13 +643,13 @@ fn a_prompt_that_ends_at_a_mark_without_its_logits_is_read_from_before_it() {
     let model = host(&tiny);
     let prompt: Vec<TokenId> = (2..7).map(TokenId).collect();
     let mut conversation = Conversation::new(&model, None, None);
-    let (_, marks) = conversation.resume(&prompt, &model, &TOKENIZER);
-    let first = conversation.feed(&prompt, &model, marks);
+    let (_, marks) = conversation.resume(&prompt, &[], &model, &TOKENIZER);
+    let first = conversation.feed(&prompt, &model, &marks);
     conversation.marked.clear();
-    let (held, marks) = conversation.resume(&prompt, &model, &TOKENIZER);
+    let (held, marks) = conversation.resume(&prompt, &[], &model, &TOKENIZER);
     let held = held.0 as usize;
     assert!(held < prompt.len(), "{held}");
-    let again = conversation.feed(&prompt[held..], &model, marks);
+    let again = conversation.feed(&prompt[held..], &model, &marks);
     assert_eq!(bits(&again), bits(&first));
 }
 
@@ -519,11 +678,11 @@ fn an_answers_draft_counts_are_those_its_decoding_added() {
     ];
     let [first, second] = turns.map(|(message, answer)| {
         let prompt = [&conversation.read[..], &message[..]].concat();
-        let (held, marks) = conversation.resume(&prompt, &model, &TOKENIZER);
+        let (held, marks) = conversation.resume(&prompt, &[], &model, &TOKENIZER);
         let before = conversation.counts();
-        conversation.feed(&prompt[held.0 as usize..], &model, marks);
+        conversation.feed(&prompt[held.0 as usize..], &model, &marks);
         for token in &answer {
-            conversation.feed(slice::from_ref(token), &model, marks);
+            conversation.feed(slice::from_ref(token), &model, &marks);
         }
         conversation.settle(&model, before)
     });
