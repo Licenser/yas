@@ -1510,8 +1510,8 @@ fn a_kind_without_a_kernel_is_refused() {
     ));
 }
 
-/// Spans fall on the host's clock: in the order the stream ran them, each starting as the host
-/// queued it on the idle GPU, and lasting as long as the GPU took.
+/// Spans fall on the host's clock: in the order the stream ran them, each between the host queuing
+/// it and seeing it done, and lasting as long as the GPU took.
 #[test]
 fn spans_fall_on_the_hosts_clock() {
     const BYTES: usize = 64 << 20;
@@ -1520,27 +1520,29 @@ fn spans_fall_on_the_hosts_clock() {
     let gpu = &*GPU;
     let mut buffer = gpu.zeros(BYTES / size_of::<f32>()).unwrap();
     let mut timing = Timing::default();
-    let mut queued = Vec::new();
+    let mut host = Vec::new();
     for name in [c"first", c"second"] {
         let zeroed = || Ok(gpu.stream.memset_zeros(&mut *buffer)?);
         let called = monotonic_ns();
         timing.time(&gpu.stream, name, BYTES, zeroed).unwrap();
-        queued.push(called..monotonic_ns());
+        let queued = monotonic_ns();
+        gpu.stream.synchronize().unwrap();
+        host.push((called, queued, monotonic_ns()));
         thread::sleep(Duration::from_millis(10));
     }
-    gpu.stream.synchronize().unwrap();
     let spans = timing.spans().unwrap();
     let names: Vec<_> = spans.iter().map(|span| span.name).collect();
     assert_eq!(names, [c"first", c"second"]);
-    // The host's clock is read just after the GPU reaches the anchor, so spans can only be late.
-    let late = 1_000_000;
-    for (span, queued) in spans.iter().zip(&queued) {
+    // The GPU reaches the anchor and the host then reads its clock within the first call, so spans
+    // are late by that call's time at most.
+    let late = host[0].1 - host[0].0;
+    for (span, (called, _, done)) in spans.iter().zip(&host) {
         assert_eq!(span.bytes, BYTES);
         let shortest = u64::try_from(BYTES / FASTEST).unwrap();
         assert!(span.end - span.start >= shortest, "{span:?} too short");
         assert!(
-            queued.start <= span.start && span.start <= queued.end + late,
-            "{span:?} queued {queued:?}"
+            *called <= span.start && span.end <= done + late,
+            "{span:?} called at {called}, done by {done}, {late} late at most"
         );
     }
     assert!(spans[0].end <= spans[1].start, "{spans:?}");
