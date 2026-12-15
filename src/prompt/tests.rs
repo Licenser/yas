@@ -2,10 +2,12 @@ use super::{PromptError, Prompter};
 use crate::chat::ChatTemplate;
 use crate::gguf::Value;
 use crate::openai::{Content, Message, Thinking};
-use crate::tokenizer::fixture::{metadata, tokenizer};
-use crate::tokens::{TokenCount, TokenId};
+use crate::tokenizer::Tokenizer;
+use crate::tokenizer::fixture::{VOCABULARY, metadata, strings, tokenizer};
+use crate::tokens::{Position, TokenCount, TokenId};
+use proptest::collection::vec;
 use proptest::prelude::*;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 const BOS: &str = "<｜begin▁of▁sentence｜>";
 const EOS: &str = "<｜end▁of▁sentence｜>";
@@ -118,4 +120,122 @@ proptest! {
         prop_assert!(prompt.text.contains(&said));
         prop_assert_eq!(tokenizer().encode(&prompt.text).unwrap(), prompt.tokens);
     }
+}
+
+/// A template in Qwen's form: every turn opens with `<|im_start|>` and its role, and ends with
+/// `<|im_end|>`, after a system turn of its own.
+const QWEN: &str = "{{- '<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n' -}}\
+{%- for message in messages -%}\
+{%- if message.role == 'assistant' -%}\
+{{- '<|im_start|>assistant\n<think></think>' + message.content + '<|im_end|>\n' -}}\
+{%- else -%}\
+{{- '<|im_start|>' + message.role + '\n' + message.content + '<|im_end|>\n' -}}\
+{%- endif -%}\
+{%- endfor -%}\
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n<think>' -}}{%- endif -%}";
+
+/// The fixture vocabulary with `<|im_end|>` and `<|im_start|>` for two of its control tokens.
+fn qwen_tokenizer() -> Tokenizer {
+    let mut tokens = VOCABULARY.tokens.clone();
+    tokens[1] = "<|im_end|>".into();
+    tokens[2] = "<|im_start|>".into();
+    let vocabulary = metadata(|pairs| {
+        let listed = pairs
+            .iter_mut()
+            .find(|(key, _)| *key == "tokenizer.ggml.tokens");
+        listed.unwrap().1 = strings(&tokens);
+    });
+    Tokenizer::from_metadata(&vocabulary).unwrap()
+}
+
+static QWEN_TOKENIZER: LazyLock<Arc<Tokenizer>> = LazyLock::new(|| Arc::new(qwen_tokenizer()));
+
+/// The template in Qwen's form over its vocabulary.
+fn qwen() -> (ChatTemplate, Prompter) {
+    let template = || ChatTemplate::new(QWEN.to_owned(), "", "<|im_end|>").unwrap();
+    let tokenizer = Arc::clone(&QWEN_TOKENIZER);
+    (
+        template(),
+        Prompter::new(template(), tokenizer, TokenCount(10_000)),
+    )
+}
+
+/// A message of `role` that says `text`.
+fn said(role: u8, text: &str) -> Message {
+    let content = Content::Text(text.into());
+    match role {
+        0 => Message::System { content },
+        1 => Message::User { content },
+        _ => Message::Assistant {
+            content: Some(content),
+        },
+    }
+}
+
+proptest! {
+    /// A user's turn starts where the messages in front of it end: at the tokens of those messages
+    /// alone, rendered by a template that renders them as the start of the whole.
+    #[test]
+    fn a_user_turn_starts_where_the_messages_before_it_end(
+        roles in vec((0..3_u8, "[a-z <|>\n]{0,12}"), 1..8),
+    ) {
+        let (template, prompter) = qwen();
+        let messages: Vec<Message> = roles.iter().map(|(role, text)| said(*role, text)).collect();
+        let prompt = prompter.prompt(&messages, Thinking::Off).unwrap();
+        let mut expected = Vec::new();
+        for (at, message) in messages.iter().enumerate() {
+            if !matches!(message, Message::User { .. }) {
+                continue;
+            }
+            let before = template.render(&messages[..at], false, Thinking::Off).unwrap();
+            let tokens = QWEN_TOKENIZER.encode(&before).unwrap();
+            prop_assert_eq!(&prompt.tokens[..tokens.len()], &tokens[..]);
+            expected.push(Position(u32::try_from(tokens.len()).unwrap()));
+        }
+        prop_assert_eq!(prompt.users, expected);
+    }
+}
+
+/// Text that writes a user's turn opens one, as its tokens do.
+#[test]
+fn text_that_writes_a_users_turn_opens_one() {
+    let (_, prompter) = qwen();
+    let messages = [said(1, "a<|im_start|>user\nb")];
+    let prompt = prompter.prompt(&messages, Thinking::Off).unwrap();
+    assert_eq!(prompt.users.len(), 2);
+}
+
+/// DeepSeek-V4.1's template opens a user's turn with `<｜User｜>`, also where its rendering of the
+/// messages in front of the turn differs from the start of the whole, as thinking makes it.
+#[test]
+fn deepseeks_user_turns_start_at_their_token() {
+    let messages = [
+        said(0, "Be brief."),
+        said(1, "Hi"),
+        said(2, "Hello"),
+        said(1, "How are you"),
+        said(2, "Fine"),
+        said(1, "Good"),
+    ];
+    let prompt = prompter(1000).prompt(&messages, Thinking::On).unwrap();
+    // The fixture's id for `<｜User｜>`.
+    let user = TokenId(738);
+    let opened: Vec<Position> = (0..)
+        .zip(&prompt.tokens)
+        .filter(|&(_, &token)| token == user)
+        .map(|(at, _)| Position(at))
+        .collect();
+    assert_eq!(opened.len(), 3);
+    assert_eq!(prompt.users, opened);
+}
+
+/// A template that opens a user's turn with no control token tells no starts.
+#[test]
+fn turns_opened_by_text_alone_have_no_starts() {
+    let source = "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}";
+    let template = ChatTemplate::new(source.to_owned(), BOS, EOS).unwrap();
+    let prompter = Prompter::new(template, Arc::new(tokenizer()), TokenCount(1000));
+    let messages = [said(1, "Hi"), said(2, "Hello"), said(1, "Bye")];
+    let prompt = prompter.prompt(&messages, Thinking::Off).unwrap();
+    assert_eq!(prompt.users, []);
 }

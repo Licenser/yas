@@ -53,6 +53,8 @@ pub struct Job {
     pub text: String,
     /// The conversation's tokens, ending where the answer begins.
     pub prompt: Vec<TokenId>,
+    /// Where the prompt's user turns start, earliest first.
+    pub users: Vec<Position>,
     pub reply: Reply,
 }
 
@@ -139,6 +141,7 @@ impl Engine {
             request,
             text: prompt.text,
             prompt: prompt.tokens,
+            users: prompt.users,
             reply: Reply(reply),
         };
         match self.jobs.try_send(job) {

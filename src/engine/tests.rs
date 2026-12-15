@@ -74,6 +74,7 @@ fn asking(prompt: Vec<TokenId>, most: u32) -> (Job, UnboundedReceiver<Event>) {
         request: serde_json::from_value(request).unwrap(),
         text: String::new(),
         prompt,
+        users: Vec::new(),
         reply: Reply(reply),
     };
     (job, events)

@@ -213,6 +213,14 @@ impl Tokenizer {
         (self.control.get(token.0 as usize)).is_some_and(|&control| control)
     }
 
+    /// How control token `token` is written in a prompt's text; `None` for other tokens.
+    #[must_use]
+    pub fn control_text(&self, token: TokenId) -> Option<String> {
+        self.is_control(token)
+            .then(|| self.encoder.id_to_token(token.0))
+            .flatten()
+    }
+
     fn bytes(&self, token: TokenId) -> Result<&[u8], TokenizerError> {
         let i = token.0 as usize;
         match self.offsets.get(i..=i + 1) {

@@ -236,3 +236,16 @@ proptest! {
         prop_assert_eq!(streamed(&ids(&raw)), at_once);
     }
 }
+
+/// A control token's text is the vocabulary's and reads back as the token; other tokens, those
+/// matched whole in text among them, have none.
+#[test]
+fn a_control_tokens_text_reads_back_as_the_token() {
+    for id in [0, 1, 2, 738, 739] {
+        let text = TOKENIZER.control_text(TokenId(id)).unwrap();
+        assert_eq!(text, VOCABULARY.tokens[id as usize]);
+        assert_eq!(TOKENIZER.encode(&text).unwrap(), [TokenId(id)]);
+    }
+    assert_eq!(TOKENIZER.control_text(TokenId(740)), None);
+    assert_eq!(TOKENIZER.control_text(TokenId(5)), None);
+}

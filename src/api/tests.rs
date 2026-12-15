@@ -58,6 +58,7 @@ fn engine(
             text,
             prompt,
             reply,
+            ..
         } in jobs
         {
             seen.send((request, text, prompt)).unwrap();

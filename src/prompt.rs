@@ -5,10 +5,10 @@ mod tests;
 
 use crate::chat::{ChatTemplate, TemplateError};
 use crate::gguf::{Metadata, MetadataError, Value};
-use crate::openai::{Message, Thinking};
+use crate::openai::{Content, Message, Thinking};
 use crate::probes;
 use crate::tokenizer::{Tokenizer, TokenizerError};
-use crate::tokens::{TokenCount, TokenId};
+use crate::tokens::{Position, TokenCount, TokenId};
 use std::sync::Arc;
 
 /// Why a conversation cannot be given to the model.
@@ -46,6 +46,8 @@ pub struct Prompt {
     /// The conversation as the chat template wrote it, which `tokens` encodes.
     pub text: String,
     pub tokens: Vec<TokenId>,
+    /// Where the prompt's user turns start, earliest first.
+    pub users: Vec<Position>,
 }
 
 /// Renders conversations with the model's chat template, and tokenizes them.
@@ -54,15 +56,19 @@ pub struct Prompter {
     tokenizer: Arc<Tokenizer>,
     /// How many tokens the model reads, prompt and answer together.
     context: TokenCount,
+    /// How the template opens a user's turn, when it opens one with a control token.
+    opening: Option<Opening>,
 }
 
 impl Prompter {
     #[must_use]
     pub fn new(template: ChatTemplate, tokenizer: Arc<Tokenizer>, context: TokenCount) -> Self {
+        let opening = Opening::of(&template, &tokenizer);
         Self {
             template,
             tokenizer,
             context,
+            opening,
         }
     }
 
@@ -117,10 +123,82 @@ impl Prompter {
         self.context = self.context.min(context);
     }
 
-    /// `messages` rendered by the template, and their tokens.
+    /// `messages` rendered by the template, their tokens, and where their user turns start.
     fn render(&self, messages: &[Message], thinking: Thinking) -> Result<Prompt, PromptError> {
         let text = self.template.render(messages, true, thinking)?;
         let tokens = self.tokenizer.encode(&text)?;
-        Ok(Prompt { text, tokens })
+        let users = (self.opening.as_ref())
+            .map(|opening| opening.starts(&text, &tokens))
+            .unwrap_or_default();
+        Ok(Prompt {
+            text,
+            tokens,
+            users,
+        })
+    }
+}
+
+/// The texts of a conversation a template is probed with, unlike any text a template writes.
+const PROBES: [&str; 3] = [
+    "yas-probe-asked",
+    "yas-probe-answered",
+    "yas-probe-asked-again",
+];
+
+/// How a template opens a turn: the text in front of the turn's message, from the control token
+/// it starts with.
+struct Opening {
+    text: String,
+    token: TokenId,
+    /// How the text writes the token.
+    written: String,
+}
+
+impl Opening {
+    /// How `template` opens a user's turn after an answer, or else the first: the text in front of
+    /// the probe of the last message, from the last control token there.
+    fn of(template: &ChatTemplate, tokenizer: &Tokenizer) -> Option<Self> {
+        let [asked, answered, again] = PROBES;
+        let user = |text: &str| Message::User {
+            content: Content::Text(text.into()),
+        };
+        let answer = Message::Assistant {
+            content: Some(Content::Text(answered.into())),
+        };
+        let conversations = [vec![user(asked), answer, user(again)], vec![user(again)]];
+        let text = (conversations.iter())
+            .find_map(|messages| template.render(messages, false, Thinking::Off).ok())?;
+        let before = &text[..text.find(again)?];
+        let tokens = tokenizer.encode(before).ok()?;
+        let token = *tokens
+            .iter()
+            .rev()
+            .find(|&&token| tokenizer.is_control(token))?;
+        let written = tokenizer.control_text(token)?;
+        let start = before.rfind(&written)?;
+        Some(Self {
+            text: before[start..].to_owned(),
+            token,
+            written,
+        })
+    }
+
+    /// Where the turns this opens start in `text`, as positions among `tokens`, its tokens: the
+    /// text writes the control token as often as the tokens hold it, the n-th time for the n-th.
+    fn starts(&self, text: &str, tokens: &[TokenId]) -> Vec<Position> {
+        let held = (tokens.iter().enumerate())
+            .filter(|&(_, &token)| token == self.token)
+            .map(|(at, _)| at);
+        let written: Vec<usize> = (text.match_indices(&self.written))
+            .map(|(at, _)| at)
+            .collect();
+        if held.clone().count() != written.len() {
+            return Vec::new();
+        }
+        let opens = |at: &usize| text[*at..].starts_with(&self.text);
+        (written.iter().zip(held))
+            .filter(|(at, _)| opens(at))
+            .map(|(_, at)| Position(u32::try_from(at).unwrap_or(u32::MAX)))
+            .collect()
     }
 }
