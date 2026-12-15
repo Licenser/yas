@@ -85,12 +85,44 @@ struct OnGpu<'a> {
 
 /// GPU memory for the streamed experts: those of a layer and of the layer after copied ahead,
 /// taken in turn, and those a layer's routes pick of the others, which a layer copies only once
-/// the layer before is done; between long passes, the copies kept in it.
+/// the layer before is done; between long passes, the copies kept in it and in memory `lent`.
 #[derive(Debug)]
 struct Copies<'a> {
     ahead: [CopyMemory; 2],
     routed: CopyMemory,
+    lent: Option<Lent>,
     kept: Option<Kept<'a>>,
+}
+
+/// Room of long passes lent to kept copies.
+#[derive(Debug)]
+struct Lent {
+    memory: CopyMemory,
+    /// The most tokens a sequence holds beside it.
+    beside: usize,
+}
+
+impl Copies<'_> {
+    /// Lets go of the kept copies, and gives `gpu` the memory lent to them back.
+    fn let_go(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
+        self.kept = None;
+        match self.lent.take() {
+            Some(lent) => {
+                drop(lent);
+                gpu.take_back()
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Lets go of the kept copies where a sequence that holds `tokens` needs the memory lent to
+    /// them.
+    fn make_room(&mut self, gpu: &Gpu, tokens: usize) -> Result<(), GpuError> {
+        match &self.lent {
+            Some(lent) if lent.beside < tokens => self.let_go(gpu),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Copies of the hottest streamed experts, in the memory a long pass copies into, which the short
@@ -393,6 +425,7 @@ impl<'a> OnGpu<'a> {
                     CopyMemory::new(gpu, bytes[0])?,
                 ],
                 routed: CopyMemory::new(gpu, bytes[1])?,
+                lent: None,
                 kept: None,
             }),
             graphs: Mutex::new(blocks.iter().map(|_| Graph::default()).collect()),
@@ -653,6 +686,16 @@ fn room(config: &Config, pass: usize) -> Bytes {
 fn fits(config: &Config, pass: usize, held: usize, tokens: usize) -> bool {
     let needs = pass_bytes(config, tokens).0 + key_bytes(config, held + tokens).0;
     needs <= room(config, pass).0
+}
+
+/// Tokens a sequence may add before its keys take the memory lent to kept copies back.
+const LENT_AHEAD: usize = 8192;
+
+/// GPU memory that passes of fewer than [`PREFETCH_TOKENS`] tokens leave unused of the room for
+/// passes of `pass`, while a sequence holds up to `tokens`.
+fn unused(config: &Config, pass: usize, tokens: usize) -> Bytes {
+    let needs = pass_bytes(config, PREFETCH_TOKENS - 1).0 + key_bytes(config, tokens).0;
+    Bytes(room(config, pass).0.saturating_sub(needs))
 }
 
 /// The tokens of the next pass of a sequence on the GPU, `held` fed and `left` to feed: as many as
@@ -1242,31 +1285,57 @@ impl<'a> Model<'a> {
         })
     }
 
-    /// Lets go of the kept copies before a pass of `tokens` that copies its experts into their
-    /// memory, and keeps copies for the passes of a few tokens, each of which starts them; frees
-    /// the spare memory of few tokens' passes before a pass of many.
+    /// Lets go of the kept copies before a pass of `tokens` after `held` that needs their memory,
+    /// and keeps copies for the passes of a few tokens, each of which starts them; frees the spare
+    /// memory of few tokens' passes before a pass of many.
     fn keep_for(
         &self,
         gpu: &'a Gpu,
         tokens: usize,
+        held: usize,
         copies: &mut Copies<'a>,
     ) -> Result<(), GpuError> {
-        let Copies {
-            ahead: [first, second],
-            routed,
-            kept,
-        } = copies;
         if tokens > UNTRACKED_TOKENS {
             gpu.free_spare();
         }
         if tokens >= PREFETCH_TOKENS {
-            *kept = None;
-        } else if tokens <= UNTRACKED_TOKENS {
-            match kept {
+            return copies.let_go(gpu);
+        }
+        copies.make_room(gpu, held + tokens)?;
+        if tokens <= UNTRACKED_TOKENS {
+            match &mut copies.kept {
                 Some(kept) => kept.next()?,
-                None => *kept = self.keep(gpu, [first, second, routed])?,
+                None => self.keep_again(gpu, held, copies)?,
             }
         }
+        Ok(())
+    }
+
+    /// Keeps copies anew, in the memory of `copies` and in what a sequence that holds `held` tokens
+    /// leaves unused of the room for long passes.
+    fn keep_again(
+        &self,
+        gpu: &'a Gpu,
+        held: usize,
+        copies: &mut Copies<'a>,
+    ) -> Result<(), GpuError> {
+        let beside = held + LENT_AHEAD;
+        let bytes = unused(&self.config, self.pass, beside);
+        if self.hottest.is_some() && copies.lent.is_none() && bytes.0 > 0 {
+            match CopyMemory::lent(gpu, bytes) {
+                Ok(memory) => copies.lent = Some(Lent { memory, beside }),
+                Err(err) => tracing::warn!("cannot lend the kept experts memory: {err}"),
+            }
+        }
+        let Copies {
+            ahead: [first, second],
+            routed,
+            lent,
+            kept,
+        } = copies;
+        let lent = lent.as_mut().map(|lent| &mut lent.memory);
+        let memories = [first, second, routed].into_iter().chain(lent);
+        *kept = self.keep(gpu, memories.collect())?;
         Ok(())
     }
 
@@ -1275,7 +1344,7 @@ impl<'a> Model<'a> {
     fn keep(
         &self,
         gpu: &'a Gpu,
-        memories: [&mut CopyMemory; 3],
+        memories: Vec<&mut CopyMemory>,
     ) -> Result<Option<Kept<'a>>, GpuError> {
         let Some(hottest) = &self.hottest else {
             return Ok(None);
@@ -1587,6 +1656,10 @@ impl<'a> Model<'a> {
     /// [`GpuError::Driver`] when the GPU cannot hold or take it.
     pub fn restore(&self, saved: &Saved) -> Result<Sequence, GpuError> {
         let gpu = self.gpu();
+        if let Some(on_gpu) = &self.on_gpu {
+            let mut copies = on_gpu.copies.lock().unwrap_or_else(PoisonError::into_inner);
+            copies.make_room(on_gpu.kernels.gpu, saved.next.0 as usize)?;
+        }
         let mark = |(at, lookback, memory): &(Position, Lookback, attention::SavedMark)| {
             Ok(Mark {
                 at: *at,
@@ -1771,7 +1844,7 @@ impl<'a> Model<'a> {
         let mut handoff = GpuHandoff::new(tokens.len());
         let mut next = None;
         let mut copies = on_gpu.copies.lock().unwrap_or_else(PoisonError::into_inner);
-        self.keep_for(gpu, tokens.len(), &mut copies)?;
+        self.keep_for(gpu, tokens.len(), sequence.next.0 as usize, &mut copies)?;
         // SAFETY: a pass of a few tokens reads kept copies once their markers are reached, copies
         // only over them, and streams no experts while untracked.
         let few = tokens.len() <= UNTRACKED_TOKENS;
@@ -1780,6 +1853,7 @@ impl<'a> Model<'a> {
             ahead: buffers,
             routed,
             kept: copies_kept,
+            ..
         } = &mut *copies;
         let (mut done, lane) = done(copies_kept.as_mut())?;
         let mut looked_up = LookedUp::new(gpu, &self.blocks, hashes, lane);

@@ -491,6 +491,8 @@ pub struct Gpu {
     spare: Arc<Mutex<Spare>>,
     /// The memory of buffers that outlast passes.
     lasting: Pool,
+    /// Holds the memory the passes leave unused while it is lent to copies.
+    lent: Pool,
     matrix_kernels: Vec<Kernel>,
     tiled_kernels: Vec<Kernel>,
     /// Rounds tokens to rows of int8 values for the int8 kernels.
@@ -556,6 +558,24 @@ impl CopyMemory {
         // SAFETY: a copy writes the bytes its matrices read before any work reads them.
         let memory = (bytes > 0).then(|| unsafe { gpu.copies.alloc::<u8>(bytes) });
         Ok(Self(memory.transpose()?.map(Arc::new)))
+    }
+
+    /// `bytes` of the memory the passes leave unused on `gpu`, which [`Gpu::take_back`] gives them
+    /// back whole once this and the matrices copied into it are dropped.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold them.
+    pub fn lent(gpu: &Gpu, bytes: Bytes) -> Result<Self, GpuError> {
+        gpu.hand_back()?;
+        let queue = gpu.copies.cu_stream();
+        let mut at = 0;
+        // SAFETY: the driver writes the memory's address to `at`, for work queued on the stream.
+        unsafe { sys::cuMemAllocFromPoolAsync(&raw mut at, bytes.0, gpu.lent.0, queue) }
+            .result()?;
+        // SAFETY: the memory is the stream's, and a copy writes what its matrices read of it.
+        let memory = unsafe { gpu.copies.upgrade_device_ptr(at, bytes.0) };
+        Ok(Self(Some(Arc::new(memory))))
     }
 
     /// How many bytes it holds.
@@ -1267,6 +1287,7 @@ impl Gpu {
             copies_filled: Mutex::default(),
             landings: Mutex::default(),
             lasting: Pool::new(ordinal)?,
+            lent: Pool::new(ordinal)?,
             matrix_kernels: MATRIX_KERNELS.iter().map(load).collect::<Result<_, _>>()?,
             tiled_kernels: TILED_KERNELS.iter().map(load).collect::<Result<_, _>>()?,
             round_to_int8: function(c"round_to_int8")?,
@@ -2394,6 +2415,18 @@ impl Gpu {
         // SAFETY: trimming releases only memory no buffer holds.
         unsafe { sys::cuMemPoolTrimTo(pool, 0) }.result()?;
         Ok(())
+    }
+
+    /// Gives the memory of each dropped [`CopyMemory::lent`] back to the GPU, for passes to take,
+    /// once the work that used it is done.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when work queued before fails.
+    pub fn take_back(&self) -> Result<(), GpuError> {
+        self.synchronize()?;
+        // SAFETY: trimming releases only memory no copy holds.
+        Ok(unsafe { sys::cuMemPoolTrimTo(self.lent.0, 0) }.result()?)
     }
 
     /// Copies `from` to the start of `to`.

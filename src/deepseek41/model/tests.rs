@@ -1,9 +1,10 @@
 use super::{
-    Block, ExpertPlace, Held, LEAST_KEPT, LOCKED_PER_TABLE_BYTE, MARKS, MISSES_WITHIN, Model, Move,
-    PREFETCH_TOKENS, Place, Recency, Rows, Sequence, Share, Taps, even_pass_tokens, fits, hottest,
-    kept, moves, pass_tokens, placement, plan_dense, plan_experts, ranked, reaching,
-    sequence_tokens, shares,
+    Block, ExpertPlace, Held, LEAST_KEPT, LENT_AHEAD, LOCKED_PER_TABLE_BYTE, MARKS, MISSES_WITHIN,
+    Model, Move, PREFETCH_TOKENS, Place, Recency, Rows, Sequence, Share, Taps, even_pass_tokens,
+    fits, hottest, kept, moves, pass_bytes, pass_tokens, placement, plan_dense, plan_experts,
+    ranked, reaching, room, sequence_tokens, shares, unused,
 };
+use crate::deepseek41::attention::key_bytes;
 use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::Loader;
@@ -966,6 +967,65 @@ fn a_model_tells_where_a_single_token_runs_each_expert() {
     }
 }
 
+/// Between long passes, the room they leave unused holds copies of every expert off the GPU that
+/// the memory of long passes' copies lacks room for; a long pass after them takes the room back
+/// and gives the logits it gave before, as does a sequence that outgrows it.
+#[test]
+fn the_room_of_long_passes_holds_kept_copies_between_them() {
+    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    let experts = config.moe.experts;
+    let profile = profile_by(&config, |_, e| 1 << (experts - 1 - e));
+    let gpus = std::slice::from_ref(&gpu);
+    let readers = Readers::default();
+    let pass = TokenCount(8 * u32::try_from(PREFETCH_TOKENS).unwrap());
+    let (profile, most) = (Some(&profile), Bytes(0));
+    let model = Model::load_within(
+        tiny.gguf(),
+        config,
+        gpus,
+        readers.into(),
+        pass,
+        profile,
+        most,
+    );
+    let model = model.unwrap();
+    let lent = || {
+        let copies = model.on_gpu.as_ref().unwrap().copies.lock().unwrap();
+        copies.lent.as_ref().map(|lent| lent.beside)
+    };
+    let reference = Reference::open("model.gguf");
+    let (tokens, want) = (tokens(&reference), reference.floats("model.logits"));
+    let long: Vec<TokenId> = (tokens.iter().copied().cycle())
+        .take(PREFETCH_TOKENS)
+        .collect();
+    let before = logits(&model, &long, &[long.len()]);
+    assert_eq!(lent(), None);
+    let chunks = [1, 4, 1, 1, 4, 4, 4, 1];
+    for _ in 0..2 {
+        let got = logits(&model, &tokens, &chunks);
+        assert_close(&got, &ends(&want, &chunks), 4e-6, "few tokens a pass");
+    }
+    assert_eq!(lent(), Some(LENT_AHEAD));
+    let places = model.places(gpus);
+    assert!(places.iter().flatten().all(|place| *place == Place::Kept));
+    let after = logits(&model, &long, &[long.len()]);
+    assert_eq!(bits(&after), bits(&before));
+    assert_eq!(lent(), None);
+
+    let mut sequence = model.sequence();
+    model.forward(&tokens[..4], &mut sequence);
+    let copies = &model.on_gpu.as_ref().unwrap().copies;
+    copies.lock().unwrap().lent.as_mut().unwrap().beside = 4;
+    model.forward(&tokens[4..8], &mut sequence);
+    assert_eq!(lent(), Some(4 + LENT_AHEAD));
+    let saved = model.save(&sequence).unwrap();
+    copies.lock().unwrap().lent.as_mut().unwrap().beside = 7;
+    model.restore(&saved).unwrap();
+    assert_eq!(lent(), None);
+}
+
 /// The tiny model's routed experts of its first two layers, in order.
 fn experts(tiny: &Reference) -> Vec<[Matrix<'_>; 3]> {
     let loader = Loader::new(tiny.gguf(), tiny.config());
@@ -1370,6 +1430,20 @@ proptest! {
         prop_assert!(tokens == 0 || fits(&TINY, pass, held, tokens));
         prop_assert!(tokens == most || !fits(&TINY, pass, held, tokens + 1));
         prop_assert_eq!(pass_tokens(&TINY, pass, 0, left), most);
+    }
+
+    /// Every pass too short to copy experts ahead fits beside the memory lent to kept copies, while
+    /// the sequence holds no more tokens than that counts on.
+    #[test]
+    fn short_passes_fit_beside_the_memory_lent(
+        pass in 1_usize..20_000,
+        held in 0_usize..40_000,
+        tokens in 1_usize..PREFETCH_TOKENS,
+        more in 0_usize..10_000,
+    ) {
+        let lent = unused(&TINY, pass, held + tokens + more).0;
+        let needs = pass_bytes(&TINY, tokens).0 + key_bytes(&TINY, held + tokens).0;
+        prop_assert!(lent == 0 || needs + lent <= room(&TINY, pass).0);
     }
 
     /// A sequence holds what its passes reach: below that each length takes a pass of a token, at

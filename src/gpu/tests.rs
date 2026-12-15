@@ -1716,6 +1716,37 @@ fn filled_uploads_hold_what_they_were_filled_with() {
     }
 }
 
+/// The bytes `pool` holds of its GPU's memory.
+fn reserved(pool: sys::CUmemoryPool) -> u64 {
+    let mut bytes = 0_u64;
+    let attribute = sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT;
+    // SAFETY: the attribute is a 64-bit value.
+    unsafe { sys::cuMemPoolGetAttribute(pool, attribute, (&raw mut bytes).cast()) }
+        .result()
+        .unwrap();
+    bytes
+}
+
+/// Memory lent to copies goes back to the GPU whole once the matrices copied into it are gone.
+#[test]
+fn lent_memory_goes_back_whole() {
+    let (dims, [bytes, _]) = two_matrices(13);
+    let matrix = Matrix::new(GgmlType::BF16, &dims, &bytes).unwrap();
+    let mut memory = CopyMemory::lent(&GPU, Bytes::mib(8)).unwrap();
+    assert!(reserved(GPU.lent.0) >= 8 << 20);
+    // SAFETY: `bytes` outlives the copy.
+    let copies = unsafe { GPU.copy_within(&[&bytes], &[matrix], &mut memory) }.unwrap();
+    assert_eq!(memory.size(), Bytes::mib(8));
+    drop(memory);
+    let held = GPU.stream.clone_dtoh(&copies[0].bytes()).unwrap();
+    assert_eq!(held, bytes);
+    GPU.take_back().unwrap();
+    assert!(reserved(GPU.lent.0) > 0, "a copy holds it");
+    drop(copies);
+    GPU.take_back().unwrap();
+    assert_eq!(reserved(GPU.lent.0), 0);
+}
+
 /// A mebibyte is 2^20 bytes and a gibibyte 2^30.
 #[test]
 fn binary_units_count_bytes() {
