@@ -10,6 +10,7 @@ use crate::deepseek41::model::draft::{
 use crate::deepseek41::moe::Picks;
 use crate::deepseek41::profile::{Profile, ProfileError};
 use crate::generate::{self, Answered, Span};
+use crate::gpu::Bytes;
 use crate::model::{Model, Sequence};
 use crate::openai::{ChatCompletionRequest, FinishReason, ModelId};
 use crate::prompt::{PromptError, Prompter};
@@ -17,6 +18,7 @@ use crate::qwen4;
 use crate::stats::Board;
 use crate::tokenizer::Tokenizer;
 use crate::tokens::{Position, TokenCount, TokenId};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
@@ -27,6 +29,18 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 /// How many jobs may wait for the engine before new ones are turned away.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueueDepth(pub usize);
+
+/// How many conversations the engine keeps on the GPU at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Slots(pub NonZeroUsize);
+
+/// What the engine holds: up to `context` tokens a conversation, prompt and answer together, in up
+/// to `slots` conversations on the GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Holding {
+    pub context: TokenCount,
+    pub slots: Slots,
+}
 
 /// What the engine produces for a job, in order: reasoning and text, then one `Finish`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -437,16 +451,10 @@ impl<'d, 'a> Conversation<'d, 'a> {
         model: &Model,
         tokenizer: &Tokenizer,
     ) -> (TokenCount, Marks) {
-        let shared = (self.read.iter().zip(prompt))
-            .take_while(|(read, token)| read == token)
-            .count();
+        let shared = self.shared(prompt);
         self.notice(shared, prompt, tokenizer);
-        if shared < self.read.len() || shared == prompt.len() {
-            let end = position(prompt.len());
-            let whole = shared == prompt.len() && self.marked.iter().any(|(at, _)| *at == end);
-            // A prompt whose end has no logits kept leaves a token to read.
-            let last = position(shared.min(prompt.len().saturating_sub(1)));
-            match model.rewind(&mut self.sequence, if whole { end } else { last }) {
+        if let Some(to) = self.reach(prompt, shared) {
+            match model.rewind(&mut self.sequence, to) {
                 Ok(Some(mark)) => {
                     self.read.truncate(mark.0 as usize);
                     self.marked.retain(|(at, _)| *at <= mark);
@@ -473,6 +481,48 @@ impl<'d, 'a> Conversation<'d, 'a> {
         };
         self.last_user = users.last().copied();
         (TokenCount(u32::try_from(read).unwrap_or(u32::MAX)), marks)
+    }
+
+    /// How many tokens the sequence has read as `prompt` starts.
+    fn shared(&self, prompt: &[TokenId]) -> usize {
+        (self.read.iter().zip(prompt))
+            .take_while(|(read, token)| read == token)
+            .count()
+    }
+
+    /// Where the sequence goes back to for `prompt`, which shares `shared` tokens with it: the
+    /// prompt's end where its logits are kept, else the last token it shares short of its end;
+    /// `None` when the prompt goes on after all it has read.
+    fn reach(&self, prompt: &[TokenId], shared: usize) -> Option<Position> {
+        if shared < self.read.len() || shared == prompt.len() {
+            let end = position(prompt.len());
+            let whole = shared == prompt.len() && self.marked.iter().any(|(at, _)| *at == end);
+            // A prompt whose end has no logits kept leaves a token to read.
+            let last = position(shared.min(prompt.len().saturating_sub(1)));
+            Some(if whole { end } else { last })
+        } else {
+            None
+        }
+    }
+
+    /// What the conversation offers `prompt`: the tokens [`Conversation::resume`] would keep of
+    /// it in `model`, those it holds, and whether the prompt goes on in it, sharing all in front of
+    /// the last user turn of the prompt before and that turn's start.
+    fn offer(&self, prompt: &[TokenId], model: &Model) -> Offer {
+        let shared = self.shared(prompt);
+        let keeps = match self.reach(prompt, shared) {
+            None => self.read.len(),
+            Some(to) => (model.marks(&self.sequence).into_iter().rev())
+                .find(|at| *at <= to)
+                .map_or(0, |at| at.0 as usize),
+        };
+        // A last turn at the very start tells no conversation from another.
+        let start = self.last_user.map_or(0, |start| start.0 as usize);
+        Offer {
+            keeps,
+            holds: self.read.len(),
+            continues: start > 0 && start < shared,
+        }
     }
 
     /// Feeds `tokens` to the sequence in `model` and gives the logits after the last of them, or
@@ -666,6 +716,16 @@ impl Rest {
         }
     }
 
+    /// Rests the drafting of `drafts` while the drafter is out, and wakes one at rest once it is
+    /// back in: the drafter may have left or come back over another conversation's answers.
+    fn align(&self, (drafter, drafting): &mut (&Drafter, Drafting)) {
+        match (self.breaker.out(), drafting.ring().is_some()) {
+            (true, false) => drafting.rest(room(drafter)),
+            (false, true) => drafting.wake(drafter),
+            _ => {}
+        }
+    }
+
     /// Weighs an answer of the drafter of `drafts`, when there is one, that began at `from` and
     /// decoded `tokens` tokens with the drafts `counts` counts: rests the drafting when the drafter
     /// leaves, and starts a test over its ring when one is due.
@@ -783,13 +843,110 @@ fn next(queue: &Receiver<Job>, rest: Option<&mut Rest>) -> Next {
     }
 }
 
-/// Answers the jobs of `queue` in turn until every handle on the engine has gone; `context` bounds
-/// a job's prompt and answer together, `learned` learns each answer's picks, `log` gets a line for
-/// each answer, `drafts` hold a drafter, what decodes with its drafts and the breaker that rests
-/// it, for a model that decodes with drafts, `own` the rule of the drafts of the model's own
-/// next-token layer, and `watch` is told what each answer came to, with the model as the answer
-/// left it. While the drafter rests, its tests run between jobs, a slice at a time while no job
-/// waits.
+/// What a kept conversation offers a prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Offer {
+    /// How many of the prompt's tokens it keeps.
+    keeps: usize,
+    /// How many tokens it holds.
+    holds: usize,
+    /// Whether the prompt goes on in it.
+    continues: bool,
+}
+
+/// The kept conversation a prompt goes to, by their `offers`, least recently used first, with
+/// `slots` conversations on the GPU at most; `None` for a new one in a free slot. Of those it
+/// continues or keeps at least half of, the one that keeps the most; else a free slot; else the
+/// one that keeps the most, or the least recently used.
+fn chosen(offers: &[Offer], slots: usize) -> Option<usize> {
+    let home = |offer: &Offer| offer.continues || offer.keeps * 2 >= offer.holds;
+    // The latest of those that keep as much: the most recently used.
+    let most = |homes: bool| {
+        (offers.iter().enumerate())
+            .filter(|(_, offer)| !homes || home(offer))
+            .max_by_key(|(_, offer)| offer.keeps)
+    };
+    if let Some((index, _)) = most(true) {
+        return Some(index);
+    }
+    if offers.len() < slots {
+        return None;
+    }
+    match most(false) {
+        Some((index, offer)) if offer.keeps > 0 => Some(index),
+        _ => Some(0),
+    }
+}
+
+/// How many of the least recently used of conversations that hold `held` GPU memory each, least
+/// recently used first, leave the GPU so the others hold at most `room`.
+fn leaving(held: &[Bytes], room: Bytes) -> usize {
+    let mut holding: usize = held.iter().map(|bytes| bytes.0).sum();
+    let mut leave = 0;
+    for bytes in held {
+        if holding <= room.0 {
+            break;
+        }
+        holding -= bytes.0;
+        leave += 1;
+    }
+    leave
+}
+
+/// The conversations the GPU keeps beside the one the engine answers in, least recently used
+/// first, each with the GPU memory it holds.
+#[derive(Default)]
+struct Idle<'d, 'a>(Vec<(Conversation<'d, 'a>, Bytes)>);
+
+impl<'d, 'a> Idle<'d, 'a> {
+    /// Takes the conversation `prompt` goes to, of `model`, out of those kept, with `slots` on
+    /// the GPU at most; `None` for a new one in a free slot.
+    fn take(
+        &mut self,
+        prompt: &[TokenId],
+        model: &Model,
+        slots: Slots,
+    ) -> Option<Conversation<'d, 'a>> {
+        let offers: Vec<Offer> = (self.0.iter())
+            .map(|(conversation, _)| conversation.offer(prompt, model))
+            .collect();
+        chosen(&offers, slots.0.get()).map(|index| self.0.remove(index).0)
+    }
+
+    /// The conversation answered last.
+    fn latest(&mut self) -> Option<&mut Conversation<'d, 'a>> {
+        self.0.last_mut().map(|(conversation, _)| conversation)
+    }
+
+    /// Keeps `conversation` of `model` as the most recently used.
+    fn put(&mut self, conversation: Conversation<'d, 'a>, model: &Model) {
+        let held = model.holds(&conversation.sequence);
+        self.0.push((conversation, held));
+        let mib = self.0.iter().map(|(_, held)| held.0).sum::<usize>() >> 20;
+        tracing::debug!("{} conversations on the GPU hold {mib} MiB", self.0.len());
+    }
+
+    /// Lets the least recently used conversations leave the GPU until the others hold at most
+    /// `room`.
+    fn fit(&mut self, room: Bytes) {
+        if self.0.iter().map(|(_, held)| held.0).sum::<usize>() <= room.0 {
+            return;
+        }
+        let held: Vec<Bytes> = self.0.iter().map(|(_, held)| *held).collect();
+        for (conversation, held) in self.0.drain(..leaving(&held, room)) {
+            let (tokens, mib) = (conversation.read.len(), held.0 >> 20);
+            tracing::info!("a conversation of {tokens} tokens leaves the GPU, {mib} MiB");
+        }
+    }
+}
+
+/// Answers the jobs of `queue` in turn until every handle on the engine has gone, in the
+/// conversations `holding` says; `learned` learns each answer's picks, `log` gets a line for each
+/// answer, `drafts` hold a drafter, what decodes a new conversation with its drafts and the
+/// breaker that rests it, for a model that decodes with drafts, `own` the rule of the drafts of the
+/// model's own next-token layer, and `watch` is told what each answer came to, with the model as
+/// the answer left it. While the drafter rests, its tests run between jobs over the conversation
+/// answered last, a slice at a time while no job waits.
 #[expect(
     clippy::too_many_arguments,
     reason = "the jobs and the model, then what answers are read, learned, logged and drafted with"
@@ -798,7 +955,7 @@ pub fn serve(
     queue: Receiver<Job>,
     model: &mut Model,
     tokenizer: &Tokenizer,
-    context: TokenCount,
+    holding: Holding,
     mut learned: Option<Learned>,
     mut log: Option<CallLog>,
     drafts: Option<(&Drafter, Drafting, Option<Breaker>)>,
@@ -811,14 +968,15 @@ pub fn serve(
         Some((drafter, drafting, breaker)) => (Some((drafter, drafting)), breaker),
         None => (None, None),
     };
-    let mut conversation = Conversation::new(model, drafts, own);
+    let mut idle = Idle::default();
     let mut rest = breaker.map(Rest::new);
     loop {
         let mut job = match next(&queue, rest.as_mut()) {
             Next::Job(job) => job,
             Next::Slice => {
                 if let Some(rest) = &mut rest {
-                    rest.slice(model, conversation.drafts.as_mut());
+                    let latest = idle.latest().and_then(|latest| latest.drafts.as_mut());
+                    rest.slice(model, latest);
                 }
                 continue;
             }
@@ -829,13 +987,16 @@ pub fn serve(
             mem::take(&mut job.text),
             job.prompt.len(),
         );
+        let mut conversation = (idle.take(&job.prompt, model, holding.slots))
+            .unwrap_or_else(|| Conversation::new(model, drafts.clone(), own));
         let (learned, rest) = (learned.as_mut(), rest.as_mut());
         let answered = answer(
             job,
             model,
             &mut conversation,
+            &mut idle,
             tokenizer,
-            context,
+            holding.context,
             learned,
             rest,
         );
@@ -853,6 +1014,7 @@ pub fn serve(
                 tracing::warn!("cannot write to the call log: {err}");
             }
         }
+        idle.put(conversation, model);
         watch(&answered, model);
     }
     // Serving takes the queue: the engine alone answers its jobs.
@@ -860,19 +1022,31 @@ pub fn serve(
 }
 
 /// Answers `job` after what `conversation` holds of its prompt, in `model`, whose picks `learned`
-/// then learns and whose drafter `rest` weighs, and gives what the answer came to.
-fn answer(
+/// then learns and whose drafter `rest` weighs, and gives what the answer came to; the `idle`
+/// conversations leave the GPU as the answer needs its memory.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a job and what it is read in, then what its answer is bounded, learned and weighed by"
+)]
+fn answer<'d, 'a>(
     job: Job,
     model: &mut Model,
-    conversation: &mut Conversation<'_, '_>,
+    conversation: &mut Conversation<'d, 'a>,
+    idle: &mut Idle<'d, 'a>,
     tokenizer: &Tokenizer,
     context: TokenCount,
     learned: Option<&mut Learned>,
     rest: Option<&mut Rest>,
 ) -> Answered {
     let (read, marks) = conversation.resume(&job.prompt, &job.users, model, tokenizer);
+    if let (Some(rest), Some(drafts)) = (&rest, &mut conversation.drafts) {
+        rest.align(drafts);
+    }
     let before = conversation.counts();
     let mut answered = generate::answer(job, read, tokenizer, context, |tokens| {
+        let holds = conversation.read.len() + tokens.len();
+        let holds = TokenCount(u32::try_from(holds).unwrap_or(u32::MAX));
+        idle.fit(model.room(&conversation.sequence, holds));
         conversation.feed(tokens, model, &marks)
     });
     let drafts = conversation.settle(model, before);

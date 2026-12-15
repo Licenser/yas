@@ -89,7 +89,7 @@ pub struct DraftCounts {
 }
 
 /// A sequence decoded with one drafter's drafts; each call is handed that drafter.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Drafting {
     verify: Verify,
     /// The positions a sequence holds at most.
@@ -105,7 +105,7 @@ pub struct Drafting {
 }
 
 /// The latest tokens a drafting at rest read, at positions one after another, oldest first.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Ring {
     /// The tokens it holds at most.
     room: TokenCount,
@@ -113,7 +113,7 @@ pub struct Ring {
 }
 
 /// A token a drafting at rest read.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Row {
     pub at: Position,
     pub token: TokenId,
@@ -179,7 +179,7 @@ const LATEST: u8 = 8;
 const PROBE: usize = 16;
 
 /// What the latest steps that read drafts kept, for a gated rule.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct History {
     /// The drafts each kept, oldest first.
     kept: VecDeque<f32>,
@@ -213,7 +213,7 @@ impl History {
 }
 
 /// A step's pass: the tokens it read past those the sampler has picked.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Ahead {
     /// The position of the sampled token that starts the step.
     at: Position,

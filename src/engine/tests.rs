@@ -1,6 +1,7 @@
 use super::{
-    Conversation, ENDS, Event, Job, Learned, LearnedError, Next, Reply, Rest, SPACING, START,
-    Spacing, Test, Tested, Trailer, answer, next, position, room, serve,
+    Conversation, ENDS, Event, Holding, Idle, Job, Learned, LearnedError, Next, Offer, Reply, Rest,
+    SPACING, START, Slots, Spacing, Test, Tested, Trailer, answer, chosen, leaving, next, position,
+    room, serve,
 };
 use crate::calls::CallLog;
 use crate::deepseek41::fixture::Reference;
@@ -10,6 +11,7 @@ use crate::deepseek41::model::draft::{
 };
 use crate::deepseek41::moe::{Picks, SINGLE};
 use crate::deepseek41::profile::Profile;
+use crate::gpu::Bytes;
 use crate::model::Model;
 use crate::replay::greedy;
 use crate::stats::Measured;
@@ -20,6 +22,7 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 use serde_json::json;
 use std::fs;
+use std::num::NonZeroUsize;
 use std::slice;
 use std::sync::mpsc::{TrySendError, channel, sync_channel};
 use std::thread;
@@ -46,6 +49,14 @@ fn apart(mut events: Vec<Event>) -> (Vec<Event>, Option<TokenCount>) {
 
 /// The context the tiny model's jobs are answered in.
 const CONTEXT: TokenCount = TokenCount(64);
+
+/// What the engine holds for the tiny model's jobs, `slots` conversations at once.
+fn holding(slots: usize) -> Holding {
+    Holding {
+        context: CONTEXT,
+        slots: Slots(NonZeroUsize::new(slots).unwrap()),
+    }
+}
 
 /// The model of `tiny` on the host.
 fn host(tiny: &Reference) -> Model<'_> {
@@ -91,7 +102,7 @@ fn served(model: &mut Model, jobs: Vec<Job>) {
         queue,
         model,
         &TOKENIZER,
-        CONTEXT,
+        holding(1),
         None,
         None,
         None,
@@ -105,7 +116,16 @@ fn served(model: &mut Model, jobs: Vec<Job>) {
 fn alone(model: &mut Model, prompt: Vec<TokenId>, most: u32) -> Vec<Event> {
     let (job, events) = asking(prompt, most);
     let mut fresh = Conversation::new(model, None, None);
-    answer(job, model, &mut fresh, &TOKENIZER, CONTEXT, None, None);
+    answer(
+        job,
+        model,
+        &mut fresh,
+        &mut Idle::default(),
+        &TOKENIZER,
+        CONTEXT,
+        None,
+        None,
+    );
     let _ = model.take_picks();
     sent(events)
 }
@@ -139,7 +159,7 @@ fn each_answer_is_told_with_what_it_came_to() {
         queue,
         &mut model,
         &TOKENIZER,
-        CONTEXT,
+        holding(1),
         None,
         None,
         None,
@@ -191,7 +211,7 @@ fn each_answer_is_logged_with_what_the_model_holds() {
         queue,
         &mut model,
         &TOKENIZER,
-        CONTEXT,
+        holding(1),
         None,
         Some(log),
         None,
@@ -317,6 +337,142 @@ fn ids(raw: &[u32]) -> Vec<TokenId> {
     raw.iter().copied().map(TokenId).collect()
 }
 
+/// How many tokens of each of `prompts` the model held when the engine, keeping `slots`
+/// conversations on the GPU, answered them in turn with up to two tokens each, decoded with the
+/// drafts of `drafter`.
+fn kept_in_slots(
+    model: &mut Model,
+    drafter: Option<&Drafter>,
+    prompts: &[&[TokenId]],
+    slots: usize,
+) -> Vec<u32> {
+    let (jobs, events): (Vec<Job>, Vec<_>) = (prompts.iter())
+        .map(|prompt| asking(prompt.to_vec(), 2))
+        .unzip();
+    let (sender, queue) = sync_channel(jobs.len());
+    for job in jobs {
+        sender.send(job).unwrap();
+    }
+    drop(sender);
+    let drafts = drafter.map(|drafter| {
+        (
+            drafter,
+            Drafting::new(drafter, Verify::Fixed(3), CONTEXT),
+            None,
+        )
+    });
+    serve(
+        queue,
+        model,
+        &TOKENIZER,
+        holding(slots),
+        None,
+        None,
+        drafts,
+        None,
+        |_, _| {},
+    );
+    let kept = |events| apart(sent(events)).1.expect("a finished answer").0;
+    events.into_iter().map(kept).collect()
+}
+
+/// Interleaved conversations each go on in their own while the GPU keeps enough of them: a prompt
+/// goes to the conversation it goes on in, a new one takes a free slot, and with every slot taken
+/// the least recently used conversation makes way; decoded with drafts or without.
+#[test]
+fn interleaved_conversations_each_go_on_in_their_own_slot() {
+    let (tiny, draft) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
+    let mut model = host(&tiny);
+    let drafter = spark(&tiny, &draft, &model);
+    let (a, b, c) = (
+        ids(&[2, 3, 4, 5, 6]),
+        ids(&[7, 8, 9, 10]),
+        ids(&[11, 12, 13]),
+    );
+    // Each answer feeds the first of its two tokens.
+    let next = |model: &Model, prompt: &[TokenId], added: &[u32]| {
+        [
+            prompt,
+            &greedy(deepseek(model), prompt, TokenCount(1)),
+            &ids(added),
+        ]
+        .concat()
+    };
+    let (a2, b2) = (next(&model, &a, &[14, 15]), next(&model, &b, &[16]));
+    let turns = [&a[..], &b, &a2, &b2];
+    let three = [&a[..], &b, &c, &b2, &a2];
+    let mut kept = |drafter, prompts, slots| kept_in_slots(&mut model, drafter, prompts, slots);
+    assert_eq!(kept(Some(&drafter), &turns[..], 2), [0, 0, 6, 5]);
+    assert_eq!(kept(None, &turns, 1), [0, 0, 0, 0]);
+    assert_eq!(kept(None, &three, 2), [0, 0, 0, 5, 0]);
+}
+
+/// What a kept conversation offers a prompt: it keeps `keeps` of its tokens, holds `holds`, and
+/// the prompt goes on in it where `continues`.
+fn offer(keeps: usize, holds: usize, continues: bool) -> Offer {
+    Offer {
+        keeps,
+        holds,
+        continues,
+    }
+}
+
+/// A prompt goes to the conversation it goes on in: the one that keeps the most of those it keeps
+/// at least half of or continues; else to a free slot; else to the one that keeps the most, or the
+/// least recently used.
+#[test]
+fn a_prompt_goes_to_the_conversation_it_goes_on_in() {
+    let half = [offer(3, 10, false), offer(6, 10, false), offer(5, 8, false)];
+    assert_eq!(chosen(&half, 4), Some(1));
+    let continued = [offer(2, 10, false), offer(0, 10, true)];
+    assert_eq!(chosen(&continued, 4), Some(1));
+    assert_eq!(chosen(&[offer(4, 10, false)], 2), None);
+    let full = [offer(0, 10, false), offer(4, 10, false)];
+    assert_eq!(chosen(&full, 2), Some(1));
+    assert_eq!(
+        chosen(&[offer(0, 10, false), offer(0, 3, false)], 2),
+        Some(0)
+    );
+    let even = [offer(6, 10, false), offer(6, 10, false)];
+    assert_eq!(chosen(&even, 2), Some(1));
+}
+
+/// Offers of kept conversations, least recently used first: each keeps at most what it holds.
+fn offers() -> impl Strategy<Value = Vec<Offer>> {
+    let one = (0..20_usize, 0..=20_usize, any::<bool>())
+        .prop_map(|(holds, keeps, continues)| offer(keeps.min(holds), holds, continues));
+    vec(one, 0..6)
+}
+
+proptest! {
+    /// A prompt goes to a kept conversation, or to a new one only in a free slot, so the GPU holds
+    /// at most `slots` conversations; with one slot it goes to the one conversation there is.
+    #[test]
+    fn a_new_conversation_takes_only_a_free_slot(offers in offers(), slots in 1..5_usize) {
+        match chosen(&offers, slots) {
+            Some(index) => prop_assert!(index < offers.len()),
+            None => prop_assert!(offers.len() < slots),
+        }
+        if slots == 1 && !offers.is_empty() {
+            prop_assert_eq!(chosen(&offers[..1], 1), Some(0));
+        }
+    }
+
+    /// The least recently used conversations leave the GPU, as few as bring what the others hold
+    /// within the room.
+    #[test]
+    fn the_least_recently_used_leave_until_the_others_fit(
+        held in vec(0..100_usize, 0..6),
+        room in 0..300_usize,
+    ) {
+        let held: Vec<Bytes> = held.into_iter().map(Bytes).collect();
+        let leave = leaving(&held, Bytes(room));
+        let others = |from: usize| held[from..].iter().map(|bytes| bytes.0).sum::<usize>();
+        prop_assert!(others(leave) <= room);
+        prop_assert!(leave == 0 || others(leave - 1) > room);
+    }
+}
+
 /// Three prompts of a conversation, each ending in a trailer the next goes on without. Token 2
 /// begins a message, a trailer and an answer, and token 1 ends an answer.
 fn trailed() -> [Vec<TokenId>; 3] {
@@ -385,8 +541,14 @@ fn follows_marking(
         if prompt.is_empty() {
             continue;
         }
+        let offered = conversation.offer(&prompt, model);
         let (held, marks) = conversation.resume(&prompt, &users(&prompt), model, &TOKENIZER);
         let held = held.0 as usize;
+        prop_assert_eq!(
+            offered.keeps,
+            held,
+            "the tokens a conversation offers to keep"
+        );
         prop_assert_eq!(&conversation.read[..], &prompt[..held]);
         let logits = conversation.feed(&prompt[held..], model, &marks);
         let fresh = model.forward(&prompt, &mut model.sequence());
@@ -934,7 +1096,14 @@ fn each_answers_picks_are_in_the_learned_profiles_file() {
     let (unlearned, _events) = job();
     let mut fresh = Conversation::new(&model, None, None);
     answer(
-        unlearned, &mut model, &mut fresh, &TOKENIZER, context, None, None,
+        unlearned,
+        &mut model,
+        &mut fresh,
+        &mut Idle::default(),
+        &TOKENIZER,
+        context,
+        None,
+        None,
     );
     let picks = model.take_picks();
     assert!(picks.iter().flatten().any(|picks| *picks != Picks(0)));
@@ -950,7 +1119,14 @@ fn each_answers_picks_are_in_the_learned_profiles_file() {
     let mut fresh = Conversation::new(&model, None, None);
     let learning = Some(&mut learned);
     answer(
-        alone, &mut model, &mut fresh, &TOKENIZER, context, learning, None,
+        alone,
+        &mut model,
+        &mut fresh,
+        &mut Idle::default(),
+        &TOKENIZER,
+        context,
+        learning,
+        None,
     );
     answered();
     let (jobs, queue) = sync_channel(1);
@@ -961,7 +1137,7 @@ fn each_answers_picks_are_in_the_learned_profiles_file() {
         queue,
         &mut model,
         &TOKENIZER,
-        context,
+        holding(1),
         Some(learned),
         None,
         None,
@@ -993,7 +1169,7 @@ fn a_watcher_is_given_the_model_with_the_answers_picks() {
         queue,
         &mut model,
         &TOKENIZER,
-        context,
+        holding(1),
         Some(learned),
         None,
         None,
@@ -1072,6 +1248,7 @@ fn turn(
         job,
         model,
         conversation,
+        &mut Idle::default(),
         &TOKENIZER,
         CONTEXT,
         None,
@@ -1190,6 +1367,7 @@ fn a_drafter_that_leaves_rests_and_its_answers_read_no_drafts() {
         job,
         &mut model,
         &mut conversation,
+        &mut Idle::default(),
         &TOKENIZER,
         CONTEXT,
         None,
@@ -1251,6 +1429,7 @@ fn an_answer_whose_tokens_reach_the_wait_starts_a_test_at_its_start() {
         job,
         &mut model,
         &mut conversation,
+        &mut Idle::default(),
         &TOKENIZER,
         CONTEXT,
         None,
@@ -1354,7 +1533,8 @@ fn the_breaker_weighs_an_answer_by_its_own_counts() {
     let model = DeepSeek::load(gguf, config, &[], Readers::default(), context, None).unwrap();
     let mut model = Model::DeepSeek(Box::new(model));
     let drafter = spark(&tiny, &draft, &model);
-    let drafting = Drafting::new(&drafter, PAYING, context);
+    // Drafts are read up to the first answer's end, so the next answer's steps read none.
+    let drafting = Drafting::new(&drafter, PAYING, TokenCount(6));
     let mut conversation = Conversation::new(&model, Some((&drafter, drafting)), None);
     let mut rest = Rest::new(breaker("1:1:64", PAYING));
     let (job, _events) = asking((2..5).map(TokenId).collect(), 3);
@@ -1363,6 +1543,7 @@ fn the_breaker_weighs_an_answer_by_its_own_counts() {
         job,
         &mut model,
         &mut conversation,
+        &mut Idle::default(),
         &TOKENIZER,
         context,
         None,
@@ -1370,8 +1551,6 @@ fn the_breaker_weighs_an_answer_by_its_own_counts() {
     );
     assert!(conversation.counts().read > 0, "drafts read");
     assert!(!rest.breaker.out(), "a short answer is not judged");
-    // A drafting at rest: the next answer's steps read no drafts.
-    conversation.drafts.as_mut().unwrap().1.rest(room(&drafter));
     let prompt = after(&conversation, 9);
     let (job, _events) = asking(prompt.clone(), 66);
     let weighing = Some(&mut rest);
@@ -1379,6 +1558,7 @@ fn the_breaker_weighs_an_answer_by_its_own_counts() {
         job,
         &mut model,
         &mut conversation,
+        &mut Idle::default(),
         &TOKENIZER,
         context,
         None,
@@ -1393,6 +1573,35 @@ fn the_breaker_weighs_an_answer_by_its_own_counts() {
         rest.breaker.out(),
         "an answer that read no drafts sends the drafter out"
     );
+}
+
+/// A drafter that leaves over one conversation's answer rests in the others too, and once a test
+/// over one brings it back the others read its drafts again and answer as on their own.
+#[test]
+fn a_drafter_rests_and_comes_back_in_every_conversation() {
+    let (tiny, draft) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
+    let mut model = host(&tiny);
+    let drafter = spark(&tiny, &draft, &model);
+    let opened = |model: &Model| {
+        let drafting = Drafting::new(&drafter, PAYING, CONTEXT);
+        Conversation::new(model, Some((&drafter, drafting)), None)
+    };
+    let (mut first, mut second) = (opened(&model), opened(&model));
+    // A first wait of a token, so the first answer at rest starts a test.
+    let mut rest = Rest::new(breaker("1:1:64", PAYING));
+    let [opening, other] = [(2..7), (7..11)].map(|ids| ids.map(TokenId).collect::<Vec<_>>());
+    turn(&mut model, &mut first, &mut rest, opening, 2);
+    leave(&mut rest, first.drafts.as_mut().unwrap());
+
+    turn(&mut model, &mut second, &mut rest, other, 20);
+    assert_eq!(second.counts().drafted, 0, "the other rests too");
+    let ended = tested(&mut rest, &model, second.drafts.as_mut().unwrap());
+    assert!(ended.back, "the drafter is back: {ended}");
+
+    let (before, prompt) = (first.counts().drafted, after(&first, 20));
+    let events = turn(&mut model, &mut first, &mut rest, prompt.clone(), 4);
+    assert!(first.counts().drafted > before, "the first drafts again");
+    assert_eq!(apart(events).0, apart(alone(&mut model, prompt, 4)).0);
 }
 
 /// An answer beside no drafter leaves the breaker as it was, though it is out and would count the
@@ -1438,7 +1647,7 @@ fn serving_with_a_drafter_at_rest_answers_as_without_one() {
         queue,
         &mut model,
         &TOKENIZER,
-        CONTEXT,
+        holding(1),
         None,
         None,
         drafts,
@@ -1491,7 +1700,7 @@ fn serving_runs_a_test_between_jobs_until_the_drafter_is_back() {
             queue,
             &mut model,
             &TOKENIZER,
-            CONTEXT,
+            holding(1),
             None,
             None,
             drafts,

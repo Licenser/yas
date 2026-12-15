@@ -143,6 +143,8 @@ pub struct Model<'a> {
     config: Config,
     /// The most tokens a sequence holds: as many as the GPU has room for the rows of.
     context: TokenCount,
+    /// GPU memory the sequences' attention rows take at the most.
+    rows: Bytes,
     gpu: &'a Gpu,
     kernels: Kernels<'a>,
     delta: Delta<'a>,
@@ -341,6 +343,7 @@ impl<'a> Model<'a> {
             next,
             gpu,
             context: TokenCount(0),
+            rows: Bytes(0),
             ones: gpu.upload(&vec![1.0_f32; PASS * config.indexer.heads])?,
             graphs: Mutex::new(
                 (0..FEW)
@@ -350,8 +353,8 @@ impl<'a> Model<'a> {
             config,
         };
         model.place(gguf, &experts)?;
-        let room = Bytes(gpu.free()?.0.saturating_sub(RESERVE.0));
-        model.context = (model.config).context_within(room, model.next.is_some());
+        model.rows = Bytes(gpu.free()?.0.saturating_sub(RESERVE.0));
+        model.context = (model.config).context_within(model.rows, model.next.is_some());
         Ok(model)
     }
 
@@ -722,6 +725,58 @@ impl<'a> Model<'a> {
             LayerState::Delta(state) => Some(state),
             LayerState::Attention(_) => None,
         })
+    }
+
+    /// Where `sequence` can go back to, earliest first.
+    #[must_use]
+    pub fn marks(&self, sequence: &Sequence) -> Vec<Position> {
+        sequence.marks.iter().map(|mark| mark.at).collect()
+    }
+
+    /// GPU memory `sequence` holds at the most: its attention rows, the state it, each of its marks
+    /// and each step of its last pass of a few tokens keep, and the rows its drafts' head gathered.
+    #[must_use]
+    pub fn holds(&self, sequence: &Sequence) -> Bytes {
+        if sequence.history.is_none() {
+            return Bytes(0);
+        }
+        let rows = sequence.room * self.config.row_bytes(self.next.is_some()).0;
+        let steps = (sequence.steps.iter().flatten())
+            .map(|steps| steps.room().saturating_sub(1))
+            .max();
+        let states = 1 + sequence.marks.len() + steps.unwrap_or(0);
+        let head = (sequence.next.as_ref())
+            .and_then(|next| next.head.as_ref())
+            .map_or(0, |head| head.bytes().len());
+        Bytes(rows + states * self.state_bytes().0 + head)
+    }
+
+    /// GPU memory other sequences may hold while `sequence` reads up to `tokens` tokens and the
+    /// drafts after them: the room for rows less the rows it takes, those it grows from beside
+    /// those it grows to.
+    #[must_use]
+    pub fn room(&self, sequence: &Sequence, tokens: TokenCount) -> Bytes {
+        let drafts = self.next.as_ref().map_or(0, |_| FEW - 1);
+        let rows = (tokens.0 as usize + drafts).min(self.context.0 as usize);
+        let taken = if rows <= sequence.room {
+            sequence.room
+        } else {
+            sequence.room + self.grown(rows)
+        };
+        let row = self.config.row_bytes(self.next.is_some()).0;
+        Bytes((self.rows.0).saturating_sub(taken * row))
+    }
+
+    /// GPU memory the state of a sequence or of a mark takes beside its rows: the delta nets'
+    /// states, the per-layer embedding's history and the trunk's rows kept for the next-token layer.
+    fn state_bytes(&self) -> Bytes {
+        let deltas = (self.config.layers.iter())
+            .filter(|&&mixer| mixer == Mixer::Delta)
+            .count();
+        let delta = delta_sizes(&self.config).state_bytes().0;
+        let width = self.config.hyper.copies * self.config.dim;
+        let kept = self.next.as_ref().map_or(0, |_| KEPT * width);
+        Bytes(deltas * delta + (self.history_len() + kept) * size_of::<f32>())
     }
 
     /// Marks where `sequence` stands between two passes, to go back to. A sequence keeps its
@@ -1764,8 +1819,7 @@ impl<'a> Model<'a> {
         if rows <= sequence.room {
             return Ok(());
         }
-        let most = self.context.0 as usize;
-        let room = rows.next_power_of_two().max(1024).min(most).max(rows);
+        let room = self.grown(rows);
         let (a, i) = (&self.config.attention, &self.config.indexer);
         let width = a.kv_heads * a.head_dim;
         let (position, gpu) = (sequence.position, self.gpu);
@@ -1791,6 +1845,12 @@ impl<'a> Model<'a> {
         }
         sequence.room = room;
         Ok(())
+    }
+
+    /// The rows a sequence's attention layers grow to when they must hold `rows` positions.
+    fn grown(&self, rows: usize) -> usize {
+        let most = self.context.0 as usize;
+        rows.next_power_of_two().max(1024).min(most).max(rows)
     }
 }
 

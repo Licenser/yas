@@ -1460,6 +1460,35 @@ impl<'a> Model<'a> {
         Ok(Some(mark.at))
     }
 
+    /// Where `sequence` can go back to, earliest first.
+    #[must_use]
+    pub fn marks(&self, sequence: &Sequence) -> Vec<Position> {
+        sequence.marks.iter().map(|mark| mark.at).collect()
+    }
+
+    /// GPU memory `sequence` holds at the most, on a GPU that runs the blocks: its keys, and the
+    /// windows of its own and of each of its marks.
+    #[must_use]
+    pub fn holds(&self, sequence: &Sequence) -> Bytes {
+        let held = sequence.next.0 as usize;
+        if self.on_gpu.is_none() || held == 0 {
+            return Bytes(0);
+        }
+        let a = &self.config.attention;
+        let window = self.config.layers.len() * a.window * a.head_dim * size_of::<f32>();
+        Bytes(key_bytes(&self.config, held).0 + (1 + sequence.marks.len()) * window)
+    }
+
+    /// GPU memory other sequences may hold beside the one that answers: none on a GPU, whose room
+    /// beside the experts is that sequence's passes' and keys'; any on the host.
+    #[must_use]
+    pub fn room(&self) -> Bytes {
+        match self.on_gpu {
+            Some(_) => Bytes(0),
+            None => Bytes(usize::MAX),
+        }
+    }
+
     /// The GPU that runs the blocks, when one does.
     fn gpu(&self) -> Option<&Gpu> {
         self.on_gpu.as_ref().map(|on_gpu| on_gpu.kernels.gpu)

@@ -6,9 +6,11 @@ mod tests;
 use crate::api::ApiKey;
 use crate::deepseek41::model::draft::{Limits, Verify};
 use crate::deepseek41::moe::ExpertBonus;
+use crate::engine::Slots;
 use crate::qwen4;
 use clap::Parser;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 /// An LLM inference server with an OpenAI-compatible API.
@@ -93,7 +95,15 @@ pub struct Cli {
     #[arg(long, env = "YAS_OWN_DRAFTS", conflicts_with = "drafter")]
     #[arg(num_args = 0..=1, require_equals = true, default_missing_value = qwen4::draft::DEFAULT)]
     own_drafts: Option<Verify>,
+
+    /// How many conversations the GPU keeps at once, for clients that take turns to go on in their
+    /// own; those not answering leave the GPU as an answer needs its memory.
+    #[arg(long, env = "YAS_SLOTS", default_value_t = SLOTS)]
+    slots: NonZeroUsize,
 }
+
+/// Conversations the GPU keeps at once unless told otherwise.
+const SLOTS: NonZeroUsize = NonZeroUsize::new(4).expect("more than none");
 
 impl Cli {
     /// The key requests must carry, if one is set.
@@ -184,5 +194,11 @@ impl Cli {
     #[must_use]
     pub fn own_drafts(&self) -> Option<Verify> {
         self.own_drafts
+    }
+
+    /// How many conversations the GPU keeps at once.
+    #[must_use]
+    pub fn slots(&self) -> Slots {
+        Slots(self.slots)
     }
 }

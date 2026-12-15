@@ -2,9 +2,9 @@
 
 use crate::deepseek41;
 use crate::deepseek41::moe::Picks;
-use crate::gpu::GpuError;
+use crate::gpu::{Bytes, GpuError};
 use crate::qwen4;
-use crate::tokens::{Position, TokenId};
+use crate::tokens::{Position, TokenCount, TokenId};
 
 /// A loaded model of one of the architectures yas runs.
 pub enum Model<'a> {
@@ -82,6 +82,48 @@ impl Model<'_> {
         match (self, sequence) {
             (Self::DeepSeek(model), Sequence::DeepSeek(sequence)) => model.rewind(sequence, to),
             (Self::Qwen4(model), Sequence::Qwen4(sequence)) => model.rewind(sequence, to),
+            _ => panic!("a sequence of another model"),
+        }
+    }
+
+    /// Where `sequence` can go back to, earliest first.
+    ///
+    /// # Panics
+    ///
+    /// When `sequence` is of another model.
+    #[must_use]
+    pub fn marks(&self, sequence: &Sequence) -> Vec<Position> {
+        match (self, sequence) {
+            (Self::DeepSeek(model), Sequence::DeepSeek(sequence)) => model.marks(sequence),
+            (Self::Qwen4(model), Sequence::Qwen4(sequence)) => model.marks(sequence),
+            _ => panic!("a sequence of another model"),
+        }
+    }
+
+    /// GPU memory `sequence` holds, its marks' included.
+    ///
+    /// # Panics
+    ///
+    /// When `sequence` is of another model.
+    #[must_use]
+    pub fn holds(&self, sequence: &Sequence) -> Bytes {
+        match (self, sequence) {
+            (Self::DeepSeek(model), Sequence::DeepSeek(sequence)) => model.holds(sequence),
+            (Self::Qwen4(model), Sequence::Qwen4(sequence)) => model.holds(sequence),
+            _ => panic!("a sequence of another model"),
+        }
+    }
+
+    /// GPU memory other sequences may hold while `sequence` reads up to `tokens` tokens.
+    ///
+    /// # Panics
+    ///
+    /// When `sequence` is of another model.
+    #[must_use]
+    pub fn room(&self, sequence: &Sequence, tokens: TokenCount) -> Bytes {
+        match (self, sequence) {
+            (Self::DeepSeek(model), Sequence::DeepSeek(_)) => model.room(),
+            (Self::Qwen4(model), Sequence::Qwen4(sequence)) => model.room(sequence, tokens),
             _ => panic!("a sequence of another model"),
         }
     }
