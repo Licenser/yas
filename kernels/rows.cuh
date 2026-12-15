@@ -8,6 +8,7 @@
 
 #include "int8.cuh"
 #include "reduce.cuh"
+#include "route.cuh"
 
 // Scales row blockIdx.x of `x`, `n` floats, to a root mean square of one, then by `weight`, in place,
 // rounding as the host does: its squares summed in double, no product fused with a sum.
@@ -50,82 +51,9 @@ extern "C" __global__ void scatter_add_rows(const float* from, const unsigned* r
 // when `softmax`, else sqrt(softplus(logit)). An expert's place is the count of experts that beat it.
 extern "C" __global__ void route(const float* logits, const float* bias, unsigned* ids, float* weights, int experts,
                                  int used, int normalize, float scale, int softmax) {
-    __shared__ __align__(16) float shared[1024];
-    __shared__ float most_of[32];
-    __shared__ float picked[32];
-    __shared__ unsigned picked_id[32];
-    const int e = threadIdx.x, lane = e % 32, warps = blockDim.x / 32;
     const size_t token = blockIdx.x;
-    const float logit = e < experts ? logits[token * experts + e] : -INFINITY;
-    const float own_bias = e < experts ? bias[e] : 0.0f;
-    if (e < 32) {
-        picked[e] = 0.0f;
-        picked_id[e] = 0x7fffffffu;
-    }
-    float score = 0.0f;
-    if (softmax) {
-        const float warp_most = warp_max(logit);
-        if (lane == 0) {
-            most_of[e / 32] = warp_most;
-        }
-        __syncthreads();
-        float most = -INFINITY;
-        for (int w = 0; w < warps; ++w) {
-            most = fmaxf(most, most_of[w]);
-        }
-        const float share = e < experts ? expf(logit - most) : 0.0f;
-        shared[e] = share;
-        __syncthreads();
-        if (e < 32) {
-            float sum = 0.0f;
-            for (int k = 0; k < warps; ++k) {
-                sum += shared[e + 32 * k];
-            }
-            sum = warp_sum(sum);
-            if (e == 0) {
-                most_of[0] = sum;
-            }
-        }
-        __syncthreads();
-        score = share / most_of[0];
-    } else {
-        score = sqrtf(logit > 20.0f ? logit : log1pf(expf(logit)));
-    }
-    const float mine = e < experts ? score + own_bias : -INFINITY;
-    shared[e] = mine;
-    __syncthreads();
-    // Experts of the warps before win ties, those of the warps after lose them; padding is -INFINITY.
-    const float4* fours = reinterpret_cast<const float4*>(shared);
-    const int start = e / 32 * 32, stop = start + 32;
-    int rank = 0;
-#pragma unroll 4
-    for (int j = 0; j < start; j += 4) {
-        const float4 other = fours[j / 4];
-        rank += (other.x >= mine) + (other.y >= mine) + (other.z >= mine) + (other.w >= mine);
-    }
-    for (int j = start; j < stop; ++j) {
-        const float other = shared[j];
-        rank += other > mine || (other == mine && j < e);
-    }
-#pragma unroll 4
-    for (int j = stop; j < static_cast<int>(blockDim.x); j += 4) {
-        const float4 other = fours[j / 4];
-        rank += (other.x > mine) + (other.y > mine) + (other.z > mine) + (other.w > mine);
-    }
-    if (rank < used && mine > -INFINITY) {
-        picked[rank] = score;
-        picked_id[rank] = e;
-    }
-    __syncthreads();
-    if (e < used) {
-        float total = 0.0f;
-        for (int pick = 0; pick < used; ++pick) {
-            total += picked[pick];
-        }
-        const float divisor = normalize && used > 1 ? total + 1e-20f : 1.0f;
-        ids[token * used + e] = picked_id[e];
-        weights[token * used + e] = picked[e] / divisor * scale;
-    }
+    route_token([=](int e) { return logits[token * experts + e]; }, bias, ids + token * used, weights + token * used,
+                experts, used, normalize, scale, softmax, blockDim.x, [] { __syncthreads(); });
 }
 
 // Adds to each of `tokens` rows of `to` its `picks` rows of `from` in order; an index past `count` ends them.
