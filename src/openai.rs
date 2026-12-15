@@ -342,10 +342,45 @@ pub struct Choice {
 #[derive(Debug, Serialize)]
 #[serde(tag = "role", rename = "assistant")]
 pub struct AssistantMessage {
-    pub content: String,
+    /// The answer's text; none in an answer of calls alone.
+    pub content: Option<String>,
     /// The reasoning the model wrote before its answer, when the request asked it to think.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<AnswerCall>,
+}
+
+/// A tool call in an answer, written as clients read it.
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename = "function")]
+pub struct AnswerCall {
+    /// Its place among the calls of a streamed answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<CallIndex>,
+    pub id: ToolCallId,
+    pub function: AnswerFunction,
+}
+
+/// Position of a call in an answer's `tool_calls`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct CallIndex(pub u32);
+
+/// The function an [`AnswerCall`] calls, its arguments a JSON text.
+#[derive(Debug, Serialize)]
+pub struct AnswerFunction {
+    pub name: String,
+    pub arguments: String,
+}
+
+impl From<FunctionCall> for AnswerFunction {
+    fn from(call: FunctionCall) -> Self {
+        Self {
+            name: call.name,
+            arguments: Value::Object(call.arguments.0).to_string(),
+        }
+    }
 }
 
 /// Why generation stopped.
@@ -356,6 +391,8 @@ pub enum FinishReason {
     Stop,
     /// The answer reached the token limit.
     Length,
+    /// The model ended its answer to have its tool calls run.
+    ToolCalls,
 }
 
 /// Token counts of one completion.
@@ -422,6 +459,8 @@ pub struct Delta {
     pub content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<AnswerCall>,
 }
 
 /// Who wrote a streamed answer.

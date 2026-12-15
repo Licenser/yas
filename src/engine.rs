@@ -12,7 +12,7 @@ use crate::deepseek41::profile::{Profile, ProfileError};
 use crate::generate::{self, Answered, Span};
 use crate::gpu::Bytes;
 use crate::model::{Model, Saved, Sequence};
-use crate::openai::{ChatCompletionRequest, FinishReason, ModelId};
+use crate::openai::{ChatCompletionRequest, FinishReason, FunctionCall, ModelId};
 use crate::prompt::{PromptError, Prompter};
 use crate::qwen4;
 use crate::stats::Board;
@@ -44,13 +44,15 @@ pub struct Holding {
     pub saved: Bytes,
 }
 
-/// What the engine produces for a job, in order: reasoning and text, then one `Finish`.
+/// What the engine produces for a job, in order: reasoning, text and tool calls, then one `Finish`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     /// The next piece of the reasoning the model writes before its answer, when asked to think.
     Reasoning(String),
     /// The next piece of the answer.
     Text(String),
+    /// A call of one of the tools the request offers.
+    Call(FunctionCall),
     /// The answer is complete.
     Finish {
         reason: FinishReason,
@@ -83,6 +85,12 @@ impl Reply {
     #[must_use]
     pub fn send(&self, event: Event) -> bool {
         self.0.send(event).is_ok()
+    }
+
+    /// Whether the client has gone.
+    #[must_use]
+    pub fn gone(&self) -> bool {
+        self.0.is_closed()
     }
 }
 

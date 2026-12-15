@@ -3,9 +3,10 @@
 use crate::engine::{Engine, Event, SubmitError};
 use crate::markdown::to_html;
 use crate::openai::{
-    AssistantMessage, ChatCompletion, ChatCompletionChunk, ChatCompletionRequest, Choice,
-    ChoiceIndex, ChunkChoice, CompletionId, Delta, ErrorBody, ErrorKind, ErrorResponse,
-    FinishReason, Model, ModelId, ModelList, Role, UnixSeconds, Usage,
+    AnswerCall, AssistantMessage, CallIndex, ChatCompletion, ChatCompletionChunk,
+    ChatCompletionRequest, Choice, ChoiceIndex, ChunkChoice, CompletionId, Delta, ErrorBody,
+    ErrorKind, ErrorResponse, FinishReason, FunctionCall, Model, ModelId, ModelList, Role,
+    ToolCallId, UnixSeconds, Usage,
 };
 use crate::stats::{Experts, Heat, Stats};
 use axum::body::Bytes;
@@ -19,6 +20,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::stream::{self, Stream};
+use rand::RngExt;
+use rand::rngs::StdRng;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
@@ -250,6 +253,16 @@ impl Answer {
     }
 }
 
+/// `call` under an id of its own, at its place in a streamed answer.
+fn answer_call(call: FunctionCall, index: Option<CallIndex>) -> AnswerCall {
+    let id: u64 = rand::make_rng::<StdRng>().random();
+    AnswerCall {
+        index,
+        id: ToolCallId(format!("call_{id:016x}")),
+        function: call.into(),
+    }
+}
+
 /// Collects the engine's events into one completion.
 async fn complete(
     answer: Answer,
@@ -257,10 +270,12 @@ async fn complete(
 ) -> Result<ChatCompletion, ApiError> {
     let mut content = String::new();
     let mut reasoning: Option<String> = None;
+    let mut calls = Vec::new();
     while let Some(event) = events.recv().await {
         match event {
             Event::Reasoning(text) => reasoning.get_or_insert_default().push_str(&text),
             Event::Text(text) => content.push_str(&text),
+            Event::Call(call) => calls.push(answer_call(call, None)),
             Event::Finish {
                 reason,
                 prompt,
@@ -274,8 +289,9 @@ async fn complete(
                     choices: vec![Choice {
                         index: ChoiceIndex(0),
                         message: AssistantMessage {
-                            content,
+                            content: (calls.is_empty() || !content.is_empty()).then_some(content),
                             reasoning_content: reasoning,
+                            tool_calls: calls,
                         },
                         finish_reason: reason,
                     }],
@@ -301,9 +317,12 @@ struct Streaming {
     events: UnboundedReceiver<Event>,
     include_usage: bool,
     phase: Phase,
+    /// The calls sent so far.
+    calls: u32,
 }
 
-/// The engine's events as OpenAI's chunks: role, text, finish reason, usage if asked, `[DONE]`.
+/// The engine's events as OpenAI's chunks: role, text and tool calls, finish reason, usage if
+/// asked, `[DONE]`.
 fn chunks(
     answer: Answer,
     events: UnboundedReceiver<Event>,
@@ -314,6 +333,7 @@ fn chunks(
         events,
         include_usage,
         phase: Phase::Opening,
+        calls: 0,
     };
     stream::unfold(streaming, |mut streaming| async move {
         let event = match std::mem::replace(&mut streaming.phase, Phase::Closed) {
@@ -322,7 +342,7 @@ fn chunks(
                 let delta = Delta {
                     role: Some(Role::Assistant),
                     content: Some(String::new()),
-                    reasoning_content: None,
+                    ..Delta::default()
                 };
                 streaming.answer.delta(delta, None)
             }
@@ -339,6 +359,16 @@ fn chunks(
                     streaming.phase = Phase::Generating;
                     let delta = Delta {
                         content: Some(text),
+                        ..Delta::default()
+                    };
+                    streaming.answer.delta(delta, None)
+                }
+                Some(Event::Call(call)) => {
+                    streaming.phase = Phase::Generating;
+                    let index = CallIndex(streaming.calls);
+                    streaming.calls += 1;
+                    let delta = Delta {
+                        tool_calls: vec![answer_call(call, Some(index))],
                         ..Delta::default()
                     };
                     streaming.answer.delta(delta, None)

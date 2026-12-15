@@ -1,5 +1,5 @@
-//! Answers a job on the engine thread: feeds its prompt to the model, then samples, decodes and
-//! filters tokens until the answer ends.
+//! Answers a job on the engine thread: feeds its prompt to the model, then samples and decodes
+//! tokens, and tells text from tool calls, until the answer ends.
 
 #[cfg(test)]
 mod tests;
@@ -11,6 +11,7 @@ use crate::sampler::Sampler;
 use crate::stop::{Passed, StopFilter};
 use crate::tokenizer::{Decoder, Tokenizer, TokenizerError};
 use crate::tokens::{TokenCount, TokenId};
+use crate::tools::{CallReader, Part, Syntax};
 use std::fmt;
 use std::mem;
 use std::time::{Duration, Instant};
@@ -39,7 +40,7 @@ pub fn answer(
     mut next: impl FnMut(&[TokenId]) -> Vec<f32>,
 ) -> Answered {
     let Job {
-        request,
+        mut request,
         mut prompt,
         reply,
         ..
@@ -51,6 +52,8 @@ pub fn answer(
     let prompted = TokenCount(u32::try_from(prompt.len()).unwrap_or(u32::MAX));
     probes::answer_start(prompted);
     let room = TokenCount(context.0.saturating_sub(prompted.0));
+    let stop = sequences(request.stop.take());
+    let syntax = Syntax::of(tokenizer).filter(|_| !request.tools().is_empty());
     let generation = Generation {
         tokenizer,
         reply: &reply,
@@ -61,7 +64,9 @@ pub fn answer(
         ),
         decoder: tokenizer.decoder(),
         reasoning,
-        filter: StopFilter::new(sequences(request.stop)),
+        calls: syntax.map(|syntax| CallReader::new(syntax, request.tools())),
+        called: false,
+        filter: StopFilter::new(stop),
         limit: request
             .max_completion_tokens
             .map_or(room, |max| max.min(room)),
@@ -206,6 +211,10 @@ struct Generation<'a> {
     decoder: Decoder<'a>,
     /// The token that ends the answer's reasoning, while the answer is still in it.
     reasoning: Option<TokenId>,
+    /// Finds the calls in the answer's text, when the request offers tools.
+    calls: Option<CallReader<'a>>,
+    /// Whether the answer has called a tool.
+    called: bool,
     filter: StopFilter,
     /// The most tokens the answer may take.
     limit: TokenCount,
@@ -243,12 +252,9 @@ impl Generation<'_> {
                 if self.reasoning.is_some() {
                     send(self.reply, piece, Event::Reasoning)?;
                 } else {
-                    match self.filter.push(&piece) {
-                        Passed::Text(text) => send(self.reply, text, Event::Text)?,
-                        Passed::Stopped(text) => {
-                            send(self.reply, text, Event::Text)?;
-                            return Ok((FinishReason::Stop, self.completion));
-                        }
+                    let parts = self.parts(piece);
+                    if self.pass(parts)? {
+                        return Ok((self.reason(FinishReason::Stop), self.completion));
                     }
                 }
             }
@@ -257,28 +263,63 @@ impl Generation<'_> {
         }
     }
 
-    /// Lets through what the decoder and the filter hold back when the answer ends for `reason`.
-    fn end(self, reason: FinishReason) -> Result<(FinishReason, TokenCount), Cut> {
-        let Self {
-            reply,
-            decoder,
-            reasoning,
-            mut filter,
-            completion,
-            ..
-        } = self;
-        if reasoning.is_some() {
-            send(reply, decoder.finish(), Event::Reasoning)?;
-            return Ok((reason, completion));
+    /// The parts of the answer that `piece` settles.
+    fn parts(&mut self, piece: String) -> Vec<Part> {
+        match &mut self.calls {
+            Some(reader) => reader.push(&piece),
+            None => vec![Part::Text(piece)],
         }
-        let text = match filter.push(&decoder.finish()) {
-            Passed::Text(text) => match filter.finish() {
-                Passed::Text(rest) | Passed::Stopped(rest) => text + &rest,
-            },
-            Passed::Stopped(text) => text,
-        };
-        send(reply, text, Event::Text)?;
-        Ok((reason, completion))
+    }
+
+    /// Sends `parts`, and says whether a stop sequence in their text ends the answer.
+    fn pass(&mut self, parts: Vec<Part>) -> Result<bool, Cut> {
+        for part in parts {
+            match part {
+                Part::Text(text) => match self.filter.push(&text) {
+                    Passed::Text(text) => send(self.reply, text, Event::Text)?,
+                    Passed::Stopped(text) => {
+                        send(self.reply, text, Event::Text)?;
+                        return Ok(true);
+                    }
+                },
+                Part::Call(call) => {
+                    self.called = true;
+                    // A client that has gone is found below.
+                    let _ = self.reply.send(Event::Call(call));
+                }
+            }
+        }
+        // A call is held back until it is whole, which may take many tokens without a send.
+        if self.reply.gone() {
+            return Err(Cut::Gone);
+        }
+        Ok(false)
+    }
+
+    /// Why an answer that ends for `reason` ends to its client, who runs the calls it made.
+    fn reason(&self, reason: FinishReason) -> FinishReason {
+        match reason {
+            FinishReason::Stop if self.called => FinishReason::ToolCalls,
+            reason => reason,
+        }
+    }
+
+    /// Lets through what is held back when the answer ends for `reason`.
+    fn end(mut self, reason: FinishReason) -> Result<(FinishReason, TokenCount), Cut> {
+        let rest = mem::replace(&mut self.decoder, self.tokenizer.decoder()).finish();
+        if self.reasoning.is_some() {
+            send(self.reply, rest, Event::Reasoning)?;
+            return Ok((reason, self.completion));
+        }
+        let mut parts = self.parts(rest);
+        parts.extend(self.calls.take().into_iter().flat_map(CallReader::finish));
+        let stopped = self.pass(parts)?;
+        let ended = (self.reason(reason), self.completion);
+        if !stopped {
+            let (Passed::Text(rest) | Passed::Stopped(rest)) = self.filter.finish();
+            send(self.reply, rest, Event::Text)?;
+        }
+        Ok(ended)
     }
 }
 

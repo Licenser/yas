@@ -3,7 +3,9 @@ use crate::chat::ChatTemplate;
 use crate::engine::{Engine, Event, Job, QueueDepth};
 use crate::gpu::Bytes;
 use crate::markdown::to_html;
-use crate::openai::{ChatCompletionRequest, Content, FinishReason, Message, ModelId};
+use crate::openai::{
+    Arguments, ChatCompletionRequest, Content, FinishReason, FunctionCall, Message, ModelId,
+};
 use crate::progress::Phase;
 use crate::prompt::Prompter;
 use crate::server::runtime;
@@ -264,6 +266,91 @@ async fn stream_sends_role_text_finish_and_usage_then_done() {
             .iter()
             .all(|chunk| chunk["id"] == chunks[0]["id"] && chunk["model"] == MODEL)
     );
+}
+
+/// A call of `ls` in an answer, as the engine reads it.
+fn ls(path: &str) -> Event {
+    let arguments = json!({"path": path, "all": true});
+    Event::Call(FunctionCall {
+        name: "ls".into(),
+        arguments: Arguments(arguments.as_object().unwrap().clone()),
+    })
+}
+
+/// Takes the id out of a call, which is another for every call.
+fn take_id(call: &mut Value) -> String {
+    let id = call.as_object_mut().unwrap().remove("id").unwrap();
+    id.as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn a_completion_gives_the_calls_of_the_answer() {
+    let (engine, _requests) = engine(vec![
+        ls("a"),
+        ls("b"),
+        finish(FinishReason::ToolCalls, 3, 1, 2),
+    ]);
+    let (_, body) = call(router(Some(loaded(engine)), None), chat(&json!({}))).await;
+    let mut choice = json_of(&body)["choices"][0].clone();
+    assert_eq!(choice["finish_reason"], "tool_calls");
+    let calls = choice["message"]["tool_calls"].as_array_mut().unwrap();
+    let ids: Vec<String> = calls.iter_mut().map(take_id).collect();
+    assert_ne!(ids[0], ids[1]);
+    let function = |arguments: &str| json!({"name": "ls", "arguments": arguments});
+    assert_eq!(
+        choice["message"],
+        json!({"role": "assistant", "content": null, "tool_calls": [
+            {"type": "function", "function": function(r#"{"path":"a","all":true}"#)},
+            {"type": "function", "function": function(r#"{"path":"b","all":true}"#)},
+        ]})
+    );
+}
+
+#[tokio::test]
+async fn a_stream_gives_each_call_whole_with_its_place() {
+    let (engine, _requests) = engine(vec![
+        Event::Text("I look.".into()),
+        ls("a"),
+        ls("b"),
+        finish(FinishReason::ToolCalls, 3, 1, 2),
+    ]);
+    let request = chat(&json!({"stream": true}));
+    let (_, body) = call(router(Some(loaded(engine)), None), request).await;
+    let data = sse_data(&body);
+    let mut choices: Vec<Value> = (data[1..data.len() - 1].iter())
+        .map(|data| json_of(data)["choices"][0].clone())
+        .collect();
+    let ids: Vec<String> = (choices[1..3].iter_mut())
+        .map(|choice| take_id(&mut choice["delta"]["tool_calls"][0]))
+        .collect();
+    assert_ne!(ids[0], ids[1]);
+    let made = |index: u32, arguments: &str| {
+        let function = json!({"name": "ls", "arguments": arguments});
+        json!({"tool_calls": [{"index": index, "type": "function", "function": function}]})
+    };
+    assert_eq!(
+        choices,
+        [
+            json!({"index": 0, "delta": {"content": "I look."}, "finish_reason": null}),
+            json!({"index": 0, "delta": made(0, r#"{"path":"a","all":true}"#), "finish_reason": null}),
+            json!({"index": 0, "delta": made(1, r#"{"path":"b","all":true}"#), "finish_reason": null}),
+            json!({"index": 0, "delta": {}, "finish_reason": "tool_calls"}),
+        ]
+    );
+}
+
+/// The message a completion gives reads as a message of the next request, its calls as they were.
+#[tokio::test]
+async fn an_answer_with_calls_reads_back_in_the_next_request() {
+    let (engine, _requests) = engine(vec![ls("a"), finish(FinishReason::ToolCalls, 3, 1, 2)]);
+    let (_, body) = call(router(Some(loaded(engine)), None), chat(&json!({}))).await;
+    let message = json_of(&body)["choices"][0]["message"].clone();
+    let Message::Assistant { tool_calls, .. } = serde_json::from_value(message).unwrap() else {
+        panic!("the assistant's message");
+    };
+    let calls = tool_calls.unwrap().into_iter();
+    let read: Vec<Event> = calls.map(|call| Event::Call(call.function)).collect();
+    assert_eq!(read, [ls("a")]);
 }
 
 #[tokio::test]

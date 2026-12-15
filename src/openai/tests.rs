@@ -193,6 +193,7 @@ fn finish_reason() -> impl Strategy<Value = (FinishReason, &'static str)> {
     prop_oneof![
         Just((FinishReason::Stop, "stop")),
         Just((FinishReason::Length, "length")),
+        Just((FinishReason::ToolCalls, "tool_calls")),
     ]
 }
 
@@ -390,8 +391,9 @@ proptest! {
             choices: vec![Choice {
                 index: ChoiceIndex(0),
                 message: AssistantMessage {
-                    content: content.clone(),
+                    content: Some(content.clone()),
                     reasoning_content: reasoning.clone(),
+                    tool_calls: Vec::new(),
                 },
                 finish_reason,
             }],
@@ -436,6 +438,7 @@ proptest! {
                     role: first.then_some(Role::Assistant),
                     content: content.clone(),
                     reasoning_content: reasoning.clone(),
+                    tool_calls: Vec::new(),
                 },
                 finish_reason: finish.map(|(reason, _)| reason),
             }],

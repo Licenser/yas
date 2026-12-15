@@ -1,7 +1,7 @@
 use super::{Answered, Pace, answer};
 use crate::chat::ChatTemplate;
 use crate::engine::{Engine, Event, QueueDepth};
-use crate::openai::{ChatCompletionRequest, FinishReason, ModelId};
+use crate::openai::{ChatCompletionRequest, FinishReason, FunctionCall, ModelId};
 use crate::prompt::Prompter;
 use crate::tokenizer::Tokenizer;
 use crate::tokenizer::fixture::{TOKENIZER, VOCABULARY, tokenizer};
@@ -33,7 +33,7 @@ impl Run {
     fn text(&self) -> String {
         let texts = self.events.iter().filter_map(|event| match event {
             Event::Text(text) => Some(text.as_str()),
-            Event::Reasoning(_) | Event::Finish { .. } => None,
+            Event::Reasoning(_) | Event::Call(_) | Event::Finish { .. } => None,
         });
         texts.collect()
     }
@@ -41,9 +41,17 @@ impl Run {
     fn reasoning(&self) -> String {
         let texts = self.events.iter().filter_map(|event| match event {
             Event::Reasoning(text) => Some(text.as_str()),
-            Event::Text(_) | Event::Finish { .. } => None,
+            Event::Text(_) | Event::Call(_) | Event::Finish { .. } => None,
         });
         texts.collect()
+    }
+
+    fn calls(&self) -> Vec<&FunctionCall> {
+        let calls = self.events.iter().filter_map(|event| match event {
+            Event::Call(call) => Some(call),
+            Event::Reasoning(_) | Event::Text(_) | Event::Finish { .. } => None,
+        });
+        calls.collect()
     }
 
     fn finish(&self) -> Option<(FinishReason, TokenCount, TokenCount)> {
@@ -54,7 +62,7 @@ impl Run {
                 completion,
                 ..
             } => Some((*reason, *prompt, *completion)),
-            Event::Reasoning(_) | Event::Text(_) => None,
+            Event::Reasoning(_) | Event::Text(_) | Event::Call(_) => None,
         }
     }
 
@@ -62,7 +70,7 @@ impl Run {
     fn take_kept(&mut self) -> Option<TokenCount> {
         match self.events.last_mut()? {
             Event::Finish { kept, .. } => Some(std::mem::take(kept)),
-            Event::Reasoning(_) | Event::Text(_) => None,
+            Event::Reasoning(_) | Event::Text(_) | Event::Call(_) => None,
         }
     }
 }
@@ -206,6 +214,79 @@ fn stop_sequences_end_the_answer_and_pass_over_its_reasoning() {
     assert_eq!(run.reasoning(), "Hello world");
     assert_eq!(run.text(), "Hell");
     assert_eq!(run.finish().unwrap().0, FinishReason::Stop);
+}
+
+/// A call of `ls` as DeepSeek-V4.1 writes it, the syntax of the fixture's vocabulary.
+const CALL: &str = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"ls\">\n\
+<｜DSML｜ parameter name=\"path\" string=\"true\">/tmp</｜DSML｜ parameter>\n\
+</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+
+/// Fields that offer the tool `ls`, and `extra`.
+fn offering(extra: &Value) -> Value {
+    let mut fields = json!({"tools": [{"type": "function", "function": {"name": "ls"}}]});
+    let extra = extra.as_object().unwrap().clone();
+    fields.as_object_mut().unwrap().extend(extra);
+    fields
+}
+
+#[test]
+fn a_call_of_an_offered_tool_leaves_the_text_and_ends_the_answer_for_it() {
+    let script = ids(&format!("I look.\n\n{CALL}"));
+    let offered = run(&offering(&json!({})), &script, 1000, true);
+    assert_eq!(offered.text(), "I look.");
+    let calls = offered.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].name, "ls");
+    assert_eq!(json!(calls[0].arguments), json!({"path": "/tmp"}));
+    assert_eq!(offered.finish().unwrap().0, FinishReason::ToolCalls);
+
+    for extra in [json!({}), offering(&json!({"tool_choice": "none"}))] {
+        let unoffered = run(&extra, &script, 1000, true);
+        assert_eq!(unoffered.text(), format!("I look.\n\n{CALL}"));
+        assert_eq!(unoffered.calls().len(), 0);
+        assert_eq!(unoffered.finish().unwrap().0, FinishReason::Stop);
+    }
+}
+
+/// A call in the model's reasoning is a thought about one.
+#[test]
+fn a_call_in_the_reasoning_is_reasoning() {
+    let script = [ids(CALL), vec![reasoning_end()], ids("Done")].concat();
+    let thinking = json!({"chat_template_kwargs": {"enable_thinking": true}});
+    let run = run(&offering(&thinking), &script, 1000, true);
+    assert_eq!(run.reasoning(), CALL);
+    assert_eq!(run.text(), "Done");
+    assert_eq!(run.finish().unwrap().0, FinishReason::Stop);
+}
+
+/// A stop sequence ends the text, and a call's arguments may hold it.
+#[test]
+fn stop_sequences_pass_over_calls() {
+    let script = ids(&format!("{CALL}\nso /tmp it is"));
+    let run = run(&offering(&json!({"stop": "/tmp"})), &script, 1000, true);
+    assert_eq!(run.calls().len(), 1);
+    assert_eq!(run.text(), "\nso ");
+    assert_eq!(run.finish().unwrap().0, FinishReason::ToolCalls);
+}
+
+#[test]
+fn a_call_cut_by_the_token_limit_is_text() {
+    let script = ids(CALL);
+    let limit = script.len() / 2;
+    let run = run(
+        &offering(&json!({"max_tokens": limit})),
+        &script,
+        1000,
+        true,
+    );
+    assert_eq!(run.text(), decoded(&script[..limit]));
+    assert_eq!(run.finish().unwrap().0, FinishReason::Length);
+}
+
+#[test]
+fn a_client_that_has_gone_gets_no_more_of_a_call() {
+    let run = run(&offering(&json!({})), &ids(CALL), 1000, false);
+    assert_eq!(run.fed, [prompt()]);
 }
 
 #[test]
