@@ -245,8 +245,8 @@ impl<'a> Model<'a> {
         let tensors = Tensors(gguf);
         let mut layers = Vec::with_capacity(config.layers.len());
         let mut experts = Vec::with_capacity(config.layers.len());
-        for l in 0..config.layers.len() {
-            let (layer, its_experts) = Self::layer(&tensors, &config, l, gpu)?;
+        for (l, &mixer) in config.layers.iter().enumerate() {
+            let (layer, its_experts) = Self::layer(&tensors, &config, l, mixer, gpu)?;
             layers.push(layer);
             experts.push(its_experts);
         }
@@ -319,17 +319,19 @@ impl<'a> Model<'a> {
         })
     }
 
-    /// Layer `l`'s weights but its experts, and its experts' matrices, still in the files.
+    /// Layer `l`'s weights but its experts, its tokens mixed by `mixer`, and its experts'
+    /// matrices, still in the files.
     fn layer(
         tensors: &Tensors<'a>,
         config: &Config,
         l: usize,
+        mixer: Mixer,
         gpu: &Gpu,
     ) -> Result<(Layer<'a>, Vec<[Matrix<'a>; 3]>), LoadError> {
         let name = |part: &str| format!("blk.{l}.{part}");
         let dim = config.dim;
         let up = |values: Vec<f32>| gpu.upload(&values);
-        let mix = match config.layers[l] {
+        let mix = match mixer {
             Mixer::Delta => Self::delta_mix(tensors, config, l, gpu)?,
             Mixer::Attention => {
                 let a = &config.attention;
@@ -731,8 +733,6 @@ impl<'a> Model<'a> {
         gpu.suffix(&streams, (count - 1) * copies * dim)
     }
 
-    /// A hyper-connection's read of the streams: the mixed row each token gives its block, and its
-    /// projection, whose values past the bottleneck are the streams' injections.
     /// Runs layer `l` on the streams of a pass of `tokens`.
     fn run_layer(
         &self,
@@ -741,15 +741,28 @@ impl<'a> Model<'a> {
         streams: &mut CudaSlice<f32>,
         sequence: &mut Sequence,
     ) -> Result<(), GpuError> {
-        let (config, layer, count) = (&self.config, &self.layers[l], tokens.len());
-        let (copies, rank) = (config.hyper.copies, config.hyper.rank);
-        if l == config.ple.layer {
+        if l == self.config.ple.layer {
             self.add_ple(tokens, streams, sequence)?;
         }
+        let start = sequence.position;
+        self.run_block(&self.layers[l], &mut sequence.layers[l], streams, start)
+    }
+
+    /// Runs `layer` with its part `state` of a sequence on the streams of tokens from position
+    /// `start` on.
+    fn run_block(
+        &self,
+        layer: &Layer,
+        state: &mut LayerState,
+        streams: &mut CudaSlice<f32>,
+        start: usize,
+    ) -> Result<(), GpuError> {
+        let config = &self.config;
+        let (copies, rank) = (config.hyper.copies, config.hyper.rank);
+        let count = streams.len() / (copies * config.dim);
         let int8 = self.mixer_takes_rows(&layer.mix, count);
         let Read { x, rows, projected } = self.read(streams, &layer.before_mix, int8)?;
-        let state = &mut sequence.layers[l];
-        let (y, out) = self.mix(&layer.mix, &x, rows.as_deref(), state, sequence.position)?;
+        let (y, out) = self.mix(&layer.mix, &x, rows.as_deref(), state, start)?;
         self.write_out(streams, out, &y, &projected)?;
         let int8 = layer.moe.takes_rows(count);
         let Read { x, rows, projected } = self.read(streams, &layer.before_moe, int8)?;
