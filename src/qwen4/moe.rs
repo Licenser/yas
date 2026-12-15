@@ -1,7 +1,7 @@
 //! Qwen4's routed experts and its shared expert, all on one GPU.
 
 use crate::gpu::{Buffer, Gpu, GpuError, GpuMatrix, MatrixTable, int8_row_bytes};
-use crate::qwen4::kernels::Kernels;
+use crate::qwen4::kernels::{Kernels, Route};
 use crate::rows::Score;
 use crate::weights::Weights;
 use cudarc::driver::CudaSlice;
@@ -94,8 +94,8 @@ impl Moe<'_> {
 
     /// The sum of each token's experts' outputs, weighed as the router says, and of its shared
     /// expert's output, gated by `shared_gate`; a single token's experts read its int8 row
-    /// `x_rows` where given, and its output comes in parts where its shared expert multiplies
-    /// it in int8.
+    /// `x_rows` where given, its picks are `route` where its read routed it, and its output comes
+    /// in parts where its shared expert multiplies it in int8.
     ///
     /// # Errors
     ///
@@ -105,12 +105,16 @@ impl Moe<'_> {
         kernels: &Kernels,
         x: &CudaSlice<f32>,
         x_rows: Option<&CudaSlice<u8>>,
+        route: Option<Route>,
     ) -> Result<Output, GpuError> {
         let gpu = kernels.gpu;
         let dim = self.router.cols();
         let tokens = x.len() / dim;
         let rows = &kernels.rows;
-        let route = || {
+        let route = move || {
+            if let Some(Route { ids, weights }) = route {
+                return Ok((ids, weights));
+            }
             let logits = self.router.apply_on_gpu(gpu, x)?;
             rows.route(&logits, &self.bias, self.used, true, 1.0, Score::Softmax)
         };
@@ -128,7 +132,7 @@ impl Moe<'_> {
             } else {
                 (rounded, int8_row_bytes(dim), self.used)
             };
-            // The shared expert reads the tokens alone, so it runs beside the routing.
+            // The shared expert reads the tokens alone, so it runs beside the routing and the picks.
             let (shared, products) = gpu.beside(
                 || self.shared_int8(kernels, x, rounded, picked),
                 || {

@@ -11,7 +11,7 @@ use crate::qwen4::behind::Behind;
 use crate::qwen4::config::{Config, ConfigError, Mixer};
 use crate::qwen4::head_ids::HeadIds;
 use crate::qwen4::kernels::{
-    HeadsIn, Kernels, Likeliest, Mask, MoeParts, PERSIST_TOKENS, Picks, Prepare,
+    HeadsIn, Kernels, Likeliest, Mask, MoeParts, PERSIST_TOKENS, Picks, Prepare, Route, RoutedRead,
 };
 use crate::qwen4::moe::{FEW, Moe, Output, Picked};
 use crate::tokens::{Position, TokenCount, TokenId};
@@ -884,7 +884,7 @@ impl<'a> Model<'a> {
         let rows = if each { last.len() } else { 1 };
         let last = self.gpu.suffix(&streams, (last.len() - rows) * width)?;
         let int8 = self.takes_rows(&[&self.output], rows);
-        let Read { x: mixed, rows, .. } = self.read(&last, &self.head, int8)?;
+        let Read { x: mixed, rows, .. } = self.read(&last, &self.head, int8, None)?;
         let logits = (self.output).apply_on_gpu(self.gpu, with_rows(&mixed, rows.as_deref()))?;
         self.gpu.download_rows(&logits, last.len() / width)
     }
@@ -934,7 +934,7 @@ impl<'a> Model<'a> {
         let mut chance = 1.0;
         loop {
             let int8 = self.takes_rows(&[&self.output], 1);
-            let Read { x, rows, .. } = self.read(&latest, &next.head, int8)?;
+            let Read { x, rows, .. } = self.read(&latest, &next.head, int8, None)?;
             let Some(drafted) = self.drafted(with_rows(&x, rows.as_deref()), ids, head)? else {
                 break;
             };
@@ -1217,12 +1217,19 @@ impl<'a> Model<'a> {
         let (copies, rank) = (config.hyper.copies, config.hyper.rank);
         let count = streams.len() / (copies * config.dim);
         let int8 = self.mixer_takes_rows(&layer.mix, count);
-        let Read { x, rows, projected } = self.read(streams, &layer.before_mix, int8)?;
+        let Read {
+            x, rows, projected, ..
+        } = self.read(streams, &layer.before_mix, int8, None)?;
         let (y, out) = self.mix(&layer.mix, &x, rows.as_deref(), (state, steps), start)?;
         self.write_out(streams, out, &y, &projected)?;
         let int8 = layer.moe.takes_rows(count);
-        let Read { x, rows, projected } = self.read(streams, &layer.before_moe, int8)?;
-        match layer.moe.apply(&self.kernels, &x, rows.as_deref())? {
+        let Read {
+            x,
+            rows,
+            projected,
+            route,
+        } = self.read(streams, &layer.before_moe, int8, Some(&layer.moe))?;
+        match layer.moe.apply(&self.kernels, &x, rows.as_deref(), route)? {
             Output::Summed(out) => {
                 (self.kernels).hyper_write(streams, &out, &projected, rank, copies)?;
             }
@@ -1239,9 +1246,15 @@ impl<'a> Model<'a> {
         Ok(())
     }
 
-    /// The tokens' read of the streams, with its int8 rows where `int8`, and the projections
-    /// that weigh the write after it.
-    fn read(&self, streams: &CudaSlice<f32>, hyper: &Hyper, int8: bool) -> Result<Read, GpuError> {
+    /// The tokens' read of the streams, with its int8 rows where `int8`, and the projections that
+    /// weigh the write after it; a single token's read routes it over `moe` where one launch can.
+    fn read(
+        &self,
+        streams: &CudaSlice<f32>,
+        hyper: &Hyper,
+        int8: bool,
+        moe: Option<&Moe>,
+    ) -> Result<Read, GpuError> {
         let (gpu, config) = (self.gpu, &self.config);
         let (dim, copies, rank) = (config.dim, config.hyper.copies, config.hyper.rank);
         let tokens = streams.len() / (copies * dim);
@@ -1258,6 +1271,27 @@ impl<'a> Model<'a> {
         {
             let mut rows = rows_of(int8, dim)?;
             let (norm, eps) = (&hyper.norm, config.norm_eps);
+            let routed = (moe.filter(|_| tokens == 1))
+                .and_then(|moe| Some((moe, moe.router.matrix_on(gpu)?)))
+                .filter(|(moe, router)| k.routes_in_read(down, up, router, dim, copies, moe.used));
+            if let Some((moe, router)) = routed {
+                let RoutedRead { read, route } = k.hyper_read_routed(
+                    streams,
+                    norm,
+                    [down, up],
+                    router,
+                    &moe.bias,
+                    moe.used,
+                    eps,
+                    rows.as_deref_mut(),
+                )?;
+                return Ok(Read {
+                    x: read.mixed,
+                    rows,
+                    projected: read.projected,
+                    route: Some(route),
+                });
+            }
             let read = k.hyper_read_persistent(
                 streams,
                 norm,
@@ -1271,6 +1305,7 @@ impl<'a> Model<'a> {
                 x: read.mixed,
                 rows,
                 projected: read.projected,
+                route: None,
             });
         }
         let mut rows = rows_of(self.takes_rows(&[&hyper.down], tokens), copies * dim)?;
@@ -1288,7 +1323,12 @@ impl<'a> Model<'a> {
         if let Some(up) = one_launch {
             let mut rows = rows_of(int8, dim)?;
             let x = k.hyper_read_up(&projected, up, &normed, dim, copies, rows.as_deref_mut())?;
-            return Ok(Read { x, rows, projected });
+            return Ok(Read {
+                x,
+                rows,
+                projected,
+                route: None,
+            });
         }
         let mut rows = rows_of(self.takes_rows(&[&hyper.up], tokens), rank)?;
         let low = (self.kernels).hyper_low(
@@ -1307,6 +1347,7 @@ impl<'a> Model<'a> {
             x: mixed,
             rows,
             projected,
+            route: None,
         })
     }
 
@@ -1775,6 +1816,8 @@ struct Read {
     x: Buffer<f32>,
     rows: Option<Buffer<u8>>,
     projected: Buffer<f32>,
+    /// The token's picks, where its read routed it.
+    route: Option<Route>,
 }
 
 /// The tokens of `x`, with their int8 rows where given.
