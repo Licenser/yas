@@ -1,6 +1,7 @@
 # AGENTS.md
 
 - Be performance conscious.
+- Settings, in this order: yas adapts by itself; else a tool finds the value; else a default; only then must the user decide.
 - Give values with meaning their own types (`TokenId`, `TokenCount`), not bare `usize` or `u32`.
 - Use the common crates: `thiserror` for errors, `clap` for arguments, `serde` for JSON, `axum` for HTTP, `tracing` for logs.
 - Write idiomatic Rust.
