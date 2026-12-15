@@ -409,7 +409,7 @@ impl Loading {
                     .map(|model| Model::DeepSeek(Box::new(model)))
                     .map_err(|err| StartError::load(err, self.gguf.absent()))
             }
-            Architecture::Qwen4(_) => qwen4::model::Model::load(&self.gguf, &gpus[0])
+            Architecture::Qwen4(_) => qwen4::model::Model::load(&self.gguf, &gpus[0], false)
                 .map(|model| Model::Qwen4(Box::new(model)))
                 .map_err(StartError::Qwen4Load),
         };

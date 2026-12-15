@@ -7,8 +7,11 @@ use crate::gpu::{Arena, Buffer, Bytes, Gpu, GpuError, GpuMatrix, Graph, Tokens, 
 use crate::index::{IndexHeads, MOST_SCORES, Seen};
 use crate::matrix::{Matrix, MatrixError};
 use crate::ngram::{Before, HashTables, Lookback, NgramHash, NgramRules};
+use crate::qwen4::behind::Behind;
 use crate::qwen4::config::{Config, ConfigError, Mixer};
-use crate::qwen4::kernels::{HeadsIn, Kernels, Mask, MoeParts, PERSIST_TOKENS, Picks, Prepare};
+use crate::qwen4::kernels::{
+    HeadsIn, Kernels, Likeliest, Mask, MoeParts, PERSIST_TOKENS, Picks, Prepare,
+};
 use crate::qwen4::moe::{FEW, Moe, Output, Picked};
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
@@ -88,6 +91,28 @@ struct Layer<'a> {
     moe: Moe<'a>,
 }
 
+/// The next-token layer: the norms of a token's embedding and of the trunk's streams before it, the
+/// projection of each pair to a stream, its block, and its read of the streams for the head.
+struct Next<'a> {
+    enorm: Buffer<f32>,
+    hnorm: Buffer<f32>,
+    pair: Weights<'a>,
+    layer: Layer<'a>,
+    head: Hyper<'a>,
+}
+
+/// A sequence's part of the next-token layer: its attention rows, what it has yet to read, and the
+/// trunk's rows of streams that keeps, from the first in room for [`KEPT`].
+struct NextState {
+    layer: LayerState,
+    behind: Behind,
+    kept: Buffer<f32>,
+}
+
+/// The trunk's rows of streams a sequence keeps for the next-token layer at most: what a pass of a
+/// few tokens leaves before the layer catches up.
+const KEPT: usize = 2 * FEW;
+
 /// The per-layer embedding: the projections of the looked-up rows to keys and values, the norms of
 /// the keys, the streams and the gated values, and the convolution's taps.
 struct Ple<'a> {
@@ -117,6 +142,7 @@ pub struct Model<'a> {
     ngrams: NgramHash,
     ple: Ple<'a>,
     layers: Vec<Layer<'a>>,
+    next: Option<Next<'a>>,
     head: Hyper<'a>,
     output: Weights<'a>,
     /// A one for each indexer head of each token of a pass: the heads' weights.
@@ -153,11 +179,21 @@ pub struct Sequence {
     lookback: Lookback,
     /// Where it can go back to, earliest first.
     marks: Vec<Mark>,
+    /// The next-token layer's part, from the first pass on where the model has the layer.
+    next: Option<Box<NextState>>,
     /// What the last pass keeps to be taken back, where it was a few tokens whose every row was
     /// read.
     undo: Option<Box<Undo>>,
     /// Each layer's room for the steps of such a pass, for its delta net.
     steps: Vec<Option<DeltaSteps>>,
+}
+
+impl Sequence {
+    /// The position of the token it reads next.
+    #[must_use]
+    pub fn next(&self) -> Position {
+        position(self.position)
+    }
 }
 
 /// What a pass of a few tokens keeps so that it can be taken back after its first token.
@@ -179,6 +215,7 @@ struct Mark {
     deltas: Vec<DeltaState>,
     history: Buffer<f32>,
     lookback: Lookback,
+    next: Option<(Behind, Buffer<f32>)>,
 }
 
 /// Finds tensors in a model's files.
@@ -249,13 +286,14 @@ fn undecodable(name: &str) -> impl FnOnce(MatrixError) -> LoadError + '_ {
 }
 
 impl<'a> Model<'a> {
-    /// The model in `gguf`, its weights read onto `gpu`.
+    /// The model in `gguf`, its weights read onto `gpu`; its next-token layer too where `drafts`
+    /// and the model has one.
     ///
     /// # Errors
     ///
     /// [`LoadError`] when the model's settings or tensors are not what this engine runs, or the
     /// GPU cannot hold them.
-    pub fn load(gguf: &'a Gguf, gpu: &'a Gpu) -> Result<Self, LoadError> {
+    pub fn load(gguf: &'a Gguf, gpu: &'a Gpu, drafts: bool) -> Result<Self, LoadError> {
         let config = Config::from_metadata(gguf.metadata())?;
         let tensors = Tensors(gguf);
         let mut layers = Vec::with_capacity(config.layers.len());
@@ -272,6 +310,14 @@ impl<'a> Model<'a> {
         let table = Matrix::new(table.kind, table.shape.dims(), table.bytes)
             .map_err(undecodable("per_layer_token_embd.weight"))?;
         let vocab = embedding.rows();
+        let next = match config.next.filter(|_| drafts) {
+            Some(mixer) => {
+                let (next, its_experts) = Self::next(&tensors, &config, mixer, gpu)?;
+                experts.push(its_experts);
+                Some(next)
+            }
+            None => None,
+        };
         let mut model = Self {
             ngrams: Self::ngrams(&config),
             ple: Self::ple(&tensors, &config, gpu)?,
@@ -282,6 +328,7 @@ impl<'a> Model<'a> {
             embedding,
             table,
             layers,
+            next,
             gpu,
             context: TokenCount(0),
             ones: gpu.upload(&vec![1.0_f32; PASS * config.indexer.heads])?,
@@ -294,8 +341,33 @@ impl<'a> Model<'a> {
         };
         model.place(gguf, &experts)?;
         let room = Bytes(gpu.free()?.0.saturating_sub(RESERVE.0));
-        model.context = model.config.context_within(room, false);
+        model.context = (model.config).context_within(room, model.next.is_some());
         Ok(model)
+    }
+
+    /// The next-token layer's weights but its experts, its tokens mixed by `mixer`, and its
+    /// experts' matrices, still in the files.
+    fn next(
+        tensors: &Tensors<'a>,
+        config: &Config,
+        mixer: Mixer,
+        gpu: &Gpu,
+    ) -> Result<(Next<'a>, Vec<[Matrix<'a>; 3]>), LoadError> {
+        let l = config.layers.len();
+        let name = |part: &str| format!("blk.{l}.nextn.{part}");
+        let (dim, width) = (config.dim, config.hyper.copies * config.dim);
+        let (layer, experts) = Self::layer(tensors, config, l, mixer, gpu)?;
+        let norm = |part: &str, n: usize| -> Result<Buffer<f32>, LoadError> {
+            Ok(gpu.upload(&tensors.floats(&name(part), &[n])?)?)
+        };
+        let next = Next {
+            enorm: norm("enorm.weight", dim)?,
+            hnorm: norm("hnorm.weight", width)?,
+            pair: tensors.weights(&name("eh_proj.weight"), 2 * dim, dim)?,
+            layer,
+            head: Self::hyper(tensors, config, &name("hc_head"), false, gpu)?,
+        };
+        Ok((next, experts))
     }
 
     /// The weights of layer `l`'s indexer.
@@ -498,7 +570,9 @@ impl<'a> Model<'a> {
             others.push(plan.gpu(gpu, matrix)?);
         }
         let mut placed = plan.read(Readers::default())?;
-        for (layer, places) in self.layers.iter_mut().zip(expert_places) {
+        let layers =
+            (self.layers.iter_mut()).chain(self.next.iter_mut().map(|next| &mut next.layer));
+        for (layer, places) in layers.zip(expert_places) {
             layer.moe.experts = places
                 .into_iter()
                 .map(|p| p.map(|p| placed.take(p)))
@@ -520,7 +594,13 @@ impl<'a> Model<'a> {
             [&mut h.down, &mut h.up]
         }
         let mut all: Vec<&mut Weights<'a>> = Vec::new();
-        for layer in &mut self.layers {
+        let mut layers: Vec<&mut Layer<'a>> = self.layers.iter_mut().collect();
+        if let Some(next) = &mut self.next {
+            all.push(&mut next.pair);
+            all.extend(hyper(&mut next.head));
+            layers.push(&mut next.layer);
+        }
+        for layer in layers {
             all.extend(hyper(&mut layer.before_mix));
             match &mut layer.mix {
                 Mix::Delta {
@@ -572,9 +652,16 @@ impl<'a> Model<'a> {
             history: None,
             lookback: Lookback::default(),
             marks: Vec::new(),
+            next: None,
             undo: None,
             steps: Vec::new(),
         }
+    }
+
+    /// Whether it has the next-token layer, which drafts the token after the next.
+    #[must_use]
+    pub fn drafts(&self) -> bool {
+        self.next.is_some()
     }
 
     /// Gives a sequence the GPU state of its first pass.
@@ -582,19 +669,32 @@ impl<'a> Model<'a> {
         if sequence.history.is_some() {
             return Ok(());
         }
+        let state = |mixer: &Mixer| match mixer {
+            Mixer::Delta => Ok(LayerState::Delta(self.delta.state()?)),
+            Mixer::Attention => Ok(LayerState::Attention(Rows {
+                keys: self.gpu.lasting_zeros(0)?,
+                values: self.gpu.lasting_zeros(0)?,
+                index_keys: self.gpu.lasting_zeros(0)?,
+                blocks: self.gpu.lasting_zeros(0)?,
+            })),
+        };
         let layers = (self.config.layers.iter())
-            .map(|mixer| match mixer {
-                Mixer::Delta => Ok(LayerState::Delta(self.delta.state()?)),
-                Mixer::Attention => Ok(LayerState::Attention(Rows {
-                    keys: self.gpu.lasting_zeros(0)?,
-                    values: self.gpu.lasting_zeros(0)?,
-                    index_keys: self.gpu.lasting_zeros(0)?,
-                    blocks: self.gpu.lasting_zeros(0)?,
-                })),
-            })
+            .map(state)
             .collect::<Result<_, GpuError>>()?;
         sequence.layers = layers;
         sequence.history = Some(self.gpu.lasting_zeros(self.history_len())?);
+        if self.next.is_some() {
+            let mixer = self
+                .config
+                .next
+                .expect("a model with the layer states its mixer");
+            let width = self.config.hyper.copies * self.config.dim;
+            sequence.next = Some(Box::new(NextState {
+                layer: state(&mixer)?,
+                behind: Behind::default(),
+                kept: self.gpu.lasting_zeros(KEPT * width)?,
+            }));
+        }
         Ok(())
     }
 
@@ -638,6 +738,7 @@ impl<'a> Model<'a> {
                     .collect::<Result<_, _>>()?,
                 history: self.gpu.lasting_zeros(self.history_len())?,
                 lookback: Lookback::default(),
+                next: None,
             }
         };
         self.gpu
@@ -650,6 +751,15 @@ impl<'a> Model<'a> {
             self.delta.copy_state(from, to)?;
         }
         mark.lookback.clone_from(&sequence.lookback);
+        if let Some(next) = &sequence.next {
+            let mut kept = match mark.next.take() {
+                Some((_, kept)) => kept,
+                None => self.gpu.lasting_zeros(next.kept.len())?,
+            };
+            self.gpu
+                .copy_into(&next.kept.slice(..), &mut kept.slice_mut(..))?;
+            mark.next = Some((next.behind.clone(), kept));
+        }
         mark.at = at;
         sequence.marks.push(mark);
         Ok(())
@@ -680,6 +790,11 @@ impl<'a> Model<'a> {
             self.delta.copy_state(from, to)?;
         }
         sequence.lookback.clone_from(&mark.lookback);
+        if let (Some(next), Some((behind, kept))) = (sequence.next.as_mut(), &mark.next) {
+            self.gpu
+                .copy_into(&kept.slice(..), &mut next.kept.slice_mut(..))?;
+            next.behind.clone_from(behind);
+        }
         sequence.position = mark.at.0 as usize;
         Ok(Some(mark.at))
     }
@@ -743,7 +858,8 @@ impl<'a> Model<'a> {
         let _untracked = few.then(|| unsafe { self.gpu.untracked() });
         sequence.undo = None;
         for pass in passes {
-            self.pass(pass, sequence, false)?;
+            let streams = self.pass(pass, sequence, false)?;
+            self.keep_for_next(pass, &streams, sequence)?;
         }
         let captures = few && self.gpu.captures();
         // A pass whose every row the caller reads can be taken back after its first token.
@@ -752,6 +868,7 @@ impl<'a> Model<'a> {
             self.keep_undo(last, sequence)?;
         }
         let streams = self.pass(last, sequence, captures)?;
+        self.keep_for_next(last, &streams, sequence)?;
         let width = self.config.hyper.copies * self.config.dim;
         let rows = if each { last.len() } else { 1 };
         let last = self.gpu.suffix(&streams, (last.len() - rows) * width)?;
@@ -759,6 +876,70 @@ impl<'a> Model<'a> {
         let Read { x: mixed, rows, .. } = self.read(&last, &self.head, int8)?;
         let logits = (self.output).apply_on_gpu(self.gpu, with_rows(&mixed, rows.as_deref()))?;
         self.gpu.download_rows(&logits, last.len() / width)
+    }
+
+    /// The next-token layer's drafts after `token`, the trunk's next, with their chances: up to
+    /// `most` while the chances' product is at least `least`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub fn draft(
+        &self,
+        sequence: &mut Sequence,
+        token: TokenId,
+        most: usize,
+        least: f32,
+    ) -> Result<Vec<Likeliest>, GpuError> {
+        let Some(next) = &self.next else {
+            return Ok(Vec::new());
+        };
+        if most == 0 {
+            return Ok(Vec::new());
+        }
+        self.ready(sequence)?;
+        let at = sequence.position;
+        self.make_room(sequence, at + most)?;
+        let Some(state) = sequence.next.as_deref_mut() else {
+            return Ok(Vec::new());
+        };
+        let NextState {
+            layer,
+            behind,
+            kept,
+        } = state;
+        let read = behind.read_with(token);
+        let count = read.tokens.len();
+        let width = self.config.hyper.copies * self.config.dim;
+        // SAFETY: a few tokens' layer queues its work and copies on the work's queue alone.
+        let _untracked = (count <= FEW).then(|| unsafe { self.gpu.untracked() });
+        let kept = kept.slice(..count * width);
+        let embedded = self.embedded(&read.tokens)?;
+        let streams = self.next_block(next, layer, read.start, &embedded, &kept)?;
+        let mut latest = self.gpu.suffix(&streams, (count - 1) * width)?;
+        let mut drafts = Vec::with_capacity(most);
+        let mut chance = 1.0;
+        loop {
+            let int8 = self.takes_rows(&[&self.output], 1);
+            let Read { x, rows, .. } = self.read(&latest, &next.head, int8)?;
+            let logits = (self.output).apply_on_gpu(self.gpu, with_rows(&x, rows.as_deref()))?;
+            let Some(&drafted) = self.kernels.likeliest(&logits, 1)?.first() else {
+                break;
+            };
+            chance *= drafted.chance;
+            if chance < least {
+                break;
+            }
+            drafts.push(drafted);
+            if drafts.len() == most {
+                break;
+            }
+            // A later draft's rows of the layer stand until the layer reads their position again.
+            let embedded = self.embedded(&[drafted.token])?;
+            let start = at + drafts.len();
+            latest = self.next_block(next, layer, start, &embedded, &latest.slice(..))?;
+        }
+        Ok(drafts)
     }
 
     /// Readies `sequence` to take back the pass of `tokens` it reads next: the n-grams' lookback
@@ -824,7 +1005,85 @@ impl<'a> Model<'a> {
         self.ngrams
             .follow(&undo.tokens[..kept], &mut sequence.lookback);
         sequence.position = to;
+        if let Some(next) = sequence.next.as_mut() {
+            next.behind.cut(to);
+        }
         Ok(true)
+    }
+
+    /// Keeps a trunk pass's `streams` of `tokens` for the next-token layer, which catches up on
+    /// what it has yet to read once that is a few tokens or more.
+    fn keep_for_next(
+        &self,
+        tokens: &[TokenId],
+        streams: &CudaSlice<f32>,
+        sequence: &mut Sequence,
+    ) -> Result<(), GpuError> {
+        let (Some(next), Some(state)) = (&self.next, sequence.next.as_mut()) else {
+            return Ok(());
+        };
+        let gpu = self.gpu;
+        let width = self.config.hyper.copies * self.config.dim;
+        let held = state.behind.rows();
+        state.behind.passed(tokens);
+        let rows = state.behind.rows();
+        if state.behind.tokens().len() < FEW {
+            let mut to = state.kept.slice_mut(held * width..rows * width);
+            return gpu.copy_into(&streams.slice(..), &mut to);
+        }
+        // SAFETY: the copies write every row.
+        let mut all = unsafe { gpu.unwritten::<f32>(rows * width) }?;
+        gpu.copy_into(
+            &state.kept.slice(..held * width),
+            &mut all.slice_mut(..held * width),
+        )?;
+        gpu.copy_into(&streams.slice(..), &mut all.slice_mut(held * width..))?;
+        let read = state.behind.catch_up();
+        let count = read.tokens.len();
+        let embedded = self.embedded(&read.tokens)?;
+        let kept = all.slice(..count * width);
+        self.next_block(next, &mut state.layer, read.start, &embedded, &kept)?;
+        gpu.copy_into(
+            &all.slice(count * width..),
+            &mut state.kept.slice_mut(..width),
+        )
+    }
+
+    /// The embeddings of `tokens`, a row each, on the GPU.
+    fn embedded(&self, tokens: &[TokenId]) -> Result<Buffer<f32>, GpuError> {
+        let dim = self.config.dim;
+        let mut row = vec![0.0; dim];
+        let mut embedded = Vec::with_capacity(tokens.len() * dim);
+        for token in tokens {
+            self.embedding.row(token.0 as usize, &mut row);
+            embedded.extend_from_slice(&row);
+        }
+        self.gpu.upload(&embedded)
+    }
+
+    /// Runs the next-token layer over the tokens of `embedded` from position `start` on, each
+    /// beside its row of the trunk's streams in `kept`; the layer's streams after them.
+    fn next_block(
+        &self,
+        next: &Next,
+        state: &mut LayerState,
+        start: usize,
+        embedded: &CudaSlice<f32>,
+        kept: &CudaView<f32>,
+    ) -> Result<Buffer<f32>, GpuError> {
+        let (gpu, config) = (self.gpu, &self.config);
+        let (dim, copies) = (config.dim, config.hyper.copies);
+        let count = embedded.len() / dim;
+        let int8 = self.takes_rows(&[&next.pair], count * copies);
+        // SAFETY: the pairs' kernel writes every int8 row.
+        let rows = || unsafe { gpu.unwritten::<u8>(count * copies * int8_row_bytes(2 * dim)) };
+        let mut rows = int8.then(rows).transpose()?;
+        let norms = [&*next.enorm, &*next.hnorm];
+        let eps = config.norm_eps;
+        let paired = (self.kernels).next_rows(embedded, kept, norms, eps, rows.as_deref_mut())?;
+        let mut streams = (next.pair).apply_on_gpu(gpu, with_rows(&paired, rows.as_deref()))?;
+        self.run_block(&next.layer, state, None, &mut streams, start)?;
+        Ok(streams)
     }
 
     /// Runs one pass of `tokens`, at least one, each layer captured into its graph and launched
@@ -1416,7 +1675,11 @@ impl<'a> Model<'a> {
         let (a, i) = (&self.config.attention, &self.config.indexer);
         let width = a.kv_heads * a.head_dim;
         let (position, gpu) = (sequence.position, self.gpu);
-        for state in &mut sequence.layers {
+        // The next-token layer reads a token ahead of the trunk where it had room.
+        let ahead = (position + 1).min(sequence.room);
+        let next = sequence.next.as_mut().map(|next| (&mut next.layer, ahead));
+        let trunk = sequence.layers.iter_mut().map(|state| (state, position));
+        for (state, position) in trunk.chain(next) {
             if let LayerState::Attention(Rows {
                 keys,
                 values,
