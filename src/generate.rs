@@ -6,10 +6,11 @@ mod tests;
 
 use crate::engine::{Event, Job, Reply};
 use crate::logprobs::Scores;
-use crate::openai::{FinishReason, ReasoningBudget, Stop, Thinking};
+use crate::openai::{FinishReason, ReasoningBudget, Stop, Thinking, Timings};
 use crate::payoff::Phase;
 use crate::probes;
 use crate::sampler::{Sampler, Settings};
+use crate::stats::Stretch;
 use crate::stop::{Passed, StopFilter};
 use crate::tokenizer::{Decoder, Tokenizer, TokenizerError};
 use crate::tokens::{TokenCount, TokenId};
@@ -91,6 +92,7 @@ pub fn answer(
                 prompt: prompted,
                 kept: read,
                 completion,
+                timings: pace.timings(),
             });
             Some((reason, completion))
         }
@@ -152,6 +154,17 @@ impl Pace {
                 to: ended,
             });
         }
+    }
+
+    /// The pace as a completion tells it.
+    fn timings(&self) -> Timings {
+        let stretch = |span: &Option<Span>| {
+            (span.as_ref()).map_or_else(Stretch::default, |span| Stretch {
+                tokens: span.tokens,
+                time: span.time(),
+            })
+        };
+        Timings::new(stretch(&self.prefill), stretch(&self.decode))
     }
 }
 

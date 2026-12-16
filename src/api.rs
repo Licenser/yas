@@ -6,7 +6,7 @@ use crate::openai::{
     AnswerCall, AssistantMessage, CallIndex, ChatCompletion, ChatCompletionChunk,
     ChatCompletionRequest, Choice, ChoiceIndex, ChunkChoice, CompletionId, Delta, ErrorBody,
     ErrorKind, ErrorResponse, FinishReason, FunctionCall, Logprobs, Model, ModelId, ModelList,
-    Role, TokenLogprob, ToolCallId, UnixSeconds, Usage,
+    Role, Timings, TokenLogprob, ToolCallId, UnixSeconds, Usage,
 };
 use crate::stats::{Experts, Heat, Stats};
 use axum::body::Bytes;
@@ -263,14 +263,16 @@ impl Answer {
     fn chunk(
         &self,
         choices: Vec<ChunkChoice>,
-        usage: Option<Usage>,
+        took: Option<(Usage, Timings)>,
     ) -> Result<sse::Event, axum::Error> {
+        let (usage, timings) = took.unzip();
         sse::Event::default().json_data(ChatCompletionChunk {
             id: self.id.clone(),
             created: self.created,
             model: self.model.clone(),
             choices,
             usage,
+            timings,
         })
     }
 
@@ -337,6 +339,7 @@ async fn complete(
                 prompt,
                 kept,
                 completion,
+                timings,
             } => {
                 return Ok(ChatCompletion {
                     id: answer.id,
@@ -353,6 +356,7 @@ async fn complete(
                         finish_reason: reason,
                     }],
                     usage: Usage::new(prompt, kept, completion),
+                    timings,
                 });
             }
         }
@@ -364,7 +368,7 @@ async fn complete(
 enum Phase {
     Opening,
     Generating,
-    Usage(Usage),
+    Usage(Usage, Timings),
     Closing,
     Closed,
 }
@@ -439,9 +443,10 @@ fn chunks(
                     prompt,
                     kept,
                     completion,
+                    timings,
                 }) => {
                     streaming.phase = if streaming.include_usage {
-                        Phase::Usage(Usage::new(prompt, kept, completion))
+                        Phase::Usage(Usage::new(prompt, kept, completion), timings)
                     } else {
                         Phase::Closing
                     };
@@ -453,9 +458,9 @@ fn chunks(
                     sse::Event::default().json_data(error.body())
                 }
             },
-            Phase::Usage(usage) => {
+            Phase::Usage(usage, timings) => {
                 streaming.phase = Phase::Closing;
-                streaming.answer.chunk(vec![], Some(usage))
+                streaming.answer.chunk(vec![], Some((usage, timings)))
             }
             Phase::Closing => Ok(sse::Event::default().data("[DONE]")),
             Phase::Closed => return None,

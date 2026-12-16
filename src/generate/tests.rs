@@ -1,7 +1,9 @@
 use super::{Answered, Pace, answer};
 use crate::chat::ChatTemplate;
 use crate::engine::{Engine, Event, QueueDepth};
-use crate::openai::{ChatCompletionRequest, FinishReason, FunctionCall, ModelId, TokenLogprob};
+use crate::openai::{
+    ChatCompletionRequest, FinishReason, FunctionCall, ModelId, Timings, TokenLogprob,
+};
 use crate::payoff::Phase;
 use crate::prompt::Prompter;
 use crate::tokenizer::Tokenizer;
@@ -23,10 +25,11 @@ static SHARED: LazyLock<Arc<Tokenizer>> = LazyLock::new(|| Arc::new(tokenizer())
 /// The fixture's end of sentence.
 const EOS: u32 = 1;
 
-/// What the engine sent for one job, what the model was fed and in which phase, call by call, and
-/// what the answer came to.
+/// What the engine sent for one job, its timings apart as they differ from run to run, what the
+/// model was fed and in which phase, call by call, and what the answer came to.
 struct Run {
     events: Vec<Event>,
+    timings: Option<Timings>,
     fed: Vec<Vec<TokenId>>,
     phases: Vec<Phase>,
     answered: Answered,
@@ -133,12 +136,16 @@ fn run_after(read: usize, extra: &Value, script: &[u32], context: u32, listening
         TokenCount(context),
         model,
     );
-    let mut sent = Vec::new();
-    while let Ok(event) = events.try_recv() {
+    let (mut sent, mut told) = (Vec::new(), None);
+    while let Ok(mut event) = events.try_recv() {
+        if let Event::Finish { timings, .. } = &mut event {
+            told = Some(std::mem::take(timings));
+        }
         sent.push(event);
     }
     Run {
         events: sent,
+        timings: told,
         fed,
         phases,
         answered,
@@ -680,6 +687,7 @@ proptest! {
         prop_assert_eq!(pace.decode.as_ref().map(|span| span.tokens), decode);
         let sent = run.finish().map(|(reason, _, completion)| (reason, completion));
         prop_assert_eq!((*finish, sent.is_some()), (sent, true));
+        prop_assert_eq!(run.timings, Some(pace.timings()));
     }
 }
 

@@ -4,9 +4,10 @@ use super::{
     ErrorKind, ErrorResponse, FinishReason, FrequencyPenalty, Function, FunctionCall, LogitBias,
     Logprob, Logprobs, Message, MinP, Model, ModelId, ModelList, PresencePenalty, Reasoning,
     ReasoningBudget, ReasoningEffort, RepetitionPenalty, Role, Seed, Stop, StreamOptions,
-    Temperature, Thinking, TokenLogprob, Tool, ToolCall, ToolCallId, TopK, TopLogprobs, TopP,
-    UnixSeconds, Usage,
+    Temperature, Thinking, Timings, TokenLogprob, Tool, ToolCall, ToolCallId, TopK, TopLogprobs,
+    TopP, UnixSeconds, Usage,
 };
+use crate::stats::Stretch;
 use crate::tokens::{TokenCount, TokenId};
 use proptest::collection::{hash_map, vec};
 use proptest::option;
@@ -14,6 +15,7 @@ use proptest::prelude::*;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
+use std::time::Duration;
 
 fn written(value: &impl Serialize) -> Value {
     serde_json::to_value(value).unwrap()
@@ -33,6 +35,34 @@ fn usage_json(prompt: TokenCount, kept: TokenCount, completion: TokenCount) -> V
         "total_tokens": u64::from(prompt.0) + u64::from(completion.0),
         "prompt_tokens_details": {"cached_tokens": kept.0}
     })
+}
+
+/// A stretch of `tokens` in `ms`.
+fn stretch(tokens: u32, ms: u64) -> Stretch {
+    Stretch {
+        tokens: TokenCount(tokens),
+        time: Duration::from_millis(ms),
+    }
+}
+
+#[test]
+fn timings_are_written_the_way_llama_cpp_writes_them() {
+    assert_eq!(
+        written(&Timings::new(stretch(500, 250), stretch(30, 1500))),
+        json!({
+            "prompt_n": 500, "prompt_ms": 250.0, "prompt_per_second": 2000.0,
+            "predicted_n": 30, "predicted_ms": 1500.0, "predicted_per_second": 20.0
+        })
+    );
+}
+
+/// A prompt the model held whole still takes a call, and a clock may not move over a short one.
+#[test]
+fn timings_have_no_speed_without_tokens_or_time() {
+    assert_eq!(
+        written(&Timings::new(stretch(0, 5), stretch(4, 0))),
+        json!({"prompt_n": 0, "prompt_ms": 5.0, "predicted_n": 4, "predicted_ms": 0.0})
+    );
 }
 
 /// `chat_template_kwargs` as a client may write it, with whether it asks for thinking.
@@ -635,6 +665,7 @@ proptest! {
                 finish_reason,
             }],
             usage: Usage::new(prompt, kept, completion),
+            timings: Timings::default(),
         });
         let mut message = json!({"role": "assistant", "content": content});
         if let Some(reasoning) = reasoning {
@@ -650,7 +681,8 @@ proptest! {
                 "message": message,
                 "finish_reason": finish_name
             }],
-            "usage": usage_json(prompt, kept, completion)
+            "usage": usage_json(prompt, kept, completion),
+            "timings": {"prompt_n": 0, "prompt_ms": 0.0, "predicted_n": 0, "predicted_ms": 0.0}
         }));
     }
 
@@ -681,6 +713,7 @@ proptest! {
                 finish_reason: finish.map(|(reason, _)| reason),
             }],
             usage: usage.map(|(prompt, kept, completion)| Usage::new(prompt, kept, completion)),
+            timings: None,
         };
 
         let mut delta = Map::new();

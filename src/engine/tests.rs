@@ -14,6 +14,7 @@ use crate::deepseek41::profile::Profile;
 use crate::gguf;
 use crate::gpu::Bytes;
 use crate::model::Model;
+use crate::openai::Timings;
 use crate::payoff::Phase;
 use crate::replay::greedy;
 use crate::stats::Measured;
@@ -33,10 +34,13 @@ use std::thread;
 use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
-/// Every event sent so far.
+/// Every event sent so far, the finish without its timings, which differ from run to run.
 fn sent(mut events: UnboundedReceiver<Event>) -> Vec<Event> {
     let mut sent = Vec::new();
-    while let Ok(event) = events.try_recv() {
+    while let Ok(mut event) = events.try_recv() {
+        if let Event::Finish { timings, .. } = &mut event {
+            *timings = Timings::default();
+        }
         sent.push(event);
     }
     sent

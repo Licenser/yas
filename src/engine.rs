@@ -10,7 +10,9 @@ use crate::deepseek41::profile::{Profile, ProfileError};
 use crate::generate::{self, Answered, Span};
 use crate::gpu::Bytes;
 use crate::model::{Model, Saved, Sequence};
-use crate::openai::{ChatCompletionRequest, FinishReason, FunctionCall, ModelId, TokenLogprob};
+use crate::openai::{
+    ChatCompletionRequest, FinishReason, FunctionCall, ModelId, Timings, TokenLogprob,
+};
 use crate::payoff::{Chooser, Phase, Rule};
 use crate::prompt::{PromptError, Prompter};
 use crate::qwen4;
@@ -62,6 +64,7 @@ pub enum Event {
         /// How many of the prompt's tokens the model held when the job began.
         kept: TokenCount,
         completion: TokenCount,
+        timings: Timings,
     },
 }
 

@@ -5,11 +5,12 @@ use crate::gpu::Bytes;
 use crate::markdown::to_html;
 use crate::openai::{
     Arguments, ChatCompletionRequest, Content, FinishReason, FunctionCall, Logprob, Message,
-    ModelId, TokenLogprob,
+    ModelId, Timings, TokenLogprob,
 };
 use crate::progress::Phase;
 use crate::prompt::Prompter;
 use crate::server::runtime;
+use crate::stats::Stretch;
 use crate::stats::fixture::placement;
 use crate::tokenizer::fixture::{TOKENIZER, tokenizer};
 use crate::tokens::{TokenCount, TokenId};
@@ -22,6 +23,7 @@ use serde_json::{Value, json};
 use std::io;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
+use std::time::Duration;
 use tower::ServiceExt;
 
 const MODEL: &str = "test-model";
@@ -40,13 +42,26 @@ fn handle(context: u32, depth: usize) -> (Engine, mpsc::Receiver<Job>) {
     Engine::new(ModelId(MODEL.into()), prompter, QueueDepth(depth))
 }
 
-/// The finish of an answer to `prompt` tokens, `kept` of them held by the model.
+/// The finish of an answer to `prompt` tokens, `kept` of them held by the model, that took a
+/// second for the others and one for the answer.
 fn finish(reason: FinishReason, prompt: u32, kept: u32, completion: u32) -> Event {
     Event::Finish {
         reason,
         prompt: TokenCount(prompt),
         kept: TokenCount(kept),
         completion: TokenCount(completion),
+        timings: Timings::new(
+            second(prompt.saturating_sub(kept)),
+            second(completion.saturating_sub(1)),
+        ),
+    }
+}
+
+/// A second over `tokens`.
+fn second(tokens: u32) -> Stretch {
+    Stretch {
+        tokens: TokenCount(tokens),
+        time: Duration::from_secs(1),
     }
 }
 
@@ -188,6 +203,13 @@ async fn completion_joins_the_engines_text() {
             "completion_tokens": 2,
             "total_tokens": 5,
             "prompt_tokens_details": {"cached_tokens": 1}
+        })
+    );
+    assert_eq!(
+        completion["timings"],
+        json!({
+            "prompt_n": 2, "prompt_ms": 1000.0, "prompt_per_second": 2.0,
+            "predicted_n": 1, "predicted_ms": 1000.0, "predicted_per_second": 1.0
         })
     );
 
@@ -801,11 +823,13 @@ proptest! {
             .collect();
         prop_assert_eq!(finish_reasons, [&plain["choices"][0]["finish_reason"]]);
 
-        let usages: Vec<&Value> = chunks.iter().filter_map(|chunk| chunk.get("usage")).collect();
-        if include_usage {
-            prop_assert_eq!(usages, [&plain["usage"]]);
-        } else {
-            prop_assert!(usages.is_empty());
+        for field in ["usage", "timings"] {
+            let told: Vec<&Value> = chunks.iter().filter_map(|chunk| chunk.get(field)).collect();
+            if include_usage {
+                prop_assert_eq!(told, [&plain[field]]);
+            } else {
+                prop_assert!(told.is_empty());
+            }
         }
     }
 }

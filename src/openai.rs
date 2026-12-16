@@ -1,10 +1,12 @@
 //! The OpenAI wire format: chat completion requests and responses, the model list and errors.
 
+use crate::stats::{Stretch, TokensPerSecond};
 use crate::tokens::{TokenCount, TokenId};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
 
 /// Names a model.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -646,6 +648,7 @@ pub struct ChatCompletion {
     pub model: ModelId,
     pub choices: Vec<Choice>,
     pub usage: Usage,
+    pub timings: Timings,
 }
 
 /// One answer of a [`ChatCompletion`].
@@ -774,6 +777,57 @@ impl Usage {
     }
 }
 
+/// A length of time in milliseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[serde(transparent)]
+struct Millis(f64);
+
+impl From<Duration> for Millis {
+    fn from(time: Duration) -> Self {
+        Self(time.as_secs_f64() * 1e3)
+    }
+}
+
+/// How fast the model read a completion's prompt and decoded its answer, in llama.cpp's fields.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct Timings {
+    #[serde(rename = "prompt_n")]
+    read: TokenCount,
+    #[serde(rename = "prompt_ms")]
+    reading: Millis,
+    #[serde(rename = "prompt_per_second", skip_serializing_if = "Option::is_none")]
+    read_speed: Option<TokensPerSecond>,
+    #[serde(rename = "predicted_n")]
+    decoded: TokenCount,
+    #[serde(rename = "predicted_ms")]
+    decoding: Millis,
+    #[serde(
+        rename = "predicted_per_second",
+        skip_serializing_if = "Option::is_none"
+    )]
+    decode_speed: Option<TokensPerSecond>,
+}
+
+impl Timings {
+    /// Timings of `read`, the prompt's tokens the model did not hold, and of `decode`, the tokens
+    /// it went on from after them. A stretch without tokens or time has no speed.
+    #[must_use]
+    pub fn new(read: Stretch, decode: Stretch) -> Self {
+        let speed = |Stretch { tokens, time }: Stretch| {
+            (tokens.0 > 0 && !time.is_zero())
+                .then(|| TokensPerSecond(f64::from(tokens.0) / time.as_secs_f64()))
+        };
+        Self {
+            read: read.tokens,
+            reading: read.time.into(),
+            read_speed: speed(read),
+            decoded: decode.tokens,
+            decoding: decode.time.into(),
+            decode_speed: speed(decode),
+        }
+    }
+}
+
 /// One piece of a streamed completion, sent as a server-sent event.
 #[derive(Debug, Serialize)]
 #[serde(tag = "object", rename = "chat.completion.chunk")]
@@ -785,6 +839,9 @@ pub struct ChatCompletionChunk {
     /// Set on the last chunk when the request asked for usage.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub usage: Option<Usage>,
+    /// Set beside the usage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timings: Option<Timings>,
 }
 
 /// What one chunk adds to one choice.
