@@ -47,17 +47,26 @@ async function greet() {
   }
 }
 
-// Adds a message of `role` to the list: the message, and where its text and its figures go.
+// Adds a message of `role` to the list: the message, and where its reasoning, its text and its
+// figures go.
 function add(role) {
   const message = document.createElement("article");
   message.className = `message message--${role}`;
+  const thinking = document.createElement("details");
+  thinking.className = "thinking";
+  thinking.hidden = true;
+  const title = document.createElement("summary");
+  title.textContent = "Thinking";
+  const thought = document.createElement("div");
+  thought.className = "thinking__text";
+  thinking.append(title, thought);
   const text = document.createElement("div");
   text.className = role === "assistant" ? "message__text answer" : "message__text";
   const meta = document.createElement("footer");
   meta.className = "message__meta";
-  message.append(text, meta);
+  message.append(thinking, text, meta);
   list.append(message);
-  return { message, text, meta };
+  return { message, thinking, thought, text, meta };
 }
 
 // Makes `change`, then keeps the list at its end if it was there before.
@@ -67,10 +76,22 @@ function following(change) {
   if (atEnd) list.scrollTop = list.scrollHeight;
 }
 
-// Shows `answer` in `text` as the server's HTML, again whenever it has grown, until it is whole.
-async function draw(answer, text) {
+// Shows `answer` in the parts of its message, its reasoning as it is and its text as the server's
+// HTML, again whenever one has grown, until it is whole. The reasoning folds once the text begins.
+async function draw(answer, { thinking, thought, text }) {
   let shown = "";
-  while (!answer.whole || shown !== answer.content) {
+  let reasoned = "";
+  while (!answer.whole || shown !== answer.content || reasoned !== answer.thought) {
+    if (reasoned !== answer.thought) {
+      const first = !reasoned;
+      reasoned = answer.thought;
+      following(() => {
+        if (first) thinking.open = true;
+        thinking.hidden = false;
+        thought.textContent = reasoned;
+      });
+    }
+    if (!shown && answer.content) thinking.open = false;
     if (shown !== answer.content) {
       const content = answer.content;
       const html = await server.html(content).catch(() => null);
@@ -98,7 +119,7 @@ function figures(usage, timings, finish) {
     const kept = usage.prompt_tokens_details?.cached_tokens ?? 0;
     parts.push(`${count(usage.prompt_tokens)} prompt tokens, ${count(kept)} of them kept`);
     pace("prefill", timings?.prompt_per_second);
-    parts.push(`${count(usage.completion_tokens)} answer tokens`);
+    parts.push(`${count(usage.completion_tokens)} tokens written`);
     pace("decode", timings?.predicted_per_second);
   }
   if (finish === "length") parts.push("cut at the token limit");
@@ -130,16 +151,17 @@ async function ask() {
   grow();
   say("");
 
-  const answer = { content: "", whole: false };
+  const answer = { thought: "", content: "", whole: false };
   const control = new AbortController();
   end = () => control.abort();
   busy(true);
-  const drawing = draw(answer, answered.text);
+  const drawing = draw(answer, answered);
   let usage = null;
   let timings = null;
   let finish = null;
   try {
     for await (const event of server.answer(talk, control.signal)) {
+      if (event.thought) answer.thought += event.thought;
       if (event.text) answer.content += event.text;
       if (event.finish) finish = event.finish;
       if (event.usage) ({ usage, timings } = event);

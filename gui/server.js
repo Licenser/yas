@@ -63,7 +63,8 @@ export class Server {
     return translated.html;
   }
 
-  // The answer to `messages` as it is written: its texts, then how it ended and what it took.
+  // The answer to `messages` as it is written: its reasoning and texts, then how it ended and what
+  // it took.
   async *answer(messages, signal) {
     const body = { messages, stream: true, stream_options: { include_usage: true } };
     const response = await this.ask("/v1/chat/completions", body, signal);
@@ -72,6 +73,7 @@ export class Server {
       const chunk = JSON.parse(data);
       if (chunk.error) throw new Refused(response.status, chunk.error.message);
       const choice = chunk.choices?.[0];
+      if (choice?.delta?.reasoning_content) yield { thought: choice.delta.reasoning_content };
       if (choice?.delta?.content) yield { text: choice.delta.content };
       if (choice?.finish_reason) yield { finish: choice.finish_reason };
       if (chunk.usage) yield { usage: chunk.usage, timings: chunk.timings };
