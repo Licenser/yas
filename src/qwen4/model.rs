@@ -14,6 +14,7 @@ use crate::qwen4::kernels::{
     HeadsIn, Kernels, Likeliest, Mask, MoeParts, PERSIST_TOKENS, Picks, Prepare, Route, RoutedRead,
 };
 use crate::qwen4::moe::{FEW, Moe, Output, Picked};
+use crate::stats;
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
 use crate::weights::plan::{Plan, Planned, ReadError, Readers};
@@ -324,6 +325,9 @@ impl Saved {
     }
 }
 
+/// The table the tokens' n-grams look up rows in.
+const TABLE: &str = "per_layer_token_embd.weight";
+
 /// Finds tensors in a model's files.
 struct Tensors<'a>(&'a Gguf);
 
@@ -412,9 +416,9 @@ impl<'a> Model<'a> {
         let embedding = tensors.get("token_embd.weight")?;
         let embedding = Matrix::new(embedding.kind, embedding.shape.dims(), embedding.bytes)
             .map_err(undecodable("token_embd.weight"))?;
-        let table = tensors.get("per_layer_token_embd.weight")?;
-        let table = Matrix::new(table.kind, table.shape.dims(), table.bytes)
-            .map_err(undecodable("per_layer_token_embd.weight"))?;
+        let table = tensors.get(TABLE)?;
+        let table =
+            Matrix::new(table.kind, table.shape.dims(), table.bytes).map_err(undecodable(TABLE))?;
         let vocab = embedding.rows();
         let next = match config.next.filter(|_| drafts) {
             Some(mixer) => {
@@ -449,6 +453,10 @@ impl<'a> Model<'a> {
         model.place(gguf, &experts)?;
         model.rows = Bytes(gpu.free()?.0.saturating_sub(RESERVE.0));
         model.context = (model.config).context_within(model.rows, model.next.is_some());
+        // Every token looks up rows all over the table, each a read from disk until it is in memory.
+        if stats::available().is_none_or(|free| gguf.read_ahead(TABLE, free).is_none()) {
+            tracing::info!("{TABLE} stays on disk, as memory is short: new text decodes slower");
+        }
         Ok(model)
     }
 

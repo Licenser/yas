@@ -1,6 +1,7 @@
 //! Reads GGUF model files: their metadata, and their tensors mapped from disk.
 
-use memmap2::Mmap;
+use crate::gpu::Bytes;
+use memmap2::{Advice, Mmap};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fmt;
@@ -8,6 +9,12 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
+
+/// The bytes read ahead at a time, between which other threads may change the process's maps.
+const READ_AHEAD: usize = 4 << 20;
 
 /// A model held in one or more GGUF files.
 #[derive(Debug)]
@@ -22,7 +29,7 @@ pub struct Gguf {
 #[derive(Debug)]
 struct Mapped {
     path: PathBuf,
-    map: Mmap,
+    map: Arc<Mmap>,
 }
 
 /// Where bytes of a tensor lie: in which of the model's files, and from which byte of it on.
@@ -131,6 +138,39 @@ impl Gguf {
         self.place(mapped, header.tensors)
     }
 
+    /// Has a thread read the bytes of tensor `name` from disk into memory, which the kernel takes
+    /// back where it runs short; `None` without such a tensor, or where it takes more than half of
+    /// the memory `available`.
+    #[must_use]
+    pub fn read_ahead(&self, name: &str, available: Bytes) -> Option<JoinHandle<io::Result<()>>> {
+        let Placed { file, bytes, .. } = self.tensors.get(name)?;
+        if bytes.len() > available.0 / 2 {
+            return None;
+        }
+        let (map, bytes, name) = (
+            Arc::clone(&self.files[*file].map),
+            bytes.clone(),
+            name.to_owned(),
+        );
+        let read = move || {
+            // SAFETY: setpriority only lowers the calling thread's own priority.
+            unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
+            let started = Instant::now();
+            let mut pieces = bytes.clone().step_by(READ_AHEAD);
+            let result = pieces.try_for_each(|at| {
+                map.advise_range(Advice::PopulateRead, at, READ_AHEAD.min(bytes.end - at))
+            });
+            let (mib, seconds) = (bytes.len() >> 20, started.elapsed().as_secs_f64());
+            match &result {
+                Ok(()) => tracing::info!("read {name}, {mib} MiB, into memory in {seconds:.1} s"),
+                Err(err) => tracing::warn!("cannot read {name} into memory ahead: {err}"),
+            }
+            result
+        };
+        let thread = thread::Builder::new().name("read-ahead".into());
+        thread.spawn(read).ok()
+    }
+
     /// The model's metadata, from its first file.
     #[must_use]
     pub fn metadata(&self) -> &Metadata {
@@ -228,7 +268,7 @@ impl Mapped {
         let map = unsafe { Mmap::map(&file) }.map_err(io)?;
         Ok(Self {
             path: path.to_owned(),
-            map,
+            map: Arc::new(map),
         })
     }
 

@@ -1,4 +1,7 @@
-use super::{GgmlType, Gguf, GgufError, Location, Metadata, MetadataError, Problem, Value};
+use super::{
+    GgmlType, Gguf, GgufError, Location, Metadata, MetadataError, Problem, READ_AHEAD, Value,
+};
+use crate::gpu::Bytes;
 use proptest::collection::{hash_map, hash_set, vec};
 use proptest::prelude::*;
 use proptest::sample::{Index, select};
@@ -299,6 +302,29 @@ proptest! {
         }
         let dir = tempfile::tempdir().unwrap();
         let _ = Gguf::open(&write(dir.path(), "m.gguf", &bytes));
+    }
+}
+
+/// A tensor is read ahead where half of the memory available holds it, from wherever it lies in
+/// its shard; a name the model lacks reads nothing.
+#[test]
+fn a_tensor_is_read_ahead_where_half_the_memory_holds_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let long = vec![1.0; READ_AHEAD / size_of::<f32>() + 1];
+    let tensors = [f32_tensor("short", &[2.0]), f32_tensor("long", &long)];
+    let model = Gguf::open(&write(dir.path(), "model.gguf", &gguf(&[], &tensors))).unwrap();
+    let bytes = long.len() * size_of::<f32>();
+    for (name, available, read) in [
+        ("long", 2 * bytes, true),
+        ("long", 2 * bytes - 1, false),
+        ("short", 2 * bytes, true),
+        ("absent", 2 * bytes, false),
+    ] {
+        let reading = model.read_ahead(name, Bytes(available));
+        assert_eq!(reading.is_some(), read, "{name} in {available}");
+        if let Some(reading) = reading {
+            reading.join().unwrap().unwrap();
+        }
     }
 }
 
