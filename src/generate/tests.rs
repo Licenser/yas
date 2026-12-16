@@ -308,6 +308,11 @@ fn a_requests_settings_reach_the_sampler() {
         (json!({"temperature": 1, "min_p": 0.9}), [3, 3]),
         (json!({"presence_penalty": 2}), [3, 0]),
         (json!({"frequency_penalty": 2}), [3, 0]),
+        (json!({"logit_bias": {"5": 2}}), [5, 5]),
+        (
+            json!({"repetition_penalty": 4, "logit_bias": {"5": 0.5}}),
+            [3, 5],
+        ),
     ] {
         let mut extra = json!({"max_tokens": 3, "seed": 1});
         let asked = asked.as_object().unwrap().clone();

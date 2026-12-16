@@ -1,6 +1,7 @@
 use super::{CUT, Cuts, Sampler, Settings, greedy, heavy_floor, light_weight, pick, pick_cut};
 use crate::openai::{
-    FrequencyPenalty, MinP, PresencePenalty, RepetitionPenalty, Seed, Temperature, TopK, TopP,
+    FrequencyPenalty, LogitBias, MinP, PresencePenalty, RepetitionPenalty, Seed, Temperature, TopK,
+    TopP,
 };
 use crate::tokens::TokenId;
 use proptest::collection::vec;
@@ -8,6 +9,7 @@ use proptest::prelude::*;
 use proptest::sample::{Index, select};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
+use std::collections::HashMap;
 
 fn sampler(temperature: f32, top_p: f32, seed: i64) -> Sampler {
     let settings = Settings {
@@ -334,10 +336,23 @@ fn penalties_turn_the_pick_to_other_tokens() {
         (penalized(0.0, 0.0, 2.0), unlikely, [1, 0, 0, 0]),
     ];
     for (settings, logits, expected) in cases {
-        let mut sampler = Sampler::new(settings, &[TokenId(0)]);
+        let mut sampler = Sampler::new(settings.clone(), &[TokenId(0)]);
         let picks = expected.map(|_| sampler.sample(&mut logits.to_vec()).0);
         assert_eq!(picks, expected, "{settings:?} {logits:?}");
     }
+}
+
+/// Token 0 is the likeliest if its bias is added after the repetition penalty, token 1 without
+/// biases, and token 2 once the biases are added first.
+#[test]
+fn biases_are_added_before_the_penalties() {
+    let bias = |token, by: f32| (TokenId(token), LogitBias::try_from(by).unwrap());
+    let settings = Settings {
+        logit_bias: HashMap::from([bias(0, 3.0), bias(1, -2.0)]),
+        ..penalized(0.0, 0.0, 2.0)
+    };
+    let mut sampler = Sampler::new(settings, &[TokenId(0)]);
+    assert_eq!(sampler.sample(&mut [1.0, 4.0, 2.5]), TokenId(2));
 }
 
 #[test]

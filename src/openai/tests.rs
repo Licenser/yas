@@ -1,17 +1,18 @@
 use super::{
     Arguments, AssistantMessage, ChatCompletion, ChatCompletionChunk, ChatCompletionRequest,
     Choice, ChoiceIndex, ChunkChoice, CompletionId, Content, ContentPart, Delta, ErrorBody,
-    ErrorKind, ErrorResponse, FinishReason, FrequencyPenalty, Function, FunctionCall, Message,
-    MinP, Model, ModelId, ModelList, PresencePenalty, RepetitionPenalty, Role, Seed, Stop,
+    ErrorKind, ErrorResponse, FinishReason, FrequencyPenalty, Function, FunctionCall, LogitBias,
+    Message, MinP, Model, ModelId, ModelList, PresencePenalty, RepetitionPenalty, Role, Seed, Stop,
     StreamOptions, Temperature, Thinking, Tool, ToolCall, ToolCallId, TopK, TopP, UnixSeconds,
     Usage,
 };
-use crate::tokens::TokenCount;
-use proptest::collection::vec;
+use crate::tokens::{TokenCount, TokenId};
+use proptest::collection::{hash_map, vec};
 use proptest::option;
 use proptest::prelude::*;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
 
 fn written(value: &impl Serialize) -> Value {
     serde_json::to_value(value).unwrap()
@@ -227,6 +228,21 @@ fn penalty_name() -> impl Strategy<Value = &'static str> {
     prop_oneof![Just("presence_penalty"), Just("frequency_penalty")]
 }
 
+/// A bias is a number from -100 to 100 under a token's id.
+#[test]
+fn logit_biases_out_of_range_and_for_no_token_are_refused() {
+    for (biases, reason) in [
+        (json!({"5": 1, "6": 100.5}), "`logit_bias`"),
+        (json!({"5": -101}), "`logit_bias`"),
+        (json!({"-1": 1}), "u32"),
+        (json!({"Hello": 1}), "number"),
+    ] {
+        let body = json!({"messages": [], "logit_bias": biases});
+        let refused = serde_json::from_value::<ChatCompletionRequest>(body).unwrap_err();
+        assert!(refused.to_string().contains(reason), "{refused}");
+    }
+}
+
 /// The request of an answer that called a tool with `arguments`.
 fn called_with(arguments: &str) -> Result<ChatCompletionRequest, serde_json::Error> {
     let call =
@@ -378,14 +394,15 @@ proptest! {
         prop_assert_eq!(request.seed, seed.map(Seed));
     }
 
-    /// Cuts and penalties are read as written, a null as an absent one.
+    /// Cuts, penalties and biases are read as written, a null as an absent one.
     #[test]
-    fn cuts_and_penalties_read_as_written(
+    fn cuts_penalties_and_biases_read_as_written(
         top_k in option::of(any::<u32>()),
         min_p in option::of(0.0_f32..=1.0),
         presence in option::of(-2.0_f32..=2.0),
         frequency in option::of(-2.0_f32..=2.0),
         repetition in option::of(0.1_f32..10.0),
+        biases in option::of(hash_map(any::<u32>(), -100.0_f32..=100.0, 0..4)),
     ) {
         let body = json!({
             "messages": [],
@@ -394,6 +411,7 @@ proptest! {
             "presence_penalty": presence,
             "frequency_penalty": frequency,
             "repetition_penalty": repetition,
+            "logit_bias": biases,
         });
         let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
         prop_assert_eq!(request.top_k, top_k.map(TopK));
@@ -401,6 +419,12 @@ proptest! {
         prop_assert_eq!(request.presence_penalty, presence.map(PresencePenalty));
         prop_assert_eq!(request.frequency_penalty, frequency.map(FrequencyPenalty));
         prop_assert_eq!(request.repetition_penalty, repetition.map(RepetitionPenalty));
+        let biases = biases.map(|biases| {
+            let biases = biases.into_iter();
+            let biases = biases.map(|(token, bias)| (TokenId(token), LogitBias(bias)));
+            biases.collect::<HashMap<_, _>>()
+        });
+        prop_assert_eq!(request.logit_bias, biases);
     }
 
     #[test]

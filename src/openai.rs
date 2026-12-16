@@ -1,8 +1,9 @@
 //! The OpenAI wire format: chat completion requests and responses, the model list and errors.
 
-use crate::tokens::TokenCount;
+use crate::tokens::{TokenCount, TokenId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::HashMap;
 
 /// Names a model.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -69,6 +70,11 @@ pub struct FrequencyPenalty(f32);
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 #[serde(try_from = "f32")]
 pub struct RepetitionPenalty(f32);
+
+/// What is added to a token's logit, from -100 to 100.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(try_from = "f32")]
+pub struct LogitBias(f32);
 
 /// A repetition penalty that is no number above 0.
 #[derive(Debug, thiserror::Error)]
@@ -233,6 +239,22 @@ impl RepetitionPenalty {
     }
 }
 
+impl TryFrom<f32> for LogitBias {
+    type Error = OutOfRange;
+
+    fn try_from(value: f32) -> Result<Self, Self::Error> {
+        in_range("logit_bias", value, -100.0, 100.0).map(Self)
+    }
+}
+
+impl LogitBias {
+    /// The bias as a number.
+    #[must_use]
+    pub fn get(self) -> f32 {
+        self.0
+    }
+}
+
 /// The body of `POST /v1/chat/completions`. Other fields, `model` among them, are skipped: yas
 /// answers with the model it has loaded.
 #[derive(Debug, Deserialize)]
@@ -250,6 +272,7 @@ pub struct ChatCompletionRequest {
     pub presence_penalty: Option<PresencePenalty>,
     pub frequency_penalty: Option<FrequencyPenalty>,
     pub repetition_penalty: Option<RepetitionPenalty>,
+    pub logit_bias: Option<HashMap<TokenId, LogitBias>>,
     pub stop: Option<Stop>,
     pub seed: Option<Seed>,
     pub chat_template_kwargs: Option<TemplateKwargs>,

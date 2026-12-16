@@ -99,6 +99,8 @@ impl Reply {
 pub enum SubmitError {
     #[error(transparent)]
     Prompt(#[from] PromptError),
+    #[error("`logit_bias` names token {}, which the model's vocabulary does not hold", .0.0)]
+    UnknownToken(TokenId),
     #[error("the server is busy, try again later")]
     Full,
     #[error("the engine has stopped")]
@@ -150,6 +152,7 @@ impl Engine {
     ///
     /// # Errors
     ///
+    /// [`SubmitError::UnknownToken`] when the request biases a token the vocabulary does not hold,
     /// [`SubmitError::Prompt`] when the conversation cannot be given to the model,
     /// [`SubmitError::Full`] when the queue is full, [`SubmitError::Stopped`] when the engine has
     /// stopped taking jobs.
@@ -157,6 +160,10 @@ impl Engine {
         &self,
         request: ChatCompletionRequest,
     ) -> Result<UnboundedReceiver<Event>, SubmitError> {
+        let mut biased = request.logit_bias.iter().flatten().map(|(&token, _)| token);
+        if let Some(token) = biased.find(|&token| !self.prompter.holds(token)) {
+            return Err(SubmitError::UnknownToken(token));
+        }
         let prompt =
             self.prompter
                 .prompt(&request.messages, request.tools(), request.thinking())?;

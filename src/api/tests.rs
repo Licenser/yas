@@ -534,6 +534,22 @@ async fn a_prompt_the_model_cannot_take_is_a_bad_request() {
     assert!(message.contains("no room for an answer"), "{message}");
 }
 
+/// A bias may name any token of the fixture's vocabulary, which ends at 742, and no other.
+#[tokio::test]
+async fn a_bias_for_a_token_the_model_does_not_know_is_a_bad_request() {
+    let (engine, _requests) = engine(vec![finish(FinishReason::Stop, 1, 0, 0)]);
+    let app = router(Some(loaded(engine)), None);
+    let biased = |token: &str| chat(&json!({"logit_bias": {"3": 1, token: -100}}));
+    let (status, _) = call(app.clone(), biased("742")).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, error) = call(app, biased("743")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let error = json_of(&error);
+    assert_eq!(error["error"]["type"], "invalid_request_error");
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(message.contains("token 743"), "{message}");
+}
+
 #[tokio::test]
 async fn completion_from_a_stopped_engine_is_a_server_error() {
     let (engine, jobs) = handle(1000, 1);

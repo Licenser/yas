@@ -423,7 +423,10 @@ enum ApiError {
 impl ApiError {
     fn status(&self) -> StatusCode {
         match self {
-            Self::BadRequest(_) | Self::Submit(SubmitError::Prompt(_)) => StatusCode::BAD_REQUEST,
+            Self::BadRequest(_)
+            | Self::Submit(SubmitError::Prompt(_) | SubmitError::UnknownToken(_)) => {
+                StatusCode::BAD_REQUEST
+            }
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::NoModel | Self::Loading | Self::Submit(SubmitError::Full) => {
                 StatusCode::SERVICE_UNAVAILABLE
@@ -436,7 +439,8 @@ impl ApiError {
 
     fn body(&self) -> ErrorResponse {
         let (kind, code) = match self {
-            Self::BadRequest(_) | Self::Submit(SubmitError::Prompt(_)) => {
+            Self::BadRequest(_)
+            | Self::Submit(SubmitError::Prompt(_) | SubmitError::UnknownToken(_)) => {
                 (ErrorKind::InvalidRequestError, None)
             }
             Self::Unauthorized => (ErrorKind::InvalidRequestError, Some("invalid_api_key")),

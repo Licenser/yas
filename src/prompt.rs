@@ -137,6 +137,12 @@ impl Prompter {
         Ok(prompt)
     }
 
+    /// Whether the model's vocabulary holds `token`.
+    #[must_use]
+    pub fn holds(&self, token: TokenId) -> bool {
+        self.tokenizer.holds(token)
+    }
+
     /// Bounds a prompt and its answer together to `context` tokens, where that is fewer.
     pub fn limit(&mut self, context: TokenCount) {
         self.context = self.context.min(context);

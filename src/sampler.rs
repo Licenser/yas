@@ -1,10 +1,10 @@
-//! Picks the next token from a model's logits, weighed by the tokens in front of it as the request
-//! asks: the likeliest at temperature 0, else a draw from the tempered softmax, cut to the
-//! likeliest tokens.
+//! Picks the next token from a model's logits, weighed by the request's biases and by the tokens
+//! in front of it: the likeliest at temperature 0, else a draw from the tempered softmax, cut to
+//! the likeliest tokens.
 
 use crate::openai::{
-    ChatCompletionRequest, FrequencyPenalty, MinP, PresencePenalty, RepetitionPenalty, Seed,
-    Temperature, TopK, TopP,
+    ChatCompletionRequest, FrequencyPenalty, LogitBias, MinP, PresencePenalty, RepetitionPenalty,
+    Seed, Temperature, TopK, TopP,
 };
 use crate::tokens::{TokenCount, TokenId};
 use rand::rngs::StdRng;
@@ -28,7 +28,7 @@ fn light_weight() -> f64 {
 }
 
 /// How the tokens of an answer are picked.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Settings {
     pub temperature: Temperature,
     pub top_p: TopP,
@@ -37,6 +37,7 @@ pub struct Settings {
     pub presence_penalty: PresencePenalty,
     pub frequency_penalty: FrequencyPenalty,
     pub repetition_penalty: RepetitionPenalty,
+    pub logit_bias: HashMap<TokenId, LogitBias>,
     /// The sequence the draws follow, a fresh one without it.
     pub seed: Option<Seed>,
 }
@@ -52,6 +53,7 @@ impl From<&ChatCompletionRequest> for Settings {
             presence_penalty: request.presence_penalty.unwrap_or_default(),
             frequency_penalty: request.frequency_penalty.unwrap_or_default(),
             repetition_penalty: request.repetition_penalty.unwrap_or_default(),
+            logit_bias: request.logit_bias.clone().unwrap_or_default(),
             seed: request.seed,
         }
     }
@@ -124,6 +126,8 @@ impl Penalties {
 
 /// Draws tokens for one generation.
 pub struct Sampler {
+    /// What is added to the logits of tokens, before the penalties.
+    bias: HashMap<TokenId, LogitBias>,
     penalties: Option<Penalties>,
     temperature: f32,
     cuts: Cuts,
@@ -138,6 +142,7 @@ impl Sampler {
     pub fn new(settings: Settings, prompt: &[TokenId]) -> Self {
         Self {
             penalties: Penalties::new(&settings, prompt),
+            bias: settings.logit_bias,
             temperature: settings.temperature.get(),
             cuts: Cuts {
                 top_k: match settings.top_k {
@@ -157,6 +162,11 @@ impl Sampler {
     /// The answer's next token, given one logit per token of the vocabulary, which it leaves as the
     /// settings weigh them.
     pub fn sample(&mut self, logits: &mut [f32]) -> TokenId {
+        for (token, bias) in &self.bias {
+            if let Some(logit) = logits.get_mut(token.0 as usize) {
+                *logit += bias.get();
+            }
+        }
         if let Some(penalties) = &self.penalties {
             penalties.apply(logits);
         }

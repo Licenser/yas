@@ -208,6 +208,12 @@ impl Tokenizer {
         self.eos
     }
 
+    /// Whether the vocabulary holds `token`.
+    #[must_use]
+    pub fn holds(&self, token: TokenId) -> bool {
+        (token.0 as usize) < self.control.len()
+    }
+
     /// Whether `token` steers the model and is never text, as the token that begins a turn does.
     #[must_use]
     pub fn is_control(&self, token: TokenId) -> bool {
