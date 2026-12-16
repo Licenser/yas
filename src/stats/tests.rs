@@ -207,7 +207,7 @@ fn the_host_tells_the_memory_the_process_holds() {
 }
 
 /// The experts of each layer lie in the section of the place a single token runs them in, the
-/// hottest by the placing profile first: the first GPU, its kept copies, a cache GPU, the host.
+/// hottest by the placing profile first: the first GPU, a cache GPU, the host.
 /// A section tells its GPU, its experts and the share of a layer's picks they take; the page
 /// reads all of it under these names.
 #[test]
@@ -218,21 +218,18 @@ fn experts_lie_in_their_places_sections_hottest_first() {
         "heat": "profile",
         "heats": ["profile", "session"],
         "sections": [
-            {"place": "gpu", "gpu": 3, "experts": 3, "share_ppm": 200_000},
-            {"place": "kept", "gpu": 3, "experts": 1, "share_ppm": 125_000},
+            {"place": "gpu", "gpu": 3, "experts": 4, "share_ppm": 325_000},
             {"place": "cache", "gpu": 0, "experts": 1, "share_ppm": 200_000},
             {"place": "host", "gpu": null, "experts": 3, "share_ppm": 475_000},
         ],
         "layers": [
             [
                 {"experts": [2, 0], "shares_ppm": [300_000, 100_000], "share_ppm": 400_000},
-                {"experts": [], "shares_ppm": [], "share_ppm": 0},
                 {"experts": [3], "shares_ppm": [400_000], "share_ppm": 400_000},
                 {"experts": [1], "shares_ppm": [200_000], "share_ppm": 200_000},
             ],
             [
-                {"experts": [3], "shares_ppm": [0], "share_ppm": 0},
-                {"experts": [0], "shares_ppm": [250_000], "share_ppm": 250_000},
+                {"experts": [0, 3], "shares_ppm": [250_000, 0], "share_ppm": 250_000},
                 {"experts": [], "shares_ppm": [], "share_ppm": 0},
                 {"experts": [2, 1], "shares_ppm": [500_000, 250_000], "share_ppm": 750_000},
             ],
@@ -250,10 +247,10 @@ fn the_sessions_heat_orders_experts_by_their_picks_since_the_load() {
     let shares: Vec<&Value> = (told["sections"].as_array().unwrap().iter())
         .map(|section| &section["share_ppm"])
         .collect();
-    assert_eq!(shares, [1_000_000, 0, 0, 0]);
+    assert_eq!(shares, [1_000_000, 0, 0]);
     let first = json!({"experts": [2, 0], "shares_ppm": [1_000_000, 0], "share_ppm": 1_000_000});
     assert_eq!(told["layers"][0][0], first);
-    assert_eq!(told["layers"][1][3]["experts"], json!([1, 2]));
+    assert_eq!(told["layers"][1][2]["experts"], json!([1, 2]));
 }
 
 /// A model that no profile places tells the session's heat alone, whichever is asked for, and
@@ -299,11 +296,10 @@ fn the_board_gives_the_experts_it_was_told_last() {
     assert_eq!(board.experts(None), later.experts(Telling(2), None));
 }
 
-/// A place among the first GPU, its kept copies, two cache GPUs and the host.
+/// A place among the first GPU, two cache GPUs and the host.
 fn place() -> impl Strategy<Value = Place> {
     prop_oneof![
         Just(Place::Gpu),
-        Just(Place::Kept),
         Just(Place::Cache(1)),
         Just(Place::Cache(2)),
         Just(Place::Host),
@@ -350,9 +346,9 @@ proptest! {
         let heat = if session { Heat::Session } else { Heat::Profile };
         let told = placement.experts(Telling(1), Some(heat));
         prop_assert_eq!(told.heat, heat);
-        let sections = [Place::Gpu, Place::Kept, Place::Cache(1), Place::Cache(2), Place::Host];
+        let sections = [Place::Gpu, Place::Cache(1), Place::Cache(2), Place::Host];
         let shares = if session { &placement.session } else { placement.profile.as_ref().unwrap() };
-        let mut counts = [0; 5];
+        let mut counts = [0; 4];
         let mut picked = 0;
         for ((rows, places), shares) in told.layers.iter().zip(&placement.places).zip(shares) {
             prop_assert_eq!(rows.len(), sections.len());

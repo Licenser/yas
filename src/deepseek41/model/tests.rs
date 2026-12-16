@@ -966,15 +966,14 @@ fn a_model_tells_where_a_single_token_runs_each_expert() {
     let kept = model.places(&gpus);
     let off = |&&(layer, id): &&(usize, ExpertId)| loaded[layer][id.0] != Place::Gpu;
     let &(layer, id) = model.hottest.as_ref().unwrap().iter().find(off).unwrap();
-    assert_eq!(kept[layer][id.0], Place::Kept, "layer {layer} {id:?}");
+    assert_eq!(kept[layer][id.0], Place::Gpu, "layer {layer} {id:?}");
     let places = || loaded.iter().flatten().zip(kept.iter().flatten());
     // A kept copy comes before a copy on the cache GPU.
     for was in [Place::Cache(1), Place::Host] {
-        let now_kept = places().filter(|&(before, after)| (*before, *after) == (was, Place::Kept));
+        let now_kept = places().filter(|&(before, after)| (*before, *after) == (was, Place::Gpu));
         assert!(now_kept.count() > 0, "kept from {was:?}");
     }
-    assert!(places().all(|(before, after)| before == after || *after == Place::Kept));
-    assert_eq!(count(&kept, Place::Gpu), first);
+    assert!(places().all(|(before, after)| before == after || *after == Place::Gpu));
     for (layer, shares) in model.picked().iter().enumerate() {
         let all: f64 = shares.iter().sum();
         assert!((all - 1.0).abs() < 1e-9, "layer {layer} shares {all}");
@@ -1023,7 +1022,7 @@ fn the_room_of_long_passes_holds_kept_copies_between_them() {
     }
     assert_eq!(lent(), Some(LENT_AHEAD));
     let places = model.places(gpus);
-    assert!(places.iter().flatten().all(|place| *place == Place::Kept));
+    assert!(places.iter().flatten().all(|place| *place == Place::Gpu));
     let after = logits(&model, &long, &[long.len()]);
     assert_eq!(bits(&after), bits(&before));
     assert_eq!(lent(), None);

@@ -301,7 +301,6 @@ pub struct Placement {
 #[serde(rename_all = "lowercase")]
 enum Site {
     Gpu,
-    Kept,
     Cache,
     Host,
 }
@@ -358,13 +357,14 @@ impl Placement {
     }
 
     /// The places a single token runs experts in, in the sections' order, each with its GPU: the
-    /// first GPU and its kept copies, each cache GPU, then the host.
+    /// first GPU, each cache GPU, then the host.
     fn sites(&self) -> Vec<(Site, Option<usize>)> {
         let mut gpus = self.gpus.iter().map(|gpu| Some(*gpu));
-        let first = gpus.next().map(|gpu| [(Site::Gpu, gpu), (Site::Kept, gpu)]);
+        let first = gpus.next().map(|gpu| (Site::Gpu, gpu));
         let caches = gpus.map(|gpu| (Site::Cache, gpu));
-        let on_gpus = first.into_iter().flatten().chain(caches);
-        on_gpus.chain([(Site::Host, None)]).collect()
+        (first.into_iter().chain(caches))
+            .chain([(Site::Host, None)])
+            .collect()
     }
 
     /// Its experts as told at `version`, each layer's in each section hottest first by `heat`:
@@ -375,11 +375,10 @@ impl Placement {
             _ => (Heat::Session, &self.session),
         };
         let sites = self.sites();
-        // A cache GPU's section lies one past its index among the GPUs, after the kept copies'.
+        // A GPU's section lies at its index among the GPUs.
         let section = |place: &Place| match place {
             Place::Gpu => 0,
-            Place::Kept => 1,
-            Place::Cache(gpu) => gpu + 1,
+            Place::Cache(gpu) => *gpu,
             Place::Host => sites.len() - 1,
         };
         let mut counts = vec![0; sites.len()];

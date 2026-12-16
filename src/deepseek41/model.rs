@@ -1451,10 +1451,8 @@ fn picks_each(config: &Config) -> Picks {
 /// Where a single token runs a routed expert.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
-    /// On the first GPU, which holds it.
+    /// On the first GPU, which holds it or a copy of it.
     Gpu,
-    /// On the first GPU, from a copy kept there.
-    Kept,
     /// On the cache GPU at this index among the model's GPUs.
     Cache(usize),
     /// On the host, from memory.
@@ -2165,9 +2163,9 @@ impl<'a> Model<'a> {
         self.shares.as_deref()
     }
 
-    /// Where a single token runs each layer's experts: on the first GPU when it holds the expert,
-    /// else from a copy kept there, else on the cache GPU with a copy, else on the host. `gpus`
-    /// are those the model was loaded on.
+    /// Where a single token runs each layer's experts: on the first GPU when it holds the expert or
+    /// a copy, else on the cache GPU with a copy, else on the host. `gpus` are those the model was
+    /// loaded on.
     ///
     /// # Panics
     ///
@@ -2184,7 +2182,7 @@ impl<'a> Model<'a> {
         let places = |(layer, block): (usize, &Block)| {
             let place = |id: ExpertId| {
                 if kept.is_some_and(|kept| kept.heats.holds((layer, id))) {
-                    return Place::Kept;
+                    return Place::Gpu;
                 }
                 let cache = block.moe.cached_on(id);
                 cache.map_or(Place::Host, |cache| Place::Cache(index(cache)))

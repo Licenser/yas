@@ -32,7 +32,7 @@ const stepOf = (ppm) => STEPS.findLastIndex((least) => ppm >= least) + 1;
 
 // The name of a section's place.
 function named({ place, gpu }) {
-  const on = { gpu: "", kept: " · kept copies", cache: " · cache" }[place];
+  const on = { gpu: "", cache: " · cache" }[place];
   return on === undefined ? "Host" : `GPU ${gpu}${on}`;
 }
 
