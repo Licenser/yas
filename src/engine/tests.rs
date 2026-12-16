@@ -1724,7 +1724,9 @@ fn a_test_that_does_not_pay_leaves_the_drafting_at_rest() {
     assert_eq!((&rest.breaker, got.back), (&want, false), "weighed once");
     assert!(drafts.1.ring().is_some(), "the drafting rests");
     let read = drafts.1.counts().read;
-    drafts.1.next(&drafter, backbone, &mut sequence, TokenId(3));
+    drafts
+        .1
+        .next(&drafter, backbone, &mut sequence, TokenId(3), Phase::Answer);
     assert_eq!(drafts.1.counts().read, read, "no drafts read at rest");
 }
 

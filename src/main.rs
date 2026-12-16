@@ -383,7 +383,7 @@ struct Loading {
 struct Drafts {
     gguf: Gguf,
     card: Option<usize>,
-    rule: Verify,
+    rule: Rule,
     breaker: Option<Breaker>,
 }
 
@@ -551,7 +551,7 @@ fn own_drafts(
             let layer = format!("blk.{}.", config.layers.len());
             gguf.replace(path, &layer).map_err(StartError::DraftFile)?;
             tracing::info!("drafting with the next-token layer of {}", path.display());
-            Some(cli.drafts().map_or(Rule::Tuned, Rule::Set))
+            Some(cli.drafts().unwrap_or(Rule::Tuned))
         }
         None => cli.own_drafts(),
     };
@@ -562,14 +562,18 @@ fn own_drafts(
 }
 
 /// Opens the drafter at a path with the card, the rule and the breaker `cli` names; a breaker
-/// needs a gated rule.
+/// needs a gated rule, which is then the default in place of the tuned one.
 fn drafts(cli: &Cli) -> impl Fn(&Path) -> Result<Drafts, StartError> {
     let (card, out) = (cli.draft_card(), cli.drafter_out());
-    let default = || (Verify::DEFAULT.parse()).expect("the default rule is of the forms");
+    let gated = || (Verify::DEFAULT.parse()).expect("the default rule is of the forms");
+    let default = || out.map_or(Rule::Tuned, |_| Rule::Set(gated()));
     let rule = cli.drafts().unwrap_or_else(default);
     move |path| {
-        let breaker = (out.map(|limits| Breaker::new(limits, rule).ok_or(StartError::Ungated)))
-            .transpose()?;
+        let breaker = |limits| match rule {
+            Rule::Set(verify) => Breaker::new(limits, verify).ok_or(StartError::Ungated),
+            Rule::Tuned => Err(StartError::Ungated),
+        };
+        let breaker = out.map(breaker).transpose()?;
         let gguf = Gguf::open(path).map_err(StartError::DraftFile)?;
         Ok(Drafts {
             gguf,

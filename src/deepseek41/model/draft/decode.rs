@@ -9,9 +9,11 @@ mod tests;
 use super::{DraftMemory, Drafter, Handout};
 use crate::deepseek41::model::{Model, Rows, Sequence, Taps};
 use crate::ops::sigmoid;
+use crate::payoff::{Chooser, Phase, Step};
 use crate::tokens::{Position, TokenCount, TokenId};
 use std::collections::VecDeque;
 use std::str::FromStr;
+use std::time::{Duration, Instant};
 
 /// How many of a block's drafts a step reads.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -26,24 +28,19 @@ pub enum Verify {
 }
 
 impl Verify {
-    /// The rule the server and decode-bench read drafts by when none is given.
+    /// The rule decode-bench, and a server that rests a failing drafter, read drafts by when none
+    /// is given.
     pub const DEFAULT: &'static str = "gated:2:0.3";
+}
 
-    /// How many of `confidence`'s drafts a step reads.
-    pub(super) fn drafts(self, confidence: &[f32]) -> usize {
-        match self {
-            Self::Fixed(n) => n.min(confidence.len()),
-            Self::Sure(least) | Self::Gated { sure: least, .. } => {
-                let mut survive = 1.0;
-                (confidence.iter())
-                    .take_while(|c| {
-                        survive *= sigmoid(**c);
-                        survive >= least
-                    })
-                    .count()
-            }
-        }
-    }
+/// The chance of each draft that it and all before it hit, by the drafter's `confidence`.
+pub(super) fn chances(confidence: &[f32]) -> Vec<f32> {
+    let mut all = 1.0;
+    let chance = |c: &f32| {
+        all *= sigmoid(*c);
+        all
+    };
+    confidence.iter().map(chance).collect()
 }
 
 /// A rule that is none of `fixed:<drafts>`, `sure:<chance from 0 to 1>` and
@@ -91,7 +88,8 @@ pub struct DraftCounts {
 /// A sequence decoded with one drafter's drafts; each call is handed that drafter.
 #[derive(Clone, Debug)]
 pub struct Drafting {
-    verify: Verify,
+    /// What picks the drafts its steps read.
+    chooser: Chooser,
     /// The positions a sequence holds at most.
     context: TokenCount,
     memory: DraftMemory,
@@ -99,7 +97,6 @@ pub struct Drafting {
     marks: Vec<(Position, DraftMemory)>,
     ahead: Option<Ahead>,
     counts: DraftCounts,
-    history: History,
     /// What its steps keep of the tokens they read while the drafter rests.
     ring: Option<Ring>,
 }
@@ -215,6 +212,11 @@ impl History {
 /// A step's pass: the tokens it read past those the sampler has picked.
 #[derive(Clone, Debug)]
 struct Ahead {
+    phase: Phase,
+    /// The chance of each draft made that it and all before it hit, when the drafter ran.
+    chances: Option<Vec<f32>>,
+    /// From the token before to the logits.
+    time: Duration,
     /// The position of the sampled token that starts the step.
     at: Position,
     /// Whether the step marked the sequence there.
@@ -234,17 +236,16 @@ struct Ahead {
 }
 
 impl Drafting {
-    /// Decoding with `drafter`'s drafts, as many a step as `verify` takes, within `context`.
+    /// Decoding with `drafter`'s drafts, as many a step as `chooser` picks, within `context`.
     #[must_use]
-    pub fn new(drafter: &Drafter, verify: Verify, context: TokenCount) -> Self {
+    pub fn new(drafter: &Drafter, chooser: impl Into<Chooser>, context: TokenCount) -> Self {
         Self {
-            verify,
+            chooser: chooser.into(),
             context,
             memory: drafter.memory(),
             marks: Vec::new(),
             ahead: None,
             counts: DraftCounts::default(),
-            history: History::default(),
             ring: None,
         }
     }
@@ -265,7 +266,9 @@ impl Drafting {
             return;
         };
         self.memory = drafter.memory();
-        self.history = History::default();
+        if let Chooser::Set(_, history) = &mut self.chooser {
+            *history = History::default();
+        }
         let Some(latest) = ring.rows.back() else {
             return;
         };
@@ -351,10 +354,13 @@ impl Drafting {
         self.memory.bytes() + marks.sum::<usize>() + ring
     }
 
-    /// The rule its drafts are read by.
+    /// The rule set by hand its drafts are read by, when one is.
     #[must_use]
-    pub const fn verify(&self) -> Verify {
-        self.verify
+    pub const fn verify(&self) -> Option<Verify> {
+        match &self.chooser {
+            Chooser::Tuned(_) => None,
+            Chooser::Set(verify, _) => Some(*verify),
+        }
     }
 
     /// Feeds `tokens` of a prompt to `sequence` in `model`, keeps what `drafter` reads of them,
@@ -390,9 +396,10 @@ impl Drafting {
         tapped.logits
     }
 
-    /// Feeds `token`, the one the sampler picked, to `sequence` in `model` and gives the logits
-    /// after it: from the step's pass when it is the next draft read, else from a pass of it and
-    /// the drafts `drafter` makes after it. At rest the pass reads it alone, for the ring to keep.
+    /// Feeds `token` of `phase`, the one the sampler picked, to `sequence` in `model` and gives
+    /// the logits after it: from the step's pass when it is the next draft read, else from a pass
+    /// of it and the drafts `drafter` makes after it. At rest the pass reads it alone, for the
+    /// ring to keep.
     ///
     /// # Panics
     ///
@@ -403,6 +410,7 @@ impl Drafting {
         model: &Model,
         sequence: &mut Sequence,
         token: TokenId,
+        phase: Phase,
     ) -> Vec<f32> {
         if self.ring.is_none()
             && let Some(ahead) = self.ahead.as_mut()
@@ -411,7 +419,17 @@ impl Drafting {
             self.counts.kept += 1;
             return self.taken(drafter, model);
         }
-        self.settle(model, sequence);
+        let began = Instant::now();
+        if let Some(ahead) = self.cut_back(model, sequence) {
+            let step = Step {
+                chances: ahead.chances.as_deref(),
+                read: ahead.fed.len() - 1,
+                kept: ahead.taken - 1,
+                time: ahead.time + began.elapsed(),
+                further: Duration::ZERO,
+            };
+            self.chooser.push(ahead.phase, step);
+        }
         if let Some(ring) = &mut self.ring {
             let taps = ring.taps(drafter, 1);
             let tapped = model.forward_tapped(&[token], sequence, Rows::Last, taps);
@@ -419,15 +437,18 @@ impl Drafting {
             self.counts.steps += 1;
             return tapped.logits;
         }
+        let began = Instant::now();
         let at = sequence.next();
         let room = (self.context.0.saturating_sub(at.0 + 1)) as usize;
-        let draft = (room > 0 && self.history.drafts(self.verify))
-            .then(|| drafter.draft_next(model, sequence, token, &self.memory))
-            .flatten();
-        let drafts = draft.map_or_else(Vec::new, |draft| {
-            let n = self.verify.drafts(&draft.confidence).min(room);
-            draft.tokens[..n].to_vec()
-        });
+        let plan = (room > 0).then(|| self.chooser.plan(phase)).flatten();
+        let (mut drafts, mut chances) = (Vec::new(), None);
+        if let Some(plan) = plan
+            && let Some(draft) = drafter.draft_next(model, sequence, token, &self.memory)
+        {
+            let made = self::chances(&draft.confidence);
+            drafts.extend_from_slice(&draft.tokens[..plan.reads(&made).min(room)]);
+            chances = Some(made);
+        }
         // Drafts are read only where the sequence can go back to: whether this step made the mark.
         let mark = (!drafts.is_empty())
             .then(|| model.mark(sequence).ok())
@@ -445,6 +466,9 @@ impl Drafting {
         self.counts.read += usize::from(fed.len() > 1);
         self.counts.drafted += fed.len() - 1;
         self.ahead = Some(Ahead {
+            phase,
+            chances,
+            time: began.elapsed(),
             at,
             marked,
             fed,
@@ -484,12 +508,12 @@ impl Drafting {
     ///
     /// When the sequence cannot go back to the step's mark.
     pub fn settle(&mut self, model: &Model, sequence: &mut Sequence) {
-        let Some(ahead) = self.ahead.take() else {
-            return;
-        };
-        if ahead.fed.len() > 1 {
-            self.history.push(ahead.taken - 1);
-        }
+        self.cut_back(model, sequence);
+    }
+
+    /// Settles as `settle` does, and gives the step's pass.
+    fn cut_back(&mut self, model: &Model, sequence: &mut Sequence) -> Option<Ahead> {
+        let ahead = self.ahead.take()?;
         if ahead.taken < ahead.fed.len() {
             let picked = &ahead.fed[..ahead.taken];
             let to = Position(ahead.at.0 + u32::try_from(ahead.taken).expect("blocks fit in u32"));
@@ -507,5 +531,6 @@ impl Drafting {
         if ahead.marked {
             model.unmark(sequence, ahead.at);
         }
+        Some(ahead)
     }
 }

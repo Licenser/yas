@@ -534,7 +534,7 @@ impl<'d, 'a> Conversation<'d, 'a> {
             && let (Model::DeepSeek(model), Sequence::DeepSeek(sequence)) =
                 (model, &mut self.sequence)
         {
-            return drafting.next(drafter, model, sequence, *token);
+            return drafting.next(drafter, model, sequence, *token, phase);
         }
         if let (Some(drafting), [token]) = (&mut self.own, tokens)
             && held >= marks.end.0 as usize
@@ -815,9 +815,9 @@ impl Rest {
                 );
             }
             Some(Due::Test) => {
-                let verify = drafting.verify();
-                let trial = |ring| Test::new(Trial::new(drafter, verify, ring, from));
-                self.test = drafting.ring().map(trial);
+                let test = drafting.ring().zip(drafting.verify());
+                self.test =
+                    test.map(|(ring, verify)| Test::new(Trial::new(drafter, verify, ring, from)));
             }
             None => {}
         }

@@ -4,7 +4,7 @@
 mod tests;
 
 use crate::api::ApiKey;
-use crate::deepseek41::model::draft::{Limits, Verify};
+use crate::deepseek41::model::draft::Limits;
 use crate::deepseek41::moe::ExpertBonus;
 use crate::engine::Slots;
 use crate::gpu::Bytes;
@@ -81,14 +81,15 @@ pub struct Cli {
     #[arg(long, env = "YAS_DRAFT_CARD", requires = "drafter")]
     draft_card: Option<usize>,
 
-    /// How many of a block's drafts a step reads, by one of these rules:
+    /// How many of the drafts a step reads, by one of these rules:
+    ///   tuned     by what steps cost and drafts save, measured while decoding;
     ///   fixed:<n> the first n;
     ///   sure:<chance> those the drafter gives this chance to hit, with all before them;
     ///   gated:<kept>:<chance> as sure while the last 8 steps kept <kept> a step; else 1 in 16.
-    /// Without one the rule is gated:2:0.3, and for Qwen4 the server tunes the drafts itself.
+    /// Without one the rule is tuned, and beside --drafter-out gated:2:0.3.
     #[arg(long, env = "YAS_DRAFTS", requires = "drafter")]
     #[arg(verbatim_doc_comment)]
-    drafts: Option<Verify>,
+    drafts: Option<Rule>,
 
     /// Rests a drafter whose answers keep failing, by <failed answers>:<first wait>:<longest
     /// wait>: after that many failed answers in a row it stops drafting, and tests between
@@ -200,7 +201,7 @@ impl Cli {
 
     /// The rule the drafter's drafts are read by, if one is given.
     #[must_use]
-    pub fn drafts(&self) -> Option<Verify> {
+    pub fn drafts(&self) -> Option<Rule> {
         self.drafts
     }
 

@@ -21,18 +21,20 @@ fn an_expert_bonus_is_a_share_given_without_a_learned_profile() {
     assert_eq!(kind(&learning), ErrorKind::ArgumentConflict);
 }
 
-/// A server with a drafter names no rule unless it is given one, as each model has its own.
+/// A server with a drafter names no rule unless it is given one: which is the default hangs on the
+/// model and on whether a failing drafter is to rest.
 #[test]
-fn a_drafter_reads_by_the_models_rule_unless_given_another() {
+fn a_drafter_reads_by_the_default_rule_unless_given_another() {
     let read = |args: &[&str]| Cli::try_parse_from(args).unwrap().drafts();
     assert_eq!(read(&["yas", "--drafter", "d.gguf"]), None);
     let named = |rule| read(&["yas", "--drafter", "d.gguf", "--drafts", rule]).unwrap();
-    assert_eq!(named("fixed:3"), Verify::Fixed(3));
-    assert_eq!(named("sure:0.5"), Verify::Sure(0.5));
-    let gated = Verify::Gated {
+    assert_eq!(named("tuned"), Rule::Tuned);
+    assert_eq!(named("fixed:3"), Rule::Set(Verify::Fixed(3)));
+    assert_eq!(named("sure:0.5"), Rule::Set(Verify::Sure(0.5)));
+    let gated = Rule::Set(Verify::Gated {
         least: 1.5,
         sure: 0.2,
-    };
+    });
     assert_eq!(named("gated:1.5:0.2"), gated);
 }
 

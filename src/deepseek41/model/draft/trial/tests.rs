@@ -3,6 +3,7 @@ use crate::deepseek41::fixture::Reference;
 use crate::deepseek41::model::Model;
 use crate::deepseek41::model::draft::decode::Ring;
 use crate::deepseek41::model::draft::{DraftCounts, Drafter, Drafting, Verify};
+use crate::payoff::Phase;
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::plan::Readers;
 use proptest::collection::vec;
@@ -111,7 +112,7 @@ fn decoded(
             Pick::Other(token) | Pick::Token(token) => TokenId(token),
         };
         let before = drafting.counts().steps;
-        drafting.next(drafter, model, &mut sequence, token);
+        drafting.next(drafter, model, &mut sequence, token, Phase::Answer);
         if drafting.counts().steps > before {
             for (i, draft) in drafting.ahead().iter().enumerate() {
                 let at = place + 1 + i;

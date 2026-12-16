@@ -5,9 +5,10 @@
 #[cfg(test)]
 mod tests;
 
-use super::decode::Ring;
+use super::decode::{Ring, chances};
 use super::{DraftCounts, DraftMemory, Drafter, Handout, Verify};
 use crate::deepseek41::model::Model;
+use crate::payoff::Plan;
 use crate::tokens::Position;
 
 /// A drafter's drafts after the tokens of a ring, step by step as decoding goes: a step drafts
@@ -98,7 +99,7 @@ impl Trial {
         }
         let last = Position(self.anchor.0 - 1);
         let draft = drafter.draft(model, rows[anchor].token, last, &self.memory);
-        let read = self.verify.drafts(&draft.confidence);
+        let read = Plan::from(self.verify).reads(&chances(&draft.confidence));
         let followed = rows.range(anchor + 1..).map(|row| &row.token);
         let kept = (draft.tokens[..read].iter().zip(followed))
             .take_while(|(draft, token)| draft == token)

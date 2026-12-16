@@ -99,6 +99,30 @@ pub enum Plan {
     Chances { read: f32, make: f32 },
 }
 
+impl From<Verify> for Plan {
+    fn from(verify: Verify) -> Self {
+        match verify {
+            Verify::Fixed(n) => Self::Count(n),
+            Verify::Sure(read) | Verify::Gated { sure: read, .. } => {
+                Self::Chances { read, make: 0.0 }
+            }
+        }
+    }
+}
+
+impl Plan {
+    /// How many of the drafts made with `chances` it reads.
+    #[must_use]
+    pub fn reads(self, chances: &[f32]) -> usize {
+        match self {
+            Self::Count(n) => n.min(chances.len()),
+            Self::Chances { read, .. } => {
+                chances.iter().take_while(|chance| **chance >= read).count()
+            }
+        }
+    }
+}
+
 /// Picks the drafts a conversation's steps read.
 #[derive(Clone, Debug)]
 pub enum Chooser {
@@ -111,8 +135,14 @@ impl From<Rule> for Chooser {
     fn from(rule: Rule) -> Self {
         match rule {
             Rule::Tuned => Self::Tuned(Rc::default()),
-            Rule::Set(verify) => Self::Set(verify, History::default()),
+            Rule::Set(verify) => verify.into(),
         }
+    }
+}
+
+impl From<Verify> for Chooser {
+    fn from(verify: Verify) -> Self {
+        Self::Set(verify, History::default())
     }
 }
 
@@ -121,12 +151,7 @@ impl Chooser {
     pub fn plan(&mut self, phase: Phase) -> Option<Plan> {
         match self {
             Self::Tuned(tuners) => tuners.borrow_mut().of(phase).plan(),
-            Self::Set(verify, history) => history.drafts(*verify).then_some(match *verify {
-                Verify::Fixed(n) => Plan::Count(n),
-                Verify::Sure(read) | Verify::Gated { sure: read, .. } => {
-                    Plan::Chances { read, make: 0.0 }
-                }
-            }),
+            Self::Set(verify, history) => history.drafts(*verify).then_some((*verify).into()),
         }
     }
 

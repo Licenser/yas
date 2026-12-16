@@ -7,6 +7,7 @@ mod tests;
 use crate::deepseek41::model::Model;
 use crate::deepseek41::model::draft::{Drafter, Drafting};
 use crate::gpu::{Gpu, GpuError};
+use crate::payoff::Phase;
 use crate::tokens::{TokenCount, TokenId};
 use std::hash::{DefaultHasher, Hasher};
 use std::time::{Duration, Instant};
@@ -120,7 +121,7 @@ pub fn replay_drafted(
     for &token in answer {
         agreed += u32::from(best(&last) == token);
         let start = Instant::now();
-        last = drafting.next(drafter, model, &mut sequence, token);
+        last = drafting.next(drafter, model, &mut sequence, token, Phase::Answer);
         steps.push(start.elapsed());
     }
     drafting.settle(model, &mut sequence);
@@ -153,7 +154,7 @@ pub fn greedy_drafted(
         let token = best(&logits);
         answer.push(token);
         if answer.len() < count.0 as usize {
-            logits = drafting.next(drafter, model, &mut sequence, token);
+            logits = drafting.next(drafter, model, &mut sequence, token, Phase::Answer);
         }
     }
     drafting.settle(model, &mut sequence);
