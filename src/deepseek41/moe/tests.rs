@@ -1322,8 +1322,8 @@ proptest! {
     }
 }
 
-/// A steered layer runs a single token's picks as its router steers them to the experts on its
-/// GPU, held there or copied ahead, and a chunk's tokens as routed.
+/// A steered layer runs a token's and a step's picks as its router steers them to the experts on
+/// its GPU, held there or copied ahead, and a longer chunk's tokens as routed.
 #[test]
 fn a_steered_layer_runs_the_picks_steered_to_its_gpu() {
     let mut rng = StdRng::seed_from_u64(31);
@@ -1335,8 +1335,9 @@ fn a_steered_layer_runs_the_picks_steered_to_its_gpu() {
     let mut copied = layer();
     let dim = copied.router.project.cols();
     let bonus = ExpertBonus::try_from(1.0).unwrap();
-    let x: Vec<f32> = (0..2 * dim).map(|_| rng.random_range(-1.0..1.0)).collect();
-    // The experts the token picks after its highest are off the GPU, every other on it.
+    let values = (STEP_TOKENS + 1) * dim;
+    let x: Vec<f32> = (0..values).map(|_| rng.random_range(-1.0..1.0)).collect();
+    // The experts the first token picks after its highest are off the GPU, every other on it.
     let off = ids(&copied.router.route(&x[..dim])[0])[KEPT_PICKS..].to_vec();
     let on = |id: ExpertId| !off.contains(&id.0);
     let held = on_gpu_but(layer(), |e| off.contains(&e));
@@ -1350,28 +1351,44 @@ fn a_steered_layer_runs_the_picks_steered_to_its_gpu() {
     let mut memory = CopyMemory::new(&GPU, bytes).unwrap();
     let ahead = copied.streamed(&GPU).filter(|&id| on(id));
     let ahead = copied.prefetch(&GPU, ahead, &mut memory).unwrap();
-    let (token, chunk) = (GPU.upload(&x[..dim]).unwrap(), GPU.upload(&x).unwrap());
-    let logits = held.router.project.apply_on_gpu(&GPU, &token).unwrap();
-    let logits = GPU.download(&logits).unwrap();
-    let steered = held.router.steered(&logits, bonus, on);
-    let plain = held.router.routes(&logits).swap_remove(0);
-    assert_ne!(ids(&steered), ids(&plain), "picks to steer");
-    let mut want = vec![0.0; dim];
-    held.shared.apply(&x[..dim], &[1.0], &mut want);
-    for choice in &steered {
-        let mut output = vec![0.0; dim];
-        held.experts[choice.expert.0].apply(&x[..dim], &[choice.weight], &mut output);
-        for (sum, output) in want.iter_mut().zip(&output) {
-            *sum += output;
+    let chunk = GPU.upload(&x).unwrap();
+    let step = |tokens: usize| {
+        let x = &x[..tokens * dim];
+        let on_gpu = GPU.upload(x).unwrap();
+        let logits = held.router.project.apply_on_gpu(&GPU, &on_gpu).unwrap();
+        let logits = GPU.download(&logits).unwrap();
+        let rows = logits.chunks_exact(held.experts.len());
+        let steered = rows.map(|row| held.router.steered(row, bonus, on));
+        let steered: Vec<Vec<Choice>> = steered.collect();
+        assert_ne!(
+            ids(&steered[0]),
+            ids(&held.router.routes(&logits)[0]),
+            "picks to steer"
+        );
+        let mut want = vec![0.0; x.len()];
+        held.shared.apply(x, &vec![1.0; tokens], &mut want);
+        for ((x, want), choices) in
+            (x.chunks_exact(dim).zip(want.chunks_exact_mut(dim))).zip(&steered)
+        {
+            for choice in choices {
+                let mut output = vec![0.0; dim];
+                held.experts[choice.expert.0].apply(x, &[choice.weight], &mut output);
+                for (sum, output) in want.iter_mut().zip(&output) {
+                    *sum += output;
+                }
+            }
         }
-    }
-    let mut sorted: Vec<Picked> = (steered.iter().map(|choice| choice.expert))
-        .map(|expert| Picked {
-            expert,
-            tokens: Picks(1),
-        })
-        .collect();
-    sorted.sort_unstable_by_key(|picked| picked.expert);
+        let picks = picks(&steered, held.experts.len());
+        let picked: Vec<Picked> = (picks.chunk_by(|a, b| a.0 == b.0))
+            .map(|group| Picked {
+                expert: group[0].0,
+                tokens: Picks(u32::try_from(group.len()).unwrap()),
+            })
+            .collect();
+        (on_gpu, picked, want)
+    };
+    let steps = [1, 2, STEP_TOKENS].map(|tokens| (tokens, step(tokens)));
+    let held = on_gpu_but(layer(), |e| off.contains(&e));
     for (mut moe, ahead, what) in [(held, None, "held"), (copied, Some(&ahead), "copied")] {
         let streamed = || {
             let routed = None;
@@ -1379,9 +1396,12 @@ fn a_steered_layer_runs_the_picks_steered_to_its_gpu() {
         };
         let (_, unsteered) = moe.apply_on_gpu(&KERNELS, &chunk, streamed()).unwrap();
         moe.steer(Some(bonus));
-        let (got, picked) = moe.apply_on_gpu(&KERNELS, &token, streamed()).unwrap();
-        assert_eq!(picked, sorted, "{what}");
-        assert_close(&GPU.download(&got).unwrap(), &want, 1e-5, what);
+        for (tokens, (x, picks, want)) in &steps {
+            let what = format!("{what}, {tokens} tokens");
+            let (got, picked) = moe.apply_on_gpu(&KERNELS, x, streamed()).unwrap();
+            assert_eq!(&picked, picks, "{what}");
+            assert_close(&GPU.download(&got).unwrap(), want, 1e-5, &what);
+        }
         let (_, chunked) = moe.apply_on_gpu(&KERNELS, &chunk, streamed()).unwrap();
         assert_eq!(chunked, unsteered, "{what}: a chunk's picks");
     }

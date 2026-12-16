@@ -1679,7 +1679,7 @@ impl<'a> Model<'a> {
         self.head.rows()
     }
 
-    /// Steers each single token's picks, in every layer, to the experts on its GPU by `bonus`.
+    /// Steers the picks of each step's tokens, in every layer, to the experts on its GPU by `bonus`.
     pub fn steer(&mut self, bonus: Option<ExpertBonus>) {
         for block in &mut self.blocks {
             block.moe.steer(bonus);

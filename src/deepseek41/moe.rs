@@ -195,7 +195,7 @@ pub struct Moe<'a> {
     picked: Vec<AtomicU32>,
     /// Each expert's picks taken so far.
     taken: Vec<AtomicU64>,
-    /// The bonus that steers a single token's picks to the experts on its GPU, if any.
+    /// The bonus that steers a step's picks to the experts on its GPU, if any.
     bonus: Option<ExpertBonus>,
 }
 
@@ -709,7 +709,7 @@ impl Routes<'_> {
     }
 }
 
-/// A pass's routes on their way from the GPU, or a single token's logits to steer on the host.
+/// A pass's routes on their way from the GPU, or a step's logits to steer on the host.
 enum Routing<'g> {
     Picked(Routes<'g>),
     Steered(Download<'g, f32>, ExpertBonus),
@@ -1005,7 +1005,7 @@ impl<'a> Moe<'a> {
         }
     }
 
-    /// Steers each single token's picks to the experts on its GPU by `bonus`.
+    /// Steers the picks of each step's tokens to the experts on its GPU by `bonus`.
     pub fn steer(&mut self, bonus: Option<ExpertBonus>) {
         self.bonus = bonus;
     }
@@ -1063,21 +1063,21 @@ impl<'a> Moe<'a> {
         picks
     }
 
-    /// Queues the routes of the `tokens` tokens of `logits` on the GPU of `kernels`; a single
-    /// token under a bonus is picked on the host, which knows the experts on the GPU.
+    /// Queues the routes of the `tokens` tokens of `logits` on the GPU of `kernels`; a step under a
+    /// bonus is picked on the host, which knows the experts on the GPU.
     fn routing<'g>(
         &self,
         kernels: &Kernels<'g>,
         logits: &CudaSlice<f32>,
         tokens: usize,
     ) -> Result<Routing<'g>, GpuError> {
-        Ok(match self.bonus.filter(|_| tokens == 1) {
+        Ok(match self.bonus.filter(|_| tokens <= STEP_TOKENS) {
             Some(bonus) => Routing::Steered(kernels.gpu.queue_download(logits)?, bonus),
             None => Routing::Picked(self.router.routes_on_gpu(kernels, logits)?),
         })
     }
 
-    /// Each token's choices of `routing`, once it is back; a steered token's bonus goes to the
+    /// Each token's choices of `routing`, once it is back; a steered step's bonus goes to the
     /// experts `gpu` runs, held there or copied ahead in `streamed`.
     fn choices(
         &self,
@@ -1092,7 +1092,11 @@ impl<'a> Moe<'a> {
                     let copy = streamed.and_then(|streamed| streamed.ahead.experts[id.0].as_ref());
                     copy.unwrap_or(&self.experts[id.0]).is_on(gpu)
                 };
-                Ok(vec![self.router.steered(&logits.values()?, bonus, held)])
+                let logits = logits.values()?;
+                let rows = logits.chunks_exact(self.experts.len());
+                Ok(rows
+                    .map(|row| self.router.steered(row, bonus, held))
+                    .collect())
             }
         }
     }
