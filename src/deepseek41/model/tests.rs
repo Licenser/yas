@@ -1,6 +1,6 @@
 use super::{
-    Block, ExpertPlace, Held, LEAST_KEPT, LENT_AHEAD, LOCKED_PER_TABLE_BYTE, MARKS, MISSES_WITHIN,
-    Model, Move, PREFETCH_TOKENS, Place, Recency, Rows, Sequence, Share, Taps, even_pass_tokens,
+    Block, ExpertPlace, HALVED_OVER, Heats, Held, LEAST_KEPT, LENT_AHEAD, LOCKED_PER_TABLE_BYTE,
+    MARKS, Model, Move, PREFETCH_TOKENS, Place, Rows, Sequence, Share, Taps, even_pass_tokens,
     fits, hottest, kept, moves, pass_bytes, pass_tokens, placement, plan_dense, plan_experts,
     ranked, reaching, room, sequence_tokens, shares, unused,
 };
@@ -18,7 +18,7 @@ use crate::weights::Weights;
 use crate::weights::plan::{Placed, Plan, Planned, Readers};
 use proptest::collection::{btree_set, vec};
 use proptest::prelude::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 /// The reference's tokens.
@@ -1250,89 +1250,62 @@ proptest! {
         }
     }
 
-    /// A pick of an expert not kept takes the place of a kept copy only when several tokens picked
-    /// it or it missed within [`MISSES_WITHIN`] passes before, and then of the least recently used
-    /// copy of its sizes; the copies kept stay as many.
+    /// A picked expert not kept takes the place of the coldest copy in use of its sizes, by the
+    /// picks each got, halved every [`HALVED_OVER`] passes since, and only of a colder one; the
+    /// copies kept stay as many.
     #[test]
-    fn missed_experts_take_the_place_of_the_least_recently_used_copy_of_their_sizes(
+    fn hotter_experts_take_the_place_of_the_coldest_copy_of_their_sizes(
+        shares in vec(vec(0.0_f64..0.05, 10), 3),
         passes in vec(vec((0_usize..3, 0_usize..10, 1_u32..4), 0..6), 1..80),
     ) {
         let sizes = |(layer, _): (usize, ExpertId)| [Bytes(1 + layer % 2), Bytes(2), Bytes(3)];
-        // Each layer's first four experts are kept, the first hottest.
-        let hottest: Vec<(usize, ExpertId)> =
-            (0..4).flat_map(|e| (0..3).map(move |layer| (layer, ExpertId(e)))).collect();
-        let mut recency = Recency::new(hottest.iter().map(|&k| (k, sizes(k))));
-        let mut used: HashMap<(usize, ExpertId), i64> =
-            (hottest.iter().zip(0_i64..)).map(|(&k, i)| (k, -i)).collect();
-        let (mut arriving, mut missed) = (Vec::new(), HashMap::new());
-        for (pass, picks) in (1_i64..).zip(passes) {
-            recency.next();
+        let every = || (0..3).flat_map(|layer| (0..10).map(move |e| (layer, ExpertId(e))));
+        let each = 6;
+        let mut kept: BTreeSet<(usize, ExpertId)> = every().filter(|(_, e)| e.0 < 4).collect();
+        let count = kept.len();
+        let mut heats = Heats::new(&shares, Picks(each), kept.iter().map(|&k| (k, sizes(k))));
+        let halved = (-1.0 / HALVED_OVER).exp2();
+        let steady = |(layer, e): (usize, ExpertId)| {
+            shares[layer][e.0] * f64::from(each) / (1.0 - halved)
+        };
+        let mut weights: BTreeMap<(usize, ExpertId), f64> =
+            every().map(|expert| (expert, steady(expert))).collect();
+        let mut arriving = Vec::new();
+        for picks in passes {
+            heats.next();
+            for weight in weights.values_mut() {
+                *weight *= halved;
+            }
             for expert in arriving.drain(..) {
-                recency.arrived(expert);
-                used.insert(expert, pass);
+                heats.arrived(expert);
+                kept.insert(expert);
             }
             let picks: BTreeMap<(usize, ExpertId), u32> =
                 picks.into_iter().map(|(layer, e, tokens)| ((layer, ExpertId(e)), tokens)).collect();
             for (expert, tokens) in picks {
-                let wanted = recency.picked(expert, Picks(tokens));
-                let taken = wanted.and_then(|_| recency.place(expert, sizes(expert)));
-                if let Some(at) = used.get_mut(&expert) {
-                    *at = pass;
-                    prop_assert_eq!(taken, None);
+                *weights.get_mut(&expert).unwrap() += f64::from(tokens);
+                let wanted = heats.picked(expert, Picks(tokens));
+                let copied = kept.contains(&expert) || arriving.contains(&expert);
+                prop_assert_eq!(wanted.is_none(), copied);
+                if wanted.is_none() {
                     continue;
                 }
-                if arriving.contains(&expert) {
-                    prop_assert_eq!(taken, None);
-                    continue;
-                }
-                let within = i64::from(MISSES_WITHIN);
-                let again = missed.insert(expert, pass).is_some_and(|last| pass - last <= within);
-                let again = again || tokens > 1;
-                let oldest = (used.iter())
-                    .filter(|&(&k, _)| sizes(k) == sizes(expert))
-                    .map(|(_, &at)| at)
-                    .min();
-                match taken {
-                    Some(copy) => {
-                        prop_assert!(again);
-                        prop_assert_eq!(sizes(copy), sizes(expert));
-                        prop_assert_eq!(used.remove(&copy), oldest);
-                        arriving.push(expert);
-                    }
-                    None => prop_assert!(!again || oldest.is_none()),
+                let coldest = (kept.iter().filter(|&&copy| sizes(copy) == sizes(expert)))
+                    .map(|copy| weights[copy])
+                    .min_by(f64::total_cmp);
+                let near = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.max(b);
+                if let Some(copy) = heats.place(expert, sizes(expert)) {
+                    prop_assert!(kept.remove(&copy));
+                    prop_assert_eq!(sizes(copy), sizes(expert));
+                    prop_assert!(near(weights[&copy], coldest.unwrap()));
+                    prop_assert!(weights[&copy] <= weights[&expert] * (1.0 + 1e-9));
+                    arriving.push(expert);
+                } else {
+                    let least = weights[&expert] * (1.0 - 1e-9);
+                    prop_assert!(coldest.is_none_or(|c| c >= least));
                 }
             }
-            prop_assert_eq!(used.len() + arriving.len(), hottest.len());
-        }
-    }
-
-    /// Of two experts that miss, the one whose picks are more or later, all else the same, weighs
-    /// more.
-    #[test]
-    fn experts_picked_more_or_later_weigh_more(
-        picks in vec(0_u32..8, 1..40),
-        at in any::<prop::sample::Index>(),
-    ) {
-        let weight = |picks: &[u32]| {
-            let mut recency = Recency::new([]);
-            let mut weight = 0.0;
-            for &tokens in picks.iter().chain([&2]) {
-                recency.next();
-                if tokens > 0 {
-                    weight = recency.picked((0, ExpertId(0)), Picks(tokens)).unwrap_or(0.0);
-                }
-            }
-            weight
-        };
-        let at = at.index(picks.len());
-        let mut more = picks.clone();
-        more[at] += 1;
-        prop_assert!(weight(&more) > weight(&picks));
-        if at + 1 < picks.len() && picks[at] > 0 {
-            let mut later = picks.clone();
-            later[at] -= 1;
-            later[at + 1] += 1;
-            prop_assert!(weight(&later) > weight(&picks));
+            prop_assert_eq!(kept.len() + arriving.len(), count);
         }
     }
 }
@@ -1367,7 +1340,7 @@ fn passes_of_a_few_tokens_replace_kept_copies() {
     let kept = || -> BTreeSet<(usize, ExpertId)> {
         let copies = model.on_gpu.as_ref().unwrap().copies.lock().unwrap();
         let kept = copies.kept.as_ref().expect("kept copies");
-        kept.recency.kept.keys().copied().collect()
+        kept.heats.kept.keys().copied().collect()
     };
     // The first pass starts the copies, which later passes replace.
     logits(&model, &tokens[..4], &[4]);

@@ -34,7 +34,7 @@ use crate::weights::Weights;
 use crate::weights::plan::{Plan, Planned, Reading};
 use cudarc::driver::CudaSlice;
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -125,15 +125,15 @@ impl Copies<'_> {
 }
 
 /// Copies of the hottest streamed experts, in the memory a long pass copies into, which the short
-/// passes run from until the next long one; experts that miss again take the places of the least
-/// recently used.
+/// passes run from until the next long one; hotter experts that miss take the places of the
+/// coldest.
 #[derive(Debug)]
 struct Kept<'a> {
     /// Each layer's copies.
     layers: Vec<Prefetched<'a>>,
     /// Reached once the copies are done.
     copied: Marker,
-    recency: Recency,
+    heats: Heats,
     wanted: Vec<Wanted>,
     arriving: Vec<Arriving<'a>>,
 }
@@ -144,8 +144,7 @@ struct Wanted {
     expert: (usize, ExpertId),
     /// The sizes of its matrices.
     sizes: [Bytes; 3],
-    /// Its picks, the later ones weighing more.
-    weight: f64,
+    heat: Heat,
 }
 
 /// The most experts on their way over kept copies that a pass of several tokens adds to: more hold
@@ -163,7 +162,7 @@ struct Arriving<'a> {
 impl<'a> Kept<'a> {
     /// Starts a pass of a few tokens: the copies done going over kept copies take their places.
     fn next(&mut self) -> Result<(), GpuError> {
-        self.recency.next();
+        self.heats.next();
         self.wanted.clear();
         let mut waiting = Vec::new();
         for arriving in mem::take(&mut self.arriving) {
@@ -173,16 +172,16 @@ impl<'a> Kept<'a> {
             }
             for (expert, copy) in arriving.copies {
                 self.layers[expert.0].put(expert.1, copy);
-                self.recency.arrived(expert);
+                self.heats.arrived(expert);
             }
         }
         self.arriving = waiting;
         Ok(())
     }
 
-    /// Takes in what layer `layer` of `blocks` `picked` in a pass of `tokens`: the copies kept as
-    /// used, the others as missed. Those that missed again go over kept copies, a single token's,
-    /// which are few, while the next layers run, several tokens' after the last layer.
+    /// Takes in what layer `layer` of `blocks` `picked` in a pass of `tokens`. Those that missed go
+    /// over colder kept copies, a single token's, which are few, while the next layers run, several
+    /// tokens' after the last layer.
     fn learn(
         &mut self,
         gpu: &'a Gpu,
@@ -196,11 +195,11 @@ impl<'a> Kept<'a> {
                 continue;
             };
             let expert = (layer, expert);
-            if let Some(weight) = self.recency.picked(expert, tokens) {
+            if let Some(heat) = self.heats.picked(expert, tokens) {
                 self.wanted.push(Wanted {
                     expert,
                     sizes,
-                    weight,
+                    heat,
                 });
             }
         }
@@ -211,18 +210,18 @@ impl<'a> Kept<'a> {
         }
     }
 
-    /// Copies the experts of `blocks` wanted so far, the weightiest first, over the least recently
-    /// used kept copies of their sizes, until `most` are on their way.
+    /// Copies the experts of `blocks` wanted so far, the hottest first, over the coldest kept
+    /// copies of their sizes, where those are colder, until `most` are on their way.
     fn promote(&mut self, gpu: &'a Gpu, blocks: &[Block], most: usize) -> Result<(), GpuError> {
         let arriving: usize = self.arriving.iter().map(|a| a.copies.len()).sum();
         let mut wanted = mem::take(&mut self.wanted);
-        wanted.sort_by(|a, b| b.weight.total_cmp(&a.weight));
+        wanted.sort_by(|a, b| b.heat.0.total_cmp(&a.heat.0));
         let mut copies = Vec::new();
         for Wanted { expert, sizes, .. } in wanted {
             if arriving + copies.len() >= most {
                 break;
             }
-            let Some(place) = self.recency.place(expert, sizes) else {
+            let Some(place) = self.heats.place(expert, sizes) else {
                 continue;
             };
             let old = self.layers[place.0].take(place.1).expect("a kept copy");
@@ -239,35 +238,68 @@ impl<'a> Kept<'a> {
     }
 }
 
-/// Passes of a few tokens within which an expert's second miss copies it over a kept copy, and
-/// over which the weight of its picks halves.
-const MISSES_WITHIN: u16 = 16;
+/// Passes of a few tokens over which the weight of an expert's picks halves.
+const HALVED_OVER: f64 = 32.0;
 
-/// For each kept copy, the pass of a few tokens it was last used in, none while it goes over, and
-/// the sizes of its matrices; for each other expert, the pass it last missed in and the weight of
-/// its picks then.
-#[derive(Debug)]
-struct Recency {
-    pass: u64,
-    kept: BTreeMap<(usize, ExpertId), (Option<u64>, [Bytes; 3])>,
-    missed: HashMap<(usize, ExpertId), (u64, f64)>,
+/// The weight of an expert's picks, the later ones weighing more: its logarithm to base 2, as if
+/// weighed in pass 0, so heats noted in different passes compare.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+struct Heat(f64);
+
+impl Heat {
+    /// That of an expert with `picks` in every pass before pass 0.
+    fn steady(picks: f64) -> Self {
+        Self((picks / (1.0 - (-1.0 / HALVED_OVER).exp2())).log2())
+    }
+
+    /// This heat with the picks of `tokens` tokens in `pass` added.
+    fn picked(self, tokens: Picks, pass: u32) -> Self {
+        let halvings = f64::from(pass) / HALVED_OVER;
+        Self(((self.0 - halvings).exp2() + f64::from(tokens.0)).log2() + halvings)
+    }
 }
 
-impl Recency {
-    /// For copies of `kept`, hottest first, beside the sizes of their matrices: the coldest is the
-    /// least recently used.
-    fn new(kept: impl IntoIterator<Item = ((usize, ExpertId), [Bytes; 3])>) -> Self {
-        let kept: Vec<_> = kept.into_iter().collect();
-        let pass = u64::try_from(kept.len()).expect("copies fit in u64");
-        let used = (0..pass).rev().map(Some);
-        let kept = (kept.into_iter().zip(used))
-            .map(|((expert, sizes), used)| (expert, (used, sizes)))
-            .collect();
+/// A kept copy: whether it is still going over, and the sizes of its matrices.
+#[derive(Clone, Copy, Debug)]
+struct Copied {
+    arriving: bool,
+    sizes: [Bytes; 3],
+}
+
+/// The heat of each layer's experts as of the running pass of a few tokens, and the kept copies.
+#[derive(Debug)]
+struct Heats {
+    pass: u32,
+    experts: Vec<Vec<Heat>>,
+    kept: BTreeMap<(usize, ExpertId), Copied>,
+}
+
+impl Heats {
+    /// For copies of `kept`, beside the sizes of their matrices, in layers whose experts got
+    /// `shares` of the picks so far, `each` by a token.
+    fn new(
+        shares: &[Vec<f64>],
+        each: Picks,
+        kept: impl IntoIterator<Item = ((usize, ExpertId), [Bytes; 3])>,
+    ) -> Self {
+        let heat = |share: &f64| Heat::steady(share * f64::from(each.0));
+        let copied = |sizes| Copied {
+            arriving: false,
+            sizes,
+        };
         Self {
-            pass,
-            kept,
-            missed: HashMap::new(),
+            pass: 0,
+            experts: (shares.iter())
+                .map(|layer| layer.iter().map(heat).collect())
+                .collect(),
+            kept: (kept.into_iter())
+                .map(|(expert, sizes)| (expert, copied(sizes)))
+                .collect(),
         }
+    }
+
+    fn heat(&self, (layer, expert): (usize, ExpertId)) -> Heat {
+        self.experts[layer][expert.0]
     }
 
     /// Starts the next pass.
@@ -275,45 +307,34 @@ impl Recency {
         self.pass += 1;
     }
 
-    /// Notes the picks of `expert` by `tokens` tokens of the pass: a kept copy as used, another as
-    /// missed; gives the weight of a missed one's picks when several tokens picked it or it missed
-    /// within [`MISSES_WITHIN`] passes before.
-    fn picked(&mut self, expert: (usize, ExpertId), tokens: Picks) -> Option<f64> {
-        if let Some((used, _)) = self.kept.get_mut(&expert) {
-            if let Some(used) = used {
-                *used = self.pass;
-            }
-            return None;
-        }
-        let (since, before) = match self.missed.get(&expert) {
-            Some(&(last, weight)) => {
-                let since = u32::try_from(self.pass - last).unwrap_or(u32::MAX);
-                let halved = f64::from(since) / f64::from(MISSES_WITHIN);
-                (since, weight * (-halved).exp2())
-            }
-            None => (u32::MAX, 0.0),
-        };
-        let weight = before + f64::from(tokens.0);
-        self.missed.insert(expert, (self.pass, weight));
-        (tokens.0 > 1 || since <= u32::from(MISSES_WITHIN)).then_some(weight)
+    /// Notes the picks of `expert` by `tokens` tokens of the pass; gives its heat when no copy of
+    /// it is kept.
+    fn picked(&mut self, expert: (usize, ExpertId), tokens: Picks) -> Option<Heat> {
+        let heat = self.heat(expert).picked(tokens, self.pass);
+        self.experts[expert.0][expert.1.0] = heat;
+        (!self.kept.contains_key(&expert)).then_some(heat)
     }
 
-    /// Gives `expert`, of matrices of `sizes`, the place of the least recently used copy of those
-    /// sizes, which it lets go of; none while no copy of them is in use.
+    /// Gives `expert`, of matrices of `sizes`, the place of the coldest copy of those sizes in use,
+    /// which it lets go of; none where that is as hot.
     fn place(&mut self, expert: (usize, ExpertId), sizes: [Bytes; 3]) -> Option<(usize, ExpertId)> {
-        let (&copy, _) = (self.kept.iter())
-            .filter(|(_, (_, held))| *held == sizes)
-            .filter_map(|(copy, (used, _))| Some((copy, (*used)?)))
-            .min_by_key(|&(_, used)| used)?;
-        self.kept.remove(&copy);
-        self.kept.insert(expert, (None, sizes));
-        Some(copy)
+        let (coldest, heat) = (self.kept.iter())
+            .filter(|(_, copy)| !copy.arriving && copy.sizes == sizes)
+            .map(|(&copy, _)| (copy, self.heat(copy)))
+            .min_by(|(_, a), (_, b)| a.0.total_cmp(&b.0))?;
+        if heat >= self.heat(expert) {
+            return None;
+        }
+        self.kept.remove(&coldest);
+        let arriving = true;
+        self.kept.insert(expert, Copied { arriving, sizes });
+        Some(coldest)
     }
 
     /// Puts in use the copy of `expert` that took a kept copy's place.
     fn arrived(&mut self, expert: (usize, ExpertId)) {
-        if let Some((used, _)) = self.kept.get_mut(&expert) {
-            *used = Some(self.pass);
+        if let Some(copy) = self.kept.get_mut(&expert) {
+            copy.arriving = false;
         }
     }
 }
@@ -1313,7 +1334,7 @@ impl<'a> Model<'a> {
         gpu: &'a Gpu,
         memories: Vec<&mut CopyMemory>,
     ) -> Result<Option<Kept<'a>>, GpuError> {
-        let Some(hottest) = &self.hottest else {
+        let (Some(hottest), Some(shares)) = (&self.hottest, &self.shares) else {
             return Ok(None);
         };
         let sizes = |layer: usize, id| self.blocks[layer].moe.streamed_sizes(gpu, id);
@@ -1347,11 +1368,12 @@ impl<'a> Model<'a> {
         let held = (hottest.into_iter())
             .filter(|&(layer, id)| layers[layer].holds(id))
             .filter_map(|(layer, id)| Some(((layer, id), sizes(layer, id)?)));
-        let recency = Recency::new(held);
+        let each = Picks(u32::try_from(self.config.moe.used).expect("picks fit in u32"));
+        let heats = Heats::new(shares, each, held);
         Ok(Some(Kept {
             layers,
             copied: gpu.mark_copies()?,
-            recency,
+            heats,
             wanted: Vec::new(),
             arriving: Vec::new(),
         }))
