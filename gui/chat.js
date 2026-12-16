@@ -4,6 +4,8 @@ import { KEY, Refused, Server } from "./server.js";
 
 // The pause between two translations of an answer that is still being written, in milliseconds.
 const PAUSE = 150;
+// Where the browser keeps the thinking budget between visits.
+const BUDGET = "yas-thinking-budget";
 
 const list = document.getElementById("messages");
 const notice = document.getElementById("notice");
@@ -12,6 +14,7 @@ const keyForm = document.getElementById("key");
 const keyText = document.getElementById("key-text");
 const composer = document.getElementById("composer");
 const entry = document.getElementById("entry");
+const budget = document.getElementById("budget");
 const send = document.getElementById("send");
 const stop = document.getElementById("stop");
 const fresh = document.getElementById("new");
@@ -160,7 +163,7 @@ async function ask() {
   let timings = null;
   let finish = null;
   try {
-    for await (const event of server.answer(talk, control.signal)) {
+    for await (const event of server.answer(talk, Number(budget.value), control.signal)) {
       if (event.thought) answer.thought += event.thought;
       if (event.text) answer.content += event.text;
       if (event.finish) finish = event.finish;
@@ -200,6 +203,10 @@ entry.addEventListener("keydown", (event) => {
     composer.requestSubmit();
   }
 });
+budget.value = localStorage.getItem(BUDGET) ?? "";
+// A kept budget the menu does not offer selects nothing.
+if (budget.selectedIndex === -1) budget.value = "";
+budget.addEventListener("change", () => localStorage.setItem(BUDGET, budget.value));
 stop.addEventListener("click", () => end?.());
 fresh.addEventListener("click", () => {
   end?.();

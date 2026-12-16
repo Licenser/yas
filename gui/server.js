@@ -64,9 +64,14 @@ export class Server {
   }
 
   // The answer to `messages` as it is written: its reasoning and texts, then how it ended and what
-  // it took.
-  async *answer(messages, signal) {
+  // it took. The model reasons for up to `budget` tokens, -1 for any number, or not at all when
+  // there is none.
+  async *answer(messages, budget, signal) {
     const body = { messages, stream: true, stream_options: { include_usage: true } };
+    if (budget) {
+      body.chat_template_kwargs = { enable_thinking: true };
+      body.reasoning_budget_tokens = budget;
+    }
     const response = await this.ask("/v1/chat/completions", body, signal);
     for await (const data of events(response.body)) {
       if (data === "[DONE]") return;

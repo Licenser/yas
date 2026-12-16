@@ -138,6 +138,7 @@ main {
 
 button,
 input,
+select,
 textarea {
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -149,6 +150,12 @@ textarea {
 button {
   height: 40px;
   padding: 0 14px;
+  cursor: pointer;
+}
+
+select {
+  height: 40px;
+  padding: 0 8px;
   cursor: pointer;
 }
 
@@ -263,6 +270,21 @@ button[type="submit"] {
   max-height: 40vh;
   padding: 8px 12px;
   resize: none;
+}
+
+/* On a narrow screen the entry takes a line of its own above the menu and the buttons. */
+@media (max-width: 640px) {
+  .composer {
+    flex-wrap: wrap;
+  }
+
+  .composer textarea {
+    flex-basis: 100%;
+  }
+
+  .composer select {
+    flex: 1;
+  }
 }
 
 /* An answer: the server's HTML of its markdown. */
