@@ -39,6 +39,21 @@ pub struct Temperature(f32);
 #[serde(try_from = "f32")]
 pub struct TopP(f32);
 
+/// How many of the likeliest tokens to sample from; 0 for every token, -1 in a request too.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "i64")]
+pub struct TopK(pub u32);
+
+/// A negative `top_k` other than -1.
+#[derive(Debug, thiserror::Error)]
+#[error("`top_k` must be -1 or more, got {0}")]
+pub struct NegativeTopK(i64);
+
+/// The least probability a sampled token has, as a share of the likeliest one's, from 0 to 1.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
+#[serde(try_from = "f32")]
+pub struct MinP(f32);
+
 /// A sampling value outside its range.
 #[derive(Debug, thiserror::Error)]
 #[error("`{name}` must be between {min} and {max}, got {value}")]
@@ -109,6 +124,35 @@ impl TopP {
     }
 }
 
+impl TryFrom<i64> for TopK {
+    type Error = NegativeTopK;
+
+    fn try_from(count: i64) -> Result<Self, Self::Error> {
+        match count {
+            -1 => Ok(Self(0)),
+            // No vocabulary holds more tokens than `u32::MAX`.
+            0.. => Ok(Self(u32::try_from(count).unwrap_or(u32::MAX))),
+            _ => Err(NegativeTopK(count)),
+        }
+    }
+}
+
+impl TryFrom<f32> for MinP {
+    type Error = OutOfRange;
+
+    fn try_from(value: f32) -> Result<Self, Self::Error> {
+        in_range("min_p", value, 0.0, 1.0).map(Self)
+    }
+}
+
+impl MinP {
+    /// The share as a number.
+    #[must_use]
+    pub fn get(self) -> f32 {
+        self.0
+    }
+}
+
 /// The body of `POST /v1/chat/completions`. Other fields, `model` among them, are skipped: yas
 /// answers with the model it has loaded.
 #[derive(Debug, Deserialize)]
@@ -121,6 +165,8 @@ pub struct ChatCompletionRequest {
     pub max_completion_tokens: Option<TokenCount>,
     pub temperature: Option<Temperature>,
     pub top_p: Option<TopP>,
+    pub top_k: Option<TopK>,
+    pub min_p: Option<MinP>,
     pub stop: Option<Stop>,
     pub seed: Option<Seed>,
     pub chat_template_kwargs: Option<TemplateKwargs>,

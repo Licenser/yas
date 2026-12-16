@@ -298,6 +298,27 @@ fn without_settings_tokens_are_drawn_from_the_whole_distribution() {
     assert_ne!(run(&settings, &script, 100, true).text(), text);
 }
 
+/// What a request asks of the sampler decides the tokens fed after the prompt, where the model's
+/// likeliest is token 3 each time and its others are equal.
+#[test]
+fn a_requests_settings_reach_the_sampler() {
+    for (asked, picks) in [
+        (json!({}), [3, 3]),
+        (json!({"temperature": 1, "top_k": 1}), [3, 3]),
+        (json!({"temperature": 1, "min_p": 0.9}), [3, 3]),
+    ] {
+        let mut extra = json!({"max_tokens": 3, "seed": 1});
+        let asked = asked.as_object().unwrap().clone();
+        extra.as_object_mut().unwrap().extend(asked);
+        let run = run(&extra, &[3; 3], 100, true);
+        assert_eq!(
+            run.fed[1..],
+            picks.map(|token| vec![TokenId(token)]),
+            "{extra}"
+        );
+    }
+}
+
 #[test]
 fn the_answer_ends_where_the_context_does() {
     let script = ids("Hello world, and so on and on and on");

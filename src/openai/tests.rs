@@ -1,9 +1,9 @@
 use super::{
     Arguments, AssistantMessage, ChatCompletion, ChatCompletionChunk, ChatCompletionRequest,
     Choice, ChoiceIndex, ChunkChoice, CompletionId, Content, ContentPart, Delta, ErrorBody,
-    ErrorKind, ErrorResponse, FinishReason, Function, FunctionCall, Message, Model, ModelId,
+    ErrorKind, ErrorResponse, FinishReason, Function, FunctionCall, Message, MinP, Model, ModelId,
     ModelList, Role, Seed, Stop, StreamOptions, Temperature, Thinking, Tool, ToolCall, ToolCallId,
-    TopP, UnixSeconds, Usage,
+    TopK, TopP, UnixSeconds, Usage,
 };
 use crate::tokens::TokenCount;
 use proptest::collection::vec;
@@ -208,6 +208,10 @@ fn out_of_range() -> impl Strategy<Value = (&'static str, f32)> {
         (1.0_f32..1e30)
             .prop_filter("above 1", |value| *value > 1.0)
             .prop_map(|value| ("top_p", value)),
+        (-1e30_f32..0.0).prop_map(|value| ("min_p", value)),
+        (1.0_f32..1e30)
+            .prop_filter("above 1", |value| *value > 1.0)
+            .prop_map(|value| ("min_p", value)),
     ]
 }
 
@@ -223,6 +227,21 @@ fn called_with(arguments: &str) -> Result<ChatCompletionRequest, serde_json::Err
 fn a_call_without_arguments_may_write_them_empty() {
     let call = |arguments| called_with(arguments).unwrap().messages;
     assert_eq!(call(""), call("{}"));
+}
+
+/// vLLM's clients write -1 for every token, others 0.
+#[test]
+fn a_top_k_of_minus_one_is_every_token() {
+    let read = |top_k: i64| {
+        serde_json::from_value::<ChatCompletionRequest>(json!({"messages": [], "top_k": top_k}))
+    };
+    for (written, kept) in [(-1, 0), (0, 0), (40, 40), (i64::MAX, u32::MAX)] {
+        assert_eq!(read(written).unwrap().top_k, Some(TopK(kept)), "{written}");
+    }
+    for negative in [-2, i64::MIN] {
+        let refused = read(negative).unwrap_err().to_string();
+        assert!(refused.contains("`top_k`"), "{refused}");
+    }
 }
 
 #[test]
@@ -347,6 +366,18 @@ proptest! {
         prop_assert_eq!(request.seed, seed.map(Seed));
     }
 
+    /// The settings OpenAI's API lacks are read as written, a null as an absent one.
+    #[test]
+    fn further_sampling_settings_read_as_written(
+        top_k in option::of(any::<u32>()),
+        min_p in option::of(0.0_f32..=1.0),
+    ) {
+        let body = json!({"messages": [], "top_k": top_k, "min_p": min_p});
+        let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        prop_assert_eq!(request.top_k, top_k.map(TopK));
+        prop_assert_eq!(request.min_p, min_p.map(MinP));
+    }
+
     #[test]
     fn sampling_values_out_of_range_are_refused_by_name((field, value) in out_of_range()) {
         let mut body = Map::new();
@@ -368,6 +399,14 @@ proptest! {
     fn top_p_is_a_value_from_0_to_1(value in proptest::num::f32::ANY) {
         match TopP::try_from(value) {
             Ok(top_p) => prop_assert!(top_p.get() >= 0.0 && top_p.get() <= 1.0),
+            Err(_) => prop_assert!(value.is_nan() || value < 0.0 || value > 1.0),
+        }
+    }
+
+    #[test]
+    fn min_p_is_a_value_from_0_to_1(value in proptest::num::f32::ANY) {
+        match MinP::try_from(value) {
+            Ok(min_p) => prop_assert!(min_p.get() >= 0.0 && min_p.get() <= 1.0),
             Err(_) => prop_assert!(value.is_nan() || value < 0.0 || value > 1.0),
         }
     }

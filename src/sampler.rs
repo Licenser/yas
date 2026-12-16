@@ -1,7 +1,7 @@
 //! Picks the next token from a model's logits: the likeliest at temperature 0, else a draw from
-//! the tempered softmax, cut to the top-p nucleus.
+//! the tempered softmax, cut to the likeliest tokens as the request asks.
 
-use crate::openai::{ChatCompletionRequest, Seed, Temperature, TopP};
+use crate::openai::{ChatCompletionRequest, MinP, Seed, Temperature, TopK, TopP};
 use crate::tokens::TokenId;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -27,6 +27,8 @@ fn light_weight() -> f64 {
 pub struct Settings {
     pub temperature: Temperature,
     pub top_p: TopP,
+    pub top_k: TopK,
+    pub min_p: MinP,
     /// The sequence the draws follow, a fresh one without it.
     pub seed: Option<Seed>,
 }
@@ -37,15 +39,28 @@ impl From<&ChatCompletionRequest> for Settings {
         Self {
             temperature: request.temperature.unwrap_or_default(),
             top_p: request.top_p.unwrap_or_default(),
+            top_k: request.top_k.unwrap_or_default(),
+            min_p: request.min_p.unwrap_or_default(),
             seed: request.seed,
         }
     }
 }
 
+/// The tokens a draw is made among, each cut made in what the one before it left.
+#[derive(Clone, Copy, Debug)]
+struct Cuts {
+    /// Keeps this many of the likeliest tokens.
+    top_k: usize,
+    /// Keeps the likeliest tokens, each while the mass before it is below this share of the whole.
+    top_p: f32,
+    /// Keeps the tokens that weigh at least this share of the likeliest.
+    min_p: f32,
+}
+
 /// Draws tokens for one generation.
 pub struct Sampler {
     temperature: f32,
-    top_p: f32,
+    cuts: Cuts,
     rng: StdRng,
     /// Each token's weight and id, kept between draws to reuse its allocation.
     candidates: Vec<(f32, u32)>,
@@ -57,7 +72,14 @@ impl Sampler {
     pub fn new(settings: Settings) -> Self {
         Self {
             temperature: settings.temperature.get(),
-            top_p: settings.top_p.get(),
+            cuts: Cuts {
+                top_k: match settings.top_k {
+                    TopK(0) => usize::MAX,
+                    TopK(k) => k as usize,
+                },
+                top_p: settings.top_p.get(),
+                min_p: settings.min_p.get(),
+            },
             rng: settings.seed.map_or_else(rand::make_rng, |seed| {
                 StdRng::seed_from_u64(seed.0.cast_unsigned())
             }),
@@ -71,13 +93,11 @@ impl Sampler {
             return greedy(logits);
         }
         let u = self.rng.random::<f64>();
-        pick(
-            logits,
-            self.temperature,
-            self.top_p,
-            u,
-            &mut self.candidates,
-        )
+        let (temperature, cuts) = (self.temperature, self.cuts);
+        if cuts.top_k < logits.len() || cuts.min_p > 0.0 {
+            return pick_cut(logits, temperature, cuts, u, &mut self.candidates);
+        }
+        pick(logits, temperature, cuts.top_p, u, &mut self.candidates)
     }
 }
 
@@ -215,6 +235,94 @@ fn pick_heavy(
     // ends of the mass and no light token outweighs its last member.
     let ends_here = kept >= mass.1 && (nucleus == 1 || before < mass.0);
     (ends_here && f64::from(last) > light).then(|| walk(&candidates[..nucleus], u * kept))
+}
+
+/// The token draw `u`, uniform in [0, 1), lands on among those `cuts` leave.
+fn pick_cut(
+    logits: &[f32],
+    temperature: f32,
+    Cuts {
+        top_k,
+        top_p,
+        min_p,
+    }: Cuts,
+    u: f64,
+    candidates: &mut Vec<(f32, u32)>,
+) -> TokenId {
+    let first = greedy(logits);
+    let max = logits[first.0 as usize];
+    if !max.is_finite() {
+        return first;
+    }
+    let weight = |logit: f32| ((logit - max) / temperature).exp().max(0.0);
+    // Where `min_p` cuts every light token, those of a whole vocabulary are left unweighed.
+    let heavy_only = top_k >= logits.len() && f64::from(min_p) > light_weight();
+    let floor = heavy_floor(max, temperature).filter(|_| heavy_only);
+    let below = floor.map_or(f32::NEG_INFINITY, f32::next_down);
+    likeliest(logits, below, top_k, candidates);
+    for candidate in candidates.iter_mut() {
+        candidate.0 = weight(candidate.0);
+    }
+    let mass: f64 = candidates.iter().map(|&(w, _)| f64::from(w)).sum();
+    let unweighed = if heavy_only {
+        logits.len() - candidates.len()
+    } else {
+        0
+    };
+    // `min_p` cuts a tail of the nucleus's order, so it may go first: the shorter cut decides.
+    candidates.retain(|&(w, _)| w >= min_p);
+    if top_p >= 1.0 {
+        let kept: f64 = candidates.iter().map(|&(w, _)| f64::from(w)).sum();
+        return walk(candidates, u * kept);
+    }
+    let top_p = f64::from(top_p);
+    let (mut size, mut kept) = nucleus(candidates, top_p * mass);
+    if unweighed > 0 {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "vocabularies are far below 2^53"
+        )]
+        let (tokens, unweighed) = (logits.len() as f64, unweighed as f64);
+        // `pick_heavy`'s error bound: no sum of every weight, rounded as it is, lies above this.
+        let error = (tokens + 4.0) * 2.0_f64.powi(-50);
+        let most = (mass + unweighed * light_weight()) * (1.0 + error);
+        if nucleus(candidates, top_p * most).0 != size {
+            let total: f64 = logits.iter().map(|&l| f64::from(weight(l))).sum();
+            (size, kept) = nucleus(candidates, top_p * total);
+        }
+    }
+    walk(&candidates[..size], u * kept)
+}
+
+/// Fills `candidates` with the logits and ids of the `most` likeliest tokens, 1 or more, of those
+/// whose logit lies above `floor`: the lowest ids among equals, in the order of their ids.
+fn likeliest(logits: &[f32], mut floor: f32, most: usize, candidates: &mut Vec<(f32, u32)>) {
+    let keep = |candidates: &mut Vec<(f32, u32)>| {
+        candidates.select_nth_unstable_by(most - 1, |a, b| heavier(*a, *b));
+        candidates.truncate(most);
+    };
+    candidates.clear();
+    for (first, run) in (0..).step_by(RUN).zip(logits.chunks(RUN)) {
+        #[expect(
+            clippy::needless_bitwise_bool,
+            reason = "no branch per logit, so the check vectorizes"
+        )]
+        let any_above = run.iter().fold(false, |any, &logit| any | (logit > floor));
+        if !any_above {
+            continue;
+        }
+        let above = (first..).zip(run).filter(|&(_, &logit)| logit > floor);
+        candidates.extend(above.map(|(id, &logit)| (logit, id)));
+        if candidates.len() >= most.saturating_mul(2) {
+            keep(candidates);
+            // A later token has a higher id, so it must lie above the least of those kept.
+            floor = candidates[most - 1].0;
+        }
+    }
+    if candidates.len() > most {
+        keep(candidates);
+    }
+    candidates.sort_unstable_by_key(|&(_, id)| id);
 }
 
 /// The lowest logit whose scaled value `(logit - max) / temperature` is at least `-CUT`: the

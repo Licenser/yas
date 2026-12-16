@@ -1,15 +1,18 @@
-use super::{CUT, Sampler, Settings, greedy, heavy_floor, light_weight, pick};
-use crate::openai::{Seed, Temperature, TopP};
+use super::{CUT, Cuts, Sampler, Settings, greedy, heavy_floor, light_weight, pick, pick_cut};
+use crate::openai::{MinP, Seed, Temperature, TopK, TopP};
 use crate::tokens::TokenId;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::{Index, select};
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
 
 fn sampler(temperature: f32, top_p: f32, seed: i64) -> Sampler {
     Sampler::new(Settings {
         temperature: Temperature::try_from(temperature).unwrap(),
         top_p: TopP::try_from(top_p).unwrap(),
         seed: Some(Seed(seed)),
+        ..Settings::default()
     })
 }
 
@@ -88,6 +91,24 @@ fn walk(tokens: &[usize], weights: &[f32], target: f64) -> TokenId {
         }
     }
     id(*tokens.iter().rfind(|&&i| weights[i] > 0.0).unwrap())
+}
+
+/// The token a full sort picks for draw `u` at `temperature`, each of `cuts` made in turn.
+fn sorted_cut_pick(logits: &[f32], temperature: f32, cuts: Cuts, u: f64) -> TokenId {
+    let weights = weights(logits, temperature);
+    let mass = |tokens: &[usize]| -> f64 { tokens.iter().map(|&i| f64::from(weights[i])).sum() };
+    let mut kept = heaviest_first(logits);
+    kept.truncate(cuts.top_k);
+    kept.sort_unstable();
+    if cuts.top_p < 1.0 {
+        let share = f64::from(cuts.top_p) * mass(&kept);
+        kept.sort_by(|&a, &b| weights[b].total_cmp(&weights[a]).then(a.cmp(&b)));
+        let sums = running_sums(kept.iter().map(|&i| weights[i]));
+        let ends = sums.iter().position(|&sum| sum >= share);
+        kept.truncate(ends.map_or(kept.len(), |last| last + 1));
+    }
+    kept.retain(|&i| weights[i] >= cuts.min_p);
+    walk(&kept, &weights, u * mass(&kept))
 }
 
 /// Logits with ties, impossible tokens, and near-flat runs whose nucleus spans many candidates.
@@ -212,6 +233,18 @@ fn cut_logits() -> impl Strategy<Value = (Vec<f32>, f32)> {
         })
 }
 
+/// Cuts of every kind, each made or not; a `min_p` of 1e-9 lies below the heavy tokens' weights.
+fn cuts() -> impl Strategy<Value = Cuts> {
+    let top_k = prop_oneof![1..80_usize, 80..500_usize, Just(usize::MAX)];
+    let top_p = prop_oneof![Just(1.0_f32), 0.0_f32..1.0];
+    let min_p = prop_oneof![Just(0.0_f32), Just(1e-9_f32), 0.0_f32..0.1, 0.0_f32..=1.0];
+    (top_k, top_p, min_p).prop_map(|(top_k, top_p, min_p)| Cuts {
+        top_k,
+        top_p,
+        min_p,
+    })
+}
+
 /// How often each token is drawn in `draws` samples.
 fn frequencies(sampler: &mut Sampler, logits: &[f32], draws: u32) -> Vec<f64> {
     let mut counts = vec![0_u32; logits.len()];
@@ -238,6 +271,37 @@ fn frequencies_follow_the_tempered_nucleus() {
             assert!(
                 (seen - expected).abs() < 0.01,
                 "T={temperature} top_p={top_p} token {token}: drawn {seen}, expected {expected}"
+            );
+        }
+    }
+}
+
+/// Four tokens that weigh 1 to 4, cut alone and in turn: `top_p` takes its share of what `top_k`
+/// left, and `min_p` does not shrink that share.
+#[test]
+fn frequencies_follow_the_cuts_in_turn() {
+    let logits = [0.0, 2.0_f32.ln(), 3.0_f32.ln(), 4.0_f32.ln()];
+    let cases: [(u32, f32, f32, [f64; 4]); 5] = [
+        (2, 1.0, 0.0, [0.0, 0.0, 3.0 / 7.0, 4.0 / 7.0]),
+        (0, 1.0, 0.4, [0.0, 2.0 / 9.0, 3.0 / 9.0, 4.0 / 9.0]),
+        (0, 0.42, 0.0, [0.0, 0.0, 3.0 / 7.0, 4.0 / 7.0]),
+        (3, 0.42, 0.0, [0.0, 0.0, 0.0, 1.0]),
+        (0, 0.5, 0.6, [0.0, 0.0, 3.0 / 7.0, 4.0 / 7.0]),
+    ];
+    for (top_k, top_p, min_p, expected) in cases {
+        let mut sampler = Sampler::new(Settings {
+            top_p: TopP::try_from(top_p).unwrap(),
+            top_k: TopK(top_k),
+            min_p: MinP::try_from(min_p).unwrap(),
+            seed: Some(Seed(11)),
+            ..Settings::default()
+        });
+        let seen = frequencies(&mut sampler, &logits, 60_000);
+        for (token, (seen, expected)) in seen.iter().zip(expected).enumerate() {
+            assert!(
+                (seen - expected).abs() < 0.01,
+                "top_k={top_k} top_p={top_p} min_p={min_p} token {token}: drawn {seen}, expected \
+                 {expected}"
             );
         }
     }
@@ -311,6 +375,56 @@ proptest! {
             pick(&logits, temperature, 1.0, u, &mut candidates),
             walk(&all, &weights, u * total)
         );
+    }
+
+    /// The cuts leave the tokens a full sort leaves when it makes them in turn.
+    #[test]
+    fn cut_picks_match_a_full_sort(
+        logits in prop_oneof![logits(), model_logits()],
+        temperature in 0.05_f32..=2.0,
+        cuts in cuts(),
+        u in 0.0_f64..1.0,
+    ) {
+        let mut candidates = Vec::new();
+        prop_assert_eq!(
+            pick_cut(&logits, temperature, cuts, u, &mut candidates),
+            sorted_cut_pick(&logits, temperature, cuts, u)
+        );
+    }
+
+    /// Cuts that leave every token draw what is drawn without them.
+    #[test]
+    fn cuts_that_leave_every_token_change_no_pick(
+        logits in logits(),
+        temperature in 0.05_f32..=2.0,
+        top_p in prop_oneof![Just(1.0_f32), 0.0_f32..1.0],
+        spare in 0..3_usize,
+        u in 0.0_f64..1.0,
+    ) {
+        let cuts = Cuts { top_k: logits.len() + spare, top_p, min_p: 0.0 };
+        let (mut candidates, mut others) = (Vec::new(), Vec::new());
+        prop_assert_eq!(
+            pick_cut(&logits, temperature, cuts, u, &mut candidates),
+            pick(&logits, temperature, top_p, u, &mut others)
+        );
+    }
+
+    /// A request that sets neither `top_k` nor `min_p` draws one number a token from its seed's
+    /// sequence, and `pick` answers it.
+    #[test]
+    fn without_top_k_and_min_p_the_seeds_numbers_decide_each_pick(
+        runs in vec(logits(), 1..8),
+        temperature in 0.05_f32..=2.0,
+        top_p in 0.0_f32..=1.0,
+        seed in any::<i64>(),
+    ) {
+        let mut sampler = sampler(temperature, top_p, seed);
+        let mut numbers = StdRng::seed_from_u64(seed.cast_unsigned());
+        let mut candidates = Vec::new();
+        for logits in &runs {
+            let want = pick(logits, temperature, top_p, numbers.random(), &mut candidates);
+            prop_assert_eq!(sampler.sample(logits), want);
+        }
     }
 
     /// A seed fixes the whole run of samples.
@@ -429,6 +543,45 @@ proptest! {
                         prop_assert_eq!(
                             pick(&logits, temperature, top_p, u, &mut candidates),
                             nucleus_pick(&order, &weights, top_p, u),
+                            "top_p {} at the end of rank {}", top_p, rank
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    /// With `min_p` alone beside `top_p` the light tokens count in the mass unweighed: nucleus
+    /// masses at and next to the ends of tokens are where their weights decide.
+    #[test]
+    fn cut_picks_at_token_ends_match_a_full_sort(
+        (logits, temperature) in cut_logits(),
+        min_p in select(vec![1e-9_f32, 3e-9, 1e-3]),
+        kept in vec(any::<Index>(), 2),
+    ) {
+        let weights = weights(&logits, temperature);
+        let total: f64 = weights.iter().map(|&w| f64::from(w)).sum();
+        let order = heaviest_first(&weights);
+        let kept_at = running_sums(order.iter().map(|&i| weights[i]));
+        let heavy = weights.iter().filter(|&&w| f64::from(w) > light_weight()).count();
+        let light_mass = total - kept_at[heavy - 1];
+        let mut candidates = Vec::new();
+        for rank in kept.iter().map(|rank| rank.index(heavy)).chain([heavy - 1]) {
+            for share in [-0.5, 0.0, 0.5, 1.5] {
+                let mass = narrow((kept_at[rank] + share * light_mass) / total);
+                for top_p in [mass, mass.next_up()] {
+                    if !(0.0..1.0).contains(&top_p) {
+                        continue;
+                    }
+                    let cuts = Cuts { top_k: usize::MAX, top_p, min_p };
+                    for u in [0.0, 0.7, 1.0_f64.next_down()] {
+                        prop_assert_eq!(
+                            pick_cut(&logits, temperature, cuts, u, &mut candidates),
+                            sorted_cut_pick(&logits, temperature, cuts, u),
                             "top_p {} at the end of rank {}", top_p, rank
                         );
                     }
