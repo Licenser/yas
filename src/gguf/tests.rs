@@ -328,6 +328,41 @@ fn a_tensor_is_read_ahead_where_half_the_memory_holds_it() {
     }
 }
 
+/// Another file's layer takes the place of the model's, also where they name other tensors, and
+/// nothing else of that file does.
+#[test]
+fn a_layer_is_replaced_as_a_whole_by_another_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str, tensors: &[Spec]| write(dir.path(), name, &gguf(&[], tensors));
+    let own = ["blk.1.a", "blk.1.b", "blk.10.a", "output"].map(|name| f32_tensor(name, &[1.0]));
+    let new = ["blk.1.a", "blk.1.c", "output"].map(|name| f32_tensor(name, &[2.0]));
+    let (own, new) = (file("own.gguf", &own), file("new.gguf", &new));
+    let mut model = Gguf::open(&own).unwrap();
+    model.replace(&new, "blk.1.").unwrap();
+    let value =
+        |name| (model.tensor(name)).map(|t| f32::from_le_bytes(t.bytes.try_into().unwrap()));
+    assert_eq!(value("blk.1.a"), Some(2.0));
+    assert_eq!(value("blk.1.b"), None);
+    assert_eq!(value("blk.1.c"), Some(2.0));
+    assert_eq!(value("blk.10.a"), Some(1.0));
+    assert_eq!(value("output"), Some(1.0));
+}
+
+/// A file without the layer is turned down by name, and the model keeps its own.
+#[test]
+fn a_file_without_the_layer_replaces_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let file =
+        |name: &str, tensor| write(dir.path(), name, &gguf(&[], &[f32_tensor(tensor, &[1.0])]));
+    let mut model = Gguf::open(&file("own.gguf", "blk.1.a")).unwrap();
+    let refused = model
+        .replace(&file("new.gguf", "blk.2.a"), "blk.1.")
+        .unwrap_err();
+    assert!(refused.to_string().contains("new.gguf"), "{refused}");
+    assert!(refused.to_string().contains("`blk.1.`"), "{refused}");
+    assert!(model.tensor("blk.1.a").is_some());
+}
+
 #[test]
 fn malformed_files_are_refused_with_the_reason() {
     let dir = tempfile::tempdir().unwrap();

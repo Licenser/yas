@@ -20,16 +20,12 @@ fn an_expert_bonus_is_a_share_given_without_a_learned_profile() {
     assert_eq!(kind(&learning), ErrorKind::ArgumentConflict);
 }
 
-/// A server with a drafter reads its drafts by `gated:2:0.3` unless it is given another rule.
+/// A server with a drafter names no rule unless it is given one, as each model has its own.
 #[test]
-fn a_drafter_reads_by_the_gated_rule_unless_given_another() {
+fn a_drafter_reads_by_the_models_rule_unless_given_another() {
     let read = |args: &[&str]| Cli::try_parse_from(args).unwrap().drafts();
-    let gated = Verify::Gated {
-        least: 2.0,
-        sure: 0.3,
-    };
-    assert_eq!(read(&["yas", "--drafter", "d.gguf"]), gated);
-    let named = |rule| read(&["yas", "--drafter", "d.gguf", "--drafts", rule]);
+    assert_eq!(read(&["yas", "--drafter", "d.gguf"]), None);
+    let named = |rule| read(&["yas", "--drafter", "d.gguf", "--drafts", rule]).unwrap();
     assert_eq!(named("fixed:3"), Verify::Fixed(3));
     assert_eq!(named("sure:0.5"), Verify::Sure(0.5));
     let gated = Verify::Gated {

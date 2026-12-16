@@ -71,7 +71,8 @@ pub struct Cli {
     #[arg(long, env = "YAS_LOG")]
     log: Option<PathBuf>,
 
-    /// A drafter's GGUF file, whose drafts of the tokens to come the model reads ahead.
+    /// A drafter's GGUF file, whose drafts of the tokens to come the model reads ahead; for Qwen4
+    /// one with its next-token layer, read in place of the model's own.
     #[arg(long, env = "YAS_DRAFTER")]
     drafter: Option<PathBuf>,
 
@@ -84,9 +85,10 @@ pub struct Cli {
     ///   fixed:<n> the first n;
     ///   sure:<chance> those the drafter gives this chance to hit, with all before them;
     ///   gated:<kept>:<chance> as sure while the last 8 steps kept <kept> a step; else 1 in 16.
-    #[arg(long, env = "YAS_DRAFTS", requires = "drafter", default_value = Verify::DEFAULT)]
+    /// Without one the rule is gated:2:0.3, and fixed:1 for Qwen4.
+    #[arg(long, env = "YAS_DRAFTS", requires = "drafter")]
     #[arg(verbatim_doc_comment)]
-    drafts: Verify,
+    drafts: Option<Verify>,
 
     /// Rests a drafter whose answers keep failing, by <failed answers>:<first wait>:<longest
     /// wait>: after that many failed answers in a row it stops drafting, and tests between
@@ -196,9 +198,9 @@ impl Cli {
         self.draft_card
     }
 
-    /// The rule the drafter's drafts are read by.
+    /// The rule the drafter's drafts are read by, if one is given.
     #[must_use]
-    pub fn drafts(&self) -> Verify {
+    pub fn drafts(&self) -> Option<Verify> {
         self.drafts
     }
 

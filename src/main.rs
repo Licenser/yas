@@ -217,6 +217,8 @@ fn start(
         }
         _ => Architecture::DeepSeek(Config::from_metadata(metadata)?),
     };
+    let own_drafts = own_drafts(cli, &mut gguf, &architecture)?;
+    let metadata = gguf.metadata();
     let context = match &architecture {
         Architecture::DeepSeek(config) => gpu_context(config, PASS),
         Architecture::Qwen4(config) => config.context_tokens(),
@@ -242,15 +244,7 @@ fn start(
             }
             cli.drafter().map(drafts(cli)).transpose()?
         }
-        Architecture::Qwen4(config) => {
-            if cli.drafter().is_some() {
-                tracing::warn!("a drafter drafts for DeepSeek's models; this model ignores it");
-            }
-            if cli.own_drafts().is_some() && config.next.is_none() {
-                tracing::warn!("the model has no next-token layer to draft with");
-            }
-            None
-        }
+        Architecture::Qwen4(_) => None,
     };
     let ordinals = match cli.gpus() {
         [] => vec![Gpu::roomiest()?],
@@ -270,7 +264,7 @@ fn start(
         tokenizer,
         context,
         drafts,
-        own_drafts: cli.own_drafts(),
+        own_drafts,
         slots: cli.slots(),
         saved: cli.cache_ram(),
     };
@@ -536,10 +530,47 @@ impl Drafts {
     }
 }
 
+/// The rule Qwen4 reads its next-token layer's drafts by, when `cli` asks for them; a drafter's
+/// file puts its layer in `gguf` in place of the model's.
+fn own_drafts(
+    cli: &Cli,
+    gguf: &mut Gguf,
+    architecture: &Architecture,
+) -> Result<Option<Verify>, StartError> {
+    let Architecture::Qwen4(config) = architecture else {
+        return Ok(None);
+    };
+    if cli.draft_card().is_some() || cli.drafter_out().is_some() {
+        tracing::warn!(
+            "--draft-card and --drafter-out are for DeepSeek's drafters; this model ignores them"
+        );
+    }
+    let verify = match cli.drafter() {
+        Some(path) => {
+            let layer = format!("blk.{}.", config.layers.len());
+            gguf.replace(path, &layer).map_err(StartError::DraftFile)?;
+            tracing::info!("drafting with the next-token layer of {}", path.display());
+            Some(rule(cli, qwen4::draft::DEFAULT))
+        }
+        None => cli.own_drafts(),
+    };
+    if verify.is_some() && config.next.is_none() {
+        tracing::warn!("the model has no next-token layer to draft with");
+    }
+    Ok(verify)
+}
+
+/// The rule `cli` names to read drafts by, or `default`.
+fn rule(cli: &Cli, default: &str) -> Verify {
+    let default = || default.parse().expect("a default rule is of the forms");
+    cli.drafts().unwrap_or_else(default)
+}
+
 /// Opens the drafter at a path with the card, the rule and the breaker `cli` names; a breaker
 /// needs a gated rule.
 fn drafts(cli: &Cli) -> impl Fn(&Path) -> Result<Drafts, StartError> {
-    let (card, rule, out) = (cli.draft_card(), cli.drafts(), cli.drafter_out());
+    let (card, out) = (cli.draft_card(), cli.drafter_out());
+    let rule = rule(cli, Verify::DEFAULT);
     move |path| {
         let breaker = (out.map(|limits| Breaker::new(limits, rule).ok_or(StartError::Ungated)))
             .transpose()?;

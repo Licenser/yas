@@ -138,6 +138,23 @@ impl Gguf {
         self.place(mapped, header.tensors)
     }
 
+    /// Takes every tensor whose name starts with `prefix` from the file at `path`, in place of the
+    /// model's own.
+    ///
+    /// # Errors
+    ///
+    /// As [`Gguf::open`], and [`GgufError::Invalid`] when the file has no such tensor.
+    pub fn replace(&mut self, path: &Path, prefix: &str) -> Result<(), GgufError> {
+        let mapped = Mapped::open(path)?;
+        let mut tensors = mapped.parse()?.tensors;
+        tensors.retain(|tensor| tensor.name.starts_with(prefix));
+        if tensors.is_empty() {
+            return Err(mapped.invalid(Problem::Without(prefix.to_owned())));
+        }
+        self.tensors.retain(|name, _| !name.starts_with(prefix));
+        self.place(mapped, tensors)
+    }
+
     /// Has a thread read the bytes of tensor `name` from disk into memory, which the kernel takes
     /// back where it runs short; `None` without such a tensor, or where it takes more than half of
     /// the memory `available`.
@@ -391,6 +408,8 @@ pub enum Problem {
     Bounds { tensor: String },
     #[error("tensor `{tensor}` appears twice")]
     Repeated { tensor: String },
+    #[error("no tensor's name starts with `{0}`")]
+    Without(String),
     #[error("the file name does not follow `<name>-NNNNN-of-MMMMM.gguf` for a split")]
     SplitName,
     #[error("`{key}` is {found}, expected {expected}")]
