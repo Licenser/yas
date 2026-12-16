@@ -394,6 +394,14 @@ fn kept_in(
     let (jobs, events): (Vec<Job>, Vec<_>) = (prompts.iter())
         .map(|prompt| asking(prompt.to_vec(), 2))
         .unzip();
+    answered(model, jobs, drafter, holding);
+    let kept = |events| apart(sent(events)).1.expect("a finished answer").0;
+    events.into_iter().map(kept).collect()
+}
+
+/// Has the engine, holding as `holding` says, answer `jobs` in turn, decoded with the drafts of
+/// `drafter`.
+fn answered(model: &mut Model, jobs: Vec<Job>, drafter: Option<&Drafter>, holding: Holding) {
     let (sender, queue) = sync_channel(jobs.len());
     for job in jobs {
         sender.send(job).unwrap();
@@ -417,8 +425,6 @@ fn kept_in(
         None,
         |_, _| {},
     );
-    let kept = |events| apart(sent(events)).1.expect("a finished answer").0;
-    events.into_iter().map(kept).collect()
 }
 
 /// Interleaved conversations each go on in their own while the GPU keeps enough of them: a prompt
@@ -482,6 +488,72 @@ fn a_conversation_that_left_the_gpu_goes_on_from_host_memory() {
     assert_eq!(kept(None, &turns[..], roomy(1)), [0, 0, 6, 5]);
     assert_eq!(kept(Some(&drafter), &three, roomy(2)), [0, 0, 0, 5, 6]);
     assert_eq!(kept(None, &turns, small), [0, 0, 0, 0]);
+}
+
+/// Conversations that open alike, as prompts of one template do up to the first message, each go on
+/// in their own, on the GPU or from host memory.
+#[test]
+fn conversations_that_open_alike_each_go_on_in_their_own() {
+    let tiny = Reference::open("tiny.gguf");
+    let mut model = host(&tiny);
+    let first = [
+        ids(&[0, 2, 10, 11, 1, 2, 3]),
+        ids(&[0, 2, 20, 21, 22, 1, 2, 3]),
+    ];
+    let second = first.each_ref().map(|prompt| {
+        let fed = greedy(deepseek(&model), prompt, TokenCount(1));
+        [&prompt[..], &fed, &ids(&[1, 2, 12, 1, 2, 3])].concat()
+    });
+    let held = first.each_ref().map(|prompt| prompt.len() + 1);
+    for holding in [holding(2), holding_saved(1, Bytes::mib(64))] {
+        let (jobs, events): (Vec<Job>, Vec<_>) = (first.iter().map(|prompt| (prompt, at(&[1]))))
+            .chain((second.iter().zip(held)).map(|(prompt, held)| {
+                let turn = u32::try_from(held + 1).unwrap();
+                (prompt, at(&[1, turn]))
+            }))
+            .map(|(prompt, users)| {
+                let (job, events) = asking(prompt.clone(), 2);
+                (Job { users, ..job }, events)
+            })
+            .unzip();
+        answered(&mut model, jobs, None, holding);
+        let kept = events.into_iter().map(|events| apart(sent(events)).1);
+        let kept: Vec<usize> = kept.map(|kept| kept.unwrap().0 as usize).collect();
+        assert_eq!(kept, [0, 0, held[0], held[1]], "{holding:?}");
+    }
+}
+
+/// A prompt goes on in a conversation where it starts with the prompt before, or parts from it in
+/// the last of several user turns; in a first one, conversations that share their instructions part
+/// too. One that takes the place of a conversation it does not go on in has that one saved.
+#[test]
+fn a_conversation_is_saved_where_a_prompt_does_not_go_on_in_it() {
+    let tiny = Reference::open("tiny.gguf");
+    let model = host(&tiny);
+    let start = [0, 5, 6, 7, 8, 9, 2, 10, 11, 1, 2, 3];
+    let later = [&start[..], &[40, 1, 2, 12, 13, 1, 2, 3]].concat();
+    let (one, two) = ((&start[..], at(&[6])), (&later[..], at(&[6, 14])));
+    let other = [0, 5, 6, 7, 8, 9, 2, 30, 31, 1, 2, 3];
+    let edited = [&later[..15], &[14, 1, 2, 3]].concat();
+    let slot = Slots(NonZeroUsize::MIN);
+    for ((read, users), prompt, saved) in [
+        (&one, &start[..], 0),
+        (&one, &later, 0),
+        (&one, &other, 1),
+        (&two, &edited, 0),
+        (&two, &other, 1),
+    ] {
+        let mut conversation = Conversation::new(&model, None, None);
+        conversation.spacing = CLOSE;
+        let (_, marks) = conversation.resume(&ids(read), users, &model, &TOKENIZER);
+        conversation.feed(&ids(read), &model, &marks);
+        conversation.feed(&ids(&[40]), &model, &marks);
+        let mut idle = Idle::new(Bytes::mib(64));
+        idle.put(conversation, &model);
+        let taken = idle.take(&ids(prompt), &model, slot);
+        assert!(taken.is_some(), "the one slot");
+        assert_eq!(idle.host.len(), saved, "{prompt:?} after {read:?}");
+    }
 }
 
 /// What a kept conversation offers a prompt: it keeps `keeps` of its tokens, holds `holds`, and

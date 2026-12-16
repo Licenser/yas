@@ -391,6 +391,8 @@ struct Conversation<'d, 'a, S = Sequence> {
     trailer: Option<Trailer>,
     /// Where the last prompt's last user turn starts.
     last_user: Option<Position>,
+    /// Whether another user turn stands in front of that one.
+    several: bool,
     /// Whether its prompts replace their last user turn, as the last prompt to part within the one
     /// before it showed.
     replaces: bool,
@@ -419,6 +421,7 @@ impl<'d, 'a> Conversation<'d, 'a> {
             marked: Vec::new(),
             trailer: None,
             last_user: None,
+            several: false,
             replaces: false,
             spacing: SPACING,
         }
@@ -434,6 +437,7 @@ impl<'d, 'a> Conversation<'d, 'a> {
         *self = Self {
             trailer: self.trailer,
             last_user: self.last_user,
+            several: self.several,
             replaces: self.replaces,
             spacing: self.spacing,
             ..Self::new(model, drafts, own)
@@ -501,6 +505,7 @@ impl<'d, 'a> Conversation<'d, 'a> {
             end: position(end),
         };
         self.last_user = users.last().copied();
+        self.several = users.len() > 1;
         (TokenCount(u32::try_from(read).unwrap_or(u32::MAX)), marks)
     }
 
@@ -636,6 +641,7 @@ impl<'d, 'a, S> Conversation<'d, 'a, S> {
             marked: self.marked,
             trailer: self.trailer,
             last_user: self.last_user,
+            several: self.several,
             replaces: self.replaces,
             spacing: self.spacing,
         }
@@ -651,6 +657,7 @@ impl<'d, 'a, S> Conversation<'d, 'a, S> {
             marked: self.marked.clone(),
             trailer: self.trailer,
             last_user: self.last_user,
+            several: self.several,
             replaces: self.replaces,
             spacing: self.spacing,
         }
@@ -680,7 +687,7 @@ impl<'d, 'a, S> Conversation<'d, 'a, S> {
 
     /// What the conversation offers `prompt`, its sequence marked at `marks`: the tokens
     /// [`Conversation::resume`] would keep of it, those it holds, and whether the prompt goes on in
-    /// it, sharing all in front of the last user turn of the prompt before and that turn's start.
+    /// it, sharing the prompt before, or all in front of its last user turn and that turn's start.
     fn offer(&self, prompt: &[TokenId], marks: &[Position]) -> Offer {
         let shared = self.shared(prompt);
         let keeps = match self.reach(prompt, shared) {
@@ -689,12 +696,13 @@ impl<'d, 'a, S> Conversation<'d, 'a, S> {
                 .find(|at| **at <= to)
                 .map_or(0, |at| at.0 as usize),
         };
-        // A last turn at the very start tells no conversation from another.
-        let start = self.last_user.map_or(0, |start| start.0 as usize);
+        let before = (self.marked.last()).map_or(self.read.len(), |(at, _)| at.0 as usize);
+        // What stands in front of the first user turn is alike in many conversations.
+        let turn = self.last_user.filter(|_| self.several);
         Offer {
             keeps,
             holds: self.read.len(),
-            continues: start > 0 && start < shared,
+            continues: shared >= before || turn.is_some_and(|start| (start.0 as usize) < shared),
         }
     }
 }
@@ -980,7 +988,7 @@ impl<'d, 'a> Idle<'d, 'a> {
     /// Takes the conversation `prompt` goes to, of `model`, out of those kept, with `slots` on
     /// the GPU at most: one saved to host memory back on the GPU where it keeps more of the prompt
     /// than the one on the GPU it would go to, a copy of that one saved first where the prompt
-    /// keeps less than half of it, or `None` for a new one in a free slot.
+    /// does not go on in it, or `None` for a new one in a free slot.
     fn take(
         &mut self,
         prompt: &[TokenId],
@@ -1021,7 +1029,7 @@ impl<'d, 'a> Idle<'d, 'a> {
         }
         let index = choice?;
         let conversation = self.gpu.remove(index).0;
-        if !on_gpu[index].home() {
+        if !on_gpu[index].continues {
             self.shelve(model, &conversation);
         }
         Some(conversation)
