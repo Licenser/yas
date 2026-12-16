@@ -47,6 +47,22 @@ pub(crate) const STEP_TOKENS: usize = 8;
 /// The picks one in a pass of up to [`STEP_TOKENS`] counts as: its miss costs about as much as these.
 pub(crate) const DECODED: Picks = Picks(16);
 
+/// The home of an expert that only a kept copy holds.
+const NOWHERE: usize = usize::MAX;
+
+/// An expert's memory, which another expert of the layer may take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Home(usize);
+
+/// An expert only a kept copy holds, on the GPU it runs on.
+#[derive(Debug)]
+pub struct Alone<'a> {
+    pub id: ExpertId,
+    pub copy: Expert<'a>,
+    /// The bytes of its matrices.
+    pub sizes: [Bytes; 3],
+}
+
 /// How many of a token's highest picks a bonus leaves as routed.
 const KEPT_PICKS: usize = 2;
 
@@ -188,6 +204,9 @@ pub struct Expert<'a> {
 pub struct Moe<'a> {
     router: Router<'a>,
     experts: Vec<Expert<'a>>,
+    /// Whose weights in `experts` are each expert's: its own, unless experts traded their places in
+    /// memory; [`NOWHERE`] for one that only a kept copy holds.
+    homes: Vec<AtomicUsize>,
     shared: Expert<'a>,
     /// Copies of experts on a cache GPU, which run there when the main GPU holds none.
     cached: Vec<Option<Cached<'a>>>,
@@ -804,6 +823,12 @@ impl<'g> Prefetched<'g> {
         self.experts[id.0].take()
     }
 
+    /// The copy of expert `id`.
+    #[must_use]
+    pub fn get(&self, id: ExpertId) -> Option<&Expert<'g>> {
+        self.experts[id.0].as_ref()
+    }
+
     /// Holds `copy` as expert `id`'s.
     pub fn put(&mut self, id: ExpertId, copy: Expert<'g>) {
         self.experts[id.0] = Some(copy);
@@ -845,7 +870,7 @@ impl<'a> Moe<'a> {
     /// The bytes of each matrix of expert `id`, when it streams to `gpu`.
     #[must_use]
     pub fn streamed_sizes(&self, gpu: &Gpu, id: ExpertId) -> Option<[Bytes; 3]> {
-        let expert = &self.experts[id.0];
+        let expert = self.expert(id)?;
         let matrices = expert.in_memory()?;
         (!expert.is_on(gpu) && expert.streams_to(gpu))
             .then(|| matrices.map(|m| Bytes(m.bytes().len())))
@@ -868,7 +893,7 @@ impl<'a> Moe<'a> {
         id: ExpertId,
         old: Expert<'g>,
     ) -> Result<Expert<'g>, GpuError> {
-        let expert = &self.experts[id.0];
+        let expert = self.expert(id).expect("an expert in memory");
         let [gate, up, down] = expert.in_memory().expect("an expert in memory");
         let [gate, up, down] =
             [(gate, old.gate), (up, old.up), (down, old.down)].map(|(m, old)| {
@@ -879,6 +904,67 @@ impl<'a> Moe<'a> {
                 unsafe { gpu.copy_over(&m, old) }.map(|copy| Weights::Gpu(gpu, copy))
             });
         Ok(Expert::new(gate?, up?, down?, expert.limit))
+    }
+
+    /// Expert `id`'s weights, unless only a kept copy holds it.
+    fn expert(&self, id: ExpertId) -> Option<&Expert<'a>> {
+        self.experts.get(self.homes[id.0].load(Ordering::Acquire))
+    }
+
+    /// Hands the experts on `gpu` over to kept copies, which alone hold them from then on; `mapped`
+    /// is each expert's matrices in the model's file.
+    pub fn hand_over(&mut self, gpu: &Gpu, mapped: &[[Matrix<'a>; 3]]) -> Vec<Alone<'a>> {
+        let mut alone = Vec::new();
+        for (id, (expert, mapped)) in self.experts.iter_mut().zip(mapped).enumerate() {
+            if !expert.is_on(gpu) {
+                continue;
+            }
+            let [gate, up, down] = mapped.map(Weights::Mapped);
+            let in_file = Expert::new(gate, up, down, expert.limit);
+            self.homes[id].store(NOWHERE, Ordering::Release);
+            alone.push(Alone {
+                id: ExpertId(id),
+                copy: mem::replace(expert, in_file),
+                sizes: mapped.map(|matrix| Bytes(matrix.bytes().len())),
+            });
+        }
+        alone
+    }
+
+    /// Queues `copy`, kept on `gpu`, over the memory of expert `from`, which only a kept copy holds
+    /// from then on; gives that memory, for [`Moe::settle`] once the copy is done.
+    ///
+    /// # Safety
+    ///
+    /// The GPU is done copying out of `from`'s memory, and `copy` stays as it is until it is done.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot queue the copies.
+    ///
+    /// # Panics
+    ///
+    /// When `from` is not in memory, `copy` is not on `gpu`, or their matrices differ in size.
+    pub unsafe fn copy_home(
+        &self,
+        gpu: &Gpu,
+        copy: &Expert,
+        from: ExpertId,
+    ) -> Result<Home, GpuError> {
+        let home = self.homes[from.0].swap(NOWHERE, Ordering::AcqRel);
+        let places = self.experts.get(home).and_then(Expert::in_memory);
+        let places = places.expect("an expert in memory");
+        let matrices = copy.matrices_on(gpu).expect("a copy on the GPU");
+        for (matrix, place) in matrices.into_iter().zip(places) {
+            // SAFETY: the memory is no expert's until it is settled, and the caller keeps the rest.
+            unsafe { gpu.copy_back(matrix, place.bytes()) }?;
+        }
+        Ok(Home(home))
+    }
+
+    /// Makes `home`, which holds expert `id`'s matrices by now, its memory.
+    pub fn settle(&self, id: ExpertId, home: Home) {
+        self.homes[id.0].store(home.0, Ordering::Release);
     }
 
     /// The layer's experts on `gpu`.
@@ -967,9 +1053,10 @@ impl<'a> Moe<'a> {
 
     /// The layer's experts that stream to `gpu`.
     pub fn streamed(&self, gpu: &Gpu) -> impl Iterator<Item = ExpertId> {
-        (self.experts.iter().enumerate())
-            .filter(|(_, expert)| !expert.is_on(gpu) && expert.streams_to(gpu))
-            .map(|(id, _)| ExpertId(id))
+        let streams = |expert: &Expert| !expert.is_on(gpu) && expert.streams_to(gpu);
+        (0..self.experts.len())
+            .map(ExpertId)
+            .filter(move |&id| self.expert(id).is_some_and(streams))
     }
 
     /// Copies on `gpu` of the experts `ids`, which stream there, queued on its copies into
@@ -1007,6 +1094,7 @@ impl<'a> Moe<'a> {
             cached: experts.iter().map(|_| None).collect(),
             picked: experts.iter().map(|_| AtomicU32::new(0)).collect(),
             taken: experts.iter().map(|_| AtomicU64::new(0)).collect(),
+            homes: (0..experts.len()).map(AtomicUsize::new).collect(),
             experts,
             shared,
             bonus: None,
@@ -1098,7 +1186,7 @@ impl<'a> Moe<'a> {
             Routing::Steered(logits, bonus) => {
                 let held = |id: ExpertId| {
                     let copy = streamed.and_then(|streamed| streamed.copy(id));
-                    copy.unwrap_or(&self.experts[id.0]).is_on(gpu)
+                    (copy.or_else(|| self.expert(id))).is_some_and(|expert| expert.is_on(gpu))
                 };
                 let logits = logits.values()?;
                 let rows = logits.chunks_exact(self.experts.len());
@@ -1234,6 +1322,10 @@ impl<'a> Moe<'a> {
     /// # Errors
     ///
     /// [`GpuError::Driver`] when a GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `streamed` has no copy of an expert that only a kept copy holds.
     pub fn finish_on_gpu(
         &self,
         kernels: &Kernels,
@@ -1263,9 +1355,9 @@ impl<'a> Moe<'a> {
                 // The picked experts without a copy are copied while the GPU runs the others.
                 let late = (picks.chunk_by(|a, b| a.0 == b.0)).map(|group| group[0].0);
                 let late = late.filter(|&id| {
-                    let expert = &self.experts[id.0];
                     let copy = streamed.as_ref().and_then(|s| s.copy(id));
-                    copy.is_none() && !expert.is_on(gpu) && expert.streams_to(gpu)
+                    let streams = |expert: &Expert| !expert.is_on(gpu) && expert.streams_to(gpu);
+                    copy.is_none() && self.expert(id).is_some_and(streams)
                 });
                 Some(self.prefetch(gpu, late, routed)?)
             }
@@ -1276,7 +1368,10 @@ impl<'a> Moe<'a> {
             (routed.and_then(|r| r.experts[id.0].as_ref()))
                 .or_else(|| streamed.and_then(|s| s.copy(id)))
         };
-        let on = |id: ExpertId| copy(id).unwrap_or(&self.experts[id.0]);
+        let on = |id: ExpertId| {
+            let expert = copy(id).or_else(|| self.expert(id));
+            expert.expect("a copy of an expert memory does not hold")
+        };
         // A chunk's experts in memory pass through the GPU while the queues are tracked; a single
         // token's are quicker on the host, and an untracked pass copies only over kept copies.
         let streams = |expert: &Expert| tokens > 1 && gpu.tracks() && expert.streams_to(gpu);
@@ -1597,7 +1692,7 @@ impl<'a> Moe<'a> {
         let on_host = |group: &[Pick]| {
             let id = group[0].0.0;
             (self.cached[id].is_none())
-                .then(|| self.experts[id].in_memory())
+                .then(|| self.expert(ExpertId(id))?.in_memory())
                 .flatten()
         };
         let held: Vec<_> = (groups.iter())
@@ -1643,7 +1738,8 @@ impl<'a> Moe<'a> {
                 let weights: Vec<f32> = group.iter().map(|(_, _, weight)| *weight).collect();
                 let mut outputs = vec![0.0; tokens * dim];
                 probes::expert_start(group[0].0.0, tokens);
-                self.experts[group[0].0.0].apply(&rows(group), &weights, &mut outputs);
+                let expert = self.expert(group[0].0).expect("an expert's weights");
+                expert.apply(&rows(group), &weights, &mut outputs);
                 probes::expert_done(group[0].0.0);
                 for ((_, token, _), y) in group.iter().zip(outputs.chunks_exact(dim)) {
                     for (out, y) in out[at(*token)].iter_mut().zip(y) {
@@ -1820,7 +1916,7 @@ pub fn prefetch_layers<'g>(
     let mut residents: Vec<(usize, ExpertId, usize, &Resident)> = Vec::new();
     for (layer, (moe, ids)) in layers.iter().enumerate() {
         for &id in ids {
-            let Some(matrices) = moe.experts[id.0].residents() else {
+            let Some(matrices) = moe.expert(id).and_then(Expert::residents) else {
                 continue;
             };
             residents.extend((matrices.into_iter().enumerate()).map(|(m, r)| (layer, id, m, r)));

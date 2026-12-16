@@ -1,5 +1,6 @@
 use super::Cli;
 use crate::deepseek41::model::draft::{Limits, Verify};
+use crate::gpu::Bytes;
 use crate::payoff::Rule;
 use clap::Parser;
 use clap::error::ErrorKind;
@@ -89,4 +90,15 @@ fn own_drafts_are_asked_for_by_a_rule_and_stand_without_a_drafter() {
     assert_eq!(kind, ErrorKind::ArgumentConflict);
     let often = Cli::try_parse_from(["yas", "--own-drafts=often"]).unwrap_err();
     assert_eq!(often.kind(), ErrorKind::ValueValidation);
+}
+
+/// Experts trade places by default where a profile tells which are cold; a value given counts.
+#[test]
+fn experts_trade_places_by_default_with_an_expert_profile() {
+    let ram = |args: &[&str]| Cli::try_parse_from(args).unwrap().expert_ram();
+    assert_eq!(ram(&["yas"]), Bytes(0));
+    assert_eq!(ram(&["yas", "--expert-profile", "p"]), Bytes::gib(1));
+    let given = |gib| ram(&["yas", "--expert-profile", "p", "--expert-ram", gib]);
+    assert_eq!(given("0"), Bytes(0));
+    assert_eq!(given("32"), Bytes::gib(32));
 }

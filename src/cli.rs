@@ -114,10 +114,11 @@ pub struct Cli {
     cache_ram: usize,
 
     /// Host memory, in GiB, for `DeepSeek`'s experts that are on the first GPU as well, the coldest
-    /// by the expert profile first: those follow the text of the answers, hotter ones taking their
-    /// places; 0 for none.
-    #[arg(long, env = "YAS_EXPERT_RAM", default_value_t = 0)]
-    expert_ram: usize,
+    /// by the expert profile first. With any, the GPU's experts follow the text of the answers,
+    /// trading places with hotter ones in host memory; 0 keeps them in place. 1 with an expert
+    /// profile, unless set.
+    #[arg(long, env = "YAS_EXPERT_RAM")]
+    expert_ram: Option<usize>,
 }
 
 /// Conversations the GPU keeps at once unless told otherwise.
@@ -125,6 +126,9 @@ const SLOTS: NonZeroUsize = NonZeroUsize::new(4).expect("more than none");
 
 /// MiB of host memory for conversations that left the GPU unless told otherwise.
 const CACHE_RAM: usize = 8192;
+
+/// GiB of host memory for experts on the first GPU, with an expert profile, unless told otherwise.
+const EXPERT_RAM: usize = 1;
 
 impl Cli {
     /// The key requests must carry, if one is set.
@@ -238,6 +242,7 @@ impl Cli {
     /// Host memory for experts that are on the first GPU as well.
     #[must_use]
     pub fn expert_ram(&self) -> Bytes {
-        Bytes::gib(self.expert_ram)
+        let unless_set = self.expert_profile.as_ref().map_or(0, |_| EXPERT_RAM);
+        Bytes::gib(self.expert_ram.unwrap_or(unless_set))
     }
 }

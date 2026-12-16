@@ -1,8 +1,9 @@
 use super::{
-    Block, ExpertPlace, HALVED_OVER, Heats, Held, LEAST_KEPT, LENT_AHEAD, LOCKED_PER_TABLE_BYTE,
-    Limits, MARKS, Model, Move, PREFETCH_TOKENS, Place, Rows, Sequence, Share, Spots, Taps,
-    even_pass_tokens, fits, hottest, kept, moves, pass_bytes, pass_tokens, placement, plan_dense,
-    plan_experts, ranked, reaching, room, sequence_tokens, shares, unused,
+    Backed, Block, Copied, ExpertPlace, HALVED_OVER, Heats, Held, LEAST_KEPT, LENT_AHEAD,
+    LOCKED_PER_TABLE_BYTE, Limits, MARKS, Model, Move, PREFETCH_TOKENS, Place, Rows, Sequence,
+    Share, Spots, Taps, Trade, even_pass_tokens, fits, hottest, kept, moves, pass_bytes,
+    pass_tokens, placement, plan_dense, plan_experts, ranked, reaching, room, sequence_tokens,
+    shares, unused,
 };
 use crate::deepseek41::attention::key_bytes;
 use crate::deepseek41::config::Config;
@@ -1278,24 +1279,28 @@ proptest! {
         }
     }
 
-    /// A picked expert not kept takes the place of the coldest copy in use of its sizes, by the
-    /// picks each got, halved every [`HALVED_OVER`] passes since, and only of a colder one; the
-    /// copies kept stay as many.
+    /// A picked expert not kept takes the place of the coldest copy in use of its sizes that memory
+    /// holds too, by the picks each got, halved every [`HALVED_OVER`] passes since, and only of a
+    /// colder one; the copies kept stay as many. A trade brings a copy back to memory for a hotter
+    /// one of its layer, so each layer has as many in memory as before.
     #[test]
     fn hotter_experts_take_the_place_of_the_coldest_copy_of_their_sizes(
-        shares in vec(vec(0.0_f64..0.05, 10), 3),
-        passes in vec(vec((0_usize..3, 0_usize..10, 1_u32..4), 0..6), 1..80),
+        shares in vec(vec(0.0_f64..0.05, 30), 3),
+        passes in vec(vec((0_usize..3, 0_usize..30, 1_u32..4), 0..6), 1..80),
     ) {
         let sizes = |(layer, _): (usize, ExpertId)| [Bytes(1 + layer % 2), Bytes(2), Bytes(3)];
-        let every = || (0..3).flat_map(|layer| (0..10).map(move |e| (layer, ExpertId(e))));
+        let every = || (0..3).flat_map(|layer| (0..30).map(move |e| (layer, ExpertId(e))));
         let each = 6;
-        let mut kept: BTreeSet<(usize, ExpertId)> = every().filter(|(_, e)| e.0 < 4).collect();
+        let mut kept: BTreeSet<(usize, ExpertId)> = every().filter(|(_, e)| e.0 < 20).collect();
         let count = kept.len();
         let mut heats = Heats::new(&shares, Picks(each));
         for &copy in &kept {
-            heats.start(copy, sizes(copy), false);
+            let backed = if copy.1.0 < 2 { Backed::Yes } else { Backed::No };
+            heats.start(copy, sizes(copy), true, backed);
             heats.arrived(copy);
         }
+        let mut alone: BTreeSet<(usize, ExpertId)> =
+            kept.iter().copied().filter(|(_, e)| e.0 >= 2).collect();
         let halved = (-1.0 / HALVED_OVER).exp2();
         let steady = |(layer, e): (usize, ExpertId)| {
             shares[layer][e.0] * f64::from(each) / (1.0 - halved)
@@ -1322,12 +1327,13 @@ proptest! {
                 if wanted.is_none() {
                     continue;
                 }
-                let coldest = (kept.iter().filter(|&&copy| sizes(copy) == sizes(expert)))
+                let backed = kept.iter().filter(|copy| !alone.contains(copy));
+                let coldest = (backed.filter(|&&copy| sizes(copy) == sizes(expert)))
                     .map(|copy| weights[copy])
                     .min_by(f64::total_cmp);
                 let near = |a: f64, b: f64| (a - b).abs() <= 1e-9 * a.max(b);
                 if let Some(copy) = heats.place(expert, sizes(expert)) {
-                    prop_assert!(kept.remove(&copy));
+                    prop_assert!(kept.remove(&copy) && !alone.contains(&copy));
                     prop_assert_eq!(sizes(copy), sizes(expert));
                     prop_assert!(near(weights[&copy], coldest.unwrap()));
                     prop_assert!(weights[&copy] <= weights[&expert] * (1.0 + 1e-9));
@@ -1338,6 +1344,12 @@ proptest! {
                 }
             }
             prop_assert_eq!(kept.len() + arriving.len(), count);
+            for Trade { layer, back, from } in heats.trades() {
+                prop_assert!(alone.remove(&(layer, back)));
+                prop_assert!(kept.contains(&(layer, from)) && alone.insert((layer, from)));
+                prop_assert!(weights[&(layer, from)] >= weights[&(layer, back)] * (1.0 - 1e-9));
+                heats.returned((layer, back));
+            }
         }
     }
 }
@@ -1390,10 +1402,29 @@ fn passes_of_a_few_tokens_replace_kept_copies() {
     assert_ne!(then, first);
 }
 
-/// With host memory for them, the first GPU's experts are copies that stay through long passes,
-/// which short passes replace by the experts they miss, and each gives the reference's logits.
+/// With host memory for all of them, the first GPU's experts stay through long passes and make way
+/// for those short passes miss.
 #[test]
-fn copies_in_standing_memory_stay_through_long_passes_and_make_way_in_short_ones() {
+fn experts_on_the_gpu_make_way_where_memory_holds_them_all() {
+    let traded = standing_copies_make_way(Bytes(usize::MAX));
+    assert!(!traded, "memory holds each expert from the start");
+}
+
+/// With host memory for a few of them, they make way as well, those that leave trading places in
+/// memory with those that came.
+#[test]
+fn experts_on_the_gpu_trade_places_in_memory_where_it_holds_a_few() {
+    let config = Reference::open("tiny.gguf").config();
+    let expert = 3 * config.dim * config.moe.hidden * 2;
+    let traded = standing_copies_make_way(Bytes(3 * expert));
+    assert!(traded, "experts brought back to memory");
+}
+
+/// Runs short passes between two long ones by a model whose first GPU holds a layer's count of
+/// experts, the last of them in `ram` bytes of host memory too: they stay through the long passes
+/// and change in the short ones, and each pass gives the reference's logits. Gives whether experts
+/// that no memory held at first are in memory.
+fn standing_copies_make_way(ram: Bytes) -> bool {
     let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
     let tiny = Reference::open("tiny.gguf");
     let config = tiny.config();
@@ -1406,7 +1437,7 @@ fn copies_in_standing_memory_stay_through_long_passes_and_make_way_in_short_ones
     let expert = 3 * (config.dim * config.moe.hidden * 2 + SPAN_ALIGN);
     let limits = Limits {
         gpu: Bytes((experts + 1) * expert),
-        ram: Bytes(usize::MAX),
+        ram,
     };
     let (reading, profile) = (Readers::default().into(), Some(&profile));
     let model = Model::load_within(tiny.gguf(), config, gpus, reading, pass, profile, limits);
@@ -1419,6 +1450,16 @@ fn copies_in_standing_memory_stay_through_long_passes_and_make_way_in_short_ones
             .map(|(layer, e)| (layer, ExpertId(e)))
             .collect()
     };
+    let in_memory = || -> BTreeSet<(usize, ExpertId)> {
+        let copies = model.on_gpu.as_ref().unwrap().copies.lock().unwrap();
+        let layers = &copies.kept.as_ref().expect("kept copies").heats.experts;
+        let every = (0..layers.len()).flat_map(|layer| (0..experts).map(move |e| (layer, e)));
+        let alone = |copy: Option<Copied>| copy.is_some_and(|copy| copy.backed != Backed::Yes);
+        (every.filter(|&(layer, e)| !alone(layers[layer][e].copy)))
+            .map(|(layer, e)| (layer, ExpertId(e)))
+            .collect()
+    };
+    let held = in_memory();
     let first = standing();
     assert!(first.len() >= experts);
     let mut fixed = model.blocks.iter().flat_map(|block| block.moe.on(&gpu));
@@ -1441,6 +1482,7 @@ fn copies_in_standing_memory_stay_through_long_passes_and_make_way_in_short_ones
     let after = logits(&model, &long, &[long.len()]);
     assert_close(&after, &before, 4e-6, "a long pass");
     assert_eq!(standing(), then);
+    !in_memory().is_subset(&held)
 }
 
 /// The last of the first GPU's experts, by order, stay in memory too, as many as the memory given
