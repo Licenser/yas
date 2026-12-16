@@ -15,6 +15,7 @@ use crate::deepseek41::rope::GpuTables;
 use crate::gpu::{Buffer, Bytes, Gpu, GpuError, GpuMatrix, int8_row_bytes};
 use crate::tokens::Position;
 use cudarc::driver::{CudaSlice, CudaViewMut, DeviceRepr, ValidAsZeroBits};
+use std::sync::Arc;
 
 /// A layer's norms and sinks, copied to the GPU that runs it.
 #[derive(Debug)]
@@ -30,6 +31,155 @@ pub struct Vectors {
 pub(super) struct GpuKeys {
     rings: Vec<Buffer<f32>>,
     compressed: Vec<Option<Compressed>>,
+}
+
+/// The windows of main keys a drafter's stages on a GPU read, a ring a stage: on the GPU once it
+/// wrote them, in host memory before. A clone holds them in host memory.
+#[derive(Debug)]
+pub struct DraftRings(Rings);
+
+/// The floats of each ring, shared by the windows taken from one another until one is written.
+#[derive(Debug)]
+enum Rings {
+    Host(Arc<Vec<Vec<f32>>>),
+    Gpu(Arc<Vec<Buffer<f32>>>),
+}
+
+impl Clone for DraftRings {
+    /// # Panics
+    ///
+    /// When the GPU that holds the keys cannot give them.
+    fn clone(&self) -> Self {
+        Self(Rings::Host(match &self.0 {
+            Rings::Host(rings) => Arc::clone(rings),
+            Rings::Gpu(rings) => {
+                let copy = |ring: &Buffer<f32>| ring.stream().clone_dtoh(&**ring);
+                let rings: Result<_, _> = rings.iter().map(copy).collect();
+                Arc::new(rings.expect("the GPU gives the windows"))
+            }
+        }))
+    }
+}
+
+impl DraftRings {
+    /// The windows of `stages` stages that hold no keys yet.
+    #[must_use]
+    pub fn new(stages: usize, sizes: &AttentionSizes) -> Self {
+        let ring = vec![0.0; sizes.window * sizes.head_dim];
+        Self(Rings::Host(Arc::new(vec![ring; stages])))
+    }
+
+    /// The same windows, sharing their memory until either is written.
+    #[must_use]
+    pub fn shared(&self) -> Self {
+        Self(match &self.0 {
+            Rings::Host(rings) => Rings::Host(Arc::clone(rings)),
+            Rings::Gpu(rings) => Rings::Gpu(Arc::clone(rings)),
+        })
+    }
+
+    /// Host memory a clone takes.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        let floats: usize = match &self.0 {
+            Rings::Host(rings) => rings.iter().map(Vec::len).sum(),
+            Rings::Gpu(rings) => rings.iter().map(|ring| ring.len()).sum(),
+        };
+        floats * size_of::<f32>()
+    }
+
+    /// Whether the windows are on a GPU.
+    #[cfg(test)]
+    pub(crate) fn on_gpu(&self) -> bool {
+        matches!(self.0, Rings::Gpu(_))
+    }
+
+    /// Each stage's ring on `gpu`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or take them.
+    pub fn read(&self, gpu: &Gpu) -> Result<Arc<Vec<Buffer<f32>>>, GpuError> {
+        let rings = match &self.0 {
+            Rings::Gpu(rings) => return Ok(Arc::clone(rings)),
+            Rings::Host(rings) => rings,
+        };
+        let copies = rings
+            .iter()
+            .map(|ring| gpu.lasting_upload(ring, ring.len()));
+        Ok(Arc::new(copies.collect::<Result<_, _>>()?))
+    }
+
+    /// Each stage's ring on `gpu` to write, shared with no other windows.
+    ///
+    /// # Errors
+    ///
+    /// As [`DraftRings::read`].
+    ///
+    /// # Panics
+    ///
+    /// Never, as the rings it gives have one owner.
+    pub fn write(&mut self, gpu: &Gpu) -> Result<&mut [Buffer<f32>], GpuError> {
+        let own = match &self.0 {
+            Rings::Gpu(rings) if Arc::strong_count(rings) == 1 => None,
+            Rings::Gpu(rings) => {
+                let copy = |ring: &Buffer<f32>| {
+                    let mut copy = gpu.lasting_zeros(ring.len())?;
+                    gpu.copy_into(&ring.slice(..), &mut copy.slice_mut(..))?;
+                    Ok(copy)
+                };
+                let copies: Result<Vec<_>, GpuError> = rings.iter().map(copy).collect();
+                Some(Arc::new(copies?))
+            }
+            Rings::Host(_) => Some(self.read(gpu)?),
+        };
+        if let Some(own) = own {
+            self.0 = Rings::Gpu(own);
+        }
+        let Rings::Gpu(rings) = &mut self.0 else {
+            unreachable!("rings put on the GPU above")
+        };
+        Ok(Arc::get_mut(rings).expect("rings of one owner"))
+    }
+}
+
+/// What the stages of a draft on a GPU share: where its block starts, the rotations there, and the
+/// rows of the keys each of its tokens reads, as [`KeyRows`] numbers them.
+#[derive(Debug)]
+pub struct DraftBlock {
+    start: Position,
+    rotations: GpuTables,
+    lists: Buffer<u32>,
+    counts: Buffer<i32>,
+    stride: usize,
+}
+
+impl DraftBlock {
+    /// A block of `tokens` tokens after `last`, each reading the `window` keys up to `last`, oldest
+    /// first, then every key of the block.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or take the lists.
+    ///
+    /// # Panics
+    ///
+    /// When the sizes pass `i32`.
+    pub fn new(gpu: &Gpu, last: Position, tokens: usize, window: usize) -> Result<Self, GpuError> {
+        let end = last.0 as usize + 1;
+        let held = (end.saturating_sub(window)..end).map(|position| position % window);
+        let rows: Vec<u32> = (held.chain(window..window + tokens))
+            .map(|row| u32::try_from(row).expect("rows fit in u32"))
+            .collect();
+        let count = i32::try_from(rows.len()).expect("rows fit in i32");
+        Ok(Self {
+            start: Position(last.0 + 1),
+            rotations: GpuTables::default(),
+            lists: gpu.upload(&rows.repeat(tokens))?,
+            counts: gpu.upload(&vec![count; tokens])?,
+            stride: rows.len(),
+        })
+    }
 }
 
 /// What a compressing layer has written for a sequence on a GPU, a row per group, and the group it
@@ -712,10 +862,116 @@ impl Attention<'_> {
         self.project_out_on_gpu(kernels, &parts)
     }
 
-    /// Whether a draft's products run on `gpu`: its projections in and out are there.
-    pub(super) fn drafts_on(&self, gpu: &Gpu) -> bool {
+    /// The keys of the tokens of `x`, rotated by `rotations`, as a window holds them.
+    fn keys_on_gpu(
+        &self,
+        kernels: &Kernels,
+        vectors: &Vectors,
+        x: &CudaSlice<f32>,
+        rotations: &CudaSlice<f32>,
+    ) -> Result<Buffer<f32>, GpuError> {
+        let (head_dim, rope_dim) = (self.sizes.head_dim, self.sizes.rope_dim);
+        let mut keys = self.weights.kv.apply_on_gpu(kernels.gpu, x)?;
+        (kernels.rows).norm_rows(&mut keys, &vectors.kv_norm, self.norm_eps)?;
+        kernels.rope_rows(&mut keys, rotations, head_dim, rope_dim, Turn::Forward)?;
+        kernels.fp8_rows(&mut keys)?;
+        Ok(keys)
+    }
+
+    /// [`Attention::remember`] on the GPU of `kernels`, the layer's `vectors` and its ring of
+    /// `rings` there; `rotations` are those of the tokens' positions.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `x` is not whole tokens or `rings` are not for this layer's stages.
+    pub fn remember_on_gpu(
+        &self,
+        kernels: &Kernels,
+        vectors: &Vectors,
+        x: &CudaSlice<f32>,
+        start: Position,
+        rotations: &mut GpuTables,
+        rings: &mut [Buffer<f32>],
+    ) -> Result<(), GpuError> {
+        let tokens = x.len() / self.weights.kv.cols();
+        let rotations = rotations.of(kernels.gpu, &self.rope, start, tokens)?;
+        let keys = self.keys_on_gpu(kernels, vectors, x, rotations)?;
+        kernels.store_window(&mut rings[self.layer], &keys, start, self.sizes.window)
+    }
+
+    /// [`Attention::draft`] of the tokens `x` of `block` on the GPU of `kernels`, the layer's
+    /// `vectors` and its ring of `rings` there; gives their outputs there.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `x` is not the block's tokens or `rings` are not for this layer's stages.
+    pub fn draft_on_gpu(
+        &self,
+        kernels: &Kernels,
+        vectors: &Vectors,
+        x: &CudaSlice<f32>,
+        block: &mut DraftBlock,
+        rings: &[Buffer<f32>],
+    ) -> Result<Buffer<f32>, GpuError> {
+        let gpu = kernels.gpu;
+        let shape = Heads {
+            count: self.sizes.heads,
+            dim: self.sizes.head_dim,
+            rope: self.sizes.rope_dim,
+            scale: self.scale,
+        };
+        let tokens = x.len() / self.weights.q_a.cols();
+        let rotations = (block.rotations).of(gpu, &self.rope, block.start, tokens)?;
+        let mut low_rank = self.weights.q_a.apply_on_gpu(gpu, x)?;
+        (kernels.rows).norm_rows(&mut low_rank, &vectors.q_norm, self.norm_eps)?;
+        let mut queries = self.weights.q_b.apply_on_gpu(gpu, &low_rank)?;
+        kernels.rope_rows(
+            &mut queries,
+            rotations,
+            shape.dim,
+            shape.rope,
+            Turn::Forward,
+        )?;
+        let keys = self.keys_on_gpu(kernels, vectors, x, rotations)?;
+        let rows = KeyRows {
+            ring: &rings[self.layer],
+            window: self.sizes.window,
+            chunk: &keys,
+            compressed: None,
+            lists: &block.lists,
+            counts: &block.counts,
+            stride: block.stride,
+        };
+        // A single token's heads go out as one part where one launch multiplies its groups.
+        let together = tokens == 1 && self.single_groups(gpu).is_some();
+        let groups = if together { 1 } else { self.sizes.out_groups };
+        let halves = (self.weights.out_a.iter()).all(|w| w.takes_halves(gpu, tokens));
+        let parts = kernels.attend_grouped(
+            &queries,
+            &rows,
+            &vectors.sinks,
+            rotations,
+            shape,
+            true,
+            groups,
+            halves,
+        )?;
+        self.project_out_on_gpu(kernels, &parts)
+    }
+
+    /// Whether a draft's products run on `gpu`: its projections are there.
+    pub fn drafts_on(&self, gpu: &Gpu) -> bool {
         let weights = &self.weights;
-        let ins = weights.q_a.is_on(gpu) && weights.kv.is_on(gpu);
+        let ins = [&weights.q_a, &weights.q_b, &weights.kv];
+        let ins = ins.iter().all(|w| w.is_on(gpu));
         ins && weights.out_b.is_on(gpu) && weights.out_a.iter().all(|w| w.is_on(gpu))
     }
 

@@ -1,7 +1,8 @@
 use super::{DraftCounts, Drafting, LATEST, PROBE, Ring, Verify};
 use crate::deepseek41::fixture::Reference;
-use crate::deepseek41::model::draft::Drafter;
+use crate::deepseek41::model::draft::{Card, DraftMemory, Drafter};
 use crate::deepseek41::model::{Model, Rows, Sequence};
+use crate::gpu::Gpu;
 use crate::payoff::{Phase, Rule, Step};
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::plan::Readers;
@@ -322,17 +323,73 @@ fn a_gated_rule_drafts_while_drafts_were_kept_and_else_probes() {
     assert_eq!(steps, want, "whether each step drafted");
 }
 
+/// The `DSpark` drafter in `draft` for the tiny `model`, its dense weights on `gpu`.
+fn on_card<'a>(tiny: &Reference, draft: &'a Reference, model: &Model, gpu: &'a Gpu) -> Drafter<'a> {
+    let hot = vec![Vec::new(); 3];
+    let (card, readers) = (Card { gpu, hot }, Readers::default());
+    let drafter = Drafter::load(
+        draft.gguf(),
+        &tiny.config(),
+        model.vocab(),
+        readers,
+        Some(&card),
+    );
+    drafter.unwrap()
+}
+
 /// Taken back with the sequence to a mark, either kind of drafter drafts as after a read that
-/// stopped there.
+/// stopped there, in memory or on a card.
 #[test]
 fn what_the_drafter_keeps_goes_back_with_the_sequence() {
     let (tiny_model, draft_model) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
     let (model, spark) = tiny(&tiny_model, &draft_model);
     let fly_model = Reference::open("dfly2-draft.gguf");
     let fly = drafter(&tiny_model, &fly_model, &model);
-    for drafter in [&spark, &fly] {
+    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
+    let on_card = on_card(&tiny_model, &draft_model, &model, &gpu);
+    for drafter in [&spark, &fly, &on_card] {
         goes_back_with_the_sequence(&model, drafter);
     }
+}
+
+/// A copy of a drafting on a card keeps its windows and their marks in host memory, as the copy of
+/// a conversation that leaves the GPU, and drafts from them as the drafting did when copied.
+#[test]
+fn a_copy_of_a_drafting_drafts_from_host_memory_as_its_original() {
+    let (tiny_model, draft_model) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
+    let (model, _) = tiny(&tiny_model, &draft_model);
+    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
+    let drafter = on_card(&tiny_model, &draft_model, &model, &gpu);
+    let tokens = tokens();
+    let mut sequence = model.sequence();
+    let mut drafting = Drafting::new(&drafter, Verify::Fixed(0), CONTEXT);
+    drafting.read(&drafter, &model, &mut sequence, &tokens[..6]);
+    drafting.mark(sequence.next());
+    let block = |sequence: &Sequence, memory: &DraftMemory, anchor: usize| {
+        let draft = drafter.draft_next(&model, sequence, tokens[anchor], memory);
+        let draft = draft.expect("a block after a read");
+        (draft.tokens.clone(), bits(&draft.logits()))
+    };
+    let marked = block(&sequence, &drafting.memory, 6);
+    let at_mark = sequence.clone();
+    for token in &tokens[6..9] {
+        drafting.next(&drafter, &model, &mut sequence, *token, Phase::Answer);
+    }
+    let latest = block(&sequence, &drafting.memory, 9);
+    let mut copy = drafting.clone();
+    assert!(!copy.memory.on_gpu() && !copy.marks[0].1.on_gpu());
+    assert_eq!(copy.bytes(), drafting.bytes(), "what the copy takes");
+    let copied_at = sequence.clone();
+    for token in &tokens[9..12] {
+        drafting.next(&drafter, &model, &mut sequence, *token, Phase::Answer);
+    }
+    assert_eq!(block(&copied_at, &copy.memory, 9), latest);
+    copy.rewind(&drafter, at_mark.next());
+    assert_eq!(block(&at_mark, &copy.memory, 6), marked);
+    // Its next step takes the windows back to the card.
+    let mut sequence = at_mark;
+    copy.next(&drafter, &model, &mut sequence, tokens[6], Phase::Answer);
+    assert!(copy.memory.on_gpu());
 }
 
 /// Asserts `drafter` drafts after going back to a mark as after a read that stopped there.

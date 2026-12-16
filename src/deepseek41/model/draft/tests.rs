@@ -108,7 +108,8 @@ fn stages_draft_what_the_reference_drafts() {
     assert_eq!(bits(&prefilled), bits(&got[got.len() - prefilled.len()..]));
 }
 
-/// A drafter whose dense weights and some experts sit on a card drafts what it drafts in memory.
+/// A drafter whose dense weights and some experts sit on a card drafts what it drafts in memory,
+/// its windows filled one position at a time or many at once.
 #[test]
 fn a_drafter_on_a_card_drafts_as_in_memory() {
     let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
@@ -131,16 +132,20 @@ fn a_drafter_on_a_card_drafts_as_in_memory() {
         Some(&card),
     );
     let on_card = on_card.unwrap();
-    let (want, got) = (drafts(&in_memory, &model, 0), drafts(&on_card, &model, 0));
     let tokens = |drafts: &[Draft]| {
         drafts
             .iter()
             .flat_map(|d| d.tokens.clone())
             .collect::<Vec<_>>()
     };
-    assert_eq!(tokens(&got), tokens(&want));
     let logits = |drafts: &[Draft]| drafts.iter().flat_map(Draft::logits).collect::<Vec<_>>();
-    assert_close(&logits(&got), &logits(&want), 4e-6, "logits");
+    // Eleven positions at once pass the window of four.
+    for prefilled in [0, 11] {
+        let want = drafts(&in_memory, &model, prefilled);
+        let got = drafts(&on_card, &model, prefilled);
+        assert_eq!(tokens(&got), tokens(&want));
+        assert_close(&logits(&got), &logits(&want), 4e-6, "logits");
+    }
 }
 
 /// The copy of `weights` on `gpu`.

@@ -6,7 +6,7 @@ mod gpu;
 #[cfg(test)]
 mod tests;
 
-pub use gpu::{GpuHandoff, Vectors, key_bytes};
+pub use gpu::{DraftBlock, DraftRings, GpuHandoff, Vectors, key_bytes};
 
 use crate::deepseek41::compressor::{Compressor, CompressorWeights, Pending};
 use crate::deepseek41::config::{self, AttentionSizes, Config};
@@ -671,23 +671,16 @@ impl<'a> Attention<'a> {
     }
 
     /// Attends each token of the block `x`, at positions after `last`, over the layer's window in
-    /// `memory` up to `last` and over every key of the block, as a draft stage does, its products
-    /// queued on the GPU of `kernels` where its weights are; writes each token's output into `out`.
+    /// `memory` up to `last` and over every key of the block, as a draft stage does; writes each
+    /// token's output into `out`.
     ///
     /// # Panics
     ///
-    /// When `x` is not whole tokens, `out` differs from it in length, `memory` is not for this
-    /// layer's model, or the GPU fails.
-    pub fn draft(
-        &self,
-        x: &[f32],
-        last: Position,
-        memory: &Memory,
-        out: &mut [f32],
-        kernels: Option<&Kernels>,
-    ) {
+    /// When `x` is not whole tokens, `out` differs from it in length, or `memory` is not for this
+    /// layer's model.
+    pub fn draft(&self, x: &[f32], last: Position, memory: &Memory, out: &mut [f32]) {
         let window: Vec<&[f32]> = memory.windows[self.layer].keys(last.0 as usize).collect();
-        self.draft_over(x, last, &window, out, kernels);
+        self.draft_over(x, last, &window, out, None);
     }
 
     /// Attends each token of the block `x`, at positions after `last`, over the keys of `context`

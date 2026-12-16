@@ -302,7 +302,7 @@ impl Drafting {
         if self.marks.len() == MARKS {
             self.marks.remove(0);
         }
-        self.marks.push((at, self.memory.clone()));
+        self.marks.push((at, self.memory.shared()));
     }
 
     /// Takes the windows back to the latest mark at or before `to`, where the sequence went back
@@ -316,7 +316,7 @@ impl Drafting {
         }
         self.marks.retain(|(marked, _)| *marked <= to);
         self.memory = match self.marks.last() {
-            Some((at, memory)) if *at == to => memory.clone(),
+            Some((at, memory)) if *at == to => memory.shared(),
             _ => drafter.memory(),
         };
     }
@@ -345,7 +345,7 @@ impl Drafting {
         self.counts
     }
 
-    /// Host memory its windows, their marks and its ring take.
+    /// Host memory its windows, their marks and its ring take in a clone.
     #[must_use]
     pub fn bytes(&self) -> usize {
         let marks = self.marks.iter().map(|(_, memory)| memory.bytes());
