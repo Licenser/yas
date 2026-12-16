@@ -5,8 +5,8 @@ use crate::markdown::to_html;
 use crate::openai::{
     AnswerCall, AssistantMessage, CallIndex, ChatCompletion, ChatCompletionChunk,
     ChatCompletionRequest, Choice, ChoiceIndex, ChunkChoice, CompletionId, Delta, ErrorBody,
-    ErrorKind, ErrorResponse, FinishReason, FunctionCall, Model, ModelId, ModelList, Role,
-    ToolCallId, UnixSeconds, Usage,
+    ErrorKind, ErrorResponse, FinishReason, FunctionCall, Logprobs, Model, ModelId, ModelList,
+    Role, TokenLogprob, ToolCallId, UnixSeconds, Usage,
 };
 use crate::stats::{Experts, Heat, Stats};
 use axum::body::Bytes;
@@ -148,6 +148,11 @@ async fn chat_completions(State(api): State<Arc<Api>>, body: Bytes) -> Result<Re
     if request.messages.is_empty() {
         return Err(ApiError::BadRequest("`messages` must not be empty".into()));
     }
+    let scored = request.scored().is_some();
+    if !scored && request.top_logprobs.is_some_and(|top| top.get() > 0) {
+        let reason = "`top_logprobs` above 0 needs `logprobs` to be true";
+        return Err(ApiError::BadRequest(reason.into()));
+    }
     let engine = api.engine()?;
     let stream = request.stream;
     let include_usage = request
@@ -166,7 +171,7 @@ async fn chat_completions(State(api): State<Arc<Api>>, body: Bytes) -> Result<Re
     if stream {
         Ok(Sse::new(chunks(answer, events, include_usage)).into_response())
     } else {
-        Ok(Json(complete(answer, events).await?).into_response())
+        Ok(Json(complete(answer, events, scored).await?).into_response())
     }
 }
 
@@ -247,7 +252,22 @@ impl Answer {
         let choice = ChunkChoice {
             index: ChoiceIndex(0),
             delta,
+            logprobs: None,
             finish_reason,
+        };
+        self.chunk(vec![choice], None)
+    }
+
+    /// A chunk of `text` with the log probabilities of `tokens`.
+    fn scored(&self, text: String, tokens: Vec<TokenLogprob>) -> Result<sse::Event, axum::Error> {
+        let choice = ChunkChoice {
+            index: ChoiceIndex(0),
+            delta: Delta {
+                content: Some(text),
+                ..Delta::default()
+            },
+            logprobs: Some(Logprobs { content: tokens }),
+            finish_reason: None,
         };
         self.chunk(vec![choice], None)
     }
@@ -263,18 +283,24 @@ fn answer_call(call: FunctionCall, index: Option<CallIndex>) -> AnswerCall {
     }
 }
 
-/// Collects the engine's events into one completion.
+/// Collects the engine's events into one completion, with log probabilities if it is `scored`.
 async fn complete(
     answer: Answer,
     mut events: UnboundedReceiver<Event>,
+    scored: bool,
 ) -> Result<ChatCompletion, ApiError> {
     let mut content = String::new();
+    let mut logprobs = scored.then(Logprobs::default);
     let mut reasoning: Option<String> = None;
     let mut calls = Vec::new();
     while let Some(event) = events.recv().await {
         match event {
             Event::Reasoning(text) => reasoning.get_or_insert_default().push_str(&text),
             Event::Text(text) => content.push_str(&text),
+            Event::Scored(text, tokens) => {
+                content.push_str(&text);
+                logprobs.get_or_insert_default().content.extend(tokens);
+            }
             Event::Call(call) => calls.push(answer_call(call, None)),
             Event::Finish {
                 reason,
@@ -293,6 +319,7 @@ async fn complete(
                             reasoning_content: reasoning,
                             tool_calls: calls,
                         },
+                        logprobs,
                         finish_reason: reason,
                     }],
                     usage: Usage::new(prompt, kept, completion),
@@ -362,6 +389,10 @@ fn chunks(
                         ..Delta::default()
                     };
                     streaming.answer.delta(delta, None)
+                }
+                Some(Event::Scored(text, tokens)) => {
+                    streaming.phase = Phase::Generating;
+                    streaming.answer.scored(text, tokens)
                 }
                 Some(Event::Call(call)) => {
                     streaming.phase = Phase::Generating;

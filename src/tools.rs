@@ -22,6 +22,8 @@ pub enum Syntax {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Part {
     Text(String),
+    /// Bytes that are no text: the markup of the calls after it, or white space around calls.
+    Markup(usize),
     Call(FunctionCall),
 }
 
@@ -111,6 +113,7 @@ impl<'a> CallReader<'a> {
             // The model may leave out the last closer.
             let closed = format!("{}{}", &self.held[start..], self.syntax.closers()[0]);
             if let Some(calls) = self.syntax.calls(&closed, self.tools) {
+                parts.push(Part::Markup(self.held.len()));
                 parts.extend(calls.into_iter().map(Part::Call));
                 return parts;
             }
@@ -118,7 +121,9 @@ impl<'a> CallReader<'a> {
             self.pass(opened, &mut parts);
             self.settle(&mut parts);
         }
-        if !(self.called && self.held.trim().is_empty()) {
+        if self.called && self.held.trim().is_empty() {
+            parts.push(Part::Markup(self.held.len()));
+        } else {
             self.pass(self.held.len(), &mut parts);
         }
         parts
@@ -152,6 +157,7 @@ impl<'a> CallReader<'a> {
             };
             self.searched = end;
             if let Some(calls) = self.syntax.calls(&self.held[start..end], self.tools) {
+                parts.push(Part::Markup(end));
                 parts.extend(calls.into_iter().map(Part::Call));
                 self.held.drain(..end);
                 self.block = None;

@@ -45,8 +45,8 @@ fn text(text: &str) -> Part {
     Part::Text(text.into())
 }
 
-/// The parts of the answer `pieces` make, texts that follow each other as one.
-fn read<'p>(
+/// The parts of the answer `pieces` make, as they are settled.
+fn parts<'p>(
     syntax: Syntax,
     tools: &[Tool],
     pieces: impl IntoIterator<Item = &'p str>,
@@ -54,9 +54,19 @@ fn read<'p>(
     let mut reader = CallReader::new(syntax, tools);
     let mut parts: Vec<Part> = pieces.into_iter().flat_map(|p| reader.push(p)).collect();
     parts.extend(reader.finish());
+    parts
+}
+
+/// The texts and calls of the answer `pieces` make, texts that follow each other as one.
+fn read<'p>(
+    syntax: Syntax,
+    tools: &[Tool],
+    pieces: impl IntoIterator<Item = &'p str>,
+) -> Vec<Part> {
     let mut joined: Vec<Part> = Vec::new();
-    for part in parts {
+    for part in parts(syntax, tools, pieces) {
         match (joined.last_mut(), part) {
+            (_, Part::Markup(_)) => {}
             (Some(Part::Text(before)), Part::Text(text)) => before.push_str(&text),
             (_, part) => joined.push(part),
         }
@@ -384,6 +394,25 @@ proptest! {
         at.sort_unstable();
         let pieces = at.windows(2).map(|ends| &answer[ends[0]..ends[1]]);
         prop_assert_eq!(read(syntax, &TOOLS, pieces), read(syntax, &TOOLS, [answer.as_str()]));
+    }
+
+    /// Texts and markup are the answer's bytes in order, however its tokens cut it.
+    #[test]
+    fn texts_and_markup_cover_the_answer((syntax, answer) in written()) {
+        let characters: Vec<&str> = answer.split_inclusive(|_: char| true).collect();
+        for pieces in [vec![answer.as_str()], characters] {
+            let mut rest = answer.as_str();
+            for part in parts(syntax, &TOOLS, pieces) {
+                let after = match &part {
+                    Part::Text(text) => rest.strip_prefix(text.as_str()),
+                    Part::Markup(bytes) => rest.get(*bytes..),
+                    Part::Call(_) => Some(rest),
+                };
+                prop_assert!(after.is_some(), "{part:?} at {rest:?}");
+                rest = after.unwrap();
+            }
+            prop_assert_eq!(rest, "");
+        }
     }
 
     /// An answer without a call reaches the client as the model wrote it.

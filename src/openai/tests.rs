@@ -2,9 +2,9 @@ use super::{
     Arguments, AssistantMessage, ChatCompletion, ChatCompletionChunk, ChatCompletionRequest,
     Choice, ChoiceIndex, ChunkChoice, CompletionId, Content, ContentPart, Delta, ErrorBody,
     ErrorKind, ErrorResponse, FinishReason, FrequencyPenalty, Function, FunctionCall, LogitBias,
-    Message, MinP, Model, ModelId, ModelList, PresencePenalty, RepetitionPenalty, Role, Seed, Stop,
-    StreamOptions, Temperature, Thinking, Tool, ToolCall, ToolCallId, TopK, TopP, UnixSeconds,
-    Usage,
+    Logprob, Logprobs, Message, MinP, Model, ModelId, ModelList, PresencePenalty,
+    RepetitionPenalty, Role, Seed, Stop, StreamOptions, Temperature, Thinking, TokenLogprob, Tool,
+    ToolCall, ToolCallId, TopK, TopLogprobs, TopP, UnixSeconds, Usage,
 };
 use crate::tokens::{TokenCount, TokenId};
 use proptest::collection::{hash_map, vec};
@@ -241,6 +241,51 @@ fn logit_biases_out_of_range_and_for_no_token_are_refused() {
         let refused = serde_json::from_value::<ChatCompletionRequest>(body).unwrap_err();
         assert!(refused.to_string().contains(reason), "{refused}");
     }
+}
+
+/// Log probabilities are told only to a request that sets `logprobs`, with as many of the
+/// likeliest tokens as it asks for.
+#[test]
+fn a_request_is_scored_when_it_asks_for_logprobs() {
+    for (asked, top) in [
+        (json!({}), None),
+        (json!({"logprobs": null}), None),
+        (json!({"logprobs": false}), None),
+        (json!({"logprobs": true}), Some(0)),
+        (json!({"logprobs": true, "top_logprobs": null}), Some(0)),
+        (json!({"logprobs": true, "top_logprobs": 20}), Some(20)),
+    ] {
+        let mut body = json!({"messages": []});
+        let fields = asked.as_object().unwrap().clone();
+        body.as_object_mut().unwrap().extend(fields);
+        let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        assert_eq!(request.scored(), top.map(TopLogprobs), "{asked}");
+    }
+    let many = json!({"messages": [], "logprobs": true, "top_logprobs": 21});
+    let refused = serde_json::from_value::<ChatCompletionRequest>(many).unwrap_err();
+    assert!(refused.to_string().contains("`top_logprobs`"), "{refused}");
+}
+
+#[test]
+fn log_probabilities_are_written_the_way_openai_writes_them() {
+    let logprob = |token: &str, logprob, bytes: Option<&[u8]>| Logprob {
+        token: token.into(),
+        logprob,
+        bytes: bytes.map(<[u8]>::to_vec),
+    };
+    let content = vec![TokenLogprob {
+        token: logprob("Hi", -0.5, Some(b"Hi")),
+        top_logprobs: vec![logprob("<end>", -1.5, None)],
+    }];
+    assert_eq!(
+        written(&Logprobs { content }),
+        json!({"content": [{
+            "token": "Hi",
+            "logprob": -0.5,
+            "bytes": [72, 105],
+            "top_logprobs": [{"token": "<end>", "logprob": -1.5, "bytes": null}]
+        }]})
+    );
 }
 
 /// The request of an answer that called a tool with `arguments`.
@@ -491,6 +536,7 @@ proptest! {
                     reasoning_content: reasoning.clone(),
                     tool_calls: Vec::new(),
                 },
+                logprobs: None,
                 finish_reason,
             }],
             usage: Usage::new(prompt, kept, completion),
@@ -536,6 +582,7 @@ proptest! {
                     reasoning_content: reasoning.clone(),
                     tool_calls: Vec::new(),
                 },
+                logprobs: None,
                 finish_reason: finish.map(|(reason, _)| reason),
             }],
             usage: usage.map(|(prompt, kept, completion)| Usage::new(prompt, kept, completion)),

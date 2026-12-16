@@ -4,7 +4,8 @@ use crate::engine::{Engine, Event, Job, QueueDepth};
 use crate::gpu::Bytes;
 use crate::markdown::to_html;
 use crate::openai::{
-    Arguments, ChatCompletionRequest, Content, FinishReason, FunctionCall, Message, ModelId,
+    Arguments, ChatCompletionRequest, Content, FinishReason, FunctionCall, Logprob, Message,
+    ModelId, TokenLogprob,
 };
 use crate::progress::Phase;
 use crate::prompt::Prompter;
@@ -268,6 +269,66 @@ async fn stream_sends_role_text_finish_and_usage_then_done() {
     );
 }
 
+/// Each piece's log probabilities come in its chunk, and all of them in a plain answer, one
+/// without text included.
+#[tokio::test]
+async fn log_probabilities_come_with_their_text() {
+    let scored = |token: &str, logprob| TokenLogprob {
+        token: Logprob {
+            token: token.into(),
+            logprob,
+            bytes: Some(token.into()),
+        },
+        top_logprobs: vec![],
+    };
+    let (answering, _requests) = engine(vec![
+        Event::Scored("Hel".into(), vec![scored("Hello", -0.5)]),
+        Event::Scored("lo!".into(), vec![scored("!", -1.5)]),
+        finish(FinishReason::Stop, 3, 1, 2),
+    ]);
+    let app = router(Some(loaded(answering)), None);
+    let hello = json!({"token": "Hello", "logprob": -0.5, "bytes": b"Hello", "top_logprobs": []});
+    let mark = json!({"token": "!", "logprob": -1.5, "bytes": b"!", "top_logprobs": []});
+
+    let (_, plain) = call(app.clone(), chat(&json!({"logprobs": true}))).await;
+    let choice = json_of(&plain)["choices"][0].clone();
+    assert_eq!(choice["message"]["content"], "Hello!");
+    assert_eq!(choice["logprobs"], json!({"content": [hello, mark]}));
+
+    let request = chat(&json!({"logprobs": true, "stream": true}));
+    let (_, streamed) = call(app, request).await;
+    let data = sse_data(&streamed);
+    let choices: Vec<Value> = (data[1..data.len() - 1].iter())
+        .map(|data| json_of(data)["choices"][0].clone())
+        .collect();
+    assert_eq!(
+        choices,
+        [
+            json!({"index": 0, "delta": {"content": "Hel"}, "logprobs": {"content": [hello]}, "finish_reason": null}),
+            json!({"index": 0, "delta": {"content": "lo!"}, "logprobs": {"content": [mark]}, "finish_reason": null}),
+            json!({"index": 0, "delta": {}, "finish_reason": "stop"}),
+        ]
+    );
+
+    let (silent, _requests) = engine(vec![finish(FinishReason::Stop, 3, 1, 0)]);
+    let request = chat(&json!({"logprobs": true}));
+    let (_, plain) = call(router(Some(loaded(silent)), None), request).await;
+    assert_eq!(
+        json_of(&plain)["choices"][0]["logprobs"],
+        json!({"content": []})
+    );
+}
+
+/// A request for none of the likeliest tokens is answered without log probabilities.
+#[tokio::test]
+async fn no_top_logprobs_need_no_logprobs() {
+    let (engine, _requests) = engine(vec![finish(FinishReason::Stop, 1, 0, 0)]);
+    let request = chat(&json!({"top_logprobs": 0}));
+    let (status, body) = call(router(Some(loaded(engine)), None), request).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(json_of(&body)["choices"][0].get("logprobs").is_none());
+}
+
 /// A call of `ls` in an answer, as the engine reads it.
 fn ls(path: &str) -> Event {
     let arguments = json!({"path": path, "all": true});
@@ -362,6 +423,10 @@ async fn bad_requests_are_refused_with_the_reason() {
         (
             r#"{"messages": [{"role": "user", "content": "Hi"}], "temperature": 2.5}"#,
             "temperature",
+        ),
+        (
+            r#"{"messages": [{"role": "user", "content": "Hi"}], "top_logprobs": 2}"#,
+            "`logprobs`",
         ),
     ] {
         let (status, error) = call(router(None, None), post(body)).await;

@@ -386,7 +386,12 @@ fn pick_cut(
 
 /// Fills `candidates` with the logits and ids of the `most` likeliest tokens, 1 or more, of those
 /// whose logit lies above `floor`: the lowest ids among equals, in the order of their ids.
-fn likeliest(logits: &[f32], mut floor: f32, most: usize, candidates: &mut Vec<(f32, u32)>) {
+pub(crate) fn likeliest(
+    logits: &[f32],
+    mut floor: f32,
+    most: usize,
+    candidates: &mut Vec<(f32, u32)>,
+) {
     let keep = |candidates: &mut Vec<(f32, u32)>| {
         candidates.select_nth_unstable_by(most - 1, |a, b| heavier(*a, *b));
         candidates.truncate(most);
@@ -467,7 +472,7 @@ fn nucleus(candidates: &mut [(f32, u32)], mass: f64) -> (usize, f64) {
 }
 
 /// Heaviest first, the lower id first among equals.
-fn heavier(a: (f32, u32), b: (f32, u32)) -> Ordering {
+pub(crate) fn heavier(a: (f32, u32), b: (f32, u32)) -> Ordering {
     b.0.total_cmp(&a.0).then(a.1.cmp(&b.1))
 }
 

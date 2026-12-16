@@ -1,12 +1,13 @@
 use super::{Answered, Pace, answer};
 use crate::chat::ChatTemplate;
 use crate::engine::{Engine, Event, QueueDepth};
-use crate::openai::{ChatCompletionRequest, FinishReason, FunctionCall, ModelId};
+use crate::openai::{ChatCompletionRequest, FinishReason, FunctionCall, ModelId, TokenLogprob};
 use crate::prompt::Prompter;
 use crate::tokenizer::Tokenizer;
 use crate::tokenizer::fixture::{TOKENIZER, VOCABULARY, tokenizer};
 use crate::tokens::{TokenCount, TokenId};
 use proptest::collection::vec;
+use proptest::option;
 use proptest::prelude::*;
 use serde_json::{Value, json};
 use std::sync::{Arc, LazyLock};
@@ -32,16 +33,32 @@ struct Run {
 impl Run {
     fn text(&self) -> String {
         let texts = self.events.iter().filter_map(|event| match event {
-            Event::Text(text) => Some(text.as_str()),
+            Event::Text(text) | Event::Scored(text, _) => Some(text.as_str()),
             Event::Reasoning(_) | Event::Call(_) | Event::Finish { .. } => None,
         });
         texts.collect()
     }
 
+    /// The pieces of the text, each with the scores of the tokens told with it.
+    fn scored(&self) -> Vec<(&str, &[TokenLogprob])> {
+        let scored = self.events.iter().filter_map(|event| match event {
+            Event::Scored(text, tokens) => Some((text.as_str(), tokens.as_slice())),
+            Event::Reasoning(_) | Event::Text(_) | Event::Call(_) | Event::Finish { .. } => None,
+        });
+        scored.collect()
+    }
+
+    /// The bytes of the tokens told with the text.
+    fn told(&self) -> Vec<u8> {
+        let tokens = self.scored().into_iter().flat_map(|(_, tokens)| tokens);
+        let bytes = tokens.flat_map(|scored| scored.token.bytes.as_deref().unwrap());
+        bytes.copied().collect()
+    }
+
     fn reasoning(&self) -> String {
         let texts = self.events.iter().filter_map(|event| match event {
             Event::Reasoning(text) => Some(text.as_str()),
-            Event::Text(_) | Event::Call(_) | Event::Finish { .. } => None,
+            Event::Text(_) | Event::Scored(..) | Event::Call(_) | Event::Finish { .. } => None,
         });
         texts.collect()
     }
@@ -49,7 +66,7 @@ impl Run {
     fn calls(&self) -> Vec<&FunctionCall> {
         let calls = self.events.iter().filter_map(|event| match event {
             Event::Call(call) => Some(call),
-            Event::Reasoning(_) | Event::Text(_) | Event::Finish { .. } => None,
+            Event::Reasoning(_) | Event::Text(_) | Event::Scored(..) | Event::Finish { .. } => None,
         });
         calls.collect()
     }
@@ -62,7 +79,7 @@ impl Run {
                 completion,
                 ..
             } => Some((*reason, *prompt, *completion)),
-            Event::Reasoning(_) | Event::Text(_) | Event::Call(_) => None,
+            Event::Reasoning(_) | Event::Text(_) | Event::Scored(..) | Event::Call(_) => None,
         }
     }
 
@@ -70,7 +87,7 @@ impl Run {
     fn take_kept(&mut self) -> Option<TokenCount> {
         match self.events.last_mut()? {
             Event::Finish { kept, .. } => Some(std::mem::take(kept)),
-            Event::Reasoning(_) | Event::Text(_) | Event::Call(_) => None,
+            Event::Reasoning(_) | Event::Text(_) | Event::Scored(..) | Event::Call(_) => None,
         }
     }
 }
@@ -326,6 +343,55 @@ fn a_requests_settings_reach_the_sampler() {
     }
 }
 
+/// The scores are of the model's own logits: a bias that decides every pick leaves the token the
+/// model holds likeliest, whose logit is 1 against the others' 0, the first in its place.
+#[test]
+fn scores_are_the_models_whatever_the_request_weighs() {
+    let asked = json!({
+        "logprobs": true, "top_logprobs": 2, "logit_bias": {"67": 100}, "max_tokens": 2
+    });
+    let run = run(&asked, &ids("bb"), 100, true);
+    assert_eq!(run.text(), "aa");
+    let others = f64::from(u32::try_from(VOCABULARY.tokens.len()).unwrap());
+    let total = (1.0_f64.exp() + others).ln();
+    let close = |logprob: f32, want: f64| (f64::from(logprob) - want).abs() < 1e-5;
+    let tokens: Vec<&TokenLogprob> = run.scored().into_iter().flat_map(|(_, t)| t).collect();
+    assert_eq!(tokens.len(), 2);
+    for scored in tokens {
+        assert_eq!(scored.token.token, "a");
+        assert!(close(scored.token.logprob, -total), "{scored:?}");
+        assert_eq!(scored.top_logprobs.len(), 2);
+        assert_eq!(scored.top_logprobs[0].token, "b");
+        assert!(
+            close(scored.top_logprobs[0].logprob, 1.0 - total),
+            "{scored:?}"
+        );
+    }
+}
+
+/// The tokens told are those of the text: none of the reasoning's, nor the one that ends it.
+#[test]
+fn reasoning_is_not_scored() {
+    let script = [ids("Hello"), vec![reasoning_end()], ids("world")].concat();
+    let asked = json!({"logprobs": true, "chat_template_kwargs": {"enable_thinking": true}});
+    let run = run(&asked, &script, 100, true);
+    assert_eq!(run.reasoning(), "Hello");
+    assert_eq!(run.text(), "world");
+    assert_eq!(run.told(), b"world");
+}
+
+/// A token is told when any of its text is the answer's: `.\n` begins the white space in front of
+/// the call, and token 355, `> `, ends the call and begins the text after it.
+#[test]
+fn the_tokens_of_a_call_are_not_told() {
+    let before = format!("I look.\n\n{}", CALL.strip_suffix('>').unwrap());
+    let script = [ids(&before), vec![355], ids("done")].concat();
+    let run = run(&offering(&json!({"logprobs": true})), &script, 1000, true);
+    assert_eq!(run.calls().len(), 1);
+    assert_eq!(run.text(), "I look. done");
+    assert_eq!(String::from_utf8(run.told()).unwrap(), "I look.\n> done");
+}
+
 #[test]
 fn the_answer_ends_where_the_context_does() {
     let script = ids("Hello world, and so on and on and on");
@@ -420,6 +486,45 @@ proptest! {
         let plain = run(&json!({"max_tokens": limit}), &script, 1000, true);
         prop_assert_eq!(plain.reasoning(), "");
         prop_assert_eq!(plain.text(), decoded(&words));
+    }
+
+    /// Log probabilities change nothing else about an answer, and each piece of it comes with the
+    /// tokens whose text begins in it: those cut off by a stop sequence are not told.
+    #[test]
+    fn each_token_is_told_with_the_first_of_its_text(
+        script in vec(2..738_u32, 1..24),
+        stop in option::of((any::<prop::sample::Index>(), 1..4_usize)),
+        limit in 1..30_usize,
+    ) {
+        let stop = stop.map(|(at, length)| {
+            let at = at.index(script.len());
+            decoded(&script[at..script.len().min(at + length)])
+        });
+        let mut asked = json!({"max_tokens": limit, "stop": stop});
+        let plain = run(&asked, &script, 1000, true);
+        asked["logprobs"] = json!(true);
+        let scored = run(&asked, &script, 1000, true);
+        prop_assert_eq!(scored.text(), plain.text());
+        prop_assert_eq!(scored.finish(), plain.finish());
+        prop_assert_eq!(&scored.fed, &plain.fed);
+
+        // Where each token's text begins in the answer's, which a control token has no part in.
+        let mut decoder = TOKENIZER.decoder();
+        let (mut begins, mut length) = (Vec::new(), 0);
+        for token in script.iter().copied().map(TokenId).take(limit) {
+            if !TOKENIZER.is_control(token) {
+                begins.push((length, TOKENIZER.bytes(token).unwrap()));
+            }
+            length += decoder.push(token).unwrap().len();
+        }
+        let (mut sent, mut told) = (0, Vec::new());
+        for (text, tokens) in scored.scored() {
+            sent += text.len();
+            told.extend(tokens.iter().map(|scored| scored.token.bytes.as_deref().unwrap()));
+            let begun = begins.iter().take_while(|(at, _)| *at < sent);
+            let begun: Vec<&[u8]> = begun.map(|&(_, bytes)| bytes).collect();
+            prop_assert_eq!(&told, &begun);
+        }
     }
 
     /// The prompt tokens the model has read stay out of its first call and are counted as kept;

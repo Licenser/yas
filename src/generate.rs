@@ -5,6 +5,7 @@
 mod tests;
 
 use crate::engine::{Event, Job, Reply};
+use crate::logprobs::Scores;
 use crate::openai::{FinishReason, Stop, Thinking};
 use crate::probes;
 use crate::sampler::{Sampler, Settings};
@@ -63,6 +64,7 @@ pub fn answer(
         calls: syntax.map(|syntax| CallReader::new(syntax, request.tools())),
         called: false,
         filter: StopFilter::new(stop),
+        scores: (request.scored()).map(|top| Scores::new(tokenizer, top)),
         limit: request
             .max_completion_tokens
             .map_or(room, |max| max.min(room)),
@@ -212,6 +214,8 @@ struct Generation<'a> {
     /// Whether the answer has called a tool.
     called: bool,
     filter: StopFilter,
+    /// The log probabilities of the answer's tokens, when the request asks for them.
+    scores: Option<Scores<'a>>,
     /// The most tokens the answer may take.
     limit: TokenCount,
     /// The tokens sampled so far.
@@ -232,6 +236,9 @@ impl Generation<'_> {
                 return self.end(FinishReason::Length);
             }
             let mut logits = next(&fed);
+            // The sampler weighs the logits in place; the scores are of the model's own.
+            let scoring = self.scores.is_some() && self.reasoning.is_none();
+            let own = scoring.then(|| logits.clone());
             probes::sample_start();
             let token = self.sampler.sample(&mut logits);
             probes::sample_done(token);
@@ -248,6 +255,9 @@ impl Generation<'_> {
                 if self.reasoning.is_some() {
                     send(self.reply, piece, Event::Reasoning)?;
                 } else {
+                    if let (Some(scores), Some(own)) = (&mut self.scores, own) {
+                        scores.token(token, &own, piece.len());
+                    }
                     let parts = self.parts(piece);
                     if self.pass(parts)? {
                         return Ok((self.reason(FinishReason::Stop), self.completion));
@@ -271,13 +281,23 @@ impl Generation<'_> {
     fn pass(&mut self, parts: Vec<Part>) -> Result<bool, Cut> {
         for part in parts {
             match part {
-                Part::Text(text) => match self.filter.push(&text) {
-                    Passed::Text(text) => send(self.reply, text, Event::Text)?,
-                    Passed::Stopped(text) => {
-                        send(self.reply, text, Event::Text)?;
-                        return Ok(true);
+                Part::Text(text) => {
+                    if let Some(scores) = &mut self.scores {
+                        scores.read(text.len());
                     }
-                },
+                    match self.filter.push(&text) {
+                        Passed::Text(text) => say(self.reply, &mut self.scores, text)?,
+                        Passed::Stopped(text) => {
+                            say(self.reply, &mut self.scores, text)?;
+                            return Ok(true);
+                        }
+                    }
+                }
+                Part::Markup(bytes) => {
+                    if let Some(scores) = &mut self.scores {
+                        scores.skip(bytes);
+                    }
+                }
                 Part::Call(call) => {
                     self.called = true;
                     // A client that has gone is found below.
@@ -307,20 +327,34 @@ impl Generation<'_> {
             send(self.reply, rest, Event::Reasoning)?;
             return Ok((reason, self.completion));
         }
+        if let Some(scores) = &mut self.scores {
+            scores.wrote(rest.len());
+        }
         let mut parts = self.parts(rest);
         parts.extend(self.calls.take().into_iter().flat_map(CallReader::finish));
         let stopped = self.pass(parts)?;
         let ended = (self.reason(reason), self.completion);
         if !stopped {
             let (Passed::Text(rest) | Passed::Stopped(rest)) = self.filter.finish();
-            send(self.reply, rest, Event::Text)?;
+            say(self.reply, &mut self.scores, rest)?;
         }
         Ok(ended)
     }
 }
 
+/// Sends `text` of the answer, with the log probabilities `scores` tells for it.
+fn say(reply: &Reply, scores: &mut Option<Scores<'_>>, text: String) -> Result<(), Cut> {
+    match scores {
+        Some(scores) => {
+            let tokens = scores.tell(text.len());
+            send(reply, text, |text| Event::Scored(text, tokens))
+        }
+        None => send(reply, text, Event::Text),
+    }
+}
+
 /// Sends `text` as the event `kind` makes of it, unless it is empty.
-fn send(reply: &Reply, text: String, kind: fn(String) -> Event) -> Result<(), Cut> {
+fn send(reply: &Reply, text: String, kind: impl FnOnce(String) -> Event) -> Result<(), Cut> {
     if text.is_empty() || reply.send(kind(text)) {
         Ok(())
     } else {

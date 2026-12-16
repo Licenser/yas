@@ -76,6 +76,16 @@ pub struct RepetitionPenalty(f32);
 #[serde(try_from = "f32")]
 pub struct LogitBias(f32);
 
+/// How many of the likeliest tokens are told in each place of an answer, from 0 to 20.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "u32")]
+pub struct TopLogprobs(u32);
+
+/// More of the likeliest tokens than an answer tells in one place.
+#[derive(Debug, thiserror::Error)]
+#[error("`top_logprobs` must be between 0 and 20, got {0}")]
+pub struct TooManyLogprobs(u32);
+
 /// A repetition penalty that is no number above 0.
 #[derive(Debug, thiserror::Error)]
 #[error("`repetition_penalty` must be a number above 0, got {0}")]
@@ -255,6 +265,26 @@ impl LogitBias {
     }
 }
 
+impl TryFrom<u32> for TopLogprobs {
+    type Error = TooManyLogprobs;
+
+    fn try_from(count: u32) -> Result<Self, Self::Error> {
+        if count <= 20 {
+            Ok(Self(count))
+        } else {
+            Err(TooManyLogprobs(count))
+        }
+    }
+}
+
+impl TopLogprobs {
+    /// The number of tokens.
+    #[must_use]
+    pub fn get(self) -> u32 {
+        self.0
+    }
+}
+
 /// The body of `POST /v1/chat/completions`. Other fields, `model` among them, are skipped: yas
 /// answers with the model it has loaded.
 #[derive(Debug, Deserialize)]
@@ -273,6 +303,9 @@ pub struct ChatCompletionRequest {
     pub frequency_penalty: Option<FrequencyPenalty>,
     pub repetition_penalty: Option<RepetitionPenalty>,
     pub logit_bias: Option<HashMap<TokenId, LogitBias>>,
+    /// Whether the answer's text comes with the log probabilities of its tokens.
+    pub logprobs: Option<bool>,
+    pub top_logprobs: Option<TopLogprobs>,
     pub stop: Option<Stop>,
     pub seed: Option<Seed>,
     pub chat_template_kwargs: Option<TemplateKwargs>,
@@ -287,6 +320,13 @@ impl ChatCompletionRequest {
         (self.chat_template_kwargs.as_ref())
             .map(|kwargs| kwargs.enable_thinking)
             .unwrap_or_default()
+    }
+
+    /// How many of the likeliest tokens are told with the log probability of each of the answer's,
+    /// when the request asks for log probabilities.
+    #[must_use]
+    pub fn scored(&self) -> Option<TopLogprobs> {
+        (self.logprobs == Some(true)).then(|| self.top_logprobs.unwrap_or_default())
     }
 
     /// The tools the model may call in its answer.
@@ -487,7 +527,34 @@ pub struct ChatCompletion {
 pub struct Choice {
     pub index: ChoiceIndex,
     pub message: AssistantMessage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logprobs: Option<Logprobs>,
     pub finish_reason: FinishReason,
+}
+
+/// The log probabilities of the tokens of an answer's text, or of the piece one chunk adds.
+#[derive(Debug, Default, Serialize)]
+pub struct Logprobs {
+    pub content: Vec<TokenLogprob>,
+}
+
+/// The log probability of a token of the answer, and the likeliest tokens in its place.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TokenLogprob {
+    #[serde(flatten)]
+    pub token: Logprob,
+    /// Likeliest first.
+    pub top_logprobs: Vec<Logprob>,
+}
+
+/// A token and the natural logarithm of its probability.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Logprob {
+    /// Its text, with U+FFFD for bytes that are no whole character.
+    pub token: String,
+    pub logprob: f32,
+    /// The bytes of its text; none for a token that steers the model.
+    pub bytes: Option<Vec<u8>>,
 }
 
 /// The model's answer.
@@ -599,6 +666,8 @@ pub struct ChatCompletionChunk {
 pub struct ChunkChoice {
     pub index: ChoiceIndex,
     pub delta: Delta,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logprobs: Option<Logprobs>,
     pub finish_reason: Option<FinishReason>,
 }
 

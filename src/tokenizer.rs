@@ -228,7 +228,8 @@ impl Tokenizer {
             .flatten()
     }
 
-    fn bytes(&self, token: TokenId) -> Result<&[u8], TokenizerError> {
+    /// The bytes of text `token` stands for, none for a control token.
+    pub(crate) fn bytes(&self, token: TokenId) -> Result<&[u8], TokenizerError> {
         let i = token.0 as usize;
         match self.offsets.get(i..=i + 1) {
             Some(&[start, end]) => Ok(&self.text[start..end]),
