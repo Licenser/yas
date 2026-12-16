@@ -437,11 +437,11 @@ fn single_tokens_of_every_int8_type_are_int8_dot_products() {
     }
 }
 
-/// On each architecture, matrices of each int8 type in one single-token launch each give the
-/// decoded rows' dot products with their own token rounded to int8, also when their rows fill no
-/// whole block.
+/// On each architecture, matrices of each int8 type in one launch each give the decoded rows' dot
+/// products with their own rows of a single token or a few, rounded to int8, also when the
+/// matrices' rows fill no whole block.
 #[test]
-fn single_tokens_of_every_int8_type_together_are_int8_dot_products() {
+fn few_tokens_of_every_int8_type_together_are_int8_dot_products() {
     let mut rng = StdRng::seed_from_u64(10);
     let kinds = [
         GgmlType::IQ2_XXS,
@@ -470,20 +470,25 @@ fn single_tokens_of_every_int8_type_together_are_int8_dot_products() {
                 .collect();
             let on: Vec<GpuMatrix> = matrices.iter().map(|m| gpu.matrix(m).unwrap()).collect();
             let on: Vec<&GpuMatrix> = on.iter().collect();
-            let tokens: Vec<f32> = (0..count * cols)
-                .map(|_| rng.random_range(-1.0..1.0))
-                .collect();
-            let rounded = (gpu.rounded_to_int8(&gpu.upload(&tokens).unwrap(), cols)).unwrap();
-            let mut out = gpu.zeros(count * rows).unwrap();
-            (gpu.single_int8_products(&on, &rounded, int8_row_bytes(cols), &mut out)).unwrap();
-            let got = gpu.download(&out).unwrap();
-            for (m, (matrix, token)) in matrices.iter().zip(tokens.chunks_exact(cols)).enumerate() {
-                let off = off_from_decoded(gpu, matrix, token, &got[m * rows..(m + 1) * rows]);
-                assert!(
-                    off.is_none(),
-                    "{kind:?}, matrix {m} on {gpu:?}: {}",
-                    off.unwrap_or_default()
-                );
+            for tokens in [1, 3, FEW_TOKENS] {
+                let x: Vec<f32> = (0..tokens * count * cols)
+                    .map(|_| rng.random_range(-1.0..1.0))
+                    .collect();
+                let rounded = (gpu.rounded_to_int8(&gpu.upload(&x).unwrap(), cols)).unwrap();
+                let mut out = gpu.zeros(tokens * count * rows).unwrap();
+                let stride = int8_row_bytes(cols);
+                (gpu.few_int8_products(&on, &rounded, stride, tokens, &mut out)).unwrap();
+                let got = gpu.download(&out).unwrap();
+                let each = x.chunks_exact(cols).zip(got.chunks_exact(rows));
+                for (i, (x, got)) in each.enumerate() {
+                    let (token, m) = (i / count, i % count);
+                    let off = off_from_decoded(gpu, &matrices[m], x, got);
+                    assert!(
+                        off.is_none(),
+                        "{kind:?}, matrix {m}, token {token} of {tokens} on {gpu:?}: {}",
+                        off.unwrap_or_default()
+                    );
+                }
             }
         }
     }

@@ -1644,11 +1644,29 @@ struct OneRow {
         }                                                                                                        \
     }
 
-// The few-token kernel: `tokens` rows of `x`, at most `FEW_TOKENS`.
+// The few-token kernels: `tokens` rows of `x`, at most `FEW_TOKENS`; the grouped one multiplies matrix `blockIdx.y`
+// with each token's int8 row for it, a token's rows, `x_stride` bytes apart, and its outputs after another's.
 #define FEW_PRODUCTS(name, Levels)                                                                               \
     extern "C" __global__ void __launch_bounds__(Levels::ROWS * 32)                                              \
         int8_##name##_8(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols, int tokens) {  \
         few_products<Levels>(w, x, out, rows, cols, tokens);                                                     \
+    }                                                                                                            \
+    extern "C" __global__ void __launch_bounds__(Levels::ROWS * 32)                                              \
+        int8_grouped_##name##_8(Matrices matrices, const uint8_t* x, float* out, int rows, int cols,             \
+                                int x_stride, int tokens) {                                                      \
+        const int m = blockIdx.y, count = gridDim.y;                                                             \
+        const auto* w = static_cast<const Levels::Block*>(matrices.pick(m));                                     \
+        int row;                                                                                                 \
+        float sums[FEW_TOKENS];                                                                                  \
+        few_product<Levels>(w, x + static_cast<size_t>(m) * x_stride, static_cast<size_t>(count) * x_stride,     \
+                            rows, cols, blockIdx.x, tokens, row, sums);                                          \
+        if (threadIdx.x % single_lanes(cols) == 0 && row < rows) {                                               \
+            _Pragma("unroll") for (int t = 0; t < FEW_TOKENS; ++t) {                                             \
+                if (t < tokens) {                                                                                \
+                    out[static_cast<size_t>(t * count + m) * rows + row] = sums[t];                              \
+                }                                                                                                \
+            }                                                                                                    \
+        }                                                                                                        \
     }
 
 FEW_PRODUCTS(iq2_xxs, Iq2XxsLevels)

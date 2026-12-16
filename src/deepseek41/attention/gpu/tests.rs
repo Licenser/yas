@@ -6,7 +6,7 @@ use crate::deepseek41::kernels::{Attended, CompressedRows, Heads, Kernels, KeyRo
 use crate::deepseek41::load::Loader;
 use crate::deepseek41::rope::Rope;
 use crate::gguf::GgmlType;
-use crate::gpu::{Buffer, Gpu, GpuMatrix};
+use crate::gpu::{Buffer, Gpu};
 use crate::matrix::Matrix;
 use crate::tokens::Position;
 use crate::weights::{Weights, read_in};
@@ -152,33 +152,36 @@ fn int8_groups<'a>(tiny: &'a Reference, config: &Config, layer: usize) -> Attent
     attention
 }
 
-/// A single token's heads in one part, rounded once and its groups multiplied in one launch,
-/// project to the floats of the host's projection, which multiplies each group apart on the GPU
-/// and places its products itself.
+/// A few tokens' heads in one part, rounded once and their groups multiplied in one launch,
+/// project to the floats of the host's projection of each token alone, which multiplies each group
+/// apart on the GPU and places its products itself.
 #[test]
-fn a_tokens_groups_project_together_as_apart() {
+fn a_few_tokens_groups_project_together_as_apart() {
     let tiny = Reference::open("tiny.gguf");
     let config = tiny.config();
     let mut rng = StdRng::seed_from_u64(3);
     let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
     for layer in 0..config.layers.len() {
         let attention = int8_groups(&tiny, &config, layer);
-        let groups: Vec<&GpuMatrix> = (attention.weights.out_a.iter())
-            .map(|weights| weights.matrix_on(&GPU).unwrap())
-            .collect();
-        assert!(GPU.multiplies_singles(&groups), "the groups in one launch");
         let AttentionSizes {
             heads, head_dim, ..
         } = attention.sizes;
-        let heads_out: Vec<f32> = (0..heads * head_dim)
-            .map(|_| rng.random_range(-1.0..1.0))
-            .collect();
-        let whole = [Attended::Floats(GPU.upload(&heads_out).unwrap())];
-        let together = attention.project_out_on_gpu(&KERNELS, &whole).unwrap();
-        let mut apart = vec![0.0; config.dim];
-        attention.project_out(&heads_out, &mut apart);
-        let got = GPU.download(&together).unwrap();
-        assert_eq!(bits(&got), bits(&apart), "layer {layer}");
+        for tokens in [1, 3, 8] {
+            let together = attention.groups_together(&GPU, tokens);
+            assert!(together.is_some(), "the groups in one launch");
+            let heads_out: Vec<f32> = (0..tokens * heads * head_dim)
+                .map(|_| rng.random_range(-1.0..1.0))
+                .collect();
+            let whole = [Attended::Floats(GPU.upload(&heads_out).unwrap())];
+            let together = attention.project_out_on_gpu(&KERNELS, &whole).unwrap();
+            let mut apart = vec![0.0; tokens * config.dim];
+            let each = heads_out.chunks_exact(heads * head_dim);
+            for (heads, out) in each.zip(apart.chunks_exact_mut(config.dim)) {
+                attention.project_out(heads, out);
+            }
+            let got = GPU.download(&together).unwrap();
+            assert_eq!(bits(&got), bits(&apart), "{tokens} tokens, layer {layer}");
+        }
     }
 }
 
