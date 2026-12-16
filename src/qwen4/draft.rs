@@ -1,8 +1,8 @@
 //! Decoding Qwen4 with its next-token layer's drafts, read in one pass, cut after the last kept.
 
-use crate::deepseek41::model::draft::{DraftCounts, Verify};
+use crate::deepseek41::model::draft::DraftCounts;
 use crate::gpu::GpuError;
-use crate::payoff::{Chooser, Phase, Step};
+use crate::payoff::{Chooser, Phase, Plan, Step};
 use crate::qwen4::model::{Model, Sequence};
 use crate::qwen4::moe::FEW;
 use crate::tokens::{Position, TokenCount, TokenId};
@@ -23,10 +23,12 @@ pub struct Drafting {
 #[derive(Clone, Debug)]
 struct Ahead {
     phase: Phase,
-    /// The chance of each draft that it and all before it hit, when the layer drafted.
+    /// The chance of each draft made that it and all before it hit, when the layer drafted.
     chances: Option<Vec<f32>>,
     /// From the token before to the logits.
     time: Duration,
+    /// What making the drafts after the first took of it.
+    further: Duration,
     at: Position,
     fed: Vec<TokenId>,
     logits: Vec<Vec<f32>>,
@@ -94,28 +96,31 @@ impl Drafting {
         if let Some(ahead) = self.cut_back(model, sequence)? {
             let step = Step {
                 chances: ahead.chances.as_deref(),
+                read: ahead.fed.len() - 1,
                 kept: ahead.taken - 1,
                 time: ahead.time + began.elapsed(),
+                further: ahead.further,
             };
             self.chooser.push(ahead.phase, step);
         }
         let began = Instant::now();
         let at = sequence.next();
         let room = self.context.0.saturating_sub(at.0 + 1) as usize;
-        let (most, least) = match self.chooser.plan(phase) {
-            None => (0, 0.0),
-            Some(Verify::Fixed(n)) => (n, 0.0),
-            Some(Verify::Sure(sure) | Verify::Gated { sure, .. }) => (FEW - 1, sure),
+        let (most, read, make) = match self.chooser.plan(phase) {
+            None => (0, 0.0, 0.0),
+            Some(Plan::Count(n)) => (n, 0.0, 0.0),
+            Some(Plan::Chances { read, make }) => (FEW - 1, read, make),
         };
         let most = most.min(FEW - 1).min(room);
-        let drafts = model.draft(sequence, token, most, least)?;
-        let chances = (most > 0).then(|| {
-            let all = drafts.iter().scan(1.0, |all, drafted| {
-                *all *= drafted.chance;
-                Some(*all)
-            });
-            all.collect()
-        });
+        let (mut drafts, further) = model.draft(sequence, token, most, read.max(make))?;
+        let mut all = 1.0;
+        let chances: Vec<f32> = (drafts.iter())
+            .map(|drafted| {
+                all *= drafted.chance;
+                all
+            })
+            .collect();
+        drafts.truncate(chances.iter().take_while(|chance| **chance >= read).count());
         let fed: Vec<TokenId> = [token]
             .into_iter()
             .chain(drafts.iter().map(|drafted| drafted.token))
@@ -126,8 +131,9 @@ impl Drafting {
         self.counts.drafted += fed.len() - 1;
         self.ahead = Some(Ahead {
             phase,
-            chances,
+            chances: (most > 0).then_some(chances),
             time: began.elapsed(),
+            further,
             at,
             fed,
             logits,

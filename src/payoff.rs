@@ -12,7 +12,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 /// The drafts that steps read in turn while the costs of drafting are measured.
-const MEASURING: [Verify; 2] = [Verify::Fixed(1), Verify::Fixed(3)];
+const MEASURING: [Plan; 2] = [Plan::Count(1), Plan::Count(3)];
 
 /// The share of the time that may be lost to measuring the costs anew, and as much again to trying
 /// drafts where they did not pay.
@@ -24,8 +24,13 @@ const FADES: f64 = 1.0 / 16.0;
 /// The weight a draft loses with each later one, in what the drafter's chances are worth.
 const TRUST_FADES: f64 = 1.0 / 64.0;
 
-/// Drafts of each span that hit as often as the drafter said, taken for seen before the first.
+/// Drafts of each span that hit as often as the drafter said, taken for seen before the first, and
+/// further drafts as good as certain.
 const TRUSTED: f64 = 4.0;
+
+/// Of so many drafted steps one makes further drafts wherever a certain one would pay, to find
+/// where they pay by now.
+const TRIES: usize = 64;
 
 /// The spans of chances whose worth is learned apart: a drafter may overstate some the most.
 const SPANS: usize = 10;
@@ -84,6 +89,16 @@ impl Tuners {
     }
 }
 
+/// How far a step drafts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Plan {
+    /// It makes and reads this many drafts.
+    Count(usize),
+    /// It reads the drafts whose chance, that they and all before them hit, is at least `read`, and
+    /// makes a further one after a draft whose chance is at least `make`.
+    Chances { read: f32, make: f32 },
+}
+
 /// Picks the drafts a conversation's steps read.
 #[derive(Clone, Debug)]
 pub enum Chooser {
@@ -102,12 +117,16 @@ impl From<Rule> for Chooser {
 }
 
 impl Chooser {
-    /// The rule the next step, of `phase`, reads drafts by, or `None` where it goes without the
-    /// drafter.
-    pub fn plan(&mut self, phase: Phase) -> Option<Verify> {
+    /// How far the next step, of `phase`, drafts, or `None` where it goes without the drafter.
+    pub fn plan(&mut self, phase: Phase) -> Option<Plan> {
         match self {
             Self::Tuned(tuners) => tuners.borrow_mut().of(phase).plan(),
-            Self::Set(verify, history) => history.drafts(*verify).then_some(*verify),
+            Self::Set(verify, history) => history.drafts(*verify).then_some(match *verify {
+                Verify::Fixed(n) => Plan::Count(n),
+                Verify::Sure(read) | Verify::Gated { sure: read, .. } => {
+                    Plan::Chances { read, make: 0.0 }
+                }
+            }),
         }
     }
 
@@ -116,7 +135,7 @@ impl Chooser {
         match self {
             Self::Tuned(tuners) => tuners.borrow_mut().of(phase).push(step),
             Self::Set(_, history) => {
-                if step.chances.is_some_and(|chances| !chances.is_empty()) {
+                if step.read > 0 {
                     history.push(step.kept);
                 }
             }
@@ -127,13 +146,17 @@ impl Chooser {
 /// A step that was decoded.
 #[derive(Clone, Copy, Debug)]
 pub struct Step<'a> {
-    /// The chance the drafter gave each draft read that it and all before it hit, or `None` when
+    /// The chance the drafter gave each draft made that it and all before it hit, or `None` when
     /// the drafter did not run.
     pub chances: Option<&'a [f32]>,
+    /// The drafts read, the first of those made.
+    pub read: usize,
     /// The drafts the sampler picked.
     pub kept: usize,
     /// From the token before to the logits of all it read.
     pub time: Duration,
+    /// What making the drafts after the first took of it.
+    pub further: Duration,
 }
 
 /// Decides from the steps before whether the next one drafts, and which drafts it reads.
@@ -141,11 +164,18 @@ pub struct Step<'a> {
 pub struct Payoff {
     /// The times of steps without the drafter.
     plain: Timings,
-    /// The times of steps with the drafter, by how many drafts they read.
+    /// The times of steps with the drafter less those of making further drafts, by how many drafts
+    /// they read.
     drafted: Vec<Timings>,
+    /// The times of making a further draft.
+    further: Timings,
     latest: Latest,
     /// What the drafter's chances are worth, by their span, the lowest first.
     trust: [Trust; SPANS],
+    /// What making a further draft gave, by the span of the chance of the one before.
+    gains: [Gain; SPANS],
+    /// The steps that drafted since the costs were first measured.
+    steps: usize,
     /// Whether the latest step drafted.
     drafting: bool,
     measuring: Measuring,
@@ -170,6 +200,8 @@ struct Measuring {
 struct Latest {
     steps: f64,
     drafts: f64,
+    /// The drafts made after each step's first.
+    further: f64,
     /// The tokens they give on average, by what the chances of their drafts are worth: steadier
     /// than those they gave.
     tokens: f64,
@@ -182,10 +214,19 @@ struct Trust {
     said: f64,
 }
 
-/// Seconds a step with the drafter takes: `run` without a draft read, and `read` more for each.
+/// How far above the least chance worth reading the drafts made after those of a span were.
+#[derive(Clone, Copy, Debug, Default)]
+struct Gain {
+    above: f64,
+    made: f64,
+}
+
+/// Seconds a step with the drafter takes: `run` with one draft made and none read, `make` more for
+/// each further one made and `read` for each one read.
 #[derive(Clone, Copy, Debug)]
 struct Costs {
     run: f64,
+    make: f64,
     read: f64,
 }
 
@@ -216,18 +257,45 @@ impl Timings {
 }
 
 impl Payoff {
-    /// The rule the next step reads drafts by, or `None` where it goes without the drafter.
+    /// How far the next step drafts, or `None` where it goes without the drafter.
     #[must_use]
-    pub fn plan(&self) -> Option<Verify> {
+    pub fn plan(&self) -> Option<Plan> {
         let plain = self.plain.typical()?;
         let Some(costs) = self.costs() else {
             return Some(MEASURING[self.measuring.steps % MEASURING.len()]);
         };
-        let drafted = self.latest.seconds(costs) / self.latest.tokens;
+        let drafted = self.latest.token(costs);
         let lost = (drafted - plain) * self.latest.tokens / self.latest.steps;
-        // A further draft pays where the time it saves, by its chance, is more than its reading.
-        let least = self.said(costs.read / plain.min(drafted));
-        (lost <= self.since_drafted * plain * SPENT).then_some(Verify::Sure(narrow(least)))
+        if lost > self.since_drafted * plain * SPENT {
+            return None;
+        }
+        // A draft pays where the time it saves, by its chance, is more than its reading.
+        let token = plain.min(drafted);
+        let (read, make) = (costs.read / token, costs.make / token);
+        Some(Plan::Chances {
+            read: narrow(self.said(read)),
+            make: narrow(self.makes(read, make)),
+        })
+    }
+
+    /// The lowest chance the drafter gives from which on a further draft pays, where one pays to
+    /// read from the worth `read` on and takes as long to make as `make` tokens.
+    fn makes(&self, read: f64, make: f64) -> f64 {
+        // No further draft has a better chance than the one before it.
+        let certain = self.said(read + make);
+        if self.steps.is_multiple_of(TRIES) {
+            return certain;
+        }
+        let pays = |span: &usize| {
+            let middle = (count(*span) + 0.5) / count(SPANS);
+            let above = middle * self.trust[*span].worth(*span) - read;
+            self.gains[*span].typical(above.max(0.0)) >= make
+        };
+        let paying = (0..SPANS).rev().take_while(pays).count();
+        if paying == 0 {
+            return f64::INFINITY;
+        }
+        certain.max(count(SPANS - paying) / count(SPANS))
     }
 
     /// The lowest chance from which on every one the drafter gives is worth `chance`.
@@ -254,19 +322,16 @@ impl Payoff {
             None if slowed => {}
             None => self.plain.push(seconds),
             Some(chances) => {
-                let drafts = chances.len();
-                if self.drafted.len() <= drafts {
-                    self.drafted.resize_with(drafts + 1, Timings::default);
+                let further = chances.len().saturating_sub(1);
+                let making = step.further.as_secs_f64();
+                if further > 0 {
+                    self.further.push(making / count(further));
                 }
-                self.drafted[drafts].push(seconds);
-                let mut kept = 0.0;
-                for (i, chance) in chances.iter().enumerate() {
-                    let chance = f64::from(*chance);
-                    let span = span(chance);
-                    kept += chance * self.trust[span].worth(span);
-                    self.trust[span].push(chance, i < step.kept);
+                if self.drafted.len() <= step.read {
+                    self.drafted.resize_with(step.read + 1, Timings::default);
                 }
-                self.latest.push(drafts, kept);
+                self.drafted[step.read].push(seconds - making);
+                self.judge(chances, step);
             }
         }
         if measuring {
@@ -278,7 +343,7 @@ impl Payoff {
             return;
         };
         if measuring {
-            let drafted = self.latest.seconds(costs) / self.latest.tokens;
+            let drafted = self.latest.token(costs);
             let least = self.measuring.tokens * plain.min(drafted);
             self.measuring.lost = (self.measuring.seconds - least) / plain;
             self.since_measured = 0.0;
@@ -293,6 +358,31 @@ impl Payoff {
             self.drafted.clear();
             self.measuring = Measuring::default();
         }
+    }
+
+    /// Learns what the `chances` of a step's drafts are worth and what making further ones gave.
+    fn judge(&mut self, chances: &[f32], step: Step) {
+        let worth = |trust: &[Trust; SPANS], chance: f32| {
+            let chance = f64::from(chance);
+            chance * trust[span(chance)].worth(span(chance))
+        };
+        if let Some((plain, costs)) = self.known() {
+            self.steps += 1;
+            let drafted = self.latest.token(costs);
+            let least = costs.read / plain.min(drafted);
+            for pair in chances.windows(2) {
+                let above = worth(&self.trust, pair[1]) - least;
+                self.gains[span(f64::from(pair[0]))].push(above.max(0.0));
+            }
+        }
+        let read = &chances[..step.read];
+        let kept = read.iter().map(|chance| worth(&self.trust, *chance)).sum();
+        for (i, chance) in read.iter().enumerate() {
+            let chance = f64::from(*chance);
+            self.trust[span(chance)].push(chance, i < step.kept);
+        }
+        let further = chances.len().saturating_sub(1);
+        self.latest.push(step.read, further, kept);
     }
 
     /// The seconds of a step without the drafter and the costs of one with it, once measured.
@@ -317,6 +407,7 @@ impl Payoff {
             let read = (rise / spread).max(0.0);
             Costs {
                 run: time - read * drafts,
+                make: self.further.typical().unwrap_or(0.0),
                 read,
             }
         })
@@ -324,16 +415,18 @@ impl Payoff {
 }
 
 impl Latest {
-    fn push(&mut self, drafts: usize, kept: f64) {
+    fn push(&mut self, drafts: usize, further: usize, kept: f64) {
         let add = |sum: &mut f64, n| *sum = *sum * (1.0 - FADES) + n;
         add(&mut self.steps, 1.0);
         add(&mut self.drafts, count(drafts));
+        add(&mut self.further, count(further));
         add(&mut self.tokens, 1.0 + kept);
     }
 
-    /// The time they take by `costs`.
-    fn seconds(&self, costs: Costs) -> f64 {
-        costs.run * self.steps + costs.read * self.drafts
+    /// The time a token of theirs takes by `costs`.
+    fn token(&self, costs: Costs) -> f64 {
+        let seconds = costs.run * self.steps + costs.make * self.further + costs.read * self.drafts;
+        seconds / self.tokens
     }
 }
 
@@ -347,6 +440,18 @@ impl Trust {
     fn worth(&self, span: usize) -> f64 {
         let trusted = TRUSTED * (count(span) + 0.5) / count(SPANS);
         (self.hit + trusted) / (self.said + trusted)
+    }
+}
+
+impl Gain {
+    fn push(&mut self, above: f64) {
+        self.above = self.above * (1.0 - TRUST_FADES) + above;
+        self.made = self.made * (1.0 - TRUST_FADES) + 1.0;
+    }
+
+    /// Their average, with that of `certain` drafts taken for seen before the first.
+    fn typical(&self, certain: f64) -> f64 {
+        (self.above + TRUSTED * certain) / (self.made + TRUSTED)
     }
 }
 

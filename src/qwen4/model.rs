@@ -21,6 +21,7 @@ use crate::weights::plan::{Plan, Planned, ReadError, Readers};
 use cudarc::driver::{CudaSlice, CudaView, DeviceRepr, ValidAsZeroBits};
 use half::f16;
 use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// Why a Qwen4 model cannot be loaded.
 #[derive(Debug, thiserror::Error)]
@@ -1179,7 +1180,8 @@ impl<'a> Model<'a> {
     }
 
     /// The next-token layer's drafts after `token`, the trunk's next, with their chances among
-    /// the ids its head reads: up to `most` while the chances' product is at least `least`.
+    /// the ids its head reads: up to `most`, the last of them the first to take the chances'
+    /// product below `least`; and the time the drafts after the first took.
     ///
     /// # Errors
     ///
@@ -1190,18 +1192,16 @@ impl<'a> Model<'a> {
         token: TokenId,
         most: usize,
         least: f32,
-    ) -> Result<Vec<Likeliest>, GpuError> {
-        let Some(next) = &self.next else {
-            return Ok(Vec::new());
+    ) -> Result<(Vec<Likeliest>, Duration), GpuError> {
+        let mut drafts = Vec::with_capacity(most);
+        let Some(next) = self.next.as_ref().filter(|_| most > 0) else {
+            return Ok((drafts, Duration::ZERO));
         };
-        if most == 0 {
-            return Ok(Vec::new());
-        }
         self.ready(sequence)?;
         let at = sequence.position;
         self.make_room(sequence, at + most)?;
         let Some(state) = sequence.next.as_deref_mut() else {
-            return Ok(Vec::new());
+            return Ok((drafts, Duration::ZERO));
         };
         let NextState {
             layer,
@@ -1219,8 +1219,8 @@ impl<'a> Model<'a> {
         let embedded = self.embedded(&read.tokens)?;
         let streams = self.next_block(next, layer, read.start, &embedded, &kept)?;
         let mut latest = self.gpu.suffix(&streams, (count - 1) * width)?;
-        let mut drafts = Vec::with_capacity(most);
         let mut chance = 1.0;
+        let mut first = None;
         loop {
             let int8 = self.takes_rows(&[&self.output], 1);
             let Read { x, rows, .. } = self.read(&latest, &next.head, int8, None)?;
@@ -1228,11 +1228,9 @@ impl<'a> Model<'a> {
                 break;
             };
             chance *= drafted.chance;
-            if chance < least {
-                break;
-            }
             drafts.push(drafted);
-            if drafts.len() == most {
+            first.get_or_insert_with(Instant::now);
+            if chance < least || drafts.len() == most {
                 break;
             }
             // A later draft's rows of the layer stand until the layer reads their position again.
@@ -1240,7 +1238,8 @@ impl<'a> Model<'a> {
             let start = at + drafts.len();
             latest = self.next_block(next, layer, start, &embedded, &latest.slice(..))?;
         }
-        Ok(drafts)
+        let further = first.map_or(Duration::ZERO, |first| first.elapsed());
+        Ok((drafts, further))
     }
 
     /// Readies `sequence` to take back the pass of `tokens` it reads next: the n-grams' lookback
