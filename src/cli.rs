@@ -8,7 +8,7 @@ use crate::deepseek41::model::draft::{Limits, Verify};
 use crate::deepseek41::moe::ExpertBonus;
 use crate::engine::Slots;
 use crate::gpu::Bytes;
-use crate::qwen4;
+use crate::payoff::Rule;
 use clap::Parser;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroUsize;
@@ -85,7 +85,7 @@ pub struct Cli {
     ///   fixed:<n> the first n;
     ///   sure:<chance> those the drafter gives this chance to hit, with all before them;
     ///   gated:<kept>:<chance> as sure while the last 8 steps kept <kept> a step; else 1 in 16.
-    /// Without one the rule is gated:2:0.3, and fixed:1 for Qwen4.
+    /// Without one the rule is gated:2:0.3, and for Qwen4 the server tunes the drafts itself.
     #[arg(long, env = "YAS_DRAFTS", requires = "drafter")]
     #[arg(verbatim_doc_comment)]
     drafts: Option<Verify>,
@@ -97,11 +97,11 @@ pub struct Cli {
     #[arg(long, env = "YAS_DRAFTER_OUT", requires = "drafter")]
     drafter_out: Option<Limits>,
 
-    /// Drafts with the model's own next-token layer (Qwen4), by a rule of the `--drafts` forms;
-    /// the layer takes room on the GPU.
+    /// Drafts with the model's own next-token layer (Qwen4), which takes room on the GPU; the
+    /// server tunes the drafts a step reads itself, unless given a rule of the `--drafts` forms.
     #[arg(long, env = "YAS_OWN_DRAFTS", conflicts_with = "drafter")]
-    #[arg(num_args = 0..=1, require_equals = true, default_missing_value = qwen4::draft::DEFAULT)]
-    own_drafts: Option<Verify>,
+    #[arg(num_args = 0..=1, require_equals = true, default_missing_value = Rule::TUNED)]
+    own_drafts: Option<Rule>,
 
     /// How many conversations the GPU keeps at once, for clients that take turns to go on in their
     /// own; those not answering leave the GPU as an answer needs its memory.
@@ -212,7 +212,7 @@ impl Cli {
 
     /// The rule the model reads its own next-token layer's drafts by, when it decodes with them.
     #[must_use]
-    pub fn own_drafts(&self) -> Option<Verify> {
+    pub fn own_drafts(&self) -> Option<Rule> {
         self.own_drafts
     }
 

@@ -180,7 +180,7 @@ const PROBE: usize = 16;
 
 /// What the latest steps that read drafts kept, for a gated rule.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct History {
+pub struct History {
     /// The drafts each kept, oldest first.
     kept: VecDeque<f32>,
     /// Steps since the drafter last drafted.

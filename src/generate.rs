@@ -7,6 +7,7 @@ mod tests;
 use crate::engine::{Event, Job, Reply};
 use crate::logprobs::Scores;
 use crate::openai::{FinishReason, ReasoningBudget, Stop, Thinking};
+use crate::payoff::Phase;
 use crate::probes;
 use crate::sampler::{Sampler, Settings};
 use crate::stop::{Passed, StopFilter};
@@ -31,14 +32,14 @@ pub struct Answered {
 }
 
 /// Answers `job` with the model behind `next`, which has read the prompt's first `read` tokens,
-/// reads what follows and gives the logits after it; `context` bounds prompt and answer together.
-/// Gives what the answer came to.
+/// reads what follows, told its phase, and gives the logits after it; `context` bounds prompt and
+/// answer together. Gives what the answer came to.
 pub fn answer(
     job: Job,
     read: TokenCount,
     tokenizer: &Tokenizer,
     context: TokenCount,
-    mut next: impl FnMut(&[TokenId]) -> Vec<f32>,
+    mut next: impl FnMut(&[TokenId], Phase) -> Vec<f32>,
 ) -> Answered {
     let Job {
         mut request,
@@ -76,7 +77,9 @@ pub fn answer(
         kept: read,
         ..Pace::default()
     };
-    let ended = generation.run(unread, |tokens| pace.time(tokens, &mut next));
+    let ended = generation.run(unread, |tokens, phase| {
+        pace.time(tokens, &mut |tokens: &[TokenId]| next(tokens, phase))
+    });
     if pace.prefill.is_some() {
         tracing::info!("{pace}");
     }
@@ -231,14 +234,18 @@ impl Generation<'_> {
     fn run(
         mut self,
         unread: Vec<TokenId>,
-        mut next: impl FnMut(&[TokenId]) -> Vec<f32>,
+        mut next: impl FnMut(&[TokenId], Phase) -> Vec<f32>,
     ) -> Result<(FinishReason, TokenCount), Cut> {
         let mut fed = unread;
         loop {
             if self.completion == self.limit {
                 return self.end(FinishReason::Length);
             }
-            let mut logits = next(&fed);
+            let phase = match self.reasoning {
+                Some(_) => Phase::Thinking,
+                None => Phase::Answer,
+            };
+            let mut logits = next(&fed, phase);
             // The sampler weighs the logits in place; the scores are of the model's own.
             let scoring = self.scores.is_some() && self.reasoning.is_none();
             let own = scoring.then(|| logits.clone());

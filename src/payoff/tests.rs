@@ -1,4 +1,4 @@
-use super::{Payoff, Step};
+use super::{Chooser, Payoff, Phase, Rule, Step, Tuners};
 use crate::deepseek41::model::draft::Verify;
 use proptest::prelude::*;
 use rand::rngs::StdRng;
@@ -275,6 +275,56 @@ fn it_drafts_again_once_the_text_does() {
         found < best * 1.15,
         "{slow}, then {found} ms a token, {best} by the best rule"
     );
+}
+
+/// Thinking that does not draft well leaves the answers' drafts alone, and the other way round.
+#[test]
+fn thinking_and_answers_are_tuned_apart() {
+    let machine = Machine {
+        plain: 22.0,
+        run: 10.5,
+        read: 10.0,
+        after: 2.3,
+        noise: 0.06,
+    };
+    let mut tuners = Tuners::default();
+    for seed in 0..4 {
+        for (phase, ease) in [(Phase::Thinking, 0.3), (Phase::Answer, 9.0)] {
+            let text = Text { ease, boast: 1.0 };
+            decode(machine, text, Reader::Payoff(tuners.of(phase)), 500, seed);
+        }
+    }
+    let drafts = |phase| tuners.clone().of(phase).plan().is_some();
+    assert!(!drafts(Phase::Thinking));
+    assert!(drafts(Phase::Answer));
+}
+
+/// What one conversation's steps teach, the next conversation starts with: enough steps without
+/// drafts in one have the next one's draft.
+#[test]
+fn conversations_share_what_the_tuned_rule_learns() {
+    let mut first = Chooser::from(Rule::Tuned);
+    let mut next = first.clone();
+    for _ in 0..5 {
+        assert_eq!(next.plan(Phase::Answer), None);
+        let step = Step {
+            chances: None,
+            kept: 0,
+            time: Duration::from_millis(1),
+        };
+        first.push(Phase::Answer, step);
+    }
+    assert!(next.plan(Phase::Answer).is_some());
+    assert_eq!(next.plan(Phase::Thinking), None);
+}
+
+/// A rule is the tuned one by its name, or one set by hand by its form.
+#[test]
+fn a_rule_is_tuned_or_set_by_hand() {
+    assert_eq!("tuned".parse::<Rule>().unwrap(), Rule::Tuned);
+    let sure = Rule::Set(Verify::Sure(0.5));
+    assert_eq!("sure:0.5".parse::<Rule>().unwrap(), sure);
+    assert!("often".parse::<Rule>().is_err());
 }
 
 /// The first steps go without the drafter, then with few and more drafts in turn, so that each cost

@@ -2,6 +2,7 @@ use super::{Answered, Pace, answer};
 use crate::chat::ChatTemplate;
 use crate::engine::{Engine, Event, QueueDepth};
 use crate::openai::{ChatCompletionRequest, FinishReason, FunctionCall, ModelId, TokenLogprob};
+use crate::payoff::Phase;
 use crate::prompt::Prompter;
 use crate::tokenizer::Tokenizer;
 use crate::tokenizer::fixture::{TOKENIZER, VOCABULARY, tokenizer};
@@ -22,11 +23,12 @@ static SHARED: LazyLock<Arc<Tokenizer>> = LazyLock::new(|| Arc::new(tokenizer())
 /// The fixture's end of sentence.
 const EOS: u32 = 1;
 
-/// What the engine sent for one job, what the model was fed, call by call, and what the answer
-/// came to.
+/// What the engine sent for one job, what the model was fed and in which phase, call by call, and
+/// what the answer came to.
 struct Run {
     events: Vec<Event>,
     fed: Vec<Vec<TokenId>>,
+    phases: Vec<Phase>,
     answered: Answered,
 }
 
@@ -114,13 +116,14 @@ fn run_after(read: usize, extra: &Value, script: &[u32], context: u32, listening
     if !listening {
         events.close();
     }
-    let mut fed = Vec::new();
+    let (mut fed, mut phases) = (Vec::new(), Vec::new());
     // One logit beyond the vocabulary, so the model can give a token the tokenizer does not know.
     let vocab = VOCABULARY.tokens.len() + 1;
-    let model = |tokens: &[TokenId]| {
+    let model = |tokens: &[TokenId], phase| {
         let mut logits = vec![0.0; vocab];
         logits[script.get(fed.len()).map_or(EOS, |&t| t) as usize] = 1.0;
         fed.push(tokens.to_vec());
+        phases.push(phase);
         logits
     };
     let answered = answer(
@@ -137,6 +140,7 @@ fn run_after(read: usize, extra: &Value, script: &[u32], context: u32, listening
     Run {
         events: sent,
         fed,
+        phases,
         answered,
     }
 }
@@ -502,7 +506,8 @@ proptest! {
     }
 
     /// With thinking on, the tokens before `</think>` are the answer's reasoning and those after
-    /// it its text, whatever token ends it; with thinking off `</think>` is text like any other.
+    /// it its text, whatever token ends it, and the model is told so as it reads them; with
+    /// thinking off `</think>` is text like any other.
     #[test]
     fn a_thinking_answer_gives_its_reasoning_apart_from_its_text(
         thought in vec(2..738_u32, 0..8),
@@ -521,12 +526,17 @@ proptest! {
         };
         prop_assert_eq!(thinking.reasoning(), decoded(reasoning));
         prop_assert_eq!(thinking.text(), decoded(text));
+        for (sampled, phase) in thinking.phases.iter().enumerate() {
+            let ended = script[..sampled].contains(&end);
+            prop_assert_eq!(*phase, if ended { Phase::Answer } else { Phase::Thinking });
+        }
         let reason = if sampled.len() == script.len() { FinishReason::Stop } else { FinishReason::Length };
         prop_assert_eq!(thinking.finish(), Some((reason, count(prompt().len()), count(sampled.len()))));
 
         let plain = run(&json!({"max_tokens": limit}), &script, 1000, true);
         prop_assert_eq!(plain.reasoning(), "");
         prop_assert_eq!(plain.text(), decoded(&words));
+        prop_assert!(plain.phases.iter().all(|phase| *phase == Phase::Answer));
     }
 
     /// A limit puts `</think>` where the reasoning would go on past it, or the answer end in it:

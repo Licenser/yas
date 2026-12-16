@@ -27,6 +27,7 @@ use yas::gpu::{Bytes, Gpu, GpuError};
 use yas::gui::{self, Files, NoPage};
 use yas::model::Model;
 use yas::openai::ModelId;
+use yas::payoff::Rule;
 use yas::progress::{LoadProgress, Phase};
 use yas::prompt::{Prompter, PrompterError};
 use yas::qwen4;
@@ -371,7 +372,7 @@ struct Loading {
     /// The drafter, when the model decodes with drafts.
     drafts: Option<Drafts>,
     /// The rule of the drafts of the model's own next-token layer, when it decodes with them.
-    own_drafts: Option<Verify>,
+    own_drafts: Option<Rule>,
     slots: Slots,
     /// Host memory for conversations that left the GPU.
     saved: Bytes,
@@ -536,7 +537,7 @@ fn own_drafts(
     cli: &Cli,
     gguf: &mut Gguf,
     architecture: &Architecture,
-) -> Result<Option<Verify>, StartError> {
+) -> Result<Option<Rule>, StartError> {
     let Architecture::Qwen4(config) = architecture else {
         return Ok(None);
     };
@@ -545,32 +546,27 @@ fn own_drafts(
             "--draft-card and --drafter-out are for DeepSeek's drafters; this model ignores them"
         );
     }
-    let verify = match cli.drafter() {
+    let rule = match cli.drafter() {
         Some(path) => {
             let layer = format!("blk.{}.", config.layers.len());
             gguf.replace(path, &layer).map_err(StartError::DraftFile)?;
             tracing::info!("drafting with the next-token layer of {}", path.display());
-            Some(rule(cli, qwen4::draft::DEFAULT))
+            Some(cli.drafts().map_or(Rule::Tuned, Rule::Set))
         }
         None => cli.own_drafts(),
     };
-    if verify.is_some() && config.next.is_none() {
+    if rule.is_some() && config.next.is_none() {
         tracing::warn!("the model has no next-token layer to draft with");
     }
-    Ok(verify)
-}
-
-/// The rule `cli` names to read drafts by, or `default`.
-fn rule(cli: &Cli, default: &str) -> Verify {
-    let default = || default.parse().expect("a default rule is of the forms");
-    cli.drafts().unwrap_or_else(default)
+    Ok(rule)
 }
 
 /// Opens the drafter at a path with the card, the rule and the breaker `cli` names; a breaker
 /// needs a gated rule.
 fn drafts(cli: &Cli) -> impl Fn(&Path) -> Result<Drafts, StartError> {
     let (card, out) = (cli.draft_card(), cli.drafter_out());
-    let rule = rule(cli, Verify::DEFAULT);
+    let default = || (Verify::DEFAULT.parse()).expect("the default rule is of the forms");
+    let rule = cli.drafts().unwrap_or_else(default);
     move |path| {
         let breaker = (out.map(|limits| Breaker::new(limits, rule).ok_or(StartError::Ungated)))
             .transpose()?;

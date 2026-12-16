@@ -14,6 +14,7 @@ use crate::deepseek41::profile::Profile;
 use crate::gguf;
 use crate::gpu::Bytes;
 use crate::model::Model;
+use crate::payoff::Phase;
 use crate::replay::greedy;
 use crate::stats::Measured;
 use crate::tokenizer::Tokenizer;
@@ -547,8 +548,8 @@ fn a_conversation_is_saved_where_a_prompt_does_not_go_on_in_it() {
         let mut conversation = Conversation::new(&model, None, None);
         conversation.spacing = CLOSE;
         let (_, marks) = conversation.resume(&ids(read), users, &model, &TOKENIZER);
-        conversation.feed(&ids(read), &model, &marks);
-        conversation.feed(&ids(&[40]), &model, &marks);
+        conversation.feed(&ids(read), Phase::Answer, &model, &marks);
+        conversation.feed(&ids(&[40]), Phase::Answer, &model, &marks);
         let mut idle = Idle::new(Bytes::mib(64));
         idle.put(conversation, &model);
         let taken = idle.take(&ids(prompt), &model, slot);
@@ -700,12 +701,12 @@ fn follows_marking(
             "the tokens a conversation offers to keep"
         );
         prop_assert_eq!(&conversation.read[..], &prompt[..held]);
-        let logits = conversation.feed(&prompt[held..], model, &marks);
+        let logits = conversation.feed(&prompt[held..], Phase::Answer, model, &marks);
         let fresh = model.forward(&prompt, &mut model.sequence());
         prop_assert_eq!(bits(&logits), bits(&fresh), "{:?} from {}", prompt, held);
         prop_assert!(conversation.marked.len() <= ENDS);
         for token in answer {
-            conversation.feed(slice::from_ref(token), model, &marks);
+            conversation.feed(slice::from_ref(token), Phase::Answer, model, &marks);
         }
         conversation.settle(model, DraftCounts::default());
         before = prompt.len();
@@ -841,11 +842,11 @@ fn held(model: &Model, spacing: Spacing, asked: &[Asked]) -> Vec<usize> {
         let (held, marks) = conversation.resume(prompt, users, model, &TOKENIZER);
         let held = held.0 as usize;
         assert_eq!(&conversation.read[..], &prompt[..held]);
-        let logits = conversation.feed(&prompt[held..], model, &marks);
+        let logits = conversation.feed(&prompt[held..], Phase::Answer, model, &marks);
         let fresh = model.forward(prompt, &mut model.sequence());
         assert_eq!(bits(&logits), bits(&fresh), "{prompt:?} from {held}");
         for token in answer {
-            conversation.feed(slice::from_ref(token), model, &marks);
+            conversation.feed(slice::from_ref(token), Phase::Answer, model, &marks);
         }
         helds.push(held);
     }
@@ -956,12 +957,12 @@ fn a_prompt_that_ends_at_a_mark_without_its_logits_is_read_from_before_it() {
     let prompt: Vec<TokenId> = (2..7).map(TokenId).collect();
     let mut conversation = Conversation::new(&model, None, None);
     let (_, marks) = conversation.resume(&prompt, &[], &model, &TOKENIZER);
-    let first = conversation.feed(&prompt, &model, &marks);
+    let first = conversation.feed(&prompt, Phase::Answer, &model, &marks);
     conversation.marked.clear();
     let (held, marks) = conversation.resume(&prompt, &[], &model, &TOKENIZER);
     let held = held.0 as usize;
     assert!(held < prompt.len(), "{held}");
-    let again = conversation.feed(&prompt[held..], &model, &marks);
+    let again = conversation.feed(&prompt[held..], Phase::Answer, &model, &marks);
     assert_eq!(bits(&again), bits(&first));
 }
 
@@ -992,9 +993,9 @@ fn an_answers_draft_counts_are_those_its_decoding_added() {
         let prompt = [&conversation.read[..], &message[..]].concat();
         let (held, marks) = conversation.resume(&prompt, &[], &model, &TOKENIZER);
         let before = conversation.counts();
-        conversation.feed(&prompt[held.0 as usize..], &model, &marks);
+        conversation.feed(&prompt[held.0 as usize..], Phase::Answer, &model, &marks);
         for token in &answer {
-            conversation.feed(slice::from_ref(token), &model, &marks);
+            conversation.feed(slice::from_ref(token), Phase::Answer, &model, &marks);
         }
         conversation.settle(&model, before)
     });

@@ -3,9 +3,12 @@
 #[cfg(test)]
 mod tests;
 
-use crate::deepseek41::model::draft::Verify;
+use crate::deepseek41::model::draft::{History, Verify, VerifyError};
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::mem;
+use std::rc::Rc;
+use std::str::FromStr;
 use std::time::Duration;
 
 /// The drafts that steps read in turn while the costs of drafting are measured.
@@ -26,6 +29,100 @@ const TRUSTED: f64 = 4.0;
 
 /// The spans of chances whose worth is learned apart: a drafter may overstate some the most.
 const SPANS: usize = 10;
+
+/// How the drafts that steps read are picked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Rule {
+    /// By what steps cost and drafts save, learned apart for thinking and for answers.
+    Tuned,
+    /// By a rule set by hand.
+    Set(Verify),
+}
+
+impl Rule {
+    /// The name of the tuned rule.
+    pub const TUNED: &'static str = "tuned";
+}
+
+/// A rule that is neither `tuned` nor one set by hand.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}, nor {tuned}", tuned = Rule::TUNED)]
+pub struct RuleError(#[from] VerifyError);
+
+impl FromStr for Rule {
+    type Err = RuleError;
+
+    fn from_str(rule: &str) -> Result<Self, Self::Err> {
+        if rule == Self::TUNED {
+            return Ok(Self::Tuned);
+        }
+        Ok(Self::Set(rule.parse()?))
+    }
+}
+
+/// What a step's first token belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Thinking,
+    Answer,
+}
+
+/// The tuned rule of each phase: their drafts hit differently.
+#[derive(Clone, Debug, Default)]
+pub struct Tuners {
+    thinking: Payoff,
+    answer: Payoff,
+}
+
+impl Tuners {
+    /// The rule of `phase`.
+    pub fn of(&mut self, phase: Phase) -> &mut Payoff {
+        match phase {
+            Phase::Thinking => &mut self.thinking,
+            Phase::Answer => &mut self.answer,
+        }
+    }
+}
+
+/// Picks the drafts a conversation's steps read.
+#[derive(Clone, Debug)]
+pub enum Chooser {
+    /// Learns with every clone, so what one conversation teaches serves the others.
+    Tuned(Rc<RefCell<Tuners>>),
+    Set(Verify, History),
+}
+
+impl From<Rule> for Chooser {
+    fn from(rule: Rule) -> Self {
+        match rule {
+            Rule::Tuned => Self::Tuned(Rc::default()),
+            Rule::Set(verify) => Self::Set(verify, History::default()),
+        }
+    }
+}
+
+impl Chooser {
+    /// The rule the next step, of `phase`, reads drafts by, or `None` where it goes without the
+    /// drafter.
+    pub fn plan(&mut self, phase: Phase) -> Option<Verify> {
+        match self {
+            Self::Tuned(tuners) => tuners.borrow_mut().of(phase).plan(),
+            Self::Set(verify, history) => history.drafts(*verify).then_some(*verify),
+        }
+    }
+
+    /// Learns from a step of `phase`.
+    pub fn push(&mut self, phase: Phase, step: Step) {
+        match self {
+            Self::Tuned(tuners) => tuners.borrow_mut().of(phase).push(step),
+            Self::Set(_, history) => {
+                if step.chances.is_some_and(|chances| !chances.is_empty()) {
+                    history.push(step.kept);
+                }
+            }
+        }
+    }
+}
 
 /// A step that was decoded.
 #[derive(Clone, Copy, Debug)]

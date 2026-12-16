@@ -4,15 +4,14 @@
 mod tests;
 
 use crate::calls::{Call, CallLog};
-use crate::deepseek41::model::draft::{
-    Breaker, DraftCounts, Drafter, Drafting, Due, Trial, Verify,
-};
+use crate::deepseek41::model::draft::{Breaker, DraftCounts, Drafter, Drafting, Due, Trial};
 use crate::deepseek41::moe::Picks;
 use crate::deepseek41::profile::{Profile, ProfileError};
 use crate::generate::{self, Answered, Span};
 use crate::gpu::Bytes;
 use crate::model::{Model, Saved, Sequence};
 use crate::openai::{ChatCompletionRequest, FinishReason, FunctionCall, ModelId, TokenLogprob};
+use crate::payoff::{Chooser, Phase, Rule};
 use crate::prompt::{PromptError, Prompter};
 use crate::qwen4;
 use crate::stats::Board;
@@ -401,15 +400,15 @@ struct Conversation<'d, 'a, S = Sequence> {
 
 impl<'d, 'a> Conversation<'d, 'a> {
     /// A conversation `model` has read nothing of, its answers decoded by `drafts`, or by the
-    /// drafts of its own next-token layer read by `own` where it loaded one.
+    /// drafts of its own next-token layer picked by `own` where it loaded one.
     fn new(
         model: &Model,
         drafts: Option<(&'d Drafter<'a>, Drafting)>,
-        own: Option<Verify>,
+        own: Option<Chooser>,
     ) -> Self {
         let own = match (model, own) {
-            (Model::Qwen4(model), Some(verify)) if model.drafts() => {
-                Some(qwen4::draft::Drafting::new(model.context(), verify))
+            (Model::Qwen4(model), Some(chooser)) if model.drafts() => {
+                Some(qwen4::draft::Drafting::new(model.context(), chooser))
             }
             _ => None,
         };
@@ -433,7 +432,7 @@ impl<'d, 'a> Conversation<'d, 'a> {
         if let Some((drafter, drafting)) = &mut drafts {
             drafting.restart(drafter);
         }
-        let own = self.own.as_ref().map(qwen4::draft::Drafting::verify);
+        let own = (self.own.as_ref()).map(|drafting| drafting.chooser().clone());
         *self = Self {
             trailer: self.trailer,
             last_user: self.last_user,
@@ -512,12 +511,13 @@ impl<'d, 'a> Conversation<'d, 'a> {
     /// Feeds `tokens` to the sequence in `model` and gives the logits after the last of them, or
     /// of no tokens those kept at its end. It marks the sequence at the places of `marks` among
     /// the tokens: in front of user turns and of a trailer, the tokens in front of each read in a
-    /// pass of their own, and at the end, where it keeps the logits.
+    /// pass of their own, and at the end, where it keeps the logits. The drafts after a token the
+    /// sampler picked are those of `phase`.
     ///
     /// # Panics
     ///
     /// When no tokens are fed where no logits are kept.
-    fn feed(&mut self, tokens: &[TokenId], model: &Model, marks: &Marks) -> Vec<f32> {
+    fn feed(&mut self, tokens: &[TokenId], phase: Phase, model: &Model, marks: &Marks) -> Vec<f32> {
         let held = self.read.len();
         let reached = position(held + tokens.len());
         if tokens.is_empty() {
@@ -540,7 +540,7 @@ impl<'d, 'a> Conversation<'d, 'a> {
             && held >= marks.end.0 as usize
             && let (Model::Qwen4(model), Sequence::Qwen4(sequence)) = (model, &mut self.sequence)
         {
-            return (drafting.next(model, sequence, *token))
+            return (drafting.next(model, sequence, *token, phase))
                 .unwrap_or_else(|err| panic!("the GPU cannot run the pass: {err}"));
         }
         let mut from = 0;
@@ -1115,7 +1115,7 @@ pub fn serve(
     mut learned: Option<Learned>,
     mut log: Option<CallLog>,
     drafts: Option<(&Drafter, Drafting, Option<Breaker>)>,
-    own: Option<Verify>,
+    own: Option<Rule>,
     mut watch: impl FnMut(&Answered, &Model),
 ) {
     // DeepSeek's model alone decodes with drafts.
@@ -1124,6 +1124,7 @@ pub fn serve(
         Some((drafter, drafting, breaker)) => (Some((drafter, drafting)), breaker),
         None => (None, None),
     };
+    let own = own.map(Chooser::from);
     let mut idle = Idle::new(holding.saved);
     let mut rest = breaker.map(Rest::new);
     loop {
@@ -1144,7 +1145,7 @@ pub fn serve(
             job.prompt.len(),
         );
         let mut conversation = (idle.take(&job.prompt, model, holding.slots))
-            .unwrap_or_else(|| Conversation::new(model, drafts.clone(), own));
+            .unwrap_or_else(|| Conversation::new(model, drafts.clone(), own.clone()));
         let (learned, rest) = (learned.as_mut(), rest.as_mut());
         let answered = answer(
             job,
@@ -1199,11 +1200,11 @@ fn answer<'d, 'a>(
         rest.align(drafts);
     }
     let before = conversation.counts();
-    let mut answered = generate::answer(job, read, tokenizer, context, |tokens| {
+    let mut answered = generate::answer(job, read, tokenizer, context, |tokens, phase| {
         let holds = conversation.read.len() + tokens.len();
         let holds = TokenCount(u32::try_from(holds).unwrap_or(u32::MAX));
         idle.fit(model, model.room(&conversation.sequence, holds));
-        conversation.feed(tokens, model, &marks)
+        conversation.feed(tokens, phase, model, &marks)
     });
     let drafts = conversation.settle(model, before);
     answered.drafted = TokenCount(u32::try_from(drafts.drafted).unwrap_or(u32::MAX));

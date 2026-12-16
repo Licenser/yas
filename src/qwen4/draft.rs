@@ -1,32 +1,32 @@
 //! Decoding Qwen4 with its next-token layer's drafts, read in one pass, cut after the last kept.
 
-use crate::deepseek41::model::draft::{DraftCounts, History, Verify};
+use crate::deepseek41::model::draft::{DraftCounts, Verify};
 use crate::gpu::GpuError;
+use crate::payoff::{Chooser, Phase, Step};
 use crate::qwen4::model::{Model, Sequence};
 use crate::qwen4::moe::FEW;
 use crate::tokens::{Position, TokenCount, TokenId};
-
-/// The rule a server reads the next-token layer's drafts by when none is given.
-pub const DEFAULT: &str = "fixed:1";
-
-/// The most drafts a step reads by a chance: a second costs about what it keeps.
-pub const SURE_MOST: usize = 1;
+use std::time::{Duration, Instant};
 
 /// A sequence decoded with the next-token layer's drafts.
 #[derive(Clone, Debug)]
 pub struct Drafting {
     /// The positions a sequence holds at most.
     context: TokenCount,
-    verify: Verify,
+    chooser: Chooser,
     ahead: Option<Ahead>,
     counts: DraftCounts,
-    history: History,
 }
 
 /// A step's pass: where it started, the tokens it read, the logits after each, and how many of
 /// them the sampler took.
 #[derive(Clone, Debug)]
 struct Ahead {
+    phase: Phase,
+    /// The chance of each draft that it and all before it hit, when the layer drafted.
+    chances: Option<Vec<f32>>,
+    /// From the token before to the logits.
+    time: Duration,
     at: Position,
     fed: Vec<TokenId>,
     logits: Vec<Vec<f32>>,
@@ -34,22 +34,21 @@ struct Ahead {
 }
 
 impl Drafting {
-    /// Drafting by `verify` for sequences of at most `context` positions.
+    /// Drafting by `chooser` for sequences of at most `context` positions.
     #[must_use]
-    pub fn new(context: TokenCount, verify: Verify) -> Self {
+    pub fn new(context: TokenCount, chooser: Chooser) -> Self {
         Self {
             context,
-            verify,
+            chooser,
             ahead: None,
             counts: DraftCounts::default(),
-            history: History::default(),
         }
     }
 
-    /// The rule the steps read drafts by.
+    /// What picks the drafts the steps read.
     #[must_use]
-    pub const fn verify(&self) -> Verify {
-        self.verify
+    pub const fn chooser(&self) -> &Chooser {
+        &self.chooser
     }
 
     #[must_use]
@@ -72,8 +71,8 @@ impl Drafting {
         model.forward(tokens, sequence)
     }
 
-    /// Feeds the sampler's `token` and gives the logits after it: from the step's pass where it
-    /// was drafted, else from a new pass of it and its drafts.
+    /// Feeds the sampler's `token` of `phase` and gives the logits after it: from the step's pass
+    /// where it was drafted, else from a new pass of it and its drafts.
     ///
     /// # Errors
     ///
@@ -83,6 +82,7 @@ impl Drafting {
         model: &Model,
         sequence: &mut Sequence,
         token: TokenId,
+        phase: Phase,
     ) -> Result<Vec<f32>, GpuError> {
         if let Some(ahead) = self.ahead.as_mut()
             && ahead.fed.get(ahead.taken) == Some(&token)
@@ -90,19 +90,32 @@ impl Drafting {
             self.counts.kept += 1;
             return Ok(self.taken());
         }
-        self.settle(model, sequence)?;
+        let began = Instant::now();
+        if let Some(ahead) = self.cut_back(model, sequence)? {
+            let step = Step {
+                chances: ahead.chances.as_deref(),
+                kept: ahead.taken - 1,
+                time: ahead.time + began.elapsed(),
+            };
+            self.chooser.push(ahead.phase, step);
+        }
+        let began = Instant::now();
         let at = sequence.next();
         let room = self.context.0.saturating_sub(at.0 + 1) as usize;
-        let (most, least) = match self.verify {
-            Verify::Fixed(n) => (n.min(FEW - 1), 0.0),
-            Verify::Sure(sure) | Verify::Gated { sure, .. } => (SURE_MOST, sure),
+        let (most, least) = match self.chooser.plan(phase) {
+            None => (0, 0.0),
+            Some(Verify::Fixed(n)) => (n, 0.0),
+            Some(Verify::Sure(sure) | Verify::Gated { sure, .. }) => (FEW - 1, sure),
         };
-        let most = if self.history.drafts(self.verify) {
-            most.min(room)
-        } else {
-            0
-        };
+        let most = most.min(FEW - 1).min(room);
         let drafts = model.draft(sequence, token, most, least)?;
+        let chances = (most > 0).then(|| {
+            let all = drafts.iter().scan(1.0, |all, drafted| {
+                *all *= drafted.chance;
+                Some(*all)
+            });
+            all.collect()
+        });
         let fed: Vec<TokenId> = [token]
             .into_iter()
             .chain(drafts.iter().map(|drafted| drafted.token))
@@ -112,6 +125,9 @@ impl Drafting {
         self.counts.read += usize::from(fed.len() > 1);
         self.counts.drafted += fed.len() - 1;
         self.ahead = Some(Ahead {
+            phase,
+            chances,
+            time: began.elapsed(),
             at,
             fed,
             logits,
@@ -139,17 +155,23 @@ impl Drafting {
     ///
     /// When the sequence cannot be cut back there.
     pub fn settle(&mut self, model: &Model, sequence: &mut Sequence) -> Result<(), GpuError> {
+        self.cut_back(model, sequence).map(drop)
+    }
+
+    /// Settles as `settle` does, and gives the step's pass.
+    fn cut_back(
+        &mut self,
+        model: &Model,
+        sequence: &mut Sequence,
+    ) -> Result<Option<Ahead>, GpuError> {
         let Some(ahead) = self.ahead.take() else {
-            return Ok(());
+            return Ok(None);
         };
-        if ahead.fed.len() > 1 {
-            self.history.push(ahead.taken - 1);
-        }
         if ahead.taken < ahead.fed.len() {
             let taken = u32::try_from(ahead.taken).expect("a step's tokens fit in u32");
             let cut = model.cut(sequence, Position(ahead.at.0 + taken))?;
             assert!(cut, "a step's pass taken back after the tokens picked");
         }
-        Ok(())
+        Ok(Some(ahead))
     }
 }
