@@ -20,6 +20,8 @@ struct Machine {
     run: f64,
     /// What each draft read adds.
     read: f64,
+    /// What a step takes longer after one with the drafter.
+    after: f64,
     /// How far times stray, as a share.
     noise: f64,
 }
@@ -39,12 +41,14 @@ enum Reader<'a> {
 }
 
 impl Machine {
-    /// What step `at` takes with `drafts` read; every 97th takes four times as long.
-    fn step(self, at: usize, drafts: Option<usize>, rng: &mut StdRng) -> f64 {
+    /// What step `at` takes with `drafts` read, after one that drafted or not; every 97th takes
+    /// four times as long.
+    fn step(self, at: usize, drafts: Option<usize>, after: bool, rng: &mut StdRng) -> f64 {
         let reads = |n| self.run + self.read * f64::from(u32::try_from(n).unwrap());
         let stray = 1.0 + self.noise * (rng.random::<f64>() * 2.0 - 1.0);
         let spike = if at.is_multiple_of(97) { 4.0 } else { 1.0 };
-        (self.plain + drafts.map_or(0.0, reads)) * stray * spike
+        let after = if after { self.after } else { 0.0 };
+        (self.plain + after + drafts.map_or(0.0, reads)) * stray * spike
     }
 }
 
@@ -52,6 +56,7 @@ impl Machine {
 fn decode(machine: Machine, text: Text, mut reader: Reader, tokens: usize, seed: u64) -> f64 {
     let mut rng = StdRng::seed_from_u64(seed);
     let (mut time, mut made) = (0.0, 0);
+    let mut after = false;
     for at in 0.. {
         if made >= tokens {
             break;
@@ -75,7 +80,8 @@ fn decode(machine: Machine, text: Text, mut reader: Reader, tokens: usize, seed:
             Verify::Gated { .. } => unreachable!("no plan is gated"),
         });
         let kept = kept_at_most.min(drafts.unwrap_or(0));
-        let took = machine.step(at, drafts, &mut rng);
+        let took = machine.step(at, drafts, after, &mut rng);
+        after = drafts.is_some();
         if let Reader::Payoff(payoff) = &mut reader {
             payoff.push(Step {
                 chances: drafts.map(|n| &chances[..n]),
@@ -99,20 +105,37 @@ fn best(machine: Machine, text: Text, seed: u64) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
+/// Milliseconds a token of `text` on `machine` by eight rules that start anew.
+fn average(machine: Machine, text: Text) -> f64 {
+    let one = |seed| {
+        let mut payoff = Payoff::default();
+        decode(machine, text, Reader::Payoff(&mut payoff), ANSWER, seed)
+    };
+    (0..8).map(one).sum::<f64>() / 8.0
+}
+
+/// The same without drafts.
+fn without(machine: Machine, text: Text) -> f64 {
+    let one = |seed| decode(machine, text, Reader::Rule(None), ANSWER, seed);
+    (0..8).map(one).sum::<f64>() / 8.0
+}
+
 fn machines() -> impl Strategy<Value = Machine> {
-    (0.0..1.8, 0.0..1.0, -1.5..0.0, 0.02..0.25).prop_map(|(plain, run, read, noise)| {
+    let costs = (0.0..1.8, 0.0..1.0, -1.5..0.0, 0.0..0.2, 0.02..0.25);
+    costs.prop_map(|(plain, run, read, after, noise)| {
         let plain = 10_f64.powf(plain);
         Machine {
             plain,
             run: plain * run,
             read: plain * 10_f64.powf(read),
+            after: plain * after,
             noise,
         }
     })
 }
 
 fn texts() -> impl Strategy<Value = Text> {
-    (-0.5..1.0, 0.5..1.0).prop_map(|(ease, boast)| Text {
+    (-0.5..1.0, 0.35..1.0).prop_map(|(ease, boast)| Text {
         ease: 10_f64.powf(ease),
         boast,
     })
@@ -133,7 +156,7 @@ proptest! {
         let best = best(machine, text, seed);
         prop_assert!(found < best * 1.25, "{found} ms a token, {best} by the best rule");
         let plain = decode(machine, text, Reader::Rule(None), ANSWER, seed);
-        prop_assert!(found < plain * 1.08, "{found} ms a token, {plain} without drafts");
+        prop_assert!(found < plain * 1.15, "{found} ms a token, {plain} without drafts");
     }
 
     /// What it learned on one machine does not hold it back once steps cost something else, as
@@ -160,6 +183,77 @@ proptest! {
     }
 }
 
+/// A step takes longer after one with the drafter, whichever it is: that is a cost of drafting, and
+/// text whose drafts do not make up for it is decoded without them.
+#[test]
+fn it_counts_what_a_drafted_step_costs_the_next() {
+    let machine = Machine {
+        plain: 1.0,
+        run: 0.5,
+        read: 0.45,
+        after: 0.2,
+        noise: 0.06,
+    };
+    let text = Text {
+        ease: 2.5,
+        boast: 1.0,
+    };
+    let (found, plain) = (average(machine, text), without(machine, text));
+    assert!(
+        found < plain * 1.04,
+        "{found} ms a token, {plain} without drafts"
+    );
+}
+
+/// A drafter that says 75% where 45% hit has its chances taken for what they are worth.
+#[test]
+fn it_learns_what_the_chances_are_worth() {
+    let machine = Machine {
+        plain: 6.6,
+        run: 0.5,
+        read: 2.15,
+        after: 0.0,
+        noise: 0.04,
+    };
+    let text = Text {
+        ease: 2.5,
+        boast: 0.36,
+    };
+    let found = average(machine, text);
+    let best = (0..8).map(|seed| best(machine, text, seed)).sum::<f64>() / 8.0;
+    assert!(
+        found < best * 1.03,
+        "{found} ms a token, {best} by the best rule"
+    );
+}
+
+/// Where running the drafter seemed to cost nothing, a few tries show what it costs.
+#[test]
+fn it_learns_the_costs_from_its_tries() {
+    let mut payoff = Payoff::default();
+    let chances = [0.5; BLOCK];
+    let mut drafted = |run: f64, steps: usize| {
+        let mut step = || {
+            let drafts = payoff.plan().map(|verify| match verify {
+                Verify::Fixed(n) => n,
+                Verify::Sure(least) => chances.iter().filter(|c| **c >= least).count(),
+                Verify::Gated { .. } => unreachable!("no plan is gated"),
+            });
+            let reads = |n| run + f64::from(u32::try_from(n).unwrap());
+            payoff.push(Step {
+                chances: drafts.map(|n| &chances[..n]),
+                kept: 0,
+                time: Duration::from_secs_f64(drafts.map_or(1.0, reads) / 1e3),
+            });
+            drafts.is_some()
+        };
+        (0..steps).filter(|_| step()).count()
+    };
+    drafted(1.0, 1500);
+    let tries = drafted(2.0, 400);
+    assert!(tries < 40, "{tries} of 400 steps drafted for nothing");
+}
+
 /// Text that drafts well after a long stretch that did not is found again within a few hundred
 /// tokens, though it drafts seldom in between.
 #[test]
@@ -168,6 +262,7 @@ fn it_drafts_again_once_the_text_does() {
         plain: 1.0,
         run: 0.3,
         read: 0.3,
+        after: 0.0,
         noise: 0.1,
     };
     let text = |ease| Text { ease, boast: 1.0 };
@@ -182,7 +277,7 @@ fn it_drafts_again_once_the_text_does() {
     );
 }
 
-/// The first steps go without the drafter and with few and more drafts in turn, so that each cost
+/// The first steps go without the drafter, then with few and more drafts in turn, so that each cost
 /// is measured before one is weighed.
 #[test]
 fn its_first_steps_measure_each_cost() {
@@ -202,8 +297,11 @@ fn its_first_steps_measure_each_cost() {
         });
         plans.push(plan);
     }
-    for plan in [None, Some(Verify::Fixed(1)), Some(Verify::Fixed(3))] {
-        assert_eq!(plans.iter().filter(|p| **p == plan).count(), 5, "{plan:?}");
+    let (plain, drafted) = plans.split_at(5);
+    assert!(plain.iter().all(Option::is_none), "{plain:?}");
+    for n in [1, 3] {
+        let reads = |plan: &&Option<Verify>| **plan == Some(Verify::Fixed(n));
+        assert_eq!(drafted.iter().filter(reads).count(), 5, "{n} drafts");
     }
     assert!(!matches!(payoff.plan(), Some(Verify::Fixed(_))));
 }

@@ -5,23 +5,27 @@ mod tests;
 
 use crate::deepseek41::model::draft::Verify;
 use std::collections::VecDeque;
+use std::mem;
 use std::time::Duration;
 
-/// What steps read in turn while the costs are measured.
-const MEASURING: [Option<Verify>; 3] = [None, Some(Verify::Fixed(1)), Some(Verify::Fixed(3))];
+/// The drafts that steps read in turn while the costs of drafting are measured.
+const MEASURING: [Verify; 2] = [Verify::Fixed(1), Verify::Fixed(3)];
 
 /// The share of the time that may be lost to measuring the costs anew, and as much again to trying
 /// drafts where they did not pay.
 const SPENT: f64 = 0.01;
 
 /// The weight a drafted step loses with each later one, in what drafts save.
-const FADES: f64 = 1.0 / 32.0;
+const FADES: f64 = 1.0 / 16.0;
 
-/// The weight a drafted step loses with each later one, in what the drafter's chances are worth.
-const TRUST_FADES: f64 = 1.0 / 16.0;
+/// The weight a draft loses with each later one, in what the drafter's chances are worth.
+const TRUST_FADES: f64 = 1.0 / 64.0;
 
-/// Drafts that hit as often as the drafter said, taken for seen before the first.
+/// Drafts of each span that hit as often as the drafter said, taken for seen before the first.
 const TRUSTED: f64 = 4.0;
+
+/// The spans of chances whose worth is learned apart: a drafter may overstate some the most.
+const SPANS: usize = 10;
 
 /// A step that was decoded.
 #[derive(Clone, Copy, Debug)]
@@ -43,7 +47,10 @@ pub struct Payoff {
     /// The times of steps with the drafter, by how many drafts they read.
     drafted: Vec<Timings>,
     latest: Latest,
-    trust: Trust,
+    /// What the drafter's chances are worth, by their span, the lowest first.
+    trust: [Trust; SPANS],
+    /// Whether the latest step drafted.
+    drafting: bool,
     measuring: Measuring,
     /// The time since the costs were measured, in steps without the drafter.
     since_measured: f64,
@@ -66,10 +73,12 @@ struct Measuring {
 struct Latest {
     steps: f64,
     drafts: f64,
+    /// The tokens they give on average, by what the chances of their drafts are worth: steadier
+    /// than those they gave.
     tokens: f64,
 }
 
-/// How many drafts hit, of how many by the drafter's chances.
+/// How many drafts of a span of chances hit, of how many by those chances.
 #[derive(Clone, Copy, Debug, Default)]
 struct Trust {
     hit: f64,
@@ -113,21 +122,39 @@ impl Payoff {
     /// The rule the next step reads drafts by, or `None` where it goes without the drafter.
     #[must_use]
     pub fn plan(&self) -> Option<Verify> {
-        let Some((plain, costs)) = self.known() else {
-            return MEASURING[self.measuring.steps % MEASURING.len()];
+        let plain = self.plain.typical()?;
+        let Some(costs) = self.costs() else {
+            return Some(MEASURING[self.measuring.steps % MEASURING.len()]);
         };
         let drafted = self.latest.seconds(costs) / self.latest.tokens;
         let lost = (drafted - plain) * self.latest.tokens / self.latest.steps;
         // A further draft pays where the time it saves, by its chance, is more than its reading.
-        let least = costs.read / plain.min(drafted) / self.trust.worth();
-        (lost <= self.since_drafted * plain * SPENT).then_some(Verify::Sure(narrow(least.min(1.0))))
+        let least = self.said(costs.read / plain.min(drafted));
+        (lost <= self.since_drafted * plain * SPENT).then_some(Verify::Sure(narrow(least)))
+    }
+
+    /// The lowest chance from which on every one the drafter gives is worth `chance`.
+    fn said(&self, chance: f64) -> f64 {
+        let mut least = 1.0;
+        for (span, trust) in self.trust.iter().enumerate().rev() {
+            let lowest = count(span) / count(SPANS);
+            let said = chance / trust.worth(span);
+            if said > lowest {
+                return said.min(least);
+            }
+            least = lowest;
+        }
+        least
     }
 
     /// Learns from a step.
     pub fn push(&mut self, step: Step) {
         let seconds = step.time.as_secs_f64();
         let measuring = self.known().is_none();
+        // A drafted step slows the next, so one without drafts is typical only after another.
+        let slowed = mem::replace(&mut self.drafting, step.chances.is_some());
         match step.chances {
+            None if slowed => {}
             None => self.plain.push(seconds),
             Some(chances) => {
                 let drafts = chances.len();
@@ -135,8 +162,14 @@ impl Payoff {
                     self.drafted.resize_with(drafts + 1, Timings::default);
                 }
                 self.drafted[drafts].push(seconds);
-                self.latest.push(drafts, step.kept);
-                self.trust.push(chances, step.kept);
+                let mut kept = 0.0;
+                for (i, chance) in chances.iter().enumerate() {
+                    let chance = f64::from(*chance);
+                    let span = span(chance);
+                    kept += chance * self.trust[span].worth(span);
+                    self.trust[span].push(chance, i < step.kept);
+                }
+                self.latest.push(drafts, kept);
             }
         }
         if measuring {
@@ -194,11 +227,11 @@ impl Payoff {
 }
 
 impl Latest {
-    fn push(&mut self, drafts: usize, kept: usize) {
+    fn push(&mut self, drafts: usize, kept: f64) {
         let add = |sum: &mut f64, n| *sum = *sum * (1.0 - FADES) + n;
         add(&mut self.steps, 1.0);
         add(&mut self.drafts, count(drafts));
-        add(&mut self.tokens, count(1 + kept));
+        add(&mut self.tokens, 1.0 + kept);
     }
 
     /// The time they take by `costs`.
@@ -208,16 +241,22 @@ impl Latest {
 }
 
 impl Trust {
-    fn push(&mut self, chances: &[f32], kept: usize) {
-        let said: f64 = chances.iter().copied().map(f64::from).sum();
-        self.hit = self.hit * (1.0 - TRUST_FADES) + count(kept);
-        self.said = self.said * (1.0 - TRUST_FADES) + said;
+    fn push(&mut self, chance: f64, hit: bool) {
+        self.hit = self.hit * (1.0 - TRUST_FADES) + f64::from(u8::from(hit));
+        self.said = self.said * (1.0 - TRUST_FADES) + chance;
     }
 
-    /// How often a draft hits for each time the drafter says it does.
-    fn worth(&self) -> f64 {
-        (self.hit + TRUSTED) / (self.said + TRUSTED)
+    /// How often a draft of `span`, whose trust it is, hits for each time the drafter says it does.
+    fn worth(&self, span: usize) -> f64 {
+        let trusted = TRUSTED * (count(span) + 0.5) / count(SPANS);
+        (self.hit + trusted) / (self.said + trusted)
     }
+}
+
+/// The span of chances that holds `chance`.
+fn span(chance: f64) -> usize {
+    let above = |span: &usize| chance * count(SPANS) >= count(*span);
+    (1..SPANS).take_while(above).count()
 }
 
 /// A number of drafts or tokens of a step, or of times held.
