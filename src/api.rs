@@ -23,10 +23,11 @@ use futures_util::stream::{self, Stream};
 use rand::RngExt;
 use rand::rngs::StdRng;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fmt;
 use std::str::FromStr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -44,6 +45,7 @@ struct Api {
     load: Option<Arc<Load>>,
     started: UnixSeconds,
     completions: AtomicU64,
+    warned: Warned,
 }
 
 /// The API's routes, answered by the model of `load` once it is loaded (503 until then, and
@@ -53,6 +55,7 @@ pub fn router(load: Option<Arc<Load>>, key: Option<ApiKey>) -> Router {
         load,
         started: now(),
         completions: AtomicU64::new(0),
+        warned: Warned::default(),
     };
     let routes = Router::new()
         .route("/v1/models", get(models))
@@ -73,6 +76,32 @@ impl Api {
     fn engine(&self) -> Result<&Engine, ApiError> {
         let load = self.load.as_ref().ok_or(ApiError::NoModel)?;
         load.engine().ok_or(ApiError::Loading)
+    }
+}
+
+/// The most fields a run warns of, and the longest name among them, as clients can make up any.
+const MOST_WARNED: usize = 64;
+const LONGEST_WARNED: usize = 64;
+
+/// The fields yas does not read that the log has named in this run.
+#[derive(Default)]
+struct Warned(Mutex<HashSet<String>>);
+
+impl Warned {
+    /// Names each of `fields` in the log, the first time it is told of it.
+    fn tell(&self, fields: Vec<String>) {
+        if fields.is_empty() {
+            return;
+        }
+        let mut warned = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        for field in fields {
+            if field.len() <= LONGEST_WARNED
+                && warned.len() < MOST_WARNED
+                && warned.insert(field.clone())
+            {
+                tracing::warn!("a request sets {field:?}, which yas does not read");
+            }
+        }
     }
 }
 
@@ -145,6 +174,7 @@ async fn models(State(api): State<Arc<Api>>) -> Json<ModelList> {
 async fn chat_completions(State(api): State<Arc<Api>>, body: Bytes) -> Result<Response, ApiError> {
     let request: ChatCompletionRequest =
         serde_json::from_slice(&body).map_err(|err| ApiError::BadRequest(err.to_string()))?;
+    api.warned.tell(request.unread());
     if request.messages.is_empty() {
         return Err(ApiError::BadRequest("`messages` must not be empty".into()));
     }

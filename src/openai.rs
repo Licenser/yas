@@ -1,9 +1,10 @@
 //! The OpenAI wire format: chat completion requests and responses, the model list and errors.
 
 use crate::tokens::{TokenCount, TokenId};
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Names a model.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -285,8 +286,8 @@ impl TopLogprobs {
     }
 }
 
-/// The body of `POST /v1/chat/completions`. Other fields, `model` among them, are skipped: yas
-/// answers with the model it has loaded.
+/// The body of `POST /v1/chat/completions`. yas answers with the model it has loaded, whichever
+/// the request names.
 #[derive(Debug, Deserialize)]
 pub struct ChatCompletionRequest {
     pub messages: Vec<Message>,
@@ -312,9 +313,36 @@ pub struct ChatCompletionRequest {
     pub chat_template_kwargs: Option<TemplateKwargs>,
     tools: Option<Vec<Tool>>,
     tool_choice: Option<ToolChoice>,
+    #[serde(flatten)]
+    unread: UnreadFields,
+}
+
+/// Fields yas does not read, of which it keeps no more than the name and whether they are set.
+#[derive(Debug, Default, PartialEq, Deserialize)]
+#[serde(transparent)]
+struct UnreadFields(BTreeMap<String, Option<IgnoredAny>>);
+
+impl UnreadFields {
+    /// The names of those that are set.
+    fn names(&self) -> impl Iterator<Item = &str> {
+        let set = self.0.iter().filter(|(_, value)| value.is_some());
+        set.map(|(name, _)| name.as_str())
+    }
 }
 
 impl ChatCompletionRequest {
+    /// The names of the fields the request sets and yas does not read, those of its template
+    /// values among them. Every request names a `model`, so that one is left out.
+    #[must_use]
+    pub fn unread(&self) -> Vec<String> {
+        let own = self.unread.names().filter(|name| *name != "model");
+        let kwargs = self.chat_template_kwargs.iter();
+        let nested = kwargs.flat_map(|kwargs| kwargs.unread.names());
+        own.map(str::to_owned)
+            .chain(nested.map(|name| format!("chat_template_kwargs.{name}")))
+            .collect()
+    }
+
     /// Whether the request asks the model to reason before it answers: by its switch for the chat
     /// template, else by its effort.
     #[must_use]
@@ -441,9 +469,11 @@ impl TryFrom<String> for Arguments {
 }
 
 /// Values a request gives the chat template, under the names vLLM and llama.cpp's server read.
-#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Default, PartialEq, Deserialize)]
 pub struct TemplateKwargs {
     pub enable_thinking: Option<Thinking>,
+    #[serde(flatten)]
+    unread: UnreadFields,
 }
 
 /// Whether the model reasons before it answers; off unless a request asks.

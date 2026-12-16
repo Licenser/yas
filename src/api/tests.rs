@@ -1,4 +1,4 @@
-use super::{ApiKey, Load, router};
+use super::{ApiKey, LONGEST_WARNED, Load, MOST_WARNED, router};
 use crate::chat::ChatTemplate;
 use crate::engine::{Engine, Event, Job, QueueDepth};
 use crate::gpu::Bytes;
@@ -19,7 +19,8 @@ use axum::http::{Request, StatusCode};
 use proptest::collection::vec;
 use proptest::prelude::*;
 use serde_json::{Value, json};
-use std::sync::{Arc, mpsc};
+use std::io;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use tower::ServiceExt;
 
@@ -449,6 +450,78 @@ async fn bad_requests_are_refused_with_the_reason() {
         let message = error["error"]["message"].as_str().unwrap();
         assert!(message.contains(reason), "{body}: {message}");
     }
+}
+
+/// A log that a test reads back.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// What the API logs while it answers a request of each of `bodies`.
+async fn logged(bodies: &[Value]) -> String {
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_writer(move || writer.clone())
+        .finish();
+    let logging = tracing::subscriber::set_default(subscriber);
+    let app = router(None, None);
+    for body in bodies {
+        call(app.clone(), chat(body)).await;
+    }
+    drop(logging);
+    let bytes = log.0.lock().unwrap().clone();
+    String::from_utf8(bytes).unwrap()
+}
+
+/// The log names a field yas does not read once, however often it comes, and holds nothing of
+/// what a request says.
+#[tokio::test]
+async fn the_log_names_each_unread_field_once_and_no_value() {
+    let asked = json!({
+        "user": "secret", "top_a": 0.12345, "stop": "secret",
+        "chat_template_kwargs": {"tone": "secret"},
+        "messages": [{"role": "user", "content": "secret"}],
+    });
+    let log = logged(&[asked.clone(), asked, json!({"user": "another"})]).await;
+    for name in ["user", "top_a", "chat_template_kwargs.tone"] {
+        assert_eq!(
+            log.matches(&format!("{name:?}")).count(),
+            1,
+            "{name}: {log}"
+        );
+    }
+    assert_eq!(log.lines().count(), 3, "{log}");
+    for said in ["secret", "another", "0.12345"] {
+        assert!(!log.contains(said), "{said}: {log}");
+    }
+}
+
+/// Names that clients make up fill neither the log nor the memory, and stay on their line.
+#[tokio::test]
+async fn the_log_names_a_bounded_number_of_unread_fields() {
+    let fields =
+        |names: Vec<String>| -> Value { names.into_iter().map(|name| (name, 1)).collect() };
+    let overlong = fields(vec!["x".repeat(LONGEST_WARNED + 1), "two\nlines".into()]);
+    let many = fields((0..2 * MOST_WARNED).map(|i| format!("field{i}")).collect());
+    let log = logged(&[overlong, many]).await;
+    assert!(
+        log.contains(r#""two\nlines""#) && !log.contains("xx"),
+        "{log}"
+    );
+    assert_eq!(log.lines().count(), MOST_WARNED);
 }
 
 #[tokio::test]

@@ -279,6 +279,26 @@ fn an_effort_turns_thinking_on_where_no_switch_decides() {
     assert!(refused.contains("extreme"), "{refused}");
 }
 
+/// A field yas does not read is told by its name, unless it is null or the model's.
+#[test]
+fn the_fields_a_request_sets_in_vain_are_known_by_name() {
+    let body = json!({
+        "model": "any",
+        "messages": [],
+        "max_tokens": 5,
+        "n": null,
+        "user": "someone",
+        "response_format": {"type": "json_object"},
+        "chat_template_kwargs": {"enable_thinking": true, "tone": "kind", "style": null},
+    });
+    let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+    assert_eq!(
+        request.unread(),
+        ["response_format", "user", "chat_template_kwargs.tone"]
+    );
+    assert_eq!(request.thinking(), Thinking::On);
+}
+
 /// Log probabilities are told only to a request that sets `logprobs`, with as many of the
 /// likeliest tokens as it asks for.
 #[test]
@@ -454,6 +474,8 @@ proptest! {
 
         let request: ChatCompletionRequest = serde_json::from_value(Value::Object(body)).unwrap();
         prop_assert_eq!(request.reasoning(), Reasoning::from(thinking));
+        let unread = request.unread();
+        prop_assert!(unread.iter().all(|name| name == "chat_template_kwargs.reasoning_effort"));
         let offered: Vec<Tool> = (tools.into_iter().flatten())
             .map(|(_, tool)| tool)
             .filter(|_| choice != Some("none"))
@@ -505,6 +527,7 @@ proptest! {
             let biases = biases.map(|(token, bias)| (TokenId(token), LogitBias(bias)));
             biases.collect::<HashMap<_, _>>()
         });
+        prop_assert!(request.unread().is_empty());
         prop_assert_eq!(request.logit_bias, biases);
     }
 
