@@ -14,11 +14,11 @@ pub use decode::{DraftCounts, Drafting, History, Verify, VerifyError};
 pub use fly::{Correction, FlyWeights, Fusion};
 pub use trial::Trial;
 
-use super::{Block, Model, Sequence, Taps, first_alone};
-use crate::deepseek41::attention::{DraftBlock, DraftRings, Memory, Vectors};
+use super::{Block, Model, OnGpu, Pending, Sequence, Taps, first_alone};
+use crate::deepseek41::attention::{DraftBlock, DraftRings, Memory};
 use crate::deepseek41::config::{self, AttentionSizes, Config, Hyper, Layer};
-use crate::deepseek41::hyper::collapse;
-use crate::deepseek41::kernels::Kernels;
+use crate::deepseek41::hyper::{collapse, expand_and_collapse};
+use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Kernels};
 use crate::deepseek41::load::{LoadError, Loader};
 use crate::deepseek41::moe::ExpertId;
 use crate::deepseek41::profile::Profile;
@@ -27,9 +27,11 @@ use crate::gguf::{Gguf, Metadata, MetadataError};
 use crate::gpu::{Arena, Buffer, Bytes, Gpu, GpuError};
 use crate::matrix::Matrix;
 use crate::ops::{dot, rms_norm};
+use crate::threads::crew;
 use crate::tokens::{Position, TokenId};
 use crate::weights::Weights;
 use crate::weights::plan::{Plan, Planned, ReadError, Readers};
+use cudarc::driver::CudaSlice;
 
 /// How llama.cpp's GGUFs name the square root of the softplus as the experts' scoring.
 const SQRT_SOFTPLUS: u64 = 4;
@@ -132,35 +134,37 @@ pub struct Drafter<'a> {
     around: Around<'a>,
     /// The GPU memory its matrices on a card lie in, back to back.
     arena: Option<Arena>,
-    /// What its stages attend with on the card that holds their weights, for `DSpark`.
+    /// What its stages run with on the card that holds their weights, for `DSpark`.
     on_card: Option<OnCard<'a>>,
 }
 
-/// What a drafter's stages attend with on a card.
+/// What a drafter's stages run with on a card.
 #[derive(Debug)]
 struct OnCard<'a> {
-    kernels: Kernels<'a>,
+    stages: OnGpu<'a>,
     /// The norm after the projection to the stages' main input.
     main_norm: Buffer<f32>,
-    /// Per stage, the norms and sinks inside attention.
-    vectors: Vec<Vectors>,
 }
 
 impl<'a> OnCard<'a> {
-    /// What `stages` and `around` attend with on `gpu`, when all the weights that takes are there.
-    fn new(gpu: &'a Gpu, stages: &[Block], around: &Around) -> Result<Option<Self>, GpuError> {
+    /// What `stages` and `around` run with on `gpu`, when all the weights that takes are there;
+    /// `eps` is that of their norms.
+    fn new(
+        gpu: &'a Gpu,
+        stages: &[Block],
+        around: &Around,
+        eps: f32,
+    ) -> Result<Option<Self>, GpuError> {
         let Around::DSpark(weights) = around else {
             return Ok(None);
         };
-        let attends = stages.iter().all(|stage| stage.attention.drafts_on(gpu));
-        if !(attends && weights.main.is_on(gpu)) {
+        let runs = |stage: &Block| stage.attention.drafts_on(gpu) && stage.moe.routes_on(gpu);
+        if !(stages.iter().all(runs) && weights.main.is_on(gpu)) {
             return Ok(None);
         }
-        let vectors = stages.iter().map(|stage| stage.attention.vectors(gpu));
         Ok(Some(Self {
-            kernels: Kernels::new(gpu)?,
+            stages: OnGpu::new(gpu, stages, &weights.norm, eps, [0, 0])?,
             main_norm: gpu.upload(&weights.main_norm)?,
-            vectors: vectors.collect::<Result<_, _>>()?,
         }))
     }
 }
@@ -623,7 +627,8 @@ impl<'a> Drafter<'a> {
         for ((weights, ..), planned) in mapped.into_iter().zip(planned) {
             *weights = placed.take(planned);
         }
-        let on_card = card.map(|card| OnCard::new(card.gpu, &stages, &around));
+        let eps = settings.stages.norm_eps;
+        let on_card = card.map(|card| OnCard::new(card.gpu, &stages, &around, eps));
         Ok(Self {
             on_card: on_card.transpose()?.flatten(),
             settings,
@@ -800,13 +805,18 @@ impl<'a> Drafter<'a> {
         rings: &mut DraftRings,
     ) -> Result<(), GpuError> {
         let card = self.on_card.as_ref().expect("rings for a card");
-        let (kernels, gpu) = (&card.kernels, card.kernels.gpu);
+        let OnGpu {
+            kernels,
+            attention,
+            eps,
+            ..
+        } = &card.stages;
+        let gpu = kernels.gpu;
         let hidden = gpu.upload_filled(hidden.len(), |to| to.copy_from_slice(hidden))?;
         let mut x = weights.main.apply_on_gpu(gpu, &hidden)?;
-        let eps = self.settings.stages.norm_eps;
-        (kernels.rows).norm_rows(&mut x, &card.main_norm, eps)?;
+        (kernels.rows).norm_rows(&mut x, &card.main_norm, *eps)?;
         let (mut rotations, rings) = (GpuTables::default(), rings.write(gpu)?);
-        for (stage, vectors) in self.stages.iter().zip(&card.vectors) {
+        for (stage, vectors) in self.stages.iter().zip(attention) {
             let attention = &stage.attention;
             attention.remember_on_gpu(kernels, vectors, &x, start, &mut rotations, rings)?;
         }
@@ -831,54 +841,94 @@ impl<'a> Drafter<'a> {
         let Around::DSpark(weights) = &self.around else {
             panic!("a DSpark drafter");
         };
-        let mut stream = self.anchored(model, anchor);
-        let (x, normed) = match &memory.0 {
-            Kept::Windows(windows) => {
-                let attend = |stage: &Block, x: &[f32], out: &mut [f32]| {
-                    stage.attention.draft(x, last, windows, out);
-                };
-                self.staged(model, &mut stream, &weights.norm, attend)
-            }
+        let windows = match &memory.0 {
+            Kept::Windows(windows) => windows,
             Kept::Rings(rings) => {
-                let attend = self.attends_on_card(last, rings);
-                let attend = attend.expect("the card takes the block");
-                self.staged(model, &mut stream, &weights.norm, attend)
+                let drafted = self.draft_on_card(model, weights, anchor, last, rings);
+                return drafted.expect("the card drafts");
             }
             Kept::Handed(_) => panic!("a DSpark drafter's memory"),
         };
-        let kernels = model.on_gpu.as_ref().map(|on_gpu| &on_gpu.kernels);
-        let both = |k: &&Kernels| model.head.is_on(k.gpu) && weights.markov_head.is_on(k.gpu);
-        if let Some(kernels) = kernels.filter(both) {
-            return markov_on_gpu(weights, &model.head, kernels, anchor, &x, &normed)
-                .expect("the GPU picks the drafts");
-        }
-        let vocab = model.vocab();
-        let mut logits = vec![0.0; self.settings.block * vocab];
+        let mut stream = self.anchored(model, anchor);
+        let attend = |stage: &Block, x: &[f32], out: &mut [f32]| {
+            stage.attention.draft(x, last, windows, out);
+        };
+        let (x, normed) = self.staged(model, &mut stream, &weights.norm, attend);
+        let mut logits = vec![0.0; self.settings.block * model.vocab()];
         model.head.apply(&normed, &mut logits);
         markov(weights, anchor, &x, logits)
     }
 
-    /// How each stage attends the tokens of a block after `last` over its ring of `rings` on the
-    /// card.
-    fn attends_on_card(
+    /// [`Drafter::draft`] over the windows in `rings` on the card: the stages run there in one
+    /// queue, which the host waits on for each stage's routes alone, and where the backbone's head
+    /// is there too, the picks.
+    fn draft_on_card(
         &self,
+        model: &Model,
+        weights: &DraftWeights,
+        anchor: TokenId,
         last: Position,
         rings: &DraftRings,
-    ) -> Result<impl FnMut(&Block, &[f32], &mut [f32]), GpuError> {
-        let card = self.on_card.as_ref().expect("rings for a card");
-        let gpu = card.kernels.gpu;
-        let window = self.settings.stages.attention.window;
-        let mut block = DraftBlock::new(gpu, last, self.settings.block, window)?;
+    ) -> Result<Draft, GpuError> {
+        let on_gpu = &self.on_card.as_ref().expect("rings for a card").stages;
+        let (kernels, gpu) = (&on_gpu.kernels, on_gpu.kernels.gpu);
+        // The stages ask the crew for their host experts in quick succession.
+        let _awake = crew().awake();
+        // SAFETY: a draft copies no experts, and reads those placed when it was loaded.
+        let _untracked = unsafe { gpu.untracked() };
+        let (mut streams, last) = self.staged_on_card(model, on_gpu, anchor, last, rings)?;
+        let (output, c) = (last.output.as_deref(), &last.coefficients);
+        let (norm, eps) = (&on_gpu.norm, on_gpu.eps);
+        let normed = expand_and_collapse(kernels, output, &mut streams, c, norm, eps)?;
+        // The head runs while the streams come back.
+        let (streams, coefficients) = (gpu.queue_download(&streams)?, gpu.queue_download(c)?);
+        let logits = (model.head.is_on(gpu)).then(|| model.head.apply_on_gpu(gpu, &normed));
+        let (streams, coefficients) = (streams.values()?, coefficients.values()?);
+        let dim = self.settings.stages.dim;
+        let mut x = vec![0.0; self.settings.block * dim];
+        let (coefficients, _) = coefficients.as_chunks::<COEFFICIENTS>();
+        let tokens = streams.chunks_exact(COPIES * dim).zip(coefficients);
+        for ((token, coefficients), x) in tokens.zip(x.chunks_exact_mut(dim)) {
+            collapse(token, &coefficients[..COPIES], x);
+        }
+        if let Some(logits) = logits {
+            return markov_on_gpu(weights, kernels, anchor, &x, logits?);
+        }
+        let mut logits = vec![0.0; self.settings.block * model.vocab()];
+        model.head.apply(&gpu.download(&normed)?, &mut logits);
+        Ok(markov(weights, anchor, &x, logits))
+    }
+
+    /// Runs the block of `anchor` through the stages on the GPU of `on_gpu`, each attending over
+    /// its ring of `rings` up to `last`; gives the streams there and what is still to be added to
+    /// them.
+    fn staged_on_card(
+        &self,
+        model: &Model,
+        on_gpu: &OnGpu,
+        anchor: TokenId,
+        last: Position,
+        rings: &DraftRings,
+    ) -> Result<(Buffer<f32>, Pending), GpuError> {
+        let (kernels, gpu) = (&on_gpu.kernels, on_gpu.kernels.gpu);
+        let (tokens, window) = (self.settings.block, self.settings.stages.attention.window);
+        let mut block = DraftBlock::new(gpu, last, tokens, window)?;
         let rings = rings.read(gpu)?;
-        let mut attended = move |stage: &Block, x: &[f32]| {
-            let (attention, vectors) = (&stage.attention, &card.vectors[stage.layer]);
-            let x = gpu.upload(x)?;
-            let out = attention.draft_on_gpu(&card.kernels, vectors, &x, &mut block, &rings)?;
-            gpu.download(&out)
+        let mut streams = model.streams_on_gpu(kernels, &self.block(anchor))?;
+        let mut last = Pending {
+            output: None,
+            coefficients: gpu.upload(&first_alone(tokens, COEFFICIENTS))?,
         };
-        Ok(move |stage: &Block, x: &[f32], out: &mut [f32]| {
-            out.copy_from_slice(&attended(stage, x).expect("the card attends"));
-        })
+        for stage in &self.stages {
+            let vectors = &on_gpu.attention[stage.layer];
+            let attend = |x: &CudaSlice<f32>| {
+                (stage.attention).draft_on_gpu(kernels, vectors, x, &mut block, &rings)
+            };
+            let (output, c) = (last.output.as_deref(), &last.coefficients);
+            let started = stage.start_around(on_gpu, &mut streams, output, c, attend)?;
+            (last, _) = stage.finish_on_gpu(on_gpu, started, None)?;
+        }
+        Ok((streams, last))
     }
 
     /// The block `DFly2` drafts from `anchor`, the token the backbone picked after the last
@@ -929,11 +979,16 @@ impl<'a> Drafter<'a> {
         (weights.correction).pick(model, config, &normed, context, anchor, start)
     }
 
-    /// The stream of a block: `anchor`, then the mask in each other place.
-    fn anchored(&self, model: &Model, anchor: TokenId) -> Vec<f32> {
+    /// The tokens of a block: `anchor`, then the mask in each other place.
+    fn block(&self, anchor: TokenId) -> Vec<TokenId> {
         let mut ids = vec![self.settings.noise; self.settings.block];
         ids[0] = anchor;
-        model.embedded(&ids)
+        ids
+    }
+
+    /// The stream of a block's tokens.
+    fn anchored(&self, model: &Model, anchor: TokenId) -> Vec<f32> {
+        model.embedded(&self.block(anchor))
     }
 
     /// Runs `stream` through the stages, each attending by `attend`, their experts on the GPU that
@@ -1003,15 +1058,14 @@ fn markov(weights: &DraftWeights, anchor: TokenId, x: &[f32], mut logits: Vec<f3
     }
 }
 
-/// As [`markov`], on the GPU of `kernels`, which holds the backbone's `head` and the Markov head:
-/// the stages' `normed` output goes through `head` there, and each token's pick alone comes back.
+/// As [`markov`], on the GPU of `kernels`, which holds the `logits` and the Markov head: each
+/// token's pick alone comes back.
 fn markov_on_gpu(
     weights: &DraftWeights,
-    head: &Weights,
     kernels: &Kernels,
     anchor: TokenId,
     x: &[f32],
-    normed: &[f32],
+    mut logits: Buffer<f32>,
 ) -> Result<Draft, GpuError> {
     let DraftWeights {
         markov_embed,
@@ -1022,7 +1076,6 @@ fn markov_on_gpu(
     let gpu = kernels.gpu;
     let embed = markov_embed.in_memory().expect("the Markov rows in memory");
     let (rank, vocab) = (markov_embed.cols(), markov_head.rows());
-    let mut logits = head.apply_on_gpu(gpu, &gpu.upload(normed)?)?;
     let dim = x.len() / (logits.len() / vocab);
     let mut best = gpu.upload(&[0_u32])?;
     let (mut tokens, mut confidence) = (Vec::new(), Vec::new());

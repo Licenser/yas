@@ -2192,6 +2192,23 @@ impl Block<'_> {
         memory: &mut Memory,
         handoff: &mut GpuHandoff,
     ) -> Result<Started<'g>, GpuError> {
+        let (kernels, vectors) = (&on_gpu.kernels, &on_gpu.attention[self.layer]);
+        let attend = |x: &CudaSlice<f32>| {
+            (self.attention).forward_on_gpu(kernels, vectors, x, start, memory, handoff)
+        };
+        self.start_around(on_gpu, streams, output, coefficients, attend)
+    }
+
+    /// [`Block::around`] with `streams` on the GPU of `on_gpu`, after `output` of the block before
+    /// is added to them by its `coefficients`, as far as it goes before its routes.
+    fn start_around<'g>(
+        &self,
+        on_gpu: &OnGpu<'g>,
+        streams: &mut CudaSlice<f32>,
+        output: Option<&CudaSlice<f32>>,
+        coefficients: &CudaSlice<f32>,
+        attend: impl FnOnce(&CudaSlice<f32>) -> Result<Buffer<f32>, GpuError>,
+    ) -> Result<Started<'g>, GpuError> {
         let (kernels, eps) = (&on_gpu.kernels, on_gpu.eps);
         let [attention_norm, moe_norm] = &on_gpu.norms[self.layer];
         let next = &self.attention_hyper;
@@ -2207,9 +2224,7 @@ impl Block<'_> {
             eps,
             next,
         )?;
-        let vectors = &on_gpu.attention[self.layer];
-        let output =
-            (self.attention).forward_on_gpu(kernels, vectors, &x, start, memory, handoff)?;
+        let output = attend(&x)?;
         probes::attention_done(self.layer);
         probes::moe_start(self.layer, tokens);
         // The experts read the copies as attention's coefficients collapse them.
