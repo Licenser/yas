@@ -48,6 +48,9 @@ const TILE_HEADS: usize = 32;
 /// by quarter of two tiles.
 const TILE_BYTES: u32 = 3 * 32 * 512 * 2 + 32 * 32 * 2 + 4 * 32 * 4 + 32 * 4;
 
+/// Most floats of its row a block of `add_likeliest` takes.
+const LIKELIEST_SPAN: usize = 2048;
+
 /// Most groups of heads `attend_tiles` writes apart.
 const MOST_GROUPS: usize = 8;
 
@@ -1145,15 +1148,18 @@ impl<'g> Kernels<'g> {
     ) -> Result<(), GpuError> {
         assert_eq!(row.len(), bias.len(), "as long");
         let n = int(row.len());
+        let blocks = row.len().div_ceil(LIKELIEST_SPAN);
+        // The largest key so far and the blocks done.
+        let mut most = self.gpu.zeroed::<u64>(2)?;
         let mut launch = self.gpu.launcher(&self.add_likeliest);
-        launch.arg(row).arg(bias).arg(&n).arg(best);
+        launch.arg(row).arg(bias).arg(&n).arg(&mut most).arg(best);
         let config = LaunchConfig {
-            grid_dim: (1, 1, 1),
+            grid_dim: (u32::try_from(blocks).expect("blocks fit in u32"), 1, 1),
             block_dim: (THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
         self.gpu.timed(c"add_likeliest", 0, || {
-            // SAFETY: one block adds within both rows, then writes the one index of `best`.
+            // SAFETY: one thread adds each float, and the last block alone writes to `best`.
             unsafe { launch.launch(config) }?;
             Ok(())
         })

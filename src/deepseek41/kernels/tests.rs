@@ -394,18 +394,23 @@ proptest! {
     }
 
     /// A row of a buffer takes its bias to the host's bits, its pick is the first of its largest,
-    /// and the rest of the buffer stays; values from a few make ties.
+    /// and the rest of the buffer stays; few values make ties, peaks put the largest anywhere.
     #[test]
     fn a_row_takes_its_bias_and_picks_its_first_largest(
         architecture in architecture(),
-        (row, bias) in select(vec![1_usize, 255, 256, 1000, 4099]).prop_flat_map(|n| {
-            let few = || vec(select(vec![-1.5_f32, 0.25, 0.5, 2.0, 3.75]), n);
-            (few(), few())
+        (mut row, bias, peaks) in select(vec![1_usize, 255, 256, 1000, 4099, 20_000]).prop_flat_map(|n| {
+            let few = |of: [Vec<f32>; 3]| select(of.to_vec()).prop_flat_map(move |of| vec(select(of), n));
+            let rows = [vec![f32::NEG_INFINITY], vec![-0.0, 0.0], vec![-1.5, 0.25, 0.5, 2.0]];
+            let biases = [vec![-0.0], vec![-0.0, 0.0], vec![-0.5, 0.25, 1.75]];
+            (few(rows), few(biases), vec(0..n, 0..4))
         }),
         (before, after) in (0_usize..300, 0_usize..300),
     ) {
         let kernels = kernels_of(architecture);
         let gpu = kernels.gpu;
+        for peak in peaks {
+            row[peak] = 9.0;
+        }
         let sum: Vec<f32> = row.iter().zip(&bias).map(|(r, b)| r + b).collect();
         let first_largest = (0..sum.len()).fold(0, |best, i| if sum[i] > sum[best] { i } else { best });
         let around = |row: &[f32]| [vec![7.0; before], row.to_vec(), vec![-7.0; after]].concat();
