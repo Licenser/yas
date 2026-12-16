@@ -81,8 +81,8 @@ const keptTile = tile("Prompt tokens kept");
 const upTile = tile("Up for");
 const drawDecode = lineChart(document.getElementById("decode"), {
   title: "Decode",
-  subtitle: "ms per token, by answer",
-  unit: "ms/token",
+  subtitle: "tokens per second, by answer",
+  unit: "tok/s",
   format: (pace) => fixed(pace),
 });
 const drawPrompt = lineChart(document.getElementById("prompt"), {
@@ -109,13 +109,13 @@ function draw(stats) {
   const { answers, tokens, recent } = stats;
   last = stats;
 
-  const pace = stats.decode_ms_per_token;
-  const decoded = recent.findLast((answer) => answer.decode_ms_per_token !== null);
-  decodeTile.value.textContent = decoded ? `${fixed(decoded.decode_ms_per_token)} ms/token` : "–";
+  const pace = stats.decode_tokens_per_second;
+  const decoded = recent.findLast((answer) => answer.decode_tokens_per_second !== null);
+  decodeTile.value.textContent = decoded ? `${fixed(decoded.decode_tokens_per_second)} tok/s` : "–";
   decodeTile.note.textContent =
     notes(
-      decoded && `${fixed(decoded.decode_tokens_per_second)} tok/s`,
-      pace !== null && `mean ${fixed(pace)} ms/token`,
+      decoded && `${whole(decoded.decoded)} tokens`,
+      pace !== null && `mean ${fixed(pace)} tok/s`,
     ) || "no answer yet";
   const speed = stats.prompt_tokens_per_second;
   const read = recent.findLast((answer) => answer.prompt_tokens_per_second !== null);
@@ -145,7 +145,7 @@ function draw(stats) {
   if (mark !== charted) {
     charted = mark;
     const decodes = recent.map((answer) => ({
-      value: answer.decode_ms_per_token,
+      value: answer.decode_tokens_per_second,
       when: clock(answer.ended_unix_ms),
       detail: `${whole(answer.decoded)} tokens`,
     }));
