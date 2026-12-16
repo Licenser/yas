@@ -235,11 +235,14 @@ struct Costs {
 struct Timings(VecDeque<f64>);
 
 impl Timings {
-    /// The times it holds, of which two may be outliers.
+    /// The fewest times with a median, of which two may be outliers.
     const ENOUGH: usize = 5;
 
+    /// The times it holds at most: slow steps come in runs, which are a minority of as many.
+    const HELD: usize = 31;
+
     fn push(&mut self, seconds: f64) {
-        if self.0.len() == Self::ENOUGH {
+        if self.0.len() == Self::HELD {
             self.0.pop_front();
         }
         self.0.push_back(seconds);
