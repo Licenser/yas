@@ -1,5 +1,5 @@
 use super::{ChatTemplate, tojson};
-use crate::openai::{Content, Message, Thinking, Tool};
+use crate::openai::{Content, Message, Reasoning, ReasoningEffort, Thinking, Tool};
 use minijinja::value::{Kwargs, Serde, Value};
 use proptest::collection::vec;
 use proptest::option;
@@ -85,6 +85,70 @@ fn a_generation_block_renders_its_body() {
         render("{{ 'generation' }}{% set generation = 1 %}{{ generation }}"),
         "generation1"
     );
+}
+
+/// A template can tell an effort from none asked for, where `DeepSeek`'s takes its own default.
+#[test]
+fn templates_see_the_effort_that_is_asked_for() {
+    let messages = [Message::User {
+        content: Content::Text("hi".into()),
+    }];
+    let source = "{{ reasoning_effort if reasoning_effort is defined else 'default' }}";
+    let shown = ChatTemplate::new(source.to_owned(), BOS, EOS).unwrap();
+    for (effort, name, budget) in [
+        (None, "default", "Effort: 75 "),
+        (Some(ReasoningEffort::Low), "low", "Effort: 50 "),
+        (Some(ReasoningEffort::Xhigh), "xhigh", "Effort: 75 "),
+        (Some(ReasoningEffort::Max), "max", "Effort: 100 "),
+    ] {
+        let thinking = Thinking::On;
+        let render = |template: &ChatTemplate| {
+            let reasoning = Reasoning { thinking, effort };
+            template.render(&messages, &[], true, reasoning).unwrap()
+        };
+        assert_eq!(render(&shown), name);
+        let prompt = render(&DEEPSEEK_TEMPLATE);
+        assert!(prompt.contains(budget), "{name}: {prompt}");
+    }
+}
+
+/// A template that refuses an effort gets the next one up that it takes, else the next one down,
+/// and none when it takes none. What it refuses for another reason stays refused.
+#[test]
+fn a_template_gets_an_effort_it_takes() {
+    let messages = [Message::User {
+        content: Content::Text("hi".into()),
+    }];
+    let taking = |levels: &str| {
+        let source = format!(
+            "{{% if reasoning_effort is defined and reasoning_effort not in {levels} %}}\
+             {{{{ raise_exception('refused ' ~ reasoning_effort) }}}}{{% endif %}}\
+             {{{{ reasoning_effort if reasoning_effort is defined else 'default' }}}}"
+        );
+        ChatTemplate::new(source, BOS, EOS).unwrap()
+    };
+    let (some, none) = (taking("('low', 'high', 'xhigh')"), taking("('off',)"));
+    let broken = "{{ raise_exception('no ' ~ reasoning_effort) }}".to_owned();
+    let broken = ChatTemplate::new(broken, BOS, EOS).unwrap();
+    for (effort, taken) in [
+        (ReasoningEffort::Minimal, "low"),
+        (ReasoningEffort::Low, "low"),
+        (ReasoningEffort::Medium, "high"),
+        (ReasoningEffort::High, "high"),
+        (ReasoningEffort::Xhigh, "xhigh"),
+        (ReasoningEffort::Max, "xhigh"),
+    ] {
+        let reasoning = Reasoning {
+            thinking: Thinking::On,
+            effort: Some(effort),
+        };
+        let render = |template: &ChatTemplate| template.render(&messages, &[], true, reasoning);
+        assert_eq!(render(&some).unwrap(), taken, "{effort:?}");
+        assert_eq!(render(&none).unwrap(), "default", "{effort:?}");
+        let refused = render(&broken).unwrap_err().to_string();
+        let asked = format!("no {effort:?}").to_lowercase();
+        assert!(refused.contains(&asked), "{refused}");
+    }
 }
 
 #[test]

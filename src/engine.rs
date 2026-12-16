@@ -169,7 +169,7 @@ impl Engine {
         }
         let prompt =
             self.prompter
-                .prompt(&request.messages, request.tools(), request.thinking())?;
+                .prompt(&request.messages, request.tools(), request.reasoning())?;
         let (reply, events) = unbounded_channel();
         let job = Job {
             request,

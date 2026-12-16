@@ -1,7 +1,7 @@
 //! Renders a conversation into prompt text with a model's Jinja chat template, as Hugging Face's
 //! `apply_chat_template` does.
 
-use crate::openai::{Message, Thinking, Tool};
+use crate::openai::{Message, Reasoning, ReasoningEffort, Thinking, Tool};
 use minijinja::syntax::SyntaxConfig;
 use minijinja::value::{Kwargs, Serde, Value};
 use minijinja::{Environment, Error, ErrorKind, context};
@@ -46,7 +46,8 @@ impl ChatTemplate {
 
     /// The prompt for `messages` and the `tools` the model may call, ending with the start of the
     /// assistant's reply when `add_generation_prompt` is set, which opens with its reasoning when
-    /// `thinking` is on.
+    /// `reasoning` has thinking on. The template sees an effort only when one is asked for: the next
+    /// one it takes where it refuses that one, as templates differ in the efforts they know.
     ///
     /// # Errors
     ///
@@ -56,16 +57,28 @@ impl ChatTemplate {
         messages: &[Message],
         tools: &[Tool],
         add_generation_prompt: bool,
-        thinking: Thinking,
+        reasoning: impl Into<Reasoning>,
     ) -> Result<String, TemplateError> {
+        let Reasoning { thinking, effort } = reasoning.into();
         let template = self.env.get_template(NAME)?;
-        Ok(template.render(context! {
-            messages => Serde(messages),
-            tools => (!tools.is_empty()).then(|| Value::from(Serde(tools))),
-            documents => (),
-            add_generation_prompt,
-            enable_thinking => thinking == Thinking::On,
-        })?)
+        let render = |effort: Option<ReasoningEffort>| {
+            template.render(context! {
+                messages => Serde(messages),
+                tools => (!tools.is_empty()).then(|| Value::from(Serde(tools))),
+                documents => (),
+                add_generation_prompt,
+                enable_thinking => thinking == Thinking::On,
+                reasoning_effort => effort.map_or(Value::UNDEFINED, |e| Value::from(Serde(e))),
+            })
+        };
+        let refused = match render(effort) {
+            Ok(prompt) => return Ok(prompt),
+            Err(refused) => refused,
+        };
+        let instead = effort.into_iter().flat_map(ReasoningEffort::instead);
+        (instead.map(Some).chain(effort.map(|_| None)))
+            .find_map(|effort| render(effort).ok())
+            .ok_or_else(|| refused.into())
     }
 }
 

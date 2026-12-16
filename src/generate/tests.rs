@@ -369,6 +369,20 @@ fn scores_are_the_models_whatever_the_request_weighs() {
     }
 }
 
+/// An effort has the model think, and its answer's reasoning is told apart from the text.
+#[test]
+fn an_effort_asks_for_reasoning() {
+    let script = [ids("Hello"), vec![reasoning_end()], ids("world")].concat();
+    for (effort, reasoning, text) in [
+        ("high", "Hello", "world"),
+        ("none", "", "Hello</think>world"),
+    ] {
+        let run = run(&json!({"reasoning_effort": effort}), &script, 100, true);
+        assert_eq!(run.reasoning(), reasoning, "{effort}");
+        assert_eq!(run.text(), text, "{effort}");
+    }
+}
+
 /// The tokens told are those of the text: none of the reasoning's, nor the one that ends it.
 #[test]
 fn reasoning_is_not_scored() {

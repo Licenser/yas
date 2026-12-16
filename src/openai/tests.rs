@@ -2,9 +2,9 @@ use super::{
     Arguments, AssistantMessage, ChatCompletion, ChatCompletionChunk, ChatCompletionRequest,
     Choice, ChoiceIndex, ChunkChoice, CompletionId, Content, ContentPart, Delta, ErrorBody,
     ErrorKind, ErrorResponse, FinishReason, FrequencyPenalty, Function, FunctionCall, LogitBias,
-    Logprob, Logprobs, Message, MinP, Model, ModelId, ModelList, PresencePenalty,
-    RepetitionPenalty, Role, Seed, Stop, StreamOptions, Temperature, Thinking, TokenLogprob, Tool,
-    ToolCall, ToolCallId, TopK, TopLogprobs, TopP, UnixSeconds, Usage,
+    Logprob, Logprobs, Message, MinP, Model, ModelId, ModelList, PresencePenalty, Reasoning,
+    ReasoningEffort, RepetitionPenalty, Role, Seed, Stop, StreamOptions, Temperature, Thinking,
+    TokenLogprob, Tool, ToolCall, ToolCallId, TopK, TopLogprobs, TopP, UnixSeconds, Usage,
 };
 use crate::tokens::{TokenCount, TokenId};
 use proptest::collection::{hash_map, vec};
@@ -243,6 +243,42 @@ fn logit_biases_out_of_range_and_for_no_token_are_refused() {
     }
 }
 
+/// The template switch decides whether the model thinks; without one every effort but `none` has
+/// it think. The template gets the effort while the model thinks.
+#[test]
+fn an_effort_turns_thinking_on_where_no_switch_decides() {
+    let asked = |effort: &str, kwargs: &Value| {
+        let body = json!({
+            "messages": [], "reasoning_effort": effort, "chat_template_kwargs": kwargs
+        });
+        serde_json::from_value::<ChatCompletionRequest>(body)
+    };
+    let switch = |enable: Value| json!({"enable_thinking": enable});
+    for (name, effort, thinking) in [
+        ("none", ReasoningEffort::None, Thinking::Off),
+        ("minimal", ReasoningEffort::Minimal, Thinking::On),
+        ("low", ReasoningEffort::Low, Thinking::On),
+        ("medium", ReasoningEffort::Medium, Thinking::On),
+        ("high", ReasoningEffort::High, Thinking::On),
+        ("xhigh", ReasoningEffort::Xhigh, Thinking::On),
+        ("max", ReasoningEffort::Max, Thinking::On),
+    ] {
+        for (kwargs, thinking) in [
+            (json!(null), thinking),
+            (switch(json!(null)), thinking),
+            (switch(json!(true)), Thinking::On),
+            (switch(json!(false)), Thinking::Off),
+        ] {
+            let thinks = thinking == Thinking::On && effort != ReasoningEffort::None;
+            let effort = thinks.then_some(effort);
+            let reasoning = asked(name, &kwargs).unwrap().reasoning();
+            assert_eq!(reasoning, Reasoning { thinking, effort }, "{kwargs}");
+        }
+    }
+    let refused = asked("extreme", &json!(null)).unwrap_err().to_string();
+    assert!(refused.contains("extreme"), "{refused}");
+}
+
 /// Log probabilities are told only to a request that sets `logprobs`, with as many of the
 /// likeliest tokens as it asks for.
 #[test]
@@ -417,7 +453,7 @@ proptest! {
         }
 
         let request: ChatCompletionRequest = serde_json::from_value(Value::Object(body)).unwrap();
-        prop_assert_eq!(request.thinking(), thinking);
+        prop_assert_eq!(request.reasoning(), Reasoning::from(thinking));
         let offered: Vec<Tool> = (tools.into_iter().flatten())
             .map(|(_, tool)| tool)
             .filter(|_| choice != Some("none"))

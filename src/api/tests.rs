@@ -25,8 +25,11 @@ use tower::ServiceExt;
 
 const MODEL: &str = "test-model";
 
-/// The name of each tool and each message's text in turn, after the sentence start.
-const TEMPLATE: &str = "{{ bos_token }}{% for t in tools or [] %}[{{ t.function.name }}]{% endfor %}\
+/// The effort asked for, the name of each tool and each message's text in turn, after the sentence
+/// start.
+const TEMPLATE: &str = "{{ bos_token }}\
+{% if reasoning_effort is defined %}({{ reasoning_effort }}){% endif %}\
+{% for t in tools or [] %}[{{ t.function.name }}]{% endfor %}\
 {% for m in messages %}{{ m.content }}{% endfor %}";
 
 /// An engine handle for a model that reads `context` tokens.
@@ -215,6 +218,16 @@ async fn the_tools_a_request_offers_reach_the_prompt_unless_it_chooses_none() {
             "{choice}"
         );
     }
+}
+
+#[tokio::test]
+async fn the_effort_a_request_asks_for_reaches_the_prompt() {
+    let (engine, requests) = engine(vec![finish(FinishReason::Stop, 1, 0, 0)]);
+    let request = chat(&json!({"reasoning_effort": "low"}));
+    let (status, _) = call(router(Some(loaded(engine)), None), request).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, text, _) = requests.recv().unwrap();
+    assert_eq!(text, "<｜begin▁of▁sentence｜>(low)Hi");
 }
 
 #[tokio::test]

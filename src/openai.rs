@@ -308,18 +308,32 @@ pub struct ChatCompletionRequest {
     pub top_logprobs: Option<TopLogprobs>,
     pub stop: Option<Stop>,
     pub seed: Option<Seed>,
+    pub reasoning_effort: Option<ReasoningEffort>,
     pub chat_template_kwargs: Option<TemplateKwargs>,
     tools: Option<Vec<Tool>>,
     tool_choice: Option<ToolChoice>,
 }
 
 impl ChatCompletionRequest {
-    /// Whether the request asks the model to reason before it answers.
+    /// Whether the request asks the model to reason before it answers: by its switch for the chat
+    /// template, else by its effort.
     #[must_use]
     pub fn thinking(&self) -> Thinking {
-        (self.chat_template_kwargs.as_ref())
-            .map(|kwargs| kwargs.enable_thinking)
-            .unwrap_or_default()
+        let switch = (self.chat_template_kwargs.as_ref()).and_then(|kwargs| kwargs.enable_thinking);
+        switch.unwrap_or(match self.reasoning_effort {
+            None | Some(ReasoningEffort::None) => Thinking::Off,
+            Some(_) => Thinking::On,
+        })
+    }
+
+    /// What the request asks of the model's reasoning, its effort only while the model thinks:
+    /// templates may refuse one beside thinking turned off.
+    #[must_use]
+    pub fn reasoning(&self) -> Reasoning {
+        let thinking = self.thinking();
+        let effort = (self.reasoning_effort)
+            .filter(|&effort| thinking == Thinking::On && effort != ReasoningEffort::None);
+        Reasoning { thinking, effort }
     }
 
     /// How many of the likeliest tokens are told with the log probability of each of the answer's,
@@ -429,25 +443,67 @@ impl TryFrom<String> for Arguments {
 /// Values a request gives the chat template, under the names vLLM and llama.cpp's server read.
 #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct TemplateKwargs {
-    #[serde(default)]
-    pub enable_thinking: Thinking,
+    pub enable_thinking: Option<Thinking>,
 }
 
 /// Whether the model reasons before it answers; off unless a request asks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(from = "Option<bool>")]
+#[serde(from = "bool")]
 pub enum Thinking {
     #[default]
     Off,
     On,
 }
 
-impl From<Option<bool>> for Thinking {
-    fn from(enable: Option<bool>) -> Self {
-        if enable == Some(true) {
-            Self::On
-        } else {
-            Self::Off
+impl From<bool> for Thinking {
+    fn from(enable: bool) -> Self {
+        if enable { Self::On } else { Self::Off }
+    }
+}
+
+/// How much the model is asked to reason, for chat templates that tell it, from the least up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl ReasoningEffort {
+    /// The efforts to ask a template for in turn that refuses this one: those above it, then those
+    /// below, the nearest first.
+    pub(crate) fn instead(self) -> impl Iterator<Item = Self> {
+        const THINKING: [ReasoningEffort; 6] = [
+            ReasoningEffort::Minimal,
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+            ReasoningEffort::Xhigh,
+            ReasoningEffort::Max,
+        ];
+        let above = THINKING.into_iter().filter(move |&other| other > self);
+        let below = (THINKING.into_iter().rev()).filter(move |&other| other < self);
+        above.chain(below)
+    }
+}
+
+/// What a request asks of the model's reasoning.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reasoning {
+    pub thinking: Thinking,
+    pub effort: Option<ReasoningEffort>,
+}
+
+impl From<Thinking> for Reasoning {
+    fn from(thinking: Thinking) -> Self {
+        Self {
+            thinking,
+            effort: None,
         }
     }
 }

@@ -5,7 +5,7 @@ mod tests;
 
 use crate::chat::{ChatTemplate, TemplateError};
 use crate::gguf::{Metadata, MetadataError, Value};
-use crate::openai::{Content, Message, Thinking, Tool};
+use crate::openai::{Content, Message, Reasoning, Thinking, Tool};
 use crate::probes;
 use crate::tokenizer::{Tokenizer, TokenizerError};
 use crate::tokens::{Position, TokenCount, TokenId};
@@ -111,7 +111,7 @@ impl Prompter {
     }
 
     /// The tokens of `messages` and the `tools` the model may call, ending where the assistant's
-    /// answer begins, with its reasoning when `thinking` is on.
+    /// answer begins, with its reasoning when `reasoning` has thinking on.
     ///
     /// # Errors
     ///
@@ -121,10 +121,10 @@ impl Prompter {
         &self,
         messages: &[Message],
         tools: &[Tool],
-        thinking: Thinking,
+        reasoning: impl Into<Reasoning>,
     ) -> Result<Prompt, PromptError> {
         probes::prompt_start(messages.len());
-        let prompt = self.render(messages, tools, thinking);
+        let prompt = self.render(messages, tools, reasoning.into());
         probes::prompt_done(prompt.as_ref().map_or(0, |prompt| prompt.tokens.len()));
         let prompt = prompt?;
         let count = TokenCount(u32::try_from(prompt.tokens.len()).unwrap_or(u32::MAX));
@@ -154,9 +154,9 @@ impl Prompter {
         &self,
         messages: &[Message],
         tools: &[Tool],
-        thinking: Thinking,
+        reasoning: Reasoning,
     ) -> Result<Prompt, PromptError> {
-        let text = self.template.render(messages, tools, true, thinking)?;
+        let text = self.template.render(messages, tools, true, reasoning)?;
         let tokens = self.tokenizer.encode(&text)?;
         let users = (self.opening.as_ref())
             .map(|opening| opening.starts(&text, &tokens))
