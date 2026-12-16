@@ -353,11 +353,11 @@ __device__ __forceinline__ float single_product(const typename Levels::Block* w,
 // Most tokens a launch of the few-token int8 kernels multiplies.
 constexpr int FEW_TOKENS = 8;
 
-// As `single_product` for `count` int8 rows of `x`, at most FEW_TOKENS, `row_bytes` apart; lanes decode once for all.
-template <typename Levels>
-__device__ __forceinline__ void few_product(const typename Levels::Block* w, const uint8_t* x, size_t row_bytes,
-                                            int rows, int cols, int block, int count, int& row,
-                                            float (&sums)[FEW_TOKENS]) {
+// As `single_product` for `count` tokens, at most FEW_TOKENS, `x_row(t)` the int8 row of token `t`; lanes decode once
+// for all.
+template <typename Levels, typename Row>
+__device__ __forceinline__ void few_product(const typename Levels::Block* w, const Row& x_row, int rows, int cols,
+                                            int block, int count, int& row, float (&sums)[FEW_TOKENS]) {
     constexpr int SCALES = 64 / Levels::SCALE;
     const int lanes = single_lanes(cols), lane = threadIdx.x % lanes;
     row = (block * Levels::ROWS + threadIdx.x / 32) * (32 / lanes) + threadIdx.x % 32 / lanes;
@@ -374,7 +374,7 @@ __device__ __forceinline__ void few_product(const typename Levels::Block* w, con
 #pragma unroll
         for (int t = 0; t < FEW_TOKENS; ++t) {
             if (t < count) {
-                const uint8_t* token = x + t * row_bytes;
+                const uint8_t* token = x_row(t);
                 const float* x_scales = reinterpret_cast<const float*>(token + cols);
                 int levels[16];
                 token_levels(token, nullptr, false, col, levels);

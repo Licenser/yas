@@ -590,6 +590,57 @@ proptest! {
         }
     }
 
+    /// Matrices of mixed types that each read a span of up to [`FEW_TOKENS`] listed rows give
+    /// each row the floats they give its token alone, whatever their spans and shape.
+    #[test]
+    fn matrices_reading_spans_of_a_few_rows_give_each_its_own_products(
+        architecture in architecture(),
+        each in proptest::collection::vec((int8_kind(), 1..=FEW_TOKENS), 1..6),
+        rows in 1..40_usize,
+        cols in (1..10_usize).prop_map(|steps| steps * 256),
+        tokens in 1..=FEW_TOKENS,
+        seed in any::<u64>(),
+    ) {
+        let gpu = gpu_of(architecture);
+        let mut rng = StdRng::seed_from_u64(seed);
+        let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
+        let on: Vec<GpuMatrix> = (each.iter())
+            .map(|&(kind, _)| {
+                let bytes = drawn(kind, rows, cols, &mut rng);
+                gpu.matrix(&Matrix::new(kind, &dims, &bytes).unwrap()).unwrap()
+            })
+            .collect();
+        let on: Vec<&GpuMatrix> = on.iter().collect();
+        let mut count = 0;
+        let spans: Vec<(usize, usize)> = (each.iter())
+            .map(|&(_, take)| {
+                count += take;
+                (count - take, take)
+            })
+            .collect();
+        let listed: Vec<u32> = (0..count)
+            .map(|_| rng.random_range(0..u32::try_from(tokens).unwrap()))
+            .collect();
+        let x: Vec<f32> = (0..tokens * cols).map(|_| rng.random_range(-1.0..1.0)).collect();
+        let rounded = gpu.rounded_to_int8(&gpu.upload(&x).unwrap(), cols).unwrap();
+        let mut out = gpu.zeros(count * rows).unwrap();
+        let list = gpu.upload(&listed).unwrap();
+        gpu.few_grouped_products(&on, &spans, &rounded, Some(&list), &mut out).unwrap();
+        let got = gpu.download(&out).unwrap();
+        let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        for (m, (matrix, &(first, take))) in on.iter().zip(&spans).enumerate() {
+            for i in first..first + take {
+                let token = listed[i] as usize;
+                let mut alone = gpu.zeros(rows).unwrap();
+                let x = gpu.upload(&x[token * cols..(token + 1) * cols]).unwrap();
+                matrix.apply(gpu, &x, &mut alone).unwrap();
+                let want = gpu.download(&alone).unwrap();
+                let got = &got[i * rows..(i + 1) * rows];
+                prop_assert_eq!(bits(got), bits(&want), "matrix {} row {}", m, i);
+            }
+        }
+    }
+
     /// Matrices that read one rounded row, at a stride of 0, each give the floats they give that
     /// row's token alone, whatever their count, type and shape: every block reads the same row.
     #[test]

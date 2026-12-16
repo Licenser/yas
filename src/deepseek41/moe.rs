@@ -1507,8 +1507,12 @@ impl<'a> Moe<'a> {
         let capacity = capacity.max(count);
         let (rows, weights) = (gpu.upload(&rows)?, gpu.upload(&weights)?);
         let hidden = matrices[0][0].rows();
+        // Most experts of a few tokens read one, whose gate and up the few-token kernels outrun.
+        let few =
+            |which: usize| which < 2 && matrices.iter().all(|m| gpu.takes_few(m[which], tokens));
         // A step multiplies in f16 where its type's f16 kernels are the quicker.
-        let halves = |which: usize| matrices.iter().all(|m| gpu.halves(m[which].kind()));
+        let halves =
+            |which: usize| !few(which) && matrices.iter().all(|m| gpu.halves(m[which].kind()));
         // The tokens' rows in the forms the gate and up take, which each pick reads through `rows`.
         let gate_rows = gpu.token_rows(&x.slice(..), dim, tokens, halves(0))?;
         let up_rows = (halves(1) != halves(0))
@@ -1520,7 +1524,12 @@ impl<'a> Moe<'a> {
             // SAFETY: the products write the first `count` rows; only those are read.
             let mut products = unsafe { gpu.unwritten::<f32>(capacity * width) }?;
             let each: Vec<&GpuMatrix> = matrices.iter().map(|m| m[which]).collect();
-            gpu.grouped(&each, &spans, x, listed, &mut products)?;
+            match x {
+                TokenRows::Int8(x) if few(which) => {
+                    gpu.few_grouped_products(&each, &spans, x, listed, &mut products)?;
+                }
+                _ => gpu.grouped(&each, &spans, x, listed, &mut products)?,
+            }
             Ok::<_, GpuError>(products)
         };
         let mut gate = step(0, &gate_rows, Some(&rows), hidden)?;

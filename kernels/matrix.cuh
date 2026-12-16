@@ -1633,8 +1633,9 @@ struct OneRow {
         __builtin_assume(__isGlobal(w));                                                                         \
         int row;                                                                                                 \
         float sums[FEW_TOKENS];                                                                                  \
-        few_product<Levels>(static_cast<const Levels::Block*>(w), x, int8_row_bytes(cols), rows, cols,          \
-                            block - first, tokens, row, sums);                                                   \
+        const auto x_row = [&](int t) { return x + t * int8_row_bytes(cols); };                                  \
+        few_product<Levels>(static_cast<const Levels::Block*>(w), x_row, rows, cols, block - first, tokens, row, \
+                            sums);                                                                               \
         if (threadIdx.x % single_lanes(cols) == 0 && row < rows) {                                               \
             _Pragma("unroll") for (int t = 0; t < FEW_TOKENS; ++t) {                                             \
                 if (t < tokens) {                                                                                \
@@ -1646,6 +1647,7 @@ struct OneRow {
 
 // The few-token kernels: `tokens` rows of `x`, at most `FEW_TOKENS`; the grouped one multiplies matrix `blockIdx.y`
 // with each token's int8 row for it, a token's rows, `x_stride` bytes apart, and its outputs after another's.
+// The spans one takes tiles as the grouped int8 kernels do, of at most `FEW_TOKENS` tokens.
 #define FEW_PRODUCTS(name, Levels)                                                                               \
     extern "C" __global__ void __launch_bounds__(Levels::ROWS * 32)                                              \
         int8_##name##_8(const Levels::Block* w, const uint8_t* x, float* out, int rows, int cols, int tokens) {  \
@@ -1658,12 +1660,41 @@ struct OneRow {
         const auto* w = static_cast<const Levels::Block*>(matrices.pick(m));                                     \
         int row;                                                                                                 \
         float sums[FEW_TOKENS];                                                                                  \
-        few_product<Levels>(w, x + static_cast<size_t>(m) * x_stride, static_cast<size_t>(count) * x_stride,     \
-                            rows, cols, blockIdx.x, tokens, row, sums);                                          \
+        const auto x_row = [&](int t) { return x + static_cast<size_t>(t * count + m) * x_stride; };             \
+        few_product<Levels>(w, x_row, rows, cols, blockIdx.x, tokens, row, sums);                                \
         if (threadIdx.x % single_lanes(cols) == 0 && row < rows) {                                               \
             _Pragma("unroll") for (int t = 0; t < FEW_TOKENS; ++t) {                                             \
                 if (t < tokens) {                                                                                \
                     out[static_cast<size_t>(t * count + m) * rows + row] = sums[t];                              \
+                }                                                                                                \
+            }                                                                                                    \
+        }                                                                                                        \
+    }                                                                                                            \
+    extern "C" __global__ void __launch_bounds__(Levels::ROWS * 32)                                              \
+        int8_spans_##name##_8(const Levels::Block* const* matrices, const int* tiles, const uint8_t* x,          \
+                              const unsigned* x_rows, float* out, int rows, int cols) {                          \
+        const int* tile = tiles + 3 * blockIdx.y;                                                                \
+        const Levels::Block* w = matrices[tile[0]];                                                              \
+        const int first = tile[1], count = tile[2];                                                              \
+        float* to = out + static_cast<size_t>(first) * rows;                                                     \
+        const uint8_t* tokens[FEW_TOKENS];                                                                       \
+        _Pragma("unroll") for (int t = 0; t < FEW_TOKENS; ++t) {                                                 \
+            const int token = first + min(t, count - 1);                                                         \
+            tokens[t] = x + (x_rows ? x_rows[token] : static_cast<size_t>(token)) * int8_row_bytes(cols);        \
+        }                                                                                                        \
+        /* One token's products take the single-token kernel's quicker steps. */                                 \
+        if (count == 1) {                                                                                        \
+            single_products<Levels>(w, tokens[0], to, rows, cols, blockIdx.x);                                   \
+            return;                                                                                              \
+        }                                                                                                        \
+        int row;                                                                                                 \
+        float sums[FEW_TOKENS];                                                                                  \
+        const auto x_row = [&](int t) { return tokens[t]; };                                                     \
+        few_product<Levels>(w, x_row, rows, cols, blockIdx.x, count, row, sums);                                 \
+        if (threadIdx.x % single_lanes(cols) == 0 && row < rows) {                                               \
+            _Pragma("unroll") for (int t = 0; t < FEW_TOKENS; ++t) {                                             \
+                if (t < count) {                                                                                 \
+                    to[static_cast<size_t>(t) * rows + row] = sums[t];                                           \
                 }                                                                                                \
             }                                                                                                    \
         }                                                                                                        \
