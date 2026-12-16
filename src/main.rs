@@ -236,6 +236,9 @@ fn start(
             (None, None)
         }
     };
+    if cli.expert_ram() > Bytes(0) && profile.is_none() {
+        tracing::warn!("no expert profile tells which experts make way; --expert-ram does nothing");
+    }
     let drafts = match &architecture {
         Architecture::DeepSeek(_) => {
             if cli.own_drafts().is_some() {
@@ -268,6 +271,7 @@ fn start(
         own_drafts,
         slots: cli.slots(),
         saved: cli.cache_ram(),
+        expert_ram: cli.expert_ram(),
     };
     let (loaded, outcome) = mpsc::sync_channel(1);
     let (alive, gone) = oneshot::channel::<()>();
@@ -376,6 +380,8 @@ struct Loading {
     slots: Slots,
     /// Host memory for conversations that left the GPU.
     saved: Bytes,
+    /// Host memory for experts that are on the first GPU as well.
+    expert_ram: Bytes,
 }
 
 /// A drafter's file, the ordinal of its GPU when one is named, the rule its drafts are read by,
@@ -441,7 +447,8 @@ impl Loading {
         };
         let loading = match self.architecture {
             Architecture::DeepSeek(config) => {
-                DeepSeek::load(&self.gguf, config, &gpus, reading, PASS, profile)
+                let ram = self.expert_ram;
+                DeepSeek::load_following(&self.gguf, config, &gpus, reading, PASS, profile, ram)
                     .map(|model| Model::DeepSeek(Box::new(model)))
                     .map_err(|err| StartError::load(err, self.gguf.absent()))
             }

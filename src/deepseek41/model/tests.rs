@@ -1,8 +1,8 @@
 use super::{
     Block, ExpertPlace, HALVED_OVER, Heats, Held, LEAST_KEPT, LENT_AHEAD, LOCKED_PER_TABLE_BYTE,
-    MARKS, Model, Move, PREFETCH_TOKENS, Place, Rows, Sequence, Share, Taps, even_pass_tokens,
-    fits, hottest, kept, moves, pass_bytes, pass_tokens, placement, plan_dense, plan_experts,
-    ranked, reaching, room, sequence_tokens, shares, unused,
+    Limits, MARKS, Model, Move, PREFETCH_TOKENS, Place, Rows, Sequence, Share, Spots, Taps,
+    even_pass_tokens, fits, hottest, kept, moves, pass_bytes, pass_tokens, placement, plan_dense,
+    plan_experts, ranked, reaching, room, sequence_tokens, shares, unused,
 };
 use crate::deepseek41::attention::key_bytes;
 use crate::deepseek41::config::Config;
@@ -11,7 +11,7 @@ use crate::deepseek41::load::Loader;
 use crate::deepseek41::moe::{DECODED, ExpertId, Picks, STEP_TOKENS};
 use crate::deepseek41::profile::Profile;
 use crate::gguf::GgmlType;
-use crate::gpu::{Arena, Bytes, Gpu};
+use crate::gpu::{Arena, Bytes, Gpu, SPAN_ALIGN};
 use crate::matrix::Matrix;
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
@@ -674,7 +674,15 @@ fn few_tokens_beside_experts_in_memory_give_the_references_logits() {
     let room = Bytes(2 * config.moe.experts * expert);
     let gpus = std::slice::from_ref(&gpu);
     let readers = Readers::default();
-    let model = Model::load_within(tiny.gguf(), config, gpus, readers.into(), WHOLE, None, room);
+    let model = Model::load_within(
+        tiny.gguf(),
+        config,
+        gpus,
+        readers.into(),
+        WHOLE,
+        None,
+        gpu_only(room),
+    );
     let model = model.unwrap();
     let reference = Reference::open("model.gguf");
     let want = reference.floats("model.logits");
@@ -808,6 +816,11 @@ fn a_model_on_the_gpu_counts_the_picks_of_the_tokens_each_layer_runs() {
     }
 }
 
+/// At most `gpu` bytes of each GPU for routed experts, none of them in host memory as well.
+fn gpu_only(gpu: Bytes) -> Limits {
+    Limits { gpu, ram: Bytes(0) }
+}
+
 /// A profile of `config`'s layers whose counts `picks` gives for each layer and expert.
 fn profile_by(config: &Config, picks: impl Fn(usize, usize) -> u32) -> Profile {
     let experts = config.moe.experts;
@@ -873,7 +886,7 @@ fn a_model_on_the_gpu_moves_toward_what_a_start_by_the_profile_holds() {
             Readers::default().into(),
             WHOLE,
             Some(profile),
-            room,
+            gpu_only(room),
         )
         .unwrap()
     };
@@ -922,7 +935,7 @@ fn a_model_tells_where_a_single_token_runs_each_expert() {
         readers.into(),
         pass,
         Some(&profile),
-        room,
+        gpu_only(room),
     )
     .unwrap();
     let by_share = shares(&profile, layers, experts);
@@ -988,7 +1001,7 @@ fn the_room_of_long_passes_holds_kept_copies_between_them() {
         readers.into(),
         pass,
         profile,
-        most,
+        gpu_only(most),
     );
     let model = model.unwrap();
     let lent = || {
@@ -1104,7 +1117,9 @@ fn routed_experts_fill_each_gpu_in_turn() {
         (&gpus[1], Bytes(2 * expert + expert / 4)),
     ];
     let order: Vec<usize> = (0..experts.len()).rev().collect();
-    let (planned, _) = plan_experts(&mut plan, &experts, &order, &mut rooms).unwrap();
+    let planned = plan_experts(&mut plan, &experts, &order, &mut rooms, Bytes(0))
+        .unwrap()
+        .places;
     let left = rooms.map(|(_, room)| room);
     assert_eq!(left, [Bytes(expert / 2), Bytes(expert / 4)]);
     let last = experts.len() - 3;
@@ -1137,7 +1152,11 @@ fn the_first_gpus_experts_lie_back_to_back_in_one_arena() {
         (&gpus[1], Bytes(span + span / 2)),
     ];
     let order: Vec<usize> = (0..experts.len()).rev().collect();
-    let (planned, arena) = plan_experts(&mut plan, &experts, &order, &mut rooms).unwrap();
+    let Spots {
+        places: planned,
+        arena,
+        ..
+    } = plan_experts(&mut plan, &experts, &order, &mut rooms, Bytes(0)).unwrap();
     let arena = arena.unwrap();
     let mut placed = plan.read(Readers::default()).unwrap();
     let mut ranges = Vec::new();
@@ -1185,7 +1204,9 @@ fn experts_leave_room_for_the_page_tables_of_locked_memory() {
         plan.memory(dense);
         let mut rooms = [(&gpus[0], Bytes(room))];
         let order: Vec<usize> = (0..experts.len()).rev().collect();
-        let (planned, _) = plan_experts(&mut plan, &experts, &order, &mut rooms).unwrap();
+        let planned = plan_experts(&mut plan, &experts, &order, &mut rooms, Bytes(0))
+            .unwrap()
+            .places;
         let mut placed = plan.read(Readers::default()).unwrap();
         let placed = gpus_of(&mut placed, matrices(planned), &gpus);
         assert_eq!(
@@ -1208,8 +1229,15 @@ fn weights_of_a_type_without_a_gpu_kernel_go_into_memory() {
     let mut plan = Plan::new(tiny.gguf());
     let dense = [f16, bf16].map(|matrix| plan_dense(&mut plan, Some(&gpus[0]), matrix).unwrap());
     let mut rooms = [(&gpus[0], Bytes(usize::MAX))];
-    let (planned, _) =
-        plan_experts(&mut plan, &[[f16; 3], [bf16; 3]], &[1, 0], &mut rooms).unwrap();
+    let planned = plan_experts(
+        &mut plan,
+        &[[f16; 3], [bf16; 3]],
+        &[1, 0],
+        &mut rooms,
+        Bytes(0),
+    )
+    .unwrap()
+    .places;
     assert_eq!(rooms[0].1, Bytes(usize::MAX - 3 * bf16.bytes().len()));
     let mut placed = plan.read(Readers::default()).unwrap();
     let dense = dense.map(|planned| gpu_of(&mut placed, planned, &gpus));
@@ -1263,7 +1291,11 @@ proptest! {
         let each = 6;
         let mut kept: BTreeSet<(usize, ExpertId)> = every().filter(|(_, e)| e.0 < 4).collect();
         let count = kept.len();
-        let mut heats = Heats::new(&shares, Picks(each), kept.iter().map(|&k| (k, sizes(k))));
+        let mut heats = Heats::new(&shares, Picks(each));
+        for &copy in &kept {
+            heats.start(copy, sizes(copy), false);
+            heats.arrived(copy);
+        }
         let halved = (-1.0 / HALVED_OVER).exp2();
         let steady = |(layer, e): (usize, ExpertId)| {
             shares[layer][e.0] * f64::from(each) / (1.0 - halved)
@@ -1332,7 +1364,7 @@ fn passes_of_a_few_tokens_replace_kept_copies() {
         readers.into(),
         pass,
         profile,
-        room,
+        gpu_only(room),
     );
     let model = model.unwrap();
     let reference = Reference::open("model.gguf");
@@ -1340,7 +1372,10 @@ fn passes_of_a_few_tokens_replace_kept_copies() {
     let kept = || -> BTreeSet<(usize, ExpertId)> {
         let copies = model.on_gpu.as_ref().unwrap().copies.lock().unwrap();
         let kept = copies.kept.as_ref().expect("kept copies");
-        kept.heats.kept.keys().copied().collect()
+        let every = (0..kept.layers.len()).flat_map(|layer| (0..experts).map(move |e| (layer, e)));
+        (every.map(|(layer, e)| (layer, ExpertId(e))))
+            .filter(|&expert| kept.heats.holds(expert))
+            .collect()
     };
     // The first pass starts the copies, which later passes replace.
     logits(&model, &tokens[..4], &[4]);
@@ -1353,6 +1388,86 @@ fn passes_of_a_few_tokens_replace_kept_copies() {
     let then = kept();
     assert_eq!(then.len(), first.len());
     assert_ne!(then, first);
+}
+
+/// With host memory for them, the first GPU's experts are copies that stay through long passes,
+/// which short passes replace by the experts they miss, and each gives the reference's logits.
+#[test]
+fn copies_in_standing_memory_stay_through_long_passes_and_make_way_in_short_ones() {
+    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    let experts = config.moe.experts;
+    // Each layer's first expert is the hottest, by so little that a few picks make others hotter.
+    let profile = profile_by(&config, |_, e| u32::try_from(1000 - e).unwrap());
+    let gpus = std::slice::from_ref(&gpu);
+    let pass = TokenCount(u32::try_from(PREFETCH_TOKENS).unwrap());
+    // Room for a layer's experts, each three BF16 matrices, and the page tables.
+    let expert = 3 * (config.dim * config.moe.hidden * 2 + SPAN_ALIGN);
+    let limits = Limits {
+        gpu: Bytes((experts + 1) * expert),
+        ram: Bytes(usize::MAX),
+    };
+    let (reading, profile) = (Readers::default().into(), Some(&profile));
+    let model = Model::load_within(tiny.gguf(), config, gpus, reading, pass, profile, limits);
+    let model = model.unwrap();
+    let standing = || -> BTreeSet<(usize, ExpertId)> {
+        let copies = model.on_gpu.as_ref().unwrap().copies.lock().unwrap();
+        let layers = &copies.kept.as_ref().expect("kept copies").heats.experts;
+        let every = (0..layers.len()).flat_map(|layer| (0..experts).map(move |e| (layer, e)));
+        (every.filter(|&(layer, e)| layers[layer][e].copy.is_some_and(|copy| copy.stays)))
+            .map(|(layer, e)| (layer, ExpertId(e)))
+            .collect()
+    };
+    let first = standing();
+    assert!(first.len() >= experts);
+    let mut fixed = model.blocks.iter().flat_map(|block| block.moe.on(&gpu));
+    assert_eq!(fixed.next(), None);
+    let reference = Reference::open("model.gguf");
+    let (tokens, want) = (tokens(&reference), reference.floats("model.logits"));
+    let long: Vec<TokenId> = (tokens.iter().copied().cycle())
+        .take(PREFETCH_TOKENS)
+        .collect();
+    let before = logits(&model, &long, &[long.len()]);
+    assert_eq!(standing(), first);
+    let chunks = [4; TOKENS / 4];
+    for _ in 0..2 {
+        let got = logits(&model, &tokens, &chunks);
+        assert_close(&got, &ends(&want, &chunks), 4e-6, "few tokens a pass");
+    }
+    let then = standing();
+    assert_eq!(then.len(), first.len());
+    assert_ne!(then, first);
+    let after = logits(&model, &long, &[long.len()]);
+    assert_close(&after, &before, 4e-6, "a long pass");
+    assert_eq!(standing(), then);
+}
+
+/// The last of the first GPU's experts, by order, stay in memory too, as many as the memory given
+/// for them holds, with room for copies of as many; those before lie in the arena.
+#[test]
+fn the_last_experts_on_the_gpu_stay_in_memory_too() {
+    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
+    let tiny = Reference::open("tiny.gguf");
+    let experts = experts(&tiny);
+    let expert: usize = experts[0].iter().map(|m| m.bytes().len()).sum();
+    let span = Arena::span(experts[0].map(|m| Bytes(m.bytes().len())));
+    let order: Vec<usize> = (0..experts.len()).rev().collect();
+    for both in [0, 3, experts.len()] {
+        let mut plan = Plan::new(tiny.gguf());
+        let mut rooms = [(&gpu, Bytes(1 << 30))];
+        let ram = Bytes(both * expert + expert / 2);
+        let spots = plan_experts(&mut plan, &experts, &order, &mut rooms, ram).unwrap();
+        assert_eq!(spots.standing, Bytes(both * span.0));
+        let mut placed = plan.read(Readers::default()).unwrap();
+        let on = gpus_of(
+            &mut placed,
+            matrices(spots.places),
+            std::slice::from_ref(&gpu),
+        );
+        let want = (0..experts.len()).map(|i| (i >= both).then_some(0));
+        assert_eq!(on, want.collect::<Vec<_>>(), "{both} in memory too");
+    }
 }
 
 proptest! {

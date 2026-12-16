@@ -112,6 +112,12 @@ pub struct Cli {
     /// Host memory, in MiB, for conversations that left the GPU, to go on in later; 0 for none.
     #[arg(long, env = "YAS_CACHE_RAM", default_value_t = CACHE_RAM)]
     cache_ram: usize,
+
+    /// Host memory, in GiB, for `DeepSeek`'s experts that are on the first GPU as well, the coldest
+    /// by the expert profile first: those follow the text of the answers, hotter ones taking their
+    /// places; 0 for none.
+    #[arg(long, env = "YAS_EXPERT_RAM", default_value_t = 0)]
+    expert_ram: usize,
 }
 
 /// Conversations the GPU keeps at once unless told otherwise.
@@ -227,5 +233,11 @@ impl Cli {
     #[must_use]
     pub fn cache_ram(&self) -> Bytes {
         Bytes::mib(self.cache_ram)
+    }
+
+    /// Host memory for experts that are on the first GPU as well.
+    #[must_use]
+    pub fn expert_ram(&self) -> Bytes {
+        Bytes::gib(self.expert_ram)
     }
 }

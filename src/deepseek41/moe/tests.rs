@@ -461,6 +461,7 @@ fn layers_streaming_their_experts_give_the_references_outputs() {
             assert_eq!(copies, ids, "layer {i}, choice {c}");
             let streamed = Streamed {
                 ahead: &prefetched,
+                kept: None,
                 routed: Some(&mut routed),
             };
             let got = moe
@@ -511,6 +512,7 @@ fn layers_copied_ahead_together_give_the_references_outputs() {
             .unwrap();
         let streamed = Streamed {
             ahead: prefetched,
+            kept: None,
             routed: Some(&mut routed),
         };
         let got = moe
@@ -668,6 +670,7 @@ fn streamed_grouped_experts_give_those_on_the_gpu(kind: GgmlType) {
         let prefetched = moe.prefetch(&GPU, ids, &mut ahead).unwrap();
         let streamed = Streamed {
             ahead: &prefetched,
+            kept: None,
             routed: Some(&mut routed),
         };
         let got = moe.apply_on_gpu(&kernels, &x, Some(streamed)).unwrap().0;
@@ -713,6 +716,7 @@ fn experts_copied_ahead_run_from_their_copies_for_any_tokens() {
             .unwrap();
         let streamed = Streamed {
             ahead: &prefetched,
+            kept: None,
             routed: None,
         };
         let got = moe.apply_on_gpu(&kernels, &x, Some(streamed)).unwrap().0;
@@ -764,6 +768,7 @@ fn experts_copied_over_another_copy_run_as_held_on_the_gpu() {
     }
     let streamed = Streamed {
         ahead: &prefetched,
+        kept: None,
         routed: None,
     };
     let (got, _) = moe.apply_on_gpu(&kernels, &x, Some(streamed)).unwrap();
@@ -1392,7 +1397,11 @@ fn a_steered_layer_runs_the_picks_steered_to_its_gpu() {
     for (mut moe, ahead, what) in [(held, None, "held"), (copied, Some(&ahead), "copied")] {
         let streamed = || {
             let routed = None;
-            ahead.map(|ahead| Streamed { ahead, routed })
+            ahead.map(|ahead| Streamed {
+                ahead,
+                kept: None,
+                routed,
+            })
         };
         let (_, unsteered) = moe.apply_on_gpu(&KERNELS, &chunk, streamed()).unwrap();
         moe.steer(Some(bonus));

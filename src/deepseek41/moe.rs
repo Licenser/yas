@@ -809,22 +809,30 @@ impl<'g> Prefetched<'g> {
         self.experts[id.0] = Some(copy);
     }
 
-    /// Takes the copies `other`, of the same layer, holds.
-    pub fn add(&mut self, other: Self) {
-        for (copy, other) in self.experts.iter_mut().zip(other.experts) {
-            if other.is_some() {
-                *copy = other;
-            }
+    /// Lets go of the copies of experts that do not `stay`.
+    pub fn retain(&mut self, stay: impl Fn(ExpertId) -> bool) {
+        for (id, copy) in self.experts.iter_mut().enumerate() {
+            copy.take_if(|_| !stay(ExpertId(id)));
         }
     }
 }
 
 /// Where a layer's experts that stream to the GPU come from: copies queued ahead of the layer,
-/// and memory to copy the others its routes pick into, or each on its own without it.
+/// those kept there before, and memory to copy the others its routes pick into, or each on its own
+/// without it.
 #[derive(Debug)]
 pub struct Streamed<'p, 'g> {
     pub ahead: &'p Prefetched<'g>,
+    pub kept: Option<&'p Prefetched<'g>>,
     pub routed: Option<&'p mut CopyMemory>,
+}
+
+impl<'p, 'g> Streamed<'p, 'g> {
+    /// The copy of expert `id` queued ahead or kept.
+    fn copy(&self, id: ExpertId) -> Option<&'p Expert<'g>> {
+        let copy = |from: &'p Prefetched<'g>| from.experts[id.0].as_ref();
+        copy(self.ahead).or_else(|| self.kept.and_then(copy))
+    }
 }
 
 impl<'a> Moe<'a> {
@@ -1089,7 +1097,7 @@ impl<'a> Moe<'a> {
             Routing::Picked(routes) => routes.choices(),
             Routing::Steered(logits, bonus) => {
                 let held = |id: ExpertId| {
-                    let copy = streamed.and_then(|streamed| streamed.ahead.experts[id.0].as_ref());
+                    let copy = streamed.and_then(|streamed| streamed.copy(id));
                     copy.unwrap_or(&self.experts[id.0]).is_on(gpu)
                 };
                 let logits = logits.values()?;
@@ -1249,26 +1257,24 @@ impl<'a> Moe<'a> {
             tokens: Picks(u32::try_from(group.len()).unwrap_or(u32::MAX)),
         });
         let picked = picked.collect();
-        let (ahead, routed) = match streamed {
-            Some(Streamed {
-                ahead,
-                routed: Some(routed),
-            }) if tokens > 1 => {
-                // The picked experts not copied ahead are copied while the GPU runs the others.
+        let mut streamed = streamed;
+        let routed = match streamed.as_mut().and_then(|s| s.routed.take()) {
+            Some(routed) if tokens > 1 => {
+                // The picked experts without a copy are copied while the GPU runs the others.
                 let late = (picks.chunk_by(|a, b| a.0 == b.0)).map(|group| group[0].0);
-                let late = late.filter(|id| {
+                let late = late.filter(|&id| {
                     let expert = &self.experts[id.0];
-                    ahead.experts[id.0].is_none() && !expert.is_on(gpu) && expert.streams_to(gpu)
+                    let copy = streamed.as_ref().and_then(|s| s.copy(id));
+                    copy.is_none() && !expert.is_on(gpu) && expert.streams_to(gpu)
                 });
-                (Some(ahead), Some(self.prefetch(gpu, late, routed)?))
+                Some(self.prefetch(gpu, late, routed)?)
             }
-            Some(Streamed { ahead, .. }) => (Some(ahead), None),
-            None => (None, None),
+            _ => None,
         };
-        let routed = routed.as_ref();
+        let (routed, streamed) = (routed.as_ref(), streamed.as_ref());
         let copy = |id: ExpertId| {
             (routed.and_then(|r| r.experts[id.0].as_ref()))
-                .or_else(|| ahead.and_then(|a| a.experts[id.0].as_ref()))
+                .or_else(|| streamed.and_then(|s| s.copy(id)))
         };
         let on = |id: ExpertId| copy(id).unwrap_or(&self.experts[id.0]);
         // A chunk's experts in memory pass through the GPU while the queues are tracked; a single

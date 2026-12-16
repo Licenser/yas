@@ -34,7 +34,9 @@ use crate::weights::Weights;
 use crate::weights::plan::{Plan, Planned, Reading};
 use cudarc::driver::CudaSlice;
 use rayon::prelude::*;
-use std::collections::BTreeMap;
+use std::cmp::{Ordering, Reverse};
+use std::collections::binary_heap::PeekMut;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -84,12 +86,14 @@ struct OnGpu<'a> {
 
 /// GPU memory for the streamed experts: those of a layer and of the layer after copied ahead,
 /// taken in turn, and those a layer's routes pick of the others, which a layer copies only once
-/// the layer before is done; between long passes, the copies kept in it and in memory `lent`.
+/// the layer before is done; between long passes, the copies kept in it and in memory `lent`, and
+/// at all times those kept in `standing`.
 #[derive(Debug)]
 struct Copies<'a> {
     ahead: [CopyMemory; 2],
     routed: CopyMemory,
     lent: Option<Lent>,
+    standing: CopyMemory,
     kept: Option<Kept<'a>>,
 }
 
@@ -102,9 +106,12 @@ struct Lent {
 }
 
 impl Copies<'_> {
-    /// Lets go of the kept copies, and gives `gpu` the memory lent to them back.
+    /// Lets go of the copies kept in the memory of long passes, and gives `gpu` the memory lent to
+    /// them back.
     fn let_go(&mut self, gpu: &Gpu) -> Result<(), GpuError> {
-        self.kept = None;
+        if let Some(kept) = &mut self.kept {
+            kept.leave();
+        }
         match self.lent.take() {
             Some(lent) => {
                 drop(lent);
@@ -114,8 +121,8 @@ impl Copies<'_> {
         }
     }
 
-    /// Lets go of the kept copies where a sequence that holds `tokens` needs the memory lent to
-    /// them.
+    /// Lets go of the copies kept in the memory of long passes where a sequence that holds `tokens`
+    /// needs the memory lent to them.
     fn make_room(&mut self, gpu: &Gpu, tokens: usize) -> Result<(), GpuError> {
         match &self.lent {
             Some(lent) if lent.beside < tokens => self.let_go(gpu),
@@ -124,15 +131,15 @@ impl Copies<'_> {
     }
 }
 
-/// Copies of the hottest streamed experts, in the memory a long pass copies into, which the short
-/// passes run from until the next long one; hotter experts that miss take the places of the
-/// coldest.
+/// Copies of the hottest streamed experts: those in standing memory, which every pass runs from,
+/// and those in the memory a long pass copies into, which the short passes run from until the next
+/// long one; hotter experts that miss take the places of the coldest.
 #[derive(Debug)]
 struct Kept<'a> {
-    /// Each layer's copies.
+    /// Each layer's copies in use.
     layers: Vec<Prefetched<'a>>,
-    /// Reached once the copies are done.
-    copied: Marker,
+    /// Whether the memory of long passes holds copies.
+    filled: bool,
     heats: Heats,
     wanted: Vec<Wanted>,
     arriving: Vec<Arriving<'a>>,
@@ -151,19 +158,37 @@ struct Wanted {
 /// up the GPU's other copies for longer than they save.
 const MOST_ARRIVING: usize = 16;
 
-/// Copies of experts going over kept copies' places.
+/// Copies of experts on their way, over kept copies' places or to fill a memory.
 #[derive(Debug)]
 struct Arriving<'a> {
     copies: Vec<((usize, ExpertId), Expert<'a>)>,
+    fills: bool,
     /// Reached once the copies are done.
     copied: Marker,
 }
 
 impl<'a> Kept<'a> {
-    /// Starts a pass of a few tokens: the copies done going over kept copies take their places.
+    /// No copies yet, of experts as hot as `heats`.
+    fn new(heats: Heats) -> Self {
+        let layers = heats.experts.iter();
+        Self {
+            layers: layers.map(|layer| Prefetched::none(layer.len())).collect(),
+            filled: false,
+            heats,
+            wanted: Vec::new(),
+            arriving: Vec::new(),
+        }
+    }
+
+    /// Starts a pass of a few tokens.
     fn next(&mut self) -> Result<(), GpuError> {
         self.heats.next();
         self.wanted.clear();
+        self.arrive()
+    }
+
+    /// Puts the copies that are done in use.
+    fn arrive(&mut self) -> Result<(), GpuError> {
         let mut waiting = Vec::new();
         for arriving in mem::take(&mut self.arriving) {
             if !arriving.copied.reached()? {
@@ -179,6 +204,34 @@ impl<'a> Kept<'a> {
         Ok(())
     }
 
+    /// Whether copies that fill a memory are on their way, which later copies would wait behind.
+    fn filling(&self) -> bool {
+        self.arriving.iter().any(|arriving| arriving.fills)
+    }
+
+    /// The lane the engrams' rows take: while copies fill a memory, the work's, instead of behind
+    /// them.
+    fn lane(&self) -> Lane {
+        if self.filling() {
+            Lane::Work
+        } else {
+            Lane::Copies
+        }
+    }
+
+    /// Lets go of the copies in the memory of long passes.
+    fn leave(&mut self) {
+        self.filled = false;
+        self.heats.leave();
+        for (layer, copies) in self.layers.iter_mut().enumerate() {
+            copies.retain(|id| self.heats.holds((layer, id)));
+        }
+        for arriving in &mut self.arriving {
+            (arriving.copies).retain(|&(expert, _)| self.heats.holds(expert));
+        }
+        self.arriving.retain(|arriving| !arriving.copies.is_empty());
+    }
+
     /// Takes in what layer `layer` of `blocks` `picked` in a pass of `tokens`. Those that missed go
     /// over colder kept copies, a single token's, which are few, while the next layers run, several
     /// tokens' after the last layer.
@@ -190,12 +243,15 @@ impl<'a> Kept<'a> {
         tokens: usize,
         picked: &[Picked],
     ) -> Result<(), GpuError> {
+        let filling = self.filling();
         for &Picked { expert, tokens } in picked {
             let Some(sizes) = blocks[layer].moe.streamed_sizes(gpu, expert) else {
                 continue;
             };
             let expert = (layer, expert);
-            if let Some(heat) = self.heats.picked(expert, tokens) {
+            if let Some(heat) = self.heats.picked(expert, tokens)
+                && !filling
+            {
                 self.wanted.push(Wanted {
                     expert,
                     sizes,
@@ -215,7 +271,7 @@ impl<'a> Kept<'a> {
     fn promote(&mut self, gpu: &'a Gpu, blocks: &[Block], most: usize) -> Result<(), GpuError> {
         let arriving: usize = self.arriving.iter().map(|a| a.copies.len()).sum();
         let mut wanted = mem::take(&mut self.wanted);
-        wanted.sort_by(|a, b| b.heat.0.total_cmp(&a.heat.0));
+        wanted.sort_by_key(|wanted| Reverse(wanted.heat));
         let mut copies = Vec::new();
         for Wanted { expert, sizes, .. } in wanted {
             if arriving + copies.len() >= most {
@@ -232,6 +288,7 @@ impl<'a> Kept<'a> {
             (self.arriving).push(Arriving {
                 copied: gpu.mark_copies()?,
                 copies,
+                fills: false,
             });
         }
         Ok(())
@@ -243,8 +300,28 @@ const HALVED_OVER: f64 = 32.0;
 
 /// The weight of an expert's picks, the later ones weighing more: its logarithm to base 2, as if
 /// weighed in pass 0, so heats noted in different passes compare.
-#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug)]
 struct Heat(f64);
+
+impl Ord for Heat {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+impl PartialOrd for Heat {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Heat {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Heat {}
 
 impl Heat {
     /// That of an expert with `picks` in every pass before pass 0.
@@ -259,47 +336,75 @@ impl Heat {
     }
 }
 
-/// A kept copy: whether it is still going over, and the sizes of its matrices.
+/// A kept copy: the sizes of its matrices, whether it stays through long passes, and whether it is
+/// still on its way.
 #[derive(Clone, Copy, Debug)]
 struct Copied {
-    arriving: bool,
     sizes: [Bytes; 3],
+    stays: bool,
+    arriving: bool,
+}
+
+/// An expert's heat, and its kept copy, if any.
+#[derive(Debug)]
+struct Noted {
+    heat: Heat,
+    copy: Option<Copied>,
 }
 
 /// The heat of each layer's experts as of the running pass of a few tokens, and the kept copies.
 #[derive(Debug)]
 struct Heats {
     pass: u32,
-    experts: Vec<Vec<Heat>>,
-    kept: BTreeMap<(usize, ExpertId), Copied>,
+    experts: Vec<Vec<Noted>>,
+    /// The copies in use, by the sizes of their matrices. Between restarts a heat only grows.
+    coldest: BTreeMap<[Bytes; 3], Coldest>,
 }
 
+/// Experts by a heat each had, the coldest first.
+type Coldest = BinaryHeap<Reverse<(Heat, (usize, ExpertId))>>;
+
 impl Heats {
-    /// For copies of `kept`, beside the sizes of their matrices, in layers whose experts got
-    /// `shares` of the picks so far, `each` by a token.
-    fn new(
-        shares: &[Vec<f64>],
-        each: Picks,
-        kept: impl IntoIterator<Item = ((usize, ExpertId), [Bytes; 3])>,
-    ) -> Self {
-        let heat = |share: &f64| Heat::steady(share * f64::from(each.0));
-        let copied = |sizes| Copied {
-            arriving: false,
-            sizes,
+    /// For layers whose experts got `shares` of the picks so far, `each` by a token, without
+    /// copies.
+    fn new(shares: &[Vec<f64>], each: Picks) -> Self {
+        let cold = |_: &f64| Noted {
+            heat: Heat(f64::NEG_INFINITY),
+            copy: None,
         };
-        Self {
+        let mut heats = Self {
             pass: 0,
             experts: (shares.iter())
-                .map(|layer| layer.iter().map(heat).collect())
+                .map(|layer| layer.iter().map(cold).collect())
                 .collect(),
-            kept: (kept.into_iter())
-                .map(|(expert, sizes)| (expert, copied(sizes)))
-                .collect(),
+            coldest: BTreeMap::new(),
+        };
+        heats.restart(shares, each);
+        heats
+    }
+
+    /// Takes the heats from `shares` again, as [`Heats::new`], and keeps the copies.
+    fn restart(&mut self, shares: &[Vec<f64>], each: Picks) {
+        self.pass = 0;
+        self.coldest.clear();
+        for (layer, (experts, shares)) in self.experts.iter_mut().zip(shares).enumerate() {
+            for (id, (noted, share)) in experts.iter_mut().zip(shares).enumerate() {
+                noted.heat = Heat::steady(share * f64::from(each.0));
+                if let Some(copy) = noted.copy.filter(|copy| !copy.arriving) {
+                    let coldest = self.coldest.entry(copy.sizes).or_default();
+                    coldest.push(Reverse((noted.heat, (layer, ExpertId(id)))));
+                }
+            }
         }
     }
 
-    fn heat(&self, (layer, expert): (usize, ExpertId)) -> Heat {
-        self.experts[layer][expert.0]
+    fn of(&mut self, (layer, expert): (usize, ExpertId)) -> &mut Noted {
+        &mut self.experts[layer][expert.0]
+    }
+
+    /// Whether a copy of `expert` is kept or on its way.
+    fn holds(&self, (layer, expert): (usize, ExpertId)) -> bool {
+        self.experts[layer][expert.0].copy.is_some()
     }
 
     /// Starts the next pass.
@@ -310,31 +415,60 @@ impl Heats {
     /// Notes the picks of `expert` by `tokens` tokens of the pass; gives its heat when no copy of
     /// it is kept.
     fn picked(&mut self, expert: (usize, ExpertId), tokens: Picks) -> Option<Heat> {
-        let heat = self.heat(expert).picked(tokens, self.pass);
-        self.experts[expert.0][expert.1.0] = heat;
-        (!self.kept.contains_key(&expert)).then_some(heat)
+        let pass = self.pass;
+        let noted = self.of(expert);
+        noted.heat = noted.heat.picked(tokens, pass);
+        noted.copy.is_none().then_some(noted.heat)
+    }
+
+    /// Notes a copy of `expert`, of matrices of `sizes`, on its way to a place of its own, which
+    /// `stays` through long passes or not.
+    fn start(&mut self, expert: (usize, ExpertId), sizes: [Bytes; 3], stays: bool) {
+        self.of(expert).copy = Some(Copied {
+            sizes,
+            stays,
+            arriving: true,
+        });
     }
 
     /// Gives `expert`, of matrices of `sizes`, the place of the coldest copy of those sizes in use,
     /// which it lets go of; none where that is as hot.
     fn place(&mut self, expert: (usize, ExpertId), sizes: [Bytes; 3]) -> Option<(usize, ExpertId)> {
-        let (coldest, heat) = (self.kept.iter())
-            .filter(|(_, copy)| !copy.arriving && copy.sizes == sizes)
-            .map(|(&copy, _)| (copy, self.heat(copy)))
-            .min_by(|(_, a), (_, b)| a.0.total_cmp(&b.0))?;
-        if heat >= self.heat(expert) {
-            return None;
-        }
-        self.kept.remove(&coldest);
-        let arriving = true;
-        self.kept.insert(expert, Copied { arriving, sizes });
-        Some(coldest)
+        let wanted = self.of(expert).heat;
+        let coldest = self.coldest.get_mut(&sizes)?;
+        let place = loop {
+            let mut first = coldest.peek_mut()?;
+            let Reverse((had, copy)) = *first;
+            let heat = self.experts[copy.0][copy.1.0].heat;
+            if heat > had {
+                first.0.0 = heat;
+            } else if heat >= wanted {
+                return None;
+            } else {
+                PeekMut::pop(first);
+                break copy;
+            }
+        };
+        let left = self.of(place).copy.take().expect("a kept copy");
+        self.start(expert, sizes, left.stays);
+        Some(place)
     }
 
-    /// Puts in use the copy of `expert` that took a kept copy's place.
+    /// Puts the copy of `expert` in use.
     fn arrived(&mut self, expert: (usize, ExpertId)) {
-        if let Some(copy) = self.kept.get_mut(&expert) {
-            copy.arriving = false;
+        let noted = self.of(expert);
+        let heat = noted.heat;
+        let copy = noted.copy.as_mut().expect("a copy on its way");
+        copy.arriving = false;
+        let sizes = copy.sizes;
+        (self.coldest.entry(sizes).or_default()).push(Reverse((heat, expert)));
+    }
+
+    /// Lets go of the copies that do not stay through long passes; [`Heats::restart`] comes before
+    /// the next [`Heats::place`].
+    fn leave(&mut self) {
+        for noted in self.experts.iter_mut().flatten() {
+            noted.copy.take_if(|copy| !copy.stays);
         }
     }
 }
@@ -364,37 +498,28 @@ fn kept(
     rooms.iter().map(fill).collect()
 }
 
-/// Where block `i`'s streamed experts come from: those `prefetched` for it, the others copied
-/// into `routed`; else the copies kept in `done`.
+/// Where block `i`'s streamed experts come from: those `prefetched` for it and those `kept`, the
+/// others copied into `routed`; else the `kept`.
 fn streamed<'p, 'g>(
     prefetched: Option<&'p Prefetched<'g>>,
     routed: &'p mut CopyMemory,
-    done: Option<&'p Kept<'g>>,
+    kept: Option<&'p Kept<'g>>,
     i: usize,
 ) -> Option<Streamed<'p, 'g>> {
-    match (prefetched, done) {
-        (Some(ahead), _) => Some(Streamed {
+    let kept = kept.map(|kept| &kept.layers[i]);
+    match (prefetched, kept) {
+        (Some(ahead), kept) => Some(Streamed {
             ahead,
+            kept,
             routed: Some(routed),
         }),
-        (None, Some(done)) => Some(Streamed {
-            ahead: &done.layers[i],
+        (None, Some(kept)) => Some(Streamed {
+            ahead: kept,
+            kept: None,
             routed: None,
         }),
         (None, None) => None,
     }
-}
-
-/// The `kept` copies once they are done, so no pass waits for them, and the lane the engrams' rows
-/// take: while the copies go over, the work's, instead of behind them.
-fn done<'k, 'a>(
-    kept: Option<&'k mut Kept<'a>>,
-) -> Result<(Option<&'k mut Kept<'a>>, Lane), GpuError> {
-    Ok(match kept {
-        Some(kept) if kept.copied.reached()? => (Some(kept), Lane::Copies),
-        Some(_) => (None, Lane::Work),
-        None => (None, Lane::Copies),
-    })
 }
 
 /// Each of `layers` layers' shares of its picks by `profile`, for its `experts` experts.
@@ -446,10 +571,19 @@ impl<'a> OnGpu<'a> {
                 ],
                 routed: CopyMemory::new(gpu, bytes[1])?,
                 lent: None,
+                standing: CopyMemory::default(),
                 kept: None,
             }),
             graphs: Mutex::new(blocks.iter().map(|_| Graph::default()).collect()),
         })
+    }
+
+    /// Keeps copies of experts as hot as `heats`, those in `standing` bytes through every pass.
+    fn keep(&mut self, standing: Bytes, heats: Heats) -> Result<(), GpuError> {
+        let copies = (self.copies.get_mut()).unwrap_or_else(PoisonError::into_inner);
+        copies.standing = CopyMemory::new(self.kernels.gpu, standing.0)?;
+        copies.kept = Some(Kept::new(heats));
+        Ok(())
     }
 }
 
@@ -875,6 +1009,13 @@ fn plan_dense<'a>(
 /// 8-byte entry a 4 KiB page.
 const LOCKED_PER_TABLE_BYTE: usize = 512;
 
+/// The most bytes routed experts take of each GPU, and those on the first GPU of host memory.
+#[derive(Clone, Copy, Debug)]
+struct Limits {
+    gpu: Bytes,
+    ram: Bytes,
+}
+
 /// The order routed experts, each of `owners`' layer and id, take GPU memory in: from the last on,
 /// but with a `profile` those of the largest shares of their layers' picks first.
 fn placement(profile: Option<&Profile>, owners: &[(usize, ExpertId)]) -> Vec<usize> {
@@ -988,19 +1129,29 @@ struct ExpertPlace {
     cached: Option<(usize, [Planned; 3])>,
 }
 
+/// Where routed experts go, the arena the first GPU's lie in, and the memory it keeps to run
+/// others from copies of.
+struct Spots {
+    places: Vec<ExpertPlace>,
+    arena: Option<Arena>,
+    standing: Bytes,
+}
+
 /// Places `experts` on each GPU of `rooms` in turn, in `order`, each whose types it has kernels
 /// for and that fits in what is left of its room beside the page tables of what stays in memory;
-/// the rest, and those on a later GPU as well, in memory. Gives the arena the first GPU's experts
-/// lie in.
+/// the rest, and those on a later GPU as well, in memory; and the first GPU's last too, as many as
+/// `ram` holds.
 fn plan_experts<'a>(
     plan: &mut Plan<'a>,
     experts: &[[Matrix<'a>; 3]],
     order: &[usize],
     rooms: &mut [(&'a Gpu, Bytes)],
-) -> Result<(Vec<ExpertPlace>, Option<Arena>), GpuError> {
+    ram: Bytes,
+) -> Result<Spots, GpuError> {
     let bytes = |expert: &[Matrix; 3]| expert.iter().map(|m| m.bytes().len()).sum::<usize>();
     let span = |expert: &[Matrix; 3]| Arena::span(expert.map(|m| Bytes(m.bytes().len()))).0;
-    let mut held = plan.in_memory().0 + experts.iter().map(bytes).sum::<usize>();
+    let mut ram = ram.0.min(rooms.first().map_or(0, |(_, room)| room.0));
+    let mut held = ram + plan.in_memory().0 + experts.iter().map(bytes).sum::<usize>();
     let mut gpu_of: Vec<Option<usize>> = vec![None; experts.len()];
     for (g, (gpu, room)) in rooms.iter_mut().enumerate() {
         for &i in order {
@@ -1018,8 +1169,16 @@ fn plan_experts<'a>(
             }
         }
     }
+    let (mut stands, mut standing) = (vec![false; experts.len()], 0);
+    for &i in order.iter().rev().filter(|&&i| gpu_of[i] == Some(0)) {
+        let Some(left) = ram.checked_sub(bytes(&experts[i])) else {
+            break;
+        };
+        (ram, stands[i]) = (left, true);
+        standing += span(&experts[i]);
+    }
     let first: Vec<usize> = (0..experts.len())
-        .filter(|&i| gpu_of[i] == Some(0))
+        .filter(|&i| gpu_of[i] == Some(0) && !stands[i])
         .collect();
     let mut arena = match rooms.first() {
         Some((gpu, _)) if !first.is_empty() => {
@@ -1029,7 +1188,7 @@ fn plan_experts<'a>(
     };
     let mut places: Vec<Option<(usize, [Planned; 3])>> = vec![None; experts.len()];
     for (i, expert) in experts.iter().enumerate() {
-        let Some(g) = gpu_of[i] else {
+        let Some(g) = gpu_of[i].filter(|_| !stands[i]) else {
             continue;
         };
         let gpu = rooms[g].0;
@@ -1061,7 +1220,16 @@ fn plan_experts<'a>(
             },
         })
         .collect();
-    Ok((places, arena))
+    Ok(Spots {
+        places,
+        arena,
+        standing: Bytes(standing),
+    })
+}
+
+/// How many experts of a layer each token picks.
+fn picks_each(config: &Config) -> Picks {
+    Picks(u32::try_from(config.moe.used).expect("picks fit in u32"))
 }
 
 /// Where a single token runs a routed expert.
@@ -1069,7 +1237,7 @@ fn plan_experts<'a>(
 pub enum Place {
     /// On the first GPU, which holds it.
     Gpu,
-    /// On the first GPU, from a copy kept there between long passes.
+    /// On the first GPU, from a copy kept there.
     Kept,
     /// On the cache GPU at this index among the model's GPUs.
     Cache(usize),
@@ -1153,11 +1321,33 @@ impl<'a> Model<'a> {
         pass: TokenCount,
         profile: Option<&Profile>,
     ) -> Result<Self, LoadError> {
-        let most = Bytes(usize::MAX);
-        Self::load_within(gguf, config, gpus, reading.into(), pass, profile, most)
+        let ram = Bytes(0);
+        Self::load_following(gguf, config, gpus, reading, pass, profile, ram)
     }
 
-    /// [`Model::load`], the routed experts taking at most `most` bytes of each GPU.
+    /// [`Model::load`], the first GPU's coldest experts by `profile` copies of as many as `ram`
+    /// bytes of host memory hold, which make way for hotter ones.
+    ///
+    /// # Errors
+    ///
+    /// As [`Model::load`].
+    pub fn load_following<'p>(
+        gguf: &'a Gguf,
+        config: Config,
+        gpus: &'a [Gpu],
+        reading: impl Into<Reading<'p>>,
+        pass: TokenCount,
+        profile: Option<&Profile>,
+        ram: Bytes,
+    ) -> Result<Self, LoadError> {
+        let limits = Limits {
+            gpu: Bytes(usize::MAX),
+            ram: profile.map_or(Bytes(0), |_| ram),
+        };
+        Self::load_within(gguf, config, gpus, reading.into(), pass, profile, limits)
+    }
+
+    /// [`Model::load`] within `limits`.
     fn load_within(
         gguf: &'a Gguf,
         config: Config,
@@ -1165,7 +1355,7 @@ impl<'a> Model<'a> {
         reading: Reading,
         pass: TokenCount,
         profile: Option<&Profile>,
-        most: Bytes,
+        limits: Limits,
     ) -> Result<Self, LoadError> {
         let loader = Loader::new(gguf, config.clone());
         let ngrams = loader.ngram_hash()?;
@@ -1214,24 +1404,19 @@ impl<'a> Model<'a> {
             .chain(std::iter::repeat(SPARE));
         let mut rooms = (gpus.iter().zip(spares))
             .map(|(gpu, spare)| {
-                Ok((
-                    gpu,
-                    Bytes(gpu.free()?.0.saturating_sub(spare.0).min(most.0)),
-                ))
+                let left = gpu.free()?.0.saturating_sub(spare.0);
+                Ok((gpu, Bytes(left.min(limits.gpu.0))))
             })
             .collect::<Result<Vec<_>, GpuError>>()?;
         let order = placement(profile, &owners);
-        let (spots, arena) = plan_experts(&mut plan, &experts, &order, &mut rooms)?;
-        let (matrices, cached): (Vec<_>, Vec<_>) = (spots.into_iter())
+        let spots = plan_experts(&mut plan, &experts, &order, &mut rooms, limits.ram)?;
+        let (matrices, cached): (Vec<_>, Vec<_>) = (spots.places.into_iter())
             .map(|place| (place.matrices, place.cached))
             .unzip();
         planned.extend(matrices.into_iter().flatten());
         let mut placed = plan.read(reading)?;
-        for (weights, planned) in dense
-            .into_iter()
-            .chain(routed.into_iter().flatten())
-            .zip(planned)
-        {
+        let weights = dense.into_iter().chain(routed.into_iter().flatten());
+        for (weights, planned) in weights.zip(planned) {
             *weights = placed.take(planned);
         }
         // Each later GPU runs its cached experts with kernels of its own.
@@ -1253,10 +1438,13 @@ impl<'a> Model<'a> {
         let by_share = profile.map(|profile| shares(profile, layers, experts));
         let ranks = by_share.as_deref().map(ranked);
         let hottest = by_share.as_deref().map(hottest);
-        let on_gpu = (gpus.first())
+        let mut on_gpu = (gpus.first())
             .map(|gpu| OnGpu::new(gpu, &blocks, &norm, config.norm_eps, copied))
             .transpose()?;
-        Ok(Self {
+        if let (Some(on_gpu), Some(shares)) = (&mut on_gpu, &by_share) {
+            on_gpu.keep(spots.standing, Heats::new(shares, picks_each(&config)))?;
+        }
+        let model = Self {
             config,
             embedding,
             blocks,
@@ -1269,8 +1457,35 @@ impl<'a> Model<'a> {
             hottest,
             shares: by_share,
             following: Spare::default(),
-            arena,
-        })
+            arena: spots.arena,
+        };
+        model.stand()?;
+        Ok(model)
+    }
+
+    /// Fills the standing memory with copies, and waits for them.
+    fn stand(&self) -> Result<(), GpuError> {
+        let Some(on_gpu) = &self.on_gpu else {
+            return Ok(());
+        };
+        let gpu = on_gpu.kernels.gpu;
+        let mut copies = on_gpu.copies.lock().unwrap_or_else(PoisonError::into_inner);
+        let Copies {
+            standing,
+            kept: Some(kept),
+            ..
+        } = &mut *copies
+        else {
+            return Ok(());
+        };
+        self.fill(gpu, kept, vec![standing], true)?;
+        gpu.synchronize()?;
+        kept.arrive()?;
+        let moving = (kept.heats.experts.iter().flatten()).filter(|noted| noted.copy.is_some());
+        let fixed = self.blocks.iter().map(|block| block.moe.on(gpu).count());
+        let (moving, fixed) = (moving.count(), fixed.sum::<usize>());
+        tracing::info!("{moving} experts on the GPU make way for hotter ones, {fixed} stay there");
+        Ok(())
     }
 
     /// Lets go of the kept copies before a pass of `tokens` after `held` that needs their memory,
@@ -1290,10 +1505,12 @@ impl<'a> Model<'a> {
             return copies.let_go(gpu);
         }
         copies.make_room(gpu, held + tokens)?;
-        if tokens <= UNTRACKED_TOKENS {
-            match &mut copies.kept {
-                Some(kept) => kept.next()?,
-                None => self.keep_again(gpu, held, copies)?,
+        if tokens <= UNTRACKED_TOKENS
+            && let Some(kept) = &mut copies.kept
+        {
+            kept.next()?;
+            if !kept.filled {
+                self.keep_again(gpu, held, copies)?;
             }
         }
         Ok(())
@@ -1309,7 +1526,7 @@ impl<'a> Model<'a> {
     ) -> Result<(), GpuError> {
         let beside = held + LENT_AHEAD;
         let bytes = unused(&self.config, self.pass, beside);
-        if self.hottest.is_some() && copies.lent.is_none() && bytes.0 > 0 {
+        if copies.lent.is_none() && bytes.0 > 0 {
             match CopyMemory::lent(gpu, bytes) {
                 Ok(memory) => copies.lent = Some(Lent { memory, beside }),
                 Err(err) => tracing::warn!("cannot lend the kept experts memory: {err}"),
@@ -1319,40 +1536,44 @@ impl<'a> Model<'a> {
             ahead: [first, second],
             routed,
             lent,
-            kept,
-        } = copies;
+            kept: Some(kept),
+            ..
+        } = copies
+        else {
+            return Ok(());
+        };
         let lent = lent.as_mut().map(|lent| &mut lent.memory);
         let memories = [first, second, routed].into_iter().chain(lent);
-        *kept = self.keep(gpu, memories.collect())?;
+        self.fill(gpu, kept, memories.collect(), false)?;
+        kept.filled = true;
         Ok(())
     }
 
-    /// Copies of the hottest experts that stream to `gpu`, by the profile, queued into `memories`
-    /// in turn, as many as each holds.
-    fn keep(
+    /// Queues copies of the hottest experts, by the profile, that stream to `gpu` and have none in
+    /// `held` into `memories` in turn, as many as each holds, which `stay` through long passes or
+    /// not; every expert's heat starts from the profile again.
+    fn fill(
         &self,
         gpu: &'a Gpu,
+        held: &mut Kept<'a>,
         memories: Vec<&mut CopyMemory>,
-    ) -> Result<Option<Kept<'a>>, GpuError> {
+        stay: bool,
+    ) -> Result<(), GpuError> {
         let (Some(hottest), Some(shares)) = (&self.hottest, &self.shares) else {
-            return Ok(None);
+            return Ok(());
         };
+        held.heats.restart(shares, picks_each(&self.config));
         let sizes = |layer: usize, id| self.blocks[layer].moe.streamed_sizes(gpu, id);
-        // A copy may start each of an expert's three matrices on an aligned span.
         let bytes = |layer: usize, id| {
-            let bytes: usize = sizes(layer, id)?.iter().map(|b| b.0).sum();
-            Some(Bytes(bytes + 3 * SPAN_ALIGN))
+            let sizes = sizes(layer, id).filter(|_| !held.heats.holds((layer, id)))?;
+            Some(Arena::span(sizes))
         };
         let rooms: Vec<Bytes> = memories.iter().map(|memory| memory.size()).collect();
-        let experts = self.config.moe.experts;
-        let mut layers: Vec<Prefetched> = (self.blocks.iter())
-            .map(|_| Prefetched::none(experts))
-            .collect();
         let chosen = kept(hottest, bytes, &rooms);
-        let hottest: Vec<(usize, ExpertId)> = chosen.iter().flatten().copied().collect();
-        for (memory, chosen) in memories.into_iter().zip(chosen) {
+        let mut copies = Vec::new();
+        for (memory, chosen) in memories.into_iter().zip(&chosen) {
             let mut ids: Vec<Vec<ExpertId>> = self.blocks.iter().map(|_| Vec::new()).collect();
-            for (layer, id) in chosen {
+            for &(layer, id) in chosen {
                 ids[layer].push(id);
             }
             let named: Vec<(&Moe, Vec<ExpertId>)> = self
@@ -1361,28 +1582,29 @@ impl<'a> Model<'a> {
                 .map(|block| &block.moe)
                 .zip(ids)
                 .collect();
-            for (layer, copies) in layers.iter_mut().zip(prefetch_layers(gpu, &named, memory)?) {
-                layer.add(copies);
+            let mut layers = prefetch_layers(gpu, &named, memory)?;
+            for &(layer, id) in chosen {
+                let copy = layers[layer]
+                    .take(id)
+                    .expect("a copy of each expert chosen");
+                let sizes = sizes(layer, id).expect("an expert that streams");
+                held.heats.start((layer, id), sizes, stay);
+                copies.push(((layer, id), copy));
             }
         }
-        let held = (hottest.into_iter())
-            .filter(|&(layer, id)| layers[layer].holds(id))
-            .filter_map(|(layer, id)| Some(((layer, id), sizes(layer, id)?)));
-        let each = Picks(u32::try_from(self.config.moe.used).expect("picks fit in u32"));
-        let heats = Heats::new(shares, each, held);
-        Ok(Some(Kept {
-            layers,
+        held.arriving.push(Arriving {
             copied: gpu.mark_copies()?,
-            heats,
-            wanted: Vec::new(),
-            arriving: Vec::new(),
-        }))
+            copies,
+            fills: true,
+        });
+        Ok(())
     }
 
     /// The streamed experts of `block` copied ahead of it: with a profile, the hottest
-    /// [`AHEAD_SHARE`] of them.
-    fn ahead(&self, gpu: &Gpu, block: &Block) -> Vec<ExpertId> {
-        let streamed: Vec<ExpertId> = block.moe.streamed(gpu).collect();
+    /// [`AHEAD_SHARE`] of them, but for those `kept`.
+    fn ahead(&self, gpu: &Gpu, block: &Block, kept: Option<&Prefetched>) -> Vec<ExpertId> {
+        let copied = |id: &ExpertId| kept.is_some_and(|kept| kept.holds(*id));
+        let streamed: Vec<ExpertId> = (block.moe.streamed(gpu)).filter(|id| !copied(id)).collect();
         let Some(ranks) = &self.ranks else {
             return streamed;
         };
@@ -1745,7 +1967,7 @@ impl<'a> Model<'a> {
         };
         let places = |(layer, block): (usize, &Block)| {
             let place = |id: ExpertId| {
-                if kept.is_some_and(|kept| kept.layers[layer].holds(id)) {
+                if kept.is_some_and(|kept| kept.heats.holds((layer, id))) {
                     return Place::Kept;
                 }
                 let cache = block.moe.cached_on(id);
@@ -1841,10 +2063,10 @@ impl<'a> Model<'a> {
         let Copies {
             ahead: buffers,
             routed,
-            kept: copies_kept,
+            kept: held,
             ..
         } = &mut *copies;
-        let (mut done, lane) = done(copies_kept.as_mut())?;
+        let lane = held.as_ref().map_or(Lane::Copies, Kept::lane);
         let mut looked_up = LookedUp::new(gpu, &self.blocks, hashes, lane);
         let captures = self.captures(gpu, tokens.len(), ahead, tapping);
         let mut layers = Layers::new(on_gpu, &self.blocks, captures, tapping.layers());
@@ -1867,7 +2089,7 @@ impl<'a> Model<'a> {
             let prefetched = match next.take() {
                 Some(prefetched) => Some(prefetched),
                 None if kept >= PREFETCH_TOKENS => {
-                    let ids = self.ahead(gpu, block);
+                    let ids = self.ahead(gpu, block, held.as_ref().map(|held| &held.layers[i]));
                     Some(block.moe.prefetch(gpu, ids, &mut buffers[i % 2])?)
                 }
                 None => None,
@@ -1892,21 +2114,22 @@ impl<'a> Model<'a> {
                 Position(sequence.next.0 + skipped),
                 &mut sequence.memory,
                 &mut handoff,
-                streamed(prefetched.as_ref(), routed, done.as_deref(), i),
+                streamed(prefetched.as_ref(), routed, held.as_ref(), i),
             )?;
             if let Some(tap) = tapping.picks_of(block.layer) {
                 tapping.take_picks(tap, &handoff.picks(gpu)?);
             }
             // The next engram's rows go over before the next layer's experts, which would hold them up.
             looked_up.copy(i + 1)?;
-            if let Some(kept) = done.as_deref_mut().filter(|_| few) {
-                kept.learn(gpu, &self.blocks, i, tokens.len(), &picked)?;
+            if let Some(held) = held.as_mut().filter(|_| few) {
+                held.learn(gpu, &self.blocks, i, tokens.len(), &picked)?;
             }
             // Queued after the layer's uploads, which would otherwise wait behind the copy.
             if let Some(following) = self.blocks.get(i + 1)
                 && reaching(&self.config, following.layer, ahead).min(kept) >= PREFETCH_TOKENS
             {
-                let ids = self.ahead(gpu, following);
+                let held = held.as_ref().map(|held| &held.layers[i + 1]);
+                let ids = self.ahead(gpu, following, held);
                 next = Some(
                     following
                         .moe
