@@ -1,9 +1,10 @@
 use super::{
     Arguments, AssistantMessage, ChatCompletion, ChatCompletionChunk, ChatCompletionRequest,
     Choice, ChoiceIndex, ChunkChoice, CompletionId, Content, ContentPart, Delta, ErrorBody,
-    ErrorKind, ErrorResponse, FinishReason, Function, FunctionCall, Message, MinP, Model, ModelId,
-    ModelList, Role, Seed, Stop, StreamOptions, Temperature, Thinking, Tool, ToolCall, ToolCallId,
-    TopK, TopP, UnixSeconds, Usage,
+    ErrorKind, ErrorResponse, FinishReason, FrequencyPenalty, Function, FunctionCall, Message,
+    MinP, Model, ModelId, ModelList, PresencePenalty, RepetitionPenalty, Role, Seed, Stop,
+    StreamOptions, Temperature, Thinking, Tool, ToolCall, ToolCallId, TopK, TopP, UnixSeconds,
+    Usage,
 };
 use crate::tokens::TokenCount;
 use proptest::collection::vec;
@@ -212,7 +213,18 @@ fn out_of_range() -> impl Strategy<Value = (&'static str, f32)> {
         (1.0_f32..1e30)
             .prop_filter("above 1", |value| *value > 1.0)
             .prop_map(|value| ("min_p", value)),
+        (penalty_name(), -1e30_f32..-2.0),
+        (
+            penalty_name(),
+            (2.0_f32..1e30).prop_filter("above 2", |value| *value > 2.0)
+        ),
+        (-1e30_f32..=0.0).prop_map(|value| ("repetition_penalty", value)),
     ]
+}
+
+/// The fields of the penalties OpenAI's API has.
+fn penalty_name() -> impl Strategy<Value = &'static str> {
+    prop_oneof![Just("presence_penalty"), Just("frequency_penalty")]
 }
 
 /// The request of an answer that called a tool with `arguments`.
@@ -366,16 +378,29 @@ proptest! {
         prop_assert_eq!(request.seed, seed.map(Seed));
     }
 
-    /// The settings OpenAI's API lacks are read as written, a null as an absent one.
+    /// Cuts and penalties are read as written, a null as an absent one.
     #[test]
-    fn further_sampling_settings_read_as_written(
+    fn cuts_and_penalties_read_as_written(
         top_k in option::of(any::<u32>()),
         min_p in option::of(0.0_f32..=1.0),
+        presence in option::of(-2.0_f32..=2.0),
+        frequency in option::of(-2.0_f32..=2.0),
+        repetition in option::of(0.1_f32..10.0),
     ) {
-        let body = json!({"messages": [], "top_k": top_k, "min_p": min_p});
+        let body = json!({
+            "messages": [],
+            "top_k": top_k,
+            "min_p": min_p,
+            "presence_penalty": presence,
+            "frequency_penalty": frequency,
+            "repetition_penalty": repetition,
+        });
         let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
         prop_assert_eq!(request.top_k, top_k.map(TopK));
         prop_assert_eq!(request.min_p, min_p.map(MinP));
+        prop_assert_eq!(request.presence_penalty, presence.map(PresencePenalty));
+        prop_assert_eq!(request.frequency_penalty, frequency.map(FrequencyPenalty));
+        prop_assert_eq!(request.repetition_penalty, repetition.map(RepetitionPenalty));
     }
 
     #[test]
@@ -408,6 +433,14 @@ proptest! {
         match MinP::try_from(value) {
             Ok(min_p) => prop_assert!(min_p.get() >= 0.0 && min_p.get() <= 1.0),
             Err(_) => prop_assert!(value.is_nan() || value < 0.0 || value > 1.0),
+        }
+    }
+
+    #[test]
+    fn a_repetition_penalty_is_a_number_above_0(value in proptest::num::f32::ANY) {
+        match RepetitionPenalty::try_from(value) {
+            Ok(penalty) => prop_assert!(penalty.get() > 0.0 && penalty.get().is_finite()),
+            Err(_) => prop_assert!(value.is_nan() || value <= 0.0 || value.is_infinite()),
         }
     }
 

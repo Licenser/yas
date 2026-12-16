@@ -1,5 +1,7 @@
 use super::{CUT, Cuts, Sampler, Settings, greedy, heavy_floor, light_weight, pick, pick_cut};
-use crate::openai::{MinP, Seed, Temperature, TopK, TopP};
+use crate::openai::{
+    FrequencyPenalty, MinP, PresencePenalty, RepetitionPenalty, Seed, Temperature, TopK, TopP,
+};
 use crate::tokens::TokenId;
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -8,12 +10,13 @@ use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
 fn sampler(temperature: f32, top_p: f32, seed: i64) -> Sampler {
-    Sampler::new(Settings {
+    let settings = Settings {
         temperature: Temperature::try_from(temperature).unwrap(),
         top_p: TopP::try_from(top_p).unwrap(),
         seed: Some(Seed(seed)),
         ..Settings::default()
-    })
+    };
+    Sampler::new(settings, &[])
 }
 
 fn id(index: usize) -> TokenId {
@@ -245,11 +248,22 @@ fn cuts() -> impl Strategy<Value = Cuts> {
     })
 }
 
+/// Settings that pick the likeliest token after these penalties.
+fn penalized(presence: f32, frequency: f32, repetition: f32) -> Settings {
+    Settings {
+        temperature: Temperature::try_from(0.0_f32).unwrap(),
+        presence_penalty: PresencePenalty::try_from(presence).unwrap(),
+        frequency_penalty: FrequencyPenalty::try_from(frequency).unwrap(),
+        repetition_penalty: RepetitionPenalty::try_from(repetition).unwrap(),
+        ..Settings::default()
+    }
+}
+
 /// How often each token is drawn in `draws` samples.
 fn frequencies(sampler: &mut Sampler, logits: &[f32], draws: u32) -> Vec<f64> {
     let mut counts = vec![0_u32; logits.len()];
     for _ in 0..draws {
-        counts[sampler.sample(logits).0 as usize] += 1;
+        counts[sampler.sample(&mut logits.to_vec()).0 as usize] += 1;
     }
     counts
         .iter()
@@ -289,14 +303,14 @@ fn frequencies_follow_the_cuts_in_turn() {
         (0, 0.5, 0.6, [0.0, 0.0, 3.0 / 7.0, 4.0 / 7.0]),
     ];
     for (top_k, top_p, min_p, expected) in cases {
-        let mut sampler = Sampler::new(Settings {
+        let settings = Settings {
             top_p: TopP::try_from(top_p).unwrap(),
             top_k: TopK(top_k),
             min_p: MinP::try_from(min_p).unwrap(),
             seed: Some(Seed(11)),
             ..Settings::default()
-        });
-        let seen = frequencies(&mut sampler, &logits, 60_000);
+        };
+        let seen = frequencies(&mut Sampler::new(settings, &[]), &logits, 60_000);
         for (token, (seen, expected)) in seen.iter().zip(expected).enumerate() {
             assert!(
                 (seen - expected).abs() < 0.01,
@@ -304,6 +318,25 @@ fn frequencies_follow_the_cuts_in_turn() {
                  {expected}"
             );
         }
+    }
+}
+
+/// The presence penalty weighs a token of the answer once, the frequency penalty each time, and
+/// the repetition penalty one of the prompt too, whose negative logit it moves down.
+#[test]
+fn penalties_turn_the_pick_to_other_tokens() {
+    let likely = [1.0, 0.9, -1.0];
+    let unlikely = [-1.0, -1.5, -5.0];
+    let cases: [(Settings, [f32; 3], [u32; 4]); 4] = [
+        (penalized(0.5, 0.0, 1.0), likely, [0, 1, 0, 0]),
+        (penalized(0.0, 0.5, 1.0), likely, [0, 1, 0, 1]),
+        (penalized(0.0, 0.0, 2.0), likely, [1, 0, 0, 0]),
+        (penalized(0.0, 0.0, 2.0), unlikely, [1, 0, 0, 0]),
+    ];
+    for (settings, logits, expected) in cases {
+        let mut sampler = Sampler::new(settings, &[TokenId(0)]);
+        let picks = expected.map(|_| sampler.sample(&mut logits.to_vec()).0);
+        assert_eq!(picks, expected, "{settings:?} {logits:?}");
     }
 }
 
@@ -330,8 +363,8 @@ fn nan_logits_are_never_picked_nor_shift_the_rest() {
 #[test]
 fn infinite_logits_fall_back_to_the_likeliest_token() {
     let mut sampler = sampler(1.0, 0.5, 5);
-    assert_eq!(sampler.sample(&[f32::NEG_INFINITY; 3]), TokenId(0));
-    assert_eq!(sampler.sample(&[0.0, f32::INFINITY, 1.0]), TokenId(1));
+    assert_eq!(sampler.sample(&mut [f32::NEG_INFINITY; 3]), TokenId(0));
+    assert_eq!(sampler.sample(&mut [0.0, f32::INFINITY, 1.0]), TokenId(1));
 }
 
 proptest! {
@@ -341,7 +374,7 @@ proptest! {
         let best = (0..logits.len())
             .max_by(|&a, &b| logits[a].total_cmp(&logits[b]).then(b.cmp(&a)))
             .unwrap();
-        prop_assert_eq!(sampler(0.0, top_p, 1).sample(&logits), id(best));
+        prop_assert_eq!(sampler(0.0, top_p, 1).sample(&mut logits.clone()), id(best));
     }
 
     /// The nucleus is found among a growing set of the likeliest tokens, exactly as a full
@@ -423,7 +456,39 @@ proptest! {
         let mut candidates = Vec::new();
         for logits in &runs {
             let want = pick(logits, temperature, top_p, numbers.random(), &mut candidates);
-            prop_assert_eq!(sampler.sample(logits), want);
+            prop_assert_eq!(sampler.sample(&mut logits.clone()), want);
+        }
+    }
+
+    /// Each pick of an answer is the likeliest token once every token in front of it is weighed,
+    /// and the logits of the tokens that are not stay as they are.
+    #[test]
+    fn penalties_weigh_the_tokens_in_front_of_each_pick(
+        prompt in vec((0..12_u32).prop_map(TokenId), 0..8),
+        rows in vec(vec(-4.0_f32..4.0, 12), 1..16),
+        presence in prop_oneof![Just(0.0_f32), -2.0_f32..=2.0],
+        frequency in prop_oneof![Just(0.0_f32), -2.0_f32..=2.0],
+        repetition in prop_oneof![Just(1.0_f32), 0.1_f32..4.0],
+    ) {
+        let mut sampler = Sampler::new(penalized(presence, frequency, repetition), &prompt);
+        let mut answer: Vec<TokenId> = Vec::new();
+        for mut logits in rows {
+            let weighed = (0..).map(TokenId).zip(&logits).map(|(token, &logit)| {
+                let uses = answer.iter().filter(|&&picked| picked == token).count();
+                let uses = f32::from(u8::try_from(uses).unwrap());
+                let repeated = uses > 0.0 || prompt.contains(&token);
+                let scaled = match (repeated, logit > 0.0) {
+                    (true, true) => logit / repetition,
+                    (true, false) => logit * repetition,
+                    (false, _) => logit,
+                };
+                if uses > 0.0 { scaled - (presence + uses * frequency) } else { scaled }
+            });
+            let want: Vec<f32> = weighed.collect();
+            let token = sampler.sample(&mut logits);
+            prop_assert_eq!(&logits, &want);
+            prop_assert_eq!(token, greedy(&want));
+            answer.push(token);
         }
     }
 
@@ -437,7 +502,7 @@ proptest! {
     ) {
         let (mut a, mut b) = (sampler(temperature, top_p, seed), sampler(temperature, top_p, seed));
         for logits in &runs {
-            prop_assert_eq!(a.sample(logits), b.sample(logits));
+            prop_assert_eq!(a.sample(&mut logits.clone()), b.sample(&mut logits.clone()));
         }
     }
 }

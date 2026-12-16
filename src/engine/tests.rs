@@ -20,10 +20,11 @@ use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::plan::Readers;
 use proptest::collection::vec;
 use proptest::prelude::*;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::fs;
 use std::num::NonZeroUsize;
 use std::slice;
+use std::sync::LazyLock;
 use std::sync::mpsc::{TrySendError, channel, sync_channel};
 use std::thread;
 use std::time::Duration;
@@ -81,11 +82,18 @@ fn deepseek<'m, 'a>(model: &'m Model<'a>) -> &'m DeepSeek<'a> {
 
 /// A job that asks for up to `most` tokens after `prompt`, and the receiver of its events.
 fn asking(prompt: Vec<TokenId>, most: u32) -> (Job, UnboundedReceiver<Event>) {
-    let request = json!({
+    asking_for(prompt, most, &json!({}))
+}
+
+/// [`asking`], with the fields of `extra` in the request.
+fn asking_for(prompt: Vec<TokenId>, most: u32, extra: &Value) -> (Job, UnboundedReceiver<Event>) {
+    let mut request = json!({
         "messages": [{"role": "user", "content": "Hi"}],
         "temperature": 0,
         "max_completion_tokens": most,
     });
+    let extra = extra.as_object().unwrap().clone();
+    request.as_object_mut().unwrap().extend(extra);
     let (reply, events) = unbounded_channel();
     let job = Job {
         request: serde_json::from_value(request).unwrap(),
@@ -96,6 +104,11 @@ fn asking(prompt: Vec<TokenId>, most: u32) -> (Job, UnboundedReceiver<Event>) {
     };
     (job, events)
 }
+
+/// Penalties that keep the tiny model from most tokens it has read.
+static PENALTIES: LazyLock<Value> = LazyLock::new(
+    || json!({"presence_penalty": 2, "frequency_penalty": 2, "repetition_penalty": 3}),
+);
 
 /// Has the engine answer `jobs` in turn from one queue.
 fn served(model: &mut Model, jobs: Vec<Job>) {
@@ -336,6 +349,20 @@ fn a_prompt_with_another_last_message_is_read_from_the_prompt_before() {
         ran(&model, config.moe.used),
         vec![read; config.layers.len()]
     );
+}
+
+/// A request's penalties weigh a copy of the logits kept at its prompt's end: the same prompt
+/// without them gets the answer it gets alone.
+#[test]
+fn penalties_leave_the_logits_kept_for_the_next_prompt() {
+    let tiny = Reference::open("tiny.gguf");
+    let mut model = host(&tiny);
+    let prompt = ids(&[2, 3, 4, 5, 6]);
+    let once = alone(&mut model, prompt.clone(), 4);
+    let (penalized, _events) = asking_for(prompt.clone(), 1, &PENALTIES);
+    let (plain, events) = asking(prompt, 4);
+    served(&mut model, vec![penalized, plain]);
+    assert_eq!(apart(sent(events)), (once, Some(TokenCount(5))));
 }
 
 /// The tokens of the ids `raw`.
@@ -907,6 +934,37 @@ fn an_answers_draft_counts_are_those_its_decoding_added() {
         kept: first.kept + second.kept,
     };
     assert_eq!(sum, conversation.counts());
+}
+
+/// Each pick of a penalized answer sees the picks in front of it, those of its own step too: with
+/// drafts the answer is the one without them, and it is another than without penalties.
+#[test]
+fn a_penalized_answer_is_the_same_with_drafts() {
+    let (tiny, draft) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
+    let mut model = host(&tiny);
+    let drafter = spark(&tiny, &draft, &model);
+    let prompt = ids(&[2, 3, 4, 5, 6]);
+    let mut answered = |drafts, extra: &Value| {
+        let mut conversation = Conversation::new(&model, drafts, None);
+        let (job, _events) = asking_for(prompt.clone(), 24, extra);
+        answer(
+            job,
+            &mut model,
+            &mut conversation,
+            &mut Idle::default(),
+            &TOKENIZER,
+            CONTEXT,
+            None,
+            None,
+        );
+        (conversation.counts().read, conversation.read)
+    };
+    let (_, alone) = answered(None, &PENALTIES);
+    let drafting = Drafting::new(&drafter, Verify::Fixed(3), CONTEXT);
+    let (read, with_drafts) = answered(Some((&drafter, drafting)), &PENALTIES);
+    assert!(read > 0, "drafts read");
+    assert_eq!(with_drafts, alone);
+    assert_ne!(answered(None, &json!({})).1, alone);
 }
 
 /// A prompt that parts within the prompt before it shows whether the conversation's prompts hold

@@ -57,7 +57,7 @@ pub fn answer(
     let generation = Generation {
         tokenizer,
         reply: &reply,
-        sampler: Sampler::new(Settings::from(&request)),
+        sampler: Sampler::new(Settings::from(&request), &prompt),
         decoder: tokenizer.decoder(),
         reasoning,
         calls: syntax.map(|syntax| CallReader::new(syntax, request.tools())),
@@ -231,9 +231,9 @@ impl Generation<'_> {
             if self.completion == self.limit {
                 return self.end(FinishReason::Length);
             }
-            let logits = next(&fed);
+            let mut logits = next(&fed);
             probes::sample_start();
-            let token = self.sampler.sample(&logits);
+            let token = self.sampler.sample(&mut logits);
             probes::sample_done(token);
             self.completion.0 += 1;
             if token == self.tokenizer.eos() {

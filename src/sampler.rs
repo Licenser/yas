@@ -1,11 +1,16 @@
-//! Picks the next token from a model's logits: the likeliest at temperature 0, else a draw from
-//! the tempered softmax, cut to the likeliest tokens as the request asks.
+//! Picks the next token from a model's logits, weighed by the tokens in front of it as the request
+//! asks: the likeliest at temperature 0, else a draw from the tempered softmax, cut to the
+//! likeliest tokens.
 
-use crate::openai::{ChatCompletionRequest, MinP, Seed, Temperature, TopK, TopP};
-use crate::tokens::TokenId;
+use crate::openai::{
+    ChatCompletionRequest, FrequencyPenalty, MinP, PresencePenalty, RepetitionPenalty, Seed,
+    Temperature, TopK, TopP,
+};
+use crate::tokens::{TokenCount, TokenId};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 /// How many of the likeliest tokens the nucleus is first looked for in; doubled until it fits.
 const FIRST_CANDIDATES: usize = 64;
@@ -29,6 +34,9 @@ pub struct Settings {
     pub top_p: TopP,
     pub top_k: TopK,
     pub min_p: MinP,
+    pub presence_penalty: PresencePenalty,
+    pub frequency_penalty: FrequencyPenalty,
+    pub repetition_penalty: RepetitionPenalty,
     /// The sequence the draws follow, a fresh one without it.
     pub seed: Option<Seed>,
 }
@@ -41,6 +49,9 @@ impl From<&ChatCompletionRequest> for Settings {
             top_p: request.top_p.unwrap_or_default(),
             top_k: request.top_k.unwrap_or_default(),
             min_p: request.min_p.unwrap_or_default(),
+            presence_penalty: request.presence_penalty.unwrap_or_default(),
+            frequency_penalty: request.frequency_penalty.unwrap_or_default(),
+            repetition_penalty: request.repetition_penalty.unwrap_or_default(),
             seed: request.seed,
         }
     }
@@ -57,8 +68,63 @@ struct Cuts {
     min_p: f32,
 }
 
+/// What a request takes off the logits of tokens its prompt and its answer hold.
+struct Penalties {
+    presence: f32,
+    frequency: f32,
+    repetition: f32,
+    /// The tokens it weighs, each with how often the answer holds it.
+    held: HashMap<TokenId, TokenCount>,
+}
+
+impl Penalties {
+    /// The penalties of `settings` in the answer to `prompt`, when one is set.
+    fn new(settings: &Settings, prompt: &[TokenId]) -> Option<Self> {
+        let repeats = settings.repetition_penalty != RepetitionPenalty::default();
+        let set = repeats
+            || settings.presence_penalty != PresencePenalty::default()
+            || settings.frequency_penalty != FrequencyPenalty::default();
+        // The repetition penalty alone weighs the prompt's tokens.
+        let prompt = prompt.iter().filter(|_| repeats);
+        set.then(|| Self {
+            presence: settings.presence_penalty.get(),
+            frequency: settings.frequency_penalty.get(),
+            repetition: settings.repetition_penalty.get(),
+            held: prompt.map(|&token| (token, TokenCount(0))).collect(),
+        })
+    }
+
+    /// Takes the penalties off `logits`.
+    fn apply(&self, logits: &mut [f32]) {
+        for (token, &TokenCount(uses)) in &self.held {
+            let Some(logit) = logits.get_mut(token.0 as usize) else {
+                continue;
+            };
+            *logit = if *logit > 0.0 {
+                *logit / self.repetition
+            } else {
+                *logit * self.repetition
+            };
+            if uses > 0 {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "answers are far below 2^24 tokens"
+                )]
+                let uses = uses as f32;
+                *logit -= self.presence + uses * self.frequency;
+            }
+        }
+    }
+
+    /// Counts `token` as the answer's next.
+    fn count(&mut self, token: TokenId) {
+        self.held.entry(token).or_default().0 += 1;
+    }
+}
+
 /// Draws tokens for one generation.
 pub struct Sampler {
+    penalties: Option<Penalties>,
     temperature: f32,
     cuts: Cuts,
     rng: StdRng,
@@ -67,10 +133,11 @@ pub struct Sampler {
 }
 
 impl Sampler {
-    /// A sampler that picks as `settings` say.
+    /// A sampler that picks the answer to `prompt` as `settings` say.
     #[must_use]
-    pub fn new(settings: Settings) -> Self {
+    pub fn new(settings: Settings, prompt: &[TokenId]) -> Self {
         Self {
+            penalties: Penalties::new(&settings, prompt),
             temperature: settings.temperature.get(),
             cuts: Cuts {
                 top_k: match settings.top_k {
@@ -87,8 +154,21 @@ impl Sampler {
         }
     }
 
-    /// The next token, given one logit per token of the vocabulary.
-    pub fn sample(&mut self, logits: &[f32]) -> TokenId {
+    /// The answer's next token, given one logit per token of the vocabulary, which it leaves as the
+    /// settings weigh them.
+    pub fn sample(&mut self, logits: &mut [f32]) -> TokenId {
+        if let Some(penalties) = &self.penalties {
+            penalties.apply(logits);
+        }
+        let token = self.draw(logits);
+        if let Some(penalties) = &mut self.penalties {
+            penalties.count(token);
+        }
+        token
+    }
+
+    /// The token picked by weighed `logits`.
+    fn draw(&mut self, logits: &[f32]) -> TokenId {
         if self.temperature <= 0.0 {
             return greedy(logits);
         }

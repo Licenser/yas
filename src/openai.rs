@@ -54,6 +54,27 @@ pub struct NegativeTopK(i64);
 #[serde(try_from = "f32")]
 pub struct MinP(f32);
 
+/// What is taken off the logit of a token the answer holds, from -2 to 2.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
+#[serde(try_from = "f32")]
+pub struct PresencePenalty(f32);
+
+/// What is taken off a token's logit for each time the answer holds it, from -2 to 2.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
+#[serde(try_from = "f32")]
+pub struct FrequencyPenalty(f32);
+
+/// What divides the logit of a token the prompt or the answer holds, and multiplies a negative
+/// one: any number above 0.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(try_from = "f32")]
+pub struct RepetitionPenalty(f32);
+
+/// A repetition penalty that is no number above 0.
+#[derive(Debug, thiserror::Error)]
+#[error("`repetition_penalty` must be a number above 0, got {0}")]
+pub struct NotAboveZero(f32);
+
 /// A sampling value outside its range.
 #[derive(Debug, thiserror::Error)]
 #[error("`{name}` must be between {min} and {max}, got {value}")]
@@ -153,6 +174,65 @@ impl MinP {
     }
 }
 
+impl TryFrom<f32> for PresencePenalty {
+    type Error = OutOfRange;
+
+    fn try_from(value: f32) -> Result<Self, Self::Error> {
+        in_range("presence_penalty", value, -2.0, 2.0).map(Self)
+    }
+}
+
+impl PresencePenalty {
+    /// The penalty as a number.
+    #[must_use]
+    pub fn get(self) -> f32 {
+        self.0
+    }
+}
+
+impl TryFrom<f32> for FrequencyPenalty {
+    type Error = OutOfRange;
+
+    fn try_from(value: f32) -> Result<Self, Self::Error> {
+        in_range("frequency_penalty", value, -2.0, 2.0).map(Self)
+    }
+}
+
+impl FrequencyPenalty {
+    /// The penalty as a number.
+    #[must_use]
+    pub fn get(self) -> f32 {
+        self.0
+    }
+}
+
+impl TryFrom<f32> for RepetitionPenalty {
+    type Error = NotAboveZero;
+
+    fn try_from(value: f32) -> Result<Self, Self::Error> {
+        if value > 0.0 && value.is_finite() {
+            Ok(Self(value))
+        } else {
+            Err(NotAboveZero(value))
+        }
+    }
+}
+
+/// The penalty that leaves every logit as it is.
+impl Default for RepetitionPenalty {
+    fn default() -> Self {
+        Self(1.0)
+    }
+}
+
+impl RepetitionPenalty {
+    /// The penalty as a number.
+    #[must_use]
+    pub fn get(self) -> f32 {
+        self.0
+    }
+}
+
 /// The body of `POST /v1/chat/completions`. Other fields, `model` among them, are skipped: yas
 /// answers with the model it has loaded.
 #[derive(Debug, Deserialize)]
@@ -167,6 +247,9 @@ pub struct ChatCompletionRequest {
     pub top_p: Option<TopP>,
     pub top_k: Option<TopK>,
     pub min_p: Option<MinP>,
+    pub presence_penalty: Option<PresencePenalty>,
+    pub frequency_penalty: Option<FrequencyPenalty>,
+    pub repetition_penalty: Option<RepetitionPenalty>,
     pub stop: Option<Stop>,
     pub seed: Option<Seed>,
     pub chat_template_kwargs: Option<TemplateKwargs>,
