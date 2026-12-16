@@ -27,7 +27,7 @@ use crate::gpu::{
 use crate::matrix::{Matrix, Resident};
 use crate::ngram::{Hashes, Lookback, NgramHash};
 use crate::ops::rms_norm;
-use crate::probes;
+use crate::probes::{self, Refusal};
 use crate::threads::crew;
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
@@ -256,6 +256,7 @@ impl<'a> Kept<'a> {
                 home,
                 copied: gpu.mark_copies()?,
             });
+            probes::expert_back(layer, back.0, from.0);
         }
         Ok(())
     }
@@ -348,13 +349,16 @@ impl<'a> Kept<'a> {
         let mut wanted = mem::take(&mut self.wanted);
         wanted.sort_by_key(|wanted| Reverse(wanted.heat));
         let mut copies = Vec::new();
-        for Wanted { expert, sizes, .. } in wanted {
+        for (tried, &Wanted { expert, sizes, .. }) in wanted.iter().enumerate() {
             if arriving + copies.len() >= most {
+                probes::experts_refused(wanted.len() - tried, || Refusal::Full);
                 break;
             }
             let Some(place) = self.heats.place(expert, sizes) else {
+                probes::experts_refused(1, || self.heats.refusal(expert, sizes));
                 continue;
             };
+            probes::expert_placed(expert.0, expert.1.0, place.0, place.1.0);
             let old = self.layers[place.0].take(place.1).expect("a kept copy");
             let moe = &blocks[expert.0].moe;
             copies.push((expert, moe.copy_over(gpu, expert.1, old)?));
@@ -591,6 +595,25 @@ impl Heats {
         let left = self.of(place).copy.take().expect("a kept copy");
         self.start(expert, sizes, left.stays, Backed::Yes);
         Some(place)
+    }
+
+    /// Why [`Heats::place`] gave `expert`, of matrices of `sizes`, no place.
+    fn refusal(&self, expert: (usize, ExpertId), sizes: [Bytes; 3]) -> Refusal {
+        let noted = |(layer, id): (usize, ExpertId)| &self.experts[layer][id.0];
+        let wanted = noted(expert).heat;
+        let colder = self
+            .coldest
+            .get(&sizes)
+            .is_some_and(|Coldest { alone, .. }| {
+                (alone.iter().take_while(|(had, _)| *had < wanted))
+                    .map(|&(_, copy)| noted(copy))
+                    .any(|copy| copy.copy.is_some() && copy.heat < wanted)
+            });
+        if colder {
+            Refusal::Alone
+        } else {
+            Refusal::Hotter
+        }
     }
 
     /// The trades that bring back to memory those of the [`READY`] coldest copies of each size that

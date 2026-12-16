@@ -13,4 +13,5 @@
 ## Tracing
 
 - Find where time goes with yas's probes, in a build with `--features probes`: `sudo bpftrace -q -p <pid> tools/trace/lanes.bt > lanes.json`, attached by pid during the load so GPU work is timed too; open it in ui.perfetto.dev.
+- Attach only the probes the question needs.
 - Compare speeds only between untraced runs, repeated under the same setup: the probes slow the host's work.

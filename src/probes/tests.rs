@@ -1,10 +1,15 @@
 use std::collections::BTreeMap;
+#[cfg(feature = "probes")]
+use std::collections::BTreeSet;
 use std::ffi::CStr;
 use std::fs;
 
-/// The lane script, which draws every probe.
+/// The scripts that read the probes: the lanes of work, and the experts that change places.
 #[cfg(feature = "probes")]
-const LANES: &str = include_str!("../../tools/trace/lanes.bt");
+const SCRIPTS: [&str; 2] = [
+    include_str!("../../tools/trace/lanes.bt"),
+    include_str!("../../tools/trace/experts.bt"),
+];
 
 /// The `yas` probes in this binary's `stapsdt` notes, each name with its number of arguments.
 fn probes() -> BTreeMap<String, usize> {
@@ -128,19 +133,18 @@ fn work_that_starts_is_done_and_work_that_is_done_started() {
 
 #[cfg(feature = "probes")]
 #[test]
-fn the_lane_script_draws_every_probe_from_its_arguments() {
-    let (probes, attached) = (probes(), attached(LANES));
-    assert_eq!(
-        attached.keys().collect::<Vec<_>>(),
-        probes.keys().collect::<Vec<_>>()
-    );
-    for (name, read) in attached {
+fn the_scripts_read_every_probe_by_its_arguments() {
+    let probes = probes();
+    let mut read = BTreeSet::new();
+    for (name, args) in SCRIPTS.into_iter().flat_map(attached) {
+        let has = probes.get(&name).copied();
         assert!(
-            read <= probes[&name],
-            "{name} has {} arguments",
-            probes[&name]
+            has.is_some_and(|has| args <= has),
+            "{name} has {has:?} arguments"
         );
+        read.insert(name);
     }
+    assert!(read.iter().eq(probes.keys()), "{read:?} of {probes:?}");
 }
 
 /// A build without the `probes` feature carries no probe for a tracer to attach to.

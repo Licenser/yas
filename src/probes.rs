@@ -1,7 +1,8 @@
 //! The engine's static probes, for tracers such as bpftrace, perf and gdb. Each probe is a `nop`
 //! where it is placed and a note in the binary telling a tracer where to attach and how to read
 //! its arguments. Each kind of work has a probe where it starts and one where it is done, so a
-//! trace draws as a lane of work per thread. Builds carry them with the `probes` feature.
+//! trace draws as a lane of work per thread; an event has one. Builds carry them with the `probes`
+//! feature.
 #![expect(
     clippy::inline_always,
     reason = "a probe belongs where it is called, not behind a call"
@@ -23,12 +24,14 @@ macro_rules! probe {
     }};
 }
 
-/// The probe asking whether a tracer is attached, in a build without the `probes` feature.
+/// A probe that reads its arguments only while a tracer is attached, and tells whether one is, in a
+/// build without the `probes` feature.
 #[cfg(not(feature = "probes"))]
 macro_rules! probe_lazy {
-    ($provider:ident, $name:ident $(,)?) => {
+    ($provider:ident, $name:ident $(, $arg:expr)* $(,)?) => {{
+        $(let _ = || $arg;)*
         false
-    };
+    }};
 }
 
 /// A conversation of `messages` messages becomes a prompt's tokens.
@@ -188,6 +191,38 @@ pub fn read_in_start(matrices: usize, bytes: usize) {
 #[inline(always)]
 pub fn read_in_done(bytes: usize) {
     probe!(yas, read_in_done, bytes);
+}
+
+/// Expert `back` of layer `layer`, kept on the GPU, goes back to memory, over the place there of
+/// expert `from` of its layer, which stays on the GPU.
+#[inline(always)]
+pub fn expert_back(layer: usize, back: usize, from: usize) {
+    probe!(yas, expert_back, layer, back, from);
+}
+
+/// Expert `expert` of layer `layer` goes to the GPU, over the copy of expert `old` of layer
+/// `old_layer`.
+#[inline(always)]
+pub fn expert_placed(layer: usize, expert: usize, old_layer: usize, old: usize) {
+    probe!(yas, expert_placed, layer, expert, old_layer, old);
+}
+
+/// Why an expert a pass missed gets no place on the GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// As many experts as a pass may add to are on their way.
+    Full = 0,
+    /// Every copy of its sizes on the GPU is as hot.
+    Hotter = 1,
+    /// A colder copy is there, and memory does not hold its expert yet.
+    Alone = 2,
+}
+
+/// `experts` experts a pass missed get no place on the GPU; `why` is asked while a tracer is
+/// attached.
+#[inline(always)]
+pub fn experts_refused(experts: usize, why: impl FnOnce() -> Refusal) {
+    probe_lazy!(yas, experts_refused, experts, why() as usize);
 }
 
 /// Whether a tracer wants the GPU's work timed, which it asks by attaching here; fires before

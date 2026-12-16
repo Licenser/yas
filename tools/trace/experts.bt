@@ -1,0 +1,46 @@
+#!/usr/bin/env bpftrace
+// How many of DeepSeek's experts change places between the GPU and memory, in all and a pass.
+// It needs a yas built with `--features probes`; stop it with Ctrl-C to see the counts:
+//   sudo bpftrace -q -p "$(pidof yas)" tools/trace/experts.bt
+
+usdt:*:yas:forward_start {
+    @passes += 1;
+}
+
+usdt:*:yas:expert_placed {
+    @placed += 1;
+}
+
+usdt:*:yas:expert_back {
+    @back += 1;
+}
+
+// By why: 0 enough on their way, 1 all on the GPU as hot, 2 a colder one not in memory yet.
+usdt:*:yas:experts_refused {
+    @refused[arg1] += arg0;
+}
+
+END {
+    $passes = @passes > 0 ? (uint64)@passes : 1;
+    $placed = (uint64)@placed;
+    $back = (uint64)@back;
+    $full = (uint64)@refused[0];
+    $hot = (uint64)@refused[1];
+    $alone = (uint64)@refused[2];
+    printf("%-42s %9s %9s\n", "", "in all", "a pass");
+    printf("%-42s %9llu\n", "passes", @passes);
+    printf("%-42s %9llu %6llu.%02llu\n", "placed on the GPU",
+        $placed, $placed / $passes, $placed * 100 / $passes % 100);
+    printf("%-42s %9llu %6llu.%02llu\n", "copied back to memory",
+        $back, $back / $passes, $back * 100 / $passes % 100);
+    printf("%-42s %9llu %6llu.%02llu\n", "refused: enough on their way",
+        $full, $full / $passes, $full * 100 / $passes % 100);
+    printf("%-42s %9llu %6llu.%02llu\n", "refused: all on the GPU as hot",
+        $hot, $hot / $passes, $hot * 100 / $passes % 100);
+    printf("%-42s %9llu %6llu.%02llu\n", "refused: a colder one not in memory yet",
+        $alone, $alone / $passes, $alone * 100 / $passes % 100);
+    clear(@passes);
+    clear(@placed);
+    clear(@back);
+    clear(@refused);
+}
