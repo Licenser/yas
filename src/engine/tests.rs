@@ -9,7 +9,7 @@ use crate::deepseek41::model::Model as DeepSeek;
 use crate::deepseek41::model::draft::{
     Breaker, DraftCounts, Drafter, Drafting, Due, Trial, Verify,
 };
-use crate::deepseek41::moe::{Picks, SINGLE};
+use crate::deepseek41::moe::{DECODED, Picks};
 use crate::deepseek41::profile::Profile;
 use crate::gguf;
 use crate::gpu::Bytes;
@@ -151,12 +151,13 @@ fn alone(model: &mut Model, prompt: Vec<TokenId>, most: u32) -> Vec<Event> {
     sent(events)
 }
 
-/// How many tokens each layer of `model` ran since its picks were last taken, a token fed alone
-/// counted as `SINGLE`; a token picks `used` experts.
+/// How many tokens each layer of `model` ran since its picks were last taken, in passes of a few
+/// tokens, whose picks count as `DECODED`; a token picks `used` experts.
 fn ran(model: &Model, used: usize) -> Vec<usize> {
     let layers = model.take_picks();
     let picked = |picks: &Vec<Picks>| picks.iter().map(|picks| picks.0 as usize).sum::<usize>();
-    layers.iter().map(|picks| picked(picks) / used).collect()
+    let each = used * DECODED.0 as usize;
+    layers.iter().map(|picks| picked(picks) / each).collect()
 }
 
 /// The engine tells what each answer came to, in turn: the prompt's tokens, how many of them the
@@ -282,7 +283,7 @@ fn a_prompt_that_extends_the_conversation_is_read_from_its_end() {
     let kept = TokenCount(6);
     assert_eq!(apart(sent(events)), (expected, Some(kept)));
     // Each prompt is read in one pass; the first answer feeds a token alone.
-    let read = first.len() + added.len() + SINGLE.0 as usize;
+    let read = first.len() + added.len() + 1;
     let config = tiny.config();
     assert_eq!(
         ran(&model, config.moe.used),
@@ -317,7 +318,7 @@ fn the_same_prompt_again_reads_nothing() {
         answers[0]
     );
     // The first job reads the prompt; it and the last feed a token of their answers.
-    let read = prompt().len() + 2 * SINGLE.0 as usize;
+    let read = prompt().len() + 2;
     let config = tiny.config();
     assert_eq!(
         ran(&model, config.moe.used),
@@ -345,7 +346,7 @@ fn a_prompt_with_another_last_message_is_read_from_the_prompt_before() {
     let kept = TokenCount(5);
     assert_eq!(apart(sent(events)), (expected, Some(kept)));
     // The edited prompt is read from the first one's end: the fed token and its message.
-    let read = first.len() + asked.len() + fed.len() + edit.len() + SINGLE.0 as usize;
+    let read = first.len() + asked.len() + fed.len() + edit.len() + 1;
     let config = tiny.config();
     assert_eq!(
         ran(&model, config.moe.used),

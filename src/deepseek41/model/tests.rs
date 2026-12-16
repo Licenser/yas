@@ -8,7 +8,7 @@ use crate::deepseek41::attention::key_bytes;
 use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::Loader;
-use crate::deepseek41::moe::{ExpertId, Picks, SINGLE};
+use crate::deepseek41::moe::{DECODED, ExpertId, Picks, STEP_TOKENS};
 use crate::deepseek41::profile::Profile;
 use crate::gguf::GgmlType;
 use crate::gpu::{Arena, Bytes, Gpu};
@@ -35,8 +35,8 @@ const WHOLE: TokenCount = TokenCount(64);
 
 /// How many picks a layer counts for each expert a token uses, in a pass it runs `tokens` of.
 fn counted(tokens: usize) -> usize {
-    if tokens == 1 {
-        SINGLE.0 as usize
+    if tokens <= STEP_TOKENS {
+        tokens * DECODED.0 as usize
     } else {
         tokens
     }
@@ -331,14 +331,14 @@ fn want_of(model: &Model, tokens: &[TokenId]) -> Vec<f32> {
     tapped(model, tokens, &[1; TOKENS], Rows::Each, 1).1
 }
 
-/// The model hands out each layer's picks of each expert once, a single token's as `SINGLE` each.
+/// The model hands out each layer's picks of each expert once, a few tokens' as `DECODED` each.
 #[test]
 fn each_layers_picks_are_handed_out_once() {
     let tiny = Reference::open("tiny.gguf");
     let config = tiny.config();
     let readers = Readers::default();
     let model = Model::load(tiny.gguf(), config.clone(), &[], readers, WHOLE, None).unwrap();
-    let chunks = [5, 1, 1];
+    let chunks = [10, 1, 5, 1];
     logits(&model, &tokens(&Reference::open("model.gguf")), &chunks);
     let fed: usize = chunks.iter().copied().map(counted).sum();
     let picks = model.take_picks();
@@ -787,8 +787,8 @@ fn a_sequence_saved_to_the_host_goes_on_from_its_marks_as_one_that_stayed() {
     }
 }
 
-/// A model on the GPU counts each layer's picks of the tokens the layer runs: a single token's as
-/// `SINGLE` each, and of a longer pass those of the last tokens the layer reaches.
+/// A model on the GPU counts each layer's picks of the tokens the layer runs: a few tokens' as
+/// `DECODED` each, and of a longer pass those of the last tokens the layer reaches.
 #[test]
 fn a_model_on_the_gpu_counts_the_picks_of_the_tokens_each_layer_runs() {
     let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();

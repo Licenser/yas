@@ -41,8 +41,11 @@ pub struct Picked {
     pub tokens: Picks,
 }
 
-/// The picks a pick of a single token counts as: its experts off the GPUs run on the host.
-pub(crate) const SINGLE: Picks = Picks(16);
+/// The most tokens of a step, a token and its drafts; their experts off the GPUs run on the host.
+pub(crate) const STEP_TOKENS: usize = 8;
+
+/// The picks one in a pass of up to [`STEP_TOKENS`] counts as: its miss costs about as much as these.
+pub(crate) const DECODED: Picks = Picks(16);
 
 /// How many of a token's highest picks a bonus leaves as routed.
 const KEPT_PICKS: usize = 2;
@@ -1044,11 +1047,15 @@ impl<'a> Moe<'a> {
         self.cached[id.0].as_ref().map(|cached| cached.kernels.gpu)
     }
 
-    /// Every token's picks of `routes`, as [`picks`] lists them, each expert's counted: a single
-    /// token's as [`SINGLE`] picks each.
+    /// Every token's picks of `routes`, as [`picks`] lists them, each expert's counted: a step's as
+    /// [`DECODED`] picks each.
     fn counted(&self, routes: &[Vec<Choice>]) -> Vec<Pick> {
         let picks = picks(routes, self.experts.len());
-        let each = if routes.len() == 1 { SINGLE.0 } else { 1 };
+        let each = if routes.len() <= STEP_TOKENS {
+            DECODED.0
+        } else {
+            1
+        };
         for group in picks.chunk_by(|a, b| a.0 == b.0) {
             let picked = u32::try_from(group.len()).expect("a pass's tokens fit in u32");
             self.picked[group[0].0.0].fetch_add(each * picked, Ordering::Relaxed);

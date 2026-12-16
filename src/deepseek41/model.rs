@@ -16,8 +16,8 @@ use crate::deepseek41::hyper::{
 use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Columns, Kernels, PART_KEYS, PARTS_BYTES};
 use crate::deepseek41::load::{LoadError, Loader, Sublayer};
 use crate::deepseek41::moe::{
-    Early, Expert, ExpertBonus, ExpertId, Moe, MoveError, Picked, Picks, Prefetched, Spare,
-    Streamed, prefetch_layers,
+    Early, Expert, ExpertBonus, ExpertId, Moe, MoveError, Picked, Picks, Prefetched, STEP_TOKENS,
+    Spare, Streamed, prefetch_layers,
 };
 use crate::deepseek41::profile::Profile;
 use crate::gguf::Gguf;
@@ -614,7 +614,7 @@ const PREFETCH_TOKENS: usize = 1024;
 
 /// Passes of up to this many tokens run untracked, through graphs and with the crew awake: a single
 /// token's, and a step's with its drafts.
-const UNTRACKED_TOKENS: usize = 8;
+const UNTRACKED_TOKENS: usize = STEP_TOKENS;
 
 /// The share of a layer's streamed experts copied ahead of it, the hottest by the profile; the
 /// others its routes pick are copied once they are known.
