@@ -74,7 +74,7 @@ export class Server {
       const choice = chunk.choices?.[0];
       if (choice?.delta?.content) yield { text: choice.delta.content };
       if (choice?.finish_reason) yield { finish: choice.finish_reason };
-      if (chunk.usage) yield { usage: chunk.usage };
+      if (chunk.usage) yield { usage: chunk.usage, timings: chunk.timings };
     }
   }
 }

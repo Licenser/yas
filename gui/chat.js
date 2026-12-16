@@ -86,13 +86,20 @@ async function draw(answer, text) {
 }
 
 // What an answer took and how it ended, for the line under it.
-function figures(usage, finish) {
+function figures(usage, timings, finish) {
   const count = (tokens) => tokens.toLocaleString("en");
   const parts = [];
+  const pace = (name, speed) => {
+    if (speed === undefined) return;
+    const rate = speed.toLocaleString("en", { maximumFractionDigits: speed < 100 ? 1 : 0 });
+    parts.push(`${name} ${rate} tok/s`);
+  };
   if (usage) {
     const kept = usage.prompt_tokens_details?.cached_tokens ?? 0;
     parts.push(`${count(usage.prompt_tokens)} prompt tokens, ${count(kept)} of them kept`);
+    pace("prefill", timings?.prompt_per_second);
     parts.push(`${count(usage.completion_tokens)} answer tokens`);
+    pace("decode", timings?.predicted_per_second);
   }
   if (finish === "length") parts.push("cut at the token limit");
   else if (finish && finish !== "stop") parts.push(finish);
@@ -129,12 +136,13 @@ async function ask() {
   busy(true);
   const drawing = draw(answer, answered.text);
   let usage = null;
+  let timings = null;
   let finish = null;
   try {
     for await (const event of server.answer(talk, control.signal)) {
       if (event.text) answer.content += event.text;
       if (event.finish) finish = event.finish;
-      if (event.usage) usage = event.usage;
+      if (event.usage) ({ usage, timings } = event);
     }
   } catch (error) {
     if (control.signal.aborted) finish = "stopped";
@@ -147,7 +155,7 @@ async function ask() {
 
   if (answer.content) {
     talk.push({ role: "assistant", content: answer.content });
-    answered.meta.textContent = figures(usage, finish);
+    answered.meta.textContent = figures(usage, timings, finish);
   } else {
     // An unanswered message goes back to the entry, so the conversation holds what was answered.
     talk.pop();
