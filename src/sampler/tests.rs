@@ -1,4 +1,4 @@
-use super::{CUT, Sampler, greedy, heavy_floor, light_weight, pick};
+use super::{CUT, Sampler, Settings, greedy, heavy_floor, light_weight, pick};
 use crate::openai::{Seed, Temperature, TopP};
 use crate::tokens::TokenId;
 use proptest::collection::vec;
@@ -6,11 +6,11 @@ use proptest::prelude::*;
 use proptest::sample::{Index, select};
 
 fn sampler(temperature: f32, top_p: f32, seed: i64) -> Sampler {
-    Sampler::new(
-        Temperature::try_from(temperature).unwrap(),
-        TopP::try_from(top_p).unwrap(),
-        Some(Seed(seed)),
-    )
+    Sampler::new(Settings {
+        temperature: Temperature::try_from(temperature).unwrap(),
+        top_p: TopP::try_from(top_p).unwrap(),
+        seed: Some(Seed(seed)),
+    })
 }
 
 fn id(index: usize) -> TokenId {

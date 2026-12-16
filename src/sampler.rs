@@ -1,7 +1,7 @@
 //! Picks the next token from a model's logits: the likeliest at temperature 0, else a draw from
 //! the tempered softmax, cut to the top-p nucleus.
 
-use crate::openai::{Seed, Temperature, TopP};
+use crate::openai::{ChatCompletionRequest, Seed, Temperature, TopP};
 use crate::tokens::TokenId;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -22,6 +22,26 @@ fn light_weight() -> f64 {
     (-f64::from(CUT)).exp() * 1.000_001
 }
 
+/// How the tokens of an answer are picked.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Settings {
+    pub temperature: Temperature,
+    pub top_p: TopP,
+    /// The sequence the draws follow, a fresh one without it.
+    pub seed: Option<Seed>,
+}
+
+/// What a request asks for, OpenAI's defaults for the rest.
+impl From<&ChatCompletionRequest> for Settings {
+    fn from(request: &ChatCompletionRequest) -> Self {
+        Self {
+            temperature: request.temperature.unwrap_or_default(),
+            top_p: request.top_p.unwrap_or_default(),
+            seed: request.seed,
+        }
+    }
+}
+
 /// Draws tokens for one generation.
 pub struct Sampler {
     temperature: f32,
@@ -32,13 +52,13 @@ pub struct Sampler {
 }
 
 impl Sampler {
-    /// A sampler drawing from `seed`'s sequence, or from a fresh one without it.
+    /// A sampler that picks as `settings` say.
     #[must_use]
-    pub fn new(temperature: Temperature, top_p: TopP, seed: Option<Seed>) -> Self {
+    pub fn new(settings: Settings) -> Self {
         Self {
-            temperature: temperature.get(),
-            top_p: top_p.get(),
-            rng: seed.map_or_else(rand::make_rng, |seed| {
+            temperature: settings.temperature.get(),
+            top_p: settings.top_p.get(),
+            rng: settings.seed.map_or_else(rand::make_rng, |seed| {
                 StdRng::seed_from_u64(seed.0.cast_unsigned())
             }),
             candidates: Vec::new(),

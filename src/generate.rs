@@ -7,7 +7,7 @@ mod tests;
 use crate::engine::{Event, Job, Reply};
 use crate::openai::{FinishReason, Stop, Thinking};
 use crate::probes;
-use crate::sampler::Sampler;
+use crate::sampler::{Sampler, Settings};
 use crate::stop::{Passed, StopFilter};
 use crate::tokenizer::{Decoder, Tokenizer, TokenizerError};
 use crate::tokens::{TokenCount, TokenId};
@@ -57,11 +57,7 @@ pub fn answer(
     let generation = Generation {
         tokenizer,
         reply: &reply,
-        sampler: Sampler::new(
-            request.temperature.unwrap_or_default(),
-            request.top_p.unwrap_or_default(),
-            request.seed,
-        ),
+        sampler: Sampler::new(Settings::from(&request)),
         decoder: tokenizer.decoder(),
         reasoning,
         calls: syntax.map(|syntax| CallReader::new(syntax, request.tools())),
