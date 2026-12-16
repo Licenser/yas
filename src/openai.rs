@@ -87,6 +87,19 @@ pub struct TopLogprobs(u32);
 #[error("`top_logprobs` must be between 0 and 20, got {0}")]
 pub struct TooManyLogprobs(u32);
 
+/// The most tokens an answer's reasoning may take, 1 or more; -1 in a request for any number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "i64")]
+pub struct ReasoningBudget(Option<TokenCount>);
+
+/// A reasoning budget of no tokens, which servers read in different ways, or a negative one.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "`reasoning_budget_tokens` must be 1 or more, got {0}: leave it out for no limit, or set \
+     `chat_template_kwargs.enable_thinking` to false for no thinking"
+)]
+pub struct NoReasoningBudget(i64);
+
 /// A repetition penalty that is no number above 0.
 #[derive(Debug, thiserror::Error)]
 #[error("`repetition_penalty` must be a number above 0, got {0}")]
@@ -286,6 +299,30 @@ impl TopLogprobs {
     }
 }
 
+impl TryFrom<i64> for ReasoningBudget {
+    type Error = NoReasoningBudget;
+
+    fn try_from(count: i64) -> Result<Self, Self::Error> {
+        match count {
+            -1 => Ok(Self(None)),
+            // No context holds more tokens than `u32::MAX`.
+            1.. => {
+                let count = u32::try_from(count).unwrap_or(u32::MAX);
+                Ok(Self(Some(TokenCount(count))))
+            }
+            _ => Err(NoReasoningBudget(count)),
+        }
+    }
+}
+
+impl ReasoningBudget {
+    /// The number of tokens, when there is a limit.
+    #[must_use]
+    pub fn get(self) -> Option<TokenCount> {
+        self.0
+    }
+}
+
 /// The body of `POST /v1/chat/completions`. yas answers with the model it has loaded, whichever
 /// the request names.
 #[derive(Debug, Deserialize)]
@@ -310,6 +347,9 @@ pub struct ChatCompletionRequest {
     pub stop: Option<Stop>,
     pub seed: Option<Seed>,
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Also read under llama.cpp's older name for it and vLLM's.
+    #[serde(alias = "thinking_budget_tokens", alias = "thinking_token_budget")]
+    pub reasoning_budget_tokens: Option<ReasoningBudget>,
     pub chat_template_kwargs: Option<TemplateKwargs>,
     tools: Option<Vec<Tool>>,
     tool_choice: Option<ToolChoice>,

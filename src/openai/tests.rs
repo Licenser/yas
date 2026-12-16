@@ -3,8 +3,9 @@ use super::{
     Choice, ChoiceIndex, ChunkChoice, CompletionId, Content, ContentPart, Delta, ErrorBody,
     ErrorKind, ErrorResponse, FinishReason, FrequencyPenalty, Function, FunctionCall, LogitBias,
     Logprob, Logprobs, Message, MinP, Model, ModelId, ModelList, PresencePenalty, Reasoning,
-    ReasoningEffort, RepetitionPenalty, Role, Seed, Stop, StreamOptions, Temperature, Thinking,
-    TokenLogprob, Tool, ToolCall, ToolCallId, TopK, TopLogprobs, TopP, UnixSeconds, Usage,
+    ReasoningBudget, ReasoningEffort, RepetitionPenalty, Role, Seed, Stop, StreamOptions,
+    Temperature, Thinking, TokenLogprob, Tool, ToolCall, ToolCallId, TopK, TopLogprobs, TopP,
+    UnixSeconds, Usage,
 };
 use crate::tokens::{TokenCount, TokenId};
 use proptest::collection::{hash_map, vec};
@@ -277,6 +278,41 @@ fn an_effort_turns_thinking_on_where_no_switch_decides() {
     }
     let refused = asked("extreme", &json!(null)).unwrap_err().to_string();
     assert!(refused.contains("extreme"), "{refused}");
+}
+
+/// The limit of the reasoning is read under every name servers have for it, and does not have the
+/// model think. No field, null and -1 leave the reasoning without one.
+#[test]
+fn a_reasoning_budget_is_read_under_every_name() {
+    let asked = |name: &str, budget: Value| {
+        let mut body = json!({"messages": []});
+        body[name] = budget;
+        serde_json::from_value::<ChatCompletionRequest>(body)
+    };
+    for name in [
+        "reasoning_budget_tokens",
+        "thinking_budget_tokens",
+        "thinking_token_budget",
+    ] {
+        for (budget, most) in [
+            (json!(1), Some(1)),
+            (json!(4096), Some(4096)),
+            (json!(i64::MAX), Some(u32::MAX)),
+            (json!(-1), None),
+            (json!(null), None),
+        ] {
+            let request = asked(name, budget).unwrap();
+            let read = (request.reasoning_budget_tokens).and_then(ReasoningBudget::get);
+            assert_eq!(read, most.map(TokenCount), "{name}");
+            assert_eq!(request.thinking(), Thinking::Off, "{name}");
+            assert!(request.unread().is_empty(), "{name}");
+        }
+        for budget in [0, -2, i64::MIN] {
+            let refused = asked(name, json!(budget)).unwrap_err().to_string();
+            assert!(refused.contains("`reasoning_budget_tokens`"), "{refused}");
+            assert!(refused.contains("enable_thinking"), "{refused}");
+        }
+    }
 }
 
 /// A field yas does not read is told by its name, unless it is null or the model's.

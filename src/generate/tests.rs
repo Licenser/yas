@@ -383,6 +383,33 @@ fn an_effort_asks_for_reasoning() {
     }
 }
 
+/// A character the limit cuts is told as U+FFFD, and the answer's text begins after it.
+#[test]
+fn a_limit_within_a_character_leaves_the_reasoning_valid_text() {
+    let character = ids("龦");
+    let script = [ids("Hello"), character.clone(), ids("world")].concat();
+    let most = ids("Hello").len() + character.len() - 1;
+    let asked = json!({"reasoning_effort": "high", "reasoning_budget_tokens": most});
+    let run = run(&asked, &script, 100, true);
+    assert_eq!(run.reasoning(), "Hello\u{FFFD}");
+    assert_eq!(run.text(), "world");
+}
+
+/// The penalties weigh the `</think>` of a limit as one the model picked: where it would pick that
+/// again, another token is likelier.
+#[test]
+fn the_end_a_limit_puts_in_is_penalized() {
+    let end = reasoning_end();
+    let asked = json!({
+        "reasoning_effort": "high",
+        "reasoning_budget_tokens": 1,
+        "presence_penalty": 2,
+        "max_tokens": 4,
+    });
+    let run = run(&asked, &[3, 3, end, 3], 100, true);
+    assert_eq!(run.fed[1..], [3, end, 0].map(|token| vec![TokenId(token)]));
+}
+
 /// The tokens told are those of the text: none of the reasoning's, nor the one that ends it.
 #[test]
 fn reasoning_is_not_scored() {
@@ -500,6 +527,36 @@ proptest! {
         let plain = run(&json!({"max_tokens": limit}), &script, 1000, true);
         prop_assert_eq!(plain.reasoning(), "");
         prop_assert_eq!(plain.text(), decoded(&words));
+    }
+
+    /// A limit puts `</think>` where the reasoning would go on past it, or the answer end in it:
+    /// what is sent, fed and counted is what a model that picks it there gets. A reasoning that
+    /// ends by itself within the limit is left as it is, and so is an answer without one.
+    #[test]
+    fn a_limit_ends_the_reasoning_where_it_is_reached(
+        thought in vec(prop_oneof![9 => 2..738_u32, 1 => Just(EOS)], 0..8),
+        said in vec(2..738_u32, 0..8),
+        most in 1..10_usize,
+        limit in 0..20_usize,
+    ) {
+        let end = reasoning_end();
+        let script = [thought, vec![end], said, vec![EOS]].concat();
+        let ends = script.iter().position(|token| [end, EOS].contains(token)).unwrap();
+        let mut ending = script.clone();
+        if most <= ends {
+            ending[most] = end;
+        }
+        let thinking = json!({"enable_thinking": true});
+        let mut asked = json!({"max_tokens": limit, "chat_template_kwargs": thinking});
+        let natural = run(&asked, &ending, 1000, true);
+        asked["reasoning_budget_tokens"] = json!(most);
+        let limited = run(&asked, &script, 1000, true);
+        prop_assert_eq!(limited.events, natural.events);
+        prop_assert_eq!(limited.fed, natural.fed);
+
+        let plain = run(&json!({"max_tokens": limit}), &script, 1000, true);
+        let unused = json!({"max_tokens": limit, "reasoning_budget_tokens": most});
+        prop_assert_eq!(run(&unused, &script, 1000, true).events, plain.events);
     }
 
     /// Log probabilities change nothing else about an answer, and each piece of it comes with the

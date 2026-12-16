@@ -6,7 +6,7 @@ mod tests;
 
 use crate::engine::{Event, Job, Reply};
 use crate::logprobs::Scores;
-use crate::openai::{FinishReason, Stop, Thinking};
+use crate::openai::{FinishReason, ReasoningBudget, Stop, Thinking};
 use crate::probes;
 use crate::sampler::{Sampler, Settings};
 use crate::stop::{Passed, StopFilter};
@@ -61,6 +61,7 @@ pub fn answer(
         sampler: Sampler::new(Settings::from(&request), &prompt),
         decoder: tokenizer.decoder(),
         reasoning,
+        budget: (request.reasoning_budget_tokens).and_then(ReasoningBudget::get),
         calls: syntax.map(|syntax| CallReader::new(syntax, request.tools())),
         called: false,
         filter: StopFilter::new(stop),
@@ -209,6 +210,8 @@ struct Generation<'a> {
     decoder: Decoder<'a>,
     /// The token that ends the answer's reasoning, while the answer is still in it.
     reasoning: Option<TokenId>,
+    /// The most tokens the reasoning may take before that one.
+    budget: Option<TokenCount>,
     /// Finds the calls in the answer's text, when the request offers tools.
     calls: Option<CallReader<'a>>,
     /// Whether the answer has called a tool.
@@ -240,7 +243,13 @@ impl Generation<'_> {
             let scoring = self.scores.is_some() && self.reasoning.is_none();
             let own = scoring.then(|| logits.clone());
             probes::sample_start();
-            let token = self.sampler.sample(&mut logits);
+            let token = match self.overdue() {
+                Some(end) => {
+                    self.sampler.take(end);
+                    end
+                }
+                None => self.sampler.sample(&mut logits),
+            };
             probes::sample_done(token);
             self.completion.0 += 1;
             if token == self.tokenizer.eos() {
@@ -267,6 +276,13 @@ impl Generation<'_> {
             fed.clear();
             fed.push(token);
         }
+    }
+
+    /// The token that ends the reasoning, when the reasoning has taken its budget without it.
+    fn overdue(&self) -> Option<TokenId> {
+        // An answer begins with its reasoning, so all its tokens so far are the reasoning's.
+        self.reasoning
+            .filter(|_| self.budget == Some(self.completion))
     }
 
     /// The parts of the answer that `piece` settles.

@@ -11,11 +11,13 @@ use crate::deepseek41::model::draft::{
 };
 use crate::deepseek41::moe::{Picks, SINGLE};
 use crate::deepseek41::profile::Profile;
+use crate::gguf;
 use crate::gpu::Bytes;
 use crate::model::Model;
 use crate::replay::greedy;
 use crate::stats::Measured;
-use crate::tokenizer::fixture::TOKENIZER;
+use crate::tokenizer::Tokenizer;
+use crate::tokenizer::fixture::{TOKENIZER, metadata};
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::plan::Readers;
 use proptest::collection::vec;
@@ -965,6 +967,66 @@ fn a_penalized_answer_is_the_same_with_drafts() {
     assert!(read > 0, "drafts read");
     assert_eq!(with_drafts, alone);
     assert_ne!(answered(None, &json!({})).1, alone);
+}
+
+/// `</think>` in [`thinker`]'s vocabulary.
+const END: TokenId = TokenId(40);
+
+/// The fixture's tokenizer with `</think>` at [`END`], which the tiny model's vocabulary holds.
+fn thinker() -> Tokenizer {
+    let metadata = metadata(|pairs| {
+        for (key, value) in pairs {
+            if let (
+                "tokenizer.ggml.tokens" | "tokenizer.ggml.token_type",
+                gguf::Value::Array(tokens),
+            ) = (*key, value)
+            {
+                tokens.swap(END.0 as usize, ANSWERING.0 as usize);
+            }
+        }
+    });
+    Tokenizer::from_metadata(&metadata).unwrap()
+}
+
+/// The token a limit ends the reasoning with stands where the pick would: the drafts read past it
+/// are dropped, and the answer is the one without drafts.
+#[test]
+fn a_limit_ends_the_reasoning_with_drafts_as_without() {
+    let (tiny, draft) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
+    let mut model = host(&tiny);
+    let drafter = spark(&tiny, &draft, &model);
+    let tokenizer = thinker();
+    let prompt = ids(&[2, 3, 4, 5, 6]);
+    let mut answered = |drafts, most: usize| {
+        // The biases keep the model from ending its reasoning or its answer itself.
+        let extra = json!({
+            "chat_template_kwargs": {"enable_thinking": true},
+            "reasoning_budget_tokens": most,
+            "logit_bias": {"1": -100, "40": -100},
+        });
+        let mut conversation = Conversation::new(&model, drafts, None);
+        let (job, _events) = asking_for(prompt.clone(), 16, &extra);
+        answer(
+            job,
+            &mut model,
+            &mut conversation,
+            &mut Idle::default(),
+            &tokenizer,
+            CONTEXT,
+            None,
+            None,
+        );
+        (conversation.counts(), conversation.read)
+    };
+    for most in [1, 3] {
+        let (_, alone) = answered(None, most);
+        let ends = alone.iter().position(|&token| token == END);
+        assert_eq!(ends, Some(prompt.len() + most), "{alone:?}");
+        let drafting = Drafting::new(&drafter, Verify::Fixed(3), CONTEXT);
+        let (counts, with_drafts) = answered(Some((&drafter, drafting)), most);
+        assert!(counts.kept < counts.drafted, "drafts dropped: {counts:?}");
+        assert_eq!(with_drafts, alone, "a limit of {most}");
+    }
 }
 
 /// A prompt that parts within the prompt before it shows whether the conversation's prompts hold

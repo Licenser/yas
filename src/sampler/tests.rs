@@ -383,6 +383,33 @@ fn infinite_logits_fall_back_to_the_likeliest_token() {
 }
 
 proptest! {
+    /// A token taken in place of a pick leaves the sampler as its pick does: each token after it
+    /// is the same, by the draws and by the penalties.
+    #[test]
+    fn a_taken_token_counts_as_a_pick(
+        rows in vec(vec(-4.0_f32..4.0, 12), 2..12),
+        temperature in prop_oneof![Just(0.0_f32), 0.5_f32..=2.0],
+        seed in any::<i64>(),
+        at in any::<Index>(),
+    ) {
+        let settings = Settings {
+            temperature: Temperature::try_from(temperature).unwrap(),
+            seed: Some(Seed(seed)),
+            ..penalized(0.5, 0.5, 1.5)
+        };
+        let mut picking = Sampler::new(settings.clone(), &[]);
+        let mut taking = Sampler::new(settings, &[]);
+        let at = at.index(rows.len());
+        for (place, row) in rows.iter().enumerate() {
+            let picked = picking.sample(&mut row.clone());
+            if place == at {
+                taking.take(picked);
+            } else {
+                prop_assert_eq!(taking.sample(&mut row.clone()), picked, "{}", place);
+            }
+        }
+    }
+
     /// At temperature 0 the likeliest token wins, the lowest id among equals.
     #[test]
     fn zero_temperature_picks_the_likeliest_token(logits in logits(), top_p in 0.0_f32..=1.0) {

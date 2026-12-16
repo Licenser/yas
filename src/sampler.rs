@@ -177,6 +177,17 @@ impl Sampler {
         token
     }
 
+    /// Takes `token` as the answer's next in place of a pick. The number a pick draws is passed
+    /// over, so the tokens after it are picked as after a `token` that was drawn.
+    pub fn take(&mut self, token: TokenId) {
+        if self.temperature > 0.0 {
+            let _: f64 = self.rng.random();
+        }
+        if let Some(penalties) = &mut self.penalties {
+            penalties.count(token);
+        }
+    }
+
     /// The token picked by weighed `logits`.
     fn draw(&mut self, logits: &[f32]) -> TokenId {
         if self.temperature <= 0.0 {
