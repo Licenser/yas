@@ -30,6 +30,10 @@ use std::{io, mem, ptr};
 #[serde(transparent)]
 pub struct ExpertId(pub usize);
 
+/// A place experts lie in: the cards in the order of `--gpu`, then the host's memory as the last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PlaceId(pub usize);
+
 /// How often an expert was picked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Picks(pub u32);

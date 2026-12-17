@@ -471,9 +471,7 @@ impl Loading {
                 let board = self.board;
                 let place = |model: &Model| {
                     board.gpus(memory(&gpus));
-                    if let Model::DeepSeek(model) = model {
-                        board.placement(Placement::of(model, &gpus));
-                    }
+                    board.placement(Placement::of(model, &gpus));
                 };
                 place(&model);
                 let holding = Holding {

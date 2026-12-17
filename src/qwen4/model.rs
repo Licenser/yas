@@ -4,7 +4,7 @@
 use crate::delta::{Delta, DeltaState, DeltaSteps, DeltaWeights, SavedDelta};
 use crate::experts::placement::{Cut, placement, plan_dense, plan_experts};
 use crate::experts::profile::Profile;
-use crate::experts::{self, ExpertId};
+use crate::experts::{self, ExpertId, PlaceId};
 use crate::gguf::Gguf;
 use crate::gpu::{
     self, Arena, Buffer, Bytes, Gpu, GpuError, GpuMatrix, Graph, Tokens, int8_row_bytes,
@@ -773,6 +773,19 @@ impl<'a> Model<'a> {
     #[must_use]
     pub fn picked(&self) -> Vec<Vec<f64>> {
         self.parted().map(experts::Moe::picked).collect()
+    }
+
+    /// Where each expert of each layer lies, as [`Model::take_picks`] counts them: on the GPU, the
+    /// first place, or on the `host`.
+    #[must_use]
+    pub fn places(&self, host: PlaceId) -> Vec<Vec<PlaceId>> {
+        let place = |on| if on { PlaceId(0) } else { host };
+        self.parted()
+            .map(|experts| {
+                let ids = (0..self.config.moe.experts).map(ExpertId);
+                ids.map(|id| place(experts.is_on(self.gpu, id))).collect()
+            })
+            .collect()
     }
 
     /// Every matrix but the experts'.

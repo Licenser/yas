@@ -1,8 +1,9 @@
 //! The models the engine serves, each behind the same calls.
 
 use crate::deepseek41;
-use crate::experts::Picks;
-use crate::gpu::{Bytes, GpuError};
+use crate::deepseek41::model::Place;
+use crate::experts::{Picks, PlaceId};
+use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::qwen4;
 use crate::tokens::{Position, TokenCount, TokenId};
 
@@ -218,6 +219,36 @@ impl Model<'_> {
         match self {
             Self::DeepSeek(model) => model.picked(),
             Self::Qwen4(model) => model.picked(),
+        }
+    }
+
+    /// Where a single token runs the experts of each layer whose picks the model counts; `gpus` are
+    /// those it was loaded on.
+    #[must_use]
+    pub fn places(&self, gpus: &[Gpu]) -> Vec<Vec<PlaceId>> {
+        let host = PlaceId(gpus.len());
+        match self {
+            Self::DeepSeek(model) => {
+                let place = |place: &Place| match place {
+                    Place::Gpu => PlaceId(0),
+                    Place::Cache(gpu) => PlaceId(*gpu),
+                    Place::Host => host,
+                };
+                let layers = model.places(gpus);
+                (layers.iter())
+                    .map(|layer| layer.iter().map(place).collect())
+                    .collect()
+            }
+            Self::Qwen4(model) => model.places(host),
+        }
+    }
+
+    /// Each layer's experts' shares of its picks by the profile that places them, with one.
+    #[must_use]
+    pub fn shares(&self) -> Option<Vec<Vec<f64>>> {
+        match self {
+            Self::DeepSeek(model) => model.shares().map(<[_]>::to_vec),
+            Self::Qwen4(_) => None,
         }
     }
 }

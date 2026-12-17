@@ -30,12 +30,6 @@ const percent = (ppm) => `${(ppm / 1e4).toLocaleString("en", { maximumSignifican
 const tenths = (ppm) => `${(ppm / 1e4).toFixed(1)}%`;
 const stepOf = (ppm) => STEPS.findLastIndex((least) => ppm >= least) + 1;
 
-// The name of a section's place.
-function named({ place, gpu }) {
-  const on = { gpu: "", cache: " · cache" }[place];
-  return on === undefined ? "Host" : `GPU ${gpu}${on}`;
-}
-
 // Where `count` sections lie across `wide` pixels: side by side, each as wide as its most
 // experts in a layer of `layers` at one width a cell, and no narrower than its name. They take
 // more than `wide` where a cell would be thinner than the thinnest.
@@ -113,7 +107,7 @@ export function heatmap(figure, choose) {
 
   // Draws `experts`, or that there are none yet.
   function draw(experts) {
-    const { sections = [], layers = [], heats = [], heat } = experts ?? {};
+    const { places: sections = [], layers = [], heats = [], heat } = experts ?? {};
     const { cell, starts, width } = lay(layers, sections.length, plot.clientWidth);
     const height = HEAD + Math.max(layers.length * PITCH, 60) + 4;
     picture.setAttribute("width", width);
@@ -150,7 +144,7 @@ export function heatmap(figure, choose) {
       drawn.length ? [svg("path", `heat__cells heat__step--${step}`, { d: drawn.join("") })] : [],
     );
     sections.forEach((section, at) => {
-      parts.push(label("heat__name", starts[at], 9, named(section), "start"));
+      parts.push(label("heat__name", starts[at], 9, section.name, "start"));
       const held = `${whole(section.experts)} experts`;
       parts.push(label("chart__tick", starts[at], 25, held, "start"));
       const picks = `${tenths(section.share_ppm)} of picks`;
@@ -164,7 +158,7 @@ export function heatmap(figure, choose) {
     picture.replaceChildren(...parts, mark);
     const told = sections.map(
       (section) =>
-        `${named(section)} ${whole(section.experts)} experts with ` +
+        `${section.name} ${whole(section.experts)} experts with ` +
         `${tenths(section.share_ppm)} of picks`,
     );
     const by = `Experts by place and by ${HEATS[heat]}`;
@@ -201,7 +195,7 @@ export function heatmap(figure, choose) {
       return made;
     };
     const cell = (experts, share) => `${whole(experts)} · ${tenths(share)}`;
-    names.replaceChildren(line("th", ["Layer", ...sections.map(named)]));
+    names.replaceChildren(line("th", ["Layer", ...sections.map(({ name }) => name)]));
     const all = sections.map((section) => cell(section.experts, section.share_ppm));
     const each = layers.map((layer, row) =>
       line("td", [row, ...layer.map((held) => cell(held.experts.length, held.share_ppm))]),
@@ -222,7 +216,7 @@ export function heatmap(figure, choose) {
     mark.setAttribute("width", hundredth(wide));
     mark.setAttribute("visibility", "visible");
     tipValue.textContent = `${percent(shares[at.index])} of the layer's picks`;
-    const where = `${at.index + 1} of ${whole(experts.length)} in ${named(sections[at.section])}`;
+    const where = `${at.index + 1} of ${whole(experts.length)} in ${sections[at.section].name}`;
     tipLabel.textContent = `layer ${at.row} · expert ${experts[at.index]} · ${where}`;
     tip.hidden = false;
     // The readout stands on the side of the cell that has the room, under its row or over it.

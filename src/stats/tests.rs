@@ -3,8 +3,7 @@ use super::{
     Board, GpuMemory, Heat, Measured, PartsPerMillion, Placement, RECENT, Stretch, Telling,
     UnixMillis, field,
 };
-use crate::deepseek41::model::Place;
-use crate::experts::ExpertId;
+use crate::experts::{ExpertId, PlaceId};
 use crate::gpu::Bytes;
 use crate::openai::FinishReason;
 use crate::tokens::TokenCount;
@@ -207,9 +206,9 @@ fn the_host_tells_the_memory_the_process_holds() {
 }
 
 /// The experts of each layer lie in the section of the place a single token runs them in, the
-/// hottest by the placing profile first: the first GPU, a cache GPU, the host.
-/// A section tells its GPU, its experts and the share of a layer's picks they take; the page
-/// reads all of it under these names.
+/// hottest by the placing profile first: the cards, in their order, and the host's memory.
+/// A section tells its place's kind and name, its experts and the share of a layer's picks they
+/// take; the page reads all of it under these names.
 #[test]
 fn experts_lie_in_their_places_sections_hottest_first() {
     let told = placement().experts(Telling(7), None);
@@ -217,10 +216,10 @@ fn experts_lie_in_their_places_sections_hottest_first() {
         "version": 7,
         "heat": "profile",
         "heats": ["profile", "session"],
-        "sections": [
-            {"place": "gpu", "gpu": 3, "experts": 4, "share_ppm": 325_000},
-            {"place": "cache", "gpu": 0, "experts": 1, "share_ppm": 200_000},
-            {"place": "host", "gpu": null, "experts": 3, "share_ppm": 475_000},
+        "places": [
+            {"kind": "card", "name": "GPU 3", "experts": 4, "share_ppm": 325_000},
+            {"kind": "card", "name": "GPU 0", "experts": 1, "share_ppm": 200_000},
+            {"kind": "memory", "name": "Host", "experts": 3, "share_ppm": 475_000},
         ],
         "layers": [
             [
@@ -244,7 +243,7 @@ fn experts_lie_in_their_places_sections_hottest_first() {
 fn the_sessions_heat_orders_experts_by_their_picks_since_the_load() {
     let told = serde_json::to_value(placement().experts(Telling(1), Some(Heat::Session))).unwrap();
     assert_eq!(told["heat"], "session");
-    let shares: Vec<&Value> = (told["sections"].as_array().unwrap().iter())
+    let shares: Vec<&Value> = (told["places"].as_array().unwrap().iter())
         .map(|section| &section["share_ppm"])
         .collect();
     assert_eq!(shares, [1_000_000, 0, 0]);
@@ -258,8 +257,8 @@ fn the_sessions_heat_orders_experts_by_their_picks_since_the_load() {
 #[test]
 fn a_model_without_a_profile_tells_the_sessions_heat() {
     let bare = Placement {
-        gpus: Vec::new(),
-        places: vec![vec![Place::Host; 3]],
+        cards: Vec::new(),
+        places: vec![vec![PlaceId(0); 3]],
         profile: None,
         session: vec![vec![0.5, 0.0, 0.5]],
     };
@@ -267,8 +266,9 @@ fn a_model_without_a_profile_tells_the_sessions_heat() {
         let told = serde_json::to_value(bare.experts(Telling(1), asked)).unwrap();
         assert_eq!(told["heat"], "session", "{asked:?}");
         assert_eq!(told["heats"], json!(["session"]), "{asked:?}");
-        let host = json!([{"place": "host", "gpu": null, "experts": 3, "share_ppm": 1_000_000}]);
-        assert_eq!(told["sections"], host, "{asked:?}");
+        let host =
+            json!([{"kind": "memory", "name": "Host", "experts": 3, "share_ppm": 1_000_000}]);
+        assert_eq!(told["places"], host, "{asked:?}");
         assert_eq!(
             told["layers"][0][0]["experts"],
             json!([0, 2, 1]),
@@ -282,12 +282,11 @@ fn a_model_without_a_profile_tells_the_sessions_heat() {
 #[test]
 fn the_board_gives_the_experts_it_was_told_last() {
     let board = Board::new();
-    let untold =
-        json!({"version": 0, "heat": "session", "heats": [], "sections": [], "layers": []});
+    let untold = json!({"version": 0, "heat": "session", "heats": [], "places": [], "layers": []});
     assert_eq!(serde_json::to_value(board.experts(None)).unwrap(), untold);
     assert_eq!(said(&board)["experts_version"], 0);
     let later = Placement {
-        places: vec![vec![Place::Host; 4]; 2],
+        places: vec![vec![PlaceId(2); 4]; 2],
         ..placement()
     };
     board.placement(placement());
@@ -296,20 +295,11 @@ fn the_board_gives_the_experts_it_was_told_last() {
     assert_eq!(board.experts(None), later.experts(Telling(2), None));
 }
 
-/// A place among the first GPU, two cache GPUs and the host.
-fn place() -> impl Strategy<Value = Place> {
-    prop_oneof![
-        Just(Place::Gpu),
-        Just(Place::Cache(1)),
-        Just(Place::Cache(2)),
-        Just(Place::Host),
-    ]
-}
-
-/// Layers of as many experts on three GPUs, each expert with a place and its picks by a profile
-/// and in the session, a layer's picks given as its experts' shares of them.
+/// Layers of as many experts on up to four cards and the host, each expert with a place and its
+/// picks by a profile and in the session, a layer's picks given as its experts' shares of them.
 fn placements() -> impl Strategy<Value = Placement> {
-    let shares = |picks: &Vec<(Place, u32, u32)>, of: fn(&(Place, u32, u32)) -> u32| {
+    type Lying = (PlaceId, u32, u32);
+    let shares = |picks: &Vec<Lying>, of: fn(&Lying) -> u32| {
         let total: f64 = picks.iter().map(|expert| f64::from(of(expert))).sum();
         let share = |expert| {
             if total > 0.0 {
@@ -321,11 +311,11 @@ fn placements() -> impl Strategy<Value = Placement> {
         picks.iter().map(share).collect::<Vec<f64>>()
     };
     // Few values of picks, so experts are often as hot as others, and layers without picks.
-    let layer = |experts| vec((place(), 0..4u32, 0..4u32), experts);
-    (1..12usize)
-        .prop_flat_map(move |experts| vec(layer(experts), 1..5))
-        .prop_map(move |layers| Placement {
-            gpus: vec![4, 0, 2],
+    let layer = |cards, experts| vec(((0..=cards).prop_map(PlaceId), 0..4u32, 0..4u32), experts);
+    (0..5usize, 1..12usize)
+        .prop_flat_map(move |(cards, experts)| (Just(cards), vec(layer(cards, experts), 1..5)))
+        .prop_map(move |(cards, layers)| Placement {
+            cards: (0..cards).rev().collect(),
             places: (layers.iter())
                 .map(|layer| layer.iter().map(|expert| expert.0).collect())
                 .collect(),
@@ -346,20 +336,20 @@ proptest! {
         let heat = if session { Heat::Session } else { Heat::Profile };
         let told = placement.experts(Telling(1), Some(heat));
         prop_assert_eq!(told.heat, heat);
-        let sections = [Place::Gpu, Place::Cache(1), Place::Cache(2), Place::Host];
+        let sections = placement.cards.len() + 1;
         let shares = if session { &placement.session } else { placement.profile.as_ref().unwrap() };
-        let mut counts = [0; 4];
+        let mut counts = vec![0; sections];
         let mut picked = 0;
         for ((rows, places), shares) in told.layers.iter().zip(&placement.places).zip(shares) {
-            prop_assert_eq!(rows.len(), sections.len());
+            prop_assert_eq!(rows.len(), sections);
             let mut seen = vec![0; places.len()];
             let mut sum = 0;
-            for ((row, section), count) in rows.iter().zip(sections).zip(&mut counts) {
+            for ((row, place), count) in rows.iter().zip((0..).map(PlaceId)).zip(&mut counts) {
                 prop_assert_eq!(row.experts.len(), row.shares.len());
                 *count += row.experts.len();
                 for (id, share) in row.experts.iter().zip(&row.shares) {
                     seen[id.0] += 1;
-                    prop_assert_eq!(places[id.0], section);
+                    prop_assert_eq!(places[id.0], place);
                     prop_assert_eq!(*share, PartsPerMillion::of(shares[id.0]));
                 }
                 let rank = |id: &ExpertId| (Reverse(shares[id.0]), id.0);
@@ -378,9 +368,9 @@ proptest! {
             let near = if whole { 1_000_000 } else { 0 };
             prop_assert!(sum.abs_diff(near) <= 5, "a layer's sections share {sum}");
         }
-        let held: Vec<usize> = told.sections.iter().map(|section| section.experts.0).collect();
-        prop_assert_eq!(held, counts.to_vec());
-        let shared: u32 = told.sections.iter().map(|section| section.share.0).sum();
+        let held: Vec<usize> = told.places.iter().map(|section| section.experts.0).collect();
+        prop_assert_eq!(held, counts);
+        let shared: u32 = told.places.iter().map(|section| section.share.0).sum();
         let near = if picked > 0 { 1_000_000 } else { 0 };
         prop_assert!(shared.abs_diff(near) <= 5, "the sections share {shared}");
     }
