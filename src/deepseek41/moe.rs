@@ -808,13 +808,29 @@ impl Weighed {
 }
 
 /// The rows of a chunk's tokens that the host's experts read, fetched from the GPU.
-struct OnHost {
-    rows: Vec<f32>,
+struct OnHost<'g> {
+    rows: HostRows<'g>,
     /// The tokens the rows are of, in order, here and on the GPU; every token when none.
     listed: Option<(Vec<u32>, Buffer<u32>)>,
 }
 
-impl OnHost {
+/// Rows on the host: a few tokens' where the GPU's copy put them, a chunk's in memory of their own.
+enum HostRows<'g> {
+    Landed(Download<'g, f32>),
+    Copied(Vec<f32>),
+}
+
+impl HostRows<'_> {
+    /// The rows, once they are on the host.
+    fn read(&self) -> Result<&[f32], GpuError> {
+        match self {
+            Self::Landed(rows) => rows.read(),
+            Self::Copied(rows) => Ok(rows),
+        }
+    }
+}
+
+impl OnHost<'_> {
     /// The rows of `x`, `dim` floats each, of the tokens `groups` pick, from the GPU of `kernels`.
     fn fetched(
         kernels: &Kernels,
@@ -829,14 +845,14 @@ impl OnHost {
         listed.dedup();
         if listed.len() == x.len() / dim {
             return Ok(Self {
-                rows: gpu.download(x)?,
+                rows: HostRows::Copied(gpu.download(x)?),
                 listed: None,
             });
         }
         let on_gpu = gpu.upload(&listed)?;
         let rows = gpu.download(&*kernels.rows.gather_rows(x, &on_gpu.slice(..), dim)?)?;
         Ok(Self {
-            rows,
+            rows: HostRows::Copied(rows),
             listed: Some((listed, on_gpu)),
         })
     }
@@ -1440,7 +1456,7 @@ impl<'a> Moe<'a> {
         let on_host = match row {
             _ if elsewhere.is_empty() => None,
             Some(row) => Some(OnHost {
-                rows: row.values()?,
+                rows: HostRows::Landed(row),
                 listed: None,
             }),
             None => Some(OnHost::fetched(kernels, floats, dim, &elsewhere)?),
@@ -1483,10 +1499,10 @@ impl<'a> Moe<'a> {
         let Some(on_host) = on_host else {
             return Ok((on_gpu()?, picked));
         };
-        let mut sums = vec![0.0; on_host.rows.len()];
+        let mut sums = vec![0.0; on_host.rows.read()?.len()];
         let mut out = self.add_routed(
             elsewhere.into_iter(),
-            &on_host.rows,
+            on_host.rows.read()?,
             |t| on_host.row(t),
             &mut sums,
             on_gpu,

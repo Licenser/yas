@@ -947,6 +947,18 @@ pub struct Download<'g, T> {
 }
 
 impl<T: DeviceRepr> Download<'_, T> {
+    /// The values where their copy lies, once it is done.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the copy fails.
+    pub fn read(&self) -> Result<&[T], GpuError> {
+        self.done.synchronize()?;
+        let bytes = &self.memory.as_slice()?[..self.len * size_of::<T>()];
+        // SAFETY: the copy wrote `len` values there, and page-locked memory starts at a page.
+        Ok(unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast(), self.len) })
+    }
+
     /// The values, once their copy is done.
     ///
     /// # Errors
