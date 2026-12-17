@@ -1,0 +1,159 @@
+//! Room in GPU memory for the matrices of one expert, which another expert's may take over.
+
+#[cfg(test)]
+mod tests;
+
+use crate::gpu::{Bytes, CopyMemory, Gpu, GpuError, GpuMatrix, MATRIX_ALIGN, timed_on};
+use crate::matrix::Matrix;
+use cudarc::driver::{CudaSlice, DevicePtr, result};
+use std::fmt;
+use std::ops::Range;
+use std::sync::Arc;
+
+/// A range of an allocation of GPU memory, for matrices back to back, each at a multiple of
+/// [`MATRIX_ALIGN`], as copies of neighbours in memory lie.
+#[derive(Clone)]
+pub struct Slot {
+    memory: Arc<CudaSlice<u8>>,
+    at: Range<usize>,
+}
+
+impl Slot {
+    /// The bytes matrices of `sizes` take of a slot.
+    #[must_use]
+    pub fn span<const N: usize>(sizes: [Bytes; N]) -> Bytes {
+        Bytes(
+            (sizes.iter())
+                .map(|size| size.0.next_multiple_of(MATRIX_ALIGN))
+                .sum(),
+        )
+    }
+
+    /// The slot `matrices` fill, which lie back to back in one allocation.
+    ///
+    /// # Panics
+    ///
+    /// When they lie apart.
+    #[must_use]
+    pub fn of<const N: usize>(matrices: [&GpuMatrix; N]) -> Self {
+        let memory = &matrices[0].memory;
+        let start = matrices[0].at.start;
+        let end = matrices.iter().fold(start, |end, matrix| {
+            let follows = Arc::ptr_eq(&matrix.memory, memory) && matrix.at.start == end;
+            assert!(follows, "matrices back to back");
+            matrix.at.end.next_multiple_of(MATRIX_ALIGN)
+        });
+        Self {
+            memory: Arc::clone(memory),
+            at: start..end,
+        }
+    }
+
+    /// The bytes matrices in it may take.
+    #[must_use]
+    pub fn size(&self) -> Bytes {
+        Bytes(self.at.len())
+    }
+
+    /// `matrices` in it as they will be once their bytes are written there.
+    ///
+    /// # Errors
+    ///
+    /// As [`Gpu::reserve`], but for memory.
+    ///
+    /// # Panics
+    ///
+    /// When the matrices take more bytes than it has.
+    pub fn reserve<const N: usize>(
+        &self,
+        matrices: &[Matrix; N],
+    ) -> Result<[GpuMatrix; N], GpuError> {
+        let sizes = (matrices.each_ref()).map(|matrix| Bytes(matrix.bytes().len()));
+        assert!(Self::span(sizes) <= self.size(), "matrices the slot holds");
+        let mut shapes = [(0, 0); N];
+        for (shape, matrix) in shapes.iter_mut().zip(matrices) {
+            *shape = Gpu::shape(matrix)?;
+        }
+        let mut end = self.at.start;
+        Ok(std::array::from_fn(|i| {
+            let at = end..end + sizes[i].0;
+            end = at.end.next_multiple_of(MATRIX_ALIGN);
+            let (rows, cols) = shapes[i];
+            GpuMatrix {
+                kind: matrices[i].kind(),
+                rows,
+                cols,
+                memory: Arc::clone(&self.memory),
+                at,
+                column_parts: 1,
+            }
+        }))
+    }
+
+    /// Copies of `matrices` in it, queued on `gpu`'s stream of copies once the work queued so far is
+    /// done; work reads them once a [`Marker`](crate::gpu::Marker) after them is reached.
+    ///
+    /// # Safety
+    ///
+    /// The matrices' bytes stay as they are until the GPU has done the copies, and no work queued
+    /// from now on reads what the slot held.
+    ///
+    /// # Errors
+    ///
+    /// As [`Slot::reserve`], and [`GpuError::Driver`] when the GPU cannot queue the copies.
+    ///
+    /// # Panics
+    ///
+    /// When the matrices take more bytes than it has.
+    pub unsafe fn fill<const N: usize>(
+        &self,
+        gpu: &Gpu,
+        matrices: &[Matrix; N],
+    ) -> Result<[GpuMatrix; N], GpuError> {
+        let copies = self.reserve(matrices)?;
+        gpu.copies.join(&gpu.stream)?;
+        let (memory, _read) = self.memory.device_ptr(&gpu.copies);
+        for (matrix, copy) in matrices.iter().zip(&copies) {
+            let (bytes, to) = (matrix.bytes(), memory + copy.at.start as u64);
+            timed_on(
+                &gpu.copy_timing,
+                &gpu.copies,
+                c"upload",
+                bytes.len(),
+                || {
+                    // SAFETY: the slot holds the bytes from `to` on, which no work reads meanwhile.
+                    Ok(unsafe { result::memcpy_htod_async(to, bytes, gpu.copies.cu_stream()) }?)
+                },
+            )?;
+        }
+        Ok(copies)
+    }
+}
+
+impl CopyMemory {
+    /// Slots of `sizes` in its memory, one after another from its start on.
+    ///
+    /// # Panics
+    ///
+    /// When it holds fewer bytes than they take.
+    pub fn slots(&self, sizes: impl IntoIterator<Item = Bytes>) -> Vec<Slot> {
+        let mut end = 0;
+        let slot = |size: Bytes| {
+            let memory = self.0.as_ref().expect("memory for the slots");
+            let at = end..end + size.0.next_multiple_of(MATRIX_ALIGN);
+            end = at.end;
+            assert!(end <= memory.len(), "slots the memory holds");
+            Slot {
+                memory: Arc::clone(memory),
+                at,
+            }
+        };
+        sizes.into_iter().map(slot).collect()
+    }
+}
+
+impl fmt::Debug for Slot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        (f.debug_struct("Slot").field("at", &self.at)).finish_non_exhaustive()
+    }
+}

@@ -7,10 +7,12 @@ mod tests;
 
 mod arena;
 mod graph;
+mod slots;
 mod spread;
 
 pub use arena::{Arena, Holes};
 pub use graph::Graph;
+pub use slots::Slot;
 
 #[cfg(test)]
 pub(crate) use fixture::{architecture, each_architecture, gpu_of, own_of_each_architecture};

@@ -1,0 +1,77 @@
+use super::Slot;
+use crate::gguf::GgmlType;
+use crate::gpu::{Buffer, Bytes, CopyMemory, Gpu, GpuMatrix, MATRIX_ALIGN};
+use crate::matrix::Matrix;
+use std::thread;
+
+/// The little-endian bytes of `count` floats from `from` on, one apart.
+fn bytes(from: f32, count: u16) -> Vec<u8> {
+    (0..count)
+        .flat_map(|i| (from + f32::from(i)).to_le_bytes())
+        .collect()
+}
+
+/// The matrix of 4 columns in `bytes`.
+fn matrix(bytes: &[u8]) -> Matrix<'_> {
+    Matrix::new(GgmlType::F32, &[4, bytes.len() as u64 / 16], bytes).unwrap()
+}
+
+/// The products of `matrix` with a token of ones, queued.
+fn queued(gpu: &Gpu, matrix: &GpuMatrix) -> Buffer<f32> {
+    let x = gpu.upload(&[1.0_f32; 4]).unwrap();
+    let mut out = gpu.zeros(matrix.rows()).unwrap();
+    matrix.apply(gpu, &x, &mut out).unwrap();
+    out
+}
+
+fn products(gpu: &Gpu, matrix: &GpuMatrix) -> Vec<f32> {
+    gpu.download(&queued(gpu, matrix)).unwrap()
+}
+
+/// Matrices take the place of larger ones in a slot and of the larger ones' in turn, beside another
+/// slot whose matrices stay, and multiply as copies of their own; work queued before they do reads
+/// the matrices the slot held.
+#[test]
+fn matrices_of_any_size_a_slot_holds_take_it_over() {
+    for ordinal in Gpu::roomiest_of_each_architecture().unwrap() {
+        let gpu = Gpu::new(ordinal).unwrap();
+        let large = [bytes(1.0, 80), bytes(100.0, 8)];
+        let small = [bytes(-3.0, 4), bytes(7.0, 12)];
+        let [large, small] = [&large, &small].map(|two| two.each_ref().map(|b| matrix(b)));
+        let span = Slot::span(large.map(|m| Bytes(m.bytes().len())));
+        assert_eq!(span, Bytes(22 * MATRIX_ALIGN));
+        let memory = CopyMemory::new(&gpu, 2 * span.0).unwrap();
+        let slots = memory.slots([span, span]);
+        // SAFETY: the bytes outlive the copies, which are done before work reads them.
+        let fill = |slot: &Slot, from: &[Matrix; 2]| unsafe { slot.fill(&gpu, from) }.unwrap();
+        let stays = fill(&slots[1], &large);
+        let (mut before, mut held) = (queued(&gpu, &stays[0]), large[0]);
+        for matrices in [large, small, large] {
+            let copies = fill(&slots[0], &matrices);
+            assert!(Slot::of(copies.each_ref()).size() <= slots[0].size());
+            let marker = gpu.mark_copies().unwrap();
+            while !marker.reached().unwrap() {
+                thread::yield_now();
+            }
+            let each = copies.iter().zip(&matrices).chain(stays.iter().zip(&large));
+            for (copy, matrix) in each {
+                let alone = gpu.matrix(matrix).unwrap();
+                assert_eq!(products(&gpu, copy), products(&gpu, &alone));
+            }
+            let alone = products(&gpu, &gpu.matrix(&held).unwrap());
+            assert_eq!(gpu.download(&before).unwrap(), alone);
+            (before, held) = (queued(&gpu, &copies[0]), matrices[0]);
+        }
+    }
+}
+
+/// A slot refuses matrices that take more than its bytes.
+#[test]
+#[should_panic(expected = "matrices the slot holds")]
+fn a_slot_holds_no_more_than_its_bytes() {
+    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
+    let memory = CopyMemory::new(&gpu, MATRIX_ALIGN).unwrap();
+    let slots = memory.slots([Bytes(MATRIX_ALIGN)]);
+    let bytes = bytes(0.0, 80);
+    slots[0].reserve(&[matrix(&bytes)]).unwrap();
+}
