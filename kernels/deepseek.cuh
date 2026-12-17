@@ -364,6 +364,58 @@ __device__ __forceinline__ float fp8(float value) {
     return e4m3(fminf(fmaxf(value / scale, -FP8_MAX), FP8_MAX)) * scale;
 }
 
+// Keys' floats a thread of `finish_keys` holds.
+constexpr int KEYS_HELD = 2;
+
+// Block (token): finishes the token's key row of `n` floats, at most KEYS_HELD a thread and a multiple of 32, in
+// `keys`: normed by `weight` as `norm_rows` does, its last `rope` floats turned by the token's row of `rotations` as
+// `rope_rows` does, rounded as `fp8_rows` does; also in f16 into the token's row of `halves`, unless null.
+extern "C" __global__ void __launch_bounds__(256)
+    finish_keys(float* __restrict__ keys, const float* __restrict__ weight, const float* __restrict__ rotations,
+                uint16_t* __restrict__ halves, int n, int rope, float eps) {
+    const int tail = n - rope;
+    const size_t token = blockIdx.x;
+    float* row = keys + token * n;
+    const float2* turns = reinterpret_cast<const float2*>(rotations + token * rope);
+    float value[KEYS_HELD], by[KEYS_HELD];
+    float2 rotation[KEYS_HELD];
+#pragma unroll
+    for (int k = 0; k < KEYS_HELD; ++k) {
+        const int d = threadIdx.x + k * blockDim.x;
+        value[k] = d < n ? row[d] : 0.0f;
+        by[k] = d < n ? weight[d] : 0.0f;
+        rotation[k] = d < n && d >= tail ? turns[(d - tail) / 2] : make_float2(1.0f, 0.0f);
+    }
+    double squares = 0.0;
+#pragma unroll
+    for (int k = 0; k < KEYS_HELD; ++k) {
+        // A float's square is exact in double, so the sum alone rounds.
+        squares = __fma_rn(static_cast<double>(value[k]), static_cast<double>(value[k]), squares);
+    }
+    const float mean = static_cast<float>(block_sum(squares) / n);
+    const float scale = 1.0f / sqrtf(mean + eps);
+#pragma unroll
+    for (int k = 0; k < KEYS_HELD; ++k) {
+        const int d = threadIdx.x + k * blockDim.x;
+        float key = __fmul_rn(by[k], __fmul_rn(value[k], scale));
+        // A rotated pair sits in neighbouring lanes, its first value in the even one.
+        const float partner = __shfl_xor_sync(0xffffffffu, key, 1);
+        if (d >= tail) {
+            const bool first = d % 2 == 0;
+            const float2 turned = first ? turn(key, partner, rotation[k].x, rotation[k].y, 1.0f)
+                                        : turn(partner, key, rotation[k].x, rotation[k].y, 1.0f);
+            key = first ? turned.x : turned.y;
+        }
+        key = fp8(key);
+        if (d < n) {
+            row[d] = key;
+            if (halves != nullptr) {
+                halves[token * n + d] = __half_as_ushort(__float2half_rn(key));
+            }
+        }
+    }
+}
+
 // Rounds each block of 32 floats of `x`, `n` in all, to e4m3 as the host does. A warp a block.
 extern "C" __global__ void fp8_rows(float* x, size_t n) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;

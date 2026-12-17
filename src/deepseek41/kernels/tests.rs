@@ -5,7 +5,7 @@ use crate::deepseek41::rope::Rope;
 use crate::deepseek41::rounding;
 use crate::gpu::{Architecture, Gpu};
 use crate::index::{IndexHeads, Seen};
-use crate::ops::dot;
+use crate::ops::{dot, rms_norm};
 use crate::tokens::Position;
 use cudarc::driver::CudaSlice;
 use half::f16;
@@ -388,11 +388,12 @@ impl Case {
             kernels.gpu.upload(&lists).unwrap(),
             kernels.gpu.upload(&counts).unwrap(),
         );
+        let halves = kernels.own_halves(&ring, self.window, &chunk, self.shape());
         let keys = KeyRows {
             ring: &ring,
             window: self.window,
             chunk: &chunk,
-            halves: None,
+            halves: halves.as_deref(),
             compressed,
             lists: &lists,
             counts: &counts,
@@ -446,6 +447,37 @@ proptest! {
         let turn = if back { Turn::Back } else { Turn::Forward };
         kernels.rope_rows(&mut got, &rotations, head_dim, rope, turn).unwrap();
         prop_assert_eq!(bits(&gpu.download(&got).unwrap()), bits(&want));
+    }
+
+    /// Keys are normed, turned and rounded on the GPU to the host's bits, and their f16 follow the
+    /// window's rows.
+    #[test]
+    fn keys_finish_as_on_the_host(
+        architecture in architecture(),
+        ((n, rope), rows) in (select(vec![(64_usize, 32_usize), (256, 64), (480, 480), (512, 64)]), 1_usize..4),
+        start in 0_u32..100_000,
+        eps in select(vec![1e-20_f32, 1e-6]),
+        seed in vec(-4.0_f32..4.0, 512 * 4),
+    ) {
+        let kernels = kernels_of(architecture);
+        let gpu = kernels.gpu;
+        let (x, weight) = (&seed[..rows * n], &seed[seed.len() - n..]);
+        let table = Rope::new(rope, 10_000.0, None);
+        let mut want = vec![0.0; x.len()];
+        for (r, (row, out)) in x.chunks_exact(n).zip(want.chunks_exact_mut(n)).enumerate() {
+            rms_norm(row, weight, eps, out);
+            table.at(Position(start + u32::try_from(r).unwrap())).apply(&mut out[n - rope..]);
+            rounding::fp8(out);
+        }
+        let mut got = gpu.upload(x).unwrap();
+        let rotations = gpu.upload(&table.table(Position(start), rows)).unwrap();
+        let mut halves = gpu.zeroed::<u16>(3 + x.len()).unwrap();
+        let weight = gpu.upload(weight).unwrap();
+        kernels.finish_keys(&mut got, &weight, eps, (&rotations, rope), Some(&mut halves)).unwrap();
+        prop_assert_eq!(bits(&gpu.download(&got).unwrap()), bits(&want));
+        let nearest = want.iter().map(|v| f16::from_f32(*v).to_bits());
+        let after: Vec<u16> = [0; 3].into_iter().chain(nearest).collect();
+        prop_assert_eq!(gpu.download(&halves).unwrap(), after);
     }
 
     /// Blocks of 32 round to e4m3 on the GPU to the host's bits.

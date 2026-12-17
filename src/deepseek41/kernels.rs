@@ -38,6 +38,9 @@ pub(crate) const PART_KEYS: usize = 64;
 /// Most bytes of the parts one launch of [`Kernels::attend`] leaves before merging them.
 pub(crate) const PARTS_BYTES: usize = 64 << 20;
 
+/// The widest key `finish_keys` takes.
+const MOST_KEY: usize = 512;
+
 /// The head width `attend_tiles` takes.
 const TILE_DIMS: usize = 512;
 
@@ -198,6 +201,7 @@ pub struct Kernels<'g> {
     index: IndexKernels<'g>,
     rope_rows: CudaFunction,
     fp8_rows: CudaFunction,
+    finish_keys: CudaFunction,
     copy_columns: CudaFunction,
     attend_part: CudaFunction,
     attend_merge: CudaFunction,
@@ -277,7 +281,7 @@ pub struct KeyRows<'k> {
     pub window: usize,
     /// The keys of the chunk's own tokens.
     pub chunk: &'k CudaSlice<f32>,
-    /// Both as [`Kernels::own_halves`] gives them, where made ahead.
+    /// Both in f16, the chunk's after the ring's, where attention reads them so.
     pub halves: Option<&'k CudaSlice<u16>>,
     pub compressed: Option<CompressedRows<'k>>,
     /// Per token, `stride` row numbers, of which it reads the first `counts[token]`.
@@ -342,6 +346,7 @@ impl<'g> Kernels<'g> {
             index: IndexKernels::new(gpu)?,
             rope_rows: load("rope_rows")?,
             fp8_rows: load("fp8_rows")?,
+            finish_keys: load("finish_keys")?,
             copy_columns: load("copy_columns")?,
             attend_part: load("attend_part")?,
             attend_merge: load("attend_merge")?,
@@ -413,6 +418,50 @@ impl<'g> Kernels<'g> {
         self.gpu.timed(c"rope_rows", 0, || {
             // SAFETY: a thread turns one pair within a head of `x` by one pair of `rotations`.
             unsafe { launch.launch(config) }?;
+            Ok(())
+        })
+    }
+
+    /// Finishes the key row of each token in `keys`, as wide as `weight`, in place: normed as
+    /// [`RowKernels::norm_rows`] does, its last `rope` values turned as [`Kernels::rope_rows`] does
+    /// and rounded as [`Kernels::fp8_rows`] does; its f16 into the last rows of `halves`, when
+    /// given.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `keys` is not a row a rotation, of blocks of 32 values, [`MOST_KEY`] at most.
+    pub(crate) fn finish_keys(
+        &self,
+        keys: &mut CudaSlice<f32>,
+        weight: &CudaSlice<f32>,
+        eps: f32,
+        (rotations, rope): (&CudaSlice<f32>, usize),
+        halves: Option<&mut Buffer<u16>>,
+    ) -> Result<(), GpuError> {
+        let (n, tokens) = (weight.len(), rotations.len() / rope);
+        assert_eq!(keys.len(), tokens * n, "a row a rotation");
+        assert!(n.is_multiple_of(32) && n <= MOST_KEY, "blocks of 32");
+        assert!(rope <= n && rope.is_multiple_of(2), "pairs within a key");
+        let mut halves = halves.map(|halves| {
+            let chunk = halves.len() - keys.len();
+            halves.slice_mut(chunk..)
+        });
+        let (sizes, null) = ([n, rope].map(int), 0_u64);
+        let mut launch = self.gpu.launcher(&self.finish_keys);
+        launch.arg(keys).arg(weight).arg(rotations);
+        match halves.as_mut() {
+            Some(halves) => launch.arg(halves),
+            None => launch.arg(&null),
+        };
+        launch.arg(&sizes[0]).arg(&sizes[1]).arg(&eps);
+        self.gpu.timed(c"finish_keys", 0, || {
+            // SAFETY: a block reads its token's row of `keys` and of `rotations` and the weights,
+            // and writes its row of `keys` and, when given, of the chunk's `halves`.
+            unsafe { launch.launch(per_token(tokens)) }?;
             Ok(())
         })
     }
@@ -894,14 +943,7 @@ impl<'g> Kernels<'g> {
             return Ok(outs);
         }
         let own = keys.window + tokens;
-        let halves_here = match keys.halves {
-            Some(_) => None,
-            None => self.own_halves(keys.ring, keys.window, keys.chunk, heads)?,
-        };
-        let rows = keys
-            .halves
-            .or(halves_here.as_deref())
-            .expect("f16 rows for tiles");
+        let rows = keys.halves.expect("f16 rows for tiles");
         assert_eq!(
             rows.len(),
             own * heads.dim,
@@ -985,28 +1027,50 @@ impl<'g> Kernels<'g> {
         Ok(outs)
     }
 
-    /// The rows of the `ring`'s `window` slots and after them the `chunk`'s in f16, where attention
-    /// with `heads` reads them so.
+    /// The rows of the `ring`'s `window` slots in f16 and after them room for those of a chunk of
+    /// `tokens`, where attention with `heads` reads them so.
+    ///
+    /// # Safety
+    ///
+    /// The chunk's rows are written before they are read.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot do the work.
-    pub(crate) fn own_halves(
+    pub(crate) unsafe fn ring_halves(
         &self,
         ring: &CudaSlice<f32>,
         window: usize,
-        chunk: &CudaSlice<f32>,
+        tokens: usize,
         heads: Heads,
     ) -> Result<Option<Buffer<u16>>, GpuError> {
         if !self.in_tiles(heads) {
             return Ok(None);
         }
         let ring = ring.slice(..window * heads.dim);
-        // SAFETY: the halves below write each row, the ring's then the chunk's.
-        let mut rows = unsafe { self.gpu.unwritten::<u16>(ring.len() + chunk.len()) }?;
+        // SAFETY: the halves below write the ring's rows and the caller the chunk's.
+        let mut rows = unsafe { (self.gpu).unwritten::<u16>(ring.len() + tokens * heads.dim) }?;
         self.halves(&ring, &mut rows.slice_mut(..ring.len()))?;
-        self.halves(&chunk.slice(..), &mut rows.slice_mut(ring.len()..))?;
         Ok(Some(rows))
+    }
+
+    /// The rows of the `ring`'s `window` slots and after them the `chunk`'s in f16, where attention
+    /// with `heads` reads them so.
+    #[cfg(test)]
+    pub(crate) fn own_halves(
+        &self,
+        ring: &CudaSlice<f32>,
+        window: usize,
+        chunk: &CudaSlice<f32>,
+        heads: Heads,
+    ) -> Option<Buffer<u16>> {
+        let tokens = chunk.len() / heads.dim;
+        // SAFETY: the halves below write the chunk's rows.
+        let mut rows = unsafe { self.ring_halves(ring, window, tokens, heads) }.unwrap()?;
+        let at = rows.len() - chunk.len();
+        self.halves(&chunk.slice(..), &mut rows.slice_mut(at..))
+            .unwrap();
+        Some(rows)
     }
 
     /// Each float of `from` as an f16 into `to`, rounded to the nearest.

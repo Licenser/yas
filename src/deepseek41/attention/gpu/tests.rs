@@ -259,11 +259,12 @@ fn attended(halves: &CudaSlice<u16>, count: usize) -> Vec<u32> {
         GPU.upload(&rotations).unwrap(),
         GPU.upload(&[0.0; HEADS]).unwrap(),
     );
+    let own = KERNELS.own_halves(&ring, 1, &chunk, TILED);
     let keys = KeyRows {
         ring: &ring,
         window: 1,
         chunk: &chunk,
-        halves: None,
+        halves: own.as_deref(),
         compressed: Some(CompressedRows::Halves(halves)),
         lists: &lists,
         counts: &counts,
