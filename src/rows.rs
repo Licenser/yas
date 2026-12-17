@@ -10,7 +10,7 @@ use cudarc::driver::{
     CudaFunction, CudaSlice, CudaView, CudaViewMut, DevicePtr, DevicePtrMut, LaunchConfig,
     PushKernelArg,
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Threads of a block of the kernels that walk a token's floats.
 pub(crate) const THREADS: u32 = 256;
@@ -44,6 +44,8 @@ pub enum Score {
 pub struct RowKernels<'g> {
     pub(crate) gpu: &'g Gpu,
     functions: Rows<CudaFunction>,
+    /// A one for each token of the longest pass so far.
+    ones: Mutex<Arc<Buffer<f32>>>,
 }
 
 impl<'g> RowKernels<'g> {
@@ -54,7 +56,26 @@ impl<'g> RowKernels<'g> {
     /// [`GpuError::Driver`] when CUDA cannot load them.
     pub fn new(gpu: &'g Gpu) -> Result<Self, GpuError> {
         let functions = gpu.backend().rows().load(|entry| gpu.function(entry))?;
-        Ok(Self { gpu, functions })
+        let ones = Mutex::new(Arc::new(gpu.upload(&[1.0])?));
+        Ok(Self {
+            gpu,
+            functions,
+            ones,
+        })
+    }
+
+    /// The weights of outputs taken whole: a one for each of at least `tokens` tokens, uploaded
+    /// only for a pass longer than any before.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or take them.
+    pub fn ones(&self, tokens: usize) -> Result<Arc<Buffer<f32>>, GpuError> {
+        let mut ones = self.ones.lock().unwrap_or_else(PoisonError::into_inner);
+        if ones.len() < tokens {
+            *ones = Arc::new(self.gpu.upload(&vec![1.0; tokens])?);
+        }
+        Ok(Arc::clone(&ones))
     }
 
     /// Scales each row of `x`, as wide as `weight`, to a root mean square of one, then by

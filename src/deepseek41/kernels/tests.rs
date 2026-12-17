@@ -14,7 +14,7 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::select;
 use std::ops::Range;
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 
 /// The roomiest GPU of each architecture the machine has, the roomiest of all first, shared by the
 /// tests of this process: the tests run each architecture's module.
@@ -715,39 +715,6 @@ proptest! {
         kernels.store_window(&mut got, &gpu.upload(&chunk).unwrap(), Position(start), window).unwrap();
         prop_assert_eq!(gpu.download(&got).unwrap(), want);
     }
-}
-
-/// The weights of outputs taken whole: a one for each token, uploaded again only for a pass of
-/// more tokens than any before.
-#[test]
-fn ones_are_uploaded_for_the_longest_pass_alone() {
-    let gpu = &GPUS[0];
-    let kernels = Kernels::new(gpu).unwrap();
-    let ones = |tokens: usize| {
-        let ones = kernels.ones(tokens).unwrap();
-        let got = gpu.download(&ones).unwrap();
-        assert!(
-            got.len() >= tokens,
-            "{} ones for {tokens} tokens",
-            got.len()
-        );
-        assert_eq!(bits(&got[..tokens]), bits(&vec![1.0; tokens]));
-        ones
-    };
-    let one = ones(1);
-    assert!(
-        Arc::ptr_eq(&one, &ones(1)),
-        "uploaded again for as many tokens"
-    );
-    let five = ones(5);
-    assert!(
-        Arc::ptr_eq(&five, &ones(3)),
-        "uploaded again for fewer tokens"
-    );
-    assert!(
-        Arc::ptr_eq(&five, &ones(1)),
-        "uploaded again for fewer tokens"
-    );
 }
 
 proptest! {

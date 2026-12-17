@@ -4,17 +4,14 @@
 #[cfg(test)]
 mod tests;
 
-use crate::deepseek41::config;
-use crate::deepseek41::kernels::Kernels;
 use crate::gguf::GgmlType;
 use crate::gpu::{
     Arena, Buffer, Bytes, CopyMemory, Download, Gpu, GpuError, GpuMatrix, Int8Rows, TokenFloats,
     TokenRows, Tokens as GpuTokens, int8_row_bytes,
 };
-use crate::rows::Score;
-
 use crate::matrix::{Matrix, Region, Resident, Split, Tokens};
 use crate::probes;
+use crate::rows::{RowKernels, Score};
 use crate::threads::crew;
 use crate::weights::Weights;
 use cudarc::driver::{CudaSlice, CudaView};
@@ -112,9 +109,17 @@ pub struct Router<'a> {
     bias: Vec<f32>,
     /// `bias` on the GPU that runs the blocks, once it routes there.
     bias_on_gpu: OnceLock<Buffer<f32>>,
-    used: usize,
-    scale: f32,
-    normalize: bool,
+    picking: Picking,
+}
+
+/// How many experts a router picks for a token, and how it weighs their outputs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Picking {
+    pub used: usize,
+    /// Factor on the weights.
+    pub scale: f32,
+    /// Whether a token's weights are scaled to sum to one first.
+    pub normalize: bool,
 }
 
 /// The types and shapes of an expert's gate, up and down matrices.
@@ -221,7 +226,7 @@ pub struct Moe<'a> {
 
 /// The sums of a cache GPU's experts' outputs, queued there, a token's after another's.
 struct Queued<'k, 'a> {
-    kernels: &'k Kernels<'a>,
+    kernels: &'k RowKernels<'a>,
     tokens: Vec<usize>,
     sums: Buffer<f32>,
 }
@@ -229,7 +234,7 @@ struct Queued<'k, 'a> {
 /// A cache GPU's copies of a layer's experts, and the kernels they run with there.
 #[derive(Debug)]
 struct Cache<'a> {
-    kernels: Arc<Kernels<'a>>,
+    kernels: Arc<RowKernels<'a>>,
     copies: Prefetched<'a>,
 }
 
@@ -241,22 +246,17 @@ fn cache_of<'c, 'a>(caches: &'c [Cache<'a>], id: ExpertId) -> Option<&'c Cache<'
 impl<'a> Router<'a> {
     /// # Panics
     ///
-    /// When `project` and `bias` do not score `sizes.experts` experts, or when `sizes.used` is not
+    /// When `project` and `bias` score different numbers of experts, or when `picking.used` is not
     /// between one and that.
     #[must_use]
-    pub fn new(project: Weights<'a>, bias: Vec<f32>, sizes: &config::Moe) -> Self {
-        assert!(
-            project.rows() == sizes.experts && bias.len() == sizes.experts,
-            "a score per expert"
-        );
-        assert!((1..=sizes.experts).contains(&sizes.used), "experts used");
+    pub fn new(project: Weights<'a>, bias: Vec<f32>, picking: Picking) -> Self {
+        assert_eq!(project.rows(), bias.len(), "a score per expert");
+        assert!((1..=bias.len()).contains(&picking.used), "experts used");
         Self {
             project,
             bias,
             bias_on_gpu: OnceLock::new(),
-            used: sizes.used,
-            scale: sizes.scale,
-            normalize: sizes.normalize,
+            picking,
         }
     }
 
@@ -276,7 +276,7 @@ impl<'a> Router<'a> {
     /// GPU to run on while they come back.
     fn routes_on_gpu<'g>(
         &self,
-        kernels: &Kernels<'g>,
+        kernels: &RowKernels<'g>,
         logits: &CudaSlice<f32>,
     ) -> Result<Routes<'g>, GpuError> {
         let gpu = kernels.gpu;
@@ -287,17 +287,17 @@ impl<'a> Router<'a> {
                 .get_or_init(|| gpu.upload(&self.bias).expect("the GPU holds the bias")),
         };
         let score = Score::SqrtSoftplus;
-        let chosen = (kernels.rows).route_to_host(
+        let chosen = kernels.route_to_host(
             logits,
             bias,
-            self.used,
-            self.normalize,
-            self.scale,
+            self.picking.used,
+            self.picking.normalize,
+            self.picking.scale,
             score,
         )?;
         Ok(Routes {
             chosen,
-            used: self.used,
+            used: self.picking.used,
         })
     }
 
@@ -314,8 +314,8 @@ impl<'a> Router<'a> {
         let biased: Vec<f32> = scores.iter().zip(&self.bias).map(|(s, b)| s + b).collect();
         let higher = |a: &ExpertId, b: &ExpertId| biased[b.0].total_cmp(&biased[a.0]);
         let mut order: Vec<ExpertId> = (0..scores.len()).map(ExpertId).collect();
-        order.select_nth_unstable_by(self.used - 1, higher);
-        order.truncate(self.used);
+        order.select_nth_unstable_by(self.picking.used - 1, higher);
+        order.truncate(self.picking.used);
         order.sort_unstable_by(higher);
         self.weighed(scores, &order)
     }
@@ -342,24 +342,24 @@ impl<'a> Router<'a> {
         let lifted_higher = |a: &ExpertId, b: &ExpertId| {
             (lifted[b.0].total_cmp(&lifted[a.0])).then_with(|| higher(a, b))
         };
-        let kept = KEPT_PICKS.min(self.used);
+        let kept = KEPT_PICKS.min(self.picking.used);
         let mut order: Vec<ExpertId> = (0..scores.len()).map(ExpertId).collect();
         order.select_nth_unstable_by(kept - 1, higher);
         order[..kept].sort_unstable_by(higher);
-        let rest = self.used - kept;
+        let rest = self.picking.used - kept;
         if rest > 0 {
             let others = &mut order[kept..];
             others.select_nth_unstable_by(rest - 1, lifted_higher);
             others[..rest].sort_unstable_by(lifted_higher);
         }
-        order.truncate(self.used);
+        order.truncate(self.picking.used);
         self.weighed(&scores, &order)
     }
 
     /// `picked` as a token's choices, in their order, each weighed by its unbiased score.
     fn weighed(&self, scores: &[f32], picked: &[ExpertId]) -> Vec<Choice> {
         let total: f32 = picked.iter().map(|e| scores[e.0]).sum();
-        let divisor = if self.normalize && self.used > 1 {
+        let divisor = if self.picking.normalize && self.picking.used > 1 {
             total + 1e-20
         } else {
             1.0
@@ -368,7 +368,7 @@ impl<'a> Router<'a> {
             .iter()
             .map(|&expert| Choice {
                 expert,
-                weight: scores[expert.0] / divisor * self.scale,
+                weight: scores[expert.0] / divisor * self.picking.scale,
             })
             .collect()
     }
@@ -437,7 +437,7 @@ impl<'a> Expert<'a> {
     /// When `x` is not a token per weight.
     pub fn apply_on_gpu<'t>(
         &self,
-        kernels: &Kernels,
+        kernels: &RowKernels,
         x: impl Into<GpuTokens<'t>>,
         weights: &CudaView<f32>,
     ) -> Result<Buffer<f32>, GpuError> {
@@ -455,7 +455,7 @@ impl<'a> Expert<'a> {
             // SAFETY: the activation writes every byte before the product reads it.
             .then(|| unsafe { gpu.unwritten::<u8>(bytes) })
             .transpose()?;
-        kernels.rows.activate(
+        kernels.activate(
             &mut gate.slice_mut(..),
             &up.slice(..),
             weights,
@@ -622,7 +622,7 @@ impl<'a> Expert<'a> {
     /// When [`Expert::few_matrices`] gives none there.
     fn few_on_gpu(
         &self,
-        kernels: &Kernels,
+        kernels: &RowKernels,
         rounded: &CudaSlice<u8>,
         weights: &CudaView<f32>,
     ) -> Result<Buffer<f32>, GpuError> {
@@ -648,7 +648,7 @@ impl<'a> Expert<'a> {
         {
             let (mut gates, ups) = both.split_at_mut(tokens * hidden);
             let (ups, rows) = (ups.as_view(), &mut activated.slice_mut(..));
-            (kernels.rows).activate(&mut gates, &ups, weights, self.limit, Some(rows))?;
+            kernels.activate(&mut gates, &ups, weights, self.limit, Some(rows))?;
         }
         drop(both);
         // SAFETY: the product writes every float.
@@ -841,7 +841,7 @@ impl HostRows<'_> {
 impl OnHost<'_> {
     /// The rows of `x`, `dim` floats each, of the tokens `groups` pick, from the GPU of `kernels`.
     fn fetched(
-        kernels: &Kernels,
+        kernels: &RowKernels,
         x: &CudaSlice<f32>,
         dim: usize,
         groups: &[&[Pick]],
@@ -858,7 +858,7 @@ impl OnHost<'_> {
             });
         }
         let on_gpu = gpu.upload(&listed)?;
-        let rows = gpu.download(&*kernels.rows.gather_rows(x, &on_gpu.slice(..), dim)?)?;
+        let rows = gpu.download(&*kernels.gather_rows(x, &on_gpu.slice(..), dim)?)?;
         Ok(Self {
             rows: HostRows::Copied(rows),
             listed: Some((listed, on_gpu)),
@@ -1251,7 +1251,7 @@ impl<'a> Moe<'a> {
     /// bonus is picked on the host, which knows the experts on the GPU.
     fn routing<'g>(
         &self,
-        kernels: &Kernels<'g>,
+        kernels: &RowKernels<'g>,
         logits: &CudaSlice<f32>,
         tokens: usize,
     ) -> Result<Routing<'g>, GpuError> {
@@ -1286,8 +1286,8 @@ impl<'a> Moe<'a> {
     }
 
     /// Takes the GPUs of `kernels` as cache GPUs, in their order, without copies yet.
-    pub fn keep_caches(&mut self, kernels: &[Arc<Kernels<'a>>]) {
-        let cache = |kernels: &Arc<Kernels<'a>>| Cache {
+    pub fn keep_caches(&mut self, kernels: &[Arc<RowKernels<'a>>]) {
+        let cache = |kernels: &Arc<RowKernels<'a>>| Cache {
             kernels: Arc::clone(kernels),
             copies: Prefetched::none(self.experts.len()),
         };
@@ -1405,7 +1405,7 @@ impl<'a> Moe<'a> {
     /// When `x` is not whole tokens.
     pub fn apply_on_gpu<'t>(
         &self,
-        kernels: &Kernels,
+        kernels: &RowKernels,
         x: impl Into<GpuTokens<'t>>,
         streamed: Option<Streamed>,
     ) -> Result<(Buffer<f32>, Vec<Picked>), GpuError> {
@@ -1427,7 +1427,7 @@ impl<'a> Moe<'a> {
     /// When `x` is not whole tokens.
     pub fn start_on_gpu<'g>(
         &self,
-        kernels: &Kernels<'g>,
+        kernels: &RowKernels<'g>,
         x: GpuTokens,
     ) -> Result<Early<'g>, GpuError> {
         let gpu = kernels.gpu;
@@ -1469,7 +1469,7 @@ impl<'a> Moe<'a> {
     /// When `streamed` has no copy of an expert that only a kept copy holds.
     pub fn finish_on_gpu(
         &self,
-        kernels: &Kernels,
+        kernels: &RowKernels,
         x: GpuTokens,
         early: Early,
         streamed: Option<Streamed>,
@@ -1578,16 +1578,14 @@ impl<'a> Moe<'a> {
         )?;
         let sums = gpu.upload_filled(sums.len(), |to| to.copy_from_slice(&sums))?;
         match &on_host.listed {
-            Some((_, listed)) => kernels
-                .rows
-                .scatter_add_rows(&sums, &listed.slice(..), &mut out),
-            None => kernels.rows.add(&mut out, &sums),
+            Some((_, listed)) => kernels.scatter_add_rows(&sums, &listed.slice(..), &mut out),
+            None => kernels.add(&mut out, &sums),
         }?;
         Ok((out, picked))
     }
 
     /// The shared expert's outputs for the tokens of `x`, on the GPU of `kernels`.
-    fn shared_on_gpu(&self, kernels: &Kernels, x: GpuTokens) -> Result<Buffer<f32>, GpuError> {
+    fn shared_on_gpu(&self, kernels: &RowKernels, x: GpuTokens) -> Result<Buffer<f32>, GpuError> {
         let tokens = x.len() / self.router.project.cols();
         let ones = kernels.ones(tokens)?;
         let weights = ones.slice(..tokens);
@@ -1613,7 +1611,7 @@ impl<'a> Moe<'a> {
     /// expert's picks, with launches of its own; those elsewhere are copied there first.
     fn each_on_gpu<'e>(
         &self,
-        kernels: &Kernels,
+        kernels: &RowKernels,
         x: &CudaSlice<f32>,
         groups: &[&[Pick]],
         on: impl Fn(ExpertId) -> &'e Expert<'e>,
@@ -1641,10 +1639,10 @@ impl<'a> Moe<'a> {
             let span = at..at + group.len();
             at = span.end;
             let rows = rows.slice(span.clone());
-            let inputs = kernels.rows.gather_rows(x, &rows, dim)?;
+            let inputs = kernels.gather_rows(x, &rows, dim)?;
             let expert = copy.as_ref().unwrap_or_else(|| on(group[0].0));
             let outputs = expert.apply_on_gpu(kernels, &inputs, &weights.slice(span))?;
-            kernels.rows.scatter_add_rows(&outputs, &rows, out)?;
+            kernels.scatter_add_rows(&outputs, &rows, out)?;
         }
         Ok(())
     }
@@ -1654,7 +1652,7 @@ impl<'a> Moe<'a> {
     /// added in the groups' order.
     fn single_grouped_on_gpu<'e>(
         &self,
-        kernels: &Kernels,
+        kernels: &RowKernels,
         x: GpuTokens,
         groups: &[&[Pick]],
         on: impl Fn(ExpertId) -> &'e Expert<'e>,
@@ -1692,7 +1690,7 @@ impl<'a> Moe<'a> {
         {
             let (mut gates, ups) = hiddens.split_at_mut(count * hidden);
             let (ups, rows) = (ups.as_view(), &mut activated.slice_mut(..));
-            (kernels.rows).activate(&mut gates, &ups, &sent.weights(), limit, Some(rows))?;
+            kernels.activate(&mut gates, &ups, &sent.weights(), limit, Some(rows))?;
         }
         drop(hiddens);
         // SAFETY: the products write every float before the sum reads it.
@@ -1700,7 +1698,7 @@ impl<'a> Moe<'a> {
         let out_rows = &mut products.slice_mut(..);
         gpu.single_int8_products(&downs, &activated, int8_row_bytes(hidden), out_rows)?;
         drop(activated);
-        (kernels.rows).add_picks(&products, &sent.picks(), out, count)
+        kernels.add_picks(&products, &sent.picks(), out, count)
     }
 
     /// Adds into `out` the weighted outputs of the experts on the GPU of `groups`, each an
@@ -1708,7 +1706,7 @@ impl<'a> Moe<'a> {
     /// picks.
     fn grouped_on_gpu<'e>(
         &self,
-        kernels: &Kernels,
+        kernels: &RowKernels,
         x: GpuTokens,
         groups: &[&[Pick]],
         capacity: usize,
@@ -1803,7 +1801,7 @@ impl<'a> Moe<'a> {
             .then(|| unsafe { gpu.unwritten::<u8>(capacity * row) })
             .transpose()?;
         let mut written = rows.as_mut().map(|rows| rows.slice_mut(..count * row));
-        (kernels.rows).activate(&mut gates, &ups, &sent.weights(), limit, written.as_mut())?;
+        kernels.activate(&mut gates, &ups, &sent.weights(), limit, written.as_mut())?;
         let activated = match rows {
             Some(rows) => TokenRows::Int8(Int8Rows::Own(rows)),
             None => gpu.token_rows(&gates.as_view(), hidden, capacity, true)?,
@@ -1814,7 +1812,7 @@ impl<'a> Moe<'a> {
         let downs: Vec<&GpuMatrix> = matrices.iter().map(|m| m[2]).collect();
         gpu.grouped(&downs, &spans, &activated, None, &mut products)?;
         drop(activated);
-        (kernels.rows).add_picks(&products, &sent.picks(), out, most)
+        kernels.add_picks(&products, &sent.picks(), out, most)
     }
 
     /// Adds into `out` the weighted outputs of the experts of `groups`, each an expert's picks,

@@ -29,6 +29,7 @@ use crate::matrix::{Matrix, Resident};
 use crate::ngram::{Hashes, Lookback, NgramHash};
 use crate::ops::rms_norm;
 use crate::probes::{self, Refusal};
+use crate::rows::RowKernels;
 use crate::threads::crew;
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
@@ -1452,7 +1453,7 @@ fn cache_copies<'a>(
     placed: &mut Placed<'a>,
 ) -> Result<(), GpuError> {
     let kernels = (gpus.iter().skip(1))
-        .map(|gpu| Kernels::new(gpu).map(Arc::new))
+        .map(|gpu| RowKernels::new(gpu).map(Arc::new))
         .collect::<Result<Vec<_>, GpuError>>()?;
     for block in &mut *blocks {
         block.moe.keep_caches(&kernels);
@@ -2815,7 +2816,7 @@ impl Block<'_> {
         let gpu = kernels.gpu;
         let x = gpu.upload(x).expect("the GPU takes the tokens");
         let (sums, _) =
-            (self.moe.apply_on_gpu(kernels, &x, None)).expect("the GPU runs the experts");
+            (self.moe.apply_on_gpu(&kernels.rows, &x, None)).expect("the GPU runs the experts");
         out.copy_from_slice(&gpu.download(&sums).expect("the GPU gives the sums"));
     }
 }
@@ -2887,7 +2888,7 @@ impl Block<'_> {
             ..step
         };
         let rounded = self.moe.reads_int8(kernels.gpu, tokens);
-        let start = |x: &TokenFloats| self.moe.start_on_gpu(kernels, x.tokens());
+        let start = |x: &TokenFloats| self.moe.start_on_gpu(&kernels.rows, x.tokens());
         let (x, mixes, experts) =
             step.mix_beside(Some(&output), streams, &self.moe_hyper, rounded, start)?;
         Ok(Started { x, mixes, experts })
@@ -2903,7 +2904,7 @@ impl Block<'_> {
     ) -> Result<(Pending, Vec<Picked>), GpuError> {
         let Started { x, mixes, experts } = started;
         let (output, picked) =
-            (self.moe).finish_on_gpu(&on_gpu.kernels, x.tokens(), experts, streamed)?;
+            (self.moe).finish_on_gpu(&on_gpu.kernels.rows, x.tokens(), experts, streamed)?;
         probes::moe_done(self.layer);
         let pending = Pending {
             output: Some(output),

@@ -13,7 +13,7 @@ use cudarc::driver::{
     LaunchConfig, PushKernelArg, SyncOnDrop,
 };
 use half::f16;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 /// The copies of a token's residual stream the kernels are written for.
 pub const COPIES: usize = 4;
@@ -193,8 +193,6 @@ pub struct Kernels<'g> {
     attend_wide: AttendWide<CudaFunction>,
     /// How it scores index keys [`INDEX_TILE_DIMS`] wide.
     index_wide: IndexWide<CudaFunction>,
-    /// A one for each token of the longest pass so far.
-    ones: Mutex<Arc<Buffer<f32>>>,
 }
 
 /// The blocks of index keys each token may pick from, `keep` slots a token, of `block` keys each.
@@ -303,22 +301,7 @@ impl<'g> Kernels<'g> {
             index: IndexKernels::new(gpu)?,
             attend_wide,
             index_wide,
-            ones: Mutex::new(Arc::new(gpu.upload(&[1.0])?)),
         })
-    }
-
-    /// The weights of outputs taken whole: a one for each of at least `tokens` tokens, uploaded
-    /// only for a pass longer than any before.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot hold or take them.
-    pub fn ones(&self, tokens: usize) -> Result<Arc<Buffer<f32>>, GpuError> {
-        let mut ones = self.ones.lock().unwrap_or_else(PoisonError::into_inner);
-        if ones.len() < tokens {
-            *ones = Arc::new(self.gpu.upload(&vec![1.0; tokens])?);
-        }
-        Ok(Arc::clone(&ones))
     }
 
     /// Turns the last `rope` values of each head of each row of `x`, heads `head_dim` wide, by the

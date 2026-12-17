@@ -1,15 +1,15 @@
 use super::{
     Choice, DECODED, Expert, ExpertBonus, ExpertId, KEPT_PICKS, Moe, MoveError, Pick, Picked,
-    Picks, Prefetched, Router, Routes, STEP_TOKENS, Spare, Steps, Streamed, picks, prefetch_layers,
-    score, together_on,
+    Picking, Picks, Prefetched, Router, Routes, STEP_TOKENS, Spare, Steps, Streamed, picks,
+    prefetch_layers, score, together_on,
 };
-use crate::deepseek41::config::{self, Config};
+use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::{Reference, assert_close, onto};
-use crate::deepseek41::kernels::Kernels;
 use crate::deepseek41::load::Loader;
 use crate::gguf::GgmlType;
 use crate::gpu::{Arena, Bytes, CopyMemory, Gpu, SPAN_ALIGN, Tokens};
 use crate::matrix::{Matrix, Resident};
+use crate::rows::RowKernels;
 use crate::threads::crew;
 use crate::weights::plan::{Plan, Planned, Readers};
 use crate::weights::{Weights, read_in};
@@ -28,7 +28,7 @@ use std::thread;
 static GPU: LazyLock<Gpu> = LazyLock::new(|| Gpu::new(Gpu::roomiest().unwrap()).unwrap());
 
 /// The kernels on [`GPU`].
-static KERNELS: LazyLock<Kernels<'static>> = LazyLock::new(|| Kernels::new(&GPU).unwrap());
+static KERNELS: LazyLock<RowKernels<'static>> = LazyLock::new(|| RowKernels::new(&GPU).unwrap());
 
 /// Layer `layer` of the tiny model, its routed experts still in the model's file.
 fn mapped<'a>(tiny: &'a Reference, config: &Config, layer: usize) -> Moe<'a> {
@@ -135,7 +135,7 @@ fn experts_on_the_gpu_give_the_references_outputs() {
 fn layers_on_the_gpu_give_the_references_outputs() {
     let tiny = Reference::open("tiny.gguf");
     let config = tiny.config();
-    let kernels = Kernels::new(&GPU).unwrap();
+    let kernels = RowKernels::new(&GPU).unwrap();
     let reference = Reference::open("moe.gguf");
     for i in 0..config.layers.len() {
         let mut moe = layer(&tiny, &config, i);
@@ -428,7 +428,7 @@ fn an_expert_no_hole_holds_stays_in_memory() {
 fn layers_streaming_their_experts_give_the_references_outputs() {
     let tiny = Reference::open("tiny.gguf");
     let config = tiny.config();
-    let kernels = Kernels::new(&GPU).unwrap();
+    let kernels = RowKernels::new(&GPU).unwrap();
     let reference = Reference::open("moe.gguf");
     let choices: [fn(usize) -> bool; 3] = [|_| true, |e| e % 2 == 0, |_| false];
     for i in 0..config.layers.len() {
@@ -479,7 +479,7 @@ fn layers_streaming_their_experts_give_the_references_outputs() {
 fn layers_copied_ahead_together_give_the_references_outputs() {
     let tiny = Reference::open("tiny.gguf");
     let config = tiny.config();
-    let kernels = Kernels::new(&GPU).unwrap();
+    let kernels = RowKernels::new(&GPU).unwrap();
     let reference = Reference::open("moe.gguf");
     let layers: Vec<Moe> = (0..config.layers.len())
         .map(|i| {
@@ -600,10 +600,8 @@ fn layer_of(
 ) -> Moe<'static> {
     let mut rng = StdRng::seed_from_u64(seed);
     let (hidden, experts) = (256, 8);
-    let sizes = config::Moe {
-        experts,
+    let picking = Picking {
         used: 2,
-        hidden,
         scale: 1.5,
         normalize: true,
     };
@@ -614,7 +612,7 @@ fn layer_of(
     let router = Router::new(
         Weights::Host(Resident::copy(project)),
         vec![0.0; experts],
-        &sizes,
+        picking,
     );
     let mut expert = |e: usize| {
         let [gate, up, down] = kinds(e);
@@ -637,7 +635,7 @@ fn layers_streaming_grouped_experts_give_the_outputs_of_experts_on_the_gpu() {
 
 /// [`layers_streaming_grouped_experts_give_the_outputs_of_experts_on_the_gpu`] for experts of `kind`.
 fn streamed_grouped_experts_give_those_on_the_gpu(kind: GgmlType) {
-    let kernels = Kernels::new(&GPU).unwrap();
+    let kernels = RowKernels::new(&GPU).unwrap();
     let mut rng = StdRng::seed_from_u64(8);
     let (seed, tokens) = (9, 40);
     let mut kept = grouped_layer(seed, kind);
@@ -687,7 +685,7 @@ fn streamed_grouped_experts_give_those_on_the_gpu(kind: GgmlType) {
 /// copies for a single token and for many, giving the outputs of experts on the GPU.
 #[test]
 fn experts_copied_ahead_run_from_their_copies_for_any_tokens() {
-    let kernels = Kernels::new(&GPU).unwrap();
+    let kernels = RowKernels::new(&GPU).unwrap();
     let mut rng = StdRng::seed_from_u64(11);
     let (seed, kind) = (12, GgmlType::IQ1_M);
     let mut kept = grouped_layer(seed, kind);
@@ -729,7 +727,7 @@ fn experts_copied_ahead_run_from_their_copies_for_any_tokens() {
 /// are done, as when held on the GPU.
 #[test]
 fn experts_copied_over_another_copy_run_as_held_on_the_gpu() {
-    let kernels = Kernels::new(&GPU).unwrap();
+    let kernels = RowKernels::new(&GPU).unwrap();
     let mut rng = StdRng::seed_from_u64(13);
     let (seed, kind) = (14, GgmlType::IQ1_M);
     let mut kept = grouped_layer(seed, kind);
@@ -781,7 +779,7 @@ fn experts_copied_over_another_copy_run_as_held_on_the_gpu() {
 #[test]
 fn grouped_experts_in_int8_give_the_outputs_of_their_decoded_matrices() {
     assert!(!GPU.halves(GgmlType::IQ1_M), "IQ1_M multiplies in int8");
-    let kernels = Kernels::new(&GPU).unwrap();
+    let kernels = RowKernels::new(&GPU).unwrap();
     let mut rng = StdRng::seed_from_u64(10);
     let tokens = 40;
     let exact = grouped_layer_as(11, GgmlType::IQ1_M, decoded);
@@ -978,7 +976,7 @@ fn a_few_tokens_experts_share_their_rounding_as_with_their_own() {
 fn experts_run_on_the_gpu_as_through_the_host() {
     let tiny = Reference::open("tiny.gguf");
     let config = tiny.config();
-    let kernels = Kernels::new(&GPU).unwrap();
+    let kernels = RowKernels::new(&GPU).unwrap();
     let dim = config.dim;
     for i in [0, 5] {
         let mut moe = layer(&tiny, &config, i);
@@ -1050,7 +1048,7 @@ fn cached_experts_run_together_on_their_cache_gpu_before_the_host() {
         weights
     };
     // Each cached copy holds another expert's matrices, so the outputs show which copy ran.
-    let kernels = Arc::new(Kernels::new(&GPU).unwrap());
+    let kernels = Arc::new(RowKernels::new(&GPU).unwrap());
     let (mut moe, mut want) = (
         grouped_layer(7, GgmlType::Q8_0),
         grouped_layer(7, GgmlType::Q8_0),
@@ -1083,7 +1081,7 @@ fn cached_experts_run_together_on_their_cache_gpu_before_the_host() {
 #[test]
 fn a_single_tokens_cached_experts_together_give_the_sums_of_each_alone() {
     let mut rng = StdRng::seed_from_u64(21);
-    let kernels = Arc::new(Kernels::new(&GPU).unwrap());
+    let kernels = Arc::new(RowKernels::new(&GPU).unwrap());
     let mut moe = grouped_layer(23, GgmlType::IQ1_M);
     moe.keep_caches(&[kernels]);
     // Each cached copy holds another expert's matrices, so the sums show which copy ran.
@@ -1129,7 +1127,7 @@ fn a_single_tokens_cached_experts_together_give_the_sums_of_each_alone() {
 #[test]
 fn a_chunks_cached_experts_run_in_grouped_launches() {
     let mut rng = StdRng::seed_from_u64(22);
-    let kernels = Arc::new(Kernels::new(&GPU).unwrap());
+    let kernels = Arc::new(RowKernels::new(&GPU).unwrap());
     let mut moe = grouped_layer(24, GgmlType::IQ1_M);
     moe.keep_caches(std::slice::from_ref(&kernels));
     // Each cached copy holds another expert's matrices, so the sums show which copy ran.
@@ -1232,10 +1230,10 @@ proptest! {
         let mut ranked = biased.clone();
         ranked.sort_by(|a, b| b.total_cmp(a));
         prop_assume!(ranked.windows(2).all(|w| w[0] > w[1]));
-        let sizes = config::Moe { experts, used, hidden: 1, scale: 1.5, normalize };
+        let picking = Picking { used, scale: 1.5, normalize };
         let bytes = vec![0; experts * 4];
         let project = Matrix::new(GgmlType::F32, &[1, experts as u64], &bytes).unwrap();
-        let router = Router::new(Weights::Host(Resident::copy(project)), bias, &sizes);
+        let router = Router::new(Weights::Host(Resident::copy(project)), bias, picking);
         let choices = router.choose(&scores);
         let picked: Vec<f32> = choices.iter().map(|c| biased[c.expert.0]).collect();
         prop_assert_eq!(&picked, &ranked[..used]);
@@ -1251,16 +1249,14 @@ proptest! {
 /// sum to 1.5 when `normalize`.
 fn router(bias: Vec<f32>, used: usize, normalize: bool) -> Router<'static> {
     let experts = bias.len();
-    let sizes = config::Moe {
-        experts,
+    let picking = Picking {
         used,
-        hidden: 1,
         scale: 1.5,
         normalize,
     };
     let bytes = vec![0; experts * 4];
     let project = Matrix::new(GgmlType::F32, &[1, experts as u64], &bytes).unwrap();
-    Router::new(Weights::Host(Resident::copy(project)), bias, &sizes)
+    Router::new(Weights::Host(Resident::copy(project)), bias, picking)
 }
 
 /// The experts of `choices`, in their order.
@@ -1365,7 +1361,7 @@ fn a_steered_layer_runs_the_picks_steered_to_its_gpu() {
     let mut rng = StdRng::seed_from_u64(31);
     let layer = || {
         let mut moe = grouped_layer(32, GgmlType::IQ1_M);
-        moe.router.used = 4;
+        moe.router.picking.used = 4;
         moe
     };
     let mut copied = layer();

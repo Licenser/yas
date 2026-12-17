@@ -11,7 +11,7 @@ use crate::deepseek41::engram::{Engram, EngramWeights};
 use crate::deepseek41::hyper::HyperConnection;
 use crate::deepseek41::indexer::{IndexerWeights, KeyWeights};
 use crate::deepseek41::model::draft::{Correction, DraftWeights, FlyWeights, Fusion};
-use crate::deepseek41::moe::{Expert, Moe, Router};
+use crate::deepseek41::moe::{Expert, Moe, Picking, Router};
 use crate::gguf::{GgmlType, Gguf, Metadata, MetadataError, TensorRef};
 use crate::gpu::GpuError;
 use crate::matrix::{Matrix, MatrixError};
@@ -325,7 +325,11 @@ impl<'a> Loader<'a> {
         let router = Router::new(
             self.weights(&name("ffn_gate_inp"), dim, sizes.experts)?,
             self.floats(&format!("blk.{layer}.exp_probs_b.bias"), &[sizes.experts])?,
-            sizes,
+            Picking {
+                used: sizes.used,
+                scale: sizes.scale,
+                normalize: sizes.normalize,
+            },
         );
         Ok(Moe::new(router, experts.collect(), shared))
     }
