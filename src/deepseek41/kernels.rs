@@ -44,6 +44,9 @@ const TILE_DIMS: usize = 512;
 /// Heads a block of `attend_tiles` takes.
 const TILE_HEADS: usize = 32;
 
+/// Heads a block of `attend_tiles_few` takes.
+const FEW_TILE_HEADS: usize = 16;
+
 /// Shared memory of a block of `attend_tiles`: three tiles of keys, the softmax, and the maxima
 /// by quarter of two tiles.
 const TILE_BYTES: u32 = 3 * 32 * 512 * 2 + 32 * 32 * 2 + 4 * 32 * 4 + 32 * 4;
@@ -218,6 +221,7 @@ pub struct Kernels<'g> {
 #[derive(Debug)]
 struct Tiles {
     attend: CudaFunction,
+    attend_few: CudaFunction,
     index: CudaFunction,
     index_few: CudaFunction,
 }
@@ -310,15 +314,18 @@ impl<'g> Kernels<'g> {
         let load = |name: &str| module.load_function(name);
         // Only the Ampere module holds the kernels on the tensor cores.
         let tiles = if gpu.architecture() == Architecture::Ampere {
-            let attend = load("attend_tiles")?;
-            let room = attend.set_attribute(
-                CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                TILE_BYTES.cast_signed(),
-            );
+            let (attend, attend_few) = (load("attend_tiles")?, load("attend_tiles_few")?);
+            let room = [&attend, &attend_few].map(|attend| {
+                attend.set_attribute(
+                    CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                    TILE_BYTES.cast_signed(),
+                )
+            });
             let index = load("index_tiles")?;
             let index_few = load("index_tiles_few")?;
-            room.is_ok().then_some(Tiles {
+            room.iter().all(Result::is_ok).then_some(Tiles {
                 attend,
+                attend_few,
                 index,
                 index_few,
             })
@@ -913,14 +920,26 @@ impl<'g> Kernels<'g> {
         let [own, stride, rope, head_count] = [own, keys.stride, heads.rope, heads.count].map(int);
         let [part_keys, most] = [part, most_parts].map(int);
         let round = i32::from(round);
+        let tiles = (self.tiles.as_ref()).expect("attend_tiles on the GPU");
+        let blocks = |block_heads| tokens * heads.count / block_heads * most_parts;
+        // Blocks of fewer heads are done sooner while each has a multiprocessor of its own.
+        let few = blocks(FEW_TILE_HEADS) <= self.gpu.multiprocessors() as usize;
+        let (attend, block_heads) = if few {
+            (&tiles.attend_few, FEW_TILE_HEADS)
+        } else {
+            (&tiles.attend, TILE_HEADS)
+        };
         let config = LaunchConfig {
             grid_dim: (
-                u32::try_from(tokens * heads.count / TILE_HEADS).expect("blocks fit in u32"),
-                u32::try_from(if split.is_some() { most_parts } else { 1 })
-                    .expect("parts fit in u32"),
+                u32::try_from(tokens * heads.count / block_heads).expect("blocks fit in u32"),
+                u32::try_from(most_parts).expect("parts fit in u32"),
                 1,
             ),
-            block_dim: (THREADS, 1, 1),
+            block_dim: (
+                u32::try_from(block_heads * 8).expect("threads fit in u32"),
+                1,
+                1,
+            ),
             shared_mem_bytes: TILE_BYTES,
         };
         let stream = Arc::clone(outs[0].stream());
@@ -928,8 +947,7 @@ impl<'g> Kernels<'g> {
             outs.iter_mut().map(|g| g.written(&stream)).unzip();
         let out = HeadGroups::at(addresses, per_group, halves);
         let null = 0_u64;
-        let tiles = (self.tiles.as_ref()).expect("attend_tiles on the GPU");
-        let mut launch = self.gpu.launcher(&tiles.attend);
+        let mut launch = self.gpu.launcher(attend);
         launch.arg(&out).arg(queries).arg(rows);
         match keys.compressed {
             Some(CompressedRows::Halves(compressed)) => launch.arg(compressed),

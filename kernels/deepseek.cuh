@@ -795,11 +795,14 @@ __device__ __forceinline__ uint32_t pack_halves(float lo, float hi) {
     return static_cast<uint32_t>(f2h(lo)) | static_cast<uint32_t>(f2h(hi)) << 16;
 }
 
-// attend_tiles' shared memory (ATTEND_TILES_BYTES) and a thread's place in its block of 8 warps.
-template <Architecture Arch>
+// attend_tiles' shared memory (ATTEND_TILES_BYTES) and a thread's place in its block of a warp for 4 of its HEADS
+// heads, 32 or 16.
+template <Architecture Arch, int HEADS>
 struct TileAttention {
     // The dims of a query, the keys of a tile, and the tiles of keys in shared memory.
     static constexpr int D = 512, T = 32, TILES = 3;
+    // The halves of 16 heads, the keys of a tile a thread copies its share of, and the dims a warp sums.
+    static constexpr int HALVES = HEADS / 16, EACH = T / HEADS, DIMS = D / (HEADS / 4);
     uint16_t* ks;  // [TILES][T][D] tiles of keys, 16-byte chunks swizzled by row; the queries before the first
     uint16_t* ps;  // [32][T] the softmax of a tile, swizzled likewise
     float* red;    // [4][32] each quarter of the tile's maxima of the scores, at the end of the sums
@@ -820,8 +823,8 @@ struct TileAttention {
         lane = tid & 31;
         g = lane >> 2;
         tq = lane & 3;
-        half = warp & 1;
-        quarter = warp >> 1;
+        half = warp % HALVES;
+        quarter = warp / HALVES;
         r8 = (lane & 7) + 8 * ((lane >> 3) & 1);
         c8 = lane >> 4;
     }
@@ -849,22 +852,35 @@ struct TileAttention {
             Arch::ldmatrix_x4(q[s], qs + at(16 * half + r8, 2 * s + c8));
         }
     }
-    // The row of the thread's key in the tile of the list sel, of which n are left.
-    __device__ __forceinline__ unsigned key_row(const unsigned* sel, int n) const {
-        return (tid >> 3) < n ? sel[tid >> 3] : 0u;
+    // The rows of the thread's keys in the tile of the list sel, which has room for n more.
+    struct Rows {
+        unsigned at[EACH];
+    };
+    __device__ __forceinline__ Rows key_rows(const unsigned* sel, int n) const {
+        Rows rows;
+#pragma unroll
+        for (int e = 0; e < EACH; e++) {
+            const int j = (tid >> 3) + HEADS * e;
+            rows.at[e] = j < n ? sel[j] : 0u;
+        }
+        return rows;
     }
-    // Starts to copy a tile of keys, the thread's the row `row`, of which n are left: of the `own` rows of `keys` or
+    // Starts to copy a tile of keys, the thread's the rows `rows`, of which n are left: of the `own` rows of `keys` or
     // the rows of `compressed` after them.
     __device__ __forceinline__ void load_keys(uint16_t* to, const uint16_t* keys, const uint16_t* compressed,
-                                              unsigned own, unsigned row, int n) {
-        const int j = tid >> 3;
-        const bool in = j < n;
-        const uint16_t* kc =
-            row < own ? keys + static_cast<size_t>(row) * D : compressed + static_cast<size_t>(row - own) * D;
-        const uint16_t* from = kc + 8 * (tid & 7);
+                                              unsigned own, const Rows& rows, int n) {
 #pragma unroll
-        for (int i = 0; i < 8; i++) {
-            Arch::copy_16(to + at(j, 8 * i + (tid & 7)), from + 64 * i, in ? 16 : 0);
+        for (int e = 0; e < EACH; e++) {
+            const int j = (tid >> 3) + HEADS * e;
+            const bool in = j < n;
+            const unsigned row = in ? rows.at[e] : 0u;
+            const uint16_t* kc =
+                row < own ? keys + static_cast<size_t>(row) * D : compressed + static_cast<size_t>(row - own) * D;
+            const uint16_t* from = kc + 8 * (tid & 7);
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+                Arch::copy_16(to + at(j, 8 * i + (tid & 7)), from + 64 * i, in ? 16 : 0);
+            }
         }
     }
     // The scores of the warp's 16 heads and 8 keys over all dims, Q K^T, with those past n at minus infinity;
@@ -914,13 +930,15 @@ struct TileAttention {
             }
         }
     }
-    // acc = acc rescaled + P V. A warp has 32 heads and 64 dims.
-    __device__ __forceinline__ void add_values(const uint16_t* values, float (&acc)[2][8][4]) {
+    // Sums a thread keeps: of its halves' heads, by 8 of the warp's dims.
+    using Sums = float[HALVES][DIMS / 8][4];
+    // acc = acc rescaled + P V. A warp has the block's heads and DIMS dims.
+    __device__ __forceinline__ void add_values(const uint16_t* values, Sums& acc) {
 #pragma unroll
-        for (int h = 0; h < 2; h++) {
+        for (int h = 0; h < HALVES; h++) {
             const float lo = al[16 * h + g], hi = al[16 * h + g + 8];
 #pragma unroll
-            for (int j = 0; j < 8; j++) {
+            for (int j = 0; j < DIMS / 8; j++) {
                 acc[h][j][0] *= lo;
                 acc[h][j][1] *= lo;
                 acc[h][j][2] *= hi;
@@ -929,17 +947,17 @@ struct TileAttention {
         }
 #pragma unroll
         for (int k = 0; k < T; k += 16) {
-            uint32_t pa[2][4];
+            uint32_t pa[HALVES][4];
 #pragma unroll
-            for (int h = 0; h < 2; h++) {
+            for (int h = 0; h < HALVES; h++) {
                 Arch::ldmatrix_x4(pa[h], ps + at_p(16 * h + r8, k / 8 + c8));
             }
 #pragma unroll
-            for (int j = 0; j < 8; j += 2) {
+            for (int j = 0; j < DIMS / 8; j += 2) {
                 uint32_t v[4];
-                Arch::ldmatrix_x4_trans(v, values + at(k + r8, 8 * warp + j + c8));
+                Arch::ldmatrix_x4_trans(v, values + at(k + r8, DIMS / 8 * warp + j + c8));
 #pragma unroll
-                for (int h = 0; h < 2; h++) {
+                for (int h = 0; h < HALVES; h++) {
                     Arch::mma_f16(acc[h][j], pa[h], v[0], v[1]);
                     Arch::mma_f16(acc[h][j + 1], pa[h], v[2], v[3]);
                 }
@@ -949,18 +967,18 @@ struct TileAttention {
     // Leaves the running maxima mx, the sums of the softmax and acc, not yet divided by them, in the block's slot of
     // each of its heads in `parts`, as attend_part does.
     __device__ __forceinline__ void store_part(float* parts, int t, int h0, int heads, int most_parts,
-                                               const float (&mx)[2], const float (&acc)[2][8][4]) {
+                                               const float (&mx)[2], const Sums& acc) {
         const auto slot = [&](int head) {
             return parts + ((static_cast<size_t>(t) * heads + h0 + head) * most_parts + blockIdx.y) * (D + 2);
         };
 #pragma unroll
-        for (int h = 0; h < 2; h++) {
+        for (int h = 0; h < HALVES; h++) {
 #pragma unroll
             for (int r = 0; r < 2; r++) {
                 float* to = slot(16 * h + g + 8 * r) + 2;
 #pragma unroll
-                for (int j = 0; j < 8; j++) {
-                    *reinterpret_cast<float2*>(to + 64 * warp + 8 * j + 2 * tq) =
+                for (int j = 0; j < DIMS / 8; j++) {
+                    *reinterpret_cast<float2*>(to + DIMS * warp + 8 * j + 2 * tq) =
                         make_float2(acc[h][j][2 * r], acc[h][j][2 * r + 1]);
                 }
             }
@@ -978,19 +996,19 @@ struct TileAttention {
     // Stores acc over the sums of the softmax to out, turned back by the cosines and sines cs of the dims from
     // `off`, and when `round` rounded to e4m3 in blocks of 32 dims of a head: the 8 values each of its row's 4 lanes.
     __device__ __forceinline__ void store(const HeadGroups& out, int t, int h0, const float* cs, int off, bool round,
-                                          const float (&acc)[2][8][4]) {
+                                          const Sums& acc) {
 #pragma unroll
-        for (int h = 0; h < 2; h++) {
+        for (int h = 0; h < HALVES; h++) {
 #pragma unroll
             for (int r = 0; r < 2; r++) {
                 const int head = 16 * h + g + 8 * r;
                 const float f = 1.f / ((red[head] + red[32 + head]) + (red[64 + head] + red[96 + head]));
 #pragma unroll
-                for (int b = 0; b < 2; b++) {
+                for (int b = 0; b < DIMS / 32; b++) {
                     float o[4][2];
 #pragma unroll
                     for (int j = 0; j < 4; j++) {
-                        const int d = 64 * warp + 32 * b + 8 * j + 2 * tq;
+                        const int d = DIMS * warp + 32 * b + 8 * j + 2 * tq;
                         const float v0 = acc[h][4 * b + j][2 * r] * f, v1 = acc[h][4 * b + j][2 * r + 1] * f;
                         const float2 u =
                             d >= off ? *reinterpret_cast<const float2*>(cs + d - off) : make_float2(1.f, 0.f);
@@ -1016,7 +1034,7 @@ struct TileAttention {
                     }
 #pragma unroll
                     for (int j = 0; j < 4; j++) {
-                        out.put_pair(t, h0 + head, D, 64 * warp + 32 * b + 8 * j + 2 * tq, o[j][0], o[j][1]);
+                        out.put_pair(t, h0 + head, D, DIMS * warp + 32 * b + 8 * j + 2 * tq, o[j][0], o[j][1]);
                     }
                 }
             }
@@ -1031,38 +1049,41 @@ struct TileAttention {
 // its last `rope` dims and, when `round`, rounded to e4m3, into its group's rows of `out`.
 // With `parts`, block (token, 32 heads, split) takes the `part` keys of the list from split * part on, and leaves its
 // heads' sums without the sink in their slots of `parts`, `most_parts` a head, for attend_merge.
-template <Architecture Arch>
+template <Architecture Arch, int HEADS>
 __device__ __forceinline__ void attend_tiles_block(const HeadGroups& out, const float* queries, const uint16_t* keys,
                                                    const uint16_t* compressed, int own, const unsigned* lists,
                                                    const int* counts, int stride, const float* sinks,
                                                    const float* rotations, int rope, int heads, float scale, int round,
                                                    float* parts, int part, int most_parts) {
-    using A = TileAttention<Arch>;
+    using A = TileAttention<Arch, HEADS>;
     extern __shared__ __align__(16) float sm[];
     A a(sm);
     const bool split = parts != nullptr;
-    const int blocks = heads / 32, t = blockIdx.x / blocks, h0 = blockIdx.x % blocks * 32;
+    const int blocks = heads / HEADS, t = blockIdx.x / blocks, h0 = blockIdx.x % blocks * HEADS;
     const int skip = split ? blockIdx.y * part : 0;
+    const size_t first = (static_cast<size_t>(t) * heads + h0) * A::D;
+    const unsigned* sel = lists + static_cast<size_t>(t) * stride + skip;
+    const auto tile = [&](int j) { return a.ks + j % A::TILES * A::T * A::D; };
+    // Two tiles load while the queries do, through the third; their rows with the count, as far as the list has room.
+    const int room = stride - skip;
+    const typename A::Rows rows[2] = {a.key_rows(sel, room), a.key_rows(sel + A::T, room - A::T)};
     const int n = split ? min(counts[t] - skip, part) : counts[t];
     if (split && n <= 0) {
         return;
     }
-    const size_t first = (static_cast<size_t>(t) * heads + h0) * A::D;
-    const unsigned* sel = lists + static_cast<size_t>(t) * stride + skip;
-    const auto tile = [&](int j) { return a.ks + j % A::TILES * A::T * A::D; };
-    // Two tiles load while the queries do, through the third.
-    a.load_keys(tile(0), keys, compressed, own, a.key_row(sel, n), n);
+    a.load_keys(tile(0), keys, compressed, own, rows[0], n);
     Arch::copies_grouped();
-    a.load_keys(tile(1), keys, compressed, own, a.key_row(sel + A::T, n - A::T), n - A::T);
+    a.load_keys(tile(1), keys, compressed, own, rows[1], n - A::T);
     Arch::copies_grouped();
     // The thread's row of the tile after next, read a tile ahead.
-    unsigned ahead = a.key_row(sel + 2 * A::T, n - 2 * A::T);
+    typename A::Rows ahead = a.key_rows(sel + 2 * A::T, n - 2 * A::T);
     uint32_t q[32][4];
     a.load_queries(queries + first, scale, tile(2), q);
     // The sink starts the softmax: its weight is one at the running maximum, in one lane's share of the sum. A split
     // leaves it to attend_merge.
     const float sink = !split && a.quarter == 0 && a.tq == 0 ? 1.f : 0.f;
-    float acc[2][8][4] = {}, mx[2], sum[2] = {sink, sink}, s[4];
+    typename A::Sums acc = {};
+    float mx[2], sum[2] = {sink, sink}, s[4];
 #pragma unroll
     for (int i = 0; i < 2; i++) {
         mx[i] = split ? -INFINITY : sinks[h0 + 16 * a.half + a.g + 8 * i];
@@ -1080,7 +1101,7 @@ __device__ __forceinline__ void attend_tiles_block(const HeadGroups& out, const 
         const int later = n - (j + 2) * A::T;
         a.load_keys(tile(j + 2), keys, compressed, own, ahead, later);
         Arch::copies_grouped();
-        ahead = a.key_row(sel + (j + 3) * A::T, later - A::T);
+        ahead = a.key_rows(sel + (j + 3) * A::T, later - A::T);
         Arch::template copies_pending<1>();
         __syncthreads();
         a.add_values(tile(j), acc);
@@ -1109,14 +1130,18 @@ __device__ __forceinline__ void attend_tiles_block(const HeadGroups& out, const 
     }
 }
 
+// A block takes 32 heads, or 16 for launches with a multiprocessor for each of their blocks.
 #define ATTEND_TILES(Arch)                                                                                       \
-    extern "C" __global__ void __launch_bounds__(256, 1)                                                         \
-        attend_tiles(const __grid_constant__ HeadGroups out, const float* queries, const uint16_t* keys,         \
-                     const uint16_t* compressed, int own, const unsigned* lists, const int* counts, int stride,  \
-                     const float* sinks, const float* rotations, int rope, int heads, float scale, int round,    \
-                     float* parts, int part, int most_parts) {                                                   \
-        attend_tiles_block<Arch>(out, queries, keys, compressed, own, lists, counts, stride, sinks, rotations,   \
-                                 rope, heads, scale, round, parts, part, most_parts);                            \
+    ATTEND_TILES_OF(Arch, attend_tiles, 32)                                                                      \
+    ATTEND_TILES_OF(Arch, attend_tiles_few, 16)
+#define ATTEND_TILES_OF(Arch, name, HEADS)                                                                       \
+    extern "C" __global__ void __launch_bounds__(HEADS * 8, 1)                                                   \
+        name(const __grid_constant__ HeadGroups out, const float* queries, const uint16_t* keys,                 \
+             const uint16_t* compressed, int own, const unsigned* lists, const int* counts, int stride,          \
+             const float* sinks, const float* rotations, int rope, int heads, float scale, int round,            \
+             float* parts, int part, int most_parts) {                                                           \
+        attend_tiles_block<Arch, HEADS>(out, queries, keys, compressed, own, lists, counts, stride, sinks,       \
+                                        rotations, rope, heads, scale, round, parts, part, most_parts);          \
     }
 
 // index_scores on the tensor cores for heads 128 wide, f16 in, f32 sums: the queries and keys are e2m1 times powers
