@@ -1,7 +1,7 @@
 //! The operations of the integer products in scalar arithmetic, for any CPU.
 
-use super::{Product, Q8Token, SUB, Signs, Simd, products_in};
-use crate::gguf::GgmlType;
+use super::{Q8Token, RowProduct, SUB, Signs, Simd, integers, products_in};
+use crate::backend::Products;
 use half::f16;
 
 /// Scalar arithmetic, a sub-block's bytes in an array.
@@ -187,4 +187,7 @@ impl Simd for Native {
     }
 }
 
-products_in!(Native);
+products_in!(
+    #[inline]
+    Native
+);

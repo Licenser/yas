@@ -3,6 +3,7 @@
 use super::grids::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID};
 use super::u16_at;
 use super::{MXFP4_LEVELS, e8m0_half};
+use crate::backend::Products;
 use crate::gguf::GgmlType;
 
 #[cfg(target_arch = "x86_64")]
@@ -95,14 +96,35 @@ fn quantized(x: &[f32]) -> Q8Token {
 /// values made by [`Q8Token::of`] for the type, one product per token.
 pub type Product = fn(&[u8], &[Q8Token], &mut [f32]);
 
+/// How the CPU multiplies the rows of a type with tokens.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum RowProduct {
+    /// In integers, the tokens quantized to 8 bits.
+    Integers(Product),
+    /// In floats, each row decoded first.
+    Floats,
+}
+
+impl RowProduct {
+    /// The integer product `cpu` has for rows of `kind`, if any.
+    fn of(cpu: &impl Products<Levels = Self>, kind: GgmlType) -> Option<Product> {
+        let all = cpu.levels().into_iter();
+        all.filter(|(of, _)| *of == kind)
+            .find_map(|(_, product)| match product {
+                Self::Integers(product) => Some(product),
+                Self::Floats => None,
+            })
+    }
+}
+
 /// The integer product for rows of `kind`, if it has one: in vectors where the CPU has them.
 #[must_use]
 pub fn product(kind: GgmlType) -> Option<Product> {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("f16c") {
-        return avx2::product(kind);
+        return RowProduct::of(&avx2::Avx2, kind);
     }
-    native::product(kind)
+    RowProduct::of(&native::Native, kind)
 }
 
 /// Tokens whose sums are kept together, so each sub-block is decoded once for all of them.
@@ -955,82 +977,117 @@ unsafe fn q5_k<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     }
 }
 
-/// Defines `product`, the integer product for rows of a kind in `$simd`'s operations, compiled
-/// with `$feature`s enabled.
+/// The product `$product` in `$simd`'s operations, compiled with `$features`.
+macro_rules! integers {
+    (#[$features:meta] $simd:ty, $product:ident) => {{
+        #[$features]
+        unsafe fn run(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+            // SAFETY: compiled with the instruction set the operations use.
+            unsafe { super::$product::<$simd>(row, tokens, out) }
+        }
+        // SAFETY: `super::product` hands these out only where the CPU has the instruction set.
+        RowProduct::Integers(|row, tokens, out| unsafe { run(row, tokens, out) })
+    }};
+}
+use integers;
+
+/// The products of each type in `$simd`'s operations, compiled with `$features`.
 macro_rules! products_in {
-    ($simd:ty $(, $feature:literal)*) => {
-        /// The integer product for rows of `kind` in these operations, if it has one.
-        pub(super) fn product(kind: GgmlType) -> Option<Product> {
-            $(#[target_feature(enable = $feature)])*
-            unsafe fn iq2_xxs(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
-                // SAFETY: compiled with the instruction set the operations use.
-                unsafe { super::iq2_xxs::<$simd>(row, tokens, out) }
+    (#[$features:meta] $simd:ident) => {
+        impl Products for $simd {
+            type Levels = RowProduct;
+
+            fn iq2_xxs(&self) -> RowProduct {
+                integers!(
+                    #[$features]
+                    $simd,
+                    iq2_xxs
+                )
             }
-            $(#[target_feature(enable = $feature)])*
-            unsafe fn iq2_xs(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
-                // SAFETY: compiled with the instruction set the operations use.
-                unsafe { super::iq2_xs::<$simd>(row, tokens, out) }
+
+            fn iq2_xs(&self) -> RowProduct {
+                integers!(
+                    #[$features]
+                    $simd,
+                    iq2_xs
+                )
             }
-            $(#[target_feature(enable = $feature)])*
-            unsafe fn iq1_m(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
-                // SAFETY: compiled with the instruction set the operations use.
-                unsafe { super::iq1_m::<$simd>(row, tokens, out) }
+
+            fn iq1_m(&self) -> RowProduct {
+                integers!(
+                    #[$features]
+                    $simd,
+                    iq1_m
+                )
             }
-            $(#[target_feature(enable = $feature)])*
-            unsafe fn mxfp4(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
-                // SAFETY: compiled with the instruction set the operations use.
-                unsafe { super::mxfp4::<$simd>(row, tokens, out) }
+
+            fn q4_k(&self) -> RowProduct {
+                integers!(
+                    #[$features]
+                    $simd,
+                    q4_k
+                )
             }
-            $(#[target_feature(enable = $feature)])*
-            unsafe fn iq3_xxs(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
-                // SAFETY: compiled with the instruction set the operations use.
-                unsafe { super::iq3_xxs::<$simd>(row, tokens, out) }
+
+            fn q5_k(&self) -> RowProduct {
+                integers!(
+                    #[$features]
+                    $simd,
+                    q5_k
+                )
             }
-            $(#[target_feature(enable = $feature)])*
-            unsafe fn iq1_s(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
-                // SAFETY: compiled with the instruction set the operations use.
-                unsafe { super::iq1_s::<$simd>(row, tokens, out) }
+
+            fn q6_k(&self) -> RowProduct {
+                integers!(
+                    #[$features]
+                    $simd,
+                    q6_k
+                )
             }
-            $(#[target_feature(enable = $feature)])*
-            unsafe fn iq3_s(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
-                // SAFETY: compiled with the instruction set the operations use.
-                unsafe { super::iq3_s::<$simd>(row, tokens, out) }
+
+            fn mxfp4(&self) -> RowProduct {
+                integers!(
+                    #[$features]
+                    $simd,
+                    mxfp4
+                )
             }
-            $(#[target_feature(enable = $feature)])*
-            unsafe fn iq2_s(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
-                // SAFETY: compiled with the instruction set the operations use.
-                unsafe { super::iq2_s::<$simd>(row, tokens, out) }
+
+            fn iq3_xxs(&self) -> RowProduct {
+                integers!(
+                    #[$features]
+                    $simd,
+                    iq3_xxs
+                )
             }
-            $(#[target_feature(enable = $feature)])*
-            unsafe fn q6_k(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
-                // SAFETY: compiled with the instruction set the operations use.
-                unsafe { super::q6_k::<$simd>(row, tokens, out) }
+
+            fn iq1_s(&self) -> RowProduct {
+                integers!(
+                    #[$features]
+                    $simd,
+                    iq1_s
+                )
             }
-            $(#[target_feature(enable = $feature)])*
-            unsafe fn q4_k(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
-                // SAFETY: compiled with the instruction set the operations use.
-                unsafe { super::q4_k::<$simd>(row, tokens, out) }
+
+            fn iq3_s(&self) -> RowProduct {
+                integers!(
+                    #[$features]
+                    $simd,
+                    iq3_s
+                )
             }
-            $(#[target_feature(enable = $feature)])*
-            unsafe fn q5_k(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
-                // SAFETY: compiled with the instruction set the operations use.
-                unsafe { super::q5_k::<$simd>(row, tokens, out) }
+
+            fn iq2_s(&self) -> RowProduct {
+                integers!(
+                    #[$features]
+                    $simd,
+                    iq2_s
+                )
             }
-            // SAFETY: `super::product` hands these out only where the CPU has the instruction set.
-            Some(match kind {
-                GgmlType::IQ2_XXS => |row, tokens, out| unsafe { iq2_xxs(row, tokens, out) },
-                GgmlType::IQ2_XS => |row, tokens, out| unsafe { iq2_xs(row, tokens, out) },
-                GgmlType::IQ1_M => |row, tokens, out| unsafe { iq1_m(row, tokens, out) },
-                GgmlType::MXFP4 => |row, tokens, out| unsafe { mxfp4(row, tokens, out) },
-                GgmlType::IQ3_XXS => |row, tokens, out| unsafe { iq3_xxs(row, tokens, out) },
-                GgmlType::IQ1_S => |row, tokens, out| unsafe { iq1_s(row, tokens, out) },
-                GgmlType::IQ3_S => |row, tokens, out| unsafe { iq3_s(row, tokens, out) },
-                GgmlType::IQ2_S => |row, tokens, out| unsafe { iq2_s(row, tokens, out) },
-                GgmlType::Q6_K => |row, tokens, out| unsafe { q6_k(row, tokens, out) },
-                GgmlType::Q4_K => |row, tokens, out| unsafe { q4_k(row, tokens, out) },
-                GgmlType::Q5_K => |row, tokens, out| unsafe { q5_k(row, tokens, out) },
-                _ => return None,
-            })
+
+            fn q8_0(&self) -> RowProduct {
+                RowProduct::Floats
+            }
         }
     };
 }

@@ -1,7 +1,7 @@
 //! The operations of the integer products in AVX2 vectors, a sub-block's 32 values in one.
 
-use super::{Product, Q8Token, SUB, Signs, Simd, products_in, quantized};
-use crate::gguf::GgmlType;
+use super::{Q8Token, RowProduct, SUB, Signs, Simd, integers, products_in, quantized};
+use crate::backend::Products;
 use std::arch::x86_64::{
     __m128i, __m256i, _mm_add_epi16, _mm_add_epi32, _mm_and_si128, _mm_cvtepu8_epi16, _mm_cvtph_ps,
     _mm_cvtsi32_si128, _mm_cvtsi64_si128, _mm_cvtsi128_si32, _mm_cvtss_f32, _mm_loadu_si128,
@@ -389,7 +389,10 @@ impl Simd for Avx2 {
     }
 }
 
-products_in!(Avx2, "avx2", "f16c");
+products_in!(
+    #[target_feature(enable = "avx2,f16c")]
+    Avx2
+);
 
 /// [`Q8Token::new`], compiled for AVX2.
 #[target_feature(enable = "avx2")]

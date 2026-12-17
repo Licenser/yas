@@ -10,7 +10,7 @@ pub(crate) use turing::Turing;
 use crate::gguf::GgmlType;
 use crate::kernels::Entry;
 
-/// How an architecture multiplies matrices of each type that holds int8 levels.
+/// How the CPU or an architecture of GPUs multiplies matrices of each type that holds int8 levels.
 pub(crate) trait Products {
     /// What it runs for one type.
     type Levels;
