@@ -5,6 +5,7 @@ mod tests;
 
 use super::{Layout, Matrix};
 use crate::gpu::Locked;
+use crate::host;
 use crate::probes;
 use crate::quant::WeightType;
 use memmap2::{Mmap, MmapMut};
@@ -83,8 +84,7 @@ impl Region {
             })
             .collect();
         probes::read_in_start(matrices.len(), total);
-        // A mapping holds at least a byte.
-        let memory = MmapMut::map_anon(total.max(1))?;
+        let memory = blank(total)?;
         Ok(Self {
             memory,
             layouts: matrices.iter().map(|matrix| matrix.layout).collect(),
@@ -111,7 +111,7 @@ impl Region {
         let lengths: Vec<usize> = shapes.iter().map(length).collect();
         let total = lengths.iter().sum();
         probes::read_in_start(shapes.len(), total);
-        let memory = MmapMut::map_anon(total.max(1))?;
+        let memory = blank(total)?;
         let (mut layouts, mut starts, mut at) = (Vec::new(), Vec::new(), 0);
         for (&(kind, rows, cols), length) in shapes.iter().zip(lengths) {
             let dims = [cols as u64, rows as u64];
@@ -173,6 +173,14 @@ impl Region {
             })
             .collect())
     }
+}
+
+/// `total` bytes of zeroed memory for weights, spread over the machine's memory nodes.
+fn blank(total: usize) -> io::Result<MmapMut> {
+    // A mapping holds at least a byte.
+    let mut memory = MmapMut::map_anon(total.max(1))?;
+    host::spread(&mut memory);
+    Ok(memory)
 }
 
 /// `matrices` copied into one region.

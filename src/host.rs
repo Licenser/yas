@@ -1,13 +1,15 @@
-//! What the system tells of the machine's memory.
+//! What the system tells of the machine's memory, and where it puts the process's.
 
 #[cfg(test)]
 mod tests;
 
 use crate::gpu::Bytes;
 use crate::stats::field;
-use std::fs;
+use memmap2::MmapMut;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::OnceLock;
+use std::{fs, io};
 
 /// Bytes of a page of the system's memory.
 pub fn page() -> usize {
@@ -35,14 +37,19 @@ pub(crate) fn available() -> Option<Bytes> {
 /// The bytes ZFS's cache gives back when they are asked for, which the kernel does not count as
 /// available, from the `stats` it tells.
 fn evictable(stats: &str) -> Option<usize> {
-    let size = value(stats, "size")?;
-    Some(size.saturating_sub(value(stats, "c_min")?))
+    let size = number(stats, "size")?;
+    Some(size.saturating_sub(number(stats, "c_min")?))
 }
 
 /// The number at the end of the line of `stats` that starts with `name`.
-fn value(stats: &str, name: &str) -> Option<usize> {
+fn number(stats: &str, name: &str) -> Option<usize> {
+    value(stats, name)?.parse().ok()
+}
+
+/// The word at the end of the line of `stats` that starts with `name`.
+fn value<'s>(stats: &'s str, name: &str) -> Option<&'s str> {
     let mut lines = stats.lines().map(str::split_whitespace);
-    lines.find_map(|mut words| (words.next()? == name).then(|| words.last()?.parse().ok())?)
+    lines.find_map(|mut words| (words.next()? == name).then(|| words.last())?)
 }
 
 /// The process's control group in `groups`, the text of `/proc/self/cgroup`.
@@ -62,8 +69,79 @@ fn left_in(root: &Path, path: &str) -> Option<usize> {
         let most: usize = read("memory.max")?.trim().parse().ok()?;
         let taken: usize = read("memory.current")?.trim().parse().ok()?;
         let stats = read("memory.stat")?;
-        let files = ["active_file", "inactive_file"].map(|name| value(&stats, name).unwrap_or(0));
+        let files = ["active_file", "inactive_file"].map(|name| number(&stats, name).unwrap_or(0));
         Some((most + files.iter().sum::<usize>()).saturating_sub(taken))
     });
     left.min()
+}
+
+/// The numbers of a kernel list such as `0,24` or `0-1`.
+pub(crate) fn list(text: &str) -> Option<BTreeSet<usize>> {
+    let mut numbers = BTreeSet::new();
+    for item in text.split(',') {
+        let (first, last) = item.split_once('-').unwrap_or((item, item));
+        let (first, last): (usize, usize) = (first.parse().ok()?, last.parse().ok()?);
+        if first > last {
+            return None;
+        }
+        numbers.extend(first..=last);
+    }
+    Some(numbers)
+}
+
+/// Spreads the pages of `memory` that are yet to be written evenly over the memory nodes of the
+/// CPUs the process may use, so that its threads read from all of them at once.
+pub(crate) fn spread(memory: &mut MmapMut) {
+    let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let allowed = |name: &str| value(&status, name);
+    let cpus_of = |node: usize| {
+        let path = format!("/sys/devices/system/node/node{node}/cpulist");
+        list(fs::read_to_string(path).ok()?.trim())
+    };
+    let lists = allowed("Mems_allowed_list:").zip(allowed("Cpus_allowed_list:"));
+    let lists = lists.and_then(|(nodes, cpus)| Some((list(nodes)?, list(cpus)?)));
+    let nodes = lists.map_or(BTreeSet::new(), |(nodes, cpus)| near(nodes, &cpus, cpus_of));
+    if nodes.len() > 1
+        && let Err(error) = interleave(memory, &nodes)
+    {
+        tracing::warn!("cannot spread the weights over the memory nodes {nodes:?}: {error}");
+    }
+}
+
+/// Those of `nodes` that have one of `cpus`, as `cpus_of` tells a node's.
+fn near(
+    nodes: BTreeSet<usize>,
+    cpus: &BTreeSet<usize>,
+    cpus_of: impl Fn(usize) -> Option<BTreeSet<usize>>,
+) -> BTreeSet<usize> {
+    let has_one = |node: &usize| cpus_of(*node).is_some_and(|of| !of.is_disjoint(cpus));
+    nodes.into_iter().filter(has_one).collect()
+}
+
+/// Has the pages of `memory` come from each of `nodes` in turn.
+fn interleave(memory: &mut MmapMut, nodes: &BTreeSet<usize>) -> io::Result<()> {
+    const BITS: usize = libc::c_ulong::BITS as usize;
+    let most = nodes.last().map_or(0, |last| last + 1);
+    let mut mask = vec![0 as libc::c_ulong; most.div_ceil(BITS)];
+    for node in nodes {
+        mask[node / BITS] |= 1 << (node % BITS);
+    }
+    // SAFETY: the call sets where the mapping's pages come from and leaves their bytes; the mask
+    // holds the bits it reads, one less than it is told.
+    let done = unsafe {
+        libc::syscall(
+            libc::SYS_mbind,
+            memory.as_mut_ptr(),
+            memory.len(),
+            libc::MPOL_INTERLEAVE,
+            mask.as_ptr(),
+            mask.len() * BITS + 1,
+            0,
+        )
+    };
+    if done == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }

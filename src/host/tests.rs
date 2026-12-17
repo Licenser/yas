@@ -1,4 +1,6 @@
-use super::{available, evictable, group, left_in, page};
+use super::{available, evictable, group, interleave, left_in, list, near, page};
+use memmap2::MmapMut;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
@@ -49,4 +51,38 @@ fn the_tightest_control_group_limits_what_is_left() {
     assert_eq!(left("outer/inner"), Some(0));
     assert_eq!(left("other"), None);
     assert_eq!(left_in(Path::new("/nowhere"), "outer"), None);
+}
+
+#[test]
+fn kernel_lists_hold_ranges_and_single_numbers() {
+    let read = |text| list(text).map(Vec::from_iter);
+    assert_eq!(read("24,0"), Some(vec![0, 24]));
+    assert_eq!(read("2-3,7"), Some(vec![2, 3, 7]));
+    for malformed in ["", "a", "1-", "3-1", "1,,2"] {
+        assert_eq!(read(malformed), None, "{malformed:?}");
+    }
+}
+
+/// Memory comes from the nodes whose CPUs the process may use, so from none without a CPU.
+#[test]
+fn memory_comes_from_the_nodes_of_the_processs_cpus() {
+    let cpus_of = |node| {
+        [list("0-3"), list("4-7"), None]
+            .get(node)
+            .cloned()
+            .flatten()
+    };
+    let nodes = |cpus: &str| near(BTreeSet::from([0, 1, 2]), &list(cpus).unwrap(), cpus_of);
+    assert_eq!(nodes("1,6"), BTreeSet::from([0, 1]));
+    assert_eq!(nodes("4"), BTreeSet::from([1]));
+}
+
+#[test]
+fn the_system_takes_the_nodes_memory_comes_from() {
+    let mut memory = MmapMut::map_anon(3 * page() + 1).unwrap();
+    let nodes = fs::read_to_string("/sys/devices/system/node/has_memory").unwrap();
+    interleave(&mut memory, &list(nodes.trim()).unwrap()).unwrap();
+    memory.fill(7);
+    assert!(memory.iter().all(|&byte| byte == 7));
+    assert!(interleave(&mut memory, &BTreeSet::from([usize::BITS as usize * 16])).is_err());
 }

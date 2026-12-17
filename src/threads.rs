@@ -4,10 +4,11 @@
 #[cfg(test)]
 mod tests;
 
+use crate::host;
 use crate::timings::Timings;
 use std::cell::Cell;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::hint::spin_loop;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
@@ -92,33 +93,17 @@ impl Told {
         let folder = format!("/sys/devices/system/cpu/cpu{}", cpu.0);
         let read = |name: &str| fs::read_to_string(Path::new(&folder).join(name));
         let list = read("topology/thread_siblings_list").map_err(ThreadsError::Topology)?;
-        let siblings = siblings(list.trim())?;
+        let siblings = host::list(list.trim()).ok_or(ThreadsError::Siblings(list))?;
         // The kernel's own measure, which not every one tells, else the highest clock.
         let speed = ["cpu_capacity", "cpufreq/cpuinfo_max_freq"]
             .iter()
             .find_map(|name| read(name).ok()?.trim().parse().ok());
         Ok(Self {
             cpu,
-            core: siblings.first().copied().unwrap_or(cpu),
+            core: siblings.first().copied().map_or(cpu, Cpu),
             speed: speed.unwrap_or(0),
         })
     }
-}
-
-/// The CPUs of a kernel CPU list such as `0,24` or `0-1`, in order.
-fn siblings(text: &str) -> Result<BTreeSet<Cpu>, ThreadsError> {
-    let malformed = || ThreadsError::Siblings(text.to_owned());
-    let number = |text: &str| text.parse::<usize>().map_err(|_| malformed());
-    let mut cpus = BTreeSet::new();
-    for item in text.split(',') {
-        let (first, last) = item.split_once('-').unwrap_or((item, item));
-        let (first, last) = (number(first)?, number(last)?);
-        if first > last {
-            return Err(malformed());
-        }
-        cpus.extend((first..=last).map(Cpu));
-    }
-    Ok(cpus)
 }
 
 /// The engine thread's CPU and the crew beside it.

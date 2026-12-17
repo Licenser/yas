@@ -1,4 +1,4 @@
-use super::{Cpu, Cpus, Crew, ThreadsError, Told, siblings};
+use super::{Cpu, Cpus, Crew, Told};
 use proptest::collection::vec;
 use proptest::prelude::*;
 use std::collections::BTreeSet;
@@ -15,22 +15,6 @@ fn cpus(ids: &[usize]) -> Vec<Cpu> {
 fn told(cpu: usize, core: usize, speed: usize) -> Told {
     let (cpu, core) = (Cpu(cpu), Cpu(core));
     Told { cpu, core, speed }
-}
-
-#[test]
-fn reads_ranges_and_single_cpus() {
-    let read = |list| siblings(list).unwrap().into_iter().collect::<Vec<_>>();
-    assert_eq!(read("24,0"), cpus(&[0, 24]));
-    assert_eq!(read("0-1"), cpus(&[0, 1]));
-    assert_eq!(read("2-3,7"), cpus(&[2, 3, 7]));
-}
-
-#[test]
-fn rejects_malformed_lists() {
-    for list in ["", "a", "1-", "3-1", "1,,2"] {
-        let read = siblings(list);
-        assert!(matches!(read, Err(ThreadsError::Siblings(_))), "{list:?}");
-    }
 }
 
 /// The engine thread keeps the first of cores alike, and the fastest where they differ.
