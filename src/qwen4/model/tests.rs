@@ -5,7 +5,7 @@ use crate::experts::limits::PREFETCH_TOKENS;
 use crate::experts::places::{Places, Settings};
 use crate::fixture::assert_close;
 use crate::gguf::Gguf;
-use crate::gpu::{Bytes, Gpu, MATRIX_ALIGN, own_of_each_architecture};
+use crate::gpu::{Bytes, MATRIX_ALIGN, Own, several_of_each_architecture};
 use crate::model::Model as Loaded;
 use crate::model::fixture::{QWEN4, Tiny, each_of, qwen4};
 use crate::payoff::{Phase, Plan};
@@ -109,7 +109,7 @@ fn a_few_tokens_at_once_get_the_logits_each_gets_alone() {
 
 /// The trunk of the model of `gguf` among `gpus`, each with room for `experts` experts beside the
 /// page tables of the others, `ram` of them in memory too.
-fn among<'a>(gguf: &'a Gguf, gpus: &'a [Gpu], experts: usize, ram: usize) -> Model<'a> {
+fn among<'a>(gguf: &'a Gguf, gpus: &'a [Own], experts: usize, ram: usize) -> Model<'a> {
     let matrices = gguf.tensors().filter(|(name, _)| name.contains("_exps."));
     let sizes = matrices.map(|(_, tensor)| tensor.bytes.len() / EXPERTS);
     let expert = 3 * sizes.max().unwrap().next_multiple_of(MATRIX_ALIGN);
@@ -118,7 +118,12 @@ fn among<'a>(gguf: &'a Gguf, gpus: &'a [Gpu], experts: usize, ram: usize) -> Mod
         ram: Some(Bytes(ram * expert)),
         ..Settings::default()
     };
-    Model::load_among(gguf, false, Places::new(gpus, settings).unwrap()).unwrap()
+    Model::load_among(
+        gguf,
+        false,
+        Places::new(gpus.iter().map(|own| &**own), settings).unwrap(),
+    )
+    .unwrap()
 }
 
 /// How many experts of the trunk there are.
@@ -161,17 +166,12 @@ fn passes_the_host_has_a_part_in_give_their_logits_where_others_are_captured() {
 fn a_prompt_gives_the_same_logits_in_any_passes_and_places() {
     let gguf = tiny(FLOATS, VOCAB);
     let tokens = text(TOKENS);
-    for gpu in own_of_each_architecture() {
-        let second = Gpu::new(gpu.ordinal()).unwrap();
-        let gpus = [gpu, second];
+    for gpus in several_of_each_architecture::<2>() {
         let mut alone = None;
         for (cards, room, lie) in LIES {
             let model = among(&gguf, &gpus[..cards], room, 0);
             assert_eq!(counts(&model, cards + 1), lie[..=cards]);
-            let what = format!(
-                "{:?}, {lie:?} experts in the places",
-                gpus[0].architecture()
-            );
+            let what = format!("{lie:?} experts in the places");
             let singles = each(&model, &tokens, &[1; TOKENS]);
             let alone = alone.get_or_insert_with(|| singles.clone());
             assert_close(&singles, alone, HALVES, &what);
@@ -190,9 +190,7 @@ fn a_prompt_gives_the_same_logits_in_any_passes_and_places() {
 fn a_token_gets_the_same_logits_wherever_its_experts_lie() {
     let gguf = tiny(LEVELS, VOCAB);
     let tokens = text(FEW);
-    for gpu in own_of_each_architecture() {
-        let second = Gpu::new(gpu.ordinal()).unwrap();
-        let gpus = [gpu, second];
+    for gpus in several_of_each_architecture::<2>() {
         let mut alone = None;
         for (cards, room, lie) in LIES {
             for count in [1, FEW] {
@@ -204,7 +202,7 @@ fn a_token_gets_the_same_logits_wherever_its_experts_lie() {
                 let apart: Vec<f32> = got.iter().zip(&*want).map(|(g, w)| g - w).collect();
                 let bound = if lie[cards] > 0 { 0.03 } else { 1e-6 };
                 let off = norm(&apart) / norm(want);
-                assert!(off <= bound, "{:?}, {lie:?} {count} tokens: {off}", gpus[0]);
+                assert!(off <= bound, "{lie:?} {count} tokens: {off}");
             }
         }
     }
@@ -216,19 +214,17 @@ fn a_token_gets_the_same_logits_wherever_its_experts_lie() {
 fn experts_follow_the_text() {
     let gguf = tiny(FLOATS, VOCAB);
     let tokens = text(TOKENS);
-    for gpu in own_of_each_architecture() {
-        let second = Gpu::new(gpu.ordinal()).unwrap();
-        let gpus = [gpu, second];
+    for gpus in several_of_each_architecture::<2>() {
         let want = each(&among(&gguf, &gpus[..1], EVERY, 0), &tokens, &[10; 6]);
         let model = among(&gguf, &gpus, EVERY / 3, 4);
         let lie = model.places().places();
         for chunks in [&[1; TOKENS][..], &[8, 8, 8, 8, 8, 8, 8, 4]] {
             let got = each(&model, &tokens, chunks);
-            assert_close(&got, &want, HALVES, &format!("{:?} {chunks:?}", gpus[0]));
+            assert_close(&got, &want, HALVES, &format!("{chunks:?}"));
         }
         assert_ne!(model.places().places(), lie, "the experts stayed");
         // The memory of long passes holds copies beside those in slots.
-        assert!(counts(&model, 1)[0] >= EVERY / 3, "{:?}", gpus[0]);
+        assert!(counts(&model, 1)[0] >= EVERY / 3);
         let picked = model.places().picked();
         assert!(
             picked
@@ -244,8 +240,7 @@ fn experts_follow_the_text() {
 #[test]
 fn the_hottest_experts_take_the_places_of_layers_that_started_whole() {
     let (gguf, tokens) = (tiny(FLOATS, VOCAB), text(TOKENS));
-    for gpu in own_of_each_architecture() {
-        let gpus = [Gpu::new(gpu.ordinal()).unwrap(), gpu];
+    for gpus in several_of_each_architecture::<2>() {
         for count in [1, 2] {
             let model = among(&gguf, &gpus[..count], EXPERTS + 1, 2);
             let at_start = model.places().for_good();

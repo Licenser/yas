@@ -5,8 +5,7 @@ use super::places::{Blocks, Places, Settings};
 use super::{Copies, Expert, ExpertId, Moe, Picking, Router};
 use crate::gguf::fixture::{Spec, model, spec};
 use crate::gguf::{GgmlType, Gguf};
-use crate::gpu::fixture::own_of_each_architecture;
-use crate::gpu::{Bytes, Gpu, Tokens};
+use crate::gpu::{Bytes, Gpu, Tokens, opened};
 use crate::matrix::{Matrix, Resident};
 use crate::quant::fixture::drawn_within;
 use crate::rows::Score;
@@ -47,8 +46,7 @@ pub(super) const MEMORY: Seat = Seat {
 /// For each architecture the machine has, two places on GPUs of it, whose memory the tests of experts
 /// alone lend.
 pub(super) fn cards() -> impl Iterator<Item = [&'static Gpu; 2]> {
-    static CARDS: LazyLock<[Vec<Gpu>; 2]> =
-        LazyLock::new(|| [(); 2].map(|()| own_of_each_architecture().collect()));
+    static CARDS: LazyLock<[Vec<Gpu>; 2]> = LazyLock::new(|| [(); 2].map(|()| opened()));
     let [firsts, seconds] = &*CARDS;
     firsts.iter().zip(seconds).map(|(a, b)| [a, b])
 }

@@ -37,6 +37,10 @@ pub const LONG_VOCAB: usize = 33_024;
 /// same sums gives: keys, values and long calls of the delta nets round to f16.
 pub const HALVES: f32 = 2e-3;
 
+/// How far logits of a model in [`LEVELS`] lie apart, as [`HALVES`] counts it, once a rounding of
+/// what an int8 product reads falls to the other side; those of another text lie further apart.
+pub const STEPS: f32 = 0.1;
+
 /// Rows of each range of the table that the n-grams' heads hash into.
 const BUCKET: u64 = 251;
 

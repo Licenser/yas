@@ -164,7 +164,7 @@ pub fn replay(
 }
 
 /// The token of the highest logit.
-pub(crate) fn best(logits: &[f32]) -> TokenId {
+fn best(logits: &[f32]) -> TokenId {
     let (index, _) = (logits.iter().enumerate())
         .max_by(|a, b| a.1.total_cmp(b.1))
         .expect("a logit a token");

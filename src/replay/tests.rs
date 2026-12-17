@@ -1,6 +1,6 @@
 use super::{Hash, Logits, Replay, from_bytes, greedy, replay, to_bytes};
 use crate::chat::ChatTemplate;
-use crate::model::fixture::{BEGIN, END, ids, on_each, thinker};
+use crate::model::fixture::{BEGIN, END, drafts_of, ids, on_each, thinker};
 use crate::model::{Drafting, Model};
 use crate::payoff::Phase;
 use crate::prompt::Prompt;
@@ -71,7 +71,8 @@ fn replays_hash_the_logits_after_the_prompt_and_after_every_step() {
         assert_eq!(first.hashes.len(), 1 + answer.len());
         let again = hashed(model, plain, &answer);
         assert_eq!(again.hashes, first.hashes);
-        let drafted = hashed(model, tiny.drafting().as_ref(), &answer);
+        let drafts = drafts_of(model, tiny.drafter.as_ref(), true);
+        let drafted = hashed(model, drafts.as_ref(), &answer);
         assert!(drafted.drafts.read > 0, "{:?}", drafted.drafts);
         assert_eq!(drafted.hashes, first.hashes);
         let mut elsewhere = answer.clone();
@@ -89,7 +90,8 @@ fn replays_hash_the_logits_after_the_prompt_and_after_every_step() {
 fn each_step_tells_whether_the_answer_reasons_after_it() {
     on_each(|tiny| {
         let answer = [BEGIN, TokenId(7), TokenId(8), END, TokenId(9)];
-        let replayed = hashed(&tiny.model, tiny.drafting().as_ref(), &answer);
+        let drafts = drafts_of(&tiny.model, tiny.drafter.as_ref(), true);
+        let replayed = hashed(&tiny.model, drafts.as_ref(), &answer);
         let phases = replayed.steps.iter().map(|step| step.phase);
         let (reasons, says) = (Phase::Thinking, Phase::Answer);
         assert!(phases.eq([reasons, reasons, reasons, says, says]));

@@ -16,7 +16,8 @@ pub use slots::Slot;
 
 #[cfg(test)]
 pub(crate) use fixture::{
-    Each, architecture, each_architecture, gpu_of, in_turn, own_of_each_architecture,
+    Each, Own, architecture, each_architecture, gpu_of, in_turn, opened, own_of_each_architecture,
+    several_of_each_architecture,
 };
 
 use crate::backend::{

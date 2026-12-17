@@ -1,7 +1,7 @@
 use crate::gguf::GgmlType;
 use crate::gpu::{
     Buffer, Bytes, CopyMemory, Gpu, GpuError, Graph, INLINE_FILLED, INLINE_PIECE, Slot,
-    int8_row_bytes, own_of_each_architecture,
+    int8_row_bytes, opened, own_of_each_architecture,
 };
 use crate::matrix::Matrix;
 use cudarc::driver::{DevicePtr, sys};
@@ -15,7 +15,7 @@ use std::{mem, ptr};
 
 /// The GPUs of the property's cases, which run one after another: their own, as a capture takes its
 /// stream from every other thread.
-static CASES: LazyLock<Vec<Gpu>> = LazyLock::new(|| own_of_each_architecture().collect());
+static CASES: LazyLock<Vec<Gpu>> = LazyLock::new(opened);
 
 /// `tokens` rows of `cols` floats drawn from `seed`.
 fn drawn(seed: u64, tokens: usize, cols: usize) -> Vec<f32> {

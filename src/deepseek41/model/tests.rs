@@ -8,7 +8,9 @@ use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::experts::places::{Places, Settings};
 use crate::experts::profile::Profile;
 use crate::experts::{DECODED, Picks, PlaceId, STEP_TOKENS};
-use crate::gpu::{Bytes, Gpu, MATRIX_ALIGN, own_of_each_architecture};
+use crate::gpu::{
+    Bytes, MATRIX_ALIGN, Own, own_of_each_architecture, several_of_each_architecture,
+};
 use crate::tokens::{Position, TokenCount, TokenId};
 use proptest::collection::{btree_set, vec};
 use proptest::prelude::*;
@@ -266,7 +268,7 @@ fn a_sequence_hands_out_the_keys_a_layer_reads() {
     let window = config.attention.window.min(TOKENS);
     for gpu in own_of_each_architecture() {
         let host = Model::load(tiny.gguf(), config.clone(), &[], WHOLE, None).unwrap();
-        let on_gpu = std::slice::from_ref(&gpu);
+        let on_gpu = std::slice::from_ref(&*gpu);
         let model = Model::load(tiny.gguf(), config.clone(), on_gpu, WHOLE, None).unwrap();
         let (mut sequence, mut held) = (host.sequence(), model.sequence());
         host.forward(&tokens, &mut sequence);
@@ -487,7 +489,7 @@ fn a_model_on_the_gpu_gives_the_references_logits() {
         let model = Model::load(
             tiny.gguf(),
             tiny.config(),
-            std::slice::from_ref(&gpu),
+            std::slice::from_ref(&*gpu),
             TokenCount(4),
             None,
         )
@@ -535,7 +537,7 @@ fn a_model_on_the_gpu_gives_the_references_logits() {
 fn single_tokens_through_graphs_give_the_logits_of_their_work_queued() {
     for gpu in own_of_each_architecture() {
         let tiny = Reference::open("tiny.gguf");
-        let gpus = std::slice::from_ref(&gpu);
+        let gpus = std::slice::from_ref(&*gpu);
         // Short passes, so the keys' rows grow within the captures.
         let pass = TokenCount(4);
         let model = Model::load(tiny.gguf(), tiny.config(), gpus, pass, None).unwrap();
@@ -555,7 +557,7 @@ fn single_tokens_through_graphs_give_the_logits_of_their_work_queued() {
 fn single_tokens_tapped_through_graphs_give_what_their_work_queued_gives() {
     for gpu in own_of_each_architecture() {
         let tiny = Reference::open("tiny.gguf");
-        let gpus = std::slice::from_ref(&gpu);
+        let gpus = std::slice::from_ref(&*gpu);
         let pass = TokenCount(4);
         let model = Model::load(tiny.gguf(), tiny.config(), gpus, pass, None).unwrap();
         let tokens = tokens(&Reference::open("model.gguf"));
@@ -574,7 +576,7 @@ fn single_tokens_tapped_through_graphs_give_what_their_work_queued_gives() {
 fn few_tokens_tapped_through_graphs_give_what_their_work_queued_gives() {
     for gpu in own_of_each_architecture() {
         let tiny = Reference::open("tiny.gguf");
-        let gpus = std::slice::from_ref(&gpu);
+        let gpus = std::slice::from_ref(&*gpu);
         let pass = TokenCount(4);
         let model = Model::load(tiny.gguf(), tiny.config(), gpus, pass, None).unwrap();
         let tokens = tokens(&Reference::open("model.gguf"));
@@ -595,7 +597,7 @@ fn few_tokens_tapped_through_graphs_give_what_their_work_queued_gives() {
 fn a_sequence_on_the_gpu_goes_on_from_a_mark_as_one_that_stopped_there() {
     for gpu in own_of_each_architecture() {
         let tiny = Reference::open("tiny.gguf");
-        let gpus = std::slice::from_ref(&gpu);
+        let gpus = std::slice::from_ref(&*gpu);
         let pass = TokenCount(4);
         let model = Model::load(tiny.gguf(), tiny.config(), gpus, pass, None).unwrap();
         let tokens = tokens(&Reference::open("model.gguf"));
@@ -621,7 +623,7 @@ fn a_sequence_on_the_gpu_goes_on_from_a_mark_as_one_that_stopped_there() {
 fn a_sequence_on_the_gpu_cut_inside_its_last_pass_goes_on_as_one_that_read_up_to_the_cut() {
     for gpu in own_of_each_architecture() {
         let tiny = Reference::open("tiny.gguf");
-        let gpus = std::slice::from_ref(&gpu);
+        let gpus = std::slice::from_ref(&*gpu);
         let pass = TokenCount(4);
         let model = Model::load(tiny.gguf(), tiny.config(), gpus, pass, None).unwrap();
         let tokens = tokens(&Reference::open("model.gguf"));
@@ -666,7 +668,7 @@ fn a_sequence_saved_to_the_host_goes_on_from_its_marks_as_one_that_stayed() {
         // Saved where it stands, or past its marks after a detour.
         let on_gpu = [(&[12][..], 0, 12), (&[2, 5, 9], 5, 6)];
         let on_host = [(&[4, 10][..], 3, 9)];
-        let on = [(std::slice::from_ref(&gpu), &on_gpu[..]), (&[], &on_host)];
+        let on = [(std::slice::from_ref(&*gpu), &on_gpu[..]), (&[], &on_host)];
         for (gpus, cases) in on {
             let model = Model::load(tiny.gguf(), tiny.config(), gpus, TokenCount(4), None);
             let model = model.unwrap();
@@ -696,7 +698,7 @@ fn a_model_on_the_gpu_counts_the_picks_of_the_tokens_each_layer_runs() {
     for gpu in own_of_each_architecture() {
         let tiny = Reference::open("tiny.gguf");
         let config = tiny.config();
-        let gpus = std::slice::from_ref(&gpu);
+        let gpus = std::slice::from_ref(&*gpu);
         let model = Model::load(tiny.gguf(), config.clone(), gpus, WHOLE, None).unwrap();
         let tokens = tokens(&Reference::open("model.gguf"));
         for chunks in [&[1; TOKENS][..], &[1, 3, 5, 11]] {
@@ -732,8 +734,8 @@ fn room_for(config: &Config, experts: usize) -> Bytes {
 }
 
 /// The tiny model among `gpus` from `settings`, its passes of up to `pass` tokens.
-fn among<'a>(tiny: &'a Reference, gpus: &'a [Gpu], pass: usize, settings: Settings) -> Model<'a> {
-    let places = Places::new(gpus, settings).unwrap();
+fn among<'a>(tiny: &'a Reference, gpus: &'a [Own], pass: usize, settings: Settings) -> Model<'a> {
+    let places = Places::new(gpus.iter().map(|own| &**own), settings).unwrap();
     let pass = TokenCount(u32::try_from(pass).unwrap());
     Model::load_among(tiny.gguf(), tiny.config(), pass, places).unwrap()
 }
@@ -749,8 +751,7 @@ fn counts(model: &Model, places: usize) -> Vec<usize> {
 /// picks since, and between long passes keeps copies of the hottest of the others on the first GPU.
 #[test]
 fn a_model_tells_where_its_experts_lie() {
-    for ordinal in Gpu::roomiest_of_each_architecture().unwrap() {
-        let gpus = [Gpu::new(ordinal).unwrap(), Gpu::new(ordinal).unwrap()];
+    for gpus in several_of_each_architecture::<2>() {
         let tiny = Reference::open("tiny.gguf");
         let config = tiny.config();
         let (layers, experts) = (config.layers.len(), config.moe.experts);
@@ -834,15 +835,13 @@ fn experts_move_with_the_text_and_passes_give_the_references_logits() {
     let profile = profile_by(&config, |_, e| u32::try_from(1000 - e).unwrap());
     let reference = Reference::open("model.gguf");
     let (tokens, want) = (tokens(&reference), reference.floats("model.logits"));
-    for own in own_of_each_architecture() {
-        let more = [(); 2].map(|()| Gpu::new(own.ordinal()).unwrap());
-        let gpus: Vec<Gpu> = std::iter::once(own).chain(more).collect();
+    for gpus in several_of_each_architecture::<3>() {
         for (count, card, ram) in [
             (1, Bytes(0), 0),
             (1, room_for(&config, experts), 3 * expert),
             (3, room_for(&config, experts), 6 * expert),
         ] {
-            let what = format!("{count} GPUs like {:?}, {card:?} and {ram} bytes", gpus[0]);
+            let what = format!("{count} GPUs, {card:?} and {ram} bytes");
             let settings = Settings {
                 profile: Some(&profile),
                 card,
@@ -877,8 +876,7 @@ fn the_hottest_experts_take_the_places_of_layers_that_started_whole() {
     let (tokens, want) = (tokens(&reference), reference.floats("model.logits"));
     // A token's experts fill a GPU.
     let room = config.moe.used * layers;
-    for own in own_of_each_architecture() {
-        let gpus = [Gpu::new(own.ordinal()).unwrap(), own];
+    for gpus in several_of_each_architecture::<2>() {
         for count in [1, 2] {
             let settings = Settings {
                 card: room_for(&config, room),

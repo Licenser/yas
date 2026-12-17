@@ -158,7 +158,7 @@ fn a_drafter_beside_the_model_on_its_gpu_drafts_as_in_memory() {
                 card: Bytes(count * expert + expert / 2),
                 ..Settings::default()
             };
-            let places = Places::new([&gpu], settings).unwrap();
+            let places = Places::new([&*gpu], settings).unwrap();
             let beside = Drafter::load_among(
                 draft_model.gguf(),
                 &config,

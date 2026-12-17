@@ -5,10 +5,13 @@ use crate::deepseek41::fixture::Reference;
 use crate::deepseek41::model::Model as DeepSeek;
 use crate::deepseek41::model::draft::Drafter;
 use crate::drafting::Verify;
+use crate::experts::{DECODED, Picks, PlaceId};
+use crate::fixture::assert_close;
 use crate::gguf::Value;
-use crate::gpu::{Gpu, own_of_each_architecture};
+use crate::gpu::{Gpu, opened};
 use crate::payoff::Rule;
-use crate::qwen4::fixture::{Kinds, LEVELS, VOCAB, tiny};
+use crate::qwen4::config::Config;
+use crate::qwen4::fixture::{Kinds, LEVELS, STEPS, VOCAB, tiny};
 use crate::qwen4::model::Model as Qwen4;
 use crate::tokenizer::Tokenizer;
 use crate::tokenizer::fixture::metadata;
@@ -25,14 +28,53 @@ pub(crate) struct Tiny<'a> {
     name: String,
     pub(crate) model: Model<'a>,
     /// The drafter of a model that has no drafts of its own.
-    drafter: Option<Drafter<'a>>,
+    pub(crate) drafter: Option<Drafter<'a>>,
+    /// How many experts a token picks in each layer.
+    used: usize,
+    /// How far its logits lie apart, relative to the larger of 1 and their size, when the same
+    /// tokens are read in other passes.
+    rounding: f32,
 }
 
-impl<'a> Tiny<'a> {
-    /// A drafting that reads up to three drafts a step.
-    pub(crate) fn drafting(&self) -> Option<Drafting<'_, 'a>> {
-        let rule = Rule::Set(Verify::Fixed(3));
-        Drafting::of(&self.model, self.drafter.as_ref(), rule, CONTEXT)
+/// The rule by which the tests that draft read drafts.
+pub(crate) const READS: Verify = Verify::Fixed(3);
+
+/// The drafting of `model` beside `drafter` by the rule [`READS`], or none `with_drafts` unset.
+pub(crate) fn drafts_of<'d, 'a>(
+    model: &Model,
+    drafter: Option<&'d Drafter<'a>>,
+    with_drafts: bool,
+) -> Option<Drafting<'d, 'a>> {
+    let drafting = || Drafting::of(model, drafter, Rule::Set(READS), CONTEXT);
+    with_drafts.then(drafting).flatten()
+}
+
+impl Tiny<'_> {
+    /// Whether its logits are the same bits in whatever passes it reads.
+    pub(crate) fn exact(&self) -> bool {
+        self.rounding == 0.0
+    }
+
+    /// Asserts `got` are the logits `want`, up to what reading in other passes rounds otherwise.
+    pub(crate) fn assert_agree(&self, got: &[f32], want: &[f32], what: &str) {
+        assert_close(got, want, self.rounding, what);
+    }
+
+    /// How many tokens each layer ran since the model's picks were last taken, in passes of a few
+    /// tokens; `None` of a model with every expert on one GPU, which counts no picks.
+    pub(crate) fn ran(&self) -> Option<usize> {
+        let places = self.model.places();
+        let mut lie = places.places().into_iter().flatten();
+        if !places.cards().is_empty() && lie.all(|place| place == PlaceId(0)) {
+            return None;
+        }
+        let picked = |picks: &Vec<Picks>| picks.iter().map(|picks| picks.0 as usize).sum::<usize>();
+        let each = self.used * DECODED.0 as usize;
+        let ran: Vec<usize> = (places.take_picks().iter())
+            .map(|picks| picked(picks) / each)
+            .collect();
+        assert!(ran.windows(2).all(|pair| pair[0] == pair[1]), "{ran:?}");
+        ran.first().copied()
     }
 }
 
@@ -40,6 +82,7 @@ impl<'a> Tiny<'a> {
 /// test at a time runs one, as a model has its GPU for itself.
 pub(crate) fn qwen4(kinds: Kinds, vocab: usize) -> Vec<Mutex<Tiny<'static>>> {
     let gguf = Box::leak(Box::new(tiny(kinds, vocab)));
+    let config = Config::from_metadata(gguf.metadata()).unwrap();
     let load = |gpu: Gpu| {
         let gpu = Box::leak(Box::new(gpu));
         let model = Qwen4::load(gguf, slice::from_ref(gpu), true, None).unwrap();
@@ -47,26 +90,41 @@ pub(crate) fn qwen4(kinds: Kinds, vocab: usize) -> Vec<Mutex<Tiny<'static>>> {
             name: format!("Qwen4's model on {:?}", gpu.architecture()),
             model: Model::Qwen4(Box::new(model)),
             drafter: None,
+            used: config.moe.used,
+            rounding: STEPS,
         })
     };
-    own_of_each_architecture().map(load).collect()
+    opened().into_iter().map(load).collect()
 }
 
 /// The models of [`qwen4`] that the tests share.
 pub(crate) static QWEN4: LazyLock<Vec<Mutex<Tiny>>> = LazyLock::new(|| qwen4(LEVELS, VOCAB));
 
-/// Runs `check` with each tiny model in turn: `DeepSeek`'s on the CPU, Qwen4's on the GPUs.
-pub(crate) fn on_each(check: impl Fn(&mut Tiny)) {
-    let (tiny, draft) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
+/// The files of `DeepSeek`'s tiny model and of its drafter.
+pub(crate) fn deepseek41_files() -> [Reference; 2] {
+    ["tiny.gguf", "draft.gguf"].map(Reference::open)
+}
+
+/// `DeepSeek`'s tiny model of [`deepseek41_files`] on `gpus`, or on the CPU without one.
+pub(crate) fn deepseek41<'a>([tiny, draft]: &'a [Reference; 2], gpus: &'a [Gpu]) -> Tiny<'a> {
     let config = tiny.config();
-    let model = DeepSeek::load(tiny.gguf(), tiny.config(), &[], CONTEXT, None);
+    let model = DeepSeek::load(tiny.gguf(), tiny.config(), gpus, CONTEXT, None);
     let model = model.unwrap();
     let drafter = Drafter::load(draft.gguf(), &config, model.vocab(), None).unwrap();
-    let mut tiny = Tiny {
-        name: "DeepSeek's model on the CPU".into(),
+    let place = gpus.first().map(Gpu::architecture);
+    Tiny {
+        name: format!("DeepSeek's model on {place:?}"),
         model: Model::DeepSeek(Box::new(model)),
         drafter: Some(drafter),
-    };
+        used: config.moe.used,
+        rounding: 0.0,
+    }
+}
+
+/// Runs `check` with each tiny model in turn: `DeepSeek`'s on the CPU, Qwen4's on the GPUs.
+pub(crate) fn on_each(check: impl Fn(&mut Tiny)) {
+    let files = deepseek41_files();
+    let mut tiny = deepseek41(&files, &[]);
     println!("with {}", tiny.name);
     check(&mut tiny);
     each_of(&QWEN4, check);

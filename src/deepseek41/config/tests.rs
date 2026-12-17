@@ -2,7 +2,7 @@ use super::{Attention, Candidates, Config, ConfigError, Indexer};
 use crate::backend::{AttendWide, IndexWide};
 use crate::deepseek41::kernels::Kernels;
 use crate::gguf::{Metadata, Value};
-use crate::gpu::{Gpu, GpuError, in_turn};
+use crate::gpu::{GpuError, in_turn};
 use crate::tokens::TokenId;
 
 fn ints(values: &[u32]) -> Value {
@@ -456,11 +456,10 @@ fn unsupported_settings_are_refused() {
 /// The sizes its tiles are made for run in them, and others are named where the GPU has tiles.
 #[test]
 fn sizes_without_a_tuned_kernel_are_named() {
-    for ordinal in Gpu::roomiest_of_each_architecture().unwrap() {
-        let gpu = Gpu::new(ordinal).unwrap();
+    for gpu in in_turn() {
         let general = |changes: &[(&str, Option<Value>)]| {
             let config = Config::from_metadata(&flash(changes)).unwrap();
-            let kernels = Kernels::for_model(&gpu, &config).unwrap();
+            let kernels = Kernels::for_model(gpu, &config).unwrap();
             kernels.general(&config)
         };
         let width = |name, width| (name, Some(Value::U32(width)));

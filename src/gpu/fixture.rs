@@ -1,24 +1,110 @@
 //! The GPUs the tests run on: one of each architecture the machine has, as each runs kernels of its
 //! own.
 
-use super::{Architecture, Gpu};
+use super::{Architecture, Gpu, Ordinal};
 use proptest::prelude::*;
 use proptest::sample::select;
-use std::sync::LazyLock;
+use std::ops::Deref;
+use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
+use std::thread;
 
 /// The roomiest GPU of each architecture the machine has, the roomiest of all first, shared by the
 /// tests of this process.
 pub(crate) fn each_architecture() -> &'static [Gpu] {
-    static GPUS: LazyLock<Vec<Gpu>> = LazyLock::new(|| own_of_each_architecture().collect());
+    static GPUS: LazyLock<Vec<Gpu>> = LazyLock::new(opened);
     &GPUS
 }
 
-/// The GPUs of [`each_architecture`] one after another, each opened for the caller alone, as a
-/// model takes a GPU's memory and queues for itself while it runs a pass.
-pub(crate) fn own_of_each_architecture() -> impl Iterator<Item = Gpu> {
+/// The GPUs of [`each_architecture`], opened anew.
+pub(crate) fn opened() -> Vec<Gpu> {
     let ordinals = Gpu::roomiest_of_each_architecture().unwrap().into_iter();
-    let opened = ordinals.map(|ordinal| Gpu::new(ordinal).unwrap());
-    opened.inspect(|gpu| println!("on {:?}", gpu.architecture()))
+    ordinals.map(|ordinal| Gpu::new(ordinal).unwrap()).collect()
+}
+
+/// The GPUs of [`each_architecture`] one after another, each for the caller alone while it holds it,
+/// as a model takes a GPU's memory and queues for itself while it runs a pass.
+pub(crate) fn own_of_each_architecture() -> impl Iterator<Item = Own> {
+    several_of_each_architecture().map(|[own]| own)
+}
+
+/// As [`own_of_each_architecture`], `N` GPUs of each architecture at once: one GPU opened `N` times,
+/// each with memory and queues apart from the others'.
+pub(crate) fn several_of_each_architecture<const N: usize>() -> impl Iterator<Item = [Own; N]> {
+    let ordinals = Gpu::roomiest_of_each_architecture().unwrap().into_iter();
+    let owned = ordinals.map(Own::several);
+    owned.inspect(|gpus| println!("on {:?}", gpus.first().map(|gpu| gpu.architecture())))
+}
+
+/// How many times a GPU is open at once for tests that have it for themselves, unless one test alone
+/// asks for more: opening one takes longer than most of them, and the driver opens one after another.
+const OWNED: usize = 2;
+
+/// A GPU that one test has for itself, and the next one after it.
+pub(crate) struct Own {
+    ordinal: Ordinal,
+    /// The GPU, once it is open.
+    gpu: Option<Gpu>,
+}
+
+/// The GPUs opened for [`Own`].
+#[derive(Default)]
+struct Rack {
+    idle: Vec<Gpu>,
+    /// The ordinal of each that a test has.
+    used: Vec<Ordinal>,
+}
+
+static RACK: LazyLock<Mutex<Rack>> = LazyLock::new(Mutex::default);
+static CHANGED: Condvar = Condvar::new();
+
+impl Own {
+    /// The GPU `ordinal` `N` times, once the other tests leave enough of [`OWNED`].
+    fn several<const N: usize>(ordinal: Ordinal) -> [Self; N] {
+        let full = |rack: &mut Rack| {
+            let used = rack.used.iter().filter(|used| **used == ordinal).count();
+            used > 0 && used + N > OWNED
+        };
+        let rack = RACK.lock().unwrap_or_else(PoisonError::into_inner);
+        let rack = CHANGED.wait_while(rack, full);
+        let mut rack = rack.unwrap_or_else(PoisonError::into_inner);
+        let mut owned = [(); N].map(|()| {
+            rack.used.push(ordinal);
+            let idle = rack.idle.iter().position(|gpu| gpu.ordinal() == ordinal);
+            let gpu = idle.map(|at| rack.idle.swap_remove(at));
+            Self { ordinal, gpu }
+        });
+        drop(rack);
+        for own in &mut owned {
+            own.gpu.get_or_insert_with(|| Gpu::new(ordinal).unwrap());
+        }
+        owned
+    }
+}
+
+impl Deref for Own {
+    type Target = Gpu;
+
+    fn deref(&self) -> &Gpu {
+        self.gpu.as_ref().expect("held until it is dropped")
+    }
+}
+
+impl Drop for Own {
+    /// Leaves the GPU as it was opened to the next test, unless this one failed halfway through
+    /// something.
+    fn drop(&mut self) {
+        let idle = self.gpu.take().filter(|_| !thread::panicking());
+        if let Some(gpu) = &idle {
+            gpu.set_captures(true);
+            gpu.free_spare();
+        }
+        let mut rack = RACK.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = rack.used.iter().position(|used| *used == self.ordinal);
+        rack.used.swap_remove(at.expect("used until it is dropped"));
+        rack.idle.extend(idle);
+        drop(rack);
+        CHANGED.notify_all();
+    }
 }
 
 /// [`each_architecture`] one after another, each named in the output of a test that fails on it.

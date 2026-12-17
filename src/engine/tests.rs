@@ -13,18 +13,19 @@ use crate::deepseek41::fixture::Reference;
 use crate::deepseek41::model::Model as DeepSeek;
 use crate::deepseek41::model::draft::Drafter;
 use crate::drafting::{self, Breaker, DraftCounts, Due, Verify};
+use crate::experts::Picks;
 use crate::experts::profile::Profile;
-use crate::experts::{DECODED, Picks};
 use crate::generate::Answered;
 use crate::gpu::{Bytes, own_of_each_architecture};
-use crate::model::fixture::{BEGIN, END, thinker};
+use crate::model::fixture::{
+    BEGIN, CONTEXT, END, QWEN4, Tiny, deepseek41, deepseek41_files, drafts_of, each_of, ids,
+    on_each, thinker,
+};
 use crate::model::{Drafting, Model};
 use crate::openai::Timings;
 use crate::payoff::Phase;
 use crate::prompt::form::Form;
-use crate::qwen4::fixture::{LEVELS, VOCAB, tiny};
-use crate::qwen4::model::Model as Qwen4;
-use crate::replay::{best, greedy};
+use crate::replay::greedy;
 use crate::stats::{Board, Heat};
 use crate::tokenizer::fixture::{TOKENIZER, tokenizer};
 use crate::tokens::{Position, TokenCount, TokenId};
@@ -56,9 +57,6 @@ fn apart(mut events: Vec<Event>) -> (Vec<Event>, Option<TokenCount>) {
     };
     (events, kept)
 }
-
-/// The context the tiny model's jobs are answered in.
-const CONTEXT: TokenCount = TokenCount(64);
 
 /// What the engine holds for the tiny model's jobs, `slots` conversations at once.
 fn holding(slots: usize) -> Holding {
@@ -202,247 +200,226 @@ fn alone(model: &mut Model, prompt: Vec<TokenId>, most: u32) -> Vec<Event> {
     sent(events)
 }
 
-/// How many tokens each layer of `model` ran since its picks were last taken, in passes of a few
-/// tokens, whose picks count as `DECODED`; a token picks `used` experts.
-fn ran(model: &Model, used: usize) -> Vec<usize> {
-    let layers = model.places().take_picks();
-    let picked = |picks: &Vec<Picks>| picks.iter().map(|picks| picks.0 as usize).sum::<usize>();
-    let each = used * DECODED.0 as usize;
-    layers.iter().map(|picks| picked(picks) / each).collect()
-}
-
 /// The engine tells what each answer came to, in turn: the prompt's tokens, how many of them the
 /// model held and how many it read, the tokens it went on from, and those the answer sampled.
 #[test]
 fn each_answer_is_told_with_what_it_came_to() {
-    let tiny = Reference::open("tiny.gguf");
-    let mut model = host(&tiny);
-    let first: Vec<TokenId> = (2..7).map(TokenId).collect();
-    let fed = greedy(&model, &first, TokenCount(1));
-    let second = [first.clone(), fed, (7..10).map(TokenId).collect()].concat();
-    let (opening, _events) = asking(first, 2);
-    let (turn, _more) = asking(second, 1);
-    let queue = queued(vec![opening, turn]);
+    on_each(|tiny| {
+        let model = &mut tiny.model;
+        let first: Vec<TokenId> = (2..7).map(TokenId).collect();
+        let fed = greedy(model, &first, TokenCount(1));
+        let second = [first.clone(), fed, (7..10).map(TokenId).collect()].concat();
+        let (opening, _events) = asking(first, 2);
+        let (turn, _more) = asking(second, 1);
+        let queue = queued(vec![opening, turn]);
 
-    let board = Arc::default();
-    serve(
-        queue,
-        &mut model,
-        &TOKENIZER,
-        holding(1),
-        None,
-        None,
-        None,
-        telling(&board),
-        &[],
-    );
-    // The first answer feeds the first of its two tokens; the second prompt goes on after it.
-    let told: Vec<_> = (recent(&board).iter())
-        .map(|answer| {
-            ["prompt", "kept", "read", "decoded", "answer"]
-                .map(|count| answer[count].as_u64().unwrap())
-        })
-        .collect();
-    assert_eq!(told, [[5, 0, 5, 1, 2], [9, 6, 3, 0, 1]]);
+        let board = Arc::default();
+        serve(
+            queue,
+            model,
+            &TOKENIZER,
+            holding(1),
+            None,
+            None,
+            None,
+            telling(&board),
+            &[],
+        );
+        // The first answer feeds the first of its two tokens; the second prompt goes on after it.
+        let told: Vec<_> = (recent(&board).iter())
+            .map(|answer| {
+                ["prompt", "kept", "read", "decoded", "answer"]
+                    .map(|count| answer[count].as_u64().unwrap())
+            })
+            .collect();
+        assert_eq!(told, [[5, 0, 5, 1, 2], [9, 6, 3, 0, 1]]);
+    });
 }
 
 /// The call log gets a line for each answer, in turn: the prompt's text, how many of its tokens the
 /// model held, and the answer as the model holds it, every token it sampled but the last.
 #[test]
 fn each_answer_is_logged_with_what_the_model_holds() {
-    let tiny = Reference::open("tiny.gguf");
-    let mut model = host(&tiny);
-    let first: Vec<TokenId> = (2..7).map(TokenId).collect();
-    let fed = greedy(&model, &first, TokenCount(1));
-    let second = [first.clone(), fed.clone(), (7..10).map(TokenId).collect()].concat();
-    let (mut opening, _events) = asking(first, 2);
-    let (mut turn, _more) = asking(second, 1);
-    opening.text = "the first prompt".into();
-    turn.text = "the second prompt".into();
-    let queue = queued(vec![opening, turn]);
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("calls.jsonl");
-    let log = CallLog::open(&path, Arc::new(tokenizer())).unwrap();
+    on_each(|tiny| {
+        let model = &mut tiny.model;
+        let first: Vec<TokenId> = (2..7).map(TokenId).collect();
+        let fed = greedy(model, &first, TokenCount(1));
+        let second = [first.clone(), fed.clone(), (7..10).map(TokenId).collect()].concat();
+        let (mut opening, _events) = asking(first, 2);
+        let (mut turn, _more) = asking(second, 1);
+        opening.text = "the first prompt".into();
+        turn.text = "the second prompt".into();
+        let queue = queued(vec![opening, turn]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("calls.jsonl");
+        let log = CallLog::open(&path, Arc::new(tokenizer())).unwrap();
 
-    serve(
-        queue,
-        &mut model,
-        &TOKENIZER,
-        holding(1),
-        None,
-        Some(log),
-        None,
-        untold(),
-        &[],
-    );
-    let lines: Vec<serde_json::Value> = (fs::read_to_string(&path).unwrap().lines())
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    let held = |line: &serde_json::Value| line["answer_ids"].as_array().unwrap().len();
-    let told = |line: &serde_json::Value| {
-        (
-            line["prompt"].clone(),
-            line["kept"].clone(),
-            held(line),
-            line["finish"].clone(),
-        )
-    };
-    assert_eq!(
-        lines.iter().map(told).collect::<Vec<_>>(),
-        [
-            (json!("the first prompt"), json!(0), 1, json!("length")),
-            (json!("the second prompt"), json!(6), 0, json!("length")),
-        ]
-    );
-    assert_eq!(lines[0]["answer_ids"], json!([fed[0].0]));
-    assert!(lines[0]["decode_ms"].is_number() && lines[1]["decode_ms"].is_null());
+        serve(
+            queue,
+            model,
+            &TOKENIZER,
+            holding(1),
+            None,
+            Some(log),
+            None,
+            untold(),
+            &[],
+        );
+        let lines: Vec<serde_json::Value> = (fs::read_to_string(&path).unwrap().lines())
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let held = |line: &serde_json::Value| line["answer_ids"].as_array().unwrap().len();
+        let told = |line: &serde_json::Value| {
+            (
+                line["prompt"].clone(),
+                line["kept"].clone(),
+                held(line),
+                line["finish"].clone(),
+            )
+        };
+        assert_eq!(
+            lines.iter().map(told).collect::<Vec<_>>(),
+            [
+                (json!("the first prompt"), json!(0), 1, json!("length")),
+                (json!("the second prompt"), json!(6), 0, json!("length")),
+            ]
+        );
+        assert_eq!(lines[0]["answer_ids"], json!([fed[0].0]));
+        assert!(lines[0]["decode_ms"].is_number() && lines[1]["decode_ms"].is_null());
+    });
 }
 
 /// A prompt that goes on after what the model has read, another prompt and its answer, is read
 /// from there on, answered as in a new sequence, and told how many of its tokens were kept.
 #[test]
 fn a_prompt_that_extends_the_conversation_is_read_from_its_end() {
-    let tiny = Reference::open("tiny.gguf");
-    let mut model = host(&tiny);
-    let first: Vec<TokenId> = (2..7).map(TokenId).collect();
-    let added: Vec<TokenId> = (7..10).map(TokenId).collect();
-    // An answer's last token is sampled and never fed.
-    let fed = greedy(&model, &first, TokenCount(1));
-    let second = [first.clone(), fed.clone(), added.clone()].concat();
-    let expected = alone(&mut model, second.clone(), 1);
+    on_each(|tiny| {
+        let model = &mut tiny.model;
+        let first: Vec<TokenId> = (2..7).map(TokenId).collect();
+        let added: Vec<TokenId> = (7..10).map(TokenId).collect();
+        // An answer's last token is sampled and never fed.
+        let fed = greedy(model, &first, TokenCount(1));
+        let second = [first.clone(), fed.clone(), added.clone()].concat();
+        let expected = alone(model, second.clone(), 1);
 
-    let (opening, _events) = asking(first.clone(), 2);
-    let (turn, events) = asking(second, 1);
-    served(&mut model, vec![opening, turn]);
-    // The model held the first prompt and the token its answer fed.
-    let kept = TokenCount(6);
-    assert_eq!(apart(sent(events)), (expected, Some(kept)));
-    // Each prompt is read in one pass; the first answer feeds a token alone.
-    let read = first.len() + added.len() + 1;
-    let config = tiny.config();
-    assert_eq!(
-        ran(&model, config.moe.used),
-        vec![read; config.layers.len()]
-    );
+        let (opening, _events) = asking(first.clone(), 2);
+        let (turn, events) = asking(second, 1);
+        served(model, vec![opening, turn]);
+        // The model held the first prompt and the token its answer fed.
+        let kept = TokenCount(6);
+        assert_eq!(apart(sent(events)), (expected, Some(kept)));
+        // Each prompt is read in one pass; the first answer feeds a token alone.
+        let read = first.len() + added.len() + 1;
+        assert!(tiny.ran().is_none_or(|ran| ran == read));
+    });
 }
 
 /// The same prompt again reads nothing, after an answer that fed a token or none, gets the
 /// answer it got first, and is told that all its tokens were kept.
 #[test]
 fn the_same_prompt_again_reads_nothing() {
-    let tiny = Reference::open("tiny.gguf");
-    let mut model = host(&tiny);
-    let prompt = || (2..7).map(TokenId).collect::<Vec<_>>();
-    let once = alone(&mut model, prompt(), 1);
-    let (jobs, answers): (Vec<Job>, Vec<_>) = [
-        asking(prompt(), 2),
-        asking(prompt(), 1),
-        asking(prompt(), 2),
-    ]
-    .into_iter()
-    .unzip();
-    served(&mut model, jobs);
-    let answers: Vec<Vec<Event>> = answers.into_iter().map(sent).collect();
-    let whole = Some(TokenCount(5));
-    assert_eq!(apart(answers[1].clone()), (once, whole));
-    assert_eq!(apart(answers[2].clone()), (answers[0].clone(), whole));
-    assert!(
-        matches!(answers[0].last(), Some(Event::Finish { prompt, kept, completion, .. })
+    on_each(|tiny| {
+        let model = &mut tiny.model;
+        let prompt = || (2..7).map(TokenId).collect::<Vec<_>>();
+        let once = alone(model, prompt(), 1);
+        let (jobs, answers): (Vec<Job>, Vec<_>) = [
+            asking(prompt(), 2),
+            asking(prompt(), 1),
+            asking(prompt(), 2),
+        ]
+        .into_iter()
+        .unzip();
+        served(model, jobs);
+        let answers: Vec<Vec<Event>> = answers.into_iter().map(sent).collect();
+        let whole = Some(TokenCount(5));
+        assert_eq!(apart(answers[1].clone()), (once, whole));
+        assert_eq!(apart(answers[2].clone()), (answers[0].clone(), whole));
+        assert!(
+            matches!(answers[0].last(), Some(Event::Finish { prompt, kept, completion, .. })
             if (*prompt, *kept, *completion) == (TokenCount(5), TokenCount(0), TokenCount(2))),
-        "{:?}",
-        answers[0]
-    );
-    // The first job reads the prompt; it and the last feed a token of their answers.
-    let read = prompt().len() + 2;
-    let config = tiny.config();
-    assert_eq!(
-        ran(&model, config.moe.used),
-        vec![read; config.layers.len()]
-    );
+            "{:?}",
+            answers[0]
+        );
+        // The first job reads the prompt; it and the last feed a token of their answers.
+        let read = prompt().len() + 2;
+        assert!(tiny.ran().is_none_or(|ran| ran == read));
+    });
 }
 
 /// A prompt that parts from the conversation in its last message is read from the end of the
 /// prompt before it, answered as in a new sequence, and told that the tokens up to there were kept.
 #[test]
 fn a_prompt_with_another_last_message_is_read_from_the_prompt_before() {
-    let tiny = Reference::open("tiny.gguf");
-    let mut model = host(&tiny);
-    let first: Vec<TokenId> = (2..7).map(TokenId).collect();
-    let fed = greedy(&model, &first, TokenCount(1));
-    let message = |ids: std::ops::Range<u32>| ids.map(TokenId).collect::<Vec<_>>();
-    let (asked, edit) = (message(7..10), message(10..12));
-    let turn = |message: &[TokenId]| [&first[..], &fed[..], message].concat();
-    let expected = alone(&mut model, turn(&edit), 1);
+    on_each(|tiny| {
+        let model = &mut tiny.model;
+        let first: Vec<TokenId> = (2..7).map(TokenId).collect();
+        let fed = greedy(model, &first, TokenCount(1));
+        let message = |ids: std::ops::Range<u32>| ids.map(TokenId).collect::<Vec<_>>();
+        let (asked, edit) = (message(7..10), message(10..12));
+        let turn = |message: &[TokenId]| [&first[..], &fed[..], message].concat();
+        let expected = alone(model, turn(&edit), 1);
 
-    let (opening, _events) = asking(first.clone(), 2);
-    let (before, _events) = asking(turn(&asked), 1);
-    let (after, events) = asking(turn(&edit), 1);
-    served(&mut model, vec![opening, before, after]);
-    let kept = TokenCount(5);
-    assert_eq!(apart(sent(events)), (expected, Some(kept)));
-    // The edited prompt is read from the first one's end: the fed token and its message.
-    let read = first.len() + asked.len() + fed.len() + edit.len() + 1;
-    let config = tiny.config();
-    assert_eq!(
-        ran(&model, config.moe.used),
-        vec![read; config.layers.len()]
-    );
+        let (opening, _events) = asking(first.clone(), 2);
+        let (before, _events) = asking(turn(&asked), 1);
+        let (after, events) = asking(turn(&edit), 1);
+        served(model, vec![opening, before, after]);
+        let kept = TokenCount(5);
+        assert_eq!(apart(sent(events)), (expected, Some(kept)));
+        // The edited prompt is read from the first one's end: the fed token and its message.
+        let read = first.len() + asked.len() + fed.len() + edit.len() + 1;
+        assert!(tiny.ran().is_none_or(|ran| ran == read));
+    });
 }
 
 /// A request's penalties weigh a copy of the logits kept at its prompt's end: the same prompt
 /// without them gets the answer it gets alone.
 #[test]
 fn penalties_leave_the_logits_kept_for_the_next_prompt() {
-    let tiny = Reference::open("tiny.gguf");
-    let mut model = host(&tiny);
-    let prompt = ids(&[2, 3, 4, 5, 6]);
-    let once = alone(&mut model, prompt.clone(), 4);
-    let (penalized, _events) = asking_for(prompt.clone(), 1, &PENALTIES);
-    let (plain, events) = asking(prompt, 4);
-    served(&mut model, vec![penalized, plain]);
-    assert_eq!(apart(sent(events)), (once, Some(TokenCount(5))));
-}
-
-/// The tokens of the ids `raw`.
-fn ids(raw: &[u32]) -> Vec<TokenId> {
-    raw.iter().copied().map(TokenId).collect()
+    on_each(|tiny| {
+        let model = &mut tiny.model;
+        let prompt = ids(&[2, 3, 4, 5, 6]);
+        let once = alone(model, prompt.clone(), 4);
+        let (penalized, _events) = asking_for(prompt.clone(), 1, &PENALTIES);
+        let (plain, events) = asking(prompt, 4);
+        served(model, vec![penalized, plain]);
+        assert_eq!(apart(sent(events)), (once, Some(TokenCount(5))));
+    });
 }
 
 /// How many tokens of each of `prompts` the model held when the engine, keeping `slots`
-/// conversations on the GPU, answered them in turn with up to two tokens each, decoded with the
-/// drafts of `drafter`.
+/// conversations on the GPU, answered them in turn with up to two tokens each, decoded with drafts
+/// or without.
 fn kept_in_slots(
-    model: &mut Model,
-    drafter: Option<&Drafter>,
+    tiny: &mut Tiny,
+    with_drafts: bool,
     prompts: &[&[TokenId]],
     slots: usize,
 ) -> Vec<u32> {
-    kept_in(model, drafter, prompts, holding(slots))
+    kept_in(tiny, with_drafts, prompts, holding(slots))
 }
 
 /// [`kept_in_slots`] for an engine that holds as `holding` says.
 fn kept_in(
-    model: &mut Model,
-    drafter: Option<&Drafter>,
+    tiny: &mut Tiny,
+    with_drafts: bool,
     prompts: &[&[TokenId]],
     holding: Holding,
 ) -> Vec<u32> {
     let (jobs, events): (Vec<Job>, Vec<_>) = (prompts.iter())
         .map(|prompt| asking(prompt.to_vec(), 2))
         .unzip();
-    answered(model, jobs, drafter, holding);
+    answered(tiny, jobs, with_drafts, holding);
     let kept = |events| apart(sent(events)).1.expect("a finished answer").0;
     events.into_iter().map(kept).collect()
 }
 
-/// Has the engine, holding as `holding` says, answer `jobs` in turn, decoded with the drafts of
-/// `drafter`.
-fn answered(model: &mut Model, jobs: Vec<Job>, drafter: Option<&Drafter>, holding: Holding) {
-    let queue = queued(jobs);
-    let drafts = drafter.map(|drafter| (drafting(drafter, Verify::Fixed(3), CONTEXT), None));
+/// Has the engine, holding as `holding` says, answer `jobs` in turn, decoded with drafts or without.
+fn answered(tiny: &mut Tiny, jobs: Vec<Job>, with_drafts: bool, holding: Holding) {
+    let drafts = drafts_of(&tiny.model, tiny.drafter.as_ref(), with_drafts);
+    let drafts = drafts.map(|drafting| (drafting, None));
     serve(
-        queue,
-        model,
+        queued(jobs),
+        &mut tiny.model,
         &TOKENIZER,
         holding,
         None,
@@ -458,50 +435,54 @@ fn answered(model: &mut Model, jobs: Vec<Job>, drafter: Option<&Drafter>, holdin
 /// the least recently used conversation makes way; decoded with drafts or without.
 #[test]
 fn interleaved_conversations_each_go_on_in_their_own_slot() {
-    let (tiny, draft) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
-    let mut model = host(&tiny);
-    let drafter = spark(&tiny, &draft, &model);
-    let (a, b, c) = (
-        ids(&[2, 3, 4, 5, 6]),
-        ids(&[7, 8, 9, 10]),
-        ids(&[11, 12, 13]),
-    );
-    // Each answer feeds the first of its two tokens.
-    let next = |model: &Model, prompt: &[TokenId], added: &[u32]| {
-        [prompt, &greedy(model, prompt, TokenCount(1)), &ids(added)].concat()
-    };
-    let (a2, b2) = (next(&model, &a, &[14, 15]), next(&model, &b, &[16]));
-    let turns = [&a[..], &b, &a2, &b2];
-    let three = [&a[..], &b, &c, &b2, &a2];
-    let mut kept = |drafter, prompts, slots| kept_in_slots(&mut model, drafter, prompts, slots);
-    assert_eq!(kept(Some(&drafter), &turns[..], 2), [0, 0, 6, 5]);
-    assert_eq!(kept(None, &turns, 1), [0, 0, 0, 0]);
-    assert_eq!(kept(None, &three, 2), [0, 0, 0, 5, 0]);
+    on_each(|tiny| {
+        let model = &mut tiny.model;
+        let (a, b, c) = (
+            ids(&[2, 3, 4, 5, 6]),
+            ids(&[7, 8, 9, 10]),
+            ids(&[11, 12, 13]),
+        );
+        // Each answer feeds the first of its two tokens.
+        let next = |model: &Model, prompt: &[TokenId], added: &[u32]| {
+            [prompt, &greedy(model, prompt, TokenCount(1)), &ids(added)].concat()
+        };
+        let (a2, b2) = (next(model, &a, &[14, 15]), next(model, &b, &[16]));
+        let turns = [&a[..], &b, &a2, &b2];
+        let three = [&a[..], &b, &c, &b2, &a2];
+        let mut kept =
+            |with_drafts, prompts, slots| kept_in_slots(tiny, with_drafts, prompts, slots);
+        assert_eq!(kept(true, &turns[..], 2), [0, 0, 6, 5]);
+        assert_eq!(kept(false, &turns, 1), [0, 0, 0, 0]);
+        assert_eq!(kept(false, &three, 2), [0, 0, 0, 5, 0]);
+    });
 }
 
 /// Conversations of either model stay on a GPU that has the memory for them, where host memory
 /// keeps none: each goes on in its own.
 #[test]
 fn conversations_stay_on_a_gpu_with_room_for_them() {
-    let (deepseek, qwen4) = (Reference::open("tiny.gguf"), tiny(LEVELS, VOCAB));
-    let prompts = [ids(&[2, 3, 4, 5, 6]), ids(&[7, 8, 9, 10])];
+    let check = |tiny: &mut Tiny| {
+        let [a, b] = [ids(&[2, 3, 4, 5, 6]), ids(&[7, 8, 9, 10])];
+        // Each answer feeds the first of its two tokens.
+        let next = |prompt: &[TokenId]| {
+            [
+                prompt,
+                &greedy(&tiny.model, prompt, TokenCount(1)),
+                &ids(&[14]),
+            ]
+            .concat()
+        };
+        let (a2, b2) = (next(&a), next(&b));
+        assert_eq!(
+            kept_in_slots(tiny, false, &[&a, &b, &a2, &b2], 2),
+            [0, 0, 6, 5]
+        );
+    };
+    let files = deepseek41_files();
     for gpu in own_of_each_architecture() {
-        let (gguf, config) = (deepseek.gguf(), deepseek.config());
-        let model = DeepSeek::load(gguf, config, slice::from_ref(&gpu), CONTEXT, None);
-        let qwen4 = Qwen4::load(&qwen4, slice::from_ref(&gpu), false, None).unwrap();
-        for mut model in [
-            Model::DeepSeek(Box::new(model.unwrap())),
-            Model::Qwen4(Box::new(qwen4)),
-        ] {
-            // Each answer feeds the first of its two tokens.
-            let [a, b] = prompts.each_ref().map(|prompt| {
-                let logits = model.forward(prompt, &mut model.sequence());
-                [&prompt[..], &[best(&logits)], &ids(&[14])].concat()
-            });
-            let turns = [&prompts[0][..], &prompts[1], &a, &b];
-            assert_eq!(kept_in_slots(&mut model, None, &turns, 2), [0, 0, 6, 5]);
-        }
+        check(&mut deepseek41(&files, slice::from_ref(&gpu)));
     }
+    each_of(&QWEN4, check);
 }
 
 /// A conversation that left the GPU for host memory goes on from there as if it had stayed, in
@@ -509,59 +490,61 @@ fn conversations_stay_on_a_gpu_with_room_for_them() {
 /// memory too small for a conversation keeps none. Decoded with drafts or without.
 #[test]
 fn a_conversation_that_left_the_gpu_goes_on_from_host_memory() {
-    let (tiny, draft) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
-    let mut model = host(&tiny);
-    let drafter = spark(&tiny, &draft, &model);
-    let (a, b, c) = (
-        ids(&[2, 3, 4, 5, 6]),
-        ids(&[7, 8, 9, 10]),
-        ids(&[11, 12, 13]),
-    );
-    let next = |model: &Model, prompt: &[TokenId], added: &[u32]| {
-        [prompt, &greedy(model, prompt, TokenCount(1)), &ids(added)].concat()
-    };
-    let (a2, b2) = (next(&model, &a, &[14, 15]), next(&model, &b, &[16]));
-    let turns = [&a[..], &b, &a2, &b2];
-    let three = [&a[..], &b, &c, &b2, &a2];
-    let roomy = |slots| holding_saved(slots, Bytes::mib(64));
-    let small = holding_saved(1, Bytes(1));
-    let mut kept = |drafter, prompts, holding| kept_in(&mut model, drafter, prompts, holding);
-    assert_eq!(kept(None, &turns[..], roomy(1)), [0, 0, 6, 5]);
-    assert_eq!(kept(Some(&drafter), &three, roomy(2)), [0, 0, 0, 5, 6]);
-    assert_eq!(kept(None, &turns, small), [0, 0, 0, 0]);
+    on_each(|tiny| {
+        let model = &mut tiny.model;
+        let (a, b, c) = (
+            ids(&[2, 3, 4, 5, 6]),
+            ids(&[7, 8, 9, 10]),
+            ids(&[11, 12, 13]),
+        );
+        let next = |model: &Model, prompt: &[TokenId], added: &[u32]| {
+            [prompt, &greedy(model, prompt, TokenCount(1)), &ids(added)].concat()
+        };
+        let (a2, b2) = (next(model, &a, &[14, 15]), next(model, &b, &[16]));
+        let turns = [&a[..], &b, &a2, &b2];
+        let three = [&a[..], &b, &c, &b2, &a2];
+        let roomy = |slots| holding_saved(slots, Bytes::mib(64));
+        let small = holding_saved(1, Bytes(1));
+        let mut kept = |with_drafts, prompts, holding| kept_in(tiny, with_drafts, prompts, holding);
+        assert_eq!(kept(false, &turns[..], roomy(1)), [0, 0, 6, 5]);
+        assert_eq!(kept(true, &three, roomy(2)), [0, 0, 0, 5, 6]);
+        assert_eq!(kept(false, &turns, small), [0, 0, 0, 0]);
+    });
 }
 
 /// Conversations that open alike, as prompts of one template do up to the first message, each go on
 /// in their own, on the GPU or from host memory.
 #[test]
 fn conversations_that_open_alike_each_go_on_in_their_own() {
-    let tiny = Reference::open("tiny.gguf");
-    let mut model = host(&tiny);
-    let first = [
-        ids(&[0, 2, 10, 11, 1, 2, 3]),
-        ids(&[0, 2, 20, 21, 22, 1, 2, 3]),
-    ];
-    let second = first.each_ref().map(|prompt| {
-        let fed = greedy(&model, prompt, TokenCount(1));
-        [&prompt[..], &fed, &ids(&[1, 2, 12, 1, 2, 3])].concat()
+    on_each(|tiny| {
+        let model = &mut tiny.model;
+        let first = [
+            ids(&[0, 2, 10, 11, 1, 2, 3]),
+            ids(&[0, 2, 20, 21, 22, 1, 2, 3]),
+        ];
+        let second = first.each_ref().map(|prompt| {
+            let fed = greedy(model, prompt, TokenCount(1));
+            [&prompt[..], &fed, &ids(&[1, 2, 12, 1, 2, 3])].concat()
+        });
+        let held = first.each_ref().map(|prompt| prompt.len() + 1);
+        for holding in [holding(2), holding_saved(1, Bytes::mib(64))] {
+            let (jobs, events): (Vec<Job>, Vec<_>) =
+                (first.iter().map(|prompt| (prompt, at(&[1]))))
+                    .chain((second.iter().zip(held)).map(|(prompt, held)| {
+                        let turn = u32::try_from(held + 1).unwrap();
+                        (prompt, at(&[1, turn]))
+                    }))
+                    .map(|(prompt, users)| {
+                        let (job, events) = asking(prompt.clone(), 2);
+                        (Job { users, ..job }, events)
+                    })
+                    .unzip();
+            answered(tiny, jobs, false, holding);
+            let kept = events.into_iter().map(|events| apart(sent(events)).1);
+            let kept: Vec<usize> = kept.map(|kept| kept.unwrap().0 as usize).collect();
+            assert_eq!(kept, [0, 0, held[0], held[1]], "{holding:?}");
+        }
     });
-    let held = first.each_ref().map(|prompt| prompt.len() + 1);
-    for holding in [holding(2), holding_saved(1, Bytes::mib(64))] {
-        let (jobs, events): (Vec<Job>, Vec<_>) = (first.iter().map(|prompt| (prompt, at(&[1]))))
-            .chain((second.iter().zip(held)).map(|(prompt, held)| {
-                let turn = u32::try_from(held + 1).unwrap();
-                (prompt, at(&[1, turn]))
-            }))
-            .map(|(prompt, users)| {
-                let (job, events) = asking(prompt.clone(), 2);
-                (Job { users, ..job }, events)
-            })
-            .unzip();
-        answered(&mut model, jobs, None, holding);
-        let kept = events.into_iter().map(|events| apart(sent(events)).1);
-        let kept: Vec<usize> = kept.map(|kept| kept.unwrap().0 as usize).collect();
-        assert_eq!(kept, [0, 0, held[0], held[1]], "{holding:?}");
-    }
 }
 
 /// The prompt of turn `turn` of a conversation whose prompts hold a trailer longer than the rest,
@@ -597,24 +580,24 @@ fn long_trailed(turn: u32, in_front: bool) -> (Vec<TokenId>, Vec<Position>, u32)
 /// front of the trailer of the one before.
 #[test]
 fn prompts_with_a_long_trailer_go_on_in_their_conversation() {
-    let tiny = Reference::open("tiny.gguf");
-    let mut model = host(&tiny);
-    for in_front in [true, false] {
-        for holding in [holding(4), holding_saved(1, Bytes::mib(64))] {
-            let prompts = [0, 1, 2, 3].map(|turn| long_trailed(turn, in_front));
-            let (second, third) = (prompts[1].2, prompts[2].2);
-            let (jobs, events): (Vec<Job>, Vec<_>) = (prompts.into_iter())
-                .map(|(prompt, users, _)| {
-                    let (job, events) = asking(prompt, 2);
-                    (Job { users, ..job }, events)
-                })
-                .unzip();
-            answered(&mut model, jobs, None, holding);
-            let kept = events.into_iter().map(|events| apart(sent(events)).1);
-            let kept: Vec<u32> = kept.map(|kept| kept.unwrap().0).collect();
-            assert_eq!(kept, [0, 0, second, third], "in front: {in_front}");
+    on_each(|tiny| {
+        for in_front in [true, false] {
+            for holding in [holding(4), holding_saved(1, Bytes::mib(64))] {
+                let prompts = [0, 1, 2, 3].map(|turn| long_trailed(turn, in_front));
+                let (second, third) = (prompts[1].2, prompts[2].2);
+                let (jobs, events): (Vec<Job>, Vec<_>) = (prompts.into_iter())
+                    .map(|(prompt, users, _)| {
+                        let (job, events) = asking(prompt, 2);
+                        (Job { users, ..job }, events)
+                    })
+                    .unzip();
+                answered(tiny, jobs, false, holding);
+                let kept = events.into_iter().map(|events| apart(sent(events)).1);
+                let kept: Vec<u32> = kept.map(|kept| kept.unwrap().0).collect();
+                assert_eq!(kept, [0, 0, second, third], "in front: {in_front}");
+            }
         }
-    }
+    });
 }
 
 /// A prompt goes on in a conversation where it starts with the prompt before, or parts from it in
@@ -622,38 +605,39 @@ fn prompts_with_a_long_trailer_go_on_in_their_conversation() {
 /// instructions part too. One that takes the place of a conversation it does not go on in has that one saved.
 #[test]
 fn a_conversation_is_saved_where_a_prompt_does_not_go_on_in_it() {
-    let tiny = Reference::open("tiny.gguf");
-    let model = host(&tiny);
-    let start = [0, 5, 6, 7, 8, 9, 2, 10, 11, 1, 2, 3];
-    let later = [&start[..], &[40, 1, 2, 12, 13, 1, 2, 3]].concat();
-    let (one, two) = ((&start[..], at(&[6])), (&later[..], at(&[6, 14])));
-    let other = [0, 5, 6, 7, 8, 9, 2, 30, 31, 1, 2, 3];
-    let edited = [&later[..15], &[14, 1, 2, 3]].concat();
-    let first = [0, 5, 6, 2, 20, 50, 50, 2, 10, 2];
-    let second = [0, 5, 6, 2, 10, 2, 30, 1, 2, 21, 50, 50, 2, 11, 2];
-    let third = [&second[..8], &[2, 11, 2, 31, 1, 2, 22, 50, 50, 2, 12, 2]].concat();
-    let (trailed, again) = ((&first[..], at(&[7])), (&second[..], at(&[3, 12])));
-    let slot = Slots(NonZeroUsize::MIN);
-    for ((read, users), prompt, saved) in [
-        (&one, &start[..], 0),
-        (&one, &later, 0),
-        (&one, &other, 1),
-        (&two, &edited, 0),
-        (&two, &other, 1),
-        (&trailed, &second, 1),
-        (&again, &third, 0),
-    ] {
-        let mut conversation = Conversation::new(&model, None);
-        conversation.spacing = CLOSE;
-        let (_, marks) = conversation.resume(&ids(read), users, &model, &FORM);
-        conversation.feed(&ids(read), Phase::Answer, &model, &marks);
-        conversation.feed(&ids(&[40]), Phase::Answer, &model, &marks);
-        let mut idle = Idle::new(holding_saved(1, Bytes::mib(64)));
-        idle.put(conversation, &model);
-        let taken = idle.take(&ids(prompt), &model, slot, &FORM);
-        assert!(taken.is_some(), "the one slot");
-        assert_eq!(idle.host.len(), saved, "{prompt:?} after {read:?}");
-    }
+    on_each(|tiny| {
+        let model = &mut tiny.model;
+        let start = [0, 5, 6, 7, 8, 9, 2, 10, 11, 1, 2, 3];
+        let later = [&start[..], &[40, 1, 2, 12, 13, 1, 2, 3]].concat();
+        let (one, two) = ((&start[..], at(&[6])), (&later[..], at(&[6, 14])));
+        let other = [0, 5, 6, 7, 8, 9, 2, 30, 31, 1, 2, 3];
+        let edited = [&later[..15], &[14, 1, 2, 3]].concat();
+        let first = [0, 5, 6, 2, 20, 50, 50, 2, 10, 2];
+        let second = [0, 5, 6, 2, 10, 2, 30, 1, 2, 21, 50, 50, 2, 11, 2];
+        let third = [&second[..8], &[2, 11, 2, 31, 1, 2, 22, 50, 50, 2, 12, 2]].concat();
+        let (trailed, again) = ((&first[..], at(&[7])), (&second[..], at(&[3, 12])));
+        let slot = Slots(NonZeroUsize::MIN);
+        for ((read, users), prompt, saved) in [
+            (&one, &start[..], 0),
+            (&one, &later, 0),
+            (&one, &other, 1),
+            (&two, &edited, 0),
+            (&two, &other, 1),
+            (&trailed, &second, 1),
+            (&again, &third, 0),
+        ] {
+            let mut conversation = Conversation::new(model, None);
+            conversation.spacing = CLOSE;
+            let (_, marks) = conversation.resume(&ids(read), users, model, &FORM);
+            conversation.feed(&ids(read), Phase::Answer, model, &marks);
+            conversation.feed(&ids(&[40]), Phase::Answer, model, &marks);
+            let mut idle = Idle::new(holding_saved(1, Bytes::mib(64)));
+            idle.put(conversation, model);
+            let taken = idle.take(&ids(prompt), model, slot, &FORM);
+            assert!(taken.is_some(), "the one slot");
+            assert_eq!(idle.host.len(), saved, "{prompt:?} after {read:?}");
+        }
+    });
 }
 
 /// A conversation of `model` that has read `tokens` with marks at `users`.
@@ -669,30 +653,31 @@ fn having_read(model: &Model, tokens: &[u32], users: &[u32]) -> Conversation<'st
 /// whole: put back it has its marks and reads on as if it had stayed.
 #[test]
 fn a_conversation_copied_in_part_leaves_whole() {
-    let tiny = Reference::open("tiny.gguf");
-    let mut model = host(&tiny);
-    let read = [0, 5, 6, 7, 8, 9, 2, 10, 11, 1, 2, 3];
-    let mut stayed = having_read(&model, &read, &[6]).sequence;
-    let marks = model.marks(&stayed);
-    assert_eq!(marks.len(), 2, "marks to copy");
-    let expected = model.forward(&ids(&[40]), &mut stayed);
-    for slices in 0.. {
-        let mut idle = Idle::new(holding_saved(1, Bytes::mib(64)));
-        idle.put(having_read(&model, &read, &[6]), &model);
-        let model = &mut model;
-        let mut desk = Desk { model, idle };
-        let copied = (0..slices).all(|_| Copying.slice(&mut desk));
-        let Desk { model, mut idle } = desk;
-        idle.leave(model, 1);
-        let (saved, _) = idle.host.pop().expect("one conversation saved");
-        let mut sequence = model.restore(saved.sequence).unwrap();
-        assert_eq!(model.marks(&sequence), marks);
-        assert_eq!(model.forward(&ids(&[40]), &mut sequence), expected);
-        if !copied {
-            assert!(slices > 1 + marks.len(), "a part or a mark a slice");
-            break;
+    on_each(|tiny| {
+        let model = &mut tiny.model;
+        let read = [0, 5, 6, 7, 8, 9, 2, 10, 11, 1, 2, 3];
+        let mut stayed = having_read(model, &read, &[6]).sequence;
+        let marks = model.marks(&stayed);
+        assert_eq!(marks.len(), 2, "marks to copy");
+        let expected = model.forward(&ids(&[40]), &mut stayed);
+        for slices in 0.. {
+            let mut idle = Idle::new(holding_saved(1, Bytes::mib(64)));
+            idle.put(having_read(model, &read, &[6]), model);
+            let model = &mut *model;
+            let mut desk = Desk { model, idle };
+            let copied = (0..slices).all(|_| Copying.slice(&mut desk));
+            let Desk { model, mut idle } = desk;
+            idle.leave(model, 1);
+            let (saved, _) = idle.host.pop().expect("one conversation saved");
+            let mut sequence = model.restore(saved.sequence).unwrap();
+            assert_eq!(model.marks(&sequence), marks);
+            assert_eq!(model.forward(&ids(&[40]), &mut sequence), expected);
+            if !copied {
+                assert!(slices > 1 + marks.len(), "a part or a mark a slice");
+                break;
+            }
         }
-    }
+    });
 }
 
 /// Where no bound is set, conversations take half of what the model's files leave free, and where
@@ -734,73 +719,72 @@ proptest! {
 /// after the answer.
 #[test]
 fn a_copy_stays_with_the_conversation_that_reads_on() {
-    let tiny = Reference::open("tiny.gguf");
-    let mut model = host(&tiny);
-    let read = [0, 5, 6, 7, 8, 9, 2, 10, 11, 1, 2, 3];
-    let mut idle = Idle::new(holding_saved(1, Bytes::mib(64)));
-    idle.put(having_read(&model, &read, &[6]), &model);
-    let mut desk = Desk {
-        model: &mut model,
-        idle,
-    };
-    while Copying.slice(&mut desk) {}
-    let copied = desk.idle.taken();
-    assert!(copied > Bytes(0));
+    on_each(|tiny| {
+        let model = &mut tiny.model;
+        let read = [0, 5, 6, 7, 8, 9, 2, 10, 11, 1, 2, 3];
+        let mut idle = Idle::new(holding_saved(1, Bytes::mib(64)));
+        idle.put(having_read(model, &read, &[6]), model);
+        let mut desk = Desk { model, idle };
+        while Copying.slice(&mut desk) {}
+        let copied = desk.idle.taken();
+        assert!(copied > Bytes(0));
 
-    let on = [&read[..], &[40, 1, 2, 12]].concat();
-    let slot = Slots(NonZeroUsize::MIN);
-    let taken = desk.idle.take(&ids(&on), desk.model, slot, &FORM);
-    let mut conversation = taken.unwrap();
-    assert!(desk.idle.host.is_empty(), "the prompt goes on in it");
-    assert_eq!(desk.idle.taken(), copied, "counted while it answers");
-    assert!(!Copying.slice(&mut desk), "no conversation rests");
+        let on = [&read[..], &[40, 1, 2, 12]].concat();
+        let slot = Slots(NonZeroUsize::MIN);
+        let taken = desk.idle.take(&ids(&on), desk.model, slot, &FORM);
+        let mut conversation = taken.unwrap();
+        assert!(desk.idle.host.is_empty(), "the prompt goes on in it");
+        assert_eq!(desk.idle.taken(), copied, "counted while it answers");
+        assert!(!Copying.slice(&mut desk), "no conversation rests");
 
-    let Conversation { sequence, .. } = &mut conversation;
-    desk.model.forward(&ids(&on[read.len()..]), sequence);
-    assert!(!sequence.saving(), "out of date");
-    let whole = sequence.copy_bytes();
-    desk.idle.put(conversation, desk.model);
-    assert_eq!(desk.idle.taken(), copied);
-    while Copying.slice(&mut desk) {}
-    assert_eq!(desk.idle.taken(), whole);
+        let Conversation { sequence, .. } = &mut conversation;
+        desk.model.forward(&ids(&on[read.len()..]), sequence);
+        assert!(!sequence.saving(), "out of date");
+        let whole = sequence.copy_bytes();
+        desk.idle.put(conversation, desk.model);
+        assert_eq!(desk.idle.taken(), copied);
+        while Copying.slice(&mut desk) {}
+        assert_eq!(desk.idle.taken(), whole);
+    });
 }
 
 /// Copies made ahead take only room that saved conversations leave, and make room for one that a
 /// prompt has leave the GPU before a saved one does.
 #[test]
 fn copies_made_ahead_take_no_saved_conversations_room() {
-    let tiny = Reference::open("tiny.gguf");
-    let mut model = host(&tiny);
-    let read = |first: u32| having_read(&model, &[0, first, 6, 7, 8, 9, 2, 10], &[6]);
-    let [one, two, three] = [20, 21, 22].map(read);
-    let firsts = |idle: &Idle| -> Vec<u32> {
-        (idle.host.iter())
-            .map(|(saved, _)| saved.read[1].0)
-            .collect()
-    };
-    let mut desk = Desk {
-        model: &mut model,
-        idle: Idle::new(holding_saved(1, Bytes::mib(64))),
-    };
-    desk.idle.put(one, desk.model);
-    desk.idle.leave(desk.model, 1);
-    let each = desk.idle.taken().0;
-    desk.idle.most = Some(Bytes(2 * each + each / 2));
+    on_each(|tiny| {
+        let model = &mut tiny.model;
+        let read = |first: u32| having_read(model, &[0, first, 6, 7, 8, 9, 2, 10], &[6]);
+        let [one, two, three] = [20, 21, 22].map(read);
+        let firsts = |idle: &Idle| -> Vec<u32> {
+            (idle.host.iter())
+                .map(|(saved, _)| saved.read[1].0)
+                .collect()
+        };
+        let mut desk = Desk {
+            model,
+            idle: Idle::new(holding_saved(1, Bytes::mib(64))),
+        };
+        desk.idle.put(one, desk.model);
+        desk.idle.leave(desk.model, 1);
+        let each = desk.idle.taken().0;
+        desk.idle.most = Some(Bytes(2 * each + each / 2));
 
-    desk.idle.put(two, desk.model);
-    while Copying.slice(&mut desk) {}
-    let both = desk.idle.taken();
-    assert!(both > Bytes(each), "the second is copied");
-    desk.idle.put(three, desk.model);
-    while Copying.slice(&mut desk) {}
-    assert_eq!(desk.idle.taken(), both, "no room for the third");
+        desk.idle.put(two, desk.model);
+        while Copying.slice(&mut desk) {}
+        let both = desk.idle.taken();
+        assert!(both > Bytes(each), "the second is copied");
+        desk.idle.put(three, desk.model);
+        while Copying.slice(&mut desk) {}
+        assert_eq!(desk.idle.taken(), both, "no room for the third");
 
-    let mut three = desk.idle.gpu.pop().unwrap();
-    desk.idle.shelve(desk.model, &mut three.conversation);
-    assert_eq!(firsts(&desk.idle), [20, 22]);
-    assert_eq!(desk.idle.taken(), Bytes(2 * each));
-    desk.idle.leave(desk.model, 1);
-    assert_eq!(firsts(&desk.idle), [22, 21]);
+        let mut three = desk.idle.gpu.pop().unwrap();
+        desk.idle.shelve(desk.model, &mut three.conversation);
+        assert_eq!(firsts(&desk.idle), [20, 22]);
+        assert_eq!(desk.idle.taken(), Bytes(2 * each));
+        desk.idle.leave(desk.model, 1);
+        assert_eq!(firsts(&desk.idle), [22, 21]);
+    });
 }
 
 /// What a kept conversation offers a prompt that shows no trailer: it keeps `keeps` of its tokens,
@@ -911,28 +895,25 @@ fn bits(logits: &[f32]) -> Vec<u32> {
 /// How many tokens of a prompt its sequence held, and where its read marked a trailer's start.
 type Read = (usize, Option<Position>);
 
-/// Has one conversation of `model` read the prompts of `steps` in turn, its answers decoded with
-/// the drafts of `drafter`, and gives how each was read: from a start of the prompt its sequence
+/// Has one conversation of the model read the prompts of `steps` in turn, its answers decoded with
+/// drafts or without, and gives how each was read: from a start of the prompt its sequence
 /// held, on to a new sequence's logits.
-fn follows(
-    model: &Model,
-    drafter: Option<&Drafter>,
-    steps: &[Step],
-) -> Result<Vec<Read>, TestCaseError> {
-    follows_marking(model, drafter, steps, SPACING, |_| Vec::new())
+fn follows(tiny: &Tiny, with_drafts: bool, steps: &[Step]) -> Result<Vec<Read>, TestCaseError> {
+    follows_marking(tiny, with_drafts, steps, SPACING, |_| Vec::new())
 }
 
 /// [`follows`] where the user turns of each prompt start where `users` says, and the conversation
 /// marks in front of them as `spacing` says.
 fn follows_marking(
-    model: &Model,
-    drafter: Option<&Drafter>,
+    tiny: &Tiny,
+    with_drafts: bool,
     steps: &[Step],
     spacing: Spacing,
     users: impl Fn(&[TokenId]) -> Vec<Position>,
 ) -> Result<Vec<Read>, TestCaseError> {
-    let drafts = drafter.map(|drafter| drafting(drafter, Verify::Fixed(3), CONTEXT));
-    let mut conversation = Conversation::new(model, drafts);
+    let model = &tiny.model;
+    let mut conversation =
+        Conversation::new(model, drafts_of(model, tiny.drafter.as_ref(), with_drafts));
     conversation.spacing = spacing;
     let (mut before, mut reads) = (0, Vec::new());
     for (kept, tail, answer) in steps {
@@ -957,7 +938,7 @@ fn follows_marking(
         prop_assert_eq!(&conversation.read[..], &prompt[..held]);
         let logits = conversation.feed(&prompt[held..], Phase::Answer, model, &marks);
         let fresh = model.forward(&prompt, &mut model.sequence());
-        prop_assert_eq!(bits(&logits), bits(&fresh), "{:?} from {}", prompt, held);
+        tiny.assert_agree(&logits, &fresh, &format!("{prompt:?} from {held}"));
         prop_assert!(conversation.marked.len() <= ENDS);
         for token in answer {
             conversation.feed(slice::from_ref(token), Phase::Answer, model, &marks);
@@ -981,14 +962,19 @@ fn whole(helds: &[usize]) -> Vec<Read> {
 /// them marked in front of it.
 #[test]
 fn a_kept_conversation_reads_each_prompt_as_a_new_sequence_would() {
-    let (tiny, draft) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
-    let model = host(&tiny);
-    let config = tiny.config();
-    let drafter = Drafter::load(draft.gguf(), &config, deepseek(&model).vocab(), None);
-    let drafter = drafter.unwrap();
-    for drafter in [None, Some(&drafter)] {
-        follows_each(&model, drafter);
-    }
+    on_each(|tiny| {
+        for with_drafts in [false, true] {
+            follows_each(tiny, with_drafts);
+        }
+        // Rounded otherwise, a token may pick other experts, which no bound on its logits holds.
+        if tiny.exact() {
+            follows_any(tiny);
+        }
+    });
+}
+
+/// Has a conversation of `tiny` read any prompts that follow one another.
+fn follows_any(tiny: &Tiny) {
     let kept = prop_oneof![
         Just(Kept::Prompt),
         Just(Kept::All),
@@ -1011,20 +997,19 @@ fn a_kept_conversation_reads_each_prompt_as_a_new_sequence_would() {
         apart: 2,
     };
     let steps = vec((kept, some(6), some(3)), 2..5);
-    proptest!(ProptestConfig::with_cases(4), |(steps in steps, drafted: bool, turns: bool)| {
-        let drafter = drafted.then_some(&drafter);
+    proptest!(ProptestConfig::with_cases(4), |(steps in steps, with_drafts: bool, turns: bool)| {
         if turns {
-            follows_marking(&model, drafter, &steps, near, opened)?;
+            follows_marking(tiny, with_drafts, &steps, near, opened)?;
         } else {
-            follows(&model, drafter, &steps)?;
+            follows(tiny, with_drafts, &steps)?;
         }
     });
 }
 
 /// The prompts of `a_kept_conversation_reads_each_prompt_as_a_new_sequence_would`, read by a
-/// conversation of `model` whose answers `drafter` drafts.
-fn follows_each(model: &Model, drafter: Option<&Drafter>) {
-    let follows = |steps: &[Step]| follows(model, drafter, steps);
+/// conversation of `tiny` whose answers are decoded with drafts or without.
+fn follows_each(tiny: &Tiny, with_drafts: bool) {
+    let follows = |steps: &[Step]| follows(tiny, with_drafts, steps);
     let tokens = |ids: std::ops::Range<u32>| ids.map(TokenId).collect::<Vec<_>>();
     let none = Vec::new;
     // Each prompt goes on without the trailer before; then the third again, and the third with
@@ -1079,10 +1064,11 @@ const CLOSE: Spacing = Spacing {
 /// A prompt, where its user turns start, and the answer fed after it.
 type Asked = (Vec<TokenId>, Vec<Position>, Vec<TokenId>);
 
-/// Has one conversation of `model` in the form [`ROLES`], marking in front of user turns as
-/// `spacing` says, read each prompt of `asked` and feed its answer, and gives how many tokens of each its sequence held; each
-/// prompt is answered as in a new sequence.
-fn held(model: &Model, spacing: Spacing, asked: &[Asked]) -> Vec<usize> {
+/// Has one conversation of `tiny` in the form [`ROLES`], marking in front of user turns as
+/// `spacing` says, read each prompt of `asked` and feed its answer, and gives how many tokens of
+/// each its sequence held; a model of exact logits answers each prompt as in a new sequence.
+fn held(tiny: &Tiny, spacing: Spacing, asked: &[Asked]) -> Vec<usize> {
+    let model = &tiny.model;
     let mut conversation = Conversation::new(model, None);
     conversation.spacing = spacing;
     let mut helds = Vec::new();
@@ -1091,8 +1077,10 @@ fn held(model: &Model, spacing: Spacing, asked: &[Asked]) -> Vec<usize> {
         let held = held.0 as usize;
         assert_eq!(&conversation.read[..], &prompt[..held]);
         let logits = conversation.feed(&prompt[held..], Phase::Answer, model, &marks);
-        let fresh = model.forward(prompt, &mut model.sequence());
-        assert_eq!(bits(&logits), bits(&fresh), "{prompt:?} from {held}");
+        if tiny.exact() {
+            let fresh = model.forward(prompt, &mut model.sequence());
+            tiny.assert_agree(&logits, &fresh, &format!("{prompt:?} from {held}"));
+        }
         for token in answer {
             conversation.feed(slice::from_ref(token), Phase::Answer, model, &marks);
         }
@@ -1129,26 +1117,26 @@ fn instructed() -> [Asked; 3] {
 /// and an edit has shown it replaced.
 #[test]
 fn a_prompt_is_read_from_in_front_of_the_user_turn_it_replaces() {
-    let tiny = Reference::open("tiny.gguf");
-    let model = host(&tiny);
-    let long = Spacing { rest: 100, ..CLOSE };
-    assert_eq!(held(&model, CLOSE, &instructed()), [0, 9, 18]);
-    assert_eq!(held(&model, long, &instructed()), [0, 0, 18]);
-    let first = [0, 2, 10, 11, 1, 2, 20, 21, 1, 2, 3];
-    let asked = [40, 41, 1, 2, 22, 23, 1, 2, 3];
-    let edited = [40, 41, 1, 2, 25, 26, 27, 1, 2, 3];
-    let after = |tail: &[u32]| ids(&[&first[..], tail].concat());
-    let asked = [
-        (ids(&first), at(&[5]), ids(&[40, 41, 1])),
-        (after(&asked), at(&[5, 14]), ids(&[42, 1])),
-        (after(&edited), at(&[5, 14]), Vec::new()),
-    ];
-    assert_eq!(held(&model, long, &asked), [0, 14, 14]);
-    let edits = [24, 25, 26].map(|word| {
-        let turn = [40, 41, 1, 2, 22, word, 1, 2, 3];
-        (after(&turn), at(&[5, 14]), Vec::new())
+    on_each(|tiny| {
+        let long = Spacing { rest: 100, ..CLOSE };
+        assert_eq!(held(tiny, CLOSE, &instructed()), [0, 9, 18]);
+        assert_eq!(held(tiny, long, &instructed()), [0, 0, 18]);
+        let first = [0, 2, 10, 11, 1, 2, 20, 21, 1, 2, 3];
+        let asked = [40, 41, 1, 2, 22, 23, 1, 2, 3];
+        let edited = [40, 41, 1, 2, 25, 26, 27, 1, 2, 3];
+        let after = |tail: &[u32]| ids(&[&first[..], tail].concat());
+        let asked = [
+            (ids(&first), at(&[5]), ids(&[40, 41, 1])),
+            (after(&asked), at(&[5, 14]), ids(&[42, 1])),
+            (after(&edited), at(&[5, 14]), Vec::new()),
+        ];
+        assert_eq!(held(tiny, long, &asked), [0, 14, 14]);
+        let edits = [24, 25, 26].map(|word| {
+            let turn = [40, 41, 1, 2, 22, word, 1, 2, 3];
+            (after(&turn), at(&[5, 14]), Vec::new())
+        });
+        assert_eq!(held(tiny, long, &edits), [0, 0, 14]);
     });
-    assert_eq!(held(&model, long, &edits), [0, 0, 14]);
 }
 
 /// A read marks in front of the last user turn it reads, where the turn leaves `rest` tokens or the
@@ -1206,131 +1194,128 @@ proptest! {
 /// A prompt that ends at a mark whose logits are gone has a token left to read.
 #[test]
 fn a_prompt_that_ends_at_a_mark_without_its_logits_is_read_from_before_it() {
-    let tiny = Reference::open("tiny.gguf");
-    let model = host(&tiny);
-    let prompt: Vec<TokenId> = (2..7).map(TokenId).collect();
-    let mut conversation = Conversation::new(&model, None);
-    let (_, marks) = conversation.resume(&prompt, &[], &model, &FORM);
-    let first = conversation.feed(&prompt, Phase::Answer, &model, &marks);
-    conversation.marked.clear();
-    let (held, marks) = conversation.resume(&prompt, &[], &model, &FORM);
-    let held = held.0 as usize;
-    assert!(held < prompt.len(), "{held}");
-    let again = conversation.feed(&prompt[held..], Phase::Answer, &model, &marks);
-    assert_eq!(bits(&again), bits(&first));
+    on_each(|tiny| {
+        let model = &mut tiny.model;
+        let prompt: Vec<TokenId> = (2..7).map(TokenId).collect();
+        let mut conversation = Conversation::new(model, None);
+        let (_, marks) = conversation.resume(&prompt, &[], model, &FORM);
+        let first = conversation.feed(&prompt, Phase::Answer, model, &marks);
+        conversation.marked.clear();
+        let (held, marks) = conversation.resume(&prompt, &[], model, &FORM);
+        let held = held.0 as usize;
+        assert!(held < prompt.len(), "{held}");
+        let again = conversation.feed(&prompt[held..], Phase::Answer, model, &marks);
+        assert_eq!(bits(&again), bits(&first));
+    });
 }
 
 /// An answer's draft counts are those its decoding added to the conversation's: the counts of two
 /// answers in turn, each of which read drafts, add up to the conversation's, field by field.
 #[test]
 fn an_answers_draft_counts_are_those_its_decoding_added() {
-    let (tiny, draft) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
-    let model = host(&tiny);
-    let config = tiny.config();
-    let drafter = Drafter::load(draft.gguf(), &config, deepseek(&model).vocab(), None);
-    let drafter = drafter.unwrap();
-    let drafting = drafting(&drafter, Verify::Fixed(3), CONTEXT);
-    let mut conversation = Conversation::new(&model, Some(drafting));
-    let tokens = |ids: std::ops::Range<u32>| ids.map(TokenId).collect::<Vec<_>>();
-    // Each turn's message goes on after the conversation, the answer before it included.
-    let turns = [
-        (tokens(3..6), tokens(6..9)),
-        (tokens(9..11), tokens(11..14)),
-    ];
-    let [first, second] = turns.map(|(message, answer)| {
-        let prompt = [&conversation.read[..], &message[..]].concat();
-        let (held, marks) = conversation.resume(&prompt, &[], &model, &FORM);
-        let before = conversation.counts();
-        conversation.feed(&prompt[held.0 as usize..], Phase::Answer, &model, &marks);
-        for token in &answer {
-            conversation.feed(slice::from_ref(token), Phase::Answer, &model, &marks);
-        }
-        conversation.settle(&model, before)
+    on_each(|tiny| {
+        let model = &mut tiny.model;
+        let mut conversation =
+            Conversation::new(model, drafts_of(model, tiny.drafter.as_ref(), true));
+        let tokens = |ids: std::ops::Range<u32>| ids.map(TokenId).collect::<Vec<_>>();
+        // Each turn's message goes on after the conversation, the answer before it included.
+        let turns = [
+            (tokens(3..6), tokens(6..9)),
+            (tokens(9..11), tokens(11..14)),
+        ];
+        let [first, second] = turns.map(|(message, answer)| {
+            let prompt = [&conversation.read[..], &message[..]].concat();
+            let (held, marks) = conversation.resume(&prompt, &[], model, &FORM);
+            let before = conversation.counts();
+            conversation.feed(&prompt[held.0 as usize..], Phase::Answer, model, &marks);
+            for token in &answer {
+                conversation.feed(slice::from_ref(token), Phase::Answer, model, &marks);
+            }
+            conversation.settle(model, before)
+        });
+        assert!(
+            first.read > 0 && second.read > 0,
+            "drafts read in each answer: {first:?} {second:?}"
+        );
+        let sum = DraftCounts {
+            steps: first.steps + second.steps,
+            read: first.read + second.read,
+            drafted: first.drafted + second.drafted,
+            kept: first.kept + second.kept,
+        };
+        assert_eq!(sum, conversation.counts());
     });
-    assert!(
-        first.read > 0 && second.read > 0,
-        "drafts read in each answer: {first:?} {second:?}"
-    );
-    let sum = DraftCounts {
-        steps: first.steps + second.steps,
-        read: first.read + second.read,
-        drafted: first.drafted + second.drafted,
-        kept: first.kept + second.kept,
-    };
-    assert_eq!(sum, conversation.counts());
 }
 
 /// Each pick of a penalized answer sees the picks in front of it, those of its own step too: with
 /// drafts the answer is the one without them, and it is another than without penalties.
 #[test]
 fn a_penalized_answer_is_the_same_with_drafts() {
-    let (tiny, draft) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
-    let mut model = host(&tiny);
-    let drafter = spark(&tiny, &draft, &model);
-    let prompt = ids(&[2, 3, 4, 5, 6]);
-    let mut answered = |drafts, extra: &Value| {
-        let mut conversation = Conversation::new(&model, drafts);
-        let (job, _events) = asking_for(prompt.clone(), 24, extra);
-        answer(
-            job,
-            &mut model,
-            &mut conversation,
-            &mut Idle::default(),
-            &TOKENIZER,
-            CONTEXT,
-            None,
-        );
-        (conversation.counts().read, conversation.read)
-    };
-    let (_, alone) = answered(None, &PENALTIES);
-    let drafting = drafting(&drafter, Verify::Fixed(3), CONTEXT);
-    let (read, with_drafts) = answered(Some(drafting), &PENALTIES);
-    assert!(read > 0, "drafts read");
-    assert_eq!(with_drafts, alone);
-    assert_ne!(answered(None, &json!({})).1, alone);
+    on_each(|tiny| {
+        let (model, drafter) = (&mut tiny.model, tiny.drafter.as_ref());
+        let prompt = ids(&[2, 3, 4, 5, 6]);
+        let mut answered = |with_drafts, extra: &Value| {
+            let mut conversation = Conversation::new(model, drafts_of(model, drafter, with_drafts));
+            let (job, _events) = asking_for(prompt.clone(), 24, extra);
+            answer(
+                job,
+                model,
+                &mut conversation,
+                &mut Idle::default(),
+                &TOKENIZER,
+                CONTEXT,
+                None,
+            );
+            (conversation.counts().read, conversation.read)
+        };
+        let (_, alone) = answered(false, &PENALTIES);
+        let (read, with_drafts) = answered(true, &PENALTIES);
+        assert!(read > 0, "drafts read");
+        assert_eq!(with_drafts, alone);
+        assert_ne!(answered(false, &json!({})).1, alone);
+    });
 }
 
 /// The token a limit ends the reasoning with stands where the pick would: the drafts read past it
 /// are dropped, and the answer is the one without drafts.
 #[test]
 fn a_limit_ends_the_reasoning_with_drafts_as_without() {
-    let (tiny, draft) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
-    let mut model = host(&tiny);
-    let drafter = spark(&tiny, &draft, &model);
-    let tokenizer = Arc::new(thinker());
-    let template = ChatTemplate::new(String::new(), "", "").unwrap();
-    let form = Arc::new(Form::of(&template, Arc::clone(&tokenizer)));
-    let prompt = [&ids(&[2, 3, 4, 5])[..], &[BEGIN]].concat();
-    let mut answered = |drafts, most: usize| {
-        // The biases keep the model from ending its reasoning or its answer itself.
-        let extra = json!({
-            "chat_template_kwargs": {"enable_thinking": true},
-            "reasoning_budget_tokens": most,
-            "logit_bias": {"1": -100, "40": -100},
-        });
-        let mut conversation = Conversation::new(&model, drafts);
-        let (job, _events) = asking_for(prompt.clone(), 16, &extra);
-        let form = Arc::clone(&form);
-        answer(
-            Job { form, ..job },
-            &mut model,
-            &mut conversation,
-            &mut Idle::default(),
-            &tokenizer,
-            CONTEXT,
-            None,
-        );
-        (conversation.counts(), conversation.read)
-    };
-    for most in [1, 3] {
-        let (_, alone) = answered(None, most);
-        let ends = alone.iter().position(|&token| token == END);
-        assert_eq!(ends, Some(prompt.len() + most), "{alone:?}");
-        let drafting = drafting(&drafter, Verify::Fixed(3), CONTEXT);
-        let (counts, with_drafts) = answered(Some(drafting), most);
-        assert!(counts.kept < counts.drafted, "drafts dropped: {counts:?}");
-        assert_eq!(with_drafts, alone, "a limit of {most}");
-    }
+    on_each(|tiny| {
+        let (model, drafter) = (&mut tiny.model, tiny.drafter.as_ref());
+        let tokenizer = Arc::new(thinker());
+        let template = ChatTemplate::new(String::new(), "", "").unwrap();
+        let form = Arc::new(Form::of(&template, Arc::clone(&tokenizer)));
+        let prompt = [&ids(&[2, 3, 4, 5])[..], &[BEGIN]].concat();
+        let mut answered = |with_drafts, most: usize| {
+            // The biases keep the model from ending its reasoning or its answer itself.
+            let extra = json!({
+                "chat_template_kwargs": {"enable_thinking": true},
+                "reasoning_budget_tokens": most,
+                "logit_bias": {"1": -100, "40": -100},
+            });
+            let mut conversation = Conversation::new(model, drafts_of(model, drafter, with_drafts));
+            let (job, _events) = asking_for(prompt.clone(), 16, &extra);
+            let form = Arc::clone(&form);
+            answer(
+                Job { form, ..job },
+                model,
+                &mut conversation,
+                &mut Idle::default(),
+                &tokenizer,
+                CONTEXT,
+                None,
+            );
+            (conversation.counts(), conversation.read)
+        };
+        for most in [1, 3] {
+            let (_, alone) = answered(false, most);
+            let ends = alone.iter().position(|&token| token == END);
+            assert_eq!(ends, Some(prompt.len() + most), "{alone:?}");
+            let (counts, with_drafts) = answered(true, most);
+            assert!(counts.kept < counts.drafted, "drafts dropped: {counts:?}");
+            assert_eq!(with_drafts, alone, "a limit of {most}");
+        }
+    });
 }
 
 /// A prompt that parts within the prompt before it shows whether the conversation's prompts hold
@@ -1338,30 +1323,31 @@ fn a_limit_ends_the_reasoning_with_drafts_as_without() {
 /// nothing.
 #[test]
 fn where_a_prompt_parts_shows_whether_prompts_hold_a_trailer() {
-    let tiny = Reference::open("tiny.gguf");
-    let model = host(&tiny);
-    let [first, second, _] = trailed();
-    let read = [&first[..], &ids(&[30])].concat();
-    let shown = |known: Option<Trailer>, prompt: &[TokenId]| {
-        let mut conversation = Conversation::new(&model, None);
-        conversation.read.clone_from(&read);
-        conversation.marked.push((Position(5), Vec::new()));
-        conversation.trailer = known;
-        let shared = (read.iter().zip(prompt))
-            .take_while(|(read, token)| read == token)
-            .count();
-        conversation.notice(shared, prompt, &FORM);
-        conversation.trailer
-    };
-    let (found, other) = (Some(Trailer(1)), Some(Trailer(2)));
-    assert_eq!(shown(None, &second), found);
-    assert_eq!(shown(other, &second), found);
-    assert_eq!(shown(other, &first), other);
-    assert_eq!(shown(None, &first), None);
-    let after = |start: &[TokenId], turn: &[u32]| [start, &ids(turn)].concat();
-    assert_eq!(shown(found, &after(&read, &[1, 2, 12, 2])), None);
-    assert_eq!(shown(found, &after(&first, &[31, 1, 2, 12, 2])), None);
-    assert_eq!(shown(found, &ids(&[2, 11, 2, 20, 2])), None);
+    on_each(|tiny| {
+        let model = &mut tiny.model;
+        let [first, second, _] = trailed();
+        let read = [&first[..], &ids(&[30])].concat();
+        let shown = |known: Option<Trailer>, prompt: &[TokenId]| {
+            let mut conversation = Conversation::new(model, None);
+            conversation.read.clone_from(&read);
+            conversation.marked.push((Position(5), Vec::new()));
+            conversation.trailer = known;
+            let shared = (read.iter().zip(prompt))
+                .take_while(|(read, token)| read == token)
+                .count();
+            conversation.notice(shared, prompt, &FORM);
+            conversation.trailer
+        };
+        let (found, other) = (Some(Trailer(1)), Some(Trailer(2)));
+        assert_eq!(shown(None, &second), found);
+        assert_eq!(shown(other, &second), found);
+        assert_eq!(shown(other, &first), other);
+        assert_eq!(shown(None, &first), None);
+        let after = |start: &[TokenId], turn: &[u32]| [start, &ids(turn)].concat();
+        assert_eq!(shown(found, &after(&read, &[1, 2, 12, 2])), None);
+        assert_eq!(shown(found, &after(&first, &[31, 1, 2, 12, 2])), None);
+        assert_eq!(shown(found, &ids(&[2, 11, 2, 20, 2])), None);
+    });
 }
 
 /// The token that begins a user's message in DeepSeek-V4.1's layout.
