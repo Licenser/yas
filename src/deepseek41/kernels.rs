@@ -48,9 +48,6 @@ const FEW_TILE_HEADS: usize = 16;
 /// by quarter of two tiles.
 const TILE_BYTES: u32 = 3 * 32 * 512 * 2 + 32 * 32 * 2 + 4 * 32 * 4 + 32 * 4;
 
-/// Most floats of its row a block of `add_likeliest` takes.
-const LIKELIEST_SPAN: usize = 2048;
-
 /// Most groups of heads `attend_tiles` writes apart.
 const MOST_GROUPS: usize = 8;
 
@@ -1253,41 +1250,6 @@ impl<'g> Kernels<'g> {
         }
         self.gpu.timed(c"store_window", 0, || {
             // SAFETY: a thread copies a float of one of the chunk's last keys to its ring slot.
-            unsafe { launch.launch(config) }?;
-            Ok(())
-        })
-    }
-
-    /// Adds `bias` to `row`, then writes to `best` the index of the row's largest float, the
-    /// first of equals.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot do the work.
-    ///
-    /// # Panics
-    ///
-    /// When the two differ in length.
-    pub fn add_likeliest(
-        &self,
-        row: &mut CudaViewMut<f32>,
-        bias: &CudaSlice<f32>,
-        best: &mut CudaSlice<u32>,
-    ) -> Result<(), GpuError> {
-        assert_eq!(row.len(), bias.len(), "as long");
-        let n = int(row.len());
-        let blocks = row.len().div_ceil(LIKELIEST_SPAN);
-        // The largest key so far and the blocks done.
-        let mut most = self.gpu.zeroed::<u64>(2)?;
-        let mut launch = self.gpu.launcher(&self.functions.add_likeliest);
-        launch.arg(row).arg(bias).arg(&n).arg(&mut most).arg(best);
-        let config = LaunchConfig {
-            grid_dim: (u32::try_from(blocks).expect("blocks fit in u32"), 1, 1),
-            block_dim: (THREADS, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        self.gpu.timed(c"add_likeliest", 0, || {
-            // SAFETY: one thread adds each float, and the last block alone writes to `best`.
             unsafe { launch.launch(config) }?;
             Ok(())
         })

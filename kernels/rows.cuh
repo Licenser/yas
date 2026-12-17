@@ -161,3 +161,63 @@ extern "C" __global__ void add(float* to, const float* from, size_t n) {
         to[i] = __fadd_rn(to[i], from[i]);
     }
 }
+
+// A logit's key for the largest of a row, the lowest index among equals: its value's order in the high half, the
+// index's complement in the low; zero, which every key beats, for a NaN and minus infinity, which never win.
+__device__ __forceinline__ unsigned long long likeliest_key(float value, unsigned index) {
+    if (!(value > -INFINITY)) {
+        return 0ull;
+    }
+    const unsigned bits = value == 0.0f ? 0u : __float_as_uint(value);
+    const unsigned order = (bits & 0x80000000u) != 0u ? ~bits : bits | 0x80000000u;
+    return (static_cast<unsigned long long>(order) << 32) | ~index;
+}
+
+// Block (part, row): adds `bias`, unless it is null, to the row's logits its part holds, `n` a row, in place, and raises
+// the row's `best`, which starts at zero, to the largest of their keys, as likeliest_key makes them. Blocks of 256
+// threads.
+extern "C" __global__ void __launch_bounds__(256) likeliest(float* __restrict__ logits, const float* __restrict__ bias,
+                                                            int n, unsigned long long* best) {
+    __shared__ unsigned long long most[256];
+    float* row = logits + static_cast<size_t>(blockIdx.y) * n;
+    unsigned long long key = 0ull;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        float value = row[i];
+        if (bias != nullptr) {
+            value = __fadd_rn(value, bias[i]);
+            row[i] = value;
+        }
+        key = max(key, likeliest_key(value, static_cast<unsigned>(i)));
+    }
+    most[threadIdx.x] = key;
+    __syncthreads();
+    for (int half = blockDim.x / 2; half > 0; half /= 2) {
+        if (threadIdx.x < half) {
+            most[threadIdx.x] = max(most[threadIdx.x], most[threadIdx.x + half]);
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0 && most[0] != 0ull) {
+        atomicMax(best + blockIdx.y, most[0]);
+    }
+}
+
+// Block (part, row), 256 threads: its part of sum exp(logit - logit[best]) into `shares`, summed in order on the host.
+extern "C" __global__ void __launch_bounds__(256) likeliest_shares(const float* __restrict__ logits, int n,
+                                                                   const unsigned long long* __restrict__ best,
+                                                                   float* __restrict__ shares) {
+    const float* row = logits + static_cast<size_t>(blockIdx.y) * n;
+    const unsigned long long key = best[blockIdx.y];
+    const float top = key == 0ull ? 0.0f : row[~static_cast<unsigned>(key)];
+    float sum = 0.0f;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        const float value = row[i];
+        if (value > -INFINITY) {
+            sum += expf(value - top);
+        }
+    }
+    sum = block_sum(sum);
+    if (threadIdx.x == 0) {
+        shares[static_cast<size_t>(blockIdx.y) * gridDim.x + blockIdx.x] = sum;
+    }
+}

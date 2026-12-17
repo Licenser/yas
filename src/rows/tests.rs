@@ -3,7 +3,10 @@ use crate::deepseek41::fixture::assert_close;
 use crate::experts::activate;
 use crate::gpu::{Architecture, Gpu, int8_row_bytes};
 use crate::ops::rms_norm;
+use crate::sampler::greedy;
+use crate::tokens::TokenId;
 use proptest::collection::vec;
+use proptest::option;
 use proptest::prelude::*;
 use proptest::sample::{select, subsequence};
 use std::sync::{Arc, LazyLock};
@@ -335,5 +338,67 @@ proptest! {
             want.extend_from_slice(&order[..used]);
         }
         prop_assert_eq!(gpu.download(&ids).unwrap(), want);
+    }
+
+    /// Each row of a part of a buffer takes its bias to the host's bits; its likeliest token is
+    /// the host's greedy pick, with its share of the softmax over the finite logits as its chance;
+    /// the rest of the buffer stays. Few values make ties, peaks put the largest anywhere.
+    #[test]
+    fn rows_take_their_bias_and_give_their_likeliest_tokens(
+        architecture in architecture(),
+        rows in 1_usize..4,
+        (mut logits, bias, peaks) in select(vec![1_usize, 255, 1000, 4099, 20_000, 100_000])
+            .prop_flat_map(|n| {
+                let few = |of: [Vec<f32>; 4]| {
+                    select(of.to_vec()).prop_flat_map(move |of| vec(select(of), n))
+                };
+                let (nan, starved) = (f32::NAN, f32::NEG_INFINITY);
+                let logits = [vec![starved, nan], vec![-0.0, 0.0], vec![-1.5, 0.25, 2.0, nan],
+                    vec![-30.0, 1.0, 2.0, starved]];
+                let biases = [vec![-0.0], vec![-0.0, 0.0], vec![-0.5, 0.25, 1.75], vec![3.0, starved]];
+                (few(logits), option::of(few(biases)), vec((0..n, 0.0_f32..50.0), 0..4))
+            }),
+        (before, after) in (0_usize..300, 0_usize..300),
+    ) {
+        let kernels = kernels_of(architecture);
+        let (gpu, n) = (kernels.gpu, logits.len());
+        logits = logits.repeat(rows);
+        for (row, &(at, peak)) in (0..rows).cycle().zip(&peaks) {
+            logits[row * n + at] = peak;
+        }
+        let sum: Vec<f32> = match &bias {
+            Some(bias) => (logits.iter().zip(bias.iter().cycle())).map(|(l, b)| l + b).collect(),
+            None => logits.clone(),
+        };
+        let around = |row: &[f32]| [vec![7.0; before], row.to_vec(), vec![-7.0; after]].concat();
+        let on_gpu = || gpu.upload(&around(&logits)).unwrap();
+        let bias = bias.map(|bias| gpu.upload(&bias).unwrap());
+        let (mut alone, mut chanced) = (on_gpu(), on_gpu());
+        let within = before..before + logits.len();
+        let mut view = alone.slice_mut(within.clone());
+        let tokens = kernels.likeliest(&mut view, rows, bias.as_deref()).unwrap();
+        let want: Vec<TokenId> = sum.chunks_exact(n).map(greedy).collect();
+        prop_assert_eq!(&tokens, &want);
+        let mut view = chanced.slice_mut(within);
+        let got = kernels.likeliest_with_chances(&mut view, rows, bias.as_deref()).unwrap();
+        // A GPU's sums of no number have other bits than the host's.
+        let settled = |row: &[f32]| {
+            bits(&row.iter().map(|v| if v.is_nan() { f32::NAN } else { *v }).collect::<Vec<_>>())
+        };
+        for after in [&alone, &chanced] {
+            let after = gpu.download(after).unwrap();
+            prop_assert!(settled(&after) == settled(&around(&sum)), "the logits after");
+        }
+        prop_assert_eq!(got.iter().map(|l| l.token).collect::<Vec<_>>(), want);
+        for (row, got) in sum.chunks_exact(n).zip(&got) {
+            let top = row[got.token.0 as usize];
+            let total: f64 = (row.iter().filter(|l| **l > f32::NEG_INFINITY))
+                .map(|l| f64::from(l - top).exp())
+                .sum();
+            #[expect(clippy::cast_possible_truncation, reason = "a chance fits in f32")]
+            let chance = if total > 0.0 { (1.0 / total) as f32 } else { 0.0 };
+            let off = (got.chance - chance).abs();
+            prop_assert!(off <= 1e-4 * chance.max(1e-3), "{} against {chance}", got.chance);
+        }
     }
 }

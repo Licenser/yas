@@ -635,49 +635,6 @@ extern "C" __global__ void store_window(float* ring, const float* chunk, int sta
     }
 }
 
-// A float's key for the largest of a row, the first of equals: its value's order in the high half, its index's
-// complement in the low; zero, which every key beats, for a NaN and minus infinity.
-__device__ __forceinline__ unsigned long long likeliest_key(float value, unsigned index) {
-    if (!(value > -INFINITY)) {
-        return 0ull;
-    }
-    const unsigned bits = value == 0.0f ? 0u : __float_as_uint(value);
-    const unsigned order = (bits & 0x80000000u) != 0u ? ~bits : bits | 0x80000000u;
-    return (static_cast<unsigned long long>(order) << 32) | ~index;
-}
-
-// Adds `bias` to the `n` floats of `row` in place, then writes the index of the row's largest, the first of
-// equals, to `best`. Each block of 256 threads raises `most[0]` to the largest key of its part and counts itself in
-// `most[1]`, both zero at the start; the last one writes the index.
-extern "C" __global__ void __launch_bounds__(256) add_likeliest(float* row, const float* bias, int n,
-                                                                unsigned long long* most, unsigned* best) {
-    __shared__ unsigned long long keys[256];
-    const int thread = threadIdx.x;
-    unsigned long long key = 0ull;
-    for (int i = blockIdx.x * blockDim.x + thread; i < n; i += gridDim.x * blockDim.x) {
-        const float value = __fadd_rn(row[i], bias[i]);
-        row[i] = value;
-        key = max(key, likeliest_key(value, static_cast<unsigned>(i)));
-    }
-    keys[thread] = key;
-    __syncthreads();
-    for (int half = blockDim.x / 2; half > 0; half /= 2) {
-        if (thread < half) {
-            keys[thread] = max(keys[thread], keys[thread + half]);
-        }
-        __syncthreads();
-    }
-    if (thread == 0) {
-        atomicMax(most, keys[0]);
-        // A block counts itself only once its key is in.
-        __threadfence();
-        if (atomicAdd(most + 1, 1ull) + 1 == gridDim.x) {
-            const unsigned long long largest = atomicMax(most, 0ull);
-            *best = largest == 0ull ? 0u : ~static_cast<unsigned>(largest);
-        }
-    }
-}
-
 constexpr float FP4_MAX = 6.0f;
 
 // The e2m1 value nearest `x`, ties to even, for magnitudes up to 6.

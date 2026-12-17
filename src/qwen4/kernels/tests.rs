@@ -7,7 +7,6 @@ use crate::gguf::GgmlType;
 use crate::gpu::{Buffer, Gpu, GpuMatrix, Tokens, int8_row_bytes};
 use crate::matrix::Matrix;
 use crate::rows::Score;
-use crate::tokens::TokenId;
 use cudarc::driver::CudaSlice;
 use half::f16;
 use proptest::prelude::*;
@@ -1047,42 +1046,5 @@ proptest! {
         assert_close(&floats(&got), &want, 1e-5, "next rows");
         let (got_rows, want_rows) = rows_and_rounded(&got, &rows, 2 * dim);
         prop_assert_eq!(got_rows, want_rows);
-    }
-
-    /// Each row's likeliest token is the host's greedy pick, its chance its share of the softmax.
-    #[test]
-    fn the_likeliest_of_each_row_is_the_greedy_pick_with_its_chance(
-        rows in 1_usize..4,
-        n in 1_usize..300_000,
-        ties in proptest::collection::vec((any::<proptest::sample::Index>(), any::<proptest::sample::Index>()), 0..4),
-        nans in proptest::collection::vec(any::<proptest::sample::Index>(), 0..4),
-        starved in any::<bool>(),
-        seed in any::<u64>(),
-    ) {
-        let mut logits = values(seed, rows * n, 20.0);
-        let total = logits.len();
-        for (from, to) in &ties {
-            logits[to.index(total)] = logits[from.index(total)];
-        }
-        for at in &nans {
-            logits[at.index(total)] = f32::NAN;
-        }
-        if starved {
-            logits[..n].fill(f32::NEG_INFINITY);
-            logits[n / 2] = f32::NAN;
-        }
-        let want: Vec<TokenId> = logits.chunks_exact(n).map(crate::sampler::greedy).collect();
-        let got = KERNELS.likeliest(&GPU.upload(&logits).unwrap(), rows).unwrap();
-        prop_assert_eq!(got.iter().map(|l| l.token).collect::<Vec<_>>(), want);
-        // The chance is the likeliest's share of the softmax over the row's finite logits.
-        for (row, got) in logits.chunks_exact(n).zip(&got) {
-            let top = row[got.token.0 as usize];
-            let sum: f64 = (row.iter().filter(|l| **l > f32::NEG_INFINITY))
-                .map(|l| f64::from(l - top).exp())
-                .sum();
-            #[allow(clippy::cast_possible_truncation)]
-            let chance = if sum > 0.0 { (1.0 / sum) as f32 } else { 0.0 };
-            prop_assert!((got.chance - chance).abs() <= 1e-4 * chance.max(1e-3), "{} against {}", got.chance, chance);
-        }
     }
 }

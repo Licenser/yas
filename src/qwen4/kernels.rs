@@ -9,7 +9,6 @@ use crate::index::IndexKernels;
 use crate::quant::WeightType;
 use crate::qwen4::config::Config;
 use crate::rows::{RowKernels, THREADS, int, spread};
-use crate::tokens::TokenId;
 use cudarc::driver::{CudaFunction, CudaSlice, CudaView, DeviceRepr, LaunchConfig, PushKernelArg};
 use half::f16;
 
@@ -102,17 +101,6 @@ pub struct Kernels<'g> {
     /// blocks may write, and the routed read's count of blocks done, which its last block resets.
     arrived: Buffer<u32>,
 }
-
-/// A row's likeliest token and its chance: its share of the softmax over the row.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Likeliest {
-    pub token: TokenId,
-    pub chance: f32,
-}
-
-/// Logits a block of `likeliest` takes at least, and the most blocks a row spreads over.
-const LIKELIEST_SPAN: usize = 4096;
-const LIKELIEST_BLOCKS: usize = 84;
 
 /// The blocks a norm of few rows spreads its rows over.
 const SPREAD_BLOCKS: usize = 64;
@@ -1030,72 +1018,6 @@ impl<'g> Kernels<'g> {
             Ok(())
         })?;
         Ok(out)
-    }
-
-    /// Each of the `rows` rows' likeliest token, as the host's greedy pick, and its chance;
-    /// none where no logit is finite.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot do the work.
-    ///
-    /// # Panics
-    ///
-    /// When `logits` is not `rows` whole rows.
-    pub fn likeliest(
-        &self,
-        logits: &CudaSlice<f32>,
-        rows: usize,
-    ) -> Result<Vec<Likeliest>, GpuError> {
-        assert!(rows > 0 && logits.len().is_multiple_of(rows), "whole rows");
-        let n = logits.len() / rows;
-        let blocks = n.div_ceil(LIKELIEST_SPAN).min(LIKELIEST_BLOCKS);
-        let mut best = self.gpu.zeroed::<u64>(rows)?;
-        // SAFETY: each block writes its part's share.
-        let mut shares = unsafe { self.gpu.unwritten::<f32>(rows * blocks) }?;
-        let n_arg = int(n);
-        let count = |n: usize| u32::try_from(n).expect("blocks fit in u32");
-        let config = LaunchConfig {
-            grid_dim: (count(blocks), count(rows), 1),
-            block_dim: (THREADS, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let mut launch = self.gpu.launcher(&self.functions.likeliest);
-        launch.arg(logits).arg(&n_arg).arg(&mut best);
-        self.gpu
-            .timed(c"likeliest", logits.len() * size_of::<f32>(), || {
-                // SAFETY: a block reads its part of its row and raises its row's key.
-                unsafe { launch.launch(config) }?;
-                Ok(())
-            })?;
-        let mut launch = self.gpu.launcher(&self.functions.likeliest_shares);
-        launch.arg(logits).arg(&n_arg).arg(&best).arg(&mut shares);
-        self.gpu
-            .timed(c"likeliest_shares", logits.len() * size_of::<f32>(), || {
-                // SAFETY: a block reads its part of its row and its row's key, and writes its share.
-                unsafe { launch.launch(config) }?;
-                Ok(())
-            })?;
-        let keys = self.gpu.download(&best)?;
-        let shares = self.gpu.download(&shares)?;
-        // A key's low half is the complement of its index; a zero key stands for the first id.
-        let likeliest = |(key, shares): (u64, &[f32])| {
-            let sum: f32 = shares.iter().sum();
-            let low = u32::try_from(key & u64::from(u32::MAX)).unwrap_or(u32::MAX);
-            Likeliest {
-                token: TokenId(if key == 0 { 0 } else { !low }),
-                chance: if key == 0 || sum <= 0.0 {
-                    0.0
-                } else {
-                    1.0 / sum
-                },
-            }
-        };
-        Ok(keys
-            .into_iter()
-            .zip(shares.chunks_exact(blocks))
-            .map(likeliest)
-            .collect())
     }
 
     /// Copies `tokens` tokens' heads, `head_dim` wide and as `from` lays them out, as f16 into `to`

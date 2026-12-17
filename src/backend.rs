@@ -104,6 +104,8 @@ group! {
         route,
         activate,
         add,
+        likeliest,
+        likeliest_shares,
     }
 }
 
@@ -139,7 +141,6 @@ group! {
         attend_part,
         attend_merge,
         store_window,
-        add_likeliest,
         fp4_rows,
         pool_groups,
         candidate_pick,
@@ -180,8 +181,6 @@ group! {
         ple_conv,
         ple_history,
         next_rows,
-        likeliest,
-        likeliest_shares,
     }
 }
 

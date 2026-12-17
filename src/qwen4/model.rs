@@ -17,9 +17,10 @@ use crate::qwen4::behind::Behind;
 use crate::qwen4::config::{Config, ConfigError, Mixer};
 use crate::qwen4::head_ids::HeadIds;
 use crate::qwen4::kernels::{
-    HeadsIn, Kernels, Likeliest, Mask, MoeParts, PERSIST_TOKENS, Picks, Prepare, Route, RoutedRead,
+    HeadsIn, Kernels, Mask, MoeParts, PERSIST_TOKENS, Picks, Prepare, Route, RoutedRead,
 };
 use crate::qwen4::moe::{FEW, Held, Moe, Output, Picked, Routed};
+use crate::rows::Likeliest;
 use crate::settings;
 use crate::stats;
 use crate::tensors::{TensorError, Tensors};
@@ -1453,11 +1454,12 @@ impl<'a> Model<'a> {
         ids: &HeadIds,
         head: &mut Option<GpuMatrix>,
     ) -> Result<Option<Likeliest>, GpuError> {
-        let gpu = self.gpu;
+        let (gpu, rows) = (self.gpu, &self.kernels.rows);
         let output = (self.output.matrix_on(gpu)).filter(|output| output.rows() > FIRST_IDS);
         let Some(output) = output else {
-            let logits = self.output.apply_on_gpu(gpu, x)?;
-            return Ok(self.kernels.likeliest(&logits, 1)?.first().copied());
+            let mut logits = self.output.apply_on_gpu(gpu, x)?;
+            let likeliest = rows.likeliest_with_chances(&mut logits.slice_mut(..), 1, None)?;
+            return Ok(likeliest.first().copied());
         };
         if head.is_none() && !ids.later().is_empty() {
             let later: Vec<u32> = ids.later().iter().map(|token| token.0).collect();
@@ -1475,10 +1477,10 @@ impl<'a> Model<'a> {
             gpu.copy_into(&products.slice(..), &mut to)?;
             at += part.rows();
         }
-        let likeliest = self.kernels.likeliest(&logits, 1)?.first().copied();
-        Ok(likeliest.map(|drafted| Likeliest {
+        let likeliest = rows.likeliest_with_chances(&mut logits.slice_mut(..), 1, None)?;
+        Ok(likeliest.first().map(|drafted| Likeliest {
             token: ids.id(drafted.token.0 as usize),
-            ..drafted
+            ..*drafted
         }))
     }
 

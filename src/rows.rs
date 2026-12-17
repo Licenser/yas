@@ -6,6 +6,7 @@ mod tests;
 
 use crate::backend::Rows;
 use crate::gpu::{Buffer, Download, Gpu, GpuError, INT8_GROUP, TokenFloats, int8_row_bytes};
+use crate::tokens::TokenId;
 use cudarc::driver::{
     CudaFunction, CudaSlice, CudaView, CudaViewMut, DevicePtr, DevicePtrMut, LaunchConfig,
     PushKernelArg,
@@ -42,6 +43,21 @@ pub enum Score {
 /// The most experts `route` scores a token for, a thread each, and the most it picks, a lane each.
 const MOST_EXPERTS: usize = 1024;
 const MOST_USED: usize = 32;
+
+/// A row's likeliest token and its chance: its share of the softmax over the row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Likeliest {
+    pub token: TokenId,
+    pub chance: f32,
+}
+
+/// Most logits of its row a block of `likeliest` takes.
+const LIKELIEST_SPAN: usize = 2048;
+
+/// Logits a part of a row's softmax sums at least, and the most parts of a row: the same on every
+/// GPU, so that each gives a token the same chance.
+const SHARE_SPAN: usize = 4096;
+const MOST_SHARES: usize = 84;
 
 /// The kernels over rows, loaded onto one GPU.
 #[derive(Debug)]
@@ -505,4 +521,117 @@ impl<'g> RowKernels<'g> {
             Ok(())
         })
     }
+
+    /// The likeliest token of each of the `rows` rows of `logits`, `bias` added to each in place
+    /// first where given: the first of a row's largest, as the host's greedy pick.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `logits` is not `rows` whole rows, or `bias` not as long as one.
+    pub fn likeliest(
+        &self,
+        logits: &mut CudaViewMut<f32>,
+        rows: usize,
+        bias: Option<&CudaSlice<f32>>,
+    ) -> Result<Vec<TokenId>, GpuError> {
+        let keys = self.likeliest_keys(logits, rows, bias)?;
+        Ok(self.gpu.download(&keys)?.into_iter().map(token).collect())
+    }
+
+    /// [`RowKernels::likeliest`] with each token's chance, none where no logit of its row is
+    /// finite.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// As [`RowKernels::likeliest`].
+    pub fn likeliest_with_chances(
+        &self,
+        logits: &mut CudaViewMut<f32>,
+        rows: usize,
+        bias: Option<&CudaSlice<f32>>,
+    ) -> Result<Vec<Likeliest>, GpuError> {
+        let keys = self.likeliest_keys(logits, rows, bias)?;
+        let n = logits.len() / rows;
+        let parts = n.div_ceil(SHARE_SPAN).min(MOST_SHARES);
+        // SAFETY: each block writes its part's share.
+        let mut shares = unsafe { self.gpu.unwritten::<f32>(rows * parts) }?;
+        let n = int(n);
+        let mut launch = self.gpu.launcher(&self.functions.likeliest_shares);
+        launch.arg(logits).arg(&n).arg(&keys).arg(&mut shares);
+        self.gpu.timed(c"likeliest_shares", 0, || {
+            // SAFETY: a block reads its part of its row and its row's key, and writes its share.
+            unsafe { launch.launch(parts_of_rows(parts, rows)) }?;
+            Ok(())
+        })?;
+        let (keys, shares) = (self.gpu.download(&keys)?, self.gpu.download(&shares)?);
+        let likeliest = |(key, shares): (u64, &[f32])| {
+            let sum: f32 = shares.iter().sum();
+            let chance = if key == 0 || sum <= 0.0 {
+                0.0
+            } else {
+                1.0 / sum
+            };
+            Likeliest {
+                token: token(key),
+                chance,
+            }
+        };
+        let rows = keys.into_iter().zip(shares.chunks_exact(parts));
+        Ok(rows.map(likeliest).collect())
+    }
+
+    /// The key `likeliest` gives each of the `rows` rows of `logits`, `bias` added where given.
+    fn likeliest_keys(
+        &self,
+        logits: &mut CudaViewMut<f32>,
+        rows: usize,
+        bias: Option<&CudaSlice<f32>>,
+    ) -> Result<Buffer<u64>, GpuError> {
+        assert!(rows > 0 && logits.len().is_multiple_of(rows), "whole rows");
+        let n = logits.len() / rows;
+        let config = parts_of_rows(n.div_ceil(LIKELIEST_SPAN), rows);
+        let mut keys = self.gpu.zeroed::<u64>(rows)?;
+        let (n, null) = (int(n), 0_u64);
+        let mut launch = self.gpu.launcher(&self.functions.likeliest);
+        launch.arg(logits);
+        match bias {
+            Some(bias) => {
+                assert_eq!(int(bias.len()), n, "a bias for each logit of a row");
+                launch.arg(bias)
+            }
+            None => launch.arg(&null),
+        };
+        launch.arg(&n).arg(&mut keys);
+        self.gpu.timed(c"likeliest", 0, || {
+            // SAFETY: one thread reads and writes each logit, and a block raises its row's key.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })?;
+        Ok(keys)
+    }
+}
+
+/// A block of [`THREADS`] threads for each of `parts` parts of each of `rows` rows.
+fn parts_of_rows(parts: usize, rows: usize) -> LaunchConfig {
+    let blocks = |count| u32::try_from(count).expect("blocks fit in u32");
+    LaunchConfig {
+        grid_dim: (blocks(parts), blocks(rows), 1),
+        block_dim: (THREADS, 1, 1),
+        shared_mem_bytes: 0,
+    }
+}
+
+/// The token of a key of `likeliest`, whose low half is the complement of its index; a zero key
+/// stands for the first token.
+fn token(key: u64) -> TokenId {
+    let low = u32::try_from(key & u64::from(u32::MAX)).expect("half a key");
+    TokenId(if key == 0 { 0 } else { !low })
 }

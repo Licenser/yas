@@ -1032,7 +1032,6 @@ fn markov_on_gpu(
     let embed = markov_embed.in_memory().expect("the Markov rows in memory");
     let (rank, vocab) = (markov_embed.cols(), markov_head.rows());
     let dim = x.len() / (logits.len() / vocab);
-    let mut best = gpu.upload(&[0_u32])?;
     let (mut tokens, mut confidence) = (Vec::new(), Vec::new());
     let mut previous = anchor;
     let mut joined = vec![0.0; dim + rank];
@@ -1045,8 +1044,7 @@ fn markov_on_gpu(
         }
         let bias = markov_head.apply_on_gpu(gpu, &gpu.upload(&joined[dim..])?)?;
         let mut row = logits.slice_mut(i * vocab..(i + 1) * vocab);
-        kernels.add_likeliest(&mut row, &bias, &mut best)?;
-        previous = TokenId(gpu.download(&best)?[0]);
+        previous = (kernels.rows).likeliest(&mut row, 1, Some(&bias))?[0];
         tokens.push(previous);
     }
     Ok(Draft {
