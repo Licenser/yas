@@ -3,9 +3,14 @@ import { html } from "./charts.js";
 import { copyButton } from "./copy.js";
 import { loaded } from "./loading.js";
 import { KEY, Refused, Server } from "./server.js";
+import { lines, parsed, typing } from "./typing.js";
 
 // The pause between two translations of an answer that is still being written, in milliseconds.
 const PAUSE = 150;
+// The share of the way to its end that the list glides in a frame, where the reader's system does
+// not ask for less motion.
+const GLIDE = 0.16;
+const STILL = matchMedia("(prefers-reduced-motion: reduce)");
 // Where the browser keeps the thinking budget between visits.
 const BUDGET = "yas-thinking-budget";
 
@@ -27,6 +32,10 @@ const server = new Server(location.origin, () => localStorage.getItem(KEY));
 let messages = [];
 // Ends the answer being written, while there is one.
 let end = null;
+// Whether the list stays at its end, where it was scrolled to last, and the next frame of that.
+let pinned = true;
+let top = 0;
+let gliding = 0;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -79,41 +88,46 @@ function add(role) {
   return { message, thinking, thought, text, meta };
 }
 
-// Makes `change`, then keeps the list at its end if it was there before.
-function following(change) {
-  const atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 48;
-  change();
-  if (atEnd) list.scrollTop = list.scrollHeight;
+// Keeps the list at its end as it grows, gliding there, until the reader scrolls up.
+function follow() {
+  const ahead = list.scrollHeight - list.clientHeight - list.scrollTop;
+  if (pinned && ahead > 0) {
+    const jump = STILL.matches || ahead > list.clientHeight;
+    list.scrollTop += jump ? ahead : Math.ceil(ahead * GLIDE);
+  }
+  top = list.scrollTop;
+  if (end || (pinned && ahead > 1)) gliding = requestAnimationFrame(follow);
 }
 
-// Shows `answer` in the parts of its message, its reasoning as it is and its text as the server's
-// HTML, again whenever one has grown, until it is whole. The reasoning folds once the text begins.
+// Types `answer` into the parts of its message until it is whole, its reasoning as it is and its
+// text as the server's HTML. The reasoning folds once the text begins.
 async function draw(answer, { thinking, thought, text }) {
+  const reasoning = typing(thought);
+  const writing = typing(text);
   let shown = "";
   let reasoned = "";
   while (!answer.whole || shown !== answer.content || reasoned !== answer.thought) {
     if (reasoned !== answer.thought) {
-      const first = !reasoned;
+      if (!reasoned) thinking.open = true;
+      thinking.hidden = false;
       reasoned = answer.thought;
-      following(() => {
-        if (first) thinking.open = true;
-        thinking.hidden = false;
-        thought.textContent = reasoned;
-      });
+      reasoning.give(lines(reasoned));
     }
-    if (!shown && answer.content) thinking.open = false;
+    if (!shown && answer.content) {
+      await reasoning.typed();
+      thinking.open = false;
+    }
     if (shown !== answer.content) {
       const content = answer.content;
       const translated = await server.html(content).catch(() => null);
-      following(() => {
-        text.classList.toggle("answer--plain", translated === null);
-        if (translated === null) text.textContent = content;
-        else text.innerHTML = translated;
-      });
+      text.classList.toggle("answer--plain", translated === null);
+      writing.give(translated === null ? lines(content) : parsed(translated));
       shown = content;
     }
     if (!answer.whole) await sleep(PAUSE);
   }
+  await reasoning.typed();
+  await writing.typed();
 }
 
 // What an answer took and how it ended, for the line under it: each figure with its name in front
@@ -172,7 +186,6 @@ async function ask() {
   asked.text.textContent = content;
   const answered = add("assistant");
   answered.message.classList.add("message--live");
-  list.scrollTop = list.scrollHeight;
   entry.value = "";
   grow();
   say("");
@@ -181,6 +194,9 @@ async function ask() {
   const control = new AbortController();
   end = () => control.abort();
   busy(true);
+  pinned = true;
+  cancelAnimationFrame(gliding);
+  follow();
   const drawing = draw(answer, answered);
   let usage = null;
   let timings = null;
@@ -205,10 +221,8 @@ async function ask() {
   if (answer.content) {
     talk.push({ role: "assistant", content: answer.content });
     const whole = copyButton("this answer", () => answer.content);
-    following(() => {
-      copyable(answered.text);
-      answered.meta.replaceChildren(...figures(usage, timings, finish), whole);
-    });
+    copyable(answered.text);
+    answered.meta.replaceChildren(...figures(usage, timings, finish), whole);
   } else {
     // An unanswered message goes back to the entry, so the conversation holds what was answered.
     talk.pop();
@@ -223,6 +237,12 @@ async function ask() {
 composer.addEventListener("submit", (event) => {
   event.preventDefault();
   ask();
+});
+list.addEventListener("scroll", () => {
+  const ahead = list.scrollHeight - list.clientHeight - list.scrollTop;
+  if (list.scrollTop < top) pinned = ahead < 2;
+  else if (list.scrollTop > top && ahead < 48) pinned = true;
+  top = list.scrollTop;
 });
 entry.addEventListener("input", grow);
 entry.addEventListener("keydown", (event) => {

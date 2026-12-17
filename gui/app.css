@@ -582,19 +582,33 @@ select {
 }
 
 /* The cursor of an answer that is being read or written, after its last letter. */
-.message--live .answer:empty::after,
-.message--live .thinking:has(+ .answer:empty) .thinking__text::after,
-.message--live .answer > :is(p, h1, h2, h3, h4, h5, h6):last-child::after,
-.message--live .answer > :is(ul, ol):last-child > li:last-child::after,
-.message--live .answer > pre:last-child > code::after {
+.cursor,
+.message--live .answer:empty::after {
   content: "";
   display: inline-block;
   width: 0.5em;
   height: 1em;
-  margin-left: 0.25em;
+  margin: 0 -0.75em 0 0.25em;
   background: var(--accent);
   box-shadow: 0 0 10px var(--glow);
   vertical-align: -0.12em;
+}
+
+/* The latest words of an answer light up and cool down to its colour. */
+::highlight(typed-1) {
+  color: rgb(255 61 158 / 0.45);
+}
+
+::highlight(typed-2) {
+  color: rgb(255 142 199 / 0.75);
+}
+
+::highlight(typed-3) {
+  color: var(--heat-6);
+}
+
+.thinking__text ::highlight(typed-3) {
+  color: rgb(255 142 199 / 0.6);
 }
 
 /* Reasoning alone has no answer to leave room for. */
@@ -1125,10 +1139,31 @@ select {
     animation: strike 1.2s linear;
   }
 
-  .message--live .answer::after,
-  .message--live .answer ::after,
-  .message--live .thinking__text::after {
+  .cursor,
+  .message--live .answer:empty::after {
     animation: blink 1s steps(1) infinite;
+  }
+
+  .message,
+  .message__meta {
+    animation: arrive 200ms ease-out;
+  }
+
+  /* The reasoning folds in one movement where the browser can size it. */
+  .thinking {
+    interpolate-size: allow-keywords;
+  }
+
+  .thinking::details-content {
+    height: 0;
+    overflow: clip;
+    transition: 250ms ease-out;
+    transition-property: height, content-visibility;
+    transition-behavior: allow-discrete;
+  }
+
+  .thinking[open]::details-content {
+    height: auto;
   }
 }
 
@@ -1156,5 +1191,12 @@ select {
 @keyframes blink {
   50% {
     opacity: 0;
+  }
+}
+
+@keyframes arrive {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
   }
 }

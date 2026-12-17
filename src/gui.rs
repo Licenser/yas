@@ -42,6 +42,7 @@ const BUILT_IN: &[(&str, &[u8])] = &[
     ("loading.js", include_bytes!("../gui/loading.js")),
     ("server.js", include_bytes!("../gui/server.js")),
     ("stats.js", include_bytes!("../gui/stats.js")),
+    ("typing.js", include_bytes!("../gui/typing.js")),
 ];
 
 /// Where the page's files come from.
