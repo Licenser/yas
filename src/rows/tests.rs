@@ -218,8 +218,8 @@ proptest! {
 }
 
 proptest! {
-    /// Each token's `used` picks are written: as many distinct experts, with weights that sum to
-    /// the scale once normalized.
+    /// Each token's `used` picks are written, on the GPU and in host memory alike: as many distinct
+    /// experts, with weights that sum to the scale once normalized.
     #[test]
     fn routes_write_each_tokens_picks(
         architecture in architecture(),
@@ -232,6 +232,8 @@ proptest! {
         let (logits, bias) = (gpu.upload(&logits).unwrap(), gpu.upload(&[0.0; 64]).unwrap());
         let (ids, weights) = kernels.route(&logits, &bias, used, true, 1.5, Score::SqrtSoftplus).unwrap();
         let (ids, weights) = (gpu.download(&ids).unwrap(), gpu.download(&weights).unwrap());
+        let on_host = kernels.route_to_host(&logits, &bias, used, true, 1.5, Score::SqrtSoftplus).unwrap();
+        prop_assert_eq!(on_host.values().unwrap(), [&ids[..], &bits(&weights)].concat());
         prop_assert_eq!(ids.len(), tokens * used);
         for (ids, weights) in ids.chunks_exact(used).zip(weights.chunks_exact(used)) {
             let mut distinct = ids.to_vec();

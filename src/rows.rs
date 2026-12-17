@@ -4,8 +4,11 @@
 #[cfg(test)]
 mod tests;
 
-use crate::gpu::{Buffer, Gpu, GpuError, Modules, int8_row_bytes};
-use cudarc::driver::{CudaFunction, CudaSlice, CudaView, CudaViewMut, LaunchConfig, PushKernelArg};
+use crate::gpu::{Buffer, Download, Gpu, GpuError, Modules, int8_row_bytes};
+use cudarc::driver::{
+    CudaFunction, CudaSlice, CudaView, CudaViewMut, DevicePtrMut, LaunchConfig, PushKernelArg,
+};
+use std::sync::Arc;
 
 /// The kernels of `kernels/rows.cuh`, compiled from `kernels/<architecture>/rows.cu` by the build
 /// script.
@@ -200,10 +203,7 @@ impl<'g> RowKernels<'g> {
         scale: f32,
         score: Score,
     ) -> Result<(Buffer<u32>, Buffer<f32>), GpuError> {
-        let experts = bias.len();
-        let tokens = logits.len() / experts;
-        assert!(used <= 32, "a lane for each expert a token uses");
-        assert!(experts <= 1024, "a thread for each expert");
+        let tokens = logits.len() / bias.len();
         // SAFETY: route writes each token's ids and weights, a thread each.
         let (mut ids, mut weights) = unsafe {
             (
@@ -211,6 +211,58 @@ impl<'g> RowKernels<'g> {
                 self.gpu.unwritten::<f32>(tokens * used)?,
             )
         };
+        let stream = Arc::clone(ids.stream());
+        let (ids_at, ids_written) = ids.device_ptr_mut(&stream);
+        let (weights_at, weights_written) = weights.device_ptr_mut(&stream);
+        let to = [ids_at, weights_at];
+        self.queue_route(logits, bias, used, normalize, scale, score, to)?;
+        drop((ids_written, weights_written));
+        Ok((ids, weights))
+    }
+
+    /// [`RowKernels::route`] into host memory: every token's experts, then the bits of their
+    /// weights.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// As [`RowKernels::route`] does.
+    pub fn route_to_host(
+        &self,
+        logits: &CudaSlice<f32>,
+        bias: &CudaSlice<f32>,
+        used: usize,
+        normalize: bool,
+        scale: f32,
+        score: Score,
+    ) -> Result<Download<'g, u32>, GpuError> {
+        let all = logits.len() / bias.len() * used;
+        self.gpu.queue_written(2 * all, |at| {
+            let to = [at, at + (all * size_of::<u32>()) as u64];
+            self.queue_route(logits, bias, used, normalize, scale, score, to)
+        })
+    }
+
+    /// Launches `route`, the tokens' experts to the first address of `to`, their weights to the
+    /// second.
+    #[expect(clippy::too_many_arguments, reason = "the kernel's arguments")]
+    fn queue_route(
+        &self,
+        logits: &CudaSlice<f32>,
+        bias: &CudaSlice<f32>,
+        used: usize,
+        normalize: bool,
+        scale: f32,
+        score: Score,
+        to: [u64; 2],
+    ) -> Result<(), GpuError> {
+        let experts = bias.len();
+        let tokens = logits.len() / experts;
+        assert!(used <= 32, "a lane for each expert a token uses");
+        assert!(experts <= 1024, "a thread for each expert");
         let config = LaunchConfig {
             grid_dim: (u32::try_from(tokens).expect("blocks fit in u32"), 1, 1),
             block_dim: (int(experts.next_multiple_of(32)).cast_unsigned(), 1, 1),
@@ -223,19 +275,19 @@ impl<'g> RowKernels<'g> {
         launch
             .arg(logits)
             .arg(bias)
-            .arg(&mut ids)
-            .arg(&mut weights)
+            .arg(&to[0])
+            .arg(&to[1])
             .arg(&experts)
             .arg(&used)
             .arg(&normalize)
             .arg(&scale)
             .arg(&softmax);
         self.gpu.timed(c"route", 0, || {
-            // SAFETY: a block reads its token's logits and writes its token's ids and weights.
+            // SAFETY: a block reads its token's logits and writes its token's ids and weights, for
+            // which the callers hold room at `to`.
             unsafe { launch.launch(config) }?;
             Ok(())
-        })?;
-        Ok((ids, weights))
+        })
     }
 
     /// Adds to each token's row of `to` the rows of `from` its `per_token` entries of `picks`

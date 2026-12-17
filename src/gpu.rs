@@ -2777,6 +2777,30 @@ impl Gpu {
         })
     }
 
+    /// `len` values that the work `write` queues puts in host memory itself, from the address it is
+    /// given on; the host waits for it alone, while the work queued after runs on.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot lock memory for the values, and `write`'s own
+    /// errors.
+    pub(crate) fn queue_written<T: DeviceRepr>(
+        &self,
+        len: usize,
+        write: impl FnOnce(u64) -> Result<(), GpuError>,
+    ) -> Result<Download<'_, T>, GpuError> {
+        let mut memory = self.landing(len * size_of::<T>())?;
+        // Kernels reach page-locked memory at its address on the host.
+        write(memory.as_mut_ptr()?.expose_provenance() as u64)?;
+        Ok(Download {
+            gpu: self,
+            memory: ManuallyDrop::new(memory),
+            len,
+            done: self.landed()?,
+            values: PhantomData,
+        })
+    }
+
     /// An event the GPU reaches after the work queued so far; in a capture, the graph's own, which
     /// each launch records.
     fn landed(&self) -> Result<Arc<CudaEvent>, GpuError> {

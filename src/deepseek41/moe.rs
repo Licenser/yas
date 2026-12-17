@@ -282,11 +282,16 @@ impl<'a> Router<'a> {
                 .get_or_init(|| gpu.upload(&self.bias).expect("the GPU holds the bias")),
         };
         let score = Score::SqrtSoftplus;
-        let (ids, weights) =
-            (kernels.rows).route(logits, bias, self.used, self.normalize, self.scale, score)?;
+        let chosen = (kernels.rows).route_to_host(
+            logits,
+            bias,
+            self.used,
+            self.normalize,
+            self.scale,
+            score,
+        )?;
         Ok(Routes {
-            ids: gpu.queue_download(&ids)?,
-            weights: gpu.queue_download(&weights)?,
+            chosen,
             used: self.used,
         })
     }
@@ -714,8 +719,8 @@ impl Drop for Failing<'_> {
 
 /// The experts and weights the router picked for each token, on their way from the GPU.
 struct Routes<'g> {
-    ids: Download<'g, u32>,
-    weights: Download<'g, f32>,
+    /// Every token's experts, then the bits of their weights.
+    chosen: Download<'g, u32>,
     /// Experts a token uses.
     used: usize,
 }
@@ -723,7 +728,8 @@ struct Routes<'g> {
 impl Routes<'_> {
     /// Each token's choices, once they are on the host.
     fn choices(self) -> Result<Vec<Vec<Choice>>, GpuError> {
-        let (ids, weights) = (self.ids.values()?, self.weights.values()?);
+        let chosen = self.chosen.values()?;
+        let (ids, weights) = chosen.split_at(chosen.len() / 2);
         let choices = ids
             .chunks_exact(self.used)
             .zip(weights.chunks_exact(self.used));
@@ -732,7 +738,7 @@ impl Routes<'_> {
                 (ids.iter().zip(weights))
                     .map(|(&id, &weight)| Choice {
                         expert: ExpertId(id as usize),
-                        weight,
+                        weight: f32::from_bits(weight),
                     })
                     .collect()
             })
@@ -1316,12 +1322,14 @@ impl<'a> Moe<'a> {
                 shared: None,
             });
         }
-        // A few tokens' rows go to the host whole, and their shared expert runs beside the routes'
-        // way there.
+        // A few tokens' rows go to the host whole, and their shared expert runs while the routes
+        // come back.
         let floats = x.floats().expect("the tokens in f32");
-        let to_host = || Ok((route()?, Some(gpu.queue_download(floats)?)));
-        let ((routing, row), shared) =
-            gpu.beside(to_host, || self.shared_on_gpu(kernels, x).map(Some))?;
+        let (row, (routing, shared)) = gpu.beside(
+            || gpu.queue_download(floats),
+            || Ok((route()?, self.shared_on_gpu(kernels, x)?)),
+        )?;
+        let (row, shared) = (Some(row), Some(shared));
         Ok(Early {
             routing,
             row,
