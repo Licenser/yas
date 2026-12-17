@@ -17,6 +17,7 @@ use crate::calls::{Call, CallLog};
 use crate::drafting::{Breaker, DraftCounts, Due};
 use crate::generate::{self, Answered, Span};
 use crate::gpu::{Bytes, Gpu, GpuError};
+use crate::host;
 use crate::model::{Drafting, Model, Saved, SavedDrafting, Sequence};
 use crate::openai::{
     ChatCompletionRequest, FinishReason, FunctionCall, ModelId, Timings, TokenLogprob, Warning,
@@ -53,13 +54,13 @@ pub struct QueueDepth(pub usize);
 pub struct Slots(pub NonZeroUsize);
 
 /// What the engine holds: up to `context` tokens a conversation, prompt and answer together, in up
-/// to `slots` conversations on the GPU, and conversations that left the GPU in up to `saved` of
-/// host memory.
+/// to `slots` conversations on the GPU, and conversations that left the GPU in as much host memory as
+/// they leave free, up to `saved` where it is set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Holding {
     pub context: TokenCount,
     pub slots: Slots,
-    pub saved: Bytes,
+    pub saved: Option<Bytes>,
 }
 
 /// What the engine produces for a job, in order: reasoning, text and tool calls, then one `Finish`.
@@ -779,15 +780,15 @@ struct Idle<'d, 'a> {
     host: Vec<(SavedConversation<'d, 'a>, Bytes)>,
     /// The host memory that the copy of the conversation being answered takes.
     answering: Bytes,
-    /// The host memory that the saved ones and all copies take at most.
-    room: Bytes,
+    /// The most host memory that the saved ones and all copies take, if any is set.
+    most: Option<Bytes>,
 }
 
 impl<'d, 'a> Idle<'d, 'a> {
-    /// No conversations yet, those that leave the GPU saved in up to `room` of host memory.
-    fn new(room: Bytes) -> Self {
+    /// No conversations yet, those that leave the GPU saved in up to `most` of host memory.
+    fn new(most: Option<Bytes>) -> Self {
         Self {
-            room,
+            most,
             ..Self::default()
         }
     }
@@ -888,7 +889,7 @@ impl<'d, 'a> Idle<'d, 'a> {
     /// Saves a copy of `conversation` of `model` to host memory as the most recently used, where
     /// it fits; others leave to make room.
     fn shelve(&mut self, model: &Model, conversation: &mut Conversation<'d, 'a>) {
-        if self.room.0 == 0 || conversation.read.is_empty() {
+        if self.most == Some(Bytes(0)) || conversation.read.is_empty() {
             return;
         }
         let started = Instant::now();
@@ -913,15 +914,21 @@ impl<'d, 'a> Idle<'d, 'a> {
         Bytes(self.answering.0 + copies.chain(saved).sum::<usize>())
     }
 
+    /// The host memory that the saved ones and all copies may take as things stand.
+    fn room(&self) -> Bytes {
+        host::room(self.taken(), host::available(), self.most)
+    }
+
     /// Drops copies until the others fit the room: those of conversations still on the GPU, then
     /// the least recently used saved ones. That of the conversation being answered stays.
     fn make_room(&mut self) {
-        if self.taken() > self.room {
+        let room = self.room();
+        if self.taken() > room {
             for resting in &mut self.gpu {
                 resting.conversation.sequence.drop_copy();
             }
         }
-        let lacks = Bytes(self.taken().0.saturating_sub(self.room.0));
+        let lacks = Bytes(self.taken().0.saturating_sub(room.0));
         let held: Vec<Bytes> = self.host.iter().map(|(_, bytes)| *bytes).collect();
         self.host.drain(..leaving(&held, lacks));
     }

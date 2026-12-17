@@ -118,9 +118,10 @@ pub struct Cli {
     #[arg(long, env = "YAS_SLOTS", default_value_t = SLOTS)]
     slots: NonZeroUsize,
 
-    /// Host memory, in MiB, for conversations that left the GPU, to go on in later; 0 for none.
-    #[arg(long, env = "YAS_CACHE_RAM", default_value_t = CACHE_RAM)]
-    cache_ram: Mebibytes,
+    /// The most host memory, in MiB, for conversations that left the GPU, to go on in later; 0 for
+    /// none. They take no more than they leave free, however much that is, unless set.
+    #[arg(long, env = "YAS_CACHE_RAM")]
+    cache_ram: Option<Mebibytes>,
 
     /// Host memory, in GiB, for experts that are on a GPU as well, the coldest first. With any, the
     /// GPUs' experts follow the text of the answers, trading places with hotter ones in host memory;
@@ -131,9 +132,6 @@ pub struct Cli {
 
 /// Conversations the GPU keeps at once unless told otherwise.
 const SLOTS: NonZeroUsize = NonZeroUsize::new(4).expect("more than none");
-
-/// Host memory for conversations that left the GPU unless told otherwise.
-const CACHE_RAM: Mebibytes = Mebibytes(Bytes::mib(8192));
 
 /// Host memory for experts on the GPUs unless told otherwise.
 const EXPERT_RAM: Gibibytes = Gibibytes(Bytes::gib(1));
@@ -166,12 +164,6 @@ impl FromStr for Mebibytes {
 
     fn from_str(count: &str) -> Result<Self, AmountError> {
         amount(count, Bytes::mib(1)).map(Self)
-    }
-}
-
-impl fmt::Display for Mebibytes {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        (self.0.0 / Bytes::mib(1).0).fmt(f)
     }
 }
 
@@ -229,7 +221,7 @@ impl Cli {
                 out: self.drafter_out,
             }),
             slots: Slots(self.slots),
-            cache_ram: self.cache_ram.0,
+            cache_ram: self.cache_ram.map(|ram| ram.0),
         }
     }
 

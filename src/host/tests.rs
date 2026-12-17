@@ -1,5 +1,7 @@
-use super::{available, block, evictable, group, interleave, left_in, list, near, page};
+use super::{available, block, evictable, group, interleave, left_in, list, near, page, room};
+use crate::gpu::Bytes;
 use memmap2::MmapMut;
+use proptest::prelude::*;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
@@ -97,4 +99,25 @@ fn the_system_takes_the_nodes_memory_comes_from() {
     memory.fill(7);
     assert!(memory.iter().all(|&byte| byte == 7));
     assert!(interleave(&mut memory, &BTreeSet::from([usize::BITS as usize * 16])).is_err());
+}
+
+proptest! {
+    /// What can be done without takes at most what it may and what it leaves free, all it may take
+    /// where the system tells nothing; taking some of its room leaves the room as it was.
+    #[test]
+    fn what_can_be_done_without_leaves_as_much_free(
+        (taken, free, more) in (0_usize..1 << 40, 0_usize..1 << 40, 0_usize..1 << 40),
+        most in proptest::option::of(0_usize..1 << 40),
+    ) {
+        let most = most.map(Bytes);
+        let roomy = |taken, free| room(Bytes(taken), Some(Bytes(free)), most);
+        let now = roomy(taken, free);
+        prop_assert!(most.is_none_or(|most| now <= most));
+        let leaves = (taken + free) - now.0;
+        prop_assert!(now.0 <= leaves);
+        prop_assert!(Some(now) == most || leaves - now.0 <= 1);
+        let more = more.min(now.0.saturating_sub(taken));
+        prop_assert_eq!(roomy(taken + more, free - more), now);
+        prop_assert_eq!(room(Bytes(taken), None, most), most.unwrap_or(Bytes(0)));
+    }
 }

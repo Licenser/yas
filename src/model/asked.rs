@@ -30,8 +30,8 @@ pub struct Asked {
     pub drafts: Option<Drafts>,
     /// How many conversations the cards keep at once.
     pub slots: Slots,
-    /// Host memory for conversations that left the cards.
-    pub cache_ram: Bytes,
+    /// The most host memory for conversations that left the cards, as much as they leave free if none.
+    pub cache_ram: Option<Bytes>,
 }
 
 /// The drafts a model is asked to decode with.

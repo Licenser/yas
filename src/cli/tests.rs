@@ -114,8 +114,9 @@ fn own_drafts_are_asked_for_by_a_rule_and_stand_without_a_drafter() {
 fn memory_is_given_in_units() {
     let asked = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.asked());
     let saved = |args: &[&str]| asked(args).map(|asked| asked.cache_ram);
-    assert_eq!(saved(&["yas"]).unwrap(), Bytes::gib(8));
-    assert_eq!(saved(&["yas", "--cache-ram", "3"]).unwrap(), Bytes::mib(3));
+    assert_eq!(saved(&["yas"]).unwrap(), None);
+    let three = saved(&["yas", "--cache-ram", "3"]).unwrap();
+    assert_eq!(three, Some(Bytes::mib(3)));
     let ram = |args: &[&str]| asked(args).unwrap().expert_ram;
     assert_eq!(ram(&["yas"]), Bytes::gib(1), "experts follow the text");
     assert_eq!(ram(&["yas", "--expert-ram", "32"]), Bytes::gib(32));

@@ -15,7 +15,7 @@ pub fn nothing() -> Asked {
         expert_bonus: None,
         drafts: None,
         slots: Slots(NonZeroUsize::MIN),
-        cache_ram: Bytes(0),
+        cache_ram: None,
     }
 }
 

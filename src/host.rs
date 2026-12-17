@@ -56,6 +56,13 @@ pub(crate) fn available() -> Option<Bytes> {
     Some(Bytes(left.map_or(free, |left| left.min(free))))
 }
 
+/// The memory that what yas can do without may take, which takes `taken` now and leaves `free`: no
+/// more than it leaves free, and at most `most`; all of `most` where the system tells nothing.
+pub(crate) fn room(taken: Bytes, free: Option<Bytes>, most: Option<Bytes>) -> Bytes {
+    let half = free.map(|free| Bytes(usize::midpoint(taken.0, free.0)));
+    half.into_iter().chain(most).min().unwrap_or(Bytes(0))
+}
+
 /// The bytes ZFS's cache gives back when they are asked for, which the kernel does not count as
 /// available, from the `stats` it tells.
 fn evictable(stats: &str) -> Option<usize> {

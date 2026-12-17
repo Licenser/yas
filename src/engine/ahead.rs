@@ -55,7 +55,7 @@ pub(super) struct Copying;
 impl Work<Desk<'_, '_, '_, '_>> for Copying {
     fn slice(&mut self, desk: &mut Desk) -> bool {
         let idle = &mut desk.idle;
-        let free = Bytes(idle.room.0.saturating_sub(idle.taken().0));
+        let free = Bytes(idle.room().0.saturating_sub(idle.taken().0));
         let mut resting = idle.gpu.iter_mut();
         resting.any(|resting| resting.copy_part(desk.model, free))
     }

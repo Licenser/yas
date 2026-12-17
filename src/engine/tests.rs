@@ -71,7 +71,7 @@ fn holding_saved(slots: usize, saved: Bytes) -> Holding {
     Holding {
         context: CONTEXT,
         slots: Slots(NonZeroUsize::new(slots).unwrap()),
-        saved,
+        saved: Some(saved),
     }
 }
 
@@ -659,7 +659,7 @@ fn a_conversation_is_saved_where_a_prompt_does_not_go_on_in_it() {
         let (_, marks) = conversation.resume(&ids(read), users, &model, &FORM);
         conversation.feed(&ids(read), Phase::Answer, &model, &marks);
         conversation.feed(&ids(&[40]), Phase::Answer, &model, &marks);
-        let mut idle = Idle::new(Bytes::mib(64));
+        let mut idle = Idle::new(Some(Bytes::mib(64)));
         idle.put(conversation, &model);
         let taken = idle.take(&ids(prompt), &model, slot, &FORM);
         assert!(taken.is_some(), "the one slot");
@@ -688,7 +688,7 @@ fn a_conversation_copied_in_part_leaves_whole() {
     assert_eq!(marks.len(), 2, "marks to copy");
     let expected = model.forward(&ids(&[40]), &mut stayed);
     for slices in 0.. {
-        let mut idle = Idle::new(Bytes::mib(64));
+        let mut idle = Idle::new(Some(Bytes::mib(64)));
         idle.put(having_read(&model, &read, &[6]), &model);
         let model = &mut model;
         let mut desk = Desk { model, idle };
@@ -713,7 +713,7 @@ fn a_copy_stays_with_the_conversation_that_reads_on() {
     let tiny = Reference::open("tiny.gguf");
     let mut model = host(&tiny);
     let read = [0, 5, 6, 7, 8, 9, 2, 10, 11, 1, 2, 3];
-    let mut idle = Idle::new(Bytes::mib(64));
+    let mut idle = Idle::new(Some(Bytes::mib(64)));
     idle.put(having_read(&model, &read, &[6]), &model);
     let mut desk = Desk {
         model: &mut model,
@@ -756,12 +756,12 @@ fn copies_made_ahead_take_no_saved_conversations_room() {
     };
     let mut desk = Desk {
         model: &mut model,
-        idle: Idle::new(Bytes::mib(64)),
+        idle: Idle::new(Some(Bytes::mib(64))),
     };
     desk.idle.put(one, desk.model);
     desk.idle.leave(desk.model, 1);
     let each = desk.idle.taken().0;
-    desk.idle.room = Bytes(2 * each + each / 2);
+    desk.idle.most = Some(Bytes(2 * each + each / 2));
 
     desk.idle.put(two, desk.model);
     while Copying.slice(&mut desk) {}
