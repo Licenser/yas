@@ -432,17 +432,17 @@ impl Held<'_> {
         let count = rows.len();
         let weights = gpu.upload(&weights)?;
         let hidden = experts[0][0].rows();
-        let halves = |step: usize| experts.iter().all(|m| gpu.halves(m[step].kind()));
+        let steps = [0, 1, 2].map(|step| experts.iter().map(|m| m[step]).collect::<Vec<_>>());
+        let forms = steps.each_ref().map(|matrices| gpu.form(matrices));
         let step = |which: usize, x: &crate::gpu::TokenRows, listed, width: usize| {
             // SAFETY: the products write every row of the picks.
             let mut products = unsafe { gpu.unwritten::<f32>(count * width) }?;
-            let each: Vec<&GpuMatrix> = experts.iter().map(|m| m[which]).collect();
-            gpu.grouped(&each, &spans, x, listed, &mut products)?;
+            gpu.grouped(&steps[which], &spans, x, listed, &mut products)?;
             Ok::<_, GpuError>(products)
         };
-        let gate_rows = gpu.token_rows(&x.slice(..), dim, tokens, halves(0))?;
-        let up_rows = (halves(1) != halves(0))
-            .then(|| gpu.token_rows(&x.slice(..), dim, tokens, halves(1)))
+        let gate_rows = gpu.token_rows(&x.slice(..), dim, tokens, forms[0])?;
+        let up_rows = (forms[1] != forms[0])
+            .then(|| gpu.token_rows(&x.slice(..), dim, tokens, forms[1]))
             .transpose()?;
         let mut gate = step(0, &gate_rows, Some(&rows[..]), hidden)?;
         let up = step(
@@ -461,7 +461,7 @@ impl Held<'_> {
             None,
         )?;
         drop(up);
-        let activated = gpu.token_rows(&gate.slice(..), hidden, count, halves(2))?;
+        let activated = gpu.token_rows(&gate.slice(..), hidden, count, forms[2])?;
         drop(gate);
         let products = step(2, &activated, None, dim)?;
         row_kernels.add_picks(&products, &gpu.upload(&order)?.slice(..), out, most)

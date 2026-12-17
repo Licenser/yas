@@ -8,8 +8,8 @@ mod tests;
 
 use crate::gguf::GgmlType;
 use crate::gpu::{
-    Arena, Buffer, Bytes, CopyMemory, Download, Gpu, GpuError, GpuMatrix, Int8Rows, TokenFloats,
-    TokenRows, Tokens as GpuTokens, int8_row_bytes,
+    Arena, Buffer, Bytes, CopyMemory, Download, Form, Gpu, GpuError, GpuMatrix, Int8Rows,
+    TokenFloats, TokenRows, Tokens as GpuTokens, int8_row_bytes,
 };
 use crate::matrix::{Matrix, Region, Resident, Split, Tokens};
 use crate::probes;
@@ -1817,7 +1817,7 @@ impl<'a> Moe<'a> {
         kernels.activate(&mut gates, &ups, &sent.weights(), limit, written.as_mut())?;
         let activated = match rows {
             Some(rows) => TokenRows::Int8(Int8Rows::Own(rows)),
-            None => gpu.token_rows(&gates.as_view(), hidden, capacity, true)?,
+            None => gpu.token_rows(&gates.as_view(), hidden, capacity, Form::Half)?,
         };
         drop(hiddens);
         // SAFETY: the products write the first `count` rows; only those are read.

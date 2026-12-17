@@ -807,10 +807,22 @@ struct OneRow {
 // SAFETY: addresses and counts, which the kernel takes by value.
 unsafe impl DeviceRepr for OneRow {}
 
-/// Tokens' rows as the grouped kernels read them: rounded to int8, or as f16.
+/// The form of the tokens' rows that matrices multiplied together read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Form {
+    /// Rounded to int8, for launches over all matrices of a type.
+    Int8,
+    /// Rounded to f16, for launches over all matrices of a type.
+    Half,
+    /// As they are, for each matrix to multiply alone.
+    Floats,
+}
+
+/// Tokens' rows in one of the [`Form`]s.
 pub(crate) enum TokenRows<'a> {
     Int8(Int8Rows<'a>),
     Half(Buffer<f16>),
+    Floats(Buffer<f32>),
 }
 
 /// Tokens' int8 rows as [`Gpu::rounded_to_int8`] gives them: those given with the tokens, or
@@ -1638,8 +1650,20 @@ impl Gpu {
         matches!(grouped, Some(Grouped::Halves { .. }))
     }
 
-    /// The tokens of `x`, each `cols` values, as the grouped kernels read them, in f16 where
-    /// `half`, in a buffer for `capacity` tokens that those of `x` start.
+    /// The form of the tokens that `matrices` multiply together in: f16 where that outruns int8
+    /// for all of them, int8 where all have grouped kernels, else floats, which every matrix takes.
+    pub(crate) fn form(&self, matrices: &[&GpuMatrix]) -> Form {
+        if matrices.iter().all(|matrix| self.halves(matrix.kind)) {
+            Form::Half
+        } else if matrices.iter().all(|matrix| self.groups(matrix)) {
+            Form::Int8
+        } else {
+            Form::Floats
+        }
+    }
+
+    /// The tokens of `x`, each `cols` values, in `form`, in a buffer for `capacity` tokens that
+    /// those of `x` start.
     ///
     /// # Errors
     ///
@@ -1649,23 +1673,36 @@ impl Gpu {
         x: &CudaView<f32>,
         cols: usize,
         capacity: usize,
-        half: bool,
+        form: Form,
     ) -> Result<TokenRows<'static>, GpuError> {
-        if half {
-            Ok(TokenRows::Half(self.halved(x, capacity * cols)?))
-        } else {
-            // SAFETY: the rounding writes the rows of `x`'s tokens; only those are read.
-            let mut rows = unsafe { self.unwritten::<u8>(capacity * int8_row_bytes(cols)) }?;
-            self.round_to_int8(x, cols, &mut rows.slice_mut(..))?;
-            Ok(TokenRows::Int8(Int8Rows::Own(rows)))
-        }
+        Ok(match form {
+            Form::Half => TokenRows::Half(self.halved(x, capacity * cols)?),
+            Form::Int8 => {
+                // SAFETY: the rounding writes the rows of `x`'s tokens; only those are read.
+                let mut rows = unsafe { self.unwritten::<u8>(capacity * int8_row_bytes(cols)) }?;
+                self.round_to_int8(x, cols, &mut rows.slice_mut(..))?;
+                TokenRows::Int8(Int8Rows::Own(rows))
+            }
+            Form::Floats => {
+                // SAFETY: the copy writes the rows of `x`'s tokens; only those are read.
+                let mut rows = unsafe { self.unwritten::<f32>(capacity * cols) }?;
+                let mut tokens = rows.slice_mut(..x.len());
+                self.stream.memcpy_dtod(x, &mut tokens)?;
+                TokenRows::Floats(rows)
+            }
+        })
     }
 
-    /// [`Gpu::grouped_products`] or [`Gpu::grouped_half_products`], as `x` holds the rows.
+    /// Multiplies each of `matrices`, all of one shape, with its span of the rows of `x`, or of
+    /// the rows of it that `listed` names, into the same rows of `out`.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When the form of `x` is neither floats nor the one [`Gpu::form`] gives.
     pub(crate) fn grouped(
         &self,
         matrices: &[&GpuMatrix],
@@ -1679,7 +1716,44 @@ impl Gpu {
                 self.grouped_products(matrices, spans, rounded, listed, out)
             }
             TokenRows::Half(half) => self.grouped_half_products(matrices, spans, half, listed, out),
+            TokenRows::Floats(floats) => self.each_product(matrices, spans, floats, listed, out),
         }
+    }
+
+    /// [`Gpu::grouped`] over the tokens' floats, each matrix in the launches it takes alone.
+    fn each_product(
+        &self,
+        matrices: &[&GpuMatrix],
+        spans: &[(usize, usize)],
+        x: &CudaSlice<f32>,
+        listed: Option<&[u32]>,
+        out: &mut CudaSlice<f32>,
+    ) -> Result<(), GpuError> {
+        let end = spans.iter().map(|&(first, tokens)| first + tokens).max();
+        let in_order: Vec<u32>;
+        let listed = if let Some(listed) = listed {
+            listed
+        } else {
+            in_order = (0..u32::try_from(end.unwrap_or(0)).expect("tokens fit in u32")).collect();
+            &in_order
+        };
+        let listed = self.upload(listed)?;
+        for (matrix, &(first, tokens)) in matrices.iter().zip(spans) {
+            if tokens == 0 {
+                continue;
+            }
+            let (rows, cols) = (matrix.rows(), matrix.cols());
+            // SAFETY: the copy writes every row before the product reads them.
+            let mut inputs = unsafe { self.unwritten::<f32>(tokens * cols) }?;
+            let its = listed.slice(first..first + tokens);
+            self.gather(&x.slice(..), &its, cols, &mut inputs.slice_mut(..))?;
+            // SAFETY: the product writes every float before the copy reads them.
+            let mut products = unsafe { self.unwritten::<f32>(tokens * rows) }?;
+            matrix.apply(self, &*inputs, &mut products)?;
+            let mut out = out.slice_mut(first * rows..(first + tokens) * rows);
+            self.stream.memcpy_dtod(&*products, &mut out)?;
+        }
+        Ok(())
     }
 
     /// Each value of `x` as an f16, at the start of a buffer of `len`.
@@ -1748,6 +1822,42 @@ impl Gpu {
         })
     }
 
+    /// Copies the rows of `from`, each `width` values, that `rows` names to the start of `to`, in
+    /// the list's order.
+    ///
+    /// # Panics
+    ///
+    /// When `to` does not hold them.
+    fn gather<T: DeviceRepr>(
+        &self,
+        from: &CudaView<T>,
+        rows: &CudaView<u32>,
+        width: usize,
+        to: &mut CudaViewMut<T>,
+    ) -> Result<(), GpuError> {
+        assert!(to.len() >= rows.len() * width, "room for the rows");
+        let width = width * size_of::<T>();
+        let len = rows.len() * width;
+        let config = LaunchConfig {
+            grid_dim: (
+                u32::try_from(len.div_ceil(HALF_THREADS as usize)).expect("blocks fit in u32"),
+                1,
+                1,
+            ),
+            block_dim: (HALF_THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let [count, width] = [rows.len(), width].map(|n| i32::try_from(n).expect("fits in i32"));
+        let mut launch = self.stream.launch_builder(&self.common.gather_row_bytes);
+        launch.arg(from).arg(rows).arg(to).arg(&count).arg(&width);
+        self.timed(c"gather_row_bytes", len, || {
+            // SAFETY: a thread copies a byte of a listed row of `from` into `to`, which holds a
+            // row a name.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })
+    }
+
     /// A matrix of the rows of `matrix` that `rows` names, in the list's order, in memory of its
     /// own.
     ///
@@ -1766,28 +1876,8 @@ impl Gpu {
         let listed = self.upload(rows)?;
         let len = rows.len() * width;
         let mut to = self.stream.alloc_zeros::<u8>(len)?;
-        let blocks = len.div_ceil(HALF_THREADS as usize);
-        let config = LaunchConfig {
-            grid_dim: (u32::try_from(blocks).expect("blocks fit in u32"), 1, 1),
-            block_dim: (HALF_THREADS, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let [count, width_arg] =
-            [rows.len(), width].map(|n| i32::try_from(n).expect("fits in i32"));
-        let from = matrix.bytes();
-        let mut launch = self.stream.launch_builder(&self.common.gather_row_bytes);
-        launch
-            .arg(&from)
-            .arg(&*listed)
-            .arg(&mut to)
-            .arg(&count)
-            .arg(&width_arg);
-        self.timed(c"gather_row_bytes", len, || {
-            // SAFETY: a thread copies a byte of a listed row, each a row of `matrix`, into `to`,
-            // which holds a row a name.
-            unsafe { launch.launch(config) }?;
-            Ok(())
-        })?;
+        let into = &mut to.slice_mut(..);
+        self.gather(&matrix.bytes(), &listed.slice(..), width, into)?;
         let rows = i32::try_from(rows.len()).map_err(|_| GpuError::TooLarge {
             rows: rows.len(),
             cols: matrix.cols(),
