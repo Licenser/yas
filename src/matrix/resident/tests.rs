@@ -1,10 +1,8 @@
 use super::{Region, copied};
 use crate::gguf::GgmlType;
 use crate::matrix::Matrix;
-use crate::quant::WeightType;
 use proptest::collection::vec;
 use proptest::prelude::*;
-use proptest::sample::select;
 use std::env;
 use std::process::Command;
 use std::sync::Arc;
@@ -53,32 +51,6 @@ proptest! {
             at += size;
         }
         prop_assert!(resident.windows(2).all(|pair| Arc::ptr_eq(&pair[0].memory, &pair[1].memory)));
-    }
-}
-
-proptest! {
-    /// A blank region holds zeroed matrices of the types and shapes asked, back to back, for the
-    /// GPU to copy matrices of those shapes into.
-    #[test]
-    fn blank_regions_hold_zeroed_matrices_of_the_shapes_asked(
-        shapes in vec(
-            (select(WeightType::ALL), 1_usize..4, 1_usize..3),
-            0..6,
-        ),
-    ) {
-        let shapes: Vec<(WeightType, usize, usize)> = (shapes.into_iter())
-            .map(|(kind, rows, blocks)| (kind, rows, blocks * kind.ggml().layout().unwrap().block))
-            .collect();
-        let residents = Region::blank(&shapes).unwrap().seal(None).unwrap();
-        prop_assert_eq!(residents.len(), shapes.len());
-        let mut at = 0;
-        for (resident, &(kind, rows, cols)) in residents.iter().zip(&shapes) {
-            let matrix = resident.matrix();
-            prop_assert_eq!((matrix.kind(), matrix.rows(), matrix.cols()), (kind, rows, cols));
-            prop_assert!(matrix.bytes().iter().all(|&b| b == 0));
-            prop_assert_eq!(resident.in_region().1, at);
-            at += matrix.bytes().len();
-        }
     }
 }
 

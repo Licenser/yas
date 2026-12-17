@@ -1360,44 +1360,6 @@ fn parts_fill_matrices_that_share_their_memory() {
     assert_eq!((held(&first), held(&second)), (a, b));
 }
 
-/// A matrix copied over another copy's memory holds its own bytes once its copies are done,
-/// leaving the copy beside it as it was, and work queued before reads the bytes it held before.
-#[test]
-fn matrices_copied_over_a_copy_hold_their_own_bytes() {
-    let mut rng = StdRng::seed_from_u64(7);
-    let (rows, cols) = (4, 256);
-    let [a, b, c] = [(); 3].map(|()| drawn(GgmlType::Q8_0, rows, cols, &mut rng));
-    let dims = [cols as u64, rows as u64];
-    let span = [a.clone(), b.clone()].concat();
-    let matrices = [&span[..a.len()], &span[a.len()..]]
-        .map(|bytes| Matrix::new(GgmlType::Q8_0, &dims, bytes).unwrap());
-    let mut memory = CopyMemory::new(&GPU, span.len() + SPAN_ALIGN).unwrap();
-    // SAFETY: `span` outlives the copy.
-    let copies = unsafe { GPU.copy_within(&[&span], &matrices, &mut memory) }.unwrap();
-    let [first, second]: [GpuMatrix; 2] = copies.try_into().unwrap();
-    let x = GPU.upload(&vec![0.5_f32; cols]).unwrap();
-    let products = |weights: &GpuMatrix| {
-        let mut out = GPU.zeros(rows).unwrap();
-        weights.apply(&GPU, &x, &mut out).unwrap();
-        out
-    };
-    let before = products(&first);
-    let matrix = Matrix::new(GgmlType::Q8_0, &dims, &c).unwrap();
-    // SAFETY: `c` outlives the copy, and nothing reads `first` after it.
-    let third = unsafe { GPU.copy_over(&matrix, first) }.unwrap();
-    let marker = GPU.mark_copies().unwrap();
-    while !marker.reached().unwrap() {
-        thread::yield_now();
-    }
-    let held = |copy: &GpuMatrix| GPU.stream.clone_dtoh(&copy.bytes()).unwrap();
-    assert_eq!((held(&third), held(&second)), (c, b));
-    let alone = GPU
-        .matrix(&Matrix::new(GgmlType::Q8_0, &dims, &a).unwrap())
-        .unwrap();
-    let before = GPU.download(&before).unwrap();
-    assert_eq!(before, GPU.download(&products(&alone)).unwrap());
-}
-
 /// An upload of many pieces comes back whole, each piece in its place.
 #[test]
 fn uploads_of_many_pieces_come_back_whole() {

@@ -7,7 +7,6 @@ use super::{Layout, Matrix};
 use crate::gpu::Locked;
 use crate::host;
 use crate::probes;
-use crate::quant::WeightType;
 use memmap2::{Mmap, MmapMut};
 use std::sync::{Arc, Once};
 use std::{fmt, io};
@@ -88,41 +87,6 @@ impl Region {
         Ok(Self {
             memory,
             layouts: matrices.iter().map(|matrix| matrix.layout).collect(),
-            starts,
-            total,
-        })
-    }
-
-    /// Room for zeroed matrices of `shapes`, each a type with its rows and columns, one after
-    /// another, for the GPU to copy matrices of those shapes into.
-    ///
-    /// # Errors
-    ///
-    /// [`io::Error`] when the memory cannot be mapped.
-    ///
-    /// # Panics
-    ///
-    /// When a shape is not one a matrix of its type can take.
-    pub fn blank(shapes: &[(WeightType, usize, usize)]) -> io::Result<Self> {
-        let length = |&(kind, rows, cols): &(WeightType, usize, usize)| {
-            let layout = kind.ggml().layout().expect("a type of known layout");
-            rows * cols / layout.block * layout.bytes
-        };
-        let lengths: Vec<usize> = shapes.iter().map(length).collect();
-        let total = lengths.iter().sum();
-        probes::read_in_start(shapes.len(), total);
-        let memory = MmapMut::map_anon(total.max(1))?;
-        let (mut layouts, mut starts, mut at) = (Vec::new(), Vec::new(), 0);
-        for (&(kind, rows, cols), length) in shapes.iter().zip(lengths) {
-            let dims = [cols as u64, rows as u64];
-            let matrix = Matrix::new(kind.ggml(), &dims, &memory[at..at + length]);
-            layouts.push(matrix.expect("a shape of its type").layout);
-            starts.push(at);
-            at += length;
-        }
-        Ok(Self {
-            memory,
-            layouts,
             starts,
             total,
         })
