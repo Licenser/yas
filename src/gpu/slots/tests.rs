@@ -46,15 +46,19 @@ fn matrices_of_any_size_a_slot_holds_take_it_over() {
         let slots = memory.slots([span, span]);
         // SAFETY: the bytes outlive the copies, which are done before work reads them.
         let fill = |slot: &Slot, from: &[Matrix; 2]| unsafe { slot.fill(&gpu, from) }.unwrap();
-        let stays = fill(&slots[1], &large);
-        let (mut before, mut held) = (queued(&gpu, &stays[0]), large[0]);
-        for matrices in [large, small, large] {
-            let copies = fill(&slots[0], &matrices);
-            assert!(Slot::of(copies.each_ref()).size() <= slots[0].size());
+        let arrived = || {
             let marker = gpu.mark_copies().unwrap();
             while !marker.reached().unwrap() {
                 thread::yield_now();
             }
+        };
+        let stays = fill(&slots[1], &large);
+        arrived();
+        let (mut before, mut held) = (queued(&gpu, &stays[0]), large[0]);
+        for matrices in [large, small, large] {
+            let copies = fill(&slots[0], &matrices);
+            assert!(Slot::of(copies.each_ref()).size() <= slots[0].size());
+            arrived();
             let each = copies.iter().zip(&matrices).chain(stays.iter().zip(&large));
             for (copy, matrix) in each {
                 let alone = gpu.matrix(matrix).unwrap();
