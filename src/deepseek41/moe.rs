@@ -1311,29 +1311,26 @@ impl<'a> Moe<'a> {
         let dim = self.router.project.cols();
         let tokens = x.len() / dim;
         assert_eq!(x.len(), tokens * dim, "whole tokens");
-        let route = || {
-            let logits = self.router.project.apply_on_gpu(gpu, x)?;
-            self.routing(kernels, &logits, tokens)
-        };
+        let logits = || self.router.project.apply_on_gpu(gpu, x);
         if tokens > EARLY_TOKENS {
+            let logits = logits()?;
             return Ok(Early {
-                routing: route()?,
+                routing: self.routing(kernels, &logits, tokens)?,
                 row: None,
                 shared: None,
             });
         }
         // A few tokens' rows go to the host whole, and their shared expert runs while the routes
-        // come back.
+        // are picked and come back.
         let floats = x.floats().expect("the tokens in f32");
-        let (row, (routing, shared)) = gpu.beside(
-            || gpu.queue_download(floats),
-            || Ok((route()?, self.shared_on_gpu(kernels, x)?)),
-        )?;
-        let (row, shared) = (Some(row), Some(shared));
+        let row = gpu.fork(|| gpu.queue_download(floats))?;
+        let logits = logits()?;
+        let routing = gpu.fork(|| self.routing(kernels, &logits, tokens))?;
+        let shared = self.shared_on_gpu(kernels, x)?;
         Ok(Early {
-            routing,
-            row,
-            shared,
+            routing: routing.join()?,
+            row: Some(row.join()?),
+            shared: Some(shared),
         })
     }
 
