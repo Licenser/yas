@@ -3347,7 +3347,7 @@ impl Gpu {
     }
 
     /// Reports to the tracer the timed work the streams have done.
-    fn report(&self) -> Result<(), GpuError> {
+    pub(crate) fn report(&self) -> Result<(), GpuError> {
         for (stream, timing) in [&self.timing, &self.copy_timing].into_iter().enumerate() {
             let spans = timing
                 .lock()

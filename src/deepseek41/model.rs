@@ -213,13 +213,33 @@ impl<'a> Kept<'a> {
         self.heats.next();
         self.wanted.clear();
         self.arrive()?;
-        self.settle(blocks)?;
+        self.settle(blocks)
+    }
+
+    /// The pass's upkeep once the first `ran` of `blocks` ran its `tokens` tokens, the last of them
+    /// with the experts they `picked`.
+    fn keep_up(
+        &mut self,
+        gpu: &'a Gpu,
+        blocks: &[Block],
+        ran: usize,
+        tokens: usize,
+        picked: &[Picked],
+    ) -> Result<(), GpuError> {
+        if let Some(layer) = ran.checked_sub(1) {
+            return self.learn(gpu, blocks, layer, tokens, picked);
+        }
+        self.choose_trades();
+        Ok(())
+    }
+
+    /// Chooses trades by the heats, once the last ones are done and no copies fill a memory.
+    fn choose_trades(&mut self) {
         if self.trades.0.is_empty() && !self.filling() {
             let trades = self.heats.trades();
             self.trades = (trades, 0);
             self.trades.1 = self.trades.0.len();
         }
-        Ok(())
     }
 
     /// Makes the memory of the experts back there by now theirs.
@@ -1731,6 +1751,8 @@ impl<'a> Model<'a> {
         {
             kept.next(&self.blocks)?;
             if !kept.filled {
+                // Filling starts the heats anew, so the trades go by those of the passes before.
+                kept.choose_trades();
                 self.keep_again(gpu, held, copies)?;
             }
         }
@@ -2290,9 +2312,16 @@ impl<'a> Model<'a> {
         let mut looked_up = LookedUp::new(gpu, &self.blocks, hashes, lane);
         let captures = self.captures(gpu, tokens.len(), ahead, tapping);
         let mut layers = Layers::new(on_gpu, &self.blocks, captures, tapping.layers());
+        // The kept copies' upkeep runs while the GPU does the work queued before it.
+        let keep_up = |held: &mut Option<Kept<'a>>, ran: usize, picked: &[Picked]| match held {
+            Some(held) if few => held.keep_up(gpu, &self.blocks, ran, tokens.len(), picked),
+            _ => Ok(()),
+        };
+        let mut picked = Vec::new();
         for (i, (block, [attention_norm, _])) in self.blocks.iter().zip(&on_gpu.norms).enumerate() {
             let tail = reaching(&self.config, block.layer, ahead);
             if tail == 0 {
+                keep_up(held, i, &picked)?;
                 return Ok(Vec::new());
             }
             if tail < kept {
@@ -2333,17 +2362,14 @@ impl<'a> Model<'a> {
                 &mut sequence.memory,
                 &mut handoff,
             )?;
+            keep_up(held, i, &picked)?;
             let copies = streamed(prefetched.as_ref(), routed, held.as_ref(), i);
-            let picked;
             (last, picked) = layers.finish(i, started, copies)?;
             if let Some(tap) = tapping.picks_of(block.layer) {
                 tapping.take_picks(tap, &handoff.picks(gpu)?);
             }
             // The next engram's rows go over before the next layer's experts, which would hold them up.
             looked_up.copy(i + 1)?;
-            if let Some(held) = held.as_mut().filter(|_| few) {
-                held.learn(gpu, &self.blocks, i, tokens.len(), &picked)?;
-            }
             // Queued after the layer's uploads, which would otherwise wait behind the copy.
             if let Some(following) = self.blocks.get(i + 1)
                 && reaching(&self.config, following.layer, ahead).min(kept) >= PREFETCH_TOKENS
@@ -2358,15 +2384,31 @@ impl<'a> Model<'a> {
             }
         }
         head_start(ahead);
+        let normed = self.collapse_on_gpu(on_gpu, &last, &mut streams, rows.first(kept))?;
+        let normed = gpu.queue_download(&normed)?;
+        keep_up(held, self.blocks.len(), &picked)?;
         tapping.download(gpu)?;
-        let Pending {
-            output,
-            coefficients,
-        } = last;
-        let (output, norm) = (output.as_deref(), &on_gpu.norm);
-        let x = expand_and_collapse(kernels, output, &mut streams, &coefficients, norm, eps)?;
-        let mut x = gpu.download(&x)?;
-        Ok(x.split_off(rows.first(kept) * self.config.dim))
+        let normed = normed.values()?;
+        gpu.report()?;
+        Ok(normed)
+    }
+
+    /// The rows of `streams` from token `first` on, `last` added to them, collapsed and normalized
+    /// for the head on the GPU of `on_gpu`.
+    fn collapse_on_gpu(
+        &self,
+        on_gpu: &OnGpu<'a>,
+        last: &Pending,
+        streams: &mut CudaSlice<f32>,
+        first: usize,
+    ) -> Result<Buffer<f32>, GpuError> {
+        let kernels = &on_gpu.kernels;
+        let (output, c) = (last.output.as_deref(), &last.coefficients);
+        let x = expand_and_collapse(kernels, output, streams, c, &on_gpu.norm, on_gpu.eps)?;
+        match first {
+            0 => Ok(x),
+            _ => kernels.gpu.suffix(&x, first * self.config.dim),
+        }
     }
 
     /// Whether a pass of `tokens` tokens on `gpu`, `ahead` more of the prompt after them, captures
