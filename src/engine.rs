@@ -23,6 +23,7 @@ use crate::openai::{
     TokenLogprob,
 };
 use crate::payoff::{Chooser, Phase, Rule};
+use crate::prompt::form::Form;
 use crate::prompt::{PromptError, Prompter};
 use crate::qwen4;
 use crate::stats::{Board, Experts, Heat, Stats};
@@ -90,6 +91,8 @@ pub struct Job {
     pub prompt: Vec<TokenId>,
     /// Where the prompt's user turns start, earliest first.
     pub users: Vec<Position>,
+    /// How the model writes its answer.
+    pub form: Arc<Form>,
     pub reply: Reply,
 }
 
@@ -221,6 +224,7 @@ impl Engine {
             text: prompt.text,
             prompt: prompt.tokens,
             users: prompt.users,
+            form: Arc::clone(self.prompter.form()),
             reply: Reply(reply),
         };
         match self.jobs.offer(job) {

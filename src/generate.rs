@@ -6,15 +6,16 @@ mod tests;
 
 use crate::engine::{Event, Job, Reply};
 use crate::logprobs::Scores;
-use crate::openai::{FinishReason, ReasoningBudget, Stop, Thinking, Timings};
+use crate::openai::{FinishReason, ReasoningBudget, Stop, Timings};
 use crate::payoff::Phase;
 use crate::probes;
+use crate::prompt::form::{Form, Start};
 use crate::sampler::{Sampler, Settings};
 use crate::stats::Stretch;
 use crate::stop::{Passed, StopFilter};
 use crate::tokenizer::{Decoder, Tokenizer, TokenizerError};
 use crate::tokens::{TokenCount, TokenId};
-use crate::tools::{CallReader, Part, Syntax};
+use crate::tools::{CallReader, Part};
 use std::fmt;
 use std::mem;
 use std::time::{Duration, Instant};
@@ -45,24 +46,26 @@ pub fn answer(
     let Job {
         mut request,
         mut prompt,
+        form,
         reply,
         ..
     } = job;
-    let reasoning = match request.thinking() {
-        Thinking::On => reasoning_end(tokenizer),
-        Thinking::Off => None,
-    };
     let prompted = TokenCount(u32::try_from(prompt.len()).unwrap_or(u32::MAX));
     probes::answer_start(prompted);
     let room = TokenCount(context.0.saturating_sub(prompted.0));
     let stop = sequences(request.stop.take());
-    let syntax = Syntax::of(tokenizer).filter(|_| !request.tools().is_empty());
+    let syntax = form.calls().filter(|_| !request.tools().is_empty());
     let generation = Generation {
         tokenizer,
+        form: &form,
         reply: &reply,
         sampler: Sampler::new(Settings::from(&request), &prompt),
         decoder: tokenizer.decoder(),
-        reasoning,
+        stage: match form.start(&prompt) {
+            Start::Reasoning => Stage::Reasoning(TokenCount(0)),
+            Start::Either => Stage::Begun,
+            Start::Text => Stage::Text,
+        },
         budget: (request.reasoning_budget_tokens).and_then(ReasoningBudget::get),
         calls: syntax.map(|syntax| CallReader::new(syntax, request.tools())),
         called: false,
@@ -218,15 +221,26 @@ enum Cut {
     Unknown(TokenizerError),
 }
 
+/// How far an answer has come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    /// It has no token yet, and its first says whether it begins with reasoning.
+    Begun,
+    /// In its reasoning, which has this many tokens.
+    Reasoning(TokenCount),
+    /// In its text.
+    Text,
+}
+
 /// One answer as it is generated.
 struct Generation<'a> {
     tokenizer: &'a Tokenizer,
+    form: &'a Form,
     reply: &'a Reply,
     sampler: Sampler,
     decoder: Decoder<'a>,
-    /// The token that ends the answer's reasoning, while the answer is still in it.
-    reasoning: Option<TokenId>,
-    /// The most tokens the reasoning may take before that one.
+    stage: Stage,
+    /// The most tokens the reasoning may take before the one that ends it.
     budget: Option<TokenCount>,
     /// Finds the calls in the answer's text, when the request offers tools.
     calls: Option<CallReader<'a>>,
@@ -254,13 +268,13 @@ impl Generation<'_> {
             if self.completion == self.limit {
                 return self.end(FinishReason::Length);
             }
-            let phase = match self.reasoning {
-                Some(_) => Phase::Thinking,
-                None => Phase::Answer,
+            let phase = match self.stage {
+                Stage::Reasoning(_) => Phase::Thinking,
+                Stage::Begun | Stage::Text => Phase::Answer,
             };
             let mut logits = next(&fed, phase);
             // The sampler weighs the logits in place; the scores are of the model's own.
-            let scoring = self.scores.is_some() && self.reasoning.is_none();
+            let scoring = self.scores.is_some() && phase == Phase::Answer;
             let own = scoring.then(|| logits.clone());
             probes::sample_start();
             let token = match self.overdue() {
@@ -272,16 +286,13 @@ impl Generation<'_> {
             };
             probes::sample_done(token);
             self.completion.0 += 1;
-            if token == self.tokenizer.eos() {
+            if self.form.ends(token) {
                 return self.end(FinishReason::Stop);
             }
-            if self.reasoning == Some(token) {
-                self.reasoning = None;
-                let rest = mem::replace(&mut self.decoder, self.tokenizer.decoder()).finish();
-                send(self.reply, rest, Event::Reasoning)?;
-            } else {
+            if !self.marks(token)? {
                 let piece = self.decoder.push(token).map_err(Cut::Unknown)?;
-                if self.reasoning.is_some() {
+                if let Stage::Reasoning(tokens) = &mut self.stage {
+                    tokens.0 += 1;
                     send(self.reply, piece, Event::Reasoning)?;
                 } else {
                     if let (Some(scores), Some(own)) = (&mut self.scores, own) {
@@ -298,11 +309,35 @@ impl Generation<'_> {
         }
     }
 
+    /// Whether `token` marks where the answer's reasoning begins or ends, the stage moving on.
+    fn marks(&mut self, token: TokenId) -> Result<bool, Cut> {
+        let marks = self.form.reasoning();
+        match self.stage {
+            Stage::Begun if marks.is_some_and(|marks| marks.open == token) => {
+                self.stage = Stage::Reasoning(TokenCount(0));
+            }
+            Stage::Reasoning(_) if marks.is_some_and(|marks| marks.close == token) => {
+                self.stage = Stage::Text;
+                let rest = mem::replace(&mut self.decoder, self.tokenizer.decoder()).finish();
+                send(self.reply, rest, Event::Reasoning)?;
+            }
+            Stage::Begun => {
+                self.stage = Stage::Text;
+                return Ok(false);
+            }
+            Stage::Reasoning(_) | Stage::Text => return Ok(false),
+        }
+        Ok(true)
+    }
+
     /// The token that ends the reasoning, when the reasoning has taken its budget without it.
     fn overdue(&self) -> Option<TokenId> {
-        // An answer begins with its reasoning, so all its tokens so far are the reasoning's.
-        self.reasoning
-            .filter(|_| self.budget == Some(self.completion))
+        match self.stage {
+            Stage::Reasoning(tokens) if self.budget == Some(tokens) => {
+                Some(self.form.reasoning()?.close)
+            }
+            _ => None,
+        }
     }
 
     /// The parts of the answer that `piece` settles.
@@ -359,7 +394,7 @@ impl Generation<'_> {
     /// Lets through what is held back when the answer ends for `reason`.
     fn end(mut self, reason: FinishReason) -> Result<(FinishReason, TokenCount), Cut> {
         let rest = mem::replace(&mut self.decoder, self.tokenizer.decoder()).finish();
-        if self.reasoning.is_some() {
+        if let Stage::Reasoning(_) = self.stage {
             send(self.reply, rest, Event::Reasoning)?;
             return Ok((reason, self.completion));
         }
@@ -395,14 +430,6 @@ fn send(reply: &Reply, text: String, kind: impl FnOnce(String) -> Event) -> Resu
         Ok(())
     } else {
         Err(Cut::Gone)
-    }
-}
-
-/// The token that ends an answer's reasoning, when the vocabulary holds `</think>` as one.
-fn reasoning_end(tokenizer: &Tokenizer) -> Option<TokenId> {
-    match tokenizer.encode("</think>").ok()?.as_slice() {
-        &[token] => Some(token),
-        _ => None,
     }
 }
 

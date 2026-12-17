@@ -14,30 +14,34 @@ use crate::stats::Stretch;
 use crate::stats::fixture::placement;
 use crate::tokenizer::fixture::{TOKENIZER, tokenizer};
 use crate::tokens::{TokenCount, TokenId};
+use crate::tools::fixture::CALLS;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use proptest::collection::vec;
 use proptest::prelude::*;
 use serde_json::{Value, json};
-use std::io;
 use std::sync::{Arc, Mutex, mpsc};
-use std::thread;
 use std::time::Duration;
+use std::{io, thread};
 use tower::ServiceExt;
 
 const MODEL: &str = "test-model";
 
-/// The effort asked for, the name of each tool and each message's text in turn, after the sentence
-/// start.
-const TEMPLATE: &str = "{{ bos_token }}\
-{% if reasoning_effort is defined %}({{ reasoning_effort }}){% endif %}\
-{% for t in tools or [] %}[{{ t.function.name }}]{% endfor %}\
-{% for m in messages %}{{ m.content }}{% endfor %}";
+/// The effort asked for, the name of each tool, and each message's text and calls in turn, after
+/// the sentence start.
+const TEMPLATE: [&str; 3] = [
+    "{{ bos_token }}\
+    {% if reasoning_effort is defined %}({{ reasoning_effort }}){% endif %}\
+    {% for t in tools or [] %}[{{ t.function.name }}]{% endfor %}\
+    {% for m in messages %}{{ m.content or '' }}",
+    CALLS,
+    "{% endfor %}",
+];
 
 /// An engine handle for a model that reads `context` tokens.
 fn handle(context: u32, depth: usize) -> (Engine, Queue<Job>) {
-    let template = ChatTemplate::new(TEMPLATE.into(), "<｜begin▁of▁sentence｜>", "").unwrap();
+    let template = ChatTemplate::new(TEMPLATE.concat(), "<｜begin▁of▁sentence｜>", "").unwrap();
     let prompter = Prompter::new(template, Arc::new(tokenizer()), TokenCount(context));
     Engine::new(ModelId(MODEL.into()), prompter, QueueDepth(depth))
 }

@@ -182,24 +182,33 @@ fn start(
 }
 
 /// The prompter of the model whose metadata is `metadata`, with the chat template `cli` names in
-/// place of the model's, if any.
+/// place of the model's, if any. Tells what of the model's answers yas cannot read.
 fn prompter(
     cli: &Cli,
     metadata: &Metadata,
     tokenizer: Arc<Tokenizer>,
     context: TokenCount,
 ) -> Result<Prompter, StartError> {
-    let Some(path) = cli.chat_template() else {
-        return Ok(Prompter::from_metadata(metadata, tokenizer, context)?);
+    let prompter = if let Some(path) = cli.chat_template() {
+        let source = fs::read_to_string(path).map_err(|source| StartError::Template {
+            path: path.to_owned(),
+            source,
+        })?;
+        tracing::info!("writing prompts with the chat template {}", path.display());
+        Prompter::with_template(source, metadata, tokenizer, context)?
+    } else {
+        Prompter::from_metadata(metadata, tokenizer, context)?
     };
-    let source = fs::read_to_string(path).map_err(|source| StartError::Template {
-        path: path.to_owned(),
-        source,
-    })?;
-    tracing::info!("writing prompts with the chat template {}", path.display());
-    Ok(Prompter::with_template(
-        source, metadata, tokenizer, context,
-    )?)
+    if prompter.form().calls().is_none() {
+        tracing::warn!(
+            "yas cannot read tool calls as the chat template writes them: requests with tools are \
+             refused"
+        );
+    }
+    if prompter.form().reasoning().is_none() {
+        tracing::warn!("the model has no tokens that mark its reasoning: answers hold it as text");
+    }
+    Ok(prompter)
 }
 
 /// Waits for the engine thread to tell how the load went, drawing its `progress` on `console`: the

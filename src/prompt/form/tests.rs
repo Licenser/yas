@@ -1,0 +1,193 @@
+use super::{Form, Marks, Start};
+use crate::chat::ChatTemplate;
+use crate::gguf::Value;
+use crate::openai::{Message, Thinking};
+use crate::prompt::{answers, asks};
+use crate::tokenizer::Tokenizer;
+use crate::tokenizer::fixture::{TOKENIZER, VOCABULARY, metadata, strings};
+use crate::tokens::{Position, TokenId};
+use crate::tools::Syntax;
+use proptest::collection::vec;
+use proptest::prelude::*;
+use std::sync::{Arc, LazyLock};
+
+/// The fixture vocabulary with `names` for some of its tokens.
+fn renamed(names: &[(usize, &str)]) -> Arc<Tokenizer> {
+    let mut tokens = VOCABULARY.tokens.clone();
+    for (id, name) in names {
+        tokens[*id] = (*name).into();
+    }
+    let vocabulary = metadata(|pairs| {
+        let listed = (pairs.iter_mut()).find(|(key, _)| *key == "tokenizer.ggml.tokens");
+        listed.unwrap().1 = strings(&tokens);
+    });
+    Arc::new(Tokenizer::from_metadata(&vocabulary).unwrap())
+}
+
+fn form(template: &str, tokenizer: &Arc<Tokenizer>) -> (ChatTemplate, Form) {
+    let eos = tokenizer.control_text(tokenizer.eos()).unwrap();
+    let template = ChatTemplate::new(template.to_owned(), "", &eos).unwrap();
+    let form = Form::of(&template, Arc::clone(tokenizer));
+    (template, form)
+}
+
+/// Where the answer to `messages` starts, as `template` writes their prompt.
+fn started(
+    (template, form): &(ChatTemplate, Form),
+    tokenizer: &Tokenizer,
+    messages: &[Message],
+    thinking: Thinking,
+) -> Start {
+    let prompt = template.render(messages, &[], true, thinking).unwrap();
+    form.start(&tokenizer.encode(&prompt).unwrap())
+}
+
+const DEEPSEEK: &str = include_str!("../../chat/testdata/deepseek-v4.1.jinja");
+
+/// DeepSeek-V4.1's form: answers open with `<｜Assistant｜>`, reason between `<think>` and
+/// `</think>`, and end with the end of sentence, after calls too.
+#[test]
+fn deepseeks_form_is_read_from_its_template() {
+    let tokenizer = Arc::new(crate::tokenizer::fixture::tokenizer());
+    let read = form(DEEPSEEK, &tokenizer);
+    let marks = Marks {
+        open: TokenId(740),
+        close: TokenId(741),
+    };
+    assert_eq!(read.1.calls(), Some(Syntax::DeepSeek));
+    assert_eq!(read.1.reasoning(), Some(marks));
+    assert_eq!(read.1.opening, [TokenId(739)]);
+    assert!(read.1.ends.iter().all(|end| *end == TOKENIZER.eos()));
+    let messages = [asks("what does <think> do?")];
+    let start = |thinking| started(&read, &tokenizer, &messages, thinking);
+    assert_eq!(start(Thinking::On), Start::Reasoning);
+    assert_eq!(start(Thinking::Off), Start::Text);
+}
+
+/// A template whose every turn opens with `<|im_start|>` and its role and ends with `<|im_end|>`,
+/// and which writes calls as Qwen4 does.
+const TURNS: &str = "{%- for message in messages -%}\
+{{- '<|im_start|>' + message.role + '\n' -}}\
+{%- if message.role == 'assistant' -%}\
+{{- '<think>' + (message.reasoning_content or '') + '</think>' -}}\
+{%- endif -%}\
+{{- message.content or '' -}}\
+{%- for call in message.tool_calls or [] -%}\
+{{- '<tool_call>\n<function=' + call.function.name + '>\n' -}}\
+{%- for name, value in call.function.arguments|items -%}\
+{{- '<parameter=' + name + '>\n' + value + '\n</parameter>\n' -}}\
+{%- endfor -%}\
+{{- '</function>\n</tool_call>' -}}\
+{%- endfor -%}\
+{{- '<|im_end|>\n' -}}\
+{%- endfor -%}\
+{%- if add_generation_prompt -%}\
+{{- '<|im_start|>assistant\n<think>' -}}\
+{%- if not enable_thinking -%}{{- '</think>' -}}{%- endif -%}\
+{%- endif -%}";
+
+static TURNS_TOKENIZER: LazyLock<Arc<Tokenizer>> =
+    LazyLock::new(|| renamed(&[(1, "<|im_end|>"), (2, "<|im_start|>")]));
+
+/// Where a template opens every turn alike, the role after it tells an answer's.
+#[test]
+fn an_answer_is_told_from_other_turns_that_open_and_end_alike() {
+    let tokenizer = &TURNS_TOKENIZER;
+    let read = form(TURNS, tokenizer);
+    assert_eq!(read.1.calls(), Some(Syntax::Qwen));
+    let opening = tokenizer.encode("<|im_start|>assistant").unwrap();
+    assert_eq!(read.1.opening, opening);
+    let start = |thinking| started(&read, tokenizer, &[asks("Hi")], thinking);
+    assert_eq!(start(Thinking::On), Start::Reasoning);
+    assert_eq!(start(Thinking::Off), Start::Text);
+}
+
+/// A model may have marks of its own, open its reasoning itself, and end an answer with what
+/// opens the next turn.
+#[test]
+fn marks_and_ends_are_those_the_template_writes() {
+    let template = "{%- for message in messages -%}\
+        {%- if message.role == 'assistant' -%}{{- '<bot>' -}}\
+        {%- if message.reasoning_content -%}\
+        {{- '<thoughts>\n' + message.reasoning_content + '\n</thoughts>\n' -}}\
+        {%- endif -%}{{- message.content -}}\
+        {%- else -%}{{- '<user>' + message.content -}}{%- endif -%}\
+        {%- endfor -%}\
+        {%- if add_generation_prompt -%}{{- '<bot>' -}}{%- endif -%}";
+    let names = [
+        (0, "<thoughts>"),
+        (2, "</thoughts>"),
+        (738, "<user>"),
+        (739, "<bot>"),
+    ];
+    let tokenizer = renamed(&names);
+    let read = form(template, &tokenizer);
+    let marks = Marks {
+        open: TokenId(0),
+        close: TokenId(2),
+    };
+    assert_eq!(read.1.reasoning(), Some(marks));
+    assert!(read.1.ends(tokenizer.eos()) && read.1.ends(TokenId(738)));
+    let messages = [asks("what is <thoughts>?")];
+    let start = started(&read, &tokenizer, &messages, Thinking::On);
+    assert_eq!(start, Start::Either);
+}
+
+/// A template that drops earlier reasoning leaves the vocabulary's marks, and one that writes calls
+/// as plain JSON, or not at all, has no syntax that is read.
+#[test]
+fn a_form_the_template_does_not_show_is_the_vocabularys_or_unknown() {
+    let tokenizer = Arc::new(crate::tokenizer::fixture::tokenizer());
+    let json = "{% for m in messages %}{{ m.content or '' }}{{ m.tool_calls|tojson }}{% endfor %}";
+    for template in [json, "{% for m in messages %}{{ m.content }}{% endfor %}"] {
+        let (_, read) = form(template, &tokenizer);
+        assert_eq!(read.calls(), None);
+        assert_eq!(read.reasoning().unwrap().close, TokenId(741));
+        assert_eq!(read.opening, []);
+    }
+}
+
+/// The metadata names more tokens an answer may end with, each where it is a control token.
+#[test]
+fn the_metadata_names_ends() {
+    let ends = |key, token| {
+        let vocabulary = metadata(|pairs| pairs.push((key, Value::U32(token))));
+        let tokenizer = Arc::new(Tokenizer::from_metadata(&vocabulary).unwrap());
+        form("{{ messages[0].content }}", &tokenizer)
+            .1
+            .ends(TokenId(token))
+    };
+    for key in [
+        "tokenizer.ggml.eot_token_id",
+        "tokenizer.ggml.eom_token_id",
+        "tokenizer.ggml.padding_token_id",
+    ] {
+        assert!(ends(key, 2), "{key}");
+        assert!(!ends(key, 5), "{key}");
+    }
+}
+
+proptest! {
+    /// The last answer that ends is the last one written, whatever turns stand after it, and the
+    /// one that a prompt opens has not ended.
+    #[test]
+    fn the_last_answer_ends_where_its_turn_does(
+        roles in vec((any::<bool>(), "[a-z <|>\n]{0,12}"), 1..8),
+    ) {
+        static READ: LazyLock<(ChatTemplate, Form)> = LazyLock::new(|| form(TURNS, &TURNS_TOKENIZER));
+        let (template, read) = &*READ;
+        let said = |(answer, text): &(bool, String)| if *answer { answers(text) } else { asks(text) };
+        let messages: Vec<Message> = roles.iter().map(said).collect();
+        let tokens = |messages: &[Message], open| {
+            let text = template.render(messages, &[], open, Thinking::Off).unwrap();
+            TURNS_TOKENIZER.encode(&text).unwrap()
+        };
+        // White space follows the token that ends a turn.
+        let last = roles.iter().rposition(|(answer, _)| *answer).map(|at| {
+            let written = tokens(&messages[..=at], false);
+            let end = written.iter().rposition(|&token| token == TURNS_TOKENIZER.eos());
+            Position(u32::try_from(end.unwrap()).unwrap())
+        });
+        prop_assert_eq!(read.answered(&tokens(&messages, true)), last);
+    }
+}

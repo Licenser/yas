@@ -48,6 +48,20 @@ fn a_conversation_the_template_refuses_is_refused_with_its_reason() {
     );
 }
 
+/// Tools are refused where the template shows no calls that can be read, and only they.
+#[test]
+fn tools_need_calls_that_can_be_read() {
+    let tool = r#"{"type": "function", "function": {"name": "ls"}}"#;
+    let tools = [serde_json::from_str(tool).unwrap()];
+    let messages = user("Hello there");
+    let given = prompter(1000).prompt(&messages, &tools, Thinking::Off);
+    assert!(given.unwrap().text.contains("ls"));
+    let (_, qwen) = qwen();
+    let refused = qwen.prompt(&messages, &tools, Thinking::Off);
+    assert!(matches!(refused, Err(PromptError::Tools)), "{refused:?}");
+    assert!(qwen.prompt(&messages, &[], Thinking::Off).is_ok());
+}
+
 #[test]
 fn a_prompt_must_leave_room_for_an_answer() {
     let fits = prompter(1000)

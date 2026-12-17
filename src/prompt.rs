@@ -1,5 +1,6 @@
 //! Turns a conversation into the tokens the model reads.
 
+pub mod form;
 #[cfg(test)]
 mod tests;
 
@@ -9,6 +10,7 @@ use crate::openai::{Content, Message, Reasoning, ReasoningEffort, Thinking, Tool
 use crate::probes;
 use crate::tokenizer::{Tokenizer, TokenizerError};
 use crate::tokens::{Position, TokenCount, TokenId};
+use form::Form;
 use std::sync::Arc;
 
 /// Why a conversation cannot be given to the model.
@@ -27,6 +29,8 @@ pub enum PromptError {
         tokens: TokenCount,
         context: TokenCount,
     },
+    #[error("`tools` cannot be given to this model: yas cannot read how it writes a call")]
+    Tools,
 }
 
 /// Why a model's metadata gives no prompter.
@@ -60,6 +64,7 @@ pub struct Prompter {
     opening: Option<Opening>,
     /// The reasoning efforts the template tells apart.
     efforts: Vec<ReasoningEffort>,
+    form: Arc<Form>,
 }
 
 impl Prompter {
@@ -67,12 +72,14 @@ impl Prompter {
     pub fn new(template: ChatTemplate, tokenizer: Arc<Tokenizer>, context: TokenCount) -> Self {
         let opening = Opening::of(&template, &tokenizer);
         let efforts = template.efforts();
+        let form = Arc::new(Form::of(&template, Arc::clone(&tokenizer)));
         Self {
             template,
             tokenizer,
             context,
             opening,
             efforts,
+            form,
         }
     }
 
@@ -119,14 +126,17 @@ impl Prompter {
     ///
     /// # Errors
     ///
-    /// [`PromptError`] when the template refuses the conversation, or its tokens fill the
-    /// context.
+    /// [`PromptError`] when the template refuses the conversation, its tokens fill the context, or
+    /// there are `tools` and the model writes its calls in no syntax yas reads.
     pub fn prompt(
         &self,
         messages: &[Message],
         tools: &[Tool],
         reasoning: impl Into<Reasoning>,
     ) -> Result<Prompt, PromptError> {
+        if !tools.is_empty() && self.form.calls().is_none() {
+            return Err(PromptError::Tools);
+        }
         probes::prompt_start(messages.len());
         let prompt = self.render(messages, tools, reasoning.into());
         probes::prompt_done(prompt.as_ref().map_or(0, |prompt| prompt.tokens.len()));
@@ -145,6 +155,12 @@ impl Prompter {
     #[must_use]
     pub fn efforts(&self) -> &[ReasoningEffort] {
         &self.efforts
+    }
+
+    /// How the model writes its answers.
+    #[must_use]
+    pub fn form(&self) -> &Arc<Form> {
+        &self.form
     }
 
     /// Whether the model's vocabulary holds `token`.
@@ -186,6 +202,22 @@ const PROBES: [&str; 3] = [
     "yas-probe-asked-again",
 ];
 
+/// A user's message that says `text`.
+fn asks(text: &str) -> Message {
+    Message::User {
+        content: Content::Text(text.into()),
+    }
+}
+
+/// An answer that says `text`.
+fn answers(text: &str) -> Message {
+    Message::Assistant {
+        content: Some(Content::Text(text.into())),
+        reasoning_content: None,
+        tool_calls: None,
+    }
+}
+
 /// How a template opens a turn: the text in front of the turn's message, from the control token
 /// it starts with.
 struct Opening {
@@ -200,15 +232,10 @@ impl Opening {
     /// the probe of the last message, from the last control token there.
     fn of(template: &ChatTemplate, tokenizer: &Tokenizer) -> Option<Self> {
         let [asked, answered, again] = PROBES;
-        let user = |text: &str| Message::User {
-            content: Content::Text(text.into()),
-        };
-        let answer = Message::Assistant {
-            content: Some(Content::Text(answered.into())),
-            reasoning_content: None,
-            tool_calls: None,
-        };
-        let conversations = [vec![user(asked), answer, user(again)], vec![user(again)]];
+        let conversations = [
+            vec![asks(asked), answers(answered), asks(again)],
+            vec![asks(again)],
+        ];
         let text = (conversations.iter())
             .find_map(|messages| template.render(messages, &[], false, Thinking::Off).ok())?;
         let before = &text[..text.find(again)?];

@@ -9,6 +9,7 @@ use crate::prompt::Prompter;
 use crate::tokenizer::Tokenizer;
 use crate::tokenizer::fixture::{TOKENIZER, VOCABULARY, tokenizer};
 use crate::tokens::{TokenCount, TokenId};
+use crate::tools::fixture::CALLS;
 use proptest::collection::vec;
 use proptest::option;
 use proptest::prelude::*;
@@ -16,8 +17,13 @@ use serde_json::{Value, json};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-/// Each message's text in turn, after the sentence start.
-const TEMPLATE: &str = "{{ bos_token }}{% for m in messages %}{{ m.content }}{% endfor %}";
+/// Each message's text and calls in turn, after the sentence start, and the mark that opens the
+/// answer's reasoning when it is asked to think.
+const TEMPLATE: [&str; 3] = [
+    "{{ bos_token }}{% for m in messages %}{{ m.content or '' }}",
+    CALLS,
+    "{% endfor %}{% if add_generation_prompt and enable_thinking %}<think>{% endif %}",
+];
 
 /// The fixture's tokenizer, shared by every prompter.
 static SHARED: LazyLock<Arc<Tokenizer>> = LazyLock::new(|| Arc::new(tokenizer()));
@@ -106,7 +112,7 @@ fn run(extra: &Value, script: &[u32], context: u32, listening: bool) -> Run {
 
 /// Answers as `run` does, by a model that has read the prompt's first `read` tokens.
 fn run_after(read: usize, extra: &Value, script: &[u32], context: u32, listening: bool) -> Run {
-    let template = ChatTemplate::new(TEMPLATE.into(), "<｜begin▁of▁sentence｜>", "").unwrap();
+    let template = ChatTemplate::new(TEMPLATE.concat(), "<｜begin▁of▁sentence｜>", "").unwrap();
     let prompter = Prompter::new(template, Arc::clone(&SHARED), TokenCount(context));
     let (engine, jobs) = Engine::new(ModelId("test".into()), prompter, QueueDepth(1));
     let mut request = json!({"messages": [{"role": "user", "content": "Hi"}], "temperature": 0});
@@ -181,6 +187,11 @@ fn reasoning_end() -> u32 {
 
 fn prompt() -> Vec<TokenId> {
     TOKENIZER.encode("<｜begin▁of▁sentence｜>Hi").unwrap()
+}
+
+/// The prompt of an answer that is asked to think, which opens its reasoning.
+fn thinking_prompt() -> Vec<TokenId> {
+    [prompt(), TOKENIZER.encode("<think>").unwrap()].concat()
 }
 
 fn count(n: usize) -> TokenCount {
@@ -490,6 +501,27 @@ fn a_token_the_tokenizer_does_not_know_ends_the_job_unfinished() {
     assert_eq!(run.finish(), None);
 }
 
+/// Where the prompt opens no reasoning the answer may: from its first token on.
+#[test]
+fn an_answer_may_open_its_reasoning_itself() {
+    let begin = ids("<think>");
+    assert_eq!(begin.len(), 1);
+    let thought = [ids("Hello"), vec![reasoning_end()], ids("world")].concat();
+    let budget = json!({"reasoning_budget_tokens": 1});
+    let opened = [&begin[..], &thought].concat();
+    let run_of = |extra: &Value, script: &[u32]| {
+        let run = run(extra, script, 100, true);
+        (run.reasoning(), run.text())
+    };
+    let parts = |reasoning: &str, text: &str| (reasoning.to_owned(), text.to_owned());
+    assert_eq!(run_of(&json!({}), &opened), parts("Hello", "world"));
+    let (first, _) = run_of(&budget, &opened);
+    assert_eq!(first, decoded(&ids("Hello")[..1]));
+    let later = [ids("a"), opened].concat();
+    let text = parts("", "a<think>Hello</think>world");
+    assert_eq!(run_of(&json!({}), &later), text);
+}
+
 proptest! {
     /// Without stop sequences the answer is the text of every token before the end of sentence,
     /// cut at the token limit; each sampled token is counted and took one call of the model.
@@ -538,7 +570,8 @@ proptest! {
             prop_assert_eq!(*phase, if ended { Phase::Answer } else { Phase::Thinking });
         }
         let reason = if sampled.len() == script.len() { FinishReason::Stop } else { FinishReason::Length };
-        prop_assert_eq!(thinking.finish(), Some((reason, count(prompt().len()), count(sampled.len()))));
+        let prompted = count(thinking_prompt().len());
+        prop_assert_eq!(thinking.finish(), Some((reason, prompted, count(sampled.len()))));
 
         let plain = run(&json!({"max_tokens": limit}), &script, 1000, true);
         prop_assert_eq!(plain.reasoning(), "");

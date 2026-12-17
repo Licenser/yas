@@ -3,7 +3,6 @@ use crate::chat::ChatTemplate;
 use crate::openai::{
     Arguments, Content, FunctionCall, Message, Thinking, Tool, ToolCall, ToolCallId,
 };
-use crate::tokenizer::fixture::TOKENIZER;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::{Index, select};
@@ -242,12 +241,6 @@ fn text_is_passed_on_as_it_comes() {
     assert_eq!(reader.push("Now <tool"), [text(" Now")]);
     assert_eq!(reader.push("s>"), [text(" <tools>")]);
     assert_eq!(reader.push("\n\n<tool_call>"), []);
-}
-
-/// A vocabulary that holds a syntax's marker as one token is of a model that writes the syntax.
-#[test]
-fn a_vocabulary_tells_its_models_syntax() {
-    assert_eq!(Syntax::of(&TOKENIZER), Some(Syntax::DeepSeek));
 }
 
 const BOS: &str = "<｜begin▁of▁sentence｜>";

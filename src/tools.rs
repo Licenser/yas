@@ -1,10 +1,11 @@
 //! Finds the tool calls a model writes in its answer, in the syntax its chat template taught it.
 
 #[cfg(test)]
+pub mod fixture;
+#[cfg(test)]
 mod tests;
 
 use crate::openai::{Arguments, FunctionCall, Tool};
-use crate::tokenizer::Tokenizer;
 use serde_json::{Map, Value};
 use std::mem;
 
@@ -28,13 +29,16 @@ pub enum Part {
 }
 
 impl Syntax {
-    /// The syntax of the model whose vocabulary is `tokenizer`'s: the one whose mark is a token.
+    /// Every syntax there is.
+    pub const ALL: [Self; 2] = [Self::Qwen, Self::DeepSeek];
+
+    /// The texts of the syntax that a vocabulary may hold as tokens of their own.
     #[must_use]
-    pub fn of(tokenizer: &Tokenizer) -> Option<Self> {
-        let token = |text| tokenizer.encode(text).is_ok_and(|tokens| tokens.len() == 1);
-        [("<tool_call>", Self::Qwen), (DSML, Self::DeepSeek)]
-            .into_iter()
-            .find_map(|(mark, syntax)| token(mark).then_some(syntax))
+    pub fn marks(self) -> &'static [&'static str] {
+        match self {
+            Self::Qwen => &["<tool_call>", "</tool_call>"],
+            Self::DeepSeek => &[DSML],
+        }
     }
 
     /// The text every block of calls starts with.

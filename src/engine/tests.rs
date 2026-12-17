@@ -9,6 +9,7 @@ use super::{
     serve,
 };
 use crate::calls::CallLog;
+use crate::chat::ChatTemplate;
 use crate::deepseek41::fixture::Reference;
 use crate::deepseek41::model::Model as DeepSeek;
 use crate::deepseek41::model::draft::{
@@ -21,6 +22,7 @@ use crate::gpu::Bytes;
 use crate::model::Model;
 use crate::openai::Timings;
 use crate::payoff::Phase;
+use crate::prompt::form::Form;
 use crate::replay::greedy;
 use crate::stats::{Board, Heat};
 use crate::tokenizer::Tokenizer;
@@ -30,13 +32,11 @@ use crate::weights::plan::Readers;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use serde_json::{Value, json};
-use std::fs;
 use std::num::NonZeroUsize;
-use std::slice;
 use std::sync::mpsc::TrySendError;
 use std::sync::{Arc, LazyLock};
-use std::thread;
 use std::time::Duration;
+use std::{fs, slice, thread};
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
 /// Every event sent so far, the finish without its timings, which differ from run to run.
@@ -92,6 +92,13 @@ fn deepseek<'m, 'a>(model: &'m Model<'a>) -> &'m DeepSeek<'a> {
     model
 }
 
+/// A model's form whose turns open with token 2 and end with token 1, answers and others alike.
+static FORM: LazyLock<Arc<Form>> = LazyLock::new(|| {
+    let turns = "{% for m in messages %}<｜▁pad▁｜>{{ m.content }}{{ eos_token }}{% endfor %}";
+    let template = ChatTemplate::new(turns.into(), "", "<｜end▁of▁sentence｜>").unwrap();
+    Arc::new(Form::of(&template, Arc::new(tokenizer())))
+});
+
 /// A job that asks for up to `most` tokens after `prompt`, and the receiver of its events.
 fn asking(prompt: Vec<TokenId>, most: u32) -> (Job, UnboundedReceiver<Event>) {
     asking_for(prompt, most, &json!({}))
@@ -112,6 +119,7 @@ fn asking_for(prompt: Vec<TokenId>, most: u32, extra: &Value) -> (Job, Unbounded
         text: String::new(),
         prompt,
         users: Vec::new(),
+        form: Arc::clone(&FORM),
         reply: Reply(reply),
     };
     (job, events)
@@ -630,7 +638,7 @@ fn a_conversation_is_saved_where_a_prompt_does_not_go_on_in_it() {
 fn having_read(model: &Model, tokens: &[u32], users: &[u32]) -> Conversation<'static, 'static> {
     let mut conversation = Conversation::new(model, None, None);
     conversation.spacing = CLOSE;
-    let (_, marks) = conversation.resume(&ids(tokens), &at(users), model, &TOKENIZER);
+    let (_, marks) = conversation.resume(&ids(tokens), &at(users), model, &FORM);
     conversation.feed(&ids(tokens), Phase::Answer, model, &marks);
     conversation
 }
@@ -686,7 +694,7 @@ fn a_copy_is_made_anew_once_its_conversation_has_read_on() {
 
     let on = [&read[..], &[40, 1, 2, 12]].concat();
     let slot = Slots(NonZeroUsize::MIN);
-    let taken = desk.idle.take(&ids(&on), desk.model, slot, &TOKENIZER);
+    let taken = desk.idle.take(&ids(&on), desk.model, slot, &FORM);
     let conversation = taken.unwrap();
     assert!(desk.idle.host.is_empty(), "the prompt goes on in it");
     assert_eq!(
@@ -1236,10 +1244,13 @@ fn a_penalized_answer_is_the_same_with_drafts() {
     assert_ne!(answered(None, &json!({})).1, alone);
 }
 
+/// `<think>` in [`thinker`]'s vocabulary.
+const BEGIN: TokenId = TokenId(6);
 /// `</think>` in [`thinker`]'s vocabulary.
 const END: TokenId = TokenId(40);
 
-/// The fixture's tokenizer with `</think>` at [`END`], which the tiny model's vocabulary holds.
+/// The fixture's tokenizer with `<think>` at [`BEGIN`] and `</think>` at [`END`], which the tiny
+/// model's vocabulary holds.
 fn thinker() -> Tokenizer {
     let metadata = metadata(|pairs| {
         for (key, value) in pairs {
@@ -1248,6 +1259,7 @@ fn thinker() -> Tokenizer {
                 gguf::Value::Array(tokens),
             ) = (*key, value)
             {
+                tokens.swap(BEGIN.0 as usize, THINKING.0 as usize);
                 tokens.swap(END.0 as usize, ANSWERING.0 as usize);
             }
         }
@@ -1262,8 +1274,10 @@ fn a_limit_ends_the_reasoning_with_drafts_as_without() {
     let (tiny, draft) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
     let mut model = host(&tiny);
     let drafter = spark(&tiny, &draft, &model);
-    let tokenizer = thinker();
-    let prompt = ids(&[2, 3, 4, 5, 6]);
+    let tokenizer = Arc::new(thinker());
+    let template = ChatTemplate::new(String::new(), "", "").unwrap();
+    let form = Arc::new(Form::of(&template, Arc::clone(&tokenizer)));
+    let prompt = [&ids(&[2, 3, 4, 5])[..], &[BEGIN]].concat();
     let mut answered = |drafts, most: usize| {
         // The biases keep the model from ending its reasoning or its answer itself.
         let extra = json!({
@@ -1273,8 +1287,9 @@ fn a_limit_ends_the_reasoning_with_drafts_as_without() {
         });
         let mut conversation = Conversation::new(&model, drafts, None);
         let (job, _events) = asking_for(prompt.clone(), 16, &extra);
+        let form = Arc::clone(&form);
         answer(
-            job,
+            Job { form, ..job },
             &mut model,
             &mut conversation,
             &mut Idle::default(),
@@ -1332,12 +1347,14 @@ const USER: TokenId = TokenId(738);
 const ASSISTANT: TokenId = TokenId(739);
 /// A control token, for the one that begins a message of a role the test vocabulary lacks.
 const SYSTEM: TokenId = TokenId(2);
+/// `<think>`, a token matched whole in text.
+const THINKING: TokenId = TokenId(740);
 /// `</think>`, a token matched whole in text, which follows the one that begins an answer.
 const ANSWERING: TokenId = TokenId(741);
 
 /// How a client adds a trailer to a prompt.
 #[derive(Clone, Copy, Debug)]
-enum Form {
+enum Adding {
     /// As a message of its own after the last one.
     After,
     /// At the end of the last message.
@@ -1353,7 +1370,7 @@ type Turn = (Vec<TokenId>, Vec<TokenId>, Vec<TokenId>);
 
 /// The prompt that ends with the last of `turns`, its trailer added in `form`, and where the
 /// trailer starts in it: at the control token of its own, or the one of the message it joins.
-fn prompted(turns: &[Turn], form: Form) -> (Vec<TokenId>, usize) {
+fn prompted(turns: &[Turn], form: Adding) -> (Vec<TokenId>, usize) {
     let (last, before) = turns.split_last().unwrap();
     let mut prompt = vec![TOKENIZER.bos().unwrap()];
     for (message, _, answer) in before {
@@ -1366,25 +1383,25 @@ fn prompted(turns: &[Turn], form: Form) -> (Vec<TokenId>, usize) {
     let (message, trailer, _) = last;
     let mut start = prompt.len();
     match form {
-        Form::After => {
+        Adding::After => {
             prompt.push(USER);
             prompt.extend(message);
             start = prompt.len();
             prompt.push(SYSTEM);
             prompt.extend(trailer);
         }
-        Form::Joined => {
+        Adding::Joined => {
             prompt.push(USER);
             prompt.extend(message);
             prompt.extend(trailer);
         }
-        Form::InFront => {
+        Adding::InFront => {
             prompt.push(SYSTEM);
             prompt.extend(trailer);
             prompt.push(USER);
             prompt.extend(message);
         }
-        Form::Absent => {
+        Adding::Absent => {
             prompt.push(USER);
             prompt.extend(message);
         }
@@ -1407,8 +1424,12 @@ fn turns() -> impl Strategy<Value = Vec<Turn>> {
     vec((text(), text(), text()), 2..5)
 }
 
-fn form() -> impl Strategy<Value = Form> {
-    prop_oneof![Just(Form::After), Just(Form::Joined), Just(Form::InFront)]
+fn form() -> impl Strategy<Value = Adding> {
+    prop_oneof![
+        Just(Adding::After),
+        Just(Adding::Joined),
+        Just(Adding::InFront)
+    ]
 }
 
 proptest! {
@@ -1444,7 +1465,7 @@ proptest! {
 #[test]
 fn a_prompt_that_keeps_the_prompt_before_shows_no_trailer() {
     let turn = |message: u32| (ids(&[message]), ids(&[7]), ids(&[8]));
-    let (before, _) = prompted(&[turn(3)], Form::After);
+    let (before, _) = prompted(&[turn(3)], Adding::After);
     assert_eq!(taken(&before, &before), None);
     let after = [
         &before[..],
@@ -1461,9 +1482,9 @@ fn a_prompt_that_keeps_the_prompt_before_shows_no_trailer() {
 fn a_prompt_that_ends_unlike_the_tail_it_went_on_without_shows_no_trailer() {
     let turn = |message: u32| (ids(&[message]), ids(&[7]), ids(&[8]));
     let turns = [turn(3), turn(4)];
-    for form in [Form::After, Form::InFront] {
+    for form in [Adding::After, Adding::InFront] {
         let (before, _) = prompted(&turns[..1], form);
-        let (prompt, _) = prompted(&turns, Form::Absent);
+        let (prompt, _) = prompted(&turns, Adding::Absent);
         assert_eq!(taken(&before, &prompt), None, "{form:?}");
     }
     let (bos, eos) = (TOKENIZER.bos().unwrap(), TOKENIZER.eos());

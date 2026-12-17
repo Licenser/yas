@@ -2,6 +2,7 @@
 
 use crate::gguf::{Metadata, MetadataError, Value};
 use crate::tokens::TokenId;
+use crate::tools::Syntax;
 use tokenizers::AddedToken;
 use tokenizers::SplitDelimiterBehavior;
 use tokenizers::decoders::byte_level::ByteLevel;
@@ -26,9 +27,17 @@ const QWEN4: [&str; 1] = [
 const CONTROL: i32 = 3;
 /// GGUF's `tokenizer.ggml.token_type` for tokens matched whole in text.
 const USER_DEFINED: i32 = 4;
-/// The tokens that mark an answer's reasoning and its tool calls, which its text shows, whatever
-/// their type.
-const MARKS: [&str; 4] = ["<think>", "</think>", "<tool_call>", "</tool_call>"];
+/// The tokens that mark an answer's reasoning, which its text shows as it does those of its tool
+/// calls, whatever their type.
+pub(crate) const REASONING: [&str; 2] = ["<think>", "</think>"];
+/// The metadata that names the tokens an answer may end with: a sequence's end, a turn's, a
+/// message's, and what fills a sequence up past its end.
+const ENDS: [&str; 4] = [
+    "tokenizer.ggml.eos_token_id",
+    "tokenizer.ggml.eot_token_id",
+    "tokenizer.ggml.eom_token_id",
+    "tokenizer.ggml.padding_token_id",
+];
 
 /// Why a tokenizer could not be built or used.
 #[derive(Debug, thiserror::Error)]
@@ -59,6 +68,8 @@ pub struct Tokenizer {
     offsets: Vec<usize>,
     bos: Option<TokenId>,
     eos: TokenId,
+    /// The tokens the metadata names that an answer may end with.
+    ends: Vec<TokenId>,
     /// Whether each token is a control token, by its id.
     control: Vec<bool>,
 }
@@ -81,18 +92,7 @@ impl Tokenizer {
             other => return Err(TokenizerError::PreTokenizer(other.to_owned())),
         };
         let tokens = strings(metadata, "tokenizer.ggml.tokens")?;
-        let mut types = ints(metadata, "tokenizer.ggml.token_type")?;
-        if types.len() != tokens.len() {
-            return Err(TokenizerError::Types {
-                tokens: tokens.len(),
-                types: types.len(),
-            });
-        }
-        for (token, kind) in tokens.iter().zip(&mut types) {
-            if *kind == CONTROL && MARKS.contains(token) {
-                *kind = USER_DEFINED;
-            }
-        }
+        let types = types(metadata, &tokens)?;
         let merges = strings(metadata, "tokenizer.ggml.merges")?
             .into_iter()
             .map(|merge| match merge.split_once(' ') {
@@ -162,12 +162,18 @@ impl Tokenizer {
                 Err(TokenizerError::Unknown(id))
             }
         };
+        let eos = id("tokenizer.ggml.eos_token_id")?;
+        let control: Vec<bool> = types.iter().map(|&kind| kind == CONTROL).collect();
+        let ends = (ENDS.into_iter().filter_map(|key| id(key).ok()))
+            .filter(|&end| end == eos || control[end.0 as usize])
+            .collect();
         Ok(Self {
             bos: (metadata.get("tokenizer.ggml.bos_token_id").is_some())
                 .then(|| id("tokenizer.ggml.bos_token_id"))
                 .transpose()?,
-            eos: id("tokenizer.ggml.eos_token_id")?,
-            control: types.iter().map(|&kind| kind == CONTROL).collect(),
+            eos,
+            ends,
+            control,
             encoder,
             text,
             offsets,
@@ -208,6 +214,12 @@ impl Tokenizer {
         self.eos
     }
 
+    /// The tokens the metadata names that an answer may end with, the end of a sequence among them.
+    #[must_use]
+    pub fn ends(&self) -> &[TokenId] {
+        &self.ends
+    }
+
     /// Whether the vocabulary holds `token`.
     #[must_use]
     pub fn holds(&self, token: TokenId) -> bool {
@@ -236,6 +248,27 @@ impl Tokenizer {
             _ => Err(TokenizerError::Unknown(token)),
         }
     }
+}
+
+/// The type of each of `tokens`, those that mark parts of an answer's text as text of their own.
+fn types(metadata: &Metadata, tokens: &[&str]) -> Result<Vec<i32>, TokenizerError> {
+    let mut types = ints(metadata, "tokenizer.ggml.token_type")?;
+    if types.len() != tokens.len() {
+        return Err(TokenizerError::Types {
+            tokens: tokens.len(),
+            types: types.len(),
+        });
+    }
+    let marks: Vec<&str> = (Syntax::ALL.iter().flat_map(|syntax| syntax.marks()))
+        .chain(&REASONING)
+        .copied()
+        .collect();
+    for (token, kind) in tokens.iter().zip(&mut types) {
+        if *kind == CONTROL && marks.contains(token) {
+            *kind = USER_DEFINED;
+        }
+    }
+    Ok(types)
 }
 
 /// Turns a stream of tokens into text, holding back bytes until they finish a character.
