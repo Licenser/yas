@@ -479,7 +479,7 @@ impl<'a> Expert<'a> {
     }
 
     /// Its gate, up and down weights.
-    fn weights_mut(&mut self) -> [&mut Weights<'a>; 3] {
+    pub(crate) fn weights_mut(&mut self) -> [&mut Weights<'a>; 3] {
         [&mut self.gate, &mut self.up, &mut self.down]
     }
 
@@ -669,18 +669,37 @@ impl<'a> Expert<'a> {
     }
 
     /// Its outputs, whole, for the tokens of `x` on the GPU of `kernels`.
-    fn alone_on_gpu(&self, kernels: &RowKernels, x: GpuTokens) -> Result<Buffer<f32>, GpuError> {
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when a GPU cannot do the work.
+    pub(crate) fn alone_on_gpu(
+        &self,
+        kernels: &RowKernels,
+        x: GpuTokens,
+    ) -> Result<Buffer<f32>, GpuError> {
         let tokens = x.len() / self.gate.cols();
         let ones = kernels.ones(tokens)?;
-        let weights = ones.slice(..tokens);
+        self.weighed_on_gpu(kernels, x, &ones.slice(..tokens))
+    }
+
+    /// [`Expert::apply_on_gpu`], a few tokens in the fewest launches.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when a GPU cannot do the work.
+    pub(crate) fn weighed_on_gpu(
+        &self,
+        kernels: &RowKernels,
+        x: GpuTokens,
+        weights: &CudaView<f32>,
+    ) -> Result<Buffer<f32>, GpuError> {
         let gpu = kernels.gpu;
-        match self.few_matrices(gpu, tokens) {
-            Some(_) => {
-                let rounded = x.int8_rows(gpu, x.len() / tokens)?;
-                self.few_on_gpu(kernels, &rounded, &weights)
-            }
-            None => self.apply_on_gpu(kernels, x, &weights),
+        if self.few_matrices(gpu, weights.len()).is_none() {
+            return self.apply_on_gpu(kernels, x, weights);
         }
+        let rounded = x.int8_rows(gpu, self.gate.cols())?;
+        self.few_on_gpu(kernels, &rounded, weights)
     }
 }
 

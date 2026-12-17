@@ -4,7 +4,7 @@
 use crate::delta::{Delta, DeltaState, DeltaSteps, DeltaWeights, SavedDelta};
 use crate::experts::placement::{Cut, placement, plan_dense, plan_experts};
 use crate::experts::profile::Profile;
-use crate::experts::{self, ExpertId, PlaceId};
+use crate::experts::{self, Expert, ExpertId, PlaceId};
 use crate::gguf::Gguf;
 use crate::gpu::{
     self, Arena, Buffer, Bytes, Gpu, GpuError, GpuMatrix, Graph, Lane, TokenFloats, Tokens,
@@ -608,7 +608,7 @@ impl<'a> Model<'a> {
                     bias: gpu.zeros(m.experts)?,
                     picked: None,
                 }),
-                shared: [gate?, up_shared?, down?],
+                shared: Expert::new(gate?, up_shared?, down?, 0.0),
                 shared_gate: up(tensors.floats(&name("ffn_gate_inp_shexp.weight"), &[dim])?)?,
             },
         };
