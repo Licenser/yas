@@ -346,12 +346,12 @@ pub struct Experts {
 }
 
 impl Placement {
-    /// The placement of `model`, which was loaded on `gpus`.
+    /// The placement of `model`, which was loaded on `gpus` and runs its experts in `places`.
     #[must_use]
-    pub fn of(model: &Model, gpus: &[Gpu]) -> Self {
+    pub fn of(model: &Model, gpus: &[Gpu], places: Vec<Vec<PlaceId>>) -> Self {
         Self {
             cards: gpus.iter().map(Gpu::ordinal).collect(),
-            places: model.places(gpus),
+            places,
             profile: model.shares(),
             session: model.picked(),
         }
@@ -433,6 +433,58 @@ pub struct Stats {
     told: Telling,
 }
 
+/// Something the engine tells the board while somebody looks at it.
+struct Told<T> {
+    /// What it told last.
+    last: T,
+    /// Whether somebody has looked since. The load counts as a look, so that the first to look,
+    /// maybe while an answer runs, finds it told.
+    looked: bool,
+    /// Whether an answer has changed it since.
+    changed: bool,
+}
+
+impl<T: Default> Default for Told<T> {
+    fn default() -> Self {
+        Self {
+            last: T::default(),
+            looked: true,
+            changed: true,
+        }
+    }
+}
+
+impl<T> Told<T> {
+    /// Takes `now` as what the engine tells.
+    fn tell(&mut self, now: T) {
+        *self = Self {
+            last: now,
+            looked: false,
+            changed: false,
+        };
+    }
+
+    /// What was told last, at which somebody looks.
+    fn look(&mut self) -> &T {
+        self.looked = true;
+        &self.last
+    }
+
+    /// Whether somebody looks at something that has changed.
+    fn wanted(&self) -> bool {
+        self.looked && self.changed
+    }
+}
+
+/// What the board wants to be told of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Wanted {
+    /// The GPUs' memory.
+    Memory,
+    /// Where the experts are.
+    Experts,
+}
+
 /// What a board counts.
 #[derive(Default)]
 struct State {
@@ -444,9 +496,9 @@ struct State {
     decoding: Duration,
     /// The latest answers, oldest first.
     recent: VecDeque<Sample>,
-    gpus: Vec<GpuMemory>,
-    /// The experts as the engine told last, and how often it has told.
-    placement: Option<Arc<Placement>>,
+    gpus: Told<Vec<GpuMemory>>,
+    /// The experts, and how often the engine has told of them.
+    placement: Told<Option<Arc<Placement>>>,
     told: Telling,
 }
 
@@ -524,27 +576,36 @@ impl Board {
             state.recent.pop_front();
         }
         state.recent.push_back(sample);
+        state.gpus.changed = true;
+        state.placement.changed = true;
+    }
+
+    /// What somebody looks at that an answer has changed since the board was told of it.
+    pub(crate) fn wanted(&self) -> Option<Wanted> {
+        let state = self.state();
+        let memory = state.gpus.wanted().then_some(Wanted::Memory);
+        memory.or(state.placement.wanted().then_some(Wanted::Experts))
     }
 
     /// Tells the board the GPUs' memory as it stands.
     pub fn gpus(&self, memory: Vec<GpuMemory>) {
-        self.state().gpus = memory;
+        self.state().gpus.tell(memory);
     }
 
     /// Tells the board where the experts are and how hot, as it stands.
     pub fn placement(&self, placement: Placement) {
         let mut state = self.state();
-        state.placement = Some(Arc::new(placement));
+        state.placement.tell(Some(Arc::new(placement)));
         state.told.0 += 1;
     }
 
     /// The experts as told last, each layer's in each place hottest first by `heat`, as
-    /// [`Placement::experts`] takes it.
+    /// [`Placement::experts`] takes it; somebody looks at them from now on.
     #[must_use]
     pub fn experts(&self, heat: Option<Heat>) -> Experts {
         let (told, placement) = {
-            let state = self.state();
-            (state.told, state.placement.clone())
+            let mut state = self.state();
+            (state.told, state.placement.look().clone())
         };
         // Sorted with the state let go of, which the engine waits for at an answer's end.
         match placement {
@@ -559,12 +620,13 @@ impl Board {
         }
     }
 
-    /// What the board holds now.
+    /// What the board holds now; somebody looks at the GPUs' memory from now on.
     #[must_use]
     pub fn stats(&self) -> Stats {
         // Read before the state is held, which the engine waits for at an answer's end.
         let host = host();
-        let state = self.state();
+        let mut state = self.state();
+        let gpus = state.gpus.look().clone();
         let (answers, tokens) = (state.answers, state.tokens);
         let ended = answers.finished.0 + answers.cut.0;
         Stats {
@@ -581,7 +643,7 @@ impl Board {
                 state.decoding,
             ),
             recent: state.recent.iter().cloned().collect(),
-            gpus: state.gpus.clone(),
+            gpus,
             host,
             told: state.told,
         }

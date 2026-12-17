@@ -1,9 +1,11 @@
 use super::between::{Work, next};
 use super::learned::START;
+use super::queue::queue;
 use super::rest::{Tested, room};
 use super::{
-    Conversation, Desk, ENDS, Event, Holding, Idle, Job, Learned, LearnedError, Offer, Reply, Rest,
-    SPACING, Slots, Spacing, Trailer, answer, chosen, leaving, position, serve,
+    Conversation, Desk, ENDS, Event, Holding, Idle, Job, Learned, LearnedError, Offer, Queue,
+    Reply, Rest, SPACING, Slots, Spacing, Teller, Trailer, answer, chosen, leaving, position,
+    serve,
 };
 use crate::calls::CallLog;
 use crate::deepseek41::fixture::Reference;
@@ -19,7 +21,7 @@ use crate::model::Model;
 use crate::openai::Timings;
 use crate::payoff::Phase;
 use crate::replay::greedy;
-use crate::stats::Measured;
+use crate::stats::{Board, Heat};
 use crate::tokenizer::Tokenizer;
 use crate::tokenizer::fixture::{TOKENIZER, metadata, tokenizer};
 use crate::tokens::{Position, TokenCount, TokenId};
@@ -30,7 +32,7 @@ use serde_json::{Value, json};
 use std::fs;
 use std::num::NonZeroUsize;
 use std::slice;
-use std::sync::mpsc::{TrySendError, channel, sync_channel};
+use std::sync::mpsc::TrySendError;
 use std::sync::{Arc, LazyLock};
 use std::thread;
 use std::time::Duration;
@@ -119,13 +121,34 @@ static PENALTIES: LazyLock<Value> = LazyLock::new(
     || json!({"presence_penalty": 2, "frequency_penalty": 2, "repetition_penalty": 3}),
 );
 
+/// The queue of an engine whose clients have sent `jobs` and gone.
+fn queued(jobs: Vec<Job>) -> Queue<Job> {
+    let (entry, queue) = queue(jobs.len());
+    for job in jobs {
+        entry.offer(job).unwrap();
+    }
+    queue
+}
+
+/// What tells `board`, of no GPUs.
+fn telling(board: &Arc<Board>) -> Teller<'static> {
+    Teller::new(Arc::clone(board), &[])
+}
+
+/// What tells a board nobody reads.
+fn untold() -> Teller<'static> {
+    telling(&Arc::default())
+}
+
+/// The latest answers `board` counted, as the page reads them, oldest first.
+fn recent(board: &Board) -> Vec<Value> {
+    let mut stats = serde_json::to_value(board.stats()).unwrap();
+    serde_json::from_value(stats["recent"].take()).unwrap()
+}
+
 /// Has the engine answer `jobs` in turn from one queue.
 fn served(model: &mut Model, jobs: Vec<Job>) {
-    let (sender, queue) = sync_channel(jobs.len());
-    for job in jobs {
-        sender.send(job).unwrap();
-    }
-    drop(sender);
+    let queue = queued(jobs);
     serve(
         queue,
         model,
@@ -135,7 +158,7 @@ fn served(model: &mut Model, jobs: Vec<Job>) {
         None,
         None,
         None,
-        |_, _| {},
+        untold(),
     );
 }
 
@@ -177,12 +200,9 @@ fn each_answer_is_told_with_what_it_came_to() {
     let second = [first.clone(), fed, (7..10).map(TokenId).collect()].concat();
     let (opening, _events) = asking(first, 2);
     let (turn, _more) = asking(second, 1);
-    let (sender, queue) = sync_channel(2);
-    sender.send(opening).unwrap();
-    sender.send(turn).unwrap();
-    drop(sender);
+    let queue = queued(vec![opening, turn]);
 
-    let mut told = Vec::new();
+    let board = Arc::default();
     serve(
         queue,
         &mut model,
@@ -192,26 +212,16 @@ fn each_answer_is_told_with_what_it_came_to() {
         None,
         None,
         None,
-        |answered, _| {
-            let Measured {
-                prompt,
-                kept,
-                read,
-                decode,
-                finish,
-                ..
-            } = answered.into();
-            let tokens = [read, decode].map(|stretch| stretch.map(|stretch| stretch.tokens.0));
-            let sampled = finish.map(|(_, sampled)| sampled.0);
-            told.push((prompt.0, kept.0, tokens, sampled));
-        },
+        telling(&board),
     );
     // The first answer feeds the first of its two tokens; the second prompt goes on after it.
-    let expected = [
-        (5, 0, [Some(5), Some(1)], Some(2)),
-        (9, 6, [Some(3), None], Some(1)),
-    ];
-    assert_eq!(told, expected);
+    let told: Vec<_> = (recent(&board).iter())
+        .map(|answer| {
+            ["prompt", "kept", "read", "decoded", "answer"]
+                .map(|count| answer[count].as_u64().unwrap())
+        })
+        .collect();
+    assert_eq!(told, [[5, 0, 5, 1, 2], [9, 6, 3, 0, 1]]);
 }
 
 /// The call log gets a line for each answer, in turn: the prompt's text, how many of its tokens the
@@ -227,10 +237,7 @@ fn each_answer_is_logged_with_what_the_model_holds() {
     let (mut turn, _more) = asking(second, 1);
     opening.text = "the first prompt".into();
     turn.text = "the second prompt".into();
-    let (sender, queue) = sync_channel(2);
-    sender.send(opening).unwrap();
-    sender.send(turn).unwrap();
-    drop(sender);
+    let queue = queued(vec![opening, turn]);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("calls.jsonl");
     let log = CallLog::open(&path, Arc::new(tokenizer())).unwrap();
@@ -244,7 +251,7 @@ fn each_answer_is_logged_with_what_the_model_holds() {
         Some(log),
         None,
         None,
-        |_, _| {},
+        untold(),
     );
     let lines: Vec<serde_json::Value> = (fs::read_to_string(&path).unwrap().lines())
         .map(|line| serde_json::from_str(line).unwrap())
@@ -409,11 +416,7 @@ fn kept_in(
 /// Has the engine, holding as `holding` says, answer `jobs` in turn, decoded with the drafts of
 /// `drafter`.
 fn answered(model: &mut Model, jobs: Vec<Job>, drafter: Option<&Drafter>, holding: Holding) {
-    let (sender, queue) = sync_channel(jobs.len());
-    for job in jobs {
-        sender.send(job).unwrap();
-    }
-    drop(sender);
+    let queue = queued(jobs);
     let drafts = drafter.map(|drafter| {
         (
             drafter,
@@ -430,7 +433,7 @@ fn answered(model: &mut Model, jobs: Vec<Job>, drafter: Option<&Drafter>, holdin
         None,
         drafts,
         None,
-        |_, _| {},
+        untold(),
     );
 }
 
@@ -1402,15 +1405,8 @@ fn every_answers_picks_are_in_the_learned_profiles_file() {
     let experts = tiny.config().moe.experts;
     let mut model = host(&tiny);
     let mut served = |count: usize, learned| {
-        let (sender, queue) = sync_channel(count);
-        let _events: Vec<_> = (0..count)
-            .map(|_| {
-                let (job, events) = job();
-                sender.send(job).unwrap();
-                events
-            })
-            .collect();
-        drop(sender);
+        let (jobs, _events): (_, Vec<_>) = (0..count).map(|_| job()).unzip();
+        let queue = queued(jobs);
         let holding = holding(1);
         serve(
             queue,
@@ -1421,7 +1417,7 @@ fn every_answers_picks_are_in_the_learned_profiles_file() {
             None,
             None,
             None,
-            |_, _| {},
+            untold(),
         );
         model.take_picks()
     };
@@ -1442,43 +1438,80 @@ fn every_answers_picks_are_in_the_learned_profiles_file() {
     }
 }
 
-/// The model a watcher is given has the answer's picks in its shares since the load, also once
-/// the learned profile took them.
-#[test]
-fn a_watcher_is_given_the_model_with_the_answers_picks() {
-    let tiny = Reference::open("tiny.gguf");
-    let (config, context) = (tiny.config(), TokenCount(64));
-    let (layers, experts) = (config.layers.len(), config.moe.experts);
-    let mut model = Model::DeepSeek(Box::new(
-        DeepSeek::load(tiny.gguf(), config, &[], Readers::default(), context, None).unwrap(),
-    ));
-    let dir = tempfile::tempdir().unwrap();
-    let (learned, _) = Learned::open(&dir.path().join("learned.bin"), None, experts).unwrap();
-    assert_eq!(model.picked(), vec![vec![0.0; experts]; layers]);
-    let (jobs, queue) = sync_channel(1);
-    let (queued, _events) = job();
-    jobs.send(queued).unwrap();
-    drop(jobs);
-    let mut seen = Vec::new();
-    serve(
-        queue,
-        &mut model,
-        &TOKENIZER,
-        holding(1),
-        Some(learned),
-        None,
-        None,
-        None,
-        |_, model| seen.push(model.picked()),
-    );
-    let [picked] = &seen[..] else {
-        panic!("one answer, told once: {seen:?}");
+/// What `board` holds of the experts: how often it was told, each layer's count of them, and what
+/// the layer's picks in the session sum to.
+fn told(board: &Board) -> (u64, Vec<usize>, Vec<u64>) {
+    let experts = serde_json::to_value(board.experts(Some(Heat::Session))).unwrap();
+    let layers: Vec<&Vec<Value>> = (experts["layers"].as_array().unwrap().iter())
+        .map(|rows| rows.as_array().unwrap())
+        .collect();
+    let counted = |rows: &&Vec<Value>| {
+        let held = |row: &Value| row["experts"].as_array().unwrap().len();
+        rows.iter().map(held).sum()
     };
-    assert_eq!(picked.len(), layers);
-    for (layer, shares) in picked.iter().enumerate() {
-        let all: f64 = shares.iter().sum();
-        assert!((all - 1.0).abs() < 1e-9, "layer {layer} shares {all}");
-    }
+    let shared = |rows: &&Vec<Value>| {
+        rows.iter()
+            .map(|row| row["share_ppm"].as_u64().unwrap())
+            .sum()
+    };
+    (
+        experts["version"].as_u64().unwrap(),
+        layers.iter().map(counted).collect(),
+        layers.iter().map(shared).collect(),
+    )
+}
+
+/// The board is told of the experts after the load, and then only after an answer that followed a
+/// look, with its picks, which the learned profile may have taken before. A job that comes while
+/// they are collected drops what was, and they are told after its answer.
+#[test]
+fn the_experts_are_told_between_answers_while_somebody_looks() {
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    let (layers, experts) = (config.layers.len(), config.moe.experts);
+    let mut model = host(&tiny);
+    let board = Arc::default();
+    let mut teller = telling(&board);
+    let mut desk = Desk {
+        model: &mut model,
+        idle: Idle::default(),
+    };
+    while teller.slice(&mut desk) {}
+    let none = vec![0; layers];
+    let some = vec![1_000_000; layers];
+    let all = vec![experts; layers];
+    assert_eq!(told(&board), (1, all.clone(), none));
+
+    let answers = |teller: &mut Teller, desk: &mut Desk| {
+        let (job, _events) = job();
+        let conversation = &mut Conversation::new(desk.model, None, None);
+        let idle = &mut desk.idle;
+        let answered = answer(
+            job,
+            desk.model,
+            conversation,
+            idle,
+            &TOKENIZER,
+            CONTEXT,
+            None,
+        );
+        let _ = desk.model.take_picks();
+        teller.board.record((&answered).into());
+    };
+    answers(&mut teller, &mut desk);
+    // The slice that tells the memory, then the one that asks the model where its experts are.
+    let _ = board.stats();
+    assert!(teller.slice(&mut desk) && teller.slice(&mut desk));
+    teller.give_way();
+    answers(&mut teller, &mut desk);
+    while teller.slice(&mut desk) {}
+    assert_eq!(told(&board), (2, all, some));
+
+    while teller.slice(&mut desk) {}
+    answers(&mut teller, &mut desk);
+    while teller.slice(&mut desk) {}
+    answers(&mut teller, &mut desk);
+    assert!(!teller.slice(&mut desk), "nobody has looked since");
 }
 
 /// A rule that reads every draft of a block, under which counts that read a draft pay.
@@ -1598,9 +1631,8 @@ fn a_waiting_job_comes_before_a_slice_and_drops_the_test() {
     idle.put(conversation, &model);
     let model = &mut model;
     let mut desk = Desk { model, idle };
-    let (sender, queue) = sync_channel(1);
     let (waiting, _events) = job();
-    sender.send(waiting).unwrap();
+    let queue = queued(vec![waiting]);
     assert!(next(&queue, &mut [&mut rest], &mut desk).is_some());
     assert!(rest.test.is_none(), "the test dropped");
     assert_eq!(rest.breaker, before, "the breaker not told");
@@ -1895,13 +1927,9 @@ fn serving_with_a_drafter_at_rest_answers_as_without_one() {
     let (jobs, answers): (Vec<Job>, Vec<_>) = (prompts.iter())
         .map(|prompt| asking(prompt.clone(), 4))
         .unzip();
-    let (sender, queue) = sync_channel(jobs.len());
-    for job in jobs {
-        sender.send(job).unwrap();
-    }
-    drop(sender);
+    let queue = queued(jobs);
     let drafts = Some((&drafter, drafting, Some(out)));
-    let mut told = 0;
+    let board = Arc::default();
     serve(
         queue,
         &mut model,
@@ -1911,11 +1939,9 @@ fn serving_with_a_drafter_at_rest_answers_as_without_one() {
         None,
         drafts,
         None,
-        |_, _| {
-            told += 1;
-        },
+        telling(&board),
     );
-    assert_eq!(told, 2, "each job answered");
+    assert_eq!(recent(&board).len(), 2, "each job answered");
     for (prompt, events) in prompts.into_iter().zip(answers) {
         let plain = alone(&mut model, prompt, 4);
         assert_eq!(apart(sent(events)).0, apart(plain).0);
@@ -1934,15 +1960,15 @@ fn serving_runs_a_test_between_jobs_until_the_drafter_is_back() {
     let mut out = breaker("1:1:64", PAYING);
     assert_eq!(out.answered(UNREAD, JUDGED), Some(Due::Leave));
     // A queue without room hands a job over only to an engine that waits for one, its test ended.
-    let (sender, queue) = sync_channel(0);
-    let (told, counts) = channel();
-    let read = thread::scope(|scope| {
-        let jobs = scope.spawn(move || {
+    let (entry, queue) = queue(0);
+    let board = Arc::default();
+    thread::scope(|scope| {
+        let clients = scope.spawn(move || {
             let prompt: Vec<TokenId> = (2..7).map(TokenId).collect();
             [20, 2].map(|most| {
-                let (mut job, _events) = asking(prompt.clone(), most);
+                let (mut job, events) = asking(prompt.clone(), most);
                 let mut tries = 0;
-                while let Err(TrySendError::Full(back)) = sender.try_send(job) {
+                while let Err(TrySendError::Full(back)) = entry.offer(job) {
                     job = back;
                     tries += 1;
                     assert!(
@@ -1951,7 +1977,7 @@ fn serving_runs_a_test_between_jobs_until_the_drafter_is_back() {
                     );
                     thread::sleep(Duration::from_millis(1));
                 }
-                counts.recv().unwrap()
+                events
             })
         });
         let drafts = Some((&drafter, drafting, Some(out)));
@@ -1964,12 +1990,14 @@ fn serving_runs_a_test_between_jobs_until_the_drafter_is_back() {
             None,
             drafts,
             None,
-            |answered, _| {
-                told.send(answered.drafted).unwrap();
-            },
+            telling(&board),
         );
-        jobs.join().unwrap()
+        // The clients stay until each answer has ended.
+        let _events = clients.join().unwrap();
     });
-    assert_eq!(read[0], TokenCount(0), "drafts read at rest");
-    assert!(read[1] > TokenCount(0), "drafts read again: {read:?}");
+    let read: Vec<_> = (recent(&board).iter())
+        .map(|answer| answer["drafted"].as_u64().unwrap())
+        .collect();
+    assert_eq!(read[0], 0, "drafts read at rest");
+    assert!(read[1] > 0, "drafts read again: {read:?}");
 }

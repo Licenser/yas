@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::sync::mpsc::{Receiver, TryRecvError};
+use super::queue::Queue;
 
 /// A kind of work for between answers, done `on` what the engine holds, a slice at a time.
 pub(super) trait Work<On: ?Sized> {
@@ -30,20 +30,21 @@ impl<On: ?Sized, W: Work<On>> Work<On> for Option<W> {
 
 /// The next job of `queue`, `None` once every handle on the engine has gone. While no job waits,
 /// `works` run `on` what the engine holds: each slice is of the first of them that has one left,
-/// and once none has, the engine waits for a job. All of them give way to the job.
+/// and once none has, the engine waits for a job or a look. All of them give way to the job.
 pub(super) fn next<Job, On: ?Sized>(
-    queue: &Receiver<Job>,
+    queue: &Queue<Job>,
     works: &mut [&mut dyn Work<On>],
     on: &mut On,
 ) -> Option<Job> {
     let job = loop {
-        match queue.try_recv() {
-            Ok(job) => break job,
-            Err(TryRecvError::Disconnected) => return None,
-            Err(TryRecvError::Empty) => {}
+        if let Some(job) = queue.waiting().ok()? {
+            break job;
         }
-        if !works.iter_mut().any(|work| work.slice(on)) {
-            break queue.recv().ok()?;
+        if works.iter_mut().any(|work| work.slice(on)) {
+            continue;
+        }
+        if let Some(job) = queue.wait().ok()? {
+            break job;
         }
     };
     for work in works {

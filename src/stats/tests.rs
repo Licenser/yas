@@ -1,7 +1,7 @@
 use super::fixture::placement;
 use super::{
     Board, GpuMemory, Heat, Measured, PartsPerMillion, Placement, RECENT, Stretch, Telling,
-    UnixMillis, field,
+    UnixMillis, Wanted, field,
 };
 use crate::experts::{ExpertId, PlaceId};
 use crate::gpu::Bytes;
@@ -179,6 +179,32 @@ fn the_gpus_memory_is_what_was_told_last() {
     board.gpus(vec![gpu(5)]);
     let expected = json!([{"ordinal": 1, "name": "a GPU", "used_bytes": 5, "total_bytes": 8}]);
     assert_eq!(said(&board)["gpus"], expected);
+}
+
+/// The board wants to be told of all it shows after the load, so that the first to look finds it,
+/// and then only of what somebody has looked at and an answer has changed since, in either order.
+#[test]
+fn the_board_wants_what_is_looked_at_and_has_changed() {
+    let board = Board::new();
+    assert_eq!(board.wanted(), Some(Wanted::Memory));
+    board.gpus(Vec::new());
+    assert_eq!(board.wanted(), Some(Wanted::Experts));
+    board.placement(placement());
+    assert_eq!(board.wanted(), None);
+
+    board.record(answer());
+    assert_eq!(board.wanted(), None, "an answer nobody looks at");
+    let _ = board.experts(None);
+    assert_eq!(board.wanted(), Some(Wanted::Experts));
+    board.placement(placement());
+    let _ = board.stats();
+    assert_eq!(board.wanted(), Some(Wanted::Memory));
+    board.gpus(Vec::new());
+
+    let (_, _) = (board.stats(), board.experts(None));
+    assert_eq!(board.wanted(), None, "nothing has changed");
+    board.record(answer());
+    assert_eq!(board.wanted(), Some(Wanted::Memory));
 }
 
 /// A memory figure is read from its line of a `/proc` file, in bytes; a file without the line,

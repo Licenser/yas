@@ -2,11 +2,15 @@
 
 mod between;
 mod learned;
+mod queue;
 mod rest;
+mod teller;
 #[cfg(test)]
 mod tests;
 
 pub use learned::{Learned, LearnedError};
+pub use queue::Queue;
+pub use teller::Teller;
 
 use crate::calls::{Call, CallLog};
 use crate::deepseek41::model::draft::{Breaker, DraftCounts, Drafter, Drafting};
@@ -20,15 +24,16 @@ use crate::openai::{
 use crate::payoff::{Chooser, Phase, Rule};
 use crate::prompt::{PromptError, Prompter};
 use crate::qwen4;
-use crate::stats::Board;
+use crate::stats::{Board, Experts, Heat, Stats};
 use crate::tokenizer::Tokenizer;
 use crate::tokens::{Position, TokenCount, TokenId};
 use between::{Work, next};
+use queue::{Entry, queue};
 use rest::Rest;
 use std::mem;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::TrySendError;
 use std::time::{Instant, SystemTime};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -121,7 +126,7 @@ pub enum SubmitError {
 pub struct Engine {
     model: ModelId,
     prompter: Prompter,
-    jobs: SyncSender<Job>,
+    jobs: Entry<Job>,
     board: Arc<Board>,
 }
 
@@ -129,8 +134,8 @@ impl Engine {
     /// A handle on the engine serving `model`, whose conversations `prompter` turns into tokens,
     /// and the queue the engine thread takes jobs from.
     #[must_use]
-    pub fn new(model: ModelId, prompter: Prompter, depth: QueueDepth) -> (Self, Receiver<Job>) {
-        let (jobs, queue) = sync_channel(depth.0);
+    pub fn new(model: ModelId, prompter: Prompter, depth: QueueDepth) -> (Self, Queue<Job>) {
+        let (jobs, queue) = queue(depth.0);
         let engine = Self {
             model,
             prompter,
@@ -163,6 +168,31 @@ impl Engine {
         &self.board
     }
 
+    /// What the engine has counted and measured, the GPUs' memory as of the last answer once it has
+    /// had a moment to look.
+    #[must_use]
+    pub fn stats(&self) -> Stats {
+        let stats = self.board.stats();
+        self.looked();
+        stats
+    }
+
+    /// Where the engine's experts are and how hot, hottest first by `heat`, as of the last answer
+    /// once it has had a moment to look.
+    #[must_use]
+    pub fn experts(&self, heat: Option<Heat>) -> Experts {
+        let experts = self.board.experts(heat);
+        self.looked();
+        experts
+    }
+
+    /// Wakes the engine where somebody looks at what has changed since it told.
+    fn looked(&self) {
+        if self.board.wanted().is_some() {
+            self.jobs.wake();
+        }
+    }
+
     /// Turns `request` into a job and queues it without waiting, and returns the receiver for its
     /// events. The board counts the job as taken, or as turned away by a full queue.
     ///
@@ -191,7 +221,7 @@ impl Engine {
             users: prompt.users,
             reply: Reply(reply),
         };
-        match self.jobs.try_send(job) {
+        match self.jobs.offer(job) {
             Ok(()) => {
                 self.board.asked();
                 Ok(events)
@@ -877,15 +907,15 @@ struct Desk<'m, 'g, 'd, 'a> {
 /// conversations `holding` says; `learned` learns each answer's picks, `log` gets a line for each
 /// answer, `drafts` hold a drafter, what decodes a new conversation with its drafts and the
 /// breaker that rests it, for a model that decodes with drafts, `own` the rule of the drafts of the
-/// model's own next-token layer, and `watch` is told what each answer came to, with the model as
-/// the answer left it. While no job waits it does the work between answers, in the order of its
-/// list: it learns the picks, and while the drafter rests tests it over the last conversation.
+/// model's own next-token layer, and `teller` the board that counts what each answer came to.
+/// While no job waits it does the work between answers, in the order of its list: it learns the
+/// picks, tells the board what somebody looks at, and tests a drafter that rests.
 #[expect(
     clippy::too_many_arguments,
     reason = "the jobs and the model, then what answers are read, learned, logged and drafted with"
 )]
 pub fn serve(
-    queue: Receiver<Job>,
+    queue: Queue<Job>,
     model: &mut Model,
     tokenizer: &Tokenizer,
     holding: Holding,
@@ -893,7 +923,7 @@ pub fn serve(
     log: Option<CallLog>,
     drafts: Option<(&Drafter, Drafting, Option<Breaker>)>,
     own: Option<Rule>,
-    mut watch: impl FnMut(&Answered, &Model),
+    mut teller: Teller,
 ) {
     // DeepSeek's model alone decodes with drafts.
     let drafts = drafts.filter(|_| matches!(model, Model::DeepSeek(_)));
@@ -906,7 +936,7 @@ pub fn serve(
     let idle = Idle::new(holding.saved);
     let mut desk = Desk { model, idle };
     loop {
-        let works: &mut [&mut dyn Work<Desk>] = &mut [&mut learned, &mut rest];
+        let works: &mut [&mut dyn Work<Desk>] = &mut [&mut learned, &mut teller, &mut rest];
         let Some(mut job) = next(&queue, works, &mut desk) else {
             break;
         };
@@ -942,7 +972,7 @@ pub fn serve(
             });
         }
         idle.put(conversation, model);
-        watch(&answered, model);
+        teller.board.record((&answered).into());
     }
     // The last answer's picks are learned, and the files written, before serving ends.
     learned.slice(&mut desk);

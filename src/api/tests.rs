@@ -1,6 +1,6 @@
 use super::{ApiKey, LONGEST_WARNED, Load, MOST_WARNED, router};
 use crate::chat::ChatTemplate;
-use crate::engine::{Engine, Event, Job, QueueDepth};
+use crate::engine::{Engine, Event, Job, Queue, QueueDepth};
 use crate::gpu::Bytes;
 use crate::markdown::to_html;
 use crate::openai::{
@@ -36,7 +36,7 @@ const TEMPLATE: &str = "{{ bos_token }}\
 {% for m in messages %}{{ m.content }}{% endfor %}";
 
 /// An engine handle for a model that reads `context` tokens.
-fn handle(context: u32, depth: usize) -> (Engine, mpsc::Receiver<Job>) {
+fn handle(context: u32, depth: usize) -> (Engine, Queue<Job>) {
     let template = ChatTemplate::new(TEMPLATE.into(), "<｜begin▁of▁sentence｜>", "").unwrap();
     let prompter = Prompter::new(template, Arc::new(tokenizer()), TokenCount(context));
     Engine::new(ModelId(MODEL.into()), prompter, QueueDepth(depth))
@@ -76,13 +76,13 @@ fn engine(
     let (engine, jobs) = handle(1000, 8);
     let (seen, requests) = mpsc::channel();
     thread::spawn(move || {
-        for Job {
+        while let Some(Job {
             request,
             text,
             prompt,
             reply,
             ..
-        } in jobs
+        }) = jobs.recv()
         {
             seen.send((request, text, prompt)).unwrap();
             for event in &events {
@@ -618,6 +618,26 @@ async fn experts_are_given_by_the_heat_asked_for() {
     }
 }
 
+/// A look at the stats or the experts wakes an engine without a job to tell them anew, unless it
+/// has told them as they are.
+#[tokio::test]
+async fn a_look_wakes_an_engine_only_for_what_it_has_not_told() {
+    for told in [false, true] {
+        for look in [stats(), experts("")] {
+            let (engine, jobs) = handle(1000, 1);
+            if told {
+                engine.board().gpus(Vec::new());
+                engine.board().placement(placement());
+            }
+            assert!(jobs.waiting().unwrap().is_none());
+            let (status, _) = call(router(Some(loaded(engine)), None), look).await;
+            assert_eq!(status, StatusCode::OK);
+            // With the engine's handle gone a queue without a look ends.
+            assert_eq!(jobs.wait().is_err(), told);
+        }
+    }
+}
+
 #[tokio::test]
 async fn experts_by_an_unknown_heat_are_a_bad_request() {
     let (engine, _jobs) = handle(1000, 1);
@@ -756,7 +776,7 @@ async fn engine_learns_when_a_streaming_client_goes() {
         .oneshot(chat(&json!({"stream": true})))
         .await
         .unwrap();
-    let job = jobs.try_recv().unwrap();
+    let job = jobs.recv().unwrap();
     assert!(job.reply.send(Event::Text("Hel".into())));
     drop(response);
     assert!(!job.reply.send(Event::Text("lo".into())));

@@ -130,7 +130,7 @@ fn run_after(read: usize, extra: &Value, script: &[u32], context: u32, listening
         logits
     };
     let answered = answer(
-        jobs.try_recv().unwrap(),
+        jobs.recv().unwrap(),
         count(read),
         &TOKENIZER,
         TokenCount(context),

@@ -208,7 +208,7 @@ async fn chat_completions(State(api): State<Arc<Api>>, body: Bytes) -> Result<Re
 
 /// What the engine has counted and measured of its answers.
 async fn stats(State(api): State<Arc<Api>>) -> Result<Json<Stats>, ApiError> {
-    Ok(Json(api.engine()?.board().stats()))
+    Ok(Json(api.engine()?.stats()))
 }
 
 /// How far the model's load has come.
@@ -230,7 +230,7 @@ async fn experts(
     asked: Result<Query<Asked>, QueryRejection>,
 ) -> Result<Json<Experts>, ApiError> {
     let Query(Asked { heat }) = asked.map_err(|err| ApiError::BadRequest(err.body_text()))?;
-    Ok(Json(api.engine()?.board().experts(heat)))
+    Ok(Json(api.engine()?.experts(heat)))
 }
 
 /// A markdown text to translate.

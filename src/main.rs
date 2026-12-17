@@ -19,7 +19,9 @@ use yas::deepseek41::model::draft::{
     Breaker, DraftError, Drafter, Drafting, Kind, Verify, vocabulary,
 };
 use yas::deepseek41::model::{Model as DeepSeek, PASS, gpu_context};
-use yas::engine::{self, Engine, Holding, Job, Learned, LearnedError, QueueDepth, Slots};
+use yas::engine::{
+    self, Engine, Holding, Job, Learned, LearnedError, Queue, QueueDepth, Slots, Teller,
+};
 use yas::experts::ExpertBonus;
 use yas::experts::profile::{Profile, ProfileError};
 use yas::gguf::{Absent, Gguf, GgufError, Metadata, MetadataError};
@@ -32,7 +34,7 @@ use yas::progress::{LoadProgress, Phase};
 use yas::prompt::{Prompter, PrompterError};
 use yas::qwen4;
 use yas::server::{self, ServeError};
-use yas::stats::{Board, GpuMemory, Placement};
+use yas::stats::Board;
 use yas::tensors::TensorError;
 use yas::threads::{self, ThreadsError};
 use yas::tokenizer::{Tokenizer, TokenizerError};
@@ -393,7 +395,7 @@ impl Loading {
     /// tells `loaded` how that went, then answers the jobs of `queue` while it holds `alive`.
     fn run(
         self,
-        queue: Receiver<Job>,
+        queue: Queue<Job>,
         loaded: &SyncSender<Result<TokenCount, StartError>>,
         alive: oneshot::Sender<()>,
     ) {
@@ -468,12 +470,7 @@ impl Loading {
                 if let Model::DeepSeek(model) = &mut model {
                     model.steer(self.bonus);
                 }
-                let board = self.board;
-                let place = |model: &Model| {
-                    board.gpus(memory(&gpus));
-                    board.placement(Placement::of(model, &gpus));
-                };
-                place(&model);
+                let teller = Teller::new(self.board, &gpus);
                 let holding = Holding {
                     context,
                     slots: self.slots,
@@ -488,10 +485,7 @@ impl Loading {
                     self.log,
                     drafts,
                     self.own_drafts,
-                    |answered, model| {
-                        board.record(answered.into());
-                        place(model);
-                    },
+                    teller,
                 );
             }
             Err(err) => {
@@ -582,12 +576,6 @@ fn drafts(cli: &Cli) -> impl Fn(&Path) -> Result<Drafts, StartError> {
             breaker,
         })
     }
-}
-
-/// The memory of each of `gpus` as it stands, of those that tell it.
-fn memory(gpus: &[Gpu]) -> Vec<GpuMemory> {
-    let told = gpus.iter().map(GpuMemory::of);
-    told.filter_map(Result::ok).collect()
 }
 
 /// Completes on Ctrl-C, or once the model of `loading` failed to load or its engine thread has
