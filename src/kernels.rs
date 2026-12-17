@@ -1,5 +1,6 @@
 //! The kernels in each architecture's compiled modules, as the build script finds them there.
 
+use cudarc::driver::sys::CUfunction_attribute;
 use cudarc::driver::{CudaContext, CudaFunction, CudaModule, DriverError};
 use cudarc::nvrtc::Ptx;
 use std::ffi::CStr;
@@ -13,7 +14,14 @@ pub struct Module(&'static [u8]);
 #[derive(Clone, Copy)]
 pub struct Entry {
     module: &'static Module,
+    name: &'static CStr,
+}
+
+/// A kernel loaded onto a GPU, with its name for traces.
+#[derive(Clone, Debug)]
+pub(crate) struct Kernel {
     pub(crate) name: &'static CStr,
+    pub(crate) function: CudaFunction,
 }
 
 include!(concat!(env!("OUT_DIR"), "/kernels.rs"));
@@ -46,5 +54,44 @@ impl Loader {
             module
         };
         module.load_function(&entry.name.to_string_lossy())
+    }
+
+    /// [`Loader::function`] of a kernel launched with up to `bytes` of shared memory a block.
+    pub(crate) fn function_sharing(
+        &self,
+        entry: Entry,
+        bytes: u32,
+    ) -> Result<CudaFunction, DriverError> {
+        let function = self.function(entry)?;
+        function.set_attribute(
+            CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+            bytes.cast_signed(),
+        )?;
+        Ok(function)
+    }
+
+    /// [`Loader::function`] with its name.
+    pub(crate) fn kernel(&self, entry: Entry) -> Result<Kernel, DriverError> {
+        Ok(Kernel {
+            name: entry.name,
+            function: self.function(entry)?,
+        })
+    }
+
+    /// [`Loader::function_sharing`] with its name.
+    pub(crate) fn kernel_sharing(&self, entry: Entry, bytes: u32) -> Result<Kernel, DriverError> {
+        Ok(Kernel {
+            name: entry.name,
+            function: self.function_sharing(entry, bytes)?,
+        })
+    }
+
+    /// The modules loaded so far.
+    pub(crate) fn modules(&self) -> Vec<Arc<CudaModule>> {
+        let loaded = self.loaded.lock().unwrap_or_else(PoisonError::into_inner);
+        loaded
+            .iter()
+            .map(|(_, module)| Arc::clone(module))
+            .collect()
     }
 }

@@ -1,8 +1,9 @@
 use super::{
-    Architecture, Buffer, Bytes, CopyMemory, FEW_TOKENS, Gpu, GpuError, GpuMatrix, HALF_GEMM_FROM,
-    INLINE_FILLED, INLINE_PIECE, MATRIX_ALIGN, MOST_MATRICES, SPAN_ALIGN, STAGE, Timing, TokenRows,
-    Tokens, int8_row_bytes, monotonic_ns, retrying,
+    Architecture, Buffer, Bytes, CopyMemory, FEW_TOKENS, Gpu, GpuError, GpuMatrix, INLINE_FILLED,
+    INLINE_PIECE, MATRIX_ALIGN, MOST_MATRICES, SPAN_ALIGN, STAGE, Timing, TokenRows, Tokens,
+    int8_row_bytes, monotonic_ns, retrying,
 };
+use crate::backend::{Grouped, Levels, Many};
 use crate::deepseek41::fixture::Reference;
 use crate::gguf::GgmlType;
 use crate::matrix::{Matrix, Region};
@@ -132,9 +133,8 @@ fn rounded_to_int8(x: &[f32]) -> Vec<f32> {
 /// type in int8.
 fn off_from_decoded(gpu: &Gpu, matrix: &Matrix, x: &[f32], got: &[f32]) -> Option<String> {
     let (rows, cols) = (matrix.rows(), matrix.cols());
-    let tokens = x.len() / cols;
     let rounded;
-    let x = if gpu.multiplies_in_int8(matrix.kind(), tokens, cols) {
+    let x = if gpu.multiplies_in_int8(matrix.kind(), cols) {
         rounded = rounded_to_int8(x);
         &rounded
     } else {
@@ -331,7 +331,7 @@ fn chunks_of_every_int8_type_are_the_decoded_dot_products() {
     for gpu in GPUS.iter() {
         for (kind, tokens) in kinds.into_iter().flat_map(|kind| [(kind, 20), (kind, 130)]) {
             assert!(
-                gpu.multiplies_in_int8(kind, tokens, 256),
+                gpu.multiplies_in_int8(kind, 256),
                 "{kind:?} in int8 on {gpu:?}"
             );
             let (rows, cols) = (130, 256);
@@ -421,7 +421,7 @@ fn single_tokens_of_every_int8_type_are_int8_dot_products() {
     for gpu in GPUS.iter() {
         for (kind, (rows, cols)) in kinds.into_iter().flat_map(|k| shapes.map(|s| (k, s))) {
             assert!(
-                gpu.multiplies_in_int8(kind, 1, cols),
+                gpu.multiplies_in_int8(kind, cols),
                 "{kind:?} in int8 on {gpu:?}"
             );
             let bytes = drawn(kind, rows, cols, &mut rng);
@@ -1092,12 +1092,20 @@ fn half_products_of_listed_rows_are_those_of_the_rows_gathered() {
     assert_eq!(products(&x, Some(&listed)), products(&gathered, None));
 }
 
+/// Tokens from which the GPU decodes a matrix to f16 once.
+fn decoded_from() -> usize {
+    match GPU.levels_of(GgmlType::Q8_0).unwrap().many {
+        Many::Decoded { from, .. } => from,
+        Many::Tiles => panic!("a GPU that decodes matrices once"),
+    }
+}
+
 /// Many tokens of the types decoded to f16 once give the dot products of the decoded rows and the
 /// tokens, both rounded to f16, within f32 rounding, for tiles of rows and tokens cut short.
 #[test]
 fn many_tokens_multiply_the_matrix_decoded_to_f16() {
     let mut rng = StdRng::seed_from_u64(15);
-    let (rows, cols, tokens) = (130, 256, HALF_GEMM_FROM + 6);
+    let (rows, cols, tokens) = (130, 256, decoded_from() + 6);
     let to_half = |v: &f32| f64::from(f16::from_f32(*v).to_f32());
     let roundings = f64::from(u32::try_from(cols + 2).unwrap()) * f64::from(f32::EPSILON);
     for kind in [
@@ -1116,7 +1124,7 @@ fn many_tokens_multiply_the_matrix_decoded_to_f16() {
         for r in 0..rows {
             matrix.row(r, &mut row);
             // Every 16th token, and those of the last tile.
-            for t in (0..tokens).filter(|t| t % 16 == 0 || *t >= HALF_GEMM_FROM) {
+            for t in (0..tokens).filter(|t| t % 16 == 0 || *t >= decoded_from()) {
                 let token = &x[t * cols..(t + 1) * cols];
                 let terms = row.iter().zip(token).map(|(w, v)| to_half(w) * to_half(v));
                 let (want, magnitude) =
@@ -1136,7 +1144,7 @@ fn many_tokens_multiply_the_matrix_decoded_to_f16() {
 #[test]
 fn tokens_given_in_f16_multiply_as_their_floats() {
     let mut rng = StdRng::seed_from_u64(16);
-    let (rows, cols, tokens) = (130, 256, HALF_GEMM_FROM + 6);
+    let (rows, cols, tokens) = (130, 256, decoded_from() + 6);
     let bytes = drawn(GgmlType::Q8_0, rows, cols, &mut rng);
     let matrix = Matrix::new(GgmlType::Q8_0, &[cols as u64, rows as u64], &bytes).unwrap();
     let weights = GPU.matrix(&matrix).unwrap();
@@ -1254,7 +1262,12 @@ fn grouped_products_are_each_matrixs_own(gpu: &Gpu, rng: &mut StdRng) {
     let got = gpu.download(&out).unwrap();
     for (matrix, &(first, count)) in matrices.iter().zip(&spans) {
         let span = &x[first * cols..(first + count) * cols];
-        if gpu.whole_kernel(matrix.kind()).is_some() {
+        let levels = gpu.levels_of(matrix.kind());
+        if let Some(Levels {
+            grouped: Grouped::Whole(_),
+            ..
+        }) = levels
+        {
             let got = &got[first * rows..(first + count) * rows];
             let off = off_from_decoded(gpu, matrix, span, got);
             assert!(

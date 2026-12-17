@@ -7,10 +7,61 @@ mod turing;
 pub(crate) use ampere::Ampere;
 pub(crate) use turing::Turing;
 
+use crate::gguf::GgmlType;
 use crate::kernels::Entry;
 
+/// How an architecture multiplies matrices of each type that holds int8 levels.
+pub(crate) trait Products {
+    /// What it runs for one type.
+    type Levels;
+
+    fn iq2_xxs(&self) -> Self::Levels;
+    fn iq2_xs(&self) -> Self::Levels;
+    fn iq1_m(&self) -> Self::Levels;
+    fn q4_k(&self) -> Self::Levels;
+    fn q5_k(&self) -> Self::Levels;
+    fn q6_k(&self) -> Self::Levels;
+    fn q8_0(&self) -> Self::Levels;
+    fn mxfp4(&self) -> Self::Levels;
+    fn iq3_xxs(&self) -> Self::Levels;
+    fn iq1_s(&self) -> Self::Levels;
+    fn iq3_s(&self) -> Self::Levels;
+    fn iq2_s(&self) -> Self::Levels;
+
+    /// What it runs for each type.
+    fn levels(&self) -> [(GgmlType, Self::Levels); 12] {
+        [
+            (GgmlType::IQ2_XXS, self.iq2_xxs()),
+            (GgmlType::IQ2_XS, self.iq2_xs()),
+            (GgmlType::IQ1_M, self.iq1_m()),
+            (GgmlType::Q4_K, self.q4_k()),
+            (GgmlType::Q5_K, self.q5_k()),
+            (GgmlType::Q6_K, self.q6_k()),
+            (GgmlType::Q8_0, self.q8_0()),
+            (GgmlType::MXFP4, self.mxfp4()),
+            (GgmlType::IQ3_XXS, self.iq3_xxs()),
+            (GgmlType::IQ1_S, self.iq1_s()),
+            (GgmlType::IQ3_S, self.iq3_s()),
+            (GgmlType::IQ2_S, self.iq2_s()),
+        ]
+    }
+}
+
 /// An architecture of GPUs, with the kernels it runs for each operation.
-pub(crate) trait Backend: Sync {
+pub(crate) trait Backend: Products<Levels = Levels> + Sync {
+    /// Products of `F32` matrices.
+    fn f32(&self) -> Floats;
+
+    /// Products of `BF16` matrices.
+    fn bf16(&self) -> Floats;
+
+    /// The kernels beside the products, for matrices of any type.
+    fn common(&self) -> Common;
+
+    /// The tokens a multiprocessor's caches keep beside a matrix: more of them multiply it sooner
+    /// with the kernels of [`Few`] than with a warp to each row.
+    fn kept_tokens(&self) -> usize;
+
     /// The kernels over rows that any model runs.
     fn rows(&self) -> Rows;
 
@@ -66,6 +117,16 @@ macro_rules! group {
             }
         }
     }};
+}
+
+group! {
+    /// The kernels of `kernels/matrix.cuh` that round and convert tokens, and gather rows.
+    Common in matrix {
+        round_to_int8,
+        sum_parts,
+        to_half,
+        gather_row_bytes,
+    }
 }
 
 group! {
@@ -188,3 +249,157 @@ pub(crate) enum IndexWide<K = Entry> {
     /// As keys of any other width.
     Scores,
 }
+
+/// The kernels that multiply matrices of one type of floats.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Floats<K = Entry> {
+    /// Any tokens, a warp a row.
+    pub(crate) rows: K,
+    /// Many tokens in tiles, each block reusing its tokens and rows from shared memory.
+    pub(crate) tiled: K,
+}
+
+impl Floats {
+    /// The kernels with what `load` makes of each.
+    pub(crate) fn load<L, E>(self, load: impl Fn(Entry) -> Result<L, E>) -> Result<Floats<L>, E> {
+        Ok(Floats {
+            rows: load(self.rows)?,
+            tiled: load(self.tiled)?,
+        })
+    }
+}
+
+/// How a GPU multiplies matrices of one type of int8 levels.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Levels<K = Entry> {
+    pub(crate) int8: Int8<K>,
+    pub(crate) many: Many<K>,
+    pub(crate) grouped: Grouped<K>,
+    pub(crate) few: Few<K>,
+}
+
+/// The kernels every architecture has for a type of int8 levels: those on the tensor cores in
+/// tiles of 128 tokens and of 32, and those of a single token and a few, a warp a row.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Int8<K = Entry> {
+    /// Any tokens in f32, for columns the int8 kernels do not take.
+    pub(crate) floats: K,
+    /// Tiles of 128 tokens, and of 32.
+    pub(crate) wide: K,
+    pub(crate) narrow: K,
+    /// The same over several matrices that read a span of tokens each.
+    pub(crate) grouped_wide: K,
+    pub(crate) grouped: K,
+    /// A single token.
+    pub(crate) single: K,
+    /// Up to 8 tokens.
+    pub(crate) few: K,
+    /// Several matrices that read a token each, or a row of each of up to 8 tokens.
+    pub(crate) grouped_single: K,
+    pub(crate) grouped_few: K,
+    /// Several matrices that read a span of up to 8 tokens each.
+    pub(crate) spans_few: K,
+    /// Matrices picked from a table on the GPU, a token each.
+    pub(crate) picked: K,
+    /// Matrices of any rows that read one token, or up to 8.
+    pub(crate) one_row: K,
+    pub(crate) one_row_few: K,
+}
+
+impl Int8 {
+    /// The kernels with what `load` makes of each.
+    pub(crate) fn load<L, E>(self, load: impl Fn(Entry) -> Result<L, E>) -> Result<Int8<L>, E> {
+        Ok(Int8 {
+            floats: load(self.floats)?,
+            wide: load(self.wide)?,
+            narrow: load(self.narrow)?,
+            grouped_wide: load(self.grouped_wide)?,
+            grouped: load(self.grouped)?,
+            single: load(self.single)?,
+            few: load(self.few)?,
+            grouped_single: load(self.grouped_single)?,
+            grouped_few: load(self.grouped_few)?,
+            spans_few: load(self.spans_few)?,
+            picked: load(self.picked)?,
+            one_row: load(self.one_row)?,
+            one_row_few: load(self.one_row_few)?,
+        })
+    }
+}
+
+/// How a GPU multiplies many tokens with one matrix.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Many<K = Entry> {
+    /// From `from` tokens on, `decode` writes the matrix in f16 once and `multiply` takes that on
+    /// the tensor cores.
+    Decoded { decode: K, multiply: K, from: usize },
+    /// In the tiles of [`Int8`], which decode the matrix for each tile of tokens.
+    Tiles,
+}
+
+/// How a GPU multiplies spans of several tokens with many matrices at once.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Grouped<K = Entry> {
+    /// In int8, a whole block of the matrix at a time.
+    Whole(K),
+    /// In f16, in tiles of 32 tokens and of 128.
+    Halves { narrow: K, wide: K },
+    /// In the tiles of [`Int8`].
+    Tiles,
+}
+
+/// How a GPU multiplies a few tokens with many matrices at once.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Few<K = Entry> {
+    /// The rows of all matrices spread over the multiprocessors, a warp to one, with up to 8 tokens.
+    Row(K),
+    /// The rows of all matrices spread over the multiprocessors, a warp to several, with up to 4
+    /// tokens.
+    Rows {
+        /// Two, for the floats of the single-token kernels.
+        two: K,
+        /// Eight that each read one token, for the same floats where a row ends in a few chunks.
+        eight: K,
+        /// Eight, for the floats of [`Grouped::Whole`].
+        whole: K,
+    },
+    /// A block to each matrix's rows, with the kernels of [`Int8`].
+    Apart,
+}
+
+/// The [`Floats`] of `$kind` in the module `$matrix`.
+macro_rules! floats {
+    ($matrix:ident, $kind:ident) => {
+        pastey::paste! {
+            crate::backend::Floats {
+                rows: $matrix::[<MATRIX_ $kind>],
+                tiled: $matrix::[<TILED_ $kind>],
+            }
+        }
+    };
+}
+use floats;
+
+/// The [`Int8`] kernels of `$kind` in the module `$matrix`.
+macro_rules! int8 {
+    ($matrix:ident, $kind:ident) => {
+        pastey::paste! {
+            crate::backend::Int8 {
+                floats: $matrix::[<MATRIX_ $kind>],
+                wide: $matrix::[<INT8_ $kind>],
+                narrow: $matrix::[<INT8_ $kind _32>],
+                grouped_wide: $matrix::[<INT8_GROUPED_ $kind _128>],
+                grouped: $matrix::[<INT8_GROUPED_ $kind>],
+                single: $matrix::[<INT8_ $kind _1>],
+                few: $matrix::[<INT8_ $kind _8>],
+                grouped_single: $matrix::[<INT8_GROUPED_ $kind _1>],
+                grouped_few: $matrix::[<INT8_GROUPED_ $kind _8>],
+                spans_few: $matrix::[<INT8_SPANS_ $kind _8>],
+                picked: $matrix::[<INT8_PICKED_ $kind _1>],
+                one_row: $matrix::[<INT8_ONE_ROW_ $kind _1>],
+                one_row_few: $matrix::[<INT8_ONE_ROW_ $kind _8>],
+            }
+        }
+    };
+}
+use int8;
