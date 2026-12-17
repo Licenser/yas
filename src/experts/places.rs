@@ -329,9 +329,9 @@ impl<'a> Places<'a> {
         for (plan, seated) in placing.before {
             state.seat(seated, &mut plan.read(readers)?);
         }
-        let held = state.cards.iter().enumerate().map(|(c, card)| {
+        let held = state.cards.iter().map(|card| {
             let experts = state.experts().filter(|&expert| card.holds(expert));
-            format!("{} on GPU {c}", experts.count())
+            format!("{} on GPU {}", experts.count(), card.gpu.ordinal())
         });
         let held: Vec<String> = held.collect();
         if !held.is_empty() {
