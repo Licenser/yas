@@ -341,7 +341,7 @@ impl Case {
 }
 
 /// The largest distance between neighbouring e4m3 values in a block whose largest magnitude is
-/// `amax`, around `value`.
+/// `amax` before it is rounded, around `value`.
 fn e4m3_step(value: f32, amax: f32) -> f32 {
     let scale = 2.0_f32.powf((amax.max(1e-4) / 448.0).log2().ceil());
     (value.abs() / 8.0).max(scale / 512.0) * 1.001
@@ -477,11 +477,13 @@ proptest! {
         let kernels = kernels_of(architecture);
         for split in [case.model_split(), split].map(Some) {
             let got = case.on_gpu(kernels, false, split);
-            assert_close(&got, &case.on_host(false), 1e-5, "attended");
+            let exact = case.on_host(false);
+            assert_close(&got, &exact, 1e-5, "attended");
             let (got, want) = (case.on_gpu(kernels, true, split), case.on_host(true));
             let mut equal = 0;
-            for (got, want) in got.as_chunks::<32>().0.iter().zip(want.as_chunks::<32>().0) {
-                let amax = want.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+            let blocks = got.as_chunks::<32>().0.iter().zip(want.as_chunks::<32>().0);
+            for ((got, want), exact) in blocks.zip(exact.as_chunks::<32>().0) {
+                let amax = exact.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
                 for (g, w) in got.iter().zip(want) {
                     prop_assert!((g - w).abs() <= e4m3_step(*w, amax), "{g} against {w}");
                     equal += usize::from(g.to_bits() == w.to_bits());
