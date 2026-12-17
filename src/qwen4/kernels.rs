@@ -376,6 +376,7 @@ impl<'g> Kernels<'g> {
             | WeightType::IQ2_XXS
             | WeightType::IQ2_XS
             | WeightType::IQ1_M
+            | WeightType::Q2_K
             | WeightType::MXFP4
             | WeightType::IQ3_XXS
             | WeightType::IQ1_S
@@ -761,6 +762,7 @@ impl<'g> Kernels<'g> {
             | WeightType::IQ2_XXS
             | WeightType::IQ2_XS
             | WeightType::IQ1_M
+            | WeightType::Q2_K
             | WeightType::MXFP4
             | WeightType::IQ3_XXS
             | WeightType::IQ1_S

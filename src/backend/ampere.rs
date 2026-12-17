@@ -65,6 +65,13 @@ impl Backend for Ampere {
                 Grouped::Whole(matrix::INT8_WHOLE_IQ1_M),
                 rows_spread!(matrix, IQ1_M, IQ1_M_TABLES)
             ),
+            WeightType::Q2_K => levels!(
+                matrix,
+                Q2_K,
+                decoded!(Q2_K),
+                Grouped::Tiles,
+                Few::Row(matrix::INT8_SPREAD_Q2_K)
+            ),
             WeightType::Q4_K => levels!(
                 matrix,
                 Q4_K,

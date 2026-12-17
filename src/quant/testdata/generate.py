@@ -28,6 +28,9 @@ def finite_scales(kind, block):
     elif kind in (T.Q4_K, T.Q5_K):
         put_f16(block, 0)
         put_f16(block, 2)
+    elif kind == T.Q2_K:
+        put_f16(block, 80)
+        put_f16(block, 82)
     elif kind == T.Q6_K:
         put_f16(block, 208)
     elif kind == T.IQ1_M:
@@ -43,7 +46,7 @@ def finite_scales(kind, block):
 
 
 out = Path(sys.argv[1])
-for kind in (T.F16, T.BF16, T.Q8_0, T.Q5_K, T.Q6_K, T.IQ2_XXS, T.IQ2_XS, T.IQ1_M, T.MXFP4, T.IQ3_XXS, T.IQ1_S, T.IQ3_S, T.IQ2_S, T.Q4_K, T.IQ4_NL):
+for kind in (T.F16, T.BF16, T.Q8_0, T.Q5_K, T.Q6_K, T.IQ2_XXS, T.IQ2_XS, T.IQ1_M, T.MXFP4, T.IQ3_XXS, T.IQ1_S, T.IQ3_S, T.IQ2_S, T.Q4_K, T.IQ4_NL, T.Q2_K):
     elements, size = GGML_QUANT_SIZES[kind]
     if elements == 1:
         values = rng.uniform(-1e3, 1e3, 256 * BLOCKS).astype(np.float32)

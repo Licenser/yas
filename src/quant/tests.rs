@@ -4,7 +4,7 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 
 /// Blocks, and the values gguf-py decodes them to, written by `testdata/generate.py`.
-const VECTORS: [(GgmlType, &[u8], &[u8]); 15] = [
+const VECTORS: [(GgmlType, &[u8], &[u8]); 16] = [
     (
         GgmlType::F16,
         include_bytes!("testdata/F16.blocks"),
@@ -69,6 +69,11 @@ const VECTORS: [(GgmlType, &[u8], &[u8]); 15] = [
         GgmlType::IQ2_S,
         include_bytes!("testdata/IQ2_S.blocks"),
         include_bytes!("testdata/IQ2_S.values"),
+    ),
+    (
+        GgmlType::Q2_K,
+        include_bytes!("testdata/Q2_K.blocks"),
+        include_bytes!("testdata/Q2_K.values"),
     ),
     (
         GgmlType::Q4_K,
@@ -159,6 +164,7 @@ fn lengths_must_match_whole_blocks() {
 /// Byte offsets of the f16 super-block scales each type multiplies all its values by.
 fn scale_offsets(kind: GgmlType) -> &'static [usize] {
     match kind {
+        GgmlType::Q2_K => &[80, 82],
         GgmlType::Q4_K | GgmlType::Q5_K => &[0, 2],
         GgmlType::Q6_K => &[208],
         _ => &[0],
@@ -189,6 +195,7 @@ fn doubled(kind: GgmlType, mut block: Vec<u8>) -> Vec<u8> {
 fn scaled_kind() -> impl Strategy<Value = (GgmlType, Vec<u8>)> {
     prop_oneof![
         Just(GgmlType::Q8_0),
+        Just(GgmlType::Q2_K),
         Just(GgmlType::Q4_K),
         Just(GgmlType::Q5_K),
         Just(GgmlType::Q6_K),

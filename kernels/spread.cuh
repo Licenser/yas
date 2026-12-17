@@ -220,12 +220,10 @@ struct NothingAhead {
     __device__ __forceinline__ static void begin(const SpreadRows&, const SpreadShape&, Ahead&) {}
 };
 
-// The integer dot products of a decoded chunk with its 64 columns of the staged row at `x`, one to each scale.
-template <int SCALES>
-__device__ __forceinline__ void spread_dots(const uint32_t (&q)[16], uint32_t x, uint32_t chunk, int (&dots)[SCALES]) {
+// The levels of the staged row at `x` in the 64 columns of `chunk`.
+__device__ __forceinline__ void spread_levels(uint32_t x, uint32_t chunk, int (&v)[16]) {
     // Neighbouring lanes' loads are swizzled onto banks of their own.
     const uint32_t first = x + (chunk << 6 | (chunk << 3 & 0x30));
-    int v[16];
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
         const int4 four = shared_at<int4>(first ^ 16 * k);
@@ -234,6 +232,11 @@ __device__ __forceinline__ void spread_dots(const uint32_t (&q)[16], uint32_t x,
         v[4 * k + 2] = four.z;
         v[4 * k + 3] = four.w;
     }
+}
+
+// The integer dot products of a decoded chunk with a token's levels `v` there, one to each scale.
+template <int SCALES>
+__device__ __forceinline__ void spread_dots(const uint32_t (&q)[16], const int (&v)[16], int (&dots)[SCALES]) {
     constexpr int EACH = 16 / SCALES;
 #pragma unroll
     for (int h = 0; h < SCALES; ++h) {
@@ -291,8 +294,9 @@ struct SpreadLanes : NothingAhead {
         }
 #pragma unroll
         for (int t = 0; t < TOKENS; ++t) {
-            int dots[Decoder::SCALES];
-            spread_dots(q, x[t], chunk, dots);
+            int v[16], dots[Decoder::SCALES];
+            spread_levels(x[t], chunk, v);
+            spread_dots(q, v, dots);
             const float2 x_scale = shared_at<float2>(x[t] + shape.cols + 8 * chunk);
 #pragma unroll
             for (int h = 0; h < Decoder::SCALES; ++h) {
@@ -371,8 +375,9 @@ struct SpreadBlocks : NothingAhead {
             const float scale = Decoder::decode(Decoder::load(w, block, part), block, part, shape.positive, q, s);
 #pragma unroll
             for (int t = 0; t < TOKENS; ++t) {
-                int dots[SCALES], halves[2] = {0, 0};
-                spread_dots(q, x[t], chunk, dots);
+                int v[16], dots[SCALES], halves[2] = {0, 0};
+                spread_levels(x[t], chunk, v);
+                spread_dots(q, v, dots);
 #pragma unroll
                 for (int h = 0; h < SCALES; ++h) {
                     halves[2 * h / SCALES] += dots[h] * s[h];
@@ -434,18 +439,22 @@ struct SpreadRow {
             now.ready = false;
 #pragma unroll
             for (int t = 0; t < TOKENS; ++t) {
-                int dots[SCALES];
-                spread_dots(now.q, x[t], chunk, dots);
+                int v[16], dots[SCALES];
+                spread_levels(x[t], chunk, v);
+                spread_dots(now.q, v, dots);
                 const uint32_t scales = x[t] + shape.cols + 8 * chunk;
                 const float2 x_scale = shared_at<float2>(scales);
-                const float2 x_sum = Levels::MINIMUMS ? shared_at<float2>(scales + shape.cols / 8) : x_scale;
+                const float2 x_sum = SUMMED<Levels> ? shared_at<float2>(scales + shape.cols / 8) : x_scale;
 #pragma unroll
                 for (int h = 0; h < SCALES; ++h) {
                     const bool low = 2 * h < SCALES;
                     sums[t] = fmaf(static_cast<float>(dots[h]) * (low ? x_scale.x : x_scale.y), now.d[h], sums[t]);
-                    if constexpr (Levels::MINIMUMS) {
+                    if constexpr (SUMMED<Levels>) {
                         sums[t] = fmaf(-(low ? x_sum.x : x_sum.y), now.m[h], sums[t]);
                     }
+                }
+                if constexpr (ADDED<Levels>) {
+                    less_minimums(v, now.m, x_scale.x, x_scale.y, sums[t]);
                 }
             }
         }
@@ -601,6 +610,7 @@ SPREAD_SINGLE(iq1_m, Iq1MSpread)
 #define SPREAD_ROW(name, Levels)                                                                                 \
     SPREAD_PRODUCTS(int8_spread_##name, NoTables<Levels>, SpreadRow<Levels>, SPREAD_MOST)
 
+SPREAD_ROW(q2_k, Q2KLevels)
 SPREAD_ROW(q4_k, Q4KLevels)
 SPREAD_ROW(q5_k, Q5KLevels)
 SPREAD_ROW(q6_k, Q6KLevels)

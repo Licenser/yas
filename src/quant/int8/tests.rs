@@ -33,6 +33,9 @@ fn scaled(kind: WeightType, mut bytes: Vec<u8>, scale: f16) -> Vec<u8> {
                 let word = word | (scale.to_bits() >> (4 * i) & 0xF) << 12;
                 block[at..at + 2].copy_from_slice(&word.to_le_bytes());
             }
+        } else if kind == WeightType::Q2_K {
+            block[80..82].copy_from_slice(&scale.to_le_bytes());
+            block[82..].copy_from_slice(&scale.to_le_bytes());
         } else if kind == WeightType::Q6_K {
             block[208..].copy_from_slice(&scale.to_le_bytes());
         } else {
@@ -103,7 +106,8 @@ proptest! {
             let mut magnitude: f64 = terms.map(f64::abs).sum();
             if kind.minimums() != Minimums::None {
                 // A level and its minimum round apart: up to 31 steps of scale and one of minimum.
-                let unit = f64::from(f16::from_le_bytes([row[0], row[1]]).to_f32()).abs();
+                let at = if kind == WeightType::Q2_K { 80 } else { 0 };
+                let unit = f64::from(f16::from_le_bytes([row[at], row[at + 1]]).to_f32()).abs();
                 magnitude += decoded(token).iter().map(|x| f64::from(x.abs())).sum::<f64>() * unit * 63.0 * 32.0;
             }
             let off = (f64::from(got) - exact).abs();

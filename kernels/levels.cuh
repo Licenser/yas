@@ -35,6 +35,15 @@ struct BlockQ4_K {
 };
 static_assert(sizeof(BlockQ4_K) == 144, "a Q4_K block is 144 bytes");
 
+// 256 values in 16 sub-blocks of 16: each one's scale and minimum, 4 bits each, and each value's 2 bits.
+struct BlockQ2_K {
+    uint8_t scales[16];
+    uint8_t qs[64];
+    __half d;
+    __half dmin;
+};
+static_assert(sizeof(BlockQ2_K) == 84, "a Q2_K block is 84 bytes");
+
 // 256 values in 16 sub-blocks of 16: each value's low 4 bits and high 2 bits, and scales.
 struct BlockQ6_K {
     uint8_t ql[128];
@@ -137,6 +146,35 @@ struct Q4KLevels {
         for (int k = 0; k < 8; ++k) {
             q[k] = static_cast<int>(lw[k] & 0x0F0F0F0Fu);
             q[8 + k] = static_cast<int>((lw[k] >> 4) & 0x0F0F0F0Fu);
+        }
+    }
+};
+
+// Q2_K's levels are 0 to 3: each 32 values take two bits of the 32 bytes that 128 of them share.
+struct Q2KLevels {
+    using Block = BlockQ2_K;
+    static constexpr int VALUES = 256;
+    static constexpr int SCALE = 16;
+    static constexpr bool MINIMUMS = true;
+    static constexpr int ROWS = 2;
+    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[4], float (&m)[4]) {
+        // Blocks are 84 bytes, so 4-aligned.
+        const uint32_t* words = reinterpret_cast<const uint32_t*>(blocks + col / 256);
+        const int part = (col % 256) / 64;
+        const uint32_t units = words[20], scales = words[part];
+        const float dd = __half2float(__ushort_as_half(static_cast<uint16_t>(units)));
+        const float dm = __half2float(__ushort_as_half(static_cast<uint16_t>(units >> 16)));
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            d[g] = dd * static_cast<float>(scales >> (8 * g) & 0xF);
+            m[g] = dm * static_cast<float>(scales >> (8 * g + 4) & 0xF);
+        }
+        const uint32_t* quarters = words + 4 + 8 * (part / 2);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint32_t four = quarters[k] >> (4 * (part % 2));
+            q[k] = static_cast<int>(four & 0x03030303u);
+            q[8 + k] = static_cast<int>(four >> 2 & 0x03030303u);
         }
     }
 };
@@ -259,6 +297,29 @@ __device__ __forceinline__ void token_levels(const uint8_t* x, const int4* stage
     }
 }
 
+// Whether a token's row holds the sums that a row's minimums multiply, one to each 32 columns.
+template <typename Levels>
+constexpr bool SUMMED = Levels::MINIMUMS && Levels::SCALE == 32;
+
+// Whether a row's minimums lie under fewer columns each, whose sums the kernels add up.
+template <typename Levels>
+constexpr bool ADDED = Levels::MINIMUMS && !SUMMED<Levels>;
+
+// Takes from `sum` the minimums `m` of 16 columns each times the sums of a token's values there: its `levels` times
+// the scales `first` and `second` of its groups of 32 columns.
+__device__ __forceinline__ void less_minimums(const int (&levels)[16], const float (&m)[4], float first, float second,
+                                              float& sum) {
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+        int total = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            total = __dp4a(levels[4 * h + k], 0x01010101, total);
+        }
+        sum = fmaf(-(static_cast<float>(total) * (h < 2 ? first : second)), m[h], sum);
+    }
+}
+
 // Adds a row's dot products with the token at the 64 columns from `col`, a scale's worth each, times both scales.
 template <typename Levels>
 __device__ __forceinline__ void add_dots(const int (&dots)[64 / Levels::SCALE], const float (&d)[64 / Levels::SCALE],
@@ -268,7 +329,7 @@ __device__ __forceinline__ void add_dots(const int (&dots)[64 / Levels::SCALE], 
     for (int h = 0; h < 64 / Levels::SCALE; ++h) {
         const int group = (col + h * Levels::SCALE) / 32;
         sum = fmaf(static_cast<float>(dots[h]) * x_scales[group], d[h], sum);
-        if constexpr (Levels::MINIMUMS) {
+        if constexpr (SUMMED<Levels>) {
             sum = fmaf(-x_sums[group], m[h], sum);
         }
     }
@@ -290,6 +351,9 @@ __device__ __forceinline__ void add_decoded(const int (&q)[16], const float (&d)
         }
     }
     add_dots<Levels>(dots, d, m, col, x_scales, x_sums, sum);
+    if constexpr (ADDED<Levels>) {
+        less_minimums(levels, m, x_scales[col / 32], x_scales[col / 32 + 1], sum);
+    }
 }
 
 // Adds the products of the row of `blocks` at the 64 columns from `col` with the token's `levels` there.

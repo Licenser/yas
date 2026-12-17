@@ -340,6 +340,29 @@ extern "C" __global__ void matrix_q5_k(const BlockQ5_K* w, const float* x, float
                 out, rows, cols, tokens);
 }
 
+// Values `v` to `v + 7` of a Q2_K block, which share a scale and a minimum.
+__device__ __forceinline__ void q2_k(const BlockQ2_K& block, int v, float (&run)[8]) {
+    const int quarter = (v % 128) / 32;
+    const uint32_t* bytes = reinterpret_cast<const uint32_t*>(block.qs + 32 * (v / 128) + v % 32);
+    const float d = __half2float(block.d) * (block.scales[v / 16] & 0xF);
+    const float m = __half2float(block.dmin) * (block.scales[v / 16] >> 4);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        run[k] = d * static_cast<int>(bytes[k / 4] >> (8 * (k % 4) + 2 * quarter) & 3) - m;
+    }
+}
+
+extern "C" __global__ void FOUR_BLOCKS matrix_q2_k(const BlockQ2_K* w, const float* x, float* out, int rows,
+                                                  int cols, int tokens) {
+    const int row = warp_row();
+    if (row >= rows) {
+        return;
+    }
+    const BlockQ2_K* blocks = w + static_cast<size_t>(row) * (cols / 256);
+    products<8>([=](int col, float (&run)[8]) { q2_k(blocks[col / 256], col % 256, run); }, row, x,
+                out, rows, cols, tokens);
+}
+
 // Values `v` to `v + 7` of a Q4_K block, paired as Q5_K's: 16-aligned blocks make the eight bytes one load.
 __device__ __forceinline__ void q4_k(const BlockQ4_K& block, int v, float (&run)[8]) {
     const int pair = v / 64, high = (v / 32) % 2, l = v % 32;
@@ -1496,9 +1519,12 @@ __device__ __forceinline__ void few_products(const typename Levels::Block* w, co
                     }
                     const int group = (col + h * SCALE) / 32;
                     sums[t] = fmaf(static_cast<float>(dot) * x_scales[group], d[h], sums[t]);
-                    if constexpr (Levels::MINIMUMS) {
+                    if constexpr (SUMMED<Levels>) {
                         sums[t] = fmaf(-x_sums[group], m[h], sums[t]);
                     }
+                }
+                if constexpr (ADDED<Levels>) {
+                    less_minimums(levels, m, x_scales[col / 32], x_scales[col / 32 + 1], sums[t]);
                 }
             }
         }
@@ -1530,7 +1556,8 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
     constexpr int TILE_STRIDE = 144;
     constexpr bool MINIMUMS = Levels::MINIMUMS;
     __shared__ __align__(16) int8_t xq[TOKENS * TILE_STRIDE], wq[ROWS * TILE_STRIDE];
-    __shared__ float x_scales[TOKENS][4], x_sums[MINIMUMS ? TOKENS : 1][4];
+    __shared__ float x_scales[TOKENS][4], x_sums[SUMMED<Levels> ? TOKENS : 1][4];
+    __shared__ int16_t x_totals[ADDED<Levels> ? TOKENS : 1][8];
     __shared__ float w_scales[SCALES][ROWS], w_minimums[MINIMUMS ? SCALES : 1][ROWS];
     const int first_row = blockIdx.x * ROWS;
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
@@ -1551,13 +1578,18 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
                 values = *reinterpret_cast<const int4*>(row + step * 128 + chunk * 16);
             }
             *reinterpret_cast<int4*>(xq + r * TILE_STRIDE + chunk * 16) = values;
+            if constexpr (ADDED<Levels>) {
+                constexpr int ONES = 0x01010101;
+                x_totals[r][chunk] = static_cast<int16_t>(
+                    __dp4a(values.x, ONES, __dp4a(values.y, ONES, __dp4a(values.z, ONES, __dp4a(values.w, ONES, 0)))));
+            }
         }
         for (int r = threadIdx.x; r < TOKENS; r += blockDim.x) {
             const float* scales = reinterpret_cast<const float*>(x_row(first_token + min(r, count - 1)) + cols);
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
                 x_scales[r][k] = scales[step * 4 + k];
-                if (MINIMUMS) {
+                if (SUMMED<Levels>) {
                     x_sums[r][k] = scales[cols / 32 + step * 4 + k];
                 }
             }
@@ -1608,7 +1640,9 @@ __device__ __forceinline__ void int8_products(const typename Levels::Block* w, c
 #pragma unroll
                     for (int i = 0; i < 2; ++i) {
                         xd[i] = x_scales[r + 8 * i][h * SCALE / 32];
-                        xs[i] = MINIMUMS ? x_sums[r + 8 * i][h * SCALE / 32] : 0.0f;
+                        xs[i] = SUMMED<Levels>  ? x_sums[r + 8 * i][h * SCALE / 32]
+                                : ADDED<Levels> ? static_cast<float>(x_totals[r + 8 * i][h]) * xd[i]
+                                                : 0.0f;
                     }
 #pragma unroll
                     for (int nt = 0; nt < N_TILES; ++nt) {
@@ -1804,6 +1838,7 @@ struct OneRow {
 FEW_PRODUCTS(iq2_xxs, Iq2XxsLevels)
 FEW_PRODUCTS(iq2_xs, Iq2XsLevels)
 FEW_PRODUCTS(iq1_m, Iq1MLevels)
+FEW_PRODUCTS(q2_k, Q2KLevels)
 FEW_PRODUCTS(q4_k, Q4KLevels)
 FEW_PRODUCTS(q5_k, Q5KLevels)
 FEW_PRODUCTS(q6_k, Q6KLevels)
@@ -1818,6 +1853,7 @@ FEW_PRODUCTS(iq4_nl, Iq4NlLevels)
 SINGLE_PRODUCTS(iq2_xxs, Iq2XxsLevels)
 SINGLE_PRODUCTS(iq2_xs, Iq2XsLevels)
 SINGLE_PRODUCTS(iq1_m, Iq1MLevels)
+SINGLE_PRODUCTS(q2_k, Q2KLevels)
 SINGLE_PRODUCTS(q4_k, Q4KLevels)
 SINGLE_PRODUCTS(q5_k, Q5KLevels)
 SINGLE_PRODUCTS(q6_k, Q6KLevels)

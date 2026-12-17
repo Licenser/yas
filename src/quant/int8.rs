@@ -45,6 +45,7 @@ impl Q8Token {
         let mut token = Self::new(x);
         match kind.minimums() {
             Minimums::None => {}
+            Minimums::Of16 => token.sums = sums::<16>(&token.values),
             Minimums::Of32 => token.sums = sums::<32>(&token.values),
         }
         token
@@ -942,6 +943,43 @@ unsafe fn less_minimums<S: Simd, const B: usize, const N: usize>(
     }
 }
 
+/// Products of `Q2_K` rows: per value, a 2-bit level; per 16, a 4-bit scale, which counts eighths as
+/// the sums do, and a 4-bit minimum under the levels.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn q2_k<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+    let packed = |block: &[u8; 84]| *block.first_chunk::<16>().expect("16 bytes of scales");
+    let minimums = |block: &[u8; 84]| (u16_at(block, 82), packed(block).map(|b| b >> 4));
+    // SAFETY: the CPU has `S`'s instruction set.
+    let unpack = |block: &[u8; 84]| unsafe { S::byte_scales(&packed(block).map(|b| b & 0xF)) };
+    let decode = |block: &[u8; 84], scales: &S::BlockScales, ib: usize| {
+        let four = block[16 + 32 * (ib / 4)..]
+            .first_chunk::<SUB>()
+            .expect("32 bytes of levels");
+        // SAFETY: the CPU has `S`'s instruction set.
+        unsafe {
+            let levels = S::bits(four, 2 * (ib % 4), 3);
+            Weights::<S> {
+                magnitudes: levels,
+                signs: levels,
+                scales: S::scales_of(*scales, ib),
+            }
+        }
+    };
+    // SAFETY: the CPU has `S`'s instruction set.
+    unsafe {
+        products(row, tokens, out, |block| u16_at(block, 80), unpack, decode);
+        less_minimums::<S, _, _>(row, tokens, out, minimums);
+    }
+}
+
 /// Products of `Q4_K` rows: per value, a 4-bit level; per 32, a 6-bit scale, which counts eighths
 /// as the sums do, and a 6-bit minimum under the levels.
 ///
@@ -1066,6 +1104,11 @@ macro_rules! products_in {
                     #[$features]
                     $simd,
                     iq1_m
+                ),
+                WeightType::Q2_K => integers!(
+                    #[$features]
+                    $simd,
+                    q2_k
                 ),
                 WeightType::Q4_K => integers!(
                     #[$features]

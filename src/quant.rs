@@ -51,7 +51,7 @@ macro_rules! weight_types {
 
 weight_types! {
     F32 F16 BF16
-    IQ2_XXS IQ2_XS IQ1_M Q4_K Q5_K Q6_K Q8_0 MXFP4 IQ3_XXS IQ1_S IQ3_S IQ2_S IQ4_NL
+    IQ2_XXS IQ2_XS IQ1_M Q2_K Q4_K Q5_K Q6_K Q8_0 MXFP4 IQ3_XXS IQ1_S IQ3_S IQ2_S IQ4_NL
 }
 
 impl WeightType {
@@ -64,6 +64,7 @@ impl WeightType {
     /// The minimums its weights are stored above.
     const fn minimums(self) -> Minimums {
         match self {
+            Self::Q2_K => Minimums::Of16,
             Self::Q4_K | Self::Q5_K => Minimums::Of32,
             Self::F32
             | Self::F16
@@ -87,6 +88,7 @@ impl WeightType {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Minimums {
     None,
+    Of16,
     Of32,
 }
 
@@ -116,6 +118,7 @@ pub fn decoder(kind: WeightType) -> Decode {
             });
         },
         WeightType::Q8_0 => |bytes, out| each(bytes, out, q8_0),
+        WeightType::Q2_K => |bytes, out| each(bytes, out, q2_k),
         WeightType::Q4_K => |bytes, out| each(bytes, out, q4_k),
         WeightType::Q5_K => |bytes, out| each(bytes, out, q5_k),
         WeightType::Q6_K => |bytes, out| each(bytes, out, q6_k),
@@ -181,6 +184,23 @@ fn q8_0(block: &[u8; 34], out: &mut [f32; 32]) {
     let d = f16_at(block, 0);
     for (value, &q) in out.iter_mut().zip(&block[2..]) {
         *value = f32::from(q.cast_signed()) * d;
+    }
+}
+
+/// `scales: [u8; 16], qs: [u8; 64], d: f16, dmin: f16`: each 128 values share 32 bytes of `qs`, each
+/// 32 of them two bits of every byte, and each 16 a 4-bit scale and a 4-bit minimum.
+fn q2_k(block: &[u8; 84], out: &mut [f32; 256]) {
+    let d = f16_at(block, 80);
+    let min = f16_at(block, 82);
+    for (j, values) in out.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+        let (scale, min) = (
+            d * f32::from(block[j] & 0xF),
+            min * f32::from(block[j] >> 4),
+        );
+        let qs = &block[16 + 32 * (j / 8) + 16 * (j % 2)..];
+        for (value, &q) in values.iter_mut().zip(qs) {
+            *value = scale * f32::from(q >> (2 * (j / 2 % 4)) & 3) - min;
+        }
     }
 }
 
