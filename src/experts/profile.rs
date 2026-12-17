@@ -21,8 +21,26 @@ pub struct Profile {
 /// Why bytes are not a profile.
 #[derive(Debug, thiserror::Error)]
 pub enum ProfileError {
-    #[error("{bytes} bytes are not whole layers of {experts} experts' 4-byte counts")]
+    #[error(
+        "{bytes} bytes are not whole layers of {experts} experts' 4-byte counts, so it is of \
+         another model"
+    )]
     Shape { bytes: usize, experts: usize },
+    #[error(
+        "it counts {found} layers where the model has {layers}{}, so it is of another model",
+        drafter(*.beside)
+    )]
+    Layers {
+        found: usize,
+        layers: usize,
+        beside: Option<usize>,
+    },
+}
+
+/// How many layers the drafter `beside` a model adds, as the rest of a sentence.
+fn drafter(beside: Option<usize>) -> String {
+    let layers = beside.filter(|layers| *layers > 0);
+    layers.map_or_else(String::new, |layers| format!(" and its drafter {layers}"))
 }
 
 impl Profile {
@@ -42,6 +60,34 @@ impl Profile {
         }
         let picks = counts.iter().copied().map(u32::from_le_bytes).collect();
         Ok(Self { experts, picks })
+    }
+
+    /// How many layers it counts the picks of.
+    #[must_use]
+    pub fn layers(&self) -> usize {
+        self.picks.len() / self.experts
+    }
+
+    /// Checks that it counts the picks of a model's `layers`, or those and after them the layers of
+    /// the network that drafts for it: `beside` of them, or fewer than the model's while it is not
+    /// known which network does.
+    ///
+    /// # Errors
+    ///
+    /// [`ProfileError::Layers`] when it counts other layers.
+    pub fn fits(&self, layers: usize, beside: Option<usize>) -> Result<(), ProfileError> {
+        let found = self.layers();
+        let fits = match found.checked_sub(layers) {
+            Some(0) => true,
+            Some(more) => beside.map_or(more < layers, |beside| more == beside),
+            None => false,
+        };
+        let unfit = || ProfileError::Layers {
+            found,
+            layers,
+            beside,
+        };
+        fits.then_some(()).ok_or_else(unfit)
     }
 
     /// Adds `picks`, how often `layer` picked each of its experts, to the layer's counts, halved

@@ -34,6 +34,27 @@ fn bytes_of_part_of_a_layer_are_refused() {
     }
 }
 
+/// A profile fits a model whose layers it counts, alone or with those of the drafter beside it, and
+/// while no drafter is known, with fewer more than the model has.
+#[test]
+fn a_profile_fits_the_layers_of_its_model() {
+    let fits = |found: usize, beside| {
+        let profile = Profile::from_bytes(&bytes(&vec![1; 2 * found]), 2).unwrap();
+        profile.fits(4, beside).map_err(|unfit| unfit.to_string())
+    };
+    for found in 0..=9 {
+        let known = fits(found, Some(2));
+        assert_eq!(known.is_ok(), found == 4 || found == 6, "{found} layers");
+        let unknown = fits(found, None);
+        assert_eq!(unknown.is_ok(), (4..8).contains(&found), "{found} layers");
+    }
+    let alone = "it counts 3 layers where the model has 4, so it is of another model";
+    assert_eq!(fits(3, Some(0)).unwrap_err(), alone);
+    let beside =
+        "it counts 5 layers where the model has 4 and its drafter 2, so it is of another model";
+    assert_eq!(fits(5, Some(2)).unwrap_err(), beside);
+}
+
 /// Layers of `1..8` experts, each with picks, however many.
 fn layers() -> impl Strategy<Value = (usize, Vec<u32>)> {
     (1_usize..8, 1_usize..4)
