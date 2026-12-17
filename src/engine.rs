@@ -1,5 +1,6 @@
 //! The boundary between the HTTP layer and the engine thread.
 
+mod between;
 mod learned;
 mod rest;
 #[cfg(test)]
@@ -22,11 +23,12 @@ use crate::qwen4;
 use crate::stats::Board;
 use crate::tokenizer::Tokenizer;
 use crate::tokens::{Position, TokenCount, TokenId};
+use between::{Work, next};
 use rest::Rest;
 use std::mem;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::time::{Instant, SystemTime};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -671,41 +673,6 @@ fn position(tokens: usize) -> Position {
     Position(u32::try_from(tokens).unwrap_or(u32::MAX))
 }
 
-/// What the engine does next.
-#[derive(Debug)]
-enum Next {
-    /// A job to answer.
-    Job(Box<Job>),
-    /// A slice of the running test.
-    Slice,
-    /// Nothing more: every handle on the engine has gone.
-    Closed,
-}
-
-/// What the engine does next: the job that waits, else a slice of the test `rest` runs, else the
-/// next job once one comes. A job taken drops the running test unweighed, so a test is due again
-/// after the job's answer.
-fn next(queue: &Receiver<Job>, rest: Option<&mut Rest>) -> Next {
-    let Some(rest) = rest.filter(|rest| rest.test.is_some()) else {
-        return queue
-            .recv()
-            .map_or(Next::Closed, |job| Next::Job(Box::new(job)));
-    };
-    match queue.try_recv() {
-        Ok(job) => {
-            if let Some(test) = rest.test.take() {
-                let (slices, steps) = (test.slices, test.trial.counts().steps);
-                tracing::debug!(
-                    "a job drops the test of the drafter after {slices} slices, {steps} steps"
-                );
-            }
-            Next::Job(Box::new(job))
-        }
-        Err(TryRecvError::Empty) => Next::Slice,
-        Err(TryRecvError::Disconnected) => Next::Closed,
-    }
-}
-
 /// What a kept conversation offers a prompt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Offer {
@@ -900,13 +867,19 @@ impl<'d, 'a> Idle<'d, 'a> {
     }
 }
 
+/// What the work between answers runs on: the model, and the conversations it answers in.
+struct Desk<'m, 'g, 'd, 'a> {
+    model: &'m mut Model<'g>,
+    idle: Idle<'d, 'a>,
+}
+
 /// Answers the jobs of `queue` in turn until every handle on the engine has gone, in the
 /// conversations `holding` says; `learned` learns each answer's picks, `log` gets a line for each
 /// answer, `drafts` hold a drafter, what decodes a new conversation with its drafts and the
 /// breaker that rests it, for a model that decodes with drafts, `own` the rule of the drafts of the
 /// model's own next-token layer, and `watch` is told what each answer came to, with the model as
-/// the answer left it. While the drafter rests, its tests run between jobs over the conversation
-/// answered last, a slice at a time while no job waits.
+/// the answer left it. While no job waits it does the work between answers, in the order of its
+/// list: while the drafter rests, its tests over the conversation answered last.
 #[expect(
     clippy::too_many_arguments,
     reason = "the jobs and the model, then what answers are read, learned, logged and drafted with"
@@ -929,20 +902,15 @@ pub fn serve(
         None => (None, None),
     };
     let own = own.map(Chooser::from);
-    let mut idle = Idle::new(holding.saved);
     let mut rest = breaker.map(Rest::new);
+    let idle = Idle::new(holding.saved);
+    let mut desk = Desk { model, idle };
     loop {
-        let mut job = match next(&queue, rest.as_mut()) {
-            Next::Job(job) => *job,
-            Next::Slice => {
-                if let Some(rest) = &mut rest {
-                    let latest = idle.latest().and_then(|latest| latest.drafts.as_mut());
-                    rest.slice(model, latest);
-                }
-                continue;
-            }
-            Next::Closed => break,
+        let works: &mut [&mut dyn Work<Desk>] = &mut [&mut rest];
+        let Some(mut job) = next(&queue, works, &mut desk) else {
+            break;
         };
+        let Desk { model, idle } = &mut desk;
         let (at, prompt, length) = (
             SystemTime::now(),
             mem::take(&mut job.text),
@@ -955,7 +923,7 @@ pub fn serve(
             job,
             model,
             &mut conversation,
-            &mut idle,
+            idle,
             tokenizer,
             holding.context,
             learned,

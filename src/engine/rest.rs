@@ -1,5 +1,7 @@
 //! Rests a drafter that does not pay, and tests it between answers.
 
+use super::Desk;
+use super::between::Work;
 use crate::deepseek41::model::draft::{Breaker, DraftCounts, Drafter, Drafting, Due, Trial};
 use crate::model::Model;
 use crate::tokens::{Position, TokenCount};
@@ -108,17 +110,18 @@ impl Rest {
 
     /// Runs a slice of the running test over the ring of the drafting of `drafts`, in `model`. The
     /// test ends with the steps of a verdict or where the ring has no step left: the breaker weighs
-    /// it, and one that pays wakes the drafting. Gives how an ended test went.
-    pub(super) fn slice(
+    /// it, and one that pays wakes the drafting. Gives how an ended test went; without `drafts` the
+    /// test goes unweighed.
+    pub(super) fn step(
         &mut self,
         model: &Model,
         drafts: Option<&mut (&Drafter, Drafting)>,
     ) -> Option<Tested> {
-        let (Some(test), Some((drafter, drafting)), Model::DeepSeek(model)) =
-            (self.test.as_mut(), drafts, model)
-        else {
+        let (Some((drafter, drafting)), Model::DeepSeek(model)) = (drafts, model) else {
+            self.test = None;
             return None;
         };
+        let test = self.test.as_mut()?;
         let started = Instant::now();
         // A drafting awake holds no ring, which leaves its test no step.
         let left = (drafting.ring()).is_some_and(|ring| test.trial.slice(drafter, model, ring));
@@ -143,6 +146,29 @@ impl Rest {
         };
         tracing::info!("{tested}");
         Some(tested)
+    }
+}
+
+/// Tests the drafter over the conversation answered last.
+impl Work<Desk<'_, '_, '_, '_>> for Rest {
+    fn slice(&mut self, desk: &mut Desk) -> bool {
+        if self.test.is_none() {
+            return false;
+        }
+        let latest = desk.idle.latest();
+        self.step(desk.model, latest.and_then(|latest| latest.drafts.as_mut()));
+        true
+    }
+
+    /// Drops a running test unweighed, as the answer changes the ring it reads: a test is due
+    /// again after the answer.
+    fn give_way(&mut self) {
+        if let Some(test) = self.test.take() {
+            let (slices, steps) = (test.slices, test.trial.counts().steps);
+            tracing::debug!(
+                "a job drops the test of the drafter after {slices} slices, {steps} steps"
+            );
+        }
     }
 }
 

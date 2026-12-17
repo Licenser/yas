@@ -1,8 +1,9 @@
+use super::between::{Work, next};
 use super::learned::START;
-use super::rest::{Test, Tested, room};
+use super::rest::{Tested, room};
 use super::{
-    Conversation, ENDS, Event, Holding, Idle, Job, Learned, LearnedError, Next, Offer, Reply, Rest,
-    SPACING, Slots, Spacing, Trailer, answer, chosen, leaving, next, position, serve,
+    Conversation, Desk, ENDS, Event, Holding, Idle, Job, Learned, LearnedError, Offer, Reply, Rest,
+    SPACING, Slots, Spacing, Trailer, answer, chosen, leaving, position, serve,
 };
 use crate::calls::CallLog;
 use crate::deepseek41::fixture::Reference;
@@ -1583,7 +1584,7 @@ fn after(conversation: &Conversation<'_, '_>, token: u32) -> Vec<TokenId> {
 fn tested(rest: &mut Rest, model: &Model, drafts: &mut (&Drafter, Drafting)) -> Tested {
     let mut steps = 0;
     for _ in 0..256 {
-        let ended = rest.slice(model, Some(drafts));
+        let ended = rest.step(model, Some(drafts));
         let now = match (&ended, &rest.test) {
             (Some(ended), _) => ended.counts.steps,
             (None, Some(test)) => test.trial.counts().steps,
@@ -1601,67 +1602,38 @@ fn tested(rest: &mut Rest, model: &Model, drafts: &mut (&Drafter, Drafting)) -> 
     panic!("a test ends within 256 slices");
 }
 
-/// With a test running, a job that waits comes before the next slice and drops the test
-/// unweighed; with no job waiting a slice is next. Without a test the engine waits for a job.
-/// Once every handle on the engine has gone serving ends, with a test running or not.
+/// A job that waits is taken before the next slice of a running test, and drops it unweighed; with
+/// no job waiting the test runs to its end, over the conversation answered last.
 #[test]
 fn a_waiting_job_comes_before_a_slice_and_drops_the_test() {
     let (tiny, draft) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
-    let model = host(&tiny);
+    let mut model = host(&tiny);
     let drafter = spark(&tiny, &draft, &model);
-    let mut drafting = Drafting::new(&drafter, FAILING, CONTEXT);
-    drafting.rest(room(&drafter));
-    let ring = drafting.ring().unwrap();
-    let running = || Some(Test::new(Trial::new(&drafter, FAILING, ring, Position(0))));
+    let drafting = Drafting::new(&drafter, FAILING, CONTEXT);
+    let mut conversation = Conversation::new(&model, Some((&drafter, drafting)), None);
     let mut rest = Rest::new(breaker("1:1:64", FAILING));
-    rest.test = running();
+    leave(&mut rest, conversation.drafts.as_mut().unwrap());
+    let prompt = (2..9).map(TokenId).collect();
+    turn(&mut model, &mut conversation, &mut rest, prompt, 6);
+    assert!(rest.test.is_some(), "a test after the answer");
     let before = rest.breaker.clone();
-    let (sender, queue) = sync_channel(2);
+    let mut idle = Idle::default();
+    idle.put(conversation, &model);
+    let model = &mut model;
+    let mut desk = Desk { model, idle };
+    let (sender, queue) = sync_channel(1);
     let (waiting, _events) = job();
     sender.send(waiting).unwrap();
-    let taken = next(&queue, Some(&mut rest));
-    assert!(
-        matches!(taken, Next::Job(_)),
-        "the job that waits: {taken:?}"
-    );
+    assert!(next(&queue, &mut [&mut rest], &mut desk).is_some());
     assert!(rest.test.is_none(), "the test dropped");
     assert_eq!(rest.breaker, before, "the breaker not told");
-    rest.test = running();
-    let taken = next(&queue, Some(&mut rest));
-    assert!(
-        matches!(taken, Next::Slice),
-        "a slice, no job waiting: {taken:?}"
-    );
-    assert!(rest.test.is_some(), "the test runs on");
-    rest.test = None;
-    let (later, _events) = job();
-    thread::scope(|scope| {
-        scope.spawn(|| {
-            thread::sleep(Duration::from_millis(20));
-            sender.send(later).unwrap();
-        });
-        let taken = next(&queue, Some(&mut rest));
-        assert!(
-            matches!(taken, Next::Job(_)),
-            "the job sent later: {taken:?}"
-        );
-    });
-    rest.test = running();
-    drop(sender);
-    let taken = next(&queue, Some(&mut rest));
-    assert!(
-        matches!(taken, Next::Closed),
-        "closed, a test running: {taken:?}"
-    );
-    rest.test = None;
-    assert!(
-        matches!(next(&queue, Some(&mut rest)), Next::Closed),
-        "closed"
-    );
-    assert!(
-        matches!(next(&queue, None), Next::Closed),
-        "closed, no breaker"
-    );
+
+    let drafts = desk.idle.latest().unwrap().drafts.as_mut();
+    rest.answered(drafts, UNREAD, JUDGED, Position(7));
+    assert!(rest.test.is_some(), "a test is due again");
+    while rest.slice(&mut desk) {}
+    assert!(rest.test.is_none(), "the test ended");
+    assert_ne!(rest.breaker, before, "the breaker told");
 }
 
 /// An answer that sends the drafter out rests the drafting: the answers decoded while it is out
@@ -1729,20 +1701,16 @@ fn an_answer_whose_tokens_reach_the_wait_starts_a_test_at_its_start() {
     let second = after(&conversation, 9);
     turn(&mut model, &mut conversation, &mut rest, second, 6);
     assert!(rest.test.is_some(), "a test once the tokens reach the wait");
-    let ended = rest.slice(&model, conversation.drafts.as_mut());
+    let ended = rest.step(&model, conversation.drafts.as_mut());
     assert!(ended.is_none(), "the test goes on: {ended:?}");
     let third = after(&conversation, 10);
     let start = position(third.len());
-    let (sender, queue) = sync_channel(1);
     let (job, _events) = asking(third, 6);
-    sender.send(job).unwrap();
-    let Next::Job(job) = next(&queue, Some(&mut rest)) else {
-        panic!("the job that waits");
-    };
+    rest.give_way();
     assert!(rest.test.is_none(), "the test dropped");
     let weighing = Some(&mut rest);
     answer(
-        *job,
+        job,
         &mut model,
         &mut conversation,
         &mut Idle::default(),
