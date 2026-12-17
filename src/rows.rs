@@ -39,6 +39,10 @@ pub enum Score {
     Softmax,
 }
 
+/// The most experts `route` scores a token for, a thread each, and the most it picks, a lane each.
+const MOST_EXPERTS: usize = 1024;
+const MOST_USED: usize = 32;
+
 /// The kernels over rows, loaded onto one GPU.
 #[derive(Debug)]
 pub struct RowKernels<'g> {
@@ -62,6 +66,18 @@ impl<'g> RowKernels<'g> {
             functions,
             ones,
         })
+    }
+
+    /// Checks that the GPU routes tokens to `used` of `experts` experts.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Shape`] when no kernel does.
+    pub fn routes(experts: usize, used: usize) -> Result<(), GpuError> {
+        GpuError::unless(
+            experts <= MOST_EXPERTS && used <= MOST_USED,
+            format_args!("routes to {used} of {experts} experts"),
+        )
     }
 
     /// The weights of outputs taken whole: a one for each of at least `tokens` tokens, uploaded
@@ -326,8 +342,8 @@ impl<'g> RowKernels<'g> {
     ) -> Result<(), GpuError> {
         let experts = bias.len();
         let tokens = logits.len() / experts;
-        assert!(used <= 32, "a lane for each expert a token uses");
-        assert!(experts <= 1024, "a thread for each expert");
+        assert!(used <= MOST_USED, "a lane for each expert a token uses");
+        assert!(experts <= MOST_EXPERTS, "a thread for each expert");
         let config = LaunchConfig {
             grid_dim: (u32::try_from(tokens).expect("blocks fit in u32"), 1, 1),
             block_dim: (int(experts.next_multiple_of(32)).cast_unsigned(), 1, 1),

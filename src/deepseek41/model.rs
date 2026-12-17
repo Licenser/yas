@@ -813,16 +813,17 @@ fn hottest(shares: &[Vec<f64>]) -> Vec<(usize, ExpertId)> {
 }
 
 impl<'a> OnGpu<'a> {
-    /// The kernels on `gpu`, the norms of `blocks` and the head's `norm` copied to it, and buffers
-    /// for the streamed experts: two of `bytes[0]` for those copied ahead, one of `bytes[1]` for
-    /// those copied after routing.
+    /// What `blocks` run with on the GPU of `kernels`: their norms and the head's `norm` copied to
+    /// it, and buffers for the streamed experts, two of `bytes[0]` for those copied ahead, one of
+    /// `bytes[1]` for those copied after routing.
     fn new(
-        gpu: &'a Gpu,
+        kernels: Kernels<'a>,
         blocks: &[Block],
         norm: &[f32],
         eps: f32,
         bytes: [usize; 2],
     ) -> Result<Self, GpuError> {
+        let gpu = kernels.gpu;
         let norms = (blocks.iter())
             .map(|b| Ok([gpu.upload(&b.attention_norm)?, gpu.upload(&b.moe_norm)?]))
             .collect::<Result<_, GpuError>>()?;
@@ -830,7 +831,7 @@ impl<'a> OnGpu<'a> {
             .map(|b| b.attention.vectors(gpu))
             .collect::<Result<_, GpuError>>()?;
         Ok(Self {
-            kernels: Kernels::new(gpu)?,
+            kernels,
             norms,
             attention,
             norm: gpu.upload(norm)?,
@@ -1543,6 +1544,8 @@ impl<'a> Model<'a> {
         profile: Option<&Profile>,
         limits: Limits,
     ) -> Result<Self, LoadError> {
+        let kernels = gpus.first().map(|gpu| Kernels::for_model(gpu, &config));
+        let kernels = kernels.transpose()?;
         let loader = Loader::new(gguf, config.clone());
         let ngrams = loader.ngram_hash()?;
         let mut blocks = (0..config.layers.len())
@@ -1595,10 +1598,9 @@ impl<'a> Model<'a> {
             })
             .collect::<Result<Vec<_>, GpuError>>()?;
         let order = placement(profile, &owners);
-        let lent = match profile {
-            Some(_) => 2 * copied[0] + copied[1] + unused(&config, pass, LENT_AHEAD).0,
-            None => 0,
-        };
+        let lent = profile.map_or(0, |_| {
+            2 * copied[0] + copied[1] + unused(&config, pass, LENT_AHEAD).0
+        });
         let (lent, ram) = (Bytes(lent), limits.ram);
         let spots = plan_experts(&mut plan, &experts, &order, &mut rooms, lent, ram)?;
         let (matrices, cached): (Vec<_>, Vec<_>) = (spots.places.into_iter())
@@ -1622,8 +1624,8 @@ impl<'a> Model<'a> {
         let by_share = profile.map(|p| shares(p, config.layers.len(), config.moe.experts));
         let ranks = by_share.as_deref().map(ranked);
         let hottest = by_share.as_deref().map(hottest);
-        let mut on_gpu = (gpus.first())
-            .map(|gpu| OnGpu::new(gpu, &blocks, &norm, config.norm_eps, copied))
+        let mut on_gpu = kernels
+            .map(|kernels| OnGpu::new(kernels, &blocks, &norm, config.norm_eps, copied))
             .transpose()?;
         if let (Some(on_gpu), Some(shares)) = (&mut on_gpu, &by_share) {
             let heats = Heats::new(shares, picks_each(&config));

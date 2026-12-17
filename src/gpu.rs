@@ -234,8 +234,15 @@ pub enum GpuError {
     TooLarge { rows: usize, cols: usize },
     #[error("host memory the GPU copies into is not page-locked for it")]
     Unlocked,
-    #[error("the GPU has no kernel for a {0}")]
+    #[error("the GPU has no kernel for {0}")]
     Shape(String),
+}
+
+impl GpuError {
+    /// [`GpuError::Shape`] of `sizes`, unless a kernel `takes` them.
+    pub(crate) fn unless(takes: bool, sizes: impl fmt::Display) -> Result<(), Self> {
+        (takes.then_some(())).ok_or_else(|| Self::Shape(sizes.to_string()))
+    }
 }
 
 /// A GPU, with a stream and the kernels loaded onto it.

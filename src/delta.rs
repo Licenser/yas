@@ -163,7 +163,7 @@ impl<'g> Delta<'g> {
         let (scan, many) = match (sizes.head_dim, sizes.taps) {
             (NARROW, TAPS) if heads => (scans.delta_scan_16, DeltaMany::Steps),
             (WIDE, TAPS) if heads => (scans.delta_scan_128, gpu.backend().delta_many()),
-            _ => return Err(GpuError::Shape(format!("delta net of {sizes:?}"))),
+            _ => return Err(GpuError::Shape(format!("a delta net of {sizes:?}"))),
         };
         let many = match many {
             DeltaMany::Chunks { prep, walk, from } => {

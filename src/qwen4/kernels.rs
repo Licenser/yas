@@ -7,6 +7,7 @@ use crate::backend::Qwen4;
 use crate::gpu::{Buffer, Gpu, GpuError, GpuMatrix, int8_row_bytes};
 use crate::index::IndexKernels;
 use crate::quant::WeightType;
+use crate::qwen4::config::Config;
 use crate::rows::{RowKernels, THREADS, int, spread};
 use crate::tokens::TokenId;
 use cudarc::driver::{CudaFunction, CudaSlice, CudaView, DeviceRepr, LaunchConfig, PushKernelArg};
@@ -15,6 +16,10 @@ use half::f16;
 /// The head width `attend_groups` takes, and the query heads that share a key head.
 const GROUP_DIM: usize = 256;
 const GROUP: usize = 8;
+
+/// The widest head `prepare_heads` takes, and the most rows `ple_history` keeps.
+const MOST_HEAD: usize = 256;
+const MOST_HELD: usize = 16;
 
 /// The warps of a block of `attend_groups`, and the tokens and keys it takes at a time: a warp's
 /// rows of the products are two tokens' query heads.
@@ -223,12 +228,41 @@ fn blocks(blocks: (usize, usize)) -> LaunchConfig {
 }
 
 impl<'g> Kernels<'g> {
-    /// The kernels, loaded onto `gpu`.
+    /// The kernels for the sizes of `config`, loaded onto `gpu`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Shape`] naming sizes no kernel takes, [`GpuError::Driver`] when CUDA cannot load
+    /// them.
+    pub fn for_model(gpu: &'g Gpu, config: &Config) -> Result<Self, GpuError> {
+        let (heads, indexer) = (&config.attention, &config.indexer);
+        GpuError::unless(
+            config.dim.is_multiple_of(32),
+            format_args!("streams {} wide", config.dim),
+        )?;
+        GpuError::unless(
+            heads.head_dim == GROUP_DIM && heads.heads == GROUP * heads.kv_heads,
+            format_args!("attention of {heads:?}"),
+        )?;
+        GpuError::unless(
+            indexer.head_dim.is_multiple_of(32) && indexer.head_dim <= MOST_HEAD,
+            format_args!("an indexer of {indexer:?}"),
+        )?;
+        let held = config.ple.taps.saturating_sub(1) * config.ple.ngram;
+        GpuError::unless(
+            held <= MOST_HELD,
+            format_args!("a convolution over {held} earlier rows"),
+        )?;
+        RowKernels::routes(config.moe.experts, config.moe.used)?;
+        Self::new(gpu)
+    }
+
+    /// The kernels, loaded onto `gpu`; each launch checks the sizes it is given.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when CUDA cannot load them.
-    pub fn new(gpu: &'g Gpu) -> Result<Self, GpuError> {
+    pub(crate) fn new(gpu: &'g Gpu) -> Result<Self, GpuError> {
         let entries = gpu.backend().qwen4();
         let mut functions = entries.load(|entry| gpu.function(entry))?;
         functions.attend_groups = gpu.function_sharing(entries.attend_groups, GROUP_BYTES)?;
@@ -1090,7 +1124,7 @@ impl<'g> Kernels<'g> {
         [head_dim, first_row, start, tokens]: [usize; 4],
     ) -> Result<(), GpuError> {
         assert!(
-            head_dim.is_multiple_of(32) && head_dim <= 256,
+            head_dim.is_multiple_of(32) && head_dim <= MOST_HEAD,
             "whole warps"
         );
         let heads = layout.heads;
@@ -1623,7 +1657,7 @@ impl<'g> Kernels<'g> {
         width: usize,
     ) -> Result<(), GpuError> {
         let held = history.len() / width;
-        assert!(held <= 16, "at most 16 rows held");
+        assert!(held <= MOST_HELD, "at most {MOST_HELD} rows held");
         let tokens = normed.len() / width;
         let sizes = [width, held, tokens].map(int);
         let mut launch = self.gpu.launcher(&self.functions.ple_history);

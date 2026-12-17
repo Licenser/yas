@@ -147,13 +147,13 @@ struct OnCard<'a> {
 }
 
 impl<'a> OnCard<'a> {
-    /// What `stages` and `around` run with on `gpu`, when all the weights that takes are there;
-    /// `eps` is that of their norms.
+    /// What `stages`, which `config` describes, and `around` run with on `gpu`, when all the
+    /// weights that takes are there.
     fn new(
         gpu: &'a Gpu,
         stages: &[Block],
         around: &Around,
-        eps: f32,
+        config: &Config,
     ) -> Result<Option<Self>, GpuError> {
         let Around::DSpark(weights) = around else {
             return Ok(None);
@@ -162,8 +162,9 @@ impl<'a> OnCard<'a> {
         if !(stages.iter().all(runs) && weights.main.is_on(gpu)) {
             return Ok(None);
         }
+        let kernels = Kernels::for_model(gpu, config)?;
         Ok(Some(Self {
-            stages: OnGpu::new(gpu, stages, &weights.norm, eps, [0, 0])?,
+            stages: OnGpu::new(kernels, stages, &weights.norm, config.norm_eps, [0, 0])?,
             main_norm: gpu.upload(&weights.main_norm)?,
         }))
     }
@@ -628,8 +629,7 @@ impl<'a> Drafter<'a> {
         for ((weights, ..), planned) in mapped.into_iter().zip(planned) {
             *weights = placed.take(planned);
         }
-        let eps = settings.stages.norm_eps;
-        let on_card = card.map(|card| OnCard::new(card.gpu, &stages, &around, eps));
+        let on_card = card.map(|card| OnCard::new(card.gpu, &stages, &around, &settings.stages));
         Ok(Self {
             on_card: on_card.transpose()?.flatten(),
             settings,

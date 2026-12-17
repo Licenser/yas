@@ -468,6 +468,8 @@ impl<'a> Model<'a> {
         profile: Option<&Profile>,
     ) -> Result<Self, LoadError> {
         let config = Config::from_metadata(gguf.metadata())?;
+        let kernels = Kernels::for_model(gpu, &config)?;
+        let delta = Delta::new(gpu, delta_sizes(&config), config.norm_eps)?;
         let tensors = Tensors(gguf);
         let mut layers = Vec::with_capacity(config.layers.len());
         let mut experts = Vec::with_capacity(config.layers.len());
@@ -496,8 +498,8 @@ impl<'a> Model<'a> {
             ple: Self::ple(&tensors, &config, gpu)?,
             head: Self::hyper(&tensors, &config, "output_hc", false, gpu)?,
             output: tensors.weights("output.weight", config.dim, vocab)?,
-            kernels: Kernels::new(gpu)?,
-            delta: Delta::new(gpu, delta_sizes(&config), config.norm_eps)?,
+            kernels,
+            delta,
             embedding,
             table,
             layers,

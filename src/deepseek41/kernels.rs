@@ -4,6 +4,7 @@
 mod tests;
 
 use crate::backend::{AttendWide, DeepSeek, IndexWide};
+use crate::deepseek41::config::Config;
 use crate::gpu::{Buffer, Gpu, GpuError, Tokens};
 use crate::index::{IndexHeads, IndexKernels, Seen};
 use crate::rows::{RowKernels, THREADS, int, spread};
@@ -273,12 +274,36 @@ fn per_token(tokens: usize) -> LaunchConfig {
 }
 
 impl<'g> Kernels<'g> {
-    /// The kernels, loaded onto `gpu`.
+    /// The kernels for the sizes of `config`, loaded onto `gpu`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Shape`] naming sizes no kernel takes, [`GpuError::Driver`] when CUDA cannot load
+    /// them.
+    pub fn for_model(gpu: &'g Gpu, config: &Config) -> Result<Self, GpuError> {
+        let (heads, keys) = (&config.attention, config.indexer.head_dim);
+        GpuError::unless(
+            config.hyper.copies == COPIES,
+            format_args!("{} copies of the residual stream", config.hyper.copies),
+        )?;
+        GpuError::unless(
+            heads.head_dim.is_multiple_of(32) && heads.head_dim <= MOST_DIMS.min(MOST_KEY),
+            format_args!("attention of {heads:?}"),
+        )?;
+        GpuError::unless(
+            keys.is_multiple_of(32),
+            format_args!("index keys {keys} wide"),
+        )?;
+        RowKernels::routes(config.moe.experts, config.moe.used)?;
+        Self::new(gpu)
+    }
+
+    /// The kernels, loaded onto `gpu`; each launch checks the sizes it is given.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when CUDA cannot load them.
-    pub fn new(gpu: &'g Gpu) -> Result<Self, GpuError> {
+    pub(crate) fn new(gpu: &'g Gpu) -> Result<Self, GpuError> {
         let backend = gpu.backend();
         let attend_wide = match backend.attend_wide() {
             AttendWide::Tiles { all, few } => AttendWide::Tiles {
