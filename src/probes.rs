@@ -11,6 +11,7 @@
 #[cfg(test)]
 mod tests;
 
+use crate::gpu::{Bytes, Ordinal};
 use crate::tokens::{Position, TokenCount, TokenId};
 #[cfg(feature = "probes")]
 use probe::{probe, probe_lazy};
@@ -82,48 +83,48 @@ pub fn forward_done(tokens: usize) {
     probe!(yas, forward_done, tokens);
 }
 
-/// Layer `layer` adds its engram lookups for `tokens` tokens.
+/// Layer `layer` adds the embeddings of the n-grams that end in `tokens` tokens.
 #[inline(always)]
-pub fn engram_start(layer: usize, tokens: usize) {
-    probe!(yas, engram_start, layer, tokens);
+pub fn ngrams_start(layer: usize, tokens: usize) {
+    probe!(yas, ngrams_start, layer, tokens);
 }
 
 #[inline(always)]
-pub fn engram_done(layer: usize) {
-    probe!(yas, engram_done, layer);
+pub fn ngrams_done(layer: usize) {
+    probe!(yas, ngrams_done, layer);
 }
 
-/// Engram `engram` gathers the `rows` rows of its table that its tokens look up.
+/// The `rows` rows of n-gram table `table` that a pass looks up are gathered.
 #[inline(always)]
-pub fn look_up_start(engram: usize, rows: usize) {
-    probe!(yas, look_up_start, engram, rows);
-}
-
-#[inline(always)]
-pub fn look_up_done(engram: usize) {
-    probe!(yas, look_up_done, engram);
-}
-
-/// A job reads `rows` rows of engram `engram`'s table into memory ahead of their lookup.
-#[inline(always)]
-pub fn read_ahead_start(engram: usize, rows: usize) {
-    probe!(yas, read_ahead_start, engram, rows);
+pub fn look_up_start(table: usize, rows: usize) {
+    probe!(yas, look_up_start, table, rows);
 }
 
 #[inline(always)]
-pub fn read_ahead_done(engram: usize) {
-    probe!(yas, read_ahead_done, engram);
+pub fn look_up_done(table: usize) {
+    probe!(yas, look_up_done, table);
 }
 
-/// Layer `layer` attends for `tokens` tokens.
+/// A job reads `rows` rows of n-gram table `table` into memory ahead of their lookup.
 #[inline(always)]
-pub fn attention_start(layer: usize, tokens: usize) {
-    probe!(yas, attention_start, layer, tokens);
+pub fn read_ahead_start(table: usize, rows: usize) {
+    probe!(yas, read_ahead_start, table, rows);
 }
 
 #[inline(always)]
-pub fn attention_done(layer: usize) {
-    probe!(yas, attention_done, layer);
+pub fn read_ahead_done(table: usize) {
+    probe!(yas, read_ahead_done, table);
+}
+
+/// Layer `layer` mixes `tokens` tokens with those before them by its `mixer`, such as attention.
+#[inline(always)]
+pub fn mixer_start(mixer: &'static CStr, layer: usize, tokens: usize) {
+    probe!(yas, mixer_start, mixer.as_ptr(), layer, tokens);
+}
+
+#[inline(always)]
+pub fn mixer_done(layer: usize) {
+    probe!(yas, mixer_done, layer);
 }
 
 /// Layer `layer` routes `tokens` tokens through its experts.
@@ -149,7 +150,7 @@ pub fn expert_done(expert: usize) {
     probe!(yas, expert_done, expert);
 }
 
-/// The final norm and the output head turn the chunk's last token into logits.
+/// The output head turns the chunk's last token into logits, or each of them.
 #[inline(always)]
 pub fn head_start() {
     probe!(yas, head_start);
@@ -158,6 +159,76 @@ pub fn head_start() {
 #[inline(always)]
 pub fn head_done() {
     probe!(yas, head_done);
+}
+
+/// The tokens from `position` on are drafted.
+#[inline(always)]
+pub fn draft_start(position: Position) {
+    probe!(yas, draft_start, position.0);
+}
+
+/// `drafts` tokens were drafted.
+#[inline(always)]
+pub fn draft_done(drafts: usize) {
+    probe!(yas, draft_done, drafts);
+}
+
+/// A sequence marks where it stands, to go back to.
+#[inline(always)]
+pub fn mark_start(position: Position) {
+    probe!(yas, mark_start, position.0);
+}
+
+/// The mark holds `bytes` bytes.
+#[inline(always)]
+pub fn mark_done(bytes: Bytes) {
+    probe!(yas, mark_done, bytes.0);
+}
+
+/// A sequence that stands at `from` goes back to a mark, or takes back tokens of its last pass.
+#[inline(always)]
+pub fn go_back_start(from: Position) {
+    probe!(yas, go_back_start, from.0);
+}
+
+/// The sequence stands at `to`.
+#[inline(always)]
+pub fn go_back_done(to: Position) {
+    probe!(yas, go_back_done, to.0);
+}
+
+/// What a sequence that stands at `position` holds goes to host memory: a part of it, or the rest.
+#[inline(always)]
+pub fn save_start(position: Position) {
+    probe!(yas, save_start, position.0);
+}
+
+#[inline(always)]
+pub fn save_done() {
+    probe!(yas, save_done);
+}
+
+/// A sequence takes back its copy in host memory, of `bytes` bytes.
+#[inline(always)]
+pub fn restore_start(bytes: Bytes) {
+    probe!(yas, restore_start, bytes.0);
+}
+
+/// The sequence stands at `position`.
+#[inline(always)]
+pub fn restore_done(position: Position) {
+    probe!(yas, restore_done, position.0);
+}
+
+/// The picks of the answers since the last time are learned.
+#[inline(always)]
+pub fn learn_start() {
+    probe!(yas, learn_start);
+}
+
+#[inline(always)]
+pub fn learn_done() {
+    probe!(yas, learn_done);
 }
 
 /// A `rows` × `cols` matrix of `bytes` bytes multiplies `tokens` tokens.
@@ -193,25 +264,19 @@ pub fn read_in_done(bytes: usize) {
     probe!(yas, read_in_done, bytes);
 }
 
-/// Expert `back` of layer `layer`, kept on a GPU, goes back to memory, over the place there of expert
-/// `from` of layer `from_layer`, which stays on a GPU.
+/// Expert `back` of layer `layer`, on a GPU, is copied back to memory, over the place there of
+/// expert `from` of layer `from_layer`; both stay on their GPU.
 #[inline(always)]
 pub fn expert_back(layer: usize, back: usize, from_layer: usize, from: usize) {
     probe!(yas, expert_back, layer, back, from_layer, from);
 }
 
-/// Expert `expert` of layer `layer` goes to the GPU, over the copy of expert `old` of layer
-/// `old_layer`.
+/// Expert `expert` of layer `layer` goes from one place to another, each a GPU or, where `None`,
+/// host memory.
 #[inline(always)]
-pub fn expert_placed(layer: usize, expert: usize, old_layer: usize, old: usize) {
-    probe!(yas, expert_placed, layer, expert, old_layer, old);
-}
-
-/// Expert `expert` of layer `layer` goes to a later GPU, over the copy of expert `old` of layer
-/// `old_layer`.
-#[inline(always)]
-pub fn expert_cached(layer: usize, expert: usize, old_layer: usize, old: usize) {
-    probe!(yas, expert_cached, layer, expert, old_layer, old);
+pub fn expert_moved(layer: usize, expert: usize, from: Option<Ordinal>, to: Option<Ordinal>) {
+    let [from, to] = [from, to].map(|gpu| gpu.map_or(-1, |gpu| gpu.0.cast_signed()));
+    probe!(yas, expert_moved, layer, expert, from, to);
 }
 
 /// Why an expert a pass missed gets no place on the GPU.

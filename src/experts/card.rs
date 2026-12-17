@@ -326,14 +326,18 @@ impl<'a> Card<'a> {
         self.arriving.iter().any(|arriving| arriving.fills)
     }
 
-    /// Lets go of the copies in memory lent to the card.
-    pub(super) fn leave(&mut self) {
+    /// Lets go of the copies in memory lent to the card; gives their experts.
+    pub(super) fn leave(&mut self) -> Vec<Owner> {
         let kept = &mut self.kept;
         let layers = self.layers.iter_mut().zip(&mut self.tables);
-        for (layer, (copies, table)) in kept.iter_mut().zip(layers) {
+        let mut left = Vec::new();
+        for (row, (layer, (copies, table))) in kept.iter_mut().zip(layers).enumerate() {
             for (id, kept) in layer.iter_mut().enumerate() {
-                if kept.take_if(|kept| !kept.lasts).is_some() && copies.take(ExpertId(id)).is_some()
-                {
+                if kept.take_if(|kept| !kept.lasts).is_none() {
+                    continue;
+                }
+                left.push((row, ExpertId(id)));
+                if copies.take(ExpertId(id)).is_some() {
                     *table = Tabled::Changed;
                 }
             }
@@ -342,5 +346,6 @@ impl<'a> Card<'a> {
             (arriving.copies).retain(|((row, id), _)| kept[*row][id.0].is_some());
         }
         self.arriving.retain(|arriving| !arriving.copies.is_empty());
+        left
     }
 }

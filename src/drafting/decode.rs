@@ -7,6 +7,7 @@ mod tests;
 use super::{DraftCounts, History};
 use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::payoff::{Chooser, Phase, Plan, Step};
+use crate::probes;
 use crate::sequence::{Parts, Saved, Sequence};
 use crate::tokens::{Position, TokenCount, TokenId};
 use std::time::{Duration, Instant};
@@ -325,11 +326,14 @@ impl<D: Drafts> Drafting<D> {
         let plan = plan.filter(|plan| *plan != Plan::Count(0));
         let mut fed = vec![token];
         let (mut chances, mut further) = (None, Duration::ZERO);
-        if let Some(plan) = plan
-            && let Some(made) = (self.drafter).draft(model, sequence, token, most, plan, memory)?
-        {
-            fed.extend_from_slice(&made.tokens[..plan.reads(&made.chances).min(most)]);
-            (chances, further) = (Some(made.chances), made.further);
+        if let Some(plan) = plan {
+            probes::draft_start(at);
+            let made = (self.drafter).draft(model, sequence, token, most, plan, memory)?;
+            probes::draft_done(made.as_ref().map_or(0, |made| made.tokens.len()));
+            if let Some(made) = made {
+                fed.extend_from_slice(&made.tokens[..plan.reads(&made.chances).min(most)]);
+                (chances, further) = (Some(made.chances), made.further);
+            }
         }
         let pass = self.drafter.pass(model, sequence, &fed)?;
         self.counts.read += usize::from(fed.len() > 1);

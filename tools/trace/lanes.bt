@@ -50,28 +50,29 @@ usdt:*:yas:forward_start {
         pid, tid, $t / 1000, $t % 1000, arg0, arg1);
 }
 
-usdt:*:yas:engram_start {
+usdt:*:yas:ngrams_start {
     $t = nsecs;
-    printf("{\"ph\":\"B\",\"name\":\"engram\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"layer\":%lld,\"tokens\":%lld}},\n",
+    printf("{\"ph\":\"B\",\"name\":\"n-grams\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"layer\":%lld,\"tokens\":%lld}},\n",
         pid, tid, $t / 1000, $t % 1000, arg0, arg1);
 }
 
 usdt:*:yas:look_up_start {
     $t = nsecs;
-    printf("{\"ph\":\"B\",\"name\":\"look up\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"engram\":%lld,\"rows\":%lld}},\n",
+    printf("{\"ph\":\"B\",\"name\":\"look up\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"table\":%lld,\"rows\":%lld}},\n",
         pid, tid, $t / 1000, $t % 1000, arg0, arg1);
 }
 
 usdt:*:yas:read_ahead_start {
     $t = nsecs;
-    printf("{\"ph\":\"B\",\"name\":\"read ahead\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"engram\":%lld,\"rows\":%lld}},\n",
+    printf("{\"ph\":\"B\",\"name\":\"read ahead\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"table\":%lld,\"rows\":%lld}},\n",
         pid, tid, $t / 1000, $t % 1000, arg0, arg1);
 }
 
-usdt:*:yas:attention_start {
+// The mixer of a layer by its name: attention, a delta net or what else a model has.
+usdt:*:yas:mixer_start {
     $t = nsecs;
-    printf("{\"ph\":\"B\",\"name\":\"attention\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"layer\":%lld,\"tokens\":%lld}},\n",
-        pid, tid, $t / 1000, $t % 1000, arg0, arg1);
+    printf("{\"ph\":\"B\",\"name\":\"%s\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"layer\":%lld,\"tokens\":%lld}},\n",
+        str(arg0), pid, tid, $t / 1000, $t % 1000, arg1, arg2);
 }
 
 usdt:*:yas:moe_start {
@@ -89,6 +90,66 @@ usdt:*:yas:expert_start {
 usdt:*:yas:head_start {
     $t = nsecs;
     printf("{\"ph\":\"B\",\"name\":\"head\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu},\n",
+        pid, tid, $t / 1000, $t % 1000);
+}
+
+usdt:*:yas:draft_start {
+    $t = nsecs;
+    printf("{\"ph\":\"B\",\"name\":\"draft\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"position\":%lld}},\n",
+        pid, tid, $t / 1000, $t % 1000, arg0);
+}
+
+usdt:*:yas:draft_done {
+    $t = nsecs;
+    printf("{\"ph\":\"E\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"drafts\":%lld}},\n",
+        pid, tid, $t / 1000, $t % 1000, arg0);
+}
+
+usdt:*:yas:mark_start {
+    $t = nsecs;
+    printf("{\"ph\":\"B\",\"name\":\"mark\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"position\":%lld}},\n",
+        pid, tid, $t / 1000, $t % 1000, arg0);
+}
+
+usdt:*:yas:mark_done {
+    $t = nsecs;
+    printf("{\"ph\":\"E\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"bytes\":%lld}},\n",
+        pid, tid, $t / 1000, $t % 1000, arg0);
+}
+
+usdt:*:yas:go_back_start {
+    $t = nsecs;
+    printf("{\"ph\":\"B\",\"name\":\"go back\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"from\":%lld}},\n",
+        pid, tid, $t / 1000, $t % 1000, arg0);
+}
+
+usdt:*:yas:go_back_done {
+    $t = nsecs;
+    printf("{\"ph\":\"E\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"to\":%lld}},\n",
+        pid, tid, $t / 1000, $t % 1000, arg0);
+}
+
+usdt:*:yas:save_start {
+    $t = nsecs;
+    printf("{\"ph\":\"B\",\"name\":\"save\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"position\":%lld}},\n",
+        pid, tid, $t / 1000, $t % 1000, arg0);
+}
+
+usdt:*:yas:restore_start {
+    $t = nsecs;
+    printf("{\"ph\":\"B\",\"name\":\"restore\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"bytes\":%lld}},\n",
+        pid, tid, $t / 1000, $t % 1000, arg0);
+}
+
+usdt:*:yas:restore_done {
+    $t = nsecs;
+    printf("{\"ph\":\"E\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"position\":%lld}},\n",
+        pid, tid, $t / 1000, $t % 1000, arg0);
+}
+
+usdt:*:yas:learn_start {
+    $t = nsecs;
+    printf("{\"ph\":\"B\",\"name\":\"learn\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu},\n",
         pid, tid, $t / 1000, $t % 1000);
 }
 
@@ -112,19 +173,30 @@ usdt:*:yas:read_in_start {
 
 usdt:*:yas:answer_done,
 usdt:*:yas:forward_done,
-usdt:*:yas:engram_done,
+usdt:*:yas:ngrams_done,
 usdt:*:yas:look_up_done,
 usdt:*:yas:read_ahead_done,
-usdt:*:yas:attention_done,
+usdt:*:yas:mixer_done,
 usdt:*:yas:moe_done,
 usdt:*:yas:expert_done,
 usdt:*:yas:head_done,
+usdt:*:yas:save_done,
+usdt:*:yas:learn_done,
 usdt:*:yas:matrix_done,
 usdt:*:yas:rows_done,
 usdt:*:yas:read_in_done {
     $t = nsecs;
     printf("{\"ph\":\"E\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu},\n",
         pid, tid, $t / 1000, $t % 1000);
+}
+
+// An expert that changes places, when its copy is queued: a place is a GPU, or -1 for memory.
+usdt:*:yas:expert_moved {
+    $t = nsecs;
+    $from = (int64)arg2;
+    $to = (int64)arg3;
+    printf("{\"ph\":\"i\",\"s\":\"t\",\"name\":\"expert to %s\",\"pid\":%d,\"tid\":%d,\"ts\":%llu.%03llu,\"args\":{\"layer\":%lld,\"expert\":%lld,\"from\":%lld,\"to\":%lld}},\n",
+        $to < 0 ? "memory" : "gpu", pid, tid, $t / 1000, $t % 1000, arg0, arg1, $from, $to);
 }
 
 // Attaching here asks yas to time the GPU's work.

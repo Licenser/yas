@@ -7,6 +7,7 @@ pub(crate) mod fixture;
 mod tests;
 
 use crate::gpu::{Buffer, Bytes, Gpu, GpuError};
+use crate::probes;
 use crate::tokens::{Position, TokenCount, TokenId};
 use cudarc::driver::{CudaSlice, CudaView, CudaViewMut, DeviceRepr, DeviceSlice, ValidAsZeroBits};
 use half::f16;
@@ -1198,6 +1199,7 @@ impl<P: Parts> Sequence<P> {
         let Some(mut undo) = self.undo.take_if(inside) else {
             return Ok(None);
         };
+        probes::go_back_start(self.next());
         let back = Doing::Cut {
             pass: undo.start..end,
             cut: to,
@@ -1210,6 +1212,7 @@ impl<P: Parts> Sequence<P> {
         self.copy_to(to);
         self.next = to;
         undo.tokens.truncate(to - undo.start);
+        probes::go_back_done(self.next());
         Ok(Some(undo.tokens))
     }
 
@@ -1225,6 +1228,7 @@ impl<P: Parts> Sequence<P> {
         if latest == self.next {
             return Ok(false);
         }
+        probes::mark_start(self.next());
         let bytes = self.count(false);
         let memory = if self.marks.len() == MARKS {
             self.marks.remove(0).held
@@ -1240,6 +1244,7 @@ impl<P: Parts> Sequence<P> {
             held,
         });
         self.copy_to(self.next);
+        probes::mark_done(Bytes(bytes));
         Ok(true)
     }
 
@@ -1262,6 +1267,7 @@ impl<P: Parts> Sequence<P> {
         }) else {
             return Ok(None);
         };
+        probes::go_back_start(self.next());
         self.settle();
         self.copy_to(mark.at);
         self.next = mark.at;
@@ -1269,6 +1275,7 @@ impl<P: Parts> Sequence<P> {
         let from = &mark.held;
         self.walk(gpu, Doing::Back { from, end: 0 })?;
         self.marks.push(mark);
+        probes::go_back_done(self.next());
         Ok(Some(self.next()))
     }
 
@@ -1286,9 +1293,11 @@ impl<P: Parts> Sequence<P> {
     ///
     /// [`GpuError::Driver`] when the GPU cannot copy it.
     pub fn save_part(&mut self, gpu: Option<&Gpu>) -> Result<bool, GpuError> {
+        probes::save_start(self.next());
         let mut copy = self.take_copy();
         let copied = self.save_next(gpu, &mut copy);
         self.copy = Some(copy);
+        probes::save_done();
         copied
     }
 
@@ -1349,8 +1358,10 @@ impl<P: Parts> Sequence<P> {
     ///
     /// [`GpuError::Driver`] when the GPU cannot copy it.
     pub fn save(&mut self, gpu: Option<&Gpu>) -> Result<Saved<P::Notes>, GpuError> {
+        probes::save_start(self.next());
         let mut copy = self.take_copy();
         while self.save_next(gpu, &mut copy)? {}
+        probes::save_done();
         Ok(copy.saved)
     }
 
@@ -1392,6 +1403,7 @@ impl<P: Parts> Sequence<P> {
     ///
     /// When `saved` is of a sequence of another model.
     pub fn load(&mut self, gpu: Option<&Gpu>, saved: Saved<P::Notes>) -> Result<(), GpuError> {
+        probes::restore_start(saved.bytes());
         self.next = saved.next;
         self.parts.notes_mut().clone_from(&saved.notes);
         if self.next > 0 {
@@ -1418,6 +1430,7 @@ impl<P: Parts> Sequence<P> {
             same: usize::MAX,
             done: None,
         }));
+        probes::restore_done(self.next());
         Ok(())
     }
 }

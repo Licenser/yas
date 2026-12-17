@@ -497,6 +497,16 @@ impl<'a> State<'a> {
         self.cards.iter().position(|card| card.holds(expert))
     }
 
+    /// Tells a tracer where `expert` went, unless it lies where it did `before`: on the first card
+    /// that holds it, or in memory.
+    fn tell_move(&self, expert: Owner, before: Option<usize>) {
+        let now = self.card_with(expert);
+        if now != before {
+            let gpu = |card: Option<usize>| card.map(|card| self.cards[card].gpu.ordinal());
+            probes::expert_moved(expert.0, expert.1.0, gpu(before), gpu(now));
+        }
+    }
+
     /// Whether the cards run every expert of the layer of row `row`.
     fn on_cards(&self, row: usize) -> bool {
         let experts = self.layer(row).routed.count();
@@ -689,15 +699,18 @@ impl<'a> State<'a> {
         let Some(streaming) = &mut self.streaming else {
             return Ok(());
         };
-        let card = &mut self.cards[streaming.card];
+        let (c, lent) = (streaming.card, streaming.lent.take());
         if mem::take(&mut streaming.filled) {
-            card.leave();
+            for expert in self.cards[c].leave() {
+                let before = self.card_with(expert).map_or(c, |card| card.min(c));
+                self.tell_move(expert, Some(before));
+            }
             self.vacated = true;
         }
-        match streaming.lent.take() {
+        match lent {
             Some(lent) => {
                 drop(lent);
-                card.gpu.take_back()
+                self.cards[c].gpu.take_back()
             }
             None => Ok(()),
         }
@@ -778,7 +791,9 @@ impl<'a> State<'a> {
             }
         }
         for (expert, copy) in &copies {
+            let before = self.card_with(*expert);
             self.cards[c].lend(*expert, copy);
+            self.tell_move(*expert, before);
         }
         self.cards[c].expect(copies, true)
     }
@@ -1077,15 +1092,16 @@ impl<'a> State<'a> {
                 && self.backed(expert) == Backed::Yes
             {
                 let matrices = routed.in_memory(id).expect("an expert in memory");
+                let before = [expert, old].map(|expert| self.card_with(expert));
                 let slot = self.cards[c].replace(old, expert);
+                self.tell_move(expert, before[0]);
+                self.tell_move(old, before[1]);
                 // Its copy on a later card makes way for `old` in this same pass.
                 self.list(expert);
                 // SAFETY: the expert's place stays its own while its copy is on its way, and the pass
                 // queues no more work that reads `old` here.
                 let copy = unsafe { slot.fill(gpu, &matrices) }?;
                 copies.push((expert, routed.copy(gpu, id, copy)));
-                let placed = [probes::expert_placed, probes::expert_cached][c.min(1)];
-                placed(row, id.0, old.0, old.1.0);
                 left.push(old);
                 continue;
             }

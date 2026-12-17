@@ -19,6 +19,7 @@ use crate::lookup::{self, Lookup};
 use crate::matrix::Matrix;
 use crate::ngram::{Before, HashTables, Hashes, Lookback, NgramHash, NgramRules};
 use crate::payoff;
+use crate::probes;
 use crate::products::{self, Written};
 use crate::qwen4::config::{Config, ConfigError, Mixer};
 use crate::qwen4::kernels::{
@@ -111,6 +112,8 @@ struct Indexer<'a> {
 }
 
 struct Layer<'a> {
+    /// Where it stands among the model's layers, the next-token layer last.
+    number: usize,
     before_mix: Hyper<'a>,
     mix: Mix<'a>,
     before_moe: Hyper<'a>,
@@ -523,6 +526,7 @@ impl<'a> Model<'a> {
             tensors.weights(&name(&format!("ffn_{part}_shexp.weight")), cols, rows)
         });
         Ok(Layer {
+            number: l,
             before_mix: Self::hyper(tensors, config, &name("hc_attn"), true, gpu)?,
             mix,
             before_moe: Self::hyper(tensors, config, &name("hc_ffn"), true, gpu)?,
@@ -884,6 +888,7 @@ impl<'a> Model<'a> {
         let Some(last) = passes.next_back() else {
             return Ok(Vec::new());
         };
+        probes::forward_start(tokens.len(), sequence.next());
         let few = tokens.len() <= FEW;
         if !few {
             self.gpu.free_spare();
@@ -904,6 +909,7 @@ impl<'a> Model<'a> {
         let back = each && few && last.len() > 1;
         let streams = self.pass(last, sequence, &mut held, back, captures)?;
         self.keep_for_next(last, &streams, sequence, &mut held, back)?;
+        probes::head_start();
         let width = self.config.hyper.copies * self.config.dim;
         let rows = if each { last.len() } else { 1 };
         let last = self.gpu.suffix(&streams, (last.len() - rows) * width)?;
@@ -911,7 +917,10 @@ impl<'a> Model<'a> {
         let Read { x, .. } = self.read(&last, &self.head, int8, None)?;
         let logits = (self.output).apply_on_gpu(self.gpu, x.tokens())?;
         held.end()?;
-        self.gpu.download_rows(&logits, last.len() / width)
+        let logits = self.gpu.download_rows(&logits, last.len() / width)?;
+        probes::head_done();
+        probes::forward_done(tokens.len());
+        Ok(logits)
     }
 
     /// The next-token layer's drafts after `token`, the trunk's next, with their chances among
@@ -1256,10 +1265,17 @@ impl<'a> Model<'a> {
         let config = &self.config;
         let (copies, rank) = (config.hyper.copies, config.hyper.rank);
         let count = streams.len() / (copies * config.dim);
+        let mixer = match layer.mix {
+            Mix::Delta { .. } => c"delta net",
+            Mix::Attention(_) => c"attention",
+        };
+        probes::mixer_start(mixer, layer.number, count);
         let int8 = products::read_int8(self.gpu, &layer.mix.reading(), count);
         let Read { x, projected, .. } = self.read(streams, &layer.before_mix, int8, None)?;
         let (y, out) = self.mix(&layer.mix, x.tokens(), (state, steps), start)?;
         self.write_out(streams, out, y.tokens(), &projected)?;
+        probes::mixer_done(layer.number);
+        probes::moe_start(layer.number, count);
         let int8 = layer.moe.takes_rows(held, self.gpu, count);
         let routes = held
             .picks_here(&layer.moe.routed, count)
@@ -1283,6 +1299,7 @@ impl<'a> Model<'a> {
                 (self.kernels).hyper_write_parts(streams, &parts, &projected, rank, copies)?;
             }
         }
+        probes::moe_done(layer.number);
         Ok(())
     }
 
@@ -1698,6 +1715,7 @@ impl<'a> Model<'a> {
     ) -> Result<(), GpuError> {
         let gpu = self.gpu;
         let p = &self.config.ple;
+        probes::ngrams_start(p.layer, tokens.len());
         let hashes = self.ngrams.hash(tokens, &mut held.notes.lookback);
         let looked_up = self.lookup(&hashes).on_gpu(gpu, Lane::Work)?;
         let both = [&self.ple.key, &self.ple.value];
@@ -1726,6 +1744,7 @@ impl<'a> Model<'a> {
         self.kernels
             .ple_history(history, &normed.slice(..), copies * self.config.dim)?;
         held.normed = back.then_some(normed);
+        probes::ngrams_done(p.layer);
         Ok(())
     }
 }

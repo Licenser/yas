@@ -5,6 +5,7 @@ use super::between::Work;
 use crate::aside::Aside;
 use crate::experts::Picks;
 use crate::experts::profile::{Profile, ProfileError};
+use crate::probes;
 use std::path::Path;
 use std::sync::mpsc::Receiver;
 use std::{fs, io, mem};
@@ -83,6 +84,7 @@ impl Work<Desk<'_, '_, '_, '_>> for Learned {
         if !mem::take(&mut self.due) {
             return false;
         }
+        probes::learn_start();
         let picks = desk.model.places().take_picks();
         if picks.iter().flatten().any(|picks| *picks != Picks(0)) {
             for (layer, picks) in picks.iter().enumerate() {
@@ -90,6 +92,7 @@ impl Work<Desk<'_, '_, '_, '_>> for Learned {
             }
             self.file.hand(self.profile.clone());
         }
+        probes::learn_done();
         true
     }
 

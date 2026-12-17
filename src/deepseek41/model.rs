@@ -716,9 +716,9 @@ impl<'a> Model<'a> {
         let mut held = held.expect("places without a GPU");
         for block in &self.blocks {
             if let Some(engram) = &block.engram {
-                probes::engram_start(block.layer, tokens.len());
+                probes::ngrams_start(block.layer, tokens.len());
                 engram.apply(hashes.expect("a model with an engram hashes"), &mut stream);
-                probes::engram_done(block.layer);
+                probes::ngrams_done(block.layer);
             }
             if let Some(tap) = tapping.of(block.layer) {
                 tapping.take(tap, &stream, copies * dim);
@@ -832,11 +832,11 @@ impl<'a> Model<'a> {
             held.copy_ahead(&block.moe, kept)?;
             let tap = tapping.of(block.layer);
             if let Some(engram) = &block.engram {
-                probes::engram_start(block.layer, tokens.len());
+                probes::ngrams_start(block.layer, tokens.len());
                 last.add(kernels, &mut streams, attention_norm, eps)?;
                 let hashes = hashes.expect("a model with an engram hashes");
                 engram.apply_on_gpu(&kernels.rows, hashes, &*looked_up.take(i)?, &mut streams)?;
-                probes::engram_done(block.layer);
+                probes::ngrams_done(block.layer);
             }
             if let Some(tap) = tap {
                 last.add(kernels, &mut streams, attention_norm, eps)?;
@@ -1140,13 +1140,13 @@ impl<'a> Block<'a> {
     ) -> Vec<f32> {
         let (copies, eps) = (config.hyper.copies, config.norm_eps);
         let tokens = stream.len() / (copies * config.dim);
-        probes::attention_start(self.layer, tokens);
+        probes::mixer_start(c"attention", self.layer, tokens);
         let attention_mixes = self.attention_hyper.mix(stream);
         let x = collapsed(stream, pre, copies, &self.attention_norm, eps);
         let mut out = vec![0.0; x.len()];
         attend(&x, &mut out);
         expand(&attention_mixes, &out, stream);
-        probes::attention_done(self.layer);
+        probes::mixer_done(self.layer);
         probes::moe_start(self.layer, tokens);
         let moe_mixes = self.moe_hyper.mix(stream);
         // The experts read the copies as attention's coefficients collapse them.
@@ -1209,7 +1209,7 @@ impl<'a> Block<'a> {
         let next = &self.attention_hyper;
         // Attention's lane takes in its hyper-connection's mix, as on the host.
         let tokens = streams.len() / (COPIES * attention_norm.len());
-        probes::attention_start(self.layer, tokens);
+        probes::mixer_start(c"attention", self.layer, tokens);
         let step = Step {
             kernels,
             coefficients,
@@ -1219,7 +1219,7 @@ impl<'a> Block<'a> {
         let rounded = self.attention.reads_int8(kernels.gpu, tokens);
         let (_, attention_mixes, output) =
             step.mix_beside(output, streams, next, rounded, |x| attend(x.tokens()))?;
-        probes::attention_done(self.layer);
+        probes::mixer_done(self.layer);
         probes::moe_start(self.layer, tokens);
         // The experts read the copies as attention's coefficients collapse them.
         let step = Step {
