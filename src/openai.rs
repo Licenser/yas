@@ -2,11 +2,15 @@
 
 use crate::stats::{Stretch, TokensPerSecond};
 use crate::tokens::{TokenCount, TokenId};
-use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::time::Duration;
+use warning::UnreadFields;
+
+mod warning;
+
+pub use warning::{Given, Warning};
 
 /// Names a model.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -329,7 +333,7 @@ impl ReasoningBudget {
 /// the request names.
 #[derive(Debug, Deserialize)]
 pub struct ChatCompletionRequest {
-    pub messages: Vec<Message>,
+    pub messages: Given<Message>,
     #[serde(default)]
     pub stream: bool,
     pub stream_options: Option<StreamOptions>,
@@ -353,35 +357,32 @@ pub struct ChatCompletionRequest {
     #[serde(alias = "thinking_budget_tokens", alias = "thinking_token_budget")]
     pub reasoning_budget_tokens: Option<ReasoningBudget>,
     pub chat_template_kwargs: Option<TemplateKwargs>,
-    tools: Option<Vec<Tool>>,
+    tools: Option<Given<Tool>>,
     tool_choice: Option<ToolChoice>,
     #[serde(flatten)]
     unread: UnreadFields,
 }
 
-/// Fields yas does not read, of which it keeps no more than the name and whether they are set.
-#[derive(Debug, Default, PartialEq, Deserialize)]
-#[serde(transparent)]
-struct UnreadFields(BTreeMap<String, Option<IgnoredAny>>);
-
-impl UnreadFields {
-    /// The names of those that are set.
-    fn names(&self) -> impl Iterator<Item = &str> {
-        let set = self.0.iter().filter(|(_, value)| value.is_some());
-        set.map(|(name, _)| name.as_str())
-    }
-}
-
 impl ChatCompletionRequest {
-    /// The names of the fields the request sets and yas does not read, those of its template
-    /// values among them. Every request names a `model`, so that one is left out.
+    /// The fields the request sets and yas does not read, each by its place, where `[]` stands for
+    /// any item of a list. Every request names a `model`, so that one is left out.
     #[must_use]
     pub fn unread(&self) -> Vec<String> {
         let own = self.unread.names().filter(|name| *name != "model");
         let kwargs = self.chat_template_kwargs.iter();
-        let nested = kwargs.flat_map(|kwargs| kwargs.unread.names());
+        let kwargs = kwargs.flat_map(|kwargs| kwargs.unread.names());
+        let options = self.stream_options.iter();
+        let options = options.flat_map(|options| options.unread.names());
+        let tools = self.tools.iter().flat_map(Given::unread);
         own.map(str::to_owned)
-            .chain(nested.map(|name| format!("chat_template_kwargs.{name}")))
+            .chain(kwargs.map(|name| format!("chat_template_kwargs.{name}")))
+            .chain(options.map(|name| format!("stream_options.{name}")))
+            .chain(
+                self.messages
+                    .unread()
+                    .map(|place| format!("messages[]{place}")),
+            )
+            .chain(tools.map(|place| format!("tools[]{place}")))
             .collect()
     }
 
@@ -673,6 +674,8 @@ pub struct StreamOptions {
     /// Send token counts in a last chunk.
     #[serde(default)]
     pub include_usage: bool,
+    #[serde(flatten)]
+    unread: UnreadFields,
 }
 
 /// Text that ends generation: one string or a list.
@@ -736,6 +739,9 @@ pub struct ChatCompletion {
     pub choices: Vec<Choice>,
     pub usage: Usage,
     pub timings: Timings,
+    /// What of the request had no effect.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<Warning>,
 }
 
 /// One answer of a [`ChatCompletion`].
@@ -929,6 +935,9 @@ pub struct ChatCompletionChunk {
     /// Set beside the usage.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timings: Option<Timings>,
+    /// What of the request has no effect, in the first chunk.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<Warning>,
 }
 
 /// What one chunk adds to one choice.

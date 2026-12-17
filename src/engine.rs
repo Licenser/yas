@@ -19,7 +19,7 @@ use crate::generate::{self, Answered, Span};
 use crate::gpu::Bytes;
 use crate::model::{Model, Saved, Saving, Sequence};
 use crate::openai::{
-    ChatCompletionRequest, FinishReason, FunctionCall, ModelId, Timings, TokenLogprob,
+    ChatCompletionRequest, FinishReason, FunctionCall, ModelId, Timings, TokenLogprob, Warning,
 };
 use crate::payoff::{Chooser, Phase, Rule};
 use crate::prompt::form::{Answer, Form};
@@ -113,6 +113,14 @@ impl Reply {
     }
 }
 
+/// A job the engine took.
+#[derive(Debug)]
+pub struct Taken {
+    pub events: UnboundedReceiver<Event>,
+    /// What of its request has no effect.
+    pub warnings: Vec<Warning>,
+}
+
 /// Why the engine did not take a job.
 #[derive(Debug, thiserror::Error)]
 pub enum SubmitError {
@@ -197,8 +205,9 @@ impl Engine {
         }
     }
 
-    /// Turns `request` into a job and queues it without waiting, and returns the receiver for its
-    /// events. The board counts the job as taken, or as turned away by a full queue.
+    /// Turns `request` into a job and queues it without waiting, and gives the receiver for its
+    /// events and what of the request has no effect. The board counts the job as taken, or as
+    /// turned away by a full queue.
     ///
     /// # Errors
     ///
@@ -206,10 +215,7 @@ impl Engine {
     /// [`SubmitError::Prompt`] when the conversation cannot be given to the model,
     /// [`SubmitError::Full`] when the queue is full, [`SubmitError::Stopped`] when the engine has
     /// stopped taking jobs.
-    pub fn submit(
-        &self,
-        request: ChatCompletionRequest,
-    ) -> Result<UnboundedReceiver<Event>, SubmitError> {
+    pub fn submit(&self, request: ChatCompletionRequest) -> Result<Taken, SubmitError> {
         let mut biased = request.logit_bias.iter().flatten().map(|(&token, _)| token);
         if let Some(token) = biased.find(|&token| !self.prompter.holds(token)) {
             return Err(SubmitError::UnknownToken(token));
@@ -217,19 +223,21 @@ impl Engine {
         let prompt =
             self.prompter
                 .prompt(&request.messages, request.tools(), request.reasoning())?;
+        let form = self.prompter.form();
+        let warnings = request.warnings(self.prompter.levels(), form.start(&prompt.tokens));
         let (reply, events) = unbounded_channel();
         let job = Job {
             request,
             text: prompt.text,
             prompt: prompt.tokens,
             users: prompt.users,
-            form: Arc::clone(self.prompter.form()),
+            form: Arc::clone(form),
             reply: Reply(reply),
         };
         match self.jobs.offer(job) {
             Ok(()) => {
                 self.board.asked();
-                Ok(events)
+                Ok(Taken { events, warnings })
             }
             Err(TrySendError::Full(_)) => {
                 self.board.turned_away();

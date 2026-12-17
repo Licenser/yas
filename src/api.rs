@@ -1,12 +1,12 @@
 //! The API's routes: OpenAI's under `/v1`, the server's own under `/api`.
 
-use crate::engine::{Engine, Event, SubmitError};
+use crate::engine::{Engine, Event, SubmitError, Taken};
 use crate::markdown::to_html;
 use crate::openai::{
     AnswerCall, AssistantMessage, CallIndex, ChatCompletion, ChatCompletionChunk,
     ChatCompletionRequest, Choice, ChoiceIndex, ChunkChoice, CompletionId, Delta, ErrorBody,
     ErrorKind, ErrorResponse, FinishReason, FunctionCall, Logprobs, Model, ModelId, ModelList,
-    Role, Timings, TokenLogprob, ToolCallId, UnixSeconds, Usage,
+    Role, Timings, TokenLogprob, ToolCallId, UnixSeconds, Usage, Warning,
 };
 use crate::stats::{Experts, Heat, Stats};
 use axum::body::Bytes;
@@ -25,6 +25,7 @@ use rand::rngs::StdRng;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
+use std::mem;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -183,17 +184,13 @@ async fn chat_completions(State(api): State<Arc<Api>>, body: Bytes) -> Result<Re
         return Err(ApiError::BadRequest("`messages` must not be empty".into()));
     }
     let scored = request.scored().is_some();
-    if !scored && request.top_logprobs.is_some_and(|top| top.get() > 0) {
-        let reason = "`top_logprobs` above 0 needs `logprobs` to be true";
-        return Err(ApiError::BadRequest(reason.into()));
-    }
     let engine = api.engine()?;
     let stream = request.stream;
     let include_usage = request
         .stream_options
         .as_ref()
         .is_some_and(|options| options.include_usage);
-    let events = engine.submit(request)?;
+    let Taken { events, warnings } = engine.submit(request)?;
     let answer = Answer {
         id: CompletionId(format!(
             "chatcmpl-{}",
@@ -201,6 +198,7 @@ async fn chat_completions(State(api): State<Arc<Api>>, body: Bytes) -> Result<Re
         )),
         created: now(),
         model: engine.model().clone(),
+        warnings,
     };
     if stream {
         Ok(Sse::new(chunks(answer, events, include_usage)).into_response())
@@ -261,11 +259,13 @@ struct Answer {
     id: CompletionId,
     created: UnixSeconds,
     model: ModelId,
+    /// What of the request has no effect, until it is told.
+    warnings: Vec<Warning>,
 }
 
 impl Answer {
     fn chunk(
-        &self,
+        &mut self,
         choices: Vec<ChunkChoice>,
         took: Option<(Usage, Timings)>,
     ) -> Result<sse::Event, axum::Error> {
@@ -277,11 +277,12 @@ impl Answer {
             choices,
             usage,
             timings,
+            warnings: mem::take(&mut self.warnings),
         })
     }
 
     fn delta(
-        &self,
+        &mut self,
         delta: Delta,
         finish_reason: Option<FinishReason>,
     ) -> Result<sse::Event, axum::Error> {
@@ -295,7 +296,11 @@ impl Answer {
     }
 
     /// A chunk of `text` with the log probabilities of `tokens`.
-    fn scored(&self, text: String, tokens: Vec<TokenLogprob>) -> Result<sse::Event, axum::Error> {
+    fn scored(
+        &mut self,
+        text: String,
+        tokens: Vec<TokenLogprob>,
+    ) -> Result<sse::Event, axum::Error> {
         let choice = ChunkChoice {
             index: ChoiceIndex(0),
             delta: Delta {
@@ -361,6 +366,7 @@ async fn complete(
                     }],
                     usage: Usage::new(prompt, kept, completion),
                     timings,
+                    warnings: answer.warnings,
                 });
             }
         }
@@ -401,7 +407,7 @@ fn chunks(
         calls: 0,
     };
     stream::unfold(streaming, |mut streaming| async move {
-        let event = match std::mem::replace(&mut streaming.phase, Phase::Closed) {
+        let event = match mem::replace(&mut streaming.phase, Phase::Closed) {
             Phase::Opening => {
                 streaming.phase = Phase::Generating;
                 let delta = Delta {

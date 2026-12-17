@@ -226,7 +226,7 @@ async fn completion_joins_the_engines_text() {
     assert_eq!(text, "<｜begin▁of▁sentence｜>Hi");
     assert_eq!(prompt, TOKENIZER.encode(&text).unwrap());
     assert_eq!(
-        request.messages,
+        *request.messages,
         [Message::User {
             content: Content::Text("Hi".into())
         }]
@@ -469,10 +469,6 @@ async fn bad_requests_are_refused_with_the_reason() {
             r#"{"messages": [{"role": "user", "content": "Hi"}], "temperature": 2.5}"#,
             "temperature",
         ),
-        (
-            r#"{"messages": [{"role": "user", "content": "Hi"}], "top_logprobs": 2}"#,
-            "`logprobs`",
-        ),
     ] {
         let (status, error) = call(router(None, None), post(body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
@@ -481,6 +477,44 @@ async fn bad_requests_are_refused_with_the_reason() {
         let message = error["error"]["message"].as_str().unwrap();
         assert!(message.contains(reason), "{body}: {message}");
     }
+}
+
+/// What of a request has no effect comes beside the answer, in a stream's first chunk alone; a
+/// request that has its effect whole gets the answer by itself.
+#[tokio::test]
+async fn fields_without_an_effect_are_told_beside_the_answer() {
+    let (engine, _requests) = engine(vec![
+        Event::Text("Hi".into()),
+        finish(FinishReason::Stop, 1, 0, 1),
+    ]);
+    let app = router(Some(loaded(engine)), None);
+    let mut asked = json!({"top_logprobs": 2, "n": 3});
+    let warnings = json!([
+        {"param": "n", "message": "yas does not read this field"},
+        {"param": "top_logprobs", "message": "it needs `logprobs` to be true"},
+    ]);
+    let (status, body) = call(app.clone(), chat(&asked)).await;
+    assert_eq!(status, StatusCode::OK);
+    let body = json_of(&body);
+    assert_eq!(body["warnings"], warnings);
+    assert_eq!(body["choices"][0]["message"]["content"], "Hi");
+    asked["stream"] = json!(true);
+    let (_, stream) = call(app.clone(), chat(&asked)).await;
+    let chunks = stream
+        .split("\n\n")
+        .filter_map(|event| event.strip_prefix("data: "));
+    let chunks: Vec<Value> = chunks
+        .take_while(|data| *data != "[DONE]")
+        .map(json_of)
+        .collect();
+    assert_eq!(chunks[0]["warnings"], warnings);
+    assert!(
+        chunks[1..]
+            .iter()
+            .all(|chunk| chunk.get("warnings").is_none())
+    );
+    let (_, plain) = call(app, chat(&json!({}))).await;
+    assert!(json_of(&plain).get("warnings").is_none());
 }
 
 /// A log that a test reads back.

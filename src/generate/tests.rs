@@ -121,7 +121,7 @@ fn run_after(read: usize, extra: &Value, script: &[u32], context: u32, listening
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
     let request: ChatCompletionRequest = serde_json::from_value(request).unwrap();
-    let mut events = engine.submit(request).unwrap();
+    let mut events = engine.submit(request).unwrap().events;
     if !listening {
         events.close();
     }

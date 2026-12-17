@@ -421,7 +421,7 @@ fn called_with(arguments: &str) -> Result<ChatCompletionRequest, serde_json::Err
 #[test]
 fn a_call_without_arguments_may_write_them_empty() {
     let call = |arguments| called_with(arguments).unwrap().messages;
-    assert_eq!(call(""), call("{}"));
+    assert_eq!(*call(""), *call("{}"));
 }
 
 /// vLLM's clients write -1 for every token, others 0.
@@ -584,13 +584,13 @@ proptest! {
             .collect();
         prop_assert_eq!(request.tools(), offered);
         prop_assert_eq!(
-            request.messages,
+            &*request.messages,
             messages.into_iter().map(|(_, message)| message).collect::<Vec<_>>()
         );
         prop_assert_eq!(request.stream, stream.unwrap_or(false));
         prop_assert_eq!(
             request.stream_options,
-            include_usage.map(|include_usage| StreamOptions { include_usage })
+            include_usage.map(|include_usage| StreamOptions { include_usage, ..StreamOptions::default() })
         );
         prop_assert_eq!(request.max_completion_tokens, max_tokens.map(|(count, _)| count));
         prop_assert_eq!(request.temperature, temperature.map(Temperature));
@@ -687,6 +687,7 @@ proptest! {
         completion in token_count(),
     ) {
         let written = written(&ChatCompletion {
+            warnings: Vec::new(),
             id: CompletionId(id.clone()),
             created: UnixSeconds(created),
             model: ModelId(model.clone()),
@@ -734,6 +735,7 @@ proptest! {
         usage in option::of((token_count(), token_count(), token_count())),
     ) {
         let chunk = ChatCompletionChunk {
+            warnings: Vec::new(),
             id: CompletionId(id.clone()),
             created: UnixSeconds(created),
             model: ModelId(model.clone()),
