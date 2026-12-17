@@ -8,6 +8,7 @@ use crate::deepseek41::model::draft::Limits;
 use crate::engine::Slots;
 use crate::experts::ExpertBonus;
 use crate::gpu::{Bytes, Ordinal};
+use crate::model::asked::{Asked, DraftSource, Drafts};
 use crate::payoff::Rule;
 use clap::Parser;
 use std::fmt;
@@ -115,10 +116,10 @@ pub struct Cli {
     #[arg(long, env = "YAS_CACHE_RAM", default_value_t = CACHE_RAM)]
     cache_ram: Mebibytes,
 
-    /// Host memory, in GiB, for `DeepSeek`'s experts that are on the first GPU as well, the coldest
-    /// by the expert profile first. With any, the GPU's experts follow the text of the answers,
-    /// trading places with hotter ones in host memory; 0 keeps them in place. 1 with an expert
-    /// profile, unless set.
+    /// Host memory, in GiB, for experts that are on the first GPU as well, the coldest by the expert
+    /// profile first. With any, the GPU's experts follow the text of the answers, trading places
+    /// with hotter ones in host memory; 0 keeps them in place. 1 where experts can trade places,
+    /// unless set.
     #[arg(long, env = "YAS_EXPERT_RAM")]
     expert_ram: Option<Gibibytes>,
 }
@@ -128,9 +129,6 @@ const SLOTS: NonZeroUsize = NonZeroUsize::new(4).expect("more than none");
 
 /// Host memory for conversations that left the GPU unless told otherwise.
 const CACHE_RAM: Mebibytes = Mebibytes(Bytes::mib(8192));
-
-/// Host memory for experts on the first GPU, with an expert profile, unless told otherwise.
-const EXPERT_RAM: Bytes = Bytes::gib(1);
 
 /// An amount of memory given as a whole number of mebibytes.
 #[derive(Clone, Copy, Debug)]
@@ -196,40 +194,35 @@ impl Cli {
         self.model.as_deref()
     }
 
-    /// The files that add to the model's.
+    /// Everything asked of the model.
     #[must_use]
-    pub fn tables(&self) -> &[PathBuf] {
-        &self.tables
+    pub fn asked(&self) -> Asked {
+        let from = match &self.drafter {
+            Some(path) => Some(DraftSource::File(path.clone())),
+            None => self.own_drafts.map(|_| DraftSource::Own),
+        };
+        Asked {
+            tables: self.tables.clone(),
+            cards: self.gpus.clone(),
+            expert_profile: self.expert_profile.clone(),
+            learned_profile: self.learned_profile.clone(),
+            expert_ram: self.expert_ram.map(|ram| ram.0),
+            expert_bonus: self.expert_bonus,
+            drafts: from.map(|from| Drafts {
+                from,
+                rule: self.own_drafts.or(self.drafts),
+                card: self.draft_card,
+                out: self.drafter_out,
+            }),
+            slots: Slots(self.slots),
+            cache_ram: self.cache_ram.0,
+        }
     }
 
     /// The file of the chat template that replaces the model's, if one is given.
     #[must_use]
     pub fn chat_template(&self) -> Option<&Path> {
         self.chat_template.as_deref()
-    }
-
-    /// The expert profile to place the experts by, if any.
-    #[must_use]
-    pub fn expert_profile(&self) -> Option<&Path> {
-        self.expert_profile.as_deref()
-    }
-
-    /// The file to learn an expert profile in, if any.
-    #[must_use]
-    pub fn learned_profile(&self) -> Option<&Path> {
-        self.learned_profile.as_deref()
-    }
-
-    /// The bonus that steers an answer's picks toward the experts on the first GPU, if any.
-    #[must_use]
-    pub fn expert_bonus(&self) -> Option<ExpertBonus> {
-        self.expert_bonus
-    }
-
-    /// The ordinals of the GPUs to use; empty for the roomiest alone.
-    #[must_use]
-    pub fn gpus(&self) -> &[Ordinal] {
-        &self.gpus
     }
 
     /// The directory to serve the GUI's files from, if one is given.
@@ -242,54 +235,5 @@ impl Cli {
     #[must_use]
     pub fn log(&self) -> Option<&Path> {
         self.log.as_deref()
-    }
-
-    /// The drafter's file, if one is given.
-    #[must_use]
-    pub fn drafter(&self) -> Option<&Path> {
-        self.drafter.as_deref()
-    }
-
-    /// The ordinal of the drafter's GPU, if one is given.
-    #[must_use]
-    pub fn draft_card(&self) -> Option<Ordinal> {
-        self.draft_card
-    }
-
-    /// The rule the drafter's drafts are read by, if one is given.
-    #[must_use]
-    pub fn drafts(&self) -> Option<Rule> {
-        self.drafts
-    }
-
-    /// The limits that rest a failing drafter, if they are given.
-    #[must_use]
-    pub fn drafter_out(&self) -> Option<Limits> {
-        self.drafter_out
-    }
-
-    /// The rule the model reads its own next-token layer's drafts by, when it decodes with them.
-    #[must_use]
-    pub fn own_drafts(&self) -> Option<Rule> {
-        self.own_drafts
-    }
-
-    /// How many conversations the GPU keeps at once.
-    #[must_use]
-    pub fn slots(&self) -> Slots {
-        Slots(self.slots)
-    }
-
-    /// Host memory for conversations that left the GPU.
-    #[must_use]
-    pub fn cache_ram(&self) -> Bytes {
-        self.cache_ram.0
-    }
-
-    /// Host memory for experts that are on the first GPU as well.
-    #[must_use]
-    pub fn expert_ram(&self) -> Bytes {
-        let unless_set = || (self.expert_profile.as_ref()).map_or(Bytes(0), |_| EXPERT_RAM);
-        self.expert_ram.map_or_else(unless_set, |ram| ram.0)
     }
 }

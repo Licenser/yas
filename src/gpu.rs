@@ -2153,6 +2153,16 @@ impl Gpu {
         Ok(self.stream.context().name()?)
     }
 
+    /// How many GPUs the machine has.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when CUDA cannot list them.
+    pub fn count() -> Result<usize, GpuError> {
+        result::init()?;
+        Ok((0..result::device::get_count()?).count())
+    }
+
     /// The ordinal of the GPU with the most memory.
     ///
     /// # Errors

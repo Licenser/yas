@@ -1,5 +1,8 @@
 //! The models the engine serves, each behind the same calls.
 
+pub mod asked;
+pub mod load;
+
 use crate::deepseek41;
 use crate::deepseek41::model::Place;
 use crate::experts::{Picks, PlaceId};

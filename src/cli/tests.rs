@@ -1,6 +1,7 @@
 use super::Cli;
 use crate::deepseek41::model::draft::{Limits, Verify};
 use crate::gpu::Bytes;
+use crate::model::asked::DraftSource;
 use crate::payoff::Rule;
 use clap::Parser;
 use clap::error::ErrorKind;
@@ -26,7 +27,14 @@ fn an_expert_bonus_is_a_share_given_without_a_learned_profile() {
 /// model and on whether a failing drafter is to rest.
 #[test]
 fn a_drafter_reads_by_the_default_rule_unless_given_another() {
-    let read = |args: &[&str]| Cli::try_parse_from(args).unwrap().drafts();
+    let read = |args: &[&str]| {
+        Cli::try_parse_from(args)
+            .unwrap()
+            .asked()
+            .drafts
+            .unwrap()
+            .rule
+    };
     assert_eq!(read(&["yas", "--drafter", "d.gguf"]), None);
     let named = |rule| read(&["yas", "--drafter", "d.gguf", "--drafts", rule]).unwrap();
     assert_eq!(named("tuned"), Rule::Tuned);
@@ -61,7 +69,9 @@ fn a_rule_needs_a_drafter_and_one_of_the_forms() {
 /// limits are turned down without a drafter, and limits that do not parse are turned down.
 #[test]
 fn drafter_out_reads_its_limits_beside_a_drafter() {
-    let out = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.drafter_out());
+    let out = |args: &[&str]| {
+        Cli::try_parse_from(args).map(|cli| cli.asked().drafts.and_then(|drafts| drafts.out))
+    };
     let limits: Limits = "3:256:4096".parse().unwrap();
     let drafter = ["yas", "--drafter", "d.gguf"];
     assert_eq!(out(&drafter).unwrap(), None);
@@ -77,7 +87,11 @@ fn drafter_out_reads_its_limits_beside_a_drafter() {
 /// given another, and never beside a drafter, whose drafts a step would read in their place.
 #[test]
 fn own_drafts_are_asked_for_by_a_rule_and_stand_without_a_drafter() {
-    let own = |args: &[&str]| Cli::try_parse_from(args).unwrap().own_drafts();
+    let own = |args: &[&str]| {
+        let drafts = Cli::try_parse_from(args).unwrap().asked().drafts?;
+        assert_eq!(drafts.from, DraftSource::Own);
+        drafts.rule
+    };
     assert_eq!(own(&["yas"]), None);
     assert_eq!(own(&["yas", "--own-drafts"]), Some(Rule::Tuned));
     let gated = Rule::Set(Verify::Gated {
@@ -92,21 +106,10 @@ fn own_drafts_are_asked_for_by_a_rule_and_stand_without_a_drafter() {
     assert_eq!(often.kind(), ErrorKind::ValueValidation);
 }
 
-/// Experts trade places by default where a profile tells which are cold; a value given counts.
-#[test]
-fn experts_trade_places_by_default_with_an_expert_profile() {
-    let ram = |args: &[&str]| Cli::try_parse_from(args).unwrap().expert_ram();
-    assert_eq!(ram(&["yas"]), Bytes(0));
-    assert_eq!(ram(&["yas", "--expert-profile", "p"]), Bytes::gib(1));
-    let given = |gib| ram(&["yas", "--expert-profile", "p", "--expert-ram", gib]);
-    assert_eq!(given("0"), Bytes(0));
-    assert_eq!(given("32"), Bytes::gib(32));
-}
-
 /// Memory is given in the option's unit; more than can be addressed is turned down.
 #[test]
 fn memory_is_given_in_units() {
-    let saved = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.cache_ram());
+    let saved = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.asked().cache_ram);
     assert_eq!(saved(&["yas"]).unwrap(), Bytes::gib(8));
     assert_eq!(saved(&["yas", "--cache-ram", "3"]).unwrap(), Bytes::mib(3));
     for (option, most) in [

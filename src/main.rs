@@ -13,33 +13,19 @@ use yas::api::{self, Load};
 use yas::calls::CallLog;
 use yas::cli::Cli;
 use yas::console::Console;
-use yas::deepseek41::config::{Config, ConfigError};
-use yas::deepseek41::load::LoadError;
-use yas::deepseek41::model::draft::{
-    Breaker, DraftError, Drafter, Drafting, Kind, Verify, vocabulary,
-};
-use yas::deepseek41::model::{Model as DeepSeek, PASS, gpu_context};
-use yas::engine::{
-    self, Engine, Holding, Job, Learned, LearnedError, Queue, QueueDepth, Slots, Teller,
-};
-use yas::experts::ExpertBonus;
-use yas::experts::profile::{Profile, ProfileError};
-use yas::gguf::{Absent, Gguf, GgufError, Metadata, MetadataError};
-use yas::gpu::{Bytes, Gpu, GpuError, Ordinal};
+use yas::deepseek41::model::draft::Drafting;
+use yas::engine::{self, Engine, Job, Learned, Queue, QueueDepth, Teller};
+use yas::gguf::{Metadata, MetadataError};
 use yas::gui::{self, Files, NoPage};
-use yas::model::Model;
+use yas::model::load::{LoadError, Loaded, Opened};
 use yas::openai::ModelId;
-use yas::payoff::Rule;
 use yas::progress::{LoadProgress, Phase};
 use yas::prompt::{Prompter, PrompterError};
-use yas::qwen4;
 use yas::server::{self, ServeError};
 use yas::stats::Board;
-use yas::tensors::TensorError;
 use yas::threads::{self, ThreadsError};
 use yas::tokenizer::{Tokenizer, TokenizerError};
 use yas::tokens::TokenCount;
-use yas::weights::plan::Readers;
 
 /// How many jobs may wait while the engine answers another.
 const WAITING: QueueDepth = QueueDepth(16);
@@ -73,62 +59,24 @@ enum StartError {
     Gui(#[from] NoPage),
     #[error("cannot start the engine's threads: {0}")]
     Threads(#[from] ThreadsError),
-    #[error("cannot open the model: {0}")]
-    Gguf(#[from] GgufError),
+    #[error(transparent)]
+    Model(#[from] LoadError),
     #[error("cannot read the model's metadata: {0}")]
     Metadata(#[from] MetadataError),
-    #[error("cannot read the model's configuration: {0}")]
-    Config(#[from] ConfigError),
     #[error("cannot read the model's tokenizer: {0}")]
     Tokenizer(#[from] TokenizerError),
     #[error("cannot read the model's chat template: {0}")]
     Prompter(#[from] PrompterError),
     #[error("cannot read the chat template {}: {source}", path.display())]
     Template { path: PathBuf, source: io::Error },
-    #[error("cannot read the expert profile: {0}")]
-    ProfileFile(#[source] io::Error),
     #[error("cannot open the call log {}: {source}", path.display())]
     Log { path: PathBuf, source: io::Error },
-    #[error("the expert profile does not fit the model: {0}")]
-    Profile(#[from] ProfileError),
-    #[error(transparent)]
-    Learned(#[from] LearnedError),
-    #[error("cannot open the GPU: {0}")]
-    Gpu(#[from] GpuError),
-    #[error("cannot load the model: {0}")]
-    Load(#[from] LoadError),
-    #[error("cannot load the model: {source}, and {absent}")]
-    Absent {
-        source: LoadError,
-        absent: Box<Absent>,
-    },
-    #[error("cannot load the model: {0}")]
-    Qwen4Load(#[from] qwen4::model::LoadError),
-    #[error("cannot open the drafter: {0}")]
-    DraftFile(#[source] GgufError),
-    #[error("cannot load the drafter: {0}")]
-    Draft(#[from] DraftError),
-    #[error("--drafter-out needs a gated rule: --drafts gated:<kept>:<chance>")]
-    Ungated,
     #[error("cannot start a thread: {0}")]
     Spawn(#[source] io::Error),
     #[error("the engine thread stopped while loading the model")]
     Stopped,
     #[error("the engine thread stopped, so the server has stopped too")]
     EngineStopped,
-}
-
-impl StartError {
-    /// The load's failure, told with the shards not on disk when it misses a tensor.
-    fn load(err: LoadError, absent: Option<&Absent>) -> Self {
-        match (err, absent) {
-            (source @ LoadError::Tensor(TensorError::Missing(_)), Some(absent)) => Self::Absent {
-                source,
-                absent: Box::new(absent.clone()),
-            },
-            (err, _) => Self::Load(err),
-        }
-    }
 }
 
 /// Serves the API until Ctrl-C, while the model `cli` names loads and `console` shows how far, then
@@ -160,7 +108,7 @@ fn run(cli: &Arc<Cli>, console: &Console) -> Result<(), StartError> {
 
 /// How a model's load ended: with the receiver that completes once its engine thread has ended,
 /// or with why it failed.
-type Loaded = Result<oneshot::Receiver<()>, StartError>;
+type Started = Result<oneshot::Receiver<()>, StartError>;
 
 /// Loads the model at `path` into `load` on a thread of its own; the receiver tells how that went.
 fn spawn_load(
@@ -168,7 +116,7 @@ fn spawn_load(
     path: &Path,
     console: &Console,
     load: &Arc<Load>,
-) -> Result<oneshot::Receiver<Loaded>, StartError> {
+) -> Result<oneshot::Receiver<Started>, StartError> {
     let (told, loaded) = oneshot::channel();
     let (cli, path) = (Arc::clone(cli), path.to_owned());
     let (console, load) = (console.clone(), Arc::clone(load));
@@ -197,26 +145,8 @@ fn start(
     let started = Instant::now();
     tracing::info!("loading {}", path.display());
     threads::start(&threads::engine_cpus()?)?;
-    let mut gguf = Gguf::open(path)?.telling(Arc::clone(load.progress()));
-    if let Some(absent) = gguf.absent() {
-        tracing::warn!("{absent}");
-    }
-    for tables in cli.tables() {
-        gguf.add(tables)?;
-    }
-    let metadata = gguf.metadata();
-    let architecture = match metadata.str("general.architecture")? {
-        qwen4::config::ARCHITECTURE => {
-            Architecture::Qwen4(qwen4::config::Config::from_metadata(metadata)?)
-        }
-        _ => Architecture::DeepSeek(Config::from_metadata(metadata)?),
-    };
-    let own_drafts = own_drafts(cli, &mut gguf, &architecture)?;
-    let metadata = gguf.metadata();
-    let context = match &architecture {
-        Architecture::DeepSeek(config) => gpu_context(config, PASS),
-        Architecture::Qwen4(config) => config.context_tokens(),
-    };
+    let (opened, learned) = Opened::open(path, cli.asked(), load.progress())?;
+    let metadata = opened.metadata();
     let tokenizer = Arc::new(Tokenizer::from_metadata(metadata)?);
     let log = (cli.log())
         .map(|path| {
@@ -226,50 +156,15 @@ fn start(
             })
         })
         .transpose()?;
-    let prompter = prompter(cli, metadata, Arc::clone(&tokenizer), context)?;
+    let prompter = prompter(cli, metadata, Arc::clone(&tokenizer), opened.context())?;
     let id = ModelId(metadata.str("general.name")?.to_owned());
-    let experts = match &architecture {
-        Architecture::DeepSeek(config) => config.moe.experts,
-        Architecture::Qwen4(config) => config.moe.experts,
-    };
-    let (learned, profile) = profiles(cli, experts)?;
-    if cli.expert_ram() > Bytes(0) && profile.is_none() {
-        tracing::warn!("no expert profile tells which experts make way; --expert-ram does nothing");
-    }
-    let drafts = match &architecture {
-        Architecture::DeepSeek(_) => {
-            if cli.own_drafts().is_some() {
-                tracing::warn!(
-                    "own drafts come from Qwen4's next-token layer; this model ignores them"
-                );
-            }
-            cli.drafter()
-                .map(drafts(cli, load.progress()))
-                .transpose()?
-        }
-        Architecture::Qwen4(_) => None,
-    };
-    let ordinals = match cli.gpus() {
-        [] => vec![Gpu::roomiest()?],
-        ordinals => ordinals.to_vec(),
-    };
     let (mut engine, queue) = Engine::new(id, prompter, WAITING);
     let loading = Loading {
         board: Arc::clone(engine.board()),
-        gguf,
-        architecture,
-        ordinals,
-        profile,
+        opened,
         learned,
-        bonus: cli.expert_bonus(),
         log,
         tokenizer,
-        context,
-        drafts,
-        own_drafts,
-        slots: cli.slots(),
-        saved: cli.cache_ram(),
-        expert_ram: cli.expert_ram(),
     };
     let (loaded, outcome) = mpsc::sync_channel(1);
     let (alive, gone) = oneshot::channel::<()>();
@@ -325,68 +220,15 @@ fn wait(
     }
 }
 
-/// The learned profile `cli` names and the profile that places the experts, for layers of
-/// `experts` routed experts.
-fn profiles(cli: &Cli, experts: usize) -> Result<(Option<Learned>, Option<Profile>), StartError> {
-    let shipped = (cli.expert_profile())
-        .map(|path| profile_in(path, experts))
-        .transpose()?;
-    Ok(match cli.learned_profile() {
-        Some(path) => {
-            let (learned, profile) = Learned::open(path, shipped, experts)?;
-            (Some(learned), profile)
-        }
-        None => (None, shipped),
-    })
-}
-
-/// The architecture of the model to load, with its settings.
-enum Architecture {
-    DeepSeek(Config),
-    Qwen4(qwen4::config::Config),
-}
-
-/// The profile in the file at `path`, for layers of `experts` routed experts.
-fn profile_in(path: &Path, experts: usize) -> Result<Profile, StartError> {
-    let bytes = fs::read(path).map_err(StartError::ProfileFile)?;
-    Ok(Profile::from_bytes(&bytes, experts)?)
-}
-
 /// What the engine thread loads the model from, and reads its jobs with.
 struct Loading {
     /// Where the engine thread tells what its answers came to.
     board: Arc<Board>,
-    gguf: Gguf,
-    architecture: Architecture,
-    /// The GPUs to open, the first holding the weights every token needs.
-    ordinals: Vec<Ordinal>,
-    /// The profile that places the experts.
-    profile: Option<Profile>,
+    opened: Opened,
     learned: Option<Learned>,
-    /// The bonus that steers an answer's picks toward the experts on the first GPU.
-    bonus: Option<ExpertBonus>,
     /// Where the engine thread logs each answered request.
     log: Option<CallLog>,
     tokenizer: Arc<Tokenizer>,
-    context: TokenCount,
-    /// The drafter, when the model decodes with drafts.
-    drafts: Option<Drafts>,
-    /// The rule of the drafts of the model's own next-token layer, when it decodes with them.
-    own_drafts: Option<Rule>,
-    slots: Slots,
-    /// Host memory for conversations that left the GPU.
-    saved: Bytes,
-    /// Host memory for experts that are on the first GPU as well.
-    expert_ram: Bytes,
-}
-
-/// A drafter's file, the ordinal of its GPU when one is named, the rule its drafts are read by,
-/// and the breaker that rests it when one is asked for.
-struct Drafts {
-    gguf: Gguf,
-    card: Option<Ordinal>,
-    rule: Rule,
-    breaker: Option<Breaker>,
 }
 
 impl Loading {
@@ -398,186 +240,55 @@ impl Loading {
         loaded: &SyncSender<Result<TokenCount, StartError>>,
         alive: oneshot::Sender<()>,
     ) {
-        // A send that fails finds the server gone, with no one left to tell.
-        let gpus: Vec<Gpu> = match self.ordinals.into_iter().map(Gpu::new).collect() {
-            Ok(gpus) => gpus,
+        let cards = match self.opened.cards() {
+            Ok(cards) => cards,
             Err(err) => {
-                let _ = loaded.send(Err(StartError::Gpu(err)));
+                // A send that fails finds the server gone, with no one left to tell.
+                let _ = loaded.send(Err(err.into()));
                 return;
             }
         };
-        // The drafter loads first, so the model places its experts in the room it leaves.
-        let own_card = match &self.drafts {
-            Some(Drafts {
-                card: Some(ordinal),
-                ..
-            }) if !gpus.iter().any(|gpu| gpu.ordinal() == *ordinal) => match Gpu::new(*ordinal) {
-                Ok(gpu) => Some(gpu),
-                Err(err) => {
-                    let _ = loaded.send(Err(StartError::Gpu(err)));
-                    return;
-                }
-            },
-            _ => None,
-        };
-        let profile = self.profile.as_ref();
-        let drafter = match (&self.drafts, &self.architecture) {
-            (Some(drafts), Architecture::DeepSeek(config)) => {
-                match drafts.load(&self.gguf, config, profile, &gpus, own_card.as_ref()) {
-                    Ok(drafter) => Some(drafter),
-                    Err(err) => {
-                        let _ = loaded.send(Err(StartError::Draft(err)));
-                        return;
-                    }
-                }
-            }
-            _ => None,
-        };
-        let drafts = (drafter.as_ref().zip(self.drafts.as_ref())).map(|(drafter, drafts)| {
-            let drafting = Drafting::new(drafter, drafts.rule, self.context);
-            (drafter, drafting, drafts.breaker(drafter))
-        });
-        let loading = match self.architecture {
-            Architecture::DeepSeek(config) => {
-                let (readers, ram) = (Readers::default(), self.expert_ram);
-                DeepSeek::load_following(&self.gguf, config, &gpus, readers, PASS, profile, ram)
-                    .map(|model| Model::DeepSeek(Box::new(model)))
-                    .map_err(|err| StartError::load(err, self.gguf.absent()))
-            }
-            Architecture::Qwen4(_) => {
-                let next = self.own_drafts.is_some();
-                qwen4::model::Model::load(&self.gguf, &gpus[0], next, profile)
-                    .map(|model| Model::Qwen4(Box::new(model)))
-                    .map_err(StartError::Qwen4Load)
-            }
-        };
-        match loading {
-            Ok(mut model) => {
-                // Dropped before the model, whose memory takes seconds to free, also in a panic.
-                let _alive = alive;
-                let context = match &model {
-                    Model::DeepSeek(_) => self.context,
-                    Model::Qwen4(model) => self.context.min(model.context()),
-                };
-                let _ = loaded.send(Ok(context));
-                // Pinned once the load's threads have started, which then keep every CPU.
-                threads::pin(threads::ENGINE_CPU);
-                if let Model::DeepSeek(model) = &mut model {
-                    model.steer(self.bonus);
-                }
-                let teller = Teller::new(self.board, &gpus);
-                let holding = Holding {
-                    context,
-                    slots: self.slots,
-                    saved: self.saved,
-                };
-                engine::serve(
-                    queue,
-                    &mut model,
-                    &self.tokenizer,
-                    holding,
-                    self.learned,
-                    self.log,
-                    drafts,
-                    self.own_drafts,
-                    teller,
-                );
-            }
+        let Loaded {
+            mut model,
+            drafter,
+            reads,
+            holding,
+        } = match self.opened.load(&cards) {
+            Ok(ready) => ready,
             Err(err) => {
-                let _ = loaded.send(Err(err));
+                let _ = loaded.send(Err(err.into()));
+                return;
             }
-        }
-    }
-}
-
-impl Drafts {
-    /// The drafter for the backbone in `backbone` of `config`: on the GPU of `gpus` with the
-    /// ordinal named, or on `own`, or on the first of `gpus`.
-    fn load<'a>(
-        &'a self,
-        backbone: &Gguf,
-        config: &Config,
-        profile: Option<&Profile>,
-        gpus: &'a [Gpu],
-        own: Option<&'a Gpu>,
-    ) -> Result<Drafter<'a>, DraftError> {
-        let named = |gpu: &&Gpu| self.card.is_none_or(|ordinal| gpu.ordinal() == ordinal);
-        let gpu = own.or_else(|| gpus.iter().find(named)).unwrap_or(&gpus[0]);
-        let drafter = Drafter::load_on(&self.gguf, config, vocabulary(backbone), profile, gpu)?;
-        tracing::info!("drafting on GPU {}", gpu.ordinal());
-        Ok(drafter)
-    }
-
-    /// The breaker that rests `drafter`, when one is asked for and a test can score the drafter:
-    /// a `DFly2` drafter hands a ring no rows.
-    fn breaker(&self, drafter: &Drafter) -> Option<Breaker> {
-        let breaker = self.breaker.clone()?;
-        if drafter.settings().kind == Kind::DFly2 {
-            tracing::warn!("--drafter-out leaves a DFly2 drafter drafting: a test cannot score it");
-            return None;
-        }
-        Some(breaker)
-    }
-}
-
-/// The rule Qwen4 reads its next-token layer's drafts by, when `cli` asks for them; a drafter's
-/// file puts its layer in `gguf` in place of the model's.
-fn own_drafts(
-    cli: &Cli,
-    gguf: &mut Gguf,
-    architecture: &Architecture,
-) -> Result<Option<Rule>, StartError> {
-    let Architecture::Qwen4(config) = architecture else {
-        return Ok(None);
-    };
-    if cli.draft_card().is_some() || cli.drafter_out().is_some() {
-        tracing::warn!(
-            "--draft-card and --drafter-out are for DeepSeek's drafters; this model ignores them"
-        );
-    }
-    let rule = match cli.drafter() {
-        Some(path) => {
-            let layer = format!("blk.{}.", config.layers.len());
-            gguf.replace(path, &layer).map_err(StartError::DraftFile)?;
-            tracing::info!("drafting with the next-token layer of {}", path.display());
-            Some(cli.drafts().unwrap_or(Rule::Tuned))
-        }
-        None => cli.own_drafts(),
-    };
-    if rule.is_some() && config.next.is_none() {
-        tracing::warn!("the model has no next-token layer to draft with");
-    }
-    Ok(rule)
-}
-
-/// Opens the drafter at a path with the card, the rule and the breaker `cli` names; a breaker
-/// needs a gated rule, which is then the default in place of the tuned one.
-fn drafts(cli: &Cli, progress: &Arc<LoadProgress>) -> impl Fn(&Path) -> Result<Drafts, StartError> {
-    let (card, out) = (cli.draft_card(), cli.drafter_out());
-    let gated = || (Verify::DEFAULT.parse()).expect("the default rule is of the forms");
-    let default = || out.map_or(Rule::Tuned, |_| Rule::Set(gated()));
-    let rule = cli.drafts().unwrap_or_else(default);
-    move |path| {
-        let breaker = |limits| match rule {
-            Rule::Set(verify) => Breaker::new(limits, verify).ok_or(StartError::Ungated),
-            Rule::Tuned => Err(StartError::Ungated),
         };
-        let breaker = out.map(breaker).transpose()?;
-        let gguf = Gguf::open(path)
-            .map_err(StartError::DraftFile)?
-            .telling(Arc::clone(progress));
-        Ok(Drafts {
-            gguf,
-            card,
-            rule,
-            breaker,
-        })
+        // Dropped before the model, whose memory takes seconds to free, also in a panic.
+        let _alive = alive;
+        let _ = loaded.send(Ok(holding.context));
+        // Pinned once the load's threads have started, which then keep every CPU.
+        threads::pin(threads::ENGINE_CPU);
+        let (rule, breaker) = reads.unzip();
+        let drafts = (drafter.as_ref().zip(rule)).map(|(drafter, rule)| {
+            let drafting = Drafting::new(drafter, rule, holding.context);
+            (drafter, drafting, breaker.flatten())
+        });
+        let own_drafts = rule.filter(|_| drafter.is_none());
+        let teller = Teller::new(self.board, &cards.model);
+        engine::serve(
+            queue,
+            &mut model,
+            &self.tokenizer,
+            holding,
+            self.learned,
+            self.log,
+            drafts,
+            own_drafts,
+            teller,
+        );
     }
 }
 
 /// Completes on Ctrl-C, or once the model of `loading` failed to load or its engine thread has
 /// ended, which it tells `report`.
-async fn stopped(loading: Option<oneshot::Receiver<Loaded>>, report: oneshot::Sender<StartError>) {
+async fn stopped(loading: Option<oneshot::Receiver<Started>>, report: oneshot::Sender<StartError>) {
     let ended = async {
         match loading {
             Some(loading) => ended(loading).await,
@@ -593,7 +304,7 @@ async fn stopped(loading: Option<oneshot::Receiver<Loaded>>, report: oneshot::Se
 }
 
 /// Why the model of `loading` cannot answer: its load failed, or its engine thread has ended.
-async fn ended(loading: oneshot::Receiver<Loaded>) -> StartError {
+async fn ended(loading: oneshot::Receiver<Started>) -> StartError {
     match loading.await {
         Ok(Ok(gone)) => {
             drop(gone.await);
