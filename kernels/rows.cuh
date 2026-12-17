@@ -87,22 +87,40 @@ extern "C" __global__ void route(const float* logits, const float* bias, unsigne
                 experts, used, normalize, scale, softmax, blockDim.x, [] { __syncthreads(); });
 }
 
+// Picks a thread of `add_picks` loads at once.
+constexpr int PICKS_AHEAD = 8;
+
 // Adds to each of `tokens` rows of `to` its `picks` rows of `from` in order; an index past `count` ends them.
 extern "C" __global__ void add_picks(const float* from, const unsigned* picks, float* to, int per_token, int count,
                                      int width, int tokens) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < static_cast<size_t>(tokens) * width) {
-        const size_t token = i / width, column = i % width;
-        float sum = to[i];
-        for (int k = 0; k < per_token; ++k) {
-            const unsigned row = picks[token * per_token + k];
-            if (row >= static_cast<unsigned>(count)) {
-                break;
-            }
-            sum = __fadd_rn(sum, from[static_cast<size_t>(row) * width + column]);
-        }
-        to[i] = sum;
+    if (i >= static_cast<size_t>(tokens) * width) {
+        return;
     }
+    const size_t token = i / width, column = i % width;
+    float sum = to[i];
+    bool more = true;
+    for (int first = 0; first < per_token && more; first += PICKS_AHEAD) {
+        unsigned rows[PICKS_AHEAD];
+        float ahead[PICKS_AHEAD];
+#pragma unroll
+        for (int k = 0; k < PICKS_AHEAD; ++k) {
+            rows[k] = first + k < per_token ? picks[token * per_token + first + k] : ~0u;
+        }
+#pragma unroll
+        for (int k = 0; k < PICKS_AHEAD; ++k) {
+            const bool in = rows[k] < static_cast<unsigned>(count);
+            ahead[k] = in ? from[static_cast<size_t>(rows[k]) * width + column] : 0.0f;
+        }
+#pragma unroll
+        for (int k = 0; k < PICKS_AHEAD; ++k) {
+            more = more && rows[k] < static_cast<unsigned>(count);
+            if (more) {
+                sum = __fadd_rn(sum, ahead[k]);
+            }
+        }
+    }
+    to[i] = sum;
 }
 
 // Turns each of the `n` gate values into its row's weight times silu(gate) * up, the two clamped
