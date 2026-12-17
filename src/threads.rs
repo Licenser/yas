@@ -274,6 +274,13 @@ impl Crew {
         self.workers.len() + 1
     }
 
+    /// Whether jobs the calling thread asks spread over the crew, which they do unless it has a part
+    /// in one already.
+    #[must_use]
+    pub fn spreads(&self) -> bool {
+        !self.workers.is_empty() && !BUSY.get()
+    }
+
     /// Runs `task` on each of `items`, spread over the crew and the calling thread; returns once
     /// every item is done. The jobs a task asks run on its thread alone.
     ///

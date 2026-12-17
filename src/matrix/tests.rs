@@ -164,6 +164,19 @@ proptest! {
         }
     }
 
+    /// A product over the crew gives the bits of one on the calling thread alone, as timing decides
+    /// which is taken.
+    #[test]
+    fn the_crew_gives_the_bits_of_one_thread((kind, rows, cols, bytes, x) in product()) {
+        let matrix = Matrix::new(kind, &dims(rows, cols), &bytes).unwrap();
+        let (count, tokens) = (x.len() / cols, matrix.prepare(&x));
+        let [mut alone, mut spread] = [0, 1].map(|_| vec![f32::NAN; rows * count]);
+        matrix.products(0, &tokens, &mut alone);
+        matrix.spread(count, &tokens, &mut spread);
+        let bits = |out: &[f32]| out.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        prop_assert_eq!(bits(&alone), bits(&spread));
+    }
+
     /// Tasks hold about equal work, whichever matrix of a job they are of: a row of twice the
     /// bytes, or read by twice the tokens, makes a task of about half the rows.
     #[test]

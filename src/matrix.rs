@@ -12,9 +12,12 @@ use crate::ops::dot;
 use crate::probes;
 use crate::quant::int8::{self, Product, Q8Token};
 use crate::quant::{Decode, WeightType, decoder};
+use crate::quickest::Quickest;
 use crate::threads::crew;
 use std::cell::RefCell;
 use std::fmt;
+use std::sync::{Mutex, PoisonError};
+use std::time::Instant;
 
 /// The least work of a task of rows, as [`row_work`] counts it: 8 KiB that a token reads, beside
 /// which handing a thread the task takes little.
@@ -22,6 +25,13 @@ const TASK_WORK: usize = 16 << 10;
 
 /// Tasks of rows for each thread of the crew, so threads that finish early take from slow ones.
 const TASKS_PER_THREAD: usize = 16;
+
+/// Whether a product is the quicker over the [`crew`] or on the calling thread alone, by the type of
+/// its matrix and the bytes it reads. A row's products are the same either way.
+static SPREAD: Mutex<Vec<(WeightType, Quickest<2>)>> = Mutex::new(Vec::new());
+
+/// The way of [`SPREAD`] that takes the calling thread alone.
+const ALONE: usize = 1;
 
 thread_local! {
     /// A decoded row, reused across products on this thread.
@@ -328,12 +338,42 @@ impl<'a> Matrix<'a> {
     fn by_row(&self, x: &[f32], out: &mut [f32]) {
         let count = x.len() / self.layout.cols;
         let tokens = self.prepare(x);
+        if !crew().spreads() {
+            self.products(0, &tokens, out);
+            return;
+        }
+        let run = self.learned(|quickest| quickest.pick(self.layout.rows * row_work(self, count)));
+        let started = run.timed.then(Instant::now);
+        if run.way == ALONE {
+            self.products(0, &tokens, out);
+        } else {
+            self.spread(count, &tokens, out);
+        }
+        if let Some(started) = started {
+            let time = started.elapsed();
+            self.learned(|quickest| quickest.learn(run, time));
+        }
+    }
+
+    /// `ask` of what is learned of matrices of this type.
+    fn learned<R>(&self, ask: impl FnOnce(&mut Quickest<2>) -> R) -> R {
+        let mut types = SPREAD.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = types.iter().position(|(kind, _)| *kind == self.layout.kind);
+        let at = known.unwrap_or_else(|| {
+            types.push((self.layout.kind, Quickest::default()));
+            types.len() - 1
+        });
+        ask(&mut types[at].1)
+    }
+
+    /// Fills `out` with each row's products with `count` `tokens`, over the [`crew`].
+    fn spread(&self, count: usize, tokens: &Tokens, out: &mut [f32]) {
         let rows = Split::new([(*self, count)]).rows(self, count);
         let tasks = out.chunks_mut((rows * count).max(1)).enumerate();
         crew().for_each(tasks.collect(), |(task, out): (usize, &mut [f32])| {
             let (first, held) = (task * rows, out.len() / count);
             probes::rows_start(first, held, held * self.layout.row_bytes);
-            self.products(first, &tokens, out);
+            self.products(first, tokens, out);
             probes::rows_done(first);
         });
     }
