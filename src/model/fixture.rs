@@ -3,8 +3,9 @@
 use super::{Drafting, Model};
 use crate::deepseek41::fixture::Reference;
 use crate::deepseek41::model::Model as DeepSeek;
-use crate::deepseek41::model::draft::Drafter;
+use crate::deepseek41::model::draft::{Drafter, vocabulary};
 use crate::drafting::Verify;
+use crate::experts::places::{Places, Settings};
 use crate::experts::{DECODED, Picks, PlaceId};
 use crate::fixture::assert_close;
 use crate::gguf::Value;
@@ -17,7 +18,7 @@ use crate::tokenizer::Tokenizer;
 use crate::tokenizer::fixture::metadata;
 use crate::tokens::{TokenCount, TokenId};
 use std::slice;
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 /// The context the tiny models answer in.
 pub(crate) const CONTEXT: TokenCount = TokenCount(64);
@@ -29,7 +30,9 @@ pub(crate) struct Tiny<'a> {
     pub(crate) model: Model<'a>,
     /// The drafter of a model that has no drafts of its own.
     pub(crate) drafter: Option<Drafter<'a>>,
-    /// How many experts a token picks in each layer.
+    /// How many layers the model has, those of what drafts beside it left out.
+    layers: usize,
+    /// How many experts a token picks in each of them.
     used: usize,
     /// How far its logits lie apart, relative to the larger of 1 and their size, when the same
     /// tokens are read in other passes.
@@ -60,7 +63,7 @@ impl Tiny<'_> {
         assert_close(got, want, self.rounding, what);
     }
 
-    /// How many tokens each layer ran since the model's picks were last taken, in passes of a few
+    /// How many tokens each of the model's layers ran since the model's picks were last taken, in passes of a few
     /// tokens; `None` of a model with every expert on one GPU, which counts no picks.
     pub(crate) fn ran(&self) -> Option<usize> {
         let places = self.model.places();
@@ -70,7 +73,7 @@ impl Tiny<'_> {
         }
         let picked = |picks: &Vec<Picks>| picks.iter().map(|picks| picks.0 as usize).sum::<usize>();
         let each = self.used * DECODED.0 as usize;
-        let ran: Vec<usize> = (places.take_picks().iter())
+        let ran: Vec<usize> = (places.take_picks()[..self.layers].iter())
             .map(|picks| picked(picks) / each)
             .collect();
         assert!(ran.windows(2).all(|pair| pair[0] == pair[1]), "{ran:?}");
@@ -90,6 +93,7 @@ pub(crate) fn qwen4(kinds: Kinds, vocab: usize) -> Vec<Mutex<Tiny<'static>>> {
             name: format!("Qwen4's model on {:?}", gpu.architecture()),
             model: Model::Qwen4(Box::new(model)),
             drafter: None,
+            layers: config.layers.len(),
             used: config.moe.used,
             rounding: STEPS,
         })
@@ -105,17 +109,20 @@ pub(crate) fn deepseek41_files() -> [Reference; 2] {
     ["tiny.gguf", "draft.gguf"].map(Reference::open)
 }
 
-/// `DeepSeek`'s tiny model of [`deepseek41_files`] on `gpus`, or on the CPU without one.
+/// `DeepSeek`'s tiny model of [`deepseek41_files`] on `gpus`, or on the CPU without one, and its
+/// drafter, whose stages have fewer experts than the model's layers, among the same places.
 pub(crate) fn deepseek41<'a>([tiny, draft]: &'a [Reference; 2], gpus: &'a [Gpu]) -> Tiny<'a> {
     let config = tiny.config();
-    let model = DeepSeek::load(tiny.gguf(), tiny.config(), gpus, CONTEXT, None);
-    let model = model.unwrap();
-    let drafter = Drafter::load(draft.gguf(), &config, model.vocab(), None).unwrap();
+    let places = Places::new(gpus, Settings::default()).unwrap();
+    let (vocab, shared) = (vocabulary(tiny.gguf()), Arc::clone(&places));
+    let drafter = Drafter::load_among(draft.gguf(), &config, vocab, None, shared).unwrap();
+    let model = DeepSeek::load_among(tiny.gguf(), tiny.config(), CONTEXT, places).unwrap();
     let place = gpus.first().map(Gpu::architecture);
     Tiny {
         name: format!("DeepSeek's model on {place:?}"),
         model: Model::DeepSeek(Box::new(model)),
         drafter: Some(drafter),
+        layers: config.layers.len(),
         used: config.moe.used,
         rounding: 0.0,
     }
@@ -130,9 +137,9 @@ pub(crate) fn on_each(check: impl Fn(&mut Tiny)) {
     each_of(&QWEN4, check);
 }
 
-/// Runs `check` with each tiny model loaded anew, without drafts, where the host has a part in its
-/// passes and so counts its picks: `DeepSeek`'s on the CPU, Qwen4's on a GPU of each architecture
-/// with half of its experts, the others in memory.
+/// Runs `check` with each tiny model and what drafts for it loaded anew, where the host has a part in
+/// their passes and so counts their picks: `DeepSeek`'s on the CPU, Qwen4's on a GPU of each
+/// architecture with half of its experts, the others in memory.
 pub(crate) fn on_each_counting(check: impl Fn(&mut Tiny)) {
     check(&mut deepseek41(&deepseek41_files(), &[]));
     let gguf = tiny(LEVELS, VOCAB);
@@ -144,10 +151,12 @@ pub(crate) fn on_each_counting(check: impl Fn(&mut Tiny)) {
             model: Model::Qwen4(Box::new(among(
                 &gguf,
                 slice::from_ref(&gpu),
+                true,
                 experts / 2,
                 0,
             ))),
             drafter: None,
+            layers: config.layers.len(),
             used: config.moe.used,
             rounding: STEPS,
         });

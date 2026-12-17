@@ -148,7 +148,7 @@ fn a_prompt_gives_the_same_logits_in_any_passes_and_places() {
     for gpus in several_of_each_architecture::<2>() {
         let mut alone = None;
         for (cards, room, lie) in LIES {
-            let model = among(&gguf, &gpus[..cards], room, 0);
+            let model = among(&gguf, &gpus[..cards], false, room, 0);
             assert_eq!(counts(&model, cards + 1), lie[..=cards]);
             let what = format!("{lie:?} experts in the places");
             let singles = each(&model, &tokens, &[1; TOKENS]);
@@ -173,7 +173,7 @@ fn a_token_gets_the_same_logits_wherever_its_experts_lie() {
         let mut alone = None;
         for (cards, room, lie) in LIES {
             for count in [1, FEW] {
-                let model = among(&gguf, &gpus[..cards], room, 0);
+                let model = among(&gguf, &gpus[..cards], false, room, 0);
                 let mut got = each(&model, &tokens[..count], &[count]);
                 got.truncate(VOCAB);
                 let want = alone.get_or_insert_with(|| got.clone());
@@ -194,8 +194,12 @@ fn experts_follow_the_text() {
     let gguf = tiny(FLOATS, VOCAB);
     let tokens = text(TOKENS);
     for gpus in several_of_each_architecture::<2>() {
-        let want = each(&among(&gguf, &gpus[..1], EVERY, 0), &tokens, &[10; 6]);
-        let model = among(&gguf, &gpus, EVERY / 3, 4);
+        let want = each(
+            &among(&gguf, &gpus[..1], false, EVERY, 0),
+            &tokens,
+            &[10; 6],
+        );
+        let model = among(&gguf, &gpus, false, EVERY / 3, 4);
         let lie = model.places().places();
         for chunks in [&[1; TOKENS][..], &[8, 8, 8, 8, 8, 8, 8, 4]] {
             let got = each(&model, &tokens, chunks);
@@ -221,7 +225,7 @@ fn the_hottest_experts_take_the_places_of_layers_that_started_whole() {
     let (gguf, tokens) = (tiny(FLOATS, VOCAB), text(TOKENS));
     for gpus in several_of_each_architecture::<2>() {
         for count in [1, 2] {
-            let model = among(&gguf, &gpus[..count], EXPERTS + 1, 2);
+            let model = among(&gguf, &gpus[..count], false, EXPERTS + 1, 2);
             let at_start = model.places().for_good();
             assert_eq!(at_start[2], [PlaceId(0); EXPERTS]);
             let want = each(&model, &tokens, &[TOKENS]);

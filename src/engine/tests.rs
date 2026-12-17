@@ -9,6 +9,7 @@ use super::{
 };
 use crate::calls::CallLog;
 use crate::chat::ChatTemplate;
+use crate::deepseek41::model::draft::Drafter;
 use crate::drafting::{Breaker, DraftCounts, Due, Verify};
 use crate::experts::profile::Profile;
 use crate::experts::{ExpertId, Picks};
@@ -1592,17 +1593,18 @@ fn job() -> (Job, UnboundedReceiver<Event>) {
 }
 
 /// Once serving ends, the learned profile's file holds the picks of all answers beside those it had,
-/// also of one that a waiting job followed at once.
+/// also of one that a waiting job followed at once, and those of what drafts in rows of their own.
 #[test]
 fn every_answers_picks_are_in_the_learned_profiles_file() {
     on_each_counting(|tiny| {
-        let model = &mut tiny.model;
+        let Tiny { model, drafter, .. } = tiny;
         let experts = model.places().places()[0].len();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("learned.bin");
         for count in [1, 2] {
             let (learned, _) = Learned::open(&path, None, experts).unwrap();
             let (jobs, _events): (_, Vec<_>) = (0..count).map(|_| job()).unzip();
+            let drafting = Drafting::of(model, drafter.as_ref(), PAYING, CONTEXT).unwrap();
             serve(
                 queued(jobs),
                 model,
@@ -1610,7 +1612,7 @@ fn every_answers_picks_are_in_the_learned_profiles_file() {
                 holding(1),
                 Some(learned),
                 None,
-                None,
+                Some((drafting, None)),
                 untold(),
                 &[],
             );
@@ -1618,11 +1620,13 @@ fn every_answers_picks_are_in_the_learned_profiles_file() {
             let left = places.take_picks();
             assert!(left.iter().flatten().all(|picks| *picks == Picks(0)));
             let written = Profile::from_bytes(&fs::read(&path).unwrap(), experts).unwrap();
-            for (layer, picked) in places.picked().iter().enumerate() {
+            for (layer, mut picked) in places.picked().into_iter().enumerate() {
                 assert!(picked.iter().sum::<f64>() > 0.0, "picks in layer {layer}");
+                // A row of the file has a count for each expert of the model's layers.
+                picked.resize(experts, 0.0);
                 let share = |id| written.share(layer, ExpertId(id));
                 let shares: Vec<f64> = (0..experts).map(share).collect();
-                assert_eq!(&shares, picked, "layer {layer}, {count} answers");
+                assert_eq!(shares, picked, "layer {layer}, {count} answers");
             }
         }
     });
@@ -1660,24 +1664,26 @@ fn the_experts_are_told_between_answers_while_somebody_looks() {
 }
 
 /// [`the_experts_are_told_between_answers_while_somebody_looks`] with the model of `tiny`.
-fn told_while_somebody_looks(tiny: &mut Tiny) {
-    let places = tiny.model.places().places();
-    let (layers, experts) = (places.len(), places[0].len());
+fn told_while_somebody_looks<'d, 'a>(tiny: &'d mut Tiny<'a>) {
+    let Tiny { model, drafter, .. } = tiny;
+    let drafter: Option<&'d Drafter<'a>> = drafter.as_ref();
+    let all: Vec<usize> = model.places().places().iter().map(Vec::len).collect();
+    let layers = all.len();
     let board = Arc::default();
     let mut teller = telling(&board);
     let mut desk = Desk {
-        model: &mut tiny.model,
+        model,
         idle: Idle::default(),
     };
     while teller.slice(&mut desk) {}
     let none = vec![0; layers];
     let some = vec![1_000_000; layers];
-    let all = vec![experts; layers];
     assert_eq!(told(&board), (1, all.clone(), none));
 
-    let answers = |teller: &mut Teller, desk: &mut Desk| {
+    let answers = |teller: &mut Teller, desk: &mut Desk<'_, 'a, 'd, 'a>| {
         let (job, _events) = job();
-        let conversation = &mut Conversation::new(desk.model, None);
+        let drafting = Drafting::of(desk.model, drafter, PAYING, CONTEXT);
+        let conversation = &mut Conversation::new(desk.model, drafting);
         let idle = &mut desk.idle;
         let answered = answer(
             job,

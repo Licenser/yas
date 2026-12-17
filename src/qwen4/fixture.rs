@@ -248,9 +248,15 @@ fn attention(draw: &mut Drawing, config: &Config, kinds: Kinds, l: usize) {
     }
 }
 
-/// The trunk of the model in `gguf` among `gpus`, each with room for `experts` of its routed experts
-/// beside the page tables of the others, `ram` of them in memory too.
-pub fn among<'a>(gguf: &'a Gguf, gpus: &'a [Own], experts: usize, ram: usize) -> Model<'a> {
+/// The model in `gguf`, with its next-token layer where it `drafts`, among `gpus`, each with room for
+/// `experts` of its routed experts beside the page tables of the others, `ram` of them in memory too.
+pub fn among<'a>(
+    gguf: &'a Gguf,
+    gpus: &'a [Own],
+    drafts: bool,
+    experts: usize,
+    ram: usize,
+) -> Model<'a> {
     let config = Config::from_metadata(gguf.metadata()).unwrap();
     let matrices = gguf.tensors().filter(|(name, _)| name.contains("_exps."));
     let sizes = matrices.map(|(_, tensor)| tensor.bytes.len() / config.moe.experts);
@@ -261,5 +267,5 @@ pub fn among<'a>(gguf: &'a Gguf, gpus: &'a [Own], experts: usize, ram: usize) ->
         ..Settings::default()
     };
     let places = Places::new(gpus.iter().map(|own| &**own), settings).unwrap();
-    Model::load_among(gguf, false, places).unwrap()
+    Model::load_among(gguf, drafts, places).unwrap()
 }
