@@ -2493,7 +2493,7 @@ impl<'a> Model<'a> {
             .filter_map(|b| b.engram.as_ref())
             .collect();
         let (x, hidden, picks) = match &self.ngrams {
-            Some(ngrams) if tokens.len() > 1 && !engrams.is_empty() => {
+            Some(ngrams) if !engrams.is_empty() => {
                 let hashes = ngrams.hash(tokens, &mut sequence.lookback.clone());
                 engram::reading_ahead(&engrams, &hashes, || passes(sequence))
             }

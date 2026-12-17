@@ -234,7 +234,10 @@ impl<'a> Engram<'a> {
 
     /// Reads the table's rows that the tokens of `hashes` look up into memory, in jobs on `scope`.
     fn read_ahead<'s>(&'s self, hashes: &'s Hashes, scope: &rayon::ScopeFifo<'s>) {
-        for rows in hashes.layer(self.index).chunks(ROWS_A_READ) {
+        let rows = hashes.layer(self.index);
+        // A short pass reaches its first engram soon, so its few rows are read side by side.
+        let each = rows.len().div_ceil(READERS).clamp(1, ROWS_A_READ);
+        for rows in rows.chunks(each) {
             scope.spawn_fifo(move |_| {
                 probes::read_ahead_start(self.index, rows.len());
                 for &row in rows {
