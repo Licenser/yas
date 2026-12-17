@@ -2046,7 +2046,7 @@ impl<'a> Moe<'a> {
         // Per expert, its tasks of gate and up rows still to run.
         let left: Vec<AtomicUsize> = (held.iter())
             .map(|(group, [gate, ..])| {
-                AtomicUsize::new(gate.rows().div_ceil(split.rows(group.len())))
+                AtomicUsize::new(gate.rows().div_ceil(split.rows(gate, group.len())))
             })
             .collect();
         let (inputs, hidden) = (
@@ -2070,7 +2070,7 @@ impl<'a> Moe<'a> {
                     let (group, [gate, up, down]) = &held[e];
                     let (gate_tokens, up_tokens) = job.wait(&prepared[e]);
                     let tokens = (gate_tokens, up_tokens.as_ref().unwrap_or(gate_tokens));
-                    let count = split.rows(group.len()).min(gate.rows() - first);
+                    let count = split.rows(gate, group.len()).min(gate.rows() - first);
                     let limit = self.experts[group[0].0.0].limit;
                     activate_rows(
                         [*gate, *up],
@@ -2091,7 +2091,7 @@ impl<'a> Moe<'a> {
                 Step::Down { expert: e, first } => {
                     let (group, [.., down]) = &held[e];
                     let tokens = job.wait(&down_tokens[e]);
-                    let count = split.rows(group.len()).min(down.rows() - first);
+                    let count = split.rows(down, group.len()).min(down.rows() - first);
                     multiply_rows(*down, first, count, tokens, &outs[e][1]);
                     if downs.fetch_sub(1, Ordering::AcqRel) == 1 {
                         let _ = all_down.set(());
@@ -2271,12 +2271,12 @@ fn adds_of<'o>(
 fn steps_of<'o>(held: &[(&[Pick], [Matrix; 3])]) -> (Vec<Step<'o>>, Split) {
     let shapes = held
         .iter()
-        .flat_map(|(group, m)| m.map(|m| (m.rows(), group.len())));
+        .flat_map(|(group, m)| m.map(|m| (m, group.len())));
     let split = Split::new(shapes);
     let mut steps: Vec<Step> = (0..held.len()).map(Step::Prepare).collect();
     let firsts = |expert: usize, matrix: usize| {
         let (group, all) = &held[expert];
-        (0..all[matrix].rows()).step_by(split.rows(group.len()))
+        (0..all[matrix].rows()).step_by(split.rows(&all[matrix], group.len()))
     };
     for expert in 0..held.len() {
         steps.extend(firsts(expert, 0).map(|first| Step::GateUp { expert, first }));

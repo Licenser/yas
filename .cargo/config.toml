@@ -1,4 +1,0 @@
-[env]
-# nextest runs each test in a process of its own, each with its own rayon pool: small pools keep
-# the cores from being oversubscribed. The engine sizes its pool itself.
-RAYON_NUM_THREADS = { value = "8", force = false }

@@ -14,6 +14,9 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 
+/// Bytes a thread of the crew copies at a time.
+const COPIED: usize = 2 << 20;
+
 /// A logical CPU, numbered as the kernel numbers it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Cpu(pub usize);
@@ -30,8 +33,6 @@ pub enum ThreadsError {
     Siblings(String),
     #[error("no core is left for the engine")]
     NoCores,
-    #[error("cannot start the engine's threads: {0}")]
-    Pool(#[from] rayon::ThreadPoolBuildError),
     #[error("the engine's crew has already started")]
     Started,
 }
@@ -66,26 +67,17 @@ pub fn engine_cpus() -> Result<Vec<Cpu>, ThreadsError> {
     Ok(cpus)
 }
 
-/// Starts the global thread pool and the [`crew`], each with a thread pinned to each of `cpus`.
-/// The calling thread keeps every CPU the process may use, as do the threads it starts later,
-/// which take that CPU mask.
+/// Starts the [`crew`], with a thread pinned to each of `cpus`. The calling thread keeps every CPU
+/// the process may use, as do the threads it starts later, which take that CPU mask.
 ///
 /// # Errors
 ///
-/// [`ThreadsError`] when `cpus` is empty or the pool or the crew has already started.
+/// [`ThreadsError`] when `cpus` is empty or the crew has already started.
 pub fn start(cpus: &[Cpu]) -> Result<(), ThreadsError> {
     if cpus.is_empty() {
         return Err(ThreadsError::NoCores);
     }
-    CREW.set(Crew::new(cpus))
-        .map_err(|_| ThreadsError::Started)?;
-    let pinned = cpus.to_vec();
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(cpus.len())
-        .thread_name(|i| format!("engine-{i}"))
-        .start_handler(move |i| pin(pinned[i]))
-        .build_global()?;
-    Ok(())
+    CREW.set(Crew::new(cpus)).map_err(|_| ThreadsError::Started)
 }
 
 /// Keeps the calling thread on `cpu`, as it does the threads it starts later.
@@ -221,7 +213,7 @@ impl Crew {
     }
 
     /// Runs `task` on each of `items`, spread over the crew and the calling thread; returns once
-    /// every item is done. Tasks never ask the crew for jobs of their own.
+    /// every item is done. The jobs a task asks run on its thread alone.
     ///
     /// # Panics
     ///
@@ -272,6 +264,19 @@ impl Crew {
             .collect()
     }
 
+    /// Copies each of `copies`, the bytes after the place they go to.
+    ///
+    /// # Panics
+    ///
+    /// When bytes and their place differ in length.
+    pub fn copy<'b>(&self, copies: impl IntoIterator<Item = (&'b mut [u8], &'b [u8])>) {
+        let pieces = copies.into_iter().flat_map(|(to, from)| {
+            assert_eq!(to.len(), from.len(), "a place for the bytes");
+            to.chunks_mut(COPIED).zip(from.chunks(COPIED))
+        });
+        self.for_each(pieces.collect(), |(to, from)| to.copy_from_slice(from));
+    }
+
     /// Keeps the crew looking for jobs, for jobs that follow each other closely.
     #[must_use]
     pub fn awake(&self) -> Awake<'_> {
@@ -285,7 +290,7 @@ impl Crew {
         if count == 0 {
             return beside();
         }
-        if BESIDE.get() {
+        if BUSY.get() {
             let value = beside();
             (0..count).for_each(task);
             return value;
@@ -305,7 +310,7 @@ impl Crew {
         }
         let open = Open(shared);
         let value = {
-            let _beside = Beside::enter();
+            let _busy = Busy::enter();
             beside()
         };
         shared.claim();
@@ -329,23 +334,23 @@ impl Drop for Crew {
 }
 
 thread_local! {
-    /// Whether the thread runs a job's `beside`, while the crew is busy with that job.
-    static BESIDE: Cell<bool> = const { Cell::new(false) };
+    /// Whether the thread has a part in an open job, whose end a further job would wait for.
+    static BUSY: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Marks the thread as running a `beside` until dropped.
-struct Beside;
+/// Marks the thread as having a part in a job until dropped.
+struct Busy;
 
-impl Beside {
+impl Busy {
     fn enter() -> Self {
-        BESIDE.set(true);
-        Beside
+        BUSY.set(true);
+        Busy
     }
 }
 
-impl Drop for Beside {
+impl Drop for Busy {
     fn drop(&mut self) {
-        BESIDE.set(false);
+        BUSY.set(false);
     }
 }
 
@@ -415,6 +420,7 @@ impl Shared {
 
     /// Runs the open job's tasks that are left, one claim at a time.
     fn claim(&self) {
+        let _busy = Busy::enter();
         let count = self.count.load(Ordering::Relaxed);
         // SAFETY: the job's `run` waits for every thread inside it, so its task outlives them.
         let task = unsafe { *self.job.load(Ordering::Relaxed).cast::<Task>() };

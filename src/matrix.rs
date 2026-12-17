@@ -13,19 +13,15 @@ use crate::probes;
 use crate::quant::int8::{self, Product, Q8Token};
 use crate::quant::{Decode, WeightType, decoder};
 use crate::threads::crew;
-use rayon::prelude::*;
 use std::cell::RefCell;
 use std::fmt;
 
-/// Tasks per pool thread, so threads that finish early take work from slow ones.
-const TASKS_PER_THREAD: usize = 4;
+/// The least work of a task of rows, as [`row_work`] counts it: 8 KiB that a token reads, beside
+/// which handing a thread the task takes little.
+const TASK_WORK: usize = 16 << 10;
 
-/// The least work of a task of [`multiply_all`], in rows times their tokens and one: 16 rows of a
-/// token.
-const TASK_WORK: usize = 32;
-
-/// Tasks of [`multiply_all`] per thread of the crew, so threads that finish early take from slow ones.
-const CREW_TASKS_PER_THREAD: usize = 16;
+/// Tasks of rows for each thread of the crew, so threads that finish early take from slow ones.
+const TASKS_PER_THREAD: usize = 16;
 
 thread_local! {
     /// A decoded row, reused across products on this thread.
@@ -40,76 +36,35 @@ pub enum Tokens<'x> {
     Floats(&'x [f32]),
 }
 
-/// A matrix's products with tokens, a row's products together in `out`.
-pub struct Job<'m, 't, 'o> {
-    pub matrix: Matrix<'m>,
-    pub tokens: &'t Tokens<'t>,
-    pub out: &'o mut [f32],
-}
-
-/// Fills each job's `out` as [`Matrix::products`] does from its first row, the rows of all the
-/// jobs spread over the engine's [`crew`] as one piece of work.
-pub fn multiply_all(jobs: Vec<Job>) {
-    multiply_all_beside(jobs, || ());
-}
-
-/// [`multiply_all`], the crew starting on the jobs while the calling thread runs `beside`, as
-/// [`Crew::for_each_beside`](crate::threads::Crew::for_each_beside) runs it; gives what `beside`
-/// gives.
-pub fn multiply_all_beside<R>(jobs: Vec<Job>, beside: impl FnOnce() -> R) -> R {
-    let jobs: Vec<Job> = jobs.into_iter().filter(|job| !job.out.is_empty()).collect();
-    let tokens = |job: &Job| job.out.len() / job.matrix.rows();
-    let split = Split::new(jobs.iter().map(|job| (job.matrix.rows(), tokens(job))));
-    let mut tasks = Vec::new();
-    let matrices: Vec<(Matrix, &Tokens, usize)> = (jobs.into_iter().enumerate())
-        .map(|(j, job)| {
-            let rows_per_task = split.rows(tokens(&job));
-            let per_row = tokens(&job);
-            let parts = job.out.chunks_mut(rows_per_task * per_row).enumerate();
-            tasks.extend(parts.map(|(task, out)| (j, task * rows_per_task, out)));
-            (job.matrix, job.tokens, per_row)
-        })
-        .collect();
-    // Tasks stay small, as each is read from the cache of the thread that made it.
-    let task = |(j, first, out): (usize, usize, &mut [f32])| {
-        let (matrix, tokens, per_row) = matrices[j];
-        let rows = out.len() / per_row;
-        probes::rows_start(first, rows, rows * matrix.layout.row_bytes);
-        matrix.products(first, tokens, out);
-        probes::rows_done(first);
-    };
-    crew().for_each_beside(tasks, task, beside)
-}
-
 /// How a multiply over the [`crew`] cuts its matrices' rows into tasks: about
-/// [`CREW_TASKS_PER_THREAD`] for each of the crew's threads, each of at least [`TASK_WORK`].
+/// [`TASKS_PER_THREAD`] for each of the crew's threads, each of at least [`TASK_WORK`].
 #[derive(Clone, Copy, Debug)]
 pub struct Split {
     per_task: usize,
 }
 
 impl Split {
-    /// The split of matrices of `rows` rows, each multiplying `tokens` tokens, as one piece of work.
-    pub fn new(matrices: impl IntoIterator<Item = (usize, usize)>) -> Self {
+    /// The split of `matrices`, each beside how many tokens it multiplies, as one piece of work.
+    pub fn new<'m>(matrices: impl IntoIterator<Item = (Matrix<'m>, usize)>) -> Self {
         let total: usize = (matrices.into_iter())
-            .map(|(rows, tokens)| rows * row_work(tokens))
+            .map(|(matrix, tokens)| matrix.rows() * row_work(&matrix, tokens))
             .sum();
-        let per_task = total.div_ceil(crew().threads() * CREW_TASKS_PER_THREAD);
+        let per_task = total.div_ceil(crew().threads() * TASKS_PER_THREAD);
         Split {
             per_task: per_task.max(TASK_WORK),
         }
     }
 
-    /// The rows of a task of a matrix multiplying `tokens` tokens.
+    /// The rows of a task of `matrix` multiplying `tokens` tokens.
     #[must_use]
-    pub fn rows(self, tokens: usize) -> usize {
-        (self.per_task / row_work(tokens)).max(1)
+    pub fn rows(self, matrix: &Matrix, tokens: usize) -> usize {
+        (self.per_task / row_work(matrix, tokens)).max(1)
     }
 }
 
-/// A row's work: it grows with its tokens, and decoding the row costs about one token's more.
-fn row_work(tokens: usize) -> usize {
-    tokens + 1
+/// The work of a row of `matrix`: its bytes for each of `tokens` tokens, and once more to decode it.
+fn row_work(matrix: &Matrix, tokens: usize) -> usize {
+    matrix.layout.row_bytes * (tokens + 1)
 }
 
 /// `rows` rows of `cols` values, each row a run of whole blocks of one type.
@@ -280,7 +235,7 @@ impl<'a> Matrix<'a> {
     }
 
     /// Multiplies each token in `x`, `cols` values each, by the matrix into `out`, `rows` each;
-    /// the rows are spread over the global thread pool. Kinds with an integer product multiply
+    /// the rows are spread over the engine's [`crew`]. Kinds with an integer product multiply
     /// the tokens quantized to 8 bits.
     ///
     /// # Panics
@@ -371,32 +326,16 @@ impl<'a> Matrix<'a> {
 
     /// Fills `out` with each row's products, one per token.
     fn by_row(&self, x: &[f32], out: &mut [f32]) {
+        let count = x.len() / self.layout.cols;
         let tokens = self.prepare(x);
-        self.in_tasks(x.len() / self.layout.cols, out, |first, products| {
-            self.products(first, &tokens, products);
+        let rows = Split::new([(*self, count)]).rows(self, count);
+        let tasks = out.chunks_mut((rows * count).max(1)).enumerate();
+        crew().for_each(tasks.collect(), |(task, out): (usize, &mut [f32])| {
+            let (first, held) = (task * rows, out.len() / count);
+            probes::rows_start(first, held, held * self.layout.row_bytes);
+            self.products(first, &tokens, out);
+            probes::rows_done(first);
         });
-    }
-
-    /// Fills `out`, `tokens` products per row, in tasks of consecutive rows, each filled by
-    /// `products` from its first row.
-    fn in_tasks(
-        &self,
-        tokens: usize,
-        out: &mut [f32],
-        products: impl Fn(usize, &mut [f32]) + Sync,
-    ) {
-        let rows_per_task = self
-            .layout
-            .rows
-            .div_ceil(rayon::current_num_threads() * TASKS_PER_THREAD);
-        out.par_chunks_mut(rows_per_task * tokens)
-            .enumerate()
-            .for_each(|(task, out)| {
-                let (first, count) = (task * rows_per_task, out.len() / tokens);
-                probes::rows_start(first, count, count * self.layout.row_bytes);
-                products(first, out);
-                probes::rows_done(first);
-            });
     }
 }
 

@@ -18,6 +18,7 @@ use crate::kernels::{Entry, Kernel, Loader};
 use crate::matrix::Matrix;
 use crate::probes;
 use crate::quant::{WeightType, grids};
+use crate::threads::crew;
 use cudarc::driver::sys::{self, CUdevice_attribute, CUevent_flags};
 use cudarc::driver::{
     CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, CudaView, CudaViewMut,
@@ -25,7 +26,6 @@ use cudarc::driver::{
     PushKernelArg, ValidAsZeroBits, result,
 };
 use half::f16;
-use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CStr;
@@ -197,9 +197,6 @@ pub(crate) const INT8_GROUP: usize = 32;
 
 /// Bytes of a matrix the host stages for the GPU at a time.
 const STAGE: usize = 64 << 20;
-
-/// Bytes of a stage a worker fills at a time.
-const PIECE: usize = 2 << 20;
 
 /// Events the host waits on asleep.
 const STAGED: Option<CUevent_flags> = Some(CUevent_flags::CU_EVENT_BLOCKING_SYNC);
@@ -3129,16 +3126,15 @@ impl Gpu {
         Ok(self.capture.allocating.synchronize()?)
     }
 
-    /// Copies `bytes` into `copy` a stage at a time: the workers of the global pool copy into one
-    /// stage while the GPU copies the stage before.
+    /// Copies `bytes` into `copy` a stage at a time: the crew copies into one stage while the GPU
+    /// copies the stage before.
     fn staged(&self, bytes: &[u8], copy: &mut GpuMatrix) -> Result<(), GpuError> {
         assert_eq!(copy.at.len(), bytes.len(), "a copy of the matrix's bytes");
         let mut whole = copy.bytes_mut();
         let mut staging = self.staging.lock().unwrap_or_else(PoisonError::into_inner);
         for (at, part) in (0..).step_by(STAGE).zip(bytes.chunks(STAGE)) {
             let stage = &mut staging.next(self.stream.context())?[..part.len()];
-            let pieces = stage.par_chunks_mut(PIECE).zip(part.par_chunks(PIECE));
-            pieces.for_each(|(stage, part)| stage.copy_from_slice(part));
+            crew().copy([(&mut *stage, part)]);
             let mut to = whole.slice_mut(at..at + part.len());
             self.timed(c"upload", part.len(), || {
                 Ok(self.stream.memcpy_htod(&*stage, &mut to)?)

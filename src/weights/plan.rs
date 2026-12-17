@@ -9,17 +9,14 @@ use crate::gguf::Gguf;
 use crate::gpu::{self, Bytes, Gpu, GpuError, GpuMatrix, Pinned};
 use crate::matrix::{Matrix, Region};
 use crate::progress::{LoadProgress, Phase};
+use crate::threads::crew;
 use crate::weights::Weights;
 use memmap2::MmapMut;
-use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 use std::{io, mem, ptr};
 use stream::{Part, Piece, Reads, Sizes};
 
 pub use stream::Readers;
-
-/// Bytes a worker copies into memory at a time.
-const PIECE: usize = 2 << 20;
 
 /// The places of a model's matrices, each taken before any is read.
 pub struct Plan<'a> {
@@ -235,8 +232,7 @@ impl Buffer {
     }
 }
 
-/// Copies `parts` to their `targets`: into `region` for matrices in memory, by the workers of the
-/// global pool; onto the GPUs for the rest, all of whose copies it waits for before it returns;
+/// Copies `parts` to their `targets`: into `region` for matrices in memory, by the crew; onto the GPUs for the rest, all of whose copies it waits for before it returns;
 /// tells `progress` the bytes placed.
 fn deliver(
     parts: &[Part<'_>],
@@ -277,8 +273,7 @@ fn deliver(
     placed
 }
 
-/// Copies the bytes of each of `copies` into `region` from the byte it gives on, by the workers of
-/// the global pool.
+/// Copies the bytes of each of `copies` into `region` from the byte it gives on, by the crew.
 fn copy_into(region: &mut [u8], mut copies: Vec<(usize, &[u8])>) {
     copies.sort_unstable_by_key(|&(at, _)| at);
     let (mut rest, mut done) = (region, 0);
@@ -289,10 +284,7 @@ fn copy_into(region: &mut [u8], mut copies: Vec<(usize, &[u8])>) {
         pairs.push((to, bytes));
         (rest, done) = (tail, at + bytes.len());
     }
-    pairs.into_par_iter().for_each(|(to, from)| {
-        let pieces = to.par_chunks_mut(PIECE).zip(from.par_chunks(PIECE));
-        pieces.for_each(|(to, from)| to.copy_from_slice(from));
-    });
+    crew().copy(pairs);
 }
 
 impl<'a> Placed<'a> {

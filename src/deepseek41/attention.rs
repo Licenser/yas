@@ -17,9 +17,9 @@ use crate::deepseek41::rounding;
 use crate::gpu::{Gpu, GpuError};
 use crate::ops::{dot, rms_norm};
 use crate::rows::RowKernels;
+use crate::threads::crew;
 use crate::tokens::Position;
 use crate::weights::Weights;
-use rayon::prelude::*;
 
 /// The weights of one layer's attention.
 #[derive(Debug)]
@@ -935,8 +935,8 @@ impl<'a> Attention<'a> {
 /// sink taking a share of the weight.
 pub(crate) fn attend(query: &[f32], keys: &[&[f32]], sinks: &[f32], scale: f32, out: &mut [f32]) {
     let head_dim = out.len() / sinks.len();
-    let heads = out.par_chunks_mut(head_dim).zip(query.par_chunks(head_dim));
-    heads.zip(sinks).for_each(|((out, query), sink)| {
+    let heads = out.chunks_mut(head_dim).zip(query.chunks(head_dim));
+    crew().for_each(heads.zip(sinks).collect(), |((out, query), sink)| {
         let scores: Vec<f32> = keys.iter().map(|key| dot(query, key) * scale).collect();
         let max = scores.iter().fold(f32::NEG_INFINITY, |max, s| max.max(*s));
         out.fill(0.0);

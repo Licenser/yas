@@ -1,4 +1,4 @@
-use super::{Job, Matrix, MatrixError, multiply_all};
+use super::{Matrix, MatrixError, Split};
 use crate::gguf::GgmlType;
 use crate::quant::int8::{self, BLOCK, Q8Token};
 use crate::quant::{WeightType, dequantize};
@@ -164,28 +164,28 @@ proptest! {
         }
     }
 
-    /// One job over several matrices gives each the products it gives alone, bit for bit.
+    /// Tasks hold about equal work, whichever matrix of a job they are of: a row of twice the
+    /// bytes, or read by twice the tokens, makes a task of about half the rows.
     #[test]
-    fn jobs_together_give_their_products_alone(
-        cases in vec(prop_oneof![product(), integer_product()], 1..6),
+    fn tasks_hold_about_equal_work(
+        (rows, blocks) in (200_usize..400, 1_usize..3),
+        [tokens, other] in [1_usize..40, 1_usize..40],
     ) {
-        let matrices: Vec<Matrix> = cases
-            .iter()
-            .map(|(kind, rows, cols, bytes, _)| Matrix::new(*kind, &dims(*rows, *cols), bytes).unwrap())
-            .collect();
-        let tokens: Vec<_> = matrices.iter().zip(&cases).map(|(m, case)| m.prepare(&case.4)).collect();
-        let mut alone: Vec<Vec<f32>> = Vec::new();
-        let mut together: Vec<Vec<f32>> = Vec::new();
-        for ((matrix, tokens), (_, rows, cols, _, x)) in matrices.iter().zip(&tokens).zip(&cases) {
-            let mut out = vec![f32::NAN; x.len() / cols * rows];
-            matrix.products(0, tokens, &mut out);
-            alone.push(out);
-            together.push(vec![f32::NAN; x.len() / cols * rows]);
-        }
-        let jobs = matrices.iter().zip(&tokens).zip(&mut together);
-        multiply_all(jobs.map(|((matrix, tokens), out)| Job { matrix: *matrix, tokens, out }).collect());
-        let all = |runs: &[Vec<f32>]| runs.iter().flatten().map(|v| bits(*v)).collect::<Vec<_>>();
-        prop_assert_eq!(all(&together), all(&alone));
+        let matrix = |blocks: usize, bytes| {
+            Matrix::new(GgmlType::Q8_0, &dims(rows, 32 * blocks), bytes).unwrap()
+        };
+        let bytes = vec![0; 4 * rows * blocks * 34];
+        let narrow = matrix(blocks, &bytes[..rows * blocks * 34]);
+        let wide = matrix(4 * blocks, &bytes);
+        let split = Split::new([(narrow, tokens), (wide, other)]);
+        let [a, b] = [(narrow, tokens), (wide, other)].map(|(matrix, tokens)| {
+            let row = matrix.bytes().len() / matrix.rows() * (tokens + 1);
+            (split.rows(&matrix, tokens), row)
+        });
+        // Each takes as many rows as fit the same work, or one.
+        prop_assert!(a.0 >= 1 && b.0 >= 1);
+        prop_assert!(a.0 == 1 || a.0 * a.1 < (b.0 + 1) * b.1, "{a:?} {b:?}");
+        prop_assert!(b.0 == 1 || b.0 * b.1 < (a.0 + 1) * a.1, "{a:?} {b:?}");
     }
 
     /// Rows with an integer product multiply each token quantized to 8 bits.
