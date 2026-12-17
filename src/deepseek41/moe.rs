@@ -1522,37 +1522,38 @@ impl<'a> Moe<'a> {
         let matrices: Vec<[&GpuMatrix; 3]> = (groups.iter())
             .map(|g| on(g[0].0).matrices_on(gpu).expect("an expert on the GPU"))
             .collect();
-        let [gates, ups, downs] = [0, 1, 2].map(|step| {
-            let each = matrices.iter().map(|m| m[step]);
-            each.collect::<Vec<&GpuMatrix>>()
-        });
+        // The gates, then the ups, which read the token's one int8 row.
+        let both: Vec<&GpuMatrix> = (matrices.iter().map(|m| m[0]))
+            .chain(matrices.iter().map(|m| m[1]))
+            .collect();
+        let downs: Vec<&GpuMatrix> = matrices.iter().map(|m| m[2]).collect();
         let limit = on(groups[0][0].0).limit;
-        let (count, hidden) = (groups.len(), gates[0].rows());
+        let (count, hidden) = (groups.len(), both[0].rows());
         let weights: Vec<f32> = groups.iter().map(|g| g[0].2).collect();
         let weights = gpu.upload(&weights)?;
-        // The gates and the ups read the token's one int8 row.
         let own = (rounded.is_none())
             .then(|| gpu.rounded_to_int8(x, dim))
             .transpose()?;
         let rounded = rounded.or(own.as_deref()).expect("the token's int8 row");
         // SAFETY: the products write every float before the activation reads it.
-        let mut gate = unsafe { gpu.unwritten::<f32>(count * hidden) }?;
-        // SAFETY: as above.
-        let mut up = unsafe { gpu.unwritten::<f32>(count * hidden) }?;
-        gpu.single_int8_products(&gates, rounded, 0, &mut gate.slice_mut(..))?;
-        gpu.single_int8_products(&ups, rounded, 0, &mut up.slice_mut(..))?;
+        let mut hiddens = unsafe { gpu.unwritten::<f32>(2 * count * hidden) }?;
+        let together = gpu.multiplies_singles(&both);
+        let a_launch = if together { 2 * count } else { count };
+        for (i, some) in both.chunks(a_launch).enumerate() {
+            let out = i * a_launch * hidden..(i * a_launch + some.len()) * hidden;
+            gpu.single_int8_products(some, rounded, 0, &mut hiddens.slice_mut(out))?;
+        }
         drop(own);
-        kernels.rows.activate(
-            &mut gate.slice_mut(..),
-            &up.slice(..),
-            &weights.slice(..),
-            limit,
-            None,
-        )?;
-        drop(up);
         // Each down reads its expert's int8 row of activations.
-        let activated = gpu.rounded_to_int8(&gate, hidden)?;
-        drop(gate);
+        // SAFETY: the rounding writes every byte before the products read it.
+        let mut activated = unsafe { gpu.unwritten::<u8>(count * int8_row_bytes(hidden)) }?;
+        {
+            let (mut gates, ups) = hiddens.split_at_mut(count * hidden);
+            let weights = weights.slice(..);
+            (kernels.rows).activate(&mut gates, &ups.as_view(), &weights, limit, None)?;
+            gpu.round_to_int8(&gates.as_view(), hidden, &mut activated.slice_mut(..))?;
+        }
+        drop(hiddens);
         // SAFETY: the products write every float before the sum reads it.
         let mut products = unsafe { gpu.unwritten::<f32>(count * dim) }?;
         let out_rows = &mut products.slice_mut(..);
@@ -1620,41 +1621,46 @@ impl<'a> Moe<'a> {
         let up_rows = (halves(1) != halves(0))
             .then(|| gpu.token_rows(&x.slice(..), dim, tokens, halves(1)))
             .transpose()?;
+        // The gates and their products, then the ups and theirs, in one launch for each type where
+        // both read the tokens alike.
+        let alike = halves(0) == halves(1) && few(0) == few(1);
+        let at_once = if alike {
+            2 * groups.len()
+        } else {
+            groups.len()
+        };
+        let both: Vec<&GpuMatrix> = (matrices.iter().map(|m| m[0]))
+            .chain(matrices.iter().map(|m| m[1]))
+            .collect();
+        let both_spans: Vec<(usize, usize)> = (spans.iter().copied())
+            .chain(spans.iter().map(|&(first, picks)| (count + first, picks)))
+            .collect();
+        let both_rows = rows.repeat(2);
         // Buffers of one size whatever the count, so the pool takes back the same blocks, each
         // let go once read.
-        let step = |which: usize, x: &TokenRows, listed, width: usize| {
-            // SAFETY: the products write the first `count` rows; only those are read.
-            let mut products = unsafe { gpu.unwritten::<f32>(capacity * width) }?;
-            let each: Vec<&GpuMatrix> = matrices.iter().map(|m| m[which]).collect();
+        // SAFETY: the products write the first `2 * count` rows; only those are read.
+        let mut hiddens = unsafe { gpu.unwritten::<f32>(2 * capacity * hidden) }?;
+        let each = both.chunks(at_once).zip(both_spans.chunks(at_once));
+        let forms = [&gate_rows, up_rows.as_ref().unwrap_or(&gate_rows)];
+        for (which, ((matrices, spans), x)) in each.zip(forms).enumerate() {
+            let (listed, out) = (Some(&both_rows[..]), &mut hiddens);
             match x {
                 TokenRows::Int8(x) if few(which) => {
-                    gpu.few_grouped_products(&each, &spans, x, listed, &mut products)?;
+                    gpu.few_grouped_products(matrices, spans, x, listed, out)?;
                 }
-                _ => gpu.grouped(&each, &spans, x, listed, &mut products)?,
+                _ => gpu.grouped(matrices, spans, x, listed, out)?,
             }
-            Ok::<_, GpuError>(products)
-        };
-        let mut gate = step(0, &gate_rows, Some(&rows[..]), hidden)?;
-        let up = step(
-            1,
-            up_rows.as_ref().unwrap_or(&gate_rows),
-            Some(&rows[..]),
-            hidden,
-        )?;
+        }
         drop((gate_rows, up_rows));
-        let ups = up.slice(..count * hidden);
-        kernels.rows.activate(
-            &mut gate.slice_mut(..count * hidden),
-            &ups,
-            &weights.slice(..),
-            limit,
-            None,
-        )?;
-        drop(up);
-        let activated =
-            gpu.token_rows(&gate.slice(..count * hidden), hidden, capacity, halves(2))?;
-        drop(gate);
-        let products = step(2, &activated, None, dim)?;
+        let (mut gates, ups) = hiddens.split_at_mut(count * hidden);
+        let (ups, weights) = (ups.slice(..count * hidden), weights.slice(..));
+        (kernels.rows).activate(&mut gates, &ups, &weights, limit, None)?;
+        let activated = gpu.token_rows(&gates.as_view(), hidden, capacity, halves(2))?;
+        drop(hiddens);
+        // SAFETY: the products write the first `count` rows; only those are read.
+        let mut products = unsafe { gpu.unwritten::<f32>(capacity * dim) }?;
+        let downs: Vec<&GpuMatrix> = matrices.iter().map(|m| m[2]).collect();
+        gpu.grouped(&downs, &spans, &activated, None, &mut products)?;
         drop(activated);
         kernels
             .rows
