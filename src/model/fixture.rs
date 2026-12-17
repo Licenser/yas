@@ -8,10 +8,10 @@ use crate::drafting::Verify;
 use crate::experts::{DECODED, Picks, PlaceId};
 use crate::fixture::assert_close;
 use crate::gguf::Value;
-use crate::gpu::{Gpu, opened};
+use crate::gpu::{Gpu, opened, own_of_each_architecture};
 use crate::payoff::Rule;
 use crate::qwen4::config::Config;
-use crate::qwen4::fixture::{Kinds, LEVELS, STEPS, VOCAB, tiny};
+use crate::qwen4::fixture::{Kinds, LEVELS, STEPS, VOCAB, among, tiny};
 use crate::qwen4::model::Model as Qwen4;
 use crate::tokenizer::Tokenizer;
 use crate::tokenizer::fixture::metadata;
@@ -128,6 +128,30 @@ pub(crate) fn on_each(check: impl Fn(&mut Tiny)) {
     println!("with {}", tiny.name);
     check(&mut tiny);
     each_of(&QWEN4, check);
+}
+
+/// Runs `check` with each tiny model loaded anew, without drafts, where the host has a part in its
+/// passes and so counts its picks: `DeepSeek`'s on the CPU, Qwen4's on a GPU of each architecture
+/// with half of its experts, the others in memory.
+pub(crate) fn on_each_counting(check: impl Fn(&mut Tiny)) {
+    check(&mut deepseek41(&deepseek41_files(), &[]));
+    let gguf = tiny(LEVELS, VOCAB);
+    let config = Config::from_metadata(gguf.metadata()).unwrap();
+    let experts = config.layers.len() * config.moe.experts;
+    for gpu in own_of_each_architecture() {
+        check(&mut Tiny {
+            name: "Qwen4's model".into(),
+            model: Model::Qwen4(Box::new(among(
+                &gguf,
+                slice::from_ref(&gpu),
+                experts / 2,
+                0,
+            ))),
+            drafter: None,
+            used: config.moe.used,
+            rounding: STEPS,
+        });
+    }
 }
 
 /// Runs `check` with each of `models` in turn.

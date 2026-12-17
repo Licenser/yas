@@ -1,9 +1,12 @@
 //! A Qwen4 model made up for the tests: every kind of layer the model has, few and small, with the
 //! sizes its kernels take and random weights.
 
+use crate::experts::places::{Places, Settings};
 use crate::gguf::fixture::{Drawing, model};
 use crate::gguf::{GgmlType, Gguf, Value};
+use crate::gpu::{Bytes, MATRIX_ALIGN, Own};
 use crate::qwen4::config::{ARCHITECTURE, Config, Mixer};
+use crate::qwen4::model::Model;
 
 /// What a made model's matrices are stored as.
 #[derive(Clone, Copy, Debug)]
@@ -243,4 +246,20 @@ fn attention(draw: &mut Drawing, config: &Config, kinds: Kinds, l: usize) {
     for part in ["indexer.q_norm", "indexer.k_norm"] {
         draw.floats(&name(&format!("{part}.weight")), &[i.head_dim], 0.5..1.5);
     }
+}
+
+/// The trunk of the model in `gguf` among `gpus`, each with room for `experts` of its routed experts
+/// beside the page tables of the others, `ram` of them in memory too.
+pub fn among<'a>(gguf: &'a Gguf, gpus: &'a [Own], experts: usize, ram: usize) -> Model<'a> {
+    let config = Config::from_metadata(gguf.metadata()).unwrap();
+    let matrices = gguf.tensors().filter(|(name, _)| name.contains("_exps."));
+    let sizes = matrices.map(|(_, tensor)| tensor.bytes.len() / config.moe.experts);
+    let expert = 3 * sizes.max().unwrap().next_multiple_of(MATRIX_ALIGN);
+    let settings = Settings {
+        card: Bytes(experts * expert + expert / 2),
+        ram: Some(Bytes(ram * expert)),
+        ..Settings::default()
+    };
+    let places = Places::new(gpus.iter().map(|own| &**own), settings).unwrap();
+    Model::load_among(gguf, false, places).unwrap()
 }

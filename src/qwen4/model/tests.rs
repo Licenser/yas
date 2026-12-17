@@ -2,15 +2,13 @@ use super::{FEW, FIRST_IDS, Model, PASS, Sequence};
 use crate::drafting::{Drafting, Verify};
 use crate::experts::PlaceId;
 use crate::experts::limits::PREFETCH_TOKENS;
-use crate::experts::places::{Places, Settings};
 use crate::fixture::assert_close;
-use crate::gguf::Gguf;
-use crate::gpu::{Bytes, MATRIX_ALIGN, Own, several_of_each_architecture};
+use crate::gpu::several_of_each_architecture;
 use crate::model::Model as Loaded;
 use crate::model::fixture::{QWEN4, Tiny, each_of, qwen4};
 use crate::payoff::{Phase, Plan};
 use crate::qwen4::draft::NextToken;
-use crate::qwen4::fixture::{FLOATS, HALVES, LEVELS, LONG_VOCAB, VOCAB, tiny};
+use crate::qwen4::fixture::{FLOATS, HALVES, LEVELS, LONG_VOCAB, VOCAB, among, tiny};
 use crate::rows::Likeliest;
 use crate::sequence::MARKS;
 use crate::tokens::{Position, TokenId};
@@ -105,25 +103,6 @@ fn a_few_tokens_at_once_get_the_logits_each_gets_alone() {
         .map(|chunks| bits(&each(model, &tokens, chunks)));
         assert!(alone == together, "growing");
     });
-}
-
-/// The trunk of the model of `gguf` among `gpus`, each with room for `experts` experts beside the
-/// page tables of the others, `ram` of them in memory too.
-fn among<'a>(gguf: &'a Gguf, gpus: &'a [Own], experts: usize, ram: usize) -> Model<'a> {
-    let matrices = gguf.tensors().filter(|(name, _)| name.contains("_exps."));
-    let sizes = matrices.map(|(_, tensor)| tensor.bytes.len() / EXPERTS);
-    let expert = 3 * sizes.max().unwrap().next_multiple_of(MATRIX_ALIGN);
-    let settings = Settings {
-        card: Bytes(experts * expert + expert / 2),
-        ram: Some(Bytes(ram * expert)),
-        ..Settings::default()
-    };
-    Model::load_among(
-        gguf,
-        false,
-        Places::new(gpus.iter().map(|own| &**own), settings).unwrap(),
-    )
-    .unwrap()
 }
 
 /// How many experts of the trunk there are.
