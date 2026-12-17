@@ -5,8 +5,10 @@ use std::collections::BTreeSet;
 use std::env;
 use std::fmt::Write;
 use std::fs;
+use std::panic;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
 
 /// Each architecture's directory of kernel sources, and the targets nvcc compiles them for.
 const ARCHITECTURES: [(&str, &[&str]); 2] = [
@@ -29,39 +31,59 @@ fn main() {
     let cuda = env::var_os("CUDA_PATH").map_or_else(|| "/usr/local/cuda".into(), PathBuf::from);
     let nvcc = env::var_os("NVCC").map_or_else(|| cuda.join("bin/nvcc"), PathBuf::from);
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
-    let mut constants = String::new();
-    for (architecture, targets) in ARCHITECTURES {
-        let binaries = out.join(architecture);
-        fs::create_dir_all(&binaries).expect("a directory for the architecture's binaries");
-        let sources = fs::read_dir(Path::new("kernels").join(architecture))
-            .expect("a directory of the architecture's kernels");
-        let mut modules = String::new();
-        for source in sources.map(|entry| entry.expect("a kernel source").path()) {
-            println!("cargo::rerun-if-changed={}", source.display());
-            if source.extension().is_none_or(|e| e != "cu") {
-                continue;
-            }
-            let name = source.file_stem().expect("a named kernel source");
-            let binary = binaries.join(name).with_extension("fatbin");
-            let status = Command::new(&nvcc)
-                .args(["--fatbin", "-O3", "-std=c++20", "-Werror=all-warnings"])
-                .args(targets)
-                .arg("-o")
-                .arg(&binary)
-                .arg(&source)
-                .status()
-                .unwrap_or_else(|e| panic!("cannot run {}: {e}", nvcc.display()));
-            assert!(status.success(), "nvcc failed on {}", source.display());
-            let kernels = kernels_in(&binary, &nvcc.with_file_name("cuobjdump"));
-            modules += &module(&source, &binary, &kernels);
+    let constants = thread::scope(|scope| {
+        // Every source compiles at once; their constants are listed in the order of their names.
+        let modules = ARCHITECTURES.map(|(architecture, targets)| {
+            let binaries = out.join(architecture);
+            fs::create_dir_all(&binaries).expect("a directory for the architecture's binaries");
+            let compiled = sources(architecture).into_iter().map(|source| {
+                let (nvcc, binaries) = (&nvcc, binaries.clone());
+                scope.spawn(move || compile(&source, targets, &binaries, nvcc))
+            });
+            (architecture, compiled.collect::<Vec<_>>())
+        });
+        let mut constants = String::new();
+        for (architecture, compiled) in modules {
+            let modules: String = compiled
+                .into_iter()
+                .map(|module| module.join().unwrap_or_else(|e| panic::resume_unwind(e)))
+                .collect();
+            write!(
+                constants,
+                "/// The kernels in `kernels/{architecture}/`.\npub mod {architecture} {{\n{modules}}}\n"
+            )
+            .expect("a string takes any text");
         }
-        write!(
-            constants,
-            "/// The kernels in `kernels/{architecture}/`.\npub mod {architecture} {{\n{modules}}}\n"
-        )
-        .expect("a string takes any text");
-    }
+        constants
+    });
     fs::write(out.join("kernels.rs"), constants).expect("a file for the kernels' constants");
+}
+
+/// The kernel sources in `kernels/<architecture>/`, sorted.
+fn sources(architecture: &str) -> BTreeSet<PathBuf> {
+    fs::read_dir(Path::new("kernels").join(architecture))
+        .expect("a directory of the architecture's kernels")
+        .map(|entry| entry.expect("a kernel source").path())
+        .filter(|path| path.extension().is_some_and(|e| e == "cu"))
+        .collect()
+}
+
+/// Compiles the kernel source at `source` for `targets` into `binaries`: the Rust module that lists
+/// its kernels.
+fn compile(source: &Path, targets: &[&str], binaries: &Path, nvcc: &Path) -> String {
+    let name = source.file_stem().expect("a named kernel source");
+    let binary = binaries.join(name).with_extension("fatbin");
+    let status = Command::new(nvcc)
+        .args(["--fatbin", "-O3", "-std=c++20", "-Werror=all-warnings"])
+        .args(targets)
+        .arg("-o")
+        .arg(&binary)
+        .arg(source)
+        .status()
+        .unwrap_or_else(|e| panic!("cannot run {}: {e}", nvcc.display()));
+    assert!(status.success(), "nvcc failed on {}", source.display());
+    let kernels = kernels_in(&binary, &nvcc.with_file_name("cuobjdump"));
+    module(source, &binary, &kernels)
 }
 
 /// The names of the kernels in the fat binary at `binary`, as `cuobjdump` lists its symbols.
