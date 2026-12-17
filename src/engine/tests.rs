@@ -4,7 +4,8 @@ use super::learned::START;
 use super::queue::queue;
 use super::{
     Conversation, Desk, ENDS, Event, Holding, Idle, Job, Learned, LearnedError, Offer, Queue,
-    Reply, SPACING, Slots, Spacing, Teller, Trailer, answer, chosen, leaving, position, serve,
+    Reply, SPACING, Slots, Spacing, Teller, Trailer, answer, chosen, leaving, position, saved_room,
+    serve,
 };
 use crate::calls::CallLog;
 use crate::chat::ChatTemplate;
@@ -707,23 +708,39 @@ fn a_conversation_copied_in_part_leaves_whole() {
     }
 }
 
-/// Where no bound is set, conversations leave room in memory for the model's files; one that is set
-/// counts alone.
+/// Where no bound is set, conversations take half of what the model's files leave free, and where
+/// that is little still 8 GiB, or half of what is free; one that is set counts alone.
 #[test]
 fn saved_conversations_leave_the_models_files_their_room() {
-    let room = |saved, files| {
-        let holding = holding_saved(1, Bytes(0));
-        Idle::new(Holding {
-            saved,
-            files,
-            ..holding
-        })
-        .room()
-    };
-    assert_eq!(room(None, Bytes(usize::MAX)), Bytes(0));
-    assert!(room(None, Bytes(0)) > Bytes(0));
-    let little = Some(Bytes::mib(1));
-    assert_eq!(room(little, Bytes(usize::MAX)), Bytes::mib(1));
+    let gib = Bytes::gib;
+    let room = |free, files| saved_room(Bytes(0), Some(gib(free)), None, gib(files));
+    assert_eq!(room(100, 0), gib(50), "no tables");
+    assert_eq!(room(100, 40), gib(30), "tables that fit");
+    assert_eq!(room(100, 90), gib(8), "tables that fit but leave little");
+    assert_eq!(room(100, 150), gib(8), "tables that do not fit");
+    assert_eq!(
+        room(10, 150),
+        gib(5),
+        "tables that do not fit, and little memory"
+    );
+    let set = |most| saved_room(Bytes(0), Some(gib(100)), Some(most), gib(150));
+    assert_eq!([0, 20, 80].map(|most| set(gib(most))), [0, 20, 50].map(gib));
+}
+
+proptest! {
+    /// Without a bound, conversations never take more than they leave free, nor less for what they
+    /// take already.
+    #[test]
+    fn saved_conversations_leave_as_much_free(
+        (taken, free, files) in (0_usize..1 << 40, 0_usize..1 << 40, 0_usize..1 << 40),
+        more in 0_usize..1 << 40,
+    ) {
+        let room = |taken, free| saved_room(Bytes(taken), Some(Bytes(free)), None, Bytes(files));
+        let now = room(taken, free);
+        prop_assert!(now.0 <= taken + free - now.0);
+        let more = more.min(free);
+        prop_assert_eq!(room(taken + more, free - more), now);
+    }
 }
 
 /// The copy of a conversation stays with it while a prompt goes on in it, and is brought up to date

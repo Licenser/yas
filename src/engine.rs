@@ -53,10 +53,13 @@ pub struct QueueDepth(pub usize);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Slots(pub NonZeroUsize);
 
+/// The host memory saved conversations may take where the model's files do not fit in memory beside
+/// them: a prompt read again takes longer than the files' pages that they push out.
+const ANYWAY: Bytes = Bytes::gib(8);
+
 /// What the engine holds: up to `context` tokens a conversation, prompt and answer together, in up
 /// to `slots` conversations on the GPU, and conversations that left the GPU in as much host memory as
-/// they leave free, up to `saved` where it is set, or else beside the `files` bytes of the model's
-/// files that it reads there.
+/// they leave free, up to `saved` where it is set. The model reads `files` bytes in its files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Holding {
     pub context: TokenCount,
@@ -774,6 +777,16 @@ fn leaving(held: &[Bytes], lacks: Bytes) -> usize {
     short.count()
 }
 
+/// The host memory that saved conversations, which take `taken` now and leave `free`, may take: up to
+/// `most` where it is set, or else up to [`ANYWAY`], and more beside `files` bytes of the model's.
+fn saved_room(taken: Bytes, free: Option<Bytes>, most: Option<Bytes>, files: Bytes) -> Bytes {
+    if most.is_some() {
+        return host::room(taken, free, most);
+    }
+    let beside = free.map(|free| Bytes((taken.0 + free.0).saturating_sub(files.0)));
+    host::room(taken, free, Some(ANYWAY)).max(host::room(Bytes(0), beside, None))
+}
+
 /// The conversations the engine keeps beside the one it answers in, each least recently used
 /// first: those on the GPU, and those saved to host memory, with the host memory each takes.
 #[derive(Default)]
@@ -784,7 +797,7 @@ struct Idle<'d, 'a> {
     answering: Bytes,
     /// The most host memory that the saved ones and all copies take, if any is set.
     most: Option<Bytes>,
-    /// The bytes of the model's files that find room in memory beside them where none is set.
+    /// The bytes of the model's files that it reads there.
     files: Bytes,
 }
 
@@ -921,9 +934,7 @@ impl<'d, 'a> Idle<'d, 'a> {
 
     /// The host memory that the saved ones and all copies may take as things stand.
     fn room(&self) -> Bytes {
-        let files = self.most.map_or(self.files.0, |_| 0);
-        let free = host::available().map(|free| Bytes(free.0.saturating_sub(files)));
-        host::room(self.taken(), free, self.most)
+        saved_room(self.taken(), host::available(), self.most, self.files)
     }
 
     /// Drops copies until the others fit the room: those of conversations still on the GPU, then
