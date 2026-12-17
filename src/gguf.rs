@@ -10,6 +10,7 @@ use std::io::{self, ErrorKind};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -560,9 +561,16 @@ pub enum Value {
     F64(f64),
 }
 
-/// The key-value metadata of a model.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Metadata(HashMap<String, Value>);
+/// The key-value metadata of a model, which keeps what was read of it.
+#[derive(Debug, Default)]
+pub struct Metadata(HashMap<String, Stated>);
+
+/// A value that metadata states, and whether anything read it.
+#[derive(Debug)]
+struct Stated {
+    value: Value,
+    read: AtomicBool,
+}
 
 /// Why a metadata value could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -575,7 +583,11 @@ pub enum MetadataError {
 
 impl FromIterator<(String, Value)> for Metadata {
     fn from_iter<I: IntoIterator<Item = (String, Value)>>(pairs: I) -> Self {
-        Self(pairs.into_iter().collect())
+        let stated = |(key, value)| {
+            let read = AtomicBool::new(false);
+            (key, Stated { value, read })
+        };
+        Self(pairs.into_iter().map(stated).collect())
     }
 }
 
@@ -583,7 +595,24 @@ impl Metadata {
     /// The value at `key`.
     #[must_use]
     pub fn get(&self, key: &str) -> Option<&Value> {
-        self.0.get(key)
+        let stated = self.0.get(key)?;
+        stated.read.store(true, Ordering::Relaxed);
+        Some(&stated.value)
+    }
+
+    /// The keys that start with `prefix` and were never read, in order.
+    #[must_use]
+    pub fn unread(&self, prefix: &str) -> Vec<&str> {
+        let unread = self
+            .0
+            .iter()
+            .filter(|(_, stated)| !stated.read.load(Ordering::Relaxed));
+        let mut keys: Vec<&str> = unread
+            .map(|(key, _)| key.as_str())
+            .filter(|key| key.starts_with(prefix))
+            .collect();
+        keys.sort_unstable();
+        keys
     }
 
     /// An integer of any width or sign, when it is not negative.
@@ -670,15 +699,13 @@ impl Metadata {
     }
 
     fn require(&self, key: &str) -> Result<&Value, MetadataError> {
-        self.0
-            .get(key)
+        self.get(key)
             .ok_or_else(|| MetadataError::Missing { key: key.into() })
     }
 
     /// A split setting; files outside a split have none.
     fn split_value(&self, key: &str) -> Option<u64> {
-        self.0
-            .get(key)
+        self.get(key)
             .and_then(integer)
             .and_then(|n| u64::try_from(n).ok())
     }
@@ -741,13 +768,13 @@ fn parse(file: &[u8]) -> Result<Header, Problem> {
     }
     let tensor_count = at.u64()?;
     let value_count = at.u64()?;
-    let mut metadata = HashMap::new();
+    let mut metadata = Vec::new();
     for _ in 0..value_count {
         let key = at.string()?;
         let kind = at.u32()?;
-        metadata.insert(key, at.value(kind, 0)?);
+        metadata.push((key, at.value(kind, 0)?));
     }
-    let metadata = Metadata(metadata);
+    let metadata: Metadata = metadata.into_iter().collect();
     let alignment = match metadata.get("general.alignment") {
         Some(value) => integer(value)
             .and_then(|n| u64::try_from(n).ok())

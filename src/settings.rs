@@ -23,6 +23,17 @@ pub enum ConfigError {
     Layer { layer: usize, reason: &'static str },
 }
 
+/// Says in the log which settings of its architecture a file's `metadata` states that nothing read.
+pub(crate) fn tell_unread(metadata: &Metadata) {
+    let Ok(architecture) = metadata.str("general.architecture") else {
+        return;
+    };
+    let unread = metadata.unread(&format!("{architecture}."));
+    if !unread.is_empty() {
+        tracing::info!("settings yas does not act on: {}", unread.join(", "));
+    }
+}
+
 /// The settings of an architecture in a file's metadata.
 #[derive(Clone, Copy, Debug)]
 pub struct Settings<'a> {
@@ -109,6 +120,18 @@ impl<'a> Settings<'a> {
         (holds.then_some(())).ok_or_else(|| self.invalid(name, reason))
     }
 
+    /// Refuses setting `name`, as `read` reads it, where the metadata has it and not as the model's
+    /// code `honours` it.
+    pub(crate) fn honoured<T>(
+        &self,
+        name: &str,
+        read: impl FnOnce(&Self, &str) -> Result<T, ConfigError>,
+        honours: impl FnOnce(T) -> bool,
+    ) -> Result<(), ConfigError> {
+        let stated = self.optional(name, read)?;
+        self.check(name, stated.is_none_or(honours), "is unsupported")
+    }
+
     pub(crate) fn integer<T: TryFrom<u64>>(&self, name: &str) -> Result<T, ConfigError> {
         let n = self.metadata.u64(&self.require(name)?)?;
         T::try_from(n).map_err(|_| self.invalid(name, "is too large"))
@@ -164,25 +187,27 @@ impl<'a> Settings<'a> {
         Ok((experts, used))
     }
 
+    /// Checks that positions turn the heads unscaled.
+    pub(crate) fn unscaled_rope(&self) -> Result<(), ConfigError> {
+        self.honoured("rope.scaling.type", Self::string, |kind| kind == "none")?;
+        self.honoured("rope.scaling.factor", Self::float, is_one)
+    }
+
+    /// Checks that the experts' weights are their shares of a token's picks.
+    pub(crate) fn weighed_by_share(&self) -> Result<(), ConfigError> {
+        self.honoured("expert_weights_scale", Self::float, is_one)?;
+        self.honoured("expert_weights_norm", Self::bool, |normalize| normalize)
+    }
+
     /// Checks that the experts are scored by `score`, as far as the file says: whether it does.
     pub(crate) fn scored_by(&self, score: Score) -> Result<bool, ConfigError> {
         let (id, name): (u64, &str) = match score {
             Score::Softmax => (1, "softmax"),
             Score::SqrtSoftplus => (4, "sqrtsoftplus"),
         };
-        let stated = self.optional(SCORE_ID, Self::integer::<u64>)?;
-        self.check(
-            SCORE_ID,
-            stated.is_none_or(|stated| stated == id),
-            "is unsupported",
-        )?;
-        let named = self.optional(SCORE_NAME, Self::string)?;
-        self.check(
-            SCORE_NAME,
-            named.is_none_or(|named| named == name),
-            "is unsupported",
-        )?;
-        Ok(stated.is_some() || named.is_some())
+        self.honoured(SCORE_ID, Self::integer::<u64>, |stated| stated == id)?;
+        self.honoured(SCORE_NAME, Self::string, |stated| stated == name)?;
+        Ok(self.has(SCORE_ID) || self.has(SCORE_NAME))
     }
 
     /// The error that names the settings that may say how experts are scored.
@@ -191,6 +216,10 @@ impl<'a> Settings<'a> {
             keys: [SCORE_ID, SCORE_NAME].map(|name| self.key(name)).to_vec(),
         }
     }
+}
+
+fn is_one(value: f32) -> bool {
+    value.to_bits() == 1.0_f32.to_bits()
 }
 
 /// `keys` as one may name a setting stored under any of them.

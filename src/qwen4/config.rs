@@ -6,6 +6,7 @@ mod tests;
 use crate::delta::DeltaSizes;
 use crate::gguf::Metadata;
 use crate::gpu::Bytes;
+use crate::rows::Score;
 pub use crate::settings::ConfigError;
 use crate::settings::Settings;
 use crate::tokens::{TokenCount, TokenId};
@@ -33,6 +34,8 @@ pub struct Config {
     pub layers: Vec<Mixer>,
     /// How the next-token layer after the trunk mixes tokens, where the model has one.
     pub next: Option<Mixer>,
+    /// The next-token layers after that one, which nothing reads.
+    pub unused: usize,
 }
 
 /// How a layer mixes tokens.
@@ -111,6 +114,11 @@ impl Config {
     /// [`ConfigError`] when a setting is missing, malformed or outside what the engine runs.
     pub fn from_metadata(metadata: &Metadata) -> Result<Self, ConfigError> {
         let read = &Settings::new(metadata, ARCHITECTURE, &[]);
+        let mixers = mixers(read)?;
+        let next = read.optional("nextn_predict_layers", Settings::size)?;
+        let next = next.unwrap_or(0);
+        let trunk = mixers.len().saturating_sub(next);
+        read.check("block_count", trunk > 0, "must leave a layer")?;
         let dim = read.size("embedding_length")?;
         let hyper = HyperSizes {
             copies: read.size("hyper_connection.count")?,
@@ -127,17 +135,13 @@ impl Config {
             norm_eps: read.float("attention.layer_norm_rms_epsilon")?,
             attention: attention(read)?,
             delta: delta(read)?,
-            moe: MoeSizes {
-                experts: read.size("expert_count")?,
-                used: read.size("expert_used_count")?,
-                hidden: read.size("expert_feed_forward_length")?,
-                shared_hidden: read.size("expert_shared_feed_forward_length")?,
-            },
+            moe: moe(read)?,
             hyper,
-            indexer: indexer(read)?,
-            ple: ple(read, dim)?,
-            layers: layers(read)?,
-            next: next(read)?,
+            indexer: indexer(read, &mixers)?,
+            ple: ple(read, dim, trunk)?,
+            layers: mixers[..trunk].to_vec(),
+            next: mixers.get(trunk).copied(),
+            unused: next.saturating_sub(1),
         })
     }
 
@@ -170,6 +174,7 @@ impl Config {
 }
 
 fn attention(read: &Settings) -> Result<AttentionSizes, ConfigError> {
+    read.unscaled_rope()?;
     let heads = read.size("attention.head_count")?;
     let kv_heads = read.size("attention.head_count_kv")?;
     let head_dim = read.size("attention.key_length")?;
@@ -218,20 +223,53 @@ fn delta(read: &Settings) -> Result<DeltaSizes, ConfigError> {
     Ok(sizes)
 }
 
-fn indexer(read: &Settings) -> Result<IndexerSizes, ConfigError> {
-    let ratios = read.sizes("attention.compress_ratios")?;
-    let ratio = ratios.iter().copied().find(|&r| r > 0).unwrap_or(1);
+fn moe(read: &Settings) -> Result<MoeSizes, ConfigError> {
+    read.scored_by(Score::Softmax)?;
+    read.weighed_by_share()?;
+    let (experts, used) = read.routed()?;
+    Ok(MoeSizes {
+        experts,
+        used,
+        hidden: read.size("expert_feed_forward_length")?,
+        shared_hidden: read.size("expert_shared_feed_forward_length")?,
+    })
+}
+
+/// The indexer of the layers of `mixers` that attend.
+fn indexer(read: &Settings, mixers: &[Mixer]) -> Result<IndexerSizes, ConfigError> {
+    let name = "attention.compress_ratios";
+    let ratios = read.sizes(name)?;
+    read.check(name, ratios.len() >= mixers.len(), "must cover every layer")?;
+    let layers = mixers.iter().zip(ratios);
+    let mut attended = layers.filter_map(|(m, ratio)| (*m == Mixer::Attention).then_some(ratio));
+    let ratio = attended.next().unwrap_or(1);
+    read.check(
+        name,
+        ratio > 0 && attended.all(|other| other == ratio),
+        "must give every layer that attends the same ratio",
+    )?;
+    let top_k = read.size("attention.indexer.top_k")?;
+    read.check(
+        "attention.indexer.top_k",
+        top_k >= ratio,
+        "must hold a block of keys",
+    )?;
     Ok(IndexerSizes {
         heads: read.size("attention.indexer.head_count")?,
         head_dim: read.size("attention.indexer.key_length")?,
-        top_k: read.size("attention.indexer.top_k")?,
+        top_k,
         ratio,
     })
 }
 
-fn ple(read: &Settings, dim: usize) -> Result<PleSizes, ConfigError> {
+/// The per-layer embedding of a trunk of `trunk` layers `dim` wide.
+fn ple(read: &Settings, dim: usize, trunk: usize) -> Result<PleSizes, ConfigError> {
     let layers = read.sizes("ple.layers")?;
-    read.check("ple.layers", layers.len() == 1, "must name one layer")?;
+    read.check(
+        "ple.layers",
+        layers.len() == 1 && layers[0] < trunk,
+        "must name one layer of the model",
+    )?;
     let ngram = read.size("ple.ngram_size")?;
     let heads = read.size("ple.heads_per_ngram")?;
     let head_dim = read.size("embedding_length_per_layer_input")?;
@@ -265,47 +303,28 @@ fn ple(read: &Settings, dim: usize) -> Result<PleSizes, ConfigError> {
     )?;
     read.check(
         "ple.head_vocab_sizes",
-        sizes.buckets.len() == cols,
-        "must give one a head",
+        sizes.buckets.len() == cols && !sizes.buckets.contains(&0),
+        "must give a positive one a head",
     )?;
     Ok(sizes)
 }
 
-/// The mixer of each layer before the next-token layers.
-fn layers(read: &Settings) -> Result<Vec<Mixer>, ConfigError> {
-    let (count, next) = counts(read)?;
-    mixers(read, 0..count - next)
-}
-
-/// The mixer of the first next-token layer, where the model has one.
-fn next(read: &Settings) -> Result<Option<Mixer>, ConfigError> {
-    let (count, next) = counts(read)?;
-    Ok(mixers(read, count - next..count)?.first().copied())
-}
-
-/// The model's layers, and how many of them, the last, predict tokens further ahead.
-fn counts(read: &Settings) -> Result<(usize, usize), ConfigError> {
+/// The mixer of each layer, the next-token layers' last.
+fn mixers(read: &Settings) -> Result<Vec<Mixer>, ConfigError> {
     let count = read.size("block_count")?;
-    let next = read.optional("nextn_predict_layers", Settings::size)?;
-    let next = next.unwrap_or(0);
-    read.check("block_count", count > next, "must leave a layer")?;
-    Ok((count, next))
-}
-
-/// The mixers of `layers`.
-fn mixers(read: &Settings, layers: std::ops::Range<usize>) -> Result<Vec<Mixer>, ConfigError> {
-    let recurrent = read.bools("attention.recurrent_layers")?;
+    let mut recurrent = read.bools("attention.recurrent_layers")?;
     read.check(
         "attention.recurrent_layers",
-        recurrent.len() >= layers.end,
+        recurrent.len() >= count,
         "must cover every layer",
     )?;
-    let mixer = |&recurrent: &bool| {
+    recurrent.truncate(count);
+    let mixer = |recurrent| {
         if recurrent {
             Mixer::Delta
         } else {
             Mixer::Attention
         }
     };
-    Ok(recurrent[layers].iter().map(mixer).collect())
+    Ok(recurrent.into_iter().map(mixer).collect())
 }

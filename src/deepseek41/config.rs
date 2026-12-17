@@ -215,11 +215,7 @@ impl Config {
                 engram_layers.unwrap_or_default(),
             )?,
         };
-        read.check(
-            "hash_layer_count",
-            (read.optional("hash_layer_count", Settings::size)?).is_none_or(|count| count == 0),
-            "is unsupported",
-        )?;
+        read.honoured("hash_layer_count", Settings::size, |count| count == 0)?;
         Ok(config)
     }
 }

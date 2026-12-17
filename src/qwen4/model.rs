@@ -17,6 +17,7 @@ use crate::qwen4::kernels::{
     HeadsIn, Kernels, Likeliest, Mask, MoeParts, PERSIST_TOKENS, Picks, Prepare, Route, RoutedRead,
 };
 use crate::qwen4::moe::{FEW, Held, Moe, Output, Picked, Routed};
+use crate::settings;
 use crate::stats;
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
@@ -518,6 +519,11 @@ impl<'a> Model<'a> {
         model.place(gguf, &experts, profile)?;
         model.rows = Bytes(gpu.free()?.0.saturating_sub(RESERVE.0));
         model.context = (model.config).context_within(model.rows, model.next.is_some());
+        settings::tell_unread(gguf.metadata());
+        if model.config.unused > 0 {
+            let layers = model.config.unused;
+            tracing::info!("drafts come from the first next-token layer; {layers} more do nothing");
+        }
         // Every token looks up rows all over the table, each a read from disk until it is in memory.
         if stats::available().is_none_or(|free| gguf.read_ahead(TABLE, free).is_none()) {
             tracing::info!("{TABLE} stays on disk, as memory is short: new text decodes slower");

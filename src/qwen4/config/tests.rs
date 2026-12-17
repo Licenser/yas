@@ -1,5 +1,5 @@
 use super::{Config, ConfigError, Mixer};
-use crate::gguf::{Metadata, Value};
+use crate::gguf::{Metadata, MetadataError, Value};
 use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::qwen4::kernels::Kernels;
 use crate::tokens::{TokenCount, TokenId};
@@ -134,6 +134,15 @@ fn the_models_metadata_reads_as_its_shape() {
     assert_eq!((ple.offsets[1], ple.buckets[15]), (10_000_000, 10_000_019));
 }
 
+/// Reading the model's settings leaves unread only what the engine does not act on.
+#[test]
+fn settings_nothing_acts_on_stay_unread() {
+    let metadata = qwen4(&[]);
+    Config::from_metadata(&metadata).unwrap();
+    let unread = metadata.unread("qwen4exp.");
+    assert_eq!(unread, ["qwen4exp.rope.dimension_sections"]);
+}
+
 /// The layer after the trunk is the next-token layer, read apart from the trunk's layers; a model
 /// that states none has none.
 #[test]
@@ -152,16 +161,31 @@ fn shapes_the_engine_does_not_run_are_named() {
     let refused =
         |changes: &[(&str, Option<Value>)]| Config::from_metadata(&qwen4(changes)).unwrap_err();
     let key = |error: ConfigError| match error {
-        ConfigError::Invalid { key, .. } => key,
+        ConfigError::Invalid { key, .. }
+        | ConfigError::Metadata(MetadataError::Type { key, .. }) => key,
         error => panic!("{error}"),
     };
-    let cases: [(&str, Value); 6] = [
+    let named = |name: &str| Value::String(name.into());
+    let mut ratios: Vec<u32> = (0..41).map(|_| 4).collect();
+    ratios[7] = 2;
+    let cases = [
         ("attention.head_count_kv", Value::U32(3)),
         ("ssm.time_step_rank", Value::U32(24)),
         ("ssm.inner_size", Value::U32(2048)),
         ("rope.dimension_count", Value::U32(300)),
         ("embedding_length_per_layer_input", Value::U32(100)),
         ("ple.layers", u32s(&[1, 2])),
+        ("ple.layers", u32s(&[40])),
+        ("expert_used_count", Value::U32(257)),
+        ("expert_gating_func", Value::U32(2)),
+        ("expert_scoring_func", named("sigmoid")),
+        ("expert_weights_scale", Value::F32(1.5)),
+        ("expert_weights_norm", Value::Bool(false)),
+        ("rope.scaling.type", named("linear")),
+        ("rope.scaling.factor", Value::F32(2.0)),
+        ("attention.compress_ratios", u32s(&ratios)),
+        ("attention.indexer.top_k", Value::U32(3)),
+        ("nextn_predict_layers", Value::String("one".into())),
     ];
     for (name, value) in cases {
         assert_eq!(
