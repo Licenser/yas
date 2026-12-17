@@ -12,6 +12,7 @@ use crate::gpu::{self, Bytes, Gpu, GpuError, GpuMatrix};
 use crate::host;
 use crate::matrix::{Matrix, Region};
 use crate::progress::Phase;
+use crate::timings::count;
 use crate::weights::Weights;
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
@@ -53,6 +54,13 @@ pub enum ReadError {
     },
     #[error("a matrix lies outside the model's files")]
     Outside,
+    #[error(
+        "the weights to keep in memory take {:.1} GiB and {:.1} GiB are free: free some, or place \
+         more on GPUs",
+        gibibytes(*.needed),
+        gibibytes(*.free)
+    )]
+    Room { needed: Bytes, free: Bytes },
     #[error("cannot map memory for the weights: {0}")]
     Memory(#[source] io::Error),
     #[error("cannot copy the weights onto the GPU: {0}")]
@@ -104,12 +112,13 @@ impl<'a> Plan<'a> {
         Planned(self.slots.len() - 1)
     }
 
-    /// Reads the model's files once, front to back, starting with `readers`, each matrix to its place, those
-    /// in memory into one region, and tells the files' progress how far it has come.
+    /// Reads the model's files once, front to back, starting with `readers`, each matrix to its
+    /// place, those in memory into one region, and tells the files' progress how far it has come.
     ///
     /// # Errors
     ///
-    /// [`ReadError`] when a matrix cannot be read from the model's files to its place.
+    /// [`ReadError`] when the matrices for memory do not fit in what is free, or one cannot be read
+    /// from the model's files to its place.
     pub fn read(self, readers: Readers) -> Result<Placed<'a>, ReadError> {
         gpu::tell_general(self.slots.iter().filter_map(|slot| match slot {
             Slot::Gpu(gpu, _, copy) => {
@@ -131,6 +140,8 @@ impl<'a> Plan<'a> {
                 Ok(Piece { from, len })
             })
             .collect::<Result<Vec<_>, ReadError>>()?;
+        let free = host::available();
+        fits(to_memory, free)?;
         let in_memory: Vec<Matrix<'a>> = slots.iter().filter_map(Slot::in_memory).collect();
         let mut region = Region::new(&in_memory).map_err(ReadError::Memory)?;
         let mut rest = region.bytes_mut();
@@ -152,7 +163,7 @@ impl<'a> Plan<'a> {
         let how = (
             sizes,
             readers,
-            buffers(to_memory, Bytes(to_memory.0 + to_gpus)),
+            buffers(Bytes(to_memory.0 + to_gpus), to_memory, free),
         );
         Stream::new(paths, pieces, places, how, progress).run()?;
         let pinning = slots.iter().find_map(Slot::on_gpu);
@@ -178,11 +189,25 @@ impl<'a> Plan<'a> {
     }
 }
 
-/// Bytes that the buffers of a read may take together, beside `to_memory` bytes of weights: a share
-/// of what it reads, as taking them costs time too, and of the memory left to spare.
-fn buffers(to_memory: Bytes, reads: Bytes) -> Bytes {
-    let spare = host::available().map_or(0, |free| free.0.saturating_sub(to_memory.0));
+/// Whether the weights for memory, which are not to be swapped out, fit in what is `free`, where the
+/// system tells it.
+fn fits(needed: Bytes, free: Option<Bytes>) -> Result<(), ReadError> {
+    match free {
+        Some(free) if needed > free => Err(ReadError::Room { needed, free }),
+        _ => Ok(()),
+    }
+}
+
+/// Bytes that the buffers may take together: a share of what is read, as taking them costs time
+/// too, and of the memory that the weights for it leave `free`.
+fn buffers(reads: Bytes, to_memory: Bytes, free: Option<Bytes>) -> Bytes {
+    let spare = free.map_or(0, |free| free.0.saturating_sub(to_memory.0));
     Bytes((reads.0 / 32).min(spare / 8))
+}
+
+/// `bytes` in GiB, to tell them.
+fn gibibytes(bytes: Bytes) -> f64 {
+    count(bytes.0) / f64::from(1 << 30)
 }
 
 impl<'a> Slot<'a> {
