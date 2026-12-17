@@ -165,6 +165,19 @@ impl Simd for Native {
         })
     }
 
+    unsafe fn bits(bytes: &[u8; SUB], from: usize, mask: u8) -> [i8; SUB] {
+        bytes.map(|b| ((b >> from) & mask).cast_signed())
+    }
+
+    unsafe fn topped(low: [i8; SUB], high: [i8; SUB]) -> [i8; SUB] {
+        std::array::from_fn(|i| low[i] | high[i] << 4)
+    }
+
+    unsafe fn byte_scales(bytes: &[u8; 16]) -> [[i32; 2]; 8] {
+        let scale = |i: usize| 8 * i32::from(bytes[i].cast_signed());
+        std::array::from_fn(|ib| [scale(2 * ib), scale(2 * ib + 1)])
+    }
+
     unsafe fn nine_bit_indices(low: &[u8; 64], high: [u8; 8]) -> [u16; 64] {
         std::array::from_fn(|k| u16::from(low[k]) | u16::from((high[k / 8] >> (k % 8)) & 1) << 8)
     }

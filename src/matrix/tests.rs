@@ -92,6 +92,7 @@ fn integer_product() -> impl Strategy<Value = (GgmlType, usize, usize, Vec<u8>, 
         Just(GgmlType::IQ1_S),
         Just(GgmlType::IQ3_S),
         Just(GgmlType::IQ2_S),
+        Just(GgmlType::Q6_K),
     ];
     (kind, 1_usize..6, 1_usize..3, 1_usize..4).prop_flat_map(|(kind, rows, blocks, tokens)| {
         let cols = blocks * BLOCK;
@@ -192,7 +193,7 @@ proptest! {
     #[test]
     fn integer_rows_multiply_quantized_tokens(
         (kind, rows, blocks, bytes, x) in (
-            prop_oneof![Just(GgmlType::IQ2_XXS), Just(GgmlType::IQ2_XS), Just(GgmlType::IQ1_M), Just(GgmlType::MXFP4), Just(GgmlType::IQ3_XXS), Just(GgmlType::IQ1_S), Just(GgmlType::IQ3_S), Just(GgmlType::IQ2_S)],
+            prop_oneof![Just(GgmlType::IQ2_XXS), Just(GgmlType::IQ2_XS), Just(GgmlType::IQ1_M), Just(GgmlType::MXFP4), Just(GgmlType::IQ3_XXS), Just(GgmlType::IQ1_S), Just(GgmlType::IQ3_S), Just(GgmlType::IQ2_S), Just(GgmlType::Q6_K)],
             1_usize..5,
             1_usize..3,
             1_usize..4,

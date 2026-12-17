@@ -167,6 +167,12 @@ trait Simd {
     /// A sub-block's signs from a bit each, the first byte's lowest first: a byte -1 for each set
     /// bit and 1 for each clear one.
     unsafe fn bit_signs(bits: [u8; 4]) -> Self::Bytes;
+    /// Per byte of `bytes`, its bits from bit `from` on that `mask` keeps.
+    unsafe fn bits(bytes: &[u8; SUB], from: usize, mask: u8) -> Self::Bytes;
+    /// `low`, 4 bits a byte, topped by the bits of `high`.
+    unsafe fn topped(low: Self::Bytes, high: Self::Bytes) -> Self::Bytes;
+    /// Per sub-block, its halves' signed scales of a byte each, times 8.
+    unsafe fn byte_scales(bytes: &[u8; 16]) -> Self::BlockScales;
     /// Per 4 values of a block, the grid index: its byte of `low`, topped by its bit of `high`, the
     /// first byte's lowest first.
     unsafe fn nine_bit_indices(low: &[u8; 64], high: [u8; 8]) -> [u16; 64];
@@ -749,6 +755,56 @@ unsafe fn iq2_s<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     unsafe { products(row, tokens, out, scale, unpack, decode) }
 }
 
+/// Products of `Q6_K` rows: per value, a 6-bit level, its low nibble in `ql` and two bits in `qh`;
+/// per 16, a signed 8-bit scale, which counts eighths as the sums do.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn q6_k<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+    let scale = |block: &[u8; 210]| u16_at(block, 208);
+    let unpack = |block: &[u8; 210]| {
+        let scales = block[192..208]
+            .first_chunk::<16>()
+            .expect("16 bytes of scales");
+        // SAFETY: the CPU has `S`'s instruction set.
+        unsafe { S::byte_scales(scales) }
+    };
+    let decode = |block: &[u8; 210], scales: &S::BlockScales, ib: usize| {
+        // Each half of the block holds four sub-blocks: two in the low nibbles, two in the high.
+        let (half, quarter) = (ib / 4, ib % 4);
+        let low = block[64 * half + 32 * (quarter % 2)..]
+            .first_chunk::<SUB>()
+            .expect("32 bytes of low nibbles");
+        let high = block[128 + 32 * half..]
+            .first_chunk::<SUB>()
+            .expect("32 bytes of high bits");
+        // SAFETY: the CPU has `S`'s instruction set.
+        unsafe {
+            let levels = S::topped(
+                S::bits(low, 4 * (quarter / 2), 0xF),
+                S::bits(high, 2 * quarter, 3),
+            );
+            let levels = S::plus(
+                levels,
+                S::spread(u32::from_ne_bytes([(-32_i8).cast_unsigned(); 4])),
+            );
+            Weights::<S> {
+                magnitudes: S::abs(levels),
+                signs: levels,
+                scales: S::scales_of(*scales, ib),
+            }
+        }
+    };
+    // SAFETY: the CPU has `S`'s instruction set.
+    unsafe { products(row, tokens, out, scale, unpack, decode) }
+}
+
 /// Defines `product`, the integer product for rows of a kind in `$simd`'s operations, compiled
 /// with `$feature`s enabled.
 macro_rules! products_in {
@@ -795,6 +851,11 @@ macro_rules! products_in {
                 // SAFETY: compiled with the instruction set the operations use.
                 unsafe { super::iq2_s::<$simd>(row, tokens, out) }
             }
+            $(#[target_feature(enable = $feature)])*
+            unsafe fn q6_k(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+                // SAFETY: compiled with the instruction set the operations use.
+                unsafe { super::q6_k::<$simd>(row, tokens, out) }
+            }
             // SAFETY: `super::product` hands these out only where the CPU has the instruction set.
             Some(match kind {
                 GgmlType::IQ2_XXS => |row, tokens, out| unsafe { iq2_xxs(row, tokens, out) },
@@ -805,6 +866,7 @@ macro_rules! products_in {
                 GgmlType::IQ1_S => |row, tokens, out| unsafe { iq1_s(row, tokens, out) },
                 GgmlType::IQ3_S => |row, tokens, out| unsafe { iq3_s(row, tokens, out) },
                 GgmlType::IQ2_S => |row, tokens, out| unsafe { iq2_s(row, tokens, out) },
+                GgmlType::Q6_K => |row, tokens, out| unsafe { q6_k(row, tokens, out) },
                 _ => return None,
             })
         }

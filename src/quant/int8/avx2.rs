@@ -4,16 +4,16 @@ use super::{Product, Q8Token, SUB, Signs, Simd, products_in, quantized};
 use crate::gguf::GgmlType;
 use std::arch::x86_64::{
     __m128i, __m256i, _mm_add_epi16, _mm_add_epi32, _mm_and_si128, _mm_cvtepu8_epi16, _mm_cvtph_ps,
-    _mm_cvtsi32_si128, _mm_cvtsi128_si32, _mm_cvtss_f32, _mm_loadu_si128, _mm_set1_epi8,
-    _mm_set1_epi16, _mm_set1_epi64x, _mm_shuffle_epi32, _mm_srai_epi16, _mm_srli_epi16,
-    _mm_unpackhi_epi8, _mm_unpacklo_epi8, _mm256_abs_epi8, _mm256_add_epi8, _mm256_add_epi16,
-    _mm256_add_epi32, _mm256_and_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi8,
-    _mm256_cvtepi16_epi32, _mm256_cvtepu8_epi16, _mm256_extracti128_si256, _mm256_hadd_epi32,
-    _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_mullo_epi16,
-    _mm256_or_si256, _mm256_permute2x128_si256, _mm256_sad_epu8, _mm256_set_epi64x,
-    _mm256_set_m128i, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_set1_epi64x,
-    _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_sign_epi8, _mm256_slli_epi64,
-    _mm256_srli_epi16,
+    _mm_cvtsi32_si128, _mm_cvtsi64_si128, _mm_cvtsi128_si32, _mm_cvtss_f32, _mm_loadu_si128,
+    _mm_set1_epi8, _mm_set1_epi16, _mm_set1_epi64x, _mm_shuffle_epi32, _mm_slli_epi16,
+    _mm_srai_epi16, _mm_srli_epi16, _mm_unpackhi_epi8, _mm_unpacklo_epi8, _mm256_abs_epi8,
+    _mm256_add_epi8, _mm256_add_epi16, _mm256_add_epi32, _mm256_and_si256, _mm256_castsi256_si128,
+    _mm256_cmpeq_epi8, _mm256_cvtepi16_epi32, _mm256_cvtepu8_epi16, _mm256_extracti128_si256,
+    _mm256_hadd_epi32, _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16,
+    _mm256_mullo_epi16, _mm256_or_si256, _mm256_permute2x128_si256, _mm256_sad_epu8,
+    _mm256_set_epi64x, _mm256_set_m128i, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32,
+    _mm256_set1_epi64x, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_sign_epi8,
+    _mm256_slli_epi16, _mm256_slli_epi64, _mm256_srl_epi16, _mm256_srli_epi16,
 };
 
 /// AVX2, a sub-block's bytes in one vector.
@@ -326,6 +326,34 @@ impl Simd for Avx2 {
         let bit = _mm256_set1_epi64x(0x8040_2010_0804_0201_u64.cast_signed());
         let set = _mm256_cmpeq_epi8(_mm256_and_si256(spread, bit), bit);
         _mm256_or_si256(set, _mm256_set1_epi8(1))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn bits(bytes: &[u8; SUB], from: usize, mask: u8) -> __m256i {
+        // SAFETY: `bytes` holds the 32 bytes read.
+        let bytes = unsafe { _mm256_loadu_si256(bytes.as_ptr().cast()) };
+        let from = _mm_cvtsi64_si128(i64::try_from(from).expect("under 8 bits"));
+        _mm256_and_si256(
+            _mm256_srl_epi16(bytes, from),
+            _mm256_set1_epi8(mask.cast_signed()),
+        )
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn topped(low: __m256i, high: __m256i) -> __m256i {
+        _mm256_or_si256(low, _mm256_slli_epi16::<4>(high))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn byte_scales(bytes: &[u8; 16]) -> __m256i {
+        // SAFETY: `bytes` holds the 16 bytes read.
+        let pairs = unsafe { _mm_loadu_si128(bytes.as_ptr().cast()) };
+        let first = _mm_srai_epi16::<5>(_mm_slli_epi16::<8>(pairs));
+        let second = _mm_slli_epi16::<3>(_mm_srai_epi16::<8>(pairs));
+        _mm256_set_m128i(second, first)
     }
 
     #[inline]

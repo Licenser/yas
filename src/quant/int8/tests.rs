@@ -7,7 +7,7 @@ use proptest::prelude::*;
 use std::ops::Range;
 
 /// The kinds with an integer product.
-const KINDS: [GgmlType; 8] = [
+const KINDS: [GgmlType; 9] = [
     GgmlType::IQ2_XXS,
     GgmlType::IQ2_XS,
     GgmlType::IQ1_M,
@@ -16,6 +16,7 @@ const KINDS: [GgmlType; 8] = [
     GgmlType::IQ1_S,
     GgmlType::IQ3_S,
     GgmlType::IQ2_S,
+    GgmlType::Q6_K,
 ];
 
 /// Activations spread over magnitudes, in `blocks` whole blocks.
@@ -39,6 +40,8 @@ fn scaled(kind: GgmlType, mut bytes: Vec<u8>, scale: f16) -> Vec<u8> {
                 let word = word | (scale.to_bits() >> (4 * i) & 0xF) << 12;
                 block[at..at + 2].copy_from_slice(&word.to_le_bytes());
             }
+        } else if kind == GgmlType::Q6_K {
+            block[208..].copy_from_slice(&scale.to_le_bytes());
         } else {
             block[..2].copy_from_slice(&scale.to_le_bytes());
         }
@@ -171,7 +174,6 @@ fn kinds_without_an_integer_product_have_none() {
         GgmlType::Q8_0,
         GgmlType::Q4_K,
         GgmlType::Q5_K,
-        GgmlType::Q6_K,
     ] {
         assert!(product(kind).is_none(), "{kind}");
     }
