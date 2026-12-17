@@ -58,11 +58,19 @@ impl Products for Blackwell {
     fn iq2_s(&self) -> Levels {
         Ampere.iq2_s()
     }
+
+    fn iq4_nl(&self) -> Levels {
+        Ampere.iq4_nl()
+    }
 }
 
 impl Backend for Blackwell {
     fn f32(&self) -> Floats {
         Ampere.f32()
+    }
+
+    fn f16(&self) -> Floats {
+        Ampere.f16()
     }
 
     fn bf16(&self) -> Floats {

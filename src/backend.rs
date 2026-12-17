@@ -31,9 +31,10 @@ pub(crate) trait Products {
     fn iq1_s(&self) -> Self::Levels;
     fn iq3_s(&self) -> Self::Levels;
     fn iq2_s(&self) -> Self::Levels;
+    fn iq4_nl(&self) -> Self::Levels;
 
     /// What it runs for each type.
-    fn levels(&self) -> [(GgmlType, Self::Levels); 12] {
+    fn levels(&self) -> [(GgmlType, Self::Levels); 13] {
         [
             (GgmlType::IQ2_XXS, self.iq2_xxs()),
             (GgmlType::IQ2_XS, self.iq2_xs()),
@@ -47,6 +48,7 @@ pub(crate) trait Products {
             (GgmlType::IQ1_S, self.iq1_s()),
             (GgmlType::IQ3_S, self.iq3_s()),
             (GgmlType::IQ2_S, self.iq2_s()),
+            (GgmlType::IQ4_NL, self.iq4_nl()),
         ]
     }
 }
@@ -55,6 +57,9 @@ pub(crate) trait Products {
 pub(crate) trait Backend: Products<Levels = Levels> + Sync {
     /// Products of `F32` matrices.
     fn f32(&self) -> Floats;
+
+    /// Products of `F16` matrices.
+    fn f16(&self) -> Floats;
 
     /// Products of `BF16` matrices.
     fn bf16(&self) -> Floats;

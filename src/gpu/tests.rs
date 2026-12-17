@@ -20,6 +20,26 @@ use std::sync::{Arc, LazyLock};
 use std::thread;
 use std::time::Duration;
 
+/// The types that hold floats.
+const FLOATS: [GgmlType; 3] = [GgmlType::F32, GgmlType::F16, GgmlType::BF16];
+
+/// The types that hold int8 levels.
+const LEVELS: [GgmlType; 13] = [
+    GgmlType::IQ2_XXS,
+    GgmlType::IQ2_XS,
+    GgmlType::IQ1_M,
+    GgmlType::Q4_K,
+    GgmlType::Q5_K,
+    GgmlType::Q6_K,
+    GgmlType::Q8_0,
+    GgmlType::MXFP4,
+    GgmlType::IQ3_XXS,
+    GgmlType::IQ1_S,
+    GgmlType::IQ3_S,
+    GgmlType::IQ2_S,
+    GgmlType::IQ4_NL,
+];
+
 /// The roomiest GPU of each architecture the machine has, the roomiest of all first, shared by the
 /// tests of this process: the tests of the kernels run each architecture's module.
 static GPUS: LazyLock<Vec<Gpu>> = LazyLock::new(|| {
@@ -80,6 +100,10 @@ fn capabilities_get_kernels_that_run_on_them() {
 fn encoded(kind: GgmlType, values: &[f32]) -> Vec<u8> {
     match kind {
         GgmlType::F32 => values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        GgmlType::F16 => values
+            .iter()
+            .flat_map(|&v| f16::from_f32(v).to_bits().to_le_bytes())
+            .collect(),
         GgmlType::BF16 => values
             .iter()
             .flat_map(|&v| bf16::from_f32(v).to_bits().to_le_bytes())
@@ -97,7 +121,8 @@ fn scales(kind: GgmlType) -> &'static [usize] {
         | GgmlType::IQ3_XXS
         | GgmlType::IQ1_S
         | GgmlType::IQ3_S
-        | GgmlType::IQ2_S => &[0],
+        | GgmlType::IQ2_S
+        | GgmlType::IQ4_NL => &[0],
         GgmlType::Q4_K | GgmlType::Q5_K => &[0, 2],
         GgmlType::Q6_K => &[208],
         GgmlType::IQ1_M | GgmlType::MXFP4 => &[],
@@ -207,22 +232,7 @@ fn products_on(gpu: &Gpu, matrix: &Matrix, x: &[f32]) -> Vec<f32> {
 }
 
 fn kind() -> impl Strategy<Value = GgmlType> {
-    prop_oneof![
-        Just(GgmlType::F32),
-        Just(GgmlType::BF16),
-        Just(GgmlType::Q8_0),
-        Just(GgmlType::Q4_K),
-        Just(GgmlType::Q5_K),
-        Just(GgmlType::Q6_K),
-        Just(GgmlType::IQ2_XXS),
-        Just(GgmlType::IQ2_XS),
-        Just(GgmlType::IQ1_M),
-        Just(GgmlType::MXFP4),
-        Just(GgmlType::IQ3_XXS),
-        Just(GgmlType::IQ1_S),
-        Just(GgmlType::IQ3_S),
-        Just(GgmlType::IQ2_S),
-    ]
+    prop_oneof![select(&FLOATS[..]), int8_kind()]
 }
 
 proptest! {
@@ -345,22 +355,11 @@ proptest! {
 #[test]
 fn chunks_of_every_int8_type_are_the_decoded_dot_products() {
     let mut rng = StdRng::seed_from_u64(7);
-    let kinds = [
-        GgmlType::IQ2_XXS,
-        GgmlType::IQ2_XS,
-        GgmlType::IQ1_M,
-        GgmlType::Q4_K,
-        GgmlType::Q5_K,
-        GgmlType::Q6_K,
-        GgmlType::Q8_0,
-        GgmlType::MXFP4,
-        GgmlType::IQ3_XXS,
-        GgmlType::IQ1_S,
-        GgmlType::IQ3_S,
-        GgmlType::IQ2_S,
-    ];
     for gpu in GPUS.iter() {
-        for (kind, tokens) in kinds.into_iter().flat_map(|kind| [(kind, 20), (kind, 130)]) {
+        for (kind, tokens) in LEVELS
+            .into_iter()
+            .flat_map(|kind| [(kind, 20), (kind, 130)])
+        {
             assert!(
                 gpu.multiplies_in_int8(kind, 256),
                 "{kind:?} in int8 on {gpu:?}"
@@ -382,31 +381,19 @@ fn chunks_of_every_int8_type_are_the_decoded_dot_products() {
     }
 }
 
-/// On each architecture, each of a few tokens of each int8 type, f32 and bf16 gives the products
+/// On each architecture, each of a few tokens of each type gives the products
 /// a single token gives alone, bit for bit, so a pass of a few tokens reads what one-token passes
 /// read.
 #[test]
 fn a_few_tokens_give_each_tokens_single_products() {
     let mut rng = StdRng::seed_from_u64(9);
-    let kinds = [
-        GgmlType::F32,
-        GgmlType::BF16,
-        GgmlType::IQ2_XXS,
-        GgmlType::IQ2_XS,
-        GgmlType::IQ1_M,
-        GgmlType::Q4_K,
-        GgmlType::Q5_K,
-        GgmlType::Q6_K,
-        GgmlType::Q8_0,
-        GgmlType::MXFP4,
-        GgmlType::IQ3_XXS,
-        GgmlType::IQ1_S,
-        GgmlType::IQ3_S,
-        GgmlType::IQ2_S,
-    ];
     let shapes = [(13, 256), (130, 2304), (3, 8448)];
     for gpu in GPUS.iter() {
-        for (kind, (rows, cols)) in kinds.into_iter().flat_map(|k| shapes.map(|s| (k, s))) {
+        for (kind, (rows, cols)) in FLOATS
+            .into_iter()
+            .chain(LEVELS)
+            .flat_map(|k| shapes.map(|s| (k, s)))
+        {
             let bytes = drawn(kind, rows, cols, &mut rng);
             let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
             for tokens in [2, 5, 8] {
@@ -433,24 +420,10 @@ fn a_few_tokens_give_each_tokens_single_products() {
 #[test]
 fn single_tokens_of_every_int8_type_are_int8_dot_products() {
     let mut rng = StdRng::seed_from_u64(8);
-    let kinds = [
-        GgmlType::IQ2_XXS,
-        GgmlType::IQ2_XS,
-        GgmlType::IQ1_M,
-        GgmlType::Q4_K,
-        GgmlType::Q5_K,
-        GgmlType::Q6_K,
-        GgmlType::Q8_0,
-        GgmlType::MXFP4,
-        GgmlType::IQ3_XXS,
-        GgmlType::IQ1_S,
-        GgmlType::IQ3_S,
-        GgmlType::IQ2_S,
-    ];
     // The last two rows are as wide as the kernels stage a token, and wider.
     let shapes = [(13, 256), (130, 2304), (9, 5120), (2, 8192), (3, 8448)];
     for gpu in GPUS.iter() {
-        for (kind, (rows, cols)) in kinds.into_iter().flat_map(|k| shapes.map(|s| (k, s))) {
+        for (kind, (rows, cols)) in LEVELS.into_iter().flat_map(|k| shapes.map(|s| (k, s))) {
             assert!(
                 gpu.multiplies_in_int8(kind, cols),
                 "{kind:?} in int8 on {gpu:?}"
@@ -474,25 +447,11 @@ fn single_tokens_of_every_int8_type_are_int8_dot_products() {
 #[test]
 fn few_tokens_of_every_int8_type_together_are_int8_dot_products() {
     let mut rng = StdRng::seed_from_u64(10);
-    let kinds = [
-        GgmlType::IQ2_XXS,
-        GgmlType::IQ2_XS,
-        GgmlType::IQ1_M,
-        GgmlType::Q4_K,
-        GgmlType::Q5_K,
-        GgmlType::Q6_K,
-        GgmlType::Q8_0,
-        GgmlType::MXFP4,
-        GgmlType::IQ3_XXS,
-        GgmlType::IQ1_S,
-        GgmlType::IQ3_S,
-        GgmlType::IQ2_S,
-    ];
     // 35 rows fill no block of 2, 4 or 8; 2,304 columns take lanes 0 to 3 a second step.
     let (count, rows, cols) = (3, 35, 2304);
     let dims = [cols as u64, rows as u64];
     for gpu in GPUS.iter() {
-        for kind in kinds {
+        for kind in LEVELS {
             let bytes: Vec<Vec<u8>> = (0..count)
                 .map(|_| drawn(kind, rows, cols, &mut rng))
                 .collect();
@@ -527,20 +486,7 @@ fn few_tokens_of_every_int8_type_together_are_int8_dot_products() {
 }
 
 fn int8_kind() -> impl Strategy<Value = GgmlType> {
-    prop_oneof![
-        Just(GgmlType::Q8_0),
-        Just(GgmlType::Q4_K),
-        Just(GgmlType::Q5_K),
-        Just(GgmlType::Q6_K),
-        Just(GgmlType::IQ2_XXS),
-        Just(GgmlType::IQ2_XS),
-        Just(GgmlType::IQ1_M),
-        Just(GgmlType::MXFP4),
-        Just(GgmlType::IQ3_XXS),
-        Just(GgmlType::IQ1_S),
-        Just(GgmlType::IQ3_S),
-        Just(GgmlType::IQ2_S),
-    ]
+    select(&LEVELS[..])
 }
 
 proptest! {
@@ -1270,14 +1216,14 @@ fn tokens_halve_to_the_nearest_f16() {
     assert_eq!(GPU.download(&half).unwrap(), want);
 }
 
-/// On each architecture, F32 and BF16 matrices give the decoded rows' dot products for enough
+/// On each architecture, matrices of floats give the decoded rows' dot products for enough
 /// tokens to multiply in tiles, their rows and tokens past a tile's.
 #[test]
 fn many_tokens_of_float_matrices_are_the_decoded_dot_products() {
     let mut rng = StdRng::seed_from_u64(11);
     let (rows, cols, tokens) = (130, 256, 520);
     for gpu in GPUS.iter() {
-        for kind in [GgmlType::F32, GgmlType::BF16] {
+        for kind in FLOATS {
             let bytes = drawn(kind, rows, cols, &mut rng);
             let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
             let x: Vec<f32> = (0..tokens * cols)
@@ -1312,6 +1258,7 @@ fn grouped_products_are_each_matrixs_own(gpu: &Gpu, rng: &mut StdRng) {
         GgmlType::IQ3_S,
         GgmlType::IQ2_S,
         GgmlType::Q4_K,
+        GgmlType::IQ4_NL,
     ];
     let matrices: Vec<Vec<u8>> = (kinds.iter())
         .map(|&kind| drawn(kind, rows, cols, rng))
@@ -1333,8 +1280,9 @@ fn grouped_products_are_each_matrixs_own(gpu: &Gpu, rng: &mut StdRng) {
         (284, 3),
         (287, 40),
         (327, 33),
+        (360, 12),
     ];
-    let tokens = 360;
+    let tokens = 372;
     let x: Vec<f32> = (0..tokens * cols)
         .map(|_| rng.random_range(-1.0..1.0))
         .collect();
@@ -1641,16 +1589,6 @@ fn parts_copied_from_pinned_memory_make_up_the_matrix() {
     GPU.synchronize().unwrap();
     let got = GPU.stream.clone_dtoh(&copy.bytes()).unwrap();
     assert_eq!(got.as_slice(), bytes);
-}
-
-#[test]
-fn a_kind_without_a_kernel_is_refused() {
-    let bytes = vec![0; 4];
-    let matrix = Matrix::new(GgmlType::F16, &[2, 1], &bytes).unwrap();
-    assert!(matches!(
-        GPU.matrix(&matrix),
-        Err(GpuError::Unsupported(GgmlType::F16))
-    ));
 }
 
 /// Spans fall on the host's clock: in the order the stream ran them, each between the host queuing

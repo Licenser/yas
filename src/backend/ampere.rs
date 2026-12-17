@@ -147,11 +147,24 @@ impl Products for Ampere {
             few: Few::Apart,
         }
     }
+
+    fn iq4_nl(&self) -> Levels {
+        Levels {
+            int8: int8!(matrix, IQ4_NL),
+            many: Many::Tiles,
+            grouped: Grouped::Tiles,
+            few: Few::Apart,
+        }
+    }
 }
 
 impl Backend for Ampere {
     fn f32(&self) -> Floats {
         floats!(matrix, F32)
+    }
+
+    fn f16(&self) -> Floats {
+        floats!(matrix, F16)
     }
 
     fn bf16(&self) -> Floats {

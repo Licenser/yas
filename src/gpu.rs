@@ -1031,6 +1031,7 @@ impl Gpu {
         let loader = Loader::new(Arc::clone(&context));
         let floats = [
             (GgmlType::F32, backend.f32()),
+            (GgmlType::F16, backend.f16()),
             (GgmlType::BF16, backend.bf16()),
         ];
         let floats = (floats.into_iter())

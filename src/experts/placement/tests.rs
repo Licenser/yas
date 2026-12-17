@@ -1,10 +1,9 @@
-use super::{ExpertPlace, LOCKED_PER_TABLE_BYTE, Spots, placement, plan_dense, plan_experts};
+use super::{ExpertPlace, LOCKED_PER_TABLE_BYTE, Spots, placement, plan_experts};
 use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::Reference;
 use crate::deepseek41::load::Loader;
 use crate::experts::ExpertId;
 use crate::experts::profile::Profile;
-use crate::gguf::GgmlType;
 use crate::gpu::{Arena, Bytes, Gpu};
 use crate::matrix::Matrix;
 use crate::weights::Weights;
@@ -218,38 +217,6 @@ fn experts_leave_room_for_the_page_tables_of_locked_memory() {
             "a room of {room} bytes"
         );
     }
-}
-
-/// Weights of a type without a GPU kernel go into memory and take none of the GPU's room.
-#[test]
-fn weights_of_a_type_without_a_gpu_kernel_go_into_memory() {
-    let gpus = [Gpu::new(Gpu::roomiest().unwrap()).unwrap()];
-    let tiny = Reference::open("tiny.gguf");
-    let bf16 = tiny.matrix("blk.0.attn_q_a.weight");
-    let dims = [bf16.cols(), bf16.rows()].map(|n| u64::try_from(n).unwrap());
-    // F16 takes the BF16 tensor's bytes, and only the CPU decodes it.
-    let f16 = Matrix::new(GgmlType::F16, &dims, bf16.bytes()).unwrap();
-    let mut plan = Plan::new(tiny.gguf());
-    let dense = [f16, bf16].map(|matrix| plan_dense(&mut plan, Some(&gpus[0]), matrix).unwrap());
-    let mut rooms = [(&gpus[0], Bytes(usize::MAX))];
-    let planned = plan_experts(
-        &mut plan,
-        &[[f16; 3], [bf16; 3]],
-        &[1, 0],
-        &mut rooms,
-        Bytes(0),
-        Bytes(0),
-    )
-    .unwrap()
-    .places;
-    assert_eq!(rooms[0].1, Bytes(usize::MAX - 3 * bf16.bytes().len()));
-    let mut placed = plan.read(Readers::default()).unwrap();
-    let dense = dense.map(|planned| gpu_of(&mut placed, planned, &gpus));
-    assert_eq!(dense, [None, Some(0)]);
-    assert_eq!(
-        gpus_of(&mut placed, matrices(planned), &gpus),
-        [None, Some(0)]
-    );
 }
 
 /// The last of the first GPU's experts, by order, stay in memory too, as many as the memory given

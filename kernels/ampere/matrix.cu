@@ -16,6 +16,7 @@ INT8_PRODUCTS(Ampere, iq3_xxs, Iq3XxsLevels)
 INT8_PRODUCTS(Ampere, iq1_s, Iq1SLevels)
 INT8_PRODUCTS(Ampere, iq3_s, Iq3SLevels)
 INT8_PRODUCTS(Ampere, iq2_s, Iq2SLevels)
+INT8_PRODUCTS(Ampere, iq4_nl, Iq4NlLevels)
 
 HALF_PRODUCTS(Ampere, iq3_xxs, Iq3XxsLevels)
 HALF_PRODUCTS(Ampere, iq1_s, Iq1SLevels)

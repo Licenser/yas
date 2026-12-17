@@ -1088,6 +1088,10 @@ macro_rules! products_in {
             fn q8_0(&self) -> RowProduct {
                 RowProduct::Floats
             }
+
+            fn iq4_nl(&self) -> RowProduct {
+                RowProduct::Floats
+            }
         }
     };
 }

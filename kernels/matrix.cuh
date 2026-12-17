@@ -18,6 +18,11 @@ __device__ __forceinline__ float from_bf16(uint16_t bits) {
     return __uint_as_float(static_cast<uint32_t>(bits) << 16);
 }
 
+// The f32 of an IEEE half given as its bits.
+__device__ __forceinline__ float from_f16(uint16_t bits) {
+    return __half2float(__ushort_as_half(bits));
+}
+
 // Tokens a warp multiplies its row with at once, each value decoded once for all of them.
 constexpr int TOKENS = 8;
 
@@ -135,6 +140,17 @@ extern "C" __global__ void FOUR_BLOCKS matrix_f32(const float* w, const float* x
                 tokens);
 }
 
+extern "C" __global__ void FOUR_BLOCKS matrix_f16(const uint16_t* w, const float* x, float* out, int rows,
+                                      int cols, int tokens) {
+    const int row = warp_row();
+    if (row >= rows) {
+        return;
+    }
+    const uint16_t* values = w + static_cast<size_t>(row) * cols;
+    products<1>([=](int col, float (&run)[1]) { run[0] = from_f16(values[col]); }, row, x, out,
+                rows, cols, tokens);
+}
+
 extern "C" __global__ void FOUR_BLOCKS matrix_bf16(const uint16_t* w, const float* x, float* out, int rows,
                                        int cols, int tokens) {
     const int row = warp_row();
@@ -228,6 +244,20 @@ extern "C" __global__ void __launch_bounds__(256) tiled_f32(const float* w, cons
         const float4* at = reinterpret_cast<const float4*>(w + static_cast<size_t>(row) * cols + col);
         const float4 a = at[0], b = at[1];
         v[0] = a.x, v[1] = a.y, v[2] = a.z, v[3] = a.w, v[4] = b.x, v[5] = b.y, v[6] = b.z, v[7] = b.w;
+    };
+    tiled_products(load, x, out, rows, cols, tokens);
+}
+
+extern "C" __global__ void __launch_bounds__(256) tiled_f16(const uint16_t* w, const float* x, float* out,
+                                                            int rows, int cols, int tokens) {
+    const auto load = [=](int row, int col, float (&v)[8]) {
+        const uint4 q = *reinterpret_cast<const uint4*>(w + static_cast<size_t>(row) * cols + col);
+        const uint32_t pairs[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            v[2 * i] = from_f16(static_cast<uint16_t>(pairs[i]));
+            v[2 * i + 1] = from_f16(static_cast<uint16_t>(pairs[i] >> 16));
+        }
     };
     tiled_products(load, x, out, rows, cols, tokens);
 }
@@ -507,6 +537,44 @@ extern "C" __global__ void FOUR_BLOCKS matrix_mxfp4(const BlockMXFP4* w, const f
 #pragma unroll
             for (int k = 0; k < 8; ++k) {
                 run[k] = d * mxfp4_level((block.qs[v % 16 + k] >> shift) & 0xF);
+            }
+        },
+        row, x, out, rows, cols, tokens);
+}
+
+// 32 values: a scale, then each value's 4-bit code, values `j` and `j + 16` in byte `j`'s nibbles.
+struct BlockIQ4_NL {
+    __half d;
+    uint8_t qs[16];
+};
+static_assert(sizeof(BlockIQ4_NL) == 18, "an IQ4_NL block is 18 bytes");
+
+// ggml's IQ4_NL levels by code, four to a word.
+constexpr uint32_t IQ4_NL_0 = 0xBFAD9881u, IQ4_NL_4 = 0xF6EADDCFu, IQ4_NL_8 = 0x26190D01u, IQ4_NL_12 = 0x71594535u;
+
+// IQ4_NL's level of the 4-bit `code`.
+__device__ __forceinline__ int iq4_nl_level(uint32_t code) {
+    const uint32_t four = code & 8 ? __byte_perm(IQ4_NL_8, IQ4_NL_12, code) : __byte_perm(IQ4_NL_0, IQ4_NL_4, code);
+    return static_cast<int8_t>(four & 0xFF);
+}
+
+extern "C" __global__ void FOUR_BLOCKS matrix_iq4_nl(const BlockIQ4_NL* w, const float* x, float* out, int rows,
+                                                     int cols, int tokens) {
+    const int row = warp_row();
+    if (row >= rows) {
+        return;
+    }
+    const BlockIQ4_NL* blocks = w + static_cast<size_t>(row) * (cols / 32);
+    products<8>(
+        [=](int col, float (&run)[8]) {
+            const BlockIQ4_NL& block = blocks[col / 32];
+            const int v = col % 32, shift = v < 16 ? 0 : 4;
+            uint8_t codes[8];
+            eight_bytes(block.qs + v % 16, codes);
+            const float d = __half2float(block.d);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                run[k] = d * iq4_nl_level((codes[k] >> shift) & 0xF);
             }
         },
         row, x, out, rows, cols, tokens);
@@ -1062,21 +1130,27 @@ struct Iq3XxsLevels {
     }
 };
 
-// The levels of eight MXFP4 codes, a byte of `codes` holding two: its low nibbles' levels to `low`, its high
-// nibbles' to `high`, each in the bytes' order.
-__device__ __forceinline__ void mxfp4_levels(uint32_t codes, int& low, int& high) {
-    // A selector nibble's bit 3 takes the byte from the negative levels.
-    const uint32_t signs = 0x32103210u | ((codes & 0x88888888u) >> 1);
+// The levels of eight 4-bit codes, a byte of `codes` holding two: its low nibbles' levels to `low`, its high
+// nibbles' to `high`, each in the bytes' order. `L0`, `L4`, `L8` and `L12` hold the codes' levels, four each.
+template <uint32_t L0, uint32_t L4, uint32_t L8, uint32_t L12>
+__device__ __forceinline__ void nibble_levels(uint32_t codes, int& low, int& high) {
+    // A selector nibble's bit 3 takes the byte from the levels of the upper eight codes.
+    const uint32_t uppers = 0x32103210u | ((codes & 0x88888888u) >> 1);
     uint32_t pairs[2];
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const uint32_t two = codes >> (16 * i);
-        const uint32_t positive = __byte_perm(0x03020100u, 0x0C080604u, two);
-        const uint32_t negative = __byte_perm(0xFDFEFF00u, 0xF4F8FAFCu, two);
-        pairs[i] = __byte_perm(positive, negative, signs >> (16 * i));
+        const uint32_t lower = __byte_perm(L0, L4, two);
+        const uint32_t upper = __byte_perm(L8, L12, two);
+        pairs[i] = __byte_perm(lower, upper, uppers >> (16 * i));
     }
     low = static_cast<int>(__byte_perm(pairs[0], pairs[1], 0x6420));
     high = static_cast<int>(__byte_perm(pairs[0], pairs[1], 0x7531));
+}
+
+// The levels of eight MXFP4 codes, as `nibble_levels` gives them.
+__device__ __forceinline__ void mxfp4_levels(uint32_t codes, int& low, int& high) {
+    nibble_levels<0x03020100u, 0x0C080604u, 0xFDFEFF00u, 0xF4F8FAFCu>(codes, low, high);
 }
 
 // MXFP4's levels are its codes' doubled E2M1 values, with a power of two to each block of 32.
@@ -1105,6 +1179,33 @@ struct Mxfp4Levels {
         for (int i = 0; i < 4; ++i) {
             mxfp4_levels(__funnelshift_rc(w[i], w[i + 1], shift + 8), q[i], q[4 + i]);
             mxfp4_levels(__funnelshift_rc(w[4 + i], w[5 + i], shift + 16), q[8 + i], q[12 + i]);
+        }
+    }
+};
+
+// IQ4_NL's levels are its codes' entries of ggml's table, with a scale to each block of 32.
+struct Iq4NlLevels {
+    using Block = BlockIQ4_NL;
+    static constexpr int VALUES = 32;
+    static constexpr int SCALE = 32;
+    static constexpr bool MINIMUMS = false;
+    // A warp a block, as the other types of 32 values.
+    static constexpr int ROWS = 1;
+    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&)[2]) {
+        // Two blocks are 36 bytes and a row holds whole pairs, so the pair is 4-aligned.
+        const uint32_t* words = reinterpret_cast<const uint32_t*>(blocks + col / 32);
+        uint32_t w[9];
+#pragma unroll
+        for (int k = 0; k < 9; ++k) {
+            w[k] = words[k];
+        }
+        d[0] = from_f16(static_cast<uint16_t>(w[0]));
+        d[1] = from_f16(static_cast<uint16_t>(w[4] >> 16));
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            nibble_levels<IQ4_NL_0, IQ4_NL_4, IQ4_NL_8, IQ4_NL_12>(__funnelshift_rc(w[i], w[i + 1], 16), q[i],
+                                                                   q[4 + i]);
+            nibble_levels<IQ4_NL_0, IQ4_NL_4, IQ4_NL_8, IQ4_NL_12>(w[5 + i], q[8 + i], q[12 + i]);
         }
     }
 };
@@ -1712,6 +1813,7 @@ FEW_PRODUCTS(iq3_xxs, Iq3XxsLevels)
 FEW_PRODUCTS(iq1_s, Iq1SLevels)
 FEW_PRODUCTS(iq3_s, Iq3SLevels)
 FEW_PRODUCTS(iq2_s, Iq2SLevels)
+FEW_PRODUCTS(iq4_nl, Iq4NlLevels)
 
 SINGLE_PRODUCTS(iq2_xxs, Iq2XxsLevels)
 SINGLE_PRODUCTS(iq2_xs, Iq2XsLevels)
@@ -1725,6 +1827,7 @@ SINGLE_PRODUCTS(iq3_xxs, Iq3XxsLevels)
 SINGLE_PRODUCTS(iq1_s, Iq1SLevels)
 SINGLE_PRODUCTS(iq3_s, Iq3SLevels)
 SINGLE_PRODUCTS(iq2_s, Iq2SLevels)
+SINGLE_PRODUCTS(iq4_nl, Iq4NlLevels)
 
 // The int8 kernels of several tokens on the tensor cores of `Arch`. Each tile of the grouped kernels is three ints:
 // the matrix of `matrices`, its first token and its count; token `i` reads int8 row `x_rows[i]` of `x`, or row `i`

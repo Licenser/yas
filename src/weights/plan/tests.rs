@@ -2,7 +2,7 @@ use super::stream::{ALIGN, Sizes};
 use super::{Plan, ReadError, Readers, Reading};
 use crate::deepseek41::fixture::Reference;
 use crate::gguf::GgmlType;
-use crate::gpu::{Bytes, Gpu, GpuError};
+use crate::gpu::{Bytes, Gpu};
 use crate::matrix::Matrix;
 use crate::progress::{LoadProgress, Phase, Tally};
 use crate::weights::Weights;
@@ -106,18 +106,6 @@ fn weights_in_memory_are_locked_when_a_gpu_takes_part() {
         let bytes = weights.in_memory().unwrap().bytes();
         assert_eq!(GPU.is_locked(bytes), with_gpu);
     }
-}
-
-#[test]
-fn a_gpu_without_a_kernel_for_the_type_is_refused() {
-    let tiny = Reference::open("tiny.gguf");
-    let bytes = vec![0; 8];
-    let f16 = Matrix::new(GgmlType::F16, &[2, 2], &bytes).unwrap();
-    let mut plan = Plan::new(tiny.gguf());
-    assert!(matches!(
-        plan.gpu(&GPU, f16),
-        Err(GpuError::Unsupported(GgmlType::F16))
-    ));
 }
 
 #[test]
