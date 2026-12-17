@@ -256,7 +256,8 @@ impl<'g> RowKernels<'g> {
         width: usize,
     ) -> Result<Buffer<f32>, GpuError> {
         assert!(from.len().is_multiple_of(width), "whole rows");
-        let mut to = self.gpu.zeros(rows.len() * width)?;
+        // SAFETY: the kernel writes every value.
+        let mut to = unsafe { self.gpu.unwritten(rows.len() * width) }?;
         if rows.is_empty() {
             return Ok(to);
         }

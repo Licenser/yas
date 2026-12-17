@@ -690,7 +690,8 @@ impl<'g> Kernels<'g> {
         let (tokens, width) = (out.len() / all, all / groups);
         (0..groups)
             .map(|g| {
-                let mut part = self.gpu.zeros(tokens * width)?;
+                // SAFETY: the copy writes every column of the part.
+                let mut part = unsafe { self.gpu.unwritten(tokens * width) }?;
                 let from = Columns {
                     width: all,
                     offset: g * width,
@@ -973,15 +974,16 @@ impl<'g> Kernels<'g> {
     ) -> Result<Buffer<f32>, GpuError> {
         let width = heads.count * heads.dim;
         let tokens = attended_tokens(queries, keys, sinks, rotations, heads);
-        let mut out = self.gpu.zeros(tokens * width)?;
+        // SAFETY: the merges below write every head of every token.
+        let mut out = unsafe { self.gpu.unwritten(tokens * width) }?;
         if tokens == 0 {
             return Ok(out);
         }
         let most_parts = keys.stride.div_ceil(split.keys).max(1);
         let launched = split.tokens.min(tokens);
-        let mut parts = self
-            .gpu
-            .zeros(launched * heads.count * most_parts * (heads.dim + 2))?;
+        let slots = launched * heads.count * most_parts;
+        // SAFETY: a merge reads the parts its token's count reaches, which the launch before wrote.
+        let mut parts = unsafe { self.gpu.unwritten(slots * (heads.dim + 2)) }?;
         let [
             window,
             chunk_tokens,
