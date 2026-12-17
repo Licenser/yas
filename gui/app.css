@@ -25,6 +25,8 @@
   --track: #43253a;
   --axis: #4b4e5a;
   --code: #1b1c21;
+  --glow: rgb(255 46 151 / 0.45);
+  --grid: rgb(255 255 255 / 0.035);
   --heat-0: #2c2e36;
   --heat-1: #5f1c45;
   --heat-2: #8f2163;
@@ -41,6 +43,17 @@
 
 * {
   box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent-ink);
+  outline-offset: 3px;
+}
+
+summary::marker {
+  color: var(--accent);
 }
 
 /* An element marked hidden stays so whatever display its class asks for. */
@@ -71,12 +84,64 @@ body {
   font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
 }
 
+/* A faint grid behind the page, which leaves the column that is read in the middle plain. */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  background:
+    linear-gradient(var(--grid) 1px, transparent 1px) 0 -1px / 32px 32px,
+    linear-gradient(90deg, var(--grid) 1px, transparent 1px) -1px 0 / 32px 32px;
+  mask-image: linear-gradient(90deg, #000, transparent 32%, transparent 68%, #000);
+}
+
+/* A panel with two corners cut off: its edge and its fill lie behind its content, the fill a
+   pixel inside the edge. */
+.tile,
+.card,
+button {
+  --cut: 14px;
+  --edge: var(--border);
+  --fill: var(--surface);
+  position: relative;
+  isolation: isolate;
+}
+
+.tile::before,
+.tile::after,
+.card::before,
+.card::after,
+button::before,
+button::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: var(--edge);
+  clip-path: polygon(
+    0 0,
+    calc(100% - var(--cut)) 0,
+    100% var(--cut),
+    100% 100%,
+    var(--cut) 100%,
+    0 calc(100% - var(--cut))
+  );
+}
+
+.tile::after,
+.card::after,
+button::after {
+  inset: 1px;
+  background: var(--fill);
+}
+
 .bar {
   display: flex;
   align-items: center;
   gap: 24px;
-  height: 48px;
-  padding: 0 16px;
+  height: 56px;
+  padding: 0 20px;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
 }
@@ -89,7 +154,7 @@ body {
   margin-left: auto;
   overflow: hidden;
   color: var(--ink-2);
-  font-size: 13px;
+  font: 12px/1.5 var(--mono);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -101,10 +166,10 @@ body {
 }
 
 .tab {
+  position: relative;
   display: flex;
   align-items: center;
-  padding: 0 12px;
-  border-bottom: 2px solid transparent;
+  padding: 0 14px;
   color: var(--ink-2);
   font: 600 15px/1 var(--display);
   text-decoration: none;
@@ -115,8 +180,17 @@ body {
 }
 
 .tab[aria-current="page"] {
-  border-bottom-color: var(--accent);
   color: var(--ink);
+}
+
+/* The lit bar under the tab of the view that is shown lies on the header's edge. */
+.tab[aria-current="page"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 -1px;
+  height: 2px;
+  background: var(--accent);
+  box-shadow: 0 0 12px 1px var(--glow);
 }
 
 main {
@@ -134,34 +208,72 @@ main {
   padding: 16px;
 }
 
-button,
+button {
+  --cut: 9px;
+  --fill: var(--raised);
+  height: 40px;
+  padding: 0 16px;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: 600 14px/1 var(--display);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+button:hover {
+  --edge: var(--accent);
+}
+
+button[type="submit"] {
+  --edge: var(--accent);
+  --fill: var(--accent);
+  color: var(--on-accent);
+}
+
+button[type="submit"]:hover {
+  --edge: var(--accent-ink);
+  --fill: var(--accent-ink);
+  filter: drop-shadow(0 0 10px var(--glow));
+}
+
+button:active {
+  transform: translateY(1px);
+}
+
 input,
 select,
 textarea {
   border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--surface);
+  border-radius: 2px;
+  background: var(--code);
   color: inherit;
   font: inherit;
 }
 
-button {
-  height: 40px;
-  padding: 0 14px;
-  font: 600 14px/1 var(--display);
-  cursor: pointer;
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  border-color: var(--accent);
+  outline: none;
+  box-shadow: 0 0 12px -2px var(--glow);
 }
 
+::placeholder {
+  color: var(--ink-2);
+  opacity: 1;
+}
+
+/* A menu's arrow is two triangles that meet. */
 select {
   height: 40px;
-  padding: 0 8px;
+  padding: 0 30px 0 12px;
+  appearance: none;
+  background:
+    linear-gradient(45deg, transparent 50%, var(--accent) 50%) right 16px center / 5px 5px no-repeat,
+    linear-gradient(-45deg, transparent 50%, var(--accent) 50%) right 11px center / 5px 5px no-repeat,
+    var(--code);
   cursor: pointer;
-}
-
-button[type="submit"] {
-  border-color: var(--accent);
-  background: var(--accent);
-  color: var(--on-accent);
 }
 
 /* The chat: the conversation above, scrolling by itself, and the entry below it. */
@@ -427,10 +539,7 @@ button[type="submit"] {
 .card {
   min-width: 0;
   margin: 0;
-  padding: 14px 16px;
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  background: var(--surface);
+  padding: 16px 18px;
 }
 
 .tile__label,
@@ -505,6 +614,7 @@ button[type="submit"] {
   stroke-width: 2;
   stroke-linecap: round;
   stroke-linejoin: round;
+  filter: drop-shadow(0 0 4px var(--glow));
 }
 
 .chart__dot {
@@ -552,8 +662,9 @@ button[type="submit"] {
   flex-direction: column;
   padding: 6px 10px;
   border: 1px solid var(--accent);
-  border-radius: 8px;
+  border-radius: 2px;
   background: var(--raised);
+  box-shadow: 0 0 16px -4px var(--glow);
   font-size: 12px;
   line-height: 1.4;
   white-space: nowrap;
@@ -680,16 +791,15 @@ button[type="submit"] {
 }
 
 .heat__heat {
+  --cut: 6px;
   height: 26px;
-  padding: 0 10px;
-  border-radius: 8px;
+  padding: 0 12px;
   font-size: 12px;
 }
 
 .heat__heat[aria-pressed="true"] {
-  border-color: var(--accent);
-  background: var(--track);
-  color: var(--ink);
+  --edge: var(--accent);
+  --fill: var(--track);
 }
 
 /* The model's load, above the conversation until the model is ready. */
@@ -737,6 +847,11 @@ button[type="submit"] {
 .meter {
   display: block;
   width: 100%;
+  overflow: visible;
+}
+
+.meter rect {
+  rx: 1px;
 }
 
 .meter__track {
@@ -745,6 +860,7 @@ button[type="submit"] {
 
 .meter__fill {
   fill: var(--accent);
+  filter: drop-shadow(0 0 4px var(--glow));
 }
 
 /* On a narrow screen a row's bar goes under its name and figure. */
@@ -756,5 +872,15 @@ button[type="submit"] {
   .meters__row .meter {
     grid-row: 2;
     grid-column: 1 / -1;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  button,
+  button::before,
+  button::after,
+  .tab {
+    transition: 120ms ease-out;
+    transition-property: background-color, color, filter, transform;
   }
 }
