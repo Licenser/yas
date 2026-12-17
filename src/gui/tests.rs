@@ -65,6 +65,8 @@ async fn the_root_gives_the_page_and_gui_each_file_with_its_media_type() {
             "html" => HTML,
             "css" => "text/css; charset=utf-8",
             "js" => "text/javascript; charset=utf-8",
+            "txt" => "text/plain; charset=utf-8",
+            "woff2" => "font/woff2",
             other => panic!("{path}: no media type for .{other}"),
         };
         assert_eq!(get(&app, &format!("/gui/{path}")).await, found(kind, bytes));

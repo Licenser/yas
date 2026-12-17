@@ -25,6 +25,14 @@ const POLICY: &str = "default-src 'self'; frame-ancestors 'none'";
 const BUILT_IN: &[(&str, &[u8])] = &[
     ("app.css", include_bytes!("../gui/app.css")),
     ("app.js", include_bytes!("../gui/app.js")),
+    (
+        "chakra-petch-license.txt",
+        include_bytes!("../gui/chakra-petch-license.txt"),
+    ),
+    (
+        "chakra-petch.woff2",
+        include_bytes!("../gui/chakra-petch.woff2"),
+    ),
     ("charts.js", include_bytes!("../gui/charts.js")),
     ("chat.js", include_bytes!("../gui/chat.js")),
     ("experts.js", include_bytes!("../gui/experts.js")),
@@ -89,6 +97,8 @@ fn media_type(path: &str) -> &'static str {
         Some("html") => "text/html; charset=utf-8",
         Some("css") => "text/css; charset=utf-8",
         Some("js") => "text/javascript; charset=utf-8",
+        Some("txt") => "text/plain; charset=utf-8",
+        Some("woff2") => "font/woff2",
         _ => "application/octet-stream",
     }
 }

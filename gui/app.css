@@ -1,7 +1,17 @@
+/* Names, titles and large figures are set in Chakra Petch, cut down to its Latin letters. */
+@font-face {
+  font-family: "Chakra Petch";
+  src: url("chakra-petch.woff2") format("woff2");
+  font-weight: 600;
+  font-display: swap;
+}
+
 /* Colours by role: greys for the page and its panels, and one neon pink for what is active or
    live. */
 :root {
   color-scheme: dark;
+  --display: "Chakra Petch", system-ui, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --plane: #17181c;
   --surface: #212329;
   --raised: #2b2d35;
@@ -72,7 +82,7 @@ body {
 }
 
 .bar__name {
-  font-weight: 650;
+  font: 600 18px/1 var(--display);
 }
 
 .bar__model {
@@ -96,6 +106,7 @@ body {
   padding: 0 12px;
   border-bottom: 2px solid transparent;
   color: var(--ink-2);
+  font: 600 15px/1 var(--display);
   text-decoration: none;
 }
 
@@ -137,6 +148,7 @@ textarea {
 button {
   height: 40px;
   padding: 0 14px;
+  font: 600 14px/1 var(--display);
   cursor: pointer;
 }
 
@@ -308,8 +320,7 @@ button[type="submit"] {
 .answer h5,
 .answer h6 {
   margin: 20px 0 8px;
-  font-size: 1em;
-  line-height: 1.25;
+  font: 600 1em/1.25 var(--display);
 }
 
 .answer h1 {
@@ -341,7 +352,7 @@ button[type="submit"] {
   padding: 1px 4px;
   border-radius: 4px;
   background: var(--code);
-  font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font: 13px/1.45 var(--mono);
 }
 
 .answer pre {
@@ -430,9 +441,7 @@ button[type="submit"] {
 
 .tile__value {
   margin: 2px 0;
-  font-size: 24px;
-  font-weight: 600;
-  line-height: 1.3;
+  font: 600 26px/1.25 var(--display);
 }
 
 .tile__meter:not(:empty) {
@@ -448,8 +457,7 @@ button[type="submit"] {
 .card__title,
 .chart__title {
   margin: 0;
-  font-size: 15px;
-  font-weight: 600;
+  font: 600 16px/1.4 var(--display);
 }
 
 .chart__head {
@@ -633,8 +641,7 @@ button[type="submit"] {
 
 .heat__name {
   fill: var(--ink);
-  font-size: 12px;
-  font-weight: 600;
+  font: 600 13px/1 var(--display);
 }
 
 .heat__mark {
