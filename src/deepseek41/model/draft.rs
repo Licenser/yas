@@ -30,7 +30,7 @@ use crate::sequence::{self, Parts, Walk};
 use crate::settings::Settings;
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
-use crate::weights::plan::{Plan, ReadError, Readers};
+use crate::weights::plan::{Plan, ReadError};
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
@@ -440,7 +440,7 @@ pub fn vocabulary(gguf: &Gguf) -> usize {
 
 impl<'a> Drafter<'a> {
     /// The drafter in `gguf` for the backbone `config`, whose vocabulary holds `vocab` tokens, alone
-    /// on `card`, or in memory without one, read by `readers`.
+    /// on `card`, or in memory without one.
     ///
     /// # Errors
     ///
@@ -450,20 +450,19 @@ impl<'a> Drafter<'a> {
         gguf: &'a Gguf,
         backbone: &Config,
         vocab: usize,
-        readers: Readers,
         card: Option<&'a Gpu>,
     ) -> Result<Self, DraftError> {
         let places = Places::new(card, places::Settings::default())?;
-        let drafter = Self::load_among(gguf, backbone, vocab, readers, card, Arc::clone(&places))?;
+        let drafter = Self::load_among(gguf, backbone, vocab, card, Arc::clone(&places))?;
         let mut plan = Plan::new(gguf);
         let placing = places.place(gguf, &mut plan, None)?;
-        places.settle(placing, &mut plan.read(readers)?, readers)?;
+        places.settle(placing, &mut plan.read()?)?;
         Ok(drafter)
     }
 
     /// The drafter in `gguf` for the backbone `config`, whose vocabulary holds `vocab` tokens: its
-    /// dense weights, read by `readers`, on `card`, or else on the first GPU of `places`, or in
-    /// memory without one. Its experts join `places`, and the drafter drafts once they are placed.
+    /// dense weights on `card`, or else on the first GPU of `places`, or in memory without one. Its
+    /// experts join `places`, and the drafter drafts once they are placed.
     ///
     /// # Errors
     ///
@@ -473,7 +472,6 @@ impl<'a> Drafter<'a> {
         gguf: &'a Gguf,
         backbone: &Config,
         vocab: usize,
-        readers: Readers,
         card: Option<&'a Gpu>,
         places: Arc<Places<'a>>,
     ) -> Result<Self, DraftError> {
@@ -502,7 +500,7 @@ impl<'a> Drafter<'a> {
                 Ok((weights, plan_dense(&mut plan, card, matrix, Cut::Rows)?))
             })
             .collect::<Result<Vec<_>, GpuError>>()?;
-        let mut read = plan.read(readers)?;
+        let mut read = plan.read()?;
         for (weights, planned) in planned {
             *weights = read.take(planned);
         }

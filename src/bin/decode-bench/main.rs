@@ -30,7 +30,6 @@ use yas::threads::{self, ThreadsError};
 use yas::tokenizer::{Tokenizer, TokenizerError};
 use yas::tokens::{TokenCount, TokenId};
 use yas::variant::{self, Variant};
-use yas::weights::plan::Readers;
 
 /// Times the model decoding one fixed answer to a prompt.
 #[derive(Debug, Parser)]
@@ -179,20 +178,18 @@ fn run(cli: &Cli) -> Result<(), BenchError> {
     let places = Places::new(&gpus, settings)?;
     // The drafter loads first, so the backbone places the experts of both in the room it leaves.
     let draft_gguf = cli.drafter.as_deref().map(Gguf::open).transpose()?;
-    let readers = Readers::default();
     let drafter = match &draft_gguf {
         Some(draft_gguf) => {
             let card = (gpus.iter()).find(|gpu| Some(gpu.ordinal()) == own_card);
             let card = card.unwrap_or(&gpus[0]);
             let (vocab, places) = (vocabulary(&gguf), Arc::clone(&places));
-            let drafter =
-                Drafter::load_among(draft_gguf, &config, vocab, readers, Some(card), places)?;
+            let drafter = Drafter::load_among(draft_gguf, &config, vocab, Some(card), places)?;
             println!("drafter on GPU {}", card.ordinal());
             Some(drafter)
         }
         None => None,
     };
-    let model = Model::load_among(&gguf, config, readers, PASS, places)?;
+    let model = Model::load_among(&gguf, config, PASS, places)?;
     threads::keep_engine_core();
     let answer = match fs::read(&cli.answer) {
         Ok(bytes) => from_bytes(&bytes).ok_or_else(|| BenchError::Answer(cli.answer.clone()))?,

@@ -2,7 +2,6 @@ use super::{Logits, from_bytes, greedy, replay, to_bytes};
 use crate::deepseek41::fixture::Reference;
 use crate::deepseek41::model::Model;
 use crate::tokens::{TokenCount, TokenId};
-use crate::weights::plan::Readers;
 use proptest::collection::vec;
 use proptest::prelude::*;
 
@@ -17,14 +16,7 @@ fn prompt(reference: &Reference) -> Vec<TokenId> {
 #[test]
 fn a_models_own_greedy_answer_replays_in_agreement_at_every_step() {
     let tiny = Reference::open("tiny.gguf");
-    let model = Model::load(
-        tiny.gguf(),
-        tiny.config(),
-        &[],
-        Readers::default(),
-        TokenCount(64),
-        None,
-    );
+    let model = Model::load(tiny.gguf(), tiny.config(), &[], TokenCount(64), None);
     let model = model.unwrap();
     let prompt = prompt(&Reference::open("model.gguf"));
     let answer = greedy(&model, &prompt, TokenCount(6));
@@ -44,14 +36,7 @@ fn a_models_own_greedy_answer_replays_in_agreement_at_every_step() {
 #[test]
 fn replays_hash_the_logits_after_the_prompt_and_after_every_step() {
     let tiny = Reference::open("tiny.gguf");
-    let model = Model::load(
-        tiny.gguf(),
-        tiny.config(),
-        &[],
-        Readers::default(),
-        TokenCount(64),
-        None,
-    );
+    let model = Model::load(tiny.gguf(), tiny.config(), &[], TokenCount(64), None);
     let model = model.unwrap();
     let prompt = prompt(&Reference::open("model.gguf"));
     let answer = greedy(&model, &prompt, TokenCount(6));

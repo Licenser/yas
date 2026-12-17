@@ -28,7 +28,7 @@ use crate::host;
 use crate::probes::{self, Refusal};
 use crate::threads::{Awake, crew};
 use crate::weights::Weights;
-use crate::weights::plan::{Placed, Plan, Planned, ReadError, Readers};
+use crate::weights::plan::{Placed, Plan, Planned, ReadError};
 use cudarc::driver::CudaSlice;
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
@@ -329,21 +329,16 @@ impl<'a> Places<'a> {
     }
 
     /// Gives every expert of `placing` its place: those of the network that joined last from
-    /// `placed`, the others read here by `readers`.
+    /// `placed`, the others read here.
     ///
     /// # Errors
     ///
     /// As [`Plan::read`].
-    pub fn settle(
-        &self,
-        placing: Placing<'a>,
-        placed: &mut Placed<'a>,
-        readers: Readers,
-    ) -> Result<(), ReadError> {
+    pub fn settle(&self, placing: Placing<'a>, placed: &mut Placed<'a>) -> Result<(), ReadError> {
         let mut state = self.state();
         state.seat(placing.seated, placed);
         for (plan, seated) in placing.before {
-            state.seat(seated, &mut plan.read(readers)?);
+            state.seat(seated, &mut plan.read()?);
         }
         let held = state.cards.iter().map(|card| {
             let experts = state.experts().filter(|&expert| card.holds(expert));

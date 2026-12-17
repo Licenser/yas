@@ -30,7 +30,7 @@ use crate::sequence::{self, Part, Parts, Walk};
 use crate::tensors::{TensorError, Tensors};
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
-use crate::weights::plan::{Plan, ReadError, Readers};
+use crate::weights::plan::{Plan, ReadError};
 use cudarc::driver::{CudaSlice, CudaView};
 use half::f16;
 use std::ops::Range;
@@ -618,12 +618,11 @@ impl<'a> Model<'a> {
             unused: Bytes(0),
         };
         let placing = places.place(gguf, &mut plan, Some(blocks))?;
-        let readers = Readers::default();
-        let mut read = plan.read(readers)?;
+        let mut read = plan.read()?;
         for (weights, planned) in self.weights_mut().zip(dense) {
             *weights = read.take(planned);
         }
-        places.settle(placing, &mut read, readers)?;
+        places.settle(placing, &mut read)?;
         Ok(())
     }
 

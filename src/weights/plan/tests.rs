@@ -46,7 +46,7 @@ fn tensors_no_plan_reads_stay_in_the_files() {
     plan.memory(twice);
     plan.gpu(&GPU, twice).unwrap();
     plan.memory(once);
-    plan.read(Readers::default()).unwrap();
+    plan.read().unwrap();
     let copied = twice.bytes().len() + once.bytes().len();
     assert_eq!(gguf.read_in_place(), Bytes(all.0 - copied));
 }
@@ -107,11 +107,11 @@ fn matrices_outside_the_models_files_do_not_read() {
     let elsewhere = Matrix::new(GgmlType::Q8_0, &[32, 1], &bytes).unwrap();
     let mut plan = Plan::new(tiny.gguf());
     plan.memory(elsewhere);
-    let error = plan.read(Readers::default()).err().unwrap();
+    let error = plan.read().err().unwrap();
     assert!(matches!(error, ReadError::Outside), "{error}");
     let mut plan = Plan::new(tiny.gguf());
     plan.gpu(&GPU, elsewhere).unwrap();
-    let error = plan.read(Readers::default()).err().unwrap();
+    let error = plan.read().err().unwrap();
     assert!(matches!(error, ReadError::Outside), "{error}");
 }
 
@@ -127,7 +127,7 @@ fn weights_in_memory_are_locked_when_a_gpu_takes_part() {
         if with_gpu {
             plan.gpu(&GPU, gpu).unwrap();
         }
-        let weights = plan.read(Readers::default()).unwrap().take(planned);
+        let weights = plan.read().unwrap().take(planned);
         let bytes = weights.in_memory().unwrap().bytes();
         assert_eq!(GPU.is_locked(bytes), with_gpu);
     }
@@ -156,7 +156,7 @@ fn planned_weights_are_taken_once() {
     let tiny = Reference::open("tiny.gguf");
     let mut plan = Plan::new(tiny.gguf());
     let planned = plan.memory(tiny.matrix("output.weight"));
-    let mut placed = plan.read(Readers::default()).unwrap();
+    let mut placed = plan.read().unwrap();
     placed.take(planned);
     placed.take(planned);
 }

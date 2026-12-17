@@ -10,28 +10,14 @@ use crate::gpu::{Bytes, Gpu, MATRIX_ALIGN};
 use crate::ops::sigmoid;
 use crate::payoff::Plan;
 use crate::tokens::{Position, TokenCount, TokenId};
-use crate::weights::plan::Readers;
 use std::sync::Arc;
 
 /// The tiny model and its drafter.
 fn tiny<'a>(tiny: &'a Reference, draft: &'a Reference) -> (Model<'a>, Drafter<'a>) {
     let config = tiny.config();
-    let model = Model::load(
-        tiny.gguf(),
-        config.clone(),
-        &[],
-        Readers::default(),
-        TokenCount(64),
-        None,
-    );
+    let model = Model::load(tiny.gguf(), config.clone(), &[], TokenCount(64), None);
     let model = model.unwrap();
-    let drafter = Drafter::load(
-        draft.gguf(),
-        &config,
-        model.vocab(),
-        Readers::default(),
-        None,
-    );
+    let drafter = Drafter::load(draft.gguf(), &config, model.vocab(), None);
     (model, drafter.unwrap())
 }
 
@@ -122,14 +108,7 @@ fn a_drafter_on_a_card_drafts_as_in_memory() {
     let (tiny_model, draft_model) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
     let (model, in_memory) = tiny(&tiny_model, &draft_model);
     let config = tiny_model.config();
-    let readers = Readers::default();
-    let on_card = Drafter::load(
-        draft_model.gguf(),
-        &config,
-        model.vocab(),
-        readers,
-        Some(&gpu),
-    );
+    let on_card = Drafter::load(draft_model.gguf(), &config, model.vocab(), Some(&gpu));
     let on_card = on_card.unwrap();
     let tokens = |drafts: &[Draft]| {
         drafts
@@ -180,18 +159,17 @@ fn a_drafter_beside_the_model_on_its_gpu_drafts_as_in_memory() {
             card: Bytes(count * expert + expert / 2),
             ..Settings::default()
         };
-        let (places, readers) = (Places::new([&gpu], settings).unwrap(), Readers::default());
+        let places = Places::new([&gpu], settings).unwrap();
         let beside = Drafter::load_among(
             draft_model.gguf(),
             &config,
             alone.vocab(),
-            readers,
             None,
             Arc::clone(&places),
         );
         let beside = beside.unwrap();
         let pass = TokenCount(64);
-        let model = Model::load_among(tiny_model.gguf(), config.clone(), readers, pass, places);
+        let model = Model::load_among(tiny_model.gguf(), config.clone(), pass, places);
         let model = model.unwrap();
         let places = model.places().places();
         let on_gpu = |row: &[PlaceId]| row.iter().filter(|place| place.0 == 0).count();

@@ -29,7 +29,6 @@ use crate::stats::{Board, Heat};
 use crate::tokenizer::Tokenizer;
 use crate::tokenizer::fixture::{TOKENIZER, metadata, tokenizer};
 use crate::tokens::{Position, TokenCount, TokenId};
-use crate::weights::plan::Readers;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -80,7 +79,7 @@ fn holding_saved(slots: usize, saved: Bytes) -> Holding {
 /// The model of `tiny` on the host.
 fn host(tiny: &Reference) -> Model<'_> {
     let (gguf, config) = (tiny.gguf(), tiny.config());
-    let model = DeepSeek::load(gguf, config, &[], Readers::default(), CONTEXT, None).unwrap();
+    let model = DeepSeek::load(gguf, config, &[], CONTEXT, None).unwrap();
     Model::DeepSeek(Box::new(model))
 }
 
@@ -494,8 +493,7 @@ fn conversations_stay_on_a_gpu_with_room_for_them() {
     let prompts = [ids(&[2, 3, 4, 5, 6]), ids(&[7, 8, 9, 10])];
     for gpu in &own_of_each_architecture() {
         let (gguf, config) = (deepseek.gguf(), deepseek.config());
-        let readers = Readers::default();
-        let model = DeepSeek::load(gguf, config, slice::from_ref(gpu), readers, CONTEXT, None);
+        let model = DeepSeek::load(gguf, config, slice::from_ref(gpu), CONTEXT, None);
         let qwen4 = Qwen4::load(&qwen4, std::slice::from_ref(gpu), false, None).unwrap();
         for mut model in [
             Model::DeepSeek(Box::new(model.unwrap())),
@@ -997,13 +995,7 @@ fn a_kept_conversation_reads_each_prompt_as_a_new_sequence_would() {
     let (tiny, draft) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
     let model = host(&tiny);
     let config = tiny.config();
-    let drafter = Drafter::load(
-        draft.gguf(),
-        &config,
-        deepseek(&model).vocab(),
-        Readers::default(),
-        None,
-    );
+    let drafter = Drafter::load(draft.gguf(), &config, deepseek(&model).vocab(), None);
     let drafter = drafter.unwrap();
     for drafter in [None, Some(&drafter)] {
         follows_each(&model, drafter);
@@ -1246,13 +1238,7 @@ fn an_answers_draft_counts_are_those_its_decoding_added() {
     let (tiny, draft) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
     let model = host(&tiny);
     let config = tiny.config();
-    let drafter = Drafter::load(
-        draft.gguf(),
-        &config,
-        deepseek(&model).vocab(),
-        Readers::default(),
-        None,
-    );
+    let drafter = Drafter::load(draft.gguf(), &config, deepseek(&model).vocab(), None);
     let drafter = drafter.unwrap();
     let drafting = drafting(&drafter, Verify::Fixed(3), CONTEXT);
     let mut conversation = Conversation::new(&model, Some(drafting));
@@ -1811,13 +1797,7 @@ fn drafting<'d, 'a>(
 /// The tiny model's drafter.
 fn spark<'a>(tiny: &Reference, draft: &'a Reference, model: &Model) -> Drafter<'a> {
     let config = tiny.config();
-    let drafter = Drafter::load(
-        draft.gguf(),
-        &config,
-        deepseek(model).vocab(),
-        Readers::default(),
-        None,
-    );
+    let drafter = Drafter::load(draft.gguf(), &config, deepseek(model).vocab(), None);
     drafter.unwrap()
 }
 
@@ -1897,7 +1877,7 @@ fn the_breaker_weighs_an_answer_by_its_own_counts() {
     // Room for an answer long enough to be judged.
     let context = TokenCount(80);
     let (gguf, config) = (tiny.gguf(), tiny.config());
-    let model = DeepSeek::load(gguf, config, &[], Readers::default(), context, None).unwrap();
+    let model = DeepSeek::load(gguf, config, &[], context, None).unwrap();
     let mut model = Model::DeepSeek(Box::new(model));
     let drafter = spark(&tiny, &draft, &model);
     // Drafts are read up to the first answer's end, so the next answer's steps read none.

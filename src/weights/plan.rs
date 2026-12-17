@@ -20,8 +20,7 @@ use std::sync::{Mutex, PoisonError};
 use std::{io, mem};
 
 use cursor::{Piece, Sizes};
-pub use stream::Readers;
-use stream::{Place, Stream};
+use stream::{Place, Readers, Stream};
 
 /// The places of a model's matrices, each taken before any is read.
 pub struct Plan<'a> {
@@ -113,21 +112,21 @@ impl<'a> Plan<'a> {
         Planned(self.slots.len() - 1)
     }
 
-    /// Reads the model's files once, front to back, starting with `readers`, each matrix to its
-    /// place, those in memory into one region, and tells the files' progress how far it has come.
+    /// Reads the model's files once, front to back, each matrix to its place, those in memory into
+    /// one region, and tells the files' progress how far it has come.
     ///
     /// # Errors
     ///
     /// [`ReadError`] when the matrices for memory do not fit in what is free, or one cannot be read
     /// from the model's files to its place.
-    pub fn read(self, readers: Readers) -> Result<Placed<'a>, ReadError> {
+    pub fn read(self) -> Result<Placed<'a>, ReadError> {
         gpu::tell_general(self.slots.iter().filter_map(|slot| match slot {
             Slot::Gpu(gpu, _, copy) => {
                 gpu.general_products(&copy.lock().unwrap_or_else(PoisonError::into_inner))
             }
             Slot::Memory(_) => None,
         }));
-        self.read_with(Sizes::FIRST, readers)
+        self.read_with(Sizes::FIRST, Readers::FIRST)
     }
 
     fn read_with(self, sizes: Sizes, readers: Readers) -> Result<Placed<'a>, ReadError> {

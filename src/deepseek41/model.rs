@@ -26,7 +26,7 @@ use crate::probes;
 use crate::sequence::{self, MARKS, Parts, STEP, Walk};
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
-use crate::weights::plan::{Plan, Readers};
+use crate::weights::plan::Plan;
 use cudarc::driver::CudaSlice;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -506,7 +506,6 @@ impl<'a> Model<'a> {
         gguf: &'a Gguf,
         config: Config,
         gpus: &'a [Gpu],
-        readers: Readers,
         pass: TokenCount,
         profile: Option<&Profile>,
     ) -> Result<Self, LoadError> {
@@ -515,13 +514,13 @@ impl<'a> Model<'a> {
             ..Settings::default()
         };
         let places = Places::new(gpus, settings)?;
-        Self::load_among(gguf, config, readers, pass, places)
+        Self::load_among(gguf, config, pass, places)
     }
 
     /// The model in `gguf`, which `config` describes: the weights it multiplies on the first of
     /// `places`' GPUs where it has a kernel for them, and its experts among `places`, which it
-    /// places with those of every network that joined them before. `readers` read the files. A pass
-    /// through the blocks takes at most `pass` tokens, and the first GPU keeps room for one.
+    /// places with those of every network that joined them before. A pass through the blocks takes at
+    /// most `pass` tokens, and the first GPU keeps room for one.
     ///
     /// # Errors
     ///
@@ -530,7 +529,6 @@ impl<'a> Model<'a> {
     pub fn load_among(
         gguf: &'a Gguf,
         config: Config,
-        readers: Readers,
         pass: TokenCount,
         places: Arc<Places<'a>>,
     ) -> Result<Self, LoadError> {
@@ -565,11 +563,11 @@ impl<'a> Model<'a> {
             unused: unused(&config, pass, LENT_AHEAD),
         });
         let placing = places.place(gguf, &mut plan, runs)?;
-        let mut read = plan.read(readers)?;
+        let mut read = plan.read()?;
         for (weights, planned) in dense {
             *weights = read.take(planned);
         }
-        places.settle(placing, &mut read, readers)?;
+        places.settle(placing, &mut read)?;
         let Weights::Host(embedding) = read.take(embedding) else {
             unreachable!("the embedding is planned in memory");
         };

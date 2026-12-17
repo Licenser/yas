@@ -20,7 +20,6 @@ use crate::progress::LoadProgress;
 use crate::qwen4;
 use crate::settings;
 use crate::tokens::TokenCount;
-use crate::weights::plan::Readers;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::{error, fs, io, iter};
@@ -210,22 +209,16 @@ impl Architecture {
     ) -> Result<(Model<'a>, Option<Drafter<'a>>, TokenCount), LoadError> {
         match self {
             Self::DeepSeek(config) => {
-                let readers = Readers::default();
                 // The drafter loads first, so the model places the experts of both in the room it
                 // leaves.
                 let draft = |(file, card)| {
                     let (vocab, places) = (vocabulary(gguf), Arc::clone(&places));
-                    Drafter::load_among(file, config, vocab, readers, Some(card), places)
+                    Drafter::load_among(file, config, vocab, Some(card), places)
                         .map_err(|err| LoadError::weights("drafter", file, err))
                 };
                 let drafter = drafting.drafter.map(draft).transpose()?;
-                let model = deepseek41::model::Model::load_among(
-                    gguf,
-                    config.clone(),
-                    readers,
-                    PASS,
-                    places,
-                );
+                let model =
+                    deepseek41::model::Model::load_among(gguf, config.clone(), PASS, places);
                 let model = model.map_err(|err| LoadError::weights("model", gguf, err))?;
                 Ok((Model::DeepSeek(Box::new(model)), drafter, self.context()))
             }

@@ -11,7 +11,7 @@ use crate::matrix::{Matrix, Resident};
 use crate::quant::fixture::drawn_within;
 use crate::rows::Score;
 use crate::weights::Weights;
-use crate::weights::plan::{Plan, Readers};
+use crate::weights::plan::Plan;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::sync::{Arc, LazyLock};
@@ -200,9 +200,8 @@ impl<'a> Laid<'a> {
         });
         let mut plan = Plan::new(gguf);
         let placing = places.place(gguf, &mut plan, blocks).unwrap();
-        let readers = Readers::default();
-        let mut read = plan.read(readers).unwrap();
-        places.settle(placing, &mut read, readers).unwrap();
+        let mut read = plan.read().unwrap();
+        places.settle(placing, &mut read).unwrap();
         Self { places, moe, gpu }
     }
 

@@ -40,7 +40,7 @@ pub fn read_in<'w, 'a: 'w>(
     let planned: Vec<_> = (mapped.iter())
         .map(|(_, matrix)| plan.memory(*matrix))
         .collect();
-    let mut placed = plan.read(plan::Readers::default())?;
+    let mut placed = plan.read()?;
     for ((weights, _), planned) in mapped.iter_mut().zip(planned) {
         **weights = placed.take(planned);
     }

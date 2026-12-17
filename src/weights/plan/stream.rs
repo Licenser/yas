@@ -27,10 +27,9 @@ use std::{io, mem, ptr};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Readers(pub NonZeroUsize);
 
-impl Default for Readers {
-    fn default() -> Self {
-        Self(NonZeroUsize::MIN)
-    }
+impl Readers {
+    /// One, as a load tries more as it goes.
+    pub const FIRST: Self = Self(NonZeroUsize::MIN);
 }
 
 /// Where the bytes of a piece go.

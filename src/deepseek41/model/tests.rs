@@ -10,7 +10,6 @@ use crate::experts::profile::Profile;
 use crate::experts::{DECODED, Picks, PlaceId, STEP_TOKENS};
 use crate::gpu::{Bytes, Gpu, MATRIX_ALIGN, own_of_each_architecture};
 use crate::tokens::{Position, TokenCount, TokenId};
-use crate::weights::plan::Readers;
 use proptest::collection::{btree_set, vec};
 use proptest::prelude::*;
 use std::sync::LazyLock;
@@ -76,15 +75,7 @@ fn ends(logits: &[f32], chunks: &[usize]) -> Vec<f32> {
 /// The logits after each of the reference's tokens, fed one at a time.
 static ALONE: LazyLock<Vec<f32>> = LazyLock::new(|| {
     let tiny = Reference::open("tiny.gguf");
-    let model = Model::load(
-        tiny.gguf(),
-        tiny.config(),
-        &[],
-        Readers::default(),
-        WHOLE,
-        None,
-    )
-    .unwrap();
+    let model = Model::load(tiny.gguf(), tiny.config(), &[], WHOLE, None).unwrap();
     logits(
         &model,
         &tokens(&Reference::open("model.gguf")),
@@ -95,15 +86,7 @@ static ALONE: LazyLock<Vec<f32>> = LazyLock::new(|| {
 #[test]
 fn logits_match_the_reference() {
     let tiny = Reference::open("tiny.gguf");
-    let model = Model::load(
-        tiny.gguf(),
-        tiny.config(),
-        &[],
-        Readers::default(),
-        WHOLE,
-        None,
-    )
-    .unwrap();
+    let model = Model::load(tiny.gguf(), tiny.config(), &[], WHOLE, None).unwrap();
     let shown = format!("{model:?}");
     assert!(
         !shown.contains("Mapped(") && !shown.contains("GpuMatrix"),
@@ -134,9 +117,8 @@ fn logits_match_the_reference() {
 #[test]
 fn a_chunk_gives_the_logits_after_each_of_its_tokens() {
     let tiny = Reference::open("tiny.gguf");
-    let readers = Readers::default();
     let pass = TokenCount(4);
-    let model = Model::load(tiny.gguf(), tiny.config(), &[], readers, pass, None).unwrap();
+    let model = Model::load(tiny.gguf(), tiny.config(), &[], pass, None).unwrap();
     let tokens = tokens(&Reference::open("model.gguf"));
     let got = each(&model, &tokens, &[1, 3, 5, 11]);
     assert_eq!(bits(&got), bits(&ALONE));
@@ -188,9 +170,8 @@ fn last_rows(hidden: &[f32], chunks: &[usize], tapped: usize) -> Vec<f32> {
 #[test]
 fn a_forward_hands_out_the_inputs_of_the_layers_it_taps() {
     let tiny = Reference::open("tiny.gguf");
-    let readers = Readers::default();
     let pass = TokenCount(4);
-    let model = Model::load(tiny.gguf(), tiny.config(), &[], readers, pass, None).unwrap();
+    let model = Model::load(tiny.gguf(), tiny.config(), &[], pass, None).unwrap();
     let tokens = tokens(&Reference::open("model.gguf"));
     let want = Reference::open("dspark.gguf").floats("draft.hidden");
     let chunks = [1, 3, 5, 11];
@@ -261,16 +242,7 @@ fn recorded_picks(top_k: usize) -> Vec<Vec<Vec<usize>>> {
 fn a_forward_hands_out_the_picks_and_the_rows_its_head_reads() {
     let tiny = Reference::open("tiny.gguf");
     let config = tiny.config();
-    let readers = Readers::default();
-    let model = Model::load(
-        tiny.gguf(),
-        config.clone(),
-        &[],
-        readers,
-        TokenCount(4),
-        None,
-    )
-    .unwrap();
+    let model = Model::load(tiny.gguf(), config.clone(), &[], TokenCount(4), None).unwrap();
     let tokens = tokens(&Reference::open("model.gguf"));
     let (picks, normed, logits) = handed(&model, &tokens, &[1, 3, 5, 11]);
     assert_eq!(picks, recorded_picks(config.indexer.top_k));
@@ -293,10 +265,9 @@ fn a_sequence_hands_out_the_keys_a_layer_reads() {
     let head_dim = config.attention.head_dim;
     let window = config.attention.window.min(TOKENS);
     let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
-    let readers = Readers::default;
-    let host = Model::load(tiny.gguf(), config.clone(), &[], readers(), WHOLE, None).unwrap();
+    let host = Model::load(tiny.gguf(), config.clone(), &[], WHOLE, None).unwrap();
     let on_gpu = std::slice::from_ref(&gpu);
-    let model = Model::load(tiny.gguf(), config.clone(), on_gpu, readers(), WHOLE, None).unwrap();
+    let model = Model::load(tiny.gguf(), config.clone(), on_gpu, WHOLE, None).unwrap();
     let (mut sequence, mut held) = (host.sequence(), model.sequence());
     host.forward(&tokens, &mut sequence);
     model.forward(&tokens, &mut held);
@@ -330,8 +301,7 @@ fn want_of(model: &Model, tokens: &[TokenId]) -> Vec<f32> {
 fn each_layers_picks_are_handed_out_once() {
     let tiny = Reference::open("tiny.gguf");
     let config = tiny.config();
-    let readers = Readers::default();
-    let model = Model::load(tiny.gguf(), config.clone(), &[], readers, WHOLE, None).unwrap();
+    let model = Model::load(tiny.gguf(), config.clone(), &[], WHOLE, None).unwrap();
     let chunks = [10, 1, 5, 1];
     logits(&model, &tokens(&Reference::open("model.gguf")), &chunks);
     let fed: usize = chunks.iter().copied().map(counted).sum();
@@ -358,8 +328,7 @@ proptest! {
         pass in 1_u32..24,
     ) {
         let tiny = Reference::open("tiny.gguf");
-        let readers = Readers::default();
-        let model = Model::load(tiny.gguf(), tiny.config(), &[], readers, TokenCount(pass), None).unwrap();
+        let model = Model::load(tiny.gguf(), tiny.config(), &[], TokenCount(pass), None).unwrap();
         let tokens = tokens(&Reference::open("model.gguf"));
         let mut cuts = cuts;
         cuts.extend([0, TOKENS]);
@@ -426,8 +395,7 @@ fn detoured_through(
 #[test]
 fn a_sequence_goes_back_to_the_last_of_its_latest_marks_at_or_before_a_position() {
     let tiny = Reference::open("tiny.gguf");
-    let readers = Readers::default();
-    let model = Model::load(tiny.gguf(), tiny.config(), &[], readers, WHOLE, None).unwrap();
+    let model = Model::load(tiny.gguf(), tiny.config(), &[], WHOLE, None).unwrap();
     let tokens = tokens(&Reference::open("model.gguf"));
     let mut sequence = model.sequence();
     // A mark after each of the first tokens, one more than a sequence keeps.
@@ -455,8 +423,7 @@ fn a_sequence_goes_back_to_the_last_of_its_latest_marks_at_or_before_a_position(
 #[test]
 fn a_sequence_taken_back_to_a_mark_goes_on_as_one_that_stopped_there() {
     let tiny = Reference::open("tiny.gguf");
-    let readers = Readers::default();
-    let model = Model::load(tiny.gguf(), tiny.config(), &[], readers, WHOLE, None).unwrap();
+    let model = Model::load(tiny.gguf(), tiny.config(), &[], WHOLE, None).unwrap();
     // Twelve tokens pass the window of four three times and end six groups.
     let tokens = &tokens(&Reference::open("model.gguf"))[..12];
     let straight = bits(&model.forward(tokens, &mut model.sequence()));
@@ -520,7 +487,6 @@ fn a_model_on_the_gpu_gives_the_references_logits() {
         tiny.gguf(),
         tiny.config(),
         std::slice::from_ref(&gpu),
-        Readers::default(),
         TokenCount(4),
         None,
     )
@@ -555,14 +521,7 @@ fn a_model_on_the_gpu_gives_the_references_logits() {
     assert_close(&hidden, &reference, 4e-6, "the tapped inputs alone");
     let (picks, normed, logits) = handed(&model, &tokens, &[1, 3, 5, 11]);
     assert_eq!(picks, recorded_picks(model.config.indexer.top_k));
-    let host = Model::load(
-        tiny.gguf(),
-        tiny.config(),
-        &[],
-        Readers::default(),
-        WHOLE,
-        None,
-    );
+    let host = Model::load(tiny.gguf(), tiny.config(), &[], WHOLE, None);
     let host_rows = handed(&host.unwrap(), &tokens, &[TOKENS]).1;
     assert_close(&normed, &host_rows, 4e-6, "the head's rows");
     assert_close(&logits, &want, 4e-6, "handed out");
@@ -574,10 +533,10 @@ fn a_model_on_the_gpu_gives_the_references_logits() {
 fn single_tokens_through_graphs_give_the_logits_of_their_work_queued() {
     let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
     let tiny = Reference::open("tiny.gguf");
-    let (gpus, readers) = (std::slice::from_ref(&gpu), Readers::default());
+    let gpus = std::slice::from_ref(&gpu);
     // Short passes, so the keys' rows grow within the captures.
     let pass = TokenCount(4);
-    let model = Model::load(tiny.gguf(), tiny.config(), gpus, readers, pass, None).unwrap();
+    let model = Model::load(tiny.gguf(), tiny.config(), gpus, pass, None).unwrap();
     let tokens = tokens(&Reference::open("model.gguf"));
     // Captured first, while the memory the passes free is new to the model.
     let captured = logits(&model, &tokens, &[1; TOKENS]);
@@ -593,9 +552,9 @@ fn single_tokens_through_graphs_give_the_logits_of_their_work_queued() {
 fn single_tokens_tapped_through_graphs_give_what_their_work_queued_gives() {
     let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
     let tiny = Reference::open("tiny.gguf");
-    let (gpus, readers) = (std::slice::from_ref(&gpu), Readers::default());
+    let gpus = std::slice::from_ref(&gpu);
     let pass = TokenCount(4);
-    let model = Model::load(tiny.gguf(), tiny.config(), gpus, readers, pass, None).unwrap();
+    let model = Model::load(tiny.gguf(), tiny.config(), gpus, pass, None).unwrap();
     let tokens = tokens(&Reference::open("model.gguf"));
     let captured = tapped(&model, &tokens, &[1; TOKENS], Rows::Each, 1);
     assert!(format!("{model:?}").contains("captured: true"), "captured");
@@ -611,9 +570,9 @@ fn single_tokens_tapped_through_graphs_give_what_their_work_queued_gives() {
 fn few_tokens_tapped_through_graphs_give_what_their_work_queued_gives() {
     let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
     let tiny = Reference::open("tiny.gguf");
-    let (gpus, readers) = (std::slice::from_ref(&gpu), Readers::default());
+    let gpus = std::slice::from_ref(&gpu);
     let pass = TokenCount(4);
-    let model = Model::load(tiny.gguf(), tiny.config(), gpus, readers, pass, None).unwrap();
+    let model = Model::load(tiny.gguf(), tiny.config(), gpus, pass, None).unwrap();
     let tokens = tokens(&Reference::open("model.gguf"));
     let chunks = [3, 2, 4, 3, 4, 4];
     let captured = tapped(&model, &tokens, &chunks, Rows::Each, 4);
@@ -631,9 +590,9 @@ fn few_tokens_tapped_through_graphs_give_what_their_work_queued_gives() {
 fn a_sequence_on_the_gpu_goes_on_from_a_mark_as_one_that_stopped_there() {
     let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
     let tiny = Reference::open("tiny.gguf");
-    let (gpus, readers) = (std::slice::from_ref(&gpu), Readers::default());
+    let gpus = std::slice::from_ref(&gpu);
     let pass = TokenCount(4);
-    let model = Model::load(tiny.gguf(), tiny.config(), gpus, readers, pass, None).unwrap();
+    let model = Model::load(tiny.gguf(), tiny.config(), gpus, pass, None).unwrap();
     let tokens = tokens(&Reference::open("model.gguf"));
     let detour: Vec<TokenId> = tokens.iter().rev().copied().collect();
     for (marks, away, to) in [(&[7][..], 9, 7), (&[4, 10], 3, 9)] {
@@ -656,9 +615,9 @@ fn a_sequence_on_the_gpu_goes_on_from_a_mark_as_one_that_stopped_there() {
 fn a_sequence_on_the_gpu_cut_inside_its_last_pass_goes_on_as_one_that_read_up_to_the_cut() {
     let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
     let tiny = Reference::open("tiny.gguf");
-    let (gpus, readers) = (std::slice::from_ref(&gpu), Readers::default());
+    let gpus = std::slice::from_ref(&gpu);
     let pass = TokenCount(4);
-    let model = Model::load(tiny.gguf(), tiny.config(), gpus, readers, pass, None).unwrap();
+    let model = Model::load(tiny.gguf(), tiny.config(), gpus, pass, None).unwrap();
     let tokens = tokens(&Reference::open("model.gguf"));
     let position = |at: usize| Position(u32::try_from(at).unwrap());
     for (at, read, to) in [(7, 4, 9), (7, 4, 8), (5, 4, 8), (12, 2, 13)] {
@@ -702,15 +661,7 @@ fn a_sequence_saved_to_the_host_goes_on_from_its_marks_as_one_that_stayed() {
     let on_host = [(&[4, 10][..], 3, 9)];
     let on = [(std::slice::from_ref(&gpu), &on_gpu[..]), (&[], &on_host)];
     for (gpus, cases) in on {
-        let readers = Readers::default();
-        let model = Model::load(
-            tiny.gguf(),
-            tiny.config(),
-            gpus,
-            readers,
-            TokenCount(4),
-            None,
-        );
+        let model = Model::load(tiny.gguf(), tiny.config(), gpus, TokenCount(4), None);
         let model = model.unwrap();
         let saved = |mut sequence: Sequence| {
             let saved = sequence.save(model.gpu()).unwrap();
@@ -737,8 +688,8 @@ fn a_model_on_the_gpu_counts_the_picks_of_the_tokens_each_layer_runs() {
     let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
     let tiny = Reference::open("tiny.gguf");
     let config = tiny.config();
-    let (gpus, readers) = (std::slice::from_ref(&gpu), Readers::default());
-    let model = Model::load(tiny.gguf(), config.clone(), gpus, readers, WHOLE, None).unwrap();
+    let gpus = std::slice::from_ref(&gpu);
+    let model = Model::load(tiny.gguf(), config.clone(), gpus, WHOLE, None).unwrap();
     let tokens = tokens(&Reference::open("model.gguf"));
     for chunks in [&[1; TOKENS][..], &[1, 3, 5, 11]] {
         logits(&model, &tokens, chunks);
@@ -775,8 +726,7 @@ fn room_for(config: &Config, experts: usize) -> Bytes {
 fn among<'a>(tiny: &'a Reference, gpus: &'a [Gpu], pass: usize, settings: Settings) -> Model<'a> {
     let places = Places::new(gpus, settings).unwrap();
     let pass = TokenCount(u32::try_from(pass).unwrap());
-    let readers = Readers::default();
-    Model::load_among(tiny.gguf(), tiny.config(), readers, pass, places).unwrap()
+    Model::load_among(tiny.gguf(), tiny.config(), pass, places).unwrap()
 }
 
 /// How many experts lie in each of `places` places.

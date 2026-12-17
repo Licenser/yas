@@ -5,7 +5,6 @@ use crate::drafting::{DraftCounts, Verify};
 use crate::gpu::Gpu;
 use crate::payoff::{Phase, Plan, Rule};
 use crate::tokens::{Position, TokenCount, TokenId};
-use crate::weights::plan::Readers;
 use proptest::collection::vec;
 use proptest::prelude::*;
 
@@ -15,14 +14,7 @@ const CONTEXT: TokenCount = TokenCount(64);
 /// The tiny model and its drafter.
 fn tiny<'a>(tiny: &'a Reference, draft: &'a Reference) -> (Model<'a>, Drafter<'a>) {
     let config = tiny.config();
-    let model = Model::load(
-        tiny.gguf(),
-        config.clone(),
-        &[],
-        Readers::default(),
-        CONTEXT,
-        None,
-    );
+    let model = Model::load(tiny.gguf(), config.clone(), &[], CONTEXT, None);
     let model = model.unwrap();
     let drafter = drafter(tiny, draft, &model);
     (model, drafter)
@@ -31,13 +23,7 @@ fn tiny<'a>(tiny: &'a Reference, draft: &'a Reference) -> (Model<'a>, Drafter<'a
 /// The drafter in `draft` for the tiny `model`.
 fn drafter<'a>(tiny: &Reference, draft: &'a Reference, model: &Model) -> Drafter<'a> {
     let config = tiny.config();
-    let drafter = Drafter::load(
-        draft.gguf(),
-        &config,
-        model.vocab(),
-        Readers::default(),
-        None,
-    );
+    let drafter = Drafter::load(draft.gguf(), &config, model.vocab(), None);
     drafter.unwrap()
 }
 
@@ -158,8 +144,8 @@ fn greedy_answers_with_drafts_are_plain_greedy_answers() {
 
 /// The `DSpark` drafter in `draft` for the tiny `model`, its dense weights on `gpu`.
 fn on_card<'a>(tiny: &Reference, draft: &'a Reference, model: &Model, gpu: &'a Gpu) -> Drafter<'a> {
-    let (config, readers) = (tiny.config(), Readers::default());
-    Drafter::load(draft.gguf(), &config, model.vocab(), readers, Some(gpu)).unwrap()
+    let config = tiny.config();
+    Drafter::load(draft.gguf(), &config, model.vocab(), Some(gpu)).unwrap()
 }
 
 /// Taken back with the sequence to a mark, either kind of drafter drafts as after a read that
