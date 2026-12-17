@@ -80,7 +80,7 @@ pub struct Lending<'f> {
     /// The tokens the running sequence holds.
     pub holds: usize,
     /// The bytes passes of fewer than [`PREFETCH_TOKENS`] tokens leave unused while the sequence holds
-    /// as many tokens as it is given.
+    /// as many tokens as it is given; experts that lie elsewhere borrow what they need of them.
     pub unused: &'f mut dyn FnMut(usize) -> Result<Bytes, GpuError>,
 }
 
@@ -739,10 +739,20 @@ impl<'a> State<'a> {
         streaming.filled = true;
         let c = streaming.card;
         let gpu = self.cards[c].gpu;
+        let layers = &self.layers;
+        let routed = |row: usize| &*layers[row].as_ref().expect("a layer that joined").routed;
+        let coming = |&(row, id): &Owner| {
+            let backed = layers[row].as_ref().map(|layer| layer.backed[id.0]);
+            backed == Some(Backed::Yes)
+                && !self.cards[..=c].iter().any(|card| card.holds((row, id)))
+        };
+        let hottest = self.heats.hottest().into_iter();
+        let coming: Vec<Owner> = hottest.filter(coming).collect();
+        let spans = coming.iter().map(|&(row, id)| routed(row).apart(id).0);
         let beside = lending.holds + LENT_AHEAD;
         let bytes = match streaming.lent {
             Some(_) => Bytes(0),
-            None => (lending.unused)(beside)?,
+            None => (lending.unused)(beside)?.min(Bytes(spans.sum())),
         };
         if bytes.0 > 0 {
             match CopyMemory::lent(gpu, bytes) {
@@ -755,14 +765,7 @@ impl<'a> State<'a> {
         let memories = [first, second, &mut streaming.routed]
             .into_iter()
             .chain(lent);
-        let layers = &self.layers;
-        let routed = |row: usize| &*layers[row].as_ref().expect("a layer that joined").routed;
-        let coming = |&(row, id): &Owner| {
-            let backed = layers[row].as_ref().map(|layer| layer.backed[id.0]);
-            backed == Some(Backed::Yes)
-                && !self.cards[..=c].iter().any(|card| card.holds((row, id)))
-        };
-        let mut hottest = (self.heats.hottest().into_iter()).filter(coming).peekable();
+        let mut hottest = coming.into_iter().peekable();
         let mut copies = Vec::new();
         for memory in memories {
             let mut room = memory.size().0;

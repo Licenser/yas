@@ -238,14 +238,15 @@ fn memory_lent_to_experts_is_taken_back_and_their_heats_stay() {
                     2,
                     Some(Lending {
                         holds: 0,
-                        unused: &mut |_| Ok(lent),
+                        unused: &mut |_| Ok(Bytes(usize::MAX)),
                     }),
                 )
                 .unwrap();
             filled.end().unwrap();
+            let more = if count == 1 { EXPERTS } else { 5 };
             assert!(
-                here(&laid) > 4,
-                "copies of the hottest fill the memory anew"
+                here(&laid) >= more,
+                "as much is lent as the copies of all need"
             );
             assert_near(&laid.run(&long), &long_out, "a long pass over the copies");
             assert_none_lost(&laid);
