@@ -438,6 +438,16 @@ impl<T> Buffer<T> {
             spare: Arc::clone(spare),
         }
     }
+
+    /// Makes the buffer memory of `stream`, which waits for what wrote it: freed there, it holds up
+    /// no work of the queue it came from.
+    fn hand_to(&mut self, stream: &Arc<CudaStream>) {
+        let len = self.slice.len();
+        // SAFETY: the slice is replaced below.
+        let slice = unsafe { ManuallyDrop::take(&mut self.slice) };
+        // SAFETY: the memory is `len` values, and the work of `stream` waits for their writing.
+        self.slice = ManuallyDrop::new(unsafe { stream.upgrade_device_ptr(slice.leak(), len) });
+    }
 }
 
 impl<T> DerefMut for Buffer<T> {
@@ -2360,6 +2370,28 @@ impl Gpu {
             len,
             fill,
         )
+    }
+
+    /// [`Gpu::upload_filled`] for the work queued next, ahead of the copies of matrices queued after,
+    /// which the work's queue would reach only behind them.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or take the values.
+    pub fn upload_ahead(
+        &self,
+        len: usize,
+        fill: impl FnOnce(&mut [f32]),
+    ) -> Result<Buffer<f32>, GpuError> {
+        if len * size_of::<f32>() <= INLINE_FILLED {
+            return self.upload_filled(len, fill);
+        }
+        let mut copy = self.copy_filled(len, fill)?;
+        if Arc::ptr_eq(copy.stream(), &self.copies) {
+            self.wait_for_copies()?;
+            copy.hand_to(&self.stream);
+        }
+        Ok(copy)
     }
 
     /// The `len` values `fill` writes into the page-locked memory of `filled`, copied into memory

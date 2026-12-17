@@ -1069,7 +1069,7 @@ impl<'a> Moe<'a> {
         let row = |token| on_host.row(token);
         let ((mut out, copies), took) =
             self.add_routed(&elsewhere, rows, row, &mut sums, &spread, beside)?;
-        let sums = gpu.upload_filled(sums.len(), |to| to.copy_from_slice(&sums))?;
+        let sums = gpu.upload_ahead(sums.len(), |to| to.copy_from_slice(&sums))?;
         match &on_host.listed {
             Some((_, listed)) => kernels.scatter_add_rows(&sums, &listed.slice(..), &mut out),
             None => kernels.add(&mut out, &sums),

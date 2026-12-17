@@ -1696,6 +1696,28 @@ fn untracked_copies_reach_the_work_that_reads_them() {
     }
 }
 
+/// Values uploaded ahead reach the work that reads them, and neither they nor the copies queued
+/// after wait for the work before, also once their memory is freed.
+#[test]
+fn values_uploaded_ahead_pass_the_work_before() {
+    let values: Vec<f32> = (0..8).flat_map(|_| 0..=u16::MAX).map(f32::from).collect();
+    for gpu in own_of_each_architecture() {
+        // Other tests may keep this one busy for longer than the work is held.
+        let passed = (0..5).any(|_| {
+            let hold = held(&gpu.stream);
+            let fill = |to: &mut [f32]| to.copy_from_slice(&values);
+            let read =
+                (gpu.queue_download(&gpu.upload_ahead(values.len(), fill).unwrap())).unwrap();
+            gpu.copy_filled(4, |to| to.fill(1.0)).unwrap();
+            gpu.copies.synchronize().unwrap();
+            let passed = hold.send(()).is_ok();
+            assert!(read.values().unwrap() == values, "the values as filled");
+            passed
+        });
+        assert!(passed, "the copies waited for the work");
+    }
+}
+
 /// Queued downloads give the values the work before them wrote, of each type and length, in a run
 /// of downloads of more bytes and of fewer that reuse each other's memory.
 #[test]
