@@ -29,7 +29,7 @@ use crate::matrix::Matrix;
 use crate::ops::{dot, rms_norm};
 use crate::payoff;
 use crate::rows::Norm;
-use crate::settings::{self, Settings};
+use crate::settings::Settings;
 use crate::threads::crew;
 use crate::tokens::{Position, TokenId};
 use crate::weights::Weights;
@@ -562,7 +562,6 @@ impl<'a> Drafter<'a> {
         for ((weights, ..), planned) in mapped.into_iter().zip(planned) {
             *weights = placed.take(planned);
         }
-        settings::tell_unread(gguf.metadata());
         let on_card = card.map(|card| OnCard::new(card.gpu, &stages, &around, &settings.stages));
         Ok(Self {
             on_card: on_card.transpose()?.flatten(),

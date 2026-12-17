@@ -22,7 +22,6 @@ use crate::qwen4::kernels::{
 };
 use crate::qwen4::moe::{FEW, Held, Moe, Output, Picked, Routed};
 use crate::rows::{Likeliest, Match, Ngrams, Norm, Squares};
-use crate::settings;
 use crate::stats;
 use crate::tensors::{TensorError, Tensors};
 use crate::tokens::{Position, TokenCount, TokenId};
@@ -466,7 +465,6 @@ impl<'a> Model<'a> {
         model.rows = Bytes(gpu.free()?.0.saturating_sub(RESERVE.0));
         model.context = (model.config).context_within(model.rows, model.next.is_some());
         gpu::tell_general(model.general());
-        settings::tell_unread(gguf.metadata());
         if model.config.unused > 0 {
             let layers = model.config.unused;
             tracing::info!("drafts come from the first next-token layer; {layers} more do nothing");

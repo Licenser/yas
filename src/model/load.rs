@@ -16,11 +16,12 @@ use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::payoff::Rule;
 use crate::progress::LoadProgress;
 use crate::qwen4;
+use crate::settings;
 use crate::tokens::TokenCount;
 use crate::weights::plan::Readers;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::{error, fs, io};
+use std::{error, fs, io, iter};
 
 /// Why a model cannot be loaded as asked.
 #[derive(Debug, thiserror::Error)]
@@ -442,8 +443,11 @@ impl Opened {
         })
     }
 
-    /// Says which options the load of `model` made no use of.
+    /// Says which options the load of `model` made no use of, and which settings of its files.
     fn tell_unused(&self, model: &Model) {
+        for file in iter::once(&self.gguf).chain(&self.drafter) {
+            settings::tell_unread(file.metadata());
+        }
         for tables in &self.asked.tables {
             if !self.gguf.looked_in(tables) {
                 let path = tables.display();

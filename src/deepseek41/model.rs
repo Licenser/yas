@@ -32,7 +32,6 @@ use crate::ngram::{Hashes, Lookback, NgramHash};
 use crate::ops::rms_norm;
 use crate::probes::{self, Refusal};
 use crate::rows::RowKernels;
-use crate::settings;
 use crate::threads::crew;
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
@@ -1543,9 +1542,7 @@ impl<'a> Model<'a> {
             ram: profile.map_or(Bytes(0), |_| ram),
         };
         mixes_for_sublayers(gguf)?;
-        let model = Self::load_within(gguf, config, gpus, readers, pass, profile, limits)?;
-        settings::tell_unread(gguf.metadata());
-        Ok(model)
+        Self::load_within(gguf, config, gpus, readers, pass, profile, limits)
     }
 
     /// [`Model::load`] within `limits`.
