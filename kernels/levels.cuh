@@ -44,6 +44,15 @@ struct BlockQ2_K {
 };
 static_assert(sizeof(BlockQ2_K) == 84, "a Q2_K block is 84 bytes");
 
+// 256 values in 16 sub-blocks of 16: each value's third bit and its low 2 bits, and 6-bit scales.
+struct BlockQ3_K {
+    uint8_t hmask[32];
+    uint8_t qs[64];
+    uint8_t scales[12];
+    __half d;
+};
+static_assert(sizeof(BlockQ3_K) == 110, "a Q3_K block is 110 bytes");
+
 // 256 values in 16 sub-blocks of 16: each value's low 4 bits and high 2 bits, and scales.
 struct BlockQ6_K {
     uint8_t ql[128];
@@ -202,6 +211,41 @@ __device__ __forceinline__ void aligned_words(const uint8_t* at, uint32_t (&out)
         out[k] = __funnelshift_r(w[k], w[k + 1], shift);
     }
 }
+
+// Q3_K's levels less 4 are -4 to 3: two bits a value as Q2_K's, under a third of the byte of eight values 32 apart.
+struct Q3KLevels {
+    using Block = BlockQ3_K;
+    static constexpr int VALUES = 256;
+    static constexpr int SCALE = 16;
+    static constexpr bool MINIMUMS = false;
+    static constexpr int ROWS = 1;
+    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[4], float (&)[4]) {
+        const Block& block = blocks[col / 256];
+        const int part = (col % 256) / 64;
+        const float scale = __half2float(block.d);
+        // Of each 6-bit scale, the nibbles lie in the first eight bytes and the top bits in the last four.
+        const uint32_t nibbles = two_words(reinterpret_cast<const uint16_t*>(block.scales + 4 * (part % 2)));
+        const uint32_t tops = two_words(reinterpret_cast<const uint16_t*>(block.scales + 8));
+        const uint32_t scales = (nibbles >> (4 * (part / 2)) & 0x0F0F0F0Fu) | (tops >> (2 * part) & 0x03030303u) << 4;
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            d[g] = scale * static_cast<float>(static_cast<int>(scales >> (8 * g) & 0x3F) - 32);
+        }
+        // Blocks are 110 bytes, so 2-aligned; the word past the third and low bits is the block's own.
+        uint32_t lows[8], thirds[8];
+        aligned_words(block.qs + 32 * (part / 2), lows);
+        aligned_words(block.hmask, thirds);
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const uint32_t low = lows[k] >> (2 * (2 * (part % 2) + i)) & 0x03030303u;
+                const uint32_t third = thirds[k] >> (2 * part + i) & 0x01010101u;
+                q[8 * i + k] = static_cast<int>(__vsub4(low | third << 2, 0x04040404u));
+            }
+        }
+    }
+};
 
 // Q6_K's levels less 32 fit in int8: each 64 of a block take the low or high nibbles of one half's
 // low bits, with their two high bits.

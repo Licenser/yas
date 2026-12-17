@@ -51,7 +51,7 @@ macro_rules! weight_types {
 
 weight_types! {
     F32 F16 BF16
-    IQ2_XXS IQ2_XS IQ1_M Q2_K Q4_K Q5_K Q6_K Q8_0 MXFP4 IQ3_XXS IQ1_S IQ3_S IQ2_S IQ4_NL
+    IQ2_XXS IQ2_XS IQ1_M Q2_K Q3_K Q4_K Q5_K Q6_K Q8_0 MXFP4 IQ3_XXS IQ1_S IQ3_S IQ2_S IQ4_NL
 }
 
 impl WeightType {
@@ -72,6 +72,7 @@ impl WeightType {
             | Self::IQ2_XXS
             | Self::IQ2_XS
             | Self::IQ1_M
+            | Self::Q3_K
             | Self::Q6_K
             | Self::Q8_0
             | Self::MXFP4
@@ -119,6 +120,7 @@ pub fn decoder(kind: WeightType) -> Decode {
         },
         WeightType::Q8_0 => |bytes, out| each(bytes, out, q8_0),
         WeightType::Q2_K => |bytes, out| each(bytes, out, q2_k),
+        WeightType::Q3_K => |bytes, out| each(bytes, out, q3_k),
         WeightType::Q4_K => |bytes, out| each(bytes, out, q4_k),
         WeightType::Q5_K => |bytes, out| each(bytes, out, q5_k),
         WeightType::Q6_K => |bytes, out| each(bytes, out, q6_k),
@@ -200,6 +202,24 @@ fn q2_k(block: &[u8; 84], out: &mut [f32; 256]) {
         let qs = &block[16 + 32 * (j / 8) + 16 * (j % 2)..];
         for (value, &q) in values.iter_mut().zip(qs) {
             *value = scale * f32::from(q >> (2 * (j / 2 % 4)) & 3) - min;
+        }
+    }
+}
+
+/// `hmask: [u8; 32], qs: [u8; 64], scales: [u8; 12], d: f16`: two bits a value as in [`q2_k`], a third
+/// in `hmask`, a byte holding one for each of eight values 32 apart, and a 6-bit scale to each 16.
+fn q3_k(block: &[u8; 110], out: &mut [f32; 256]) {
+    let d = f16_at(block, 108);
+    let scales = &block[96..108];
+    for (j, values) in out.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+        let low = scales[j % 8] >> (4 * (j / 8)) & 0xF;
+        let high = scales[8 + j % 4] >> (2 * (j / 4)) & 3;
+        let scale = d * f32::from((low | high << 4).cast_signed() - 32);
+        let tops = &block[16 * (j % 2)..];
+        let qs = &block[32 + 32 * (j / 8) + 16 * (j % 2)..];
+        for ((value, &q), &top) in values.iter_mut().zip(qs).zip(tops) {
+            let level = q >> (2 * (j / 2 % 4)) & 3 | (top >> (j / 2) & 1) << 2;
+            *value = scale * f32::from(level.cast_signed() - 4);
         }
     }
 }

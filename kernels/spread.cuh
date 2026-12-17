@@ -611,6 +611,7 @@ SPREAD_SINGLE(iq1_m, Iq1MSpread)
     SPREAD_PRODUCTS(int8_spread_##name, NoTables<Levels>, SpreadRow<Levels>, SPREAD_MOST)
 
 SPREAD_ROW(q2_k, Q2KLevels)
+SPREAD_ROW(q3_k, Q3KLevels)
 SPREAD_ROW(q4_k, Q4KLevels)
 SPREAD_ROW(q5_k, Q5KLevels)
 SPREAD_ROW(q6_k, Q6KLevels)

@@ -44,6 +44,13 @@ impl Backend for Turing {
                 Grouped::Tiles,
                 Few::Row(matrix::INT8_SPREAD_Q2_K)
             ),
+            WeightType::Q3_K => levels!(
+                matrix,
+                Q3_K,
+                Many::Tiles,
+                Grouped::Tiles,
+                Few::Row(matrix::INT8_SPREAD_Q3_K)
+            ),
             WeightType::Q4_K => levels!(
                 matrix,
                 Q4_K,

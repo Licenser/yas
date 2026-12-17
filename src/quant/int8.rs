@@ -980,6 +980,59 @@ unsafe fn q2_k<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     }
 }
 
+/// The signed scales of a `Q3_K` block's 16 sub-blocks of 16 values from the 6 bits of each packed in
+/// `q`, 32 above them: the low nibbles in the first eight bytes, the top bits in the last four.
+fn scales_less_32(q: [u8; 12]) -> [u8; 16] {
+    let nibbles = u64::from_le_bytes(*q.first_chunk().expect("8 bytes of nibbles"));
+    let tops = u32::from_le_bytes(*q.last_chunk().expect("4 bytes of top bits"));
+    let eight = |nibbles: u64, tops: u32| {
+        let pairs = u64::from(tops & 0x0303_0303) | u64::from(tops >> 2 & 0x0303_0303) << 32;
+        let sixes = nibbles & 0x0F0F_0F0F_0F0F_0F0F | pairs << 4;
+        // The top bit set in each byte keeps its subtraction within it.
+        ((sixes | 0x8080_8080_8080_8080) - 0x2020_2020_2020_2020) ^ 0x8080_8080_8080_8080
+    };
+    let (first, second) = (eight(nibbles, tops), eight(nibbles >> 4, tops >> 4));
+    (u128::from(first) | u128::from(second) << 64).to_le_bytes()
+}
+
+/// Products of `Q3_K` rows: per value, a 3-bit level 4 above its weight's, two bits as `Q2_K`'s and
+/// its top one in `hmask`; per 16, a signed scale, which counts eighths as the sums do.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn q3_k<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+    let scale = |block: &[u8; 110]| u16_at(block, 108);
+    // SAFETY: the CPU has `S`'s instruction set.
+    let unpack =
+        |block: &[u8; 110]| unsafe { S::byte_scales(&scales_less_32(alone::<12>(block, 96))) };
+    let decode = |block: &[u8; 110], scales: &S::BlockScales, ib: usize| {
+        let tops = block.first_chunk::<SUB>().expect("32 bytes of top bits");
+        let four = block[32 + 32 * (ib / 4)..]
+            .first_chunk::<SUB>()
+            .expect("32 bytes of low bits");
+        // SAFETY: the CPU has `S`'s instruction set.
+        unsafe {
+            let twice = |bytes| S::plus(bytes, bytes);
+            let less_4 = S::spread(u32::from_ne_bytes([(-4_i8).cast_unsigned(); 4]));
+            let low = S::plus(S::bits(four, 2 * (ib % 4), 3), less_4);
+            let levels = S::plus(low, twice(twice(S::bits(tops, ib, 1))));
+            Weights::<S> {
+                magnitudes: S::abs(levels),
+                signs: levels,
+                scales: S::scales_of(*scales, ib),
+            }
+        }
+    };
+    // SAFETY: the CPU has `S`'s instruction set.
+    unsafe { products(row, tokens, out, scale, unpack, decode) }
+}
+
 /// Products of `Q4_K` rows: per value, a 4-bit level; per 32, a 6-bit scale, which counts eighths
 /// as the sums do, and a 6-bit minimum under the levels.
 ///
@@ -1109,6 +1162,11 @@ macro_rules! products_in {
                     #[$features]
                     $simd,
                     q2_k
+                ),
+                WeightType::Q3_K => integers!(
+                    #[$features]
+                    $simd,
+                    q3_k
                 ),
                 WeightType::Q4_K => integers!(
                     #[$features]

@@ -36,6 +36,8 @@ fn scaled(kind: WeightType, mut bytes: Vec<u8>, scale: f16) -> Vec<u8> {
         } else if kind == WeightType::Q2_K {
             block[80..82].copy_from_slice(&scale.to_le_bytes());
             block[82..].copy_from_slice(&scale.to_le_bytes());
+        } else if kind == WeightType::Q3_K {
+            block[108..].copy_from_slice(&scale.to_le_bytes());
         } else if kind == WeightType::Q6_K {
             block[208..].copy_from_slice(&scale.to_le_bytes());
         } else {

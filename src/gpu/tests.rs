@@ -1066,6 +1066,7 @@ fn many_tokens_multiply_the_matrix_decoded_to_f16() {
         let roundings = f64::from(u32::try_from(cols + 2).unwrap()) * f64::from(f32::EPSILON);
         for kind in [
             GgmlType::Q2_K,
+            GgmlType::Q3_K,
             GgmlType::Q4_K,
             GgmlType::Q5_K,
             GgmlType::Q6_K,
@@ -1189,6 +1190,7 @@ fn grouped_products_are_each_matrixs_own(gpu: &Gpu, rng: &mut StdRng) {
         GgmlType::Q4_K,
         GgmlType::IQ4_NL,
         GgmlType::Q2_K,
+        GgmlType::Q3_K,
     ];
     let matrices: Vec<Vec<u8>> = (kinds.iter())
         .map(|&kind| drawn(kind, rows, cols, rng))
@@ -1212,8 +1214,9 @@ fn grouped_products_are_each_matrixs_own(gpu: &Gpu, rng: &mut StdRng) {
         (327, 33),
         (360, 12),
         (372, 33),
+        (405, 20),
     ];
-    let tokens = 405;
+    let tokens = 425;
     let x: Vec<f32> = (0..tokens * cols)
         .map(|_| rng.random_range(-1.0..1.0))
         .collect();

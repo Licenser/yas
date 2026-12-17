@@ -363,6 +363,32 @@ extern "C" __global__ void FOUR_BLOCKS matrix_q2_k(const BlockQ2_K* w, const flo
                 out, rows, cols, tokens);
 }
 
+// Values `v` to `v + 7` of a Q3_K block, which share a scale.
+__device__ __forceinline__ void q3_k(const BlockQ3_K& block, int v, float (&run)[8]) {
+    const int sub = v / 16, quarter = (v % 128) / 32;
+    uint8_t lows[8], thirds[8];
+    eight_bytes(block.qs + 32 * (v / 128) + v % 32, lows);
+    eight_bytes(block.hmask + v % 32, thirds);
+    const int nibble = block.scales[sub % 8] >> (4 * (sub / 8)) & 0xF;
+    const int top = block.scales[8 + sub % 4] >> (2 * (sub / 4)) & 3;
+    const float d = __half2float(block.d) * ((nibble | top << 4) - 32);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        run[k] = d * ((lows[k] >> (2 * quarter) & 3 | (thirds[k] >> (v / 32) & 1) << 2) - 4);
+    }
+}
+
+extern "C" __global__ void FOUR_BLOCKS matrix_q3_k(const BlockQ3_K* w, const float* x, float* out, int rows,
+                                                  int cols, int tokens) {
+    const int row = warp_row();
+    if (row >= rows) {
+        return;
+    }
+    const BlockQ3_K* blocks = w + static_cast<size_t>(row) * (cols / 256);
+    products<8>([=](int col, float (&run)[8]) { q3_k(blocks[col / 256], col % 256, run); }, row, x,
+                out, rows, cols, tokens);
+}
+
 // Values `v` to `v + 7` of a Q4_K block, paired as Q5_K's: 16-aligned blocks make the eight bytes one load.
 __device__ __forceinline__ void q4_k(const BlockQ4_K& block, int v, float (&run)[8]) {
     const int pair = v / 64, high = (v / 32) % 2, l = v % 32;
@@ -1839,6 +1865,7 @@ FEW_PRODUCTS(iq2_xxs, Iq2XxsLevels)
 FEW_PRODUCTS(iq2_xs, Iq2XsLevels)
 FEW_PRODUCTS(iq1_m, Iq1MLevels)
 FEW_PRODUCTS(q2_k, Q2KLevels)
+FEW_PRODUCTS(q3_k, Q3KLevels)
 FEW_PRODUCTS(q4_k, Q4KLevels)
 FEW_PRODUCTS(q5_k, Q5KLevels)
 FEW_PRODUCTS(q6_k, Q6KLevels)
@@ -1854,6 +1881,7 @@ SINGLE_PRODUCTS(iq2_xxs, Iq2XxsLevels)
 SINGLE_PRODUCTS(iq2_xs, Iq2XsLevels)
 SINGLE_PRODUCTS(iq1_m, Iq1MLevels)
 SINGLE_PRODUCTS(q2_k, Q2KLevels)
+SINGLE_PRODUCTS(q3_k, Q3KLevels)
 SINGLE_PRODUCTS(q4_k, Q4KLevels)
 SINGLE_PRODUCTS(q5_k, Q5KLevels)
 SINGLE_PRODUCTS(q6_k, Q6KLevels)
