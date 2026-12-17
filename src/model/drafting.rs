@@ -1,0 +1,197 @@
+//! Decoding with drafts, for the engine's models.
+
+use super::{Model, Sequence};
+use crate::deepseek41::model::draft::Drafter;
+use crate::drafting::{self, DraftCounts};
+use crate::gpu::{Bytes, GpuError};
+use crate::payoff::{Phase, Rule};
+use crate::qwen4::draft::NextToken;
+use crate::tokens::{Position, TokenCount, TokenId};
+
+/// A conversation's decoding with the drafts of what drafts for its model.
+pub enum Drafting<'d, 'a> {
+    DeepSeek(drafting::Drafting<&'d Drafter<'a>>),
+    Qwen4(drafting::Drafting<NextToken>),
+}
+
+/// A drafting in host memory.
+pub enum SavedDrafting<'d, 'a> {
+    DeepSeek(drafting::SavedDrafting<&'d Drafter<'a>>),
+    Qwen4(drafting::SavedDrafting<NextToken>),
+}
+
+/// Does the same with the drafting of either model.
+macro_rules! of {
+    ($drafting:expr, $it:ident => $does:expr) => {
+        match $drafting {
+            Self::DeepSeek($it) => $does,
+            Self::Qwen4($it) => $does,
+        }
+    };
+}
+
+/// Does the same with the drafting of either model beside its model and sequence.
+macro_rules! beside {
+    ($drafting:expr, $model:ident, $sequence:ident, $it:ident => $does:expr) => {
+        match ($drafting, $model, $sequence) {
+            (Self::DeepSeek($it), Model::DeepSeek($model), Sequence::DeepSeek($sequence)) => $does,
+            (Self::Qwen4($it), Model::Qwen4($model), Sequence::Qwen4($sequence)) => $does,
+            _ => panic!("a drafting of another model"),
+        }
+    };
+}
+
+impl<'d, 'a> Drafting<'d, 'a> {
+    /// The drafting of `model`, whose drafts are read by `rule`, for conversations of up to
+    /// `context` tokens: by `drafter`, or by the next-token layer the model holds.
+    #[must_use]
+    pub fn of(
+        model: &Model,
+        drafter: Option<&'d Drafter<'a>>,
+        rule: Rule,
+        context: TokenCount,
+    ) -> Option<Self> {
+        match model {
+            Model::DeepSeek(_) => {
+                drafter.map(|it| Self::DeepSeek(drafting::Drafting::new(it, rule, context)))
+            }
+            Model::Qwen4(model) => (model.drafts())
+                .then(|| Self::Qwen4(drafting::Drafting::new(NextToken, rule, context))),
+        }
+    }
+}
+
+impl Drafting<'_, '_> {
+    /// As [`drafting::Drafting::fresh`].
+    #[must_use]
+    pub fn fresh(&self) -> Self {
+        match self {
+            Self::DeepSeek(drafting) => Self::DeepSeek(drafting.fresh()),
+            Self::Qwen4(drafting) => Self::Qwen4(drafting.fresh()),
+        }
+    }
+
+    /// As [`drafting::Drafting::rest`].
+    pub fn rest(&mut self, rests: bool) {
+        of!(self, drafting => drafting.rest(rests));
+    }
+
+    /// As [`drafting::Drafting::pays`].
+    #[must_use]
+    pub fn pays(&self, counts: DraftCounts) -> Option<bool> {
+        of!(self, drafting => drafting.pays(counts))
+    }
+
+    /// As [`drafting::Drafting::weigh_anew`].
+    pub fn weigh_anew(&self) {
+        of!(self, drafting => drafting.weigh_anew());
+    }
+
+    /// As [`drafting::Drafting::counts`].
+    #[must_use]
+    pub const fn counts(&self) -> DraftCounts {
+        of!(self, drafting => drafting.counts())
+    }
+
+    /// As [`drafting::Drafting::mark`].
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold the mark.
+    pub fn mark(&mut self) -> Result<(), GpuError> {
+        of!(self, drafting => drafting.mark())
+    }
+
+    /// As [`drafting::Drafting::rewind`].
+    ///
+    /// # Panics
+    ///
+    /// When the GPU cannot copy the mark back.
+    pub fn rewind(&mut self, to: Position) {
+        of!(self, drafting => drafting.rewind(to));
+    }
+
+    /// As [`drafting::Drafting::read`].
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when a GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `model` or `sequence` is another than its own.
+    pub fn read(
+        &mut self,
+        model: &Model,
+        sequence: &mut Sequence,
+        tokens: &[TokenId],
+    ) -> Result<Vec<f32>, GpuError> {
+        beside!(self, model, sequence, drafting => drafting.read(model, sequence, tokens))
+    }
+
+    /// As [`drafting::Drafting::next`].
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when a GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `model` or `sequence` is another than its own.
+    pub fn next(
+        &mut self,
+        model: &Model,
+        sequence: &mut Sequence,
+        token: TokenId,
+        phase: Phase,
+    ) -> Result<Vec<f32>, GpuError> {
+        beside!(self, model, sequence, drafting => drafting.next(model, sequence, token, phase))
+    }
+
+    /// As [`drafting::Drafting::settle`].
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when a GPU cannot copy the states back.
+    ///
+    /// # Panics
+    ///
+    /// When `model` or `sequence` is another than its own.
+    pub fn settle(&mut self, model: &Model, sequence: &mut Sequence) -> Result<(), GpuError> {
+        beside!(self, model, sequence, drafting => drafting.settle(model, sequence))
+    }
+}
+
+impl<'d, 'a> Drafting<'d, 'a> {
+    /// As [`drafting::Drafting::save`].
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot copy what the drafter keeps.
+    pub fn save(&mut self) -> Result<SavedDrafting<'d, 'a>, GpuError> {
+        match self {
+            Self::DeepSeek(drafting) => drafting.save().map(SavedDrafting::DeepSeek),
+            Self::Qwen4(drafting) => drafting.save().map(SavedDrafting::Qwen4),
+        }
+    }
+}
+
+impl<'d, 'a> SavedDrafting<'d, 'a> {
+    /// As [`drafting::SavedDrafting::bytes`].
+    #[must_use]
+    pub fn bytes(&self) -> Bytes {
+        of!(self, saved => saved.bytes())
+    }
+
+    /// As [`drafting::SavedDrafting::restore`].
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or take it.
+    pub fn restore(self) -> Result<Drafting<'d, 'a>, GpuError> {
+        match self {
+            Self::DeepSeek(saved) => saved.restore().map(Drafting::DeepSeek),
+            Self::Qwen4(saved) => saved.restore().map(Drafting::Qwen4),
+        }
+    }
+}

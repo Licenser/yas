@@ -122,10 +122,10 @@ fn a_profile_of_another_model_is_refused() {
     }
 }
 
-/// A drafter is read by the tuned rule, or a gated one where it may rest, which a drafter without
-/// scores never does; a rest needs a gated rule.
+/// A drafter of either kind is read by the tuned rule unless given another, and may rest beside any
+/// rule that tells whether drafts pay.
 #[test]
-fn a_drafter_rests_only_where_its_scores_tell() {
+fn a_drafter_rests_beside_a_rule_that_judges_drafts() {
     let with = |name: &str, rule: Option<&str>, out: Option<&str>| {
         open(Asked {
             drafts: Some(Drafts {
@@ -144,11 +144,13 @@ fn a_drafter_rests_only_where_its_scores_tell() {
     let rest = Some("3:256:4096");
     assert_eq!(reads(with("draft.gguf", None, None)), (Rule::Tuned, false));
     let gated = Rule::Set("gated:2:0.3".parse().unwrap());
-    assert_eq!(reads(with("draft.gguf", None, rest)), (gated, true));
-    let unscored = reads(with("dfly2-draft.gguf", None, rest));
-    assert_eq!(unscored, (Rule::Tuned, false));
-    let fixed = with("draft.gguf", Some("fixed:2"), rest);
-    assert!(matches!(fixed, Err(LoadError::Ungated(_))));
+    for name in ["draft.gguf", "dfly2-draft.gguf"] {
+        assert_eq!(reads(with(name, None, rest)), (Rule::Tuned, true), "{name}");
+        let given = reads(with(name, Some("gated:2:0.3"), rest));
+        assert_eq!(given, (gated, true), "{name}");
+        let fixed = with(name, Some("fixed:2"), rest);
+        assert!(matches!(fixed, Err(LoadError::Unjudged(_))), "{name}");
+    }
 }
 
 /// The load of a model with a drafter counts the bytes of both, each once it is in its place.

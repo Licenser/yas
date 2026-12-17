@@ -2,25 +2,21 @@
 //! token the backbone picked after it, they guess a block of the tokens that follow, which the
 //! backbone then checks in one pass.
 
-mod breaker;
 mod decode;
 mod fly;
 #[cfg(test)]
 mod tests;
-mod trial;
 
-pub use breaker::{Breaker, Due, Limits, LimitsError};
-pub use decode::{DraftCounts, Drafting, History, Verify, VerifyError};
 pub use fly::{Correction, FlyWeights, Fusion};
-pub use trial::Trial;
 
 use super::{Block, Model, OnGpu, Pending, Sequence, Taps, first_alone};
-use crate::deepseek41::attention::{DraftBlock, DraftRings, Memory};
+use crate::deepseek41::attention::{DraftBlock, Memory};
 use crate::deepseek41::config::{self, AttentionSizes, Config, ConfigError, Layer};
 use crate::deepseek41::hyper::{collapse, expand_and_collapse};
 use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Kernels};
 use crate::deepseek41::load::{LoadError, Loader, mixes_for_sublayers};
 use crate::deepseek41::rope::GpuTables;
+use crate::drafting;
 use crate::experts::ExpertId;
 use crate::experts::profile::Profile;
 use crate::gguf::{Gguf, Metadata};
@@ -29,11 +25,13 @@ use crate::matrix::Matrix;
 use crate::ops::{dot, rms_norm};
 use crate::payoff;
 use crate::rows::Norm;
+use crate::sequence::{self, Parts, Walk};
 use crate::settings::Settings;
 use crate::threads::crew;
-use crate::tokens::{Position, TokenId};
+use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
 use crate::weights::plan::{Plan, Planned, ReadError, Readers};
+use std::time::Duration;
 
 /// The `general.architecture` of a drafter's GGUFs, which prefixes its settings.
 const ARCHITECTURE: &str = "dflash";
@@ -138,6 +136,9 @@ pub struct Drafter<'a> {
     on_card: Option<OnCard<'a>>,
 }
 
+/// Decoding with a drafter's drafts.
+pub type Drafting<'d, 'a> = drafting::Drafting<&'d Drafter<'a>>;
+
 /// What a drafter's stages run with on a card.
 #[derive(Debug)]
 struct OnCard<'a> {
@@ -177,59 +178,48 @@ enum Around<'a> {
     DFly2(Box<FlyWeights<'a>>),
 }
 
-/// What a drafter keeps of a sequence.
-#[derive(Clone, Debug)]
-pub struct DraftMemory(Kept);
-
-#[derive(Clone, Debug)]
-enum Kept {
+/// What a drafter keeps of a conversation between its passes.
+#[derive(Debug)]
+pub struct Kept {
     /// Each `DSpark` stage's window of main keys.
-    Windows(Memory),
-    /// The same for stages that attend on a card.
-    Rings(DraftRings),
+    windows: Option<Memory>,
     /// What the backbone last handed out, for `DFly2`.
-    Handed(Option<Handed>),
+    handed: Option<Handed>,
 }
 
-/// What the backbone handed out at a position, as `DFly2` reads it.
+/// What the backbone handed out at the last token, as `DFly2` reads it.
 #[derive(Clone, Debug)]
-struct Handed {
-    at: Position,
+pub struct Handed {
     /// The row the head read.
     normed: Vec<f32>,
     /// Each target layer's picks.
     picks: Vec<Vec<usize>>,
 }
 
-impl DraftMemory {
-    /// The same memory, windows on a card shared until either is written.
-    #[must_use]
-    pub fn shared(&self) -> Self {
-        match &self.0 {
-            Kept::Rings(rings) => Self(Kept::Rings(rings.shared())),
-            Kept::Windows(_) | Kept::Handed(_) => self.clone(),
-        }
+impl Parts for Kept {
+    type Notes = Option<Handed>;
+
+    // The tokens it is handed are those that stay.
+    const BACK: usize = 1;
+
+    fn notes(&self) -> &Option<Handed> {
+        &self.handed
     }
 
-    /// Whether its windows are on a card.
-    #[cfg(test)]
-    fn on_gpu(&self) -> bool {
-        matches!(&self.0, Kept::Rings(rings) if rings.on_gpu())
+    fn notes_mut(&mut self) -> &mut Option<Handed> {
+        &mut self.handed
     }
 
-    /// Host memory a clone takes.
-    #[must_use]
-    pub fn bytes(&self) -> usize {
-        match &self.0 {
-            Kept::Windows(windows) => windows.host_bytes(),
-            Kept::Rings(rings) => rings.bytes(),
-            Kept::Handed(handed) => {
-                let row = handed.as_ref().map_or(0, |handed| handed.normed.len());
-                row * size_of::<f32>()
-            }
+    fn walk(&mut self, next: usize, walk: &mut Walk) -> Result<(), GpuError> {
+        match &mut self.windows {
+            Some(windows) => windows.walk(next, walk),
+            None => Ok(()),
         }
     }
 }
+
+/// A conversation as its drafter keeps it.
+pub type DraftMemory = sequence::Sequence<Kept>;
 
 /// What a pass hands the drafter for its last tokens.
 #[derive(Clone, Copy, Debug)]
@@ -253,6 +243,9 @@ pub struct Draft {
     pub tokens: Vec<TokenId>,
     logits: Logits,
     pub confidence: Vec<f32>,
+    /// What making the tokens after the first took, where each is scored once made; `DSpark` scores
+    /// one before and makes those that are read, so there it is part of what reading them takes.
+    further: Duration,
 }
 
 /// A row of logits a token, where the drafter left them.
@@ -609,16 +602,24 @@ impl<'a> Drafter<'a> {
     }
 
     /// What the drafter keeps of a new sequence.
+    ///
+    /// # Panics
+    ///
+    /// When the backbone's context is longer than positions count.
     #[must_use]
     pub fn memory(&self) -> DraftMemory {
         let stages = &self.settings.stages;
-        DraftMemory(match self.settings.kind {
-            Kind::DSpark if self.on_card.is_some() => {
-                Kept::Rings(DraftRings::new(stages.layers.len(), &stages.attention))
-            }
-            Kind::DSpark => Kept::Windows(Memory::new(stages)),
-            Kind::DFly2 => Kept::Handed(None),
-        })
+        let kept = Kept {
+            windows: (self.settings.kind == Kind::DSpark).then(|| Memory::new(stages, false)),
+            handed: None,
+        };
+        let most = u32::try_from(stages.context).expect("positions fit in u32");
+        DraftMemory::new(kept, TokenCount(most))
+    }
+
+    /// The GPU that holds what it keeps of a sequence, when one does.
+    pub(crate) fn gpu(&self) -> Option<&Gpu> {
+        (self.on_card.as_ref()).map(|card| card.stages.kernels.gpu)
     }
 
     /// What a pass hands out to the drafter for its last `tokens` tokens.
@@ -655,21 +656,17 @@ impl<'a> Drafter<'a> {
     ///
     /// As [`Drafter::remember`].
     pub fn keep(&self, handout: Handout, memory: &mut DraftMemory) {
-        match &mut memory.0 {
-            Kept::Windows(_) | Kept::Rings(_) => {
-                let width = self.settings.targets.len() * self.settings.stages.dim;
-                let tokens =
-                    u32::try_from(handout.hidden.len() / width).expect("chunks fit in u32");
-                let start = Position(handout.last.0 + 1 - tokens);
-                self.remember(handout.hidden, start, memory);
-            }
-            Kept::Handed(handed) => {
-                *handed = Some(Handed {
-                    at: handout.last,
-                    normed: handout.normed.to_vec(),
-                    picks: handout.picks.to_vec(),
-                });
-            }
+        let next = Position(handout.last.0 + 1);
+        if self.settings.kind == Kind::DSpark {
+            let width = self.settings.targets.len() * self.settings.stages.dim;
+            let tokens = u32::try_from(handout.hidden.len() / width).expect("chunks fit in u32");
+            self.remember(handout.hidden, Position(next.0 - tokens), memory);
+        } else {
+            memory.parts_mut().handed = Some(Handed {
+                normed: handout.normed.to_vec(),
+                picks: handout.picks.to_vec(),
+            });
+            memory.read_to(next);
         }
     }
 
@@ -686,19 +683,17 @@ impl<'a> Drafter<'a> {
         model: &Model,
         sequence: &Sequence,
         anchor: TokenId,
-        memory: &DraftMemory,
+        memory: &mut DraftMemory,
         plan: payoff::Plan,
     ) -> Option<Draft> {
         let last = Position(sequence.next().0.checked_sub(1)?);
-        match &memory.0 {
-            Kept::Windows(_) | Kept::Rings(_) => {
-                Some(self.draft(model, anchor, last, memory, plan))
-            }
-            Kept::Handed(Some(handed)) if handed.at == last => {
-                Some(self.fly(model, sequence, anchor, &handed.normed, &handed.picks))
-            }
-            Kept::Handed(_) => None,
+        if self.settings.kind == Kind::DSpark {
+            (memory.make_room(self.gpu(), sequence.next())).expect("the card holds the windows");
+            return Some(self.draft(model, anchor, last, memory, plan));
         }
+        let handed = memory.parts().handed.as_ref();
+        let handed = handed.filter(|_| memory.next() == sequence.next())?;
+        Some(self.fly(model, sequence, anchor, handed, plan))
     }
 
     /// Writes into each stage's window the main keys of the tokens whose inputs to the target
@@ -711,14 +706,20 @@ impl<'a> Drafter<'a> {
         if hidden.is_empty() {
             return;
         }
-        let (weights, windows) = match (&self.around, &mut memory.0) {
-            (Around::DSpark(weights), Kept::Windows(windows)) => (weights, windows),
-            (Around::DSpark(weights), Kept::Rings(rings)) => {
-                let kept = self.remember_on_card(weights, hidden, start, rings);
-                return kept.expect("the card keeps the windows");
-            }
-            _ => panic!("a DSpark drafter and its memory"),
+        let Around::DSpark(weights) = &self.around else {
+            panic!("a DSpark drafter");
         };
+        let width = weights.main.cols();
+        let tokens = u32::try_from(hidden.len() / width).expect("chunks fit in u32");
+        let next = Position(start.0 + tokens);
+        (memory.make_room(self.gpu(), next)).expect("the card holds the windows");
+        memory.read_to(next);
+        let windows = memory.parts_mut().windows.as_mut();
+        let windows = windows.expect("a DSpark drafter's memory");
+        if let Some(card) = &self.on_card {
+            let kept = self.remember_on_card(card, weights, hidden, start, windows);
+            return kept.expect("the card keeps the windows");
+        }
         let main = &weights.main;
         let mut projected = vec![0.0; hidden.len() / main.cols() * main.rows()];
         main.apply(hidden, &mut projected);
@@ -733,15 +734,15 @@ impl<'a> Drafter<'a> {
         }
     }
 
-    /// [`Drafter::remember`] for windows in `rings` on the card, queued there.
+    /// [`Drafter::remember`] for `windows` on the card, queued there.
     fn remember_on_card(
         &self,
+        card: &OnCard,
         weights: &DraftWeights,
         hidden: &[f32],
         start: Position,
-        rings: &mut DraftRings,
+        windows: &mut Memory,
     ) -> Result<(), GpuError> {
-        let card = self.on_card.as_ref().expect("rings for a card");
         let OnGpu {
             kernels,
             attention,
@@ -752,10 +753,10 @@ impl<'a> Drafter<'a> {
         let hidden = gpu.upload_filled(hidden.len(), |to| to.copy_from_slice(hidden))?;
         let mut x = weights.main.apply_on_gpu(gpu, &hidden)?;
         (kernels.rows).norm_rows(&mut x, &Norm::as_host(&card.main_norm, *eps))?;
-        let (mut rotations, rings) = (GpuTables::default(), rings.write(gpu)?);
+        let mut rotations = GpuTables::default();
         for (stage, vectors) in self.stages.iter().zip(attention) {
             let attention = &stage.attention;
-            attention.remember_on_gpu(kernels, vectors, &x, start, &mut rotations, rings)?;
+            attention.remember_on_gpu(kernels, vectors, &x, start, &mut rotations, windows)?;
         }
         Ok(())
     }
@@ -780,14 +781,13 @@ impl<'a> Drafter<'a> {
         let Around::DSpark(weights) = &self.around else {
             panic!("a DSpark drafter");
         };
-        let windows = match &memory.0 {
-            Kept::Windows(windows) => windows,
-            Kept::Rings(rings) => {
-                let drafted = self.draft_on_card(model, weights, anchor, last, rings, plan);
-                return drafted.expect("the card drafts");
-            }
-            Kept::Handed(_) => panic!("a DSpark drafter's memory"),
-        };
+        let windows = memory.parts().windows.as_ref();
+        let windows = windows.expect("a DSpark drafter's memory");
+        if let Some(card) = &self.on_card {
+            let drafted =
+                self.draft_on_card(&card.stages, model, weights, anchor, last, windows, plan);
+            return drafted.expect("the card drafts");
+        }
         let mut stream = self.anchored(model, anchor);
         let attend = |stage: &Block, x: &[f32], out: &mut [f32]| {
             stage.attention.draft(x, last, windows, out);
@@ -798,25 +798,29 @@ impl<'a> Drafter<'a> {
         markov(weights, anchor, &x, logits, plan)
     }
 
-    /// [`Drafter::draft`] over the windows in `rings` on the card: the stages run there in one
-    /// queue, which the host waits on for each stage's routes alone, and where the backbone's head
-    /// is there too, the picks.
+    /// [`Drafter::draft`] over `windows` on the card of `on_gpu`: the stages run there in one queue,
+    /// which the host waits on for each stage's routes alone, and where the backbone's head is there
+    /// too, the picks.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the card and the model, then what is drafted after and how far"
+    )]
     fn draft_on_card(
         &self,
+        on_gpu: &OnGpu,
         model: &Model,
         weights: &DraftWeights,
         anchor: TokenId,
         last: Position,
-        rings: &DraftRings,
+        windows: &Memory,
         plan: payoff::Plan,
     ) -> Result<Draft, GpuError> {
-        let on_gpu = &self.on_card.as_ref().expect("rings for a card").stages;
         let (kernels, gpu) = (&on_gpu.kernels, on_gpu.kernels.gpu);
         // The stages ask the crew for their host experts in quick succession.
         let _awake = crew().awake();
         // SAFETY: a draft copies no experts, and reads those placed when it was loaded.
         let _untracked = unsafe { gpu.untracked() };
-        let (mut streams, last) = self.staged_on_card(model, on_gpu, anchor, last, rings)?;
+        let (mut streams, last) = self.staged_on_card(model, on_gpu, anchor, last, windows)?;
         let (output, c) = (last.output.as_deref(), &last.coefficients);
         let (norm, eps) = (&on_gpu.norm, on_gpu.eps);
         let normed = expand_and_collapse(kernels, output, &mut streams, c, norm, eps)?;
@@ -840,7 +844,7 @@ impl<'a> Drafter<'a> {
     }
 
     /// Runs the block of `anchor` through the stages on the GPU of `on_gpu`, each attending over
-    /// its ring of `rings` up to `last`; gives the streams there and what is still to be added to
+    /// its window of `windows` up to `last`; gives the streams there and what is still to be added to
     /// them.
     fn staged_on_card(
         &self,
@@ -848,12 +852,11 @@ impl<'a> Drafter<'a> {
         on_gpu: &OnGpu,
         anchor: TokenId,
         last: Position,
-        rings: &DraftRings,
+        windows: &Memory,
     ) -> Result<(Buffer<f32>, Pending), GpuError> {
         let (kernels, gpu) = (&on_gpu.kernels, on_gpu.kernels.gpu);
         let (tokens, window) = (self.settings.block, self.settings.stages.attention.window);
         let mut block = DraftBlock::new(gpu, last, tokens, window)?;
-        let rings = rings.read(gpu)?;
         let mut streams = model.streams_on_gpu(kernels, &self.block(anchor))?;
         let mut last = Pending {
             output: None,
@@ -861,8 +864,9 @@ impl<'a> Drafter<'a> {
         };
         for stage in &self.stages {
             let vectors = &on_gpu.attention[stage.layer];
-            let attend =
-                |x: Tokens| (stage.attention).draft_on_gpu(kernels, vectors, x, &mut block, &rings);
+            let attend = |x: Tokens| {
+                (stage.attention).draft_on_gpu(kernels, vectors, x, &mut block, windows)
+            };
             let (output, c) = (last.output.as_deref(), &last.coefficients);
             let started = stage.start_around(on_gpu, &mut streams, output, c, attend)?;
             (last, _) = stage.finish_on_gpu(on_gpu, started, None)?;
@@ -871,8 +875,8 @@ impl<'a> Drafter<'a> {
     }
 
     /// The block `DFly2` drafts from `anchor`, the token the backbone picked after the last
-    /// position `sequence` holds, from what the backbone handed out there: its last row `hidden`,
-    /// as its head read it, and each target layer's `picks`.
+    /// position `sequence` holds, from what the backbone `handed` out there, as far as a step of
+    /// `plan` goes.
     ///
     /// # Panics
     ///
@@ -884,8 +888,8 @@ impl<'a> Drafter<'a> {
         model: &Model,
         sequence: &Sequence,
         anchor: TokenId,
-        hidden: &[f32],
-        picks: &[Vec<usize>],
+        handed: &Handed,
+        plan: payoff::Plan,
     ) -> Draft {
         let Around::DFly2(weights) = &self.around else {
             panic!("a DFly2 drafter");
@@ -894,13 +898,13 @@ impl<'a> Drafter<'a> {
         let (dim, head_dim) = (config.dim, config.attention.head_dim);
         let last = Position(sequence.next().0.checked_sub(1).expect("a token held"));
         let mut stream = self.anchored(model, anchor);
-        let fused = (weights.fusion).fused(&stream[..dim], hidden, config.norm_eps);
+        let fused = (weights.fusion).fused(&stream[..dim], &handed.normed, config.norm_eps);
         for copy in stream[..config.hyper.copies * dim].chunks_exact_mut(dim) {
             for (x, fused) in copy.iter_mut().zip(&fused) {
                 *x += fused;
             }
         }
-        let contexts: Vec<Vec<f32>> = (self.settings.targets.iter().zip(picks))
+        let contexts: Vec<Vec<f32>> = (self.settings.targets.iter().zip(&handed.picks))
             .map(|(layer, picks)| model.context(sequence, *layer, picks))
             .collect();
         let keys: Vec<Vec<&[f32]>> = (contexts.iter())
@@ -915,7 +919,7 @@ impl<'a> Drafter<'a> {
         let (_, normed) = self.staged(model, &mut stream, &weights.norm, attend);
         let context = keys.last().expect("stages");
         let start = Position(last.0 + 1);
-        (weights.correction).pick(model, config, &normed, context, anchor, start)
+        (weights.correction).pick(model, config, &normed, context, (anchor, start), plan)
     }
 
     /// The tokens of a block: `anchor`, then the mask in each other place.
@@ -1009,6 +1013,7 @@ fn markov(
         tokens,
         logits: Logits::Host(logits),
         confidence,
+        further: Duration::ZERO,
     }
 }
 
@@ -1051,6 +1056,7 @@ fn markov_on_gpu(
         tokens,
         logits: Logits::Gpu(logits),
         confidence,
+        further: Duration::ZERO,
     })
 }
 

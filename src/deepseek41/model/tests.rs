@@ -409,16 +409,16 @@ fn detoured_through(
             model.forward(&tokens[read..mark], &mut sequence);
             read = mark;
         }
-        model.mark(&mut sequence).unwrap();
+        sequence.mark(model.gpu()).unwrap();
     }
     if !detour.is_empty() {
         model.forward(detour, &mut sequence);
     }
     let mut sequence = through(sequence);
-    let at = model.rewind(&mut sequence, position(to)).unwrap()?;
+    let at = sequence.rewind(model.gpu(), position(to)).unwrap()?;
     let rest = &tokens[at.0 as usize..];
     let first = model.forward(rest, &mut sequence);
-    let back = model.rewind(&mut sequence, position(tokens.len()));
+    let back = sequence.rewind(model.gpu(), position(tokens.len()));
     assert_eq!(back.unwrap(), Some(at), "the marks after it are gone");
     Some((at.0 as usize, [first, model.forward(rest, &mut sequence)]))
 }
@@ -435,12 +435,12 @@ fn a_sequence_goes_back_to_the_last_of_its_latest_marks_at_or_before_a_position(
     // A mark after each of the first tokens, one more than a sequence keeps.
     for token in &tokens[..=MARKS] {
         model.forward(std::slice::from_ref(token), &mut sequence);
-        model.mark(&mut sequence).unwrap();
+        sequence.mark(model.gpu()).unwrap();
     }
     // A second mark at the last one's position.
-    model.mark(&mut sequence).unwrap();
+    sequence.mark(model.gpu()).unwrap();
     let last = u32::try_from(MARKS).unwrap() + 1;
-    let mut back = |to| model.rewind(&mut sequence, Position(to)).unwrap();
+    let mut back = |to| sequence.rewind(model.gpu(), Position(to)).unwrap();
     assert_eq!(back(1), None, "the earliest mark");
     assert_eq!(
         back(last - 1),
@@ -449,38 +449,6 @@ fn a_sequence_goes_back_to_the_last_of_its_latest_marks_at_or_before_a_position(
     );
     assert_eq!(back(last), Some(Position(last - 1)), "past a dropped mark");
     assert_eq!(back(2), Some(Position(2)), "the earliest mark kept");
-}
-
-/// A sequence drops its latest mark only at the position asked for, and then goes back to the
-/// marks before it; it tells the position of its next token throughout.
-#[test]
-fn a_sequence_drops_its_latest_mark_and_keeps_the_earlier_ones() {
-    let tiny = Reference::open("tiny.gguf");
-    let readers = Readers::default();
-    let model = Model::load(tiny.gguf(), tiny.config(), &[], readers, WHOLE, None).unwrap();
-    let tokens = tokens(&Reference::open("model.gguf"));
-    let mut sequence = model.sequence();
-    assert_eq!(sequence.next(), Position(0));
-    model.forward(&tokens[..2], &mut sequence);
-    model.mark(&mut sequence).unwrap();
-    model.forward(&tokens[2..5], &mut sequence);
-    assert_eq!(sequence.next(), Position(5));
-    assert!(model.mark(&mut sequence).unwrap(), "a new mark");
-    assert!(!model.mark(&mut sequence).unwrap(), "one mark a position");
-    model.unmark(&mut sequence, Position(4));
-    model.forward(&tokens[5..7], &mut sequence);
-    assert_eq!(
-        model.rewind(&mut sequence, Position(6)).unwrap(),
-        Some(Position(5)),
-        "a mark at another position stays"
-    );
-    model.unmark(&mut sequence, Position(5));
-    assert_eq!(
-        model.rewind(&mut sequence, Position(6)).unwrap(),
-        Some(Position(2)),
-        "the mark before the dropped one"
-    );
-    assert_eq!(sequence.next(), Position(2));
 }
 
 /// A sequence taken back to a mark goes on as one that stopped there: whatever it read past the
@@ -508,7 +476,7 @@ fn a_sequence_taken_back_to_a_mark_goes_on_as_one_that_stopped_there() {
     check(&[7], &tokens[..3], 7).unwrap();
     let vocab = u32::try_from(model.vocab()).unwrap();
     proptest!(ProptestConfig::with_cases(4), |(
-        marks in btree_set(0..tokens.len(), 1..=MARKS + 1),
+        marks in btree_set(1..tokens.len(), 1..=MARKS + 1),
         detour in vec(0..vocab, 0..8),
         to in 0..tokens.len() + 4,
     )| {
@@ -689,7 +657,7 @@ fn few_tokens_beside_experts_in_memory_give_the_references_logits() {
 
 /// On the GPU, where a chunk's earlier passes stop before the last block, a sequence taken back
 /// to a mark goes on as one that stopped there: to a mark inside a group after a detour past the
-/// window, to the earlier of two marks, and to a mark before its first token.
+/// window, and to the earlier of two marks.
 #[test]
 fn a_sequence_on_the_gpu_goes_on_from_a_mark_as_one_that_stopped_there() {
     let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
@@ -699,7 +667,7 @@ fn a_sequence_on_the_gpu_goes_on_from_a_mark_as_one_that_stopped_there() {
     let model = Model::load(tiny.gguf(), tiny.config(), gpus, readers, pass, None).unwrap();
     let tokens = tokens(&Reference::open("model.gguf"));
     let detour: Vec<TokenId> = tokens.iter().rev().copied().collect();
-    for (marks, away, to) in [(&[7][..], 9, 7), (&[4, 10], 3, 9), (&[0], 5, 3)] {
+    for (marks, away, to) in [(&[7][..], 9, 7), (&[4, 10], 3, 9)] {
         let (at, went) = detoured(&model, &tokens, marks, &detour[..away], to).unwrap();
         assert_eq!(at, marks[0], "{marks:?}");
         // The same chunks, read once.
@@ -712,9 +680,9 @@ fn a_sequence_on_the_gpu_goes_on_from_a_mark_as_one_that_stopped_there() {
     }
 }
 
-/// A sequence on the GPU cut back inside the pass it read after a mark goes on as one that read
-/// up to the cut: cuts inside a group, at a group's end and at the mark; a cut past the window
-/// leaves the sequence as it is.
+/// A sequence on the GPU cut back inside its last pass, one whose every row it gave, goes on as one
+/// that read up to the cut: cuts inside a group and at a group's end. One of more tokens than the
+/// window holds, one that gave its last row alone, and one cut at its start stay as they are.
 #[test]
 fn a_sequence_on_the_gpu_cut_inside_its_last_pass_goes_on_as_one_that_read_up_to_the_cut() {
     let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
@@ -724,29 +692,31 @@ fn a_sequence_on_the_gpu_cut_inside_its_last_pass_goes_on_as_one_that_read_up_to
     let model = Model::load(tiny.gguf(), tiny.config(), gpus, readers, pass, None).unwrap();
     let tokens = tokens(&Reference::open("model.gguf"));
     let position = |at: usize| Position(u32::try_from(at).unwrap());
-    for (at, read, to) in [(7, 4, 9), (7, 4, 8), (10, 3, 10), (5, 4, 8), (12, 2, 13)] {
+    for (at, read, to) in [(7, 4, 9), (7, 4, 8), (5, 4, 8), (12, 2, 13)] {
         let mut sequence = model.sequence();
         model.forward(&tokens[..at], &mut sequence);
-        assert!(model.mark(&mut sequence).unwrap());
-        model.forward(&tokens[at..at + read], &mut sequence);
-        let cut = model.cut(&mut sequence, position(to), &tokens[at..to]);
-        assert!(cut.unwrap(), "{at} {read} {to}");
+        model.forward_each(&tokens[at..at + read], &mut sequence);
+        assert!(
+            model.cut(&mut sequence, position(to)).unwrap(),
+            "{at} {read} {to}"
+        );
         let went = model.forward(&tokens[to..], &mut sequence);
         let chunks = [at, to - at, TOKENS - to].into_iter().filter(|c| *c > 0);
         let straight = logits(&model, &tokens, &chunks.collect::<Vec<_>>());
         let straight = bits(&straight[straight.len() - model.vocab()..]);
         assert_eq!(bits(&went), straight, "{at} {read} {to}");
     }
-    let mut sequence = model.sequence();
-    model.forward(&tokens[..7], &mut sequence);
-    model.mark(&mut sequence).unwrap();
-    model.forward(&tokens[7..13], &mut sequence);
-    assert!(
-        !model
-            .cut(&mut sequence, position(9), &tokens[7..9])
-            .unwrap()
-    );
-    assert_eq!(sequence.next(), position(13), "left as it is");
+    for (read, each, to) in [(6, true, 9), (4, false, 9), (4, true, 7)] {
+        let mut sequence = model.sequence();
+        model.forward(&tokens[..7], &mut sequence);
+        if each {
+            model.forward_each(&tokens[7..7 + read], &mut sequence);
+        } else {
+            model.forward(&tokens[7..7 + read], &mut sequence);
+        }
+        assert!(!model.cut(&mut sequence, position(to)).unwrap());
+        assert_eq!(sequence.next(), position(7 + read), "left as it is");
+    }
 }
 
 /// A sequence saved to host memory, dropped from the GPU and put back goes on from its marks as one
@@ -759,7 +729,7 @@ fn a_sequence_saved_to_the_host_goes_on_from_its_marks_as_one_that_stayed() {
     let tokens = tokens(&Reference::open("model.gguf"));
     let detour: Vec<TokenId> = tokens.iter().rev().copied().collect();
     // Saved where it stands, or past its marks after a detour.
-    let on_gpu = [(&[12][..], 0, 12), (&[0, 5, 9], 5, 6)];
+    let on_gpu = [(&[12][..], 0, 12), (&[2, 5, 9], 5, 6)];
     let on_host = [(&[4, 10][..], 3, 9)];
     let on = [(std::slice::from_ref(&gpu), &on_gpu[..]), (&[], &on_host)];
     for (gpus, cases) in on {
@@ -773,10 +743,10 @@ fn a_sequence_saved_to_the_host_goes_on_from_its_marks_as_one_that_stayed() {
             None,
         );
         let model = model.unwrap();
-        let saved = |sequence: Sequence| {
-            let saved = model.save(&sequence).unwrap();
+        let saved = |mut sequence: Sequence| {
+            let saved = sequence.save(model.gpu()).unwrap();
             drop(sequence);
-            model.restore(&saved).unwrap()
+            model.restore(saved).unwrap()
         };
         for &(marks, away, to) in cases {
             let went = detoured_through(&model, &tokens, marks, &detour[..away], to, saved);
@@ -1012,7 +982,7 @@ fn the_room_of_long_passes_holds_kept_copies_between_them() {
         let got = logits(&model, &tokens, &chunks);
         assert_close(&got, &ends(&want, &chunks), 4e-6, "few tokens a pass");
     }
-    assert_eq!(lent(), Some(LENT_AHEAD));
+    assert_eq!(lent(), Some(LENT_AHEAD.into()));
     let places = model.places(gpus);
     assert!(places.iter().flatten().all(|place| *place == Place::Gpu));
     let after = logits(&model, &long, &[long.len()]);
@@ -1024,10 +994,10 @@ fn the_room_of_long_passes_holds_kept_copies_between_them() {
     let copies = &model.on_gpu.as_ref().unwrap().copies;
     copies.lock().unwrap().lent.as_mut().unwrap().beside = 4;
     model.forward(&tokens[4..8], &mut sequence);
-    assert_eq!(lent(), Some(4 + LENT_AHEAD));
-    let saved = model.save(&sequence).unwrap();
+    assert_eq!(lent(), Some(4 + usize::from(LENT_AHEAD)));
+    let saved = sequence.save(model.gpu()).unwrap();
     copies.lock().unwrap().lent.as_mut().unwrap().beside = 7;
-    model.restore(&saved).unwrap();
+    model.restore(saved).unwrap();
     assert_eq!(lent(), None);
 }
 /// The tiny model's config, read once.

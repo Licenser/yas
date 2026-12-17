@@ -1,10 +1,11 @@
-use super::gpu::{compressed_floats, room_for};
-use super::{Attention, GpuHandoff, Handoff, Memory, key_bytes};
+use super::{Attention, GpuHandoff, Handoff, Keys, Memory, key_bytes};
 use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::fixture::{Reference, assert_close, onto};
 use crate::deepseek41::kernels::Kernels;
 use crate::deepseek41::load::Loader;
 use crate::gpu::{Bytes, Gpu};
+use crate::sequence::fixture::{MOST, Only, only};
+use crate::sequence::{Sequence, room_for};
 use crate::tokens::Position;
 use crate::weights::read_in;
 use proptest::prelude::*;
@@ -44,14 +45,14 @@ fn run(
     run_keeping(tiny, config, inputs, chunks, gpu).0
 }
 
-/// [`run`], and the memory the sequence leaves.
+/// [`run`], and the sequence it leaves.
 fn run_keeping(
     tiny: &Reference,
     config: &Config,
     inputs: &[Vec<f32>],
     chunks: &[usize],
     gpu: Option<&Gpu>,
-) -> (Run, Memory) {
+) -> (Run, Sequence<Only<Memory>>) {
     let mut layers: Vec<Attention> = (0..config.layers.len())
         .map(|l| attention(tiny, config, l))
         .collect();
@@ -62,7 +63,7 @@ fn run_keeping(
         let vectors: Vec<_> = layers.iter().map(|l| l.vectors(gpu).unwrap()).collect();
         (Kernels::new(gpu).unwrap(), vectors)
     });
-    let mut memory = Memory::new(config);
+    let mut sequence = only(Memory::new(config, false), Memory::walk);
     let mut run = Run {
         outputs: inputs.iter().map(|input| vec![0.0; input.len()]).collect(),
         picks: BTreeMap::new(),
@@ -74,15 +75,18 @@ fn run_keeping(
         let position = Position(u32::try_from(start).unwrap());
         let mut handoff = Handoff::new(tokens);
         let mut on_gpu_handoff = GpuHandoff::new(tokens);
+        let end = Position(u32::try_from(start + tokens).unwrap());
+        sequence.make_room(gpu, end).unwrap();
+        let memory = &mut sequence.parts_mut().held;
         for (layer, attention) in layers.iter().enumerate() {
             let out = &mut run.outputs[layer][span.clone()];
             let x = &inputs[layer][span.clone()];
             match &on_gpu {
-                None => attention.forward(x, position, &mut memory, &mut handoff, out),
+                None => attention.forward(x, position, memory, &mut handoff, out),
                 Some((kernels, vectors)) => {
                     let gpu = kernels.gpu;
                     let x = gpu.upload(x).unwrap();
-                    let (memory, gpu_handoff) = (&mut memory, &mut on_gpu_handoff);
+                    let gpu_handoff = &mut on_gpu_handoff;
                     let got = attention.forward_on_gpu(
                         kernels,
                         &vectors[layer],
@@ -109,9 +113,10 @@ fn run_keeping(
                 }
             }
         }
+        sequence.read_to(end);
         start += tokens;
     }
-    (run, memory)
+    (run, sequence)
 }
 
 /// The reference's attention inputs, a list per layer.
@@ -141,21 +146,44 @@ fn layers_on_the_gpu_match_the_reference() {
     assert_matches_the_reference(&run, &config, 1e-6);
 }
 
-/// The GPU keeps each compressing layer's rows of a sequence, keys then index keys, in the values
-/// `compressed_floats` counts and the room `room_for` gives them, within what `key_bytes` counts.
+/// The GPU keeps each compressing layer's rows of a sequence, keys then index keys, in the room
+/// `room_for` gives them, within what `key_bytes` counts.
 #[test]
 fn the_gpu_keeps_the_compressed_rows_counted() {
     let tiny = Reference::open("tiny.gguf");
-    let config = tiny.config();
+    let config = Config {
+        context: MOST.0 as usize,
+        ..tiny.config()
+    };
     let inputs = inputs(&config);
     let tokens = inputs[0].len() / config.dim;
-    let (_, memory) = run_keeping(&tiny, &config, &inputs, &[tokens], Some(&GPU));
-    let held = memory.gpu.as_ref().expect("keys on the GPU").held();
-    let rows: Vec<_> = held.iter().map(|&(len, room, _)| (len, room)).collect();
-    let counted = compressed_floats(&config, tokens).map(|len| (len, room_for(len)));
-    assert_eq!(rows, counted.collect::<Vec<_>>());
-    let bytes = held.iter().map(|(len, room, size)| (len + room) * size);
-    assert!(key_bytes(&config, tokens) >= Bytes(bytes.sum()));
+    let (_, mut sequence) = run_keeping(&tiny, &config, &inputs, &[tokens], Some(&GPU));
+    let room = room_for(tokens, config.context);
+    let widths = [config.attention.head_dim, config.indexer.head_dim];
+    let mut bytes = 0;
+    let layers = config
+        .layers
+        .iter()
+        .zip(&sequence.parts_mut().held.compressed);
+    for (layer, held) in layers {
+        let config::Attention::Compressed {
+            ratio,
+            compresses: true,
+            ..
+        } = layer.attention
+        else {
+            assert!(held.is_none());
+            continue;
+        };
+        let held = held.as_ref().unwrap();
+        let Keys::Floats(keys) = &held.keys else {
+            panic!("keys in f32")
+        };
+        let rows = [keys, &held.index_keys].map(|part| part.on_gpu().len());
+        assert_eq!(rows, widths.map(|width| room.div_ceil(ratio) * width));
+        bytes += rows.iter().sum::<usize>() * size_of::<f32>();
+    }
+    assert!(bytes > 0 && key_bytes(&config, tokens) >= Bytes(bytes));
 }
 
 /// A layer over handed keys, given a compressed layer's window before a token but its oldest key
@@ -173,14 +201,15 @@ fn a_layer_over_handed_keys_attends_as_the_compressed_layer_it_reads() {
     // Positions where the groups a token sees are those its predecessors completed.
     for at in [8, 10, 16] {
         let before: Vec<Vec<f32>> = inputs.iter().map(|x| x[..at * dim].to_vec()).collect();
-        let (_, memory) = run_keeping(&tiny, &config, &before, &[at], None);
+        let (_, sequence) = run_keeping(&tiny, &config, &before, &[at], None);
+        let memory = &sequence.parts().held;
         let last = Position(u32::try_from(at - 1).unwrap());
         let chosen: Vec<usize> = (picks[at * top_k..(at + 1) * top_k].iter())
             .filter_map(|p| usize::try_from(*p).ok())
             .collect();
         for layer in [2, 3] {
             let context = attention(&tiny, &config, layer)
-                .context(&memory, last, &chosen, None)
+                .context(memory, last, &chosen, None)
                 .unwrap();
             let mut handed = config.clone();
             handed.layers[layer].attention = config::Attention::Handed;

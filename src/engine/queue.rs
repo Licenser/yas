@@ -1,4 +1,4 @@
-//! The queue between the HTTP layer and the engine: jobs, and looks that wake an idle engine.
+//! The queue between the HTTP layer and the engine: jobs, and looks that wake an engine without one.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

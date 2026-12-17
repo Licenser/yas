@@ -1,5 +1,5 @@
 use super::{Chooser, Payoff, Phase, Plan, Rule, Step, Tuners};
-use crate::deepseek41::model::draft::Verify;
+use crate::drafting::{DraftCounts, Verify};
 use proptest::prelude::*;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -437,6 +437,44 @@ fn a_rule_is_tuned_or_set_by_hand() {
     let sure = Rule::Set(Verify::Sure(0.5));
     assert_eq!("sure:0.5".parse::<Rule>().unwrap(), sure);
     assert!("often".parse::<Rule>().is_err());
+}
+
+/// The tuned rule tells that drafts pay exactly where one that drafts takes less time than one that
+/// does not, once it measured both; measured anew it tells by the steps since alone, whatever the
+/// drafts saved before.
+#[test]
+fn it_tells_whether_drafts_pay_by_the_time_they_save() {
+    let machine = Machine {
+        plain: 20.0,
+        run: 6.0,
+        make: 1.0,
+        read: 2.0,
+        after: 0.0,
+        noise: 0.05,
+    };
+    let [hard, easy] = [0.05, 12.0].map(|ease| Text { ease, boast: 1.0 });
+    let chooser = Chooser::from(Rule::Tuned);
+    let Chooser::Tuned(tuners) = &chooser else {
+        panic!("the tuned rule");
+    };
+    let pays = || chooser.pays(DraftCounts::default());
+    let mut seed = 0;
+    let mut answers = |text, tokens| {
+        seed += 1;
+        let mut tuners = tuners.borrow_mut();
+        let reader = Reader::Payoff(tuners.of(Phase::Answer));
+        decode(machine, text, reader, tokens, seed);
+    };
+    assert_eq!(pays(), None);
+    answers(easy, ANSWER);
+    assert_eq!(pays(), Some(true));
+    for (text, paid) in [(hard, false), (easy, true), (hard, false)] {
+        chooser.measure_anew();
+        assert_eq!(pays(), None, "nothing measured");
+        // As few tokens as an answer that is judged may have.
+        answers(text, 64);
+        assert_eq!(pays(), Some(paid), "{text:?}");
+    }
 }
 
 /// The first steps go without the drafter, then with few and more drafts in turn, so that each cost

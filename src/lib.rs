@@ -10,6 +10,7 @@ pub mod cli;
 pub mod console;
 pub mod deepseek41;
 pub mod delta;
+pub mod drafting;
 pub mod engine;
 pub mod experts;
 #[cfg(test)]
@@ -40,6 +41,7 @@ pub mod qwen4;
 pub mod replay;
 pub mod rows;
 pub mod sampler;
+pub mod sequence;
 pub mod server;
 pub mod settings;
 pub mod stats;

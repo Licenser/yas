@@ -8,14 +8,13 @@ use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::kernels::{Kernels, Turn};
 use crate::deepseek41::rope::{GpuTables, Rope};
 use crate::deepseek41::rounding;
-use crate::gpu::{Buffer, Gpu, GpuError, Tokens};
+use crate::gpu::{Buffer, GpuError, Tokens};
 use crate::ops::rms_norm;
 use crate::rows::Norm;
+use crate::sequence::{Part, Walk};
 use crate::tokens::Position;
 use crate::weights::Weights;
-use cudarc::driver::CudaSlice;
 use std::iter;
-use std::ops::Range;
 use std::sync::OnceLock;
 
 /// The weights of one layer's compressor.
@@ -41,143 +40,6 @@ pub struct Compressor<'a> {
     norm_on_gpu: OnceLock<Buffer<f32>>,
 }
 
-/// The keys and scores of a sequence's unfinished group at one layer on a GPU, a row per token.
-#[derive(Clone, Debug)]
-pub struct GpuPending {
-    keys: Buffer<f32>,
-    scores: Buffer<f32>,
-}
-
-impl GpuPending {
-    /// A copy of the group in memory of `gpu` that outlasts passes.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot hold or copy it.
-    pub fn copy(&self, gpu: &Gpu) -> Result<Self, GpuError> {
-        let kept = |values: &Buffer<f32>| {
-            let mut kept = gpu.lasting_zeros(values.len())?;
-            gpu.copy_into(&values.slice(..), &mut kept.slice_mut(..))?;
-            Ok::<_, GpuError>(kept)
-        };
-        Ok(Self {
-            keys: kept(&self.keys)?,
-            scores: kept(&self.scores)?,
-        })
-    }
-
-    /// A copy of the group in host memory.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot copy it.
-    pub fn save(&self, gpu: &Gpu) -> Result<SavedPending, GpuError> {
-        Ok(SavedPending {
-            keys: gpu.download(&self.keys)?,
-            scores: gpu.download(&self.scores)?,
-        })
-    }
-
-    /// The group `saved` holds, in memory of `gpu` that outlasts passes.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot hold or take it.
-    pub fn restore(gpu: &Gpu, saved: &SavedPending) -> Result<Self, GpuError> {
-        let lasting = |values: &[f32]| gpu.lasting_upload(values, values.len());
-        Ok(Self {
-            keys: lasting(&saved.keys)?,
-            scores: lasting(&saved.scores)?,
-        })
-    }
-
-    /// Takes the values of `other`, a group of the same layer.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot copy them.
-    pub fn copy_from(&mut self, gpu: &Gpu, other: &Self) -> Result<(), GpuError> {
-        gpu.copy_into(&other.keys.slice(..), &mut self.keys.slice_mut(..))?;
-        gpu.copy_into(&other.scores.slice(..), &mut self.scores.slice_mut(..))
-    }
-}
-
-/// The rows of keys and scores a pass on a GPU joined to a layer's unfinished group, from the
-/// group's first position on, kept to take the group back to any position of the pass.
-#[derive(Clone, Debug)]
-pub struct GpuRecent {
-    from: Position,
-    keys: Buffer<f32>,
-    scores: Buffer<f32>,
-}
-
-impl GpuPending {
-    /// Where in `recent`, the rows a layer's last pass joined to its groups of `ratio`, the
-    /// group's rows before `to` lie, when they all do.
-    fn rows_before(
-        &self,
-        recent: Option<&GpuRecent>,
-        to: Position,
-        ratio: usize,
-    ) -> Option<Range<usize>> {
-        let (held, width) = (to.0 as usize % ratio, self.keys.len() / ratio);
-        let recent = recent?;
-        let first = (to.0 as usize - held).checked_sub(recent.from.0 as usize)?;
-        let rows = (first * width)..((first + held) * width);
-        (rows.end <= recent.keys.len()).then_some(rows)
-    }
-
-    /// Whether [`GpuPending::take_back`] can take the group back to `to` from `recent`.
-    #[must_use]
-    pub fn can_take_back(&self, recent: Option<&GpuRecent>, to: Position, ratio: usize) -> bool {
-        (to.0 as usize).is_multiple_of(ratio) || self.rows_before(recent, to, ratio).is_some()
-    }
-
-    /// Takes the group back to where it stood before `to`, from `recent`, the rows a layer's last
-    /// pass joined to its groups of `ratio`; gives whether `recent` holds the group's rows before
-    /// `to`, the group left as it is when it does not.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot copy them.
-    pub fn take_back(
-        &mut self,
-        gpu: &Gpu,
-        recent: Option<&GpuRecent>,
-        to: Position,
-        ratio: usize,
-    ) -> Result<bool, GpuError> {
-        if (to.0 as usize).is_multiple_of(ratio) {
-            return Ok(true);
-        }
-        let (Some(rows), Some(recent)) = (self.rows_before(recent, to, ratio), recent) else {
-            return Ok(false);
-        };
-        let held = 0..rows.len();
-        gpu.copy_into(
-            &recent.keys.slice(rows.clone()),
-            &mut self.keys.slice_mut(held.clone()),
-        )?;
-        gpu.copy_into(&recent.scores.slice(rows), &mut self.scores.slice_mut(held))?;
-        Ok(true)
-    }
-}
-
-/// A sequence's unfinished group at one layer on a GPU, copied to host memory.
-#[derive(Clone, Debug)]
-pub struct SavedPending {
-    keys: Vec<f32>,
-    scores: Vec<f32>,
-}
-
-impl SavedPending {
-    /// Host memory it takes.
-    #[must_use]
-    pub fn bytes(&self) -> usize {
-        (self.keys.len() + self.scores.len()) * size_of::<f32>()
-    }
-}
-
 /// The groups a chunk completes on a GPU: their latents, as the indexer reads them, and their
 /// keys, as attention reads them.
 #[derive(Debug)]
@@ -188,12 +50,11 @@ pub struct GpuGroups {
     pub first: usize,
 }
 
-/// The parts of a sequence's unfinished group at one layer, a slot per token.
-#[derive(Clone, Debug)]
+/// The keys and scores of the tokens of a sequence's unfinished group at one layer.
+#[derive(Debug)]
 pub struct Pending {
-    keys: Vec<f32>,
-    scores: Vec<f32>,
-    head_dim: usize,
+    keys: Part<f32>,
+    scores: Part<f32>,
 }
 
 /// A group's compressed key.
@@ -207,13 +68,23 @@ pub struct Compressed {
 }
 
 impl Pending {
+    /// An empty group of `ratio` tokens, whose keys are `head_dim` wide.
     #[must_use]
     pub fn new(ratio: usize, head_dim: usize) -> Self {
         Self {
-            keys: vec![0.0; ratio * head_dim],
-            scores: vec![0.0; ratio * head_dim],
-            head_dim,
+            keys: Part::group(head_dim, ratio),
+            scores: Part::group(head_dim, ratio),
         }
+    }
+
+    /// Shows its parts to `walk`, after `next` positions.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Walk::part`].
+    pub fn walk(&mut self, next: usize, walk: &mut Walk) -> Result<(), GpuError> {
+        walk.part(&mut self.keys, next)?;
+        walk.part(&mut self.scores, next)
     }
 }
 
@@ -257,22 +128,14 @@ impl<'a> Compressor<'a> {
         }
     }
 
-    /// An empty unfinished group on `gpu`.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot hold it.
-    pub fn pending_on(&self, gpu: &Gpu) -> Result<GpuPending, GpuError> {
-        let len = self.ratio as usize * self.weights.kv.rows();
-        Ok(GpuPending {
-            keys: gpu.zeros(len)?,
-            scores: gpu.zeros(len)?,
-        })
+    /// The tokens of a group.
+    #[must_use]
+    pub fn ratio(&self) -> usize {
+        self.ratio as usize
     }
 
     /// [`Compressor::compress`] for the tokens of `x` on the GPU of `kernels`; gives the groups
-    /// they complete, when they complete any, and, when `keep` asks and groups hold more than one
-    /// token, the rows they joined to the unfinished group; the groups turn by `tables`.
+    /// they complete, when they complete any; the groups turn by `tables`.
     ///
     /// # Errors
     ///
@@ -280,69 +143,40 @@ impl<'a> Compressor<'a> {
     ///
     /// # Panics
     ///
-    /// When groups of more than one token have no gate, or positions pass `u32`.
+    /// When groups of more than one token have no gate or no `pending`, or positions pass `u32`.
     pub fn compress_on_gpu(
         &self,
         kernels: &Kernels,
         x: Tokens,
         start: Position,
-        pending: &mut GpuPending,
+        pending: Option<&mut Pending>,
         tables: &mut GpuTables,
-        keep: bool,
-    ) -> Result<(Option<GpuGroups>, Option<GpuRecent>), GpuError> {
+    ) -> Result<Option<GpuGroups>, GpuError> {
         let gpu = kernels.gpu;
-        let (dim, width) = (self.weights.kv.cols(), self.weights.kv.rows());
-        let ratio = self.ratio as usize;
-        let held = start.0 as usize % ratio;
-        let rows = held + x.len() / dim;
-        let (groups, done) = (rows / ratio, rows / ratio * ratio);
-        let keys = joined(
-            gpu,
-            &pending.keys,
-            held * width,
-            self.weights.kv.apply_on_gpu(gpu, x)?,
-        )?;
-        let scores = match &self.weights.gate {
-            Some(gate) => Some(joined(
-                gpu,
-                &pending.scores,
-                held * width,
-                gate.apply_on_gpu(gpu, x)?,
-            )?),
-            None => None,
+        let (width, ratio) = (self.weights.kv.rows(), self.ratio());
+        let keys = self.weights.kv.apply_on_gpu(gpu, x)?;
+        let mut latents = if ratio == 1 {
+            keys
+        } else {
+            let pending = pending.expect("a group of more than one token");
+            let gate = (self.weights.gate.as_ref()).expect("a gate for its scores");
+            let keys = pending.keys.joined_with(gpu, start, keys)?;
+            let scores = gate.apply_on_gpu(gpu, x)?;
+            let scores = pending.scores.joined_with(gpu, start, scores)?;
+            let whole = keys.whole();
+            let latents = (!whole.is_empty()).then(|| {
+                let (keys, scores) = (keys.rows(whole.clone()), scores.rows(whole));
+                kernels.pool_groups(&keys, &scores, width, ratio)
+            });
+            let latents = latents.transpose()?;
+            keys.keep(gpu)?;
+            scores.keep(gpu)?;
+            let Some(latents) = latents else {
+                return Ok(None);
+            };
+            latents
         };
-        let left = (done * width)..(rows * width);
-        if !left.is_empty() {
-            gpu.copy_into(
-                &keys.slice(left.clone()),
-                &mut pending.keys.slice_mut(..left.len()),
-            )?;
-            if let Some(scores) = &scores {
-                gpu.copy_into(
-                    &scores.slice(left.clone()),
-                    &mut pending.scores.slice_mut(..left.len()),
-                )?;
-            }
-        }
-        let from = Position(start.0 - u32::try_from(held).expect("groups fit in u32"));
-        let recent = |keys, scores| (keep && ratio > 1).then_some(GpuRecent { from, keys, scores });
-        if groups == 0 {
-            let scores = scores.expect("a group of more than one token has scores");
-            return Ok((None, recent(keys, scores)));
-        }
-        let (mut latents, recent) = match scores {
-            Some(scores) => {
-                let latents = kernels.pool_groups(
-                    &keys.slice(..done * width),
-                    &scores.slice(..done * width),
-                    width,
-                    ratio,
-                )?;
-                (latents, recent(keys, scores))
-            }
-            None if ratio == 1 => (keys, None),
-            None => panic!("a group of more than one token has scores"),
-        };
+        let groups = latents.len() / width;
         let norm = match self.norm_on_gpu.get() {
             Some(norm) => norm,
             None => self.norm_on_gpu.get_or_init(|| {
@@ -352,18 +186,17 @@ impl<'a> Compressor<'a> {
         };
         let norm = Norm::as_host(norm, self.norm_eps);
         kernels.rows.norm_rows(&mut latents, &norm)?;
-        let first = (start.0 as usize - held) / ratio;
+        let first = start.0 as usize / ratio;
         let mut keys = gpu.suffix(&latents, 0)?;
         let start = Position(u32::try_from(first * ratio).expect("positions fit in u32"));
         let rotations = tables.spaced(gpu, &self.rope, start, self.ratio, groups)?;
         kernels.rope_rows(&mut keys, &rotations, width, self.rope_dim, Turn::Forward)?;
         kernels.fp4_rows(&mut keys, true)?;
-        let groups = GpuGroups {
+        Ok(Some(GpuGroups {
             latents,
             keys,
             first,
-        };
-        Ok((Some(groups), recent))
+        }))
     }
 
     /// The matrices the compressor multiplies with.
@@ -376,35 +209,43 @@ impl<'a> Compressor<'a> {
     ///
     /// # Panics
     ///
-    /// When `x` is not whole tokens or `pending` was made for other sizes.
+    /// When `x` is not whole tokens, or groups of more than one token have no `pending`.
     #[must_use]
-    pub fn compress(&self, x: &[f32], start: Position, pending: &mut Pending) -> Vec<Compressed> {
+    pub fn compress(
+        &self,
+        x: &[f32],
+        start: Position,
+        pending: Option<&mut Pending>,
+    ) -> Vec<Compressed> {
         let (dim, head_dim) = (self.weights.kv.cols(), self.weights.kv.rows());
         assert!(x.len().is_multiple_of(dim), "whole tokens");
-        assert_eq!(
-            pending.keys.len(),
-            self.ratio as usize * head_dim,
-            "pending sizes"
-        );
         let mut keys = vec![0.0; x.len() / dim * head_dim];
         self.weights.kv.apply(x, &mut keys);
-        // A group of one token weighs it by exactly one, whatever its score.
+        let firsts = (start.0 / self.ratio..).map(|group| Position(group * self.ratio));
+        let Some(gate) = &self.weights.gate else {
+            // A group of one token weighs it by exactly one, whatever its score.
+            let groups = keys.chunks_exact(head_dim).zip(firsts);
+            return groups.map(|(key, first)| self.finish(key, first)).collect();
+        };
         let mut scores = vec![0.0; keys.len()];
-        if let Some(gate) = &self.weights.gate {
-            gate.apply(x, &mut scores);
-        }
-        let tokens = keys
-            .chunks_exact(head_dim)
-            .zip(scores.chunks_exact(head_dim));
-        let mut compressed = Vec::new();
-        for (position, (key, score)) in (start.0..).zip(tokens) {
-            let slot = (position % self.ratio) as usize * head_dim;
-            pending.keys[slot..slot + head_dim].copy_from_slice(key);
-            pending.scores[slot..slot + head_dim].copy_from_slice(score);
-            if (position + 1).is_multiple_of(self.ratio) {
-                compressed.push(self.finish(&pending.pool(), Position(position + 1 - self.ratio)));
-            }
-        }
+        gate.apply(x, &mut scores);
+        let pending = pending.expect("a group of more than one token");
+        let tokens = x.len() / dim;
+        let joined = [(&mut pending.keys, &keys), (&mut pending.scores, &scores)];
+        let [keys, scores] = joined.map(|(part, new)| {
+            let rows = part.joined_on_host(start, tokens);
+            let held = rows.len() - new.len();
+            rows[held..].copy_from_slice(new);
+            &*rows
+        });
+        let group = self.ratio() * head_dim;
+        let groups = keys.chunks_exact(group).zip(scores.chunks_exact(group));
+        let compressed = (groups.zip(firsts))
+            .map(|((keys, scores), first)| self.finish(&pool(keys, scores, head_dim), first))
+            .collect();
+        let end = Position(start.0 + u32::try_from(tokens).expect("chunks fit in u32"));
+        pending.keys.leave_on_host(end);
+        pending.scores.leave_on_host(end);
         compressed
     }
 
@@ -420,38 +261,20 @@ impl<'a> Compressor<'a> {
     }
 }
 
-/// The first `held` floats of `pending`, then `new`, in one buffer on `gpu`.
-fn joined(
-    gpu: &Gpu,
-    pending: &CudaSlice<f32>,
-    held: usize,
-    new: Buffer<f32>,
-) -> Result<Buffer<f32>, GpuError> {
-    if held == 0 {
-        return Ok(new);
-    }
-    // SAFETY: the two copies below write each value.
-    let mut joined = unsafe { gpu.unwritten(held + new.len()) }?;
-    gpu.copy_into(&pending.slice(..held), &mut joined.slice_mut(..held))?;
-    gpu.copy_into(&new.slice(..), &mut joined.slice_mut(held..))?;
-    Ok(joined)
-}
-
-impl Pending {
-    /// Each value of the group's key: its slots' values weighed by a softmax of their scores.
-    fn pool(&self) -> Vec<f32> {
-        let slots = self.keys.len() / self.head_dim;
-        (0..self.head_dim)
-            .map(|d| {
-                let scores = || (0..slots).map(|s| self.scores[s * self.head_dim + d]);
-                let max = scores().fold(f32::NEG_INFINITY, f32::max);
-                let total: f32 = scores().map(|s| (s - max).exp()).sum();
-                let weights = scores().map(|s| (s - max).exp() / total);
-                (0..slots)
-                    .zip(weights)
-                    .map(|(s, w)| self.keys[s * self.head_dim + d] * w)
-                    .sum()
-            })
-            .collect()
-    }
+/// Each value of a group's key: its tokens' values of `keys`, each token `head_dim` of them,
+/// weighed by a softmax of their `scores`.
+fn pool(keys: &[f32], scores: &[f32], head_dim: usize) -> Vec<f32> {
+    let slots = keys.len() / head_dim;
+    (0..head_dim)
+        .map(|d| {
+            let scores = || (0..slots).map(|s| scores[s * head_dim + d]);
+            let max = scores().fold(f32::NEG_INFINITY, f32::max);
+            let total: f32 = scores().map(|s| (s - max).exp()).sum();
+            let weights = scores().map(|s| (s - max).exp() / total);
+            (0..slots)
+                .zip(weights)
+                .map(|(s, w)| keys[s * head_dim + d] * w)
+                .sum()
+        })
+        .collect()
 }

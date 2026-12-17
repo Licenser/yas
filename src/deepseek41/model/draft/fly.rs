@@ -10,9 +10,11 @@ use crate::deepseek41::config::{AttentionSizes, Config};
 use crate::deepseek41::model::Model;
 use crate::deepseek41::rope::{Rope, Rotation};
 use crate::experts::activate;
-use crate::ops::{dot, rms_norm};
+use crate::ops::{dot, rms_norm, sigmoid};
+use crate::payoff;
 use crate::tokens::{Position, TokenId};
 use crate::weights::Weights;
+use std::time::{Duration, Instant};
 
 /// Fuses the anchor's embedding with the backbone's last row into the anchor's row of a block.
 #[derive(Debug)]
@@ -95,8 +97,8 @@ struct Correcting<'c, 'a, 'm> {
 impl Correction<'_> {
     /// Picks each draft of the block whose stages gave the normed `rows`, the anchor's first, at
     /// positions from `start`, the anchor `anchor`: each from its row and the token before, over
-    /// `context`, the keys the last stage read. Each draft's chance is its softmax share, as a
-    /// logit.
+    /// `context`, the keys the last stage read, as far as a step of `plan` goes. Each draft's chance
+    /// is its softmax share, as a logit.
     ///
     /// # Panics
     ///
@@ -108,8 +110,8 @@ impl Correction<'_> {
         config: &Config,
         rows: &[f32],
         context: &[&[f32]],
-        anchor: TokenId,
-        start: Position,
+        (anchor, start): (TokenId, Position),
+        plan: payoff::Plan,
     ) -> Draft {
         let sizes = &config.attention;
         #[expect(clippy::cast_precision_loss, reason = "head widths are small")]
@@ -137,22 +139,30 @@ impl Correction<'_> {
         correcting.keys.push(key);
         let vocab = model.vocab();
         let (mut tokens, mut logits, mut confidence) = (Vec::new(), Vec::new(), Vec::new());
-        let mut previous = anchor;
+        let (mut previous, mut all) = (anchor, 1.0);
+        let mut first = None;
         for (k, row) in rows.chunks_exact(dim).enumerate().skip(1) {
             let position = Position(start.0 + u32::try_from(k).expect("blocks fit in u32"));
             let y = correcting.row(row, previous, k, position, context);
             let mut row_logits = vec![0.0; vocab];
             model.head.apply(&y, &mut row_logits);
             let best = likeliest(&row_logits);
-            confidence.push(chance(&row_logits, best));
+            let score = chance(&row_logits, best);
+            confidence.push(score);
+            all *= sigmoid(score);
             previous = TokenId(u32::try_from(best).expect("vocabularies fit in u32"));
             tokens.push(previous);
             logits.extend(row_logits);
+            first.get_or_insert_with(Instant::now);
+            if !plan.goes_on(tokens.len(), all) {
+                break;
+            }
         }
         Draft {
             tokens,
             logits: Logits::Host(logits),
             confidence,
+            further: first.map_or(Duration::ZERO, |first| first.elapsed()),
         }
     }
 }

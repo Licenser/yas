@@ -1,0 +1,451 @@
+use super::{
+    GROUP_ROOM, LEAST_GROWTH, MARKS, Part, Parts, STEP, Sequence, Walk, position, room_for,
+};
+use crate::gpu::{Bytes, Gpu, GpuError, each_architecture};
+use crate::tokens::{Position, TokenCount, TokenId};
+use half::f16;
+use proptest::collection::vec;
+use proptest::prelude::*;
+use proptest::test_runner::TestCaseError;
+
+/// Numbers of a row, positions of a window and of a group, and the most a sequence holds.
+const WIDTH: usize = 3;
+const SLOTS: usize = 20;
+const RATIO: usize = 4;
+const MOST: usize = 2000;
+
+/// One part of each kind, filled by tokens alone, so that what they hold tells which were read.
+struct Toy {
+    tokens: usize,
+    each: Part<f32>,
+    groups: Part<f16>,
+    window: Part<f32>,
+    group: Part<f16>,
+    state: Part<f32>,
+    again: Part<f32>,
+}
+
+impl Toy {
+    fn new() -> Self {
+        Self {
+            tokens: 0,
+            each: Part::rows(WIDTH, 1),
+            groups: Part::rows(1, RATIO),
+            window: Part::window(WIDTH, SLOTS),
+            group: Part::group(WIDTH, RATIO),
+            state: Part::state(2),
+            again: Part::state_read_again(2),
+        }
+    }
+}
+
+/// The notes count the tokens read.
+impl Parts for Toy {
+    type Notes = usize;
+
+    const BACK: usize = STEP;
+
+    fn notes(&self) -> &usize {
+        &self.tokens
+    }
+
+    fn notes_mut(&mut self) -> &mut usize {
+        &mut self.tokens
+    }
+
+    fn walk(&mut self, next: usize, walk: &mut Walk) -> Result<(), GpuError> {
+        walk.part(&mut self.each, next)?;
+        walk.part(&mut self.groups, next)?;
+        walk.part(&mut self.window, next)?;
+        walk.part(&mut self.group, next)?;
+        walk.part(&mut self.state, next)?;
+        walk.part(&mut self.again, next)
+    }
+}
+
+fn float(n: usize) -> f32 {
+    f32::from(u16::try_from(n).unwrap())
+}
+
+/// The row of `token` at `position`.
+fn row(token: TokenId, position: usize) -> Vec<f32> {
+    let token = token.0 as usize;
+    (0..WIDTH)
+        .map(|i| float((token * 31 + position * 7 + i) % 2000))
+        .collect()
+}
+
+/// The state after `tokens`.
+fn state(tokens: &[TokenId]) -> Vec<f32> {
+    let sum = tokens.iter().map(|token| token.0 as usize).sum::<usize>();
+    vec![float(sum % 2000), float(tokens.len())]
+}
+
+fn halves(values: &[f32]) -> Vec<f16> {
+    values.iter().copied().map(f16::from_f32).collect()
+}
+
+/// Has `sequence`, which read `before`, read `tokens` in one pass, taken back inside later where
+/// `back`.
+fn read(
+    sequence: &mut Sequence<Toy>,
+    gpu: Option<&Gpu>,
+    before: &[TokenId],
+    tokens: &[TokenId],
+    back: bool,
+) {
+    let start = before.len();
+    let all = [before, tokens].concat();
+    sequence.begin(gpu, tokens, back).unwrap();
+    let toy = sequence.parts_mut();
+    toy.tokens += tokens.len();
+    let rows: Vec<Vec<f32>> = (tokens.iter().zip(start..))
+        .map(|(token, position)| row(*token, position))
+        .collect();
+    let flat = rows.concat();
+    let first = u32::try_from(start).unwrap();
+    let done = start / RATIO..all.len() / RATIO;
+    // What a group makes of its rows, read where the part holds them joined.
+    let made = |joined: &[f16]| {
+        let sums = joined.chunks(RATIO * WIDTH);
+        sums.take(done.len())
+            .map(|rows| f16::from_f32(rows.iter().map(|v| v.to_f32()).sum::<f32>() % 2000.0))
+            .collect::<Vec<f16>>()
+    };
+    if let Some(gpu) = gpu {
+        let put = |part: &mut Part<f32>, at: usize, values: &[f32]| {
+            gpu.upload_at(values, part.on_gpu_mut(), at * WIDTH)
+                .unwrap();
+        };
+        put(&mut toy.each, start, &flat);
+        for (position, row) in (start..).zip(&rows).skip(rows.len().saturating_sub(SLOTS)) {
+            put(&mut toy.window, position % SLOTS, row);
+        }
+        let mut joined = toy
+            .group
+            .joined(gpu, Position(first), tokens.len())
+            .unwrap();
+        let (to, at) = joined.pass();
+        gpu.upload_at(&halves(&flat), to, at).unwrap();
+        let sums = made(&gpu.download_view(&joined.rows(joined.whole())).unwrap());
+        joined.keep(gpu).unwrap();
+        gpu.upload_at(&sums, toy.groups.on_gpu_mut(), done.start)
+            .unwrap();
+    } else {
+        toy.each.on_host_mut()[start * WIDTH..all.len() * WIDTH].copy_from_slice(&flat);
+        for (position, row) in (start..).zip(&rows) {
+            let span = toy.window.slot(position);
+            toy.window.on_host_mut()[span].copy_from_slice(row);
+        }
+        let joined = toy.group.joined_on_host(Position(first), tokens.len());
+        let held = joined.len() - flat.len();
+        joined[held..].copy_from_slice(&halves(&flat));
+        let sums = made(joined);
+        toy.group
+            .leave_on_host(Position(u32::try_from(all.len()).unwrap()));
+        toy.groups.on_host_mut()[done.clone()].copy_from_slice(&sums);
+    }
+    write(&mut toy.state, gpu, &state(&all));
+    write(&mut toy.again, gpu, &state(&all));
+    sequence.read_to(Position(u32::try_from(all.len()).unwrap()));
+}
+
+/// Writes `values` to the first numbers of `part`, wherever they lie.
+fn write(part: &mut Part<f32>, gpu: Option<&Gpu>, values: &[f32]) {
+    match gpu {
+        Some(gpu) => gpu.upload_at(values, part.on_gpu_mut(), 0).unwrap(),
+        None => part.on_host_mut().copy_from_slice(values),
+    }
+}
+
+/// The numbers of `part`, wherever they lie.
+fn numbers<T: super::Number>(part: &Part<T>, gpu: Option<&Gpu>) -> Vec<T> {
+    match gpu {
+        Some(gpu) => gpu.download(part.on_gpu()).unwrap(),
+        None => part.on_host().to_vec(),
+    }
+}
+
+/// Asserts that `sequence` holds what reading `tokens` leaves, in room bounded by their count.
+fn assert_holds(
+    sequence: &Sequence<Toy>,
+    gpu: Option<&Gpu>,
+    tokens: &[TokenId],
+) -> Result<(), TestCaseError> {
+    prop_assert_eq!(sequence.next().0 as usize, tokens.len());
+    let toy = sequence.parts();
+    prop_assert_eq!(toy.tokens, tokens.len());
+    if tokens.is_empty() {
+        return Ok(());
+    }
+    let all: Vec<Vec<f32>> = (tokens.iter().zip(0..))
+        .map(|(token, position)| row(*token, position))
+        .collect();
+    let len = all.len();
+    prop_assert_eq!(&numbers(&toy.each, gpu)[..len * WIDTH], &all.concat()[..]);
+    let sums: Vec<f16> = (all.as_chunks::<RATIO>().0.iter())
+        .map(|rows| f16::from_f32(rows.concat().iter().sum::<f32>() % 2000.0))
+        .collect();
+    prop_assert_eq!(&numbers(&toy.groups, gpu)[..len / RATIO], &sums[..]);
+    let window = numbers(&toy.window, gpu);
+    let held: Vec<f32> = (toy.window.held_slots(len - 1))
+        .flat_map(|slot| window[slot].to_vec())
+        .collect();
+    prop_assert_eq!(held, all[len.saturating_sub(SLOTS)..].concat());
+    let group = numbers(&toy.group, gpu);
+    prop_assert_eq!(
+        &group[toy.group.held(len, true)],
+        &halves(&all[len - len % RATIO..].concat())[..]
+    );
+    prop_assert_eq!(numbers(&toy.state, gpu), state(tokens));
+    prop_assert_eq!(numbers(&toy.again, gpu), state(tokens));
+    // Rows take room for a quarter more than the most tokens held, the others a fixed amount.
+    prop_assert!(numbers(&toy.group, gpu).len() <= (RATIO + GROUP_ROOM) * WIDTH);
+    prop_assert!(numbers(&toy.each, gpu).len() <= room_for(MOST, MOST) * WIDTH);
+    Ok(())
+}
+
+/// What happens to a conversation between its passes and in them.
+#[derive(Clone, Debug)]
+enum Event {
+    /// A pass over so many tokens.
+    Read(usize),
+    /// A pass of a step, taken back after this share of its tokens.
+    Step(usize, f64),
+    Mark,
+    /// Back to the last mark at or before this share of the tokens read.
+    Rewind(f64),
+    /// So many parts of its copy in host memory brought up to date.
+    Copy(usize),
+    /// To host memory and back.
+    Away,
+}
+
+fn event() -> impl Strategy<Value = Event> {
+    prop_oneof![
+        3 => prop_oneof![Just(1), 2_usize..9, 60_usize..160].prop_map(Event::Read),
+        3 => (2..=STEP, 0.0..1.0).prop_map(|(tokens, kept)| Event::Step(tokens, kept)),
+        2 => Just(Event::Mark),
+        1 => (0.0..1.2).prop_map(Event::Rewind),
+        2 => (0_usize..12).prop_map(Event::Copy),
+        1 => Just(Event::Away),
+    ]
+}
+
+/// The position `share` of the way to `end`.
+fn at(end: usize, share: f64) -> usize {
+    (0..=2 * end)
+        .take_while(|at| {
+            f64::from(u32::try_from(*at).unwrap()) <= share * f64::from(u32::try_from(end).unwrap())
+        })
+        .last()
+        .unwrap_or(0)
+}
+
+/// Runs `events` on a sequence on `gpu`, or in host memory, asserting after each that it holds what
+/// a sequence that read only the tokens left to it would.
+fn lives(events: &[Event], gpu: Option<&Gpu>) -> Result<(), TestCaseError> {
+    let fresh = || Sequence::new(Toy::new(), TokenCount(u32::try_from(MOST).unwrap()));
+    let mut sequence = fresh();
+    let (mut tokens, mut marks, mut ids) = (Vec::new(), Vec::<usize>::new(), (0..).map(TokenId));
+    for event in events {
+        match *event {
+            Event::Read(count) => {
+                let new: Vec<TokenId> = ids.by_ref().take(count).collect();
+                read(&mut sequence, gpu, &tokens, &new, false);
+                let start = Position(u32::try_from(tokens.len()).unwrap());
+                tokens.extend(new);
+                prop_assert_eq!(
+                    sequence.cut(gpu, start).unwrap(),
+                    None,
+                    "nothing kept for it"
+                );
+            }
+            Event::Step(count, kept) => {
+                let new: Vec<TokenId> = ids.by_ref().take(count).collect();
+                read(&mut sequence, gpu, &tokens, &new, true);
+                let kept = at(count, kept).clamp(1, count - 1);
+                let to = Position(u32::try_from(tokens.len() + kept).unwrap());
+                let left = sequence.cut(gpu, to).unwrap();
+                prop_assert_eq!(left.as_deref(), Some(&new[..kept]), "the tokens kept");
+                // What each pass replaces goes back by the model's own means, or from before it.
+                let toy = sequence.parts_mut();
+                prop_assert_eq!(numbers(&toy.again, gpu), state(&tokens));
+                tokens.extend(&new[..kept]);
+                toy.tokens += kept;
+                write(&mut toy.state, gpu, &state(&tokens));
+                write(&mut toy.again, gpu, &state(&tokens));
+            }
+            Event::Mark => {
+                let new = marks.last().copied().unwrap_or(0) != tokens.len();
+                prop_assert_eq!(sequence.mark(gpu).unwrap(), new, "one mark a position");
+                if new {
+                    marks.push(tokens.len());
+                    marks.drain(..marks.len().saturating_sub(MARKS));
+                }
+            }
+            Event::Rewind(share) => {
+                let to = at(tokens.len(), share);
+                let back = marks.iter().copied().rfind(|mark| *mark <= to);
+                let got = sequence.rewind(gpu, Position(u32::try_from(to).unwrap()));
+                prop_assert_eq!(got.unwrap().map(|at| at.0 as usize), back);
+                if let Some(back) = back {
+                    tokens.truncate(back);
+                    marks.retain(|mark| *mark <= back);
+                }
+            }
+            Event::Copy(parts) => {
+                let more = (0..parts).all(|_| sequence.save_part(gpu).unwrap());
+                prop_assert!(parts == 0 || sequence.saving(), "under way or done");
+                if !more {
+                    prop_assert_eq!(sequence.copied(), sequence.copy_bytes());
+                }
+            }
+            Event::Away => {
+                let bytes = sequence.copy_bytes();
+                let saved = sequence.save(gpu).unwrap();
+                prop_assert_eq!(saved.marks(), sequence.marks());
+                prop_assert_eq!(saved.bytes(), bytes);
+                sequence = fresh();
+                sequence.load(gpu, saved).unwrap();
+            }
+        }
+        let positions = sequence.marks().into_iter().map(|at| at.0 as usize);
+        prop_assert_eq!(positions.collect::<Vec<_>>(), marks.clone());
+        assert_holds(&sequence, gpu, &tokens)?;
+    }
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    /// Whatever passes a sequence reads, takes back, marks, goes back over or spends in host memory,
+    /// it holds what one that read the tokens left to it would.
+    #[test]
+    fn a_sequence_holds_what_its_tokens_leave(events in vec(event(), 1..12)) {
+        lives(&events, None)?;
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(12))]
+
+    /// The same on a GPU of each architecture.
+    #[test]
+    fn a_sequence_on_a_gpu_holds_what_its_tokens_leave(events in vec(event(), 1..12)) {
+        for gpu in each_architecture() {
+            lives(&events, Some(gpu))?;
+        }
+    }
+
+    /// Rows get a quarter more room than they must hold, or so many positions more where that is
+    /// less, but no more than a sequence holds at most; so growing copies each row a few times.
+    #[test]
+    fn rows_grow_by_a_share_within_the_most(positions in 0_usize..100_000, most in 0_usize..100_000) {
+        let room = room_for(positions, most);
+        prop_assert!(room >= positions);
+        prop_assert!(room <= (positions + (positions / 4).max(LEAST_GROWTH)));
+        prop_assert!(room <= most.max(positions));
+        prop_assert!(room == most.max(positions) || room >= positions + positions / 4);
+    }
+}
+
+proptest! {
+    /// A sequence says that it needs all that its rows come to when they grow to hold what it is to
+    /// read, in one pass or in several; nothing for a step that it has room for; and of what a pass
+    /// takes with its states and marks, only what it does not hold yet.
+    #[test]
+    fn it_needs_the_rows_it_grows_to(
+        held in 1_usize..400,
+        more in 1_usize..MOST - 400,
+        pass in 1_usize..300,
+        takes in 0_usize..10_000,
+    ) {
+        let mut sequence = Sequence::new(Toy::new(), TokenCount(MOST.try_into().unwrap()));
+        let tokens: Vec<TokenId> = (0..).map(TokenId).take(held).collect();
+        read(&mut sequence, None, &[], &tokens, false);
+        let (room, before) = (sequence.room(), sequence.bytes().0);
+        let rows = |sequence: &Sequence<Toy>| {
+            let toy = sequence.parts();
+            [size_of_val(toy.each.on_host()), size_of_val(toy.groups.on_host())]
+        };
+        let reads = position(held)..position(held + more);
+        let needs = sequence.needs(&reads, Bytes(0), more > pass).0;
+        let with = sequence.needs(&reads, Bytes(takes), more > pass).0;
+        let beside = before - rows(&sequence).iter().sum::<usize>();
+        if needs == 0 && more <= STEP {
+            prop_assert_eq!(with, 0);
+        } else {
+            prop_assert_eq!(with, needs + takes.saturating_sub(beside));
+        }
+        let mut grown = [0; 2];
+        for end in (held..held + more).step_by(pass).skip(1).chain([held + more]) {
+            let from = rows(&sequence);
+            sequence.make_room(None, position(end)).unwrap();
+            for ((grown, from), to) in grown.iter_mut().zip(from).zip(rows(&sequence)) {
+                if to > from {
+                    // Rows lie beside those they grow from, the first of which it held before.
+                    *grown = to + if *grown > 0 { from } else { 0 };
+                }
+            }
+        }
+        prop_assert!(needs >= grown.iter().sum(), "{needs} bytes for {grown:?}");
+        prop_assert!(needs == 0 || sequence.room() > room || held + more + STEP > room);
+    }
+}
+
+/// A copy made after another takes the rows that the first holds as they are there, up to where the
+/// sequence went back since, and copies the others.
+#[test]
+fn a_later_copy_copies_the_rows_added_since() {
+    let mut sequence = Sequence::new(Toy::new(), TokenCount(1 << 20));
+    let tokens: Vec<TokenId> = (0..40).map(TokenId).collect();
+    read(&mut sequence, None, &[], &tokens[..10], false);
+    sequence.mark(None).unwrap();
+    read(&mut sequence, None, &tokens[..10], &tokens[10..30], false);
+    while sequence.save_part(None).unwrap() {}
+    assert_eq!(
+        sequence.rewind(None, Position(12)).unwrap(),
+        Some(Position(10))
+    );
+    read(&mut sequence, None, &tokens[..10], &tokens[20..40], false);
+    // What another copy of the first rows would show.
+    let each = &sequence.parts().each;
+    let row = |position: usize| each.span(position, WIDTH);
+    let (same, added, held) = (row(9), row(10), each.on_host().to_vec());
+    for span in [&same, &added] {
+        sequence.parts_mut().each.on_host_mut()[span.clone()].fill(-1.0);
+    }
+    let saved = sequence.save(None).unwrap();
+    let mut back = Sequence::new(Toy::new(), TokenCount(1 << 20));
+    back.load(None, saved).unwrap();
+    let copied = back.parts().each.on_host();
+    assert_eq!(copied[same.clone()], held[same], "as in the first copy");
+    assert_eq!(copied[added], [-1.0; WIDTH], "copied with the second");
+}
+
+/// A sequence's marks take as much memory however often it marks, and what is gone with a sequence's
+/// tokens is counted no more.
+#[test]
+fn the_bytes_count_the_parts_and_marks() {
+    let mut sequence = Sequence::new(Toy::new(), TokenCount(1 << 20));
+    assert_eq!(sequence.bytes().0, 0, "nothing before the first pass");
+    let tokens: Vec<TokenId> = (0..40).map(TokenId).collect();
+    read(&mut sequence, None, &[], &tokens, false);
+    let rows = room_for(tokens.len(), 1 << 20);
+    let halves = (rows.div_ceil(RATIO) + (RATIO + GROUP_ROOM) * WIDTH) * size_of::<f16>();
+    let floats = (rows * WIDTH + SLOTS * WIDTH + 2 * 2) * size_of::<f32>();
+    assert_eq!(sequence.bytes().0, halves + floats);
+    sequence.mark(None).unwrap();
+    // The window and the states; the group ends with the tokens, and rows stay where they are.
+    let mark = (SLOTS * WIDTH + 2 * 2) * size_of::<f32>();
+    assert_eq!(sequence.bytes().0, halves + floats + mark);
+    let saved = sequence.save(None).unwrap();
+    let held = (tokens.len() * WIDTH) * size_of::<f32>() + tokens.len() / RATIO * size_of::<f16>();
+    assert_eq!(
+        saved.bytes().0,
+        held + 2 * mark,
+        "what it holds, without room"
+    );
+}

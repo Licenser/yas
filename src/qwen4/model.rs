@@ -4,7 +4,9 @@
 #[cfg(test)]
 mod tests;
 
-use crate::delta::{Delta, DeltaState, DeltaSteps, DeltaWeights, SavedDelta};
+use crate::delta::{Delta, DeltaState, DeltaSteps, DeltaWeights};
+use crate::drafting::behind::Behind;
+use crate::drafting::head_ids::HeadIds;
 use crate::experts::placement::{Cut, placement, plan_dense, plan_experts};
 use crate::experts::profile::Profile;
 use crate::experts::{self, Expert, ExpertId, PlaceId};
@@ -17,22 +19,23 @@ use crate::index::{Exact, IndexHeads, Seen};
 use crate::lookup::{self, Lookup};
 use crate::matrix::Matrix;
 use crate::ngram::{Before, HashTables, Hashes, Lookback, NgramHash, NgramRules};
+use crate::payoff;
 use crate::products::{self, Written};
-use crate::qwen4::behind::Behind;
 use crate::qwen4::config::{Config, ConfigError, Mixer};
-use crate::qwen4::head_ids::HeadIds;
 use crate::qwen4::kernels::{
     HeadsIn, Kernels, Mask, MoeParts, PERSIST_TOKENS, Picks, Prepare, Route, RoutedRead,
 };
 use crate::qwen4::moe::{FEW, Held, Moe, Output, Picked, Routed};
 use crate::rows::{Likeliest, Match, Ngrams, Norm, Squares};
+use crate::sequence::{self, Part, Parts, Walk};
 use crate::tensors::{TensorError, Tensors};
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
 use crate::weights::plan::{Plan, Planned, ReadError, Readers};
-use cudarc::driver::{CudaSlice, CudaView, DeviceRepr, ValidAsZeroBits};
+use cudarc::driver::{CudaSlice, CudaView};
 use half::f16;
 use std::mem;
+use std::ops::Range;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -124,24 +127,22 @@ struct Next<'a> {
     head: Hyper<'a>,
 }
 
-/// A sequence's part of the next-token layer: its attention rows, what it has yet to read, and the
-/// trunk's rows of streams that keeps, from the first in room for [`KEPT`].
+/// A sequence's part of the next-token layer.
 struct NextState {
     layer: LayerState,
-    behind: Behind,
-    kept: Buffer<f32>,
-    /// The ids a draft's head reads.
-    ids: HeadIds,
-    /// The output's rows of the ids read past the first, gathered when a draft asks after a
-    /// change.
-    head: Option<GpuMatrix>,
+    /// The trunk's rows of streams that the layer has yet to read, from the first in room for
+    /// [`KEPT`].
+    kept: Part<f32>,
+    /// The ids a draft's head reads past the first, and the output's rows of them, gathered when a
+    /// draft asks after a change.
+    head: Option<(HeadIds, GpuMatrix)>,
 }
 
 /// The ids a draft's head reads besides those its sequence has read: the vocabulary's first.
 const FIRST_IDS: usize = 32_768;
 
-/// The trunk's rows of streams a sequence keeps for the next-token layer at most: what a pass of a
-/// few tokens leaves before the layer catches up.
+/// The trunk's rows of streams a sequence keeps for the next-token layer at most: fewer than a few
+/// tokens' before the layer catches up, the one before them, and those of a pass of a few.
 const KEPT: usize = 2 * FEW;
 
 /// The per-layer embedding: the projections of the looked-up rows to keys and values, the norms of
@@ -168,8 +169,6 @@ pub struct Model<'a> {
     config: Config,
     /// The most tokens a sequence holds: as many as the GPU has room for the rows of.
     context: TokenCount,
-    /// GPU memory the sequences' attention rows take at the most.
-    rows: Bytes,
     gpu: &'a Gpu,
     kernels: Kernels<'a>,
     delta: Delta<'a>,
@@ -196,162 +195,108 @@ enum LayerState {
     Attention(Rows),
 }
 
-/// An attention layer's rows: the keys and values of every position so far, rows of the key heads;
-/// each position's index key, and the pooled key of each whole block of them.
+/// An attention layer's rows: the keys and values of each position, rows of the key heads; the pooled
+/// index key of each whole block of positions, and the index keys of the unfinished one.
 struct Rows {
-    keys: Buffer<f16>,
-    values: Buffer<f16>,
-    index_keys: Buffer<f16>,
-    blocks: Buffer<f32>,
+    keys: Part<f16>,
+    values: Part<f16>,
+    index_keys: Part<f16>,
+    blocks: Part<f32>,
 }
 
-/// What a sequence carries from token to token.
-pub struct Sequence {
-    position: usize,
-    /// Rows the attention layers' keys and values have room for.
-    room: usize,
-    /// Each layer's state, from the sequence's first pass on.
-    layers: Vec<LayerState>,
-    /// The per-layer embedding's last normed rows, oldest first, from the first pass on.
-    history: Option<Buffer<f32>>,
-    lookback: Lookback,
-    /// Where it can go back to, earliest first.
-    marks: Vec<Mark>,
-    /// The next-token layer's part, from the first pass on where the model has the layer.
-    next: Option<Box<NextState>>,
-    /// What the last pass keeps to be taken back, where it was a few tokens whose every row was
-    /// read.
-    undo: Option<Box<Undo>>,
-    /// Each layer's room for the steps of such a pass, for its delta net.
-    steps: Vec<Option<DeltaSteps>>,
-}
-
-impl Sequence {
-    /// The position of the token it reads next.
-    #[must_use]
-    pub fn next(&self) -> Position {
-        position(self.position)
+impl LayerState {
+    /// The state of a layer of `mixer` in a model of `config`, before the first token.
+    fn new(config: &Config, delta: &Delta, mixer: Mixer) -> Self {
+        let (a, i) = (&config.attention, &config.indexer);
+        let heads = || Part::rows(a.kv_heads * a.head_dim, 1);
+        match mixer {
+            Mixer::Delta => Self::Delta(delta.state()),
+            Mixer::Attention => Self::Attention(Rows {
+                keys: heads(),
+                values: heads(),
+                index_keys: Part::group(i.head_dim, i.ratio),
+                blocks: Part::rows(i.head_dim, i.ratio),
+            }),
+        }
     }
 
-    /// The positions the next-token layer may hold rows of: it reads a token ahead of the trunk
-    /// where it has room.
-    fn ahead(&self) -> usize {
-        (self.position + 1).min(self.room)
-    }
-}
-
-/// What a pass of a few tokens keeps so that it can be taken back after its first token.
-struct Undo {
-    start: usize,
-    tokens: Vec<TokenId>,
-    lookback: Lookback,
-    history: Buffer<f32>,
-    normed: Option<Buffer<f32>>,
-}
-
-/// How many marks a sequence keeps: its latest, those of a few prompts with a mark in front of a
-/// user turn each.
-pub const MARKS: usize = 6;
-
-/// What a sequence held between two passes, `at` the position of its next token. The attention
-/// layers' rows up to there stay as they are, so a mark holds the rest of its state.
-struct Mark {
-    at: Position,
-    deltas: Vec<DeltaState>,
-    history: Buffer<f32>,
-    lookback: Lookback,
-    next: Option<(Behind, Buffer<f32>)>,
-}
-
-/// A sequence in host memory, with its marks: the attention layers' rows up to its position, the
-/// next-token layer's part, and the state it and each mark keep.
-pub struct Saved {
-    position: usize,
-    layers: Vec<SavedLayer>,
-    history: Vec<f32>,
-    lookback: Lookback,
-    marks: Vec<SavedMark>,
-    next: Option<Box<SavedNext>>,
-}
-
-/// A layer's part of a saved sequence.
-enum SavedLayer {
-    Delta(SavedDelta),
-    Attention {
-        keys: Vec<f16>,
-        values: Vec<f16>,
-        index_keys: Vec<f16>,
-        blocks: Vec<f32>,
-    },
-}
-
-impl SavedLayer {
-    /// Host memory it takes.
-    fn bytes(&self) -> usize {
+    /// Shows its parts to `walk`, after the layer read `at` tokens.
+    fn walk(&mut self, at: usize, walk: &mut Walk) -> Result<(), GpuError> {
         match self {
-            Self::Delta(state) => state.bytes().0,
-            Self::Attention {
-                keys,
-                values,
-                index_keys,
-                blocks,
-            } => {
-                let halves = keys.len() + values.len() + index_keys.len();
-                halves * size_of::<f16>() + blocks.len() * size_of::<f32>()
+            Self::Delta(state) => state.walk(at, walk),
+            Self::Attention(rows) => {
+                walk.part(&mut rows.keys, at)?;
+                walk.part(&mut rows.values, at)?;
+                walk.part(&mut rows.index_keys, at)?;
+                walk.part(&mut rows.blocks, at)
             }
         }
     }
 }
 
-/// A mark of a saved sequence.
-struct SavedMark {
-    at: Position,
-    deltas: Vec<SavedDelta>,
-    history: Vec<f32>,
+/// What a conversation remembers on the GPU and beside it.
+pub struct Remembered {
+    layers: Vec<LayerState>,
+    /// The per-layer embedding's last normed rows, oldest first.
+    history: Part<f32>,
+    /// The normed rows that the last pass added to them, where it can be taken back.
+    normed: Option<Buffer<f32>>,
+    /// Each layer's room for the steps of such a pass, for its delta net.
+    steps: Vec<Option<DeltaSteps>>,
+    /// The next-token layer's part, where the model has the layer.
+    next: Option<Box<NextState>>,
+    notes: Notes,
+}
+
+/// What a conversation remembers in host memory alone.
+#[derive(Clone, Debug)]
+pub struct Notes {
     lookback: Lookback,
-    next: Option<(Behind, Vec<f32>)>,
-}
-
-impl SavedMark {
-    /// Host memory it takes.
-    fn bytes(&self) -> usize {
-        let deltas = self.deltas.iter().map(|delta| delta.bytes().0);
-        let kept = self.next.as_ref().map_or(0, |(_, kept)| kept.len());
-        deltas.sum::<usize>() + (self.history.len() + kept) * size_of::<f32>()
-    }
-}
-
-/// The next-token layer's part of a saved sequence.
-struct SavedNext {
-    layer: SavedLayer,
-    /// The positions its layer holds rows of, the one it read ahead of the trunk among them.
-    rows: usize,
+    /// What the next-token layer has yet to read.
     behind: Behind,
-    kept: Vec<f32>,
+    /// The ids that a draft's head reads.
     ids: HeadIds,
 }
 
-impl Saved {
-    /// Where the sequence can go back to, earliest first.
-    #[must_use]
-    pub fn marks(&self) -> Vec<Position> {
-        self.marks.iter().map(|mark| mark.at).collect()
+impl Parts for Remembered {
+    type Notes = Notes;
+
+    const BACK: usize = FEW;
+
+    fn notes(&self) -> &Notes {
+        &self.notes
     }
 
-    /// Host memory it takes.
-    #[must_use]
-    pub fn bytes(&self) -> Bytes {
-        let layers = self.layers.iter().map(SavedLayer::bytes);
-        let marks = self.marks.iter().map(SavedMark::bytes);
-        let history = self.history.len() * size_of::<f32>();
-        let next = (self.next.as_ref()).map_or(0, |next| {
-            next.layer.bytes() + next.kept.len() * size_of::<f32>()
-        });
-        Bytes(layers.sum::<usize>() + history + marks.sum::<usize>() + next)
+    fn notes_mut(&mut self) -> &mut Notes {
+        &mut self.notes
+    }
+
+    fn walk(&mut self, next: usize, walk: &mut Walk) -> Result<(), GpuError> {
+        for layer in &mut self.layers {
+            layer.walk(next, walk)?;
+        }
+        walk.part(&mut self.history, next)?;
+        if let Some(state) = &mut self.next {
+            state.layer.walk(self.notes.behind.read(), walk)?;
+            walk.part(&mut state.kept, next)?;
+        }
+        Ok(())
+    }
+
+    fn beside(&self) -> Bytes {
+        let steps = self.steps.iter().flatten().map(|steps| steps.bytes().0);
+        let head = self.next.as_ref().and_then(|next| next.head.as_ref());
+        let head = head.map_or(0, |(_, rows)| rows.bytes().len());
+        Bytes(steps.sum::<usize>() + head)
     }
 }
 
-/// The table the tokens' n-grams look up rows in.
+/// What a conversation carries from pass to pass.
+pub type Sequence = sequence::Sequence<Remembered>;
+
+/// A conversation in host memory.
+pub type Saved = sequence::Saved<Notes>;
+
 const TABLE: &str = "per_layer_token_embd.weight";
 
 /// The matrix of `weights`, still in the files.
@@ -465,7 +410,6 @@ impl<'a> Model<'a> {
             next,
             gpu,
             context: TokenCount(0),
-            rows: Bytes(0),
             ones: gpu.upload(&vec![1.0_f32; PASS * config.indexer.heads])?,
             graphs: Mutex::new(
                 (0..FEW)
@@ -475,8 +419,8 @@ impl<'a> Model<'a> {
             config,
         };
         model.place(gguf, &experts, profile, most)?;
-        model.rows = Bytes(gpu.free()?.0.saturating_sub(RESERVE.0));
-        model.context = (model.config).context_within(model.rows, model.next.is_some());
+        let rows = Bytes(gpu.free()?.0.saturating_sub(RESERVE.0));
+        model.context = (model.config).context_within(rows, model.next.is_some());
         gpu::tell_general(model.general());
         if model.config.unused > 0 {
             let layers = model.config.unused;
@@ -878,17 +822,34 @@ impl<'a> Model<'a> {
     /// A sequence that holds no tokens yet.
     #[must_use]
     pub fn sequence(&self) -> Sequence {
-        Sequence {
-            position: 0,
-            room: 0,
-            layers: Vec::new(),
-            history: None,
-            lookback: Lookback::default(),
-            marks: Vec::new(),
-            next: None,
-            undo: None,
+        let config = &self.config;
+        let width = config.hyper.copies * config.dim;
+        let state = |mixer: &Mixer| LayerState::new(config, &self.delta, *mixer);
+        let next = config.next.as_ref().filter(|_| self.next.is_some());
+        let held = Remembered {
+            layers: config.layers.iter().map(state).collect(),
+            history: Part::state_read_again(self.history_len()),
+            normed: None,
             steps: Vec::new(),
-        }
+            next: next.map(|mixer| {
+                Box::new(NextState {
+                    layer: state(mixer),
+                    kept: Part::state(KEPT * width),
+                    head: None,
+                })
+            }),
+            notes: Notes {
+                lookback: Lookback::default(),
+                behind: Behind::default(),
+                ids: HeadIds::new(FIRST_IDS),
+            },
+        };
+        Sequence::new(held, self.context)
+    }
+
+    /// The GPU that runs it.
+    pub(crate) const fn gpu(&self) -> &Gpu {
+        self.gpu
     }
 
     /// Whether it has the next-token layer, which drafts the token after the next.
@@ -897,343 +858,35 @@ impl<'a> Model<'a> {
         self.next.is_some()
     }
 
-    /// Gives a sequence the GPU state of its first pass.
-    fn ready(&self, sequence: &mut Sequence) -> Result<(), GpuError> {
-        if sequence.history.is_some() {
-            return Ok(());
-        }
-        let state = |mixer: &Mixer| match mixer {
-            Mixer::Delta => Ok(LayerState::Delta(self.delta.state()?)),
-            Mixer::Attention => Ok(LayerState::Attention(Rows {
-                keys: self.gpu.lasting_zeros(0)?,
-                values: self.gpu.lasting_zeros(0)?,
-                index_keys: self.gpu.lasting_zeros(0)?,
-                blocks: self.gpu.lasting_zeros(0)?,
-            })),
-        };
-        let layers = (self.config.layers.iter())
-            .map(state)
-            .collect::<Result<_, GpuError>>()?;
-        sequence.layers = layers;
-        sequence.history = Some(self.gpu.lasting_zeros(self.history_len())?);
-        if self.next.is_some() {
-            let mixer = self
-                .config
-                .next
-                .expect("a model with the layer states its mixer");
-            let width = self.config.hyper.copies * self.config.dim;
-            sequence.next = Some(Box::new(NextState {
-                layer: state(&mixer)?,
-                behind: Behind::default(),
-                kept: self.gpu.lasting_zeros(KEPT * width)?,
-                ids: HeadIds::new(FIRST_IDS),
-                head: None,
-            }));
-        }
-        Ok(())
-    }
-
     /// Floats of the per-layer embedding's history.
     fn history_len(&self) -> usize {
         let p = &self.config.ple;
         (p.taps - 1) * p.ngram * self.config.hyper.copies * self.config.dim
     }
 
-    /// The delta layers' states of a readied sequence, in layer order.
-    fn deltas(layers: &mut [LayerState]) -> impl Iterator<Item = &mut DeltaState> {
-        layers.iter_mut().filter_map(|state| match state {
-            LayerState::Delta(state) => Some(state),
-            LayerState::Attention(_) => None,
-        })
-    }
-
-    /// Where `sequence` can go back to, earliest first.
-    #[must_use]
-    pub fn marks(&self, sequence: &Sequence) -> Vec<Position> {
-        sequence.marks.iter().map(|mark| mark.at).collect()
-    }
-
-    /// GPU memory `sequence` holds at the most: its attention rows, the state it, each of its marks
-    /// and each step of its last pass of a few tokens keep, and the rows its drafts' head gathered.
-    #[must_use]
-    pub fn holds(&self, sequence: &Sequence) -> Bytes {
-        if sequence.history.is_none() {
-            return Bytes(0);
-        }
-        let rows = sequence.room * self.config.row_bytes(self.next.is_some()).0;
-        let steps = (sequence.steps.iter().flatten())
-            .map(|steps| steps.room().saturating_sub(1))
-            .max();
-        let states = 1 + sequence.marks.len() + steps.unwrap_or(0);
-        let head = (sequence.next.as_ref())
-            .and_then(|next| next.head.as_ref())
-            .map_or(0, |head| head.bytes().len());
-        Bytes(rows + states * self.state_bytes().0 + head)
-    }
-
-    /// GPU memory other sequences may hold while `sequence` reads up to `tokens` tokens and the
-    /// drafts after them: the room for rows less the rows it takes, those it grows from beside
-    /// those it grows to.
-    #[must_use]
-    pub fn room(&self, sequence: &Sequence, tokens: TokenCount) -> Bytes {
-        let drafts = self.next.as_ref().map_or(0, |_| FEW - 1);
-        let rows = (tokens.0 as usize + drafts).min(self.context.0 as usize);
-        let taken = if rows <= sequence.room {
-            sequence.room
-        } else {
-            sequence.room + self.grown(rows)
-        };
-        let row = self.config.row_bytes(self.next.is_some()).0;
-        Bytes((self.rows.0).saturating_sub(taken * row))
-    }
-
-    /// The start of a copy of `sequence` in host memory, with its marks, whose parts
-    /// [`Model::save_part`] copies.
+    /// GPU memory lacking for `sequence` to read the positions `reads`, asked of the GPU.
     ///
     /// # Errors
     ///
-    /// [`GpuError::Driver`] when the GPU cannot copy it.
-    pub(crate) fn saving(&self, sequence: &Sequence) -> Result<Saved, GpuError> {
-        let history = (sequence.history.as_ref()).map(|history| self.gpu.download(history));
-        Ok(Saved {
-            position: sequence.position,
-            layers: Vec::new(),
-            history: history.transpose()?.unwrap_or_default(),
-            lookback: sequence.lookback.clone(),
-            marks: Vec::new(),
-            next: None,
-        })
-    }
-
-    /// Copies the first part of `sequence` that `saved` lacks, a layer's state or a mark, and gives
-    /// whether it lacked one.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot copy it.
-    pub(crate) fn save_part(
+    /// [`GpuError::Driver`] when the GPU cannot tell.
+    pub fn lacks(
         &self,
-        sequence: &Sequence,
-        saved: &mut Saved,
-    ) -> Result<bool, GpuError> {
-        if let Some(layer) = sequence.layers.get(saved.layers.len()) {
-            saved
-                .layers
-                .push(self.save_layer(layer, sequence.position)?);
-        } else if let Some(mark) = sequence.marks.get(saved.marks.len()) {
-            saved.marks.push(self.save_mark(mark)?);
-        } else if let (Some(next), None) = (&sequence.next, &saved.next) {
-            saved.next = Some(Box::new(self.save_next(next, sequence.ahead())?));
-        } else {
-            return Ok(false);
-        }
-        Ok(true)
+        sequence: &mut Sequence,
+        reads: &Range<Position>,
+    ) -> Result<Bytes, GpuError> {
+        let again = (reads.end.0 - reads.start.0) as usize > PASS;
+        self.gpu.lacks(sequence.needs(reads, RESERVE, again))
     }
 
-    /// The sequence `saved` holds, on the GPU, its rows with room to grow as a read would leave
-    /// them.
+    /// The sequence `saved` holds, on the GPU; `saved` stays its copy in host memory.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot hold or take it.
-    pub fn restore(&self, saved: &Saved) -> Result<Sequence, GpuError> {
+    pub fn restore(&self, saved: Saved) -> Result<Sequence, GpuError> {
         let mut sequence = self.sequence();
-        sequence.lookback.clone_from(&saved.lookback);
-        if saved.layers.is_empty() {
-            return Ok(sequence);
-        }
-        let floats = |values: &[f32]| self.gpu.lasting_upload(values, values.len());
-        let room = self.grown((saved.next.as_ref()).map_or(saved.position, |next| next.rows));
-        sequence.layers = (saved.layers.iter())
-            .map(|layer| self.restore_layer(layer, room))
-            .collect::<Result<_, _>>()?;
-        sequence.history = Some(floats(&saved.history)?);
-        let mark = |mark: &SavedMark| {
-            let kept = |(behind, kept): &(Behind, Vec<f32>)| {
-                Ok::<_, GpuError>((behind.clone(), floats(kept)?))
-            };
-            Ok(Mark {
-                at: mark.at,
-                deltas: (mark.deltas.iter().map(|state| self.delta.restore(state)))
-                    .collect::<Result<_, _>>()?,
-                history: floats(&mark.history)?,
-                lookback: mark.lookback.clone(),
-                next: mark.next.as_ref().map(kept).transpose()?,
-            })
-        };
-        sequence.marks = (saved.marks.iter().map(mark)).collect::<Result<_, GpuError>>()?;
-        let next = |next: &SavedNext| {
-            Ok::<_, GpuError>(Box::new(NextState {
-                layer: self.restore_layer(&next.layer, room)?,
-                behind: next.behind.clone(),
-                kept: floats(&next.kept)?,
-                ids: next.ids.clone(),
-                head: None,
-            }))
-        };
-        sequence.next = saved.next.as_deref().map(next).transpose()?;
-        (sequence.position, sequence.room) = (saved.position, room);
+        sequence.load(Some(self.gpu), saved)?;
         Ok(sequence)
-    }
-
-    /// A copy in host memory of a layer's `state` after `rows` positions.
-    fn save_layer(&self, state: &LayerState, rows: usize) -> Result<SavedLayer, GpuError> {
-        let (gpu, a, i) = (self.gpu, &self.config.attention, &self.config.indexer);
-        let width = a.kv_heads * a.head_dim;
-        Ok(match state {
-            LayerState::Delta(state) => SavedLayer::Delta(self.delta.save(state)?),
-            LayerState::Attention(held) => SavedLayer::Attention {
-                keys: gpu.download_first(&held.keys, rows * width)?,
-                values: gpu.download_first(&held.values, rows * width)?,
-                index_keys: gpu.download_first(&held.index_keys, rows * i.head_dim)?,
-                blocks: gpu.download_first(&held.blocks, rows / i.ratio * i.head_dim)?,
-            },
-        })
-    }
-
-    /// A copy of `mark` in host memory.
-    fn save_mark(&self, mark: &Mark) -> Result<SavedMark, GpuError> {
-        let kept = |(behind, kept): &(Behind, Buffer<f32>)| {
-            Ok::<_, GpuError>((behind.clone(), self.gpu.download(kept)?))
-        };
-        Ok(SavedMark {
-            at: mark.at,
-            deltas: (mark.deltas.iter().map(|state| self.delta.save(state)))
-                .collect::<Result<_, _>>()?,
-            history: self.gpu.download(&mark.history)?,
-            lookback: mark.lookback.clone(),
-            next: mark.next.as_ref().map(kept).transpose()?,
-        })
-    }
-
-    /// A copy in host memory of the next-token layer's part after `rows` positions.
-    fn save_next(&self, next: &NextState, rows: usize) -> Result<SavedNext, GpuError> {
-        Ok(SavedNext {
-            layer: self.save_layer(&next.layer, rows)?,
-            rows,
-            behind: next.behind.clone(),
-            kept: self.gpu.download(&next.kept)?,
-            ids: next.ids.clone(),
-        })
-    }
-
-    /// The state `saved` holds of a layer, on the GPU, with room for the rows of `room` positions.
-    fn restore_layer(&self, saved: &SavedLayer, room: usize) -> Result<LayerState, GpuError> {
-        let (gpu, a, i) = (self.gpu, &self.config.attention, &self.config.indexer);
-        let width = a.kv_heads * a.head_dim;
-        Ok(match saved {
-            SavedLayer::Delta(state) => LayerState::Delta(self.delta.restore(state)?),
-            SavedLayer::Attention {
-                keys,
-                values,
-                index_keys,
-                blocks,
-            } => LayerState::Attention(Rows {
-                keys: gpu.lasting_upload(keys, room * width)?,
-                values: gpu.lasting_upload(values, room * width)?,
-                index_keys: gpu.lasting_upload(index_keys, room * i.head_dim)?,
-                blocks: gpu.lasting_upload(blocks, room.div_ceil(i.ratio) * i.head_dim)?,
-            }),
-        })
-    }
-
-    /// GPU memory the state of a sequence or of a mark takes beside its rows: the delta nets'
-    /// states, the per-layer embedding's history and the trunk's rows kept for the next-token layer.
-    fn state_bytes(&self) -> Bytes {
-        let deltas = (self.config.layers.iter())
-            .filter(|&&mixer| mixer == Mixer::Delta)
-            .count();
-        let delta = self.config.delta.state_bytes().0;
-        let width = self.config.hyper.copies * self.config.dim;
-        let kept = self.next.as_ref().map_or(0, |_| KEPT * width);
-        Bytes(deltas * delta + (self.history_len() + kept) * size_of::<f32>())
-    }
-
-    /// Marks where `sequence` stands between two passes, to go back to. A sequence keeps its
-    /// `MARKS` latest marks, each at a position of its own; one that has read nothing has none.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot hold the mark; the sequence goes on without it.
-    pub fn mark(&self, sequence: &mut Sequence) -> Result<(), GpuError> {
-        let at = position(sequence.position);
-        let Some(history) = &sequence.history else {
-            return Ok(());
-        };
-        if sequence.marks.last().is_some_and(|mark| mark.at == at) {
-            return Ok(());
-        }
-        // The earliest leaves first, and its memory holds the new mark.
-        let mut mark = if sequence.marks.len() == MARKS {
-            sequence.marks.remove(0)
-        } else {
-            let deltas = Self::deltas(&mut sequence.layers).count();
-            Mark {
-                at,
-                deltas: (0..deltas)
-                    .map(|_| self.delta.state())
-                    .collect::<Result<_, _>>()?,
-                history: self.gpu.lasting_zeros(self.history_len())?,
-                lookback: Lookback::default(),
-                next: None,
-            }
-        };
-        self.gpu
-            .copy_into(&history.slice(..), &mut mark.history.slice_mut(..))?;
-        for (to, from) in mark
-            .deltas
-            .iter_mut()
-            .zip(Self::deltas(&mut sequence.layers))
-        {
-            self.delta.copy_state(from, to)?;
-        }
-        mark.lookback.clone_from(&sequence.lookback);
-        if let Some(next) = &sequence.next {
-            let mut kept = match mark.next.take() {
-                Some((_, kept)) => kept,
-                None => self.gpu.lasting_zeros(next.kept.len())?,
-            };
-            self.gpu
-                .copy_into(&next.kept.slice(..), &mut kept.slice_mut(..))?;
-            mark.next = Some((next.behind.clone(), kept));
-        }
-        mark.at = at;
-        sequence.marks.push(mark);
-        Ok(())
-    }
-
-    /// Takes `sequence` back to its last mark at or before `to`, without what it read since and
-    /// its later marks, and gives the mark's position; `None`, the sequence left as it is, when
-    /// it has no such mark.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot copy the mark back; the sequence is then of no use.
-    pub fn rewind(
-        &self,
-        sequence: &mut Sequence,
-        to: Position,
-    ) -> Result<Option<Position>, GpuError> {
-        let found = sequence.marks.iter().rposition(|mark| mark.at <= to);
-        let (Some(last), Some(history)) = (found, sequence.history.as_mut()) else {
-            return Ok(None);
-        };
-        sequence.marks.truncate(last + 1);
-        sequence.undo = None;
-        let mark = &sequence.marks[last];
-        self.gpu
-            .copy_into(&mark.history.slice(..), &mut history.slice_mut(..))?;
-        for (from, to) in mark.deltas.iter().zip(Self::deltas(&mut sequence.layers)) {
-            self.delta.copy_state(from, to)?;
-        }
-        sequence.lookback.clone_from(&mark.lookback);
-        if let (Some(next), Some((behind, kept))) = (sequence.next.as_mut(), &mark.next) {
-            self.gpu
-                .copy_into(&kept.slice(..), &mut next.kept.slice_mut(..))?;
-            next.behind.clone_from(behind);
-        }
-        sequence.position = mark.at.0 as usize;
-        Ok(Some(mark.at))
     }
 
     /// Runs `tokens` through the model after the sequence's earlier tokens, in passes of at most
@@ -1286,7 +939,7 @@ impl<'a> Model<'a> {
         if !self.table_on_disk {
             return self.run_passes(tokens, sequence, each);
         }
-        let hashes = (self.ngrams).hash(tokens, &mut sequence.lookback.clone());
+        let hashes = (self.ngrams).hash(tokens, &mut sequence.parts().notes.lookback.clone());
         lookup::reading_ahead(&[self.lookup(&hashes)], || {
             self.run_passes(tokens, sequence, each)
         })
@@ -1318,20 +971,16 @@ impl<'a> Model<'a> {
         }
         // SAFETY: a pass of a few tokens queues its work and copies on the work's queue alone.
         let _untracked = few.then(|| unsafe { self.gpu.untracked() });
-        sequence.undo = None;
         for pass in passes {
-            let streams = self.pass(pass, sequence, false)?;
-            self.keep_for_next(pass, &streams, sequence)?;
+            let streams = self.pass(pass, sequence, false, false)?;
+            self.keep_for_next(pass, &streams, sequence, false)?;
         }
         // The host runs a part of each layer that has experts in memory.
         let captures = few && self.gpu.captures() && self.parted().next().is_none();
         // A pass whose every row the caller reads can be taken back after its first token.
-        let undoes = each && few && last.len() > 1;
-        if undoes {
-            self.keep_undo(last, sequence)?;
-        }
-        let streams = self.pass(last, sequence, captures)?;
-        self.keep_for_next(last, &streams, sequence)?;
+        let back = each && few && last.len() > 1;
+        let streams = self.pass(last, sequence, back, captures)?;
+        self.keep_for_next(last, &streams, sequence, back)?;
         let width = self.config.hyper.copies * self.config.dim;
         let rows = if each { last.len() } else { 1 };
         let last = self.gpu.suffix(&streams, (last.len() - rows) * width)?;
@@ -1342,8 +991,8 @@ impl<'a> Model<'a> {
     }
 
     /// The next-token layer's drafts after `token`, the trunk's next, with their chances among
-    /// the ids its head reads: up to `most`, the last of them the first to take the chances'
-    /// product below `least`; and the time the drafts after the first took.
+    /// the ids its head reads: up to `most`, as far as a step of `plan` goes by the chances'
+    /// product; and the time the drafts after the first took.
     ///
     /// # Errors
     ///
@@ -1353,31 +1002,27 @@ impl<'a> Model<'a> {
         sequence: &mut Sequence,
         token: TokenId,
         most: usize,
-        least: f32,
+        plan: payoff::Plan,
     ) -> Result<(Vec<Likeliest>, Duration), GpuError> {
         let mut drafts = Vec::with_capacity(most);
         let Some(next) = self.next.as_ref().filter(|_| most > 0) else {
             return Ok((drafts, Duration::ZERO));
         };
-        self.ready(sequence)?;
-        let at = sequence.position;
-        self.make_room(sequence, at + most)?;
-        let Some(state) = sequence.next.as_deref_mut() else {
+        self.catch_up(sequence)?;
+        let at = sequence.next().0 as usize;
+        sequence.make_room(Some(self.gpu), position(at + most))?;
+        let held = sequence.parts_mut();
+        let Some(state) = held.next.as_deref_mut() else {
             return Ok((drafts, Duration::ZERO));
         };
-        let NextState {
-            layer,
-            behind,
-            kept,
-            ids,
-            head,
-        } = state;
-        let read = behind.read_with(token);
+        let NextState { layer, kept, head } = state;
+        let ids = &held.notes.ids;
+        let read = held.notes.behind.read_with(token);
         let count = read.tokens.len();
         let width = self.config.hyper.copies * self.config.dim;
         // SAFETY: a few tokens' layer queues its work and copies on the work's queue alone.
         let _untracked = (count <= FEW).then(|| unsafe { self.gpu.untracked() });
-        let kept = kept.slice(..count * width);
+        let kept = kept.on_gpu().slice(..count * width);
         let embedded = self.embedded(&read.tokens)?;
         let streams = self.next_block(next, layer, read.start, &embedded, &kept)?;
         let mut latest = self.gpu.suffix(&streams, (count - 1) * width)?;
@@ -1392,7 +1037,7 @@ impl<'a> Model<'a> {
             chance *= drafted.chance;
             drafts.push(drafted);
             first.get_or_insert_with(Instant::now);
-            if chance < least || drafts.len() == most {
+            if drafts.len() == most || !plan.goes_on(drafts.len(), chance) {
                 break;
             }
             // A later draft's rows of the layer stand until the layer reads their position again.
@@ -1404,72 +1049,49 @@ impl<'a> Model<'a> {
         Ok((drafts, further))
     }
 
-    /// Readies `sequence` to take back the pass of `tokens` it reads next: the n-grams' lookback
-    /// and room for each delta net's steps.
-    fn keep_undo(&self, tokens: &[TokenId], sequence: &mut Sequence) -> Result<(), GpuError> {
-        self.ready(sequence)?;
-        let room =
-            |steps: &Option<DeltaSteps>| steps.as_ref().is_some_and(|s| s.room() >= tokens.len());
-        if !sequence.steps.iter().any(room) {
-            sequence.steps = (self.config.layers.iter())
+    /// Gives each delta net of `steps` room for the steps of a pass of `tokens` tokens.
+    fn make_steps(
+        &self,
+        steps: &mut Vec<Option<DeltaSteps>>,
+        tokens: usize,
+    ) -> Result<(), GpuError> {
+        let room = |steps: &Option<DeltaSteps>| steps.as_ref().is_some_and(|s| s.room() >= tokens);
+        if !steps.iter().any(room) {
+            *steps = (self.config.layers.iter())
                 .map(|mixer| match mixer {
-                    Mixer::Delta => self.delta.steps(tokens.len()).map(Some),
+                    Mixer::Delta => self.delta.steps(tokens).map(Some),
                     Mixer::Attention => Ok(None),
                 })
                 .collect::<Result<_, _>>()?;
         }
-        let history = match sequence.undo.take() {
-            Some(undo) => undo.history,
-            None => self.gpu.lasting_zeros(self.history_len())?,
-        };
-        sequence.undo = Some(Box::new(Undo {
-            start: sequence.position,
-            tokens: tokens.to_vec(),
-            lookback: sequence.lookback.clone(),
-            history,
-            normed: None,
-        }));
         Ok(())
     }
 
     /// Takes `sequence` back to `to` within its last pass, as if it had read only the tokens
-    /// before; whether it could, which needs a pass of a few tokens with every row read.
+    /// before; whether it stands there, which needs a pass of a few tokens with every row read.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot copy the states back; the sequence is then of no
     /// use.
     pub fn cut(&self, sequence: &mut Sequence, to: Position) -> Result<bool, GpuError> {
-        let to = to.0 as usize;
-        let Some(undo) = sequence.undo.take() else {
-            return Ok(to == sequence.position);
+        let Some(kept) = sequence.cut(Some(self.gpu), to)? else {
+            return Ok(to == sequence.next());
         };
-        let end = undo.start + undo.tokens.len();
-        let within = undo.start < to && to < end;
-        let Some(history) = sequence.history.as_mut().filter(|_| within) else {
-            sequence.undo = Some(undo);
-            return Ok(to == end);
-        };
-        let kept = to - undo.start;
-        for (state, steps) in sequence.layers.iter_mut().zip(&mut sequence.steps) {
+        let held = sequence.parts_mut();
+        for (state, steps) in held.layers.iter_mut().zip(&mut held.steps) {
             if let (LayerState::Delta(state), Some(steps)) = (state, steps) {
-                self.delta.take_step(steps, kept, state)?;
+                self.delta.take_step(steps, kept.len(), state)?;
             }
         }
-        self.gpu
-            .copy_into(&undo.history.slice(..), &mut history.slice_mut(..))?;
         let width = self.config.hyper.copies * self.config.dim;
-        if let Some(normed) = &undo.normed {
-            let normed = normed.slice(..kept * width);
-            self.kernels.ple_history(history, &normed, width)?;
+        if let Some(normed) = &held.normed {
+            let normed = normed.slice(..kept.len() * width);
+            (self.kernels).ple_history(held.history.on_gpu_mut(), &normed, width)?;
         }
-        sequence.lookback = undo.lookback;
-        self.ngrams
-            .follow(&undo.tokens[..kept], &mut sequence.lookback);
-        sequence.position = to;
-        if let Some(next) = sequence.next.as_mut() {
-            next.behind.cut(to);
-        }
+        self.ngrams.follow(&kept, &mut held.notes.lookback);
+        held.notes.behind.passed(&kept);
+        held.notes.ids.read(&kept);
         Ok(true)
     }
 
@@ -1479,7 +1101,7 @@ impl<'a> Model<'a> {
         &self,
         x: Tokens<'_>,
         ids: &HeadIds,
-        head: &mut Option<GpuMatrix>,
+        head: &mut Option<(HeadIds, GpuMatrix)>,
     ) -> Result<Option<Likeliest>, GpuError> {
         let (gpu, rows) = (self.gpu, &self.kernels.rows);
         let output = (self.output.matrix_on(gpu)).filter(|output| output.rows() > FIRST_IDS);
@@ -1488,15 +1110,18 @@ impl<'a> Model<'a> {
             let likeliest = rows.likeliest_with_chances(&mut logits.slice_mut(..), 1, None)?;
             return Ok(likeliest.first().copied());
         };
-        if head.is_none() && !ids.later().is_empty() {
+        if !head.as_ref().is_some_and(|(held, _)| held.shares(ids)) {
             let later: Vec<u32> = ids.later().iter().map(|token| token.0).collect();
-            *head = Some(gpu.gathered_rows(output, &later)?);
+            let rows = || gpu.gathered_rows(output, &later);
+            let rows = (!later.is_empty()).then(rows).transpose()?;
+            *head = rows.map(|rows| (ids.clone(), rows));
         }
         let first = output.first_rows(FIRST_IDS);
         // SAFETY: the products and copies write every logit.
         let mut logits = unsafe { gpu.unwritten::<f32>(ids.rows()) }?;
         let mut at = 0;
-        for part in [Some(&first), head.as_ref()].into_iter().flatten() {
+        let later = head.as_ref().map(|(_, rows)| rows);
+        for part in [Some(&first), later].into_iter().flatten() {
             // SAFETY: `apply` writes every product.
             let mut products = unsafe { gpu.unwritten::<f32>(part.rows()) }?;
             part.apply(gpu, x, &mut products)?;
@@ -1511,45 +1136,67 @@ impl<'a> Model<'a> {
         }))
     }
 
+    /// Has the next-token layer read what it has yet to of the trunk's rows that `sequence` keeps,
+    /// where that is a few tokens or more; the last pass then stays read.
+    fn catch_up(&self, sequence: &mut Sequence) -> Result<(), GpuError> {
+        sequence.settle();
+        let Remembered { next, notes, .. } = sequence.parts_mut();
+        let (Some(next), Some(state)) = (&self.next, next.as_mut()) else {
+            return Ok(());
+        };
+        let behind = &mut notes.behind;
+        if behind.tokens().len() < FEW {
+            return Ok(());
+        }
+        let width = self.config.hyper.copies * self.config.dim;
+        let read = behind.catch_up();
+        let count = read.tokens.len();
+        let embedded = self.embedded(&read.tokens)?;
+        let kept = state.kept.on_gpu_mut();
+        let rows = kept.slice(..count * width);
+        self.next_block(next, &mut state.layer, read.start, &embedded, &rows)?;
+        let (mut first, last) = kept.split_at_mut(count * width);
+        (self.gpu).copy_into(&last.slice(..width), &mut first.slice_mut(..width))
+    }
+
     /// Keeps a trunk pass's `streams` of `tokens` for the next-token layer, which catches up on
-    /// what it has yet to read once that is a few tokens or more.
+    /// what it has yet to read once that is a few tokens or more, but for a pass that can be taken
+    /// `back` with the next.
     fn keep_for_next(
         &self,
         tokens: &[TokenId],
         streams: &CudaSlice<f32>,
         sequence: &mut Sequence,
+        back: bool,
     ) -> Result<(), GpuError> {
-        let (Some(next), Some(state)) = (&self.next, sequence.next.as_mut()) else {
+        let Remembered { next, notes, .. } = sequence.parts_mut();
+        let (Some(next), Some(state)) = (&self.next, next.as_mut()) else {
             return Ok(());
         };
-        let gpu = self.gpu;
-        if state.ids.read(tokens) {
-            state.head = None;
-        }
+        let (gpu, behind) = (self.gpu, &mut notes.behind);
+        notes.ids.read(tokens);
         let width = self.config.hyper.copies * self.config.dim;
-        let held = state.behind.rows();
-        state.behind.passed(tokens);
-        let rows = state.behind.rows();
-        if state.behind.tokens().len() < FEW {
-            let mut to = state.kept.slice_mut(held * width..rows * width);
+        let held = behind.rows();
+        behind.passed(tokens);
+        let rows = behind.rows();
+        let kept = state.kept.on_gpu_mut();
+        if back || behind.tokens().len() < FEW {
+            let mut to = kept.slice_mut(held * width..rows * width);
             return gpu.copy_into(&streams.slice(..), &mut to);
         }
         // SAFETY: the copies write every row.
         let mut all = unsafe { gpu.unwritten::<f32>(rows * width) }?;
         gpu.copy_into(
-            &state.kept.slice(..held * width),
+            &kept.slice(..held * width),
             &mut all.slice_mut(..held * width),
         )?;
         gpu.copy_into(&streams.slice(..), &mut all.slice_mut(held * width..))?;
-        let read = state.behind.catch_up();
+        let read = behind.catch_up();
         let count = read.tokens.len();
         let embedded = self.embedded(&read.tokens)?;
-        let kept = all.slice(..count * width);
-        self.next_block(next, &mut state.layer, read.start, &embedded, &kept)?;
-        gpu.copy_into(
-            &all.slice(count * width..),
-            &mut state.kept.slice_mut(..width),
-        )
+        let rows = all.slice(..count * width);
+        self.next_block(next, &mut state.layer, read.start, &embedded, &rows)?;
+        gpu.copy_into(&all.slice(count * width..), &mut kept.slice_mut(..width))
     }
 
     /// The embeddings of `tokens`, a row each, on the GPU.
@@ -1583,24 +1230,31 @@ impl<'a> Model<'a> {
         Ok(streams)
     }
 
-    /// Runs one pass of `tokens`, at least one, each layer captured into its graph and launched
-    /// where `captures`; the streams of all of them.
+    /// Runs one pass of `tokens`, at least one, which can be taken `back` inside; each layer
+    /// captured into its graph and launched where `captures`; the streams of all of them.
     fn pass(
         &self,
         tokens: &[TokenId],
         sequence: &mut Sequence,
+        back: bool,
         captures: bool,
     ) -> Result<Buffer<f32>, GpuError> {
         let (gpu, count) = (self.gpu, tokens.len());
-        self.ready(sequence)?;
-        self.make_room(sequence, sequence.position + count)?;
+        self.catch_up(sequence)?;
+        sequence.begin(Some(gpu), tokens, back)?;
+        let start = sequence.next().0 as usize;
+        let held = sequence.parts_mut();
+        held.normed = None;
+        if back {
+            self.make_steps(&mut held.steps, count)?;
+        }
         let copies = self.config.hyper.copies;
         let mut streams =
             lookup::streams_on_gpu(&self.kernels.rows, &self.embedding, tokens, copies)?;
         let mut graphs =
             captures.then(|| self.graphs.lock().unwrap_or_else(PoisonError::into_inner));
         for l in 0..self.layers.len() {
-            let mut work = || self.run_layer(l, tokens, &mut streams, sequence);
+            let mut work = || self.run_layer(l, (tokens, start), &mut streams, held, back);
             match graphs.as_mut() {
                 // The host captures a layer while the GPU runs the one before.
                 Some(graphs) => {
@@ -1611,32 +1265,26 @@ impl<'a> Model<'a> {
                 None => work()?,
             }
         }
-        sequence.position += count;
+        sequence.read_to(position(start + count));
         Ok(streams)
     }
 
-    /// Runs layer `l` on the streams of a pass of `tokens`.
+    /// Runs layer `l` on the streams of a pass of `tokens` from position `start` on, which can be
+    /// taken `back` inside.
     fn run_layer(
         &self,
         l: usize,
-        tokens: &[TokenId],
+        (tokens, start): (&[TokenId], usize),
         streams: &mut CudaSlice<f32>,
-        sequence: &mut Sequence,
+        held: &mut Remembered,
+        back: bool,
     ) -> Result<(), GpuError> {
         if l == self.config.ple.layer {
-            self.add_ple(tokens, streams, sequence)?;
+            self.add_ple(tokens, streams, held, back)?;
         }
-        let start = sequence.position;
-        let steps = (sequence.undo.is_some())
-            .then(|| sequence.steps.get_mut(l).and_then(Option::as_mut))
-            .flatten();
-        self.run_block(
-            &self.layers[l],
-            &mut sequence.layers[l],
-            steps,
-            streams,
-            start,
-        )
+        let steps = held.steps.get_mut(l).and_then(Option::as_mut);
+        let steps = steps.filter(|_| back);
+        self.run_block(&self.layers[l], &mut held.layers[l], steps, streams, start)
     }
 
     /// Runs `layer` with its part `state` of a sequence on the streams of tokens from position
@@ -1841,6 +1489,8 @@ impl<'a> Model<'a> {
             index_keys,
             blocks,
         } = rows;
+        let (keys, values) = (keys.on_gpu_mut(), values.on_gpu_mut());
+        let blocks = blocks.on_gpu_mut();
         let a = &self.config.attention;
         let hd = a.head_dim;
         // A few tokens attend one by one, each as a single token, which gives their rows its bits.
@@ -1993,15 +1643,16 @@ impl<'a> Model<'a> {
         k.hyper_write(streams, &products, projected, rank, copies)
     }
 
-    /// Writes the index keys of the tokens of `x`, from row `start` on, and pools the blocks they
-    /// complete; where the last token sees more blocks than the indexer's budget, the blocks each
+    /// Adds the index keys of the tokens of `x`, from position `start` on, to the unfinished
+    /// block's `index_keys` and pools the `blocks` they complete; where the last token sees more
+    /// blocks than the indexer's budget, the blocks each
     /// token attends over beside its unfinished one, those its queries score highest: each
     /// token's list for a single token or where `lists`, else a mask of every token's.
     fn index(
         &self,
         indexer: &Indexer,
         x: &CudaSlice<f32>,
-        index_keys: &mut Buffer<f16>,
+        index_keys: &mut Part<f16>,
         blocks: &mut Buffer<f32>,
         start: usize,
         lists: bool,
@@ -2018,13 +1669,15 @@ impl<'a> Model<'a> {
         let raw = indexer.k.apply_on_gpu(gpu, x)?;
         let one = HeadsIn::packed(1, i.head_dim);
         let unturned = prepare(None, 0);
-        k.prepare_heads(
-            &raw, one, unturned, index_keys, i.head_dim, start, start, tokens,
-        )?;
+        let dim = i.head_dim;
+        let mut joined = index_keys.joined(gpu, position(start), tokens)?;
+        let (to, at) = joined.pass();
+        k.prepare_heads(&raw, one, unturned, to, dim, at / dim, start, tokens)?;
         let (done, seen) = (start / i.ratio, (start + tokens) / i.ratio);
         let pooled = prepare(Some(&indexer.k_norm), a.rope_dim);
-        let (raw, dim) = (&*index_keys, i.head_dim);
-        k.pool_blocks(raw, pooled, blocks, dim, i.ratio, done, seen - done)?;
+        let raw = joined.rows(joined.whole());
+        k.pool_blocks(&raw, pooled, blocks, dim, i.ratio, done, seen - done)?;
+        joined.keep(gpu)?;
         let budget = i.top_k / i.ratio;
         if seen <= budget {
             return Ok(None);
@@ -2079,21 +1732,18 @@ impl<'a> Model<'a> {
         Ok(Some(Index::Mask(mask)))
     }
 
-    /// Adds the per-layer embedding of the tokens' n-grams to their streams.
+    /// Adds the per-layer embedding of the tokens' n-grams to their streams, in a pass that can be
+    /// taken `back` inside.
     fn add_ple(
         &self,
         tokens: &[TokenId],
         streams: &mut CudaSlice<f32>,
-        sequence: &mut Sequence,
+        held: &mut Remembered,
+        back: bool,
     ) -> Result<(), GpuError> {
         let gpu = self.gpu;
         let p = &self.config.ple;
-        let hashes = self.ngrams.hash(tokens, &mut sequence.lookback);
-        if let (Some(undo), Some(history)) = (sequence.undo.as_mut(), sequence.history.as_ref()) {
-            let before = history.slice(..);
-            self.gpu
-                .copy_into(&before, &mut undo.history.slice_mut(..))?;
-        }
+        let hashes = self.ngrams.hash(tokens, &mut held.notes.lookback);
         let looked_up = self.lookup(&hashes).on_gpu(gpu, Lane::Work)?;
         let both = [&self.ple.key, &self.ple.value];
         let [keys, values] = products::of_each(gpu, both, Tokens::Floats(&looked_up))?;
@@ -2105,10 +1755,7 @@ impl<'a> Model<'a> {
             values: values.slice(..),
             value_stride: self.ple.value.rows(),
         };
-        let history = sequence
-            .history
-            .as_mut()
-            .expect("a sequence readied by its pass");
+        let history = held.history.on_gpu_mut();
         let by = Match::Normed { key, stream };
         let [gated, normed] =
             (self.kernels.rows).gated_ngrams(&ngrams, by, streams, conv, copies, eps)?;
@@ -2123,48 +1770,8 @@ impl<'a> Model<'a> {
         )?;
         self.kernels
             .ple_history(history, &normed.slice(..), copies * self.config.dim)?;
-        if let Some(undo) = sequence.undo.as_mut() {
-            undo.normed = Some(normed);
-        }
+        held.normed = back.then_some(normed);
         Ok(())
-    }
-
-    /// Grows the attention layers' keys and values to hold `rows` positions.
-    fn make_room(&self, sequence: &mut Sequence, rows: usize) -> Result<(), GpuError> {
-        if rows <= sequence.room {
-            return Ok(());
-        }
-        let room = self.grown(rows);
-        let (a, i) = (&self.config.attention, &self.config.indexer);
-        let width = a.kv_heads * a.head_dim;
-        let (position, gpu) = (sequence.position, self.gpu);
-        let ahead = sequence.ahead();
-        let next = sequence.next.as_mut().map(|next| (&mut next.layer, ahead));
-        let trunk = sequence.layers.iter_mut().map(|state| (state, position));
-        for (state, position) in trunk.chain(next) {
-            if let LayerState::Attention(Rows {
-                keys,
-                values,
-                index_keys,
-                blocks,
-            }) = state
-            {
-                for buffer in [keys, values] {
-                    grow(gpu, buffer, room * width, position * width)?;
-                }
-                grow(gpu, index_keys, room * i.head_dim, position * i.head_dim)?;
-                let whole = position / i.ratio * i.head_dim;
-                grow(gpu, blocks, room.div_ceil(i.ratio) * i.head_dim, whole)?;
-            }
-        }
-        sequence.room = room;
-        Ok(())
-    }
-
-    /// The rows a sequence's attention layers grow to when they must hold `rows` positions.
-    fn grown(&self, rows: usize) -> usize {
-        let most = self.context.0 as usize;
-        rows.next_power_of_two().max(1024).min(most).max(rows)
     }
 }
 
@@ -2195,22 +1802,6 @@ struct Read {
     projected: Buffer<f32>,
     /// The token's picks, where its read routed it.
     route: Option<Route>,
-}
-
-/// Replaces `buffer` with one of `len` zeros that starts with its first `held` values.
-fn grow<T: DeviceRepr + ValidAsZeroBits>(
-    gpu: &Gpu,
-    buffer: &mut Buffer<T>,
-    len: usize,
-    held: usize,
-) -> Result<(), GpuError> {
-    let mut grown = gpu.lasting_zeros(len)?;
-    if held > 0 {
-        let from: CudaView<T> = buffer.slice(..held);
-        gpu.copy_into(&from, &mut grown.slice_mut(..held))?;
-    }
-    *buffer = grown;
-    Ok(())
 }
 
 /// The position of the token after `tokens` tokens.

@@ -1,9 +1,13 @@
-use super::{FEW, FIRST_IDS, MARKS, Model, PASS, Sequence};
+use super::{FEW, FIRST_IDS, Model, PASS, Sequence};
+use crate::drafting::{Drafting, Verify};
 use crate::fixture::assert_close;
 use crate::gguf::Gguf;
 use crate::gpu::{Bytes, Gpu, own_of_each_architecture};
+use crate::payoff::{Phase, Plan};
+use crate::qwen4::draft::NextToken;
 use crate::qwen4::fixture::{FLOATS, LEVELS, LONG_VOCAB, VOCAB, tiny};
 use crate::rows::Likeliest;
+use crate::sequence::MARKS;
 use crate::tokens::{Position, TokenId};
 
 /// Tokens of most tests: enough for the attention layers to pick among their blocks of rows and
@@ -13,6 +17,9 @@ const TOKENS: usize = 60;
 /// How far logits lie apart, relative to the larger of 1 and their size, that another order of the
 /// same sums gives: keys, values and long calls of the delta nets round to f16.
 const HALVES: f32 = 2e-3;
+
+/// A plan that makes as many drafts as asked for.
+const WHOLE: Plan = Plan::Count(usize::MAX);
 
 /// `n` tokens of a made-up text, some of them the one that cuts the n-grams before it.
 fn text(n: usize) -> Vec<TokenId> {
@@ -179,8 +186,12 @@ fn a_sequence_that_takes_back_its_drafts_goes_on_as_one_that_never_read_them() {
                 break;
             }
             let what = format!("{:?} at {at}: {kept} of {reads}", gpu.architecture());
-            let (drafts, _) = model.draft(&mut drafting, tokens[at], reads, 0.0).unwrap();
-            let (same, _) = model.draft(&mut kept_only, tokens[at], reads, 0.0).unwrap();
+            let (drafts, _) = model
+                .draft(&mut drafting, tokens[at], reads, WHOLE)
+                .unwrap();
+            let (same, _) = model
+                .draft(&mut kept_only, tokens[at], reads, WHOLE)
+                .unwrap();
             assert_eq!(drafts.len(), reads, "{what}");
             assert_eq!(drafted(&drafts), drafted(&same), "{what}");
             // The text's tokens as far as they are kept, then drafts that the text passes over.
@@ -207,6 +218,61 @@ fn a_sequence_that_takes_back_its_drafts_goes_on_as_one_that_never_read_them() {
     });
 }
 
+/// Decoded with the layer's drafts, some of which the sampler picks, and across a rest of the layer,
+/// each token gets the logits it gets without drafts.
+#[test]
+fn decoding_with_drafts_gives_the_logits_of_plain_decoding() {
+    on_each(&tiny(LEVELS, VOCAB), |model, gpu| {
+        let tokens = text(TOKENS);
+        let (mut plain, mut sequence) = (model.sequence(), model.sequence());
+        let mut drafting = Drafting::new(NextToken, Verify::Fixed(3), model.context());
+        let want = model.forward(&tokens[..11], &mut plain).unwrap();
+        let got = drafting.read(model, &mut sequence, &tokens[..11]).unwrap();
+        assert_eq!(bits(&got), bits(&want));
+        for (step, token) in tokens[11..].iter().enumerate() {
+            if step % 16 == 0 {
+                drafting.settle(model, &mut sequence).unwrap();
+                drafting.rest(step % 32 == 16);
+            }
+            let ahead = drafting.ahead().first().filter(|_| step % 3 != 0);
+            let token = *ahead.unwrap_or(token);
+            let want = model.forward(&[token], &mut plain).unwrap();
+            let got = (drafting.next(model, &mut sequence, token, Phase::Answer)).unwrap();
+            assert!(bits(&got) == bits(&want), "{step} {:?}", gpu.architecture());
+        }
+        let counts = drafting.counts();
+        assert!(counts.kept > 0 && counts.read < counts.steps, "{counts:?}");
+    });
+}
+
+/// Passes of a few tokens taken back one after another, without a draft in between, leave the
+/// next-token layer drafting as after the tokens kept alone.
+#[test]
+fn passes_taken_back_without_drafts_leave_the_drafts_of_the_tokens_kept() {
+    on_each(&tiny(LEVELS, VOCAB), |model, gpu| {
+        let tokens = text(TOKENS);
+        let drafts = |sequence: &mut Sequence, token| {
+            let (drafts, _) = model.draft(sequence, token, FEW - 1, WHOLE).unwrap();
+            drafted(&drafts)
+        };
+        let (mut back, mut straight) = (model.sequence(), model.sequence());
+        let mut at = 0;
+        for (reads, kept) in [(FEW, FEW), (FEW, 3), (FEW, FEW), (5, 2), (FEW, 7), (2, 1)] {
+            read(model, &mut back, &tokens[at..at + reads], &[reads]);
+            assert!(model.cut(&mut back, position(at + kept)).unwrap());
+            read(model, &mut straight, &tokens[at..at + kept], &[kept]);
+            at += kept;
+        }
+        let want = drafts(&mut straight, tokens[at]);
+        assert_eq!(
+            drafts(&mut back, tokens[at]),
+            want,
+            "{:?}",
+            gpu.architecture()
+        );
+    });
+}
+
 /// A sequence is cut only after a token of its last pass of a few, or where it ends, and else stays
 /// as it is.
 #[test]
@@ -215,7 +281,7 @@ fn a_sequence_is_cut_inside_its_last_pass_alone() {
         let tokens = text(9);
         let mut sequence = model.sequence();
         read(model, &mut sequence, &tokens[..4], &[4]);
-        model.draft(&mut sequence, tokens[4], 1, 0.0).unwrap();
+        model.draft(&mut sequence, tokens[4], 1, WHOLE).unwrap();
         read(model, &mut sequence, &tokens[4..], &[5]);
         // Where to cut, whether it could, and where the sequence then is.
         for (to, could, at) in [
@@ -239,17 +305,17 @@ fn a_sequence_is_cut_inside_its_last_pass_alone() {
 fn a_sequence_goes_back_to_the_last_of_its_latest_marks_at_or_before_a_position() {
     on_each(&tiny(LEVELS, VOCAB), |model, _| {
         let mut sequence = model.sequence();
-        model.mark(&mut sequence).unwrap();
-        assert_eq!(model.marks(&sequence), [], "nothing read, nothing to mark");
+        sequence.mark(Some(model.gpu())).unwrap();
+        assert_eq!(sequence.marks(), [], "nothing read, nothing to mark");
         // A mark after each of the first tokens, one more than a sequence keeps, the last twice.
         for token in text(MARKS + 1) {
             model.forward(&[token], &mut sequence).unwrap();
-            model.mark(&mut sequence).unwrap();
+            sequence.mark(Some(model.gpu())).unwrap();
         }
-        model.mark(&mut sequence).unwrap();
+        sequence.mark(Some(model.gpu())).unwrap();
         let latest = MARKS + 1;
         let kept: Vec<Position> = (2..=latest).map(position).collect();
-        assert_eq!(model.marks(&sequence), kept);
+        assert_eq!(sequence.marks(), kept);
         for (to, at) in [
             (1, None),
             (latest - 1, Some(latest - 1)),
@@ -257,7 +323,7 @@ fn a_sequence_goes_back_to_the_last_of_its_latest_marks_at_or_before_a_position(
             (2, Some(2)),
             (latest, Some(2)),
         ] {
-            let back = model.rewind(&mut sequence, position(to)).unwrap();
+            let back = sequence.rewind(Some(model.gpu()), position(to)).unwrap();
             assert_eq!(back, at.map(position), "{to}");
         }
         assert_eq!(sequence.next(), position(2));
@@ -275,7 +341,7 @@ fn a_sequence_goes_on_from_a_mark_or_a_copy_as_one_that_read_the_same_tokens() {
             let at = sequence.next().0 as usize;
             let logits = read(model, sequence, &tokens[at..at + 20], &[12, 1, 3, 4]);
             let (drafts, _) = model
-                .draft(sequence, tokens[at + 20], FEW - 1, 0.0)
+                .draft(sequence, tokens[at + 20], FEW - 1, WHOLE)
                 .unwrap();
             (bits(&logits), drafted(&drafts))
         };
@@ -289,11 +355,14 @@ fn a_sequence_goes_on_from_a_mark_or_a_copy_as_one_that_read_the_same_tokens() {
             };
             let want = rest(&mut new());
             let mut marked = new();
-            model.mark(&mut marked).unwrap();
-            let saved = model.save(&marked).unwrap();
+            marked.mark(Some(model.gpu())).unwrap();
+            let save = |sequence: &mut Sequence| sequence.save(Some(model.gpu())).unwrap();
+            let saved = save(&mut marked);
+            // The later copy takes what this one holds and adds what is read since.
+            while marked.save_part(Some(model.gpu())).unwrap() {}
             read(model, &mut marked, &detour, &[2, 28]);
-            model.mark(&mut marked).unwrap();
-            let further = model.save(&marked).unwrap();
+            marked.mark(Some(model.gpu())).unwrap();
+            let further = save(&mut marked);
             assert_eq!(saved.marks(), [position(mark)], "{what}");
             assert_eq!(
                 further.marks(),
@@ -302,16 +371,19 @@ fn a_sequence_goes_on_from_a_mark_or_a_copy_as_one_that_read_the_same_tokens() {
             );
             let back = |sequence: &mut Sequence| {
                 let to = position(mark + 29);
-                assert_eq!(model.rewind(sequence, to).unwrap(), Some(position(mark)));
+                assert_eq!(
+                    sequence.rewind(Some(model.gpu()), to).unwrap(),
+                    Some(position(mark))
+                );
                 rest(sequence)
             };
             assert!(back(&mut marked) == want, "{what}: gone back");
             assert!(back(&mut marked) == want, "{what}: gone back again");
             assert!(
-                rest(&mut model.restore(&saved).unwrap()) == want,
+                rest(&mut model.restore(saved).unwrap()) == want,
                 "{what}: a copy"
             );
-            let copy = &mut model.restore(&further).unwrap();
+            let copy = &mut model.restore(further).unwrap();
             assert!(back(copy) == want, "{what}: a later copy gone back");
         }
     });
@@ -329,7 +401,9 @@ fn drafts_come_from_the_first_ids_and_those_a_sequence_read() {
         let drafts = |chunks: &[usize]| {
             let mut sequence = model.sequence();
             read(model, &mut sequence, &tokens, chunks);
-            let (drafts, _) = model.draft(&mut sequence, tokens[3], FEW - 1, 0.0).unwrap();
+            let (drafts, _) = model
+                .draft(&mut sequence, tokens[3], FEW - 1, WHOLE)
+                .unwrap();
             drafted(&drafts)
         };
         let want = drafts(&[1; 44]);

@@ -7,6 +7,7 @@ mod tests;
 
 use crate::backend::DeltaMany;
 use crate::gpu::{self, Buffer, Bytes, Gpu, GpuError};
+use crate::sequence::{Part, Walk};
 use cudarc::driver::{CudaFunction, CudaSlice, LaunchConfig, PushKernelArg};
 use half::f16;
 use std::mem;
@@ -75,12 +76,6 @@ impl DeltaSizes {
     fn recurrent(&self) -> usize {
         self.value_heads * self.head_dim * self.head_dim
     }
-
-    /// GPU memory a sequence's state takes.
-    #[must_use]
-    pub fn state_bytes(&self) -> Bytes {
-        Bytes((self.history() + self.recurrent()) * size_of::<f32>())
-    }
 }
 
 /// A layer's weights of its delta net, on the GPU.
@@ -96,28 +91,25 @@ pub struct DeltaWeights {
     pub norm: Buffer<f32>,
 }
 
-/// A sequence's state at one layer, in host memory.
-#[derive(Clone, Debug)]
-pub struct SavedDelta {
-    history: Vec<f32>,
-    recurrent: Vec<f32>,
-}
-
-impl SavedDelta {
-    /// Host memory it takes.
-    #[must_use]
-    pub fn bytes(&self) -> Bytes {
-        Bytes((self.history.len() + self.recurrent.len()) * size_of::<f32>())
-    }
-}
-
-/// A sequence's state at one layer, in GPU memory that outlasts passes.
+/// A sequence's state at one layer.
 #[derive(Debug)]
 pub struct DeltaState {
     /// Per value head, by tap, the inputs of its query, key and value channels, oldest first.
-    history: Buffer<f32>,
+    history: Part<f32>,
     /// Per value head, its matrix, a row a key dimension.
-    recurrent: Buffer<f32>,
+    recurrent: Part<f32>,
+}
+
+impl DeltaState {
+    /// Shows its parts to `walk`, after the sequence read `at` tokens.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Walk::part`].
+    pub fn walk(&mut self, at: usize, walk: &mut Walk) -> Result<(), GpuError> {
+        walk.part(&mut self.history, at)?;
+        walk.part(&mut self.recurrent, at)
+    }
 }
 
 /// The states of a sequence at one layer after each token of a call but its last, the first
@@ -135,6 +127,12 @@ impl DeltaSteps {
     #[must_use]
     pub fn room(&self) -> usize {
         self.tokens
+    }
+
+    /// GPU memory they take.
+    #[must_use]
+    pub fn bytes(&self) -> Bytes {
+        Bytes((self.history.len() + self.recurrent.len()) * size_of::<f32>())
     }
 }
 
@@ -196,16 +194,13 @@ impl<'g> Delta<'g> {
         self.sizes
     }
 
-    /// A new sequence's state: zeros.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot hold it.
-    pub fn state(&self) -> Result<DeltaState, GpuError> {
-        Ok(DeltaState {
-            history: self.gpu.lasting_zeros(self.sizes.history())?,
-            recurrent: self.gpu.lasting_zeros(self.sizes.recurrent())?,
-        })
+    /// A state of zeros, as before the first token; its sequence gives it GPU memory.
+    #[must_use]
+    pub fn state(&self) -> DeltaState {
+        DeltaState {
+            history: Part::state(self.sizes.history()),
+            recurrent: Part::state(self.sizes.recurrent()),
+        }
     }
 
     /// Room for the steps of a call of up to `tokens` tokens.
@@ -243,55 +238,19 @@ impl<'g> Delta<'g> {
             "a token kept and one dropped"
         );
         if steps.tokens == 2 {
-            mem::swap(&mut steps.history, &mut state.history);
-            mem::swap(&mut steps.recurrent, &mut state.recurrent);
+            mem::swap(&mut steps.history, state.history.on_gpu_mut());
+            mem::swap(&mut steps.recurrent, state.recurrent.on_gpu_mut());
             return Ok(());
         }
         let (history, recurrent) = (self.sizes.history(), self.sizes.recurrent());
         let step = kept - 1;
         let gpu = self.gpu;
         let from = steps.history.slice(step * history..(step + 1) * history);
-        gpu.copy_into(&from, &mut state.history.slice_mut(..))?;
+        gpu.copy_into(&from, &mut state.history.on_gpu_mut().slice_mut(..))?;
         let from = steps
             .recurrent
             .slice(step * recurrent..(step + 1) * recurrent);
-        gpu.copy_into(&from, &mut state.recurrent.slice_mut(..))
-    }
-
-    /// A copy of `state` in host memory.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot copy it.
-    pub fn save(&self, state: &DeltaState) -> Result<SavedDelta, GpuError> {
-        Ok(SavedDelta {
-            history: self.gpu.download(&state.history)?,
-            recurrent: self.gpu.download(&state.recurrent)?,
-        })
-    }
-
-    /// The state `saved` holds, on the GPU.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot hold or take it.
-    pub fn restore(&self, saved: &SavedDelta) -> Result<DeltaState, GpuError> {
-        let gpu = self.gpu;
-        Ok(DeltaState {
-            history: gpu.lasting_upload(&saved.history, saved.history.len())?,
-            recurrent: gpu.lasting_upload(&saved.recurrent, saved.recurrent.len())?,
-        })
-    }
-
-    /// Copies `from` into `to`, behind the work queued so far.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot copy it.
-    pub fn copy_state(&self, from: &DeltaState, to: &mut DeltaState) -> Result<(), GpuError> {
-        let gpu = self.gpu;
-        gpu.copy_into(&from.history.slice(..), &mut to.history.slice_mut(..))?;
-        gpu.copy_into(&from.recurrent.slice(..), &mut to.recurrent.slice_mut(..))
+        gpu.copy_into(&from, &mut state.recurrent.on_gpu_mut().slice_mut(..))
     }
 
     /// The outputs of `tokens` tokens of a sequence in order, a row a token, from their rows of
@@ -362,8 +321,8 @@ impl<'g> Delta<'g> {
             .arg(&weights.a)
             .arg(&weights.norm);
         launch
-            .arg(&mut state.history)
-            .arg(&mut state.recurrent)
+            .arg(state.history.on_gpu_mut())
+            .arg(state.recurrent.on_gpu_mut())
             .arg(y);
         launch
             .arg(&key_heads)
@@ -415,7 +374,7 @@ impl<'g> Delta<'g> {
         let mut prep = self.gpu.launcher(prep);
         prep.arg(projected).arg(gates);
         prep.arg(&weights.conv).arg(&weights.dt).arg(&weights.a);
-        prep.arg(&state.history);
+        prep.arg(state.history.on_gpu());
         prep.arg(&mut images)
             .arg(&mut matrices)
             .arg(&mut scalars)
@@ -438,8 +397,8 @@ impl<'g> Delta<'g> {
         let mut walk = self.gpu.launcher(walk);
         walk.arg(projected).arg(&weights.conv).arg(&weights.norm);
         walk.arg(&images).arg(&matrices).arg(&scalars).arg(&ends);
-        walk.arg(&mut state.history)
-            .arg(&mut state.recurrent)
+        walk.arg(state.history.on_gpu_mut())
+            .arg(state.recurrent.on_gpu_mut())
             .arg(y);
         walk.arg(&key_heads)
             .arg(&value_heads)

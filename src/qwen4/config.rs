@@ -152,15 +152,14 @@ impl Config {
     }
 
     /// GPU memory a token takes across the attention layers, the next-token layer's too where
-    /// `next`: its keys and values and its index key in f16, and its share of its block's pooled
-    /// key in f32.
+    /// `next`: its keys and values in f16, and its share of its block's pooled index key in f32.
     #[must_use]
     pub fn row_bytes(&self, next: bool) -> Bytes {
         let mixers = self.layers.iter().chain(self.next.iter().filter(|_| next));
         let layers = mixers.filter(|&&mixer| mixer == Mixer::Attention).count();
         let (a, i) = (&self.attention, &self.indexer);
         let rows = 2 * a.kv_heads * a.head_dim * size_of::<f16>();
-        let index = i.head_dim * size_of::<f16>() + i.head_dim * size_of::<f32>() / i.ratio;
+        let index = i.head_dim * size_of::<f32>() / i.ratio;
         Bytes(layers * (rows + index))
     }
 

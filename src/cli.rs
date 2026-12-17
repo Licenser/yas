@@ -4,7 +4,7 @@
 mod tests;
 
 use crate::api::ApiKey;
-use crate::deepseek41::model::draft::Limits;
+use crate::drafting::Limits;
 use crate::engine::Slots;
 use crate::experts::ExpertBonus;
 use crate::gpu::{Bytes, Ordinal};
@@ -76,7 +76,7 @@ pub struct Cli {
 
     /// A drafter's GGUF file, whose drafts of the tokens to come the model reads ahead; for Qwen4
     /// one with its next-token layer, read in place of the model's own.
-    #[arg(long, env = "YAS_DRAFTER")]
+    #[arg(long, env = "YAS_DRAFTER", group = "drafting")]
     drafter: Option<PathBuf>,
 
     /// The ordinal of the GPU that holds the drafter's dense weights and hottest experts; the
@@ -89,21 +89,27 @@ pub struct Cli {
     ///   fixed:<n> the first n;
     ///   sure:<chance> those the drafter gives this chance to hit, with all before them;
     ///   gated:<kept>:<chance> as sure while the last 8 steps kept <kept> a step; else 1 in 16.
-    /// Without one the rule is tuned, and beside --drafter-out gated:2:0.3.
+    /// Without one the rule is tuned.
     #[arg(long, env = "YAS_DRAFTS", requires = "drafter")]
     #[arg(verbatim_doc_comment)]
     drafts: Option<Rule>,
 
     /// Rests a drafter whose answers keep failing, by <failed answers>:<first wait>:<longest
-    /// wait>: after that many failed answers in a row it stops drafting, and tests between
-    /// requests bring it back, the wait before a test doubling from the first to the longest while
-    /// they fail; the waits count tokens decoded. Needs a gated rule.
-    #[arg(long, env = "YAS_DRAFTER_OUT", requires = "drafter")]
+    /// wait>: after that many failed answers in a row it stops drafting, and after the wait an
+    /// answer tries it again, the wait doubling from the first to the longest while such answers
+    /// fail; the waits count tokens decoded. An answer fails where its drafts cost time, by the tuned
+    /// rule, or were kept too seldom, by a gated one; the other rules cannot tell.
+    #[arg(long, env = "YAS_DRAFTER_OUT", requires = "drafting")]
     drafter_out: Option<Limits>,
 
     /// Drafts with the model's own next-token layer (Qwen4), which takes room on the GPU; the
     /// server tunes the drafts a step reads itself, unless given a rule of the `--drafts` forms.
-    #[arg(long, env = "YAS_OWN_DRAFTS", conflicts_with = "drafter")]
+    #[arg(
+        long,
+        env = "YAS_OWN_DRAFTS",
+        conflicts_with = "drafter",
+        group = "drafting"
+    )]
     #[arg(num_args = 0..=1, require_equals = true, default_missing_value = Rule::TUNED)]
     own_drafts: Option<Rule>,
 

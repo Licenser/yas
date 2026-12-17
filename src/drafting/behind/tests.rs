@@ -29,7 +29,8 @@ struct Trunk {
     tokens: Vec<TokenId>,
     stamps: Vec<u64>,
     next_stamp: u64,
-    last_pass: usize,
+    /// Where the last pass began and what the layer had yet to read then, until the layer reads on.
+    last: Option<(usize, Behind)>,
 }
 
 /// Checks that `read` pairs each token with the streams after the position before it.
@@ -59,7 +60,7 @@ proptest! {
                     if let Some(ahead) = ahead.take() {
                         tokens[0] = ahead;
                     }
-                    trunk.last_pass = trunk.tokens.len();
+                    trunk.last = Some((trunk.tokens.len(), behind.clone()));
                     for &token in &tokens {
                         trunk.next_stamp += 1;
                         trunk.tokens.push(token);
@@ -69,14 +70,14 @@ proptest! {
                     behind.passed(&tokens);
                 }
                 Step::Cut(share) => {
-                    let least = (trunk.last_pass + 1).max(read_to);
-                    let most = trunk.tokens.len();
-                    if ahead.is_some() || least > most {
+                    let Some((start, before)) = trunk.last.take() else {
                         continue;
-                    }
+                    };
+                    let (least, most) = (start + 1, trunk.tokens.len());
                     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
                     let to = least + ((most - least) as f64 * share) as usize;
-                    behind.cut(to);
+                    behind = before;
+                    behind.passed(&trunk.tokens[start..to]);
                     trunk.tokens.truncate(to);
                     trunk.stamps.truncate(to);
                     rows.truncate(behind.rows());
@@ -93,6 +94,7 @@ proptest! {
                     read_to = read.start + read.tokens.len();
                     rows.clear();
                     ahead = Some(token);
+                    trunk.last = None;
                 }
                 Step::CatchUp => {
                     let read = behind.catch_up();
@@ -105,8 +107,10 @@ proptest! {
                     check(&read, &rows, &trunk, None);
                     read_to = read.start + read.tokens.len();
                     rows.drain(..rows.len() - 1);
+                    trunk.last = None;
                 }
             }
+            prop_assert_eq!(behind.read(), read_to, "the tokens read");
             prop_assert_eq!(behind.rows(), rows.len(), "the rows kept");
             prop_assert_eq!(behind.tokens(), &trunk.tokens[read_to.min(trunk.tokens.len())..], "the tokens yet to read");
         }

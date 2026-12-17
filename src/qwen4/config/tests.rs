@@ -230,9 +230,9 @@ fn the_context_is_what_the_attention_rows_fit_in() {
     let config = Config::from_metadata(&qwen4(&[])).unwrap();
     let whole = TokenCount(u32::try_from(config.context).unwrap());
     let row = config.row_bytes(false).0;
-    // Per attention layer: the key and value rows in f16, the index key in f16 and a quarter of
-    // its block's pooled key in f32.
-    let layer = 2 * 2 * 256 * 2 + 128 * 2 + 128 * 4 / 4;
+    // Per attention layer: the key and value rows in f16, and a quarter of its block's pooled index
+    // key in f32.
+    let layer = 2 * 2 * 256 * 2 + 128 * 4 / 4;
     assert_eq!(row, 10 * layer);
     assert_eq!(
         config.row_bytes(true).0,

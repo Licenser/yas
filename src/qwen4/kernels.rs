@@ -1087,8 +1087,8 @@ impl<'g> Kernels<'g> {
     }
 
     /// The pooled index keys of the `count` blocks from `first` into their rows of `blocks`: each
-    /// the mean of its `ratio` rows of `raw`, `head_dim` f16 a row, prepared as `prepare` says for
-    /// the block's first position.
+    /// the mean of its `ratio` rows of `raw`, which starts with theirs, `head_dim` f16 a row,
+    /// prepared as `prepare` says for the block's first position.
     ///
     /// # Errors
     ///
@@ -1100,7 +1100,7 @@ impl<'g> Kernels<'g> {
     #[allow(clippy::too_many_arguments)]
     pub fn pool_blocks(
         &self,
-        raw: &CudaSlice<f16>,
+        raw: &CudaView<f16>,
         prepare: Prepare,
         blocks: &mut CudaSlice<f32>,
         head_dim: usize,
@@ -1110,7 +1110,7 @@ impl<'g> Kernels<'g> {
     ) -> Result<(), GpuError> {
         assert!(head_dim.is_multiple_of(32), "whole warps");
         let end = first + count;
-        assert!(raw.len() >= end * ratio * head_dim, "the blocks' rows");
+        assert!(raw.len() >= count * ratio * head_dim, "the blocks' rows");
         assert!(blocks.len() >= end * head_dim, "room for the blocks");
         if count == 0 {
             return Ok(());

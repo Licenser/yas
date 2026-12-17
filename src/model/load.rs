@@ -4,10 +4,11 @@
 mod tests;
 
 use super::Model;
-use super::asked::{Answer, Answers, Asked, DraftSource, Drafts, Ungated};
+use super::asked::{Answer, Answers, Asked, DraftSource, Drafts, Unjudged};
 use crate::deepseek41;
-use crate::deepseek41::model::draft::{Breaker, DraftSettings, Drafter, Kind, vocabulary};
+use crate::deepseek41::model::draft::{DraftSettings, Drafter, vocabulary};
 use crate::deepseek41::model::{PASS, gpu_context};
+use crate::drafting::Breaker;
 use crate::engine::{Holding, Learned, LearnedError};
 use crate::experts::ExpertBonus;
 use crate::experts::profile::{Profile, ProfileError};
@@ -37,7 +38,7 @@ pub enum LoadError {
     #[error("cannot open the drafter: {0}")]
     DrafterFile(#[source] GgufError),
     #[error(transparent)]
-    Ungated(#[from] Ungated),
+    Unjudged(#[from] Unjudged),
     #[error("cannot read the expert profile {}: {source}", path.display())]
     ProfileFile { path: PathBuf, source: io::Error },
     #[error("the expert profile {} does not fit the model: {source}", path.display())]
@@ -134,10 +135,9 @@ impl Architecture {
     fn answers(&self, asked: &Asked, drafter: Option<&Gguf>) -> Result<Answers, LoadError> {
         Ok(match self {
             Self::DeepSeek(config) => {
-                let settings = drafter
+                drafter
                     .map(|gguf| drafter_settings(gguf, config))
                     .transpose()?;
-                let scored = settings.is_none_or(|settings| settings.kind == Kind::DSpark);
                 Answers {
                     more_cards: Answer::Acts,
                     expert_profile: Answer::Acts,
@@ -150,11 +150,7 @@ impl Architecture {
                     expert_bonus: Answer::Acts,
                     drafter: Answer::Acts,
                     draft_card: Answer::Acts,
-                    drafter_out: if scored {
-                        Answer::Acts
-                    } else {
-                        Answer::Cannot("a test cannot score this drafter, which drafts on")
-                    },
+                    drafter_out: Answer::Acts,
                     own_drafts: Answer::Cannot("the model has no next-token layer"),
                 }
             }
@@ -173,7 +169,7 @@ impl Architecture {
                     expert_bonus: Answer::Cannot("this model's picks are not steered"),
                     drafter: next,
                     draft_card: Answer::Cannot("the next-token layer runs on the model's GPU"),
-                    drafter_out: Answer::Cannot("a test cannot score a next-token layer"),
+                    drafter_out: next,
                     own_drafts: next,
                 }
             }

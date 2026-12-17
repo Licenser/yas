@@ -1,16 +1,11 @@
-use super::{Compressor, Pending, joined};
+use super::{Compressor, Pending};
 use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::load::Loader;
-use crate::gpu::Gpu;
+use crate::sequence::fixture::only;
 use crate::tokens::Position;
 use crate::weights::read_in;
-use proptest::collection::vec;
 use proptest::prelude::*;
-use std::sync::LazyLock;
-
-/// The GPU with the most memory, shared by the tests of this process.
-static GPU: LazyLock<Gpu> = LazyLock::new(|| Gpu::new(Gpu::roomiest().unwrap()).unwrap());
 
 /// The tiny model's compressing layers, with their ratios.
 fn compressing(config: &Config) -> Vec<(usize, usize)> {
@@ -50,16 +45,25 @@ fn run(
     input: &[f32],
     chunks: &[usize],
 ) -> (Vec<f32>, Vec<f32>) {
-    let mut pending = Pending::new(ratio, config.attention.head_dim);
+    let pending = (ratio > 1).then(|| Pending::new(ratio, config.attention.head_dim));
+    let mut sequence = only(pending, |pending, next, walk| {
+        pending
+            .as_mut()
+            .map_or(Ok(()), |pending| pending.walk(next, walk))
+    });
     let (mut latents, mut keys) = (Vec::new(), Vec::new());
     let mut start = 0;
     for &tokens in chunks {
         let span = start * config.dim..(start + tokens) * config.dim;
         let position = Position(u32::try_from(start).unwrap());
-        for compressed in compressor.compress(&input[span], position, &mut pending) {
+        let end = Position(u32::try_from(start + tokens).unwrap());
+        sequence.make_room(None, end).unwrap();
+        let pending = sequence.parts_mut().held.as_mut();
+        for compressed in compressor.compress(&input[span], position, pending) {
             latents.extend(compressed.latent);
             keys.extend(compressed.key);
         }
+        sequence.read_to(end);
         start += tokens;
     }
     (latents, keys)
@@ -109,23 +113,5 @@ proptest! {
         };
         let alone = bits(run(&compressor, &config, ratio, &input, &[1; 20]));
         prop_assert_eq!(bits(run(&compressor, &config, ratio, &input, &chunks)), alone);
-    }
-}
-
-proptest! {
-    /// A group's held floats joined to new ones are the first `held` of the pending floats, then
-    /// the new ones, bit for bit: the copies write the whole buffer.
-    #[test]
-    fn held_floats_join_the_new_ones(
-        pending in vec(-1e3_f32..1e3, 1..64),
-        new in vec(-1e3_f32..1e3, 1..64),
-        held in 0_usize..64,
-    ) {
-        let held = held.min(pending.len());
-        let pending_on = GPU.upload(&pending).unwrap();
-        let got = joined(&GPU, &pending_on, held, GPU.upload(&new).unwrap()).unwrap();
-        let want = pending[..held].iter().chain(&new);
-        let bits = |values: Vec<f32>| values.into_iter().map(f32::to_bits).collect::<Vec<_>>();
-        prop_assert_eq!(bits(GPU.download(&got).unwrap()), bits(want.copied().collect()));
     }
 }

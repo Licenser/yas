@@ -1,5 +1,5 @@
 use super::Cli;
-use crate::deepseek41::model::draft::{Limits, Verify};
+use crate::drafting::{Limits, Verify};
 use crate::gpu::Bytes;
 use crate::model::asked::DraftSource;
 use crate::payoff::Rule;
@@ -65,8 +65,9 @@ fn a_rule_needs_a_drafter_and_one_of_the_forms() {
     }
 }
 
-/// A server with a drafter reads the limits that rest it when they are given, and none else; the
-/// limits are turned down without a drafter, and limits that do not parse are turned down.
+/// A server with a drafter, or that drafts with the model's own layer, reads the limits that rest it
+/// when they are given, and none else; the limits are turned down where nothing drafts, and limits
+/// that do not parse are turned down.
 #[test]
 fn drafter_out_reads_its_limits_beside_a_drafter() {
     let out = |args: &[&str]| {
@@ -75,8 +76,10 @@ fn drafter_out_reads_its_limits_beside_a_drafter() {
     let limits: Limits = "3:256:4096".parse().unwrap();
     let drafter = ["yas", "--drafter", "d.gguf"];
     assert_eq!(out(&drafter).unwrap(), None);
-    let given = [&drafter[..], &["--drafter-out", "3:256:4096"]].concat();
-    assert_eq!(out(&given).unwrap(), Some(limits));
+    for drafts in [&drafter[..], &["yas", "--own-drafts"]] {
+        let given = [drafts, &["--drafter-out", "3:256:4096"]].concat();
+        assert_eq!(out(&given).unwrap(), Some(limits));
+    }
     let alone = out(&["yas", "--drafter-out", "3:256:4096"]).unwrap_err();
     assert_eq!(alone.kind(), ErrorKind::MissingRequiredArgument);
     let short = [&drafter[..], &["--drafter-out", "3:256"]].concat();

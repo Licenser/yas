@@ -13,10 +13,10 @@ use yas::api::{self, Load};
 use yas::calls::CallLog;
 use yas::cli::Cli;
 use yas::console::Console;
-use yas::deepseek41::model::draft::Drafting;
 use yas::engine::{self, Engine, Job, Learned, Queue, QueueDepth, Teller};
 use yas::gguf::{Metadata, MetadataError};
 use yas::gui::{self, Files, NoPage};
+use yas::model::Drafting;
 use yas::model::load::{LoadError, Loaded, Opened};
 use yas::openai::ModelId;
 use yas::progress::{LoadProgress, Phase};
@@ -274,12 +274,10 @@ impl Loading {
         let _ = loaded.send(Ok(holding.context));
         // Pinned once the load's threads have started, which then keep every CPU.
         threads::keep_engine_core();
-        let (rule, breaker) = reads.unzip();
-        let drafts = (drafter.as_ref().zip(rule)).map(|(drafter, rule)| {
-            let drafting = Drafting::new(drafter, rule, holding.context);
-            (drafter, drafting, breaker.flatten())
+        let drafts = reads.and_then(|(rule, breaker)| {
+            let drafting = Drafting::of(&model, drafter.as_ref(), rule, holding.context)?;
+            Some((drafting, breaker))
         });
-        let own_drafts = rule.filter(|_| drafter.is_none());
         let teller = Teller::new(self.board, &cards.model);
         engine::serve(
             queue,
@@ -289,7 +287,6 @@ impl Loading {
             self.learned,
             self.log,
             drafts,
-            own_drafts,
             teller,
         );
     }

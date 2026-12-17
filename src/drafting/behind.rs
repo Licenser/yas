@@ -28,6 +28,12 @@ pub struct Read {
 }
 
 impl Behind {
+    /// How many tokens the layer has read: those at the positions before it.
+    #[must_use]
+    pub const fn read(&self) -> usize {
+        self.from
+    }
+
     /// The trunk's rows it keeps: one for each position from `from - 1` to the trunk's last.
     #[must_use]
     pub fn rows(&self) -> usize {
@@ -56,20 +62,6 @@ impl Behind {
         };
         self.tokens.extend_from_slice(&tokens[skip..]);
         self.to += tokens.len();
-    }
-
-    /// Takes the trunk back to position `to`, its rows after `to - 1` dropped.
-    ///
-    /// # Panics
-    ///
-    /// When `to` is past the trunk's next position or drops a token the layer read.
-    pub fn cut(&mut self, to: usize) {
-        assert!(
-            to <= self.to && to >= self.from.min(self.to),
-            "within what the layer has yet to read"
-        );
-        self.tokens.truncate(to.saturating_sub(self.from));
-        self.to = to;
     }
 
     /// What the layer has yet to read, then `token`, the trunk's next; the layer is then ahead.

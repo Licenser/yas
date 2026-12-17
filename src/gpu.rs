@@ -27,8 +27,8 @@ use crate::threads::crew;
 use cudarc::driver::sys::{self, CUdevice_attribute, CUevent_flags};
 use cudarc::driver::{
     CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, CudaView, CudaViewMut,
-    DevicePtr, DevicePtrMut, DeviceRepr, DriverError, LaunchArgs, LaunchConfig, PinnedHostSlice,
-    PushKernelArg, ValidAsZeroBits, result,
+    DevicePtr, DevicePtrMut, DeviceRepr, DeviceSlice, DriverError, LaunchArgs, LaunchConfig,
+    PinnedHostSlice, PushKernelArg, ValidAsZeroBits, result,
 };
 use half::f16;
 use serde::Serialize;
@@ -2129,6 +2129,30 @@ impl Gpu {
         Ok(Bytes(free))
     }
 
+    /// The memory that new buffers can take: what is free on the GPU, and what its pools hold unused.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when CUDA cannot tell.
+    pub fn available(&self) -> Result<Bytes, GpuError> {
+        let [_, passes] = pooled(passes_pool(self.stream.context())?)?;
+        let [_, lasting] = pooled(self.lasting.0)?;
+        Ok(Bytes(self.free()?.0 + passes + lasting))
+    }
+
+    /// How much of `needs` is more than new buffers can take; a GPU is not asked where nothing is
+    /// needed.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when CUDA cannot tell.
+    pub fn lacks(&self, needs: Bytes) -> Result<Bytes, GpuError> {
+        if needs == Bytes(0) {
+            return Ok(needs);
+        }
+        Ok(Bytes(needs.0.saturating_sub(self.available()?.0)))
+    }
+
     /// The GPU's memory: what is still free, and all there is. A thread in a CUDA context stays in
     /// it, as its work on another GPU counts on.
     ///
@@ -2323,9 +2347,21 @@ impl Gpu {
         to: &mut CudaSlice<T>,
         at: usize,
     ) -> Result<(), GpuError> {
-        let mut place = to.slice_mut(at..at + values.len());
+        self.upload_into(values, &mut to.slice_mut(at..at + values.len()))
+    }
+
+    /// Copies `values` into `to`, which holds as many.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the copy fails.
+    pub fn upload_into<T: DeviceRepr>(
+        &self,
+        values: &[T],
+        to: &mut CudaViewMut<T>,
+    ) -> Result<(), GpuError> {
         self.timed(c"upload", size_of_val(values), || {
-            Ok(self.stream.memcpy_htod(values, &mut place)?)
+            Ok(self.stream.memcpy_htod(values, to)?)
         })
     }
 
@@ -2492,10 +2528,7 @@ impl Gpu {
     fn hand_back(&self) -> Result<(), GpuError> {
         self.free_spare();
         self.wait_for_streams()?;
-        let mut pool = ptr::null_mut();
-        let device = self.stream.context().cu_device();
-        // SAFETY: the driver writes the device's pool to `pool`.
-        unsafe { sys::cuDeviceGetDefaultMemPool(&raw mut pool, device) }.result()?;
+        let pool = passes_pool(self.stream.context())?;
         // SAFETY: trimming releases only memory no buffer holds.
         unsafe { sys::cuMemPoolTrimTo(pool, 0) }.result()?;
         Ok(())
@@ -2570,8 +2603,17 @@ impl Gpu {
         values: &CudaSlice<T>,
         len: usize,
     ) -> Result<Vec<T>, GpuError> {
-        let (first, bytes) = (values.slice(..len), len * size_of::<T>());
-        let values = self.timed(c"download", bytes, || Ok(self.stream.clone_dtoh(&first)?))?;
+        self.download_view(&values.slice(..len))
+    }
+
+    /// [`Gpu::download`] of a view.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the copy or any work queued before it fails.
+    pub fn download_view<T: DeviceRepr>(&self, values: &CudaView<T>) -> Result<Vec<T>, GpuError> {
+        let bytes = values.num_bytes();
+        let values = self.timed(c"download", bytes, || Ok(self.stream.clone_dtoh(values)?))?;
         self.report()?;
         Ok(values)
     }
@@ -3296,12 +3338,34 @@ fn first_stream(context: &Arc<CudaContext>) -> Result<Arc<CudaStream>, DriverErr
     stream
 }
 
+/// The pool the passes' buffers come from, that of `context`'s device.
+fn passes_pool(context: &CudaContext) -> Result<sys::CUmemoryPool, DriverError> {
+    let mut pool = ptr::null_mut();
+    // SAFETY: the driver writes the device's pool to `pool`.
+    unsafe { sys::cuDeviceGetDefaultMemPool(&raw mut pool, context.cu_device()) }.result()?;
+    Ok(pool)
+}
+
+/// The bytes `pool` holds of its GPU's memory, and how many of them no buffer takes.
+fn pooled(pool: sys::CUmemoryPool) -> Result<[usize; 2], DriverError> {
+    use sys::CUmemPool_attribute::{
+        CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT, CU_MEMPOOL_ATTR_USED_MEM_CURRENT,
+    };
+    let count = |attribute| {
+        let mut bytes = 0_u64;
+        // SAFETY: the attribute is a 64-bit value.
+        unsafe { sys::cuMemPoolGetAttribute(pool, attribute, (&raw mut bytes).cast()) }.result()?;
+        Ok(usize::try_from(bytes).expect("a 64-bit host"))
+    };
+    let reserved = count(CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT)?;
+    let used = count(CU_MEMPOOL_ATTR_USED_MEM_CURRENT)?;
+    Ok([reserved, reserved.saturating_sub(used)])
+}
+
 /// Makes the pool of `context`'s device keep freed memory for later buffers instead of handing it
 /// back at each wait.
 fn keep_freed_memory(context: &CudaContext) -> Result<(), DriverError> {
-    let mut pool = std::ptr::null_mut();
-    // SAFETY: the driver writes the device's pool to `pool`.
-    unsafe { sys::cuDeviceGetDefaultMemPool(&raw mut pool, context.cu_device()) }.result()?;
+    let pool = passes_pool(context)?;
     let mut keep = u64::MAX;
     // SAFETY: the threshold is a 64-bit value.
     unsafe {

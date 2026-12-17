@@ -830,12 +830,13 @@ extern "C" __global__ void prepare_heads_f32(const float* __restrict__ from, int
 }
 
 // Block (block of keys), a warp: the pooled index key of block `first + blockIdx.x` into its row of `out`: the mean of
-// its `ratio` rows of `head_dim` f16 in `raw`, prepared as prepare_head says for the block's first position.
+// its `ratio` rows of `head_dim` f16 in `raw`, which starts with block `first`, prepared as prepare_head says for the
+// block's first position.
 extern "C" __global__ void pool_blocks(const __half* __restrict__ raw, const float* __restrict__ weight,
                                        float* __restrict__ out, int head_dim, int ratio, int first, int rope_dim,
                                        float base, float eps) {
     const int block = first + blockIdx.x;
-    const __half* rows = raw + static_cast<size_t>(block) * ratio * head_dim;
+    const __half* rows = raw + static_cast<size_t>(blockIdx.x) * ratio * head_dim;
     const float share = 1.0f / ratio;
     auto mean = [&](int d) {
         float sum = 0.0f;

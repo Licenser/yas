@@ -6,13 +6,19 @@ mod tests;
 
 use crate::tokens::TokenId;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 /// The ids of a draft head's rows: the first `first` ids, then each id past them that a sequence
-/// has read, once, in the order first read.
+/// has read, once, in the order first read. Copies share the latter until one reads another.
 #[derive(Clone, Debug)]
 pub struct HeadIds {
     first: usize,
-    later: Vec<TokenId>,
+    later: Arc<Later>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Later {
+    ids: Vec<TokenId>,
     held: HashSet<TokenId>,
 }
 
@@ -22,32 +28,37 @@ impl HeadIds {
     pub fn new(first: usize) -> Self {
         Self {
             first,
-            later: Vec::new(),
-            held: HashSet::new(),
+            later: Arc::default(),
         }
     }
 
-    /// Notes `tokens` read; whether that added a row.
-    pub fn read(&mut self, tokens: &[TokenId]) -> bool {
-        let before = self.later.len();
+    /// Notes `tokens` read.
+    pub fn read(&mut self, tokens: &[TokenId]) {
         for &token in tokens {
-            if token.0 as usize >= self.first && self.held.insert(token) {
-                self.later.push(token);
+            if token.0 as usize >= self.first && !self.later.held.contains(&token) {
+                let later = Arc::make_mut(&mut self.later);
+                later.held.insert(token);
+                later.ids.push(token);
             }
         }
-        self.later.len() > before
+    }
+
+    /// Whether the two are copies of one another, with the same rows.
+    #[must_use]
+    pub fn shares(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.later, &other.later)
     }
 
     /// The ids read past the first ones, in the order first read.
     #[must_use]
     pub fn later(&self) -> &[TokenId] {
-        &self.later
+        &self.later.ids
     }
 
     /// How many rows the head has.
     #[must_use]
     pub fn rows(&self) -> usize {
-        self.first + self.later.len()
+        self.first + self.later.ids.len()
     }
 
     /// The id of the head's row `row`.
@@ -58,7 +69,7 @@ impl HeadIds {
     #[must_use]
     pub fn id(&self, row: usize) -> TokenId {
         match row.checked_sub(self.first) {
-            Some(later) => self.later[later],
+            Some(later) => self.later.ids[later],
             None => TokenId(u32::try_from(row).expect("ids fit in u32")),
         }
     }

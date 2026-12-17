@@ -1,7 +1,6 @@
 use super::decode::chances;
-use super::{Around, Card, Draft, DraftSettings, Drafter, Kind, hottest};
-use crate::deepseek41::config;
-use crate::deepseek41::config::ConfigError;
+use super::{Around, Card, Draft, DraftSettings, Drafter, Handed, Kind, hottest};
+use crate::deepseek41::config::{self, ConfigError};
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::model::Model;
 use crate::experts::ExpertId;
@@ -385,7 +384,8 @@ fn settings_the_stages_do_not_calculate_are_refused() {
 }
 
 /// Handed the backbone's last row at each position as its head read it, and the keys and picks of
-/// the target layers there, `DFly2` drafts the reference's tokens with its logits and chances.
+/// the target layers there, `DFly2` drafts the reference's tokens with its logits and chances, and no
+/// further than after the first whose chance is below what its plan makes another from.
 #[test]
 fn dfly2_drafts_what_the_reference_drafts() {
     let (tiny_model, fly_model) = (
@@ -412,8 +412,18 @@ fn dfly2_drafts_what_the_reference_drafts() {
                 .collect()
         };
         let picks: Vec<Vec<usize>> = picks.iter().map(row).collect();
-        let row = &hidden[p * dim..(p + 1) * dim];
-        got.push(drafter.fly(&model, &sequence, tokens[p + 1], row, &picks));
+        let normed = hidden[p * dim..(p + 1) * dim].to_vec();
+        let handed = Handed { normed, picks };
+        let fly = |plan| drafter.fly(&model, &sequence, tokens[p + 1], &handed, plan);
+        let whole = fly(Plan::Count(usize::MAX));
+        // Cut where the chance that all hit falls below what a further draft needs.
+        let all = chances(&whole.confidence);
+        for make in all.iter().map(|chance| chance * 1.001) {
+            let last = all.iter().position(|chance| *chance < make).unwrap();
+            let cut = fly(Plan::Chances { read: 0.0, make });
+            assert_eq!(cut.tokens, whole.tokens[..=last]);
+        }
+        got.push(whole);
     }
     let picked: Vec<i32> = (got.iter().flat_map(|d| &d.tokens))
         .map(|t| i32::try_from(t.0).unwrap())

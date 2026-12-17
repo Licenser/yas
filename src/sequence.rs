@@ -1,0 +1,1437 @@
+//! What a conversation holds between its passes, whatever model it is of: a model names the parts,
+//! and how they grow, are marked, go back, leave for host memory and return is written here once.
+
+#[cfg(test)]
+pub(crate) mod fixture;
+#[cfg(test)]
+mod tests;
+
+use crate::gpu::{Buffer, Bytes, Gpu, GpuError};
+use crate::tokens::{Position, TokenCount, TokenId};
+use cudarc::driver::{CudaSlice, CudaView, CudaViewMut, DeviceRepr, DeviceSlice, ValidAsZeroBits};
+use half::f16;
+use std::mem;
+use std::ops::Range;
+
+/// How many places a sequence keeps to go back to, its latest: the three a prompt leaves, and as
+/// many of earlier prompts or in front of earlier user turns, where an edited prompt parts.
+pub const MARKS: usize = 6;
+
+/// The most tokens of a pass that any model takes back inside: a step's token and its drafts.
+pub const STEP: usize = 16;
+
+/// The positions a sequence's rows get room for beyond those they must hold, at the least.
+const LEAST_GROWTH: usize = 1024;
+
+/// The positions the rows of an unfinished group have room for past the group: so many tokens pass
+/// before its rows are moved back to the first.
+const GROUP_ROOM: usize = 4 * STEP;
+
+/// The positions rows get room for when they must hold `positions` of at most `most`: a quarter
+/// more, as growing copies them all.
+#[must_use]
+pub fn room_for(positions: usize, most: usize) -> usize {
+    let room = positions + (positions / 4).max(LEAST_GROWTH);
+    room.min(most).max(positions)
+}
+
+/// What a model's sequences hold.
+pub trait Parts {
+    /// The most tokens of a pass it can be taken back inside, at most [`STEP`].
+    const BACK: usize;
+
+    /// What lies in host memory alone, little enough to be copied with each step that reads drafts.
+    type Notes: Clone;
+
+    fn notes(&self) -> &Self::Notes;
+
+    fn notes_mut(&mut self) -> &mut Self::Notes;
+
+    /// Shows each part to `walk`, in the same order each time, with the positions it holds after
+    /// the `next` the sequence read and as its notes say.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Walk::part`].
+    fn walk(&mut self, next: usize, walk: &mut Walk) -> Result<(), GpuError>;
+
+    /// The bytes it holds beside its parts, which no mark and no copy keeps.
+    fn beside(&self) -> Bytes {
+        Bytes(0)
+    }
+}
+
+/// Nothing at all, as a drafter keeps whose model's own sequence holds what it reads.
+impl Parts for () {
+    type Notes = ();
+
+    const BACK: usize = 1;
+
+    fn notes(&self) -> &() {
+        self
+    }
+
+    fn notes_mut(&mut self) -> &mut () {
+        self
+    }
+
+    fn walk(&mut self, _: usize, _: &mut Walk) -> Result<(), GpuError> {
+        Ok(())
+    }
+}
+
+/// Numbers a part holds.
+///
+/// # Safety
+///
+/// Every pattern of bits is a value.
+pub unsafe trait Number: DeviceRepr + ValidAsZeroBits + Copy + Default {}
+
+// SAFETY: floats and integers are values with any bits.
+unsafe impl Number for f32 {}
+// SAFETY: as above.
+unsafe impl Number for f16 {}
+// SAFETY: as above.
+unsafe impl Number for u16 {}
+// SAFETY: as above.
+unsafe impl Number for u8 {}
+
+/// Numbers in host memory, or on the GPU that runs the layers.
+#[derive(Debug)]
+enum Values<T> {
+    Host(Vec<T>),
+    Gpu(Buffer<T>),
+}
+
+impl<T> Default for Values<T> {
+    fn default() -> Self {
+        Self::Host(Vec::new())
+    }
+}
+
+impl<T: Number> Values<T> {
+    /// `len` zeros on `gpu`, else in host memory.
+    fn zeros(gpu: Option<&Gpu>, len: usize) -> Result<Self, GpuError> {
+        Ok(match gpu {
+            Some(gpu) => Self::Gpu(gpu.lasting_zeros(len)?),
+            None => Self::Host(vec![T::default(); len]),
+        })
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Host(values) => values.len(),
+            Self::Gpu(values) => values.len(),
+        }
+    }
+
+    /// The bytes it takes.
+    fn bytes(&self) -> usize {
+        self.len() * size_of::<T>()
+    }
+
+    /// Copies its values at `span` to the bytes of `to` from `at` on.
+    fn copy_out(
+        &self,
+        gpu: Option<&Gpu>,
+        span: Range<usize>,
+        to: &mut Values<u8>,
+        at: usize,
+    ) -> Result<(), GpuError> {
+        let end = at + span.len() * size_of::<T>();
+        match (self, to, gpu) {
+            (Self::Host(from), Values::Host(to), _) => {
+                to[at..end].copy_from_slice(bytes_of(&from[span]));
+                Ok(())
+            }
+            (Self::Gpu(from), Values::Gpu(to), Some(gpu)) => {
+                gpu.copy_into(&viewed(&from.slice(span)), &mut to.slice_mut(at..end))
+            }
+            _ => panic!("a part and its copy in one place"),
+        }
+    }
+
+    /// Copies the bytes of `from` from `at` on to its values at `span`.
+    fn copy_in(
+        &mut self,
+        gpu: Option<&Gpu>,
+        span: Range<usize>,
+        from: &Values<u8>,
+        at: usize,
+    ) -> Result<(), GpuError> {
+        let end = at + span.len() * size_of::<T>();
+        match (self, from, gpu) {
+            (Self::Host(to), Values::Host(from), _) => {
+                bytes_of_mut(&mut to[span]).copy_from_slice(&from[at..end]);
+                Ok(())
+            }
+            (Self::Gpu(to), Values::Gpu(from), Some(gpu)) => gpu.copy_into(
+                &from.slice(at..end),
+                &mut viewed_mut(&mut to.slice_mut(span)),
+            ),
+            _ => panic!("a part and its copy in one place"),
+        }
+    }
+
+    /// The bytes of its values at `span`, in host memory.
+    fn save(&self, gpu: Option<&Gpu>, span: Range<usize>) -> Result<Vec<u8>, GpuError> {
+        match (self, gpu) {
+            (Self::Host(values), _) => Ok(bytes_of(&values[span]).to_vec()),
+            (Self::Gpu(_), _) if span.is_empty() => Ok(Vec::new()),
+            (Self::Gpu(values), Some(gpu)) => gpu.download_view(&viewed(&values.slice(span))),
+            (Self::Gpu(_), None) => panic!("the GPU of the part"),
+        }
+    }
+
+    /// Takes `saved`, the bytes of its first values.
+    fn load(&mut self, gpu: Option<&Gpu>, saved: &[u8]) -> Result<(), GpuError> {
+        let len = saved.len() / size_of::<T>();
+        match (self, gpu) {
+            (_, _) if saved.is_empty() => Ok(()),
+            (Self::Host(values), _) => {
+                bytes_of_mut(&mut values[..len]).copy_from_slice(saved);
+                Ok(())
+            }
+            (Self::Gpu(values), Some(gpu)) => {
+                gpu.upload_into(saved, &mut viewed_mut(&mut values.slice_mut(..len)))
+            }
+            (Self::Gpu(_), None) => panic!("the GPU of the part"),
+        }
+    }
+}
+
+/// The bytes of `values`.
+fn bytes_of<T: Number>(values: &[T]) -> &[u8] {
+    // SAFETY: numbers have no padding, and bytes lie at any address.
+    unsafe { std::slice::from_raw_parts(values.as_ptr().cast(), size_of_val(values)) }
+}
+
+/// The bytes of `values`, to be written.
+fn bytes_of_mut<T: Number>(values: &mut [T]) -> &mut [u8] {
+    // SAFETY: as `bytes_of`, and any bytes are numbers.
+    unsafe { std::slice::from_raw_parts_mut(values.as_mut_ptr().cast(), size_of_val(values)) }
+}
+
+/// The bytes of `values` on a GPU.
+fn viewed<'v, T: Number>(values: &CudaView<'v, T>) -> CudaView<'v, u8> {
+    // SAFETY: as `bytes_of`.
+    unsafe { values.transmute(values.num_bytes()) }.expect("as many bytes as the values have")
+}
+
+/// The bytes of `values` on a GPU, to be written.
+fn viewed_mut<'v, T: Number>(values: &'v mut CudaViewMut<'_, T>) -> CudaViewMut<'v, u8> {
+    let bytes = values.num_bytes();
+    // SAFETY: as `bytes_of_mut`.
+    unsafe { values.transmute_mut(bytes) }.expect("as many bytes as the values have")
+}
+
+/// How a part's rows follow the positions a sequence read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    /// A row for each whole group of `per` positions.
+    Rows { per: usize },
+    /// The last `slots` positions' rows, each in the slot of its position modulo `slots`.
+    Window { slots: usize },
+    /// A row for each position of the unfinished group of `ratio`, and for those before it from
+    /// `first` on, whose row is the first.
+    Group { ratio: usize, first: usize },
+    /// One row that each pass replaces, of zeros before the first; where `again`, going back inside
+    /// a pass leaves it as before the pass, for the model to read the tokens kept once more.
+    State { again: bool },
+}
+
+/// A part of what a sequence holds: rows of as many numbers each, in memory from the first pass on.
+#[derive(Debug)]
+pub struct Part<T> {
+    values: Values<T>,
+    width: usize,
+    shape: Shape,
+}
+
+impl<T: Number> Part<T> {
+    fn new(width: usize, shape: Shape) -> Self {
+        Self {
+            values: Values::default(),
+            width,
+            shape,
+        }
+    }
+
+    /// A row of `width` for each whole group of `per` positions.
+    #[must_use]
+    pub fn rows(width: usize, per: usize) -> Self {
+        Self::new(width, Shape::Rows { per })
+    }
+
+    /// A row of `width` for each of the last `slots` positions, in the slot of its position modulo
+    /// `slots`.
+    #[must_use]
+    pub fn window(width: usize, slots: usize) -> Self {
+        Self::new(width, Shape::Window { slots })
+    }
+
+    /// A row of `width` for each position of the unfinished group of `ratio` positions.
+    #[must_use]
+    pub fn group(width: usize, ratio: usize) -> Self {
+        Self::new(width, Shape::Group { ratio, first: 0 })
+    }
+
+    /// `len` numbers that each pass replaces, zeros before the first.
+    #[must_use]
+    pub fn state(len: usize) -> Self {
+        Self::new(len, Shape::State { again: false })
+    }
+
+    /// A state that going back inside a pass leaves as it was before the pass, for the model to
+    /// have it take in the tokens kept once more.
+    #[must_use]
+    pub fn state_read_again(len: usize) -> Self {
+        Self::new(len, Shape::State { again: true })
+    }
+
+    /// Its numbers on the GPU that runs the layers.
+    ///
+    /// # Panics
+    ///
+    /// When they lie in host memory.
+    #[must_use]
+    pub fn on_gpu(&self) -> &Buffer<T> {
+        match &self.values {
+            Values::Gpu(values) => values,
+            Values::Host(_) => panic!("a part on the GPU from the pass's begin on"),
+        }
+    }
+
+    /// Its numbers on the GPU that runs the layers, to be written.
+    ///
+    /// # Panics
+    ///
+    /// As [`Part::on_gpu`].
+    pub fn on_gpu_mut(&mut self) -> &mut Buffer<T> {
+        match &mut self.values {
+            Values::Gpu(values) => values,
+            Values::Host(_) => panic!("a part on the GPU from the pass's begin on"),
+        }
+    }
+
+    /// Its numbers in host memory.
+    ///
+    /// # Panics
+    ///
+    /// When they lie on a GPU.
+    #[must_use]
+    pub fn on_host(&self) -> &[T] {
+        match &self.values {
+            Values::Host(values) => values,
+            Values::Gpu(_) => panic!("a part of a model on the host"),
+        }
+    }
+
+    /// Its numbers in host memory, to be written.
+    ///
+    /// # Panics
+    ///
+    /// As [`Part::on_host`].
+    pub fn on_host_mut(&mut self) -> &mut Vec<T> {
+        match &mut self.values {
+            Values::Host(values) => values,
+            Values::Gpu(_) => panic!("a part of a model on the host"),
+        }
+    }
+
+    /// The `len` numbers from row `first` on.
+    #[must_use]
+    pub fn span(&self, first: usize, len: usize) -> Range<usize> {
+        first * self.width..first * self.width + len
+    }
+
+    /// Its first `rows` rows in host memory.
+    ///
+    /// # Panics
+    ///
+    /// As [`Part::on_host`].
+    #[must_use]
+    pub fn first_rows(&self, rows: usize) -> &[T] {
+        &self.on_host()[..rows * self.width]
+    }
+
+    /// Writes `new` from row `first` on, in host memory.
+    ///
+    /// # Panics
+    ///
+    /// As [`Part::on_host`], and when a pass has outgrown its room.
+    pub fn put_on_host(&mut self, first: usize, new: &[T]) {
+        let span = self.span(first, new.len());
+        self.on_host_mut()[span].copy_from_slice(new);
+    }
+
+    /// Writes `new` from row `first` on, on `gpu`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot copy it.
+    ///
+    /// # Panics
+    ///
+    /// As [`Part::on_gpu`], and when a pass has outgrown its room.
+    pub fn put(&mut self, gpu: &Gpu, first: usize, new: &CudaSlice<T>) -> Result<(), GpuError> {
+        let span = self.span(first, new.len());
+        gpu.copy_into(&new.slice(..), &mut self.on_gpu_mut().slice_mut(span))
+    }
+
+    /// The numbers of the slot of `position` in a window.
+    ///
+    /// # Panics
+    ///
+    /// When it is no window.
+    #[must_use]
+    pub fn slot(&self, position: usize) -> Range<usize> {
+        let Shape::Window { slots } = self.shape else {
+            panic!("a window")
+        };
+        let slot = position % slots;
+        slot * self.width..(slot + 1) * self.width
+    }
+
+    /// The numbers of each slot of a window that holds the positions up to `last`, the earliest
+    /// first.
+    ///
+    /// # Panics
+    ///
+    /// When it is no window.
+    pub fn held_slots(&self, last: usize) -> impl Iterator<Item = Range<usize>> {
+        let Shape::Window { slots } = self.shape else {
+            panic!("a window")
+        };
+        (last + 1 - slots.min(last + 1)..=last).map(|position| self.slot(position))
+    }
+
+    /// The numbers a copy of what it holds after `at` positions takes: all of them, or without the
+    /// rows that no later pass writes over.
+    fn held(&self, at: usize, all: bool) -> Range<usize> {
+        let rows = match self.shape {
+            Shape::Rows { per } if all => 0..at / per,
+            Shape::Rows { .. } => 0..0,
+            Shape::Window { slots } => 0..at.min(slots),
+            Shape::Group { ratio, first } => at - at % ratio - first..at - first,
+            Shape::State { .. } => 0..usize::from(at > 0),
+        };
+        rows.start * self.width..rows.end * self.width
+    }
+
+    /// What a pass over the positions `from..to` writes over and going back inside it needs: the
+    /// slots of a window that it takes, each run's first position and its numbers, or a state that
+    /// is read again.
+    fn slots(
+        &self,
+        from: usize,
+        to: usize,
+    ) -> impl Iterator<Item = (usize, Range<usize>)> + use<T> {
+        let (slots, width, count) = match self.shape {
+            Shape::Window { slots } => (slots, self.width, to - from),
+            Shape::State { again: true } => (1, self.width, 1),
+            _ => (1, 0, 0),
+        };
+        let first = from % slots;
+        let before = count.min(slots - first);
+        [(from, first, before), (from + before, 0, count - before)]
+            .into_iter()
+            .map(move |(at, slot, rows)| (at, slot * width..(slot + rows) * width))
+            .filter(|(_, span)| !span.is_empty())
+    }
+
+    /// Brings `saved`, the bytes of what it held before, to what it holds after `at` positions: of
+    /// rows that grow, whose first for the positions before `same` are the same, the others alone.
+    fn save(
+        &self,
+        gpu: Option<&Gpu>,
+        at: usize,
+        same: usize,
+        saved: &mut Vec<u8>,
+    ) -> Result<(), GpuError> {
+        let mut held = self.held(at, true);
+        let same = match self.shape {
+            Shape::Rows { per } => (same / per).saturating_mul(self.width).min(held.end),
+            _ => 0,
+        };
+        saved.truncate(same * size_of::<T>());
+        held.start += saved.len() / size_of::<T>();
+        let new = self.values.save(gpu, held)?;
+        if saved.is_empty() {
+            *saved = new;
+        } else {
+            saved.extend(new);
+        }
+        Ok(())
+    }
+
+    /// The rows an unfinished group of `ratio` has room for.
+    const fn group_rows(ratio: usize) -> usize {
+        ratio + GROUP_ROOM
+    }
+
+    /// The rows it has room for to hold `positions`.
+    const fn rows_for(&self, positions: usize) -> usize {
+        match self.shape {
+            Shape::Rows { per } => positions.div_ceil(per),
+            Shape::Window { slots } => slots,
+            Shape::Group { ratio, .. } => Self::group_rows(ratio),
+            Shape::State { .. } => 1,
+        }
+    }
+
+    /// Gives it room on `gpu`, else in host memory, for a pass that ends before position `to`; it
+    /// holds `at` positions, and rows that grow get room for `room`.
+    fn make_room(
+        &mut self,
+        gpu: Option<&Gpu>,
+        at: usize,
+        to: usize,
+        room: usize,
+    ) -> Result<(), GpuError> {
+        let [least, rows] = [to, room].map(|positions| self.rows_for(at.max(positions)));
+        if self.values.len() == 0 {
+            self.begin_group(at);
+            self.values = Values::zeros(gpu, rows * self.width)?;
+        } else if self.values.len() < least * self.width {
+            let mut grown = Values::zeros(gpu, rows * self.width)?;
+            let held = self.held(at, true);
+            match (&self.values, &mut grown, gpu) {
+                (Values::Host(from), Values::Host(to), _) => {
+                    to[held.clone()].copy_from_slice(&from[held]);
+                }
+                (Values::Gpu(from), Values::Gpu(to), Some(gpu)) => {
+                    gpu.copy_into(&from.slice(held.clone()), &mut to.slice_mut(held))?;
+                }
+                _ => panic!("a part stays where its sequence is"),
+            }
+            self.values = grown;
+        }
+        self.slide(gpu, at, to)
+    }
+
+    /// Has the first row be that of the group unfinished after `at` positions, in a part that holds
+    /// one.
+    fn begin_group(&mut self, at: usize) {
+        if let Shape::Group { ratio, first } = &mut self.shape {
+            *first = at - at % *ratio;
+        }
+    }
+
+    /// Moves the rows of an unfinished group to the first, where those up to position `to` have
+    /// room there alone.
+    fn slide(&mut self, gpu: Option<&Gpu>, at: usize, to: usize) -> Result<(), GpuError> {
+        let Shape::Group { ratio, first } = &mut self.shape else {
+            return Ok(());
+        };
+        let (from, room) = (at - at % *ratio, Self::group_rows(*ratio));
+        if to.saturating_sub(*first) <= room || to.saturating_sub(from) > room || from == *first {
+            return Ok(());
+        }
+        let (moved, held) = ((from - *first) * self.width, (at - from) * self.width);
+        match (&mut self.values, gpu) {
+            (Values::Host(values), _) => values.copy_within(moved..moved + held, 0),
+            (Values::Gpu(values), Some(gpu)) if held > 0 => {
+                // Whole groups lie between the two, so they do not overlap.
+                let (mut to, rows) = values.split_at_mut(moved);
+                gpu.copy_into(&rows.slice(..held), &mut to.slice_mut(..held))?;
+            }
+            _ => {}
+        }
+        *first = from;
+        Ok(())
+    }
+}
+
+/// The rows of an unfinished group and of the pass after them on a GPU, one after another.
+#[derive(Debug)]
+pub struct Joined<'p, T> {
+    part: &'p mut Part<T>,
+    /// The rows from the group's first on, where the part has no room for the pass.
+    apart: Option<Buffer<T>>,
+    /// The group's first position.
+    from: usize,
+    /// The pass's first position and the one after its last.
+    start: usize,
+    end: usize,
+}
+
+impl<T: Number> Part<T> {
+    /// The unfinished group's ratio, its first position after `at` positions and the row of that.
+    fn group_at(&self, at: usize) -> (usize, usize, usize) {
+        let Shape::Group { ratio, first } = self.shape else {
+            panic!("an unfinished group")
+        };
+        let from = at - at % ratio;
+        (ratio, from, from - first)
+    }
+
+    /// The rows of its unfinished group with room after them for those of a pass of `tokens` from
+    /// position `start` on, which the pass writes before any work reads them.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or copy them.
+    ///
+    /// # Panics
+    ///
+    /// When it holds no unfinished group, or lies in host memory.
+    pub fn joined(
+        &mut self,
+        gpu: &Gpu,
+        start: Position,
+        tokens: usize,
+    ) -> Result<Joined<'_, T>, GpuError> {
+        let start = start.0 as usize;
+        let (ratio, from, row) = self.group_at(start);
+        let (end, width) = (start + tokens, self.width);
+        let apart = if row + end - from > Self::group_rows(ratio) {
+            // SAFETY: the copy writes the group's rows, and the pass the others.
+            let mut rows = unsafe { gpu.unwritten((end - from) * width) }?;
+            if start > from {
+                let held = row * width..(row + start - from) * width;
+                let mut to = rows.slice_mut(..held.len());
+                gpu.copy_into(&self.on_gpu().slice(held), &mut to)?;
+            }
+            Some(rows)
+        } else {
+            None
+        };
+        Ok(Joined {
+            part: self,
+            apart,
+            from,
+            start,
+            end,
+        })
+    }
+
+    /// The rows of its unfinished group with `new`, the pass's rows from position `start` on, after
+    /// them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Part::joined`].
+    ///
+    /// # Panics
+    ///
+    /// As [`Part::joined`], and when `new` is not whole rows.
+    pub fn joined_with(
+        &mut self,
+        gpu: &Gpu,
+        start: Position,
+        new: Buffer<T>,
+    ) -> Result<Joined<'_, T>, GpuError> {
+        let tokens = new.len() / self.width;
+        assert_eq!(new.len(), tokens * self.width, "whole rows");
+        let at = start.0 as usize;
+        let (ratio, from, _) = self.group_at(at);
+        if at == from && tokens > Self::group_rows(ratio) {
+            return Ok(Joined {
+                part: self,
+                apart: Some(new),
+                from,
+                start: at,
+                end: at + tokens,
+            });
+        }
+        let mut joined = self.joined(gpu, start, tokens)?;
+        let (rows, first) = joined.pass();
+        let mut to = rows.slice_mut(first..first + new.len());
+        gpu.copy_into(&new.slice(..), &mut to)?;
+        Ok(joined)
+    }
+
+    /// [`Part::joined`] in host memory: the rows from the group's first position on.
+    ///
+    /// # Panics
+    ///
+    /// When it holds no unfinished group, or lies on a GPU.
+    pub fn joined_on_host(&mut self, start: Position, tokens: usize) -> &mut [T] {
+        let start = start.0 as usize;
+        let (ratio, from, mut row) = self.group_at(start);
+        let (rows, width) = (start + tokens - from, self.width);
+        if row + rows > Self::group_rows(ratio) {
+            let values = self.on_host_mut();
+            values.drain(..row * width);
+            values.resize(rows.max(Self::group_rows(ratio)) * width, T::default());
+            self.shape = Shape::Group { ratio, first: from };
+            row = 0;
+        }
+        &mut self.on_host_mut()[row * width..(row + rows) * width]
+    }
+
+    /// Lets go of the rows in host memory that a pass up to position `end` took past the part's
+    /// room, but for the unfinished group's.
+    ///
+    /// # Panics
+    ///
+    /// As [`Part::joined_on_host`].
+    pub fn leave_on_host(&mut self, end: Position) {
+        let (ratio, from, row) = self.group_at(end.0 as usize);
+        let (held, width) = (end.0 as usize - from, self.width);
+        let values = self.on_host_mut();
+        if values.len() > Self::group_rows(ratio) * width {
+            values.copy_within(row * width..(row + held) * width, 0);
+            values.truncate(Self::group_rows(ratio) * width);
+            values.shrink_to_fit();
+            self.shape = Shape::Group { ratio, first: from };
+        }
+    }
+}
+
+impl<T: Number> Joined<'_, T> {
+    /// The memory the rows lie in, and where in it the pass's own begin.
+    pub fn pass(&mut self) -> (&mut Buffer<T>, usize) {
+        let row = self.row(self.start) * self.part.width;
+        let rows = match &mut self.apart {
+            Some(rows) => rows,
+            None => self.part.on_gpu_mut(),
+        };
+        (rows, row)
+    }
+
+    /// The rows of `positions`, from the group's first on.
+    #[must_use]
+    pub fn rows(&self, positions: Range<usize>) -> CudaView<'_, T> {
+        let width = self.part.width;
+        let span = self.row(positions.start) * width..self.row(positions.end) * width;
+        match &self.apart {
+            Some(rows) => rows.slice(span),
+            None => self.part.on_gpu().slice(span),
+        }
+    }
+
+    /// The positions of the whole groups among the rows.
+    #[must_use]
+    pub fn whole(&self) -> Range<usize> {
+        let (_, end, _) = self.part.group_at(self.end);
+        self.from..end
+    }
+
+    /// The row of `position`.
+    fn row(&self, position: usize) -> usize {
+        match &self.apart {
+            Some(_) => position - self.from,
+            None => position - self.from + self.part.group_at(self.from).2,
+        }
+    }
+
+    /// Leaves the part the unfinished group's rows, which the pass has written.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot copy them.
+    pub fn keep(self, gpu: &Gpu) -> Result<(), GpuError> {
+        let Some(rows) = &self.apart else {
+            return Ok(());
+        };
+        let (ratio, from, _) = self.part.group_at(self.end);
+        let width = self.part.width;
+        self.part.shape = Shape::Group { ratio, first: from };
+        let left = (from - self.from) * width..(self.end - self.from) * width;
+        if left.is_empty() {
+            return Ok(());
+        }
+        let mut to = self.part.on_gpu_mut().slice_mut(..left.len());
+        gpu.copy_into(&rows.slice(left), &mut to)
+    }
+}
+
+/// What is done to every part of a sequence in turn.
+#[derive(Debug)]
+pub struct Walk<'w> {
+    gpu: Option<&'w Gpu>,
+    doing: Doing<'w>,
+}
+
+#[derive(Debug)]
+enum Doing<'w> {
+    /// Gives each room for a pass up to position `to`, rows that grow for `room`, and counts the
+    /// bytes they all take.
+    Room {
+        to: usize,
+        room: usize,
+        bytes: usize,
+    },
+    /// Counts the bytes that the rows that grow take with room for `room` positions.
+    Grown { room: usize, bytes: usize },
+    /// Counts the bytes of a copy of what a mark holds, or of all the parts hold.
+    Count { all: bool, bytes: usize },
+    /// Copies what a mark holds to the bytes of `to` from `end` on.
+    Mark { to: &'w mut Values<u8>, end: usize },
+    /// Takes what a mark holds from the bytes of `from` from `end` on.
+    Back { from: &'w Values<u8>, end: usize },
+    /// Finds the most tokens that a pass writes to slots of their own in every window.
+    Least { tokens: usize },
+    /// Copies what a pass over the positions `pass` writes over to the bytes of `to` from `end` on,
+    /// or only counts it.
+    Slots {
+        pass: Range<usize>,
+        to: Option<&'w mut Values<u8>>,
+        end: usize,
+    },
+    /// Takes what `pass` wrote over for the positions from `cut` on from the bytes of `from`, which
+    /// hold what it wrote over for all of them, from `end` on.
+    Cut {
+        pass: Range<usize>,
+        cut: usize,
+        from: &'w Values<u8>,
+        end: usize,
+    },
+    /// Brings `saved`, the copy of part `part` in host memory whose rows of the positions before
+    /// `same` are the part's, to what the part holds.
+    Save {
+        part: usize,
+        same: usize,
+        seen: usize,
+        saved: &'w mut Vec<u8>,
+    },
+    /// Takes what each part held from host memory.
+    Load {
+        saved: std::slice::Iter<'w, Vec<u8>>,
+    },
+}
+
+impl Walk<'_> {
+    /// Does it to `part`, which holds what the first `at` positions leave.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or copy it.
+    ///
+    /// # Panics
+    ///
+    /// When it loads a sequence of another model.
+    pub fn part<T: Number>(&mut self, part: &mut Part<T>, at: usize) -> Result<(), GpuError> {
+        let gpu = self.gpu;
+        let bytes = |span: &Range<usize>| span.len() * size_of::<T>();
+        match &mut self.doing {
+            Doing::Room { to, room, bytes } => {
+                part.make_room(gpu, at, *to, *room)?;
+                *bytes += part.values.bytes();
+            }
+            Doing::Grown { room, bytes } => {
+                if matches!(part.shape, Shape::Rows { .. }) {
+                    *bytes += part.rows_for(*room) * part.width * size_of::<T>();
+                }
+            }
+            Doing::Count { all, bytes: count } => *count += bytes(&part.held(at, *all)),
+            Doing::Mark { to, end } => {
+                let span = part.held(at, false);
+                if !span.is_empty() {
+                    let len = bytes(&span);
+                    part.values.copy_out(gpu, span, to, *end)?;
+                    *end += len;
+                }
+            }
+            Doing::Back { from, end } => {
+                part.begin_group(at);
+                let span = part.held(at, false);
+                if !span.is_empty() {
+                    let len = bytes(&span);
+                    part.values.copy_in(gpu, span, from, *end)?;
+                    *end += len;
+                }
+            }
+            Doing::Least { tokens } => {
+                if let Shape::Window { slots } = part.shape {
+                    *tokens = slots.min(*tokens);
+                }
+            }
+            Doing::Slots { pass, to, end } => {
+                for (_, span) in part.slots(pass.start, pass.end) {
+                    let len = bytes(&span);
+                    if let Some(to) = to {
+                        part.values.copy_out(gpu, span, to, *end)?;
+                    }
+                    *end += len;
+                }
+            }
+            Doing::Cut {
+                pass,
+                cut,
+                from,
+                end,
+            } => {
+                let row = part.width * size_of::<T>();
+                let windowed = matches!(part.shape, Shape::Window { .. });
+                for (position, span) in part.slots(*cut, pass.end) {
+                    let before = if windowed { position - pass.start } else { 0 };
+                    part.values.copy_in(gpu, span, from, *end + before * row)?;
+                }
+                *end += (part.slots(pass.start, pass.end))
+                    .map(|(_, span)| bytes(&span))
+                    .sum::<usize>();
+            }
+            Doing::Save {
+                part: n,
+                same,
+                seen,
+                saved,
+            } => {
+                if *seen == *n {
+                    part.save(gpu, at, *same, saved)?;
+                }
+                *seen += 1;
+            }
+            Doing::Load { saved } => {
+                let saved = saved.next().expect("a sequence of this model");
+                part.values.load(gpu, saved)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A place a sequence can go back to.
+#[derive(Debug)]
+struct Mark<N> {
+    /// The position of its next token there.
+    at: usize,
+    notes: N,
+    /// What each part held that a later pass writes over, one after another.
+    held: Values<u8>,
+}
+
+/// What a pass that can be taken back wrote over.
+#[derive(Debug)]
+struct Undo<N> {
+    start: usize,
+    tokens: Vec<TokenId>,
+    notes: N,
+    /// The window slots it took, and the states that are read again.
+    slots: Values<u8>,
+}
+
+/// A conversation's tokens as a model keeps them, and the places it can go back to.
+#[derive(Debug)]
+pub struct Sequence<P: Parts> {
+    parts: P,
+    /// The position of its next token.
+    next: usize,
+    /// The most positions it holds.
+    most: usize,
+    /// The most tokens of a pass it can be taken back inside.
+    back: usize,
+    /// The positions its rows have room for.
+    room: usize,
+    /// The bytes its parts take.
+    bytes: usize,
+    /// Earliest first.
+    marks: Vec<Mark<P::Notes>>,
+    undo: Option<Box<Undo<P::Notes>>>,
+    /// The memory of an undo, for the next.
+    spare: Values<u8>,
+    copy: Option<Box<Copied<P::Notes>>>,
+}
+
+/// A sequence's copy in host memory: as it was when last copied, or on the way to what it is.
+#[derive(Debug)]
+struct Copied<N> {
+    saved: Saved<N>,
+    /// The positions whose rows the sequence has kept since.
+    same: usize,
+    /// How many of its parts are up to date; `None` once the sequence has changed.
+    done: Option<usize>,
+}
+
+/// A sequence in host memory, with the places it can go back to.
+#[derive(Clone, Debug)]
+pub struct Saved<N> {
+    next: usize,
+    notes: N,
+    /// What each part holds.
+    parts: Vec<Vec<u8>>,
+    /// Earliest first.
+    marks: Vec<SavedMark<N>>,
+}
+
+/// A mark in host memory.
+#[derive(Clone, Debug)]
+struct SavedMark<N> {
+    at: usize,
+    notes: N,
+    held: Vec<u8>,
+}
+
+impl<N> Saved<N> {
+    /// The position of its next token.
+    #[must_use]
+    pub fn next(&self) -> Position {
+        position(self.next)
+    }
+
+    /// Where the sequence can go back to, earliest first.
+    #[must_use]
+    pub fn marks(&self) -> Vec<Position> {
+        self.marks.iter().map(|mark| position(mark.at)).collect()
+    }
+
+    /// Host memory it takes.
+    #[must_use]
+    pub fn bytes(&self) -> Bytes {
+        let marks = self.marks.iter().map(|mark| &mark.held);
+        Bytes(self.parts.iter().chain(marks).map(Vec::len).sum())
+    }
+}
+
+impl<P: Parts> Sequence<P> {
+    /// A sequence of at most `most` tokens that holds none yet, in `parts`.
+    #[must_use]
+    pub fn new(mut parts: P, most: TokenCount) -> Self {
+        let doing = Doing::Least {
+            tokens: P::BACK.min(STEP),
+        };
+        let mut walk = Walk { gpu: None, doing };
+        let back = match (parts.walk(0, &mut walk), walk.doing) {
+            (Ok(()), Doing::Least { tokens }) => tokens,
+            _ => 1,
+        };
+        Self {
+            parts,
+            next: 0,
+            back,
+            most: most.0 as usize,
+            room: 0,
+            bytes: 0,
+            marks: Vec::new(),
+            undo: None,
+            spare: Values::default(),
+            copy: None,
+        }
+    }
+
+    /// The position of its next token.
+    #[must_use]
+    pub fn next(&self) -> Position {
+        position(self.next)
+    }
+
+    /// What it holds.
+    #[must_use]
+    pub const fn parts(&self) -> &P {
+        &self.parts
+    }
+
+    /// What it holds, for a pass to write.
+    pub const fn parts_mut(&mut self) -> &mut P {
+        &mut self.parts
+    }
+
+    /// Where it can go back to, earliest first.
+    #[must_use]
+    pub fn marks(&self) -> Vec<Position> {
+        self.marks.iter().map(|mark| position(mark.at)).collect()
+    }
+
+    /// The most tokens of a pass that [`Sequence::cut`] takes it back inside.
+    #[must_use]
+    pub const fn back(&self) -> usize {
+        self.back
+    }
+
+    /// The positions its rows have room for.
+    #[must_use]
+    pub const fn room(&self) -> usize {
+        self.room
+    }
+
+    /// The bytes it takes, its marks' among them.
+    #[must_use]
+    pub fn bytes(&self) -> Bytes {
+        let marks = self.marks.iter().map(|mark| mark.held.bytes());
+        let undo = self.undo.as_ref().map_or(0, |undo| undo.slots.bytes());
+        let undo = undo + self.spare.bytes();
+        Bytes(self.bytes + marks.sum::<usize>() + undo + self.parts.beside().0)
+    }
+
+    /// The bytes its rows that grow take with room for `room` positions.
+    fn grown(&mut self, room: usize) -> usize {
+        match self.walk(None, Doing::Grown { room, bytes: 0 }) {
+            Ok(Doing::Grown { bytes, .. }) => bytes,
+            _ => unreachable!("counting copies nothing"),
+        }
+    }
+
+    /// The memory it needs beyond what it holds, to read the positions `reads` and a step's drafts
+    /// after them, where a pass, its states and its marks take `pass`; with more than one pass its
+    /// rows may grow `again`. A step that it has room for runs in what the passes before left.
+    pub fn needs(&mut self, reads: &Range<Position>, pass: Bytes, again: bool) -> Bytes {
+        let [start, end] = [reads.start, reads.end].map(|at| at.0 as usize);
+        let to = (end + STEP).min(self.most);
+        let grows = to > self.room;
+        if !grows && end - start <= STEP {
+            return Bytes(0);
+        }
+        // Rows lie beside those they grow from.
+        let rooms = [
+            grows.then(|| room_for(to, self.most)),
+            (grows && again).then_some(to),
+        ];
+        let rows: usize = (rooms.into_iter().flatten())
+            .map(|room| self.grown(room))
+            .sum();
+        let beside = self.bytes().0 - self.grown(self.room).min(self.bytes().0);
+        Bytes(rows + pass.0.saturating_sub(beside))
+    }
+
+    /// The bytes of a copy of it in host memory, its marks' among them.
+    pub fn copy_bytes(&mut self) -> Bytes {
+        let marks: usize = self.marks.iter().map(|mark| mark.held.bytes()).sum();
+        Bytes(self.count(true) + marks)
+    }
+
+    /// The bytes of a copy of what a mark holds, or of `all` its parts hold.
+    fn count(&mut self, all: bool) -> usize {
+        match self.walk(None, Doing::Count { all, bytes: 0 }) {
+            Ok(Doing::Count { bytes, .. }) => bytes,
+            _ => unreachable!("counting copies nothing"),
+        }
+    }
+
+    /// Does `doing` to each part in turn, and gives it back.
+    fn walk<'w>(&mut self, gpu: Option<&'w Gpu>, doing: Doing<'w>) -> Result<Doing<'w>, GpuError> {
+        let mut walk = Walk { gpu, doing };
+        self.parts.walk(self.next, &mut walk)?;
+        Ok(walk.doing)
+    }
+
+    /// Gives its parts room for the positions before `to`, on `gpu`, else in host memory.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or copy them.
+    pub fn make_room(&mut self, gpu: Option<&Gpu>, to: Position) -> Result<(), GpuError> {
+        let to = to.0 as usize;
+        let room = if to > self.room {
+            room_for(to, self.most)
+        } else {
+            self.room
+        };
+        let doing = Doing::Room { to, room, bytes: 0 };
+        if let Doing::Room { bytes, .. } = self.walk(gpu, doing)? {
+            (self.room, self.bytes) = (room, bytes);
+        }
+        Ok(())
+    }
+
+    /// Readies it for a pass of `tokens`, which [`Sequence::cut`] can take back inside where `back`
+    /// and it has at most [`Sequence::back`] tokens: what it writes over is kept. The pass before
+    /// can be taken back no more.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or copy them.
+    pub fn begin(
+        &mut self,
+        gpu: Option<&Gpu>,
+        tokens: &[TokenId],
+        back: bool,
+    ) -> Result<(), GpuError> {
+        self.settle();
+        let pass = self.next..self.next + tokens.len();
+        self.make_room(gpu, position(pass.end))?;
+        if !back || !(2..=self.back).contains(&tokens.len()) {
+            return Ok(());
+        }
+        let count = Doing::Slots {
+            pass: pass.clone(),
+            to: None,
+            end: 0,
+        };
+        let Doing::Slots { end: bytes, .. } = self.walk(gpu, count)? else {
+            unreachable!("a walk does what it was given");
+        };
+        let mut slots = roomy(gpu, mem::take(&mut self.spare), bytes)?;
+        let copy = Doing::Slots {
+            pass,
+            to: Some(&mut slots),
+            end: 0,
+        };
+        self.walk(gpu, copy)?;
+        self.undo = Some(Box::new(Undo {
+            start: self.next,
+            tokens: tokens.to_vec(),
+            notes: self.parts.notes().clone(),
+            slots,
+        }));
+        Ok(())
+    }
+
+    /// Lets go of what taking back the last pass needs: it stays read. What it holds may then change.
+    pub fn settle(&mut self) {
+        if let Some(undo) = self.undo.take() {
+            self.spare = undo.slots;
+        }
+        self.copy_to(self.next);
+    }
+
+    /// Notes that its copy in host memory is out of date, with the rows before `to` the same.
+    fn copy_to(&mut self, to: usize) {
+        if let Some(copy) = &mut self.copy {
+            copy.same = copy.same.min(to);
+            copy.done = None;
+        }
+    }
+
+    /// Goes on to `to`, the position after the last token a pass has read.
+    pub const fn read_to(&mut self, to: Position) {
+        self.next = to.0 as usize;
+    }
+
+    /// Takes it back to `to` inside its last pass, after one of its tokens: the parts hold what the
+    /// pass left before `to`, but for states, which are the model's to take back; the notes are as
+    /// before the pass. Gives the pass's tokens before `to`, or `None`, the sequence as it is, where
+    /// the pass cannot be taken back there.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot copy them back; the sequence is then of no use.
+    pub fn cut(
+        &mut self,
+        gpu: Option<&Gpu>,
+        to: Position,
+    ) -> Result<Option<Vec<TokenId>>, GpuError> {
+        let (to, end) = (to.0 as usize, self.next);
+        let inside = |undo: &mut Box<Undo<P::Notes>>| (undo.start + 1..end).contains(&to);
+        let Some(mut undo) = self.undo.take_if(inside) else {
+            return Ok(None);
+        };
+        let back = Doing::Cut {
+            pass: undo.start..end,
+            cut: to,
+            from: &undo.slots,
+            end: 0,
+        };
+        self.walk(gpu, back)?;
+        self.spare = undo.slots;
+        *self.parts.notes_mut() = undo.notes;
+        self.copy_to(to);
+        self.next = to;
+        undo.tokens.truncate(to - undo.start);
+        Ok(Some(undo.tokens))
+    }
+
+    /// Marks where it stands between two passes, to go back to, the earliest of [`MARKS`] leaving
+    /// for it; gives whether it made a mark there, as it keeps one a position and none before its
+    /// first token.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or copy it; the sequence goes on without it.
+    pub fn mark(&mut self, gpu: Option<&Gpu>) -> Result<bool, GpuError> {
+        let latest = self.marks.last().map_or(0, |mark| mark.at);
+        if latest == self.next {
+            return Ok(false);
+        }
+        let bytes = self.count(false);
+        let memory = if self.marks.len() == MARKS {
+            self.marks.remove(0).held
+        } else {
+            Values::default()
+        };
+        let mut held = roomy(gpu, memory, bytes)?;
+        let to = &mut held;
+        self.walk(gpu, Doing::Mark { to, end: 0 })?;
+        self.marks.push(Mark {
+            at: self.next,
+            notes: self.parts.notes().clone(),
+            held,
+        });
+        self.copy_to(self.next);
+        Ok(true)
+    }
+
+    /// Takes it back to its last mark at or before `to`, without what it read since and its later
+    /// marks, and gives the mark's position; `None`, the sequence as it is, when it has no such
+    /// mark.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot copy the mark back; the sequence is then of no use.
+    pub fn rewind(
+        &mut self,
+        gpu: Option<&Gpu>,
+        to: Position,
+    ) -> Result<Option<Position>, GpuError> {
+        let found = (self.marks.iter()).rposition(|mark| mark.at <= to.0 as usize);
+        let Some(mark) = found.and_then(|last| {
+            self.marks.truncate(last + 1);
+            self.marks.pop()
+        }) else {
+            return Ok(None);
+        };
+        self.settle();
+        self.copy_to(mark.at);
+        self.next = mark.at;
+        self.parts.notes_mut().clone_from(&mark.notes);
+        let from = &mark.held;
+        self.walk(gpu, Doing::Back { from, end: 0 })?;
+        self.marks.push(mark);
+        Ok(Some(self.next()))
+    }
+
+    /// Whether its copy in host memory is under way or done: it has not changed since
+    /// [`Sequence::save_part`] began it.
+    #[must_use]
+    pub fn saving(&self) -> bool {
+        self.copy.as_ref().is_some_and(|copy| copy.done.is_some())
+    }
+
+    /// Brings its copy in host memory a part or a mark nearer to what it holds, and gives whether
+    /// one was left. Of rows that a copy before holds already, only those added since are copied.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot copy it.
+    pub fn save_part(&mut self, gpu: Option<&Gpu>) -> Result<bool, GpuError> {
+        let mut copy = self.take_copy();
+        let copied = self.save_next(gpu, &mut copy);
+        self.copy = Some(copy);
+        copied
+    }
+
+    /// Brings `copy` a part or a mark nearer to what it holds, and gives whether one was left.
+    fn save_next(
+        &mut self,
+        gpu: Option<&Gpu>,
+        copy: &mut Copied<P::Notes>,
+    ) -> Result<bool, GpuError> {
+        let Copied { saved, same, done } = copy;
+        let part = if let Some(part) = *done {
+            part
+        } else {
+            saved.next = self.next;
+            saved.notes.clone_from(self.parts.notes());
+            let held = |at: usize| self.marks.iter().any(|mark| mark.at == at);
+            saved.marks.retain(|mark| mark.at <= *same && held(mark.at));
+            0
+        };
+        *done = Some(part);
+        if saved.parts.len() == part {
+            saved.parts.push(Vec::new());
+        }
+        let save = Doing::Save {
+            part,
+            same: *same,
+            seen: 0,
+            saved: &mut saved.parts[part],
+        };
+        if let Doing::Save { seen, .. } = self.walk(gpu, save)?
+            && part < seen
+        {
+            *done = Some(part + 1);
+            return Ok(true);
+        }
+        // Every part is up to date, and the place past the last holds none.
+        saved.parts.truncate(part);
+        *same = usize::MAX;
+        let lacks = |(n, mark): &(usize, &Mark<P::Notes>)| {
+            saved.marks.get(*n).is_none_or(|saved| saved.at != mark.at)
+        };
+        let Some((n, mark)) = self.marks.iter().enumerate().find(lacks) else {
+            return Ok(false);
+        };
+        let mark = SavedMark {
+            at: mark.at,
+            notes: mark.notes.clone(),
+            held: mark.held.save(gpu, 0..mark.held.len())?,
+        };
+        saved.marks.insert(n, mark);
+        Ok(true)
+    }
+
+    /// Its copy in host memory, with its marks, the parts that it lacks copied; the sequence keeps
+    /// none.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot copy it.
+    pub fn save(&mut self, gpu: Option<&Gpu>) -> Result<Saved<P::Notes>, GpuError> {
+        let mut copy = self.take_copy();
+        while self.save_next(gpu, &mut copy)? {}
+        Ok(copy.saved)
+    }
+
+    /// The copy it has in host memory, or the empty beginning of one.
+    fn take_copy(&mut self) -> Box<Copied<P::Notes>> {
+        self.copy.take().unwrap_or_else(|| {
+            Box::new(Copied {
+                saved: Saved {
+                    next: self.next,
+                    notes: self.parts.notes().clone(),
+                    parts: Vec::new(),
+                    marks: Vec::new(),
+                },
+                same: 0,
+                done: None,
+            })
+        })
+    }
+
+    /// Host memory that its copy takes.
+    #[must_use]
+    pub fn copied(&self) -> Bytes {
+        (self.copy.as_ref()).map_or(Bytes(0), |copy| copy.saved.bytes())
+    }
+
+    /// Lets go of its copy in host memory.
+    pub fn drop_copy(&mut self) {
+        self.copy = None;
+    }
+
+    /// Takes what `saved` holds, on `gpu`, else in host memory, and keeps `saved` as its copy; the
+    /// sequence has read nothing yet.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or take it.
+    ///
+    /// # Panics
+    ///
+    /// When `saved` is of a sequence of another model.
+    pub fn load(&mut self, gpu: Option<&Gpu>, saved: Saved<P::Notes>) -> Result<(), GpuError> {
+        self.next = saved.next;
+        self.parts.notes_mut().clone_from(&saved.notes);
+        if self.next > 0 {
+            self.make_room(gpu, self.next())?;
+            let parts = saved.parts.iter();
+            self.walk(gpu, Doing::Load { saved: parts })?;
+        }
+        let mark = |mark: &SavedMark<P::Notes>| {
+            let mut held = roomy(gpu, Values::default(), mark.held.len())?;
+            held.load(gpu, &mark.held)?;
+            Ok(Mark {
+                at: mark.at,
+                notes: mark.notes.clone(),
+                held,
+            })
+        };
+        self.marks = saved
+            .marks
+            .iter()
+            .map(mark)
+            .collect::<Result<_, GpuError>>()?;
+        self.copy = Some(Box::new(Copied {
+            saved,
+            same: usize::MAX,
+            done: None,
+        }));
+        Ok(())
+    }
+}
+
+/// `memory` where it has room for `bytes`, else as many zeros in its place.
+fn roomy(gpu: Option<&Gpu>, memory: Values<u8>, bytes: usize) -> Result<Values<u8>, GpuError> {
+    if memory.len() >= bytes {
+        return Ok(memory);
+    }
+    drop(memory);
+    Values::zeros(gpu, bytes)
+}
+
+/// The position of the token after `tokens` tokens.
+fn position(tokens: usize) -> Position {
+    Position(u32::try_from(tokens).expect("positions fit in u32"))
+}

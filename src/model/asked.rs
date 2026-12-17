@@ -3,7 +3,7 @@
 #[cfg(test)]
 pub(super) mod tests;
 
-use crate::deepseek41::model::draft::{Breaker, Limits, Verify};
+use crate::drafting::{Breaker, Limits};
 use crate::engine::Slots;
 use crate::experts::ExpertBonus;
 use crate::gpu::{Bytes, Ordinal};
@@ -201,21 +201,18 @@ impl Asked {
 }
 
 impl Drafts {
-    /// The rule the drafts are read by, and the breaker that rests the network that drafts, which
-    /// needs a gated rule: with one that is the default, else the tuned rule.
-    pub(super) fn read_by(&self) -> Result<(Rule, Option<Breaker>), Ungated> {
-        let gated = || Rule::Set((Verify::DEFAULT.parse()).expect("the default is a rule"));
-        let default = || self.out.map_or(Rule::Tuned, |_| gated());
-        let rule = self.rule.unwrap_or_else(default);
-        let breaker = |limits| match rule {
-            Rule::Set(verify) => Breaker::new(limits, verify).ok_or(Ungated),
-            Rule::Tuned => Err(Ungated),
-        };
-        Ok((rule, self.out.map(breaker).transpose()?))
+    /// The rule the drafts are read by, the tuned one unless given, and the breaker that rests the
+    /// network that drafts, which needs a rule that tells whether drafts pay.
+    pub(super) fn read_by(&self) -> Result<(Rule, Option<Breaker>), Unjudged> {
+        let rule = self.rule.unwrap_or(Rule::Tuned);
+        if self.out.is_some() && !rule.judges() {
+            return Err(Unjudged);
+        }
+        Ok((rule, self.out.map(Breaker::new)))
     }
 }
 
-/// A drafter is to rest, but its drafts are read by a rule that does not tell when they fail.
+/// A drafter is to rest, but its drafts are read by a rule that does not tell whether they pay.
 #[derive(Debug, thiserror::Error)]
-#[error("--drafter-out needs a gated rule: --drafts gated:<kept>:<chance>")]
-pub struct Ungated;
+#[error("--drafter-out needs a rule that tells whether drafts pay: tuned or gated:<kept>:<chance>")]
+pub struct Unjudged;

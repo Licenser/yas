@@ -3,12 +3,16 @@
 pub mod asked;
 pub mod load;
 
+mod drafting;
+
 use crate::deepseek41;
 use crate::deepseek41::model::Place;
 use crate::experts::{Picks, PlaceId};
 use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::qwen4;
-use crate::tokens::{Position, TokenCount, TokenId};
+use crate::tokens::{Position, TokenId};
+pub use drafting::{Drafting, SavedDrafting};
+use std::ops::Range;
 
 /// A loaded model of one of the architectures yas runs.
 pub enum Model<'a> {
@@ -18,8 +22,8 @@ pub enum Model<'a> {
 
 /// What a sequence of a [`Model`] carries from pass to pass.
 pub enum Sequence {
-    DeepSeek(deepseek41::model::Sequence),
-    Qwen4(qwen4::model::Sequence),
+    DeepSeek(Box<deepseek41::model::Sequence>),
+    Qwen4(Box<qwen4::model::Sequence>),
 }
 
 /// A sequence copied to host memory, with its marks, to go on with later.
@@ -28,21 +32,40 @@ pub enum Saved {
     Qwen4(qwen4::model::Saved),
 }
 
-/// A copy of a sequence to host memory under way, which may lack parts of it.
-pub struct Saving(Saved);
-
-impl Saving {
-    /// Host memory it takes so far.
+impl Sequence {
+    /// Whether its copy in host memory is under way or done, as [`Model::save_part`] began it.
     #[must_use]
-    pub fn bytes(&self) -> Bytes {
-        self.0.bytes()
+    pub fn saving(&self) -> bool {
+        match self {
+            Self::DeepSeek(sequence) => sequence.saving(),
+            Self::Qwen4(sequence) => sequence.saving(),
+        }
     }
-}
 
-/// A copy that lacks nothing.
-impl From<Saved> for Saving {
-    fn from(saved: Saved) -> Self {
-        Self(saved)
+    /// Host memory that its copy takes.
+    #[must_use]
+    pub fn copied(&self) -> Bytes {
+        match self {
+            Self::DeepSeek(sequence) => sequence.copied(),
+            Self::Qwen4(sequence) => sequence.copied(),
+        }
+    }
+
+    /// Host memory that a whole copy of it takes, with its marks.
+    #[must_use]
+    pub fn copy_bytes(&mut self) -> Bytes {
+        match self {
+            Self::DeepSeek(sequence) => sequence.copy_bytes(),
+            Self::Qwen4(sequence) => sequence.copy_bytes(),
+        }
+    }
+
+    /// Lets go of its copy in host memory.
+    pub fn drop_copy(&mut self) {
+        match self {
+            Self::DeepSeek(sequence) => sequence.drop_copy(),
+            Self::Qwen4(sequence) => sequence.drop_copy(),
+        }
     }
 }
 
@@ -71,8 +94,8 @@ impl Model<'_> {
     #[must_use]
     pub fn sequence(&self) -> Sequence {
         match self {
-            Self::DeepSeek(model) => Sequence::DeepSeek(model.sequence()),
-            Self::Qwen4(model) => Sequence::Qwen4(model.sequence()),
+            Self::DeepSeek(model) => Sequence::DeepSeek(Box::new(model.sequence())),
+            Self::Qwen4(model) => Sequence::Qwen4(Box::new(model.sequence())),
         }
     }
 
@@ -105,9 +128,11 @@ impl Model<'_> {
     pub fn mark(&self, sequence: &mut Sequence) -> Result<(), GpuError> {
         match (self, sequence) {
             (Self::DeepSeek(model), Sequence::DeepSeek(sequence)) => {
-                model.mark(sequence).map(|_| ())
+                sequence.mark(model.gpu()).map(drop)
             }
-            (Self::Qwen4(model), Sequence::Qwen4(sequence)) => model.mark(sequence),
+            (Self::Qwen4(model), Sequence::Qwen4(sequence)) => {
+                sequence.mark(Some(model.gpu())).map(drop)
+            }
             _ => panic!("a sequence of another model"),
         }
     }
@@ -128,8 +153,12 @@ impl Model<'_> {
         to: Position,
     ) -> Result<Option<Position>, GpuError> {
         match (self, sequence) {
-            (Self::DeepSeek(model), Sequence::DeepSeek(sequence)) => model.rewind(sequence, to),
-            (Self::Qwen4(model), Sequence::Qwen4(sequence)) => model.rewind(sequence, to),
+            (Self::DeepSeek(model), Sequence::DeepSeek(sequence)) => {
+                sequence.rewind(model.gpu(), to)
+            }
+            (Self::Qwen4(model), Sequence::Qwen4(sequence)) => {
+                sequence.rewind(Some(model.gpu()), to)
+            }
             _ => panic!("a sequence of another model"),
         }
     }
@@ -142,8 +171,8 @@ impl Model<'_> {
     #[must_use]
     pub fn marks(&self, sequence: &Sequence) -> Vec<Position> {
         match (self, sequence) {
-            (Self::DeepSeek(model), Sequence::DeepSeek(sequence)) => model.marks(sequence),
-            (Self::Qwen4(model), Sequence::Qwen4(sequence)) => model.marks(sequence),
+            (Self::DeepSeek(_), Sequence::DeepSeek(sequence)) => sequence.marks(),
+            (Self::Qwen4(_), Sequence::Qwen4(sequence)) => sequence.marks(),
             _ => panic!("a sequence of another model"),
         }
     }
@@ -156,28 +185,36 @@ impl Model<'_> {
     #[must_use]
     pub fn holds(&self, sequence: &Sequence) -> Bytes {
         match (self, sequence) {
-            (Self::DeepSeek(model), Sequence::DeepSeek(sequence)) => model.holds(sequence),
-            (Self::Qwen4(model), Sequence::Qwen4(sequence)) => model.holds(sequence),
+            (Self::DeepSeek(_), Sequence::DeepSeek(sequence)) => sequence.bytes(),
+            (Self::Qwen4(_), Sequence::Qwen4(sequence)) => sequence.bytes(),
             _ => panic!("a sequence of another model"),
         }
     }
 
-    /// GPU memory other sequences may hold while `sequence` reads up to `tokens` tokens.
+    /// GPU memory lacking for `sequence` to read the positions `reads`, and a step's drafts after
+    /// them, beside all that lies there.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot tell.
     ///
     /// # Panics
     ///
     /// When `sequence` is of another model.
-    #[must_use]
-    pub fn room(&self, sequence: &Sequence, tokens: TokenCount) -> Bytes {
+    pub fn lacks(
+        &self,
+        sequence: &mut Sequence,
+        reads: &Range<Position>,
+    ) -> Result<Bytes, GpuError> {
         match (self, sequence) {
-            (Self::DeepSeek(model), Sequence::DeepSeek(_)) => model.room(),
-            (Self::Qwen4(model), Sequence::Qwen4(sequence)) => model.room(sequence, tokens),
+            (Self::DeepSeek(model), Sequence::DeepSeek(sequence)) => model.lacks(sequence, reads),
+            (Self::Qwen4(model), Sequence::Qwen4(sequence)) => model.lacks(sequence, reads),
             _ => panic!("a sequence of another model"),
         }
     }
 
-    /// The start of a copy of `sequence` in host memory, with its marks: [`Model::save_part`] adds
-    /// its parts and [`Model::saved`] ends it.
+    /// Brings the copy of `sequence` in host memory a part nearer to what it holds, about a layer's,
+    /// and gives whether one was left; of rows that only grow, those added since the last copy.
     ///
     /// # Errors
     ///
@@ -186,39 +223,19 @@ impl Model<'_> {
     /// # Panics
     ///
     /// When `sequence` is of another model.
-    pub fn saving(&self, sequence: &Sequence) -> Result<Saving, GpuError> {
-        Ok(Saving(match (self, sequence) {
-            (Self::DeepSeek(_), Sequence::DeepSeek(sequence)) => Saved::DeepSeek(sequence.saving()),
+    pub fn save_part(&self, sequence: &mut Sequence) -> Result<bool, GpuError> {
+        match (self, sequence) {
+            (Self::DeepSeek(model), Sequence::DeepSeek(sequence)) => {
+                sequence.save_part(model.gpu())
+            }
             (Self::Qwen4(model), Sequence::Qwen4(sequence)) => {
-                Saved::Qwen4(model.saving(sequence)?)
-            }
-            _ => panic!("a sequence of another model"),
-        }))
-    }
-
-    /// Copies the next part of `sequence`, about a layer's, to `saving`, a copy of it as it still
-    /// is, and gives whether one was left.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot copy it.
-    ///
-    /// # Panics
-    ///
-    /// When `sequence` or `saving` is of another model.
-    pub fn save_part(&self, sequence: &Sequence, saving: &mut Saving) -> Result<bool, GpuError> {
-        match (self, sequence, &mut saving.0) {
-            (Self::DeepSeek(model), Sequence::DeepSeek(sequence), Saved::DeepSeek(saved)) => {
-                model.save_part(sequence, saved)
-            }
-            (Self::Qwen4(model), Sequence::Qwen4(sequence), Saved::Qwen4(saved)) => {
-                model.save_part(sequence, saved)
+                sequence.save_part(Some(model.gpu()))
             }
             _ => panic!("a sequence of another model"),
         }
     }
 
-    /// The copy of `sequence` that `saving` began, with the parts it lacks.
+    /// The copy of `sequence` in host memory, with the parts it lacks; `sequence` keeps none.
     ///
     /// # Errors
     ///
@@ -226,13 +243,20 @@ impl Model<'_> {
     ///
     /// # Panics
     ///
-    /// When `sequence` or `saving` is of another model.
-    pub fn saved(&self, sequence: &Sequence, mut saving: Saving) -> Result<Saved, GpuError> {
-        while self.save_part(sequence, &mut saving)? {}
-        Ok(saving.0)
+    /// When `sequence` is of another model.
+    pub fn saved(&self, sequence: &mut Sequence) -> Result<Saved, GpuError> {
+        match (self, sequence) {
+            (Self::DeepSeek(model), Sequence::DeepSeek(sequence)) => {
+                sequence.save(model.gpu()).map(Saved::DeepSeek)
+            }
+            (Self::Qwen4(model), Sequence::Qwen4(sequence)) => {
+                sequence.save(Some(model.gpu())).map(Saved::Qwen4)
+            }
+            _ => panic!("a sequence of another model"),
+        }
     }
 
-    /// The sequence `saved` holds, back where the model runs it.
+    /// The sequence `saved` holds, back where the model runs it; `saved` stays its copy.
     ///
     /// # Errors
     ///
@@ -241,23 +265,16 @@ impl Model<'_> {
     /// # Panics
     ///
     /// When `saved` is of another model.
-    pub fn restore(&self, saved: &Saved) -> Result<Sequence, GpuError> {
+    pub fn restore(&self, saved: Saved) -> Result<Sequence, GpuError> {
         Ok(match (self, saved) {
             (Self::DeepSeek(model), Saved::DeepSeek(saved)) => {
-                Sequence::DeepSeek(model.restore(saved)?)
+                Sequence::DeepSeek(Box::new(model.restore(saved)?))
             }
-            (Self::Qwen4(model), Saved::Qwen4(saved)) => Sequence::Qwen4(model.restore(saved)?),
+            (Self::Qwen4(model), Saved::Qwen4(saved)) => {
+                Sequence::Qwen4(Box::new(model.restore(saved)?))
+            }
             _ => panic!("a sequence of another model"),
         })
-    }
-
-    /// How many marks a sequence keeps, its latest.
-    #[must_use]
-    pub fn marks_kept(&self) -> usize {
-        match self {
-            Self::DeepSeek(_) => deepseek41::model::MARKS,
-            Self::Qwen4(_) => qwen4::model::MARKS,
-        }
     }
 
     /// How often each layer picked each of its experts since the last call, of a model that

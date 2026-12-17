@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::deepseek41::model::draft::{History, Verify, VerifyError};
+use crate::drafting::{DraftCounts, History, Verify, VerifyError};
 use crate::timings::{Line, SPENT, Timings, count};
 use std::cell::RefCell;
 use std::mem;
@@ -43,6 +43,12 @@ pub enum Rule {
 impl Rule {
     /// The name of the tuned rule.
     pub const TUNED: &'static str = "tuned";
+
+    /// Whether it can tell if the drafts of an answer paid.
+    #[must_use]
+    pub const fn judges(self) -> bool {
+        matches!(self, Self::Tuned | Self::Set(Verify::Gated { .. }))
+    }
 }
 
 /// A rule that is neither `tuned` nor one set by hand.
@@ -83,6 +89,12 @@ impl Tuners {
             Phase::Answer => &mut self.answer,
         }
     }
+
+    /// Whether drafting pays in a phase, where one of them tells.
+    fn pays(&self) -> Option<bool> {
+        let each = [self.thinking.pays(), self.answer.pays()];
+        each.into_iter().flatten().reduce(|one, other| one || other)
+    }
 }
 
 /// How far a step drafts.
@@ -117,6 +129,16 @@ impl Plan {
             }
         }
     }
+
+    /// Whether a drafter that scores a draft once made makes another after `made` of them, with the
+    /// `chance` that they all hit.
+    #[must_use]
+    pub fn goes_on(self, made: usize, chance: f32) -> bool {
+        match self {
+            Self::Count(n) => made < n,
+            Self::Chances { read, make } => chance >= read.max(make),
+        }
+    }
 }
 
 /// Picks the drafts a conversation's steps read.
@@ -148,6 +170,32 @@ impl Chooser {
         match self {
             Self::Tuned(tuners) => tuners.borrow_mut().of(phase).plan(),
             Self::Set(verify, history) => history.drafts(*verify).then_some((*verify).into()),
+        }
+    }
+
+    /// Whether the drafts that `counts` counts, those of an answer, paid, where the rule can tell:
+    /// the tuned one by the time they saved, a gated one by what its steps that read drafts kept.
+    #[must_use]
+    pub fn pays(&self, counts: DraftCounts) -> Option<bool> {
+        match self {
+            Self::Tuned(tuners) => tuners.borrow().pays(),
+            Self::Set(Verify::Gated { least, .. }, _) => {
+                let least = f64::from(*least) * count(counts.read);
+                Some(counts.read > 0 && count(counts.kept) >= least)
+            }
+            Self::Set(..) => None,
+        }
+    }
+
+    /// Has the tuned rule measure anew what steps cost and drafts save, after a time without the
+    /// drafter.
+    pub fn measure_anew(&self) {
+        if let Self::Tuned(tuners) = self {
+            let Tuners { thinking, answer } = &mut *tuners.borrow_mut();
+            for payoff in [thinking, answer] {
+                payoff.measure_anew();
+                payoff.latest = Latest::default();
+            }
         }
     }
 
@@ -276,6 +324,19 @@ impl Payoff {
         })
     }
 
+    /// Whether a token of the latest drafted steps took no longer than one without the drafter, once
+    /// both are measured.
+    fn pays(&self) -> Option<bool> {
+        let (plain, costs) = self.known()?;
+        Some(self.latest.token(costs) <= plain)
+    }
+
+    fn measure_anew(&mut self) {
+        self.plain = Timings::default();
+        self.drafted.clear();
+        self.measuring = Measuring::default();
+    }
+
     /// The lowest chance the drafter gives from which on a further draft pays, where one pays to
     /// read from the worth `read` on and takes as long to make as `make` tokens.
     fn makes(&self, read: f64, make: f64) -> f64 {
@@ -352,9 +413,7 @@ impl Payoff {
             Some(_) => 0.0,
         };
         if self.measuring.lost.max(1.0) <= self.since_measured * SPENT {
-            self.plain = Times::default();
-            self.drafted.clear();
-            self.measuring = Measuring::default();
+            self.measure_anew();
         }
     }
 

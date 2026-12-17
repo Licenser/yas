@@ -610,6 +610,7 @@ fn blocks_pool_their_rows_normed_and_turned() {
     };
     let mut got = GPU.zeros(want.len()).unwrap();
     let raw_on = GPU.upload(&halves(&raw)).unwrap();
+    let raw_on = raw_on.slice(first * ratio * dim..);
     (KERNELS.pool_blocks(&raw_on, prepare, &mut got, dim, ratio, first, count)).unwrap();
     let got = floats(&got);
     assert_close(

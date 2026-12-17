@@ -5,7 +5,7 @@
 mod tests;
 
 use crate::deepseek41::model::Model;
-use crate::deepseek41::model::draft::{Drafter, Drafting};
+use crate::deepseek41::model::draft::Drafting;
 use crate::gpu::{Gpu, GpuError};
 use crate::payoff::Phase;
 use crate::tokens::{TokenCount, TokenId};
@@ -99,66 +99,61 @@ pub fn replay(
     })
 }
 
-/// Reads `prompt` through `drafting` with `drafter`'s drafts, then feeds each token of `answer` as
-/// a sampler that picks it would, timing each: the drafts that are the answer's tokens come from
-/// their step's pass.
+/// Reads `prompt` through `drafting`, then feeds each token of `answer` as a sampler that picks it
+/// would, timing each: the drafts that are the answer's tokens come from their step's pass.
 ///
-/// # Panics
+/// # Errors
 ///
-/// As [`Drafting::next`].
+/// [`GpuError::Driver`] when a GPU cannot do the work.
 pub fn replay_drafted(
     model: &Model,
-    drafter: &Drafter,
     drafting: &mut Drafting,
     prompt: &[TokenId],
     answer: &[TokenId],
-) -> Replay {
+) -> Result<Replay, GpuError> {
     let mut sequence = model.sequence();
     let start = Instant::now();
-    let mut last = drafting.read(drafter, model, &mut sequence, prompt);
+    let mut last = drafting.read(model, &mut sequence, prompt)?;
     let read = start.elapsed();
     let (mut steps, mut agreed) = (Vec::with_capacity(answer.len()), 0);
     for &token in answer {
         agreed += u32::from(best(&last) == token);
         let start = Instant::now();
-        last = drafting.next(drafter, model, &mut sequence, token, Phase::Answer);
+        last = drafting.next(model, &mut sequence, token, Phase::Answer)?;
         steps.push(start.elapsed());
     }
-    drafting.settle(model, &mut sequence);
-    Replay {
+    drafting.settle(model, &mut sequence)?;
+    Ok(Replay {
         prompt: read,
         steps,
         agreed: TokenCount(agreed),
         hashes: Vec::new(),
-    }
+    })
 }
 
-/// The greedy answer to `prompt` decoded through `drafting` with `drafter`'s drafts, `count`
-/// tokens long.
+/// The greedy answer to `prompt` decoded through `drafting`, `count` tokens long.
 ///
-/// # Panics
+/// # Errors
 ///
-/// As [`Drafting::next`].
-#[must_use]
+/// [`GpuError::Driver`] when a GPU cannot do the work.
 pub fn greedy_drafted(
     model: &Model,
-    drafter: &Drafter,
     drafting: &mut Drafting,
     prompt: &[TokenId],
     count: TokenCount,
-) -> Vec<TokenId> {
+) -> Result<Vec<TokenId>, GpuError> {
     let mut sequence = model.sequence();
-    let mut logits = drafting.read(drafter, model, &mut sequence, prompt);
+    let mut logits = drafting.read(model, &mut sequence, prompt)?;
     let mut answer = Vec::new();
     while answer.len() < count.0 as usize {
         let token = best(&logits);
         answer.push(token);
         if answer.len() < count.0 as usize {
-            logits = drafting.next(drafter, model, &mut sequence, token, Phase::Answer);
+            logits = drafting.next(model, &mut sequence, token, Phase::Answer)?;
         }
     }
-    drafting.settle(model, &mut sequence);
-    answer
+    drafting.settle(model, &mut sequence)?;
+    Ok(answer)
 }
 
 /// A hash of every logit's bits, which tells apart runs that compute different logits.
@@ -171,7 +166,7 @@ fn hash(logits: &[f32]) -> u64 {
 }
 
 /// The token of the highest logit.
-fn best(logits: &[f32]) -> TokenId {
+pub(crate) fn best(logits: &[f32]) -> TokenId {
     let (index, _) = (logits.iter().enumerate())
         .max_by(|a, b| a.1.total_cmp(b.1))
         .expect("a logit a token");

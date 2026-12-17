@@ -6,7 +6,7 @@ mod gpu;
 #[cfg(test)]
 mod tests;
 
-pub use gpu::{DraftBlock, DraftRings, GpuHandoff, Vectors, key_bytes};
+pub use gpu::{DraftBlock, GpuHandoff, Vectors, key_bytes};
 
 use crate::deepseek41::compressor::{Compressor, CompressorWeights, Pending};
 use crate::deepseek41::config::{self, AttentionSizes, Config};
@@ -14,9 +14,10 @@ use crate::deepseek41::indexer::{Indexer, IndexerWeights};
 use crate::deepseek41::kernels::Kernels;
 use crate::deepseek41::rope::{Rope, Rotation};
 use crate::deepseek41::rounding;
-use crate::gpu::{Gpu, GpuError};
+use crate::gpu::GpuError;
 use crate::ops::{dot, rms_norm};
 use crate::rows::RowKernels;
+use crate::sequence::{Part, Walk};
 use crate::threads::crew;
 use crate::tokens::Position;
 use crate::weights::Weights;
@@ -103,136 +104,31 @@ impl<'a> Reach<'a> {
     }
 }
 
-/// What a sequence keeps in attention between its tokens: each layer's window, and the keys of
-/// each layer that compresses.
-#[derive(Clone, Debug)]
+/// What a sequence keeps in attention between its passes: each layer's window of keys, and the keys
+/// of each layer that compresses.
+#[derive(Debug)]
 pub struct Memory {
-    windows: Vec<Window>,
+    windows: Vec<Part<f32>>,
     compressed: Vec<Option<CompressedKeys>>,
-    /// The same keys on the GPU that runs attention, once it has.
-    gpu: Option<gpu::GpuKeys>,
-    /// Whether the next pass keeps the rows it joins to the unfinished groups, for a cut.
-    keep: bool,
 }
 
-/// The keys a compressing layer has written for a sequence, a row per group, and the group it is
-/// filling.
-#[derive(Clone, Debug)]
+/// What a compressing layer keeps of a sequence: the keys it has written, a row per group, and
+/// what it has read of the group it is filling, where groups hold more than one token.
+#[derive(Debug)]
 struct CompressedKeys {
-    pending: Pending,
+    pending: Option<Pending>,
     /// What attention reads.
-    keys: Vec<f32>,
+    keys: Keys,
     /// What indexers read.
-    index_keys: Vec<f32>,
+    index_keys: Part<f32>,
 }
 
-/// What a sequence's attention held between two chunks.
-#[derive(Clone, Debug)]
-pub struct Mark(Marked);
-
-/// A mark's keys, where the sequence held them.
-#[derive(Clone, Debug)]
-enum Marked {
-    Host {
-        windows: Vec<Window>,
-        compressed: Vec<Option<MarkedKeys>>,
-    },
-    Gpu(gpu::GpuMark),
-}
-
-/// What a sequence's attention holds, in host memory: the memory's own, and a copy of its keys on
-/// the GPU that runs attention.
-#[derive(Clone, Debug)]
-pub struct SavedMemory {
-    windows: Vec<Window>,
-    compressed: Vec<Option<CompressedKeys>>,
-    gpu: Option<gpu::SavedKeys>,
-}
-
-/// A mark in host memory.
-#[derive(Clone, Debug)]
-pub struct SavedMark(SavedMarked);
-
-/// A saved mark's keys: as they were on the host, or copied from the GPU.
-#[derive(Clone, Debug)]
-enum SavedMarked {
-    Host(Marked),
-    Gpu(gpu::SavedGpuMark),
-}
-
-/// Host memory of `windows` and `compressed`.
-fn host_bytes(windows: &[Window], compressed: &[Option<CompressedKeys>]) -> usize {
-    let windows: usize = windows.iter().map(|window| window.keys.len()).sum();
-    let layer = |layer: &CompressedKeys| layer.keys.len() + layer.index_keys.len();
-    let compressed: usize = compressed.iter().flatten().map(layer).sum();
-    (windows + compressed) * size_of::<f32>()
-}
-
-impl SavedMemory {
-    /// Host memory it takes.
-    #[must_use]
-    pub fn bytes(&self) -> usize {
-        let keys = self.gpu.as_ref().map_or(0, gpu::SavedKeys::bytes);
-        host_bytes(&self.windows, &self.compressed) + keys
-    }
-}
-
-impl SavedMark {
-    /// Host memory it takes.
-    #[must_use]
-    pub fn bytes(&self) -> usize {
-        match &self.0 {
-            SavedMarked::Host(Marked::Host { windows, .. }) => host_bytes(windows, &[]),
-            SavedMarked::Host(Marked::Gpu(_)) => 0,
-            SavedMarked::Gpu(mark) => mark.bytes(),
-        }
-    }
-}
-
-impl Mark {
-    /// A copy of the mark in host memory, its keys copied from `gpu` where they are there.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot copy them.
-    ///
-    /// # Panics
-    ///
-    /// When the mark's keys are on a GPU and `gpu` is `None`.
-    pub fn save(&self, gpu: Option<&Gpu>) -> Result<SavedMark, GpuError> {
-        Ok(SavedMark(match &self.0 {
-            Marked::Gpu(mark) => SavedMarked::Gpu(mark.save(gpu.expect("the GPU of the mark"))?),
-            host @ Marked::Host { .. } => SavedMarked::Host(host.clone()),
-        }))
-    }
-
-    /// The mark `saved` holds, its keys on `gpu` where they were on a GPU.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot hold or take them.
-    ///
-    /// # Panics
-    ///
-    /// When the saved keys were on a GPU and `gpu` is `None`.
-    pub fn restore(saved: &SavedMark, gpu: Option<&Gpu>) -> Result<Self, GpuError> {
-        Ok(Self(match &saved.0 {
-            SavedMarked::Host(host) => host.clone(),
-            SavedMarked::Gpu(mark) => Marked::Gpu(gpu::GpuMark::restore(
-                gpu.expect("a GPU for the keys"),
-                mark,
-            )?),
-        }))
-    }
-}
-
-/// A compressing layer's part of a mark on the host: its unfinished group, and how many values
-/// its rows held.
-#[derive(Clone, Debug)]
-struct MarkedKeys {
-    pending: Pending,
-    keys: usize,
-    index_keys: usize,
+/// The keys attention reads of a compressing layer, in the one form its kernels read: f16 for the
+/// tensor cores, converted once as they are added, or f32.
+#[derive(Debug)]
+enum Keys {
+    Floats(Part<f32>),
+    Halves(Part<u16>),
 }
 
 /// What a chunk's tokens hand from a layer to the layers after it.
@@ -245,179 +141,64 @@ pub struct Handoff {
 }
 
 impl Memory {
+    /// The memory of a sequence that has read nothing, in a model of `config` whose compressed keys
+    /// attention reads in f16 where `halves`.
     #[must_use]
-    pub fn new(config: &Config) -> Self {
+    pub fn new(config: &Config, halves: bool) -> Self {
+        let (window, width) = (config.attention.window, config.attention.head_dim);
         let compressed = config.layers.iter().map(|layer| match layer.attention {
             config::Attention::Compressed {
                 ratio,
                 compresses: true,
                 ..
             } => Some(CompressedKeys {
-                pending: Pending::new(ratio, config.attention.head_dim),
-                keys: Vec::new(),
-                index_keys: Vec::new(),
+                pending: (ratio > 1).then(|| Pending::new(ratio, width)),
+                keys: if halves {
+                    Keys::Halves(Part::rows(width, ratio))
+                } else {
+                    Keys::Floats(Part::rows(width, ratio))
+                },
+                index_keys: Part::rows(config.indexer.head_dim, ratio),
             }),
             _ => None,
         });
         Self {
-            windows: vec![Window::new(&config.attention); config.layers.len()],
+            windows: (config.layers.iter())
+                .map(|_| Part::window(width, window))
+                .collect(),
             compressed: compressed.collect(),
-            gpu: None,
-            keep: false,
         }
+    }
+
+    /// Shows its parts to `walk`, after `next` positions.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Walk::part`].
+    pub fn walk(&mut self, next: usize, walk: &mut Walk) -> Result<(), GpuError> {
+        for window in &mut self.windows {
+            walk.part(window, next)?;
+        }
+        for layer in self.compressed.iter_mut().flatten() {
+            if let Some(pending) = &mut layer.pending {
+                pending.walk(next, walk)?;
+            }
+            match &mut layer.keys {
+                Keys::Floats(keys) => walk.part(keys, next)?,
+                Keys::Halves(keys) => walk.part(keys, next)?,
+            }
+            walk.part(&mut layer.index_keys, next)?;
+        }
+        Ok(())
     }
 }
 
-impl Memory {
-    /// A copy of the memory in host memory, but for the keys on a GPU, which
-    /// [`Memory::save_layer`] copies.
-    #[must_use]
-    pub fn saving(&self) -> SavedMemory {
-        SavedMemory {
-            windows: self.windows.clone(),
-            compressed: self.compressed.clone(),
-            gpu: self.gpu.as_ref().map(|_| gpu::SavedKeys::default()),
-        }
-    }
-
-    /// Copies the first layer's keys that `saved` lacks from `gpu`, the GPU that runs attention,
-    /// and gives whether it lacked one.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot copy them.
-    pub fn save_layer(&self, gpu: Option<&Gpu>, saved: &mut SavedMemory) -> Result<bool, GpuError> {
-        match (&self.gpu, gpu, &mut saved.gpu) {
-            (Some(keys), Some(gpu), Some(saved)) => keys.save_layer(gpu, saved),
-            _ => Ok(false),
-        }
-    }
-
-    /// The memory `saved` holds, its keys on `gpu`, the GPU that runs attention, where they were
-    /// on a GPU.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot hold or take them.
-    pub fn restore(saved: &SavedMemory, gpu: Option<&Gpu>) -> Result<Self, GpuError> {
-        let keys = match (&saved.gpu, gpu) {
-            (Some(keys), Some(gpu)) => Some(gpu::GpuKeys::restore(gpu, keys)?),
-            _ => None,
-        };
-        Ok(Self {
-            windows: saved.windows.clone(),
-            compressed: saved.compressed.clone(),
-            gpu: keys,
-            keep: false,
-        })
-    }
-
-    /// Host memory the memory's own keys take.
-    #[must_use]
-    pub fn host_bytes(&self) -> usize {
-        host_bytes(&self.windows, &self.compressed)
-    }
-
-    /// What the memory holds between two chunks, to take it back to: its keys on `gpu`, the GPU
-    /// that runs attention, when they are there, else those on the host.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot hold or copy the keys.
-    pub fn mark(&self, gpu: Option<&Gpu>) -> Result<Mark, GpuError> {
-        if let (Some(keys), Some(gpu)) = (&self.gpu, gpu) {
-            return Ok(Mark(Marked::Gpu(keys.mark(gpu)?)));
-        }
-        let compressed = self.compressed.iter().map(|layer| {
-            layer.as_ref().map(|layer| MarkedKeys {
-                pending: layer.pending.clone(),
-                keys: layer.keys.len(),
-                index_keys: layer.index_keys.len(),
-            })
-        });
-        Ok(Mark(Marked::Host {
-            windows: self.windows.clone(),
-            compressed: compressed.collect(),
-        }))
-    }
-
-    /// Has the next passes keep the rows they join to the unfinished groups, for
-    /// [`Memory::cut`], or not.
-    pub fn keep_recent(&mut self, keep: bool) {
-        self.keep = keep;
-    }
-
-    /// Takes the memory back from `next` to `to`, inside the pass it read last after `mark`, on
-    /// `gpu`, the GPU that runs attention, keeping what that pass wrote before `to`; gives whether
-    /// it could, the memory left as it is when it could not: its keys on the host, the pass's
-    /// rows not kept, or the mark more than a window back.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot copy the keys back.
-    ///
-    /// # Panics
-    ///
-    /// When `to` lies outside `at..=next`.
-    pub fn cut(
-        &mut self,
-        mark: &Mark,
-        (at, to, next): (Position, Position, Position),
-        config: &Config,
-        gpu: Option<&Gpu>,
-    ) -> Result<bool, GpuError> {
-        assert!(at <= to && to <= next, "a cut inside the last pass");
-        let (Marked::Gpu(marked), Some(keys), Some(gpu)) = (&mark.0, self.gpu.as_mut(), gpu) else {
-            return Ok(false);
-        };
-        if (next.0 - at.0) as usize > config.attention.window {
-            return Ok(false);
-        }
-        let ratios: Vec<Option<usize>> = (config.layers.iter())
-            .map(|layer| match layer.attention {
-                config::Attention::Compressed {
-                    ratio,
-                    compresses: true,
-                    ..
-                } => Some(ratio),
-                _ => None,
-            })
-            .collect();
-        keys.cut(gpu, marked, (to, next), &ratios, config.attention.head_dim)
-    }
-
-    /// Takes the memory back to `mark`, which it made and has grown from since; on `gpu`, the GPU
-    /// that runs attention, when the mark's keys are there.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot copy the keys back.
-    ///
-    /// # Panics
-    ///
-    /// When the mark's keys are on a GPU and `gpu` is `None`, or the memory holds none there.
-    pub fn rewind(&mut self, mark: &Mark, gpu: Option<&Gpu>) -> Result<(), GpuError> {
-        match &mark.0 {
-            Marked::Host {
-                windows,
-                compressed,
-            } => {
-                self.windows.clone_from(windows);
-                for (layer, marked) in self.compressed.iter_mut().zip(compressed) {
-                    if let (Some(layer), Some(marked)) = (layer, marked) {
-                        layer.pending.clone_from(&marked.pending);
-                        layer.keys.truncate(marked.keys);
-                        layer.index_keys.truncate(marked.index_keys);
-                    }
-                }
-                // Drops the keys a GPU made since: its next pass makes them from the windows.
-                self.gpu = None;
-                Ok(())
-            }
-            Marked::Gpu(marked) => {
-                let keys = self.gpu.as_mut().expect("keys on the GPU since the mark");
-                keys.rewind(gpu.expect("the GPU of the mark"), marked)
-            }
+impl CompressedKeys {
+    /// The keys attention reads, of a model on the host.
+    fn on_host(&self) -> &[f32] {
+        match &self.keys {
+            Keys::Floats(keys) => keys.on_host(),
+            Keys::Halves(_) => panic!("the host attends over f32"),
         }
     }
 }
@@ -436,35 +217,6 @@ impl Handoff {
             picks: vec![Vec::new(); tokens],
             candidates: vec![Vec::new(); tokens],
         }
-    }
-}
-
-/// The keys of a sequence's last `window` tokens at one layer, in a ring.
-#[derive(Clone, Debug)]
-struct Window {
-    keys: Vec<f32>,
-    head_dim: usize,
-}
-
-impl Window {
-    fn new(sizes: &AttentionSizes) -> Self {
-        Self {
-            keys: vec![0.0; sizes.window * sizes.head_dim],
-            head_dim: sizes.head_dim,
-        }
-    }
-
-    fn slot(&mut self, position: usize) -> &mut [f32] {
-        let slots = self.keys.len() / self.head_dim;
-        let start = position % slots * self.head_dim;
-        &mut self.keys[start..start + self.head_dim]
-    }
-
-    /// The keys a token at `position` attends to, oldest first, once its own is in.
-    fn keys(&self, position: usize) -> impl Iterator<Item = &[f32]> {
-        let slots = self.keys.len() / self.head_dim;
-        let first = (position + 1).saturating_sub(slots);
-        (first..=position).map(move |p| &self.keys[p % slots * self.head_dim..][..self.head_dim])
     }
 }
 
@@ -642,13 +394,15 @@ impl<'a> Attention<'a> {
             .enumerate()
         {
             let position = start.0 as usize + t;
-            window.slot(position).copy_from_slice(key);
-            let mut keys: Vec<&[f32]> = window.keys(position).collect();
+            let slot = window.slot(position);
+            window.on_host_mut()[slot].copy_from_slice(key);
+            let mut keys: Vec<&[f32]> = window_keys(window, position).collect();
             if let Some(reach) = &self.reach {
                 let cache = memory.compressed[reach.source]
                     .as_ref()
-                    .expect("memory for this model");
-                let group = |g: &usize| &cache.keys[g * head_dim..(g + 1) * head_dim];
+                    .expect("memory for this model")
+                    .on_host();
+                let group = |g: &usize| &cache[g * head_dim..(g + 1) * head_dim];
                 keys.extend(handoff.picks[t].iter().map(group));
             }
             attend(query, &keys, &self.weights.sinks, self.scale, out);
@@ -673,7 +427,8 @@ impl<'a> Attention<'a> {
             .chunks_exact(self.sizes.head_dim)
             .zip(start.0 as usize..)
         {
-            window.slot(position).copy_from_slice(key);
+            let slot = window.slot(position);
+            window.on_host_mut()[slot].copy_from_slice(key);
         }
     }
 
@@ -686,7 +441,8 @@ impl<'a> Attention<'a> {
     /// When `x` is not whole tokens, `out` differs from it in length, or `memory` is not for this
     /// layer's model.
     pub fn draft(&self, x: &[f32], last: Position, memory: &Memory, out: &mut [f32]) {
-        let window: Vec<&[f32]> = memory.windows[self.layer].keys(last.0 as usize).collect();
+        let window = window_keys(&memory.windows[self.layer], last.0 as usize);
+        let window: Vec<&[f32]> = window.collect();
         self.draft_over(x, last, &window, out, None);
     }
 
@@ -783,13 +539,13 @@ impl<'a> Attention<'a> {
     ) -> Result<Vec<f32>, GpuError> {
         let head_dim = self.sizes.head_dim;
         let source = self.reach.as_ref().map(|reach| reach.source);
-        if let (Some(keys), Some(kernels)) = (&memory.gpu, kernels) {
-            return keys.context(kernels, self.layer, source, last, picks, head_dim);
+        if let Some(kernels) = kernels {
+            return memory.context_on_gpu(kernels, self.layer, source, last, picks);
         }
-        let window = memory.windows[self.layer].keys(last.0 as usize);
+        let window = window_keys(&memory.windows[self.layer], last.0 as usize);
         let mut context: Vec<f32> = window.flatten().copied().collect();
         if let Some(source) = source {
-            let rows = &memory.compressed[source].as_ref().expect("keys").keys;
+            let rows = memory.compressed[source].as_ref().expect("keys").on_host();
             for pick in picks {
                 context.extend_from_slice(&rows[pick * head_dim..(pick + 1) * head_dim]);
             }
@@ -847,6 +603,9 @@ impl<'a> Attention<'a> {
         let cache = memory.compressed[reach.source]
             .as_ref()
             .expect("memory for this model");
+        // As many rows as the chunk's last token sees.
+        let end = start.0 as usize + handoff.picks.len();
+        let index_keys = cache.index_keys.first_rows(end / reach.ratio);
         let per_token = handoff.picks.iter_mut().zip(&mut handoff.candidates);
         for (t, (picks, candidates)) in per_token.enumerate() {
             // A group is visible once its last token has passed.
@@ -854,7 +613,7 @@ impl<'a> Attention<'a> {
             *picks = if visible == 0 {
                 Vec::new()
             } else {
-                indexer.pick(queries.token(t), &cache.index_keys, visible, candidates)
+                indexer.pick(queries.token(t), index_keys, visible, candidates)
             };
         }
     }
@@ -867,18 +626,20 @@ impl<'a> Attention<'a> {
         start: Position,
         cache: &mut CompressedKeys,
     ) {
-        let made = compressor.compress(x, start, &mut cache.pending);
+        let made = compressor.compress(x, start, cache.pending.as_mut());
         if made.is_empty() {
             return;
         }
-        let first = cache.keys.len() / self.sizes.head_dim;
+        let first = start.0 as usize / compressor.ratio();
         let latents: Vec<f32> = made.iter().flat_map(|c| c.latent.iter().copied()).collect();
-        for compressed in made {
-            cache.keys.extend(compressed.key);
-        }
+        let keys: Vec<f32> = made.into_iter().flat_map(|c| c.key).collect();
+        let Keys::Floats(rows) = &mut cache.keys else {
+            panic!("the host attends over f32")
+        };
+        rows.put_on_host(first, &keys);
         let indexer = self.reach.as_ref().and_then(|r| r.indexer.as_ref());
         let indexer = indexer.expect("layers that compress index");
-        cache.index_keys.extend(indexer.keys(&latents, first));
+        (cache.index_keys).put_on_host(first, &indexer.keys(&latents, first));
     }
 
     /// `matrix · x` for each token, each row normalized and scaled by `weight`.
@@ -929,6 +690,12 @@ impl<'a> Attention<'a> {
         }
         self.weights.out_b.apply(&grouped, out);
     }
+}
+
+/// The keys of `window` that a token at `position` attends to, oldest first, once its own is in.
+fn window_keys(window: &Part<f32>, position: usize) -> impl Iterator<Item = &[f32]> {
+    let keys = window.on_host();
+    window.held_slots(position).map(|slot| &keys[slot])
 }
 
 /// Each head of `query`, a head a sink, attends over `keys`, its scores scaled by `scale`, with its

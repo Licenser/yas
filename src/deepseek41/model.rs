@@ -6,9 +6,7 @@ mod later;
 #[cfg(test)]
 mod tests;
 
-use crate::deepseek41::attention::{
-    self, Attention, GpuHandoff, Handoff, Memory, Vectors, key_bytes,
-};
+use crate::deepseek41::attention::{Attention, GpuHandoff, Handoff, Memory, Vectors, key_bytes};
 use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::engram::Engram;
 use crate::deepseek41::hyper::{HyperConnection, Mix, Step, collapse, expand_and_collapse};
@@ -32,6 +30,7 @@ use crate::ngram::{Hashes, Lookback, NgramHash};
 use crate::ops::rms_norm;
 use crate::probes::{self, Refusal};
 use crate::rows::RowKernels;
+use crate::sequence::{self, MARKS, Parts, STEP, Walk};
 use crate::threads::crew;
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
@@ -40,6 +39,7 @@ use cudarc::driver::CudaSlice;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
+use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -123,13 +123,14 @@ impl Copies<'_> {
         }
     }
 
-    /// Lets go of the copies kept in the memory of long passes where a sequence that holds `tokens`
-    /// needs the memory lent to them.
-    fn make_room(&mut self, gpu: &Gpu, tokens: usize) -> Result<(), GpuError> {
-        match &self.lent {
-            Some(lent) if lent.beside < tokens => self.let_go(gpu),
-            _ => Ok(()),
+    /// Lets go of the copies kept in the memory of long passes where a pass of `tokens` copies
+    /// experts ahead, or a sequence that holds `to` after it needs the memory lent to them.
+    fn leave_for(&mut self, gpu: &Gpu, tokens: usize, to: usize) -> Result<(), GpuError> {
+        let outgrown = self.lent.as_ref().is_some_and(|lent| lent.beside < to);
+        if tokens >= PREFETCH_TOKENS || outgrown {
+            return self.let_go(gpu);
         }
+        Ok(())
     }
 }
 
@@ -1122,8 +1123,9 @@ fn pass_bytes(config: &Config, tokens: usize) -> Bytes {
     let per_token = size_of::<f32>() * (rows + attention + output) + int8;
     let parts = a.heads * listed.div_ceil(PART_KEYS) * (a.head_dim + 2) * size_of::<f32>();
     let parts = (tokens * parts).min(PARTS_BYTES.max(parts));
-    // The sequence's, and those of its marks.
-    let windows = (1 + MARKS) * config.layers.len() * a.window * a.head_dim * size_of::<f32>();
+    // The sequence's and its marks', and the slots a step takes.
+    let slots = (1 + MARKS) * a.window + STEP;
+    let windows = slots * config.layers.len() * a.head_dim * size_of::<f32>();
     Bytes(tokens * per_token + parts + windows + PASS_SLACK.0)
 }
 
@@ -1144,7 +1146,7 @@ fn fits(config: &Config, pass: usize, held: usize, tokens: usize) -> bool {
 }
 
 /// Tokens a sequence may add before its keys take the memory lent to kept copies back.
-const LENT_AHEAD: usize = 8192;
+const LENT_AHEAD: u16 = 8192;
 
 /// GPU memory that passes of fewer than [`PREFETCH_TOKENS`] tokens leave unused of the room for
 /// passes of `pass`, while a sequence holds up to `tokens`.
@@ -1432,72 +1434,36 @@ pub enum Place {
     Host,
 }
 
-/// What a sequence keeps between its chunks.
-#[derive(Clone, Debug)]
-pub struct Sequence {
+/// What a sequence holds between its passes.
+#[derive(Debug)]
+pub struct Remembered {
     memory: Memory,
     lookback: Lookback,
-    /// The position of the sequence's next token.
-    next: Position,
-    /// Where it can go back to, earliest first.
-    marks: Vec<Mark>,
 }
 
-impl Sequence {
-    /// The position of the sequence's next token.
-    #[must_use]
-    pub const fn next(&self) -> Position {
-        self.next
+impl Parts for Remembered {
+    type Notes = Lookback;
+
+    const BACK: usize = STEP;
+
+    fn notes(&self) -> &Lookback {
+        &self.lookback
     }
 
-    /// The start of a copy in host memory, whose parts [`Model::save_part`] copies.
-    pub(crate) fn saving(&self) -> Saved {
-        Saved {
-            memory: self.memory.saving(),
-            lookback: self.lookback.clone(),
-            next: self.next,
-            marks: Vec::new(),
-        }
+    fn notes_mut(&mut self) -> &mut Lookback {
+        &mut self.lookback
+    }
+
+    fn walk(&mut self, next: usize, walk: &mut Walk) -> Result<(), GpuError> {
+        self.memory.walk(next, walk)
     }
 }
 
-/// How many marks a sequence keeps: its latest.
-pub const MARKS: usize = 3;
-
-/// The most tokens a pass after a mark reads for [`Model::cut`] to take it back.
-pub const KEPT_TOKENS: usize = 16;
+/// A conversation's tokens as the model keeps them.
+pub type Sequence = sequence::Sequence<Remembered>;
 
 /// A sequence in host memory, with its marks.
-#[derive(Clone, Debug)]
-pub struct Saved {
-    memory: attention::SavedMemory,
-    lookback: Lookback,
-    next: Position,
-    marks: Vec<(Position, Lookback, attention::SavedMark)>,
-}
-
-impl Saved {
-    /// Where the sequence can go back to, earliest first.
-    #[must_use]
-    pub fn marks(&self) -> Vec<Position> {
-        self.marks.iter().map(|(at, _, _)| *at).collect()
-    }
-
-    /// Host memory it takes.
-    #[must_use]
-    pub fn bytes(&self) -> Bytes {
-        let marks = self.marks.iter().map(|(_, _, mark)| mark.bytes());
-        Bytes(self.memory.bytes() + marks.sum::<usize>())
-    }
-}
-
-/// What a sequence held between two chunks, with `at` the position of its next token.
-#[derive(Clone, Debug)]
-struct Mark {
-    at: Position,
-    lookback: Lookback,
-    memory: attention::Mark,
-}
+pub type Saved = sequence::Saved<Lookback>;
 
 impl<'a> Model<'a> {
     /// The model in `gguf`, which `config` describes: the weights it multiplies on the first of
@@ -1610,7 +1576,7 @@ impl<'a> Model<'a> {
             .collect::<Result<Vec<_>, GpuError>>()?;
         let order = placement(profile, &owners);
         let lent = profile.map_or(0, |_| {
-            2 * copied[0] + copied[1] + unused(&config, pass, LENT_AHEAD).0
+            2 * copied[0] + copied[1] + unused(&config, pass, LENT_AHEAD.into()).0
         });
         let (lent, ram) = (Bytes(lent), limits.ram);
         let spots = plan_experts(&mut plan, &experts, &order, &mut rooms, lent, ram)?;
@@ -1686,23 +1652,20 @@ impl<'a> Model<'a> {
         Ok(())
     }
 
-    /// Lets go of the kept copies before a pass of `tokens` after `held` that needs their memory,
+    /// Lets go of the kept copies before a pass of `tokens` of `sequence` that needs their memory,
     /// and keeps copies for the passes of a few tokens, each of which starts them; frees the spare
     /// memory of few tokens' passes before a pass of many.
     fn keep_for(
         &self,
         gpu: &'a Gpu,
         tokens: usize,
-        held: usize,
+        sequence: &mut Sequence,
         copies: &mut Copies<'a>,
     ) -> Result<(), GpuError> {
         if tokens > UNTRACKED_TOKENS {
             gpu.free_spare();
         }
-        if tokens >= PREFETCH_TOKENS {
-            return copies.let_go(gpu);
-        }
-        copies.make_room(gpu, held + tokens)?;
+        copies.leave_for(gpu, tokens, sequence.next().0 as usize + tokens)?;
         if tokens <= UNTRACKED_TOKENS
             && let Some(kept) = &mut copies.kept
         {
@@ -1710,22 +1673,27 @@ impl<'a> Model<'a> {
             if !kept.filled {
                 // Filling starts the heats anew, so the trades go by those of the passes before.
                 kept.choose_trades();
-                self.keep_again(gpu, held, copies)?;
+                self.keep_again(gpu, sequence, copies)?;
             }
         }
         Ok(())
     }
 
-    /// Keeps copies anew, in the memory of `copies` and in what a sequence that holds `held` tokens
-    /// leaves unused of the room for long passes.
+    /// Keeps copies anew, in the memory of `copies` and in what `sequence` and the others on `gpu`
+    /// leave unused of the room for long passes.
     fn keep_again(
         &self,
         gpu: &'a Gpu,
-        held: usize,
+        sequence: &mut Sequence,
         copies: &mut Copies<'a>,
     ) -> Result<(), GpuError> {
-        let beside = held + LENT_AHEAD;
-        let bytes = unused(&self.config, self.pass, beside);
+        let next = sequence.next();
+        let to = Position(next.0 + u32::from(LENT_AHEAD));
+        let short = pass_bytes(&self.config, PREFETCH_TOKENS - 1);
+        let needs = sequence.needs(&(next..to), short, true);
+        let beside = to.0 as usize;
+        let over = Bytes(gpu.available()?.0.saturating_sub(needs.0));
+        let bytes = unused(&self.config, self.pass, beside).min(over);
         if copies.lent.is_none() && bytes.0 > 0 {
             match CopyMemory::lent(gpu, bytes) {
                 Ok(memory) => copies.lent = Some(Lent { memory, beside }),
@@ -1929,203 +1897,86 @@ impl<'a> Model<'a> {
     }
 
     /// A sequence that holds no tokens yet.
+    ///
+    /// # Panics
+    ///
+    /// When the context is longer than positions count.
     #[must_use]
     pub fn sequence(&self) -> Sequence {
-        Sequence {
-            memory: Memory::new(&self.config),
+        let heads = self.blocks.first().map(|block| block.attention.heads());
+        let halves = (self.on_gpu.as_ref().zip(heads))
+            .is_some_and(|(on_gpu, heads)| on_gpu.kernels.in_tiles(heads));
+        let held = Remembered {
+            memory: Memory::new(&self.config, halves),
             lookback: Lookback::default(),
-            next: Position(0),
-            marks: Vec::new(),
-        }
+        };
+        let most = u32::try_from(self.config.context).expect("positions fit in u32");
+        Sequence::new(held, TokenCount(most))
     }
 
-    /// Marks where `sequence` stands between two chunks, to go back to, and gives whether it made
-    /// a mark there: a sequence keeps its `MARKS` latest marks, each at a position of its own.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot hold the mark; the sequence goes on without it.
-    pub fn mark(&self, sequence: &mut Sequence) -> Result<bool, GpuError> {
-        let at = sequence.next;
-        if sequence.marks.last().is_some_and(|mark| mark.at == at) {
-            return Ok(false);
-        }
-        // The earliest leaves first: the GPU's room counts `MARKS` of them.
-        if sequence.marks.len() == MARKS {
-            sequence.marks.remove(0);
-        }
-        let memory = sequence.memory.mark(self.gpu())?;
-        let lookback = sequence.lookback.clone();
-        sequence.marks.push(Mark {
-            at,
-            lookback,
-            memory,
-        });
-        Ok(true)
-    }
-
-    /// Takes `sequence` back to `to`, inside the pass it read last after its latest mark, keeping
-    /// what that pass wrote before `to`, without reading `kept`, the tokens from the mark to `to`,
-    /// again; gives whether it could, the sequence left as it is when it could not: a pass of more
-    /// than [`KEPT_TOKENS`] tokens, a mark more than a window back, or keys on the host.
+    /// Takes `sequence` back to `to` inside its last pass, as [`sequence::Sequence::cut`] does, and
+    /// gives whether it stands there, the sequence left as it is when it does not.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot copy the keys back; the sequence is then of no use.
-    ///
-    /// # Panics
-    ///
-    /// When `to` lies outside the tokens read since the latest mark, or `kept` is not as long as
-    /// the tokens before it.
-    pub fn cut(
-        &self,
-        sequence: &mut Sequence,
-        to: Position,
-        kept: &[TokenId],
-    ) -> Result<bool, GpuError> {
-        let Some(mark) = sequence.marks.last() else {
-            return Ok(false);
+    pub fn cut(&self, sequence: &mut Sequence, to: Position) -> Result<bool, GpuError> {
+        let Some(kept) = sequence.cut(self.gpu(), to)? else {
+            return Ok(to == sequence.next());
         };
-        assert_eq!(kept.len(), (to.0 - mark.at.0) as usize, "the tokens kept");
-        let positions = (mark.at, to, sequence.next);
-        let memory = &mut sequence.memory;
-        if !memory.cut(&mark.memory, positions, &self.config, self.gpu())? {
-            return Ok(false);
-        }
-        sequence.lookback.clone_from(&mark.lookback);
         if let Some(ngrams) = &self.ngrams {
-            ngrams.follow(kept, &mut sequence.lookback);
+            ngrams.follow(&kept, &mut sequence.parts_mut().lookback);
         }
-        sequence.next = to;
         Ok(true)
     }
 
-    /// Drops the latest mark of `sequence` when it stands at `at`.
-    pub fn unmark(&self, sequence: &mut Sequence, at: Position) {
-        if sequence.marks.last().is_some_and(|mark| mark.at == at) {
-            sequence.marks.pop();
-        }
-    }
-
-    /// Takes `sequence` back to its last mark at or before `to`, without what it read since and
-    /// its later marks, and gives the mark's position; `None`, the sequence left as it is, when
-    /// it has no such mark.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot copy the mark back; the sequence is then of no use.
-    pub fn rewind(
-        &self,
-        sequence: &mut Sequence,
-        to: Position,
-    ) -> Result<Option<Position>, GpuError> {
-        let Some(last) = sequence.marks.iter().rposition(|mark| mark.at <= to) else {
-            return Ok(None);
-        };
-        sequence.marks.truncate(last + 1);
-        let mark = &sequence.marks[last];
-        sequence.memory.rewind(&mark.memory, self.gpu())?;
-        sequence.lookback.clone_from(&mark.lookback);
-        sequence.next = mark.at;
-        Ok(Some(mark.at))
-    }
-
-    /// Where `sequence` can go back to, earliest first.
-    #[must_use]
-    pub fn marks(&self, sequence: &Sequence) -> Vec<Position> {
-        sequence.marks.iter().map(|mark| mark.at).collect()
-    }
-
-    /// GPU memory `sequence` holds at the most, on a GPU that runs the blocks: its keys, and the
-    /// windows of its own and of each of its marks.
-    #[must_use]
-    pub fn holds(&self, sequence: &Sequence) -> Bytes {
-        let held = sequence.next.0 as usize;
-        if self.on_gpu.is_none() || held == 0 {
-            return Bytes(0);
-        }
-        let a = &self.config.attention;
-        let window = self.config.layers.len() * a.window * a.head_dim * size_of::<f32>();
-        Bytes(key_bytes(&self.config, held).0 + (1 + sequence.marks.len()) * window)
-    }
-
-    /// A copy of `sequence` in host memory, with its marks.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot copy it.
-    #[cfg(test)]
-    fn save(&self, sequence: &Sequence) -> Result<Saved, GpuError> {
-        let mut saved = sequence.saving();
-        while self.save_part(sequence, &mut saved)? {}
-        Ok(saved)
-    }
-
-    /// Copies the first part of `sequence` that `saved` lacks, a layer's keys or a mark, and gives
-    /// whether it lacked one.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot copy it.
-    pub(crate) fn save_part(
-        &self,
-        sequence: &Sequence,
-        saved: &mut Saved,
-    ) -> Result<bool, GpuError> {
-        let gpu = self.gpu();
-        if sequence.memory.save_layer(gpu, &mut saved.memory)? {
-            return Ok(true);
-        }
-        let Some(mark) = sequence.marks.get(saved.marks.len()) else {
-            return Ok(false);
-        };
-        let memory = mark.memory.save(gpu)?;
-        saved.marks.push((mark.at, mark.lookback.clone(), memory));
-        Ok(true)
-    }
-
-    /// The sequence `saved` holds, its keys on the GPU that runs the blocks where they were on one.
+    /// The sequence `saved` holds, its keys on the GPU that runs the blocks where one does; `saved`
+    /// stays its copy in host memory.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot hold or take it.
-    pub fn restore(&self, saved: &Saved) -> Result<Sequence, GpuError> {
-        let gpu = self.gpu();
+    pub fn restore(&self, saved: Saved) -> Result<Sequence, GpuError> {
         if let Some(on_gpu) = &self.on_gpu {
             let mut copies = on_gpu.copies.lock().unwrap_or_else(PoisonError::into_inner);
-            copies.make_room(on_gpu.kernels.gpu, saved.next.0 as usize)?;
+            copies.leave_for(on_gpu.kernels.gpu, 0, saved.next().0 as usize)?;
         }
-        let mark = |(at, lookback, memory): &(Position, Lookback, attention::SavedMark)| {
-            Ok(Mark {
-                at: *at,
-                lookback: lookback.clone(),
-                memory: attention::Mark::restore(memory, gpu)?,
-            })
-        };
-        Ok(Sequence {
-            memory: Memory::restore(&saved.memory, gpu)?,
-            lookback: saved.lookback.clone(),
-            next: saved.next,
-            marks: saved
-                .marks
-                .iter()
-                .map(mark)
-                .collect::<Result<_, GpuError>>()?,
-        })
+        let mut sequence = self.sequence();
+        sequence.load(self.gpu(), saved)?;
+        Ok(sequence)
     }
 
-    /// GPU memory other sequences may hold beside the one that answers: none on a GPU, whose room
-    /// beside the experts is that sequence's passes' and keys'; any on the host.
-    #[must_use]
-    pub fn room(&self) -> Bytes {
-        match self.on_gpu {
-            Some(_) => Bytes(0),
-            None => Bytes(usize::MAX),
+    /// GPU memory lacking for `sequence` to read the positions `reads`, none on the host: copies in
+    /// memory that the passes lent go where they need it, then the GPU is asked.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot tell, or work queued on it before failed.
+    pub fn lacks(
+        &self,
+        sequence: &mut Sequence,
+        reads: &Range<Position>,
+    ) -> Result<Bytes, GpuError> {
+        let Some(on_gpu) = &self.on_gpu else {
+            return Ok(Bytes(0));
+        };
+        let left = (reads.end.0 - reads.start.0) as usize;
+        let pass = if left == 0 {
+            0
+        } else {
+            self.next_pass(reads.start, left)
+        };
+        let takes = pass_bytes(&self.config, pass);
+        let needs = sequence.needs(reads, takes, pass < left);
+        if needs > Bytes(0) {
+            let mut copies = on_gpu.copies.lock().unwrap_or_else(PoisonError::into_inner);
+            copies.leave_for(on_gpu.kernels.gpu, pass, reads.end.0 as usize)?;
         }
+        on_gpu.kernels.gpu.lacks(needs)
     }
 
     /// The GPU that runs the blocks, when one does.
-    fn gpu(&self) -> Option<&Gpu> {
+    pub(crate) fn gpu(&self) -> Option<&Gpu> {
         self.on_gpu.as_ref().map(|on_gpu| on_gpu.kernels.gpu)
     }
 
@@ -2223,6 +2074,7 @@ impl<'a> Model<'a> {
         let mut stream = self.embedded(tokens);
         let mut pre = first_alone(tokens.len(), copies);
         let mut handoff = Handoff::new(tokens.len());
+        let start = sequence.next();
         for block in &self.blocks {
             if let Some(engram) = &block.engram {
                 probes::engram_start(block.layer, tokens.len());
@@ -2235,8 +2087,8 @@ impl<'a> Model<'a> {
             pre = block.forward(
                 &mut stream,
                 &pre,
-                sequence.next,
-                &mut sequence.memory,
+                start,
+                &mut sequence.parts_mut().memory,
                 &mut handoff,
                 &self.config,
             );
@@ -2249,6 +2101,21 @@ impl<'a> Model<'a> {
         let stream = &stream[first * copies * dim..];
         let pre = &pre[first * copies..];
         collapsed(stream, pre, copies, &self.norm, self.config.norm_eps)
+    }
+
+    /// Readies the GPU of `on_gpu` and `sequence` for a pass of `tokens` that gives the logits of
+    /// the `rows` tokens.
+    fn begin_on_gpu(
+        &self,
+        on_gpu: &OnGpu<'a>,
+        tokens: &[TokenId],
+        sequence: &mut Sequence,
+        rows: Rows,
+    ) -> Result<(), GpuError> {
+        let gpu = on_gpu.kernels.gpu;
+        let mut copies = on_gpu.copies.lock().unwrap_or_else(PoisonError::into_inner);
+        self.keep_for(gpu, tokens.len(), sequence, &mut copies)?;
+        sequence.begin(Some(gpu), tokens, rows == Rows::Each)
     }
 
     /// [`Model::run`] with the streams on the GPU of `on_gpu`.
@@ -2278,7 +2145,7 @@ impl<'a> Model<'a> {
         let mut handoff = GpuHandoff::new(tokens.len());
         let mut next = None;
         let mut copies = on_gpu.copies.lock().unwrap_or_else(PoisonError::into_inner);
-        self.keep_for(gpu, tokens.len(), sequence.next.0 as usize, &mut copies)?;
+        let start = sequence.next().0;
         // SAFETY: a pass of a few tokens reads kept copies once their markers are reached, copies
         // only over them, and streams no experts while untracked.
         let few = tokens.len() <= UNTRACKED_TOKENS;
@@ -2339,8 +2206,8 @@ impl<'a> Model<'a> {
                 i,
                 &mut streams,
                 &last,
-                Position(sequence.next.0 + skipped),
-                &mut sequence.memory,
+                Position(start + skipped),
+                &mut sequence.parts_mut().memory,
                 &mut handoff,
             )?;
             keep_up(held, i, &picked)?;
@@ -2509,12 +2376,12 @@ impl<'a> Model<'a> {
     ) -> Tapped {
         assert!(!tokens.is_empty(), "a chunk holds a token");
         assert!(taps.tokens <= tokens.len(), "taps of the chunk's tokens");
-        probes::forward_start(tokens.len(), sequence.next);
+        probes::forward_start(tokens.len(), sequence.next());
         let passes = |sequence: &mut Sequence| {
             let (mut read, mut hidden, mut picks) = (Read::default(), Vec::new(), Vec::new());
             let mut rest = tokens;
             while !rest.is_empty() {
-                let (pass, after) = rest.split_at(self.next_pass(sequence.next, rest.len()));
+                let (pass, after) = rest.split_at(self.next_pass(sequence.next(), rest.len()));
                 let taken = taps.tokens.saturating_sub(after.len()).min(pass.len());
                 let mut tapping = Tapping::new(taps, taken);
                 match rows {
@@ -2544,7 +2411,7 @@ impl<'a> Model<'a> {
             .collect();
         let (Read { normed, logits }, hidden, picks) = match &self.ngrams {
             Some(ngrams) if !engrams.is_empty() => {
-                let hashes = ngrams.hash(tokens, &mut sequence.lookback.clone());
+                let hashes = ngrams.hash(tokens, &mut sequence.parts().lookback.clone());
                 let lookups: Vec<_> = engrams.iter().map(|e| e.lookup(&hashes)).collect();
                 lookup::reading_ahead(&lookups, || passes(sequence))
             }
@@ -2570,8 +2437,8 @@ impl<'a> Model<'a> {
     #[must_use]
     pub fn context(&self, sequence: &Sequence, layer: usize, picks: &[usize]) -> Vec<f32> {
         let block = (self.blocks.iter().find(|block| block.layer == layer)).expect("the layer");
-        let last = Position(sequence.next.0.checked_sub(1).expect("a token held"));
-        let memory = &sequence.memory;
+        let last = Position(sequence.next().0.checked_sub(1).expect("a token held"));
+        let memory = &sequence.parts().memory;
         let kernels = self.on_gpu.as_ref().map(|on_gpu| &on_gpu.kernels.rows);
         (block.attention.context(memory, last, picks, kernels)).expect("the GPU's keys")
     }
@@ -2587,25 +2454,25 @@ impl<'a> Model<'a> {
         rows: Rows,
         tapping: &mut Tapping,
     ) -> Read {
-        let hashes = self
-            .ngrams
-            .as_ref()
-            .map(|n| n.hash(tokens, &mut sequence.lookback));
-        // A short pass right after a mark keeps what a cut takes its groups back from.
-        let marked = (sequence.marks.last()).is_some_and(|mark| mark.at == sequence.next);
-        (sequence.memory).keep_recent(marked && tokens.len() <= KEPT_TOKENS);
+        let mut lookback = sequence.parts().lookback.clone();
+        let hashes = (self.ngrams.as_ref()).map(|ngrams| ngrams.hash(tokens, &mut lookback));
         let hashes = hashes.as_ref();
         let read = if let Some(on_gpu) = &self.on_gpu {
             // A few tokens' layers ask the crew for their host experts in quick succession.
             let _awake = (tokens.len() <= UNTRACKED_TOKENS).then(|| crew().awake());
-            (self.run_on_gpu(on_gpu, tokens, hashes, sequence, ahead, rows, tapping))
+            (self.begin_on_gpu(on_gpu, tokens, sequence, rows))
+                .and_then(|()| {
+                    self.run_on_gpu(on_gpu, tokens, hashes, sequence, ahead, rows, tapping)
+                })
                 .expect("the GPU runs the blocks")
         } else {
+            (sequence.begin(None, tokens, rows == Rows::Each)).expect("the host holds the keys");
             let normed = self.run(tokens, hashes, sequence, ahead, rows, tapping);
             (self.read(normed, None, ahead)).expect("nothing is on its way")
         };
         let fed = u32::try_from(tokens.len()).expect("passes fit in u32");
-        sequence.next = Position(sequence.next.0 + fed);
+        sequence.parts_mut().lookback = lookback;
+        sequence.read_to(Position(sequence.next().0 + fed));
         read
     }
 }
