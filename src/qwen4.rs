@@ -4,6 +4,8 @@
 pub mod behind;
 pub mod config;
 pub mod draft;
+#[cfg(test)]
+pub(crate) mod fixture;
 pub mod head_ids;
 pub mod kernels;
 pub mod model;

@@ -1,5 +1,6 @@
 //! Matrices of every type for the tests, encoded from values or drawn at random.
 
+use super::{WeightType, decoder};
 use crate::gguf::GgmlType;
 use half::{bf16, f16};
 use rand::RngExt;
@@ -7,18 +8,20 @@ use rand::rngs::StdRng;
 
 /// `values` as the bytes of a matrix of `kind`.
 fn encoded(kind: GgmlType, values: &[f32]) -> Vec<u8> {
+    let layout = kind.layout().unwrap();
+    let mut bytes = vec![0; values.len() * layout.bytes];
+    let each = bytes.chunks_exact_mut(layout.bytes).zip(values);
     match kind {
-        GgmlType::F32 => values.iter().flat_map(|v| v.to_le_bytes()).collect(),
-        GgmlType::F16 => values
-            .iter()
-            .flat_map(|&v| f16::from_f32(v).to_bits().to_le_bytes())
-            .collect(),
-        GgmlType::BF16 => values
-            .iter()
-            .flat_map(|&v| bf16::from_f32(v).to_bits().to_le_bytes())
-            .collect(),
+        GgmlType::F32 => each.for_each(|(to, v)| to.copy_from_slice(&v.to_le_bytes())),
+        GgmlType::F16 => {
+            each.for_each(|(to, &v)| to.copy_from_slice(&f16::from_f32(v).to_le_bytes()));
+        }
+        GgmlType::BF16 => {
+            each.for_each(|(to, &v)| to.copy_from_slice(&bf16::from_f32(v).to_le_bytes()));
+        }
         other => panic!("no encoder for {other:?}"),
     }
+    bytes
 }
 
 /// Byte offsets of the f16 scales in a block of `kind`, which must stay finite.
@@ -55,9 +58,17 @@ pub fn drawn_within(
 ) -> Vec<u8> {
     let layout = kind.layout().unwrap();
     if layout.block == 1 {
-        let mut value =
-            || bound * rng.random_range(-1.0..1.0) * 2.0_f32.powi(rng.random_range(-4..5));
-        return encoded(kind, &(0..rows * cols).map(|_| value()).collect::<Vec<_>>());
+        // Sixteen random bits a value's place in -1..1, the others its power of two.
+        let mut bits = vec![0_u32; rows * cols];
+        rng.fill(&mut bits[..]);
+        let powers: [f32; 9] = std::array::from_fn(|i| 2.0_f32.powi(i32::try_from(i).unwrap() - 4));
+        let value = |bits: u32| {
+            let [low, high, power, _] = bits.to_le_bytes();
+            let place = f32::from(i16::from_le_bytes([low, high])) / 32_768.0;
+            bound * place * powers[usize::from(power % 9)]
+        };
+        let values: Vec<f32> = bits.into_iter().map(value).collect();
+        return encoded(kind, &values);
     }
     #[allow(clippy::cast_possible_truncation)]
     let exponent = bound.log2().floor() as i8;
@@ -84,4 +95,15 @@ pub fn drawn_within(
         }
     }
     bytes
+}
+
+/// `rows` rows of `cols` values of `kind` drawn from `rng`, of a size that gives products with
+/// values near 1 values near 1.
+pub fn drawn_to_size(kind: GgmlType, rows: usize, cols: usize, rng: &mut StdRng) -> Vec<u8> {
+    // The size that scales within 1 give, over a few rows.
+    let probe = drawn(kind, 8, cols, rng);
+    let mut values = vec![0.0; 8 * cols];
+    decoder(WeightType::of(kind).unwrap())(&probe, &mut values);
+    let squares = values.iter().map(|v| v * v).sum::<f32>() / 8.0;
+    drawn_within(1.0 / squares.sqrt(), kind, rows, cols, rng)
 }

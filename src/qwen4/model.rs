@@ -1,6 +1,9 @@
 //! A Qwen4 model on one GPU, the experts that it has no room for in memory: its weights, a
 //! sequence's state, and the pass that turns tokens into the next token's logits.
 
+#[cfg(test)]
+mod tests;
+
 use crate::delta::{Delta, DeltaState, DeltaSteps, DeltaWeights, SavedDelta};
 use crate::experts::placement::{Cut, placement, plan_dense, plan_experts};
 use crate::experts::profile::Profile;
@@ -382,19 +385,18 @@ fn plan_held<'a>(
 }
 
 /// Places the experts of `layers` on `gpu`, the hottest by `profile` first or else from the last
-/// on, while they leave `kept` bytes of it free; the others in memory.
+/// on, in `room` bytes of it; the others in memory.
 fn plan_parted<'a>(
     plan: &mut Plan<'a>,
     gpu: &'a Gpu,
     layers: &[Vec<[Matrix<'a>; 3]>],
-    kept: Bytes,
+    room: Bytes,
     profile: Option<&Profile>,
 ) -> Result<Vec<[Planned; 3]>, GpuError> {
     let owners: Vec<(usize, ExpertId)> = (layers.iter().enumerate())
         .flat_map(|(layer, experts)| (0..experts.len()).map(move |e| (layer, ExpertId(e))))
         .collect();
     let order = placement(profile, &owners);
-    let room = Bytes(gpu.free()?.0.saturating_sub(kept.0));
     let rooms = &mut [(gpu, room)];
     let spots = plan_experts(plan, &layers.concat(), &order, rooms, Bytes(0), Bytes(0))?;
     Ok(spots.places.into_iter().map(|p| p.matrices).collect())
@@ -414,6 +416,17 @@ impl<'a> Model<'a> {
         gpu: &'a Gpu,
         drafts: bool,
         profile: Option<&Profile>,
+    ) -> Result<Self, LoadError> {
+        Self::load_within(gguf, gpu, drafts, profile, Bytes(usize::MAX))
+    }
+
+    /// [`Model::load`] with at most `most` bytes of the GPU for the trunk's experts.
+    fn load_within(
+        gguf: &'a Gguf,
+        gpu: &'a Gpu,
+        drafts: bool,
+        profile: Option<&Profile>,
+        most: Bytes,
     ) -> Result<Self, LoadError> {
         let config = Config::from_metadata(gguf.metadata())?;
         let kernels = Kernels::for_model(gpu, &config)?;
@@ -461,7 +474,7 @@ impl<'a> Model<'a> {
             ),
             config,
         };
-        model.place(gguf, &experts, profile)?;
+        model.place(gguf, &experts, profile, most)?;
         model.rows = Bytes(gpu.free()?.0.saturating_sub(RESERVE.0));
         model.context = (model.config).context_within(model.rows, model.next.is_some());
         gpu::tell_general(model.general());
@@ -682,6 +695,7 @@ impl<'a> Model<'a> {
         gguf: &'a Gguf,
         experts: &[Vec<[Matrix<'a>; 3]>],
         profile: Option<&Profile>,
+        most: Bytes,
     ) -> Result<(), LoadError> {
         let gpu = self.gpu;
         let row = self.config.row_bytes(self.next.is_some()).0;
@@ -690,8 +704,9 @@ impl<'a> Model<'a> {
         let others: usize = (self.weights_mut())
             .map(|weights| mapped(weights).bytes().len())
             .sum();
-        let whole = others + span(experts.iter().flatten()).0 + kept <= gpu.free()?.0;
         let (trunk, next) = experts.split_at(self.layers.len());
+        let whole = others + span(experts.iter().flatten()).0 + kept <= gpu.free()?.0
+            && span(trunk.iter().flatten()) <= most;
         if !whole {
             let layers = mem::take(&mut self.layers).into_iter().zip(trunk);
             let parted = layers.map(|(layer, experts)| Layer {
@@ -709,7 +724,8 @@ impl<'a> Model<'a> {
         let parted = if whole {
             Vec::new()
         } else {
-            plan_parted(&mut plan, gpu, trunk, Bytes(kept), profile)?
+            let room = Bytes(gpu.free()?.0.saturating_sub(kept)).min(most);
+            plan_parted(&mut plan, gpu, trunk, room, profile)?
         };
         let mut placed = plan.read(Readers::default())?;
         let next = self.next.iter_mut().map(|next| &mut next.layer);

@@ -13,7 +13,7 @@ pub use arena::{Arena, Holes};
 pub use graph::Graph;
 
 #[cfg(test)]
-pub(crate) use fixture::{architecture, each_architecture, gpu_of};
+pub(crate) use fixture::{architecture, each_architecture, gpu_of, own_of_each_architecture};
 
 use crate::backend::{
     Ada, Ampere, Backend, Blackwell, Common, Few, Floats, Grouped, Int8, Levels, Many, Product,

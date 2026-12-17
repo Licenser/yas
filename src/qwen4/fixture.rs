@@ -1,0 +1,238 @@
+//! A Qwen4 model made up for the tests: every kind of layer the model has, few and small, with the
+//! sizes its kernels take and random weights.
+
+use crate::gguf::fixture::{Drawing, model};
+use crate::gguf::{GgmlType, Gguf, Value};
+use crate::qwen4::config::{ARCHITECTURE, Config, Mixer};
+
+/// What a made model's matrices are stored as.
+#[derive(Clone, Copy, Debug)]
+pub struct Kinds {
+    /// The projections of the mixers, the shared expert and the per-layer embedding.
+    pub dense: GgmlType,
+    /// The hyper-connections' projections, narrower than a K type's block.
+    pub hyper: GgmlType,
+    pub experts: GgmlType,
+}
+
+/// Types a GPU multiplies in int8, as a served model has them.
+pub const LEVELS: Kinds = Kinds {
+    dense: GgmlType::Q6_K,
+    hyper: GgmlType::Q8_0,
+    experts: GgmlType::Q5_K,
+};
+
+/// Types whose products are sums of floats everywhere, the CPU included.
+pub const FLOATS: Kinds = Kinds {
+    dense: GgmlType::BF16,
+    hyper: GgmlType::F32,
+    experts: GgmlType::BF16,
+};
+
+/// The vocabulary of most tests, and one longer than the ids a draft's head starts from.
+pub const VOCAB: usize = 512;
+pub const LONG_VOCAB: usize = 33_024;
+
+/// Rows of each range of the table that the n-grams' heads hash into.
+const BUCKET: u64 = 251;
+
+/// The settings of the made model: an attention layer, which adds the per-layer embedding, between
+/// two delta nets, and an attention layer that predicts the next token.
+fn metadata() -> Vec<(String, Value)> {
+    let u32s = |values: &[u32]| Value::Array(values.iter().copied().map(Value::U32).collect());
+    let u64s = |values: &[u64]| Value::Array(values.iter().copied().map(Value::U64).collect());
+    let delta = [true, false, true, false];
+    let mut pairs = vec![(
+        "general.architecture".into(),
+        Value::String(ARCHITECTURE.into()),
+    )];
+    let settings = [
+        ("block_count", Value::U32(4)),
+        ("nextn_predict_layers", Value::U32(1)),
+        ("context_length", Value::U32(8192)),
+        ("embedding_length", Value::U32(256)),
+        ("attention.head_count", Value::U32(8)),
+        ("attention.head_count_kv", Value::U32(1)),
+        ("attention.key_length", Value::U32(256)),
+        ("attention.value_length", Value::U32(256)),
+        ("attention.layer_norm_rms_epsilon", Value::F32(1e-6)),
+        ("rope.dimension_count", Value::U32(64)),
+        ("rope.freq_base", Value::F32(1e7)),
+        ("expert_count", Value::U32(8)),
+        ("expert_used_count", Value::U32(3)),
+        ("expert_feed_forward_length", Value::U32(256)),
+        ("expert_shared_feed_forward_length", Value::U32(256)),
+        ("ssm.conv_kernel", Value::U32(4)),
+        ("ssm.state_size", Value::U32(128)),
+        ("ssm.group_count", Value::U32(2)),
+        ("ssm.time_step_rank", Value::U32(4)),
+        ("ssm.inner_size", Value::U32(512)),
+        (
+            "attention.recurrent_layers",
+            Value::Array(delta.map(Value::Bool).to_vec()),
+        ),
+        ("hyper_connection.count", Value::U32(4)),
+        ("hyper_connection.low_rank", Value::U32(128)),
+        ("attention.indexer.head_count", Value::U32(4)),
+        ("attention.indexer.key_length", Value::U32(128)),
+        // Four blocks of four rows, so that a few tens of tokens pick among theirs.
+        ("attention.indexer.top_k", Value::U32(16)),
+        (
+            "attention.compress_ratios",
+            u32s(&delta.map(|delta| if delta { 0 } else { 4 })),
+        ),
+        ("ple.layers", u32s(&[1])),
+        ("ple.ngram_size", Value::U32(3)),
+        ("ple.heads_per_ngram", Value::U32(2)),
+        ("ple.conv_kernel", Value::U32(4)),
+        ("ple.eos_token_id", Value::U32(1)),
+        ("embedding_length_per_layer_input", Value::U32(64)),
+        (
+            "ple.layer_multipliers",
+            u64s(&[23_703_573_157_769, 20_109_073_645_365, 8_052_911_324_071]),
+        ),
+        (
+            "ple.head_offsets",
+            u64s(&[0, BUCKET, 2 * BUCKET, 3 * BUCKET]),
+        ),
+        ("ple.head_vocab_sizes", u64s(&[BUCKET; 4])),
+    ];
+    pairs.extend(settings.map(|(key, value)| (format!("{ARCHITECTURE}.{key}"), value)));
+    pairs
+}
+
+/// The made model of `vocab` tokens with matrices of `kinds`, the same every time.
+pub fn tiny(kinds: Kinds, vocab: usize) -> Gguf {
+    let metadata = metadata();
+    let config = Config::from_metadata(&metadata.iter().cloned().collect()).unwrap();
+    let mut draw = Drawing::new(4);
+    let (dim, width) = (config.dim, config.hyper.copies * config.dim);
+    draw.matrix("token_embd.weight", kinds.dense, [dim, vocab]);
+    draw.matrix("output.weight", kinds.dense, [dim, vocab]);
+    let table = config.ple.buckets.iter().sum::<i64>();
+    let table = usize::try_from(table).unwrap();
+    draw.matrix(
+        "per_layer_token_embd.weight",
+        kinds.hyper,
+        [config.ple.head_dim, table],
+    );
+    hyper(&mut draw, &config, kinds, "output_hc", false);
+    let trunk = config.layers.len();
+    for (l, &mixer) in config.layers.iter().chain(&config.next).enumerate() {
+        layer(&mut draw, &config, kinds, l, mixer);
+    }
+    let name = |part: &str| format!("blk.{}.ple_{part}.weight", config.ple.layer);
+    draw.matrix(&name("key"), kinds.dense, [dim, width]);
+    draw.matrix(&name("value"), kinds.dense, [dim, dim]);
+    for part in ["norm_key", "norm_query", "norm_conv"] {
+        draw.floats(&name(part), &[width], 0.5..1.5);
+    }
+    draw.floats(&name("conv1d"), &[config.ple.taps, width], -0.5..0.5);
+    let name = |part: &str| format!("blk.{trunk}.nextn.{part}");
+    draw.floats(&name("enorm.weight"), &[dim], 0.5..1.5);
+    draw.floats(&name("hnorm.weight"), &[width], 0.5..1.5);
+    draw.matrix(&name("eh_proj.weight"), kinds.dense, [2 * dim, dim]);
+    hyper(&mut draw, &config, kinds, &name("hc_head"), false);
+    model(&metadata, &draw.tensors)
+}
+
+/// The tensors of a hyper-connection's read, with an injection where the read has a write.
+fn hyper(draw: &mut Drawing, config: &Config, kinds: Kinds, part: &str, inject: bool) {
+    let (rank, copies) = (config.hyper.rank, config.hyper.copies);
+    let width = copies * config.dim;
+    draw.floats(&format!("{part}_norm.weight"), &[width], 0.5..1.5);
+    if inject {
+        let name = format!("{part}_down_inject.weight");
+        draw.matrix(&name, kinds.hyper, [width, rank + copies]);
+    } else {
+        draw.matrix(&format!("{part}_down.weight"), kinds.hyper, [width, rank]);
+    }
+    draw.matrix(&format!("{part}_up.weight"), kinds.hyper, [rank, width]);
+}
+
+/// The tensors of layer `l`, whose tokens `mixer` mixes.
+fn layer(draw: &mut Drawing, config: &Config, kinds: Kinds, l: usize, mixer: Mixer) {
+    let name = |part: &str| format!("blk.{l}.{part}");
+    let dim = config.dim;
+    hyper(draw, config, kinds, &name("hc_attn"), true);
+    hyper(draw, config, kinds, &name("hc_ffn"), true);
+    match mixer {
+        Mixer::Delta => delta(draw, config, kinds, l),
+        Mixer::Attention => attention(draw, config, kinds, l),
+    }
+    let m = &config.moe;
+    let matrices = |hidden| {
+        [
+            ("gate", [dim, hidden]),
+            ("up", [dim, hidden]),
+            ("down", [hidden, dim]),
+        ]
+    };
+    for (part, [cols, rows]) in matrices(m.hidden) {
+        let name = name(&format!("ffn_{part}_exps.weight"));
+        draw.stack(&name, kinds.experts, [cols, rows, m.experts]);
+    }
+    for (part, shape) in matrices(m.shared_hidden) {
+        draw.matrix(
+            &name(&format!("ffn_{part}_shexp.weight")),
+            kinds.dense,
+            shape,
+        );
+    }
+    draw.matrix(
+        &name("ffn_gate_inp.weight"),
+        GgmlType::F32,
+        [dim, m.experts],
+    );
+    draw.floats(&name("ffn_gate_inp_shexp.weight"), &[dim], -0.1..0.1);
+}
+
+/// The tensors of layer `l`'s delta net.
+fn delta(draw: &mut Drawing, config: &Config, kinds: Kinds, l: usize) {
+    let name = |part: &str| format!("blk.{l}.{part}");
+    let (dim, d) = (config.dim, &config.delta);
+    let channels = (2 * d.key_heads + d.value_heads) * d.head_dim;
+    let output = d.value_heads * d.head_dim;
+    draw.matrix(
+        &name("attn_qkv_gate.weight"),
+        kinds.dense,
+        [dim, channels + output],
+    );
+    draw.matrix(
+        &name("ssm_beta_alpha.weight"),
+        kinds.dense,
+        [dim, 2 * d.value_heads],
+    );
+    draw.matrix(&name("ssm_out.weight"), kinds.dense, [output, dim]);
+    draw.floats(&name("ssm_conv1d.weight"), &[d.taps, channels], -0.5..0.5);
+    draw.floats(&name("ssm_dt.bias"), &[d.value_heads], -1.0..1.0);
+    draw.floats(&name("ssm_a"), &[d.value_heads], -2.0..-0.1);
+    draw.floats(&name("ssm_norm.weight"), &[d.head_dim], 0.5..1.5);
+}
+
+/// The tensors of layer `l`'s attention and its indexer.
+fn attention(draw: &mut Drawing, config: &Config, kinds: Kinds, l: usize) {
+    let name = |part: &str| format!("blk.{l}.{part}");
+    let (dim, a, i) = (config.dim, &config.attention, &config.indexer);
+    let (queries, keys) = (a.heads * a.head_dim, a.kv_heads * a.head_dim);
+    draw.matrix(&name("attn_q.weight"), kinds.dense, [dim, 2 * queries]);
+    draw.matrix(&name("attn_k.weight"), kinds.dense, [dim, keys]);
+    draw.matrix(&name("attn_v.weight"), kinds.dense, [dim, keys]);
+    draw.matrix(&name("attn_output.weight"), kinds.dense, [queries, dim]);
+    draw.matrix(
+        &name("indexer.q_proj.weight"),
+        kinds.dense,
+        [dim, i.heads * i.head_dim],
+    );
+    draw.matrix(
+        &name("indexer.k_proj.weight"),
+        kinds.dense,
+        [dim, i.head_dim],
+    );
+    for part in ["attn_q_norm", "attn_k_norm"] {
+        draw.floats(&name(&format!("{part}.weight")), &[a.head_dim], 0.5..1.5);
+    }
+    for part in ["indexer.q_norm", "indexer.k_norm"] {
+        draw.floats(&name(&format!("{part}.weight")), &[i.head_dim], 0.5..1.5);
+    }
+}

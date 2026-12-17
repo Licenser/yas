@@ -1,0 +1,340 @@
+use super::{FEW, FIRST_IDS, MARKS, Model, PASS, Sequence};
+use crate::fixture::assert_close;
+use crate::gguf::Gguf;
+use crate::gpu::{Bytes, Gpu, own_of_each_architecture};
+use crate::qwen4::fixture::{FLOATS, LEVELS, LONG_VOCAB, VOCAB, tiny};
+use crate::rows::Likeliest;
+use crate::tokens::{Position, TokenId};
+
+/// Tokens of most tests: enough for the attention layers to pick among their blocks of rows and
+/// for a long call of the delta nets.
+const TOKENS: usize = 60;
+
+/// How far logits lie apart, relative to the larger of 1 and their size, that another order of the
+/// same sums gives: keys, values and long calls of the delta nets round to f16.
+const HALVES: f32 = 2e-3;
+
+/// `n` tokens of a made-up text, some of them the one that cuts the n-grams before it.
+fn text(n: usize) -> Vec<TokenId> {
+    let token = |i: usize| match i % 13 {
+        5 => 1,
+        _ => (i * i * 31 + i * 17 + i / 7) % VOCAB,
+    };
+    (0..n).map(|i| id(token(i))).collect()
+}
+
+fn id(token: usize) -> TokenId {
+    TokenId(u32::try_from(token).unwrap())
+}
+
+fn position(at: usize) -> Position {
+    Position(u32::try_from(at).unwrap())
+}
+
+/// The logits after each of `tokens` that `sequence` reads in `chunks`.
+fn read(model: &Model, sequence: &mut Sequence, tokens: &[TokenId], chunks: &[usize]) -> Vec<f32> {
+    let (mut logits, mut at) = (Vec::new(), 0);
+    for &chunk in chunks {
+        let rows = model.forward_each(&tokens[at..at + chunk], sequence);
+        logits.extend(rows.unwrap().into_iter().flatten());
+        at += chunk;
+    }
+    assert_eq!(at, tokens.len(), "chunks of all the tokens");
+    logits
+}
+
+/// [`read`] by a new sequence.
+fn each(model: &Model, tokens: &[TokenId], chunks: &[usize]) -> Vec<f32> {
+    read(model, &mut model.sequence(), tokens, chunks)
+}
+
+fn bits(logits: &[f32]) -> Vec<u32> {
+    logits.iter().map(|v| v.to_bits()).collect()
+}
+
+/// The tokens and chances of `drafts`.
+fn drafted(drafts: &[Likeliest]) -> Vec<(TokenId, u32)> {
+    (drafts.iter().map(|d| (d.token, d.chance.to_bits()))).collect()
+}
+
+/// Runs `check` with the model of `gguf`, all on the GPU with its next-token layer, on a GPU of
+/// each architecture.
+fn on_each(gguf: &Gguf, check: impl Fn(&Model, &Gpu)) {
+    for gpu in own_of_each_architecture() {
+        check(&Model::load(gguf, &gpu, true, None).unwrap(), &gpu);
+    }
+}
+
+/// However few tokens a pass takes, each of them gets the logits it gets alone, bit for bit, also
+/// where a sequence grows past its first room for rows; and a pass captured into graphs gives
+/// those of its work queued directly.
+#[test]
+fn a_few_tokens_at_once_get_the_logits_each_gets_alone() {
+    on_each(&tiny(LEVELS, VOCAB), |model, gpu| {
+        let on = gpu.architecture();
+        let tokens = text(TOKENS);
+        let alone = each(model, &tokens, &[1; TOKENS]);
+        for chunks in [
+            &[8, 8, 8, 8, 8, 8, 8, 4][..],
+            &[3, 5, 2, 7, 8, 6, 4, 8, 8, 8, 1],
+        ] {
+            let together = each(model, &tokens, chunks);
+            assert!(bits(&together) == bits(&alone), "{on:?} {chunks:?}");
+        }
+        gpu.set_captures(false);
+        let queued = each(model, &tokens, &[1, 3, 8, 8, 8, 8, 8, 8, 8]);
+        assert!(bits(&queued) == bits(&alone), "{on:?} without graphs");
+        gpu.set_captures(true);
+        // Rows past the first 1,024, which the two readings grow to at different tokens.
+        let tokens = text(1036);
+        let [alone, together] = [
+            &[1020, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1][..],
+            &[1020, 8, 8],
+        ]
+        .map(|chunks| bits(&each(model, &tokens, chunks)));
+        assert!(alone == together, "{on:?} growing");
+    });
+}
+
+/// A prompt read in one pass, in several and token by token gives the same logits within the
+/// rounding of its sums, wherever its experts lie: on the GPU but for one, about half of them, or
+/// all in memory.
+#[test]
+fn a_prompt_gives_the_same_logits_in_any_passes_and_places() {
+    let gguf = tiny(FLOATS, VOCAB);
+    let experts: usize = (gguf.tensors())
+        .filter(|(name, _)| name.contains("_exps."))
+        .map(|(_, tensor)| tensor.bytes.len())
+        .sum();
+    // The share of the trunk's layers, all but the one that drafts.
+    let experts = experts / 4 * 3;
+    let tokens = text(TOKENS);
+    for gpu in own_of_each_architecture() {
+        let (mut alone, mut held) = (None, Vec::new());
+        for room in [experts - 1, experts / 2, 0] {
+            let model = Model::load_within(&gguf, &gpu, false, None, Bytes(room)).unwrap();
+            held.push(model.parted().map(|layer| layer.on(&gpu).count()).sum());
+            let what = format!("{:?}, {held:?} experts on the GPU", gpu.architecture());
+            let singles = each(&model, &tokens, &[1; TOKENS]);
+            let alone = alone.get_or_insert_with(|| singles.clone());
+            assert_close(&singles, alone, HALVES, &what);
+            for chunks in [
+                &[TOKENS][..],
+                &[20, 1, 9, 24, 6],
+                &[10; 6],
+                &[8, 8, 8, 8, 8, 8, 8, 4],
+            ] {
+                let got = each(&model, &tokens, chunks);
+                assert_close(&got, alone, HALVES, &format!("{what}, {chunks:?}"));
+            }
+        }
+        assert!(matches!(held[..], [23, 1..23, 0]), "{held:?}");
+    }
+}
+
+/// A prompt longer than a pass takes is read in passes of [`PASS`].
+#[test]
+fn a_long_prompt_is_read_in_passes() {
+    on_each(&tiny(LEVELS, VOCAB), |model, gpu| {
+        let tokens = text(PASS + 40);
+        let whole = model.forward(&tokens, &mut model.sequence()).unwrap();
+        let mut sequence = model.sequence();
+        model.forward(&tokens[..PASS], &mut sequence).unwrap();
+        let cut = model.forward(&tokens[PASS..], &mut sequence).unwrap();
+        assert!(bits(&whole) == bits(&cut), "{:?}", gpu.architecture());
+        assert_eq!(sequence.next(), position(tokens.len()));
+    });
+}
+
+/// Steps that read drafts after a token and take back those past the tokens kept give each token
+/// the logits it gets without drafts, and draft as a sequence that never read what was taken back.
+#[test]
+fn a_sequence_that_takes_back_its_drafts_goes_on_as_one_that_never_read_them() {
+    on_each(&tiny(LEVELS, VOCAB), |model, gpu| {
+        let tokens = text(TOKENS);
+        let prompt = 11;
+        let begun = || {
+            let mut sequence = model.sequence();
+            read(model, &mut sequence, &tokens[..prompt], &[prompt]);
+            sequence
+        };
+        let want = read(model, &mut begun(), &tokens[prompt..], &[1; TOKENS - 11]);
+        let (mut drafting, mut kept_only) = (begun(), begun());
+        let (mut got, mut at) = (Vec::new(), prompt);
+        // Drafts read a step, and how many of them are the text's.
+        for (reads, kept) in [
+            (3, 0),
+            (1, 1),
+            (7, 7),
+            (7, 2),
+            (2, 0),
+            (0, 0),
+            (1, 0),
+            (5, 4),
+        ]
+        .into_iter()
+        .cycle()
+        {
+            if at + reads >= TOKENS {
+                break;
+            }
+            let what = format!("{:?} at {at}: {kept} of {reads}", gpu.architecture());
+            let (drafts, _) = model.draft(&mut drafting, tokens[at], reads, 0.0).unwrap();
+            let (same, _) = model.draft(&mut kept_only, tokens[at], reads, 0.0).unwrap();
+            assert_eq!(drafts.len(), reads, "{what}");
+            assert_eq!(drafted(&drafts), drafted(&same), "{what}");
+            // The text's tokens as far as they are kept, then drafts that the text passes over.
+            let mut fed = tokens[at..=at + kept].to_vec();
+            let passed = drafts[kept..]
+                .iter()
+                .map(|d| id((d.token.0 as usize + 1) % VOCAB));
+            fed.extend(passed);
+            let rows = model.forward_each(&fed, &mut drafting).unwrap();
+            got.extend(rows.into_iter().take(1 + kept).flatten());
+            at += 1 + kept;
+            assert!(model.cut(&mut drafting, position(at)).unwrap(), "{what}");
+            assert_eq!(drafting.next(), position(at), "{what}");
+            model
+                .forward_each(&tokens[at - 1 - kept..at], &mut kept_only)
+                .unwrap();
+        }
+        assert!(at > prompt + 30, "steps through most of the text");
+        assert!(
+            bits(&got) == bits(&want[..got.len()]),
+            "{:?}",
+            gpu.architecture()
+        );
+    });
+}
+
+/// A sequence is cut only after a token of its last pass of a few, or where it ends, and else stays
+/// as it is.
+#[test]
+fn a_sequence_is_cut_inside_its_last_pass_alone() {
+    on_each(&tiny(LEVELS, VOCAB), |model, _| {
+        let tokens = text(9);
+        let mut sequence = model.sequence();
+        read(model, &mut sequence, &tokens[..4], &[4]);
+        model.draft(&mut sequence, tokens[4], 1, 0.0).unwrap();
+        read(model, &mut sequence, &tokens[4..], &[5]);
+        // Where to cut, whether it could, and where the sequence then is.
+        for (to, could, at) in [
+            (3, false, 9),
+            (4, false, 9),
+            (10, false, 9),
+            (9, true, 9),
+            (6, true, 6),
+            (5, false, 6),
+            (6, true, 6),
+        ] {
+            let cut = model.cut(&mut sequence, position(to)).unwrap();
+            assert_eq!((cut, sequence.next()), (could, position(at)), "{to}");
+        }
+    });
+}
+
+/// A sequence goes back to its last mark at or before a position, which drops those after it, and
+/// keeps its [`MARKS`] latest, one at a position.
+#[test]
+fn a_sequence_goes_back_to_the_last_of_its_latest_marks_at_or_before_a_position() {
+    on_each(&tiny(LEVELS, VOCAB), |model, _| {
+        let mut sequence = model.sequence();
+        model.mark(&mut sequence).unwrap();
+        assert_eq!(model.marks(&sequence), [], "nothing read, nothing to mark");
+        // A mark after each of the first tokens, one more than a sequence keeps, the last twice.
+        for token in text(MARKS + 1) {
+            model.forward(&[token], &mut sequence).unwrap();
+            model.mark(&mut sequence).unwrap();
+        }
+        model.mark(&mut sequence).unwrap();
+        let latest = MARKS + 1;
+        let kept: Vec<Position> = (2..=latest).map(position).collect();
+        assert_eq!(model.marks(&sequence), kept);
+        for (to, at) in [
+            (1, None),
+            (latest - 1, Some(latest - 1)),
+            (latest, Some(latest - 1)),
+            (2, Some(2)),
+            (latest, Some(2)),
+        ] {
+            let back = model.rewind(&mut sequence, position(to)).unwrap();
+            assert_eq!(back, at.map(position), "{to}");
+        }
+        assert_eq!(sequence.next(), position(2));
+    });
+}
+
+/// A sequence that went back to a mark, and one saved and restored in between, read on and draft as
+/// one that read only the tokens up to there.
+#[test]
+fn a_sequence_goes_on_from_a_mark_or_a_copy_as_one_that_read_the_same_tokens() {
+    on_each(&tiny(LEVELS, VOCAB), |model, gpu| {
+        let tokens = text(TOKENS);
+        let detour: Vec<TokenId> = (tokens.iter().rev().copied()).take(30).collect();
+        let rest = |sequence: &mut Sequence| {
+            let at = sequence.next().0 as usize;
+            let logits = read(model, sequence, &tokens[at..at + 20], &[12, 1, 3, 4]);
+            let (drafts, _) = model
+                .draft(sequence, tokens[at + 20], FEW - 1, 0.0)
+                .unwrap();
+            (bits(&logits), drafted(&drafts))
+        };
+        // Marks within and past the rows that every token reads, and after each size of pass.
+        for (passes, mark) in [(&[7][..], 7), (&[21, 3], 24), (&[9, 1, 1, 22], 33)] {
+            let what = format!("{:?} from {mark}", gpu.architecture());
+            let new = || {
+                let mut sequence = model.sequence();
+                read(model, &mut sequence, &tokens[..mark], passes);
+                sequence
+            };
+            let want = rest(&mut new());
+            let mut marked = new();
+            model.mark(&mut marked).unwrap();
+            let saved = model.save(&marked).unwrap();
+            read(model, &mut marked, &detour, &[2, 28]);
+            model.mark(&mut marked).unwrap();
+            let further = model.save(&marked).unwrap();
+            assert_eq!(saved.marks(), [position(mark)], "{what}");
+            assert_eq!(
+                further.marks(),
+                [position(mark), position(mark + 30)],
+                "{what}"
+            );
+            let back = |sequence: &mut Sequence| {
+                let to = position(mark + 29);
+                assert_eq!(model.rewind(sequence, to).unwrap(), Some(position(mark)));
+                rest(sequence)
+            };
+            assert!(back(&mut marked) == want, "{what}: gone back");
+            assert!(back(&mut marked) == want, "{what}: gone back again");
+            assert!(
+                rest(&mut model.restore(&saved).unwrap()) == want,
+                "{what}: a copy"
+            );
+            let copy = &mut model.restore(&further).unwrap();
+            assert!(back(copy) == want, "{what}: a later copy gone back");
+        }
+    });
+}
+
+/// A vocabulary past the ids that each draft's head reads is drafted from as far as the sequence
+/// has read it, whatever the passes it read it in.
+#[test]
+fn drafts_come_from_the_first_ids_and_those_a_sequence_read() {
+    on_each(&tiny(LEVELS, LONG_VOCAB), |model, gpu| {
+        let on = gpu.architecture();
+        let later: Vec<TokenId> = (0..24).map(|i| id(FIRST_IDS + i * 9)).collect();
+        let mut tokens = text(20);
+        tokens.extend(&later);
+        let drafts = |chunks: &[usize]| {
+            let mut sequence = model.sequence();
+            read(model, &mut sequence, &tokens, chunks);
+            let (drafts, _) = model.draft(&mut sequence, tokens[3], FEW - 1, 0.0).unwrap();
+            drafted(&drafts)
+        };
+        let want = drafts(&[1; 44]);
+        assert_eq!(drafts(&[8, 8, 8, 8, 8, 4]), want, "{on:?}");
+        let may = |token: TokenId| (token.0 as usize) < FIRST_IDS || later.contains(&token);
+        assert!(want.iter().all(|(token, _)| may(*token)), "{on:?} {want:?}");
+    });
+}

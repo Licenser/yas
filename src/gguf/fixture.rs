@@ -1,6 +1,13 @@
-//! Writes GGUF files for the tests.
+//! Makes GGUF files for the tests, and the tensors of small models.
 
-use super::{GgmlType, Value};
+use super::{GgmlType, Gguf, Value};
+use crate::quant::fixture::drawn_to_size;
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
+use std::io::Write;
+use std::ops::Range;
+use std::os::fd::IntoRawFd;
+use std::path::Path;
 
 /// A tensor to write into a test file.
 #[derive(Clone, Debug)]
@@ -117,4 +124,52 @@ pub fn gguf(metadata: &[(String, Value)], tensors: &[Spec]) -> Vec<u8> {
         }
     }
     out
+}
+
+/// The model of `metadata` and `tensors`, read from a file that no directory lists.
+pub fn model(metadata: &[(String, Value)], tensors: &[Spec]) -> Gguf {
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&gguf(metadata, tensors)).unwrap();
+    // The file stays open for the rest of the process, as a load opens it again by its path.
+    let path = format!("/proc/self/fd/{}", file.into_raw_fd());
+    Gguf::open(Path::new(&path)).unwrap()
+}
+
+/// Draws the tensors of a model whose products keep the size of what they read.
+pub struct Drawing {
+    rng: StdRng,
+    pub tensors: Vec<Spec>,
+}
+
+impl Drawing {
+    pub fn new(seed: u64) -> Self {
+        Self {
+            rng: StdRng::seed_from_u64(seed),
+            tensors: Vec::new(),
+        }
+    }
+
+    /// Adds tensor `name`, `count` matrices of `kind` of `rows` rows of `cols` values.
+    pub fn stack(&mut self, name: &str, kind: GgmlType, [cols, rows, count]: [usize; 3]) {
+        let bytes = drawn_to_size(kind, rows * count, cols, &mut self.rng);
+        let dims = [cols, rows, count].map(|n| n as u64);
+        self.tensors.push(spec(name, kind, &dims, bytes));
+    }
+
+    /// Adds tensor `name`, a matrix of `kind` of `rows` rows of `cols` values.
+    pub fn matrix(&mut self, name: &str, kind: GgmlType, [cols, rows]: [usize; 2]) {
+        let bytes = drawn_to_size(kind, rows, cols, &mut self.rng);
+        let dims = [cols, rows].map(|n| n as u64);
+        self.tensors.push(spec(name, kind, &dims, bytes));
+    }
+
+    /// Adds tensor `name` of f32 values drawn evenly from `range`.
+    pub fn floats(&mut self, name: &str, dims: &[usize], range: Range<f32>) {
+        let count = dims.iter().product::<usize>();
+        let bytes = (0..count)
+            .flat_map(|_| self.rng.random_range(range.clone()).to_le_bytes())
+            .collect();
+        let dims: Vec<u64> = dims.iter().map(|&n| n as u64).collect();
+        self.tensors.push(spec(name, GgmlType::F32, &dims, bytes));
+    }
 }
