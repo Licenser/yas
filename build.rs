@@ -5,10 +5,39 @@ use std::collections::BTreeSet;
 use std::env;
 use std::fmt::Write;
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
+
+/// The compiler, and what it says of its version.
+struct Nvcc {
+    path: PathBuf,
+    version: Vec<u8>,
+}
+
+impl Nvcc {
+    /// The compiler at `path`.
+    fn at(path: PathBuf) -> Self {
+        let told = Command::new(&path).arg("--version").output();
+        let told = told.unwrap_or_else(|e| panic!("cannot run {}: {e}", path.display()));
+        Self {
+            path,
+            version: told.stdout,
+        }
+    }
+
+    /// A run on the kernel source at `source` for `targets`, what it makes still to be said.
+    fn command(&self, source: &Path, targets: &[&str]) -> Command {
+        let mut command = Command::new(&self.path);
+        command
+            .args(["-O3", "-std=c++20", "-Werror=all-warnings"])
+            .args(targets)
+            .arg(source);
+        command
+    }
+}
 
 /// Each architecture's directory of kernel sources, and the targets nvcc compiles them for.
 const ARCHITECTURES: [(&str, &[&str]); 2] = [
@@ -30,6 +59,7 @@ fn main() {
     println!("cargo::rerun-if-changed=kernels");
     let cuda = env::var_os("CUDA_PATH").map_or_else(|| "/usr/local/cuda".into(), PathBuf::from);
     let nvcc = env::var_os("NVCC").map_or_else(|| cuda.join("bin/nvcc"), PathBuf::from);
+    let nvcc = Nvcc::at(nvcc);
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
     let constants = thread::scope(|scope| {
         // Every source compiles at once; their constants are listed in the order of their names.
@@ -68,22 +98,50 @@ fn sources(architecture: &str) -> BTreeSet<PathBuf> {
         .collect()
 }
 
-/// Compiles the kernel source at `source` for `targets` into `binaries`: the Rust module that lists
-/// its kernels.
-fn compile(source: &Path, targets: &[&str], binaries: &Path, nvcc: &Path) -> String {
+/// Compiles the kernel source at `source` for `targets` into `binaries`, unless the binary there is
+/// made of the same: the Rust module that lists its kernels.
+fn compile(source: &Path, targets: &[&str], binaries: &Path, nvcc: &Nvcc) -> String {
     let name = source.file_stem().expect("a named kernel source");
     let binary = binaries.join(name).with_extension("fatbin");
-    let status = Command::new(nvcc)
-        .args(["--fatbin", "-O3", "-std=c++20", "-Werror=all-warnings"])
-        .args(targets)
-        .arg("-o")
-        .arg(&binary)
-        .arg(source)
-        .status()
-        .unwrap_or_else(|e| panic!("cannot run {}: {e}", nvcc.display()));
-    assert!(status.success(), "nvcc failed on {}", source.display());
-    let kernels = kernels_in(&binary, &nvcc.with_file_name("cuobjdump"));
+    let made_of = binary.with_extension("inputs");
+    let inputs = inputs(source, targets, nvcc);
+    let made = fs::read_to_string(&made_of).is_ok_and(|made| made == inputs) && binary.exists();
+    if !made {
+        // Removed first, so a compile that stops halfway leaves no word of what the binary is of.
+        let _ = fs::remove_file(&made_of);
+        let status = nvcc
+            .command(source, targets)
+            .arg("--fatbin")
+            .arg("-o")
+            .arg(&binary)
+            .status();
+        assert!(
+            status.is_ok_and(|s| s.success()),
+            "nvcc failed on {}",
+            source.display()
+        );
+        fs::write(&made_of, inputs).expect("a file for the binary's inputs");
+    }
+    let kernels = kernels_in(&binary, &nvcc.path.with_file_name("cuobjdump"));
     module(source, &binary, &kernels)
+}
+
+/// A hash of all that a binary is made of: nvcc's version, its arguments, and the text of `source`
+/// and of each of our files it includes, which nvcc lists as a make rule.
+fn inputs(source: &Path, targets: &[&str], nvcc: &Nvcc) -> String {
+    let mut command = nvcc.command(source, targets);
+    let mut hasher = DefaultHasher::new();
+    (&nvcc.version, format!("{command:?}")).hash(&mut hasher);
+    let listed = command.arg("-MM").stderr(Stdio::inherit()).output();
+    let rule = String::from_utf8(listed.expect("nvcc runs").stdout).expect("file names in UTF-8");
+    let (_, files) = rule
+        .split_once(" : ")
+        .expect("a rule of the source's files");
+    for file in files.split_whitespace().filter(|&word| word != "\\") {
+        let text = fs::read(file).unwrap_or_else(|e| panic!("cannot read {file}: {e}"));
+        (file, text).hash(&mut hasher);
+    }
+    hasher.finish().to_string()
 }
 
 /// The names of the kernels in the fat binary at `binary`, as `cuobjdump` lists its symbols.
