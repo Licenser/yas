@@ -9,7 +9,7 @@ use crate::deepseek41::kernels::{Blocks, Kernels, Picked, Turn};
 use crate::deepseek41::rope::Rope;
 use crate::deepseek41::rounding;
 use crate::gpu::{Buffer, Gpu, GpuError};
-use crate::index::{IndexHeads, MOST_SCORES, Seen};
+use crate::index::{Exact, IndexHeads, MOST_SCORES, Seen};
 use crate::ops::{dot, rms_norm};
 use crate::rows::Norm;
 use crate::tokens::Position;
@@ -337,6 +337,8 @@ impl<'a> Indexer<'a> {
             count: self.heads,
             dim: self.head_dim,
             scale: self.scale,
+            // Both are e2m1 times powers of two.
+            exact: Exact::InF16,
         };
         let each = (MOST_SCORES / count).clamp(1, tokens);
         for from in (0..tokens).step_by(each) {
@@ -347,7 +349,7 @@ impl<'a> Indexer<'a> {
                 ratio: self.ratio as usize,
                 keys: count,
             };
-            let scores = kernels.index_scores(
+            let scores = kernels.index.scores(
                 &heads.slice(from * width..to * width),
                 &weights.slice(from * self.heads..to * self.heads),
                 keys,

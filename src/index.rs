@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::backend::Index;
+use crate::backend::{Index, IndexWide};
 use crate::gpu::{Buffer, Gpu, GpuError};
 use crate::rows::{THREADS, int};
 use crate::tokens::Position;
@@ -21,6 +21,21 @@ const FEW_BYTES: usize = 48 << 10;
 
 /// The keys a block of `index_scores_few` scores, a thread a key.
 const FEW_KEYS: u32 = 64;
+
+/// The head width `index_tiles` takes.
+const INDEX_TILE_DIMS: usize = 128;
+
+/// Keys and tokens a block of `index_tiles` takes.
+const INDEX_TILE_KEYS: usize = 256;
+const INDEX_TILE_TOKENS: usize = 32;
+
+/// Keys a block of `index_tiles_few` takes, and the most heads of a token.
+const INDEX_FEW_KEYS: usize = 32;
+const INDEX_FEW_HEADS: usize = 32;
+
+/// The longest pass `index_tiles_few` scores: past a quarter of the tokens `index_tiles` always
+/// multiplies, reading each token's heads apart costs more than the empty rows.
+const INDEX_FEW_TOKENS: usize = INDEX_TILE_TOKENS / 4;
 
 /// The index keys a run of tokens sees: each token those of the groups done by its own token.
 #[derive(Clone, Copy, Debug)]
@@ -42,12 +57,23 @@ impl Seen {
     }
 }
 
+/// The narrowest floats that hold an indexer's query heads and index keys as they are. A model
+/// states its own, as the scores of any others would lose bits on the tensor cores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exact {
+    /// F16 holds them, so that the tensor cores may multiply them.
+    InF16,
+    InF32,
+}
+
 /// An indexer's query heads, and the scale of their weights.
 #[derive(Clone, Copy, Debug)]
 pub struct IndexHeads {
     pub count: usize,
     pub dim: usize,
     pub scale: f32,
+    /// What holds the heads and the keys they score.
+    pub exact: Exact,
 }
 
 /// The indexer's kernels, loaded onto one GPU.
@@ -55,6 +81,8 @@ pub struct IndexHeads {
 pub struct IndexKernels<'g> {
     pub(crate) gpu: &'g Gpu,
     functions: Index<CudaFunction>,
+    /// How it scores keys [`INDEX_TILE_DIMS`] wide that f16 holds.
+    wide: IndexWide<CudaFunction>,
 }
 
 impl<'g> IndexKernels<'g> {
@@ -64,8 +92,26 @@ impl<'g> IndexKernels<'g> {
     ///
     /// [`GpuError::Driver`] when CUDA cannot load them.
     pub fn new(gpu: &'g Gpu) -> Result<Self, GpuError> {
-        let functions = gpu.backend().index().load(|entry| gpu.function(entry))?;
-        Ok(Self { gpu, functions })
+        let load = |entry| gpu.function(entry);
+        let functions = gpu.backend().index().load(load)?;
+        let wide = match gpu.backend().index_wide() {
+            IndexWide::Tiles { all, few } => IndexWide::Tiles {
+                all: load(all)?,
+                few: load(few)?,
+            },
+            IndexWide::Scores => IndexWide::Scores,
+        };
+        Ok(Self {
+            gpu,
+            functions,
+            wide,
+        })
+    }
+
+    /// Names the scores of keys `dim` wide that f16 holds, where the GPU's tiles take others.
+    pub(crate) fn general(&self, dim: usize) -> Option<String> {
+        let tiles = matches!(self.wide, IndexWide::Tiles { .. });
+        (tiles && dim != INDEX_TILE_DIMS).then(|| format!("scores of index keys {dim} wide"))
     }
 
     /// The score of each of `seen.tokens` queries in `queries` against each index key in `keys`
@@ -88,6 +134,12 @@ impl<'g> IndexKernels<'g> {
         seen: Seen,
     ) -> Result<Buffer<f32>, GpuError> {
         assert!(heads.dim.is_multiple_of(32), "heads of whole blocks of 32");
+        if let IndexWide::Tiles { all, few } = &self.wide
+            && heads.exact == Exact::InF16
+            && heads.dim == INDEX_TILE_DIMS
+        {
+            return self.scores_in_tiles([all, few], queries, weights, keys, heads, seen);
+        }
         // SAFETY: each score of a key its token sees, the scores read, is written below: a block
         // stops early only when none of its tokens sees its keys.
         let mut scores = unsafe { self.gpu.unwritten((seen.tokens * seen.keys).max(1)) }?;
@@ -152,6 +204,66 @@ impl<'g> IndexKernels<'g> {
             .arg(&heads.scale);
         launch.arg(&start).arg(&ratio);
         self.gpu.timed(c"index_scores", 0, || {
+            // SAFETY: a block reads its tokens' heads and weights and its keys, and writes their
+            // scores within the tokens' rows.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })?;
+        Ok(scores)
+    }
+
+    /// [`IndexKernels::scores`] on the tensor cores, by the kernels `index_tiles` and
+    /// `index_tiles_few`, of heads [`INDEX_TILE_DIMS`] wide that f16 holds.
+    fn scores_in_tiles(
+        &self,
+        [all, few_tokens]: [&CudaFunction; 2],
+        queries: &CudaView<f32>,
+        weights: &CudaView<f32>,
+        keys: &CudaSlice<f32>,
+        heads: IndexHeads,
+        seen: Seen,
+    ) -> Result<Buffer<f32>, GpuError> {
+        // SAFETY: each score of a key its token sees, the scores read, is written below: a block
+        // stops early only when none of its tokens sees its keys.
+        let mut scores = unsafe { self.gpu.unwritten((seen.tokens * seen.keys).max(1)) }?;
+        let [key_count, tokens, start, ratio] = seen.args();
+        let stride = int(seen.keys);
+        let count = int(heads.count);
+        let few = seen.tokens <= INDEX_FEW_TOKENS && heads.count <= INDEX_FEW_HEADS;
+        let (kernel, name, threads, keys_each, tokens_each) = if few {
+            // Each token's keys go to blocks of their own while a multiprocessor takes each block.
+            let blocks = seen.keys.div_ceil(INDEX_FEW_KEYS);
+            let apart = blocks * seen.tokens <= self.gpu.multiprocessors() as usize;
+            let run = if apart { 1 } else { seen.tokens };
+            (few_tokens, c"index_tiles_few", 64, INDEX_FEW_KEYS, run)
+        } else {
+            (
+                all,
+                c"index_tiles",
+                THREADS,
+                INDEX_TILE_KEYS,
+                INDEX_TILE_TOKENS,
+            )
+        };
+        let config = LaunchConfig {
+            grid_dim: (
+                u32::try_from(seen.keys.div_ceil(keys_each)).expect("blocks fit in u32"),
+                u32::try_from(seen.tokens.div_ceil(tokens_each)).expect("blocks fit in u32"),
+                1,
+            ),
+            block_dim: (threads, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let run = int(tokens_each);
+        let mut launch = self.gpu.launcher(kernel);
+        launch.arg(&mut scores).arg(&stride).arg(queries);
+        launch.arg(weights).arg(keys).arg(&key_count);
+        launch.arg(&tokens).arg(&count).arg(&heads.scale);
+        launch.arg(&start).arg(&ratio);
+        if few {
+            launch.arg(&run);
+        }
+        self.gpu.timed(name, 0, || {
             // SAFETY: a block reads its tokens' heads and weights and its keys, and writes their
             // scores within the tokens' rows.
             unsafe { launch.launch(config) }?;

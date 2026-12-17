@@ -9,7 +9,7 @@ use crate::gguf::Gguf;
 use crate::gpu::{
     self, Arena, Buffer, Bytes, Gpu, GpuError, GpuMatrix, Graph, Lane, Tokens, int8_row_bytes,
 };
-use crate::index::{IndexHeads, MOST_SCORES, Seen};
+use crate::index::{Exact, IndexHeads, MOST_SCORES, Seen};
 use crate::lookup::{self, Lookup};
 use crate::matrix::Matrix;
 use crate::ngram::{Before, HashTables, Hashes, Lookback, NgramHash, NgramRules};
@@ -2101,6 +2101,7 @@ impl<'a> Model<'a> {
             count: i.heads,
             dim,
             scale: 1.0,
+            exact: Exact::InF32,
         };
         let each = (MOST_SCORES / seen).clamp(1, tokens);
         for from in (0..tokens).step_by(each) {

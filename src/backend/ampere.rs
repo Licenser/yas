@@ -5,7 +5,7 @@ use super::{
     IQ2_XS_TABLES, IQ2_XXS_TABLES, Index, IndexWide, Many, Product, Qwen4, Rows, floats, levels,
     rows_spread,
 };
-use crate::kernels::ampere::{deepseek, delta, matrix};
+use crate::kernels::ampere::{deepseek, delta, index, matrix};
 use crate::quant::WeightType;
 
 /// Tokens from which decoding a matrix to f16 once outruns the int8 tiles.
@@ -146,8 +146,8 @@ impl Backend for Ampere {
 
     fn index_wide(&self) -> IndexWide {
         IndexWide::Tiles {
-            all: deepseek::INDEX_TILES,
-            few: deepseek::INDEX_TILES_FEW,
+            all: index::INDEX_TILES,
+            few: index::INDEX_TILES_FEW,
         }
     }
 

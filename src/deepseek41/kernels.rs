@@ -3,10 +3,10 @@
 #[cfg(test)]
 mod tests;
 
-use crate::backend::{AttendWide, DeepSeek, IndexWide};
+use crate::backend::{AttendWide, DeepSeek};
 use crate::deepseek41::config::Config;
 use crate::gpu::{self, Buffer, Gpu, GpuError, Tokens};
-use crate::index::{IndexHeads, IndexKernels, Seen};
+use crate::index::{IndexKernels, Seen};
 use crate::rows::{RowKernels, THREADS, int, spread};
 use crate::tokens::Position;
 use cudarc::driver::{
@@ -142,21 +142,6 @@ impl Attended {
     }
 }
 
-/// The head width `index_tiles` takes.
-const INDEX_TILE_DIMS: usize = 128;
-
-/// Keys and tokens a block of `index_tiles` takes.
-const INDEX_TILE_KEYS: usize = 256;
-const INDEX_TILE_TOKENS: usize = 32;
-
-/// Keys a block of `index_tiles_few` takes, and the most heads of a token.
-const INDEX_FEW_KEYS: usize = 32;
-const INDEX_FEW_HEADS: usize = 32;
-
-/// The longest pass `index_tiles_few` scores: past a quarter of the tokens `index_tiles` always
-/// multiplies, reading each token's heads apart costs more than the empty rows.
-const INDEX_FEW_TOKENS: usize = INDEX_TILE_TOKENS / 4;
-
 /// How [`Kernels::attend_split`] splits its work: each token's keys into parts of `keys` rows,
 /// and the tokens into launches of at most `tokens`.
 #[derive(Clone, Copy, Debug)]
@@ -186,11 +171,9 @@ pub struct Kernels<'g> {
     /// The kernels over rows that any model runs.
     pub(crate) rows: RowKernels<'g>,
     /// The indexer's kernels that any model runs.
-    index: IndexKernels<'g>,
+    pub(crate) index: IndexKernels<'g>,
     /// How it attends with heads [`TILE_DIMS`] wide.
     attend_wide: AttendWide<CudaFunction>,
-    /// How it scores index keys [`INDEX_TILE_DIMS`] wide.
-    index_wide: IndexWide<CudaFunction>,
 }
 
 /// The blocks of index keys each token may pick from, `keep` slots a token, of `block` keys each.
@@ -305,15 +288,13 @@ impl<'g> Kernels<'g> {
     /// Names the attention and the index of `config` where the GPU's tiles take other sizes.
     pub(crate) fn general(&self, config: &Config) -> Vec<String> {
         let (heads, groups) = (&config.attention, config.attention.out_groups);
-        let keys = config.indexer.head_dim;
         let attend = matches!(self.attend_wide, AttendWide::Tiles { .. })
             && !(tiled(heads.heads, heads.head_dim) && groups <= MOST_GROUPS);
-        let index = matches!(self.index_wide, IndexWide::Tiles { .. }) && keys != INDEX_TILE_DIMS;
         let attend = attend.then(|| {
             let (count, dim) = (heads.heads, heads.head_dim);
             format!("attention of {count} heads {dim} wide in {groups} groups")
         });
-        let index = index.then(|| format!("scores of index keys {keys} wide"));
+        let index = self.index.general(config.indexer.head_dim);
         attend.into_iter().chain(index).collect()
     }
 
@@ -331,20 +312,12 @@ impl<'g> Kernels<'g> {
             },
             AttendWide::Parts => AttendWide::Parts,
         };
-        let index_wide = match backend.index_wide() {
-            IndexWide::Tiles { all, few } => IndexWide::Tiles {
-                all: gpu.function(all)?,
-                few: gpu.function(few)?,
-            },
-            IndexWide::Scores => IndexWide::Scores,
-        };
         Ok(Self {
             gpu,
             functions: backend.deepseek().load(|entry| gpu.function(entry))?,
             rows: RowKernels::new(gpu)?,
             index: IndexKernels::new(gpu)?,
             attend_wide,
-            index_wide,
         })
     }
 
@@ -516,78 +489,6 @@ impl<'g> Kernels<'g> {
             Ok(())
         })?;
         Ok(out)
-    }
-
-    /// The score of each token's `queries` against each index key of `keys` it sees, a row of
-    /// `seen.keys` scores a token: over its heads, each head's product with the key, below zero
-    /// taken as zero, times the head's weight in `weights` times the heads' scale.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot hold or do the work.
-    ///
-    /// # Panics
-    ///
-    /// When heads are not whole blocks of 32, or the sizes pass what a launch takes.
-    pub fn index_scores(
-        &self,
-        queries: &CudaView<f32>,
-        weights: &CudaView<f32>,
-        keys: &CudaSlice<f32>,
-        heads: IndexHeads,
-        seen: Seen,
-    ) -> Result<Buffer<f32>, GpuError> {
-        let (all, few_tokens) = match &self.index_wide {
-            IndexWide::Tiles { all, few } if heads.dim == INDEX_TILE_DIMS => (all, few),
-            _ => return self.index.scores(queries, weights, keys, heads, seen),
-        };
-        // SAFETY: each score of a key its token sees, the scores read, is written below: a block
-        // stops early only when none of its tokens sees its keys.
-        let mut scores = unsafe { self.gpu.unwritten((seen.tokens * seen.keys).max(1)) }?;
-        let [key_count, tokens, start, ratio] = seen.args();
-        let stride = int(seen.keys);
-        let count = int(heads.count);
-        let few = seen.tokens <= INDEX_FEW_TOKENS && heads.count <= INDEX_FEW_HEADS;
-        let (kernel, name, threads, keys_each, tokens_each) = if few {
-            // Each token's keys go to blocks of their own while a multiprocessor takes each block.
-            let blocks = seen.keys.div_ceil(INDEX_FEW_KEYS);
-            let apart = blocks * seen.tokens <= self.gpu.multiprocessors() as usize;
-            let run = if apart { 1 } else { seen.tokens };
-            (few_tokens, c"index_tiles_few", 64, INDEX_FEW_KEYS, run)
-        } else {
-            (
-                all,
-                c"index_tiles",
-                THREADS,
-                INDEX_TILE_KEYS,
-                INDEX_TILE_TOKENS,
-            )
-        };
-        let config = LaunchConfig {
-            grid_dim: (
-                u32::try_from(seen.keys.div_ceil(keys_each)).expect("blocks fit in u32"),
-                u32::try_from(seen.tokens.div_ceil(tokens_each)).expect("blocks fit in u32"),
-                1,
-            ),
-            block_dim: (threads, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let run = int(tokens_each);
-        let mut launch = self.gpu.launcher(kernel);
-        launch.arg(&mut scores).arg(&stride).arg(queries);
-        launch.arg(weights).arg(keys).arg(&key_count);
-        launch.arg(&tokens).arg(&count).arg(&heads.scale);
-        launch.arg(&start).arg(&ratio);
-        if few {
-            launch.arg(&run);
-        }
-        self.gpu.timed(name, 0, || {
-            // SAFETY: a block reads its tokens' heads and weights and its keys, and writes their
-            // scores within the tokens' rows.
-            unsafe { launch.launch(config) }?;
-            Ok(())
-        })?;
-        Ok(scores)
     }
 
     /// The `k` index keys with the highest `scores` that each token sees, in key order, into its

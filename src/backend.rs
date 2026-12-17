@@ -44,7 +44,7 @@ pub(crate) trait Backend: Sync {
     /// Attention with heads 512 wide, in whole blocks of 32.
     fn attend_wide(&self) -> AttendWide;
 
-    /// The scores of index keys 128 wide.
+    /// The scores of index keys 128 wide that f16 holds.
     fn index_wide(&self) -> IndexWide;
 
     /// The kernels only `Qwen4` runs.
@@ -203,12 +203,12 @@ pub(crate) enum AttendWide<K = Entry> {
     Parts,
 }
 
-/// How a GPU scores index keys 128 wide.
+/// How a GPU scores index keys 128 wide that f16 holds.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum IndexWide<K = Entry> {
     /// On the tensor cores, the passes of a few tokens with `few`.
     Tiles { all: K, few: K },
-    /// As keys of any other width.
+    /// As any other keys.
     Scores,
 }
 

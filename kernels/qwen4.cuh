@@ -9,6 +9,7 @@
 
 #include "architecture.cuh"
 #include "grid.cuh"
+#include "halves.cuh"
 #include "int8.cuh"
 #include "levels.cuh"
 #include "reduce.cuh"
@@ -893,11 +894,6 @@ extern "C" __global__ void pick_mask(const unsigned* __restrict__ picks, const i
 // Chunk c of 8 halves of row r of a tile of rows GROUP_DIM wide, swizzled so that 8 rows at one chunk fall in distinct
 // banks.
 __device__ __forceinline__ int chunk_at(int r, int c) { return r * GROUP_DIM + 8 * (c ^ (r & 7)); }
-
-__device__ __forceinline__ uint32_t pack_halves(float lo, float hi) {
-    const __half2 pair = __floats2half2_rn(lo, hi);
-    return *reinterpret_cast<const uint32_t*>(&pair);
-}
 
 // Block (8 tokens, key head, split) of 4 warps, the last tokens first: attention on the tensor cores, f16 in, f32 sums.
 // Each query head of the key head attends over the rows from `split * part` on up to its token's own, `start + token`,

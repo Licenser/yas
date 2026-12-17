@@ -4,4 +4,3 @@
 #include "../deepseek.cuh"
 
 ATTEND_TILES(Ampere)
-INDEX_TILES(Ampere)
