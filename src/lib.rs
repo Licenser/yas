@@ -14,6 +14,7 @@ pub mod gguf;
 pub mod gpu;
 pub mod gui;
 pub mod index;
+pub mod kernels;
 pub mod logprobs;
 pub mod markdown;
 pub mod matrix;
