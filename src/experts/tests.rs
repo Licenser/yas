@@ -35,6 +35,16 @@ static KERNELS: LazyLock<Each<RowKernels<'static>>> =
 /// The tiny model.
 static TINY: LazyLock<Reference> = LazyLock::new(|| Reference::open("tiny.gguf"));
 
+/// The files of layers 64 wide with experts of floats, in int8 and some of either.
+static LAYER_FILES: LazyLock<[&Gguf; 3]> = LazyLock::new(|| {
+    let (floats, int8) = ([GgmlType::BF16; 3], [GgmlType::Q8_0; 3]);
+    [
+        drawn(26, 64, |_| floats),
+        drawn(27, 64, |_| int8),
+        drawn(28, 64, |e| [floats, int8][e % 2]),
+    ]
+});
+
 /// The shared expert of `moe`.
 fn shared_of<'m, 'a>(moe: &'m Moe<'a>) -> &'m Expert<'a> {
     moe.shared.as_ref().expect("a shared expert")
@@ -326,8 +336,9 @@ fn off_by(got: &[f32], want: &[f32]) -> f64 {
     norm(&mut got.iter().zip(want).map(|(g, w)| g - w)) / norm(&mut want.iter().copied())
 }
 
-/// On each architecture, a chunk's experts of any types and of a width that the int8 kernels leave
-/// columns of give the host's outputs, within the rounding of their activations to int8.
+/// On each architecture, experts of any types and of a width that the int8 kernels leave columns of
+/// give the host's outputs for a token, a few and a chunk, wherever they lie, within the rounding of
+/// their activations to int8.
 #[test]
 fn experts_of_any_type_and_width_give_the_hosts_outputs() {
     let mut rng = StdRng::seed_from_u64(13);
@@ -336,16 +347,21 @@ fn experts_of_any_type_and_width_give_the_hosts_outputs() {
         (160, drawn(14, 160, |_| [GgmlType::Q8_0; 3])),
         (128, drawn(14, 128, types)),
     ] {
-        let x = evenly(40 * dim, &mut rng);
-        let want = drawn_on(file, [], |_| MEMORY).run(&x);
+        let host = drawn_on(file, [], |_| MEMORY);
+        let each = [1, 3, 40].map(|tokens| evenly(tokens * dim, &mut rng));
+        let each = each.map(|x| (host.run(&x), x));
         for cards in cards() {
             for (lie, seat) in LIES {
-                let off = off_by(&drawn_on(file, cards, seat).run(&x), &want);
-                assert!(
-                    off <= 0.02,
-                    "off by {off} of their norm, {lie}, on {:?}",
-                    cards[0]
-                );
+                let layer = drawn_on(file, cards, seat);
+                for (want, x) in &each {
+                    let off = off_by(&layer.run(x), want);
+                    let tokens = x.len() / dim;
+                    let on = cards[0];
+                    assert!(
+                        off <= 0.02,
+                        "{tokens} tokens off by {off} of their norm, {lie}, on {on:?}"
+                    );
+                }
             }
         }
     }
@@ -497,24 +513,27 @@ fn a_few_tokens_experts_share_their_rounding_as_with_their_own() {
     }
 }
 
-/// The GPU picks the host's experts, weighed to within the rounding of `exp`.
+/// The GPU picks the host's experts, however many there are and a token uses, weighed to within the
+/// rounding of `exp`.
 #[test]
 fn routes_on_the_gpu_are_the_hosts() {
-    for kernels in KERNELS.each() {
-        let gpu = kernels.gpu;
-        for i in [0, 5] {
-            let moe = tiny_on(i, [gpu], |_| on(0)).moe;
-            let experts = moe.routed.count();
-            let logits: Vec<f32> = (0..37 * experts)
-                .map(|j| f32::from(u16::try_from((j * 7919) % 1009).unwrap()) / 50.0 - 10.0)
-                .collect();
-            let want = moe.router.routes(&logits);
-            let got = (moe.router)
-                .routes_on_gpu(kernels, &gpu.upload(&logits).unwrap())
+    let mut rng = StdRng::seed_from_u64(18);
+    for (experts, used, normalize) in [(6, 3, true), (8, 2, false), (128, 8, true), (384, 6, true)]
+    {
+        let bias = evenly(experts, &mut rng);
+        let logits: Vec<f32> = (0..37 * experts)
+            .map(|_| rng.random_range(-10.0..10.0))
+            .collect();
+        for kernels in KERNELS.each() {
+            // A router keeps its bias on the GPU it routes on.
+            let router = router(bias.clone(), used, normalize);
+            let want = router.routes(&logits);
+            let logits = kernels.gpu.upload(&logits).unwrap();
+            let got = (router.routes_on_gpu(kernels, &logits))
                 .and_then(Routes::choices)
                 .unwrap();
             for (token, (got, want)) in got.iter().zip(&want).enumerate() {
-                let what = format!("layer {i} token {token}");
+                let what = format!("{used} of {experts}, token {token}");
                 assert_eq!(ids(got), ids(want), "{what}");
                 let weights =
                     |choices: &[Choice]| choices.iter().map(|c| c.weight).collect::<Vec<_>>();
@@ -524,30 +543,29 @@ fn routes_on_the_gpu_are_the_hosts() {
     }
 }
 
-/// An expert on the GPU gives the outputs it gives on the host, up to the rounding of `exp`.
+/// An expert on the GPU gives the outputs it gives on the host, its activations clamped or not, up
+/// to the rounding of `exp`.
 #[test]
 fn an_expert_on_the_gpu_gives_the_hosts_outputs() {
+    let mut rng = StdRng::seed_from_u64(19);
+    let file = drawn(20, 128, |e| [[GgmlType::BF16, GgmlType::F32][e % 2]; 3]);
     for kernels in KERNELS.each() {
         let gpu = kernels.gpu;
-        for i in [0, 5] {
-            let moe = tiny_on(i, [gpu], |_| on(0)).moe;
+        for limit in [0.0, 0.05] {
+            let moe = layer_in(file, 2, limit);
             let dim = moe.width();
             let copies = copies_on(&moe, gpu, |_| true);
             for id in (0..3).map(ExpertId) {
                 for tokens in [1, 5] {
-                    let x: Vec<f32> = (0..tokens * dim)
-                        .map(|j| f32::from(u8::try_from((j * 7 + id.0) % 13).unwrap()) / 4.0 - 1.5)
-                        .collect();
-                    let weights: Vec<f32> = (1..=tokens)
-                        .map(|t| f32::from(u8::try_from(t).unwrap()) / 4.0)
-                        .collect();
+                    let x = evenly(tokens * dim, &mut rng);
+                    let weights = evenly(tokens, &mut rng);
                     let mut want = vec![0.0; x.len()];
                     alone(&moe, id).apply(&x, &weights, &mut want);
                     let (x, weights) = (gpu.upload(&x).unwrap(), gpu.upload(&weights).unwrap());
                     let got = (copies.get(id).unwrap())
                         .apply_on_gpu(kernels, &x, &weights.slice(..))
                         .unwrap();
-                    let what = format!("layer {i} expert {id:?}, {tokens} tokens");
+                    let what = format!("expert {id:?} within {limit}, {tokens} tokens");
                     assert_close(&gpu.download(&got).unwrap(), &want, 1e-6, &what);
                 }
             }
@@ -574,19 +592,16 @@ fn a_failed_step_fails_the_steps_waiting_on_it() {
 /// Without a limit the activations pass unclamped, as with an infinite one.
 #[test]
 fn a_zero_limit_clamps_nothing() {
-    let expert = |limit| {
-        let part = |role: &str| {
-            Weights::Host(Resident::copy(
-                TINY.matrix(&format!("blk.0.ffn_{role}_shexp.weight")),
-            ))
-        };
-        Expert::new(part("gate"), part("up"), part("down"), limit)
+    let dim = 128;
+    let file = drawn(24, dim, |_| [GgmlType::BF16; 3]);
+    let x = evenly(dim, &mut StdRng::seed_from_u64(25));
+    let outputs = |limit| {
+        let mut outputs = vec![0.0; dim];
+        alone(&layer_in(file, 2, limit), ExpertId(0)).apply(&x, &[1.0], &mut outputs);
+        outputs
     };
-    let x: Vec<f32> = (0..64_u8).map(|i| f32::from(i) / 8.0 - 4.0).collect();
-    let (mut unlimited, mut infinite) = (vec![0.0; 64], vec![0.0; 64]);
-    expert(0.0).apply(&x, &[1.0], &mut unlimited);
-    expert(f32::INFINITY).apply(&x, &[1.0], &mut infinite);
-    assert_eq!(unlimited, infinite);
+    assert_eq!(outputs(0.0), outputs(f32::INFINITY));
+    assert_ne!(outputs(0.0), outputs(0.01), "a limit that clamps");
 }
 
 #[test]
@@ -854,9 +869,8 @@ thread_local! {
         Laid::new(file, layer_in(file, 2, 0.5), [], Settings::default(), |_| MEMORY)
     };
 
-    /// The tiny model's layers in memory.
-    static LAYERS: Vec<Laid<'static>> =
-        (0..TINY.config().layers.len()).map(|i| tiny_on(i, [], |_| MEMORY)).collect();
+    /// Layers in memory, their experts of floats, in int8 and some of either.
+    static LAYERS: [Laid<'static>; 3] = LAYER_FILES.map(|file| drawn_on(file, [], |_| MEMORY));
 }
 
 proptest! {
@@ -942,7 +956,7 @@ proptest! {
 
     /// A batch gives each token what it gets alone, however the tokens share experts.
     #[test]
-    fn batches_match_single_tokens(x in vec(-3.0_f32..3.0, 64..=6 * 64), i in 0_usize..8) {
+    fn batches_match_single_tokens(x in vec(-3.0_f32..3.0, 64..=6 * 64), i in 0_usize..3) {
         LAYERS.with(|layers| {
             let x = &x[..x.len() / 64 * 64];
             let batch = layers[i].run(x);
@@ -959,9 +973,9 @@ proptest! {
     #[test]
     fn picks_are_counted_until_taken(
         passes in vec(vec(-3.0_f32..3.0, 64..=12 * 64), 1..4),
-        i in 0_usize..8,
+        i in 0_usize..3,
     ) {
-        let layer = tiny_on(i, [], |_| MEMORY);
+        let layer = drawn_on(LAYER_FILES[i], [], |_| MEMORY);
         let experts = layer.moe.routed.count();
         prop_assert_eq!(layer.places.picked(), [vec![0.0; experts]]);
         let mut all = vec![0_u32; experts];
