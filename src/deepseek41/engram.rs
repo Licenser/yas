@@ -21,10 +21,11 @@ use std::sync::{LazyLock, OnceLock};
 /// Threads that read the tables' rows ahead, more than the CPU has cores, as they wait for the disk.
 const READERS: usize = 64;
 
-/// Rows one read-ahead job reads in turn.
+/// The most rows one read-ahead job reads in turn.
 const ROWS_A_READ: usize = 64;
 
-/// The threads that read the tables' rows ahead of the layers.
+/// The threads that read the tables' rows ahead of the layers, on the CPUs of the thread that first
+/// asks for them.
 static READ_AHEAD: LazyLock<ThreadPool> = LazyLock::new(|| {
     let builder = ThreadPoolBuilder::new().num_threads(READERS);
     builder
@@ -69,7 +70,8 @@ pub struct Engram<'a> {
 }
 
 impl<'a> Engram<'a> {
-    /// Layer `layer`'s engram.
+    /// Layer `layer`'s engram. Starts the threads that read its rows ahead, so a caller that later
+    /// keeps to one CPU leaves them the others.
     ///
     /// # Panics
     ///
@@ -91,6 +93,7 @@ impl<'a> Engram<'a> {
             reason = "the reference scales in f32"
         )]
         let scale = (config.dim as f64).powf(-0.5) as f32;
+        LazyLock::force(&READ_AHEAD);
         Self {
             table,
             kv,
