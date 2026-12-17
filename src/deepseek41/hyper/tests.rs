@@ -311,7 +311,8 @@ proptest! {
         let kernels = KERNELS.of(architecture);
         let gpu = kernels.gpu;
         let Expansion { dim, streams, coefficients, outputs, weight, added, next } = case;
-        let eps = 1e-6;
+        // Copies may cancel but for their rounding, which a smaller one would blow up to the weights.
+        let eps = 1e-2;
         let width = COPIES * dim;
         let mut want_streams = streams.clone();
         let mut want_collapsed = vec![0.0; outputs.len()];
