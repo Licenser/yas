@@ -1,4 +1,4 @@
-use super::{MARKS, Model, Rows, Sequence, Taps, lengths, reaching};
+use super::{MARKS, Model, Rows, Sequence, Taps, lengths, pass_bytes, reaching};
 use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::experts::limits::PREFETCH_TOKENS;
@@ -785,6 +785,25 @@ fn a_model_tells_where_its_experts_lie() {
             let all: f64 = shares.iter().sum();
             assert!((all - 1.0).abs() < 1e-9, "layer {layer} shares {all}");
         }
+    }
+}
+
+/// A pass holds no more memory than is counted for its tokens, and not much less.
+#[test]
+fn a_pass_holds_what_is_counted_for_its_tokens() {
+    let tiny = Reference::open("tiny.gguf");
+    for gpu in own_of_each_architecture() {
+        let gpus = std::slice::from_ref(&gpu);
+        let pass = TokenCount(256);
+        let model = Model::load(tiny.gguf(), tiny.config(), gpus, pass, None).unwrap();
+        let mut sequence = model.sequence();
+        (sequence.make_room(Some(&gpu), Position(512))).unwrap();
+        model.forward(&[TokenId(7); 40], &mut sequence);
+        let (_, held) = gpu.held_by(|| model.forward(&[TokenId(7); 256], &mut sequence));
+        let counted = pass_bytes(&model.config, 256).0;
+        let what = format!("{:?}: {held:?} of {counted}", gpu.architecture());
+        assert!(held.0 <= counted, "{what}");
+        assert!(held.0 > counted / 2, "{what}");
     }
 }
 

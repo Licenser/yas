@@ -1,7 +1,7 @@
 //! The GPUs the tests run on: one of each architecture the machine has, as each runs kernels of its
 //! own.
 
-use super::{Architecture, Gpu, Ordinal};
+use super::{Architecture, Bytes, Gpu, Ordinal};
 use proptest::prelude::*;
 use proptest::sample::select;
 use std::ops::Deref;
@@ -146,5 +146,35 @@ impl<T> Each<T> {
     pub(crate) fn of(&self, architecture: Architecture) -> &T {
         let mut opened = self.0.iter();
         &opened.find(|(of, _)| *of == architecture).unwrap().1
+    }
+}
+
+/// The bytes that a GPU's buffers hold, and the most they held at once.
+#[derive(Debug, Default)]
+pub(super) struct Tally {
+    now: usize,
+    most: usize,
+}
+
+impl Tally {
+    pub(super) fn add(&mut self, bytes: usize) {
+        self.now += bytes;
+        self.most = self.most.max(self.now);
+    }
+
+    pub(super) fn take(&mut self, bytes: usize) {
+        self.now -= bytes;
+    }
+}
+
+impl Gpu {
+    /// What `work` gives, and the most bytes of buffers it held at once beside those there before.
+    pub(crate) fn held_by<R>(&self, work: impl FnOnce() -> R) -> (R, Bytes) {
+        let tally = || self.spare.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = tally().tally.now;
+        tally().tally.most = before;
+        let given = work();
+        let most = tally().tally.most;
+        (given, Bytes(most - before))
     }
 }

@@ -424,9 +424,18 @@ impl<T: fmt::Debug> fmt::Debug for Buffer<T> {
 
 impl<T: DeviceRepr> Clone for Buffer<T> {
     fn clone(&self) -> Self {
+        Self::of((*self.slice).clone(), &self.spare)
+    }
+}
+
+impl<T> Buffer<T> {
+    /// `slice`, whose memory `spare` may keep once the buffer is dropped.
+    fn of(slice: CudaSlice<T>, spare: &Arc<Mutex<Spare>>) -> Self {
+        #[cfg(test)]
+        (spare.lock().unwrap_or_else(PoisonError::into_inner).tally).add(slice.num_bytes());
         Self {
-            slice: ManuallyDrop::new((*self.slice).clone()),
-            spare: Arc::clone(&self.spare),
+            slice: ManuallyDrop::new(slice),
+            spare: Arc::clone(spare),
         }
     }
 }
@@ -442,6 +451,8 @@ impl<T> Drop for Buffer<T> {
         // SAFETY: dropped, the buffer uses its slice no more.
         let slice = unsafe { ManuallyDrop::take(&mut self.slice) };
         let mut spare = self.spare.lock().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(test)]
+        spare.tally.take(slice.num_bytes());
         let freed = spare.keep(slice);
         drop(spare);
         drop(freed);
@@ -476,6 +487,8 @@ struct Spare {
     held: Option<Freed>,
     /// Freed while work runs beside other work, for the work queued after both.
     aside: Vec<Freed>,
+    #[cfg(test)]
+    tally: fixture::Tally,
 }
 
 /// GPU memory freed, by size.
@@ -502,6 +515,8 @@ impl Spare {
             before: BTreeMap::new(),
             held: None,
             aside: Vec::new(),
+            #[cfg(test)]
+            tally: fixture::Tally::default(),
         }
     }
 
@@ -2488,10 +2503,7 @@ impl Gpu {
 
     /// `slice` as a buffer of this GPU.
     fn buffer<T>(&self, slice: CudaSlice<T>) -> Buffer<T> {
-        Buffer {
-            slice: ManuallyDrop::new(slice),
-            spare: Arc::clone(&self.spare),
-        }
+        Buffer::of(slice, &self.spare)
     }
 
     /// `memory` with every bit set.
