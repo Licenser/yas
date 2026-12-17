@@ -255,7 +255,11 @@ impl Learned {
     /// Adds the picks `model` made since the last call to the profile, writes it to its file, and
     /// has a model that places its experts by a profile follow it.
     fn learn(&mut self, model: &mut Model) {
-        for (layer, picks) in model.take_picks().iter().enumerate() {
+        let picks = model.take_picks();
+        if picks.is_empty() {
+            return;
+        }
+        for (layer, picks) in picks.iter().enumerate() {
             self.profile.add(layer, picks);
         }
         if let Err(err) = self.profile.write(&self.path) {

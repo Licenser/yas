@@ -207,7 +207,7 @@ impl Model<'_> {
     pub fn take_picks(&self) -> Vec<Vec<Picks>> {
         match self {
             Self::DeepSeek(model) => model.take_picks(),
-            Self::Qwen4(_) => Vec::new(),
+            Self::Qwen4(model) => model.take_picks(),
         }
     }
 
@@ -217,7 +217,7 @@ impl Model<'_> {
     pub fn picked(&self) -> Vec<Vec<f64>> {
         match self {
             Self::DeepSeek(model) => model.picked(),
-            Self::Qwen4(_) => Vec::new(),
+            Self::Qwen4(model) => model.picked(),
         }
     }
 }

@@ -227,15 +227,11 @@ fn start(
     let tokenizer = Arc::new(Tokenizer::from_metadata(metadata)?);
     let prompter = prompter(cli, metadata, Arc::clone(&tokenizer), context)?;
     let id = ModelId(metadata.str("general.name")?.to_owned());
-    let (learned, profile) = match &architecture {
-        Architecture::DeepSeek(config) => profiles(cli, config.moe.experts)?,
-        Architecture::Qwen4(_) => {
-            if cli.expert_profile().is_some() || cli.learned_profile().is_some() {
-                tracing::warn!("expert profiles place DeepSeek's experts; this model ignores them");
-            }
-            (None, None)
-        }
+    let experts = match &architecture {
+        Architecture::DeepSeek(config) => config.moe.experts,
+        Architecture::Qwen4(config) => config.moe.experts,
     };
+    let (learned, profile) = profiles(cli, experts)?;
     if cli.expert_ram() > Bytes(0) && profile.is_none() {
         tracing::warn!("no expert profile tells which experts make way; --expert-ram does nothing");
     }
@@ -454,7 +450,7 @@ impl Loading {
             }
             Architecture::Qwen4(_) => {
                 let next = self.own_drafts.is_some();
-                qwen4::model::Model::load(&self.gguf, &gpus[0], next)
+                qwen4::model::Model::load(&self.gguf, &gpus[0], next, profile)
                     .map(|model| Model::Qwen4(Box::new(model)))
                     .map_err(StartError::Qwen4Load)
             }
