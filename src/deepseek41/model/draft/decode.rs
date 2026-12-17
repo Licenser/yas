@@ -443,7 +443,7 @@ impl Drafting {
         let plan = (room > 0).then(|| self.chooser.plan(phase)).flatten();
         let (mut drafts, mut chances) = (Vec::new(), None);
         if let Some(plan) = plan
-            && let Some(draft) = drafter.draft_next(model, sequence, token, &self.memory)
+            && let Some(draft) = drafter.draft_next(model, sequence, token, &self.memory, plan)
         {
             let made = self::chances(&draft.confidence);
             drafts.extend_from_slice(&draft.tokens[..plan.reads(&made).min(room)]);

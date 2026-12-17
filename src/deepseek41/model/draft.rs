@@ -27,6 +27,7 @@ use crate::gguf::{Gguf, Metadata, MetadataError};
 use crate::gpu::{Arena, Buffer, Bytes, Gpu, GpuError, Tokens};
 use crate::matrix::Matrix;
 use crate::ops::{dot, rms_norm};
+use crate::payoff;
 use crate::threads::crew;
 use crate::tokens::{Position, TokenId};
 use crate::weights::Weights;
@@ -243,8 +244,9 @@ pub struct Handout<'h> {
     pub picks: &'h [Vec<usize>],
 }
 
-/// A draft block: the tokens the stages guess after the token the backbone picked, each with its
-/// logits and a score whose sigmoid is the chance the drafter gives it.
+/// A draft block: the tokens the stages guess after the token the backbone picked, as far as they
+/// are read, the block's logits, and a score for each whose sigmoid is the chance the drafter gives
+/// it; a block that ends early ends with the score of the first token not read.
 #[derive(Debug)]
 pub struct Draft {
     pub tokens: Vec<TokenId>,
@@ -260,7 +262,7 @@ enum Logits {
 }
 
 impl Draft {
-    /// A row of logits a token.
+    /// A row of logits a token of the block.
     ///
     /// # Panics
     ///
@@ -739,8 +741,8 @@ impl<'a> Drafter<'a> {
     }
 
     /// The block the drafter drafts from `anchor`, the token the backbone picked after the last
-    /// position `sequence` holds, from what `memory` keeps; none when it keeps nothing of that
-    /// position.
+    /// position `sequence` holds, from what `memory` keeps, at least as far as a step of `plan`
+    /// reads it; none when it keeps nothing of that position.
     ///
     /// # Panics
     ///
@@ -752,10 +754,13 @@ impl<'a> Drafter<'a> {
         sequence: &Sequence,
         anchor: TokenId,
         memory: &DraftMemory,
+        plan: payoff::Plan,
     ) -> Option<Draft> {
         let last = Position(sequence.next().0.checked_sub(1)?);
         match &memory.0 {
-            Kept::Windows(_) | Kept::Rings(_) => Some(self.draft(model, anchor, last, memory)),
+            Kept::Windows(_) | Kept::Rings(_) => {
+                Some(self.draft(model, anchor, last, memory, plan))
+            }
             Kept::Handed(Some(handed)) if handed.at == last => {
                 Some(self.fly(model, sequence, anchor, &handed.normed, &handed.picks))
             }
@@ -823,7 +828,8 @@ impl<'a> Drafter<'a> {
     }
 
     /// The block the stages draft after `last`, the last position the windows of `memory` hold,
-    /// from `anchor`, the token the backbone picked after it: each token picked as the likeliest.
+    /// from `anchor`, the token the backbone picked after it, as far as a step of `plan` reads it:
+    /// each token picked as the likeliest.
     ///
     /// # Panics
     ///
@@ -836,6 +842,7 @@ impl<'a> Drafter<'a> {
         anchor: TokenId,
         last: Position,
         memory: &DraftMemory,
+        plan: payoff::Plan,
     ) -> Draft {
         let Around::DSpark(weights) = &self.around else {
             panic!("a DSpark drafter");
@@ -843,7 +850,7 @@ impl<'a> Drafter<'a> {
         let windows = match &memory.0 {
             Kept::Windows(windows) => windows,
             Kept::Rings(rings) => {
-                let drafted = self.draft_on_card(model, weights, anchor, last, rings);
+                let drafted = self.draft_on_card(model, weights, anchor, last, rings, plan);
                 return drafted.expect("the card drafts");
             }
             Kept::Handed(_) => panic!("a DSpark drafter's memory"),
@@ -855,7 +862,7 @@ impl<'a> Drafter<'a> {
         let (x, normed) = self.staged(model, &mut stream, &weights.norm, attend);
         let mut logits = vec![0.0; self.settings.block * model.vocab()];
         model.head.apply(&normed, &mut logits);
-        markov(weights, anchor, &x, logits)
+        markov(weights, anchor, &x, logits, plan)
     }
 
     /// [`Drafter::draft`] over the windows in `rings` on the card: the stages run there in one
@@ -868,6 +875,7 @@ impl<'a> Drafter<'a> {
         anchor: TokenId,
         last: Position,
         rings: &DraftRings,
+        plan: payoff::Plan,
     ) -> Result<Draft, GpuError> {
         let on_gpu = &self.on_card.as_ref().expect("rings for a card").stages;
         let (kernels, gpu) = (&on_gpu.kernels, on_gpu.kernels.gpu);
@@ -891,11 +899,11 @@ impl<'a> Drafter<'a> {
             collapse(token, &coefficients[..COPIES], x);
         }
         if let Some(logits) = logits {
-            return markov_on_gpu(weights, kernels, anchor, &x, logits?);
+            return markov_on_gpu(weights, kernels, anchor, &x, logits?, plan);
         }
         let mut logits = vec![0.0; self.settings.block * model.vocab()];
         model.head.apply(&gpu.download(&normed)?, &mut logits);
-        Ok(markov(weights, anchor, &x, logits))
+        Ok(markov(weights, anchor, &x, logits, plan))
     }
 
     /// Runs the block of `anchor` through the stages on the GPU of `on_gpu`, each attending over
@@ -1022,9 +1030,21 @@ impl<'a> Drafter<'a> {
     }
 }
 
-/// Picks each token of a block in turn from its `logits` with the Markov bias of the token before,
-/// the first's `anchor`, and scores it from the stages' output `x` and that token.
-fn markov(weights: &DraftWeights, anchor: TokenId, x: &[f32], mut logits: Vec<f32>) -> Draft {
+/// Whether a step of `plan` reads the last of the drafts of these scores.
+fn reads_last(plan: payoff::Plan, confidence: &[f32]) -> bool {
+    plan.reads(&decode::chances(confidence)) == confidence.len()
+}
+
+/// Scores each token of a block in turn from the stages' output `x` and the token before, the
+/// first's `anchor`, and picks it from its `logits` with that token's Markov bias, up to the first
+/// that a step of `plan` does not read.
+fn markov(
+    weights: &DraftWeights,
+    anchor: TokenId,
+    x: &[f32],
+    mut logits: Vec<f32>,
+    plan: payoff::Plan,
+) -> Draft {
     let DraftWeights {
         markov_embed,
         markov_head,
@@ -1041,11 +1061,14 @@ fn markov(weights: &DraftWeights, anchor: TokenId, x: &[f32], mut logits: Vec<f3
     for (x, logits) in x.chunks_exact(dim).zip(logits.chunks_exact_mut(vocab)) {
         joined[..dim].copy_from_slice(x);
         embed.row(previous.0 as usize, &mut joined[dim..]);
+        confidence.push(dot(weights, &joined));
+        if !reads_last(plan, &confidence) {
+            break;
+        }
         markov_head.apply(&joined[dim..], &mut bias);
         for (logit, bias) in logits.iter_mut().zip(&bias) {
             *logit += bias;
         }
-        confidence.push(dot(weights, &joined));
         previous = TokenId(u32::try_from(likeliest(logits)).expect("vocabularies fit in u32"));
         tokens.push(previous);
     }
@@ -1064,6 +1087,7 @@ fn markov_on_gpu(
     anchor: TokenId,
     x: &[f32],
     mut logits: Buffer<f32>,
+    plan: payoff::Plan,
 ) -> Result<Draft, GpuError> {
     let DraftWeights {
         markov_embed,
@@ -1082,10 +1106,13 @@ fn markov_on_gpu(
     for (i, x) in x.chunks_exact(dim).enumerate() {
         joined[..dim].copy_from_slice(x);
         embed.row(previous.0 as usize, &mut joined[dim..]);
+        confidence.push(dot(weights, &joined));
+        if !reads_last(plan, &confidence) {
+            break;
+        }
         let bias = markov_head.apply_on_gpu(gpu, &gpu.upload(&joined[dim..])?)?;
         let mut row = logits.slice_mut(i * vocab..(i + 1) * vocab);
         kernels.add_likeliest(&mut row, &bias, &mut best)?;
-        confidence.push(dot(weights, &joined));
         previous = TokenId(gpu.download(&best)?[0]);
         tokens.push(previous);
     }

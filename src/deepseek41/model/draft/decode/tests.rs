@@ -3,7 +3,7 @@ use crate::deepseek41::fixture::Reference;
 use crate::deepseek41::model::draft::{Card, DraftMemory, Drafter};
 use crate::deepseek41::model::{Model, Rows, Sequence};
 use crate::gpu::Gpu;
-use crate::payoff::{Phase, Rule, Step};
+use crate::payoff::{Phase, Plan, Rule, Step};
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::plan::Readers;
 use proptest::collection::vec;
@@ -50,6 +50,9 @@ fn tokens() -> Vec<TokenId> {
         .into_iter();
     ids.map(|t| TokenId(u32::try_from(t).unwrap())).collect()
 }
+
+/// A plan that reads a block to its end.
+const WHOLE: Plan = Plan::Count(usize::MAX);
 
 fn bits(logits: &[f32]) -> Vec<u32> {
     logits.iter().copied().map(f32::to_bits).collect()
@@ -366,7 +369,7 @@ fn a_copy_of_a_drafting_drafts_from_host_memory_as_its_original() {
     drafting.read(&drafter, &model, &mut sequence, &tokens[..6]);
     drafting.mark(sequence.next());
     let block = |sequence: &Sequence, memory: &DraftMemory, anchor: usize| {
-        let draft = drafter.draft_next(&model, sequence, tokens[anchor], memory);
+        let draft = drafter.draft_next(&model, sequence, tokens[anchor], memory, WHOLE);
         let draft = draft.expect("a block after a read");
         (draft.tokens.clone(), bits(&draft.logits()))
     };
@@ -558,7 +561,7 @@ fn wakes_as_read(
         want.read(drafter, model, &mut straight, ring);
     }
     let block = |sequence: &Sequence, drafting: &Drafting| {
-        let draft = drafter.draft_next(model, sequence, anchor, &drafting.memory);
+        let draft = drafter.draft_next(model, sequence, anchor, &drafting.memory, WHOLE);
         draft.map(|draft| (draft.tokens, bits(&draft.confidence)))
     };
     let (got, want) = (block(&sequence, &got), block(&straight, &want));

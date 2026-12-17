@@ -1,3 +1,4 @@
+use super::decode::chances;
 use super::{Around, Card, Draft, DraftSettings, Drafter, Kind, hottest};
 use crate::deepseek41::config;
 use crate::deepseek41::fixture::{Reference, assert_close};
@@ -6,6 +7,7 @@ use crate::deepseek41::moe::ExpertId;
 use crate::deepseek41::profile::Profile;
 use crate::gpu::{Bytes, Gpu, GpuMatrix};
 use crate::ops::sigmoid;
+use crate::payoff::Plan;
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
 use crate::weights::plan::Readers;
@@ -38,10 +40,13 @@ fn tokens(reference: &Reference) -> Vec<TokenId> {
     ids.map(|t| TokenId(u32::try_from(t).unwrap())).collect()
 }
 
-/// The drafts of the tiny drafter, its windows filled one position at a time from the reference's
-/// inputs, or `prefilled` at once first: one from each position after the first, its anchor the
-/// token after the position.
-fn drafts(drafter: &Drafter, model: &Model, prefilled: usize) -> Vec<Draft> {
+/// A plan that reads a block to its end.
+const WHOLE: Plan = Plan::Count(usize::MAX);
+
+/// The drafts of the tiny drafter as far as `plan` reads them, its windows filled one position at a
+/// time from the reference's inputs, or `prefilled` at once first: one from each position after the
+/// first, its anchor the token after the position.
+fn drafts(drafter: &Drafter, model: &Model, prefilled: usize, plan: Plan) -> Vec<Draft> {
     let reference = Reference::open("dspark.gguf");
     let hidden = reference.floats("draft.hidden");
     let tokens = tokens(&Reference::open("model.gguf"));
@@ -56,7 +61,7 @@ fn drafts(drafter: &Drafter, model: &Model, prefilled: usize) -> Vec<Draft> {
             &mut memory,
         );
         if p >= 1 && p + 1 < tokens.len() {
-            drafts.push(drafter.draft(model, tokens[p + 1], position(p), &memory));
+            drafts.push(drafter.draft(model, tokens[p + 1], position(p), &memory, plan));
         }
     }
     drafts
@@ -74,7 +79,7 @@ fn stages_draft_what_the_reference_drafts() {
     let (tiny_model, draft_model) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
     let (model, drafter) = tiny(&tiny_model, &draft_model);
     let reference = Reference::open("dspark.gguf");
-    let got = drafts(&drafter, &model, 0);
+    let got = drafts(&drafter, &model, 0, WHOLE);
     let tokens: Vec<i32> = got
         .iter()
         .flat_map(|d| &d.tokens)
@@ -98,7 +103,7 @@ fn stages_draft_what_the_reference_drafts() {
         "confidence",
     );
     // Eleven positions at once pass the window of four.
-    let prefilled = drafts(&drafter, &model, 11);
+    let prefilled = drafts(&drafter, &model, 11, WHOLE);
     let bits = |drafts: &[Draft]| -> Vec<u32> {
         drafts
             .iter()
@@ -141,10 +146,28 @@ fn a_drafter_on_a_card_drafts_as_in_memory() {
     let logits = |drafts: &[Draft]| drafts.iter().flat_map(Draft::logits).collect::<Vec<_>>();
     // Eleven positions at once pass the window of four.
     for prefilled in [0, 11] {
-        let want = drafts(&in_memory, &model, prefilled);
-        let got = drafts(&on_card, &model, prefilled);
+        let want = drafts(&in_memory, &model, prefilled, WHOLE);
+        let got = drafts(&on_card, &model, prefilled, WHOLE);
         assert_eq!(tokens(&got), tokens(&want));
         assert_close(&logits(&got), &logits(&want), 4e-6, "logits");
+    }
+    for drafter in [&in_memory, &on_card] {
+        blocks_end_where_their_plan_stops_reading(drafter, &model);
+    }
+}
+
+/// Whatever a plan reads of a whole block, the block made for it holds those tokens, with their
+/// scores and the next one's.
+fn blocks_end_where_their_plan_stops_reading(drafter: &Drafter, model: &Model) {
+    let whole = drafts(drafter, model, 0, WHOLE);
+    let bars = [0.1, 0.3, 0.5, 0.7, 0.9].map(|read| Plan::Chances { read, make: 0.0 });
+    for plan in (0..=whole[0].tokens.len()).map(Plan::Count).chain(bars) {
+        for (got, whole) in drafts(drafter, model, 0, plan).iter().zip(&whole) {
+            let read = plan.reads(&chances(&whole.confidence));
+            assert_eq!(got.tokens, whole.tokens[..read], "{plan:?}");
+            let scored = (read + 1).min(whole.confidence.len());
+            assert_eq!(got.confidence, whole.confidence[..scored], "{plan:?}");
+        }
     }
 }
 
@@ -254,7 +277,8 @@ fn a_drafter_beside_the_model_on_its_gpu_drafts_as_in_memory() {
         Some(&card),
     );
     let beside = beside.unwrap();
-    let (want, got) = (drafts(&in_memory, &alone, 0), drafts(&beside, &model, 0));
+    let want = drafts(&in_memory, &alone, 0, WHOLE);
+    let got = drafts(&beside, &model, 0, WHOLE);
     let tokens = |drafts: &[Draft]| {
         drafts
             .iter()

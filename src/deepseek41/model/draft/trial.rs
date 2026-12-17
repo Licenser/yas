@@ -98,8 +98,9 @@ impl Trial {
             return true;
         }
         let last = Position(self.anchor.0 - 1);
-        let draft = drafter.draft(model, rows[anchor].token, last, &self.memory);
-        let read = Plan::from(self.verify).reads(&chances(&draft.confidence));
+        let plan = Plan::from(self.verify);
+        let draft = drafter.draft(model, rows[anchor].token, last, &self.memory, plan);
+        let read = plan.reads(&chances(&draft.confidence));
         let followed = rows.range(anchor + 1..).map(|row| &row.token);
         let kept = (draft.tokens[..read].iter().zip(followed))
             .take_while(|(draft, token)| draft == token)
