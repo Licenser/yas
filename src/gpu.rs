@@ -612,7 +612,7 @@ pub enum Lane {
     Copies,
 }
 
-/// A point in the queue of a GPU's copies, which it reaches once the copies queued before are done.
+/// A point in one of a GPU's queues, which it reaches once what was queued before is done.
 #[derive(Debug)]
 pub struct Marker(CudaEvent);
 
@@ -624,6 +624,15 @@ impl Marker {
     /// [`GpuError::Driver`] when the GPU cannot tell.
     pub fn reached(&self) -> Result<bool, GpuError> {
         Ok(self.0.try_is_complete()?)
+    }
+
+    /// Waits, asleep, until the GPU is past it.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the work before it fails.
+    pub fn wait(&self) -> Result<(), GpuError> {
+        Ok(self.0.synchronize()?)
     }
 }
 
@@ -3054,8 +3063,8 @@ impl Gpu {
     ///
     /// # Safety
     ///
-    /// `part` stays as it is until [`Gpu::synchronize`] returns: the GPU copies pinned memory
-    /// after this returns.
+    /// `part` stays as it is until the GPU is past a [`Marker`] queued after it, or
+    /// [`Gpu::synchronize`] returns: the GPU copies pinned memory after this returns.
     ///
     /// # Errors
     ///
@@ -3071,6 +3080,7 @@ impl Gpu {
         at: usize,
     ) -> Result<(), GpuError> {
         assert!(at + part.len() <= copy.at.len(), "a part within its matrix");
+        self.stream.context().bind_to_thread()?;
         let (memory, _read) = copy.memory.device_ptr(&self.stream);
         let to = memory + (copy.at.start + at) as u64;
         self.timed(c"upload", part.len(), || {
@@ -3108,6 +3118,15 @@ impl Gpu {
     /// A launch of `function` on the GPU's stream, its arguments still to be added.
     pub(crate) fn launcher<'a>(&'a self, function: &'a CudaFunction) -> LaunchArgs<'a> {
         self.stream.launch_builder(function)
+    }
+
+    /// A marker after the work queued so far.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot queue it.
+    pub fn mark(&self) -> Result<Marker, GpuError> {
+        Ok(Marker(self.stream.record_event(STAGED)?))
     }
 
     /// Waits until the GPU has done the work queued on it.

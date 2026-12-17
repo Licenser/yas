@@ -7,6 +7,9 @@ use crate::gpu::Bytes;
 use crate::stats::field;
 use memmap2::MmapMut;
 use std::collections::BTreeSet;
+use std::ffi::CString;
+use std::mem::MaybeUninit;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::OnceLock;
 use std::{fs, io};
@@ -19,6 +22,25 @@ pub fn page() -> usize {
         let bytes = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         usize::try_from(bytes).expect("the system has pages")
     })
+}
+
+/// What reads of the file at `path` that bypass the page cache align their offsets, lengths and
+/// memory to: what its file system asks, and at least a page.
+pub(crate) fn block(path: &Path) -> usize {
+    let asked = CString::new(path.as_os_str().as_bytes())
+        .ok()
+        .and_then(|path| {
+            let mut told = MaybeUninit::<libc::statx>::zeroed();
+            let what = libc::STATX_DIOALIGN;
+            // SAFETY: `path` ends in a zero byte, and the system fills `told`, whose zeroes are valid.
+            let (done, told) = unsafe {
+                let done = libc::statx(libc::AT_FDCWD, path.as_ptr(), 0, what, told.as_mut_ptr());
+                (done, told.assume_init())
+            };
+            let align = told.stx_dio_offset_align.max(told.stx_dio_mem_align);
+            (done == 0 && told.stx_mask & what != 0).then_some(align)
+        });
+    asked.map_or(0, |asked| asked as usize).max(page())
 }
 
 /// The memory programs can still take without swapping, where the system tells it: what is free or

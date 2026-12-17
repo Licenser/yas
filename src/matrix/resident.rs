@@ -129,12 +129,12 @@ impl Region {
     }
 
     /// Where the bytes of matrix `index` start in the region.
-    #[must_use]
-    pub fn start(&self, index: usize) -> usize {
+    #[cfg(test)]
+    fn start(&self, index: usize) -> usize {
         self.starts[index]
     }
 
-    /// The region's bytes, for the caller to fill.
+    /// The region's bytes, those of one matrix after another, for the caller to fill.
     pub fn bytes_mut(&mut self) -> &mut [u8] {
         &mut self.memory[..self.total]
     }

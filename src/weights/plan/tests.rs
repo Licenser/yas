@@ -1,8 +1,9 @@
-use super::stream::{ALIGN, Sizes};
+use super::cursor::Sizes;
 use super::{Plan, ReadError, Readers};
 use crate::deepseek41::fixture::Reference;
 use crate::gguf::{GgmlType, Gguf};
 use crate::gpu::{Bytes, Gpu};
+use crate::host;
 use crate::matrix::Matrix;
 use crate::progress::{LoadProgress, Phase, Tally};
 use crate::weights::Weights;
@@ -12,6 +13,11 @@ use std::sync::{Arc, LazyLock};
 
 /// The GPU with the most memory, shared by the tests of this process.
 static GPU: LazyLock<Gpu> = LazyLock::new(|| Gpu::new(Gpu::roomiest().unwrap()).unwrap());
+
+/// What reads of the tiny model's file align to.
+fn unit() -> usize {
+    host::block(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src/deepseek41/testdata/tiny.gguf"))
+}
 
 /// Small integers, whose products and sums f32 holds exactly in any order.
 fn integers(len: usize) -> Vec<f32> {
@@ -33,7 +39,7 @@ fn products(weights: &Weights, cols: usize, rows: usize) -> Vec<f32> {
 #[test]
 fn planned_weights_are_read_to_their_places() {
     let small = Sizes {
-        chunk: ALIGN,
+        chunk: unit(),
         gap: 0,
     };
     for (sizes, readers) in [(Sizes::LOAD, 1), (Sizes::LOAD, 2), (small, 1), (small, 3)] {
@@ -152,8 +158,8 @@ proptest! {
             })
         };
         let sizes = Sizes {
-            chunk: chunks * ALIGN,
-            gap: gap * ALIGN,
+            chunk: chunks * unit(),
+            gap: gap * unit(),
         };
         let readers = Readers(readers.try_into().unwrap());
         for gguf in &files {

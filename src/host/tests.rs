@@ -1,4 +1,4 @@
-use super::{available, evictable, group, interleave, left_in, list, near, page};
+use super::{available, block, evictable, group, interleave, left_in, list, near, page};
 use memmap2::MmapMut;
 use std::collections::BTreeSet;
 use std::fs;
@@ -26,6 +26,18 @@ fn the_unified_control_group_is_the_processs() {
     assert_eq!(group("12:cpu:/old\n0::/a/b.scope\n"), Some("a/b.scope"));
     assert_eq!(group("0::/\n"), Some(""));
     assert_eq!(group("12:cpu:/old\n"), None);
+}
+
+/// Unbuffered reads align to whole pages, also of a file nobody can tell more of.
+#[test]
+fn reads_align_to_whole_pages() {
+    for path in [env!("CARGO_MANIFEST_DIR"), "/nowhere"] {
+        let block = block(Path::new(path));
+        assert!(
+            block.is_power_of_two() && block.is_multiple_of(page()),
+            "{path}: {block}"
+        );
+    }
 }
 
 /// The tightest limit counts, of the process's own group or of one that holds it, and pages of

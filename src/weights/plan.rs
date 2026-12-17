@@ -1,22 +1,23 @@
 //! Where each of a model's matrices goes, decided before any is read: memory or GPU memory is
 //! taken for every matrix, then the model's files are read once, each matrix to its place.
 
+mod cursor;
 mod stream;
 #[cfg(test)]
 mod tests;
 
 use crate::gguf::Gguf;
-use crate::gpu::{self, Bytes, Gpu, GpuError, GpuMatrix, Pinned};
+use crate::gpu::{self, Bytes, Gpu, GpuError, GpuMatrix};
 use crate::matrix::{Matrix, Region};
-use crate::progress::{LoadProgress, Phase};
-use crate::threads::crew;
+use crate::progress::Phase;
 use crate::weights::Weights;
-use memmap2::MmapMut;
-use std::path::{Path, PathBuf};
-use std::{io, mem, ptr};
-use stream::{Part, Piece, Reads, Sizes};
+use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
+use std::{io, mem};
 
+use cursor::{Piece, Sizes};
 pub use stream::Readers;
+use stream::{Place, Stream};
 
 /// The places of a model's matrices, each taken before any is read.
 pub struct Plan<'a> {
@@ -27,7 +28,7 @@ pub struct Plan<'a> {
 /// A matrix of the model's files and the place it is read to.
 enum Slot<'a> {
     Memory(Matrix<'a>),
-    Gpu(&'a Gpu, Matrix<'a>, GpuMatrix),
+    Gpu(&'a Gpu, Matrix<'a>, Mutex<GpuMatrix>),
 }
 
 /// A matrix's place in a [`Plan`], which gives its weights once they are read.
@@ -54,19 +55,6 @@ pub enum ReadError {
     Memory(#[source] io::Error),
     #[error("cannot copy the weights onto the GPU: {0}")]
     Gpu(#[source] GpuError),
-}
-
-/// Where the parts of a matrix go as they are read.
-enum Target<'s> {
-    /// Into the region of matrices in memory, from its byte on.
-    Memory(usize),
-    Gpu(&'s Gpu, &'s mut GpuMatrix),
-}
-
-/// Memory the files are read into: pinned when the plan has GPUs, which copy straight out of it.
-enum Buffer {
-    Pinned(Pinned),
-    Plain(MmapMut),
 }
 
 impl<'a> Plan<'a> {
@@ -96,7 +84,7 @@ impl<'a> Plan<'a> {
 
     /// Places `matrix` on `gpu` in `copy`, GPU memory taken for it.
     pub fn gpu_in(&mut self, gpu: &'a Gpu, matrix: Matrix<'a>, copy: GpuMatrix) -> Planned {
-        self.slot(Slot::Gpu(gpu, matrix, copy))
+        self.slot(Slot::Gpu(gpu, matrix, Mutex::new(copy)))
     }
 
     /// Bytes of the matrices placed in memory, which [`Plan::read`] locks for the GPUs.
@@ -122,7 +110,9 @@ impl<'a> Plan<'a> {
     /// [`ReadError`] when a matrix cannot be read from the model's files to its place.
     pub fn read(self, readers: Readers) -> Result<Placed<'a>, ReadError> {
         gpu::tell_general(self.slots.iter().filter_map(|slot| match slot {
-            Slot::Gpu(gpu, _, copy) => gpu.general_products(copy),
+            Slot::Gpu(gpu, _, copy) => {
+                gpu.general_products(&copy.lock().unwrap_or_else(PoisonError::into_inner))
+            }
             Slot::Memory(_) => None,
         }));
         self.read_with(Sizes::LOAD, readers)
@@ -130,55 +120,35 @@ impl<'a> Plan<'a> {
 
     fn read_with(self, sizes: Sizes, readers: Readers) -> Result<Placed<'a>, ReadError> {
         let to_memory = self.in_memory();
-        let Self { gguf, mut slots } = self;
-        let progress = gguf.progress();
+        let Self { gguf, slots } = self;
         let pieces = (slots.iter())
             .map(|slot| {
                 let bytes = slot.matrix().bytes();
                 let from = gguf.locate(bytes).ok_or(ReadError::Outside)?;
-                Ok(Piece {
-                    from,
-                    len: bytes.len(),
-                })
+                let len = bytes.len();
+                Ok(Piece { from, len })
             })
             .collect::<Result<Vec<_>, ReadError>>()?;
-        let mut gpus: Vec<&Gpu> = Vec::new();
-        for slot in &slots {
-            if let Slot::Gpu(gpu, ..) = slot
-                && !gpus.iter().any(|known| ptr::eq(*known, *gpu))
-            {
-                gpus.push(gpu);
-            }
-        }
         let in_memory: Vec<Matrix<'a>> = slots.iter().filter_map(Slot::in_memory).collect();
         let mut region = Region::new(&in_memory).map_err(ReadError::Memory)?;
-        let pinning = gpus.first().copied();
-        let reads = Reads::new(&pieces, sizes);
-        // A buffer a reader, and one more whose parts go to their places meanwhile.
-        let mut buffers = (0..=readers.0.get())
-            .map(|_| Buffer::new(pinning, reads.buffer()))
-            .collect::<Result<Vec<_>, _>>()?;
-        let bytes = (buffers.iter_mut())
-            .map(Buffer::bytes)
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut in_memory = 0;
-        let mut targets: Vec<Target> = (slots.iter_mut())
+        let mut rest = region.bytes_mut();
+        let places = (slots.iter())
             .map(|slot| match slot {
-                Slot::Memory(_) => {
-                    in_memory += 1;
-                    Target::Memory(region.start(in_memory - 1))
+                Slot::Memory(matrix) => {
+                    let (place, after) = mem::take(&mut rest).split_at_mut(matrix.bytes().len());
+                    rest = after;
+                    Place::Memory(place)
                 }
-                Slot::Gpu(gpu, _, copy) => Target::Gpu(gpu, copy),
+                Slot::Gpu(gpu, _, copy) => Place::Gpu(gpu, copy),
             })
             .collect();
-        let paths: Vec<&Path> = gguf.paths().collect();
+        let progress = gguf.progress();
         let to_gpus = pieces.iter().map(|piece| piece.len).sum::<usize>() - to_memory.0;
         progress.expect(to_memory, Bytes(to_gpus));
         progress.enter(Phase::Reading);
-        reads.stream(&paths, readers, bytes, |parts| {
-            deliver(parts, region.bytes_mut(), &mut targets, &gpus, progress)
-        })?;
-        drop(targets);
+        let paths = gguf.paths().collect();
+        Stream::new(paths, pieces, places, (sizes, readers), progress).run()?;
+        let pinning = slots.iter().find_map(Slot::on_gpu);
         let bytes = region.bytes_mut();
         let locked = (pinning.filter(|_| !bytes.is_empty()))
             .map(|gpu| {
@@ -191,7 +161,10 @@ impl<'a> Plan<'a> {
         let weights = (slots.into_iter())
             .map(|slot| match slot {
                 Slot::Memory(_) => residents.next().map(Weights::Host),
-                Slot::Gpu(gpu, _, copy) => Some(Weights::Gpu(gpu, copy)),
+                Slot::Gpu(gpu, _, copy) => {
+                    let copy = copy.into_inner().unwrap_or_else(PoisonError::into_inner);
+                    Some(Weights::Gpu(gpu, copy))
+                }
             })
             .collect();
         Ok(Placed { weights })
@@ -211,80 +184,13 @@ impl<'a> Slot<'a> {
             Self::Gpu(..) => None,
         }
     }
-}
 
-impl Buffer {
-    /// `len` bytes, pinned with `gpu`'s driver when there is one.
-    fn new(gpu: Option<&Gpu>, len: usize) -> Result<Self, ReadError> {
-        match gpu {
-            Some(gpu) => gpu.pinned(len).map(Self::Pinned).map_err(ReadError::Gpu),
-            None => MmapMut::map_anon(len)
-                .map(Self::Plain)
-                .map_err(ReadError::Memory),
-        }
-    }
-
-    fn bytes(&mut self) -> Result<&mut [u8], ReadError> {
+    fn on_gpu(&self) -> Option<&'a Gpu> {
         match self {
-            Self::Pinned(pinned) => pinned.bytes().map_err(ReadError::Gpu),
-            Self::Plain(memory) => Ok(memory),
+            Self::Memory(_) => None,
+            Self::Gpu(gpu, ..) => Some(gpu),
         }
     }
-}
-
-/// Copies `parts` to their `targets`: into `region` for matrices in memory, by the crew; onto the GPUs for the rest, all of whose copies it waits for before it returns;
-/// tells `progress` the bytes placed.
-fn deliver(
-    parts: &[Part<'_>],
-    region: &mut [u8],
-    targets: &mut [Target<'_>],
-    gpus: &[&Gpu],
-    progress: &LoadProgress,
-) -> Result<(), ReadError> {
-    let mut queued = Ok(());
-    let mut copies = Vec::with_capacity(parts.len());
-    let mut on_gpus = 0;
-    for part in parts {
-        match &mut targets[part.piece] {
-            Target::Memory(start) => copies.push((*start + part.at, part.bytes)),
-            Target::Gpu(gpu, copy) if queued.is_ok() => {
-                // SAFETY: the stream keeps the part's bytes until this returns, after every GPU
-                // has synchronized.
-                queued = unsafe { gpu.copy_part(part.bytes, copy, part.at) };
-                on_gpus += part.bytes.len();
-            }
-            Target::Gpu(..) => {}
-        }
-    }
-    let in_memory: usize = copies.iter().map(|(_, bytes)| bytes.len()).sum();
-    copy_into(region, copies);
-    progress.in_memory(Bytes(in_memory));
-    let mut synchronized = Ok(());
-    for gpu in gpus {
-        let done = gpu.synchronize();
-        if synchronized.is_ok() {
-            synchronized = done;
-        }
-    }
-    let placed = queued.and(synchronized).map_err(ReadError::Gpu);
-    if placed.is_ok() {
-        progress.on_gpus(Bytes(on_gpus));
-    }
-    placed
-}
-
-/// Copies the bytes of each of `copies` into `region` from the byte it gives on, by the crew.
-fn copy_into(region: &mut [u8], mut copies: Vec<(usize, &[u8])>) {
-    copies.sort_unstable_by_key(|&(at, _)| at);
-    let (mut rest, mut done) = (region, 0);
-    let mut pairs = Vec::with_capacity(copies.len());
-    for (at, bytes) in copies {
-        let (_, tail) = mem::take(&mut rest).split_at_mut(at - done);
-        let (to, tail) = tail.split_at_mut(bytes.len());
-        pairs.push((to, bytes));
-        (rest, done) = (tail, at + bytes.len());
-    }
-    crew().copy(pairs);
 }
 
 impl<'a> Placed<'a> {
