@@ -20,8 +20,8 @@ use crate::deepseek41::moe::{
 use crate::deepseek41::profile::Profile;
 use crate::gguf::Gguf;
 use crate::gpu::{
-    Arena, Buffer, Bytes, CopyMemory, Gpu, GpuError, Graph, Lane, Marker, SPAN_ALIGN, TokenFloats,
-    Tokens,
+    Arena, Buffer, Bytes, CopyMemory, Download, Gpu, GpuError, Graph, Lane, Marker, SPAN_ALIGN,
+    TokenFloats, Tokens,
 };
 use crate::matrix::{Matrix, Resident};
 use crate::ngram::{Hashes, Lookback, NgramHash};
@@ -2284,7 +2284,7 @@ impl<'a> Model<'a> {
         ahead: usize,
         rows: Rows,
         tapping: &mut Tapping,
-    ) -> Result<Vec<f32>, GpuError> {
+    ) -> Result<Read, GpuError> {
         let (kernels, eps) = (&on_gpu.kernels, on_gpu.eps);
         let (dim, width) = (self.config.dim, self.config.hyper.copies * self.config.dim);
         let mut kept = tokens.len();
@@ -2322,7 +2322,7 @@ impl<'a> Model<'a> {
             let tail = reaching(&self.config, block.layer, ahead);
             if tail == 0 {
                 keep_up(held, i, &picked)?;
-                return Ok(Vec::new());
+                return Ok(Read::default());
             }
             if tail < kept {
                 let skip = kept - tail;
@@ -2384,13 +2384,50 @@ impl<'a> Model<'a> {
             }
         }
         head_start(ahead);
+        // The head runs while the host takes in the last picks and what is tapped.
         let normed = self.collapse_on_gpu(on_gpu, &last, &mut streams, rows.first(kept))?;
-        let normed = gpu.queue_download(&normed)?;
+        let queued = self.head_on_gpu(gpu, &normed, ahead)?;
         keep_up(held, self.blocks.len(), &picked)?;
         tapping.download(gpu)?;
-        let normed = normed.values()?;
+        let read = self.read(queued.normed.values()?, queued.logits, ahead)?;
         gpu.report()?;
-        Ok(normed)
+        Ok(read)
+    }
+
+    /// Queues the copies of the rows `normed` to the host and, with none of the prompt `ahead` and
+    /// the head on `gpu`, of their logits.
+    fn head_on_gpu<'g>(
+        &self,
+        gpu: &'g Gpu,
+        normed: &CudaSlice<f32>,
+        ahead: usize,
+    ) -> Result<Queued<'g>, GpuError> {
+        let logits = || gpu.queue_download(&*self.head.apply_on_gpu(gpu, normed)?);
+        let here = ahead == 0 && self.head.is_on(gpu);
+        Ok(Queued {
+            logits: here.then(logits).transpose()?,
+            normed: gpu.queue_download(normed)?,
+        })
+    }
+
+    /// The rows `normed` of a pass and, with none of the prompt `ahead`, their logits: those
+    /// `queued`, or else multiplied here.
+    fn read(
+        &self,
+        normed: Vec<f32>,
+        queued: Option<Download<f32>>,
+        ahead: usize,
+    ) -> Result<Read, GpuError> {
+        let logits = match queued {
+            Some(queued) => queued.values()?,
+            None if ahead == 0 => {
+                let mut logits = vec![0.0; normed.len() / self.config.dim * self.vocab()];
+                self.head.apply(&normed, &mut logits);
+                logits
+            }
+            None => Vec::new(),
+        };
+        Ok(Read { normed, logits })
     }
 
     /// The rows of `streams` from token `first` on, `last` added to them, collapsed and normalized
@@ -2513,19 +2550,22 @@ impl<'a> Model<'a> {
         assert!(taps.tokens <= tokens.len(), "taps of the chunk's tokens");
         probes::forward_start(tokens.len(), sequence.next);
         let passes = |sequence: &mut Sequence| {
-            let (mut x, mut hidden, mut picks) = (Vec::new(), Vec::new(), Vec::new());
+            let (mut read, mut hidden, mut picks) = (Read::default(), Vec::new(), Vec::new());
             let mut rest = tokens;
             while !rest.is_empty() {
                 let (pass, after) = rest.split_at(self.next_pass(sequence.next, rest.len()));
                 let taken = taps.tokens.saturating_sub(after.len()).min(pass.len());
                 let mut tapping = Tapping::new(taps, taken);
                 match rows {
-                    Rows::Last => x = self.pass(pass, sequence, after.len(), rows, &mut tapping),
+                    Rows::Last => {
+                        read = self.pass(pass, sequence, after.len(), rows, &mut tapping);
+                    }
                     Rows::Each => {
                         // Every block runs each token whose row the head reads.
                         let each = self.pass(pass, sequence, 0, rows, &mut tapping);
-                        assert_eq!(each.len(), pass.len() * self.config.dim, "a row a token");
-                        x.extend(each);
+                        let rows = each.normed.len() / self.config.dim;
+                        assert_eq!(rows, pass.len(), "a row a token");
+                        read.append(each);
                     }
                 }
                 if !tapping.is_empty() {
@@ -2534,27 +2574,25 @@ impl<'a> Model<'a> {
                 }
                 rest = after;
             }
-            (x, hidden, picks)
+            (read, hidden, picks)
         };
         let engrams: Vec<&Engram> = self
             .blocks
             .iter()
             .filter_map(|b| b.engram.as_ref())
             .collect();
-        let (x, hidden, picks) = match &self.ngrams {
+        let (Read { normed, logits }, hidden, picks) = match &self.ngrams {
             Some(ngrams) if !engrams.is_empty() => {
                 let hashes = ngrams.hash(tokens, &mut sequence.lookback.clone());
                 engram::reading_ahead(&engrams, &hashes, || passes(sequence))
             }
             _ => passes(sequence),
         };
-        let mut logits = vec![0.0; x.len() / self.config.dim * self.vocab()];
-        self.head.apply(&x, &mut logits);
         probes::head_done();
         probes::forward_done(tokens.len());
         Tapped {
             logits,
-            normed: x,
+            normed,
             hidden,
             picks,
         }
@@ -2577,7 +2615,7 @@ impl<'a> Model<'a> {
 
     /// Feeds `tokens` to `sequence` in one pass through the blocks, `ahead` more of the prompt
     /// after them, into `tapping`; gives the `rows` tokens' streams collapsed and normalized for
-    /// the head.
+    /// the head, and with no more after them their logits.
     fn pass(
         &self,
         tokens: &[TokenId],
@@ -2585,7 +2623,7 @@ impl<'a> Model<'a> {
         ahead: usize,
         rows: Rows,
         tapping: &mut Tapping,
-    ) -> Vec<f32> {
+    ) -> Read {
         let hashes = self
             .ngrams
             .as_ref()
@@ -2593,19 +2631,19 @@ impl<'a> Model<'a> {
         // A short pass right after a mark keeps what a cut takes its groups back from.
         let marked = (sequence.marks.last()).is_some_and(|mark| mark.at == sequence.next);
         (sequence.memory).keep_recent(marked && tokens.len() <= KEPT_TOKENS);
-        let x = match &self.on_gpu {
-            Some(on_gpu) => {
-                // A few tokens' layers ask the crew for their host experts in quick succession.
-                let _awake = (tokens.len() <= UNTRACKED_TOKENS).then(|| crew().awake());
-                let hashes = hashes.as_ref();
-                (self.run_on_gpu(on_gpu, tokens, hashes, sequence, ahead, rows, tapping))
-                    .expect("the GPU runs the blocks")
-            }
-            None => self.run(tokens, hashes.as_ref(), sequence, ahead, rows, tapping),
+        let hashes = hashes.as_ref();
+        let read = if let Some(on_gpu) = &self.on_gpu {
+            // A few tokens' layers ask the crew for their host experts in quick succession.
+            let _awake = (tokens.len() <= UNTRACKED_TOKENS).then(|| crew().awake());
+            (self.run_on_gpu(on_gpu, tokens, hashes, sequence, ahead, rows, tapping))
+                .expect("the GPU runs the blocks")
+        } else {
+            let normed = self.run(tokens, hashes, sequence, ahead, rows, tapping);
+            (self.read(normed, None, ahead)).expect("nothing is on its way")
         };
         let fed = u32::try_from(tokens.len()).expect("passes fit in u32");
         sequence.next = Position(sequence.next.0 + fed);
-        x
+        read
     }
 }
 
@@ -2914,6 +2952,33 @@ fn first_alone(tokens: usize, stride: usize) -> Vec<f32> {
         .step_by(stride)
         .for_each(|weight| *weight = 1.0);
     weights
+}
+
+/// What the head reads of a pass, on its way to the host, as are the logits it gives on the GPU.
+struct Queued<'g> {
+    normed: Download<'g, f32>,
+    logits: Option<Download<'g, f32>>,
+}
+
+/// What the head reads of a pass and gives for it.
+#[derive(Debug, Default)]
+struct Read {
+    /// Rows collapsed and normalized.
+    normed: Vec<f32>,
+    /// Their logits, once every token of the prompt is run.
+    logits: Vec<f32>,
+}
+
+impl Read {
+    /// Puts the rows of the pass after behind its own.
+    fn append(&mut self, after: Read) {
+        if self.normed.is_empty() {
+            *self = after;
+        } else {
+            self.normed.extend(after.normed);
+            self.logits.extend(after.logits);
+        }
+    }
 }
 
 /// The tokens of a forward whose logits it gives.
