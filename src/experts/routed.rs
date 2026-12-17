@@ -2,18 +2,20 @@
 
 use crate::experts::{Copies, Expert, ExpertId, Picks};
 use crate::gpu::{Bytes, CopyMemory, Gpu, GpuError, GpuMatrix, SPAN_ALIGN};
-use crate::matrix::{Matrix, Resident};
+use crate::matrix::{Matrix, Space};
 use crate::weights::Weights;
+use std::ops::Range;
 use std::ptr;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// The home of an expert that memory does not hold.
 const NOWHERE: usize = usize::MAX;
 
-/// An expert's place in memory, which another expert of the layer may take over.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Home(usize);
+/// An expert's place in memory, by its index among those of every layer's experts, which any other
+/// expert that it holds may take over.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Home(pub(super) usize);
 
 /// A layer's routed experts: the memory that holds them, and how often each was picked.
 #[derive(Debug)]
@@ -22,9 +24,9 @@ pub struct Routed<'a> {
     file: Vec<[Matrix<'a>; 3]>,
     /// What each expert's activations are clamped to, when positive.
     limits: Vec<f32>,
-    /// The places the load read experts into, each at the index of the expert it read there.
-    places: Vec<OnceLock<[Resident; 3]>>,
-    /// Which of `places` holds each expert, or [`NOWHERE`].
+    /// The places in memory of every layer's experts, once they are read.
+    spaces: OnceLock<Arc<[Space]>>,
+    /// Which of `spaces` holds each expert, or [`NOWHERE`].
     homes: Vec<AtomicUsize>,
     /// Each expert's picks since they were last taken.
     picked: Vec<AtomicU32>,
@@ -46,7 +48,7 @@ impl<'a> Routed<'a> {
         Self {
             file: experts.iter().map(matrices).collect(),
             limits: experts.iter().map(|expert| expert.limit).collect(),
-            places: experts.iter().map(|_| OnceLock::new()).collect(),
+            spaces: OnceLock::new(),
             homes: experts.iter().map(|_| AtomicUsize::new(NOWHERE)).collect(),
             picked: experts.iter().map(|_| AtomicU32::new(0)).collect(),
             taken: experts.iter().map(|_| AtomicU64::new(0)).collect(),
@@ -82,25 +84,24 @@ impl<'a> Routed<'a> {
         self.limits[id.0]
     }
 
-    /// Holds expert `id`, read into `place`, in memory.
+    /// Has the experts lie in `spaces`, which hold those of every layer.
     ///
     /// # Panics
     ///
-    /// When it was read into memory before.
-    pub(super) fn hold(&self, id: ExpertId, place: [Resident; 3]) {
-        let set = self.places[id.0].set(place);
-        assert!(set.is_ok(), "an expert read into memory once");
-        self.settle(id, Home(id.0));
+    /// When they lie in others already.
+    pub(super) fn lie_in(&self, spaces: Arc<[Space]>) {
+        let set = self.spaces.set(spaces);
+        assert!(set.is_ok(), "experts read into memory once");
     }
 
     /// Expert `id`'s place in memory, when memory holds it.
-    pub(super) fn residents(&self, id: ExpertId) -> Option<&[Resident; 3]> {
-        (self.places.get(self.homes[id.0].load(Ordering::Acquire)))?.get()
+    pub(super) fn space(&self, id: ExpertId) -> Option<&Space> {
+        (self.spaces.get()?).get(self.homes[id.0].load(Ordering::Acquire))
     }
 
     /// Expert `id`'s gate, up and down matrices in memory, when it holds them.
     pub(super) fn in_memory(&self, id: ExpertId) -> Option<[Matrix<'_>; 3]> {
-        (self.residents(id)).map(|place| place.each_ref().map(Resident::matrix))
+        Some(self.space(id)?.matrices(&self.file[id.0]))
     }
 
     /// The expert of the GPU's `matrices`, a copy of expert `id`.
@@ -135,12 +136,17 @@ impl<'a> Routed<'a> {
         Ok(self.copy(gpu, id, [gate?, up?, down?]))
     }
 
-    /// Queues `copy`, of another expert of the layer on `gpu`, over the place of expert `from`,
-    /// which memory holds no longer; gives that place, for [`Routed::settle`] once the copy is done.
+    /// Gives up expert `id`'s place in memory, which holds the expert no longer.
+    pub(super) fn leave(&self, id: ExpertId) -> Home {
+        Home(self.homes[id.0].swap(NOWHERE, Ordering::AcqRel))
+    }
+
+    /// Queues `copy`, expert `id` on `gpu`, over what lies in `home`, for [`Routed::settle`] once the
+    /// copy is done.
     ///
     /// # Safety
     ///
-    /// Nothing reads `from`'s place any more, and `copy` stays as it is until the GPU is done.
+    /// Nothing reads what lies in `home` any more, and `copy` stays as it is until the GPU is done.
     ///
     /// # Errors
     ///
@@ -148,27 +154,27 @@ impl<'a> Routed<'a> {
     ///
     /// # Panics
     ///
-    /// When memory does not hold `from`, `copy` is not on `gpu`, or their matrices differ in size.
+    /// When `home` is no place or holds fewer bytes than the expert takes, or `copy` is not on `gpu`.
     pub(super) unsafe fn copy_home(
         &self,
         gpu: &Gpu,
         copy: &Expert,
-        from: ExpertId,
-    ) -> Result<Home, GpuError> {
-        let home = self.homes[from.0].swap(NOWHERE, Ordering::AcqRel);
-        let place = self.places.get(home).and_then(OnceLock::get);
-        let place = place.expect("an expert in memory");
+        id: ExpertId,
+        home: &Home,
+    ) -> Result<(), GpuError> {
+        let space = self.spaces.get().and_then(|spaces| spaces.get(home.0));
+        let places = space.expect("a place in memory").matrices(&self.file[id.0]);
         let matrices = copy.matrices_on(gpu).expect("a copy on the GPU");
-        for (matrix, place) in matrices.into_iter().zip(place) {
+        for (matrix, place) in matrices.into_iter().zip(places) {
             // SAFETY: the place is no expert's until it is settled, and the caller keeps the rest.
-            unsafe { gpu.copy_back(matrix, place.matrix().bytes()) }?;
+            unsafe { gpu.copy_back(matrix, place.bytes()) }?;
         }
-        Ok(Home(home))
+        Ok(())
     }
 
     /// Makes `home`, which holds expert `id`'s matrices by now, its place in memory.
-    pub(super) fn settle(&self, id: ExpertId, home: Home) {
-        self.homes[id.0].store(home.0, Ordering::Release);
+    pub(super) fn settle(&self, id: ExpertId, Home(home): Home) {
+        self.homes[id.0].store(home, Ordering::Release);
     }
 
     /// Counts `picks` more picks of expert `id`.
@@ -217,31 +223,40 @@ pub(super) fn copy_layers<'g>(
     layers: &[(&Routed, Vec<ExpertId>)],
     memory: &mut CopyMemory,
 ) -> Result<Vec<Copies<'g>>, GpuError> {
-    let mut residents: Vec<(usize, ExpertId, usize, &Resident)> = Vec::new();
+    let mut held: Vec<Part> = Vec::new();
     for (layer, (routed, ids)) in layers.iter().enumerate() {
         for &id in ids {
-            let place = routed.residents(id).into_iter().flatten().enumerate();
-            residents.extend(place.map(|(m, resident)| (layer, id, m, resident)));
+            let (Some(space), Some(matrices)) = (routed.space(id), routed.in_memory(id)) else {
+                continue;
+            };
+            let (region, mut end) = space.in_region();
+            held.extend(matrices.into_iter().enumerate().map(|(m, matrix)| {
+                let start = end;
+                end += matrix.bytes().len();
+                Part {
+                    of: ((layer, id), m),
+                    matrix,
+                    region,
+                    at: start..end,
+                }
+            }));
         }
     }
-    let region = |r: &Resident| r.in_region().0.as_ptr();
-    residents.sort_by_key(|(.., r)| (region(r), r.in_region().1));
+    held.sort_by_key(|held| (held.region.as_ptr(), held.at.start));
     let mut copies: Vec<Copies> = (layers.iter())
         .map(|(routed, _)| Copies::none(routed.count()))
         .collect();
-    if residents.is_empty() {
+    if held.is_empty() {
         return Ok(copies);
     }
-    let matrices: Vec<Matrix> = residents.iter().map(|(.., r)| r.matrix()).collect();
+    let matrices: Vec<Matrix> = held.iter().map(|held| held.matrix).collect();
     // SAFETY: the experts' memory is the model's, which outlives the copies, and stays theirs while
     // they are on their way.
-    let on_card = unsafe { gpu.copy_within(&runs(&residents), &matrices, memory) }?;
-    let mut parts: Vec<_> = (residents.iter().zip(on_card))
-        .map(|(&(layer, id, m, _), copy)| ((layer, id), m, copy))
-        .collect();
-    parts.sort_by_key(|&(expert, m, _)| (expert, m));
+    let on_card = unsafe { gpu.copy_within(&runs(&held), &matrices, memory) }?;
+    let mut parts: Vec<_> = (held.iter().map(|part| part.of).zip(on_card)).collect();
+    parts.sort_by_key(|&(of, _)| of);
     let mut parts = parts.into_iter();
-    while let (Some((expert, _, gate)), Some((.., up)), Some((.., down))) =
+    while let (Some(((expert, _), gate)), Some((_, up)), Some((_, down))) =
         (parts.next(), parts.next(), parts.next())
     {
         let (layer, id) = expert;
@@ -251,19 +266,25 @@ pub(super) fn copy_layers<'g>(
     Ok(copies)
 }
 
-/// The runs of memory the matrices of `residents`, in their order there, lie back to back in: each
-/// goes over in one copy.
-fn runs<'r>(residents: &[(usize, ExpertId, usize, &'r Resident)]) -> Vec<&'r [u8]> {
-    let mut runs: Vec<(&[u8], usize, usize)> = Vec::new();
-    for (.., resident) in residents {
-        let (bytes, at) = resident.in_region();
-        let end = at + resident.matrix().bytes().len();
+/// One of the matrices of an expert of a layer, by its index among them, and where in memory it lies.
+struct Part<'r> {
+    of: ((usize, ExpertId), usize),
+    matrix: Matrix<'r>,
+    region: &'r [u8],
+    at: Range<usize>,
+}
+
+/// The runs of memory the matrices of `held`, in their order there, lie back to back in: each goes
+/// over in one copy.
+fn runs<'r>(held: &[Part<'r>]) -> Vec<&'r [u8]> {
+    let mut runs: Vec<(&[u8], Range<usize>)> = Vec::new();
+    for Part { region, at, .. } in held {
         match runs.last_mut() {
-            Some((region, _, last)) if ptr::eq(*region, bytes) && *last == at => *last = end,
-            _ => runs.push((bytes, at, end)),
+            Some((last, run)) if ptr::eq(*last, *region) && run.end == at.start => run.end = at.end,
+            _ => runs.push((region, at.clone())),
         }
     }
     (runs.into_iter())
-        .map(|(region, start, end)| &region[start..end])
+        .map(|(region, run)| &region[run])
         .collect()
 }

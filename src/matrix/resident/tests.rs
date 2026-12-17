@@ -1,4 +1,4 @@
-use super::{Region, copied};
+use super::{Region, Space, copied};
 use crate::gguf::GgmlType;
 use crate::matrix::Matrix;
 use proptest::collection::vec;
@@ -52,6 +52,46 @@ proptest! {
         }
         prop_assert!(resident.windows(2).all(|pair| Arc::ptr_eq(&pair[0].memory, &pair[1].memory)));
     }
+}
+
+/// `Q8_0` matrices of as many rows as `rows` says, 32 values wide, in `bytes`.
+fn blocks<const N: usize>(rows: [usize; N], bytes: &[u8]) -> [Matrix<'_>; N] {
+    let mut rest = bytes;
+    rows.map(|rows| {
+        let (bytes, after) = rest.split_at(rows * BLOCK);
+        rest = after;
+        Matrix::new(GgmlType::Q8_0, &[32, rows as u64], bytes).unwrap()
+    })
+}
+
+/// Matrices of other shapes lie back to back from the start of the space that others fill, beside
+/// what is read in before and after them.
+#[test]
+fn a_space_holds_matrices_of_any_shapes_that_fit() {
+    let bytes: Vec<u8> = (0..8 * BLOCK)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    let [_, gate, up, down, _] =
+        <[_; 5]>::try_from(copied(&blocks([1, 2, 3, 1, 1], &bytes))).unwrap();
+    let space = Space::of(&[gate, up, down]);
+    assert_eq!(space.size().0, 6 * BLOCK);
+    assert_eq!(space.in_region().1, BLOCK);
+    for rows in [[2, 3, 1], [1, 1, 4], [1, 1, 1]] {
+        let want = blocks(rows, &bytes[BLOCK..]);
+        for (matrix, want) in space.matrices(&want).iter().zip(&want) {
+            assert_eq!(matrix.rows(), want.rows());
+            assert_eq!(matrix.bytes(), want.bytes());
+        }
+    }
+}
+
+/// A space refuses matrices that take more than its bytes.
+#[test]
+#[should_panic(expected = "matrices the space holds")]
+fn a_space_holds_no_more_than_its_bytes() {
+    let bytes = [0; 5 * BLOCK];
+    let space = Space::of(&<[_; 2]>::try_from(copied(&blocks([1, 2], &bytes))).unwrap());
+    let _ = space.matrices(&blocks([2, 2], &bytes));
 }
 
 #[test]

@@ -53,20 +53,21 @@ pub(super) fn cards() -> impl Iterator<Item = [&'static Gpu; 2]> {
     firsts.iter().zip(seconds).map(|(a, b)| [a, b])
 }
 
-/// The file of a layer of [`EXPERTS`] experts and a shared one, `dim` wide, drawn from `seed` small
+/// The file of a layer of `experts` experts and a shared one, `dim` wide, drawn from `seed` small
 /// enough for a few layers' sums: expert `e`'s gate, up and down of the types `kinds(e)` gives, the
-/// shared expert's those of `kinds(EXPERTS)`, each tensor passed through `map`.
-pub(super) fn drawn_as(
+/// shared expert's those of `kinds(experts)`, each tensor passed through `map`.
+fn drawn_with(
+    experts: usize,
     seed: u64,
     dim: usize,
     kinds: impl Fn(usize) -> [GgmlType; 3],
     map: fn(&Spec) -> Spec,
 ) -> &'static Gguf {
     let mut rng = StdRng::seed_from_u64(seed);
-    let scores = (0..EXPERTS * dim).flat_map(|_| rng.random_range(-0.1_f32..0.1).to_le_bytes());
-    let dims = [dim as u64, EXPERTS as u64];
+    let scores = (0..experts * dim).flat_map(|_| rng.random_range(-0.1_f32..0.1).to_le_bytes());
+    let dims = [dim as u64, experts as u64];
     let mut tensors = vec![spec("router", GgmlType::F32, &dims, scores.collect())];
-    for e in 0..=EXPERTS {
+    for e in 0..=experts {
         let shapes = [(HIDDEN, dim), (HIDDEN, dim), (dim, HIDDEN)];
         for (m, (kind, (rows, cols))) in kinds(e).into_iter().zip(shapes).enumerate() {
             let bytes = drawn_within(0.01, kind, rows, cols, &mut rng);
@@ -75,6 +76,21 @@ pub(super) fn drawn_as(
         }
     }
     Box::leak(Box::new(model(&[], &tensors)))
+}
+
+/// [`drawn_with`] for [`EXPERTS`] experts.
+pub(super) fn drawn_as(
+    seed: u64,
+    dim: usize,
+    kinds: impl Fn(usize) -> [GgmlType; 3],
+    map: fn(&Spec) -> Spec,
+) -> &'static Gguf {
+    drawn_with(EXPERTS, seed, dim, kinds, map)
+}
+
+/// [`drawn_with`] for `experts` experts of one type.
+pub(super) fn drawn_alike(experts: usize, seed: u64, dim: usize, kind: GgmlType) -> &'static Gguf {
+    drawn_with(experts, seed, dim, |_| [kind; 3], Spec::clone)
 }
 
 /// [`drawn_as`] with the tensors as they are.
@@ -111,13 +127,15 @@ pub(super) fn layer_in(gguf: &Gguf, used: usize, limit: f32) -> Moe<'_> {
         scale: 1.5,
         normalize: true,
     };
-    let router = Router::new(weights("router"), vec![0.0; EXPERTS], picking);
+    let router = weights("router");
+    let count = router.rows();
+    let router = Router::new(router, vec![0.0; count], picking);
     let expert = |e: usize| {
         let [gate, up, down] = [0, 1, 2].map(|m| weights(&format!("{e}.{m}")));
         Expert::new(gate, up, down, limit)
     };
-    let experts: Vec<Expert> = (0..EXPERTS).map(expert).collect();
-    Moe::new(router, &experts, Some(expert(EXPERTS)))
+    let experts: Vec<Expert> = (0..count).map(expert).collect();
+    Moe::new(router, &experts, Some(expert(count)))
 }
 
 /// Copies on `gpu` of the experts of `moe` that `there` names.

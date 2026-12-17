@@ -854,6 +854,39 @@ fn experts_move_with_the_text_and_passes_give_the_references_logits() {
     }
 }
 
+/// On each architecture, without a profile, one GPU or two start with the last layers whole, and
+/// memory holds two of the experts there too: after a text, the hottest experts lie on the first GPU,
+/// whichever layers they are of.
+#[test]
+fn the_hottest_experts_take_the_places_of_layers_that_started_whole() {
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    let (layers, experts) = (config.layers.len(), config.moe.experts);
+    let reference = Reference::open("model.gguf");
+    let (tokens, want) = (tokens(&reference), reference.floats("model.logits"));
+    // A token's experts fill a GPU.
+    let room = config.moe.used * layers;
+    for own in own_of_each_architecture() {
+        let gpus = [Gpu::new(own.ordinal()).unwrap(), own];
+        for count in [1, 2] {
+            let settings = Settings {
+                card: room_for(&config, room),
+                ram: Some(Bytes(2 * expert_bytes(&config))),
+                ..Settings::default()
+            };
+            let model = among(&tiny, &gpus[..count], STEP_TOKENS, settings);
+            let at_start = model.places().for_good();
+            let whole = vec![PlaceId(0); experts];
+            assert_eq!(at_start[layers - 1], whole);
+            let text = || drop(logits(&model, &tokens[..1], &[1]));
+            let lie = model.places().follow(text);
+            assert_ne!(lie[layers - 1], whole, "{count} GPUs");
+            let got = logits(&model, &tokens, &[1; TOKENS]);
+            assert_close(&got, &want, 4e-6, &format!("{count} GPUs"));
+        }
+    }
+}
+
 /// The tiny model's config, read once.
 static TINY: LazyLock<Config> = LazyLock::new(|| Reference::open("tiny.gguf").config());
 

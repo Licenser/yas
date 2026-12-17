@@ -4,7 +4,7 @@ mod resident;
 #[cfg(test)]
 mod tests;
 
-pub use resident::{Region, Resident};
+pub use resident::{Region, Resident, Space};
 
 use crate::gguf::GgmlType;
 use crate::host;

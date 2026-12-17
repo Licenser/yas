@@ -1,5 +1,7 @@
 use super::{FEW, FIRST_IDS, Model, PASS, Sequence};
 use crate::drafting::{Drafting, Verify};
+use crate::experts::PlaceId;
+use crate::experts::limits::PREFETCH_TOKENS;
 use crate::experts::places::{Places, Settings};
 use crate::fixture::assert_close;
 use crate::gguf::Gguf;
@@ -236,6 +238,37 @@ fn experts_follow_the_text() {
                 .iter()
                 .all(|layer| (layer.iter().sum::<f64>() - 1.0).abs() < 1e-9)
         );
+    }
+}
+
+/// On each architecture, without a profile, one GPU or two start with the last layers whole, and
+/// memory holds two of the experts there too: after a text, the hottest experts lie on the first GPU,
+/// whichever layers they are of, and the next hottest on the second.
+#[test]
+fn the_hottest_experts_take_the_places_of_layers_that_started_whole() {
+    let (gguf, tokens) = (tiny(FLOATS, VOCAB), text(TOKENS));
+    for gpu in own_of_each_architecture() {
+        let gpus = [Gpu::new(gpu.ordinal()).unwrap(), gpu];
+        for count in [1, 2] {
+            let model = among(&gguf, &gpus[..count], EXPERTS + 1, 2);
+            let at_start = model.places().for_good();
+            assert_eq!(at_start[2], [PlaceId(0); EXPERTS]);
+            let want = each(&model, &tokens, &[TOKENS]);
+            let lie = model.places().follow(|| {
+                // The prompt is so long that it takes the memory lent to the experts back.
+                let mut sequence = model.sequence();
+                for tokens in [PREFETCH_TOKENS, 1, 1, 1] {
+                    let tokens = vec![id(0); tokens];
+                    model.forward(&tokens, &mut sequence).unwrap();
+                    for gpu in &gpus {
+                        gpu.synchronize().unwrap();
+                    }
+                }
+            });
+            assert_ne!(lie[2], [PlaceId(0); EXPERTS], "{count} GPUs");
+            let got = each(&model, &tokens, &[TOKENS]);
+            assert_close(&got, &want, HALVES, &format!("{count} GPUs"));
+        }
     }
 }
 

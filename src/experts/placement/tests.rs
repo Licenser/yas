@@ -134,3 +134,21 @@ proptest! {
         prop_assert_eq!(given(Some(Bytes(free))), wanted.min(left / 2));
     }
 }
+
+/// Memory holds the coldest of every size of a card's experts, as long as the bytes given last, so
+/// that experts of each size find a place there.
+#[test]
+fn experts_of_each_size_on_a_card_are_in_memory_too() {
+    let sizes = [1, 1, 2, 2, 3, 1, 1, 1];
+    for (ram, held) in [
+        (3, vec![6, 7]),
+        (9, vec![3, 6, 7]),
+        (18, vec![3, 4, 6, 7]),
+        (21, vec![3, 4, 5, 6, 7]),
+    ] {
+        let seats = seated(&sizes, &[(35, 0)], ram);
+        assert_eq!(places(&seats, 1), [0, 0, 0, 0, 0, 0, 0, 1]);
+        let both: Vec<usize> = (0..8).filter(|&i| seats[i].memory).collect();
+        assert_eq!(both, held, "{ram} MiB");
+    }
+}

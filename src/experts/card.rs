@@ -179,6 +179,11 @@ impl<'a> Card<'a> {
         (self.kept[row][id.0].as_ref()).is_some_and(|kept| kept.lasts && !kept.arriving)
     }
 
+    /// The size of the slot that holds `expert`, if one does.
+    pub(super) fn size_of(&self, (row, id): Owner) -> Option<Bytes> {
+        Some(self.kept[row][id.0].as_ref()?.slot.size())
+    }
+
     /// Holds `copy` of `expert` in `slot`, in use at once.
     pub(super) fn put(&mut self, (row, id): Owner, slot: Slot, copy: Expert<'a>) {
         self.kept[row][id.0] = Some(Kept {
@@ -225,6 +230,11 @@ impl<'a> Card<'a> {
         };
         let (heat, expert, _) = list.take(sizes, listed)?;
         Some((heat, expert))
+    }
+
+    /// The copies listed as of experts that memory holds too, each at least once.
+    pub(super) fn backed(&self) -> impl Iterator<Item = Owner> {
+        (self.backed.0.values().flatten()).map(|&(_, expert)| expert)
     }
 
     /// Whether a copy in use in a slot of `size` or more is listed as colder than `heat`.

@@ -9,6 +9,7 @@ use crate::gpu::{Bytes, Gpu, GpuError, Slot};
 use crate::host;
 use crate::matrix::Matrix;
 use crate::weights::plan::{Plan, Planned};
+use std::collections::BTreeMap;
 
 /// Bytes of host memory locked for the GPUs to a byte of the page tables each GPU keeps of it: an
 /// 8-byte entry a page.
@@ -101,7 +102,8 @@ pub(super) fn tell_less(seats: &[Seat], given: Bytes, most: Option<Bytes>) {
 /// first card whose room has the bytes left for it, beside the page tables of what stays in memory;
 /// the rest in memory, which holds `in_memory` bytes besides. The hottest that a card's lent bytes
 /// take in stay in memory and go on a later card last. Where experts lie past the first card, memory
-/// holds each card's coldest too, up to `ram` bytes in all, so that hotter ones may take their slots.
+/// holds each card's coldest too, up to `ram` bytes in all and of each size in turn, so that hotter
+/// ones may take their slots, and others of their size their places in memory.
 pub(super) fn seats(
     order: &[Owner],
     sizes: impl Fn(Owner) -> [Bytes; 3],
@@ -144,13 +146,20 @@ pub(super) fn seats(
     if seats.iter().any(|seat| seat.card != Some(0)) {
         for card in 0..rooms.len() {
             let mut ram = ram.0 / rooms.len();
-            for (i, seat) in seats.iter_mut().enumerate().rev() {
+            let mut coldest: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+            for (i, seat) in seats.iter().enumerate() {
                 if seat.card == Some(card) && !seat.memory {
-                    let Some(rest) = ram.checked_sub(bytes(i)) else {
-                        break;
-                    };
-                    (ram, seat.memory) = (rest, true);
+                    coldest.entry(bytes(i)).or_default().push(i);
                 }
+            }
+            while !coldest.is_empty() {
+                coldest.retain(|&bytes, experts| {
+                    let next = experts.pop().zip(ram.checked_sub(bytes));
+                    next.is_some_and(|(i, rest)| {
+                        (ram, seats[i].memory) = (rest, true);
+                        true
+                    })
+                });
             }
         }
     }

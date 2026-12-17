@@ -1,15 +1,18 @@
 use super::{Blocks, Lending, Places, Settings};
 use crate::experts::fixture::{
-    EXPERTS, Laid, MEMORY, both, cards, drawn, layer_in, on, read_dense, wait_for_copies,
+    EXPERTS, Laid, MEMORY, both, cards, drawn, drawn_alike, layer_in, on, read_dense,
+    wait_for_copies,
 };
 use crate::experts::profile::Profile;
-use crate::experts::{ExpertId, Owner, PlaceId, STEP_TOKENS};
+use crate::experts::{ExpertId, Moe, Owner, PlaceId, STEP_TOKENS};
 use crate::gguf::{GgmlType, Gguf};
 use crate::gpu::{Bytes, Gpu, Slot};
 use crate::weights::plan::Plan;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
+use std::collections::BTreeSet;
 use std::iter;
+use std::sync::Arc;
 
 /// The width of the layers' tokens.
 const DIM: usize = 256;
@@ -63,6 +66,45 @@ fn loaded<'a>(
         ..Settings::default()
     };
     Laid::placed(file, layer_in(file, 2, 0.0), cards, settings, LONG)
+}
+
+/// The layers of `files`, each a network of its own, whose experts lie together among `cards`, the
+/// first of which runs the layers.
+fn together<'a>(
+    files: &[&'a Gguf],
+    cards: &[&'a Gpu],
+    settings: Settings,
+) -> (Arc<Places<'a>>, Vec<Moe<'a>>) {
+    let places = Places::new(cards.iter().copied(), settings).unwrap();
+    let join = |(row, file): (usize, &&'a Gguf)| {
+        let mut layer = layer_in(file, 2, 0.0);
+        places.join(file, row, &mut layer);
+        read_dense(&mut layer, Some(cards[0]));
+        layer
+    };
+    let layers = files.iter().enumerate().map(join).collect();
+    let blocks = Blocks {
+        gpu: cards[0],
+        pass: 8,
+        room: Bytes(0),
+        unused: Bytes(0),
+    };
+    let last = files[files.len() - 1];
+    let mut plan = Plan::new(last);
+    let placing = places.place(last, &mut plan, Some(blocks)).unwrap();
+    let mut read = plan.read().unwrap();
+    places.settle(placing, &mut read).unwrap();
+    (places, layers)
+}
+
+/// The outputs of `layer`, of row `row` in `places`, for the tokens of `x` in one pass.
+fn run(places: &Places<'static>, row: usize, layer: &Moe<'static>, x: &[f32]) -> Vec<f32> {
+    let gpu = places.first();
+    let mut held = places.pass(gpu, row..row + 1, x.len() / DIM, None).unwrap();
+    let mut out = vec![0.0; x.len()];
+    held.apply(layer, x, &mut out).unwrap();
+    held.end().unwrap();
+    out
 }
 
 /// Every expert lies somewhere: on a card, or else in memory.
@@ -246,22 +288,7 @@ fn networks_share_the_places_by_one_order_of_heat() {
             card: room(files[0], EXPERTS),
             ..Settings::default()
         };
-        let places = Places::new([gpu], settings).unwrap();
-        let mut layers = files.map(|file| layer_in(file, 2, 0.0));
-        for (row, (file, layer)) in files.into_iter().zip(&mut layers).enumerate() {
-            places.join(file, row, layer);
-            read_dense(layer, Some(gpu));
-        }
-        let blocks = Blocks {
-            gpu,
-            pass: 8,
-            room: Bytes(0),
-            unused: Bytes(0),
-        };
-        let mut plan = Plan::new(files[1]);
-        let placing = places.place(files[1], &mut plan, Some(blocks)).unwrap();
-        let mut read = plan.read().unwrap();
-        places.settle(placing, &mut read).unwrap();
+        let (places, layers) = together(&files, &[gpu], settings);
         let lies = |row: usize, id: usize| PlaceId((row + id) % 2);
         let want = [0, 1].map(|row| (0..EXPERTS).map(|id| lies(row, id)).collect::<Vec<_>>());
         assert_eq!(places.places(), want);
@@ -273,10 +300,7 @@ fn networks_share_the_places_by_one_order_of_heat() {
                 Settings::default(),
                 |_| MEMORY,
             );
-            let mut held = places.pass(Some(gpu), row..row + 1, 40, None).unwrap();
-            let mut out = vec![0.0; x.len()];
-            held.apply(layer, &x, &mut out).unwrap();
-            held.end().unwrap();
+            let out = run(&places, row, layer, &x);
             assert_near(&out, &host.run(&x), &format!("network {row}"));
         }
     }
@@ -350,6 +374,86 @@ fn long_passes_copy_ahead_what_the_link_has_time_for() {
             let size = streaming.ahead[0].size();
             let next = streaming.next.unwrap().min(size);
             assert_eq!(next, if link > host { Bytes(0) } else { size });
+        }
+    }
+}
+
+/// On each architecture, every expert on a card makes way for those a text picks, whichever layers
+/// they are of and wherever these lie: layers of other counts and sizes start whole on one card or
+/// two, and beside them memory holds one expert of each size, or of each card.
+#[test]
+fn experts_of_any_layer_make_way_for_those_of_any_other() {
+    let mut rng = StdRng::seed_from_u64(60);
+    let small = |experts, seed| drawn_alike(experts, seed, DIM, GgmlType::IQ1_M);
+    let (first, last) = (small(8, 61), small(6, 62));
+    let (large, middle) = (drawn_alike(5, 63, DIM, GgmlType::Q8_0), small(5, 64));
+    let bytes = |file| (layer_in(file, 2, 0.0).routed.sizes(ExpertId(0))).map(|size| size.0);
+    let bytes = |file| bytes(file).iter().sum::<usize>();
+    let cases = [
+        (
+            [first, large, last],
+            1,
+            Bytes(room(last, 6).0 + 5 * span(large).0),
+            bytes(first) + bytes(large),
+            [vec![2; 8], vec![0; 5], vec![0; 6]],
+            [0, 2, 1],
+        ),
+        (
+            [first, middle, last],
+            2,
+            room(last, 6),
+            2 * bytes(first),
+            [[vec![2; 7], vec![1]].concat(), vec![1; 5], vec![0; 6]],
+            [1, 0, 2],
+        ),
+    ];
+    for (files, count, card, ram, lie, texts) in cases {
+        let host = files.map(|file| {
+            let layer = layer_in(file, 2, 0.0);
+            Laid::new(file, layer, [], Settings::default(), |_| MEMORY)
+        });
+        // Four tokens of each layer that pick more experts than memory has places to spare.
+        let texts = texts.map(|row| {
+            let text = iter::repeat_with(|| tokens(4, &mut rng)).find_map(|x| {
+                let routes = host[row].moe.router.route(&x);
+                let picks: BTreeSet<usize> = (routes.iter().flatten())
+                    .map(|choice| choice.expert.0)
+                    .collect();
+                (4..=5).contains(&picks.len()).then_some((x, picks))
+            });
+            let (x, picks) = text.unwrap();
+            (row, host[row].run(&x), x, picks)
+        });
+        for cards in cards() {
+            let settings = Settings {
+                card,
+                ram: Some(Bytes(ram)),
+                ..Settings::default()
+            };
+            let (places, layers) = together(&files, &cards[..count], settings);
+            let on = |place| if place == count { 2 } else { place };
+            let at_start = places.for_good().into_iter();
+            let at_start = at_start.map(|row| row.iter().map(|place| on(place.0)).collect());
+            assert_eq!(at_start.collect::<Vec<Vec<_>>>(), lie);
+            for (row, want, x, picks) in &texts {
+                for pass in 0.. {
+                    let lie = places.for_good();
+                    assert!(pass < 50, "{picks:?} of layer {row} in {lie:?}");
+                    assert_near(&run(&places, *row, &layers[*row], x), want, "a pass");
+                    if picks.iter().all(|&id| lie[*row][id] == PlaceId(0)) {
+                        break;
+                    }
+                    for gpu in &cards[..count] {
+                        wait_for_copies(gpu);
+                    }
+                }
+                let homes = layers.iter().zip(places.for_good());
+                for (layer, lie) in homes {
+                    let memory = |id| layer.routed.in_memory(ExpertId(id)).is_some();
+                    let there = |(id, place): (usize, &PlaceId)| place.0 < count || memory(id);
+                    assert!(lie.iter().enumerate().all(there), "an expert lost");
+                }
+            }
         }
     }
 }

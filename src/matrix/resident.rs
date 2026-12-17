@@ -4,10 +4,11 @@
 mod tests;
 
 use super::{Layout, Matrix};
-use crate::gpu::Locked;
+use crate::gpu::{Bytes, Locked};
 use crate::host;
 use crate::probes;
 use memmap2::{Mmap, MmapMut};
+use std::ops::Range;
 use std::sync::{Arc, Once};
 use std::{fmt, io};
 
@@ -34,27 +35,90 @@ impl Resident {
         copied(&[matrix]).remove(0)
     }
 
-    /// The bytes of the region it shares with the matrices read in with it, and where its own
-    /// start there.
-    #[must_use]
-    pub fn in_region(&self) -> (&[u8], usize) {
-        (&self.memory.bytes, self.at)
-    }
-
     /// The matrix, its rows read from memory.
     #[must_use]
     pub fn matrix(&self) -> Matrix<'_> {
-        let end = self.at + self.layout.rows * self.layout.row_bytes;
         Matrix {
             layout: self.layout,
-            bytes: &self.memory.bytes[self.at..end],
+            bytes: &self.memory.bytes[self.at()],
         }
+    }
+
+    /// Where its bytes lie in the region.
+    fn at(&self) -> Range<usize> {
+        self.at..self.at + self.layout.rows * self.layout.row_bytes
     }
 }
 
 impl fmt::Debug for Resident {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("Resident").field(&self.matrix()).finish()
+    }
+}
+
+/// A range of the memory of matrices read in, for matrices back to back, which others may take over.
+#[derive(Clone)]
+pub struct Space {
+    memory: Arc<Memory>,
+    at: Range<usize>,
+}
+
+impl Space {
+    /// The space `matrices` fill, which lie back to back in one region.
+    ///
+    /// # Panics
+    ///
+    /// When they lie apart.
+    #[must_use]
+    pub fn of<const N: usize>(matrices: &[Resident; N]) -> Self {
+        let (memory, start) = (&matrices[0].memory, matrices[0].at);
+        let end = matrices.iter().fold(start, |end, matrix| {
+            let follows = Arc::ptr_eq(&matrix.memory, memory) && matrix.at == end;
+            assert!(follows, "matrices back to back");
+            matrix.at().end
+        });
+        Self {
+            memory: Arc::clone(memory),
+            at: start..end,
+        }
+    }
+
+    /// The bytes matrices in it may take.
+    #[must_use]
+    pub fn size(&self) -> Bytes {
+        Bytes(self.at.len())
+    }
+
+    /// Matrices like those of `like` in it, back to back from its start, of the bytes that lie there.
+    ///
+    /// # Panics
+    ///
+    /// When they take more bytes than it has.
+    #[must_use]
+    pub fn matrices<const N: usize>(&self, like: &[Matrix<'_>; N]) -> [Matrix<'_>; N] {
+        let mut rest = &self.memory.bytes[self.at.clone()];
+        (like.each_ref()).map(|matrix| {
+            let (bytes, after) = rest
+                .split_at_checked(matrix.bytes.len())
+                .expect("matrices the space holds");
+            rest = after;
+            Matrix {
+                layout: matrix.layout,
+                bytes,
+            }
+        })
+    }
+
+    /// The bytes of the region it is part of, and where it starts there.
+    #[must_use]
+    pub fn in_region(&self) -> (&[u8], usize) {
+        (&self.memory.bytes, self.at.start)
+    }
+}
+
+impl fmt::Debug for Space {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        (f.debug_struct("Space").field("at", &self.at)).finish_non_exhaustive()
     }
 }
 

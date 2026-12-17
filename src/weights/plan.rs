@@ -26,6 +26,8 @@ use stream::{Place, Readers, Stream};
 pub struct Plan<'a> {
     gguf: &'a Gguf,
     slots: Vec<Slot<'a>>,
+    /// A GPU the memory is locked for, besides those that matrices are placed on.
+    locks: Option<&'a Gpu>,
 }
 
 /// A matrix of the model's files and the place it is read to.
@@ -74,7 +76,13 @@ impl<'a> Plan<'a> {
         Self {
             gguf,
             slots: Vec::new(),
+            locks: None,
         }
+    }
+
+    /// Has the memory locked for `gpu`, which is to copy matrices from it and to it.
+    pub fn lock_for(&mut self, gpu: &'a Gpu) {
+        self.locks = Some(gpu);
     }
 
     /// Places `matrix` in memory.
@@ -131,7 +139,7 @@ impl<'a> Plan<'a> {
 
     fn read_with(self, sizes: Sizes, readers: Readers) -> Result<Placed<'a>, ReadError> {
         let to_memory = self.in_memory();
-        let Self { gguf, slots } = self;
+        let Self { gguf, slots, locks } = self;
         let pieces = (slots.iter())
             .map(|slot| {
                 let bytes = slot.matrix().bytes();
@@ -171,7 +179,7 @@ impl<'a> Plan<'a> {
             .collect();
         Stream::new(paths, pieces, places, how, progress).run()?;
         gguf.copied(Bytes(copied.values().sum()));
-        let pinning = slots.iter().find_map(Slot::on_gpu);
+        let pinning = locks.or_else(|| slots.iter().find_map(Slot::on_gpu));
         let bytes = region.bytes_mut();
         let locked = (pinning.filter(|_| !bytes.is_empty()))
             .map(|gpu| {

@@ -115,21 +115,24 @@ fn matrices_outside_the_models_files_do_not_read() {
     assert!(matches!(error, ReadError::Outside), "{error}");
 }
 
-/// The weights read into memory are page-locked when a GPU takes part in the plan, so a GPU copies
-/// straight from them; without one they are left as they are.
+/// The weights read into memory are page-locked when a GPU takes part in the plan or the plan locks
+/// them for one, so a GPU copies straight from them; without one they are left as they are.
 #[test]
 fn weights_in_memory_are_locked_when_a_gpu_takes_part() {
     let tiny = Reference::open("tiny.gguf");
     let [memory, gpu] = ["output.weight", "blk.0.attn_q_a.weight"].map(|name| tiny.matrix(name));
-    for with_gpu in [false, true] {
+    for (takes_part, locks) in [(false, false), (true, false), (false, true)] {
         let mut plan = Plan::new(tiny.gguf());
         let planned = plan.memory(memory);
-        if with_gpu {
+        if takes_part {
             plan.gpu(&GPU, gpu).unwrap();
+        }
+        if locks {
+            plan.lock_for(&GPU);
         }
         let weights = plan.read().unwrap().take(planned);
         let bytes = weights.in_memory().unwrap().bytes();
-        assert_eq!(GPU.is_locked(bytes), with_gpu);
+        assert_eq!(GPU.is_locked(bytes), takes_part || locks);
     }
 }
 

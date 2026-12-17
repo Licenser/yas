@@ -193,11 +193,11 @@ pub fn read_in_done(bytes: usize) {
     probe!(yas, read_in_done, bytes);
 }
 
-/// Expert `back` of layer `layer`, kept on the GPU, goes back to memory, over the place there of
-/// expert `from` of its layer, which stays on the GPU.
+/// Expert `back` of layer `layer`, kept on a GPU, goes back to memory, over the place there of expert
+/// `from` of layer `from_layer`, which stays on a GPU.
 #[inline(always)]
-pub fn expert_back(layer: usize, back: usize, from: usize) {
-    probe!(yas, expert_back, layer, back, from);
+pub fn expert_back(layer: usize, back: usize, from_layer: usize, from: usize) {
+    probe!(yas, expert_back, layer, back, from_layer, from);
 }
 
 /// Expert `expert` of layer `layer` goes to the GPU, over the copy of expert `old` of layer

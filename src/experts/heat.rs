@@ -34,11 +34,14 @@ impl Eq for Heat {}
 
 impl Heat {
     /// That of an expert never picked, colder than any other.
-    pub(super) const NONE: Self = Self(f64::NEG_INFINITY);
+    pub(super) const NONE: Self = Self(f64::MIN);
+
+    /// That of a copy whose expert runs on a card before too, colder than any expert.
+    pub(super) const MOVED: Self = Self(f64::NEG_INFINITY);
 
     /// That of an expert that got `picks` of every token before the first.
     pub(super) fn steady(picks: f64) -> Self {
-        Self((picks * spread(f64::INFINITY)).log2())
+        Self((picks * spread(f64::INFINITY)).log2()).max(Self::NONE)
     }
 }
 
