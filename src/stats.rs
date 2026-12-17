@@ -3,6 +3,7 @@
 
 #[cfg(test)]
 pub(crate) mod fixture;
+pub(crate) mod scale;
 #[cfg(test)]
 mod tests;
 
@@ -12,6 +13,7 @@ use crate::gpu::{Bytes, Gpu, GpuError, Ordinal};
 use crate::model::Model;
 use crate::openai::FinishReason;
 use crate::tokens::TokenCount;
+use scale::Step;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs;
@@ -324,6 +326,8 @@ pub struct Row {
     /// Each expert's share of the layer's picks.
     #[serde(rename = "shares_ppm")]
     shares: Vec<PartsPerMillion>,
+    /// Each expert's step of the scale.
+    steps: Vec<Step>,
     /// Their share together.
     #[serde(rename = "share_ppm")]
     share: PartsPerMillion,
@@ -339,6 +343,8 @@ pub struct Experts {
     heat: Heat,
     /// What it can be taken from.
     heats: Vec<Heat>,
+    /// What each step of the heat's scale stands for, the coldest first.
+    scale: [&'static str; scale::NAMES.len()],
     /// The places, in their order.
     places: Vec<Section>,
     /// Each layer's experts in each place.
@@ -387,6 +393,9 @@ impl Placement {
                     shares: (held.iter())
                         .map(|(_, share)| PartsPerMillion::of(*share))
                         .collect(),
+                    steps: (held.iter())
+                        .map(|(_, share)| Step::of(*share, shares.len()))
+                        .collect(),
                     share: PartsPerMillion::of(share),
                 }
             };
@@ -407,6 +416,7 @@ impl Placement {
             heats: (self.profile.iter().map(|_| Heat::Profile))
                 .chain([Heat::Session])
                 .collect(),
+            scale: scale::NAMES,
             places: named.zip(counts).zip(sums).map(told).collect(),
             layers,
         }
@@ -614,6 +624,7 @@ impl Board {
                 version: told,
                 heat: Heat::Session,
                 heats: Vec::new(),
+                scale: scale::NAMES,
                 places: Vec::new(),
                 layers: Vec::new(),
             },

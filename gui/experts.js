@@ -14,10 +14,6 @@ const GAP = 18;
 const LEAST = 132;
 const THINNEST = 1;
 const WIDEST = 12;
-// The least share of its layer's picks, in parts of a million, from which an expert takes each
-// step of the scale; an expert without picks takes the step before them.
-const STEPS = [1, 300, 1000, 3000, 10000, 30000];
-const NAMES = ["no picks", "under 0.03%", "0.03–0.1%", "0.1–0.3%", "0.3–1%", "1–3%", "3% and up"];
 // What each heat is taken from, and the name of its button.
 const HEATS = { profile: "the placing profile", session: "this session's picks" };
 const BUTTONS = { profile: "Profile", session: "Session" };
@@ -28,7 +24,6 @@ const whole = (value) => value.toLocaleString("en");
 // section's to a tenth.
 const percent = (ppm) => `${(ppm / 1e4).toLocaleString("en", { maximumSignificantDigits: 3 })}%`;
 const tenths = (ppm) => `${(ppm / 1e4).toFixed(1)}%`;
-const stepOf = (ppm) => STEPS.findLastIndex((least) => ppm >= least) + 1;
 
 // Where `count` sections lie across `wide` pixels: side by side, each as wide as its most
 // experts in a layer of `layers` at one width a cell, and no narrower than its name. They take
@@ -59,18 +54,16 @@ function lay(layers, count, wide) {
   return { cell, starts, width };
 }
 
-// The scale's steps, each a swatch beside the shares it stands for.
-function scale() {
-  const legend = html("div", "heat__legend");
-  legend.append(html("span", "", "Share of its layer's picks"));
-  NAMES.forEach((name, step) => {
+// Draws in `legend` the steps of the server's `scale`, each a swatch beside what it stands for.
+function explain(legend, scale) {
+  legend.replaceChildren(html("span", "", "Picks against an even share of the layer's"));
+  scale.forEach((name, step) => {
     const swatch = svg("svg", "heat__swatch", { width: 12, height: 12, "aria-hidden": "true" });
     swatch.append(svg("rect", `heat__step--${step}`, { width: 12, height: 12, rx: 3 }));
     const key = html("span", "heat__key");
     key.append(swatch, html("span", "", name));
     legend.append(key);
   });
-  return legend;
 }
 
 // A heatmap in `figure` of the experts the server gives. Gives the function that draws them;
@@ -97,17 +90,19 @@ export function heatmap(figure, choose) {
   grid.append(names, rows);
   const folded = html("details", "chart__table");
   folded.append(html("summary", "", "Table"), grid);
-  figure.replaceChildren(head, scale(), plot, folded);
+  const legend = html("div", "heat__legend");
+  figure.replaceChildren(head, legend, plot, folded);
 
-  // What the last draw placed, the cell the pointer or the keyboard is at, and the heats the
-  // buttons stand for.
+  // What the last draw placed, the cell the pointer or the keyboard is at, the heats the buttons
+  // stand for, and the scale the legend explains.
   let shown = { layers: [] };
   let over = null;
   let offered = "";
+  let explained = "";
 
   // Draws `experts`, or that there are none yet.
   function draw(experts) {
-    const { places: sections = [], layers = [], heats = [], heat } = experts ?? {};
+    const { places: sections = [], layers = [], heats = [], heat, scale = [] } = experts ?? {};
     const { cell, starts, width } = lay(layers, sections.length, plot.clientWidth);
     const height = HEAD + Math.max(layers.length * PITCH, 60) + 4;
     picture.setAttribute("width", width);
@@ -115,6 +110,10 @@ export function heatmap(figure, choose) {
     picture.setAttribute("viewBox", `0 0 ${width} ${height}`);
     press(heats, heat);
     tabulate(sections, layers);
+    if (explained !== scale.join()) {
+      explained = scale.join();
+      explain(legend, scale);
+    }
     if (!layers.length) {
       subtitle.textContent = "by layer and by where a single token runs them";
       picture.setAttribute("aria-label", "Experts: none yet");
@@ -128,13 +127,13 @@ export function heatmap(figure, choose) {
     subtitle.textContent =
       `by layer and by where a single token runs them, hottest first by ${HEATS[heat]}`;
     // Experts of one step side by side are one mark, and all marks of a step one path.
-    const marks = NAMES.map(() => []);
+    const marks = scale.map(() => []);
     layers.forEach((layer, row) => {
       const top = HEAD + row * PITCH;
-      layer.forEach(({ shares_ppm: shares }, at) => {
-        for (let from = 0, to = 0; from < shares.length; from = to) {
-          const step = stepOf(shares[from]);
-          while (to < shares.length && stepOf(shares[to]) === step) to += 1;
+      layer.forEach(({ steps }, at) => {
+        for (let from = 0, to = 0; from < steps.length; from = to) {
+          const step = steps[from];
+          while (to < steps.length && steps[to] === step) to += 1;
           const [left, right] = [from, to].map((nth) => hundredth(starts[at] + nth * cell));
           marks[step].push(`M${left} ${top}H${right}V${top + TALL}H${left}Z`);
         }

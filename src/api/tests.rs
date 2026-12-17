@@ -12,6 +12,7 @@ use crate::prompt::Prompter;
 use crate::server::runtime;
 use crate::stats::Stretch;
 use crate::stats::fixture::placement;
+use crate::stats::scale::NAMES;
 use crate::tokenizer::fixture::{TOKENIZER, tokenizer};
 use crate::tokens::{TokenCount, TokenId};
 use crate::tools::fixture::CALLS;
@@ -642,7 +643,7 @@ async fn experts_are_given_by_the_heat_asked_for() {
     let (engine, _jobs) = handle(1000, 1);
     let board = Arc::clone(engine.board());
     let app = router(Some(loaded(engine)), None);
-    let untold = json!({"version": 0, "heat": "session", "heats": [], "places": [], "layers": []});
+    let untold = json!({"version": 0, "heat": "session", "heats": [], "scale": NAMES, "places": [], "layers": []});
     let (status, body) = call(app.clone(), experts("")).await;
     assert_eq!((status, json_of(&body)), (StatusCode::OK, untold));
 

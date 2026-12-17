@@ -1,4 +1,5 @@
 use super::fixture::placement;
+use super::scale::NAMES;
 use super::{
     Board, GpuMemory, Heat, Measured, PartsPerMillion, Placement, RECENT, Stretch, Telling,
     UnixMillis, Wanted, field,
@@ -242,6 +243,7 @@ fn experts_lie_in_their_places_sections_hottest_first() {
         "version": 7,
         "heat": "profile",
         "heats": ["profile", "session"],
+        "scale": NAMES,
         "places": [
             {"kind": "card", "name": "GPU 3", "experts": 4, "share_ppm": 325_000},
             {"kind": "card", "name": "GPU 0", "experts": 1, "share_ppm": 200_000},
@@ -249,14 +251,14 @@ fn experts_lie_in_their_places_sections_hottest_first() {
         ],
         "layers": [
             [
-                {"experts": [2, 0], "shares_ppm": [300_000, 100_000], "share_ppm": 400_000},
-                {"experts": [3], "shares_ppm": [400_000], "share_ppm": 400_000},
-                {"experts": [1], "shares_ppm": [200_000], "share_ppm": 200_000},
+                {"experts": [2, 0], "shares_ppm": [300_000, 100_000], "steps": [4, 3], "share_ppm": 400_000},
+                {"experts": [3], "shares_ppm": [400_000], "steps": [4], "share_ppm": 400_000},
+                {"experts": [1], "shares_ppm": [200_000], "steps": [3], "share_ppm": 200_000},
             ],
             [
-                {"experts": [0, 3], "shares_ppm": [250_000, 0], "share_ppm": 250_000},
-                {"experts": [], "shares_ppm": [], "share_ppm": 0},
-                {"experts": [2, 1], "shares_ppm": [500_000, 250_000], "share_ppm": 750_000},
+                {"experts": [0, 3], "shares_ppm": [250_000, 0], "steps": [4, 0], "share_ppm": 250_000},
+                {"experts": [], "shares_ppm": [], "steps": [], "share_ppm": 0},
+                {"experts": [2, 1], "shares_ppm": [500_000, 250_000], "steps": [4, 4], "share_ppm": 750_000},
             ],
         ],
     });
@@ -273,7 +275,7 @@ fn the_sessions_heat_orders_experts_by_their_picks_since_the_load() {
         .map(|section| &section["share_ppm"])
         .collect();
     assert_eq!(shares, [1_000_000, 0, 0]);
-    let first = json!({"experts": [2, 0], "shares_ppm": [1_000_000, 0], "share_ppm": 1_000_000});
+    let first = json!({"experts": [2, 0], "shares_ppm": [1_000_000, 0], "steps": [5, 0], "share_ppm": 1_000_000});
     assert_eq!(told["layers"][0][0], first);
     assert_eq!(told["layers"][1][2]["experts"], json!([1, 2]));
 }
@@ -308,7 +310,7 @@ fn a_model_without_a_profile_tells_the_sessions_heat() {
 #[test]
 fn the_board_gives_the_experts_it_was_told_last() {
     let board = Board::new();
-    let untold = json!({"version": 0, "heat": "session", "heats": [], "places": [], "layers": []});
+    let untold = json!({"version": 0, "heat": "session", "heats": [], "scale": NAMES, "places": [], "layers": []});
     assert_eq!(serde_json::to_value(board.experts(None)).unwrap(), untold);
     assert_eq!(said(&board)["experts_version"], 0);
     let later = Placement {
