@@ -1,8 +1,9 @@
 //! The copies a later GPU keeps of the hottest experts the GPUs before it leave, which follow the
 //! experts' heats.
 
-use super::{Arriving, Block, Heat, Heats, MOST_ARRIVING};
+use super::{Arriving, Block, Heat, Heats};
 use crate::experts::ExpertId;
+use crate::experts::limits::MOST_ARRIVING;
 use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::probes;
 use std::cmp::Reverse;

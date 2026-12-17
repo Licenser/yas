@@ -1,0 +1,64 @@
+//! The sizes and limits that experts are run, copied and moved by: each weighs the link, the host's
+//! cores and the cards against one another.
+
+use crate::experts::Picks;
+use crate::gpu::Bytes;
+
+/// The most tokens of a step, a token and its drafts; their experts off the GPUs run on the host.
+pub(crate) const STEP_TOKENS: usize = 8;
+
+/// The picks one in a pass of up to [`STEP_TOKENS`] counts as: its miss costs about as much as these.
+pub(crate) const DECODED: Picks = Picks(16);
+
+/// Tokens below which an expert in memory runs on the host beside the GPU's work instead of
+/// being copied to the GPU.
+pub(super) const HOST_TOKENS: usize = 4;
+
+/// Passes of up to this many tokens send all their rows to the host while their routes come back.
+pub(super) const EARLY_TOKENS: usize = 8;
+
+/// Tokens of a pass from which each layer's streamed experts are copied a layer ahead, as nearly
+/// all of them run.
+pub(crate) const PREFETCH_TOKENS: usize = 1024;
+
+/// The share of a layer's streamed experts copied ahead of it, the hottest by the profile; the
+/// others its routes pick are copied once they are known.
+pub(crate) const AHEAD_SHARE: Share = Share { part: 1, whole: 2 };
+
+/// The most experts on their way over kept copies that a pass of several tokens adds to: more hold
+/// up the GPU's other copies for longer than they save.
+pub(crate) const MOST_ARRIVING: usize = 16;
+
+/// The coldest copies of a size that memory is to hold too: as many as a pass replaces.
+pub(crate) const READY: usize = MOST_ARRIVING;
+
+/// Passes of a few tokens over which the weight of an expert's picks halves.
+pub(crate) const HALVED_OVER: f64 = 32.0;
+
+/// Tokens a sequence may add before its keys take the memory lent to kept copies back.
+pub(crate) const LENT_AHEAD: u16 = 8192;
+
+/// GPU memory the routed experts leave free on a GPU that runs only experts, for their tokens.
+pub(crate) const SPARE: Bytes = Bytes::gib(2);
+
+/// A share of a count, `part` of every `whole`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Share {
+    pub(crate) part: usize,
+    pub(crate) whole: usize,
+}
+
+impl Share {
+    /// The share of `count`, rounded up.
+    pub(crate) const fn of(self, count: usize) -> usize {
+        (count * self.part).div_ceil(self.whole)
+    }
+
+    /// The share the rest of the whole makes.
+    pub(crate) const fn rest(self) -> Self {
+        Self {
+            part: self.whole - self.part,
+            whole: self.whole,
+        }
+    }
+}

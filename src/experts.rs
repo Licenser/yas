@@ -1,10 +1,13 @@
 //! The feed-forward layer: a router sends each token to a few experts, and a shared expert sees
 //! every token.
 
+pub(crate) mod limits;
 pub(crate) mod placement;
 pub mod profile;
 #[cfg(test)]
 mod tests;
+
+use crate::experts::limits::{EARLY_TOKENS, HOST_TOKENS};
 use crate::gpu::{
     Arena, Buffer, Bytes, CopyMemory, Download, Form, Gpu, GpuError, GpuMatrix, Int8Rows,
     TokenFloats, TokenRows, Tokens as GpuTokens, int8_row_bytes,
@@ -22,6 +25,8 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 use std::{io, mem, ptr, thread};
+
+pub(crate) use limits::{DECODED, STEP_TOKENS};
 
 /// An expert's index within its layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
@@ -42,12 +47,6 @@ pub struct Picked {
     pub expert: ExpertId,
     pub tokens: Picks,
 }
-
-/// The most tokens of a step, a token and its drafts; their experts off the GPUs run on the host.
-pub(crate) const STEP_TOKENS: usize = 8;
-
-/// The picks one in a pass of up to [`STEP_TOKENS`] counts as: its miss costs about as much as these.
-pub(crate) const DECODED: Picks = Picks(16);
 
 /// The home of an expert that only a kept copy holds.
 const NOWHERE: usize = usize::MAX;
@@ -724,13 +723,6 @@ fn activated(gate: f32, up: f32, weight: f32, limit: f32) -> f32 {
     };
     weight * (g / (1.0 + (-g).exp()) * u)
 }
-
-/// Tokens below which an expert in memory runs on the host beside the GPU's work instead of
-/// being copied to the GPU.
-const HOST_TOKENS: usize = 4;
-
-/// Passes of up to this many tokens send all their rows to the host while their routes come back.
-const EARLY_TOKENS: usize = 8;
 
 /// The most products whose memory stays for the next crew job: more than a few tokens' picks have.
 const KEPT_PRODUCTS: usize = 1 << 20;

@@ -13,11 +13,15 @@ use crate::deepseek41::hyper::{HyperConnection, Mix, Step, collapse, expand_and_
 use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Kernels, PART_KEYS, PARTS_BYTES};
 use crate::deepseek41::load::{LoadError, Loader, Sublayer, mixes_for_sublayers};
 use crate::deepseek41::model::later::Later;
+use crate::experts::limits::{
+    AHEAD_SHARE, HALVED_OVER, LENT_AHEAD, MOST_ARRIVING, PREFETCH_TOKENS, READY, SPARE,
+    STEP_TOKENS, Share,
+};
 use crate::experts::placement::{Cut, placement, plan_dense, plan_experts};
 use crate::experts::profile::Profile;
 use crate::experts::{
     Alone, Early, Expert, ExpertBonus, ExpertId, Home, Moe, MoveError, Picked, Picks, Prefetched,
-    STEP_TOKENS, Spare, Streamed, prefetch_layers,
+    Spare, Streamed, prefetch_layers,
 };
 use crate::gguf::Gguf;
 use crate::gpu::{
@@ -163,10 +167,6 @@ struct Wanted {
     sizes: [Bytes; 3],
     heat: Heat,
 }
-
-/// The most experts on their way over kept copies that a pass of several tokens adds to: more hold
-/// up the GPU's other copies for longer than they save.
-const MOST_ARRIVING: usize = 16;
 
 /// Copies of experts on their way, over kept copies' places or to fill a memory.
 #[derive(Debug)]
@@ -440,9 +440,6 @@ impl<'a> Kept<'a> {
     }
 }
 
-/// Passes of a few tokens over which the weight of an expert's picks halves.
-const HALVED_OVER: f64 = 32.0;
-
 /// The weight of an expert's picks, the later ones weighing more: its logarithm to base 2, as if
 /// weighed in pass 0, so heats noted in different passes compare.
 #[derive(Clone, Copy, Debug)]
@@ -509,9 +506,6 @@ enum Backed {
     Soon,
     No,
 }
-
-/// The coldest copies of a size that memory is to hold too: as many as a pass replaces.
-const READY: usize = MOST_ARRIVING;
 
 /// An expert's heat, and its kept copy, if any.
 #[derive(Debug)]
@@ -1065,42 +1059,9 @@ impl<'t> Tapping<'t> {
     }
 }
 
-/// Tokens of a pass from which each layer's streamed experts are copied a layer ahead, as nearly
-/// all of them run.
-const PREFETCH_TOKENS: usize = 1024;
-
 /// Passes of up to this many tokens run untracked, through graphs and with the crew awake: a single
 /// token's, and a step's with its drafts.
 const UNTRACKED_TOKENS: usize = STEP_TOKENS;
-
-/// The share of a layer's streamed experts copied ahead of it, the hottest by the profile; the
-/// others its routes pick are copied once they are known.
-const AHEAD_SHARE: Share = Share { part: 1, whole: 2 };
-
-/// A share of a count, `part` of every `whole`.
-#[derive(Clone, Copy, Debug)]
-struct Share {
-    part: usize,
-    whole: usize,
-}
-
-impl Share {
-    /// The share of `count`, rounded up.
-    const fn of(self, count: usize) -> usize {
-        (count * self.part).div_ceil(self.whole)
-    }
-
-    /// The share the rest of the whole makes.
-    const fn rest(self) -> Self {
-        Self {
-            part: self.whole - self.part,
-            whole: self.whole,
-        }
-    }
-}
-
-/// GPU memory the routed experts leave free on a GPU that runs only experts, for their tokens.
-const SPARE: Bytes = Bytes::gib(2);
 
 /// GPU memory a pass takes besides its tokens' buffers: the pool's chunks they leave part-used,
 /// small buffers, and the streamed experts' copies in flight.
@@ -1144,9 +1105,6 @@ fn fits(config: &Config, pass: usize, held: usize, tokens: usize) -> bool {
     let needs = pass_bytes(config, tokens).0 + key_bytes(config, held + tokens).0;
     needs <= room(config, pass).0
 }
-
-/// Tokens a sequence may add before its keys take the memory lent to kept copies back.
-const LENT_AHEAD: u16 = 8192;
 
 /// GPU memory that passes of fewer than [`PREFETCH_TOKENS`] tokens leave unused of the room for
 /// passes of `pass`, while a sequence holds up to `tokens`.

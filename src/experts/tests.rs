@@ -1,11 +1,12 @@
 use super::{
-    Choice, DECODED, Expert, ExpertBonus, ExpertId, KEPT_PICKS, Moe, MoveError, Pick, Picked,
-    Picking, Picks, Prefetched, Router, Routes, STEP_TOKENS, Spare, Steps, Streamed, picks,
-    prefetch_layers, sqrt_softplus, together_on,
+    Choice, Expert, ExpertBonus, ExpertId, KEPT_PICKS, Moe, MoveError, Pick, Picked, Picking,
+    Picks, Prefetched, Router, Routes, Spare, Steps, Streamed, picks, prefetch_layers,
+    sqrt_softplus, together_on,
 };
 use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::{Reference, assert_close, onto};
 use crate::deepseek41::load::Loader;
+use crate::experts::limits::{DECODED, STEP_TOKENS};
 use crate::gguf::GgmlType;
 use crate::gpu::{Arena, Bytes, CopyMemory, Gpu, SPAN_ALIGN, Tokens};
 use crate::matrix::{Matrix, Resident};
