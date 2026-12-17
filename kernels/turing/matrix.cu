@@ -2,6 +2,7 @@
 
 #include "../turing.cuh"
 #include "../matrix.cuh"
+#include "../spread.cuh"
 
 INT8_PRODUCTS(Turing, iq2_xxs, Iq2XxsLevels)
 INT8_PRODUCTS(Turing, iq2_xs, Iq2XsLevels)

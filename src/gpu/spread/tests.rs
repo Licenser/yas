@@ -1,0 +1,181 @@
+use super::{FEW, Launch, MOST, Piece, Sums, launches};
+use crate::gguf::GgmlType;
+use crate::gpu::tests::{architecture, drawn, gpu_of};
+use crate::gpu::{Architecture, Gpu, GpuMatrix};
+use crate::matrix::Matrix;
+use proptest::collection::vec;
+use proptest::prelude::*;
+use proptest::sample::select;
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
+
+proptest! {
+    /// The launches give each matrix its products once, in order: at its address, for its tokens'
+    /// rows, at its place; their groups hold as many matrices and stage as many rows each, no more
+    /// than a block holds.
+    #[test]
+    fn launches_hold_each_piece_once(
+        tokens in vec(vec(0..40_u32, 1..=MOST), 1..200),
+        most_rows in MOST..50,
+    ) {
+        let pieces: Vec<Piece> = (0_u32..)
+            .zip(tokens)
+            .map(|(i, rows)| Piece { at: u64::from(i) * 64, out: i * 10, rows })
+            .collect();
+        let mut given = Vec::new();
+        for launch in launches(&pieces, most_rows) {
+            let Launch { spread, groups, matrices, staged } = launch;
+            prop_assert!(matrices.is_multiple_of(groups) && staged.is_multiple_of(groups));
+            prop_assert!(staged / groups <= most_rows);
+            for m in 0..matrices {
+                let group = m / (matrices / groups) * (staged / groups);
+                let tokens = usize::from(spread.first[m])..usize::from(spread.first[m + 1]);
+                let rows = (spread.row[tokens].iter()).map(|&row| {
+                    assert!(usize::from(row) < staged / groups, "a row its block stages");
+                    spread.staged[group + usize::from(row)]
+                });
+                given.push(Piece { at: spread.at[m], out: spread.out[m], rows: rows.collect() });
+            }
+        }
+        prop_assert_eq!(given, pieces);
+    }
+
+    /// Matrices that each read as many rows of their own as half a block holds go in one launch,
+    /// as few groups as hold them.
+    #[test]
+    fn rows_past_a_block_go_in_groups(matrices in 1..=4_usize, rows in 1..=8_usize) {
+        let own = |m: usize| (0..rows).map(|i| u32::try_from(m * rows + i).unwrap()).collect();
+        let pieces: Vec<Piece> =
+            (0..2 * matrices).map(|m| Piece { at: 0, out: 0, rows: own(m) }).collect();
+        let given = launches(&pieces, 2 * rows);
+        prop_assert_eq!(given.len(), 1);
+        prop_assert_eq!(given[0].groups, matrices);
+    }
+}
+
+/// `kinds` as matrices of `rows` rows of `cols` columns on `gpu`.
+fn matrices(
+    gpu: &Gpu,
+    kinds: &[GgmlType],
+    (rows, cols): (usize, usize),
+    rng: &mut StdRng,
+) -> Vec<GpuMatrix> {
+    let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
+    let matrix = |&kind: &GgmlType| {
+        let bytes = drawn(kind, rows, cols, rng);
+        gpu.matrix(&Matrix::new(kind, &dims, &bytes).unwrap())
+            .unwrap()
+    };
+    kinds.iter().map(matrix).collect()
+}
+
+/// `tokens` tokens of `cols` values.
+fn tokens(tokens: usize, cols: usize, rng: &mut StdRng) -> Vec<f32> {
+    (0..tokens * cols)
+        .map(|_| rng.random_range(-1.0..1.0))
+        .collect()
+}
+
+fn bits(values: &[f32]) -> Vec<u32> {
+    values.iter().map(|v| v.to_bits()).collect()
+}
+
+/// The few-bit types with kernels that spread.
+const FEW_BIT: [GgmlType; 3] = [GgmlType::IQ2_XXS, GgmlType::IQ2_XS, GgmlType::IQ1_M];
+
+/// The other types with kernels that spread.
+const DENSE: [GgmlType; 4] = [
+    GgmlType::Q4_K,
+    GgmlType::Q5_K,
+    GgmlType::Q6_K,
+    GgmlType::Q8_0,
+];
+
+/// One of `kinds` and the tokens its matrix reads, up to `tokens`.
+fn each(kinds: &[GgmlType], tokens: usize) -> impl Strategy<Value = (GgmlType, usize)> {
+    (select(kinds.to_vec()), 0..=tokens)
+}
+
+proptest! {
+    // Each case starts kernels on the GPU.
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    /// Matrices that spread together give each token the floats their own single-token kernels give
+    /// it, where a row ends in whole steps of its lanes or in a few chunks, for more tokens than a
+    /// launch takes a matrix, whatever the rows between their products.
+    #[test]
+    fn single_sums_are_the_single_token_kernels(
+        architecture in architecture(),
+        each in prop_oneof![vec(each(&FEW_BIT, FEW + 2), 1..8), vec(each(&DENSE, MOST + 2), 1..8)],
+        rows in (1..5_usize).prop_map(|warps| warps * 8),
+        cols in select(vec![256_usize, 1024, 2048, 2304, 3072, 5120]),
+        count in 1..8_usize,
+        step in 1..4_usize,
+        seed in any::<u64>(),
+    ) {
+        let gpu = gpu_of(architecture);
+        let mut rng = StdRng::seed_from_u64(seed);
+        let (kinds, picks): (Vec<_>, Vec<_>) = each.into_iter().unzip();
+        let on = matrices(gpu, &kinds, (rows, cols), &mut rng);
+        let on: Vec<&GpuMatrix> = on.iter().collect();
+        prop_assert!(on.iter().all(|m| gpu.spreads(Sums::Single, m, 2)));
+        // Each matrix's products lie `step` rows apart from a row of its own on.
+        let each = picks.iter().max().unwrap() * step + 1;
+        let spans: Vec<(usize, usize)> = (0..).step_by(each).zip(picks).collect();
+        let listed: Vec<usize> = (0..each * on.len()).map(|_| rng.random_range(0..count)).collect();
+        let x = tokens(count, cols, &mut rng);
+        let rounded = gpu.rounded_to_int8(&gpu.upload(&x).unwrap(), cols).unwrap();
+        let mut out = gpu.zeros(listed.len() * rows).unwrap();
+        let to = &mut out.slice_mut(..);
+        gpu.spread_products(Sums::Single, &on, (&spans, step), |i| listed[i], &rounded, to)
+            .unwrap();
+        let got = gpu.download(&out).unwrap();
+        for (matrix, &(first, take)) in on.iter().zip(&spans) {
+            for i in (first..).step_by(step).take(take) {
+                let token = &x[listed[i] * cols..(listed[i] + 1) * cols];
+                let mut alone = gpu.zeros(rows).unwrap();
+                matrix.apply(gpu, &gpu.upload(token).unwrap(), &mut alone).unwrap();
+                let want = gpu.download(&alone).unwrap();
+                prop_assert_eq!(bits(&got[i * rows..(i + 1) * rows]), bits(&want), "row {}", i);
+            }
+        }
+    }
+
+    /// Matrices that spread together give a few tokens the floats the tiles of whole blocks give
+    /// them among more.
+    #[test]
+    fn whole_sums_are_the_tiles(
+        each in vec(each(&FEW_BIT, FEW), 1..8),
+        rows in (1..5_usize).prop_map(|warps| warps * 8),
+        cols in select(vec![256_usize, 1024, 2304, 5120]),
+        seed in any::<u64>(),
+    ) {
+        let gpu = gpu_of(Architecture::Ampere);
+        let mut rng = StdRng::seed_from_u64(seed);
+        let (kinds, picks): (Vec<_>, Vec<_>) = each.into_iter().unzip();
+        let on = matrices(gpu, &kinds, (rows, cols), &mut rng);
+        let on: Vec<&GpuMatrix> = on.iter().collect();
+        prop_assert!(on.iter().all(|m| gpu.spreads(Sums::Whole, m, 1)));
+        // Past a launch's few tokens, every matrix takes the tiles.
+        let count = FEW + 1;
+        let x = tokens(count, cols, &mut rng);
+        let rounded = gpu.rounded_to_int8(&gpu.upload(&x).unwrap(), cols).unwrap();
+        let tiled: Vec<(usize, usize)> = (0..on.len()).map(|m| (m * count, count)).collect();
+        let listed: Vec<u32> = (0..on.len())
+            .flat_map(|_| 0..u32::try_from(count).unwrap())
+            .collect();
+        let mut out = gpu.zeros(listed.len() * rows).unwrap();
+        gpu.grouped_products(&on, &tiled, &rounded, Some(&listed), &mut out).unwrap();
+        let want = gpu.download(&out).unwrap();
+        let few: Vec<(usize, usize)> = (0..).step_by(count).zip(picks).collect();
+        let mut out = gpu.zeros(listed.len() * rows).unwrap();
+        let to = &mut out.slice_mut(..);
+        gpu.spread_products(Sums::Whole, &on, (&few, 1), |i| i % count, &rounded, to)
+            .unwrap();
+        let got = gpu.download(&out).unwrap();
+        for (first, take) in few {
+            let span = first * rows..(first + take) * rows;
+            prop_assert_eq!(bits(&got[span.clone()]), bits(&want[span]), "from row {}", first);
+        }
+    }
+}

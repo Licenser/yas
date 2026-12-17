@@ -5,6 +5,7 @@ mod tests;
 
 mod arena;
 mod graph;
+mod spread;
 
 pub use arena::{Arena, Holes};
 pub use graph::Graph;
@@ -31,6 +32,8 @@ use std::mem::{self, ManuallyDrop};
 use std::ops::{Deref, DerefMut, Range};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::{ptr, slice};
+
+use spread::{Spreading, Sums};
 
 /// The instruction sets the kernels are compiled for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -542,6 +545,8 @@ pub struct Gpu {
     half_kernels: Vec<HalfKernels>,
     /// The kernels of [`WHOLE_KERNELS`], on a GPU whose tensor cores multiply int8 tiles.
     whole_kernels: Vec<WholeKernel>,
+    /// The kernels that spread the rows of many matrices over the GPU, for a few tokens each.
+    spreading: Spreading,
     /// The kernels decoding matrices to f16, on the same GPUs as the int8 ones.
     decode_half_kernels: Vec<Kernel>,
     /// Multiplies tokens with a matrix decoded to f16, beside the decoding kernels.
@@ -564,7 +569,7 @@ const INLINE_UPLOADS: usize = 32 << 20;
 const INLINE_FILLED: usize = 1 << 20;
 
 /// Bytes of a token's int8 row of `cols` values: the levels, then a scale and a sum to each group.
-pub(crate) fn int8_row_bytes(cols: usize) -> usize {
+pub(crate) const fn int8_row_bytes(cols: usize) -> usize {
     cols + cols / INT8_GROUP * 2 * size_of::<f32>()
 }
 
@@ -1315,6 +1320,7 @@ impl Gpu {
         } else {
             (Vec::new(), None)
         };
+        let spreading = Spreading::load(&context, &matrix, architecture)?;
         let multiprocessors =
             context.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?;
         Ok(Self {
@@ -1340,6 +1346,7 @@ impl Gpu {
             gather_row_bytes: function(c"gather_row_bytes")?,
             half_kernels,
             whole_kernels,
+            spreading,
             decode_half_kernels,
             half_gemm,
             resident_blocks: multiprocessors.unsigned_abs() * BLOCKS_PER_MULTIPROCESSOR,
@@ -1501,7 +1508,20 @@ impl Gpu {
         listed: Option<&[u32]>,
         out: &mut CudaSlice<f32>,
     ) -> Result<(), GpuError> {
-        self.grouped_with(matrices, spans, rounded, listed, out, |kind| {
+        // A tile takes a token the time of a tile of them.
+        let few = |&(matrix, &(_, tokens)): &(&GpuMatrix, &(usize, usize))| {
+            tokens <= spread::FEW && self.spreads(Sums::Whole, matrix, tokens)
+        };
+        let all = matrices.iter().copied().zip(spans);
+        let (few, many): (Vec<_>, Vec<_>) = all.partition(few);
+        if !few.is_empty() {
+            let (matrices, spans): (Vec<_>, Vec<_>) = few.into_iter().unzip();
+            let row = |token: usize| listed.map_or(token, |listed| listed[token] as usize);
+            let out = &mut out.slice_mut(..);
+            self.spread_products(Sums::Whole, &matrices, (&spans, 1), row, rounded, out)?;
+        }
+        let (matrices, spans): (Vec<_>, Vec<_>) = many.into_iter().unzip();
+        self.grouped_with(&matrices, &spans, rounded, listed, out, |kind| {
             if let Some(whole) = self.whole_kernel(kind) {
                 return GroupedKernels {
                     kernels: [&whole.grouped, &whole.grouped],
@@ -1551,6 +1571,15 @@ impl Gpu {
             (matrices.iter().zip(spans)).all(|(m, &(_, tokens))| self.takes_few(m, tokens)),
             "int8 matrices that read a few tokens each"
         );
+        let tokens = spans.iter().map(|&(_, tokens)| tokens).sum();
+        if matrices
+            .iter()
+            .all(|m| self.spreads(Sums::Single, m, tokens))
+        {
+            let row = |token: usize| listed.map_or(token, |listed| listed[token] as usize);
+            let out = &mut out.slice_mut(..);
+            return self.spread_products(Sums::Single, matrices, (spans, 1), row, rounded, out);
+        }
         let cols = matrices.first().map_or(0, |matrix| matrix.cols());
         self.grouped_with(matrices, spans, rounded, listed, out, |kind| {
             let kernels = self.int8_for(kind, 1, cols).expect("checked above");
@@ -1570,15 +1599,15 @@ impl Gpu {
         (1..=FEW_TOKENS).contains(&tokens) && self.multiplies_singles(matrices)
     }
 
-    /// Whether [`Gpu::single_int8_products`] takes `matrices`: up to [`MOST_MATRICES`] of one type
-    /// and shape, which the GPU multiplies a single token with in int8.
+    /// Whether [`Gpu::single_int8_products`] takes `matrices`: of one type and shape, which the GPU
+    /// multiplies a single token with in int8, and up to [`MOST_MATRICES`] or ones that spread.
     pub(crate) fn multiplies_singles(&self, matrices: &[&GpuMatrix]) -> bool {
         let Some(first) = matrices.first() else {
             return false;
         };
         let alike =
             |m: &&GpuMatrix| (m.kind, m.rows, m.cols) == (first.kind, first.rows, first.cols);
-        matrices.len() <= MOST_MATRICES
+        (matrices.len() <= MOST_MATRICES || self.spreads(Sums::Single, first, 1))
             && self.int8_for(first.kind, 1, first.cols()).is_some()
             && matrices.iter().all(alike)
     }
@@ -1635,6 +1664,14 @@ impl Gpu {
         );
         let products = tokens * matrices.len() * rows;
         assert_eq!(out.len(), products, "the matrices' rows for each token");
+        let row_bytes = int8_row_bytes(cols);
+        if stride.is_multiple_of(row_bytes) && self.spreads(Sums::Single, first, tokens) {
+            let count = matrices.len();
+            let spans: Vec<(usize, usize)> = (0..count).map(|m| (m, tokens)).collect();
+            let (spans, row) = ((&spans[..], count), |product| product * stride / row_bytes);
+            return self.spread_products(Sums::Single, matrices, spans, row, rounded, out);
+        }
+        assert!(matrices.len() <= MOST_MATRICES, "a launch's matrices");
         let mut addresses = Matrices {
             at: [0; MOST_MATRICES],
         };
@@ -3341,7 +3378,7 @@ fn timed_on<R>(
 
 /// Copies the tables the IQ kernels decode with into `matrix`'s globals.
 fn upload_grids(matrix: &Arc<CudaModule>, stream: &Arc<CudaStream>) -> Result<(), DriverError> {
-    let grids: [(&str, Vec<u8>); 7] = [
+    let grids: [(&str, Vec<u8>); 10] = [
         ("ksigns_iq2xs", grids::KSIGNS_IQ2XS.to_vec()),
         ("iq2xxs_grid", le_bytes(&grids::IQ2XXS_GRID)),
         ("iq2xs_grid", le_bytes(&grids::IQ2XS_GRID)),
@@ -3360,6 +3397,9 @@ fn upload_grids(matrix: &Arc<CudaModule>, stream: &Arc<CudaStream>) -> Result<()
                 .collect(),
         ),
         ("iq2s_grid", le_bytes(&grids::IQ2S_GRID)),
+        ("iq2xxs_ranks", ranks(&grids::IQ2XXS_GRID)),
+        ("iq2xs_ranks", ranks(&grids::IQ2XS_GRID)),
+        ("iq1s_ranks", ranks(&grids::IQ1S_GRID)),
     ];
     for (name, bytes) in grids {
         let mut global = matrix.get_global(name, stream)?;
@@ -3371,6 +3411,27 @@ fn upload_grids(matrix: &Arc<CudaModule>, stream: &Arc<CudaStream>) -> Result<()
 /// `words` as the GPU reads them: each one's bytes, least significant first.
 fn le_bytes(words: &[u64]) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_le_bytes()).collect()
+}
+
+/// The entries of `grid`, eight of three ascending values each, as two bits a value: its rank.
+fn ranks(grid: &[u64]) -> Vec<u8> {
+    let values = || {
+        grid.iter()
+            .flat_map(|entry| entry.to_le_bytes())
+            .map(u8::cast_signed)
+    };
+    let least = values().min();
+    let most = values().max();
+    let rank = |value: u8| match Some(value.cast_signed()) {
+        value if value == least => 0,
+        value if value == most => 2,
+        _ => 1,
+    };
+    let entry = |entry: &u64| {
+        let values = entry.to_le_bytes().into_iter().enumerate();
+        values.fold(0_u16, |ranks, (i, value)| ranks | rank(value) << (2 * i))
+    };
+    grid.iter().flat_map(|e| entry(e).to_le_bytes()).collect()
 }
 
 /// An amount of memory, in bytes.
@@ -3784,6 +3845,10 @@ impl GpuMatrix {
         out: &mut CudaSlice<f32>,
         tokens: usize,
     ) -> Result<(), GpuError> {
+        if gpu.spreads_alone(self, tokens) {
+            let (spans, out) = ((&[(0, tokens)][..], 1), &mut out.slice_mut(..));
+            return gpu.spread_products(Sums::Single, &[self], spans, |t| t, rounded, out);
+        }
         let block_rows = single_int8_rows(self.kind);
         let ((name, function), blocks) = if tokens == 1 {
             let blocks = single_blocks(self.kind, self.rows(), self.cols());

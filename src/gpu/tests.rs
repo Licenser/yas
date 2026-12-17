@@ -33,12 +33,12 @@ static GPUS: LazyLock<Vec<Gpu>> = LazyLock::new(|| {
 static GPU: LazyLock<&Gpu> = LazyLock::new(|| &GPUS[0]);
 
 /// The architecture of one of [`GPUS`], each as likely.
-fn architecture() -> impl Strategy<Value = Architecture> {
+pub(super) fn architecture() -> impl Strategy<Value = Architecture> {
     select(GPUS.iter().map(Gpu::architecture).collect::<Vec<_>>())
 }
 
 /// The one of [`GPUS`] of `architecture`.
-fn gpu_of(architecture: Architecture) -> &'static Gpu {
+pub(super) fn gpu_of(architecture: Architecture) -> &'static Gpu {
     GPUS.iter()
         .find(|gpu| gpu.architecture() == architecture)
         .unwrap()
@@ -75,7 +75,7 @@ fn scales(kind: GgmlType) -> &'static [usize] {
 
 /// `rows` rows of `cols` values of `kind` drawn from `rng`: floats spread over magnitudes, or
 /// random blocks whose scales lie within ±1, `MXFP4`'s from 2^-8 to 1.
-fn drawn(kind: GgmlType, rows: usize, cols: usize, rng: &mut StdRng) -> Vec<u8> {
+pub(super) fn drawn(kind: GgmlType, rows: usize, cols: usize, rng: &mut StdRng) -> Vec<u8> {
     let layout = kind.layout().unwrap();
     if layout.block == 1 {
         let mut value = || rng.random_range(-1.0..1.0) * 2.0_f32.powi(rng.random_range(-4..5));

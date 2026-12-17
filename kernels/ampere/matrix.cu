@@ -2,6 +2,7 @@
 
 #include "../ampere.cuh"
 #include "../matrix.cuh"
+#include "../spread.cuh"
 
 INT8_PRODUCTS(Ampere, iq2_xxs, Iq2XxsLevels)
 INT8_PRODUCTS(Ampere, iq2_xs, Iq2XsLevels)
@@ -28,3 +29,7 @@ INT8_WHOLE(Ampere, iq2_xs, Iq2XsWhole)
 INT8_WHOLE(Ampere, iq1_m, Iq1MWhole)
 
 HALF_GEMM(Ampere)
+
+SPREAD_WHOLE(iq2_xxs, Iq2XxsSpread)
+SPREAD_WHOLE(iq2_xs, Iq2XsSpread)
+SPREAD_WHOLE(iq1_m, Iq1MSpread)
