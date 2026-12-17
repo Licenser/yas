@@ -4,6 +4,7 @@
 #[cfg(test)]
 mod tests;
 
+use crate::timings::Timings;
 use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,6 +14,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 use std::{fs, io};
 
 /// Bytes a thread of the crew copies at a time.
@@ -191,8 +193,8 @@ fn pin(cpu: Cpu) {
 }
 
 /// Threads pinned one to a CPU that run a job's tasks together with the thread that asks for it,
-/// looking for jobs between their cores' other threads while kept [`awake`](Crew::awake), and
-/// sleeping otherwise.
+/// looking for jobs between their cores' other threads while kept [`awake`](Crew::awake) and for a
+/// moment after each job, and sleeping otherwise.
 pub struct Crew {
     shared: Arc<Shared>,
     workers: Vec<JoinHandle<()>>,
@@ -224,7 +226,8 @@ struct Shared {
     sleeping: AtomicUsize,
     /// Set when the crew ends.
     stop: AtomicBool,
-    lock: Mutex<()>,
+    /// When the workers were last woken.
+    woken: Mutex<Option<Instant>>,
     wake: Condvar,
 }
 
@@ -433,13 +436,18 @@ impl Drop for Awake<'_> {
 }
 
 impl Shared {
-    /// A worker's life: the tasks of each job it finds open, until the crew ends.
+    /// A worker's life: the tasks of each job it finds open, until the crew ends. Out of work, it
+    /// looks on for as long as waking it takes, so it never loses more than twice what it must.
     fn work(&self) {
         let mut seen = self.generation.0.load(Ordering::Acquire);
+        let mut wakes = Timings::<1, 31>::default();
+        let mut look_on = Duration::ZERO;
+        let mut idle = None;
         loop {
             let latest = self.generation.0.load(Ordering::Acquire);
             if latest != seen {
                 seen = latest;
+                idle = None;
                 if latest % 2 == 1 {
                     self.active.0.fetch_add(1, Ordering::SeqCst);
                     if self.generation.0.load(Ordering::SeqCst) == latest {
@@ -449,31 +457,39 @@ impl Shared {
                 }
             } else if self.stop.load(Ordering::Acquire) {
                 return;
-            } else if self.awake.0.load(Ordering::Acquire) > 0 {
+            } else if self.awake.0.load(Ordering::Acquire) > 0
+                || idle.get_or_insert_with(Instant::now).elapsed() < look_on
+            {
                 // The engine's other threads on the core run first, as its jobs wait on them.
                 thread::yield_now();
-            } else {
-                self.sleep(seen);
+            } else if let Some(took) = self.sleep(seen) {
+                wakes.push(took.as_secs_f64());
+                look_on = wakes.typical().map_or(look_on, Duration::from_secs_f64);
             }
         }
     }
 
-    /// Waits for a job after `seen`, the crew's waking or its end.
-    fn sleep(&self, seen: u64) {
-        let mut lock = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+    /// Waits for a job after `seen`, the crew's waking or its end; how long waking took where it
+    /// slept.
+    fn sleep(&self, seen: u64) -> Option<Duration> {
+        let mut slept = false;
+        let mut woken = self.woken.lock().unwrap_or_else(PoisonError::into_inner);
         self.sleeping.fetch_add(1, Ordering::SeqCst);
         while self.generation.0.load(Ordering::SeqCst) == seen
             && self.awake.0.load(Ordering::SeqCst) == 0
             && !self.stop.load(Ordering::SeqCst)
         {
-            lock = self.wake.wait(lock).unwrap_or_else(PoisonError::into_inner);
+            woken = (self.wake.wait(woken)).unwrap_or_else(PoisonError::into_inner);
+            slept = true;
         }
         self.sleeping.fetch_sub(1, Ordering::SeqCst);
+        woken.filter(|_| slept).map(|woken| woken.elapsed())
     }
 
     /// Wakes the workers that sleep.
     fn wake_all(&self) {
-        let _lock = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut woken = self.woken.lock().unwrap_or_else(PoisonError::into_inner);
+        *woken = Some(Instant::now());
         self.wake.notify_all();
     }
 
