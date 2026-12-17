@@ -27,7 +27,7 @@ pub(crate) const GROUP_KEYS: usize = 32;
 /// Rows a bit of a [`Mask`] stands for: a byte covers a tile of [`GROUP_KEYS`] rows.
 pub(crate) const MASK_BLOCK: usize = GROUP_KEYS / 8;
 
-/// The blocks of [`MASK_BLOCK`] rows each token attends over, a bit a block: a byte a tile of
+/// The rows each token attends over, a bit for [`MASK_BLOCK`] of them: a byte a tile of
 /// [`GROUP_KEYS`] rows and token, `stride` tokens a tile.
 #[derive(Debug)]
 pub struct Mask {
@@ -36,14 +36,17 @@ pub struct Mask {
     pub(crate) stride: usize,
 }
 
-/// The blocks of [`MASK_BLOCK`] rows the tokens of a pass attend over where they see more blocks
-/// than they pick, beside their unfinished ones.
+/// The blocks of rows the tokens of a pass attend over where they see more blocks than they pick,
+/// beside their unfinished ones.
 #[derive(Debug)]
 pub enum Picks<'a> {
-    /// Each token's blocks, a bit a block.
+    /// Each token's blocks, as bits.
     Mask(&'a Mask),
-    /// A single token's blocks in key order, as many as the view holds, gathered.
-    Blocks(CudaView<'a, u32>),
+    /// A single token's blocks of `ratio` rows in key order, as many as `list` holds, gathered.
+    Blocks {
+        list: CudaView<'a, u32>,
+        ratio: usize,
+    },
 }
 
 /// Shared memory of a block of `attend_groups`: its tokens' queries, a tile of keys and one of
@@ -1174,9 +1177,15 @@ impl<'g> Kernels<'g> {
         })
     }
 
+    /// Whether a [`Mask`] tells blocks of `ratio` rows apart.
+    #[must_use]
+    pub const fn masks(ratio: usize) -> bool {
+        ratio.is_multiple_of(MASK_BLOCK)
+    }
+
     /// The mask of `tokens` tokens from `start` over `rows` rows: each token's bits set for the
-    /// blocks of [`MASK_BLOCK`] rows it picks, its `counts` picks in key order in its `k` slots of
-    /// `picks`, and for those it does not see yet.
+    /// blocks of `ratio` rows it picks, its `counts` picks in key order in its `k` slots of
+    /// `picks`, and for those it does not see whole yet.
     ///
     /// # Errors
     ///
@@ -1184,8 +1193,7 @@ impl<'g> Kernels<'g> {
     ///
     /// # Panics
     ///
-    /// When the blocks picked are not of [`MASK_BLOCK`] rows, or the picks do not hold `k` for
-    /// each token.
+    /// When [`Kernels::masks`] refuses the ratio, or the picks do not hold `k` for each token.
     #[allow(clippy::too_many_arguments)]
     pub fn pick_mask(
         &self,
@@ -1197,7 +1205,7 @@ impl<'g> Kernels<'g> {
         start: usize,
         ratio: usize,
     ) -> Result<Mask, GpuError> {
-        assert_eq!(ratio, MASK_BLOCK, "a bit a block");
+        assert!(Self::masks(ratio), "whole bits a block");
         assert!(
             picks.len() >= tokens * k && counts.len() >= tokens,
             "k picks a token"
@@ -1206,14 +1214,16 @@ impl<'g> Kernels<'g> {
         let tiles = rows.div_ceil(GROUP_KEYS);
         // SAFETY: a block writes its slot of every tile.
         let mut bytes = unsafe { self.gpu.unwritten::<u8>(tiles * stride) }?;
-        let [k, stride_arg, tiles_arg, tokens, start] = [k, stride, tiles, tokens, start].map(int);
+        let [k, stride_arg, tiles_arg, tokens, start, bits] =
+            [k, stride, tiles, tokens, start, ratio / MASK_BLOCK].map(int);
         let mut launch = self.gpu.launcher(&self.functions.pick_mask);
         launch.arg(picks).arg(counts).arg(&k).arg(&mut bytes);
         launch
             .arg(&stride_arg)
             .arg(&tiles_arg)
             .arg(&tokens)
-            .arg(&start);
+            .arg(&start)
+            .arg(&bits);
         self.gpu.timed(c"pick_mask", 0, || {
             // SAFETY: a block reads its token's picks and writes its slot of each tile.
             unsafe { launch.launch(blocks((stride, 1))) }?;
@@ -1272,15 +1282,19 @@ impl<'g> Kernels<'g> {
     }
 
     /// How many rows the last of `tokens` tokens from row `start` attends over as the kernel
-    /// numbers them, its own included, and the row a gathered token's own block starts at.
-    fn attended(tokens: usize, start: usize, picked: Option<&Picks>) -> (usize, usize) {
+    /// numbers them, its own included, and of a gathered token's blocks their count, their rows
+    /// and the row its own starts at.
+    fn attended(tokens: usize, start: usize, picked: Option<&Picks>) -> (usize, [usize; 3]) {
         match picked {
-            Some(Picks::Blocks(blocks)) => {
+            Some(Picks::Blocks { list, ratio }) => {
                 assert_eq!(tokens, 1, "blocks picked for a single token");
-                let own = (start + 1) / MASK_BLOCK * MASK_BLOCK;
-                (blocks.len() * MASK_BLOCK + start + 1 - own, own)
+                let own = (start + 1) / ratio * ratio;
+                (
+                    list.len() * ratio + start + 1 - own,
+                    [list.len(), *ratio, own],
+                )
             }
-            _ => (start + tokens, 0),
+            _ => (start + tokens, [0, 1, 0]),
         }
     }
 
@@ -1308,10 +1322,10 @@ impl<'g> Kernels<'g> {
             keys.len().min(values.len()) >= (start + tokens) * width,
             "rows up to the last token's"
         );
-        let (rows, own) = Self::attended(tokens, start, picked);
+        let (rows, gathered) = Self::attended(tokens, start, picked);
         let (mask, blocks) = match picked {
             Some(Picks::Mask(mask)) => (Some(mask), None),
-            Some(Picks::Blocks(blocks)) => (None, Some(blocks)),
+            Some(Picks::Blocks { list, .. }) => (None, Some(list)),
             None => (None, None),
         };
         // The first token's row as the kernel numbers them.
@@ -1382,8 +1396,8 @@ impl<'g> Kernels<'g> {
             Some(blocks) => launch.arg(blocks),
             None => launch.arg(&null),
         };
-        let [block_count, own] = [blocks.map_or(0, CudaView::len), own].map(int);
-        launch.arg(&block_count).arg(&own);
+        let [block_count, block_rows, own] = gathered.map(int);
+        launch.arg(&block_count).arg(&block_rows).arg(&own);
         let dim = |n: usize| u32::try_from(n).expect("blocks fit in u32");
         let config = LaunchConfig {
             grid_dim: (

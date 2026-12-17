@@ -627,18 +627,25 @@ fn blocks_pool_their_rows_normed_and_turned() {
     );
 }
 
-/// The host's mask bytes, a byte a tile of rows and token: a token's bits are its picked blocks and
-/// every block from the first it does not see on.
-fn mask_on_host(picks: &[Vec<u32>], rows: usize, start: usize, stride: usize) -> Vec<u8> {
+/// The host's mask bytes, a byte a tile of rows and token: a token's bits are the rows of its
+/// picked blocks of `ratio` rows and of every block from the first it does not see whole on.
+fn mask_on_host(
+    picks: &[Vec<u32>],
+    rows: usize,
+    start: usize,
+    stride: usize,
+    ratio: usize,
+) -> Vec<u8> {
     let tiles = rows.div_ceil(GROUP_KEYS);
     let per = GROUP_KEYS / MASK_BLOCK;
     let mut bytes = vec![0_u8; tiles * stride];
     for slot in 0..stride {
         let t = slot.min(picks.len() - 1);
-        let open = (start + t + 1) / MASK_BLOCK;
-        for block in 0..tiles * per {
+        let open = (start + t + 1) / ratio;
+        for bit in 0..tiles * per {
+            let block = bit * MASK_BLOCK / ratio;
             if block >= open || picks[t].contains(&u32::try_from(block).unwrap()) {
-                bytes[block / per * stride + slot] |= 1 << (block % per);
+                bytes[bit / per * stride + slot] |= 1 << (bit % per);
             }
         }
     }
@@ -646,14 +653,22 @@ fn mask_on_host(picks: &[Vec<u32>], rows: usize, start: usize, stride: usize) ->
 }
 
 /// Each token's picks, in key order, set its bits of the mask, and so do the blocks from its own
-/// unfinished one on; the slots past the tokens take the last token's bits.
+/// unfinished one on; the slots past the tokens take the last token's bits. A block takes one bit,
+/// several, or those of more than a tile.
 #[test]
 fn picks_set_their_tokens_bits() {
+    for ratio in [MASK_BLOCK, 2 * MASK_BLOCK, 3 * MASK_BLOCK, 10 * MASK_BLOCK] {
+        picks_of_blocks_set_their_bits(ratio);
+    }
+}
+
+/// [`picks_set_their_tokens_bits`] for blocks of `ratio` rows.
+fn picks_of_blocks_set_their_bits(ratio: usize) {
     let (tokens, start, k) = (11, 300, 20);
     let rows = start + tokens;
     let picks: Vec<Vec<u32>> = (0..tokens)
         .map(|t| {
-            let open = u32::try_from((start + t + 1) / MASK_BLOCK).unwrap();
+            let open = u32::try_from((start + t + 1) / ratio).unwrap();
             let step = u32::try_from(3 + t % 4).unwrap();
             (0..open).step_by(step as usize).take(k).collect()
         })
@@ -668,27 +683,29 @@ fn picks_set_their_tokens_bits() {
         .collect();
     let (flat, counts) = (GPU.upload(&flat).unwrap(), GPU.upload(&counts).unwrap());
     let mask = KERNELS
-        .pick_mask(&flat, &counts, k, tokens, rows, start, MASK_BLOCK)
+        .pick_mask(&flat, &counts, k, tokens, rows, start, ratio)
         .unwrap();
     let got = GPU.download(&mask.bytes).unwrap();
-    assert_eq!(got, mask_on_host(&picks, rows, start, mask.stride));
+    let want = mask_on_host(&picks, rows, start, mask.stride, ratio);
+    assert_eq!(got, want, "blocks of {ratio} rows");
 }
 
-/// Whether token `t` of a masked test attends over the rows of `block`: its own block, and a fifth
-/// of the blocks in the first of every three tiles, so that whole tiles go unpicked.
-fn picked(t: usize, block: usize, start: usize) -> bool {
+/// Whether token `t` of a masked test attends over the rows of `block`, of `ratio` rows: its own
+/// block, and a fifth of the blocks in the first of every three runs of eight, so that whole tiles
+/// go unpicked.
+fn picked(t: usize, block: usize, start: usize, ratio: usize) -> bool {
     let per = GROUP_KEYS / MASK_BLOCK;
-    block == (start + t) / MASK_BLOCK
+    block == (start + t) / ratio
         || (block % (3 * per) < per && (block * 7 + t * 3).is_multiple_of(5))
 }
 
 /// The rows the tokens of a test attend over: every row, or the blocks [`picked`] gives them in a
-/// mask, or a single token's blocks gathered.
+/// mask, or a single token's blocks, of as many rows as it says, gathered.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Over {
     All,
     Masked,
-    Gathered,
+    Gathered(usize),
 }
 
 /// The attention of `tokens` tokens after `start` rows, its rows split in parts of `part`, against
@@ -696,6 +713,16 @@ enum Over {
 /// gives it but for [`Over::All`], its group's key head, and its output is gated by the sigmoid of
 /// its gate.
 fn attends_as_the_host(tokens: usize, start: usize, part: Option<usize>, over: Over) {
+    attends_on(&KERNELS, tokens, start, part, over);
+}
+
+/// [`attends_as_the_host`] with `kernels`.
+fn attends_on(kernels: &Kernels, tokens: usize, start: usize, part: Option<usize>, over: Over) {
+    let gpu = kernels.gpu;
+    let ratio = match over {
+        Over::All | Over::Masked => MASK_BLOCK,
+        Over::Gathered(ratio) => ratio,
+    };
     let masked = over != Over::All;
     let (heads, kv_heads, dim) = (16, 2, 256);
     let rows = start + tokens;
@@ -710,7 +737,7 @@ fn attends_as_the_host(tokens: usize, start: usize, part: Option<usize>, over: O
         for h in 0..heads {
             let kv = h / (heads / kv_heads);
             let query = &queries[(t * heads + h) * dim..][..dim];
-            let seen = |r: usize| r <= start + t && (!masked || picked(t, r / MASK_BLOCK, start));
+            let seen = |r: usize| r <= start + t && (!masked || picked(t, r / ratio, start, ratio));
             let scores: Vec<f32> = (0..rows)
                 .map(|r| {
                     let key = &keys[(r * kv_heads + kv) * dim..][..dim];
@@ -735,22 +762,25 @@ fn attends_as_the_host(tokens: usize, start: usize, part: Option<usize>, over: O
         offset: dim,
         heads,
     };
-    let [queries, keys, cache] = [queries, keys, cache].map(|x| GPU.upload(&halves(&x)).unwrap());
+    let [queries, keys, cache] = [queries, keys, cache].map(|x| gpu.upload(&halves(&x)).unwrap());
     // A single token's blocks before its unfinished one, in key order.
-    let gathered = (0..(start + 1) / MASK_BLOCK)
-        .filter(|&block| picked(0, block, start))
+    let gathered = (0..(start + 1) / ratio)
+        .filter(|&block| picked(0, block, start, ratio))
         .map(|block| u32::try_from(block).unwrap())
         .collect::<Vec<_>>();
-    let (gathered, mask) = (GPU.upload(&gathered).unwrap(), mask_of(tokens, start));
+    let (gathered, mask) = (gpu.upload(&gathered).unwrap(), mask_of(gpu, tokens, start));
     let picks = match over {
         Over::All => None,
-        Over::Gathered => Some(Picks::Blocks(gathered.slice(..))),
+        Over::Gathered(ratio) => Some(Picks::Blocks {
+            list: gathered.slice(..),
+            ratio,
+        }),
         Over::Masked => Some(Picks::Mask(&mask)),
     };
-    let got = KERNELS
+    let got = kernels
         .attend_split(
             (&queries.slice(..), [&keys, &cache]),
-            &GPU.upload(&gates).unwrap().slice(..),
+            &gpu.upload(&gates).unwrap().slice(..),
             layout,
             kv_heads,
             dim,
@@ -760,11 +790,12 @@ fn attends_as_the_host(tokens: usize, start: usize, part: Option<usize>, over: O
         )
         .unwrap();
     let what = format!("{tokens} tokens after {start} rows in parts of {part:?}, over {over:?}");
-    assert_close(&floats(&got), &want, 2e-3, &what);
+    let got = gpu.download(&got).unwrap();
+    assert_close(&got, &want, 2e-3, &what);
 }
 
 /// The mask of the blocks [`picked`] gives `tokens` tokens after `start` rows.
-fn mask_of(tokens: usize, start: usize) -> Mask {
+fn mask_of(gpu: &Gpu, tokens: usize, start: usize) -> Mask {
     let rows = start + tokens;
     let stride = tokens.next_multiple_of(8);
     let per = GROUP_KEYS / MASK_BLOCK;
@@ -772,13 +803,13 @@ fn mask_of(tokens: usize, start: usize) -> Mask {
     for (i, byte) in bytes.iter_mut().enumerate() {
         let (tile, t) = (i / stride, (i % stride).min(tokens - 1));
         for bit in 0..per {
-            if picked(t, tile * per + bit, start) {
+            if picked(t, tile * per + bit, start, MASK_BLOCK) {
                 *byte |= 1 << bit;
             }
         }
     }
     Mask {
-        bytes: GPU.upload(&bytes).unwrap(),
+        bytes: gpu.upload(&bytes).unwrap(),
         stride,
     }
 }
@@ -817,8 +848,22 @@ fn tokens_attend_over_the_blocks_they_pick() {
 #[test]
 fn a_token_attends_over_the_blocks_it_picks_gathered() {
     for start in 600..604 {
-        attends_as_the_host(1, start, None, Over::Gathered);
-        attends_as_the_host(1, start, Some(32), Over::Gathered);
+        attends_as_the_host(1, start, None, Over::Gathered(4));
+        attends_as_the_host(1, start, Some(32), Over::Gathered(4));
+    }
+}
+
+/// On each architecture, a single token's gathered blocks hold as many rows as the model's file
+/// pools into one, within a tile of keys, across two, or more than a tile.
+#[test]
+fn a_gathered_block_holds_the_models_rows() {
+    for ordinal in Gpu::roomiest_of_each_architecture().unwrap() {
+        let gpu = Gpu::new(ordinal).unwrap();
+        let kernels = Kernels::new(&gpu).unwrap();
+        for ratio in [1, 3, 8, 40] {
+            attends_on(&kernels, 1, 603, None, Over::Gathered(ratio));
+            attends_on(&kernels, 1, 603, Some(32), Over::Gathered(ratio));
+        }
     }
 }
 

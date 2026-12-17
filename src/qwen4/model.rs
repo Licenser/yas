@@ -1830,7 +1830,9 @@ impl<'a> Model<'a> {
         let hd = a.head_dim;
         // A few tokens attend one by one, each as a single token, which gives their rows its bits.
         let alone = (2..=FEW).contains(&tokens);
-        let index = self.index(indexer, x, index_keys, blocks, start, alone)?;
+        // So do more whose picked blocks no mask tells apart.
+        let lists = alone || !Kernels::masks(self.config.indexer.ratio);
+        let index = self.index(indexer, x, index_keys, blocks, start, lists)?;
         let [full, new_keys, new_values] = self.products([q, k, v], x, x_rows)?;
         let prepare = |norm, rope_dim| Prepare {
             norm,
@@ -1877,14 +1879,14 @@ impl<'a> Model<'a> {
             start,
             tokens,
         )?;
-        if alone {
+        if alone || (tokens > 1 && matches!(index, Some(Index::Lists(_)))) {
             return self.attend_alone(&queries, &full, [keys, values], start, index.as_ref());
         }
         let gate_layout = HeadsIn {
             offset: hd,
             ..paired
         };
-        let picks = index.as_ref().map(Index::picks);
+        let picks = (index.as_ref()).map(|index| index.picks(self.config.indexer.ratio));
         let (queries, gates) = (queries.slice(..), full.slice(..));
         let kv = a.kv_heads;
         k.attend(
@@ -1924,7 +1926,11 @@ impl<'a> Model<'a> {
             let at = start + t;
             let picks = match index {
                 Some(Index::Lists(lists)) if (at + 1) / i.ratio > budget => {
-                    Some(Picks::Blocks(lists.slice(t * budget..(t + 1) * budget)))
+                    let list = lists.slice(t * budget..(t + 1) * budget);
+                    Some(Picks::Blocks {
+                        list,
+                        ratio: i.ratio,
+                    })
                 }
                 _ => None,
             };
@@ -2207,10 +2213,13 @@ enum Index {
 }
 
 impl Index {
-    /// The picks of a single token's list or of the mask.
-    fn picks(&self) -> Picks<'_> {
+    /// The picks of a single token's list of blocks of `ratio` rows, or of the mask.
+    fn picks(&self, ratio: usize) -> Picks<'_> {
         match self {
-            Self::Lists(lists) => Picks::Blocks(lists.slice(..)),
+            Self::Lists(lists) => Picks::Blocks {
+                list: lists.slice(..),
+                ratio,
+            },
             Self::Mask(mask) => Picks::Mask(mask),
         }
     }
