@@ -7,7 +7,7 @@ mod fixture;
 mod tests;
 
 use crate::experts::card::{Backed, Card};
-use crate::experts::costs::{Copying, Costs, Rate};
+use crate::experts::costs::{Copying, Costs, Prices};
 use crate::experts::heat::{Heat, Heats, Weight};
 use crate::experts::limits::{
     AHEAD_SHARE, LENT_AHEAD, MOST_ARRIVING, PREFETCH_TOKENS, READY, SPARE, STEP_TOKENS,
@@ -28,7 +28,6 @@ use crate::host;
 use crate::matrix::Space;
 use crate::probes::{self, Refusal};
 use crate::threads::{Awake, crew};
-use crate::timings::count;
 use crate::weights::Weights;
 use crate::weights::plan::{Placed, Plan, Planned, ReadError};
 use cudarc::driver::CudaSlice;
@@ -163,7 +162,7 @@ struct State<'a> {
     layers: Vec<Option<Layer<'a>>>,
     heats: Heats,
     /// What the host takes for the experts it runs in passes of many tokens.
-    host: Rate,
+    host: Prices,
     streaming: Option<Streaming>,
     /// The trades of the running pass to come, the last first, out of how many.
     trades: (Vec<Trade>, usize),
@@ -214,7 +213,7 @@ impl<'a> Places<'a> {
                 cards: cards.collect::<Result<_, _>>()?,
                 layers: Vec::new(),
                 heats: Heats::default(),
-                host: Rate::default(),
+                host: Prices::default(),
                 streaming: None,
                 trades: (Vec::new(), 0),
                 returning: Vec::new(),
@@ -1433,8 +1432,8 @@ impl<'a> Held<'_, 'a> {
         {
             streaming.next = Some(told.ahead(own));
         }
-        if let Some((bytes, took)) = timed.host.filter(|&(bytes, _)| bytes.0 > 0) {
-            host.push(took.as_secs_f64() / count(bytes.0));
+        if let Some((bytes, took)) = timed.host {
+            host.push(bytes, took);
         }
         Ok(out)
     }

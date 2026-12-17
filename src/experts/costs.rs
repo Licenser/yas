@@ -18,7 +18,14 @@ pub(super) type Rate = Timings<3, 15>;
 /// What running experts took of late by the bytes gone over, for each doubling of them, as little
 /// work is mostly what any takes to start.
 #[derive(Debug, Default)]
-pub(super) struct Prices(BTreeMap<u32, Timings<1, 15>>);
+pub(super) struct Prices(BTreeMap<u32, Price>);
+
+/// What work of about one size takes, in seconds for each byte.
+#[derive(Debug, Default)]
+struct Price {
+    latest: Timings<1, 15>,
+    typical: f64,
+}
 
 impl Prices {
     /// Adds that going over `bytes` took `took`.
@@ -26,7 +33,18 @@ impl Prices {
         let Some(size) = bytes.0.checked_ilog2() else {
             return;
         };
-        (self.0.entry(size).or_default()).push(took.as_secs_f64() / count(bytes.0));
+        let price = self.0.entry(size).or_default();
+        (price.latest).push(took.as_secs_f64() / count(bytes.0));
+        price.typical = price.latest.typical().unwrap_or_default();
+    }
+
+    /// The price of work of `bytes`, by the nearest size timed.
+    fn nearest(&self, bytes: Bytes) -> Option<f64> {
+        let size = bytes.0.max(1).ilog2();
+        let below = self.0.range(..=size).next_back();
+        let sides = below.into_iter().chain(self.0.range(size..).next());
+        let nearest = sides.min_by_key(|(timed, _)| timed.abs_diff(size));
+        nearest.map(|(_, price)| price.typical)
     }
 
     /// How many sizes were timed.
@@ -209,21 +227,18 @@ impl Told {
 
 /// What copies and the host's work cost.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Costs {
-    /// The bytes the link copies while the host goes over one.
-    host: f64,
+pub(super) struct Costs<'c> {
     link: Option<Clock>,
+    /// What the link takes to copy a byte, once timed.
+    rate: Option<f64>,
+    host: &'c Prices,
 }
 
-impl Costs {
-    /// Those by the times of the `link` and the `host`; until both are known, the two take as long
-    /// for an expert of [`HOST_TOKENS`] tokens.
-    pub(super) fn of(link: &Link, host: &Rate) -> Self {
-        let timed = host.typical().zip(link.rate.typical());
-        Self {
-            host: timed.map_or(1.0 / count(1 + HOST_TOKENS), |(host, link)| host / link),
-            link: link.clock(),
-        }
+impl<'c> Costs<'c> {
+    /// Those by the times of the `link` and, by the size of its work, of the `host`.
+    pub(super) fn of(link: &Link, host: &'c Prices) -> Self {
+        let (rate, link) = (link.rate.typical(), link.clock());
+        Self { link, rate, host }
     }
 
     /// Those of `loose` to copy from `now` on, into `room`, for the layer to end the soonest: copies
@@ -234,9 +249,10 @@ impl Costs {
         order.sort_by_key(|expert| Reverse(expert.tokens));
         let idle = self.link.map(|link| link.idle(now));
         let behind = idle.map_or(0.0, |idle| (-idle).max(0.0));
+        let mut on_host = Bytes(loose.iter().map(|expert| expert.on_host().0).sum());
         let mut split = Split {
             copies: behind,
-            host: loose.iter().map(|expert| self.run(expert)).sum(),
+            host: self.host(on_host),
             picks: loose.iter().map(|expert| expert.tokens).sum(),
         };
         // The quickest split that the room holds, and that of a room without end.
@@ -245,7 +261,8 @@ impl Costs {
         for (i, expert) in order.iter().enumerate() {
             copies += expert.bytes.0;
             split.copies = behind + count(copies);
-            split.host -= self.run(expert);
+            on_host.0 -= expert.on_host().0;
+            split.host = self.host(on_host);
             split.picks -= expert.tokens;
             let time = split.time(rows);
             for (which, holds) in [copies <= room.0, true].into_iter().enumerate() {
@@ -262,9 +279,12 @@ impl Costs {
         Sharing { over, told }
     }
 
-    /// What the host takes to run `expert`, in bytes copied meanwhile.
-    fn run(self, expert: &Loose) -> f64 {
-        count(expert.on_host().0) * self.host
+    /// What the host takes to go over `bytes`, in bytes copied meanwhile; until the link and the
+    /// host were timed, as long as copies of an expert of [`HOST_TOKENS`] tokens take.
+    fn host(self, bytes: Bytes) -> f64 {
+        let priced = self.rate.zip(self.host.nearest(bytes));
+        let ratio = priced.map_or(1.0 / count(1 + HOST_TOKENS), |(link, host)| host / link);
+        count(bytes.0) * ratio
     }
 }
 

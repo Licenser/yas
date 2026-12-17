@@ -158,7 +158,7 @@ pub(crate) struct Spread<'p, 'a> {
     /// Memory for copies of the picked experts that no card holds.
     routed: Option<&'p mut CopyMemory>,
     /// What decides which of them the host runs, where the pass may copy them.
-    costs: Option<Costs>,
+    costs: Option<Costs<'p>>,
 }
 
 impl<'p, 'a> Spread<'p, 'a> {

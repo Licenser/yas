@@ -13,6 +13,17 @@ fn rate(seconds: f64) -> Rate {
     rate
 }
 
+/// Work that takes `seconds` a byte, whatever its size.
+fn prices(seconds: f64) -> Prices {
+    let mut prices = Prices::default();
+    let bytes = 1 << 40;
+    prices.push(
+        Bytes(bytes),
+        Duration::from_secs_f64(seconds * count(bytes)),
+    );
+    prices
+}
+
 /// A link that copies a byte in `seconds`.
 fn link(seconds: f64) -> Link {
     Link {
@@ -74,7 +85,8 @@ proptest! {
         let rows = Rows { tokens, row: Bytes(row), anyway };
         let (mut link, now) = (link(a_copy), Instant::now());
         link.queued(Bytes(behind), now);
-        let costs = Costs::of(&link, &rate(a_run));
+        let host = prices(a_run);
+        let costs = Costs::of(&link, &host);
         let over = costs.share(&experts, rows, Bytes(room), now).over;
         let bytes = |there: &dyn Fn(&Loose) -> bool| -> usize {
             experts.iter().filter(|expert| there(expert)).map(|expert| expert.bytes.0).sum()
@@ -120,7 +132,8 @@ proptest! {
 /// single token picked is not.
 #[test]
 fn an_expert_of_many_tokens_is_copied_before_anything_was_timed() {
-    let costs = Costs::of(&Link::default(), &Rate::default());
+    let host = Prices::default();
+    let costs = Costs::of(&Link::default(), &host);
     let rows = Rows {
         tokens: 64,
         row: Bytes(1 << 14),
@@ -149,4 +162,16 @@ fn each_doubling_of_work_has_a_price_of_its_own() {
         prices.push(Bytes(bytes), Duration::from_millis(1));
     }
     assert_eq!(prices.sizes(), 2);
+}
+
+/// The host's work is priced by the nearest size timed, so little work at what little took.
+#[test]
+fn the_host_works_at_the_price_of_the_nearest_size() {
+    let mut host = Prices::default();
+    host.push(Bytes(1 << 10), Duration::from_micros(10));
+    host.push(Bytes(1 << 30), Duration::from_millis(100));
+    let costs = Costs::of(&link(1e-10), &host);
+    let near = |a: f64, b: f64| (a / b - 1.0).abs() < 1e-6;
+    assert!(near(costs.host(Bytes(1 << 12)), 4.0 * 1e-5 / 1e-10));
+    assert!(near(costs.host(Bytes(1 << 28)), 0.025 / 1e-10));
 }

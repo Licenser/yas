@@ -1,4 +1,4 @@
-use super::{Blocks, Lending, Places, Settings};
+use super::{Blocks, Lending, Places, Prices, Settings};
 use crate::experts::fixture::{
     EXPERTS, Laid, MEMORY, both, cards, drawn, drawn_alike, layer_in, on, read_dense,
     wait_for_copies,
@@ -9,6 +9,7 @@ use crate::gguf::{GgmlType, Gguf};
 use crate::gpu::{Bytes, Gpu, Slot};
 use crate::pass::length::Lengths;
 use crate::sequence::fixture::only;
+use crate::timings::count;
 use crate::tokens::Position;
 use crate::weights::plan::Plan;
 use rand::rngs::StdRng;
@@ -16,6 +17,7 @@ use rand::{RngExt, SeedableRng};
 use std::collections::BTreeSet;
 use std::iter;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// The width of the layers' tokens.
 const DIM: usize = 256;
@@ -339,22 +341,23 @@ fn the_quicker_of_host_and_link_runs_the_experts_off_the_cards() {
             let laid = laid(&[card]);
             {
                 let state = &mut *laid.places.state();
-                let rates = [
-                    (&mut state.cards[0].link.rate, link),
-                    (&mut state.host, host),
-                ];
-                for (rate, seconds) in rates {
-                    (0..3).for_each(|_| rate.push(seconds));
-                }
+                (0..3).for_each(|_| state.cards[0].link.rate.push(link));
+                host_takes(&mut state.host, host);
             }
             assert_near(&laid.run(&x), &want, "a pass of many tokens");
             wait_for_copies(card);
             let state = &mut *laid.places.state();
             state.cards[0].link.learn(None).unwrap();
-            let timed = [&state.cards[0].link.rate, &state.host].map(|rate| rate.held() > 3);
+            let timed = [state.cards[0].link.rate.held() > 3, state.host.sizes() > 1];
             assert_eq!(timed, [link < host, host < link]);
         }
     }
+}
+
+/// Has the host take `seconds` a byte, whatever the size of its work.
+fn host_takes(prices: &mut Prices, seconds: f64) {
+    const MUCH: Bytes = Bytes::gib(1 << 10);
+    prices.push(MUCH, Duration::from_secs_f64(seconds * count(MUCH.0)));
 }
 
 /// On each architecture, long passes copy as many experts ahead of a layer as the link has time for
@@ -373,12 +376,8 @@ fn long_passes_copy_ahead_what_the_link_has_time_for() {
             let laid = loaded(file, [card], 2, None);
             {
                 let state = &mut *laid.places.state();
-                for (rate, seconds) in [
-                    (&mut state.cards[0].link.rate, link),
-                    (&mut state.host, host),
-                ] {
-                    (0..15).for_each(|_| rate.push(seconds));
-                }
+                (0..15).for_each(|_| state.cards[0].link.rate.push(link));
+                host_takes(&mut state.host, host);
             }
             for _ in 0..2 {
                 assert_near(&laid.run(&x), &want, "a long pass");
