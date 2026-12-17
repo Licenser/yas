@@ -682,10 +682,16 @@ fn add_brings_in_the_tensors_of_another_file() {
     let mut model = Gguf::open(&paths[0]).unwrap();
     model.add(&table).unwrap();
     assert_eq!(model.tensors().count(), 4);
+    assert!(
+        !model.looked_in(&table),
+        "before a tensor of it is asked for"
+    );
     assert_eq!(
         model.tensor("table").unwrap().bytes,
         &7.0_f32.to_le_bytes()[..]
     );
+    assert!(model.looked_in(&table));
+    assert!(!model.looked_in(&paths[0]));
     assert_eq!(model.metadata().str("general.name").unwrap(), "split");
 
     let again = write(

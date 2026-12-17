@@ -34,6 +34,8 @@ pub struct Gguf {
 struct Mapped {
     path: PathBuf,
     map: Arc<Mmap>,
+    /// Whether a tensor of it was looked up.
+    looked_in: AtomicBool,
 }
 
 /// Where bytes of a tensor lie: in which of the model's files, and from which byte of it on.
@@ -214,7 +216,18 @@ impl Gguf {
     /// The tensor called `name`.
     #[must_use]
     pub fn tensor(&self, name: &str) -> Option<TensorRef<'_>> {
-        self.tensors.get(name).map(|placed| self.view(placed))
+        let placed = self.tensors.get(name)?;
+        self.files[placed.file]
+            .looked_in
+            .store(true, Ordering::Relaxed);
+        Some(self.view(placed))
+    }
+
+    /// Whether [`Gguf::tensor`] found a tensor in the file at `path`.
+    #[must_use]
+    pub fn looked_in(&self, path: &Path) -> bool {
+        let mut files = self.files.iter().filter(|mapped| mapped.path == path);
+        files.any(|mapped| mapped.looked_in.load(Ordering::Relaxed))
     }
 
     /// Where `part`, bytes of one of the model's tensors, lies in the model's files; none when it
@@ -304,6 +317,7 @@ impl Mapped {
         Ok(Self {
             path: path.to_owned(),
             map: Arc::new(map),
+            looked_in: AtomicBool::new(false),
         })
     }
 
