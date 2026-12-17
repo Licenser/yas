@@ -358,6 +358,14 @@ impl Simd for Avx2 {
 
     #[inline]
     #[target_feature(enable = "avx2")]
+    unsafe fn sub_scales(bytes: [u8; 8]) -> __m256i {
+        let scales = _mm_cvtepu8_epi16(_mm_set1_epi64x(i64::from_le_bytes(bytes)));
+        let scales = _mm_slli_epi16::<3>(scales);
+        _mm256_set_m128i(scales, scales)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
     unsafe fn nine_bit_indices(low: &[u8; 64], high: [u8; 8]) -> [u16; 64] {
         use std::arch::x86_64::{_mm256_cmpeq_epi16, _mm256_cvtepu8_epi16};
         // Lane `j` of each 16 indices keeps bit `j` of their two bytes of `high`.

@@ -17,6 +17,8 @@ pub const BLOCK: usize = 256;
 pub struct Q8Token {
     values: Vec<i8>,
     scales: Vec<f32>,
+    /// The sum of each [`SUB`] values, for types whose weights are stored above a minimum.
+    sums: Vec<i16>,
 }
 
 impl Q8Token {
@@ -33,6 +35,22 @@ impl Q8Token {
             return unsafe { avx2::quantize(x) };
         }
         quantized(x)
+    }
+
+    /// `x` as the product of rows of `kind` takes it.
+    ///
+    /// # Panics
+    ///
+    /// When `x` is not whole blocks.
+    #[must_use]
+    pub fn of(kind: GgmlType, x: &[f32]) -> Self {
+        let mut token = Self::new(x);
+        if matches!(kind, GgmlType::Q4_K | GgmlType::Q5_K) {
+            let (subs, _) = token.values.as_chunks::<SUB>();
+            let sum = |values: &[i8; SUB]| values.iter().map(|&v| i16::from(v)).sum();
+            token.sums = subs.iter().map(sum).collect();
+        }
+        token
     }
 }
 
@@ -66,11 +84,15 @@ fn quantized(x: &[f32]) -> Q8Token {
         }
         *scale = max / 127.0;
     }
-    Q8Token { values, scales }
+    Q8Token {
+        values,
+        scales,
+        sums: Vec::new(),
+    }
 }
 
 /// Fills `out` with the products of a row, whole blocks of one type, with tokens of as many
-/// values, one product per token.
+/// values made by [`Q8Token::of`] for the type, one product per token.
 pub type Product = fn(&[u8], &[Q8Token], &mut [f32]);
 
 /// The integer product for rows of `kind`, if it has one: in vectors where the CPU has them.
@@ -173,6 +195,8 @@ trait Simd {
     unsafe fn topped(low: Self::Bytes, high: Self::Bytes) -> Self::Bytes;
     /// Per sub-block, its halves' signed scales of a byte each, times 8.
     unsafe fn byte_scales(bytes: &[u8; 16]) -> Self::BlockScales;
+    /// Per sub-block, a scale of a byte for both halves, times 8.
+    unsafe fn sub_scales(bytes: [u8; 8]) -> Self::BlockScales;
     /// Per 4 values of a block, the grid index: its byte of `low`, topped by its bit of `high`, the
     /// first byte's lowest first.
     unsafe fn nine_bit_indices(low: &[u8; 64], high: [u8; 8]) -> [u16; 64];
@@ -805,6 +829,132 @@ unsafe fn q6_k<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     unsafe { products(row, tokens, out, scale, unpack, decode) }
 }
 
+/// Per sub-block, the 6-bit scale and the 6-bit minimum packed in `q`: the first four's in a byte
+/// each, the others' low nibbles in the last four bytes and their top bits atop the first eight.
+fn scales_and_minimums(q: [u8; 12]) -> [[u8; 8]; 2] {
+    let word = |i: usize| u32::from_le_bytes([q[i], q[i + 1], q[i + 2], q[i + 3]]);
+    let (sixes, nibbles, pairs) = (0x3F3F_3F3F, 0x0F0F_0F0F, 0x0303_0303);
+    let eight = |firsts: u32, lasts: u32| {
+        let lasts = lasts & nibbles | (firsts >> 6 & pairs) << 4;
+        (u64::from(firsts & sixes) | u64::from(lasts) << 32).to_le_bytes()
+    };
+    [eight(word(0), word(8)), eight(word(4), word(8) >> 4)]
+}
+
+/// Takes from each of `out` a token's product with the row's minimums, which `packed` gives per
+/// block as the f16 unit and the bytes of [`scales_and_minimums`].
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn less_minimums<S: Simd, const B: usize>(
+    row: &[u8],
+    tokens: &[Q8Token],
+    out: &mut [f32],
+    packed: impl Fn(&[u8; B]) -> (u16, [u8; 12]),
+) {
+    let (blocks, _) = row.as_chunks::<B>();
+    for (b, block) in blocks.iter().enumerate() {
+        let (unit, packed) = packed(block);
+        let [_, minimums] = scales_and_minimums(packed);
+        // SAFETY: the CPU has `S`'s instruction set.
+        let unit = unsafe { S::half(unit) };
+        for (out, token) in out.iter_mut().zip(tokens) {
+            let sums = &token.sums.as_chunks::<{ BLOCK / SUB }>().0[b];
+            let total: i32 = (minimums.iter().zip(sums))
+                .map(|(&m, &sum)| i32::from(m) * i32::from(sum))
+                .sum();
+            add_block(out, -unit, token.scales[b], total);
+        }
+    }
+}
+
+/// Products of `Q4_K` rows: per value, a 4-bit level; per 32, a 6-bit scale, which counts eighths
+/// as the sums do, and a 6-bit minimum under the levels.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn q4_k<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+    let packed = |block: &[u8; 144]| alone::<12>(block, 4);
+    // SAFETY: the CPU has `S`'s instruction set.
+    let unpack = |block: &[u8; 144]| unsafe {
+        let [scales, _] = scales_and_minimums(packed(block));
+        S::sub_scales(scales)
+    };
+    let decode = |block: &[u8; 144], scales: &S::BlockScales, ib: usize| {
+        let low = block[16 + 32 * (ib / 2)..]
+            .first_chunk::<SUB>()
+            .expect("32 bytes of levels");
+        // SAFETY: the CPU has `S`'s instruction set.
+        unsafe {
+            let levels = S::bits(low, 4 * (ib % 2), 0xF);
+            Weights::<S> {
+                magnitudes: levels,
+                signs: levels,
+                scales: S::scales_of(*scales, ib),
+            }
+        }
+    };
+    // SAFETY: the CPU has `S`'s instruction set.
+    unsafe {
+        products(row, tokens, out, |block| u16_at(block, 0), unpack, decode);
+        less_minimums::<S, 144>(row, tokens, out, |block| (u16_at(block, 2), packed(block)));
+    }
+}
+
+/// Products of `Q5_K` rows: those of [`q4_k`] with a fifth bit atop each level, a byte of `qh`
+/// holding one for each of eight values 32 apart.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn q5_k<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+    let packed = |block: &[u8; 176]| alone::<12>(block, 4);
+    // SAFETY: the CPU has `S`'s instruction set.
+    let unpack = |block: &[u8; 176]| unsafe {
+        let [scales, _] = scales_and_minimums(packed(block));
+        S::sub_scales(scales)
+    };
+    let decode = |block: &[u8; 176], scales: &S::BlockScales, ib: usize| {
+        let high = block[16..]
+            .first_chunk::<SUB>()
+            .expect("32 bytes of fifth bits");
+        let low = block[48 + 32 * (ib / 2)..]
+            .first_chunk::<SUB>()
+            .expect("32 bytes of levels");
+        // SAFETY: the CPU has `S`'s instruction set.
+        unsafe {
+            let levels = S::topped(S::bits(low, 4 * (ib % 2), 0xF), S::bits(high, ib, 1));
+            Weights::<S> {
+                magnitudes: levels,
+                signs: levels,
+                scales: S::scales_of(*scales, ib),
+            }
+        }
+    };
+    // SAFETY: the CPU has `S`'s instruction set.
+    unsafe {
+        products(row, tokens, out, |block| u16_at(block, 0), unpack, decode);
+        less_minimums::<S, 176>(row, tokens, out, |block| (u16_at(block, 2), packed(block)));
+    }
+}
+
 /// Defines `product`, the integer product for rows of a kind in `$simd`'s operations, compiled
 /// with `$feature`s enabled.
 macro_rules! products_in {
@@ -856,6 +1006,16 @@ macro_rules! products_in {
                 // SAFETY: compiled with the instruction set the operations use.
                 unsafe { super::q6_k::<$simd>(row, tokens, out) }
             }
+            $(#[target_feature(enable = $feature)])*
+            unsafe fn q4_k(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+                // SAFETY: compiled with the instruction set the operations use.
+                unsafe { super::q4_k::<$simd>(row, tokens, out) }
+            }
+            $(#[target_feature(enable = $feature)])*
+            unsafe fn q5_k(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+                // SAFETY: compiled with the instruction set the operations use.
+                unsafe { super::q5_k::<$simd>(row, tokens, out) }
+            }
             // SAFETY: `super::product` hands these out only where the CPU has the instruction set.
             Some(match kind {
                 GgmlType::IQ2_XXS => |row, tokens, out| unsafe { iq2_xxs(row, tokens, out) },
@@ -867,6 +1027,8 @@ macro_rules! products_in {
                 GgmlType::IQ3_S => |row, tokens, out| unsafe { iq3_s(row, tokens, out) },
                 GgmlType::IQ2_S => |row, tokens, out| unsafe { iq2_s(row, tokens, out) },
                 GgmlType::Q6_K => |row, tokens, out| unsafe { q6_k(row, tokens, out) },
+                GgmlType::Q4_K => |row, tokens, out| unsafe { q4_k(row, tokens, out) },
+                GgmlType::Q5_K => |row, tokens, out| unsafe { q5_k(row, tokens, out) },
                 _ => return None,
             })
         }

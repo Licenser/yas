@@ -93,6 +93,8 @@ fn integer_product() -> impl Strategy<Value = (GgmlType, usize, usize, Vec<u8>, 
         Just(GgmlType::IQ3_S),
         Just(GgmlType::IQ2_S),
         Just(GgmlType::Q6_K),
+        Just(GgmlType::Q4_K),
+        Just(GgmlType::Q5_K),
     ];
     (kind, 1_usize..6, 1_usize..3, 1_usize..4).prop_flat_map(|(kind, rows, blocks, tokens)| {
         let cols = blocks * BLOCK;
@@ -193,7 +195,7 @@ proptest! {
     #[test]
     fn integer_rows_multiply_quantized_tokens(
         (kind, rows, blocks, bytes, x) in (
-            prop_oneof![Just(GgmlType::IQ2_XXS), Just(GgmlType::IQ2_XS), Just(GgmlType::IQ1_M), Just(GgmlType::MXFP4), Just(GgmlType::IQ3_XXS), Just(GgmlType::IQ1_S), Just(GgmlType::IQ3_S), Just(GgmlType::IQ2_S), Just(GgmlType::Q6_K)],
+            prop_oneof![Just(GgmlType::IQ2_XXS), Just(GgmlType::IQ2_XS), Just(GgmlType::IQ1_M), Just(GgmlType::MXFP4), Just(GgmlType::IQ3_XXS), Just(GgmlType::IQ1_S), Just(GgmlType::IQ3_S), Just(GgmlType::IQ2_S), Just(GgmlType::Q6_K), Just(GgmlType::Q4_K), Just(GgmlType::Q5_K)],
             1_usize..5,
             1_usize..3,
             1_usize..4,
@@ -210,7 +212,7 @@ proptest! {
         matrix.apply(&x, &mut out);
         let product = int8::product(kind).unwrap();
         for (t, token) in x.chunks_exact(cols).enumerate() {
-            let token = Q8Token::new(token);
+            let token = Q8Token::of(kind, token);
             for (r, row) in bytes.chunks_exact(bytes.len() / rows).enumerate() {
                 let mut alone = [f32::NAN];
                 product(row, std::slice::from_ref(&token), &mut alone);

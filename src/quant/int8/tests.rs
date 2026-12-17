@@ -7,7 +7,7 @@ use proptest::prelude::*;
 use std::ops::Range;
 
 /// The kinds with an integer product.
-const KINDS: [GgmlType; 9] = [
+const KINDS: [GgmlType; 11] = [
     GgmlType::IQ2_XXS,
     GgmlType::IQ2_XS,
     GgmlType::IQ1_M,
@@ -17,12 +17,19 @@ const KINDS: [GgmlType; 9] = [
     GgmlType::IQ3_S,
     GgmlType::IQ2_S,
     GgmlType::Q6_K,
+    GgmlType::Q4_K,
+    GgmlType::Q5_K,
 ];
 
 /// Activations spread over magnitudes, in `blocks` whole blocks.
 fn activations(blocks: usize) -> impl Strategy<Value = Vec<f32>> {
     let value = (-1.0_f32..1.0, -8_i32..8).prop_map(|(v, e)| v * 2.0_f32.powi(e));
     vec(value, blocks * BLOCK)
+}
+
+/// Whether weights of `kind` are stored above a minimum.
+fn has_minimum(kind: GgmlType) -> bool {
+    matches!(kind, GgmlType::Q4_K | GgmlType::Q5_K)
 }
 
 /// `bytes`, blocks of `kind`, with each super-block scale set to `scale`; `MXFP4` blocks keep
@@ -44,6 +51,9 @@ fn scaled(kind: GgmlType, mut bytes: Vec<u8>, scale: f16) -> Vec<u8> {
             block[208..].copy_from_slice(&scale.to_le_bytes());
         } else {
             block[..2].copy_from_slice(&scale.to_le_bytes());
+            if has_minimum(kind) {
+                block[2..4].copy_from_slice(&scale.to_le_bytes());
+            }
         }
     }
     bytes
@@ -59,7 +69,7 @@ fn case(tokens: Range<usize>) -> impl Strategy<Value = (GgmlType, Vec<u8>, Vec<Q
             (vec(any::<u8>(), size), -1.0_f32..1.0)
                 .prop_map(move |(bytes, scale)| scaled(kind, bytes, f16::from_f32(scale))),
             vec(
-                activations(blocks).prop_map(|x| Q8Token::new(&x)),
+                activations(blocks).prop_map(move |x| Q8Token::of(kind, &x)),
                 tokens.clone(),
             ),
         )
@@ -104,7 +114,12 @@ proptest! {
         for (t, (token, got)) in tokens.iter().zip(got).enumerate() {
             let terms = weights.iter().zip(decoded(token)).map(|(w, x)| f64::from(*w) * f64::from(x));
             let exact: f64 = terms.clone().sum();
-            let magnitude: f64 = terms.map(f64::abs).sum();
+            let mut magnitude: f64 = terms.map(f64::abs).sum();
+            if has_minimum(kind) {
+                // A level and its minimum round apart: up to 31 steps of scale and one of minimum.
+                let unit = f64::from(f16::from_le_bytes([row[0], row[1]]).to_f32()).abs();
+                magnitude += decoded(token).iter().map(|x| f64::from(x.abs())).sum::<f64>() * unit * 63.0 * 32.0;
+            }
             let off = (f64::from(got) - exact).abs();
             prop_assert!(off <= 8.0 * f64::from(f32::EPSILON) * magnitude, "{kind} token {t}: {got} vs {exact}");
         }
@@ -169,12 +184,7 @@ fn tokens_are_whole_blocks() {
 
 #[test]
 fn kinds_without_an_integer_product_have_none() {
-    for kind in [
-        GgmlType::F32,
-        GgmlType::Q8_0,
-        GgmlType::Q4_K,
-        GgmlType::Q5_K,
-    ] {
+    for kind in [GgmlType::F32, GgmlType::Q8_0, GgmlType::IQ4_NL] {
         assert!(product(kind).is_none(), "{kind}");
     }
 }

@@ -323,7 +323,8 @@ impl<'a> Matrix<'a> {
         let cols = self.layout.cols;
         assert!(x.len().is_multiple_of(cols), "tokens of {cols}");
         if self.layout.product.is_some() {
-            Tokens::Quantized(x.chunks_exact(cols).map(Q8Token::new).collect())
+            let token = |x| Q8Token::of(self.layout.kind, x);
+            Tokens::Quantized(x.chunks_exact(cols).map(token).collect())
         } else {
             Tokens::Floats(x)
         }

@@ -178,6 +178,10 @@ impl Simd for Native {
         std::array::from_fn(|ib| [scale(2 * ib), scale(2 * ib + 1)])
     }
 
+    unsafe fn sub_scales(bytes: [u8; 8]) -> [[i32; 2]; 8] {
+        bytes.map(|b| [8 * i32::from(b); 2])
+    }
+
     unsafe fn nine_bit_indices(low: &[u8; 64], high: [u8; 8]) -> [u16; 64] {
         std::array::from_fn(|k| u16::from(low[k]) | u16::from((high[k / 8] >> (k % 8)) & 1) << 8)
     }
