@@ -5,11 +5,22 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>yas</title>
 <base target="_blank">
+<link rel="icon" href="gui/icon.svg">
 <link rel="stylesheet" href="gui/app.css">
 </head>
 <body>
+<svg class="unseen" aria-hidden="true">
+  <symbol id="tubes" viewBox="4 6 226 102">
+    <path d="M12 16V50L24 62H51M60 16V88L48 100H16"/>
+    <path d="M98 16H128L140 28V62M131 36H104L92 45V53L104 62H131"/>
+    <path d="M220 16H184L172 25V30L184 39H208L220 48V53L208 62H172"/>
+  </symbol>
+</svg>
 <header class="bar">
-  <span class="bar__name">yas</span>
+  <svg class="sign bar__sign" role="img" aria-label="yas">
+    <use class="sign__tube" href="#tubes"/>
+    <g class="sign__lit"><use class="sign__glow" href="#tubes"/><use class="sign__core" href="#tubes"/></g>
+  </svg>
   <nav class="tabs" aria-label="Views">
     <a class="tab" href="#chat" target="_self">Chat</a>
     <a class="tab" href="#stats" target="_self">Stats</a>
@@ -18,6 +29,13 @@
 </header>
 <main>
   <section id="chat" class="view chat" aria-label="Chat">
+    <div class="hello">
+      <svg class="sign hello__sign" aria-hidden="true">
+        <use class="sign__tube" href="#tubes"/>
+        <g class="sign__lit"><use class="sign__glow" href="#tubes"/><use class="sign__core" href="#tubes"/></g>
+      </svg>
+      <p class="hello__text" id="hello"></p>
+    </div>
     <section class="card meters loading" id="loading" aria-label="Loading the model" hidden></section>
     <div class="messages" id="messages"></div>
     <p class="notice" id="notice" role="status" hidden></p>

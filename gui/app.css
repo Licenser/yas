@@ -146,8 +146,38 @@ button::after {
   border-bottom: 1px solid var(--border);
 }
 
-.bar__name {
-  font: 600 18px/1 var(--display);
+.bar__sign {
+  flex: none;
+  width: 62px;
+  height: 28px;
+}
+
+/* The neon sign: grey tubes, and over them the lit ones, which strike once the model is ready. */
+.sign {
+  fill: none;
+  overflow: visible;
+  stroke: var(--axis);
+  stroke-width: 8;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.sign__lit {
+  opacity: 0;
+}
+
+.lit .sign__lit {
+  opacity: 1;
+}
+
+.sign__glow {
+  stroke: var(--accent);
+  filter: drop-shadow(0 0 4px var(--glow)) drop-shadow(0 0 18px var(--glow));
+}
+
+.sign__core {
+  stroke: var(--heat-6);
+  stroke-width: 2.2;
 }
 
 .bar__model {
@@ -282,6 +312,37 @@ select {
   flex-direction: column;
   padding: 0;
   overflow: hidden;
+}
+
+/* An empty chat shows the sign in its middle, over the entry. */
+.hello {
+  display: none;
+  text-align: center;
+}
+
+.hello__sign {
+  width: min(300px, 60vw);
+  height: auto;
+  aspect-ratio: 226 / 102;
+}
+
+.hello__text {
+  min-height: 1.5em;
+  margin: 28px 16px 20px;
+  color: var(--ink-2);
+}
+
+.chat:has(.messages:empty) {
+  justify-content: center;
+  padding-bottom: 8vh;
+}
+
+.messages:empty {
+  display: none;
+}
+
+.chat:has(.messages:empty) .hello {
+  display: block;
 }
 
 .messages {
@@ -806,7 +867,7 @@ select {
 .loading {
   width: calc(100% - 32px);
   max-width: 800px;
-  margin: 24px auto 0;
+  margin: 0 auto 16px;
 }
 
 .loading .card__title::first-letter {
@@ -882,5 +943,30 @@ select {
   .tab {
     transition: 120ms ease-out;
     transition-property: background-color, color, filter, transform;
+  }
+
+  .lit .sign__lit {
+    animation: strike 1.2s linear;
+  }
+}
+
+/* A tube that strikes: it flickers before it stays lit. */
+@keyframes strike {
+  0%,
+  12%,
+  22%,
+  44% {
+    opacity: 0;
+  }
+
+  6%,
+  17%,
+  58%,
+  70% {
+    opacity: 1;
+  }
+
+  64% {
+    opacity: 0.4;
   }
 }

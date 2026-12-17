@@ -10,6 +10,7 @@ const BUDGET = "yas-thinking-budget";
 const list = document.getElementById("messages");
 const notice = document.getElementById("notice");
 const model = document.getElementById("model");
+const hello = document.getElementById("hello");
 const keyForm = document.getElementById("key");
 const keyText = document.getElementById("key-text");
 const composer = document.getElementById("composer");
@@ -40,11 +41,15 @@ function refused(error) {
   if (unkeyed) keyText.focus();
 }
 
-// Names the model in the bar once its load is done, which is drawn until then.
+// Names the model once its load is done, which is drawn until then, and lights the sign when there
+// is one.
 async function greet() {
   try {
     await loaded(server);
-    model.textContent = (await server.model()) ?? "no model loaded";
+    const name = await server.model();
+    model.textContent = name ?? "no model loaded";
+    hello.textContent = name ? `${name} is ready.` : "No model is loaded.";
+    document.documentElement.classList.toggle("lit", Boolean(name));
   } catch (error) {
     refused(error);
   }
