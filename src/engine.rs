@@ -379,7 +379,7 @@ impl Spacing {
         } else if end - last >= self.rest || replaces {
             marks.push(last);
         }
-        marks.into_iter().map(position).collect()
+        marks.into_iter().map(Position::after).collect()
     }
 }
 
@@ -490,9 +490,9 @@ impl<'d, 'a> Conversation<'d, 'a> {
         let trailer = (self.trailer).and_then(|trailer| trailer.start(prompt, form));
         let end = prompt.len();
         let marks = Marks {
-            trailer: trailer.map(position),
+            trailer: trailer.map(Position::after),
             users: (self.spacing).marks(users, read, end, self.replaces, SPARE_MARKS),
-            end: position(end),
+            end: Position::after(end),
         };
         self.last_user = users.last().copied();
         self.several = users.len() > 1;
@@ -516,7 +516,7 @@ impl<'d, 'a> Conversation<'d, 'a> {
         marks: &Marks,
     ) -> Vec<f32> {
         let held = self.read.len();
-        let reached = position(held + tokens.len());
+        let reached = Position::after(held + tokens.len());
         if tokens.is_empty() {
             let kept = self.marked.last().filter(|(at, _)| *at == reached);
             return kept
@@ -533,7 +533,7 @@ impl<'d, 'a> Conversation<'d, 'a> {
                 .unwrap_or_else(|err| panic!("the GPU cannot run the pass: {err}"));
         }
         let mut from = 0;
-        if position(held) < marks.end {
+        if Position::after(held) < marks.end {
             // A mark stands between two passes, so the tokens in front of each are read first.
             let at = |start: Position| (start.0 as usize).checked_sub(held);
             let users = (marks.users.iter().copied().filter_map(at)).filter(|&f| f < tokens.len());
@@ -682,10 +682,10 @@ impl<S, D> Held<S, D> {
     /// `None` when the prompt goes on after all it has read.
     fn reach(&self, prompt: &[TokenId], shared: usize) -> Option<Position> {
         if shared < self.read.len() || shared == prompt.len() {
-            let end = position(prompt.len());
+            let end = Position::after(prompt.len());
             let whole = shared == prompt.len() && self.marked.iter().any(|(at, _)| *at == end);
             // A prompt whose end has no logits kept leaves a token to read.
-            let last = position(shared.min(prompt.len().saturating_sub(1)));
+            let last = Position::after(shared.min(prompt.len().saturating_sub(1)));
             Some(if whole { end } else { last })
         } else {
             None
@@ -716,11 +716,6 @@ impl<S, D> Held<S, D> {
                 || turn.is_some_and(|start| trailed || (start.0 as usize) < shared),
         }
     }
-}
-
-/// The position of the token after `tokens` tokens.
-fn position(tokens: usize) -> Position {
-    Position(u32::try_from(tokens).unwrap_or(u32::MAX))
 }
 
 /// What a kept conversation offers a prompt.
@@ -845,7 +840,7 @@ impl<'d, 'a> Idle<'d, 'a> {
             if self.gpu.len() >= slots.0.get() {
                 self.leave(model, 1);
             }
-            let held = position(conversation.read.len());
+            let held = Position::after(conversation.read.len());
             self.fit(model, &mut model.sequence(), &(held..held));
             let started = Instant::now();
             return match conversation.restore(model) {
@@ -1056,7 +1051,7 @@ fn answer<'d, 'a>(
     let before = conversation.counts();
     let mut answered = generate::answer(job, read, tokenizer, context, |tokens, phase| {
         let held = conversation.read.len();
-        let reads = position(held)..position(held + tokens.len());
+        let reads = Position::after(held)..Position::after(held + tokens.len());
         idle.fit(model, &mut conversation.sequence, &reads);
         conversation.feed(tokens, phase, model, &marks)
     });

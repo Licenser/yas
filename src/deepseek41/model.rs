@@ -703,7 +703,7 @@ impl<'a> Model<'a> {
         sequence: &mut Sequence,
         beside: usize,
     ) -> Result<Bytes, GpuError> {
-        let to = Position(u32::try_from(beside).expect("positions fit in u32"));
+        let to = Position::after(beside);
         let lengths = self.lengths();
         let short = lengths.pass_bytes(PREFETCH_TOKENS - 1);
         let needs = sequence.needs(&(sequence.next()..to), short, true);

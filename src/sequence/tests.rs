@@ -1,6 +1,4 @@
-use super::{
-    GROUP_ROOM, LEAST_GROWTH, MARKS, Part, Parts, STEP, Sequence, Walk, position, room_for,
-};
+use super::{GROUP_ROOM, LEAST_GROWTH, MARKS, Part, Parts, STEP, Sequence, Walk, room_for};
 use crate::gpu::{Bytes, Gpu, GpuError, each_architecture};
 use crate::tokens::{Position, TokenCount, TokenId};
 use half::f16;
@@ -141,13 +139,12 @@ fn read(
         let held = joined.len() - flat.len();
         joined[held..].copy_from_slice(&halves(&flat));
         let sums = made(joined);
-        toy.group
-            .leave_on_host(Position(u32::try_from(all.len()).unwrap()));
+        toy.group.leave_on_host(Position::after(all.len()));
         toy.groups.on_host_mut()[done.clone()].copy_from_slice(&sums);
     }
     write(&mut toy.state, gpu, &state(&all));
     write(&mut toy.again, gpu, &state(&all));
-    sequence.read_to(Position(u32::try_from(all.len()).unwrap()));
+    sequence.read_to(Position::after(all.len()));
 }
 
 /// Writes `values` to the first numbers of `part`, wherever they lie.
@@ -253,7 +250,7 @@ fn lives(events: &[Event], gpu: Option<&Gpu>) -> Result<(), TestCaseError> {
             Event::Read(count) => {
                 let new: Vec<TokenId> = ids.by_ref().take(count).collect();
                 read(&mut sequence, gpu, &tokens, &new, false);
-                let start = Position(u32::try_from(tokens.len()).unwrap());
+                let start = Position::after(tokens.len());
                 tokens.extend(new);
                 prop_assert_eq!(
                     sequence.cut(gpu, start).unwrap(),
@@ -265,7 +262,7 @@ fn lives(events: &[Event], gpu: Option<&Gpu>) -> Result<(), TestCaseError> {
                 let new: Vec<TokenId> = ids.by_ref().take(count).collect();
                 read(&mut sequence, gpu, &tokens, &new, true);
                 let kept = at(count, kept).clamp(1, count - 1);
-                let to = Position(u32::try_from(tokens.len() + kept).unwrap());
+                let to = Position::after(tokens.len() + kept);
                 let left = sequence.cut(gpu, to).unwrap();
                 prop_assert_eq!(left.as_deref(), Some(&new[..kept]), "the tokens kept");
                 // What each pass replaces goes back by the model's own means, or from before it.
@@ -287,7 +284,7 @@ fn lives(events: &[Event], gpu: Option<&Gpu>) -> Result<(), TestCaseError> {
             Event::Rewind(share) => {
                 let to = at(tokens.len(), share);
                 let back = marks.iter().copied().rfind(|mark| *mark <= to);
-                let got = sequence.rewind(gpu, Position(u32::try_from(to).unwrap()));
+                let got = sequence.rewind(gpu, Position::after(to));
                 prop_assert_eq!(got.unwrap().map(|at| at.0 as usize), back);
                 if let Some(back) = back {
                     tokens.truncate(back);
@@ -370,7 +367,7 @@ proptest! {
             let toy = sequence.parts();
             [size_of_val(toy.each.on_host()), size_of_val(toy.groups.on_host())]
         };
-        let reads = position(held)..position(held + more);
+        let reads = Position::after(held)..Position::after(held + more);
         let needs = sequence.needs(&reads, Bytes(0), more > pass).0;
         let with = sequence.needs(&reads, Bytes(takes), more > pass).0;
         let beside = before - rows(&sequence).iter().sum::<usize>();
@@ -382,7 +379,7 @@ proptest! {
         let mut grown = [0; 2];
         for end in (held..held + more).step_by(pass).skip(1).chain([held + more]) {
             let from = rows(&sequence);
-            sequence.make_room(None, position(end)).unwrap();
+            sequence.make_room(None, Position::after(end)).unwrap();
             for ((grown, from), to) in grown.iter_mut().zip(from).zip(rows(&sequence)) {
                 if to > from {
                     // Rows lie beside those they grow from, the first of which it held before.

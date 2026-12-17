@@ -188,7 +188,7 @@ impl<'a> Compressor<'a> {
         kernels.rows.norm_rows(&mut latents, &norm)?;
         let first = start.0 as usize / ratio;
         let mut keys = gpu.suffix(&latents, 0)?;
-        let start = Position(u32::try_from(first * ratio).expect("positions fit in u32"));
+        let start = Position::after(first * ratio);
         let rotations = tables.spaced(gpu, &self.rope, start, self.ratio, groups)?;
         kernels.rope_rows(&mut keys, &rotations, width, self.rope_dim, Turn::Forward)?;
         kernels.fp4_rows(&mut keys, true)?;

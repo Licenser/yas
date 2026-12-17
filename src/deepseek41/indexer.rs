@@ -260,7 +260,7 @@ impl<'a> Indexer<'a> {
         kernels.rows.norm_rows(&mut keys, &norm)?;
         let groups = keys.len() / self.head_dim;
         let start = first * self.ratio as usize;
-        let start = Position(u32::try_from(start).expect("positions fit in u32"));
+        let start = Position::after(start);
         let rotations = tables.spaced(gpu, &self.rope, start, self.ratio, groups)?;
         kernels.rope_rows(
             &mut keys,

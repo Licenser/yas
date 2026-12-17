@@ -4,8 +4,7 @@ use super::learned::START;
 use super::queue::queue;
 use super::{
     Conversation, Desk, ENDS, Event, Holding, Idle, Job, Learned, LearnedError, Offer, Queue,
-    Reply, SPACING, Slots, Spacing, Teller, Trailer, answer, chosen, leaving, position, saved_room,
-    serve,
+    Reply, SPACING, Slots, Spacing, Teller, Trailer, answer, chosen, leaving, saved_room, serve,
 };
 use crate::calls::CallLog;
 use crate::chat::ChatTemplate;
@@ -536,21 +535,21 @@ fn conversations_that_open_alike_each_go_on_in_their_own() {
 fn long_trailed(turn: u32, in_front: bool) -> (Vec<TokenId>, Vec<Position>, u32) {
     let (mut prompt, mut users) = (ids(&[0, 2, 5, 6]), Vec::new());
     for past in 0..turn {
-        users.push(position(prompt.len()));
+        users.push(Position::after(prompt.len()));
         prompt.extend(ids(&[2, 10 + past, 2, 30 + past, 1]));
     }
     let message = ids(&[2, 10 + turn]);
     let trailer = [&ids(&[2, 20 + turn])[..], &[TokenId(50); 40]].concat();
     let start = if in_front {
-        let start = position(prompt.len());
+        let start = Position::after(prompt.len());
         prompt.extend(trailer);
-        users.push(position(prompt.len()));
+        users.push(Position::after(prompt.len()));
         prompt.extend(message);
         start
     } else {
-        users.push(position(prompt.len()));
+        users.push(Position::after(prompt.len()));
         prompt.extend(message);
-        let start = position(prompt.len());
+        let start = Position::after(prompt.len());
         prompt.extend(trailer);
         start
     };

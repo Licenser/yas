@@ -960,13 +960,16 @@ impl<N> Saved<N> {
     /// The position of its next token.
     #[must_use]
     pub fn next(&self) -> Position {
-        position(self.next)
+        Position::after(self.next)
     }
 
     /// Where the sequence can go back to, earliest first.
     #[must_use]
     pub fn marks(&self) -> Vec<Position> {
-        self.marks.iter().map(|mark| position(mark.at)).collect()
+        self.marks
+            .iter()
+            .map(|mark| Position::after(mark.at))
+            .collect()
     }
 
     /// Host memory it takes.
@@ -1006,7 +1009,7 @@ impl<P: Parts> Sequence<P> {
     /// The position of its next token.
     #[must_use]
     pub fn next(&self) -> Position {
-        position(self.next)
+        Position::after(self.next)
     }
 
     /// What it holds.
@@ -1023,7 +1026,10 @@ impl<P: Parts> Sequence<P> {
     /// Where it can go back to, earliest first.
     #[must_use]
     pub fn marks(&self) -> Vec<Position> {
-        self.marks.iter().map(|mark| position(mark.at)).collect()
+        self.marks
+            .iter()
+            .map(|mark| Position::after(mark.at))
+            .collect()
     }
 
     /// The most tokens of a pass that [`Sequence::cut`] takes it back inside.
@@ -1132,7 +1138,7 @@ impl<P: Parts> Sequence<P> {
     ) -> Result<(), GpuError> {
         self.settle();
         let pass = self.next..self.next + tokens.len();
-        self.make_room(gpu, position(pass.end))?;
+        self.make_room(gpu, Position::after(pass.end))?;
         if !back || !(2..=self.back).contains(&tokens.len()) {
             return Ok(());
         }
@@ -1442,9 +1448,4 @@ fn roomy(gpu: Option<&Gpu>, memory: Values<u8>, bytes: usize) -> Result<Values<u
     }
     drop(memory);
     Values::zeros(gpu, bytes)
-}
-
-/// The position of the token after `tokens` tokens.
-fn position(tokens: usize) -> Position {
-    Position(u32::try_from(tokens).expect("positions fit in u32"))
 }

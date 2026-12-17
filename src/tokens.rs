@@ -27,3 +27,15 @@ pub struct TokenId(pub u32);
 /// A token's index in its sequence, counted from 0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Position(pub u32);
+
+impl Position {
+    /// That of the token after `tokens` tokens.
+    ///
+    /// # Panics
+    ///
+    /// When the tokens are more than positions count.
+    #[must_use]
+    pub fn after(tokens: usize) -> Self {
+        Self(u32::try_from(tokens).expect("positions fit in u32"))
+    }
+}

@@ -950,7 +950,7 @@ impl<'a> Model<'a> {
         }
         sequence.settle();
         let at = sequence.next().0 as usize;
-        sequence.make_room(Some(self.gpu), position(at + most))?;
+        sequence.make_room(Some(self.gpu), Position::after(at + most))?;
         let behind = sequence.parts().notes.behind.tokens().len();
         let mut held = self.hold(trunk..trunk + 1, behind + 1, sequence)?;
         let Remembered {
@@ -1221,7 +1221,7 @@ impl<'a> Model<'a> {
                 held.copy_ahead(&following.moe.routed, count)?;
             }
         }
-        sequence.read_to(position(start + count));
+        sequence.read_to(Position::after(start + count));
         Ok(streams)
     }
 
@@ -1642,7 +1642,7 @@ impl<'a> Model<'a> {
         let one = HeadsIn::packed(1, i.head_dim);
         let unturned = prepare(None, 0);
         let dim = i.head_dim;
-        let mut joined = index_keys.joined(gpu, position(start), tokens)?;
+        let mut joined = index_keys.joined(gpu, Position::after(start), tokens)?;
         let (to, at) = joined.pass();
         k.prepare_heads(&raw, one, unturned, to, dim, at / dim, start, tokens)?;
         let (done, seen) = (start / i.ratio, (start + tokens) / i.ratio);
@@ -1684,7 +1684,7 @@ impl<'a> Model<'a> {
             exact: Exact::InF32,
         };
         let seen = Seen {
-            start: position(start),
+            start: Position::after(start),
             tokens,
             ratio: i.ratio,
             keys: seen,
@@ -1776,9 +1776,4 @@ struct Read {
     projected: Buffer<f32>,
     /// The token's picks, where its read routed it.
     route: Option<Route>,
-}
-
-/// The position of the token after `tokens` tokens.
-fn position(tokens: usize) -> Position {
-    Position(u32::try_from(tokens).expect("positions fit in u32"))
 }
