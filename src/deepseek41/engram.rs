@@ -12,9 +12,9 @@ use crate::ngram::Hashes;
 use crate::ops::{mean_square, sigmoid};
 use crate::probes;
 use crate::rows::THREADS;
+use crate::threads::crew;
 use crate::weights::Weights;
 use cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg};
-use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::sync::{LazyLock, OnceLock};
 
@@ -23,6 +23,9 @@ const READERS: usize = 64;
 
 /// The most rows one read-ahead job reads in turn.
 const ROWS_A_READ: usize = 64;
+
+/// Jobs of a look-up for each thread of the crew, so that none waits long for the last.
+const LOOK_UPS_A_THREAD: usize = 16;
 
 /// The threads that read the tables' rows ahead of the layers, on the CPUs of the thread that first
 /// asks for them.
@@ -227,8 +230,14 @@ impl<'a> Engram<'a> {
         let width = self.table.cols();
         assert_eq!(out.len(), rows.len() * width, "a row for each lookup");
         probes::look_up_start(self.index, rows.len());
-        (rows.par_iter().zip(out.par_chunks_exact_mut(width)))
-            .for_each(|(row, out)| self.table.row(*row, out));
+        let crew = crew();
+        let each = rows.len().div_ceil(crew.threads() * LOOK_UPS_A_THREAD);
+        let tasks = rows.chunks(each).zip(out.chunks_mut(each * width));
+        crew.for_each(tasks.collect(), |(rows, out): (&[usize], &mut [f32])| {
+            for (&row, out) in rows.iter().zip(out.chunks_exact_mut(width)) {
+                self.table.row(row, out);
+            }
+        });
         probes::look_up_done(self.index);
     }
 
