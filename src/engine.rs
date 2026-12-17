@@ -879,7 +879,7 @@ struct Desk<'m, 'g, 'd, 'a> {
 /// breaker that rests it, for a model that decodes with drafts, `own` the rule of the drafts of the
 /// model's own next-token layer, and `watch` is told what each answer came to, with the model as
 /// the answer left it. While no job waits it does the work between answers, in the order of its
-/// list: while the drafter rests, its tests over the conversation answered last.
+/// list: it learns the picks, and while the drafter rests tests it over the last conversation.
 #[expect(
     clippy::too_many_arguments,
     reason = "the jobs and the model, then what answers are read, learned, logged and drafted with"
@@ -906,7 +906,7 @@ pub fn serve(
     let idle = Idle::new(holding.saved);
     let mut desk = Desk { model, idle };
     loop {
-        let works: &mut [&mut dyn Work<Desk>] = &mut [&mut rest];
+        let works: &mut [&mut dyn Work<Desk>] = &mut [&mut learned, &mut rest];
         let Some(mut job) = next(&queue, works, &mut desk) else {
             break;
         };
@@ -918,7 +918,6 @@ pub fn serve(
         );
         let mut conversation = (idle.take(&job.prompt, model, holding.slots, tokenizer))
             .unwrap_or_else(|| Conversation::new(model, drafts.clone(), own.clone()));
-        let (learned, rest) = (learned.as_mut(), rest.as_mut());
         let answered = answer(
             job,
             model,
@@ -926,9 +925,11 @@ pub fn serve(
             idle,
             tokenizer,
             holding.context,
-            learned,
-            rest,
+            rest.as_mut(),
         );
+        if let Some(learned) = &mut learned {
+            learned.answered();
+        }
         if let Some(log) = &log {
             log.record(Call {
                 at,
@@ -943,17 +944,14 @@ pub fn serve(
         idle.put(conversation, model);
         watch(&answered, model);
     }
-    // The last line of the log is written before serving ends.
+    // The last answer's picks are learned, and the files written, before serving ends.
+    learned.slice(&mut desk);
     drop((queue, log));
 }
 
-/// Answers `job` after what `conversation` holds of its prompt, in `model`, whose picks `learned`
-/// then learns and whose drafter `rest` weighs, and gives what the answer came to; the `idle`
-/// conversations leave the GPU as the answer needs its memory.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "a job and what it is read in, then what its answer is bounded, learned and weighed by"
-)]
+/// Answers `job` after what `conversation` holds of its prompt, in `model`, whose drafter `rest`
+/// weighs, and gives what the answer came to; the `idle` conversations leave the GPU as the answer
+/// needs its memory.
 fn answer<'d, 'a>(
     job: Job,
     model: &mut Model,
@@ -961,7 +959,6 @@ fn answer<'d, 'a>(
     idle: &mut Idle<'d, 'a>,
     tokenizer: &Tokenizer,
     context: TokenCount,
-    learned: Option<&mut Learned>,
     rest: Option<&mut Rest>,
 ) -> Answered {
     let (read, marks) = conversation.resume(&job.prompt, &job.users, model, tokenizer);
@@ -978,9 +975,6 @@ fn answer<'d, 'a>(
     let drafts = conversation.settle(model, before);
     answered.drafted = TokenCount(u32::try_from(drafts.drafted).unwrap_or(u32::MAX));
     answered.drafts_kept = TokenCount(u32::try_from(drafts.kept).unwrap_or(u32::MAX));
-    if let Some(learned) = learned {
-        learned.learn(model);
-    }
     if let Some(rest) = rest {
         // The answer decoded the tokens the sequence read past the prompt's end.
         let decoded = conversation.read.len().saturating_sub(marks.end.0 as usize);

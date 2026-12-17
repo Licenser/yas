@@ -1,18 +1,24 @@
 //! The profile of experts the engine learns from its answers.
 
+use super::Desk;
+use super::between::Work;
+use crate::aside::Aside;
 use crate::experts::Picks;
 use crate::experts::profile::{Profile, ProfileError};
 use crate::model::Model;
-use std::path::{Path, PathBuf};
-use std::{fs, io};
+use std::path::Path;
+use std::sync::mpsc::Receiver;
+use std::{fs, io, mem};
 
 /// The most picks a shipped layer starts a learned profile with, those of about 1,000 tokens.
 pub(super) const START: Picks = Picks(1 << 13);
 
-/// The profile the engine learns from its answers' picks, and the file it keeps it in.
+/// The profile the engine learns from its answers' picks, and the thread that keeps it in its file.
 pub struct Learned {
     pub(super) profile: Profile,
-    path: PathBuf,
+    file: Aside<Profile>,
+    /// Whether an answer has ended since the profile took the picks.
+    due: bool,
 }
 
 /// Why a learned profile was not opened.
@@ -22,6 +28,8 @@ pub enum LearnedError {
     File(#[source] io::Error),
     #[error("the learned profile does not fit the model: {0}")]
     Profile(#[from] ProfileError),
+    #[error("cannot start the thread that writes the learned profile: {0}")]
+    Thread(#[source] io::Error),
 }
 
 impl Learned {
@@ -31,7 +39,8 @@ impl Learned {
     /// # Errors
     ///
     /// [`LearnedError::File`] when the file cannot be read, [`LearnedError::Profile`] when it
-    /// holds no profile of layers of `experts` experts.
+    /// holds no profile of layers of `experts` experts, [`LearnedError::Thread`] when the thread
+    /// that writes it cannot start.
     pub fn open(
         path: &Path,
         shipped: Option<Profile>,
@@ -54,25 +63,52 @@ impl Learned {
             Err(err) => return Err(LearnedError::File(err)),
         };
         let path = path.to_owned();
-        Ok((Self { profile, path }, placing))
+        let keep = move |profiles| keep(&path, &profiles);
+        let learned = Self {
+            profile,
+            file: Aside::start("profile", keep).map_err(LearnedError::Thread)?,
+            due: false,
+        };
+        Ok((learned, placing))
     }
 
-    /// Adds the picks `model` made since the last call to the profile, writes it to its file, and
-    /// has a model that places its experts by a profile follow it.
-    pub(super) fn learn(&mut self, model: &mut Model) {
-        let picks = model.take_picks();
-        if picks.is_empty() {
-            return;
+    /// An answer has ended, whose picks are to be learned.
+    pub(super) fn answered(&mut self) {
+        self.due = true;
+    }
+}
+
+/// Learns the picks the model made since the last time, and has a model that places its experts by
+/// a profile follow it.
+impl Work<Desk<'_, '_, '_, '_>> for Learned {
+    fn slice(&mut self, desk: &mut Desk) -> bool {
+        if !mem::take(&mut self.due) {
+            return false;
         }
-        for (layer, picks) in picks.iter().enumerate() {
-            self.profile.add(layer, picks);
+        let picks = desk.model.take_picks();
+        if picks.iter().flatten().any(|picks| *picks != Picks(0)) {
+            for (layer, picks) in picks.iter().enumerate() {
+                self.profile.add(layer, picks);
+            }
+            self.file.hand(self.profile.clone());
+            if let Model::DeepSeek(model) = desk.model {
+                model.follow(&self.profile);
+            }
         }
-        if let Err(err) = self.profile.write(&self.path) {
-            let path = self.path.display();
+        true
+    }
+
+    /// Drops nothing: the model counts on, so the picks are learned with those of the next answer.
+    fn give_way(&mut self) {}
+}
+
+/// Writes the latest of `profiles` to the file at `path` whenever one comes.
+fn keep(path: &Path, profiles: &Receiver<Profile>) {
+    while let Ok(profile) = profiles.recv() {
+        let latest = profiles.try_iter().last().unwrap_or(profile);
+        if let Err(err) = latest.write(path) {
+            let path = path.display();
             tracing::warn!("cannot write the learned profile {path}: {err}");
-        }
-        if let Model::DeepSeek(model) = model {
-            model.follow(&self.profile);
         }
     }
 }

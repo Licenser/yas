@@ -152,7 +152,6 @@ fn alone(model: &mut Model, prompt: Vec<TokenId>, most: u32) -> Vec<Event> {
         &TOKENIZER,
         CONTEXT,
         None,
-        None,
     );
     let _ = model.take_picks();
     sent(events)
@@ -1106,7 +1105,6 @@ fn a_penalized_answer_is_the_same_with_drafts() {
             &TOKENIZER,
             CONTEXT,
             None,
-            None,
         );
         (conversation.counts().read, conversation.read)
     };
@@ -1162,7 +1160,6 @@ fn a_limit_ends_the_reasoning_with_drafts_as_without() {
             &mut Idle::default(),
             &tokenizer,
             CONTEXT,
-            None,
             None,
         );
         (conversation.counts(), conversation.read)
@@ -1397,71 +1394,52 @@ fn job() -> (Job, UnboundedReceiver<Event>) {
     asking((2..7).map(TokenId).collect(), 6)
 }
 
-/// The learned profile's file holds each answer's picks once its job is answered, alone or from
-/// the queue.
+/// Once serving ends, the learned profile's file holds the picks of all answers, also of one that a
+/// waiting job followed at once.
 #[test]
-fn each_answers_picks_are_in_the_learned_profiles_file() {
+fn every_answers_picks_are_in_the_learned_profiles_file() {
     let tiny = Reference::open("tiny.gguf");
-    let (config, context) = (tiny.config(), TokenCount(64));
-    let experts = config.moe.experts;
-    let mut model = Model::DeepSeek(Box::new(
-        DeepSeek::load(tiny.gguf(), config, &[], Readers::default(), context, None).unwrap(),
-    ));
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("learned.bin");
-    let (mut learned, _) = Learned::open(&path, None, experts).unwrap();
-    let (unlearned, _events) = job();
-    let mut fresh = Conversation::new(&model, None, None);
-    answer(
-        unlearned,
-        &mut model,
-        &mut fresh,
-        &mut Idle::default(),
-        &TOKENIZER,
-        context,
-        None,
-        None,
-    );
-    let picks = model.take_picks();
-    assert!(picks.iter().flatten().any(|picks| *picks != Picks(0)));
-    let mut learnt = profile(&[], experts);
-    let mut answered = || {
+    let experts = tiny.config().moe.experts;
+    let mut model = host(&tiny);
+    let mut served = |count: usize, learned| {
+        let (sender, queue) = sync_channel(count);
+        let _events: Vec<_> = (0..count)
+            .map(|_| {
+                let (job, events) = job();
+                sender.send(job).unwrap();
+                events
+            })
+            .collect();
+        drop(sender);
+        let holding = holding(1);
+        serve(
+            queue,
+            &mut model,
+            &TOKENIZER,
+            holding,
+            learned,
+            None,
+            None,
+            None,
+            |_, _| {},
+        );
+        model.take_picks()
+    };
+    for count in [1, 2] {
+        let picks = served(count, None);
+        assert!(picks.iter().flatten().any(|picks| *picks != Picks(0)));
+        let mut learnt = profile(&[], experts);
         for (layer, picks) in picks.iter().enumerate() {
             learnt.add(layer, picks);
         }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("learned.bin");
+        let (learned, _) = Learned::open(&path, None, experts).unwrap();
+        let left = served(count, Some(learned));
+        assert!(left.iter().flatten().all(|picks| *picks == Picks(0)));
         let written = Profile::from_bytes(&fs::read(&path).unwrap(), experts).unwrap();
-        assert_eq!(written, learnt);
-    };
-    let (alone, _events) = job();
-    let mut fresh = Conversation::new(&model, None, None);
-    let learning = Some(&mut learned);
-    answer(
-        alone,
-        &mut model,
-        &mut fresh,
-        &mut Idle::default(),
-        &TOKENIZER,
-        context,
-        learning,
-        None,
-    );
-    answered();
-    let (jobs, queue) = sync_channel(1);
-    let (queued, _events) = job();
-    jobs.send(queued).unwrap();
-    drop(jobs);
-    serve(
-        queue,
-        &mut model,
-        &TOKENIZER,
-        holding(1),
-        Some(learned),
-        None,
-        None,
-        None,
-        |_, _| {},
-    );
-    answered();
+        assert_eq!(written, learnt, "{count} answers");
+    }
 }
 
 /// The model a watcher is given has the answer's picks in its shares since the load, also once
@@ -1568,7 +1546,6 @@ fn turn(
         &mut Idle::default(),
         &TOKENIZER,
         CONTEXT,
-        None,
         Some(rest),
     );
     sent(events)
@@ -1658,7 +1635,6 @@ fn a_drafter_that_leaves_rests_and_its_answers_read_no_drafts() {
         &mut Idle::default(),
         &TOKENIZER,
         CONTEXT,
-        None,
         rest,
     );
     assert_eq!(answered.drafted, TokenCount(0), "drafts read at rest");
@@ -1716,7 +1692,6 @@ fn an_answer_whose_tokens_reach_the_wait_starts_a_test_at_its_start() {
         &mut Idle::default(),
         &TOKENIZER,
         CONTEXT,
-        None,
         weighing,
     );
     assert!(rest.test.is_some(), "a test again after the job's answer");
@@ -1832,7 +1807,6 @@ fn the_breaker_weighs_an_answer_by_its_own_counts() {
         &mut Idle::default(),
         &TOKENIZER,
         context,
-        None,
         weighing,
     );
     assert!(conversation.counts().read > 0, "drafts read");
@@ -1847,7 +1821,6 @@ fn the_breaker_weighs_an_answer_by_its_own_counts() {
         &mut Idle::default(),
         &TOKENIZER,
         context,
-        None,
         weighing,
     );
     let decoded = conversation.read.len() - prompt.len();
