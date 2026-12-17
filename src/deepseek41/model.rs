@@ -12,7 +12,7 @@ use crate::deepseek41::attention::{
 use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::engram::Engram;
 use crate::deepseek41::hyper::{HyperConnection, Mix, Step, collapse, expand_and_collapse};
-use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Columns, Kernels, PART_KEYS, PARTS_BYTES};
+use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Kernels, PART_KEYS, PARTS_BYTES};
 use crate::deepseek41::load::{LoadError, Loader, Sublayer, mixes_for_sublayers};
 use crate::deepseek41::model::later::Later;
 use crate::experts::placement::{Cut, placement, plan_dense, plan_experts};
@@ -26,7 +26,7 @@ use crate::gpu::{
     Arena, Buffer, Bytes, CopyMemory, Download, Gpu, GpuError, Graph, Lane, Marker, SPAN_ALIGN,
     TokenFloats, Tokens,
 };
-use crate::lookup::reading_ahead;
+use crate::lookup;
 use crate::matrix::{Matrix, Resident};
 use crate::ngram::{Hashes, Lookback, NgramHash};
 use crate::ops::rms_norm;
@@ -38,7 +38,6 @@ use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
 use crate::weights::plan::{Placed, Plan, Planned, Reading};
 use cudarc::driver::CudaSlice;
-use rayon::prelude::*;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
@@ -2452,23 +2451,8 @@ impl<'a> Model<'a> {
         kernels: &Kernels,
         tokens: &[TokenId],
     ) -> Result<Buffer<f32>, GpuError> {
-        let gpu = kernels.gpu;
-        let (dim, width) = (self.config.dim, self.config.hyper.copies * self.config.dim);
-        let embeddings = gpu.upload(&self.embeddings(tokens))?;
-        // SAFETY: the copies below write each copy's columns, together the whole width.
-        let mut streams = unsafe { gpu.unwritten(tokens.len() * width) }?;
-        let embedding = Columns {
-            width: dim,
-            offset: 0,
-        };
-        for copy in 0..self.config.hyper.copies {
-            let to = Columns {
-                width,
-                offset: copy * dim,
-            };
-            kernels.copy_columns(&embeddings, embedding, &mut streams, to, dim)?;
-        }
-        Ok(streams)
+        let copies = self.config.hyper.copies;
+        lookup::streams_on_gpu(&kernels.rows, &self.embedding.matrix(), tokens, copies)
     }
 
     /// Each of `tokens`' embedding, in each copy of its stream.
@@ -2489,12 +2473,7 @@ impl<'a> Model<'a> {
 
     /// The embedding of each of `tokens`, one after another.
     fn embeddings(&self, tokens: &[TokenId]) -> Vec<f32> {
-        let dim = self.config.dim;
-        let matrix = self.embedding.matrix();
-        let mut rows = vec![0.0; tokens.len() * dim];
-        (tokens.par_iter().zip(rows.par_chunks_exact_mut(dim)))
-            .for_each(|(token, row)| matrix.row(token.0 as usize, row));
-        rows
+        lookup::embeddings(&self.embedding.matrix(), tokens)
     }
 
     /// Feeds `tokens` to `sequence` and gives the logits of the token after the last of them.
@@ -2570,7 +2549,7 @@ impl<'a> Model<'a> {
             Some(ngrams) if !engrams.is_empty() => {
                 let hashes = ngrams.hash(tokens, &mut sequence.lookback.clone());
                 let lookups: Vec<_> = engrams.iter().map(|e| e.lookup(&hashes)).collect();
-                reading_ahead(&lookups, || passes(sequence))
+                lookup::reading_ahead(&lookups, || passes(sequence))
             }
             _ => passes(sequence),
         };

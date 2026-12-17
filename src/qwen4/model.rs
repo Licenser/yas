@@ -10,6 +10,7 @@ use crate::gpu::{
     self, Arena, Buffer, Bytes, Gpu, GpuError, GpuMatrix, Graph, Tokens, int8_row_bytes,
 };
 use crate::index::{IndexHeads, MOST_SCORES, Seen};
+use crate::lookup;
 use crate::matrix::Matrix;
 use crate::ngram::{Before, HashTables, Lookback, NgramHash, NgramRules};
 use crate::qwen4::behind::Behind;
@@ -1494,14 +1495,7 @@ impl<'a> Model<'a> {
 
     /// The embeddings of `tokens`, a row each, on the GPU.
     fn embedded(&self, tokens: &[TokenId]) -> Result<Buffer<f32>, GpuError> {
-        let dim = self.config.dim;
-        let mut row = vec![0.0; dim];
-        let mut embedded = Vec::with_capacity(tokens.len() * dim);
-        for token in tokens {
-            self.embedding.row(token.0 as usize, &mut row);
-            embedded.extend_from_slice(&row);
-        }
-        self.gpu.upload(&embedded)
+        lookup::embeddings_on_gpu(self.gpu, &self.embedding, tokens)
     }
 
     /// Runs the next-token layer over the tokens of `embedded` from position `start` on, each
@@ -1537,21 +1531,12 @@ impl<'a> Model<'a> {
         sequence: &mut Sequence,
         captures: bool,
     ) -> Result<Buffer<f32>, GpuError> {
-        let gpu = self.gpu;
-        let config = &self.config;
-        let (dim, copies) = (config.dim, config.hyper.copies);
-        let count = tokens.len();
+        let (gpu, count) = (self.gpu, tokens.len());
         self.ready(sequence)?;
         self.make_room(sequence, sequence.position + count)?;
-        let mut row = vec![0.0; dim];
-        let mut streams = Vec::with_capacity(count * copies * dim);
-        for token in tokens {
-            self.embedding.row(token.0 as usize, &mut row);
-            for _ in 0..copies {
-                streams.extend_from_slice(&row);
-            }
-        }
-        let mut streams = gpu.upload(&streams)?;
+        let copies = self.config.hyper.copies;
+        let mut streams =
+            lookup::streams_on_gpu(&self.kernels.rows, &self.embedding, tokens, copies)?;
         let mut graphs =
             captures.then(|| self.graphs.lock().unwrap_or_else(PoisonError::into_inner));
         for l in 0..self.layers.len() {

@@ -1,5 +1,5 @@
 //! The rows of a matrix in memory that tokens name, as of embeddings and tables of n-grams: read
-//! from disk ahead, decoded by the crew, and brought to a GPU.
+//! from disk ahead, decoded by the crew, and brought to a GPU and into a model's streams there.
 
 #[cfg(test)]
 mod tests;
@@ -7,7 +7,9 @@ mod tests;
 use crate::gpu::{Buffer, Gpu, GpuError, Lane};
 use crate::matrix::Matrix;
 use crate::probes;
+use crate::rows::RowKernels;
 use crate::threads::crew;
+use crate::tokens::TokenId;
 use rayon::{ScopeFifo, ThreadPool, ThreadPoolBuilder};
 use std::sync::LazyLock;
 
@@ -41,6 +43,85 @@ pub fn start_readers() {
     LazyLock::force(&READ_AHEAD);
 }
 
+/// Writes into `out` the row of `matrix` that `row` gives for each of `names`, one after another.
+fn decode<N: Copy + Sync>(
+    matrix: &Matrix,
+    names: &[N],
+    row: impl Fn(N) -> usize + Sync,
+    out: &mut [f32],
+) {
+    let width = matrix.cols();
+    assert_eq!(out.len(), names.len() * width, "a row for each name");
+    // A single row is decoded sooner than the crew wakes.
+    if let &[name] = names {
+        return matrix.row(row(name), out);
+    }
+    let crew = crew();
+    let each = (names.len().div_ceil(crew.threads() * JOBS_A_THREAD)).max(1);
+    let jobs = names.chunks(each).zip(out.chunks_mut(each * width));
+    crew.for_each(jobs.collect(), |(names, out): (&[N], &mut [f32])| {
+        for (&name, out) in names.iter().zip(out.chunks_exact_mut(width)) {
+            matrix.row(row(name), out);
+        }
+    });
+}
+
+/// The row of `token` in a matrix with a row for each token of the vocabulary.
+fn row_of(token: TokenId) -> usize {
+    token.0 as usize
+}
+
+/// The rows of `embedding` that embed `tokens`, one after another.
+///
+/// # Panics
+///
+/// When the matrix lacks the row of a token.
+#[must_use]
+pub fn embeddings(embedding: &Matrix, tokens: &[TokenId]) -> Vec<f32> {
+    let mut rows = vec![0.0; tokens.len() * embedding.cols()];
+    decode(embedding, tokens, row_of, &mut rows);
+    rows
+}
+
+/// [`embeddings`] on `gpu`.
+///
+/// # Errors
+///
+/// [`GpuError::Driver`] when the GPU cannot hold or take them.
+///
+/// # Panics
+///
+/// As [`embeddings`].
+pub fn embeddings_on_gpu(
+    gpu: &Gpu,
+    embedding: &Matrix,
+    tokens: &[TokenId],
+) -> Result<Buffer<f32>, GpuError> {
+    gpu.upload_filled(tokens.len() * embedding.cols(), |out| {
+        decode(embedding, tokens, row_of, out);
+    })
+}
+
+/// The streams `tokens` enter a model of `copies` hyper-connected streams a token with, on the GPU
+/// of `kernels`: each token's row of `embedding` in each of its streams.
+///
+/// # Errors
+///
+/// [`GpuError::Driver`] when the GPU cannot hold or take them.
+///
+/// # Panics
+///
+/// As [`embeddings`].
+pub fn streams_on_gpu(
+    kernels: &RowKernels,
+    embedding: &Matrix,
+    tokens: &[TokenId],
+    copies: usize,
+) -> Result<Buffer<f32>, GpuError> {
+    let embedded = embeddings_on_gpu(kernels.gpu, embedding, tokens)?;
+    kernels.repeat_rows(&embedded, embedding.cols(), copies)
+}
+
 /// The rows tokens look up in one of a model's tables, a row for each look-up.
 #[derive(Clone, Copy, Debug)]
 pub struct Lookup<'m> {
@@ -64,19 +145,8 @@ impl Lookup<'_> {
     /// When `out` does not hold a row for each look-up, or the table lacks a row.
     pub fn decode(&self, out: &mut [f32]) {
         let Self { index, table, rows } = *self;
-        let width = table.cols();
-        assert_eq!(out.len(), self.values(), "a row for each look-up");
         probes::look_up_start(index, rows.len());
-        let crew = crew();
-        let each = rows.len().div_ceil(crew.threads() * JOBS_A_THREAD);
-        let jobs = rows
-            .chunks(each.max(1))
-            .zip(out.chunks_mut(each.max(1) * width));
-        crew.for_each(jobs.collect(), |(rows, out): (&[usize], &mut [f32])| {
-            for (&row, out) in rows.iter().zip(out.chunks_exact_mut(width)) {
-                table.row(row, out);
-            }
-        });
+        decode(table, rows, |row| row, out);
         probes::look_up_done(index);
     }
 

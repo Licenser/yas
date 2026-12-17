@@ -230,6 +230,37 @@ impl<'g> RowKernels<'g> {
         Ok(to)
     }
 
+    /// Each row of `from`, `width` floats, `copies` times, one after another.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `from` is not whole rows.
+    pub fn repeat_rows(
+        &self,
+        from: &CudaSlice<f32>,
+        width: usize,
+        copies: usize,
+    ) -> Result<Buffer<f32>, GpuError> {
+        assert!(from.len().is_multiple_of(width), "whole rows");
+        let n = from.len() * copies;
+        // SAFETY: the kernel writes every value.
+        let mut to = unsafe { self.gpu.unwritten(n) }?;
+        let [width, copies] = [width, copies].map(int);
+        let mut launch = self.gpu.launcher(&self.functions.repeat_rows);
+        launch.arg(from).arg(&mut to).arg(&width).arg(&copies);
+        launch.arg(&n);
+        self.gpu.timed(c"repeat_rows", 0, || {
+            // SAFETY: a thread copies a float of a row of `from` to one of the row's copies.
+            unsafe { launch.launch(spread(n)) }?;
+            Ok(())
+        })?;
+        Ok(to)
+    }
+
     /// Adds each row of `from` to the row of `to` that `rows` names in its place; no two name the
     /// same row.
     ///

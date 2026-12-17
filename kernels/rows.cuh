@@ -65,6 +65,15 @@ extern "C" __global__ void gather_rows(const float* from, const unsigned* rows, 
     }
 }
 
+// Copies each row of `from`, `width` floats, to `copies` rows of `to` one after another, `n` floats
+// in all. A thread a float of `to`.
+extern "C" __global__ void repeat_rows(const float* from, float* to, int width, int copies, size_t n) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        to[i] = from[i / width / copies * width + i % width];
+    }
+}
+
 // Adds each of the `count` rows of `from` to the row of `to` that `rows` names; no two name the
 // same row. A thread a float.
 extern "C" __global__ void scatter_add_rows(const float* from, const unsigned* rows, float* to, int count,

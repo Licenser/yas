@@ -98,6 +98,7 @@ group! {
     Rows in rows {
         norm_rows,
         gather_rows,
+        repeat_rows,
         scatter_add_rows,
         add_picks,
         route,
