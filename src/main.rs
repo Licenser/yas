@@ -39,7 +39,7 @@ use yas::tensors::TensorError;
 use yas::threads::{self, ThreadsError};
 use yas::tokenizer::{Tokenizer, TokenizerError};
 use yas::tokens::TokenCount;
-use yas::weights::plan::{Readers, Reading};
+use yas::weights::plan::Readers;
 
 /// How many jobs may wait while the engine answers another.
 const WAITING: QueueDepth = QueueDepth(16);
@@ -197,7 +197,7 @@ fn start(
     let started = Instant::now();
     tracing::info!("loading {}", path.display());
     threads::start(&threads::engine_cpus()?)?;
-    let mut gguf = Gguf::open(path)?;
+    let mut gguf = Gguf::open(path)?.telling(Arc::clone(load.progress()));
     if let Some(absent) = gguf.absent() {
         tracing::warn!("{absent}");
     }
@@ -243,7 +243,9 @@ fn start(
                     "own drafts come from Qwen4's next-token layer; this model ignores them"
                 );
             }
-            cli.drafter().map(drafts(cli)).transpose()?
+            cli.drafter()
+                .map(drafts(cli, load.progress()))
+                .transpose()?
         }
         Architecture::Qwen4(_) => None,
     };
@@ -253,7 +255,6 @@ fn start(
     };
     let (mut engine, queue) = Engine::new(id, prompter, WAITING);
     let loading = Loading {
-        progress: Arc::clone(load.progress()),
         board: Arc::clone(engine.board()),
         gguf,
         architecture,
@@ -353,8 +354,6 @@ fn profile_in(path: &Path, experts: usize) -> Result<Profile, StartError> {
 
 /// What the engine thread loads the model from, and reads its jobs with.
 struct Loading {
-    /// Where the engine thread tells how far the load has come.
-    progress: Arc<LoadProgress>,
     /// Where the engine thread tells what its answers came to.
     board: Arc<Board>,
     gguf: Gguf,
@@ -438,14 +437,10 @@ impl Loading {
             let drafting = Drafting::new(drafter, drafts.rule, self.context);
             (drafter, drafting, drafts.breaker(drafter))
         });
-        let reading = Reading {
-            readers: Readers::default(),
-            progress: Some(&self.progress),
-        };
         let loading = match self.architecture {
             Architecture::DeepSeek(config) => {
-                let ram = self.expert_ram;
-                DeepSeek::load_following(&self.gguf, config, &gpus, reading, PASS, profile, ram)
+                let (readers, ram) = (Readers::default(), self.expert_ram);
+                DeepSeek::load_following(&self.gguf, config, &gpus, readers, PASS, profile, ram)
                     .map(|model| Model::DeepSeek(Box::new(model)))
                     .map_err(|err| StartError::load(err, self.gguf.absent()))
             }
@@ -557,7 +552,7 @@ fn own_drafts(
 
 /// Opens the drafter at a path with the card, the rule and the breaker `cli` names; a breaker
 /// needs a gated rule, which is then the default in place of the tuned one.
-fn drafts(cli: &Cli) -> impl Fn(&Path) -> Result<Drafts, StartError> {
+fn drafts(cli: &Cli, progress: &Arc<LoadProgress>) -> impl Fn(&Path) -> Result<Drafts, StartError> {
     let (card, out) = (cli.draft_card(), cli.drafter_out());
     let gated = || (Verify::DEFAULT.parse()).expect("the default rule is of the forms");
     let default = || out.map_or(Rule::Tuned, |_| Rule::Set(gated()));
@@ -568,7 +563,9 @@ fn drafts(cli: &Cli) -> impl Fn(&Path) -> Result<Drafts, StartError> {
             Rule::Tuned => Err(StartError::Ungated),
         };
         let breaker = out.map(breaker).transpose()?;
-        let gguf = Gguf::open(path).map_err(StartError::DraftFile)?;
+        let gguf = Gguf::open(path)
+            .map_err(StartError::DraftFile)?
+            .telling(Arc::clone(progress));
         Ok(Drafts {
             gguf,
             card,

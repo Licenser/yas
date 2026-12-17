@@ -66,22 +66,6 @@ enum Target<'s> {
     Gpu(&'s Gpu, &'s mut GpuMatrix),
 }
 
-/// How a plan reads the model's files: with how many readers, telling whom how far it has come.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Reading<'p> {
-    pub readers: Readers,
-    pub progress: Option<&'p LoadProgress>,
-}
-
-impl From<Readers> for Reading<'_> {
-    fn from(readers: Readers) -> Self {
-        Self {
-            readers,
-            progress: None,
-        }
-    }
-}
-
 /// Memory the files are read into: pinned when the plan has GPUs, which copy straight out of it.
 enum Buffer {
     Pinned(Pinned),
@@ -133,24 +117,24 @@ impl<'a> Plan<'a> {
         Planned(self.slots.len() - 1)
     }
 
-    /// Reads the model's files once, front to back, as `reading` says, each matrix to its place;
-    /// those in memory into one region.
+    /// Reads the model's files once, front to back, with `readers`, each matrix to its place, those
+    /// in memory into one region, and tells the files' progress how far it has come.
     ///
     /// # Errors
     ///
     /// [`ReadError`] when a matrix cannot be read from the model's files to its place.
-    pub fn read<'p>(self, reading: impl Into<Reading<'p>>) -> Result<Placed<'a>, ReadError> {
+    pub fn read(self, readers: Readers) -> Result<Placed<'a>, ReadError> {
         gpu::tell_general(self.slots.iter().filter_map(|slot| match slot {
             Slot::Gpu(gpu, _, copy) => gpu.general_products(copy),
             Slot::Memory(_) => None,
         }));
-        self.read_with(Sizes::LOAD, reading.into())
+        self.read_with(Sizes::LOAD, readers)
     }
 
-    fn read_with(self, sizes: Sizes, reading: Reading) -> Result<Placed<'a>, ReadError> {
-        let Reading { readers, progress } = reading;
+    fn read_with(self, sizes: Sizes, readers: Readers) -> Result<Placed<'a>, ReadError> {
         let to_memory = self.in_memory();
         let Self { gguf, mut slots } = self;
+        let progress = gguf.progress();
         let pieces = (slots.iter())
             .map(|slot| {
                 let bytes = slot.matrix().bytes();
@@ -191,11 +175,9 @@ impl<'a> Plan<'a> {
             })
             .collect();
         let paths: Vec<&Path> = gguf.paths().collect();
-        if let Some(progress) = progress {
-            let to_gpus = pieces.iter().map(|piece| piece.len).sum::<usize>() - to_memory.0;
-            progress.expect(to_memory, Bytes(to_gpus));
-            progress.enter(Phase::Reading);
-        }
+        let to_gpus = pieces.iter().map(|piece| piece.len).sum::<usize>() - to_memory.0;
+        progress.expect(to_memory, Bytes(to_gpus));
+        progress.enter(Phase::Reading);
         reads.stream(&paths, readers, bytes, |parts| {
             deliver(parts, region.bytes_mut(), &mut targets, &gpus, progress)
         })?;
@@ -203,9 +185,7 @@ impl<'a> Plan<'a> {
         let bytes = region.bytes_mut();
         let locked = (pinning.filter(|_| !bytes.is_empty()))
             .map(|gpu| {
-                if let Some(progress) = progress {
-                    progress.enter(Phase::Locking);
-                }
+                progress.enter(Phase::Locking);
                 gpu.lock(bytes)
             })
             .transpose()
@@ -263,7 +243,7 @@ fn deliver(
     region: &mut [u8],
     targets: &mut [Target<'_>],
     gpus: &[&Gpu],
-    progress: Option<&LoadProgress>,
+    progress: &LoadProgress,
 ) -> Result<(), ReadError> {
     let mut queued = Ok(());
     let mut copies = Vec::with_capacity(parts.len());
@@ -282,9 +262,7 @@ fn deliver(
     }
     let in_memory: usize = copies.iter().map(|(_, bytes)| bytes.len()).sum();
     copy_into(region, copies);
-    if let Some(progress) = progress {
-        progress.in_memory(Bytes(in_memory));
-    }
+    progress.in_memory(Bytes(in_memory));
     let mut synchronized = Ok(());
     for gpu in gpus {
         let done = gpu.synchronize();
@@ -293,7 +271,7 @@ fn deliver(
         }
     }
     let placed = queued.and(synchronized).map_err(ReadError::Gpu);
-    if let (Ok(()), Some(progress)) = (&placed, progress) {
+    if placed.is_ok() {
         progress.on_gpus(Bytes(on_gpus));
     }
     placed

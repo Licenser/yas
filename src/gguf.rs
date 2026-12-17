@@ -1,6 +1,7 @@
 //! Reads GGUF model files: their metadata, and their tensors mapped from disk.
 
 use crate::gpu::Bytes;
+use crate::progress::LoadProgress;
 use memmap2::{Advice, Mmap};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -25,6 +26,8 @@ pub struct Gguf {
     files: Vec<Mapped>,
     /// The shards of its split that are not on disk, when any are.
     absent: Option<Absent>,
+    /// Where each read of its tensors tells how far it has come.
+    progress: Arc<LoadProgress>,
 }
 
 #[derive(Debug)]
@@ -126,6 +129,19 @@ impl Gguf {
                 Ok(model)
             }
         }
+    }
+
+    /// The files, whose reads tell `progress` how far they have come; the reads of several models'
+    /// files add up in one.
+    #[must_use]
+    pub fn telling(self, progress: Arc<LoadProgress>) -> Self {
+        Self { progress, ..self }
+    }
+
+    /// Where the reads of the files tell how far they have come.
+    #[must_use]
+    pub fn progress(&self) -> &LoadProgress {
+        &self.progress
     }
 
     /// Adds the tensors of the file at `path`, such as a lookup table shipped on its own.
@@ -238,6 +254,7 @@ impl Gguf {
             tensors: HashMap::new(),
             files: Vec::new(),
             absent: None,
+            progress: Arc::default(),
         }
     }
 

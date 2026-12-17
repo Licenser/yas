@@ -79,10 +79,10 @@ impl LoadProgress {
         self.phase.store(phase as u8, Ordering::Release);
     }
 
-    /// Sets the bytes the load reads into memory and onto the GPUs.
+    /// Counts the bytes one more read of the load puts into memory and onto the GPUs.
     pub fn expect(&self, memory: Bytes, gpus: Bytes) {
-        self.memory.total.store(memory.0, Ordering::Release);
-        self.gpus.total.store(gpus.0, Ordering::Release);
+        self.memory.total.fetch_add(memory.0, Ordering::Release);
+        self.gpus.total.fetch_add(gpus.0, Ordering::Release);
     }
 
     /// Counts `bytes` more read into memory.
@@ -108,7 +108,7 @@ impl LoadProgress {
 
 impl Counter {
     fn tally(&self) -> Tally {
-        // Done is read first: a count it holds was made after the total it counts toward was set.
+        // Done is read first: a count it holds was made after the total it counts toward was told.
         let done = self.done.load(Ordering::Acquire);
         Tally {
             done: Bytes(done),

@@ -36,7 +36,7 @@ use crate::settings;
 use crate::threads::crew;
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
-use crate::weights::plan::{Placed, Plan, Planned, Reading};
+use crate::weights::plan::{Placed, Plan, Planned, Readers};
 use cudarc::driver::CudaSlice;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1504,23 +1504,23 @@ impl<'a> Model<'a> {
     /// The model in `gguf`, which `config` describes: the weights it multiplies on the first of
     /// `gpus` where it has a kernel for them, then as many routed experts as fit on each of them in
     /// turn, hottest first by `profile` or else from the last layer back; the rest, and those on a
-    /// later GPU as well, in memory. The files are read as `reading` says.
+    /// later GPU as well, in memory, read by `readers`.
     /// A pass through the blocks takes at most `pass` tokens, and the first GPU keeps room for one.
     ///
     /// # Errors
     ///
     /// [`LoadError`] naming the tensor at fault, or when the weights cannot be read to their
     /// places.
-    pub fn load<'p>(
+    pub fn load(
         gguf: &'a Gguf,
         config: Config,
         gpus: &'a [Gpu],
-        reading: impl Into<Reading<'p>>,
+        readers: Readers,
         pass: TokenCount,
         profile: Option<&Profile>,
     ) -> Result<Self, LoadError> {
         let ram = Bytes(0);
-        Self::load_following(gguf, config, gpus, reading, pass, profile, ram)
+        Self::load_following(gguf, config, gpus, readers, pass, profile, ram)
     }
 
     /// [`Model::load`], the first GPU's coldest experts by `profile` copies of as many as `ram`
@@ -1529,11 +1529,11 @@ impl<'a> Model<'a> {
     /// # Errors
     ///
     /// As [`Model::load`].
-    pub fn load_following<'p>(
+    pub fn load_following(
         gguf: &'a Gguf,
         config: Config,
         gpus: &'a [Gpu],
-        reading: impl Into<Reading<'p>>,
+        readers: Readers,
         pass: TokenCount,
         profile: Option<&Profile>,
         ram: Bytes,
@@ -1543,7 +1543,7 @@ impl<'a> Model<'a> {
             ram: profile.map_or(Bytes(0), |_| ram),
         };
         mixes_for_sublayers(gguf)?;
-        let model = Self::load_within(gguf, config, gpus, reading.into(), pass, profile, limits)?;
+        let model = Self::load_within(gguf, config, gpus, readers, pass, profile, limits)?;
         settings::tell_unread(gguf.metadata());
         Ok(model)
     }
@@ -1553,7 +1553,7 @@ impl<'a> Model<'a> {
         gguf: &'a Gguf,
         config: Config,
         gpus: &'a [Gpu],
-        reading: Reading,
+        readers: Readers,
         pass: TokenCount,
         profile: Option<&Profile>,
         limits: Limits,
@@ -1621,7 +1621,7 @@ impl<'a> Model<'a> {
             .map(|place| (place.matrices, place.cached))
             .unzip();
         planned.extend(matrices.into_iter().flatten());
-        let mut placed = plan.read(reading)?;
+        let mut placed = plan.read(readers)?;
         let weights = dense.into_iter().chain(routed.into_iter().flatten());
         for (weights, planned) in weights.zip(planned) {
             *weights = placed.take(planned);

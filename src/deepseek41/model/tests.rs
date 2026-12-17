@@ -674,7 +674,7 @@ fn few_tokens_beside_experts_in_memory_give_the_references_logits() {
         tiny.gguf(),
         config,
         gpus,
-        readers.into(),
+        readers,
         WHOLE,
         None,
         gpu_only(room),
@@ -879,7 +879,7 @@ fn a_model_on_the_gpu_moves_toward_what_a_start_by_the_profile_holds() {
             tiny.gguf(),
             config.clone(),
             gpus,
-            Readers::default().into(),
+            Readers::default(),
             WHOLE,
             Some(profile),
             gpu_only(room),
@@ -927,7 +927,7 @@ fn a_model_tells_where_a_single_token_runs_each_expert() {
         tiny.gguf(),
         config.clone(),
         &gpus,
-        readers.into(),
+        readers,
         pass,
         Some(&profile),
         gpu_only(room),
@@ -990,7 +990,7 @@ fn the_room_of_long_passes_holds_kept_copies_between_them() {
         tiny.gguf(),
         config,
         gpus,
-        readers.into(),
+        readers,
         pass,
         profile,
         gpu_only(most),
@@ -1157,7 +1157,7 @@ fn passes_of_a_few_tokens_replace_kept_copies() {
         tiny.gguf(),
         config,
         gpus,
-        readers.into(),
+        readers,
         pass,
         profile,
         gpu_only(room),
@@ -1199,9 +1199,9 @@ fn later_gpus_take_in_the_experts_passes_leave() {
     let profile = profile_by(&config, |_, e| u32::try_from(1000 - e).unwrap());
     let pass = TokenCount(u32::try_from(PREFETCH_TOKENS).unwrap());
     let room = Bytes(experts * 3 * config.dim * config.moe.hidden * 2);
-    let (reading, profile) = (Readers::default().into(), Some(&profile));
+    let (readers, profile) = (Readers::default(), Some(&profile));
     let limits = gpu_only(room);
-    let model = Model::load_within(tiny.gguf(), config, &gpus, reading, pass, profile, limits);
+    let model = Model::load_within(tiny.gguf(), config, &gpus, readers, pass, profile, limits);
     let model = model.unwrap();
     let on = |gpu: &Gpu| -> Vec<Vec<ExpertId>> {
         let blocks = model.blocks.iter();
@@ -1260,8 +1260,8 @@ fn standing_copies_make_way(ram: Bytes) -> bool {
         gpu: Bytes((experts + 1) * expert),
         ram,
     };
-    let (reading, profile) = (Readers::default().into(), Some(&profile));
-    let model = Model::load_within(tiny.gguf(), config, gpus, reading, pass, profile, limits);
+    let (readers, profile) = (Readers::default(), Some(&profile));
+    let model = Model::load_within(tiny.gguf(), config, gpus, readers, pass, profile, limits);
     let model = model.unwrap();
     let standing = || -> BTreeSet<(usize, ExpertId)> {
         let copies = model.on_gpu.as_ref().unwrap().copies.lock().unwrap();

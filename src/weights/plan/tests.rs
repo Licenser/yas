@@ -1,13 +1,14 @@
 use super::stream::{ALIGN, Sizes};
-use super::{Plan, ReadError, Readers, Reading};
+use super::{Plan, ReadError, Readers};
 use crate::deepseek41::fixture::Reference;
-use crate::gguf::GgmlType;
+use crate::gguf::{GgmlType, Gguf};
 use crate::gpu::{Bytes, Gpu};
 use crate::matrix::Matrix;
 use crate::progress::{LoadProgress, Phase, Tally};
 use crate::weights::Weights;
 use proptest::prelude::*;
-use std::sync::LazyLock;
+use std::path::Path;
+use std::sync::{Arc, LazyLock};
 
 /// The GPU with the most memory, shared by the tests of this process.
 static GPU: LazyLock<Gpu> = LazyLock::new(|| Gpu::new(Gpu::roomiest().unwrap()).unwrap());
@@ -56,7 +57,7 @@ fn read_to_their_places(sizes: Sizes, readers: Readers) {
             _ => plan.gpu(&GPU, *m).unwrap(),
         })
         .collect();
-    let mut placed = plan.read_with(sizes, readers.into()).unwrap();
+    let mut placed = plan.read_with(sizes, readers).unwrap();
     for (i, (m, name)) in matrices.iter().zip(names).enumerate().rev() {
         let weights = placed.take(planned[i]);
         let (cols, rows) = (m.cols(), m.rows());
@@ -122,48 +123,55 @@ fn planned_weights_are_taken_once() {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(8))]
 
-    /// However the reads split the matrices and whichever go where, a read tells its progress each
-    /// byte once it is in place, those in memory and those on the GPU apart, and that it locks the
-    /// memory for the GPU last.
+    /// However the reads split the matrices and whichever go where, the reads of a load tell its
+    /// progress each byte once it is in place, those in memory and those on the GPU apart, and that
+    /// they lock the memory for the GPU last.
     #[test]
     fn a_read_tells_each_byte_it_places(
         chunks in 1..=4usize,
         gap in 0..=1usize,
         readers in 1..=3usize,
         on_gpu in proptest::array::uniform4(any::<bool>()),
+        reads in 1..=2usize,
     ) {
-        let tiny = Reference::open("tiny.gguf");
+        let progress = Arc::new(LoadProgress::default());
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/deepseek41/testdata/tiny.gguf");
+        let files: Vec<Gguf> = (0..reads)
+            .map(|_| Gguf::open(&path).unwrap().telling(Arc::clone(&progress)))
+            .collect();
         let names = [
             "blk.0.attn_q_a.weight",
             "blk.1.ffn_down_shexp.weight",
             "output.weight",
             "blk.2.attn_kv.weight",
         ];
-        let matrices = names.map(|name| tiny.matrix(name));
-        let mut plan = Plan::new(tiny.gguf());
-        for (m, &gpu) in matrices.iter().zip(&on_gpu) {
-            if gpu {
-                plan.gpu(&GPU, *m).unwrap();
-            } else {
-                plan.memory(*m);
-            }
-        }
-        let progress = LoadProgress::default();
+        let matrices = |gguf| {
+            names.map(|name| {
+                let tensor = Gguf::tensor(gguf, name).unwrap();
+                Matrix::new(tensor.kind, tensor.shape.dims(), tensor.bytes).unwrap()
+            })
+        };
         let sizes = Sizes {
             chunk: chunks * ALIGN,
             gap: gap * ALIGN,
         };
         let readers = Readers(readers.try_into().unwrap());
-        let reading = Reading {
-            readers,
-            progress: Some(&progress),
-        };
-        plan.read_with(sizes, reading).unwrap();
+        for gguf in &files {
+            let mut plan = Plan::new(gguf);
+            for (m, &gpu) in matrices(gguf).iter().zip(&on_gpu) {
+                if gpu {
+                    plan.gpu(&GPU, *m).unwrap();
+                } else {
+                    plan.memory(*m);
+                }
+            }
+            plan.read_with(sizes, readers).unwrap();
+        }
         let placed = |gpu: bool| {
-            let bytes = (matrices.iter().zip(&on_gpu))
-                .filter(|&(_, &on)| on == gpu)
+            let bytes = (matrices(&files[0]).into_iter().zip(&on_gpu))
+                .filter(|(_, on)| **on == gpu)
                 .map(|(m, _)| m.bytes().len());
-            let bytes = Bytes(bytes.sum());
+            let bytes = Bytes(reads * bytes.sum::<usize>());
             Tally {
                 done: bytes,
                 total: bytes,
