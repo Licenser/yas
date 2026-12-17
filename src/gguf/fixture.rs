@@ -135,6 +135,25 @@ pub fn model(metadata: &[(String, Value)], tensors: &[Spec]) -> Gguf {
     Gguf::open(Path::new(&path)).unwrap()
 }
 
+/// The settings and the tensors of `gguf`, to write into another file.
+pub fn parts(gguf: &Gguf) -> (Vec<(String, Value)>, Vec<Spec>) {
+    let settings = (gguf.metadata().0.iter())
+        .map(|(key, stated)| (key.clone(), stated.value.clone()))
+        .collect();
+    let tensors = gguf
+        .tensors()
+        .map(|(name, tensor)| {
+            spec(
+                name,
+                tensor.kind,
+                tensor.shape.dims(),
+                tensor.bytes.to_vec(),
+            )
+        })
+        .collect();
+    (settings, tensors)
+}
+
 /// Draws the tensors of a model whose products keep the size of what they read.
 pub struct Drawing {
     rng: StdRng,

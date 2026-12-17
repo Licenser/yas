@@ -2,7 +2,8 @@
 
 use crate::deepseek41::config::Config;
 pub use crate::fixture::assert_close;
-use crate::gguf::{GgmlType, Gguf};
+use crate::gguf::fixture::{Drawing, model, parts};
+use crate::gguf::{GgmlType, Gguf, Value};
 use crate::gpu::Gpu;
 use crate::matrix::Matrix;
 use crate::weights::Weights;
@@ -17,6 +18,36 @@ impl Reference {
             .join("src/deepseek41/testdata")
             .join(name);
         Self(Gguf::open(&path).unwrap())
+    }
+
+    /// The tiny model's drafter with experts drawn anew, twice as wide as the model's and in int8,
+    /// where the model's are floats.
+    pub fn drafter_of_other_experts() -> Self {
+        const HIDDEN: u32 = 32;
+        let (mut settings, tensors) = parts(Self::open("draft.gguf").gguf());
+        for (key, value) in &mut settings {
+            if key == "dflash.expert_feed_forward_length" {
+                *value = Value::U32(HIDDEN);
+            }
+        }
+        let mut draw = Drawing::new(1);
+        for tensor in tensors {
+            let name = &tensor.name;
+            if !(name.contains("_exps.") || name.contains("_shexp.")) {
+                draw.tensors.push(tensor);
+                continue;
+            }
+            let mut dims: Vec<usize> = (tensor.dims.iter())
+                .map(|&n| usize::try_from(n).unwrap())
+                .collect();
+            dims[usize::from(!name.contains("_down_"))] = HIDDEN as usize;
+            match dims[..] {
+                [cols, rows] => draw.matrix(name, GgmlType::Q8_0, [cols, rows]),
+                [cols, rows, count] => draw.stack(name, GgmlType::Q8_0, [cols, rows, count]),
+                _ => panic!("a matrix or a stack of them: {name}"),
+            }
+        }
+        Self(model(&settings, &draw.tensors))
     }
 
     /// The file itself.

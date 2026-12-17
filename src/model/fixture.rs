@@ -104,13 +104,15 @@ pub(crate) fn qwen4(kinds: Kinds, vocab: usize) -> Vec<Mutex<Tiny<'static>>> {
 /// The models of [`qwen4`] that the tests share.
 pub(crate) static QWEN4: LazyLock<Vec<Mutex<Tiny>>> = LazyLock::new(|| qwen4(LEVELS, VOCAB));
 
-/// The files of `DeepSeek`'s tiny model and of its drafter.
+/// The files of `DeepSeek`'s tiny model and of its drafter, whose experts are fewer, wider and of
+/// another type.
 pub(crate) fn deepseek41_files() -> [Reference; 2] {
-    ["tiny.gguf", "draft.gguf"].map(Reference::open)
+    let tiny = Reference::open("tiny.gguf");
+    [tiny, Reference::drafter_of_other_experts()]
 }
 
 /// `DeepSeek`'s tiny model of [`deepseek41_files`] on `gpus`, or on the CPU without one, and its
-/// drafter, whose stages have fewer experts than the model's layers, among the same places.
+/// drafter, among the same places.
 pub(crate) fn deepseek41<'a>([tiny, draft]: &'a [Reference; 2], gpus: &'a [Gpu]) -> Tiny<'a> {
     let config = tiny.config();
     let places = Places::new(gpus, Settings::default()).unwrap();
