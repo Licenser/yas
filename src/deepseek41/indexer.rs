@@ -9,12 +9,13 @@ use crate::deepseek41::kernels::{Blocks, Kernels, Picked, Turn};
 use crate::deepseek41::rope::Rope;
 use crate::deepseek41::rounding;
 use crate::gpu::{Buffer, Gpu, GpuError};
-use crate::index::{Exact, IndexHeads, MOST_SCORES, Seen};
+use crate::index::{Exact, IndexHeads, Seen};
 use crate::ops::{dot, rms_norm};
 use crate::rows::Norm;
 use crate::tokens::Position;
 use crate::weights::Weights;
 use cudarc::driver::CudaSlice;
+use std::ops::Range;
 use std::sync::OnceLock;
 
 /// The weights that turn compressed latents into index keys.
@@ -301,7 +302,6 @@ impl<'a> Indexer<'a> {
     ) -> Result<(GpuLists, Option<GpuLists>), GpuError> {
         let gpu = kernels.gpu;
         let tokens = x.len() / self.weights.proj.cols();
-        let width = self.heads * self.head_dim;
         let mut heads = self.weights.q_b.apply_on_gpu(gpu, low_rank)?;
         kernels.rope_rows(
             &mut heads,
@@ -340,28 +340,19 @@ impl<'a> Indexer<'a> {
             // Both are e2m1 times powers of two.
             exact: Exact::InF16,
         };
-        let each = (MOST_SCORES / count).clamp(1, tokens);
-        for from in (0..tokens).step_by(each) {
-            let to = (from + each).min(tokens);
-            let seen = Seen {
-                start: Position(start.0 + u32::try_from(from).expect("tokens fit in u32")),
-                tokens: to - from,
-                ratio: self.ratio as usize,
-                keys: count,
-            };
-            let scores = kernels.index.scores(
-                &heads.slice(from * width..to * width),
-                &weights.slice(from * self.heads..to * self.heads),
-                keys,
-                shape,
-                seen,
-            )?;
+        let seen = Seen {
+            start,
+            tokens,
+            ratio: self.ratio as usize,
+            keys: count,
+        };
+        let pick = |scores: &CudaSlice<f32>, seen, run: Range<usize>| {
             if let (Some(c), Some(kept)) = (source, kept.as_mut()) {
                 let (list, counts) = (&mut kept.rows, &mut kept.counts);
-                let mut list = list.slice_mut(from * c.blocks..to * c.blocks);
-                let mut counts = counts.slice_mut(from..to);
+                let mut list = list.slice_mut(run.start * c.blocks..run.end * c.blocks);
+                let mut counts = counts.slice_mut(run.clone());
                 kernels.candidate_blocks(
-                    &scores,
+                    scores,
                     seen,
                     c.block_size,
                     c.blocks,
@@ -370,33 +361,26 @@ impl<'a> Indexer<'a> {
                 )?;
             }
             let (rows, counts) = (&mut picks.rows, &mut picks.counts);
-            let mut rows = rows.slice_mut(from * self.top_k..to * self.top_k);
-            let mut counts = counts.slice_mut(from..to);
-            match users {
-                Some(c) => {
-                    let candidates = candidates.expect("the candidate source's blocks");
-                    let list = candidates.rows.slice(from * c.blocks..to * c.blocks);
-                    let held = candidates.counts.slice(from..to);
-                    let blocks = Blocks {
-                        list: &list,
-                        counts: &held,
-                        keep: c.blocks,
-                        block: c.block_size,
-                    };
-                    kernels.index_pick(
-                        &scores,
-                        seen,
-                        Some(blocks),
-                        self.top_k,
-                        &mut rows,
-                        &mut counts,
-                    )?;
-                }
-                None => {
-                    kernels.index_pick(&scores, seen, None, self.top_k, &mut rows, &mut counts)?;
-                }
-            }
-        }
+            let mut rows = rows.slice_mut(run.start * self.top_k..run.end * self.top_k);
+            let mut counts = counts.slice_mut(run.clone());
+            let Some(c) = users else {
+                return kernels.index_pick(scores, seen, None, self.top_k, &mut rows, &mut counts);
+            };
+            let candidates = candidates.expect("the candidate source's blocks");
+            let list = candidates
+                .rows
+                .slice(run.start * c.blocks..run.end * c.blocks);
+            let held = candidates.counts.slice(run);
+            let blocks = Blocks {
+                list: &list,
+                counts: &held,
+                keep: c.blocks,
+                block: c.block_size,
+            };
+            let blocks = Some(blocks);
+            kernels.index_pick(scores, seen, blocks, self.top_k, &mut rows, &mut counts)
+        };
+        (kernels.index).scores_in_runs(&heads, &weights, keys, shape, seen, pick)?;
         Ok((picks, kept))
     }
 

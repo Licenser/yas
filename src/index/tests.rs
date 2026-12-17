@@ -1,7 +1,8 @@
-use super::{Exact, IndexHeads, IndexKernels, Seen};
+use super::{Exact, IndexHeads, IndexKernels, MOST_SCORES, Seen, runs};
 use crate::gpu::{Architecture, Gpu};
 use crate::ops::dot;
 use crate::tokens::Position;
+use cudarc::driver::CudaSlice;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::select;
@@ -108,6 +109,72 @@ impl Case {
         let (queries, weights) = (queries.slice(..), weights.slice(..));
         let scores = kernels.scores(&queries, &weights, &rows, self.shape, seen);
         gpu.download(&scores.unwrap()).unwrap()
+    }
+}
+
+/// Runs take every token once, in order, as many at once as the memory for scores holds.
+#[test]
+fn runs_take_each_token_once_and_fit_in_memory() {
+    for (tokens, keys) in [
+        (1, 1),
+        (8192, 100),
+        (8192, 262_144),
+        (3, MOST_SCORES + 1),
+        (0, 5),
+    ] {
+        let runs: Vec<_> = runs(tokens, keys).collect();
+        assert!(
+            runs.iter().cloned().flatten().eq(0..tokens),
+            "{tokens} tokens, {keys} keys"
+        );
+        let fits = |run: &Range<usize>| run.len() == 1 || run.len() * keys <= MOST_SCORES;
+        assert!(runs.iter().all(fits), "{tokens} tokens, {keys} keys");
+        let full = |run: &Range<usize>| (run.len() + 1) * keys > MOST_SCORES;
+        assert!(
+            runs.iter().rev().skip(1).all(full),
+            "{tokens} tokens, {keys} keys"
+        );
+    }
+}
+
+/// Scored in more than one run, each token has the scores of its own heads, weights and position.
+#[test]
+fn runs_give_each_token_its_own_scores() {
+    let (tokens, dim, keys) = (257, 32, MOST_SCORES / 256);
+    let value = |i: usize| f32::from(u8::try_from(i % 251).unwrap()) / 64.0 - 2.0;
+    for kernels in &*KERNELS {
+        let gpu = kernels.gpu;
+        let drawn = |n: usize| gpu.upload(&(0..n).map(value).collect::<Vec<_>>()).unwrap();
+        let (queries, weights, rows) = (drawn(tokens * dim), drawn(tokens), drawn(keys * dim));
+        let shape = IndexHeads {
+            count: 1,
+            dim,
+            scale: 1.0,
+            exact: Exact::InF16,
+        };
+        let from = |token: usize, tokens| Seen {
+            start: Position(u32::try_from(keys / 2 + token).unwrap()),
+            tokens,
+            ratio: 1,
+            keys,
+        };
+        let mut ran = Vec::new();
+        let check = |scores: &CudaSlice<f32>, _: Seen, run: Range<usize>| {
+            let scores = gpu.download(scores)?;
+            for token in [run.start, run.end - 1] {
+                let query = queries.slice(token * dim..(token + 1) * dim);
+                let weight = weights.slice(token..=token);
+                let alone = kernels.scores(&query, &weight, &rows, shape, from(token, 1))?;
+                let visible = visible(keys / 2 + token, 1, keys);
+                let got = &scores[(token - run.start) * keys..][..visible];
+                assert!(got == &gpu.download(&alone)?[..visible], "token {token}");
+            }
+            ran.push(run);
+            Ok(())
+        };
+        let whole = from(0, tokens);
+        (kernels.scores_in_runs(&queries, &weights, &rows, shape, whole, check)).unwrap();
+        assert_eq!(ran, [0..256, 256..257]);
     }
 }
 

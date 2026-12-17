@@ -9,7 +9,7 @@ use crate::gguf::Gguf;
 use crate::gpu::{
     self, Arena, Buffer, Bytes, Gpu, GpuError, GpuMatrix, Graph, Lane, Tokens, int8_row_bytes,
 };
-use crate::index::{Exact, IndexHeads, MOST_SCORES, Seen};
+use crate::index::{Exact, IndexHeads, Seen};
 use crate::lookup::{self, Lookup};
 use crate::matrix::Matrix;
 use crate::ngram::{Before, HashTables, Hashes, Lookback, NgramHash, NgramRules};
@@ -2103,22 +2103,18 @@ impl<'a> Model<'a> {
             scale: 1.0,
             exact: Exact::InF32,
         };
-        let each = (MOST_SCORES / seen).clamp(1, tokens);
-        for from in (0..tokens).step_by(each) {
-            let to = (from + each).min(tokens);
-            let run = Seen {
-                start: position(start + from),
-                tokens: to - from,
-                ratio: i.ratio,
-                keys: seen,
-            };
-            let ones = self.ones.slice(..(to - from) * i.heads);
-            let mine = queries.slice(from * width..to * width);
-            let scores = (k.index).scores(&mine, &ones, blocks, shape, run)?;
-            let mut my_picks = picks.slice_mut(from * budget..to * budget);
-            let mut my_counts = counts.slice_mut(from..to);
-            (k.index).pick(&scores, run, budget, &mut my_picks, &mut my_counts)?;
-        }
+        let seen = Seen {
+            start: position(start),
+            tokens,
+            ratio: i.ratio,
+            keys: seen,
+        };
+        let (index, ones) = (&k.index, &self.ones);
+        index.scores_in_runs(&queries, ones, blocks, shape, seen, |scores, seen, run| {
+            let mut picks = picks.slice_mut(run.start * budget..run.end * budget);
+            let mut counts = counts.slice_mut(run);
+            index.pick(scores, seen, budget, &mut picks, &mut counts)
+        })?;
         // A token that sees more blocks than the budget picks as many as its list holds.
         if tokens == 1 || lists {
             return Ok(Some(Index::Lists(picks)));

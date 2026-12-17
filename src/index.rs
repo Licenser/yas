@@ -9,9 +9,10 @@ use crate::gpu::{Buffer, Gpu, GpuError};
 use crate::rows::{THREADS, int};
 use crate::tokens::Position;
 use cudarc::driver::{CudaFunction, CudaSlice, CudaView, CudaViewMut, LaunchConfig, PushKernelArg};
+use std::ops::Range;
 
 /// Most scores an indexer holds on a GPU at once.
-pub const MOST_SCORES: usize = 16 << 20;
+const MOST_SCORES: usize = 16 << 20;
 
 /// The most tokens `index_scores_few` scores, a thread a key and token.
 const FEW_TOKENS: usize = 16;
@@ -112,6 +113,42 @@ impl<'g> IndexKernels<'g> {
     pub(crate) fn general(&self, dim: usize) -> Option<String> {
         let tiles = matches!(self.wide, IndexWide::Tiles { .. });
         (tiles && dim != INDEX_TILE_DIMS).then(|| format!("scores of index keys {dim} wide"))
+    }
+
+    /// Scores the queries as [`IndexKernels::scores`] does, in runs of tokens whose scores fit in
+    /// memory together, and gives `pick` each run's scores, what its tokens see, and which of the
+    /// tokens they are.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or do the work, and `pick`'s own errors.
+    ///
+    /// # Panics
+    ///
+    /// As [`IndexKernels::scores`], and when no token sees a key.
+    pub fn scores_in_runs(
+        &self,
+        queries: &CudaSlice<f32>,
+        weights: &CudaSlice<f32>,
+        keys: &CudaSlice<f32>,
+        heads: IndexHeads,
+        seen: Seen,
+        mut pick: impl FnMut(&CudaSlice<f32>, Seen, Range<usize>) -> Result<(), GpuError>,
+    ) -> Result<(), GpuError> {
+        let width = heads.count * heads.dim;
+        for run in runs(seen.tokens, seen.keys) {
+            let first = u32::try_from(run.start).expect("tokens fit in u32");
+            let seen = Seen {
+                start: Position(seen.start.0 + first),
+                tokens: run.len(),
+                ..seen
+            };
+            let queries = queries.slice(run.start * width..run.end * width);
+            let weights = weights.slice(run.start * heads.count..run.end * heads.count);
+            let scores = self.scores(&queries, &weights, keys, heads, seen)?;
+            pick(&scores, seen, run)?;
+        }
+        Ok(())
     }
 
     /// The score of each of `seen.tokens` queries in `queries` against each index key in `keys`
@@ -313,4 +350,13 @@ impl<'g> IndexKernels<'g> {
             Ok(())
         })
     }
+}
+
+/// The runs of `tokens` tokens whose scores of `keys` keys each are at most [`MOST_SCORES`], or a
+/// token alone.
+fn runs(tokens: usize, keys: usize) -> impl Iterator<Item = Range<usize>> {
+    let each = (MOST_SCORES / keys).max(1);
+    (0..tokens)
+        .step_by(each)
+        .map(move |from| from..(from + each).min(tokens))
 }
