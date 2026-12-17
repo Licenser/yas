@@ -6,7 +6,7 @@ mod tests;
 
 use crate::experts::ExpertId;
 use crate::experts::limits::HOST_TOKENS;
-use crate::gpu::{Bytes, GpuError, TimedCopies};
+use crate::gpu::{Bytes, GpuError, TimedWork};
 use crate::timings::{Timings, count};
 use std::cmp::Reverse;
 use std::time::{Duration, Instant};
@@ -19,7 +19,7 @@ pub(super) type Rate = Timings<3, 15>;
 pub(super) struct Copying {
     pub(super) bytes: Bytes,
     pub(super) at: Instant,
-    pub(super) timed: TimedCopies,
+    pub(super) timed: TimedWork,
 }
 
 /// The way from memory to a card.

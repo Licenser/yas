@@ -1350,7 +1350,7 @@ impl<'a> Held<'_, 'a> {
         let bytes = Bytes(ids.iter().map(|&id| routed.apart(id).0).sum());
         let at = Instant::now();
         let queue = || copy_layers(gpu, &[(routed, ids)], memory);
-        let (mut copies, timed) = gpu.time_copies(queue)?;
+        let (mut copies, timed) = gpu.time(Lane::Copies, queue)?;
         (cards[self.here].link).learn(Some(Copying { bytes, at, timed }))?;
         self.ahead.push((row, copies.remove(0), bytes));
         Ok(())

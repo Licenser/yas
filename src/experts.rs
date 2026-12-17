@@ -19,8 +19,8 @@ use crate::experts::costs::{Copying, Costs, Loose, Rows, Sharing, Timed};
 use crate::experts::limits::EARLY_TOKENS;
 use crate::experts::routed::{Routed, copy_layers};
 use crate::gpu::{
-    Buffer, Bytes, CopyMemory, Download, Form, Gpu, GpuError, GpuMatrix, Int8Rows, TokenFloats,
-    TokenRows, Tokens as GpuTokens, int8_row_bytes,
+    Buffer, Bytes, CopyMemory, Download, Form, Gpu, GpuError, GpuMatrix, Int8Rows, Lane,
+    TokenFloats, TokenRows, Tokens as GpuTokens, int8_row_bytes,
 };
 use crate::matrix::{Matrix, Split, Tokens};
 use crate::probes;
@@ -1041,7 +1041,7 @@ impl<'a> Moe<'a> {
                 return Ok((queue()?, None));
             }
             let (bytes, at) = (Bytes(bytes), Instant::now());
-            let (out, timed) = gpu.time_copies(queue)?;
+            let (out, timed) = gpu.time(Lane::Copies, queue)?;
             Ok::<_, GpuError>((out, Some(Copying { bytes, at, timed })))
         };
         let Some(on_host) = on_host else {

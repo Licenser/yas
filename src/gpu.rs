@@ -674,15 +674,15 @@ impl Marker {
     }
 }
 
-/// Copies queued on a GPU between two events that record when it reaches them.
+/// Work queued on a GPU between two events that record when it reaches them.
 #[derive(Debug)]
-pub(crate) struct TimedCopies {
+pub(crate) struct TimedWork {
     start: CudaEvent,
     end: CudaEvent,
 }
 
-impl TimedCopies {
-    /// How long the GPU copied, once it is done.
+impl TimedWork {
+    /// How long the GPU was at it, once it is done.
     pub(crate) fn took(&self) -> Result<Option<Duration>, GpuError> {
         if !self.end.try_is_complete()? {
             return Ok(None);
@@ -3075,15 +3075,21 @@ impl Gpu {
         Ok(Marker(self.copies.record_event(STAGED)?))
     }
 
-    /// Runs `queue`, with the copies it queues timed from when the GPU is done with those before.
-    pub(crate) fn time_copies<R>(
+    /// Runs `queue`, with what it queues on `lane` timed from when the GPU is done with what was
+    /// queued there before.
+    pub(crate) fn time<R>(
         &self,
+        lane: Lane,
         queue: impl FnOnce() -> Result<R, GpuError>,
-    ) -> Result<(R, TimedCopies), GpuError> {
-        let start = self.copies.record_event(TIMED)?;
+    ) -> Result<(R, TimedWork), GpuError> {
+        let stream = match lane {
+            Lane::Work => &self.stream,
+            Lane::Copies => &self.copies,
+        };
+        let start = stream.record_event(TIMED)?;
         let queued = queue()?;
-        let end = self.copies.record_event(TIMED)?;
-        Ok((queued, TimedCopies { start, end }))
+        let end = stream.record_event(TIMED)?;
+        Ok((queued, TimedWork { start, end }))
     }
 
     /// `matrix`'s rows and columns as the kernels take them.
