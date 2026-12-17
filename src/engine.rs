@@ -699,9 +699,10 @@ impl<'d, 'a, S> Conversation<'d, 'a, S> {
     }
 
     /// What the conversation offers `prompt`, its sequence marked at `marks`: the tokens
-    /// [`Conversation::resume`] would keep of it, those it holds, and whether the prompt goes on in
-    /// it, sharing the prompt before, or all in front of its last user turn and that turn's start.
-    fn offer(&self, prompt: &[TokenId], marks: &[Position]) -> Offer {
+    /// [`Conversation::resume`] would keep of it, those it holds, whether the prompt shows a trailer
+    /// it went on without, and whether the prompt goes on in it: sharing the prompt before, all in
+    /// front of its last user turn and that turn's start, or all in front of a later turn's trailer.
+    fn offer(&self, prompt: &[TokenId], marks: &[Position], tokenizer: &Tokenizer) -> Offer {
         let shared = self.shared(prompt);
         let keeps = match self.reach(prompt, shared) {
             None => self.read.len(),
@@ -712,10 +713,13 @@ impl<'d, 'a, S> Conversation<'d, 'a, S> {
         let before = self.before().unwrap_or(self.read.len());
         // What stands in front of the first user turn is alike in many conversations.
         let turn = self.last_user.filter(|_| self.several);
+        let trailed = self.shown(shared, prompt, tokenizer).is_some();
         Offer {
             keeps,
             holds: self.read.len(),
-            continues: shared >= before || turn.is_some_and(|start| (start.0 as usize) < shared),
+            trailed,
+            continues: shared >= before
+                || turn.is_some_and(|start| trailed || (start.0 as usize) < shared),
         }
     }
 }
@@ -926,21 +930,24 @@ struct Offer {
     keeps: usize,
     /// How many tokens it holds.
     holds: usize,
+    /// Whether the prompt went on without the trailer of the prompt before.
+    trailed: bool,
     /// Whether the prompt goes on in it.
     continues: bool,
 }
 
 impl Offer {
-    /// Whether the prompt goes on in the conversation, or keeps at least half of what it holds.
+    /// Whether the prompt goes on in the conversation, went on without its trailer, or keeps at
+    /// least half of what it holds.
     fn home(self) -> bool {
-        self.continues || self.keeps * 2 >= self.holds
+        self.continues || self.trailed || self.keeps * 2 >= self.holds
     }
 }
 
 /// The kept conversation a prompt goes to, by their `offers`, least recently used first, with
-/// `slots` conversations on the GPU at most; `None` for a new one in a free slot. Of those it
-/// continues or keeps at least half of, the one that keeps the most; else a free slot; else the
-/// one that keeps the most, or the least recently used.
+/// `slots` conversations on the GPU at most; `None` for a new one in a free slot. Of those it is
+/// at home in, the one that keeps the most; else a free slot; else the one that keeps the most, or
+/// the least recently used.
 fn chosen(offers: &[Offer], slots: usize) -> Option<usize> {
     if let Some(index) = best(offers) {
         return Some(index);
@@ -1007,15 +1014,16 @@ impl<'d, 'a> Idle<'d, 'a> {
         prompt: &[TokenId],
         model: &Model,
         slots: Slots,
+        tokenizer: &Tokenizer,
     ) -> Option<Conversation<'d, 'a>> {
         let offer = |conversation: &Conversation| {
-            conversation.offer(prompt, &model.marks(&conversation.sequence))
+            conversation.offer(prompt, &model.marks(&conversation.sequence), tokenizer)
         };
         let on_gpu: Vec<Offer> = self.gpu.iter().map(|(c, _)| offer(c)).collect();
         let choice = chosen(&on_gpu, slots.0.get());
         let here = choice.map_or(0, |index| on_gpu[index].keeps);
         let saved = |conversation: &Conversation<Saved>| {
-            conversation.offer(prompt, &conversation.sequence.marks())
+            conversation.offer(prompt, &conversation.sequence.marks(), tokenizer)
         };
         let in_host: Vec<Offer> = self.host.iter().map(|(c, _)| saved(c)).collect();
         if let Some(index) = best(&in_host).filter(|&index| in_host[index].keeps > here) {
@@ -1036,7 +1044,7 @@ impl<'d, 'a> Idle<'d, 'a> {
                 }
                 Err(err) => {
                     tracing::warn!("cannot put a saved conversation back: {err}");
-                    self.take(prompt, model, slots)
+                    self.take(prompt, model, slots, tokenizer)
                 }
             };
         }
@@ -1157,7 +1165,7 @@ pub fn serve(
             mem::take(&mut job.text),
             job.prompt.len(),
         );
-        let mut conversation = (idle.take(&job.prompt, model, holding.slots))
+        let mut conversation = (idle.take(&job.prompt, model, holding.slots, tokenizer))
             .unwrap_or_else(|| Conversation::new(model, drafts.clone(), own.clone()));
         let (learned, rest) = (learned.as_mut(), rest.as_mut());
         let answered = answer(

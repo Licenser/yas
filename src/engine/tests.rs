@@ -529,9 +529,62 @@ fn conversations_that_open_alike_each_go_on_in_their_own() {
     }
 }
 
+/// The prompt of turn `turn` of a conversation whose prompts hold a trailer longer than the rest,
+/// its text changed each turn, in front of the last message or after it; where the prompt's user
+/// turns start, and where its trailer does. Token 2 begins a message, a trailer and an answer.
+fn long_trailed(turn: u32, in_front: bool) -> (Vec<TokenId>, Vec<Position>, u32) {
+    let (mut prompt, mut users) = (ids(&[0, 2, 5, 6]), Vec::new());
+    for past in 0..turn {
+        users.push(position(prompt.len()));
+        prompt.extend(ids(&[2, 10 + past, 2, 30 + past, 1]));
+    }
+    let message = ids(&[2, 10 + turn]);
+    let trailer = [&ids(&[2, 20 + turn])[..], &[TokenId(50); 40]].concat();
+    let start = if in_front {
+        let start = position(prompt.len());
+        prompt.extend(trailer);
+        users.push(position(prompt.len()));
+        prompt.extend(message);
+        start
+    } else {
+        users.push(position(prompt.len()));
+        prompt.extend(message);
+        let start = position(prompt.len());
+        prompt.extend(trailer);
+        start
+    };
+    prompt.push(TokenId(2));
+    (prompt, users, start.0)
+}
+
+/// A prompt goes on in the conversation whose trailer it went on without, however little of that
+/// conversation it keeps: the second prompt shows the trailer, and each later one keeps all in
+/// front of the trailer of the one before.
+#[test]
+fn prompts_with_a_long_trailer_go_on_in_their_conversation() {
+    let tiny = Reference::open("tiny.gguf");
+    let mut model = host(&tiny);
+    for in_front in [true, false] {
+        for holding in [holding(4), holding_saved(1, Bytes::mib(64))] {
+            let prompts = [0, 1, 2, 3].map(|turn| long_trailed(turn, in_front));
+            let (second, third) = (prompts[1].2, prompts[2].2);
+            let (jobs, events): (Vec<Job>, Vec<_>) = (prompts.into_iter())
+                .map(|(prompt, users, _)| {
+                    let (job, events) = asking(prompt, 2);
+                    (Job { users, ..job }, events)
+                })
+                .unzip();
+            answered(&mut model, jobs, None, holding);
+            let kept = events.into_iter().map(|events| apart(sent(events)).1);
+            let kept: Vec<u32> = kept.map(|kept| kept.unwrap().0).collect();
+            assert_eq!(kept, [0, 0, second, third], "in front: {in_front}");
+        }
+    }
+}
+
 /// A prompt goes on in a conversation where it starts with the prompt before, or parts from it in
-/// the last of several user turns; in a first one, conversations that share their instructions part
-/// too. One that takes the place of a conversation it does not go on in has that one saved.
+/// the last of several user turns or at its trailer; in a first one, conversations that share their
+/// instructions part too. One that takes the place of a conversation it does not go on in has that one saved.
 #[test]
 fn a_conversation_is_saved_where_a_prompt_does_not_go_on_in_it() {
     let tiny = Reference::open("tiny.gguf");
@@ -541,6 +594,10 @@ fn a_conversation_is_saved_where_a_prompt_does_not_go_on_in_it() {
     let (one, two) = ((&start[..], at(&[6])), (&later[..], at(&[6, 14])));
     let other = [0, 5, 6, 7, 8, 9, 2, 30, 31, 1, 2, 3];
     let edited = [&later[..15], &[14, 1, 2, 3]].concat();
+    let first = [0, 5, 6, 2, 20, 50, 50, 2, 10, 2];
+    let second = [0, 5, 6, 2, 10, 2, 30, 1, 2, 21, 50, 50, 2, 11, 2];
+    let third = [&second[..8], &[2, 11, 2, 31, 1, 2, 22, 50, 50, 2, 12, 2]].concat();
+    let (trailed, again) = ((&first[..], at(&[7])), (&second[..], at(&[3, 12])));
     let slot = Slots(NonZeroUsize::MIN);
     for ((read, users), prompt, saved) in [
         (&one, &start[..], 0),
@@ -548,6 +605,8 @@ fn a_conversation_is_saved_where_a_prompt_does_not_go_on_in_it() {
         (&one, &other, 1),
         (&two, &edited, 0),
         (&two, &other, 1),
+        (&trailed, &second, 1),
+        (&again, &third, 0),
     ] {
         let mut conversation = Conversation::new(&model, None, None);
         conversation.spacing = CLOSE;
@@ -556,24 +615,25 @@ fn a_conversation_is_saved_where_a_prompt_does_not_go_on_in_it() {
         conversation.feed(&ids(&[40]), Phase::Answer, &model, &marks);
         let mut idle = Idle::new(Bytes::mib(64));
         idle.put(conversation, &model);
-        let taken = idle.take(&ids(prompt), &model, slot);
+        let taken = idle.take(&ids(prompt), &model, slot, &TOKENIZER);
         assert!(taken.is_some(), "the one slot");
         assert_eq!(idle.host.len(), saved, "{prompt:?} after {read:?}");
     }
 }
 
-/// What a kept conversation offers a prompt: it keeps `keeps` of its tokens, holds `holds`, and
-/// the prompt goes on in it where `continues`.
+/// What a kept conversation offers a prompt that shows no trailer: it keeps `keeps` of its tokens,
+/// holds `holds`, and the prompt goes on in it where `continues`.
 fn offer(keeps: usize, holds: usize, continues: bool) -> Offer {
     Offer {
         keeps,
         holds,
+        trailed: false,
         continues,
     }
 }
 
 /// A prompt goes to the conversation it goes on in: the one that keeps the most of those it keeps
-/// at least half of or continues; else to a free slot; else to the one that keeps the most, or the
+/// at least half of, continues or shows the trailer of; else to a free slot; else to the one that keeps the most, or the
 /// least recently used.
 #[test]
 fn a_prompt_goes_to_the_conversation_it_goes_on_in() {
@@ -582,6 +642,11 @@ fn a_prompt_goes_to_the_conversation_it_goes_on_in() {
     let continued = [offer(2, 10, false), offer(0, 10, true)];
     assert_eq!(chosen(&continued, 4), Some(1));
     assert_eq!(chosen(&[offer(4, 10, false)], 2), None);
+    let trailed = Offer {
+        trailed: true,
+        ..offer(0, 10, false)
+    };
+    assert_eq!(chosen(&[trailed, offer(4, 10, false)], 4), Some(0));
     let full = [offer(0, 10, false), offer(4, 10, false)];
     assert_eq!(chosen(&full, 2), Some(1));
     assert_eq!(
@@ -594,8 +659,12 @@ fn a_prompt_goes_to_the_conversation_it_goes_on_in() {
 
 /// Offers of kept conversations, least recently used first: each keeps at most what it holds.
 fn offers() -> impl Strategy<Value = Vec<Offer>> {
-    let one = (0..20_usize, 0..=20_usize, any::<bool>())
-        .prop_map(|(holds, keeps, continues)| offer(keeps.min(holds), holds, continues));
+    let one = (0..20_usize, 0..=20_usize, any::<bool>(), any::<bool>()).prop_map(
+        |(holds, keeps, trailed, continues)| Offer {
+            trailed,
+            ..offer(keeps.min(holds), holds, continues)
+        },
+    );
     vec(one, 0..6)
 }
 
@@ -696,7 +765,7 @@ fn follows_marking(
         if prompt.is_empty() {
             continue;
         }
-        let offered = conversation.offer(&prompt, &model.marks(&conversation.sequence));
+        let offered = conversation.offer(&prompt, &model.marks(&conversation.sequence), &TOKENIZER);
         let (held, marks) = conversation.resume(&prompt, &users(&prompt), model, &TOKENIZER);
         let held = held.0 as usize;
         prop_assert_eq!(
