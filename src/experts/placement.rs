@@ -13,16 +13,31 @@ use crate::weights::plan::{Plan, Planned};
 /// 8-byte entry a 4 KiB page.
 pub(crate) const LOCKED_PER_TABLE_BYTE: usize = 512;
 
-/// Places `matrix` on `gpu`, or in memory without one.
+/// What a GPU may cut a matrix along to spread its products of many tokens over its blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cut {
+    /// Its rows, so that each sum adds the columns in one order.
+    Rows,
+    /// Its columns too, as `GpuMatrix::split_columns` says, which is quicker where rows are few
+    /// and changes the last bits of the sums.
+    Columns,
+}
+
+/// Places `matrix` on `gpu`, its products cut as `cut` says, or in memory without one.
 pub(crate) fn plan_dense<'a>(
     plan: &mut Plan<'a>,
     gpu: Option<&'a Gpu>,
     matrix: Matrix<'a>,
+    cut: Cut,
 ) -> Result<Planned, GpuError> {
-    match gpu {
-        Some(gpu) => plan.gpu(gpu, matrix),
-        None => Ok(plan.memory(matrix)),
+    let Some(gpu) = gpu else {
+        return Ok(plan.memory(matrix));
+    };
+    let mut copy = gpu.reserve(&matrix)?;
+    if cut == Cut::Columns {
+        copy.split_columns();
     }
+    Ok(plan.gpu_in(gpu, matrix, copy))
 }
 
 /// The order routed experts, each of `owners`' layer and id, take GPU memory in: from the last on,

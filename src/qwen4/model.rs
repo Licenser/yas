@@ -2,7 +2,7 @@
 //! sequence's state, and the pass that turns tokens into the next token's logits.
 
 use crate::delta::{Delta, DeltaState, DeltaSteps, DeltaWeights, SavedDelta};
-use crate::experts::placement::{placement, plan_experts};
+use crate::experts::placement::{Cut, placement, plan_dense, plan_experts};
 use crate::experts::profile::Profile;
 use crate::experts::{self, ExpertId};
 use crate::gguf::Gguf;
@@ -675,7 +675,7 @@ impl<'a> Model<'a> {
         let mut plan = Plan::new(gguf);
         let held = plan_held(&mut plan, gpu, if whole { experts } else { next })?;
         let others = (self.weights_mut())
-            .map(|weights| plan.gpu(gpu, mapped(weights)))
+            .map(|weights| plan_dense(&mut plan, Some(gpu), mapped(weights), Cut::Columns))
             .collect::<Result<Vec<Planned>, _>>()?;
         // The weights every token needs take their memory before the experts measure theirs.
         let parted = if whole {
@@ -705,9 +705,6 @@ impl<'a> Model<'a> {
         }
         for (weights, planned) in self.weights_mut().zip(others) {
             *weights = placed.take(planned);
-            if let Weights::Gpu(_, matrix) = weights {
-                matrix.split_columns();
-            }
         }
         if !whole {
             let on: usize = self.parted().map(|layer| layer.on(gpu).count()).sum();

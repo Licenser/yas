@@ -15,7 +15,7 @@ use crate::deepseek41::hyper::{HyperConnection, Mix, Step, collapse, expand_and_
 use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Columns, Kernels, PART_KEYS, PARTS_BYTES};
 use crate::deepseek41::load::{LoadError, Loader, Sublayer};
 use crate::deepseek41::model::later::Later;
-use crate::experts::placement::{placement, plan_dense, plan_experts};
+use crate::experts::placement::{Cut, placement, plan_dense, plan_experts};
 use crate::experts::profile::Profile;
 use crate::experts::{
     Alone, Early, Expert, ExpertBonus, ExpertId, Home, Moe, MoveError, Picked, Picks, Prefetched,
@@ -1568,7 +1568,7 @@ impl<'a> Model<'a> {
         }
         // The weights every token needs take their GPU memory before the experts measure theirs.
         let mut planned = (dense.iter())
-            .map(|weights| plan_dense(&mut plan, gpus.first(), mapped(weights)))
+            .map(|weights| plan_dense(&mut plan, gpus.first(), mapped(weights), Cut::Rows))
             .collect::<Result<Vec<_>, _>>()?;
         let pass = pass.0 as usize;
         let experts: Vec<[Matrix<'a>; 3]> = (routed.iter())
