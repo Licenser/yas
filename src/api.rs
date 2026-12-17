@@ -89,20 +89,21 @@ const LONGEST_WARNED: usize = 64;
 struct Warned(Mutex<HashSet<String>>);
 
 impl Warned {
-    /// Names each of `fields` in the log, the first time it is told of it.
-    fn tell(&self, fields: Vec<String>) {
+    /// A line for the log for each of `fields` that this run has not named yet.
+    fn lines(&self, fields: Vec<String>) -> Vec<String> {
         if fields.is_empty() {
-            return;
+            return Vec::new();
         }
         let mut warned = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        for field in fields {
-            if field.len() <= LONGEST_WARNED
+        let mut first = |field: &String| {
+            field.len() <= LONGEST_WARNED
                 && warned.len() < MOST_WARNED
                 && warned.insert(field.clone())
-            {
-                tracing::warn!("a request sets {field:?}, which yas does not read");
-            }
-        }
+        };
+        (fields.into_iter())
+            .filter(|field| first(field))
+            .map(|field| format!("a request sets {field:?}, which yas does not read"))
+            .collect()
     }
 }
 
@@ -179,7 +180,9 @@ async fn models(State(api): State<Arc<Api>>) -> Json<ModelList> {
 async fn chat_completions(State(api): State<Arc<Api>>, body: Bytes) -> Result<Response, ApiError> {
     let request: ChatCompletionRequest =
         serde_json::from_slice(&body).map_err(|err| ApiError::BadRequest(err.to_string()))?;
-    api.warned.tell(request.unread());
+    for line in api.warned.lines(request.unread()) {
+        tracing::warn!("{line}");
+    }
     if request.messages.is_empty() {
         return Err(ApiError::BadRequest("`messages` must not be empty".into()));
     }

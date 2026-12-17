@@ -1,4 +1,4 @@
-use super::{ApiKey, LONGEST_WARNED, Load, MOST_WARNED, router};
+use super::{ApiKey, LONGEST_WARNED, Load, MOST_WARNED, Warned, router};
 use crate::chat::ChatTemplate;
 use crate::engine::{Engine, Event, Job, Queue, QueueDepth};
 use crate::gpu::Bytes;
@@ -22,9 +22,9 @@ use axum::http::{Request, StatusCode};
 use proptest::collection::vec;
 use proptest::prelude::*;
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
+use std::thread;
 use std::time::Duration;
-use std::{io, thread};
 use tower::ServiceExt;
 
 const MODEL: &str = "test-model";
@@ -108,11 +108,16 @@ fn loaded(engine: Engine) -> Arc<Load> {
 }
 
 fn chat(extra: &Value) -> Request<Body> {
+    post(&asking(extra).to_string())
+}
+
+/// A request for an answer that sets the fields of `extra` too.
+fn asking(extra: &Value) -> Value {
     let mut body = json!({"model": "any", "messages": [{"role": "user", "content": "Hi"}]});
     body.as_object_mut()
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
-    post(&body.to_string())
+    body
 }
 
 fn post(body: &str) -> Request<Body> {
@@ -518,76 +523,54 @@ async fn fields_without_an_effect_are_told_beside_the_answer() {
     assert!(json_of(&plain).get("warnings").is_none());
 }
 
-/// A log that a test reads back.
-#[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
-
-impl io::Write for Log {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-/// What the API logs while it answers a request of each of `bodies`.
-async fn logged(bodies: &[Value]) -> String {
-    let log = Log::default();
-    let writer = log.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .without_time()
-        .with_writer(move || writer.clone())
-        .finish();
-    let logging = tracing::subscriber::set_default(subscriber);
-    let app = router(None, None);
-    for body in bodies {
-        call(app.clone(), chat(body)).await;
-    }
-    drop(logging);
-    let bytes = log.0.lock().unwrap().clone();
-    String::from_utf8(bytes).unwrap()
+/// The lines that requests of `bodies` add to the log of one run.
+fn logged(bodies: &[Value]) -> Vec<String> {
+    let warned = Warned::default();
+    let unread = |body: &Value| {
+        let request: ChatCompletionRequest = serde_json::from_value(asking(body)).unwrap();
+        request.unread()
+    };
+    (bodies.iter())
+        .flat_map(|body| warned.lines(unread(body)))
+        .collect()
 }
 
 /// The log names a field yas does not read once, however often it comes, and holds nothing of
 /// what a request says.
-#[tokio::test]
-async fn the_log_names_each_unread_field_once_and_no_value() {
+#[test]
+fn the_log_names_each_unread_field_once_and_no_value() {
     let asked = json!({
         "user": "secret", "top_a": 0.12345, "stop": "secret",
         "chat_template_kwargs": {"tone": "secret"},
         "messages": [{"role": "user", "content": "secret"}],
     });
-    let log = logged(&[asked.clone(), asked, json!({"user": "another"})]).await;
+    let lines = logged(&[asked.clone(), asked, json!({"user": "another"})]);
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    let log = lines.join("\n");
     for name in ["user", "top_a", "chat_template_kwargs.tone"] {
-        assert_eq!(
-            log.matches(&format!("{name:?}")).count(),
-            1,
-            "{name}: {log}"
-        );
+        let named = log.matches(&format!("{name:?}")).count();
+        assert_eq!(named, 1, "{name}: {log}");
     }
-    assert_eq!(log.lines().count(), 3, "{log}");
     for said in ["secret", "another", "0.12345"] {
         assert!(!log.contains(said), "{said}: {log}");
     }
 }
 
 /// Names that clients make up fill neither the log nor the memory, and stay on their line.
-#[tokio::test]
-async fn the_log_names_a_bounded_number_of_unread_fields() {
+#[test]
+fn the_log_names_a_bounded_number_of_unread_fields() {
     let fields =
         |names: Vec<String>| -> Value { names.into_iter().map(|name| (name, 1)).collect() };
     let overlong = fields(vec!["x".repeat(LONGEST_WARNED + 1), "two\nlines".into()]);
     let many = fields((0..2 * MOST_WARNED).map(|i| format!("field{i}")).collect());
-    let log = logged(&[overlong, many]).await;
+    let lines = logged(&[overlong, many]);
+    assert_eq!(lines.len(), MOST_WARNED);
+    assert!(lines[0].contains(r#""two\nlines""#), "{}", lines[0]);
     assert!(
-        log.contains(r#""two\nlines""#) && !log.contains("xx"),
-        "{log}"
+        lines
+            .iter()
+            .all(|line| !line.contains("xx") && !line.contains('\n'))
     );
-    assert_eq!(log.lines().count(), MOST_WARNED);
 }
 
 #[tokio::test]
