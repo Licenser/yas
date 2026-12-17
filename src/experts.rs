@@ -15,7 +15,7 @@ pub(crate) mod table;
 #[cfg(test)]
 mod tests;
 use crate::experts::card::Card;
-use crate::experts::costs::{Copying, Costs, Loose, Rows, Sharing, Timed};
+use crate::experts::costs::{Copying, Costs, Loose, Rows, Run, Sharing, Timed};
 use crate::experts::limits::EARLY_TOKENS;
 use crate::experts::routed::{Routed, copy_layers};
 use crate::gpu::{
@@ -1045,9 +1045,10 @@ impl<'a> Moe<'a> {
             Ok::<_, GpuError>((out, Some(Copying { bytes, at, timed })))
         };
         let Some(on_host) = on_host else {
-            let (out, copies) = work()?;
+            let ((out, card), copies) = work()?;
             let timed = Timed {
                 copies,
+                card,
                 host: None,
                 told,
             };
@@ -1067,7 +1068,7 @@ impl<'a> Moe<'a> {
         let rows = on_host.rows.read()?;
         let mut sums = vec![0.0; rows.len()];
         let row = |token| on_host.row(token);
-        let ((mut out, copies), took) =
+        let (((mut out, card), copies), took) =
             self.add_routed(&elsewhere, rows, row, &mut sums, &spread, beside)?;
         let sums = gpu.upload_ahead(sums.len(), |to| to.copy_from_slice(&sums))?;
         match &on_host.listed {
@@ -1079,7 +1080,12 @@ impl<'a> Moe<'a> {
             let bytes = ran.iter().map(|expert| expert.on_host().0).sum();
             (Bytes(bytes), took)
         });
-        let timed = Timed { copies, host, told };
+        let timed = Timed {
+            copies,
+            card,
+            host,
+            told,
+        };
         Ok(Finished { out, picked, timed })
     }
 
@@ -1098,6 +1104,11 @@ impl<'a> Moe<'a> {
             tokens: group.len(),
             bytes: self.routed.apart(group[0].0),
         }
+    }
+
+    /// The bytes a card goes over for the experts of `groups`.
+    fn on_card<'g>(&self, groups: impl Iterator<Item = &'g [Pick]>) -> Bytes {
+        Bytes(groups.map(|group| self.picked(group).on_card().0).sum())
     }
 
     /// Which experts of `groups`, the picks of `tokens` tokens, that no card holds are copied over,
@@ -1131,7 +1142,8 @@ impl<'a> Moe<'a> {
     /// The outputs `shared` or else of the shared expert for the tokens of `x` on the GPU of
     /// `kernels`, plus the weighted ones of the experts of `groups`: those `coming` onto it after
     /// those of `spread` that run there already, and those still in memory each from a copy of its
-    /// own. A chunk has `capacity` picks.
+    /// own. A chunk has `capacity` picks. Gives the run of those of `spread` too, timed in passes of
+    /// many tokens that may copy experts.
     #[expect(
         clippy::too_many_arguments,
         reason = "the layer's work and where its experts lie"
@@ -1145,7 +1157,7 @@ impl<'a> Moe<'a> {
         capacity: usize,
         spread: &Spread,
         coming: Option<&Copies>,
-    ) -> Result<Buffer<f32>, GpuError> {
+    ) -> Result<(Buffer<f32>, Option<Run>), GpuError> {
         let gpu = kernels.gpu;
         let tokens = x.len() / self.width();
         let arrives = |id: ExpertId| coming.and_then(|coming| coming.get(id));
@@ -1174,7 +1186,14 @@ impl<'a> Moe<'a> {
         // The experts copied after routing run last, so the others hide their copies.
         let (arriving, held): (Vec<&[Pick]>, Vec<&[Pick]>) =
             (together.into_iter()).partition(|group| arrives(group[0].0).is_some());
-        run(held, &mut out)?;
+        let ran = if spread.costs.is_some() && tokens > STEP_TOKENS && !held.is_empty() {
+            let bytes = self.on_card(held.iter().copied());
+            let ((), timed) = gpu.time(Lane::Work, || run(held, &mut out))?;
+            Some(Run { bytes, timed })
+        } else {
+            run(held, &mut out)?;
+            None
+        };
         if !arriving.is_empty() {
             // Waited for between the calls, as the pool takes back a call's buffers only when
             // their work waits on no other stream between their taking and their freeing.
@@ -1189,7 +1208,7 @@ impl<'a> Moe<'a> {
             let floats = x.floats().expect("the tokens in f32");
             self.each_on_gpu(kernels, floats, &rest, on, &mut out)?;
         }
-        Ok(out)
+        Ok((out, ran))
     }
 
     /// Whether products of `tokens` tokens' rows read them in int8 on `gpu`.
@@ -1534,7 +1553,7 @@ impl<'a> Moe<'a> {
             let sums = gpu.zeros(tokens.len() * dim)?;
             let groups: Vec<&[Pick]> = local.chunk_by(|a, b| a.0 == b.0).collect();
             let (here, capacity) = (Spread::on(card, spread.row), local.len());
-            let sums = self.run_here(
+            let (sums, _) = self.run_here(
                 kernels,
                 (&inputs).into(),
                 Some(sums),

@@ -1422,7 +1422,11 @@ impl<'a> Held<'_, 'a> {
         };
         let Finished { out, picked, timed } = moe.finish_on_gpu(&card.kernels, x, early, spread)?;
         self.picked = Some((row, tokens, picked));
-        cards[self.here].link.learn(timed.copies)?;
+        let card = &mut cards[self.here];
+        card.link.learn(timed.copies)?;
+        // A run that waited for copies does not tell what its experts take.
+        let alone = !timed.told.is_some_and(|told| told.late());
+        card.runs.learn(timed.card.filter(|_| alone))?;
         if let Some(streaming) = streaming
             && let Some((.., own)) = ahead
             && let Some(told) = timed.told

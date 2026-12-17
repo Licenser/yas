@@ -9,10 +9,63 @@ use crate::experts::limits::HOST_TOKENS;
 use crate::gpu::{Bytes, GpuError, TimedWork};
 use crate::timings::{Timings, count};
 use std::cmp::Reverse;
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 /// The latest times of work alike, in seconds for each byte gone over.
 pub(super) type Rate = Timings<3, 15>;
+
+/// What running experts took of late by the bytes gone over, for each doubling of them, as little
+/// work is mostly what any takes to start.
+#[derive(Debug, Default)]
+pub(super) struct Prices(BTreeMap<u32, Timings<1, 15>>);
+
+impl Prices {
+    /// Adds that going over `bytes` took `took`.
+    pub(super) fn push(&mut self, bytes: Bytes, took: Duration) {
+        let Some(size) = bytes.0.checked_ilog2() else {
+            return;
+        };
+        (self.0.entry(size).or_default()).push(took.as_secs_f64() / count(bytes.0));
+    }
+
+    /// How many sizes were timed.
+    #[cfg(test)]
+    pub(super) fn sizes(&self) -> usize {
+        self.0.len()
+    }
+}
+
+/// A card's runs of the experts it holds.
+#[derive(Debug, Default)]
+pub(super) struct Runs {
+    pub(super) prices: Prices,
+    /// A run being timed.
+    timing: Option<Run>,
+}
+
+/// A run of experts on a card that goes over so many bytes, timed there.
+#[derive(Debug)]
+pub(super) struct Run {
+    pub(super) bytes: Bytes,
+    pub(super) timed: TimedWork,
+}
+
+impl Runs {
+    /// Learns what the run timed took, once it is done; `run` is timed next.
+    pub(super) fn learn(&mut self, run: Option<Run>) -> Result<(), GpuError> {
+        if let Some(Run { bytes, timed }) = &self.timing
+            && let Some(took) = timed.took()?
+        {
+            self.prices.push(*bytes, took);
+            self.timing = None;
+        }
+        if self.timing.is_none() {
+            self.timing = run;
+        }
+        Ok(())
+    }
+}
 
 /// Copies of so many bytes to a card, queued at `at` and timed there.
 #[derive(Debug)]
@@ -95,6 +148,11 @@ impl Loose {
     pub(super) fn on_host(&self) -> Bytes {
         Bytes(self.bytes.0 * (1 + self.tokens))
     }
+
+    /// The bytes a card goes over to run it: its own once for each token.
+    pub(super) fn on_card(&self) -> Bytes {
+        Bytes(self.bytes.0 * self.tokens)
+    }
 }
 
 /// The tokens of a pass whose rows the host gets for its experts, and sends sums back for.
@@ -106,11 +164,12 @@ pub(super) struct Rows {
     pub(super) anyway: bool,
 }
 
-/// What a layer told of its work: the copies to its card, the bytes the host went over for the experts
-/// it ran, and what it says of the copies ahead of the next.
+/// What a layer told of its work: the copies to its card, the card's run of the experts it held,
+/// the bytes the host went over for those it ran, and what it says of the copies ahead of the next.
 #[derive(Debug, Default)]
 pub(super) struct Timed {
     pub(super) copies: Option<Copying>,
+    pub(super) card: Option<Run>,
     pub(super) host: Option<(Bytes, Duration)>,
     pub(super) told: Option<Told>,
 }
@@ -135,6 +194,11 @@ pub(super) struct Told {
 }
 
 impl Told {
+    /// Whether copies ahead of the layer were still on their way, which the card's run waited for.
+    pub(super) fn late(&self) -> bool {
+        self.idle < 0.0
+    }
+
     /// The bytes to copy ahead of the next layer, after `last` ahead of the one that told: as many as
     /// the link has time for, or more where the rest would find no room.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]

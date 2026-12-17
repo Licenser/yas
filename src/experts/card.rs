@@ -1,6 +1,6 @@
 //! A GPU as a place for experts: copies of them in slots of its memory, which hotter ones take over.
 
-use crate::experts::costs::Link;
+use crate::experts::costs::{Link, Runs};
 use crate::experts::heat::Heat;
 use crate::experts::table::Table;
 use crate::experts::{Copies, Expert, ExpertId, Owner};
@@ -101,6 +101,8 @@ pub(crate) struct Card<'a> {
     alone: Coldest,
     arriving: Vec<Arriving<'a>>,
     pub(super) link: Link,
+    /// Its runs of the experts it holds, in passes of many tokens.
+    pub(super) runs: Runs,
     /// Each layer's table, by its row, and the zeros that stand in them for experts elsewhere.
     tables: Vec<Tabled>,
     gap: Option<Arc<Buffer<u8>>>,
@@ -122,6 +124,7 @@ impl<'a> Card<'a> {
             alone: Coldest::default(),
             arriving: Vec::new(),
             link: Link::default(),
+            runs: Runs::default(),
             tables: Vec::new(),
             gap: None,
         })

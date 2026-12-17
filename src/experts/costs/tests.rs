@@ -1,4 +1,4 @@
-use super::{Costs, Link, Loose, Rate, Rows, Told};
+use super::{Costs, Link, Loose, Prices, Rate, Rows, Told};
 use crate::experts::ExpertId;
 use crate::gpu::Bytes;
 use crate::timings::count;
@@ -140,4 +140,14 @@ fn copies_ahead_leave_the_rest_room() {
     assert_eq!(told(-30.0, 20.0), Bytes(120));
     assert_eq!(told(-30.0, -60.0), Bytes(70));
     assert_eq!(told(-130.0, -160.0), Bytes(0));
+}
+
+/// Work of each doubling of bytes has a price of its own, and work of no bytes none.
+#[test]
+fn each_doubling_of_work_has_a_price_of_its_own() {
+    let mut prices = Prices::default();
+    for bytes in [1024, 2047, 2048, 0] {
+        prices.push(Bytes(bytes), Duration::from_millis(1));
+    }
+    assert_eq!(prices.sizes(), 2);
 }
