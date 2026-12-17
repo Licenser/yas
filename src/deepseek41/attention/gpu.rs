@@ -12,7 +12,7 @@ use crate::deepseek41::kernels::{Columns, CompressedRows, Heads, Kernels, KeyRow
 use crate::deepseek41::rope::GpuTables;
 use crate::gpu::{Buffer, Bytes, Gpu, GpuError, GpuMatrix, TokenFloats, Tokens, int8_row_bytes};
 use crate::products::{self, Written};
-use crate::rows::Norm;
+use crate::rows::{Norm, RowKernels};
 use crate::tokens::Position;
 use crate::weights::Weights;
 use cudarc::driver::{CudaSlice, CudaViewMut, DeviceRepr, ValidAsZeroBits};
@@ -469,17 +469,18 @@ impl GpuKeys {
         })
     }
 
-    /// The keys a draft reads at `layer` after `last`, from `gpu`: the window's up to `last`, oldest
-    /// first, then the rows of layer `source`'s compressed keys at `picks`.
+    /// The keys a draft reads at `layer` after `last`, from the GPU of `kernels`: the window's up to
+    /// `last`, oldest first, then the rows of layer `source`'s compressed keys at `picks`.
     pub(super) fn context(
         &self,
-        gpu: &Gpu,
+        kernels: &RowKernels,
         layer: usize,
         source: Option<usize>,
         last: Position,
         picks: &[usize],
         head_dim: usize,
     ) -> Result<Vec<f32>, GpuError> {
+        let gpu = kernels.gpu;
         let ring = gpu.download(&self.rings[layer])?;
         let (slots, last) = (ring.len() / head_dim, last.0 as usize);
         let window = ((last + 1).saturating_sub(slots)..=last).map(|p| p % slots * head_dim);
@@ -489,14 +490,23 @@ impl GpuKeys {
         let Some(compressed) = source.and_then(|source| self.compressed[source].as_ref()) else {
             return Ok(context);
         };
-        let rows: Vec<f32> = match &compressed.keys {
-            Keys::Floats(rows) => gpu.download(&rows.rows)?,
-            Keys::Halves(rows) => (gpu.download(&rows.rows)?.into_iter())
-                .map(|bits| half::f16::from_bits(bits).to_f32())
-                .collect(),
-        };
-        for pick in picks {
-            context.extend_from_slice(&rows[pick * head_dim..(pick + 1) * head_dim]);
+        let held = compressed.keys.len() / head_dim;
+        assert!(picks.iter().all(|&pick| pick < held), "picks of keys held");
+        let picks: Vec<u32> = (picks.iter())
+            .map(|&pick| u32::try_from(pick).expect("keys fit in u32"))
+            .collect();
+        let picks = gpu.upload(&picks)?;
+        let picks = picks.slice(..);
+        match &compressed.keys {
+            Keys::Floats(rows) => {
+                let picked = kernels.gather_rows(&rows.rows, &picks, head_dim)?;
+                context.extend(gpu.download(&picked)?);
+            }
+            Keys::Halves(rows) => {
+                let picked = gpu.download(&*kernels.gather_rows(&rows.rows, &picks, head_dim)?)?;
+                context
+                    .extend((picked.into_iter()).map(|bits| half::f16::from_bits(bits).to_f32()));
+            }
         }
         Ok(context)
     }

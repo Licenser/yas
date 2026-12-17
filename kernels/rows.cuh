@@ -67,9 +67,10 @@ extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
     }
 }
 
-// Copies the `count` rows of `from` that `rows` names, `width` floats each, into `to` in the
-// list's order. A thread a float.
-extern "C" __global__ void gather_rows(const float* from, const unsigned* rows, float* to, int count, int width) {
+// Copies the `count` rows of `from` that `rows` names, `width` words of 4 bytes each, into `to` in
+// the list's order. A thread a word.
+extern "C" __global__ void gather_rows(const uint32_t* from, const unsigned* rows, uint32_t* to, int count,
+                                       int width) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < static_cast<size_t>(count) * width) {
         to[i] = from[static_cast<size_t>(rows[i / width]) * width + i % width];

@@ -5,6 +5,7 @@ use crate::gpu::{Architecture, Gpu, int8_row_bytes};
 use crate::ops::{rms_norm, sigmoid};
 use crate::sampler::greedy;
 use crate::tokens::TokenId;
+use half::f16;
 use proptest::collection::vec;
 use proptest::option;
 use proptest::prelude::*;
@@ -149,7 +150,11 @@ proptest! {
         let lists = gpu.upload(&[before.as_slice(), &list].concat()).unwrap();
         let rows = lists.slice(before.len()..);
         let got = kernels.gather_rows(&gpu.upload(&from).unwrap(), &rows, width).unwrap();
-        prop_assert_eq!(gpu.download(&got).unwrap(), want);
+        prop_assert_eq!(&gpu.download(&got).unwrap(), &want);
+        // Two halves a float, so that a row of them is whole words.
+        let halves = |x: &[f32]| x.iter().flat_map(|&x| [f16::from_f32(x); 2]).collect::<Vec<_>>();
+        let got = kernels.gather_rows(&gpu.upload(&halves(&from)).unwrap(), &rows, 2 * width).unwrap();
+        prop_assert_eq!(gpu.download(&got).unwrap(), halves(&want));
     }
 
     /// Each row adds to the row its name gives, which no other row of the list names; the rows not

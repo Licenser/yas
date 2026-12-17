@@ -11,8 +11,8 @@ use crate::backend::Rows;
 use crate::gpu::{Buffer, Download, Gpu, GpuError, INT8_GROUP, TokenFloats, int8_row_bytes};
 use crate::tokens::TokenId;
 use cudarc::driver::{
-    CudaFunction, CudaSlice, CudaView, CudaViewMut, DevicePtr, DevicePtrMut, LaunchConfig,
-    PushKernelArg,
+    CudaFunction, CudaSlice, CudaView, CudaViewMut, DevicePtr, DevicePtrMut, DeviceRepr,
+    LaunchConfig, PushKernelArg,
 };
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -240,7 +240,7 @@ impl<'g> RowKernels<'g> {
         })
     }
 
-    /// The rows of `from`, `width` floats each, that `rows` names, in its order.
+    /// The rows of `from`, `width` values each, that `rows` names, in its order.
     ///
     /// # Errors
     ///
@@ -248,21 +248,24 @@ impl<'g> RowKernels<'g> {
     ///
     /// # Panics
     ///
-    /// When `from` is not whole rows.
-    pub fn gather_rows(
+    /// When `from` is not whole rows, or a row's bytes no multiple of 4.
+    pub fn gather_rows<T: DeviceRepr>(
         &self,
-        from: &CudaSlice<f32>,
+        from: &CudaSlice<T>,
         rows: &CudaView<u32>,
         width: usize,
-    ) -> Result<Buffer<f32>, GpuError> {
+    ) -> Result<Buffer<T>, GpuError> {
         assert!(from.len().is_multiple_of(width), "whole rows");
+        let bytes = width * size_of::<T>();
+        assert!(bytes.is_multiple_of(4), "rows of whole words");
         // SAFETY: the kernel writes every value.
         let mut to = unsafe { self.gpu.unwritten(rows.len() * width) }?;
         if rows.is_empty() {
             return Ok(to);
         }
-        let config = spread(to.len());
-        let [count, width] = [rows.len(), width].map(int);
+        let words = bytes / 4;
+        let config = spread(rows.len() * words);
+        let [count, width] = [rows.len(), words].map(int);
         let mut launch = self.gpu.launcher(&self.functions.gather_rows);
         launch
             .arg(from)
@@ -271,7 +274,7 @@ impl<'g> RowKernels<'g> {
             .arg(&count)
             .arg(&width);
         self.gpu.timed(c"gather_rows", 0, || {
-            // SAFETY: a thread copies a float of a listed row, each a row of `from`.
+            // SAFETY: a thread copies a word of a listed row, each a row of `from`.
             unsafe { launch.launch(config) }?;
             Ok(())
         })?;

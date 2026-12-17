@@ -16,6 +16,7 @@ use crate::deepseek41::rope::{Rope, Rotation};
 use crate::deepseek41::rounding;
 use crate::gpu::{Gpu, GpuError};
 use crate::ops::{dot, rms_norm};
+use crate::rows::RowKernels;
 use crate::tokens::Position;
 use crate::weights::Weights;
 use rayon::prelude::*;
@@ -763,7 +764,8 @@ impl<'a> Attention<'a> {
     }
 
     /// The keys a draft reads at this layer after `last`: the window's up to `last`, oldest first,
-    /// then the compressed keys the layer reads at `picks`; from `gpu` when the keys are there.
+    /// then the compressed keys the layer reads at `picks`; from the GPU of `kernels` when the keys
+    /// are there.
     ///
     /// # Errors
     ///
@@ -777,12 +779,12 @@ impl<'a> Attention<'a> {
         memory: &Memory,
         last: Position,
         picks: &[usize],
-        gpu: Option<&Gpu>,
+        kernels: Option<&RowKernels>,
     ) -> Result<Vec<f32>, GpuError> {
         let head_dim = self.sizes.head_dim;
         let source = self.reach.as_ref().map(|reach| reach.source);
-        if let (Some(keys), Some(gpu)) = (&memory.gpu, gpu) {
-            return keys.context(gpu, self.layer, source, last, picks, head_dim);
+        if let (Some(keys), Some(kernels)) = (&memory.gpu, kernels) {
+            return keys.context(kernels, self.layer, source, last, picks, head_dim);
         }
         let window = memory.windows[self.layer].keys(last.0 as usize);
         let mut context: Vec<f32> = window.flatten().copied().collect();

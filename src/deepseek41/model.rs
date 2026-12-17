@@ -2575,7 +2575,8 @@ impl<'a> Model<'a> {
         let block = (self.blocks.iter().find(|block| block.layer == layer)).expect("the layer");
         let last = Position(sequence.next.0.checked_sub(1).expect("a token held"));
         let memory = &sequence.memory;
-        (block.attention.context(memory, last, picks, self.gpu())).expect("the GPU's keys")
+        let kernels = self.on_gpu.as_ref().map(|on_gpu| &on_gpu.kernels.rows);
+        (block.attention.context(memory, last, picks, kernels)).expect("the GPU's keys")
     }
 
     /// Feeds `tokens` to `sequence` in one pass through the blocks, `ahead` more of the prompt
