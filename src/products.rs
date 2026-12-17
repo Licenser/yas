@@ -6,9 +6,20 @@ mod tests;
 
 use crate::gpu::{Buffer, Gpu, GpuError, GpuMatrix, Tokens, int8_row_bytes};
 use crate::weights::Weights;
-use cudarc::driver::{CudaSlice, CudaStream, DevicePtrMut, SyncOnDrop};
+use cudarc::driver::{CudaSlice, CudaStream, DevicePtrMut, DeviceRepr, SyncOnDrop};
 use half::f16;
 use std::sync::Arc;
+
+/// [`Written`] as a kernel takes it: the values' address, and whether they are f16.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WrittenAt {
+    at: u64,
+    half: i32,
+}
+
+// SAFETY: an address and a flag, which the kernel takes by value.
+unsafe impl DeviceRepr for WrittenAt {}
 
 /// Tokens a kernel wrote for a product: in f32, or in f16 for one that reads them so.
 pub enum Written {
@@ -63,6 +74,17 @@ impl Written {
             Self::Floats(floats) => floats.stream(),
             Self::Halves(halves) => halves.stream(),
         }
+    }
+
+    /// The values as a kernel that writes them takes them, with the guard that records its work on
+    /// `stream` once dropped.
+    pub(crate) fn argument<'a>(
+        &'a mut self,
+        stream: &'a CudaStream,
+    ) -> (WrittenAt, SyncOnDrop<'a>) {
+        let half = i32::from(matches!(self, Self::Halves(_)));
+        let (at, written) = self.written(stream);
+        (WrittenAt { at, half }, written)
     }
 
     /// The values' address, with the guard that records the work on `stream` that writes them

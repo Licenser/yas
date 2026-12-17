@@ -905,7 +905,7 @@ __device__ __forceinline__ int chunk_at(int r, int c) { return r * GROUP_DIM + 8
 // head's running maximum (in base 2), sum and output in its slot of `parts` for merge_groups.
 template <Architecture Arch>
 __device__ __forceinline__ void attend_groups_block(const __half* queries, const __half* keys, const __half* values,
-                                                    const float* gates, int gate_stride, int gate_offset, float* out,
+                                                    const float* gates, int gate_stride, int gate_offset, Written out,
                                                     int heads, int kv_heads, int tokens, int start, float scale,
                                                     float* parts, int part, const uint8_t* mask, int mask_stride,
                                                     const unsigned* blocks, int block_count, int block_rows,
@@ -1078,13 +1078,12 @@ __device__ __forceinline__ void attend_groups_block(const __half* queries, const
         if (parts == nullptr) {
             const float inverse = 1.0f / sum[i];
             const float* gate = gates + static_cast<size_t>(t) * heads * gate_stride + head * gate_stride + gate_offset;
-            float* to = out + (static_cast<size_t>(t) * heads + head) * D;
+            const size_t to = (static_cast<size_t>(t) * heads + head) * D;
 #pragma unroll
             for (int j = 0; j < D / 8; j++) {
                 const int d = 8 * j + 2 * tq;
                 const float2 gd = *reinterpret_cast<const float2*>(gate + d);
-                *reinterpret_cast<float2*>(to + d) =
-                    make_float2(o[j][2 * i] * inverse * sigmoid(gd.x), o[j][2 * i + 1] * inverse * sigmoid(gd.y));
+                out.put_pair(to + d, o[j][2 * i] * inverse * sigmoid(gd.x), o[j][2 * i + 1] * inverse * sigmoid(gd.y));
             }
         } else {
             float* slot = parts + ((static_cast<size_t>(t) * heads + head) * gridDim.z + blockIdx.z) * (D + 2);
@@ -1103,7 +1102,7 @@ __device__ __forceinline__ void attend_groups_block(const __half* queries, const
 #define ATTEND_GROUPS(Arch)                                                                                       \
     extern "C" __global__ void __launch_bounds__(32 * GROUP_WARPS, 1)                                             \
         attend_groups(const __half* queries, const __half* keys, const __half* values, const float* gates,        \
-                      int gate_stride, int gate_offset, float* out, int heads, int kv_heads, int tokens, int start, \
+                      int gate_stride, int gate_offset, Written out, int heads, int kv_heads, int tokens, int start, \
                       float scale, float* parts, int part, const uint8_t* mask, int mask_stride,                  \
                       const unsigned* blocks, int block_count, int block_rows, int own) {                         \
         attend_groups_block<Arch>(queries, keys, values, gates, gate_stride, gate_offset, out, heads, kv_heads,  \
@@ -1115,7 +1114,7 @@ __device__ __forceinline__ void attend_groups_block(const __half* queries, const
 // rows each, over the rows up to the token's own, `start + token`; the output, gated as attend_groups gates it, goes
 // to its head of `out`.
 extern "C" __global__ void merge_groups(const float* __restrict__ parts, const float* __restrict__ gates,
-                                        int gate_stride, int gate_offset, float* __restrict__ out, int heads,
+                                        int gate_stride, int gate_offset, Written out, int heads,
                                         int splits, int part, int start) {
     constexpr int SLOT = GROUP_DIM + 2;
     const int token = blockIdx.x, head = blockIdx.y, d = threadIdx.x;
@@ -1132,7 +1131,7 @@ extern "C" __global__ void merge_groups(const float* __restrict__ parts, const f
         sum += weight * slot[z * SLOT + 2 + d];
     }
     const float gate = gates[static_cast<size_t>(token) * heads * gate_stride + head * gate_stride + gate_offset + d];
-    out[(static_cast<size_t>(token) * heads + head) * GROUP_DIM + d] = sum / total * sigmoid(gate);
+    out.put((static_cast<size_t>(token) * heads + head) * GROUP_DIM + d, sum / total * sigmoid(gate));
 }
 
 // Block (token): adds to the token's row of `out` its row of `shared`, `dim` floats, times the sigmoid of the token's

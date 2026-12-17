@@ -13,7 +13,7 @@ use crate::index::{Exact, IndexHeads, Seen};
 use crate::lookup::{self, Lookup};
 use crate::matrix::Matrix;
 use crate::ngram::{Before, HashTables, Hashes, Lookback, NgramHash, NgramRules};
-use crate::products;
+use crate::products::{self, Written};
 use crate::qwen4::behind::Behind;
 use crate::qwen4::config::{Config, ConfigError, Mixer};
 use crate::qwen4::head_ids::HeadIds;
@@ -1641,7 +1641,7 @@ impl<'a> Model<'a> {
         let int8 = products::read_int8(self.gpu, &layer.mix.reading(), count);
         let Read { x, projected, .. } = self.read(streams, &layer.before_mix, int8, None)?;
         let (y, out) = self.mix(&layer.mix, x.tokens(), (state, steps), start)?;
-        self.write_out(streams, out, &y, &projected)?;
+        self.write_out(streams, out, y.tokens(), &projected)?;
         let int8 = layer.moe.takes_rows(self.gpu, count);
         let Read {
             x,
@@ -1776,7 +1776,7 @@ impl<'a> Model<'a> {
         x: Tokens,
         (state, steps): (&mut LayerState, Option<&mut DeltaSteps>),
         start: usize,
-    ) -> Result<(Buffer<f32>, &'m Weights<'a>), GpuError> {
+    ) -> Result<(Written, &'m Weights<'a>), GpuError> {
         let tokens = x.len() / self.config.dim;
         match (mix, state) {
             (
@@ -1792,7 +1792,7 @@ impl<'a> Model<'a> {
                 let y = self
                     .delta
                     .forward(weights, &projected, &gated, tokens, state, steps)?;
-                Ok((y, out))
+                Ok((Written::Floats(y), out))
             }
             (Mix::Attention(weights), LayerState::Attention(rows)) => {
                 Ok((self.attention(weights, rows, x, start)?, &weights.out))
@@ -1802,21 +1802,21 @@ impl<'a> Model<'a> {
     }
 
     /// Attention of the tokens of `x`, from row `start` on, over the rows so far and theirs: the
-    /// heads' gated outputs, which the out projection takes.
+    /// heads' gated outputs, in the form the out projection reads them in.
     fn attention(
         &self,
         weights: &Attention,
         rows: &mut Rows,
         x: Tokens,
         start: usize,
-    ) -> Result<Buffer<f32>, GpuError> {
+    ) -> Result<Written, GpuError> {
         let gpu = self.gpu;
         let tokens = x.len() / self.config.dim;
         let Attention {
             q,
             k,
             v,
-            out: _,
+            out,
             q_norm,
             k_norm,
             indexer,
@@ -1882,7 +1882,8 @@ impl<'a> Model<'a> {
             tokens,
         )?;
         if alone || (tokens > 1 && matches!(index, Some(Index::Lists(_)))) {
-            return self.attend_alone(&queries, &full, [keys, values], start, index.as_ref());
+            let each = self.attend_alone(&queries, &full, [keys, values], start, index.as_ref())?;
+            return Ok(Written::Floats(each));
         }
         let gate_layout = HeadsIn {
             offset: hd,
@@ -1901,6 +1902,7 @@ impl<'a> Model<'a> {
             hd,
             start,
             picks.as_ref(),
+            out.takes_halves(gpu, tokens),
         )
     }
 
@@ -1948,9 +1950,11 @@ impl<'a> Model<'a> {
                 hd,
                 at,
                 picks.as_ref(),
+                false,
             )?;
             let mut rows = attended.slice_mut(t * width..(t + 1) * width);
-            self.gpu.copy_into(&one.slice(..), &mut rows)?;
+            self.gpu
+                .copy_into(&one.into_floats().slice(..), &mut rows)?;
         }
         Ok(attended)
     }
@@ -1961,14 +1965,14 @@ impl<'a> Model<'a> {
         &self,
         streams: &mut CudaSlice<f32>,
         out: &Weights,
-        y: &CudaSlice<f32>,
+        y: Tokens,
         projected: &CudaSlice<f32>,
     ) -> Result<(), GpuError> {
         let (gpu, k) = (self.gpu, &self.kernels);
         let (copies, rank) = (self.config.hyper.copies, self.config.hyper.rank);
         let single = y.len() == out.cols();
         if let Some(matrix) = (out.matrix_on(gpu)).filter(|m| single && k.writes_out(m, copies)) {
-            let rows = gpu.rounded_to_int8(y, out.cols())?;
+            let rows = y.int8_rows(gpu, out.cols())?;
             return k.hyper_write_out(streams, matrix, &rows, projected, rank, copies);
         }
         let products = out.apply_on_gpu(gpu, y)?;

@@ -785,21 +785,29 @@ fn attends_on(kernels: &Kernels, tokens: usize, start: usize, part: Option<usize
         }),
         Over::Masked => Some(Picks::Mask(&mask)),
     };
-    let got = kernels
-        .attend_split(
-            (&queries.slice(..), [&keys, &cache]),
-            &gpu.upload(&gates).unwrap().slice(..),
-            layout,
-            kv_heads,
-            dim,
-            start,
-            part,
-            picks.as_ref(),
-        )
-        .unwrap();
+    let gates = gpu.upload(&gates).unwrap();
+    let attended = |in_halves| {
+        kernels
+            .attend_split(
+                (&queries.slice(..), [&keys, &cache]),
+                &gates.slice(..),
+                layout,
+                kv_heads,
+                dim,
+                start,
+                part,
+                picks.as_ref(),
+                in_halves,
+            )
+            .unwrap()
+    };
     let what = format!("{tokens} tokens after {start} rows in parts of {part:?}, over {over:?}");
-    let got = gpu.download(&got).unwrap();
+    let floats = |x: &Buffer<f32>| gpu.download(x).unwrap();
+    let (got, rounded) = (floats(&attended(false).into_floats()), attended(true));
     assert_close(&got, &want, 2e-3, &what);
+    let rounded = rounded.tokens().halves().unwrap();
+    let own = gpu.download(rounded).unwrap();
+    assert!(own == halves(&got), "{what}, in f16");
 }
 
 /// The mask of the blocks [`picked`] gives `tokens` tokens after `start` rows.

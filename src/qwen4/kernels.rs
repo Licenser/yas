@@ -6,11 +6,13 @@ mod tests;
 use crate::backend::Qwen4;
 use crate::gpu::{self, Buffer, Gpu, GpuError, GpuMatrix, int8_row_bytes};
 use crate::index::IndexKernels;
+use crate::products::{Written, WrittenAt};
 use crate::quant::WeightType;
 use crate::qwen4::config::Config;
 use crate::rows::{RowKernels, THREADS, int, spread};
 use cudarc::driver::{CudaFunction, CudaSlice, CudaView, DeviceRepr, LaunchConfig, PushKernelArg};
 use half::f16;
+use std::sync::Arc;
 
 /// The head width `attend_groups` takes, and the query heads that share a key head.
 const GROUP_DIM: usize = 256;
@@ -1198,7 +1200,7 @@ impl<'g> Kernels<'g> {
     /// Each of `tokens` tokens' queries, `heads` heads of `head_dim`, attending over the rows of
     /// `keys` and `values` up to its own, `start + token`, those of the blocks it picks where
     /// `picked` is given; its output gated by the sigmoid of its gate, laid out in `gates` as
-    /// `gate_layout` says.
+    /// `gate_layout` says, and in f16 where `halves`.
     ///
     /// # Errors
     ///
@@ -1220,7 +1222,8 @@ impl<'g> Kernels<'g> {
         head_dim: usize,
         start: usize,
         picked: Option<&Picks>,
-    ) -> Result<Buffer<f32>, GpuError> {
+        halves: bool,
+    ) -> Result<Written, GpuError> {
         let tokens = queries.len() / (gate_layout.heads * head_dim);
         // Splits of the rows fill the multiprocessors where the tokens' blocks alone leave some idle.
         let blocks = tokens.div_ceil(GROUP_TOKENS) * kv_heads;
@@ -1241,6 +1244,7 @@ impl<'g> Kernels<'g> {
             start,
             part,
             picked,
+            halves,
         )
     }
 
@@ -1273,7 +1277,8 @@ impl<'g> Kernels<'g> {
         start: usize,
         part: Option<usize>,
         picked: Option<&Picks>,
-    ) -> Result<Buffer<f32>, GpuError> {
+        halves: bool,
+    ) -> Result<Written, GpuError> {
         let heads = gate_layout.heads;
         assert!(
             head_dim == GROUP_DIM && heads == GROUP * kv_heads,
@@ -1303,7 +1308,7 @@ impl<'g> Kernels<'g> {
         let part = part.filter(|&part| part < rows);
         let splits = part.map_or(1, |part| rows.div_ceil(part));
         // SAFETY: a block writes each head of its tokens, or the merge does from the parts.
-        let mut out = unsafe { self.gpu.unwritten::<f32>(tokens * heads * head_dim) }?;
+        let mut out = unsafe { Written::unwritten(self.gpu, tokens * heads * head_dim, halves) }?;
         let slots = tokens * heads * splits * (GROUP_DIM + 2);
         // SAFETY: the blocks write every slot the merge reads: those of the parts up to a token's row.
         let mut parts = (part.is_some())
@@ -1331,15 +1336,13 @@ impl<'g> Kernels<'g> {
             splits,
         ]
         .map(int);
+        let stream = Arc::clone(out.stream());
+        let (out_at, written) = out.argument(&stream);
         let mut launch = self.gpu.launcher(&self.functions.attend_groups);
         launch.arg(queries).arg(keys).arg(values).arg(gates);
-        launch.arg(&stride).arg(&offset).arg(&mut out);
-        launch
-            .arg(&heads_arg)
-            .arg(&kv)
-            .arg(&count)
-            .arg(&start)
-            .arg(&scale);
+        launch.arg(&stride).arg(&offset).arg(&out_at);
+        launch.arg(&heads_arg).arg(&kv).arg(&count);
+        launch.arg(&start).arg(&scale);
         // A null pointer for parts writes the output whole.
         let null: u64 = 0;
         match parts.as_mut() {
@@ -1378,19 +1381,20 @@ impl<'g> Kernels<'g> {
         })?;
         if let Some(parts) = parts {
             let sizes = [stride, offset, heads_arg, splits_arg, part, start];
-            self.merge_groups(&parts, gates, &mut out, sizes, tokens)?;
+            self.merge_groups(&parts, gates, out_at, sizes, tokens)?;
         }
+        drop(written);
         Ok(out)
     }
 
-    /// Merges the `splits` parts of `part` rows `attend_groups` left in `parts` into `out`, gated
+    /// Merges the `splits` parts of `part` rows `attend_groups` left in `parts` to `out`, gated
     /// by `gates`; `sizes` are the gates' stride and offset, the heads, the splits, the part and
     /// the start.
     fn merge_groups(
         &self,
         parts: &CudaSlice<f32>,
         gates: &CudaView<f32>,
-        out: &mut CudaSlice<f32>,
+        out: WrittenAt,
         sizes: [i32; 6],
         tokens: usize,
     ) -> Result<(), GpuError> {
@@ -1401,7 +1405,7 @@ impl<'g> Kernels<'g> {
             .arg(gates)
             .arg(&stride)
             .arg(&offset)
-            .arg(out);
+            .arg(&out);
         launch.arg(&heads).arg(&splits).arg(&part).arg(&start);
         let dim = |n: usize| u32::try_from(n).expect("blocks fit in u32");
         let config = LaunchConfig {
