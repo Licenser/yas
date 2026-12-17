@@ -87,7 +87,6 @@ struct Names {
 impl Names {
     const fn few_bit(kind: GgmlType, tables: usize, names: [&'static CStr; 3]) -> Self {
         let [two, eight, whole] = names;
-        let whole = Some(whole);
         Self {
             kind,
             tables,
@@ -114,8 +113,8 @@ enum Warps<K> {
         two: K,
         /// Eight that each read one token, for [`Sums::Single`] where a row ends in a few chunks.
         eight: K,
-        /// Eight, for [`Sums::Whole`], on a GPU that has the kernels of [`super::WHOLE_KERNELS`].
-        whole: Option<K>,
+        /// Eight, for [`Sums::Whole`].
+        whole: K,
     },
 }
 
@@ -141,11 +140,11 @@ impl Kernels {
         cols.is_multiple_of(COLUMNS)
             && match &self.warps {
                 Warps::Row(_) => sums == Sums::Single,
-                Warps::Rows { whole, .. } => {
+                Warps::Rows { .. } => {
                     rows.is_multiple_of(8)
                         && match sums {
                             Sums::Single => chunks_left(cols) <= 16,
-                            Sums::Whole => whole.is_some(),
+                            Sums::Whole => true,
                         }
                 }
             }
@@ -167,9 +166,7 @@ impl Kernels {
                 eight
             }
             (Warps::Rows { two, .. }, Sums::Single) => two,
-            (Warps::Rows { whole, .. }, Sums::Whole) => {
-                whole.as_ref().expect("checked by `Kernels::take`")
-            }
+            (Warps::Rows { whole, .. }, Sums::Whole) => whole,
         }
     }
 }
@@ -182,11 +179,10 @@ pub(super) struct Spreading {
 }
 
 impl Spreading {
-    /// The kernels of `module`, loaded for `architecture` in `context`.
+    /// The kernels of `module`, loaded in `context`.
     pub(super) fn load(
         context: &CudaContext,
         module: &Arc<CudaModule>,
-        architecture: Architecture,
     ) -> Result<Self, DriverError> {
         let shared = context
             .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)?;
@@ -204,10 +200,7 @@ impl Spreading {
                 Warps::Rows { two, eight, whole } => Warps::Rows {
                     two: function(two)?,
                     eight: function(eight)?,
-                    whole: whole
-                        .filter(|_| architecture == Architecture::Ampere)
-                        .map(function)
-                        .transpose()?,
+                    whole: function(whole)?,
                 },
             };
             Ok(Kernels {

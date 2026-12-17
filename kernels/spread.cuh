@@ -609,3 +609,7 @@ SPREAD_ROW(q8_0, Q8_0Levels)
 // The products of the kernels INT8_WHOLE gives.
 #define SPREAD_WHOLE(name, Decoder) \
     SPREAD_PRODUCTS(int8_spread_whole_##name, Decoder, SpreadBlocks<Decoder>, SPREAD_FEW)
+
+SPREAD_WHOLE(iq2_xxs, Iq2XxsSpread)
+SPREAD_WHOLE(iq2_xs, Iq2XsSpread)
+SPREAD_WHOLE(iq1_m, Iq1MSpread)

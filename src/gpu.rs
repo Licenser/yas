@@ -1400,7 +1400,7 @@ impl Gpu {
         } else {
             (Vec::new(), None)
         };
-        let spreading = Spreading::load(&context, &matrix, architecture)?;
+        let spreading = Spreading::load(&context, &matrix)?;
         let multiprocessors =
             context.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?;
         Ok(Self {
@@ -1588,7 +1588,7 @@ impl Gpu {
         listed: Option<&[u32]>,
         out: &mut CudaSlice<f32>,
     ) -> Result<(), GpuError> {
-        // A tile takes a token the time of a tile of them.
+        // A tile takes as long for one token as for a whole tile of them.
         let few = |&(matrix, &(_, tokens)): &(&GpuMatrix, &(usize, usize))| {
             tokens <= spread::FEW && self.spreads(Sums::Whole, matrix, tokens)
         };

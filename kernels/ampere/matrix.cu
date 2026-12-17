@@ -29,7 +29,3 @@ INT8_WHOLE(Ampere, iq2_xs, Iq2XsWhole)
 INT8_WHOLE(Ampere, iq1_m, Iq1MWhole)
 
 HALF_GEMM(Ampere)
-
-SPREAD_WHOLE(iq2_xxs, Iq2XxsSpread)
-SPREAD_WHOLE(iq2_xs, Iq2XsSpread)
-SPREAD_WHOLE(iq1_m, Iq1MSpread)

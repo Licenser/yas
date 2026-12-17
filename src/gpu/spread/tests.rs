@@ -141,36 +141,39 @@ proptest! {
         }
     }
 
-    /// Matrices that spread together give a few tokens the floats the tiles of whole blocks give
-    /// them among more.
+    /// Matrices that spread together give a few tokens on either architecture the floats that
+    /// Ampere's tiles of whole blocks give them among more.
     #[test]
     fn whole_sums_are_the_tiles(
+        architecture in architecture(),
         each in vec(each(&FEW_BIT, FEW), 1..8),
         rows in (1..5_usize).prop_map(|warps| warps * 8),
         cols in select(vec![256_usize, 1024, 2304, 5120]),
         seed in any::<u64>(),
     ) {
-        let gpu = gpu_of(Architecture::Ampere);
-        let mut rng = StdRng::seed_from_u64(seed);
+        let (gpu, tiles) = (gpu_of(architecture), gpu_of(Architecture::Ampere));
         let (kinds, picks): (Vec<_>, Vec<_>) = each.into_iter().unzip();
-        let on = matrices(gpu, &kinds, (rows, cols), &mut rng);
+        let same = |gpu| matrices(gpu, &kinds, (rows, cols), &mut StdRng::seed_from_u64(seed));
+        let (on, on_tiles) = (same(gpu), same(tiles));
         let on: Vec<&GpuMatrix> = on.iter().collect();
+        let on_tiles: Vec<&GpuMatrix> = on_tiles.iter().collect();
         prop_assert!(on.iter().all(|m| gpu.spreads(Sums::Whole, m, 1)));
         // Past a launch's few tokens, every matrix takes the tiles.
         let count = FEW + 1;
-        let x = tokens(count, cols, &mut rng);
-        let rounded = gpu.rounded_to_int8(&gpu.upload(&x).unwrap(), cols).unwrap();
+        let x = tokens(count, cols, &mut StdRng::seed_from_u64(seed));
+        let round = |gpu: &Gpu| gpu.rounded_to_int8(&gpu.upload(&x).unwrap(), cols).unwrap();
         let tiled: Vec<(usize, usize)> = (0..on.len()).map(|m| (m * count, count)).collect();
         let listed: Vec<u32> = (0..on.len())
             .flat_map(|_| 0..u32::try_from(count).unwrap())
             .collect();
-        let mut out = gpu.zeros(listed.len() * rows).unwrap();
-        gpu.grouped_products(&on, &tiled, &rounded, Some(&listed), &mut out).unwrap();
-        let want = gpu.download(&out).unwrap();
+        let mut out = tiles.zeros(listed.len() * rows).unwrap();
+        (tiles.grouped_products(&on_tiles, &tiled, &round(tiles), Some(&listed), &mut out))
+            .unwrap();
+        let want = tiles.download(&out).unwrap();
         let few: Vec<(usize, usize)> = (0..).step_by(count).zip(picks).collect();
         let mut out = gpu.zeros(listed.len() * rows).unwrap();
         let to = &mut out.slice_mut(..);
-        gpu.spread_products(Sums::Whole, &on, (&few, 1), |i| i % count, &rounded, to)
+        gpu.spread_products(Sums::Whole, &on, (&few, 1), |i| i % count, &round(gpu), to)
             .unwrap();
         let got = gpu.download(&out).unwrap();
         for (first, take) in few {
