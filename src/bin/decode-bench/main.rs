@@ -1,5 +1,6 @@
-//! Times the model decoding one fixed answer, so that setups compared decode the same tokens: the
-//! model loads as the server loads it, reads a prompt, then is fed the answer a token at a time.
+//! Times a model decoding one fixed answer, so that setups compared decode the same tokens: the
+//! model loads as the server loads it, with the server's options and defaults, reads a prompt, then
+//! is fed the answer a token at a time, without drafts and with those of each rule asked for.
 //! With `--ab` one process times versions A and B of the code, as [`yas::variant`] switches them.
 
 #[cfg(test)]
@@ -12,47 +13,39 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::{fs, io};
 use tracing_subscriber::EnvFilter;
-use yas::deepseek41::config::{Config, ConfigError};
-use yas::deepseek41::load::LoadError;
-use yas::deepseek41::model::draft::{DraftError, Drafter, Drafting, vocabulary};
-use yas::deepseek41::model::{Model, PASS, gpu_context};
-use yas::drafting::Verify;
-use yas::experts::places::{Places, Settings};
-use yas::experts::profile::{Profile, ProfileError};
-use yas::gguf::{Gguf, GgufError};
-use yas::gpu::{Bytes, Gpu, GpuError, Ordinal};
+use yas::cli::ModelOptions;
+use yas::gpu::{Gpu, GpuError};
+use yas::model::load::{LoadError, Loaded, Opened};
+use yas::model::{Drafting, Model};
 use yas::openai::{Content, Message, Thinking};
-use yas::prompt::{PromptError, Prompter, PrompterError};
-use yas::replay::{
-    Logits, Replay, from_bytes, greedy, greedy_drafted, replay, replay_drafted, to_bytes,
-};
+use yas::payoff::{Phase, Rule};
+use yas::progress::LoadProgress;
+use yas::prompt::{Prompt, PromptError, Prompter, PrompterError};
+use yas::replay::{Hash, Logits, Replay, Step, from_bytes, greedy, replay, to_bytes};
 use yas::threads::{self, ThreadsError};
 use yas::tokenizer::{Tokenizer, TokenizerError};
 use yas::tokens::{TokenCount, TokenId};
 use yas::variant::{self, Variant};
 
-/// Times the model decoding one fixed answer to a prompt.
+/// Times a model decoding one fixed answer to a prompt, loaded and run as the server does.
 #[derive(Debug, Parser)]
 struct Cli {
-    /// The model's first GGUF file.
-    #[arg(long)]
+    /// The model's GGUF file, its first part when it is split.
+    #[arg(long, env = "YAS_MODEL")]
     model: PathBuf,
-    /// GGUF files of tables the model looks up.
+    #[command(flatten)]
+    options: ModelOptions,
+    /// The rules timed in turn after decoding without drafts, each telling how many of a drafter's
+    /// or a next-token layer's drafts a step reads: tuned, fixed:<drafts>, sure:<chance from 0 to
+    /// 1> or gated:<drafts kept>:<chance>; the server's when none is given.
     #[arg(long, value_delimiter = ',')]
-    tables: Vec<PathBuf>,
-    /// CUDA ordinals of the GPUs, the first holding the weights every token needs.
-    #[arg(long = "gpu", value_delimiter = ',')]
-    gpus: Vec<Ordinal>,
-    /// The profile that places the experts.
-    #[arg(long)]
-    expert_profile: Option<PathBuf>,
-    /// Host memory, in GiB, for experts on the GPUs, which then follow the text; 0 keeps each where
-    /// the profile places it.
-    #[arg(long, default_value_t = 0)]
-    expert_ram: usize,
+    drafts: Vec<Rule>,
     /// A file whose text is the user's message.
     #[arg(long)]
     prompt: PathBuf,
+    /// Has the model reason before it answers, whose steps are then timed apart.
+    #[arg(long)]
+    thinking: bool,
     /// The answer's tokens, written greedily first when the file is missing.
     #[arg(long)]
     answer: PathBuf,
@@ -62,20 +55,13 @@ struct Cli {
     /// How many times the answer is replayed; with `--ab`, how many pairs of replays.
     #[arg(long, default_value_t = 4)]
     repeat: usize,
+    /// Prints a hash of the logits after the prompt and after all steps, from a replay of its own
+    /// before the timed ones: two builds that print the same compute the same.
+    #[arg(long)]
+    hash: bool,
     /// Times versions A and B of the code in turn, after comparing their logits.
     #[arg(long)]
     ab: bool,
-    /// A drafter's GGUF file: the answer is decoded with its drafts.
-    #[arg(long)]
-    drafter: Option<PathBuf>,
-    /// The CUDA ordinal of the GPU that holds the drafter's dense weights and hot experts; the
-    /// first of `--gpu` when not given.
-    #[arg(long)]
-    draft_card: Option<Ordinal>,
-    /// The rules timed in turn after plain decoding, each telling how many drafts a step reads:
-    /// fixed:<drafts>, sure:<chance from 0 to 1> or gated:<drafts kept>:<chance>.
-    #[arg(long, value_delimiter = ',', default_value = Verify::DEFAULT)]
-    drafts: Vec<Verify>,
 }
 
 /// Why the benchmark did not run.
@@ -83,22 +69,16 @@ struct Cli {
 enum BenchError {
     #[error("cannot start the engine's threads: {0}")]
     Threads(#[from] ThreadsError),
-    #[error("cannot open the model: {0}")]
-    Gguf(#[from] GgufError),
-    #[error("cannot read the model's configuration: {0}")]
-    Config(#[from] ConfigError),
+    #[error(transparent)]
+    Model(#[from] LoadError),
     #[error("cannot read the model's tokenizer: {0}")]
     Tokenizer(#[from] TokenizerError),
     #[error("cannot read the model's chat template: {0}")]
     Prompter(#[from] PrompterError),
     #[error("cannot give the prompt to the model: {0}")]
     Prompt(#[from] PromptError),
-    #[error("the profile does not fit the model: {0}")]
-    Profile(#[from] ProfileError),
-    #[error("cannot open the GPU: {0}")]
+    #[error("the GPU cannot finish its work: {0}")]
     Gpu(#[from] GpuError),
-    #[error("cannot load the model: {0}")]
-    Load(#[from] LoadError),
     #[error("cannot use {path}: {source}")]
     File {
         path: PathBuf,
@@ -107,8 +87,10 @@ enum BenchError {
     },
     #[error("{0} does not hold whole tokens")]
     Answer(PathBuf),
-    #[error("cannot load the drafter: {0}")]
-    Draft(#[from] DraftError),
+    #[error(
+        "--drafts times nothing: the model decodes with no drafts without --drafter or --own-drafts"
+    )]
+    Drafts,
 }
 
 fn main() -> ExitCode {
@@ -128,6 +110,64 @@ fn main() -> ExitCode {
     }
 }
 
+/// What the replays share: the model, the GPUs it runs on, the prompt and the answer.
+struct Bench<'m, 'a> {
+    model: &'m Model<'a>,
+    gpus: &'m [Gpu],
+    prompter: &'m Prompter,
+    prompt: &'m Prompt,
+    answer: &'m [TokenId],
+    repeats: usize,
+}
+
+/// Loads the model as the server does, then replays the answer and prints its speeds.
+fn run(cli: &Cli) -> Result<(), BenchError> {
+    threads::start()?;
+    let progress = Arc::new(LoadProgress::default());
+    let asked = cli.options.asked(cli.drafts.first().copied());
+    let (opened, _) = Opened::open(&cli.model, asked, &progress)?;
+    let metadata = opened.metadata();
+    let tokenizer = Arc::new(Tokenizer::from_metadata(metadata)?);
+    let template = cli.options.chat_template();
+    let prompter = Prompter::open(template, metadata, tokenizer, opened.context())?;
+    let text = String::from_utf8_lossy(&read(&cli.prompt)?).into_owned();
+    let asking = Message::User {
+        content: Content::Text(text),
+    };
+    let prompt = prompter.prompt(&[asking], &[], Thinking::from(cli.thinking))?;
+    let cards = opened.cards()?;
+    let Loaded {
+        model,
+        drafter,
+        reads,
+        holding,
+    } = opened.load(&cards)?;
+    threads::keep_engine_core();
+    let rules = rules(&cli.drafts, reads.map(|(rule, _)| rule)).ok_or(BenchError::Drafts)?;
+    let answer = answer(cli, &model, &prompt.tokens)?;
+    let bench = Bench {
+        model: &model,
+        gpus: &cards.0,
+        prompter: &prompter,
+        prompt: &prompt,
+        answer: &answer,
+        repeats: cli.repeat,
+    };
+    if cli.ab {
+        return bench.compare();
+    }
+    bench.time("", None, cli.hash)?;
+    for rule in rules {
+        let drafting = Drafting::of(&model, drafter.as_ref(), rule, holding.context);
+        bench.time(
+            &format!(" with {}", named(rule)),
+            drafting.as_ref(),
+            cli.hash,
+        )?;
+    }
+    Ok(())
+}
+
 /// The bytes of the file at `path`.
 fn read(path: &Path) -> Result<Vec<u8>, BenchError> {
     fs::read(path).map_err(|source| BenchError::File {
@@ -136,205 +176,190 @@ fn read(path: &Path) -> Result<Vec<u8>, BenchError> {
     })
 }
 
-/// Loads the model as the server does, then replays the answer and prints its speeds.
-fn run(cli: &Cli) -> Result<(), BenchError> {
-    threads::start()?;
-    let mut gguf = Gguf::open(&cli.model)?;
-    for tables in &cli.tables {
-        gguf.add(tables)?;
+/// The rules to time for a model that reads its drafts by `served`, if it has any: those `asked`
+/// for, or the served one; `None` where some are asked for a model without drafts.
+fn rules(asked: &[Rule], served: Option<Rule>) -> Option<Vec<Rule>> {
+    match (asked, served) {
+        ([], served) => Some(served.into_iter().collect()),
+        (asked, Some(_)) => Some(asked.to_vec()),
+        (_, None) => None,
     }
-    let config = Config::from_metadata(gguf.metadata())?;
-    let experts = config.moe.experts;
-    let profile_in = |path: &Path| Ok::<_, BenchError>(Profile::from_bytes(&read(path)?, experts)?);
-    let placing = cli.expert_profile.as_deref().map(profile_in).transpose()?;
-    let tokenizer = Arc::new(Tokenizer::from_metadata(gguf.metadata())?);
-    let context = gpu_context(&config, PASS);
-    let prompter = Prompter::from_metadata(gguf.metadata(), tokenizer, context)?;
-    let text = String::from_utf8_lossy(&read(&cli.prompt)?).into_owned();
-    let prompt = prompter
-        .prompt(
-            &[Message::User {
-                content: Content::Text(text),
-            }],
-            &[],
-            Thinking::Off,
-        )?
-        .tokens;
-    let mut ordinals = match cli.gpus.as_slice() {
-        [] => vec![Gpu::roomiest()?],
-        ordinals => ordinals.to_vec(),
+}
+
+/// The answer in the file `cli` names, which first gets the greedy answer of `model` to `prompt`
+/// when it is missing.
+fn answer(cli: &Cli, model: &Model, prompt: &[TokenId]) -> Result<Vec<TokenId>, BenchError> {
+    let path = &cli.answer;
+    let unusable = |source| BenchError::File {
+        path: path.clone(),
+        source,
     };
-    // A card of the drafter's own is the last place for experts.
-    let own_card = cli.draft_card.filter(|_| cli.drafter.is_some());
-    ordinals.extend(own_card.filter(|card| !ordinals.contains(card)));
-    let gpus = (ordinals.iter())
-        .map(|&o| Gpu::new(o))
-        .collect::<Result<Vec<_>, _>>()?;
-    let settings = Settings {
-        profile: placing.as_ref(),
-        ram: Some(Bytes::gib(cli.expert_ram)),
-        ..Settings::default()
-    };
-    let places = Places::new(&gpus, settings)?;
-    // The drafter loads first, so the backbone places the experts of both in the room it leaves.
-    let draft_gguf = cli.drafter.as_deref().map(Gguf::open).transpose()?;
-    let drafter = match &draft_gguf {
-        Some(draft_gguf) => {
-            let card = (gpus.iter()).find(|gpu| Some(gpu.ordinal()) == own_card);
-            let card = card.unwrap_or(&gpus[0]);
-            let (vocab, places) = (vocabulary(&gguf), Arc::clone(&places));
-            let drafter = Drafter::load_among(draft_gguf, &config, vocab, Some(card), places)?;
-            println!("drafter on GPU {}", card.ordinal());
-            Some(drafter)
-        }
-        None => None,
-    };
-    let model = Model::load_among(&gguf, config, PASS, places)?;
-    threads::keep_engine_core();
-    let answer = match fs::read(&cli.answer) {
-        Ok(bytes) => from_bytes(&bytes).ok_or_else(|| BenchError::Answer(cli.answer.clone()))?,
+    match fs::read(path) {
+        Ok(bytes) => from_bytes(&bytes).ok_or_else(|| BenchError::Answer(path.clone())),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            let answer = greedy(&model, &prompt, TokenCount(cli.tokens));
-            let written = fs::write(&cli.answer, to_bytes(&answer));
-            written.map_err(|source| BenchError::File {
-                path: cli.answer.clone(),
-                source,
-            })?;
+            let answer = greedy(model, prompt, TokenCount(cli.tokens));
+            fs::write(path, to_bytes(&answer)).map_err(unusable)?;
             println!("wrote a greedy answer of {} tokens", answer.len());
-            answer
+            Ok(answer)
         }
-        Err(source) => {
-            let path = cli.answer.clone();
-            return Err(BenchError::File { path, source });
-        }
-    };
-    if cli.ab {
-        return compare(&model, &gpus, &prompt, &answer, cli.repeat);
+        Err(source) => Err(unusable(source)),
     }
-    let (mut ms, mut agreed) = (0.0, 0);
-    for repeat in 1..=cli.repeat {
-        let replayed = replay(&model, &prompt, &answer, Logits::Skip)?;
-        let read = speed(prompt.len(), replayed.prompt);
-        let per_token = per_token(&replayed);
-        println!(
-            "repeat {repeat}: prompt of {} tokens at {read:.1} tok/s; decode of {} tokens at {per_token:.2} ms a token ({:.1} tok/s), {} picks agreeing",
-            prompt.len(),
-            replayed.steps.len(),
-            1000.0 / per_token,
-            replayed.agreed.0,
-        );
-        (ms, agreed) = (ms + per_token, agreed + replayed.agreed.0);
-    }
-    let repeats = cli.repeat.max(1) as f64;
-    println!(
-        "mean: decode at {:.2} ms a token ({:.1} tok/s), {:.1} picks agreeing",
-        ms / repeats,
-        1000.0 * repeats / ms,
-        f64::from(agreed) / repeats
-    );
-    for verify in drafter.iter().flat_map(|_| &cli.drafts) {
-        let drafter = drafter.as_ref().expect("rules with a drafter");
-        drafted(
-            &model, drafter, *verify, cli.repeat, &prompt, &answer, context,
-        )?;
-    }
-    Ok(())
 }
 
-/// Replays `answer` to `prompt` `repeats` times through `drafter`'s drafts, as many a step as
-/// `verify` reads, and prints its speeds and counts, then
-/// decodes greedily with drafts and tells where that answer first parts from `answer`.
-fn drafted(
-    model: &Model,
-    drafter: &Drafter,
-    verify: Verify,
-    repeats: usize,
-    prompt: &[TokenId],
-    answer: &[TokenId],
-    context: TokenCount,
-) -> Result<(), BenchError> {
-    let (mut ms, mut kept, mut drafts) = (0.0, 0, 0);
-    for repeat in 1..=repeats {
-        let mut drafting = Drafting::new(drafter, verify, context);
-        let replayed = replay_drafted(model, &mut drafting, prompt, answer)?;
-        let (read, per_token) = (speed(prompt.len(), replayed.prompt), per_token(&replayed));
-        let counts = drafting.counts();
+impl Bench<'_, '_> {
+    /// The answer decoded with the drafts of `drafting`, if any, its logits hashed or not.
+    fn replay(&self, drafting: Option<&Drafting>, logits: Logits) -> Result<Replay, BenchError> {
+        let form = self.prompter.form();
+        Ok(replay(
+            self.model,
+            drafting,
+            self.prompt,
+            form,
+            self.answer,
+            logits,
+        )?)
+    }
+
+    /// Times the answer decoded with the drafts of `drafting`, if any, and prints its speeds, the
+    /// drafts read and where the greedy answer parts from it, for the decoding that `with` names.
+    fn time(&self, with: &str, drafting: Option<&Drafting>, hash: bool) -> Result<(), BenchError> {
+        if hash {
+            let hashes = self.replay(drafting, Logits::Hash(self.gpus))?.hashes;
+            println!(
+                "logits{with}: {} after the prompt, {} after it and {} steps",
+                hashes[0],
+                Hash::all(&hashes),
+                hashes.len() - 1,
+            );
+        }
+        let mut replays = Vec::new();
+        for repeat in 1..=self.repeats {
+            let replayed = self.replay(drafting, Logits::Skip)?;
+            println!(
+                "repeat {repeat}{with}: prompt of {} tokens at {:.1} tok/s in {:.1} ms; decode of {} tokens at {}, {}",
+                self.prompt.tokens.len(),
+                speed(self.prompt.tokens.len(), replayed.prompt),
+                1000.0 * replayed.prompt.as_secs_f64(),
+                replayed.steps.len(),
+                pace(&replayed.steps),
+                tally(std::slice::from_ref(&replayed)),
+            );
+            replays.push(replayed);
+        }
+        let steps: Vec<Step> = replays.iter().flat_map(|r| &r.steps).copied().collect();
+        if let Some(last) = replays.last() {
+            println!(
+                "mean{with}: decode at {}, {}",
+                pace(&steps),
+                tally(&replays)
+            );
+            match last.greedy.0 as usize {
+                all if all == self.answer.len() => {
+                    println!("greedy{with}: the answer's {all} tokens");
+                }
+                at => println!("greedy{with}: parts from the answer at token {at}"),
+            }
+        }
+        Ok(())
+    }
+
+    /// Times versions A and B of the code on the same answer, a pair of replays a repeat, after
+    /// replays of A, B and A again that compare their logits after the prompt and after every step.
+    fn compare(&self) -> Result<(), BenchError> {
+        let mut hashes = Vec::new();
+        for variant in [Variant::A, Variant::B, Variant::A] {
+            variant::set(variant);
+            hashes.push(self.replay(None, Logits::Hash(self.gpus))?.hashes);
+        }
+        let differ = |a: &[Hash], b: &[Hash]| match a.iter().zip(b).position(|(a, b)| a != b) {
+            None => "the same after the prompt and every step".to_owned(),
+            Some(0) => "first differ after the prompt".to_owned(),
+            Some(step) => format!("first differ after step {step}"),
+        };
         println!(
-            "repeat {repeat}: prompt at {read:.1} tok/s; decode of {} tokens at {per_token:.2} ms a token ({:.1} tok/s) in {} steps, {} drafted, {} kept",
-            replayed.steps.len(),
-            1000.0 / per_token,
-            counts.steps,
-            counts.drafted,
-            counts.kept,
+            "logits: B against A {}; A against A {}",
+            differ(&hashes[0], &hashes[1]),
+            differ(&hashes[0], &hashes[2]),
         );
-        (ms, kept, drafts) = (ms + per_token, kept + counts.kept, drafts + counts.drafted);
+        let mut timed = Vec::new();
+        for (repeat, variant) in variant::alternating(self.repeats).enumerate() {
+            variant::set(variant);
+            let replayed = self.replay(None, Logits::Skip)?;
+            let read = speed(self.prompt.tokens.len(), replayed.prompt);
+            let ms = per_token(&replayed.steps);
+            let agreed = replayed.agreed.0;
+            println!(
+                "repeat {} {variant:?}: prompt at {read:.1} tok/s, decode at {ms:.2} ms a token, {agreed} picks agreeing",
+                repeat + 1
+            );
+            timed.push((variant, read, ms));
+        }
+        variant::set(Variant::A);
+        let prompts: Vec<_> = timed
+            .iter()
+            .map(|&(variant, read, _)| (variant, read))
+            .collect();
+        summary("prompt", "tok/s", &prompts);
+        let decodes: Vec<_> = timed
+            .iter()
+            .map(|&(variant, _, ms)| (variant, ms))
+            .collect();
+        summary("decode", "ms a token", &decodes);
+        Ok(())
     }
-    let repeats = repeats.max(1) as f64;
-    println!(
-        "mean with {verify:?}: decode at {:.2} ms a token ({:.1} tok/s), {:.1} drafted, {:.1} kept",
-        ms / repeats,
-        1000.0 * repeats / ms,
-        drafts as f64 / repeats,
-        kept as f64 / repeats,
-    );
-    let count = TokenCount(u32::try_from(answer.len()).expect("answers fit in u32"));
-    let mut drafting = Drafting::new(drafter, verify, context);
-    let decoded = greedy_drafted(model, &mut drafting, prompt, count)?;
-    match decoded.iter().zip(answer).position(|(a, b)| a != b) {
-        None => println!("greedy with drafts: the answer's {} tokens", answer.len()),
-        Some(at) => println!("greedy with drafts: parts from the answer at token {at}"),
-    }
-    Ok(())
 }
 
-/// Times versions A and B of the code on the same answer, `pairs` pairs of replays, after replays
-/// of A, B and A again that compare their logits after the prompt and after every step.
-fn compare(
-    model: &Model,
-    gpus: &[Gpu],
-    prompt: &[TokenId],
-    answer: &[TokenId],
-    pairs: usize,
-) -> Result<(), BenchError> {
-    let mut hashes = Vec::new();
-    for variant in [Variant::A, Variant::B, Variant::A] {
-        variant::set(variant);
-        hashes.push(replay(model, prompt, answer, Logits::Hash(gpus))?.hashes);
+/// What `rule` is called in the output.
+fn named(rule: Rule) -> String {
+    match rule {
+        Rule::Tuned => Rule::TUNED.to_owned(),
+        Rule::Set(verify) => format!("{verify:?}"),
     }
-    let differ = |a: &[u64], b: &[u64]| match a.iter().zip(b).position(|(a, b)| a != b) {
-        None => "the same after the prompt and every step".to_owned(),
-        Some(0) => "first differ after the prompt".to_owned(),
-        Some(step) => format!("first differ after step {step}"),
+}
+
+/// How fast `steps` decode, and the reasoning and the text apart where they hold both.
+fn pace(steps: &[Step]) -> String {
+    let told = |steps: &[Step]| {
+        let ms = per_token(steps);
+        format!("{ms:.2} ms a token ({:.1} tok/s)", 1000.0 / ms)
     };
-    println!(
-        "logits: B against A {}; A against A {}",
-        differ(&hashes[0], &hashes[1]),
-        differ(&hashes[0], &hashes[2]),
-    );
-    let mut timed = Vec::new();
-    for (repeat, variant) in variant::alternating(pairs).enumerate() {
-        variant::set(variant);
-        let replayed = replay(model, prompt, answer, Logits::Skip)?;
-        let (read, ms) = (speed(prompt.len(), replayed.prompt), per_token(&replayed));
-        let agreed = replayed.agreed.0;
-        println!(
-            "repeat {} {variant:?}: prompt at {read:.1} tok/s, decode at {ms:.2} ms a token, {agreed} picks agreeing",
-            repeat + 1
-        );
-        timed.push((variant, read, ms));
+    let of = |phase: Phase| -> Vec<Step> {
+        let of = steps.iter().filter(|step| step.phase == phase);
+        of.copied().collect()
+    };
+    let (reasoning, text) = (of(Phase::Thinking), of(Phase::Answer));
+    if reasoning.is_empty() || text.is_empty() {
+        return told(steps);
     }
-    variant::set(Variant::A);
-    let prompts: Vec<_> = timed
-        .iter()
-        .map(|&(variant, read, _)| (variant, read))
-        .collect();
-    summary("prompt", "tok/s", &prompts);
-    let decodes: Vec<_> = timed
-        .iter()
-        .map(|&(variant, _, ms)| (variant, ms))
-        .collect();
-    summary("decode", "ms a token", &decodes);
-    Ok(())
+    format!(
+        "{}, {} of reasoning at {} and {} of text at {}",
+        told(steps),
+        reasoning.len(),
+        told(&reasoning),
+        text.len(),
+        told(&text)
+    )
+}
+
+/// What the steps of `replays` came to, on average: the picks that were the answer's tokens, and the
+/// drafts where they read any.
+fn tally(replays: &[Replay]) -> String {
+    let mean = |of: fn(&Replay) -> usize| {
+        let sum: usize = replays.iter().map(of).sum();
+        sum as f64 / replays.len().max(1) as f64
+    };
+    let agreed = mean(|replayed| replayed.agreed.0 as usize);
+    let drafts = if replays.iter().any(|replayed| replayed.drafts.steps > 0) {
+        format!(
+            " in {:.1} steps, {:.1} drafted, {:.1} kept",
+            mean(|replayed| replayed.drafts.steps),
+            mean(|replayed| replayed.drafts.drafted),
+            mean(|replayed| replayed.drafts.kept),
+        )
+    } else {
+        String::new()
+    };
+    format!("{agreed:.1} picks agreeing{drafts}")
 }
 
 /// Prints the means of A and B in `timed`, and the median of B less A over its pairs, in `unit`.
@@ -366,10 +391,10 @@ fn speed(tokens: usize, took: Duration) -> f64 {
     tokens as f64 / took.as_secs_f64()
 }
 
-/// Milliseconds a step of `replayed`, on average.
-fn per_token(replayed: &Replay) -> f64 {
-    let decode: f64 = replayed.steps.iter().map(Duration::as_secs_f64).sum();
-    1000.0 * decode / replayed.steps.len() as f64
+/// Milliseconds a step of `steps`, on average.
+fn per_token(steps: &[Step]) -> f64 {
+    let decode: f64 = steps.iter().map(|step| step.time.as_secs_f64()).sum();
+    1000.0 * decode / steps.len() as f64
 }
 
 /// B's value less A's, for each pair of `timed` as [`variant::alternating`] ordered them.

@@ -1,28 +1,75 @@
-//! A fixed answer fed through a model one token at a time, as decoding feeds it, and timed, so that
-//! setups compared on it decode the same tokens.
+//! A fixed answer fed through a model one token at a time, as the server decodes it, and timed, so
+//! that setups compared on it decode the same tokens.
 
 #[cfg(test)]
 mod tests;
 
-use crate::deepseek41::model::Model;
-use crate::deepseek41::model::draft::Drafting;
+use crate::drafting::DraftCounts;
+use crate::engine::Conversation;
 use crate::gpu::{Gpu, GpuError};
+use crate::model::{Drafting, Model};
 use crate::payoff::Phase;
+use crate::prompt::Prompt;
+use crate::prompt::form::Form;
 use crate::tokens::{TokenCount, TokenId};
-use std::hash::{DefaultHasher, Hasher};
+use std::fmt;
 use std::time::{Duration, Instant};
+
+/// A step that feeds one token of an answer.
+#[derive(Clone, Copy, Debug)]
+pub struct Step {
+    /// What the answer does after the token.
+    pub phase: Phase,
+    /// How long the step took, next to nothing where the token is a draft that was read.
+    pub time: Duration,
+}
 
 /// The times a replay of an answer took, and how often the model's own pick was the answer's.
 #[derive(Clone, Debug)]
 pub struct Replay {
-    /// Reading the prompt, in one pass.
+    /// Reading the prompt.
     pub prompt: Duration,
-    /// Each answer token's pass.
-    pub steps: Vec<Duration>,
+    /// Each answer token's step.
+    pub steps: Vec<Step>,
     /// Steps whose greedy pick is the answer's token.
     pub agreed: TokenCount,
+    /// How many of the answer's first tokens are the model's greedy answer.
+    pub greedy: TokenCount,
+    /// The drafts read and kept.
+    pub drafts: DraftCounts,
     /// When the replay hashed them, a hash of the logits after the prompt, then after each step.
-    pub hashes: Vec<u64>,
+    pub hashes: Vec<Hash>,
+}
+
+/// A hash of the bits of logits, the same from every build of yas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hash(u64);
+
+impl Hash {
+    /// The hash of `logits`.
+    #[must_use]
+    pub fn of(logits: &[f32]) -> Self {
+        Self::mixed(logits.iter().map(|logit| u64::from(logit.to_bits())))
+    }
+
+    /// One hash of all of `hashes` in their order.
+    #[must_use]
+    pub fn all(hashes: &[Self]) -> Self {
+        Self::mixed(hashes.iter().map(|hash| hash.0))
+    }
+
+    /// FNV-1a over `words`, as it is written down and so stays the same.
+    fn mixed(words: impl Iterator<Item = u64>) -> Self {
+        Self(words.fold(0xcbf2_9ce4_8422_2325, |hash, word| {
+            (hash ^ word).wrapping_mul(0x0100_0000_01b3)
+        }))
+    }
+}
+
+impl fmt::Display for Hash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:016x}", self.0)
+    }
 }
 
 /// Whether a replay hashes the logits, between the timed passes.
@@ -54,7 +101,9 @@ pub fn greedy(model: &Model, prompt: &[TokenId], count: TokenCount) -> Vec<Token
     answer
 }
 
-/// Reads `prompt` in one pass, then feeds each token of `answer` alone, timing each.
+/// Reads `prompt` in a new conversation of `model`, then feeds each token of `answer` as a sampler
+/// that picks it would, timing each, with the drafts of a drafting like `drafting` if one is given;
+/// `form` tells its reasoning. What a tuned rule measures serves the next replay too.
 ///
 /// # Errors
 ///
@@ -62,10 +111,12 @@ pub fn greedy(model: &Model, prompt: &[TokenId], count: TokenCount) -> Vec<Token
 ///
 /// # Panics
 ///
-/// As [`Model::forward`].
+/// As [`Model::forward`], and when a GPU cannot run a pass that reads drafts.
 pub fn replay(
     model: &Model,
-    prompt: &[TokenId],
+    drafting: Option<&Drafting>,
+    prompt: &Prompt,
+    form: &Form,
     answer: &[TokenId],
     logits: Logits,
 ) -> Result<Replay, GpuError> {
@@ -73,96 +124,43 @@ pub fn replay(
     let mut note = |of: &[f32]| match logits {
         Logits::Hash(gpus) => {
             gpus.iter().try_for_each(Gpu::synchronize)?;
-            hashes.push(hash(of));
+            hashes.push(Hash::of(of));
             Ok(())
         }
-        Logits::Skip => Ok::<_, GpuError>(()),
+        Logits::Skip => Ok::<(), GpuError>(()),
     };
-    let mut sequence = model.sequence();
+    let mut conversation = Conversation::new(model, drafting.map(Drafting::fresh));
+    let (_, marks) = conversation.resume(&prompt.tokens, &prompt.users, model, form);
+    let mut stage = form.start(&prompt.tokens);
     let start = Instant::now();
-    let mut last = model.forward(prompt, &mut sequence);
+    let mut last = conversation.feed(&prompt.tokens, stage.phase(), model, &marks);
     let read = start.elapsed();
     note(&last)?;
     let (mut steps, mut agreed) = (Vec::with_capacity(answer.len()), 0);
+    let mut greedy = None;
     for &token in answer {
-        agreed += u32::from(best(&last) == token);
-        let start = Instant::now();
-        last = model.forward(&[token], &mut sequence);
-        steps.push(start.elapsed());
+        if best(&last) == token {
+            agreed += 1;
+        } else {
+            greedy.get_or_insert(steps.len());
+        }
+        stage = form.after(stage, token);
+        let (phase, start) = (stage.phase(), Instant::now());
+        last = conversation.feed(&[token], phase, model, &marks);
+        let time = start.elapsed();
+        steps.push(Step { phase, time });
         note(&last)?;
     }
+    let drafts = conversation.settle(model, DraftCounts::default());
+    let greedy = u32::try_from(greedy.unwrap_or(steps.len())).unwrap_or(u32::MAX);
     Ok(Replay {
         prompt: read,
         steps,
         agreed: TokenCount(agreed),
+        greedy: TokenCount(greedy),
+        drafts,
         hashes,
     })
-}
-
-/// Reads `prompt` through `drafting`, then feeds each token of `answer` as a sampler that picks it
-/// would, timing each: the drafts that are the answer's tokens come from their step's pass.
-///
-/// # Errors
-///
-/// [`GpuError::Driver`] when a GPU cannot do the work.
-pub fn replay_drafted(
-    model: &Model,
-    drafting: &mut Drafting,
-    prompt: &[TokenId],
-    answer: &[TokenId],
-) -> Result<Replay, GpuError> {
-    let mut sequence = model.sequence();
-    let start = Instant::now();
-    let mut last = drafting.read(model, &mut sequence, prompt)?;
-    let read = start.elapsed();
-    let (mut steps, mut agreed) = (Vec::with_capacity(answer.len()), 0);
-    for &token in answer {
-        agreed += u32::from(best(&last) == token);
-        let start = Instant::now();
-        last = drafting.next(model, &mut sequence, token, Phase::Answer)?;
-        steps.push(start.elapsed());
-    }
-    drafting.settle(model, &mut sequence)?;
-    Ok(Replay {
-        prompt: read,
-        steps,
-        agreed: TokenCount(agreed),
-        hashes: Vec::new(),
-    })
-}
-
-/// The greedy answer to `prompt` decoded through `drafting`, `count` tokens long.
-///
-/// # Errors
-///
-/// [`GpuError::Driver`] when a GPU cannot do the work.
-pub fn greedy_drafted(
-    model: &Model,
-    drafting: &mut Drafting,
-    prompt: &[TokenId],
-    count: TokenCount,
-) -> Result<Vec<TokenId>, GpuError> {
-    let mut sequence = model.sequence();
-    let mut logits = drafting.read(model, &mut sequence, prompt)?;
-    let mut answer = Vec::new();
-    while answer.len() < count.0 as usize {
-        let token = best(&logits);
-        answer.push(token);
-        if answer.len() < count.0 as usize {
-            logits = drafting.next(model, &mut sequence, token, Phase::Answer)?;
-        }
-    }
-    drafting.settle(model, &mut sequence)?;
-    Ok(answer)
-}
-
-/// A hash of every logit's bits, which tells apart runs that compute different logits.
-fn hash(logits: &[f32]) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    for logit in logits {
-        hasher.write_u32(logit.to_bits());
-    }
-    hasher.finish()
 }
 
 /// The token of the highest logit.

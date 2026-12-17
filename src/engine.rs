@@ -310,7 +310,7 @@ impl Trailer {
 
 /// Where the read of a prompt marks its sequence.
 #[derive(Clone, Debug)]
-struct Marks {
+pub(crate) struct Marks {
     /// In front of the prompt's trailer, in a conversation whose prompts hold one.
     trailer: Option<Position>,
     /// In front of user turns, or where the read starts, earliest first.
@@ -385,7 +385,7 @@ impl Spacing {
 
 /// A conversation the engine answers in, as the model holds it: its sequence and its drafting where
 /// the model runs them, or saved to host memory.
-struct Held<S, D> {
+pub(crate) struct Held<S, D> {
     sequence: S,
     /// What decodes the answers with drafts, when something drafts for the model.
     drafts: Option<D>,
@@ -407,11 +407,11 @@ struct Held<S, D> {
 }
 
 /// A conversation where the model runs it.
-type Conversation<'d, 'a> = Held<Sequence, Drafting<'d, 'a>>;
+pub(crate) type Conversation<'d, 'a> = Held<Sequence, Drafting<'d, 'a>>;
 
 impl<'d, 'a> Conversation<'d, 'a> {
     /// A conversation `model` has read nothing of, its answers decoded by `drafts`.
-    fn new(model: &Model, drafts: Option<Drafting<'d, 'a>>) -> Self {
+    pub(crate) fn new(model: &Model, drafts: Option<Drafting<'d, 'a>>) -> Self {
         Self {
             sequence: model.sequence(),
             drafts,
@@ -461,7 +461,7 @@ impl<'d, 'a> Conversation<'d, 'a> {
     /// all it holds when the prompt goes on after them; else those up to its last mark among the
     /// tokens the prompt shares, all of the prompt only at a mark whose logits are kept; or none,
     /// in a new sequence of `model`.
-    fn resume(
+    pub(crate) fn resume(
         &mut self,
         prompt: &[TokenId],
         users: &[Position],
@@ -508,7 +508,13 @@ impl<'d, 'a> Conversation<'d, 'a> {
     /// # Panics
     ///
     /// When no tokens are fed where no logits are kept.
-    fn feed(&mut self, tokens: &[TokenId], phase: Phase, model: &Model, marks: &Marks) -> Vec<f32> {
+    pub(crate) fn feed(
+        &mut self,
+        tokens: &[TokenId],
+        phase: Phase,
+        model: &Model,
+        marks: &Marks,
+    ) -> Vec<f32> {
         let held = self.read.len();
         let reached = position(held + tokens.len());
         if tokens.is_empty() {
@@ -579,7 +585,7 @@ impl<'d, 'a> Conversation<'d, 'a> {
 
     /// Takes the drafts the answer passed over out of the sequence in `model`, and gives the
     /// drafts read and kept since the counts `before`.
-    fn settle(&mut self, model: &Model, before: DraftCounts) -> DraftCounts {
+    pub(crate) fn settle(&mut self, model: &Model, before: DraftCounts) -> DraftCounts {
         if let Some(drafting) = &mut self.drafts {
             (drafting.settle(model, &mut self.sequence))
                 .unwrap_or_else(|err| panic!("the GPU cannot take the drafts back: {err}"));

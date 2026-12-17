@@ -6,14 +6,15 @@ use crate::experts::places::{Places, Settings};
 use crate::fixture::assert_close;
 use crate::gguf::Gguf;
 use crate::gpu::{Bytes, Gpu, MATRIX_ALIGN, own_of_each_architecture};
+use crate::model::Model as Loaded;
+use crate::model::fixture::{QWEN4, Tiny, each_of, qwen4};
 use crate::payoff::{Phase, Plan};
 use crate::qwen4::draft::NextToken;
-use crate::qwen4::fixture::{FLOATS, Kinds, LEVELS, LONG_VOCAB, VOCAB, tiny};
+use crate::qwen4::fixture::{FLOATS, HALVES, LEVELS, LONG_VOCAB, VOCAB, tiny};
 use crate::rows::Likeliest;
 use crate::sequence::MARKS;
 use crate::tokens::{Position, TokenId};
-use std::slice;
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::Mutex;
 
 /// Tokens of most tests: enough for the attention layers to pick among their blocks of rows and
 /// for a long call of the delta nets.
@@ -21,10 +22,6 @@ const TOKENS: usize = 60;
 
 /// The experts of each of the made model's layers.
 const EXPERTS: usize = 8;
-
-/// How far logits lie apart, relative to the larger of 1 and their size, that another order of the
-/// same sums gives: keys, values and long calls of the delta nets round to f16.
-const HALVES: f32 = 2e-3;
 
 /// A plan that makes as many drafts as asked for.
 const WHOLE: Plan = Plan::Count(usize::MAX);
@@ -72,29 +69,12 @@ fn drafted(drafts: &[Likeliest]) -> Vec<(TokenId, u32)> {
     (drafts.iter().map(|d| (d.token, d.chance.to_bits()))).collect()
 }
 
-/// A made model on a GPU of each architecture, all of it with its next-token layer.
-type Models = Vec<Mutex<Model<'static>>>;
-
-/// The models of [`tiny`] with `kinds` and `vocab` on GPUs of their own.
-fn models(kinds: Kinds, vocab: usize) -> Models {
-    let gguf = Box::leak(Box::new(tiny(kinds, vocab)));
-    let load = |gpu| {
-        let gpus = slice::from_ref(Box::leak(Box::new(gpu)));
-        Mutex::new(Model::load(gguf, gpus, true, None).unwrap())
-    };
-    own_of_each_architecture().map(load).collect()
-}
-
-/// The models the tests share, one test at a time, as a model has its GPU for itself.
-static SHORT: LazyLock<Models> = LazyLock::new(|| models(LEVELS, VOCAB));
-
 /// Runs `check` with each of `models` in turn.
-fn on_each(models: &Models, check: impl Fn(&Model)) {
-    for model in models {
-        let model = model.lock().unwrap_or_else(PoisonError::into_inner);
-        println!("on {:?}", model.gpu.architecture());
-        check(&model);
-    }
+fn on_each(models: &[Mutex<Tiny<'static>>], check: impl Fn(&Model)) {
+    each_of(models, |tiny| match &tiny.model {
+        Loaded::Qwen4(model) => check(model),
+        Loaded::DeepSeek(_) => unreachable!("a Qwen4 model"),
+    });
 }
 
 /// However few tokens a pass takes, each of them gets the logits it gets alone, bit for bit, also
@@ -102,7 +82,7 @@ fn on_each(models: &Models, check: impl Fn(&Model)) {
 /// those of its work queued directly.
 #[test]
 fn a_few_tokens_at_once_get_the_logits_each_gets_alone() {
-    on_each(&SHORT, |model| {
+    on_each(&QWEN4, |model| {
         let tokens = text(TOKENS);
         let alone = each(model, &tokens, &[1; TOKENS]);
         for chunks in [
@@ -164,7 +144,7 @@ fn counts(model: &Model, places: usize) -> Vec<usize> {
 /// first, give the logits they give where no pass is captured.
 #[test]
 fn passes_the_host_has_a_part_in_give_their_logits_where_others_are_captured() {
-    on_each(&models(FLOATS, VOCAB), |model| {
+    on_each(&qwen4(FLOATS, VOCAB), |model| {
         let (tokens, chunks) = (text(20), [1, 3, 8, 1, 7]);
         let got = each(model, &tokens, &chunks);
         model.gpu.set_captures(false);
@@ -292,7 +272,7 @@ fn the_hottest_experts_take_the_places_of_layers_that_started_whole() {
 /// A prompt longer than a pass takes is read in passes of [`PASS`].
 #[test]
 fn a_long_prompt_is_read_in_passes() {
-    on_each(&SHORT, |model| {
+    on_each(&QWEN4, |model| {
         let tokens = text(PASS + 40);
         let whole = model.forward(&tokens, &mut model.sequence()).unwrap();
         let mut sequence = model.sequence();
@@ -314,7 +294,7 @@ fn a_long_prompt_is_read_in_passes() {
 /// the logits it gets without drafts, and draft as a sequence that never read what was taken back.
 #[test]
 fn a_sequence_that_takes_back_its_drafts_goes_on_as_one_that_never_read_them() {
-    on_each(&SHORT, |model| {
+    on_each(&QWEN4, |model| {
         let tokens = text(TOKENS);
         let prompt = 11;
         let begun = || {
@@ -375,7 +355,7 @@ fn a_sequence_that_takes_back_its_drafts_goes_on_as_one_that_never_read_them() {
 /// each token gets the logits it gets without drafts.
 #[test]
 fn decoding_with_drafts_gives_the_logits_of_plain_decoding() {
-    on_each(&SHORT, |model| {
+    on_each(&QWEN4, |model| {
         let tokens = text(TOKENS);
         let (mut plain, mut sequence) = (model.sequence(), model.sequence());
         let mut drafting = Drafting::new(NextToken, Verify::Fixed(3), model.context());
@@ -402,7 +382,7 @@ fn decoding_with_drafts_gives_the_logits_of_plain_decoding() {
 /// next-token layer drafting as after the tokens kept alone.
 #[test]
 fn passes_taken_back_without_drafts_leave_the_drafts_of_the_tokens_kept() {
-    on_each(&SHORT, |model| {
+    on_each(&QWEN4, |model| {
         let tokens = text(TOKENS);
         let drafts = |sequence: &mut Sequence, token| {
             let (drafts, _) = model.draft(sequence, token, FEW - 1, WHOLE).unwrap();
@@ -425,7 +405,7 @@ fn passes_taken_back_without_drafts_leave_the_drafts_of_the_tokens_kept() {
 /// as it is.
 #[test]
 fn a_sequence_is_cut_inside_its_last_pass_alone() {
-    on_each(&SHORT, |model| {
+    on_each(&QWEN4, |model| {
         let tokens = text(9);
         let mut sequence = model.sequence();
         read(model, &mut sequence, &tokens[..4], &[4]);
@@ -451,7 +431,7 @@ fn a_sequence_is_cut_inside_its_last_pass_alone() {
 /// keeps its [`MARKS`] latest, one at a position.
 #[test]
 fn a_sequence_goes_back_to_the_last_of_its_latest_marks_at_or_before_a_position() {
-    on_each(&SHORT, |model| {
+    on_each(&QWEN4, |model| {
         let mut sequence = model.sequence();
         sequence.mark(Some(model.gpu())).unwrap();
         assert_eq!(sequence.marks(), [], "nothing read, nothing to mark");
@@ -482,7 +462,7 @@ fn a_sequence_goes_back_to_the_last_of_its_latest_marks_at_or_before_a_position(
 /// one that read only the tokens up to there.
 #[test]
 fn a_sequence_goes_on_from_a_mark_or_a_copy_as_one_that_read_the_same_tokens() {
-    on_each(&SHORT, |model| {
+    on_each(&QWEN4, |model| {
         let tokens = text(TOKENS);
         let detour: Vec<TokenId> = (tokens.iter().rev().copied()).take(30).collect();
         let rest = |sequence: &mut Sequence| {
@@ -541,7 +521,7 @@ fn a_sequence_goes_on_from_a_mark_or_a_copy_as_one_that_read_the_same_tokens() {
 /// has read it, whatever the passes it read it in.
 #[test]
 fn drafts_come_from_the_first_ids_and_those_a_sequence_read() {
-    on_each(&models(LEVELS, LONG_VOCAB), |model| {
+    on_each(&qwen4(LEVELS, LONG_VOCAB), |model| {
         let later: Vec<TokenId> = (0..24).map(|i| id(FIRST_IDS + i * 9)).collect();
         let mut tokens = text(20);
         tokens.extend(&later);

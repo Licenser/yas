@@ -33,6 +33,10 @@ pub const FLOATS: Kinds = Kinds {
 pub const VOCAB: usize = 512;
 pub const LONG_VOCAB: usize = 33_024;
 
+/// How far logits lie apart, relative to the larger of 1 and their size, that another order of the
+/// same sums gives: keys, values and long calls of the delta nets round to f16.
+pub const HALVES: f32 = 2e-3;
+
 /// Rows of each range of the table that the n-grams' heads hash into.
 const BUCKET: u64 = 251;
 

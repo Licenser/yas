@@ -1,7 +1,44 @@
-use super::{median, paired};
+use super::{Cli, median, pace, paired, rules};
+use clap::CommandFactory;
 use proptest::collection::vec;
 use proptest::prelude::*;
+use std::time::Duration;
+use yas::payoff::{Phase, Rule};
+use yas::replay::Step;
 use yas::variant::{Variant, alternating};
+
+/// The options of the benchmark and those it shares with the server go together.
+#[test]
+fn the_options_do_not_clash() {
+    Cli::command().debug_assert();
+}
+
+/// Without rules asked for, the one the model is served with is timed, if it decodes with drafts;
+/// rules asked for are timed in their order, and refused for a model without drafts.
+#[test]
+fn the_rules_timed_are_those_asked_for_or_the_served_one() {
+    let fixed = Rule::Set("fixed:3".parse().unwrap());
+    assert_eq!(rules(&[], None), Some(vec![]));
+    assert_eq!(rules(&[], Some(Rule::Tuned)), Some(vec![Rule::Tuned]));
+    let asked = [fixed, Rule::Tuned];
+    assert_eq!(rules(&asked, Some(Rule::Tuned)), Some(asked.to_vec()));
+    assert_eq!(rules(&asked, None), None);
+}
+
+/// An answer that reasons is told with its reasoning and its text apart, each at its own speed.
+#[test]
+fn reasoning_and_text_are_timed_apart() {
+    let steps = |phase, ms, count| {
+        let time = Duration::from_millis(ms);
+        vec![Step { phase, time }; count]
+    };
+    let (reasoning, text) = (steps(Phase::Thinking, 10, 3), steps(Phase::Answer, 50, 1));
+    assert_eq!(pace(&text), "50.00 ms a token (20.0 tok/s)");
+    assert_eq!(
+        pace(&[reasoning, text].concat()),
+        "20.00 ms a token (50.0 tok/s), 3 of reasoning at 10.00 ms a token (100.0 tok/s) and 1 of text at 50.00 ms a token (20.0 tok/s)"
+    );
+}
 
 proptest! {
     /// Each pair gives B's time less A's, whichever of them ran first.

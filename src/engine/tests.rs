@@ -16,8 +16,8 @@ use crate::drafting::{self, Breaker, DraftCounts, Due, Verify};
 use crate::experts::profile::Profile;
 use crate::experts::{DECODED, Picks};
 use crate::generate::Answered;
-use crate::gguf;
 use crate::gpu::{Bytes, own_of_each_architecture};
+use crate::model::fixture::{BEGIN, END, thinker};
 use crate::model::{Drafting, Model};
 use crate::openai::Timings;
 use crate::payoff::Phase;
@@ -26,8 +26,7 @@ use crate::qwen4::fixture::{LEVELS, VOCAB, tiny};
 use crate::qwen4::model::Model as Qwen4;
 use crate::replay::{best, greedy};
 use crate::stats::{Board, Heat};
-use crate::tokenizer::Tokenizer;
-use crate::tokenizer::fixture::{TOKENIZER, metadata, tokenizer};
+use crate::tokenizer::fixture::{TOKENIZER, tokenizer};
 use crate::tokens::{Position, TokenCount, TokenId};
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -219,7 +218,7 @@ fn each_answer_is_told_with_what_it_came_to() {
     let tiny = Reference::open("tiny.gguf");
     let mut model = host(&tiny);
     let first: Vec<TokenId> = (2..7).map(TokenId).collect();
-    let fed = greedy(deepseek(&model), &first, TokenCount(1));
+    let fed = greedy(&model, &first, TokenCount(1));
     let second = [first.clone(), fed, (7..10).map(TokenId).collect()].concat();
     let (opening, _events) = asking(first, 2);
     let (turn, _more) = asking(second, 1);
@@ -254,7 +253,7 @@ fn each_answer_is_logged_with_what_the_model_holds() {
     let tiny = Reference::open("tiny.gguf");
     let mut model = host(&tiny);
     let first: Vec<TokenId> = (2..7).map(TokenId).collect();
-    let fed = greedy(deepseek(&model), &first, TokenCount(1));
+    let fed = greedy(&model, &first, TokenCount(1));
     let second = [first.clone(), fed.clone(), (7..10).map(TokenId).collect()].concat();
     let (mut opening, _events) = asking(first, 2);
     let (mut turn, _more) = asking(second, 1);
@@ -308,7 +307,7 @@ fn a_prompt_that_extends_the_conversation_is_read_from_its_end() {
     let first: Vec<TokenId> = (2..7).map(TokenId).collect();
     let added: Vec<TokenId> = (7..10).map(TokenId).collect();
     // An answer's last token is sampled and never fed.
-    let fed = greedy(deepseek(&model), &first, TokenCount(1));
+    let fed = greedy(&model, &first, TokenCount(1));
     let second = [first.clone(), fed.clone(), added.clone()].concat();
     let expected = alone(&mut model, second.clone(), 1);
 
@@ -369,7 +368,7 @@ fn a_prompt_with_another_last_message_is_read_from_the_prompt_before() {
     let tiny = Reference::open("tiny.gguf");
     let mut model = host(&tiny);
     let first: Vec<TokenId> = (2..7).map(TokenId).collect();
-    let fed = greedy(deepseek(&model), &first, TokenCount(1));
+    let fed = greedy(&model, &first, TokenCount(1));
     let message = |ids: std::ops::Range<u32>| ids.map(TokenId).collect::<Vec<_>>();
     let (asked, edit) = (message(7..10), message(10..12));
     let turn = |message: &[TokenId]| [&first[..], &fed[..], message].concat();
@@ -469,12 +468,7 @@ fn interleaved_conversations_each_go_on_in_their_own_slot() {
     );
     // Each answer feeds the first of its two tokens.
     let next = |model: &Model, prompt: &[TokenId], added: &[u32]| {
-        [
-            prompt,
-            &greedy(deepseek(model), prompt, TokenCount(1)),
-            &ids(added),
-        ]
-        .concat()
+        [prompt, &greedy(model, prompt, TokenCount(1)), &ids(added)].concat()
     };
     let (a2, b2) = (next(&model, &a, &[14, 15]), next(&model, &b, &[16]));
     let turns = [&a[..], &b, &a2, &b2];
@@ -524,12 +518,7 @@ fn a_conversation_that_left_the_gpu_goes_on_from_host_memory() {
         ids(&[11, 12, 13]),
     );
     let next = |model: &Model, prompt: &[TokenId], added: &[u32]| {
-        [
-            prompt,
-            &greedy(deepseek(model), prompt, TokenCount(1)),
-            &ids(added),
-        ]
-        .concat()
+        [prompt, &greedy(model, prompt, TokenCount(1)), &ids(added)].concat()
     };
     let (a2, b2) = (next(&model, &a, &[14, 15]), next(&model, &b, &[16]));
     let turns = [&a[..], &b, &a2, &b2];
@@ -553,7 +542,7 @@ fn conversations_that_open_alike_each_go_on_in_their_own() {
         ids(&[0, 2, 20, 21, 22, 1, 2, 3]),
     ];
     let second = first.each_ref().map(|prompt| {
-        let fed = greedy(deepseek(&model), prompt, TokenCount(1));
+        let fed = greedy(&model, prompt, TokenCount(1));
         [&prompt[..], &fed, &ids(&[1, 2, 12, 1, 2, 3])].concat()
     });
     let held = first.each_ref().map(|prompt| prompt.len() + 1);
@@ -1301,29 +1290,6 @@ fn a_penalized_answer_is_the_same_with_drafts() {
     assert_ne!(answered(None, &json!({})).1, alone);
 }
 
-/// `<think>` in [`thinker`]'s vocabulary.
-const BEGIN: TokenId = TokenId(6);
-/// `</think>` in [`thinker`]'s vocabulary.
-const END: TokenId = TokenId(40);
-
-/// The fixture's tokenizer with `<think>` at [`BEGIN`] and `</think>` at [`END`], which the tiny
-/// model's vocabulary holds.
-fn thinker() -> Tokenizer {
-    let metadata = metadata(|pairs| {
-        for (key, value) in pairs {
-            if let (
-                "tokenizer.ggml.tokens" | "tokenizer.ggml.token_type",
-                gguf::Value::Array(tokens),
-            ) = (*key, value)
-            {
-                tokens.swap(BEGIN.0 as usize, THINKING.0 as usize);
-                tokens.swap(END.0 as usize, ANSWERING.0 as usize);
-            }
-        }
-    });
-    Tokenizer::from_metadata(&metadata).unwrap()
-}
-
 /// The token a limit ends the reasoning with stands where the pick would: the drafts read past it
 /// are dropped, and the answer is the one without drafts.
 #[test]
@@ -1405,8 +1371,6 @@ const ASSISTANT: TokenId = TokenId(739);
 /// The token that begins a message of a role the test vocabulary lacks there, and any turn in the
 /// layout of [`ROLES`].
 const OTHER: TokenId = TokenId(2);
-/// `<think>`, a token matched whole in text.
-const THINKING: TokenId = TokenId(740);
 /// `</think>`, a token matched whole in text, which follows the one that begins an answer.
 const ANSWERING: TokenId = TokenId(741);
 

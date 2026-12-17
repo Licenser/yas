@@ -1,54 +1,111 @@
-use super::{Logits, from_bytes, greedy, replay, to_bytes};
-use crate::deepseek41::fixture::Reference;
-use crate::deepseek41::model::Model;
+use super::{Hash, Logits, Replay, from_bytes, greedy, replay, to_bytes};
+use crate::chat::ChatTemplate;
+use crate::model::fixture::{BEGIN, END, ids, on_each, thinker};
+use crate::model::{Drafting, Model};
+use crate::payoff::Phase;
+use crate::prompt::Prompt;
+use crate::prompt::form::Form;
 use crate::tokens::{TokenCount, TokenId};
 use proptest::collection::vec;
 use proptest::prelude::*;
+use std::sync::{Arc, LazyLock};
 
-/// The reference's first tokens, as a prompt.
-fn prompt(reference: &Reference) -> Vec<TokenId> {
-    let ids = reference.ints("model.tokens").into_iter().take(8);
-    ids.map(|t| TokenId(u32::try_from(t).unwrap())).collect()
+/// A form whose answers may reason, between [`BEGIN`] and [`END`].
+static FORM: LazyLock<Form> = LazyLock::new(|| {
+    let template = ChatTemplate::new(String::new(), "", "").unwrap();
+    Form::of(&template, Arc::new(thinker()))
+});
+
+/// A prompt of the ids `raw`.
+fn prompt(raw: &[u32]) -> Prompt {
+    Prompt {
+        text: String::new(),
+        tokens: ids(raw),
+        users: Vec::new(),
+    }
+}
+
+/// Replays `answer` to the prompt of most tests, its logits hashed.
+fn hashed(model: &Model, drafting: Option<&Drafting>, answer: &[TokenId]) -> Replay {
+    let prompt = prompt(&[2, 3, 4, 5, 6]);
+    replay(model, drafting, &prompt, &FORM, answer, Logits::Hash(&[])).unwrap()
 }
 
 /// A model replaying its own greedy answer times every token of it and picks as the answer did at
-/// every step; an answer that starts elsewhere disagrees at its first step.
+/// every step, up to a token of another answer.
 #[test]
 fn a_models_own_greedy_answer_replays_in_agreement_at_every_step() {
-    let tiny = Reference::open("tiny.gguf");
-    let model = Model::load(tiny.gguf(), tiny.config(), &[], TokenCount(64), None);
-    let model = model.unwrap();
-    let prompt = prompt(&Reference::open("model.gguf"));
-    let answer = greedy(&model, &prompt, TokenCount(6));
-    assert_eq!(answer.len(), 6);
-    let replayed = replay(&model, &prompt, &answer, Logits::Skip).unwrap();
-    assert_eq!(replayed.steps.len(), answer.len());
-    assert_eq!(replayed.agreed, TokenCount(6));
-    assert_eq!(replayed.hashes, [0_u64; 0]);
-    let mut elsewhere = answer.clone();
-    elsewhere[0] = TokenId(answer[0].0.checked_sub(1).unwrap_or(1));
-    let replayed = replay(&model, &prompt, &elsewhere, Logits::Skip).unwrap();
-    assert!(replayed.agreed.0 < 6, "{:?}", replayed.agreed);
+    on_each(|tiny| {
+        let model = &tiny.model;
+        let prompt = prompt(&[2, 3, 4, 5, 6]);
+        let replayed =
+            |answer: &[TokenId]| replay(model, None, &prompt, &FORM, answer, Logits::Skip).unwrap();
+        let answer = greedy(model, &prompt.tokens, TokenCount(6));
+        assert_eq!(answer.len(), 6);
+        let own = replayed(&answer);
+        assert_eq!(own.steps.len(), answer.len());
+        assert_eq!((own.agreed, own.greedy), (TokenCount(6), TokenCount(6)));
+        assert_eq!(own.hashes, Vec::new());
+        let mut other = answer.clone();
+        other[2] = another(answer[2]);
+        let other = replayed(&other);
+        assert_eq!(other.greedy, TokenCount(2));
+        assert!((2..6).contains(&other.agreed.0), "{:?}", other.agreed);
+    });
 }
 
-/// Replays of one answer hash the same logits after the prompt and after every step; an answer that
-/// differs at a token hashes as the first did up to that token's step, and otherwise from there.
+/// Any token but `token`.
+fn another(token: TokenId) -> TokenId {
+    TokenId(token.0.checked_sub(1).unwrap_or(1))
+}
+
+/// Replays of one answer hash the same logits after the prompt and after every step, decoded with
+/// drafts or without; an answer that differs at a token hashes as the first did up to that token's
+/// step, and otherwise from there.
 #[test]
 fn replays_hash_the_logits_after_the_prompt_and_after_every_step() {
-    let tiny = Reference::open("tiny.gguf");
-    let model = Model::load(tiny.gguf(), tiny.config(), &[], TokenCount(64), None);
-    let model = model.unwrap();
-    let prompt = prompt(&Reference::open("model.gguf"));
-    let answer = greedy(&model, &prompt, TokenCount(6));
-    let first = replay(&model, &prompt, &answer, Logits::Hash(&[])).unwrap();
-    assert_eq!(first.hashes.len(), 1 + answer.len());
-    let again = replay(&model, &prompt, &answer, Logits::Hash(&[])).unwrap();
-    assert_eq!(again.hashes, first.hashes);
-    let mut elsewhere = answer.clone();
-    elsewhere[3] = TokenId(answer[3].0.checked_sub(1).unwrap_or(1));
-    let other = replay(&model, &prompt, &elsewhere, Logits::Hash(&[])).unwrap();
-    assert_eq!(other.hashes[..4], first.hashes[..4]);
-    assert_ne!(other.hashes[4], first.hashes[4]);
+    on_each(|tiny| {
+        let (model, plain) = (&tiny.model, None);
+        let answer = greedy(model, &ids(&[2, 3, 4, 5, 6]), TokenCount(6));
+        let first = hashed(model, plain, &answer);
+        assert_eq!(first.hashes.len(), 1 + answer.len());
+        let again = hashed(model, plain, &answer);
+        assert_eq!(again.hashes, first.hashes);
+        let drafted = hashed(model, tiny.drafting().as_ref(), &answer);
+        assert!(drafted.drafts.read > 0, "{:?}", drafted.drafts);
+        assert_eq!(drafted.hashes, first.hashes);
+        let mut elsewhere = answer.clone();
+        elsewhere[3] = another(answer[3]);
+        let other = hashed(model, plain, &elsewhere);
+        assert_eq!(other.hashes[..4], first.hashes[..4]);
+        assert_ne!(other.hashes[4], first.hashes[4]);
+        assert_ne!(Hash::all(&other.hashes), Hash::all(&first.hashes));
+    });
+}
+
+/// Each step tells what the answer does after its token: it reasons up to the mark that closes its
+/// reasoning.
+#[test]
+fn each_step_tells_whether_the_answer_reasons_after_it() {
+    on_each(|tiny| {
+        let answer = [BEGIN, TokenId(7), TokenId(8), END, TokenId(9)];
+        let replayed = hashed(&tiny.model, tiny.drafting().as_ref(), &answer);
+        let phases = replayed.steps.iter().map(|step| step.phase);
+        let (reasons, says) = (Phase::Thinking, Phase::Answer);
+        assert!(phases.eq([reasons, reasons, reasons, says, says]));
+    });
+}
+
+/// The hash stays the one it was, as builds of yas are compared by it.
+#[test]
+fn a_hash_is_fnv_1a_of_the_bits() {
+    assert_eq!(Hash::of(&[]).to_string(), "cbf29ce484222325");
+    assert_eq!(Hash::of(&[1.0, -2.0]).to_string(), "08332700d86b6fed");
+    assert_ne!(
+        Hash::of(&[0.0]),
+        Hash::of(&[-0.0]),
+        "the bits, not the values"
+    );
 }
 
 proptest! {

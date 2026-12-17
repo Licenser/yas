@@ -1,6 +1,8 @@
 //! The models the engine serves, each behind the same calls.
 
 pub mod asked;
+#[cfg(test)]
+pub(crate) mod fixture;
 pub mod load;
 
 mod drafting;
