@@ -1,12 +1,14 @@
 //! The boundary between the HTTP layer and the engine thread.
 
+mod learned;
+mod rest;
 #[cfg(test)]
 mod tests;
 
+pub use learned::{Learned, LearnedError};
+
 use crate::calls::{Call, CallLog};
-use crate::deepseek41::model::draft::{Breaker, DraftCounts, Drafter, Drafting, Due, Trial};
-use crate::experts::Picks;
-use crate::experts::profile::{Profile, ProfileError};
+use crate::deepseek41::model::draft::{Breaker, DraftCounts, Drafter, Drafting};
 use crate::generate::{self, Answered, Span};
 use crate::gpu::Bytes;
 use crate::model::{Model, Saved, Sequence};
@@ -20,12 +22,12 @@ use crate::qwen4;
 use crate::stats::Board;
 use crate::tokenizer::Tokenizer;
 use crate::tokens::{Position, TokenCount, TokenId};
+use rest::Rest;
+use std::mem;
 use std::num::NonZeroUsize;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
-use std::time::{Duration, Instant, SystemTime};
-use std::{fmt, fs, io, mem};
+use std::time::{Instant, SystemTime};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 /// How many jobs may wait for the engine before new ones are turned away.
@@ -197,77 +199,6 @@ impl Engine {
                 Err(SubmitError::Full)
             }
             Err(TrySendError::Disconnected(_)) => Err(SubmitError::Stopped),
-        }
-    }
-}
-
-/// The most picks a shipped layer starts a learned profile with, those of about 1,000 tokens.
-const START: Picks = Picks(1 << 13);
-
-/// The profile the engine learns from its answers' picks, and the file it keeps it in.
-pub struct Learned {
-    profile: Profile,
-    path: PathBuf,
-}
-
-/// Why a learned profile was not opened.
-#[derive(Debug, thiserror::Error)]
-pub enum LearnedError {
-    #[error("cannot read the learned profile: {0}")]
-    File(#[source] io::Error),
-    #[error("the learned profile does not fit the model: {0}")]
-    Profile(#[from] ProfileError),
-}
-
-impl Learned {
-    /// Opens the profile learned in the file at `path`, and gives the profile that places the
-    /// experts: the file's, or `shipped` when a new file starts from its counts within `START`.
-    ///
-    /// # Errors
-    ///
-    /// [`LearnedError::File`] when the file cannot be read, [`LearnedError::Profile`] when it
-    /// holds no profile of layers of `experts` experts.
-    pub fn open(
-        path: &Path,
-        shipped: Option<Profile>,
-        experts: usize,
-    ) -> Result<(Self, Option<Profile>), LearnedError> {
-        let (profile, placing) = match fs::read(path) {
-            Ok(bytes) => {
-                let found = Profile::from_bytes(&bytes, experts)?;
-                tracing::info!("the learned profile {} places the experts", path.display());
-                (found.clone(), Some(found))
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                tracing::info!("learning a new profile in {}", path.display());
-                let start = match &shipped {
-                    Some(shipped) => shipped.clone().within(START),
-                    None => Profile::from_bytes(&[], experts)?,
-                };
-                (start, shipped)
-            }
-            Err(err) => return Err(LearnedError::File(err)),
-        };
-        let path = path.to_owned();
-        Ok((Self { profile, path }, placing))
-    }
-
-    /// Adds the picks `model` made since the last call to the profile, writes it to its file, and
-    /// has a model that places its experts by a profile follow it.
-    fn learn(&mut self, model: &mut Model) {
-        let picks = model.take_picks();
-        if picks.is_empty() {
-            return;
-        }
-        for (layer, picks) in picks.iter().enumerate() {
-            self.profile.add(layer, picks);
-        }
-        if let Err(err) = self.profile.write(&self.path) {
-            let path = self.path.display();
-            tracing::warn!("cannot write the learned profile {path}: {err}");
-        }
-        if let Model::DeepSeek(model) = model {
-            model.follow(&self.profile);
         }
     }
 }
@@ -740,33 +671,6 @@ fn position(tokens: usize) -> Position {
     Position(u32::try_from(tokens).unwrap_or(u32::MAX))
 }
 
-/// A drafter's breaker, which weighs its answers, and the test of the drafter at rest that runs
-/// between jobs.
-struct Rest {
-    breaker: Breaker,
-    test: Option<Test>,
-}
-
-/// A test of a drafter at rest, run a slice at a time.
-struct Test {
-    trial: Trial,
-    /// The slices run so far.
-    slices: usize,
-    /// The longest of them.
-    longest: Duration,
-}
-
-/// How a test ended.
-#[derive(Debug)]
-struct Tested {
-    counts: DraftCounts,
-    slices: usize,
-    /// The longest slice.
-    longest: Duration,
-    /// Whether the drafter came back in.
-    back: bool,
-}
-
 /// What the engine does next.
 #[derive(Debug)]
 enum Next {
@@ -776,138 +680,6 @@ enum Next {
     Slice,
     /// Nothing more: every handle on the engine has gone.
     Closed,
-}
-
-/// The tokens the ring of `drafter` at rest holds: a window before a test's first step, and the
-/// tokens of a test's steps, each the token drafted after and a block.
-fn room(drafter: &Drafter) -> TokenCount {
-    let tokens = drafter.reads(usize::MAX) + Breaker::TEST * (drafter.settings().block + 1);
-    TokenCount(u32::try_from(tokens).unwrap_or(u32::MAX))
-}
-
-impl Test {
-    /// A test that runs `trial`.
-    fn new(trial: Trial) -> Self {
-        Self {
-            trial,
-            slices: 0,
-            longest: Duration::ZERO,
-        }
-    }
-}
-
-impl Rest {
-    /// Rests and tests a drafter by `breaker`, no test running.
-    fn new(breaker: Breaker) -> Self {
-        Self {
-            breaker,
-            test: None,
-        }
-    }
-
-    /// Rests the drafting of `drafts` while the drafter is out, and wakes one at rest once it is
-    /// back in: the drafter may have left or come back over another conversation's answers.
-    fn align(&self, (drafter, drafting): &mut (&Drafter, Drafting)) {
-        match (self.breaker.out(), drafting.ring().is_some()) {
-            (true, false) => drafting.rest(room(drafter)),
-            (false, true) => drafting.wake(drafter),
-            _ => {}
-        }
-    }
-
-    /// Weighs an answer of the drafter of `drafts`, when there is one, that began at `from` and
-    /// decoded `tokens` tokens with the drafts `counts` counts: rests the drafting when the drafter
-    /// leaves, and starts a test over its ring when one is due.
-    fn answered(
-        &mut self,
-        drafts: Option<&mut (&Drafter, Drafting)>,
-        counts: DraftCounts,
-        tokens: TokenCount,
-        from: Position,
-    ) {
-        let Some(drafts) = drafts else {
-            return;
-        };
-        let (drafter, drafting) = drafts;
-        match self.breaker.answered(counts, tokens) {
-            Some(Due::Leave) => {
-                drafting.rest(room(drafter));
-                tracing::info!(
-                    "the drafter rests: an answer of {} tokens kept {} of {} drafts read at {} of \
-                     {} steps",
-                    tokens.0,
-                    counts.kept,
-                    counts.drafted,
-                    counts.read,
-                    counts.steps
-                );
-            }
-            Some(Due::Test) => {
-                let test = drafting.ring().zip(drafting.verify());
-                self.test =
-                    test.map(|(ring, verify)| Test::new(Trial::new(drafter, verify, ring, from)));
-            }
-            None => {}
-        }
-    }
-
-    /// Runs a slice of the running test over the ring of the drafting of `drafts`, in `model`. The
-    /// test ends with the steps of a verdict or where the ring has no step left: the breaker weighs
-    /// it, and one that pays wakes the drafting. Gives how an ended test went.
-    fn slice(
-        &mut self,
-        model: &Model,
-        drafts: Option<&mut (&Drafter, Drafting)>,
-    ) -> Option<Tested> {
-        let (Some(test), Some((drafter, drafting)), Model::DeepSeek(model)) =
-            (self.test.as_mut(), drafts, model)
-        else {
-            return None;
-        };
-        let started = Instant::now();
-        // A drafting awake holds no ring, which leaves its test no step.
-        let left = (drafting.ring()).is_some_and(|ring| test.trial.slice(drafter, model, ring));
-        test.slices += 1;
-        test.longest = test.longest.max(started.elapsed());
-        let counts = test.trial.counts();
-        if left && counts.steps < Breaker::TEST {
-            return None;
-        }
-        let Test {
-            slices, longest, ..
-        } = self.test.take()?;
-        let back = self.breaker.tested(counts);
-        if back {
-            drafting.wake(drafter);
-        }
-        let tested = Tested {
-            counts,
-            slices,
-            longest,
-            back,
-        };
-        tracing::info!("{tested}");
-        Some(tested)
-    }
-}
-
-impl fmt::Display for Tested {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self {
-            counts,
-            slices,
-            longest,
-            back,
-        } = self;
-        let ms = longest.as_secs_f64() * 1e3;
-        let state = if *back { "back" } else { "at rest" };
-        write!(
-            f,
-            "a test of the drafter: {} steps, {} of them read drafts, {} drafts read, {} kept; \
-             {slices} slices, the longest {ms:.1} ms; the drafter is {state}",
-            counts.steps, counts.read, counts.drafted, counts.kept
-        )
-    }
 }
 
 /// What the engine does next: the job that waits, else a slice of the test `rest` runs, else the
