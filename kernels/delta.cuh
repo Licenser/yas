@@ -8,6 +8,7 @@
 #include <cstdint>
 
 #include "architecture.cuh"
+#include "reduce.cuh"
 
 // Groups a head's rows split into: lanes 8 apart hold rows of the same column, a warp 8 columns.
 constexpr int ROW_GROUPS = 4, WARP_COLUMNS = 32 / ROW_GROUPS;
@@ -271,15 +272,6 @@ __device__ __forceinline__ int scale_for(float most) {
     return max(-60, min(60, 14 - e));
 }
 
-// The largest `value` over the warp, in each lane.
-__device__ __forceinline__ float lanes_max(float value) {
-#pragma unroll
-    for (int offset = 16; offset > 0; offset /= 2) {
-        value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, offset));
-    }
-    return value;
-}
-
 // Chunk blockIdx.x of key head blockIdx.y: its keys and queries as f16 images, then a warp a value head reading it: Tm,
 // P and the token scalars, in the layouts `delta_chunks` stages; tokens past the call give zeros.
 template <Architecture Arch, int S, int K>
@@ -456,7 +448,7 @@ __device__ __forceinline__ void delta_prep(const float* __restrict__ projected, 
         for (int t = 0; t < C; ++t) {
             most = fmaxf(most, fabsf(x[t]));
         }
-        const int et = scale_for(lanes_max(most));
+        const int et = scale_for(warp_max(most));
         const float up = two_to(et);
         __half* const tm = mats + at * 3 * C * C;
 #pragma unroll
@@ -639,7 +631,7 @@ __device__ __forceinline__ void delta_chunks(const float* __restrict__ projected
                 most = fmaxf(most, fabsf(m[t][e]));
             }
         }
-        const int es = scale_for(lanes_max(most));
+        const int es = scale_for(warp_max(most));
         float x[4][4] = {}, qs[4][4] = {};
 #pragma unroll
         for (int kk = 0; kk < S / 16; ++kk) {
@@ -678,7 +670,7 @@ __device__ __forceinline__ void delta_chunks(const float* __restrict__ projected
         }
 
         // D = Tm Y: Tm is zero above its diagonal, so tokens 0 to 15 take no Y past token 15.
-        const int ey = scale_for(lanes_max(most));
+        const int ey = scale_for(warp_max(most));
         float d[4][4] = {};
 #pragma unroll
         for (int ks = 0; ks < 2; ++ks) {
@@ -710,7 +702,7 @@ __device__ __forceinline__ void delta_chunks(const float* __restrict__ projected
                 most = fmaxf(most, fabsf(d[nt][e]));
             }
         }
-        const float d_most = lanes_max(most);
+        const float d_most = warp_max(most);
         const int ed = scale_for(d_most);
 
         // The outputs: the queries' read of M0, and P D on one pass, in place of the read.
