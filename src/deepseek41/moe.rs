@@ -19,7 +19,7 @@ use crate::threads::crew;
 use crate::weights::Weights;
 use cudarc::driver::{CudaSlice, CudaView};
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -681,6 +681,9 @@ const HOST_TOKENS: usize = 4;
 
 /// Passes of up to this many tokens send all their rows to the host while their routes come back.
 const EARLY_TOKENS: usize = 8;
+
+/// The most products whose memory stays for the next crew job: more than a few tokens' picks have.
+const KEPT_PRODUCTS: usize = 1 << 20;
 
 /// What the steps of one crew job share: a step that fails fails the steps waiting on it, so the
 /// job ends.
@@ -1786,13 +1789,23 @@ impl<'a> Moe<'a> {
         let held: Vec<_> = (groups.iter())
             .filter_map(|group| Some((*group, on_host(group)?)))
             .collect();
+        // With every expert in memory the crew adds up their products too.
+        let whole = held.len() == groups.len();
+        let adds = if whole {
+            adds_of(&held, &row, dim, out)
+        } else {
+            Vec::new()
+        };
         // The crew starts on the host's experts; the cache GPUs, whose sums take the longest to
         // come back, get theirs before `beside` runs.
-        let (by_row, (queued, value)) = self.run_in_memory(&rows, &held, || {
+        let (by_row, (queued, value)) = self.run_in_memory(&rows, &held, adds, || {
             let queued =
                 (self.queue_cached(&groups, x, &row)).expect("the cache GPUs run their experts");
             (queued, beside())
         });
+        if whole {
+            return value;
+        }
         let mut by_row = by_row.into_iter();
         for Queued {
             kernels,
@@ -1916,18 +1929,28 @@ impl<'a> Moe<'a> {
     }
 
     /// The weighted outputs of experts held in memory for their tokens' `rows`, each expert's a
-    /// row's products together: all their steps run as one job over the crew, beside which the
-    /// calling thread runs `beside`. Gives what `beside` gives too.
+    /// row's products together, none when `adds` add them up: all their steps run as one job over
+    /// the crew, beside which the calling thread runs `beside`. Gives what `beside` gives too.
     fn run_in_memory<'x, R>(
         &self,
         rows: &(impl Fn(&[Pick]) -> Cow<'x, [f32]> + Sync),
         held: &[(&[Pick], [Matrix; 3])],
+        adds: Vec<Add>,
         beside: impl FnOnce() -> R,
     ) -> (Vec<Vec<f32>>, R) {
         if held.is_empty() {
             return (Vec::new(), beside());
         }
-        let (steps, split) = steps_of(held);
+        let added = !adds.is_empty();
+        let (mut steps, split) = steps_of(held);
+        let downs = AtomicUsize::new(
+            steps
+                .iter()
+                .filter(|s| matches!(s, Step::Down { .. }))
+                .count(),
+        );
+        let all_down = OnceLock::new();
+        steps.extend(adds.into_iter().map(Step::Add));
         // Per expert, its tasks of gate and up rows still to run.
         let left: Vec<AtomicUsize> = (held.iter())
             .map(|(group, [gate, ..])| {
@@ -1940,12 +1963,8 @@ impl<'a> Moe<'a> {
         );
         let prepared = unset::<(Tokens, Option<Tokens>)>(held.len());
         let down_tokens = unset::<Tokens>(held.len());
-        // Per expert, its activated gate and up products and its down products.
-        let outs: Vec<[Floats; 2]> = (held.iter())
-            .map(|(group, [gate, _, down])| {
-                [gate, down].map(|m| Floats::zeros(m.rows() * group.len()))
-            })
-            .collect();
+        let mut kept = PRODUCTS.take();
+        let outs = products_in(&mut kept, held);
         let job = Steps::default();
         let task = |step: Step| {
             job.run(|| match step {
@@ -1982,6 +2001,13 @@ impl<'a> Moe<'a> {
                     let tokens = job.wait(&down_tokens[e]);
                     let count = split.rows(group.len()).min(down.rows() - first);
                     multiply_rows(*down, first, count, tokens, &outs[e][1]);
+                    if downs.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        let _ = all_down.set(());
+                    }
+                }
+                Step::Add(add) => {
+                    job.wait(&all_down);
+                    add.run(held, &outs);
                 }
             });
         };
@@ -1989,10 +2015,14 @@ impl<'a> Moe<'a> {
         probes::matrix_start(total_rows, cols, tokens, bytes);
         let value = crew().for_each_beside(steps, task, beside);
         probes::matrix_done(total_rows);
-        let downs = outs
-            .into_iter()
-            .map(|[_, down]| down.into_floats())
-            .collect();
+        let downs = if added {
+            Vec::new()
+        } else {
+            downs_in(&mut kept, held)
+        };
+        if kept.len() <= KEPT_PRODUCTS {
+            PRODUCTS.set(kept);
+        }
         (downs, value)
     }
 }
@@ -2079,19 +2109,74 @@ fn unset<T>(count: usize) -> Vec<OnceLock<T>> {
 }
 
 /// A step of the crew job of the experts held in memory.
-#[derive(Clone, Copy)]
-enum Step {
+enum Step<'o> {
     /// An expert's input, prepared for its gate and up.
     Prepare(usize),
     /// An expert's gate and up products from row `first` on, activated as its down's input.
     GateUp { expert: usize, first: usize },
     /// An expert's down products from row `first` on.
     Down { expert: usize, first: usize },
+    /// The sums of some of a token's floats, once every down product is there.
+    Add(Add<'o>),
+}
+
+/// The floats of a token that one step of a crew job adds up.
+const ADDED: usize = 256;
+
+/// The products to add into some of a token's floats.
+struct Add<'o> {
+    out: &'o mut [f32],
+    /// Which of the token's floats `out` starts at.
+    first: usize,
+    /// The token's experts, each by its place in the job and the token's among its tokens.
+    places: Arc<[(usize, usize)]>,
+}
+
+impl Add<'_> {
+    /// Adds the down products `outs` of the experts `held`, in the experts' order.
+    fn run(self, held: &[(&[Pick], [Matrix; 3])], outs: &[[Floats; 2]]) {
+        for &(expert, token) in &*self.places {
+            let tokens = held[expert].0.len();
+            let products = &outs[expert][1].0[self.first * tokens..][..self.out.len() * tokens];
+            for (out, y) in self
+                .out
+                .iter_mut()
+                .zip(products[token..].iter().step_by(tokens))
+            {
+                *out += f32::from_bits(y.load(Ordering::Relaxed));
+            }
+        }
+    }
+}
+
+/// The sums of the products of the experts `held` into `out`, `dim` floats a token, a token's
+/// floats the ones `row` gives.
+fn adds_of<'o>(
+    held: &[(&[Pick], [Matrix; 3])],
+    row: &impl Fn(usize) -> usize,
+    dim: usize,
+    out: &'o mut [f32],
+) -> Vec<Add<'o>> {
+    let mut places = vec![Vec::new(); out.len() / dim];
+    for (expert, (group, _)) in held.iter().enumerate() {
+        for (i, (_, token, _)) in group.iter().enumerate() {
+            places[row(*token)].push((expert, i));
+        }
+    }
+    let mut adds = Vec::with_capacity(out.len().div_ceil(ADDED));
+    for (places, out) in places.into_iter().zip(out.chunks_mut(dim)) {
+        let places: Arc<[_]> = places.into();
+        for (i, out) in out.chunks_mut(ADDED).enumerate() {
+            let (first, places) = (i * ADDED, places.clone());
+            adds.push(Add { out, first, places });
+        }
+    }
+    adds
 }
 
 /// The steps of the job of the experts `held` in memory, each expert's gate and up rows before
 /// any down rows, and how the rows split into tasks.
-fn steps_of(held: &[(&[Pick], [Matrix; 3])]) -> (Vec<Step>, Split) {
+fn steps_of<'o>(held: &[(&[Pick], [Matrix; 3])]) -> (Vec<Step<'o>>, Split) {
     let shapes = held
         .iter()
         .flat_map(|(group, m)| m.map(|m| (m.rows(), group.len())));
@@ -2169,16 +2254,14 @@ fn activate_rows(
 thread_local! {
     /// Products of a task's rows, reused across tasks on this thread.
     static SCRATCH: RefCell<[Vec<f32>; 2]> = const { RefCell::new([Vec::new(), Vec::new()]) };
+    /// Memory for the products of a crew job, kept from job to job by the thread that runs them.
+    static PRODUCTS: Cell<Vec<AtomicU32>> = const { Cell::new(Vec::new()) };
 }
 
 /// Floats that tasks of a crew job write in parts, read once the tasks are done.
-struct Floats(Vec<AtomicU32>);
+struct Floats<'k>(&'k [AtomicU32]);
 
-impl Floats {
-    fn zeros(len: usize) -> Self {
-        Floats((0..len).map(|_| AtomicU32::new(0)).collect())
-    }
-
+impl Floats<'_> {
     fn len(&self) -> usize {
         self.0.len()
     }
@@ -2195,13 +2278,47 @@ impl Floats {
             .map(|value| f32::from_bits(value.load(Ordering::Relaxed)))
             .collect()
     }
+}
 
-    /// The floats, taken once no task writes them: read as plain values, many at a time.
-    fn into_floats(self) -> Vec<f32> {
-        (self.0.into_iter())
-            .map(|value| f32::from_bits(value.into_inner()))
-            .collect()
+/// How many activated gate and up products and how many down products an expert held in memory has
+/// for its tokens.
+fn products((group, [gate, _, down]): &(&[Pick], [Matrix; 3])) -> [usize; 2] {
+    [gate, down].map(|m| m.rows() * group.len())
+}
+
+/// Places in `kept`, which grows to hold them, for the [`products`] of each of the experts `held`.
+fn products_in<'k>(
+    kept: &'k mut Vec<AtomicU32>,
+    held: &[(&[Pick], [Matrix; 3])],
+) -> Vec<[Floats<'k>; 2]> {
+    let len = held.iter().flat_map(products).sum();
+    if kept.len() < len {
+        kept.resize_with(len, AtomicU32::default);
     }
+    let mut rest = &kept[..];
+    let mut take = |len| {
+        let (floats, after) = rest.split_at(len);
+        rest = after;
+        Floats(floats)
+    };
+    (held.iter())
+        .map(|held| products(held).map(&mut take))
+        .collect()
+}
+
+/// Each of the experts `held`'s down products, from their [`products_in`] `kept` once no task
+/// writes them: read as plain values, many at a time.
+fn downs_in(kept: &mut [AtomicU32], held: &[(&[Pick], [Matrix; 3])]) -> Vec<Vec<f32>> {
+    let mut rest = kept;
+    let downs = held.iter().map(|held| {
+        let [gate, down] = products(held);
+        let (mine, after) = mem::take(&mut rest).split_at_mut(gate + down);
+        rest = after;
+        (mine[gate..].iter_mut())
+            .map(|value| f32::from_bits(*value.get_mut()))
+            .collect()
+    });
+    downs.collect()
 }
 
 /// `by_row`'s products, `tokens` a row for `rows` rows, a token's products together.
