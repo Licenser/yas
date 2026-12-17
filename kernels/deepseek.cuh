@@ -186,8 +186,8 @@ extern "C" __global__ void __launch_bounds__(PART_WARPS * 32, 3)
 // Sinkhorn's normalizations; lane `target + COPIES * source` of the first warp holds that comb
 // value, and so does the lane 16 on.
 extern "C" __global__ void hyper_finish(const float* parts, int count, int stride, float* out, const float* weight,
-                                        float* m, const HyperConstants k, float eps, float norm_eps, float mix_eps,
-                                        int iterations, int n) {
+                                        float* m, const __grid_constant__ HyperConstants k, float eps, float norm_eps,
+                                        float mix_eps, int iterations, int n) {
     __shared__ float sums[PART_SQUARES + COEFFICIENTS];
     const size_t token = blockIdx.y;
     const float* mine = parts + token * count * stride;
@@ -499,8 +499,9 @@ struct HeadGroups {
 // for each head of the token, in order, into a softmax the head's sink starts; the output is turned back by the
 // token's rotation and, when `round`, rounded to e4m3, into the head's row of `out`.
 extern "C" __global__ void __launch_bounds__(256)
-    attend_merge(HeadGroups out, const float* parts, const int* counts, int part, int most_parts, const float* sinks,
-                 const float* rotations, int heads, int head_dim, int rope, int round) {
+    attend_merge(const __grid_constant__ HeadGroups out, const float* parts, const int* counts, int part,
+                 int most_parts, const float* sinks, const float* rotations, int heads, int head_dim, int rope,
+                 int round) {
     const int token = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int head = blockIdx.y * 8 + warp, d = 32 * blockIdx.z + lane;
     if (head >= heads) {
@@ -1001,7 +1002,7 @@ struct TileAttention {
 // With `parts`, block (token, 32 heads, split) takes the `part` keys of the list from split * part on, and leaves its
 // heads' sums without the sink in their slots of `parts`, `most_parts` a head, for attend_merge.
 template <Architecture Arch>
-__device__ __forceinline__ void attend_tiles_block(HeadGroups out, const float* queries, const uint16_t* keys,
+__device__ __forceinline__ void attend_tiles_block(const HeadGroups& out, const float* queries, const uint16_t* keys,
                                                    const uint16_t* compressed, int own, const unsigned* lists,
                                                    const int* counts, int stride, const float* sinks,
                                                    const float* rotations, int rope, int heads, float scale, int round,
@@ -1080,10 +1081,10 @@ __device__ __forceinline__ void attend_tiles_block(HeadGroups out, const float* 
 
 #define ATTEND_TILES(Arch)                                                                                       \
     extern "C" __global__ void __launch_bounds__(256, 1)                                                         \
-        attend_tiles(HeadGroups out, const float* queries, const uint16_t* keys, const uint16_t* compressed,     \
-                     int own, const unsigned* lists, const int* counts, int stride, const float* sinks,          \
-                     const float* rotations, int rope, int heads, float scale, int round, float* parts, int part, \
-                     int most_parts) {                                                                           \
+        attend_tiles(const __grid_constant__ HeadGroups out, const float* queries, const uint16_t* keys,         \
+                     const uint16_t* compressed, int own, const unsigned* lists, const int* counts, int stride,  \
+                     const float* sinks, const float* rotations, int rope, int heads, float scale, int round,    \
+                     float* parts, int part, int most_parts) {                                                   \
         attend_tiles_block<Arch>(out, queries, keys, compressed, own, lists, counts, stride, sinks, rotations,   \
                                  rope, heads, scale, round, parts, part, most_parts);                            \
     }
