@@ -28,6 +28,21 @@ pub enum Saved {
 /// A copy of a sequence to host memory under way, which may lack parts of it.
 pub struct Saving(Saved);
 
+impl Saving {
+    /// Host memory it takes so far.
+    #[must_use]
+    pub fn bytes(&self) -> Bytes {
+        self.0.bytes()
+    }
+}
+
+/// A copy that lacks nothing.
+impl From<Saved> for Saving {
+    fn from(saved: Saved) -> Self {
+        Self(saved)
+    }
+}
+
 impl Saved {
     /// Where the sequence can go back to, earliest first.
     #[must_use]

@@ -1,3 +1,4 @@
+use super::ahead::Copying;
 use super::between::{Work, next};
 use super::learned::START;
 use super::queue::queue;
@@ -623,6 +624,122 @@ fn a_conversation_is_saved_where_a_prompt_does_not_go_on_in_it() {
         assert!(taken.is_some(), "the one slot");
         assert_eq!(idle.host.len(), saved, "{prompt:?} after {read:?}");
     }
+}
+
+/// A conversation of `model` that has read `tokens` with marks at `users`.
+fn having_read(model: &Model, tokens: &[u32], users: &[u32]) -> Conversation<'static, 'static> {
+    let mut conversation = Conversation::new(model, None, None);
+    conversation.spacing = CLOSE;
+    let (_, marks) = conversation.resume(&ids(tokens), &at(users), model, &TOKENIZER);
+    conversation.feed(&ids(tokens), Phase::Answer, model, &marks);
+    conversation
+}
+
+/// Whatever part of a conversation was copied between answers when a prompt has it leave, it leaves
+/// whole: put back it has its marks and reads on as if it had stayed.
+#[test]
+fn a_conversation_copied_in_part_leaves_whole() {
+    let tiny = Reference::open("tiny.gguf");
+    let mut model = host(&tiny);
+    let read = [0, 5, 6, 7, 8, 9, 2, 10, 11, 1, 2, 3];
+    let mut stayed = having_read(&model, &read, &[6]).sequence;
+    let marks = model.marks(&stayed);
+    assert_eq!(marks.len(), 2, "marks to copy");
+    let expected = model.forward(&ids(&[40]), &mut stayed);
+    for slices in 0.. {
+        let mut idle = Idle::new(Bytes::mib(64));
+        idle.put(having_read(&model, &read, &[6]), &model);
+        let model = &mut model;
+        let mut desk = Desk { model, idle };
+        let copied = (0..slices).all(|_| Copying.slice(&mut desk));
+        let Desk { model, mut idle } = desk;
+        idle.leave(model, 1);
+        let [(saved, _)] = &idle.host[..] else {
+            panic!("one conversation saved");
+        };
+        let mut sequence = model.restore(&saved.sequence).unwrap();
+        assert_eq!(model.marks(&sequence), marks);
+        assert_eq!(model.forward(&ids(&[40]), &mut sequence), expected);
+        if !copied {
+            assert_eq!(slices, 1 + marks.len() + 1, "one slice too many");
+            break;
+        }
+    }
+}
+
+/// The copy of a conversation that a prompt goes on in is out of date: it is dropped between
+/// answers, and the conversation is copied anew after the answer.
+#[test]
+fn a_copy_is_made_anew_once_its_conversation_has_read_on() {
+    let tiny = Reference::open("tiny.gguf");
+    let mut model = host(&tiny);
+    let read = [0, 5, 6, 7, 8, 9, 2, 10, 11, 1, 2, 3];
+    let mut idle = Idle::new(Bytes::mib(64));
+    idle.put(having_read(&model, &read, &[6]), &model);
+    let mut desk = Desk {
+        model: &mut model,
+        idle,
+    };
+    while Copying.slice(&mut desk) {}
+    let copied = desk.idle.taken();
+    assert!(copied > Bytes(0));
+
+    let on = [&read[..], &[40, 1, 2, 12]].concat();
+    let slot = Slots(NonZeroUsize::MIN);
+    let taken = desk.idle.take(&ids(&on), desk.model, slot, &TOKENIZER);
+    let conversation = taken.unwrap();
+    assert!(desk.idle.host.is_empty(), "the prompt goes on in it");
+    assert_eq!(
+        desk.idle.taken(),
+        copied,
+        "nothing is dropped on the prompt's time"
+    );
+    assert!(Copying.slice(&mut desk));
+    assert_eq!(desk.idle.taken(), Bytes(0));
+    assert!(!Copying.slice(&mut desk));
+
+    desk.idle.put(conversation, desk.model);
+    while Copying.slice(&mut desk) {}
+    assert_eq!(desk.idle.taken(), copied);
+}
+
+/// Copies made ahead take only room that saved conversations leave, and make room for one that a
+/// prompt has leave the GPU before a saved one does.
+#[test]
+fn copies_made_ahead_take_no_saved_conversations_room() {
+    let tiny = Reference::open("tiny.gguf");
+    let mut model = host(&tiny);
+    let read = |first: u32| having_read(&model, &[0, first, 6, 7, 8, 9, 2, 10], &[6]);
+    let [one, two, three] = [20, 21, 22].map(read);
+    let firsts = |idle: &Idle| -> Vec<u32> {
+        (idle.host.iter())
+            .map(|(saved, _)| saved.read[1].0)
+            .collect()
+    };
+    let mut desk = Desk {
+        model: &mut model,
+        idle: Idle::new(Bytes::mib(64)),
+    };
+    desk.idle.put(one, desk.model);
+    desk.idle.leave(desk.model, 1);
+    let each = desk.idle.taken().0;
+    desk.idle.room = Bytes(2 * each + each / 2);
+
+    desk.idle.put(two, desk.model);
+    while Copying.slice(&mut desk) {}
+    let both = desk.idle.taken();
+    assert!(both > Bytes(each), "the second is copied");
+    desk.idle.put(three, desk.model);
+    while Copying.slice(&mut desk) {}
+    assert_eq!(desk.idle.taken(), both, "no room for the third");
+
+    let three = desk.idle.gpu.pop().unwrap();
+    desk.idle
+        .shelve(desk.model, &three.conversation, three.ahead);
+    assert_eq!(firsts(&desk.idle), [20, 22]);
+    assert_eq!(desk.idle.taken(), Bytes(2 * each));
+    desk.idle.leave(desk.model, 1);
+    assert_eq!(firsts(&desk.idle), [22, 21]);
 }
 
 /// What a kept conversation offers a prompt that shows no trailer: it keeps `keeps` of its tokens,

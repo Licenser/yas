@@ -1,5 +1,6 @@
 //! The boundary between the HTTP layer and the engine thread.
 
+mod ahead;
 mod between;
 mod learned;
 mod queue;
@@ -16,7 +17,7 @@ use crate::calls::{Call, CallLog};
 use crate::deepseek41::model::draft::{Breaker, DraftCounts, Drafter, Drafting};
 use crate::generate::{self, Answered, Span};
 use crate::gpu::Bytes;
-use crate::model::{Model, Saved, Sequence};
+use crate::model::{Model, Saved, Saving, Sequence};
 use crate::openai::{
     ChatCompletionRequest, FinishReason, FunctionCall, ModelId, ReasoningEffort, Timings,
     TokenLogprob,
@@ -27,6 +28,7 @@ use crate::qwen4;
 use crate::stats::{Board, Experts, Heat, Stats};
 use crate::tokenizer::Tokenizer;
 use crate::tokens::{Position, TokenCount, TokenId};
+use ahead::{Ahead, Copying, Resting};
 use between::{Work, next};
 use queue::{Entry, queue};
 use rest::Rest;
@@ -606,9 +608,9 @@ impl<'d, 'a> Conversation<'d, 'a> {
 }
 
 impl<'d, 'a, S> Conversation<'d, 'a, S> {
-    /// The conversation with `sequence` in place of its own.
-    fn with<T>(self, sequence: T) -> Conversation<'d, 'a, T> {
-        Conversation {
+    /// The conversation with `sequence` in place of its own, and its own.
+    fn with<T>(self, sequence: T) -> (Conversation<'d, 'a, T>, S) {
+        let conversation = Conversation {
             sequence,
             drafts: self.drafts,
             own: self.own,
@@ -619,7 +621,8 @@ impl<'d, 'a, S> Conversation<'d, 'a, S> {
             several: self.several,
             replaces: self.replaces,
             spacing: self.spacing,
-        }
+        };
+        (conversation, self.sequence)
     }
 
     /// A copy of the conversation with `sequence` as its sequence.
@@ -636,6 +639,14 @@ impl<'d, 'a, S> Conversation<'d, 'a, S> {
             replaces: self.replaces,
             spacing: self.spacing,
         }
+    }
+
+    /// Host memory a copy of the conversation takes whose sequence takes `sequence`.
+    fn bytes(&self, sequence: Bytes) -> Bytes {
+        let logits: usize = self.marked.iter().map(|(_, l)| l.len()).sum();
+        let drafts = (self.drafts.as_ref()).map_or(0, |(_, drafting)| drafting.bytes());
+        let read = self.read.len() * size_of::<TokenId>();
+        Bytes(sequence.0 + drafts + read + logits * size_of::<f32>())
     }
 
     /// How many tokens the sequence has read as `prompt` starts.
@@ -767,12 +778,14 @@ fn leaving(held: &[Bytes], room: Bytes) -> usize {
 }
 
 /// The conversations the engine keeps beside the one it answers in, each least recently used
-/// first: those on the GPU with the GPU memory each holds, and those saved to host memory, in up
-/// to `room` of it, with the host memory each takes.
+/// first: those on the GPU, and those saved to host memory, with the host memory each takes.
 #[derive(Default)]
 struct Idle<'d, 'a> {
-    gpu: Vec<(Conversation<'d, 'a>, Bytes)>,
+    gpu: Vec<Resting<'d, 'a>>,
     host: Vec<(Conversation<'d, 'a, Saved>, Bytes)>,
+    /// Copies of conversations that have read on since, to be dropped between answers.
+    outdated: Vec<Saving>,
+    /// The host memory that the saved ones and all copies take at most.
     room: Bytes,
 }
 
@@ -799,7 +812,9 @@ impl<'d, 'a> Idle<'d, 'a> {
         let offer = |conversation: &Conversation| {
             conversation.offer(prompt, &model.marks(&conversation.sequence), tokenizer)
         };
-        let on_gpu: Vec<Offer> = self.gpu.iter().map(|(c, _)| offer(c)).collect();
+        let on_gpu: Vec<Offer> = (self.gpu.iter())
+            .map(|resting| offer(&resting.conversation))
+            .collect();
         let choice = chosen(&on_gpu, slots.0.get());
         let here = choice.map_or(0, |index| on_gpu[index].keeps);
         let saved = |conversation: &Conversation<Saved>| {
@@ -820,7 +835,9 @@ impl<'d, 'a> Idle<'d, 'a> {
                     tracing::info!(
                         "a conversation of {tokens} tokens is back on the GPU in {ms} ms"
                     );
-                    Some(conversation.with(sequence))
+                    let (conversation, saved) = conversation.with(sequence);
+                    self.outdated.push(saved.into());
+                    Some(conversation)
                 }
                 Err(err) => {
                     tracing::warn!("cannot put a saved conversation back: {err}");
@@ -829,73 +846,111 @@ impl<'d, 'a> Idle<'d, 'a> {
             };
         }
         let index = choice?;
-        let conversation = self.gpu.remove(index).0;
+        let Resting {
+            conversation,
+            ahead,
+            ..
+        } = self.gpu.remove(index);
         if !on_gpu[index].continues {
-            self.shelve(model, &conversation);
+            self.shelve(model, &conversation, ahead);
+        } else if let Ahead::Begun(copy) = ahead {
+            self.outdated.push(copy);
         }
         Some(conversation)
     }
 
     /// The conversation answered last.
     fn latest(&mut self) -> Option<&mut Conversation<'d, 'a>> {
-        self.gpu.last_mut().map(|(conversation, _)| conversation)
+        self.gpu.last_mut().map(|resting| &mut resting.conversation)
     }
 
     /// Keeps `conversation` of `model` on the GPU as the most recently used.
     fn put(&mut self, conversation: Conversation<'d, 'a>, model: &Model) {
         let held = model.holds(&conversation.sequence);
-        self.gpu.push((conversation, held));
-        let mib = self.gpu.iter().map(|(_, held)| held.0).sum::<usize>() >> 20;
+        self.gpu.push(Resting::new(conversation, held));
+        let mib = self.gpu.iter().map(|resting| resting.held.0).sum::<usize>() >> 20;
         tracing::debug!("{} conversations on the GPU hold {mib} MiB", self.gpu.len());
     }
 
     /// Lets the least recently used conversations leave the GPU until the others hold at most
     /// `room`, saved to host memory.
     fn fit(&mut self, model: &Model, room: Bytes) {
-        if self.gpu.iter().map(|(_, held)| held.0).sum::<usize>() <= room.0 {
+        if self.gpu.iter().map(|resting| resting.held.0).sum::<usize>() <= room.0 {
             return;
         }
-        let held: Vec<Bytes> = self.gpu.iter().map(|(_, held)| *held).collect();
+        let held: Vec<Bytes> = self.gpu.iter().map(|resting| resting.held).collect();
         self.leave(model, leaving(&held, room));
     }
 
     /// Lets the `count` least recently used conversations leave the GPU, saved to host memory.
     fn leave(&mut self, model: &Model, count: usize) {
         let leaving: Vec<_> = self.gpu.drain(..count).collect();
-        for (conversation, held) in leaving {
+        for resting in leaving {
+            let Resting {
+                conversation,
+                held,
+                ahead,
+            } = resting;
             let (tokens, mib) = (conversation.read.len(), held.0 >> 20);
             tracing::info!("a conversation of {tokens} tokens leaves the GPU, {mib} MiB");
-            self.shelve(model, &conversation);
+            self.shelve(model, &conversation, ahead);
         }
     }
 
     /// Saves a copy of `conversation` of `model` to host memory as the most recently used, where
-    /// it fits; the least recently used saved ones leave to make room.
-    fn shelve(&mut self, model: &Model, conversation: &Conversation<'d, 'a>) {
+    /// it fits, with the parts that the copy made `ahead` lacks; others leave to make room.
+    fn shelve(&mut self, model: &Model, conversation: &Conversation<'d, 'a>, ahead: Ahead) {
         if self.room.0 == 0 || conversation.read.is_empty() {
             return;
         }
         let started = Instant::now();
         let sequence = &conversation.sequence;
-        let copy = (model.saving(sequence)).and_then(|saving| model.saved(sequence, saving));
-        let saved = match copy {
+        let saving = match ahead {
+            Ahead::Begun(saving) => Ok(saving),
+            Ahead::Due | Ahead::Off => model.saving(sequence),
+        };
+        let saved = match saving.and_then(|saving| model.saved(sequence, saving)) {
             Ok(saved) => saved,
             Err(err) => {
                 tracing::warn!("cannot save a conversation to host memory: {err}");
                 return;
             }
         };
-        let logits: usize = conversation.marked.iter().map(|(_, l)| l.len()).sum();
-        let drafts = (conversation.drafts.as_ref()).map_or(0, |(_, drafting)| drafting.bytes());
-        let bytes = saved.bytes().0
-            + drafts
-            + conversation.read.len() * size_of::<TokenId>()
-            + logits * size_of::<f32>();
-        let (mib, ms) = (bytes >> 20, started.elapsed().as_millis());
+        let bytes = conversation.bytes(saved.bytes());
+        let (mib, ms) = (bytes.0 >> 20, started.elapsed().as_millis());
         tracing::debug!("a conversation is saved to host memory in {ms} ms, {mib} MiB");
-        self.host.push((conversation.copied(saved), Bytes(bytes)));
-        let held: Vec<Bytes> = self.host.iter().map(|(_, bytes)| *bytes).collect();
-        self.host.drain(..leaving(&held, self.room));
+        self.host.push((conversation.copied(saved), bytes));
+        self.make_room();
+    }
+
+    /// The host memory the saved conversations and all copies take.
+    fn taken(&self) -> Bytes {
+        let ahead = self.gpu.iter().filter_map(|resting| match &resting.ahead {
+            Ahead::Begun(copy) => Some(copy),
+            Ahead::Due | Ahead::Off => None,
+        });
+        let copies = ahead.chain(&self.outdated).map(|copy| copy.bytes().0);
+        let saved = self.host.iter().map(|(_, bytes)| bytes.0);
+        Bytes(copies.chain(saved).sum())
+    }
+
+    /// Drops copies until they fit the room: the outdated, then those of conversations still on
+    /// the GPU, then the least recently used saved ones.
+    fn make_room(&mut self) {
+        if self.taken() > self.room {
+            self.outdated.clear();
+        }
+        if self.taken() > self.room {
+            for resting in &mut self.gpu {
+                if let Ahead::Begun(_) = resting.ahead {
+                    resting.ahead = Ahead::Due;
+                }
+            }
+        }
+        if self.taken() > self.room {
+            let held: Vec<Bytes> = self.host.iter().map(|(_, bytes)| *bytes).collect();
+            self.host.drain(..leaving(&held, self.room));
+        }
     }
 }
 
@@ -911,7 +966,8 @@ struct Desk<'m, 'g, 'd, 'a> {
 /// breaker that rests it, for a model that decodes with drafts, `own` the rule of the drafts of the
 /// model's own next-token layer, and `teller` the board that counts what each answer came to.
 /// While no job waits it does the work between answers, in the order of its list: it learns the
-/// picks, tells the board what somebody looks at, and tests a drafter that rests.
+/// picks, tells the board what somebody looks at, copies the conversations on the GPU to host
+/// memory, and tests a drafter that rests.
 #[expect(
     clippy::too_many_arguments,
     reason = "the jobs and the model, then what answers are read, learned, logged and drafted with"
@@ -938,7 +994,8 @@ pub fn serve(
     let idle = Idle::new(holding.saved);
     let mut desk = Desk { model, idle };
     loop {
-        let works: &mut [&mut dyn Work<Desk>] = &mut [&mut learned, &mut teller, &mut rest];
+        let works: &mut [&mut dyn Work<Desk>] =
+            &mut [&mut learned, &mut teller, &mut Copying, &mut rest];
         let Some(mut job) = next(&queue, works, &mut desk) else {
             break;
         };
