@@ -30,6 +30,7 @@ pub mod model;
 pub mod ngram;
 pub mod openai;
 pub mod ops;
+mod pass;
 pub mod payoff;
 pub mod probes;
 mod products;

@@ -22,6 +22,7 @@ use crate::lookup;
 use crate::matrix::{Matrix, Resident};
 use crate::ngram::{Hashes, Lookback, NgramHash};
 use crate::ops::rms_norm;
+use crate::pass::length::Lengths;
 use crate::probes;
 use crate::sequence::{self, MARKS, Parts, STEP, Walk};
 use crate::tokens::{Position, TokenCount, TokenId};
@@ -280,12 +281,8 @@ impl<'t> Tapping<'t> {
 /// token's, and a step's with its drafts.
 const UNTRACKED_TOKENS: usize = STEP_TOKENS;
 
-/// GPU memory a pass takes besides its tokens' buffers: the pool's chunks they leave part-used,
-/// small buffers, and the streamed experts' copies in flight.
-const PASS_SLACK: Bytes = Bytes::mib(512);
-
-/// GPU memory a pass of `tokens` takes beyond the weights on the GPU that runs the blocks and the
-/// sequence's keys: what a layer holds at its widest and attention's output matrix.
+/// GPU memory the buffers of a pass of `tokens` take beyond the weights on the GPU that runs the blocks
+/// and the sequence's keys: what a layer holds at its widest and attention's output matrix.
 fn pass_bytes(config: &Config, tokens: usize) -> Bytes {
     let a = &config.attention;
     let heads = a.heads * a.head_dim;
@@ -304,80 +301,19 @@ fn pass_bytes(config: &Config, tokens: usize) -> Bytes {
     // The sequence's and its marks', and the slots a step takes.
     let slots = (1 + MARKS) * a.window + STEP;
     let windows = slots * config.layers.len() * a.head_dim * size_of::<f32>();
-    Bytes(tokens * per_token + parts + windows + PASS_SLACK.0)
+    Bytes(tokens * per_token + parts + windows)
 }
 
 /// Tokens whose keys the first GPU keeps room for at the least, also beside short passes.
 const LEAST_KEPT: usize = 4096;
 
-/// GPU memory the first GPU keeps for a pass and the sequence's keys: a pass of `pass` tokens, and
-/// the keys of as many or of [`LEAST_KEPT`].
-fn room(config: &Config, pass: usize) -> Bytes {
-    Bytes(pass_bytes(config, pass).0 + key_bytes(config, pass.max(LEAST_KEPT)).0)
-}
-
-/// Whether a pass of `tokens`, after `held` tokens of a sequence, fits beside the keys it leaves in
-/// the room for passes of `pass`.
-fn fits(config: &Config, pass: usize, held: usize, tokens: usize) -> bool {
-    let needs = pass_bytes(config, tokens).0 + key_bytes(config, held + tokens).0;
-    needs <= room(config, pass).0
-}
-
-/// GPU memory that passes of fewer than [`PREFETCH_TOKENS`] tokens leave unused of the room for
-/// passes of `pass`, while a sequence holds up to `tokens`.
-fn unused(config: &Config, pass: usize, tokens: usize) -> Bytes {
-    let needs = pass_bytes(config, PREFETCH_TOKENS - 1).0 + key_bytes(config, tokens).0;
-    Bytes(room(config, pass).0.saturating_sub(needs))
-}
-
-/// The tokens of the next pass of a sequence on the GPU, `held` fed and `left` to feed: as many as
-/// fit, at most `pass`; none when not even one does.
-fn pass_tokens(config: &Config, pass: usize, held: usize, left: usize) -> usize {
-    largest(pass.min(left), |tokens| fits(config, pass, held, tokens))
-}
-
-/// How many passes of as many tokens as fit read `left` tokens after `held`; none when a token
-/// does not fit.
-fn pass_count(config: &Config, pass: usize, mut held: usize, mut left: usize) -> Option<usize> {
-    let mut count = 0;
-    while left > 0 {
-        let tokens = pass_tokens(config, pass, held, left);
-        if tokens == 0 {
-            return None;
-        }
-        held += tokens;
-        left -= tokens;
-        count += 1;
-    }
-    Some(count)
-}
-
-/// The tokens of the next pass of a sequence on the GPU, `held` fed and `left` to feed: an even
-/// share among the fewest passes that read them, or all that fit where the rest needs as many
-/// after it. A short pass costs about what a long one does.
-fn even_pass_tokens(config: &Config, pass: usize, held: usize, left: usize) -> usize {
-    let most = pass_tokens(config, pass, held, left);
-    if most == left {
-        return most;
-    }
-    let Some(count) = pass_count(config, pass, held, left) else {
-        return most;
-    };
-    let share = left.div_ceil(count);
-    // Later passes hold fewer tokens beside more keys: the share stands when they read the rest.
-    let rest = pass_count(config, pass, held + share, left - share);
-    if rest.is_some_and(|rest| rest < count) {
-        share
-    } else {
-        most
-    }
-}
-
-/// The most tokens a sequence on the GPU holds with room for passes of `pass`: at most `most`.
-fn sequence_tokens(config: &Config, pass: usize, most: usize) -> usize {
-    largest(most, |tokens| {
-        tokens == 0 || fits(config, pass, tokens - 1, 1)
-    })
+/// How long passes of at most `most` tokens are on the GPU that runs the blocks.
+fn lengths(
+    config: &Config,
+    most: usize,
+) -> Lengths<impl Fn(usize) -> Bytes, impl Fn(usize) -> Bytes> {
+    let pass = |tokens| pass_bytes(config, tokens);
+    Lengths::new(most, LEAST_KEPT, pass, |held| key_bytes(config, held))
 }
 
 /// The most tokens a pass through the model's blocks takes, as the server runs it.
@@ -388,22 +324,8 @@ pub const PASS: TokenCount = TokenCount(8192);
 /// fewer beside a pass of one.
 #[must_use]
 pub fn gpu_context(config: &Config, pass: TokenCount) -> TokenCount {
-    let most = sequence_tokens(config, (pass.0 as usize).max(1), config.context);
+    let most = lengths(config, pass.0 as usize).context(config.context);
     TokenCount(u32::try_from(most).unwrap_or(u32::MAX))
-}
-
-/// The largest count up to `most` that `fits`, which holds up to some count and fails after it.
-fn largest(most: usize, fits: impl Fn(usize) -> bool) -> usize {
-    let (mut fit, mut over) = (0, most + 1);
-    while over - fit > 1 {
-        let mid = fit + (over - fit) / 2;
-        if fits(mid) {
-            fit = mid;
-        } else {
-            over = mid;
-        }
-    }
-    fit
 }
 
 /// One layer: the engram's lookup where the layer has one, then attention and the experts, each
@@ -555,12 +477,15 @@ impl<'a> Model<'a> {
                 Ok((weights, planned))
             })
             .collect::<Result<Vec<_>, GpuError>>()?;
-        let pass = pass.0 as usize;
-        let runs = gpu.map(|gpu| Blocks {
-            gpu,
-            pass,
-            room: room(&config, pass),
-            unused: unused(&config, pass, LENT_AHEAD),
+        let pass = (pass.0 as usize).max(1);
+        let runs = gpu.map(|gpu| {
+            let lengths = lengths(&config, pass);
+            Blocks {
+                gpu,
+                pass,
+                room: lengths.room(),
+                unused: lengths.unused(LENT_AHEAD),
+            }
         });
         let placing = places.place(gguf, &mut plan, runs)?;
         let mut read = plan.read()?;
@@ -665,7 +590,7 @@ impl<'a> Model<'a> {
         } else {
             self.next_pass(reads.start, left)
         };
-        let takes = pass_bytes(&self.config, pass);
+        let takes = self.lengths().pass_bytes(pass);
         let needs = sequence.needs(reads, takes, pass < left);
         if needs > Bytes(0) {
             self.places.make_room(pass, reads.end.0 as usize)?;
@@ -678,13 +603,18 @@ impl<'a> Model<'a> {
         self.on_gpu.as_ref().map(|on_gpu| on_gpu.kernels.gpu)
     }
 
+    /// How long its passes are on the GPU that runs the blocks.
+    fn lengths(&self) -> Lengths<impl Fn(usize) -> Bytes, impl Fn(usize) -> Bytes> {
+        lengths(&self.config, self.pass)
+    }
+
     /// The tokens of a sequence's next pass, from position `next` with `left` to feed: on a GPU,
     /// an even share among the fewest passes that fit beside the keys they leave.
     fn next_pass(&self, next: Position, left: usize) -> usize {
         let held = next.0 as usize;
         let tokens = match self.on_gpu {
-            Some(_) => even_pass_tokens(&self.config, self.pass.max(1), held, left),
-            None => self.pass.max(1).min(left),
+            Some(_) => self.lengths().even(held, left),
+            None => self.pass.min(left),
         };
         assert!(tokens > 0, "the sequence fits the model's context");
         tokens
@@ -774,10 +704,11 @@ impl<'a> Model<'a> {
         beside: usize,
     ) -> Result<Bytes, GpuError> {
         let to = Position(u32::try_from(beside).expect("positions fit in u32"));
-        let short = pass_bytes(&self.config, PREFETCH_TOKENS - 1);
+        let lengths = self.lengths();
+        let short = lengths.pass_bytes(PREFETCH_TOKENS - 1);
         let needs = sequence.needs(&(sequence.next()..to), short, true);
         let left = Bytes(gpu.available()?.0.saturating_sub(needs.0));
-        Ok(unused(&self.config, self.pass, beside).min(left))
+        Ok(lengths.unused(beside).min(left))
     }
 
     /// [`Model::run`] with the streams on the GPU of `on_gpu`.

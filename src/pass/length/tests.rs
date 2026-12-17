@@ -1,0 +1,128 @@
+use super::Lengths;
+use crate::experts::limits::PREFETCH_TOKENS;
+use crate::gpu::Bytes;
+use proptest::prelude::*;
+
+/// The bytes a token of a pass takes and one a sequence holds, and what each pass takes beside.
+type Costs = (usize, usize, usize);
+
+/// The tokens a sequence's memory counts at the least.
+const LEAST: usize = 400;
+
+/// Passes of at most `most` tokens at `costs`.
+fn lengths(
+    most: usize,
+    (token, held, pass): Costs,
+) -> Lengths<impl Fn(usize) -> Bytes, impl Fn(usize) -> Bytes> {
+    let pass = move |tokens| Bytes(tokens * token + pass);
+    Lengths::new(most, LEAST, pass, move |tokens| Bytes(tokens * held))
+}
+
+/// Tokens of a pass cost many times what a sequence keeps of them.
+fn costs() -> impl Strategy<Value = Costs> {
+    (100_usize..1000, 1_usize..100, 0_usize..1000)
+}
+
+/// The passes `next` cuts `left` tokens into after `held`; none when a token does not fit.
+fn cut(
+    next: impl Fn(usize, usize) -> usize,
+    mut held: usize,
+    mut left: usize,
+) -> Option<Vec<usize>> {
+    let mut passes = Vec::new();
+    while left > 0 {
+        let tokens = next(held, left);
+        if tokens == 0 {
+            return None;
+        }
+        passes.push(tokens);
+        held += tokens;
+        left -= tokens;
+    }
+    Some(passes)
+}
+
+/// A prompt longer than a pass is read in even passes, one that a pass holds in one.
+#[test]
+fn a_prompt_is_cut_into_even_passes() {
+    let lengths = lengths(64, (1000, 1, 0));
+    let passes = |left| cut(|held, left| lengths.even(held, left), 0, left);
+    assert_eq!(passes(80), Some(vec![40, 40]));
+    assert_eq!(passes(150), Some(vec![50, 50, 50]));
+    assert_eq!(passes(64), Some(vec![64]));
+}
+
+proptest! {
+    /// A pass fits beside what its sequence keeps and takes every token that fits, at most as many as
+    /// asked for; a sequence's first pass takes as many as a pass holds.
+    #[test]
+    fn passes_take_what_fits_beside_what_is_kept(
+        costs in costs(),
+        most in 1_usize..80,
+        held in 0_usize..6000,
+        left in 1_usize..100,
+    ) {
+        let lengths = lengths(most, costs);
+        let (tokens, most) = (lengths.longest(held, left), most.min(left));
+        prop_assert!(tokens <= most);
+        prop_assert!(tokens == 0 || lengths.fits(held, tokens));
+        prop_assert!(tokens == most || !lengths.fits(held, tokens + 1));
+        prop_assert_eq!(lengths.longest(0, left), most);
+    }
+
+    /// Every pass too short to copy experts ahead fits beside the memory lent to kept copies, while
+    /// the sequence holds no more tokens than that counts on.
+    #[test]
+    fn short_passes_fit_beside_the_memory_lent(
+        costs in costs(),
+        most in 1_usize..20_000,
+        held in 0_usize..40_000,
+        tokens in 1_usize..PREFETCH_TOKENS,
+        more in 0_usize..10_000,
+    ) {
+        let lengths = lengths(most, costs);
+        let lent = lengths.unused(held + tokens + more).0;
+        let needs = lengths.needs(tokens, held + tokens).0;
+        prop_assert!(lent == 0 || needs + lent <= lengths.room().0);
+    }
+
+    /// A sequence holds what its passes reach: below that each length takes a pass of a token, at
+    /// it none; and at least the tokens its memory counts.
+    #[test]
+    fn a_sequence_holds_what_its_passes_reach(costs in costs(), most in 1_usize..80) {
+        let lengths = lengths(most, costs);
+        let held = lengths.context(1 << 30);
+        prop_assert!(held >= LEAST);
+        prop_assert_eq!(lengths.longest(held - 1, 1), 1);
+        prop_assert_eq!(lengths.longest(held, 1), 0);
+        prop_assert_eq!(lengths.context(LEAST), LEAST);
+    }
+
+    /// Even passes cost no pass and leave no smaller rest: they read every token in as few passes
+    /// as passes of all that fits, each fits beside what is kept, and the smallest is at least the
+    /// smallest of those. Tokens that do not all fit start as such a pass does.
+    #[test]
+    fn even_passes_are_as_few_and_no_smaller(
+        costs in costs(),
+        most in 1_usize..80,
+        held in 0_usize..6000,
+        left in 1_usize..400,
+    ) {
+        let lengths = lengths(most, costs);
+        let longest = |held, left| lengths.longest(held, left);
+        let Some(full) = cut(longest, held, left) else {
+            prop_assert_eq!(lengths.even(held, left), longest(held, left));
+            return Ok(());
+        };
+        let even = cut(|held, left| lengths.even(held, left), held, left);
+        let even = even.expect("passes for all the tokens");
+        prop_assert_eq!(even.iter().sum::<usize>(), left);
+        prop_assert_eq!(even.len(), full.len());
+        let mut at = held;
+        for &tokens in &even {
+            prop_assert!(lengths.fits(at, tokens));
+            at += tokens;
+        }
+        prop_assert!(even.iter().min() >= full.iter().min());
+    }
+}
