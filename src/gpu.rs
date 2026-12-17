@@ -1213,6 +1213,14 @@ impl<'a> Tokens<'a> {
             Self::Floats(_) | Self::Rounded(..) => None,
         }
     }
+
+    /// The tokens' int8 rows, where given.
+    pub(crate) fn rounded(self) -> Option<&'a CudaSlice<u8>> {
+        match self {
+            Self::Rounded(_, rounded) => Some(rounded),
+            Self::Floats(_) | Self::Halves(_) | Self::Both(..) => None,
+        }
+    }
 }
 
 impl<'a> From<&'a CudaSlice<f32>> for Tokens<'a> {
@@ -1974,7 +1982,7 @@ impl Gpu {
     }
 
     /// Each value of `x` as an f16, at the start of a buffer of `len`.
-    fn halved(&self, x: &CudaView<f32>, len: usize) -> Result<Buffer<f16>, GpuError> {
+    pub(crate) fn halved(&self, x: &CudaView<f32>, len: usize) -> Result<Buffer<f16>, GpuError> {
         // SAFETY: the conversion writes the values of `x`; only those are read.
         let mut half = unsafe { self.unwritten::<f16>(len) }?;
         self.halve(x, &mut half.slice_mut(..))?;
@@ -3702,10 +3710,7 @@ impl GpuMatrix {
         if let Some(decode) = gpu.decode_half_for(self.kind, tokens, cols) {
             return self.apply_in_half(gpu, decode, x, out, tokens);
         }
-        let rounded = match x {
-            Tokens::Rounded(_, rounded) => Some(rounded),
-            _ => None,
-        };
+        let rounded = x.rounded();
         let x = x.floats().expect("tokens in f32 for products outside f16");
         if let Some(kernels) = gpu.int8_for(self.kind, tokens, cols) {
             return self.apply_in_int8(gpu, kernels, x, rounded, out, tokens);

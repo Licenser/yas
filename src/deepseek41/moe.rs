@@ -8,7 +8,7 @@ use crate::deepseek41::config;
 use crate::deepseek41::kernels::Kernels;
 use crate::gguf::GgmlType;
 use crate::gpu::{
-    Arena, Buffer, Bytes, CopyMemory, Download, Gpu, GpuError, GpuMatrix, TokenRows, int8_row_bytes,
+    self, Arena, Buffer, Bytes, CopyMemory, Download, Gpu, GpuError, GpuMatrix, int8_row_bytes,
 };
 use crate::rows::Score;
 
@@ -584,16 +584,16 @@ impl<'a> Expert<'a> {
             .all(|weights| weights.is_on(gpu))
     }
 
-    /// Its matrices on `gpu`, when its gate and up multiply a single token in one launch there,
+    /// Its matrices on `gpu`, when its gate and up multiply `tokens` tokens in one launch there,
     /// and its down in another.
-    fn single_matrices(&self, gpu: &Gpu) -> Option<[&GpuMatrix; 3]> {
+    fn few_matrices(&self, gpu: &Gpu, tokens: usize) -> Option<[&GpuMatrix; 3]> {
         let [gate, up, down] = self.matrices_on(gpu)?;
-        let single = gpu.multiplies_singles(&[gate, up]) && gpu.multiplies_singles(&[down]);
-        single.then_some([gate, up, down])
+        let few = gpu.multiplies_few(&[gate, up], tokens) && gpu.multiplies_few(&[down], tokens);
+        few.then_some([gate, up, down])
     }
 
-    /// [`Expert::apply_on_gpu`] for a single token whose int8 row is `rounded`, on the GPU of
-    /// `kernels`, with its `weights` there: its gate and up in one launch.
+    /// [`Expert::apply_on_gpu`] for a few tokens whose int8 rows are `rounded`, on the GPU of
+    /// `kernels`, with their `weights` there: its gate and up in one launch.
     ///
     /// # Errors
     ///
@@ -601,23 +601,34 @@ impl<'a> Expert<'a> {
     ///
     /// # Panics
     ///
-    /// When [`Expert::single_matrices`] gives none there.
-    fn single_on_gpu(
+    /// When [`Expert::few_matrices`] gives none there.
+    fn few_on_gpu(
         &self,
         kernels: &Kernels,
         rounded: &CudaSlice<u8>,
         weights: &CudaView<f32>,
     ) -> Result<Buffer<f32>, GpuError> {
         let gpu = kernels.gpu;
-        let [gate, up, down] = (self.single_matrices(gpu)).expect("a single token's matrices");
+        let tokens = weights.len();
+        let matrices = self.few_matrices(gpu, tokens);
+        let [gate, up, down] = matrices.expect("a few tokens' matrices");
         let hidden = gate.rows();
         // SAFETY: the products write every float before the activation reads it.
-        let mut both = unsafe { gpu.unwritten::<f32>(2 * hidden) }?;
-        gpu.single_int8_products(&[gate, up], rounded, 0, &mut both.slice_mut(..))?;
+        let mut both = unsafe { gpu.unwritten::<f32>(2 * tokens * hidden) }?;
+        if tokens == 1 {
+            gpu.single_int8_products(&[gate, up], rounded, 0, &mut both.slice_mut(..))?;
+        } else {
+            let spans = [(0, tokens), (tokens, tokens)];
+            let rows: Vec<u32> = (0..2 * tokens)
+                .map(|i| u32::try_from(i % tokens).expect("a few tokens"))
+                .collect();
+            gpu.few_grouped_products(&[gate, up], &spans, rounded, Some(&rows), &mut both)?;
+        }
+        let row = int8_row_bytes(hidden);
         // SAFETY: the rounding writes every byte before the product reads it.
-        let mut activated = unsafe { gpu.unwritten::<u8>(int8_row_bytes(hidden)) }?;
+        let mut activated = unsafe { gpu.unwritten::<u8>(tokens * row) }?;
         {
-            let (mut gates, ups) = both.split_at_mut(hidden);
+            let (mut gates, ups) = both.split_at_mut(tokens * hidden);
             kernels
                 .rows
                 .activate(&mut gates, &ups.as_view(), weights, self.limit, None)?;
@@ -625,8 +636,8 @@ impl<'a> Expert<'a> {
         }
         drop(both);
         // SAFETY: the product writes every float.
-        let mut out = unsafe { gpu.unwritten::<f32>(down.rows()) }?;
-        gpu.single_int8_products(&[down], &activated, 0, &mut out.slice_mut(..))?;
+        let mut out = unsafe { gpu.unwritten::<f32>(tokens * down.rows()) }?;
+        gpu.few_int8_products(&[down], &activated, row, tokens, &mut out.slice_mut(..))?;
         Ok(out)
     }
 }
@@ -1300,9 +1311,9 @@ impl<'a> Moe<'a> {
         // come back.
         let early = tokens <= EARLY_TOKENS;
         let row = early.then(|| gpu.queue_download(x)).transpose()?;
-        // A single token's int8 row is rounded once where the shared expert's gate and up read it
-        // in one launch, and the routed experts read it too.
-        let rounded = (tokens == 1 && self.shared.single_matrices(gpu).is_some())
+        // A few tokens' int8 rows are rounded once where the shared expert's gate and up read them
+        // in one launch, and the routed experts read them too.
+        let rounded = (self.shared.few_matrices(gpu, tokens).is_some())
             .then(|| gpu.rounded_to_int8(x, dim))
             .transpose()?;
         let shared = early
@@ -1407,14 +1418,15 @@ impl<'a> Moe<'a> {
             let (arriving, held): (Vec<&[Pick]>, Vec<&[Pick]>) = (resident.into_iter())
                 .partition(|group| routed.is_some_and(|r| r.experts[group[0].0.0].is_some()));
             let capacity = picks.len();
+            let rows = rounded.map_or(x.into(), |rows| gpu::Tokens::Rounded(x, rows));
             if !held.is_empty() {
-                self.grouped_on_gpu(kernels, x, &held, capacity, on, &mut out)?;
+                self.grouped_on_gpu(kernels, rows, &held, capacity, on, &mut out)?;
             }
             if !arriving.is_empty() {
                 // Waited for between the calls, as the pool takes back a call's buffers only when
                 // their work waits on no other stream between their taking and their freeing.
                 gpu.wait_for_copies()?;
-                self.grouped_on_gpu(kernels, x, &arriving, capacity, on, &mut out)?;
+                self.grouped_on_gpu(kernels, rows, &arriving, capacity, on, &mut out)?;
             }
             // A single token's experts on the GPU run together, a launch for each step, where
             // their matrices allow.
@@ -1446,8 +1458,8 @@ impl<'a> Moe<'a> {
         Ok((out, picked))
     }
 
-    /// The shared expert's outputs for the tokens of `x`, on the GPU of `kernels`; a single
-    /// token's from its int8 row `rounded`, when given.
+    /// The shared expert's outputs for the tokens of `x`, on the GPU of `kernels`; a few tokens'
+    /// from their int8 rows `rounded`, when given.
     fn shared_on_gpu(
         &self,
         kernels: &Kernels,
@@ -1459,7 +1471,7 @@ impl<'a> Moe<'a> {
         match rounded {
             Some(rounded) => self
                 .shared
-                .single_on_gpu(kernels, rounded, &ones.slice(..tokens)),
+                .few_on_gpu(kernels, rounded, &ones.slice(..tokens)),
             None => self.shared.apply_on_gpu(kernels, x, &ones.slice(..tokens)),
         }
     }
@@ -1570,10 +1582,10 @@ impl<'a> Moe<'a> {
     /// Adds into `out` the weighted outputs of the experts on the GPU of `groups`, each an
     /// expert's picks, with a launch for each step and type of matrix, in buffers for `capacity`
     /// picks.
-    fn grouped_on_gpu<'e>(
+    fn grouped_on_gpu<'e, 't>(
         &self,
         kernels: &Kernels,
-        x: &CudaSlice<f32>,
+        x: impl Into<gpu::Tokens<'t>>,
         groups: &[&[Pick]],
         capacity: usize,
         on: impl Fn(ExpertId) -> &'e Expert<'e>,
@@ -1581,6 +1593,7 @@ impl<'a> Moe<'a> {
     ) -> Result<(), GpuError> {
         let gpu = kernels.gpu;
         let dim = self.router.project.cols();
+        let x = x.into();
         let tokens = x.len() / dim;
         let matrices: Vec<[&GpuMatrix; 3]> = (groups.iter())
             .map(|g| on(g[0].0).matrices_on(gpu).expect("an expert on the GPU"))
@@ -1617,10 +1630,14 @@ impl<'a> Moe<'a> {
         let halves =
             |which: usize| !few(which) && matrices.iter().all(|m| gpu.halves(m[which].kind()));
         // The tokens' rows in the forms the gate and up take, which each pick reads through `rows`.
-        let gate_rows = gpu.token_rows(&x.slice(..), dim, tokens, halves(0))?;
-        let up_rows = (halves(1) != halves(0))
-            .then(|| gpu.token_rows(&x.slice(..), dim, tokens, halves(1)))
+        let floats = x.floats().expect("tokens in f32");
+        let half = (halves(0) || halves(1))
+            .then(|| gpu.halved(&floats.slice(..), floats.len()))
             .transpose()?;
+        let own = (x.rounded().is_none() && !(halves(0) && halves(1)))
+            .then(|| gpu.rounded_to_int8(floats, dim))
+            .transpose()?;
+        let rounded = x.rounded().or(own.as_deref());
         // The gates and their products, then the ups and theirs, in one launch for each type where
         // both read the tokens alike.
         let alike = halves(0) == halves(1) && few(0) == few(1);
@@ -1641,17 +1658,22 @@ impl<'a> Moe<'a> {
         // SAFETY: the products write the first `2 * count` rows; only those are read.
         let mut hiddens = unsafe { gpu.unwritten::<f32>(2 * capacity * hidden) }?;
         let each = both.chunks(at_once).zip(both_spans.chunks(at_once));
-        let forms = [&gate_rows, up_rows.as_ref().unwrap_or(&gate_rows)];
-        for (which, ((matrices, spans), x)) in each.zip(forms).enumerate() {
+        for (which, (matrices, spans)) in each.enumerate() {
             let (listed, out) = (Some(&both_rows[..]), &mut hiddens);
-            match x {
-                TokenRows::Int8(x) if few(which) => {
+            match (&half, rounded) {
+                (Some(x), _) if halves(which) => {
+                    gpu.grouped_half_products(matrices, spans, x, listed, out)?;
+                }
+                (_, Some(x)) if few(which) => {
                     gpu.few_grouped_products(matrices, spans, x, listed, out)?;
                 }
-                _ => gpu.grouped(matrices, spans, x, listed, out)?,
+                (_, rounded) => {
+                    let x = rounded.expect("int8 rows for products outside f16");
+                    gpu.grouped_products(matrices, spans, x, listed, out)?;
+                }
             }
         }
-        drop((gate_rows, up_rows));
+        drop((half, own));
         let (mut gates, ups) = hiddens.split_at_mut(count * hidden);
         let (ups, weights) = (ups.slice(..count * hidden), weights.slice(..));
         (kernels.rows).activate(&mut gates, &ups, &weights, limit, None)?;
