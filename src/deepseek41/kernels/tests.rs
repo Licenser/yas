@@ -392,6 +392,7 @@ impl Case {
             ring: &ring,
             window: self.window,
             chunk: &chunk,
+            halves: None,
             compressed,
             lists: &lists,
             counts: &counts,

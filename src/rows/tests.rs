@@ -45,7 +45,8 @@ fn bits(values: &[f32]) -> Vec<u32> {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
 
-    /// Rows normalize on the GPU to the host's bits.
+    /// Rows normalize on the GPU to the host's bits, in place and into new rows, which may come
+    /// with the int8 rows their products read.
     #[test]
     fn rows_normalize_as_on_the_host(
         architecture in architecture(),
@@ -59,9 +60,15 @@ proptest! {
         for (row, out) in x.chunks_exact(n).zip(want.chunks_exact_mut(n)) {
             rms_norm(row, &weight, eps, out);
         }
-        let mut got = gpu.upload(&x).unwrap();
-        kernels.norm_rows(&mut got, &gpu.upload(&weight).unwrap(), eps).unwrap();
+        let (mut got, weight) = (gpu.upload(&x).unwrap(), gpu.upload(&weight).unwrap());
+        let new = kernels.normed_rows(&got, &weight, eps, n % 32 == 0).unwrap();
+        kernels.norm_rows(&mut got, &weight, eps).unwrap();
         prop_assert_eq!(bits(&gpu.download(&got).unwrap()), bits(&want));
+        prop_assert_eq!(bits(&gpu.download(new.floats()).unwrap()), bits(&want));
+        if let Some(rounded) = &new.rounded {
+            let after = gpu.rounded_to_int8(&got, n).unwrap();
+            prop_assert_eq!(gpu.download(rounded).unwrap(), gpu.download(&after).unwrap());
+        }
     }
 
     /// Gathered rows are the rows the list names in its order, a row named twice copied twice; the

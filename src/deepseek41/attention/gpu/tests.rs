@@ -263,6 +263,7 @@ fn attended(halves: &CudaSlice<u16>, count: usize) -> Vec<u32> {
         ring: &ring,
         window: 1,
         chunk: &chunk,
+        halves: None,
         compressed: Some(CompressedRows::Halves(halves)),
         lists: &lists,
         counts: &counts,

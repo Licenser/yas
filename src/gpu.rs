@@ -1267,6 +1267,34 @@ impl<'a> From<&'a Buffer<f32>> for Tokens<'a> {
     }
 }
 
+/// Tokens' rows in f32 on a GPU, with their int8 rows where the products that take them read those.
+#[derive(Debug)]
+pub struct TokenFloats {
+    pub(crate) floats: Buffer<f32>,
+    pub(crate) rounded: Option<Buffer<u8>>,
+}
+
+impl TokenFloats {
+    #[must_use]
+    pub fn floats(&self) -> &CudaSlice<f32> {
+        &self.floats
+    }
+
+    #[must_use]
+    pub fn into_floats(self) -> Buffer<f32> {
+        self.floats
+    }
+
+    /// The rows as products take them.
+    #[must_use]
+    pub fn tokens(&self) -> Tokens<'_> {
+        match &self.rounded {
+            Some(rounded) => Tokens::Rounded(&self.floats, rounded),
+            None => Tokens::Floats(&self.floats),
+        }
+    }
+}
+
 /// A type's grouped kernels as [`Gpu::grouped_with`] launches them: the wide one for spans of more
 /// than [`INT8_NARROW`] tokens, in tiles of `wide` tokens, the narrow one for the others, and what
 /// a block of either takes: rows of the matrix, threads and shared memory.

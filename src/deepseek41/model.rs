@@ -10,9 +10,7 @@ use crate::deepseek41::attention::{
 };
 use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::engram::{self, Engram};
-use crate::deepseek41::hyper::{
-    Collapsed, HyperConnection, Mix, Step, collapse, expand_and_collapse,
-};
+use crate::deepseek41::hyper::{HyperConnection, Mix, Step, collapse, expand_and_collapse};
 use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Columns, Kernels, PART_KEYS, PARTS_BYTES};
 use crate::deepseek41::load::{LoadError, Loader, Sublayer};
 use crate::deepseek41::moe::{
@@ -22,7 +20,8 @@ use crate::deepseek41::moe::{
 use crate::deepseek41::profile::Profile;
 use crate::gguf::Gguf;
 use crate::gpu::{
-    Arena, Buffer, Bytes, CopyMemory, Gpu, GpuError, Graph, Lane, Marker, SPAN_ALIGN, Tokens,
+    Arena, Buffer, Bytes, CopyMemory, Gpu, GpuError, Graph, Lane, Marker, SPAN_ALIGN, TokenFloats,
+    Tokens,
 };
 use crate::matrix::{Matrix, Resident};
 use crate::ngram::{Hashes, Lookback, NgramHash};
@@ -2628,7 +2627,7 @@ impl Block<'_> {
 /// A block's work queued up to its routes, and what the rest of the block reads of it.
 struct Started<'g> {
     /// The experts' input.
-    x: Collapsed,
+    x: TokenFloats,
     /// The coefficients of the experts' hyper-connection.
     mixes: Buffer<f32>,
     experts: Early<'g>,
@@ -2692,7 +2691,7 @@ impl Block<'_> {
             ..step
         };
         let rounded = self.moe.reads_int8(kernels.gpu, tokens);
-        let start = |x: &Collapsed| self.moe.start_on_gpu(kernels, x.tokens());
+        let start = |x: &TokenFloats| self.moe.start_on_gpu(kernels, x.tokens());
         let (x, mixes, experts) =
             step.mix_beside(Some(&output), streams, &self.moe_hyper, rounded, start)?;
         Ok(Started { x, mixes, experts })

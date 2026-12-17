@@ -6,7 +6,7 @@ mod tests;
 
 use crate::deepseek41::config::Hyper;
 use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Kernels};
-use crate::gpu::{Buffer, GpuError, GpuMatrix, INT8_GROUP, Tokens, int8_row_bytes};
+use crate::gpu::{Buffer, GpuError, GpuMatrix, INT8_GROUP, TokenFloats, int8_row_bytes};
 use crate::ops::sigmoid;
 use crate::rows::THREADS;
 use crate::weights::Weights;
@@ -249,25 +249,6 @@ pub fn collapse(stream: &[f32], pre: &[f32], out: &mut [f32]) {
     }
 }
 
-/// A sublayer's input on a GPU, a row a token.
-#[derive(Debug)]
-pub struct Collapsed {
-    floats: Buffer<f32>,
-    /// The int8 row of each, where the sublayer's products read them.
-    rounded: Option<Buffer<u8>>,
-}
-
-impl Collapsed {
-    /// The rows as the sublayer's products take them.
-    #[must_use]
-    pub fn tokens(&self) -> Tokens<'_> {
-        match &self.rounded {
-            Some(rounded) => Tokens::Rounded(&self.floats, rounded),
-            None => Tokens::Floats(&self.floats),
-        }
-    }
-}
-
 /// On the GPU of `kernels`: adds each token's sublayer `output` to its `streams` as its
 /// `coefficients` give, when there is an output; then collapses the streams by the same
 /// coefficients' `pre`, normalized and scaled by `weight`. Gives the collapsed rows.
@@ -296,7 +277,7 @@ pub fn expand_and_collapse(
     };
     step.check(output, streams);
     let (collapsed, parts) = step.parts(output, streams, None, run(step.tokens(), false))?;
-    Ok(step.finish(&parts, collapsed, false)?.floats)
+    Ok(step.finish(&parts, collapsed, false)?.into_floats())
 }
 
 /// Columns of a token's streams a block of `hyper_post_parts` takes, one a thread of its
@@ -350,8 +331,8 @@ impl Step<'_> {
         streams: &mut CudaSlice<f32>,
         next: &HyperConnection,
         rounded: bool,
-        sublayer: impl FnOnce(&Collapsed) -> Result<T, GpuError>,
-    ) -> Result<(Collapsed, Buffer<f32>, T), GpuError> {
+        sublayer: impl FnOnce(&TokenFloats) -> Result<T, GpuError>,
+    ) -> Result<(TokenFloats, Buffer<f32>, T), GpuError> {
         self.check(output, streams);
         let (project, constants) = next.on_gpu(self.kernels);
         let run = run(self.tokens(), true);
@@ -466,7 +447,7 @@ impl Step<'_> {
         parts: &Parts,
         mut floats: Buffer<f32>,
         rounded: bool,
-    ) -> Result<Collapsed, GpuError> {
+    ) -> Result<TokenFloats, GpuError> {
         let gpu = self.kernels.gpu;
         let (dim, tokens) = (self.weight.len(), self.tokens());
         assert!(
@@ -502,7 +483,7 @@ impl Step<'_> {
             unsafe { launch.launch(config) }?;
             Ok(())
         })?;
-        Ok(Collapsed { floats, rounded })
+        Ok(TokenFloats { floats, rounded })
     }
 
     /// Launches `hyper_mix`: `next`'s coefficients, with its `constants`, from the parts'

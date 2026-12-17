@@ -4,9 +4,12 @@
 #[cfg(test)]
 mod tests;
 
-use crate::gpu::{Buffer, Download, Gpu, GpuError, Modules, int8_row_bytes};
+use crate::gpu::{
+    Buffer, Download, Gpu, GpuError, INT8_GROUP, Modules, TokenFloats, int8_row_bytes,
+};
 use cudarc::driver::{
-    CudaFunction, CudaSlice, CudaView, CudaViewMut, DevicePtrMut, LaunchConfig, PushKernelArg,
+    CudaFunction, CudaSlice, CudaView, CudaViewMut, DevicePtr, DevicePtrMut, LaunchConfig,
+    PushKernelArg,
 };
 use std::sync::Arc;
 
@@ -94,19 +97,84 @@ impl<'g> RowKernels<'g> {
         weight: &CudaSlice<f32>,
         eps: f32,
     ) -> Result<(), GpuError> {
-        let n = weight.len();
+        let rows = x.len() / weight.len();
+        assert_eq!(x.len(), rows * weight.len(), "whole rows");
+        let stream = Arc::clone(x.stream());
+        let (at, _written) = x.device_ptr_mut(&stream);
+        self.queue_norm(at, at, rows, 1, weight, eps, None)
+    }
+
+    /// The rows [`RowKernels::norm_rows`] makes of those of `x`, with their int8 rows where
+    /// `rounded`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `x` is not whole rows, and when rows to round are not whole int8 groups.
+    pub fn normed_rows(
+        &self,
+        x: &CudaSlice<f32>,
+        weight: &CudaSlice<f32>,
+        eps: f32,
+        rounded: bool,
+    ) -> Result<TokenFloats, GpuError> {
+        let (gpu, n) = (self.gpu, weight.len());
         let rows = x.len() / n;
         assert_eq!(x.len(), rows * n, "whole rows");
+        assert!(!rounded || n.is_multiple_of(INT8_GROUP), "whole groups");
+        // Each block sums a whole row and writes its share: worth it while the GPU has blocks idle.
+        let spread = n.div_ceil(THREADS as usize);
+        let shares = if rows * spread <= gpu.multiprocessors() as usize {
+            spread
+        } else {
+            1
+        };
+        // SAFETY: norm_rows writes every value of the rows and every byte of the int8 rows.
+        let (mut floats, mut rounded) = unsafe {
+            let bytes = rounded.then(|| gpu.unwritten::<u8>(rows * int8_row_bytes(n)));
+            (gpu.unwritten::<f32>(x.len())?, bytes.transpose()?)
+        };
+        let stream = Arc::clone(x.stream());
+        let (from, read) = x.device_ptr(&stream);
+        let (to, written) = floats.device_ptr_mut(&stream);
+        self.queue_norm(from, to, rows, shares, weight, eps, rounded.as_mut())?;
+        drop((read, written));
+        Ok(TokenFloats { floats, rounded })
+    }
+
+    /// Launches `norm_rows` over `rows` rows at `from` into those at `to`, the same or others, a
+    /// row's `shares` shares a block each, with int8 rows into `rounded` when given.
+    #[expect(clippy::too_many_arguments, reason = "the kernel's arguments")]
+    fn queue_norm(
+        &self,
+        from: u64,
+        to: u64,
+        rows: usize,
+        shares: usize,
+        weight: &CudaSlice<f32>,
+        eps: f32,
+        rounded: Option<&mut Buffer<u8>>,
+    ) -> Result<(), GpuError> {
+        let blocks = |count| u32::try_from(count).expect("blocks fit in u32");
         let config = LaunchConfig {
-            grid_dim: (u32::try_from(rows).expect("rows fit in u32"), 1, 1),
+            grid_dim: (blocks(rows), blocks(shares), 1),
             block_dim: (THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
-        let n = int(n);
+        let (n, null) = (int(weight.len()), 0_u64);
         let mut launch = self.gpu.launcher(&self.norm_rows);
-        launch.arg(x).arg(weight).arg(&n).arg(&eps);
+        launch.arg(&from).arg(&to).arg(weight).arg(&n).arg(&eps);
+        match rounded {
+            Some(rounded) => launch.arg(rounded),
+            None => launch.arg(&null),
+        };
         self.gpu.timed(c"norm_rows", 0, || {
-            // SAFETY: a block reads and writes its row of `x` and reads `weight`, all `n` long.
+            // SAFETY: a block reads its row at `from` and `weight` and writes its share of the row
+            // at `to` and of the int8 row when given; where the two are the same rows, a row is one
+            // block's.
             unsafe { launch.launch(config) }?;
             Ok(())
         })

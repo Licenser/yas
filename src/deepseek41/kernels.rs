@@ -273,6 +273,8 @@ pub struct KeyRows<'k> {
     pub window: usize,
     /// The keys of the chunk's own tokens.
     pub chunk: &'k CudaSlice<f32>,
+    /// Both as [`Kernels::own_halves`] gives them, where made ahead.
+    pub halves: Option<&'k CudaSlice<u16>>,
     pub compressed: Option<CompressedRows<'k>>,
     /// Per token, `stride` row numbers, of which it reads the first `counts[token]`.
     pub lists: &'k CudaSlice<u32>,
@@ -884,12 +886,20 @@ impl<'g> Kernels<'g> {
         if tokens == 0 {
             return Ok(outs);
         }
-        let ring = keys.ring.slice(..keys.window * heads.dim);
         let own = keys.window + tokens;
-        // SAFETY: the halves below write each row, the ring's then the chunk's.
-        let mut rows = unsafe { self.gpu.unwritten::<u16>(own * heads.dim) }?;
-        self.halves(&ring, &mut rows.slice_mut(..ring.len()))?;
-        self.halves(&keys.chunk.slice(..), &mut rows.slice_mut(ring.len()..))?;
+        let halves_here = match keys.halves {
+            Some(_) => None,
+            None => self.own_halves(keys.ring, keys.window, keys.chunk, heads)?,
+        };
+        let rows = keys
+            .halves
+            .or(halves_here.as_deref())
+            .expect("f16 rows for tiles");
+        assert_eq!(
+            rows.len(),
+            own * heads.dim,
+            "the ring's and the chunk's rows"
+        );
         let part = split.unwrap_or(keys.stride).max(1);
         let most_parts = keys.stride.div_ceil(part).max(1);
         let mut parts = split
@@ -920,7 +930,7 @@ impl<'g> Kernels<'g> {
         let null = 0_u64;
         let tiles = (self.tiles.as_ref()).expect("attend_tiles on the GPU");
         let mut launch = self.gpu.launcher(&tiles.attend);
-        launch.arg(&out).arg(queries).arg(&rows);
+        launch.arg(&out).arg(queries).arg(rows);
         match keys.compressed {
             Some(CompressedRows::Halves(compressed)) => launch.arg(compressed),
             Some(CompressedRows::Floats(_)) => panic!("tiles read f16 rows"),
@@ -955,6 +965,30 @@ impl<'g> Kernels<'g> {
         }
         drop(written);
         Ok(outs)
+    }
+
+    /// The rows of the `ring`'s `window` slots and after them the `chunk`'s in f16, where attention
+    /// with `heads` reads them so.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub(crate) fn own_halves(
+        &self,
+        ring: &CudaSlice<f32>,
+        window: usize,
+        chunk: &CudaSlice<f32>,
+        heads: Heads,
+    ) -> Result<Option<Buffer<u16>>, GpuError> {
+        if !self.in_tiles(heads) {
+            return Ok(None);
+        }
+        let ring = ring.slice(..window * heads.dim);
+        // SAFETY: the halves below write each row, the ring's then the chunk's.
+        let mut rows = unsafe { self.gpu.unwritten::<u16>(ring.len() + chunk.len()) }?;
+        self.halves(&ring, &mut rows.slice_mut(..ring.len()))?;
+        self.halves(&chunk.slice(..), &mut rows.slice_mut(ring.len()..))?;
+        Ok(Some(rows))
     }
 
     /// Each float of `from` as an f16 into `to`, rounded to the nearest.
