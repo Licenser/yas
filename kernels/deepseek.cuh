@@ -1208,10 +1208,120 @@ __device__ __forceinline__ void index_tiles_block(float* scores, int stride, con
     }
 }
 
+// index_tiles_block for passes of few tokens, its scores bit for bit. Block (32 keys, `run` tokens) of 2 warps, a
+// warp 16 keys held as mma operands, the tokens in turn: a token's heads, at most 32, are the mma's columns.
+template <Architecture Arch>
+__device__ __forceinline__ void index_tiles_few_block(float* scores, int stride, const float* queries,
+                                                      const float* weights, const float* keys, int key_count,
+                                                      int tokens, int heads, float scale, int start, int ratio,
+                                                      int run) {
+    constexpr int D = 128, P = D + 8, HEADS = 32, KEYS = 32, THREADS = 64;
+    // Floats of a head's row a thread of the 64 takes, and of a key's, whose row two threads share.
+    constexpr int QUERY_LOADS = HEADS * D / 4 / THREADS, KEY_LOADS = D / 4 / 2;
+    __shared__ __align__(16) uint16_t ks[KEYS][P], qs[2][HEADS][P];
+    __shared__ float ws[2][HEADS], dots[KEYS][HEADS + 1];
+    const int first_token = blockIdx.y * run, end = min(tokens, first_token + run), first_key = blockIdx.x * KEYS;
+    if (first_key >= seen(start + end - 1, ratio, key_count)) {
+        return;
+    }
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tq = lane & 3;
+    const int key = first_key + (tid >> 1), part = tid & 1;
+    const bool in = key < key_count;
+    float4 kv[KEY_LOADS], qv[QUERY_LOADS];
+    float wv = 0.0f;
+    const auto fetch = [&](int t) {
+        const float4* from = reinterpret_cast<const float4*>(queries + static_cast<size_t>(t) * heads * D);
+#pragma unroll
+        for (int i = 0; i < QUERY_LOADS; i++) {
+            const int at = tid + i * THREADS;
+            qv[i] = at < heads * D / 4 ? from[at] : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+        wv = tid < heads ? weights[static_cast<size_t>(t) * heads + tid] * scale : 0.f;
+    };
+    const auto halved = [](float4 v) { return make_ushort4(f2h(v.x), f2h(v.y), f2h(v.z), f2h(v.w)); };
+    const auto stage = [&](int side) {
+#pragma unroll
+        for (int i = 0; i < QUERY_LOADS; i++) {
+            const int at = tid + i * THREADS;
+            *reinterpret_cast<ushort4*>(&qs[side][at / 32][at % 32 * 4]) = halved(qv[i]);
+        }
+        if (tid < HEADS) {
+            ws[side][tid] = wv;
+        }
+    };
+    const float* from_key = keys + static_cast<size_t>(in ? key : 0) * D;
+    const float4* row = reinterpret_cast<const float4*>(from_key) + part * KEY_LOADS;
+#pragma unroll
+    for (int i = 0; i < KEY_LOADS; i++) {
+        kv[i] = in ? row[i] : make_float4(0.f, 0.f, 0.f, 0.f);
+    }
+    fetch(first_token);
+#pragma unroll
+    for (int i = 0; i < KEY_LOADS; i++) {
+        *reinterpret_cast<ushort4*>(&ks[tid >> 1][4 * (part * KEY_LOADS + i)]) = halved(kv[i]);
+    }
+    stage(0);
+    __syncthreads();
+    uint32_t a[D / 16][4];
+#pragma unroll
+    for (int s = 0; s < D / 16; s++) {
+        Arch::ldmatrix_x4(a[s], &ks[16 * warp + (lane & 15)][16 * s + 8 * (lane >> 4)]);
+    }
+#pragma unroll 1
+    for (int t = first_token; t < end; t++) {
+        const int side = (t - first_token) & 1;
+        if (t + 1 < end) {
+            fetch(t + 1);
+        }
+        float c[HEADS / 8][4] = {};
+#pragma unroll
+        for (int s = 0; s < D / 16; s += 2) {
+            // A lane's pairs of dimensions of both steps, from the 8 heads of each product.
+            uint32_t b[HEADS / 8][4];
+#pragma unroll
+            for (int h = 0; h < HEADS / 8; h++) {
+                Arch::ldmatrix_x4(b[h], &qs[side][8 * h + (lane & 7)][16 * s + 8 * (lane >> 3)]);
+            }
+#pragma unroll
+            for (int h = 0; h < HEADS / 8; h++) {
+                Arch::mma_f16(c[h], a[s], b[h][0], b[h][1]);
+                Arch::mma_f16(c[h], a[s + 1], b[h][2], b[h][3]);
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < HEADS / 8; h++) {
+#pragma unroll
+            for (int e = 0; e < 4; e++) {
+                dots[16 * warp + g + 8 * (e >> 1)][8 * h + 2 * tq + (e & 1)] = c[h][e];
+            }
+        }
+        __syncthreads();
+        if (t + 1 < end) {
+            stage(1 - side);
+        }
+        if (tid < KEYS && first_key + tid < key_count) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int h = 0; h < HEADS; h++) {
+                sum = h < heads ? fmaf(fmaxf(dots[tid][h], 0.0f), ws[side][h], sum) : sum;
+            }
+            scores[static_cast<size_t>(t) * stride + first_key + tid] = sum;
+        }
+        __syncthreads();
+    }
+}
+
 #define INDEX_TILES(Arch)                                                                                        \
     extern "C" __global__ void __launch_bounds__(256, 1)                                                         \
         index_tiles(float* scores, int stride, const float* queries, const float* weights, const float* keys,    \
                     int key_count, int tokens, int heads, float scale, int start, int ratio) {                   \
         index_tiles_block<Arch>(scores, stride, queries, weights, keys, key_count, tokens, heads, scale, start,  \
                                 ratio);                                                                          \
+    }                                                                                                            \
+    extern "C" __global__ void __launch_bounds__(64)                                                             \
+        index_tiles_few(float* scores, int stride, const float* queries, const float* weights,                   \
+                        const float* keys, int key_count, int tokens, int heads, float scale, int start,         \
+                        int ratio, int run) {                                                                    \
+        index_tiles_few_block<Arch>(scores, stride, queries, weights, keys, key_count, tokens, heads, scale,     \
+                                    start, ratio, run);                                                          \
     }

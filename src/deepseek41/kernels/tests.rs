@@ -12,6 +12,7 @@ use half::f16;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::select;
+use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
 /// The roomiest GPU of each architecture the machine has, the roomiest of all first, shared by the
@@ -41,6 +42,74 @@ fn kernels_of(architecture: Architecture) -> &'static Kernels<'static> {
         .unwrap()
 }
 
+/// Index heads 128 wide, their weights and the keys they score, the first token at `start`.
+#[derive(Clone, Debug)]
+struct IndexCase {
+    heads: usize,
+    tokens: usize,
+    keys: usize,
+    queries: Vec<f32>,
+    weights: Vec<f32>,
+    rows: Vec<f32>,
+    start: usize,
+    ratio: usize,
+}
+
+fn index_cases() -> impl Strategy<Value = IndexCase> {
+    let sizes = (1_usize..6, 1_usize..40, 1_usize..300);
+    (sizes, 0_usize..600, 1_usize..3).prop_flat_map(|((heads, tokens, keys), start, ratio)| {
+        // Multiples of 1/64, which f16 holds exactly, as it does e2m1 times powers of two.
+        let value = (-128_i16..128).prop_map(|v| f32::from(v) / 64.0);
+        let queries = vec(value.clone(), tokens * heads * 128);
+        let weights = vec(0.0_f32..1.0, tokens * heads);
+        (queries, weights, vec(value, keys * 128)).prop_map(move |(queries, weights, rows)| {
+            IndexCase {
+                heads,
+                tokens,
+                keys,
+                queries,
+                weights,
+                rows,
+                start,
+                ratio,
+            }
+        })
+    })
+}
+
+impl IndexCase {
+    /// How many keys the last of `tokens` sees.
+    fn seen(&self, tokens: Range<usize>) -> usize {
+        ((self.start + tokens.end) / self.ratio).min(self.keys)
+    }
+
+    /// The scores of a pass of `tokens` on the GPU, a row of [`IndexCase::keys`] a token.
+    fn scores(&self, kernels: &Kernels, tokens: Range<usize>) -> Vec<f32> {
+        let gpu = kernels.gpu;
+        let seen = Seen {
+            start: Position(u32::try_from(self.start + tokens.start).unwrap()),
+            tokens: tokens.len(),
+            ratio: self.ratio,
+            keys: self.keys,
+        };
+        let shape = IndexHeads {
+            count: self.heads,
+            dim: 128,
+            scale: 0.5,
+        };
+        let part = |values: &[f32], each: usize| {
+            gpu.upload(&values[tokens.start * each..tokens.end * each])
+                .unwrap()
+        };
+        let queries = part(&self.queries, self.heads * 128);
+        let weights = part(&self.weights, self.heads);
+        let rows = gpu.upload(&self.rows).unwrap();
+        let (queries, weights) = (queries.slice(..), weights.slice(..));
+        let scores = kernels.index_scores(&queries, &weights, &rows, shape, seen);
+        gpu.download(&scores.unwrap()).unwrap()
+    }
+}
+
 fn bits(values: &[f32]) -> Vec<u32> {
     values.iter().map(|v| v.to_bits()).collect()
 }
@@ -51,7 +120,7 @@ fn float(n: usize) -> f32 {
 }
 
 /// Values of every magnitude e4m3 rounds differently: normal, subnormal and saturated codes.
-fn spread_values(blocks: std::ops::Range<usize>) -> impl Strategy<Value = Vec<f32>> {
+fn spread_values(blocks: Range<usize>) -> impl Strategy<Value = Vec<f32>> {
     blocks.prop_flat_map(|blocks| {
         let value = (-1.0_f32..1.0, -40_i32..12).prop_map(|(m, e)| m * 2.0_f32.powi(e));
         vec(value, blocks * 32)
@@ -93,7 +162,7 @@ fn tile_cases() -> impl Strategy<Value = Case> {
 fn cases_of(
     heads: impl Strategy<Value = usize>,
     shapes: impl Strategy<Value = (usize, usize)>,
-    compressed: std::ops::Range<usize>,
+    compressed: Range<usize>,
 ) -> impl Strategy<Value = Case> {
     let sizes = (
         heads,
@@ -540,44 +609,15 @@ proptest! {
     /// The GPU scores 128-wide index heads as the host does, up to the order of its f32 sums, for
     /// every key each token sees, on the tensor cores where its module has them.
     #[test]
-    fn index_tiles_score_as_on_the_host(
-        architecture in architecture(),
-        (heads, tokens, keys, queries, weights, rows) in (1_usize..6, 1_usize..40, 1_usize..300)
-            .prop_flat_map(|(heads, tokens, keys)| {
-                // Multiples of 1/64, which f16 holds exactly, as it does e2m1 times powers of two.
-                let value = (-128_i16..128).prop_map(|v| f32::from(v) / 64.0);
-                (
-                    Just(heads),
-                    Just(tokens),
-                    Just(keys),
-                    vec(value.clone(), tokens * heads * 128),
-                    vec(0.0_f32..1.0, tokens * heads),
-                    vec(value, keys * 128),
-                )
-            }),
-        start in 0_usize..600,
-        ratio in 1_usize..3,
-    ) {
-        let kernels = kernels_of(architecture);
-        let gpu = kernels.gpu;
-        let seen = Seen {
-            start: Position(u32::try_from(start).unwrap()),
-            tokens,
-            ratio,
-            keys,
-        };
-        let shape = IndexHeads { count: heads, dim: 128, scale: 0.5 };
-        let on_gpu = (gpu.upload(&queries).unwrap(), gpu.upload(&weights).unwrap());
-        let (heads_on, weights_on) = (on_gpu.0.slice(..), on_gpu.1.slice(..));
-        let rows_on = gpu.upload(&rows).unwrap();
-        let scores = kernels.index_scores(&heads_on, &weights_on, &rows_on, shape, seen).unwrap();
-        let scores = gpu.download(&scores).unwrap();
-        for token in 0..tokens {
-            let visible = ((start + token + 1) / ratio).min(keys);
-            for (key, row) in rows.as_chunks::<128>().0.iter().take(visible).enumerate() {
-                let heads_of = queries[token * heads * 128..].as_chunks::<128>().0.iter();
+    fn index_tiles_score_as_on_the_host(architecture in architecture(), case in index_cases()) {
+        let (heads, keys) = (case.heads, case.keys);
+        let scores = case.scores(kernels_of(architecture), 0..case.tokens);
+        for token in 0..case.tokens {
+            let visible = case.seen(token..token + 1);
+            for (key, row) in case.rows.as_chunks::<128>().0.iter().take(visible).enumerate() {
+                let heads_of = case.queries[token * heads * 128..].as_chunks::<128>().0.iter();
                 let want: f32 = heads_of
-                    .zip(&weights[token * heads..(token + 1) * heads])
+                    .zip(&case.weights[token * heads..(token + 1) * heads])
                     .map(|(head, weight)| dot(head, row).max(0.0) * weight * 0.5)
                     .sum();
                 let got = scores[token * keys + key];
@@ -585,6 +625,26 @@ proptest! {
                     (got - want).abs() <= 1e-5 * want.abs().max(1.0),
                     "token {token} key {key}: {got} for {want}"
                 );
+            }
+        }
+    }
+
+    /// A token's scores have the same bits in every pass, however many tokens it holds: decoding
+    /// picks the keys a longer pass would.
+    #[test]
+    fn a_token_scores_alike_in_passes_of_any_length(
+        architecture in architecture(),
+        case in index_cases(),
+        each in 1_usize..12,
+    ) {
+        let kernels = kernels_of(architecture);
+        let whole = case.scores(kernels, 0..case.tokens);
+        for from in (0..case.tokens).step_by(each) {
+            let part = from..(from + each).min(case.tokens);
+            let scores = case.scores(kernels, part.clone());
+            for (token, row) in part.zip(scores.chunks_exact(case.keys)) {
+                let visible = case.seen(token..token + 1);
+                prop_assert_eq!(bits(&row[..visible]), bits(&whole[token * case.keys..][..visible]));
             }
         }
     }

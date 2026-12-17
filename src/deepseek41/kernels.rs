@@ -152,6 +152,14 @@ const INDEX_TILE_DIMS: usize = 128;
 const INDEX_TILE_KEYS: usize = 256;
 const INDEX_TILE_TOKENS: usize = 32;
 
+/// Keys a block of `index_tiles_few` takes, and the most heads of a token.
+const INDEX_FEW_KEYS: usize = 32;
+const INDEX_FEW_HEADS: usize = 32;
+
+/// The longest pass `index_tiles_few` scores: past a quarter of the tokens `index_tiles` always
+/// multiplies, reading each token's heads apart costs more than the empty rows.
+const INDEX_FEW_TOKENS: usize = INDEX_TILE_TOKENS / 4;
+
 /// How [`Kernels::attend_split`] splits its work: each token's keys into parts of `keys` rows,
 /// and the tokens into launches of at most `tokens`.
 #[derive(Clone, Copy, Debug)]
@@ -210,6 +218,7 @@ pub struct Kernels<'g> {
 struct Tiles {
     attend: CudaFunction,
     index: CudaFunction,
+    index_few: CudaFunction,
 }
 
 /// The blocks of index keys each token may pick from, `keep` slots a token, of `block` keys each.
@@ -304,7 +313,12 @@ impl<'g> Kernels<'g> {
                 TILE_BYTES.cast_signed(),
             );
             let index = load("index_tiles")?;
-            room.is_ok().then_some(Tiles { attend, index })
+            let index_few = load("index_tiles_few")?;
+            room.is_ok().then_some(Tiles {
+                attend,
+                index,
+                index_few,
+            })
         } else {
             None
         };
@@ -502,21 +516,47 @@ impl<'g> Kernels<'g> {
         let [key_count, tokens, start, ratio] = seen.args();
         let stride = int(seen.keys);
         let count = int(heads.count);
+        let few = seen.tokens <= INDEX_FEW_TOKENS && heads.count <= INDEX_FEW_HEADS;
+        let (kernel, name, threads, keys_each, tokens_each) = if few {
+            // Each token's keys go to blocks of their own while a multiprocessor takes each block.
+            let blocks = seen.keys.div_ceil(INDEX_FEW_KEYS);
+            let apart = blocks * seen.tokens <= self.gpu.multiprocessors() as usize;
+            let run = if apart { 1 } else { seen.tokens };
+            (
+                &tiles.index_few,
+                c"index_tiles_few",
+                64,
+                INDEX_FEW_KEYS,
+                run,
+            )
+        } else {
+            (
+                &tiles.index,
+                c"index_tiles",
+                THREADS,
+                INDEX_TILE_KEYS,
+                INDEX_TILE_TOKENS,
+            )
+        };
         let config = LaunchConfig {
             grid_dim: (
-                u32::try_from(seen.keys.div_ceil(INDEX_TILE_KEYS)).expect("blocks fit in u32"),
-                u32::try_from(seen.tokens.div_ceil(INDEX_TILE_TOKENS)).expect("blocks fit in u32"),
+                u32::try_from(seen.keys.div_ceil(keys_each)).expect("blocks fit in u32"),
+                u32::try_from(seen.tokens.div_ceil(tokens_each)).expect("blocks fit in u32"),
                 1,
             ),
-            block_dim: (THREADS, 1, 1),
+            block_dim: (threads, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut launch = self.gpu.launcher(&tiles.index);
+        let run = int(tokens_each);
+        let mut launch = self.gpu.launcher(kernel);
         launch.arg(&mut scores).arg(&stride).arg(queries);
         launch.arg(weights).arg(keys).arg(&key_count);
         launch.arg(&tokens).arg(&count).arg(&heads.scale);
         launch.arg(&start).arg(&ratio);
-        self.gpu.timed(c"index_tiles", 0, || {
+        if few {
+            launch.arg(&run);
+        }
+        self.gpu.timed(name, 0, || {
             // SAFETY: a block reads its tokens' heads and weights and its keys, and writes their
             // scores within the tokens' rows.
             unsafe { launch.launch(config) }?;
