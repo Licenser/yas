@@ -146,6 +146,11 @@ const HALF_GEMM_THREADS: u32 = 128;
 /// Threads in a block of the kernels converting tokens and matrices to f16.
 const HALF_THREADS: u32 = 256;
 
+/// The runs of matrices of one type in `matrices`.
+fn runs<'m, 'a>(matrices: &'m [&'a GpuMatrix]) -> impl Iterator<Item = &'m [&'a GpuMatrix]> {
+    matrices.chunk_by(|a, b| a.kind == b.kind)
+}
+
 /// Blocks that `kernel`, a single-token int8 kernel, takes for `rows` rows of `cols` columns.
 fn single_blocks(kernel: &Kernel, rows: usize, cols: usize) -> u32 {
     let rows = u32::try_from(rows).expect("rows fit in u32");
@@ -1334,27 +1339,31 @@ impl Gpu {
         })
     }
 
-    /// Whether [`Gpu::few_int8_products`] takes `matrices` and `tokens` tokens: as many as
-    /// [`Gpu::multiplies_singles`] takes, and up to [`FEW_TOKENS`].
+    /// Whether [`Gpu::few_int8_products`] takes `matrices` and `tokens` tokens: those that
+    /// [`Gpu::multiplies_singles`] takes, for more than one token up to [`FEW_TOKENS`] in one launch
+    /// of a type.
     pub(crate) fn multiplies_few(&self, matrices: &[&GpuMatrix], tokens: usize) -> bool {
-        (1..=FEW_TOKENS).contains(&tokens) && self.multiplies_singles(matrices)
+        let at_once = || {
+            let one = matrices.len() <= MOST_MATRICES && runs(matrices).count() == 1;
+            one || (matrices.iter()).all(|m| self.spreads(Sums::Single, m, tokens))
+        };
+        (1..=FEW_TOKENS).contains(&tokens)
+            && self.multiplies_singles(matrices)
+            && (tokens == 1 || at_once())
     }
 
-    /// Whether [`Gpu::single_int8_products`] takes `matrices`: of one type and shape, which the GPU
-    /// multiplies a single token with in int8, and up to [`MOST_MATRICES`] or ones that spread.
+    /// Whether [`Gpu::single_int8_products`] takes `matrices`: of one shape, that the GPU multiplies
+    /// in int8.
     pub(crate) fn multiplies_singles(&self, matrices: &[&GpuMatrix]) -> bool {
-        let Some(first) = matrices.first() else {
-            return false;
-        };
-        let alike =
-            |m: &&GpuMatrix| (m.kind, m.rows, m.cols) == (first.kind, first.rows, first.cols);
-        (matrices.len() <= MOST_MATRICES || self.spreads(Sums::Single, first, 1))
-            && self.int8_for(first.kind, first.cols()).is_some()
-            && matrices.iter().all(alike)
+        matrices.first().is_some_and(|first| {
+            let alike = |m: &&GpuMatrix| (m.rows, m.cols) == (first.rows, first.cols);
+            matrices.iter().all(|m| alike(m) && self.groups(m))
+        })
     }
 
     /// Multiplies each of `matrices` with an int8 row of `rounded`, `stride` bytes after the row of
-    /// the matrix before, into its rows of `out`, a matrix's after another's: one launch.
+    /// the matrix before, into its rows of `out`, a matrix's after another's: in the fewest launches
+    /// their types and number allow.
     ///
     /// # Errors
     ///
@@ -1383,7 +1392,7 @@ impl Gpu {
     ///
     /// # Panics
     ///
-    /// As [`Gpu::single_int8_products`], and when `tokens` is none or past [`FEW_TOKENS`].
+    /// When [`Gpu::multiplies_few`] refuses `matrices`, or as [`Gpu::single_int8_products`].
     pub(crate) fn few_int8_products(
         &self,
         matrices: &[&GpuMatrix],
@@ -1396,23 +1405,53 @@ impl Gpu {
             self.multiplies_few(matrices, tokens),
             "int8 matrices of one type and shape, and a few tokens"
         );
-        let first = matrices[0];
-        let (rows, cols) = (first.rows(), first.cols());
-        let last = (tokens * matrices.len() - 1) * stride;
+        let (count, rows, cols) = (matrices.len(), matrices[0].rows(), matrices[0].cols());
+        let row_bytes = int8_row_bytes(cols);
         assert!(
-            rounded.len() >= last + int8_row_bytes(cols),
+            rounded.len() >= (tokens * count - 1) * stride + row_bytes,
             "an int8 row for each matrix and token"
         );
-        let products = tokens * matrices.len() * rows;
-        assert_eq!(out.len(), products, "the matrices' rows for each token");
-        let row_bytes = int8_row_bytes(cols);
-        if stride.is_multiple_of(row_bytes) && self.spreads(Sums::Single, first, tokens) {
-            let count = matrices.len();
+        assert_eq!(
+            out.len(),
+            tokens * count * rows,
+            "the matrices' rows for each token"
+        );
+        if stride.is_multiple_of(row_bytes) && self.few_spread(matrices, tokens) {
             let spans: Vec<(usize, usize)> = (0..count).map(|m| (m, tokens)).collect();
             let (spans, row) = ((&spans[..], count), |product| product * stride / row_bytes);
             return self.spread_products(Sums::Single, matrices, spans, row, rounded, out);
         }
-        assert!(matrices.len() <= MOST_MATRICES, "a launch's matrices");
+        let mut at = 0;
+        for some in runs(matrices).flat_map(|run| run.chunks(MOST_MATRICES)) {
+            let rounded = rounded.slice(at * stride..);
+            let its = at * tokens * rows..(at + some.len()) * tokens * rows;
+            self.alike_int8_products(some, &rounded, stride, tokens, &mut out.slice_mut(its))?;
+            at += some.len();
+        }
+        Ok(())
+    }
+
+    /// Whether `matrices` spread over the GPU for `tokens` tokens: each sooner so than with a warp to
+    /// each row, or of types that alternate, which take fewer launches so.
+    fn few_spread(&self, matrices: &[&GpuMatrix], tokens: usize) -> bool {
+        let of = |kind| matrices.iter().any(|m| m.kind == kind);
+        let kinds = WeightType::ALL.iter().filter(|&&kind| of(kind)).count();
+        let spread = |m: &GpuMatrix| self.spread_for(Sums::Single, m.kind, m.rows(), m.cols());
+        (matrices.iter()).all(|m| self.spreads(Sums::Single, m, tokens))
+            || runs(matrices).count() > kinds && matrices.iter().all(|m| spread(m).is_some())
+    }
+
+    /// [`Gpu::few_int8_products`] of up to [`MOST_MATRICES`] matrices of one type: one launch.
+    fn alike_int8_products(
+        &self,
+        matrices: &[&GpuMatrix],
+        rounded: &CudaView<u8>,
+        stride: usize,
+        tokens: usize,
+        out: &mut CudaViewMut<f32>,
+    ) -> Result<(), GpuError> {
+        let first = matrices[0];
+        let (rows, cols) = (first.rows(), first.cols());
         let mut addresses = Matrices {
             at: [0; MOST_MATRICES],
         };

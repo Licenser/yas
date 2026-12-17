@@ -1688,12 +1688,7 @@ impl<'a> Moe<'a> {
         let rounded = x.int8_rows(gpu, dim)?;
         // SAFETY: the products write every float before the activation reads it.
         let mut hiddens = unsafe { gpu.unwritten::<f32>(2 * count * hidden) }?;
-        let together = gpu.multiplies_singles(&both);
-        let a_launch = if together { 2 * count } else { count };
-        for (i, some) in both.chunks(a_launch).enumerate() {
-            let out = i * a_launch * hidden..(i * a_launch + some.len()) * hidden;
-            gpu.single_int8_products(some, &rounded, 0, &mut hiddens.slice_mut(out))?;
-        }
+        gpu.single_int8_products(&both, &rounded, 0, &mut hiddens.slice_mut(..))?;
         drop(rounded);
         // Each down reads its expert's int8 row of activations.
         // SAFETY: the activation writes every byte before the products read it.

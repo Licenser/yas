@@ -594,8 +594,7 @@ fn layers_copied_ahead_together_give_the_references_outputs() {
     }
 }
 
-/// `rows` rows of `cols` values of `kind`, `Q8_0`, `IQ2_XXS`, `IQ2_XS` or `IQ1_M`, in random blocks
-/// whose scales lie within ±0.01.
+/// `rows` rows of `cols` values of `kind`, in random blocks whose scales lie within ±0.01.
 fn drawn(kind: GgmlType, rows: usize, cols: usize, rng: &mut StdRng) -> Weights<'static> {
     let layout = kind.layout().unwrap();
     let mut bytes = vec![0; rows * cols / layout.block * layout.bytes];
@@ -603,7 +602,7 @@ fn drawn(kind: GgmlType, rows: usize, cols: usize, rng: &mut StdRng) -> Weights<
     for block in bytes.chunks_exact_mut(layout.bytes) {
         let scale = f16::from_f32(rng.random_range(-0.01..0.01)).to_bits();
         match kind {
-            GgmlType::Q8_0 | GgmlType::IQ2_XXS | GgmlType::IQ2_XS => {
+            GgmlType::Q8_0 | GgmlType::IQ2_XXS | GgmlType::IQ2_XS | GgmlType::IQ3_S => {
                 block[..2].copy_from_slice(&scale.to_le_bytes());
             }
             // The scale's four nibbles top the block's last four 16-bit words.
@@ -950,15 +949,17 @@ fn together_and_alone(moe: &Moe, x: &[f32], start: &[f32], groups: &[&[Pick]]) -
 }
 
 /// A single token's experts on the GPU run together and add the floats each adds alone, with
-/// matrices of one type and with a type for each step.
+/// matrices of one type, with a type for each step and with a type for each expert.
 #[test]
 fn a_single_tokens_experts_together_add_the_floats_of_each_alone() {
     let mut rng = StdRng::seed_from_u64(16);
     let steps = |_| [GgmlType::Q8_0, GgmlType::Q8_0, GgmlType::IQ1_M];
+    let each = |e| [[GgmlType::Q8_0, GgmlType::IQ1_M, GgmlType::IQ3_S][e % 3]; 3];
     let layers = [
         grouped_layer(17, GgmlType::Q8_0),
         grouped_layer(17, GgmlType::IQ1_M),
         layer_of(17, 256, steps, |weights| weights),
+        layer_of(17, 256, each, |weights| weights),
     ];
     let picks = token_picks(&[(0, 0.7), (2, 0.4), (3, 1.1), (7, 0.2)]);
     let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
@@ -979,11 +980,10 @@ fn a_single_tokens_experts_together_add_the_floats_of_each_alone() {
     }
 }
 
-/// A single token's experts run alone when one of them is not on the GPU or a step's matrices
-/// differ in type; without the one off the GPU, which a pass runs on the host, the others run
-/// together and add the floats each adds alone.
+/// A single token's experts run alone when one of them is not on the GPU; without it, as a pass
+/// runs it on the host, the others run together and add the floats each adds alone.
 #[test]
-fn experts_off_the_gpu_or_of_mixed_types_run_alone() {
+fn experts_run_alone_beside_one_off_the_gpu() {
     let mut rng = StdRng::seed_from_u64(18);
     let moe = on_gpu_but(grouped_layer(19, GgmlType::IQ1_M), |e| e == 3);
     let on = |id: ExpertId| &moe.experts[id.0];
@@ -1000,17 +1000,11 @@ fn experts_off_the_gpu_or_of_mixed_types_run_alone() {
     });
     let [together, alone] = together_and_alone(&moe, &x, &start, &rest);
     assert_eq!(together, alone, "the experts on the GPU");
-    let kinds = |e: usize| [[GgmlType::Q8_0, GgmlType::IQ1_M][e % 2]; 3];
-    let mixed = on_gpu_but(layer_of(19, 256, kinds, |weights| weights), |_| false);
-    assert!(
-        !together_on(&GPU, &groups, |id| &mixed.experts[id.0]),
-        "mixed types"
-    );
 }
 
 /// A few tokens' shared expert, its gate and up in one launch over the tokens' int8 rows, and the
 /// routed experts reading those rows give the floats each gives with roundings of its own; a
-/// shared expert whose gate and up differ in type keeps its own launches.
+/// shared expert whose gate and up differ in type gives those of its matrices one by one.
 #[test]
 fn a_few_tokens_experts_share_their_rounding_as_with_their_own() {
     let mut rng = StdRng::seed_from_u64(21);
@@ -1064,10 +1058,14 @@ fn a_few_tokens_experts_share_their_rounding_as_with_their_own() {
         _ => [GgmlType::Q8_0; 3],
     };
     let mixed = on_gpu_but(layer_of(23, 256, kinds, |weights| weights), |_| false);
-    assert!(
-        shared_of(&mixed).few_matrices(&GPU, 3).is_none(),
-        "mixed types"
-    );
+    let dim = mixed.router.project.cols();
+    let x: Vec<f32> = (0..3 * dim).map(|_| rng.random_range(-1.0..1.0)).collect();
+    let x = GPU.upload(&x).unwrap();
+    let ones = KERNELS.ones(3).unwrap();
+    let (shared, x) = (shared_of(&mixed), Tokens::Floats(&x));
+    let alone = shared.apply_on_gpu(&KERNELS, x, &ones.slice(..3)).unwrap();
+    let together = shared.alone_on_gpu(&KERNELS, x).unwrap();
+    assert_eq!(bits(&together), bits(&alone), "mixed types");
 }
 
 /// An expert on the GPU gives the outputs it gives through the host, up to the rounding of `exp`.

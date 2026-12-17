@@ -231,7 +231,7 @@ fn launches(pieces: &[Piece], most_rows: usize) -> Vec<Launch> {
 
 impl Gpu {
     /// The kernels that give `sums` of matrices of `kind` with `rows` rows of `cols` columns.
-    fn spread_for(
+    pub(super) fn spread_for(
         &self,
         sums: Sums,
         kind: WeightType,

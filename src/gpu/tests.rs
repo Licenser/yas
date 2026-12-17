@@ -479,14 +479,16 @@ proptest! {
     // Each case starts kernels on the GPU.
     #![proptest_config(ProptestConfig::with_cases(16))]
 
-    /// Matrices multiplied in one launch, each with its own rounded row, give each the floats it
-    /// gives its token alone, whatever their count, type and shape: a block runs the single-token
-    /// kernel on its own matrix and row, so a matrix's sums never depend on the others.
+    /// Matrices multiplied together, each with its own rounded row, give each the floats it gives
+    /// its token alone, whatever their count, types and shape: a block runs the single-token kernel
+    /// on its own matrix and row, so a matrix's sums never depend on the others.
     #[test]
     fn single_tokens_multiplied_together_are_each_matrixs_own(
         architecture in architecture(),
-        kind in int8_kind(),
-        count in 1..=MOST_MATRICES,
+        kinds in prop_oneof![
+            (int8_kind(), 1..=2 * MOST_MATRICES + 1).prop_map(|(kind, count)| vec![kind; count]),
+            proptest::collection::vec(int8_kind(), 1..=MOST_MATRICES),
+        ],
         rows in 1..40_usize,
         // A lane takes 64 columns a step, 2048 a warp.
         cols in (1..10_usize).prop_map(|steps| steps * 256),
@@ -494,10 +496,13 @@ proptest! {
     ) {
         let gpu = gpu_of(architecture);
         let mut rng = StdRng::seed_from_u64(seed);
+        let count = kinds.len();
         let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
-        let bytes: Vec<Vec<u8>> = (0..count).map(|_| drawn(kind, rows, cols, &mut rng)).collect();
-        let on: Vec<GpuMatrix> = (bytes.iter())
-            .map(|bytes| gpu.matrix(&Matrix::new(kind, &dims, bytes).unwrap()).unwrap())
+        let on: Vec<GpuMatrix> = (kinds.iter())
+            .map(|&kind| {
+                let bytes = drawn(kind, rows, cols, &mut rng);
+                gpu.matrix(&Matrix::new(kind, &dims, &bytes).unwrap()).unwrap()
+            })
             .collect();
         let on: Vec<&GpuMatrix> = on.iter().collect();
         let tokens: Vec<f32> = (0..count * cols).map(|_| rng.random_range(-1.0..1.0)).collect();
@@ -816,10 +821,10 @@ proptest! {
     }
 }
 
-/// One launch takes single tokens for up to [`MOST_MATRICES`] matrices of one type and shape that
-/// the GPU multiplies in int8.
+/// Single tokens multiply together with any number of matrices of one shape that the GPU multiplies
+/// in int8; a few tokens with as many as a launch takes, of one type.
 #[test]
-fn single_tokens_multiply_together_with_matrices_of_one_int8_type_and_shape() {
+fn tokens_multiply_together_with_int8_matrices_of_one_shape() {
     let mut rng = StdRng::seed_from_u64(16);
     let mut matrix = |kind, rows: usize, cols: usize| {
         let bytes = drawn(kind, rows, cols, &mut rng);
@@ -830,12 +835,15 @@ fn single_tokens_multiply_together_with_matrices_of_one_int8_type_and_shape() {
     let q8 = matrix(GgmlType::Q8_0, 4, 256);
     let taller = matrix(GgmlType::Q8_0, 5, 256);
     let narrower = matrix(GgmlType::Q8_0, 4, 96);
-    let q6 = matrix(GgmlType::Q6_K, 4, 256);
+    let iq3 = matrix(GgmlType::IQ3_S, 4, 256);
     let float = matrix(GgmlType::BF16, 4, 256);
-    assert!(GPU.multiplies_singles(&[&q8; MOST_MATRICES]));
-    assert!(!GPU.multiplies_singles(&[&q8; MOST_MATRICES + 1]));
+    assert!(GPU.multiplies_singles(&[&q8; 2 * MOST_MATRICES]));
+    assert!(GPU.multiplies_singles(&[&q8, &iq3]));
+    assert!(GPU.multiplies_few(&[&iq3; MOST_MATRICES], 3));
+    assert!(!GPU.multiplies_few(&[&iq3; MOST_MATRICES + 1], 3));
+    assert!(!GPU.multiplies_few(&[&q8, &iq3], 3));
+    assert!(!GPU.multiplies_few(&[&iq3], FEW_TOKENS + 1));
     assert!(!GPU.multiplies_singles(&[]));
-    assert!(!GPU.multiplies_singles(&[&q8, &q6]));
     assert!(!GPU.multiplies_singles(&[&q8, &taller]));
     assert!(!GPU.multiplies_singles(&[&narrower]));
     assert!(!GPU.multiplies_singles(&[&float]));
