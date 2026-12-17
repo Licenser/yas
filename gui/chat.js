@@ -1,4 +1,5 @@
 // The chat: sends the conversation and shows each answer as the server writes it.
+import { html } from "./charts.js";
 import { loaded } from "./loading.js";
 import { KEY, Refused, Server } from "./server.js";
 
@@ -102,11 +103,11 @@ async function draw(answer, { thinking, thought, text }) {
     if (!shown && answer.content) thinking.open = false;
     if (shown !== answer.content) {
       const content = answer.content;
-      const html = await server.html(content).catch(() => null);
+      const translated = await server.html(content).catch(() => null);
       following(() => {
-        text.classList.toggle("answer--plain", html === null);
-        if (html === null) text.textContent = content;
-        else text.innerHTML = html;
+        text.classList.toggle("answer--plain", translated === null);
+        if (translated === null) text.textContent = content;
+        else text.innerHTML = translated;
       });
       shown = content;
     }
@@ -114,30 +115,36 @@ async function draw(answer, { thinking, thought, text }) {
   }
 }
 
-// What an answer took and how it ended, for the line under it.
+// What an answer took and how it ended, for the line under it: each figure with its name in front
+// and what it counts behind it.
 function figures(usage, timings, finish) {
   const count = (tokens) => tokens.toLocaleString("en");
   const parts = [];
+  const figure = (name, value, unit) => {
+    const part = html("span", "figure", `${name} `);
+    part.append(html("strong", "figure__value", value), ` ${unit}`);
+    parts.push(part);
+  };
   const pace = (name, speed) => {
     if (speed === undefined) return;
-    const rate = speed.toLocaleString("en", { maximumFractionDigits: speed < 100 ? 1 : 0 });
-    parts.push(`${name} ${rate} tok/s`);
+    const digits = { maximumFractionDigits: speed < 100 ? 1 : 0 };
+    figure(name, speed.toLocaleString("en", digits), "tok/s");
   };
   if (usage) {
     const kept = usage.prompt_tokens_details?.cached_tokens ?? 0;
-    parts.push(`${count(usage.prompt_tokens)} prompt tokens, ${count(kept)} of them kept`);
-    pace("prefill", timings?.prompt_per_second);
-    parts.push(`${count(usage.completion_tokens)} tokens written`);
     pace("decode", timings?.predicted_per_second);
+    pace("prefill", timings?.prompt_per_second);
+    figure("answer", count(usage.completion_tokens), "tokens");
+    figure("prompt", count(usage.prompt_tokens), `tokens, ${count(kept)} kept`);
   }
-  if (finish === "length") parts.push("cut at the token limit");
-  else if (finish && finish !== "stop") parts.push(finish);
-  return parts.join(" · ");
+  const ended = finish === "length" ? "cut at the token limit" : finish;
+  if (ended && ended !== "stop") parts.push(html("span", "figure figure--ended", ended));
+  return parts;
 }
 
 function grow() {
   entry.style.height = "auto";
-  entry.style.height = `${entry.scrollHeight + 2}px`;
+  entry.style.height = `${entry.scrollHeight}px`;
 }
 
 function busy(on) {
@@ -154,6 +161,7 @@ async function ask() {
   const asked = add("user");
   asked.text.textContent = content;
   const answered = add("assistant");
+  answered.message.classList.add("message--live");
   list.scrollTop = list.scrollHeight;
   entry.value = "";
   grow();
@@ -180,12 +188,13 @@ async function ask() {
   }
   answer.whole = true;
   await drawing;
+  answered.message.classList.remove("message--live");
   end = null;
   busy(false);
 
   if (answer.content) {
     talk.push({ role: "assistant", content: answer.content });
-    answered.meta.textContent = figures(usage, timings, finish);
+    following(() => answered.meta.replaceChildren(...figures(usage, timings, finish)));
   } else {
     // An unanswered message goes back to the entry, so the conversation holds what was answered.
     talk.pop();
