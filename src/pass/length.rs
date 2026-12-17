@@ -5,7 +5,11 @@
 mod tests;
 
 use crate::experts::limits::PREFETCH_TOKENS;
-use crate::gpu::Bytes;
+use crate::experts::places::Places;
+use crate::gpu::{Bytes, Gpu, GpuError};
+use crate::sequence::{Parts, Sequence};
+use crate::tokens::Position;
+use std::ops::Range;
 
 /// GPU memory a pass takes besides its tokens' buffers: the pool's chunks they leave part-used,
 /// small buffers, and the streamed experts' copies in flight.
@@ -47,6 +51,13 @@ where
     /// What a pass and the sequence have together.
     pub fn room(&self) -> Bytes {
         self.room
+    }
+
+    /// The lengths in the `free` bytes that loading the model left on the GPU; as much as the slack
+    /// covers may lack of the room asked for.
+    pub fn within(mut self, free: Bytes) -> Self {
+        self.room = self.room.clamp(free, Bytes(free.0 + SLACK.0));
+        self
     }
 
     /// The bytes a pass of `tokens` takes beside what its sequence keeps.
@@ -117,6 +128,46 @@ where
     /// The most tokens a sequence holds, at most `most`.
     pub fn context(&self, most: usize) -> usize {
         largest(most, |tokens| tokens == 0 || self.fits(tokens - 1, 1))
+    }
+
+    /// What the sequences on `gpu` leave free of the room beside a pass of fewer than
+    /// [`PREFETCH_TOKENS`] tokens, while `sequence` grows to `beside` tokens.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot tell.
+    pub fn free_beside<S: Parts>(
+        &self,
+        gpu: &Gpu,
+        sequence: &mut Sequence<S>,
+        beside: usize,
+    ) -> Result<Bytes, GpuError> {
+        let reads = sequence.next()..Position::after(beside);
+        let needs = sequence.needs(&reads, self.pass_bytes(PREFETCH_TOKENS - 1), true);
+        let free = Bytes(gpu.available()?.0.saturating_sub(needs.0));
+        Ok(free.min(self.unused(beside)))
+    }
+
+    /// The memory `gpu` lacks for `sequence` to read the positions `reads`, its next pass one of
+    /// `next` tokens, once `places` gave back what they were lent.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot tell, or work queued on it before failed.
+    pub fn lacks<S: Parts>(
+        &self,
+        (gpu, places): (&Gpu, &Places),
+        sequence: &mut Sequence<S>,
+        reads: &Range<Position>,
+        next: usize,
+    ) -> Result<Bytes, GpuError> {
+        let again = reads.start.0 as usize + next < reads.end.0 as usize;
+        let needs = sequence.needs(reads, self.pass_bytes(next), again);
+        if gpu.lacks(needs)? == Bytes(0) {
+            return Ok(Bytes(0));
+        }
+        places.make_room(0, usize::MAX)?;
+        gpu.lacks(needs)
     }
 }
 

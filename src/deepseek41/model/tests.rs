@@ -1,6 +1,7 @@
-use super::{MARKS, Model, PREFETCH_TOKENS, Rows, Sequence, Taps, reaching};
+use super::{MARKS, Model, Rows, Sequence, Taps, lengths, reaching};
 use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::{Reference, assert_close};
+use crate::experts::limits::PREFETCH_TOKENS;
 use crate::experts::places::{Places, Settings};
 use crate::experts::profile::Profile;
 use crate::experts::{DECODED, Picks, PlaceId, STEP_TOKENS};
@@ -272,7 +273,7 @@ fn a_sequence_hands_out_the_keys_a_layer_reads() {
         // Layer 6 reads the keys layer 4 compresses.
         for (layer, source, picks) in [(2, 2, &picks[0]), (4, 4, &picks[1]), (6, 4, &picks[2])] {
             let picks = &picks[TOKENS - 1];
-            let keys = host.context(&sequence, layer, picks);
+            let keys = host.keys_read(&sequence, layer, picks);
             assert_eq!(
                 keys.len(),
                 (window + picks.len()) * head_dim,
@@ -285,7 +286,7 @@ fn a_sequence_hands_out_the_keys_a_layer_reads() {
             let named = format!("layer {layer} compressed keys");
             assert_close(&keys[window * head_dim..], &want, 1e-5, &named);
             let named = format!("layer {layer} on the GPU");
-            assert_close(&model.context(&held, layer, picks), &keys, 1e-5, &named);
+            assert_close(&model.keys_read(&held, layer, picks), &keys, 1e-5, &named);
         }
     }
 }
@@ -729,11 +730,15 @@ fn room_for(config: &Config, experts: usize) -> Bytes {
     Bytes(expert_bytes(config) * experts + expert_bytes(config) / 2)
 }
 
-/// The tiny model among `gpus` from `settings`, its passes of up to `pass` tokens.
+/// The tiny model among `gpus` from `settings`, its passes of up to `pass` tokens in the room that
+/// they ask for, as on a GPU whose other memory the experts take.
 fn among<'a>(tiny: &'a Reference, gpus: &'a [Own], pass: usize, settings: Settings) -> Model<'a> {
     let places = Places::new(gpus.iter().map(|own| &**own), settings).unwrap();
     let pass = TokenCount(u32::try_from(pass).unwrap());
-    Model::load_among(tiny.gguf(), tiny.config(), pass, places).unwrap()
+    let mut model = Model::load_among(tiny.gguf(), tiny.config(), pass, places).unwrap();
+    let room = lengths(&model.config, model.pass).room();
+    model.on_gpu.as_mut().unwrap().room = room;
+    model
 }
 
 /// How many experts lie in each of `places` places.

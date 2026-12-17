@@ -11,7 +11,7 @@ use crate::deepseek41::engram::Engram;
 use crate::deepseek41::hyper::{HyperConnection, Mix, Step, collapse, expand_and_collapse};
 use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Kernels, PART_KEYS, PARTS_BYTES};
 use crate::deepseek41::load::{LoadError, Loader, Sublayer, mixes_for_sublayers};
-use crate::experts::limits::{LENT_AHEAD, PREFETCH_TOKENS, STEP_TOKENS};
+use crate::experts::limits::{LENT_AHEAD, STEP_TOKENS};
 use crate::experts::placement::{Cut, plan_dense};
 use crate::experts::places::{Blocks, Held, Lending, Places, Settings};
 use crate::experts::profile::Profile;
@@ -64,11 +64,13 @@ struct OnGpu<'a> {
     eps: f32,
     /// Per block, its work up to its routes for a pass of a few tokens, captured.
     graphs: Mutex<Vec<Graph>>,
+    /// What passes and sequences have of the GPU's memory together.
+    room: Bytes,
 }
 
 impl<'a> OnGpu<'a> {
-    /// What `blocks` run with on the GPU of `kernels`: their norms and the head's `norm` copied to
-    /// it.
+    /// What `blocks` run with on the GPU of `kernels`, which holds their weights: their norms and the
+    /// head's `norm` copied to it, and the memory left there.
     fn new(
         kernels: Kernels<'a>,
         blocks: &[Block],
@@ -89,6 +91,7 @@ impl<'a> OnGpu<'a> {
             norm: gpu.upload(norm)?,
             eps,
             graphs: Mutex::new(blocks.iter().map(|_| Graph::default()).collect()),
+            room: gpu.available()?,
         })
     }
 }
@@ -319,15 +322,6 @@ fn lengths(
 /// The most tokens a pass through the model's blocks takes, as the server runs it.
 pub const PASS: TokenCount = TokenCount(8192);
 
-/// The most tokens a sequence of the model `config` describes holds when it runs on a GPU, passes
-/// taking at most `pass`: the model's context, or fewer where the GPU keeps room for the keys of
-/// fewer beside a pass of one.
-#[must_use]
-pub fn gpu_context(config: &Config, pass: TokenCount) -> TokenCount {
-    let most = lengths(config, pass.0 as usize).context(config.context);
-    TokenCount(u32::try_from(most).unwrap_or(u32::MAX))
-}
-
 /// One layer: the engram's lookup where the layer has one, then attention and the experts, each
 /// between hyper-connections.
 #[derive(Debug)]
@@ -524,10 +518,6 @@ impl<'a> Model<'a> {
     }
 
     /// A sequence that holds no tokens yet.
-    ///
-    /// # Panics
-    ///
-    /// When the context is longer than positions count.
     #[must_use]
     pub fn sequence(&self) -> Sequence {
         let heads = self.blocks.first().map(|block| block.attention.heads());
@@ -537,8 +527,16 @@ impl<'a> Model<'a> {
             memory: Memory::new(&self.config, halves),
             lookback: Lookback::default(),
         };
-        let most = u32::try_from(self.config.context).expect("positions fit in u32");
-        Sequence::new(held, TokenCount(most))
+        Sequence::new(held, self.context())
+    }
+
+    /// The most tokens a sequence holds, prompt and answer together: the model's context, or as many
+    /// as the GPU that runs the blocks has room for the keys of beside a pass of one.
+    #[must_use]
+    pub fn context(&self) -> TokenCount {
+        let most = self.config.context;
+        let most = self.lengths().map_or(most, |lengths| lengths.context(most));
+        TokenCount::of(most)
     }
 
     /// Takes `sequence` back to `to` inside its last pass, as [`sequence::Sequence::cut`] does, and
@@ -564,14 +562,14 @@ impl<'a> Model<'a> {
     ///
     /// [`GpuError::Driver`] when the GPU cannot hold or take it.
     pub fn restore(&self, saved: Saved) -> Result<Sequence, GpuError> {
-        self.places.make_room(0, saved.next().0 as usize)?;
         let mut sequence = self.sequence();
+        self.lacks(&mut sequence, &(saved.next()..saved.next()))?;
         sequence.load(self.gpu(), saved)?;
         Ok(sequence)
     }
 
-    /// GPU memory lacking for `sequence` to read the positions `reads`, none on the host: copies in
-    /// memory that the passes lent go where they need it, then the GPU is asked.
+    /// GPU memory lacking for `sequence` to read the positions `reads`, none on the host, once the
+    /// experts gave back what they were lent of it.
     ///
     /// # Errors
     ///
@@ -581,21 +579,12 @@ impl<'a> Model<'a> {
         sequence: &mut Sequence,
         reads: &Range<Position>,
     ) -> Result<Bytes, GpuError> {
-        let Some(on_gpu) = &self.on_gpu else {
+        let Some((gpu, lengths)) = self.gpu().zip(self.lengths()) else {
             return Ok(Bytes(0));
         };
         let left = (reads.end.0 - reads.start.0) as usize;
-        let pass = if left == 0 {
-            0
-        } else {
-            self.next_pass(reads.start, left)
-        };
-        let takes = self.lengths().pass_bytes(pass);
-        let needs = sequence.needs(reads, takes, pass < left);
-        if needs > Bytes(0) {
-            self.places.make_room(pass, reads.end.0 as usize)?;
-        }
-        on_gpu.kernels.gpu.lacks(needs)
+        let next = lengths.even(reads.start.0 as usize, left);
+        lengths.lacks((gpu, &self.places), sequence, reads, next)
     }
 
     /// The GPU that runs the blocks, when one does.
@@ -603,17 +592,17 @@ impl<'a> Model<'a> {
         self.on_gpu.as_ref().map(|on_gpu| on_gpu.kernels.gpu)
     }
 
-    /// How long its passes are on the GPU that runs the blocks.
-    fn lengths(&self) -> Lengths<impl Fn(usize) -> Bytes, impl Fn(usize) -> Bytes> {
-        lengths(&self.config, self.pass)
+    /// How long its passes are on the GPU that runs the blocks, when one does.
+    fn lengths(&self) -> Option<Lengths<impl Fn(usize) -> Bytes, impl Fn(usize) -> Bytes>> {
+        let on_gpu = self.on_gpu.as_ref()?;
+        Some(lengths(&self.config, self.pass).within(on_gpu.room))
     }
 
     /// The tokens of a sequence's next pass, from position `next` with `left` to feed: on a GPU,
     /// an even share among the fewest passes that fit beside the keys they leave.
     fn next_pass(&self, next: Position, left: usize) -> usize {
-        let held = next.0 as usize;
-        let tokens = match self.on_gpu {
-            Some(_) => self.lengths().even(held, left),
+        let tokens = match self.lengths() {
+            Some(lengths) => lengths.even(next.0 as usize, left),
             None => self.pass.min(left),
         };
         assert!(tokens > 0, "the sequence fits the model's context");
@@ -686,29 +675,14 @@ impl<'a> Model<'a> {
         if tokens.len() > UNTRACKED_TOKENS {
             gpu.free_spare();
         }
+        let lengths = self.lengths().expect("the GPU's lengths");
         let lending = Lending {
             holds: sequence.next().0 as usize,
-            unused: &mut |beside| self.unused_beside(gpu, sequence, beside),
+            unused: &mut |beside| lengths.free_beside(gpu, sequence, beside),
         };
         let held = (self.places).pass(Some(gpu), self.rows(), tokens.len(), Some(lending))?;
         sequence.begin(Some(gpu), tokens, rows == Rows::Each)?;
         Ok(held)
-    }
-
-    /// What `sequence` and the others on `gpu` leave unused of the room for long passes, while it
-    /// holds up to `beside` tokens.
-    fn unused_beside(
-        &self,
-        gpu: &Gpu,
-        sequence: &mut Sequence,
-        beside: usize,
-    ) -> Result<Bytes, GpuError> {
-        let to = Position::after(beside);
-        let lengths = self.lengths();
-        let short = lengths.pass_bytes(PREFETCH_TOKENS - 1);
-        let needs = sequence.needs(&(sequence.next()..to), short, true);
-        let left = Bytes(gpu.available()?.0.saturating_sub(needs.0));
-        Ok(lengths.unused(beside).min(left))
     }
 
     /// [`Model::run`] with the streams on the GPU of `on_gpu`.
@@ -908,7 +882,7 @@ impl<'a> Model<'a> {
     /// # Panics
     ///
     /// When `tokens` is empty, a token is outside the vocabulary, `sequence` is not of this model,
-    /// or the tokens take it past [`gpu_context`] on a GPU.
+    /// or the tokens take it past [`Model::context`].
     pub fn forward(&self, tokens: &[TokenId], sequence: &mut Sequence) -> Vec<f32> {
         (self.forward_tapped(tokens, sequence, Rows::Last, Taps::default())).logits
     }
@@ -998,7 +972,7 @@ impl<'a> Model<'a> {
     /// When `sequence` holds no token or is not of this model, the model lacks `layer`, a pick is
     /// past the compressed keys, or the GPU cannot hand the keys over.
     #[must_use]
-    pub fn context(&self, sequence: &Sequence, layer: usize, picks: &[usize]) -> Vec<f32> {
+    pub fn keys_read(&self, sequence: &Sequence, layer: usize, picks: &[usize]) -> Vec<f32> {
         let block = (self.blocks.iter().find(|block| block.layer == layer)).expect("the layer");
         let last = Position(sequence.next().0.checked_sub(1).expect("a token held"));
         let memory = &sequence.parts().memory;

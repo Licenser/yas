@@ -838,7 +838,7 @@ impl<'a> Drafter<'a> {
             }
         }
         let contexts: Vec<Vec<f32>> = (self.settings.targets.iter().zip(&handed.picks))
-            .map(|(layer, picks)| model.context(sequence, *layer, picks))
+            .map(|(layer, picks)| model.keys_read(sequence, *layer, picks))
             .collect();
         let keys: Vec<Vec<&[f32]>> = (contexts.iter())
             .map(|context| context.chunks_exact(head_dim).collect())

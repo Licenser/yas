@@ -7,6 +7,9 @@ use crate::experts::profile::Profile;
 use crate::experts::{ExpertId, Moe, Owner, PlaceId, STEP_TOKENS};
 use crate::gguf::{GgmlType, Gguf};
 use crate::gpu::{Bytes, Gpu, Slot};
+use crate::pass::length::Lengths;
+use crate::sequence::fixture::only;
+use crate::tokens::Position;
 use crate::weights::plan::Plan;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -182,6 +185,22 @@ fn hot_experts_move_forward_and_push_others_one_place_back() {
     }
 }
 
+/// Runs a short pass of `laid` on `gpu` beside a conversation that leaves `unused` bytes of it.
+fn lend(laid: &Laid, gpu: &Gpu, unused: Bytes) {
+    let lending = Lending {
+        holds: 0,
+        unused: &mut |_| Ok(unused),
+    };
+    let held = laid.places.pass(Some(gpu), 0..1, 2, Some(lending));
+    held.unwrap().end().unwrap();
+}
+
+/// How many experts of `laid` lie on the first card.
+fn on_first(laid: &Laid) -> usize {
+    let places = laid.places.places().swap_remove(0);
+    places.iter().filter(|&&place| place == PlaceId(0)).count()
+}
+
 /// On each architecture, a long pass gives the host's outputs, its experts in the slots of one card
 /// or of two, or copied over; between long passes the hottest of the others fill the memory they are
 /// copied into and what a short conversation leaves, and taking either back keeps every heat.
@@ -202,55 +221,49 @@ fn memory_lent_to_experts_is_taken_back_and_their_heats_stay() {
     for cards in cards() {
         for count in [1, 2] {
             let laid = loaded(file, cards.into_iter().take(count), 2, None);
-            let here = |laid: &Laid| {
-                let places = laid.places.places().swap_remove(0);
-                places.iter().filter(|&&place| place == PlaceId(0)).count()
-            };
             let heats = |laid: &Laid| -> Vec<Owner> { laid.places.state().heats.hottest() };
             assert_near(&laid.run(&long), &long_out, "a long pass");
-            assert_eq!(here(&laid), 2, "the slots' experts");
-            let filled = laid
-                .places
-                .pass(
-                    Some(cards[0]),
-                    0..1,
-                    2,
-                    Some(Lending {
-                        holds: 0,
-                        unused: &mut |_| Ok(lent),
-                    }),
-                )
-                .unwrap();
-            filled.end().unwrap();
-            assert!(here(&laid) > 4, "copies of the hottest fill the memory");
+            assert_eq!(on_first(&laid), 2, "the slots' experts");
+            lend(&laid, cards[0], lent);
+            assert!(on_first(&laid) > 4, "copies of the hottest fill the memory");
             wait_for_copies(cards[0]);
             assert_near(&laid.run(&short), &short_out, "a step from the copies");
             let order = heats(&laid);
             laid.places.make_room(0, usize::MAX).unwrap();
-            assert_eq!(here(&laid), 2, "the slots' experts stay");
+            assert_eq!(on_first(&laid), 2, "the slots' experts stay");
             assert_eq!(heats(&laid), order, "the heats stay");
             assert_near(&laid.run(&short), &short_out, "a step without them");
-            let filled = laid
-                .places
-                .pass(
-                    Some(cards[0]),
-                    0..1,
-                    2,
-                    Some(Lending {
-                        holds: 0,
-                        unused: &mut |_| Ok(Bytes(usize::MAX)),
-                    }),
-                )
-                .unwrap();
-            filled.end().unwrap();
+            lend(&laid, cards[0], Bytes(usize::MAX));
             let more = if count == 1 { EXPERTS } else { 5 };
             assert!(
-                here(&laid) >= more,
+                on_first(&laid) >= more,
                 "as much is lent as the copies of all need"
             );
             assert_near(&laid.run(&long), &long_out, "a long pass over the copies");
             assert_none_lost(&laid);
         }
+    }
+}
+
+/// A sequence whose next pass fits the memory left on a card leaves the experts what they were lent,
+/// and one whose pass does not gets all of it back.
+#[test]
+fn a_sequence_that_lacks_memory_gets_back_what_experts_were_lent() {
+    let file = layer(56);
+    for [gpu, _] in cards() {
+        let laid = loaded(file, [gpu], 2, None);
+        lend(&laid, gpu, Bytes(usize::MAX));
+        assert_eq!(on_first(&laid), EXPERTS);
+        let lacks = |pass: Bytes| {
+            let lengths = Lengths::new(1, 1, |_| pass, |_| Bytes(0));
+            let (mut sequence, reads) = (only((), |(), _, _| Ok(())), Position(0)..Position(1));
+            let lacks = lengths.lacks((gpu, &laid.places), &mut sequence, &reads, 1);
+            lacks.unwrap() > Bytes(0)
+        };
+        assert!(!lacks(Bytes(0)));
+        assert_eq!(on_first(&laid), EXPERTS, "copies beside a pass that fits");
+        assert!(lacks(Bytes(1 << 50)));
+        assert_eq!(on_first(&laid), 2, "the slots' experts stay");
     }
 }
 

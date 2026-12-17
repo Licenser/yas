@@ -11,6 +11,14 @@ use std::ops::Add;
 #[repr(transparent)]
 pub struct TokenCount(pub u32);
 
+impl TokenCount {
+    /// `tokens` tokens, or the most it counts where they are more.
+    #[must_use]
+    pub fn of(tokens: usize) -> Self {
+        Self(u32::try_from(tokens).unwrap_or(u32::MAX))
+    }
+}
+
 impl Add for TokenCount {
     type Output = Self;
 

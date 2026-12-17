@@ -1,4 +1,4 @@
-use super::Lengths;
+use super::{Lengths, SLACK};
 use crate::experts::limits::PREFETCH_TOKENS;
 use crate::gpu::Bytes;
 use proptest::prelude::*;
@@ -96,6 +96,21 @@ proptest! {
         prop_assert_eq!(lengths.longest(held - 1, 1), 1);
         prop_assert_eq!(lengths.longest(held, 1), 0);
         prop_assert_eq!(lengths.context(LEAST), LEAST);
+    }
+
+    /// Passes and sequences have what the load left free, and at most the slack more where that is less
+    /// than they asked for.
+    #[test]
+    fn passes_have_what_the_load_left(
+        costs in costs(),
+        most in 1_usize..20_000,
+        free in 0_usize..1 << 31,
+    ) {
+        let lengths = lengths(most, costs);
+        let (asked, room) = (lengths.room().0, lengths.within(Bytes(free)).room().0);
+        prop_assert!(room >= free && room <= free + SLACK.0);
+        prop_assert!(room == free || room <= asked);
+        prop_assert!(room >= asked.min(free + SLACK.0));
     }
 
     /// Even passes cost no pass and leave no smaller rest: they read every token in as few passes

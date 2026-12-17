@@ -11,7 +11,7 @@ use crate::deepseek41;
 use crate::experts::places::Places;
 use crate::gpu::{Bytes, GpuError};
 use crate::qwen4;
-use crate::tokens::{Position, TokenId};
+use crate::tokens::{Position, TokenCount, TokenId};
 pub use drafting::{Drafting, SavedDrafting};
 use std::ops::Range;
 
@@ -97,6 +97,15 @@ impl<'a> Model<'a> {
         match self {
             Self::DeepSeek(model) => Sequence::DeepSeek(Box::new(model.sequence())),
             Self::Qwen4(model) => Sequence::Qwen4(Box::new(model.sequence())),
+        }
+    }
+
+    /// The most tokens a sequence holds, prompt and answer together.
+    #[must_use]
+    pub fn context(&self) -> TokenCount {
+        match self {
+            Self::DeepSeek(model) => model.context(),
+            Self::Qwen4(model) => model.context(),
         }
     }
 

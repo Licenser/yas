@@ -6,8 +6,8 @@ mod tests;
 use super::Model;
 use super::asked::{Answer, Answers, Asked, DraftSource, Drafts, Unjudged};
 use crate::deepseek41;
+use crate::deepseek41::model::PASS;
 use crate::deepseek41::model::draft::{DraftSettings, Drafter, vocabulary};
-use crate::deepseek41::model::{PASS, gpu_context};
 use crate::drafting::Breaker;
 use crate::engine::{Holding, Learned, LearnedError};
 use crate::experts::PlaceId;
@@ -191,22 +191,21 @@ impl Architecture {
         })
     }
 
-    /// The most tokens a conversation holds, as the model's settings tell before it is loaded.
+    /// The most tokens a conversation of the model holds, however much memory there is.
     fn context(&self) -> TokenCount {
         match self {
-            Self::DeepSeek(config) => gpu_context(config, PASS),
+            Self::DeepSeek(config) => TokenCount::of(config.context),
             Self::Qwen4(config) => config.context_tokens(),
         }
     }
 
-    /// Loads the model in `gguf` and what is `drafting` for it, the experts of both among `places`;
-    /// gives the most tokens a conversation holds beside the weights too.
+    /// Loads the model in `gguf` and what is `drafting` for it, the experts of both among `places`.
     fn load<'a>(
         &self,
         gguf: &'a Gguf,
         drafting: Drafting<'a>,
         places: Arc<Places<'a>>,
-    ) -> Result<(Model<'a>, Option<Drafter<'a>>, TokenCount), LoadError> {
+    ) -> Result<(Model<'a>, Option<Drafter<'a>>), LoadError> {
         match self {
             Self::DeepSeek(config) => {
                 // The drafter loads first, so the model places the experts of both in the room it
@@ -220,13 +219,12 @@ impl Architecture {
                 let model =
                     deepseek41::model::Model::load_among(gguf, config.clone(), PASS, places);
                 let model = model.map_err(|err| LoadError::weights("model", gguf, err))?;
-                Ok((Model::DeepSeek(Box::new(model)), drafter, self.context()))
+                Ok((Model::DeepSeek(Box::new(model)), drafter))
             }
             Self::Qwen4(_) => {
                 let model = qwen4::model::Model::load_among(gguf, drafting.own, places)
                     .map_err(|err| LoadError::weights("model", gguf, err))?;
-                let context = self.context().min(model.context());
-                Ok((Model::Qwen4(Box::new(model)), None, context))
+                Ok((Model::Qwen4(Box::new(model)), None))
             }
         }
     }
@@ -339,7 +337,7 @@ impl Opened {
         self.gguf.metadata()
     }
 
-    /// The most tokens a conversation holds, as the model's settings tell before it is loaded.
+    /// The most tokens a conversation of the model holds, however much memory there is.
     #[must_use]
     pub fn context(&self) -> TokenCount {
         self.architecture.context()
@@ -384,11 +382,11 @@ impl Opened {
             ..Settings::default()
         };
         let places = Places::new(cards, settings)?;
-        let (model, drafter, context) = self.architecture.load(&self.gguf, drafting, places)?;
+        let (model, drafter) = self.architecture.load(&self.gguf, drafting, places)?;
         self.tell_unused(&model);
         let files = iter::once(&self.gguf).chain(&self.drafter);
         let holding = Holding {
-            context,
+            context: model.context(),
             slots: self.asked.slots,
             saved: self.asked.cache_ram,
             files: Bytes(files.map(|file| file.read_in_place().0).sum()),
