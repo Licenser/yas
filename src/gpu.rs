@@ -3774,6 +3774,49 @@ impl GpuMatrix {
         })
     }
 
+    /// Queues on `gpu` the products of up to [`FEW_TOKENS`] tokens' int8 rows in `rounded` with
+    /// every row, into `out` a token's outputs after another's.
+    fn few_in_int8(
+        &self,
+        gpu: &Gpu,
+        kernels: &Int8Kernels,
+        rounded: &CudaSlice<u8>,
+        out: &mut CudaSlice<f32>,
+        tokens: usize,
+    ) -> Result<(), GpuError> {
+        let block_rows = single_int8_rows(self.kind);
+        let ((name, function), blocks) = if tokens == 1 {
+            let blocks = single_blocks(self.kind, self.rows(), self.cols());
+            (&kernels.single, blocks)
+        } else {
+            (&kernels.few, self.rows.unsigned_abs().div_ceil(block_rows))
+        };
+        let config = LaunchConfig {
+            grid_dim: (blocks, 1, 1),
+            block_dim: (block_rows * 32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let bytes = self.bytes();
+        let count = i32::try_from(tokens).expect("a few tokens fit in i32");
+        let mut launch = gpu.stream.launch_builder(function);
+        launch
+            .arg(&bytes)
+            .arg(rounded)
+            .arg(out)
+            .arg(&self.rows)
+            .arg(&self.cols);
+        if tokens != 1 {
+            launch.arg(&count);
+        }
+        gpu.timed(name, self.at.len(), || {
+            // SAFETY: the kernel reads `rows` rows of `cols` values of the matrix's type from
+            // `bytes`, `tokens` int8 rows from `rounded`, and writes `tokens` × `rows` floats to
+            // `out`, which are the sizes of the buffers given.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })
+    }
+
     /// Queues on `gpu` the rounding of `x`'s tokens to int8, unless `given` holds them, and
     /// their products on the tensor cores with every row, into `out` a token's outputs after
     /// another's.
@@ -3798,55 +3841,10 @@ impl GpuMatrix {
             (None, Some(ours)) => ours,
             (None, None) => unreachable!("rows given or rounded"),
         };
-        let bytes = self.bytes();
-        if tokens == 1 {
-            let (name, function) = &kernels.single;
-            let block_rows = single_int8_rows(self.kind);
-            let config = LaunchConfig {
-                grid_dim: (single_blocks(self.kind, rows, cols), 1, 1),
-                block_dim: (block_rows * 32, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            let mut launch = gpu.stream.launch_builder(function);
-            launch
-                .arg(&bytes)
-                .arg(rounded)
-                .arg(out)
-                .arg(&self.rows)
-                .arg(&self.cols);
-            return gpu.timed(name, self.at.len(), || {
-                // SAFETY: the kernel reads `rows` rows of `cols` values of the matrix's type from
-                // `bytes` and one int8 row from `rounded`, and writes `rows` floats to `out`, which
-                // are the sizes of the buffers given.
-                unsafe { launch.launch(config) }?;
-                Ok(())
-            });
-        }
         if tokens <= FEW_TOKENS {
-            let (name, function) = &kernels.few;
-            let block_rows = single_int8_rows(self.kind);
-            let config = LaunchConfig {
-                grid_dim: (self.rows.unsigned_abs().div_ceil(block_rows), 1, 1),
-                block_dim: (block_rows * 32, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            let tokens = i32::try_from(tokens).map_err(|_| too_large())?;
-            let mut launch = gpu.stream.launch_builder(function);
-            launch
-                .arg(&bytes)
-                .arg(rounded)
-                .arg(out)
-                .arg(&self.rows)
-                .arg(&self.cols)
-                .arg(&tokens);
-            return gpu.timed(name, self.at.len(), || {
-                // SAFETY: the kernel reads `rows` rows of `cols` values of the matrix's type from
-                // `bytes`, `tokens` int8 rows from `rounded`, and writes `tokens` × `rows` floats
-                // to `out`, which are the sizes of the buffers given.
-                unsafe { launch.launch(config) }?;
-                Ok(())
-            });
+            return self.few_in_int8(gpu, kernels, rounded, out, tokens);
         }
+        let bytes = self.bytes();
         let tiles = (kernels.tiles.as_ref()).expect("tile kernels for several tokens");
         let (tile, (name, function)) = if count <= INT8_NARROW {
             (INT8_NARROW, &tiles.narrow)
