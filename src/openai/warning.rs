@@ -7,7 +7,7 @@ mod tests;
 use super::{
     ChatCompletionRequest, Level, ReasoningBudget, ReasoningEffort, Thinking, TopLogprobs,
 };
-use crate::prompt::form::Start;
+use crate::prompt::form::Stage;
 use serde::de::{DeserializeOwned, Error, IgnoredAny};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -107,7 +107,7 @@ impl ChatCompletionRequest {
     /// What of the request has no effect on an answer that begins at `start`, by a model that tells
     /// `levels` of reasoning apart.
     #[must_use]
-    pub fn warnings(&self, levels: &[Level], start: Start) -> Vec<Warning> {
+    pub fn warnings(&self, levels: &[Level], start: Stage) -> Vec<Warning> {
         let warning = |param: &str, message: String| Warning {
             param: param.to_owned(),
             message,
@@ -120,7 +120,7 @@ impl ChatCompletionRequest {
             .filter(|top| self.scored().is_none() && *top != TopLogprobs::default())
             .map(|_| warning("top_logprobs", "it needs `logprobs` to be true".into()));
         let budget = (self.reasoning_budget_tokens.and_then(ReasoningBudget::get))
-            .filter(|_| start == Start::Text)
+            .filter(|_| start == Stage::Text)
             .map(|_| {
                 warning(
                     "reasoning_budget_tokens",
@@ -137,7 +137,7 @@ impl ChatCompletionRequest {
 
     /// The field that asks for reasoning or none where the answer begins at `start` otherwise, and
     /// why.
-    fn switch(&self, start: Start) -> Option<(&'static str, &'static str)> {
+    fn switch(&self, start: Stage) -> Option<(&'static str, &'static str)> {
         let switch = (self.chat_template_kwargs.as_ref()).and_then(|kwargs| kwargs.enable_thinking);
         let param = match (switch, self.reasoning_effort) {
             (Some(_), _) => "chat_template_kwargs.enable_thinking",
@@ -145,10 +145,10 @@ impl ChatCompletionRequest {
             (None, None) => return None,
         };
         match (self.thinking(), start) {
-            (Thinking::On, Start::Text) => {
+            (Thinking::On, Stage::Text) => {
                 Some((param, "the model's chat template opens no reasoning"))
             }
-            (Thinking::Off, Start::Reasoning) => Some((
+            (Thinking::Off, Stage::Reasoning) => Some((
                 param,
                 "the model's chat template opens its reasoning all the same",
             )),

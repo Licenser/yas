@@ -1,4 +1,4 @@
-use super::{Answer, Form, Marks, Start};
+use super::{Answer, Form, Marks, Stage};
 use crate::chat::ChatTemplate;
 use crate::gguf::Value;
 use crate::openai::{Message, Thinking};
@@ -37,7 +37,7 @@ fn started(
     tokenizer: &Tokenizer,
     messages: &[Message],
     thinking: Thinking,
-) -> Start {
+) -> Stage {
     let prompt = template.render(messages, &[], true, thinking).unwrap();
     form.start(&tokenizer.encode(&prompt).unwrap())
 }
@@ -60,8 +60,32 @@ fn deepseeks_form_is_read_from_its_template() {
     assert!(read.1.ends.iter().all(|end| *end == TOKENIZER.eos()));
     let messages = [asks("what does <think> do?")];
     let start = |thinking| started(&read, &tokenizer, &messages, thinking);
-    assert_eq!(start(Thinking::On), Start::Reasoning);
-    assert_eq!(start(Thinking::Off), Start::Text);
+    assert_eq!(start(Thinking::On), Stage::Reasoning);
+    assert_eq!(start(Thinking::Off), Stage::Text);
+}
+
+/// An answer reasons from the mark that opens its reasoning, when that comes first, up to the one
+/// that closes it; marks after that are text.
+#[test]
+fn an_answer_reasons_between_the_marks_it_starts_with() {
+    let (_, form) = form(DEEPSEEK, &Arc::new(crate::tokenizer::fixture::tokenizer()));
+    let Marks { open, close } = form.reasoning().unwrap();
+    let word = TokenId(5);
+    let stages = |mut stage: Stage, tokens: &[TokenId]| -> Vec<Stage> {
+        let mut after = |token: &TokenId| {
+            stage = form.after(stage, *token);
+            stage
+        };
+        tokens.iter().map(&mut after).collect()
+    };
+    let reasoned = stages(Stage::Begun, &[open, word, open, close, word, open]);
+    let (within, text) = reasoned.split_at(3);
+    assert_eq!(within, [Stage::Reasoning; 3]);
+    assert_eq!(text, [Stage::Text; 3]);
+    let plain = stages(Stage::Begun, &[word, open, close]);
+    assert_eq!(plain, [Stage::Text; 3]);
+    let on = stages(Stage::Reasoning, &[word, close, open]);
+    assert_eq!(on, [Stage::Reasoning, Stage::Text, Stage::Text]);
 }
 
 /// A template whose every turn opens with `<|im_start|>` and its role and ends with `<|im_end|>`,
@@ -98,8 +122,8 @@ fn an_answer_is_told_from_other_turns_that_open_and_end_alike() {
     let opening = tokenizer.encode("<|im_start|>assistant").unwrap();
     assert_eq!(read.1.opening, opening);
     let start = |thinking| started(&read, tokenizer, &[asks("Hi")], thinking);
-    assert_eq!(start(Thinking::On), Start::Reasoning);
-    assert_eq!(start(Thinking::Off), Start::Text);
+    assert_eq!(start(Thinking::On), Stage::Reasoning);
+    assert_eq!(start(Thinking::Off), Stage::Text);
 }
 
 /// A model may have marks of its own, open its reasoning itself, and end an answer with what
@@ -130,7 +154,7 @@ fn marks_and_ends_are_those_the_template_writes() {
     assert!(read.1.ends(tokenizer.eos()) && read.1.ends(TokenId(738)));
     let messages = [asks("what is <thoughts>?")];
     let start = started(&read, &tokenizer, &messages, Thinking::On);
-    assert_eq!(start, Start::Either);
+    assert_eq!(start, Stage::Begun);
 }
 
 /// A template that drops earlier reasoning leaves the vocabulary's marks, and one that writes calls

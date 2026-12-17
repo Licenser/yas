@@ -1,5 +1,5 @@
 use crate::openai::{ChatCompletionRequest, Level, ReasoningEffort};
-use crate::prompt::form::Start;
+use crate::prompt::form::Stage;
 use proptest::prelude::*;
 use serde_json::{Value, json};
 
@@ -104,55 +104,55 @@ fn a_field_without_an_effect_is_told_with_the_reason() {
     let budget = json!({"reasoning_budget_tokens": 9});
     let switch = "chat_template_kwargs.enable_thinking";
     for (asked, start, expected) in [
-        (json!({}), Start::Text, None),
+        (json!({}), Stage::Text, None),
         (
             json!({"user": "a"}),
-            Start::Text,
+            Stage::Text,
             Some(("user", "not read")),
         ),
         (
             json!({"top_logprobs": 2}),
-            Start::Text,
+            Stage::Text,
             Some(("top_logprobs", "`logprobs`")),
         ),
-        (json!({"top_logprobs": 0}), Start::Text, None),
+        (json!({"top_logprobs": 0}), Stage::Text, None),
         (
             json!({"top_logprobs": 2, "logprobs": true}),
-            Start::Text,
+            Stage::Text,
             None,
         ),
         (
             budget.clone(),
-            Start::Text,
+            Stage::Text,
             Some(("reasoning_budget_tokens", "no reasoning")),
         ),
-        (budget.clone(), Start::Either, None),
-        (json!({"reasoning_budget_tokens": -1}), Start::Text, None),
-        (json!({"reasoning_effort": "low"}), Start::Reasoning, None),
-        (json!({"reasoning_effort": "none"}), Start::Text, None),
+        (budget.clone(), Stage::Begun, None),
+        (json!({"reasoning_budget_tokens": -1}), Stage::Text, None),
+        (json!({"reasoning_effort": "low"}), Stage::Reasoning, None),
+        (json!({"reasoning_effort": "none"}), Stage::Text, None),
         (
             json!({"reasoning_effort": "medium"}),
-            Start::Reasoning,
+            Stage::Reasoning,
             Some(("reasoning_effort", "\"high\"")),
         ),
         (
             json!({"reasoning_effort": "low", "chat_template_kwargs": off}),
-            Start::Text,
+            Stage::Text,
             Some(("reasoning_effort", "turns thinking off")),
         ),
         (
             json!({"reasoning_effort": "low"}),
-            Start::Text,
+            Stage::Text,
             Some(("reasoning_effort", "opens no reasoning")),
         ),
         (
             json!({"chat_template_kwargs": on}),
-            Start::Text,
+            Stage::Text,
             Some((switch, "opens no reasoning")),
         ),
         (
             json!({"chat_template_kwargs": off}),
-            Start::Reasoning,
+            Stage::Reasoning,
             Some((switch, "all the same")),
         ),
     ] {
@@ -174,7 +174,7 @@ fn a_field_without_an_effect_is_told_with_the_reason() {
         );
     }
     let asked = read(json!({"messages": [], "reasoning_effort": "low"}));
-    let [warning] = &asked.warnings(&[], Start::Reasoning)[..] else {
+    let [warning] = &asked.warnings(&[], Stage::Reasoning)[..] else {
         panic!("one warning");
     };
     assert!(

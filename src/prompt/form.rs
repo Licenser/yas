@@ -8,6 +8,7 @@ use crate::chat::ChatTemplate;
 use crate::openai::{
     Arguments, Content, Function, FunctionCall, Message, Thinking, Tool, ToolCall, ToolCallId,
 };
+use crate::payoff::Phase;
 use crate::tokenizer::{REASONING, Tokenizer};
 use crate::tokens::{Position, TokenId};
 use crate::tools::{CallReader, Part, Syntax};
@@ -40,15 +41,26 @@ pub struct Marks {
     pub close: TokenId,
 }
 
-/// Where a prompt leaves the model to begin its answer.
+/// How far an answer has come.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Start {
+pub enum Stage {
+    /// In front of everything: the model opens its reasoning, or answers without.
+    Begun,
     /// Inside the reasoning.
     Reasoning,
-    /// In front of everything: the model opens its reasoning, or answers without.
-    Either,
     /// Past the reasoning.
     Text,
+}
+
+impl Stage {
+    /// The phase that drafts of the next tokens are counted in.
+    #[must_use]
+    pub fn phase(self) -> Phase {
+        match self {
+            Self::Reasoning => Phase::Thinking,
+            Self::Begun | Self::Text => Phase::Answer,
+        }
+    }
 }
 
 /// Where an answer stands in a prompt.
@@ -122,22 +134,33 @@ impl Form {
     /// Where `prompt` leaves the model to begin its answer: as the last mark of the turn that it
     /// ends with says.
     #[must_use]
-    pub fn start(&self, prompt: &[TokenId]) -> Start {
+    pub fn start(&self, prompt: &[TokenId]) -> Stage {
         let Some(Marks { open, close }) = self.reasoning else {
-            return Start::Text;
+            return Stage::Text;
         };
         for &token in prompt.iter().rev() {
             if token == open {
-                return Start::Reasoning;
+                return Stage::Reasoning;
             }
             if token == close {
-                return Start::Text;
+                return Stage::Text;
             }
             if self.is_control(token) {
                 break;
             }
         }
-        Start::Either
+        Stage::Begun
+    }
+
+    /// Where an answer at `stage` stands after `token`.
+    #[must_use]
+    pub fn after(&self, stage: Stage, token: TokenId) -> Stage {
+        let marks = self.reasoning;
+        match stage {
+            Stage::Begun if marks.is_some_and(|marks| marks.open == token) => Stage::Reasoning,
+            Stage::Reasoning if marks.is_none_or(|marks| marks.close != token) => Stage::Reasoning,
+            Stage::Begun | Stage::Reasoning | Stage::Text => Stage::Text,
+        }
     }
 
     /// The answers among `tokens`, earliest first.
