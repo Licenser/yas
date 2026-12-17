@@ -10,7 +10,9 @@ mod spread;
 pub use arena::{Arena, Holes};
 pub use graph::Graph;
 
-use crate::backend::{Ampere, Backend, Common, Few, Floats, Grouped, Int8, Levels, Many, Turing};
+use crate::backend::{
+    Ada, Ampere, Backend, Blackwell, Common, Few, Floats, Grouped, Int8, Levels, Many, Turing,
+};
 use crate::gguf::GgmlType;
 use crate::kernels::{Entry, Kernel, Loader};
 use crate::matrix::Matrix;
@@ -36,23 +38,58 @@ use std::{ptr, slice};
 
 use spread::Sums;
 
-/// The instruction sets the kernels are compiled for.
+/// A GPU's compute capability: the version of its instruction set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Capability {
+    major: i32,
+    minor: i32,
+}
+
+impl Capability {
+    /// The compute capability of `device`.
+    fn of(device: sys::CUdevice) -> Result<Self, DriverError> {
+        // SAFETY: CUDA gave out the handle `device`.
+        let version = |part| unsafe { result::device::get_attribute(device, part) };
+        Ok(Self {
+            major: version(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?,
+            minor: version(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?,
+        })
+    }
+}
+
+impl fmt::Display for Capability {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}", self.major, self.minor)
+    }
+}
+
+/// The architectures the kernels are chosen for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Architecture {
     /// Compute capability 7.5.
     Turing,
-    /// Compute capability 8 on: asynchronous copies, and int8 tiles of 16 × 8 × 32 on the tensor
-    /// cores.
+    /// Compute capability 8.6 on, and 9.0 on as PTX: asynchronous copies, and int8 tiles of
+    /// 16 × 8 × 32 on the tensor cores.
     Ampere,
+    /// Compute capability 8.9.
+    Ada,
+    /// Compute capability 12.
+    Blackwell,
 }
 
 impl Architecture {
-    /// The architecture whose kernels a GPU of compute capability `major`.x runs.
-    fn of(major: i32) -> Self {
-        if major >= AMPERE_CAPABILITY {
-            Self::Ampere
-        } else {
-            Self::Turing
+    /// The architecture whose kernels a GPU of `capability` runs.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Capability`] when neither machine code nor PTX of the kernels runs there.
+    fn of(capability: Capability) -> Result<Self, GpuError> {
+        match (capability.major, capability.minor) {
+            (7, 5) => Ok(Self::Turing),
+            (8, 9) => Ok(Self::Ada),
+            (12, _) => Ok(Self::Blackwell),
+            (8, 6..=8) | (9.., _) => Ok(Self::Ampere),
+            _ => Err(GpuError::Capability(capability)),
         }
     }
 
@@ -61,6 +98,8 @@ impl Architecture {
         match self {
             Self::Turing => &Turing,
             Self::Ampere => &Ampere,
+            Self::Ada => &Ada,
+            Self::Blackwell => &Blackwell,
         }
     }
 }
@@ -105,9 +144,6 @@ const HALF_GEMM_THREADS: u32 = 128;
 
 /// Threads in a block of the kernels converting tokens and matrices to f16.
 const HALF_THREADS: u32 = 256;
-
-/// The first compute capability of [`Architecture::Ampere`].
-const AMPERE_CAPABILITY: i32 = 8;
 
 /// Rows a block of the single-token int8 kernels multiplies for matrices of `kind`, a warp each:
 /// the `ROWS` of the type's levels in `kernels/levels.cuh` and `kernels/matrix.cuh`.
@@ -195,6 +231,10 @@ pub enum GpuError {
     Driver(#[from] DriverError),
     #[error("there is no GPU")]
     NoDevice,
+    #[error(
+        "yas has no kernels for a GPU of compute capability {0}: it runs on 7.5, 8.6 to 8.9, and 9.0 on"
+    )]
+    Capability(Capability),
     #[error("the GPU has no kernel for {0:?} matrices")]
     Unsupported(GgmlType),
     #[error("a matrix of {rows} × {cols} is too large for the GPU's kernels")]
@@ -969,13 +1009,12 @@ impl Gpu {
     ///
     /// # Errors
     ///
-    /// [`GpuError::Driver`] when CUDA cannot open the GPU or load the kernels onto it.
+    /// [`GpuError::Driver`] when CUDA cannot open the GPU or load the kernels onto it,
+    /// [`GpuError::Capability`] when no kernels run on it.
     pub fn new(ordinal: usize) -> Result<Self, GpuError> {
         let context = CudaContext::new(ordinal)?;
         keep_freed_memory(&context)?;
-        let major =
-            context.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?;
-        let architecture = Architecture::of(major);
+        let architecture = Architecture::of(Capability::of(context.cu_device())?)?;
         let backend = architecture.backend();
         let stream = first_stream(&context)?;
         let copies = context.new_stream()?;
@@ -1948,13 +1987,11 @@ impl Gpu {
         let mut roomiest: Vec<(Architecture, usize, usize)> = Vec::new();
         for (index, ordinal) in (0..result::device::get_count()?).enumerate() {
             let device = result::device::get(ordinal)?;
-            let capability = CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR;
             // SAFETY: `device` is a device handle CUDA just gave out.
-            let (memory, major) = unsafe {
-                let memory = result::device::total_mem(device)?;
-                (memory, result::device::get_attribute(device, capability)?)
+            let memory = unsafe { result::device::total_mem(device) }?;
+            let Ok(architecture) = Architecture::of(Capability::of(device)?) else {
+                continue;
             };
-            let architecture = Architecture::of(major);
             match roomiest.iter_mut().find(|(of, ..)| *of == architecture) {
                 Some(most) if memory <= most.1 => {}
                 Some(most) => *most = (architecture, memory, index),

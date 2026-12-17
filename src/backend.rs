@@ -1,10 +1,14 @@
 //! What each GPU architecture runs for every operation: a form of its own, or one of an earlier
 //! architecture by name.
 
+mod ada;
 mod ampere;
+mod blackwell;
 mod turing;
 
+pub(crate) use ada::Ada;
 pub(crate) use ampere::Ampere;
+pub(crate) use blackwell::Blackwell;
 pub(crate) use turing::Turing;
 
 use crate::gguf::GgmlType;

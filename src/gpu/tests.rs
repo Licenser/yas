@@ -1,7 +1,7 @@
 use super::{
-    Architecture, Buffer, Bytes, CopyMemory, FEW_TOKENS, Gpu, GpuError, GpuMatrix, INLINE_FILLED,
-    INLINE_PIECE, MATRIX_ALIGN, MOST_MATRICES, SPAN_ALIGN, STAGE, Timing, TokenRows, Tokens,
-    int8_row_bytes, monotonic_ns, retrying,
+    Architecture, Buffer, Bytes, Capability, CopyMemory, FEW_TOKENS, Gpu, GpuError, GpuMatrix,
+    INLINE_FILLED, INLINE_PIECE, MATRIX_ALIGN, MOST_MATRICES, SPAN_ALIGN, STAGE, Timing, TokenRows,
+    Tokens, int8_row_bytes, monotonic_ns, retrying,
 };
 use crate::backend::{Grouped, Levels, Many};
 use crate::deepseek41::fixture::Reference;
@@ -43,6 +43,37 @@ pub(super) fn gpu_of(architecture: Architecture) -> &'static Gpu {
     GPUS.iter()
         .find(|gpu| gpu.architecture() == architecture)
         .unwrap()
+}
+
+/// The roomiest of [`GPUS`] that multiplies the IQ types' whole blocks at a time.
+pub(super) fn gpu_in_whole_blocks() -> &'static Gpu {
+    GPUS.iter()
+        .find(|gpu| matches!(gpu.backend().iq2_xxs().grouped, Grouped::Whole(_)))
+        .unwrap()
+}
+
+/// Every compute capability gets the kernels that run on it: machine code of its own major version
+/// up to its minor one, or PTX of an older version.
+#[test]
+fn capabilities_get_kernels_that_run_on_them() {
+    let of = |major, minor| Architecture::of(Capability { major, minor }).ok();
+    let runs = [
+        ((7, 5), Architecture::Turing),
+        ((8, 6), Architecture::Ampere),
+        ((8, 7), Architecture::Ampere),
+        ((8, 9), Architecture::Ada),
+        ((9, 0), Architecture::Ampere),
+        ((10, 3), Architecture::Ampere),
+        ((12, 0), Architecture::Blackwell),
+        ((12, 1), Architecture::Blackwell),
+        ((13, 0), Architecture::Ampere),
+    ];
+    for ((major, minor), architecture) in runs {
+        assert_eq!(of(major, minor), Some(architecture), "{major}.{minor}");
+    }
+    for (major, minor) in [(6, 1), (7, 0), (8, 0)] {
+        assert_eq!(of(major, minor), None, "{major}.{minor}");
+    }
 }
 
 /// `values` as the bytes of a matrix of `kind`.

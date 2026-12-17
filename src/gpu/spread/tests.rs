@@ -1,7 +1,7 @@
 use super::{FEW, Launch, MOST, Piece, Sums, launches};
 use crate::gguf::GgmlType;
-use crate::gpu::tests::{architecture, drawn, gpu_of};
-use crate::gpu::{Architecture, Gpu, GpuMatrix};
+use crate::gpu::tests::{architecture, drawn, gpu_in_whole_blocks, gpu_of};
+use crate::gpu::{Gpu, GpuMatrix};
 use crate::matrix::Matrix;
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -141,8 +141,8 @@ proptest! {
         }
     }
 
-    /// Matrices that spread together give a few tokens on either architecture the floats that
-    /// Ampere's tiles of whole blocks give them among more.
+    /// Matrices that spread together give a few tokens on each architecture the floats that the
+    /// tiles of whole blocks give them among more.
     #[test]
     fn whole_sums_are_the_tiles(
         architecture in architecture(),
@@ -151,7 +151,7 @@ proptest! {
         cols in select(vec![256_usize, 1024, 2304, 5120]),
         seed in any::<u64>(),
     ) {
-        let (gpu, tiles) = (gpu_of(architecture), gpu_of(Architecture::Ampere));
+        let (gpu, tiles) = (gpu_of(architecture), gpu_in_whole_blocks());
         let (kinds, picks): (Vec<_>, Vec<_>) = each.into_iter().unzip();
         let same = |gpu| matrices(gpu, &kinds, (rows, cols), &mut StdRng::seed_from_u64(seed));
         let (on, on_tiles) = (same(gpu), same(tiles));

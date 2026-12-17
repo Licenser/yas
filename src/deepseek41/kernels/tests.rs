@@ -1,4 +1,5 @@
 use super::{Attended, Columns, CompressedRows, Heads, Kernels, KeyRows, Picked, Split, Turn};
+use crate::backend::AttendWide;
 use crate::deepseek41::attention::attend;
 use crate::deepseek41::fixture::assert_close;
 use crate::deepseek41::rope::Rope;
@@ -39,6 +40,14 @@ fn kernels_of(architecture: Architecture) -> &'static Kernels<'static> {
     KERNELS
         .iter()
         .find(|kernels| kernels.gpu.architecture() == architecture)
+        .unwrap()
+}
+
+/// The kernels on the roomiest of [`GPUS`] that attends on its tensor cores.
+fn kernels_in_tiles() -> &'static Kernels<'static> {
+    KERNELS
+        .iter()
+        .find(|kernels| matches!(kernels.attend_wide, AttendWide::Tiles { .. }))
         .unwrap()
 }
 
@@ -595,7 +604,7 @@ proptest! {
     /// rounded outputs are its own outputs rounded to e4m3.
     #[test]
     fn tiles_attend_as_on_the_host(case in tile_cases(), groups in select(vec![1_usize, 2, 8])) {
-        let kernels = kernels_of(Architecture::Ampere);
+        let kernels = kernels_in_tiles();
         let got = case.on_gpu(kernels, false, None);
         assert_close(&got, &case.on_host(false), F16_ERROR, "attended");
         prop_assert_eq!(bits(&case.on_gpu_in_groups(kernels, false, groups)), bits(&got));
@@ -613,7 +622,7 @@ proptest! {
         split in select(vec![None, Some(16_usize), Some(32), Some(64)]),
         groups in select(vec![1_usize, 2, 8]),
     ) {
-        let kernels = kernels_of(Architecture::Ampere);
+        let kernels = kernels_in_tiles();
         let got = case.on_tiles(kernels, false, 1, split, false);
         assert_close(&got, &case.on_host(false), F16_ERROR, "attended");
         prop_assert_eq!(bits(&case.on_tiles(kernels, false, groups, split, false)), bits(&got));
@@ -631,7 +640,7 @@ proptest! {
         groups in select(vec![1_usize, 8]),
         round in any::<bool>(),
     ) {
-        let kernels = kernels_of(Architecture::Ampere);
+        let kernels = kernels_in_tiles();
         let mut want = case.on_tiles(kernels, round, groups, split, false);
         for value in &mut want {
             *value = f16::from_f32(*value).to_f32();
