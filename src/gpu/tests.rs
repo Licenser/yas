@@ -10,17 +10,20 @@ use crate::gguf::GgmlType;
 use crate::matrix::{Matrix, Region};
 use crate::quant::fixture::drawn;
 use crate::quant::{WeightType, int8};
+use cudarc::driver::result::stream::launch_host_function;
 use cudarc::driver::sys::{self, CUpointer_attribute};
-use cudarc::driver::{CudaSlice, DevicePtr, DriverError, result};
+use cudarc::driver::{CudaSlice, CudaStream, DevicePtr, DriverError, result};
 use half::f16;
 use proptest::prelude::*;
 use proptest::sample::select;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::cell::RefCell;
+use std::ffi::{CStr, c_void};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
-use std::{ptr, thread};
+use std::{iter, ptr, thread};
 
 /// The types that hold floats, and those that hold int8 levels.
 static KINDS: LazyLock<[Vec<GgmlType>; 2]> = LazyLock::new(|| {
@@ -1553,35 +1556,51 @@ fn spans_are_reported_once() {
     }
 }
 
+/// Queues a wait on `stream` until something is sent to it, which fails once the wait is over: after
+/// a tenth of a second, as another test's call may wait for all streams while this one's waits for
+/// that call.
+fn held(stream: &CudaStream) -> Sender<()> {
+    unsafe extern "C" fn wait(until: *mut c_void) {
+        // SAFETY: `held` leaked the receiver for this call alone.
+        let until = unsafe { Box::from_raw(until.cast::<Receiver<()>>()) };
+        let _ = until.recv_timeout(Duration::from_millis(100));
+    }
+    let (hold, until) = channel();
+    let until = Box::into_raw(Box::new(until)).cast();
+    // SAFETY: the stream is valid, and `wait` takes the receiver once.
+    unsafe { launch_host_function(stream.cu_stream(), wait, until) }.unwrap();
+    hold
+}
+
+/// The names of the spans in two reports on `gpu`, one while the work `running` is held and one once
+/// it is done; `None` when the hold was over before the first.
+fn reported_around_a_hold(gpu: &Gpu) -> Option<[Vec<&'static CStr>; 2]> {
+    // A stream of its own, so other tests' work waits for none of this.
+    let stream = gpu.stream.context().new_stream().unwrap();
+    let mut buffer = gpu.zeros(1).unwrap();
+    let mut timing = Timing::default();
+    let mut zeroed = || Ok(stream.memset_zeros(&mut *buffer)?);
+    timing.time(&stream, c"done", 4, &mut zeroed).unwrap();
+    stream.synchronize().unwrap();
+    let running = || {
+        let hold = held(&stream);
+        zeroed()?;
+        Ok(hold)
+    };
+    let hold = timing.time(&stream, c"running", 4, running).unwrap();
+    let first = timing.spans().unwrap();
+    let in_time = hold.send(()).is_ok();
+    stream.synchronize().unwrap();
+    let reports = [first, timing.spans().unwrap()];
+    in_time.then(|| reports.map(|spans| spans.iter().map(|span| span.name).collect()))
+}
+
 /// A report takes the work the stream has done and leaves the rest, unfinished, to a later one.
 #[test]
 fn spans_wait_for_a_report_after_their_work() {
     for gpu in in_turn() {
-        const BYTES: usize = 256 << 20;
-        // 2 GiB of writes, which keep the gpu busy for milliseconds after the host asks.
-        const TIMES: usize = 8;
-        // A stream of its own, so other tests' work waits for none of this.
-        let stream = gpu.stream.context().new_stream().unwrap();
-        let mut buffer = gpu.zeros(BYTES / size_of::<f32>()).unwrap();
-        let mut timing = Timing::default();
-        let zeroed = || Ok(stream.memset_zeros(&mut *buffer)?);
-        timing.time(&stream, c"done", BYTES, zeroed).unwrap();
-        stream.synchronize().unwrap();
-        let zeroed = || {
-            for _ in 0..TIMES {
-                stream.memset_zeros(&mut *buffer)?;
-            }
-            Ok(())
-        };
-        timing
-            .time(&stream, c"long", BYTES * TIMES, zeroed)
-            .unwrap();
-        let first = timing.spans().unwrap();
-        stream.synchronize().unwrap();
-        let names =
-            |spans: Vec<super::Span>| spans.iter().map(|span| span.name).collect::<Vec<_>>();
-        assert_eq!(names(first), [c"done"]);
-        assert_eq!(names(timing.spans().unwrap()), [c"long"]);
+        let reports = iter::repeat_with(|| reported_around_a_hold(gpu)).find_map(|reports| reports);
+        assert_eq!(reports.unwrap(), [[c"done"], [c"running"]]);
     }
 }
 
