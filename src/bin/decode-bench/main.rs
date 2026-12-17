@@ -173,7 +173,7 @@ fn run(cli: &Cli) -> Result<(), BenchError> {
         .collect::<Result<Vec<_>, _>>()?;
     let settings = Settings {
         profile: placing.as_ref(),
-        ram: Bytes::gib(cli.expert_ram),
+        ram: Some(Bytes::gib(cli.expert_ram)),
         ..Settings::default()
     };
     let places = Places::new(&gpus, settings)?;

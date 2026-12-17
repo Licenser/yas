@@ -58,7 +58,7 @@ fn loaded<'a>(
 ) -> Laid<'a> {
     let settings = Settings {
         profile,
-        ram: Bytes(2 * span(file).0),
+        ram: Some(Bytes(2 * span(file).0)),
         card: room(file, experts),
         ..Settings::default()
     };

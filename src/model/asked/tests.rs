@@ -1,6 +1,6 @@
 use super::{Answer, Answers, Asked, DraftSource, Drafts, Note};
 use crate::engine::Slots;
-use crate::gpu::{Bytes, Ordinal};
+use crate::gpu::Ordinal;
 use proptest::prelude::*;
 use std::num::NonZeroUsize;
 
@@ -11,7 +11,7 @@ pub fn nothing() -> Asked {
         cards: vec![Ordinal(0)],
         expert_profile: None,
         learned_profile: None,
-        expert_ram: Bytes(0),
+        expert_ram: None,
         expert_bonus: None,
         drafts: None,
         slots: Slots(NonZeroUsize::MIN),

@@ -885,7 +885,7 @@ fn experts_move_with_the_text_and_passes_give_the_references_logits() {
             let settings = Settings {
                 profile: Some(&profile),
                 card,
-                ram: Bytes(ram),
+                ram: Some(Bytes(ram)),
                 bonus: None,
             };
             let model = among(&tiny, &gpus[..count], PREFETCH_TOKENS, settings);

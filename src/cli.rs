@@ -11,7 +11,6 @@ use crate::gpu::{Bytes, Ordinal};
 use crate::model::asked::{Asked, DraftSource, Drafts};
 use crate::payoff::Rule;
 use clap::Parser;
-use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::{NonZeroUsize, ParseIntError};
 use std::path::{Path, PathBuf};
@@ -123,18 +122,15 @@ pub struct Cli {
     #[arg(long, env = "YAS_CACHE_RAM")]
     cache_ram: Option<Mebibytes>,
 
-    /// Host memory, in GiB, for experts that are on a GPU as well, the coldest first. With any, the
-    /// GPUs' experts follow the text of the answers, trading places with hotter ones in host memory;
-    /// 0 keeps them in place.
-    #[arg(long, env = "YAS_EXPERT_RAM", default_value_t = EXPERT_RAM)]
-    expert_ram: Gibibytes,
+    /// The most host memory, in GiB, for experts that are on a GPU as well, the coldest first. With
+    /// any, the GPUs' experts follow the text of the answers, trading places with hotter ones in host
+    /// memory; 0 keeps them in place. As much as a few passes' trades need, unless set.
+    #[arg(long, env = "YAS_EXPERT_RAM")]
+    expert_ram: Option<Gibibytes>,
 }
 
 /// Conversations the GPU keeps at once unless told otherwise.
 const SLOTS: NonZeroUsize = NonZeroUsize::new(4).expect("more than none");
-
-/// Host memory for experts on the GPUs unless told otherwise.
-const EXPERT_RAM: Gibibytes = Gibibytes(Bytes::gib(1));
 
 /// An amount of memory given as a whole number of mebibytes.
 #[derive(Clone, Copy, Debug)]
@@ -164,12 +160,6 @@ impl FromStr for Mebibytes {
 
     fn from_str(count: &str) -> Result<Self, AmountError> {
         amount(count, Bytes::mib(1)).map(Self)
-    }
-}
-
-impl fmt::Display for Gibibytes {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        (self.0.0 / Bytes::gib(1).0).fmt(f)
     }
 }
 
@@ -212,7 +202,7 @@ impl Cli {
             cards: self.gpus.clone(),
             expert_profile: self.expert_profile.clone(),
             learned_profile: self.learned_profile.clone(),
-            expert_ram: self.expert_ram.0,
+            expert_ram: self.expert_ram.map(|ram| ram.0),
             expert_bonus: self.expert_bonus,
             drafts: from.map(|from| Drafts {
                 from,

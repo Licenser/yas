@@ -1,4 +1,5 @@
-use super::{Room, Seat, locked_per_table_byte, seats};
+use super::{PASSES, Room, Seat, locked_per_table_byte, making_way, seats};
+use crate::experts::limits::MOST_ARRIVING;
 use crate::experts::{ExpertId, Owner};
 use crate::gpu::{Bytes, Slot};
 use proptest::collection::vec;
@@ -108,4 +109,28 @@ fn the_coldest_of_each_card_are_in_memory_too() {
         .collect();
     assert_eq!(places(&seats, 2), [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2]);
     assert_eq!(both, [2, 3, 6, 7]);
+}
+
+proptest! {
+    /// Experts that make way take what was set or what a few passes need on each card, no more than
+    /// there are on the cards, and no more than they leave free beside those that no card has room
+    /// for.
+    #[test]
+    fn experts_that_make_way_leave_as_much_free(
+        sizes in vec(1_usize..1 << 30, 1..40),
+        rooms in vec(0_usize..1 << 34, 0..4),
+        free in 0_usize..1 << 36,
+        most in proptest::option::of(0_usize..1 << 35),
+    ) {
+        let (all, held) = (sizes.iter().sum::<usize>(), rooms.iter().sum::<usize>());
+        let few = PASSES * MOST_ARRIVING * sizes.iter().max().unwrap() * rooms.len();
+        let cards: Vec<Room> = (rooms.iter())
+            .map(|&bytes| Room { bytes: Bytes(bytes), lent: Bytes(0) })
+            .collect();
+        let given = |free| making_way(sizes.iter().copied().map(Bytes), &cards, free, most.map(Bytes)).0;
+        let wanted = most.unwrap_or(few).min(held).min(all);
+        prop_assert_eq!(given(None), wanted);
+        let left = free.saturating_sub(all.saturating_sub(held));
+        prop_assert_eq!(given(Some(Bytes(free))), wanted.min(left / 2));
+    }
 }

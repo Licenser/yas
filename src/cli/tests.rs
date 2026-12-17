@@ -118,8 +118,8 @@ fn memory_is_given_in_units() {
     let three = saved(&["yas", "--cache-ram", "3"]).unwrap();
     assert_eq!(three, Some(Bytes::mib(3)));
     let ram = |args: &[&str]| asked(args).unwrap().expert_ram;
-    assert_eq!(ram(&["yas"]), Bytes::gib(1), "experts follow the text");
-    assert_eq!(ram(&["yas", "--expert-ram", "32"]), Bytes::gib(32));
+    assert_eq!(ram(&["yas"]), None);
+    assert_eq!(ram(&["yas", "--expert-ram", "32"]), Some(Bytes::gib(32)));
     for (option, most) in [
         ("--cache-ram", usize::MAX >> 20),
         ("--expert-ram", usize::MAX >> 30),

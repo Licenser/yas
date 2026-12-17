@@ -23,8 +23,9 @@ pub struct Asked {
     pub expert_profile: Option<PathBuf>,
     /// The file a profile is learned in, which places the experts once it is there.
     pub learned_profile: Option<PathBuf>,
-    /// Host memory for experts that are on a card as well, which make way for hotter ones.
-    pub expert_ram: Bytes,
+    /// The most host memory for experts that are on a card as well, which make way for hotter ones;
+    /// as much as a few passes need if none.
+    pub expert_ram: Option<Bytes>,
     /// What steers an answer's picks toward the experts on the cards.
     pub expert_bonus: Option<ExpertBonus>,
     pub drafts: Option<Drafts>,

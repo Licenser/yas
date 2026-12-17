@@ -11,7 +11,7 @@ use crate::experts::heat::{Heat, Heats, Weight};
 use crate::experts::limits::{
     AHEAD_SHARE, LENT_AHEAD, MOST_ARRIVING, PREFETCH_TOKENS, READY, SPARE, STEP_TOKENS,
 };
-use crate::experts::placement::{Room, Seat, seats};
+use crate::experts::placement::{Room, Seat, making_way, seats, tell_less};
 use crate::experts::profile::Profile;
 use crate::experts::routed::{Home, Routed, copy_layers};
 use crate::experts::table::{Known, Picking};
@@ -23,6 +23,7 @@ use crate::gguf::Gguf;
 use crate::gpu::{
     Buffer, Bytes, CopyMemory, Download, Gpu, GpuError, Lane, Marker, Ordinal, Slot, Tokens,
 };
+use crate::host;
 use crate::probes::{self, Refusal};
 use crate::threads::{Awake, crew};
 use crate::weights::Weights;
@@ -40,8 +41,8 @@ pub struct Settings<'p> {
     /// The heat each expert starts with; as hot as one another without.
     pub profile: Option<&'p Profile>,
     /// The most bytes of memory that hold experts on the GPUs too, so that hotter ones may take
-    /// their slots at once.
-    pub ram: Bytes,
+    /// their slots at once; as many as a few passes need unless set.
+    pub ram: Option<Bytes>,
     /// The most bytes of each GPU that experts take.
     pub card: Bytes,
     /// The bonus that steers a step's picks to the experts on the GPUs.
@@ -52,7 +53,7 @@ impl Default for Settings<'_> {
     fn default() -> Self {
         Self {
             profile: None,
-            ram: Bytes(0),
+            ram: Some(Bytes(0)),
             card: Bytes(usize::MAX),
             bonus: None,
         }
@@ -84,7 +85,7 @@ pub struct Lending<'f> {
 #[derive(Debug)]
 pub struct Places<'a> {
     profile: Option<Profile>,
-    ram: Bytes,
+    ram: Option<Bytes>,
     card: Bytes,
     bonus: Option<ExpertBonus>,
     state: Mutex<State<'a>>,
@@ -285,19 +286,26 @@ impl<'a> Places<'a> {
             frees.iter().enumerate().map(room).collect()
         };
         let sizes = |(row, id): Owner| state.layer(row).routed.sizes(id);
+        let free = host::available();
+        let free = free.map(|free| Bytes(free.0.saturating_sub(plan.in_memory().0)));
         let seat = |copied: usize| {
             let rooms = rooms(copied);
-            seats(&order, sizes, &rooms, plan.in_memory(), self.ram)
+            let bytes = order
+                .iter()
+                .map(|&expert| Bytes(sizes(expert).iter().map(|b| b.0).sum()));
+            let ram = making_way(bytes, &rooms, free, self.ram);
+            (seats(&order, sizes, &rooms, plan.in_memory(), ram), ram)
         };
-        let mut seated = seat(0);
+        let (mut seated, mut ram) = seat(0);
         // Long passes copy experts over that no GPU holds, into memory of their own.
         let mut buffers = [Bytes(0); 2];
         if blocks.is_some_and(|blocks| blocks.pass >= PREFETCH_TOKENS)
             && seated.iter().any(|seat| seat.card.is_none())
         {
             buffers = state.buffers();
-            seated = seat(2 * buffers[0].0 + buffers[1].0);
+            (seated, ram) = seat(2 * buffers[0].0 + buffers[1].0);
         }
+        tell_less(&seated, ram, self.ram);
         let here = |seat: &Seat| runs.is_some_and(|(runs, _)| seat.card == Some(runs));
         if let Some((card, Blocks { gpu, .. })) = runs.filter(|_| !seated.iter().all(here)) {
             let [ahead, routed] = buffers.map(|bytes| bytes.0);

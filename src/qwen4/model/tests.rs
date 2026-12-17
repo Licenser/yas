@@ -116,7 +116,7 @@ fn among<'a>(gguf: &'a Gguf, gpus: &'a [Gpu], experts: usize, ram: usize) -> Mod
     let expert = 3 * sizes.max().unwrap().next_multiple_of(MATRIX_ALIGN);
     let settings = Settings {
         card: Bytes(experts * expert + expert / 2),
-        ram: Bytes(ram * expert),
+        ram: Some(Bytes(ram * expert)),
         ..Settings::default()
     };
     Model::load_among(gguf, false, Places::new(gpus, settings).unwrap()).unwrap()

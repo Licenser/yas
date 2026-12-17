@@ -4,6 +4,7 @@
 mod tests;
 
 use crate::experts::Owner;
+use crate::experts::limits::MOST_ARRIVING;
 use crate::gpu::{Bytes, Gpu, GpuError, Slot};
 use crate::host;
 use crate::matrix::Matrix;
@@ -56,6 +57,44 @@ pub(super) struct Room {
 pub(super) struct Seat {
     pub(super) card: Option<usize>,
     pub(super) memory: bool,
+}
+
+/// The passes whose arriving experts find others ready to make way, unless told otherwise, while
+/// the next to leave are copied back to memory.
+const PASSES: usize = 8;
+
+/// The bytes of memory for experts on the cards of `rooms` too, so that hotter ones may take their
+/// slots at once: `most`, or unless set what those that arrive in [`PASSES`] passes take on each card.
+/// It is no more than the cards hold, nor than it leaves of what is `free` beside the experts, of all
+/// `sizes`, that no card has room for.
+pub(super) fn making_way(
+    sizes: impl IntoIterator<Item = Bytes>,
+    rooms: &[Room],
+    free: Option<Bytes>,
+    most: Option<Bytes>,
+) -> Bytes {
+    let (all, largest) = (sizes.into_iter()).fold((0, 0), |(all, largest), size| {
+        (all + size.0, largest.max(size.0))
+    });
+    let held = rooms
+        .iter()
+        .map(|room| room.bytes.0)
+        .fold(0, usize::saturating_add);
+    let free = free.map(|free| Bytes(free.0.saturating_sub(all.saturating_sub(held))));
+    let few = Bytes(PASSES * MOST_ARRIVING * largest * rooms.len());
+    let wanted = most.unwrap_or(few).min(Bytes(held.min(all)));
+    host::room(Bytes(0), free, Some(wanted))
+}
+
+/// Says so where `seats` got only the bytes `given` of the `most` that were set, and more would have
+/// been used.
+pub(super) fn tell_less(seats: &[Seat], given: Bytes, most: Option<Bytes>) {
+    let moves = seats.iter().any(|seat| seat.card != Some(0));
+    let more = moves && seats.iter().any(|seat| !seat.memory);
+    if let Some(most) = most.filter(|most| more && given < *most) {
+        let [given, most] = [given, most].map(|bytes| bytes.0 >> 20);
+        tracing::warn!("--expert-ram is {given} MiB, not {most}, to leave as much memory free");
+    }
 }
 
 /// The seats of the experts of `order`, the hottest first, whose matrices are of `sizes`: each on the
