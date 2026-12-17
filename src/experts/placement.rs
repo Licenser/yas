@@ -6,12 +6,15 @@ mod tests;
 use crate::experts::ExpertId;
 use crate::experts::profile::Profile;
 use crate::gpu::{Arena, Bytes, Gpu, GpuError};
+use crate::host;
 use crate::matrix::Matrix;
 use crate::weights::plan::{Plan, Planned};
 
 /// Bytes of host memory locked for the GPUs to a byte of the page tables each GPU keeps of it: an
-/// 8-byte entry a 4 KiB page.
-pub(crate) const LOCKED_PER_TABLE_BYTE: usize = 512;
+/// 8-byte entry a page.
+pub(crate) fn locked_per_table_byte() -> usize {
+    host::page() / 8
+}
 
 /// What a GPU may cut a matrix along to spread its products of many tokens over its blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,7 +117,7 @@ pub(crate) fn plan_experts<'a>(
             // A later GPU's experts stay in memory too, for the first GPU to stream them.
             let stays = if g == 0 { held - bytes(expert) } else { held };
             let fits = || {
-                let tables = stays.div_ceil(LOCKED_PER_TABLE_BYTE);
+                let tables = stays.div_ceil(locked_per_table_byte());
                 span(expert) + tables <= room.0
             };
             if gpu_of[i].is_none() && fits() {

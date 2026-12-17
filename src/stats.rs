@@ -235,13 +235,8 @@ fn host() -> Option<HostMemory> {
     Some(HostMemory { resident, total })
 }
 
-/// The host memory programs can still take without swapping, where the system tells it.
-pub(crate) fn available() -> Option<Bytes> {
-    field(&fs::read_to_string("/proc/meminfo").ok()?, "MemAvailable")
-}
-
 /// The amount in the line `name` of `text`, which `/proc` writes as `name:` and a count of kB.
-fn field(text: &str, name: &str) -> Option<Bytes> {
+pub(crate) fn field(text: &str, name: &str) -> Option<Bytes> {
     let mut lines = text.lines();
     let amount = lines.find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))?;
     let kib: usize = amount.trim().strip_suffix("kB")?.trim_end().parse().ok()?;

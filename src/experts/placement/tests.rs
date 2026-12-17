@@ -1,4 +1,4 @@
-use super::{ExpertPlace, LOCKED_PER_TABLE_BYTE, Spots, placement, plan_experts};
+use super::{ExpertPlace, Spots, locked_per_table_byte, placement, plan_experts};
 use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::Reference;
 use crate::deepseek41::load::Loader;
@@ -200,7 +200,7 @@ fn experts_leave_room_for_the_page_tables_of_locked_memory() {
     let size = |expert: &[Matrix; 3]| expert.iter().map(|m| m.bytes().len()).sum::<usize>();
     let two = size(&experts[0]) + size(&experts[1]);
     let stays = dense.bytes().len() + experts.iter().map(size).sum::<usize>() - two;
-    let tables = stays.div_ceil(LOCKED_PER_TABLE_BYTE);
+    let tables = stays.div_ceil(locked_per_table_byte());
     for (room, on_gpu) in [(two + tables - 1, 1), (two + tables, 2)] {
         let mut plan = Plan::new(tiny.gguf());
         plan.memory(dense);

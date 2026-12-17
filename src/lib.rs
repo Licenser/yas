@@ -16,6 +16,7 @@ pub mod generate;
 pub mod gguf;
 pub mod gpu;
 pub mod gui;
+mod host;
 pub mod index;
 mod kernels;
 pub mod logprobs;

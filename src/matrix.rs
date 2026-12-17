@@ -7,6 +7,7 @@ mod tests;
 pub use resident::{Region, Resident};
 
 use crate::gguf::GgmlType;
+use crate::host;
 use crate::ops::dot;
 use crate::probes;
 use crate::quant::int8::{self, Product, Q8Token};
@@ -274,7 +275,7 @@ impl<'a> Matrix<'a> {
     /// Reads row `row`'s bytes into memory, a byte of each page it spans.
     pub fn touch_row(&self, row: usize) {
         let bytes = &self.bytes[row * self.layout.row_bytes..][..self.layout.row_bytes];
-        let pages = bytes.iter().step_by(4096).chain(bytes.last());
+        let pages = bytes.iter().step_by(host::page()).chain(bytes.last());
         std::hint::black_box(pages.fold(0_u8, |sum, byte| sum ^ byte));
     }
 

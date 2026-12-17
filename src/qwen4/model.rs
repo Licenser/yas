@@ -9,6 +9,7 @@ use crate::gguf::Gguf;
 use crate::gpu::{
     self, Arena, Buffer, Bytes, Gpu, GpuError, GpuMatrix, Graph, Lane, TokenFloats, Tokens,
 };
+use crate::host;
 use crate::index::{Exact, IndexHeads, Seen};
 use crate::lookup::{self, Lookup};
 use crate::matrix::Matrix;
@@ -22,7 +23,6 @@ use crate::qwen4::kernels::{
 };
 use crate::qwen4::moe::{FEW, Held, Moe, Output, Picked, Routed};
 use crate::rows::{Likeliest, Match, Ngrams, Norm, Squares};
-use crate::stats;
 use crate::tensors::{TensorError, Tensors};
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
@@ -470,7 +470,7 @@ impl<'a> Model<'a> {
             tracing::info!("drafts come from the first next-token layer; {layers} more do nothing");
         }
         // Every token looks up rows all over the table, each a read from disk until it is in memory.
-        if stats::available().is_none_or(|free| gguf.read_ahead(TABLE, free).is_none()) {
+        if host::available().is_none_or(|free| gguf.read_ahead(TABLE, free).is_none()) {
             tracing::info!("{TABLE} stays on disk, as memory is short: new text decodes slower");
             lookup::start_readers();
             model.table_on_disk = true;
