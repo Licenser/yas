@@ -64,11 +64,14 @@ export class Server {
     return translated.html;
   }
 
-  // The answer to `messages` as it is written: its reasoning and texts, then how it ended and what
-  // it took. The model reasons with `effort`, as the server's menu names it, and for up to `budget`
-  // tokens, or any number when that is 0.
+  // The answer to a chat's `messages` as it is written: its reasoning and texts, then how it ended
+  // and what it took. The model reasons with `effort`, as the server's menu names it, and for up to
+  // `budget` tokens, or any number when that is 0.
   async *answer(messages, { effort, budget }, signal) {
-    const body = { messages, stream: true, stream_options: { include_usage: true } };
+    // The model's chat template decides what becomes of the reasoning of earlier answers.
+    const sent = messages.map(({ role, content, thought }) =>
+      ({ role, content, reasoning_content: thought || undefined }));
+    const body = { messages: sent, stream: true, stream_options: { include_usage: true } };
     if (effort) body.reasoning_effort = effort;
     if (budget) body.reasoning_budget_tokens = budget;
     const response = await this.ask("/v1/chat/completions", body, signal);

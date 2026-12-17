@@ -267,8 +267,7 @@ async function ask() {
   const drawing = draw(answer, answered);
   try {
     const asking = wanted();
-    const sent = talk.messages.map(({ role, content }) => ({ role, content }));
-    for await (const event of server.answer(sent, asking, control.signal)) {
+    for await (const event of server.answer(talk.messages, asking, control.signal)) {
       if (event.thought) answer.thought += event.thought;
       if (event.text) answer.content += event.text;
       if (event.finish) reply.finish = event.finish;
