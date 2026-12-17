@@ -3,6 +3,7 @@
 mod ahead;
 mod between;
 mod learned;
+mod products;
 mod queue;
 mod teller;
 #[cfg(test)]
@@ -15,7 +16,7 @@ pub use teller::Teller;
 use crate::calls::{Call, CallLog};
 use crate::drafting::{Breaker, DraftCounts, Due};
 use crate::generate::{self, Answered, Span};
-use crate::gpu::{Bytes, GpuError};
+use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::model::{Drafting, Model, Saved, SavedDrafting, Sequence};
 use crate::openai::{
     ChatCompletionRequest, FinishReason, FunctionCall, ModelId, Timings, TokenLogprob, Warning,
@@ -29,6 +30,7 @@ use crate::tokenizer::Tokenizer;
 use crate::tokens::{Position, TokenCount, TokenId};
 use ahead::{Copying, Resting};
 use between::{Work, next};
+use products::Products;
 use queue::{Entry, queue};
 use std::mem;
 use std::num::NonZeroUsize;
@@ -934,10 +936,11 @@ struct Desk<'m, 'g, 'd, 'a> {
 /// Answers the jobs of `queue` in turn until every handle on the engine has gone, in the
 /// conversations `holding` says; `learned` learns each answer's picks, `log` gets a line for each
 /// answer, `drafts` hold what decodes a new conversation with drafts and the breaker that rests the
-/// drafter, where something drafts for the model, and `teller` the board that counts what each
-/// answer came to. While no job waits it does the work between answers, in the order of its list:
-/// it learns the picks, tells the board what somebody looks at, and copies the conversations on the
-/// GPU to host memory.
+/// drafter, where something drafts for the model, `teller` the board that counts what each answer
+/// came to, and `cards` are all GPUs that work on the answers. While no job waits it does the work
+/// between answers, in the order of its list: it learns the picks, tells the board what somebody
+/// looks at, copies the conversations on the GPU to host memory, and times the products that the
+/// answers made.
 #[expect(
     clippy::too_many_arguments,
     reason = "the jobs and the model, then what answers are read, learned, logged and drafted with"
@@ -951,13 +954,16 @@ pub fn serve(
     log: Option<CallLog>,
     drafts: Option<(Drafting, Option<Breaker>)>,
     mut teller: Teller,
+    cards: &[Gpu],
 ) {
     let (drafts, breaker) = drafts.unzip();
     let mut breaker = breaker.flatten();
+    let mut products = Products::new(cards);
     let idle = Idle::new(holding.saved);
     let mut desk = Desk { model, idle };
     loop {
-        let works: &mut [&mut dyn Work<Desk>] = &mut [&mut learned, &mut teller, &mut Copying];
+        let works: &mut [&mut dyn Work<Desk>] =
+            &mut [&mut learned, &mut teller, &mut Copying, &mut products];
         let Some(mut job) = next(&queue, works, &mut desk) else {
             break;
         };

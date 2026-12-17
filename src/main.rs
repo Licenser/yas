@@ -288,6 +288,7 @@ impl Loading {
             self.log,
             drafts,
             teller,
+            &cards.0,
         );
     }
 }

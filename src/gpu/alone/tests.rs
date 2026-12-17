@@ -1,0 +1,138 @@
+use super::{Alone, SPREAD};
+use crate::gguf::GgmlType;
+use crate::gpu::{
+    Gpu, GpuMatrix, architecture, each_architecture, gpu_of, own_of_each_architecture,
+};
+use crate::matrix::Matrix;
+use crate::quant::fixture::drawn;
+use proptest::collection::btree_set;
+use proptest::prelude::*;
+use proptest::sample::select;
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
+use std::collections::BTreeSet;
+use std::sync::LazyLock;
+use std::time::Duration;
+
+/// The GPUs of the property that times, as timing a product keeps a GPU from every other thread.
+static OWN: LazyLock<Vec<Gpu>> = LazyLock::new(own_of_each_architecture);
+
+/// More ways than a few counts of tokens have to be timed.
+const MANY: usize = 200;
+
+/// `count` matrices of `kind`, each of `rows` rows of `cols` columns, on `gpu`.
+fn matrices(
+    gpu: &Gpu,
+    kind: GgmlType,
+    (count, rows, cols): (usize, usize, usize),
+    rng: &mut StdRng,
+) -> Vec<GpuMatrix> {
+    let dims = [cols, rows].map(|n| u64::try_from(n).unwrap());
+    let matrix = |_| {
+        let bytes = drawn(kind, rows, cols, rng);
+        gpu.matrix(&Matrix::new(kind, &dims, &bytes).unwrap())
+            .unwrap()
+    };
+    (0..count).map(matrix).collect()
+}
+
+proptest! {
+    // Each case starts kernels on the GPU.
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    /// Products are the same bits before their ways were timed and after, the timing comes to an
+    /// end, and then both ways are known for every count of tokens that came.
+    #[test]
+    fn timing_changes_no_product(
+        gpu in select((0..OWN.len()).collect::<Vec<_>>()),
+        kind in select(vec![GgmlType::Q4_K, GgmlType::Q8_0, GgmlType::IQ2_XS]),
+        (count, warps) in (1..4_usize, 1..5_usize),
+        cols in select(vec![256_usize, 1024, 2304]),
+        tokens in btree_set(2..=8_usize, 1..4),
+        seed in any::<u64>(),
+    ) {
+        let gpu = &OWN[gpu];
+        let mut rng = StdRng::seed_from_u64(seed);
+        let on = matrices(gpu, kind, (count, warps * 8, cols), &mut rng);
+        let most = tokens.last().unwrap() * cols;
+        let x: Vec<f32> = (0..most).map(|_| rng.random_range(-1.0..1.0)).collect();
+        let products = || -> Vec<Vec<u32>> {
+            let mut all = Vec::new();
+            for (matrix, tokens) in on.iter().flat_map(|m| tokens.iter().map(move |n| (m, n))) {
+                let mut out = gpu.zeros(tokens * matrix.rows()).unwrap();
+                let x = gpu.upload(&x[..tokens * cols]).unwrap();
+                matrix.apply(gpu, &x, &mut out).unwrap();
+                let got = gpu.download(&out).unwrap();
+                all.push(got.iter().map(|value| value.to_bits()).collect());
+            }
+            all
+        };
+        let before = products();
+        let slices = (0..MANY).take_while(|_| gpu.time_products().unwrap()).count();
+        prop_assert!(slices < MANY);
+        for &tokens in &tokens {
+            prop_assert!(gpu.alone().spreads(&on[0], tokens).is_some(), "{tokens} tokens");
+        }
+        prop_assert_eq!(products(), before);
+    }
+
+    /// Nothing is said of a count of tokens before it was looked at; the way named before both were
+    /// timed, as another count's times rule one out, is the sooner one, and so is the one named last.
+    #[test]
+    fn the_sooner_way_is_found(
+        architecture in architecture(),
+        ways in [(1..1000_u64, 0..100_u64), (1..1000_u64, 0..100_u64)],
+        counts in btree_set(2..=8_usize, 1..5),
+    ) {
+        let micros = |way: usize, tokens: usize| ways[way].0 + ways[way].1 * tokens as u64;
+        let gpu = gpu_of(architecture);
+        let mut rng = StdRng::seed_from_u64(0);
+        let on = matrices(gpu, GgmlType::Q8_0, (1, 8, 256), &mut rng);
+        let mut alone = Alone::default();
+        for &tokens in &counts {
+            prop_assert_eq!(alone.spreads(&on[0], tokens), None);
+        }
+        let mut timed = BTreeSet::new();
+        while let Some(trial) = alone.due() {
+            let tokens = trial.tokens;
+            for &later in counts.range(tokens + 1..) {
+                prop_assert_eq!(alone.spreads(&on[0], later), None, "{} tokens", later);
+            }
+            let both = [0, 1].iter().all(|&way| timed.contains(&(tokens, way)));
+            let told = alone.spreads(&on[0], tokens);
+            if both {
+                prop_assert!(told.is_some(), "{tokens} tokens");
+            } else if let Some(spreads) = told {
+                let sooner = micros(SPREAD, tokens) < micros(1 - SPREAD, tokens);
+                prop_assert_eq!(spreads, sooner, "{} tokens", tokens);
+            }
+            timed.insert((tokens, trial.run.way));
+            let time = micros(trial.run.way, trial.tokens);
+            alone.learn(&trial, Duration::from_micros(time));
+        }
+        for &tokens in &counts {
+            let [row, spread] = [1 - SPREAD, SPREAD].map(|way| micros(way, tokens));
+            let told = alone.spreads(&on[0], tokens);
+            prop_assert!(told.is_some());
+            if row.abs_diff(spread) * 4 > row.max(spread) {
+                prop_assert_eq!(told, Some(spread < row), "{} tokens", tokens);
+            }
+        }
+    }
+}
+
+/// A matrix freed meanwhile is neither kept nor timed.
+#[test]
+fn freed_matrices_are_forgotten() {
+    let gpu = &each_architecture()[0];
+    let on = matrices(
+        gpu,
+        GgmlType::Q8_0,
+        (1, 8, 256),
+        &mut StdRng::seed_from_u64(0),
+    );
+    let mut alone = Alone::default();
+    alone.spreads(&on[0], 2);
+    drop(on);
+    assert!(alone.due().is_none());
+}

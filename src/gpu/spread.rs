@@ -254,12 +254,6 @@ impl Gpu {
             .is_some_and(|few| tokens > 1 || few.few_bit())
     }
 
-    /// Whether a launch for `matrix` alone gives `tokens` tokens' products sooner than a warp to each
-    /// row does.
-    pub(super) fn spreads_alone(&self, matrix: &GpuMatrix, tokens: usize) -> bool {
-        tokens > self.backend().kept_tokens() && self.spreads(Sums::Single, matrix, tokens)
-    }
-
     /// Multiplies each of `matrices`, all of one shape, with its span of tokens: token `i` of a span
     /// `(first, tokens)` into row `first + i * step` of products in `out`, reading the int8 row of
     /// `rounded` that `row` gives for that row of products.

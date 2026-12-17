@@ -101,6 +101,14 @@ impl<const WAYS: usize> Quickest<WAYS> {
         }
     }
 
+    /// The way that is the quickest for work of `size`, once each was timed or is so far behind by the
+    /// times of sizes near it that the latest pick timed none.
+    #[must_use]
+    pub fn quickest(&self, size: usize) -> Option<usize> {
+        let class = self.classes.get(&class(size))?;
+        (class.timed() || class.runs < class.next.1).then_some(class.quickest)
+    }
+
     /// Learns that `run` took `time`.
     pub fn learn(&mut self, run: Run, time: Duration) {
         let Some(class) = self.classes.get_mut(&run.class) else {
@@ -152,6 +160,11 @@ impl<const WAYS: usize> Class<WAYS> {
         }
         class.settle();
         class
+    }
+
+    /// Whether each way was timed.
+    fn timed(&self) -> bool {
+        self.ways.iter().all(|way| way.times.held() > 0)
     }
 
     /// Has the next run try `way`, unless it is the quickest.

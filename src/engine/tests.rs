@@ -180,6 +180,7 @@ fn served(model: &mut Model, jobs: Vec<Job>) {
         None,
         None,
         untold(),
+        &[],
     );
 }
 
@@ -233,6 +234,7 @@ fn each_answer_is_told_with_what_it_came_to() {
         None,
         None,
         telling(&board),
+        &[],
     );
     // The first answer feeds the first of its two tokens; the second prompt goes on after it.
     let told: Vec<_> = (recent(&board).iter())
@@ -271,6 +273,7 @@ fn each_answer_is_logged_with_what_the_model_holds() {
         Some(log),
         None,
         untold(),
+        &[],
     );
     let lines: Vec<serde_json::Value> = (fs::read_to_string(&path).unwrap().lines())
         .map(|line| serde_json::from_str(line).unwrap())
@@ -446,6 +449,7 @@ fn answered(model: &mut Model, jobs: Vec<Job>, drafter: Option<&Drafter>, holdin
         None,
         drafts,
         untold(),
+        &[],
     );
 }
 
@@ -1652,6 +1656,7 @@ fn every_answers_picks_are_in_the_learned_profiles_file() {
             None,
             None,
             untold(),
+            &[],
         );
         model.places().take_picks()
     };
@@ -1923,6 +1928,7 @@ fn serving_tries_a_drafter_again_after_its_rest() {
         None,
         Some((drafting, Some(resting("1:1:64")))),
         telling(&board),
+        &[],
     );
     drop(answers);
     let read: Vec<_> = (recent(&board).iter())

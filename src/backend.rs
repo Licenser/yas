@@ -23,7 +23,7 @@ pub(crate) trait Backend: Sync {
     fn common(&self) -> Common;
 
     /// The tokens a multiprocessor's caches keep beside a matrix: more of them multiply it sooner
-    /// with the kernels of [`Few`] than with a warp to each row.
+    /// with the kernels of [`Few`] than with a warp to each row, as far as no GPU has timed its own.
     fn kept_tokens(&self) -> usize;
 
     /// The kernels over rows that any model runs.

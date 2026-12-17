@@ -5,10 +5,12 @@ pub(crate) mod fixture;
 #[cfg(test)]
 mod tests;
 
+mod alone;
 mod graph;
 mod slots;
 mod spread;
 
+use alone::Alone;
 pub use graph::Graph;
 pub use slots::Slot;
 
@@ -307,6 +309,8 @@ pub struct Gpu {
     resident_blocks: u32,
     /// The GPU's multiprocessors.
     multiprocessors: u32,
+    /// Which way matrices alone multiply a few tokens the sooner.
+    alone: Mutex<Alone>,
     capture: graph::Capture,
 }
 
@@ -1117,6 +1121,7 @@ impl Gpu {
             spread_shared: shared as usize,
             resident_blocks: multiprocessors.unsigned_abs() * BLOCKS_PER_MULTIPROCESSOR,
             multiprocessors: multiprocessors.unsigned_abs(),
+            alone: Mutex::default(),
             capture: graph::Capture::new(&context)?,
         })
     }
@@ -3818,17 +3823,18 @@ impl GpuMatrix {
         })
     }
 
-    /// Queues on `gpu` the products of up to [`FEW_TOKENS`] tokens' int8 rows in `rounded` with
-    /// every row, into `out` a token's outputs after another's.
+    /// Queues on `gpu` the products of every row with the int8 rows in `rounded` of as many tokens as
+    /// given beside them, up to [`FEW_TOKENS`], into `out` a token's outputs after another's: spread
+    /// over the GPU where it `spreads`, else with a warp to each row, which gives the same floats.
     fn few_in_int8(
         &self,
         gpu: &Gpu,
         kernels: &Int8<Kernel>,
-        rounded: &CudaSlice<u8>,
+        (rounded, tokens): (&CudaSlice<u8>, usize),
+        spreads: bool,
         out: &mut CudaSlice<f32>,
-        tokens: usize,
     ) -> Result<(), GpuError> {
-        if gpu.spreads_alone(self, tokens) {
+        if spreads {
             let (spans, out) = ((&[(0, tokens)][..], 1), &mut out.slice_mut(..));
             return gpu.spread_products(Sums::Single, &[self], spans, |t| t, rounded, out);
         }
@@ -3884,7 +3890,8 @@ impl GpuMatrix {
         let rows_of_x = x.int8_rows(gpu, cols)?;
         let rounded = &*rows_of_x;
         if tokens <= FEW_TOKENS {
-            return self.few_in_int8(gpu, kernels, rounded, out, tokens);
+            let spreads = gpu.spreads_alone(self, tokens);
+            return self.few_in_int8(gpu, kernels, (rounded, tokens), spreads, out);
         }
         let bytes = self.bytes();
         let (tile, Kernel { name, function, .. }) = if count <= INT8_NARROW {
