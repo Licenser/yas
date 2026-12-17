@@ -2,7 +2,8 @@
 //! on the GPU that runs the layer.
 
 use crate::experts::places::Held;
-use crate::experts::{self, Expert};
+use crate::experts::table::Picking;
+use crate::experts::{self, Early, Expert};
 use crate::gpu::{Buffer, Gpu, GpuError, TokenFloats, Tokens};
 use crate::qwen4::kernels::{Kernels, Route};
 use crate::weights::Weights;
@@ -32,6 +33,28 @@ pub enum Output {
     },
 }
 
+/// The work of a layer's experts queued ahead of its routes.
+pub enum Started<'g> {
+    /// The shared expert's outputs, gated, and the routes on their way to the host.
+    Routed(Early<'g>),
+    /// A few tokens' shared expert's outputs, ungated, and the picks the GPU runs by itself.
+    Picked {
+        shared: Buffer<f32>,
+        picking: Picking<'g>,
+    },
+}
+
+impl Started<'_> {
+    /// Whether the rest waits for the routes.
+    #[must_use]
+    pub fn waits(&self) -> bool {
+        match self {
+            Self::Routed(_) => true,
+            Self::Picked { picking, .. } => picking.waits(),
+        }
+    }
+}
+
 impl<'a> Moe<'a> {
     /// The matrices every token is multiplied with: the router's and the shared expert's.
     pub(crate) fn weights_mut(&mut self) -> impl Iterator<Item = &mut Weights<'a>> {
@@ -39,49 +62,44 @@ impl<'a> Moe<'a> {
     }
 
     /// Whether a pass of `tokens` tokens multiplies them on `gpu` from their int8 rows, which
-    /// [`Moe::apply`] then takes, its experts where `held` has them.
+    /// [`Moe::start`] then takes, its experts where `held` has them.
     #[must_use]
     pub fn takes_rows(&self, held: &Held, gpu: &Gpu, tokens: usize) -> bool {
         held.picks_here(&self.routed, tokens) || self.routed.reads_int8(gpu, tokens)
     }
 
-    /// The sum of each token's experts' outputs, weighed as the router says, and of its shared
-    /// expert's output, gated by `shared_gate`, the routed experts run where `held` has them; a single
-    /// token's experts read its int8 row where given, its picks are `route` where its read routed it,
-    /// and a few tokens' output comes in parts where the GPU picks their experts by itself.
+    /// The experts' work for the tokens of `x` that waits for no routes, the routed experts where
+    /// `held` has them; a single token's experts read its int8 row where given, its picks are `route`
+    /// where its read routed it, and the GPU picks a few tokens' experts by itself where it can.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot do the work.
-    pub fn apply(
+    pub fn start(
         &self,
         kernels: &Kernels,
-        held: &mut Held<'_, 'a>,
+        held: &Held<'_, 'a>,
         x: &TokenFloats,
         route: Option<Route>,
-    ) -> Result<Output, GpuError> {
+    ) -> Result<Started<'a>, GpuError> {
         let tokens = x.tokens().len() / self.routed.width();
         if held.picks_here(&self.routed, tokens) {
-            return self.apply_few(kernels, held, x, route);
+            return self.start_few(kernels, held, x, route);
         }
         let mut early = held.start(&self.routed, x.tokens())?;
         // The shared expert runs while the host waits for the routes.
         early.add_to(self.gated(kernels, x)?);
-        Ok(Output::Summed(held.finish(
-            &self.routed,
-            x.tokens(),
-            early,
-        )?))
+        Ok(Started::Routed(early))
     }
 
-    /// [`Moe::apply`] for a few tokens, whose experts the GPU picks by itself.
-    fn apply_few(
+    /// [`Moe::start`] for a few tokens, whose experts the GPU picks by itself.
+    fn start_few(
         &self,
         kernels: &Kernels,
-        held: &mut Held<'_, 'a>,
+        held: &Held<'_, 'a>,
         x: &TokenFloats,
         route: Option<Route>,
-    ) -> Result<Output, GpuError> {
+    ) -> Result<Started<'a>, GpuError> {
         let (gpu, rows, dim) = (kernels.gpu, &kernels.rows, self.routed.width());
         let tokens = x.tokens().len() / dim;
         let rounded = &*x.tokens().int8_rows(gpu, dim)?;
@@ -98,8 +116,33 @@ impl<'a> Moe<'a> {
                 held.start_picks(&self.routed, read(), (&ids, &weights))
             },
         )?;
-        let picked = held.finish_picks(&self.routed, picking, tokens)?;
-        Ok(Output::Parts { shared, picked })
+        Ok(Started::Picked { shared, picking })
+    }
+
+    /// The sum of each token's experts' outputs, weighed as the router says, and of its shared
+    /// expert's output, gated by `shared_gate`, after the work `started` for the tokens of `x`; a few
+    /// tokens' output comes in parts where the GPU picks their experts by itself.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when a GPU cannot do the work.
+    pub fn finish(
+        &self,
+        held: &mut Held<'_, 'a>,
+        x: &TokenFloats,
+        started: Started<'a>,
+    ) -> Result<Output, GpuError> {
+        match started {
+            Started::Routed(early) => {
+                let summed = held.finish(&self.routed, x.tokens(), early)?;
+                Ok(Output::Summed(summed))
+            }
+            Started::Picked { shared, picking } => {
+                let tokens = x.tokens().len() / self.routed.width();
+                let picked = held.finish_picks(&self.routed, picking, tokens)?;
+                Ok(Output::Parts { shared, picked })
+            }
+        }
     }
 
     /// The shared expert's output for the tokens of `x`, gated.

@@ -31,8 +31,8 @@ pub trait Layers<'a> {
     /// [`GpuError::Driver`] when the GPU cannot do the work.
     fn ready(&mut self, layer: usize, looked_up: &mut LookedUp) -> Result<(), GpuError>;
 
-    /// Queues the work of `layer` that waits for no routes, `after` the one before it where the rest
-    /// of that one is still to be queued.
+    /// Queues the work of `layer` that waits for no routes, all of it where none does, `after` the one
+    /// before it where the rest of that one is still to be queued.
     ///
     /// # Errors
     ///
@@ -41,7 +41,7 @@ pub trait Layers<'a> {
         &mut self,
         layer: usize,
         after: Option<&Self::Started>,
-        held: &Held<'_, 'a>,
+        held: &mut Held<'_, 'a>,
     ) -> Result<Self::Started, GpuError>;
 
     /// Queues the rest of `layer` after the work `started`, once its routes are back.
@@ -115,6 +115,8 @@ pub fn run<'a, L: Layers<'a>>(
             None => layers.start(layer, None, held)?,
         };
         if let Some(graph) = graphs.next() {
+            // Its copies go on other queues, which a capture does not take in.
+            held.keep_up()?;
             let work = || layers.start(layer + 1, Some(&started), held);
             captured = Some((gpu.capture(graph, work)?, graph));
         }

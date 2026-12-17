@@ -11,7 +11,7 @@ pub(crate) mod placement;
 pub mod places;
 pub mod profile;
 mod routed;
-mod table;
+pub(crate) mod table;
 #[cfg(test)]
 mod tests;
 use crate::experts::card::Card;

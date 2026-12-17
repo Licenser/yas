@@ -13,13 +13,14 @@ use crate::experts::places::{Blocks, Held, Lending, Places, Settings};
 use crate::experts::profile::Profile;
 use crate::experts::{self, Expert, Picking, Router};
 use crate::gguf::Gguf;
-use crate::gpu::{self, Buffer, Bytes, Gpu, GpuError, GpuMatrix, Graph, Lane, TokenFloats, Tokens};
+use crate::gpu::{self, Buffer, Bytes, Gpu, GpuError, GpuMatrix, TokenFloats, Tokens};
 use crate::host;
 use crate::index::{Exact, IndexHeads, Seen};
-use crate::lookup::{self, Lookup};
+use crate::lookup::{self, LookedUp, Lookup};
 use crate::matrix::Matrix;
 use crate::ngram::{Before, HashTables, Hashes, Lookback, NgramHash, NgramRules};
 use crate::pass::length::Lengths;
+use crate::pass::{self, Graphs, Layers};
 use crate::payoff;
 use crate::probes;
 use crate::products::{self, Written};
@@ -28,7 +29,7 @@ use crate::qwen4::kernels::{
     HeadsIn, Kernels, Mask, MoeParts, PERSIST_TOKENS, Picks, Prepare, Route, RoutedRead,
 };
 use crate::qwen4::memory::{self, KEPT, PASS};
-use crate::qwen4::moe::{FEW, Moe, Output};
+use crate::qwen4::moe::{self, FEW, Moe, Output};
 use crate::rows::{Likeliest, Match, Ngrams, Norm, Score, Squares};
 use crate::sequence::{self, Part, Parts, Walk};
 use crate::tensors::{TensorError, Tensors};
@@ -38,7 +39,7 @@ use crate::weights::plan::{Plan, ReadError};
 use cudarc::driver::{CudaSlice, CudaView};
 use half::f16;
 use std::ops::Range;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Why a Qwen4 model cannot be loaded.
@@ -176,9 +177,8 @@ pub struct Model<'a> {
     places: Arc<Places<'a>>,
     head: Hyper<'a>,
     output: Weights<'a>,
-    /// For each count of tokens up to [`FEW`], each layer's graph, which a pass of that many
-    /// tokens captures and launches.
-    graphs: Mutex<Vec<Vec<Graph>>>,
+    /// Each layer's work up to its routes, captured.
+    graphs: Graphs,
 }
 
 /// A layer's part of a sequence's state.
@@ -361,11 +361,7 @@ impl<'a> Model<'a> {
             gpu,
             places,
             room: Bytes(0),
-            graphs: Mutex::new(
-                (0..FEW)
-                    .map(|_| config.layers.iter().map(|_| Graph::default()).collect())
-                    .collect(),
-            ),
+            graphs: Graphs::new(config.layers.len()),
             config,
         };
         model.place(gguf)?;
@@ -926,8 +922,7 @@ impl<'a> Model<'a> {
         // SAFETY: a pass of a few tokens reads copies of experts once their markers are reached, and
         // copies only into slots.
         let _untracked = few.then(|| unsafe { self.gpu.untracked() });
-        // The host has its part in a layer between two launches.
-        let captures = few && self.gpu.captures() && held.runs_alone();
+        let captures = few && self.gpu.captures();
         // A pass whose every row the caller reads can be taken back after its first token.
         let back = each && few && last.len() > 1;
         let streams = self.pass(last, sequence, &mut held, back, captures)?;
@@ -1200,13 +1195,13 @@ impl<'a> Model<'a> {
         let mut streams = next.pair.apply_on_gpu(gpu, paired.tokens())?;
         // The widest rows of a pass, let go before the layer takes its own.
         drop(paired);
-        self.run_block(&next.layer, state, None, &mut streams, start, held)?;
+        self.run_block(&next.layer, state, &mut streams, start, held)?;
         Ok(streams)
     }
 
     /// Runs one pass of `tokens`, at least one, which can be taken `back` inside, its experts where
-    /// `held` has them; each layer captured into its graph and launched where `captures`; the streams
-    /// of all of them.
+    /// `held` has them, each layer's work up to its routes captured into its graph where `captures`;
+    /// the streams of all of them.
     fn pass(
         &self,
         tokens: &[TokenId],
@@ -1215,7 +1210,7 @@ impl<'a> Model<'a> {
         back: bool,
         captures: bool,
     ) -> Result<Buffer<f32>, GpuError> {
-        let (gpu, count) = (self.gpu, tokens.len());
+        let (gpu, config, count) = (self.gpu, &self.config, tokens.len());
         self.catch_up(sequence, held)?;
         sequence.begin(Some(gpu), tokens, back)?;
         let start = sequence.next().0 as usize;
@@ -1224,75 +1219,59 @@ impl<'a> Model<'a> {
         if back {
             self.make_steps(&mut parts.steps, count)?;
         }
-        let copies = self.config.hyper.copies;
-        let mut streams =
-            lookup::streams_on_gpu(&self.kernels.rows, &self.embedding, tokens, copies)?;
+        let hashes = self.ngrams.hash(tokens, &mut parts.notes.lookback);
+        let looks_up = |layer| (layer == config.ple.layer).then(|| self.lookup(&hashes));
+        let lookups = (0..self.layers.len()).map(looks_up);
+        let mut looked_up = LookedUp::new(gpu, held.lane(), lookups);
+        let rows = &self.kernels.rows;
+        let streams = lookup::streams_on_gpu(rows, &self.embedding, tokens, config.hyper.copies)?;
         // Uploaded before a graph captures the work that reads them.
-        let heads = self.config.indexer.heads;
-        self.kernels.rows.ones(count * heads)?;
-        let mut graphs =
-            captures.then(|| self.graphs.lock().unwrap_or_else(PoisonError::into_inner));
-        for l in 0..self.layers.len() {
-            // A large pass's streamed experts are copied a layer ahead, beside the work before them.
-            held.copy_ahead(&self.layers[l].moe.routed, count)?;
-            let mut work = || self.run_layer(l, (tokens, start), &mut streams, parts, held, back);
-            match graphs.as_mut() {
-                // The host captures a layer while the GPU runs the one before.
-                Some(graphs) => {
-                    let graph = &mut graphs[count - 1][l];
-                    gpu.capture(graph, work)?;
-                    gpu.launch(graph)?;
-                }
-                None => work()?,
-            }
-            if let Some(following) = self.layers.get(l + 1) {
-                held.copy_ahead(&following.moe.routed, count)?;
-            }
-        }
+        rows.ones(count * config.indexer.heads)?;
+        let mut graphs = captures.then(|| self.graphs.of(count));
+        let mut pass = Pass {
+            model: self,
+            tokens: count,
+            start,
+            back,
+            parts,
+            streams,
+        };
+        let graphs = graphs.as_deref_mut();
+        pass::run(gpu, &mut pass, &mut looked_up, held, graphs)?;
+        let streams = pass.streams;
         sequence.read_to(Position::after(start + count));
         Ok(streams)
     }
 
-    /// Runs layer `l` on the streams of a pass of `tokens` from position `start` on, which can be
-    /// taken `back` inside.
-    fn run_layer(
-        &self,
-        l: usize,
-        (tokens, start): (&[TokenId], usize),
-        streams: &mut CudaSlice<f32>,
-        parts: &mut Remembered,
-        held: &mut Held<'_, 'a>,
-        back: bool,
-    ) -> Result<(), GpuError> {
-        if l == self.config.ple.layer {
-            self.add_ple(tokens, streams, parts, back)?;
-        }
-        let steps = parts.steps.get_mut(l).and_then(Option::as_mut);
-        let steps = steps.filter(|_| back);
-        self.run_block(
-            &self.layers[l],
-            &mut parts.layers[l],
-            steps,
-            streams,
-            start,
-            held,
-        )
-    }
-
     /// Runs `layer` with its part `state` of a sequence on the streams of tokens from position
-    /// `start` on, its delta net's state after each token but the last to `steps` where given.
+    /// `start` on.
     fn run_block(
         &self,
         layer: &Layer<'a>,
         state: &mut LayerState,
-        steps: Option<&mut DeltaSteps>,
         streams: &mut CudaSlice<f32>,
         start: usize,
         held: &mut Held<'_, 'a>,
     ) -> Result<(), GpuError> {
+        match self.start_block(layer, (state, None), streams, start, held)? {
+            Some(started) => self.finish_block(layer, streams, started, held),
+            None => Ok(()),
+        }
+    }
+
+    /// Runs `layer` with its part `state` of a sequence on the streams of tokens from position
+    /// `start` on as far as it goes before its routes, its delta net's state after each token but the
+    /// last to `steps` where given; gives what is left of it, nothing where no routes are waited for.
+    fn start_block(
+        &self,
+        layer: &Layer<'a>,
+        (state, steps): (&mut LayerState, Option<&mut DeltaSteps>),
+        streams: &mut CudaSlice<f32>,
+        start: usize,
+        held: &mut Held<'_, 'a>,
+    ) -> Result<Option<Started<'a>>, GpuError> {
         let config = &self.config;
-        let (copies, rank) = (config.hyper.copies, config.hyper.rank);
-        let count = streams.len() / (copies * config.dim);
+        let count = streams.len() / (config.hyper.copies * config.dim);
         let mixer = match layer.mix {
             Mix::Delta { .. } => c"delta net",
             Mix::Attention(_) => c"attention",
@@ -1313,7 +1292,34 @@ impl<'a> Model<'a> {
             projected,
             route,
         } = self.read(streams, &layer.before_moe, int8, routes)?;
-        match layer.moe.apply(&self.kernels, held, &x, route)? {
+        let experts = layer.moe.start(&self.kernels, held, &x, route)?;
+        let started = Started {
+            x,
+            projected,
+            experts,
+        };
+        if started.experts.waits() {
+            return Ok(Some(started));
+        }
+        self.finish_block(layer, streams, started, held)?;
+        Ok(None)
+    }
+
+    /// Runs the rest of `layer` after the work `started`: its experts' write into the streams.
+    fn finish_block(
+        &self,
+        layer: &Layer<'a>,
+        streams: &mut CudaSlice<f32>,
+        started: Started<'a>,
+        held: &mut Held<'_, 'a>,
+    ) -> Result<(), GpuError> {
+        let (copies, rank) = (self.config.hyper.copies, self.config.hyper.rank);
+        let Started {
+            x,
+            projected,
+            experts,
+        } = started;
+        match layer.moe.finish(held, &x, experts)? {
             Output::Summed(out) => {
                 (self.kernels).hyper_write(streams, &out, &projected, rank, copies)?;
             }
@@ -1732,22 +1738,20 @@ impl<'a> Model<'a> {
         Ok(Some(Index::Mask(mask)))
     }
 
-    /// Adds the per-layer embedding of the tokens' n-grams to their streams, in a pass that can be
-    /// taken `back` inside.
+    /// Adds the per-layer embedding of the tokens' n-grams, whose rows are `looked_up`, to their
+    /// streams, in a pass that can be taken `back` inside.
     fn add_ple(
         &self,
-        tokens: &[TokenId],
+        looked_up: &CudaSlice<f32>,
         streams: &mut CudaSlice<f32>,
         held: &mut Remembered,
         back: bool,
     ) -> Result<(), GpuError> {
-        let gpu = self.gpu;
         let p = &self.config.ple;
-        probes::ngrams_start(p.layer, tokens.len());
-        let hashes = self.ngrams.hash(tokens, &mut held.notes.lookback);
-        let looked_up = self.lookup(&hashes).on_gpu(gpu, Lane::Work)?;
+        let width = self.config.hyper.copies * self.config.dim;
+        probes::ngrams_start(p.layer, streams.len() / width);
         let both = [&self.ple.key, &self.ple.value];
-        let [keys, values] = products::of_each(gpu, both, Tokens::Floats(&looked_up))?;
+        let [keys, values] = products::of_each(self.gpu, both, Tokens::Floats(looked_up))?;
         let [key, stream, conv] = self.ple.norms.each_ref().map(|n| &**n);
         let (copies, eps) = (self.config.hyper.copies, self.config.norm_eps);
         let ngrams = Ngrams {
@@ -1793,6 +1797,77 @@ impl Index {
                 ratio,
             },
             Self::Mask(mask) => Picks::Mask(mask),
+        }
+    }
+}
+
+/// A layer queued up to its routes.
+struct Started<'g> {
+    /// The experts' input, and the projections that weigh their write.
+    x: TokenFloats,
+    projected: Buffer<f32>,
+    experts: moe::Started<'g>,
+}
+
+/// A pass through the layers of `model`.
+struct Pass<'p, 'a> {
+    model: &'p Model<'a>,
+    tokens: usize,
+    /// Where it starts.
+    start: usize,
+    /// Whether it can be taken back inside.
+    back: bool,
+    parts: &'p mut Remembered,
+    streams: Buffer<f32>,
+}
+
+impl<'a> Layers<'a> for Pass<'_, 'a> {
+    /// What is left of a layer, nothing where it waits for no routes.
+    type Started = Option<Started<'a>>;
+
+    fn count(&self) -> usize {
+        self.model.layers.len()
+    }
+
+    fn moe(&self, layer: usize) -> &experts::Moe<'a> {
+        &self.model.layers[layer].moe.routed
+    }
+
+    fn tokens(&self, _: usize) -> usize {
+        self.tokens
+    }
+
+    /// Adds the per-layer embedding ahead of its layer.
+    fn ready(&mut self, layer: usize, looked_up: &mut LookedUp) -> Result<(), GpuError> {
+        match looked_up.take(layer) {
+            Some(rows) => (self.model).add_ple(&rows, &mut self.streams, self.parts, self.back),
+            None => Ok(()),
+        }
+    }
+
+    /// Each layer adds to the streams in place, so it reads them where the one before it does.
+    fn start(
+        &mut self,
+        layer: usize,
+        _: Option<&Self::Started>,
+        held: &mut Held<'_, 'a>,
+    ) -> Result<Self::Started, GpuError> {
+        let steps = self.parts.steps.get_mut(layer).and_then(Option::as_mut);
+        let state = (&mut self.parts.layers[layer], steps.filter(|_| self.back));
+        let block = &self.model.layers[layer];
+        (self.model).start_block(block, state, &mut self.streams, self.start, held)
+    }
+
+    fn finish(
+        &mut self,
+        layer: usize,
+        started: Self::Started,
+        held: &mut Held<'_, 'a>,
+    ) -> Result<(), GpuError> {
+        let block = &self.model.layers[layer];
+        match started {
+            Some(started) => (self.model).finish_block(block, &mut self.streams, started, held),
+            None => Ok(()),
         }
     }
 }

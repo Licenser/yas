@@ -132,18 +132,36 @@ fn counts(model: &Model, places: usize) -> Vec<usize> {
     (0..places).map(at).collect()
 }
 
-/// Passes of a few tokens whose experts are all on the GPU, in a type whose picks the host reads
-/// first, give the logits they give where no pass is captured.
+/// A pass of a few tokens whose layers are captured gives the logits of one whose layers are queued
+/// directly, also where the host reads the picks or runs some of the experts.
 #[test]
-fn passes_the_host_has_a_part_in_give_their_logits_where_others_are_captured() {
-    on_each(&qwen4(FLOATS, VOCAB), |model| {
-        let (tokens, chunks) = (text(20), [1, 3, 8, 1, 7]);
-        let got = each(model, &tokens, &chunks);
-        model.gpu.set_captures(false);
-        let queued = each(model, &tokens, &chunks);
-        model.gpu.set_captures(true);
-        assert!(bits(&got) == bits(&queued), "the same logits");
-    });
+fn captured_layers_give_the_logits_of_queued_ones_wherever_their_experts_lie() {
+    let tokens = text(20);
+    // Between passes, experts move as their copies land, so those that move run one pass alone.
+    let passes: [(usize, &[usize]); 4] = [
+        (EVERY - 1, &[FEW]),
+        (EVERY, &[1, 3, 8, 1, 7]),
+        (EVERY - 1, &[1]),
+        (0, &[FEW]),
+    ];
+    for (kinds, passes) in [(LEVELS, &passes[..]), (FLOATS, &passes[..1])] {
+        let gguf = tiny(kinds, VOCAB);
+        for gpu in own_of_each_architecture() {
+            for &(experts, chunks) in passes {
+                let read = &tokens[..chunks.iter().sum()];
+                let [captured, queued] = [true, false].map(|captures| {
+                    gpu.set_captures(captures);
+                    let model = among(&gguf, std::slice::from_ref(&gpu), false, experts, 0);
+                    each(&model, read, chunks)
+                });
+                let on = gpu.architecture();
+                assert!(
+                    bits(&captured) == bits(&queued),
+                    "{on:?} {experts} {chunks:?}"
+                );
+            }
+        }
+    }
 }
 
 /// A prompt read in one pass, in several and token by token gives the same logits within the

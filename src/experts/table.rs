@@ -106,6 +106,16 @@ pub struct Picking<'g> {
     back: Option<Back<'g>>,
 }
 
+impl Picking<'_> {
+    /// Whether the rest of them waits for the routes, as experts of the layer lie elsewhere.
+    #[must_use]
+    pub fn waits(&self) -> bool {
+        self.back
+            .as_ref()
+            .is_some_and(|back| back.missing.is_some())
+    }
+}
+
 /// What of a few tokens' picks is on its way to the host.
 struct Back<'g> {
     ids: Download<'g, u32>,

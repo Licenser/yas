@@ -1228,14 +1228,6 @@ impl<'a> Held<'_, 'a> {
         }
     }
 
-    /// Whether the host has no part in the pass's layers: its card runs every expert there is, so that
-    /// none moves, and the GPU picks among those of each of them by itself.
-    #[must_use]
-    pub fn runs_alone(&self) -> bool {
-        let table = |row: usize| self.state.cards[self.here].table(row).is_some();
-        self.settled && self.tokens <= STEP_TOKENS && self.rows.clone().all(table)
-    }
-
     /// Readies the layers of `moes` for the GPU to pick among their experts by itself, before the
     /// pass queues its first.
     ///
@@ -1443,8 +1435,12 @@ impl<'a> Held<'_, 'a> {
     }
 
     /// Learns from what the layer run last picked, and moves a single token's hottest to the first
-    /// card while the GPU runs the next layers.
-    fn keep_up(&mut self) -> Result<(), GpuError> {
+    /// card while the GPU runs the next layers; nothing is left of it until another layer is run.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when a GPU cannot queue the copies.
+    pub fn keep_up(&mut self) -> Result<(), GpuError> {
         let state = &mut *self.state;
         if mem::take(&mut self.trades) {
             state.choose_trades();

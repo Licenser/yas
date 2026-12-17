@@ -1196,7 +1196,7 @@ impl<'a> Layers<'a> for Pass<'_, 'a, '_> {
         &mut self,
         layer: usize,
         after: Option<&Started<'a>>,
-        held: &Held<'_, 'a>,
+        held: &mut Held<'_, 'a>,
     ) -> Result<Started<'a>, GpuError> {
         let block = &self.model.blocks[layer];
         // An engram's step and a tap add the output to the streams ahead of their block.
