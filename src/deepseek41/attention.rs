@@ -268,22 +268,28 @@ impl Memory {
 }
 
 impl Memory {
-    /// A copy of the memory in host memory, its keys copied from `gpu`, the GPU that runs
-    /// attention, when they are there.
+    /// A copy of the memory in host memory, but for the keys on a GPU, which
+    /// [`Memory::save_layer`] copies.
+    #[must_use]
+    pub fn saving(&self) -> SavedMemory {
+        SavedMemory {
+            windows: self.windows.clone(),
+            compressed: self.compressed.clone(),
+            gpu: self.gpu.as_ref().map(|_| gpu::SavedKeys::default()),
+        }
+    }
+
+    /// Copies the first layer's keys that `saved` lacks from `gpu`, the GPU that runs attention,
+    /// and gives whether it lacked one.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot copy them.
-    pub fn save(&self, gpu: Option<&Gpu>) -> Result<SavedMemory, GpuError> {
-        let keys = match (&self.gpu, gpu) {
-            (Some(keys), Some(gpu)) => Some(keys.save(gpu)?),
-            _ => None,
-        };
-        Ok(SavedMemory {
-            windows: self.windows.clone(),
-            compressed: self.compressed.clone(),
-            gpu: keys,
-        })
+    pub fn save_layer(&self, gpu: Option<&Gpu>, saved: &mut SavedMemory) -> Result<bool, GpuError> {
+        match (&self.gpu, gpu, &mut saved.gpu) {
+            (Some(keys), Some(gpu), Some(saved)) => keys.save_layer(gpu, saved),
+            _ => Ok(false),
+        }
     }
 
     /// The memory `saved` holds, its keys on `gpu`, the GPU that runs attention, where they were

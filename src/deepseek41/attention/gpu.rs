@@ -234,7 +234,7 @@ struct MarkedRows {
 
 /// A sequence's keys on a GPU, copied to host memory: each layer's ring, and what each compressing
 /// layer has written.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct SavedKeys {
     rings: Vec<Vec<f32>>,
     compressed: Vec<Option<SavedCompressed>>,
@@ -579,10 +579,15 @@ impl GpuKeys {
         Ok(true)
     }
 
-    /// A copy of the keys in host memory.
-    pub(super) fn save(&self, gpu: &Gpu) -> Result<SavedKeys, GpuError> {
-        let layer = |layer: &Compressed| {
-            Ok(SavedCompressed {
+    /// Copies the first layer's keys that `saved` lacks to it, and gives whether it lacked one.
+    pub(super) fn save_layer(&self, gpu: &Gpu, saved: &mut SavedKeys) -> Result<bool, GpuError> {
+        let layer = saved.rings.len();
+        let (Some(ring), Some(compressed)) = (self.rings.get(layer), self.compressed.get(layer))
+        else {
+            return Ok(false);
+        };
+        let rows = |layer: &Compressed| {
+            Ok::<_, GpuError>(SavedCompressed {
                 keys: match &layer.keys {
                     Keys::Floats(rows) => SavedRows::Floats(rows.save(gpu)?),
                     Keys::Halves(rows) => SavedRows::Halves(rows.save(gpu)?),
@@ -591,12 +596,10 @@ impl GpuKeys {
                 pending: layer.pending.save(gpu)?,
             })
         };
-        Ok(SavedKeys {
-            rings: (self.rings.iter().map(|ring| gpu.download(ring))).collect::<Result<_, _>>()?,
-            compressed: (self.compressed.iter())
-                .map(|held| held.as_ref().map(layer).transpose())
-                .collect::<Result<_, GpuError>>()?,
-        })
+        let compressed = compressed.as_ref().map(rows).transpose()?;
+        saved.rings.push(gpu.download(ring)?);
+        saved.compressed.push(compressed);
+        Ok(true)
     }
 
     /// The keys `saved` holds, on `gpu`.

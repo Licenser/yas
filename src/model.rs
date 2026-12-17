@@ -25,6 +25,9 @@ pub enum Saved {
     Qwen4(qwen4::model::Saved),
 }
 
+/// A copy of a sequence to host memory under way, which may lack parts of it.
+pub struct Saving(Saved);
+
 impl Saved {
     /// Where the sequence can go back to, earliest first.
     #[must_use]
@@ -155,7 +158,8 @@ impl Model<'_> {
         }
     }
 
-    /// A copy of `sequence` in host memory, with its marks.
+    /// The start of a copy of `sequence` in host memory, with its marks: [`Model::save_part`] adds
+    /// its parts and [`Model::saved`] ends it.
     ///
     /// # Errors
     ///
@@ -164,14 +168,50 @@ impl Model<'_> {
     /// # Panics
     ///
     /// When `sequence` is of another model.
-    pub fn save(&self, sequence: &Sequence) -> Result<Saved, GpuError> {
-        Ok(match (self, sequence) {
-            (Self::DeepSeek(model), Sequence::DeepSeek(sequence)) => {
-                Saved::DeepSeek(model.save(sequence)?)
+    pub fn saving(&self, sequence: &Sequence) -> Result<Saving, GpuError> {
+        Ok(Saving(match (self, sequence) {
+            (Self::DeepSeek(_), Sequence::DeepSeek(sequence)) => Saved::DeepSeek(sequence.saving()),
+            (Self::Qwen4(model), Sequence::Qwen4(sequence)) => {
+                Saved::Qwen4(model.saving(sequence)?)
             }
-            (Self::Qwen4(model), Sequence::Qwen4(sequence)) => Saved::Qwen4(model.save(sequence)?),
             _ => panic!("a sequence of another model"),
-        })
+        }))
+    }
+
+    /// Copies the next part of `sequence`, about a layer's, to `saving`, a copy of it as it still
+    /// is, and gives whether one was left.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot copy it.
+    ///
+    /// # Panics
+    ///
+    /// When `sequence` or `saving` is of another model.
+    pub fn save_part(&self, sequence: &Sequence, saving: &mut Saving) -> Result<bool, GpuError> {
+        match (self, sequence, &mut saving.0) {
+            (Self::DeepSeek(model), Sequence::DeepSeek(sequence), Saved::DeepSeek(saved)) => {
+                model.save_part(sequence, saved)
+            }
+            (Self::Qwen4(model), Sequence::Qwen4(sequence), Saved::Qwen4(saved)) => {
+                model.save_part(sequence, saved)
+            }
+            _ => panic!("a sequence of another model"),
+        }
+    }
+
+    /// The copy of `sequence` that `saving` began, with the parts it lacks.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot copy them.
+    ///
+    /// # Panics
+    ///
+    /// When `sequence` or `saving` is of another model.
+    pub fn saved(&self, sequence: &Sequence, mut saving: Saving) -> Result<Saved, GpuError> {
+        while self.save_part(sequence, &mut saving)? {}
+        Ok(saving.0)
     }
 
     /// The sequence `saved` holds, back where the model runs it.

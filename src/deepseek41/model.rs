@@ -1450,6 +1450,16 @@ impl Sequence {
     pub const fn next(&self) -> Position {
         self.next
     }
+
+    /// The start of a copy in host memory, whose parts [`Model::save_part`] copies.
+    pub(crate) fn saving(&self) -> Saved {
+        Saved {
+            memory: self.memory.saving(),
+            lookback: self.lookback.clone(),
+            next: self.next,
+            marks: Vec::new(),
+        }
+    }
 }
 
 /// How many marks a sequence keeps: its latest.
@@ -2047,19 +2057,34 @@ impl<'a> Model<'a> {
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot copy it.
-    pub fn save(&self, sequence: &Sequence) -> Result<Saved, GpuError> {
+    #[cfg(test)]
+    fn save(&self, sequence: &Sequence) -> Result<Saved, GpuError> {
+        let mut saved = sequence.saving();
+        while self.save_part(sequence, &mut saved)? {}
+        Ok(saved)
+    }
+
+    /// Copies the first part of `sequence` that `saved` lacks, a layer's keys or a mark, and gives
+    /// whether it lacked one.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot copy it.
+    pub(crate) fn save_part(
+        &self,
+        sequence: &Sequence,
+        saved: &mut Saved,
+    ) -> Result<bool, GpuError> {
         let gpu = self.gpu();
-        let mark = |mark: &Mark| Ok((mark.at, mark.lookback.clone(), mark.memory.save(gpu)?));
-        Ok(Saved {
-            memory: sequence.memory.save(gpu)?,
-            lookback: sequence.lookback.clone(),
-            next: sequence.next,
-            marks: sequence
-                .marks
-                .iter()
-                .map(mark)
-                .collect::<Result<_, GpuError>>()?,
-        })
+        if sequence.memory.save_layer(gpu, &mut saved.memory)? {
+            return Ok(true);
+        }
+        let Some(mark) = sequence.marks.get(saved.marks.len()) else {
+            return Ok(false);
+        };
+        let memory = mark.memory.save(gpu)?;
+        saved.marks.push((mark.at, mark.lookback.clone(), memory));
+        Ok(true)
     }
 
     /// The sequence `saved` holds, its keys on the GPU that runs the blocks where they were on one.

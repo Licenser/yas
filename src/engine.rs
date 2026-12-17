@@ -876,7 +876,9 @@ impl<'d, 'a> Idle<'d, 'a> {
             return;
         }
         let started = Instant::now();
-        let saved = match model.save(&conversation.sequence) {
+        let sequence = &conversation.sequence;
+        let copy = (model.saving(sequence)).and_then(|saving| model.saved(sequence, saving));
+        let saved = match copy {
             Ok(saved) => saved,
             Err(err) => {
                 tracing::warn!("cannot save a conversation to host memory: {err}");

@@ -953,54 +953,47 @@ impl<'a> Model<'a> {
         Bytes((self.rows.0).saturating_sub(taken * row))
     }
 
-    /// A copy of `sequence` in host memory, with its marks.
+    /// The start of a copy of `sequence` in host memory, with its marks, whose parts
+    /// [`Model::save_part`] copies.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot copy it.
-    pub fn save(&self, sequence: &Sequence) -> Result<Saved, GpuError> {
-        let (gpu, position) = (self.gpu, sequence.position);
-        let mut saved = Saved {
-            position,
+    pub(crate) fn saving(&self, sequence: &Sequence) -> Result<Saved, GpuError> {
+        let history = (sequence.history.as_ref()).map(|history| self.gpu.download(history));
+        Ok(Saved {
+            position: sequence.position,
             layers: Vec::new(),
-            history: Vec::new(),
+            history: history.transpose()?.unwrap_or_default(),
             lookback: sequence.lookback.clone(),
             marks: Vec::new(),
             next: None,
-        };
-        let Some(history) = &sequence.history else {
-            return Ok(saved);
-        };
-        saved.layers = (sequence.layers.iter())
-            .map(|layer| self.save_layer(layer, position))
-            .collect::<Result<_, _>>()?;
-        saved.history = gpu.download(history)?;
-        let mark = |mark: &Mark| {
-            let kept = |(behind, kept): &(Behind, Buffer<f32>)| {
-                Ok::<_, GpuError>((behind.clone(), gpu.download(kept)?))
-            };
-            Ok(SavedMark {
-                at: mark.at,
-                deltas: (mark.deltas.iter().map(|state| self.delta.save(state)))
-                    .collect::<Result<_, _>>()?,
-                history: gpu.download(&mark.history)?,
-                lookback: mark.lookback.clone(),
-                next: mark.next.as_ref().map(kept).transpose()?,
-            })
-        };
-        saved.marks = (sequence.marks.iter().map(mark)).collect::<Result<_, GpuError>>()?;
-        let rows = sequence.ahead();
-        let next = |next: &NextState| {
-            Ok::<_, GpuError>(Box::new(SavedNext {
-                layer: self.save_layer(&next.layer, rows)?,
-                rows,
-                behind: next.behind.clone(),
-                kept: gpu.download(&next.kept)?,
-                ids: next.ids.clone(),
-            }))
-        };
-        saved.next = (sequence.next.as_deref().map(next)).transpose()?;
-        Ok(saved)
+        })
+    }
+
+    /// Copies the first part of `sequence` that `saved` lacks, a layer's state or a mark, and gives
+    /// whether it lacked one.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot copy it.
+    pub(crate) fn save_part(
+        &self,
+        sequence: &Sequence,
+        saved: &mut Saved,
+    ) -> Result<bool, GpuError> {
+        if let Some(layer) = sequence.layers.get(saved.layers.len()) {
+            saved
+                .layers
+                .push(self.save_layer(layer, sequence.position)?);
+        } else if let Some(mark) = sequence.marks.get(saved.marks.len()) {
+            saved.marks.push(self.save_mark(mark)?);
+        } else if let (Some(next), None) = (&sequence.next, &saved.next) {
+            saved.next = Some(Box::new(self.save_next(next, sequence.ahead())?));
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     /// The sequence `saved` holds, on the GPU, its rows with room to grow as a read would leave
@@ -1061,6 +1054,32 @@ impl<'a> Model<'a> {
                 index_keys: gpu.download_first(&held.index_keys, rows * i.head_dim)?,
                 blocks: gpu.download_first(&held.blocks, rows / i.ratio * i.head_dim)?,
             },
+        })
+    }
+
+    /// A copy of `mark` in host memory.
+    fn save_mark(&self, mark: &Mark) -> Result<SavedMark, GpuError> {
+        let kept = |(behind, kept): &(Behind, Buffer<f32>)| {
+            Ok::<_, GpuError>((behind.clone(), self.gpu.download(kept)?))
+        };
+        Ok(SavedMark {
+            at: mark.at,
+            deltas: (mark.deltas.iter().map(|state| self.delta.save(state)))
+                .collect::<Result<_, _>>()?,
+            history: self.gpu.download(&mark.history)?,
+            lookback: mark.lookback.clone(),
+            next: mark.next.as_ref().map(kept).transpose()?,
+        })
+    }
+
+    /// A copy in host memory of the next-token layer's part after `rows` positions.
+    fn save_next(&self, next: &NextState, rows: usize) -> Result<SavedNext, GpuError> {
+        Ok(SavedNext {
+            layer: self.save_layer(&next.layer, rows)?,
+            rows,
+            behind: next.behind.clone(),
+            kept: self.gpu.download(&next.kept)?,
+            ids: next.ids.clone(),
         })
     }
 
