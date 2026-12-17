@@ -73,21 +73,19 @@ function row(name, part, all, figure) {
 
 const memoryTitle = element("h2", "card__title", "Memory");
 memory.append(memoryTitle);
-const decodeTile = tile("Decode, last answer");
-const promptTile = tile("Prompt, last read");
 const answersTile = tile("Answers");
 const tokensTile = tile("Answer tokens");
 const keptTile = tile("Prompt tokens kept");
 const upTile = tile("Up for");
 const drawDecode = lineChart(document.getElementById("decode"), {
   title: "Decode",
-  subtitle: "tokens per second, by answer",
+  subtitle: "the last answer, and those before it",
   unit: "tok/s",
   format: (pace) => fixed(pace),
 });
 const drawPrompt = lineChart(document.getElementById("prompt"), {
   title: "Prompt",
-  subtitle: "tokens per second, by answer",
+  subtitle: "the last one read, and those before it",
   unit: "tok/s",
   format: whole,
 });
@@ -109,22 +107,6 @@ function draw(stats) {
   const { answers, tokens, recent } = stats;
   last = stats;
 
-  const pace = stats.decode_tokens_per_second;
-  const decoded = recent.findLast((answer) => answer.decode_tokens_per_second !== null);
-  decodeTile.value.textContent = decoded ? `${fixed(decoded.decode_tokens_per_second)} tok/s` : "–";
-  decodeTile.note.textContent =
-    notes(
-      decoded && `${whole(decoded.decoded)} tokens`,
-      pace !== null && `mean ${fixed(pace)} tok/s`,
-    ) || "no answer yet";
-  const speed = stats.prompt_tokens_per_second;
-  const read = recent.findLast((answer) => answer.prompt_tokens_per_second !== null);
-  promptTile.value.textContent = read ? `${whole(read.prompt_tokens_per_second)} tok/s` : "–";
-  promptTile.note.textContent =
-    notes(
-      read && `${whole(read.read)} tokens`,
-      speed !== null && `mean ${whole(speed)} tok/s`,
-    ) || "no prompt read yet";
   answersTile.value.textContent = whole(answers.finished + answers.cut);
   answersTile.note.textContent =
     notes(
@@ -149,13 +131,13 @@ function draw(stats) {
       when: clock(answer.ended_unix_ms),
       detail: `${whole(answer.decoded)} tokens`,
     }));
-    drawDecode(decodes, pace);
+    drawDecode(decodes, stats.decode_tokens_per_second);
     const reads = recent.map((answer) => ({
       value: answer.prompt_tokens_per_second,
       when: clock(answer.ended_unix_ms),
       detail: `${whole(answer.read)} tokens read`,
     }));
-    drawPrompt(reads, speed);
+    drawPrompt(reads, stats.prompt_tokens_per_second);
   }
 
   const sizes = (used, total) => `${gib(used)} of ${gib(total)} GiB`;

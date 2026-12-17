@@ -3,9 +3,7 @@
 const SVG = "http://www.w3.org/2000/svg";
 // A line chart's height, and the room around its plot for its labels, in pixels.
 const HEIGHT = 190;
-const PAD = { top: 14, right: 84, bottom: 26, left: 48 };
-// The least distance between two labels in the margin, in pixels.
-const GAP = 14;
+const PAD = { top: 14, right: 12, bottom: 26, left: 42 };
 
 const COMPACT = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
 const tenth = (length) => Math.round(length * 10) / 10;
@@ -52,12 +50,6 @@ export function ticks(low, high, count = 4) {
   return { marks, digits: Math.max(0, times === 10 ? -power - 1 : -power) };
 }
 
-// Where the mean's note stands in the margin: at its line `mean`, or clear of the label at `end`.
-function beside(mean, end) {
-  if (Math.abs(mean - end) >= GAP) return mean;
-  return mean < end && end - GAP >= GAP / 2 ? end - GAP : end + GAP;
-}
-
 // The table that holds a chart's points in `rows`, folded away until it is asked for.
 function table(rows, unit) {
   const names = html("tr");
@@ -75,11 +67,17 @@ function table(rows, unit) {
   return folded;
 }
 
-// A line chart in `figure` of the series `title`, with a table of the same points under it.
+// A line chart in `figure` of the series `title`, under its latest value in large and its mean, and
+// over a table of the same points.
 // Gives the function that draws points of {value, when, detail} and the mean of all values.
 export function lineChart(figure, { title, subtitle, unit, format }) {
   const head = html("figcaption", "chart__head");
   head.append(html("span", "chart__title", title), html("span", "chart__subtitle", subtitle));
+  const latest = html("div", "chart__latest");
+  const value = html("strong", "chart__value", "–");
+  const about = html("span", "chart__about");
+  const middle = html("span", "chart__mean");
+  latest.append(value, html("span", "chart__unit", unit), about, middle);
   const picture = svg("svg", "chart__svg", { role: "img", tabindex: "0", height: HEIGHT });
   const tip = html("div", "tooltip");
   const tipValue = html("strong", "tooltip__value");
@@ -89,7 +87,7 @@ export function lineChart(figure, { title, subtitle, unit, format }) {
   const plot = html("div", "chart__plot");
   plot.append(picture, tip);
   const rows = html("tbody");
-  figure.replaceChildren(head, plot, table(rows, unit));
+  figure.replaceChildren(head, latest, plot, table(rows, unit));
 
   // What the last draw placed, and the point the pointer or the keyboard is at.
   let shown = { points: [], valued: [] };
@@ -97,7 +95,7 @@ export function lineChart(figure, { title, subtitle, unit, format }) {
 
   // Draws `points`, oldest first, and `mean` as a line across them.
   function draw(points, mean) {
-    const width = Math.max(plot.clientWidth, 320);
+    const width = Math.max(plot.clientWidth, 280);
     const right = width - PAD.right;
     const bottom = HEIGHT - PAD.bottom;
     const valued = points.flatMap((point, at) => (point.value === null ? [] : [at]));
@@ -105,10 +103,14 @@ export function lineChart(figure, { title, subtitle, unit, format }) {
     picture.setAttribute("viewBox", `0 0 ${width} ${HEIGHT}`);
     rows.replaceChildren(...points.toReversed().map(row));
     shown = { points, valued, width };
+    const newest = points[valued.at(-1)];
+    value.textContent = newest ? format(newest.value) : "–";
+    about.textContent = newest?.detail ?? "";
+    middle.textContent = mean === null ? "" : `mean ${format(mean)}`;
     if (!valued.length) {
-      const middle = [(PAD.left + right) / 2, (PAD.top + bottom) / 2];
+      const centre = [width / 2, (PAD.top + bottom) / 2];
       picture.setAttribute("aria-label", `${title}: no answers yet`);
-      picture.replaceChildren(label("chart__empty", ...middle, "No answers yet", "middle"));
+      picture.replaceChildren(label("chart__empty", ...centre, "No answers yet", "middle"));
       clear();
       return;
     }
@@ -150,12 +152,7 @@ export function lineChart(figure, { title, subtitle, unit, format }) {
       if (run.length > 1) parts.push(svg("path", "chart__line", { d: run.map(place).join("") }));
       else if (run[0] !== end) parts.push(dot(run[0]));
     }
-    const last = points[end].value;
-    parts.push(dot(end), label("chart__end", x(end) + 10, y(last), format(last), "start"));
-    if (mean !== null) {
-      const level = beside(y(mean), y(last));
-      parts.push(label("chart__note", right + 10, level, `mean ${format(mean)}`, "start"));
-    }
+    parts.push(dot(end));
     const under = HEIGHT - 9;
     if (points.length > 1) {
       parts.push(label("chart__tick", PAD.left, under, points[0].when, "start"));
@@ -167,7 +164,7 @@ export function lineChart(figure, { title, subtitle, unit, format }) {
     const mark = svg("circle", "chart__dot", { r: 5 });
     picture.replaceChildren(...parts, cross, mark);
     const answers = valued.length === 1 ? "1 answer" : `${valued.length} answers`;
-    picture.setAttribute("aria-label", `${title}: ${answers}, latest ${format(last)} ${unit}`);
+    picture.setAttribute("aria-label", `${title}: ${answers}, latest ${format(newest.value)} ${unit}`);
     shown = { points, valued, width, x, y, cross, mark };
     if (over === null) clear();
     else point(Math.min(over, points.length - 1));
