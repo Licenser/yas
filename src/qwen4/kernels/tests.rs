@@ -2,14 +2,17 @@ use super::{
     GROUP_KEYS, HeadsIn, Kernels, MASK_BLOCK, Mask, MoeParts, PERSIST_TOKENS, Picks, Prepare,
     READ_SHAPE, ROUTE_SHAPE, ReadShape, Route, RouteShape,
 };
-use crate::deepseek41::fixture::assert_close;
+use crate::fixture::assert_close;
 use crate::gguf::GgmlType;
 use crate::gpu::{Buffer, Gpu, GpuMatrix, TokenFloats, Tokens, int8_row_bytes};
 use crate::matrix::Matrix;
+use crate::quant;
 use crate::rows::{Match, Ngrams, Norm, Score, Squares};
 use cudarc::driver::CudaSlice;
 use half::f16;
 use proptest::prelude::*;
+use rand::SeedableRng;
+use rand::rngs::StdRng;
 use std::sync::LazyLock;
 
 static GPU: LazyLock<Gpu> = LazyLock::new(|| Gpu::new(Gpu::roomiest().unwrap()).unwrap());
@@ -274,25 +277,7 @@ proptest! {
 
 /// A GPU matrix of `rows` rows of `cols` values of `kind`, random blocks whose scales lie within ±1.
 fn drawn(kind: GgmlType, rows: usize, cols: usize, seed: u64) -> GpuMatrix {
-    let layout = kind.layout().unwrap();
-    let scales: &[usize] = match kind {
-        GgmlType::Q8_0 => &[0],
-        GgmlType::Q4_K => &[0, 2],
-        _ => unreachable!("a type the property draws"),
-    };
-    let count = rows * cols / layout.block * layout.bytes;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let mut bytes: Vec<u8> = (values(seed, count, 1.0).iter())
-        .map(|v| ((v + 1.0) * 127.5) as u8)
-        .collect();
-    let scale_values = values(seed ^ 1, bytes.len() / layout.bytes * scales.len(), 1.0);
-    let mut scale_values = scale_values.into_iter();
-    for block in bytes.chunks_exact_mut(layout.bytes) {
-        for &at in scales {
-            let scale = f16::from_f32(scale_values.next().unwrap());
-            block[at..at + 2].copy_from_slice(&scale.to_le_bytes());
-        }
-    }
+    let bytes = quant::fixture::drawn(kind, rows, cols, &mut StdRng::seed_from_u64(seed));
     let dims = [cols, rows].map(|n| u64::try_from(n).unwrap());
     GPU.matrix(&Matrix::new(kind, &dims, &bytes).unwrap())
         .unwrap()

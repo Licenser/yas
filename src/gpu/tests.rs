@@ -8,10 +8,11 @@ use crate::backend::{Grouped, Levels, Many};
 use crate::deepseek41::fixture::Reference;
 use crate::gguf::GgmlType;
 use crate::matrix::{Matrix, Region};
+use crate::quant::fixture::drawn;
 use crate::quant::{WeightType, int8};
 use cudarc::driver::sys::{self, CUpointer_attribute};
 use cudarc::driver::{CudaSlice, DevicePtr, DriverError, result};
-use half::{bf16, f16};
+use half::f16;
 use proptest::prelude::*;
 use proptest::sample::select;
 use rand::rngs::StdRng;
@@ -66,72 +67,6 @@ fn capabilities_get_kernels_that_run_on_them() {
     for (major, minor) in [(6, 1), (7, 0), (8, 0)] {
         assert_eq!(of(major, minor), None, "{major}.{minor}");
     }
-}
-
-/// `values` as the bytes of a matrix of `kind`.
-fn encoded(kind: GgmlType, values: &[f32]) -> Vec<u8> {
-    match kind {
-        GgmlType::F32 => values.iter().flat_map(|v| v.to_le_bytes()).collect(),
-        GgmlType::F16 => values
-            .iter()
-            .flat_map(|&v| f16::from_f32(v).to_bits().to_le_bytes())
-            .collect(),
-        GgmlType::BF16 => values
-            .iter()
-            .flat_map(|&v| bf16::from_f32(v).to_bits().to_le_bytes())
-            .collect(),
-        other => panic!("no encoder for {other:?}"),
-    }
-}
-
-/// Byte offsets of the f16 scales in a block of `kind`, which must stay finite.
-fn scales(kind: GgmlType) -> &'static [usize] {
-    match kind {
-        GgmlType::Q8_0
-        | GgmlType::IQ2_XXS
-        | GgmlType::IQ2_XS
-        | GgmlType::IQ3_XXS
-        | GgmlType::IQ1_S
-        | GgmlType::IQ3_S
-        | GgmlType::IQ2_S
-        | GgmlType::IQ4_NL => &[0],
-        GgmlType::Q4_K | GgmlType::Q5_K => &[0, 2],
-        GgmlType::Q6_K => &[208],
-        GgmlType::IQ1_M | GgmlType::MXFP4 => &[],
-        other => panic!("no scales known for {other:?}"),
-    }
-}
-
-/// `rows` rows of `cols` values of `kind` drawn from `rng`: floats spread over magnitudes, or
-/// random blocks whose scales lie within ±1, `MXFP4`'s from 2^-8 to 1.
-pub(super) fn drawn(kind: GgmlType, rows: usize, cols: usize, rng: &mut StdRng) -> Vec<u8> {
-    let layout = kind.layout().unwrap();
-    if layout.block == 1 {
-        let mut value = || rng.random_range(-1.0..1.0) * 2.0_f32.powi(rng.random_range(-4..5));
-        return encoded(kind, &(0..rows * cols).map(|_| value()).collect::<Vec<_>>());
-    }
-    let mut bytes = vec![0; rows * cols / layout.block * layout.bytes];
-    rng.fill(&mut bytes[..]);
-    for block in bytes.chunks_exact_mut(layout.bytes) {
-        for &at in scales(kind) {
-            let scale = f16::from_f32(rng.random_range(-1.0..1.0));
-            block[at..at + 2].copy_from_slice(&scale.to_le_bytes());
-        }
-        if kind == GgmlType::IQ1_M {
-            // The scale's four nibbles top the block's last four 16-bit words.
-            let scale = f16::from_f32(rng.random_range(-1.0..1.0)).to_bits();
-            for i in 0..4 {
-                let at = 48 + 2 * i;
-                let word = u16::from_le_bytes([block[at], block[at + 1]]) & 0x0FFF;
-                let word = word | (scale >> (4 * i) & 0xF) << 12;
-                block[at..at + 2].copy_from_slice(&word.to_le_bytes());
-            }
-        }
-        if kind == GgmlType::MXFP4 {
-            block[0] = 120 + block[0] % 9;
-        }
-    }
-    bytes
 }
 
 /// `x`'s tokens as the GPU's int8 products take them: each 32 values scaled so that the largest
@@ -961,7 +896,7 @@ fn matrices_multiply_together_whatever_their_types_and_width() {
         let x: Vec<f32> = (0..tokens * cols)
             .map(|_| rng.random_range(-1.0..1.0))
             .collect();
-        for gpu in GPUS.iter() {
+        for gpu in each_architecture() {
             let on: Vec<GpuMatrix> = matrices.iter().map(|m| gpu.matrix(m).unwrap()).collect();
             let on: Vec<&GpuMatrix> = on.iter().collect();
             assert_eq!(gpu.form(&on), form, "{kinds:?}, {cols} wide, on {gpu:?}");

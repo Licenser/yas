@@ -439,4 +439,6 @@ fn iq4_nl(block: &[u8; 18], out: &mut [f32; 32]) {
 }
 
 #[cfg(test)]
+pub(crate) mod fixture;
+#[cfg(test)]
 mod tests;

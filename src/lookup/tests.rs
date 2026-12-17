@@ -1,6 +1,7 @@
 use super::{Lookup, embeddings, embeddings_on_gpu, reading_ahead, streams_on_gpu};
 use crate::gguf::GgmlType;
-use crate::gpu::{Gpu, Lane};
+use crate::gpu::Lane;
+use crate::gpu::each_architecture;
 use crate::matrix::Matrix;
 use crate::rows::RowKernels;
 use crate::tokens::TokenId;
@@ -9,18 +10,13 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 use std::sync::LazyLock;
 
-/// The roomiest GPU of each architecture the machine has.
-static GPUS: LazyLock<Vec<Gpu>> = LazyLock::new(|| {
-    let ordinals = Gpu::roomiest_of_each_architecture().unwrap();
-    (ordinals
-        .into_iter()
-        .map(|ordinal| Gpu::new(ordinal).unwrap()))
+/// The kernels on each of [`each_architecture`].
+static KERNELS: LazyLock<Vec<RowKernels<'static>>> = LazyLock::new(|| {
+    (each_architecture()
+        .iter()
+        .map(|gpu| RowKernels::new(gpu).unwrap()))
     .collect()
 });
-
-/// The kernels on each of [`GPUS`].
-static KERNELS: LazyLock<Vec<RowKernels<'static>>> =
-    LazyLock::new(|| (GPUS.iter().map(|gpu| RowKernels::new(gpu).unwrap())).collect());
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(16))]
@@ -48,7 +44,7 @@ proptest! {
         let mut got = vec![0.0; lookup.values()];
         reading_ahead(&[lookup], || lookup.decode(&mut got));
         prop_assert_eq!(&got, &want);
-        for (gpu, lane) in GPUS.iter().flat_map(|gpu| [(gpu, Lane::Work), (gpu, Lane::Copies)]) {
+        for (gpu, lane) in each_architecture().iter().flat_map(|gpu| [(gpu, Lane::Work), (gpu, Lane::Copies)]) {
             let on_gpu = lookup.on_gpu(gpu, lane).unwrap();
             prop_assert_eq!(&gpu.download(&on_gpu).unwrap(), &want);
         }

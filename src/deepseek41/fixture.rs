@@ -1,6 +1,7 @@
 //! What the reference `model.py` computed, as `testdata/generate.py` wrote it.
 
 use crate::deepseek41::config::Config;
+pub use crate::fixture::assert_close;
 use crate::gguf::{GgmlType, Gguf};
 use crate::gpu::Gpu;
 use crate::matrix::Matrix;
@@ -57,18 +58,6 @@ impl Reference {
         assert_eq!(tensor.kind, GgmlType::I32, "{name}");
         let (values, _) = tensor.bytes.as_chunks::<4>();
         values.iter().map(|b| i32::from_le_bytes(*b)).collect()
-    }
-}
-
-/// Asserts each value is within `tolerance` of the reference, relative to the larger of 1 and
-/// the reference's magnitude.
-pub fn assert_close(got: &[f32], want: &[f32], tolerance: f32, what: &str) {
-    assert_eq!(got.len(), want.len(), "{what}: length");
-    for (i, (g, w)) in got.iter().zip(want).enumerate() {
-        assert!(
-            (g - w).abs() <= tolerance * w.abs().max(1.0),
-            "{what}[{i}]: got {g}, want {w}"
-        );
     }
 }
 

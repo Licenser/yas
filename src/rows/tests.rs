@@ -1,6 +1,6 @@
 use super::{Match, Ngrams, Norm, RowKernels, Score, Squares};
-use crate::deepseek41::fixture::assert_close;
 use crate::experts::activate;
+use crate::fixture::assert_close;
 use crate::gpu::{Architecture, architecture, each_architecture, int8_row_bytes};
 use crate::ops::{rms_norm, sigmoid};
 use crate::sampler::greedy;

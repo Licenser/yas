@@ -12,6 +12,8 @@ pub mod deepseek41;
 pub mod delta;
 pub mod engine;
 pub mod experts;
+#[cfg(test)]
+pub(crate) mod fixture;
 pub mod generate;
 pub mod gguf;
 pub mod gpu;

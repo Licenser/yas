@@ -10,12 +10,12 @@ use crate::gguf::GgmlType;
 use crate::gpu::{Arena, Bytes, CopyMemory, Gpu, SPAN_ALIGN, Tokens};
 use crate::matrix::{Matrix, Resident};
 use crate::quant::WeightType;
+use crate::quant::fixture::drawn_within;
 use crate::rows::{RowKernels, Score};
 use crate::threads::crew;
 use crate::weights::plan::{Plan, Planned, Readers};
 use crate::weights::{Weights, read_in};
 use cudarc::driver::CudaSlice;
-use half::f16;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::subsequence;
@@ -594,29 +594,9 @@ fn layers_copied_ahead_together_give_the_references_outputs() {
     }
 }
 
-/// `rows` rows of `cols` values of `kind`, in random blocks whose scales lie within ±0.01.
+/// `rows` rows of `cols` values of `kind` drawn from `rng`, small enough for a few layers' sums.
 fn drawn(kind: GgmlType, rows: usize, cols: usize, rng: &mut StdRng) -> Weights<'static> {
-    let layout = kind.layout().unwrap();
-    let mut bytes = vec![0; rows * cols / layout.block * layout.bytes];
-    rng.fill(&mut bytes[..]);
-    for block in bytes.chunks_exact_mut(layout.bytes) {
-        let scale = f16::from_f32(rng.random_range(-0.01..0.01)).to_bits();
-        match kind {
-            GgmlType::Q8_0 | GgmlType::IQ2_XXS | GgmlType::IQ2_XS | GgmlType::IQ3_S => {
-                block[..2].copy_from_slice(&scale.to_le_bytes());
-            }
-            // The scale's four nibbles top the block's last four 16-bit words.
-            GgmlType::IQ1_M => {
-                for i in 0..4 {
-                    let at = 48 + 2 * i;
-                    let word = u16::from_le_bytes([block[at], block[at + 1]]) & 0x0FFF;
-                    let word = word | (scale >> (4 * i) & 0xF) << 12;
-                    block[at..at + 2].copy_from_slice(&word.to_le_bytes());
-                }
-            }
-            other => panic!("no scales known for {other:?}"),
-        }
-    }
+    let bytes = drawn_within(0.01, kind, rows, cols, rng);
     let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
     Weights::Host(Resident::copy(matrix))
 }
