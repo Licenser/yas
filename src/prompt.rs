@@ -11,7 +11,9 @@ use crate::probes;
 use crate::tokenizer::{Tokenizer, TokenizerError};
 use crate::tokens::{Position, TokenCount, TokenId};
 use form::Form;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::{fs, io};
 
 /// Why a conversation cannot be given to the model.
 #[derive(Debug, thiserror::Error)]
@@ -42,6 +44,8 @@ pub enum PrompterError {
     Template(#[from] TemplateError),
     #[error("the model's vocabulary holds no token {}", .0.0)]
     Token(TokenId),
+    #[error("cannot read {}: {source}", path.display())]
+    File { path: PathBuf, source: io::Error },
 }
 
 /// A conversation as the model reads it.
@@ -81,6 +85,29 @@ impl Prompter {
             levels,
             form,
         }
+    }
+
+    /// The prompter of the model whose metadata is `metadata`, with the chat template in the file
+    /// `template` in place of the model's, if one is given.
+    ///
+    /// # Errors
+    ///
+    /// [`PrompterError`] when the file cannot be read, or as [`Self::with_template`].
+    pub fn open(
+        template: Option<&Path>,
+        metadata: &Metadata,
+        tokenizer: Arc<Tokenizer>,
+        context: TokenCount,
+    ) -> Result<Self, PrompterError> {
+        let Some(path) = template else {
+            return Self::from_metadata(metadata, tokenizer, context);
+        };
+        let source = fs::read_to_string(path).map_err(|source| PrompterError::File {
+            path: path.to_owned(),
+            source,
+        })?;
+        tracing::info!("writing prompts with the chat template {}", path.display());
+        Self::with_template(source, metadata, tokenizer, context)
     }
 
     /// The prompter of the model whose metadata is `metadata`, with the chat template in it.

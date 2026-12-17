@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
-use std::{fs, io, thread};
+use std::{io, thread};
 use tokio::sync::oneshot;
 use tracing_subscriber::EnvFilter;
 use yas::api::{self, Load};
@@ -67,8 +67,6 @@ enum StartError {
     Tokenizer(#[from] TokenizerError),
     #[error("cannot read the model's chat template: {0}")]
     Prompter(#[from] PrompterError),
-    #[error("cannot read the chat template {}: {source}", path.display())]
-    Template { path: PathBuf, source: io::Error },
     #[error("cannot open the call log {}: {source}", path.display())]
     Log { path: PathBuf, source: io::Error },
     #[error("cannot start a thread: {0}")]
@@ -189,16 +187,7 @@ fn prompter(
     tokenizer: Arc<Tokenizer>,
     context: TokenCount,
 ) -> Result<Prompter, StartError> {
-    let prompter = if let Some(path) = cli.chat_template() {
-        let source = fs::read_to_string(path).map_err(|source| StartError::Template {
-            path: path.to_owned(),
-            source,
-        })?;
-        tracing::info!("writing prompts with the chat template {}", path.display());
-        Prompter::with_template(source, metadata, tokenizer, context)?
-    } else {
-        Prompter::from_metadata(metadata, tokenizer, context)?
-    };
+    let prompter = Prompter::open(cli.chat_template(), metadata, tokenizer, context)?;
     if prompter.form().calls().is_none() {
         tracing::warn!(
             "yas cannot read tool calls as the chat template writes them: requests with tools are \

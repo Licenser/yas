@@ -10,7 +10,7 @@ use crate::experts::ExpertBonus;
 use crate::gpu::{Bytes, Ordinal};
 use crate::model::asked::{Asked, DraftSource, Drafts};
 use crate::payoff::Rule;
-use clap::Parser;
+use clap::{Args, Parser};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::{NonZeroUsize, ParseIntError};
 use std::path::{Path, PathBuf};
@@ -37,6 +37,32 @@ pub struct Cli {
     #[arg(long, env = "YAS_MODEL")]
     model: Option<PathBuf>,
 
+    #[command(flatten)]
+    options: ModelOptions,
+
+    /// A directory to serve the GUI's files from, in place of those built into the binary.
+    #[arg(long, env = "YAS_GUI")]
+    gui: Option<PathBuf>,
+
+    /// A file to append a line of JSON to for each answered request: its prompt, how many of its
+    /// tokens the model held, its answer and its timing.
+    #[arg(long, env = "YAS_LOG")]
+    log: Option<PathBuf>,
+
+    /// How many of the drafts a step reads, by one of these rules:
+    ///   tuned     by what steps cost and drafts save, measured while decoding;
+    ///   fixed:<n> the first n;
+    ///   sure:<chance> those the drafter gives this chance to hit, with all before them;
+    ///   gated:<kept>:<chance> as sure while the last 8 steps kept <kept> a step; else 1 in 16.
+    /// Without one the rule is tuned.
+    #[arg(long, env = "YAS_DRAFTS", requires = "drafter")]
+    #[arg(verbatim_doc_comment)]
+    drafts: Option<Rule>,
+}
+
+/// What a model is loaded with and how it runs, for every program that loads one.
+#[derive(Debug, Args)]
+pub struct ModelOptions {
     /// GGUF files that add to the model's, such as its Engram tables.
     #[arg(long, env = "YAS_TABLES", value_delimiter = ',')]
     tables: Vec<PathBuf>,
@@ -64,15 +90,6 @@ pub struct Cli {
     #[arg(long = "gpu", env = "YAS_GPUS", value_delimiter = ',')]
     gpus: Vec<Ordinal>,
 
-    /// A directory to serve the GUI's files from, in place of those built into the binary.
-    #[arg(long, env = "YAS_GUI")]
-    gui: Option<PathBuf>,
-
-    /// A file to append a line of JSON to for each answered request: its prompt, how many of its
-    /// tokens the model held, its answer and its timing.
-    #[arg(long, env = "YAS_LOG")]
-    log: Option<PathBuf>,
-
     /// A drafter's GGUF file, whose drafts of the tokens to come the model reads ahead; for Qwen4
     /// one with its next-token layer, read in place of the model's own.
     #[arg(long, env = "YAS_DRAFTER", group = "drafting")]
@@ -82,16 +99,6 @@ pub struct Cli {
     /// is given. One outside `--gpu` is the last of the GPUs for experts, the model's among them.
     #[arg(long, env = "YAS_DRAFT_CARD", requires = "drafter")]
     draft_card: Option<Ordinal>,
-
-    /// How many of the drafts a step reads, by one of these rules:
-    ///   tuned     by what steps cost and drafts save, measured while decoding;
-    ///   fixed:<n> the first n;
-    ///   sure:<chance> those the drafter gives this chance to hit, with all before them;
-    ///   gated:<kept>:<chance> as sure while the last 8 steps kept <kept> a step; else 1 in 16.
-    /// Without one the rule is tuned.
-    #[arg(long, env = "YAS_DRAFTS", requires = "drafter")]
-    #[arg(verbatim_doc_comment)]
-    drafts: Option<Rule>,
 
     /// Rests a drafter whose answers keep failing, by <failed answers>:<first wait>:<longest
     /// wait>: after that many failed answers in a row it stops drafting, and after the wait an
@@ -172,6 +179,39 @@ impl FromStr for Gibibytes {
     }
 }
 
+impl ModelOptions {
+    /// Everything asked of the model, whose steps read drafts by `rule`.
+    #[must_use]
+    pub fn asked(&self, rule: Option<Rule>) -> Asked {
+        let from = match &self.drafter {
+            Some(path) => Some(DraftSource::File(path.clone())),
+            None => self.own_drafts.map(|_| DraftSource::Own),
+        };
+        Asked {
+            tables: self.tables.clone(),
+            cards: self.gpus.clone(),
+            expert_profile: self.expert_profile.clone(),
+            learned_profile: self.learned_profile.clone(),
+            expert_ram: self.expert_ram.map(|ram| ram.0),
+            expert_bonus: self.expert_bonus,
+            drafts: from.map(|from| Drafts {
+                from,
+                rule: self.own_drafts.or(rule),
+                card: self.draft_card,
+                out: self.drafter_out,
+            }),
+            slots: Slots(self.slots),
+            cache_ram: self.cache_ram.map(|ram| ram.0),
+        }
+    }
+
+    /// The file of the chat template that replaces the model's, if one is given.
+    #[must_use]
+    pub fn chat_template(&self) -> Option<&Path> {
+        self.chat_template.as_deref()
+    }
+}
+
 impl Cli {
     /// The key requests must carry, if one is set.
     #[must_use]
@@ -194,32 +234,13 @@ impl Cli {
     /// Everything asked of the model.
     #[must_use]
     pub fn asked(&self) -> Asked {
-        let from = match &self.drafter {
-            Some(path) => Some(DraftSource::File(path.clone())),
-            None => self.own_drafts.map(|_| DraftSource::Own),
-        };
-        Asked {
-            tables: self.tables.clone(),
-            cards: self.gpus.clone(),
-            expert_profile: self.expert_profile.clone(),
-            learned_profile: self.learned_profile.clone(),
-            expert_ram: self.expert_ram.map(|ram| ram.0),
-            expert_bonus: self.expert_bonus,
-            drafts: from.map(|from| Drafts {
-                from,
-                rule: self.own_drafts.or(self.drafts),
-                card: self.draft_card,
-                out: self.drafter_out,
-            }),
-            slots: Slots(self.slots),
-            cache_ram: self.cache_ram.map(|ram| ram.0),
-        }
+        self.options.asked(self.drafts)
     }
 
     /// The file of the chat template that replaces the model's, if one is given.
     #[must_use]
     pub fn chat_template(&self) -> Option<&Path> {
-        self.chat_template.as_deref()
+        self.options.chat_template()
     }
 
     /// The directory to serve the GUI's files from, if one is given.
