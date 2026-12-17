@@ -1665,6 +1665,12 @@ fn together_on<'e>(
     experts.iter().all(limit) && (0..3).all(step)
 }
 
+/// GPU memory that a token's picks take while they run: `used` experts of `hidden` activations, for
+/// rows `dim` wide.
+pub(crate) fn token_bytes(dim: usize, hidden: usize, used: usize) -> usize {
+    used * ((2 * hidden + dim) * size_of::<f32>() + int8_row_bytes(hidden))
+}
+
 /// The expert of each of `groups` and how many tokens picked it.
 fn picked_of(groups: &[&[Pick]]) -> Vec<Picked> {
     let picked = |group: &&[Pick]| Picked {

@@ -12,8 +12,8 @@ use crate::tokens::Position;
 use std::ops::Range;
 
 /// GPU memory a pass takes besides its tokens' buffers: the pool's chunks they leave part-used,
-/// small buffers, and the streamed experts' copies in flight.
-const SLACK: Bytes = Bytes::mib(512);
+/// small buffers, a run's scores of the index, and the streamed experts' copies in flight.
+pub(crate) const SLACK: Bytes = Bytes::mib(512);
 
 /// What a model's passes and sequences take of the GPU that runs its layers beside its weights, and
 /// how long its passes are there.

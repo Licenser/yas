@@ -76,6 +76,19 @@ impl DeltaSizes {
     fn recurrent(&self) -> usize {
         self.value_heads * self.head_dim * self.head_dim
     }
+
+    /// GPU memory of the net's state.
+    pub(crate) fn state_bytes(&self) -> usize {
+        (self.history() + self.recurrent()) * size_of::<f32>()
+    }
+
+    /// GPU memory a call takes for a token: its projection, gates and outputs, and its part of a
+    /// chunk's images, matrices and scalars.
+    pub(crate) fn token_bytes(&self) -> usize {
+        let floats = self.projected() + self.gates() + self.output() + 4 * self.value_heads;
+        let halves = 3 * (self.key_heads * self.head_dim + self.value_heads * CHUNK);
+        floats * size_of::<f32>() + halves * size_of::<f16>()
+    }
 }
 
 /// A layer's weights of its delta net, on the GPU.

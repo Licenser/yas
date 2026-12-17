@@ -793,7 +793,7 @@ fn a_model_tells_where_its_experts_lie() {
 fn a_pass_holds_what_is_counted_for_its_tokens() {
     let tiny = Reference::open("tiny.gguf");
     for gpu in own_of_each_architecture() {
-        let gpus = std::slice::from_ref(&gpu);
+        let gpus = std::slice::from_ref(&*gpu);
         let pass = TokenCount(256);
         let model = Model::load(tiny.gguf(), tiny.config(), gpus, pass, None).unwrap();
         let mut sequence = model.sequence();

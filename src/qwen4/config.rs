@@ -9,7 +9,7 @@ use crate::gpu::Bytes;
 use crate::rows::Score;
 pub use crate::settings::ConfigError;
 use crate::settings::Settings;
-use crate::tokens::{TokenCount, TokenId};
+use crate::tokens::TokenId;
 use half::f16;
 
 /// The `general.architecture` of Qwen4's GGUFs, which prefixes its settings.
@@ -145,12 +145,6 @@ impl Config {
         })
     }
 
-    /// The most tokens a conversation holds, prompt and answer together.
-    #[must_use]
-    pub fn context_tokens(&self) -> TokenCount {
-        TokenCount(u32::try_from(self.context).unwrap_or(u32::MAX))
-    }
-
     /// GPU memory a token takes across the attention layers, the next-token layer's too where
     /// `next`: its keys and values in f16, and its share of its block's pooled index key in f32.
     #[must_use]
@@ -161,14 +155,6 @@ impl Config {
         let rows = 2 * a.kv_heads * a.head_dim * size_of::<f16>();
         let index = i.head_dim * size_of::<f32>() / i.ratio;
         Bytes(layers * (rows + index))
-    }
-
-    /// The most tokens a conversation holds when `room` holds its attention rows, the next-token
-    /// layer's too where `next`: the model's context, or as many tokens as `room` takes rows of.
-    #[must_use]
-    pub fn context_within(&self, room: Bytes, next: bool) -> TokenCount {
-        let rows = room.0 / self.row_bytes(next).0.max(1);
-        TokenCount(u32::try_from(rows.min(self.context)).unwrap_or(u32::MAX))
     }
 }
 

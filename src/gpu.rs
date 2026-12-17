@@ -3644,17 +3644,33 @@ impl fmt::Debug for GpuMatrix {
     }
 }
 
+/// The parts that [`GpuMatrix::split_columns`] splits `cols` columns of `rows` rows into. They hang
+/// on the shape alone, so a token's products are the same in any batch.
+fn column_parts(rows: u32, cols: u32) -> u32 {
+    let row_tiles = rows.div_ceil(INT8_ROWS);
+    let steps = cols / 128;
+    SPLIT_BLOCKS
+        .div_ceil(row_tiles)
+        .min(steps / SPLIT_STEPS)
+        .max(1)
+}
+
+/// The most GPU memory beside its input and output that a token's product takes with a matrix of
+/// `rows` by `cols` whose columns may be split: its input in f16, or the products of each part.
+pub(crate) fn product_bytes(rows: usize, cols: usize) -> usize {
+    let size = |count: usize| u32::try_from(count).expect("a matrix's sides fit in u32");
+    let parts = match column_parts(size(rows), size(cols)) {
+        1 => 0,
+        parts => parts as usize * rows * size_of::<f32>(),
+    };
+    parts.max(cols * size_of::<f16>())
+}
+
 impl GpuMatrix {
     /// Lets the products of several tokens split its columns into parts, summed after, where its
-    /// rows alone leave too few blocks to keep the GPU busy. The parts hang on its shape alone, so
-    /// a token's products are the same in any batch.
+    /// rows alone leave too few blocks to keep the GPU busy.
     pub(crate) fn split_columns(&mut self) {
-        let row_tiles = self.rows.unsigned_abs().div_ceil(INT8_ROWS);
-        let steps = self.cols.unsigned_abs() / 128;
-        self.column_parts = SPLIT_BLOCKS
-            .div_ceil(row_tiles)
-            .min(steps / SPLIT_STEPS)
-            .max(1);
+        self.column_parts = column_parts(self.rows.unsigned_abs(), self.cols.unsigned_abs());
     }
 
     /// Its first `rows` rows, a matrix in its memory.

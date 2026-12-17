@@ -3,9 +3,10 @@ use crate::drafting::{Drafting, Verify};
 use crate::experts::PlaceId;
 use crate::experts::limits::PREFETCH_TOKENS;
 use crate::fixture::assert_close;
-use crate::gpu::several_of_each_architecture;
+use crate::gpu::{Bytes, own_of_each_architecture, several_of_each_architecture};
 use crate::model::Model as Loaded;
 use crate::model::fixture::{QWEN4, Tiny, each_of, qwen4};
+use crate::pass::length::SLACK;
 use crate::payoff::{Phase, Plan};
 use crate::qwen4::draft::NextToken;
 use crate::qwen4::fixture::{FLOATS, HALVES, LEVELS, LONG_VOCAB, VOCAB, among, tiny};
@@ -103,6 +104,13 @@ fn a_few_tokens_at_once_get_the_logits_each_gets_alone() {
         .map(|chunks| bits(&each(model, &tokens, chunks)));
         assert!(alone == together, "growing");
     });
+}
+
+/// Leaves `model` room for a pass of `tokens` tokens beside the rows of `held`.
+fn leave_room(model: &mut Model, tokens: usize, held: usize) {
+    let pass = model.lengths().pass_bytes(tokens).0 - SLACK.0;
+    let row = model.config.row_bytes(model.next.is_some());
+    model.room = Bytes(pass + row.0 * held);
 }
 
 /// How many experts of the trunk there are.
@@ -225,7 +233,9 @@ fn the_hottest_experts_take_the_places_of_layers_that_started_whole() {
     let (gguf, tokens) = (tiny(FLOATS, VOCAB), text(TOKENS));
     for gpus in several_of_each_architecture::<2>() {
         for count in [1, 2] {
-            let model = among(&gguf, &gpus[..count], false, EXPERTS + 1, 2);
+            let mut model = among(&gguf, &gpus[..count], false, EXPERTS + 1, 2);
+            // Without memory lent, where every expert would lie, each must take a place of its own.
+            leave_room(&mut model, PREFETCH_TOKENS, 2 * PREFETCH_TOKENS);
             let at_start = model.places().for_good();
             assert_eq!(at_start[2], [PlaceId(0); EXPERTS]);
             let want = each(&model, &tokens, &[TOKENS]);
@@ -266,6 +276,24 @@ fn a_long_prompt_is_read_in_passes() {
         let cut = model.forward(&tokens[PASS..], &mut sequence).unwrap();
         assert!(bits(&whole) == bits(&cut), "the same logits");
     });
+}
+
+/// Where the GPU has less room, a prompt is read in as long passes as fit beside its rows, the last
+/// the shortest, and gives the logits it gives where there is room for long ones.
+#[test]
+fn a_prompt_is_read_in_passes_that_fit_the_room() {
+    let gguf = tiny(FLOATS, VOCAB);
+    let tokens = text(TOKENS);
+    for gpu in own_of_each_architecture() {
+        let mut model = Model::load(&gguf, std::slice::from_ref(&*gpu), true, None).unwrap();
+        let want = model.forward(&tokens, &mut model.sequence()).unwrap();
+        leave_room(&mut model, 25, 40);
+        let first = model.lengths().longest(0, TOKENS);
+        assert!((25..40).contains(&first), "{first} tokens");
+        let got = model.forward(&tokens, &mut model.sequence()).unwrap();
+        assert_close(&got, &want, HALVES, &format!("{:?}", gpu.architecture()));
+        assert!(model.context().0 as usize >= TOKENS);
+    }
 }
 
 /// Steps that read drafts after a token and take back those past the tokens kept give each token

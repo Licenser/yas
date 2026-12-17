@@ -518,15 +518,18 @@ impl<'a> State<'a> {
                     .all(|id| (self.cards.iter()).any(|card| card.runs((row, ExpertId(id)))))
     }
 
-    /// Whether card `c` runs every expert there is, so that none moves; also where no card is.
+    /// Whether card `c` runs every expert there is, none of them in lent memory, so that none moves;
+    /// also where no card is.
     fn settled(&self, c: usize) -> bool {
-        self.cards.get(c).is_none_or(|card| {
+        let lends = (self.streaming.as_ref()).is_some_and(|streaming| streaming.card == c);
+        let runs_all = |card: &Card| {
             let mut layers = self.layers.iter().enumerate();
             layers.all(|(row, layer)| {
                 let count = layer.as_ref().map_or(0, |layer| layer.routed.count());
                 count == 0 || card.copies(row).count() == count
             })
-        })
+        };
+        !lends && self.cards.get(c).is_none_or(runs_all)
     }
 
     /// Whether memory holds `expert`.

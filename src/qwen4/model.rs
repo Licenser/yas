@@ -7,6 +7,7 @@ mod tests;
 use crate::delta::{Delta, DeltaState, DeltaSteps, DeltaWeights};
 use crate::drafting::behind::Behind;
 use crate::drafting::head_ids::HeadIds;
+use crate::experts::limits::LENT_AHEAD;
 use crate::experts::placement::{Cut, plan_dense};
 use crate::experts::places::{Blocks, Held, Lending, Places, Settings};
 use crate::experts::profile::Profile;
@@ -18,6 +19,7 @@ use crate::index::{Exact, IndexHeads, Seen};
 use crate::lookup::{self, Lookup};
 use crate::matrix::Matrix;
 use crate::ngram::{Before, HashTables, Hashes, Lookback, NgramHash, NgramRules};
+use crate::pass::length::Lengths;
 use crate::payoff;
 use crate::probes;
 use crate::products::{self, Written};
@@ -25,6 +27,7 @@ use crate::qwen4::config::{Config, ConfigError, Mixer};
 use crate::qwen4::kernels::{
     HeadsIn, Kernels, Mask, MoeParts, PERSIST_TOKENS, Picks, Prepare, Route, RoutedRead,
 };
+use crate::qwen4::memory::{self, KEPT, PASS};
 use crate::qwen4::moe::{FEW, Moe, Output};
 use crate::rows::{Likeliest, Match, Ngrams, Norm, Score, Squares};
 use crate::sequence::{self, Part, Parts, Walk};
@@ -144,10 +147,6 @@ struct NextState {
 /// The ids a draft's head reads besides those its sequence has read: the vocabulary's first.
 const FIRST_IDS: usize = 32_768;
 
-/// The trunk's rows of streams a sequence keeps for the next-token layer at most: fewer than a few
-/// tokens' before the layer catches up, the one before them, and those of a pass of a few.
-const KEPT: usize = 2 * FEW;
-
 /// The per-layer embedding: the projections of the looked-up rows to keys and values, the norms of
 /// the keys, the streams and the gated values, and the convolution's taps.
 struct Ple<'a> {
@@ -157,21 +156,11 @@ struct Ple<'a> {
     conv: Buffer<f16>,
 }
 
-/// GPU memory kept beside the weights and the attention rows: a pass's buffers, the delta nets'
-/// states and their marks.
-const RESERVE: Bytes = Bytes(2 << 30);
-
-/// The context a GPU without room for every expert keeps room for.
-const LEAST_CONTEXT: TokenCount = TokenCount(32_768);
-
-/// The most tokens a pass through the layers takes; a longer input runs in passes of these.
-pub const PASS: usize = 2048;
-
 /// A Qwen4 model, its weights on one GPU, its routed experts where its places put them.
 pub struct Model<'a> {
     config: Config,
-    /// The most tokens a sequence holds: as many as the GPU has room for the rows of.
-    context: TokenCount,
+    /// What passes and sequences have of the GPU's memory together.
+    room: Bytes,
     gpu: &'a Gpu,
     kernels: Kernels<'a>,
     delta: Delta<'a>,
@@ -187,8 +176,6 @@ pub struct Model<'a> {
     places: Arc<Places<'a>>,
     head: Hyper<'a>,
     output: Weights<'a>,
-    /// A one for each indexer head of each token of a pass: the heads' weights.
-    ones: Buffer<f32>,
     /// For each count of tokens up to [`FEW`], each layer's graph, which a pass of that many
     /// tokens captures and launches.
     graphs: Mutex<Vec<Vec<Graph>>>,
@@ -373,8 +360,7 @@ impl<'a> Model<'a> {
             next,
             gpu,
             places,
-            context: TokenCount(0),
-            ones: gpu.upload(&vec![1.0_f32; PASS * config.indexer.heads])?,
+            room: Bytes(0),
             graphs: Mutex::new(
                 (0..FEW)
                     .map(|_| config.layers.iter().map(|_| Graph::default()).collect())
@@ -383,8 +369,7 @@ impl<'a> Model<'a> {
             config,
         };
         model.place(gguf)?;
-        let rows = Bytes(gpu.free()?.0.saturating_sub(RESERVE.0));
-        model.context = (model.config).context_within(rows, model.next.is_some());
+        model.room = gpu.available()?;
         gpu::tell_general(model.general());
         if model.config.unused > 0 {
             let layers = model.config.unused;
@@ -614,14 +599,15 @@ impl<'a> Model<'a> {
         let dense = (self.weights_mut())
             .map(|weights| plan_dense(&mut plan, Some(gpu), mapped(weights), Cut::Columns))
             .collect::<Result<Vec<_>, _>>()?;
-        let context = LEAST_CONTEXT.min(self.config.context_tokens()).0 as usize;
+        let lengths = memory::lengths(&self.config, self.next.is_some());
         let blocks = Blocks {
             gpu,
             pass: PASS,
-            room: Bytes(RESERVE.0 + context * self.config.row_bytes(self.next.is_some()).0),
-            unused: Bytes(0),
+            room: lengths.room(),
+            unused: lengths.unused(LENT_AHEAD),
         };
         let placing = places.place(gguf, &mut plan, Some(blocks))?;
+        drop(lengths);
         let mut read = plan.read()?;
         for (weights, planned) in self.weights_mut().zip(dense) {
             *weights = read.take(planned);
@@ -672,12 +658,12 @@ impl<'a> Model<'a> {
         &self,
         rows: Range<usize>,
         tokens: usize,
-        sequence: &Sequence,
+        sequence: &mut Sequence,
     ) -> Result<Held<'_, 'a>, GpuError> {
-        // Conversations share the memory beside the weights, so none of it is lent.
+        let lengths = self.lengths();
         let lending = Lending {
             holds: sequence.next().0 as usize,
-            unused: &mut |_| Ok(Bytes(0)),
+            unused: &mut |beside| lengths.free_beside(self.gpu, sequence, beside),
         };
         let mut held = (self.places).pass(Some(self.gpu), rows.clone(), tokens, Some(lending))?;
         if tokens <= FEW {
@@ -736,10 +722,16 @@ impl<'a> Model<'a> {
         &self.config
     }
 
-    /// The most tokens a sequence holds, prompt and answer together.
+    /// The most tokens a sequence holds, prompt and answer together: the model's context, or as many
+    /// as the GPU has room for the rows of beside a pass of one.
     #[must_use]
     pub fn context(&self) -> TokenCount {
-        self.context
+        TokenCount::of(self.lengths().context(self.config.context))
+    }
+
+    /// How long its passes are.
+    fn lengths(&self) -> Lengths<impl Fn(usize) -> Bytes, impl Fn(usize) -> Bytes> {
+        memory::lengths(&self.config, self.next.is_some()).within(self.room)
     }
 
     /// A sequence that holds no tokens yet.
@@ -767,7 +759,7 @@ impl<'a> Model<'a> {
                 ids: HeadIds::new(FIRST_IDS),
             },
         };
-        Sequence::new(held, self.context)
+        Sequence::new(held, self.context())
     }
 
     /// The GPU that runs it.
@@ -783,22 +775,24 @@ impl<'a> Model<'a> {
 
     /// Floats of the per-layer embedding's history.
     fn history_len(&self) -> usize {
-        let p = &self.config.ple;
-        (p.taps - 1) * p.ngram * self.config.hyper.copies * self.config.dim
+        memory::history_rows(&self.config) * self.config.hyper.copies * self.config.dim
     }
 
-    /// GPU memory lacking for `sequence` to read the positions `reads`, asked of the GPU.
+    /// GPU memory lacking for `sequence` to read the positions `reads`, once the experts gave back
+    /// what they were lent of it.
     ///
     /// # Errors
     ///
-    /// [`GpuError::Driver`] when the GPU cannot tell.
+    /// [`GpuError::Driver`] when the GPU cannot tell, or work queued on it before failed.
     pub fn lacks(
         &self,
         sequence: &mut Sequence,
         reads: &Range<Position>,
     ) -> Result<Bytes, GpuError> {
-        let again = (reads.end.0 - reads.start.0) as usize > PASS;
-        self.gpu.lacks(sequence.needs(reads, RESERVE, again))
+        let lengths = self.lengths();
+        let left = (reads.end.0 - reads.start.0) as usize;
+        let next = lengths.longest(reads.start.0 as usize, left);
+        lengths.lacks((self.gpu, &self.places), sequence, reads, next)
     }
 
     /// The sequence `saved` holds, on the GPU; `saved` stays its copy in host memory.
@@ -808,16 +802,21 @@ impl<'a> Model<'a> {
     /// [`GpuError::Driver`] when the GPU cannot hold or take it.
     pub fn restore(&self, saved: Saved) -> Result<Sequence, GpuError> {
         let mut sequence = self.sequence();
+        self.lacks(&mut sequence, &(saved.next()..saved.next()))?;
         sequence.load(Some(self.gpu), saved)?;
         Ok(sequence)
     }
 
-    /// Runs `tokens` through the model after the sequence's earlier tokens, in passes of at most
-    /// [`PASS`]; the next token's logits.
+    /// Runs `tokens` through the model after the sequence's earlier tokens, in as long passes as fit;
+    /// the next token's logits.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When the tokens take the sequence past [`Model::context`].
     pub fn forward(
         &self,
         tokens: &[TokenId],
@@ -833,16 +832,39 @@ impl<'a> Model<'a> {
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// As [`Model::forward`].
     pub fn forward_each(
         &self,
         tokens: &[TokenId],
         sequence: &mut Sequence,
     ) -> Result<Vec<Vec<f32>>, GpuError> {
         let mut logits = Vec::with_capacity(tokens.len());
-        for pass in tokens.chunks(PASS) {
+        let mut rest = tokens;
+        while !rest.is_empty() {
+            let (pass, after) = self.next_pass(rest, sequence);
             logits.extend(self.forward_rows(pass, sequence, true)?);
+            rest = after;
         }
         Ok(logits)
+    }
+
+    /// The tokens of the next pass that reads `tokens` after those of `sequence`, and those after
+    /// them.
+    fn next_pass<'t>(
+        &self,
+        tokens: &'t [TokenId],
+        sequence: &Sequence,
+    ) -> (&'t [TokenId], &'t [TokenId]) {
+        let held = sequence.next().0 as usize;
+        let next = self.lengths().longest(held, tokens.len());
+        assert!(
+            next > 0 || tokens.is_empty(),
+            "the sequence fits the context"
+        );
+        tokens.split_at(next)
     }
 
     /// Rows of the vocabulary the logits hold.
@@ -851,8 +873,8 @@ impl<'a> Model<'a> {
         self.output.rows()
     }
 
-    /// Runs `tokens` in passes of at most [`PASS`]; the logits after the last token, or after
-    /// each token of the last pass where `each`, a vector a row.
+    /// Runs `tokens` in as long passes as fit; the logits after the last token, or after each token of
+    /// the last pass where `each`, a vector a row.
     fn forward_rows(
         &self,
         tokens: &[TokenId],
@@ -884,20 +906,21 @@ impl<'a> Model<'a> {
         sequence: &mut Sequence,
         each: bool,
     ) -> Result<Vec<Vec<f32>>, GpuError> {
-        let mut passes = tokens.chunks(PASS);
-        let Some(last) = passes.next_back() else {
+        if tokens.is_empty() {
             return Ok(Vec::new());
-        };
+        }
         probes::forward_start(tokens.len(), sequence.next());
         let few = tokens.len() <= FEW;
         if !few {
             self.gpu.free_spare();
         }
-        for pass in passes {
-            let mut held = self.hold(self.rows(), pass.len(), sequence)?;
-            let streams = self.pass(pass, sequence, &mut held, false, false)?;
-            self.keep_for_next(pass, &streams, sequence, &mut held, false)?;
+        let (mut last, mut rest) = self.next_pass(tokens, sequence);
+        while !rest.is_empty() {
+            let mut held = self.hold(self.rows(), last.len(), sequence)?;
+            let streams = self.pass(last, sequence, &mut held, false, false)?;
+            self.keep_for_next(last, &streams, sequence, &mut held, false)?;
             held.end()?;
+            (last, rest) = self.next_pass(rest, sequence);
         }
         let mut held = self.hold(self.rows(), last.len(), sequence)?;
         // SAFETY: a pass of a few tokens reads copies of experts once their markers are reached, and
@@ -1175,6 +1198,8 @@ impl<'a> Model<'a> {
         let floats = k.next_rows(embedded, kept, norms, eps, rounded.as_deref_mut())?;
         let paired = TokenFloats { floats, rounded };
         let mut streams = next.pair.apply_on_gpu(gpu, paired.tokens())?;
+        // The widest rows of a pass, let go before the layer takes its own.
+        drop(paired);
         self.run_block(&next.layer, state, None, &mut streams, start, held)?;
         Ok(streams)
     }
@@ -1202,6 +1227,9 @@ impl<'a> Model<'a> {
         let copies = self.config.hyper.copies;
         let mut streams =
             lookup::streams_on_gpu(&self.kernels.rows, &self.embedding, tokens, copies)?;
+        // Uploaded before a graph captures the work that reads them.
+        let heads = self.config.indexer.heads;
+        self.kernels.rows.ones(count * heads)?;
         let mut graphs =
             captures.then(|| self.graphs.lock().unwrap_or_else(PoisonError::into_inner));
         for l in 0..self.layers.len() {
@@ -1689,8 +1717,8 @@ impl<'a> Model<'a> {
             ratio: i.ratio,
             keys: seen,
         };
-        let (index, ones) = (&k.index, &self.ones);
-        index.scores_in_runs(&queries, ones, blocks, shape, seen, |scores, seen, run| {
+        let (index, ones) = (&k.index, k.rows.ones(tokens * i.heads)?);
+        index.scores_in_runs(&queries, &ones, blocks, shape, seen, |scores, seen, run| {
             let mut picks = picks.slice_mut(run.start * budget..run.end * budget);
             let mut counts = counts.slice_mut(run);
             index.pick(scores, seen, budget, &mut picks, &mut counts)

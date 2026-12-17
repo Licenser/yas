@@ -193,10 +193,10 @@ impl Architecture {
 
     /// The most tokens a conversation of the model holds, however much memory there is.
     fn context(&self) -> TokenCount {
-        match self {
-            Self::DeepSeek(config) => TokenCount::of(config.context),
-            Self::Qwen4(config) => config.context_tokens(),
-        }
+        TokenCount::of(match self {
+            Self::DeepSeek(config) => config.context,
+            Self::Qwen4(config) => config.context,
+        })
     }
 
     /// Loads the model in `gguf` and what is `drafting` for it, the experts of both among `places`.

@@ -2,7 +2,7 @@ use super::{Config, ConfigError, Mixer};
 use crate::gguf::{Metadata, MetadataError, Value};
 use crate::gpu::{Bytes, GpuError, in_turn};
 use crate::qwen4::kernels::Kernels;
-use crate::tokens::{TokenCount, TokenId};
+use crate::tokens::TokenId;
 
 fn u32s(values: &[u32]) -> Value {
     Value::Array(values.iter().copied().map(Value::U32).collect())
@@ -224,34 +224,13 @@ fn sizes_no_kernel_takes_are_named_at_load() {
     }
 }
 
-/// A conversation holds the model's context where the memory takes all its attention rows, else
-/// as many tokens as the memory takes rows of.
+/// A token takes rows of every attention layer, the next-token layer's where it drafts.
 #[test]
-fn the_context_is_what_the_attention_rows_fit_in() {
+fn a_token_takes_rows_of_each_attention_layer() {
     let config = Config::from_metadata(&qwen4(&[])).unwrap();
-    let whole = TokenCount(u32::try_from(config.context).unwrap());
-    let row = config.row_bytes(false).0;
     // Per attention layer: the key and value rows in f16, and a quarter of its block's pooled index
     // key in f32.
     let layer = 2 * 2 * 256 * 2 + 128 * 4 / 4;
-    assert_eq!(row, 10 * layer);
-    assert_eq!(
-        config.row_bytes(true).0,
-        11 * layer,
-        "and the next-token layer's"
-    );
-    assert_eq!(config.context_within(Bytes(usize::MAX), false), whole);
-    assert_eq!(
-        config.context_within(Bytes(row * config.context), false),
-        whole
-    );
-    assert_eq!(
-        config.context_within(Bytes(row * 1000 + row - 1), false),
-        TokenCount(1000)
-    );
-    assert_eq!(
-        config.context_within(Bytes(11 * layer * 1000), true),
-        TokenCount(1000)
-    );
-    assert_eq!(config.context_within(Bytes(0), false), TokenCount(0));
+    assert_eq!(config.row_bytes(false), Bytes(10 * layer));
+    assert_eq!(config.row_bytes(true), Bytes(11 * layer));
 }
