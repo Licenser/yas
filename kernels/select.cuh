@@ -14,16 +14,44 @@ __device__ __forceinline__ unsigned ordered(float value) {
     return (bits & 0x80000000u) != 0 ? ~bits : bits | 0x80000000u;
 }
 
+// Values of a thread of `highest` that load at once.
+constexpr int HIGHEST_AHEAD = 8;
+
+// The values `values[place(i)]` as `ordered` gives them, for HIGHEST_AHEAD i from `from` on, `step` apart; `in` whether
+// each i is below `n`.
+template <typename Place>
+__device__ __forceinline__ void ordered_ahead(const float* values, Place place, int from, int step, int n,
+                                              unsigned (&u)[HIGHEST_AHEAD], bool (&in)[HIGHEST_AHEAD]) {
+    unsigned at[HIGHEST_AHEAD];
+    float value[HIGHEST_AHEAD];
+#pragma unroll
+    for (int j = 0; j < HIGHEST_AHEAD; ++j) {
+        const int i = from + step * j;
+        in[j] = i < n;
+        at[j] = place(in[j] ? i : 0);
+    }
+#pragma unroll
+    for (int j = 0; j < HIGHEST_AHEAD; ++j) {
+        value[j] = values[at[j]];
+    }
+#pragma unroll
+    for (int j = 0; j < HIGHEST_AHEAD; ++j) {
+        u[j] = ordered(value[j]);
+    }
+}
+
 // The places `place(i)` of the `k` highest of `values[place(i)]`, i below `n`, in order of i, into `out`, the
 // first equals of the k-th highest before later ones; a block of 256 threads finds the k-th a byte at a time from the
 // highest, until every value left in its bucket is taken.
 template <typename Place>
-__device__ void highest(const float* values, int n, Place place, unsigned* out, int k) {
-    constexpr int WARPS = 8;
-    __shared__ int count[WARPS][256], found[3], sums[2 * WARPS];
+__device__ void highest(const float* __restrict__ values, int n, Place place, unsigned* __restrict__ out, int k) {
+    // WORDS: the runs of 32 values whose places the block writes at a time.
+    constexpr int WARPS = 8, THREADS = 32 * WARPS, WORDS = 2 * THREADS;
+    __shared__ int count[WARPS][256], found[3], sums[2][WARPS];
+    __shared__ unsigned above_bits[WORDS], equal_bits[WORDS];
     const int thread = threadIdx.x, lane = thread % 32, warp = thread / 32;
     if (n <= k) {
-        for (int i = thread; i < n; i += blockDim.x) {
+        for (int i = thread; i < n; i += THREADS) {
             out[i] = place(i);
         }
         return;
@@ -31,6 +59,15 @@ __device__ void highest(const float* values, int n, Place place, unsigned* out, 
     if (k == 0) {
         return;
     }
+    // Up to THREADS * HIGHEST_AHEAD values load once.
+    unsigned u[HIGHEST_AHEAD];
+    bool in[HIGHEST_AHEAD], loaded = false;
+    const auto load = [&](int from) {
+        if (!loaded) {
+            ordered_ahead(values, place, from, THREADS, n, u, in);
+            loaded = n <= THREADS * HIGHEST_AHEAD;
+        }
+    };
     unsigned kth = 0;
     int need = k, shift = 24;
     for (;; shift -= 8) {
@@ -38,10 +75,13 @@ __device__ void highest(const float* values, int n, Place place, unsigned* out, 
             count[w][thread] = 0;
         }
         __syncthreads();
-        for (int i = thread; i < n; i += blockDim.x) {
-            const unsigned u = ordered(values[place(i)]);
-            if (shift == 24 || u >> (shift + 8) == kth) {
-                atomicAdd(&count[warp][u >> shift & 255u], 1);
+        for (int i = thread; i < n; i += THREADS * HIGHEST_AHEAD) {
+            load(i);
+#pragma unroll
+            for (int j = 0; j < HIGHEST_AHEAD; ++j) {
+                if (in[j] && (shift == 24 || u[j] >> (shift + 8) == kth)) {
+                    atomicAdd(&count[warp][u[j] >> shift & 255u], 1);
+                }
             }
         }
         __syncthreads();
@@ -90,39 +130,73 @@ __device__ void highest(const float* values, int n, Place place, unsigned* out, 
             break;
         }
     }
-    // Each thread's run of places, after the values above the k-th and its equals of the threads before it.
-    const int per = (n + 255) / 256, from = min(n, thread * per), to = min(n, from + per);
-    int above = 0, equals = 0;
-    for (int i = from; i < to; ++i) {
-        const unsigned u = ordered(values[place(i)]) >> shift;
-        above += u > kth;
-        equals += u == kth;
-    }
-    int above_before = above, equals_before = equals;
+    // For 32 * WORDS values at a time: a bit each whether above the k-th, and whether its equal, then their places.
+    int written = 0;
+    for (int first = 0; first < n && written < k; first += 32 * WORDS) {
+        const int end = min(n, first + 32 * WORDS);
+        for (int i = first + thread - lane; i < end; i += THREADS * HIGHEST_AHEAD) {
+            load(i + lane);
 #pragma unroll
-    for (int o = 1; o < 32; o *= 2) {
-        const int earlier_above = __shfl_up_sync(0xffffffffu, above_before, o);
-        const int earlier_equals = __shfl_up_sync(0xffffffffu, equals_before, o);
-        above_before += lane >= o ? earlier_above : 0;
-        equals_before += lane >= o ? earlier_equals : 0;
-    }
-    if (lane == 31) {
-        sums[warp] = above_before;
-        sums[WARPS + warp] = equals_before;
-    }
-    __syncthreads();
-    above_before -= above;
-    equals_before -= equals;
-    for (int w = 0; w < warp; ++w) {
-        above_before += sums[w];
-        equals_before += sums[WARPS + w];
-    }
-    int at = above_before + min(equals_before, need);
-    for (int i = from; i < to; ++i) {
-        const unsigned u = ordered(values[place(i)]) >> shift;
-        if (u > kth || (u == kth && equals_before++ < need)) {
-            out[at++] = place(i);
+            for (int j = 0; j < HIGHEST_AHEAD; ++j) {
+                const unsigned above = __ballot_sync(0xffffffffu, in[j] && u[j] >> shift > kth);
+                const unsigned equal = __ballot_sync(0xffffffffu, in[j] && u[j] >> shift == kth);
+                const int word = (i - first) / 32 + WARPS * j;
+                if (lane == j && word < WORDS) {
+                    above_bits[word] = above;
+                    equal_bits[word] = equal;
+                }
+            }
         }
+        __syncthreads();
+        // Each thread's share of the values, at most 64, after those the threads before it take.
+        const int per = (end - first + THREADS - 1) / THREADS;
+        const int from = min(end - first, thread * per), to = min(end - first, from + per);
+        const auto shared = [&](int w) {
+            const int low = max(from - 32 * w, 0), high = min(to - 32 * w, 32);
+            return 0xffffffffu >> (32 - (high - low)) << low;
+        };
+        int above = 0, equals = 0;
+        for (int w = from / 32; 32 * w < to; ++w) {
+            above += __popc(above_bits[w] & shared(w));
+            equals += __popc(equal_bits[w] & shared(w));
+        }
+        int above_before = above, equals_before = equals;
+#pragma unroll
+        for (int o = 1; o < 32; o *= 2) {
+            const int earlier_above = __shfl_up_sync(0xffffffffu, above_before, o);
+            const int earlier_equals = __shfl_up_sync(0xffffffffu, equals_before, o);
+            above_before += lane >= o ? earlier_above : 0;
+            equals_before += lane >= o ? earlier_equals : 0;
+        }
+        if (lane == 31) {
+            sums[0][warp] = above_before;
+            sums[1][warp] = equals_before;
+        }
+        __syncthreads();
+        above_before -= above;
+        equals_before -= equals;
+        int all_above = 0, all_equals = 0;
+#pragma unroll
+        for (int w = 0; w < WARPS; ++w) {
+            above_before += w < warp ? sums[0][w] : 0;
+            equals_before += w < warp ? sums[1][w] : 0;
+            all_above += sums[0][w];
+            all_equals += sums[1][w];
+        }
+        int at = written + above_before + min(equals_before, need);
+        for (int w = from / 32; 32 * w < to; ++w) {
+            unsigned taken = above_bits[w] & shared(w);
+            for (unsigned equal = equal_bits[w] & shared(w); equal != 0 && equals_before < need; equal &= equal - 1) {
+                taken |= equal & -equal;
+                ++equals_before;
+            }
+            for (; taken != 0; taken &= taken - 1) {
+                out[at++] = place(first + 32 * w + __ffs(taken) - 1);
+            }
+        }
+        written += all_above + min(all_equals, need);
+        need -= min(all_equals, need);
+        __syncthreads();
     }
 }
 
