@@ -160,6 +160,41 @@ impl Graph {
     }
 }
 
+/// What work queued beside other work gives, until [`Beside::join`].
+#[must_use = "the work after both waits for neither before the join"]
+pub struct Beside<'g, T> {
+    /// The GPU whose capture holds the work, where one runs.
+    gpu: Option<&'g Gpu>,
+    /// The work's last nodes.
+    end: Vec<sys::CUgraphNode>,
+    value: Option<T>,
+}
+
+impl<T> Beside<'_, T> {
+    /// The work's value; the work queued from now on waits for it.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot order the work.
+    pub fn join(mut self) -> Result<T, GpuError> {
+        if let Some(gpu) = self.gpu {
+            let after = gpu.dependencies()?.unwrap_or_default();
+            self.end.retain(|node| !after.contains(node));
+            gpu.depend_on(&self.end, CU_STREAM_ADD_CAPTURE_DEPENDENCIES)?;
+        }
+        Ok(self.value.take().expect("the value of work that ran"))
+    }
+}
+
+impl<T> Drop for Beside<'_, T> {
+    /// Gives the memory freed beside other work to the work queued from now on.
+    fn drop(&mut self) {
+        if let Some(gpu) = self.gpu {
+            gpu.spare().rejoin();
+        }
+    }
+}
+
 impl Gpu {
     /// Whether work may be captured: not while a tracer times the work on the GPU.
     #[must_use]
@@ -271,25 +306,37 @@ impl Gpu {
         side: impl FnOnce() -> Result<S, GpuError>,
         main: impl FnOnce() -> Result<M, GpuError>,
     ) -> Result<(S, M), GpuError> {
-        let Some(start) = self.dependencies()? else {
-            return Ok((side()?, main()?));
+        let side = self.fork(side)?;
+        let main = main()?;
+        Ok((side.join()?, main))
+    }
+
+    /// Runs `work`; in a capture, the work it queues runs beside the work queued from now on, both
+    /// after the work queued before, until [`Beside::join`].
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot order the work, and `work`'s own errors.
+    pub fn fork<T>(
+        &self,
+        work: impl FnOnce() -> Result<T, GpuError>,
+    ) -> Result<Beside<'_, T>, GpuError> {
+        let start = self.dependencies()?;
+        let mut beside = Beside {
+            gpu: start.is_some().then_some(self),
+            end: Vec::new(),
+            value: None,
         };
-        // Each may still read memory the other frees, until both are done.
-        self.spare().set_aside();
-        let both = (|| {
-            let side = side()?;
-            let end = self.dependencies()?.unwrap_or_default();
+        if start.is_some() {
+            // Either work may still read memory the other frees, until both are done.
+            self.spare().set_aside();
+        }
+        beside.value = Some(work()?);
+        if let Some(start) = start {
+            beside.end = self.dependencies()?.unwrap_or_default();
             self.depend_on(&start, CU_STREAM_SET_CAPTURE_DEPENDENCIES)?;
-            let main = main()?;
-            let after_main = self.dependencies()?.unwrap_or_default();
-            let joining: Vec<_> = (end.into_iter())
-                .filter(|node| !after_main.contains(node))
-                .collect();
-            self.depend_on(&joining, CU_STREAM_ADD_CAPTURE_DEPENDENCIES)?;
-            Ok((side, main))
-        })();
-        self.spare().rejoin();
-        both
+        }
+        Ok(beside)
     }
 
     /// The nodes the stream's next captured work depends on, while the stream captures.

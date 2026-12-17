@@ -349,6 +349,40 @@ fn work_beside_starts_and_ends_with_the_other() {
     }
 }
 
+/// Work forked off while other work is beside it starts where the fork was, and the work queued
+/// after a join waits for the work joined alone.
+#[test]
+fn forks_join_one_at_a_time() {
+    let gpu = own_gpu();
+    // SAFETY: the test's work is on the work's queue alone.
+    let _untracked = unsafe { gpu.untracked() };
+    let mut buffers = [16, 32, 40, 48, 56].map(|floats| gpu.zeros(floats).unwrap());
+    let [first, main, second, between, after] = &mut buffers;
+    let zero = |buffer: &mut Buffer<f32>| -> Result<(), GpuError> {
+        Ok(gpu.stream.memset_zeros(&mut **buffer)?)
+    };
+    let set = |bytes: &[usize]| bytes.iter().copied().collect::<BTreeSet<_>>();
+    let ((), captured) = gpu
+        .captured(|| {
+            let first = gpu.fork(|| zero(first))?;
+            zero(main)?;
+            let second = gpu.fork(|| zero(second))?;
+            first.join()?;
+            zero(between)?;
+            second.join()?;
+            zero(after)
+        })
+        .unwrap();
+    let expected = BTreeMap::from([
+        (64, set(&[])),
+        (128, set(&[])),
+        (160, set(&[128])),
+        (192, set(&[64, 128])),
+        (224, set(&[160, 192])),
+    ]);
+    assert_eq!(memsets(captured.0), expected);
+}
+
 /// Memory freed while work runs beside other work goes to neither, which may still read it, but to
 /// the work queued after both; each gives its values at the launch.
 #[test]

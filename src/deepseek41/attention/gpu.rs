@@ -775,58 +775,44 @@ impl Attention<'_> {
         }
         let on_gpu = memory.gpu.as_mut().expect("keys on the GPU");
         let reach = self.reach.as_ref();
-        let keys = |on_gpu: &mut GpuKeys| {
+        // The keys, and what each token reads of them, come beside the queries; a token's picks
+        // wait for its low-rank query and the keys.
+        let keys = gpu.fork(|| {
             let keys = self.keys_on_gpu(kernels, vectors, x, rotations)?;
             self.compress_on_gpu(kernels, x, start, keep, shape, on_gpu)?;
             Ok(keys)
-        };
-        let read = |on_gpu: &mut GpuKeys, keys: Buffer<f32>, picks: Option<&GpuLists>| {
-            let picked = reach.and(picks).map(GpuLists::picked);
-            let lists = kernels.key_lists(picked, start, tokens, window)?;
-            let ring = &mut on_gpu.rings[self.layer];
-            let halves = kernels.own_halves(ring, window, &keys, shape)?;
-            if halves.is_some() {
-                kernels.store_window(ring, &keys, start, window)?;
+        })?;
+        let low_rank = self.low_rank_on_gpu(kernels, vectors, x)?;
+        let queries = gpu.fork(|| self.queries_on_gpu(kernels, &low_rank, rotations))?;
+        let keys = keys.join()?;
+        if let Some(reach) = reach
+            && let Some(indexer) = &reach.indexer
+        {
+            let source = on_gpu.compressed[reach.source].as_ref();
+            let source = source.expect("the source compresses first");
+            let (picks, kept) = indexer.pick_on_gpu(
+                kernels,
+                low_rank.floats(),
+                x.floats().expect("the tokens in f32"),
+                rotations,
+                &source.index_keys.rows,
+                source.keys.len() / head_dim,
+                start,
+                handoff.candidates.as_ref(),
+            )?;
+            handoff.picks = Some(picks);
+            if kept.is_some() {
+                handoff.candidates = kept;
             }
-            Ok((keys, halves, lists))
-        };
-        let low_rank = || self.low_rank_on_gpu(kernels, vectors, x);
-        let queries = |low_rank: &TokenFloats| self.queries_on_gpu(kernels, low_rank, rotations);
-        // The keys, and what each token reads of them, come beside the queries; a token's picks
-        // wait for its low-rank query.
-        let indexer = reach.and_then(|reach| Some((reach.source, reach.indexer.as_ref()?)));
-        let ((keys, halves, (lists, counts, stride)), queries) = match indexer {
-            Some((source, indexer)) => {
-                let (keys, low_rank) = gpu.beside(|| keys(on_gpu), low_rank)?;
-                let picks = || {
-                    let source = on_gpu.compressed[source].as_ref();
-                    let source = source.expect("the source compresses first");
-                    let (picks, kept) = indexer.pick_on_gpu(
-                        kernels,
-                        low_rank.floats(),
-                        x.floats().expect("the tokens in f32"),
-                        rotations,
-                        &source.index_keys.rows,
-                        source.keys.len() / head_dim,
-                        start,
-                        handoff.candidates.as_ref(),
-                    )?;
-                    handoff.picks = Some(picks);
-                    if kept.is_some() {
-                        handoff.candidates = kept;
-                    }
-                    read(on_gpu, keys, handoff.picks.as_ref())
-                };
-                gpu.beside(picks, || queries(&low_rank))?
-            }
-            None => gpu.beside(
-                || {
-                    let keys = keys(on_gpu)?;
-                    read(on_gpu, keys, handoff.picks.as_ref())
-                },
-                || queries(&low_rank()?),
-            )?,
-        };
+        }
+        let picked = reach.and(handoff.picks.as_ref()).map(GpuLists::picked);
+        let (lists, counts, stride) = kernels.key_lists(picked, start, tokens, window)?;
+        let ring = &mut on_gpu.rings[self.layer];
+        let halves = kernels.own_halves(ring, window, &keys, shape)?;
+        if halves.is_some() {
+            kernels.store_window(ring, &keys, start, window)?;
+        }
+        let queries = queries.join()?;
 
         let compressed = reach.and_then(|r| on_gpu.compressed[r.source].as_ref());
         let rows = KeyRows {
