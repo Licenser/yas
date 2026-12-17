@@ -1076,7 +1076,8 @@ impl<'a> Moe<'a> {
         }?;
         let host = (tokens > STEP_TOKENS).then(|| {
             let ran = self.loose(&elsewhere, &spread);
-            (ran.iter().map(Loose::gone_over).sum(), took)
+            let bytes = ran.iter().map(|expert| expert.on_host().0).sum();
+            (Bytes(bytes), took)
         });
         let timed = Timed { copies, host, told };
         Ok(Finished { out, picked, timed })
@@ -1086,12 +1087,17 @@ impl<'a> Moe<'a> {
     fn loose(&self, groups: &[&[Pick]], spread: &Spread) -> Vec<Loose> {
         let off = |id| spread.here(id).is_none() && spread.other(id).is_none();
         (groups.iter().filter(|group| off(group[0].0)))
-            .map(|group| Loose {
-                id: group[0].0,
-                tokens: group.len(),
-                bytes: self.routed.apart(group[0].0),
-            })
+            .map(|group| self.picked(group))
             .collect()
+    }
+
+    /// The expert that the picks of `group` are of.
+    fn picked(&self, group: &[Pick]) -> Loose {
+        Loose {
+            id: group[0].0,
+            tokens: group.len(),
+            bytes: self.routed.apart(group[0].0),
+        }
     }
 
     /// Which experts of `groups`, the picks of `tokens` tokens, that no card holds are copied over,

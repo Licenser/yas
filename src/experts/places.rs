@@ -28,6 +28,7 @@ use crate::host;
 use crate::matrix::Space;
 use crate::probes::{self, Refusal};
 use crate::threads::{Awake, crew};
+use crate::timings::count;
 use crate::weights::Weights;
 use crate::weights::plan::{Placed, Plan, Planned, ReadError};
 use cudarc::driver::CudaSlice;
@@ -1428,8 +1429,8 @@ impl<'a> Held<'_, 'a> {
         {
             streaming.next = Some(told.ahead(own));
         }
-        if let Some((bytes, took)) = timed.host.filter(|&(bytes, _)| bytes > 0.0) {
-            host.push(took.as_secs_f64() / bytes);
+        if let Some((bytes, took)) = timed.host.filter(|&(bytes, _)| bytes.0 > 0) {
+            host.push(took.as_secs_f64() / count(bytes.0));
         }
         Ok(out)
     }

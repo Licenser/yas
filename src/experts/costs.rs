@@ -92,8 +92,8 @@ pub(super) struct Loose {
 
 impl Loose {
     /// The bytes the host goes over to run it: its own once to read them, and once for each token.
-    pub(super) fn gone_over(&self) -> f64 {
-        count(self.bytes.0) * (1.0 + count(self.tokens))
+    pub(super) fn on_host(&self) -> Bytes {
+        Bytes(self.bytes.0 * (1 + self.tokens))
     }
 }
 
@@ -111,7 +111,7 @@ pub(super) struct Rows {
 #[derive(Debug, Default)]
 pub(super) struct Timed {
     pub(super) copies: Option<Copying>,
-    pub(super) host: Option<(f64, Duration)>,
+    pub(super) host: Option<(Bytes, Duration)>,
     pub(super) told: Option<Told>,
 }
 
@@ -202,7 +202,7 @@ impl Costs {
 
     /// What the host takes to run `expert`, in bytes copied meanwhile.
     fn run(self, expert: &Loose) -> f64 {
-        expert.gone_over() * self.host
+        count(expert.on_host().0) * self.host
     }
 }
 

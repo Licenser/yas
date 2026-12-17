@@ -42,7 +42,10 @@ fn seconds(
 ) -> f64 {
     let (here, left): (Vec<&Loose>, Vec<&Loose>) = loose.iter().partition(|expert| there(expert));
     let copies = behind + here.iter().map(|expert| expert.bytes.0).sum::<usize>();
-    let run: f64 = left.iter().map(|expert| expert.gone_over() * host).sum();
+    let run: f64 = left
+        .iter()
+        .map(|expert| count(expert.on_host().0) * host)
+        .sum();
     let picks: usize = left.iter().map(|expert| expert.tokens).sum();
     let tokens = if rows.anyway {
         rows.tokens
@@ -86,7 +89,7 @@ proptest! {
         prop_assert!(takes(&found) <= most(&|_| false));
         prop_assert!(bytes(&|_| true) > room || takes(&found) <= most(&|_| true));
         let many = |expert: &Loose| expert.tokens >= least;
-        let sooner = |expert: &Loose| expert.gone_over() * a_run <= count(expert.bytes.0) * a_copy;
+        let sooner = |expert: &Loose| count(expert.on_host().0) * a_run <= count(expert.bytes.0) * a_copy;
         if bytes(&many) <= room && !experts.iter().any(|expert| many(expert) && sooner(expert)) {
             prop_assert!(takes(&found) <= most(&many));
         }
