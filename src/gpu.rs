@@ -17,8 +17,7 @@ use crate::backend::{
 use crate::kernels::{Entry, Kernel, Loader};
 use crate::matrix::Matrix;
 use crate::probes;
-use crate::quant::WeightType;
-use crate::quant::grids;
+use crate::quant::{WeightType, grids};
 use cudarc::driver::sys::{self, CUdevice_attribute, CUevent_flags};
 use cudarc::driver::{
     CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, CudaView, CudaViewMut,
@@ -30,12 +29,13 @@ use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CStr;
-use std::fmt;
 use std::marker::PhantomData;
 use std::mem::{self, ManuallyDrop};
+use std::num::ParseIntError;
 use std::ops::{Deref, DerefMut, Range};
+use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::{ptr, slice};
+use std::{fmt, ptr, slice};
 
 use spread::Sums;
 
@@ -254,9 +254,28 @@ pub(crate) fn tell_general(parts: impl IntoIterator<Item = String>) {
     }
 }
 
+/// The number CUDA gives a GPU of the machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct Ordinal(pub usize);
+
+impl FromStr for Ordinal {
+    type Err = ParseIntError;
+
+    fn from_str(number: &str) -> Result<Self, ParseIntError> {
+        number.parse().map(Self)
+    }
+}
+
+impl fmt::Display for Ordinal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// A GPU, with a stream and the kernels loaded onto it.
 pub struct Gpu {
-    ordinal: usize,
+    ordinal: Ordinal,
     stream: Arc<CudaStream>,
     timing: Mutex<Timing>,
     /// A stream that copies host matrices while `stream` works; work that reads a copy waits for it.
@@ -1036,8 +1055,8 @@ impl Gpu {
     ///
     /// [`GpuError::Driver`] when CUDA cannot open the GPU or load the kernels onto it,
     /// [`GpuError::Capability`] when no kernels run on it.
-    pub fn new(ordinal: usize) -> Result<Self, GpuError> {
-        let context = CudaContext::new(ordinal)?;
+    pub fn new(ordinal: Ordinal) -> Result<Self, GpuError> {
+        let context = CudaContext::new(ordinal.0)?;
         keep_freed_memory(&context)?;
         let architecture = Architecture::of(Capability::of(context.cu_device())?)?;
         let backend = architecture.backend();
@@ -2121,7 +2140,7 @@ impl Gpu {
 
     /// The number CUDA gives the GPU.
     #[must_use]
-    pub fn ordinal(&self) -> usize {
+    pub fn ordinal(&self) -> Ordinal {
         self.ordinal
     }
 
@@ -2139,7 +2158,7 @@ impl Gpu {
     /// # Errors
     ///
     /// [`GpuError::NoDevice`] without a GPU, [`GpuError::Driver`] when CUDA cannot list them.
-    pub fn roomiest() -> Result<usize, GpuError> {
+    pub fn roomiest() -> Result<Ordinal, GpuError> {
         result::init()?;
         let mut roomiest = None;
         for (index, ordinal) in (0..result::device::get_count()?).enumerate() {
@@ -2151,13 +2170,13 @@ impl Gpu {
             }
         }
         let (_, index) = roomiest.ok_or(GpuError::NoDevice)?;
-        Ok(index)
+        Ok(Ordinal(index))
     }
 
     /// The ordinal of the roomiest GPU of each architecture the machine has, the roomiest of all
     /// first, for the tests to run each architecture's module.
     #[cfg(test)]
-    pub(crate) fn roomiest_of_each_architecture() -> Result<Vec<usize>, GpuError> {
+    pub(crate) fn roomiest_of_each_architecture() -> Result<Vec<Ordinal>, GpuError> {
         result::init()?;
         let mut roomiest: Vec<(Architecture, usize, usize)> = Vec::new();
         for (index, ordinal) in (0..result::device::get_count()?).enumerate() {
@@ -2174,7 +2193,7 @@ impl Gpu {
             }
         }
         roomiest.sort_by_key(|&(_, memory, _)| std::cmp::Reverse(memory));
-        Ok(roomiest.into_iter().map(|(.., index)| index).collect())
+        Ok((roomiest.into_iter().map(|(.., index)| Ordinal(index))).collect())
     }
 
     /// Copies `values` into GPU memory, once the work queued before is done.
@@ -3172,7 +3191,7 @@ impl Gpu {
                     start,
                     end,
                 } = span;
-                probes::gpu_span(self.ordinal, stream, name, start, end, bytes);
+                probes::gpu_span(self.ordinal.0, stream, name, start, end, bytes);
             }
         }
         Ok(())
@@ -3215,13 +3234,13 @@ unsafe impl Sync for Pool {}
 
 impl Pool {
     /// A pool on the device `ordinal` that hands freed memory back at each wait.
-    fn new(ordinal: usize) -> Result<Self, DriverError> {
+    fn new(ordinal: Ordinal) -> Result<Self, DriverError> {
         // SAFETY: zeroed properties are a pool without export handles, given its kind and place.
         let mut properties: sys::CUmemPoolProps = unsafe { mem::zeroed() };
         properties.allocType = sys::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
         properties.location.type_ = sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE;
         properties.location.__bindgen_anon_1.id =
-            i32::try_from(ordinal).expect("ordinals fit in int");
+            i32::try_from(ordinal.0).expect("ordinals fit in int");
         let mut pool = ptr::null_mut();
         // SAFETY: the driver writes the new pool's handle to `pool`.
         unsafe { sys::cuMemPoolCreate(&raw mut pool, &raw const properties) }.result()?;

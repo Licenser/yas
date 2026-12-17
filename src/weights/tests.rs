@@ -1,7 +1,7 @@
 use super::{Weights, read_in};
 use crate::deepseek41::fixture::Reference;
 use crate::gguf::GgmlType;
-use crate::gpu::Gpu;
+use crate::gpu::{Gpu, Ordinal};
 use crate::matrix::{Matrix, Resident};
 use half::bf16;
 use std::sync::LazyLock;
@@ -51,7 +51,13 @@ fn tokens_on_a_gpu_are_multiplied_wherever_the_weights_are() {
     let matrix = Matrix::new(GgmlType::BF16, &dims, &bytes).unwrap();
     let roomiest = Gpu::roomiest().unwrap();
     let devices = usize::try_from(cudarc::driver::result::device::get_count().unwrap()).unwrap();
-    let other = Gpu::new((0..devices).find(|o| *o != roomiest).unwrap_or(roomiest)).unwrap();
+    let other = Gpu::new(
+        (0..devices)
+            .map(Ordinal)
+            .find(|o| *o != roomiest)
+            .unwrap_or(roomiest),
+    )
+    .unwrap();
     let all = [
         Weights::Host(Resident::copy(matrix)),
         Weights::Gpu(&GPU, GPU.matrix(&matrix).unwrap()),

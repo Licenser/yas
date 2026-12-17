@@ -4,7 +4,7 @@ use super::{
     UnixMillis, Wanted, field,
 };
 use crate::experts::{ExpertId, PlaceId};
-use crate::gpu::Bytes;
+use crate::gpu::{Bytes, Ordinal};
 use crate::openai::FinishReason;
 use crate::tokens::TokenCount;
 use proptest::collection::vec;
@@ -170,7 +170,7 @@ fn a_stretch_without_tokens_or_time_has_no_speed() {
 fn the_gpus_memory_is_what_was_told_last() {
     let board = Board::new();
     let gpu = |used| GpuMemory {
-        ordinal: 1,
+        ordinal: Ordinal(1),
         name: "a GPU".into(),
         used: Bytes(used),
         total: Bytes(8),
@@ -341,7 +341,7 @@ fn placements() -> impl Strategy<Value = Placement> {
     (0..5usize, 1..12usize)
         .prop_flat_map(move |(cards, experts)| (Just(cards), vec(layer(cards, experts), 1..5)))
         .prop_map(move |(cards, layers)| Placement {
-            cards: (0..cards).rev().collect(),
+            cards: (0..cards).rev().map(Ordinal).collect(),
             places: (layers.iter())
                 .map(|layer| layer.iter().map(|expert| expert.0).collect())
                 .collect(),

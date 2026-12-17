@@ -102,3 +102,19 @@ fn experts_trade_places_by_default_with_an_expert_profile() {
     assert_eq!(given("0"), Bytes(0));
     assert_eq!(given("32"), Bytes::gib(32));
 }
+
+/// Memory is given in the option's unit; more than can be addressed is turned down.
+#[test]
+fn memory_is_given_in_units() {
+    let saved = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.cache_ram());
+    assert_eq!(saved(&["yas"]).unwrap(), Bytes::gib(8));
+    assert_eq!(saved(&["yas", "--cache-ram", "3"]).unwrap(), Bytes::mib(3));
+    for (option, most) in [
+        ("--cache-ram", usize::MAX >> 20),
+        ("--expert-ram", usize::MAX >> 30),
+    ] {
+        assert!(saved(&["yas", option, &most.to_string()]).is_ok());
+        let error = saved(&["yas", option, &(most + 1).to_string()]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ValueValidation);
+    }
+}

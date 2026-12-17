@@ -8,7 +8,7 @@ mod tests;
 
 use crate::experts::{ExpertId, PlaceId};
 use crate::generate::{Answered, Span};
-use crate::gpu::{Bytes, Gpu, GpuError};
+use crate::gpu::{Bytes, Gpu, GpuError, Ordinal};
 use crate::model::Model;
 use crate::openai::FinishReason;
 use crate::tokens::TokenCount;
@@ -192,7 +192,7 @@ pub struct Tokens {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct GpuMemory {
     /// The number CUDA gives the GPU.
-    pub ordinal: usize,
+    pub ordinal: Ordinal,
     pub name: String,
     #[serde(rename = "used_bytes")]
     pub used: Bytes,
@@ -287,7 +287,7 @@ pub enum Heat {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Placement {
     /// The CUDA ordinals of the cards, the places in front of the host's memory.
-    cards: Vec<usize>,
+    cards: Vec<Ordinal>,
     /// Where a single token runs each layer's experts.
     places: Vec<Vec<PlaceId>>,
     /// Each layer's experts' shares of its picks by the profile that places them, with one.

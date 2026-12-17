@@ -1,7 +1,7 @@
 use super::{
     Architecture, Buffer, Bytes, Capability, CopyMemory, FEW_TOKENS, Form, Gpu, GpuError,
-    GpuMatrix, INLINE_FILLED, INLINE_PIECE, MATRIX_ALIGN, MOST_MATRICES, SPAN_ALIGN, STAGE, Timing,
-    TokenRows, Tokens, int8_row_bytes, monotonic_ns, retrying,
+    GpuMatrix, INLINE_FILLED, INLINE_PIECE, MATRIX_ALIGN, MOST_MATRICES, Ordinal, SPAN_ALIGN,
+    STAGE, Timing, TokenRows, Tokens, int8_row_bytes, monotonic_ns, retrying,
 };
 use crate::backend::{Grouped, Levels, Many};
 use crate::deepseek41::fixture::Reference;
@@ -16,10 +16,9 @@ use proptest::sample::select;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::cell::RefCell;
-use std::ptr;
 use std::sync::{Arc, LazyLock};
-use std::thread;
 use std::time::Duration;
+use std::{ptr, thread};
 
 /// The types that hold floats, and those that hold int8 levels.
 static KINDS: LazyLock<[Vec<GgmlType>; 2]> = LazyLock::new(|| {
@@ -1679,7 +1678,8 @@ fn asking_for_memory_leaves_the_thread_in_its_context() {
     assert!(some, "{memory:?}");
     assert_ne!(GPU.name().unwrap(), "");
     let count = usize::try_from(result::device::get_count().unwrap()).unwrap();
-    for ordinal in (0..count).filter(|&ordinal| ordinal != GPU.ordinal()) {
+    let others = (0..count).map(Ordinal);
+    for ordinal in others.filter(|&ordinal| ordinal != GPU.ordinal()) {
         let working = Gpu::new(ordinal).unwrap();
         let context = working.stream.context();
         context.bind_to_thread().unwrap();

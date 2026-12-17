@@ -7,12 +7,14 @@ use crate::api::ApiKey;
 use crate::deepseek41::model::draft::Limits;
 use crate::engine::Slots;
 use crate::experts::ExpertBonus;
-use crate::gpu::Bytes;
+use crate::gpu::{Bytes, Ordinal};
 use crate::payoff::Rule;
 use clap::Parser;
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroUsize, ParseIntError};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 /// An LLM inference server with an OpenAI-compatible API.
 #[derive(Debug, Parser)]
@@ -60,7 +62,7 @@ pub struct Cli {
     /// The ordinals of the GPUs to use, the first holding the weights every token needs; the
     /// roomiest GPU alone when none is given.
     #[arg(long = "gpu", env = "YAS_GPUS", value_delimiter = ',')]
-    gpus: Vec<usize>,
+    gpus: Vec<Ordinal>,
 
     /// A directory to serve the GUI's files from, in place of those built into the binary.
     #[arg(long, env = "YAS_GUI")]
@@ -79,7 +81,7 @@ pub struct Cli {
     /// The ordinal of the GPU that holds the drafter's dense weights and hottest experts; the
     /// first of `--gpu` when none is given, shared with the model on a GPU it uses.
     #[arg(long, env = "YAS_DRAFT_CARD", requires = "drafter")]
-    draft_card: Option<usize>,
+    draft_card: Option<Ordinal>,
 
     /// How many of the drafts a step reads, by one of these rules:
     ///   tuned     by what steps cost and drafts save, measured while decoding;
@@ -111,24 +113,69 @@ pub struct Cli {
 
     /// Host memory, in MiB, for conversations that left the GPU, to go on in later; 0 for none.
     #[arg(long, env = "YAS_CACHE_RAM", default_value_t = CACHE_RAM)]
-    cache_ram: usize,
+    cache_ram: Mebibytes,
 
     /// Host memory, in GiB, for `DeepSeek`'s experts that are on the first GPU as well, the coldest
     /// by the expert profile first. With any, the GPU's experts follow the text of the answers,
     /// trading places with hotter ones in host memory; 0 keeps them in place. 1 with an expert
     /// profile, unless set.
     #[arg(long, env = "YAS_EXPERT_RAM")]
-    expert_ram: Option<usize>,
+    expert_ram: Option<Gibibytes>,
 }
 
 /// Conversations the GPU keeps at once unless told otherwise.
 const SLOTS: NonZeroUsize = NonZeroUsize::new(4).expect("more than none");
 
-/// MiB of host memory for conversations that left the GPU unless told otherwise.
-const CACHE_RAM: usize = 8192;
+/// Host memory for conversations that left the GPU unless told otherwise.
+const CACHE_RAM: Mebibytes = Mebibytes(Bytes::mib(8192));
 
-/// GiB of host memory for experts on the first GPU, with an expert profile, unless told otherwise.
-const EXPERT_RAM: usize = 1;
+/// Host memory for experts on the first GPU, with an expert profile, unless told otherwise.
+const EXPERT_RAM: Bytes = Bytes::gib(1);
+
+/// An amount of memory given as a whole number of mebibytes.
+#[derive(Clone, Copy, Debug)]
+struct Mebibytes(Bytes);
+
+/// An amount of memory given as a whole number of gibibytes.
+#[derive(Clone, Copy, Debug)]
+struct Gibibytes(Bytes);
+
+/// Why a text is no amount of memory.
+#[derive(Debug, thiserror::Error)]
+enum AmountError {
+    #[error(transparent)]
+    Number(#[from] ParseIntError),
+    #[error("more memory than can be addressed")]
+    Large,
+}
+
+/// The memory of `count` units of `unit` each.
+fn amount(count: &str, unit: Bytes) -> Result<Bytes, AmountError> {
+    let bytes = count.parse::<usize>()?.checked_mul(unit.0);
+    bytes.map(Bytes).ok_or(AmountError::Large)
+}
+
+impl FromStr for Mebibytes {
+    type Err = AmountError;
+
+    fn from_str(count: &str) -> Result<Self, AmountError> {
+        amount(count, Bytes::mib(1)).map(Self)
+    }
+}
+
+impl fmt::Display for Mebibytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        (self.0.0 / Bytes::mib(1).0).fmt(f)
+    }
+}
+
+impl FromStr for Gibibytes {
+    type Err = AmountError;
+
+    fn from_str(count: &str) -> Result<Self, AmountError> {
+        amount(count, Bytes::gib(1)).map(Self)
+    }
+}
 
 impl Cli {
     /// The key requests must carry, if one is set.
@@ -181,7 +228,7 @@ impl Cli {
 
     /// The ordinals of the GPUs to use; empty for the roomiest alone.
     #[must_use]
-    pub fn gpus(&self) -> &[usize] {
+    pub fn gpus(&self) -> &[Ordinal] {
         &self.gpus
     }
 
@@ -205,7 +252,7 @@ impl Cli {
 
     /// The ordinal of the drafter's GPU, if one is given.
     #[must_use]
-    pub fn draft_card(&self) -> Option<usize> {
+    pub fn draft_card(&self) -> Option<Ordinal> {
         self.draft_card
     }
 
@@ -236,13 +283,13 @@ impl Cli {
     /// Host memory for conversations that left the GPU.
     #[must_use]
     pub fn cache_ram(&self) -> Bytes {
-        Bytes::mib(self.cache_ram)
+        self.cache_ram.0
     }
 
     /// Host memory for experts that are on the first GPU as well.
     #[must_use]
     pub fn expert_ram(&self) -> Bytes {
-        let unless_set = self.expert_profile.as_ref().map_or(0, |_| EXPERT_RAM);
-        Bytes::gib(self.expert_ram.unwrap_or(unless_set))
+        let unless_set = || (self.expert_profile.as_ref()).map_or(Bytes(0), |_| EXPERT_RAM);
+        self.expert_ram.map_or_else(unless_set, |ram| ram.0)
     }
 }

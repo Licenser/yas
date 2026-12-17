@@ -25,7 +25,7 @@ use yas::engine::{
 use yas::experts::ExpertBonus;
 use yas::experts::profile::{Profile, ProfileError};
 use yas::gguf::{Absent, Gguf, GgufError, Metadata, MetadataError};
-use yas::gpu::{Bytes, Gpu, GpuError};
+use yas::gpu::{Bytes, Gpu, GpuError, Ordinal};
 use yas::gui::{self, Files, NoPage};
 use yas::model::Model;
 use yas::openai::ModelId;
@@ -359,7 +359,7 @@ struct Loading {
     gguf: Gguf,
     architecture: Architecture,
     /// The GPUs to open, the first holding the weights every token needs.
-    ordinals: Vec<usize>,
+    ordinals: Vec<Ordinal>,
     /// The profile that places the experts.
     profile: Option<Profile>,
     learned: Option<Learned>,
@@ -384,7 +384,7 @@ struct Loading {
 /// and the breaker that rests it when one is asked for.
 struct Drafts {
     gguf: Gguf,
-    card: Option<usize>,
+    card: Option<Ordinal>,
     rule: Rule,
     breaker: Option<Breaker>,
 }

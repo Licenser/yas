@@ -252,7 +252,7 @@ fn another_gpus_work_leaves_a_capture_whole() {
     let gpu = own_gpu();
     // SAFETY: the test's work is on the work's queue alone.
     let _untracked = unsafe { gpu.untracked() };
-    let ordinal = gpu.stream.context().ordinal();
+    let ordinal = gpu.ordinal();
     let mut graph = Graph::default();
     let mut ones = gpu.zeros(64).unwrap();
     gpu.capture(&mut graph, || {

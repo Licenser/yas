@@ -2,13 +2,14 @@
 
 use super::Placement;
 use crate::experts::PlaceId;
+use crate::gpu::Ordinal;
 
 /// Two layers of four experts on the GPUs CUDA numbers 3 and 0, placed by a profile; the session
 /// picked one expert of the first layer.
 pub fn placement() -> Placement {
     let [first, second, host] = [0, 1, 2].map(PlaceId);
     Placement {
-        cards: vec![3, 0],
+        cards: vec![Ordinal(3), Ordinal(0)],
         places: vec![
             vec![first, host, first, second],
             vec![first, host, host, first],

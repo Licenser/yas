@@ -18,7 +18,7 @@ use yas::deepseek41::model::draft::{DraftError, Drafter, Drafting, Verify, vocab
 use yas::deepseek41::model::{Model, PASS, gpu_context};
 use yas::experts::profile::{Profile, ProfileError};
 use yas::gguf::{Gguf, GgufError};
-use yas::gpu::{Gpu, GpuError};
+use yas::gpu::{Gpu, GpuError, Ordinal};
 use yas::openai::{Content, Message, Thinking};
 use yas::prompt::{PromptError, Prompter, PrompterError};
 use yas::replay::{
@@ -41,7 +41,7 @@ struct Cli {
     tables: Vec<PathBuf>,
     /// CUDA ordinals of the GPUs, the first holding the weights every token needs.
     #[arg(long = "gpu", value_delimiter = ',')]
-    gpus: Vec<usize>,
+    gpus: Vec<Ordinal>,
     /// The profile that places the experts.
     #[arg(long)]
     expert_profile: Option<PathBuf>,
@@ -69,7 +69,7 @@ struct Cli {
     /// The CUDA ordinal of the GPU that holds the drafter's dense weights and hot experts; the
     /// first of `--gpu` when not given.
     #[arg(long)]
-    draft_card: Option<usize>,
+    draft_card: Option<Ordinal>,
     /// The rules timed in turn after plain decoding, each telling how many drafts a step reads:
     /// fixed:<drafts>, sure:<chance from 0 to 1> or gated:<drafts kept>:<chance>.
     #[arg(long, value_delimiter = ',', default_value = Verify::DEFAULT)]
@@ -168,7 +168,7 @@ fn run(cli: &Cli) -> Result<(), BenchError> {
     // The drafter loads first, so the backbone places its experts in the room it leaves.
     let draft_gguf = cli.drafter.as_deref().map(Gguf::open).transpose()?;
     // The drafter's card is the first GPU unless named; a GPU outside `--gpu` is the drafter's.
-    let shared = |ordinal: usize| cli.gpus.iter().position(|o| *o == ordinal);
+    let shared = |ordinal: Ordinal| cli.gpus.iter().position(|o| *o == ordinal);
     let own_card = match cli.draft_card {
         Some(ordinal) if draft_gguf.is_some() && shared(ordinal).is_none() => {
             Some(Gpu::new(ordinal)?)
