@@ -1,45 +1,32 @@
-/* Colours by role, for a light and a dark screen as the system asks. */
+/* Colours by role: greys for the page and its panels, and one neon pink for what is active or
+   live. */
 :root {
-  color-scheme: light dark;
-  --plane: #f9f9f9;
-  --surface: #ffffff;
-  --ink: #191919;
-  --ink-2: #666666;
-  --line: #e7e7e7;
-  --border: rgba(11, 11, 11, 0.1);
-  --accent: #257de0;
-  --track: #cce3fd;
-  --axis: #c2c2c2;
-  --code: #f0f0f0;
-  --heat-0: #ebebeb;
-  --heat-1: #cce3fd;
-  --heat-2: #9dc8f7;
-  --heat-3: #6aabf1;
-  --heat-4: #338ced;
-  --heat-5: #1b64be;
-  --heat-6: #0e3d7e;
+  color-scheme: dark;
+  --plane: #17181c;
+  --surface: #212329;
+  --raised: #2b2d35;
+  --ink: #ececf2;
+  --ink-2: #a6a8b5;
+  --line: #34363f;
+  --border: #3d404b;
+  --accent: #ff2e97;
+  --accent-ink: #ff6ab8;
+  --on-accent: #17181c;
+  --track: #43253a;
+  --axis: #4b4e5a;
+  --code: #1b1c21;
+  --heat-0: #2c2e36;
+  --heat-1: #5f1c45;
+  --heat-2: #8f2163;
+  --heat-3: #c5267d;
+  --heat-4: #ff3d9e;
+  --heat-5: #ff8ec7;
+  --heat-6: #ffdcee;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --plane: #0b0b0b;
-    --surface: #191919;
-    --ink: #efefef;
-    --ink-2: #9c9c9c;
-    --line: #303030;
-    --border: rgba(255, 255, 255, 0.1);
-    --accent: #338ced;
-    --track: #0e3d7e;
-    --axis: #474747;
-    --code: #242424;
-    --heat-0: #2a2a2a;
-    --heat-1: #0e3d7e;
-    --heat-2: #1757ac;
-    --heat-3: #2370cd;
-    --heat-4: #338ced;
-    --heat-5: #84b9f3;
-    --heat-6: #cce3fd;
-  }
+::selection {
+  background: var(--accent);
+  color: var(--on-accent);
 }
 
 * {
@@ -160,9 +147,9 @@ select {
 }
 
 button[type="submit"] {
-  border-color: var(--ink);
-  background: var(--ink);
-  color: var(--plane);
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
 }
 
 /* The chat: the conversation above, scrolling by itself, and the entry below it. */
@@ -347,7 +334,7 @@ button[type="submit"] {
 }
 
 .answer a {
-  color: var(--accent);
+  color: var(--accent-ink);
 }
 
 .answer code {
@@ -556,9 +543,9 @@ button[type="submit"] {
   display: flex;
   flex-direction: column;
   padding: 6px 10px;
+  border: 1px solid var(--accent);
   border-radius: 8px;
-  background: var(--ink);
-  color: var(--plane);
+  background: var(--raised);
   font-size: 12px;
   line-height: 1.4;
   white-space: nowrap;
@@ -570,7 +557,7 @@ button[type="submit"] {
 }
 
 .tooltip__label {
-  opacity: 0.8;
+  color: var(--ink-2);
 }
 
 .chart__table {
@@ -693,9 +680,9 @@ button[type="submit"] {
 }
 
 .heat__heat[aria-pressed="true"] {
-  border-color: var(--ink);
-  background: var(--ink);
-  color: var(--plane);
+  border-color: var(--accent);
+  background: var(--track);
+  color: var(--ink);
 }
 
 /* The model's load, above the conversation until the model is ready. */
