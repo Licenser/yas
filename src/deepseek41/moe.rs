@@ -613,7 +613,7 @@ impl<'a> Expert<'a> {
         let hidden = gate.rows();
         // SAFETY: the products write every float before the activation reads it.
         let mut both = unsafe { gpu.unwritten::<f32>(2 * hidden) }?;
-        gpu.single_int8_products(&[gate, up], rounded, 0, &mut both)?;
+        gpu.single_int8_products(&[gate, up], rounded, 0, &mut both.slice_mut(..))?;
         // SAFETY: the rounding writes every byte before the product reads it.
         let mut activated = unsafe { gpu.unwritten::<u8>(int8_row_bytes(hidden)) }?;
         {
@@ -626,7 +626,7 @@ impl<'a> Expert<'a> {
         drop(both);
         // SAFETY: the product writes every float.
         let mut out = unsafe { gpu.unwritten::<f32>(down.rows()) }?;
-        gpu.single_int8_products(&[down], &activated, 0, &mut out)?;
+        gpu.single_int8_products(&[down], &activated, 0, &mut out.slice_mut(..))?;
         Ok(out)
     }
 }
@@ -1539,8 +1539,8 @@ impl<'a> Moe<'a> {
         let mut gate = unsafe { gpu.unwritten::<f32>(count * hidden) }?;
         // SAFETY: as above.
         let mut up = unsafe { gpu.unwritten::<f32>(count * hidden) }?;
-        gpu.single_int8_products(&gates, rounded, 0, &mut gate)?;
-        gpu.single_int8_products(&ups, rounded, 0, &mut up)?;
+        gpu.single_int8_products(&gates, rounded, 0, &mut gate.slice_mut(..))?;
+        gpu.single_int8_products(&ups, rounded, 0, &mut up.slice_mut(..))?;
         drop(own);
         kernels.rows.activate(
             &mut gate.slice_mut(..),
@@ -1555,7 +1555,8 @@ impl<'a> Moe<'a> {
         drop(gate);
         // SAFETY: the products write every float before the sum reads it.
         let mut products = unsafe { gpu.unwritten::<f32>(count * dim) }?;
-        gpu.single_int8_products(&downs, &activated, int8_row_bytes(hidden), &mut products)?;
+        let out_rows = &mut products.slice_mut(..);
+        gpu.single_int8_products(&downs, &activated, int8_row_bytes(hidden), out_rows)?;
         drop(activated);
         let order: Vec<u32> = (0..count)
             .map(|i| u32::try_from(i).expect("picks fit in u32"))
@@ -1606,7 +1607,7 @@ impl<'a> Moe<'a> {
             .collect();
         let count = rows.len();
         let capacity = capacity.max(count);
-        let (rows, weights) = (gpu.upload(&rows)?, gpu.upload(&weights)?);
+        let weights = gpu.upload(&weights)?;
         let hidden = matrices[0][0].rows();
         // Most experts of a few tokens read one, whose gate and up the few-token kernels outrun.
         let few =
@@ -1633,11 +1634,11 @@ impl<'a> Moe<'a> {
             }
             Ok::<_, GpuError>(products)
         };
-        let mut gate = step(0, &gate_rows, Some(&rows), hidden)?;
+        let mut gate = step(0, &gate_rows, Some(&rows[..]), hidden)?;
         let up = step(
             1,
             up_rows.as_ref().unwrap_or(&gate_rows),
-            Some(&rows),
+            Some(&rows[..]),
             hidden,
         )?;
         drop((gate_rows, up_rows));

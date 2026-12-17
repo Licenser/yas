@@ -1498,7 +1498,7 @@ impl Gpu {
         matrices: &[&GpuMatrix],
         spans: &[(usize, usize)],
         rounded: &CudaSlice<u8>,
-        listed: Option<&CudaSlice<u32>>,
+        listed: Option<&[u32]>,
         out: &mut CudaSlice<f32>,
     ) -> Result<(), GpuError> {
         self.grouped_with(matrices, spans, rounded, listed, out, |kind| {
@@ -1544,7 +1544,7 @@ impl Gpu {
         matrices: &[&GpuMatrix],
         spans: &[(usize, usize)],
         rounded: &CudaSlice<u8>,
-        listed: Option<&CudaSlice<u32>>,
+        listed: Option<&[u32]>,
         out: &mut CudaSlice<f32>,
     ) -> Result<(), GpuError> {
         assert!(
@@ -1599,7 +1599,7 @@ impl Gpu {
         matrices: &[&GpuMatrix],
         rounded: &CudaSlice<u8>,
         stride: usize,
-        out: &mut CudaSlice<f32>,
+        out: &mut CudaViewMut<f32>,
     ) -> Result<(), GpuError> {
         self.few_int8_products(matrices, rounded, stride, 1, out)
     }
@@ -1620,7 +1620,7 @@ impl Gpu {
         rounded: &CudaSlice<u8>,
         stride: usize,
         tokens: usize,
-        out: &mut CudaSlice<f32>,
+        out: &mut CudaViewMut<f32>,
     ) -> Result<(), GpuError> {
         assert!(
             self.multiplies_few(matrices, tokens),
@@ -1925,7 +1925,7 @@ impl Gpu {
         matrices: &[&GpuMatrix],
         spans: &[(usize, usize)],
         x: &TokenRows,
-        listed: Option<&CudaSlice<u32>>,
+        listed: Option<&[u32]>,
         out: &mut CudaSlice<f32>,
     ) -> Result<(), GpuError> {
         match x {
@@ -2059,7 +2059,7 @@ impl Gpu {
         matrices: &[&GpuMatrix],
         spans: &[(usize, usize)],
         x: &CudaSlice<f16>,
-        listed: Option<&CudaSlice<u32>>,
+        listed: Option<&[u32]>,
         out: &mut CudaSlice<f32>,
     ) -> Result<(), GpuError> {
         self.grouped_with(matrices, spans, x, listed, out, |kind| {
@@ -2083,7 +2083,7 @@ impl Gpu {
         matrices: &[&GpuMatrix],
         spans: &[(usize, usize)],
         x: &CudaSlice<T>,
-        listed: Option<&CudaSlice<u32>>,
+        listed: Option<&[u32]>,
         out: &mut CudaSlice<f32>,
         kernels: impl Fn(GgmlType) -> GroupedKernels<'a>,
     ) -> Result<(), GpuError> {
@@ -2093,6 +2093,7 @@ impl Gpu {
         let Some(first) = matrices.first() else {
             return Ok(());
         };
+        let listed = listed.map(|listed| self.upload(listed)).transpose()?;
         let (rows, cols) = (first.rows, first.cols);
         let mut kinds: Vec<GgmlType> = Vec::new();
         for matrix in matrices {
@@ -2153,8 +2154,8 @@ impl Gpu {
                 };
                 let mut launch = self.stream.launch_builder(function);
                 launch.arg(&pointers).arg(&tiles).arg(x);
-                match listed {
-                    Some(listed) => launch.arg(listed),
+                match &listed {
+                    Some(listed) => launch.arg(&**listed),
                     None => launch.arg(&unlisted),
                 };
                 launch.arg(&mut *out).arg(&rows).arg(&cols);

@@ -477,7 +477,8 @@ fn few_tokens_of_every_int8_type_together_are_int8_dot_products() {
                 let rounded = (gpu.rounded_to_int8(&gpu.upload(&x).unwrap(), cols)).unwrap();
                 let mut out = gpu.zeros(tokens * count * rows).unwrap();
                 let stride = int8_row_bytes(cols);
-                (gpu.few_int8_products(&on, &rounded, stride, tokens, &mut out)).unwrap();
+                (gpu.few_int8_products(&on, &rounded, stride, tokens, &mut out.slice_mut(..)))
+                    .unwrap();
                 let got = gpu.download(&out).unwrap();
                 let each = x.chunks_exact(cols).zip(got.chunks_exact(rows));
                 for (i, (x, got)) in each.enumerate() {
@@ -539,7 +540,7 @@ proptest! {
         let tokens: Vec<f32> = (0..count * cols).map(|_| rng.random_range(-1.0..1.0)).collect();
         let rounded = gpu.rounded_to_int8(&gpu.upload(&tokens).unwrap(), cols).unwrap();
         let mut out = gpu.zeros(count * rows).unwrap();
-        gpu.single_int8_products(&on, &rounded, int8_row_bytes(cols), &mut out).unwrap();
+        gpu.single_int8_products(&on, &rounded, int8_row_bytes(cols), &mut out.slice_mut(..)).unwrap();
         let got = gpu.download(&out).unwrap();
         let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
         for (m, (matrix, token)) in on.iter().zip(tokens.chunks_exact(cols)).enumerate() {
@@ -624,8 +625,7 @@ proptest! {
         let x: Vec<f32> = (0..tokens * cols).map(|_| rng.random_range(-1.0..1.0)).collect();
         let rounded = gpu.rounded_to_int8(&gpu.upload(&x).unwrap(), cols).unwrap();
         let mut out = gpu.zeros(count * rows).unwrap();
-        let list = gpu.upload(&listed).unwrap();
-        gpu.few_grouped_products(&on, &spans, &rounded, Some(&list), &mut out).unwrap();
+        gpu.few_grouped_products(&on, &spans, &rounded, Some(&listed), &mut out).unwrap();
         let got = gpu.download(&out).unwrap();
         let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
         for (m, (matrix, &(first, take))) in on.iter().zip(&spans).enumerate() {
@@ -664,7 +664,7 @@ proptest! {
         let token = gpu.upload(&token).unwrap();
         let rounded = gpu.rounded_to_int8(&token, cols).unwrap();
         let mut out = gpu.zeros(count * rows).unwrap();
-        gpu.single_int8_products(&on, &rounded, 0, &mut out).unwrap();
+        gpu.single_int8_products(&on, &rounded, 0, &mut out.slice_mut(..)).unwrap();
         let got = gpu.download(&out).unwrap();
         let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
         for (m, matrix) in on.iter().enumerate() {
@@ -770,7 +770,7 @@ proptest! {
         for run in 0..runs {
             let picked: Vec<&GpuMatrix> = picks.iter().map(|&p| on[run * count + p]).collect();
             let mut want = gpu.zeros(n * rows).unwrap();
-            gpu.single_int8_products(&picked, &rounded, stride, &mut want).unwrap();
+            gpu.single_int8_products(&picked, &rounded, stride, &mut want.slice_mut(..)).unwrap();
             prop_assert_eq!(&got[run * n * rows..][..n * rows], &bits(&want)[..], "run {}", run);
         }
     }
@@ -913,16 +913,15 @@ fn grouped_products_of_listed_rows_are_those_of_the_rows_gathered() {
             })
             .collect();
         let on: Vec<&GpuMatrix> = on.iter().collect();
-        let products = |x: &[f32], list: Option<&CudaSlice<u32>>| {
+        let products = |x: &[f32], list: Option<&[u32]>| {
             let rounded = gpu.rounded_to_int8(&gpu.upload(x).unwrap(), cols).unwrap();
             let mut out = gpu.zeros(listed.len() * rows).unwrap();
             gpu.grouped_products(&on, &spans, &rounded, list, &mut out)
                 .unwrap();
             gpu.download(&out).unwrap()
         };
-        let list = gpu.upload(&listed).unwrap();
         assert_eq!(
-            products(&x, Some(&list)),
+            products(&x, Some(&listed)),
             products(&gathered, None),
             "{gpu:?}"
         );
@@ -955,8 +954,7 @@ fn grouped_iq_products_are_the_decoded_dot_products() {
         .collect();
     let rounded = GPU.rounded_to_int8(&GPU.upload(&x).unwrap(), cols).unwrap();
     let mut out = GPU.zeros(listed.len() * rows).unwrap();
-    let list = GPU.upload(&listed).unwrap();
-    GPU.grouped_products(&on, &spans, &rounded, Some(&list), &mut out)
+    GPU.grouped_products(&on, &spans, &rounded, Some(&listed), &mut out)
         .unwrap();
     let got = GPU.download(&out).unwrap();
     let x = rounded_to_int8(&x);
@@ -1095,7 +1093,7 @@ fn half_products_of_listed_rows_are_those_of_the_rows_gathered() {
         .flat_map(|&t| &x[t as usize * cols..(t as usize + 1) * cols])
         .copied()
         .collect();
-    let products = |x: &[f32], list: Option<&CudaSlice<u32>>| {
+    let products = |x: &[f32], list: Option<&[u32]>| {
         let x = GPU.upload(x).unwrap();
         let half = GPU
             .token_rows(&x.slice(..), cols, x.len() / cols, true)
@@ -1104,8 +1102,7 @@ fn half_products_of_listed_rows_are_those_of_the_rows_gathered() {
         GPU.grouped(&on, &spans, &half, list, &mut out).unwrap();
         GPU.download(&out).unwrap()
     };
-    let list = GPU.upload(&listed).unwrap();
-    assert_eq!(products(&x, Some(&list)), products(&gathered, None));
+    assert_eq!(products(&x, Some(&listed)), products(&gathered, None));
 }
 
 /// Many tokens of the types decoded to f16 once give the dot products of the decoded rows and the

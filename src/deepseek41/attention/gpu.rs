@@ -1064,7 +1064,8 @@ impl Attention<'_> {
                 panic!("a few tokens' heads in one part, in f32");
             };
             let (rounded, row) = (gpu.rounded_to_int8(heads, width)?, int8_row_bytes(width));
-            gpu.few_int8_products(&matrices, &rounded, row, tokens, &mut grouped)?;
+            let out = &mut grouped.slice_mut(..);
+            gpu.few_int8_products(&matrices, &rounded, row, tokens, out)?;
         } else {
             for (g, (matrix, part)) in self.weights.out_a.iter().zip(parts).enumerate() {
                 let whole = |width| Columns { width, offset: 0 };

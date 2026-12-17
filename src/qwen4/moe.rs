@@ -213,7 +213,7 @@ impl Moe<'_> {
                 gpu.unwritten::<f32>(down.rows())?,
             )
         };
-        gpu.single_int8_products(&[gate, up], rounded, 0, &mut both)?;
+        gpu.single_int8_products(&[gate, up], rounded, 0, &mut both.slice_mut(..))?;
         let (mut gates, ups) = both.split_at_mut(hidden);
         kernels.rows.activate(
             &mut gates,
@@ -222,7 +222,7 @@ impl Moe<'_> {
             0.0,
             Some(&mut hidden_rounded.slice_mut(..)),
         )?;
-        gpu.single_int8_products(&[down], &hidden_rounded, 0, &mut shared)?;
+        gpu.single_int8_products(&[down], &hidden_rounded, 0, &mut shared.slice_mut(..))?;
         Ok(Some(shared))
     }
 
@@ -335,7 +335,7 @@ impl Moe<'_> {
             })
             .collect();
         let count = rows.len();
-        let (rows, weights) = (gpu.upload(&rows)?, gpu.upload(&weights)?);
+        let weights = gpu.upload(&weights)?;
         let hidden = experts[0][0].rows();
         let halves = |step: usize| experts.iter().all(|m| gpu.halves(m[step].kind()));
         let step = |which: usize, x: &crate::gpu::TokenRows, listed, width: usize| {
@@ -349,11 +349,11 @@ impl Moe<'_> {
         let up_rows = (halves(1) != halves(0))
             .then(|| gpu.token_rows(&x.slice(..), dim, tokens, halves(1)))
             .transpose()?;
-        let mut gate = step(0, &gate_rows, Some(&rows), hidden)?;
+        let mut gate = step(0, &gate_rows, Some(&rows[..]), hidden)?;
         let up = step(
             1,
             up_rows.as_ref().unwrap_or(&gate_rows),
-            Some(&rows),
+            Some(&rows[..]),
             hidden,
         )?;
         drop((gate_rows, up_rows));
