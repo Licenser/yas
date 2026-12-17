@@ -824,6 +824,14 @@ impl Pending {
         }
         Ok(())
     }
+
+    /// Without its first `skip` tokens, of `dim` values each.
+    fn without_first(self, gpu: &Gpu, skip: usize, dim: usize) -> Result<Self, GpuError> {
+        Ok(Self {
+            output: (self.output.map(|o| gpu.suffix(&o, skip * dim))).transpose()?,
+            coefficients: gpu.suffix(&self.coefficients, skip * COEFFICIENTS)?,
+        })
+    }
 }
 
 /// What a forward hands out for its last `tokens` tokens: each of `layers`' input after its
@@ -2260,10 +2268,9 @@ impl<'a> Model<'a> {
         let mut kept = tokens.len();
         let gpu = kernels.gpu;
         let mut streams = self.streams_on_gpu(kernels, tokens)?;
-        let first = first_alone(tokens.len(), COEFFICIENTS);
         let mut last = Pending {
             output: None,
-            coefficients: gpu.upload(&first)?,
+            coefficients: gpu.upload(&first_alone(tokens.len(), COEFFICIENTS))?,
         };
         let mut handoff = GpuHandoff::new(tokens.len());
         let mut next = None;
@@ -2291,8 +2298,7 @@ impl<'a> Model<'a> {
             if tail < kept {
                 let skip = kept - tail;
                 streams = gpu.suffix(&streams, skip * width)?;
-                last.output = (last.output.map(|o| gpu.suffix(&o, skip * dim))).transpose()?;
-                last.coefficients = gpu.suffix(&last.coefficients, skip * COEFFICIENTS)?;
+                last = last.without_first(gpu, skip, dim)?;
                 handoff.keep_last(gpu, tail)?;
                 kept = tail;
             }
@@ -2319,16 +2325,17 @@ impl<'a> Model<'a> {
                 last.add(kernels, &mut streams, attention_norm, eps)?;
                 tapping.take_on_gpu(gpu, tap, &streams, width)?;
             }
-            let picked;
-            (last, picked) = layers.forward(
+            let started = layers.start(
                 i,
                 &mut streams,
                 &last,
                 Position(sequence.next.0 + skipped),
                 &mut sequence.memory,
                 &mut handoff,
-                streamed(prefetched.as_ref(), routed, held.as_ref(), i),
             )?;
+            let copies = streamed(prefetched.as_ref(), routed, held.as_ref(), i);
+            let picked;
+            (last, picked) = layers.finish(i, started, copies)?;
             if let Some(tap) = tapping.picks_of(block.layer) {
                 tapping.take_picks(tap, &handoff.picks(gpu)?);
             }
@@ -2748,13 +2755,9 @@ impl<'p, 'a> Layers<'p, 'a> {
         }
     }
 
-    /// Runs block `i` on `streams`, after `last` is added to them; gives the experts' output and
-    /// coefficients, and the experts its tokens picked.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the block's state and the pass's"
-    )]
-    fn forward(
+    /// Queues block `i` up to its routes on `streams`, after `last` is added to them, and captures
+    /// the same work of the block after it when the pass captures.
+    fn start(
         &mut self,
         i: usize,
         streams: &mut CudaSlice<f32>,
@@ -2762,8 +2765,7 @@ impl<'p, 'a> Layers<'p, 'a> {
         start: Position,
         memory: &mut Memory,
         handoff: &mut GpuHandoff,
-        streamed: Option<Streamed>,
-    ) -> Result<(Pending, Vec<Picked>), GpuError> {
+    ) -> Result<Started<'a>, GpuError> {
         let (on_gpu, block) = (self.on_gpu, &self.blocks[i]);
         let gpu = on_gpu.kernels.gpu;
         let started =
@@ -2784,7 +2786,18 @@ impl<'p, 'a> Layers<'p, 'a> {
                 || following.start_on_gpu(on_gpu, streams, output, c, start, memory, handoff);
             self.captured = Some(gpu.capture(&mut graphs[i + 1], work)?);
         }
-        block.finish_on_gpu(on_gpu, started, streamed)
+        Ok(started)
+    }
+
+    /// The rest of block `i` after the work `started`; gives the experts' output and coefficients,
+    /// and the experts its tokens picked.
+    fn finish(
+        &self,
+        i: usize,
+        started: Started,
+        streamed: Option<Streamed>,
+    ) -> Result<(Pending, Vec<Picked>), GpuError> {
+        self.blocks[i].finish_on_gpu(self.on_gpu, started, streamed)
     }
 }
 
