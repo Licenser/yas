@@ -6,7 +6,74 @@ mod tests;
 
 use crate::gpu::{Buffer, Gpu, GpuError, GpuMatrix, Tokens, int8_row_bytes};
 use crate::weights::Weights;
-use cudarc::driver::CudaSlice;
+use cudarc::driver::{CudaSlice, CudaStream, DevicePtrMut, SyncOnDrop};
+use half::f16;
+use std::sync::Arc;
+
+/// Tokens a kernel wrote for a product: in f32, or in f16 for one that reads them so.
+pub enum Written {
+    Floats(Buffer<f32>),
+    Halves(Buffer<f16>),
+}
+
+impl Written {
+    /// Room for `len` values, in f16 where `halves`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold them.
+    ///
+    /// # Safety
+    ///
+    /// The values are written before they are read.
+    pub(crate) unsafe fn unwritten(gpu: &Gpu, len: usize, halves: bool) -> Result<Self, GpuError> {
+        // SAFETY: the caller writes the values before reading them.
+        Ok(unsafe {
+            if halves {
+                Self::Halves(gpu.unwritten(len)?)
+            } else {
+                Self::Floats(gpu.unwritten(len)?)
+            }
+        })
+    }
+
+    /// The tokens as a product takes them.
+    pub(crate) fn tokens(&self) -> Tokens<'_> {
+        match self {
+            Self::Floats(floats) => Tokens::Floats(floats),
+            Self::Halves(halves) => Tokens::Halves(halves),
+        }
+    }
+
+    /// The values in f32.
+    ///
+    /// # Panics
+    ///
+    /// When they are in f16.
+    pub(crate) fn into_floats(self) -> Buffer<f32> {
+        match self {
+            Self::Floats(floats) => floats,
+            Self::Halves(_) => panic!("values in f32"),
+        }
+    }
+
+    /// The stream that orders the work on the values.
+    pub(crate) fn stream(&self) -> &Arc<CudaStream> {
+        match self {
+            Self::Floats(floats) => floats.stream(),
+            Self::Halves(halves) => halves.stream(),
+        }
+    }
+
+    /// The values' address, with the guard that records the work on `stream` that writes them
+    /// once dropped.
+    pub(crate) fn written<'a>(&'a mut self, stream: &'a CudaStream) -> (u64, SyncOnDrop<'a>) {
+        match self {
+            Self::Floats(floats) => floats.device_ptr_mut(stream),
+            Self::Halves(halves) => halves.device_ptr_mut(stream),
+        }
+    }
+}
 
 /// Whether each of `matrices`, which read the same tokens, multiplies `tokens` of them on `gpu`
 /// from their int8 rows.

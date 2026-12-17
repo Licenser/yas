@@ -8,12 +8,10 @@ use super::{Attention, Memory, Window};
 use crate::deepseek41::compressor::{Compressor, GpuPending, GpuRecent, SavedPending};
 use crate::deepseek41::config::{self, AttentionSizes, Config};
 use crate::deepseek41::indexer::GpuLists;
-use crate::deepseek41::kernels::{
-    Attended, Columns, CompressedRows, Heads, Kernels, KeyRows, Turn,
-};
+use crate::deepseek41::kernels::{Columns, CompressedRows, Heads, Kernels, KeyRows, Turn};
 use crate::deepseek41::rope::GpuTables;
 use crate::gpu::{Buffer, Bytes, Gpu, GpuError, GpuMatrix, TokenFloats, Tokens, int8_row_bytes};
-use crate::products;
+use crate::products::{self, Written};
 use crate::rows::Norm;
 use crate::tokens::Position;
 use crate::weights::Weights;
@@ -1127,7 +1125,7 @@ impl Attention<'_> {
         let mut heads_out = gpu.upload(heads_out)?;
         kernels.fp8_rows(&mut heads_out)?;
         if self.groups_together(gpu, tokens).is_some() {
-            let out = self.project_out_on_gpu(kernels, &[Attended::Floats(heads_out)])?;
+            let out = self.project_out_on_gpu(kernels, &[Written::Floats(heads_out)])?;
             return gpu.download(&out);
         }
         let part = |g: usize| {
@@ -1139,7 +1137,7 @@ impl Attention<'_> {
             };
             let to = Columns { width, offset: 0 };
             kernels.copy_columns(&heads_out, from, &mut part, to, width)?;
-            Ok(Attended::Floats(part))
+            Ok(Written::Floats(part))
         };
         let parts = (0..out_groups)
             .map(part)
@@ -1160,7 +1158,7 @@ impl Attention<'_> {
     fn project_out_on_gpu(
         &self,
         kernels: &Kernels,
-        parts: &[Attended],
+        parts: &[Written],
     ) -> Result<Buffer<f32>, GpuError> {
         let gpu = kernels.gpu;
         let AttentionSizes {
@@ -1179,7 +1177,7 @@ impl Attention<'_> {
         // A few tokens' groups multiply in one launch, each into its columns of `grouped`, with
         // the int8 rows one rounding makes of their heads.
         if let Some(matrices) = self.groups_together(gpu, tokens) {
-            let [Attended::Floats(heads)] = parts else {
+            let [Written::Floats(heads)] = parts else {
                 panic!("a few tokens' heads in one part, in f32");
             };
             let (rounded, row) = (gpu.rounded_to_int8(heads, width)?, int8_row_bytes(width));

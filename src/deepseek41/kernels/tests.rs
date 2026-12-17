@@ -1,4 +1,4 @@
-use super::{Attended, Columns, CompressedRows, Heads, Kernels, KeyRows, Picked, Split, Turn};
+use super::{Columns, CompressedRows, Heads, Kernels, KeyRows, Picked, Split, Turn};
 use crate::backend::AttendWide;
 use crate::deepseek41::attention::attend;
 use crate::deepseek41::fixture::assert_close;
@@ -6,6 +6,7 @@ use crate::deepseek41::rope::Rope;
 use crate::deepseek41::rounding;
 use crate::gpu::{Architecture, Gpu};
 use crate::ops::rms_norm;
+use crate::products::Written;
 use crate::tokens::Position;
 use cudarc::driver::CudaSlice;
 use half::f16;
@@ -252,10 +253,10 @@ impl Case {
     }
 
     /// The heads of `groups`, a buffer each on `gpu`, put back by token, those in f16 widened.
-    fn by_token(&self, gpu: &Gpu, groups: &[Attended], count: usize) -> Vec<f32> {
-        let download = |group: &Attended| match group {
-            Attended::Floats(floats) => gpu.download(floats).unwrap(),
-            Attended::Halves(halves) => {
+    fn by_token(&self, gpu: &Gpu, groups: &[Written], count: usize) -> Vec<f32> {
+        let download = |group: &Written| match group {
+            Written::Floats(floats) => gpu.download(floats).unwrap(),
+            Written::Halves(halves) => {
                 let halves = gpu.download(halves).unwrap();
                 halves.into_iter().map(f16::to_f32).collect()
             }

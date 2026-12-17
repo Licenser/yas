@@ -532,22 +532,12 @@ struct HeadGroups {
 
     // Writes `value` to dim `d` of head `head` of token `t`.
     __device__ __forceinline__ void put(int t, int head, int dims, int d, float value) const {
-        const size_t i = start(t, head, dims) + d;
-        if (half) {
-            static_cast<__half*>(at[head / heads])[i] = __float2half_rn(value);
-        } else {
-            static_cast<float*>(at[head / heads])[i] = value;
-        }
+        Written{at[head / heads], half}.put(start(t, head, dims) + d, value);
     }
 
     // Writes `low` and `high` to the even dim `d` and the one after it of head `head` of token `t`.
     __device__ __forceinline__ void put_pair(int t, int head, int dims, int d, float low, float high) const {
-        const size_t i = start(t, head, dims) + d;
-        if (half) {
-            *reinterpret_cast<__half2*>(static_cast<__half*>(at[head / heads]) + i) = __floats2half2_rn(low, high);
-        } else {
-            *reinterpret_cast<float2*>(static_cast<float*>(at[head / heads]) + i) = make_float2(low, high);
-        }
+        Written{at[head / heads], half}.put_pair(start(t, head, dims) + d, low, high);
     }
 };
 

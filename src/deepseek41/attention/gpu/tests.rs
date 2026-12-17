@@ -2,12 +2,13 @@ use super::{Keys, Rows, room_for, row_bytes};
 use crate::deepseek41::attention::{Attention, Window};
 use crate::deepseek41::config::{AttentionSizes, Config};
 use crate::deepseek41::fixture::{Reference, onto};
-use crate::deepseek41::kernels::{Attended, CompressedRows, Heads, Kernels, KeyRows, Picked};
+use crate::deepseek41::kernels::{CompressedRows, Heads, Kernels, KeyRows, Picked};
 use crate::deepseek41::load::Loader;
 use crate::deepseek41::rope::Rope;
 use crate::gguf::GgmlType;
 use crate::gpu::{Buffer, Gpu};
 use crate::matrix::Matrix;
+use crate::products::Written;
 use crate::tokens::Position;
 use crate::weights::{Weights, read_in};
 use cudarc::driver::CudaSlice;
@@ -172,7 +173,7 @@ fn a_few_tokens_groups_project_together_as_apart() {
             let heads_out: Vec<f32> = (0..tokens * heads * head_dim)
                 .map(|_| rng.random_range(-1.0..1.0))
                 .collect();
-            let whole = [Attended::Floats(GPU.upload(&heads_out).unwrap())];
+            let whole = [Written::Floats(GPU.upload(&heads_out).unwrap())];
             let together = attention.project_out_on_gpu(&KERNELS, &whole).unwrap();
             let mut apart = vec![0.0; tokens * config.dim];
             let each = heads_out.chunks_exact(heads * head_dim);

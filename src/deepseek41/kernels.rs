@@ -5,15 +5,15 @@ mod tests;
 
 use crate::backend::{AttendWide, DeepSeek};
 use crate::deepseek41::config::Config;
-use crate::gpu::{self, Buffer, Gpu, GpuError, Tokens};
+use crate::gpu::{self, Buffer, Gpu, GpuError};
 use crate::index::{IndexKernels, Seen};
+use crate::products::Written;
 use crate::rows::{RowKernels, THREADS, int, spread};
 use crate::tokens::Position;
 use cudarc::driver::{
-    CudaFunction, CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtrMut, DeviceRepr,
-    LaunchConfig, PushKernelArg, SyncOnDrop,
+    CudaFunction, CudaSlice, CudaView, CudaViewMut, DevicePtrMut, DeviceRepr, LaunchConfig,
+    PushKernelArg, SyncOnDrop,
 };
-use half::f16;
 use std::sync::Arc;
 
 /// The copies of a token's residual stream the kernels are written for.
@@ -77,68 +77,6 @@ impl HeadGroups {
             *at = address;
         }
         out
-    }
-}
-
-/// Attention's outputs of a group of heads, a row a token: in f32, or in f16 for a product that
-/// reads them so.
-pub(crate) enum Attended {
-    Floats(Buffer<f32>),
-    Halves(Buffer<f16>),
-}
-
-impl Attended {
-    /// Room for `len` outputs, in f16 where `halves`.
-    ///
-    /// # Safety
-    ///
-    /// The outputs are written before they are read.
-    unsafe fn unwritten(gpu: &Gpu, len: usize, halves: bool) -> Result<Self, GpuError> {
-        // SAFETY: the caller writes the outputs before reading them.
-        Ok(unsafe {
-            if halves {
-                Self::Halves(gpu.unwritten(len)?)
-            } else {
-                Self::Floats(gpu.unwritten(len)?)
-            }
-        })
-    }
-
-    /// The outputs as a product takes them.
-    pub(crate) fn tokens(&self) -> Tokens<'_> {
-        match self {
-            Self::Floats(floats) => Tokens::Floats(floats),
-            Self::Halves(halves) => Tokens::Halves(halves),
-        }
-    }
-
-    /// The outputs in f32.
-    ///
-    /// # Panics
-    ///
-    /// When they are in f16.
-    pub(crate) fn into_floats(self) -> Buffer<f32> {
-        match self {
-            Self::Floats(floats) => floats,
-            Self::Halves(_) => panic!("outputs in f32"),
-        }
-    }
-
-    /// The stream that orders the work on the outputs.
-    fn stream(&self) -> &Arc<CudaStream> {
-        match self {
-            Self::Floats(floats) => floats.stream(),
-            Self::Halves(halves) => halves.stream(),
-        }
-    }
-
-    /// The outputs' address, with the guard that records the work on `stream` that writes them
-    /// once dropped.
-    fn written<'a>(&'a mut self, stream: &'a CudaStream) -> (u64, SyncOnDrop<'a>) {
-        match self {
-            Self::Floats(floats) => floats.device_ptr_mut(stream),
-            Self::Halves(halves) => halves.device_ptr_mut(stream),
-        }
     }
 }
 
@@ -736,7 +674,7 @@ impl<'g> Kernels<'g> {
         round: bool,
         groups: usize,
         halves: bool,
-    ) -> Result<Vec<Attended>, GpuError> {
+    ) -> Result<Vec<Written>, GpuError> {
         assert!(
             groups > 0 && heads.count.is_multiple_of(groups),
             "whole groups of heads"
@@ -759,7 +697,7 @@ impl<'g> Kernels<'g> {
                 };
                 let whole = Columns { width, offset: 0 };
                 self.copy_columns(&out, from, &mut part, whole, width)?;
-                Ok(Attended::Floats(part))
+                Ok(Written::Floats(part))
             })
             .collect()
     }
@@ -797,14 +735,14 @@ impl<'g> Kernels<'g> {
         groups: usize,
         split: Option<usize>,
         halves: bool,
-    ) -> Result<Vec<Attended>, GpuError> {
+    ) -> Result<Vec<Written>, GpuError> {
         let tokens = attended_tokens(queries, keys, sinks, rotations, heads);
         let per_group = heads.count / groups;
         let len = tokens * per_group * heads.dim;
         let mut outs = (0..groups)
             // SAFETY: attend_tiles below writes each value, a block each of a token's 32 heads.
-            .map(|_| unsafe { Attended::unwritten(self.gpu, len, halves) })
-            .collect::<Result<Vec<Attended>, GpuError>>()?;
+            .map(|_| unsafe { Written::unwritten(self.gpu, len, halves) })
+            .collect::<Result<Vec<Written>, GpuError>>()?;
         if tokens == 0 {
             return Ok(outs);
         }
