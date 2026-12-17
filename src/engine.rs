@@ -55,12 +55,14 @@ pub struct Slots(pub NonZeroUsize);
 
 /// What the engine holds: up to `context` tokens a conversation, prompt and answer together, in up
 /// to `slots` conversations on the GPU, and conversations that left the GPU in as much host memory as
-/// they leave free, up to `saved` where it is set.
+/// they leave free, up to `saved` where it is set, or else beside the `files` bytes of the model's
+/// files that it reads there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Holding {
     pub context: TokenCount,
     pub slots: Slots,
     pub saved: Option<Bytes>,
+    pub files: Bytes,
 }
 
 /// What the engine produces for a job, in order: reasoning, text and tool calls, then one `Finish`.
@@ -782,13 +784,16 @@ struct Idle<'d, 'a> {
     answering: Bytes,
     /// The most host memory that the saved ones and all copies take, if any is set.
     most: Option<Bytes>,
+    /// The bytes of the model's files that find room in memory beside them where none is set.
+    files: Bytes,
 }
 
 impl<'d, 'a> Idle<'d, 'a> {
-    /// No conversations yet, those that leave the GPU saved in up to `most` of host memory.
-    fn new(most: Option<Bytes>) -> Self {
+    /// No conversations yet, those that leave the GPU saved in the host memory `holding` gives them.
+    fn new(holding: Holding) -> Self {
         Self {
-            most,
+            most: holding.saved,
+            files: holding.files,
             ..Self::default()
         }
     }
@@ -916,7 +921,9 @@ impl<'d, 'a> Idle<'d, 'a> {
 
     /// The host memory that the saved ones and all copies may take as things stand.
     fn room(&self) -> Bytes {
-        host::room(self.taken(), host::available(), self.most)
+        let files = self.most.map_or(self.files.0, |_| 0);
+        let free = host::available().map(|free| Bytes(free.0.saturating_sub(files)));
+        host::room(self.taken(), free, self.most)
     }
 
     /// Drops copies until the others fit the room: those of conversations still on the GPU, then
@@ -966,7 +973,7 @@ pub fn serve(
     let (drafts, breaker) = drafts.unzip();
     let mut breaker = breaker.flatten();
     let mut products = Products::new(cards);
-    let idle = Idle::new(holding.saved);
+    let idle = Idle::new(holding);
     let mut desk = Desk { model, idle };
     loop {
         let works: &mut [&mut dyn Work<Desk>] =

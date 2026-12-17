@@ -14,6 +14,7 @@ use crate::matrix::{Matrix, Region};
 use crate::progress::Phase;
 use crate::timings::count;
 use crate::weights::Weights;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 use std::{io, mem};
@@ -165,7 +166,12 @@ impl<'a> Plan<'a> {
             readers,
             buffers(Bytes(to_memory.0 + to_gpus), to_memory, free),
         );
+        // A matrix that goes to two places is one of the files.
+        let copied: BTreeMap<_, _> = (pieces.iter())
+            .map(|piece| (piece.from, piece.len))
+            .collect();
         Stream::new(paths, pieces, places, how, progress).run()?;
+        gguf.copied(Bytes(copied.values().sum()));
         let pinning = slots.iter().find_map(Slot::on_gpu);
         let bytes = region.bytes_mut();
         let locked = (pinning.filter(|_| !bytes.is_empty()))

@@ -33,6 +33,24 @@ fn products(weights: &Weights, cols: usize, rows: usize) -> Vec<f32> {
     out
 }
 
+/// A model reads those tensors in its files that no plan read, whether one read others to one place
+/// or to two.
+#[test]
+fn tensors_no_plan_reads_stay_in_the_files() {
+    let tiny = Reference::open("tiny.gguf");
+    let gguf = tiny.gguf();
+    let names = ["blk.0.attn_q_a.weight", "output.weight"];
+    let [twice, once] = names.map(|name| tiny.matrix(name));
+    let all = gguf.read_in_place();
+    let mut plan = Plan::new(gguf);
+    plan.memory(twice);
+    plan.gpu(&GPU, twice).unwrap();
+    plan.memory(once);
+    plan.read(Readers::default()).unwrap();
+    let copied = twice.bytes().len() + once.bytes().len();
+    assert_eq!(gguf.read_in_place(), Bytes(all.0 - copied));
+}
+
 /// Each planned matrix is read to its place and taken back by its ticket, whatever the order of
 /// either, however many reads a matrix spans and however many readers share them: in memory the
 /// products are the matrix's own, on the GPU those of a copy made from memory.

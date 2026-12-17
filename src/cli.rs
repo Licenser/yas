@@ -118,7 +118,8 @@ pub struct Cli {
     slots: NonZeroUsize,
 
     /// The most host memory, in MiB, for conversations that left the GPU, to go on in later; 0 for
-    /// none. They take no more than they leave free, however much that is, unless set.
+    /// none. They take no more than they leave free, and unless this is set they also leave room for
+    /// the files that the model reads from.
     #[arg(long, env = "YAS_CACHE_RAM")]
     cache_ram: Option<Mebibytes>,
 

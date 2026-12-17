@@ -14,7 +14,7 @@ use crate::experts::PlaceId;
 use crate::experts::places::{Places, Settings};
 use crate::experts::profile::{Profile, ProfileError};
 use crate::gguf::{Absent, Gguf, GgufError, Metadata, MetadataError};
-use crate::gpu::{Gpu, GpuError};
+use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::payoff::Rule;
 use crate::progress::LoadProgress;
 use crate::qwen4;
@@ -393,10 +393,12 @@ impl Opened {
         let places = Places::new(cards, settings)?;
         let (model, drafter, context) = self.architecture.load(&self.gguf, drafting, places)?;
         self.tell_unused(&model);
+        let files = iter::once(&self.gguf).chain(&self.drafter);
         let holding = Holding {
             context,
             slots: self.asked.slots,
             saved: self.asked.cache_ram,
+            files: Bytes(files.map(|file| file.read_in_place().0).sum()),
         };
         Ok(Loaded {
             model,

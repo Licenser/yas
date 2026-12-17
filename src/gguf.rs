@@ -11,7 +11,7 @@ use std::io::{self, ErrorKind};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -26,6 +26,8 @@ pub struct Gguf {
     files: Vec<Mapped>,
     /// The shards of its split that are not on disk, when any are.
     absent: Option<Absent>,
+    /// The bytes of its tensors that loads copied elsewhere.
+    copied: AtomicUsize,
     /// Where each read of its tensors tells how far it has come.
     progress: Arc<LoadProgress>,
 }
@@ -243,6 +245,18 @@ impl Gguf {
         })
     }
 
+    /// Notes that a load copied `bytes` of its tensors elsewhere.
+    pub(crate) fn copied(&self, bytes: Bytes) {
+        self.copied.fetch_add(bytes.0, Ordering::Relaxed);
+    }
+
+    /// The bytes of its tensors that no load copied elsewhere: the model reads them in the files.
+    #[must_use]
+    pub fn read_in_place(&self) -> Bytes {
+        let all: usize = self.tensors.values().map(|placed| placed.bytes.len()).sum();
+        Bytes(all.saturating_sub(self.copied.load(Ordering::Relaxed)))
+    }
+
     /// The paths of the model's files, in the order [`Location::file`] counts them.
     pub fn paths(&self) -> impl Iterator<Item = &Path> {
         self.files.iter().map(|mapped| mapped.path.as_path())
@@ -267,6 +281,7 @@ impl Gguf {
             tensors: HashMap::new(),
             files: Vec::new(),
             absent: None,
+            copied: AtomicUsize::new(0),
             progress: Arc::default(),
         }
     }
