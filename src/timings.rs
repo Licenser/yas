@@ -32,6 +32,18 @@ impl<const ENOUGH: usize, const HELD: usize> Timings<ENOUGH, HELD> {
         sorted.sort_by(f64::total_cmp);
         sorted.get(sorted.len() / 2).copied()
     }
+
+    /// How many there are.
+    #[must_use]
+    pub fn held(&self) -> usize {
+        self.0.len()
+    }
+
+    /// The least of them.
+    #[must_use]
+    pub fn least(&self) -> Option<f64> {
+        self.0.iter().copied().min_by(f64::total_cmp)
+    }
 }
 
 /// A line over a count: what none of it takes, and how much more each takes.

@@ -1,0 +1,231 @@
+//! Learns, while yas runs, which of several ways of doing the same work is the quickest at a size.
+
+#[cfg(test)]
+mod tests;
+
+use crate::timings::{SPENT, Timings, count};
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+/// The share of the time that may be lost to trying the other ways, less than a speed told by a
+/// watch strays by.
+const LOST: f64 = SPENT / 4.0;
+
+/// What timing a run is taken to cost, as a share of its time.
+const TIMING: f64 = 0.1;
+
+/// The times of a way that settle whether it is the quickest, of which one may be an outlier.
+const ENOUGH: usize = 3;
+
+/// How many times as long as usual an outlier may take.
+const OUTLIER: f64 = 10.0;
+
+/// The gain, as a share of the time, from which on a way is worth another look at once.
+const GAIN: f64 = 1.0 / 8.0;
+
+/// How far a way may be behind the quickest, as a share of its time, and still be near it.
+const NEAR: f64 = 1.0;
+
+/// Which of `WAYS` ways of doing the same work is the quickest, learned apart for sizes less than a
+/// quarter apart. Work goes the way that was the quickest lately; another is tried the more seldom
+/// the more time that loses. The ways must give the same bits, as timing decides which one is taken.
+#[derive(Clone, Debug)]
+pub struct Quickest<const WAYS: usize> {
+    /// The sizes that came, by their [`class`].
+    classes: BTreeMap<usize, Class<WAYS>>,
+}
+
+/// Which way a piece of work goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub struct Run {
+    pub way: usize,
+    /// Whether [`Quickest::learn`] wants to know the time it took.
+    pub timed: bool,
+    class: usize,
+}
+
+/// What is known of sizes alike.
+#[derive(Clone, Debug)]
+struct Class<const WAYS: usize> {
+    /// The first of its sizes that came.
+    size: usize,
+    runs: usize,
+    ways: [Way; WAYS],
+    quickest: usize,
+    /// The way to time next, and at which run.
+    next: (usize, usize),
+}
+
+#[derive(Clone, Debug, Default)]
+struct Way {
+    times: Timings<1, 5>,
+    /// The least and the most time it may take by what the nearest sizes did, until it is timed.
+    guess: Option<[f64; 2]>,
+    /// How many of its runs were to be timed, and the latest of them.
+    asked: usize,
+    at: usize,
+    /// Whether something speaks against what is known of it, and no time was asked for since.
+    doubted: bool,
+}
+
+impl<const WAYS: usize> Default for Quickest<WAYS> {
+    fn default() -> Self {
+        Self {
+            classes: BTreeMap::new(),
+        }
+    }
+}
+
+impl<const WAYS: usize> Quickest<WAYS> {
+    /// The way work of `size` goes now.
+    pub fn pick(&mut self, size: usize) -> Run {
+        let index = class(size);
+        let known = self.classes.contains_key(&index);
+        let nearest = (!known).then(|| self.nearest(index).cloned()).flatten();
+        let class = (self.classes.entry(index)).or_insert_with(|| Class::new(size, nearest));
+        class.runs += 1;
+        let (way, at) = class.next;
+        let timed = class.runs >= at;
+        if timed {
+            let asked = &mut class.ways[way];
+            asked.asked += 1;
+            asked.at = class.runs;
+            asked.doubted = false;
+            class.settle();
+        }
+        Run {
+            way: if timed { way } else { class.quickest },
+            timed,
+            class: index,
+        }
+    }
+
+    /// Learns that `run` took `time`.
+    pub fn learn(&mut self, run: Run, time: Duration) {
+        let Some(class) = self.classes.get_mut(&run.class) else {
+            return;
+        };
+        let before = class.quickest;
+        class.learn(run.way, time.as_secs_f64());
+        let quickest = class.quickest;
+        if quickest == before {
+            return;
+        }
+        // What changed for one size has likely changed for those next to it.
+        let below = self.classes.range(..run.class).next_back();
+        let above = self.classes.range(run.class + 1..).next();
+        let beside = [below, above].map(|class| class.map(|(index, _)| *index));
+        for index in beside.into_iter().flatten() {
+            if let Some(class) = self.classes.get_mut(&index) {
+                class.doubt(quickest);
+            }
+        }
+    }
+
+    /// What is known of the sizes nearest to class `index`.
+    fn nearest(&self, index: usize) -> Option<&Class<WAYS>> {
+        let nearest = self.classes.iter().min_by_key(|(at, _)| at.abs_diff(index));
+        nearest.map(|(_, class)| class)
+    }
+}
+
+impl<const WAYS: usize> Class<WAYS> {
+    /// Sizes like `size`, whose ways are first judged by what they took at the `nearest` sizes.
+    fn new(size: usize, nearest: Option<Self>) -> Self {
+        let mut class = Self {
+            size,
+            // Ways that may be near the quickest are due at once.
+            runs: wait(0.0, WAYS),
+            ways: std::array::from_fn(|_| Way::default()),
+            quickest: 0,
+            next: (0, 0),
+        };
+        if let Some(nearest) = nearest {
+            // More work takes longer, yet no more so than it is more.
+            let more = count(size.max(1)) / count(nearest.size.max(1));
+            for (way, known) in class.ways.iter_mut().zip(&nearest.ways) {
+                let times = known.least().zip(known.typical());
+                way.guess =
+                    times.map(|(least, most)| [least * more.min(1.0), most * more.max(1.0)]);
+            }
+        }
+        class.settle();
+        class
+    }
+
+    /// Has the next run try `way`, unless it is the quickest.
+    fn doubt(&mut self, way: usize) {
+        self.ways[way].doubted |= way != self.quickest;
+        self.settle();
+    }
+
+    fn learn(&mut self, way: usize, seconds: f64) {
+        let others = (self.ways.iter().enumerate()).filter(|(other, _)| *other != way);
+        let least = (others.filter_map(|(_, other)| other.typical())).min_by(f64::total_cmp);
+        let quickest = way == self.quickest;
+        self.ways[way].doubted = least.is_some_and(|least| {
+            let (now, then) = if quickest {
+                (least, seconds)
+            } else {
+                (seconds, least)
+            };
+            now < then * (1.0 - GAIN)
+        });
+        self.ways[way].times.push(seconds);
+        self.settle();
+    }
+
+    /// Finds the quickest way and the one to time next.
+    fn settle(&mut self) {
+        let typical =
+            (self.ways.iter().enumerate()).filter_map(|(way, known)| Some((way, known.typical()?)));
+        let quickest = typical.min_by(|(_, a), (_, b)| a.total_cmp(b));
+        self.quickest = quickest.map_or(0, |(way, _)| way);
+        let due = |way: &Way| {
+            // By its least time, as a slow run may be an outlier.
+            let least = way.least().zip(quickest);
+            let behind = least.map_or(0.0, |(time, (_, quickest))| time / quickest - 1.0);
+            let unsettled = way.asked < ENOUGH && behind < NEAR;
+            if unsettled || way.doubted {
+                return 0;
+            }
+            way.at + wait(behind, WAYS)
+        };
+        let next = (self.ways.iter().enumerate())
+            .map(|(at, way)| (due(way), way.asked, at))
+            .min();
+        self.next = next.map_or((0, usize::MAX), |(due, _, way)| (way, due));
+    }
+}
+
+impl Way {
+    fn typical(&self) -> Option<f64> {
+        self.times.typical().or(self.guess.map(|[_, most]| most))
+    }
+
+    /// The least it usually takes, as far as known: a single time may be an outlier.
+    fn least(&self) -> Option<f64> {
+        let guess = self.guess.map(|[least, _]| least);
+        match self.times.least() {
+            Some(time) if self.times.held() > 1 => Some(time),
+            Some(time) => Some(guess.unwrap_or(0.0).max(time / OUTLIER).min(time)),
+            None => guess,
+        }
+    }
+}
+
+/// How many runs go before the next timed one by one of `ways` ways that is `behind` the quickest
+/// by this share of its time, so that all lose no more than [`LOST`].
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn wait(behind: f64, ways: usize) -> usize {
+    ((behind.max(0.0) + TIMING) * count(ways) / LOST).min(f64::from(u32::MAX)) as usize
+}
+
+/// The class of `size`: four for each power of two, from 4 on.
+fn class(size: usize) -> usize {
+    match size.checked_ilog2() {
+        Some(power @ 2..) => 4 * (power as usize - 2) + (size >> (power - 2)),
+        _ => size,
+    }
+}

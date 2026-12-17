@@ -32,6 +32,7 @@ mod products;
 pub mod progress;
 pub mod prompt;
 pub mod quant;
+pub mod quickest;
 pub mod qwen4;
 pub mod replay;
 pub mod rows;
