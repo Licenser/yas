@@ -103,6 +103,20 @@ fn a_few_tokens_at_once_get_the_logits_each_gets_alone() {
     });
 }
 
+/// Passes of a few tokens whose experts are all on the GPU, in a type whose picks the host reads
+/// first, give the logits they give where no pass is captured.
+#[test]
+fn passes_the_host_has_a_part_in_give_their_logits_where_others_are_captured() {
+    on_each(&tiny(FLOATS, VOCAB), |model, gpu| {
+        let (tokens, chunks) = (text(20), [1, 3, 8, 1, 7]);
+        let got = each(model, &tokens, &chunks);
+        gpu.set_captures(false);
+        let queued = each(model, &tokens, &chunks);
+        gpu.set_captures(true);
+        assert!(bits(&got) == bits(&queued), "{:?}", gpu.architecture());
+    });
+}
+
 /// A prompt read in one pass, in several and token by token gives the same logits within the
 /// rounding of its sums, wherever its experts lie: on the GPU but for one, about half of them, or
 /// all in memory.
@@ -150,6 +164,13 @@ fn a_long_prompt_is_read_in_passes() {
         let cut = model.forward(&tokens[PASS..], &mut sequence).unwrap();
         assert!(bits(&whole) == bits(&cut), "{:?}", gpu.architecture());
         assert_eq!(sequence.next(), position(tokens.len()));
+        // The rest of a prompt may be as short as a step.
+        let tokens = &tokens[..PASS + 3];
+        let whole = model.forward(tokens, &mut model.sequence()).unwrap();
+        let mut sequence = model.sequence();
+        model.forward(&tokens[..PASS], &mut sequence).unwrap();
+        let cut = model.forward(&tokens[PASS..], &mut sequence).unwrap();
+        assert!(bits(&whole) == bits(&cut), "{:?}", gpu.architecture());
     });
 }
 

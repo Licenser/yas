@@ -975,8 +975,9 @@ impl<'a> Model<'a> {
             let streams = self.pass(pass, sequence, false, false)?;
             self.keep_for_next(pass, &streams, sequence, false)?;
         }
-        // The host runs a part of each layer that has experts in memory.
-        let captures = few && self.gpu.captures() && self.parted().next().is_none();
+        // The host has its part in a layer between two launches.
+        let alone = |layer: &Layer| layer.moe.runs_alone(last.len());
+        let captures = few && self.gpu.captures() && self.layers.iter().all(alone);
         // A pass whose every row the caller reads can be taken back after its first token.
         let back = each && few && last.len() > 1;
         let streams = self.pass(last, sequence, back, captures)?;

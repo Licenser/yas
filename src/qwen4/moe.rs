@@ -171,6 +171,11 @@ impl<'a> Moe<'a> {
         }
     }
 
+    /// Whether the GPU picks and runs the experts of `tokens` tokens without the host.
+    pub(crate) fn runs_alone(&self, tokens: usize) -> bool {
+        matches!(&self.routed, Routed::Held(held) if tokens <= FEW && held.picked.is_some())
+    }
+
     /// The sum of each token's experts' outputs, weighed as the router says, and of its shared
     /// expert's output, gated by `shared_gate`; a single token's experts read its int8 row where
     /// given, its picks are `route` where its read routed it, and a few tokens' output comes in
