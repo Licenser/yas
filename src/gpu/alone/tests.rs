@@ -39,7 +39,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(16))]
 
     /// Products are the same bits before their ways were timed and after, the timing comes to an
-    /// end, and then both ways are known for every count of tokens that came.
+    /// end, and the sooner way gets known for every count of tokens that keeps coming.
     #[test]
     fn timing_changes_no_product(
         gpu in select((0..OWN.len()).collect::<Vec<_>>()),
@@ -66,11 +66,20 @@ proptest! {
             all
         };
         let before = products();
-        let slices = (0..MANY).take_while(|_| gpu.time_products().unwrap()).count();
-        prop_assert!(slices < MANY);
-        for &tokens in &tokens {
-            prop_assert!(gpu.alone().spreads(&on[0], tokens).is_some(), "{tokens} tokens");
+        let unknown = || -> Vec<usize> {
+            let asked = tokens.iter().copied();
+            asked.filter(|&tokens| gpu.alone().spreads(&on[0], tokens).is_none()).collect()
+        };
+        // Times of one count may put in doubt what is said of another, until that one comes again;
+        // a count with a time of each way stays known.
+        for _ in 0..=2 * tokens.len() {
+            let slices = (0..MANY).take_while(|_| gpu.time_products().unwrap()).count();
+            prop_assert!(slices < MANY);
+            if unknown().is_empty() {
+                break;
+            }
         }
+        prop_assert_eq!(unknown(), [0; 0]);
         prop_assert_eq!(products(), before);
     }
 
