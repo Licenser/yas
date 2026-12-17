@@ -2,10 +2,9 @@
 //! too or, where it has no room for them all, some in memory, which the host runs.
 
 use crate::experts::{self, Expert, Picking, Router};
-use crate::gpu::{Buffer, Gpu, GpuError, GpuMatrix, MatrixTable, int8_row_bytes};
+use crate::gpu::{Buffer, Gpu, GpuError, GpuMatrix, MatrixTable, TokenFloats, int8_row_bytes};
 use crate::matrix::Matrix;
 use crate::qwen4::kernels::{Kernels, Route};
-use crate::qwen4::model::with_rows;
 use crate::rows::Score;
 use crate::weights::Weights;
 use cudarc::driver::CudaSlice;
@@ -179,9 +178,9 @@ impl<'a> Moe<'a> {
     }
 
     /// The sum of each token's experts' outputs, weighed as the router says, and of its shared
-    /// expert's output, gated by `shared_gate`; a single token's experts read its int8 row
-    /// `x_rows` where given, its picks are `route` where its read routed it, and its output comes
-    /// in parts where its shared expert multiplies it in int8 beside experts all on the GPU.
+    /// expert's output, gated by `shared_gate`; a single token's experts read its int8 row where
+    /// given, its picks are `route` where its read routed it, and its output comes in parts where
+    /// its shared expert multiplies it in int8 beside experts all on the GPU.
     ///
     /// # Errors
     ///
@@ -189,18 +188,17 @@ impl<'a> Moe<'a> {
     pub fn apply(
         &self,
         kernels: &Kernels,
-        x: &CudaSlice<f32>,
-        x_rows: Option<&CudaSlice<u8>>,
+        x: &TokenFloats,
         route: Option<Route>,
     ) -> Result<Output, GpuError> {
         match &self.routed {
-            Routed::Held(held) => self.apply_held(held, kernels, x, x_rows, route),
+            Routed::Held(held) => self.apply_held(held, kernels, x, route),
             Routed::Parted(parted) => {
-                let (rows, tokens) = (&kernels.rows, with_rows(x, x_rows));
+                let (rows, tokens) = (&kernels.rows, x.tokens());
                 let mut early = parted.start_on_gpu(rows, tokens)?;
                 // The shared expert runs while the host waits for the routes.
                 let ones = rows.ones(tokens.len() / self.shared[0].cols())?;
-                early.add_to(self.shared(kernels, x, x_rows, &ones)?);
+                early.add_to(self.shared(kernels, x.floats(), x.rounded.as_deref(), &ones)?);
                 let (out, _) = parted.finish_on_gpu(rows, tokens, early, None)?;
                 Ok(Output::Summed(out))
             }
@@ -212,11 +210,11 @@ impl<'a> Moe<'a> {
         &self,
         held: &Held,
         kernels: &Kernels,
-        x: &CudaSlice<f32>,
-        x_rows: Option<&CudaSlice<u8>>,
+        x: &TokenFloats,
         route: Option<Route>,
     ) -> Result<Output, GpuError> {
         let gpu = kernels.gpu;
+        let (tokens_rows, x) = (x.tokens(), x.floats());
         let dim = held.router.cols();
         let tokens = x.len() / dim;
         let rows = &kernels.rows;
@@ -228,13 +226,7 @@ impl<'a> Moe<'a> {
             rows.route(&logits, &held.bias, held.used, true, 1.0, Score::Softmax)
         };
         if let Some(picked) = held.picked.as_ref().filter(|_| tokens <= FEW) {
-            let ours;
-            let rounded = if let Some(rows) = x_rows {
-                rows
-            } else {
-                ours = gpu.rounded_to_int8(x, dim)?;
-                &ours
-            };
+            let rounded = &*tokens_rows.int8_rows(gpu, dim)?;
             // A single token's picks all read its row; a few tokens' picks read their token's.
             let each = if tokens == 1 {
                 (rounded, 0, 1)

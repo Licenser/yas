@@ -28,6 +28,7 @@ pub mod openai;
 pub mod ops;
 pub mod payoff;
 pub mod probes;
+mod products;
 pub mod progress;
 pub mod prompt;
 pub mod quant;

@@ -5,25 +5,23 @@ pub(crate) mod placement;
 pub mod profile;
 #[cfg(test)]
 mod tests;
-
 use crate::gpu::{
     Arena, Buffer, Bytes, CopyMemory, Download, Form, Gpu, GpuError, GpuMatrix, Int8Rows,
     TokenFloats, TokenRows, Tokens as GpuTokens, int8_row_bytes,
 };
 use crate::matrix::{Matrix, Region, Resident, Split, Tokens};
-use crate::probes;
 use crate::quant::WeightType;
 use crate::rows::{RowKernels, Score};
 use crate::threads::crew;
 use crate::weights::Weights;
+use crate::{probes, products};
 use cudarc::driver::{CudaSlice, CudaView};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard};
-use std::thread;
-use std::{io, mem, ptr};
+use std::{io, mem, ptr, thread};
 
 /// An expert's index within its layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
@@ -462,8 +460,7 @@ impl<'a> Expert<'a> {
             weights.len() * self.gate.cols(),
             "a token per weight"
         );
-        let mut gate = self.gate.apply_on_gpu(gpu, x)?;
-        let up = self.up.apply_on_gpu(gpu, x)?;
+        let [mut gate, up] = products::of_each(gpu, [&self.gate, &self.up], x)?;
         // The activation writes the int8 rows the down reads.
         let bytes = weights.len() * int8_row_bytes(self.gate.rows());
         let mut rounded = (self.down.takes_int8(gpu, weights.len()))

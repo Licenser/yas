@@ -13,6 +13,7 @@ use crate::deepseek41::kernels::{
 };
 use crate::deepseek41::rope::GpuTables;
 use crate::gpu::{Buffer, Bytes, Gpu, GpuError, GpuMatrix, TokenFloats, Tokens, int8_row_bytes};
+use crate::products;
 use crate::rows::Norm;
 use crate::tokens::Position;
 use crate::weights::Weights;
@@ -1102,8 +1103,8 @@ impl Attention<'_> {
     ) -> Result<(Vec<f32>, Vec<f32>), GpuError> {
         let gpu = kernels.gpu;
         let x = gpu.upload(x)?;
-        let low_rank = self.weights.q_a.apply_on_gpu(gpu, &x)?;
-        let keys = self.weights.kv.apply_on_gpu(gpu, &x)?;
+        let both = [&self.weights.q_a, &self.weights.kv];
+        let [low_rank, keys] = products::of_each(gpu, both, Tokens::Floats(&x))?;
         Ok((gpu.download(&low_rank)?, gpu.download(&keys)?))
     }
 

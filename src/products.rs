@@ -1,0 +1,79 @@
+//! Products of weights that read the same tokens on a GPU: whether all of them read those in one
+//! form, for whoever writes the tokens, and their launches together.
+
+#[cfg(test)]
+mod tests;
+
+use crate::gpu::{Buffer, Gpu, GpuError, GpuMatrix, Tokens, int8_row_bytes};
+use crate::weights::Weights;
+use cudarc::driver::CudaSlice;
+
+/// Whether each of `matrices`, which read the same tokens, multiplies `tokens` of them on `gpu`
+/// from their int8 rows.
+pub(crate) fn read_int8(gpu: &Gpu, matrices: &[&Weights], tokens: usize) -> bool {
+    matrices.iter().all(|matrix| matrix.takes_int8(gpu, tokens))
+}
+
+/// Room on `gpu` for the int8 rows of `tokens` tokens of `cols` values, where `wanted`.
+///
+/// # Errors
+///
+/// [`GpuError::Driver`] when the GPU cannot hold them.
+///
+/// # Safety
+///
+/// The rows are written before they are read.
+pub(crate) unsafe fn int8_room(
+    gpu: &Gpu,
+    tokens: usize,
+    cols: usize,
+    wanted: bool,
+) -> Result<Option<Buffer<u8>>, GpuError> {
+    // SAFETY: the caller writes the rows before reading them.
+    let room = || unsafe { gpu.unwritten(tokens * int8_row_bytes(cols)) };
+    wanted.then(room).transpose()
+}
+
+/// The products on `gpu` of the tokens of `x` with each of `matrices`, which all read them: the
+/// bits each gives alone, from one rounding and, for a few tokens, in one launch where the GPU
+/// multiplies them all in int8.
+///
+/// # Errors
+///
+/// [`GpuError::Driver`] when a GPU cannot do the work.
+///
+/// # Panics
+///
+/// As [`Weights::apply_on_gpu`].
+pub(crate) fn of_each<const N: usize>(
+    gpu: &Gpu,
+    matrices: [&Weights; N],
+    x: Tokens,
+) -> Result<[Buffer<f32>; N], GpuError> {
+    let cols = matrices.first().map_or(1, |matrix| matrix.cols());
+    let tokens = x.len() / cols;
+    let rounded = (N > 1 && read_int8(gpu, &matrices, tokens))
+        .then(|| x.int8_rows(gpu, cols))
+        .transpose()?;
+    let x = match (&rounded, x.floats()) {
+        (Some(rounded), Some(floats)) => Tokens::Rounded(floats, rounded),
+        _ => x,
+    };
+    let mut outs = Vec::with_capacity(N);
+    let on: Option<Vec<&GpuMatrix>> = matrices.iter().map(|w| w.matrix_on(gpu)).collect();
+    let together = (rounded.as_ref().zip(on)).filter(|(_, on)| gpu.multiplies_one_row(on, tokens));
+    if let Some((rounded, on)) = together {
+        for matrix in &on {
+            // SAFETY: the launch below writes every product.
+            outs.push(unsafe { gpu.unwritten(tokens * matrix.rows()) }?);
+        }
+        let mut each: Vec<&mut CudaSlice<f32>> = outs.iter_mut().map(|out| &mut **out).collect();
+        gpu.one_row_int8_products(&on, rounded, tokens, &mut each)?;
+    } else {
+        for matrix in matrices {
+            outs.push(matrix.apply_on_gpu(gpu, x)?);
+        }
+    }
+    let outs = outs.try_into();
+    Ok(outs.unwrap_or_else(|_| unreachable!("an output for each matrix")))
+}
