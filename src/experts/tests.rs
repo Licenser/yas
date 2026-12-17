@@ -1,7 +1,7 @@
 use super::{
     Choice, DECODED, Expert, ExpertBonus, ExpertId, KEPT_PICKS, Moe, MoveError, Pick, Picked,
     Picking, Picks, Prefetched, Router, Routes, STEP_TOKENS, Spare, Steps, Streamed, picks,
-    prefetch_layers, score, together_on,
+    prefetch_layers, sqrt_softplus, together_on,
 };
 use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::{Reference, assert_close, onto};
@@ -9,7 +9,7 @@ use crate::deepseek41::load::Loader;
 use crate::gguf::GgmlType;
 use crate::gpu::{Arena, Bytes, CopyMemory, Gpu, SPAN_ALIGN, Tokens};
 use crate::matrix::{Matrix, Resident};
-use crate::rows::RowKernels;
+use crate::rows::{RowKernels, Score};
 use crate::threads::crew;
 use crate::weights::plan::{Plan, Planned, Readers};
 use crate::weights::{Weights, read_in};
@@ -29,6 +29,11 @@ static GPU: LazyLock<Gpu> = LazyLock::new(|| Gpu::new(Gpu::roomiest().unwrap()).
 
 /// The kernels on [`GPU`].
 static KERNELS: LazyLock<RowKernels<'static>> = LazyLock::new(|| RowKernels::new(&GPU).unwrap());
+
+/// The shared expert of `moe`.
+fn shared_of<'m, 'a>(moe: &'m Moe<'a>) -> &'m Expert<'a> {
+    moe.shared.as_ref().expect("a shared expert")
+}
 
 /// Layer `layer` of the tiny model, its routed experts still in the model's file.
 fn mapped<'a>(tiny: &'a Reference, config: &Config, layer: usize) -> Moe<'a> {
@@ -52,7 +57,7 @@ fn the_loader_limits_routed_and_shared_experts_apart() {
     let moe = Loader::new(tiny.gguf(), config).moe(0).unwrap();
     let limits: Vec<u32> = moe.experts.iter().map(|e| e.limit.to_bits()).collect();
     assert_eq!(limits, vec![routed.to_bits(); moe.experts.len()]);
-    assert_eq!(moe.shared.limit.to_bits(), (routed + 1.0).to_bits());
+    assert_eq!(shared_of(&moe).limit.to_bits(), (routed + 1.0).to_bits());
 }
 
 #[test]
@@ -258,6 +263,65 @@ fn experts_moved_off_and_onto_the_gpu_give_the_references_outputs() {
 fn two_sizes(seed: u64) -> Moe<'static> {
     let kinds = |e: usize| [[GgmlType::Q8_0, GgmlType::IQ1_M][e % 2]; 3];
     layer_of(seed, 256, kinds, |weights| weights)
+}
+
+/// A router that scores by softmax picks on the host the experts it picks on the GPU, each weighed
+/// by its share of all the experts' scores.
+#[test]
+fn softmax_routes_are_the_gpus() {
+    let mut rng = StdRng::seed_from_u64(17);
+    let (experts, used) = (256, 8);
+    let project = Matrix::new(GgmlType::F32, &[1, 256], &[0; 4 * 256]).unwrap();
+    let picking = Picking {
+        score: Score::Softmax,
+        used,
+        scale: 1.0,
+        normalize: false,
+    };
+    let project = Weights::Host(Resident::copy(project));
+    let router = Router::new(project, vec![0.0; experts], picking);
+    let logits: Vec<f32> = (0..3 * experts)
+        .map(|_| rng.random_range(-12.0..12.0))
+        .collect();
+    let want = router.routes(&logits);
+    let got = (router.routes_on_gpu(&KERNELS, &GPU.upload(&logits).unwrap()))
+        .and_then(Routes::choices)
+        .unwrap();
+    for ((got, want), logits) in got.iter().zip(&want).zip(logits.chunks_exact(experts)) {
+        assert_eq!(ids(got), ids(want));
+        let total: f64 = logits.iter().map(|l| f64::from(*l).exp()).sum();
+        for (got, want) in got.iter().zip(want) {
+            let share = f64::from(logits[want.expert.0]).exp() / total;
+            assert!((f64::from(got.weight) - share).abs() < 1e-6);
+            assert!((f64::from(want.weight) - share).abs() < 1e-6);
+        }
+    }
+}
+
+/// Experts without a shared one add their outputs to the output they are given, a token's, a few
+/// tokens' and a chunk's, whether they run on the GPU or on the host.
+#[test]
+fn experts_add_to_the_output_they_are_given() {
+    let mut rng = StdRng::seed_from_u64(23);
+    let drawn = |off: fn(usize) -> bool| on_gpu_but(grouped_layer(5, GgmlType::Q8_0), off);
+    for off in [|_| false, |e| e % 2 == 0, |_| true] {
+        let (with, mut without) = (drawn(off), drawn(off));
+        let shared = without.shared.take().unwrap();
+        let dim = with.router.project.cols();
+        for tokens in [1, 3, 40] {
+            let x: Vec<f32> = (0..tokens * dim)
+                .map(|_| rng.random_range(-1.0..1.0))
+                .collect();
+            let x = GPU.upload(&x).unwrap();
+            let want = with.apply_on_gpu(&KERNELS, &x, None).unwrap().0;
+            let mut early = without.start_on_gpu(&KERNELS, (&x).into()).unwrap();
+            early.add_to(shared.alone_on_gpu(&KERNELS, (&x).into()).unwrap());
+            let got = (without.finish_on_gpu(&KERNELS, (&x).into(), early, None)).unwrap();
+            let [got, want] = [&got.0, &want].map(|out| GPU.download(out).unwrap());
+            let bits = |values: &[f32]| values.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&got), bits(&want), "{tokens} tokens");
+        }
+    }
 }
 
 /// The bytes expert `e` of `moe`, in memory, takes in an arena.
@@ -601,6 +665,7 @@ fn layer_of(
     let mut rng = StdRng::seed_from_u64(seed);
     let (hidden, experts) = (256, 8);
     let picking = Picking {
+        score: Score::SqrtSoftplus,
         used: 2,
         scale: 1.5,
         normalize: true,
@@ -620,7 +685,7 @@ fn layer_of(
         Expert::new(gate, up, map(drawn(down, dim, hidden, &mut rng)), 0.0)
     };
     let picked = (0..experts).map(&mut expert).collect();
-    Moe::new(router, picked, expert(experts))
+    Moe::new(router, picked, Some(expert(experts)))
 }
 
 /// Experts the GPU groups give, read into memory and streamed to it, whichever of them are copied
@@ -796,12 +861,12 @@ fn grouped_experts_in_int8_give_the_outputs_of_their_decoded_matrices() {
     // The routed experts' share: the outputs less the shared expert's, which runs alone.
     let (mut want, mut shared) = (vec![0.0; x.len()], vec![0.0; x.len()]);
     exact.apply(&x, &mut want);
-    exact.shared.apply(&x, &ones, &mut shared);
+    shared_of(&exact).apply(&x, &ones, &mut shared);
     let want: Vec<f32> = want.iter().zip(&shared).map(|(w, s)| w - s).collect();
     let input = GPU.upload(&x).unwrap();
     let got = moe.apply_on_gpu(&kernels, &input, None).unwrap().0;
     let ones = GPU.upload(&ones).unwrap();
-    let shared = (moe.shared)
+    let shared = shared_of(&moe)
         .apply_on_gpu(&kernels, &input, &ones.slice(..))
         .unwrap();
     let (got, shared) = (GPU.download(&got).unwrap(), GPU.download(&shared).unwrap());
@@ -924,7 +989,7 @@ fn a_few_tokens_experts_share_their_rounding_as_with_their_own() {
     };
     for kind in [GgmlType::Q8_0, GgmlType::IQ1_M] {
         let moe = on_gpu_but(grouped_layer(22, kind), |_| false);
-        assert!(moe.shared.few_matrices(&GPU, 3).is_some(), "{kind:?}");
+        assert!(shared_of(&moe).few_matrices(&GPU, 3).is_some(), "{kind:?}");
         let dim = moe.router.project.cols();
         let [x, start] = [(); 2].map(|()| {
             (0..dim)
@@ -934,7 +999,7 @@ fn a_few_tokens_experts_share_their_rounding_as_with_their_own() {
         let x = GPU.upload(&x).unwrap();
         let rounded = GPU.rounded_to_int8(&x, dim).unwrap();
         let (with_rows, alone) = (Tokens::Rounded(&x, &rounded), Tokens::Floats(&x));
-        let shared = |x| bits(&moe.shared_on_gpu(&KERNELS, x).unwrap());
+        let shared = |x| bits(&shared_of(&moe).alone_on_gpu(&KERNELS, x).unwrap());
         assert_eq!(shared(with_rows), shared(alone), "{kind:?} shared");
         let picks = token_picks(&[(1, 0.6), (4, 0.9), (5, 0.3)]);
         let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
@@ -949,7 +1014,7 @@ fn a_few_tokens_experts_share_their_rounding_as_with_their_own() {
         let x: Vec<f32> = (0..3 * dim).map(|_| rng.random_range(-1.0..1.0)).collect();
         let x = GPU.upload(&x).unwrap();
         let rounded = GPU.rounded_to_int8(&x, dim).unwrap();
-        let shared = |x| bits(&moe.shared_on_gpu(&KERNELS, x).unwrap());
+        let shared = |x| bits(&shared_of(&moe).alone_on_gpu(&KERNELS, x).unwrap());
         let (with_rows, alone) = (Tokens::Rounded(&x, &rounded), Tokens::Floats(&x));
         assert_eq!(shared(with_rows), shared(alone), "{kind:?} shared, 3");
         let picks = [(1, 0, 0.6), (1, 2, 0.2), (4, 1, 0.9), (5, 0, 0.3)];
@@ -968,7 +1033,10 @@ fn a_few_tokens_experts_share_their_rounding_as_with_their_own() {
         _ => [GgmlType::Q8_0; 3],
     };
     let mixed = on_gpu_but(layer_of(23, 256, kinds, |weights| weights), |_| false);
-    assert!(mixed.shared.few_matrices(&GPU, 3).is_none(), "mixed types");
+    assert!(
+        shared_of(&mixed).few_matrices(&GPU, 3).is_none(),
+        "mixed types"
+    );
 }
 
 /// An expert on the GPU gives the outputs it gives through the host, up to the rounding of `exp`.
@@ -1006,7 +1074,7 @@ fn experts_run_on_the_gpu_as_through_the_host() {
                 &format!("layer {i} token {token}"),
             );
         }
-        for (e, expert) in moe.experts.iter().take(3).chain([&moe.shared]).enumerate() {
+        for (e, expert) in moe.experts.iter().take(3).chain(&moe.shared).enumerate() {
             for tokens in [1, 5] {
                 let x: Vec<f32> = (0..tokens * dim)
                     .map(|j| f32::from(u8::try_from((j * 7 + e) % 13).unwrap()) / 4.0 - 1.5)
@@ -1210,9 +1278,9 @@ fn a_zero_limit_clamps_nothing() {
 
 #[test]
 fn large_logits_score_their_square_root() {
-    assert_eq!(score(100.0).to_bits(), 10_f32.to_bits());
-    assert_eq!(score(1e30).to_bits(), 1e15_f32.to_bits());
-    assert!(score(-100.0) > 0.0);
+    assert_eq!(sqrt_softplus(100.0).to_bits(), 10_f32.to_bits());
+    assert_eq!(sqrt_softplus(1e30).to_bits(), 1e15_f32.to_bits());
+    assert!(sqrt_softplus(-100.0) > 0.0);
 }
 
 proptest! {
@@ -1230,7 +1298,7 @@ proptest! {
         let mut ranked = biased.clone();
         ranked.sort_by(|a, b| b.total_cmp(a));
         prop_assume!(ranked.windows(2).all(|w| w[0] > w[1]));
-        let picking = Picking { used, scale: 1.5, normalize };
+        let picking = Picking { score: Score::SqrtSoftplus, used, scale: 1.5, normalize };
         let bytes = vec![0; experts * 4];
         let project = Matrix::new(GgmlType::F32, &[1, experts as u64], &bytes).unwrap();
         let router = Router::new(Weights::Host(Resident::copy(project)), bias, picking);
@@ -1250,6 +1318,7 @@ proptest! {
 fn router(bias: Vec<f32>, used: usize, normalize: bool) -> Router<'static> {
     let experts = bias.len();
     let picking = Picking {
+        score: Score::SqrtSoftplus,
         used,
         scale: 1.5,
         normalize,
@@ -1326,7 +1395,7 @@ proptest! {
         share in 0.0_f32..=1.0,
         normalize: bool,
     ) {
-        let biased: Vec<f32> = logits.iter().zip(&bias).map(|(l, b)| score(*l) + b).collect();
+        let biased: Vec<f32> = logits.iter().zip(&bias).map(|(l, b)| sqrt_softplus(*l) + b).collect();
         let mut ranked = biased.clone();
         ranked.sort_by(|a, b| b.total_cmp(a));
         prop_assume!(ranked.windows(2).all(|w| w[0] > w[1]));
@@ -1398,7 +1467,7 @@ fn a_steered_layer_runs_the_picks_steered_to_its_gpu() {
             "picks to steer"
         );
         let mut want = vec![0.0; x.len()];
-        held.shared.apply(x, &vec![1.0; tokens], &mut want);
+        shared_of(&held).apply(x, &vec![1.0; tokens], &mut want);
         for ((x, want), choices) in
             (x.chunks_exact(dim).zip(want.chunks_exact_mut(dim))).zip(&steered)
         {

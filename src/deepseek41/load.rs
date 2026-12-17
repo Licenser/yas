@@ -16,6 +16,7 @@ use crate::gguf::{GgmlType, Gguf, Metadata, MetadataError, TensorRef};
 use crate::gpu::GpuError;
 use crate::matrix::{Matrix, MatrixError};
 use crate::ngram::{Before, HashTables, NgramHash, NgramRules};
+use crate::rows::Score;
 use crate::weights::Weights;
 use crate::weights::plan::ReadError;
 
@@ -326,12 +327,13 @@ impl<'a> Loader<'a> {
             self.weights(&name("ffn_gate_inp"), dim, sizes.experts)?,
             self.floats(&format!("blk.{layer}.exp_probs_b.bias"), &[sizes.experts])?,
             Picking {
+                score: Score::SqrtSoftplus,
                 used: sizes.used,
                 scale: sizes.scale,
                 normalize: sizes.normalize,
             },
         );
-        Ok(Moe::new(router, experts.collect(), shared))
+        Ok(Moe::new(router, experts.collect(), Some(shared)))
     }
 
     /// What a drafter's stages share around their blocks: they read the inputs of `targets` of the

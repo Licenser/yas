@@ -114,9 +114,10 @@ pub struct Router<'a> {
     picking: Picking,
 }
 
-/// How many experts a router picks for a token, and how it weighs their outputs.
+/// How a router scores experts, how many it picks for a token and how it weighs their outputs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Picking {
+    pub score: Score,
     pub used: usize,
     /// Factor on the weights.
     pub scale: f32,
@@ -207,7 +208,7 @@ pub struct Expert<'a> {
     limit: f32,
 }
 
-/// The routed experts of a layer and its shared expert.
+/// The routed experts of a layer and its shared expert, unless the model runs that itself.
 #[derive(Debug)]
 pub struct Moe<'a> {
     router: Router<'a>,
@@ -215,7 +216,7 @@ pub struct Moe<'a> {
     /// Whose weights in `experts` are each expert's: its own, unless experts traded their places in
     /// memory; [`NOWHERE`] for one that only a kept copy holds.
     homes: Vec<AtomicUsize>,
-    shared: Expert<'a>,
+    shared: Option<Expert<'a>>,
     /// Each cache GPU's copies of experts, which run there when no GPU before it holds one.
     caches: RwLock<Vec<Cache<'a>>>,
     /// Each expert's picks since they were last taken.
@@ -288,26 +289,21 @@ impl<'a> Router<'a> {
                 .bias_on_gpu
                 .get_or_init(|| gpu.upload(&self.bias).expect("the GPU holds the bias")),
         };
-        let score = Score::SqrtSoftplus;
-        let chosen = kernels.route_to_host(
-            logits,
-            bias,
-            self.picking.used,
-            self.picking.normalize,
-            self.picking.scale,
+        let Picking {
             score,
-        )?;
-        Ok(Routes {
-            chosen,
-            used: self.picking.used,
-        })
+            used,
+            scale,
+            normalize,
+        } = self.picking;
+        let chosen = kernels.route_to_host(logits, bias, used, normalize, scale, score)?;
+        Ok(Routes { chosen, used })
     }
 
     /// The experts each token goes to, from its row of the router's `logits`.
     fn routes(&self, logits: &[f32]) -> Vec<Vec<Choice>> {
         logits
             .chunks_exact(self.bias.len())
-            .map(|logits| self.choose(&logits.iter().map(|l| score(*l)).collect::<Vec<_>>()))
+            .map(|logits| self.choose(&scores(self.picking.score, logits)))
             .collect()
     }
 
@@ -330,7 +326,7 @@ impl<'a> Router<'a> {
         bonus: ExpertBonus,
         on: impl Fn(ExpertId) -> bool,
     ) -> Vec<Choice> {
-        let scores: Vec<f32> = logits.iter().map(|l| score(*l)).collect();
+        let scores = scores(self.picking.score, logits);
         let biased: Vec<f32> = scores.iter().zip(&self.bias).map(|(s, b)| s + b).collect();
         let ends = |(low, high): (f32, f32), b: &f32| (low.min(*b), high.max(*b));
         let (low, high) = (biased.iter()).fold((f32::INFINITY, f32::NEG_INFINITY), ends);
@@ -376,8 +372,21 @@ impl<'a> Router<'a> {
     }
 }
 
+/// The experts' scores by a token's `logits`.
+fn scores(score: Score, logits: &[f32]) -> Vec<f32> {
+    match score {
+        Score::SqrtSoftplus => logits.iter().copied().map(sqrt_softplus).collect(),
+        Score::Softmax => {
+            let highest = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let powers: Vec<f32> = logits.iter().map(|l| (l - highest).exp()).collect();
+            let total: f32 = powers.iter().sum();
+            powers.iter().map(|power| power / total).collect()
+        }
+    }
+}
+
 /// `sqrt(softplus(logit))`, with softplus taken as the identity past 20 as torch does.
-fn score(logit: f32) -> f32 {
+fn sqrt_softplus(logit: f32) -> f32 {
     let softplus = if logit > 20.0 {
         logit
     } else {
@@ -658,6 +667,21 @@ impl<'a> Expert<'a> {
         gpu.few_int8_products(&[down], &activated, row, tokens, &mut out.slice_mut(..))?;
         Ok(out)
     }
+
+    /// Its outputs, whole, for the tokens of `x` on the GPU of `kernels`.
+    fn alone_on_gpu(&self, kernels: &RowKernels, x: GpuTokens) -> Result<Buffer<f32>, GpuError> {
+        let tokens = x.len() / self.gate.cols();
+        let ones = kernels.ones(tokens)?;
+        let weights = ones.slice(..tokens);
+        let gpu = kernels.gpu;
+        match self.few_matrices(gpu, tokens) {
+            Some(_) => {
+                let rounded = x.int8_rows(gpu, x.len() / tokens)?;
+                self.few_on_gpu(kernels, &rounded, &weights)
+            }
+            None => self.apply_on_gpu(kernels, x, &weights),
+        }
+    }
 }
 
 /// Turns each row of `gate` into its token's `weights` entry times `silu(gate) * up`, the two
@@ -781,6 +805,11 @@ impl Early<'_> {
     #[must_use]
     pub fn output(&self) -> Option<&Buffer<f32>> {
         self.shared.as_ref()
+    }
+
+    /// Has the routed experts' outputs added to `output`, a row for each token.
+    pub fn add_to(&mut self, output: Buffer<f32>) {
+        self.shared = Some(output);
     }
 }
 
@@ -944,7 +973,7 @@ impl<'a> Moe<'a> {
     /// Whether [`Moe::apply_on_gpu`] runs on `gpu`: its router and shared expert are there.
     #[must_use]
     pub fn routes_on(&self, gpu: &Gpu) -> bool {
-        self.router.project.is_on(gpu) && self.shared.is_on(gpu)
+        self.router.project.is_on(gpu) && self.shared.iter().all(|shared| shared.is_on(gpu))
     }
 
     /// The bytes of each matrix of expert `id`, when it streams to `gpu`.
@@ -1165,14 +1194,11 @@ impl<'a> Moe<'a> {
     ///
     /// When there is not an expert per router score, or the experts differ in model width.
     #[must_use]
-    pub fn new(router: Router<'a>, experts: Vec<Expert<'a>>, shared: Expert<'a>) -> Self {
+    pub fn new(router: Router<'a>, experts: Vec<Expert<'a>>, shared: Option<Expert<'a>>) -> Self {
         assert_eq!(experts.len(), router.bias.len(), "an expert per score");
         let dim = router.project.cols();
         assert!(
-            experts
-                .iter()
-                .chain([&shared])
-                .all(|e| e.gate.cols() == dim),
+            experts.iter().chain(&shared).all(|e| e.gate.cols() == dim),
             "model width"
         );
         Self {
@@ -1346,7 +1372,7 @@ impl<'a> Moe<'a> {
         change(&mut cache.expect("a cache GPU").copies)
     }
 
-    /// The matrices every token is multiplied with, the router's and the shared expert's; and
+    /// The matrices every token is multiplied with, the router's and any shared expert's; and
     /// each routed expert's three.
     pub fn weights_mut(
         &mut self,
@@ -1354,18 +1380,12 @@ impl<'a> Moe<'a> {
         impl Iterator<Item = &mut Weights<'a>>,
         impl Iterator<Item = [&mut Weights<'a>; 3]>,
     ) {
-        let shared = &mut self.shared;
-        let always = [
-            &mut self.router.project,
-            &mut shared.gate,
-            &mut shared.up,
-            &mut shared.down,
-        ];
-        let routed = (self.experts.iter_mut()).map(|e| [&mut e.gate, &mut e.up, &mut e.down]);
-        (always.into_iter(), routed)
+        let shared = self.shared.iter_mut().flat_map(Expert::weights_mut);
+        let always = std::iter::once(&mut self.router.project).chain(shared);
+        (always, self.experts.iter_mut().map(Expert::weights_mut))
     }
 
-    /// Writes into `out` the experts' weighted outputs for each token of `x`, plus the shared one.
+    /// Writes into `out` the experts' weighted outputs for each token of `x`, plus any shared one.
     ///
     /// # Panics
     ///
@@ -1385,9 +1405,12 @@ impl<'a> Moe<'a> {
             out,
             || (),
         );
+        let Some(expert) = &self.shared else {
+            return;
+        };
         let mut shared = vec![0.0; x.len()];
         probes::expert_start(self.experts.len(), x.len() / dim);
-        self.shared.apply(x, &vec![1.0; x.len() / dim], &mut shared);
+        expert.apply(x, &vec![1.0; x.len() / dim], &mut shared);
         probes::expert_done(self.experts.len());
         for (out, shared) in out.iter_mut().zip(&shared) {
             *out += shared;
@@ -1451,11 +1474,13 @@ impl<'a> Moe<'a> {
         let row = gpu.fork(|| gpu.queue_download(floats))?;
         let logits = logits()?;
         let routing = gpu.fork(|| self.routing(kernels, &logits, tokens))?;
-        let shared = self.shared_on_gpu(kernels, x)?;
+        let shared = (self.shared.as_ref())
+            .map(|shared| shared.alone_on_gpu(kernels, x))
+            .transpose()?;
         Ok(Early {
             routing: routing.join()?,
             row: Some(row.join()?),
-            shared: Some(shared),
+            shared,
         })
     }
 
@@ -1541,9 +1566,10 @@ impl<'a> Moe<'a> {
         let on_gpu = || {
             let (resident, here): (Vec<&[Pick]>, Vec<&[Pick]>) =
                 here.into_iter().partition(grouped);
-            let mut out = match shared.take() {
-                Some(out) => out,
-                None => self.shared_on_gpu(kernels, x)?,
+            let mut out = match (shared.take(), &self.shared) {
+                (Some(out), _) => out,
+                (None, Some(shared)) => shared.alone_on_gpu(kernels, x)?,
+                (None, None) => gpu.zeros(x.len())?,
             };
             // The experts copied after routing run last, so the others hide their copies.
             let (arriving, held): (Vec<&[Pick]>, Vec<&[Pick]>) = (resident.into_iter())
@@ -1586,25 +1612,10 @@ impl<'a> Moe<'a> {
         Ok((out, picked))
     }
 
-    /// The shared expert's outputs for the tokens of `x`, on the GPU of `kernels`.
-    fn shared_on_gpu(&self, kernels: &RowKernels, x: GpuTokens) -> Result<Buffer<f32>, GpuError> {
-        let tokens = x.len() / self.router.project.cols();
-        let ones = kernels.ones(tokens)?;
-        let weights = ones.slice(..tokens);
-        let gpu = kernels.gpu;
-        match self.shared.few_matrices(gpu, tokens) {
-            Some(_) => {
-                let rounded = x.int8_rows(gpu, x.len() / tokens)?;
-                self.shared.few_on_gpu(kernels, &rounded, &weights)
-            }
-            None => self.shared.apply_on_gpu(kernels, x, &weights),
-        }
-    }
-
     /// Whether products of `tokens` tokens' rows read them in int8 on `gpu`.
     #[must_use]
     pub fn reads_int8(&self, gpu: &Gpu, tokens: usize) -> bool {
-        let experts = std::iter::once(&self.shared).chain(&self.experts);
+        let experts = self.shared.iter().chain(&self.experts);
         let mut reads = experts.flat_map(|expert| [&expert.gate, &expert.up]);
         reads.any(|weights| weights.takes_int8(gpu, tokens))
     }
