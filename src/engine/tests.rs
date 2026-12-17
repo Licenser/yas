@@ -9,7 +9,7 @@ use crate::deepseek41::model::Model as DeepSeek;
 use crate::deepseek41::model::draft::{
     Breaker, DraftCounts, Drafter, Drafting, Due, Trial, Verify,
 };
-use crate::deepseek41::profile::Profile;
+use crate::experts::profile::Profile;
 use crate::experts::{DECODED, Picks};
 use crate::gguf;
 use crate::gpu::Bytes;

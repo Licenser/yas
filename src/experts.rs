@@ -1,6 +1,8 @@
 //! The feed-forward layer: a router sends each token to a few experts, and a shared expert sees
 //! every token.
 
+pub(crate) mod placement;
+pub mod profile;
 #[cfg(test)]
 mod tests;
 

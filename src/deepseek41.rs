@@ -12,6 +12,5 @@ pub mod indexer;
 pub mod kernels;
 pub mod load;
 pub mod model;
-pub mod profile;
 pub mod rope;
 pub mod rounding;

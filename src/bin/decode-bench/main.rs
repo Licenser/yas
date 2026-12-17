@@ -16,7 +16,7 @@ use yas::deepseek41::config::{Config, ConfigError};
 use yas::deepseek41::load::LoadError;
 use yas::deepseek41::model::draft::{DraftError, Drafter, Drafting, Verify, vocabulary};
 use yas::deepseek41::model::{Model, PASS, gpu_context};
-use yas::deepseek41::profile::{Profile, ProfileError};
+use yas::experts::profile::{Profile, ProfileError};
 use yas::gguf::{Gguf, GgufError};
 use yas::gpu::{Gpu, GpuError};
 use yas::openai::{Content, Message, Thinking};

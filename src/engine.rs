@@ -5,8 +5,8 @@ mod tests;
 
 use crate::calls::{Call, CallLog};
 use crate::deepseek41::model::draft::{Breaker, DraftCounts, Drafter, Drafting, Due, Trial};
-use crate::deepseek41::profile::{Profile, ProfileError};
 use crate::experts::Picks;
+use crate::experts::profile::{Profile, ProfileError};
 use crate::generate::{self, Answered, Span};
 use crate::gpu::Bytes;
 use crate::model::{Model, Saved, Sequence};
