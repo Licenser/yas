@@ -1,22 +1,24 @@
-use super::{Costs, Link, Loose, Rate, Rows};
+use super::{Costs, Link, Loose, Rate, Rows, Told};
 use crate::experts::ExpertId;
 use crate::gpu::Bytes;
 use crate::timings::count;
 use proptest::collection::vec;
 use proptest::prelude::*;
+use std::time::{Duration, Instant};
 
-/// The costs where the host goes over a byte in `host` seconds and the link copies one in `link`.
-fn timed(link: f64, host: f64) -> Costs {
-    let rate = |seconds: f64| {
-        let mut rate = Rate::default();
-        (0..3).for_each(|_| rate.push(seconds));
-        rate
-    };
-    let link = Link {
-        rate: rate(link),
+/// The latest times of work that takes `seconds` a byte.
+fn rate(seconds: f64) -> Rate {
+    let mut rate = Rate::default();
+    (0..3).for_each(|_| rate.push(seconds));
+    rate
+}
+
+/// A link that copies a byte in `seconds`.
+fn link(seconds: f64) -> Link {
+    Link {
+        rate: rate(seconds),
         ..Link::default()
-    };
-    Costs::of(&link, &rate(host))
+    }
 }
 
 /// The experts picked by as many tokens as `drawn` says, of so many bytes.
@@ -29,15 +31,17 @@ fn loose(drawn: &[(usize, usize)]) -> Vec<Loose> {
     drawn.iter().enumerate().map(expert).collect()
 }
 
-/// The seconds a layer takes for `loose`, of which the card gets those `there` says.
+/// The seconds a layer takes for `loose`, of which the card gets those `there` says, on a link that
+/// is still to copy `behind` bytes.
 fn seconds(
     loose: &[Loose],
     (link, host): (f64, f64),
     rows: Rows,
+    behind: usize,
     there: impl Fn(&Loose) -> bool,
 ) -> f64 {
     let (here, left): (Vec<&Loose>, Vec<&Loose>) = loose.iter().partition(|expert| there(expert));
-    let copies: f64 = here.iter().map(|expert| count(expert.bytes.0) * link).sum();
+    let copies = behind + here.iter().map(|expert| expert.bytes.0).sum::<usize>();
     let run: f64 = left.iter().map(|expert| expert.gone_over() * host).sum();
     let picks: usize = left.iter().map(|expert| expert.tokens).sum();
     let tokens = if rows.anyway {
@@ -46,35 +50,67 @@ fn seconds(
         rows.tokens.min(picks)
     };
     let rows = count(tokens * rows.row.0) * link;
-    copies.max(rows + run) + rows
+    (count(copies) * link).max(rows + run) + rows
 }
 
 proptest! {
-    /// Whatever the link and the host take, no fixed number of tokens from which experts are copied
-    /// would end the layer sooner, nor would copying all of them, but by having the link copy what the
-    /// host runs sooner.
+    /// Whatever the link and the host take, the copies fit the room, and no fixed number of tokens
+    /// from which experts are copied would end the layer sooner, nor would copying all of them or
+    /// none, but by more than the room holds or by having the link copy what the host runs sooner.
     #[test]
     fn no_fixed_number_of_tokens_shares_the_experts_better(
         drawn in vec((1_usize..200, 1_usize..1 << 24), 0..60),
-        link in 1e-12_f64..1e-8,
-        host in 1e-12_f64..1e-8,
-        tokens in 1_usize..4096,
-        row in 1_usize..1 << 16,
-        anyway: bool,
+        a_copy in 1e-11_f64..1e-8,
+        a_run in 1e-11_f64..1e-8,
+        (tokens, row, anyway) in (1_usize..4096, 1_usize..1 << 16, any::<bool>()),
+        behind in 0_usize..1 << 28,
+        room in 0_usize..1 << 30,
         least in 1_usize..200,
     ) {
         let experts = loose(&drawn);
         let rows = Rows { tokens, row: Bytes(row), anyway };
-        let copied = timed(link, host).copied(&experts, rows);
-        let takes = |there: &dyn Fn(&Loose) -> bool| seconds(&experts, (link, host), rows, there);
-        let found = takes(&|expert| copied.contains(&expert.id));
-        let near = 1.0 + 1e-9;
-        prop_assert!(found <= takes(&|_| true) * near);
-        prop_assert!(found <= takes(&|_| false) * near);
-        let sooner = |expert: &Loose| expert.gone_over() * host <= count(expert.bytes.0) * link;
-        if !experts.iter().any(|expert| expert.tokens >= least && sooner(expert)) {
-            prop_assert!(found <= takes(&|expert| expert.tokens >= least) * near);
+        let (mut link, now) = (link(a_copy), Instant::now());
+        link.queued(Bytes(behind), now);
+        let costs = Costs::of(&link, &rate(a_run));
+        let over = costs.share(&experts, rows, Bytes(room), now).over;
+        let bytes = |there: &dyn Fn(&Loose) -> bool| -> usize {
+            experts.iter().filter(|expert| there(expert)).map(|expert| expert.bytes.0).sum()
+        };
+        let found = |expert: &Loose| over.contains(&expert.id);
+        prop_assert!(bytes(&found) <= room);
+        let takes = |there: &dyn Fn(&Loose) -> bool| {
+            seconds(&experts, (a_copy, a_run), rows, behind, there)
+        };
+        // The link's clock tells nanoseconds.
+        let most = |there: &dyn Fn(&Loose) -> bool| takes(there) * (1.0 + 1e-9) + 2e-9;
+        prop_assert!(takes(&found) <= most(&|_| false));
+        prop_assert!(bytes(&|_| true) > room || takes(&found) <= most(&|_| true));
+        let many = |expert: &Loose| expert.tokens >= least;
+        let sooner = |expert: &Loose| expert.gone_over() * a_run <= count(expert.bytes.0) * a_copy;
+        if bytes(&many) <= room && !experts.iter().any(|expert| many(expert) && sooner(expert)) {
+            prop_assert!(takes(&found) <= most(&many));
         }
+    }
+
+    /// Where every layer leaves the link the same time before its routes are known, the copies ahead
+    /// come to take just that.
+    #[test]
+    fn copies_ahead_come_to_take_the_time_the_link_has(
+        window in 1e-4_f64..1e-1,
+        a_copy in 1e-11_f64..1e-9,
+        first in 0_usize..1 << 31,
+    ) {
+        let (mut link, mut now) = (link(a_copy), Instant::now());
+        let mut ahead = Bytes(first);
+        for _ in 0..4 {
+            link.queued(ahead, now);
+            now += Duration::from_secs_f64(window);
+            let idle = link.clock().unwrap().idle(now);
+            ahead = Told { idle, beyond: f64::NEG_INFINITY }.ahead(ahead);
+            now = now.max(link.done.unwrap());
+        }
+        let takes = count(ahead.0) * a_copy;
+        prop_assert!((takes / window - 1.0).abs() < 0.01, "{takes} s of {window} s");
     }
 }
 
@@ -88,6 +124,17 @@ fn an_expert_of_many_tokens_is_copied_before_anything_was_timed() {
         row: Bytes(1 << 14),
         anyway: false,
     };
-    let copied = costs.copied(&loose(&[(1, 1 << 23), (40, 1 << 23), (1, 1 << 23)]), rows);
-    assert_eq!(copied, [ExpertId(1)]);
+    let experts = loose(&[(1, 1 << 23), (40, 1 << 23), (1, 1 << 23)]);
+    let sharing = costs.share(&experts, rows, Bytes(usize::MAX), Instant::now());
+    assert_eq!((sharing.over, sharing.told), (vec![ExpertId(1)], None));
+}
+
+/// Copies ahead grow by what is left beyond the room, and shrink no further than to what the link has
+/// time for and what leaves the rest room.
+#[test]
+fn copies_ahead_leave_the_rest_room() {
+    let told = |idle, beyond| Told { idle, beyond }.ahead(Bytes(100));
+    assert_eq!(told(-30.0, 20.0), Bytes(120));
+    assert_eq!(told(-30.0, -60.0), Bytes(70));
+    assert_eq!(told(-130.0, -160.0), Bytes(0));
 }

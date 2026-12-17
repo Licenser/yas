@@ -15,7 +15,7 @@ mod table;
 #[cfg(test)]
 mod tests;
 use crate::experts::card::Card;
-use crate::experts::costs::{Costs, Loose, Rows, Timed};
+use crate::experts::costs::{Copying, Costs, Loose, Rows, Sharing, Timed};
 use crate::experts::limits::EARLY_TOKENS;
 use crate::experts::routed::{Routed, copy_layers};
 use crate::gpu::{
@@ -1014,7 +1014,8 @@ impl<'a> Moe<'a> {
         let picked = picked_of(&groups);
         let memory = spread.routed.take();
         // The experts that are copied over for this layer alone.
-        let over = self.copied(&groups, tokens, &spread, memory.is_some());
+        let room = memory.as_ref().map(|memory| memory.size());
+        let Sharing { over, told } = self.sharing(&groups, tokens, &spread, room);
         let (here, elsewhere): (Vec<&[Pick]>, Vec<&[Pick]>) = (groups.iter()).partition(|group| {
             let id = group[0].0;
             spread.here(id).is_some() || over.binary_search(&id).is_ok()
@@ -1039,12 +1040,17 @@ impl<'a> Moe<'a> {
             if bytes == 0 {
                 return Ok((queue()?, None));
             }
-            let (out, copies) = gpu.time_copies(queue)?;
-            Ok::<_, GpuError>((out, Some((Bytes(bytes), copies))))
+            let (bytes, at) = (Bytes(bytes), Instant::now());
+            let (out, timed) = gpu.time_copies(queue)?;
+            Ok::<_, GpuError>((out, Some(Copying { bytes, at, timed })))
         };
         let Some(on_host) = on_host else {
             let (out, copies) = work()?;
-            let timed = Timed { copies, host: None };
+            let timed = Timed {
+                copies,
+                host: None,
+                told,
+            };
             return Ok(Finished { out, picked, timed });
         };
         // A few tokens' rows are there, so the crew starts on the host's experts while this thread
@@ -1072,7 +1078,7 @@ impl<'a> Moe<'a> {
             let ran = self.loose(&elsewhere, &spread);
             (ran.iter().map(Loose::gone_over).sum(), took)
         });
-        let timed = Timed { copies, host };
+        let timed = Timed { copies, host, told };
         Ok(Finished { out, picked, timed })
     }
 
@@ -1088,34 +1094,32 @@ impl<'a> Moe<'a> {
             .collect()
     }
 
-    /// The experts of `groups`, the picks of `tokens` tokens, that pass through the card from memory:
-    /// `all` of those that no card holds, or those that take the host longer. A single token's are
-    /// quicker there, and an untracked pass copies only into slots.
-    fn copied(
+    /// Which experts of `groups`, the picks of `tokens` tokens, that no card holds are copied over,
+    /// into `room` where it is bounded. A single token's are quicker on the host, and an untracked
+    /// pass copies only into slots.
+    fn sharing(
         &self,
         groups: &[&[Pick]],
         tokens: usize,
         spread: &Spread,
-        all: bool,
-    ) -> Vec<ExpertId> {
+        room: Option<Bytes>,
+    ) -> Sharing {
         let Some(costs) = spread.costs else {
-            return Vec::new();
+            return Sharing::default();
         };
         let loose = self.loose(groups, spread);
-        if all {
-            return loose.iter().map(|expert| expert.id).collect();
-        }
         let anyway = (groups.iter())
             .any(|group| spread.here(group[0].0).is_none() && spread.other(group[0].0).is_some());
         let row = Bytes(self.width() * size_of::<f32>());
-        costs.copied(
-            &loose,
+        let (rows, room) = (
             Rows {
                 tokens,
                 row,
                 anyway,
             },
-        )
+            room.unwrap_or(Bytes(usize::MAX)),
+        );
+        costs.share(&loose, rows, room, Instant::now())
     }
 
     /// The outputs `shared` or else of the shared expert for the tokens of `x` on the GPU of

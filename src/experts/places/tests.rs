@@ -319,3 +319,38 @@ fn the_quicker_of_host_and_link_runs_the_experts_off_the_cards() {
         }
     }
 }
+
+/// On each architecture, long passes copy as many experts ahead of a layer as the link has time for
+/// by its latest times: none where it is slow, and where it is fast all that their memory holds; they
+/// give the host's outputs either way.
+#[test]
+fn long_passes_copy_ahead_what_the_link_has_time_for() {
+    let mut rng = StdRng::seed_from_u64(63);
+    // Experts of more bytes than the rows of the tokens.
+    let file = drawn(64, DIM, |_| [GgmlType::F32; 3]);
+    let x = tokens(LONG, &mut rng);
+    let moe = layer_in(file, 2, 0.0);
+    let want = Laid::new(file, moe, [], Settings::default(), |_| MEMORY).run(&x);
+    for [card, _] in cards() {
+        for (link, host) in [(1e-3, 1e-12), (1e-15, 1e-3)] {
+            let laid = loaded(file, [card], 2, None);
+            {
+                let state = &mut *laid.places.state();
+                for (rate, seconds) in [
+                    (&mut state.cards[0].link.rate, link),
+                    (&mut state.host, host),
+                ] {
+                    (0..15).for_each(|_| rate.push(seconds));
+                }
+            }
+            for _ in 0..2 {
+                assert_near(&laid.run(&x), &want, "a long pass");
+            }
+            let state = laid.places.state();
+            let streaming = state.streaming.as_ref().unwrap();
+            let size = streaming.ahead[0].size();
+            let next = streaming.next.unwrap().min(size);
+            assert_eq!(next, if link > host { Bytes(0) } else { size });
+        }
+    }
+}

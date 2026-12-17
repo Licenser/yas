@@ -1197,10 +1197,8 @@ impl<'a> Model<'a> {
         let mut graphs =
             captures.then(|| self.graphs.lock().unwrap_or_else(PoisonError::into_inner));
         for l in 0..self.layers.len() {
-            // A large pass's experts that no card holds are copied a layer ahead, beside the work.
-            for layer in self.layers.iter().skip(l).take(2) {
-                held.copy_ahead(&layer.moe.routed, count)?;
-            }
+            // A large pass's streamed experts are copied a layer ahead, beside the work before them.
+            held.copy_ahead(&self.layers[l].moe.routed, count)?;
             let mut work = || self.run_layer(l, (tokens, start), &mut streams, parts, held, back);
             match graphs.as_mut() {
                 // The host captures a layer while the GPU runs the one before.
@@ -1210,6 +1208,9 @@ impl<'a> Model<'a> {
                     gpu.launch(graph)?;
                 }
                 None => work()?,
+            }
+            if let Some(following) = self.layers.get(l + 1) {
+                held.copy_ahead(&following.moe.routed, count)?;
             }
         }
         sequence.read_to(position(start + count));

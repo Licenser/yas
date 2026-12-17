@@ -21,8 +21,9 @@ pub(super) const EARLY_TOKENS: usize = 8;
 /// all of them run.
 pub(crate) const PREFETCH_TOKENS: usize = 1024;
 
-/// The share of a layer's streamed experts copied ahead of it, the hottest by the profile; the
-/// others its routes pick are copied once they are known.
+/// The share of a layer's streamed experts that the memory for copies ahead of it holds, the hottest
+/// first, and that are copied there until layers told how many the link has time for; the others its
+/// routes pick are copied once they are known.
 pub(crate) const AHEAD_SHARE: Share = Share { part: 1, whole: 2 };
 
 /// The most experts on their way over kept copies that a pass of several tokens adds to: more hold

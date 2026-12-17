@@ -7,7 +7,7 @@ mod fixture;
 mod tests;
 
 use crate::experts::card::{Backed, Card};
-use crate::experts::costs::{Costs, Rate};
+use crate::experts::costs::{Copying, Costs, Rate};
 use crate::experts::heat::{Heat, Heats, Weight};
 use crate::experts::limits::{
     AHEAD_SHARE, LENT_AHEAD, MOST_ARRIVING, PREFETCH_TOKENS, READY, SPARE, STEP_TOKENS,
@@ -34,6 +34,7 @@ use std::cmp::Reverse;
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 use std::{mem, ptr};
 
 /// What the experts' places start from.
@@ -108,6 +109,8 @@ struct Layer<'a> {
 struct Streaming {
     card: usize,
     ahead: [CopyMemory; 2],
+    /// The bytes to copy ahead of the next layer, once one told.
+    next: Option<Bytes>,
     routed: CopyMemory,
     lent: Option<Lent>,
     /// Whether the copies between long passes are there or on their way.
@@ -316,6 +319,7 @@ impl<'a> Places<'a> {
             state.streaming = Some(Streaming {
                 card,
                 ahead: [CopyMemory::new(gpu, ahead)?, CopyMemory::new(gpu, ahead)?],
+                next: None,
                 routed: CopyMemory::new(gpu, routed)?,
                 lent: None,
                 filled: false,
@@ -1064,8 +1068,8 @@ pub struct Held<'p, 'a> {
     tables: bool,
     /// Whether the pass is still to choose its trades.
     trades: bool,
-    /// Copies of layers' experts queued ahead of them, by the layers' rows.
-    ahead: Vec<(usize, Copies<'a>)>,
+    /// Copies of layers' experts queued ahead of them, by the layers' rows, and their bytes.
+    ahead: Vec<(usize, Copies<'a>, Bytes)>,
     /// What the layer run last picked, out of how many tokens, until it is learned from.
     picked: Option<(usize, usize, Vec<Picked>)>,
     /// The same of layers whose picks are still on their way, for the pass's end.
@@ -1179,14 +1183,16 @@ impl<'a> Held<'_, 'a> {
     }
 
     /// Queues copies of the hottest experts of `moe` that no card holds ahead of the layer, when so
-    /// many `tokens` run through it that nearly all of its experts run.
+    /// many `tokens` run through it that nearly all of them are picked: as many as the link copies
+    /// while the GPU is at the work before, once a layer told. Asked for once the layer before is
+    /// queued, as its own copies would otherwise wait behind these.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot hold or queue them.
     pub fn copy_ahead(&mut self, moe: &Moe<'a>, tokens: usize) -> Result<(), GpuError> {
         let row = moe.row;
-        if tokens < PREFETCH_TOKENS || self.ahead.iter().any(|&(ahead, _)| ahead == row) {
+        if tokens < PREFETCH_TOKENS || self.ahead.iter().any(|&(ahead, ..)| ahead == row) {
             return Ok(());
         }
         let State {
@@ -1199,13 +1205,28 @@ impl<'a> Held<'_, 'a> {
         let Some(streaming) = streaming.as_mut().filter(here) else {
             return Ok(());
         };
-        let gpu = cards[self.here].gpu;
+        let (gpu, routed) = (cards[self.here].gpu, &moe.routed);
         let off = |&id: &ExpertId| !cards.iter().any(|card| card.runs((row, id)));
-        let mut ids: Vec<ExpertId> = (0..moe.routed.count()).map(ExpertId).filter(off).collect();
+        let mut ids: Vec<ExpertId> = (0..routed.count()).map(ExpertId).filter(off).collect();
         ids.sort_by_key(|&id| Reverse(heats.of((row, id))));
-        ids.truncate(AHEAD_SHARE.of(ids.len()));
-        let mut copies = copy_layers(gpu, &[(&moe.routed, ids)], &mut streaming.ahead[row % 2])?;
-        self.ahead.push((row, copies.remove(0)));
+        let memory = &mut streaming.ahead[row % 2];
+        ids.truncate(match streaming.next {
+            Some(next) => {
+                let most = next.min(memory.size());
+                let ends = ids.iter().scan(0, |end, &id| {
+                    *end += routed.apart(id).0;
+                    Some(*end)
+                });
+                ends.take_while(|&end| end <= most.0).count()
+            }
+            None => AHEAD_SHARE.of(ids.len()),
+        });
+        let bytes = Bytes(ids.iter().map(|&id| routed.apart(id).0).sum());
+        let at = Instant::now();
+        let queue = || copy_layers(gpu, &[(routed, ids)], memory);
+        let (mut copies, timed) = gpu.time_copies(queue)?;
+        (cards[self.here].link).learn(Some(Copying { bytes, at, timed }))?;
+        self.ahead.push((row, copies.remove(0), bytes));
         Ok(())
     }
 
@@ -1252,15 +1273,15 @@ impl<'a> Held<'_, 'a> {
     ) -> Result<Buffer<f32>, GpuError> {
         self.keep_up()?;
         let (row, tokens) = (moe.row, x.len() / moe.width());
-        let ahead = self.ahead.iter().position(|&(ahead, _)| ahead == row);
-        let ahead = ahead.map(|i| self.ahead.swap_remove(i).1);
+        let ahead = self.ahead.iter().position(|&(ahead, ..)| ahead == row);
+        let ahead = ahead.map(|i| self.ahead.swap_remove(i));
         let State {
             cards,
             streaming,
             host,
             ..
         } = &mut *self.state;
-        let streaming = (streaming.as_mut())
+        let mut streaming = (streaming.as_mut())
             .filter(|streaming| streaming.card == self.here && tokens >= PREFETCH_TOKENS);
         let card = &cards[self.here];
         let copies = tokens > 1 && !self.settled && card.gpu.tracks();
@@ -1268,13 +1289,19 @@ impl<'a> Held<'_, 'a> {
             cards,
             here: self.here,
             row,
-            ahead: ahead.as_ref(),
-            routed: streaming.map(|streaming| &mut streaming.routed),
+            ahead: ahead.as_ref().map(|(_, copies, _)| copies),
+            routed: (streaming.as_mut()).map(|streaming| &mut streaming.routed),
             costs: copies.then(|| Costs::of(&card.link, host)),
         };
         let Finished { out, picked, timed } = moe.finish_on_gpu(&card.kernels, x, early, spread)?;
         self.picked = Some((row, tokens, picked));
         cards[self.here].link.learn(timed.copies)?;
+        if let Some(streaming) = streaming
+            && let Some((.., own)) = ahead
+            && let Some(told) = timed.told
+        {
+            streaming.next = Some(told.ahead(own));
+        }
         if let Some((bytes, took)) = timed.host.filter(|&(bytes, _)| bytes > 0.0) {
             host.push(took.as_secs_f64() / bytes);
         }

@@ -9,30 +9,76 @@ use crate::experts::limits::HOST_TOKENS;
 use crate::gpu::{Bytes, GpuError, TimedCopies};
 use crate::timings::{Timings, count};
 use std::cmp::Reverse;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The latest times of work alike, in seconds for each byte gone over.
 pub(super) type Rate = Timings<3, 15>;
+
+/// Copies of so many bytes to a card, queued at `at` and timed there.
+#[derive(Debug)]
+pub(super) struct Copying {
+    pub(super) bytes: Bytes,
+    pub(super) at: Instant,
+    pub(super) timed: TimedCopies,
+}
 
 /// The way from memory to a card.
 #[derive(Debug, Default)]
 pub(super) struct Link {
     pub(super) rate: Rate,
-    /// Copies of so many bytes that are being timed.
-    timing: Option<(Bytes, TimedCopies)>,
+    /// Copies being timed.
+    timing: Option<Copying>,
+    /// When the copies queued so far are done, by the rate.
+    done: Option<Instant>,
 }
 
 impl Link {
-    /// Learns what the copies timed took, once they are done, and then times `copies`.
-    pub(super) fn learn(&mut self, copies: Option<(Bytes, TimedCopies)>) -> Result<(), GpuError> {
-        if let Some((bytes, timed)) = &self.timing {
-            let Some(took) = timed.took()? else {
-                return Ok(());
-            };
+    /// Learns what the copies timed took, once they are done, and notes that `copies` are on their
+    /// way, which are timed next.
+    pub(super) fn learn(&mut self, copies: Option<Copying>) -> Result<(), GpuError> {
+        if let Some(Copying { bytes, timed, .. }) = &self.timing
+            && let Some(took) = timed.took()?
+        {
             self.rate.push(took.as_secs_f64() / count(bytes.0));
+            self.timing = None;
         }
-        self.timing = copies;
+        if let Some(copies) = copies {
+            self.queued(copies.bytes, copies.at);
+            if copies.bytes.0 > 0 {
+                self.timing.get_or_insert(copies);
+            }
+        }
         Ok(())
+    }
+
+    /// Notes copies of `bytes` queued at `at`, which start once those before are done.
+    fn queued(&mut self, bytes: Bytes, at: Instant) {
+        let start = self.done.map_or(at, |done| done.max(at));
+        let took = self.rate.typical().map(|rate| count(bytes.0) * rate);
+        self.done = took.map(|took| start + Duration::from_secs_f64(took));
+    }
+
+    /// When the copies queued so far are done and what a byte takes, once known.
+    fn clock(&self) -> Option<Clock> {
+        let (done, rate) = self.done.zip(self.rate.typical())?;
+        Some(Clock { done, rate })
+    }
+}
+
+/// When a link is done with its copies, at so many seconds a byte.
+#[derive(Clone, Copy, Debug)]
+struct Clock {
+    done: Instant,
+    rate: f64,
+}
+
+impl Clock {
+    /// The bytes the link could have copied by `at` since it was done, or below zero those that it
+    /// is still to copy.
+    fn idle(self, at: Instant) -> f64 {
+        let since = at.saturating_duration_since(self.done).as_secs_f64();
+        let until = self.done.saturating_duration_since(at).as_secs_f64();
+        (since - until) / self.rate
     }
 }
 
@@ -60,63 +106,110 @@ pub(super) struct Rows {
     pub(super) anyway: bool,
 }
 
-/// What passes timed of a layer: copies of so many bytes to its card, and the bytes the host went
-/// over for the experts it ran.
+/// What a layer told of its work: the copies to its card, the bytes the host went over for the experts
+/// it ran, and what it says of the copies ahead of the next.
 #[derive(Debug, Default)]
 pub(super) struct Timed {
-    pub(super) copies: Option<(Bytes, TimedCopies)>,
+    pub(super) copies: Option<Copying>,
     pub(super) host: Option<(f64, Duration)>,
+    pub(super) told: Option<Told>,
 }
 
-/// What the host's work costs: the bytes the link copies while the host goes over one.
+/// Which of a layer's loose experts are copied, and what that says of the next layer.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Sharing {
+    /// Those copied over, in their order.
+    pub(super) over: Vec<ExpertId>,
+    /// What that says of the copies ahead of the next layer, once the link's times are known.
+    pub(super) told: Option<Told>,
+}
+
+/// What a layer says of the copies ahead of the next, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Told {
+    /// What the link could have copied besides before the routes were known, or below zero what it
+    /// was still to copy.
+    idle: f64,
+    /// What of the copies once they were known had no room, or below zero the room left.
+    beyond: f64,
+}
+
+impl Told {
+    /// The bytes to copy ahead of the next layer, after `last` ahead of the one that told: as many as
+    /// the link has time for, or more where the rest would find no room.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub(super) fn ahead(self, last: Bytes) -> Bytes {
+        Bytes((count(last.0) + self.idle.max(self.beyond)).max(0.0) as usize)
+    }
+}
+
+/// What copies and the host's work cost.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Costs(f64);
+pub(super) struct Costs {
+    /// The bytes the link copies while the host goes over one.
+    host: f64,
+    link: Option<Clock>,
+}
 
 impl Costs {
     /// Those by the times of the `link` and the `host`; until both are known, the two take as long
     /// for an expert of [`HOST_TOKENS`] tokens.
     pub(super) fn of(link: &Link, host: &Rate) -> Self {
         let timed = host.typical().zip(link.rate.typical());
-        Self(timed.map_or(1.0 / count(1 + HOST_TOKENS), |(host, link)| host / link))
+        Self {
+            host: timed.map_or(1.0 / count(1 + HOST_TOKENS), |(host, link)| host / link),
+            link: link.clock(),
+        }
     }
 
-    /// Those of `loose` to copy, in their order there, for the layer to end the soonest: copies and the
-    /// host run side by side, so the experts of the most tokens are copied until both take as long.
-    /// The host keeps those it runs sooner than they are copied, unless it then has no part at all.
-    pub(super) fn copied(self, loose: &[Loose], rows: Rows) -> Vec<ExpertId> {
+    /// Those of `loose` to copy from `now` on, into `room`, for the layer to end the soonest: copies
+    /// and the host run side by side, so the experts of the most tokens are copied until both take as
+    /// long. The host keeps those it runs sooner than they are copied, unless it then has no part.
+    pub(super) fn share(self, loose: &[Loose], rows: Rows, room: Bytes, now: Instant) -> Sharing {
         let mut order: Vec<&Loose> = loose.iter().collect();
         order.sort_by_key(|expert| Reverse(expert.tokens));
+        let idle = self.link.map(|link| link.idle(now));
+        let behind = idle.map_or(0.0, |idle| (-idle).max(0.0));
         let mut split = Split {
-            copies: 0.0,
+            copies: behind,
             host: loose.iter().map(|expert| self.run(expert)).sum(),
             picks: loose.iter().map(|expert| expert.tokens).sum(),
         };
         let slower = order.iter().position(|e| self.run(e) <= count(e.bytes.0));
-        let (mut best, mut most) = (split.time(rows), 0);
+        // The quickest split that the room holds, and that of a room without end.
+        let (mut best, mut wanted) = ([split.time(rows); 2], [(0, 0); 2]);
+        let mut copies = 0;
         for (i, expert) in order.iter().enumerate() {
-            split.copies += count(expert.bytes.0);
+            copies += expert.bytes.0;
+            split.copies = behind + count(copies);
             split.host -= self.run(expert);
             split.picks -= expert.tokens;
             let time = split.time(rows);
             let may = slower.is_none_or(|slower| i < slower) || split.picks == 0;
-            if may && time < best {
-                (best, most) = (time, i + 1);
+            for (which, holds) in [copies <= room.0, true].into_iter().enumerate() {
+                if may && holds && time < best[which] {
+                    (best[which], wanted[which]) = (time, (i + 1, copies));
+                }
             }
         }
-        let mut copied: Vec<ExpertId> = order[..most].iter().map(|expert| expert.id).collect();
-        copied.sort_unstable();
-        copied
+        let [(most, _), (_, wanted)] = wanted;
+        let mut over: Vec<ExpertId> = order[..most].iter().map(|expert| expert.id).collect();
+        over.sort_unstable();
+        let beyond = count(wanted) - count(room.0);
+        let told = idle.map(|idle| Told { idle, beyond });
+        Sharing { over, told }
     }
 
     /// What the host takes to run `expert`, in bytes copied meanwhile.
     fn run(self, expert: &Loose) -> f64 {
-        expert.gone_over() * self.0
+        expert.gone_over() * self.host
     }
 }
 
 /// A layer's loose experts split between copies and the host, in bytes copied meanwhile.
 #[derive(Clone, Copy, Debug)]
 struct Split {
+    /// Those still on their way before, and those of the experts.
     copies: f64,
     host: f64,
     /// The picks of the host's experts.
