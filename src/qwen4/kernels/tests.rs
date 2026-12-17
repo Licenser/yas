@@ -256,7 +256,7 @@ proptest! {
         KERNELS.add_gated(&mut out, &shared, &x, &gate).unwrap();
         let order: Vec<u32> = (0..u32::try_from(tokens * count).unwrap()).collect();
         let order = GPU.upload(&order).unwrap();
-        KERNELS.rows.add_picks(&picked, &order, &mut out, count).unwrap();
+        KERNELS.rows.add_picks(&picked, &order.slice(..), &mut out, count).unwrap();
         KERNELS.hyper_write(&mut want, &out, &projected, rank, copies).unwrap();
 
         let mut got = GPU.upload(&streams).unwrap();

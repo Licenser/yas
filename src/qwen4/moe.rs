@@ -147,7 +147,12 @@ impl Moe<'_> {
                 });
             }
             let mut out = self.shared(kernels, x)?;
-            rows.add_picks(&products, &picked.orders[tokens - 1], &mut out, self.used)?;
+            rows.add_picks(
+                &products,
+                &picked.orders[tokens - 1].slice(..),
+                &mut out,
+                self.used,
+            )?;
             return Ok(Output::Summed(out));
         }
         let (ids, weights) = route()?;
@@ -369,6 +374,6 @@ impl Moe<'_> {
         let activated = gpu.token_rows(&gate.slice(..), hidden, count, halves(2))?;
         drop(gate);
         let products = step(2, &activated, None, dim)?;
-        row_kernels.add_picks(&products, &*gpu.upload(&order)?, out, most)
+        row_kernels.add_picks(&products, &gpu.upload(&order)?.slice(..), out, most)
     }
 }

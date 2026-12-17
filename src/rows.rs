@@ -367,7 +367,7 @@ impl<'g> RowKernels<'g> {
     pub fn add_picks(
         &self,
         from: &CudaSlice<f32>,
-        picks: &CudaSlice<u32>,
+        picks: &CudaView<u32>,
         to: &mut CudaSlice<f32>,
         per_token: usize,
     ) -> Result<(), GpuError> {

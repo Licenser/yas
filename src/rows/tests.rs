@@ -134,7 +134,7 @@ proptest! {
         let mut got = gpu.upload(&to).unwrap();
         if !from.is_empty() {
             let (from, padded) = (gpu.upload(&from).unwrap(), gpu.upload(&padded).unwrap());
-            kernels.add_picks(&from, &padded, &mut got, most).unwrap();
+            kernels.add_picks(&from, &padded.slice(..), &mut got, most).unwrap();
         }
         prop_assert_eq!(bits(&gpu.download(&got).unwrap()), bits(&want));
 

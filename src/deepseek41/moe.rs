@@ -8,8 +8,8 @@ use crate::deepseek41::config;
 use crate::deepseek41::kernels::Kernels;
 use crate::gguf::GgmlType;
 use crate::gpu::{
-    Arena, Buffer, Bytes, CopyMemory, Download, Gpu, GpuError, GpuMatrix, Tokens as GpuTokens,
-    int8_row_bytes,
+    Arena, Buffer, Bytes, CopyMemory, Download, Gpu, GpuError, GpuMatrix, Int8Rows, TokenFloats,
+    TokenRows, Tokens as GpuTokens, int8_row_bytes,
 };
 use crate::rows::Score;
 
@@ -444,14 +444,21 @@ impl<'a> Expert<'a> {
         );
         let mut gate = self.gate.apply_on_gpu(gpu, x)?;
         let up = self.up.apply_on_gpu(gpu, x)?;
+        // The activation writes the int8 rows the down reads.
+        let bytes = weights.len() * int8_row_bytes(self.gate.rows());
+        let mut rounded = (self.down.takes_int8(gpu, weights.len()))
+            // SAFETY: the activation writes every byte before the product reads it.
+            .then(|| unsafe { gpu.unwritten::<u8>(bytes) })
+            .transpose()?;
         kernels.rows.activate(
             &mut gate.slice_mut(..),
             &up.slice(..),
             weights,
             self.limit,
-            None,
+            (rounded.as_mut().map(|rows| rows.slice_mut(..))).as_mut(),
         )?;
-        self.down.apply_on_gpu(gpu, &gate)
+        let floats = gate;
+        (self.down).apply_on_gpu(gpu, TokenFloats { floats, rounded }.tokens())
     }
 
     /// Its gate, up and down weights.
@@ -631,14 +638,12 @@ impl<'a> Expert<'a> {
             gpu.few_grouped_products(&[gate, up], &spans, rounded, Some(&rows), &mut both)?;
         }
         let row = int8_row_bytes(hidden);
-        // SAFETY: the rounding writes every byte before the product reads it.
+        // SAFETY: the activation writes every byte before the product reads it.
         let mut activated = unsafe { gpu.unwritten::<u8>(tokens * row) }?;
         {
             let (mut gates, ups) = both.split_at_mut(tokens * hidden);
-            kernels
-                .rows
-                .activate(&mut gates, &ups.as_view(), weights, self.limit, None)?;
-            gpu.round_to_int8(&gates.as_view(), hidden, &mut activated.slice_mut(..))?;
+            let (ups, rows) = (ups.as_view(), &mut activated.slice_mut(..));
+            (kernels.rows).activate(&mut gates, &ups, weights, self.limit, Some(rows))?;
         }
         drop(both);
         // SAFETY: the product writes every float.
@@ -766,6 +771,39 @@ impl Early<'_> {
     #[must_use]
     pub fn output(&self) -> Option<&Buffer<f32>> {
         self.shared.as_ref()
+    }
+}
+
+/// The weights of a pass's picks and the order their outputs add up in, sent to a GPU in one copy.
+struct Weighed {
+    /// The weights' bits, then the order.
+    sent: Buffer<u32>,
+    picks: usize,
+}
+
+impl Weighed {
+    fn sent(
+        gpu: &Gpu,
+        weights: impl IntoIterator<Item = f32>,
+        order: impl IntoIterator<Item = u32>,
+    ) -> Result<Self, GpuError> {
+        let mut values: Vec<u32> = weights.into_iter().map(f32::to_bits).collect();
+        let picks = values.len();
+        values.extend(order);
+        let sent = gpu.upload(&values)?;
+        Ok(Self { sent, picks })
+    }
+
+    /// The weight of each pick.
+    fn weights(&self) -> CudaView<'_, f32> {
+        let bits = self.sent.slice(..self.picks);
+        // SAFETY: the values are the weights' bits.
+        unsafe { bits.transmute(self.picks) }.expect("an f32 for each u32")
+    }
+
+    /// Each token's picks in the order they add up, as [`crate::rows::Rows::add_picks`] reads them.
+    fn picks(&self) -> CudaView<'_, u32> {
+        self.sent.slice(self.picks..)
     }
 }
 
@@ -1550,8 +1588,9 @@ impl<'a> Moe<'a> {
         let downs: Vec<&GpuMatrix> = matrices.iter().map(|m| m[2]).collect();
         let limit = on(groups[0][0].0).limit;
         let (count, hidden) = (groups.len(), both[0].rows());
-        let weights: Vec<f32> = groups.iter().map(|g| g[0].2).collect();
-        let weights = gpu.upload(&weights)?;
+        let weights = groups.iter().map(|g| g[0].2);
+        let in_order = (0..count).map(|i| u32::try_from(i).expect("picks fit in u32"));
+        let sent = Weighed::sent(gpu, weights, in_order)?;
         let rounded = x.int8_rows(gpu, dim)?;
         // SAFETY: the products write every float before the activation reads it.
         let mut hiddens = unsafe { gpu.unwritten::<f32>(2 * count * hidden) }?;
@@ -1563,13 +1602,12 @@ impl<'a> Moe<'a> {
         }
         drop(rounded);
         // Each down reads its expert's int8 row of activations.
-        // SAFETY: the rounding writes every byte before the products read it.
+        // SAFETY: the activation writes every byte before the products read it.
         let mut activated = unsafe { gpu.unwritten::<u8>(count * int8_row_bytes(hidden)) }?;
         {
             let (mut gates, ups) = hiddens.split_at_mut(count * hidden);
-            let weights = weights.slice(..);
-            (kernels.rows).activate(&mut gates, &ups.as_view(), &weights, limit, None)?;
-            gpu.round_to_int8(&gates.as_view(), hidden, &mut activated.slice_mut(..))?;
+            let (ups, rows) = (ups.as_view(), &mut activated.slice_mut(..));
+            (kernels.rows).activate(&mut gates, &ups, &sent.weights(), limit, Some(rows))?;
         }
         drop(hiddens);
         // SAFETY: the products write every float before the sum reads it.
@@ -1577,12 +1615,7 @@ impl<'a> Moe<'a> {
         let out_rows = &mut products.slice_mut(..);
         gpu.single_int8_products(&downs, &activated, int8_row_bytes(hidden), out_rows)?;
         drop(activated);
-        let order: Vec<u32> = (0..count)
-            .map(|i| u32::try_from(i).expect("picks fit in u32"))
-            .collect();
-        kernels
-            .rows
-            .add_picks(&products, &*gpu.upload(&order)?, out, count)
+        (kernels.rows).add_picks(&products, &sent.picks(), out, count)
     }
 
     /// Adds into `out` the weighted outputs of the experts on the GPU of `groups`, each an
@@ -1616,17 +1649,15 @@ impl<'a> Moe<'a> {
             }
         }
         let most = per_token.iter().map(Vec::len).max().unwrap_or(0).max(1);
-        let picks: Vec<u32> = (per_token.iter())
-            .flat_map(|p| {
-                p.iter()
-                    .copied()
-                    .chain(std::iter::repeat(u32::MAX))
-                    .take(most)
-            })
-            .collect();
+        let picks = per_token.iter().flat_map(|p| {
+            p.iter()
+                .copied()
+                .chain(std::iter::repeat(u32::MAX))
+                .take(most)
+        });
         let count = rows.len();
         let capacity = capacity.max(count);
-        let weights = gpu.upload(&weights)?;
+        let sent = Weighed::sent(gpu, weights, picks)?;
         let hidden = matrices[0][0].rows();
         // Most experts of a few tokens read one, whose gate and up the few-token kernels outrun.
         let few =
@@ -1681,18 +1712,24 @@ impl<'a> Moe<'a> {
         }
         drop((half, rounded));
         let (mut gates, ups) = hiddens.split_at_mut(count * hidden);
-        let (ups, weights) = (ups.slice(..count * hidden), weights.slice(..));
-        (kernels.rows).activate(&mut gates, &ups, &weights, limit, None)?;
-        let activated = gpu.token_rows(&gates.as_view(), hidden, capacity, halves(2))?;
+        let (ups, row) = (ups.slice(..count * hidden), int8_row_bytes(hidden));
+        let mut rows = (!halves(2))
+            // SAFETY: the activation writes the first `count` rows; only those are read.
+            .then(|| unsafe { gpu.unwritten::<u8>(capacity * row) })
+            .transpose()?;
+        let mut written = rows.as_mut().map(|rows| rows.slice_mut(..count * row));
+        (kernels.rows).activate(&mut gates, &ups, &sent.weights(), limit, written.as_mut())?;
+        let activated = match rows {
+            Some(rows) => TokenRows::Int8(Int8Rows::Own(rows)),
+            None => gpu.token_rows(&gates.as_view(), hidden, capacity, true)?,
+        };
         drop(hiddens);
         // SAFETY: the products write the first `count` rows; only those are read.
         let mut products = unsafe { gpu.unwritten::<f32>(capacity * dim) }?;
         let downs: Vec<&GpuMatrix> = matrices.iter().map(|m| m[2]).collect();
         gpu.grouped(&downs, &spans, &activated, None, &mut products)?;
         drop(activated);
-        kernels
-            .rows
-            .add_picks(&products, &*gpu.upload(&picks)?, out, most)
+        (kernels.rows).add_picks(&products, &sent.picks(), out, most)
     }
 
     /// Adds into `out` the weighted outputs of the experts of `groups`, each an expert's picks,
