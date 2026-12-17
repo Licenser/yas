@@ -1,6 +1,6 @@
 //! The operations of the integer products in AVX2 vectors, a sub-block's 32 values in one.
 
-use super::{Q8Token, RowProduct, SUB, Signs, Simd, integers, products_in, quantized};
+use super::{Product, Q8Token, SUB, Signs, Simd, integers, products_in, quantized};
 use crate::backend::Products;
 use std::arch::x86_64::{
     __m128i, __m256i, _mm_add_epi16, _mm_add_epi32, _mm_and_si128, _mm_cvtepu8_epi16, _mm_cvtph_ps,

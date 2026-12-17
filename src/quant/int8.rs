@@ -1,6 +1,6 @@
 //! Products of quantized rows with activations quantized to 8 bits, summed in integers.
 
-use super::grids::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID};
+use super::grids::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KVALUES_IQ4NL};
 use super::u16_at;
 use super::{MXFP4_LEVELS, e8m0_half};
 use crate::backend::Products;
@@ -96,25 +96,10 @@ fn quantized(x: &[f32]) -> Q8Token {
 /// values made by [`Q8Token::of`] for the type, one product per token.
 pub type Product = fn(&[u8], &[Q8Token], &mut [f32]);
 
-/// How the CPU multiplies the rows of a type with tokens.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum RowProduct {
-    /// In integers, the tokens quantized to 8 bits.
-    Integers(Product),
-    /// In floats, each row decoded first.
-    Floats,
-}
-
-impl RowProduct {
-    /// The integer product `cpu` has for rows of `kind`, if any.
-    fn of(cpu: &impl Products<Levels = Self>, kind: GgmlType) -> Option<Product> {
-        let all = cpu.levels().into_iter();
-        all.filter(|(of, _)| *of == kind)
-            .find_map(|(_, product)| match product {
-                Self::Integers(product) => Some(product),
-                Self::Floats => None,
-            })
-    }
+/// The integer product `cpu` has for rows of `kind`, if it holds int8 levels.
+fn product_on(cpu: &impl Products<Levels = Product>, kind: GgmlType) -> Option<Product> {
+    let all = cpu.levels().into_iter();
+    all.filter(|(of, _)| *of == kind).map(|(_, p)| p).next()
 }
 
 /// The integer product for rows of `kind`, if it has one: in vectors where the CPU has them.
@@ -122,9 +107,9 @@ impl RowProduct {
 pub fn product(kind: GgmlType) -> Option<Product> {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("f16c") {
-        return RowProduct::of(&avx2::Avx2, kind);
+        return product_on(&avx2::Avx2, kind);
     }
-    RowProduct::of(&native::Native, kind)
+    product_on(&native::Native, kind)
 }
 
 /// Tokens whose sums are kept together, so each sub-block is decoded once for all of them.
@@ -529,20 +514,17 @@ unsafe fn iq1_m<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     unsafe { products(row, tokens, out, scale, unpack, decode) }
 }
 
-/// Bytes of the `MXFP4` blocks under a token's block of [`BLOCK`] values: 8 of 17.
-const MXFP4_SPAN: usize = 136;
-
-/// A token block's part of an `MXFP4` row: its 8 blocks' scaled integer totals `totals`, summed in
-/// one order for every kernel; the products with the scales `d`, powers of two, are exact.
+/// A token block's part of a row of blocks of 32 values: its 8 blocks' integer totals `totals`,
+/// each times its scale of `d`, summed in one order for every kernel.
 #[expect(
     clippy::inline_always,
     reason = "takes on the vector units of its caller"
 )]
 #[inline(always)]
-fn mxfp4_span(totals: [i32; 8], d: &[f32; 8]) -> f32 {
+fn scaled_total(totals: [i32; 8], d: &[f32; 8]) -> f32 {
     let mut scaled = [0.0_f32; 8];
     for ((scaled, &total), d) in scaled.iter_mut().zip(&totals).zip(d) {
-        #[expect(clippy::cast_precision_loss, reason = "a total is under 2^16, exact")]
+        #[expect(clippy::cast_precision_loss, reason = "a total is under 2^19, exact")]
         let total = total as f32;
         *scaled = total * d;
     }
@@ -550,8 +532,57 @@ fn mxfp4_span(totals: [i32; 8], d: &[f32; 8]) -> f32 {
     (pairs[0] + pairs[2]) + (pairs[1] + pairs[3])
 }
 
+/// Products of rows of blocks of `B` bytes and 32 values: `scale` gives a block's scale and
+/// `levels` its signed levels. Each block's integer total takes its scale in floats.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn small_blocks<S: Simd, const B: usize>(
+    row: &[u8],
+    tokens: &[Q8Token],
+    out: &mut [f32],
+    scale: impl Fn(&[u8; B]) -> f32,
+    levels: impl Fn(&[u8; B]) -> S::Bytes,
+) {
+    let (spans, _) = row.as_chunks::<B>().0.as_chunks::<{ BLOCK / SUB }>();
+    for (tokens, out) in tokens.chunks(GROUP).zip(out.chunks_mut(GROUP)) {
+        let mut sums = [0.0_f32; GROUP];
+        for (b, blocks) in spans.iter().enumerate() {
+            let d: [f32; 8] = std::array::from_fn(|ib| scale(&blocks[ib]));
+            let levels: [S::Bytes; 8] = std::array::from_fn(|ib| levels(&blocks[ib]));
+            // SAFETY: the CPU has `S`'s instruction set, as for each call below.
+            let magnitudes = levels.map(|levels| unsafe { S::abs(levels) });
+            for (sum, token) in sums.iter_mut().zip(tokens) {
+                let (values, _) = token.values.as_chunks::<SUB>();
+                let values = &values[b * BLOCK / SUB..(b + 1) * BLOCK / SUB];
+                let totals = std::array::from_fn(|ib| unsafe {
+                    let signed = S::sign(S::load(&values[ib]), levels[ib]);
+                    S::add(S::zero(), magnitudes[ib], signed, S::ones())
+                });
+                *sum += token.scales[b] * scaled_total(unsafe { S::sums(totals) }, &d);
+            }
+        }
+        out.copy_from_slice(&sums[..out.len()]);
+    }
+}
+
+/// The 16 bytes of codes that end `block`, after its scale of `B - 16` bytes.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+fn codes<const B: usize>(block: &[u8; B]) -> &[u8; 16] {
+    block.last_chunk().expect("16 bytes of codes")
+}
+
 /// Products of `MXFP4` rows: per 32 values, an E8M0 exponent and 4-bit codes of signed levels.
-/// Each 32 values' integer total takes its own scale, a power of two, exactly in floats.
 ///
 /// # Safety
 ///
@@ -562,32 +593,52 @@ fn mxfp4_span(totals: [i32; 8], d: &[f32; 8]) -> f32 {
 )]
 #[inline(always)]
 unsafe fn mxfp4<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
-    let (spans, _) = row.as_chunks::<MXFP4_SPAN>();
-    for (tokens, out) in tokens.chunks(GROUP).zip(out.chunks_mut(GROUP)) {
-        let mut sums = [0.0_f32; GROUP];
-        for (b, span) in spans.iter().enumerate() {
-            let (blocks, _) = span.as_chunks::<17>();
-            let d: [f32; 8] = std::array::from_fn(|ib| e8m0_half(blocks[ib][0]));
-            let levels: [S::Bytes; 8] = std::array::from_fn(|ib| {
-                let codes = blocks[ib][1..]
-                    .first_chunk::<16>()
-                    .expect("16 bytes of codes");
-                // SAFETY: the CPU has `S`'s instruction set, as for each call below.
-                unsafe { S::nibble_levels(codes, &MXFP4_LEVELS) }
-            });
-            let magnitudes = levels.map(|levels| unsafe { S::abs(levels) });
-            for (sum, token) in sums.iter_mut().zip(tokens) {
-                let (values, _) = token.values.as_chunks::<SUB>();
-                let values = &values[b * BLOCK / SUB..(b + 1) * BLOCK / SUB];
-                let totals = std::array::from_fn(|ib| unsafe {
-                    let signed = S::sign(S::load(&values[ib]), levels[ib]);
-                    S::add(S::zero(), magnitudes[ib], signed, S::ones())
-                });
-                *sum += token.scales[b] * mxfp4_span(unsafe { S::sums(totals) }, &d);
-            }
-        }
-        out.copy_from_slice(&sums[..out.len()]);
-    }
+    let scale = |block: &[u8; 17]| e8m0_half(block[0]);
+    // SAFETY: the CPU has `S`'s instruction set.
+    let levels = |block: &[u8; 17]| unsafe { S::nibble_levels(codes(block), &MXFP4_LEVELS) };
+    // SAFETY: the CPU has `S`'s instruction set.
+    unsafe { small_blocks::<S, 17>(row, tokens, out, scale, levels) }
+}
+
+/// Products of `IQ4_NL` rows: per 32 values, an f16 scale and 4-bit codes of signed levels.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn iq4_nl<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+    // SAFETY: the CPU has `S`'s instruction set.
+    let scale = |block: &[u8; 18]| unsafe { S::half(u16_at(block, 0)) };
+    // SAFETY: the CPU has `S`'s instruction set.
+    let levels = |block: &[u8; 18]| unsafe { S::nibble_levels(codes(block), &KVALUES_IQ4NL) };
+    // SAFETY: the CPU has `S`'s instruction set.
+    unsafe { small_blocks::<S, 18>(row, tokens, out, scale, levels) }
+}
+
+/// Products of `Q8_0` rows: per 32 values, an f16 scale and 8-bit signed levels.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn q8_0<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+    // SAFETY: the CPU has `S`'s instruction set.
+    let scale = |block: &[u8; 34]| unsafe { S::half(u16_at(block, 0)) };
+    let levels = |block: &[u8; 34]| {
+        let (words, _) = block[2..].as_chunks::<8>();
+        // SAFETY: the CPU has `S`'s instruction set.
+        unsafe { S::words(std::array::from_fn(|w| u64::from_le_bytes(words[w]))) }
+    };
+    // SAFETY: the CPU has `S`'s instruction set.
+    unsafe { small_blocks::<S, 34>(row, tokens, out, scale, levels) }
 }
 
 /// [`IQ3XXS_GRID`](super::grids::IQ3XXS_GRID) doubled, so that `IQ3_XXS` weights count eighths
@@ -986,7 +1037,7 @@ macro_rules! integers {
             unsafe { super::$product::<$simd>(row, tokens, out) }
         }
         // SAFETY: `super::product` hands these out only where the CPU has the instruction set.
-        RowProduct::Integers(|row, tokens, out| unsafe { run(row, tokens, out) })
+        |row, tokens, out| unsafe { run(row, tokens, out) }
     }};
 }
 use integers;
@@ -995,9 +1046,9 @@ use integers;
 macro_rules! products_in {
     (#[$features:meta] $simd:ident) => {
         impl Products for $simd {
-            type Levels = RowProduct;
+            type Levels = Product;
 
-            fn iq2_xxs(&self) -> RowProduct {
+            fn iq2_xxs(&self) -> Product {
                 integers!(
                     #[$features]
                     $simd,
@@ -1005,7 +1056,7 @@ macro_rules! products_in {
                 )
             }
 
-            fn iq2_xs(&self) -> RowProduct {
+            fn iq2_xs(&self) -> Product {
                 integers!(
                     #[$features]
                     $simd,
@@ -1013,7 +1064,7 @@ macro_rules! products_in {
                 )
             }
 
-            fn iq1_m(&self) -> RowProduct {
+            fn iq1_m(&self) -> Product {
                 integers!(
                     #[$features]
                     $simd,
@@ -1021,7 +1072,7 @@ macro_rules! products_in {
                 )
             }
 
-            fn q4_k(&self) -> RowProduct {
+            fn q4_k(&self) -> Product {
                 integers!(
                     #[$features]
                     $simd,
@@ -1029,7 +1080,7 @@ macro_rules! products_in {
                 )
             }
 
-            fn q5_k(&self) -> RowProduct {
+            fn q5_k(&self) -> Product {
                 integers!(
                     #[$features]
                     $simd,
@@ -1037,7 +1088,7 @@ macro_rules! products_in {
                 )
             }
 
-            fn q6_k(&self) -> RowProduct {
+            fn q6_k(&self) -> Product {
                 integers!(
                     #[$features]
                     $simd,
@@ -1045,7 +1096,7 @@ macro_rules! products_in {
                 )
             }
 
-            fn mxfp4(&self) -> RowProduct {
+            fn mxfp4(&self) -> Product {
                 integers!(
                     #[$features]
                     $simd,
@@ -1053,7 +1104,7 @@ macro_rules! products_in {
                 )
             }
 
-            fn iq3_xxs(&self) -> RowProduct {
+            fn iq3_xxs(&self) -> Product {
                 integers!(
                     #[$features]
                     $simd,
@@ -1061,7 +1112,7 @@ macro_rules! products_in {
                 )
             }
 
-            fn iq1_s(&self) -> RowProduct {
+            fn iq1_s(&self) -> Product {
                 integers!(
                     #[$features]
                     $simd,
@@ -1069,7 +1120,7 @@ macro_rules! products_in {
                 )
             }
 
-            fn iq3_s(&self) -> RowProduct {
+            fn iq3_s(&self) -> Product {
                 integers!(
                     #[$features]
                     $simd,
@@ -1077,7 +1128,7 @@ macro_rules! products_in {
                 )
             }
 
-            fn iq2_s(&self) -> RowProduct {
+            fn iq2_s(&self) -> Product {
                 integers!(
                     #[$features]
                     $simd,
@@ -1085,12 +1136,20 @@ macro_rules! products_in {
                 )
             }
 
-            fn q8_0(&self) -> RowProduct {
-                RowProduct::Floats
+            fn q8_0(&self) -> Product {
+                integers!(
+                    #[$features]
+                    $simd,
+                    q8_0
+                )
             }
 
-            fn iq4_nl(&self) -> RowProduct {
-                RowProduct::Floats
+            fn iq4_nl(&self) -> Product {
+                integers!(
+                    #[$features]
+                    $simd,
+                    iq4_nl
+                )
             }
         }
     };

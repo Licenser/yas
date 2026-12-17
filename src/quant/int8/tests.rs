@@ -1,4 +1,4 @@
-use super::{BLOCK, GROUP, Q8Token, RowProduct, native::Native, product, quantized};
+use super::{BLOCK, GROUP, Q8Token, native::Native, product, product_on, quantized};
 use crate::gguf::GgmlType;
 use crate::quant::dequantize;
 use half::f16;
@@ -7,7 +7,7 @@ use proptest::prelude::*;
 use std::ops::Range;
 
 /// The kinds with an integer product.
-const KINDS: [GgmlType; 11] = [
+const KINDS: [GgmlType; 13] = [
     GgmlType::IQ2_XXS,
     GgmlType::IQ2_XS,
     GgmlType::IQ1_M,
@@ -19,6 +19,8 @@ const KINDS: [GgmlType; 11] = [
     GgmlType::Q6_K,
     GgmlType::Q4_K,
     GgmlType::Q5_K,
+    GgmlType::Q8_0,
+    GgmlType::IQ4_NL,
 ];
 
 /// Activations spread over magnitudes, in `blocks` whole blocks.
@@ -147,7 +149,7 @@ proptest! {
         let mut got = vec![f32::NAN; tokens.len()];
         product(kind).unwrap()(&row, &tokens, &mut got);
         let mut want = vec![f32::NAN; tokens.len()];
-        RowProduct::of(&Native, kind).unwrap()(&row, &tokens, &mut want);
+        product_on(&Native, kind).unwrap()(&row, &tokens, &mut want);
         prop_assert_eq!(got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
     }
 
@@ -156,7 +158,7 @@ proptest! {
     fn single_tokens_are_the_scalar_products((kind, row, tokens) in case(1..2)) {
         let (mut got, mut want) = ([f32::NAN], [f32::NAN]);
         product(kind).unwrap()(&row, &tokens, &mut got);
-        RowProduct::of(&Native, kind).unwrap()(&row, &tokens, &mut want);
+        product_on(&Native, kind).unwrap()(&row, &tokens, &mut want);
         prop_assert_eq!(got[0].to_bits(), want[0].to_bits());
     }
 
@@ -184,7 +186,7 @@ fn tokens_are_whole_blocks() {
 
 #[test]
 fn kinds_without_an_integer_product_have_none() {
-    for kind in [GgmlType::F32, GgmlType::Q8_0, GgmlType::IQ4_NL] {
+    for kind in [GgmlType::F32, GgmlType::F16, GgmlType::BF16] {
         assert!(product(kind).is_none(), "{kind}");
     }
 }

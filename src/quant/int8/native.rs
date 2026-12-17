@@ -1,6 +1,6 @@
 //! The operations of the integer products in scalar arithmetic, for any CPU.
 
-use super::{Q8Token, RowProduct, SUB, Signs, Simd, integers, products_in};
+use super::{Product, Q8Token, SUB, Signs, Simd, integers, products_in};
 use crate::backend::Products;
 use half::f16;
 

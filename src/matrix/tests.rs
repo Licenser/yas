@@ -81,9 +81,9 @@ fn product() -> impl Strategy<Value = (GgmlType, usize, usize, Vec<u8>, Vec<f32>
     })
 }
 
-/// [`product`] for a kind with an integer product, its bytes any.
-fn integer_product() -> impl Strategy<Value = (GgmlType, usize, usize, Vec<u8>, Vec<f32>)> {
-    let kind = prop_oneof![
+/// A kind with an integer product.
+fn integer_kind() -> impl Strategy<Value = GgmlType> {
+    prop_oneof![
         Just(GgmlType::IQ2_XXS),
         Just(GgmlType::IQ2_XS),
         Just(GgmlType::IQ1_M),
@@ -95,13 +95,21 @@ fn integer_product() -> impl Strategy<Value = (GgmlType, usize, usize, Vec<u8>, 
         Just(GgmlType::Q6_K),
         Just(GgmlType::Q4_K),
         Just(GgmlType::Q5_K),
-    ];
-    (kind, 1_usize..6, 1_usize..3, 1_usize..4).prop_flat_map(|(kind, rows, blocks, tokens)| {
-        let cols = blocks * BLOCK;
-        let size = rows * cols / kind.layout().unwrap().block * kind.layout().unwrap().bytes;
-        (vec(any::<u8>(), size), vec(-2.0_f32..2.0, tokens * cols))
-            .prop_map(move |(bytes, x)| (kind, rows, cols, bytes, x))
-    })
+        Just(GgmlType::Q8_0),
+        Just(GgmlType::IQ4_NL),
+    ]
+}
+
+/// [`product`] for a kind with an integer product, its bytes any.
+fn integer_product() -> impl Strategy<Value = (GgmlType, usize, usize, Vec<u8>, Vec<f32>)> {
+    (integer_kind(), 1_usize..6, 1_usize..3, 1_usize..4).prop_flat_map(
+        |(kind, rows, blocks, tokens)| {
+            let cols = blocks * BLOCK;
+            let size = rows * cols / kind.layout().unwrap().block * kind.layout().unwrap().bytes;
+            (vec(any::<u8>(), size), vec(-2.0_f32..2.0, tokens * cols))
+                .prop_map(move |(bytes, x)| (kind, rows, cols, bytes, x))
+        },
+    )
 }
 
 /// A value's bits, every NaN alike: which NaN an operation gives is unspecified.
@@ -195,7 +203,7 @@ proptest! {
     #[test]
     fn integer_rows_multiply_quantized_tokens(
         (kind, rows, blocks, bytes, x) in (
-            prop_oneof![Just(GgmlType::IQ2_XXS), Just(GgmlType::IQ2_XS), Just(GgmlType::IQ1_M), Just(GgmlType::MXFP4), Just(GgmlType::IQ3_XXS), Just(GgmlType::IQ1_S), Just(GgmlType::IQ3_S), Just(GgmlType::IQ2_S), Just(GgmlType::Q6_K), Just(GgmlType::Q4_K), Just(GgmlType::Q5_K)],
+            integer_kind(),
             1_usize..5,
             1_usize..3,
             1_usize..4,
