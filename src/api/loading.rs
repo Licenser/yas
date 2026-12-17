@@ -57,7 +57,7 @@ impl From<Snapshot> for Shown {
     fn from(snapshot: Snapshot) -> Self {
         Self {
             phase: snapshot.phase,
-            step: step(snapshot.phase),
+            step: snapshot.phase.words(),
             memory: placed(snapshot.memory),
             gpus: placed(snapshot.gpus),
         }
@@ -79,17 +79,6 @@ fn placed(tally: Tally) -> Option<Placed> {
             HumanBytes(total as u64)
         ),
     })
-}
-
-/// What the load is doing in `phase`.
-fn step(phase: Phase) -> &'static str {
-    match phase {
-        Phase::Opening => "opening the model",
-        Phase::Reading => "reading the weights",
-        Phase::Locking => "locking the weights in memory",
-        Phase::Ready => "ready",
-        Phase::Failed => "failed",
-    }
 }
 
 #[cfg(test)]

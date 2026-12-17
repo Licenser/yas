@@ -27,6 +27,18 @@ impl Phase {
         Self::Ready,
         Self::Failed,
     ];
+
+    /// What the load is doing, as the console and the page say it.
+    #[must_use]
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::Opening => "opening the model",
+            Self::Reading => "reading the weights",
+            Self::Locking => "locking the weights in memory",
+            Self::Ready => "ready",
+            Self::Failed => "failed",
+        }
+    }
 }
 
 /// Bytes done of a total.

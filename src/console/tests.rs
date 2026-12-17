@@ -1,4 +1,4 @@
-use super::{Console, words};
+use super::Console;
 use crate::gpu::Bytes;
 use crate::progress::{Phase, Snapshot, Tally};
 use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget};
@@ -68,7 +68,7 @@ proptest! {
             bars.show(snapshot);
             prop_assert_eq!(drawn(bars.memory.bar.as_ref()), shown(snapshot.memory));
             prop_assert_eq!(drawn(bars.gpus.bar.as_ref()), shown(snapshot.gpus));
-            prop_assert_eq!(bars.step.message(), words(snapshot.phase));
+            prop_assert_eq!(bars.step.message(), snapshot.phase.words());
         }
     }
 }

@@ -1,7 +1,7 @@
 //! Standard error as the server's console: the log, and below it the bars of a model's load.
 
 use crate::gpu::Bytes;
-use crate::progress::{Phase, Snapshot, Tally};
+use crate::progress::{Snapshot, Tally};
 use indicatif::{MultiProgress, ProgressBar, ProgressFinish, ProgressStyle};
 use std::io::{self, Write};
 use tracing_subscriber::fmt::MakeWriter;
@@ -67,7 +67,7 @@ pub struct LoadBars {
 impl LoadBars {
     /// Draws the load as `snapshot` has it.
     pub fn show(&mut self, snapshot: Snapshot) {
-        self.step.set_message(words(snapshot.phase));
+        self.step.set_message(snapshot.phase.words());
         self.step.tick();
         let (console, step) = (&self.console, &self.step);
         // Memory's bar sits right below the top line, whichever side's total shows first.
@@ -114,17 +114,6 @@ fn style(template: &str) -> ProgressStyle {
 /// `bytes` as a bar counts them.
 fn count(bytes: Bytes) -> u64 {
     bytes.0 as u64
-}
-
-/// What the load is doing in `phase`.
-fn words(phase: Phase) -> &'static str {
-    match phase {
-        Phase::Opening => "opening the GPUs",
-        Phase::Reading => "reading the weights",
-        Phase::Locking => "locking the weights in memory",
-        Phase::Ready => "ready",
-        Phase::Failed => "failed",
-    }
 }
 
 #[cfg(test)]
