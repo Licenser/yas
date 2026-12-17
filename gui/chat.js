@@ -1,5 +1,6 @@
 // The chat: sends the conversation and shows each answer as the server writes it.
 import { html } from "./charts.js";
+import { copyButton } from "./copy.js";
 import { loaded } from "./loading.js";
 import { KEY, Refused, Server } from "./server.js";
 
@@ -142,6 +143,15 @@ function figures(usage, timings, finish) {
   return parts;
 }
 
+// Puts a button on each code block of the answer in `text` that copies it.
+function copyable(text) {
+  for (const code of text.querySelectorAll("pre")) {
+    const box = html("div", "code");
+    code.replaceWith(box);
+    box.append(code, copyButton("this code", () => code.textContent.trimEnd()));
+  }
+}
+
 function grow() {
   entry.style.height = "auto";
   entry.style.height = `${entry.scrollHeight}px`;
@@ -194,7 +204,11 @@ async function ask() {
 
   if (answer.content) {
     talk.push({ role: "assistant", content: answer.content });
-    following(() => answered.meta.replaceChildren(...figures(usage, timings, finish)));
+    const whole = copyButton("this answer", () => answer.content);
+    following(() => {
+      copyable(answered.text);
+      answered.meta.replaceChildren(...figures(usage, timings, finish), whole);
+    });
   } else {
     // An unanswered message goes back to the entry, so the conversation holds what was answered.
     talk.pop();

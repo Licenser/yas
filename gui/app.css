@@ -430,6 +430,7 @@ select {
 .message__meta {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 2px 20px;
   margin-top: 14px;
   color: var(--ink-2);
@@ -438,6 +439,18 @@ select {
 
 .message__meta:empty {
   display: none;
+}
+
+.copy {
+  --cut: 6px;
+  height: 26px;
+  padding: 0 12px;
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
+.copy:hover {
+  color: var(--ink);
 }
 
 .figure__value {
@@ -662,6 +675,17 @@ select {
 .answer pre code {
   padding: 0;
   background: none;
+}
+
+/* A code block with its button, which stays in its corner when the code is scrolled. */
+.code {
+  position: relative;
+}
+
+.code .copy {
+  position: absolute;
+  top: 8px;
+  right: 8px;
 }
 
 .answer blockquote {
