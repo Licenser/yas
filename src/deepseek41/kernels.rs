@@ -5,7 +5,7 @@ mod tests;
 
 use crate::backend::{AttendWide, DeepSeek, IndexWide};
 use crate::deepseek41::config::Config;
-use crate::gpu::{Buffer, Gpu, GpuError, Tokens};
+use crate::gpu::{self, Buffer, Gpu, GpuError, Tokens};
 use crate::index::{IndexHeads, IndexKernels, Seen};
 use crate::rows::{RowKernels, THREADS, int, spread};
 use crate::tokens::Position;
@@ -273,6 +273,11 @@ fn per_token(tokens: usize) -> LaunchConfig {
     }
 }
 
+/// Whether `count` heads `dim` wide are whole blocks of `attend_tiles`.
+fn tiled(count: usize, dim: usize) -> bool {
+    dim == TILE_DIMS && count.is_multiple_of(TILE_HEADS)
+}
+
 impl<'g> Kernels<'g> {
     /// The kernels for the sizes of `config`, loaded onto `gpu`.
     ///
@@ -295,7 +300,24 @@ impl<'g> Kernels<'g> {
             format_args!("index keys {keys} wide"),
         )?;
         RowKernels::routes(config.moe.experts, config.moe.used)?;
-        Self::new(gpu)
+        let kernels = Self::new(gpu)?;
+        gpu::tell_general(kernels.general(config));
+        Ok(kernels)
+    }
+
+    /// Names the attention and the index of `config` where the GPU's tiles take other sizes.
+    pub(crate) fn general(&self, config: &Config) -> Vec<String> {
+        let (heads, groups) = (&config.attention, config.attention.out_groups);
+        let keys = config.indexer.head_dim;
+        let attend = matches!(self.attend_wide, AttendWide::Tiles { .. })
+            && !(tiled(heads.heads, heads.head_dim) && groups <= MOST_GROUPS);
+        let index = matches!(self.index_wide, IndexWide::Tiles { .. }) && keys != INDEX_TILE_DIMS;
+        let attend = attend.then(|| {
+            let (count, dim) = (heads.heads, heads.head_dim);
+            format!("attention of {count} heads {dim} wide in {groups} groups")
+        });
+        let index = index.then(|| format!("scores of index keys {keys} wide"));
+        attend.into_iter().chain(index).collect()
     }
 
     /// The kernels, loaded onto `gpu`; each launch checks the sizes it is given.
@@ -846,9 +868,7 @@ impl<'g> Kernels<'g> {
 
     /// Whether `attend_tiles` takes heads of `heads`, and so reads the compressed rows in f16.
     pub(crate) fn in_tiles(&self, heads: Heads) -> bool {
-        matches!(self.attend_wide, AttendWide::Tiles { .. })
-            && heads.dim == TILE_DIMS
-            && heads.count.is_multiple_of(TILE_HEADS)
+        matches!(self.attend_wide, AttendWide::Tiles { .. }) && tiled(heads.count, heads.dim)
     }
 
     /// The keys a block of `attend_tiles` takes of a token's: parts of [`PART_KEYS`] when all of

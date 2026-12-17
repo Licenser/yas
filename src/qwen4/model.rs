@@ -6,7 +6,9 @@ use crate::experts::placement::{Cut, placement, plan_dense, plan_experts};
 use crate::experts::profile::Profile;
 use crate::experts::{self, ExpertId};
 use crate::gguf::Gguf;
-use crate::gpu::{Arena, Buffer, Bytes, Gpu, GpuError, GpuMatrix, Graph, Tokens, int8_row_bytes};
+use crate::gpu::{
+    self, Arena, Buffer, Bytes, Gpu, GpuError, GpuMatrix, Graph, Tokens, int8_row_bytes,
+};
 use crate::index::{IndexHeads, MOST_SCORES, Seen};
 use crate::matrix::Matrix;
 use crate::ngram::{Before, HashTables, Lookback, NgramHash, NgramRules};
@@ -48,6 +50,13 @@ struct Hyper<'a> {
     norm: Buffer<f32>,
     down: Weights<'a>,
     up: Weights<'a>,
+}
+
+impl Hyper<'_> {
+    /// The down and up projections in `gpu`'s memory, if they lie there.
+    fn matrices_on(&self, gpu: &Gpu) -> Option<[&GpuMatrix; 2]> {
+        Some([self.down.matrix_on(gpu)?, self.up.matrix_on(gpu)?])
+    }
 }
 
 /// A layer's token mixer.
@@ -438,6 +447,7 @@ impl<'a> Model<'a> {
         model.place(gguf, &experts, profile)?;
         model.rows = Bytes(gpu.free()?.0.saturating_sub(RESERVE.0));
         model.context = (model.config).context_within(model.rows, model.next.is_some());
+        gpu::tell_general(model.general());
         settings::tell_unread(gguf.metadata());
         if model.config.unused > 0 {
             let layers = model.config.unused;
@@ -712,6 +722,33 @@ impl<'a> Model<'a> {
             tracing::info!("{on} of {all} experts on the GPU, the rest in memory");
         }
         Ok(())
+    }
+
+    /// Names a single token's reads, routes and writes that no tuned kernel fits.
+    fn general(&self) -> Vec<String> {
+        let (gpu, k, config) = (self.gpu, &self.kernels, &self.config);
+        let (dim, copies) = (config.dim, config.hyper.copies);
+        let read = |hyper: &Hyper| k.general_read(hyper.matrices_on(gpu)?, dim, copies);
+        let mut parts = vec![read(&self.head)];
+        parts.extend(self.next.iter().map(|next| read(&next.head)));
+        let next = self.next.iter().map(|next| &next.layer);
+        for layer in self.layers.iter().chain(next) {
+            let (Mix::Delta { out, .. } | Mix::Attention(Attention { out, .. })) = &layer.mix;
+            let write = (out.matrix_on(gpu)).and_then(|out| k.general_write(out, copies));
+            let route = match &layer.moe.routed {
+                Routed::Held(held) => (layer.before_moe.matrices_on(gpu))
+                    .zip(held.router.matrix_on(gpu))
+                    .and_then(|(read, router)| k.general_route(read, router, copies, held.used)),
+                Routed::Parted(_) => None,
+            };
+            parts.extend([
+                read(&layer.before_mix),
+                read(&layer.before_moe),
+                write,
+                route,
+            ]);
+        }
+        parts.into_iter().flatten().collect()
     }
 
     /// The experts of each trunk layer that has some in memory.

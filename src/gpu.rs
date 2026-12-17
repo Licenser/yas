@@ -28,7 +28,7 @@ use cudarc::driver::{
 use half::f16;
 use rayon::prelude::*;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CStr;
 use std::fmt;
 use std::marker::PhantomData;
@@ -242,6 +242,15 @@ impl GpuError {
     /// [`GpuError::Shape`] of `sizes`, unless a kernel `takes` them.
     pub(crate) fn unless(takes: bool, sizes: impl fmt::Display) -> Result<(), Self> {
         (takes.then_some(())).ok_or_else(|| Self::Shape(sizes.to_string()))
+    }
+}
+
+/// Says in the log which `parts` of a model run in general kernels, as no tuned one fits them.
+pub(crate) fn tell_general(parts: impl IntoIterator<Item = String>) {
+    let parts: BTreeSet<String> = parts.into_iter().collect();
+    if !parts.is_empty() {
+        let parts = Vec::from_iter(parts).join(", ");
+        tracing::info!("general kernels run what no tuned one fits: {parts}");
     }
 }
 
@@ -1135,6 +1144,14 @@ impl Gpu {
     fn int8_for(&self, kind: WeightType, cols: usize) -> Option<&Int8<Kernel>> {
         let levels = self.levels_of(kind).filter(|_| cols.is_multiple_of(128));
         levels.map(|levels| &levels.int8)
+    }
+
+    /// Names the products of `matrix` where it holds int8 levels and the int8 kernels take other
+    /// widths.
+    pub(crate) fn general_products(&self, matrix: &GpuMatrix) -> Option<String> {
+        let (kind, cols) = (matrix.kind, matrix.cols());
+        let general = self.levels_of(kind).is_some() && self.int8_for(kind, cols).is_none();
+        general.then(|| format!("products of {kind:?} rows {cols} wide"))
     }
 
     /// Whether the GPU multiplies tokens with a matrix of `kind` with `cols` columns in int8.

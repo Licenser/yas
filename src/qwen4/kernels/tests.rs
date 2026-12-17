@@ -432,6 +432,9 @@ fn a_persistent_read_takes_the_shapes_it_has_kernels_for() {
     assert!(KERNELS.reads_persistent(&down, &up, 2048, 4));
     let q4_up = drawn(GgmlType::Q4_K, 8192, 256, 3);
     assert!(!KERNELS.reads_persistent(&down, &q4_up, 2048, 4));
+    let named = |up| KERNELS.general_read([&down, up], 2048, 4);
+    assert_eq!(named(&up), None);
+    assert!(named(&q4_up).unwrap().contains("[Q8_0, Q4_K]"));
     assert!(!KERNELS.reads_persistent(&q8(258, 4096, 4), &q8(4096, 256, 5), 2048, 2));
     assert!(!KERNELS.reads_persistent(&q8(132, 8192, 6), &q8(8192, 128, 7), 2048, 4));
 }

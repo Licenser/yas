@@ -4,7 +4,7 @@
 mod tests;
 
 use crate::backend::Qwen4;
-use crate::gpu::{Buffer, Gpu, GpuError, GpuMatrix, int8_row_bytes};
+use crate::gpu::{self, Buffer, Gpu, GpuError, GpuMatrix, int8_row_bytes};
 use crate::index::IndexKernels;
 use crate::quant::WeightType;
 use crate::qwen4::config::Config;
@@ -254,6 +254,9 @@ impl<'g> Kernels<'g> {
             format_args!("a convolution over {held} earlier rows"),
         )?;
         RowKernels::routes(config.moe.experts, config.moe.used)?;
+        let ratio = indexer.ratio;
+        let alone = (!Self::masks(ratio)).then(|| format!("attention over blocks of {ratio} rows"));
+        gpu::tell_general(alone);
         Self::new(gpu)
     }
 
@@ -531,6 +534,20 @@ impl<'g> Kernels<'g> {
             && persistent_blocks(down.rows(), dim, copies) <= self.gpu.multiprocessors() as usize
     }
 
+    /// Names a single token's read of `copies` streams of `dim` values through `down` and `up`
+    /// where [`Kernels::reads_persistent`] refuses it.
+    pub(crate) fn general_read(
+        &self,
+        [down, up]: [&GpuMatrix; 2],
+        dim: usize,
+        copies: usize,
+    ) -> Option<String> {
+        (!self.reads_persistent(down, up, dim, copies)).then(|| {
+            let (kinds, rank) = ([down.kind(), up.kind()], up.cols());
+            format!("reads of {copies} streams {dim} wide through {kinds:?} matrices {rank} wide")
+        })
+    }
+
     /// The persistent read's kernel for `shape` and `tokens`, where it has one.
     fn persistent_read(&self, shape: ReadShape, tokens: usize) -> Option<&CudaFunction> {
         (shape == READ_SHAPE).then_some(if tokens == 1 {
@@ -657,6 +674,21 @@ impl<'g> Kernels<'g> {
             && self.routed_read(shape).is_some()
     }
 
+    /// Names the route of `used` picks by `router` where [`Kernels::routes_in_read`] refuses it in
+    /// a read of `copies` streams through `down` and `up` that is persistent.
+    pub(crate) fn general_route(
+        &self,
+        [down, up]: [&GpuMatrix; 2],
+        router: &GpuMatrix,
+        copies: usize,
+        used: usize,
+    ) -> Option<String> {
+        let (dim, experts, kind) = (router.cols(), router.rows(), router.kind());
+        let apart = self.reads_persistent(down, up, dim, copies)
+            && !self.routes_in_read(down, up, router, dim, copies, used);
+        apart.then(|| format!("routes to {used} of {experts} experts by {kind:?}"))
+    }
+
     /// The routed read's kernel for `shape`, where it has one.
     fn routed_read(&self, shape: RouteShape) -> Option<&CudaFunction> {
         (shape == ROUTE_SHAPE).then_some(&self.functions.hyper_read_routed_4_2048_256_256_8)
@@ -770,6 +802,13 @@ impl<'g> Kernels<'g> {
     #[must_use]
     pub fn writes_out(&self, out: &GpuMatrix, copies: usize) -> bool {
         self.write_out(out.kind()).is_some() && self.gpu.takes_int8(out, 1) && copies <= MOST_COPIES
+    }
+
+    /// Names a single token's products with `out` added to `copies` streams where
+    /// [`Kernels::writes_out`] refuses them.
+    pub(crate) fn general_write(&self, out: &GpuMatrix, copies: usize) -> Option<String> {
+        let kind = out.kind();
+        (!self.writes_out(out, copies)).then(|| format!("writes to the streams through {kind:?}"))
     }
 
     /// The kernel that reads an out projection of `kind`, where it has one.

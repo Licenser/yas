@@ -6,7 +6,7 @@
 mod tests;
 
 use crate::backend::DeltaMany;
-use crate::gpu::{Buffer, Bytes, Gpu, GpuError};
+use crate::gpu::{self, Buffer, Bytes, Gpu, GpuError};
 use cudarc::driver::{CudaFunction, CudaSlice, LaunchConfig, PushKernelArg};
 use half::f16;
 use std::mem;
@@ -161,7 +161,12 @@ impl<'g> Delta<'g> {
         let scans = gpu.backend().delta().load(|entry| gpu.function(entry))?;
         let heads = sizes.key_heads > 0 && sizes.value_heads.is_multiple_of(sizes.key_heads);
         let (scan, many) = match (sizes.head_dim, sizes.taps) {
-            (NARROW, TAPS) if heads => (scans.delta_scan_16, DeltaMany::Steps),
+            (NARROW, TAPS) if heads => {
+                let chunks = matches!(gpu.backend().delta_many(), DeltaMany::Chunks { .. });
+                let steps = chunks.then(|| format!("a delta net of heads {NARROW} wide"));
+                gpu::tell_general(steps);
+                (scans.delta_scan_16, DeltaMany::Steps)
+            }
             (WIDE, TAPS) if heads => (scans.delta_scan_128, gpu.backend().delta_many()),
             _ => return Err(GpuError::Shape(format!("a delta net of {sizes:?}"))),
         };

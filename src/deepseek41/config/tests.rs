@@ -1,4 +1,5 @@
 use super::{Attention, Candidates, Config, ConfigError, Indexer};
+use crate::backend::{AttendWide, IndexWide};
 use crate::deepseek41::kernels::Kernels;
 use crate::gguf::{Metadata, Value};
 use crate::gpu::{Gpu, GpuError};
@@ -448,6 +449,31 @@ fn unsupported_settings_are_refused() {
         Config::from_metadata(&flash(&[("embedding_length", Some(Value::Bool(true)))])),
         Err(ConfigError::Metadata(_))
     ));
+}
+
+/// The sizes its tiles are made for run in them, and others are named where the GPU has tiles.
+#[test]
+fn sizes_without_a_tuned_kernel_are_named() {
+    for ordinal in Gpu::roomiest_of_each_architecture().unwrap() {
+        let gpu = Gpu::new(ordinal).unwrap();
+        let general = |changes: &[(&str, Option<Value>)]| {
+            let config = Config::from_metadata(&flash(changes)).unwrap();
+            let kernels = Kernels::for_model(&gpu, &config).unwrap();
+            kernels.general(&config)
+        };
+        let width = |name, width| (name, Some(Value::U32(width)));
+        let others = general(&[
+            width("attention.key_length", 256),
+            width("attention.value_length", 256),
+            width("attention.indexer.key_length", 64),
+        ]);
+        assert_eq!(general(&[]), [""; 0]);
+        let backend = gpu.backend();
+        let tiles = matches!(backend.attend_wide(), AttendWide::Tiles { .. });
+        let index = matches!(backend.index_wide(), IndexWide::Tiles { .. });
+        let named = |part: &str| others.iter().any(|other| other.contains(part));
+        assert_eq!((named("256 wide"), named("64 wide")), (tiles, index));
+    }
 }
 
 /// The kernels take the model's sizes, and name those that none of them takes as they are made.

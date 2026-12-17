@@ -6,7 +6,7 @@ mod stream;
 mod tests;
 
 use crate::gguf::Gguf;
-use crate::gpu::{Bytes, Gpu, GpuError, GpuMatrix, Pinned};
+use crate::gpu::{self, Bytes, Gpu, GpuError, GpuMatrix, Pinned};
 use crate::matrix::{Matrix, Region};
 use crate::progress::{LoadProgress, Phase};
 use crate::weights::Weights;
@@ -140,6 +140,10 @@ impl<'a> Plan<'a> {
     ///
     /// [`ReadError`] when a matrix cannot be read from the model's files to its place.
     pub fn read<'p>(self, reading: impl Into<Reading<'p>>) -> Result<Placed<'a>, ReadError> {
+        gpu::tell_general(self.slots.iter().filter_map(|slot| match slot {
+            Slot::Gpu(gpu, _, copy) => gpu.general_products(copy),
+            Slot::Memory(_) => None,
+        }));
         self.read_with(Sizes::LOAD, reading.into())
     }
 
