@@ -1055,8 +1055,9 @@ fn cached_experts_run_together_on_their_cache_gpu_before_the_host() {
         grouped_layer(7, GgmlType::Q8_0),
         grouped_layer(7, GgmlType::Q8_0),
     );
+    moe.keep_caches(&[kernels]);
     for (id, from) in [(0, 1), (2, 3)] {
-        moe.cache(ExpertId(id), on_gpu(&moe, from), Arc::clone(&kernels));
+        moe.cache(&GPU, ExpertId(id), on_gpu(&moe, from));
         let [gate, up, down] = on_gpu(&want, from);
         want.experts[id] = Expert::new(gate, up, down, 0.0);
     }
@@ -1084,6 +1085,7 @@ fn a_single_tokens_cached_experts_together_give_the_sums_of_each_alone() {
     let mut rng = StdRng::seed_from_u64(21);
     let kernels = Arc::new(Kernels::new(&GPU).unwrap());
     let mut moe = grouped_layer(23, GgmlType::IQ1_M);
+    moe.keep_caches(&[kernels]);
     // Each cached copy holds another expert's matrices, so the sums show which copy ran.
     for (id, from) in [(0, 1), (2, 3), (5, 4)] {
         let expert = &moe.experts[from];
@@ -1092,18 +1094,19 @@ fn a_single_tokens_cached_experts_together_give_the_sums_of_each_alone() {
         for weights in &mut weights {
             onto(weights, &GPU);
         }
-        moe.cache(ExpertId(id), weights, Arc::clone(&kernels));
+        moe.cache(&GPU, ExpertId(id), weights);
     }
     let picks = token_picks(&[(0, 0.7), (2, 0.4), (5, 1.1)]);
     let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
-    let cached = |id: ExpertId| &moe.cached[id.0].as_ref().unwrap().expert;
+    let gpus = &*moe.cache_gpus();
+    let cached = |id: ExpertId| gpus[0].copies.get(id).unwrap();
     assert!(
         together_on(&GPU, &groups, cached),
         "the copies run together"
     );
     let dim = moe.router.project.cols();
     let x: Vec<f32> = (0..dim).map(|_| rng.random_range(-1.0..1.0)).collect();
-    let queued = moe.queue_cached(&groups, &x, &|_| 0).unwrap();
+    let queued = (moe.queue_cached(gpus, &groups, &x, &|_| 0)).unwrap();
     assert_eq!(queued.len(), 1, "one cache GPU");
     let mut alone = GPU.zeros(dim).unwrap();
     (moe.each_on_gpu(
@@ -1128,6 +1131,7 @@ fn a_chunks_cached_experts_run_in_grouped_launches() {
     let mut rng = StdRng::seed_from_u64(22);
     let kernels = Arc::new(Kernels::new(&GPU).unwrap());
     let mut moe = grouped_layer(24, GgmlType::IQ1_M);
+    moe.keep_caches(std::slice::from_ref(&kernels));
     // Each cached copy holds another expert's matrices, so the sums show which copy ran.
     for (id, from) in [(0, 1), (2, 3), (5, 4)] {
         let expert = &moe.experts[from];
@@ -1136,7 +1140,7 @@ fn a_chunks_cached_experts_run_in_grouped_launches() {
         for weights in &mut weights {
             onto(weights, &GPU);
         }
-        moe.cache(ExpertId(id), weights, Arc::clone(&kernels));
+        moe.cache(&GPU, ExpertId(id), weights);
     }
     let picks: Vec<Pick> = [(0, 2, 0.7), (2, 1, 0.4), (2, 3, 0.9), (5, 0, 1.1)]
         .into_iter()
@@ -1148,10 +1152,11 @@ fn a_chunks_cached_experts_run_in_grouped_launches() {
     let x: Vec<f32> = (0..tokens * dim)
         .map(|_| rng.random_range(-1.0..1.0))
         .collect();
-    let queued = moe.queue_cached(&groups, &x, &|token| token).unwrap();
+    let gpus = &*moe.cache_gpus();
+    let queued = (moe.queue_cached(gpus, &groups, &x, &|token| token)).unwrap();
     assert_eq!(queued.len(), 1, "one cache GPU");
     assert_eq!(queued[0].tokens, [0, 1, 2, 3], "a row for each token");
-    let cached = |id: ExpertId| &moe.cached[id.0].as_ref().unwrap().expert;
+    let cached = |id: ExpertId| gpus[0].copies.get(id).unwrap();
     let mut grouped = GPU.zeros(tokens * dim).unwrap();
     let x = GPU.upload(&x).unwrap();
     (moe.grouped_on_gpu(

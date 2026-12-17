@@ -22,7 +22,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard};
 use std::thread;
 use std::{io, mem, ptr};
 
@@ -209,8 +209,8 @@ pub struct Moe<'a> {
     /// memory; [`NOWHERE`] for one that only a kept copy holds.
     homes: Vec<AtomicUsize>,
     shared: Expert<'a>,
-    /// Copies of experts on a cache GPU, which run there when the main GPU holds none.
-    cached: Vec<Option<Cached<'a>>>,
+    /// Each cache GPU's copies of experts, which run there when no GPU before it holds one.
+    caches: RwLock<Vec<Cache<'a>>>,
     /// Each expert's picks since they were last taken.
     picked: Vec<AtomicU32>,
     /// Each expert's picks taken so far.
@@ -226,11 +226,16 @@ struct Queued<'k, 'a> {
     sums: Buffer<f32>,
 }
 
-/// An expert's copy on a cache GPU, and the kernels it runs with there.
+/// A cache GPU's copies of a layer's experts, and the kernels they run with there.
 #[derive(Debug)]
-struct Cached<'a> {
-    expert: Expert<'a>,
+struct Cache<'a> {
     kernels: Arc<Kernels<'a>>,
+    copies: Prefetched<'a>,
+}
+
+/// The first of `caches` with a copy of expert `id`.
+fn cache_of<'c, 'a>(caches: &'c [Cache<'a>], id: ExpertId) -> Option<&'c Cache<'a>> {
+    caches.iter().find(|cache| cache.copies.holds(id))
 }
 
 impl<'a> Router<'a> {
@@ -1164,7 +1169,7 @@ impl<'a> Moe<'a> {
         );
         Self {
             router,
-            cached: experts.iter().map(|_| None).collect(),
+            caches: RwLock::default(),
             picked: experts.iter().map(|_| AtomicU32::new(0)).collect(),
             taken: experts.iter().map(|_| AtomicU64::new(0)).collect(),
             homes: (0..experts.len()).map(AtomicUsize::new).collect(),
@@ -1213,7 +1218,11 @@ impl<'a> Moe<'a> {
     /// The cache GPU that keeps a copy of expert `id`, when one does.
     #[must_use]
     pub fn cached_on(&self, id: ExpertId) -> Option<&'a Gpu> {
-        self.cached[id.0].as_ref().map(|cached| cached.kernels.gpu)
+        cache_of(&self.cache_gpus(), id).map(|cache| cache.kernels.gpu)
+    }
+
+    fn cache_gpus(&self) -> RwLockReadGuard<'_, Vec<Cache<'a>>> {
+        self.caches.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Every token's picks of `routes`, as [`picks`] lists them, each expert's counted: a step's as
@@ -1270,12 +1279,31 @@ impl<'a> Moe<'a> {
         }
     }
 
-    /// Keeps a copy of expert `id` on the cache GPU of `kernels`, `weights` its gate, up and down
-    /// there.
-    pub fn cache(&mut self, id: ExpertId, weights: [Weights<'a>; 3], kernels: Arc<Kernels<'a>>) {
+    /// Takes the GPUs of `kernels` as cache GPUs, in their order, without copies yet.
+    pub fn keep_caches(&mut self, kernels: &[Arc<Kernels<'a>>]) {
+        let cache = |kernels: &Arc<Kernels<'a>>| Cache {
+            kernels: Arc::clone(kernels),
+            copies: Prefetched::none(self.experts.len()),
+        };
+        self.caches = RwLock::new(kernels.iter().map(cache).collect());
+    }
+
+    /// Keeps a copy of expert `id` on the cache GPU `gpu`, `weights` its gate, up and down there.
+    ///
+    /// # Panics
+    ///
+    /// When `gpu` is no cache GPU.
+    pub fn cache(&self, gpu: &Gpu, id: ExpertId, weights: [Weights<'a>; 3]) {
         let [gate, up, down] = weights;
-        let expert = Expert::new(gate, up, down, self.experts[id.0].limit);
-        self.cached[id.0] = Some(Cached { expert, kernels });
+        let copy = Expert::new(gate, up, down, self.experts[id.0].limit);
+        self.cache_mut(gpu, |copies| copies.put(id, copy));
+    }
+
+    /// What `change` gives for the copies on the cache GPU `gpu`.
+    fn cache_mut<R>(&self, gpu: &Gpu, change: impl FnOnce(&mut Prefetched<'a>) -> R) -> R {
+        let mut caches = self.caches.write().unwrap_or_else(PoisonError::into_inner);
+        let cache = (caches.iter_mut()).find(|cache| ptr::eq(cache.kernels.gpu, gpu));
+        change(&mut cache.expect("a cache GPU").copies)
     }
 
     /// The matrices every token is multiplied with, the router's and the shared expert's; and
@@ -1780,10 +1808,11 @@ impl<'a> Moe<'a> {
             }
         };
         // An expert with a copy on a cache GPU runs there rather than on the host.
+        let caches = &*self.cache_gpus();
+        let on_cache = |group: &[Pick]| cache_of(caches, group[0].0).is_some();
         let on_host = |group: &[Pick]| {
-            let id = group[0].0.0;
-            (self.cached[id].is_none())
-                .then(|| self.expert(ExpertId(id))?.in_memory())
+            (!on_cache(group))
+                .then(|| self.expert(group[0].0)?.in_memory())
                 .flatten()
         };
         let held: Vec<_> = (groups.iter())
@@ -1799,8 +1828,9 @@ impl<'a> Moe<'a> {
         // The crew starts on the host's experts; the cache GPUs, whose sums take the longest to
         // come back, get theirs before `beside` runs.
         let (by_row, (queued, value)) = self.run_in_memory(&rows, &held, adds, || {
-            let queued =
-                (self.queue_cached(&groups, x, &row)).expect("the cache GPUs run their experts");
+            let queued = self
+                .queue_cached(caches, &groups, x, &row)
+                .expect("the cache GPUs run their experts");
             (queued, beside())
         });
         if whole {
@@ -1822,7 +1852,7 @@ impl<'a> Moe<'a> {
         }
         for group in groups {
             let tokens = group.len();
-            if self.cached[group[0].0.0].is_some() {
+            if on_cache(group) {
                 continue;
             }
             if on_host(group).is_some() {
@@ -1852,27 +1882,29 @@ impl<'a> Moe<'a> {
         value
     }
 
-    /// Queues on each cache GPU the weighted outputs of the experts of `groups` with a copy there,
-    /// together, for their tokens' rows of `x`, a token's row the one `row` gives.
-    fn queue_cached(
+    /// Queues on each GPU of `caches` the weighted outputs of the experts of `groups` it is the
+    /// first with a copy of, together, for their tokens' rows of `x`, a token's row the one `row`
+    /// gives.
+    fn queue_cached<'c>(
         &self,
+        caches: &'c [Cache<'a>],
         groups: &[&[Pick]],
         x: &[f32],
         row: &impl Fn(usize) -> usize,
-    ) -> Result<Vec<Queued<'_, 'a>>, GpuError> {
+    ) -> Result<Vec<Queued<'c, 'a>>, GpuError> {
         let dim = self.router.project.cols();
-        let mut cached: Vec<(&Kernels<'a>, &[Pick])> = (groups.iter())
-            .filter_map(|group| {
-                let Cached { kernels, .. } = self.cached[group[0].0.0].as_ref()?;
-                Some((kernels.as_ref(), *group))
-            })
-            .collect();
-        cached.sort_by_key(|(kernels, _)| ptr::from_ref(*kernels).addr());
         let mut queued = Vec::new();
-        for on_gpu in cached.chunk_by(|a, b| ptr::eq(a.0, b.0)) {
-            let kernels = on_gpu[0].0;
+        for cache in caches {
+            let here = |group: &&&[Pick]| {
+                cache_of(caches, group[0].0).is_some_and(|first| ptr::eq(first, cache))
+            };
+            let here: Vec<&[Pick]> = groups.iter().filter(here).copied().collect();
+            if here.is_empty() {
+                continue;
+            }
+            let kernels = &*cache.kernels;
             let gpu = kernels.gpu;
-            let picks = || on_gpu.iter().flat_map(|(_, group)| group.iter());
+            let picks = || here.iter().copied().flatten();
             let mut tokens: Vec<usize> = picks().map(|(_, token, _)| *token).collect();
             tokens.sort_unstable();
             tokens.dedup();
@@ -1890,7 +1922,7 @@ impl<'a> Moe<'a> {
             let inputs = gpu.upload(&inputs)?;
             let mut sums = gpu.zeros(tokens.len() * dim)?;
             let groups: Vec<&[Pick]> = local.chunk_by(|a, b| a.0 == b.0).collect();
-            let copy = |id: ExpertId| &self.cached[id.0].as_ref().expect("a cached expert").expert;
+            let copy = |id: ExpertId| cache.copies.get(id).expect("a cached expert");
             // A single token's experts there run together, a launch for each step, where their
             // matrices allow.
             if tokens.len() == 1 && local.len() == groups.len() && together_on(gpu, &groups, copy) {

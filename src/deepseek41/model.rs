@@ -30,7 +30,7 @@ use crate::probes::{self, Refusal};
 use crate::threads::crew;
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
-use crate::weights::plan::{Plan, Planned, Reading};
+use crate::weights::plan::{Placed, Plan, Planned, Reading};
 use cudarc::driver::CudaSlice;
 use rayon::prelude::*;
 use std::cmp::{Ordering, Reverse};
@@ -1372,6 +1372,29 @@ struct ExpertPlace {
     cached: Option<(usize, [Planned; 3])>,
 }
 
+/// Gives `blocks` the copies of experts `cached` on GPUs of `gpus` after the first, as `placed`
+/// holds them, and each of those GPUs kernels of its own to run them with.
+fn cache_copies<'a>(
+    gpus: &'a [Gpu],
+    blocks: &mut [Block<'a>],
+    cached: impl Iterator<Item = ((usize, ExpertId), Option<(usize, [Planned; 3])>)>,
+    placed: &mut Placed<'a>,
+) -> Result<(), GpuError> {
+    let kernels = (gpus.iter().skip(1))
+        .map(|gpu| Kernels::new(gpu).map(Arc::new))
+        .collect::<Result<Vec<_>, GpuError>>()?;
+    for block in &mut *blocks {
+        block.moe.keep_caches(&kernels);
+    }
+    for ((layer, id), cached) in cached {
+        if let Some((gpu, cached)) = cached {
+            let weights = cached.map(|planned| placed.take(planned));
+            blocks[layer].moe.cache(&gpus[gpu], id, weights);
+        }
+    }
+    Ok(())
+}
+
 /// Where routed experts go, the arena the first GPU's lie in, and the memory it keeps to run
 /// others from copies of.
 struct Spots {
@@ -1660,18 +1683,12 @@ impl<'a> Model<'a> {
         for (weights, planned) in weights.zip(planned) {
             *weights = placed.take(planned);
         }
-        // Each later GPU runs its cached experts with kernels of its own.
-        let kernels = (gpus.iter().skip(1))
-            .map(|gpu| Kernels::new(gpu).map(Arc::new))
-            .collect::<Result<Vec<_>, GpuError>>()?;
-        for (&(layer, id), cached) in owners.iter().zip(cached) {
-            if let Some((gpu, cached)) = cached {
-                let weights = cached.map(|planned| placed.take(planned));
-                blocks[layer]
-                    .moe
-                    .cache(id, weights, Arc::clone(&kernels[gpu - 1]));
-            }
-        }
+        cache_copies(
+            gpus,
+            &mut blocks,
+            owners.iter().copied().zip(cached),
+            &mut placed,
+        )?;
         let Weights::Host(embedding) = placed.take(embedding) else {
             unreachable!("the embedding is planned in memory");
         };
@@ -2904,17 +2921,17 @@ fn reaching(config: &Config, layer: usize, ahead: usize) -> usize {
 
 /// The rows each engram of a pass looks up, on the GPU, copied on `lane`: among the experts' copies
 /// ahead of those of its layer and the layer before.
-struct LookedUp<'m> {
+struct LookedUp<'m, 'b> {
     gpu: &'m Gpu,
-    blocks: &'m [Block<'m>],
+    blocks: &'m [Block<'b>],
     hashes: Option<&'m Hashes>,
     lane: Lane,
     /// Each block's rows, once their copy is queued.
     rows: Vec<Option<Buffer<f32>>>,
 }
 
-impl<'m> LookedUp<'m> {
-    fn new(gpu: &'m Gpu, blocks: &'m [Block<'m>], hashes: Option<&'m Hashes>, lane: Lane) -> Self {
+impl<'m, 'b> LookedUp<'m, 'b> {
+    fn new(gpu: &'m Gpu, blocks: &'m [Block<'b>], hashes: Option<&'m Hashes>, lane: Lane) -> Self {
         let rows = blocks.iter().map(|_| None).collect();
         Self {
             gpu,
