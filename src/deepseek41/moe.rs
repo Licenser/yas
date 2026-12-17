@@ -1863,13 +1863,12 @@ impl<'a> Moe<'a> {
         } else {
             Vec::new()
         };
-        // The crew starts on the host's experts; the cache GPUs, whose sums take the longest to
-        // come back, get theirs before `beside` runs.
-        let (by_row, (queued, value)) = self.run_in_memory(&rows, &held, adds, || {
-            let queued = self
-                .queue_cached(caches, &groups, x, &row)
-                .expect("the cache GPUs run their experts");
-            (queued, beside())
+        // The crew starts on the host's experts; the cache GPUs get theirs after `beside`, which
+        // queues the GPU with the most of them.
+        let (by_row, (value, queued)) = self.run_in_memory(&rows, &held, adds, || {
+            let value = beside();
+            let queued = self.queue_cached(caches, &groups, x, &row);
+            (value, queued.expect("the cache GPUs run their experts"))
         });
         if whole {
             return value;
