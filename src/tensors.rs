@@ -1,0 +1,248 @@
+//! Finds a model's tensors in its files by name, each checked against the shape the model's
+//! settings give it.
+
+#[cfg(test)]
+mod tests;
+
+use crate::gguf::{GgmlType, Gguf, TensorRef};
+use crate::matrix::{Matrix, MatrixError};
+use crate::weights::Weights;
+
+/// Why a tensor is not what a model's settings say.
+#[derive(Debug, thiserror::Error)]
+pub enum TensorError {
+    #[error("the model has no tensor {}", .0.join(" or "))]
+    Missing(Vec<String>),
+    #[error("tensor {name} is {found:?}, where the model's settings make it {expected:?}")]
+    Shape {
+        name: String,
+        found: Vec<u64>,
+        expected: Vec<u64>,
+    },
+    #[error("tensor {name}: {source}")]
+    Matrix {
+        name: String,
+        #[source]
+        source: MatrixError,
+    },
+    #[error("tensor {name} holds {found} values, where integers belong")]
+    Integers { name: String, found: GgmlType },
+    #[error("tensor {name} holds {value} at {index}, where {expected}")]
+    Value {
+        name: String,
+        index: usize,
+        value: i64,
+        expected: &'static str,
+    },
+    #[error("tensor {name} has {rows} rows, where the model reads {reach}")]
+    Short {
+        name: String,
+        rows: usize,
+        reach: usize,
+    },
+}
+
+/// Finds a model's tensors by name.
+pub(crate) type Lookup<'a> = dyn Fn(&str) -> Option<TensorRef<'a>> + 'a;
+
+/// A model's tensors.
+pub struct Tensors<'a>(Box<Lookup<'a>>);
+
+impl<'a> Tensors<'a> {
+    /// The tensors in `gguf`.
+    #[must_use]
+    pub fn new(gguf: &'a Gguf) -> Self {
+        Self::found_by(Box::new(|name| gguf.tensor(name)))
+    }
+
+    /// The tensors `lookup` finds.
+    pub(crate) fn found_by(lookup: Box<Lookup<'a>>) -> Self {
+        Self(lookup)
+    }
+
+    /// Whether the model has tensor `name`.
+    pub(crate) fn has(&self, name: &str) -> bool {
+        (self.0)(name).is_some()
+    }
+
+    /// The values of a row of tensor `name`.
+    pub(crate) fn cols(&self, name: &str) -> Result<usize, TensorError> {
+        Ok(self
+            .get(name)?
+            .shape
+            .dims()
+            .first()
+            .copied()
+            .map_or(0, count))
+    }
+
+    fn get(&self, name: &str) -> Result<TensorRef<'a>, TensorError> {
+        (self.0)(name).ok_or_else(|| TensorError::Missing(vec![name.to_owned()]))
+    }
+
+    /// The first of `names`, each a name the same tensor may be stored under, that the model has.
+    pub(crate) fn first(&self, names: &[String]) -> Result<String, TensorError> {
+        (names.iter().find(|name| self.has(name)).cloned())
+            .ok_or_else(|| TensorError::Missing(names.to_vec()))
+    }
+
+    /// Tensor `name`, whose dimensions, innermost first, must be `expected`.
+    fn shaped(&self, name: &str, expected: &[usize]) -> Result<TensorRef<'a>, TensorError> {
+        let tensor = self.get(name)?;
+        let expected: Vec<u64> = expected.iter().copied().map(width).collect();
+        if tensor.shape.dims() != expected {
+            return Err(TensorError::Shape {
+                name: name.to_owned(),
+                found: tensor.shape.dims().to_vec(),
+                expected,
+            });
+        }
+        Ok(tensor)
+    }
+
+    /// The matrix `name` of `rows` rows of `cols` values.
+    pub(crate) fn matrix(
+        &self,
+        name: &str,
+        cols: usize,
+        rows: usize,
+    ) -> Result<Matrix<'a>, TensorError> {
+        let tensor = self.shaped(name, &[cols, rows])?;
+        Matrix::new(tensor.kind, tensor.shape.dims(), tensor.bytes).map_err(undecodable(name))
+    }
+
+    /// The matrix `name`, whose rows of `cols` values a model reads by number, up to `reach` rows.
+    pub(crate) fn table(
+        &self,
+        name: &str,
+        cols: usize,
+        reach: usize,
+    ) -> Result<Matrix<'a>, TensorError> {
+        let rows = match *self.get(name)?.shape.dims() {
+            [_, rows] => count(rows),
+            _ => reach,
+        };
+        let table = self.matrix(name, cols, rows)?;
+        if rows < reach {
+            return Err(TensorError::Short {
+                name: name.to_owned(),
+                rows,
+                reach,
+            });
+        }
+        Ok(table)
+    }
+
+    /// The matrix `name`, which the model multiplies with, still in the model's file.
+    pub(crate) fn weights(
+        &self,
+        name: &str,
+        cols: usize,
+        rows: usize,
+    ) -> Result<Weights<'a>, TensorError> {
+        Ok(Weights::Mapped(self.matrix(name, cols, rows)?))
+    }
+
+    /// The `count` matrices of `rows` rows in `name`: stacked, or one after another in one matrix
+    /// of all their rows.
+    pub(crate) fn stack(
+        &self,
+        name: &str,
+        cols: usize,
+        rows: usize,
+        count: usize,
+    ) -> Result<Vec<Matrix<'a>>, TensorError> {
+        let tensor = match self.get(name)?.shape.dims().len() {
+            2 => self.shaped(name, &[cols, rows * count])?,
+            _ => self.shaped(name, &[cols, rows, count])?,
+        };
+        let dims = [cols, rows, count].map(width);
+        Matrix::stack(tensor.kind, &dims, tensor.bytes).map_err(undecodable(name))
+    }
+
+    /// [`Tensors::stack`]'s matrices, which the model multiplies with, still in the model's file.
+    pub(crate) fn stacked_weights(
+        &self,
+        name: &str,
+        cols: usize,
+        rows: usize,
+        count: usize,
+    ) -> Result<Vec<Weights<'a>>, TensorError> {
+        let matrices = self.stack(name, cols, rows, count)?;
+        Ok(matrices.into_iter().map(Weights::Mapped).collect())
+    }
+
+    /// Tensor `name`'s values decoded to f32, innermost dimension first.
+    pub(crate) fn floats(&self, name: &str, expected: &[usize]) -> Result<Vec<f32>, TensorError> {
+        let tensor = self.shaped(name, expected)?;
+        let cols = expected[0];
+        let rows = expected[1..].iter().product();
+        let matrix = Matrix::new(tensor.kind, &[width(cols), width(rows)], tensor.bytes)
+            .map_err(undecodable(name))?;
+        let mut values = vec![0.0; cols * rows];
+        for (row, out) in values.chunks_exact_mut(cols).enumerate() {
+            matrix.row(row, out);
+        }
+        Ok(values)
+    }
+
+    /// Tensor `name`'s integers, innermost dimension first.
+    pub(crate) fn integers(&self, name: &str, expected: &[usize]) -> Result<Vec<i64>, TensorError> {
+        let tensor = self.shaped(name, expected)?;
+        match tensor.kind {
+            GgmlType::I32 => {
+                let (values, _) = tensor.bytes.as_chunks::<4>();
+                Ok(values
+                    .iter()
+                    .map(|b| i64::from(i32::from_le_bytes(*b)))
+                    .collect())
+            }
+            GgmlType::I64 => {
+                let (values, _) = tensor.bytes.as_chunks::<8>();
+                Ok(values.iter().map(|b| i64::from_le_bytes(*b)).collect())
+            }
+            found => Err(TensorError::Integers {
+                name: name.to_owned(),
+                found,
+            }),
+        }
+    }
+
+    /// Tensor `name`'s integers, each at least `least`, as `rule` says.
+    pub(crate) fn bounded(
+        &self,
+        name: &str,
+        expected: &[usize],
+        least: i64,
+        rule: &'static str,
+    ) -> Result<Vec<i64>, TensorError> {
+        let values = self.integers(name, expected)?;
+        match values.iter().position(|v| *v < least) {
+            Some(index) => Err(TensorError::Value {
+                name: name.to_owned(),
+                index,
+                value: values[index],
+                expected: rule,
+            }),
+            None => Ok(values),
+        }
+    }
+}
+
+/// Names tensor `name` in the reason it cannot be decoded.
+fn undecodable(name: &str) -> impl FnOnce(MatrixError) -> TensorError + '_ {
+    move |source| TensorError::Matrix {
+        name: name.to_owned(),
+        source,
+    }
+}
+
+/// A count GGUF stores, as the 64-bit targets this runs on hold it.
+fn count(n: u64) -> usize {
+    usize::try_from(n).expect("64-bit targets")
+}
+
+/// A dimension as GGUF stores it.
+fn width(n: usize) -> u64 {
+    u64::try_from(n).expect("dimensions fit in u64")
+}

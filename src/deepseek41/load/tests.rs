@@ -3,6 +3,7 @@ use crate::deepseek41::config::{Config, ConfigError};
 use crate::deepseek41::fixture::Reference;
 use crate::gguf::{GgmlType, Metadata, Shape, TensorRef, Value};
 use crate::ngram::{Lookback, NgramHash};
+use crate::tensors::{TensorError, Tensors};
 use crate::tokens::TokenId;
 use crate::weights::{Weights, read_in};
 use proptest::prelude::*;
@@ -27,7 +28,7 @@ fn swapped<'a>(
         Some((_, tensor)) => *tensor,
         None => gguf.tensor(name),
     };
-    Loader::with_lookup(Box::new(lookup), gguf.metadata(), config)
+    Loader::of(Tensors::found_by(Box::new(lookup)), gguf.metadata(), config)
 }
 
 /// The integers of tensor `name`.
@@ -167,7 +168,7 @@ impl Newer {
             }
             Some(tensor)
         };
-        Loader::with_lookup(Box::new(lookup), settings, tiny.config())
+        Loader::of(Tensors::found_by(Box::new(lookup)), settings, tiny.config())
     }
 }
 
@@ -207,7 +208,10 @@ fn every_layer_of_the_newer_layout_loads_as_the_older() {
         let width = sizes.heads * sizes.head_dim / sizes.out_groups;
         let groups = |loader: &Loader| {
             let name = format!("blk.{layer}.attn_output_a.weight");
-            let groups = loader.stacked_weights(&name, width, sizes.out_rank, sizes.out_groups);
+            let groups =
+                loader
+                    .tensors
+                    .stacked_weights(&name, width, sizes.out_rank, sizes.out_groups);
             let shown = groups.unwrap().into_iter().map(|weights| match weights {
                 Weights::Mapped(m) => (m.kind(), m.rows(), m.cols(), m.bytes().as_ptr_range()),
                 other => panic!("{other:?}"),
@@ -355,7 +359,9 @@ fn a_missing_tensor_is_named() {
     let error = swapped(&tiny, tiny.config(), &swaps)
         .attention(2)
         .unwrap_err();
-    assert!(matches!(&error, LoadError::Missing(missing) if *missing == [name]));
+    assert!(
+        matches!(&error, LoadError::Tensor(TensorError::Missing(missing)) if *missing == [name])
+    );
     assert_eq!(error.to_string(), format!("the model has no tensor {name}"));
 }
 
@@ -391,9 +397,9 @@ fn a_misshapen_tensor_is_named() {
         let tensor = tiny.gguf().tensor(substitute).unwrap();
         let swaps = [(name, Some(tensor))];
         let error = load(&swapped(&tiny, tiny.config(), &swaps), &ngrams).unwrap_err();
-        let LoadError::Shape {
+        let LoadError::Tensor(TensorError::Shape {
             name: at, found, ..
-        } = &error
+        }) = &error
         else {
             panic!("{name}: {error}");
         };
@@ -410,17 +416,17 @@ fn an_engram_table_short_of_its_hashes_is_named() {
     let loader = swapped(&tiny, tiny.config(), &swaps);
     let ngrams = loader.ngram_hash().unwrap().unwrap();
     let error = loader.engram(4, &ngrams).unwrap_err();
-    let LoadError::Short {
+    let LoadError::Tensor(TensorError::Short {
         name: at,
         rows,
         reach,
-    } = error
+    }) = error
     else {
         panic!("{error}");
     };
-    assert_eq!((at.as_str(), rows), (name, shorter.shape.dims()[1]));
+    assert_eq!((at.as_str(), rows as u64), (name, shorter.shape.dims()[1]));
     assert_eq!(reach, ngrams.reach(1));
-    assert!(usize::try_from(rows).unwrap() < reach);
+    assert!(rows < reach);
 }
 
 #[test]
@@ -435,7 +441,9 @@ fn tensors_of_the_wrong_type_are_named() {
     let error = swapped(&tiny, tiny.config(), &swaps)
         .ngram_hash()
         .unwrap_err();
-    assert!(matches!(&error, LoadError::Integers { name, found: GgmlType::F32 } if name == map));
+    assert!(
+        matches!(&error, LoadError::Tensor(TensorError::Integers { name, found: GgmlType::F32 }) if name == map)
+    );
     // A vector, a matrix and a stack of matrices, each decoded differently.
     let ngrams = Loader::new(tiny.gguf(), tiny.config())
         .ngram_hash()
@@ -450,7 +458,7 @@ fn tensors_of_the_wrong_type_are_named() {
         let swaps = [(name, Some(as_kind(name, GgmlType::I32)))];
         let error = load(&swapped(&tiny, tiny.config(), &swaps), &ngrams).unwrap_err();
         assert!(
-            matches!(&error, LoadError::Matrix { name: at, .. } if at == name),
+            matches!(&error, LoadError::Tensor(TensorError::Matrix { name: at, .. }) if at == name),
             "{error}"
         );
         assert_eq!(
@@ -514,7 +522,7 @@ proptest! {
         }
         let swaps = [(name, Some(TensorRef { bytes: &bytes, ..original }))];
         let error = swapped(&tiny, tiny.config(), &swaps).ngram_hash().unwrap_err();
-        let LoadError::Value { name: at, index: found, value: held, .. } = &error else {
+        let LoadError::Tensor(TensorError::Value { name: at, index: found, value: held, .. }) = &error else {
             panic!("{error}");
         };
         prop_assert_eq!((at.as_str(), *found, *held), (name, index, value));

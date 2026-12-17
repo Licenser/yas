@@ -37,6 +37,7 @@ pub mod server;
 pub mod settings;
 pub mod stats;
 pub mod stop;
+pub mod tensors;
 pub mod threads;
 pub mod tokenizer;
 pub mod tokens;

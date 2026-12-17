@@ -12,49 +12,23 @@ use crate::deepseek41::hyper::HyperConnection;
 use crate::deepseek41::indexer::{IndexerWeights, KeyWeights};
 use crate::deepseek41::model::draft::{Correction, DraftWeights, FlyWeights, Fusion};
 use crate::experts::{Expert, Moe, Picking, Router};
-use crate::gguf::{GgmlType, Gguf, Metadata, TensorRef};
+use crate::gguf::{Gguf, Metadata};
 use crate::gpu::GpuError;
-use crate::matrix::{Matrix, MatrixError};
+use crate::matrix::Matrix;
 use crate::ngram::{Before, HashTables, NgramHash, NgramRules};
 use crate::rows::Score;
 use crate::settings::Settings;
+use crate::tensors::{TensorError, Tensors};
 use crate::weights::Weights;
 use crate::weights::plan::ReadError;
 
 /// Why a model's weights cannot be read.
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {
-    #[error("the model has no tensor {}", .0.join(" or "))]
-    Missing(Vec<String>),
-    #[error("tensor {name} is {found:?}, where the model's settings make it {expected:?}")]
-    Shape {
-        name: String,
-        found: Vec<u64>,
-        expected: Vec<u64>,
-    },
-    #[error("tensor {name}: {source}")]
-    Matrix {
-        name: String,
-        #[source]
-        source: MatrixError,
-    },
+    #[error(transparent)]
+    Tensor(#[from] TensorError),
     #[error("the GPU cannot take the weights: {0}")]
     Gpu(#[from] GpuError),
-    #[error("tensor {name} holds {found} values, where integers belong")]
-    Integers { name: String, found: GgmlType },
-    #[error("tensor {name} holds {value} at {index}, where {expected}")]
-    Value {
-        name: String,
-        index: usize,
-        value: i64,
-        expected: &'static str,
-    },
-    #[error("tensor {name} has {rows} rows, where the n-gram hashes reach {reach}")]
-    Short {
-        name: String,
-        rows: u64,
-        reach: usize,
-    },
     #[error("the engram's pad token {pad} is outside the vocabulary of {vocab}")]
     Pad { pad: u32, vocab: usize },
     #[error(transparent)]
@@ -79,9 +53,6 @@ pub enum LoadError {
 /// The tensor older conversions store the engram's token map in.
 const TOKEN_MAP: &str = "engram_token_map.weight";
 
-/// Finds a model's tensors by name.
-type Lookup<'a> = dyn Fn(&str) -> Option<TensorRef<'a>> + 'a;
-
 /// The sublayers a block wraps in hyper-connections.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sublayer {
@@ -91,7 +62,7 @@ pub enum Sublayer {
 
 /// Reads a model's layers, each tensor checked against the model's settings.
 pub struct Loader<'a> {
-    tensor: Box<Lookup<'a>>,
+    tensors: Tensors<'a>,
     /// The model's settings, which hold the engram's hash tables in newer conversions.
     settings: Settings<'a>,
     config: Config,
@@ -101,13 +72,13 @@ impl<'a> Loader<'a> {
     /// A loader of the model in `gguf`, which `config` describes.
     #[must_use]
     pub fn new(gguf: &'a Gguf, config: Config) -> Self {
-        Self::with_lookup(Box::new(|name| gguf.tensor(name)), gguf.metadata(), config)
+        Self::of(Tensors::new(gguf), gguf.metadata(), config)
     }
 
-    /// A loader that finds tensors with `tensor`, of the model `metadata` describes.
-    fn with_lookup(tensor: Box<Lookup<'a>>, metadata: &'a Metadata, config: Config) -> Self {
+    /// A loader of `tensors`, those of the model `metadata` describes.
+    fn of(tensors: Tensors<'a>, metadata: &'a Metadata, config: Config) -> Self {
         Self {
-            tensor,
+            tensors,
             settings: config::settings(metadata),
             config,
         }
@@ -119,16 +90,7 @@ impl<'a> Loader<'a> {
     ///
     /// [`LoadError`] when the embeddings are missing or not rows of the model's width.
     pub fn vocab(&self) -> Result<usize, LoadError> {
-        let name = "token_embd.weight";
-        let dims = self.get(name)?.shape.dims();
-        match *dims {
-            [cols, rows] if cols == width(self.config.dim) => Ok(count(rows)),
-            _ => Err(LoadError::Shape {
-                name: name.to_owned(),
-                found: dims.to_vec(),
-                expected: vec![width(self.config.dim), dims.get(1).copied().unwrap_or(1)],
-            }),
-        }
+        Ok(self.embedding()?.rows())
     }
 
     /// The token embeddings, a row per token.
@@ -137,7 +99,7 @@ impl<'a> Loader<'a> {
     ///
     /// [`LoadError`] naming the tensor at fault.
     pub fn embedding(&self) -> Result<Matrix<'a>, LoadError> {
-        self.matrix("token_embd.weight", self.config.dim, self.vocab()?)
+        Ok((self.tensors).table("token_embd.weight", self.config.dim, 1)?)
     }
 
     /// The final norm's weights and the projection to a logit per token.
@@ -147,8 +109,9 @@ impl<'a> Loader<'a> {
     /// [`LoadError`] naming the tensor at fault.
     pub fn head(&self) -> Result<(Vec<f32>, Weights<'a>), LoadError> {
         let dim = self.config.dim;
-        let norm = self.floats("output_norm.weight", &[dim])?;
-        Ok((norm, self.weights("output.weight", dim, self.vocab()?)?))
+        let norm = self.tensors.floats("output_norm.weight", &[dim])?;
+        let head = (self.tensors).weights("output.weight", dim, self.vocab()?)?;
+        Ok((norm, head))
     }
 
     /// Layer `layer`'s attention, with the compressor and indexer its role calls for.
@@ -161,23 +124,33 @@ impl<'a> Loader<'a> {
         let name = |part: &str| format!("blk.{layer}.{part}.weight");
         let width = sizes.heads * sizes.head_dim;
         let weights = AttentionWeights {
-            q_a: self.weights(&name("attn_q_a"), config.dim, sizes.q_rank)?,
-            q_norm: self.floats(&name("attn_q_a_norm"), &[sizes.q_rank])?,
-            q_b: self.weights(&name("attn_q_b"), sizes.q_rank, width)?,
-            kv: self.weights(&name("attn_kv"), config.dim, sizes.head_dim)?,
-            kv_norm: self.floats(&name("attn_kv_a_norm"), &[sizes.head_dim])?,
-            out_a: self.stacked_weights(
+            q_a: self
+                .tensors
+                .weights(&name("attn_q_a"), config.dim, sizes.q_rank)?,
+            q_norm: self
+                .tensors
+                .floats(&name("attn_q_a_norm"), &[sizes.q_rank])?,
+            q_b: self
+                .tensors
+                .weights(&name("attn_q_b"), sizes.q_rank, width)?,
+            kv: self
+                .tensors
+                .weights(&name("attn_kv"), config.dim, sizes.head_dim)?,
+            kv_norm: self
+                .tensors
+                .floats(&name("attn_kv_a_norm"), &[sizes.head_dim])?,
+            out_a: self.tensors.stacked_weights(
                 &name("attn_output_a"),
                 width / sizes.out_groups,
                 sizes.out_rank,
                 sizes.out_groups,
             )?,
-            out_b: self.weights(
+            out_b: self.tensors.weights(
                 &name("attn_output_b"),
                 sizes.out_groups * sizes.out_rank,
                 config.dim,
             )?,
-            sinks: self.floats(&name("attn_sinks"), &[sizes.heads])?,
+            sinks: self.tensors.floats(&name("attn_sinks"), &[sizes.heads])?,
         };
         let (compressor, indexer) = match config.layers[layer].attention {
             config::Attention::Window | config::Attention::Handed => (None, None),
@@ -210,11 +183,11 @@ impl<'a> Loader<'a> {
         let name = |part: &str| format!("blk.{layer}.attn_compressor_{part}.weight");
         let (dim, head_dim) = (self.config.dim, self.config.attention.head_dim);
         Ok(CompressorWeights {
-            kv: self.weights(&name("kv"), dim, head_dim)?,
+            kv: self.tensors.weights(&name("kv"), dim, head_dim)?,
             gate: (ratio > 1)
-                .then(|| self.weights(&name("gate"), dim, head_dim))
+                .then(|| self.tensors.weights(&name("gate"), dim, head_dim))
                 .transpose()?,
-            norm: self.floats(&name("norm"), &[head_dim])?,
+            norm: self.tensors.floats(&name("norm"), &[head_dim])?,
         })
     }
 
@@ -229,21 +202,23 @@ impl<'a> Loader<'a> {
         let name = |part: &str| format!("blk.{layer}.indexer.{part}.weight");
         let keys = || -> Result<_, LoadError> {
             Ok(KeyWeights {
-                project: self.weights(
+                project: self.tensors.weights(
                     &name("attn_k"),
                     config.attention.head_dim,
                     sizes.head_dim,
                 )?,
-                norm: self.floats(&name("k_norm"), &[sizes.head_dim])?,
+                norm: self.tensors.floats(&name("k_norm"), &[sizes.head_dim])?,
             })
         };
         Ok(IndexerWeights {
-            q_b: self.weights(
+            q_b: self.tensors.weights(
                 &name("attn_q_b"),
                 config.attention.q_rank,
                 sizes.heads * sizes.head_dim,
             )?,
-            proj: self.weights(&name("proj"), config.dim, sizes.heads)?,
+            proj: self
+                .tensors
+                .weights(&name("proj"), config.dim, sizes.heads)?,
             keys: owns_keys.then(keys).transpose()?,
         })
     }
@@ -265,10 +240,11 @@ impl<'a> Loader<'a> {
         let name = |part: &str| format!("blk.{layer}.hc_{tag}_{part}.weight");
         let copies = self.config.hyper.copies;
         let mixes = (2 + copies) * copies;
-        let scale = self.floats(&name("scale"), &[3])?;
+        let scale = self.tensors.floats(&name("scale"), &[3])?;
         Ok(HyperConnection::new(
-            self.weights(&name("fn"), copies * self.config.dim, mixes)?,
-            self.floats(&name("base"), &[mixes])?,
+            self.tensors
+                .weights(&name("fn"), copies * self.config.dim, mixes)?,
+            self.tensors.floats(&name("base"), &[mixes])?,
             [scale[0], scale[1], scale[2]],
             &self.config.hyper,
             self.config.norm_eps,
@@ -283,8 +259,10 @@ impl<'a> Loader<'a> {
     pub fn norms(&self, layer: usize) -> Result<(Vec<f32>, Vec<f32>), LoadError> {
         let dim = self.config.dim;
         Ok((
-            self.floats(&format!("blk.{layer}.attn_norm.weight"), &[dim])?,
-            self.floats(&format!("blk.{layer}.ffn_norm.weight"), &[dim])?,
+            self.tensors
+                .floats(&format!("blk.{layer}.attn_norm.weight"), &[dim])?,
+            self.tensors
+                .floats(&format!("blk.{layer}.ffn_norm.weight"), &[dim])?,
         ))
     }
 
@@ -301,7 +279,7 @@ impl<'a> Loader<'a> {
         );
         let name = |part: &str| format!("blk.{layer}.{part}.weight");
         let stacked = |role: &str, cols, rows| {
-            self.stack(
+            self.tensors.stack(
                 &name(&format!("ffn_{role}_exps")),
                 cols,
                 rows,
@@ -316,8 +294,10 @@ impl<'a> Loader<'a> {
             let [gate, up, down] = [gate, up, down].map(Weights::Mapped);
             Expert::new(gate, up, down, limits.swiglu_limit)
         });
-        let shared =
-            |role: &str, cols, rows| self.weights(&name(&format!("ffn_{role}_shexp")), cols, rows);
+        let shared = |role: &str, cols, rows| {
+            self.tensors
+                .weights(&name(&format!("ffn_{role}_shexp")), cols, rows)
+        };
         let shared = Expert::new(
             shared("gate", dim, sizes.hidden)?,
             shared("up", dim, sizes.hidden)?,
@@ -325,8 +305,10 @@ impl<'a> Loader<'a> {
             limits.shared_swiglu_limit,
         );
         let router = Router::new(
-            self.weights(&name("ffn_gate_inp"), dim, sizes.experts)?,
-            self.floats(&format!("blk.{layer}.exp_probs_b.bias"), &[sizes.experts])?,
+            self.tensors
+                .weights(&name("ffn_gate_inp"), dim, sizes.experts)?,
+            self.tensors
+                .floats(&format!("blk.{layer}.exp_probs_b.bias"), &[sizes.experts])?,
             Picking {
                 score: Score::SqrtSoftplus,
                 used: sizes.used,
@@ -346,14 +328,14 @@ impl<'a> Loader<'a> {
     pub fn draft(&self, targets: usize, vocab: usize) -> Result<DraftWeights<'a>, LoadError> {
         let dim = self.config.dim;
         let embed = "markov_w1.weight";
-        let rank = count(self.get(embed)?.shape.dims().first().copied().unwrap_or(0));
+        let rank = self.tensors.cols(embed)?;
         Ok(DraftWeights {
-            main: self.weights("fc.weight", targets * dim, dim)?,
-            main_norm: self.floats("enc.output_norm.weight", &[dim])?,
-            norm: self.floats("output_norm.weight", &[dim])?,
-            markov_embed: self.weights(embed, rank, vocab)?,
-            markov_head: self.weights("markov_w2.weight", rank, vocab)?,
-            confidence: self.floats("conf_proj.weight", &[dim + rank, 1])?,
+            main: self.tensors.weights("fc.weight", targets * dim, dim)?,
+            main_norm: self.tensors.floats("enc.output_norm.weight", &[dim])?,
+            norm: self.tensors.floats("output_norm.weight", &[dim])?,
+            markov_embed: self.tensors.weights(embed, rank, vocab)?,
+            markov_head: self.tensors.weights("markov_w2.weight", rank, vocab)?,
+            confidence: self.tensors.floats("conf_proj.weight", &[dim + rank, 1])?,
         })
     }
 
@@ -368,30 +350,40 @@ impl<'a> Loader<'a> {
         let (heads, head_dim) = (sizes.heads, sizes.head_dim);
         let width = heads * head_dim;
         let corr = |part: &str| format!("corr.{part}.weight");
-        let slots = count(self.get(&corr("block_rel_bias"))?.shape.dims()[0]);
+        let slots = self.tensors.cols(&corr("block_rel_bias"))?;
         let correction = Correction {
-            hidden_norm: self.floats(&corr("hidden_norm"), &[dim])?,
-            embed_norm: self.floats(&corr("embed_norm"), &[dim])?,
-            gate: self.weights(&corr("ffn_gate"), 2 * dim, dim)?,
-            up: self.weights(&corr("ffn_up"), 2 * dim, dim)?,
-            down: self.weights(&corr("ffn_down"), dim, dim)?,
-            q_a: self.weights(&corr("attn_q_a"), 2 * dim, sizes.q_rank)?,
-            q_norm: self.floats(&corr("attn_q_a_norm"), &[sizes.q_rank])?,
-            q_b: self.weights(&corr("attn_q_b"), sizes.q_rank, width)?,
-            kv: self.weights(&corr("attn_kv"), 2 * dim, head_dim)?,
-            kv_norm: self.floats(&corr("attn_kv_a_norm"), &[head_dim])?,
-            sinks: self.floats(&corr("attn_sinks"), &[heads])?,
-            block_sinks: self.floats(&corr("block_sinks"), &[heads])?,
-            distance_bias: self.floats(&corr("block_rel_bias"), &[slots, heads])?,
-            block_gate: self.weights(&corr("block_gate"), 2 * dim, heads)?,
-            gate_bias: self.floats(&corr("block_gate_bias"), &[slots, heads])?,
-            out_a: self.stacked_weights(
+            hidden_norm: self.tensors.floats(&corr("hidden_norm"), &[dim])?,
+            embed_norm: self.tensors.floats(&corr("embed_norm"), &[dim])?,
+            gate: self.tensors.weights(&corr("ffn_gate"), 2 * dim, dim)?,
+            up: self.tensors.weights(&corr("ffn_up"), 2 * dim, dim)?,
+            down: self.tensors.weights(&corr("ffn_down"), dim, dim)?,
+            q_a: self
+                .tensors
+                .weights(&corr("attn_q_a"), 2 * dim, sizes.q_rank)?,
+            q_norm: self
+                .tensors
+                .floats(&corr("attn_q_a_norm"), &[sizes.q_rank])?,
+            q_b: self
+                .tensors
+                .weights(&corr("attn_q_b"), sizes.q_rank, width)?,
+            kv: self.tensors.weights(&corr("attn_kv"), 2 * dim, head_dim)?,
+            kv_norm: self.tensors.floats(&corr("attn_kv_a_norm"), &[head_dim])?,
+            sinks: self.tensors.floats(&corr("attn_sinks"), &[heads])?,
+            block_sinks: self.tensors.floats(&corr("block_sinks"), &[heads])?,
+            distance_bias: self
+                .tensors
+                .floats(&corr("block_rel_bias"), &[slots, heads])?,
+            block_gate: self.tensors.weights(&corr("block_gate"), 2 * dim, heads)?,
+            gate_bias: self
+                .tensors
+                .floats(&corr("block_gate_bias"), &[slots, heads])?,
+            out_a: self.tensors.stacked_weights(
                 &corr("attn_output_a"),
                 width / sizes.out_groups,
                 sizes.out_rank,
                 sizes.out_groups,
             )?,
-            out_b: self.weights(
+            out_b: self.tensors.weights(
                 &corr("attn_output_b"),
                 sizes.out_groups * sizes.out_rank,
                 dim,
@@ -399,12 +391,14 @@ impl<'a> Loader<'a> {
         };
         Ok(FlyWeights {
             fusion: Fusion {
-                project: self.weights("fusion.eh_proj.weight", 2 * dim, dim)?,
-                embed_norm: self.floats("fusion.enorm.weight", &[dim])?,
-                hidden_norm: self.floats("fusion.hnorm.weight", &[dim])?,
-                gate: self.floats("fusion.gate.weight", &[dim])?,
+                project: self
+                    .tensors
+                    .weights("fusion.eh_proj.weight", 2 * dim, dim)?,
+                embed_norm: self.tensors.floats("fusion.enorm.weight", &[dim])?,
+                hidden_norm: self.tensors.floats("fusion.hnorm.weight", &[dim])?,
+                gate: self.tensors.floats("fusion.gate.weight", &[dim])?,
             },
-            norm: self.floats("output_norm.weight", &[dim])?,
+            norm: self.tensors.floats("output_norm.weight", &[dim])?,
             correction,
         })
     }
@@ -426,7 +420,7 @@ impl<'a> Loader<'a> {
             });
         }
         // Older conversions store the hash tables as tensors, newer ones as settings.
-        let tables = if (self.tensor)(TOKEN_MAP).is_some() {
+        let tables = if self.tensors.has(TOKEN_MAP) {
             self.hash_tensors(sizes, vocab)?
         } else {
             self.hash_settings(sizes, vocab)?
@@ -448,9 +442,9 @@ impl<'a> Loader<'a> {
     /// The hash tables as older conversions store them, as tensors.
     fn hash_tensors(&self, sizes: &EngramSizes, vocab: usize) -> Result<HashTables, LoadError> {
         let (layers, cols) = self.hash_layout(sizes);
-        let ids = self.integers(TOKEN_MAP, &[vocab])?;
+        let ids = self.tensors.integers(TOKEN_MAP, &[vocab])?;
         let token_map = ids.iter().enumerate().map(|(index, id)| {
-            u32::try_from(*id).map_err(|_| LoadError::Value {
+            u32::try_from(*id).map_err(|_| TensorError::Value {
                 name: TOKEN_MAP.to_owned(),
                 index,
                 value: *id,
@@ -459,14 +453,16 @@ impl<'a> Loader<'a> {
         });
         Ok(HashTables {
             token_map: Some(token_map.collect::<Result<Vec<u32>, _>>()?),
-            multipliers: self.integers("engram_multipliers.weight", &[sizes.max_ngram, layers])?,
-            primes: self.bounded(
+            multipliers: self
+                .tensors
+                .integers("engram_multipliers.weight", &[sizes.max_ngram, layers])?,
+            primes: self.tensors.bounded(
                 "engram_primes.weight",
                 &[cols, layers],
                 1,
                 "bucket counts are positive",
             )?,
-            offsets: self.bounded(
+            offsets: self.tensors.bounded(
                 "engram_offsets.weight",
                 &[cols, layers],
                 0,
@@ -561,34 +557,14 @@ impl<'a> Loader<'a> {
         };
         let name = |part: &str| format!("blk.{layer}.engram_{part}.weight");
         let index = config.layers[..layer].iter().filter(|l| l.engram).count();
-        let reach = ngrams.reach(index);
-        let table = name("embd");
-        let dims = self.get(&table)?.shape.dims();
-        match *dims {
-            [cols, rows] if cols == width(sizes.head_dim) => {
-                if count(rows) < reach {
-                    return Err(LoadError::Short {
-                        name: table,
-                        rows,
-                        reach,
-                    });
-                }
-            }
-            _ => {
-                return Err(LoadError::Shape {
-                    name: table,
-                    found: dims.to_vec(),
-                    expected: vec![width(sizes.head_dim), width(reach)],
-                });
-            }
-        }
-        let rows = count(dims[1]);
         let copies = config.hyper.copies;
         let looked_up = (sizes.max_ngram - 1) * sizes.heads * sizes.head_dim;
-        let kv = self.first(&[name("kv"), name("wkv")])?;
+        let kv = self.tensors.first(&[name("kv"), name("wkv")])?;
         let weights = EngramWeights {
-            table: self.matrix(&table, sizes.head_dim, rows)?,
-            kv: self.weights(&kv, looked_up, (copies + 1) * config.dim)?,
+            table: (self.tensors).table(&name("embd"), sizes.head_dim, ngrams.reach(index))?,
+            kv: self
+                .tensors
+                .weights(&kv, looked_up, (copies + 1) * config.dim)?,
             gate: self.engram_gate(layer)?,
         };
         Ok(Some(Engram::new(weights, config, layer)))
@@ -600,160 +576,13 @@ impl<'a> Loader<'a> {
         let name = |part: &str| format!("blk.{layer}.engram_{part}.weight");
         let shape = [self.config.dim, self.config.hyper.copies];
         let gate = name("gate");
-        if self.first(&[gate.clone(), name("q")])? == gate {
-            return self.floats(&gate, &shape);
+        if self.tensors.first(&[gate.clone(), name("q")])? == gate {
+            return Ok(self.tensors.floats(&gate, &shape)?);
         }
         let (q, k) = (
-            self.floats(&name("q"), &shape)?,
-            self.floats(&name("k"), &shape)?,
+            self.tensors.floats(&name("q"), &shape)?,
+            self.tensors.floats(&name("k"), &shape)?,
         );
         Ok(q.into_iter().zip(k).map(|(q, k)| q * k).collect())
     }
-
-    fn get(&self, name: &str) -> Result<TensorRef<'a>, LoadError> {
-        (self.tensor)(name).ok_or_else(|| LoadError::Missing(vec![name.to_owned()]))
-    }
-
-    /// The first of `names`, each a name the same tensor may be stored under, that the model has.
-    fn first(&self, names: &[String]) -> Result<String, LoadError> {
-        let found = names.iter().find(|name| (self.tensor)(name).is_some());
-        found
-            .cloned()
-            .ok_or_else(|| LoadError::Missing(names.to_vec()))
-    }
-
-    /// Tensor `name`, whose dimensions, innermost first, must be `expected`.
-    fn shaped(&self, name: &str, expected: &[usize]) -> Result<TensorRef<'a>, LoadError> {
-        let tensor = self.get(name)?;
-        let expected: Vec<u64> = expected.iter().copied().map(width).collect();
-        if tensor.shape.dims() != expected {
-            return Err(LoadError::Shape {
-                name: name.to_owned(),
-                found: tensor.shape.dims().to_vec(),
-                expected,
-            });
-        }
-        Ok(tensor)
-    }
-
-    fn matrix(&self, name: &str, cols: usize, rows: usize) -> Result<Matrix<'a>, LoadError> {
-        let tensor = self.shaped(name, &[cols, rows])?;
-        Matrix::new(tensor.kind, tensor.shape.dims(), tensor.bytes).map_err(undecodable(name))
-    }
-
-    /// The matrix `name`, which the model multiplies with, still in the model's file.
-    fn weights(&self, name: &str, cols: usize, rows: usize) -> Result<Weights<'a>, LoadError> {
-        Ok(Weights::Mapped(self.matrix(name, cols, rows)?))
-    }
-
-    /// The `count` matrices of `rows` rows in `name`, which the model multiplies with, still in
-    /// the model's file: stacked, or one after another in one matrix as newer conversions store
-    /// them.
-    fn stacked_weights(
-        &self,
-        name: &str,
-        cols: usize,
-        rows: usize,
-        count: usize,
-    ) -> Result<Vec<Weights<'a>>, LoadError> {
-        let tensor = match self.get(name)?.shape.dims().len() {
-            2 => self.shaped(name, &[cols, rows * count])?,
-            _ => self.shaped(name, &[cols, rows, count])?,
-        };
-        let dims = [cols, rows, count].map(width);
-        let matrices =
-            Matrix::stack(tensor.kind, &dims, tensor.bytes).map_err(undecodable(name))?;
-        Ok(matrices.into_iter().map(Weights::Mapped).collect())
-    }
-
-    /// The `count` matrices stacked in `name`, or laid flat in it as one matrix of all their rows,
-    /// the first's first.
-    fn stack(
-        &self,
-        name: &str,
-        cols: usize,
-        rows: usize,
-        count: usize,
-    ) -> Result<Vec<Matrix<'a>>, LoadError> {
-        let dims = [cols, rows, count].map(width);
-        let tensor = match self.shaped(name, &[cols, rows * count]) {
-            Ok(flat) => flat,
-            Err(_) => self.shaped(name, &[cols, rows, count])?,
-        };
-        Matrix::stack(tensor.kind, &dims, tensor.bytes).map_err(undecodable(name))
-    }
-
-    /// Tensor `name`'s values decoded to f32, innermost dimension first.
-    fn floats(&self, name: &str, expected: &[usize]) -> Result<Vec<f32>, LoadError> {
-        let tensor = self.shaped(name, expected)?;
-        let cols = expected[0];
-        let rows = expected[1..].iter().product();
-        let matrix = Matrix::new(tensor.kind, &[width(cols), width(rows)], tensor.bytes)
-            .map_err(undecodable(name))?;
-        let mut values = vec![0.0; cols * rows];
-        for (row, out) in values.chunks_exact_mut(cols).enumerate() {
-            matrix.row(row, out);
-        }
-        Ok(values)
-    }
-
-    /// Tensor `name`'s integers, innermost dimension first.
-    fn integers(&self, name: &str, expected: &[usize]) -> Result<Vec<i64>, LoadError> {
-        let tensor = self.shaped(name, expected)?;
-        match tensor.kind {
-            GgmlType::I32 => {
-                let (values, _) = tensor.bytes.as_chunks::<4>();
-                Ok(values
-                    .iter()
-                    .map(|b| i64::from(i32::from_le_bytes(*b)))
-                    .collect())
-            }
-            GgmlType::I64 => {
-                let (values, _) = tensor.bytes.as_chunks::<8>();
-                Ok(values.iter().map(|b| i64::from_le_bytes(*b)).collect())
-            }
-            found => Err(LoadError::Integers {
-                name: name.to_owned(),
-                found,
-            }),
-        }
-    }
-
-    /// Tensor `name`'s integers, each at least `least`.
-    fn bounded(
-        &self,
-        name: &str,
-        expected: &[usize],
-        least: i64,
-        rule: &'static str,
-    ) -> Result<Vec<i64>, LoadError> {
-        let values = self.integers(name, expected)?;
-        match values.iter().position(|v| *v < least) {
-            Some(index) => Err(LoadError::Value {
-                name: name.to_owned(),
-                index,
-                value: values[index],
-                expected: rule,
-            }),
-            None => Ok(values),
-        }
-    }
-}
-
-/// Names tensor `name` in the reason it cannot be decoded.
-fn undecodable(name: &str) -> impl FnOnce(MatrixError) -> LoadError + '_ {
-    move |source| LoadError::Matrix {
-        name: name.to_owned(),
-        source,
-    }
-}
-
-/// A count GGUF stores, as the 64-bit targets this runs on hold it.
-fn count(n: u64) -> usize {
-    usize::try_from(n).expect("64-bit targets")
-}
-
-/// A dimension as GGUF stores it.
-fn width(n: usize) -> u64 {
-    u64::try_from(n).expect("dimensions fit in u64")
 }

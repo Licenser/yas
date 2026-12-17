@@ -33,6 +33,7 @@ use yas::prompt::{Prompter, PrompterError};
 use yas::qwen4;
 use yas::server::{self, ServeError};
 use yas::stats::{Board, GpuMemory, Placement};
+use yas::tensors::TensorError;
 use yas::threads::{self, ThreadsError};
 use yas::tokenizer::{Tokenizer, TokenizerError};
 use yas::tokens::TokenCount;
@@ -119,7 +120,7 @@ impl StartError {
     /// The load's failure, told with the shards not on disk when it misses a tensor.
     fn load(err: LoadError, absent: Option<&Absent>) -> Self {
         match (err, absent) {
-            (source @ LoadError::Missing { .. }, Some(absent)) => Self::Absent {
+            (source @ LoadError::Tensor(TensorError::Missing(_)), Some(absent)) => Self::Absent {
                 source,
                 absent: Box::new(absent.clone()),
             },

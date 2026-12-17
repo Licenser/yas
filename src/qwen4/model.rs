@@ -5,10 +5,10 @@ use crate::delta::{Delta, DeltaState, DeltaSteps, DeltaWeights, SavedDelta};
 use crate::experts::placement::{placement, plan_experts};
 use crate::experts::profile::Profile;
 use crate::experts::{self, ExpertId};
-use crate::gguf::{Gguf, TensorRef};
+use crate::gguf::Gguf;
 use crate::gpu::{Arena, Buffer, Bytes, Gpu, GpuError, GpuMatrix, Graph, Tokens, int8_row_bytes};
 use crate::index::{IndexHeads, MOST_SCORES, Seen};
-use crate::matrix::{Matrix, MatrixError};
+use crate::matrix::Matrix;
 use crate::ngram::{Before, HashTables, Lookback, NgramHash, NgramRules};
 use crate::qwen4::behind::Behind;
 use crate::qwen4::config::{Config, ConfigError, Mixer};
@@ -19,6 +19,7 @@ use crate::qwen4::kernels::{
 use crate::qwen4::moe::{FEW, Held, Moe, Output, Picked, Routed};
 use crate::settings;
 use crate::stats;
+use crate::tensors::{TensorError, Tensors};
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
 use crate::weights::plan::{Plan, Planned, ReadError, Readers};
@@ -33,20 +34,8 @@ use std::time::{Duration, Instant};
 pub enum LoadError {
     #[error(transparent)]
     Config(#[from] ConfigError),
-    #[error("the model has no tensor {0}")]
-    Missing(String),
-    #[error("tensor {name} is {found:?}, where the model's settings make it {expected:?}")]
-    Shape {
-        name: String,
-        found: Vec<u64>,
-        expected: Vec<u64>,
-    },
-    #[error("tensor {name}: {source}")]
-    Matrix {
-        name: String,
-        #[source]
-        source: MatrixError,
-    },
+    #[error(transparent)]
+    Tensor(#[from] TensorError),
     #[error("the GPU cannot take the weights: {0}")]
     Gpu(#[from] GpuError),
     #[error(transparent)]
@@ -337,65 +326,6 @@ impl Saved {
 /// The table the tokens' n-grams look up rows in.
 const TABLE: &str = "per_layer_token_embd.weight";
 
-/// Finds tensors in a model's files.
-struct Tensors<'a>(&'a Gguf);
-
-impl<'a> Tensors<'a> {
-    fn get(&self, name: &str) -> Result<TensorRef<'a>, LoadError> {
-        self.0
-            .tensor(name)
-            .ok_or_else(|| LoadError::Missing(name.to_owned()))
-    }
-
-    /// Tensor `name`, whose dimensions, innermost first, must be `expected`.
-    fn shaped(&self, name: &str, expected: &[usize]) -> Result<TensorRef<'a>, LoadError> {
-        let tensor = self.get(name)?;
-        let expected: Vec<u64> = expected.iter().map(|&n| n as u64).collect();
-        if tensor.shape.dims() != expected {
-            return Err(LoadError::Shape {
-                name: name.to_owned(),
-                found: tensor.shape.dims().to_vec(),
-                expected,
-            });
-        }
-        Ok(tensor)
-    }
-
-    fn matrix(&self, name: &str, cols: usize, rows: usize) -> Result<Matrix<'a>, LoadError> {
-        let tensor = self.shaped(name, &[cols, rows])?;
-        Matrix::new(tensor.kind, tensor.shape.dims(), tensor.bytes).map_err(undecodable(name))
-    }
-
-    fn weights(&self, name: &str, cols: usize, rows: usize) -> Result<Weights<'a>, LoadError> {
-        Ok(Weights::Mapped(self.matrix(name, cols, rows)?))
-    }
-
-    fn stack(
-        &self,
-        name: &str,
-        cols: usize,
-        rows: usize,
-        count: usize,
-    ) -> Result<Vec<Matrix<'a>>, LoadError> {
-        let tensor = self.shaped(name, &[cols, rows, count])?;
-        Matrix::stack(tensor.kind, tensor.shape.dims(), tensor.bytes).map_err(undecodable(name))
-    }
-
-    /// Tensor `name`'s values decoded to f32, innermost dimension first.
-    fn floats(&self, name: &str, expected: &[usize]) -> Result<Vec<f32>, LoadError> {
-        let tensor = self.shaped(name, expected)?;
-        let cols = expected[0];
-        let rows: usize = expected[1..].iter().product();
-        let matrix = Matrix::new(tensor.kind, &[cols as u64, rows as u64], tensor.bytes)
-            .map_err(undecodable(name))?;
-        let mut values = vec![0.0; cols * rows];
-        for (row, out) in values.chunks_exact_mut(cols).enumerate() {
-            matrix.row(row, out);
-        }
-        Ok(values)
-    }
-}
-
 /// The matrix of `weights`, still in the files.
 fn mapped<'a>(weights: &Weights<'a>) -> Matrix<'a> {
     weights.mapped().expect("weights still in the files")
@@ -445,14 +375,6 @@ fn plan_parted<'a>(
     Ok(spots.places.into_iter().map(|p| p.matrices).collect())
 }
 
-/// Names tensor `name` in the reason it cannot be decoded.
-fn undecodable(name: &str) -> impl FnOnce(MatrixError) -> LoadError + '_ {
-    move |source| LoadError::Matrix {
-        name: name.to_owned(),
-        source,
-    }
-}
-
 impl<'a> Model<'a> {
     /// The model in `gguf`, its weights read onto `gpu`; its next-token layer too where `drafts`
     /// and the model has one. Where the GPU has no room for every expert, the hottest by `profile`
@@ -471,7 +393,7 @@ impl<'a> Model<'a> {
         let config = Config::from_metadata(gguf.metadata())?;
         let kernels = Kernels::for_model(gpu, &config)?;
         let delta = Delta::new(gpu, config.delta, config.norm_eps)?;
-        let tensors = Tensors(gguf);
+        let tensors = Tensors::new(gguf);
         let mut layers = Vec::with_capacity(config.layers.len());
         let mut experts = Vec::with_capacity(config.layers.len());
         for (l, &mixer) in config.layers.iter().enumerate() {
@@ -479,12 +401,9 @@ impl<'a> Model<'a> {
             layers.push(layer);
             experts.push(its_experts);
         }
-        let embedding = tensors.get("token_embd.weight")?;
-        let embedding = Matrix::new(embedding.kind, embedding.shape.dims(), embedding.bytes)
-            .map_err(undecodable("token_embd.weight"))?;
-        let table = tensors.get(TABLE)?;
-        let table =
-            Matrix::new(table.kind, table.shape.dims(), table.bytes).map_err(undecodable(TABLE))?;
+        let ngrams = Self::ngrams(&config);
+        let embedding = tensors.table("token_embd.weight", config.dim, 1)?;
+        let table = tensors.table(TABLE, config.ple.head_dim, ngrams.reach(0))?;
         let vocab = embedding.rows();
         let next = match config.next.filter(|_| drafts) {
             Some(mixer) => {
@@ -495,7 +414,7 @@ impl<'a> Model<'a> {
             None => None,
         };
         let mut model = Self {
-            ngrams: Self::ngrams(&config),
+            ngrams,
             ple: Self::ple(&tensors, &config, gpu)?,
             head: Self::hyper(&tensors, &config, "output_hc", false, gpu)?,
             output: tensors.weights("output.weight", config.dim, vocab)?,
