@@ -1954,11 +1954,6 @@ __device__ __forceinline__ void decode_to_half(const typename Levels::Block* w, 
         decode_to_half<Levels>(w, out, rows, cols);                                                              \
     }
 
-DECODE_TO_HALF(q4_k, Q4KLevels)
-DECODE_TO_HALF(q5_k, Q5KLevels)
-DECODE_TO_HALF(q6_k, Q6KLevels)
-DECODE_TO_HALF(q8_0, Q8_0Levels)
-
 // Offset in halves of chunk `c` of row `r` in a 32-column tile, swapped by pairs of rows to spread banks.
 __device__ __forceinline__ int swizzled_32(int r, int c) {
     return r * 32 + ((c ^ (r % 8 / 2)) * 8);

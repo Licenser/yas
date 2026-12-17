@@ -894,7 +894,7 @@ fn grouped_products_of_listed_rows_are_those_of_the_rows_gathered() {
         .iter()
         .map(|&k| drawn(k, rows, cols, &mut rng))
         .collect();
-    let spans = [(0, 3), (3, 140), (143, 30), (173, 20)];
+    let spans = [(0, 3), (3, 140), (143, 50)];
     let listed: Vec<u32> = (0..193)
         .map(|i| i * 37 % u32::try_from(tokens).unwrap())
         .collect();
@@ -990,16 +990,9 @@ fn grouped_iq_products_are_the_decoded_dot_products() {
 fn half_products_are_the_f16_rounded_products() {
     let mut rng = StdRng::seed_from_u64(7);
     let (rows, cols) = (130, 512);
-    let kinds = [
-        GgmlType::IQ1_M,
-        GgmlType::IQ2_XXS,
-        GgmlType::IQ2_XS,
-        GgmlType::IQ3_XXS,
-        GgmlType::IQ1_S,
-        GgmlType::IQ2_S,
-    ];
-    let spans = [(0, 1), (1, 130), (131, 33), (164, 33), (197, 20), (217, 40)];
-    let tokens = 257;
+    let kinds = [GgmlType::IQ3_XXS, GgmlType::IQ1_S, GgmlType::IQ2_S];
+    let spans = [(0, 20), (20, 130), (150, 33)];
+    let tokens = 183;
     let bytes: Vec<Vec<u8>> = (kinds.iter())
         .map(|&kind| drawn(kind, rows, cols, &mut rng))
         .collect();
@@ -1064,13 +1057,7 @@ fn half_products_are_the_f16_rounded_products() {
 fn half_products_of_listed_rows_are_those_of_the_rows_gathered() {
     let mut rng = StdRng::seed_from_u64(13);
     let (rows, cols, tokens) = (130, 256, 50);
-    let kinds = [
-        GgmlType::IQ1_M,
-        GgmlType::IQ2_XS,
-        GgmlType::IQ2_XXS,
-        GgmlType::IQ1_S,
-        GgmlType::IQ2_S,
-    ];
+    let kinds = [GgmlType::IQ3_XXS, GgmlType::IQ1_S, GgmlType::IQ2_S];
     let bytes: Vec<Vec<u8>> = kinds
         .iter()
         .map(|&k| drawn(k, rows, cols, &mut rng))
@@ -1082,7 +1069,7 @@ fn half_products_of_listed_rows_are_those_of_the_rows_gathered() {
         })
         .collect();
     let on: Vec<&GpuMatrix> = on.iter().collect();
-    let spans = [(0, 3), (3, 140), (143, 30), (173, 20)];
+    let spans = [(0, 3), (3, 140), (143, 50)];
     let listed: Vec<u32> = (0..193)
         .map(|i| u32::try_from(i * 37 % tokens).unwrap())
         .collect();

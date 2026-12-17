@@ -331,22 +331,7 @@ const FEW_TOKENS: usize = 8;
 /// The kernels of `kernels/matrix.cuh` that multiply a chunk's tokens in f16 on the tensor cores,
 /// grouped, by the type of the matrices they read: in tiles of 32 tokens and of 128. They serve the
 /// types whose f16 kernels outrun their int8 ones.
-const HALF_KERNELS: [(GgmlType, &CStr, &CStr); 6] = [
-    (
-        GgmlType::IQ2_XXS,
-        c"half_grouped_iq2_xxs",
-        c"half_grouped_iq2_xxs_128",
-    ),
-    (
-        GgmlType::IQ2_XS,
-        c"half_grouped_iq2_xs",
-        c"half_grouped_iq2_xs_128",
-    ),
-    (
-        GgmlType::IQ1_M,
-        c"half_grouped_iq1_m",
-        c"half_grouped_iq1_m_128",
-    ),
+const HALF_KERNELS: [(GgmlType, &CStr, &CStr); 3] = [
     (
         GgmlType::IQ3_XXS,
         c"half_grouped_iq3_xxs",
@@ -2003,10 +1988,10 @@ impl Gpu {
         self.whole_kernels.iter().find(|kernel| kernel.kind == kind)
     }
 
-    /// Whether [`Gpu::grouped_half_products`] outruns [`Gpu::grouped_products`] on matrices of
-    /// `kind`: the int8 kernels of [`WHOLE_KERNELS`] outrun the f16 ones on their types.
+    /// Whether [`Gpu::grouped_half_products`] takes matrices of `kind`, and then outruns
+    /// [`Gpu::grouped_products`] on them.
     pub(crate) fn halves(&self, kind: GgmlType) -> bool {
-        self.whole_kernel(kind).is_none() && self.half_kernels.iter().any(|k| k.kind == kind)
+        self.half_kernels.iter().any(|k| k.kind == kind)
     }
 
     /// The tokens of `x`, each `cols` values, as the grouped kernels read them, in f16 where
