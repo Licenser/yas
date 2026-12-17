@@ -37,17 +37,6 @@ const POSITIVE: usize = size_of::<u32>();
 /// Columns the kernels take a whole number of.
 const COLUMNS: usize = 256;
 
-/// Bytes of shared memory the tables of the kernels for matrices of `kind` take, their decoder's
-/// `TABLES`.
-const fn tables(kind: GgmlType) -> usize {
-    match kind {
-        GgmlType::IQ2_XXS => (256 + 128) * 4,
-        GgmlType::IQ2_XS => (512 + 128) * 4,
-        GgmlType::IQ1_M => 2 * 2048 * 4,
-        _ => 0,
-    }
-}
-
 /// Whose floats the products are: the order a row's sum adds its parts in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Sums {
@@ -72,6 +61,14 @@ impl Few<Kernel> {
                 }
                 Self::Apart => false,
             }
+    }
+
+    /// Bytes of shared memory a block's tables take.
+    const fn tables(&self) -> usize {
+        match self {
+            Self::Rows { tables, .. } => *tables,
+            Self::Row(_) | Self::Apart => 0,
+        }
     }
 
     /// Whether their matrices take more to decode than to read.
@@ -242,12 +239,12 @@ impl Gpu {
         cols: usize,
     ) -> Option<&Few<Kernel>> {
         let few = &self.levels_of(kind)?.few;
-        (few.take(sums, rows, cols) && self.most_rows(kind, cols) >= FEW).then_some(few)
+        (few.take(sums, rows, cols) && self.most_rows(few, cols) >= FEW).then_some(few)
     }
 
-    /// Rows of tokens of `cols` values that a block stages at most beside the tables of `kind`.
-    fn most_rows(&self, kind: GgmlType, cols: usize) -> usize {
-        (self.spread_shared - tables(kind) - POSITIVE) / staged_bytes(cols)
+    /// Rows of tokens of `cols` values that a block stages at most beside the tables of `few`.
+    fn most_rows(&self, few: &Few<Kernel>, cols: usize) -> usize {
+        (self.spread_shared - few.tables() - POSITIVE) / staged_bytes(cols)
     }
 
     /// Whether [`Gpu::spread_products`] gives `sums` of matrices like `matrix` with `tokens` tokens
@@ -289,7 +286,7 @@ impl Gpu {
         let (rows, cols) = (like.rows(), like.cols());
         let held = rounded.len() / int8_row_bytes(cols);
         for (kind, Levels { few, .. }) in &self.levels {
-            let most_rows = self.most_rows(*kind, cols);
+            let most_rows = self.most_rows(few, cols);
             let most_tokens = most_rows.min(if few.few_bit() { FEW } else { MOST });
             let mut read = Vec::new();
             let mut pieces = Vec::new();
@@ -322,7 +319,7 @@ impl Gpu {
                 let ones = launch.matrices == launch.picks();
                 let kernel = few.kernel(sums, cols, ones);
                 let rows = launch.staged / launch.groups;
-                let shared = tables(*kind) + rows * staged_bytes(cols) + POSITIVE;
+                let shared = few.tables() + rows * staged_bytes(cols) + POSITIVE;
                 self.launch_spread(kernel, &launch, (like, step), shared, rounded, out)?;
             }
             drop(read);
@@ -334,7 +331,7 @@ impl Gpu {
     /// block, a matrix's tokens' products `step` rows apart.
     fn launch_spread(
         &self,
-        Kernel { name, function }: &Kernel,
+        Kernel { name, function, .. }: &Kernel,
         launch: &Launch,
         (like, step): (&GpuMatrix, usize),
         shared: usize,

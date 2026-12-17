@@ -22,6 +22,19 @@ pub struct Entry {
 pub(crate) struct Kernel {
     pub(crate) name: &'static CStr,
     pub(crate) function: CudaFunction,
+    /// The most threads of a block, those of its launch bounds where its source states them.
+    pub(crate) threads: u32,
+}
+
+impl Kernel {
+    fn new(name: &'static CStr, function: CudaFunction) -> Result<Self, DriverError> {
+        let threads = function.max_threads_per_block()?.unsigned_abs();
+        Ok(Self {
+            name,
+            function,
+            threads,
+        })
+    }
 }
 
 include!(concat!(env!("OUT_DIR"), "/kernels.rs"));
@@ -72,18 +85,12 @@ impl Loader {
 
     /// [`Loader::function`] with its name.
     pub(crate) fn kernel(&self, entry: Entry) -> Result<Kernel, DriverError> {
-        Ok(Kernel {
-            name: entry.name,
-            function: self.function(entry)?,
-        })
+        Kernel::new(entry.name, self.function(entry)?)
     }
 
     /// [`Loader::function_sharing`] with its name.
     pub(crate) fn kernel_sharing(&self, entry: Entry, bytes: u32) -> Result<Kernel, DriverError> {
-        Ok(Kernel {
-            name: entry.name,
-            function: self.function_sharing(entry, bytes)?,
-        })
+        Kernel::new(entry.name, self.function_sharing(entry, bytes)?)
     }
 
     /// The modules loaded so far.

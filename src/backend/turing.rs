@@ -1,8 +1,9 @@
 //! Compute capability 7.5: int8 tiles of 16 × 16 × 16 on the tensor cores.
 
 use super::{
-    AttendWide, Backend, Common, DeepSeek, Delta, DeltaMany, Few, Floats, Grouped, Index,
-    IndexWide, Levels, Many, Products, Qwen4, Rows, floats, int8,
+    AttendWide, Backend, Common, DeepSeek, Delta, DeltaMany, Few, Floats, Grouped, IQ1_M_TABLES,
+    IQ2_XS_TABLES, IQ2_XXS_TABLES, Index, IndexWide, Levels, Many, Products, Qwen4, Rows, floats,
+    int8, rows_spread,
 };
 use crate::kernels::turing::matrix;
 
@@ -16,11 +17,7 @@ impl Products for Turing {
             int8: int8!(matrix, IQ2_XXS),
             many: Many::Tiles,
             grouped: Grouped::Tiles,
-            few: Few::Rows {
-                two: matrix::INT8_SPREAD_IQ2_XXS_2,
-                eight: matrix::INT8_SPREAD_IQ2_XXS_8,
-                whole: matrix::INT8_SPREAD_WHOLE_IQ2_XXS,
-            },
+            few: rows_spread!(matrix, IQ2_XXS, IQ2_XXS_TABLES),
         }
     }
 
@@ -29,11 +26,7 @@ impl Products for Turing {
             int8: int8!(matrix, IQ2_XS),
             many: Many::Tiles,
             grouped: Grouped::Tiles,
-            few: Few::Rows {
-                two: matrix::INT8_SPREAD_IQ2_XS_2,
-                eight: matrix::INT8_SPREAD_IQ2_XS_8,
-                whole: matrix::INT8_SPREAD_WHOLE_IQ2_XS,
-            },
+            few: rows_spread!(matrix, IQ2_XS, IQ2_XS_TABLES),
         }
     }
 
@@ -42,11 +35,7 @@ impl Products for Turing {
             int8: int8!(matrix, IQ1_M),
             many: Many::Tiles,
             grouped: Grouped::Tiles,
-            few: Few::Rows {
-                two: matrix::INT8_SPREAD_IQ1_M_2,
-                eight: matrix::INT8_SPREAD_IQ1_M_8,
-                whole: matrix::INT8_SPREAD_WHOLE_IQ1_M,
-            },
+            few: rows_spread!(matrix, IQ1_M, IQ1_M_TABLES),
         }
     }
 

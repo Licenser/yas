@@ -145,33 +145,22 @@ const HALF_GEMM_THREADS: u32 = 128;
 /// Threads in a block of the kernels converting tokens and matrices to f16.
 const HALF_THREADS: u32 = 256;
 
-/// Rows a block of the single-token int8 kernels multiplies for matrices of `kind`, a warp each:
-/// the `ROWS` of the type's levels in `kernels/levels.cuh` and `kernels/matrix.cuh`.
-pub(crate) const fn single_int8_rows(kind: GgmlType) -> u32 {
-    match kind {
-        GgmlType::Q6_K | GgmlType::Q8_0 | GgmlType::MXFP4 => 1,
-        GgmlType::Q4_K => 2,
-        GgmlType::Q5_K => 4,
-        _ => 8,
-    }
-}
-
-/// Blocks the single-token int8 kernels take for `rows` rows of `cols` columns of `kind`.
-pub(crate) fn single_blocks(kind: GgmlType, rows: usize, cols: usize) -> u32 {
+/// Blocks that `kernel`, a single-token int8 kernel, takes for `rows` rows of `cols` columns.
+fn single_blocks(kernel: &Kernel, rows: usize, cols: usize) -> u32 {
     let rows = u32::try_from(rows).expect("rows fit in u32");
-    rows.div_ceil(single_block_rows(kind, cols))
+    rows.div_ceil(single_block_rows(kernel, cols))
 }
 
-/// Rows of `cols` columns of `kind` a block of the single-token int8 kernels takes: a warp holds
-/// `32 / single_lanes`, as `single_lanes` in `kernels/levels.cuh` gives them.
-fn single_block_rows(kind: GgmlType, cols: usize) -> u32 {
+/// Rows of `cols` columns that a block of `kernel`, a single-token int8 kernel, takes: each of its
+/// warps `32 / single_lanes`, as `single_lanes` in `kernels/levels.cuh` gives them.
+fn single_block_rows(kernel: &Kernel, cols: usize) -> u32 {
     let steps = cols / 64;
     let lanes = if steps < 32 && steps.is_power_of_two() {
         steps
     } else {
         32
     };
-    single_int8_rows(kind) * u32::try_from(32 / lanes).expect("at most 32 rows")
+    kernel.threads / 32 * u32::try_from(32 / lanes).expect("at most 32 rows")
 }
 
 /// Most matrices a launch of the grouped single-token int8 kernels takes, the kernels'
@@ -1005,10 +994,16 @@ fn load_levels(
             Grouped::Tiles => Grouped::Tiles,
         },
         few: match levels.few {
-            Few::Rows { two, eight, whole } => Few::Rows {
+            Few::Rows {
+                two,
+                eight,
+                whole,
+                tables,
+            } => Few::Rows {
                 two: sharing(two, spread)?,
                 eight: sharing(eight, spread)?,
                 whole: sharing(whole, spread)?,
+                tables,
             },
             Few::Row(row) => Few::Row(sharing(row, spread)?),
             Few::Apart => Few::Apart,
@@ -1128,6 +1123,21 @@ impl Gpu {
     #[cfg(test)]
     pub(crate) fn multiplies_in_int8(&self, kind: GgmlType, cols: usize) -> bool {
         self.int8_for(kind, cols).is_some()
+    }
+
+    /// The blocks, and the threads of each, of a launch that multiplies a single token with the rows
+    /// of `matrix` as its type's single-token int8 kernel does.
+    ///
+    /// # Panics
+    ///
+    /// When the GPU does not multiply `matrix` in int8.
+    pub(crate) fn single_launch(&self, matrix: &GpuMatrix) -> (u32, u32) {
+        let (rows, cols) = (matrix.rows(), matrix.cols());
+        let kernels = (self.int8_for(matrix.kind, cols)).expect("an int8 matrix");
+        (
+            single_blocks(&kernels.single, rows, cols),
+            kernels.single.threads,
+        )
     }
 
     /// Each `cols`-wide token of `x` as an int8 row: its values, then a scale and a sum of each
@@ -1307,12 +1317,12 @@ impl Gpu {
         }
         let cols = matrices.first().map_or(0, |matrix| matrix.cols());
         self.grouped_with(matrices, spans, rounded, listed, out, |kind| {
-            let kernels = self.int8_for(kind, cols).expect("checked above");
+            let kernel = &self.int8_for(kind, cols).expect("checked above").spans_few;
             GroupedKernels {
-                kernels: [&kernels.spans_few; 2],
+                kernels: [kernel; 2],
                 wide: FEW_TOKENS,
-                rows: single_block_rows(kind, cols),
-                threads: single_int8_rows(kind) * 32,
+                rows: single_block_rows(kernel, cols),
+                threads: kernel.threads,
                 shared: 0,
             }
         })
@@ -1407,24 +1417,23 @@ impl Gpu {
             read.push(sync);
         }
         let kernels = (self.int8_for(first.kind, cols)).expect("checked above");
-        let Kernel { name, function } = if tokens == 1 {
+        let kernel = if tokens == 1 {
             &kernels.grouped_single
         } else {
             &kernels.grouped_few
         };
-        let block_rows = single_int8_rows(first.kind);
         let config = LaunchConfig {
             grid_dim: (
-                single_blocks(first.kind, rows, cols),
+                single_blocks(kernel, rows, cols),
                 u32::try_from(matrices.len()).expect("at most MOST_MATRICES"),
                 1,
             ),
-            block_dim: (block_rows * 32, 1, 1),
+            block_dim: (kernel.threads, 1, 1),
             shared_mem_bytes: 0,
         };
         let stride = i32::try_from(stride).expect("a row's bytes fit in i32");
         let count = i32::try_from(tokens).expect("a few tokens fit in i32");
-        let mut launch = self.stream.launch_builder(function);
+        let mut launch = self.stream.launch_builder(&kernel.function);
         launch
             .arg(&addresses)
             .arg(rounded)
@@ -1436,7 +1445,7 @@ impl Gpu {
             launch.arg(&count);
         }
         let bytes = matrices.iter().map(|m| m.at.len()).sum();
-        self.timed(name, bytes, || {
+        self.timed(kernel.name, bytes, || {
             // SAFETY: each block reads its matrix, `rows` rows of `cols` values of their type, and
             // each token's int8 row of `rounded` for it, and writes its rows of that matrix's
             // products for each token in `out`, which holds `rows` floats a matrix and token.
@@ -1495,6 +1504,12 @@ impl Gpu {
             rows: [0; MOST_MATRICES],
             first: [i32::MAX; MOST_MATRICES],
         };
+        let kernels = (self.int8_for(first.kind, cols)).expect("checked above");
+        let kernel = if tokens == 1 {
+            &kernels.one_row
+        } else {
+            &kernels.one_row_few
+        };
         let mut blocks = 0;
         let mut held = Vec::with_capacity(2 * matrices.len());
         for (m, (matrix, out)) in matrices.iter().zip(outs.iter_mut()).enumerate() {
@@ -1505,28 +1520,22 @@ impl Gpu {
             table.out[m] = at;
             table.rows[m] = matrix.rows;
             table.first[m] = i32::try_from(blocks).expect("blocks fit in i32");
-            blocks += single_blocks(matrix.kind, matrix.rows(), cols);
+            blocks += single_blocks(kernel, matrix.rows(), cols);
             held.extend([read, written]);
         }
-        let kernels = (self.int8_for(first.kind, cols)).expect("checked above");
-        let Kernel { name, function } = if tokens == 1 {
-            &kernels.one_row
-        } else {
-            &kernels.one_row_few
-        };
         let config = LaunchConfig {
             grid_dim: (blocks, 1, 1),
-            block_dim: (single_int8_rows(first.kind) * 32, 1, 1),
+            block_dim: (kernel.threads, 1, 1),
             shared_mem_bytes: 0,
         };
         let count = i32::try_from(tokens).expect("a few tokens fit in i32");
-        let mut launch = self.stream.launch_builder(function);
+        let mut launch = self.stream.launch_builder(&kernel.function);
         launch.arg(&table).arg(rounded).arg(&first.cols);
         if tokens > 1 {
             launch.arg(&count);
         }
         let bytes = matrices.iter().map(|m| m.at.len()).sum();
-        self.timed(name, bytes, || {
+        self.timed(kernel.name, bytes, || {
             // SAFETY: each block reads its matrix, `rows` rows of `cols` values of their type, and
             // the tokens' int8 rows of `rounded`, and writes its rows of its matrix's output for
             // each token, which holds the matrix's rows a token.
@@ -1608,21 +1617,20 @@ impl Gpu {
         );
         assert_eq!(out.len(), runs * count * rows as usize, "the picks' rows");
         let kernels = (self.int8_for(table.kind, cols)).expect("checked by the table");
-        let Kernel { name, function } = &kernels.picked;
-        let block_rows = single_int8_rows(table.kind);
+        let kernel = &kernels.picked;
         let config = LaunchConfig {
             grid_dim: (
-                single_blocks(table.kind, rows as usize, cols),
+                single_blocks(kernel, rows as usize, cols),
                 u32::try_from(runs * count).expect("picks fit in u32"),
                 1,
             ),
-            block_dim: (block_rows * 32, 1, 1),
+            block_dim: (kernel.threads, 1, 1),
             shared_mem_bytes: 0,
         };
         let stride = i32::try_from(stride).expect("a row's bytes fit in i32");
         let [per_row, count_arg, span] =
             [per_row, count, matrices / runs].map(|n| i32::try_from(n).expect("fits in i32"));
-        let mut launch = self.stream.launch_builder(function);
+        let mut launch = self.stream.launch_builder(&kernel.function);
         launch
             .arg(&*table.addresses)
             .arg(picks)
@@ -1634,7 +1642,7 @@ impl Gpu {
             .arg(&per_row)
             .arg(&count_arg)
             .arg(&span);
-        self.timed(name, runs * count * table.bytes, || {
+        self.timed(kernel.name, runs * count * table.bytes, || {
             // SAFETY: each block reads the matrix its pick names in its run, held by the table, `rows`
             // rows of `cols` values of their type, and its int8 row of `rounded`, and writes its
             // pick's `rows` floats of `out`.
@@ -1978,7 +1986,7 @@ impl Gpu {
                 }
             }
             let pointers = self.upload(&pointers)?;
-            for (tiles, Kernel { name, function }) in [(wide_tiles, wide), (tiles, narrow)] {
+            for (tiles, Kernel { name, function, .. }) in [(wide_tiles, wide), (tiles, narrow)] {
                 if tiles.is_empty() {
                     continue;
                 }
@@ -3679,21 +3687,24 @@ impl GpuMatrix {
             let (spans, out) = ((&[(0, tokens)][..], 1), &mut out.slice_mut(..));
             return gpu.spread_products(Sums::Single, &[self], spans, |t| t, rounded, out);
         }
-        let block_rows = single_int8_rows(self.kind);
-        let (Kernel { name, function }, blocks) = if tokens == 1 {
-            let blocks = single_blocks(self.kind, self.rows(), self.cols());
-            (&kernels.single, blocks)
+        let (kernel, blocks) = if tokens == 1 {
+            let kernel = &kernels.single;
+            (kernel, single_blocks(kernel, self.rows(), self.cols()))
         } else {
-            (&kernels.few, self.rows.unsigned_abs().div_ceil(block_rows))
+            let kernel = &kernels.few;
+            (
+                kernel,
+                self.rows.unsigned_abs().div_ceil(kernel.threads / 32),
+            )
         };
         let config = LaunchConfig {
             grid_dim: (blocks, 1, 1),
-            block_dim: (block_rows * 32, 1, 1),
+            block_dim: (kernel.threads, 1, 1),
             shared_mem_bytes: 0,
         };
         let bytes = self.bytes();
         let count = i32::try_from(tokens).expect("a few tokens fit in i32");
-        let mut launch = gpu.stream.launch_builder(function);
+        let mut launch = gpu.stream.launch_builder(&kernel.function);
         launch
             .arg(&bytes)
             .arg(rounded)
@@ -3703,7 +3714,7 @@ impl GpuMatrix {
         if tokens != 1 {
             launch.arg(&count);
         }
-        gpu.timed(name, self.at.len(), || {
+        gpu.timed(kernel.name, self.at.len(), || {
             // SAFETY: the kernel reads `rows` rows of `cols` values of the matrix's type from
             // `bytes`, `tokens` int8 rows from `rounded`, and writes `tokens` × `rows` floats to
             // `out`, which are the sizes of the buffers given.
@@ -3731,7 +3742,7 @@ impl GpuMatrix {
             return self.few_in_int8(gpu, kernels, rounded, out, tokens);
         }
         let bytes = self.bytes();
-        let (tile, Kernel { name, function }) = if count <= INT8_NARROW {
+        let (tile, Kernel { name, function, .. }) = if count <= INT8_NARROW {
             (INT8_NARROW, &kernels.narrow)
         } else {
             (INT8_WIDE, &kernels.wide)

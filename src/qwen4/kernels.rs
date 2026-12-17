@@ -5,9 +5,7 @@ mod tests;
 
 use crate::backend::Qwen4;
 use crate::gguf::GgmlType;
-use crate::gpu::{
-    Buffer, Gpu, GpuError, GpuMatrix, int8_row_bytes, single_blocks, single_int8_rows,
-};
+use crate::gpu::{Buffer, Gpu, GpuError, GpuMatrix, int8_row_bytes};
 use crate::index::IndexKernels;
 use crate::rows::{RowKernels, THREADS, int, spread};
 use crate::tokens::TokenId;
@@ -777,9 +775,10 @@ impl<'g> Kernels<'g> {
         for size in &sizes {
             launch.arg(size);
         }
+        let (blocks, threads) = self.gpu.single_launch(out);
         let config = LaunchConfig {
-            grid_dim: (single_blocks(out.kind(), rows, cols), 1, 1),
-            block_dim: (single_int8_rows(out.kind()) * 32, 1, 1),
+            grid_dim: (blocks, 1, 1),
+            block_dim: (threads, 1, 1),
             shared_mem_bytes: 0,
         };
         self.gpu.timed(c"hyper_write_out", weights.len(), || {

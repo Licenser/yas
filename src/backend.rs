@@ -366,10 +366,32 @@ pub(crate) enum Few<K = Entry> {
         eight: K,
         /// Eight, for the floats of [`Grouped::Whole`].
         whole: K,
+        /// Bytes of shared memory a block's tables take, the `TABLES` of the kernels' decoder.
+        tables: usize,
     },
     /// A block to each matrix's rows, with the kernels of [`Int8`].
     Apart,
 }
+
+/// [`Few::Rows`] of `$kind` in the module `$matrix`, its tables of `$tables` bytes.
+macro_rules! rows_spread {
+    ($matrix:ident, $kind:ident, $tables:expr) => {
+        pastey::paste! {
+            crate::backend::Few::Rows {
+                two: $matrix::[<INT8_SPREAD_ $kind _2>],
+                eight: $matrix::[<INT8_SPREAD_ $kind _8>],
+                whole: $matrix::[<INT8_SPREAD_WHOLE_ $kind>],
+                tables: $tables,
+            }
+        }
+    };
+}
+use rows_spread;
+
+/// Bytes of the spread kernels' tables of grids and signs, by type.
+const IQ2_XXS_TABLES: usize = (256 + 128) * 4;
+const IQ2_XS_TABLES: usize = (512 + 128) * 4;
+const IQ1_M_TABLES: usize = 2 * 2048 * 4;
 
 /// The [`Floats`] of `$kind` in the module `$matrix`.
 macro_rules! floats {
