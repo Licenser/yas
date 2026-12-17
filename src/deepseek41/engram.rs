@@ -6,41 +6,15 @@ mod tests;
 
 use crate::deepseek41::config::Config;
 use crate::deepseek41::kernels::{COPIES, Kernels};
-use crate::gpu::{Buffer, Gpu, GpuError, Lane};
+use crate::gpu::{Buffer, GpuError};
+use crate::lookup::{self, Lookup};
 use crate::matrix::Matrix;
 use crate::ngram::Hashes;
 use crate::ops::{mean_square, sigmoid};
-use crate::probes;
 use crate::rows::THREADS;
-use crate::threads::crew;
 use crate::weights::Weights;
 use cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg};
-use rayon::{ThreadPool, ThreadPoolBuilder};
-use std::sync::{LazyLock, OnceLock};
-
-/// Threads that read the tables' rows ahead, more than the CPU has cores, as they wait for the disk.
-const READERS: usize = 64;
-
-/// The most rows one read-ahead job reads in turn.
-const ROWS_A_READ: usize = 64;
-
-/// Jobs of a look-up for each thread of the crew, so that none waits long for the last.
-const LOOK_UPS_A_THREAD: usize = 16;
-
-/// The threads that read the tables' rows ahead of the layers, on the CPUs of the thread that first
-/// asks for them.
-static READ_AHEAD: LazyLock<ThreadPool> = LazyLock::new(|| {
-    let builder = ThreadPoolBuilder::new().num_threads(READERS);
-    builder
-        .thread_name(|i| format!("engram-{i}"))
-        // The thread that runs the layers takes the CPUs first, as reads ahead can wait.
-        .start_handler(|_| {
-            // SAFETY: setpriority only lowers the calling thread's own priority.
-            unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
-        })
-        .build()
-        .expect("the read-ahead threads start")
-});
+use std::sync::OnceLock;
 
 /// The smallest magnitude the gate's signed square root takes, as the reference trains with.
 const GATE_FLOOR: f32 = 1e-6;
@@ -96,7 +70,7 @@ impl<'a> Engram<'a> {
             reason = "the reference scales in f32"
         )]
         let scale = (config.dim as f64).powf(-0.5) as f32;
-        LazyLock::force(&READ_AHEAD);
+        lookup::start_readers();
         Self {
             table,
             kv,
@@ -121,8 +95,9 @@ impl<'a> Engram<'a> {
     ///
     /// When `stream` is not a copy of each copy for each token of `hashes`.
     pub fn apply(&self, hashes: &Hashes, stream: &mut [f32]) {
-        let mut looked_up = vec![0.0; hashes.layer(self.index).len() * self.table.cols()];
-        self.look_up(hashes, &mut looked_up);
+        let lookup = self.lookup(hashes);
+        let mut looked_up = vec![0.0; lookup.values()];
+        lookup.decode(&mut looked_up);
         let dim = self.weight.len() / self.copies;
         assert_eq!(
             stream.len(),
@@ -149,27 +124,18 @@ impl<'a> Engram<'a> {
         }
     }
 
-    /// The table's rows each token of `hashes` looks up, side by side, on `gpu`, copied on `lane`.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot hold or take them.
-    pub fn look_up_on_gpu(
-        &self,
-        gpu: &Gpu,
-        hashes: &Hashes,
-        lane: Lane,
-    ) -> Result<Buffer<f32>, GpuError> {
-        let len = hashes.layer(self.index).len() * self.table.cols();
-        let fill = |out: &mut [f32]| self.look_up(hashes, out);
-        match lane {
-            Lane::Work => gpu.upload_filled(len, fill),
-            Lane::Copies => gpu.copy_filled(len, fill),
+    /// The table's rows each token of `hashes` looks up, side by side.
+    #[must_use]
+    pub fn lookup<'m>(&'m self, hashes: &'m Hashes) -> Lookup<'m> {
+        Lookup {
+            index: self.index,
+            table: &self.table,
+            rows: hashes.layer(self.index),
         }
     }
 
     /// [`Engram::apply`] on the GPU of `kernels`, to `streams` there, of the rows `looked_up`
-    /// holds from [`Engram::look_up_on_gpu`].
+    /// holds of [`Engram::lookup`].
     ///
     /// # Errors
     ///
@@ -223,53 +189,6 @@ impl<'a> Engram<'a> {
             Ok(())
         })
     }
-
-    /// Writes into `out` the rows each token of `hashes` reads from the table, side by side.
-    fn look_up(&self, hashes: &Hashes, out: &mut [f32]) {
-        let rows = hashes.layer(self.index);
-        let width = self.table.cols();
-        assert_eq!(out.len(), rows.len() * width, "a row for each lookup");
-        probes::look_up_start(self.index, rows.len());
-        let crew = crew();
-        let each = rows.len().div_ceil(crew.threads() * LOOK_UPS_A_THREAD);
-        let tasks = rows.chunks(each).zip(out.chunks_mut(each * width));
-        crew.for_each(tasks.collect(), |(rows, out): (&[usize], &mut [f32])| {
-            for (&row, out) in rows.iter().zip(out.chunks_exact_mut(width)) {
-                self.table.row(row, out);
-            }
-        });
-        probes::look_up_done(self.index);
-    }
-
-    /// Reads the table's rows that the tokens of `hashes` look up into memory, in jobs on `scope`.
-    fn read_ahead<'s>(&'s self, hashes: &'s Hashes, scope: &rayon::ScopeFifo<'s>) {
-        let rows = hashes.layer(self.index);
-        // A short pass reaches its first engram soon, so its few rows are read side by side.
-        let each = rows.len().div_ceil(READERS).clamp(1, ROWS_A_READ);
-        for rows in rows.chunks(each) {
-            scope.spawn_fifo(move |_| {
-                probes::read_ahead_start(self.index, rows.len());
-                for &row in rows {
-                    self.table.touch_row(row);
-                }
-                probes::read_ahead_done(self.index);
-            });
-        }
-    }
-}
-
-/// Runs `work` while the rows that `engrams` look up for the tokens of `hashes` are read into
-/// memory on threads of their own, the earliest layer's first.
-pub fn reading_ahead<R>(engrams: &[&Engram], hashes: &Hashes, work: impl FnOnce() -> R) -> R {
-    READ_AHEAD.in_place_scope_fifo(|scope| {
-        // One job queues the reads, as waking the threads takes longer than a layer waits.
-        scope.spawn_fifo(|scope| {
-            for engram in engrams {
-                engram.read_ahead(hashes, scope);
-            }
-        });
-        work()
-    })
 }
 
 impl Engram<'_> {

@@ -119,7 +119,7 @@ fn lookups_on_the_gpu_match_the_reference() {
             let mut streams = gpu
                 .upload(&input[start * width..(start + chunk) * width])
                 .unwrap();
-            let rows = engram.look_up_on_gpu(&gpu, &hashes, lane).unwrap();
+            let rows = engram.lookup(&hashes).on_gpu(&gpu, lane).unwrap();
             engram
                 .apply_on_gpu(&kernels, &hashes, &rows, &mut streams)
                 .unwrap();

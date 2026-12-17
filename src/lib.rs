@@ -19,6 +19,7 @@ pub mod gui;
 pub mod index;
 mod kernels;
 pub mod logprobs;
+pub mod lookup;
 pub mod markdown;
 pub mod matrix;
 pub mod model;

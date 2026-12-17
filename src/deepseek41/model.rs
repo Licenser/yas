@@ -10,7 +10,7 @@ use crate::deepseek41::attention::{
     self, Attention, GpuHandoff, Handoff, Memory, Vectors, key_bytes,
 };
 use crate::deepseek41::config::{self, Config};
-use crate::deepseek41::engram::{self, Engram};
+use crate::deepseek41::engram::Engram;
 use crate::deepseek41::hyper::{HyperConnection, Mix, Step, collapse, expand_and_collapse};
 use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Columns, Kernels, PART_KEYS, PARTS_BYTES};
 use crate::deepseek41::load::{LoadError, Loader, Sublayer, mixes_for_sublayers};
@@ -26,6 +26,7 @@ use crate::gpu::{
     Arena, Buffer, Bytes, CopyMemory, Download, Gpu, GpuError, Graph, Lane, Marker, SPAN_ALIGN,
     TokenFloats, Tokens,
 };
+use crate::lookup::reading_ahead;
 use crate::matrix::{Matrix, Resident};
 use crate::ngram::{Hashes, Lookback, NgramHash};
 use crate::ops::rms_norm;
@@ -2568,7 +2569,8 @@ impl<'a> Model<'a> {
         let (Read { normed, logits }, hidden, picks) = match &self.ngrams {
             Some(ngrams) if !engrams.is_empty() => {
                 let hashes = ngrams.hash(tokens, &mut sequence.lookback.clone());
-                engram::reading_ahead(&engrams, &hashes, || passes(sequence))
+                let lookups: Vec<_> = engrams.iter().map(|e| e.lookup(&hashes)).collect();
+                reading_ahead(&lookups, || passes(sequence))
             }
             _ => passes(sequence),
         };
@@ -2915,7 +2917,7 @@ impl<'m, 'b> LookedUp<'m, 'b> {
         if let (Some(engram), Some(hashes), Some(rows @ None)) =
             (engram, self.hashes, self.rows.get_mut(i))
         {
-            *rows = Some(engram.look_up_on_gpu(self.gpu, hashes, self.lane)?);
+            *rows = Some(engram.lookup(hashes).on_gpu(self.gpu, self.lane)?);
         }
         Ok(())
     }
