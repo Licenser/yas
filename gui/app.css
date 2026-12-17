@@ -535,6 +535,51 @@ select {
   height: 36px;
 }
 
+/* The efforts side by side, the chosen one lit. */
+.effort {
+  display: flex;
+  align-items: stretch;
+  height: 36px;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 2px;
+  background: var(--code);
+  font: 600 13px/1 var(--display);
+}
+
+.effort__title,
+.effort__level {
+  display: flex;
+  align-items: center;
+  padding: 0 12px;
+  color: var(--ink-2);
+}
+
+.effort__title {
+  border-right: 1px solid var(--border);
+}
+
+.effort__level {
+  position: relative;
+  cursor: pointer;
+}
+
+.effort__level:hover {
+  color: var(--ink);
+}
+
+.effort__level:has(:checked) {
+  background: var(--track);
+  box-shadow: inset 0 -2px var(--accent);
+  color: var(--ink);
+}
+
+.effort__level:has(:focus-visible) {
+  outline: 2px solid var(--accent-ink);
+  outline-offset: 1px;
+}
+
 .composer__hint {
   margin: 0 8px 0 auto;
   color: var(--ink-2);
@@ -555,9 +600,21 @@ select {
     display: none;
   }
 
-  .composer__tools select {
-    flex: 0 1 auto;
-    min-width: 0;
+  .composer__tools {
+    flex-wrap: wrap;
+  }
+
+  .effort__title {
+    display: none;
+  }
+
+  .effort {
+    max-width: 100%;
+    overflow-x: auto;
+  }
+
+  .effort__level {
+    padding: 0 10px;
   }
 
   .composer__tools .quiet {

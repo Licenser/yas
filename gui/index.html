@@ -48,15 +48,17 @@
       <label class="unseen" for="entry">Message</label>
       <textarea id="entry" rows="1" placeholder="Message" required autofocus></textarea>
       <div class="composer__tools">
-        <label class="unseen" for="budget">Thinking budget, in tokens</label>
-        <select id="budget" title="Thinking budget, in tokens">
-          <option value="">Thinking: off</option>
-          <option value="1024">Thinking: 1k</option>
-          <option value="2048">Thinking: 2k</option>
-          <option value="4096">Thinking: 4k</option>
-          <option value="8192">Thinking: 8k</option>
-          <option value="16384">Thinking: 16k</option>
-          <option value="-1">Thinking: no limit</option>
+        <fieldset class="effort" id="effort" title="How much the model thinks before it answers. A change in the middle of a chat may have it read the chat again.">
+          <legend class="unseen">Thinking</legend>
+        </fieldset>
+        <label class="unseen" for="budget">Most tokens to think for</label>
+        <select id="budget" title="Most tokens to think for" hidden>
+          <option value="">No limit</option>
+          <option value="1024">Up to 1k</option>
+          <option value="2048">Up to 2k</option>
+          <option value="4096">Up to 4k</option>
+          <option value="8192">Up to 8k</option>
+          <option value="16384">Up to 16k</option>
         </select>
         <button type="button" class="quiet" id="new">New chat</button>
         <span class="composer__hint">Shift + Enter for a new line</span>

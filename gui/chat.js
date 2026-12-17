@@ -1,6 +1,7 @@
 // The chat: sends the conversation and shows each answer as the server writes it.
 import { html } from "./charts.js";
 import { copyButton } from "./copy.js";
+import { effort, offer } from "./effort.js";
 import { loaded } from "./loading.js";
 import { KEY, Refused, Server } from "./server.js";
 import { lines, parsed, typing } from "./typing.js";
@@ -57,7 +58,9 @@ function refused(error) {
 async function greet() {
   try {
     await loaded(server);
-    const name = await server.model();
+    const loadedModel = await server.model();
+    const name = loadedModel?.id;
+    offer(loadedModel?.reasoning_efforts ?? []);
     model.textContent = name ?? "no model loaded";
     hello.textContent = name ? `${name} is ready.` : "No model is loaded.";
     document.documentElement.classList.toggle("lit", Boolean(name));
@@ -202,7 +205,8 @@ async function ask() {
   let timings = null;
   let finish = null;
   try {
-    for await (const event of server.answer(talk, Number(budget.value), control.signal)) {
+    const asking = { effort: effort(), budget: Number(budget.value) };
+    for await (const event of server.answer(talk, asking, control.signal)) {
       if (event.thought) answer.thought += event.thought;
       if (event.text) answer.content += event.text;
       if (event.finish) finish = event.finish;
