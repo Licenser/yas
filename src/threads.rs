@@ -1,18 +1,19 @@
-//! The engine's worker threads: one per physical core, each pinned to it, leaving the core of
-//! CPU 0 to the engine thread and the HTTP layer.
+//! The engine's threads: one per physical core the process may use, each pinned to it. The fastest
+//! core is the engine thread's, which runs the model's passes; the others are its crew's.
 
 #[cfg(test)]
 mod tests;
 
 use std::cell::Cell;
-use std::collections::BTreeSet;
-use std::fs;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hint::spin_loop;
-use std::io;
 use std::panic::{self, AssertUnwindSafe};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
+use std::{fs, io};
 
 /// Bytes a thread of the crew copies at a time.
 const COPIED: usize = 2 << 20;
@@ -21,9 +22,6 @@ const COPIED: usize = 2 << 20;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Cpu(pub usize);
 
-/// The CPU of the thread that runs the model's passes, on the core the workers leave free.
-pub const ENGINE_CPU: Cpu = Cpu(0);
-
 /// Why the engine's threads could not start.
 #[derive(Debug, thiserror::Error)]
 pub enum ThreadsError {
@@ -31,104 +29,165 @@ pub enum ThreadsError {
     Topology(#[source] io::Error),
     #[error("malformed CPU sibling list {0:?}")]
     Siblings(String),
-    #[error("no core is left for the engine")]
-    NoCores,
-    #[error("the engine's crew has already started")]
+    #[error("the system does not tell which CPUs the process may use")]
+    NoCpus,
+    #[error("the engine's threads have already started")]
     Started,
 }
 
-/// The first logical CPU of each physical core this process may run on, but CPU 0's core.
-///
-/// # Errors
-///
-/// [`ThreadsError`] when the topology cannot be read or leaves no core.
-pub fn engine_cpus() -> Result<Vec<Cpu>, ThreadsError> {
-    let allowed: BTreeSet<usize> = core_affinity::get_core_ids()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|core| core.id)
-        .collect();
-    let lists = allowed
-        .iter()
-        .map(|cpu| {
-            fs::read_to_string(format!(
-                "/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
-            ))
+/// What the system tells of a CPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Told {
+    cpu: Cpu,
+    /// The lowest CPU of its core, whether or not the process may use it.
+    core: Cpu,
+    /// How fast it is beside the others, in no unit.
+    speed: usize,
+}
+
+/// The CPUs the engine's threads keep to, each on a core of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Cpus {
+    engine: Cpu,
+    crew: Vec<Cpu>,
+}
+
+impl Cpus {
+    /// The CPUs of this machine for the process, as many as it may keep busy.
+    fn of_machine() -> Result<Self, ThreadsError> {
+        let allowed = core_affinity::get_core_ids().ok_or(ThreadsError::NoCpus)?;
+        let told = (allowed.iter())
+            .map(|core| Told::of(Cpu(core.id)))
+            .collect::<Result<Vec<_>, _>>()?;
+        // A control group may grant less time than its CPUs have.
+        let most = thread::available_parallelism().map_or(told.len(), usize::from);
+        Self::among(&told, most).ok_or(ThreadsError::NoCpus)
+    }
+
+    /// The lowest CPU of each core of `told`, the fastest cores first and at most `most`: the first
+    /// is the engine thread's. `None` without a CPU.
+    fn among(told: &[Told], most: usize) -> Option<Self> {
+        let mut cores: BTreeMap<Cpu, Told> = BTreeMap::new();
+        for told in told {
+            let first = cores.entry(told.core).or_insert(*told);
+            if told.cpu < first.cpu {
+                *first = *told;
+            }
+        }
+        let mut cores: Vec<Told> = cores.into_values().collect();
+        cores.sort_by_key(|core| (Reverse(core.speed), core.cpu));
+        let mut cpus = cores.into_iter().map(|core| core.cpu).take(most.max(1));
+        let engine = cpus.next()?;
+        Some(Self {
+            engine,
+            crew: cpus.collect(),
         })
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(ThreadsError::Topology)?;
-    let cpus: Vec<Cpu> = first_of_each_core(lists.iter().map(|list| list.trim()))?
-        .into_iter()
-        .filter(|cpu| allowed.contains(&cpu.0))
-        .collect();
-    if cpus.is_empty() {
-        return Err(ThreadsError::NoCores);
+    }
+}
+
+impl Told {
+    fn of(cpu: Cpu) -> Result<Self, ThreadsError> {
+        let folder = format!("/sys/devices/system/cpu/cpu{}", cpu.0);
+        let read = |name: &str| fs::read_to_string(Path::new(&folder).join(name));
+        let list = read("topology/thread_siblings_list").map_err(ThreadsError::Topology)?;
+        let siblings = siblings(list.trim())?;
+        // The kernel's own measure, which not every one tells, else the highest clock.
+        let speed = ["cpu_capacity", "cpufreq/cpuinfo_max_freq"]
+            .iter()
+            .find_map(|name| read(name).ok()?.trim().parse().ok());
+        Ok(Self {
+            cpu,
+            core: siblings.first().copied().unwrap_or(cpu),
+            speed: speed.unwrap_or(0),
+        })
+    }
+}
+
+/// The CPUs of a kernel CPU list such as `0,24` or `0-1`, in order.
+fn siblings(text: &str) -> Result<BTreeSet<Cpu>, ThreadsError> {
+    let malformed = || ThreadsError::Siblings(text.to_owned());
+    let number = |text: &str| text.parse::<usize>().map_err(|_| malformed());
+    let mut cpus = BTreeSet::new();
+    for item in text.split(',') {
+        let (first, last) = item.split_once('-').unwrap_or((item, item));
+        let (first, last) = (number(first)?, number(last)?);
+        if first > last {
+            return Err(malformed());
+        }
+        cpus.extend((first..=last).map(Cpu));
     }
     Ok(cpus)
 }
 
-/// Starts the [`crew`], with a thread pinned to each of `cpus`. The calling thread keeps every CPU
-/// the process may use, as do the threads it starts later, which take that CPU mask.
+/// The engine thread's CPU and the crew beside it.
+struct Engine {
+    cpu: Option<Cpu>,
+    crew: Crew,
+}
+
+impl Engine {
+    fn new(cpus: &Cpus) -> Self {
+        Self {
+            cpu: Some(cpus.engine),
+            crew: Crew::new(&cpus.crew),
+        }
+    }
+}
+
+/// What [`start`] starts, else started at first use.
+static ENGINE: OnceLock<Engine> = OnceLock::new();
+
+fn engine() -> &'static Engine {
+    ENGINE.get_or_init(|| match Cpus::of_machine() {
+        Ok(cpus) => Engine::new(&cpus),
+        Err(error) => {
+            tracing::warn!("{error}: the CPU's work runs on one thread");
+            Engine {
+                cpu: None,
+                crew: Crew::new(&[]),
+            }
+        }
+    })
+}
+
+/// Starts the [`crew`], a thread pinned to each core the process may use but the engine thread's.
+/// The calling thread keeps every CPU the process may use, as do the threads it starts later, which
+/// take that CPU mask.
 ///
 /// # Errors
 ///
-/// [`ThreadsError`] when `cpus` is empty or the crew has already started.
-pub fn start(cpus: &[Cpu]) -> Result<(), ThreadsError> {
-    if cpus.is_empty() {
-        return Err(ThreadsError::NoCores);
-    }
-    CREW.set(Crew::new(cpus)).map_err(|_| ThreadsError::Started)
+/// [`ThreadsError`] when the topology cannot be read or the crew has already started.
+pub fn start() -> Result<(), ThreadsError> {
+    let cpus = Cpus::of_machine()?;
+    tracing::debug!(
+        "the engine thread on CPU {}, its crew on {:?}",
+        cpus.engine.0,
+        cpus.crew
+    );
+    ENGINE
+        .set(Engine::new(&cpus))
+        .map_err(|_| ThreadsError::Started)
 }
 
-/// Keeps the calling thread on `cpu`, as it does the threads it starts later.
-pub fn pin(cpu: Cpu) {
+/// Keeps the calling thread, which runs the model's passes, on the core the crew leaves free, as
+/// it does the threads it starts later.
+pub fn keep_engine_core() {
+    if let Some(cpu) = engine().cpu {
+        pin(cpu);
+    }
+}
+
+/// The engine's crew.
+#[must_use]
+pub fn crew() -> &'static Crew {
+    &engine().crew
+}
+
+/// Keeps the calling thread on `cpu`.
+fn pin(cpu: Cpu) {
     if !core_affinity::set_for_current(core_affinity::CoreId { id: cpu.0 }) {
         tracing::warn!("cannot pin a thread to CPU {}", cpu.0);
     }
-}
-
-/// The lowest CPU of each core in `lists`, every CPU's sibling list, but the core of CPU 0.
-fn first_of_each_core<'a>(
-    lists: impl IntoIterator<Item = &'a str>,
-) -> Result<Vec<Cpu>, ThreadsError> {
-    let mut firsts = BTreeSet::new();
-    for list in lists {
-        let siblings = siblings(list)?;
-        if let Some(&first) = siblings.iter().min()
-            && first != 0
-        {
-            firsts.insert(Cpu(first));
-        }
-    }
-    Ok(firsts.into_iter().collect())
-}
-
-/// The CPUs of a kernel CPU list such as `0,24` or `0-1`.
-fn siblings(text: &str) -> Result<Vec<usize>, ThreadsError> {
-    let malformed = || ThreadsError::Siblings(text.to_owned());
-    let number = |text: &str| text.parse::<usize>().map_err(|_| malformed());
-    let mut cpus = Vec::new();
-    for item in text.split(',') {
-        match item.split_once('-') {
-            Some((first, last)) => {
-                let (first, last) = (number(first)?, number(last)?);
-                if first > last {
-                    return Err(malformed());
-                }
-                cpus.extend(first..=last);
-            }
-            None => cpus.push(number(item)?),
-        }
-    }
-    Ok(cpus)
-}
-
-/// The engine's crew, which [`start`] starts; else one on [`engine_cpus`], started at first use.
-static CREW: OnceLock<Crew> = OnceLock::new();
-
-/// The engine's crew.
-pub fn crew() -> &'static Crew {
-    CREW.get_or_init(|| Crew::new(&engine_cpus().unwrap_or_default()))
 }
 
 /// Threads pinned one to a CPU that run a job's tasks together with the thread that asks for it,

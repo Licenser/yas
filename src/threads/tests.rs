@@ -1,6 +1,8 @@
-use super::{Cpu, Crew, ENGINE_CPU, ThreadsError, first_of_each_core};
+use super::{Cpu, Cpus, Crew, ThreadsError, Told, siblings};
 use proptest::collection::vec;
 use proptest::prelude::*;
+use std::collections::BTreeSet;
+use std::iter;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -10,84 +12,91 @@ fn cpus(ids: &[usize]) -> Vec<Cpu> {
     ids.iter().copied().map(Cpu).collect()
 }
 
-#[test]
-fn keeps_one_cpu_per_core_but_the_first_core() {
-    let lists = ["0,24", "1,25", "2,26", "0,24", "1,25", "2,26"];
-    assert_eq!(first_of_each_core(lists).unwrap(), cpus(&[1, 2]));
+fn told(cpu: usize, core: usize, speed: usize) -> Told {
+    let (cpu, core) = (Cpu(cpu), Cpu(core));
+    Told { cpu, core, speed }
 }
 
 #[test]
 fn reads_ranges_and_single_cpus() {
-    assert_eq!(
-        first_of_each_core(["0-1", "0-1", "2-3", "2-3"]).unwrap(),
-        cpus(&[2])
-    );
-    assert_eq!(first_of_each_core(["0", "1", "2"]).unwrap(), cpus(&[1, 2]));
-    assert_eq!(first_of_each_core(["0-0", "3-3"]).unwrap(), cpus(&[3]));
+    let read = |list| siblings(list).unwrap().into_iter().collect::<Vec<_>>();
+    assert_eq!(read("24,0"), cpus(&[0, 24]));
+    assert_eq!(read("0-1"), cpus(&[0, 1]));
+    assert_eq!(read("2-3,7"), cpus(&[2, 3, 7]));
 }
 
 #[test]
 fn rejects_malformed_lists() {
     for list in ["", "a", "1-", "3-1", "1,,2"] {
-        assert!(
-            matches!(first_of_each_core([list]), Err(ThreadsError::Siblings(_))),
-            "{list:?}"
-        );
+        let read = siblings(list);
+        assert!(matches!(read, Err(ThreadsError::Siblings(_))), "{list:?}");
     }
 }
 
-/// Splits CPUs `0..n` into cores of consecutive or interleaved siblings.
-fn topology() -> impl Strategy<Value = Vec<Vec<usize>>> {
-    (1_usize..16, 1_usize..3, any::<bool>()).prop_map(|(cores, smt, interleaved)| {
-        (0..cores)
-            .map(|core| {
-                (0..smt)
-                    .map(|thread| {
-                        if interleaved {
-                            thread * cores + core
-                        } else {
-                            core * smt + thread
-                        }
-                    })
-                    .collect()
-            })
-            .collect()
+/// The engine thread keeps the first of cores alike, and the fastest where they differ.
+#[test]
+fn the_engine_thread_keeps_the_fastest_core() {
+    let alike = [0, 1, 2].map(|core| told(core, core, 1024));
+    let engine = |told: &[Told]| Cpus::among(told, 8).unwrap();
+    assert_eq!(engine(&alike).engine, Cpu(0));
+    assert_eq!(engine(&alike).crew, cpus(&[1, 2]));
+    let differing = [told(0, 0, 400), told(1, 1, 1024), told(2, 2, 1024)];
+    assert_eq!(engine(&differing).engine, Cpu(1));
+    assert_eq!(engine(&differing).crew, cpus(&[2, 0]));
+}
+
+/// This machine tells its CPUs, and the engine's are among those the process may use.
+#[test]
+fn the_machine_tells_its_cpus() {
+    let Cpus { engine, crew } = Cpus::of_machine().unwrap();
+    let allowed: Vec<usize> = (core_affinity::get_core_ids().unwrap().iter())
+        .map(|core| core.id)
+        .collect();
+    assert!(allowed.contains(&engine.0) && crew.iter().all(|cpu| allowed.contains(&cpu.0)));
+}
+
+/// The CPUs of up to 16 cores of one or two siblings, numbered together or apart, some of them
+/// faster, of which the process may use any.
+fn topology() -> impl Strategy<Value = Vec<Told>> {
+    let shape = (1_usize..16, 1_usize..3, any::<bool>());
+    (shape, vec((any::<bool>(), 1_usize..3), 32), any::<u32>()).prop_map(|(shape, of, order)| {
+        let (cores, smt, interleaved) = shape;
+        let number = |core: usize, thread: usize| {
+            if interleaved {
+                thread * cores + core
+            } else {
+                core * smt + thread
+            }
+        };
+        let all = (0..cores).flat_map(|core| (0..smt).map(move |thread| (core, thread)));
+        let all = all.map(|(core, thread)| told(number(core, thread), number(core, 0), of[core].1));
+        let mut told: Vec<Told> = all.filter(|told| of[told.cpu.0].0).collect();
+        told.sort_by_key(|told| told.cpu.0.wrapping_mul(order as usize | 1) % 37);
+        told
     })
 }
 
 proptest! {
-    /// Each core but CPU 0's yields its lowest CPU once, in order, whatever order CPUs are listed in.
+    /// Whichever CPUs the process may use, in whatever order they are told, the engine's threads
+    /// take one it may use of each of its cores, no core twice, up to the most it may keep busy.
     #[test]
-    fn one_cpu_per_core(cores in topology(), order in vec(any::<u32>(), 64)) {
-        let mut listed: Vec<(usize, String)> = cores
-            .iter()
-            .flat_map(|siblings| {
-                let list = siblings.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
-                siblings.iter().map(move |&cpu| (cpu, list.clone()))
-            })
-            .collect();
-        listed.sort_by_key(|(cpu, _)| order[*cpu % order.len()]);
-        let mut expected: Vec<usize> = cores
-            .iter()
-            .filter(|siblings| !siblings.contains(&0))
-            .map(|siblings| *siblings.iter().min().unwrap())
-            .collect();
-        expected.sort_unstable();
-        let got = first_of_each_core(listed.iter().map(|(_, list)| list.as_str())).unwrap();
-        prop_assert_eq!(got, cpus(&expected));
-    }
-
-    /// No worker is pinned to the core of the engine thread's CPU, so the thread that runs the
-    /// passes never shares a core with a worker that looks for jobs.
-    #[test]
-    fn no_worker_shares_the_engine_threads_core(cores in topology()) {
-        let lists: Vec<String> = cores
-            .iter()
-            .map(|siblings| siblings.iter().map(ToString::to_string).collect::<Vec<_>>().join(","))
-            .collect();
-        let workers = first_of_each_core(lists.iter().map(String::as_str)).unwrap();
-        let core = cores.iter().find(|siblings| siblings.contains(&ENGINE_CPU.0)).unwrap();
-        prop_assert!(workers.iter().all(|cpu| !core.contains(&cpu.0)));
+    fn one_cpu_per_core_the_process_may_use(told in topology(), most in 1_usize..20) {
+        let cores: BTreeSet<Cpu> = told.iter().map(|told| told.core).collect();
+        let Some(Cpus { engine, crew }) = Cpus::among(&told, most) else {
+            prop_assert!(told.is_empty());
+            return Ok(());
+        };
+        let of = |cpu: &Cpu| told.iter().find(|told| told.cpu == *cpu).copied();
+        let taken: Vec<Told> = iter::once(&engine).chain(&crew).filter_map(of).collect();
+        prop_assert_eq!(taken.len(), 1 + crew.len(), "only CPUs the process may use");
+        prop_assert_eq!(taken.len(), cores.len().min(most));
+        let on: BTreeSet<Cpu> = taken.iter().map(|told| told.core).collect();
+        prop_assert_eq!(on.len(), taken.len(), "a core each");
+        for (told_first, next) in taken.iter().zip(&taken[1..]) {
+            prop_assert!(told_first.speed >= next.speed, "the fastest first");
+        }
+        let lowest = |told: &&Told| told.core == taken[0].core;
+        prop_assert_eq!(told.iter().filter(lowest).map(|told| told.cpu).min(), Some(engine));
     }
 }
 

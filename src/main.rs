@@ -144,7 +144,7 @@ fn start(
 ) -> Result<oneshot::Receiver<()>, StartError> {
     let started = Instant::now();
     tracing::info!("loading {}", path.display());
-    threads::start(&threads::engine_cpus()?)?;
+    threads::start()?;
     let (opened, learned) = Opened::open(path, cli.asked(), load.progress())?;
     let metadata = opened.metadata();
     let tokenizer = Arc::new(Tokenizer::from_metadata(metadata)?);
@@ -273,7 +273,7 @@ impl Loading {
         let _alive = alive;
         let _ = loaded.send(Ok(holding.context));
         // Pinned once the load's threads have started, which then keep every CPU.
-        threads::pin(threads::ENGINE_CPU);
+        threads::keep_engine_core();
         let (rule, breaker) = reads.unzip();
         let drafts = (drafter.as_ref().zip(rule)).map(|(drafter, rule)| {
             let drafting = Drafting::new(drafter, rule, holding.context);

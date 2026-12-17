@@ -136,7 +136,7 @@ fn read(path: &Path) -> Result<Vec<u8>, BenchError> {
 
 /// Loads the model as the server does, then replays the answer and prints its speeds.
 fn run(cli: &Cli) -> Result<(), BenchError> {
-    threads::start(&threads::engine_cpus()?)?;
+    threads::start()?;
     let mut gguf = Gguf::open(&cli.model)?;
     for tables in &cli.tables {
         gguf.add(tables)?;
@@ -189,7 +189,7 @@ fn run(cli: &Cli) -> Result<(), BenchError> {
     };
     let readers = Readers::default();
     let mut model = Model::load(&gguf, config, &gpus, readers, PASS, placing.as_ref())?;
-    threads::pin(threads::ENGINE_CPU);
+    threads::keep_engine_core();
     if let Some(followed) = &followed {
         let mut traded = 0;
         while let swapped @ 1.. = model.follow(followed) {
