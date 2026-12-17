@@ -24,11 +24,11 @@ struct HyperConstants {
     float base[COEFFICIENTS];
 };
 
-// The sums a part of a token's columns gives `hyper_finish` before any projection: the squares of
-// its collapse and of its streams.
+// The sums a part of a token's columns gives before any projection: the squares of its collapse
+// and of its streams.
 constexpr int PART_SQUARES = 2;
 
-// The sums a part of a token's columns gives `hyper_finish` with a projection.
+// The sums a part of a token's columns gives with a projection.
 constexpr int PART_SUMS = PART_SQUARES + COEFFICIENTS;
 
 // Most tokens a block of `hyper_post_parts` takes, and the warps of its blocks.
@@ -179,27 +179,12 @@ extern "C" __global__ void __launch_bounds__(PART_WARPS * 32, 3)
     }
 }
 
-// Parts a thread of `hyper_finish` loads at once.
+// Parts a thread of `hyper_finish` and `hyper_mix` loads at once.
 constexpr int PARTS_AHEAD = 8;
 
-// For token blockIdx.y, a column a thread from column blockIdx.x * blockDim.x on: normalizes its
-// collapse in `out` and scales it by `weight`, from the `count` parts of `stride` sums each that
-// `hyper_post_parts` wrote, each summed in a fixed order; its int8 row goes to `rows` unless null, `n` a multiple
-// of 32. In block 0, unless `m` is null, turns the
-// parts' projection of the streams into the token's coefficients in `m`, after scaling it by one
-// over the streams' root mean square. Gates for pre and post, and comb made doubly stochastic by
-// Sinkhorn's normalizations; lane `target + COPIES * source` of the first warp holds that comb
-// value, and so does the lane 16 on.
-extern "C" __global__ void hyper_finish(const float* parts, int count, int stride, float* out, const float* weight,
-                                        float* m, const __grid_constant__ HyperConstants k, float eps, float norm_eps,
-                                        float mix_eps, int iterations, int n, uint8_t* rows) {
-    __shared__ float sums[PART_SQUARES + COEFFICIENTS];
-    const size_t token = blockIdx.y;
-    const float* mine = parts + token * count * stride;
-    const int warp = threadIdx.x / 32;
-    const bool mixing = m != nullptr && blockIdx.x == 0;
-    const int wanted = mixing ? stride : 1;
-    // Eight neighbouring lanes share a sum, each adding every eighth part, all sums at once.
+// Sum `i` of the `count` parts of `stride` sums each, in eight neighbouring lanes, each adding every eighth part; the
+// threads past the first `wanted` sums add nothing.
+__device__ __forceinline__ float parts_sum(const float* parts, int count, int stride, int wanted) {
     const int i = threadIdx.x / 8, eighth = threadIdx.x % 8;
     float total = 0.0f;
     if (i < wanted) {
@@ -209,7 +194,7 @@ extern "C" __global__ void hyper_finish(const float* parts, int count, int strid
 #pragma unroll
             for (int j = 0; j < PARTS_AHEAD; ++j) {
                 const int p = first + 8 * j;
-                ahead[j] = p < count ? mine[p * stride + i] : 0.0f;
+                ahead[j] = p < count ? parts[p * stride + i] : 0.0f;
             }
 #pragma unroll
             for (int j = 0; j < PARTS_AHEAD; ++j) {
@@ -220,20 +205,46 @@ extern "C" __global__ void hyper_finish(const float* parts, int count, int strid
     total += __shfl_xor_sync(0xffffffffu, total, 1);
     total += __shfl_xor_sync(0xffffffffu, total, 2);
     total += __shfl_xor_sync(0xffffffffu, total, 4);
-    if (i < wanted && eighth == 0) {
-        sums[i] = total;
+    return total;
+}
+
+// For token blockIdx.y, a column a thread from column blockIdx.x * blockDim.x on: normalizes its collapse in `out`
+// and scales it by `weight`, from the first of each of the `count` parts of `stride` sums `hyper_post_parts` wrote;
+// its int8 row goes to `rows` unless null, `n` a multiple of 32.
+extern "C" __global__ void hyper_finish(const float* parts, int count, int stride, float* out, const float* weight,
+                                        float eps, int n, uint8_t* rows) {
+    __shared__ float squares;
+    const size_t token = blockIdx.y;
+    const float total = parts_sum(parts + token * count * stride, count, stride, 1);
+    if (threadIdx.x == 0) {
+        squares = total;
     }
     __syncthreads();
     const int column = blockIdx.x * blockDim.x + threadIdx.x;
     if (column < n) {
-        const float scale = rsqrtf(sums[0] / static_cast<float>(n) + eps);
+        const float scale = rsqrtf(squares / static_cast<float>(n) + eps);
         const float value = weight[column] * (out[token * n + column] * scale);
         out[token * n + column] = value;
         if (rows != nullptr) {
             round_group(value, rows + token * int8_row_bytes(n), n, column / 32, threadIdx.x % 32);
         }
     }
-    if (!mixing || warp != 0) {
+}
+
+// Block (token), 8 threads a sum of a part: turns the projection of the token's streams of `n` columns, in the
+// `count` parts `hyper_post_parts` wrote with one, into the token's coefficients in `m`, after scaling it by one over
+// the streams' root mean square. Gates for pre and post, and comb made doubly stochastic by Sinkhorn's
+// normalizations; lane `target + COPIES * source` of the first warp holds that comb value, and so does the lane 16 on.
+extern "C" __global__ void hyper_mix(const float* parts, int count, float* m, const __grid_constant__ HyperConstants k,
+                                     float norm_eps, float mix_eps, int iterations, int n) {
+    __shared__ float sums[PART_SUMS];
+    const size_t token = blockIdx.x;
+    const float total = parts_sum(parts + token * count * PART_SUMS, count, PART_SUMS, PART_SUMS);
+    if (threadIdx.x < 8 * PART_SUMS && threadIdx.x % 8 == 0) {
+        sums[threadIdx.x / 8] = total;
+    }
+    __syncthreads();
+    if (threadIdx.x >= 32) {
         return;
     }
     const float r = rsqrtf(sums[1] / static_cast<float>(COPIES * n) + norm_eps);

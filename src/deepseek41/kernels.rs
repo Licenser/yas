@@ -187,6 +187,7 @@ pub struct Kernels<'g> {
     pub(crate) gpu: &'g Gpu,
     pub(crate) hyper_post_parts: CudaFunction,
     pub(crate) hyper_finish: CudaFunction,
+    pub(crate) hyper_mix: CudaFunction,
     pub(crate) engram_gate: CudaFunction,
     /// The kernels over rows that any model runs.
     pub(crate) rows: RowKernels<'g>,
@@ -326,6 +327,7 @@ impl<'g> Kernels<'g> {
             gpu,
             hyper_post_parts: load("hyper_post_parts")?,
             hyper_finish: load("hyper_finish")?,
+            hyper_mix: load("hyper_mix")?,
             engram_gate: load("engram_gate")?,
             rows: RowKernels::new(gpu)?,
             index: IndexKernels::new(gpu)?,

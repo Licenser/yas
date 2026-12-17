@@ -11,7 +11,7 @@ use crate::deepseek41::attention::{
 use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::engram::{self, Engram};
 use crate::deepseek41::hyper::{
-    Collapsed, HyperConnection, Mix, collapse, expand_and_collapse, expand_collapse_and_mix,
+    Collapsed, HyperConnection, Mix, Step, collapse, expand_and_collapse,
 };
 use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Columns, Kernels, PART_KEYS, PARTS_BYTES};
 use crate::deepseek41::load::{LoadError, Loader, Sublayer};
@@ -2674,31 +2674,27 @@ impl Block<'_> {
         // Attention's lane takes in its hyper-connection's mix, as on the host.
         let tokens = streams.len() / (COPIES * attention_norm.len());
         probes::attention_start(self.layer, tokens);
-        let (x, attention_mixes) = expand_collapse_and_mix(
+        let step = Step {
             kernels,
-            output,
-            streams,
             coefficients,
-            attention_norm,
+            weight: attention_norm,
             eps,
-            next,
-            self.attention.reads_int8(kernels.gpu, tokens),
-        )?;
-        let output = attend(x.tokens())?;
+        };
+        let rounded = self.attention.reads_int8(kernels.gpu, tokens);
+        let (_, attention_mixes, output) =
+            step.mix_beside(output, streams, next, rounded, |x| attend(x.tokens()))?;
         probes::attention_done(self.layer);
         probes::moe_start(self.layer, tokens);
         // The experts read the copies as attention's coefficients collapse them.
-        let (x, mixes) = expand_collapse_and_mix(
-            kernels,
-            Some(&output),
-            streams,
-            &attention_mixes,
-            moe_norm,
-            eps,
-            &self.moe_hyper,
-            self.moe.reads_int8(kernels.gpu, tokens),
-        )?;
-        let experts = self.moe.start_on_gpu(kernels, x.tokens())?;
+        let step = Step {
+            coefficients: &attention_mixes,
+            weight: moe_norm,
+            ..step
+        };
+        let rounded = self.moe.reads_int8(kernels.gpu, tokens);
+        let start = |x: &Collapsed| self.moe.start_on_gpu(kernels, x.tokens());
+        let (x, mixes, experts) =
+            step.mix_beside(Some(&output), streams, &self.moe_hyper, rounded, start)?;
         Ok(Started { x, mixes, experts })
     }
 

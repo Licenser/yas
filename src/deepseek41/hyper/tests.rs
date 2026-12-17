@@ -1,13 +1,10 @@
-use super::{
-    Collapsed, HyperConnection, Mix, RUN, Step, collapse, expand_and_collapse,
-    expand_collapse_and_mix,
-};
+use super::{HyperConnection, Mix, RUN, Step, collapse, expand_and_collapse};
 use crate::deepseek41::config::Hyper;
 use crate::deepseek41::fixture::{Reference, assert_close, onto};
 use crate::deepseek41::kernels::{COEFFICIENTS, Kernels};
 use crate::deepseek41::load::{Loader, Sublayer};
 use crate::gguf::GgmlType;
-use crate::gpu::{Gpu, int8_row_bytes};
+use crate::gpu::Gpu;
 use crate::matrix::{Matrix, Resident};
 use crate::ops::rms_norm;
 use crate::weights::{Weights, read_in};
@@ -77,17 +74,15 @@ fn mixes_on_gpu(hyper: &mut HyperConnection, streams: &[f32]) -> Vec<f32> {
     let mut streams = GPU.upload(streams).unwrap();
     let coefficients = GPU.upload(&vec![0.0; tokens * COEFFICIENTS]).unwrap();
     let weight = GPU.upload(&vec![1.0; width / COPIES]).unwrap();
-    let (_, mixes) = expand_collapse_and_mix(
-        &KERNELS,
-        None,
-        &mut streams,
-        &coefficients,
-        &weight,
-        1e-6,
-        hyper,
-        false,
-    )
-    .unwrap();
+    let step = Step {
+        kernels: &KERNELS,
+        coefficients: &coefficients,
+        weight: &weight,
+        eps: 1e-6,
+    };
+    let (_, mixes, ()) = step
+        .mix_beside(None, &mut streams, hyper, false, |_| Ok(()))
+        .unwrap();
     GPU.download(&mixes).unwrap()
 }
 
@@ -326,6 +321,7 @@ proptest! {
         let output = added.then_some(&*outputs);
         let coefficients = GPU.upload(&coefficients).unwrap();
         let weight = GPU.upload(&weight).unwrap();
+        let step = Step { kernels: &KERNELS, coefficients: &coefficients, weight: &weight, eps };
         let collapsed = match next {
             None => {
                 expand_and_collapse(&KERNELS, output, &mut gpu_streams, &coefficients, &weight, eps)
@@ -340,10 +336,8 @@ proptest! {
                 let want: Vec<f32> =
                     hyper.mix(&want_streams).into_iter().flat_map(|mix| mix.values).collect();
                 onto(hyper.weights_mut(), &GPU);
-                let (collapsed, mixes) = expand_collapse_and_mix(
-                    &KERNELS, output, &mut gpu_streams, &coefficients, &weight, eps, &hyper, false,
-                )
-                .unwrap();
+                let (collapsed, mixes, ()) =
+                    step.mix_beside(output, &mut gpu_streams, &hyper, false, |_| Ok(())).unwrap();
                 assert_close(&GPU.download(&mixes).unwrap(), &want, 1e-4, "mixes");
                 collapsed.floats
             }
@@ -418,8 +412,8 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(8))]
 
     /// The collapsing kernel projects the new streams of a step of many tokens, a block taking
-    /// `run` of them: every output has the bits of the step as `expand_collapse_and_mix` takes it
-    /// and of each token stepped alone.
+    /// `run` of them: every output has the bits of the step as `Step::mix_beside` takes it and of
+    /// each token stepped alone, and the int8 rows are those of the collapse.
     #[test]
     fn many_tokens_project_as_they_collapse((case, run) in projected_steps()) {
         let Expansion { dim, streams, coefficients, outputs, weight, added, next } = case;
@@ -430,30 +424,21 @@ proptest! {
         let (gpu_outputs, gpu_coefficients, gpu_weight) = (up(&outputs), up(&coefficients), up(&weight));
         let output = added.then_some(&*gpu_outputs);
         let mut whole = up(&streams);
-        let (collapsed_whole, mixes_whole) = expand_collapse_and_mix(
-            &KERNELS, output, &mut whole, &gpu_coefficients, &gpu_weight, eps, &hyper, false,
-        )
-        .unwrap();
         let step = Step { kernels: &KERNELS, coefficients: &gpu_coefficients, weight: &gpu_weight, eps };
+        let (collapsed_whole, mixes_whole, ()) =
+            step.mix_beside(output, &mut whole, &hyper, false, |_| Ok(())).unwrap();
         let (project, constants) = hyper.on_gpu(&KERNELS);
         let mut inside = up(&streams);
-        let (floats, parts) = step.parts(output, &mut inside, Some(project), run).unwrap();
-        // SAFETY: hyper_finish writes each token's coefficients and, of whole groups, its int8 row.
-        let (mixes, rounded) = unsafe {
-            let rounded = || GPU.unwritten(tokens * int8_row_bytes(dim)).unwrap();
-            let whole_groups = dim.is_multiple_of(32);
-            (GPU.unwritten(tokens * COEFFICIENTS).unwrap(), whole_groups.then(rounded))
-        };
-        let collapsed = Collapsed { floats, rounded };
-        let (collapsed, mixes) =
-            step.finish(&parts, collapsed, Some(mixes), Some((&hyper, constants))).unwrap();
+        let (collapsed, parts) = step.parts(output, &mut inside, Some(project), run).unwrap();
+        let collapsed = step.finish(&parts, collapsed, dim.is_multiple_of(32)).unwrap();
+        let mixes = step.mix(&parts, &hyper, constants).unwrap();
         let down = |values: &CudaSlice<f32>| GPU.download(values).unwrap();
         if let Some(rounded) = &collapsed.rounded {
             let want = GPU.rounded_to_int8(&collapsed.floats, dim).unwrap();
             prop_assert_eq!(GPU.download(rounded).unwrap(), GPU.download(&want).unwrap(), "int8 rows");
         }
         let floats = &collapsed.floats;
-        let (inside, collapsed, mixes) = (down(&inside), down(floats), down(&mixes.unwrap()));
+        let (inside, collapsed, mixes) = (down(&inside), down(floats), down(&mixes));
         prop_assert_eq!(differs(&inside, &down(&whole)), None, "streams");
         prop_assert_eq!(differs(&collapsed, &down(&collapsed_whole.floats)), None, "collapsed");
         prop_assert_eq!(differs(&mixes, &down(&mixes_whole)), None, "mixes");
@@ -463,10 +448,9 @@ proptest! {
             let outputs = up(&outputs[token * dim..(token + 1) * dim]);
             let output = added.then_some(&*outputs);
             let coefficients = up(&coefficients[token * COEFFICIENTS..(token + 1) * COEFFICIENTS]);
-            let (collapsed_alone, mixes_alone) = expand_collapse_and_mix(
-                &KERNELS, output, &mut alone, &coefficients, &gpu_weight, eps, &hyper, false,
-            )
-            .unwrap();
+            let step = Step { coefficients: &coefficients, ..step };
+            let (collapsed_alone, mixes_alone, ()) =
+                step.mix_beside(output, &mut alone, &hyper, false, |_| Ok(())).unwrap();
             let of = |values: &[f32], each: usize| values[token * each..(token + 1) * each].to_vec();
             let alone = [&down(&alone), &down(&collapsed_alone.floats), &down(&mixes_alone)];
             prop_assert_eq!(differs(&of(&inside, width), alone[0]), None, "streams of {}", token);

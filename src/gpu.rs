@@ -465,7 +465,7 @@ const SPLIT_BLOCKS: u32 = 48;
 const SPLIT_STEPS: u32 = 4;
 
 /// Values of a token that share an int8 scale.
-const INT8_GROUP: usize = 32;
+pub(crate) const INT8_GROUP: usize = 32;
 
 /// Bytes of a matrix the host stages for the GPU at a time.
 const STAGE: usize = 64 << 20;
