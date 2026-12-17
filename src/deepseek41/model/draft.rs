@@ -17,20 +17,22 @@ use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Kernels};
 use crate::deepseek41::load::{LoadError, Loader, mixes_for_sublayers};
 use crate::deepseek41::rope::GpuTables;
 use crate::drafting;
-use crate::experts::ExpertId;
-use crate::experts::profile::Profile;
+use crate::experts::placement::{Cut, plan_dense};
+#[cfg(test)]
+use crate::experts::places;
+use crate::experts::places::{Held, Places};
 use crate::gguf::{Gguf, Metadata};
-use crate::gpu::{Arena, Buffer, Bytes, Gpu, GpuError, Tokens};
-use crate::matrix::Matrix;
+use crate::gpu::{Buffer, Gpu, GpuError, Tokens};
 use crate::ops::{dot, rms_norm};
 use crate::payoff;
 use crate::rows::Norm;
 use crate::sequence::{self, Parts, Walk};
 use crate::settings::Settings;
-use crate::threads::crew;
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
-use crate::weights::plan::{Plan, Planned, ReadError, Readers};
+use crate::weights::plan::{Plan, ReadError, Readers};
+use std::ops::Range;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// The `general.architecture` of a drafter's GGUFs, which prefixes its settings.
@@ -47,39 +49,6 @@ pub enum DraftError {
     Read(#[from] ReadError),
     #[error(transparent)]
     Gpu(#[from] GpuError),
-}
-
-/// A GPU that holds a drafter's dense weights and the `hot` experts of each stage.
-#[derive(Debug)]
-pub struct Card<'a> {
-    pub gpu: &'a Gpu,
-    pub hot: Vec<Vec<ExpertId>>,
-}
-
-impl<'a> Card<'a> {
-    /// Places `matrices` in `plan`: those marked on the card's GPU, back to back in an arena of
-    /// their size, which it gives, the others in memory.
-    fn place(
-        &self,
-        plan: &mut Plan<'a>,
-        matrices: impl Iterator<Item = (Matrix<'a>, bool)> + Clone,
-    ) -> Result<(Vec<Planned>, Arena), GpuError> {
-        let span = |matrix: &Matrix| Arena::span([Bytes(matrix.bytes().len())]).0;
-        let marked = matrices.clone().filter(|(_, on)| *on);
-        let bytes = marked.map(|(matrix, _)| span(&matrix)).sum();
-        let mut arena = self.gpu.arena(Bytes(bytes))?;
-        let planned = matrices
-            .map(|(matrix, on)| {
-                if !on {
-                    return Ok(plan.memory(matrix));
-                }
-                let placed = arena.place(&[matrix])?;
-                let [copy] = placed.expect("an arena of the size of its matrices");
-                Ok(plan.gpu_in(self.gpu, matrix, copy))
-            })
-            .collect::<Result<Vec<_>, GpuError>>()?;
-        Ok((planned, arena))
-    }
 }
 
 /// Which drafter a file holds.
@@ -124,16 +93,20 @@ pub struct DraftWeights<'a> {
     pub confidence: Vec<f32>,
 }
 
-/// The draft stages of a backbone, their weights in memory.
+/// The draft stages of a backbone.
 #[derive(Debug)]
 pub struct Drafter<'a> {
     settings: DraftSettings,
     stages: Vec<Block<'a>>,
     around: Around<'a>,
-    /// The GPU memory its matrices on a card lie in, back to back.
-    arena: Option<Arena>,
-    /// What its stages run with on the card that holds their weights, for `DSpark`.
+    /// The card that holds its dense weights.
+    card: Option<&'a Gpu>,
+    /// What its stages run with on that card, for `DSpark`.
     on_card: Option<OnCard<'a>>,
+    /// Where its routed experts lie.
+    places: Arc<Places<'a>>,
+    /// The row of its first stage in a profile, after the backbone's layers.
+    row: usize,
 }
 
 /// Decoding with a drafter's drafts.
@@ -148,26 +121,19 @@ struct OnCard<'a> {
 }
 
 impl<'a> OnCard<'a> {
-    /// What `stages`, which `config` describes, and `around` run with on `gpu`, when all the
-    /// weights that takes are there.
+    /// What `stages`, which `config` describes, and the `weights` around them run with on `gpu`,
+    /// which holds them.
     fn new(
         gpu: &'a Gpu,
         stages: &[Block],
-        around: &Around,
+        weights: &DraftWeights,
         config: &Config,
-    ) -> Result<Option<Self>, GpuError> {
-        let Around::DSpark(weights) = around else {
-            return Ok(None);
-        };
-        let runs = |stage: &Block| stage.attention.drafts_on(gpu) && stage.moe.routes_on(gpu);
-        if !(stages.iter().all(runs) && weights.main.is_on(gpu)) {
-            return Ok(None);
-        }
+    ) -> Result<Self, GpuError> {
         let kernels = Kernels::for_model(gpu, config)?;
-        Ok(Some(Self {
-            stages: OnGpu::new(kernels, stages, &weights.norm, config.norm_eps, [0, 0])?,
+        Ok(Self {
+            stages: OnGpu::new(kernels, stages, &weights.norm, config.norm_eps)?,
             main_norm: gpu.upload(&weights.main_norm)?,
-        }))
+        })
     }
 }
 
@@ -176,6 +142,31 @@ impl<'a> OnCard<'a> {
 enum Around<'a> {
     DSpark(Box<DraftWeights<'a>>),
     DFly2(Box<FlyWeights<'a>>),
+}
+
+impl<'a> Around<'a> {
+    /// The matrices every draft multiplies with, and those it reads a row at a time.
+    fn weights_mut(&mut self) -> (Vec<&mut Weights<'a>>, Option<&mut Weights<'a>>) {
+        match self {
+            Self::DSpark(weights) => {
+                let dense = vec![&mut weights.main, &mut weights.markov_head];
+                (dense, Some(&mut weights.markov_embed))
+            }
+            Self::DFly2(weights) => {
+                let c = &mut weights.correction;
+                let dense = [
+                    &mut weights.fusion.project,
+                    &mut c.gate,
+                    &mut c.up,
+                    &mut c.down,
+                ];
+                let attention = [&mut c.q_a, &mut c.q_b, &mut c.kv, &mut c.block_gate];
+                let dense =
+                    (dense.into_iter().chain(attention).chain(&mut c.out_a)).chain([&mut c.out_b]);
+                (dense.collect(), None)
+            }
+        }
+    }
 }
 
 /// What a drafter keeps of a conversation between its passes.
@@ -434,9 +425,6 @@ fn rope(read: &Settings, kind: Kind, backbone: &Config) -> Result<config::Rope, 
     })
 }
 
-/// The share of each stage's picks its experts on a drafter's card take.
-pub const HOT_SHARE: f64 = 0.98;
-
 /// The vocabulary of the backbone in `gguf`: its head's rows.
 ///
 /// # Panics
@@ -450,150 +438,94 @@ pub fn vocabulary(gguf: &Gguf) -> usize {
     usize::try_from(rows).expect("vocabularies fit in usize")
 }
 
-/// Each of `stages` stages' hottest experts of `experts`, by `profile`'s rows after the backbone's
-/// `layers`: hottest first, as many as take `share` of the stage's picks.
-#[must_use]
-pub fn hottest(
-    profile: &Profile,
-    layers: usize,
-    stages: usize,
-    experts: usize,
-    share: f64,
-) -> Vec<Vec<ExpertId>> {
-    (0..stages)
-        .map(|stage| {
-            let of = |id: &ExpertId| profile.share(layers + stage, *id);
-            let mut ids: Vec<ExpertId> = (0..experts)
-                .map(ExpertId)
-                .filter(|id| of(id) > 0.0)
-                .collect();
-            ids.sort_by(|a, b| of(b).total_cmp(&of(a)));
-            let mut taken = 0.0;
-            let kept = (ids.iter())
-                .take_while(|id| {
-                    let short = taken < share;
-                    taken += of(id);
-                    short
-                })
-                .count();
-            ids.truncate(kept);
-            ids
-        })
-        .collect()
-}
-
 impl<'a> Drafter<'a> {
-    /// The drafter in `gguf` for the backbone `config`, whose vocabulary holds `vocab` tokens:
-    /// on `card`, in one arena, its dense weights and hot experts, the rest read into memory by
-    /// `readers`.
+    /// The drafter in `gguf` for the backbone `config`, whose vocabulary holds `vocab` tokens, alone
+    /// on `card`, or in memory without one, read by `readers`.
     ///
     /// # Errors
     ///
-    /// [`DraftError`] when the settings or a tensor do not fit, or the weights cannot be read or
-    /// placed.
+    /// As [`Drafter::load_among`].
+    #[cfg(test)]
     pub fn load(
         gguf: &'a Gguf,
         backbone: &Config,
         vocab: usize,
         readers: Readers,
-        card: Option<&Card<'a>>,
+        card: Option<&'a Gpu>,
     ) -> Result<Self, DraftError> {
+        let places = Places::new(card, places::Settings::default())?;
+        let drafter = Self::load_among(gguf, backbone, vocab, readers, card, Arc::clone(&places))?;
+        let mut plan = Plan::new(gguf);
+        let placing = places.place(gguf, &mut plan, None)?;
+        places.settle(placing, &mut plan.read(readers)?, readers)?;
+        Ok(drafter)
+    }
+
+    /// The drafter in `gguf` for the backbone `config`, whose vocabulary holds `vocab` tokens: its
+    /// dense weights, read by `readers`, on `card`, or else on the first GPU of `places`, or in
+    /// memory without one. Its experts join `places`, and the drafter drafts once they are placed.
+    ///
+    /// # Errors
+    ///
+    /// [`DraftError`] when the settings or a tensor do not fit, or the weights cannot be read or
+    /// placed.
+    pub fn load_among(
+        gguf: &'a Gguf,
+        backbone: &Config,
+        vocab: usize,
+        readers: Readers,
+        card: Option<&'a Gpu>,
+        places: Arc<Places<'a>>,
+    ) -> Result<Self, DraftError> {
+        let card = card.or_else(|| places.first());
         let settings = DraftSettings::from_metadata(gguf.metadata(), backbone)?;
         mixes_for_sublayers(gguf)?;
         let loader = Loader::new(gguf, settings.stages.clone());
         let mut stages = (0..settings.stages.layers.len())
             .map(|stage| Block::load(&loader, stage, None))
             .collect::<Result<Vec<_>, LoadError>>()?;
+        let row = backbone.layers.len();
+        for stage in &mut stages {
+            places.join(gguf, row + stage.layer, &mut stage.moe);
+        }
         let mut around = match settings.kind {
             Kind::DSpark => Around::DSpark(Box::new(loader.draft(settings.targets.len(), vocab)?)),
             Kind::DFly2 => Around::DFly2(Box::new(loader.fly()?)),
         };
-        // Each matrix with whether it goes on the card; the Markov rows are read a row at a time.
-        let mut matrices: Vec<(&mut Weights<'a>, bool)> = match &mut around {
-            Around::DSpark(weights) => vec![
-                (&mut weights.main, true),
-                (&mut weights.markov_embed, false),
-                (&mut weights.markov_head, true),
-            ],
-            Around::DFly2(weights) => {
-                let c = &mut weights.correction;
-                let dense = [
-                    &mut weights.fusion.project,
-                    &mut c.gate,
-                    &mut c.up,
-                    &mut c.down,
-                ];
-                let attention = [&mut c.q_a, &mut c.q_b, &mut c.kv, &mut c.block_gate];
-                (dense.into_iter().chain(attention).chain(&mut c.out_a))
-                    .chain([&mut c.out_b])
-                    .map(|weights| (weights, true))
-                    .collect()
-            }
-        };
-        for (stage, block) in stages.iter_mut().enumerate() {
-            let (always, experts) = block.weights_mut();
-            matrices.extend(always.map(|weights| (weights, true)));
-            for (id, expert) in experts.enumerate() {
-                let hot = card.and_then(|card| card.hot.get(stage));
-                let hot = hot.is_some_and(|hot| hot.contains(&ExpertId(id)));
-                matrices.extend(expert.map(|weights| (weights, hot)));
-            }
-        }
-        let mapped: Vec<(&mut Weights<'a>, Matrix<'a>, bool)> = (matrices.into_iter())
-            .filter_map(|(weights, on)| weights.mapped().map(|matrix| (weights, matrix, on)))
-            .collect();
         let mut plan = Plan::new(gguf);
-        let matrices = mapped.iter().map(|(_, matrix, on)| (*matrix, *on));
-        let (planned, arena) = if let Some(card) = card {
-            let (planned, arena) = card.place(&mut plan, matrices)?;
-            (planned, Some(arena))
-        } else {
-            let planned = matrices.map(|(matrix, _)| plan.memory(matrix));
-            (planned.collect(), None)
-        };
-        let mut placed = plan.read(readers)?;
-        for ((weights, ..), planned) in mapped.into_iter().zip(planned) {
-            *weights = placed.take(planned);
+        let (dense, rows) = around.weights_mut();
+        let dense = (dense.into_iter()).chain(stages.iter_mut().flat_map(Block::weights_mut));
+        let dense = dense.map(|weights| (weights, card));
+        let planned = (dense.chain(rows.map(|rows| (rows, None))))
+            .filter_map(|(weights, card)| Some((weights.mapped()?, weights, card)))
+            .map(|(matrix, weights, card)| {
+                Ok((weights, plan_dense(&mut plan, card, matrix, Cut::Rows)?))
+            })
+            .collect::<Result<Vec<_>, GpuError>>()?;
+        let mut read = plan.read(readers)?;
+        for (weights, planned) in planned {
+            *weights = read.take(planned);
         }
-        let on_card = card.map(|card| OnCard::new(card.gpu, &stages, &around, &settings.stages));
+        let on_card = match (&around, card) {
+            (Around::DSpark(weights), Some(card)) => {
+                Some(OnCard::new(card, &stages, weights, &settings.stages)?)
+            }
+            _ => None,
+        };
         Ok(Self {
-            on_card: on_card.transpose()?.flatten(),
             settings,
             stages,
             around,
-            arena,
+            card,
+            on_card,
+            places,
+            row,
         })
     }
 
-    /// The drafter in `gguf` for the backbone `config` with `vocab` tokens: its dense weights
-    /// and each stage's hottest experts by `profile`, those that take [`HOT_SHARE`] of its picks,
-    /// on `gpu`, the rest in memory.
-    ///
-    /// # Errors
-    ///
-    /// As [`Drafter::load`].
-    pub fn load_on(
-        gguf: &'a Gguf,
-        backbone: &Config,
-        vocab: usize,
-        profile: Option<&Profile>,
-        gpu: &'a Gpu,
-    ) -> Result<Self, DraftError> {
-        let settings = DraftSettings::from_metadata(gguf.metadata(), backbone)?;
-        let (stages, experts) = (settings.stages.layers.len(), settings.stages.moe.experts);
-        let layers = backbone.layers.len();
-        let hot = profile.map_or_else(
-            || vec![Vec::new(); stages],
-            |profile| hottest(profile, layers, stages, experts, HOT_SHARE),
-        );
-        let card = Card { gpu, hot };
-        Self::load(gguf, backbone, vocab, Readers::default(), Some(&card))
-    }
-
-    /// The GPU memory its matrices on a card lie in, when it loaded with a card.
-    #[must_use]
-    pub fn arena(&self) -> Option<&Arena> {
-        self.arena.as_ref()
+    /// The rows of its stages in a profile.
+    fn rows(&self) -> Range<usize> {
+        self.row..self.row + self.stages.len()
     }
 
     #[must_use]
@@ -792,7 +724,7 @@ impl<'a> Drafter<'a> {
         let attend = |stage: &Block, x: &[f32], out: &mut [f32]| {
             stage.attention.draft(x, last, windows, out);
         };
-        let (x, normed) = self.staged(model, &mut stream, &weights.norm, attend);
+        let (x, normed) = self.staged(&mut stream, &weights.norm, attend);
         let mut logits = vec![0.0; self.settings.block * model.vocab()];
         model.head.apply(&normed, &mut logits);
         markov(weights, anchor, &x, logits, plan)
@@ -807,7 +739,7 @@ impl<'a> Drafter<'a> {
     )]
     fn draft_on_card(
         &self,
-        on_gpu: &OnGpu,
+        on_gpu: &OnGpu<'a>,
         model: &Model,
         weights: &DraftWeights,
         anchor: TokenId,
@@ -816,17 +748,19 @@ impl<'a> Drafter<'a> {
         plan: payoff::Plan,
     ) -> Result<Draft, GpuError> {
         let (kernels, gpu) = (&on_gpu.kernels, on_gpu.kernels.gpu);
-        // The stages ask the crew for their host experts in quick succession.
-        let _awake = crew().awake();
-        // SAFETY: a draft copies no experts, and reads those placed when it was loaded.
+        let mut held = (self.places).pass(Some(gpu), self.rows(), self.settings.block, None)?;
+        // SAFETY: a draft reads copies of experts once their markers are reached, and copies only
+        // into slots.
         let _untracked = unsafe { gpu.untracked() };
-        let (mut streams, last) = self.staged_on_card(model, on_gpu, anchor, last, windows)?;
+        let (mut streams, last) =
+            self.staged_on_card(model, on_gpu, anchor, last, windows, &mut held)?;
         let (output, c) = (last.output.as_deref(), &last.coefficients);
         let (norm, eps) = (&on_gpu.norm, on_gpu.eps);
         let normed = expand_and_collapse(kernels, output, &mut streams, c, norm, eps)?;
         // The head runs while the streams come back.
         let (streams, coefficients) = (gpu.queue_download(&streams)?, gpu.queue_download(c)?);
         let logits = (model.head.is_on(gpu)).then(|| model.head.apply_on_gpu(gpu, &normed));
+        held.end()?;
         let (streams, coefficients) = (streams.values()?, coefficients.values()?);
         let dim = self.settings.stages.dim;
         let mut x = vec![0.0; self.settings.block * dim];
@@ -849,10 +783,11 @@ impl<'a> Drafter<'a> {
     fn staged_on_card(
         &self,
         model: &Model,
-        on_gpu: &OnGpu,
+        on_gpu: &OnGpu<'a>,
         anchor: TokenId,
         last: Position,
         windows: &Memory,
+        held: &mut Held<'_, 'a>,
     ) -> Result<(Buffer<f32>, Pending), GpuError> {
         let (kernels, gpu) = (&on_gpu.kernels, on_gpu.kernels.gpu);
         let (tokens, window) = (self.settings.block, self.settings.stages.attention.window);
@@ -868,8 +803,8 @@ impl<'a> Drafter<'a> {
                 (stage.attention).draft_on_gpu(kernels, vectors, x, &mut block, windows)
             };
             let (output, c) = (last.output.as_deref(), &last.coefficients);
-            let started = stage.start_around(on_gpu, &mut streams, output, c, attend)?;
-            (last, _) = stage.finish_on_gpu(on_gpu, started, None)?;
+            let started = stage.start_around(on_gpu, &mut streams, output, c, attend, held)?;
+            last = stage.finish_on_gpu(started, held)?;
         }
         Ok((streams, last))
     }
@@ -916,7 +851,7 @@ impl<'a> Drafter<'a> {
             let keys = stage_keys.next().expect("keys for each stage");
             stage.attention.draft_over(x, last, keys, out, kernels);
         };
-        let (_, normed) = self.staged(model, &mut stream, &weights.norm, attend);
+        let (_, normed) = self.staged(&mut stream, &weights.norm, attend);
         let context = keys.last().expect("stages");
         let start = Position(last.0 + 1);
         (weights.correction).pick(model, config, &normed, context, (anchor, start), plan)
@@ -934,24 +869,24 @@ impl<'a> Drafter<'a> {
         model.embedded(&self.block(anchor))
     }
 
-    /// Runs `stream` through the stages, each attending by `attend`, their experts on the GPU that
-    /// runs `model`'s blocks where they route there; gives the rows they collapse to, and those
-    /// rows normed by `norm`.
+    /// Runs `stream` through the stages, each attending by `attend`, their experts where they lie;
+    /// gives the rows they collapse to, and those rows normed by `norm`.
     fn staged(
         &self,
-        model: &Model,
         stream: &mut [f32],
         norm: &[f32],
         mut attend: impl FnMut(&Block, &[f32], &mut [f32]),
     ) -> (Vec<f32>, Vec<f32>) {
-        let kernels = model.on_gpu.as_ref().map(|on_gpu| &on_gpu.kernels);
         let config = &self.settings.stages;
         let (block, copies, dim) = (self.settings.block, config.hyper.copies, config.dim);
+        let held = self.places.pass(self.card, self.rows(), block, None);
+        let mut held = held.expect("the places run the experts");
         let mut pre = first_alone(block, copies);
         for stage in &self.stages {
             let attend = |x: &[f32], out: &mut [f32]| attend(stage, x, out);
-            pre = stage.around(stream, &pre, config, attend, kernels);
+            pre = stage.around(stream, &pre, config, attend, &mut held);
         }
+        held.end().expect("the places move the experts");
         let mut x = vec![0.0; block * dim];
         let tokens = stream
             .chunks_exact(copies * dim)

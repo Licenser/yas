@@ -278,7 +278,7 @@ impl Loading {
             let drafting = Drafting::of(&model, drafter.as_ref(), rule, holding.context)?;
             Some((drafting, breaker))
         });
-        let teller = Teller::new(self.board, &cards.model);
+        let teller = Teller::new(self.board, &cards.0);
         engine::serve(
             queue,
             &mut model,

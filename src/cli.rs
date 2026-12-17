@@ -79,8 +79,8 @@ pub struct Cli {
     #[arg(long, env = "YAS_DRAFTER", group = "drafting")]
     drafter: Option<PathBuf>,
 
-    /// The ordinal of the GPU that holds the drafter's dense weights and hottest experts; the
-    /// first of `--gpu` when none is given, shared with the model on a GPU it uses.
+    /// The ordinal of the GPU that holds the drafter's dense weights; the first of `--gpu` when none
+    /// is given. One outside `--gpu` is the last of the GPUs for experts, the model's among them.
     #[arg(long, env = "YAS_DRAFT_CARD", requires = "drafter")]
     draft_card: Option<Ordinal>,
 
@@ -122,12 +122,11 @@ pub struct Cli {
     #[arg(long, env = "YAS_CACHE_RAM", default_value_t = CACHE_RAM)]
     cache_ram: Mebibytes,
 
-    /// Host memory, in GiB, for experts that are on the first GPU as well, the coldest by the expert
-    /// profile first. With any, the GPU's experts follow the text of the answers, trading places
-    /// with hotter ones in host memory; 0 keeps them in place. 1 where experts can trade places,
-    /// unless set.
-    #[arg(long, env = "YAS_EXPERT_RAM")]
-    expert_ram: Option<Gibibytes>,
+    /// Host memory, in GiB, for experts that are on a GPU as well, the coldest first. With any, the
+    /// GPUs' experts follow the text of the answers, trading places with hotter ones in host memory;
+    /// 0 keeps them in place.
+    #[arg(long, env = "YAS_EXPERT_RAM", default_value_t = EXPERT_RAM)]
+    expert_ram: Gibibytes,
 }
 
 /// Conversations the GPU keeps at once unless told otherwise.
@@ -135,6 +134,9 @@ const SLOTS: NonZeroUsize = NonZeroUsize::new(4).expect("more than none");
 
 /// Host memory for conversations that left the GPU unless told otherwise.
 const CACHE_RAM: Mebibytes = Mebibytes(Bytes::mib(8192));
+
+/// Host memory for experts on the GPUs unless told otherwise.
+const EXPERT_RAM: Gibibytes = Gibibytes(Bytes::gib(1));
 
 /// An amount of memory given as a whole number of mebibytes.
 #[derive(Clone, Copy, Debug)]
@@ -170,6 +172,12 @@ impl FromStr for Mebibytes {
 impl fmt::Display for Mebibytes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         (self.0.0 / Bytes::mib(1).0).fmt(f)
+    }
+}
+
+impl fmt::Display for Gibibytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        (self.0.0 / Bytes::gib(1).0).fmt(f)
     }
 }
 
@@ -212,7 +220,7 @@ impl Cli {
             cards: self.gpus.clone(),
             expert_profile: self.expert_profile.clone(),
             learned_profile: self.learned_profile.clone(),
-            expert_ram: self.expert_ram.map(|ram| ram.0),
+            expert_ram: self.expert_ram.0,
             expert_bonus: self.expert_bonus,
             drafts: from.map(|from| Drafts {
                 from,

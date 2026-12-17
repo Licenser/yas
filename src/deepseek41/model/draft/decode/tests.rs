@@ -1,9 +1,7 @@
 use crate::deepseek41::fixture::Reference;
-use crate::deepseek41::model::draft::Drafting;
-use crate::deepseek41::model::draft::{Card, DraftMemory, Drafter};
+use crate::deepseek41::model::draft::{DraftMemory, Drafter, Drafting};
 use crate::deepseek41::model::{Model, Sequence};
-use crate::drafting::DraftCounts;
-use crate::drafting::Verify;
+use crate::drafting::{DraftCounts, Verify};
 use crate::gpu::Gpu;
 use crate::payoff::{Phase, Plan, Rule};
 use crate::tokens::{Position, TokenCount, TokenId};
@@ -160,16 +158,8 @@ fn greedy_answers_with_drafts_are_plain_greedy_answers() {
 
 /// The `DSpark` drafter in `draft` for the tiny `model`, its dense weights on `gpu`.
 fn on_card<'a>(tiny: &Reference, draft: &'a Reference, model: &Model, gpu: &'a Gpu) -> Drafter<'a> {
-    let hot = vec![Vec::new(); 3];
-    let (card, readers) = (Card { gpu, hot }, Readers::default());
-    let drafter = Drafter::load(
-        draft.gguf(),
-        &tiny.config(),
-        model.vocab(),
-        readers,
-        Some(&card),
-    );
-    drafter.unwrap()
+    let (config, readers) = (tiny.config(), Readers::default());
+    Drafter::load(draft.gguf(), &config, model.vocab(), readers, Some(gpu)).unwrap()
 }
 
 /// Taken back with the sequence to a mark, either kind of drafter drafts as after a read that

@@ -1,0 +1,284 @@
+use super::{Blocks, Lending, Places, Settings};
+use crate::experts::fixture::{
+    EXPERTS, Laid, MEMORY, both, cards, drawn, layer_in, on, read_dense, wait_for_copies,
+};
+use crate::experts::profile::Profile;
+use crate::experts::{ExpertId, Owner, PlaceId};
+use crate::gguf::{GgmlType, Gguf};
+use crate::gpu::{Bytes, Gpu, Slot};
+use crate::weights::plan::{Plan, Readers};
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
+use std::iter;
+
+/// The width of the layers' tokens.
+const DIM: usize = 256;
+
+/// Tokens of a pass long enough to copy experts over a layer ahead.
+const LONG: usize = 1100;
+
+/// The file of a layer of `IQ1_M` experts drawn from `seed`.
+fn layer(seed: u64) -> &'static Gguf {
+    drawn(seed, DIM, |_| [GgmlType::IQ1_M; 3])
+}
+
+/// The bytes an expert of the layer takes of a card.
+fn span(file: &Gguf) -> Bytes {
+    Slot::span(layer_in(file, 2, 0.0).routed.sizes(ExpertId(0)))
+}
+
+/// Room for `experts` experts of the layer, and the page tables of the others.
+fn room(file: &Gguf, experts: usize) -> Bytes {
+    Bytes(span(file).0 * experts + span(file).0 / 2)
+}
+
+fn tokens(count: usize, rng: &mut StdRng) -> Vec<f32> {
+    (0..count * DIM)
+        .map(|_| rng.random_range(-1.0..1.0))
+        .collect()
+}
+
+/// Asserts that `got` is `want` but for the rounding of tokens to int8, 3% of its norm.
+fn assert_near(got: &[f32], want: &[f32], what: &str) {
+    let norm = |values: &mut dyn Iterator<Item = f32>| {
+        values.map(|v| f64::from(v).powi(2)).sum::<f64>().sqrt()
+    };
+    let off = norm(&mut got.iter().zip(want).map(|(g, w)| g - w));
+    let off = off / norm(&mut want.iter().copied());
+    assert!(off <= 0.03, "{what}: off by {off}");
+}
+
+/// The layer of `file` as a model loads it on the first of `cards`, with at most `experts` experts on
+/// each, and passes of up to [`LONG`] tokens.
+fn loaded<'a>(
+    file: &'a Gguf,
+    cards: impl IntoIterator<Item = &'a Gpu>,
+    experts: usize,
+    profile: Option<&Profile>,
+) -> Laid<'a> {
+    let settings = Settings {
+        profile,
+        ram: Bytes(2 * span(file).0),
+        card: room(file, experts),
+        ..Settings::default()
+    };
+    Laid::placed(file, layer_in(file, 2, 0.0), cards, settings, LONG)
+}
+
+/// Every expert lies somewhere: on a card, or else in memory.
+fn assert_none_lost(layer: &Laid) {
+    for (id, place) in layer.places.places()[0].iter().enumerate() {
+        let memory = layer.places.cards().len();
+        let there = place.0 < memory || layer.moe.routed.in_memory(ExpertId(id)).is_some();
+        assert!(there, "expert {id}");
+    }
+}
+
+/// On each architecture, the experts that the text picks move to the first place, whatever held its
+/// slots and whether memory holds those too, and push those picked before them one place back; the
+/// outputs stay the host's all the while.
+#[test]
+fn hot_experts_move_forward_and_push_others_one_place_back() {
+    let mut rng = StdRng::seed_from_u64(51);
+    let file = layer(52);
+    let host = Laid::new(
+        file,
+        layer_in(file, 2, 0.0),
+        [],
+        Settings::default(),
+        |_| MEMORY,
+    );
+    let picks = |x: &[f32]| -> Vec<usize> {
+        let routes = host.moe.router.route(x);
+        routes[0].iter().map(|choice| choice.expert.0).collect()
+    };
+    // Two tokens of four different experts.
+    let first = tokens(1, &mut rng);
+    let second = iter::repeat_with(|| tokens(1, &mut rng))
+        .find(|x| picks(x).iter().all(|id| !picks(&first).contains(id)))
+        .unwrap();
+    for cards in cards() {
+        let others = |e: usize| (picks(&first).contains(&e), picks(&second).contains(&e));
+        // Two experts in each place but memory, none of them hot yet; memory holds one of each two.
+        let cold: Vec<usize> = (0..EXPERTS)
+            .filter(|&e| others(e) == (false, false))
+            .collect();
+        let laid = Laid::new(
+            file,
+            layer_in(file, 2, 0.0),
+            cards,
+            Settings::default(),
+            |e| match cold.iter().position(|&c| c == e) {
+                Some(0) => both(0),
+                Some(1) => on(0),
+                Some(2) => both(1),
+                Some(3) => on(1),
+                _ => MEMORY,
+            },
+        );
+        for (x, before) in [(&first, None), (&second, Some(&first))] {
+            let want = host.run(x);
+            let wanted = picks(x);
+            let there = |laid: &Laid| {
+                let places = laid.places.places().swap_remove(0);
+                wanted.iter().all(|&e| places[e] == PlaceId(0))
+                    && before.is_none_or(|x| picks(x).iter().all(|&e| places[e] == PlaceId(1)))
+            };
+            for pass in 0.. {
+                assert!(pass < 200, "{wanted:?} in {:?}", laid.places.places());
+                assert_near(&laid.run(x), &want, "a token while experts move");
+                assert_none_lost(&laid);
+                if there(&laid) {
+                    break;
+                }
+                for gpu in cards {
+                    wait_for_copies(gpu);
+                }
+            }
+            assert_near(&laid.run(x), &want, "a token once they have");
+        }
+    }
+}
+
+/// On each architecture, a long pass gives the host's outputs, its experts in the slots of one card
+/// or of two, or copied over; between long passes the hottest of the others fill the memory they are
+/// copied into and what a short conversation leaves, and taking either back keeps every heat.
+#[test]
+fn memory_lent_to_experts_is_taken_back_and_their_heats_stay() {
+    let mut rng = StdRng::seed_from_u64(53);
+    let file = layer(54);
+    let host = Laid::new(
+        file,
+        layer_in(file, 2, 0.0),
+        [],
+        Settings::default(),
+        |_| MEMORY,
+    );
+    let (long, short) = (tokens(LONG, &mut rng), tokens(2, &mut rng));
+    let (long_out, short_out) = (host.run(&long), host.run(&short));
+    let lent = Bytes(2 * span(file).0);
+    for cards in cards() {
+        for count in [1, 2] {
+            let laid = loaded(file, cards.into_iter().take(count), 2, None);
+            let here = |laid: &Laid| {
+                let places = laid.places.places().swap_remove(0);
+                places.iter().filter(|&&place| place == PlaceId(0)).count()
+            };
+            let heats = |laid: &Laid| -> Vec<Owner> { laid.places.state().heats.hottest() };
+            assert_near(&laid.run(&long), &long_out, "a long pass");
+            assert_eq!(here(&laid), 2, "the slots' experts");
+            let filled = laid
+                .places
+                .pass(
+                    Some(cards[0]),
+                    0..1,
+                    2,
+                    Some(Lending {
+                        holds: 0,
+                        unused: &mut |_| Ok(lent),
+                    }),
+                )
+                .unwrap();
+            filled.end().unwrap();
+            assert!(here(&laid) > 4, "copies of the hottest fill the memory");
+            wait_for_copies(cards[0]);
+            assert_near(&laid.run(&short), &short_out, "a step from the copies");
+            let order = heats(&laid);
+            laid.places.make_room(0, usize::MAX).unwrap();
+            assert_eq!(here(&laid), 2, "the slots' experts stay");
+            assert_eq!(heats(&laid), order, "the heats stay");
+            assert_near(&laid.run(&short), &short_out, "a step without them");
+            let filled = laid
+                .places
+                .pass(
+                    Some(cards[0]),
+                    0..1,
+                    2,
+                    Some(Lending {
+                        holds: 0,
+                        unused: &mut |_| Ok(lent),
+                    }),
+                )
+                .unwrap();
+            filled.end().unwrap();
+            assert!(
+                here(&laid) > 4,
+                "copies of the hottest fill the memory anew"
+            );
+            assert_near(&laid.run(&long), &long_out, "a long pass over the copies");
+            assert_none_lost(&laid);
+        }
+    }
+}
+
+/// With room for every expert on the first card nothing is kept for others: no expert in memory, no
+/// memory for copies, and a pass that has nothing to learn or to wait for.
+#[test]
+fn with_every_expert_on_the_card_nothing_is_kept_for_others() {
+    let file = layer(55);
+    for cards in cards() {
+        let laid = loaded(file, cards, EXPERTS, None);
+        assert_eq!(laid.places.places(), [vec![PlaceId(0); EXPERTS]]);
+        let held = laid.places.pass(Some(cards[0]), 0..1, 1, None).unwrap();
+        assert!(held.settled && held.state.streaming.is_none());
+        let memory = |id| laid.moe.routed.in_memory(ExpertId(id)).is_some();
+        assert!(!(0..EXPERTS).any(memory));
+    }
+}
+
+/// The experts of two networks in files of their own share one order: the hottest of both lie on the
+/// card, and each network runs as on the host.
+#[test]
+fn networks_share_the_places_by_one_order_of_heat() {
+    let mut rng = StdRng::seed_from_u64(56);
+    let files = [layer(57), layer(58)];
+    // Even experts of the first network and odd ones of the second are the hot ones.
+    let counts = (0..2 * EXPERTS).map(|i| {
+        let hot = (i < EXPERTS) == (i % 2 == 0);
+        if hot { 100_u32 } else { 1 }
+    });
+    let bytes: Vec<u8> = counts.flat_map(u32::to_le_bytes).collect();
+    let profile = Profile::from_bytes(&bytes, EXPERTS).unwrap();
+    let x = tokens(40, &mut rng);
+    for [gpu, _] in cards() {
+        let settings = Settings {
+            profile: Some(&profile),
+            card: room(files[0], EXPERTS),
+            ..Settings::default()
+        };
+        let places = Places::new([gpu], settings).unwrap();
+        let mut layers = files.map(|file| layer_in(file, 2, 0.0));
+        for (row, (file, layer)) in files.into_iter().zip(&mut layers).enumerate() {
+            places.join(file, row, layer);
+            read_dense(layer, Some(gpu));
+        }
+        let blocks = Blocks {
+            gpu,
+            pass: 8,
+            room: Bytes(0),
+            unused: Bytes(0),
+        };
+        let mut plan = Plan::new(files[1]);
+        let placing = places.place(files[1], &mut plan, Some(blocks)).unwrap();
+        let readers = Readers::default();
+        let mut read = plan.read(readers).unwrap();
+        places.settle(placing, &mut read, readers).unwrap();
+        let lies = |row: usize, id: usize| PlaceId((row + id) % 2);
+        let want = [0, 1].map(|row| (0..EXPERTS).map(|id| lies(row, id)).collect::<Vec<_>>());
+        assert_eq!(places.places(), want);
+        for (row, (file, layer)) in files.into_iter().zip(&layers).enumerate() {
+            let host = Laid::new(
+                file,
+                layer_in(file, 2, 0.0),
+                [],
+                Settings::default(),
+                |_| MEMORY,
+            );
+            let mut held = places.pass(Some(gpu), row..row + 1, 40, None).unwrap();
+            let mut out = vec![0.0; x.len()];
+            held.apply(layer, &x, &mut out).unwrap();
+            held.end().unwrap();
+            assert_near(&out, &host.run(&x), &format!("network {row}"));
+        }
+    }
+}

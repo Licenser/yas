@@ -1,0 +1,69 @@
+use super::{Heat, Heats, Weight};
+use crate::experts::{ExpertId, Picks};
+use proptest::collection::vec;
+use proptest::prelude::*;
+
+/// Heats of two layers of `experts` experts, none picked yet.
+fn cold(experts: usize) -> Heats {
+    let mut heats = Heats::default();
+    for row in 0..2 {
+        heats.join(row, vec![Heat::NONE; experts]);
+    }
+    heats
+}
+
+/// Runs `tokens` tokens through both layers, `picks` of them picking expert 0 of the first.
+fn run(heats: &mut Heats, tokens: usize, picks: u32) {
+    heats.pass(tokens, 2);
+    heats.picked((0, ExpertId(0)), Picks(picks), Weight::of(tokens));
+}
+
+proptest! {
+    /// Tokens that all pick an expert heat it alike however they are cut into passes, so that a
+    /// prompt, drafted steps and single tokens teach the same.
+    #[test]
+    fn an_expert_is_as_hot_however_its_tokens_are_cut(cuts in vec(1_usize..200, 1..8)) {
+        let tokens: usize = cuts.iter().sum();
+        let (mut cut, mut single) = (cold(1), cold(1));
+        for &pass in &cuts {
+            run(&mut cut, pass, u32::try_from(pass).unwrap());
+        }
+        for _ in 0..tokens {
+            run(&mut single, 1, 1);
+        }
+        let [cut, single] = [&cut, &single].map(|heats| heats.of((0, ExpertId(0))).0);
+        prop_assert!((cut - single).abs() < 1e-9, "{cut} cut, {single} single");
+    }
+
+    /// An expert picked by every token is as hot as one that a profile says is, once the tokens are
+    /// many; and one no longer picked loses half its weight in every 32 tokens.
+    #[test]
+    fn heat_follows_the_text(after in 1_usize..40) {
+        prop_assume!(after != 2);
+        let mut heats = cold(2);
+        heats.join(1, vec![Heat::steady(1.0); 2]);
+        for _ in 0..400 {
+            run(&mut heats, 1, 1);
+        }
+        let now = heats.tokens / 32.0;
+        let steady = heats.of((1, ExpertId(0))).0;
+        let picked = heats.of((0, ExpertId(0))).0;
+        prop_assert!((picked - now - steady).abs() < 0.02);
+        // Another expert starts to be picked, and overtakes the first once that has halved enough.
+        for _ in 0..16 * after {
+            heats.pass(1, 2);
+            heats.picked((0, ExpertId(1)), Picks(1), Weight::of(1));
+        }
+        let other = heats.of((0, ExpertId(1)));
+        prop_assert_eq!(other > heats.of((0, ExpertId(0))), after > 2);
+    }
+}
+
+#[test]
+fn the_hottest_come_first_and_of_equals_the_last_layers() {
+    let mut heats = cold(2);
+    heats.pass(1, 2);
+    heats.picked((0, ExpertId(0)), Picks(1), Weight::of(1));
+    let order = [(0, 0), (1, 1), (1, 0), (0, 1)].map(|(row, id)| (row, ExpertId(id)));
+    assert_eq!(heats.hottest(), order);
+}

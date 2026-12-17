@@ -1,247 +1,111 @@
-use super::{ExpertPlace, Spots, locked_per_table_byte, placement, plan_experts};
-use crate::deepseek41::config::Config;
-use crate::deepseek41::fixture::Reference;
-use crate::deepseek41::load::Loader;
-use crate::experts::ExpertId;
-use crate::experts::profile::Profile;
-use crate::gpu::{Arena, Bytes, Gpu};
-use crate::matrix::Matrix;
-use crate::weights::Weights;
-use crate::weights::plan::{Placed, Plan, Planned, Readers};
+use super::{Room, Seat, locked_per_table_byte, seats};
+use crate::experts::{ExpertId, Owner};
+use crate::gpu::{Bytes, Slot};
 use proptest::collection::vec;
 use proptest::prelude::*;
-use std::sync::LazyLock;
 
-/// The tiny model's routed experts of its first two layers, in order.
-fn experts(tiny: &Reference) -> Vec<[Matrix<'_>; 3]> {
-    let loader = Loader::new(tiny.gguf(), tiny.config());
-    let layer = |layer| {
-        let mut moe = loader.moe(layer).unwrap();
-        let (_, routed) = moe.weights_mut();
-        let matrices = routed.map(|expert| expert.map(|weights| weights.mapped().unwrap()));
-        matrices.collect::<Vec<_>>()
-    };
-    (0..2).flat_map(layer).collect()
+/// The bytes of an expert of three matrices of `size` MiB each.
+fn mib(size: usize) -> [Bytes; 3] {
+    [Bytes::mib(size); 3]
 }
 
-/// Which of `gpus` the weights `planned` placed were read onto, if any.
-fn gpu_of(placed: &mut Placed, planned: Planned, gpus: &[Gpu]) -> Option<usize> {
-    match placed.take(planned) {
-        Weights::Gpu(gpu, _) => gpus.iter().position(|g| std::ptr::eq(g, gpu)),
-        Weights::Host(_) => None,
-        Weights::Mapped(_) => panic!("planned weights are read"),
-    }
+/// The seats of experts of `sizes` MiB a matrix, the hottest first, on cards of `rooms` MiB, the
+/// second of each lent between long passes, with `ram` MiB for those on cards too.
+fn seated(sizes: &[usize], rooms: &[(usize, usize)], ram: usize) -> Vec<Seat> {
+    let order: Vec<Owner> = (0..sizes.len()).map(|id| (0, ExpertId(id))).collect();
+    let rooms: Vec<Room> = (rooms.iter())
+        .map(|&(bytes, lent)| Room {
+            bytes: Bytes::mib(bytes),
+            lent: Bytes::mib(lent),
+        })
+        .collect();
+    let sizes = |(_, id): Owner| mib(sizes[id.0]);
+    seats(&order, sizes, &rooms, Bytes(0), Bytes::mib(ram))
 }
 
-/// Which of `gpus` each expert `planned` placed was read onto, if any.
-fn gpus_of(placed: &mut Placed, planned: Vec<[Planned; 3]>, gpus: &[Gpu]) -> Vec<Option<usize>> {
-    let expert = |expert: [Planned; 3]| {
-        let [gate, up, down] = expert.map(|planned| gpu_of(placed, planned, gpus));
-        assert!(gate == up && up == down, "an expert's matrices go together");
-        gate
-    };
-    planned.into_iter().map(expert).collect()
+/// Where each of `seats` is: the card, or the number of cards for memory.
+fn places(seats: &[Seat], cards: usize) -> Vec<usize> {
+    seats
+        .iter()
+        .map(|seat| seat.card.unwrap_or(cards))
+        .collect()
 }
-
-/// Where `planned` put each expert's matrices, its copies on a later GPU aside.
-fn matrices(planned: Vec<ExpertPlace>) -> Vec<[Planned; 3]> {
-    planned.into_iter().map(|p| p.matrices).collect()
-}
-
-/// The tiny model's config, read once.
-static TINY: LazyLock<Config> = LazyLock::new(|| Reference::open("tiny.gguf").config());
 
 proptest! {
-    /// Without a profile, routed experts take GPU memory from the last on; with one, the largest
-    /// shares of their layers' picks first, the later of two equal ones before the other.
+    /// On any machine every expert has a place, no card takes more than its room beside the page
+    /// tables of the memory locked for it, and memory holds experts of the cards up to the bytes
+    /// given, and only where an expert may still move forward.
     #[test]
-    fn the_hottest_experts_take_the_gpu_first(picks in vec(0_u32..100, 64)) {
-        let config = &*TINY;
-        let experts = config.moe.experts;
-        let owners: Vec<(usize, ExpertId)> = (0..config.layers.len())
-            .flat_map(|layer| (0..experts).map(move |e| (layer, ExpertId(e))))
-            .collect();
-        let last_first: Vec<usize> = (0..owners.len()).rev().collect();
-        prop_assert_eq!(placement(None, &owners), last_first);
-        let bytes: Vec<u8> = picks.iter().flat_map(|p| p.to_le_bytes()).collect();
-        let profile = Profile::from_bytes(&bytes, experts).unwrap();
-        let order = placement(Some(&profile), &owners);
-        let mut every = order.clone();
-        every.sort_unstable();
-        prop_assert_eq!(every, (0..owners.len()).collect::<Vec<_>>());
-        let share = |i: &usize| profile.share(owners[*i].0, owners[*i].1);
-        prop_assert!(order.is_sorted_by(|a, b| (share(a), a) >= (share(b), b)));
+    fn every_expert_has_a_place_that_holds_it(
+        sizes in vec(1_usize..4, 0..40),
+        rooms in vec(0_usize..120, 0..4),
+        ram in 0_usize..60,
+    ) {
+        let lent: Vec<(usize, usize)> = rooms.iter().map(|&room| (room, 0)).collect();
+        let seats = seated(&sizes, &lent, ram);
+        prop_assert!(seats.iter().all(|seat| seat.card.is_some() || seat.memory));
+        let bytes = |i: usize| 3 * Bytes::mib(sizes[i]).0;
+        let locked: usize = (0..seats.len()).filter(|&i| seats[i].memory).map(bytes).sum();
+        for (card, &room) in rooms.iter().enumerate() {
+            let here = (0..seats.len()).filter(|&i| seats[i].card == Some(card));
+            let spans: usize = here.map(|i| Slot::span(mib(sizes[i])).0).sum();
+            if spans > 0 {
+                prop_assert!(spans + locked / locked_per_table_byte() <= Bytes::mib(room).0);
+            }
+        }
+        let twice = (0..seats.len()).filter(|&i| seats[i].memory && seats[i].card.is_some());
+        let twice: usize = twice.map(bytes).sum();
+        prop_assert!(twice <= Bytes::mib(ram).0);
+        if seats.iter().all(|seat| seat.card == Some(0)) {
+            prop_assert_eq!(twice, 0);
+        }
+    }
+
+    /// Of experts alike in size none lies in a faster place than a hotter one, and no card has room
+    /// for one in a place after it.
+    #[test]
+    fn the_hottest_take_the_fastest_places(
+        experts in 0_usize..40,
+        rooms in vec(0_usize..120, 0..4),
+        ram in 0_usize..60,
+    ) {
+        let lent: Vec<(usize, usize)> = rooms.iter().map(|&room| (room, 0)).collect();
+        let places = places(&seated(&vec![1; experts], &lent, ram), rooms.len());
+        prop_assert!(places.is_sorted());
+        let mut tables = experts * 3 + ram;
+        for (card, &room) in rooms.iter().enumerate() {
+            let here = places.iter().filter(|&&place| place == card).count();
+            tables -= 3 * here;
+            if places.iter().any(|&place| place > card) {
+                let after = Bytes::mib(tables - 3).0.div_ceil(locked_per_table_byte());
+                prop_assert!(Bytes::mib(3 * (here + 1)).0 + after > Bytes::mib(room).0);
+            }
+        }
     }
 }
 
-/// Routed experts fill each GPU in turn, in their order; a later GPU's stay in memory as well.
+/// The hottest experts that lent memory of a card holds copies of stay in memory, and the next
+/// cards take those after them first, and them where room is left.
 #[test]
-fn routed_experts_fill_each_gpu_in_turn() {
-    let ordinal = Gpu::roomiest().unwrap();
-    let gpus = [Gpu::new(ordinal).unwrap(), Gpu::new(ordinal).unwrap()];
-    let tiny = Reference::open("tiny.gguf");
-    let config = tiny.config();
-    // A routed expert of the tiny model is three BF16 matrices.
-    let expert = 3 * config.dim * config.moe.hidden * 2;
-    let experts = experts(&tiny);
-    let mut plan = Plan::new(tiny.gguf());
-    let mut rooms = [
-        (&gpus[0], Bytes(expert + expert / 2)),
-        (&gpus[1], Bytes(2 * expert + expert / 4)),
-    ];
-    let order: Vec<usize> = (0..experts.len()).rev().collect();
-    let planned = plan_experts(&mut plan, &experts, &order, &mut rooms, Bytes(0), Bytes(0))
-        .unwrap()
-        .places;
-    let left = rooms.map(|(_, room)| room);
-    assert_eq!(left, [Bytes(expert / 2), Bytes(expert / 4)]);
-    let last = experts.len() - 3;
-    let (mut held, mut cached) = (vec![None; experts.len()], vec![None; experts.len()]);
-    held[last + 2] = Some(0);
-    cached[last..last + 2].copy_from_slice(&[Some(1), Some(1)]);
-    let (matrices, copies): (Vec<_>, Vec<_>) = (planned.into_iter())
-        .map(|p| (p.matrices, p.cached))
-        .unzip();
-    let mut placed = plan.read(Readers::default()).unwrap();
-    assert_eq!(gpus_of(&mut placed, matrices, &gpus), held);
-    let copies: Vec<Option<usize>> = (copies.into_iter())
-        .map(|copy| copy.and_then(|(_, copy)| gpus_of(&mut placed, vec![copy], &gpus)[0]))
+fn a_later_card_takes_the_experts_after_those_in_lent_memory() {
+    // Each expert takes 3 MiB; the cards have 1 MiB more than their experts, for page tables.
+    for (room, held) in [(7, vec![4, 5]), (31, vec![1, 2, 3, 4, 5, 6, 7])] {
+        let seats = seated(&[1; 8], &[(4, 10), (room, 0)], 0);
+        let on: Vec<usize> = (0..8).filter(|&i| seats[i].card == Some(1)).collect();
+        assert_eq!(seats[0].card, Some(0));
+        assert_eq!(on, held, "{room} MiB");
+        assert!(seats[1..4].iter().all(|seat| seat.memory), "{room} MiB");
+    }
+}
+
+/// The coldest experts of each card are in memory too, as many as its share of the bytes given
+/// holds, so that hotter ones may take their slots at once.
+#[test]
+fn the_coldest_of_each_card_are_in_memory_too() {
+    let seats = seated(&[1; 12], &[(13, 0), (13, 0)], 12);
+    let both: Vec<usize> = (0..12)
+        .filter(|&i| seats[i].memory && seats[i].card.is_some())
         .collect();
-    assert_eq!(copies, cached);
-}
-
-/// A later GPU takes the experts after those the first keeps copies of in the memory lent to it,
-/// and those too where it has room left.
-#[test]
-fn a_later_gpu_takes_the_experts_after_those_in_lent_memory() {
-    let ordinal = Gpu::roomiest().unwrap();
-    let gpus = [Gpu::new(ordinal).unwrap(), Gpu::new(ordinal).unwrap()];
-    let tiny = Reference::open("tiny.gguf");
-    let experts = experts(&tiny);
-    let span = Arena::span(experts[0].map(|m| Bytes(m.bytes().len()))).0;
-    let order: Vec<usize> = (0..experts.len()).collect();
-    for (room, cached) in [
-        (2, vec![4, 5]),
-        (experts.len(), (1..experts.len()).collect()),
-    ] {
-        let mut plan = Plan::new(tiny.gguf());
-        let mut rooms = [
-            (&gpus[0], Bytes(span + span / 2)),
-            (&gpus[1], Bytes(room * span + span / 2)),
-        ];
-        let lent = Bytes(3 * span + span / 2);
-        let spots = plan_experts(&mut plan, &experts, &order, &mut rooms, lent, Bytes(0)).unwrap();
-        let places = spots.places.iter().enumerate();
-        let on: Vec<usize> = (places.filter(|(_, place)| place.cached.is_some()))
-            .map(|(i, _)| i)
-            .collect();
-        assert_eq!(on, cached, "room for {room}");
-    }
-}
-
-/// The first GPU's experts lie back to back in one arena of their size, which the plan gives;
-/// copies on a later GPU lie in memory of their own.
-#[test]
-fn the_first_gpus_experts_lie_back_to_back_in_one_arena() {
-    let ordinal = Gpu::roomiest().unwrap();
-    let gpus = [Gpu::new(ordinal).unwrap(), Gpu::new(ordinal).unwrap()];
-    let tiny = Reference::open("tiny.gguf");
-    let experts = experts(&tiny);
-    let span = Arena::span(experts[0].map(|m| Bytes(m.bytes().len()))).0;
-    let mut plan = Plan::new(tiny.gguf());
-    let mut rooms = [
-        (&gpus[0], Bytes(3 * span + span / 2)),
-        (&gpus[1], Bytes(span + span / 2)),
-    ];
-    let order: Vec<usize> = (0..experts.len()).rev().collect();
-    let Spots {
-        places: planned,
-        arena,
-        ..
-    } = plan_experts(&mut plan, &experts, &order, &mut rooms, Bytes(0), Bytes(0)).unwrap();
-    let arena = arena.unwrap();
-    let mut placed = plan.read(Readers::default()).unwrap();
-    let mut ranges = Vec::new();
-    for place in planned {
-        let on = place.matrices.map(|planned| placed.take(planned));
-        if let [
-            Weights::Gpu(_, gate),
-            Weights::Gpu(_, up),
-            Weights::Gpu(_, down),
-        ] = &on
-        {
-            ranges.push(arena.range([gate, up, down]).unwrap());
-        }
-        if let Some((_, copy)) = place.cached {
-            let copy = copy.map(|planned| placed.take(planned));
-            let [
-                Weights::Gpu(_, gate),
-                Weights::Gpu(_, up),
-                Weights::Gpu(_, down),
-            ] = &copy
-            else {
-                panic!("a copy on the later GPU");
-            };
-            assert_eq!(arena.range([gate, up, down]), None);
-        }
-    }
-    assert_eq!(ranges, [0..span, span..2 * span, 2 * span..3 * span]);
-    assert_eq!(arena.holes().free(), Bytes(0));
-}
-
-/// An expert goes to a GPU only with room left for the page tables each GPU keeps of the memory
-/// locked for them: what is planned in memory, and the experts that stay there.
-#[test]
-fn experts_leave_room_for_the_page_tables_of_locked_memory() {
-    let gpus = [Gpu::new(Gpu::roomiest().unwrap()).unwrap()];
-    let tiny = Reference::open("tiny.gguf");
-    let dense = tiny.matrix("blk.0.attn_q_a.weight");
-    let experts = experts(&tiny);
-    let size = |expert: &[Matrix; 3]| expert.iter().map(|m| m.bytes().len()).sum::<usize>();
-    let two = size(&experts[0]) + size(&experts[1]);
-    let stays = dense.bytes().len() + experts.iter().map(size).sum::<usize>() - two;
-    let tables = stays.div_ceil(locked_per_table_byte());
-    for (room, on_gpu) in [(two + tables - 1, 1), (two + tables, 2)] {
-        let mut plan = Plan::new(tiny.gguf());
-        plan.memory(dense);
-        let mut rooms = [(&gpus[0], Bytes(room))];
-        let order: Vec<usize> = (0..experts.len()).rev().collect();
-        let planned = plan_experts(&mut plan, &experts, &order, &mut rooms, Bytes(0), Bytes(0))
-            .unwrap()
-            .places;
-        let mut placed = plan.read(Readers::default()).unwrap();
-        let placed = gpus_of(&mut placed, matrices(planned), &gpus);
-        assert_eq!(
-            placed.iter().flatten().count(),
-            on_gpu,
-            "a room of {room} bytes"
-        );
-    }
-}
-
-/// The last of the first GPU's experts, by order, stay in memory too, as many as the memory given
-/// for them holds, with room for copies of as many; those before lie in the arena.
-#[test]
-fn the_last_experts_on_the_gpu_stay_in_memory_too() {
-    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
-    let tiny = Reference::open("tiny.gguf");
-    let experts = experts(&tiny);
-    let expert: usize = experts[0].iter().map(|m| m.bytes().len()).sum();
-    let span = Arena::span(experts[0].map(|m| Bytes(m.bytes().len())));
-    let order: Vec<usize> = (0..experts.len()).rev().collect();
-    for both in [0, 3, experts.len()] {
-        let mut plan = Plan::new(tiny.gguf());
-        let mut rooms = [(&gpu, Bytes(1 << 30))];
-        let ram = Bytes(both * expert + expert / 2);
-        let spots = plan_experts(&mut plan, &experts, &order, &mut rooms, Bytes(0), ram).unwrap();
-        assert_eq!(spots.standing, Bytes(both * span.0));
-        let mut placed = plan.read(Readers::default()).unwrap();
-        let on = gpus_of(
-            &mut placed,
-            matrices(spots.places),
-            std::slice::from_ref(&gpu),
-        );
-        let want = (0..experts.len()).map(|i| (i >= both).then_some(0));
-        assert_eq!(on, want.collect::<Vec<_>>(), "{both} in memory too");
-    }
+    assert_eq!(places(&seats, 2), [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2]);
+    assert_eq!(both, [2, 3, 6, 7]);
 }

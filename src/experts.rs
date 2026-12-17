@@ -1,40 +1,51 @@
 //! The feed-forward layer: a router sends each token to a few experts, and a shared expert sees
 //! every token.
 
+mod card;
+#[cfg(test)]
+mod fixture;
+mod heat;
 pub(crate) mod limits;
 pub(crate) mod placement;
+pub mod places;
 pub mod profile;
+mod routed;
+mod table;
 #[cfg(test)]
 mod tests;
-
+use crate::experts::card::Card;
 use crate::experts::limits::{EARLY_TOKENS, HOST_TOKENS};
+use crate::experts::routed::{Routed, copy_layers};
 use crate::gpu::{
-    Arena, Buffer, Bytes, CopyMemory, Download, Form, Gpu, GpuError, GpuMatrix, Int8Rows,
-    TokenFloats, TokenRows, Tokens as GpuTokens, int8_row_bytes,
+    Buffer, CopyMemory, Download, Form, Gpu, GpuError, GpuMatrix, Int8Rows, TokenFloats, TokenRows,
+    Tokens as GpuTokens, int8_row_bytes,
 };
-use crate::matrix::{Matrix, Region, Resident, Split, Tokens};
-use crate::quant::WeightType;
+use crate::matrix::{Matrix, Split, Tokens};
+use crate::probes;
+use crate::products;
 use crate::rows::{RowKernels, Score};
 use crate::threads::crew;
 use crate::weights::Weights;
-use crate::{probes, products};
 use cudarc::driver::{CudaSlice, CudaView};
+pub(crate) use limits::{DECODED, STEP_TOKENS};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard};
-use std::{io, mem, ptr, thread};
-
-pub(crate) use limits::{DECODED, STEP_TOKENS};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::{array, mem, ptr, thread};
 
 /// An expert's index within its layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 #[serde(transparent)]
 pub struct ExpertId(pub usize);
 
-/// A place experts lie in: the cards in the order of `--gpu`, then the host's memory as the last.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// An expert: the row of its layer in a profile, and its id there.
+pub(crate) type Owner = (usize, ExpertId);
+
+/// A place experts lie in: the GPUs in the order of `--gpu`, then the host's memory as the last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[serde(transparent)]
 pub struct PlaceId(pub usize);
 
 /// How often an expert was picked.
@@ -46,22 +57,6 @@ pub struct Picks(pub u32);
 pub struct Picked {
     pub expert: ExpertId,
     pub tokens: Picks,
-}
-
-/// The home of an expert that only a kept copy holds.
-const NOWHERE: usize = usize::MAX;
-
-/// An expert's memory, which another expert of the layer may take.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Home(usize);
-
-/// An expert only a kept copy holds, on the GPU it runs on.
-#[derive(Debug)]
-pub struct Alone<'a> {
-    pub id: ExpertId,
-    pub copy: Expert<'a>,
-    /// The bytes of its matrices.
-    pub sizes: [Bytes; 3],
 }
 
 /// How many of a token's highest picks a bonus leaves as routed.
@@ -126,80 +121,6 @@ pub struct Picking {
     pub normalize: bool,
 }
 
-/// The types and shapes of an expert's gate, up and down matrices.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Shape([(WeightType, usize, usize); 3]);
-
-/// Page-locked places, freed or mapped, for experts that leave the GPU.
-#[derive(Debug, Default)]
-pub struct Spare {
-    free: Vec<Resident>,
-    mapped: usize,
-}
-
-/// Why an expert cannot move between the GPU and memory.
-#[derive(Debug, thiserror::Error)]
-pub enum MoveError {
-    #[error(transparent)]
-    Gpu(#[from] GpuError),
-    #[error("cannot map memory for experts off the GPU: {0}")]
-    Memory(#[from] io::Error),
-    #[error("no hole of the arena holds the expert's matrices")]
-    NoRoom,
-}
-
-impl Spare {
-    /// The memory it has mapped.
-    #[must_use]
-    pub fn mapped(&self) -> Bytes {
-        Bytes(self.mapped)
-    }
-
-    /// Places for matrices of `shape`: free ones, else memory mapped and locked for `gpu`.
-    fn take(&mut self, gpu: &Gpu, shape: Shape) -> Result<[Resident; 3], MoveError> {
-        let mut taken: [Option<Resident>; 3] = [None, None, None];
-        let mut missing = Vec::new();
-        for (place, &(kind, rows, cols)) in taken.iter_mut().zip(&shape.0) {
-            let fits = |free: &Resident| {
-                let matrix = free.matrix();
-                (matrix.kind(), matrix.rows(), matrix.cols()) == (kind, rows, cols)
-            };
-            match self.free.iter().position(fits) {
-                Some(i) => *place = Some(self.free.swap_remove(i)),
-                None => missing.push((kind, rows, cols)),
-            }
-        }
-        if !missing.is_empty() {
-            let mapped = match Self::map(gpu, &missing) {
-                Ok(mapped) => mapped,
-                Err(err) => {
-                    self.free.extend(taken.into_iter().flatten());
-                    return Err(err);
-                }
-            };
-            let empty = taken.iter_mut().filter(|place| place.is_none());
-            for (place, new) in empty.zip(mapped) {
-                self.mapped += new.matrix().bytes().len();
-                *place = Some(new);
-            }
-        }
-        Ok(taken.map(|place| place.expect("a place for each matrix")))
-    }
-
-    /// Places for matrices of `shapes`, in memory mapped and locked for `gpu`.
-    fn map(gpu: &Gpu, shapes: &[(WeightType, usize, usize)]) -> Result<Vec<Resident>, MoveError> {
-        let mut region = Region::blank(shapes)?;
-        let locked = gpu.lock(region.bytes_mut())?;
-        Ok(region.seal(Some(locked))?)
-    }
-
-    /// Keeps `places` for experts that leave `gpu` later, those locked for it.
-    fn give(&mut self, gpu: &Gpu, places: [Resident; 3]) {
-        let locked = |place: &Resident| gpu.is_locked(place.matrix().bytes());
-        self.free.extend(places.into_iter().filter(locked));
-    }
-}
-
 /// A gated feed-forward network whose activations are clamped to `limit`, when positive.
 #[derive(Debug)]
 pub struct Expert<'a> {
@@ -213,38 +134,63 @@ pub struct Expert<'a> {
 #[derive(Debug)]
 pub struct Moe<'a> {
     router: Router<'a>,
-    experts: Vec<Expert<'a>>,
-    /// Whose weights in `experts` are each expert's: its own, unless experts traded their places in
-    /// memory; [`NOWHERE`] for one that only a kept copy holds.
-    homes: Vec<AtomicUsize>,
+    routed: Arc<Routed<'a>>,
     shared: Option<Expert<'a>>,
-    /// Each cache GPU's copies of experts, which run there when no GPU before it holds one.
-    caches: RwLock<Vec<Cache<'a>>>,
-    /// Each expert's picks since they were last taken.
-    picked: Vec<AtomicU32>,
-    /// Each expert's picks taken so far.
-    taken: Vec<AtomicU64>,
-    /// The bonus that steers a step's picks to the experts on its GPU, if any.
+    /// The layer's row in a profile, once it joined its [`places::Places`].
+    row: usize,
+    /// The bonus that steers a step's picks to the experts on the GPUs, if any.
     bonus: Option<ExpertBonus>,
 }
 
-/// The sums of a cache GPU's experts' outputs, queued there, a token's after another's.
-struct Queued<'k, 'a> {
-    kernels: &'k RowKernels<'a>,
+/// Where the copies of a layer's experts lie as a pass runs them.
+#[derive(Debug, Default)]
+pub(crate) struct Spread<'p, 'a> {
+    /// The cards in their order, and which of them the pass runs on.
+    cards: &'p [Card<'a>],
+    here: usize,
+    /// The layer's row.
+    row: usize,
+    /// Copies queued ahead of the layer on the pass's card.
+    ahead: Option<&'p Copies<'a>>,
+    /// Memory for copies of the picked experts that no card holds.
+    routed: Option<&'p mut CopyMemory>,
+}
+
+impl<'p, 'a> Spread<'p, 'a> {
+    /// The copies `card` runs of the layer of row `row`, for work of its own.
+    fn on(card: &'p Card<'a>, row: usize) -> Self {
+        Self {
+            cards: std::slice::from_ref(card),
+            row,
+            ..Self::default()
+        }
+    }
+
+    /// The copy of expert `id` on the pass's card.
+    fn here(&self, id: ExpertId) -> Option<&'p Expert<'a>> {
+        let ahead = self.ahead.and_then(|ahead| ahead.get(id));
+        ahead.or_else(|| self.cards.get(self.here)?.copies(self.row).get(id))
+    }
+
+    /// The other cards, in their order.
+    fn others(&self) -> impl Iterator<Item = &'p Card<'a>> + use<'p, 'a> {
+        let here = self.here;
+        let cards = self.cards.iter().enumerate();
+        cards.filter(move |(c, _)| *c != here).map(|(_, card)| card)
+    }
+
+    /// The first other card that runs expert `id`.
+    fn other(&self, id: ExpertId) -> Option<&'p Card<'a>> {
+        let row = self.row;
+        self.others()
+            .find(|card| card.copies(row).get(id).is_some())
+    }
+}
+
+/// The sums of another card's experts' outputs on their way back, a token's after another's.
+struct Queued<'a> {
     tokens: Vec<usize>,
-    sums: Buffer<f32>,
-}
-
-/// A cache GPU's copies of a layer's experts, and the kernels they run with there.
-#[derive(Debug)]
-struct Cache<'a> {
-    kernels: Arc<RowKernels<'a>>,
-    copies: Prefetched<'a>,
-}
-
-/// The first of `caches` with a copy of expert `id`.
-fn cache_of<'c, 'a>(caches: &'c [Cache<'a>], id: ExpertId) -> Option<&'c Cache<'a>> {
-    caches.iter().find(|cache| cache.copies.holds(id))
+    sums: Download<'a, f32>,
 }
 
 impl<'a> Router<'a> {
@@ -283,13 +229,7 @@ impl<'a> Router<'a> {
         kernels: &RowKernels<'g>,
         logits: &CudaSlice<f32>,
     ) -> Result<Routes<'g>, GpuError> {
-        let gpu = kernels.gpu;
-        let bias = match self.bias_on_gpu.get() {
-            Some(bias) => bias,
-            None => self
-                .bias_on_gpu
-                .get_or_init(|| gpu.upload(&self.bias).expect("the GPU holds the bias")),
-        };
+        let bias = self.bias_on(kernels.gpu)?;
         let Picking {
             score,
             used,
@@ -298,6 +238,47 @@ impl<'a> Router<'a> {
         } = self.picking;
         let chosen = kernels.route_to_host(logits, bias, used, normalize, scale, score)?;
         Ok(Routes { chosen, used })
+    }
+
+    /// The bias on `gpu`, which routes the tokens.
+    pub(crate) fn bias_on(&self, gpu: &Gpu) -> Result<&Buffer<f32>, GpuError> {
+        if let Some(bias) = self.bias_on_gpu.get() {
+            return Ok(bias);
+        }
+        let bias = gpu.upload(&self.bias)?;
+        Ok(self.bias_on_gpu.get_or_init(|| bias))
+    }
+
+    /// The matrix that scores the experts, when it is on `gpu`.
+    pub(crate) fn matrix_on(&self, gpu: &Gpu) -> Option<&GpuMatrix> {
+        self.project.matrix_on(gpu)
+    }
+
+    /// How many experts a token goes to.
+    pub(crate) fn used(&self) -> usize {
+        self.picking.used
+    }
+
+    /// The experts each token of `x` goes to and the weights of their outputs, on the GPU of
+    /// `kernels`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub(crate) fn pick_on_gpu(
+        &self,
+        kernels: &RowKernels,
+        x: &CudaSlice<f32>,
+    ) -> Result<(Buffer<u32>, Buffer<f32>), GpuError> {
+        let gpu = kernels.gpu;
+        let logits = self.project.apply_on_gpu(gpu, x)?;
+        let Picking {
+            score,
+            used,
+            scale,
+            normalize,
+        } = self.picking;
+        kernels.route(&logits, self.bias_on(gpu)?, used, normalize, scale, score)
     }
 
     /// The experts each token goes to, from its row of the router's `logits`.
@@ -482,99 +463,6 @@ impl<'a> Expert<'a> {
         [&mut self.gate, &mut self.up, &mut self.down]
     }
 
-    /// Moves it from `gpu` into `places`, as [`Moe::evict`]; gives the GPU memory it leaves.
-    fn evict(&mut self, gpu: &Gpu, places: [Resident; 3]) -> Result<[GpuMatrix; 3], GpuError> {
-        let leaving = self.matrices_on(gpu).expect("an expert on the GPU");
-        for (matrix, place) in leaving.into_iter().zip(&places) {
-            // SAFETY: `&mut self` keeps the expert's readers away until the copies are done below.
-            unsafe { gpu.copy_back(matrix, place.matrix().bytes()) }?;
-        }
-        gpu.synchronize()?;
-        let mut places = places.into_iter();
-        Ok(self.weights_mut().map(|weights| {
-            let place = places.next().expect("a place for each matrix");
-            let Weights::Gpu(_, left) = mem::replace(weights, Weights::Host(place)) else {
-                panic!("an expert on the GPU");
-            };
-            left
-        }))
-    }
-
-    /// Moves it from memory onto `gpu` into a range of `arena`, as [`Moe::admit`]; gives the
-    /// memory it leaves.
-    fn admit(&mut self, gpu: &'a Gpu, arena: &mut Arena) -> Result<[Resident; 3], MoveError> {
-        assert!(
-            self.streams(),
-            "an expert in memory that streams to the GPU"
-        );
-        let residents = (self.residents()).map(|residents| residents.map(Resident::clone));
-        let residents = residents.expect("an expert in memory");
-        let matrices = residents.each_ref().map(Resident::matrix);
-        // SAFETY: the residents keep their bytes until the copies are done below.
-        let copies = unsafe { arena.copy_in(gpu, &matrices) }?.ok_or(MoveError::NoRoom)?;
-        gpu.synchronize()?;
-        for (weights, copy) in self.weights_mut().into_iter().zip(copies) {
-            *weights = Weights::Gpu(gpu, copy);
-        }
-        Ok(residents)
-    }
-
-    /// Its matrices' types and shapes.
-    fn shape(&self) -> Shape {
-        let shape = |weights: &Weights| {
-            let kind = match weights {
-                Weights::Host(resident) => resident.matrix().kind(),
-                Weights::Mapped(matrix) => matrix.kind(),
-                Weights::Gpu(_, matrix) => matrix.kind(),
-            };
-            (kind, weights.rows(), weights.cols())
-        };
-        Shape([shape(&self.gate), shape(&self.up), shape(&self.down)])
-    }
-
-    /// Whether its matrices are in memory, so it can pass through a GPU.
-    fn streams(&self) -> bool {
-        self.in_memory().is_some()
-    }
-
-    /// A copy of the expert on `gpu`, its matrices in memory queued on the GPU's copies.
-    ///
-    /// # Safety
-    ///
-    /// The expert's memory stays until the GPU has done the copies.
-    unsafe fn copied<'g>(&self, gpu: &'g Gpu) -> Result<Expert<'g>, GpuError> {
-        debug_assert!(
-            gpu.tracks(),
-            "an untracked pass copies only over kept copies"
-        );
-        let [gate, up, down] = self
-            .in_memory()
-            .expect("an expert in memory")
-            .map(|matrix| {
-                // SAFETY: the caller keeps the memory until the GPU has done the copy.
-                unsafe { gpu.copy_matrix(&matrix) }.map(|copy| Weights::Gpu(gpu, copy))
-            });
-        Ok(Expert::new(gate?, up?, down?, self.limit))
-    }
-
-    /// Its gate, up and down matrices in memory, when all three are there.
-    fn residents(&self) -> Option<[&Resident; 3]> {
-        Some([
-            self.gate.resident()?,
-            self.up.resident()?,
-            self.down.resident()?,
-        ])
-    }
-
-    /// Its gate, up and down matrices, when all three are in memory.
-    fn in_memory(&self) -> Option<[Matrix<'_>; 3]> {
-        Some([
-            self.gate.in_memory()?,
-            self.up.in_memory()?,
-            self.down.in_memory()?,
-        ])
-    }
-
     /// Its matrices, when all three are on `gpu`.
     fn matrices_on(&self, gpu: &Gpu) -> Option<[&GpuMatrix; 3]> {
         fn on<'w>(weights: &'w Weights, gpu: &Gpu) -> Option<&'w GpuMatrix> {
@@ -588,28 +476,6 @@ impl<'a> Expert<'a> {
             on(&self.up, gpu)?,
             on(&self.down, gpu)?,
         ])
-    }
-
-    /// Its matrices, when all three are on `gpu`, to move within its memory.
-    fn matrices_on_mut(&mut self, gpu: &Gpu) -> Option<[&mut GpuMatrix; 3]> {
-        fn on<'w>(weights: &'w mut Weights, gpu: &Gpu) -> Option<&'w mut GpuMatrix> {
-            match weights {
-                Weights::Gpu(on, matrix) if std::ptr::eq(*on, gpu) => Some(matrix),
-                _ => None,
-            }
-        }
-        Some([
-            on(&mut self.gate, gpu)?,
-            on(&mut self.up, gpu)?,
-            on(&mut self.down, gpu)?,
-        ])
-    }
-
-    /// Whether its three matrices are on `gpu`.
-    fn is_on(&self, gpu: &Gpu) -> bool {
-        [&self.gate, &self.up, &self.down]
-            .iter()
-            .all(|weights| weights.is_on(gpu))
     }
 
     /// Its matrices on `gpu`, when its gate and up multiply `tokens` tokens in one launch there,
@@ -857,52 +723,36 @@ impl Weighed {
     }
 }
 
-/// The rows of a chunk's tokens that the host's experts read, fetched from the GPU.
+/// The rows that the experts in other places read, on their way to the host.
 struct OnHost<'g> {
-    rows: HostRows<'g>,
+    rows: Download<'g, f32>,
     /// The tokens the rows are of, in order, here and on the GPU; every token when none.
     listed: Option<(Vec<u32>, Buffer<u32>)>,
 }
 
-/// Rows on the host: a few tokens' where the GPU's copy put them, a chunk's in memory of their own.
-enum HostRows<'g> {
-    Landed(Download<'g, f32>),
-    Copied(Vec<f32>),
-}
-
-impl HostRows<'_> {
-    /// The rows, once they are on the host.
-    fn read(&self) -> Result<&[f32], GpuError> {
-        match self {
-            Self::Landed(rows) => rows.read(),
-            Self::Copied(rows) => Ok(rows),
-        }
-    }
-}
-
-impl OnHost<'_> {
-    /// The rows of `x`, `dim` floats each, of the tokens `groups` pick, from the GPU of `kernels`.
-    fn fetched(
-        kernels: &RowKernels,
-        x: &CudaSlice<f32>,
+impl<'g> OnHost<'g> {
+    /// The rows of `x`, `dim` floats each, of the tokens `groups` pick, queued from the GPU of
+    /// `kernels`.
+    fn queued(
+        kernels: &RowKernels<'g>,
+        x: GpuTokens,
         dim: usize,
         groups: &[&[Pick]],
     ) -> Result<Self, GpuError> {
         let gpu = kernels.gpu;
+        let floats = x.floats().expect("the tokens in f32");
         let token = |(_, token, _): &Pick| u32::try_from(*token).expect("tokens fit in u32");
         let mut listed: Vec<u32> = groups.iter().flat_map(|g| g.iter().map(token)).collect();
         listed.sort_unstable();
         listed.dedup();
         if listed.len() == x.len() / dim {
-            return Ok(Self {
-                rows: HostRows::Copied(gpu.download(x)?),
-                listed: None,
-            });
+            let rows = gpu.queue_download(floats)?;
+            return Ok(Self { rows, listed: None });
         }
         let on_gpu = gpu.upload(&listed)?;
-        let rows = gpu.download(&*kernels.gather_rows(x, &on_gpu.slice(..), dim)?)?;
+        let rows = gpu.queue_download(&*kernels.gather_rows(floats, &on_gpu.slice(..), dim)?)?;
         Ok(Self {
-            rows: HostRows::Copied(rows),
+            rows,
             listed: Some((listed, on_gpu)),
         })
     }
@@ -917,294 +767,53 @@ impl OnHost<'_> {
     }
 }
 
-/// Copies on a GPU of experts of a layer that stream there, by id.
+/// Copies of a layer's experts on a GPU, by id.
 #[derive(Debug)]
-pub struct Prefetched<'g> {
+pub struct Copies<'g> {
     experts: Vec<Option<Expert<'g>>>,
+    count: usize,
 }
 
-impl<'g> Prefetched<'g> {
+impl<'g> Copies<'g> {
     /// No copies, for a layer of `experts` experts.
-    #[must_use]
-    pub fn none(experts: usize) -> Self {
+    fn none(experts: usize) -> Self {
         Self {
             experts: (0..experts).map(|_| None).collect(),
+            count: 0,
         }
     }
 
-    /// Whether it holds a copy of expert `id`.
-    #[must_use]
-    pub fn holds(&self, id: ExpertId) -> bool {
-        self.experts[id.0].is_some()
-    }
-
-    /// Lets go of the copy of expert `id`.
-    pub fn take(&mut self, id: ExpertId) -> Option<Expert<'g>> {
-        self.experts[id.0].take()
+    /// How many there are.
+    fn count(&self) -> usize {
+        self.count
     }
 
     /// The copy of expert `id`.
-    #[must_use]
-    pub fn get(&self, id: ExpertId) -> Option<&Expert<'g>> {
+    fn get(&self, id: ExpertId) -> Option<&Expert<'g>> {
         self.experts[id.0].as_ref()
     }
 
+    /// Lets go of the copy of expert `id`.
+    fn take(&mut self, id: ExpertId) -> Option<Expert<'g>> {
+        let copy = self.experts[id.0].take();
+        self.count -= usize::from(copy.is_some());
+        copy
+    }
+
     /// Holds `copy` as expert `id`'s.
-    pub fn put(&mut self, id: ExpertId, copy: Expert<'g>) {
-        self.experts[id.0] = Some(copy);
-    }
-
-    /// Lets go of the copies of experts that do not `stay`.
-    pub fn retain(&mut self, stay: impl Fn(ExpertId) -> bool) {
-        for (id, copy) in self.experts.iter_mut().enumerate() {
-            copy.take_if(|_| !stay(ExpertId(id)));
-        }
-    }
-}
-
-/// Where a layer's experts that stream to the GPU come from: copies queued ahead of the layer,
-/// those kept there before, and memory to copy the others its routes pick into, or each on its own
-/// without it.
-#[derive(Debug)]
-pub struct Streamed<'p, 'g> {
-    pub ahead: &'p Prefetched<'g>,
-    pub kept: Option<&'p Prefetched<'g>>,
-    pub routed: Option<&'p mut CopyMemory>,
-}
-
-impl<'p, 'g> Streamed<'p, 'g> {
-    /// The copy of expert `id` queued ahead or kept.
-    fn copy(&self, id: ExpertId) -> Option<&'p Expert<'g>> {
-        let copy = |from: &'p Prefetched<'g>| from.experts[id.0].as_ref();
-        copy(self.ahead).or_else(|| self.kept.and_then(copy))
+    fn put(&mut self, id: ExpertId, copy: Expert<'g>) {
+        let before = self.experts[id.0].replace(copy);
+        self.count += usize::from(before.is_none());
     }
 }
 
 impl<'a> Moe<'a> {
-    /// Whether [`Moe::apply_on_gpu`] runs on `gpu`: its router and shared expert are there.
-    #[must_use]
-    pub fn routes_on(&self, gpu: &Gpu) -> bool {
-        self.router.project.is_on(gpu) && self.shared.iter().all(|shared| shared.is_on(gpu))
-    }
-
-    /// The bytes of each matrix of expert `id`, when it streams to `gpu`.
-    #[must_use]
-    pub fn streamed_sizes(&self, gpu: &Gpu, id: ExpertId) -> Option<[Bytes; 3]> {
-        let expert = self.expert(id)?;
-        let matrices = expert.in_memory()?;
-        (!expert.is_on(gpu) && expert.streams()).then(|| matrices.map(|m| Bytes(m.bytes().len())))
-    }
-
-    /// A copy on `gpu` of expert `id`, which streams there, over the memory of `old`, a copy of an
-    /// expert whose matrices are as large, queued on its copies once the work queued so far is
-    /// done; work reads it once a [`Marker`](crate::gpu::Marker) after it is reached.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot queue the copies.
-    ///
     /// # Panics
     ///
-    /// When the expert is not in memory, `old` is not on the GPU, or their matrices differ in size.
-    pub fn copy_over<'g>(
-        &self,
-        gpu: &'g Gpu,
-        id: ExpertId,
-        old: Expert<'g>,
-    ) -> Result<Expert<'g>, GpuError> {
-        let expert = self.expert(id).expect("an expert in memory");
-        let [gate, up, down] = expert.in_memory().expect("an expert in memory");
-        let [gate, up, down] =
-            [(gate, old.gate), (up, old.up), (down, old.down)].map(|(m, old)| {
-                let Weights::Gpu(_, old) = old else {
-                    panic!("a copy on the GPU");
-                };
-                // SAFETY: the expert's memory is the model's, which outlives the copy.
-                unsafe { gpu.copy_over(&m, old) }.map(|copy| Weights::Gpu(gpu, copy))
-            });
-        Ok(Expert::new(gate?, up?, down?, expert.limit))
-    }
-
-    /// Expert `id`'s weights, unless only a kept copy holds it.
-    fn expert(&self, id: ExpertId) -> Option<&Expert<'a>> {
-        self.experts.get(self.homes[id.0].load(Ordering::Acquire))
-    }
-
-    /// Hands the experts on `gpu` over to kept copies, which alone hold them from then on; `mapped`
-    /// is each expert's matrices in the model's file.
-    pub fn hand_over(&mut self, gpu: &Gpu, mapped: &[[Matrix<'a>; 3]]) -> Vec<Alone<'a>> {
-        let mut alone = Vec::new();
-        for (id, (expert, mapped)) in self.experts.iter_mut().zip(mapped).enumerate() {
-            if !expert.is_on(gpu) {
-                continue;
-            }
-            let [gate, up, down] = mapped.map(Weights::Mapped);
-            let in_file = Expert::new(gate, up, down, expert.limit);
-            self.homes[id].store(NOWHERE, Ordering::Release);
-            alone.push(Alone {
-                id: ExpertId(id),
-                copy: mem::replace(expert, in_file),
-                sizes: mapped.map(|matrix| Bytes(matrix.bytes().len())),
-            });
-        }
-        alone
-    }
-
-    /// Queues `copy`, kept on `gpu`, over the memory of expert `from`, which only a kept copy holds
-    /// from then on; gives that memory, for [`Moe::settle`] once the copy is done.
-    ///
-    /// # Safety
-    ///
-    /// The GPU is done copying out of `from`'s memory, and `copy` stays as it is until it is done.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot queue the copies.
-    ///
-    /// # Panics
-    ///
-    /// When `from` is not in memory, `copy` is not on `gpu`, or their matrices differ in size.
-    pub unsafe fn copy_home(
-        &self,
-        gpu: &Gpu,
-        copy: &Expert,
-        from: ExpertId,
-    ) -> Result<Home, GpuError> {
-        let home = self.homes[from.0].swap(NOWHERE, Ordering::AcqRel);
-        let places = self.experts.get(home).and_then(Expert::in_memory);
-        let places = places.expect("an expert in memory");
-        let matrices = copy.matrices_on(gpu).expect("a copy on the GPU");
-        for (matrix, place) in matrices.into_iter().zip(places) {
-            // SAFETY: the memory is no expert's until it is settled, and the caller keeps the rest.
-            unsafe { gpu.copy_back(matrix, place.bytes()) }?;
-        }
-        Ok(Home(home))
-    }
-
-    /// Makes `home`, which holds expert `id`'s matrices by now, its memory.
-    pub fn settle(&self, id: ExpertId, home: Home) {
-        self.homes[id.0].store(home.0, Ordering::Release);
-    }
-
-    /// Whether expert `id`'s own weights are on `gpu`.
+    /// When there is not an expert per router score, an expert is not in the model's file, or they
+    /// differ in model width.
     #[must_use]
-    pub fn is_on(&self, gpu: &Gpu, id: ExpertId) -> bool {
-        self.expert(id).is_some_and(|expert| expert.is_on(gpu))
-    }
-
-    /// The layer's experts on `gpu`.
-    pub fn on(&self, gpu: &Gpu) -> impl Iterator<Item = ExpertId> {
-        (self.experts.iter().enumerate())
-            .filter(|(_, expert)| expert.is_on(gpu))
-            .map(|(id, _)| ExpertId(id))
-    }
-
-    /// Moves expert `id` from `gpu` into memory, into places `spare` gives, by copies on the GPU's
-    /// stream of copies once the work queued so far is done, which are done when this returns;
-    /// `arena`, which holds it, takes back the range it leaves.
-    ///
-    /// # Errors
-    ///
-    /// [`MoveError`] when the places cannot be mapped or locked, or the GPU cannot do the copies,
-    /// which leaves the expert on the GPU.
-    ///
-    /// # Panics
-    ///
-    /// When the expert is not on `gpu` in `arena`.
-    pub fn evict(
-        &mut self,
-        gpu: &Gpu,
-        id: ExpertId,
-        spare: &mut Spare,
-        arena: &mut Arena,
-    ) -> Result<(), MoveError> {
-        let expert = &mut self.experts[id.0];
-        let places = spare.take(gpu, expert.shape())?;
-        match expert.evict(gpu, places.clone()) {
-            Ok(left) => {
-                arena.free(left);
-                Ok(())
-            }
-            Err(err) => {
-                spare.give(gpu, places);
-                Err(err.into())
-            }
-        }
-    }
-
-    /// Moves expert `id`, in memory that streams to `gpu`, onto it, into the shortest hole of
-    /// `arena` that holds it, by copies queued after the work so far, which are done when this
-    /// returns; `spare` keeps the memory it leaves.
-    ///
-    /// # Errors
-    ///
-    /// [`MoveError::NoRoom`] when no hole holds the expert's matrices, which leaves it in memory
-    /// and the holes as they were; [`MoveError::Gpu`] when the GPU cannot copy it, which leaves it
-    /// in memory.
-    ///
-    /// # Panics
-    ///
-    /// When the expert does not stream to `gpu`.
-    pub fn admit(
-        &mut self,
-        gpu: &'a Gpu,
-        id: ExpertId,
-        spare: &mut Spare,
-        arena: &mut Arena,
-    ) -> Result<(), MoveError> {
-        let left = self.experts[id.0].admit(gpu, arena)?;
-        spare.give(gpu, left);
-        Ok(())
-    }
-
-    /// Expert `id`'s matrices' bytes, when it is on `gpu` or streams there.
-    #[must_use]
-    pub fn sizes(&self, gpu: &Gpu, id: ExpertId) -> Option<[Bytes; 3]> {
-        let expert = &self.experts[id.0];
-        if let Some(on) = expert.matrices_on(gpu) {
-            return Some(on.map(|matrix| Bytes(matrix.bytes().len())));
-        }
-        let matrices = expert.in_memory()?;
-        Some(matrices.map(|matrix| Bytes(matrix.bytes().len())))
-    }
-
-    /// The matrices of the experts on `gpu`, to move within its memory.
-    pub fn matrices_on_mut<'m>(
-        &'m mut self,
-        gpu: &'m Gpu,
-    ) -> impl Iterator<Item = [&'m mut GpuMatrix; 3]> + 'm {
-        (self.experts.iter_mut()).filter_map(move |expert| expert.matrices_on_mut(gpu))
-    }
-
-    /// The layer's experts that stream to `gpu`.
-    pub fn streamed(&self, gpu: &Gpu) -> impl Iterator<Item = ExpertId> {
-        let streams = |expert: &Expert| !expert.is_on(gpu) && expert.streams();
-        (0..self.experts.len())
-            .map(ExpertId)
-            .filter(move |&id| self.expert(id).is_some_and(streams))
-    }
-
-    /// Copies on `gpu` of the experts `ids`, which stream there, queued on its copies into
-    /// `memory`.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot hold or queue them.
-    pub fn prefetch<'g>(
-        &self,
-        gpu: &'g Gpu,
-        ids: impl IntoIterator<Item = ExpertId>,
-        memory: &mut CopyMemory,
-    ) -> Result<Prefetched<'g>, GpuError> {
-        let mut prefetched = prefetch_layers(gpu, &[(self, ids.into_iter().collect())], memory)?;
-        Ok(prefetched.swap_remove(0))
-    }
-
-    /// # Panics
-    ///
-    /// When there is not an expert per router score, or the experts differ in model width.
-    #[must_use]
-    pub fn new(router: Router<'a>, experts: Vec<Expert<'a>>, shared: Option<Expert<'a>>) -> Self {
+    pub fn new(router: Router<'a>, experts: &[Expert<'a>], shared: Option<Expert<'a>>) -> Self {
         assert_eq!(experts.len(), router.bias.len(), "an expert per score");
         let dim = router.project.cols();
         assert!(
@@ -1213,66 +822,26 @@ impl<'a> Moe<'a> {
         );
         Self {
             router,
-            caches: RwLock::default(),
-            picked: experts.iter().map(|_| AtomicU32::new(0)).collect(),
-            taken: experts.iter().map(|_| AtomicU64::new(0)).collect(),
-            homes: (0..experts.len()).map(AtomicUsize::new).collect(),
-            experts,
+            routed: Arc::new(Routed::new(experts)),
             shared,
+            row: 0,
             bonus: None,
         }
     }
 
-    /// Steers the picks of each step's tokens to the experts on its GPU by `bonus`.
-    pub fn steer(&mut self, bonus: Option<ExpertBonus>) {
-        self.bonus = bonus;
+    pub(crate) fn router(&self) -> &Router<'a> {
+        &self.router
     }
 
-    /// How often each expert was picked since the last call.
-    #[must_use]
-    pub fn take_picks(&self) -> Vec<Picks> {
-        let taken = |(picked, taken): (&AtomicU32, &AtomicU64)| {
-            let picks = picked.swap(0, Ordering::Relaxed);
-            taken.fetch_add(u64::from(picks), Ordering::Relaxed);
-            Picks(picks)
-        };
-        self.picked.iter().zip(&self.taken).map(taken).collect()
-    }
-
-    /// Each expert's share of the layer's picks since the layer was loaded, none in a layer
-    /// without picks.
-    #[must_use]
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "a layer's picks stay far below 2^53"
-    )]
-    pub fn picked(&self) -> Vec<f64> {
-        let picks = |(picked, taken): (&AtomicU32, &AtomicU64)| {
-            taken.load(Ordering::Relaxed) + u64::from(picked.load(Ordering::Relaxed))
-        };
-        let picks: Vec<u64> = self.picked.iter().zip(&self.taken).map(picks).collect();
-        let total: u64 = picks.iter().sum();
-        let share = |picks: &u64| match total {
-            0 => 0.0,
-            total => *picks as f64 / total as f64,
-        };
-        picks.iter().map(share).collect()
-    }
-
-    /// The cache GPU that keeps a copy of expert `id`, when one does.
-    #[must_use]
-    pub fn cached_on(&self, id: ExpertId) -> Option<&'a Gpu> {
-        cache_of(&self.cache_gpus(), id).map(|cache| cache.kernels.gpu)
-    }
-
-    fn cache_gpus(&self) -> RwLockReadGuard<'_, Vec<Cache<'a>>> {
-        self.caches.read().unwrap_or_else(PoisonError::into_inner)
+    /// The width of the tokens it runs.
+    pub(crate) fn width(&self) -> usize {
+        self.router.project.cols()
     }
 
     /// Every token's picks of `routes`, as [`picks`] lists them, each expert's counted: a step's as
     /// [`DECODED`] picks each.
     fn counted(&self, routes: &[Vec<Choice>]) -> Vec<Pick> {
-        let picks = picks(routes, self.experts.len());
+        let picks = picks(routes, self.routed.count());
         let each = if routes.len() <= STEP_TOKENS {
             DECODED.0
         } else {
@@ -1280,156 +849,83 @@ impl<'a> Moe<'a> {
         };
         for group in picks.chunk_by(|a, b| a.0 == b.0) {
             let picked = u32::try_from(group.len()).expect("a pass's tokens fit in u32");
-            self.picked[group[0].0.0].fetch_add(each * picked, Ordering::Relaxed);
+            self.routed.count_picks(group[0].0, Picks(each * picked));
         }
         picks
     }
 
     /// Queues the routes of the `tokens` tokens of `logits` on the GPU of `kernels`; a step under a
-    /// bonus is picked on the host, which knows the experts on the GPU.
+    /// bonus is picked on the host, which knows the experts on the GPUs, unless this one runs the
+    /// `whole` layer.
     fn routing<'g>(
         &self,
         kernels: &RowKernels<'g>,
         logits: &CudaSlice<f32>,
         tokens: usize,
+        whole: bool,
     ) -> Result<Routing<'g>, GpuError> {
-        Ok(match self.bonus.filter(|_| tokens <= STEP_TOKENS) {
-            Some(bonus) => Routing::Steered(kernels.gpu.queue_download(logits)?, bonus),
-            None => Routing::Picked(self.router.routes_on_gpu(kernels, logits)?),
-        })
+        Ok(
+            match self.bonus.filter(|_| tokens <= STEP_TOKENS && !whole) {
+                Some(bonus) => Routing::Steered(kernels.gpu.queue_download(logits)?, bonus),
+                None => Routing::Picked(self.router.routes_on_gpu(kernels, logits)?),
+            },
+        )
     }
 
     /// Each token's choices of `routing`, once it is back; a steered step's bonus goes to the
-    /// experts `gpu` runs, held there or copied ahead in `streamed`.
-    fn choices(
-        &self,
-        routing: Routing,
-        gpu: &Gpu,
-        streamed: Option<&Streamed>,
-    ) -> Result<Vec<Vec<Choice>>, GpuError> {
+    /// experts the cards of `spread` run.
+    fn choices(&self, routing: Routing, spread: &Spread) -> Result<Vec<Vec<Choice>>, GpuError> {
         match routing {
             Routing::Picked(routes) => routes.choices(),
             Routing::Steered(logits, bonus) => {
-                let held = |id: ExpertId| {
-                    let copy = streamed.and_then(|streamed| streamed.copy(id));
-                    (copy.or_else(|| self.expert(id))).is_some_and(|expert| expert.is_on(gpu))
-                };
+                let on = |id| spread.here(id).is_some() || spread.other(id).is_some();
                 let logits = logits.values()?;
-                let rows = logits.chunks_exact(self.experts.len());
+                let rows = logits.chunks_exact(self.routed.count());
                 Ok(rows
-                    .map(|row| self.router.steered(row, bonus, held))
+                    .map(|row| self.router.steered(row, bonus, on))
                     .collect())
             }
         }
     }
 
-    /// Takes the GPUs of `kernels` as cache GPUs, in their order, without copies yet.
-    pub fn keep_caches(&mut self, kernels: &[Arc<RowKernels<'a>>]) {
-        let cache = |kernels: &Arc<RowKernels<'a>>| Cache {
-            kernels: Arc::clone(kernels),
-            copies: Prefetched::none(self.experts.len()),
-        };
-        self.caches = RwLock::new(kernels.iter().map(cache).collect());
-    }
-
-    /// Keeps a copy of expert `id` on the cache GPU `gpu`, `weights` its gate, up and down there.
-    ///
-    /// # Panics
-    ///
-    /// When `gpu` is no cache GPU.
-    pub fn cache(&self, gpu: &Gpu, id: ExpertId, weights: [Weights<'a>; 3]) {
-        let [gate, up, down] = weights;
-        let copy = Expert::new(gate, up, down, self.experts[id.0].limit);
-        self.cache_mut(gpu, |copies| copies.put(id, copy));
-    }
-
-    /// Keeps `copy`, of expert `id`, on the cache GPU `gpu`.
-    ///
-    /// # Panics
-    ///
-    /// When `gpu` is no cache GPU.
-    pub fn put_cached(&self, gpu: &Gpu, id: ExpertId, copy: Expert<'a>) {
-        self.cache_mut(gpu, |copies| copies.put(id, copy));
-    }
-
-    /// Lets go of the copy of expert `id` on the cache GPU `gpu`.
-    ///
-    /// # Panics
-    ///
-    /// When `gpu` is no cache GPU.
-    pub fn take_cached(&self, gpu: &Gpu, id: ExpertId) -> Option<Expert<'a>> {
-        self.cache_mut(gpu, |copies| copies.take(id))
-    }
-
-    /// The experts the cache GPU `gpu` keeps copies of.
-    #[must_use]
-    pub fn cached(&self, gpu: &Gpu) -> Vec<ExpertId> {
-        let ids = (0..self.experts.len()).map(ExpertId);
-        ids.filter(|&id| self.caches(gpu, id)).collect()
-    }
-
-    /// Whether the cache GPU `gpu` keeps a copy of expert `id`.
-    #[must_use]
-    pub fn caches(&self, gpu: &Gpu, id: ExpertId) -> bool {
-        let here = |cache: &Cache| ptr::eq(cache.kernels.gpu, gpu) && cache.copies.holds(id);
-        self.cache_gpus().iter().any(here)
-    }
-
-    /// What `change` gives for the copies on the cache GPU `gpu`.
-    fn cache_mut<R>(&self, gpu: &Gpu, change: impl FnOnce(&mut Prefetched<'a>) -> R) -> R {
-        let mut caches = self.caches.write().unwrap_or_else(PoisonError::into_inner);
-        let cache = (caches.iter_mut()).find(|cache| ptr::eq(cache.kernels.gpu, gpu));
-        change(&mut cache.expect("a cache GPU").copies)
-    }
-
-    /// The matrices every token is multiplied with, the router's and any shared expert's; and
-    /// each routed expert's three.
-    pub fn weights_mut(
-        &mut self,
-    ) -> (
-        impl Iterator<Item = &mut Weights<'a>>,
-        impl Iterator<Item = [&mut Weights<'a>; 3]>,
-    ) {
+    /// The matrices every token is multiplied with, the router's and any shared expert's.
+    pub fn weights_mut(&mut self) -> impl Iterator<Item = &mut Weights<'a>> {
         let shared = self.shared.iter_mut().flat_map(Expert::weights_mut);
-        let always = std::iter::once(&mut self.router.project).chain(shared);
-        (always, self.experts.iter_mut().map(Expert::weights_mut))
+        std::iter::once(&mut self.router.project).chain(shared)
     }
 
     /// Writes into `out` the experts' weighted outputs for each token of `x`, plus any shared one.
     ///
     /// # Panics
     ///
-    /// When `x` is not whole tokens or `out` differs from it in length.
+    /// When `x` is not whole tokens, `out` differs from it in length, or an expert is not in memory.
     pub fn apply(&self, x: &[f32], out: &mut [f32]) {
-        let dim = self.router.project.cols();
+        let dim = self.width();
         assert!(
             x.len().is_multiple_of(dim) && out.len() == x.len(),
             "whole tokens"
         );
         let picks = self.counted(&self.router.route(x));
         out.fill(0.0);
-        self.add_routed(
-            picks.chunk_by(|a, b| a.0 == b.0),
-            x,
-            |token| token,
-            out,
-            || (),
-        );
+        let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
+        let (nowhere, row) = (Spread::default(), |token| token);
+        let added = self.add_routed(&groups, x, row, out, &nowhere, || Ok(()));
+        added.expect("the host's experts need no GPU");
         let Some(expert) = &self.shared else {
             return;
         };
         let mut shared = vec![0.0; x.len()];
-        probes::expert_start(self.experts.len(), x.len() / dim);
+        probes::expert_start(self.routed.count(), x.len() / dim);
         expert.apply(x, &vec![1.0; x.len() / dim], &mut shared);
-        probes::expert_done(self.experts.len());
+        probes::expert_done(self.routed.count());
         for (out, shared) in out.iter_mut().zip(&shared) {
             *out += shared;
         }
     }
 
-    /// [`Moe::apply`] for the tokens of `x` on the GPU of `kernels`; gives their outputs there and
-    /// the experts they picked, each with how many of them did. The routed experts held there run
-    /// there, queued before the host runs the others.
+    /// The work of [`Moe::apply`] for the tokens of `x` on the GPU of `kernels` that waits for no
+    /// routes: the router's and the routes' way back, a few tokens' shared expert, and their rows on
+    /// their way to the host unless the GPU runs the `whole` layer.
     ///
     /// # Errors
     ///
@@ -1438,42 +934,21 @@ impl<'a> Moe<'a> {
     /// # Panics
     ///
     /// When `x` is not whole tokens.
-    pub fn apply_on_gpu<'t>(
-        &self,
-        kernels: &RowKernels,
-        x: impl Into<GpuTokens<'t>>,
-        streamed: Option<Streamed>,
-    ) -> Result<(Buffer<f32>, Vec<Picked>), GpuError> {
-        let x = x.into();
-        let early = self.start_on_gpu(kernels, x)?;
-        self.finish_on_gpu(kernels, x, early, streamed)
-    }
-
-    /// The work of [`Moe::apply_on_gpu`] that waits for no routes, queued on the GPU of `kernels`:
-    /// the router's and the routes' way back; a few tokens' rows on their way to the host too, and
-    /// their shared expert.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when a GPU cannot do the work.
-    ///
-    /// # Panics
-    ///
-    /// When `x` is not whole tokens.
-    pub fn start_on_gpu<'g>(
+    fn start_on_gpu<'g>(
         &self,
         kernels: &RowKernels<'g>,
         x: GpuTokens,
+        whole: bool,
     ) -> Result<Early<'g>, GpuError> {
         let gpu = kernels.gpu;
-        let dim = self.router.project.cols();
+        let dim = self.width();
         let tokens = x.len() / dim;
         assert_eq!(x.len(), tokens * dim, "whole tokens");
         let logits = || self.router.project.apply_on_gpu(gpu, x);
         if tokens > EARLY_TOKENS {
             let logits = logits()?;
             return Ok(Early {
-                routing: self.routing(kernels, &logits, tokens)?,
+                routing: self.routing(kernels, &logits, tokens, whole)?,
                 row: None,
                 shared: None,
             });
@@ -1481,139 +956,99 @@ impl<'a> Moe<'a> {
         // A few tokens' rows go to the host whole, and their shared expert runs while the routes
         // are picked and come back.
         let floats = x.floats().expect("the tokens in f32");
-        let row = gpu.fork(|| gpu.queue_download(floats))?;
+        let row = (!whole)
+            .then(|| gpu.fork(|| gpu.queue_download(floats)))
+            .transpose()?;
         let logits = logits()?;
-        let routing = gpu.fork(|| self.routing(kernels, &logits, tokens))?;
+        let routing = gpu.fork(|| self.routing(kernels, &logits, tokens, whole))?;
         let shared = (self.shared.as_ref())
             .map(|shared| shared.alone_on_gpu(kernels, x))
             .transpose()?;
         Ok(Early {
             routing: routing.join()?,
-            row: Some(row.join()?),
+            row: match row {
+                Some(row) => Some(row.join()?),
+                None => None,
+            },
             shared,
         })
     }
 
-    /// The rest of [`Moe::apply_on_gpu`] for the tokens of `x`, after the work `early`: once the
-    /// routes are back, the routed experts' work, on the GPU and on the host.
+    /// The rest of [`Moe::apply`] on the GPU of `kernels` for the tokens of `x`, after the work
+    /// `early`: once the routes are back, the picked experts run where `spread` says they lie, those
+    /// on no card on the host, or, many tokens', from copies on the GPU. Gives the outputs on the GPU,
+    /// and the experts the tokens picked, each with how many of them did.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when a GPU cannot do the work.
-    ///
-    /// # Panics
-    ///
-    /// When `streamed` has no copy of an expert that only a kept copy holds.
-    pub fn finish_on_gpu(
+    fn finish_on_gpu(
         &self,
         kernels: &RowKernels,
         x: GpuTokens,
         early: Early,
-        streamed: Option<Streamed>,
+        mut spread: Spread<'_, 'a>,
     ) -> Result<(Buffer<f32>, Vec<Picked>), GpuError> {
         let gpu = kernels.gpu;
-        let dim = self.router.project.cols();
-        let tokens = x.len() / dim;
+        let tokens = x.len() / self.width();
         let Early {
             routing,
             row,
-            mut shared,
+            shared,
         } = early;
-        let floats = x.floats().expect("the tokens in f32");
-        let picks = self.counted(&self.choices(routing, gpu, streamed.as_ref())?);
-        let picked = (picks.chunk_by(|a, b| a.0 == b.0)).map(|group| Picked {
-            expert: group[0].0,
-            tokens: Picks(u32::try_from(group.len()).unwrap_or(u32::MAX)),
-        });
-        let picked = picked.collect();
-        let mut streamed = streamed;
-        let routed = match streamed.as_mut().and_then(|s| s.routed.take()) {
-            Some(routed) if tokens > 1 => {
-                // The picked experts without a copy are copied while the GPU runs the others.
-                let late = (picks.chunk_by(|a, b| a.0 == b.0)).map(|group| group[0].0);
-                let late = late.filter(|&id| {
-                    let copy = streamed.as_ref().and_then(|s| s.copy(id));
-                    let streams = |expert: &Expert| !expert.is_on(gpu) && expert.streams();
-                    copy.is_none() && self.expert(id).is_some_and(streams)
-                });
-                Some(self.prefetch(gpu, late, routed)?)
-            }
-            _ => None,
+        let picks = self.counted(&self.choices(routing, &spread)?);
+        let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
+        let picked = picked_of(&groups);
+        // A chunk's experts that no card holds pass through this one while the queues are tracked; a
+        // single token's are quicker on the host, and an untracked pass copies only into slots.
+        let memory = spread.routed.take();
+        let least = if memory.is_some() { 1 } else { HOST_TOKENS };
+        let copied = |group: &[Pick]| {
+            let id = group[0].0;
+            tokens > 1
+                && group.len() >= least
+                && gpu.tracks()
+                && spread.here(id).is_none()
+                && spread.other(id).is_none()
         };
-        let (routed, streamed) = (routed.as_ref(), streamed.as_ref());
-        let copy = |id: ExpertId| {
-            (routed.and_then(|r| r.experts[id.0].as_ref()))
-                .or_else(|| streamed.and_then(|s| s.copy(id)))
-        };
-        let on = |id: ExpertId| {
-            let expert = copy(id).or_else(|| self.expert(id));
-            expert.expect("a copy of an expert memory does not hold")
-        };
-        // A chunk's experts in memory pass through the GPU while the queues are tracked; a single
-        // token's are quicker on the host, and an untracked pass copies only over kept copies.
-        let streams = |expert: &Expert| tokens > 1 && gpu.tracks() && expert.streams();
         let (here, elsewhere): (Vec<&[Pick]>, Vec<&[Pick]>) =
-            picks.chunk_by(|a, b| a.0 == b.0).partition(|group| {
-                let expert = on(group[0].0);
-                expert.is_on(gpu) || (streams(expert) && group.len() >= HOST_TOKENS)
-            });
-        // The host's experts read their tokens' rows: a few tokens' as queued above, a chunk's
-        // fetched while the GPU waits on the routes anyway.
+            (groups.iter()).partition(|group| spread.here(group[0].0).is_some() || copied(group));
+        // The other places' experts read their tokens' rows: a few tokens' as queued above, a
+        // chunk's on their way before the work here.
+        let early = row.is_some();
         let on_host = match row {
             _ if elsewhere.is_empty() => None,
-            Some(row) => Some(OnHost {
-                rows: HostRows::Landed(row),
-                listed: None,
-            }),
-            None => Some(OnHost::fetched(kernels, floats, dim, &elsewhere)?),
+            Some(rows) => Some(OnHost { rows, listed: None }),
+            None => Some(OnHost::queued(kernels, x, self.width(), &elsewhere)?),
         };
-        // A chunk's experts on the GPU run together, a launch for each step and type of matrix.
-        let grouped = |group: &&[Pick]| {
-            let matrices = on(group[0].0).matrices_on(gpu);
-            tokens > 1 && matrices.is_some_and(|m| m.iter().all(|m| gpu.groups(m)))
-        };
-        // The GPU's experts are queued while the crew starts on the host's.
-        let on_gpu = || {
-            let (resident, here): (Vec<&[Pick]>, Vec<&[Pick]>) =
-                here.into_iter().partition(grouped);
-            let mut out = match (shared.take(), &self.shared) {
-                (Some(out), _) => out,
-                (None, Some(shared)) => shared.alone_on_gpu(kernels, x)?,
-                (None, None) => gpu.zeros(x.len())?,
-            };
-            // The experts copied after routing run last, so the others hide their copies.
-            let (arriving, held): (Vec<&[Pick]>, Vec<&[Pick]>) = (resident.into_iter())
-                .partition(|group| routed.is_some_and(|r| r.experts[group[0].0.0].is_some()));
-            let capacity = picks.len();
-            if !held.is_empty() {
-                self.grouped_on_gpu(kernels, x, &held, capacity, on, &mut out)?;
-            }
-            if !arriving.is_empty() {
-                // Waited for between the calls, as the pool takes back a call's buffers only when
-                // their work waits on no other stream between their taking and their freeing.
-                gpu.wait_for_copies()?;
-                self.grouped_on_gpu(kernels, x, &arriving, capacity, on, &mut out)?;
-            }
-            // A single token's experts on the GPU run together, a launch for each step, where
-            // their matrices allow.
-            if tokens == 1 && together_on(gpu, &here, on) {
-                self.single_grouped_on_gpu(kernels, x, &here, on, &mut out)?;
-            } else {
-                self.each_on_gpu(kernels, floats, &here, on, &mut out)?;
-            }
-            Ok::<_, GpuError>(out)
-        };
+        let coming = memory.map(|memory| {
+            let ids = here
+                .iter()
+                .filter(|group| copied(group))
+                .map(|group| group[0].0);
+            copy_layers(gpu, &[(&*self.routed, ids.collect())], memory)
+        });
+        let coming = coming.transpose()?;
+        let coming = coming.as_ref().map(|layers| &layers[0]);
+        let work = || self.run_here(kernels, x, shared, &here, picks.len(), &spread, coming);
         let Some(on_host) = on_host else {
-            return Ok((on_gpu()?, picked));
+            return Ok((work()?, picked));
         };
-        let mut sums = vec![0.0; on_host.rows.read()?.len()];
-        let mut out = self.add_routed(
-            elsewhere.into_iter(),
-            on_host.rows.read()?,
-            |t| on_host.row(t),
-            &mut sums,
-            on_gpu,
-        )?;
+        // A few tokens' rows are there, so the crew starts on the host's experts while this thread
+        // queues the GPUs' work; a chunk's are on their way while it queues the work here.
+        let (queued, work) = if early {
+            (None, Some(work))
+        } else {
+            (Some(work()?), None)
+        };
+        let beside = || match (queued, work) {
+            (Some(out), _) => Ok(out),
+            (None, work) => work.expect("work still to queue")(),
+        };
+        let rows = on_host.rows.read()?;
+        let mut sums = vec![0.0; rows.len()];
+        let row = |token| on_host.row(token);
+        let mut out = self.add_routed(&elsewhere, rows, row, &mut sums, &spread, beside)?;
         let sums = gpu.upload_filled(sums.len(), |to| to.copy_from_slice(&sums))?;
         match &on_host.listed {
             Some((_, listed)) => kernels.scatter_add_rows(&sums, &listed.slice(..), &mut out),
@@ -1622,22 +1057,98 @@ impl<'a> Moe<'a> {
         Ok((out, picked))
     }
 
+    /// The outputs `shared` or else of the shared expert for the tokens of `x` on the GPU of
+    /// `kernels`, plus the weighted ones of the experts of `groups`: those `coming` onto it after
+    /// those of `spread` that run there already, and those still in memory each from a copy of its
+    /// own. A chunk has `capacity` picks.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the layer's work and where its experts lie"
+    )]
+    fn run_here(
+        &self,
+        kernels: &RowKernels,
+        x: GpuTokens,
+        shared: Option<Buffer<f32>>,
+        groups: &[&[Pick]],
+        capacity: usize,
+        spread: &Spread,
+        coming: Option<&Copies>,
+    ) -> Result<Buffer<f32>, GpuError> {
+        let gpu = kernels.gpu;
+        let tokens = x.len() / self.width();
+        let arrives = |id: ExpertId| coming.and_then(|coming| coming.get(id));
+        let on = |id: ExpertId| arrives(id).or_else(|| spread.here(id));
+        // A chunk's experts on the GPU run together.
+        let (together, rest): (Vec<&[Pick]>, Vec<&[Pick]>) =
+            (groups.iter()).partition(|group| tokens > 1 && on(group[0].0).is_some());
+        let run = |groups: Vec<&[Pick]>, out: &mut CudaSlice<f32>| {
+            let grouped = |group: &&[Pick]| {
+                let matrices = on(group[0].0).and_then(|expert| expert.matrices_on(gpu));
+                matrices.is_some_and(|m| m.iter().all(|m| gpu.groups(m)))
+            };
+            // Matrices that take a launch each run apart from those of a launch for each type.
+            let (grouped, others): (Vec<&[Pick]>, Vec<&[Pick]>) =
+                groups.into_iter().partition(grouped);
+            for groups in [grouped, others].iter().filter(|groups| !groups.is_empty()) {
+                self.grouped_on_gpu(kernels, x, groups, capacity, on, out)?;
+            }
+            Ok::<_, GpuError>(())
+        };
+        let mut out = match (shared, &self.shared) {
+            (Some(out), _) => out,
+            (None, Some(shared)) => shared.alone_on_gpu(kernels, x)?,
+            (None, None) => gpu.zeros(x.len())?,
+        };
+        // The experts copied after routing run last, so the others hide their copies.
+        let (arriving, held): (Vec<&[Pick]>, Vec<&[Pick]>) =
+            (together.into_iter()).partition(|group| arrives(group[0].0).is_some());
+        run(held, &mut out)?;
+        if !arriving.is_empty() {
+            // Waited for between the calls, as the pool takes back a call's buffers only when
+            // their work waits on no other stream between their taking and their freeing.
+            gpu.wait_for_copies()?;
+            run(arriving, &mut out)?;
+        }
+        // A single token's experts on the GPU run together, a launch for each step, where
+        // their matrices allow.
+        if tokens == 1 && together_on(gpu, &rest, on) {
+            self.single_grouped_on_gpu(kernels, x, &rest, on, &mut out)?;
+        } else {
+            let floats = x.floats().expect("the tokens in f32");
+            self.each_on_gpu(kernels, floats, &rest, on, &mut out)?;
+        }
+        Ok(out)
+    }
+
     /// Whether products of `tokens` tokens' rows read them in int8 on `gpu`.
     #[must_use]
     pub fn reads_int8(&self, gpu: &Gpu, tokens: usize) -> bool {
-        let experts = self.shared.iter().chain(&self.experts);
-        let mut reads = experts.flat_map(|expert| [&expert.gate, &expert.up]);
-        reads.any(|weights| weights.takes_int8(gpu, tokens))
+        let kinds = |id| {
+            self.routed
+                .file(ExpertId(id))
+                .each_ref()
+                .map(|m| (m.kind(), m.cols()))
+        };
+        let routed = (0..self.routed.count()).flat_map(|id| kinds(id).into_iter().take(2));
+        let shared = (self.shared.iter()).flat_map(|expert| [&expert.gate, &expert.up]);
+        shared
+            .into_iter()
+            .any(|weights| weights.takes_int8(gpu, tokens))
+            || routed
+                .into_iter()
+                .any(|(kind, cols)| gpu.reads_int8(kind, cols, tokens))
     }
 
     /// Adds into `out` the weighted outputs on the GPU of the experts of `groups`, each an
-    /// expert's picks, with launches of its own; those elsewhere are copied there first.
+    /// expert's picks, with launches of its own; those `on` gives no copy of are copied there from
+    /// memory first.
     fn each_on_gpu<'e>(
         &self,
         kernels: &RowKernels,
         x: &CudaSlice<f32>,
         groups: &[&[Pick]],
-        on: impl Fn(ExpertId) -> &'e Expert<'e>,
+        on: impl Fn(ExpertId) -> Option<&'e Expert<'e>>,
         out: &mut CudaSlice<f32>,
     ) -> Result<(), GpuError> {
         let gpu = kernels.gpu;
@@ -1647,10 +1158,10 @@ impl<'a> Moe<'a> {
         let weights: Vec<f32> = groups.iter().flat_map(|g| g.iter().map(|p| p.2)).collect();
         let (rows, weights) = (gpu.upload(&rows)?, gpu.upload(&weights)?);
         let mut copies = groups.iter().map(|group| {
-            let expert = on(group[0].0);
+            let id = group[0].0;
             // SAFETY: the experts' memory is the model's, which outlives the copies.
-            (!expert.is_on(gpu))
-                .then(|| unsafe { expert.copied(gpu) })
+            (on(id).is_none())
+                .then(|| unsafe { self.routed.copied(gpu, id) })
                 .transpose()
         });
         // The next expert's copy is queued before this one's work, so the GPU copies meanwhile.
@@ -1663,7 +1174,8 @@ impl<'a> Moe<'a> {
             at = span.end;
             let rows = rows.slice(span.clone());
             let inputs = kernels.gather_rows(x, &rows, dim)?;
-            let expert = copy.as_ref().unwrap_or_else(|| on(group[0].0));
+            let expert = copy.as_ref().or_else(|| on(group[0].0));
+            let expert = expert.expect("a copy of each expert");
             let outputs = expert.apply_on_gpu(kernels, &inputs, &weights.slice(span))?;
             kernels.scatter_add_rows(&outputs, &rows, out)?;
         }
@@ -1678,21 +1190,22 @@ impl<'a> Moe<'a> {
         kernels: &RowKernels,
         x: GpuTokens,
         groups: &[&[Pick]],
-        on: impl Fn(ExpertId) -> &'e Expert<'e>,
+        on: impl Fn(ExpertId) -> Option<&'e Expert<'e>>,
         out: &mut CudaSlice<f32>,
     ) -> Result<(), GpuError> {
         let gpu = kernels.gpu;
         let dim = self.router.project.cols();
         assert!(groups.iter().all(|g| g.len() == 1), "a pick an expert");
         let matrices: Vec<[&GpuMatrix; 3]> = (groups.iter())
-            .map(|g| on(g[0].0).matrices_on(gpu).expect("an expert on the GPU"))
+            .map(|g| on(g[0].0).and_then(|expert| expert.matrices_on(gpu)))
+            .map(|matrices| matrices.expect("an expert on the GPU"))
             .collect();
         // The gates, then the ups, which read the token's one int8 row.
         let both: Vec<&GpuMatrix> = (matrices.iter().map(|m| m[0]))
             .chain(matrices.iter().map(|m| m[1]))
             .collect();
         let downs: Vec<&GpuMatrix> = matrices.iter().map(|m| m[2]).collect();
-        let limit = on(groups[0][0].0).limit;
+        let limit = self.routed.limit(groups[0][0].0);
         let (count, hidden) = (groups.len(), both[0].rows());
         let weights = groups.iter().map(|g| g[0].2);
         let in_order = (0..count).map(|i| u32::try_from(i).expect("picks fit in u32"));
@@ -1720,24 +1233,25 @@ impl<'a> Moe<'a> {
     }
 
     /// Adds into `out` the weighted outputs of the experts on the GPU of `groups`, each an
-    /// expert's picks, with a launch for each step and type of matrix, in buffers for `capacity`
-    /// picks.
+    /// expert's picks, with a launch for each step and type of matrix or, where a type has none, for
+    /// each matrix, in buffers for `capacity` picks.
     fn grouped_on_gpu<'e>(
         &self,
         kernels: &RowKernels,
         x: GpuTokens,
         groups: &[&[Pick]],
         capacity: usize,
-        on: impl Fn(ExpertId) -> &'e Expert<'e>,
+        on: impl Fn(ExpertId) -> Option<&'e Expert<'e>>,
         out: &mut CudaSlice<f32>,
     ) -> Result<(), GpuError> {
         let gpu = kernels.gpu;
         let dim = self.router.project.cols();
         let tokens = x.len() / dim;
         let matrices: Vec<[&GpuMatrix; 3]> = (groups.iter())
-            .map(|g| on(g[0].0).matrices_on(gpu).expect("an expert on the GPU"))
+            .map(|g| on(g[0].0).and_then(|expert| expert.matrices_on(gpu)))
+            .map(|matrices| matrices.expect("an expert on the GPU"))
             .collect();
-        let limit = on(groups[0][0].0).limit;
+        let limit = self.routed.limit(groups[0][0].0);
         let mut spans = Vec::with_capacity(groups.len());
         let (mut rows, mut weights) = (Vec::new(), Vec::new());
         let mut per_token = vec![Vec::new(); tokens];
@@ -1760,31 +1274,34 @@ impl<'a> Moe<'a> {
         let capacity = capacity.max(count);
         let sent = Weighed::sent(gpu, weights, picks)?;
         let hidden = matrices[0][0].rows();
+        let [gates, ups, downs]: [Vec<&GpuMatrix>; 3] =
+            array::from_fn(|step| matrices.iter().map(|m| m[step]).collect());
         // Most experts of a few tokens read one, whose gate and up the few-token kernels outrun.
-        let few =
-            |which: usize| which < 2 && matrices.iter().all(|m| gpu.takes_few(m[which], tokens));
-        // A step multiplies in f16 where its type's f16 kernels are the quicker.
-        let halves =
-            |which: usize| !few(which) && matrices.iter().all(|m| gpu.halves(m[which].kind()));
+        let few = [&gates, &ups].map(|step| step.iter().all(|m| gpu.takes_few(m, tokens)));
+        let form = |which: usize, step: &[&GpuMatrix]| {
+            if few[which] {
+                Form::Int8
+            } else {
+                gpu.form(step)
+            }
+        };
         // The tokens' rows in the forms the gate and up take, which each pick reads through `rows`.
+        let forms = [form(0, &gates), form(1, &ups)];
         let floats = x.floats().expect("tokens in f32");
-        let half = (halves(0) || halves(1))
+        let half = (forms.contains(&Form::Half))
             .then(|| gpu.halved(&floats.slice(..), floats.len()))
             .transpose()?;
-        let rounded = (!(halves(0) && halves(1)))
+        let rounded = (forms.contains(&Form::Int8))
             .then(|| x.int8_rows(gpu, dim))
             .transpose()?;
         // The gates and their products, then the ups and theirs, in one launch for each type where
         // both read the tokens alike.
-        let alike = halves(0) == halves(1) && few(0) == few(1);
-        let at_once = if alike {
+        let at_once = if forms[0] == forms[1] && few[0] == few[1] {
             2 * groups.len()
         } else {
             groups.len()
         };
-        let both: Vec<&GpuMatrix> = (matrices.iter().map(|m| m[0]))
-            .chain(matrices.iter().map(|m| m[1]))
-            .collect();
+        let both = [gates, ups].concat();
         let both_spans: Vec<(usize, usize)> = (spans.iter().copied())
             .chain(spans.iter().map(|&(first, picks)| (count + first, picks)))
             .collect();
@@ -1796,25 +1313,24 @@ impl<'a> Moe<'a> {
         let each = both.chunks(at_once).zip(both_spans.chunks(at_once));
         for (which, (matrices, spans)) in each.enumerate() {
             let (listed, out) = (Some(&both_rows[..]), &mut hiddens);
-            match (&half, &rounded) {
-                (Some(x), _) if halves(which) => {
+            match (forms[which], &half, &rounded) {
+                (Form::Half, Some(x), _) => {
                     gpu.grouped_half_products(matrices, spans, x, listed, out)?;
                 }
-                (_, Some(x)) if few(which) => {
+                (Form::Int8, _, Some(x)) if few[which] => {
                     gpu.few_grouped_products(matrices, spans, x, listed, out)?;
                 }
-                (_, rounded) => {
-                    let x = rounded
-                        .as_ref()
-                        .expect("int8 rows for products outside f16");
+                (Form::Int8, _, Some(x)) => {
                     gpu.grouped_products(matrices, spans, x, listed, out)?;
                 }
+                _ => gpu.each_product(matrices, spans, floats, listed, out)?,
             }
         }
         drop((half, rounded));
         let (mut gates, ups) = hiddens.split_at_mut(count * hidden);
         let (ups, row) = (ups.slice(..count * hidden), int8_row_bytes(hidden));
-        let mut rows = (!halves(2))
+        let form = gpu.form(&downs);
+        let mut rows = (form == Form::Int8)
             // SAFETY: the activation writes the first `count` rows; only those are read.
             .then(|| unsafe { gpu.unwritten::<u8>(capacity * row) })
             .transpose()?;
@@ -1822,31 +1338,35 @@ impl<'a> Moe<'a> {
         kernels.activate(&mut gates, &ups, &sent.weights(), limit, written.as_mut())?;
         let activated = match rows {
             Some(rows) => TokenRows::Int8(Int8Rows::Own(rows)),
-            None => gpu.token_rows(&gates.as_view(), hidden, capacity, Form::Half)?,
+            None => gpu.token_rows(&gates.as_view(), hidden, capacity, form)?,
         };
         drop(hiddens);
         // SAFETY: the products write the first `count` rows; only those are read.
         let mut products = unsafe { gpu.unwritten::<f32>(capacity * dim) }?;
-        let downs: Vec<&GpuMatrix> = matrices.iter().map(|m| m[2]).collect();
         gpu.grouped(&downs, &spans, &activated, None, &mut products)?;
         drop(activated);
         kernels.add_picks(&products, &sent.picks(), out, most)
     }
 
     /// Adds into `out` the weighted outputs of the experts of `groups`, each an expert's picks,
-    /// for their tokens of `x`, in the groups' order: a token's row of `x` and of `out` is the one
-    /// `row` gives. The experts held in memory run together, the calling thread running `beside`
-    /// as the crew starts on them; gives what `beside` gives.
-    fn add_routed<'p, R>(
+    /// for their tokens of `x`, those of the other cards of `spread` first, then the host's in the
+    /// groups' order: a token's row of `x` and of `out` is the one `row` gives. The crew starts on
+    /// the host's while the calling thread runs `beside` and then queues the cards' work; gives what
+    /// `beside` gives.
+    ///
+    /// # Errors
+    ///
+    /// Those of `beside`, and [`GpuError::Driver`] when a card cannot do the work.
+    fn add_routed<R>(
         &self,
-        groups: impl Iterator<Item = &'p [Pick]>,
+        groups: &[&[Pick]],
         x: &[f32],
         row: impl Fn(usize) -> usize + Sync,
         out: &mut [f32],
-        beside: impl FnOnce() -> R,
-    ) -> R {
-        let dim = self.router.project.cols();
-        let groups: Vec<&[Pick]> = groups.collect();
+        spread: &Spread,
+        beside: impl FnOnce() -> Result<R, GpuError>,
+    ) -> Result<R, GpuError> {
+        let dim = self.width();
         let at = |token: usize| row(token) * dim..(row(token) + 1) * dim;
         // A single token's row is read where it lies, sparing a slow copy across cores.
         let rows = |group: &[Pick]| -> Cow<'_, [f32]> {
@@ -1861,102 +1381,67 @@ impl<'a> Moe<'a> {
                 ),
             }
         };
-        // An expert with a copy on a cache GPU runs there rather than on the host.
-        let caches = &*self.cache_gpus();
-        let on_cache = |group: &[Pick]| cache_of(caches, group[0].0).is_some();
-        let on_host = |group: &[Pick]| {
-            (!on_cache(group))
-                .then(|| self.expert(group[0].0)?.in_memory())
-                .flatten()
-        };
+        let in_memory = |id| (self.routed.in_memory(id)).expect("an expert on no card in memory");
         let held: Vec<_> = (groups.iter())
-            .filter_map(|group| Some((*group, on_host(group)?)))
+            .filter(|group| spread.other(group[0].0).is_none())
+            .map(|group| (*group, in_memory(group[0].0)))
             .collect();
-        // With every expert in memory the crew adds up their products too.
+        // With every expert on the host the crew adds up their products too.
         let whole = held.len() == groups.len();
         let adds = if whole {
             adds_of(&held, &row, dim, out)
         } else {
             Vec::new()
         };
-        // The crew starts on the host's experts; the cache GPUs get theirs after `beside`, which
-        // queues the GPU with the most of them.
-        let (by_row, (value, queued)) = self.run_in_memory(&rows, &held, adds, || {
-            let value = beside();
-            let queued = self.queue_cached(caches, &groups, x, &row);
-            (value, queued.expect("the cache GPUs run their experts"))
+        let (by_row, queued) = self.run_in_memory(&rows, &held, adds, || {
+            Ok::<_, GpuError>((beside()?, self.queue_others(spread, groups, x, &row)?))
         });
+        let (value, queued) = queued?;
         if whole {
-            return value;
+            return Ok(value);
         }
-        let mut by_row = by_row.into_iter();
-        for Queued {
-            kernels,
-            tokens,
-            sums,
-        } in queued
-        {
-            let sums = (kernels.gpu.download(&sums)).expect("the cache GPU gives the sums");
+        for Queued { tokens, sums } in queued {
+            let sums = sums.read()?;
             for (token, sums) in tokens.iter().zip(sums.chunks_exact(dim)) {
                 for (out, sum) in out[at(*token)].iter_mut().zip(sums) {
                     *out += sum;
                 }
             }
         }
-        for group in groups {
+        for ((group, _), products) in held.iter().zip(by_row) {
             let tokens = group.len();
-            if on_cache(group) {
-                continue;
-            }
-            if on_host(group).is_some() {
-                let products = by_row
-                    .next()
-                    .expect("products of each expert held in memory");
-                for (i, (_, token, _)) in group.iter().enumerate() {
-                    let out = &mut out[at(*token)];
-                    for (out, y) in out.iter_mut().zip(products[i..].iter().step_by(tokens)) {
-                        *out += y;
-                    }
-                }
-            } else {
-                let weights: Vec<f32> = group.iter().map(|(_, _, weight)| *weight).collect();
-                let mut outputs = vec![0.0; tokens * dim];
-                probes::expert_start(group[0].0.0, tokens);
-                let expert = self.expert(group[0].0).expect("an expert's weights");
-                expert.apply(&rows(group), &weights, &mut outputs);
-                probes::expert_done(group[0].0.0);
-                for ((_, token, _), y) in group.iter().zip(outputs.chunks_exact(dim)) {
-                    for (out, y) in out[at(*token)].iter_mut().zip(y) {
-                        *out += y;
-                    }
+            for (i, (_, token, _)) in group.iter().enumerate() {
+                let out = &mut out[at(*token)];
+                for (out, y) in out.iter_mut().zip(products[i..].iter().step_by(tokens)) {
+                    *out += y;
                 }
             }
         }
-        value
+        Ok(value)
     }
 
-    /// Queues on each GPU of `caches` the weighted outputs of the experts of `groups` it is the
-    /// first with a copy of, together, for their tokens' rows of `x`, a token's row the one `row`
-    /// gives.
-    fn queue_cached<'c>(
+    /// Queues on each other card of `spread` the weighted outputs of the experts of `groups` it is
+    /// the first to run, together, for their tokens' rows of `x`, a token's row the one `row` gives,
+    /// and their sums' way back.
+    fn queue_others<'c>(
         &self,
-        caches: &'c [Cache<'a>],
+        spread: &Spread<'c, 'a>,
         groups: &[&[Pick]],
         x: &[f32],
         row: &impl Fn(usize) -> usize,
-    ) -> Result<Vec<Queued<'c, 'a>>, GpuError> {
-        let dim = self.router.project.cols();
+    ) -> Result<Vec<Queued<'a>>, GpuError> {
+        let dim = self.width();
         let mut queued = Vec::new();
-        for cache in caches {
+        for card in spread.others() {
             let here = |group: &&&[Pick]| {
-                cache_of(caches, group[0].0).is_some_and(|first| ptr::eq(first, cache))
+                (spread.other(group[0].0)).is_some_and(|first| ptr::eq(first, card))
             };
             let here: Vec<&[Pick]> = groups.iter().filter(here).copied().collect();
             if here.is_empty() {
                 continue;
             }
-            let kernels = &*cache.kernels;
-            let gpu = kernels.gpu;
+            let kernels = &card.kernels;
+            let gpu = card.gpu;
             let picks = || here.iter().copied().flatten();
             let mut tokens: Vec<usize> = picks().map(|(_, token, _)| *token).collect();
             tokens.sort_unstable();
@@ -1968,46 +1453,25 @@ impl<'a> Moe<'a> {
                     (id, at, weight)
                 })
                 .collect();
-            let inputs: Vec<f32> = (tokens.iter())
-                .flat_map(|&token| &x[row(token) * dim..(row(token) + 1) * dim])
-                .copied()
-                .collect();
-            let inputs = gpu.upload(&inputs)?;
-            let mut sums = gpu.zeros(tokens.len() * dim)?;
+            let inputs = gpu.upload_filled(tokens.len() * dim, |to: &mut [f32]| {
+                for (to, &token) in to.chunks_exact_mut(dim).zip(&tokens) {
+                    to.copy_from_slice(&x[row(token) * dim..(row(token) + 1) * dim]);
+                }
+            })?;
+            let sums = gpu.zeros(tokens.len() * dim)?;
             let groups: Vec<&[Pick]> = local.chunk_by(|a, b| a.0 == b.0).collect();
-            let copy = |id: ExpertId| cache.copies.get(id).expect("a cached expert");
-            // A single token's experts there run together, a launch for each step, where their
-            // matrices allow.
-            if tokens.len() == 1 && local.len() == groups.len() && together_on(gpu, &groups, copy) {
-                self.single_grouped_on_gpu(kernels, (&inputs).into(), &groups, copy, &mut sums)?;
-            } else {
-                // A chunk's experts there run together, a launch for each step and type, where
-                // their matrices allow; the others run each alone.
-                let grouped = |group: &&[Pick]| {
-                    let matrices = copy(group[0].0).matrices_on(gpu);
-                    tokens.len() > 1 && matrices.is_some_and(|m| m.iter().all(|m| gpu.groups(m)))
-                };
-                let (together, alone): (Vec<&[Pick]>, Vec<&[Pick]>) =
-                    groups.into_iter().partition(grouped);
-                if !together.is_empty() {
-                    self.grouped_on_gpu(
-                        kernels,
-                        (&inputs).into(),
-                        &together,
-                        local.len(),
-                        copy,
-                        &mut sums,
-                    )?;
-                }
-                if !alone.is_empty() {
-                    self.each_on_gpu(kernels, &inputs, &alone, copy, &mut sums)?;
-                }
-            }
-            queued.push(Queued {
+            let (here, capacity) = (Spread::on(card, spread.row), local.len());
+            let sums = self.run_here(
                 kernels,
-                tokens,
-                sums,
-            });
+                (&inputs).into(),
+                Some(sums),
+                &groups,
+                capacity,
+                &here,
+                None,
+            )?;
+            let sums = gpu.queue_download(&sums)?;
+            queued.push(Queued { tokens, sums });
         }
         Ok(queued)
     }
@@ -2063,7 +1527,7 @@ impl<'a> Moe<'a> {
                     let (gate_tokens, up_tokens) = job.wait(&prepared[e]);
                     let tokens = (gate_tokens, up_tokens.as_ref().unwrap_or(gate_tokens));
                     let count = split.rows(gate, group.len()).min(gate.rows() - first);
-                    let limit = self.experts[group[0].0.0].limit;
+                    let limit = self.routed.limit(group[0].0);
                     activate_rows(
                         [*gate, *up],
                         first,
@@ -2111,70 +1575,17 @@ impl<'a> Moe<'a> {
     }
 }
 
-/// Copies on `gpu` of each of `layers`' experts named beside it, which stream there, queued on its
-/// copies into `memory` one after another.
-///
-/// # Errors
-///
-/// [`GpuError::Driver`] when the GPU cannot hold or queue them.
-pub fn prefetch_layers<'g>(
-    gpu: &'g Gpu,
-    layers: &[(&Moe, Vec<ExpertId>)],
-    memory: &mut CopyMemory,
-) -> Result<Vec<Prefetched<'g>>, GpuError> {
-    let mut residents: Vec<(usize, ExpertId, usize, &Resident)> = Vec::new();
-    for (layer, (moe, ids)) in layers.iter().enumerate() {
-        for &id in ids {
-            let Some(matrices) = moe.expert(id).and_then(Expert::residents) else {
-                continue;
-            };
-            residents.extend((matrices.into_iter().enumerate()).map(|(m, r)| (layer, id, m, r)));
-        }
-    }
-    let mut parts: Vec<Vec<[Option<Weights<'g>>; 3]>> = (layers.iter())
-        .map(|(moe, _)| moe.experts.iter().map(|_| [None, None, None]).collect())
-        .collect();
-    if !residents.is_empty() {
-        let region = |r: &Resident| r.in_region().0.as_ptr();
-        residents.sort_by_key(|(.., r)| (region(r), r.in_region().1));
-        // Matrices back to back in one region of memory go over in one copy.
-        let mut spans: Vec<&[u8]> = Vec::new();
-        let mut run: Option<(&[u8], usize, usize)> = None;
-        for (.., r) in &residents {
-            let (bytes, at) = r.in_region();
-            let end = at + r.matrix().bytes().len();
-            run = match run {
-                Some((held, start, last)) if ptr::eq(held, bytes) && last == at => {
-                    Some((held, start, end))
-                }
-                Some((held, start, last)) => {
-                    spans.push(&held[start..last]);
-                    Some((bytes, at, end))
-                }
-                None => Some((bytes, at, end)),
-            };
-        }
-        spans.extend(run.map(|(held, start, last)| &held[start..last]));
-        let matrices: Vec<Matrix> = residents.iter().map(|(.., r)| r.matrix()).collect();
-        // SAFETY: the experts' memory is the model's, which outlives the copies.
-        let copies = unsafe { gpu.copy_within(&spans, &matrices, memory) }?;
-        for ((layer, id, m, _), copy) in residents.iter().zip(copies) {
-            parts[*layer][id.0][*m] = Some(Weights::Gpu(gpu, copy));
-        }
-    }
-    let prefetched = (layers.iter().zip(parts)).map(|((moe, _), parts)| {
-        let experts = (moe.experts.iter().zip(parts))
-            .map(|(expert, [gate, up, down])| Some(Expert::new(gate?, up?, down?, expert.limit)))
-            .collect();
-        Prefetched { experts }
-    });
-    Ok(prefetched.collect())
-}
-
 /// Whether a single token's experts of `groups`, each an expert's pick, run together on `gpu`:
 /// all there with one limit, each step's matrices ones that [`Gpu::single_int8_products`] takes.
-fn together_on<'e>(gpu: &Gpu, groups: &[&[Pick]], on: impl Fn(ExpertId) -> &'e Expert<'e>) -> bool {
-    let experts: Vec<&Expert> = groups.iter().map(|group| on(group[0].0)).collect();
+fn together_on<'e>(
+    gpu: &Gpu,
+    groups: &[&[Pick]],
+    on: impl Fn(ExpertId) -> Option<&'e Expert<'e>>,
+) -> bool {
+    let experts = groups.iter().map(|group| on(group[0].0));
+    let Some(experts) = experts.collect::<Option<Vec<&Expert>>>() else {
+        return false;
+    };
     let Some(matrices) = (experts.iter())
         .map(|expert| expert.matrices_on(gpu))
         .collect::<Option<Vec<[&GpuMatrix; 3]>>>()
@@ -2185,6 +1596,15 @@ fn together_on<'e>(gpu: &Gpu, groups: &[&[Pick]], on: impl Fn(ExpertId) -> &'e E
     let step =
         |s: usize| gpu.multiplies_singles(&matrices.iter().map(|m| m[s]).collect::<Vec<_>>());
     experts.iter().all(limit) && (0..3).all(step)
+}
+
+/// The expert of each of `groups` and how many tokens picked it.
+fn picked_of(groups: &[&[Pick]]) -> Vec<Picked> {
+    let picked = |group: &&[Pick]| Picked {
+        expert: group[0].0,
+        tokens: Picks(u32::try_from(group.len()).unwrap_or(u32::MAX)),
+    };
+    groups.iter().map(picked).collect()
 }
 
 /// `count` values yet to be set.

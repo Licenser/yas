@@ -3,9 +3,8 @@
 #[cfg(test)]
 mod tests;
 
-use crate::experts::ExpertId;
-use crate::experts::profile::Profile;
-use crate::gpu::{Arena, Bytes, Gpu, GpuError};
+use crate::experts::Owner;
+use crate::gpu::{Bytes, Gpu, GpuError, Slot};
 use crate::host;
 use crate::matrix::Matrix;
 use crate::weights::plan::{Plan, Planned};
@@ -43,144 +42,78 @@ pub(crate) fn plan_dense<'a>(
     Ok(plan.gpu_in(gpu, matrix, copy))
 }
 
-/// The order routed experts, each of `owners`' layer and id, take GPU memory in: from the last on,
-/// but with a `profile` those of the largest shares of their layers' picks first.
-pub(crate) fn placement(profile: Option<&Profile>, owners: &[(usize, ExpertId)]) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..owners.len()).rev().collect();
-    if let Some(profile) = profile {
-        let shares: Vec<f64> = (owners.iter())
-            .map(|&(layer, expert)| profile.share(layer, expert))
-            .collect();
-        order.sort_by(|&a, &b| shares[b].total_cmp(&shares[a]));
-    }
-    order
+/// What a GPU gives experts of its memory.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Room {
+    /// The bytes they take for good.
+    pub(super) bytes: Bytes,
+    /// The bytes that copies of others take between long passes, which memory holds meanwhile.
+    pub(super) lent: Bytes,
 }
 
-/// Where an expert's matrices go, and the copy a later GPU, by its index, keeps of one that
-/// stays in memory.
-#[derive(Debug)]
-pub(crate) struct ExpertPlace {
-    pub(crate) matrices: [Planned; 3],
-    pub(crate) cached: Option<(usize, [Planned; 3])>,
+/// Where an expert lies: on a card, in memory, or in both.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Seat {
+    pub(super) card: Option<usize>,
+    pub(super) memory: bool,
 }
 
-/// Where routed experts go, the arena the first GPU's lie in, and the memory it keeps to run
-/// others from copies of.
-pub(crate) struct Spots {
-    pub(crate) places: Vec<ExpertPlace>,
-    pub(crate) arena: Option<Arena>,
-    pub(crate) standing: Bytes,
-}
-
-/// `order` with the first of its experts, as many as `lent` holds of their `sizes`, after the rest.
-fn after_lent(
-    order: impl Iterator<Item = usize>,
-    sizes: impl Fn(usize) -> Bytes,
-    lent: Bytes,
-) -> Vec<usize> {
-    let mut order: Vec<usize> = order.collect();
-    let held = order.iter().scan(0, |held, &i| {
-        *held += sizes(i).0;
-        Some(*held)
-    });
-    let first = held.take_while(|&held| held <= lent.0).count();
-    order.rotate_left(first);
-    order
-}
-
-/// Places `experts` on each GPU of `rooms` in turn, in `order`, each that fits in what is left of
-/// its room beside the page tables of what stays in memory;
-/// the rest, and those on a later GPU as well, in memory; and the first GPU's last too, as many as
-/// `ram` holds. The later GPUs take the experts last that the first GPU keeps copies of in
-/// `borrowed` bytes between long passes.
-pub(crate) fn plan_experts<'a>(
-    plan: &mut Plan<'a>,
-    experts: &[[Matrix<'a>; 3]],
-    order: &[usize],
-    rooms: &mut [(&'a Gpu, Bytes)],
-    borrowed: Bytes,
+/// The seats of the experts of `order`, the hottest first, whose matrices are of `sizes`: each on the
+/// first card whose room has the bytes left for it, beside the page tables of what stays in memory;
+/// the rest in memory, which holds `in_memory` bytes besides. The hottest that a card's lent bytes
+/// take in stay in memory and go on a later card last. Where experts lie past the first card, memory
+/// holds each card's coldest too, up to `ram` bytes in all, so that hotter ones may take their slots.
+pub(super) fn seats(
+    order: &[Owner],
+    sizes: impl Fn(Owner) -> [Bytes; 3],
+    rooms: &[Room],
+    in_memory: Bytes,
     ram: Bytes,
-) -> Result<Spots, GpuError> {
-    let bytes = |expert: &[Matrix; 3]| expert.iter().map(|m| m.bytes().len()).sum::<usize>();
-    let span = |expert: &[Matrix; 3]| Arena::span(expert.map(|m| Bytes(m.bytes().len()))).0;
-    let mut ram = ram.0.min(rooms.first().map_or(0, |(_, room)| room.0));
-    let mut held = ram + plan.in_memory().0 + experts.iter().map(bytes).sum::<usize>();
-    let mut gpu_of: Vec<Option<usize>> = vec![None; experts.len()];
-    let mut later = Vec::new();
-    for (g, (_, room)) in rooms.iter_mut().enumerate() {
-        if g == 1 {
-            let left = order.iter().copied().filter(|&i| gpu_of[i].is_none());
-            later = after_lent(left, |i| Bytes(span(&experts[i])), borrowed);
+) -> Vec<Seat> {
+    let sizes: Vec<[Bytes; 3]> = order.iter().map(|&expert| sizes(expert)).collect();
+    let bytes = |i: usize| sizes[i].iter().map(|size| size.0).sum::<usize>();
+    let span = |i: usize| Slot::span(sizes[i]).0;
+    let mut seats = vec![Seat::default(); order.len()];
+    let mut locked = in_memory.0 + ram.0 + (0..order.len()).map(bytes).sum::<usize>();
+    let mut left: Vec<usize> = (0..order.len()).collect();
+    for (card, room) in rooms.iter().enumerate() {
+        let mut free = room.bytes.0;
+        left.retain(|&i| {
+            let stays = locked - if seats[i].memory { 0 } else { bytes(i) };
+            let tables = stays.div_ceil(locked_per_table_byte());
+            let fits = span(i) + tables <= free;
+            if fits {
+                seats[i].card = Some(card);
+                free -= span(i);
+                locked = stays;
+            }
+            !fits
+        });
+        let taken = left.iter().scan(0, |taken, &i| {
+            *taken += span(i);
+            Some(*taken)
+        });
+        let onward = taken.take_while(|&taken| taken <= room.lent.0).count();
+        for &i in &left[..onward] {
+            seats[i].memory = true;
         }
-        for &i in if g == 0 { order } else { &later } {
-            let expert = &experts[i];
-            // A later GPU's experts stay in memory too, for the first GPU to stream them.
-            let stays = if g == 0 { held - bytes(expert) } else { held };
-            let fits = || {
-                let tables = stays.div_ceil(locked_per_table_byte());
-                span(expert) + tables <= room.0
-            };
-            if gpu_of[i].is_none() && fits() {
-                gpu_of[i] = Some(g);
-                room.0 -= span(expert);
-                held = stays;
+        left.rotate_left(onward);
+    }
+    for i in left {
+        seats[i].memory = true;
+    }
+    if seats.iter().any(|seat| seat.card != Some(0)) {
+        for card in 0..rooms.len() {
+            let mut ram = ram.0 / rooms.len();
+            for (i, seat) in seats.iter_mut().enumerate().rev() {
+                if seat.card == Some(card) && !seat.memory {
+                    let Some(rest) = ram.checked_sub(bytes(i)) else {
+                        break;
+                    };
+                    (ram, seat.memory) = (rest, true);
+                }
             }
         }
     }
-    let (mut stands, mut standing) = (vec![false; experts.len()], 0);
-    for &i in order.iter().rev().filter(|&&i| gpu_of[i] == Some(0)) {
-        let Some(left) = ram.checked_sub(bytes(&experts[i])) else {
-            break;
-        };
-        (ram, stands[i]) = (left, true);
-        standing += span(&experts[i]);
-    }
-    let first: Vec<usize> = (0..experts.len())
-        .filter(|&i| gpu_of[i] == Some(0) && !stands[i])
-        .collect();
-    let mut arena = match rooms.first() {
-        Some((gpu, _)) if !first.is_empty() => {
-            Some(gpu.arena(Bytes(first.iter().map(|&i| span(&experts[i])).sum()))?)
-        }
-        _ => None,
-    };
-    let mut places: Vec<Option<(usize, [Planned; 3])>> = vec![None; experts.len()];
-    for (i, expert) in experts.iter().enumerate() {
-        let Some(g) = gpu_of[i].filter(|_| !stands[i]) else {
-            continue;
-        };
-        let gpu = rooms[g].0;
-        let [gate, up, down] = *expert;
-        let planned = match (g, &mut arena) {
-            (0, Some(arena)) => {
-                let copies = arena.place(expert)?;
-                let [g, u, d] = copies.expect("an arena that holds the first GPU's experts");
-                [(gate, g), (up, u), (down, d)].map(|(matrix, copy)| plan.gpu_in(gpu, matrix, copy))
-            }
-            _ => [
-                plan.gpu(gpu, gate)?,
-                plan.gpu(gpu, up)?,
-                plan.gpu(gpu, down)?,
-            ],
-        };
-        places[i] = Some((g, planned));
-    }
-    let rest = places.into_iter().zip(experts);
-    let places = rest
-        .map(|(place, expert)| match place {
-            Some((0, matrices)) => ExpertPlace {
-                matrices,
-                cached: None,
-            },
-            cached => ExpertPlace {
-                matrices: expert.map(|matrix| plan.memory(matrix)),
-                cached,
-            },
-        })
-        .collect();
-    Ok(Spots {
-        places,
-        arena,
-        standing: Bytes(standing),
-    })
+    seats
 }

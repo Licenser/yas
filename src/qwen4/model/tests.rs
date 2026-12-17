@@ -1,8 +1,9 @@
 use super::{FEW, FIRST_IDS, Model, PASS, Sequence};
 use crate::drafting::{Drafting, Verify};
+use crate::experts::places::{Places, Settings};
 use crate::fixture::assert_close;
 use crate::gguf::Gguf;
-use crate::gpu::{Bytes, Gpu, own_of_each_architecture};
+use crate::gpu::{Bytes, Gpu, MATRIX_ALIGN, own_of_each_architecture};
 use crate::payoff::{Phase, Plan};
 use crate::qwen4::draft::NextToken;
 use crate::qwen4::fixture::{FLOATS, LEVELS, LONG_VOCAB, VOCAB, tiny};
@@ -13,6 +14,9 @@ use crate::tokens::{Position, TokenId};
 /// Tokens of most tests: enough for the attention layers to pick among their blocks of rows and
 /// for a long call of the delta nets.
 const TOKENS: usize = 60;
+
+/// The experts of each of the made model's layers.
+const EXPERTS: usize = 8;
 
 /// How far logits lie apart, relative to the larger of 1 and their size, that another order of the
 /// same sums gives: keys, values and long calls of the delta nets round to f16.
@@ -68,7 +72,8 @@ fn drafted(drafts: &[Likeliest]) -> Vec<(TokenId, u32)> {
 /// each architecture.
 fn on_each(gguf: &Gguf, check: impl Fn(&Model, &Gpu)) {
     for gpu in own_of_each_architecture() {
-        check(&Model::load(gguf, &gpu, true, None).unwrap(), &gpu);
+        let model = Model::load(gguf, std::slice::from_ref(&gpu), true, None);
+        check(&model.unwrap(), &gpu);
     }
 }
 
@@ -103,6 +108,39 @@ fn a_few_tokens_at_once_get_the_logits_each_gets_alone() {
     });
 }
 
+/// The trunk of the model of `gguf` among `gpus`, each with room for `experts` experts beside the
+/// page tables of the others, `ram` of them in memory too.
+fn among<'a>(gguf: &'a Gguf, gpus: &'a [Gpu], experts: usize, ram: usize) -> Model<'a> {
+    let matrices = gguf.tensors().filter(|(name, _)| name.contains("_exps."));
+    let sizes = matrices.map(|(_, tensor)| tensor.bytes.len() / EXPERTS);
+    let expert = 3 * sizes.max().unwrap().next_multiple_of(MATRIX_ALIGN);
+    let settings = Settings {
+        card: Bytes(experts * expert + expert / 2),
+        ram: Bytes(ram * expert),
+        ..Settings::default()
+    };
+    Model::load_among(gguf, false, Places::new(gpus, settings).unwrap()).unwrap()
+}
+
+/// How many experts of the trunk there are.
+const EVERY: usize = 3 * EXPERTS;
+
+/// Ways for the trunk's experts to lie: on how many GPUs, with room for how many on each, and the
+/// count in each place, those in memory last.
+const LIES: [(usize, usize, [usize; 3]); 4] = [
+    (1, EVERY, [EVERY, 0, 0]),
+    (1, EVERY - 1, [EVERY - 1, 1, 0]),
+    (2, EVERY / 3, [EVERY / 3; 3]),
+    (1, 0, [0, EVERY, 0]),
+];
+
+/// How many of `model`'s experts lie in each of `places` places.
+fn counts(model: &Model, places: usize) -> Vec<usize> {
+    let lie = model.places().places();
+    let at = |place| lie.iter().flatten().filter(|at| at.0 == place).count();
+    (0..places).map(at).collect()
+}
+
 /// Passes of a few tokens whose experts are all on the GPU, in a type whose picks the host reads
 /// first, give the logits they give where no pass is captured.
 #[test]
@@ -118,38 +156,86 @@ fn passes_the_host_has_a_part_in_give_their_logits_where_others_are_captured() {
 }
 
 /// A prompt read in one pass, in several and token by token gives the same logits within the
-/// rounding of its sums, wherever its experts lie: on the GPU but for one, about half of them, or
-/// all in memory.
+/// rounding of its sums, wherever its experts lie: on the GPU, on it but for one, on two GPUs and in
+/// memory, or all in memory.
 #[test]
 fn a_prompt_gives_the_same_logits_in_any_passes_and_places() {
     let gguf = tiny(FLOATS, VOCAB);
-    let experts: usize = (gguf.tensors())
-        .filter(|(name, _)| name.contains("_exps."))
-        .map(|(_, tensor)| tensor.bytes.len())
-        .sum();
-    // The share of the trunk's layers, all but the one that drafts.
-    let experts = experts / 4 * 3;
     let tokens = text(TOKENS);
     for gpu in own_of_each_architecture() {
-        let (mut alone, mut held) = (None, Vec::new());
-        for room in [experts - 1, experts / 2, 0] {
-            let model = Model::load_within(&gguf, &gpu, false, None, Bytes(room)).unwrap();
-            held.push(model.parted().map(|layer| layer.on(&gpu).count()).sum());
-            let what = format!("{:?}, {held:?} experts on the GPU", gpu.architecture());
+        let second = Gpu::new(gpu.ordinal()).unwrap();
+        let gpus = [gpu, second];
+        let mut alone = None;
+        for (cards, room, lie) in LIES {
+            let model = among(&gguf, &gpus[..cards], room, 0);
+            assert_eq!(counts(&model, cards + 1), lie[..=cards]);
+            let what = format!(
+                "{:?}, {lie:?} experts in the places",
+                gpus[0].architecture()
+            );
             let singles = each(&model, &tokens, &[1; TOKENS]);
             let alone = alone.get_or_insert_with(|| singles.clone());
             assert_close(&singles, alone, HALVES, &what);
-            for chunks in [
-                &[TOKENS][..],
-                &[20, 1, 9, 24, 6],
-                &[10; 6],
-                &[8, 8, 8, 8, 8, 8, 8, 4],
-            ] {
+            for chunks in [&[TOKENS][..], &[20, 1, 9, 24, 6]] {
                 let got = each(&model, &tokens, chunks);
                 assert_close(&got, alone, HALVES, &format!("{what}, {chunks:?}"));
             }
         }
-        assert!(matches!(held[..], [23, 1..23, 0]), "{held:?}");
+    }
+}
+
+/// With matrices that the GPU multiplies in int8 and picks among by itself, a prompt's first token
+/// gets the logits it gets with every expert on the GPU, within the order of the sums, and where the
+/// host runs some within its own rounding to int8; the tokens after it grow these apart.
+#[test]
+fn a_token_gets_the_same_logits_wherever_its_experts_lie() {
+    let gguf = tiny(LEVELS, VOCAB);
+    let tokens = text(FEW);
+    for gpu in own_of_each_architecture() {
+        let second = Gpu::new(gpu.ordinal()).unwrap();
+        let gpus = [gpu, second];
+        let mut alone = None;
+        for (cards, room, lie) in LIES {
+            for count in [1, FEW] {
+                let model = among(&gguf, &gpus[..cards], room, 0);
+                let mut got = each(&model, &tokens[..count], &[count]);
+                got.truncate(VOCAB);
+                let want = alone.get_or_insert_with(|| got.clone());
+                let norm = |values: &[f32]| values.iter().map(|v| v * v).sum::<f32>().sqrt();
+                let apart: Vec<f32> = got.iter().zip(&*want).map(|(g, w)| g - w).collect();
+                let bound = if lie[cards] > 0 { 0.03 } else { 1e-6 };
+                let off = norm(&apart) / norm(want);
+                assert!(off <= bound, "{:?}, {lie:?} {count} tokens: {off}", gpus[0]);
+            }
+        }
+    }
+}
+
+/// On each architecture, the experts that a text picks move forward among the places, long and
+/// short passes alike, and the logits stay those of the experts all on the GPU.
+#[test]
+fn experts_follow_the_text() {
+    let gguf = tiny(FLOATS, VOCAB);
+    let tokens = text(TOKENS);
+    for gpu in own_of_each_architecture() {
+        let second = Gpu::new(gpu.ordinal()).unwrap();
+        let gpus = [gpu, second];
+        let want = each(&among(&gguf, &gpus[..1], EVERY, 0), &tokens, &[10; 6]);
+        let model = among(&gguf, &gpus, EVERY / 3, 4);
+        let lie = model.places().places();
+        for chunks in [&[1; TOKENS][..], &[8, 8, 8, 8, 8, 8, 8, 4]] {
+            let got = each(&model, &tokens, chunks);
+            assert_close(&got, &want, HALVES, &format!("{:?} {chunks:?}", gpus[0]));
+        }
+        assert_ne!(model.places().places(), lie, "the experts stayed");
+        // The memory of long passes holds copies beside those in slots.
+        assert!(counts(&model, 1)[0] >= EVERY / 3, "{:?}", gpus[0]);
+        let picked = model.places().picked();
+        assert!(
+            picked
+                .iter()
+                .all(|layer| (layer.iter().sum::<f64>() - 1.0).abs() < 1e-9)
+        );
     }
 }
 

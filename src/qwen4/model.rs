@@ -1,5 +1,5 @@
-//! A Qwen4 model on one GPU, the experts that it has no room for in memory: its weights, a
-//! sequence's state, and the pass that turns tokens into the next token's logits.
+//! A Qwen4 model: its weights on a GPU, its experts among the places, a sequence's state, and the
+//! pass that turns tokens into the next token's logits.
 
 #[cfg(test)]
 mod tests;
@@ -7,13 +7,12 @@ mod tests;
 use crate::delta::{Delta, DeltaState, DeltaSteps, DeltaWeights};
 use crate::drafting::behind::Behind;
 use crate::drafting::head_ids::HeadIds;
-use crate::experts::placement::{Cut, placement, plan_dense, plan_experts};
+use crate::experts::placement::{Cut, plan_dense};
+use crate::experts::places::{Blocks, Held, Lending, Places, Settings};
 use crate::experts::profile::Profile;
-use crate::experts::{self, Expert, ExpertId, PlaceId};
+use crate::experts::{self, Expert, Picking, Router};
 use crate::gguf::Gguf;
-use crate::gpu::{
-    self, Arena, Buffer, Bytes, Gpu, GpuError, GpuMatrix, Graph, Lane, TokenFloats, Tokens,
-};
+use crate::gpu::{self, Buffer, Bytes, Gpu, GpuError, GpuMatrix, Graph, Lane, TokenFloats, Tokens};
 use crate::host;
 use crate::index::{Exact, IndexHeads, Seen};
 use crate::lookup::{self, Lookup};
@@ -25,18 +24,17 @@ use crate::qwen4::config::{Config, ConfigError, Mixer};
 use crate::qwen4::kernels::{
     HeadsIn, Kernels, Mask, MoeParts, PERSIST_TOKENS, Picks, Prepare, Route, RoutedRead,
 };
-use crate::qwen4::moe::{FEW, Held, Moe, Output, Picked, Routed};
-use crate::rows::{Likeliest, Match, Ngrams, Norm, Squares};
+use crate::qwen4::moe::{FEW, Moe, Output};
+use crate::rows::{Likeliest, Match, Ngrams, Norm, Score, Squares};
 use crate::sequence::{self, Part, Parts, Walk};
 use crate::tensors::{TensorError, Tensors};
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
-use crate::weights::plan::{Plan, Planned, ReadError, Readers};
+use crate::weights::plan::{Plan, ReadError, Readers};
 use cudarc::driver::{CudaSlice, CudaView};
 use half::f16;
-use std::mem;
 use std::ops::Range;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Why a Qwen4 model cannot be loaded.
@@ -48,6 +46,8 @@ pub enum LoadError {
     Tensor(#[from] TensorError),
     #[error("the GPU cannot take the weights: {0}")]
     Gpu(#[from] GpuError),
+    #[error("the model needs a GPU")]
+    NoGpu,
     #[error(transparent)]
     Read(#[from] ReadError),
 }
@@ -164,7 +164,7 @@ const LEAST_CONTEXT: TokenCount = TokenCount(32_768);
 /// The most tokens a pass through the layers takes; a longer input runs in passes of these.
 pub const PASS: usize = 2048;
 
-/// A Qwen4 model, its weights on one GPU, but for the experts that it has no room for.
+/// A Qwen4 model, its weights on one GPU, its routed experts where its places put them.
 pub struct Model<'a> {
     config: Config,
     /// The most tokens a sequence holds: as many as the GPU has room for the rows of.
@@ -180,6 +180,8 @@ pub struct Model<'a> {
     ple: Ple<'a>,
     layers: Vec<Layer<'a>>,
     next: Option<Next<'a>>,
+    /// Where its routed experts lie, and those of the networks beside it.
+    places: Arc<Places<'a>>,
     head: Hyper<'a>,
     output: Weights<'a>,
     /// A one for each indexer head of each token of a pass: the heads' weights.
@@ -304,96 +306,54 @@ fn mapped<'a>(weights: &Weights<'a>) -> Matrix<'a> {
     weights.mapped().expect("weights still in the files")
 }
 
-/// GPU memory `experts` take back to back.
-fn span<'e, 'a: 'e>(experts: impl Iterator<Item = &'e [Matrix<'a>; 3]>) -> Bytes {
-    let each = experts.map(|e| Arena::span(e.map(|m| Bytes(m.bytes().len()))).0);
-    Bytes(each.sum())
-}
-
-/// Places every expert of `layers` on `gpu`, back to back.
-fn plan_held<'a>(
-    plan: &mut Plan<'a>,
-    gpu: &'a Gpu,
-    layers: &[Vec<[Matrix<'a>; 3]>],
-) -> Result<Vec<[Planned; 3]>, GpuError> {
-    if layers.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut arena = gpu.arena(span(layers.iter().flatten()))?;
-    let experts = layers.iter().flatten().map(|expert| {
-        let copies = arena.place(expert)?;
-        let [g, u, d] = copies.expect("an arena that holds every expert");
-        let [gate, up, down] = *expert;
-        Ok([(gate, g), (up, u), (down, d)].map(|(matrix, copy)| plan.gpu_in(gpu, matrix, copy)))
-    });
-    experts.collect()
-}
-
-/// Places the experts of `layers` on `gpu`, the hottest by `profile` first or else from the last
-/// on, in `room` bytes of it; the others in memory.
-fn plan_parted<'a>(
-    plan: &mut Plan<'a>,
-    gpu: &'a Gpu,
-    layers: &[Vec<[Matrix<'a>; 3]>],
-    room: Bytes,
-    profile: Option<&Profile>,
-) -> Result<Vec<[Planned; 3]>, GpuError> {
-    let owners: Vec<(usize, ExpertId)> = (layers.iter().enumerate())
-        .flat_map(|(layer, experts)| (0..experts.len()).map(move |e| (layer, ExpertId(e))))
-        .collect();
-    let order = placement(profile, &owners);
-    let rooms = &mut [(gpu, room)];
-    let spots = plan_experts(plan, &layers.concat(), &order, rooms, Bytes(0), Bytes(0))?;
-    Ok(spots.places.into_iter().map(|p| p.matrices).collect())
-}
-
 impl<'a> Model<'a> {
-    /// The model in `gguf`, its weights read onto `gpu`; its next-token layer too where `drafts`
-    /// and the model has one. Where the GPU has no room for every expert, the hottest by `profile`
-    /// go there, or else the last layers', and the rest into memory.
+    /// The model in `gguf` alone on `gpus`, its experts placed by `profile`, as
+    /// [`Model::load_among`].
     ///
     /// # Errors
     ///
-    /// [`LoadError`] when the model's settings or tensors are not what this engine runs, or the
-    /// GPU cannot hold them.
+    /// As [`Model::load_among`].
     pub fn load(
         gguf: &'a Gguf,
-        gpu: &'a Gpu,
+        gpus: &'a [Gpu],
         drafts: bool,
         profile: Option<&Profile>,
     ) -> Result<Self, LoadError> {
-        Self::load_within(gguf, gpu, drafts, profile, Bytes(usize::MAX))
+        let settings = Settings {
+            profile,
+            ..Settings::default()
+        };
+        Self::load_among(gguf, drafts, Places::new(gpus, settings)?)
     }
 
-    /// [`Model::load`] with at most `most` bytes of the GPU for the trunk's experts.
-    fn load_within(
+    /// The model in `gguf`: its weights read onto the first GPU of `places`, those of its next-token
+    /// layer too where `drafts` and the model has one, and its experts among `places`, which it places
+    /// with those of every network that joined them before.
+    ///
+    /// # Errors
+    ///
+    /// [`LoadError`] when the model's settings or tensors are not what this engine runs, or no GPU can
+    /// hold them.
+    pub fn load_among(
         gguf: &'a Gguf,
-        gpu: &'a Gpu,
         drafts: bool,
-        profile: Option<&Profile>,
-        most: Bytes,
+        places: Arc<Places<'a>>,
     ) -> Result<Self, LoadError> {
+        let gpu = places.first().ok_or(LoadError::NoGpu)?;
         let config = Config::from_metadata(gguf.metadata())?;
         let kernels = Kernels::for_model(gpu, &config)?;
         let delta = Delta::new(gpu, config.delta, config.norm_eps)?;
         let tensors = Tensors::new(gguf);
-        let mut layers = Vec::with_capacity(config.layers.len());
-        let mut experts = Vec::with_capacity(config.layers.len());
-        for (l, &mixer) in config.layers.iter().enumerate() {
-            let (layer, its_experts) = Self::layer(&tensors, &config, l, mixer, gpu)?;
-            layers.push(layer);
-            experts.push(its_experts);
-        }
+        let few = Arc::new(gpu.upload(&[1.0_f32; FEW])?);
+        let layers = (config.layers.iter().enumerate())
+            .map(|(l, &mixer)| Self::layer(&tensors, &config, l, mixer, gpu, &few))
+            .collect::<Result<Vec<_>, LoadError>>()?;
         let ngrams = Self::ngrams(&config);
         let embedding = tensors.table("token_embd.weight", config.dim, 1)?;
         let table = tensors.table(TABLE, config.ple.head_dim, ngrams.reach(0))?;
         let vocab = embedding.rows();
         let next = match config.next.filter(|_| drafts) {
-            Some(mixer) => {
-                let (next, its_experts) = Self::next(&tensors, &config, mixer, gpu)?;
-                experts.push(its_experts);
-                Some(next)
-            }
+            Some(mixer) => Some(Self::next(&tensors, &config, mixer, gpu, &few)?),
             None => None,
         };
         let mut model = Self {
@@ -409,6 +369,7 @@ impl<'a> Model<'a> {
             layers,
             next,
             gpu,
+            places,
             context: TokenCount(0),
             ones: gpu.upload(&vec![1.0_f32; PASS * config.indexer.heads])?,
             graphs: Mutex::new(
@@ -418,7 +379,7 @@ impl<'a> Model<'a> {
             ),
             config,
         };
-        model.place(gguf, &experts, profile, most)?;
+        model.place(gguf)?;
         let rows = Bytes(gpu.free()?.0.saturating_sub(RESERVE.0));
         model.context = (model.config).context_within(rows, model.next.is_some());
         gpu::tell_general(model.general());
@@ -435,29 +396,28 @@ impl<'a> Model<'a> {
         Ok(model)
     }
 
-    /// The next-token layer's weights but its experts, its tokens mixed by `mixer`, and its
-    /// experts' matrices, still in the files.
+    /// The next-token layer, its tokens mixed by `mixer`, its matrices still in the files.
     fn next(
         tensors: &Tensors<'a>,
         config: &Config,
         mixer: Mixer,
         gpu: &Gpu,
-    ) -> Result<(Next<'a>, Vec<[Matrix<'a>; 3]>), LoadError> {
+        few: &Arc<Buffer<f32>>,
+    ) -> Result<Next<'a>, LoadError> {
         let l = config.layers.len();
         let name = |part: &str| format!("blk.{l}.nextn.{part}");
         let (dim, width) = (config.dim, config.hyper.copies * config.dim);
-        let (layer, experts) = Self::layer(tensors, config, l, mixer, gpu)?;
+        let layer = Self::layer(tensors, config, l, mixer, gpu, few)?;
         let norm = |part: &str, n: usize| -> Result<Buffer<f32>, LoadError> {
             Ok(gpu.upload(&tensors.floats(&name(part), &[n])?)?)
         };
-        let next = Next {
+        Ok(Next {
             enorm: norm("enorm.weight", dim)?,
             hnorm: norm("hnorm.weight", width)?,
             pair: tensors.weights(&name("eh_proj.weight"), 2 * dim, dim)?,
             layer,
             head: Self::hyper(tensors, config, &name("hc_head"), false, gpu)?,
-        };
-        Ok((next, experts))
+        })
     }
 
     /// The weights of layer `l`'s indexer.
@@ -500,15 +460,15 @@ impl<'a> Model<'a> {
         })
     }
 
-    /// Layer `l`'s weights but its experts, its tokens mixed by `mixer`, and its experts'
-    /// matrices, still in the files.
+    /// Layer `l`, its tokens mixed by `mixer`, its matrices still in the files.
     fn layer(
         tensors: &Tensors<'a>,
         config: &Config,
         l: usize,
         mixer: Mixer,
         gpu: &Gpu,
-    ) -> Result<(Layer<'a>, Vec<[Matrix<'a>; 3]>), LoadError> {
+        few: &Arc<Buffer<f32>>,
+    ) -> Result<Layer<'a>, LoadError> {
         let name = |part: &str| format!("blk.{l}.{part}");
         let dim = config.dim;
         let up = |values: Vec<f32>| gpu.upload(&values);
@@ -545,29 +505,34 @@ impl<'a> Model<'a> {
             )
         });
         let (gates, ups, downs) = (gates?, ups?, downs?);
-        let experts = (0..m.experts)
-            .map(|e| [gates[e], ups[e], downs[e]])
+        let experts: Vec<Expert> = (0..m.experts)
+            .map(|e| {
+                let [gate, up, down] = [gates[e], ups[e], downs[e]].map(Weights::Mapped);
+                Expert::new(gate, up, down, 0.0)
+            })
             .collect();
+        let project = tensors.weights(&name("ffn_gate_inp.weight"), dim, m.experts)?;
+        let picking = Picking {
+            score: Score::Softmax,
+            used: m.used,
+            scale: 1.0,
+            normalize: true,
+        };
+        let router = Router::new(project, vec![0.0; m.experts], picking);
         let [gate, up_shared, down] = shapes(m.shared_hidden).map(|(part, cols, rows)| {
             tensors.weights(&name(&format!("ffn_{part}_shexp.weight")), cols, rows)
         });
-        let layer = Layer {
+        Ok(Layer {
             before_mix: Self::hyper(tensors, config, &name("hc_attn"), true, gpu)?,
             mix,
             before_moe: Self::hyper(tensors, config, &name("hc_ffn"), true, gpu)?,
             moe: Moe {
-                routed: Routed::Held(Held {
-                    router: tensors.weights(&name("ffn_gate_inp.weight"), dim, m.experts)?,
-                    experts: Vec::new(),
-                    used: m.used,
-                    bias: gpu.zeros(m.experts)?,
-                    picked: None,
-                }),
+                routed: experts::Moe::new(router, &experts, None),
                 shared: Expert::new(gate?, up_shared?, down?, 0.0),
                 shared_gate: up(tensors.floats(&name("ffn_gate_inp_shexp.weight"), &[dim])?)?,
+                ones: Arc::clone(few),
             },
-        };
-        Ok((layer, experts))
+        })
     }
 
     fn ple(tensors: &Tensors<'a>, config: &Config, gpu: &Gpu) -> Result<Ple<'a>, LoadError> {
@@ -632,73 +597,33 @@ impl<'a> Model<'a> {
         NgramHash::new(tables, &rules)
     }
 
-    /// Reads every matrix to its place in one pass over the files: all onto the GPU where it has
-    /// room, else the trunk's experts some there by `profile` and the rest into memory.
-    fn place(
-        &mut self,
-        gguf: &'a Gguf,
-        experts: &[Vec<[Matrix<'a>; 3]>],
-        profile: Option<&Profile>,
-        most: Bytes,
-    ) -> Result<(), LoadError> {
-        let gpu = self.gpu;
-        let row = self.config.row_bytes(self.next.is_some()).0;
-        let context = LEAST_CONTEXT.min(self.config.context_tokens());
-        let kept = RESERVE.0 + context.0 as usize * row;
-        let others: usize = (self.weights_mut())
-            .map(|weights| mapped(weights).bytes().len())
-            .sum();
-        let (trunk, next) = experts.split_at(self.layers.len());
-        let whole = others + span(experts.iter().flatten()).0 + kept <= gpu.free()?.0
-            && span(trunk.iter().flatten()) <= most;
-        if !whole {
-            let layers = mem::take(&mut self.layers).into_iter().zip(trunk);
-            let parted = layers.map(|(layer, experts)| Layer {
-                moe: layer.moe.parted(experts),
-                ..layer
-            });
-            self.layers = parted.collect();
+    /// Reads every matrix to its place in one pass over the files: the experts' where the places put
+    /// them beside room for a context, the others onto the GPU.
+    fn place(&mut self, gguf: &'a Gguf) -> Result<(), LoadError> {
+        let (gpu, places) = (self.gpu, Arc::clone(&self.places));
+        let next = self.next.iter_mut().map(|next| &mut next.layer);
+        for (row, layer) in self.layers.iter_mut().chain(next).enumerate() {
+            places.join(gguf, row, &mut layer.moe.routed);
         }
         let mut plan = Plan::new(gguf);
-        let held = plan_held(&mut plan, gpu, if whole { experts } else { next })?;
-        let others = (self.weights_mut())
-            .map(|weights| plan_dense(&mut plan, Some(gpu), mapped(weights), Cut::Columns))
-            .collect::<Result<Vec<Planned>, _>>()?;
         // The weights every token needs take their memory before the experts measure theirs.
-        let parted = if whole {
-            Vec::new()
-        } else {
-            let room = Bytes(gpu.free()?.0.saturating_sub(kept)).min(most);
-            plan_parted(&mut plan, gpu, trunk, room, profile)?
+        let dense = (self.weights_mut())
+            .map(|weights| plan_dense(&mut plan, Some(gpu), mapped(weights), Cut::Columns))
+            .collect::<Result<Vec<_>, _>>()?;
+        let context = LEAST_CONTEXT.min(self.config.context_tokens()).0 as usize;
+        let blocks = Blocks {
+            gpu,
+            pass: PASS,
+            room: Bytes(RESERVE.0 + context * self.config.row_bytes(self.next.is_some()).0),
+            unused: Bytes(0),
         };
-        let mut placed = plan.read(Readers::default())?;
-        let next = self.next.iter_mut().map(|next| &mut next.layer);
-        let (mut held, mut parted) = (held.into_iter(), parted.into_iter());
-        for layer in self.layers.iter_mut().chain(next) {
-            match &mut layer.moe.routed {
-                Routed::Held(layer) => {
-                    layer.experts = (held.by_ref().take(self.config.moe.experts))
-                        .map(|expert| expert.map(|planned| placed.take(planned)))
-                        .collect();
-                    layer.picked = Picked::of(layer, gpu)?;
-                }
-                Routed::Parted(layer) => {
-                    for (weights, planned) in layer.weights_mut().1.zip(parted.by_ref()) {
-                        for (weights, planned) in weights.into_iter().zip(planned) {
-                            *weights = placed.take(planned);
-                        }
-                    }
-                }
-            }
+        let placing = places.place(gguf, &mut plan, Some(blocks))?;
+        let readers = Readers::default();
+        let mut read = plan.read(readers)?;
+        for (weights, planned) in self.weights_mut().zip(dense) {
+            *weights = read.take(planned);
         }
-        for (weights, planned) in self.weights_mut().zip(others) {
-            *weights = placed.take(planned);
-        }
-        if !whole {
-            let on: usize = self.parted().map(|layer| layer.on(gpu).count()).sum();
-            let all = trunk.iter().map(Vec::len).sum::<usize>();
-            tracing::info!("{on} of {all} experts on the GPU, the rest in memory");
-        }
+        places.settle(placing, &mut read, readers)?;
         Ok(())
     }
 
@@ -713,12 +638,10 @@ impl<'a> Model<'a> {
         for layer in self.layers.iter().chain(next) {
             let (Mix::Delta { out, .. } | Mix::Attention(Attention { out, .. })) = &layer.mix;
             let write = (out.matrix_on(gpu)).and_then(|out| k.general_write(out, copies));
-            let route = match &layer.moe.routed {
-                Routed::Held(held) => (layer.before_moe.matrices_on(gpu))
-                    .zip(held.router.matrix_on(gpu))
-                    .and_then(|(read, router)| k.general_route(read, router, copies, held.used)),
-                Routed::Parted(_) => None,
-            };
+            let router = layer.moe.routed.router();
+            let route = (layer.before_moe.matrices_on(gpu))
+                .zip(router.matrix_on(gpu))
+                .and_then(|(read, matrix)| k.general_route(read, matrix, copies, router.used()));
             parts.extend([
                 read(&layer.before_mix),
                 read(&layer.before_moe),
@@ -729,41 +652,38 @@ impl<'a> Model<'a> {
         parts.into_iter().flatten().collect()
     }
 
-    /// The experts of each trunk layer that has some in memory.
-    fn parted(&self) -> impl Iterator<Item = &experts::Moe<'a>> {
-        self.layers
-            .iter()
-            .filter_map(|layer| match &layer.moe.routed {
-                Routed::Held(_) => None,
-                Routed::Parted(experts) => Some(experts),
-            })
+    /// Where its routed experts lie, and those of the networks beside it.
+    #[must_use]
+    pub fn places(&self) -> &Places<'a> {
+        &self.places
     }
 
-    /// How often each layer picked each of its experts since the last call, where the host runs
-    /// some of them; none in a model with every expert on the GPU.
-    #[must_use]
-    pub fn take_picks(&self) -> Vec<Vec<experts::Picks>> {
-        self.parted().map(experts::Moe::take_picks).collect()
+    /// The rows of its layers in a profile, the next-token layer's the last.
+    fn rows(&self) -> Range<usize> {
+        0..self.layers.len() + usize::from(self.next.is_some())
     }
 
-    /// Each layer's experts' shares of its picks since the model was loaded, as
-    /// [`Model::take_picks`] counts them.
-    #[must_use]
-    pub fn picked(&self) -> Vec<Vec<f64>> {
-        self.parted().map(experts::Moe::picked).collect()
-    }
-
-    /// Where each expert of each layer lies, as [`Model::take_picks`] counts them: on the GPU, the
-    /// first place, or on the `host`.
-    #[must_use]
-    pub fn places(&self, host: PlaceId) -> Vec<Vec<PlaceId>> {
-        let place = |on| if on { PlaceId(0) } else { host };
-        self.parted()
-            .map(|experts| {
-                let ids = (0..self.config.moe.experts).map(ExpertId);
-                ids.map(|id| place(experts.is_on(self.gpu, id))).collect()
-            })
-            .collect()
+    /// Starts a pass of `tokens` tokens of `sequence` through the layers of `rows`, and readies the
+    /// experts of those layers where the GPU picks among them.
+    fn hold(
+        &self,
+        rows: Range<usize>,
+        tokens: usize,
+        sequence: &Sequence,
+    ) -> Result<Held<'_, 'a>, GpuError> {
+        // Conversations share the memory beside the weights, so none of it is lent.
+        let lending = Lending {
+            holds: sequence.next().0 as usize,
+            unused: &mut |_| Ok(Bytes(0)),
+        };
+        let mut held = (self.places).pass(Some(self.gpu), rows.clone(), tokens, Some(lending))?;
+        if tokens <= FEW {
+            let next = self.next.iter().map(|next| &next.layer);
+            let layers = self.layers.iter().chain(next);
+            let layers = layers.skip(rows.start).take(rows.len());
+            held.ready(layers.map(|layer| &layer.moe.routed))?;
+        }
+        Ok(held)
     }
 
     /// Every matrix but the experts'.
@@ -969,25 +889,29 @@ impl<'a> Model<'a> {
         if !few {
             self.gpu.free_spare();
         }
-        // SAFETY: a pass of a few tokens queues its work and copies on the work's queue alone.
-        let _untracked = few.then(|| unsafe { self.gpu.untracked() });
         for pass in passes {
-            let streams = self.pass(pass, sequence, false, false)?;
-            self.keep_for_next(pass, &streams, sequence, false)?;
+            let mut held = self.hold(self.rows(), pass.len(), sequence)?;
+            let streams = self.pass(pass, sequence, &mut held, false, false)?;
+            self.keep_for_next(pass, &streams, sequence, &mut held, false)?;
+            held.end()?;
         }
+        let mut held = self.hold(self.rows(), last.len(), sequence)?;
+        // SAFETY: a pass of a few tokens reads copies of experts once their markers are reached, and
+        // copies only into slots.
+        let _untracked = few.then(|| unsafe { self.gpu.untracked() });
         // The host has its part in a layer between two launches.
-        let alone = |layer: &Layer| layer.moe.runs_alone(last.len());
-        let captures = few && self.gpu.captures() && self.layers.iter().all(alone);
+        let captures = few && self.gpu.captures() && held.runs_alone();
         // A pass whose every row the caller reads can be taken back after its first token.
         let back = each && few && last.len() > 1;
-        let streams = self.pass(last, sequence, back, captures)?;
-        self.keep_for_next(last, &streams, sequence, back)?;
+        let streams = self.pass(last, sequence, &mut held, back, captures)?;
+        self.keep_for_next(last, &streams, sequence, &mut held, back)?;
         let width = self.config.hyper.copies * self.config.dim;
         let rows = if each { last.len() } else { 1 };
         let last = self.gpu.suffix(&streams, (last.len() - rows) * width)?;
         let int8 = self.output.takes_int8(self.gpu, rows);
         let Read { x, .. } = self.read(&last, &self.head, int8, None)?;
         let logits = (self.output).apply_on_gpu(self.gpu, x.tokens())?;
+        held.end()?;
         self.gpu.download_rows(&logits, last.len() / width)
     }
 
@@ -1009,23 +933,35 @@ impl<'a> Model<'a> {
         let Some(next) = self.next.as_ref().filter(|_| most > 0) else {
             return Ok((drafts, Duration::ZERO));
         };
-        self.catch_up(sequence)?;
+        let trunk = self.layers.len();
+        let behind = sequence.parts().notes.behind.tokens().len();
+        if behind >= FEW {
+            let mut held = self.hold(trunk..trunk + 1, behind, sequence)?;
+            self.catch_up(sequence, &mut held)?;
+            held.end()?;
+        }
+        sequence.settle();
         let at = sequence.next().0 as usize;
         sequence.make_room(Some(self.gpu), position(at + most))?;
-        let held = sequence.parts_mut();
-        let Some(state) = held.next.as_deref_mut() else {
+        let behind = sequence.parts().notes.behind.tokens().len();
+        let mut held = self.hold(trunk..trunk + 1, behind + 1, sequence)?;
+        let Remembered {
+            next: state, notes, ..
+        } = sequence.parts_mut();
+        let Some(state) = state.as_deref_mut() else {
             return Ok((drafts, Duration::ZERO));
         };
         let NextState { layer, kept, head } = state;
-        let ids = &held.notes.ids;
-        let read = held.notes.behind.read_with(token);
+        let ids = &notes.ids;
+        let read = notes.behind.read_with(token);
         let count = read.tokens.len();
         let width = self.config.hyper.copies * self.config.dim;
-        // SAFETY: a few tokens' layer queues its work and copies on the work's queue alone.
+        // SAFETY: a few tokens' layer reads copies of experts once their markers are reached, and
+        // copies only into slots.
         let _untracked = (count <= FEW).then(|| unsafe { self.gpu.untracked() });
         let kept = kept.on_gpu().slice(..count * width);
         let embedded = self.embedded(&read.tokens)?;
-        let streams = self.next_block(next, layer, read.start, &embedded, &kept)?;
+        let streams = self.next_block(next, layer, read.start, &embedded, &kept, &mut held)?;
         let mut latest = self.gpu.suffix(&streams, (count - 1) * width)?;
         let mut chance = 1.0;
         let mut first = None;
@@ -1044,8 +980,10 @@ impl<'a> Model<'a> {
             // A later draft's rows of the layer stand until the layer reads their position again.
             let embedded = self.embedded(&[drafted.token])?;
             let start = at + drafts.len();
-            latest = self.next_block(next, layer, start, &embedded, &latest.slice(..))?;
+            latest =
+                self.next_block(next, layer, start, &embedded, &latest.slice(..), &mut held)?;
         }
+        held.end()?;
         let further = first.map_or(Duration::ZERO, |first| first.elapsed());
         Ok((drafts, further))
     }
@@ -1139,7 +1077,7 @@ impl<'a> Model<'a> {
 
     /// Has the next-token layer read what it has yet to of the trunk's rows that `sequence` keeps,
     /// where that is a few tokens or more; the last pass then stays read.
-    fn catch_up(&self, sequence: &mut Sequence) -> Result<(), GpuError> {
+    fn catch_up(&self, sequence: &mut Sequence, held: &mut Held<'_, 'a>) -> Result<(), GpuError> {
         sequence.settle();
         let Remembered { next, notes, .. } = sequence.parts_mut();
         let (Some(next), Some(state)) = (&self.next, next.as_mut()) else {
@@ -1155,7 +1093,7 @@ impl<'a> Model<'a> {
         let embedded = self.embedded(&read.tokens)?;
         let kept = state.kept.on_gpu_mut();
         let rows = kept.slice(..count * width);
-        self.next_block(next, &mut state.layer, read.start, &embedded, &rows)?;
+        self.next_block(next, &mut state.layer, read.start, &embedded, &rows, held)?;
         let (mut first, last) = kept.split_at_mut(count * width);
         (self.gpu).copy_into(&last.slice(..width), &mut first.slice_mut(..width))
     }
@@ -1168,6 +1106,7 @@ impl<'a> Model<'a> {
         tokens: &[TokenId],
         streams: &CudaSlice<f32>,
         sequence: &mut Sequence,
+        held: &mut Held<'_, 'a>,
         back: bool,
     ) -> Result<(), GpuError> {
         let Remembered { next, notes, .. } = sequence.parts_mut();
@@ -1177,26 +1116,26 @@ impl<'a> Model<'a> {
         let (gpu, behind) = (self.gpu, &mut notes.behind);
         notes.ids.read(tokens);
         let width = self.config.hyper.copies * self.config.dim;
-        let held = behind.rows();
+        let before = behind.rows();
         behind.passed(tokens);
         let rows = behind.rows();
         let kept = state.kept.on_gpu_mut();
         if back || behind.tokens().len() < FEW {
-            let mut to = kept.slice_mut(held * width..rows * width);
+            let mut to = kept.slice_mut(before * width..rows * width);
             return gpu.copy_into(&streams.slice(..), &mut to);
         }
         // SAFETY: the copies write every row.
         let mut all = unsafe { gpu.unwritten::<f32>(rows * width) }?;
         gpu.copy_into(
-            &kept.slice(..held * width),
-            &mut all.slice_mut(..held * width),
+            &kept.slice(..before * width),
+            &mut all.slice_mut(..before * width),
         )?;
-        gpu.copy_into(&streams.slice(..), &mut all.slice_mut(held * width..))?;
+        gpu.copy_into(&streams.slice(..), &mut all.slice_mut(before * width..))?;
         let read = behind.catch_up();
         let count = read.tokens.len();
         let embedded = self.embedded(&read.tokens)?;
         let rows = all.slice(..count * width);
-        self.next_block(next, &mut state.layer, read.start, &embedded, &rows)?;
+        self.next_block(next, &mut state.layer, read.start, &embedded, &rows, held)?;
         gpu.copy_into(&all.slice(count * width..), &mut kept.slice_mut(..width))
     }
 
@@ -1214,6 +1153,7 @@ impl<'a> Model<'a> {
         start: usize,
         embedded: &CudaSlice<f32>,
         kept: &CudaView<f32>,
+        held: &mut Held<'_, 'a>,
     ) -> Result<Buffer<f32>, GpuError> {
         let (gpu, config) = (self.gpu, &self.config);
         let (dim, copies) = (config.dim, config.hyper.copies);
@@ -1227,27 +1167,29 @@ impl<'a> Model<'a> {
         let floats = k.next_rows(embedded, kept, norms, eps, rounded.as_deref_mut())?;
         let paired = TokenFloats { floats, rounded };
         let mut streams = next.pair.apply_on_gpu(gpu, paired.tokens())?;
-        self.run_block(&next.layer, state, None, &mut streams, start)?;
+        self.run_block(&next.layer, state, None, &mut streams, start, held)?;
         Ok(streams)
     }
 
-    /// Runs one pass of `tokens`, at least one, which can be taken `back` inside; each layer
-    /// captured into its graph and launched where `captures`; the streams of all of them.
+    /// Runs one pass of `tokens`, at least one, which can be taken `back` inside, its experts where
+    /// `held` has them; each layer captured into its graph and launched where `captures`; the streams
+    /// of all of them.
     fn pass(
         &self,
         tokens: &[TokenId],
         sequence: &mut Sequence,
+        held: &mut Held<'_, 'a>,
         back: bool,
         captures: bool,
     ) -> Result<Buffer<f32>, GpuError> {
         let (gpu, count) = (self.gpu, tokens.len());
-        self.catch_up(sequence)?;
+        self.catch_up(sequence, held)?;
         sequence.begin(Some(gpu), tokens, back)?;
         let start = sequence.next().0 as usize;
-        let held = sequence.parts_mut();
-        held.normed = None;
+        let parts = sequence.parts_mut();
+        parts.normed = None;
         if back {
-            self.make_steps(&mut held.steps, count)?;
+            self.make_steps(&mut parts.steps, count)?;
         }
         let copies = self.config.hyper.copies;
         let mut streams =
@@ -1255,7 +1197,11 @@ impl<'a> Model<'a> {
         let mut graphs =
             captures.then(|| self.graphs.lock().unwrap_or_else(PoisonError::into_inner));
         for l in 0..self.layers.len() {
-            let mut work = || self.run_layer(l, (tokens, start), &mut streams, held, back);
+            // A large pass's experts that no card holds are copied a layer ahead, beside the work.
+            for layer in self.layers.iter().skip(l).take(2) {
+                held.copy_ahead(&layer.moe.routed, count)?;
+            }
+            let mut work = || self.run_layer(l, (tokens, start), &mut streams, parts, held, back);
             match graphs.as_mut() {
                 // The host captures a layer while the GPU runs the one before.
                 Some(graphs) => {
@@ -1277,15 +1223,23 @@ impl<'a> Model<'a> {
         l: usize,
         (tokens, start): (&[TokenId], usize),
         streams: &mut CudaSlice<f32>,
-        held: &mut Remembered,
+        parts: &mut Remembered,
+        held: &mut Held<'_, 'a>,
         back: bool,
     ) -> Result<(), GpuError> {
         if l == self.config.ple.layer {
-            self.add_ple(tokens, streams, held, back)?;
+            self.add_ple(tokens, streams, parts, back)?;
         }
-        let steps = held.steps.get_mut(l).and_then(Option::as_mut);
+        let steps = parts.steps.get_mut(l).and_then(Option::as_mut);
         let steps = steps.filter(|_| back);
-        self.run_block(&self.layers[l], &mut held.layers[l], steps, streams, start)
+        self.run_block(
+            &self.layers[l],
+            &mut parts.layers[l],
+            steps,
+            streams,
+            start,
+            held,
+        )
     }
 
     /// Runs `layer` with its part `state` of a sequence on the streams of tokens from position
@@ -1297,6 +1251,7 @@ impl<'a> Model<'a> {
         steps: Option<&mut DeltaSteps>,
         streams: &mut CudaSlice<f32>,
         start: usize,
+        held: &mut Held<'_, 'a>,
     ) -> Result<(), GpuError> {
         let config = &self.config;
         let (copies, rank) = (config.hyper.copies, config.hyper.rank);
@@ -1305,13 +1260,16 @@ impl<'a> Model<'a> {
         let Read { x, projected, .. } = self.read(streams, &layer.before_mix, int8, None)?;
         let (y, out) = self.mix(&layer.mix, x.tokens(), (state, steps), start)?;
         self.write_out(streams, out, y.tokens(), &projected)?;
-        let int8 = layer.moe.takes_rows(self.gpu, count);
+        let int8 = layer.moe.takes_rows(held, self.gpu, count);
+        let routes = held
+            .picks_here(&layer.moe.routed, count)
+            .then(|| layer.moe.routed.router());
         let Read {
             x,
             projected,
             route,
-        } = self.read(streams, &layer.before_moe, int8, Some(&layer.moe))?;
-        match layer.moe.apply(&self.kernels, &x, route)? {
+        } = self.read(streams, &layer.before_moe, int8, routes)?;
+        match layer.moe.apply(&self.kernels, held, &x, route)? {
             Output::Summed(out) => {
                 (self.kernels).hyper_write(streams, &out, &projected, rank, copies)?;
             }
@@ -1329,13 +1287,13 @@ impl<'a> Model<'a> {
     }
 
     /// The tokens' read of the streams, with its int8 rows where `int8`, and the projections that
-    /// weigh the write after it; a single token's read routes it over `moe` where one launch can.
+    /// weigh the write after it; a single token's read routes it by `router` where one launch can.
     fn read(
         &self,
         streams: &CudaSlice<f32>,
         hyper: &Hyper,
         int8: bool,
-        moe: Option<&Moe>,
+        router: Option<&Router>,
     ) -> Result<Read, GpuError> {
         let (gpu, config) = (self.gpu, &self.config);
         let (dim, copies, rank) = (config.dim, config.hyper.copies, config.hyper.rank);
@@ -1350,21 +1308,17 @@ impl<'a> Model<'a> {
         {
             let mut rounded = rows_of(int8, dim)?;
             let (norm, eps) = (&hyper.norm, config.norm_eps);
-            let held = moe.and_then(|moe| match &moe.routed {
-                Routed::Held(held) => Some(held),
-                Routed::Parted(_) => None,
-            });
-            let routed = (held.filter(|_| tokens == 1))
-                .and_then(|held| Some((held, held.router.matrix_on(gpu)?)))
-                .filter(|(h, router)| k.routes_in_read(down, up, router, dim, copies, h.used));
-            if let Some((held, router)) = routed {
+            let at_once = (router.filter(|_| tokens == 1))
+                .and_then(|router| Some((router, router.matrix_on(gpu)?)))
+                .filter(|(r, matrix)| k.routes_in_read(down, up, matrix, dim, copies, r.used()));
+            if let Some((router, matrix)) = at_once {
                 let RoutedRead { read, route } = k.hyper_read_routed(
                     streams,
                     norm,
                     [down, up],
-                    router,
-                    &held.bias,
-                    held.used,
+                    matrix,
+                    router.bias_on(gpu)?,
+                    router.used(),
                     eps,
                     rounded.as_deref_mut(),
                 )?;

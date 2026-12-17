@@ -1,8 +1,7 @@
 use super::{Architecture, Asked, DraftSource, Drafts, LoadError, Opened};
 use crate::engine::LearnedError;
 use crate::gguf::{Metadata, Value};
-use crate::gpu::{Bytes, Gpu};
-use crate::model::asked::EXPERT_RAM;
+use crate::gpu::Gpu;
 use crate::model::asked::tests::nothing;
 use crate::payoff::Rule;
 use crate::progress::LoadProgress;
@@ -38,37 +37,6 @@ fn open(asked: Asked) -> Result<Opened, LoadError> {
 /// The bytes of a profile of `layers` layers of `experts` experts, all picked alike.
 fn profile(layers: usize, experts: usize) -> Vec<u8> {
     [1, 0, 0, 0].repeat(layers * experts)
-}
-
-/// Experts make way for hotter ones by default wherever a profile places them, whichever option
-/// named it; a value given counts, and without a profile there is no memory for them.
-#[test]
-fn experts_make_way_wherever_a_profile_places_them() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("profile");
-    let shipped = || Asked {
-        expert_profile: Some(path.clone()),
-        ..nothing()
-    };
-    let learned = || Asked {
-        learned_profile: Some(path.clone()),
-        ..nothing()
-    };
-    let ram = |asked: Asked| open(asked).unwrap().asked.expert_ram;
-    assert_eq!(ram(nothing()), None);
-    assert_eq!(ram(learned()), None, "a profile yet to be learned");
-    fs::write(&path, profile(8, 8)).unwrap();
-    assert_eq!(ram(shipped()), Some(EXPERT_RAM));
-    assert_eq!(ram(learned()), Some(EXPERT_RAM));
-    for bytes in [Bytes(0), Bytes(5)] {
-        let given = |asked| Asked {
-            expert_ram: Some(bytes),
-            ..asked
-        };
-        assert_eq!(ram(given(shipped())), Some(bytes));
-        assert_eq!(ram(given(learned())), Some(bytes));
-        assert_eq!(ram(given(nothing())), None);
-    }
 }
 
 /// A profile is taken when it counts the model's layers, with or without those of its drafter, and

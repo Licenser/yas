@@ -36,9 +36,9 @@ impl Work<Desk<'_, '_, '_, '_>> for Teller<'_> {
                 self.board.gpus(told.filter_map(Result::ok).collect());
             }
             Some(Wanted::Experts) => match self.places.take() {
-                None => self.places = Some(desk.model.places(self.gpus)),
+                None => self.places = Some(desk.model.places().places()),
                 Some(places) => {
-                    let placement = Placement::of(desk.model, self.gpus, places);
+                    let placement = Placement::of(desk.model.places(), places);
                     self.board.placement(placement);
                 }
             },

@@ -197,14 +197,14 @@ fn alone(model: &mut Model, prompt: Vec<TokenId>, most: u32) -> Vec<Event> {
         CONTEXT,
         None,
     );
-    let _ = model.take_picks();
+    let _ = model.places().take_picks();
     sent(events)
 }
 
 /// How many tokens each layer of `model` ran since its picks were last taken, in passes of a few
 /// tokens, whose picks count as `DECODED`; a token picks `used` experts.
 fn ran(model: &Model, used: usize) -> Vec<usize> {
-    let layers = model.take_picks();
+    let layers = model.places().take_picks();
     let picked = |picks: &Vec<Picks>| picks.iter().map(|picks| picks.0 as usize).sum::<usize>();
     let each = used * DECODED.0 as usize;
     layers.iter().map(|picks| picked(picks) / each).collect()
@@ -490,7 +490,7 @@ fn conversations_stay_on_a_gpu_with_room_for_them() {
         let (gguf, config) = (deepseek.gguf(), deepseek.config());
         let readers = Readers::default();
         let model = DeepSeek::load(gguf, config, slice::from_ref(gpu), readers, CONTEXT, None);
-        let qwen4 = Qwen4::load(&qwen4, gpu, false, None).unwrap();
+        let qwen4 = Qwen4::load(&qwen4, std::slice::from_ref(gpu), false, None).unwrap();
         for mut model in [
             Model::DeepSeek(Box::new(model.unwrap())),
             Model::Qwen4(Box::new(qwen4)),
@@ -1653,7 +1653,7 @@ fn every_answers_picks_are_in_the_learned_profiles_file() {
             None,
             untold(),
         );
-        model.take_picks()
+        model.places().take_picks()
     };
     for count in [1, 2] {
         let picks = served(count, None);
@@ -1729,7 +1729,7 @@ fn the_experts_are_told_between_answers_while_somebody_looks() {
             CONTEXT,
             None,
         );
-        let _ = desk.model.take_picks();
+        let _ = desk.model.places().take_picks();
         teller.board.record((&answered).into());
     };
     answers(&mut teller, &mut desk);

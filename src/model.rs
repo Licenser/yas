@@ -6,9 +6,8 @@ pub mod load;
 mod drafting;
 
 use crate::deepseek41;
-use crate::deepseek41::model::Place;
-use crate::experts::{Picks, PlaceId};
-use crate::gpu::{Bytes, Gpu, GpuError};
+use crate::experts::places::Places;
+use crate::gpu::{Bytes, GpuError};
 use crate::qwen4;
 use crate::tokens::{Position, TokenId};
 pub use drafting::{Drafting, SavedDrafting};
@@ -89,7 +88,7 @@ impl Saved {
     }
 }
 
-impl Model<'_> {
+impl<'a> Model<'a> {
     /// A sequence that holds no tokens yet.
     #[must_use]
     pub fn sequence(&self) -> Sequence {
@@ -277,53 +276,12 @@ impl Model<'_> {
         })
     }
 
-    /// How often each layer picked each of its experts since the last call, of a model that
-    /// counts its picks.
+    /// Where its routed experts lie, and those of the networks beside it.
     #[must_use]
-    pub fn take_picks(&self) -> Vec<Vec<Picks>> {
+    pub fn places(&self) -> &Places<'a> {
         match self {
-            Self::DeepSeek(model) => model.take_picks(),
-            Self::Qwen4(model) => model.take_picks(),
-        }
-    }
-
-    /// Each layer's experts' shares of its picks since the model was loaded, of a model that
-    /// counts its picks.
-    #[must_use]
-    pub fn picked(&self) -> Vec<Vec<f64>> {
-        match self {
-            Self::DeepSeek(model) => model.picked(),
-            Self::Qwen4(model) => model.picked(),
-        }
-    }
-
-    /// Where a single token runs the experts of each layer whose picks the model counts; `gpus` are
-    /// those it was loaded on.
-    #[must_use]
-    pub fn places(&self, gpus: &[Gpu]) -> Vec<Vec<PlaceId>> {
-        let host = PlaceId(gpus.len());
-        match self {
-            Self::DeepSeek(model) => {
-                let place = |place: &Place| match place {
-                    Place::Gpu => PlaceId(0),
-                    Place::Cache(gpu) => PlaceId(*gpu),
-                    Place::Host => host,
-                };
-                let layers = model.places(gpus);
-                (layers.iter())
-                    .map(|layer| layer.iter().map(place).collect())
-                    .collect()
-            }
-            Self::Qwen4(model) => model.places(host),
-        }
-    }
-
-    /// Each layer's experts' shares of its picks by the profile that places them, with one.
-    #[must_use]
-    pub fn shares(&self) -> Option<Vec<Vec<f64>>> {
-        match self {
-            Self::DeepSeek(model) => model.shares().map(<[_]>::to_vec),
-            Self::Qwen4(_) => None,
+            Self::DeepSeek(model) => model.places(),
+            Self::Qwen4(model) => model.places(),
         }
     }
 }

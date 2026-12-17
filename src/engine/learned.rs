@@ -5,7 +5,6 @@ use super::between::Work;
 use crate::aside::Aside;
 use crate::experts::Picks;
 use crate::experts::profile::{Profile, ProfileError};
-use crate::model::Model;
 use std::path::Path;
 use std::sync::mpsc::Receiver;
 use std::{fs, io, mem};
@@ -78,22 +77,18 @@ impl Learned {
     }
 }
 
-/// Learns the picks the model made since the last time, and has a model that places its experts by
-/// a profile follow it.
+/// Learns the picks the model made since the last time.
 impl Work<Desk<'_, '_, '_, '_>> for Learned {
     fn slice(&mut self, desk: &mut Desk) -> bool {
         if !mem::take(&mut self.due) {
             return false;
         }
-        let picks = desk.model.take_picks();
+        let picks = desk.model.places().take_picks();
         if picks.iter().flatten().any(|picks| *picks != Picks(0)) {
             for (layer, picks) in picks.iter().enumerate() {
                 self.profile.add(layer, picks);
             }
             self.file.hand(self.profile.clone());
-            if let Model::DeepSeek(model) = desk.model {
-                model.follow(&self.profile);
-            }
         }
         true
     }

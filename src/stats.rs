@@ -7,10 +7,10 @@ pub(crate) mod scale;
 #[cfg(test)]
 mod tests;
 
+use crate::experts::places::Places;
 use crate::experts::{ExpertId, PlaceId};
 use crate::generate::{Answered, Span};
 use crate::gpu::{Bytes, Gpu, GpuError, Ordinal};
-use crate::model::Model;
 use crate::openai::FinishReason;
 use crate::tokens::TokenCount;
 use scale::Step;
@@ -347,14 +347,14 @@ pub struct Experts {
 }
 
 impl Placement {
-    /// The placement of `model`, which was loaded on `gpus` and runs its experts in `places`.
+    /// The placement of the experts of `all` networks, which lie in `places`.
     #[must_use]
-    pub fn of(model: &Model, gpus: &[Gpu], places: Vec<Vec<PlaceId>>) -> Self {
+    pub fn of(all: &Places, places: Vec<Vec<PlaceId>>) -> Self {
         Self {
-            cards: gpus.iter().map(Gpu::ordinal).collect(),
+            cards: all.cards(),
             places,
-            profile: model.shares(),
-            session: model.picked(),
+            profile: all.shares(),
+            session: all.picked(),
         }
     }
 

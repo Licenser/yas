@@ -17,9 +17,10 @@ use yas::deepseek41::load::LoadError;
 use yas::deepseek41::model::draft::{DraftError, Drafter, Drafting, vocabulary};
 use yas::deepseek41::model::{Model, PASS, gpu_context};
 use yas::drafting::Verify;
+use yas::experts::places::{Places, Settings};
 use yas::experts::profile::{Profile, ProfileError};
 use yas::gguf::{Gguf, GgufError};
-use yas::gpu::{Gpu, GpuError, Ordinal};
+use yas::gpu::{Bytes, Gpu, GpuError, Ordinal};
 use yas::openai::{Content, Message, Thinking};
 use yas::prompt::{PromptError, Prompter, PrompterError};
 use yas::replay::{
@@ -46,9 +47,10 @@ struct Cli {
     /// The profile that places the experts.
     #[arg(long)]
     expert_profile: Option<PathBuf>,
-    /// A profile the model trades its experts toward, until it trades none, before the timing.
-    #[arg(long)]
-    follow: Option<PathBuf>,
+    /// Host memory, in GiB, for experts on the GPUs, which then follow the text; 0 keeps each where
+    /// the profile places it.
+    #[arg(long, default_value_t = 0)]
+    expert_ram: usize,
     /// A file whose text is the user's message.
     #[arg(long)]
     prompt: PathBuf,
@@ -146,7 +148,6 @@ fn run(cli: &Cli) -> Result<(), BenchError> {
     let experts = config.moe.experts;
     let profile_in = |path: &Path| Ok::<_, BenchError>(Profile::from_bytes(&read(path)?, experts)?);
     let placing = cli.expert_profile.as_deref().map(profile_in).transpose()?;
-    let followed = cli.follow.as_deref().map(profile_in).transpose()?;
     let tokenizer = Arc::new(Tokenizer::from_metadata(gguf.metadata())?);
     let context = gpu_context(&config, PASS);
     let prompter = Prompter::from_metadata(gguf.metadata(), tokenizer, context)?;
@@ -160,47 +161,39 @@ fn run(cli: &Cli) -> Result<(), BenchError> {
             Thinking::Off,
         )?
         .tokens;
-    let gpus = match cli.gpus.as_slice() {
-        [] => vec![Gpu::new(Gpu::roomiest()?)?],
-        ordinals => (ordinals.iter())
-            .map(|&o| Gpu::new(o))
-            .collect::<Result<_, _>>()?,
+    let mut ordinals = match cli.gpus.as_slice() {
+        [] => vec![Gpu::roomiest()?],
+        ordinals => ordinals.to_vec(),
     };
-    // The drafter loads first, so the backbone places its experts in the room it leaves.
+    // A card of the drafter's own is the last place for experts.
+    let own_card = cli.draft_card.filter(|_| cli.drafter.is_some());
+    ordinals.extend(own_card.filter(|card| !ordinals.contains(card)));
+    let gpus = (ordinals.iter())
+        .map(|&o| Gpu::new(o))
+        .collect::<Result<Vec<_>, _>>()?;
+    let settings = Settings {
+        profile: placing.as_ref(),
+        ram: Bytes::gib(cli.expert_ram),
+        ..Settings::default()
+    };
+    let places = Places::new(&gpus, settings)?;
+    // The drafter loads first, so the backbone places the experts of both in the room it leaves.
     let draft_gguf = cli.drafter.as_deref().map(Gguf::open).transpose()?;
-    // The drafter's card is the first GPU unless named; a GPU outside `--gpu` is the drafter's.
-    let shared = |ordinal: Ordinal| cli.gpus.iter().position(|o| *o == ordinal);
-    let own_card = match cli.draft_card {
-        Some(ordinal) if draft_gguf.is_some() && shared(ordinal).is_none() => {
-            Some(Gpu::new(ordinal)?)
-        }
-        _ => None,
-    };
-    let card = own_card
-        .as_ref()
-        .unwrap_or(&gpus[cli.draft_card.and_then(shared).unwrap_or(0)]);
+    let readers = Readers::default();
     let drafter = match &draft_gguf {
         Some(draft_gguf) => {
-            let vocab = vocabulary(&gguf);
-            let drafter = Drafter::load_on(draft_gguf, &config, vocab, placing.as_ref(), card)?;
+            let card = (gpus.iter()).find(|gpu| Some(gpu.ordinal()) == own_card);
+            let card = card.unwrap_or(&gpus[0]);
+            let (vocab, places) = (vocabulary(&gguf), Arc::clone(&places));
+            let drafter =
+                Drafter::load_among(draft_gguf, &config, vocab, readers, Some(card), places)?;
             println!("drafter on GPU {}", card.ordinal());
             Some(drafter)
         }
         None => None,
     };
-    let readers = Readers::default();
-    let mut model = Model::load(&gguf, config, &gpus, readers, PASS, placing.as_ref())?;
+    let model = Model::load_among(&gguf, config, readers, PASS, places)?;
     threads::keep_engine_core();
-    if let Some(followed) = &followed {
-        let mut traded = 0;
-        while let swapped @ 1.. = model.follow(followed) {
-            traded += swapped;
-        }
-        println!(
-            "traded {traded} experts toward {}",
-            cli.follow.as_deref().unwrap_or(Path::new("")).display()
-        );
-    }
     let answer = match fs::read(&cli.answer) {
         Ok(bytes) => from_bytes(&bytes).ok_or_else(|| BenchError::Answer(cli.answer.clone()))?,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {

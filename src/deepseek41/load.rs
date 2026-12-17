@@ -337,7 +337,7 @@ impl<'a> Loader<'a> {
                 normalize: sizes.normalize,
             },
         );
-        Ok(Moe::new(router, experts.collect(), Some(shared)))
+        Ok(Moe::new(router, &experts.collect::<Vec<_>>(), Some(shared)))
     }
 
     /// What a drafter's stages share around their blocks: they read the inputs of `targets` of the

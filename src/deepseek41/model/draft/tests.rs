@@ -1,17 +1,17 @@
 use super::decode::chances;
-use super::{Around, Card, Draft, DraftSettings, Drafter, Handed, Kind, hottest};
+use super::{Draft, DraftSettings, Drafter, Handed, Kind};
 use crate::deepseek41::config::{self, ConfigError};
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::model::Model;
-use crate::experts::ExpertId;
-use crate::experts::profile::Profile;
+use crate::experts::PlaceId;
+use crate::experts::places::{Places, Settings};
 use crate::gguf::Value;
-use crate::gpu::{Bytes, Gpu, GpuMatrix};
+use crate::gpu::{Bytes, Gpu, MATRIX_ALIGN};
 use crate::ops::sigmoid;
 use crate::payoff::Plan;
 use crate::tokens::{Position, TokenCount, TokenId};
-use crate::weights::Weights;
 use crate::weights::plan::Readers;
+use std::sync::Arc;
 
 /// The tiny model and its drafter.
 fn tiny<'a>(tiny: &'a Reference, draft: &'a Reference) -> (Model<'a>, Drafter<'a>) {
@@ -114,7 +114,7 @@ fn stages_draft_what_the_reference_drafts() {
     assert_eq!(bits(&prefilled), bits(&got[got.len() - prefilled.len()..]));
 }
 
-/// A drafter whose dense weights and some experts sit on a card drafts what it drafts in memory,
+/// A drafter whose dense weights and experts sit on a card drafts what it drafts in memory,
 /// its windows filled one position at a time or many at once.
 #[test]
 fn a_drafter_on_a_card_drafts_as_in_memory() {
@@ -122,20 +122,13 @@ fn a_drafter_on_a_card_drafts_as_in_memory() {
     let (tiny_model, draft_model) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
     let (model, in_memory) = tiny(&tiny_model, &draft_model);
     let config = tiny_model.config();
-    // Some of each stage's experts on the card, the others in memory.
-    let hot = vec![
-        vec![ExpertId(0), ExpertId(3)],
-        vec![ExpertId(1)],
-        vec![ExpertId(5), ExpertId(2)],
-    ];
-    let card = Card { gpu: &gpu, hot };
     let readers = Readers::default();
     let on_card = Drafter::load(
         draft_model.gguf(),
         &config,
         model.vocab(),
         readers,
-        Some(&card),
+        Some(&gpu),
     );
     let on_card = on_card.unwrap();
     let tokens = |drafts: &[Draft]| {
@@ -172,138 +165,55 @@ fn blocks_end_where_their_plan_stops_reading(drafter: &Drafter, model: &Model) {
     }
 }
 
-/// The copy of `weights` on `gpu`.
-fn on_gpu<'w>(weights: &'w Weights, gpu: &Gpu) -> &'w GpuMatrix {
-    weights.matrix_on(gpu).expect("weights on the card")
-}
-
-/// A drafter on a card holds the matrices it has there in one arena, which they fill back to back:
-/// each dense matrix in a range of its own, each hot expert's three in one range, as experts lie
-/// in the model's arena. One in memory has no arena.
-#[test]
-fn a_drafter_on_a_card_holds_its_matrices_there_in_one_arena() {
-    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
-    let (tiny_model, draft_model) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
-    let (model, in_memory) = tiny(&tiny_model, &draft_model);
-    assert!(in_memory.arena().is_none());
-    let hot = vec![
-        vec![ExpertId(0), ExpertId(3)],
-        vec![ExpertId(1)],
-        vec![ExpertId(2), ExpertId(5)],
-    ];
-    let card = Card {
-        gpu: &gpu,
-        hot: hot.clone(),
-    };
-    let (config, readers) = (tiny_model.config(), Readers::default());
-    let on_card = Drafter::load(
-        draft_model.gguf(),
-        &config,
-        model.vocab(),
-        readers,
-        Some(&card),
-    );
-    let mut on_card = on_card.unwrap();
-    let Drafter {
-        stages,
-        around,
-        arena,
-        ..
-    } = &mut on_card;
-    let arena = arena.as_ref().expect("an arena of the card's matrices");
-    let Around::DSpark(weights) = around else {
-        panic!("a DSpark drafter");
-    };
-    assert!(weights.markov_embed.in_memory().is_some());
-    let alone = |weights: &Weights| arena.range([on_gpu(weights, &gpu)]);
-    let mut ranges = vec![alone(&weights.main), alone(&weights.markov_head)];
-    for (block, hot) in stages.iter_mut().zip(&hot) {
-        assert_eq!(block.moe.on(&gpu).collect::<Vec<_>>(), *hot);
-        let (always, experts) = block.weights_mut();
-        ranges.extend(always.map(|weights| alone(weights)));
-        for (id, expert) in experts.enumerate() {
-            if hot.contains(&ExpertId(id)) {
-                ranges.push(arena.range(expert.map(|weights| on_gpu(weights, &gpu))));
-            } else {
-                assert!(expert.iter().all(|weights| weights.in_memory().is_some()));
-            }
-        }
-    }
-    let mut ranges: Vec<_> = (ranges.into_iter())
-        .map(|range| range.expect("matrices placed together in one range"))
-        .collect();
-    assert!(
-        ranges.len() > 5 + 2,
-        "dense matrices beside the five hot experts"
-    );
-    ranges.sort_unstable_by_key(|range| range.start);
-    let mut end = 0;
-    for range in ranges {
-        assert_eq!(range.start, end, "ranges back to back");
-        end = range.end;
-    }
-    assert_eq!(arena.holes().free(), Bytes(0));
-}
-
 /// A drafter on the GPU that runs the model's blocks drafts what it drafts in memory beside the
-/// model in memory, its experts run in the model's queue there.
+/// model in memory, its experts placed with the model's, some on the GPU and some in memory.
 #[test]
 fn a_drafter_beside_the_model_on_its_gpu_drafts_as_in_memory() {
     let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
     let (tiny_model, draft_model) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
     let (alone, in_memory) = tiny(&tiny_model, &draft_model);
     let config = tiny_model.config();
-    let (gpus, readers) = (std::slice::from_ref(&gpu), Readers::default());
-    let model = Model::load(
-        tiny_model.gguf(),
-        config.clone(),
-        gpus,
-        readers,
-        TokenCount(64),
-        None,
-    );
-    let model = model.unwrap();
-    // Some of each stage's experts on the GPU, the others in memory.
-    let hot = vec![
-        vec![ExpertId(0), ExpertId(3)],
-        vec![ExpertId(1)],
-        vec![ExpertId(5), ExpertId(2)],
-    ];
-    let card = Card { gpu: &gpu, hot };
-    let beside = Drafter::load(
-        draft_model.gguf(),
-        &config,
-        model.vocab(),
-        readers,
-        Some(&card),
-    );
-    let beside = beside.unwrap();
-    let want = drafts(&in_memory, &alone, 0, WHOLE);
-    let got = drafts(&beside, &model, 0, WHOLE);
-    let tokens = |drafts: &[Draft]| {
-        drafts
-            .iter()
-            .flat_map(|d| d.tokens.clone())
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(tokens(&got), tokens(&want));
-    let logits = |drafts: &[Draft]| drafts.iter().flat_map(Draft::logits).collect::<Vec<_>>();
-    assert_close(&logits(&got), &logits(&want), 4e-6, "logits");
-}
-
-/// Each stage keeps its hottest experts by the profile's rows after the backbone's layers, as many
-/// as take the share asked for of the stage's picks; a stage without picks keeps none.
-#[test]
-fn each_stage_keeps_the_hottest_experts_that_take_the_share_asked_for() {
-    // One backbone layer, then two of three stages' rows, of five experts.
-    let counts: [u32; 15] = [9, 9, 9, 9, 9, 2, 8, 0, 4, 2, 0, 0, 0, 0, 0];
-    let bytes: Vec<u8> = counts.iter().flat_map(|c| c.to_le_bytes()).collect();
-    let profile = Profile::from_bytes(&bytes, 5).unwrap();
-    let ids = |ids: &[usize]| ids.iter().copied().map(ExpertId).collect::<Vec<_>>();
-    let kept = |share| hottest(&profile, 1, 3, 5, share);
-    assert_eq!(kept(0.5), [ids(&[1]), ids(&[]), ids(&[])]);
-    assert_eq!(kept(0.75), [ids(&[1, 3]), ids(&[]), ids(&[])]);
-    assert_eq!(kept(1.0), [ids(&[1, 3, 0, 4]), ids(&[]), ids(&[])]);
+    // Without a profile the GPU takes the last rows first, the stages' after the model's layers.
+    let expert = 3 * (config.dim * config.moe.hidden * 2).next_multiple_of(MATRIX_ALIGN);
+    for count in [8, 40] {
+        let settings = Settings {
+            card: Bytes(count * expert + expert / 2),
+            ..Settings::default()
+        };
+        let (places, readers) = (Places::new([&gpu], settings).unwrap(), Readers::default());
+        let beside = Drafter::load_among(
+            draft_model.gguf(),
+            &config,
+            alone.vocab(),
+            readers,
+            None,
+            Arc::clone(&places),
+        );
+        let beside = beside.unwrap();
+        let pass = TokenCount(64);
+        let model = Model::load_among(tiny_model.gguf(), config.clone(), readers, pass, places);
+        let model = model.unwrap();
+        let places = model.places().places();
+        let on_gpu = |row: &[PlaceId]| row.iter().filter(|place| place.0 == 0).count();
+        let held: Vec<usize> = places.iter().map(|row| on_gpu(row)).collect();
+        assert_eq!(held.iter().sum::<usize>(), count, "{held:?}");
+        assert_eq!(
+            held.last(),
+            places.last().map(Vec::len).as_ref(),
+            "{held:?}"
+        );
+        let want = drafts(&in_memory, &alone, 0, WHOLE);
+        let got = drafts(&beside, &model, 0, WHOLE);
+        let tokens = |drafts: &[Draft]| {
+            drafts
+                .iter()
+                .flat_map(|d| d.tokens.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(tokens(&got), tokens(&want));
+        let logits = |drafts: &[Draft]| drafts.iter().flat_map(Draft::logits).collect::<Vec<_>>();
+        assert_close(&logits(&got), &logits(&want), 4e-6, "logits");
+    }
 }
 
 /// A file of kind `dfly2` holds stages that each attend over the keys a target layer of the

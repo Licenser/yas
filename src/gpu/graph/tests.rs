@@ -1,8 +1,10 @@
+use crate::gguf::GgmlType;
 use crate::gpu::{
-    Buffer, Bytes, Gpu, GpuError, Graph, INLINE_FILLED, INLINE_PIECE, int8_row_bytes,
+    Buffer, Bytes, CopyMemory, Gpu, GpuError, Graph, INLINE_FILLED, INLINE_PIECE, Slot,
+    int8_row_bytes,
 };
-use cudarc::driver::DevicePtr;
-use cudarc::driver::sys;
+use crate::matrix::Matrix;
+use cudarc::driver::{DevicePtr, sys};
 use proptest::prelude::*;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -245,7 +247,7 @@ fn synced_work_is_not_captured() {
     gpu.capture(&mut graph, || Ok(())).unwrap();
 }
 
-/// Another GPU on the same device opens, hands memory back and compacts an arena while a capture
+/// Another GPU on the same device opens, hands memory back and copies into a slot while a capture
 /// runs, and the capture still gives its work at its launch.
 #[test]
 fn another_gpus_work_leaves_a_capture_whole() {
@@ -260,8 +262,13 @@ fn another_gpus_work_leaves_a_capture_whole() {
             scope.spawn(|| {
                 let other = Gpu::new(ordinal).expect("opened");
                 other.hand_back().expect("handed back");
-                let mut arena = other.arena(Bytes(256)).unwrap();
-                arena.compact(&other, []).expect("compacted");
+                let memory = CopyMemory::new(&other, 256).expect("memory");
+                let [slot]: [Slot; 1] = memory.slots([Bytes(256)]).try_into().unwrap();
+                let values = [0; 256];
+                let matrix = Matrix::new(GgmlType::F32, &[16, 4], &values).unwrap();
+                // SAFETY: `values` outlives the copy, done below.
+                unsafe { slot.fill(&other, &[matrix]) }.expect("copied");
+                other.synchronize().expect("done");
             });
         });
         let values = gpu.upload(&[1.0_f32; 64])?;

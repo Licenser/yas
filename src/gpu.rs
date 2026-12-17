@@ -1,7 +1,7 @@
 //! A GPU: its device, the stream its work is queued on in order, and the kernels of `kernels/`.
 
 #[cfg(test)]
-mod fixture;
+pub(crate) mod fixture;
 #[cfg(test)]
 mod tests;
 
@@ -802,7 +802,8 @@ pub(crate) struct MatrixTable {
     /// Bytes of each matrix.
     bytes: usize,
     /// The memory the addresses point into, held as long as the table.
-    held: Vec<Arc<CudaSlice<u8>>>,
+    _held: Vec<Arc<CudaSlice<u8>>>,
+    _gap: Option<Arc<Buffer<u8>>>,
 }
 
 impl MatrixTable {
@@ -816,7 +817,7 @@ impl fmt::Debug for MatrixTable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MatrixTable")
             .field("kind", &self.kind)
-            .field("matrices", &self.held.len())
+            .field("matrices", &self.addresses.len())
             .finish_non_exhaustive()
     }
 }
@@ -1648,7 +1649,8 @@ impl Gpu {
     }
 
     /// The table of `matrices`, of one type and shape that the GPU multiplies a single token with in
-    /// int8, for [`Gpu::picked_int8_products`] to pick among on the GPU.
+    /// int8, for [`Gpu::picked_int8_products`] to pick among on the GPU. `gap`, zeros at least as many
+    /// as a matrix's bytes, stands for each that is none: its products are zeros.
     ///
     /// # Errors
     ///
@@ -1656,17 +1658,30 @@ impl Gpu {
     ///
     /// # Panics
     ///
-    /// When `matrices` is empty, or not of one such type and shape.
-    pub(crate) fn matrix_table(&self, matrices: &[&GpuMatrix]) -> Result<MatrixTable, GpuError> {
-        let first = matrices.first().expect("a matrix for the table");
+    /// When every one of `matrices` is none, they are not of one such type and shape, or `gap` is
+    /// missing or short where one is none.
+    pub(crate) fn matrix_table(
+        &self,
+        matrices: &[Option<&GpuMatrix>],
+        gap: Option<&Arc<Buffer<u8>>>,
+    ) -> Result<MatrixTable, GpuError> {
+        let there = || matrices.iter().copied().flatten();
+        let first = there().next().expect("a matrix for the table");
         let alike =
-            |m: &&GpuMatrix| (m.kind, m.rows, m.cols) == (first.kind, first.rows, first.cols);
+            |m: &GpuMatrix| (m.kind, m.rows, m.cols) == (first.kind, first.rows, first.cols);
         assert!(
-            self.int8_for(first.kind, first.cols()).is_some() && matrices.iter().all(alike),
+            self.int8_for(first.kind, first.cols()).is_some() && there().all(alike),
             "int8 matrices of one type and shape"
         );
         let addresses: Vec<u64> = (matrices.iter())
-            .map(|matrix| matrix.memory.device_ptr(&self.stream).0 + matrix.at.start as u64)
+            .map(|matrix| {
+                if let Some(matrix) = matrix {
+                    return matrix.memory.device_ptr(&self.stream).0 + matrix.at.start as u64;
+                }
+                let gap = gap.expect("zeros for the gaps");
+                assert!(gap.len() >= first.at.len(), "zeros for a whole matrix");
+                gap.device_ptr(&self.stream).0
+            })
             .collect();
         Ok(MatrixTable {
             addresses: self.upload(&addresses)?,
@@ -1674,7 +1689,8 @@ impl Gpu {
             rows: first.rows,
             cols: first.cols,
             bytes: first.at.len(),
-            held: matrices.iter().map(|m| Arc::clone(&m.memory)).collect(),
+            _held: there().map(|m| Arc::clone(&m.memory)).collect(),
+            _gap: gap.cloned(),
         })
     }
 
@@ -1830,7 +1846,11 @@ impl Gpu {
     }
 
     /// [`Gpu::grouped`] over the tokens' floats, each matrix in the launches it takes alone.
-    fn each_product(
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub(crate) fn each_product(
         &self,
         matrices: &[&GpuMatrix],
         spans: &[(usize, usize)],
@@ -1875,7 +1895,12 @@ impl Gpu {
 
     /// Whether `matrix` multiplies `tokens` tokens from their int8 rows.
     pub(crate) fn takes_int8(&self, matrix: &GpuMatrix, tokens: usize) -> bool {
-        let (kind, cols) = (matrix.kind, matrix.cols());
+        self.reads_int8(matrix.kind, matrix.cols(), tokens)
+    }
+
+    /// Whether a matrix of `kind` with `cols` columns multiplies `tokens` tokens from their int8
+    /// rows.
+    pub(crate) fn reads_int8(&self, kind: WeightType, cols: usize, tokens: usize) -> bool {
         self.decode_half_for(kind, tokens, cols).is_none() && self.int8_for(kind, cols).is_some()
     }
 
@@ -2980,7 +3005,7 @@ impl Gpu {
     /// # Safety
     ///
     /// While the guard lives, work reads a copy only once a [`Marker`] after it is reached, and the
-    /// queue of copies writes only by [`Gpu::copy_over`].
+    /// queue of copies writes only by [`Slot::fill`].
     ///
     /// # Panics
     ///

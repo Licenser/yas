@@ -1,0 +1,241 @@
+//! Layers of experts for the tests, and places to run them in.
+
+use super::placement::Seat;
+use super::places::{Blocks, Places, Settings};
+use super::{Copies, Expert, ExpertId, Moe, Picking, Router};
+use crate::gguf::fixture::{Spec, model, spec};
+use crate::gguf::{GgmlType, Gguf};
+use crate::gpu::fixture::own_of_each_architecture;
+use crate::gpu::{Bytes, Gpu, Tokens};
+use crate::matrix::{Matrix, Resident};
+use crate::quant::fixture::drawn_within;
+use crate::rows::Score;
+use crate::weights::Weights;
+use crate::weights::plan::{Plan, Readers};
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
+use std::sync::{Arc, LazyLock};
+
+/// How many experts a drawn layer picks among.
+pub(super) const EXPERTS: usize = 8;
+
+/// The width of a drawn expert's gate and up.
+const HIDDEN: usize = 256;
+
+/// On the card `c` alone.
+pub(super) fn on(c: usize) -> Seat {
+    Seat {
+        card: Some(c),
+        memory: false,
+    }
+}
+
+/// On the card `c`, and in memory too.
+pub(super) fn both(c: usize) -> Seat {
+    Seat {
+        card: Some(c),
+        memory: true,
+    }
+}
+
+/// In memory alone.
+pub(super) const MEMORY: Seat = Seat {
+    card: None,
+    memory: true,
+};
+
+/// For each architecture the machine has, two places on GPUs of it, whose memory the tests of experts
+/// alone lend.
+pub(super) fn cards() -> impl Iterator<Item = [&'static Gpu; 2]> {
+    static CARDS: LazyLock<[Vec<Gpu>; 2]> =
+        LazyLock::new(|| [(); 2].map(|()| own_of_each_architecture()));
+    let [firsts, seconds] = &*CARDS;
+    firsts.iter().zip(seconds).map(|(a, b)| [a, b])
+}
+
+/// The file of a layer of [`EXPERTS`] experts and a shared one, `dim` wide, drawn from `seed` small
+/// enough for a few layers' sums: expert `e`'s gate, up and down of the types `kinds(e)` gives, the
+/// shared expert's those of `kinds(EXPERTS)`, each tensor passed through `map`.
+pub(super) fn drawn_as(
+    seed: u64,
+    dim: usize,
+    kinds: impl Fn(usize) -> [GgmlType; 3],
+    map: fn(&Spec) -> Spec,
+) -> &'static Gguf {
+    let mut rng = StdRng::seed_from_u64(seed);
+    let scores = (0..EXPERTS * dim).flat_map(|_| rng.random_range(-0.1_f32..0.1).to_le_bytes());
+    let dims = [dim as u64, EXPERTS as u64];
+    let mut tensors = vec![spec("router", GgmlType::F32, &dims, scores.collect())];
+    for e in 0..=EXPERTS {
+        let shapes = [(HIDDEN, dim), (HIDDEN, dim), (dim, HIDDEN)];
+        for (m, (kind, (rows, cols))) in kinds(e).into_iter().zip(shapes).enumerate() {
+            let bytes = drawn_within(0.01, kind, rows, cols, &mut rng);
+            let dims = [cols as u64, rows as u64];
+            tensors.push(map(&spec(&format!("{e}.{m}"), kind, &dims, bytes)));
+        }
+    }
+    Box::leak(Box::new(model(&[], &tensors)))
+}
+
+/// [`drawn_as`] with the tensors as they are.
+pub(super) fn drawn(
+    seed: u64,
+    dim: usize,
+    kinds: impl Fn(usize) -> [GgmlType; 3],
+) -> &'static Gguf {
+    drawn_as(seed, dim, kinds, Spec::clone)
+}
+
+/// The matrix `tensor` holds, decoded to an `F32` one.
+pub(super) fn decoded(tensor: &Spec) -> Spec {
+    let matrix = Matrix::new(tensor.kind, &tensor.dims, &tensor.data).unwrap();
+    let mut row = vec![0.0; matrix.cols()];
+    let mut data = Vec::with_capacity(matrix.rows() * matrix.cols() * 4);
+    for r in 0..matrix.rows() {
+        matrix.row(r, &mut row);
+        data.extend(row.iter().flat_map(|v| v.to_le_bytes()));
+    }
+    spec(&tensor.name, GgmlType::F32, &tensor.dims, data)
+}
+
+/// The layer in `gguf`, its matrices still there: a token goes to `used` experts, whose activations
+/// are clamped to `limit`.
+pub(super) fn layer_in(gguf: &Gguf, used: usize, limit: f32) -> Moe<'_> {
+    let weights = |name: &str| {
+        let tensor = gguf.tensor(name).unwrap();
+        Weights::Mapped(Matrix::new(tensor.kind, tensor.shape.dims(), tensor.bytes).unwrap())
+    };
+    let picking = Picking {
+        score: Score::SqrtSoftplus,
+        used,
+        scale: 1.5,
+        normalize: true,
+    };
+    let router = Router::new(weights("router"), vec![0.0; EXPERTS], picking);
+    let expert = |e: usize| {
+        let [gate, up, down] = [0, 1, 2].map(|m| weights(&format!("{e}.{m}")));
+        Expert::new(gate, up, down, limit)
+    };
+    let experts: Vec<Expert> = (0..EXPERTS).map(expert).collect();
+    Moe::new(router, &experts, Some(expert(EXPERTS)))
+}
+
+/// Copies on `gpu` of the experts of `moe` that `there` names.
+pub(super) fn copies_on<'a>(
+    moe: &Moe<'a>,
+    gpu: &'a Gpu,
+    there: impl Fn(usize) -> bool,
+) -> Copies<'a> {
+    let mut copies = Copies::none(moe.routed.count());
+    for id in (0..moe.routed.count())
+        .filter(|&id| there(id))
+        .map(ExpertId)
+    {
+        let matrices = moe.routed.file(id).map(|matrix| gpu.matrix(&matrix));
+        let [gate, up, down] = matrices.map(|matrix| Weights::Gpu(gpu, matrix.unwrap()));
+        copies.put(id, Expert::new(gate, up, down, moe.routed.limit(id)));
+    }
+    copies
+}
+
+/// Reads the matrices of `moe` that every token needs onto `gpu`, or into memory without one.
+pub(super) fn read_dense<'a>(moe: &mut Moe<'a>, gpu: Option<&'a Gpu>) {
+    for weights in moe.weights_mut() {
+        let matrix = weights.mapped().unwrap();
+        *weights = match gpu {
+            Some(gpu) => Weights::Gpu(gpu, gpu.matrix(&matrix).unwrap()),
+            None => Weights::Host(Resident::copy(matrix)),
+        };
+    }
+}
+
+/// Waits until `gpu` has done the copies queued so far.
+pub(super) fn wait_for_copies(gpu: &Gpu) {
+    gpu.wait_for_copies().unwrap();
+    gpu.download(&gpu.upload(&[0.0_f32]).unwrap()).unwrap();
+}
+
+/// A layer and the places its experts lie in.
+pub(super) struct Laid<'a> {
+    pub(super) places: Arc<Places<'a>>,
+    pub(super) moe: Moe<'a>,
+    gpu: Option<&'a Gpu>,
+}
+
+impl<'a> Laid<'a> {
+    /// The layer `moe` of `gguf` on the first of `cards`, or on the host without one, its experts
+    /// where `seat` says.
+    pub(super) fn new(
+        gguf: &'a Gguf,
+        mut moe: Moe<'a>,
+        cards: impl IntoIterator<Item = &'a Gpu>,
+        settings: Settings,
+        seat: impl Fn(usize) -> Seat,
+    ) -> Self {
+        let places = Places::new(cards, settings).unwrap();
+        let gpu = places.first();
+        places.join(gguf, 0, &mut moe);
+        read_dense(&mut moe, gpu);
+        places.lay(gguf, |(_, ExpertId(id))| seat(id));
+        Self { places, moe, gpu }
+    }
+
+    /// The layer `moe` of `gguf` as a model of passes of up to `pass` tokens loads it.
+    pub(super) fn placed(
+        gguf: &'a Gguf,
+        mut moe: Moe<'a>,
+        cards: impl IntoIterator<Item = &'a Gpu>,
+        settings: Settings,
+        pass: usize,
+    ) -> Self {
+        let places = Places::new(cards, settings).unwrap();
+        let gpu = places.first();
+        places.join(gguf, 0, &mut moe);
+        read_dense(&mut moe, gpu);
+        let blocks = gpu.map(|gpu| Blocks {
+            gpu,
+            pass,
+            room: Bytes(0),
+            unused: Bytes(0),
+        });
+        let mut plan = Plan::new(gguf);
+        let placing = places.place(gguf, &mut plan, blocks).unwrap();
+        let readers = Readers::default();
+        let mut read = plan.read(readers).unwrap();
+        places.settle(placing, &mut read, readers).unwrap();
+        Self { places, moe, gpu }
+    }
+
+    /// The layer's outputs for the tokens of `x`, run as one pass.
+    pub(super) fn run(&self, x: &[f32]) -> Vec<f32> {
+        let tokens = x.len() / self.moe.width();
+        let mut held = self.places.pass(self.gpu, 0..1, tokens, None).unwrap();
+        let mut out = vec![0.0; x.len()];
+        held.copy_ahead(&self.moe, tokens).unwrap();
+        held.apply(&self.moe, x, &mut out).unwrap();
+        held.end().unwrap();
+        out
+    }
+
+    /// As [`Laid::run`] for a few tokens whose experts the GPU picks by itself: the picks' outputs, a
+    /// row each, when it can, and the experts they name.
+    pub(super) fn picked(&self, x: &[f32]) -> Option<(Vec<u32>, Vec<f32>)> {
+        let gpu = self.gpu.unwrap();
+        let tokens = x.len() / self.moe.width();
+        let mut held = self.places.pass(Some(gpu), 0..1, tokens, None).unwrap();
+        held.ready([&self.moe]).unwrap();
+        if !held.picks_here(&self.moe, tokens) {
+            return None;
+        }
+        let x = gpu.upload(x).unwrap();
+        let kernels = crate::rows::RowKernels::new(gpu).unwrap();
+        let (ids, weights) = self.moe.router().pick_on_gpu(&kernels, &x).unwrap();
+        let picking = (held.start_picks(&self.moe, Tokens::Floats(&x), (&ids, &weights))).unwrap();
+        let products = held.finish_picks(&self.moe, picking, tokens).unwrap();
+        held.end().unwrap();
+        Some((
+            gpu.download(&ids).unwrap(),
+            gpu.download(&products).unwrap(),
+        ))
+    }
+}

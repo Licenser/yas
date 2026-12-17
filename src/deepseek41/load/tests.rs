@@ -542,15 +542,15 @@ proptest! {
     }
 }
 
-/// The model places every weight it multiplies once all are loaded.
+/// The model places every weight it multiplies once all are loaded, and its experts with those of
+/// other networks.
 #[test]
 fn the_loader_leaves_every_multiplied_weight_in_the_file() {
     let tiny = Reference::open("tiny.gguf");
     let config = tiny.config();
-    let experts = config.moe.experts;
     let loader = Loader::new(tiny.gguf(), config);
     let moe = format!("{:?}", loader.moe(0).unwrap());
-    assert_eq!(placed(&moe), (0, 0, 4 + 3 * experts), "{moe}");
+    assert_eq!(placed(&moe), (0, 0, 4), "{moe}");
     let attention = format!("{:?}", loader.attention(2).unwrap());
     let (gpu, host, mapped) = placed(&attention);
     assert!((gpu, host) == (0, 0) && mapped > 0, "{attention}");

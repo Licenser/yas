@@ -221,7 +221,7 @@ pub enum Refusal {
     Full = 0,
     /// Every copy of its sizes on the GPU is as hot.
     Hotter = 1,
-    /// A colder copy is there, and memory does not hold its expert yet.
+    /// A colder copy is there, and memory lacks its expert or the one that missed.
     Alone = 2,
 }
 

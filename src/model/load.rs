@@ -10,10 +10,11 @@ use crate::deepseek41::model::draft::{DraftSettings, Drafter, vocabulary};
 use crate::deepseek41::model::{PASS, gpu_context};
 use crate::drafting::Breaker;
 use crate::engine::{Holding, Learned, LearnedError};
-use crate::experts::ExpertBonus;
+use crate::experts::PlaceId;
+use crate::experts::places::{Places, Settings};
 use crate::experts::profile::{Profile, ProfileError};
 use crate::gguf::{Absent, Gguf, GgufError, Metadata, MetadataError};
-use crate::gpu::{Bytes, Gpu, GpuError};
+use crate::gpu::{Gpu, GpuError};
 use crate::payoff::Rule;
 use crate::progress::LoadProgress;
 use crate::qwen4;
@@ -105,17 +106,13 @@ struct Routed {
     experts: usize,
 }
 
-/// What a model loads with: everything asked of it that its own code acts on.
+/// The networks that draft for a model.
 #[derive(Clone, Copy)]
-struct Settings<'a, 'p> {
-    cards: &'a [Gpu],
+struct Drafting<'a> {
     /// The file of a drafter beside the model, and its card.
     drafter: Option<(&'a Gguf, &'a Gpu)>,
     /// Whether the model decodes with the drafts of a network in its own file.
-    own_drafts: bool,
-    profile: Option<&'p Profile>,
-    ram: Bytes,
-    bonus: Option<ExpertBonus>,
+    own: bool,
 }
 
 impl Architecture {
@@ -131,23 +128,14 @@ impl Architecture {
         read(metadata).map_err(LoadError::Config)
     }
 
-    /// What the model can do of what is `asked`, with the drafter in `drafter`, if any.
-    fn answers(&self, asked: &Asked, drafter: Option<&Gguf>) -> Result<Answers, LoadError> {
+    /// What the model can do of what may be asked of it, with the drafter in `drafter`, if any.
+    fn answers(&self, drafter: Option<&Gguf>) -> Result<Answers, LoadError> {
         Ok(match self {
             Self::DeepSeek(config) => {
                 drafter
                     .map(|gguf| drafter_settings(gguf, config))
                     .transpose()?;
                 Answers {
-                    more_cards: Answer::Acts,
-                    expert_profile: Answer::Acts,
-                    learned_profile: Answer::Acts,
-                    expert_ram: if asked.places_by_profile() {
-                        Answer::Acts
-                    } else {
-                        Answer::Cannot("no expert profile tells which experts make way")
-                    },
-                    expert_bonus: Answer::Acts,
                     drafter: Answer::Acts,
                     draft_card: Answer::Acts,
                     drafter_out: Answer::Acts,
@@ -160,13 +148,6 @@ impl Architecture {
                     None => Answer::Cannot("the model has no next-token layer to draft with"),
                 };
                 Answers {
-                    more_cards: Answer::Cannot("this model runs on one GPU and the CPU"),
-                    expert_profile: Answer::Acts,
-                    learned_profile: Answer::Partly("this model's experts move at the next start"),
-                    expert_ram: Answer::Cannot(
-                        "this model's experts stay where the start puts them",
-                    ),
-                    expert_bonus: Answer::Cannot("this model's picks are not steered"),
                     drafter: next,
                     draft_card: Answer::Cannot("the next-token layer runs on the model's GPU"),
                     drafter_out: next,
@@ -219,47 +200,37 @@ impl Architecture {
         }
     }
 
-    /// Loads the model in `gguf` and the drafter beside it with `settings`; gives the most tokens a
-    /// conversation holds beside the weights too.
+    /// Loads the model in `gguf` and what is `drafting` for it, the experts of both among `places`;
+    /// gives the most tokens a conversation holds beside the weights too.
     fn load<'a>(
         &self,
         gguf: &'a Gguf,
-        settings: Settings<'a, '_>,
+        drafting: Drafting<'a>,
+        places: Arc<Places<'a>>,
     ) -> Result<(Model<'a>, Option<Drafter<'a>>, TokenCount), LoadError> {
         match self {
             Self::DeepSeek(config) => {
-                let Settings {
-                    cards,
-                    drafter,
-                    own_drafts: _,
-                    profile,
-                    ram,
-                    bonus,
-                } = settings;
-                // The drafter loads first, so the model places its experts in the room it leaves.
+                let readers = Readers::default();
+                // The drafter loads first, so the model places the experts of both in the room it
+                // leaves.
                 let draft = |(file, card)| {
-                    Drafter::load_on(file, config, vocabulary(gguf), profile, card)
+                    let (vocab, places) = (vocabulary(gguf), Arc::clone(&places));
+                    Drafter::load_among(file, config, vocab, readers, Some(card), places)
                         .map_err(|err| LoadError::weights("drafter", file, err))
                 };
-                let drafter = drafter.map(draft).transpose()?;
-                let (config, readers) = (config.clone(), Readers::default());
-                let model = deepseek41::model::Model::load_following(
-                    gguf, config, cards, readers, PASS, profile, ram,
+                let drafter = drafting.drafter.map(draft).transpose()?;
+                let model = deepseek41::model::Model::load_among(
+                    gguf,
+                    config.clone(),
+                    readers,
+                    PASS,
+                    places,
                 );
-                let mut model = model.map_err(|err| LoadError::weights("model", gguf, err))?;
-                model.steer(bonus);
+                let model = model.map_err(|err| LoadError::weights("model", gguf, err))?;
                 Ok((Model::DeepSeek(Box::new(model)), drafter, self.context()))
             }
             Self::Qwen4(_) => {
-                let Settings {
-                    cards,
-                    drafter: _,
-                    own_drafts,
-                    profile,
-                    ram: _,
-                    bonus: _,
-                } = settings;
-                let model = qwen4::model::Model::load(gguf, &cards[0], own_drafts, profile)
+                let model = qwen4::model::Model::load_among(gguf, drafting.own, places)
                     .map_err(|err| LoadError::weights("model", gguf, err))?;
                 let context = self.context().min(model.context());
                 Ok((Model::Qwen4(Box::new(model)), None, context))
@@ -291,13 +262,9 @@ pub struct Opened {
     asked: Asked,
 }
 
-/// The GPUs a model loads onto.
-pub struct Cards {
-    /// The model's, the first running the blocks.
-    pub model: Vec<Gpu>,
-    /// The drafter's, where it has one of its own.
-    drafter: Option<Gpu>,
-}
+/// The GPUs a model loads onto: its own, the first running the blocks, then the drafter's, where it
+/// has one that is not among them.
+pub struct Cards(pub Vec<Gpu>);
 
 /// A loaded model, and what the engine serves it with.
 pub struct Loaded<'a> {
@@ -338,7 +305,7 @@ impl Opened {
             }
             _ => None,
         };
-        let answers = architecture.answers(&asked, drafter.as_ref())?;
+        let answers = architecture.answers(drafter.as_ref())?;
         let (mut asked, notes) = asked.within(answers);
         for note in notes {
             tracing::warn!("{note}");
@@ -391,14 +358,13 @@ impl Opened {
     ///
     /// [`LoadError::Gpu`] when one cannot be opened.
     pub fn cards(&self) -> Result<Cards, LoadError> {
-        let model = (self.asked.cards.iter().copied())
-            .map(Gpu::new)
-            .collect::<Result<Vec<_>, _>>()?;
         let own = (self.asked.drafts.as_ref())
             .and_then(|drafts| drafts.card)
             .filter(|ordinal| !self.asked.cards.contains(ordinal));
-        let drafter = own.map(Gpu::new).transpose()?;
-        Ok(Cards { model, drafter })
+        let cards = (self.asked.cards.iter().copied().chain(own))
+            .map(Gpu::new)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Cards(cards))
     }
 
     /// Loads the model onto `cards`.
@@ -407,24 +373,25 @@ impl Opened {
     ///
     /// [`LoadError::Weights`] when its weights are not what its settings say, or cannot be read or
     /// placed.
-    pub fn load<'a>(&'a self, cards: &'a Cards) -> Result<Loaded<'a>, LoadError> {
+    pub fn load<'a>(&'a self, Cards(cards): &'a Cards) -> Result<Loaded<'a>, LoadError> {
         let named = self.asked.drafts.as_ref().and_then(|drafts| drafts.card);
-        let shared = (cards.model.iter()).find(|card| Some(card.ordinal()) == named);
-        let card = (cards.drafter.as_ref())
-            .or(shared)
-            .unwrap_or(&cards.model[0]);
+        let card = (cards.iter()).find(|card| Some(card.ordinal()) == named);
+        let card = card.unwrap_or(&cards[0]);
         if self.drafter.is_some() {
             tracing::info!("drafting on GPU {}", card.ordinal());
         }
-        let settings = Settings {
-            cards: &cards.model,
+        let drafting = Drafting {
             drafter: self.drafter.as_ref().map(|gguf| (gguf, card)),
-            own_drafts: self.reads.is_some() && self.drafter.is_none(),
-            profile: self.profile.as_ref(),
-            ram: self.asked.expert_ram.unwrap_or(Bytes(0)),
-            bonus: self.asked.expert_bonus,
+            own: self.reads.is_some() && self.drafter.is_none(),
         };
-        let (model, drafter, context) = self.architecture.load(&self.gguf, settings)?;
+        let settings = Settings {
+            profile: self.profile.as_ref(),
+            ram: self.asked.expert_ram,
+            bonus: self.asked.expert_bonus,
+            ..Settings::default()
+        };
+        let places = Places::new(cards, settings)?;
+        let (model, drafter, context) = self.architecture.load(&self.gguf, drafting, places)?;
         self.tell_unused(&model);
         let holding = Holding {
             context,
@@ -450,7 +417,9 @@ impl Opened {
                 tracing::warn!("--tables {path} does nothing: the model reads no tensor of it");
             }
         }
-        if self.asked.learned_profile.is_some() && model.picked().is_empty() {
+        let places = model.places().places();
+        let first = places.iter().flatten().all(|place| *place == PlaceId(0));
+        if self.asked.learned_profile.is_some() && first {
             tracing::warn!("--learned-profile does nothing: every expert is on the GPU");
         }
     }

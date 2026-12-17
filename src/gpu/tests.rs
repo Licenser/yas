@@ -641,7 +641,7 @@ proptest! {
         let n = picks.len();
         let tokens: Vec<f32> = (0..n * cols).map(|_| rng.random_range(-1.0..1.0)).collect();
         let rounded = gpu.rounded_to_int8(&gpu.upload(&tokens).unwrap(), cols).unwrap();
-        let table = gpu.matrix_table(&on).unwrap();
+        let table = gpu.matrix_table(&on.iter().copied().map(Some).collect::<Vec<_>>(), None).unwrap();
         let ids: Vec<u32> = picks.iter().map(|&p| u32::try_from(p).unwrap()).collect();
         let mut got = gpu.zeros(runs * n * rows).unwrap();
         let stride = int8_row_bytes(cols);

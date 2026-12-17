@@ -111,7 +111,7 @@ impl Region {
         let lengths: Vec<usize> = shapes.iter().map(length).collect();
         let total = lengths.iter().sum();
         probes::read_in_start(shapes.len(), total);
-        let memory = blank(total)?;
+        let memory = MmapMut::map_anon(total.max(1))?;
         let (mut layouts, mut starts, mut at) = (Vec::new(), Vec::new(), 0);
         for (&(kind, rows, cols), length) in shapes.iter().zip(lengths) {
             let dims = [cols as u64, rows as u64];
