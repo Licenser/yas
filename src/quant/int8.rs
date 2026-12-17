@@ -1,7 +1,7 @@
 //! Products of quantized rows with activations quantized to 8 bits, summed in integers.
 
 use super::grids::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KVALUES_IQ4NL};
-use super::{MXFP4_LEVELS, WeightType, e8m0_half, u16_at};
+use super::{MXFP4_LEVELS, Minimums, WeightType, e8m0_half, u16_at};
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
@@ -15,7 +15,7 @@ pub const BLOCK: usize = 256;
 pub struct Q8Token {
     values: Vec<i8>,
     scales: Vec<f32>,
-    /// The sum of each [`SUB`] values, for types whose weights are stored above a minimum.
+    /// The sum of the values above each minimum of the type they multiply.
     sums: Vec<i16>,
 }
 
@@ -43,13 +43,18 @@ impl Q8Token {
     #[must_use]
     pub fn of(kind: WeightType, x: &[f32]) -> Self {
         let mut token = Self::new(x);
-        if kind.has_minimums() {
-            let (subs, _) = token.values.as_chunks::<SUB>();
-            let sum = |values: &[i8; SUB]| values.iter().map(|&v| i16::from(v)).sum();
-            token.sums = subs.iter().map(sum).collect();
+        match kind.minimums() {
+            Minimums::None => {}
+            Minimums::Of32 => token.sums = sums::<32>(&token.values),
         }
         token
     }
+}
+
+/// The sum of each `N` of `values`.
+fn sums<const N: usize>(values: &[i8]) -> Vec<i16> {
+    let sum = |values: &[i8; N]| values.iter().map(|&v| i16::from(v)).sum();
+    values.as_chunks::<N>().0.iter().map(sum).collect()
 }
 
 /// [`Q8Token::new`], inlined where it is compiled for the CPU's vector units.
@@ -905,8 +910,8 @@ fn scales_and_minimums(q: [u8; 12]) -> [[u8; 8]; 2] {
     [eight(word(0), word(8)), eight(word(4), word(8) >> 4)]
 }
 
-/// Takes from each of `out` a token's product with the row's minimums, which `packed` gives per
-/// block as the f16 unit and the bytes of [`scales_and_minimums`].
+/// Takes from each of `out` a token's product with the row's minimums, `N` to a block, which
+/// `minimums` gives with their f16 unit.
 ///
 /// # Safety
 ///
@@ -916,20 +921,19 @@ fn scales_and_minimums(q: [u8; 12]) -> [[u8; 8]; 2] {
     reason = "takes on the vector units of its caller"
 )]
 #[inline(always)]
-unsafe fn less_minimums<S: Simd, const B: usize>(
+unsafe fn less_minimums<S: Simd, const B: usize, const N: usize>(
     row: &[u8],
     tokens: &[Q8Token],
     out: &mut [f32],
-    packed: impl Fn(&[u8; B]) -> (u16, [u8; 12]),
+    minimums: impl Fn(&[u8; B]) -> (u16, [u8; N]),
 ) {
     let (blocks, _) = row.as_chunks::<B>();
     for (b, block) in blocks.iter().enumerate() {
-        let (unit, packed) = packed(block);
-        let [_, minimums] = scales_and_minimums(packed);
+        let (unit, minimums) = minimums(block);
         // SAFETY: the CPU has `S`'s instruction set.
         let unit = unsafe { S::half(unit) };
         for (out, token) in out.iter_mut().zip(tokens) {
-            let sums = &token.sums.as_chunks::<{ BLOCK / SUB }>().0[b];
+            let sums = &token.sums.as_chunks::<N>().0[b];
             let total: i32 = (minimums.iter().zip(sums))
                 .map(|(&m, &sum)| i32::from(m) * i32::from(sum))
                 .sum();
@@ -951,6 +955,10 @@ unsafe fn less_minimums<S: Simd, const B: usize>(
 #[inline(always)]
 unsafe fn q4_k<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     let packed = |block: &[u8; 144]| alone::<12>(block, 4);
+    let minimums = |block: &[u8; 144]| {
+        let [_, minimums] = scales_and_minimums(packed(block));
+        (u16_at(block, 2), minimums)
+    };
     // SAFETY: the CPU has `S`'s instruction set.
     let unpack = |block: &[u8; 144]| unsafe {
         let [scales, _] = scales_and_minimums(packed(block));
@@ -973,7 +981,7 @@ unsafe fn q4_k<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     // SAFETY: the CPU has `S`'s instruction set.
     unsafe {
         products(row, tokens, out, |block| u16_at(block, 0), unpack, decode);
-        less_minimums::<S, 144>(row, tokens, out, |block| (u16_at(block, 2), packed(block)));
+        less_minimums::<S, _, _>(row, tokens, out, minimums);
     }
 }
 
@@ -990,6 +998,10 @@ unsafe fn q4_k<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
 #[inline(always)]
 unsafe fn q5_k<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     let packed = |block: &[u8; 176]| alone::<12>(block, 4);
+    let minimums = |block: &[u8; 176]| {
+        let [_, minimums] = scales_and_minimums(packed(block));
+        (u16_at(block, 2), minimums)
+    };
     // SAFETY: the CPU has `S`'s instruction set.
     let unpack = |block: &[u8; 176]| unsafe {
         let [scales, _] = scales_and_minimums(packed(block));
@@ -1015,7 +1027,7 @@ unsafe fn q5_k<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     // SAFETY: the CPU has `S`'s instruction set.
     unsafe {
         products(row, tokens, out, |block| u16_at(block, 0), unpack, decode);
-        less_minimums::<S, 176>(row, tokens, out, |block| (u16_at(block, 2), packed(block)));
+        less_minimums::<S, _, _>(row, tokens, out, minimums);
     }
 }
 

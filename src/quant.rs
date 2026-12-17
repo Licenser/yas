@@ -61,10 +61,10 @@ impl WeightType {
         (Self::ALL.iter().copied()).find(|weights| weights.ggml() == kind)
     }
 
-    /// Whether its weights are stored above a minimum.
-    const fn has_minimums(self) -> bool {
+    /// The minimums its weights are stored above.
+    const fn minimums(self) -> Minimums {
         match self {
-            Self::Q4_K | Self::Q5_K => true,
+            Self::Q4_K | Self::Q5_K => Minimums::Of32,
             Self::F32
             | Self::F16
             | Self::BF16
@@ -78,9 +78,16 @@ impl WeightType {
             | Self::IQ1_S
             | Self::IQ3_S
             | Self::IQ2_S
-            | Self::IQ4_NL => false,
+            | Self::IQ4_NL => Minimums::None,
         }
     }
+}
+
+/// How many values of a type lie above each of its minimums.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Minimums {
+    None,
+    Of32,
 }
 
 impl fmt::Display for WeightType {

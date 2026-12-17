@@ -1,5 +1,5 @@
 use super::{BLOCK, GROUP, Q8Token, native, product, quantized};
-use crate::quant::{WeightType, dequantize};
+use crate::quant::{Minimums, WeightType, dequantize};
 use half::f16;
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -37,7 +37,7 @@ fn scaled(kind: WeightType, mut bytes: Vec<u8>, scale: f16) -> Vec<u8> {
             block[208..].copy_from_slice(&scale.to_le_bytes());
         } else {
             block[..2].copy_from_slice(&scale.to_le_bytes());
-            if kind.has_minimums() {
+            if kind.minimums() != Minimums::None {
                 block[2..4].copy_from_slice(&scale.to_le_bytes());
             }
         }
@@ -101,7 +101,7 @@ proptest! {
             let terms = weights.iter().zip(decoded(token)).map(|(w, x)| f64::from(*w) * f64::from(x));
             let exact: f64 = terms.clone().sum();
             let mut magnitude: f64 = terms.map(f64::abs).sum();
-            if kind.has_minimums() {
+            if kind.minimums() != Minimums::None {
                 // A level and its minimum round apart: up to 31 steps of scale and one of minimum.
                 let unit = f64::from(f16::from_le_bytes([row[0], row[1]]).to_f32()).abs();
                 magnitude += decoded(token).iter().map(|x| f64::from(x.abs())).sum::<f64>() * unit * 63.0 * 32.0;
