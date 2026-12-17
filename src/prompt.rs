@@ -5,7 +5,7 @@ mod tests;
 
 use crate::chat::{ChatTemplate, TemplateError};
 use crate::gguf::{Metadata, MetadataError, Value};
-use crate::openai::{Content, Message, Reasoning, Thinking, Tool};
+use crate::openai::{Content, Message, Reasoning, ReasoningEffort, Thinking, Tool};
 use crate::probes;
 use crate::tokenizer::{Tokenizer, TokenizerError};
 use crate::tokens::{Position, TokenCount, TokenId};
@@ -58,17 +58,21 @@ pub struct Prompter {
     context: TokenCount,
     /// How the template opens a user's turn, when it opens one with a control token.
     opening: Option<Opening>,
+    /// The reasoning efforts the template tells apart.
+    efforts: Vec<ReasoningEffort>,
 }
 
 impl Prompter {
     #[must_use]
     pub fn new(template: ChatTemplate, tokenizer: Arc<Tokenizer>, context: TokenCount) -> Self {
         let opening = Opening::of(&template, &tokenizer);
+        let efforts = template.efforts();
         Self {
             template,
             tokenizer,
             context,
             opening,
+            efforts,
         }
     }
 
@@ -135,6 +139,12 @@ impl Prompter {
             });
         }
         Ok(prompt)
+    }
+
+    /// The reasoning efforts the model tells apart, from the least up.
+    #[must_use]
+    pub fn efforts(&self) -> &[ReasoningEffort] {
+        &self.efforts
     }
 
     /// Whether the model's vocabulary holds `token`.

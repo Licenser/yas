@@ -166,6 +166,7 @@ async fn models(State(api): State<Arc<Api>>) -> Json<ModelList> {
             id: engine.model().clone(),
             created: api.started,
             owned_by: OWNER.into(),
+            reasoning_efforts: engine.efforts().to_vec(),
         })
         .collect();
     Json(ModelList { data })

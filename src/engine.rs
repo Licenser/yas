@@ -11,7 +11,8 @@ use crate::generate::{self, Answered, Span};
 use crate::gpu::Bytes;
 use crate::model::{Model, Saved, Sequence};
 use crate::openai::{
-    ChatCompletionRequest, FinishReason, FunctionCall, ModelId, Timings, TokenLogprob,
+    ChatCompletionRequest, FinishReason, FunctionCall, ModelId, ReasoningEffort, Timings,
+    TokenLogprob,
 };
 use crate::payoff::{Chooser, Phase, Rule};
 use crate::prompt::{PromptError, Prompter};
@@ -144,6 +145,12 @@ impl Engine {
     #[must_use]
     pub fn model(&self) -> &ModelId {
         &self.model
+    }
+
+    /// The reasoning efforts the model tells apart, from the least up.
+    #[must_use]
+    pub fn efforts(&self) -> &[ReasoningEffort] {
+        self.prompter.efforts()
     }
 
     /// What the engine counts and measures of its answers.

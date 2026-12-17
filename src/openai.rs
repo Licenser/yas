@@ -547,19 +547,31 @@ pub enum ReasoningEffort {
 }
 
 impl ReasoningEffort {
+    /// The efforts of a model that thinks, from the least up.
+    const THINKING: [Self; 6] = [
+        Self::Minimal,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::Xhigh,
+        Self::Max,
+    ];
+
+    /// The efforts of a model that thinks, the plainest names first.
+    pub(crate) const PLAINEST: [Self; 6] = [
+        Self::Low,
+        Self::High,
+        Self::Medium,
+        Self::Max,
+        Self::Minimal,
+        Self::Xhigh,
+    ];
+
     /// The efforts to ask a template for in turn that refuses this one: those above it, then those
     /// below, the nearest first.
     pub(crate) fn instead(self) -> impl Iterator<Item = Self> {
-        const THINKING: [ReasoningEffort; 6] = [
-            ReasoningEffort::Minimal,
-            ReasoningEffort::Low,
-            ReasoningEffort::Medium,
-            ReasoningEffort::High,
-            ReasoningEffort::Xhigh,
-            ReasoningEffort::Max,
-        ];
-        let above = THINKING.into_iter().filter(move |&other| other > self);
-        let below = (THINKING.into_iter().rev()).filter(move |&other| other < self);
+        let above = (Self::THINKING.into_iter()).filter(move |&other| other > self);
+        let below = (Self::THINKING.into_iter().rev()).filter(move |&other| other < self);
         above.chain(below)
     }
 }
@@ -888,6 +900,9 @@ pub struct Model {
     pub id: ModelId,
     pub created: UnixSeconds,
     pub owned_by: String,
+    /// The reasoning efforts the model tells apart, from the least up.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_efforts: Vec<ReasoningEffort>,
 }
 
 /// The body of an error response.

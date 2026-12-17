@@ -754,6 +754,7 @@ proptest! {
                     id: ModelId(id.clone()),
                     created: UnixSeconds(*created),
                     owned_by: owned_by.clone(),
+                    reasoning_efforts: Vec::new(),
                 })
                 .collect(),
         };

@@ -151,6 +151,23 @@ fn a_template_gets_an_effort_it_takes() {
     }
 }
 
+/// Of the efforts a template words alike, the one with the plainest name is told; a template that
+/// words them all alike has none to choose from.
+#[test]
+fn efforts_are_those_the_template_tells_apart() {
+    use ReasoningEffort::{High, Low, Max, Medium};
+    assert_eq!(DEEPSEEK_TEMPLATE.efforts(), [Low, High, Max]);
+    let refusing = "{% if reasoning_effort == 'high' %}{% set reasoning_effort = 'xhigh' %}{% endif %}\
+                    {% if reasoning_effort not in ('xhigh', 'medium', 'low') %}\
+                    {{ raise_exception('refused') }}{% endif %}{{ reasoning_effort }}";
+    let efforts = |source: &str| {
+        let template = ChatTemplate::new(source.to_owned(), BOS, EOS).unwrap();
+        template.efforts()
+    };
+    assert_eq!(efforts(refusing), [Low, Medium, High]);
+    assert_eq!(efforts("{{ messages[0].content }}"), []);
+}
+
 #[test]
 fn syntax_errors_are_found_when_the_template_is_read() {
     assert!(ChatTemplate::new("{% if %}".to_owned(), BOS, EOS).is_err());
