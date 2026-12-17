@@ -83,6 +83,15 @@ fn picks_are_added_to_their_layers_counts() {
     assert_eq!(profile, added);
 }
 
+/// A layer of fewer experts than the model's, as a drafter's, fills the first counts of its row.
+#[test]
+fn a_layer_of_fewer_experts_fills_the_start_of_its_row() {
+    let mut profile = Profile::from_bytes(&bytes(&[1, 2, 3, 4, 5, 6]), 3).unwrap();
+    profile.add(2, &[Picks(7)]);
+    profile.add(1, &[Picks(1), Picks(2)]);
+    assert_eq!(profile.to_bytes(), bytes(&[1, 2, 3, 5, 7, 6, 7, 0, 0]));
+}
+
 /// A count, small or as large as it gets.
 fn count() -> impl Strategy<Value = u32> {
     prop_oneof![0_u32..1024, any::<u32>()]

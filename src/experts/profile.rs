@@ -6,6 +6,7 @@ mod tests;
 use crate::experts::{ExpertId, Picks};
 use std::fs::{self, File};
 use std::io::{self, Write};
+use std::iter;
 use std::path::Path;
 
 /// The most picks a layer's counts sum to: those of about 175,000 single tokens.
@@ -91,19 +92,16 @@ impl Profile {
     }
 
     /// Adds `picks`, how often `layer` picked each of its experts, to the layer's counts, halved
-    /// until they sum to at most what a layer remembers; the profile grows to hold `layer`.
-    ///
-    /// # Panics
-    ///
-    /// When `picks` is not a count for each expert.
+    /// until they sum to at most what a layer remembers; the profile grows to hold `layer`, whose
+    /// counts past its last expert stay zero.
     pub fn add(&mut self, layer: usize, picks: &[Picks]) {
-        assert_eq!(picks.len(), self.experts, "a count for each expert");
         let end = (layer + 1) * self.experts;
         if self.picks.len() < end {
             self.picks.resize(end, 0);
         }
         let counts = &mut self.picks[end - self.experts..end];
         let sum = |(count, picks): (&u32, &Picks)| u64::from(*count) + u64::from(picks.0);
+        let picks = picks.iter().chain(iter::repeat(&Picks(0)));
         let sums: Vec<u64> = counts.iter().zip(picks).map(sum).collect();
         halve(&sums, REMEMBERED, counts);
     }
