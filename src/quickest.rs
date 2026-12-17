@@ -81,9 +81,12 @@ impl<const WAYS: usize> Quickest<WAYS> {
     /// The way work of `size` goes now.
     pub fn pick(&mut self, size: usize) -> Run {
         let index = class(size);
-        let known = self.classes.contains_key(&index);
-        let nearest = (!known).then(|| self.nearest(index).cloned()).flatten();
-        let class = (self.classes.entry(index)).or_insert_with(|| Class::new(size, nearest));
+        let judged = (self.classes.get(&index)).is_some_and(Class::judged);
+        let guesses = (!judged).then(|| std::array::from_fn(|way| self.guess(index, size, way)));
+        let class = (self.classes.entry(index)).or_insert_with(|| Class::new(size));
+        if let Some(guesses) = guesses {
+            class.judge(guesses);
+        }
         class.runs += 1;
         let (way, at) = class.next;
         let timed = class.runs >= at;
@@ -131,35 +134,47 @@ impl<const WAYS: usize> Quickest<WAYS> {
         }
     }
 
-    /// What is known of the sizes nearest to class `index`.
-    fn nearest(&self, index: usize) -> Option<&Class<WAYS>> {
-        let nearest = self.classes.iter().min_by_key(|(at, _)| at.abs_diff(index));
-        nearest.map(|(_, class)| class)
+    /// The least and the most time that `way` may take for work of `size`, of class `index`, by what it
+    /// took for the sizes nearest to it.
+    fn guess(&self, index: usize, size: usize, way: usize) -> Option<[f64; 2]> {
+        let timed = (self.classes.iter()).filter(|(_, class)| class.ways[way].times.held() > 0);
+        let (_, nearest) = timed.min_by_key(|(at, _)| at.abs_diff(index))?;
+        let known = &nearest.ways[way];
+        // More work takes longer, yet no more so than it is more.
+        let more = count(size.max(1)) / count(nearest.size.max(1));
+        Some([
+            known.least()? * more.min(1.0),
+            known.typical()? * more.max(1.0),
+        ])
     }
 }
 
 impl<const WAYS: usize> Class<WAYS> {
-    /// Sizes like `size`, whose ways are first judged by what they took at the `nearest` sizes.
-    fn new(size: usize, nearest: Option<Self>) -> Self {
-        let mut class = Self {
+    /// Sizes like `size`, of which nothing is known yet.
+    fn new(size: usize) -> Self {
+        Self {
             size,
             // Ways that may be near the quickest are due at once.
             runs: wait(0.0, WAYS),
             ways: std::array::from_fn(|_| Way::default()),
             quickest: 0,
             next: (0, 0),
-        };
-        if let Some(nearest) = nearest {
-            // More work takes longer, yet no more so than it is more.
-            let more = count(size.max(1)) / count(nearest.size.max(1));
-            for (way, known) in class.ways.iter_mut().zip(&nearest.ways) {
-                let times = known.least().zip(known.typical());
-                way.guess =
-                    times.map(|(least, most)| [least * more.min(1.0), most * more.max(1.0)]);
+        }
+    }
+
+    /// Whether something is known of each way.
+    fn judged(&self) -> bool {
+        self.ways.iter().all(|way| way.typical().is_some())
+    }
+
+    /// Judges the ways of which nothing is known by `guesses`.
+    fn judge(&mut self, guesses: [Option<[f64; 2]>; WAYS]) {
+        for (way, guess) in self.ways.iter_mut().zip(guesses) {
+            if way.typical().is_none() {
+                way.guess = guess;
             }
         }
-        class.settle();
-        class
+        self.settle();
     }
 
     /// Whether each way was timed.
@@ -206,9 +221,9 @@ impl<const WAYS: usize> Class<WAYS> {
             way.at + wait(behind, WAYS)
         };
         let next = (self.ways.iter().enumerate())
-            .map(|(at, way)| (due(way), way.asked, at))
+            .map(|(at, way)| (due(way), way.asked, way.typical().is_some(), at))
             .min();
-        self.next = next.map_or((0, usize::MAX), |(due, _, way)| (way, due));
+        self.next = next.map_or((0, usize::MAX), |(due, .., way)| (way, due));
     }
 }
 
