@@ -1,0 +1,70 @@
+//! What is typical of times that stray, for what yas measures while it runs.
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::VecDeque;
+
+/// The share of the time that may be lost to one kind of measuring.
+pub const SPENT: f64 = 0.01;
+
+/// The latest times of work alike, in seconds, at most `HELD`: slow ones come in runs, which are a
+/// minority of as many. They have a median from `ENOUGH` on.
+#[derive(Clone, Debug, Default)]
+pub struct Timings<const ENOUGH: usize, const HELD: usize>(VecDeque<f64>);
+
+impl<const ENOUGH: usize, const HELD: usize> Timings<ENOUGH, HELD> {
+    /// Adds the latest time, which takes the place of the oldest once `HELD` are there.
+    pub fn push(&mut self, seconds: f64) {
+        if self.0.len() == HELD {
+            self.0.pop_front();
+        }
+        self.0.push_back(seconds);
+    }
+
+    /// Their median, once there are enough.
+    #[must_use]
+    pub fn typical(&self) -> Option<f64> {
+        if self.0.len() < ENOUGH {
+            return None;
+        }
+        let mut sorted: Vec<f64> = self.0.iter().copied().collect();
+        sorted.sort_by(f64::total_cmp);
+        sorted.get(sorted.len() / 2).copied()
+    }
+}
+
+/// A line over a count: what none of it takes, and how much more each takes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Line {
+    pub start: f64,
+    pub rise: f64,
+}
+
+impl Line {
+    /// The line nearest to `points`, each a count and its time, that does not fall; `None` until
+    /// two counts differ.
+    #[must_use]
+    pub fn through(points: &[(f64, f64)]) -> Option<Self> {
+        let all = count(points.len());
+        let counts = points.iter().map(|(n, _)| n).sum::<f64>() / all;
+        let time = points.iter().map(|(_, t)| t).sum::<f64>() / all;
+        let spread: f64 = points.iter().map(|(n, _)| (n - counts).powi(2)).sum();
+        let rise: f64 = (points.iter())
+            .map(|(n, t)| (n - counts) * (t - time))
+            .sum();
+        (spread > 0.0).then(|| {
+            let rise = (rise / spread).max(0.0);
+            Self {
+                start: time - rise * counts,
+                rise,
+            }
+        })
+    }
+}
+
+/// `n` to calculate with.
+#[must_use]
+pub fn count(n: usize) -> f64 {
+    u32::try_from(n).map_or(f64::from(u32::MAX), f64::from)
+}

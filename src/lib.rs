@@ -42,6 +42,7 @@ pub mod stats;
 pub mod stop;
 pub mod tensors;
 pub mod threads;
+mod timings;
 pub mod tokenizer;
 pub mod tokens;
 pub mod tools;

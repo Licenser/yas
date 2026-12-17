@@ -4,8 +4,8 @@
 mod tests;
 
 use crate::deepseek41::model::draft::{History, Verify, VerifyError};
+use crate::timings::{Line, SPENT, Timings, count};
 use std::cell::RefCell;
-use std::collections::VecDeque;
 use std::mem;
 use std::rc::Rc;
 use std::str::FromStr;
@@ -13,10 +13,6 @@ use std::time::Duration;
 
 /// The drafts that steps read in turn while the costs of drafting are measured.
 const MEASURING: [Plan; 2] = [Plan::Count(1), Plan::Count(3)];
-
-/// The share of the time that may be lost to measuring the costs anew, and as much again to trying
-/// drafts where they did not pay.
-const SPENT: f64 = 0.01;
 
 /// The weight a drafted step loses with each later one, in what drafts save.
 const FADES: f64 = 1.0 / 16.0;
@@ -188,12 +184,12 @@ pub struct Step<'a> {
 #[derive(Clone, Debug, Default)]
 pub struct Payoff {
     /// The times of steps without the drafter.
-    plain: Timings,
+    plain: Times,
     /// The times of steps with the drafter less those of making further drafts, by how many drafts
     /// they read.
-    drafted: Vec<Timings>,
+    drafted: Vec<Times>,
     /// The times of making a further draft.
-    further: Timings,
+    further: Times,
     latest: Latest,
     /// What the drafter's chances are worth, by their span, the lowest first.
     trust: [Trust; SPANS],
@@ -255,34 +251,8 @@ struct Costs {
     read: f64,
 }
 
-/// The latest times of steps alike, in seconds.
-#[derive(Clone, Debug, Default)]
-struct Timings(VecDeque<f64>);
-
-impl Timings {
-    /// The fewest times with a median, of which two may be outliers.
-    const ENOUGH: usize = 5;
-
-    /// The times it holds at most: slow steps come in runs, which are a minority of as many.
-    const HELD: usize = 31;
-
-    fn push(&mut self, seconds: f64) {
-        if self.0.len() == Self::HELD {
-            self.0.pop_front();
-        }
-        self.0.push_back(seconds);
-    }
-
-    /// Their median, once it holds enough.
-    fn typical(&self) -> Option<f64> {
-        if self.0.len() < Self::ENOUGH {
-            return None;
-        }
-        let mut sorted: Vec<f64> = self.0.iter().copied().collect();
-        sorted.sort_by(f64::total_cmp);
-        Some(sorted[sorted.len() / 2])
-    }
-}
+/// The latest times of steps alike: of the fewest with a median two may be outliers.
+type Times = Timings<5, 31>;
 
 impl Payoff {
     /// How far the next step drafts, or `None` where it goes without the drafter.
@@ -356,7 +326,7 @@ impl Payoff {
                     self.further.push(making / count(further));
                 }
                 if self.drafted.len() <= step.read {
-                    self.drafted.resize_with(step.read + 1, Timings::default);
+                    self.drafted.resize_with(step.read + 1, Times::default);
                 }
                 self.drafted[step.read].push(seconds - making);
                 self.judge(chances, step);
@@ -382,7 +352,7 @@ impl Payoff {
             Some(_) => 0.0,
         };
         if self.measuring.lost.max(1.0) <= self.since_measured * SPENT {
-            self.plain = Timings::default();
+            self.plain = Times::default();
             self.drafted.clear();
             self.measuring = Measuring::default();
         }
@@ -424,20 +394,10 @@ impl Payoff {
         let typical: Vec<(f64, f64)> = (self.drafted.iter().enumerate())
             .filter_map(|(drafts, timings)| Some((count(drafts), timings.typical()?)))
             .collect();
-        let points = count(typical.len());
-        let drafts = typical.iter().map(|(n, _)| n).sum::<f64>() / points;
-        let time = typical.iter().map(|(_, t)| t).sum::<f64>() / points;
-        let spread: f64 = typical.iter().map(|(n, _)| (n - drafts).powi(2)).sum();
-        let rise: f64 = (typical.iter())
-            .map(|(n, t)| (n - drafts) * (t - time))
-            .sum();
-        (spread > 0.0).then(|| {
-            let read = (rise / spread).max(0.0);
-            Costs {
-                run: time - read * drafts,
-                make: self.further.typical().unwrap_or(0.0),
-                read,
-            }
+        Line::through(&typical).map(|Line { start, rise }| Costs {
+            run: start,
+            make: self.further.typical().unwrap_or(0.0),
+            read: rise,
         })
     }
 }
@@ -487,11 +447,6 @@ impl Gain {
 fn span(chance: f64) -> usize {
     let above = |span: &usize| chance * count(SPANS) >= count(*span);
     (1..SPANS).take_while(above).count()
-}
-
-/// A number of drafts or tokens of a step, or of times held.
-fn count(n: usize) -> f64 {
-    u32::try_from(n).map_or(f64::from(u32::MAX), f64::from)
 }
 
 /// A chance in the precision the drafters give theirs in.

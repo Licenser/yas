@@ -1,0 +1,61 @@
+use super::{Line, Timings};
+use proptest::collection::vec;
+use proptest::prelude::*;
+
+proptest! {
+    /// A minority of slow times among the latest leaves what is typical within the usual ones.
+    #[test]
+    fn a_minority_of_slow_times_does_not_show(
+        times in (vec(1.0..2.0_f64, 4), vec(5.0..100.0_f64, 3))
+            .prop_flat_map(|(usual, slow)| Just([usual, slow].concat()).prop_shuffle()),
+    ) {
+        let mut timings = Timings::<3, 7>::default();
+        for time in &times {
+            timings.push(*time);
+        }
+        let typical = timings.typical().unwrap();
+        prop_assert!((1.0..2.0).contains(&typical), "{typical} of {times:?}");
+    }
+
+    /// Points on a line that does not fall give that line back.
+    #[test]
+    fn points_on_a_line_give_it(
+        start in -5.0..5.0_f64,
+        rise in 0.0..5.0_f64,
+        counts in vec(0_u8..100, 2..8),
+    ) {
+        let points: Vec<_> = (counts.iter().map(|n| f64::from(*n)))
+            .map(|n| (n, start + rise * n))
+            .collect();
+        let line = Line::through(&points);
+        if counts.iter().all(|n| *n == counts[0]) {
+            prop_assert_eq!(line, None);
+        } else {
+            let line = line.unwrap();
+            prop_assert!((line.start - start).abs() < 1e-6 && (line.rise - rise).abs() < 1e-6, "{line:?}");
+        }
+    }
+}
+
+#[test]
+fn only_the_latest_times_count_and_only_once_there_are_enough() {
+    let mut timings = Timings::<3, 5>::default();
+    let typical = [9.0, 9.0, 1.0, 1.0, 1.0, 4.0, 4.0, 4.0].map(|time| {
+        timings.push(time);
+        timings.typical()
+    });
+    let want = [0.0, 0.0, 9.0, 9.0, 1.0, 1.0, 1.0, 4.0].map(|t| (t > 0.0).then_some(t));
+    assert_eq!(typical, want);
+}
+
+#[test]
+fn times_that_fall_with_the_count_give_a_level_line() {
+    let line = Line::through(&[(1.0, 3.0), (3.0, 1.0)]);
+    assert_eq!(
+        line,
+        Some(Line {
+            start: 2.0,
+            rise: 0.0
+        })
+    );
+}
