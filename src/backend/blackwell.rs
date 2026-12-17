@@ -2,79 +2,16 @@
 //! on Ampere.
 
 use super::{
-    Ampere, AttendWide, Backend, Common, DeepSeek, Delta, DeltaMany, Floats, Index, IndexWide,
-    Levels, Products, Qwen4, Rows,
+    Ampere, AttendWide, Backend, Common, DeepSeek, Delta, DeltaMany, Index, IndexWide, Product,
+    Qwen4, Rows,
 };
+use crate::quant::WeightType;
 
 pub(crate) struct Blackwell;
 
-impl Products for Blackwell {
-    type Levels = Levels;
-
-    fn iq2_xxs(&self) -> Levels {
-        Ampere.iq2_xxs()
-    }
-
-    fn iq2_xs(&self) -> Levels {
-        Ampere.iq2_xs()
-    }
-
-    fn iq1_m(&self) -> Levels {
-        Ampere.iq1_m()
-    }
-
-    fn q4_k(&self) -> Levels {
-        Ampere.q4_k()
-    }
-
-    fn q5_k(&self) -> Levels {
-        Ampere.q5_k()
-    }
-
-    fn q6_k(&self) -> Levels {
-        Ampere.q6_k()
-    }
-
-    fn q8_0(&self) -> Levels {
-        Ampere.q8_0()
-    }
-
-    fn mxfp4(&self) -> Levels {
-        Ampere.mxfp4()
-    }
-
-    fn iq3_xxs(&self) -> Levels {
-        Ampere.iq3_xxs()
-    }
-
-    fn iq1_s(&self) -> Levels {
-        Ampere.iq1_s()
-    }
-
-    fn iq3_s(&self) -> Levels {
-        Ampere.iq3_s()
-    }
-
-    fn iq2_s(&self) -> Levels {
-        Ampere.iq2_s()
-    }
-
-    fn iq4_nl(&self) -> Levels {
-        Ampere.iq4_nl()
-    }
-}
-
 impl Backend for Blackwell {
-    fn f32(&self) -> Floats {
-        Ampere.f32()
-    }
-
-    fn f16(&self) -> Floats {
-        Ampere.f16()
-    }
-
-    fn bf16(&self) -> Floats {
-        Ampere.bf16()
+    fn product(&self, kind: WeightType) -> Product {
+        Ampere.product(kind)
     }
 
     fn common(&self) -> Common {

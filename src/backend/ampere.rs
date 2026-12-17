@@ -1,174 +1,107 @@
 //! Compute capability 8 on: asynchronous copies, and int8 tiles of 16 × 8 × 32 on the tensor cores.
 
 use super::{
-    AttendWide, Backend, Common, DeepSeek, Delta, DeltaMany, Few, Floats, Grouped, IQ1_M_TABLES,
-    IQ2_XS_TABLES, IQ2_XXS_TABLES, Index, IndexWide, Levels, Many, Products, Qwen4, Rows, floats,
-    int8, rows_spread,
+    AttendWide, Backend, Common, DeepSeek, Delta, DeltaMany, Few, Grouped, IQ1_M_TABLES,
+    IQ2_XS_TABLES, IQ2_XXS_TABLES, Index, IndexWide, Many, Product, Qwen4, Rows, floats, levels,
+    rows_spread,
 };
 use crate::kernels::ampere::{deepseek, delta, matrix};
+use crate::quant::WeightType;
 
 /// Tokens from which decoding a matrix to f16 once outruns the int8 tiles.
 const DECODED_FROM: usize = 1024;
 
-pub(crate) struct Ampere;
-
-impl Products for Ampere {
-    type Levels = Levels;
-
-    fn iq2_xxs(&self) -> Levels {
-        Levels {
-            int8: int8!(matrix, IQ2_XXS),
-            many: Many::Tiles,
-            grouped: Grouped::Whole(matrix::INT8_WHOLE_IQ2_XXS),
-            few: rows_spread!(matrix, IQ2_XXS, IQ2_XXS_TABLES),
-        }
-    }
-
-    fn iq2_xs(&self) -> Levels {
-        Levels {
-            int8: int8!(matrix, IQ2_XS),
-            many: Many::Tiles,
-            grouped: Grouped::Whole(matrix::INT8_WHOLE_IQ2_XS),
-            few: rows_spread!(matrix, IQ2_XS, IQ2_XS_TABLES),
-        }
-    }
-
-    fn iq1_m(&self) -> Levels {
-        Levels {
-            int8: int8!(matrix, IQ1_M),
-            many: Many::Tiles,
-            grouped: Grouped::Whole(matrix::INT8_WHOLE_IQ1_M),
-            few: rows_spread!(matrix, IQ1_M, IQ1_M_TABLES),
-        }
-    }
-
-    fn q4_k(&self) -> Levels {
-        Levels {
-            int8: int8!(matrix, Q4_K),
-            many: Many::Decoded {
-                decode: matrix::DECODE_HALF_Q4_K,
+/// [`Many::Decoded`] of `$kind`.
+macro_rules! decoded {
+    ($kind:ident) => {
+        pastey::paste! {
+            Many::Decoded {
+                decode: matrix::[<DECODE_HALF_ $kind>],
                 multiply: matrix::HALF_GEMM,
                 from: DECODED_FROM,
-            },
-            grouped: Grouped::Tiles,
-            few: Few::Row(matrix::INT8_SPREAD_Q4_K),
+            }
         }
-    }
-
-    fn q5_k(&self) -> Levels {
-        Levels {
-            int8: int8!(matrix, Q5_K),
-            many: Many::Decoded {
-                decode: matrix::DECODE_HALF_Q5_K,
-                multiply: matrix::HALF_GEMM,
-                from: DECODED_FROM,
-            },
-            grouped: Grouped::Tiles,
-            few: Few::Row(matrix::INT8_SPREAD_Q5_K),
-        }
-    }
-
-    fn q6_k(&self) -> Levels {
-        Levels {
-            int8: int8!(matrix, Q6_K),
-            many: Many::Decoded {
-                decode: matrix::DECODE_HALF_Q6_K,
-                multiply: matrix::HALF_GEMM,
-                from: DECODED_FROM,
-            },
-            grouped: Grouped::Tiles,
-            few: Few::Row(matrix::INT8_SPREAD_Q6_K),
-        }
-    }
-
-    fn q8_0(&self) -> Levels {
-        Levels {
-            int8: int8!(matrix, Q8_0),
-            many: Many::Decoded {
-                decode: matrix::DECODE_HALF_Q8_0,
-                multiply: matrix::HALF_GEMM,
-                from: DECODED_FROM,
-            },
-            grouped: Grouped::Tiles,
-            few: Few::Row(matrix::INT8_SPREAD_Q8_0),
-        }
-    }
-
-    fn mxfp4(&self) -> Levels {
-        Levels {
-            int8: int8!(matrix, MXFP4),
-            many: Many::Tiles,
-            grouped: Grouped::Tiles,
-            few: Few::Apart,
-        }
-    }
-
-    fn iq3_xxs(&self) -> Levels {
-        Levels {
-            int8: int8!(matrix, IQ3_XXS),
-            many: Many::Tiles,
-            grouped: Grouped::Halves {
-                narrow: matrix::HALF_GROUPED_IQ3_XXS,
-                wide: matrix::HALF_GROUPED_IQ3_XXS_128,
-            },
-            few: Few::Apart,
-        }
-    }
-
-    fn iq1_s(&self) -> Levels {
-        Levels {
-            int8: int8!(matrix, IQ1_S),
-            many: Many::Tiles,
-            grouped: Grouped::Halves {
-                narrow: matrix::HALF_GROUPED_IQ1_S,
-                wide: matrix::HALF_GROUPED_IQ1_S_128,
-            },
-            few: Few::Apart,
-        }
-    }
-
-    fn iq3_s(&self) -> Levels {
-        Levels {
-            int8: int8!(matrix, IQ3_S),
-            many: Many::Tiles,
-            grouped: Grouped::Tiles,
-            few: Few::Apart,
-        }
-    }
-
-    fn iq2_s(&self) -> Levels {
-        Levels {
-            int8: int8!(matrix, IQ2_S),
-            many: Many::Tiles,
-            grouped: Grouped::Halves {
-                narrow: matrix::HALF_GROUPED_IQ2_S,
-                wide: matrix::HALF_GROUPED_IQ2_S_128,
-            },
-            few: Few::Apart,
-        }
-    }
-
-    fn iq4_nl(&self) -> Levels {
-        Levels {
-            int8: int8!(matrix, IQ4_NL),
-            many: Many::Tiles,
-            grouped: Grouped::Tiles,
-            few: Few::Apart,
-        }
-    }
+    };
 }
 
+/// [`Grouped::Halves`] of `$kind`.
+macro_rules! halves {
+    ($kind:ident) => {
+        pastey::paste! {
+            Grouped::Halves {
+                narrow: matrix::[<HALF_GROUPED_ $kind>],
+                wide: matrix::[<HALF_GROUPED_ $kind _128>],
+            }
+        }
+    };
+}
+
+pub(crate) struct Ampere;
+
 impl Backend for Ampere {
-    fn f32(&self) -> Floats {
-        floats!(matrix, F32)
-    }
-
-    fn f16(&self) -> Floats {
-        floats!(matrix, F16)
-    }
-
-    fn bf16(&self) -> Floats {
-        floats!(matrix, BF16)
+    fn product(&self, kind: WeightType) -> Product {
+        match kind {
+            WeightType::F32 => floats!(matrix, F32),
+            WeightType::F16 => floats!(matrix, F16),
+            WeightType::BF16 => floats!(matrix, BF16),
+            WeightType::IQ2_XXS => levels!(
+                matrix,
+                IQ2_XXS,
+                Many::Tiles,
+                Grouped::Whole(matrix::INT8_WHOLE_IQ2_XXS),
+                rows_spread!(matrix, IQ2_XXS, IQ2_XXS_TABLES)
+            ),
+            WeightType::IQ2_XS => levels!(
+                matrix,
+                IQ2_XS,
+                Many::Tiles,
+                Grouped::Whole(matrix::INT8_WHOLE_IQ2_XS),
+                rows_spread!(matrix, IQ2_XS, IQ2_XS_TABLES)
+            ),
+            WeightType::IQ1_M => levels!(
+                matrix,
+                IQ1_M,
+                Many::Tiles,
+                Grouped::Whole(matrix::INT8_WHOLE_IQ1_M),
+                rows_spread!(matrix, IQ1_M, IQ1_M_TABLES)
+            ),
+            WeightType::Q4_K => levels!(
+                matrix,
+                Q4_K,
+                decoded!(Q4_K),
+                Grouped::Tiles,
+                Few::Row(matrix::INT8_SPREAD_Q4_K)
+            ),
+            WeightType::Q5_K => levels!(
+                matrix,
+                Q5_K,
+                decoded!(Q5_K),
+                Grouped::Tiles,
+                Few::Row(matrix::INT8_SPREAD_Q5_K)
+            ),
+            WeightType::Q6_K => levels!(
+                matrix,
+                Q6_K,
+                decoded!(Q6_K),
+                Grouped::Tiles,
+                Few::Row(matrix::INT8_SPREAD_Q6_K)
+            ),
+            WeightType::Q8_0 => levels!(
+                matrix,
+                Q8_0,
+                decoded!(Q8_0),
+                Grouped::Tiles,
+                Few::Row(matrix::INT8_SPREAD_Q8_0)
+            ),
+            WeightType::MXFP4 => levels!(matrix, MXFP4, Many::Tiles, Grouped::Tiles, Few::Apart),
+            WeightType::IQ3_XXS => {
+                levels!(matrix, IQ3_XXS, Many::Tiles, halves!(IQ3_XXS), Few::Apart)
+            }
+            WeightType::IQ1_S => levels!(matrix, IQ1_S, Many::Tiles, halves!(IQ1_S), Few::Apart),
+            WeightType::IQ3_S => levels!(matrix, IQ3_S, Many::Tiles, Grouped::Tiles, Few::Apart),
+            WeightType::IQ2_S => levels!(matrix, IQ2_S, Many::Tiles, halves!(IQ2_S), Few::Apart),
+            WeightType::IQ4_NL => levels!(matrix, IQ4_NL, Many::Tiles, Grouped::Tiles, Few::Apart),
+        }
     }
 
     fn common(&self) -> Common {

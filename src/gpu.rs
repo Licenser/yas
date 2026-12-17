@@ -11,12 +11,13 @@ pub use arena::{Arena, Holes};
 pub use graph::Graph;
 
 use crate::backend::{
-    Ada, Ampere, Backend, Blackwell, Common, Few, Floats, Grouped, Int8, Levels, Many, Turing,
+    Ada, Ampere, Backend, Blackwell, Common, Few, Floats, Grouped, Int8, Levels, Many, Product,
+    Turing,
 };
-use crate::gguf::GgmlType;
 use crate::kernels::{Entry, Kernel, Loader};
 use crate::matrix::Matrix;
 use crate::probes;
+use crate::quant::WeightType;
 use crate::quant::grids;
 use cudarc::driver::sys::{self, CUdevice_attribute, CUevent_flags};
 use cudarc::driver::{
@@ -224,8 +225,6 @@ pub enum GpuError {
         "yas has no kernels for a GPU of compute capability {0}: it runs on 7.5, 8.6 to 8.9, and 9.0 on"
     )]
     Capability(Capability),
-    #[error("the GPU has no kernel for {0:?} matrices")]
-    Unsupported(GgmlType),
     #[error("a matrix of {rows} × {cols} is too large for the GPU's kernels")]
     TooLarge { rows: usize, cols: usize },
     #[error("host memory the GPU copies into is not page-locked for it")]
@@ -254,10 +253,8 @@ pub struct Gpu {
     lasting: Pool,
     /// Holds the memory the passes leave unused while it is lent to copies.
     lent: Pool,
-    /// What multiplies matrices of floats, by their type.
-    floats: Vec<(GgmlType, Floats<Kernel>)>,
-    /// What multiplies matrices of int8 levels, by their type.
-    levels: Vec<(GgmlType, Levels<Kernel>)>,
+    /// What multiplies matrices of each type, at its place in [`WeightType::ALL`].
+    products: Vec<Product<Kernel>>,
     common: Common<CudaFunction>,
     /// The architecture of the kernels loaded.
     architecture: Architecture,
@@ -746,7 +743,7 @@ impl Drop for Locked {
 /// addresses on the GPU, for a kernel to pick among there.
 pub(crate) struct MatrixTable {
     addresses: Buffer<u64>,
-    kind: GgmlType,
+    kind: WeightType,
     rows: i32,
     cols: i32,
     /// Bytes of each matrix.
@@ -1029,16 +1026,17 @@ impl Gpu {
             .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)?
             .unsigned_abs();
         let loader = Loader::new(Arc::clone(&context));
-        let floats = [
-            (GgmlType::F32, backend.f32()),
-            (GgmlType::F16, backend.f16()),
-            (GgmlType::BF16, backend.bf16()),
-        ];
-        let floats = (floats.into_iter())
-            .map(|(kind, floats)| Ok((kind, floats.load(|entry| loader.kernel(entry))?)))
-            .collect::<Result<_, DriverError>>()?;
-        let levels = (backend.levels().into_iter())
-            .map(|(kind, levels)| Ok((kind, load_levels(&levels, &loader, shared)?)))
+        let products = (WeightType::ALL.iter())
+            .map(|&kind| {
+                Ok(match backend.product(kind) {
+                    Product::Floats(floats) => {
+                        Product::Floats(floats.load(|entry| loader.kernel(entry))?)
+                    }
+                    Product::Levels(levels) => {
+                        Product::Levels(Box::new(load_levels(&levels, &loader, shared)?))
+                    }
+                })
+            })
             .collect::<Result<_, DriverError>>()?;
         let common = backend.common().load(|entry| loader.function(entry))?;
         // The modules loaded so far are those of the matrix kernels, which read the grids.
@@ -1060,8 +1058,7 @@ impl Gpu {
             landings: Mutex::default(),
             lasting: Pool::new(ordinal)?,
             lent: Pool::new(ordinal)?,
-            floats,
-            levels,
+            products,
             common,
             architecture,
             kernels: loader,
@@ -1076,7 +1073,7 @@ impl Gpu {
     /// values, which starts `start` bytes into its memory.
     fn tiled_kernel(
         &self,
-        kind: GgmlType,
+        kind: WeightType,
         rows: usize,
         cols: usize,
         tokens: usize,
@@ -1089,19 +1086,27 @@ impl Gpu {
     }
 
     /// The kernel that multiplies any tokens, in f32, with matrices of `kind`.
-    fn matrix_kernel(&self, kind: GgmlType) -> Option<&Kernel> {
-        let levels = || self.levels_of(kind).map(|levels| &levels.int8.floats);
-        (self.floats_of(kind).map(|floats| &floats.rows)).or_else(levels)
+    fn matrix_kernel(&self, kind: WeightType) -> &Kernel {
+        match &self.products[kind as usize] {
+            Product::Floats(floats) => &floats.rows,
+            Product::Levels(levels) => &levels.int8.floats,
+        }
     }
 
     /// What multiplies matrices of `kind`, where they hold floats.
-    fn floats_of(&self, kind: GgmlType) -> Option<&Floats<Kernel>> {
-        (self.floats.iter()).find_map(|(of, floats)| (*of == kind).then_some(floats))
+    fn floats_of(&self, kind: WeightType) -> Option<&Floats<Kernel>> {
+        match &self.products[kind as usize] {
+            Product::Floats(floats) => Some(floats),
+            Product::Levels(_) => None,
+        }
     }
 
     /// What multiplies matrices of `kind`, where they hold int8 levels.
-    fn levels_of(&self, kind: GgmlType) -> Option<&Levels<Kernel>> {
-        (self.levels.iter()).find_map(|(of, levels)| (*of == kind).then_some(levels))
+    fn levels_of(&self, kind: WeightType) -> Option<&Levels<Kernel>> {
+        match &self.products[kind as usize] {
+            Product::Floats(_) => None,
+            Product::Levels(levels) => Some(levels),
+        }
     }
 
     /// The GPU's multiprocessors, each running at least one block at a time.
@@ -1115,14 +1120,14 @@ impl Gpu {
     }
 
     /// The int8 kernels for matrices of `kind` with `cols` columns, which they take 128 a step.
-    fn int8_for(&self, kind: GgmlType, cols: usize) -> Option<&Int8<Kernel>> {
+    fn int8_for(&self, kind: WeightType, cols: usize) -> Option<&Int8<Kernel>> {
         let levels = self.levels_of(kind).filter(|_| cols.is_multiple_of(128));
         levels.map(|levels| &levels.int8)
     }
 
     /// Whether the GPU multiplies tokens with a matrix of `kind` with `cols` columns in int8.
     #[cfg(test)]
-    pub(crate) fn multiplies_in_int8(&self, kind: GgmlType, cols: usize) -> bool {
+    pub(crate) fn multiplies_in_int8(&self, kind: WeightType, cols: usize) -> bool {
         self.int8_for(kind, cols).is_some()
     }
 
@@ -1654,7 +1659,7 @@ impl Gpu {
 
     /// Whether [`Gpu::grouped_half_products`] takes matrices of `kind`, and then outruns
     /// [`Gpu::grouped_products`] on them.
-    pub(crate) fn halves(&self, kind: GgmlType) -> bool {
+    pub(crate) fn halves(&self, kind: WeightType) -> bool {
         let grouped = self.levels_of(kind).map(|levels| &levels.grouped);
         matches!(grouped, Some(Grouped::Halves { .. }))
     }
@@ -1783,7 +1788,7 @@ impl Gpu {
     /// then multiply them, where that outruns the int8 kernels.
     fn decode_half_for(
         &self,
-        kind: GgmlType,
+        kind: WeightType,
         tokens: usize,
         cols: usize,
     ) -> Option<(&Kernel, &Kernel)> {
@@ -1934,7 +1939,7 @@ impl Gpu {
         x: &CudaSlice<T>,
         listed: Option<&[u32]>,
         out: &mut CudaSlice<f32>,
-        kernels: impl Fn(GgmlType) -> GroupedKernels<'a>,
+        kernels: impl Fn(WeightType) -> GroupedKernels<'a>,
     ) -> Result<(), GpuError> {
         use cudarc::driver::DevicePtr;
         // The kernels read row `i` of `x` for token `i` without a list.
@@ -1944,7 +1949,7 @@ impl Gpu {
         };
         let listed = listed.map(|listed| self.upload(listed)).transpose()?;
         let (rows, cols) = (first.rows, first.cols);
-        let mut kinds: Vec<GgmlType> = Vec::new();
+        let mut kinds: Vec<WeightType> = Vec::new();
         for matrix in matrices {
             if !kinds.contains(&matrix.kind) {
                 kinds.push(matrix.kind);
@@ -2601,21 +2606,14 @@ impl Gpu {
         Ok(memory)
     }
 
-    /// Whether the GPU has a kernel that multiplies matrices of `kind`.
-    #[must_use]
-    pub fn multiplies(&self, kind: GgmlType) -> bool {
-        self.matrix_kernel(kind).is_some()
-    }
-
     /// GPU memory for `matrix`, zeroed until its bytes are copied in.
     ///
     /// # Errors
     ///
-    /// [`GpuError::Unsupported`] when no kernel reads the matrix's type, [`GpuError::TooLarge`]
-    /// when its sizes exceed the kernels' integers, [`GpuError::Driver`] when the GPU cannot hold
-    /// it.
+    /// [`GpuError::TooLarge`] when the matrix's sizes exceed the kernels' integers,
+    /// [`GpuError::Driver`] when the GPU cannot hold it.
     pub fn reserve(&self, matrix: &Matrix) -> Result<GpuMatrix, GpuError> {
-        let (rows, cols) = self.shape(matrix)?;
+        let (rows, cols) = Self::shape(matrix)?;
         let len = matrix.bytes().len();
         Ok(GpuMatrix {
             kind: matrix.kind(),
@@ -2639,7 +2637,7 @@ impl Gpu {
     ///
     /// As [`Gpu::reserve`].
     pub unsafe fn copy_matrix(&self, matrix: &Matrix) -> Result<GpuMatrix, GpuError> {
-        let (rows, cols) = self.shape(matrix)?;
+        let (rows, cols) = Self::shape(matrix)?;
         let len = matrix.bytes().len();
         // SAFETY: the copy queued next writes every byte before any later work reads them.
         let mut bytes = retrying(
@@ -2682,7 +2680,7 @@ impl Gpu {
         memory: &mut CopyMemory,
     ) -> Result<Vec<GpuMatrix>, GpuError> {
         let shapes = (matrices.iter())
-            .map(|matrix| self.shape(matrix))
+            .map(Self::shape)
             .collect::<Result<Vec<_>, _>>()?;
         let mut starts = Vec::with_capacity(spans.len());
         let mut end = 0_usize;
@@ -2753,7 +2751,7 @@ impl Gpu {
     ///
     /// When `matrix` holds other than `old`'s count of bytes.
     pub unsafe fn copy_over(&self, matrix: &Matrix, old: GpuMatrix) -> Result<GpuMatrix, GpuError> {
-        let (rows, cols) = self.shape(matrix)?;
+        let (rows, cols) = Self::shape(matrix)?;
         let bytes = matrix.bytes();
         assert_eq!(
             bytes.len(),
@@ -2888,13 +2886,8 @@ impl Gpu {
     ///
     /// # Errors
     ///
-    /// [`GpuError::Unsupported`] when no kernel reads the matrix's type, [`GpuError::TooLarge`]
-    /// when its sizes exceed the kernels' integers.
-    fn shape(&self, matrix: &Matrix) -> Result<(i32, i32), GpuError> {
-        let kind = matrix.kind();
-        if !self.multiplies(kind) {
-            return Err(GpuError::Unsupported(kind));
-        }
+    /// [`GpuError::TooLarge`] when its sizes exceed the kernels' integers.
+    fn shape(matrix: &Matrix) -> Result<(i32, i32), GpuError> {
         let (rows, cols) = (matrix.rows(), matrix.cols());
         let too_large = || GpuError::TooLarge { rows, cols };
         Ok((
@@ -3419,7 +3412,7 @@ fn nanoseconds(ms: f32) -> u64 {
 
 /// A matrix in GPU memory.
 pub struct GpuMatrix {
-    kind: GgmlType,
+    kind: WeightType,
     rows: i32,
     cols: i32,
     /// GPU memory that holds its bytes, maybe beside other matrices'.
@@ -3511,7 +3504,7 @@ impl GpuMatrix {
 
     /// The type its rows are stored in.
     #[must_use]
-    pub fn kind(&self) -> GgmlType {
+    pub fn kind(&self) -> WeightType {
         self.kind
     }
 
@@ -3569,9 +3562,7 @@ impl GpuMatrix {
             };
             (kernel, config)
         } else {
-            let kernel = gpu
-                .matrix_kernel(self.kind)
-                .expect("every GPU loads the same kernels");
+            let kernel = gpu.matrix_kernel(self.kind);
             let row_blocks = self.rows.unsigned_abs().div_ceil(ROWS_PER_BLOCK);
             // Few rows leave the GPU idle, so blocks share the tokens until the GPU is full: a
             // token each where a warp's group of tokens fits a block a token.

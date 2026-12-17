@@ -9,6 +9,7 @@ use crate::deepseek41::load::Loader;
 use crate::gguf::GgmlType;
 use crate::gpu::{Arena, Bytes, CopyMemory, Gpu, SPAN_ALIGN, Tokens};
 use crate::matrix::{Matrix, Resident};
+use crate::quant::WeightType;
 use crate::rows::{RowKernels, Score};
 use crate::threads::crew;
 use crate::weights::plan::{Plan, Planned, Readers};
@@ -207,7 +208,7 @@ fn placed<'a>(
     for (e, expert) in routed.into_iter().enumerate() {
         let matrices = expert.each_ref().map(|w| w.mapped().unwrap());
         let places = if on_gpu(e) {
-            let copies = arena.place(&GPU, &matrices).unwrap().unwrap();
+            let copies = arena.place(&matrices).unwrap().unwrap();
             let mut copies = copies.into_iter();
             matrices.map(|matrix| plan.gpu_in(&GPU, matrix, copies.next().unwrap()))
         } else {
@@ -843,7 +844,7 @@ fn experts_copied_over_another_copy_run_as_held_on_the_gpu() {
 /// outputs' norm, where losing one token's outputs of the 40 leaves them 16% off.
 #[test]
 fn grouped_experts_in_int8_give_the_outputs_of_their_decoded_matrices() {
-    assert!(!GPU.halves(GgmlType::IQ1_M), "IQ1_M multiplies in int8");
+    assert!(!GPU.halves(WeightType::IQ1_M), "IQ1_M multiplies in int8");
     let kernels = RowKernels::new(&GPU).unwrap();
     let mut rng = StdRng::seed_from_u64(10);
     let tokens = 40;

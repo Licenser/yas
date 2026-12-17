@@ -10,7 +10,7 @@ use crate::gguf::GgmlType;
 use crate::ops::dot;
 use crate::probes;
 use crate::quant::int8::{self, Product, Q8Token};
-use crate::quant::{Decode, decoder};
+use crate::quant::{Decode, WeightType, decoder};
 use crate::threads::crew;
 use rayon::prelude::*;
 use std::cell::RefCell;
@@ -121,7 +121,7 @@ pub struct Matrix<'a> {
 /// How a matrix's rows are laid out in its bytes, and how they multiply.
 #[derive(Clone, Copy)]
 struct Layout {
-    kind: GgmlType,
+    kind: WeightType,
     decode: Decode,
     product: Option<Product>,
     rows: usize,
@@ -195,7 +195,7 @@ impl<'a> Matrix<'a> {
         count: u64,
         bytes: &'a [u8],
     ) -> Result<(Self, usize), MatrixError> {
-        let decode = decoder(kind).ok_or(MatrixError::Unsupported(kind))?;
+        let weights = WeightType::of(kind).ok_or(MatrixError::Unsupported(kind))?;
         let layout = kind.layout().ok_or(MatrixError::Unsupported(kind))?;
         let blocks = usize::try_from(cols)
             .ok()
@@ -216,10 +216,10 @@ impl<'a> Matrix<'a> {
         }
         let all = Self {
             layout: Layout {
-                kind,
-                decode,
+                kind: weights,
+                decode: decoder(weights),
                 // Tokens quantize in whole blocks of `int8::BLOCK` values.
-                product: int8::product(kind)
+                product: int8::product(weights)
                     .filter(|_| (blocks * layout.block).is_multiple_of(int8::BLOCK)),
                 rows: total,
                 cols: blocks * layout.block,
@@ -244,7 +244,7 @@ impl<'a> Matrix<'a> {
 
     /// The type of the matrix's values.
     #[must_use]
-    pub fn kind(&self) -> GgmlType {
+    pub fn kind(&self) -> WeightType {
         self.layout.kind
     }
 

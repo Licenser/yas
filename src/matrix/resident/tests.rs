@@ -1,6 +1,7 @@
 use super::{Region, copied};
 use crate::gguf::GgmlType;
 use crate::matrix::Matrix;
+use crate::quant::WeightType;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::select;
@@ -61,12 +62,12 @@ proptest! {
     #[test]
     fn blank_regions_hold_zeroed_matrices_of_the_shapes_asked(
         shapes in vec(
-            (select(vec![GgmlType::F32, GgmlType::Q8_0, GgmlType::IQ2_XXS]), 1_usize..4, 1_usize..3),
+            (select(WeightType::ALL), 1_usize..4, 1_usize..3),
             0..6,
         ),
     ) {
-        let shapes: Vec<(GgmlType, usize, usize)> = (shapes.into_iter())
-            .map(|(kind, rows, blocks)| (kind, rows, blocks * kind.layout().unwrap().block))
+        let shapes: Vec<(WeightType, usize, usize)> = (shapes.into_iter())
+            .map(|(kind, rows, blocks)| (kind, rows, blocks * kind.ggml().layout().unwrap().block))
             .collect();
         let residents = Region::blank(&shapes).unwrap().seal(None).unwrap();
         prop_assert_eq!(residents.len(), shapes.len());

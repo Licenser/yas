@@ -1,10 +1,11 @@
 use super::{Job, Matrix, MatrixError, multiply_all};
 use crate::gguf::GgmlType;
-use crate::quant::dequantize;
 use crate::quant::int8::{self, BLOCK, Q8Token};
+use crate::quant::{WeightType, dequantize};
 use half::{bf16, f16};
 use proptest::collection::vec;
 use proptest::prelude::*;
+use proptest::sample::select;
 
 /// MXFP4's levels by code, as an exponent of 128 scales them: by 1.
 const MXFP4_LEVELS: [f32; 16] = [
@@ -83,21 +84,9 @@ fn product() -> impl Strategy<Value = (GgmlType, usize, usize, Vec<u8>, Vec<f32>
 
 /// A kind with an integer product.
 fn integer_kind() -> impl Strategy<Value = GgmlType> {
-    prop_oneof![
-        Just(GgmlType::IQ2_XXS),
-        Just(GgmlType::IQ2_XS),
-        Just(GgmlType::IQ1_M),
-        Just(GgmlType::MXFP4),
-        Just(GgmlType::IQ3_XXS),
-        Just(GgmlType::IQ1_S),
-        Just(GgmlType::IQ3_S),
-        Just(GgmlType::IQ2_S),
-        Just(GgmlType::Q6_K),
-        Just(GgmlType::Q4_K),
-        Just(GgmlType::Q5_K),
-        Just(GgmlType::Q8_0),
-        Just(GgmlType::IQ4_NL),
-    ]
+    let all = WeightType::ALL.iter().copied();
+    let kinds = all.filter(|&kind| int8::product(kind).is_some());
+    select(kinds.map(WeightType::ggml).collect::<Vec<_>>())
 }
 
 /// [`product`] for a kind with an integer product, its bytes any.
@@ -218,9 +207,9 @@ proptest! {
         let matrix = Matrix::new(kind, &dims(rows, cols), &bytes).unwrap();
         let mut out = vec![f32::NAN; x.len() / cols * rows];
         matrix.apply(&x, &mut out);
-        let product = int8::product(kind).unwrap();
+        let product = int8::product(matrix.kind()).unwrap();
         for (t, token) in x.chunks_exact(cols).enumerate() {
-            let token = Q8Token::of(kind, token);
+            let token = Q8Token::of(matrix.kind(), token);
             for (r, row) in bytes.chunks_exact(bytes.len() / rows).enumerate() {
                 let mut alone = [f32::NAN];
                 product(row, std::slice::from_ref(&token), &mut alone);

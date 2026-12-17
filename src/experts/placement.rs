@@ -13,15 +13,15 @@ use crate::weights::plan::{Plan, Planned};
 /// 8-byte entry a 4 KiB page.
 pub(crate) const LOCKED_PER_TABLE_BYTE: usize = 512;
 
-/// Places `matrix` on `gpu` when it has a kernel for its type, else in memory.
+/// Places `matrix` on `gpu`, or in memory without one.
 pub(crate) fn plan_dense<'a>(
     plan: &mut Plan<'a>,
     gpu: Option<&'a Gpu>,
     matrix: Matrix<'a>,
 ) -> Result<Planned, GpuError> {
     match gpu {
-        Some(gpu) if gpu.multiplies(matrix.kind()) => plan.gpu(gpu, matrix),
-        _ => Ok(plan.memory(matrix)),
+        Some(gpu) => plan.gpu(gpu, matrix),
+        None => Ok(plan.memory(matrix)),
     }
 }
 
@@ -70,8 +70,8 @@ fn after_lent(
     order
 }
 
-/// Places `experts` on each GPU of `rooms` in turn, in `order`, each whose types it has kernels
-/// for and that fits in what is left of its room beside the page tables of what stays in memory;
+/// Places `experts` on each GPU of `rooms` in turn, in `order`, each that fits in what is left of
+/// its room beside the page tables of what stays in memory;
 /// the rest, and those on a later GPU as well, in memory; and the first GPU's last too, as many as
 /// `ram` holds. The later GPUs take the experts last that the first GPU keeps copies of in
 /// `borrowed` bytes between long passes.
@@ -89,7 +89,7 @@ pub(crate) fn plan_experts<'a>(
     let mut held = ram + plan.in_memory().0 + experts.iter().map(bytes).sum::<usize>();
     let mut gpu_of: Vec<Option<usize>> = vec![None; experts.len()];
     let mut later = Vec::new();
-    for (g, (gpu, room)) in rooms.iter_mut().enumerate() {
+    for (g, (_, room)) in rooms.iter_mut().enumerate() {
         if g == 1 {
             let left = order.iter().copied().filter(|&i| gpu_of[i].is_none());
             later = after_lent(left, |i| Bytes(span(&experts[i])), borrowed);
@@ -100,7 +100,7 @@ pub(crate) fn plan_experts<'a>(
             let stays = if g == 0 { held - bytes(expert) } else { held };
             let fits = || {
                 let tables = stays.div_ceil(LOCKED_PER_TABLE_BYTE);
-                span(expert) + tables <= room.0 && expert.iter().all(|m| gpu.multiplies(m.kind()))
+                span(expert) + tables <= room.0
             };
             if gpu_of[i].is_none() && fits() {
                 gpu_of[i] = Some(g);
@@ -135,7 +135,7 @@ pub(crate) fn plan_experts<'a>(
         let [gate, up, down] = *expert;
         let planned = match (g, &mut arena) {
             (0, Some(arena)) => {
-                let copies = arena.place(gpu, expert)?;
+                let copies = arena.place(expert)?;
                 let [g, u, d] = copies.expect("an arena that holds the first GPU's experts");
                 [(gate, g), (up, u), (down, d)].map(|(matrix, copy)| plan.gpu_in(gpu, matrix, copy))
             }

@@ -1,4 +1,4 @@
-use super::{QuantError, decoder, dequantize};
+use super::{QuantError, WeightType, decoder, dequantize};
 use crate::gguf::GgmlType;
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -104,15 +104,15 @@ fn decoders_decode_as_dequantize_does() {
         let mut out = decode(kind, blocks);
         let expected = out.clone();
         out.fill(f32::NAN);
-        decoder(kind).unwrap()(blocks, &mut out);
+        decoder(WeightType::of(kind).unwrap())(blocks, &mut out);
         assert_eq!(out, expected, "{kind}");
     }
 }
 
 #[test]
-fn types_without_a_decoder_have_none() {
+fn types_that_no_place_multiplies_are_none_of_weights() {
     for kind in [GgmlType::Q4_0, GgmlType::Q5_0, GgmlType::I32] {
-        assert!(decoder(kind).is_none(), "{kind}");
+        assert_eq!(WeightType::of(kind), None);
     }
 }
 

@@ -512,7 +512,7 @@ proptest! {
                     let len = Arena::span([Bytes(size); 3]).0;
                     let shortest =
                         before.iter().filter(|run| run.len() >= len).map(Range::len).min();
-                    let got = arena.place(&GPU, &[matrix.unwrap(); 3]).unwrap();
+                    let got = arena.place(&[matrix.unwrap(); 3]).unwrap();
                     prop_assert_eq!(got.is_some(), shortest.is_some());
                     if let Some(copies) = got {
                         let range = arena.range(copies.each_ref()).unwrap();

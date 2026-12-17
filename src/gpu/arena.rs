@@ -171,12 +171,11 @@ impl Arena {
     /// As [`Gpu::reserve`].
     pub fn place<const N: usize>(
         &mut self,
-        gpu: &Gpu,
         matrices: &[Matrix; N],
     ) -> Result<Option<[GpuMatrix; N]>, GpuError> {
         let mut shapes = [(0, 0); N];
         for (shape, matrix) in shapes.iter_mut().zip(matrices) {
-            *shape = gpu.shape(matrix)?;
+            *shape = Gpu::shape(matrix)?;
         }
         let sizes = matrices
             .each_ref()
@@ -220,7 +219,7 @@ impl Arena {
         gpu: &Gpu,
         matrices: &[Matrix; N],
     ) -> Result<Option<[GpuMatrix; N]>, GpuError> {
-        let Some(mut copies) = self.place(gpu, matrices)? else {
+        let Some(mut copies) = self.place(matrices)? else {
             return Ok(None);
         };
         let queued = (copies.iter_mut().zip(matrices)).try_for_each(|(copy, matrix)| {

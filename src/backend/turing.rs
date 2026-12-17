@@ -1,146 +1,79 @@
 //! Compute capability 7.5: int8 tiles of 16 × 16 × 16 on the tensor cores.
 
 use super::{
-    AttendWide, Backend, Common, DeepSeek, Delta, DeltaMany, Few, Floats, Grouped, IQ1_M_TABLES,
-    IQ2_XS_TABLES, IQ2_XXS_TABLES, Index, IndexWide, Levels, Many, Products, Qwen4, Rows, floats,
-    int8, rows_spread,
+    AttendWide, Backend, Common, DeepSeek, Delta, DeltaMany, Few, Grouped, IQ1_M_TABLES,
+    IQ2_XS_TABLES, IQ2_XXS_TABLES, Index, IndexWide, Many, Product, Qwen4, Rows, floats, levels,
+    rows_spread,
 };
 use crate::kernels::turing::matrix;
+use crate::quant::WeightType;
 
 pub(crate) struct Turing;
 
-impl Products for Turing {
-    type Levels = Levels;
-
-    fn iq2_xxs(&self) -> Levels {
-        Levels {
-            int8: int8!(matrix, IQ2_XXS),
-            many: Many::Tiles,
-            grouped: Grouped::Tiles,
-            few: rows_spread!(matrix, IQ2_XXS, IQ2_XXS_TABLES),
-        }
-    }
-
-    fn iq2_xs(&self) -> Levels {
-        Levels {
-            int8: int8!(matrix, IQ2_XS),
-            many: Many::Tiles,
-            grouped: Grouped::Tiles,
-            few: rows_spread!(matrix, IQ2_XS, IQ2_XS_TABLES),
-        }
-    }
-
-    fn iq1_m(&self) -> Levels {
-        Levels {
-            int8: int8!(matrix, IQ1_M),
-            many: Many::Tiles,
-            grouped: Grouped::Tiles,
-            few: rows_spread!(matrix, IQ1_M, IQ1_M_TABLES),
-        }
-    }
-
-    fn q4_k(&self) -> Levels {
-        Levels {
-            int8: int8!(matrix, Q4_K),
-            many: Many::Tiles,
-            grouped: Grouped::Tiles,
-            few: Few::Row(matrix::INT8_SPREAD_Q4_K),
-        }
-    }
-
-    fn q5_k(&self) -> Levels {
-        Levels {
-            int8: int8!(matrix, Q5_K),
-            many: Many::Tiles,
-            grouped: Grouped::Tiles,
-            few: Few::Row(matrix::INT8_SPREAD_Q5_K),
-        }
-    }
-
-    fn q6_k(&self) -> Levels {
-        Levels {
-            int8: int8!(matrix, Q6_K),
-            many: Many::Tiles,
-            grouped: Grouped::Tiles,
-            few: Few::Row(matrix::INT8_SPREAD_Q6_K),
-        }
-    }
-
-    fn q8_0(&self) -> Levels {
-        Levels {
-            int8: int8!(matrix, Q8_0),
-            many: Many::Tiles,
-            grouped: Grouped::Tiles,
-            few: Few::Row(matrix::INT8_SPREAD_Q8_0),
-        }
-    }
-
-    fn mxfp4(&self) -> Levels {
-        Levels {
-            int8: int8!(matrix, MXFP4),
-            many: Many::Tiles,
-            grouped: Grouped::Tiles,
-            few: Few::Apart,
-        }
-    }
-
-    fn iq3_xxs(&self) -> Levels {
-        Levels {
-            int8: int8!(matrix, IQ3_XXS),
-            many: Many::Tiles,
-            grouped: Grouped::Tiles,
-            few: Few::Apart,
-        }
-    }
-
-    fn iq1_s(&self) -> Levels {
-        Levels {
-            int8: int8!(matrix, IQ1_S),
-            many: Many::Tiles,
-            grouped: Grouped::Tiles,
-            few: Few::Apart,
-        }
-    }
-
-    fn iq3_s(&self) -> Levels {
-        Levels {
-            int8: int8!(matrix, IQ3_S),
-            many: Many::Tiles,
-            grouped: Grouped::Tiles,
-            few: Few::Apart,
-        }
-    }
-
-    fn iq2_s(&self) -> Levels {
-        Levels {
-            int8: int8!(matrix, IQ2_S),
-            many: Many::Tiles,
-            grouped: Grouped::Tiles,
-            few: Few::Apart,
-        }
-    }
-
-    fn iq4_nl(&self) -> Levels {
-        Levels {
-            int8: int8!(matrix, IQ4_NL),
-            many: Many::Tiles,
-            grouped: Grouped::Tiles,
-            few: Few::Apart,
-        }
-    }
-}
-
 impl Backend for Turing {
-    fn f32(&self) -> Floats {
-        floats!(matrix, F32)
-    }
-
-    fn f16(&self) -> Floats {
-        floats!(matrix, F16)
-    }
-
-    fn bf16(&self) -> Floats {
-        floats!(matrix, BF16)
+    fn product(&self, kind: WeightType) -> Product {
+        match kind {
+            WeightType::F32 => floats!(matrix, F32),
+            WeightType::F16 => floats!(matrix, F16),
+            WeightType::BF16 => floats!(matrix, BF16),
+            WeightType::IQ2_XXS => levels!(
+                matrix,
+                IQ2_XXS,
+                Many::Tiles,
+                Grouped::Tiles,
+                rows_spread!(matrix, IQ2_XXS, IQ2_XXS_TABLES)
+            ),
+            WeightType::IQ2_XS => levels!(
+                matrix,
+                IQ2_XS,
+                Many::Tiles,
+                Grouped::Tiles,
+                rows_spread!(matrix, IQ2_XS, IQ2_XS_TABLES)
+            ),
+            WeightType::IQ1_M => levels!(
+                matrix,
+                IQ1_M,
+                Many::Tiles,
+                Grouped::Tiles,
+                rows_spread!(matrix, IQ1_M, IQ1_M_TABLES)
+            ),
+            WeightType::Q4_K => levels!(
+                matrix,
+                Q4_K,
+                Many::Tiles,
+                Grouped::Tiles,
+                Few::Row(matrix::INT8_SPREAD_Q4_K)
+            ),
+            WeightType::Q5_K => levels!(
+                matrix,
+                Q5_K,
+                Many::Tiles,
+                Grouped::Tiles,
+                Few::Row(matrix::INT8_SPREAD_Q5_K)
+            ),
+            WeightType::Q6_K => levels!(
+                matrix,
+                Q6_K,
+                Many::Tiles,
+                Grouped::Tiles,
+                Few::Row(matrix::INT8_SPREAD_Q6_K)
+            ),
+            WeightType::Q8_0 => levels!(
+                matrix,
+                Q8_0,
+                Many::Tiles,
+                Grouped::Tiles,
+                Few::Row(matrix::INT8_SPREAD_Q8_0)
+            ),
+            WeightType::MXFP4 => levels!(matrix, MXFP4, Many::Tiles, Grouped::Tiles, Few::Apart),
+            WeightType::IQ3_XXS => {
+                levels!(matrix, IQ3_XXS, Many::Tiles, Grouped::Tiles, Few::Apart)
+            }
+            WeightType::IQ1_S => levels!(matrix, IQ1_S, Many::Tiles, Grouped::Tiles, Few::Apart),
+            WeightType::IQ3_S => levels!(matrix, IQ3_S, Many::Tiles, Grouped::Tiles, Few::Apart),
+            WeightType::IQ2_S => levels!(matrix, IQ2_S, Many::Tiles, Grouped::Tiles, Few::Apart),
+            WeightType::IQ4_NL => levels!(matrix, IQ4_NL, Many::Tiles, Grouped::Tiles, Few::Apart),
+        }
     }
 
     fn common(&self) -> Common {

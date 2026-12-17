@@ -4,9 +4,9 @@
 mod tests;
 
 use super::{Layout, Matrix};
-use crate::gguf::GgmlType;
 use crate::gpu::Locked;
 use crate::probes;
+use crate::quant::WeightType;
 use memmap2::{Mmap, MmapMut};
 use std::sync::{Arc, Once};
 use std::{fmt, io};
@@ -103,9 +103,9 @@ impl Region {
     /// # Panics
     ///
     /// When a shape is not one a matrix of its type can take.
-    pub fn blank(shapes: &[(GgmlType, usize, usize)]) -> io::Result<Self> {
-        let length = |&(kind, rows, cols): &(GgmlType, usize, usize)| {
-            let layout = kind.layout().expect("a type of known layout");
+    pub fn blank(shapes: &[(WeightType, usize, usize)]) -> io::Result<Self> {
+        let length = |&(kind, rows, cols): &(WeightType, usize, usize)| {
+            let layout = kind.ggml().layout().expect("a type of known layout");
             rows * cols / layout.block * layout.bytes
         };
         let lengths: Vec<usize> = shapes.iter().map(length).collect();
@@ -115,7 +115,7 @@ impl Region {
         let (mut layouts, mut starts, mut at) = (Vec::new(), Vec::new(), 0);
         for (&(kind, rows, cols), length) in shapes.iter().zip(lengths) {
             let dims = [cols as u64, rows as u64];
-            let matrix = Matrix::new(kind, &dims, &memory[at..at + length]);
+            let matrix = Matrix::new(kind.ggml(), &dims, &memory[at..at + length]);
             layouts.push(matrix.expect("a shape of its type").layout);
             starts.push(at);
             at += length;

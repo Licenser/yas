@@ -6,13 +6,13 @@ pub mod profile;
 #[cfg(test)]
 mod tests;
 
-use crate::gguf::GgmlType;
 use crate::gpu::{
     Arena, Buffer, Bytes, CopyMemory, Download, Form, Gpu, GpuError, GpuMatrix, Int8Rows,
     TokenFloats, TokenRows, Tokens as GpuTokens, int8_row_bytes,
 };
 use crate::matrix::{Matrix, Region, Resident, Split, Tokens};
 use crate::probes;
+use crate::quant::WeightType;
 use crate::rows::{RowKernels, Score};
 use crate::threads::crew;
 use crate::weights::Weights;
@@ -127,7 +127,7 @@ pub struct Picking {
 
 /// The types and shapes of an expert's gate, up and down matrices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Shape([(GgmlType, usize, usize); 3]);
+struct Shape([(WeightType, usize, usize); 3]);
 
 /// Page-locked places, freed or mapped, for experts that leave the GPU.
 #[derive(Debug, Default)]
@@ -186,7 +186,7 @@ impl Spare {
     }
 
     /// Places for matrices of `shapes`, in memory mapped and locked for `gpu`.
-    fn map(gpu: &Gpu, shapes: &[(GgmlType, usize, usize)]) -> Result<Vec<Resident>, MoveError> {
+    fn map(gpu: &Gpu, shapes: &[(WeightType, usize, usize)]) -> Result<Vec<Resident>, MoveError> {
         let mut region = Region::blank(shapes)?;
         let locked = gpu.lock(region.bytes_mut())?;
         Ok(region.seal(Some(locked))?)
@@ -504,7 +504,7 @@ impl<'a> Expert<'a> {
     /// memory it leaves.
     fn admit(&mut self, gpu: &'a Gpu, arena: &mut Arena) -> Result<[Resident; 3], MoveError> {
         assert!(
-            self.streams_to(gpu),
+            self.streams(),
             "an expert in memory that streams to the GPU"
         );
         let residents = (self.residents()).map(|residents| residents.map(Resident::clone));
@@ -532,10 +532,9 @@ impl<'a> Expert<'a> {
         Shape([shape(&self.gate), shape(&self.up), shape(&self.down)])
     }
 
-    /// Whether its matrices are in memory, of types `gpu` multiplies, so it can pass through it.
-    fn streams_to(&self, gpu: &Gpu) -> bool {
-        self.in_memory()
-            .is_some_and(|matrices| matrices.iter().all(|m| gpu.multiplies(m.kind())))
+    /// Whether its matrices are in memory, so it can pass through a GPU.
+    fn streams(&self) -> bool {
+        self.in_memory().is_some()
     }
 
     /// A copy of the expert on `gpu`, its matrices in memory queued on the GPU's copies.
@@ -981,8 +980,7 @@ impl<'a> Moe<'a> {
     pub fn streamed_sizes(&self, gpu: &Gpu, id: ExpertId) -> Option<[Bytes; 3]> {
         let expert = self.expert(id)?;
         let matrices = expert.in_memory()?;
-        (!expert.is_on(gpu) && expert.streams_to(gpu))
-            .then(|| matrices.map(|m| Bytes(m.bytes().len())))
+        (!expert.is_on(gpu) && expert.streams()).then(|| matrices.map(|m| Bytes(m.bytes().len())))
     }
 
     /// A copy on `gpu` of expert `id`, which streams there, over the memory of `old`, a copy of an
@@ -1154,7 +1152,7 @@ impl<'a> Moe<'a> {
         if let Some(on) = expert.matrices_on(gpu) {
             return Some(on.map(|matrix| Bytes(matrix.bytes().len())));
         }
-        let matrices = expert.in_memory().filter(|_| expert.streams_to(gpu))?;
+        let matrices = expert.in_memory()?;
         Some(matrices.map(|matrix| Bytes(matrix.bytes().len())))
     }
 
@@ -1168,7 +1166,7 @@ impl<'a> Moe<'a> {
 
     /// The layer's experts that stream to `gpu`.
     pub fn streamed(&self, gpu: &Gpu) -> impl Iterator<Item = ExpertId> {
-        let streams = |expert: &Expert| !expert.is_on(gpu) && expert.streams_to(gpu);
+        let streams = |expert: &Expert| !expert.is_on(gpu) && expert.streams();
         (0..self.experts.len())
             .map(ExpertId)
             .filter(move |&id| self.expert(id).is_some_and(streams))
@@ -1523,7 +1521,7 @@ impl<'a> Moe<'a> {
                 let late = (picks.chunk_by(|a, b| a.0 == b.0)).map(|group| group[0].0);
                 let late = late.filter(|&id| {
                     let copy = streamed.as_ref().and_then(|s| s.copy(id));
-                    let streams = |expert: &Expert| !expert.is_on(gpu) && expert.streams_to(gpu);
+                    let streams = |expert: &Expert| !expert.is_on(gpu) && expert.streams();
                     copy.is_none() && self.expert(id).is_some_and(streams)
                 });
                 Some(self.prefetch(gpu, late, routed)?)
@@ -1541,7 +1539,7 @@ impl<'a> Moe<'a> {
         };
         // A chunk's experts in memory pass through the GPU while the queues are tracked; a single
         // token's are quicker on the host, and an untracked pass copies only over kept copies.
-        let streams = |expert: &Expert| tokens > 1 && gpu.tracks() && expert.streams_to(gpu);
+        let streams = |expert: &Expert| tokens > 1 && gpu.tracks() && expert.streams();
         let (here, elsewhere): (Vec<&[Pick]>, Vec<&[Pick]>) =
             picks.chunk_by(|a, b| a.0 == b.0).partition(|group| {
                 let expert = on(group[0].0);

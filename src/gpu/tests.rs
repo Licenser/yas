@@ -7,6 +7,7 @@ use crate::backend::{Grouped, Levels, Many};
 use crate::deepseek41::fixture::Reference;
 use crate::gguf::GgmlType;
 use crate::matrix::{Matrix, Region};
+use crate::quant::{WeightType, int8};
 use cudarc::driver::sys::{self, CUpointer_attribute};
 use cudarc::driver::{CudaSlice, DevicePtr, DriverError, result};
 use half::{bf16, f16};
@@ -20,25 +21,12 @@ use std::sync::{Arc, LazyLock};
 use std::thread;
 use std::time::Duration;
 
-/// The types that hold floats.
-const FLOATS: [GgmlType; 3] = [GgmlType::F32, GgmlType::F16, GgmlType::BF16];
-
-/// The types that hold int8 levels.
-const LEVELS: [GgmlType; 13] = [
-    GgmlType::IQ2_XXS,
-    GgmlType::IQ2_XS,
-    GgmlType::IQ1_M,
-    GgmlType::Q4_K,
-    GgmlType::Q5_K,
-    GgmlType::Q6_K,
-    GgmlType::Q8_0,
-    GgmlType::MXFP4,
-    GgmlType::IQ3_XXS,
-    GgmlType::IQ1_S,
-    GgmlType::IQ3_S,
-    GgmlType::IQ2_S,
-    GgmlType::IQ4_NL,
-];
+/// The types that hold floats, and those that hold int8 levels.
+static KINDS: LazyLock<[Vec<GgmlType>; 2]> = LazyLock::new(|| {
+    let all = WeightType::ALL.iter().copied();
+    let (levels, floats): (Vec<_>, Vec<_>) = all.partition(|&kind| int8::product(kind).is_some());
+    [floats, levels].map(|kinds| kinds.into_iter().map(WeightType::ggml).collect())
+});
 
 /// The roomiest GPU of each architecture the machine has, the roomiest of all first, shared by the
 /// tests of this process: the tests of the kernels run each architecture's module.
@@ -68,7 +56,12 @@ pub(super) fn gpu_of(architecture: Architecture) -> &'static Gpu {
 /// The roomiest of [`GPUS`] that multiplies the IQ types' whole blocks at a time.
 pub(super) fn gpu_in_whole_blocks() -> &'static Gpu {
     GPUS.iter()
-        .find(|gpu| matches!(gpu.backend().iq2_xxs().grouped, Grouped::Whole(_)))
+        .find(|gpu| {
+            matches!(
+                gpu.levels_of(WeightType::IQ2_XXS).unwrap().grouped,
+                Grouped::Whole(_)
+            )
+        })
         .unwrap()
 }
 
@@ -232,7 +225,7 @@ fn products_on(gpu: &Gpu, matrix: &Matrix, x: &[f32]) -> Vec<f32> {
 }
 
 fn kind() -> impl Strategy<Value = GgmlType> {
-    prop_oneof![select(&FLOATS[..]), int8_kind()]
+    prop_oneof![select(&KINDS[0][..]), int8_kind()]
 }
 
 proptest! {
@@ -356,17 +349,14 @@ proptest! {
 fn chunks_of_every_int8_type_are_the_decoded_dot_products() {
     let mut rng = StdRng::seed_from_u64(7);
     for gpu in GPUS.iter() {
-        for (kind, tokens) in LEVELS
-            .into_iter()
-            .flat_map(|kind| [(kind, 20), (kind, 130)])
-        {
-            assert!(
-                gpu.multiplies_in_int8(kind, 256),
-                "{kind:?} in int8 on {gpu:?}"
-            );
+        for (kind, tokens) in KINDS[1].iter().flat_map(|&kind| [(kind, 20), (kind, 130)]) {
             let (rows, cols) = (130, 256);
             let bytes = drawn(kind, rows, cols, &mut rng);
             let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
+            assert!(
+                gpu.multiplies_in_int8(matrix.kind(), cols),
+                "{kind:?} in int8 on {gpu:?}"
+            );
             let x: Vec<f32> = (0..tokens * cols)
                 .map(|_| rng.random_range(-1.0..1.0))
                 .collect();
@@ -389,11 +379,7 @@ fn a_few_tokens_give_each_tokens_single_products() {
     let mut rng = StdRng::seed_from_u64(9);
     let shapes = [(13, 256), (130, 2304), (3, 8448)];
     for gpu in GPUS.iter() {
-        for (kind, (rows, cols)) in FLOATS
-            .into_iter()
-            .chain(LEVELS)
-            .flat_map(|k| shapes.map(|s| (k, s)))
-        {
+        for (kind, (rows, cols)) in KINDS.iter().flatten().flat_map(|&k| shapes.map(|s| (k, s))) {
             let bytes = drawn(kind, rows, cols, &mut rng);
             let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
             for tokens in [2, 5, 8] {
@@ -423,13 +409,13 @@ fn single_tokens_of_every_int8_type_are_int8_dot_products() {
     // The last two rows are as wide as the kernels stage a token, and wider.
     let shapes = [(13, 256), (130, 2304), (9, 5120), (2, 8192), (3, 8448)];
     for gpu in GPUS.iter() {
-        for (kind, (rows, cols)) in LEVELS.into_iter().flat_map(|k| shapes.map(|s| (k, s))) {
-            assert!(
-                gpu.multiplies_in_int8(kind, cols),
-                "{kind:?} in int8 on {gpu:?}"
-            );
+        for (kind, (rows, cols)) in KINDS[1].iter().flat_map(|&k| shapes.map(|s| (k, s))) {
             let bytes = drawn(kind, rows, cols, &mut rng);
             let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
+            assert!(
+                gpu.multiplies_in_int8(matrix.kind(), cols),
+                "{kind:?} in int8 on {gpu:?}"
+            );
             let x: Vec<f32> = (0..cols).map(|_| rng.random_range(-1.0..1.0)).collect();
             let off = off_from_decoded(gpu, &matrix, &x, &products_on(gpu, &matrix, &x));
             assert!(
@@ -451,7 +437,7 @@ fn few_tokens_of_every_int8_type_together_are_int8_dot_products() {
     let (count, rows, cols) = (3, 35, 2304);
     let dims = [cols as u64, rows as u64];
     for gpu in GPUS.iter() {
-        for kind in LEVELS {
+        for &kind in &KINDS[1] {
             let bytes: Vec<Vec<u8>> = (0..count)
                 .map(|_| drawn(kind, rows, cols, &mut rng))
                 .collect();
@@ -486,7 +472,7 @@ fn few_tokens_of_every_int8_type_together_are_int8_dot_products() {
 }
 
 fn int8_kind() -> impl Strategy<Value = GgmlType> {
-    select(&LEVELS[..])
+    select(&KINDS[1][..])
 }
 
 proptest! {
@@ -1127,7 +1113,7 @@ fn half_products_of_listed_rows_are_those_of_the_rows_gathered() {
 
 /// Tokens from which the GPU decodes a matrix to f16 once.
 fn decoded_from() -> usize {
-    match GPU.levels_of(GgmlType::Q8_0).unwrap().many {
+    match GPU.levels_of(WeightType::Q8_0).unwrap().many {
         Many::Decoded { from, .. } => from,
         Many::Tiles => panic!("a GPU that decodes matrices once"),
     }
@@ -1223,7 +1209,7 @@ fn many_tokens_of_float_matrices_are_the_decoded_dot_products() {
     let mut rng = StdRng::seed_from_u64(11);
     let (rows, cols, tokens) = (130, 256, 520);
     for gpu in GPUS.iter() {
-        for kind in FLOATS {
+        for &kind in &KINDS[0] {
             let bytes = drawn(kind, rows, cols, &mut rng);
             let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
             let x: Vec<f32> = (0..tokens * cols)

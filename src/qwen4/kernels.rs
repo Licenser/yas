@@ -4,9 +4,9 @@
 mod tests;
 
 use crate::backend::Qwen4;
-use crate::gguf::GgmlType;
 use crate::gpu::{Buffer, Gpu, GpuError, GpuMatrix, int8_row_bytes};
 use crate::index::IndexKernels;
+use crate::quant::WeightType;
 use crate::rows::{RowKernels, THREADS, int, spread};
 use crate::tokens::TokenId;
 use cudarc::driver::{CudaFunction, CudaSlice, CudaView, DeviceRepr, LaunchConfig, PushKernelArg};
@@ -390,13 +390,24 @@ impl<'g> Kernels<'g> {
     }
 
     /// The kernel that reads an up projection of `kind`, where it has one.
-    fn read_up(&self, kind: GgmlType) -> Option<&CudaFunction> {
+    fn read_up(&self, kind: WeightType) -> Option<&CudaFunction> {
         match kind {
-            GgmlType::Q4_K => Some(&self.functions.hyper_read_up_q4_k),
-            GgmlType::Q5_K => Some(&self.functions.hyper_read_up_q5_k),
-            GgmlType::Q6_K => Some(&self.functions.hyper_read_up_q6_k),
-            GgmlType::Q8_0 => Some(&self.functions.hyper_read_up_q8_0),
-            _ => None,
+            WeightType::Q4_K => Some(&self.functions.hyper_read_up_q4_k),
+            WeightType::Q5_K => Some(&self.functions.hyper_read_up_q5_k),
+            WeightType::Q6_K => Some(&self.functions.hyper_read_up_q6_k),
+            WeightType::Q8_0 => Some(&self.functions.hyper_read_up_q8_0),
+            WeightType::F32
+            | WeightType::F16
+            | WeightType::BF16
+            | WeightType::IQ2_XXS
+            | WeightType::IQ2_XS
+            | WeightType::IQ1_M
+            | WeightType::MXFP4
+            | WeightType::IQ3_XXS
+            | WeightType::IQ1_S
+            | WeightType::IQ3_S
+            | WeightType::IQ2_S
+            | WeightType::IQ4_NL => None,
         }
     }
 
@@ -464,7 +475,7 @@ impl<'g> Kernels<'g> {
     }
 
     /// Whether [`Kernels::hyper_read_persistent`] reads a single token's `copies` streams of `dim`
-    /// values through `down` and `up`: [`GgmlType::Q8_0`] projections the GPU multiplies a token
+    /// values through `down` and `up`: [`WeightType::Q8_0`] projections the GPU multiplies a token
     /// with in int8, of a shape it has a kernel for, and no more blocks to wait at the barriers
     /// than the GPU runs at once, one a multiprocessor.
     #[must_use]
@@ -476,7 +487,7 @@ impl<'g> Kernels<'g> {
         copies: usize,
     ) -> bool {
         let (width, rank) = (copies * dim, up.cols());
-        let int8 = |m: &&GpuMatrix| m.kind() == GgmlType::Q8_0 && self.gpu.takes_int8(m, 1);
+        let int8 = |m: &&GpuMatrix| m.kind() == WeightType::Q8_0 && self.gpu.takes_int8(m, 1);
         [down, up].iter().all(int8)
             && (down.cols(), up.rows()) == (width, width)
             && down.rows() >= rank
@@ -607,7 +618,7 @@ impl<'g> Kernels<'g> {
             used,
         };
         self.reads_persistent(down, up, dim, copies)
-            && router.kind() == GgmlType::F32
+            && router.kind() == WeightType::F32
             && router.cols() == dim
             && self.routed_read(shape).is_some()
     }
@@ -728,13 +739,24 @@ impl<'g> Kernels<'g> {
     }
 
     /// The kernel that reads an out projection of `kind`, where it has one.
-    fn write_out(&self, kind: GgmlType) -> Option<&CudaFunction> {
+    fn write_out(&self, kind: WeightType) -> Option<&CudaFunction> {
         match kind {
-            GgmlType::Q4_K => Some(&self.functions.hyper_write_out_q4_k),
-            GgmlType::Q5_K => Some(&self.functions.hyper_write_out_q5_k),
-            GgmlType::Q6_K => Some(&self.functions.hyper_write_out_q6_k),
-            GgmlType::Q8_0 => Some(&self.functions.hyper_write_out_q8_0),
-            _ => None,
+            WeightType::Q4_K => Some(&self.functions.hyper_write_out_q4_k),
+            WeightType::Q5_K => Some(&self.functions.hyper_write_out_q5_k),
+            WeightType::Q6_K => Some(&self.functions.hyper_write_out_q6_k),
+            WeightType::Q8_0 => Some(&self.functions.hyper_write_out_q8_0),
+            WeightType::F32
+            | WeightType::F16
+            | WeightType::BF16
+            | WeightType::IQ2_XXS
+            | WeightType::IQ2_XS
+            | WeightType::IQ1_M
+            | WeightType::MXFP4
+            | WeightType::IQ3_XXS
+            | WeightType::IQ1_S
+            | WeightType::IQ3_S
+            | WeightType::IQ2_S
+            | WeightType::IQ4_NL => None,
         }
     }
 

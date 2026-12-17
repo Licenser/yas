@@ -1,27 +1,16 @@
-use super::{BLOCK, GROUP, Q8Token, native::Native, product, product_on, quantized};
-use crate::gguf::GgmlType;
-use crate::quant::dequantize;
+use super::{BLOCK, GROUP, Q8Token, native, product, quantized};
+use crate::quant::{WeightType, dequantize};
 use half::f16;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use std::ops::Range;
+use std::sync::LazyLock;
 
-/// The kinds with an integer product.
-const KINDS: [GgmlType; 13] = [
-    GgmlType::IQ2_XXS,
-    GgmlType::IQ2_XS,
-    GgmlType::IQ1_M,
-    GgmlType::MXFP4,
-    GgmlType::IQ3_XXS,
-    GgmlType::IQ1_S,
-    GgmlType::IQ3_S,
-    GgmlType::IQ2_S,
-    GgmlType::Q6_K,
-    GgmlType::Q4_K,
-    GgmlType::Q5_K,
-    GgmlType::Q8_0,
-    GgmlType::IQ4_NL,
-];
+/// The types with an integer product.
+static KINDS: LazyLock<Vec<WeightType>> = LazyLock::new(|| {
+    let all = WeightType::ALL.iter().copied();
+    all.filter(|&kind| product(kind).is_some()).collect()
+});
 
 /// Activations spread over magnitudes, in `blocks` whole blocks.
 fn activations(blocks: usize) -> impl Strategy<Value = Vec<f32>> {
@@ -29,19 +18,14 @@ fn activations(blocks: usize) -> impl Strategy<Value = Vec<f32>> {
     vec(value, blocks * BLOCK)
 }
 
-/// Whether weights of `kind` are stored above a minimum.
-fn has_minimum(kind: GgmlType) -> bool {
-    matches!(kind, GgmlType::Q4_K | GgmlType::Q5_K)
-}
-
 /// `bytes`, blocks of `kind`, with each super-block scale set to `scale`; `MXFP4` blocks keep
 /// exponents of their own, of scales from 2^-8 to 2^7.
-fn scaled(kind: GgmlType, mut bytes: Vec<u8>, scale: f16) -> Vec<u8> {
-    let size = kind.layout().unwrap().bytes;
+fn scaled(kind: WeightType, mut bytes: Vec<u8>, scale: f16) -> Vec<u8> {
+    let size = kind.ggml().layout().unwrap().bytes;
     for block in bytes.chunks_exact_mut(size) {
-        if kind == GgmlType::MXFP4 {
+        if kind == WeightType::MXFP4 {
             block[0] = 120 + block[0] % 16;
-        } else if kind == GgmlType::IQ1_M {
+        } else if kind == WeightType::IQ1_M {
             // The scale's four nibbles top the block's last four 16-bit words.
             for i in 0..4 {
                 let at = 48 + 2 * i;
@@ -49,11 +33,11 @@ fn scaled(kind: GgmlType, mut bytes: Vec<u8>, scale: f16) -> Vec<u8> {
                 let word = word | (scale.to_bits() >> (4 * i) & 0xF) << 12;
                 block[at..at + 2].copy_from_slice(&word.to_le_bytes());
             }
-        } else if kind == GgmlType::Q6_K {
+        } else if kind == WeightType::Q6_K {
             block[208..].copy_from_slice(&scale.to_le_bytes());
         } else {
             block[..2].copy_from_slice(&scale.to_le_bytes());
-            if has_minimum(kind) {
+            if kind.has_minimums() {
                 block[2..4].copy_from_slice(&scale.to_le_bytes());
             }
         }
@@ -62,9 +46,9 @@ fn scaled(kind: GgmlType, mut bytes: Vec<u8>, scale: f16) -> Vec<u8> {
 }
 
 /// A kind with an integer product, a row of it with a scale within ±1, and tokens as long.
-fn case(tokens: Range<usize>) -> impl Strategy<Value = (GgmlType, Vec<u8>, Vec<Q8Token>)> {
+fn case(tokens: Range<usize>) -> impl Strategy<Value = (WeightType, Vec<u8>, Vec<Q8Token>)> {
     (prop::sample::select(&KINDS[..]), 1_usize..4).prop_flat_map(move |(kind, blocks)| {
-        let layout = kind.layout().unwrap();
+        let layout = kind.ggml().layout().unwrap();
         let size = blocks * BLOCK / layout.block * layout.bytes;
         (
             Just(kind),
@@ -112,12 +96,12 @@ proptest! {
         let mut got = vec![f32::NAN; tokens.len()];
         product(kind).unwrap()(&row, &tokens, &mut got);
         let mut weights = vec![0.0; tokens[0].values.len()];
-        dequantize(kind, &row, &mut weights).unwrap();
+        dequantize(kind.ggml(), &row, &mut weights).unwrap();
         for (t, (token, got)) in tokens.iter().zip(got).enumerate() {
             let terms = weights.iter().zip(decoded(token)).map(|(w, x)| f64::from(*w) * f64::from(x));
             let exact: f64 = terms.clone().sum();
             let mut magnitude: f64 = terms.map(f64::abs).sum();
-            if has_minimum(kind) {
+            if kind.has_minimums() {
                 // A level and its minimum round apart: up to 31 steps of scale and one of minimum.
                 let unit = f64::from(f16::from_le_bytes([row[0], row[1]]).to_f32()).abs();
                 magnitude += decoded(token).iter().map(|x| f64::from(x.abs())).sum::<f64>() * unit * 63.0 * 32.0;
@@ -149,7 +133,7 @@ proptest! {
         let mut got = vec![f32::NAN; tokens.len()];
         product(kind).unwrap()(&row, &tokens, &mut got);
         let mut want = vec![f32::NAN; tokens.len()];
-        product_on(&Native, kind).unwrap()(&row, &tokens, &mut want);
+        native::product(kind).unwrap()(&row, &tokens, &mut want);
         prop_assert_eq!(got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), want.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
     }
 
@@ -158,7 +142,7 @@ proptest! {
     fn single_tokens_are_the_scalar_products((kind, row, tokens) in case(1..2)) {
         let (mut got, mut want) = ([f32::NAN], [f32::NAN]);
         product(kind).unwrap()(&row, &tokens, &mut got);
-        product_on(&Native, kind).unwrap()(&row, &tokens, &mut want);
+        native::product(kind).unwrap()(&row, &tokens, &mut want);
         prop_assert_eq!(got[0].to_bits(), want[0].to_bits());
     }
 
@@ -182,11 +166,4 @@ fn zeros_quantize_to_zeros() {
 #[should_panic(expected = "whole")]
 fn tokens_are_whole_blocks() {
     let _ = Q8Token::new(&[1.0; BLOCK + 1]);
-}
-
-#[test]
-fn kinds_without_an_integer_product_have_none() {
-    for kind in [GgmlType::F32, GgmlType::F16, GgmlType::BF16] {
-        assert!(product(kind).is_none(), "{kind}");
-    }
 }

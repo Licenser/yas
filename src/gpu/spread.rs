@@ -6,8 +6,8 @@ mod tests;
 
 use super::{Gpu, GpuError, GpuMatrix, int8_row_bytes};
 use crate::backend::{Few, Levels};
-use crate::gguf::GgmlType;
 use crate::kernels::Kernel;
+use crate::quant::WeightType;
 use cudarc::driver::{CudaSlice, CudaViewMut, DevicePtr, DeviceRepr, LaunchConfig, PushKernelArg};
 
 /// Most matrices a launch takes, the kernels' `SPREAD_MATRICES`.
@@ -234,7 +234,7 @@ impl Gpu {
     fn spread_for(
         &self,
         sums: Sums,
-        kind: GgmlType,
+        kind: WeightType,
         rows: usize,
         cols: usize,
     ) -> Option<&Few<Kernel>> {
@@ -285,13 +285,16 @@ impl Gpu {
         };
         let (rows, cols) = (like.rows(), like.cols());
         let held = rounded.len() / int8_row_bytes(cols);
-        for (kind, Levels { few, .. }) in &self.levels {
+        for &kind in WeightType::ALL {
+            let Some(Levels { few, .. }) = self.levels_of(kind) else {
+                continue;
+            };
             let most_rows = self.most_rows(few, cols);
             let most_tokens = most_rows.min(if few.few_bit() { FEW } else { MOST });
             let mut read = Vec::new();
             let mut pieces = Vec::new();
             for (matrix, &(first, tokens)) in matrices.iter().zip(spans) {
-                if matrix.kind != *kind || tokens == 0 {
+                if matrix.kind != kind || tokens == 0 {
                     continue;
                 }
                 assert!(few.take(sums, rows, cols), "a shape the kernels take");

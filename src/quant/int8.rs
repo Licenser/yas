@@ -1,10 +1,7 @@
 //! Products of quantized rows with activations quantized to 8 bits, summed in integers.
 
 use super::grids::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KVALUES_IQ4NL};
-use super::u16_at;
-use super::{MXFP4_LEVELS, e8m0_half};
-use crate::backend::Products;
-use crate::gguf::GgmlType;
+use super::{MXFP4_LEVELS, WeightType, e8m0_half, u16_at};
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
@@ -44,9 +41,9 @@ impl Q8Token {
     ///
     /// When `x` is not whole blocks.
     #[must_use]
-    pub fn of(kind: GgmlType, x: &[f32]) -> Self {
+    pub fn of(kind: WeightType, x: &[f32]) -> Self {
         let mut token = Self::new(x);
-        if matches!(kind, GgmlType::Q4_K | GgmlType::Q5_K) {
+        if kind.has_minimums() {
             let (subs, _) = token.values.as_chunks::<SUB>();
             let sum = |values: &[i8; SUB]| values.iter().map(|&v| i16::from(v)).sum();
             token.sums = subs.iter().map(sum).collect();
@@ -96,20 +93,14 @@ fn quantized(x: &[f32]) -> Q8Token {
 /// values made by [`Q8Token::of`] for the type, one product per token.
 pub type Product = fn(&[u8], &[Q8Token], &mut [f32]);
 
-/// The integer product `cpu` has for rows of `kind`, if it holds int8 levels.
-fn product_on(cpu: &impl Products<Levels = Product>, kind: GgmlType) -> Option<Product> {
-    let all = cpu.levels().into_iter();
-    all.filter(|(of, _)| *of == kind).map(|(_, p)| p).next()
-}
-
-/// The integer product for rows of `kind`, if it has one: in vectors where the CPU has them.
+/// The integer product for rows of `kind`, if they hold levels: in vectors where the CPU has them.
 #[must_use]
-pub fn product(kind: GgmlType) -> Option<Product> {
+pub fn product(kind: WeightType) -> Option<Product> {
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("f16c") {
-        return product_on(&avx2::Avx2, kind);
+        return avx2::product(kind);
     }
-    product_on(&native::Native, kind)
+    native::product(kind)
 }
 
 /// Tokens whose sums are kept together, so each sub-block is decoded once for all of them.
@@ -1042,115 +1033,80 @@ macro_rules! integers {
 }
 use integers;
 
-/// The products of each type in `$simd`'s operations, compiled with `$features`.
+/// The integer product of each type in `$simd`'s operations, compiled with `$features`.
 macro_rules! products_in {
     (#[$features:meta] $simd:ident) => {
-        impl Products for $simd {
-            type Levels = Product;
-
-            fn iq2_xxs(&self) -> Product {
-                integers!(
+        /// The integer product for rows of `kind`, if they hold levels.
+        pub(super) fn product(kind: WeightType) -> Option<Product> {
+            let product: Product = match kind {
+                WeightType::F32 | WeightType::F16 | WeightType::BF16 => return None,
+                WeightType::IQ2_XXS => integers!(
                     #[$features]
                     $simd,
                     iq2_xxs
-                )
-            }
-
-            fn iq2_xs(&self) -> Product {
-                integers!(
+                ),
+                WeightType::IQ2_XS => integers!(
                     #[$features]
                     $simd,
                     iq2_xs
-                )
-            }
-
-            fn iq1_m(&self) -> Product {
-                integers!(
+                ),
+                WeightType::IQ1_M => integers!(
                     #[$features]
                     $simd,
                     iq1_m
-                )
-            }
-
-            fn q4_k(&self) -> Product {
-                integers!(
+                ),
+                WeightType::Q4_K => integers!(
                     #[$features]
                     $simd,
                     q4_k
-                )
-            }
-
-            fn q5_k(&self) -> Product {
-                integers!(
+                ),
+                WeightType::Q5_K => integers!(
                     #[$features]
                     $simd,
                     q5_k
-                )
-            }
-
-            fn q6_k(&self) -> Product {
-                integers!(
+                ),
+                WeightType::Q6_K => integers!(
                     #[$features]
                     $simd,
                     q6_k
-                )
-            }
-
-            fn mxfp4(&self) -> Product {
-                integers!(
-                    #[$features]
-                    $simd,
-                    mxfp4
-                )
-            }
-
-            fn iq3_xxs(&self) -> Product {
-                integers!(
-                    #[$features]
-                    $simd,
-                    iq3_xxs
-                )
-            }
-
-            fn iq1_s(&self) -> Product {
-                integers!(
-                    #[$features]
-                    $simd,
-                    iq1_s
-                )
-            }
-
-            fn iq3_s(&self) -> Product {
-                integers!(
-                    #[$features]
-                    $simd,
-                    iq3_s
-                )
-            }
-
-            fn iq2_s(&self) -> Product {
-                integers!(
-                    #[$features]
-                    $simd,
-                    iq2_s
-                )
-            }
-
-            fn q8_0(&self) -> Product {
-                integers!(
+                ),
+                WeightType::Q8_0 => integers!(
                     #[$features]
                     $simd,
                     q8_0
-                )
-            }
-
-            fn iq4_nl(&self) -> Product {
-                integers!(
+                ),
+                WeightType::MXFP4 => integers!(
+                    #[$features]
+                    $simd,
+                    mxfp4
+                ),
+                WeightType::IQ3_XXS => integers!(
+                    #[$features]
+                    $simd,
+                    iq3_xxs
+                ),
+                WeightType::IQ1_S => integers!(
+                    #[$features]
+                    $simd,
+                    iq1_s
+                ),
+                WeightType::IQ3_S => integers!(
+                    #[$features]
+                    $simd,
+                    iq3_s
+                ),
+                WeightType::IQ2_S => integers!(
+                    #[$features]
+                    $simd,
+                    iq2_s
+                ),
+                WeightType::IQ4_NL => integers!(
                     #[$features]
                     $simd,
                     iq4_nl
-                )
-            }
+                ),
+            };
+            Some(product)
         }
     };
 }

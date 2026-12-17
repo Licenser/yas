@@ -75,7 +75,7 @@ impl<'a> Card<'a> {
                 if !on {
                     return Ok(plan.memory(matrix));
                 }
-                let placed = arena.place(self.gpu, &[matrix])?;
+                let placed = arena.place(&[matrix])?;
                 let [copy] = placed.expect("an arena of the size of its matrices");
                 Ok(plan.gpu_in(self.gpu, matrix, copy))
             })

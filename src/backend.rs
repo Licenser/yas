@@ -11,58 +11,13 @@ pub(crate) use ampere::Ampere;
 pub(crate) use blackwell::Blackwell;
 pub(crate) use turing::Turing;
 
-use crate::gguf::GgmlType;
 use crate::kernels::Entry;
-
-/// How the CPU or an architecture of GPUs multiplies matrices of each type that holds int8 levels.
-pub(crate) trait Products {
-    /// What it runs for one type.
-    type Levels;
-
-    fn iq2_xxs(&self) -> Self::Levels;
-    fn iq2_xs(&self) -> Self::Levels;
-    fn iq1_m(&self) -> Self::Levels;
-    fn q4_k(&self) -> Self::Levels;
-    fn q5_k(&self) -> Self::Levels;
-    fn q6_k(&self) -> Self::Levels;
-    fn q8_0(&self) -> Self::Levels;
-    fn mxfp4(&self) -> Self::Levels;
-    fn iq3_xxs(&self) -> Self::Levels;
-    fn iq1_s(&self) -> Self::Levels;
-    fn iq3_s(&self) -> Self::Levels;
-    fn iq2_s(&self) -> Self::Levels;
-    fn iq4_nl(&self) -> Self::Levels;
-
-    /// What it runs for each type.
-    fn levels(&self) -> [(GgmlType, Self::Levels); 13] {
-        [
-            (GgmlType::IQ2_XXS, self.iq2_xxs()),
-            (GgmlType::IQ2_XS, self.iq2_xs()),
-            (GgmlType::IQ1_M, self.iq1_m()),
-            (GgmlType::Q4_K, self.q4_k()),
-            (GgmlType::Q5_K, self.q5_k()),
-            (GgmlType::Q6_K, self.q6_k()),
-            (GgmlType::Q8_0, self.q8_0()),
-            (GgmlType::MXFP4, self.mxfp4()),
-            (GgmlType::IQ3_XXS, self.iq3_xxs()),
-            (GgmlType::IQ1_S, self.iq1_s()),
-            (GgmlType::IQ3_S, self.iq3_s()),
-            (GgmlType::IQ2_S, self.iq2_s()),
-            (GgmlType::IQ4_NL, self.iq4_nl()),
-        ]
-    }
-}
+use crate::quant::WeightType;
 
 /// An architecture of GPUs, with the kernels it runs for each operation.
-pub(crate) trait Backend: Products<Levels = Levels> + Sync {
-    /// Products of `F32` matrices.
-    fn f32(&self) -> Floats;
-
-    /// Products of `F16` matrices.
-    fn f16(&self) -> Floats;
-
-    /// Products of `BF16` matrices.
-    fn bf16(&self) -> Floats;
+pub(crate) trait Backend: Sync {
+    /// What multiplies matrices of `kind`.
+    fn product(&self, kind: WeightType) -> Product;
 
     /// The kernels beside the products, for matrices of any type.
     fn common(&self) -> Common;
@@ -259,6 +214,13 @@ pub(crate) enum IndexWide<K = Entry> {
     Scores,
 }
 
+/// How a GPU multiplies matrices of one type.
+#[derive(Clone, Debug)]
+pub(crate) enum Product<K = Entry> {
+    Floats(Floats<K>),
+    Levels(Box<Levels<K>>),
+}
+
 /// The kernels that multiply matrices of one type of floats.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Floats<K = Entry> {
@@ -398,39 +360,45 @@ const IQ2_XXS_TABLES: usize = (256 + 128) * 4;
 const IQ2_XS_TABLES: usize = (512 + 128) * 4;
 const IQ1_M_TABLES: usize = 2 * 2048 * 4;
 
-/// The [`Floats`] of `$kind` in the module `$matrix`.
+/// The product of `$kind`, floats, in the module `$matrix`.
 macro_rules! floats {
     ($matrix:ident, $kind:ident) => {
         pastey::paste! {
-            crate::backend::Floats {
+            crate::backend::Product::Floats(crate::backend::Floats {
                 rows: $matrix::[<MATRIX_ $kind>],
                 tiled: $matrix::[<TILED_ $kind>],
-            }
+            })
         }
     };
 }
 use floats;
 
-/// The [`Int8`] kernels of `$kind` in the module `$matrix`.
-macro_rules! int8 {
-    ($matrix:ident, $kind:ident) => {
+/// The product of `$kind`, int8 levels, in the module `$matrix`: its [`Int8`] kernels beside `$many`,
+/// `$grouped` and `$few`.
+macro_rules! levels {
+    ($matrix:ident, $kind:ident, $many:expr, $grouped:expr, $few:expr) => {
         pastey::paste! {
-            crate::backend::Int8 {
-                floats: $matrix::[<MATRIX_ $kind>],
-                wide: $matrix::[<INT8_ $kind>],
-                narrow: $matrix::[<INT8_ $kind _32>],
-                grouped_wide: $matrix::[<INT8_GROUPED_ $kind _128>],
-                grouped: $matrix::[<INT8_GROUPED_ $kind>],
-                single: $matrix::[<INT8_ $kind _1>],
-                few: $matrix::[<INT8_ $kind _8>],
-                grouped_single: $matrix::[<INT8_GROUPED_ $kind _1>],
-                grouped_few: $matrix::[<INT8_GROUPED_ $kind _8>],
-                spans_few: $matrix::[<INT8_SPANS_ $kind _8>],
-                picked: $matrix::[<INT8_PICKED_ $kind _1>],
-                one_row: $matrix::[<INT8_ONE_ROW_ $kind _1>],
-                one_row_few: $matrix::[<INT8_ONE_ROW_ $kind _8>],
-            }
+            crate::backend::Product::Levels(Box::new(crate::backend::Levels {
+                int8: crate::backend::Int8 {
+                    floats: $matrix::[<MATRIX_ $kind>],
+                    wide: $matrix::[<INT8_ $kind>],
+                    narrow: $matrix::[<INT8_ $kind _32>],
+                    grouped_wide: $matrix::[<INT8_GROUPED_ $kind _128>],
+                    grouped: $matrix::[<INT8_GROUPED_ $kind>],
+                    single: $matrix::[<INT8_ $kind _1>],
+                    few: $matrix::[<INT8_ $kind _8>],
+                    grouped_single: $matrix::[<INT8_GROUPED_ $kind _1>],
+                    grouped_few: $matrix::[<INT8_GROUPED_ $kind _8>],
+                    spans_few: $matrix::[<INT8_SPANS_ $kind _8>],
+                    picked: $matrix::[<INT8_PICKED_ $kind _1>],
+                    one_row: $matrix::[<INT8_ONE_ROW_ $kind _1>],
+                    one_row_few: $matrix::[<INT8_ONE_ROW_ $kind _8>],
+                },
+                many: $many,
+                grouped: $grouped,
+                few: $few,
+            }))
         }
     };
 }
-use int8;
+use levels;

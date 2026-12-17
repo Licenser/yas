@@ -417,7 +417,7 @@ fn plan_held<'a>(
     }
     let mut arena = gpu.arena(span(layers.iter().flatten()))?;
     let experts = layers.iter().flatten().map(|expert| {
-        let copies = arena.place(gpu, expert)?;
+        let copies = arena.place(expert)?;
         let [g, u, d] = copies.expect("an arena that holds every expert");
         let [gate, up, down] = *expert;
         Ok([(gate, g), (up, u), (down, d)].map(|(matrix, copy)| plan.gpu_in(gpu, matrix, copy)))

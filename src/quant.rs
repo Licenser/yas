@@ -6,6 +6,7 @@ pub mod int8;
 use crate::gguf::GgmlType;
 use grids::{IQ1S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS, KVALUES_IQ4NL};
 use half::{bf16, f16};
+use std::fmt;
 
 /// Why values could not be decoded.
 #[derive(Debug, thiserror::Error)]
@@ -23,40 +24,104 @@ pub enum QuantError {
 /// Decodes `bytes`, whole blocks of one type, into `out`, which holds exactly their values.
 pub type Decode = fn(&[u8], &mut [f32]);
 
-/// The decoder for `kind`, if it has one.
+/// Declares the types of weights, named as ggml names them.
+macro_rules! weight_types {
+    ($($kind:ident)+) => {
+        /// A type that the CPU and every GPU multiply matrices of.
+        #[expect(non_camel_case_types, reason = "named as ggml names them")]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum WeightType {
+            $($kind,)+
+        }
+
+        impl WeightType {
+            /// Every type, each at its place among them.
+            pub const ALL: &[Self] = &[$(Self::$kind,)+];
+
+            /// The type as a file names it.
+            #[must_use]
+            pub const fn ggml(self) -> GgmlType {
+                match self {
+                    $(Self::$kind => GgmlType::$kind,)+
+                }
+            }
+        }
+    };
+}
+
+weight_types! {
+    F32 F16 BF16
+    IQ2_XXS IQ2_XS IQ1_M Q4_K Q5_K Q6_K Q8_0 MXFP4 IQ3_XXS IQ1_S IQ3_S IQ2_S IQ4_NL
+}
+
+impl WeightType {
+    /// The type of weights that a file holds as `kind`, if they are of one.
+    #[must_use]
+    pub fn of(kind: GgmlType) -> Option<Self> {
+        (Self::ALL.iter().copied()).find(|weights| weights.ggml() == kind)
+    }
+
+    /// Whether its weights are stored above a minimum.
+    const fn has_minimums(self) -> bool {
+        match self {
+            Self::Q4_K | Self::Q5_K => true,
+            Self::F32
+            | Self::F16
+            | Self::BF16
+            | Self::IQ2_XXS
+            | Self::IQ2_XS
+            | Self::IQ1_M
+            | Self::Q6_K
+            | Self::Q8_0
+            | Self::MXFP4
+            | Self::IQ3_XXS
+            | Self::IQ1_S
+            | Self::IQ3_S
+            | Self::IQ2_S
+            | Self::IQ4_NL => false,
+        }
+    }
+}
+
+impl fmt::Display for WeightType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.ggml().fmt(f)
+    }
+}
+
+/// The decoder for `kind`.
 #[must_use]
-pub fn decoder(kind: GgmlType) -> Option<Decode> {
-    Some(match kind {
-        GgmlType::F32 => |bytes, out| {
+pub fn decoder(kind: WeightType) -> Decode {
+    match kind {
+        WeightType::F32 => |bytes, out| {
             each(bytes, out, |b: &[u8; 4], o: &mut [f32; 1]| {
                 o[0] = f32::from_le_bytes(*b);
             });
         },
-        GgmlType::F16 => |bytes, out| {
+        WeightType::F16 => |bytes, out| {
             each(bytes, out, |b: &[u8; 2], o: &mut [f32; 1]| {
                 o[0] = f16::from_le_bytes(*b).to_f32();
             });
         },
-        GgmlType::BF16 => |bytes, out| {
+        WeightType::BF16 => |bytes, out| {
             each(bytes, out, |b: &[u8; 2], o: &mut [f32; 1]| {
                 o[0] = bf16::from_le_bytes(*b).to_f32();
             });
         },
-        GgmlType::Q8_0 => |bytes, out| each(bytes, out, q8_0),
-        GgmlType::Q4_K => |bytes, out| each(bytes, out, q4_k),
-        GgmlType::Q5_K => |bytes, out| each(bytes, out, q5_k),
-        GgmlType::Q6_K => |bytes, out| each(bytes, out, q6_k),
-        GgmlType::IQ2_XXS => |bytes, out| each(bytes, out, iq2_xxs),
-        GgmlType::IQ2_XS => |bytes, out| each(bytes, out, iq2_xs),
-        GgmlType::IQ1_M => |bytes, out| each(bytes, out, iq1_m),
-        GgmlType::MXFP4 => |bytes, out| each(bytes, out, mxfp4),
-        GgmlType::IQ3_XXS => |bytes, out| each(bytes, out, iq3_xxs),
-        GgmlType::IQ1_S => |bytes, out| each(bytes, out, iq1_s),
-        GgmlType::IQ3_S => |bytes, out| each(bytes, out, iq3_s),
-        GgmlType::IQ2_S => |bytes, out| each(bytes, out, iq2_s),
-        GgmlType::IQ4_NL => |bytes, out| each(bytes, out, iq4_nl),
-        _ => return None,
-    })
+        WeightType::Q8_0 => |bytes, out| each(bytes, out, q8_0),
+        WeightType::Q4_K => |bytes, out| each(bytes, out, q4_k),
+        WeightType::Q5_K => |bytes, out| each(bytes, out, q5_k),
+        WeightType::Q6_K => |bytes, out| each(bytes, out, q6_k),
+        WeightType::IQ2_XXS => |bytes, out| each(bytes, out, iq2_xxs),
+        WeightType::IQ2_XS => |bytes, out| each(bytes, out, iq2_xs),
+        WeightType::IQ1_M => |bytes, out| each(bytes, out, iq1_m),
+        WeightType::MXFP4 => |bytes, out| each(bytes, out, mxfp4),
+        WeightType::IQ3_XXS => |bytes, out| each(bytes, out, iq3_xxs),
+        WeightType::IQ1_S => |bytes, out| each(bytes, out, iq1_s),
+        WeightType::IQ3_S => |bytes, out| each(bytes, out, iq3_s),
+        WeightType::IQ2_S => |bytes, out| each(bytes, out, iq2_s),
+        WeightType::IQ4_NL => |bytes, out| each(bytes, out, iq4_nl),
+    }
 }
 
 /// Decodes `bytes`, whole blocks of `kind`, into `out`.
@@ -66,7 +131,9 @@ pub fn decoder(kind: GgmlType) -> Option<Decode> {
 /// [`QuantError::Unsupported`] for types without a decoder, [`QuantError::Length`] when `bytes`
 /// is not whole blocks or `out` does not hold exactly their values.
 pub fn dequantize(kind: GgmlType, bytes: &[u8], out: &mut [f32]) -> Result<(), QuantError> {
-    let decode = decoder(kind).ok_or(QuantError::Unsupported(kind))?;
+    let decode = WeightType::of(kind)
+        .map(decoder)
+        .ok_or(QuantError::Unsupported(kind))?;
     let layout = kind.layout().ok_or(QuantError::Unsupported(kind))?;
     if !bytes.len().is_multiple_of(layout.bytes)
         || bytes.len() / layout.bytes * layout.block != out.len()
