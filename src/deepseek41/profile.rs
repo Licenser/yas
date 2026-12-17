@@ -3,7 +3,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::deepseek41::moe::{ExpertId, Picks};
+use crate::experts::{ExpertId, Picks};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::Path;

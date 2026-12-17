@@ -2,7 +2,7 @@
 //! experts' heats.
 
 use super::{Arriving, Block, Heat, Heats, MOST_ARRIVING};
-use crate::deepseek41::moe::ExpertId;
+use crate::experts::ExpertId;
 use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::probes;
 use std::cmp::Reverse;

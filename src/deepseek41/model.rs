@@ -15,11 +15,11 @@ use crate::deepseek41::hyper::{HyperConnection, Mix, Step, collapse, expand_and_
 use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Columns, Kernels, PART_KEYS, PARTS_BYTES};
 use crate::deepseek41::load::{LoadError, Loader, Sublayer};
 use crate::deepseek41::model::later::Later;
-use crate::deepseek41::moe::{
+use crate::deepseek41::profile::Profile;
+use crate::experts::{
     Alone, Early, Expert, ExpertBonus, ExpertId, Home, Moe, MoveError, Picked, Picks, Prefetched,
     STEP_TOKENS, Spare, Streamed, prefetch_layers,
 };
-use crate::deepseek41::profile::Profile;
 use crate::gguf::Gguf;
 use crate::gpu::{
     Arena, Buffer, Bytes, CopyMemory, Download, Gpu, GpuError, Graph, Lane, Marker, SPAN_ALIGN,

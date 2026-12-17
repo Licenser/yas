@@ -5,8 +5,8 @@ mod tests;
 
 use crate::api::ApiKey;
 use crate::deepseek41::model::draft::Limits;
-use crate::deepseek41::moe::ExpertBonus;
 use crate::engine::Slots;
+use crate::experts::ExpertBonus;
 use crate::gpu::Bytes;
 use crate::payoff::Rule;
 use clap::Parser;

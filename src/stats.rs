@@ -7,7 +7,7 @@ pub(crate) mod fixture;
 mod tests;
 
 use crate::deepseek41::model::{Model, Place};
-use crate::deepseek41::moe::ExpertId;
+use crate::experts::ExpertId;
 use crate::generate::{Answered, Span};
 use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::openai::FinishReason;

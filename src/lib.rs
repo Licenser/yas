@@ -10,6 +10,7 @@ pub mod console;
 pub mod deepseek41;
 pub mod delta;
 pub mod engine;
+pub mod experts;
 pub mod generate;
 pub mod gguf;
 pub mod gpu;

@@ -1,5 +1,5 @@
 use super::{Profile, ProfileError, REMEMBERED};
-use crate::deepseek41::moe::{ExpertId, Picks};
+use crate::experts::{ExpertId, Picks};
 use proptest::collection::vec;
 use proptest::prelude::*;
 use std::fs;

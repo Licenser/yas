@@ -4,7 +4,7 @@ use super::{
     UnixMillis, field,
 };
 use crate::deepseek41::model::Place;
-use crate::deepseek41::moe::ExpertId;
+use crate::experts::ExpertId;
 use crate::gpu::Bytes;
 use crate::openai::FinishReason;
 use crate::tokens::TokenCount;

@@ -390,7 +390,7 @@ impl<'g> RowKernels<'g> {
     }
 
     /// Turns each row of `gate` into its `weights` entry times `silu(gate) * up`, the two clamped
-    /// to `limit` when it is positive, as [`crate::deepseek41::moe::activate`] does; each row's
+    /// to `limit` when it is positive, as [`crate::experts::activate`] does; each row's
     /// int8 row goes to `rows` where given.
     ///
     /// # Errors

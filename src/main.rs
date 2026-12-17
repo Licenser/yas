@@ -19,9 +19,9 @@ use yas::deepseek41::model::draft::{
     Breaker, DraftError, Drafter, Drafting, Kind, Verify, vocabulary,
 };
 use yas::deepseek41::model::{Model as DeepSeek, PASS, gpu_context};
-use yas::deepseek41::moe::ExpertBonus;
 use yas::deepseek41::profile::{Profile, ProfileError};
 use yas::engine::{self, Engine, Holding, Job, Learned, LearnedError, QueueDepth, Slots};
+use yas::experts::ExpertBonus;
 use yas::gguf::{Absent, Gguf, GgufError, Metadata, MetadataError};
 use yas::gpu::{Bytes, Gpu, GpuError};
 use yas::gui::{self, Files, NoPage};

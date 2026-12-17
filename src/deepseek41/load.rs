@@ -11,7 +11,7 @@ use crate::deepseek41::engram::{Engram, EngramWeights};
 use crate::deepseek41::hyper::HyperConnection;
 use crate::deepseek41::indexer::{IndexerWeights, KeyWeights};
 use crate::deepseek41::model::draft::{Correction, DraftWeights, FlyWeights, Fusion};
-use crate::deepseek41::moe::{Expert, Moe, Picking, Router};
+use crate::experts::{Expert, Moe, Picking, Router};
 use crate::gguf::{GgmlType, Gguf, Metadata, MetadataError, TensorRef};
 use crate::gpu::GpuError;
 use crate::matrix::{Matrix, MatrixError};

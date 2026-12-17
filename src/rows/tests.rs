@@ -1,6 +1,6 @@
 use super::{RowKernels, Score};
 use crate::deepseek41::fixture::assert_close;
-use crate::deepseek41::moe::activate;
+use crate::experts::activate;
 use crate::gpu::{Architecture, Gpu, int8_row_bytes};
 use crate::ops::rms_norm;
 use proptest::collection::vec;
