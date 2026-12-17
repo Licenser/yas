@@ -1,4 +1,6 @@
-use crate::gpu::{Buffer, Bytes, Gpu, GpuError, Graph, INLINE_PIECE, int8_row_bytes};
+use crate::gpu::{
+    Buffer, Bytes, Gpu, GpuError, Graph, INLINE_FILLED, INLINE_PIECE, int8_row_bytes,
+};
 use cudarc::driver::DevicePtr;
 use cudarc::driver::sys;
 use proptest::prelude::*;
@@ -124,6 +126,24 @@ fn uploads_captured_come_whole_at_each_launch() {
         let got = download.values().unwrap();
         assert!(got.iter().copied().eq(len..2 * len), "{len} values");
     }
+}
+
+/// Values written for uploads captured are the graph's own: each launch sends them all, however
+/// many, whatever is written for uploads since.
+#[test]
+fn filled_uploads_captured_come_whole_at_each_launch() {
+    let gpu = own_gpu();
+    // SAFETY: the test's work is on the work's queue alone.
+    let _untracked = unsafe { gpu.untracked() };
+    let mut graph = Graph::default();
+    let len = INLINE_FILLED / size_of::<f32>() + 1;
+    let sent = |value| gpu.queue_download(&*gpu.upload_filled(len, |to| to.fill(value))?);
+    let [first, second] = (gpu.capture(&mut graph, || Ok([sent(1.0)?, sent(2.0)?]))).unwrap();
+    assert_eq!(sent(3.0).unwrap().values().unwrap(), vec![3.0; len]);
+    gpu.launch(&mut graph).unwrap();
+    gpu.launch(&mut graph).unwrap();
+    assert_eq!(first.values().unwrap(), vec![1.0; len]);
+    assert_eq!(second.values().unwrap(), vec![2.0; len]);
 }
 
 /// An upload captured leaves the memory alone that the work captured before it read and freed.

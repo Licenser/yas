@@ -2188,7 +2188,8 @@ impl Gpu {
 
     /// Copies the `len` values `fill` writes into GPU memory, once the work queued before is done:
     /// `fill` writes them into page-locked memory, which the GPU copies from at full speed; values
-    /// of up to [`INLINE_FILLED`] bytes go over in pieces, past the copy engine's queue.
+    /// of up to [`INLINE_FILLED`] bytes go over in pieces, past the copy engine's queue, and a
+    /// capture's graph holds all of them.
     ///
     /// # Errors
     ///
@@ -2198,7 +2199,7 @@ impl Gpu {
         len: usize,
         fill: impl FnOnce(&mut [f32]),
     ) -> Result<Buffer<f32>, GpuError> {
-        if len * size_of::<f32>() <= INLINE_FILLED {
+        if len * size_of::<f32>() <= INLINE_FILLED || self.is_capturing() {
             let mut values = vec![0.0; len];
             fill(&mut values);
             return self.upload(&values);

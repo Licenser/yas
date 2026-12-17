@@ -7,12 +7,12 @@ use crate::experts::profile::Profile;
 use crate::experts::{self, ExpertId, PlaceId};
 use crate::gguf::Gguf;
 use crate::gpu::{
-    self, Arena, Buffer, Bytes, Gpu, GpuError, GpuMatrix, Graph, Tokens, int8_row_bytes,
+    self, Arena, Buffer, Bytes, Gpu, GpuError, GpuMatrix, Graph, Lane, Tokens, int8_row_bytes,
 };
 use crate::index::{IndexHeads, MOST_SCORES, Seen};
-use crate::lookup;
+use crate::lookup::{self, Lookup};
 use crate::matrix::Matrix;
-use crate::ngram::{Before, HashTables, Lookback, NgramHash, NgramRules};
+use crate::ngram::{Before, HashTables, Hashes, Lookback, NgramHash, NgramRules};
 use crate::qwen4::behind::Behind;
 use crate::qwen4::config::{Config, ConfigError, Mixer};
 use crate::qwen4::head_ids::HeadIds;
@@ -159,6 +159,8 @@ pub struct Model<'a> {
     delta: Delta<'a>,
     embedding: Matrix<'a>,
     table: Matrix<'a>,
+    /// Whether the table stays on disk, so that passes read their rows of it ahead.
+    table_on_disk: bool,
     ngrams: NgramHash,
     ple: Ple<'a>,
     layers: Vec<Layer<'a>>,
@@ -432,6 +434,7 @@ impl<'a> Model<'a> {
             delta,
             embedding,
             table,
+            table_on_disk: false,
             layers,
             next,
             gpu,
@@ -457,6 +460,8 @@ impl<'a> Model<'a> {
         // Every token looks up rows all over the table, each a read from disk until it is in memory.
         if stats::available().is_none_or(|free| gguf.read_ahead(TABLE, free).is_none()) {
             tracing::info!("{TABLE} stays on disk, as memory is short: new text decodes slower");
+            lookup::start_readers();
+            model.table_on_disk = true;
         }
         Ok(model)
     }
@@ -1245,6 +1250,31 @@ impl<'a> Model<'a> {
     /// Runs `tokens` in passes of at most [`PASS`]; the logits after the last token, or after
     /// each token of the last pass where `each`, a vector a row.
     fn forward_rows(
+        &self,
+        tokens: &[TokenId],
+        sequence: &mut Sequence,
+        each: bool,
+    ) -> Result<Vec<Vec<f32>>, GpuError> {
+        if !self.table_on_disk {
+            return self.run_passes(tokens, sequence, each);
+        }
+        let hashes = (self.ngrams).hash(tokens, &mut sequence.lookback.clone());
+        lookup::reading_ahead(&[self.lookup(&hashes)], || {
+            self.run_passes(tokens, sequence, each)
+        })
+    }
+
+    /// The rows of the table that the n-grams of `hashes` name.
+    fn lookup<'m>(&'m self, hashes: &'m Hashes) -> Lookup<'m> {
+        Lookup {
+            index: 0,
+            table: &self.table,
+            rows: hashes.layer(0),
+        }
+    }
+
+    /// [`Model::forward_rows`], each row of the table read as a layer asks for it.
+    fn run_passes(
         &self,
         tokens: &[TokenId],
         sequence: &mut Sequence,
@@ -2109,12 +2139,7 @@ impl<'a> Model<'a> {
             self.gpu
                 .copy_into(&before, &mut undo.history.slice_mut(..))?;
         }
-        let rows = hashes.layer(0);
-        let mut looked_up = vec![0.0; rows.len() * p.head_dim];
-        for (row, out) in rows.iter().zip(looked_up.chunks_exact_mut(p.head_dim)) {
-            self.table.row(*row, out);
-        }
-        let looked_up = gpu.upload(&looked_up)?;
+        let looked_up = self.lookup(&hashes).on_gpu(gpu, Lane::Work)?;
         let rows = self.rows_for(&looked_up, &[&self.ple.key, &self.ple.value])?;
         let keys = (self.ple.key).apply_on_gpu(gpu, with_rows(&looked_up, rows.as_deref()))?;
         let values = (self.ple.value).apply_on_gpu(gpu, with_rows(&looked_up, rows.as_deref()))?;
