@@ -890,7 +890,7 @@ pub fn serve(
     tokenizer: &Tokenizer,
     holding: Holding,
     mut learned: Option<Learned>,
-    mut log: Option<CallLog>,
+    log: Option<CallLog>,
     drafts: Option<(&Drafter, Drafting, Option<Breaker>)>,
     own: Option<Rule>,
     mut watch: impl FnMut(&Answered, &Model),
@@ -929,25 +929,22 @@ pub fn serve(
             learned,
             rest,
         );
-        if let Some(log) = &mut log {
-            let call = Call {
+        if let Some(log) = &log {
+            log.record(Call {
                 at,
-                prompt: &prompt,
+                prompt,
                 kept: answered.pace.kept,
-                answer: conversation.read.get(length..).unwrap_or_default(),
+                answer: (conversation.read.get(length..).unwrap_or_default()).into(),
                 finish: answered.finish.map(|(reason, _)| reason),
                 prefill: answered.pace.prefill.as_ref().map(Span::time),
                 decode: answered.pace.decode.as_ref().map(Span::time),
-            };
-            if let Err(err) = log.record(&call, tokenizer) {
-                tracing::warn!("cannot write to the call log: {err}");
-            }
+            });
         }
         idle.put(conversation, model);
         watch(&answered, model);
     }
-    // Serving takes the queue: the engine alone answers its jobs.
-    drop(queue);
+    // The last line of the log is written before serving ends.
+    drop((queue, log));
 }
 
 /// Answers `job` after what `conversation` holds of its prompt, in `model`, whose picks `learned`

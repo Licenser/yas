@@ -193,14 +193,6 @@ fn start(
     load: &Load,
 ) -> Result<oneshot::Receiver<()>, StartError> {
     let started = Instant::now();
-    let log = (cli.log())
-        .map(|path| {
-            CallLog::open(path).map_err(|source| StartError::Log {
-                path: path.to_owned(),
-                source,
-            })
-        })
-        .transpose()?;
     tracing::info!("loading {}", path.display());
     threads::start(&threads::engine_cpus()?)?;
     let mut gguf = Gguf::open(path)?;
@@ -224,6 +216,14 @@ fn start(
         Architecture::Qwen4(config) => config.context_tokens(),
     };
     let tokenizer = Arc::new(Tokenizer::from_metadata(metadata)?);
+    let log = (cli.log())
+        .map(|path| {
+            CallLog::open(path, Arc::clone(&tokenizer)).map_err(|source| StartError::Log {
+                path: path.to_owned(),
+                source,
+            })
+        })
+        .transpose()?;
     let prompter = prompter(cli, metadata, Arc::clone(&tokenizer), context)?;
     let id = ModelId(metadata.str("general.name")?.to_owned());
     let experts = match &architecture {

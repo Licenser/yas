@@ -21,7 +21,7 @@ use crate::payoff::Phase;
 use crate::replay::greedy;
 use crate::stats::Measured;
 use crate::tokenizer::Tokenizer;
-use crate::tokenizer::fixture::{TOKENIZER, metadata};
+use crate::tokenizer::fixture::{TOKENIZER, metadata, tokenizer};
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::plan::Readers;
 use proptest::collection::vec;
@@ -30,8 +30,8 @@ use serde_json::{Value, json};
 use std::fs;
 use std::num::NonZeroUsize;
 use std::slice;
-use std::sync::LazyLock;
 use std::sync::mpsc::{TrySendError, channel, sync_channel};
+use std::sync::{Arc, LazyLock};
 use std::thread;
 use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
@@ -234,7 +234,7 @@ fn each_answer_is_logged_with_what_the_model_holds() {
     drop(sender);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("calls.jsonl");
-    let log = CallLog::open(&path).unwrap();
+    let log = CallLog::open(&path, Arc::new(tokenizer())).unwrap();
 
     serve(
         queue,

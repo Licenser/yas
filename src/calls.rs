@@ -4,6 +4,7 @@
 #[cfg(test)]
 mod tests;
 
+use crate::aside::Aside;
 use crate::openai::FinishReason;
 use crate::tokenizer::Tokenizer;
 use crate::tokens::{TokenCount, TokenId};
@@ -11,26 +12,34 @@ use serde::{Serialize, Serializer};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-/// A file the engine appends a line of JSON to for each request it answers.
-pub struct CallLog {
+/// A file that gets a line of JSON for each request the engine answers, written on a thread of its
+/// own.
+pub struct CallLog(Aside<Call>);
+
+/// What the log's thread writes with.
+struct Writer {
+    path: PathBuf,
     file: File,
+    /// What decodes the answers' text.
+    tokenizer: Arc<Tokenizer>,
     /// The line being written, its memory kept for the next.
     line: Vec<u8>,
 }
 
 /// A request the engine answered, as the log tells it.
-pub struct Call<'a> {
+pub struct Call {
     /// When the engine took the request.
     pub at: SystemTime,
     /// The prompt as the chat template wrote it.
-    pub prompt: &'a str,
+    pub prompt: String,
     /// How many of the prompt's tokens the model held before it.
     pub kept: TokenCount,
     /// The answer as the model holds it: every token it sampled but the last.
-    pub answer: &'a [TokenId],
+    pub answer: Vec<TokenId>,
     /// Why the answer ended; none for an answer cut short.
     pub finish: Option<FinishReason>,
     /// How long the prompt's call took.
@@ -56,34 +65,49 @@ struct Line<'a> {
 
 impl CallLog {
     /// Opens `path` to append to, creating it readable by its owner alone, as it holds every
-    /// conversation.
+    /// conversation, and starts the thread that writes to it, the answers' text decoded by
+    /// `tokenizer`.
     ///
     /// # Errors
     ///
-    /// When the file cannot be opened for appending.
-    pub fn open(path: &Path) -> io::Result<Self> {
+    /// When the file cannot be opened for appending, or the thread not be started.
+    pub fn open(path: &Path, tokenizer: Arc<Tokenizer>) -> io::Result<Self> {
         let file = (OpenOptions::new().create(true).append(true))
             .mode(0o600)
             .open(path)?;
-        Ok(Self {
+        let mut writer = Writer {
+            path: path.to_owned(),
             file,
+            tokenizer,
             line: Vec::new(),
-        })
+        };
+        let write = move |calls| {
+            for call in calls {
+                if let Err(err) = writer.append(&call) {
+                    let path = writer.path.display();
+                    tracing::warn!("cannot write to the call log {path}: {err}");
+                }
+            }
+        };
+        Ok(Self(Aside::start("call log", write)?))
     }
 
-    /// Appends `call` as one line, its answer's text decoded by `tokenizer`.
-    ///
-    /// # Errors
-    ///
-    /// When the line cannot be written.
-    pub fn record(&mut self, call: &Call, tokenizer: &Tokenizer) -> io::Result<()> {
+    /// Has `call` appended as one line.
+    pub fn record(&self, call: Call) {
+        self.0.hand(call);
+    }
+}
+
+impl Writer {
+    /// Appends `call` as one line.
+    fn append(&mut self, call: &Call) -> io::Result<()> {
         let at = call.at.duration_since(SystemTime::UNIX_EPOCH);
         let line = Line {
             at: at.unwrap_or_default().as_millis(),
-            prompt: call.prompt,
+            prompt: &call.prompt,
             kept: call.kept,
-            answer: text(call.answer, tokenizer),
-            answer_ids: call.answer,
+            answer: text(&call.answer, &self.tokenizer),
+            answer_ids: &call.answer,
             finish: call.finish,
             prefill_ms: call.prefill.map(millis),
             decode_ms: call.decode.map(millis),

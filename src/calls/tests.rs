@@ -1,13 +1,27 @@
 use super::{Call, CallLog};
 use crate::openai::FinishReason;
-use crate::tokenizer::fixture::TOKENIZER;
+use crate::tokenizer::Tokenizer;
+use crate::tokenizer::fixture::{TOKENIZER, tokenizer};
 use crate::tokens::{TokenCount, TokenId};
 use proptest::option;
 use proptest::prelude::*;
 use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime};
+
+/// The fixture's tokenizer, as a log shares it.
+static SHARED: LazyLock<Arc<Tokenizer>> = LazyLock::new(|| Arc::new(tokenizer()));
+
+/// Has the log at `path` record `calls`, and waits until it has.
+fn record(path: &Path, calls: impl IntoIterator<Item = Call>) {
+    let log = CallLog::open(path, Arc::clone(&SHARED)).unwrap();
+    for call in calls {
+        log.record(call);
+    }
+}
 
 /// The text of `tokens` as the fixture's tokenizer decodes them.
 fn decoded(tokens: &[TokenId]) -> String {
@@ -20,12 +34,12 @@ fn decoded(tokens: &[TokenId]) -> String {
 }
 
 /// A call with `prompt` and `answer`, the rest fixed.
-fn call<'a>(prompt: &'a str, answer: &'a [TokenId]) -> Call<'a> {
+fn call(prompt: &str, answer: &[TokenId]) -> Call {
     Call {
         at: SystemTime::UNIX_EPOCH,
-        prompt,
+        prompt: prompt.into(),
         kept: TokenCount(0),
-        answer,
+        answer: answer.into(),
         finish: None,
         prefill: None,
         decode: None,
@@ -33,7 +47,7 @@ fn call<'a>(prompt: &'a str, answer: &'a [TokenId]) -> Call<'a> {
 }
 
 /// The log's lines, each read as JSON.
-fn lines(path: &std::path::Path) -> Vec<Value> {
+fn lines(path: &Path) -> Vec<Value> {
     let written = fs::read_to_string(path).unwrap();
     assert!(written.is_empty() || written.ends_with('\n'), "{written:?}");
     written
@@ -73,8 +87,7 @@ proptest! {
             decode: decode.map(|micros| Duration::from_micros(micros.into())),
             ..call(&prompt, &answer)
         };
-        let mut log = CallLog::open(&path).unwrap();
-        log.record(&call, &TOKENIZER).unwrap();
+        record(&path, [call]);
 
         let ms = |micros: Option<u32>| micros.map(|micros| f64::from(micros) / 1000.0);
         let ids: Vec<u32> = answer.iter().map(|token| token.0).collect();
@@ -97,15 +110,10 @@ proptest! {
 fn the_log_is_appended_to_and_kept_from_others() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("calls.jsonl");
-    CallLog::open(&path)
-        .unwrap()
-        .record(&call("first", &[]), &TOKENIZER)
-        .unwrap();
+    record(&path, [call("first", &[])]);
     let mode = fs::metadata(&path).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
-    let mut again = CallLog::open(&path).unwrap();
-    again.record(&call("second", &[]), &TOKENIZER).unwrap();
-    again.record(&call("third", &[]), &TOKENIZER).unwrap();
+    record(&path, [call("second", &[]), call("third", &[])]);
     let prompts: Vec<Value> = lines(&path)
         .into_iter()
         .map(|line| line["prompt"].clone())
