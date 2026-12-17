@@ -48,7 +48,7 @@ pub(super) const MEMORY: Seat = Seat {
 /// alone lend.
 pub(super) fn cards() -> impl Iterator<Item = [&'static Gpu; 2]> {
     static CARDS: LazyLock<[Vec<Gpu>; 2]> =
-        LazyLock::new(|| [(); 2].map(|()| own_of_each_architecture()));
+        LazyLock::new(|| [(); 2].map(|()| own_of_each_architecture().collect()));
     let [firsts, seconds] = &*CARDS;
     firsts.iter().zip(seconds).map(|(a, b)| [a, b])
 }

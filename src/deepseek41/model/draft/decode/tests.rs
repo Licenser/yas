@@ -2,7 +2,7 @@ use crate::deepseek41::fixture::Reference;
 use crate::deepseek41::model::draft::{DraftMemory, Drafter, Drafting};
 use crate::deepseek41::model::{Model, Sequence};
 use crate::drafting::{DraftCounts, Verify};
-use crate::gpu::Gpu;
+use crate::gpu::{Gpu, own_of_each_architecture};
 use crate::payoff::{Phase, Plan, Rule};
 use crate::tokens::{Position, TokenCount, TokenId};
 use proptest::collection::vec;
@@ -156,10 +156,12 @@ fn what_the_drafter_keeps_goes_back_with_the_sequence() {
     let (model, spark) = tiny(&tiny_model, &draft_model);
     let fly_model = Reference::open("dfly2-draft.gguf");
     let fly = drafter(&tiny_model, &fly_model, &model);
-    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
-    let on_card = on_card(&tiny_model, &draft_model, &model, &gpu);
-    for drafter in [&spark, &fly, &on_card] {
+    for drafter in [&spark, &fly] {
         goes_back_with_the_sequence(&model, drafter);
+    }
+    for gpu in own_of_each_architecture() {
+        let on_card = on_card(&tiny_model, &draft_model, &model, &gpu);
+        goes_back_with_the_sequence(&model, &on_card);
     }
 }
 
@@ -169,39 +171,40 @@ fn what_the_drafter_keeps_goes_back_with_the_sequence() {
 fn a_copy_of_a_drafting_drafts_as_its_original() {
     let (tiny_model, draft_model) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
     let (model, _) = tiny(&tiny_model, &draft_model);
-    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
-    let drafter = on_card(&tiny_model, &draft_model, &model, &gpu);
-    let tokens = tokens();
-    // The plain sequence a block is drafted after, up to `read` tokens.
-    let block = |read: usize, memory: &mut DraftMemory| {
+    for gpu in own_of_each_architecture() {
+        let drafter = on_card(&tiny_model, &draft_model, &model, &gpu);
+        let tokens = tokens();
+        // The plain sequence a block is drafted after, up to `read` tokens.
+        let block = |read: usize, memory: &mut DraftMemory| {
+            let mut sequence = model.sequence();
+            model.forward(&tokens[..read], &mut sequence);
+            let draft = drafter.draft_next(&model, &sequence, tokens[read], memory, WHOLE);
+            let draft = draft.expect("a block after a read");
+            (draft.tokens.clone(), bits(&draft.logits()))
+        };
         let mut sequence = model.sequence();
-        model.forward(&tokens[..read], &mut sequence);
-        let draft = drafter.draft_next(&model, &sequence, tokens[read], memory, WHOLE);
-        let draft = draft.expect("a block after a read");
-        (draft.tokens.clone(), bits(&draft.logits()))
-    };
-    let mut sequence = model.sequence();
-    let mut drafting = Drafting::new(&drafter, Verify::Fixed(0), CONTEXT);
-    drafting.read(&model, &mut sequence, &tokens[..6]).unwrap();
-    drafting.mark().unwrap();
-    let marked = block(6, drafting.memory.as_mut().unwrap());
-    for token in &tokens[6..9] {
-        drafting
-            .next(&model, &mut sequence, *token, Phase::Answer)
-            .unwrap();
+        let mut drafting = Drafting::new(&drafter, Verify::Fixed(0), CONTEXT);
+        drafting.read(&model, &mut sequence, &tokens[..6]).unwrap();
+        drafting.mark().unwrap();
+        let marked = block(6, drafting.memory.as_mut().unwrap());
+        for token in &tokens[6..9] {
+            drafting
+                .next(&model, &mut sequence, *token, Phase::Answer)
+                .unwrap();
+        }
+        let latest = block(9, drafting.memory.as_mut().unwrap());
+        let saved = drafting.save().unwrap();
+        assert!(saved.bytes().0 > 0, "what the copy takes");
+        for token in &tokens[9..12] {
+            drafting
+                .next(&model, &mut sequence, *token, Phase::Answer)
+                .unwrap();
+        }
+        let mut copy = saved.restore().unwrap();
+        assert_eq!(block(9, copy.memory.as_mut().unwrap()), latest);
+        copy.rewind(Position(6));
+        assert_eq!(block(6, copy.memory.as_mut().unwrap()), marked);
     }
-    let latest = block(9, drafting.memory.as_mut().unwrap());
-    let saved = drafting.save().unwrap();
-    assert!(saved.bytes().0 > 0, "what the copy takes");
-    for token in &tokens[9..12] {
-        drafting
-            .next(&model, &mut sequence, *token, Phase::Answer)
-            .unwrap();
-    }
-    let mut copy = saved.restore().unwrap();
-    assert_eq!(block(9, copy.memory.as_mut().unwrap()), latest);
-    copy.rewind(Position(6));
-    assert_eq!(block(6, copy.memory.as_mut().unwrap()), marked);
 }
 
 /// Asserts `drafter` drafts after going back to a mark as after a read that stopped there.

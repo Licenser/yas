@@ -1,7 +1,7 @@
 use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::{Reference, assert_close, onto};
 use crate::deepseek41::load::Loader;
-use crate::gpu::{Gpu, Lane};
+use crate::gpu::{Lane, own_of_each_architecture};
 use crate::ngram::{Lookback, NgramHash};
 use crate::rows::RowKernels;
 use crate::tokens::TokenId;
@@ -90,44 +90,45 @@ fn lookups_match_the_reference() {
 /// matrix on the GPU and in memory, the rows looked up going over on either lane.
 #[test]
 fn lookups_on_the_gpu_match_the_reference() {
-    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
-    let kernels = RowKernels::new(&gpu).unwrap();
-    let tiny = Reference::open("tiny.gguf");
-    let config = tiny.config();
-    let ngrams = ngram_hash(&tiny, &config);
-    let reference = Reference::open("engram.gguf");
-    let tokens = tokens(&reference);
-    let width = config.hyper.copies * config.dim;
-    let cases = [
-        (1, true, Lane::Copies),
-        (4, true, Lane::Copies),
-        (1, false, Lane::Copies),
-        (1, true, Lane::Work),
-    ];
-    for (layer, kv_on_gpu, lane) in cases {
-        let engram = Loader::new(tiny.gguf(), config.clone()).engram(layer, &ngrams);
-        let mut engram = engram.unwrap().unwrap();
-        read_in(tiny.gguf(), [engram.weights_mut()].into_iter()).unwrap();
-        if kv_on_gpu {
-            onto(engram.weights_mut(), &gpu);
+    for gpu in own_of_each_architecture() {
+        let kernels = RowKernels::new(&gpu).unwrap();
+        let tiny = Reference::open("tiny.gguf");
+        let config = tiny.config();
+        let ngrams = ngram_hash(&tiny, &config);
+        let reference = Reference::open("engram.gguf");
+        let tokens = tokens(&reference);
+        let width = config.hyper.copies * config.dim;
+        let cases = [
+            (1, true, Lane::Copies),
+            (4, true, Lane::Copies),
+            (1, false, Lane::Copies),
+            (1, true, Lane::Work),
+        ];
+        for (layer, kv_on_gpu, lane) in cases {
+            let engram = Loader::new(tiny.gguf(), config.clone()).engram(layer, &ngrams);
+            let mut engram = engram.unwrap().unwrap();
+            read_in(tiny.gguf(), [engram.weights_mut()].into_iter()).unwrap();
+            if kv_on_gpu {
+                onto(engram.weights_mut(), &gpu);
+            }
+            let input = reference.floats(&format!("engram.{layer}.input"));
+            let mut lookback = Lookback::default();
+            let (mut start, mut stream) = (0, Vec::new());
+            for chunk in CHUNKS {
+                let hashes = ngrams.hash(&tokens[start..start + chunk], &mut lookback);
+                let mut streams = gpu
+                    .upload(&input[start * width..(start + chunk) * width])
+                    .unwrap();
+                let rows = engram.lookup(&hashes).on_gpu(&gpu, lane).unwrap();
+                engram
+                    .apply_on_gpu(&kernels, &hashes, &rows, &mut streams)
+                    .unwrap();
+                stream.extend(gpu.download(&streams).unwrap());
+                start += chunk;
+            }
+            let want = reference.floats(&format!("engram.{layer}.output"));
+            assert_close(&stream, &want, 2e-6, &format!("layer {layer}, {lane:?}"));
         }
-        let input = reference.floats(&format!("engram.{layer}.input"));
-        let mut lookback = Lookback::default();
-        let (mut start, mut stream) = (0, Vec::new());
-        for chunk in CHUNKS {
-            let hashes = ngrams.hash(&tokens[start..start + chunk], &mut lookback);
-            let mut streams = gpu
-                .upload(&input[start * width..(start + chunk) * width])
-                .unwrap();
-            let rows = engram.lookup(&hashes).on_gpu(&gpu, lane).unwrap();
-            engram
-                .apply_on_gpu(&kernels, &hashes, &rows, &mut streams)
-                .unwrap();
-            stream.extend(gpu.download(&streams).unwrap());
-            start += chunk;
-        }
-        let want = reference.floats(&format!("engram.{layer}.output"));
-        assert_close(&stream, &want, 2e-6, &format!("layer {layer}, {lane:?}"));
     }
 }
 

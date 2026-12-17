@@ -12,7 +12,7 @@ use crate::deepseek41::load::Loader;
 use crate::experts::limits::{DECODED, STEP_TOKENS};
 use crate::experts::placement::Seat;
 use crate::gguf::{GgmlType, Gguf};
-use crate::gpu::{Gpu, Tokens, each_architecture};
+use crate::gpu::{Each, Gpu, Tokens, architecture};
 use crate::matrix::{Matrix, Resident};
 use crate::quant::WeightType;
 use crate::rows::{RowKernels, Score};
@@ -28,11 +28,9 @@ use std::iter;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{LazyLock, OnceLock};
 
-/// The GPU with the most memory, shared by the tests of this process.
-static GPU: LazyLock<&Gpu> = LazyLock::new(|| &each_architecture()[0]);
-
-/// The kernels on [`GPU`].
-static KERNELS: LazyLock<RowKernels<'static>> = LazyLock::new(|| RowKernels::new(&GPU).unwrap());
+/// The kernels on a GPU of each architecture.
+static KERNELS: LazyLock<Each<RowKernels<'static>>> =
+    LazyLock::new(|| Each::new(|gpu| RowKernels::new(gpu).unwrap()));
 
 /// The tiny model.
 static TINY: LazyLock<Reference> = LazyLock::new(|| Reference::open("tiny.gguf"));
@@ -222,31 +220,34 @@ fn picks_the_gpu_runs_by_itself_leave_gaps_for_experts_elsewhere() {
 /// by its share of all the experts' scores.
 #[test]
 fn softmax_routes_are_the_gpus() {
-    let mut rng = StdRng::seed_from_u64(17);
-    let (experts, used) = (256, 8);
-    let project = Matrix::new(GgmlType::F32, &[1, 256], &[0; 4 * 256]).unwrap();
-    let picking = Picking {
-        score: Score::Softmax,
-        used,
-        scale: 1.0,
-        normalize: false,
-    };
-    let project = Weights::Host(Resident::copy(project));
-    let router = Router::new(project, vec![0.0; experts], picking);
-    let logits: Vec<f32> = (0..3 * experts)
-        .map(|_| rng.random_range(-12.0..12.0))
-        .collect();
-    let want = router.routes(&logits);
-    let got = (router.routes_on_gpu(&KERNELS, &GPU.upload(&logits).unwrap()))
-        .and_then(Routes::choices)
-        .unwrap();
-    for ((got, want), logits) in got.iter().zip(&want).zip(logits.chunks_exact(experts)) {
-        assert_eq!(ids(got), ids(want));
-        let total: f64 = logits.iter().map(|l| f64::from(*l).exp()).sum();
-        for (got, want) in got.iter().zip(want) {
-            let share = f64::from(logits[want.expert.0]).exp() / total;
-            assert!((f64::from(got.weight) - share).abs() < 1e-6);
-            assert!((f64::from(want.weight) - share).abs() < 1e-6);
+    for kernels in KERNELS.each() {
+        let gpu = kernels.gpu;
+        let mut rng = StdRng::seed_from_u64(17);
+        let (experts, used) = (256, 8);
+        let project = Matrix::new(GgmlType::F32, &[1, 256], &[0; 4 * 256]).unwrap();
+        let picking = Picking {
+            score: Score::Softmax,
+            used,
+            scale: 1.0,
+            normalize: false,
+        };
+        let project = Weights::Host(Resident::copy(project));
+        let router = Router::new(project, vec![0.0; experts], picking);
+        let logits: Vec<f32> = (0..3 * experts)
+            .map(|_| rng.random_range(-12.0..12.0))
+            .collect();
+        let want = router.routes(&logits);
+        let got = (router.routes_on_gpu(kernels, &gpu.upload(&logits).unwrap()))
+            .and_then(Routes::choices)
+            .unwrap();
+        for ((got, want), logits) in got.iter().zip(&want).zip(logits.chunks_exact(experts)) {
+            assert_eq!(ids(got), ids(want));
+            let total: f64 = logits.iter().map(|l| f64::from(*l).exp()).sum();
+            for (got, want) in got.iter().zip(want) {
+                let share = f64::from(logits[want.expert.0]).exp() / total;
+                assert!((f64::from(got.weight) - share).abs() < 1e-6);
+                assert!((f64::from(want.weight) - share).abs() < 1e-6);
+            }
         }
     }
 }
@@ -285,33 +286,36 @@ fn experts_add_to_the_output_they_are_given() {
 /// outputs' norm, where losing one token's outputs of the 40 leaves them 16% off.
 #[test]
 fn grouped_experts_in_int8_give_the_outputs_of_their_decoded_matrices() {
-    assert!(!GPU.halves(WeightType::IQ1_M), "IQ1_M multiplies in int8");
-    let mut rng = StdRng::seed_from_u64(10);
-    let (dim, tokens) = (256, 40);
-    let x = evenly(tokens * dim, &mut rng);
-    let kinds = |_| [GgmlType::IQ1_M; 3];
-    let exact = drawn_on(drawn_as(11, dim, kinds, decoded), [], |_| MEMORY);
-    let layer = drawn_on(drawn(11, dim, kinds), [*GPU], |_| on(0));
-    // The routed experts' share: the outputs less the shared expert's, which runs alone.
-    let mut shared = vec![0.0; x.len()];
-    shared_of(&exact.moe).apply(&x, &vec![1.0; tokens], &mut shared);
-    let want: Vec<f32> = exact
-        .run(&x)
-        .iter()
-        .zip(&shared)
-        .map(|(w, s)| w - s)
-        .collect();
-    let input = GPU.upload(&x).unwrap();
-    let shared = (shared_of(&layer.moe).alone_on_gpu(&KERNELS, (&input).into())).unwrap();
-    let shared = GPU.download(&shared).unwrap();
-    let got: Vec<f32> = layer
-        .run(&x)
-        .iter()
-        .zip(&shared)
-        .map(|(g, s)| g - s)
-        .collect();
-    let off = off_by(&got, &want);
-    assert!(off <= 0.02, "routed experts off by {off} of their norm");
+    for kernels in KERNELS.each() {
+        let gpu = kernels.gpu;
+        assert!(!gpu.halves(WeightType::IQ1_M), "IQ1_M multiplies in int8");
+        let mut rng = StdRng::seed_from_u64(10);
+        let (dim, tokens) = (256, 40);
+        let x = evenly(tokens * dim, &mut rng);
+        let kinds = |_| [GgmlType::IQ1_M; 3];
+        let exact = drawn_on(drawn_as(11, dim, kinds, decoded), [], |_| MEMORY);
+        let layer = drawn_on(drawn(11, dim, kinds), [gpu], |_| on(0));
+        // The routed experts' share: the outputs less the shared expert's, which runs alone.
+        let mut shared = vec![0.0; x.len()];
+        shared_of(&exact.moe).apply(&x, &vec![1.0; tokens], &mut shared);
+        let want: Vec<f32> = exact
+            .run(&x)
+            .iter()
+            .zip(&shared)
+            .map(|(w, s)| w - s)
+            .collect();
+        let input = gpu.upload(&x).unwrap();
+        let shared = (shared_of(&layer.moe).alone_on_gpu(kernels, (&input).into())).unwrap();
+        let shared = gpu.download(&shared).unwrap();
+        let got: Vec<f32> = layer
+            .run(&x)
+            .iter()
+            .zip(&shared)
+            .map(|(g, s)| g - s)
+            .collect();
+        let off = off_by(&got, &want);
+        assert!(off <= 0.02, "routed experts off by {off} of their norm");
+    }
 }
 
 /// How far `got` is from `want`, as a share of `want`'s norm.
@@ -355,27 +359,34 @@ struct Copied {
 
 impl Copied {
     /// The layer in `gguf`, with copies of the experts `there` names.
-    fn new(gguf: &'static Gguf, there: impl Fn(usize) -> bool) -> Self {
+    fn new(gpu: &'static Gpu, gguf: &'static Gguf, there: impl Fn(usize) -> bool) -> Self {
         let mut moe = layer_in(gguf, 2, 0.0);
-        read_dense(&mut moe, Some(&GPU));
-        let copies = copies_on(&moe, &GPU, there);
+        read_dense(&mut moe, Some(gpu));
+        let copies = copies_on(&moe, gpu, there);
         Self { moe, copies }
     }
 
     /// The bits of `start` plus the weighted outputs of the experts of `groups` for the single token
     /// `x`: the experts run together, and each alone.
-    fn together_and_alone(&self, x: &[f32], start: &[f32], groups: &[&[Pick]]) -> [Vec<u32>; 2] {
-        let x = GPU.upload(x).unwrap();
+    fn together_and_alone(
+        &self,
+        kernels: &RowKernels<'static>,
+        x: &[f32],
+        start: &[f32],
+        groups: &[&[Pick]],
+    ) -> [Vec<u32>; 2] {
+        let gpu = kernels.gpu;
+        let x = gpu.upload(x).unwrap();
         let on = |id: ExpertId| self.copies.get(id);
-        let mut together = GPU.upload(start).unwrap();
+        let mut together = gpu.upload(start).unwrap();
         (self.moe)
-            .single_grouped_on_gpu(&KERNELS, (&x).into(), groups, on, &mut together)
+            .single_grouped_on_gpu(kernels, (&x).into(), groups, on, &mut together)
             .unwrap();
-        let mut alone = GPU.upload(start).unwrap();
+        let mut alone = gpu.upload(start).unwrap();
         (self.moe)
-            .each_on_gpu(&KERNELS, &x, groups, on, &mut alone)
+            .each_on_gpu(kernels, &x, groups, on, &mut alone)
             .unwrap();
-        [together, alone].map(|out| bits(&GPU.download(&out).unwrap()))
+        [together, alone].map(|out| bits(&gpu.download(&out).unwrap()))
     }
 }
 
@@ -391,28 +402,31 @@ fn token_picks(picked: &[(usize, f32)]) -> Vec<Pick> {
 /// them that is not there they run alone.
 #[test]
 fn a_single_tokens_experts_together_add_the_floats_of_each_alone() {
-    let mut rng = StdRng::seed_from_u64(16);
-    let steps = |_| [GgmlType::Q8_0, GgmlType::Q8_0, GgmlType::IQ1_M];
-    let each = |e| [[GgmlType::Q8_0, GgmlType::IQ1_M, GgmlType::IQ3_S][e % 3]; 3];
-    let files = [
-        drawn(17, 128, |_| [GgmlType::Q8_0; 3]),
-        drawn(17, 256, |_| [GgmlType::IQ1_M; 3]),
-        drawn(17, 256, steps),
-        drawn(17, 256, each),
-    ];
-    let picks = token_picks(&[(0, 0.7), (2, 0.4), (3, 1.1), (7, 0.2)]);
-    let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
-    for (l, file) in files.into_iter().enumerate() {
-        let layer = Copied::new(file, |e| e != 1);
-        let dim = layer.moe.width();
-        let [x, start] = [(); 2].map(|()| evenly(dim, &mut rng));
-        let on = |id: ExpertId| layer.copies.get(id);
-        assert!(together_on(&GPU, &groups, on), "layer {l}");
-        let [together, alone] = layer.together_and_alone(&x, &start, &groups);
-        assert_eq!(together, alone, "layer {l}");
-        let beside = token_picks(&[(0, 0.7), (1, 0.4)]);
-        let beside: Vec<&[Pick]> = beside.chunk_by(|a, b| a.0 == b.0).collect();
-        assert!(!together_on(&GPU, &beside, on), "an expert off the GPU");
+    for kernels in KERNELS.each() {
+        let gpu = kernels.gpu;
+        let mut rng = StdRng::seed_from_u64(16);
+        let steps = |_| [GgmlType::Q8_0, GgmlType::Q8_0, GgmlType::IQ1_M];
+        let each = |e| [[GgmlType::Q8_0, GgmlType::IQ1_M, GgmlType::IQ3_S][e % 3]; 3];
+        let files = [
+            drawn(17, 128, |_| [GgmlType::Q8_0; 3]),
+            drawn(17, 256, |_| [GgmlType::IQ1_M; 3]),
+            drawn(17, 256, steps),
+            drawn(17, 256, each),
+        ];
+        let picks = token_picks(&[(0, 0.7), (2, 0.4), (3, 1.1), (7, 0.2)]);
+        let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
+        for (l, file) in files.into_iter().enumerate() {
+            let layer = Copied::new(gpu, file, |e| e != 1);
+            let dim = layer.moe.width();
+            let [x, start] = [(); 2].map(|()| evenly(dim, &mut rng));
+            let on = |id: ExpertId| layer.copies.get(id);
+            assert!(together_on(gpu, &groups, on), "layer {l}");
+            let [together, alone] = layer.together_and_alone(kernels, &x, &start, &groups);
+            assert_eq!(together, alone, "layer {l}");
+            let beside = token_picks(&[(0, 0.7), (1, 0.4)]);
+            let beside: Vec<&[Pick]> = beside.chunk_by(|a, b| a.0 == b.0).collect();
+            assert!(!together_on(gpu, &beside, on), "an expert off the GPU");
+        }
     }
 }
 
@@ -421,84 +435,91 @@ fn a_single_tokens_experts_together_add_the_floats_of_each_alone() {
 /// shared expert whose gate and up differ in type gives those of its matrices one by one.
 #[test]
 fn a_few_tokens_experts_share_their_rounding_as_with_their_own() {
-    let mut rng = StdRng::seed_from_u64(21);
-    let bits = |out: &CudaSlice<f32>| bits(&GPU.download(out).unwrap());
-    for kind in [GgmlType::Q8_0, GgmlType::IQ1_M] {
-        let Copied { moe, copies } = Copied::new(drawn(22, 256, |_| [kind; 3]), |_| true);
-        assert!(shared_of(&moe).few_matrices(&GPU, 3).is_some(), "{kind:?}");
-        let dim = moe.width();
-        let on = |id: ExpertId| copies.get(id);
-        for tokens in [1, 3] {
-            let x = GPU.upload(&evenly(tokens * dim, &mut rng)).unwrap();
-            let rounded = GPU.rounded_to_int8(&x, dim).unwrap();
-            let (with_rows, alone) = (Tokens::Rounded(&x, &rounded), Tokens::Floats(&x));
-            let shared = |x| bits(&shared_of(&moe).alone_on_gpu(&KERNELS, x).unwrap());
-            assert_eq!(
-                shared(with_rows),
-                shared(alone),
-                "{kind:?} shared, {tokens}"
-            );
-            let picks = [
-                (1, 0, 0.6),
-                (1, 2, 0.2),
-                (4, 1, 0.9),
-                (4, 0, 0.1),
-                (5, 0, 0.3),
-            ];
-            let picks: Vec<Pick> = (picks.into_iter())
-                .filter(|&(_, token, _)| token < tokens)
-                .map(|(id, token, weight)| (ExpertId(id), token, weight))
-                .collect();
-            let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
-            let routed = |x: Tokens| {
-                let mut out = GPU.zeros(tokens * dim).unwrap();
-                if tokens == 1 {
-                    moe.single_grouped_on_gpu(&KERNELS, x, &groups, on, &mut out)
-                } else {
-                    moe.grouped_on_gpu(&KERNELS, x, &groups, 5, on, &mut out)
-                }
-                .unwrap();
-                bits(&out)
-            };
-            assert_eq!(
-                routed(with_rows),
-                routed(alone),
-                "{kind:?} routed, {tokens}"
-            );
+    for kernels in KERNELS.each() {
+        let gpu = kernels.gpu;
+        let mut rng = StdRng::seed_from_u64(21);
+        let bits = |out: &CudaSlice<f32>| bits(&gpu.download(out).unwrap());
+        for kind in [GgmlType::Q8_0, GgmlType::IQ1_M] {
+            let Copied { moe, copies } = Copied::new(gpu, drawn(22, 256, |_| [kind; 3]), |_| true);
+            assert!(shared_of(&moe).few_matrices(gpu, 3).is_some(), "{kind:?}");
+            let dim = moe.width();
+            let on = |id: ExpertId| copies.get(id);
+            for tokens in [1, 3] {
+                let x = gpu.upload(&evenly(tokens * dim, &mut rng)).unwrap();
+                let rounded = gpu.rounded_to_int8(&x, dim).unwrap();
+                let (with_rows, alone) = (Tokens::Rounded(&x, &rounded), Tokens::Floats(&x));
+                let shared = |x| bits(&shared_of(&moe).alone_on_gpu(kernels, x).unwrap());
+                assert_eq!(
+                    shared(with_rows),
+                    shared(alone),
+                    "{kind:?} shared, {tokens}"
+                );
+                let picks = [
+                    (1, 0, 0.6),
+                    (1, 2, 0.2),
+                    (4, 1, 0.9),
+                    (4, 0, 0.1),
+                    (5, 0, 0.3),
+                ];
+                let picks: Vec<Pick> = (picks.into_iter())
+                    .filter(|&(_, token, _)| token < tokens)
+                    .map(|(id, token, weight)| (ExpertId(id), token, weight))
+                    .collect();
+                let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
+                let routed = |x: Tokens| {
+                    let mut out = gpu.zeros(tokens * dim).unwrap();
+                    if tokens == 1 {
+                        moe.single_grouped_on_gpu(kernels, x, &groups, on, &mut out)
+                    } else {
+                        moe.grouped_on_gpu(kernels, x, &groups, 5, on, &mut out)
+                    }
+                    .unwrap();
+                    bits(&out)
+                };
+                assert_eq!(
+                    routed(with_rows),
+                    routed(alone),
+                    "{kind:?} routed, {tokens}"
+                );
+            }
         }
+        let kinds = |e: usize| match e {
+            EXPERTS => [GgmlType::Q8_0, GgmlType::IQ1_M, GgmlType::Q8_0],
+            _ => [GgmlType::Q8_0; 3],
+        };
+        let mixed = Copied::new(gpu, drawn(23, 256, kinds), |_| false).moe;
+        let x = gpu.upload(&evenly(3 * mixed.width(), &mut rng)).unwrap();
+        let ones = kernels.ones(3).unwrap();
+        let (shared, x) = (shared_of(&mixed), Tokens::Floats(&x));
+        let alone = shared.apply_on_gpu(kernels, x, &ones.slice(..3)).unwrap();
+        let together = shared.alone_on_gpu(kernels, x).unwrap();
+        assert_eq!(bits(&together), bits(&alone), "mixed types");
     }
-    let kinds = |e: usize| match e {
-        EXPERTS => [GgmlType::Q8_0, GgmlType::IQ1_M, GgmlType::Q8_0],
-        _ => [GgmlType::Q8_0; 3],
-    };
-    let mixed = Copied::new(drawn(23, 256, kinds), |_| false).moe;
-    let x = GPU.upload(&evenly(3 * mixed.width(), &mut rng)).unwrap();
-    let ones = KERNELS.ones(3).unwrap();
-    let (shared, x) = (shared_of(&mixed), Tokens::Floats(&x));
-    let alone = shared.apply_on_gpu(&KERNELS, x, &ones.slice(..3)).unwrap();
-    let together = shared.alone_on_gpu(&KERNELS, x).unwrap();
-    assert_eq!(bits(&together), bits(&alone), "mixed types");
 }
 
 /// The GPU picks the host's experts, weighed to within the rounding of `exp`.
 #[test]
 fn routes_on_the_gpu_are_the_hosts() {
-    for i in [0, 5] {
-        let moe = tiny_on(i, [*GPU], |_| on(0)).moe;
-        let experts = moe.routed.count();
-        let logits: Vec<f32> = (0..37 * experts)
-            .map(|j| f32::from(u16::try_from((j * 7919) % 1009).unwrap()) / 50.0 - 10.0)
-            .collect();
-        let want = moe.router.routes(&logits);
-        let got = (moe.router)
-            .routes_on_gpu(&KERNELS, &GPU.upload(&logits).unwrap())
-            .and_then(Routes::choices)
-            .unwrap();
-        for (token, (got, want)) in got.iter().zip(&want).enumerate() {
-            let what = format!("layer {i} token {token}");
-            assert_eq!(ids(got), ids(want), "{what}");
-            let weights = |choices: &[Choice]| choices.iter().map(|c| c.weight).collect::<Vec<_>>();
-            assert_close(&weights(got), &weights(want), 1e-6, &what);
+    for kernels in KERNELS.each() {
+        let gpu = kernels.gpu;
+        for i in [0, 5] {
+            let moe = tiny_on(i, [gpu], |_| on(0)).moe;
+            let experts = moe.routed.count();
+            let logits: Vec<f32> = (0..37 * experts)
+                .map(|j| f32::from(u16::try_from((j * 7919) % 1009).unwrap()) / 50.0 - 10.0)
+                .collect();
+            let want = moe.router.routes(&logits);
+            let got = (moe.router)
+                .routes_on_gpu(kernels, &gpu.upload(&logits).unwrap())
+                .and_then(Routes::choices)
+                .unwrap();
+            for (token, (got, want)) in got.iter().zip(&want).enumerate() {
+                let what = format!("layer {i} token {token}");
+                assert_eq!(ids(got), ids(want), "{what}");
+                let weights =
+                    |choices: &[Choice]| choices.iter().map(|c| c.weight).collect::<Vec<_>>();
+                assert_close(&weights(got), &weights(want), 1e-6, &what);
+            }
         }
     }
 }
@@ -506,26 +527,29 @@ fn routes_on_the_gpu_are_the_hosts() {
 /// An expert on the GPU gives the outputs it gives on the host, up to the rounding of `exp`.
 #[test]
 fn an_expert_on_the_gpu_gives_the_hosts_outputs() {
-    for i in [0, 5] {
-        let moe = tiny_on(i, [*GPU], |_| on(0)).moe;
-        let dim = moe.width();
-        let copies = copies_on(&moe, &GPU, |_| true);
-        for id in (0..3).map(ExpertId) {
-            for tokens in [1, 5] {
-                let x: Vec<f32> = (0..tokens * dim)
-                    .map(|j| f32::from(u8::try_from((j * 7 + id.0) % 13).unwrap()) / 4.0 - 1.5)
-                    .collect();
-                let weights: Vec<f32> = (1..=tokens)
-                    .map(|t| f32::from(u8::try_from(t).unwrap()) / 4.0)
-                    .collect();
-                let mut want = vec![0.0; x.len()];
-                alone(&moe, id).apply(&x, &weights, &mut want);
-                let (x, weights) = (GPU.upload(&x).unwrap(), GPU.upload(&weights).unwrap());
-                let got = (copies.get(id).unwrap())
-                    .apply_on_gpu(&KERNELS, &x, &weights.slice(..))
-                    .unwrap();
-                let what = format!("layer {i} expert {id:?}, {tokens} tokens");
-                assert_close(&GPU.download(&got).unwrap(), &want, 1e-6, &what);
+    for kernels in KERNELS.each() {
+        let gpu = kernels.gpu;
+        for i in [0, 5] {
+            let moe = tiny_on(i, [gpu], |_| on(0)).moe;
+            let dim = moe.width();
+            let copies = copies_on(&moe, gpu, |_| true);
+            for id in (0..3).map(ExpertId) {
+                for tokens in [1, 5] {
+                    let x: Vec<f32> = (0..tokens * dim)
+                        .map(|j| f32::from(u8::try_from((j * 7 + id.0) % 13).unwrap()) / 4.0 - 1.5)
+                        .collect();
+                    let weights: Vec<f32> = (1..=tokens)
+                        .map(|t| f32::from(u8::try_from(t).unwrap()) / 4.0)
+                        .collect();
+                    let mut want = vec![0.0; x.len()];
+                    alone(&moe, id).apply(&x, &weights, &mut want);
+                    let (x, weights) = (gpu.upload(&x).unwrap(), gpu.upload(&weights).unwrap());
+                    let got = (copies.get(id).unwrap())
+                        .apply_on_gpu(kernels, &x, &weights.slice(..))
+                        .unwrap();
+                    let what = format!("layer {i} expert {id:?}, {tokens} tokens");
+                    assert_close(&gpu.download(&got).unwrap(), &want, 1e-6, &what);
+                }
             }
         }
     }
@@ -817,8 +841,9 @@ proptest! {
 }
 
 thread_local! {
-    /// A layer of `IQ1_M` experts, all on the GPU.
-    static ON_GPU: Copied = Copied::new(drawn(20, 256, |_| [GgmlType::IQ1_M; 3]), |_| true);
+    /// A layer of `IQ1_M` experts, all on a GPU of each architecture.
+    static ON_GPU: Each<Copied> =
+        Each::new(|gpu| Copied::new(gpu, drawn(20, 256, |_| [GgmlType::IQ1_M; 3]), |_| true));
 
     /// A layer of experts in memory of the types the host multiplies, gate and up of one type or
     /// of two, their activations clamped.
@@ -896,12 +921,15 @@ proptest! {
         weights in vec(-2.0_f32..2.0, 8),
         x in vec(-1.0_f32..1.0, 256),
         start in vec(-1.0_f32..1.0, 256),
+        architecture in architecture(),
     ) {
-        ON_GPU.with(|layer| {
+        let kernels = KERNELS.of(architecture);
+        ON_GPU.with(|layers| {
+            let layer = layers.of(architecture);
             let picked: Vec<(usize, f32)> = picked.iter().map(|&e| (e, weights[e])).collect();
             let picks = token_picks(&picked);
             let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
-            let [together, alone] = layer.together_and_alone(&x, &start, &groups);
+            let [together, alone] = layer.together_and_alone(kernels, &x, &start, &groups);
             prop_assert_eq!(together, alone);
             Ok(())
         })?;

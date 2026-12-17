@@ -491,10 +491,10 @@ fn interleaved_conversations_each_go_on_in_their_own_slot() {
 fn conversations_stay_on_a_gpu_with_room_for_them() {
     let (deepseek, qwen4) = (Reference::open("tiny.gguf"), tiny(LEVELS, VOCAB));
     let prompts = [ids(&[2, 3, 4, 5, 6]), ids(&[7, 8, 9, 10])];
-    for gpu in &own_of_each_architecture() {
+    for gpu in own_of_each_architecture() {
         let (gguf, config) = (deepseek.gguf(), deepseek.config());
-        let model = DeepSeek::load(gguf, config, slice::from_ref(gpu), CONTEXT, None);
-        let qwen4 = Qwen4::load(&qwen4, std::slice::from_ref(gpu), false, None).unwrap();
+        let model = DeepSeek::load(gguf, config, slice::from_ref(&gpu), CONTEXT, None);
+        let qwen4 = Qwen4::load(&qwen4, slice::from_ref(&gpu), false, None).unwrap();
         for mut model in [
             Model::DeepSeek(Box::new(model.unwrap())),
             Model::Qwen4(Box::new(qwen4)),

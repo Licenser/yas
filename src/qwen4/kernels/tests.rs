@@ -4,7 +4,7 @@ use super::{
 };
 use crate::fixture::assert_close;
 use crate::gguf::GgmlType;
-use crate::gpu::{Buffer, Gpu, GpuMatrix, TokenFloats, Tokens, int8_row_bytes};
+use crate::gpu::{Buffer, Each, Gpu, GpuMatrix, TokenFloats, Tokens, architecture, int8_row_bytes};
 use crate::matrix::Matrix;
 use crate::quant;
 use crate::rows::{Match, Ngrams, Norm, Score, Squares};
@@ -15,8 +15,9 @@ use rand::SeedableRng;
 use rand::rngs::StdRng;
 use std::sync::LazyLock;
 
-static GPU: LazyLock<Gpu> = LazyLock::new(|| Gpu::new(Gpu::roomiest().unwrap()).unwrap());
-static KERNELS: LazyLock<Kernels<'static>> = LazyLock::new(|| Kernels::new(&GPU).unwrap());
+/// The kernels on a GPU of each architecture.
+static KERNELS: LazyLock<Each<Kernels<'static>>> =
+    LazyLock::new(|| Each::new(|gpu| Kernels::new(gpu).unwrap()));
 
 /// `n` values in [-scale, scale) from `seed`, the same every run.
 fn values(seed: u64, n: usize, scale: f32) -> Vec<f32> {
@@ -49,8 +50,8 @@ fn norm(x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
     x.iter().zip(weight).map(|(v, w)| v * scale * w).collect()
 }
 
-fn floats(buffer: &cudarc::driver::CudaSlice<f32>) -> Vec<f32> {
-    GPU.download(buffer).unwrap()
+fn floats(gpu: &'static Gpu, buffer: &cudarc::driver::CudaSlice<f32>) -> Vec<f32> {
+    gpu.download(buffer).unwrap()
 }
 
 fn halves(values: &[f32]) -> Vec<f16> {
@@ -67,69 +68,79 @@ fn rounded(values: &[f32]) -> Vec<f32> {
 /// output to each stream weighted by twice the sigmoid of the stream's injection over the copies.
 #[test]
 fn hyper_connections_read_and_write_as_on_the_host() {
-    let (tokens, copies, dim, rank) = (3, 4, 64, 8);
-    let stride = rank + copies;
-    let streams = values(1, tokens * copies * dim, 3.0);
-    let weight = values(2, copies * dim, 1.5);
-    let projected = values(3, tokens * stride, 6.0);
-    let gates = values(4, tokens * copies * dim, 4.0);
-    let out = values(5, tokens * dim, 2.0);
+    for kernels in KERNELS.each() {
+        let gpu = kernels.gpu;
+        let (tokens, copies, dim, rank) = (3, 4, 64, 8);
+        let stride = rank + copies;
+        let streams = values(1, tokens * copies * dim, 3.0);
+        let weight = values(2, copies * dim, 1.5);
+        let projected = values(3, tokens * stride, 6.0);
+        let gates = values(4, tokens * copies * dim, 4.0);
+        let out = values(5, tokens * dim, 2.0);
 
-    let mut normed = Vec::new();
-    for (row, stream) in streams.chunks_exact(dim).enumerate() {
-        normed.extend(norm(stream, &weight[row % copies * dim..][..dim], 1e-6));
-    }
-    let weight_on = GPU.upload(&weight).unwrap();
-    let got = normed_rows(&GPU.upload(&streams).unwrap(), &weight_on, dim, false);
-    assert_close(&floats(got.floats()), &normed, 1e-5, "normed streams");
-
-    #[allow(clippy::cast_precision_loss)]
-    let low: Vec<f32> = (0..tokens * rank)
-        .map(|i| silu(projected[i / rank * stride + i % rank] / copies as f32))
-        .collect();
-    let projected_on = GPU.upload(&projected).unwrap();
-    let got = KERNELS
-        .hyper_low(&projected_on, stride, rank, copies, None)
-        .unwrap();
-    assert_close(&floats(&got), &low, 1e-5, "bottleneck");
-
-    let mut mixed = vec![0.0; tokens * dim];
-    for t in 0..tokens {
-        for j in 0..dim {
-            let sum: f32 = (0..copies)
-                .map(|c| {
-                    let at = (t * copies + c) * dim + j;
-                    normed[at] * sigmoid(gates[at])
-                })
-                .sum();
-            #[allow(clippy::cast_precision_loss)]
-            let mean = sum / copies as f32;
-            mixed[t * dim + j] = mean;
+        let mut normed = Vec::new();
+        for (row, stream) in streams.chunks_exact(dim).enumerate() {
+            normed.extend(norm(stream, &weight[row % copies * dim..][..dim], 1e-6));
         }
-    }
-    let normed_on = GPU.upload(&normed).unwrap();
-    let got = KERNELS
-        .hyper_mix(&normed_on, &GPU.upload(&gates).unwrap(), dim, copies, None)
-        .unwrap();
-    assert_close(&floats(&got), &mixed, 1e-5, "mixed");
+        let weight_on = gpu.upload(&weight).unwrap();
+        let got = normed_rows(
+            kernels,
+            &gpu.upload(&streams).unwrap(),
+            &weight_on,
+            dim,
+            false,
+        );
+        assert_close(&floats(gpu, got.floats()), &normed, 1e-5, "normed streams");
 
-    let mut written = streams.clone();
-    for (i, value) in written.iter_mut().enumerate() {
-        let (t, c) = (i / (copies * dim), i / dim % copies);
         #[allow(clippy::cast_precision_loss)]
-        let weight = 2.0 * sigmoid(projected[t * stride + rank + c] / copies as f32);
-        *value += out[t * dim + i % dim] * weight;
+        let low: Vec<f32> = (0..tokens * rank)
+            .map(|i| silu(projected[i / rank * stride + i % rank] / copies as f32))
+            .collect();
+        let projected_on = gpu.upload(&projected).unwrap();
+        let got = kernels
+            .hyper_low(&projected_on, stride, rank, copies, None)
+            .unwrap();
+        assert_close(&floats(gpu, &got), &low, 1e-5, "bottleneck");
+
+        let mut mixed = vec![0.0; tokens * dim];
+        for t in 0..tokens {
+            for j in 0..dim {
+                let sum: f32 = (0..copies)
+                    .map(|c| {
+                        let at = (t * copies + c) * dim + j;
+                        normed[at] * sigmoid(gates[at])
+                    })
+                    .sum();
+                #[allow(clippy::cast_precision_loss)]
+                let mean = sum / copies as f32;
+                mixed[t * dim + j] = mean;
+            }
+        }
+        let normed_on = gpu.upload(&normed).unwrap();
+        let got = kernels
+            .hyper_mix(&normed_on, &gpu.upload(&gates).unwrap(), dim, copies, None)
+            .unwrap();
+        assert_close(&floats(gpu, &got), &mixed, 1e-5, "mixed");
+
+        let mut written = streams.clone();
+        for (i, value) in written.iter_mut().enumerate() {
+            let (t, c) = (i / (copies * dim), i / dim % copies);
+            #[allow(clippy::cast_precision_loss)]
+            let weight = 2.0 * sigmoid(projected[t * stride + rank + c] / copies as f32);
+            *value += out[t * dim + i % dim] * weight;
+        }
+        let mut got = gpu.upload(&streams).unwrap();
+        let out_on = gpu.upload(&out).unwrap();
+        kernels
+            .hyper_write(&mut got, &out_on, &projected_on, rank, copies)
+            .unwrap();
+        assert_close(&floats(gpu, &got), &written, 1e-5, "written");
     }
-    let mut got = GPU.upload(&streams).unwrap();
-    let out_on = GPU.upload(&out).unwrap();
-    KERNELS
-        .hyper_write(&mut got, &out_on, &projected_on, rank, copies)
-        .unwrap();
-    assert_close(&floats(&got), &written, 1e-5, "written");
 }
 
 /// The rows of `x`, `dim` values each, normed by the parts of `weight` in turn as the streams are.
 fn normed_rows(
+    kernels: &'static Kernels<'static>,
     x: &CudaSlice<f32>,
     weight: &CudaSlice<f32>,
     dim: usize,
@@ -141,19 +152,24 @@ fn normed_rows(
         eps: 1e-6,
         squares: Squares::Floats,
     };
-    KERNELS.rows.normed_rows(x, &norm, rounded).unwrap()
+    kernels.rows.normed_rows(x, &norm, rounded).unwrap()
 }
 
 /// Room for the int8 rows of the tokens of `floats`, `cols` values each.
-fn int8_rows(floats: usize, cols: usize) -> Buffer<u8> {
-    GPU.zeroed::<u8>(floats / cols * int8_row_bytes(cols))
+fn int8_rows(gpu: &'static Gpu, floats: usize, cols: usize) -> Buffer<u8> {
+    gpu.zeroed::<u8>(floats / cols * int8_row_bytes(cols))
         .unwrap()
 }
 
 /// What `out` and its int8 `rows` hold, beside what `round_to_int8` makes of `out`'s floats.
-fn rows_and_rounded(out: &CudaSlice<f32>, rows: &CudaSlice<u8>, cols: usize) -> (Vec<u8>, Vec<u8>) {
-    let rounded = GPU.rounded_to_int8(out, cols).unwrap();
-    (GPU.download(rows).unwrap(), GPU.download(&rounded).unwrap())
+fn rows_and_rounded(
+    gpu: &'static Gpu,
+    out: &CudaSlice<f32>,
+    rows: &CudaSlice<u8>,
+    cols: usize,
+) -> (Vec<u8>, Vec<u8>) {
+    let rounded = gpu.rounded_to_int8(out, cols).unwrap();
+    (gpu.download(rows).unwrap(), gpu.download(&rounded).unwrap())
 }
 
 proptest! {
@@ -162,37 +178,43 @@ proptest! {
     /// Each stream norms as on the host, up to twice the width a block's threads load at once.
     #[test]
     fn streams_norm_as_on_the_host(
+        architecture in architecture(),
         tokens in 1_usize..3,
         copies in 1_usize..5,
         dim in (1_usize..129).prop_map(|n| 32 * n),
         seed in any::<u64>(),
     ) {
+        let kernels = KERNELS.of(architecture);
+        let gpu = kernels.gpu;
         let streams = values(seed, tokens * copies * dim, 3.0);
         let weight = values(seed ^ 1, copies * dim, 1.5);
         let mut want = Vec::new();
         for (row, stream) in streams.chunks_exact(dim).enumerate() {
             want.extend(norm(stream, &weight[row % copies * dim..][..dim], 1e-6));
         }
-        let (on, weight) = (GPU.upload(&streams).unwrap(), GPU.upload(&weight).unwrap());
-        let got = normed_rows(&on, &weight, dim, false);
-        assert_close(&floats(got.floats()), &want, 1e-5, "normed streams");
+        let (on, weight) = (gpu.upload(&streams).unwrap(), gpu.upload(&weight).unwrap());
+        let got = normed_rows(kernels, &on, &weight, dim, false);
+        assert_close(&floats(gpu, got.floats()), &want, 1e-5, "normed streams");
     }
 
     /// A token's streams norm to the same bits and int8 row alone, where a row spreads over
     /// blocks, as among enough tokens to take a block a row.
     #[test]
     fn few_rows_norm_as_in_a_batch(
+        architecture in architecture(),
         copies in 1_usize..5,
         dim in (1_usize..65).prop_map(|n| 32 * n),
         seed in any::<u64>(),
     ) {
+        let kernels = KERNELS.of(architecture);
+        let gpu = kernels.gpu;
         let tokens = 64;
         let streams = values(seed, tokens * copies * dim, 3.0);
-        let weight = GPU.upload(&values(seed ^ 1, copies * dim, 1.5)).unwrap();
+        let weight = gpu.upload(&values(seed ^ 1, copies * dim, 1.5)).unwrap();
         let normed = |streams: &[f32]| {
-            let out = normed_rows(&GPU.upload(streams).unwrap(), &weight, dim, true);
-            let bits: Vec<u32> = floats(out.floats()).iter().map(|f| f.to_bits()).collect();
-            (bits, GPU.download(out.rounded.as_ref().unwrap()).unwrap())
+            let out = normed_rows(kernels, &gpu.upload(streams).unwrap(), &weight, dim, true);
+            let bits: Vec<u32> = floats(gpu, out.floats()).iter().map(|f| f.to_bits()).collect();
+            (bits, gpu.download(out.rounded.as_ref().unwrap()).unwrap())
         };
         let (all, all_rows) = normed(&streams);
         let (one, one_rows) = normed(&streams[..copies * dim]);
@@ -204,37 +226,40 @@ proptest! {
     /// rounds them, and the same floats as without the rows.
     #[test]
     fn hyper_reads_round_what_they_write(
+        architecture in architecture(),
         tokens in 1_usize..5,
         copies in 1_usize..5,
         dim in (1_usize..5).prop_map(|n| 32 * n),
         rank in (1_usize..9).prop_map(|n| 32 * n),
         seed in any::<u64>(),
     ) {
-        let bits = |v: &CudaSlice<f32>| floats(v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
-        let streams = GPU.upload(&values(seed, tokens * copies * dim, 3.0)).unwrap();
-        let weight = GPU.upload(&values(seed ^ 1, copies * dim, 1.5)).unwrap();
-        let normed = normed_rows(&streams, &weight, dim, true);
-        let alone = normed_rows(&streams, &weight, dim, false);
+        let kernels = KERNELS.of(architecture);
+        let gpu = kernels.gpu;
+        let bits = |v: &CudaSlice<f32>| floats(gpu, v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        let streams = gpu.upload(&values(seed, tokens * copies * dim, 3.0)).unwrap();
+        let weight = gpu.upload(&values(seed ^ 1, copies * dim, 1.5)).unwrap();
+        let normed = normed_rows(kernels, &streams, &weight, dim, true);
+        let alone = normed_rows(kernels, &streams, &weight, dim, false);
         prop_assert_eq!(bits(normed.floats()), bits(alone.floats()), "normed floats");
         let rows = normed.rounded.as_ref().unwrap();
-        let (got, want) = rows_and_rounded(normed.floats(), rows, copies * dim);
+        let (got, want) = rows_and_rounded(gpu, normed.floats(), rows, copies * dim);
         prop_assert_eq!(got, want, "normed rows");
 
         let stride = rank + copies;
-        let projected = GPU.upload(&values(seed ^ 2, tokens * stride, 6.0)).unwrap();
-        let mut rows = int8_rows(tokens * rank, rank);
-        let low = KERNELS.hyper_low(&projected, stride, rank, copies, Some(&mut *rows)).unwrap();
-        let alone = KERNELS.hyper_low(&projected, stride, rank, copies, None).unwrap();
+        let projected = gpu.upload(&values(seed ^ 2, tokens * stride, 6.0)).unwrap();
+        let mut rows = int8_rows(gpu, tokens * rank, rank);
+        let low = kernels.hyper_low(&projected, stride, rank, copies, Some(&mut *rows)).unwrap();
+        let alone = kernels.hyper_low(&projected, stride, rank, copies, None).unwrap();
         prop_assert_eq!(bits(&low), bits(&alone), "bottleneck floats");
-        let (got, want) = rows_and_rounded(&low, &rows, rank);
+        let (got, want) = rows_and_rounded(gpu, &low, &rows, rank);
         prop_assert_eq!(got, want, "bottleneck rows");
 
-        let gates = GPU.upload(&values(seed ^ 3, tokens * copies * dim, 4.0)).unwrap();
-        let mut rows = int8_rows(tokens * dim, dim);
-        let mixed = KERNELS.hyper_mix(normed.floats(), &gates, dim, copies, Some(&mut *rows)).unwrap();
-        let alone = KERNELS.hyper_mix(normed.floats(), &gates, dim, copies, None).unwrap();
+        let gates = gpu.upload(&values(seed ^ 3, tokens * copies * dim, 4.0)).unwrap();
+        let mut rows = int8_rows(gpu, tokens * dim, dim);
+        let mixed = kernels.hyper_mix(normed.floats(), &gates, dim, copies, Some(&mut *rows)).unwrap();
+        let alone = kernels.hyper_mix(normed.floats(), &gates, dim, copies, None).unwrap();
         prop_assert_eq!(bits(&mixed), bits(&alone), "mixed floats");
-        let (got, want) = rows_and_rounded(&mixed, &rows, dim);
+        let (got, want) = rows_and_rounded(gpu, &mixed, &rows, dim);
         prop_assert_eq!(got, want, "mixed rows");
     }
 }
@@ -246,6 +271,7 @@ proptest! {
     /// `add_gated`, `add_picks` and `hyper_write` add, one after another.
     #[test]
     fn moe_parts_write_as_their_sum(
+        architecture in architecture(),
         tokens in 1_usize..4,
         copies in 1_usize..5,
         dim in 1_usize..2600,
@@ -253,33 +279,35 @@ proptest! {
         rank in 1_usize..40,
         seed in any::<u64>(),
     ) {
-        let bits = |v: &CudaSlice<f32>| floats(v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
-        let up = |s: u64, n, scale| GPU.upload(&values(seed ^ s, n, scale)).unwrap();
+        let kernels = KERNELS.of(architecture);
+        let gpu = kernels.gpu;
+        let bits = |v: &CudaSlice<f32>| floats(gpu, v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        let up = |s: u64, n, scale| gpu.upload(&values(seed ^ s, n, scale)).unwrap();
         let (shared, x, gate) = (up(1, tokens * dim, 2.0), up(2, tokens * dim, 1.0), up(3, dim, 0.1));
         let picked = up(4, tokens * count * dim, 1.0);
         let projected = up(5, tokens * (rank + copies), 3.0);
         let streams = values(seed ^ 6, tokens * copies * dim, 4.0);
 
-        let mut want = GPU.upload(&streams).unwrap();
-        let mut out = GPU.zeros(tokens * dim).unwrap();
-        KERNELS.add_gated(&mut out, &shared, &x, &gate).unwrap();
+        let mut want = gpu.upload(&streams).unwrap();
+        let mut out = gpu.zeros(tokens * dim).unwrap();
+        kernels.add_gated(&mut out, &shared, &x, &gate).unwrap();
         let order: Vec<u32> = (0..u32::try_from(tokens * count).unwrap()).collect();
-        let order = GPU.upload(&order).unwrap();
-        KERNELS.rows.add_picks(&picked, &order.slice(..), &mut out, count).unwrap();
-        KERNELS.hyper_write(&mut want, &out, &projected, rank, copies).unwrap();
+        let order = gpu.upload(&order).unwrap();
+        kernels.rows.add_picks(&picked, &order.slice(..), &mut out, count).unwrap();
+        kernels.hyper_write(&mut want, &out, &projected, rank, copies).unwrap();
 
-        let mut got = GPU.upload(&streams).unwrap();
+        let mut got = gpu.upload(&streams).unwrap();
         let parts = MoeParts { shared: &shared, x: &x, gate: &gate, picked: &picked };
-        KERNELS.hyper_write_parts(&mut got, &parts, &projected, rank, copies).unwrap();
+        kernels.hyper_write_parts(&mut got, &parts, &projected, rank, copies).unwrap();
         prop_assert_eq!(bits(&got), bits(&want));
     }
 }
 
 /// A GPU matrix of `rows` rows of `cols` values of `kind`, random blocks whose scales lie within ±1.
-fn drawn(kind: GgmlType, rows: usize, cols: usize, seed: u64) -> GpuMatrix {
+fn drawn(gpu: &'static Gpu, kind: GgmlType, rows: usize, cols: usize, seed: u64) -> GpuMatrix {
     let bytes = quant::fixture::drawn(kind, rows, cols, &mut StdRng::seed_from_u64(seed));
     let dims = [cols, rows].map(|n| u64::try_from(n).unwrap());
-    GPU.matrix(&Matrix::new(kind, &dims, &bytes).unwrap())
+    gpu.matrix(&Matrix::new(kind, &dims, &bytes).unwrap())
         .unwrap()
 }
 
@@ -290,6 +318,7 @@ proptest! {
     /// `hyper_low`, the up projection's product and `hyper_mix` give one after another.
     #[test]
     fn a_tokens_read_through_up_in_one_launch_as_in_three(
+        architecture in architecture(),
         (kind, rank) in prop_oneof![
             (Just(GgmlType::Q8_0), prop_oneof![Just(128_usize), Just(256), Just(512)]),
             (Just(GgmlType::Q4_K), prop_oneof![Just(256_usize), Just(512)]),
@@ -298,26 +327,28 @@ proptest! {
         dim in (1_usize..9).prop_map(|n| 32 * n),
         seed in any::<u64>(),
     ) {
+        let kernels = KERNELS.of(architecture);
+        let gpu = kernels.gpu;
         let copies = copies.min(16 / (rank / 64));
-        let bits = |v: &CudaSlice<f32>| floats(v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
-        let up = drawn(kind, copies * dim, rank, seed);
-        prop_assert!(KERNELS.reads_up(&up, dim, copies));
-        let projected = GPU.upload(&values(seed ^ 2, rank + copies, 6.0)).unwrap();
-        let normed = GPU.upload(&values(seed ^ 3, copies * dim, 2.0)).unwrap();
+        let bits = |v: &CudaSlice<f32>| floats(gpu, v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        let up = drawn(gpu, kind, copies * dim, rank, seed);
+        prop_assert!(kernels.reads_up(&up, dim, copies));
+        let projected = gpu.upload(&values(seed ^ 2, rank + copies, 6.0)).unwrap();
+        let normed = gpu.upload(&values(seed ^ 3, copies * dim, 2.0)).unwrap();
 
-        let mut low_rows = int8_rows(rank, rank);
-        let low = KERNELS.hyper_low(&projected, rank + copies, rank, copies, Some(&mut *low_rows)).unwrap();
-        let mut gates = GPU.zeros(copies * dim).unwrap();
-        up.apply(&GPU, Tokens::Rounded(&low, &low_rows), &mut gates).unwrap();
-        let mut want_rows = int8_rows(dim, dim);
-        let want = KERNELS.hyper_mix(&normed, &gates, dim, copies, Some(&mut *want_rows)).unwrap();
+        let mut low_rows = int8_rows(gpu, rank, rank);
+        let low = kernels.hyper_low(&projected, rank + copies, rank, copies, Some(&mut *low_rows)).unwrap();
+        let mut gates = gpu.zeros(copies * dim).unwrap();
+        up.apply(gpu, Tokens::Rounded(&low, &low_rows), &mut gates).unwrap();
+        let mut want_rows = int8_rows(gpu, dim, dim);
+        let want = kernels.hyper_mix(&normed, &gates, dim, copies, Some(&mut *want_rows)).unwrap();
 
-        let mut got_rows = int8_rows(dim, dim);
-        let got = KERNELS
+        let mut got_rows = int8_rows(gpu, dim, dim);
+        let got = kernels
             .hyper_read_up(&projected, &up, &normed, dim, copies, Some(&mut *got_rows))
             .unwrap();
         prop_assert_eq!(bits(&got), bits(&want), "mixed");
-        prop_assert_eq!(GPU.download(&got_rows).unwrap(), GPU.download(&want_rows).unwrap(), "int8 row");
+        prop_assert_eq!(gpu.download(&got_rows).unwrap(), gpu.download(&want_rows).unwrap(), "int8 row");
     }
 }
 
@@ -328,6 +359,7 @@ proptest! {
     /// the bits of the single-token product and then `hyper_write`.
     #[test]
     fn a_tokens_out_products_write_the_streams_as_hyper_write(
+        architecture in architecture(),
         kind in prop_oneof![Just(GgmlType::Q8_0), Just(GgmlType::Q4_K)],
         dim in 1_usize..300,
         cols in (1_usize..17).prop_map(|n| 256 * n),
@@ -335,20 +367,22 @@ proptest! {
         rank in 1_usize..40,
         seed in any::<u64>(),
     ) {
-        let bits = |v: &CudaSlice<f32>| floats(v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
-        let out = drawn(kind, dim, cols, seed);
-        prop_assert!(KERNELS.writes_out(&out, copies));
-        let y = GPU.upload(&values(seed ^ 1, cols, 1.0)).unwrap();
-        let rows = GPU.rounded_to_int8(&y, cols).unwrap();
-        let projected = GPU.upload(&values(seed ^ 2, rank + copies, 3.0)).unwrap();
+        let kernels = KERNELS.of(architecture);
+        let gpu = kernels.gpu;
+        let bits = |v: &CudaSlice<f32>| floats(gpu, v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        let out = drawn(gpu, kind, dim, cols, seed);
+        prop_assert!(kernels.writes_out(&out, copies));
+        let y = gpu.upload(&values(seed ^ 1, cols, 1.0)).unwrap();
+        let rows = gpu.rounded_to_int8(&y, cols).unwrap();
+        let projected = gpu.upload(&values(seed ^ 2, rank + copies, 3.0)).unwrap();
         let streams = values(seed ^ 3, copies * dim, 4.0);
 
-        let mut products = GPU.zeros(dim).unwrap();
-        out.apply(&GPU, Tokens::Rounded(&y, &rows), &mut products).unwrap();
-        let mut want = GPU.upload(&streams).unwrap();
-        KERNELS.hyper_write(&mut want, &products, &projected, rank, copies).unwrap();
-        let mut got = GPU.upload(&streams).unwrap();
-        KERNELS.hyper_write_out(&mut got, &out, &rows, &projected, rank, copies).unwrap();
+        let mut products = gpu.zeros(dim).unwrap();
+        out.apply(gpu, Tokens::Rounded(&y, &rows), &mut products).unwrap();
+        let mut want = gpu.upload(&streams).unwrap();
+        kernels.hyper_write(&mut want, &products, &projected, rank, copies).unwrap();
+        let mut got = gpu.upload(&streams).unwrap();
+        kernels.hyper_write_out(&mut got, &out, &rows, &projected, rank, copies).unwrap();
         prop_assert_eq!(bits(&got), bits(&want));
     }
 }
@@ -357,12 +391,15 @@ proptest! {
 /// multiply in a block, and leaves the rest to the three kernels.
 #[test]
 fn a_read_through_up_in_one_launch_takes_what_a_block_holds() {
-    let (dim, rank) = (64, 256);
-    assert!(KERNELS.reads_up(&drawn(GgmlType::Q8_0, 4 * dim, rank, 1), dim, 4));
-    assert!(!KERNELS.reads_up(&drawn(GgmlType::Q8_0, 8 * dim, rank, 2), dim, 8));
-    assert!(!KERNELS.reads_up(&drawn(GgmlType::Q8_0, 2 * dim, 4096, 3), dim, 2));
-    assert!(!KERNELS.reads_up(&drawn(GgmlType::Q8_0, 4 * 48, rank, 4), 48, 4));
-    assert!(!KERNELS.reads_up(&drawn(GgmlType::Q8_0, 4 * dim, 64, 5), dim, 4));
+    for kernels in KERNELS.each() {
+        let gpu = kernels.gpu;
+        let (dim, rank) = (64, 256);
+        assert!(kernels.reads_up(&drawn(gpu, GgmlType::Q8_0, 4 * dim, rank, 1), dim, 4));
+        assert!(!kernels.reads_up(&drawn(gpu, GgmlType::Q8_0, 8 * dim, rank, 2), dim, 8));
+        assert!(!kernels.reads_up(&drawn(gpu, GgmlType::Q8_0, 2 * dim, 4096, 3), dim, 2));
+        assert!(!kernels.reads_up(&drawn(gpu, GgmlType::Q8_0, 4 * 48, rank, 4), 48, 4));
+        assert!(!kernels.reads_up(&drawn(gpu, GgmlType::Q8_0, 4 * dim, 64, 5), dim, 4));
+    }
 }
 
 proptest! {
@@ -374,42 +411,45 @@ proptest! {
     /// int8 row.
     #[test]
     fn a_few_tokens_read_in_one_persistent_launch_as_in_three(
+        architecture in architecture(),
         tokens in 1..=PERSIST_TOKENS,
         injects in any::<bool>(),
         seed in any::<u64>(),
     ) {
+        let kernels = KERNELS.of(architecture);
+        let gpu = kernels.gpu;
         let ReadShape { copies, dim, rank } = READ_SHAPE;
-        let bits = |v: &CudaSlice<f32>| floats(v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        let bits = |v: &CudaSlice<f32>| floats(gpu, v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
         let width = copies * dim;
-        let down = drawn(GgmlType::Q8_0, rank + if injects { copies } else { 0 }, width, seed);
-        let up = drawn(GgmlType::Q8_0, width, rank, seed ^ 1);
-        prop_assert!(KERNELS.reads_persistent(&down, &up, dim, copies));
+        let down = drawn(gpu, GgmlType::Q8_0, rank + if injects { copies } else { 0 }, width, seed);
+        let up = drawn(gpu, GgmlType::Q8_0, width, rank, seed ^ 1);
+        prop_assert!(kernels.reads_persistent(&down, &up, dim, copies));
         let all = values(seed ^ 2, tokens * width, 3.0);
-        let weight = GPU.upload(&values(seed ^ 3, width, 1.5)).unwrap();
+        let weight = gpu.upload(&values(seed ^ 3, width, 1.5)).unwrap();
 
         let (mut projected, mut want, mut want_rows) = (Vec::new(), Vec::new(), Vec::new());
         for stream in all.chunks_exact(width) {
-            let streams = GPU.upload(stream).unwrap();
-            let normed = normed_rows(&streams, &weight, dim, true);
-            let mut its = GPU.zeros(down.rows()).unwrap();
-            down.apply(&GPU, normed.tokens(), &mut its).unwrap();
-            let mut rows = int8_rows(dim, dim);
-            let mixed = KERNELS
+            let streams = gpu.upload(stream).unwrap();
+            let normed = normed_rows(kernels, &streams, &weight, dim, true);
+            let mut its = gpu.zeros(down.rows()).unwrap();
+            down.apply(gpu, normed.tokens(), &mut its).unwrap();
+            let mut rows = int8_rows(gpu, dim, dim);
+            let mixed = kernels
                 .hyper_read_up(&its, &up, normed.floats(), dim, copies, Some(&mut *rows))
                 .unwrap();
             projected.extend(bits(&its));
             want.extend(bits(&mixed));
-            want_rows.extend(GPU.download(&rows).unwrap());
+            want_rows.extend(gpu.download(&rows).unwrap());
         }
 
-        let streams = GPU.upload(&all).unwrap();
-        let mut got_rows = int8_rows(tokens * dim, dim);
-        let got = KERNELS
+        let streams = gpu.upload(&all).unwrap();
+        let mut got_rows = int8_rows(gpu, tokens * dim, dim);
+        let got = kernels
             .hyper_read_persistent(&streams, &weight, [&down, &up], dim, copies, 1e-6, Some(&mut *got_rows))
             .unwrap();
         prop_assert_eq!(bits(&got.projected), projected, "projected");
         prop_assert_eq!(bits(&got.mixed), want, "mixed");
-        prop_assert_eq!(GPU.download(&got_rows).unwrap(), want_rows, "int8 row");
+        prop_assert_eq!(gpu.download(&got_rows).unwrap(), want_rows, "int8 row");
     }
 }
 
@@ -417,23 +457,26 @@ proptest! {
 /// leaves the rest to the three kernels.
 #[test]
 fn a_persistent_read_takes_the_shapes_it_has_kernels_for() {
-    let q8 = |rows, cols, seed| drawn(GgmlType::Q8_0, rows, cols, seed);
-    let (down, up) = (q8(260, 8192, 1), q8(8192, 256, 2));
-    assert!(KERNELS.reads_persistent(&down, &up, 2048, 4));
-    let q4_up = drawn(GgmlType::Q4_K, 8192, 256, 3);
-    assert!(!KERNELS.reads_persistent(&down, &q4_up, 2048, 4));
-    let named = |up| KERNELS.general_read([&down, up], 2048, 4);
-    assert_eq!(named(&up), None);
-    assert!(named(&q4_up).unwrap().contains("[Q8_0, Q4_K]"));
-    assert!(!KERNELS.reads_persistent(&q8(258, 4096, 4), &q8(4096, 256, 5), 2048, 2));
-    assert!(!KERNELS.reads_persistent(&q8(132, 8192, 6), &q8(8192, 128, 7), 2048, 4));
+    for kernels in KERNELS.each() {
+        let gpu = kernels.gpu;
+        let q8 = |rows, cols, seed| drawn(gpu, GgmlType::Q8_0, rows, cols, seed);
+        let (down, up) = (q8(260, 8192, 1), q8(8192, 256, 2));
+        assert!(kernels.reads_persistent(&down, &up, 2048, 4));
+        let q4_up = drawn(gpu, GgmlType::Q4_K, 8192, 256, 3);
+        assert!(!kernels.reads_persistent(&down, &q4_up, 2048, 4));
+        let named = |up| kernels.general_read([&down, up], 2048, 4);
+        assert_eq!(named(&up), None);
+        assert!(named(&q4_up).unwrap().contains("[Q8_0, Q4_K]"));
+        assert!(!kernels.reads_persistent(&q8(258, 4096, 4), &q8(4096, 256, 5), 2048, 2));
+        assert!(!kernels.reads_persistent(&q8(132, 8192, 6), &q8(8192, 128, 7), 2048, 4));
+    }
 }
 
 /// An f32 GPU matrix of `rows` rows of `values`, as a router loads.
-fn f32_matrix(values: &[f32], rows: usize) -> GpuMatrix {
+fn f32_matrix(gpu: &'static Gpu, values: &[f32], rows: usize) -> GpuMatrix {
     let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
     let dims = [values.len() / rows, rows].map(|n| u64::try_from(n).unwrap());
-    GPU.matrix(&Matrix::new(GgmlType::F32, &dims, &bytes).unwrap())
+    gpu.matrix(&Matrix::new(GgmlType::F32, &dims, &bytes).unwrap())
         .unwrap()
 }
 
@@ -443,17 +486,20 @@ proptest! {
     /// The routed read gives a token the bits of the read, the router and the route, ties included.
     #[test]
     fn a_tokens_routed_read_picks_as_the_router_and_route(
+        architecture in architecture(),
         twins in 0..=128_usize,
         biased in any::<bool>(),
         seed in any::<u64>(),
     ) {
+        let kernels = KERNELS.of(architecture);
+        let gpu = kernels.gpu;
         let RouteShape { read: ReadShape { copies, dim, rank }, experts, used } = ROUTE_SHAPE;
-        let bits = |v: &CudaSlice<f32>| floats(v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        let bits = |v: &CudaSlice<f32>| floats(gpu, v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
         let width = copies * dim;
-        let down = drawn(GgmlType::Q8_0, rank + copies, width, seed);
-        let up = drawn(GgmlType::Q8_0, width, rank, seed ^ 1);
-        let streams = GPU.upload(&values(seed ^ 2, width, 3.0)).unwrap();
-        let weight = GPU.upload(&values(seed ^ 3, width, 1.5)).unwrap();
+        let down = drawn(gpu, GgmlType::Q8_0, rank + copies, width, seed);
+        let up = drawn(gpu, GgmlType::Q8_0, width, rank, seed ^ 1);
+        let streams = gpu.upload(&values(seed ^ 2, width, 3.0)).unwrap();
+        let weight = gpu.upload(&values(seed ^ 3, width, 1.5)).unwrap();
         let mut router = values(seed ^ 4, experts * dim, 0.05);
         let mut bias = if biased { values(seed ^ 5, experts, 0.01) } else { vec![0.0; experts] };
         // The last `twins` experts copy the first ones, so their logits tie across warps.
@@ -461,27 +507,27 @@ proptest! {
             router.copy_within(twin * dim..(twin + 1) * dim, (experts - 1 - twin) * dim);
             bias[experts - 1 - twin] = bias[twin];
         }
-        let router = f32_matrix(&router, experts);
-        let bias = GPU.upload(&bias).unwrap();
-        prop_assert!(KERNELS.routes_in_read(&down, &up, &router, dim, copies, used));
+        let router = f32_matrix(gpu, &router, experts);
+        let bias = gpu.upload(&bias).unwrap();
+        prop_assert!(kernels.routes_in_read(&down, &up, &router, dim, copies, used));
 
-        let mut want_rows = int8_rows(dim, dim);
-        let want = KERNELS
+        let mut want_rows = int8_rows(gpu, dim, dim);
+        let want = kernels
             .hyper_read_persistent(&streams, &weight, [&down, &up], dim, copies, 1e-6, Some(&mut *want_rows))
             .unwrap();
-        let mut logits = GPU.zeros(experts).unwrap();
-        router.apply(&GPU, Tokens::Floats(&want.mixed), &mut logits).unwrap();
-        let (ids, weights) = KERNELS.rows.route(&logits, &bias, used, true, 1.0, Score::Softmax).unwrap();
+        let mut logits = gpu.zeros(experts).unwrap();
+        router.apply(gpu, Tokens::Floats(&want.mixed), &mut logits).unwrap();
+        let (ids, weights) = kernels.rows.route(&logits, &bias, used, true, 1.0, Score::Softmax).unwrap();
 
-        let mut got_rows = int8_rows(dim, dim);
-        let got = KERNELS
+        let mut got_rows = int8_rows(gpu, dim, dim);
+        let got = kernels
             .hyper_read_routed(&streams, &weight, [&down, &up], &router, &bias, used, 1e-6, Some(&mut *got_rows))
             .unwrap();
         let Route { ids: got_ids, weights: got_weights } = &got.route;
         prop_assert_eq!(bits(&got.read.projected), bits(&want.projected), "projected");
         prop_assert_eq!(bits(&got.read.mixed), bits(&want.mixed), "mixed");
-        prop_assert_eq!(GPU.download(&got_rows).unwrap(), GPU.download(&want_rows).unwrap(), "int8 row");
-        prop_assert_eq!(GPU.download(got_ids).unwrap(), GPU.download(&ids).unwrap(), "ids");
+        prop_assert_eq!(gpu.download(&got_rows).unwrap(), gpu.download(&want_rows).unwrap(), "int8 row");
+        prop_assert_eq!(gpu.download(got_ids).unwrap(), gpu.download(&ids).unwrap(), "ids");
         prop_assert_eq!(bits(got_weights), bits(&weights), "weights");
     }
 }
@@ -489,16 +535,19 @@ proptest! {
 /// The routed read takes a read the persistent read takes and an f32 router it has a kernel for.
 #[test]
 fn a_routed_read_takes_the_routers_it_has_kernels_for() {
-    let q8 = |rows, cols, seed| drawn(GgmlType::Q8_0, rows, cols, seed);
-    let (down, up) = (q8(260, 8192, 1), q8(8192, 256, 2));
-    let router = f32_matrix(&values(3, 256 * 2048, 0.05), 256);
-    assert!(KERNELS.routes_in_read(&down, &up, &router, 2048, 4, 8));
-    assert!(!KERNELS.routes_in_read(&down, &up, &router, 2048, 4, 6));
-    let fewer = f32_matrix(&values(4, 128 * 2048, 0.05), 128);
-    assert!(!KERNELS.routes_in_read(&down, &up, &fewer, 2048, 4, 8));
-    assert!(!KERNELS.routes_in_read(&down, &up, &q8(256, 2048, 5), 2048, 4, 8));
-    let q4_up = drawn(GgmlType::Q4_K, 8192, 256, 6);
-    assert!(!KERNELS.routes_in_read(&down, &q4_up, &router, 2048, 4, 8));
+    for kernels in KERNELS.each() {
+        let gpu = kernels.gpu;
+        let q8 = |rows, cols, seed| drawn(gpu, GgmlType::Q8_0, rows, cols, seed);
+        let (down, up) = (q8(260, 8192, 1), q8(8192, 256, 2));
+        let router = f32_matrix(gpu, &values(3, 256 * 2048, 0.05), 256);
+        assert!(kernels.routes_in_read(&down, &up, &router, 2048, 4, 8));
+        assert!(!kernels.routes_in_read(&down, &up, &router, 2048, 4, 6));
+        let fewer = f32_matrix(gpu, &values(4, 128 * 2048, 0.05), 128);
+        assert!(!kernels.routes_in_read(&down, &up, &fewer, 2048, 4, 8));
+        assert!(!kernels.routes_in_read(&down, &up, &q8(256, 2048, 5), 2048, 4, 8));
+        let q4_up = drawn(gpu, GgmlType::Q4_K, 8192, 256, 6);
+        assert!(!kernels.routes_in_read(&down, &q4_up, &router, 2048, 4, 8));
+    }
 }
 
 /// The host's query or key head: normed, then its first `rope_dim` values turned as halves apart
@@ -521,104 +570,110 @@ fn prepared(head: &[f32], weight: &[f32], rope_dim: usize, base: f32, position: 
 /// Heads taken from a strided layout are normed and turned by their positions into their rows.
 #[test]
 fn heads_are_normed_and_turned_into_their_rows() {
-    let (tokens, heads, dim, rope_dim, start) = (3, 4, 64, 16, 5);
-    let from = values(6, tokens * heads * 2 * dim, 2.0);
-    let weight = values(7, dim, 1.5);
-    let mut want = vec![0.0; (start + tokens) * heads * dim];
-    for t in 0..tokens {
-        for h in 0..heads {
-            let head = &from[(t * heads + h) * 2 * dim..][..dim];
-            let row = prepared(head, &weight, rope_dim, 1e4, start + t);
-            want[((start + t) * heads + h) * dim..][..dim].copy_from_slice(&row);
+    for kernels in KERNELS.each() {
+        let gpu = kernels.gpu;
+        let (tokens, heads, dim, rope_dim, start) = (3, 4, 64, 16, 5);
+        let from = values(6, tokens * heads * 2 * dim, 2.0);
+        let weight = values(7, dim, 1.5);
+        let mut want = vec![0.0; (start + tokens) * heads * dim];
+        for t in 0..tokens {
+            for h in 0..heads {
+                let head = &from[(t * heads + h) * 2 * dim..][..dim];
+                let row = prepared(head, &weight, rope_dim, 1e4, start + t);
+                want[((start + t) * heads + h) * dim..][..dim].copy_from_slice(&row);
+            }
         }
+        let mut got = gpu.upload(&vec![f16::ZERO; want.len()]).unwrap();
+        let weight_on = gpu.upload(&weight).unwrap();
+        let prepare = Prepare {
+            norm: Some(&weight_on),
+            rope_dim,
+            rope_base: 1e4,
+            eps: 1e-6,
+        };
+        let layout = HeadsIn {
+            stride: 2 * dim,
+            offset: 0,
+            heads,
+        };
+        kernels
+            .prepare_heads(
+                &gpu.upload(&from).unwrap(),
+                layout,
+                prepare,
+                &mut got,
+                dim,
+                start,
+                start,
+                tokens,
+            )
+            .unwrap();
+        let got: Vec<f32> = (gpu.download(&got).unwrap().iter())
+            .map(|v| v.to_f32())
+            .collect();
+        assert_close(&got, &rounded(&want), 2e-3, "prepared heads");
+        let mut got = gpu.zeros(want.len()).unwrap();
+        kernels
+            .prepare_heads_f32(
+                &gpu.upload(&from).unwrap(),
+                layout,
+                prepare,
+                &mut got,
+                dim,
+                start,
+                start,
+                tokens,
+            )
+            .unwrap();
+        assert_close(&floats(gpu, &got), &want, 1e-4, "prepared heads in f32");
     }
-    let mut got = GPU.upload(&vec![f16::ZERO; want.len()]).unwrap();
-    let weight_on = GPU.upload(&weight).unwrap();
-    let prepare = Prepare {
-        norm: Some(&weight_on),
-        rope_dim,
-        rope_base: 1e4,
-        eps: 1e-6,
-    };
-    let layout = HeadsIn {
-        stride: 2 * dim,
-        offset: 0,
-        heads,
-    };
-    KERNELS
-        .prepare_heads(
-            &GPU.upload(&from).unwrap(),
-            layout,
-            prepare,
-            &mut got,
-            dim,
-            start,
-            start,
-            tokens,
-        )
-        .unwrap();
-    let got: Vec<f32> = (GPU.download(&got).unwrap().iter())
-        .map(|v| v.to_f32())
-        .collect();
-    assert_close(&got, &rounded(&want), 2e-3, "prepared heads");
-    let mut got = GPU.zeros(want.len()).unwrap();
-    KERNELS
-        .prepare_heads_f32(
-            &GPU.upload(&from).unwrap(),
-            layout,
-            prepare,
-            &mut got,
-            dim,
-            start,
-            start,
-            tokens,
-        )
-        .unwrap();
-    assert_close(&floats(&got), &want, 1e-4, "prepared heads in f32");
 }
 
 /// The pooled key of each block a pass completes: the mean of its rows' index keys, normed and
 /// turned by the block's first position.
 #[test]
 fn blocks_pool_their_rows_normed_and_turned() {
-    let (dim, rope_dim, ratio, rows) = (128, 64, 4, 43);
-    let raw = rounded(&values(12, rows * dim, 2.0));
-    let weight = values(13, dim, 1.5);
-    let (first, count) = (3, 7);
-    let mut want = vec![0.0; (first + count) * dim];
-    for b in first..first + count {
-        let mut mean = vec![0.0_f32; dim];
-        for r in b * ratio..(b + 1) * ratio {
-            for (m, v) in mean.iter_mut().zip(&raw[r * dim..][..dim]) {
-                *m += v;
+    for kernels in KERNELS.each() {
+        let gpu = kernels.gpu;
+        let (dim, rope_dim, ratio, rows) = (128, 64, 4, 43);
+        let raw = rounded(&values(12, rows * dim, 2.0));
+        let weight = values(13, dim, 1.5);
+        let (first, count) = (3, 7);
+        let mut want = vec![0.0; (first + count) * dim];
+        for b in first..first + count {
+            let mut mean = vec![0.0_f32; dim];
+            for r in b * ratio..(b + 1) * ratio {
+                for (m, v) in mean.iter_mut().zip(&raw[r * dim..][..dim]) {
+                    *m += v;
+                }
             }
+            for m in &mut mean {
+                #[allow(clippy::cast_precision_loss)]
+                let share = *m / ratio as f32;
+                *m = share;
+            }
+            let key = prepared(&mean, &weight, rope_dim, 1e4, b * ratio);
+            want[b * dim..][..dim].copy_from_slice(&key);
         }
-        for m in &mut mean {
-            #[allow(clippy::cast_precision_loss)]
-            let share = *m / ratio as f32;
-            *m = share;
-        }
-        let key = prepared(&mean, &weight, rope_dim, 1e4, b * ratio);
-        want[b * dim..][..dim].copy_from_slice(&key);
+        let weight_on = gpu.upload(&weight).unwrap();
+        let prepare = Prepare {
+            norm: Some(&weight_on),
+            rope_dim,
+            rope_base: 1e4,
+            eps: 1e-6,
+        };
+        let mut got = gpu.zeros(want.len()).unwrap();
+        let raw_on = gpu.upload(&halves(&raw)).unwrap();
+        let raw_on = raw_on.slice(first * ratio * dim..);
+        (kernels.pool_blocks(&raw_on, prepare, &mut got, dim, ratio, first, count)).unwrap();
+        let got = floats(gpu, &got);
+        assert_close(
+            &got[first * dim..],
+            &want[first * dim..],
+            1e-4,
+            "pooled keys",
+        );
     }
-    let weight_on = GPU.upload(&weight).unwrap();
-    let prepare = Prepare {
-        norm: Some(&weight_on),
-        rope_dim,
-        rope_base: 1e4,
-        eps: 1e-6,
-    };
-    let mut got = GPU.zeros(want.len()).unwrap();
-    let raw_on = GPU.upload(&halves(&raw)).unwrap();
-    let raw_on = raw_on.slice(first * ratio * dim..);
-    (KERNELS.pool_blocks(&raw_on, prepare, &mut got, dim, ratio, first, count)).unwrap();
-    let got = floats(&got);
-    assert_close(
-        &got[first * dim..],
-        &want[first * dim..],
-        1e-4,
-        "pooled keys",
-    );
 }
 
 /// The host's mask bytes, a byte a tile of rows and token: a token's bits are the rows of its
@@ -651,13 +706,16 @@ fn mask_on_host(
 /// several, or those of more than a tile.
 #[test]
 fn picks_set_their_tokens_bits() {
-    for ratio in [MASK_BLOCK, 2 * MASK_BLOCK, 3 * MASK_BLOCK, 10 * MASK_BLOCK] {
-        picks_of_blocks_set_their_bits(ratio);
+    for kernels in KERNELS.each() {
+        for ratio in [MASK_BLOCK, 2 * MASK_BLOCK, 3 * MASK_BLOCK, 10 * MASK_BLOCK] {
+            picks_of_blocks_set_their_bits(kernels, ratio);
+        }
     }
 }
 
 /// [`picks_set_their_tokens_bits`] for blocks of `ratio` rows.
-fn picks_of_blocks_set_their_bits(ratio: usize) {
+fn picks_of_blocks_set_their_bits(kernels: &'static Kernels<'static>, ratio: usize) {
+    let gpu = kernels.gpu;
     let (tokens, start, k) = (11, 300, 20);
     let rows = start + tokens;
     let picks: Vec<Vec<u32>> = (0..tokens)
@@ -675,11 +733,11 @@ fn picks_of_blocks_set_their_bits(ratio: usize) {
         .iter()
         .map(|row| i32::try_from(row.len()).unwrap())
         .collect();
-    let (flat, counts) = (GPU.upload(&flat).unwrap(), GPU.upload(&counts).unwrap());
-    let mask = KERNELS
+    let (flat, counts) = (gpu.upload(&flat).unwrap(), gpu.upload(&counts).unwrap());
+    let mask = kernels
         .pick_mask(&flat, &counts, k, tokens, rows, start, ratio)
         .unwrap();
-    let got = GPU.download(&mask.bytes).unwrap();
+    let got = gpu.download(&mask.bytes).unwrap();
     let want = mask_on_host(&picks, rows, start, mask.stride, ratio);
     assert_eq!(got, want, "blocks of {ratio} rows");
 }
@@ -706,12 +764,13 @@ enum Over {
 /// the host's: each query attends over the rows up to its own position, of the blocks [`picked`]
 /// gives it but for [`Over::All`], its group's key head, and its output is gated by the sigmoid of
 /// its gate.
-fn attends_as_the_host(tokens: usize, start: usize, part: Option<usize>, over: Over) {
-    attends_on(&KERNELS, tokens, start, part, over);
-}
-
-/// [`attends_as_the_host`] with `kernels`.
-fn attends_on(kernels: &Kernels, tokens: usize, start: usize, part: Option<usize>, over: Over) {
+fn attends_as_the_host(
+    kernels: &'static Kernels<'static>,
+    tokens: usize,
+    start: usize,
+    part: Option<usize>,
+    over: Over,
+) {
     let gpu = kernels.gpu;
     let ratio = match over {
         Over::All | Over::Masked => MASK_BLOCK,
@@ -820,38 +879,46 @@ fn mask_of(gpu: &Gpu, tokens: usize, start: usize) -> Mask {
 /// between them.
 #[test]
 fn a_token_attends_over_its_rows_whole_or_split() {
-    attends_as_the_host(1, 0, None, Over::All);
-    attends_as_the_host(1, 300, None, Over::All);
-    attends_as_the_host(1, 300, Some(32), Over::All);
-    attends_as_the_host(1, 300, Some(96), Over::All);
+    for kernels in KERNELS.each() {
+        attends_as_the_host(kernels, 1, 0, None, Over::All);
+        attends_as_the_host(kernels, 1, 300, None, Over::All);
+        attends_as_the_host(kernels, 1, 300, Some(32), Over::All);
+        attends_as_the_host(kernels, 1, 300, Some(96), Over::All);
+    }
 }
 
 /// Tokens that fill no whole block, starting mid-tile, see only the rows up to their own, whole
 /// and split; a split can hold no row a token sees.
 #[test]
 fn tokens_attend_over_the_rows_up_to_their_own() {
-    attends_as_the_host(13, 21, None, Over::All);
-    attends_as_the_host(13, 21, Some(32), Over::All);
-    attends_as_the_host(19, 45, Some(64), Over::All);
+    for kernels in KERNELS.each() {
+        attends_as_the_host(kernels, 13, 21, None, Over::All);
+        attends_as_the_host(kernels, 13, 21, Some(32), Over::All);
+        attends_as_the_host(kernels, 19, 45, Some(64), Over::All);
+    }
 }
 
 /// Tokens attend over the rows of the blocks their masks pick alone, whole and split, past tiles
 /// that no token of a block picks; a split can hold no row a token picks.
 #[test]
 fn tokens_attend_over_the_blocks_they_pick() {
-    attends_as_the_host(1, 600, None, Over::Masked);
-    attends_as_the_host(1, 600, Some(96), Over::Masked);
-    attends_as_the_host(9, 600, None, Over::Masked);
-    attends_as_the_host(9, 600, Some(128), Over::Masked);
+    for kernels in KERNELS.each() {
+        attends_as_the_host(kernels, 1, 600, None, Over::Masked);
+        attends_as_the_host(kernels, 1, 600, Some(96), Over::Masked);
+        attends_as_the_host(kernels, 9, 600, None, Over::Masked);
+        attends_as_the_host(kernels, 9, 600, Some(128), Over::Masked);
+    }
 }
 
 /// A single token attends over its picked blocks gathered and its unfinished block's rows, whole
 /// and split, its own block one to three rows in or just done.
 #[test]
 fn a_token_attends_over_the_blocks_it_picks_gathered() {
-    for start in 600..604 {
-        attends_as_the_host(1, start, None, Over::Gathered(4));
-        attends_as_the_host(1, start, Some(32), Over::Gathered(4));
+    for kernels in KERNELS.each() {
+        for start in 600..604 {
+            attends_as_the_host(kernels, 1, start, None, Over::Gathered(4));
+            attends_as_the_host(kernels, 1, start, Some(32), Over::Gathered(4));
+        }
     }
 }
 
@@ -859,12 +926,10 @@ fn a_token_attends_over_the_blocks_it_picks_gathered() {
 /// pools into one, within a tile of keys, across two, or more than a tile.
 #[test]
 fn a_gathered_block_holds_the_models_rows() {
-    for ordinal in Gpu::roomiest_of_each_architecture().unwrap() {
-        let gpu = Gpu::new(ordinal).unwrap();
-        let kernels = Kernels::new(&gpu).unwrap();
+    for kernels in KERNELS.each() {
         for ratio in [1, 3, 8, 40] {
-            attends_on(&kernels, 1, 603, None, Over::Gathered(ratio));
-            attends_on(&kernels, 1, 603, Some(32), Over::Gathered(ratio));
+            attends_as_the_host(kernels, 1, 603, None, Over::Gathered(ratio));
+            attends_as_the_host(kernels, 1, 603, Some(32), Over::Gathered(ratio));
         }
     }
 }
@@ -872,28 +937,31 @@ fn a_gathered_block_holds_the_models_rows() {
 /// The shared expert's output adds gated by the sigmoid of the token's product with the weight.
 #[test]
 fn the_shared_expert_adds_by_its_gate() {
-    let (tokens, dim) = (3, 300);
-    let (out, shared, x, weight) = (
-        values(12, tokens * dim, 1.0),
-        values(13, tokens * dim, 1.0),
-        values(14, tokens * dim, 1.0),
-        values(15, dim, 0.2),
-    );
-    let mut want = out.clone();
-    for t in 0..tokens {
-        let dot: f32 = x[t * dim..][..dim]
-            .iter()
-            .zip(&weight)
-            .map(|(a, b)| a * b)
-            .sum();
-        for j in 0..dim {
-            want[t * dim + j] += sigmoid(dot) * shared[t * dim + j];
+    for kernels in KERNELS.each() {
+        let gpu = kernels.gpu;
+        let (tokens, dim) = (3, 300);
+        let (out, shared, x, weight) = (
+            values(12, tokens * dim, 1.0),
+            values(13, tokens * dim, 1.0),
+            values(14, tokens * dim, 1.0),
+            values(15, dim, 0.2),
+        );
+        let mut want = out.clone();
+        for t in 0..tokens {
+            let dot: f32 = x[t * dim..][..dim]
+                .iter()
+                .zip(&weight)
+                .map(|(a, b)| a * b)
+                .sum();
+            for j in 0..dim {
+                want[t * dim + j] += sigmoid(dot) * shared[t * dim + j];
+            }
         }
+        let mut got = gpu.upload(&out).unwrap();
+        let [shared, x, weight] = [&shared, &x, &weight].map(|v| gpu.upload(v).unwrap());
+        kernels.add_gated(&mut got, &shared, &x, &weight).unwrap();
+        assert_close(&floats(gpu, &got), &want, 1e-5, "gated sum");
     }
-    let mut got = GPU.upload(&out).unwrap();
-    let [shared, x, weight] = [&shared, &x, &weight].map(|v| GPU.upload(v).unwrap());
-    KERNELS.add_gated(&mut got, &shared, &x, &weight).unwrap();
-    assert_close(&floats(&got), &want, 1e-5, "gated sum");
 }
 
 /// The host's per-layer embedding over `tokens` tokens after `history`: returns the streams it
@@ -948,74 +1016,77 @@ fn ple_on_host(
 /// chunks give what one gives, the history carrying the rows between them.
 #[test]
 fn the_per_layer_embedding_adds_as_on_the_host_across_chunks() {
-    let (copies, dim, taps, dilation, tokens) = (2, 64, 4, 3, 7);
-    let width = copies * dim;
-    let held = (taps - 1) * dilation;
-    let streams = values(16, tokens * width, 2.0);
-    let keys = values(17, tokens * width, 2.0);
-    let ple_values = values(18, tokens * dim, 1.0);
-    let norms = [
-        values(19, width, 1.5),
-        values(20, width, 1.5),
-        values(21, width, 1.5),
-    ];
-    let conv: Vec<f32> = values(22, width * taps, 1.0)
-        .iter()
-        .map(|&w| f16::from_f32(w).to_f32())
-        .collect();
-    let history = values(23, held * width, 1.0);
-    let sizes = (copies, dim, taps, dilation);
-    let norm_refs = [norms[0].as_slice(), &norms[1], &norms[2]];
-    let (want, want_history) = ple_on_host(
-        &streams,
-        &keys,
-        &ple_values,
-        norm_refs,
-        &conv,
-        &history,
-        sizes,
-    );
+    for kernels in KERNELS.each() {
+        let gpu = kernels.gpu;
+        let (copies, dim, taps, dilation, tokens) = (2, 64, 4, 3, 7);
+        let width = copies * dim;
+        let held = (taps - 1) * dilation;
+        let streams = values(16, tokens * width, 2.0);
+        let keys = values(17, tokens * width, 2.0);
+        let ple_values = values(18, tokens * dim, 1.0);
+        let norms = [
+            values(19, width, 1.5),
+            values(20, width, 1.5),
+            values(21, width, 1.5),
+        ];
+        let conv: Vec<f32> = values(22, width * taps, 1.0)
+            .iter()
+            .map(|&w| f16::from_f32(w).to_f32())
+            .collect();
+        let history = values(23, held * width, 1.0);
+        let sizes = (copies, dim, taps, dilation);
+        let norm_refs = [norms[0].as_slice(), &norms[1], &norms[2]];
+        let (want, want_history) = ple_on_host(
+            &streams,
+            &keys,
+            &ple_values,
+            norm_refs,
+            &conv,
+            &history,
+            sizes,
+        );
 
-    let norms_on = norms.each_ref().map(|n| GPU.upload(n).unwrap());
-    let conv_on = GPU
-        .upload(&conv.iter().map(|&w| f16::from_f32(w)).collect::<Vec<_>>())
-        .unwrap();
-    let mut history_on = GPU.upload(&history).unwrap();
-    let mut got = Vec::new();
-    for (from, to) in [(0, 2), (2, tokens)] {
-        let mut chunk = GPU.upload(&streams[from * width..to * width]).unwrap();
-        let chunk_keys = GPU.upload(&keys[from * width..to * width]).unwrap();
-        let chunk_values = GPU.upload(&ple_values[from * dim..to * dim]).unwrap();
-        let [key, stream, conv_norm] = norms_on.each_ref().map(|n| &**n);
-        let ngrams = Ngrams {
-            keys: chunk_keys.slice(..),
-            key_stride: width,
-            values: chunk_values.slice(..),
-            value_stride: dim,
-        };
-        let by = Match::Normed { key, stream };
-        let gated = KERNELS
-            .rows
-            .gated_ngrams(&ngrams, by, &chunk, conv_norm, copies, 1e-6);
-        let [gated, normed] = gated.unwrap();
-        KERNELS
-            .ple_conv(
-                &mut chunk,
-                &gated,
-                &normed,
-                &history_on,
-                &conv_on,
-                taps,
-                dilation,
-            )
+        let norms_on = norms.each_ref().map(|n| gpu.upload(n).unwrap());
+        let conv_on = gpu
+            .upload(&conv.iter().map(|&w| f16::from_f32(w)).collect::<Vec<_>>())
             .unwrap();
-        KERNELS
-            .ple_history(&mut history_on, &normed.slice(..), width)
-            .unwrap();
-        got.extend(floats(&chunk));
+        let mut history_on = gpu.upload(&history).unwrap();
+        let mut got = Vec::new();
+        for (from, to) in [(0, 2), (2, tokens)] {
+            let mut chunk = gpu.upload(&streams[from * width..to * width]).unwrap();
+            let chunk_keys = gpu.upload(&keys[from * width..to * width]).unwrap();
+            let chunk_values = gpu.upload(&ple_values[from * dim..to * dim]).unwrap();
+            let [key, stream, conv_norm] = norms_on.each_ref().map(|n| &**n);
+            let ngrams = Ngrams {
+                keys: chunk_keys.slice(..),
+                key_stride: width,
+                values: chunk_values.slice(..),
+                value_stride: dim,
+            };
+            let by = Match::Normed { key, stream };
+            let gated = kernels
+                .rows
+                .gated_ngrams(&ngrams, by, &chunk, conv_norm, copies, 1e-6);
+            let [gated, normed] = gated.unwrap();
+            kernels
+                .ple_conv(
+                    &mut chunk,
+                    &gated,
+                    &normed,
+                    &history_on,
+                    &conv_on,
+                    taps,
+                    dilation,
+                )
+                .unwrap();
+            kernels
+                .ple_history(&mut history_on, &normed.slice(..), width)
+                .unwrap();
+            got.extend(floats(gpu, &chunk));
+        }
+        assert_close(&got, &want, 2e-5, "streams");
+        assert_close(&floats(gpu, &history_on), &want_history, 2e-5, "history");
     }
-    assert_close(&got, &want, 2e-5, "streams");
-    assert_close(&floats(&history_on), &want_history, 2e-5, "history");
 }
 
 proptest! {
@@ -1024,11 +1095,14 @@ proptest! {
     /// A stream's input row pairs the normed embedding with the stream normed by its own part.
     #[test]
     fn next_rows_pair_the_normed_embedding_with_each_normed_stream(
+        architecture in architecture(),
         tokens in 1_usize..4,
         copies in 1_usize..5,
         groups in 1_usize..70,
         seed in any::<u64>(),
     ) {
+        let kernels = KERNELS.of(architecture);
+        let gpu = kernels.gpu;
         let dim = 32 * groups;
         let embedded = values(seed, tokens * dim, 2.0);
         let streams = values(seed ^ 1, tokens * copies * dim, 3.0);
@@ -1040,13 +1114,13 @@ proptest! {
                 want.extend(norm(stream, &hnorm[c * dim..][..dim], 1e-6));
             }
         }
-        let up = |v: &[f32]| GPU.upload(v).unwrap();
-        let mut rows = int8_rows(tokens * copies * 2 * dim, 2 * dim);
-        let got = KERNELS
+        let up = |v: &[f32]| gpu.upload(v).unwrap();
+        let mut rows = int8_rows(gpu, tokens * copies * 2 * dim, 2 * dim);
+        let got = kernels
             .next_rows(&up(&embedded), &up(&streams).slice(..), [&up(&enorm), &up(&hnorm)], 1e-6, Some(&mut *rows))
             .unwrap();
-        assert_close(&floats(&got), &want, 1e-5, "next rows");
-        let (got_rows, want_rows) = rows_and_rounded(&got, &rows, 2 * dim);
+        assert_close(&floats(gpu, &got), &want, 1e-5, "next rows");
+        let (got_rows, want_rows) = rows_and_rounded(gpu, &got, &rows, 2 * dim);
         prop_assert_eq!(got_rows, want_rows);
     }
 }

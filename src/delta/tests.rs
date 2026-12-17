@@ -1,5 +1,5 @@
 use super::{Delta, DeltaSizes, DeltaState, DeltaWeights};
-use crate::gpu::{Gpu, each_architecture};
+use crate::gpu::{Gpu, architecture, each_architecture, gpu_of};
 use crate::sequence::Sequence;
 use crate::sequence::fixture::{Only, only};
 use crate::tokens::Position;
@@ -385,6 +385,7 @@ proptest! {
     /// calls of two tokens take the path where the lone step trades buffers.
     #[test]
     fn calls_taken_back_equal_shorter_calls(
+        architecture in architecture(),
         tokens in prop_oneof![Just(2_usize), 2_usize..9],
         kept in 1_usize..8,
         seed: u64,
@@ -395,7 +396,7 @@ proptest! {
         let weights = Weights::drawn(sizes, &mut rng);
         let (projected, gates) = inputs(sizes, 2 * tokens + 2, &mut rng);
         let inputs = (projected.as_slice(), gates.as_slice());
-        let gpu = &each_architecture()[0];
+        let gpu = gpu_of(architecture);
         let delta = Delta::new(gpu, sizes, EPS).unwrap();
         let on_gpu = weights.on(gpu);
         let mut short = state(&delta);

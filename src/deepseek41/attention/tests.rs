@@ -3,16 +3,13 @@ use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::fixture::{Reference, assert_close, onto};
 use crate::deepseek41::kernels::Kernels;
 use crate::deepseek41::load::Loader;
-use crate::gpu::{Bytes, Gpu};
+use crate::gpu::{Bytes, Gpu, architecture, gpu_of, in_turn};
 use crate::sequence::fixture::{MOST, Only, only};
 use crate::sequence::{Sequence, room_for};
 use crate::tokens::Position;
 use crate::weights::read_in;
 use proptest::prelude::*;
 use std::collections::BTreeMap;
-use std::sync::LazyLock;
-
-static GPU: LazyLock<Gpu> = LazyLock::new(|| Gpu::new(Gpu::roomiest().unwrap()).unwrap());
 
 /// Layer `layer` of the tiny model, with the compressor and indexer its role needs.
 fn attention<'a>(tiny: &'a Reference, config: &Config, layer: usize) -> Attention<'a> {
@@ -140,50 +137,54 @@ fn layers_match_the_reference() {
 
 #[test]
 fn layers_on_the_gpu_match_the_reference() {
-    let tiny = Reference::open("tiny.gguf");
-    let config = tiny.config();
-    let run = run(&tiny, &config, &inputs(&config), &CHUNKS, Some(&GPU));
-    assert_matches_the_reference(&run, &config, 1e-6);
+    for gpu in in_turn() {
+        let tiny = Reference::open("tiny.gguf");
+        let config = tiny.config();
+        let run = run(&tiny, &config, &inputs(&config), &CHUNKS, Some(gpu));
+        assert_matches_the_reference(&run, &config, 1e-6);
+    }
 }
 
 /// The GPU keeps each compressing layer's rows of a sequence, keys then index keys, in the room
 /// `room_for` gives them, within what `key_bytes` counts.
 #[test]
 fn the_gpu_keeps_the_compressed_rows_counted() {
-    let tiny = Reference::open("tiny.gguf");
-    let config = Config {
-        context: MOST.0 as usize,
-        ..tiny.config()
-    };
-    let inputs = inputs(&config);
-    let tokens = inputs[0].len() / config.dim;
-    let (_, mut sequence) = run_keeping(&tiny, &config, &inputs, &[tokens], Some(&GPU));
-    let room = room_for(tokens, config.context);
-    let widths = [config.attention.head_dim, config.indexer.head_dim];
-    let mut bytes = 0;
-    let layers = config
-        .layers
-        .iter()
-        .zip(&sequence.parts_mut().held.compressed);
-    for (layer, held) in layers {
-        let config::Attention::Compressed {
-            ratio,
-            compresses: true,
-            ..
-        } = layer.attention
-        else {
-            assert!(held.is_none());
-            continue;
+    for gpu in in_turn() {
+        let tiny = Reference::open("tiny.gguf");
+        let config = Config {
+            context: MOST.0 as usize,
+            ..tiny.config()
         };
-        let held = held.as_ref().unwrap();
-        let Keys::Floats(keys) = &held.keys else {
-            panic!("keys in f32")
-        };
-        let rows = [keys, &held.index_keys].map(|part| part.on_gpu().len());
-        assert_eq!(rows, widths.map(|width| room.div_ceil(ratio) * width));
-        bytes += rows.iter().sum::<usize>() * size_of::<f32>();
+        let inputs = inputs(&config);
+        let tokens = inputs[0].len() / config.dim;
+        let (_, mut sequence) = run_keeping(&tiny, &config, &inputs, &[tokens], Some(gpu));
+        let room = room_for(tokens, config.context);
+        let widths = [config.attention.head_dim, config.indexer.head_dim];
+        let mut bytes = 0;
+        let layers = config
+            .layers
+            .iter()
+            .zip(&sequence.parts_mut().held.compressed);
+        for (layer, held) in layers {
+            let config::Attention::Compressed {
+                ratio,
+                compresses: true,
+                ..
+            } = layer.attention
+            else {
+                assert!(held.is_none());
+                continue;
+            };
+            let held = held.as_ref().unwrap();
+            let Keys::Floats(keys) = &held.keys else {
+                panic!("keys in f32")
+            };
+            let rows = [keys, &held.index_keys].map(|part| part.on_gpu().len());
+            assert_eq!(rows, widths.map(|width| room.div_ceil(ratio) * width));
+            bytes += rows.iter().sum::<usize>() * size_of::<f32>();
+        }
+        assert!(bytes > 0 && key_bytes(&config, tokens) >= Bytes(bytes));
     }
-    assert!(bytes > 0 && key_bytes(&config, tokens) >= Bytes(bytes));
 }
 
 /// A layer over handed keys, given a compressed layer's window before a token but its oldest key
@@ -292,7 +293,9 @@ proptest! {
     /// On the GPU too, however a sequence is cut into chunks, each token attends as it does fed
     /// alone.
     #[test]
-    fn chunks_attend_on_the_gpu_as_single_tokens(cuts in proptest::collection::vec(1_usize..20, 0..6)) {
+    fn chunks_attend_on_the_gpu_as_single_tokens(
+        architecture in architecture(),cuts in proptest::collection::vec(1_usize..20, 0..6)) {
+        let gpu = gpu_of(architecture);
         let tiny = Reference::open("tiny.gguf");
         let config = tiny.config();
         let inputs = inputs(&config);
@@ -305,7 +308,7 @@ proptest! {
             let outputs = run.outputs.into_iter().flatten().map(f32::to_bits).collect::<Vec<_>>();
             (outputs, run.picks, run.candidates)
         };
-        let alone = bits(run(&tiny, &config, &inputs, &[1; 20], Some(&GPU)));
-        prop_assert_eq!(bits(run(&tiny, &config, &inputs, &chunks, Some(&GPU))), alone);
+        let alone = bits(run(&tiny, &config, &inputs, &[1; 20], Some(gpu)));
+        prop_assert_eq!(bits(run(&tiny, &config, &inputs, &chunks, Some(gpu))), alone);
     }
 }

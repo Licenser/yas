@@ -2,17 +2,14 @@ use super::cursor::Sizes;
 use super::{Plan, ReadError, Readers, buffers, fits};
 use crate::deepseek41::fixture::Reference;
 use crate::gguf::{GgmlType, Gguf};
-use crate::gpu::{Bytes, Gpu};
+use crate::gpu::{Bytes, Gpu, architecture, gpu_of, in_turn};
 use crate::host;
 use crate::matrix::Matrix;
 use crate::progress::{LoadProgress, Phase, Tally};
 use crate::weights::Weights;
 use proptest::prelude::*;
 use std::path::Path;
-use std::sync::{Arc, LazyLock};
-
-/// The GPU with the most memory, shared by the tests of this process.
-static GPU: LazyLock<Gpu> = LazyLock::new(|| Gpu::new(Gpu::roomiest().unwrap()).unwrap());
+use std::sync::Arc;
 
 /// What reads of the tiny model's file align to.
 fn unit() -> usize {
@@ -37,18 +34,20 @@ fn products(weights: &Weights, cols: usize, rows: usize) -> Vec<f32> {
 /// or to two.
 #[test]
 fn tensors_no_plan_reads_stay_in_the_files() {
-    let tiny = Reference::open("tiny.gguf");
-    let gguf = tiny.gguf();
-    let names = ["blk.0.attn_q_a.weight", "output.weight"];
-    let [twice, once] = names.map(|name| tiny.matrix(name));
-    let all = gguf.read_in_place();
-    let mut plan = Plan::new(gguf);
-    plan.memory(twice);
-    plan.gpu(&GPU, twice).unwrap();
-    plan.memory(once);
-    plan.read().unwrap();
-    let copied = twice.bytes().len() + once.bytes().len();
-    assert_eq!(gguf.read_in_place(), Bytes(all.0 - copied));
+    for gpu in in_turn() {
+        let tiny = Reference::open("tiny.gguf");
+        let gguf = tiny.gguf();
+        let names = ["blk.0.attn_q_a.weight", "output.weight"];
+        let [twice, once] = names.map(|name| tiny.matrix(name));
+        let all = gguf.read_in_place();
+        let mut plan = Plan::new(gguf);
+        plan.memory(twice);
+        plan.gpu(gpu, twice).unwrap();
+        plan.memory(once);
+        plan.read().unwrap();
+        let copied = twice.bytes().len() + once.bytes().len();
+        assert_eq!(gguf.read_in_place(), Bytes(all.0 - copied));
+    }
 }
 
 /// Each planned matrix is read to its place and taken back by its ticket, whatever the order of
@@ -56,16 +55,18 @@ fn tensors_no_plan_reads_stay_in_the_files() {
 /// products are the matrix's own, on the GPU those of a copy made from memory.
 #[test]
 fn planned_weights_are_read_to_their_places() {
-    let small = Sizes {
-        chunk: unit(),
-        gap: 0,
-    };
-    for (sizes, readers) in [(Sizes::FIRST, 1), (Sizes::FIRST, 2), (small, 1), (small, 3)] {
-        read_to_their_places(sizes, Readers(readers.try_into().unwrap()));
+    for gpu in in_turn() {
+        let small = Sizes {
+            chunk: unit(),
+            gap: 0,
+        };
+        for (sizes, readers) in [(Sizes::FIRST, 1), (Sizes::FIRST, 2), (small, 1), (small, 3)] {
+            read_to_their_places(gpu, sizes, Readers(readers.try_into().unwrap()));
+        }
     }
 }
 
-fn read_to_their_places(sizes: Sizes, readers: Readers) {
+fn read_to_their_places(gpu: &'static Gpu, sizes: Sizes, readers: Readers) {
     let tiny = Reference::open("tiny.gguf");
     let names = [
         "blk.0.attn_q_a.weight",
@@ -78,7 +79,7 @@ fn read_to_their_places(sizes: Sizes, readers: Readers) {
     let planned: Vec<_> = (matrices.iter().enumerate())
         .map(|(i, m)| match i % 2 {
             0 => plan.memory(*m),
-            _ => plan.gpu(&GPU, *m).unwrap(),
+            _ => plan.gpu(gpu, *m).unwrap(),
         })
         .collect();
     let mut placed = plan.read_with(sizes, readers).unwrap();
@@ -91,7 +92,7 @@ fn read_to_their_places(sizes: Sizes, readers: Readers) {
                 m.apply(&integers(2 * cols), &mut out);
                 out
             }
-            Weights::Gpu(..) => products(&Weights::Gpu(&GPU, GPU.matrix(m).unwrap()), cols, rows),
+            Weights::Gpu(..) => products(&Weights::Gpu(gpu, gpu.matrix(m).unwrap()), cols, rows),
             Weights::Mapped(_) => panic!("{name} still in the file"),
         };
         let on_gpu = matches!(weights, Weights::Gpu(..));
@@ -102,37 +103,42 @@ fn read_to_their_places(sizes: Sizes, readers: Readers) {
 
 #[test]
 fn matrices_outside_the_models_files_do_not_read() {
-    let tiny = Reference::open("tiny.gguf");
-    let bytes = vec![0; 34];
-    let elsewhere = Matrix::new(GgmlType::Q8_0, &[32, 1], &bytes).unwrap();
-    let mut plan = Plan::new(tiny.gguf());
-    plan.memory(elsewhere);
-    let error = plan.read().err().unwrap();
-    assert!(matches!(error, ReadError::Outside), "{error}");
-    let mut plan = Plan::new(tiny.gguf());
-    plan.gpu(&GPU, elsewhere).unwrap();
-    let error = plan.read().err().unwrap();
-    assert!(matches!(error, ReadError::Outside), "{error}");
+    for gpu in in_turn() {
+        let tiny = Reference::open("tiny.gguf");
+        let bytes = vec![0; 34];
+        let elsewhere = Matrix::new(GgmlType::Q8_0, &[32, 1], &bytes).unwrap();
+        let mut plan = Plan::new(tiny.gguf());
+        plan.memory(elsewhere);
+        let error = plan.read().err().unwrap();
+        assert!(matches!(error, ReadError::Outside), "{error}");
+        let mut plan = Plan::new(tiny.gguf());
+        plan.gpu(gpu, elsewhere).unwrap();
+        let error = plan.read().err().unwrap();
+        assert!(matches!(error, ReadError::Outside), "{error}");
+    }
 }
 
 /// The weights read into memory are page-locked when a GPU takes part in the plan or the plan locks
 /// them for one, so a GPU copies straight from them; without one they are left as they are.
 #[test]
 fn weights_in_memory_are_locked_when_a_gpu_takes_part() {
-    let tiny = Reference::open("tiny.gguf");
-    let [memory, gpu] = ["output.weight", "blk.0.attn_q_a.weight"].map(|name| tiny.matrix(name));
-    for (takes_part, locks) in [(false, false), (true, false), (false, true)] {
-        let mut plan = Plan::new(tiny.gguf());
-        let planned = plan.memory(memory);
-        if takes_part {
-            plan.gpu(&GPU, gpu).unwrap();
+    for gpu in in_turn() {
+        let tiny = Reference::open("tiny.gguf");
+        let [memory, on_gpu] =
+            ["output.weight", "blk.0.attn_q_a.weight"].map(|name| tiny.matrix(name));
+        for (takes_part, locks) in [(false, false), (true, false), (false, true)] {
+            let mut plan = Plan::new(tiny.gguf());
+            let planned = plan.memory(memory);
+            if takes_part {
+                plan.gpu(gpu, on_gpu).unwrap();
+            }
+            if locks {
+                plan.lock_for(gpu);
+            }
+            let weights = plan.read().unwrap().take(planned);
+            let bytes = weights.in_memory().unwrap().bytes();
+            assert_eq!(gpu.is_locked(bytes), takes_part || locks);
         }
-        if locks {
-            plan.lock_for(&GPU);
-        }
-        let weights = plan.read().unwrap().take(planned);
-        let bytes = weights.in_memory().unwrap().bytes();
-        assert_eq!(GPU.is_locked(bytes), takes_part || locks);
     }
 }
 
@@ -172,12 +178,14 @@ proptest! {
     /// they lock the memory for the GPU last.
     #[test]
     fn a_read_tells_each_byte_it_places(
+        architecture in architecture(),
         chunks in 1..=4usize,
         gap in 0..=1usize,
         readers in 1..=3usize,
         on_gpu in proptest::array::uniform4(any::<bool>()),
         reads in 1..=2usize,
     ) {
+        let gpu = gpu_of(architecture);
         let progress = Arc::new(LoadProgress::default());
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/deepseek41/testdata/tiny.gguf");
         let files: Vec<Gguf> = (0..reads)
@@ -202,9 +210,9 @@ proptest! {
         let readers = Readers(readers.try_into().unwrap());
         for gguf in &files {
             let mut plan = Plan::new(gguf);
-            for (m, &gpu) in matrices(gguf).iter().zip(&on_gpu) {
-                if gpu {
-                    plan.gpu(&GPU, *m).unwrap();
+            for (m, &on) in matrices(gguf).iter().zip(&on_gpu) {
+                if on {
+                    plan.gpu(gpu, *m).unwrap();
                 } else {
                     plan.memory(*m);
                 }

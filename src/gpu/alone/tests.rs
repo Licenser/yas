@@ -15,7 +15,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 /// The GPUs of the property that times, as timing a product keeps a GPU from every other thread.
-static OWN: LazyLock<Vec<Gpu>> = LazyLock::new(own_of_each_architecture);
+static OWN: LazyLock<Vec<Gpu>> = LazyLock::new(|| own_of_each_architecture().collect());
 
 /// More ways than a few counts of tokens have to be timed.
 const MANY: usize = 200;

@@ -2,7 +2,7 @@ use super::{Attention, Candidates, Config, ConfigError, Indexer};
 use crate::backend::{AttendWide, IndexWide};
 use crate::deepseek41::kernels::Kernels;
 use crate::gguf::{Metadata, Value};
-use crate::gpu::{Gpu, GpuError};
+use crate::gpu::{Gpu, GpuError, in_turn};
 use crate::tokens::TokenId;
 
 fn ints(values: &[u32]) -> Value {
@@ -481,25 +481,26 @@ fn sizes_without_a_tuned_kernel_are_named() {
 /// The kernels take the model's sizes, and name those that none of them takes as they are made.
 #[test]
 fn sizes_no_kernel_takes_are_named_at_load() {
-    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
-    let made = |changes: &[(&str, Option<Value>)]| {
-        let config = Config::from_metadata(&flash(changes)).unwrap();
-        Kernels::for_model(&gpu, &config).map(drop)
-    };
-    made(&[]).unwrap();
-    for (name, value, named) in [
-        ("hyper_connection.count", 2, "2 copies"),
-        ("attention.value_length", 544, "head_dim: 544"),
-        ("expert_count", 2048, "6 of 2048 experts"),
-        ("expert_used_count", 33, "33 of 384 experts"),
-    ] {
-        let mut changes = vec![(name, Some(Value::U32(value)))];
-        if name == "attention.value_length" {
-            changes.push(("attention.key_length", Some(Value::U32(value))));
-        }
-        match made(&changes) {
-            Err(GpuError::Shape(sizes)) => assert!(sizes.contains(named), "{sizes}"),
-            other => panic!("{name} of {value}: {other:?}"),
+    for gpu in in_turn() {
+        let made = |changes: &[(&str, Option<Value>)]| {
+            let config = Config::from_metadata(&flash(changes)).unwrap();
+            Kernels::for_model(gpu, &config).map(drop)
+        };
+        made(&[]).unwrap();
+        for (name, value, named) in [
+            ("hyper_connection.count", 2, "2 copies"),
+            ("attention.value_length", 544, "head_dim: 544"),
+            ("expert_count", 2048, "6 of 2048 experts"),
+            ("expert_used_count", 33, "33 of 384 experts"),
+        ] {
+            let mut changes = vec![(name, Some(Value::U32(value)))];
+            if name == "attention.value_length" {
+                changes.push(("attention.key_length", Some(Value::U32(value))));
+            }
+            match made(&changes) {
+                Err(GpuError::Shape(sizes)) => assert!(sizes.contains(named), "{sizes}"),
+                other => panic!("{name} of {value}: {other:?}"),
+            }
         }
     }
 }

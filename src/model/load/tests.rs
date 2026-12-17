@@ -1,7 +1,7 @@
 use super::{Architecture, Asked, DraftSource, Drafts, LoadError, Opened};
 use crate::engine::LearnedError;
 use crate::gguf::{Metadata, Value};
-use crate::gpu::Gpu;
+use crate::gpu::{Gpu, Ordinal};
 use crate::model::asked::tests::nothing;
 use crate::payoff::Rule;
 use crate::progress::LoadProgress;
@@ -124,10 +124,10 @@ fn a_drafter_rests_beside_a_rule_that_judges_drafts() {
 /// The load of a model with a drafter counts the bytes of both, each once it is in its place.
 #[test]
 fn a_load_tells_the_drafters_bytes_too() {
-    let load = |drafts: Option<Drafts>| {
+    let load = |card: Ordinal, drafts: Option<Drafts>| {
         let progress = Arc::new(LoadProgress::default());
         let asked = Asked {
-            cards: vec![Gpu::roomiest().unwrap()],
+            cards: vec![card],
             drafts,
             ..nothing()
         };
@@ -140,11 +140,13 @@ fn a_load_tells_the_drafters_bytes_too() {
         assert_eq!(told.gpus.done, told.gpus.total);
         told.memory.total.0 + told.gpus.total.0
     };
-    let drafter = Drafts {
-        from: DraftSource::File(file("draft.gguf")),
-        rule: None,
-        card: None,
-        out: None,
-    };
-    assert!(load(Some(drafter)) > load(None));
+    for card in Gpu::roomiest_of_each_architecture().unwrap() {
+        let drafter = Drafts {
+            from: DraftSource::File(file("draft.gguf")),
+            rule: None,
+            card: None,
+            out: None,
+        };
+        assert!(load(card, Some(drafter)) > load(card, None));
+    }
 }

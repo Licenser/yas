@@ -15,7 +15,9 @@ pub use graph::Graph;
 pub use slots::Slot;
 
 #[cfg(test)]
-pub(crate) use fixture::{architecture, each_architecture, gpu_of, own_of_each_architecture};
+pub(crate) use fixture::{
+    Each, architecture, each_architecture, gpu_of, in_turn, own_of_each_architecture,
+};
 
 use crate::backend::{
     Ada, Ampere, Backend, Blackwell, Common, Few, Floats, Grouped, Int8, Levels, Many, Product,

@@ -264,30 +264,31 @@ fn a_sequence_hands_out_the_keys_a_layer_reads() {
     let compressor = Reference::open("compressor.gguf");
     let head_dim = config.attention.head_dim;
     let window = config.attention.window.min(TOKENS);
-    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
-    let host = Model::load(tiny.gguf(), config.clone(), &[], WHOLE, None).unwrap();
-    let on_gpu = std::slice::from_ref(&gpu);
-    let model = Model::load(tiny.gguf(), config.clone(), on_gpu, WHOLE, None).unwrap();
-    let (mut sequence, mut held) = (host.sequence(), model.sequence());
-    host.forward(&tokens, &mut sequence);
-    model.forward(&tokens, &mut held);
-    // Layer 6 reads the keys layer 4 compresses.
-    for (layer, source, picks) in [(2, 2, &picks[0]), (4, 4, &picks[1]), (6, 4, &picks[2])] {
-        let picks = &picks[TOKENS - 1];
-        let keys = host.context(&sequence, layer, picks);
-        assert_eq!(
-            keys.len(),
-            (window + picks.len()) * head_dim,
-            "layer {layer}"
-        );
-        let rows = compressor.floats(&format!("compressor.{source}.keys"));
-        let want: Vec<f32> = (picks.iter())
-            .flat_map(|p| rows[p * head_dim..(p + 1) * head_dim].iter().copied())
-            .collect();
-        let named = format!("layer {layer} compressed keys");
-        assert_close(&keys[window * head_dim..], &want, 1e-5, &named);
-        let named = format!("layer {layer} on the GPU");
-        assert_close(&model.context(&held, layer, picks), &keys, 1e-5, &named);
+    for gpu in own_of_each_architecture() {
+        let host = Model::load(tiny.gguf(), config.clone(), &[], WHOLE, None).unwrap();
+        let on_gpu = std::slice::from_ref(&gpu);
+        let model = Model::load(tiny.gguf(), config.clone(), on_gpu, WHOLE, None).unwrap();
+        let (mut sequence, mut held) = (host.sequence(), model.sequence());
+        host.forward(&tokens, &mut sequence);
+        model.forward(&tokens, &mut held);
+        // Layer 6 reads the keys layer 4 compresses.
+        for (layer, source, picks) in [(2, 2, &picks[0]), (4, 4, &picks[1]), (6, 4, &picks[2])] {
+            let picks = &picks[TOKENS - 1];
+            let keys = host.context(&sequence, layer, picks);
+            assert_eq!(
+                keys.len(),
+                (window + picks.len()) * head_dim,
+                "layer {layer}"
+            );
+            let rows = compressor.floats(&format!("compressor.{source}.keys"));
+            let want: Vec<f32> = (picks.iter())
+                .flat_map(|p| rows[p * head_dim..(p + 1) * head_dim].iter().copied())
+                .collect();
+            let named = format!("layer {layer} compressed keys");
+            assert_close(&keys[window * head_dim..], &want, 1e-5, &named);
+            let named = format!("layer {layer} on the GPU");
+            assert_close(&model.context(&held, layer, picks), &keys, 1e-5, &named);
+        }
     }
 }
 
@@ -480,107 +481,111 @@ fn blocks_past_the_last_writer_run_the_windows_reach() {
 /// A model on the GPU gives the reference's logits.
 #[test]
 fn a_model_on_the_gpu_gives_the_references_logits() {
-    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
-    let tiny = Reference::open("tiny.gguf");
-    // Passes shorter than the window's reach, so a chunk's earlier passes stop before the last block.
-    let model = Model::load(
-        tiny.gguf(),
-        tiny.config(),
-        std::slice::from_ref(&gpu),
-        TokenCount(4),
-        None,
-    )
-    .unwrap();
-    let shown = format!("{model:?}");
-    assert!(shown.contains("GpuMatrix"), "weights on the GPU");
-    assert!(
-        !shown.contains("Host("),
-        "every multiplied weight on the GPU"
-    );
-    let reference = Reference::open("model.gguf");
-    let want = reference.floats("model.logits");
-    let tokens = tokens(&reference);
-    // The GPU sums in other orders than the CPU, which rounds no further from the reference.
-    assert_close(&logits(&model, &tokens, &[1; TOKENS]), &want, 4e-6, "alone");
-    let chunks = [1, 3, 5, 11];
-    let got = logits(&model, &tokens, &chunks);
-    assert_close(&got, &ends(&want, &chunks), 4e-6, "chunked");
-    let each = each(&model, &tokens, &chunks);
-    assert_close(&each, &want, 4e-6, "each");
-    let (logits, hidden) = tapped(&model, &tokens, &chunks, Rows::Each, TOKENS);
-    assert_eq!(
-        bits(&logits),
-        bits(&each),
-        "the logits of a forward without taps"
-    );
-    let reference = Reference::open("dspark.gguf").floats("draft.hidden");
-    assert_close(&hidden, &reference, 4e-6, "the tapped inputs");
-    // A single token's pass taps.
-    let (logits, hidden) = tapped(&model, &tokens, &[1; TOKENS], Rows::Each, 1);
-    assert_close(&logits, &want, 4e-6, "alone");
-    assert_close(&hidden, &reference, 4e-6, "the tapped inputs alone");
-    let (picks, normed, logits) = handed(&model, &tokens, &[1, 3, 5, 11]);
-    assert_eq!(picks, recorded_picks(model.config.indexer.top_k));
-    let host = Model::load(tiny.gguf(), tiny.config(), &[], WHOLE, None);
-    let host_rows = handed(&host.unwrap(), &tokens, &[TOKENS]).1;
-    assert_close(&normed, &host_rows, 4e-6, "the head's rows");
-    assert_close(&logits, &want, 4e-6, "handed out");
+    for gpu in own_of_each_architecture() {
+        let tiny = Reference::open("tiny.gguf");
+        // Passes shorter than the window's reach, so a chunk's earlier passes stop before the last block.
+        let model = Model::load(
+            tiny.gguf(),
+            tiny.config(),
+            std::slice::from_ref(&gpu),
+            TokenCount(4),
+            None,
+        )
+        .unwrap();
+        let shown = format!("{model:?}");
+        assert!(shown.contains("GpuMatrix"), "weights on the GPU");
+        assert!(
+            !shown.contains("Host("),
+            "every multiplied weight on the GPU"
+        );
+        let reference = Reference::open("model.gguf");
+        let want = reference.floats("model.logits");
+        let tokens = tokens(&reference);
+        // The GPU sums in other orders than the CPU, which rounds no further from the reference.
+        assert_close(&logits(&model, &tokens, &[1; TOKENS]), &want, 4e-6, "alone");
+        let chunks = [1, 3, 5, 11];
+        let got = logits(&model, &tokens, &chunks);
+        assert_close(&got, &ends(&want, &chunks), 4e-6, "chunked");
+        let each = each(&model, &tokens, &chunks);
+        assert_close(&each, &want, 4e-6, "each");
+        let (logits, hidden) = tapped(&model, &tokens, &chunks, Rows::Each, TOKENS);
+        assert_eq!(
+            bits(&logits),
+            bits(&each),
+            "the logits of a forward without taps"
+        );
+        let reference = Reference::open("dspark.gguf").floats("draft.hidden");
+        assert_close(&hidden, &reference, 4e-6, "the tapped inputs");
+        // A single token's pass taps.
+        let (logits, hidden) = tapped(&model, &tokens, &[1; TOKENS], Rows::Each, 1);
+        assert_close(&logits, &want, 4e-6, "alone");
+        assert_close(&hidden, &reference, 4e-6, "the tapped inputs alone");
+        let (picks, normed, logits) = handed(&model, &tokens, &[1, 3, 5, 11]);
+        assert_eq!(picks, recorded_picks(model.config.indexer.top_k));
+        let host = Model::load(tiny.gguf(), tiny.config(), &[], WHOLE, None);
+        let host_rows = handed(&host.unwrap(), &tokens, &[TOKENS]).1;
+        assert_close(&normed, &host_rows, 4e-6, "the head's rows");
+        assert_close(&logits, &want, 4e-6, "handed out");
+    }
 }
 
 /// Single tokens on the GPU, each block's work up to its routes captured into a graph, give the
 /// logits of the same work queued directly, bit for bit.
 #[test]
 fn single_tokens_through_graphs_give_the_logits_of_their_work_queued() {
-    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
-    let tiny = Reference::open("tiny.gguf");
-    let gpus = std::slice::from_ref(&gpu);
-    // Short passes, so the keys' rows grow within the captures.
-    let pass = TokenCount(4);
-    let model = Model::load(tiny.gguf(), tiny.config(), gpus, pass, None).unwrap();
-    let tokens = tokens(&Reference::open("model.gguf"));
-    // Captured first, while the memory the passes free is new to the model.
-    let captured = logits(&model, &tokens, &[1; TOKENS]);
-    assert!(format!("{model:?}").contains("captured: true"), "captured");
-    gpu.set_captures(false);
-    let queued = logits(&model, &tokens, &[1; TOKENS]);
-    assert!(bits(&captured) == bits(&queued), "the same logits");
+    for gpu in own_of_each_architecture() {
+        let tiny = Reference::open("tiny.gguf");
+        let gpus = std::slice::from_ref(&gpu);
+        // Short passes, so the keys' rows grow within the captures.
+        let pass = TokenCount(4);
+        let model = Model::load(tiny.gguf(), tiny.config(), gpus, pass, None).unwrap();
+        let tokens = tokens(&Reference::open("model.gguf"));
+        // Captured first, while the memory the passes free is new to the model.
+        let captured = logits(&model, &tokens, &[1; TOKENS]);
+        assert!(format!("{model:?}").contains("captured: true"), "captured");
+        gpu.set_captures(false);
+        let queued = logits(&model, &tokens, &[1; TOKENS]);
+        assert!(bits(&captured) == bits(&queued), "the same logits");
+    }
 }
 
 /// Single tokens on the GPU that hand out the inputs of the layers they tap capture each block's
 /// work up to its routes into a graph, and give the logits and taps of that work queued directly.
 #[test]
 fn single_tokens_tapped_through_graphs_give_what_their_work_queued_gives() {
-    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
-    let tiny = Reference::open("tiny.gguf");
-    let gpus = std::slice::from_ref(&gpu);
-    let pass = TokenCount(4);
-    let model = Model::load(tiny.gguf(), tiny.config(), gpus, pass, None).unwrap();
-    let tokens = tokens(&Reference::open("model.gguf"));
-    let captured = tapped(&model, &tokens, &[1; TOKENS], Rows::Each, 1);
-    assert!(format!("{model:?}").contains("captured: true"), "captured");
-    gpu.set_captures(false);
-    let queued = tapped(&model, &tokens, &[1; TOKENS], Rows::Each, 1);
-    assert_eq!(bits(&captured.0), bits(&queued.0), "the same logits");
-    assert_eq!(bits(&captured.1), bits(&queued.1), "the same taps");
+    for gpu in own_of_each_architecture() {
+        let tiny = Reference::open("tiny.gguf");
+        let gpus = std::slice::from_ref(&gpu);
+        let pass = TokenCount(4);
+        let model = Model::load(tiny.gguf(), tiny.config(), gpus, pass, None).unwrap();
+        let tokens = tokens(&Reference::open("model.gguf"));
+        let captured = tapped(&model, &tokens, &[1; TOKENS], Rows::Each, 1);
+        assert!(format!("{model:?}").contains("captured: true"), "captured");
+        gpu.set_captures(false);
+        let queued = tapped(&model, &tokens, &[1; TOKENS], Rows::Each, 1);
+        assert_eq!(bits(&captured.0), bits(&queued.0), "the same logits");
+        assert_eq!(bits(&captured.1), bits(&queued.1), "the same taps");
+    }
 }
 
 /// Passes of a few tokens on the GPU, of changing sizes, that tap each token capture each block's
 /// work up to its routes into a graph, and give the logits and taps of that work queued directly.
 #[test]
 fn few_tokens_tapped_through_graphs_give_what_their_work_queued_gives() {
-    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
-    let tiny = Reference::open("tiny.gguf");
-    let gpus = std::slice::from_ref(&gpu);
-    let pass = TokenCount(4);
-    let model = Model::load(tiny.gguf(), tiny.config(), gpus, pass, None).unwrap();
-    let tokens = tokens(&Reference::open("model.gguf"));
-    let chunks = [3, 2, 4, 3, 4, 4];
-    let captured = tapped(&model, &tokens, &chunks, Rows::Each, 4);
-    assert!(format!("{model:?}").contains("captured: true"), "captured");
-    gpu.set_captures(false);
-    let queued = tapped(&model, &tokens, &chunks, Rows::Each, 4);
-    assert_eq!(bits(&captured.0), bits(&queued.0), "the same logits");
-    assert_eq!(bits(&captured.1), bits(&queued.1), "the same taps");
+    for gpu in own_of_each_architecture() {
+        let tiny = Reference::open("tiny.gguf");
+        let gpus = std::slice::from_ref(&gpu);
+        let pass = TokenCount(4);
+        let model = Model::load(tiny.gguf(), tiny.config(), gpus, pass, None).unwrap();
+        let tokens = tokens(&Reference::open("model.gguf"));
+        let chunks = [3, 2, 4, 3, 4, 4];
+        let captured = tapped(&model, &tokens, &chunks, Rows::Each, 4);
+        assert!(format!("{model:?}").contains("captured: true"), "captured");
+        gpu.set_captures(false);
+        let queued = tapped(&model, &tokens, &chunks, Rows::Each, 4);
+        assert_eq!(bits(&captured.0), bits(&queued.0), "the same logits");
+        assert_eq!(bits(&captured.1), bits(&queued.1), "the same taps");
+    }
 }
 
 /// On the GPU, where a chunk's earlier passes stop before the last block, a sequence taken back
@@ -588,22 +593,23 @@ fn few_tokens_tapped_through_graphs_give_what_their_work_queued_gives() {
 /// window, and to the earlier of two marks.
 #[test]
 fn a_sequence_on_the_gpu_goes_on_from_a_mark_as_one_that_stopped_there() {
-    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
-    let tiny = Reference::open("tiny.gguf");
-    let gpus = std::slice::from_ref(&gpu);
-    let pass = TokenCount(4);
-    let model = Model::load(tiny.gguf(), tiny.config(), gpus, pass, None).unwrap();
-    let tokens = tokens(&Reference::open("model.gguf"));
-    let detour: Vec<TokenId> = tokens.iter().rev().copied().collect();
-    for (marks, away, to) in [(&[7][..], 9, 7), (&[4, 10], 3, 9)] {
-        let (at, went) = detoured(&model, &tokens, marks, &detour[..away], to).unwrap();
-        assert_eq!(at, marks[0], "{marks:?}");
-        // The same chunks, read once.
-        let chunks: Vec<usize> = [at, TOKENS - at].into_iter().filter(|c| *c > 0).collect();
-        let straight = logits(&model, &tokens, &chunks);
-        let straight = bits(&straight[straight.len() - model.vocab()..]);
-        for logits in &went {
-            assert_eq!(bits(logits), straight, "{marks:?}");
+    for gpu in own_of_each_architecture() {
+        let tiny = Reference::open("tiny.gguf");
+        let gpus = std::slice::from_ref(&gpu);
+        let pass = TokenCount(4);
+        let model = Model::load(tiny.gguf(), tiny.config(), gpus, pass, None).unwrap();
+        let tokens = tokens(&Reference::open("model.gguf"));
+        let detour: Vec<TokenId> = tokens.iter().rev().copied().collect();
+        for (marks, away, to) in [(&[7][..], 9, 7), (&[4, 10], 3, 9)] {
+            let (at, went) = detoured(&model, &tokens, marks, &detour[..away], to).unwrap();
+            assert_eq!(at, marks[0], "{marks:?}");
+            // The same chunks, read once.
+            let chunks: Vec<usize> = [at, TOKENS - at].into_iter().filter(|c| *c > 0).collect();
+            let straight = logits(&model, &tokens, &chunks);
+            let straight = bits(&straight[straight.len() - model.vocab()..]);
+            for logits in &went {
+                assert_eq!(bits(logits), straight, "{marks:?}");
+            }
         }
     }
 }
@@ -613,37 +619,38 @@ fn a_sequence_on_the_gpu_goes_on_from_a_mark_as_one_that_stopped_there() {
 /// window holds, one that gave its last row alone, and one cut at its start stay as they are.
 #[test]
 fn a_sequence_on_the_gpu_cut_inside_its_last_pass_goes_on_as_one_that_read_up_to_the_cut() {
-    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
-    let tiny = Reference::open("tiny.gguf");
-    let gpus = std::slice::from_ref(&gpu);
-    let pass = TokenCount(4);
-    let model = Model::load(tiny.gguf(), tiny.config(), gpus, pass, None).unwrap();
-    let tokens = tokens(&Reference::open("model.gguf"));
-    let position = |at: usize| Position(u32::try_from(at).unwrap());
-    for (at, read, to) in [(7, 4, 9), (7, 4, 8), (5, 4, 8), (12, 2, 13)] {
-        let mut sequence = model.sequence();
-        model.forward(&tokens[..at], &mut sequence);
-        model.forward_each(&tokens[at..at + read], &mut sequence);
-        assert!(
-            model.cut(&mut sequence, position(to)).unwrap(),
-            "{at} {read} {to}"
-        );
-        let went = model.forward(&tokens[to..], &mut sequence);
-        let chunks = [at, to - at, TOKENS - to].into_iter().filter(|c| *c > 0);
-        let straight = logits(&model, &tokens, &chunks.collect::<Vec<_>>());
-        let straight = bits(&straight[straight.len() - model.vocab()..]);
-        assert_eq!(bits(&went), straight, "{at} {read} {to}");
-    }
-    for (read, each, to) in [(6, true, 9), (4, false, 9), (4, true, 7)] {
-        let mut sequence = model.sequence();
-        model.forward(&tokens[..7], &mut sequence);
-        if each {
-            model.forward_each(&tokens[7..7 + read], &mut sequence);
-        } else {
-            model.forward(&tokens[7..7 + read], &mut sequence);
+    for gpu in own_of_each_architecture() {
+        let tiny = Reference::open("tiny.gguf");
+        let gpus = std::slice::from_ref(&gpu);
+        let pass = TokenCount(4);
+        let model = Model::load(tiny.gguf(), tiny.config(), gpus, pass, None).unwrap();
+        let tokens = tokens(&Reference::open("model.gguf"));
+        let position = |at: usize| Position(u32::try_from(at).unwrap());
+        for (at, read, to) in [(7, 4, 9), (7, 4, 8), (5, 4, 8), (12, 2, 13)] {
+            let mut sequence = model.sequence();
+            model.forward(&tokens[..at], &mut sequence);
+            model.forward_each(&tokens[at..at + read], &mut sequence);
+            assert!(
+                model.cut(&mut sequence, position(to)).unwrap(),
+                "{at} {read} {to}"
+            );
+            let went = model.forward(&tokens[to..], &mut sequence);
+            let chunks = [at, to - at, TOKENS - to].into_iter().filter(|c| *c > 0);
+            let straight = logits(&model, &tokens, &chunks.collect::<Vec<_>>());
+            let straight = bits(&straight[straight.len() - model.vocab()..]);
+            assert_eq!(bits(&went), straight, "{at} {read} {to}");
         }
-        assert!(!model.cut(&mut sequence, position(to)).unwrap());
-        assert_eq!(sequence.next(), position(7 + read), "left as it is");
+        for (read, each, to) in [(6, true, 9), (4, false, 9), (4, true, 7)] {
+            let mut sequence = model.sequence();
+            model.forward(&tokens[..7], &mut sequence);
+            if each {
+                model.forward_each(&tokens[7..7 + read], &mut sequence);
+            } else {
+                model.forward(&tokens[7..7 + read], &mut sequence);
+            }
+            assert!(!model.cut(&mut sequence, position(to)).unwrap());
+            assert_eq!(sequence.next(), position(7 + read), "left as it is");
+        }
     }
 }
 
@@ -652,30 +659,31 @@ fn a_sequence_on_the_gpu_cut_inside_its_last_pass_goes_on_as_one_that_read_up_to
 /// chunks, on the GPU and on the host.
 #[test]
 fn a_sequence_saved_to_the_host_goes_on_from_its_marks_as_one_that_stayed() {
-    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
-    let tiny = Reference::open("tiny.gguf");
-    let tokens = tokens(&Reference::open("model.gguf"));
-    let detour: Vec<TokenId> = tokens.iter().rev().copied().collect();
-    // Saved where it stands, or past its marks after a detour.
-    let on_gpu = [(&[12][..], 0, 12), (&[2, 5, 9], 5, 6)];
-    let on_host = [(&[4, 10][..], 3, 9)];
-    let on = [(std::slice::from_ref(&gpu), &on_gpu[..]), (&[], &on_host)];
-    for (gpus, cases) in on {
-        let model = Model::load(tiny.gguf(), tiny.config(), gpus, TokenCount(4), None);
-        let model = model.unwrap();
-        let saved = |mut sequence: Sequence| {
-            let saved = sequence.save(model.gpu()).unwrap();
-            drop(sequence);
-            model.restore(saved).unwrap()
-        };
-        for &(marks, away, to) in cases {
-            let went = detoured_through(&model, &tokens, marks, &detour[..away], to, saved);
-            let (at, went) = went.unwrap();
-            let chunks: Vec<usize> = [at, TOKENS - at].into_iter().filter(|c| *c > 0).collect();
-            let straight = logits(&model, &tokens, &chunks);
-            let straight = bits(&straight[straight.len() - model.vocab()..]);
-            for logits in &went {
-                assert_eq!(bits(logits), straight, "{marks:?} on {} GPUs", gpus.len());
+    for gpu in own_of_each_architecture() {
+        let tiny = Reference::open("tiny.gguf");
+        let tokens = tokens(&Reference::open("model.gguf"));
+        let detour: Vec<TokenId> = tokens.iter().rev().copied().collect();
+        // Saved where it stands, or past its marks after a detour.
+        let on_gpu = [(&[12][..], 0, 12), (&[2, 5, 9], 5, 6)];
+        let on_host = [(&[4, 10][..], 3, 9)];
+        let on = [(std::slice::from_ref(&gpu), &on_gpu[..]), (&[], &on_host)];
+        for (gpus, cases) in on {
+            let model = Model::load(tiny.gguf(), tiny.config(), gpus, TokenCount(4), None);
+            let model = model.unwrap();
+            let saved = |mut sequence: Sequence| {
+                let saved = sequence.save(model.gpu()).unwrap();
+                drop(sequence);
+                model.restore(saved).unwrap()
+            };
+            for &(marks, away, to) in cases {
+                let went = detoured_through(&model, &tokens, marks, &detour[..away], to, saved);
+                let (at, went) = went.unwrap();
+                let chunks: Vec<usize> = [at, TOKENS - at].into_iter().filter(|c| *c > 0).collect();
+                let straight = logits(&model, &tokens, &chunks);
+                let straight = bits(&straight[straight.len() - model.vocab()..]);
+                for logits in &went {
+                    assert_eq!(bits(logits), straight, "{marks:?} on {} GPUs", gpus.len());
+                }
             }
         }
     }
@@ -685,19 +693,20 @@ fn a_sequence_saved_to_the_host_goes_on_from_its_marks_as_one_that_stayed() {
 /// `DECODED` each, and of a longer pass those of the last tokens the layer reaches.
 #[test]
 fn a_model_on_the_gpu_counts_the_picks_of_the_tokens_each_layer_runs() {
-    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
-    let tiny = Reference::open("tiny.gguf");
-    let config = tiny.config();
-    let gpus = std::slice::from_ref(&gpu);
-    let model = Model::load(tiny.gguf(), config.clone(), gpus, WHOLE, None).unwrap();
-    let tokens = tokens(&Reference::open("model.gguf"));
-    for chunks in [&[1; TOKENS][..], &[1, 3, 5, 11]] {
-        logits(&model, &tokens, chunks);
-        for (layer, picks) in model.places().take_picks().iter().enumerate() {
-            let ran = |chunk: &usize| counted((*chunk).min(reaching(&config, layer, 0)));
-            let ran: usize = chunks.iter().map(ran).sum();
-            let picked: usize = picks.iter().map(|picks| picks.0 as usize).sum();
-            assert_eq!(picked, ran * config.moe.used, "layer {layer} of {chunks:?}");
+    for gpu in own_of_each_architecture() {
+        let tiny = Reference::open("tiny.gguf");
+        let config = tiny.config();
+        let gpus = std::slice::from_ref(&gpu);
+        let model = Model::load(tiny.gguf(), config.clone(), gpus, WHOLE, None).unwrap();
+        let tokens = tokens(&Reference::open("model.gguf"));
+        for chunks in [&[1; TOKENS][..], &[1, 3, 5, 11]] {
+            logits(&model, &tokens, chunks);
+            for (layer, picks) in model.places().take_picks().iter().enumerate() {
+                let ran = |chunk: &usize| counted((*chunk).min(reaching(&config, layer, 0)));
+                let ran: usize = chunks.iter().map(ran).sum();
+                let picked: usize = picks.iter().map(|picks| picks.0 as usize).sum();
+                assert_eq!(picked, ran * config.moe.used, "layer {layer} of {chunks:?}");
+            }
         }
     }
 }
@@ -740,39 +749,40 @@ fn counts(model: &Model, places: usize) -> Vec<usize> {
 /// picks since, and between long passes keeps copies of the hottest of the others on the first GPU.
 #[test]
 fn a_model_tells_where_its_experts_lie() {
-    let ordinal = Gpu::roomiest().unwrap();
-    let gpus = [Gpu::new(ordinal).unwrap(), Gpu::new(ordinal).unwrap()];
-    let tiny = Reference::open("tiny.gguf");
-    let config = tiny.config();
-    let (layers, experts) = (config.layers.len(), config.moe.experts);
-    // A layer's first expert is its hottest, and each GPU has room for a layer's worth.
-    let profile = profile_by(&config, |_, e| 1 << (experts - 1 - e));
-    let settings = Settings {
-        profile: Some(&profile),
-        card: room_for(&config, experts),
-        ..Settings::default()
-    };
-    let model = among(&tiny, &gpus, PREFETCH_TOKENS, settings);
-    let shares = model.places().shares().unwrap();
-    assert!(shares.iter().all(|layer| layer.is_sorted_by(|a, b| a >= b)));
-    assert_eq!(model.places().picked(), vec![vec![0.0; experts]; layers]);
-    let loaded = model.places().places();
-    assert!(
-        loaded.iter().all(|layer| layer[0] == PlaceId(0)),
-        "{loaded:?}"
-    );
-    assert_eq!(counts(&model, 3)[0], experts, "{loaded:?}");
-    assert!(
-        counts(&model, 3).iter().all(|&count| count > 0),
-        "{loaded:?}"
-    );
+    for ordinal in Gpu::roomiest_of_each_architecture().unwrap() {
+        let gpus = [Gpu::new(ordinal).unwrap(), Gpu::new(ordinal).unwrap()];
+        let tiny = Reference::open("tiny.gguf");
+        let config = tiny.config();
+        let (layers, experts) = (config.layers.len(), config.moe.experts);
+        // A layer's first expert is its hottest, and each GPU has room for a layer's worth.
+        let profile = profile_by(&config, |_, e| 1 << (experts - 1 - e));
+        let settings = Settings {
+            profile: Some(&profile),
+            card: room_for(&config, experts),
+            ..Settings::default()
+        };
+        let model = among(&tiny, &gpus, PREFETCH_TOKENS, settings);
+        let shares = model.places().shares().unwrap();
+        assert!(shares.iter().all(|layer| layer.is_sorted_by(|a, b| a >= b)));
+        assert_eq!(model.places().picked(), vec![vec![0.0; experts]; layers]);
+        let loaded = model.places().places();
+        assert!(
+            loaded.iter().all(|layer| layer[0] == PlaceId(0)),
+            "{loaded:?}"
+        );
+        assert_eq!(counts(&model, 3)[0], experts, "{loaded:?}");
+        assert!(
+            counts(&model, 3).iter().all(|&count| count > 0),
+            "{loaded:?}"
+        );
 
-    let tokens = tokens(&Reference::open("model.gguf"));
-    logits(&model, &tokens, &[1; 2]);
-    assert!(counts(&model, 3)[0] > experts, "copies between long passes");
-    for (layer, shares) in model.places().picked().iter().enumerate() {
-        let all: f64 = shares.iter().sum();
-        assert!((all - 1.0).abs() < 1e-9, "layer {layer} shares {all}");
+        let tokens = tokens(&Reference::open("model.gguf"));
+        logits(&model, &tokens, &[1; 2]);
+        assert!(counts(&model, 3)[0] > experts, "copies between long passes");
+        for (layer, shares) in model.places().picked().iter().enumerate() {
+            let all: f64 = shares.iter().sum();
+            assert!((all - 1.0).abs() < 1e-9, "layer {layer} shares {all}");
+        }
     }
 }
 
@@ -782,31 +792,32 @@ fn a_model_tells_where_its_experts_lie() {
 /// short passes picked most.
 #[test]
 fn the_room_of_long_passes_holds_copies_between_them() {
-    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
-    let tiny = Reference::open("tiny.gguf");
-    let every = tiny.config().layers.len() * tiny.config().moe.experts;
-    let settings = Settings {
-        card: Bytes(0),
-        ..Settings::default()
-    };
-    let gpus = std::slice::from_ref(&gpu);
-    let model = among(&tiny, gpus, 8 * PREFETCH_TOKENS, settings);
-    let reference = Reference::open("model.gguf");
-    let (tokens, want) = (tokens(&reference), reference.floats("model.logits"));
-    let long: Vec<TokenId> = (tokens.iter().copied().cycle())
-        .take(PREFETCH_TOKENS)
-        .collect();
-    let before = logits(&model, &long, &[long.len()]);
-    assert_eq!(counts(&model, 2), [0, every]);
-    let chunks = [1, 4, 1, 1, 4, 4, 4, 1];
-    for _ in 0..2 {
-        let got = logits(&model, &tokens, &chunks);
-        assert_close(&got, &ends(&want, &chunks), 4e-6, "few tokens a pass");
+    for gpu in own_of_each_architecture() {
+        let tiny = Reference::open("tiny.gguf");
+        let every = tiny.config().layers.len() * tiny.config().moe.experts;
+        let settings = Settings {
+            card: Bytes(0),
+            ..Settings::default()
+        };
+        let gpus = std::slice::from_ref(&gpu);
+        let model = among(&tiny, gpus, 8 * PREFETCH_TOKENS, settings);
+        let reference = Reference::open("model.gguf");
+        let (tokens, want) = (tokens(&reference), reference.floats("model.logits"));
+        let long: Vec<TokenId> = (tokens.iter().copied().cycle())
+            .take(PREFETCH_TOKENS)
+            .collect();
+        let before = logits(&model, &long, &[long.len()]);
+        assert_eq!(counts(&model, 2), [0, every]);
+        let chunks = [1, 4, 1, 1, 4, 4, 4, 1];
+        for _ in 0..2 {
+            let got = logits(&model, &tokens, &chunks);
+            assert_close(&got, &ends(&want, &chunks), 4e-6, "few tokens a pass");
+        }
+        assert_eq!(counts(&model, 2), [every, 0]);
+        let after = logits(&model, &long, &[long.len()]);
+        assert_close(&after, &before, 4e-6, "a long pass after short ones");
+        assert_eq!(counts(&model, 2), [0, every]);
     }
-    assert_eq!(counts(&model, 2), [every, 0]);
-    let after = logits(&model, &long, &[long.len()]);
-    assert_close(&after, &before, 4e-6, "a long pass after short ones");
-    assert_eq!(counts(&model, 2), [0, every]);
 }
 
 /// On each architecture, wherever the experts start, those that passes of a few tokens pick move

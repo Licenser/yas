@@ -1,7 +1,10 @@
 use super::Slot;
 use crate::gguf::GgmlType;
-use crate::gpu::{Buffer, Bytes, CopyMemory, Gpu, GpuMatrix, MATRIX_ALIGN};
+use crate::gpu::{
+    Buffer, Bytes, CopyMemory, Gpu, GpuMatrix, MATRIX_ALIGN, own_of_each_architecture,
+};
 use crate::matrix::Matrix;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::thread;
 
 /// The little-endian bytes of `count` floats from `from` on, one apart.
@@ -33,8 +36,7 @@ fn products(gpu: &Gpu, matrix: &GpuMatrix) -> Vec<f32> {
 /// the matrices the slot held.
 #[test]
 fn matrices_of_any_size_a_slot_holds_take_it_over() {
-    for ordinal in Gpu::roomiest_of_each_architecture().unwrap() {
-        let gpu = Gpu::new(ordinal).unwrap();
+    for gpu in own_of_each_architecture() {
         let large = [bytes(1.0, 80), bytes(100.0, 8)];
         let small = [bytes(-3.0, 4), bytes(7.0, 12)];
         let [large, small] = [&large, &small].map(|two| two.each_ref().map(|b| matrix(b)));
@@ -67,11 +69,13 @@ fn matrices_of_any_size_a_slot_holds_take_it_over() {
 
 /// A slot refuses matrices that take more than its bytes.
 #[test]
-#[should_panic(expected = "matrices the slot holds")]
 fn a_slot_holds_no_more_than_its_bytes() {
-    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
-    let memory = CopyMemory::new(&gpu, MATRIX_ALIGN).unwrap();
-    let slots = memory.slots([Bytes(MATRIX_ALIGN)]);
     let bytes = bytes(0.0, 80);
-    slots[0].reserve(&[matrix(&bytes)]).unwrap();
+    for gpu in own_of_each_architecture() {
+        let memory = CopyMemory::new(&gpu, MATRIX_ALIGN).unwrap();
+        let slots = memory.slots([Bytes(MATRIX_ALIGN)]);
+        let reserve = || slots[0].reserve(&[matrix(&bytes)]).map(drop);
+        let refusal = catch_unwind(AssertUnwindSafe(reserve)).unwrap_err();
+        assert_eq!(refusal.downcast_ref(), Some(&"matrices the slot holds"));
+    }
 }

@@ -1,6 +1,6 @@
 use super::{Config, ConfigError, Mixer};
 use crate::gguf::{Metadata, MetadataError, Value};
-use crate::gpu::{Bytes, Gpu, GpuError};
+use crate::gpu::{Bytes, GpuError, in_turn};
 use crate::qwen4::kernels::Kernels;
 use crate::tokens::{TokenCount, TokenId};
 
@@ -203,22 +203,23 @@ fn shapes_the_engine_does_not_run_are_named() {
 /// The kernels take the model's sizes, and name those that none of them takes as they are made.
 #[test]
 fn sizes_no_kernel_takes_are_named_at_load() {
-    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
-    let made = |changes: &[(&str, Option<Value>)]| {
-        let config = Config::from_metadata(&qwen4(changes)).unwrap();
-        Kernels::for_model(&gpu, &config).map(drop)
-    };
-    made(&[]).unwrap();
-    for (name, value, named) in [
-        ("attention.head_count", 8, "heads: 8"),
-        ("attention.indexer.key_length", 100, "head_dim: 100"),
-        ("ple.conv_kernel", 7, "18 earlier rows"),
-        ("expert_count", 2048, "8 of 2048 experts"),
-        ("expert_used_count", 33, "33 of 256 experts"),
-    ] {
-        match made(&[(name, Some(Value::U32(value)))]) {
-            Err(GpuError::Shape(sizes)) => assert!(sizes.contains(named), "{sizes}"),
-            other => panic!("{name} of {value}: {other:?}"),
+    for gpu in in_turn() {
+        let made = |changes: &[(&str, Option<Value>)]| {
+            let config = Config::from_metadata(&qwen4(changes)).unwrap();
+            Kernels::for_model(gpu, &config).map(drop)
+        };
+        made(&[]).unwrap();
+        for (name, value, named) in [
+            ("attention.head_count", 8, "heads: 8"),
+            ("attention.indexer.key_length", 100, "head_dim: 100"),
+            ("ple.conv_kernel", 7, "18 earlier rows"),
+            ("expert_count", 2048, "8 of 2048 experts"),
+            ("expert_used_count", 33, "33 of 256 experts"),
+        ] {
+            match made(&[(name, Some(Value::U32(value)))]) {
+                Err(GpuError::Shape(sizes)) => assert!(sizes.contains(named), "{sizes}"),
+                other => panic!("{name} of {value}: {other:?}"),
+            }
         }
     }
 }

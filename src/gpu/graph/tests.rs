@@ -1,7 +1,7 @@
 use crate::gguf::GgmlType;
 use crate::gpu::{
     Buffer, Bytes, CopyMemory, Gpu, GpuError, Graph, INLINE_FILLED, INLINE_PIECE, Slot,
-    int8_row_bytes,
+    int8_row_bytes, own_of_each_architecture,
 };
 use crate::matrix::Matrix;
 use cudarc::driver::{DevicePtr, sys};
@@ -13,13 +13,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 use std::{mem, ptr};
 
-/// A GPU of its own, as a capture takes its stream from every other thread.
-fn own_gpu() -> Gpu {
-    Gpu::new(Gpu::roomiest().unwrap()).unwrap()
-}
-
-/// The GPU of the property's cases, which run one after another.
-static CASES_GPU: LazyLock<Gpu> = LazyLock::new(own_gpu);
+/// The GPUs of the property's cases, which run one after another: their own, as a capture takes its
+/// stream from every other thread.
+static CASES: LazyLock<Vec<Gpu>> = LazyLock::new(|| own_of_each_architecture().collect());
 
 /// `tokens` rows of `cols` floats drawn from `seed`.
 fn drawn(seed: u64, tokens: usize, cols: usize) -> Vec<f32> {
@@ -44,11 +40,12 @@ proptest! {
     /// directly; the uploads copy the values as they were at the capture.
     #[test]
     fn launches_give_the_work_queued_directly(
+        on in 0..CASES.len(),
         seeds in prop::collection::vec(any::<u64>(), 1..4),
         tokens in 1_usize..4,
     ) {
         const COLS: usize = 256;
-        let gpu = &*CASES_GPU;
+        let gpu = &CASES[on];
         // SAFETY: the test's work is on the work's queue alone.
         let _untracked = unsafe { gpu.untracked() };
         let bytes = tokens * int8_row_bytes(COLS);
@@ -74,59 +71,62 @@ proptest! {
 /// A capture queues nothing: its work runs at the launch.
 #[test]
 fn work_captured_waits_for_its_launch() {
-    let gpu = own_gpu();
-    // SAFETY: the test's work is on the work's queue alone.
-    let _untracked = unsafe { gpu.untracked() };
-    let mut graph = Graph::default();
-    let mut ones = gpu.zeros(64).unwrap();
-    gpu.capture(&mut graph, || {
-        let values = gpu.upload(&[1.0_f32; 64])?;
-        gpu.copy_into(&values.slice(..), &mut ones.slice_mut(..))
-    })
-    .unwrap();
-    assert_eq!(gpu.download(&ones).unwrap(), [0.0; 64], "nothing ran");
-    gpu.launch(&mut graph).unwrap();
-    assert_eq!(gpu.download(&ones).unwrap(), [1.0; 64], "ran at the launch");
+    for gpu in own_of_each_architecture() {
+        // SAFETY: the test's work is on the work's queue alone.
+        let _untracked = unsafe { gpu.untracked() };
+        let mut graph = Graph::default();
+        let mut ones = gpu.zeros(64).unwrap();
+        gpu.capture(&mut graph, || {
+            let values = gpu.upload(&[1.0_f32; 64])?;
+            gpu.copy_into(&values.slice(..), &mut ones.slice_mut(..))
+        })
+        .unwrap();
+        assert_eq!(gpu.download(&ones).unwrap(), [0.0; 64], "nothing ran");
+        gpu.launch(&mut graph).unwrap();
+        assert_eq!(gpu.download(&ones).unwrap(), [1.0; 64], "ran at the launch");
+    }
 }
 
 /// Downloads captured give, at each launch, the values the work before them wrote at that launch.
 #[test]
 fn downloads_captured_land_at_each_launch() {
-    let gpu = own_gpu();
-    // SAFETY: the test's work is on the work's queue alone.
-    let _untracked = unsafe { gpu.untracked() };
-    let mut graph = Graph::default();
-    for round in 0..3_u32 {
-        let values: Vec<u32> = (0..100).map(|v| v * 3 + round).collect();
-        let download = gpu
-            .capture(&mut graph, || gpu.queue_download(&*gpu.upload(&values)?))
-            .unwrap();
-        gpu.launch(&mut graph).unwrap();
-        assert_eq!(download.values().unwrap(), values, "round {round}");
+    for gpu in own_of_each_architecture() {
+        // SAFETY: the test's work is on the work's queue alone.
+        let _untracked = unsafe { gpu.untracked() };
+        let mut graph = Graph::default();
+        for round in 0..3_u32 {
+            let values: Vec<u32> = (0..100).map(|v| v * 3 + round).collect();
+            let download = gpu
+                .capture(&mut graph, || gpu.queue_download(&*gpu.upload(&values)?))
+                .unwrap();
+            gpu.launch(&mut graph).unwrap();
+            assert_eq!(download.values().unwrap(), values, "round {round}");
+        }
     }
 }
 
 /// Uploads captured hold, at each launch, the values they had at the capture, whatever their size.
 #[test]
 fn uploads_captured_come_whole_at_each_launch() {
-    let gpu = own_gpu();
-    // SAFETY: the test's work is on the work's queue alone.
-    let _untracked = unsafe { gpu.untracked() };
-    let mut graph = Graph::default();
-    let piece = u32::try_from(INLINE_PIECE / size_of::<u32>()).unwrap();
-    let lens = [1, piece - 1, piece, 2 * piece + 7];
-    let downloads = gpu
-        .capture(&mut graph, || {
-            let sent =
-                |len| gpu.queue_download(&*gpu.upload(&(len..2 * len).collect::<Vec<u32>>())?);
-            lens.map(sent).into_iter().collect::<Result<Vec<_>, _>>()
-        })
-        .unwrap();
-    gpu.launch(&mut graph).unwrap();
-    gpu.launch(&mut graph).unwrap();
-    for (len, download) in lens.into_iter().zip(downloads) {
-        let got = download.values().unwrap();
-        assert!(got.iter().copied().eq(len..2 * len), "{len} values");
+    for gpu in own_of_each_architecture() {
+        // SAFETY: the test's work is on the work's queue alone.
+        let _untracked = unsafe { gpu.untracked() };
+        let mut graph = Graph::default();
+        let piece = u32::try_from(INLINE_PIECE / size_of::<u32>()).unwrap();
+        let lens = [1, piece - 1, piece, 2 * piece + 7];
+        let downloads = gpu
+            .capture(&mut graph, || {
+                let sent =
+                    |len| gpu.queue_download(&*gpu.upload(&(len..2 * len).collect::<Vec<u32>>())?);
+                lens.map(sent).into_iter().collect::<Result<Vec<_>, _>>()
+            })
+            .unwrap();
+        gpu.launch(&mut graph).unwrap();
+        gpu.launch(&mut graph).unwrap();
+        for (len, download) in lens.into_iter().zip(downloads) {
+            let got = download.values().unwrap();
+            assert!(got.iter().copied().eq(len..2 * len), "{len} values");
+        }
     }
 }
 
@@ -134,39 +134,41 @@ fn uploads_captured_come_whole_at_each_launch() {
 /// many, whatever is written for uploads since.
 #[test]
 fn filled_uploads_captured_come_whole_at_each_launch() {
-    let gpu = own_gpu();
-    // SAFETY: the test's work is on the work's queue alone.
-    let _untracked = unsafe { gpu.untracked() };
-    let mut graph = Graph::default();
-    let len = INLINE_FILLED / size_of::<f32>() + 1;
-    let sent = |value| gpu.queue_download(&*gpu.upload_filled(len, |to| to.fill(value))?);
-    let [first, second] = (gpu.capture(&mut graph, || Ok([sent(1.0)?, sent(2.0)?]))).unwrap();
-    assert_eq!(sent(3.0).unwrap().values().unwrap(), vec![3.0; len]);
-    gpu.launch(&mut graph).unwrap();
-    gpu.launch(&mut graph).unwrap();
-    assert_eq!(first.values().unwrap(), vec![1.0; len]);
-    assert_eq!(second.values().unwrap(), vec![2.0; len]);
+    for gpu in own_of_each_architecture() {
+        // SAFETY: the test's work is on the work's queue alone.
+        let _untracked = unsafe { gpu.untracked() };
+        let mut graph = Graph::default();
+        let len = INLINE_FILLED / size_of::<f32>() + 1;
+        let sent = |value| gpu.queue_download(&*gpu.upload_filled(len, |to| to.fill(value))?);
+        let [first, second] = (gpu.capture(&mut graph, || Ok([sent(1.0)?, sent(2.0)?]))).unwrap();
+        assert_eq!(sent(3.0).unwrap().values().unwrap(), vec![3.0; len]);
+        gpu.launch(&mut graph).unwrap();
+        gpu.launch(&mut graph).unwrap();
+        assert_eq!(first.values().unwrap(), vec![1.0; len]);
+        assert_eq!(second.values().unwrap(), vec![2.0; len]);
+    }
 }
 
 /// An upload captured leaves the memory alone that the work captured before it read and freed.
 #[test]
 fn uploads_captured_leave_the_memory_of_earlier_work() {
-    let gpu = own_gpu();
-    // SAFETY: the test's work is on the work's queue alone.
-    let _untracked = unsafe { gpu.untracked() };
-    let mut graph = Graph::default();
-    let downloads = gpu
-        .capture(&mut graph, || {
-            let sent = |value: u32| gpu.queue_download(&*gpu.upload(&[value; 256])?);
-            [1, 2, 3]
-                .map(sent)
-                .into_iter()
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .unwrap();
-    gpu.launch(&mut graph).unwrap();
-    for (value, download) in [1, 2, 3].into_iter().zip(downloads) {
-        assert_eq!(download.values().unwrap(), [value; 256]);
+    for gpu in own_of_each_architecture() {
+        // SAFETY: the test's work is on the work's queue alone.
+        let _untracked = unsafe { gpu.untracked() };
+        let mut graph = Graph::default();
+        let downloads = gpu
+            .capture(&mut graph, || {
+                let sent = |value: u32| gpu.queue_download(&*gpu.upload(&[value; 256])?);
+                [1, 2, 3]
+                    .map(sent)
+                    .into_iter()
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .unwrap();
+        gpu.launch(&mut graph).unwrap();
+        for (value, download) in [1, 2, 3].into_iter().zip(downloads) {
+            assert_eq!(download.values().unwrap(), [value; 256]);
+        }
     }
 }
 
@@ -174,109 +176,114 @@ fn uploads_captured_leave_the_memory_of_earlier_work() {
 /// write it first; work queued after the launch takes it.
 #[test]
 fn memory_freed_in_a_capture_waits_for_its_launch() {
-    let gpu = own_gpu();
-    // SAFETY: the test's work is on the work's queue alone.
-    let _untracked = unsafe { gpu.untracked() };
-    let at = |buffer: &Buffer<u32>| buffer.device_ptr(&gpu.stream).0;
-    let mut graph = Graph::default();
-    let values: Vec<u32> = (0..256).collect();
-    let read = gpu.upload(&values).unwrap();
-    let freed = at(&read);
-    let mut copied = gpu.zeroed::<u32>(256).unwrap();
-    gpu.capture(&mut graph, || {
-        gpu.copy_into(&read.slice(..), &mut copied.slice_mut(..))?;
-        drop(read);
-        Ok(())
-    })
-    .unwrap();
-    let between = gpu.upload(&[7_u32; 256]).unwrap();
-    assert_ne!(at(&between), freed, "the read memory, before the launch");
-    gpu.launch(&mut graph).unwrap();
-    assert_eq!(gpu.download(&copied).unwrap(), values, "the values read");
-    let after = gpu.upload(&[0_u32; 256]).unwrap();
-    assert_eq!(at(&after), freed, "the read memory, after the launch");
+    for gpu in own_of_each_architecture() {
+        // SAFETY: the test's work is on the work's queue alone.
+        let _untracked = unsafe { gpu.untracked() };
+        let at = |buffer: &Buffer<u32>| buffer.device_ptr(&gpu.stream).0;
+        let mut graph = Graph::default();
+        let values: Vec<u32> = (0..256).collect();
+        let read = gpu.upload(&values).unwrap();
+        let freed = at(&read);
+        let mut copied = gpu.zeroed::<u32>(256).unwrap();
+        gpu.capture(&mut graph, || {
+            gpu.copy_into(&read.slice(..), &mut copied.slice_mut(..))?;
+            drop(read);
+            Ok(())
+        })
+        .unwrap();
+        let between = gpu.upload(&[7_u32; 256]).unwrap();
+        assert_ne!(at(&between), freed, "the read memory, before the launch");
+        gpu.launch(&mut graph).unwrap();
+        assert_eq!(gpu.download(&copied).unwrap(), values, "the values read");
+        let after = gpu.upload(&[0_u32; 256]).unwrap();
+        assert_eq!(at(&after), freed, "the read memory, after the launch");
+    }
 }
 
 /// Work of another shape than the capture before makes the graph anew.
 #[test]
 fn a_capture_of_other_work_replaces_the_graph() {
-    let gpu = own_gpu();
-    // SAFETY: the test's work is on the work's queue alone.
-    let _untracked = unsafe { gpu.untracked() };
-    let mut graph = Graph::default();
-    for copies in [1, 3, 2] {
-        let mut sum = gpu.zeros(16).unwrap();
-        gpu.capture(&mut graph, || {
-            for copy in 0..copies {
-                let value = f32::from(u8::try_from(copy).unwrap());
-                let values = gpu.upload(&[value; 16])?;
-                gpu.copy_into(&values.slice(..), &mut sum.slice_mut(..))?;
-            }
-            Ok(())
-        })
-        .unwrap();
-        gpu.launch(&mut graph).unwrap();
-        let last = f32::from(u8::try_from(copies - 1).unwrap());
-        assert_eq!(gpu.download(&sum).unwrap(), [last; 16], "{copies} copies");
+    for gpu in own_of_each_architecture() {
+        // SAFETY: the test's work is on the work's queue alone.
+        let _untracked = unsafe { gpu.untracked() };
+        let mut graph = Graph::default();
+        for copies in [1, 3, 2] {
+            let mut sum = gpu.zeros(16).unwrap();
+            gpu.capture(&mut graph, || {
+                for copy in 0..copies {
+                    let value = f32::from(u8::try_from(copy).unwrap());
+                    let values = gpu.upload(&[value; 16])?;
+                    gpu.copy_into(&values.slice(..), &mut sum.slice_mut(..))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            gpu.launch(&mut graph).unwrap();
+            let last = f32::from(u8::try_from(copies - 1).unwrap());
+            assert_eq!(gpu.download(&sum).unwrap(), [last; 16], "{copies} copies");
+        }
     }
 }
 
 /// Memory a capture's work takes anew outlasts the capture, lasting buffers too.
 #[test]
 fn memory_taken_in_a_capture_outlasts_it() {
-    let gpu = own_gpu();
-    // SAFETY: the test's work is on the work's queue alone.
-    let _untracked = unsafe { gpu.untracked() };
-    let mut graph = Graph::default();
-    let (zeros, lasting) = gpu
-        .capture(&mut graph, || {
-            Ok((gpu.zeros(1000)?, gpu.lasting_zeros::<f32>(1000)?))
-        })
-        .unwrap();
-    gpu.launch(&mut graph).unwrap();
-    assert_eq!(gpu.download(&zeros).unwrap(), [0.0; 1000]);
-    assert_eq!(gpu.download(&lasting).unwrap(), [0.0; 1000]);
+    for gpu in own_of_each_architecture() {
+        // SAFETY: the test's work is on the work's queue alone.
+        let _untracked = unsafe { gpu.untracked() };
+        let mut graph = Graph::default();
+        let (zeros, lasting) = gpu
+            .capture(&mut graph, || {
+                Ok((gpu.zeros(1000)?, gpu.lasting_zeros::<f32>(1000)?))
+            })
+            .unwrap();
+        gpu.launch(&mut graph).unwrap();
+        assert_eq!(gpu.download(&zeros).unwrap(), [0.0; 1000]);
+        assert_eq!(gpu.download(&lasting).unwrap(), [0.0; 1000]);
+    }
 }
 
 /// A capture of synced work is refused.
 #[test]
 #[should_panic(expected = "a capture of unsynced work")]
 fn synced_work_is_not_captured() {
-    let gpu = own_gpu();
-    let mut graph = Graph::default();
-    gpu.capture(&mut graph, || Ok(())).unwrap();
+    for gpu in own_of_each_architecture() {
+        let mut graph = Graph::default();
+        gpu.capture(&mut graph, || Ok(())).unwrap();
+    }
 }
 
 /// Another GPU on the same device opens, hands memory back and copies into a slot while a capture
 /// runs, and the capture still gives its work at its launch.
 #[test]
 fn another_gpus_work_leaves_a_capture_whole() {
-    let gpu = own_gpu();
-    // SAFETY: the test's work is on the work's queue alone.
-    let _untracked = unsafe { gpu.untracked() };
-    let ordinal = gpu.ordinal();
-    let mut graph = Graph::default();
-    let mut ones = gpu.zeros(64).unwrap();
-    gpu.capture(&mut graph, || {
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                let other = Gpu::new(ordinal).expect("opened");
-                other.hand_back().expect("handed back");
-                let memory = CopyMemory::new(&other, 256).expect("memory");
-                let [slot]: [Slot; 1] = memory.slots([Bytes(256)]).try_into().unwrap();
-                let values = [0; 256];
-                let matrix = Matrix::new(GgmlType::F32, &[16, 4], &values).unwrap();
-                // SAFETY: `values` outlives the copy, done below.
-                unsafe { slot.fill(&other, &[matrix]) }.expect("copied");
-                other.synchronize().expect("done");
+    for gpu in own_of_each_architecture() {
+        // SAFETY: the test's work is on the work's queue alone.
+        let _untracked = unsafe { gpu.untracked() };
+        let ordinal = gpu.ordinal();
+        let mut graph = Graph::default();
+        let mut ones = gpu.zeros(64).unwrap();
+        gpu.capture(&mut graph, || {
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let other = Gpu::new(ordinal).expect("opened");
+                    other.hand_back().expect("handed back");
+                    let memory = CopyMemory::new(&other, 256).expect("memory");
+                    let [slot]: [Slot; 1] = memory.slots([Bytes(256)]).try_into().unwrap();
+                    let values = [0; 256];
+                    let matrix = Matrix::new(GgmlType::F32, &[16, 4], &values).unwrap();
+                    // SAFETY: `values` outlives the copy, done below.
+                    unsafe { slot.fill(&other, &[matrix]) }.expect("copied");
+                    other.synchronize().expect("done");
+                });
             });
-        });
-        let values = gpu.upload(&[1.0_f32; 64])?;
-        gpu.copy_into(&values.slice(..), &mut ones.slice_mut(..))
-    })
-    .unwrap();
-    gpu.launch(&mut graph).unwrap();
-    assert_eq!(gpu.download(&ones).unwrap(), [1.0; 64]);
+            let values = gpu.upload(&[1.0_f32; 64])?;
+            gpu.copy_into(&values.slice(..), &mut ones.slice_mut(..))
+        })
+        .unwrap();
+        gpu.launch(&mut graph).unwrap();
+        assert_eq!(gpu.download(&ones).unwrap(), [1.0; 64]);
+    }
 }
 
 /// The memsets of `graph` by their bytes, each with the bytes of the memsets it depends on.
@@ -335,44 +342,45 @@ fn memsets(graph: sys::CUgraph) -> BTreeMap<usize, BTreeSet<usize>> {
 /// work queued after both waits for the last of each.
 #[test]
 fn work_beside_starts_and_ends_with_the_other() {
-    let gpu = own_gpu();
-    // SAFETY: the test's work is on the work's queue alone.
-    let _untracked = unsafe { gpu.untracked() };
-    let mut buffers = [16, 32, 40, 48, 56, 64].map(|floats| gpu.zeros(floats).unwrap());
-    let [before, side, side_after, main, main_after, after] = &mut buffers;
-    let zero = |buffer: &mut Buffer<f32>| -> Result<(), GpuError> {
-        Ok(gpu.stream.memset_zeros(&mut **buffer)?)
-    };
-    let set = |bytes: &[usize]| bytes.iter().copied().collect::<BTreeSet<_>>();
-    for first in [true, false] {
-        let ((), captured) = gpu
-            .captured(|| {
-                if first {
-                    zero(before)?;
-                }
-                let both = || {
-                    zero(side)?;
-                    zero(side_after)
-                };
-                gpu.beside(both, || {
-                    zero(main)?;
-                    zero(main_after)
-                })?;
-                zero(after)
-            })
-            .unwrap();
-        let start = if first { set(&[64]) } else { set(&[]) };
-        let mut expected = BTreeMap::from([
-            (128, start.clone()),
-            (160, set(&[128])),
-            (192, start),
-            (224, set(&[192])),
-            (256, set(&[160, 224])),
-        ]);
-        if first {
-            expected.insert(64, set(&[]));
+    for gpu in own_of_each_architecture() {
+        // SAFETY: the test's work is on the work's queue alone.
+        let _untracked = unsafe { gpu.untracked() };
+        let mut buffers = [16, 32, 40, 48, 56, 64].map(|floats| gpu.zeros(floats).unwrap());
+        let [before, side, side_after, main, main_after, after] = &mut buffers;
+        let zero = |buffer: &mut Buffer<f32>| -> Result<(), GpuError> {
+            Ok(gpu.stream.memset_zeros(&mut **buffer)?)
+        };
+        let set = |bytes: &[usize]| bytes.iter().copied().collect::<BTreeSet<_>>();
+        for first in [true, false] {
+            let ((), captured) = gpu
+                .captured(|| {
+                    if first {
+                        zero(before)?;
+                    }
+                    let both = || {
+                        zero(side)?;
+                        zero(side_after)
+                    };
+                    gpu.beside(both, || {
+                        zero(main)?;
+                        zero(main_after)
+                    })?;
+                    zero(after)
+                })
+                .unwrap();
+            let start = if first { set(&[64]) } else { set(&[]) };
+            let mut expected = BTreeMap::from([
+                (128, start.clone()),
+                (160, set(&[128])),
+                (192, start),
+                (224, set(&[192])),
+                (256, set(&[160, 224])),
+            ]);
+            if first {
+                expected.insert(64, set(&[]));
+            }
+            assert_eq!(memsets(captured.0), expected, "work before: {first}");
         }
-        assert_eq!(memsets(captured.0), expected, "work before: {first}");
     }
 }
 
@@ -380,83 +388,85 @@ fn work_beside_starts_and_ends_with_the_other() {
 /// after a join waits for the work joined alone.
 #[test]
 fn forks_join_one_at_a_time() {
-    let gpu = own_gpu();
-    // SAFETY: the test's work is on the work's queue alone.
-    let _untracked = unsafe { gpu.untracked() };
-    let mut buffers = [16, 32, 40, 48, 56].map(|floats| gpu.zeros(floats).unwrap());
-    let [first, main, second, between, after] = &mut buffers;
-    let zero = |buffer: &mut Buffer<f32>| -> Result<(), GpuError> {
-        Ok(gpu.stream.memset_zeros(&mut **buffer)?)
-    };
-    let set = |bytes: &[usize]| bytes.iter().copied().collect::<BTreeSet<_>>();
-    let ((), captured) = gpu
-        .captured(|| {
-            let first = gpu.fork(|| zero(first))?;
-            zero(main)?;
-            let second = gpu.fork(|| zero(second))?;
-            first.join()?;
-            zero(between)?;
-            second.join()?;
-            zero(after)
-        })
-        .unwrap();
-    let expected = BTreeMap::from([
-        (64, set(&[])),
-        (128, set(&[])),
-        (160, set(&[128])),
-        (192, set(&[64, 128])),
-        (224, set(&[160, 192])),
-    ]);
-    assert_eq!(memsets(captured.0), expected);
+    for gpu in own_of_each_architecture() {
+        // SAFETY: the test's work is on the work's queue alone.
+        let _untracked = unsafe { gpu.untracked() };
+        let mut buffers = [16, 32, 40, 48, 56].map(|floats| gpu.zeros(floats).unwrap());
+        let [first, main, second, between, after] = &mut buffers;
+        let zero = |buffer: &mut Buffer<f32>| -> Result<(), GpuError> {
+            Ok(gpu.stream.memset_zeros(&mut **buffer)?)
+        };
+        let set = |bytes: &[usize]| bytes.iter().copied().collect::<BTreeSet<_>>();
+        let ((), captured) = gpu
+            .captured(|| {
+                let first = gpu.fork(|| zero(first))?;
+                zero(main)?;
+                let second = gpu.fork(|| zero(second))?;
+                first.join()?;
+                zero(between)?;
+                second.join()?;
+                zero(after)
+            })
+            .unwrap();
+        let expected = BTreeMap::from([
+            (64, set(&[])),
+            (128, set(&[])),
+            (160, set(&[128])),
+            (192, set(&[64, 128])),
+            (224, set(&[160, 192])),
+        ]);
+        assert_eq!(memsets(captured.0), expected);
+    }
 }
 
 /// Memory freed while work runs beside other work goes to neither, which may still read it, but to
 /// the work queued after both; each gives its values at the launch.
 #[test]
 fn memory_freed_beside_waits_for_both() {
-    let gpu = own_gpu();
-    // SAFETY: the test's work is on the work's queue alone.
-    let _untracked = unsafe { gpu.untracked() };
-    let at = |buffer: &Buffer<u32>| buffer.device_ptr(&gpu.stream).0;
-    let mut graph = Graph::default();
-    let values: Vec<u32> = (0..256).collect();
-    let mut copies = [0, 1].map(|_| gpu.zeroed::<u32>(256).unwrap());
-    let [side_copy, main_copy] = &mut copies;
-    gpu.capture(&mut graph, || {
-        let read = gpu.upload(&values)?;
-        let (side_at, mut freed) = (Cell::new(0), [0; 3]);
-        let side = || {
-            let own = gpu.upload(&values)?;
-            gpu.copy_into(&own.slice(..), &mut side_copy.slice_mut(..))?;
-            side_at.set(at(&own));
-            Ok(())
-        };
-        gpu.beside(side, || {
-            gpu.copy_into(&read.slice(..), &mut main_copy.slice_mut(..))?;
-            let read_at = at(&read);
-            drop(read);
-            let fresh = gpu.zeroed::<u32>(256)?;
-            let taken = at(&fresh);
+    for gpu in own_of_each_architecture() {
+        // SAFETY: the test's work is on the work's queue alone.
+        let _untracked = unsafe { gpu.untracked() };
+        let at = |buffer: &Buffer<u32>| buffer.device_ptr(&gpu.stream).0;
+        let mut graph = Graph::default();
+        let values: Vec<u32> = (0..256).collect();
+        let mut copies = [0, 1].map(|_| gpu.zeroed::<u32>(256).unwrap());
+        let [side_copy, main_copy] = &mut copies;
+        gpu.capture(&mut graph, || {
+            let read = gpu.upload(&values)?;
+            let (side_at, mut freed) = (Cell::new(0), [0; 3]);
+            let side = || {
+                let own = gpu.upload(&values)?;
+                gpu.copy_into(&own.slice(..), &mut side_copy.slice_mut(..))?;
+                side_at.set(at(&own));
+                Ok(())
+            };
+            gpu.beside(side, || {
+                gpu.copy_into(&read.slice(..), &mut main_copy.slice_mut(..))?;
+                let read_at = at(&read);
+                drop(read);
+                let fresh = gpu.zeroed::<u32>(256)?;
+                let taken = at(&fresh);
+                assert!(
+                    ![side_at.get(), read_at].contains(&taken),
+                    "freed beside, taken before both end"
+                );
+                freed = [side_at.get(), read_at, taken];
+                Ok(())
+            })?;
+            let after = gpu.zeroed::<u32>(256)?;
             assert!(
-                ![side_at.get(), read_at].contains(&taken),
-                "freed beside, taken before both end"
+                freed.contains(&at(&after)),
+                "freed beside, taken after both"
             );
-            freed = [side_at.get(), read_at, taken];
             Ok(())
-        })?;
-        let after = gpu.zeroed::<u32>(256)?;
-        assert!(
-            freed.contains(&at(&after)),
-            "freed beside, taken after both"
+        })
+        .unwrap();
+        gpu.launch(&mut graph).unwrap();
+        assert_eq!(
+            gpu.download(&*side_copy).unwrap(),
+            values,
+            "the side's copy"
         );
-        Ok(())
-    })
-    .unwrap();
-    gpu.launch(&mut graph).unwrap();
-    assert_eq!(
-        gpu.download(&*side_copy).unwrap(),
-        values,
-        "the side's copy"
-    );
-    assert_eq!(gpu.download(&*main_copy).unwrap(), values, "main's copy");
+        assert_eq!(gpu.download(&*main_copy).unwrap(), values, "main's copy");
+    }
 }

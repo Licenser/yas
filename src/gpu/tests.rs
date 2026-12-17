@@ -1,8 +1,8 @@
 use super::{
     Architecture, Buffer, Bytes, Capability, CopyMemory, FEW_TOKENS, Form, Gpu, GpuError,
     GpuMatrix, INLINE_FILLED, INLINE_PIECE, MATRIX_ALIGN, MOST_MATRICES, Ordinal, SPAN_ALIGN,
-    STAGE, Timing, TokenRows, Tokens, architecture, each_architecture, gpu_of, int8_row_bytes,
-    monotonic_ns, pooled, retrying,
+    STAGE, Timing, TokenRows, Tokens, architecture, each_architecture, gpu_of, in_turn,
+    int8_row_bytes, monotonic_ns, own_of_each_architecture, pooled, retrying,
 };
 use crate::backend::{Grouped, Levels, Many};
 use crate::deepseek41::fixture::Reference;
@@ -28,9 +28,6 @@ static KINDS: LazyLock<[Vec<GgmlType>; 2]> = LazyLock::new(|| {
     let (levels, floats): (Vec<_>, Vec<_>) = all.partition(|&kind| int8::product(kind).is_some());
     [floats, levels].map(|kinds| kinds.into_iter().map(WeightType::ggml).collect())
 });
-
-/// The GPU with the most memory.
-static GPU: LazyLock<&Gpu> = LazyLock::new(|| &each_architecture()[0]);
 
 /// The roomiest of [`each_architecture`] that multiplies the IQ types' whole blocks at a time.
 pub(super) fn gpu_in_whole_blocks() -> &'static Gpu {
@@ -125,8 +122,8 @@ fn off_from_decoded(gpu: &Gpu, matrix: &Matrix, x: &[f32], got: &[f32]) -> Optio
 }
 
 /// The GPU's products of `matrix` with `x`.
-fn on_gpu(matrix: &Matrix, x: &[f32]) -> Vec<f32> {
-    products_on(&GPU, matrix, x)
+fn on_gpu(gpu: &'static Gpu, matrix: &Matrix, x: &[f32]) -> Vec<f32> {
+    products_on(gpu, matrix, x)
 }
 
 /// The products of `matrix` with `x` on `gpu`.
@@ -149,24 +146,28 @@ proptest! {
     /// Values copied into a buffer from an index on land there, and the rest of it stays.
     #[test]
     fn values_land_where_they_are_copied(
+        architecture in architecture(),
         (len, at, values) in (1_usize..50).prop_flat_map(|len| (Just(len), 0..=len))
             .prop_flat_map(|(len, at)| (Just(len), Just(at), proptest::collection::vec(any::<u32>(), 0..=len - at))),
     ) {
+        let gpu = gpu_of(architecture);
         let mut want = vec![7_u32; len];
         want[at..at + values.len()].copy_from_slice(&values);
-        let mut buffer = GPU.upload(&vec![7_u32; len]).unwrap();
-        GPU.upload_at(&values, &mut buffer, at).unwrap();
-        prop_assert_eq!(GPU.download(&buffer).unwrap(), want);
+        let mut buffer = gpu.upload(&vec![7_u32; len]).unwrap();
+        gpu.upload_at(&values, &mut buffer, at).unwrap();
+        prop_assert_eq!(gpu.download(&buffer).unwrap(), want);
     }
 
     /// Values of any type a kernel reads come back from the GPU as they went up.
     #[test]
     fn values_come_back_as_they_went_up(
+        architecture in architecture(),
         words in proptest::collection::vec(any::<u32>(), 0..100),
         signed in proptest::collection::vec(any::<i32>(), 0..100),
     ) {
-        prop_assert_eq!(GPU.download(&GPU.upload(&words).unwrap()).unwrap(), words);
-        prop_assert_eq!(GPU.download(&GPU.upload(&signed).unwrap()).unwrap(), signed);
+        let gpu = gpu_of(architecture);
+        prop_assert_eq!(gpu.download(&gpu.upload(&words).unwrap()).unwrap(), words);
+        prop_assert_eq!(gpu.download(&gpu.upload(&signed).unwrap()).unwrap(), signed);
     }
 
     /// Tokens never mix on the GPU: a batch gives each token what it gets beside copies of itself
@@ -666,6 +667,7 @@ proptest! {
     /// token those rows' products of the whole matrix, bit for bit.
     #[test]
     fn rows_taken_from_a_matrix_multiply_as_in_the_whole(
+        architecture in architecture(),
         kind in kind(),
         rows in 1..40_usize,
         cols in (1..4_usize).prop_map(|steps| steps * 256),
@@ -673,6 +675,7 @@ proptest! {
         listed in prop::collection::vec(any::<u32>(), 1..60),
         seed in any::<u64>(),
     ) {
+        let gpu = gpu_of(architecture);
         let first = first.min(rows);
         let listed: Vec<u32> = (listed.iter())
             .map(|&row| row % u32::try_from(rows).unwrap())
@@ -680,18 +683,18 @@ proptest! {
         let mut rng = StdRng::seed_from_u64(seed);
         let bytes = drawn(kind, rows, cols, &mut rng);
         let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
-        let matrix = GPU.matrix(&Matrix::new(kind, &dims, &bytes).unwrap()).unwrap();
+        let matrix = gpu.matrix(&Matrix::new(kind, &dims, &bytes).unwrap()).unwrap();
         let token: Vec<f32> = (0..cols).map(|_| rng.random_range(-1.0..1.0)).collect();
-        let token = GPU.upload(&token).unwrap();
+        let token = gpu.upload(&token).unwrap();
         let products = |matrix: &GpuMatrix| {
-            let mut out = GPU.zeros(matrix.rows()).unwrap();
-            matrix.apply(&GPU, &token, &mut out).unwrap();
-            let got = GPU.download(&out).unwrap();
+            let mut out = gpu.zeros(matrix.rows()).unwrap();
+            matrix.apply(gpu, &token, &mut out).unwrap();
+            let got = gpu.download(&out).unwrap();
             got.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
         };
         let whole = products(&matrix);
         prop_assert_eq!(products(&matrix.first_rows(first)), &whole[..first]);
-        let gathered = GPU.gathered_rows(&matrix, &listed).unwrap();
+        let gathered = gpu.gathered_rows(&matrix, &listed).unwrap();
         let want: Vec<u32> = listed.iter().map(|&row| whole[row as usize]).collect();
         prop_assert_eq!(products(&gathered), want);
     }
@@ -739,28 +742,30 @@ proptest! {
 /// in int8; a few tokens with as many as a launch takes, of one type.
 #[test]
 fn tokens_multiply_together_with_int8_matrices_of_one_shape() {
-    let mut rng = StdRng::seed_from_u64(16);
-    let mut matrix = |kind, rows: usize, cols: usize| {
-        let bytes = drawn(kind, rows, cols, &mut rng);
-        let dims = [cols as u64, rows as u64];
-        GPU.matrix(&Matrix::new(kind, &dims, &bytes).unwrap())
-            .unwrap()
-    };
-    let q8 = matrix(GgmlType::Q8_0, 4, 256);
-    let taller = matrix(GgmlType::Q8_0, 5, 256);
-    let narrower = matrix(GgmlType::Q8_0, 4, 96);
-    let iq3 = matrix(GgmlType::IQ3_S, 4, 256);
-    let float = matrix(GgmlType::BF16, 4, 256);
-    assert!(GPU.multiplies_singles(&[&q8; 2 * MOST_MATRICES]));
-    assert!(GPU.multiplies_singles(&[&q8, &iq3]));
-    assert!(GPU.multiplies_few(&[&iq3; MOST_MATRICES], 3));
-    assert!(!GPU.multiplies_few(&[&iq3; MOST_MATRICES + 1], 3));
-    assert!(!GPU.multiplies_few(&[&q8, &iq3], 3));
-    assert!(!GPU.multiplies_few(&[&iq3], FEW_TOKENS + 1));
-    assert!(!GPU.multiplies_singles(&[]));
-    assert!(!GPU.multiplies_singles(&[&q8, &taller]));
-    assert!(!GPU.multiplies_singles(&[&narrower]));
-    assert!(!GPU.multiplies_singles(&[&float]));
+    for gpu in in_turn() {
+        let mut rng = StdRng::seed_from_u64(16);
+        let mut matrix = |kind, rows: usize, cols: usize| {
+            let bytes = drawn(kind, rows, cols, &mut rng);
+            let dims = [cols as u64, rows as u64];
+            gpu.matrix(&Matrix::new(kind, &dims, &bytes).unwrap())
+                .unwrap()
+        };
+        let q8 = matrix(GgmlType::Q8_0, 4, 256);
+        let taller = matrix(GgmlType::Q8_0, 5, 256);
+        let narrower = matrix(GgmlType::Q8_0, 4, 96);
+        let iq3 = matrix(GgmlType::IQ3_S, 4, 256);
+        let float = matrix(GgmlType::BF16, 4, 256);
+        assert!(gpu.multiplies_singles(&[&q8; 2 * MOST_MATRICES]));
+        assert!(gpu.multiplies_singles(&[&q8, &iq3]));
+        assert!(gpu.multiplies_few(&[&iq3; MOST_MATRICES], 3));
+        assert!(!gpu.multiplies_few(&[&iq3; MOST_MATRICES + 1], 3));
+        assert!(!gpu.multiplies_few(&[&q8, &iq3], 3));
+        assert!(!gpu.multiplies_few(&[&iq3], FEW_TOKENS + 1));
+        assert!(!gpu.multiplies_singles(&[]));
+        assert!(!gpu.multiplies_singles(&[&q8, &taller]));
+        assert!(!gpu.multiplies_singles(&[&narrower]));
+        assert!(!gpu.multiplies_singles(&[&float]));
+    }
 }
 
 /// On each architecture, grouped products that read the int8 rows a list names give the products
@@ -818,51 +823,53 @@ fn grouped_products_of_listed_rows_are_those_of_the_rows_gathered() {
 /// tiles, rows past a block's 128, and `IQ2_XXS` rows only 2-byte aligned.
 #[test]
 fn grouped_iq_products_are_the_decoded_dot_products() {
-    let mut rng = StdRng::seed_from_u64(14);
-    // Three blocks a row leave IQ2_XXS rows of 198 bytes.
-    let (rows, cols, tokens) = (130, 768, 60);
-    let kinds = [GgmlType::IQ2_XXS, GgmlType::IQ2_XS, GgmlType::IQ1_M];
-    let spans = [(0, 33), (33, 20), (53, 129)];
-    let bytes: Vec<Vec<u8>> = (kinds.iter())
-        .map(|&kind| drawn(kind, rows, cols, &mut rng))
-        .collect();
-    let matrices: Vec<Matrix> = (kinds.iter().zip(&bytes))
-        .map(|(&kind, bytes)| Matrix::new(kind, &[cols as u64, rows as u64], bytes).unwrap())
-        .collect();
-    let on: Vec<GpuMatrix> = matrices.iter().map(|m| GPU.matrix(m).unwrap()).collect();
-    let on: Vec<&GpuMatrix> = on.iter().collect();
-    let listed: Vec<u32> = (0..182)
-        .map(|i| u32::try_from(i * 37 % tokens).unwrap())
-        .collect();
-    let x: Vec<f32> = (0..tokens * cols)
-        .map(|_| rng.random_range(-1.0..1.0))
-        .collect();
-    let rounded = GPU.rounded_to_int8(&GPU.upload(&x).unwrap(), cols).unwrap();
-    let mut out = GPU.zeros(listed.len() * rows).unwrap();
-    GPU.grouped_products(&on, &spans, &rounded, Some(&listed), &mut out)
-        .unwrap();
-    let got = GPU.download(&out).unwrap();
-    let x = rounded_to_int8(&x);
-    let roundings = f64::from(u32::try_from(cols + 2).unwrap()) * f64::from(f32::EPSILON);
-    let mut row = vec![0.0; cols];
-    for (matrix, &(first, count)) in matrices.iter().zip(&spans) {
-        for r in 0..rows {
-            matrix.row(r, &mut row);
-            for i in first..first + count {
-                let t = listed[i] as usize;
-                let token = &x[t * cols..(t + 1) * cols];
-                let terms = row
-                    .iter()
-                    .zip(token)
-                    .map(|(w, v)| f64::from(*w) * f64::from(*v));
-                let (want, magnitude) =
-                    terms.fold((0.0, 0.0), |(s, m), term| (s + term, m + term.abs()));
-                let got = f64::from(got[i * rows + r]);
-                assert!(
-                    (got - want).abs() <= roundings * magnitude,
-                    "{:?} {i}, {r}: {got} against {want}",
-                    matrix.kind()
-                );
+    for gpu in in_turn() {
+        let mut rng = StdRng::seed_from_u64(14);
+        // Three blocks a row leave IQ2_XXS rows of 198 bytes.
+        let (rows, cols, tokens) = (130, 768, 60);
+        let kinds = [GgmlType::IQ2_XXS, GgmlType::IQ2_XS, GgmlType::IQ1_M];
+        let spans = [(0, 33), (33, 20), (53, 129)];
+        let bytes: Vec<Vec<u8>> = (kinds.iter())
+            .map(|&kind| drawn(kind, rows, cols, &mut rng))
+            .collect();
+        let matrices: Vec<Matrix> = (kinds.iter().zip(&bytes))
+            .map(|(&kind, bytes)| Matrix::new(kind, &[cols as u64, rows as u64], bytes).unwrap())
+            .collect();
+        let on: Vec<GpuMatrix> = matrices.iter().map(|m| gpu.matrix(m).unwrap()).collect();
+        let on: Vec<&GpuMatrix> = on.iter().collect();
+        let listed: Vec<u32> = (0..182)
+            .map(|i| u32::try_from(i * 37 % tokens).unwrap())
+            .collect();
+        let x: Vec<f32> = (0..tokens * cols)
+            .map(|_| rng.random_range(-1.0..1.0))
+            .collect();
+        let rounded = gpu.rounded_to_int8(&gpu.upload(&x).unwrap(), cols).unwrap();
+        let mut out = gpu.zeros(listed.len() * rows).unwrap();
+        gpu.grouped_products(&on, &spans, &rounded, Some(&listed), &mut out)
+            .unwrap();
+        let got = gpu.download(&out).unwrap();
+        let x = rounded_to_int8(&x);
+        let roundings = f64::from(u32::try_from(cols + 2).unwrap()) * f64::from(f32::EPSILON);
+        let mut row = vec![0.0; cols];
+        for (matrix, &(first, count)) in matrices.iter().zip(&spans) {
+            for r in 0..rows {
+                matrix.row(r, &mut row);
+                for i in first..first + count {
+                    let t = listed[i] as usize;
+                    let token = &x[t * cols..(t + 1) * cols];
+                    let terms = row
+                        .iter()
+                        .zip(token)
+                        .map(|(w, v)| f64::from(*w) * f64::from(*v));
+                    let (want, magnitude) =
+                        terms.fold((0.0, 0.0), |(s, m), term| (s + term, m + term.abs()));
+                    let got = f64::from(got[i * rows + r]);
+                    assert!(
+                        (got - want).abs() <= roundings * magnitude,
+                        "{:?} {i}, {r}: {got} against {want}",
+                        matrix.kind()
+                    );
+                }
             }
         }
     }
@@ -929,66 +936,68 @@ fn matrices_multiply_together_whatever_their_types_and_width() {
 /// products do.
 #[test]
 fn half_products_are_the_f16_rounded_products() {
-    let mut rng = StdRng::seed_from_u64(7);
-    let (rows, cols) = (130, 512);
-    let kinds = [GgmlType::IQ3_XXS, GgmlType::IQ1_S, GgmlType::IQ2_S];
-    let spans = [(0, 20), (20, 130), (150, 33)];
-    let tokens = 183;
-    let bytes: Vec<Vec<u8>> = (kinds.iter())
-        .map(|&kind| drawn(kind, rows, cols, &mut rng))
-        .collect();
-    let matrices: Vec<Matrix> = (kinds.iter().zip(&bytes))
-        .map(|(&kind, bytes)| Matrix::new(kind, &[cols as u64, rows as u64], bytes).unwrap())
-        .collect();
-    let x: Vec<f32> = (0..tokens * cols)
-        .map(|_| rng.random_range(-1.0..1.0))
-        .collect();
-    let on: Vec<GpuMatrix> = matrices.iter().map(|m| GPU.matrix(m).unwrap()).collect();
-    let on: Vec<&GpuMatrix> = on.iter().collect();
-    let input = GPU.upload(&x).unwrap();
-    let mut out = GPU.zeros(tokens * rows).unwrap();
-    let half = GPU
-        .token_rows(&input.slice(..), cols, tokens, Form::Half)
-        .unwrap();
-    GPU.grouped(&on, &spans, &half, None, &mut out).unwrap();
-    let half = GPU.download(&out).unwrap();
-    let rounded = GPU.rounded_to_int8(&input, cols).unwrap();
-    GPU.grouped_products(&on, &spans, &rounded, None, &mut out)
-        .unwrap();
-    let int8 = GPU.download(&out).unwrap();
-    let to_half = |v: &f32| f64::from(f16::from_f32(*v).to_f32());
-    let roundings = f64::from(u32::try_from(cols + 2).unwrap()) * f64::from(f32::EPSILON);
-    let mut row = vec![0.0; cols];
-    for (matrix, &(first, count)) in matrices.iter().zip(&spans) {
-        let (mut off_half, mut off_int8) = (0.0_f64, 0.0_f64);
-        for r in 0..rows {
-            matrix.row(r, &mut row);
-            for t in first..first + count {
-                let token = &x[t * cols..(t + 1) * cols];
-                let (mut want, mut magnitude, mut exact, mut size) = (0.0, 0.0, 0.0, 0.0);
-                for (w, v) in row.iter().zip(token) {
-                    let term = to_half(w) * to_half(v);
-                    want += term;
-                    magnitude += term.abs();
-                    let term = f64::from(*w) * f64::from(*v);
-                    exact += term;
-                    size += term.abs();
+    for gpu in in_turn().filter(|gpu| gpu.halves(WeightType::IQ3_XXS)) {
+        let mut rng = StdRng::seed_from_u64(7);
+        let (rows, cols) = (130, 512);
+        let kinds = [GgmlType::IQ3_XXS, GgmlType::IQ1_S, GgmlType::IQ2_S];
+        let spans = [(0, 20), (20, 130), (150, 33)];
+        let tokens = 183;
+        let bytes: Vec<Vec<u8>> = (kinds.iter())
+            .map(|&kind| drawn(kind, rows, cols, &mut rng))
+            .collect();
+        let matrices: Vec<Matrix> = (kinds.iter().zip(&bytes))
+            .map(|(&kind, bytes)| Matrix::new(kind, &[cols as u64, rows as u64], bytes).unwrap())
+            .collect();
+        let x: Vec<f32> = (0..tokens * cols)
+            .map(|_| rng.random_range(-1.0..1.0))
+            .collect();
+        let on: Vec<GpuMatrix> = matrices.iter().map(|m| gpu.matrix(m).unwrap()).collect();
+        let on: Vec<&GpuMatrix> = on.iter().collect();
+        let input = gpu.upload(&x).unwrap();
+        let mut out = gpu.zeros(tokens * rows).unwrap();
+        let half = gpu
+            .token_rows(&input.slice(..), cols, tokens, Form::Half)
+            .unwrap();
+        gpu.grouped(&on, &spans, &half, None, &mut out).unwrap();
+        let half = gpu.download(&out).unwrap();
+        let rounded = gpu.rounded_to_int8(&input, cols).unwrap();
+        gpu.grouped_products(&on, &spans, &rounded, None, &mut out)
+            .unwrap();
+        let int8 = gpu.download(&out).unwrap();
+        let to_half = |v: &f32| f64::from(f16::from_f32(*v).to_f32());
+        let roundings = f64::from(u32::try_from(cols + 2).unwrap()) * f64::from(f32::EPSILON);
+        let mut row = vec![0.0; cols];
+        for (matrix, &(first, count)) in matrices.iter().zip(&spans) {
+            let (mut off_half, mut off_int8) = (0.0_f64, 0.0_f64);
+            for r in 0..rows {
+                matrix.row(r, &mut row);
+                for t in first..first + count {
+                    let token = &x[t * cols..(t + 1) * cols];
+                    let (mut want, mut magnitude, mut exact, mut size) = (0.0, 0.0, 0.0, 0.0);
+                    for (w, v) in row.iter().zip(token) {
+                        let term = to_half(w) * to_half(v);
+                        want += term;
+                        magnitude += term.abs();
+                        let term = f64::from(*w) * f64::from(*v);
+                        exact += term;
+                        size += term.abs();
+                    }
+                    let got = f64::from(half[t * rows + r]);
+                    assert!(
+                        (got - want).abs() <= roundings * magnitude,
+                        "{:?} {t}, {r}: {got} against {want}",
+                        matrix.kind()
+                    );
+                    off_half = off_half.max((got - exact).abs() / size);
+                    off_int8 = off_int8.max((f64::from(int8[t * rows + r]) - exact).abs() / size);
                 }
-                let got = f64::from(half[t * rows + r]);
-                assert!(
-                    (got - want).abs() <= roundings * magnitude,
-                    "{:?} {t}, {r}: {got} against {want}",
-                    matrix.kind()
-                );
-                off_half = off_half.max((got - exact).abs() / size);
-                off_int8 = off_int8.max((f64::from(int8[t * rows + r]) - exact).abs() / size);
             }
+            assert!(
+                off_half <= off_int8,
+                "{:?}: f16 {off_half} against int8 {off_int8}",
+                matrix.kind()
+            );
         }
-        assert!(
-            off_half <= off_int8,
-            "{:?}: f16 {off_half} against int8 {off_int8}",
-            matrix.kind()
-        );
     }
 }
 
@@ -996,85 +1005,89 @@ fn half_products_are_the_f16_rounded_products() {
 /// in its order, the rows repeated and out of order.
 #[test]
 fn half_products_of_listed_rows_are_those_of_the_rows_gathered() {
-    let mut rng = StdRng::seed_from_u64(13);
-    let (rows, cols, tokens) = (130, 256, 50);
-    let kinds = [GgmlType::IQ3_XXS, GgmlType::IQ1_S, GgmlType::IQ2_S];
-    let bytes: Vec<Vec<u8>> = kinds
-        .iter()
-        .map(|&k| drawn(k, rows, cols, &mut rng))
-        .collect();
-    let on: Vec<GpuMatrix> = (kinds.iter().zip(&bytes))
-        .map(|(&kind, bytes)| {
-            GPU.matrix(&Matrix::new(kind, &[cols as u64, rows as u64], bytes).unwrap())
-                .unwrap()
-        })
-        .collect();
-    let on: Vec<&GpuMatrix> = on.iter().collect();
-    let spans = [(0, 3), (3, 140), (143, 50)];
-    let listed: Vec<u32> = (0..193)
-        .map(|i| u32::try_from(i * 37 % tokens).unwrap())
-        .collect();
-    let x: Vec<f32> = (0..tokens * cols)
-        .map(|_| rng.random_range(-1.0..1.0))
-        .collect();
-    let gathered: Vec<f32> = (listed.iter())
-        .flat_map(|&t| &x[t as usize * cols..(t as usize + 1) * cols])
-        .copied()
-        .collect();
-    let products = |x: &[f32], list: Option<&[u32]>| {
-        let x = GPU.upload(x).unwrap();
-        let half = GPU
-            .token_rows(&x.slice(..), cols, x.len() / cols, Form::Half)
-            .unwrap();
-        let mut out = GPU.zeros(listed.len() * rows).unwrap();
-        GPU.grouped(&on, &spans, &half, list, &mut out).unwrap();
-        GPU.download(&out).unwrap()
-    };
-    assert_eq!(products(&x, Some(&listed)), products(&gathered, None));
+    for gpu in in_turn().filter(|gpu| gpu.halves(WeightType::IQ3_XXS)) {
+        let mut rng = StdRng::seed_from_u64(13);
+        let (rows, cols, tokens) = (130, 256, 50);
+        let kinds = [GgmlType::IQ3_XXS, GgmlType::IQ1_S, GgmlType::IQ2_S];
+        let bytes: Vec<Vec<u8>> = kinds
+            .iter()
+            .map(|&k| drawn(k, rows, cols, &mut rng))
+            .collect();
+        let on: Vec<GpuMatrix> = (kinds.iter().zip(&bytes))
+            .map(|(&kind, bytes)| {
+                gpu.matrix(&Matrix::new(kind, &[cols as u64, rows as u64], bytes).unwrap())
+                    .unwrap()
+            })
+            .collect();
+        let on: Vec<&GpuMatrix> = on.iter().collect();
+        let spans = [(0, 3), (3, 140), (143, 50)];
+        let listed: Vec<u32> = (0..193)
+            .map(|i| u32::try_from(i * 37 % tokens).unwrap())
+            .collect();
+        let x: Vec<f32> = (0..tokens * cols)
+            .map(|_| rng.random_range(-1.0..1.0))
+            .collect();
+        let gathered: Vec<f32> = (listed.iter())
+            .flat_map(|&t| &x[t as usize * cols..(t as usize + 1) * cols])
+            .copied()
+            .collect();
+        let products = |x: &[f32], list: Option<&[u32]>| {
+            let x = gpu.upload(x).unwrap();
+            let half = gpu
+                .token_rows(&x.slice(..), cols, x.len() / cols, Form::Half)
+                .unwrap();
+            let mut out = gpu.zeros(listed.len() * rows).unwrap();
+            gpu.grouped(&on, &spans, &half, list, &mut out).unwrap();
+            gpu.download(&out).unwrap()
+        };
+        assert_eq!(products(&x, Some(&listed)), products(&gathered, None));
+    }
 }
 
-/// Tokens from which the GPU decodes a matrix to f16 once.
-fn decoded_from() -> usize {
-    match GPU.levels_of(WeightType::Q8_0).unwrap().many {
-        Many::Decoded { from, .. } => from,
-        Many::Tiles => panic!("a GPU that decodes matrices once"),
-    }
+/// Each GPU that decodes a matrix to f16 once for many tokens, with the tokens it does so from.
+fn decoding() -> impl Iterator<Item = (&'static Gpu, usize)> {
+    in_turn().filter_map(|gpu| match gpu.levels_of(WeightType::Q8_0).unwrap().many {
+        Many::Decoded { from, .. } => Some((gpu, from)),
+        Many::Tiles => None,
+    })
 }
 
 /// Many tokens of the types decoded to f16 once give the dot products of the decoded rows and the
 /// tokens, both rounded to f16, within f32 rounding, for tiles of rows and tokens cut short.
 #[test]
 fn many_tokens_multiply_the_matrix_decoded_to_f16() {
-    let mut rng = StdRng::seed_from_u64(15);
-    let (rows, cols, tokens) = (130, 256, decoded_from() + 6);
-    let to_half = |v: &f32| f64::from(f16::from_f32(*v).to_f32());
-    let roundings = f64::from(u32::try_from(cols + 2).unwrap()) * f64::from(f32::EPSILON);
-    for kind in [
-        GgmlType::Q4_K,
-        GgmlType::Q5_K,
-        GgmlType::Q6_K,
-        GgmlType::Q8_0,
-    ] {
-        let bytes = drawn(kind, rows, cols, &mut rng);
-        let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
-        let x: Vec<f32> = (0..tokens * cols)
-            .map(|_| rng.random_range(-1.0..1.0))
-            .collect();
-        let got = on_gpu(&matrix, &x);
-        let mut row = vec![0.0; cols];
-        for r in 0..rows {
-            matrix.row(r, &mut row);
-            // Every 16th token, and those of the last tile.
-            for t in (0..tokens).filter(|t| t % 16 == 0 || *t >= decoded_from()) {
-                let token = &x[t * cols..(t + 1) * cols];
-                let terms = row.iter().zip(token).map(|(w, v)| to_half(w) * to_half(v));
-                let (want, magnitude) =
-                    terms.fold((0.0, 0.0), |(s, m), term| (s + term, m + term.abs()));
-                let got = f64::from(got[t * rows + r]);
-                assert!(
-                    (got - want).abs() <= roundings * magnitude,
-                    "{kind:?} {t}, {r}: {got} against {want}"
-                );
+    for (gpu, from) in decoding() {
+        let mut rng = StdRng::seed_from_u64(15);
+        let (rows, cols, tokens) = (130, 256, from + 6);
+        let to_half = |v: &f32| f64::from(f16::from_f32(*v).to_f32());
+        let roundings = f64::from(u32::try_from(cols + 2).unwrap()) * f64::from(f32::EPSILON);
+        for kind in [
+            GgmlType::Q4_K,
+            GgmlType::Q5_K,
+            GgmlType::Q6_K,
+            GgmlType::Q8_0,
+        ] {
+            let bytes = drawn(kind, rows, cols, &mut rng);
+            let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
+            let x: Vec<f32> = (0..tokens * cols)
+                .map(|_| rng.random_range(-1.0..1.0))
+                .collect();
+            let got = on_gpu(gpu, &matrix, &x);
+            let mut row = vec![0.0; cols];
+            for r in 0..rows {
+                matrix.row(r, &mut row);
+                // Every 16th token, and those of the last tile.
+                for t in (0..tokens).filter(|t| t % 16 == 0 || *t >= from) {
+                    let token = &x[t * cols..(t + 1) * cols];
+                    let terms = row.iter().zip(token).map(|(w, v)| to_half(w) * to_half(v));
+                    let (want, magnitude) =
+                        terms.fold((0.0, 0.0), |(s, m), term| (s + term, m + term.abs()));
+                    let got = f64::from(got[t * rows + r]);
+                    assert!(
+                        (got - want).abs() <= roundings * magnitude,
+                        "{kind:?} {t}, {r}: {got} against {want}"
+                    );
+                }
             }
         }
     }
@@ -1084,44 +1097,48 @@ fn many_tokens_multiply_the_matrix_decoded_to_f16() {
 /// bit where the matrix multiplies them in f16.
 #[test]
 fn tokens_given_in_f16_multiply_as_their_floats() {
-    let mut rng = StdRng::seed_from_u64(16);
-    let (rows, cols, tokens) = (130, 256, decoded_from() + 6);
-    let bytes = drawn(GgmlType::Q8_0, rows, cols, &mut rng);
-    let matrix = Matrix::new(GgmlType::Q8_0, &[cols as u64, rows as u64], &bytes).unwrap();
-    let weights = GPU.matrix(&matrix).unwrap();
-    let x: Vec<f32> = (0..tokens * cols)
-        .map(|_| rng.random_range(-1.0..1.0))
-        .collect();
-    let floats = GPU.upload(&x).unwrap();
-    let halves: Vec<f16> = x.iter().map(|&v| f16::from_f32(v)).collect();
-    let halves = GPU.upload(&halves).unwrap();
-    let products = |x: Tokens| {
-        let mut out = GPU.zeros(tokens * rows).unwrap();
-        weights.apply(&GPU, x, &mut out).unwrap();
-        let out = GPU.download(&out).unwrap();
-        out.into_iter().map(f32::to_bits).collect::<Vec<_>>()
-    };
-    let want = products(Tokens::Floats(&floats));
-    assert_eq!(products(Tokens::Halves(&halves)), want);
-    assert_eq!(products(Tokens::Both(&floats, &halves)), want);
+    for (gpu, from) in decoding() {
+        let mut rng = StdRng::seed_from_u64(16);
+        let (rows, cols, tokens) = (130, 256, from + 6);
+        let bytes = drawn(GgmlType::Q8_0, rows, cols, &mut rng);
+        let matrix = Matrix::new(GgmlType::Q8_0, &[cols as u64, rows as u64], &bytes).unwrap();
+        let weights = gpu.matrix(&matrix).unwrap();
+        let x: Vec<f32> = (0..tokens * cols)
+            .map(|_| rng.random_range(-1.0..1.0))
+            .collect();
+        let floats = gpu.upload(&x).unwrap();
+        let halves: Vec<f16> = x.iter().map(|&v| f16::from_f32(v)).collect();
+        let halves = gpu.upload(&halves).unwrap();
+        let products = |x: Tokens| {
+            let mut out = gpu.zeros(tokens * rows).unwrap();
+            weights.apply(gpu, x, &mut out).unwrap();
+            let out = gpu.download(&out).unwrap();
+            out.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+        };
+        let want = products(Tokens::Floats(&floats));
+        assert_eq!(products(Tokens::Halves(&halves)), want);
+        assert_eq!(products(Tokens::Both(&floats, &halves)), want);
+    }
 }
 
 /// Tokens halve to the nearest f16, ties to even, past a whole block of the conversion's threads.
 #[test]
 fn tokens_halve_to_the_nearest_f16() {
-    let mut rng = StdRng::seed_from_u64(14);
-    let x: Vec<f32> = (0..2053)
-        .map(|_| rng.random_range(-1.0..1.0) * 2.0_f32.powi(rng.random_range(-20..16)))
-        .collect();
-    let input = GPU.upload(&x).unwrap();
-    let TokenRows::Half(half) = GPU
-        .token_rows(&input.slice(..), 1, x.len(), Form::Half)
-        .unwrap()
-    else {
-        panic!("rows in f16");
-    };
-    let want: Vec<f16> = x.iter().map(|&v| f16::from_f32(v)).collect();
-    assert_eq!(GPU.download(&half).unwrap(), want);
+    for gpu in in_turn() {
+        let mut rng = StdRng::seed_from_u64(14);
+        let x: Vec<f32> = (0..2053)
+            .map(|_| rng.random_range(-1.0..1.0) * 2.0_f32.powi(rng.random_range(-20..16)))
+            .collect();
+        let input = gpu.upload(&x).unwrap();
+        let TokenRows::Half(half) = gpu
+            .token_rows(&input.slice(..), 1, x.len(), Form::Half)
+            .unwrap()
+        else {
+            panic!("rows in f16");
+        };
+        let want: Vec<f16> = x.iter().map(|&v| f16::from_f32(v)).collect();
+        assert_eq!(gpu.download(&half).unwrap(), want);
+    }
 }
 
 /// On each architecture, matrices of floats give the decoded rows' dot products for enough
@@ -1243,143 +1260,153 @@ fn grouped_products_are_each_matrixs_own(gpu: &Gpu, rng: &mut StdRng) {
 /// when copied alone, one at a time and grouped.
 #[test]
 fn matrices_copied_in_spans_multiply_as_copied_alone() {
-    let mut rng = StdRng::seed_from_u64(5);
-    let (rows, cols) = (130, 256);
-    let kinds = [
-        GgmlType::IQ2_XXS,
-        GgmlType::Q6_K,
-        GgmlType::IQ1_M,
-        GgmlType::Q8_0,
-        GgmlType::IQ1_S,
-    ];
-    let (mut span, mut places) = (Vec::new(), Vec::new());
-    for &kind in &kinds {
-        // The bytes of a matrix the copy has no use for, up to where the next matrix may start.
-        span.extend(drawn(GgmlType::Q8_0, 2, 32, &mut rng));
-        span.resize(span.len().next_multiple_of(MATRIX_ALIGN), 0);
-        let bytes = drawn(kind, rows, cols, &mut rng);
-        places.push(span.len()..span.len() + bytes.len());
-        span.extend(bytes);
-    }
-    let matrices: Vec<Matrix> = (kinds.iter().zip(&places))
-        .map(|(&kind, at)| {
-            Matrix::new(kind, &[cols as u64, rows as u64], &span[at.clone()]).unwrap()
-        })
-        .collect();
-    // Two spans, the second starting in the bytes before the third matrix.
-    let split = places[1].end.next_multiple_of(MATRIX_ALIGN);
-    let spans = [&span[..split], &span[split..]];
-    let mut memory = CopyMemory::new(&GPU, span.len() + spans.len() * SPAN_ALIGN).unwrap();
-    // SAFETY: `span` outlives the copy.
-    let copies = unsafe { GPU.copy_within(&spans, &matrices, &mut memory) }.unwrap();
-    let alone: Vec<GpuMatrix> = matrices.iter().map(|m| GPU.matrix(m).unwrap()).collect();
-    for ((copy, alone), matrix) in copies.iter().zip(&alone).zip(&matrices) {
-        let held = GPU.stream.clone_dtoh(&copy.bytes()).unwrap();
-        assert_eq!(held, matrix.bytes(), "{:?}", matrix.kind());
-        for tokens in [1, 33] {
-            let x = GPU.upload(&vec![0.5_f32; tokens * cols]).unwrap();
-            let products = |weights: &GpuMatrix| {
-                let mut out = GPU.zeros(tokens * rows).unwrap();
-                weights.apply(&GPU, &x, &mut out).unwrap();
-                GPU.download(&out).unwrap()
-            };
-            assert_eq!(products(copy), products(alone), "{:?}", matrix.kind());
+    for gpu in in_turn() {
+        let mut rng = StdRng::seed_from_u64(5);
+        let (rows, cols) = (130, 256);
+        let kinds = [
+            GgmlType::IQ2_XXS,
+            GgmlType::Q6_K,
+            GgmlType::IQ1_M,
+            GgmlType::Q8_0,
+            GgmlType::IQ1_S,
+        ];
+        let (mut span, mut places) = (Vec::new(), Vec::new());
+        for &kind in &kinds {
+            // The bytes of a matrix the copy has no use for, up to where the next matrix may start.
+            span.extend(drawn(GgmlType::Q8_0, 2, 32, &mut rng));
+            span.resize(span.len().next_multiple_of(MATRIX_ALIGN), 0);
+            let bytes = drawn(kind, rows, cols, &mut rng);
+            places.push(span.len()..span.len() + bytes.len());
+            span.extend(bytes);
         }
+        let matrices: Vec<Matrix> = (kinds.iter().zip(&places))
+            .map(|(&kind, at)| {
+                Matrix::new(kind, &[cols as u64, rows as u64], &span[at.clone()]).unwrap()
+            })
+            .collect();
+        // Two spans, the second starting in the bytes before the third matrix.
+        let split = places[1].end.next_multiple_of(MATRIX_ALIGN);
+        let spans = [&span[..split], &span[split..]];
+        let mut memory = CopyMemory::new(gpu, span.len() + spans.len() * SPAN_ALIGN).unwrap();
+        // SAFETY: `span` outlives the copy.
+        let copies = unsafe { gpu.copy_within(&spans, &matrices, &mut memory) }.unwrap();
+        let alone: Vec<GpuMatrix> = matrices.iter().map(|m| gpu.matrix(m).unwrap()).collect();
+        for ((copy, alone), matrix) in copies.iter().zip(&alone).zip(&matrices) {
+            let held = gpu.stream.clone_dtoh(&copy.bytes()).unwrap();
+            assert_eq!(held, matrix.bytes(), "{:?}", matrix.kind());
+            for tokens in [1, 33] {
+                let x = gpu.upload(&vec![0.5_f32; tokens * cols]).unwrap();
+                let products = |weights: &GpuMatrix| {
+                    let mut out = gpu.zeros(tokens * rows).unwrap();
+                    weights.apply(gpu, &x, &mut out).unwrap();
+                    gpu.download(&out).unwrap()
+                };
+                assert_eq!(products(copy), products(alone), "{:?}", matrix.kind());
+            }
+        }
+        let tokens = 42;
+        let x: Vec<f32> = (0..tokens * cols)
+            .map(|_| rng.random_range(-1.0..1.0))
+            .collect();
+        let rounded = gpu.rounded_to_int8(&gpu.upload(&x).unwrap(), cols).unwrap();
+        let spans = [(0, 3), (3, 1), (4, 33), (37, 3), (40, 2)];
+        let grouped = |matrices: &[GpuMatrix]| {
+            let mut out = gpu.zeros(tokens * rows).unwrap();
+            gpu.grouped_products(
+                &matrices.iter().collect::<Vec<_>>(),
+                &spans,
+                &rounded,
+                None,
+                &mut out,
+            )
+            .unwrap();
+            gpu.download(&out).unwrap()
+        };
+        assert_eq!(grouped(&copies), grouped(&alone));
     }
-    let tokens = 42;
-    let x: Vec<f32> = (0..tokens * cols)
-        .map(|_| rng.random_range(-1.0..1.0))
-        .collect();
-    let rounded = GPU.rounded_to_int8(&GPU.upload(&x).unwrap(), cols).unwrap();
-    let spans = [(0, 3), (3, 1), (4, 33), (37, 3), (40, 2)];
-    let grouped = |matrices: &[GpuMatrix]| {
-        let mut out = GPU.zeros(tokens * rows).unwrap();
-        GPU.grouped_products(
-            &matrices.iter().collect::<Vec<_>>(),
-            &spans,
-            &rounded,
-            None,
-            &mut out,
-        )
-        .unwrap();
-        GPU.download(&out).unwrap()
-    };
-    assert_eq!(grouped(&copies), grouped(&alone));
 }
 
 /// A copy never writes over memory whose matrices still live, and takes it again once they are
 /// gone.
 #[test]
 fn copies_take_their_memory_again_once_its_matrices_are_gone() {
-    let mut rng = StdRng::seed_from_u64(6);
-    let [a, b, c] = [(); 3].map(|()| drawn(GgmlType::Q8_0, 4, 256, &mut rng));
-    let mut memory = CopyMemory::new(&GPU, a.len()).unwrap();
-    let mut copy = |bytes: &[u8]| {
-        let matrix = Matrix::new(GgmlType::Q8_0, &[256, 4], bytes).unwrap();
-        // SAFETY: the bytes outlive the copy.
-        unsafe { GPU.copy_within(&[bytes], &[matrix], &mut memory) }
-            .unwrap()
-            .remove(0)
-    };
-    let held = |copy: &GpuMatrix| GPU.stream.clone_dtoh(&copy.bytes()).unwrap();
-    let (first, second) = (copy(&a), copy(&b));
-    assert_eq!((held(&first), held(&second)), (a, b));
-    let taken = Arc::as_ptr(&second.memory);
-    drop((first, second));
-    let third = copy(&c);
-    assert_eq!(held(&third), c);
-    assert!(
-        ptr::eq(Arc::as_ptr(&third.memory), taken),
-        "the memory taken again"
-    );
+    for gpu in in_turn() {
+        let mut rng = StdRng::seed_from_u64(6);
+        let [a, b, c] = [(); 3].map(|()| drawn(GgmlType::Q8_0, 4, 256, &mut rng));
+        let mut memory = CopyMemory::new(gpu, a.len()).unwrap();
+        let mut copy = |bytes: &[u8]| {
+            let matrix = Matrix::new(GgmlType::Q8_0, &[256, 4], bytes).unwrap();
+            // SAFETY: the bytes outlive the copy.
+            unsafe { gpu.copy_within(&[bytes], &[matrix], &mut memory) }
+                .unwrap()
+                .remove(0)
+        };
+        let held = |copy: &GpuMatrix| gpu.stream.clone_dtoh(&copy.bytes()).unwrap();
+        let (first, second) = (copy(&a), copy(&b));
+        assert_eq!((held(&first), held(&second)), (a, b));
+        let taken = Arc::as_ptr(&second.memory);
+        drop((first, second));
+        let third = copy(&c);
+        assert_eq!(held(&third), c);
+        assert!(
+            ptr::eq(Arc::as_ptr(&third.memory), taken),
+            "the memory taken again"
+        );
+    }
 }
 
 /// Parts copied into matrices that share their GPU memory land each at its place in its matrix.
 #[test]
 fn parts_fill_matrices_that_share_their_memory() {
-    let mut rng = StdRng::seed_from_u64(14);
-    let (rows, cols) = (4, 256);
-    let [a, b] = [(); 2].map(|()| drawn(GgmlType::Q8_0, rows, cols, &mut rng));
-    let zeros = vec![0_u8; 2 * a.len()];
-    let matrices = [&zeros[..a.len()], &zeros[a.len()..]]
-        .map(|bytes| Matrix::new(GgmlType::Q8_0, &[cols as u64, rows as u64], bytes).unwrap());
-    let mut memory = CopyMemory::new(&GPU, zeros.len() + SPAN_ALIGN).unwrap();
-    // SAFETY: `zeros` outlives the copy, done below.
-    let copies = unsafe { GPU.copy_within(&[&zeros], &matrices, &mut memory) }.unwrap();
-    GPU.synchronize().unwrap();
-    let [mut first, mut second]: [GpuMatrix; 2] = copies.try_into().unwrap();
-    let half = a.len() / 2;
-    for (copy, bytes) in [(&mut first, &a), (&mut second, &b)] {
-        for at in [half, 0] {
-            // SAFETY: `bytes` outlive the copy, done below.
-            unsafe { GPU.copy_part(&bytes[at..at + half], copy, at) }.unwrap();
+    for gpu in in_turn() {
+        let mut rng = StdRng::seed_from_u64(14);
+        let (rows, cols) = (4, 256);
+        let [a, b] = [(); 2].map(|()| drawn(GgmlType::Q8_0, rows, cols, &mut rng));
+        let zeros = vec![0_u8; 2 * a.len()];
+        let matrices = [&zeros[..a.len()], &zeros[a.len()..]]
+            .map(|bytes| Matrix::new(GgmlType::Q8_0, &[cols as u64, rows as u64], bytes).unwrap());
+        let mut memory = CopyMemory::new(gpu, zeros.len() + SPAN_ALIGN).unwrap();
+        // SAFETY: `zeros` outlives the copy, done below.
+        let copies = unsafe { gpu.copy_within(&[&zeros], &matrices, &mut memory) }.unwrap();
+        gpu.synchronize().unwrap();
+        let [mut first, mut second]: [GpuMatrix; 2] = copies.try_into().unwrap();
+        let half = a.len() / 2;
+        for (copy, bytes) in [(&mut first, &a), (&mut second, &b)] {
+            for at in [half, 0] {
+                // SAFETY: `bytes` outlive the copy, done below.
+                unsafe { gpu.copy_part(&bytes[at..at + half], copy, at) }.unwrap();
+            }
         }
+        gpu.synchronize().unwrap();
+        let held = |copy: &GpuMatrix| gpu.stream.clone_dtoh(&copy.bytes()).unwrap();
+        assert_eq!((held(&first), held(&second)), (a, b));
     }
-    GPU.synchronize().unwrap();
-    let held = |copy: &GpuMatrix| GPU.stream.clone_dtoh(&copy.bytes()).unwrap();
-    assert_eq!((held(&first), held(&second)), (a, b));
 }
 
 /// An upload of many pieces comes back whole, each piece in its place.
 #[test]
 fn uploads_of_many_pieces_come_back_whole() {
-    let piece = INLINE_PIECE / size_of::<u32>();
-    for len in [piece - 1, piece, piece + 1, 3 * piece + 7] {
-        let values: Vec<u32> = (0..u32::try_from(len).unwrap()).collect();
-        let back = GPU.download(&GPU.upload(&values).unwrap()).unwrap();
-        assert!(back == values, "{len} values");
+    for gpu in in_turn() {
+        let piece = INLINE_PIECE / size_of::<u32>();
+        for len in [piece - 1, piece, piece + 1, 3 * piece + 7] {
+            let values: Vec<u32> = (0..u32::try_from(len).unwrap()).collect();
+            let back = gpu.download(&gpu.upload(&values).unwrap()).unwrap();
+            assert!(back == values, "{len} values");
+        }
     }
 }
 
 /// Memory stays page-locked for the GPUs while its lock lives, and is let go when it drops.
 #[test]
 fn memory_is_locked_while_its_lock_lives() {
-    let mut bytes = vec![7_u8; 3 * 4096 + 5];
-    assert!(!GPU.is_locked(&bytes));
-    let lock = GPU.lock(&mut bytes).unwrap();
-    assert!(GPU.is_locked(&bytes) && GPU.is_locked(&bytes[4096..]));
-    drop(lock);
-    assert!(!GPU.is_locked(&bytes));
+    for gpu in in_turn() {
+        let mut bytes = vec![7_u8; 3 * 4096 + 5];
+        assert!(!gpu.is_locked(&bytes));
+        let lock = gpu.lock(&mut bytes).unwrap();
+        assert!(gpu.is_locked(&bytes) && gpu.is_locked(&bytes[4096..]));
+        drop(lock);
+        assert!(!gpu.is_locked(&bytes));
+    }
 }
 
 /// Two BF16 matrices of the same shape, drawn from `seed`.
@@ -1394,175 +1421,191 @@ fn two_matrices(seed: u64) -> ([u64; 2], [Vec<u8>; 2]) {
 /// it sees the model's weights, reads as it was; memory the GPUs have not locked is refused.
 #[test]
 fn a_matrix_copied_back_from_the_gpu_reads_as_it_was() {
-    let (dims, [sent, held]) = two_matrices(11);
-    let on_gpu = GPU
-        .matrix(&Matrix::new(GgmlType::BF16, &dims, &sent).unwrap())
-        .unwrap();
-    let mut region = Region::new(&[Matrix::new(GgmlType::BF16, &dims, &held).unwrap()]).unwrap();
-    region.bytes_mut().copy_from_slice(&held);
-    let locked = GPU.lock(region.bytes_mut()).unwrap();
-    let resident = region.seal(Some(locked)).unwrap().remove(0);
-    // SAFETY: nothing reads the resident's bytes until the GPU is done.
-    unsafe { GPU.copy_back(&on_gpu, resident.matrix().bytes()) }.unwrap();
-    GPU.synchronize().unwrap();
-    assert_eq!(resident.matrix().bytes(), sent.as_slice());
-    let unlocked = vec![0_u8; sent.len()];
-    // SAFETY: nothing reads `unlocked` until the GPU is done.
-    let refused = unsafe { GPU.copy_back(&on_gpu, &unlocked) };
-    assert!(matches!(refused, Err(GpuError::Unlocked)), "{refused:?}");
-    GPU.synchronize().unwrap();
-    assert!(unlocked.iter().all(|&byte| byte == 0));
+    for gpu in in_turn() {
+        let (dims, [sent, held]) = two_matrices(11);
+        let on_gpu = gpu
+            .matrix(&Matrix::new(GgmlType::BF16, &dims, &sent).unwrap())
+            .unwrap();
+        let mut region =
+            Region::new(&[Matrix::new(GgmlType::BF16, &dims, &held).unwrap()]).unwrap();
+        region.bytes_mut().copy_from_slice(&held);
+        let locked = gpu.lock(region.bytes_mut()).unwrap();
+        let resident = region.seal(Some(locked)).unwrap().remove(0);
+        // SAFETY: nothing reads the resident's bytes until the gpu is done.
+        unsafe { gpu.copy_back(&on_gpu, resident.matrix().bytes()) }.unwrap();
+        gpu.synchronize().unwrap();
+        assert_eq!(resident.matrix().bytes(), sent.as_slice());
+        let unlocked = vec![0_u8; sent.len()];
+        // SAFETY: nothing reads `unlocked` until the gpu is done.
+        let refused = unsafe { gpu.copy_back(&on_gpu, &unlocked) };
+        assert!(matches!(refused, Err(GpuError::Unlocked)), "{refused:?}");
+        gpu.synchronize().unwrap();
+        assert!(unlocked.iter().all(|&byte| byte == 0));
+    }
 }
 
 /// A matrix of several stages arrives whole: each stage at its place, none overwritten while the
 /// GPU copies it.
 #[test]
 fn matrices_of_many_stages_copy_whole() {
-    // A period that divides no stage, so a stage in the wrong place shows.
-    let period: Vec<u8> = (0..1_000_003)
-        .map(|i| u8::try_from(i % 251).unwrap())
-        .collect();
-    let (cols, row) = (32 * 1024, 34 * 1024);
-    let rows = (5 * STAGE / 2).div_ceil(row);
-    let bytes = period.repeat((rows * row).div_ceil(period.len()))[..rows * row].to_vec();
-    let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
-    let matrix = Matrix::new(GgmlType::Q8_0, &dims, &bytes).unwrap();
-    let copy = GPU.matrix(&matrix).unwrap();
-    let got = GPU.stream.clone_dtoh(&copy.bytes()).unwrap();
-    let wrong = (got.chunks(STAGE).zip(bytes.chunks(STAGE))).position(|(got, want)| got != want);
-    assert_eq!(
-        (got.len(), wrong),
-        (bytes.len(), None),
-        "the stage that differs"
-    );
+    for gpu in in_turn() {
+        // A period that divides no stage, so a stage in the wrong place shows.
+        let period: Vec<u8> = (0..1_000_003)
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        let (cols, row) = (32 * 1024, 34 * 1024);
+        let rows = (5 * STAGE / 2).div_ceil(row);
+        let bytes = period.repeat((rows * row).div_ceil(period.len()))[..rows * row].to_vec();
+        let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
+        let matrix = Matrix::new(GgmlType::Q8_0, &dims, &bytes).unwrap();
+        let copy = gpu.matrix(&matrix).unwrap();
+        let got = gpu.stream.clone_dtoh(&copy.bytes()).unwrap();
+        let wrong =
+            (got.chunks(STAGE).zip(bytes.chunks(STAGE))).position(|(got, want)| got != want);
+        assert_eq!(
+            (got.len(), wrong),
+            (bytes.len(), None),
+            "the stage that differs"
+        );
+    }
 }
 
 /// Parts copied out of pinned memory, in any order, make up the matrix on the GPU.
 #[test]
 fn parts_copied_from_pinned_memory_make_up_the_matrix() {
-    let tiny = Reference::open("tiny.gguf");
-    let matrix = tiny.matrix("output.weight");
-    let bytes = matrix.bytes();
-    let mut pinned = GPU.pinned(bytes.len()).unwrap();
-    let staged = pinned.bytes().unwrap();
-    assert!(
-        staged.iter().all(|&byte| byte == 0),
-        "pinned memory starts zeroed"
-    );
-    staged.copy_from_slice(bytes);
-    let mut copy = GPU.reserve(&matrix).unwrap();
-    let third = bytes.len() / 3;
-    for part in [third..bytes.len(), 0..third] {
-        // SAFETY: the pinned bytes stay as they are until the GPU synchronizes below.
-        unsafe { GPU.copy_part(&staged[part.clone()], &mut copy, part.start) }.unwrap();
+    for gpu in in_turn() {
+        let tiny = Reference::open("tiny.gguf");
+        let matrix = tiny.matrix("output.weight");
+        let bytes = matrix.bytes();
+        let mut pinned = gpu.pinned(bytes.len()).unwrap();
+        let staged = pinned.bytes().unwrap();
+        assert!(
+            staged.iter().all(|&byte| byte == 0),
+            "pinned memory starts zeroed"
+        );
+        staged.copy_from_slice(bytes);
+        let mut copy = gpu.reserve(&matrix).unwrap();
+        let third = bytes.len() / 3;
+        for part in [third..bytes.len(), 0..third] {
+            // SAFETY: the pinned bytes stay as they are until the gpu synchronizes below.
+            unsafe { gpu.copy_part(&staged[part.clone()], &mut copy, part.start) }.unwrap();
+        }
+        gpu.synchronize().unwrap();
+        let got = gpu.stream.clone_dtoh(&copy.bytes()).unwrap();
+        assert_eq!(got.as_slice(), bytes);
     }
-    GPU.synchronize().unwrap();
-    let got = GPU.stream.clone_dtoh(&copy.bytes()).unwrap();
-    assert_eq!(got.as_slice(), bytes);
 }
 
 /// Spans fall on the host's clock: in the order the stream ran them, each between the host queuing
 /// it and seeing it done, and lasting as long as the GPU took.
 #[test]
 fn spans_fall_on_the_hosts_clock() {
-    const BYTES: usize = 64 << 20;
-    // Faster than any GPU's memory, so no span of `BYTES` written can be shorter.
-    const FASTEST: usize = 10_000;
-    let gpu = &*GPU;
-    let mut buffer = gpu.zeros(BYTES / size_of::<f32>()).unwrap();
-    let mut timing = Timing::default();
-    let mut host = Vec::new();
-    for name in [c"first", c"second"] {
-        let zeroed = || Ok(gpu.stream.memset_zeros(&mut *buffer)?);
-        let called = monotonic_ns();
-        timing.time(&gpu.stream, name, BYTES, zeroed).unwrap();
-        let queued = monotonic_ns();
-        gpu.stream.synchronize().unwrap();
-        host.push((called, queued, monotonic_ns()));
-        thread::sleep(Duration::from_millis(10));
+    for gpu in in_turn() {
+        const BYTES: usize = 64 << 20;
+        // Faster than any gpu's memory, so no span of `BYTES` written can be shorter.
+        const FASTEST: usize = 10_000;
+        let mut buffer = gpu.zeros(BYTES / size_of::<f32>()).unwrap();
+        let mut timing = Timing::default();
+        let mut host = Vec::new();
+        for name in [c"first", c"second"] {
+            let zeroed = || Ok(gpu.stream.memset_zeros(&mut *buffer)?);
+            let called = monotonic_ns();
+            timing.time(&gpu.stream, name, BYTES, zeroed).unwrap();
+            let queued = monotonic_ns();
+            gpu.stream.synchronize().unwrap();
+            host.push((called, queued, monotonic_ns()));
+            thread::sleep(Duration::from_millis(10));
+        }
+        let spans = timing.spans().unwrap();
+        let names: Vec<_> = spans.iter().map(|span| span.name).collect();
+        assert_eq!(names, [c"first", c"second"]);
+        // The gpu reaches the anchor and the host then reads its clock within the first call, so spans
+        // are late by that call's time at most.
+        let late = host[0].1 - host[0].0;
+        for (span, (called, _, done)) in spans.iter().zip(&host) {
+            assert_eq!(span.bytes, BYTES);
+            let shortest = u64::try_from(BYTES / FASTEST).unwrap();
+            assert!(span.end - span.start >= shortest, "{span:?} too short");
+            assert!(
+                *called <= span.start && span.end <= done + late,
+                "{span:?} called at {called}, done by {done}, {late} late at most"
+            );
+        }
+        assert!(spans[0].end <= spans[1].start, "{spans:?}");
     }
-    let spans = timing.spans().unwrap();
-    let names: Vec<_> = spans.iter().map(|span| span.name).collect();
-    assert_eq!(names, [c"first", c"second"]);
-    // The GPU reaches the anchor and the host then reads its clock within the first call, so spans
-    // are late by that call's time at most.
-    let late = host[0].1 - host[0].0;
-    for (span, (called, _, done)) in spans.iter().zip(&host) {
-        assert_eq!(span.bytes, BYTES);
-        let shortest = u64::try_from(BYTES / FASTEST).unwrap();
-        assert!(span.end - span.start >= shortest, "{span:?} too short");
-        assert!(
-            *called <= span.start && span.end <= done + late,
-            "{span:?} called at {called}, done by {done}, {late} late at most"
-        );
-    }
-    assert!(spans[0].end <= spans[1].start, "{spans:?}");
 }
 
 #[test]
 fn spans_are_reported_once() {
-    let gpu = &*GPU;
-    let mut buffer = gpu.zeros(1).unwrap();
-    let mut timing = Timing::default();
-    assert!(timing.spans().unwrap().is_empty());
-    let zeroed = || Ok(gpu.stream.memset_zeros(&mut *buffer)?);
-    timing.time(&gpu.stream, c"zeroed", 4, zeroed).unwrap();
-    gpu.stream.synchronize().unwrap();
-    assert_eq!(timing.spans().unwrap().len(), 1);
-    assert!(
-        timing.anchor.is_none(),
-        "the next work is timed from an anchor of its own"
-    );
-    assert!(timing.spans().unwrap().is_empty());
+    for gpu in in_turn() {
+        let mut buffer = gpu.zeros(1).unwrap();
+        let mut timing = Timing::default();
+        assert!(timing.spans().unwrap().is_empty());
+        let zeroed = || Ok(gpu.stream.memset_zeros(&mut *buffer)?);
+        timing.time(&gpu.stream, c"zeroed", 4, zeroed).unwrap();
+        gpu.stream.synchronize().unwrap();
+        assert_eq!(timing.spans().unwrap().len(), 1);
+        assert!(
+            timing.anchor.is_none(),
+            "the next work is timed from an anchor of its own"
+        );
+        assert!(timing.spans().unwrap().is_empty());
+    }
 }
 
 /// A report takes the work the stream has done and leaves the rest, unfinished, to a later one.
 #[test]
 fn spans_wait_for_a_report_after_their_work() {
-    const BYTES: usize = 256 << 20;
-    // 2 GiB of writes, which keep the GPU busy for milliseconds after the host asks.
-    const TIMES: usize = 8;
-    let gpu = &*GPU;
-    // A stream of its own, so other tests' work waits for none of this.
-    let stream = gpu.stream.context().new_stream().unwrap();
-    let mut buffer = gpu.zeros(BYTES / size_of::<f32>()).unwrap();
-    let mut timing = Timing::default();
-    let zeroed = || Ok(stream.memset_zeros(&mut *buffer)?);
-    timing.time(&stream, c"done", BYTES, zeroed).unwrap();
-    stream.synchronize().unwrap();
-    let zeroed = || {
-        for _ in 0..TIMES {
-            stream.memset_zeros(&mut *buffer)?;
-        }
-        Ok(())
-    };
-    timing
-        .time(&stream, c"long", BYTES * TIMES, zeroed)
-        .unwrap();
-    let first = timing.spans().unwrap();
-    stream.synchronize().unwrap();
-    let names = |spans: Vec<super::Span>| spans.iter().map(|span| span.name).collect::<Vec<_>>();
-    assert_eq!(names(first), [c"done"]);
-    assert_eq!(names(timing.spans().unwrap()), [c"long"]);
+    for gpu in in_turn() {
+        const BYTES: usize = 256 << 20;
+        // 2 GiB of writes, which keep the gpu busy for milliseconds after the host asks.
+        const TIMES: usize = 8;
+        // A stream of its own, so other tests' work waits for none of this.
+        let stream = gpu.stream.context().new_stream().unwrap();
+        let mut buffer = gpu.zeros(BYTES / size_of::<f32>()).unwrap();
+        let mut timing = Timing::default();
+        let zeroed = || Ok(stream.memset_zeros(&mut *buffer)?);
+        timing.time(&stream, c"done", BYTES, zeroed).unwrap();
+        stream.synchronize().unwrap();
+        let zeroed = || {
+            for _ in 0..TIMES {
+                stream.memset_zeros(&mut *buffer)?;
+            }
+            Ok(())
+        };
+        timing
+            .time(&stream, c"long", BYTES * TIMES, zeroed)
+            .unwrap();
+        let first = timing.spans().unwrap();
+        stream.synchronize().unwrap();
+        let names =
+            |spans: Vec<super::Span>| spans.iter().map(|span| span.name).collect::<Vec<_>>();
+        assert_eq!(names(first), [c"done"]);
+        assert_eq!(names(timing.spans().unwrap()), [c"long"]);
+    }
 }
 
 /// What is free of a GPU's memory is some of all there is, and asking for it leaves the thread
 /// in the CUDA context of another GPU it was in, as its work there counts on.
 #[test]
 fn asking_for_memory_leaves_the_thread_in_its_context() {
-    let memory = GPU.memory().unwrap();
-    let some = Bytes(0) < memory.free && memory.free <= memory.total;
-    assert!(some, "{memory:?}");
-    assert_ne!(GPU.name().unwrap(), "");
-    let count = usize::try_from(result::device::get_count().unwrap()).unwrap();
-    let others = (0..count).map(Ordinal);
-    for ordinal in others.filter(|&ordinal| ordinal != GPU.ordinal()) {
-        let working = Gpu::new(ordinal).unwrap();
-        let context = working.stream.context();
-        context.bind_to_thread().unwrap();
-        GPU.memory().unwrap();
-        let current = result::ctx::get_current().unwrap();
-        assert_eq!(current, Some(context.cu_ctx()), "GPU {ordinal}");
+    for gpu in in_turn() {
+        let memory = gpu.memory().unwrap();
+        let some = Bytes(0) < memory.free && memory.free <= memory.total;
+        assert!(some, "{memory:?}");
+        assert_ne!(gpu.name().unwrap(), "");
+        let count = usize::try_from(result::device::get_count().unwrap()).unwrap();
+        for ordinal in (0..count)
+            .map(Ordinal)
+            .filter(|&ordinal| ordinal != gpu.ordinal())
+        {
+            let working = Gpu::new(ordinal).unwrap();
+            let context = working.stream.context();
+            context.bind_to_thread().unwrap();
+            gpu.memory().unwrap();
+            let current = result::ctx::get_current().unwrap();
+            assert_eq!(current, Some(context.cu_ctx()), "GPU {ordinal}");
+        }
     }
 }
 
@@ -1570,44 +1613,46 @@ fn asking_for_memory_leaves_the_thread_in_its_context() {
 /// are asked for.
 #[test]
 fn a_pass_takes_the_memory_it_freed_again() {
-    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
-    let at = |buffer: &Buffer<f32>| buffer.device_ptr(&gpu.stream).0;
-    // SAFETY: the test's work is on the work's queue alone.
-    let pass = unsafe { gpu.untracked() };
-    let ones = gpu.upload(&[1.0f32; 1000]).unwrap();
-    let freed = at(&ones);
-    drop(ones);
-    let zeros = gpu.zeros(1000).unwrap();
-    assert_eq!(at(&zeros), freed, "the memory freed");
-    assert!(gpu.download(&zeros).unwrap() == [0.0; 1000], "zeros");
-    drop(zeros);
-    drop(pass);
+    for gpu in own_of_each_architecture() {
+        let at = |buffer: &Buffer<f32>| buffer.device_ptr(&gpu.stream).0;
+        // SAFETY: the test's work is on the work's queue alone.
+        let pass = unsafe { gpu.untracked() };
+        let ones = gpu.upload(&[1.0f32; 1000]).unwrap();
+        let freed = at(&ones);
+        drop(ones);
+        let zeros = gpu.zeros(1000).unwrap();
+        assert_eq!(at(&zeros), freed, "the memory freed");
+        assert!(gpu.download(&zeros).unwrap() == [0.0; 1000], "zeros");
+        drop(zeros);
+        drop(pass);
+    }
 }
 
 /// Memory a pass frees stays for the next pass, and is freed once a pass goes without it or a pass
 /// of many tokens comes.
 #[test]
 fn spare_memory_lasts_a_pass_unused() {
-    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
-    let spare = || gpu.spare.lock().unwrap().bytes();
-    let pass = |free: bool| {
-        // SAFETY: the test's work is on the work's queue alone.
-        let _pass = unsafe { gpu.untracked() };
-        if free {
-            drop(gpu.zeros(1000).unwrap());
-        }
-    };
-    drop(gpu.zeros(1000).unwrap());
-    assert_eq!(spare(), Bytes(0), "kept only in passes");
-    pass(true);
-    assert_eq!(spare(), Bytes(4000), "kept for the next pass");
-    pass(false);
-    assert_eq!(spare(), Bytes(4000), "kept through a pass");
-    pass(false);
-    assert_eq!(spare(), Bytes(0), "freed after a pass without it");
-    pass(true);
-    gpu.free_spare();
-    assert_eq!(spare(), Bytes(0), "freed for many tokens");
+    for gpu in own_of_each_architecture() {
+        let spare = || gpu.spare.lock().unwrap().bytes();
+        let pass = |free: bool| {
+            // SAFETY: the test's work is on the work's queue alone.
+            let _pass = unsafe { gpu.untracked() };
+            if free {
+                drop(gpu.zeros(1000).unwrap());
+            }
+        };
+        drop(gpu.zeros(1000).unwrap());
+        assert_eq!(spare(), Bytes(0), "kept only in passes");
+        pass(true);
+        assert_eq!(spare(), Bytes(4000), "kept for the next pass");
+        pass(false);
+        assert_eq!(spare(), Bytes(4000), "kept through a pass");
+        pass(false);
+        assert_eq!(spare(), Bytes(0), "freed after a pass without it");
+        pass(true);
+        gpu.free_spare();
+        assert_eq!(spare(), Bytes(0), "freed for many tokens");
+    }
 }
 
 /// Values copied while the GPU's queues go unsynced reach work that reads them at once, though the
@@ -1615,78 +1660,87 @@ fn spare_memory_lasts_a_pass_unused() {
 #[test]
 fn untracked_copies_reach_the_work_that_reads_them() {
     const BYTES: usize = 256 << 20;
-    // A GPU of its own, as the other tests' GPU keeps its queues synced.
-    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
-    let mut busy = gpu.copies.alloc_zeros::<u8>(BYTES).unwrap();
-    let values: Vec<f32> = (0..=u16::MAX).map(f32::from).collect();
-    // SAFETY: the values copied are the only ones read on the other queue.
-    let untracked = unsafe { gpu.untracked() };
-    for _ in 0..8 {
-        gpu.copies.memset_zeros(&mut busy).unwrap();
+    // A gpu of its own, as the other tests' gpu keeps its queues synced.
+    for gpu in own_of_each_architecture() {
+        let mut busy = gpu.copies.alloc_zeros::<u8>(BYTES).unwrap();
+        let values: Vec<f32> = (0..=u16::MAX).map(f32::from).collect();
+        // SAFETY: the values copied are the only ones read on the other queue.
+        let untracked = unsafe { gpu.untracked() };
+        for _ in 0..8 {
+            gpu.copies.memset_zeros(&mut busy).unwrap();
+        }
+        let copy = (gpu.copy_filled(values.len(), |to| to.copy_from_slice(&values))).unwrap();
+        let got = gpu.stream.clone_dtoh(&*copy).unwrap();
+        drop(untracked);
+        assert!(gpu.stream.context().is_event_tracking(), "synced again");
+        assert!(got == values, "the values as filled");
     }
-    let copy = (gpu.copy_filled(values.len(), |to| to.copy_from_slice(&values))).unwrap();
-    let got = gpu.stream.clone_dtoh(&*copy).unwrap();
-    drop(untracked);
-    assert!(gpu.stream.context().is_event_tracking(), "synced again");
-    assert!(got == values, "the values as filled");
 }
 
 /// Queued downloads give the values the work before them wrote, of each type and length, in a run
 /// of downloads of more bytes and of fewer that reuse each other's memory.
 #[test]
 fn queued_downloads_give_the_values_before_them() {
-    for len in [1_u32, 100, 5000, 3] {
-        let values: Vec<u32> = (0..len).map(|v| v * 7 + len).collect();
-        let download = GPU.queue_download(&GPU.upload(&values).unwrap()).unwrap();
+    for gpu in in_turn() {
+        for len in [1_u32, 100, 5000, 3] {
+            let values: Vec<u32> = (0..len).map(|v| v * 7 + len).collect();
+            let download = gpu.queue_download(&gpu.upload(&values).unwrap()).unwrap();
+            assert_eq!(download.values().unwrap(), values);
+        }
+        let values: Vec<f32> = (0..1000_u16).map(f32::from).collect();
+        let mut on_gpu = gpu.upload(&values).unwrap();
+        let download = gpu.queue_download(&on_gpu).unwrap();
+        gpu.stream.memset_zeros(&mut *on_gpu).unwrap();
         assert_eq!(download.values().unwrap(), values);
     }
-    let values: Vec<f32> = (0..1000_u16).map(f32::from).collect();
-    let mut on_gpu = GPU.upload(&values).unwrap();
-    let download = GPU.queue_download(&on_gpu).unwrap();
-    GPU.stream.memset_zeros(&mut *on_gpu).unwrap();
-    assert_eq!(download.values().unwrap(), values);
 }
 
 /// Uploads filled in place each hold the values they were filled with, though each later one
 /// fills the same memory again, with more values and with fewer, the fewest going over in pieces.
 #[test]
 fn filled_uploads_hold_what_they_were_filled_with() {
-    let inline = INLINE_FILLED / size_of::<f32>();
-    let fills: Vec<Vec<f32>> = (0..5_u16)
-        .zip([inline + 1, 2 * inline, 10, inline, inline + 7])
-        .map(|(i, len)| {
-            (0..len)
-                .map(|j| f32::from(i) * 1e5 + f32::from(u16::try_from(j % 50_000).unwrap()))
-                .collect()
-        })
-        .collect();
-    let copies: Vec<Buffer<f32>> = (fills.iter())
-        .map(|values| (GPU.upload_filled(values.len(), |to| to.copy_from_slice(values))).unwrap())
-        .collect();
-    for (copy, values) in copies.iter().zip(&fills) {
-        assert_eq!(&GPU.download(copy).unwrap(), values);
+    for gpu in in_turn() {
+        let inline = INLINE_FILLED / size_of::<f32>();
+        let fills: Vec<Vec<f32>> = (0..5_u16)
+            .zip([inline + 1, 2 * inline, 10, inline, inline + 7])
+            .map(|(i, len)| {
+                (0..len)
+                    .map(|j| f32::from(i) * 1e5 + f32::from(u16::try_from(j % 50_000).unwrap()))
+                    .collect()
+            })
+            .collect();
+        let copies: Vec<Buffer<f32>> = (fills.iter())
+            .map(|values| {
+                (gpu.upload_filled(values.len(), |to| to.copy_from_slice(values))).unwrap()
+            })
+            .collect();
+        for (copy, values) in copies.iter().zip(&fills) {
+            assert_eq!(&gpu.download(copy).unwrap(), values);
+        }
     }
 }
 
 /// Memory lent to copies goes back to the GPU whole once the matrices copied into it are gone.
 #[test]
 fn lent_memory_goes_back_whole() {
-    let (dims, [bytes, _]) = two_matrices(13);
-    let matrix = Matrix::new(GgmlType::BF16, &dims, &bytes).unwrap();
-    let mut memory = CopyMemory::lent(&GPU, Bytes::mib(8)).unwrap();
-    let [all, unused] = pooled(GPU.lent.0).unwrap();
-    assert!(all - unused >= 8 << 20, "the memory is in use");
-    // SAFETY: `bytes` outlives the copy.
-    let copies = unsafe { GPU.copy_within(&[&bytes], &[matrix], &mut memory) }.unwrap();
-    assert_eq!(memory.size(), Bytes::mib(8));
-    drop(memory);
-    let held = GPU.stream.clone_dtoh(&copies[0].bytes()).unwrap();
-    assert_eq!(held, bytes);
-    GPU.take_back().unwrap();
-    assert!(pooled(GPU.lent.0).unwrap()[0] > 0, "a copy holds it");
-    drop(copies);
-    GPU.take_back().unwrap();
-    assert_eq!(pooled(GPU.lent.0).unwrap(), [0, 0]);
+    for gpu in in_turn() {
+        let (dims, [bytes, _]) = two_matrices(13);
+        let matrix = Matrix::new(GgmlType::BF16, &dims, &bytes).unwrap();
+        let mut memory = CopyMemory::lent(gpu, Bytes::mib(8)).unwrap();
+        let [all, unused] = pooled(gpu.lent.0).unwrap();
+        assert!(all - unused >= 8 << 20, "the memory is in use");
+        // SAFETY: `bytes` outlives the copy.
+        let copies = unsafe { gpu.copy_within(&[&bytes], &[matrix], &mut memory) }.unwrap();
+        assert_eq!(memory.size(), Bytes::mib(8));
+        drop(memory);
+        let held = gpu.stream.clone_dtoh(&copies[0].bytes()).unwrap();
+        assert_eq!(held, bytes);
+        gpu.take_back().unwrap();
+        assert!(pooled(gpu.lent.0).unwrap()[0] > 0, "a copy holds it");
+        drop(copies);
+        gpu.take_back().unwrap();
+        assert_eq!(pooled(gpu.lent.0).unwrap(), [0, 0]);
+    }
 }
 
 /// A mebibyte is 2^20 bytes and a gibibyte 2^30.
@@ -1697,8 +1751,8 @@ fn binary_units_count_bytes() {
 }
 
 /// The pool the memory of `values` comes from.
-fn pool_of(values: &CudaSlice<f32>) -> sys::CUmemoryPool {
-    let (at, _read) = values.device_ptr(&GPU.stream);
+fn pool_of(gpu: &'static Gpu, values: &CudaSlice<f32>) -> sys::CUmemoryPool {
+    let (at, _read) = values.device_ptr(&gpu.stream);
     let mut pool: sys::CUmemoryPool = ptr::null_mut();
     let attribute = CUpointer_attribute::CU_POINTER_ATTRIBUTE_MEMPOOL_HANDLE;
     // SAFETY: the driver writes the pool's handle to `pool`.
@@ -1711,11 +1765,13 @@ fn pool_of(values: &CudaSlice<f32>) -> sys::CUmemoryPool {
 /// Lasting buffers come zeroed from the GPU's pool for them, apart from the passes' buffers.
 #[test]
 fn lasting_buffers_come_zeroed_from_a_pool_of_their_own() {
-    let lasting = GPU.lasting_zeros(1000).unwrap();
-    assert_eq!(GPU.download(&lasting).unwrap(), vec![0.0; 1000]);
-    let passing = GPU.zeros(1000).unwrap();
-    assert_eq!(pool_of(&lasting), GPU.lasting.0);
-    assert_ne!(pool_of(&passing), GPU.lasting.0);
+    for gpu in in_turn() {
+        let lasting = gpu.lasting_zeros(1000).unwrap();
+        assert_eq!(gpu.download(&lasting).unwrap(), vec![0.0; 1000]);
+        let passing = gpu.zeros(1000).unwrap();
+        assert_eq!(pool_of(gpu, &lasting), gpu.lasting.0);
+        assert_ne!(pool_of(gpu, &passing), gpu.lasting.0);
+    }
 }
 
 /// The driver's answer to an allocation on a full GPU.

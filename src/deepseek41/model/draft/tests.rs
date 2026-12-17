@@ -6,7 +6,7 @@ use crate::deepseek41::model::Model;
 use crate::experts::PlaceId;
 use crate::experts::places::{Places, Settings};
 use crate::gguf::Value;
-use crate::gpu::{Bytes, Gpu, MATRIX_ALIGN};
+use crate::gpu::{Bytes, MATRIX_ALIGN, own_of_each_architecture};
 use crate::ops::sigmoid;
 use crate::payoff::Plan;
 use crate::tokens::{Position, TokenCount, TokenId};
@@ -104,28 +104,26 @@ fn stages_draft_what_the_reference_drafts() {
 /// its windows filled one position at a time or many at once.
 #[test]
 fn a_drafter_on_a_card_drafts_as_in_memory() {
-    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
     let (tiny_model, draft_model) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
     let (model, in_memory) = tiny(&tiny_model, &draft_model);
     let config = tiny_model.config();
-    let on_card = Drafter::load(draft_model.gguf(), &config, model.vocab(), Some(&gpu));
-    let on_card = on_card.unwrap();
-    let tokens = |drafts: &[Draft]| {
-        drafts
-            .iter()
-            .flat_map(|d| d.tokens.clone())
-            .collect::<Vec<_>>()
-    };
-    let logits = |drafts: &[Draft]| drafts.iter().flat_map(Draft::logits).collect::<Vec<_>>();
     // Eleven positions at once pass the window of four.
-    for prefilled in [0, 11] {
-        let want = drafts(&in_memory, &model, prefilled, WHOLE);
-        let got = drafts(&on_card, &model, prefilled, WHOLE);
-        assert_eq!(tokens(&got), tokens(&want));
-        assert_close(&logits(&got), &logits(&want), 4e-6, "logits");
-    }
-    for drafter in [&in_memory, &on_card] {
-        blocks_end_where_their_plan_stops_reading(drafter, &model);
+    let want = [0, 11].map(|prefilled| (prefilled, drafts(&in_memory, &model, prefilled, WHOLE)));
+    blocks_end_where_their_plan_stops_reading(&in_memory, &model);
+    for gpu in own_of_each_architecture() {
+        let on_card = Drafter::load(draft_model.gguf(), &config, model.vocab(), Some(&gpu));
+        let on_card = on_card.unwrap();
+        let tokens = |drafts: &[Draft]| {
+            let tokens = drafts.iter().flat_map(|d| d.tokens.clone());
+            tokens.collect::<Vec<_>>()
+        };
+        let logits = |drafts: &[Draft]| drafts.iter().flat_map(Draft::logits).collect::<Vec<_>>();
+        for (prefilled, want) in &want {
+            let got = drafts(&on_card, &model, *prefilled, WHOLE);
+            assert_eq!(tokens(&got), tokens(want));
+            assert_close(&logits(&got), &logits(want), 4e-6, "logits");
+        }
+        blocks_end_where_their_plan_stops_reading(&on_card, &model);
     }
 }
 
@@ -148,49 +146,52 @@ fn blocks_end_where_their_plan_stops_reading(drafter: &Drafter, model: &Model) {
 /// model in memory, its experts placed with the model's, some on the GPU and some in memory.
 #[test]
 fn a_drafter_beside_the_model_on_its_gpu_drafts_as_in_memory() {
-    let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
-    let (tiny_model, draft_model) = (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
-    let (alone, in_memory) = tiny(&tiny_model, &draft_model);
-    let config = tiny_model.config();
-    // Without a profile the GPU takes the last rows first, the stages' after the model's layers.
-    let expert = 3 * (config.dim * config.moe.hidden * 2).next_multiple_of(MATRIX_ALIGN);
-    for count in [8, 40] {
-        let settings = Settings {
-            card: Bytes(count * expert + expert / 2),
-            ..Settings::default()
-        };
-        let places = Places::new([&gpu], settings).unwrap();
-        let beside = Drafter::load_among(
-            draft_model.gguf(),
-            &config,
-            alone.vocab(),
-            None,
-            Arc::clone(&places),
-        );
-        let beside = beside.unwrap();
-        let pass = TokenCount(64);
-        let model = Model::load_among(tiny_model.gguf(), config.clone(), pass, places);
-        let model = model.unwrap();
-        let places = model.places().places();
-        let on_gpu = |row: &[PlaceId]| row.iter().filter(|place| place.0 == 0).count();
-        let held: Vec<usize> = places.iter().map(|row| on_gpu(row)).collect();
-        assert_eq!(held.iter().sum::<usize>(), count, "{held:?}");
-        assert_eq!(
-            held.last(),
-            places.last().map(Vec::len).as_ref(),
-            "{held:?}"
-        );
-        let want = drafts(&in_memory, &alone, 0, WHOLE);
-        let got = drafts(&beside, &model, 0, WHOLE);
-        let tokens = |drafts: &[Draft]| {
-            drafts
-                .iter()
-                .flat_map(|d| d.tokens.clone())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(tokens(&got), tokens(&want));
-        let logits = |drafts: &[Draft]| drafts.iter().flat_map(Draft::logits).collect::<Vec<_>>();
-        assert_close(&logits(&got), &logits(&want), 4e-6, "logits");
+    for gpu in own_of_each_architecture() {
+        let (tiny_model, draft_model) =
+            (Reference::open("tiny.gguf"), Reference::open("draft.gguf"));
+        let (alone, in_memory) = tiny(&tiny_model, &draft_model);
+        let config = tiny_model.config();
+        // Without a profile the GPU takes the last rows first, the stages' after the model's layers.
+        let expert = 3 * (config.dim * config.moe.hidden * 2).next_multiple_of(MATRIX_ALIGN);
+        for count in [8, 40] {
+            let settings = Settings {
+                card: Bytes(count * expert + expert / 2),
+                ..Settings::default()
+            };
+            let places = Places::new([&gpu], settings).unwrap();
+            let beside = Drafter::load_among(
+                draft_model.gguf(),
+                &config,
+                alone.vocab(),
+                None,
+                Arc::clone(&places),
+            );
+            let beside = beside.unwrap();
+            let pass = TokenCount(64);
+            let model = Model::load_among(tiny_model.gguf(), config.clone(), pass, places);
+            let model = model.unwrap();
+            let places = model.places().places();
+            let on_gpu = |row: &[PlaceId]| row.iter().filter(|place| place.0 == 0).count();
+            let held: Vec<usize> = places.iter().map(|row| on_gpu(row)).collect();
+            assert_eq!(held.iter().sum::<usize>(), count, "{held:?}");
+            assert_eq!(
+                held.last(),
+                places.last().map(Vec::len).as_ref(),
+                "{held:?}"
+            );
+            let want = drafts(&in_memory, &alone, 0, WHOLE);
+            let got = drafts(&beside, &model, 0, WHOLE);
+            let tokens = |drafts: &[Draft]| {
+                drafts
+                    .iter()
+                    .flat_map(|d| d.tokens.clone())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(tokens(&got), tokens(&want));
+            let logits =
+                |drafts: &[Draft]| drafts.iter().flat_map(Draft::logits).collect::<Vec<_>>();
+            assert_close(&logits(&got), &logits(&want), 4e-6, "logits");
+        }
     }
 }
 

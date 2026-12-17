@@ -1,7 +1,7 @@
 use super::{Match, Ngrams, Norm, RowKernels, Score, Squares};
 use crate::experts::activate;
 use crate::fixture::assert_close;
-use crate::gpu::{Architecture, architecture, each_architecture, int8_row_bytes};
+use crate::gpu::{Architecture, architecture, each_architecture, in_turn, int8_row_bytes};
 use crate::ops::{rms_norm, sigmoid};
 use crate::sampler::greedy;
 use crate::tokens::TokenId;
@@ -38,33 +38,34 @@ fn bits(values: &[f32]) -> Vec<u32> {
 /// more tokens than any before.
 #[test]
 fn ones_are_uploaded_for_the_longest_pass_alone() {
-    let gpu = &each_architecture()[0];
-    let kernels = RowKernels::new(gpu).unwrap();
-    let ones = |tokens: usize| {
-        let ones = kernels.ones(tokens).unwrap();
-        let got = gpu.download(&ones).unwrap();
+    for gpu in in_turn() {
+        let kernels = RowKernels::new(gpu).unwrap();
+        let ones = |tokens: usize| {
+            let ones = kernels.ones(tokens).unwrap();
+            let got = gpu.download(&ones).unwrap();
+            assert!(
+                got.len() >= tokens,
+                "{} ones for {tokens} tokens",
+                got.len()
+            );
+            assert_eq!(bits(&got[..tokens]), bits(&vec![1.0; tokens]));
+            ones
+        };
+        let one = ones(1);
         assert!(
-            got.len() >= tokens,
-            "{} ones for {tokens} tokens",
-            got.len()
+            Arc::ptr_eq(&one, &ones(1)),
+            "uploaded again for as many tokens"
         );
-        assert_eq!(bits(&got[..tokens]), bits(&vec![1.0; tokens]));
-        ones
-    };
-    let one = ones(1);
-    assert!(
-        Arc::ptr_eq(&one, &ones(1)),
-        "uploaded again for as many tokens"
-    );
-    let five = ones(5);
-    assert!(
-        Arc::ptr_eq(&five, &ones(3)),
-        "uploaded again for fewer tokens"
-    );
-    assert!(
-        Arc::ptr_eq(&five, &ones(1)),
-        "uploaded again for fewer tokens"
-    );
+        let five = ones(5);
+        assert!(
+            Arc::ptr_eq(&five, &ones(3)),
+            "uploaded again for fewer tokens"
+        );
+        assert!(
+            Arc::ptr_eq(&five, &ones(1)),
+            "uploaded again for fewer tokens"
+        );
+    }
 }
 
 proptest! {
