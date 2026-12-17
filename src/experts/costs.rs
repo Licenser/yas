@@ -228,7 +228,7 @@ impl Costs {
 
     /// Those of `loose` to copy from `now` on, into `room`, for the layer to end the soonest: copies
     /// and the host run side by side, so the experts of the most tokens are copied until both take as
-    /// long. The host keeps those it runs sooner than they are copied, unless it then has no part.
+    /// long.
     pub(super) fn share(self, loose: &[Loose], rows: Rows, room: Bytes, now: Instant) -> Sharing {
         let mut order: Vec<&Loose> = loose.iter().collect();
         order.sort_by_key(|expert| Reverse(expert.tokens));
@@ -239,7 +239,6 @@ impl Costs {
             host: loose.iter().map(|expert| self.run(expert)).sum(),
             picks: loose.iter().map(|expert| expert.tokens).sum(),
         };
-        let slower = order.iter().position(|e| self.run(e) <= count(e.bytes.0));
         // The quickest split that the room holds, and that of a room without end.
         let (mut best, mut wanted) = ([split.time(rows); 2], [(0, 0); 2]);
         let mut copies = 0;
@@ -249,9 +248,8 @@ impl Costs {
             split.host -= self.run(expert);
             split.picks -= expert.tokens;
             let time = split.time(rows);
-            let may = slower.is_none_or(|slower| i < slower) || split.picks == 0;
             for (which, holds) in [copies <= room.0, true].into_iter().enumerate() {
-                if may && holds && time < best[which] {
+                if holds && time < best[which] {
                     (best[which], wanted[which]) = (time, (i + 1, copies));
                 }
             }

@@ -59,7 +59,7 @@ fn seconds(
 proptest! {
     /// Whatever the link and the host take, the copies fit the room, and no fixed number of tokens
     /// from which experts are copied would end the layer sooner, nor would copying all of them or
-    /// none, but by more than the room holds or by having the link copy what the host runs sooner.
+    /// none, but by more than the room holds.
     #[test]
     fn no_fixed_number_of_tokens_shares_the_experts_better(
         drawn in vec((1_usize..200, 1_usize..1 << 24), 0..60),
@@ -89,8 +89,7 @@ proptest! {
         prop_assert!(takes(&found) <= most(&|_| false));
         prop_assert!(bytes(&|_| true) > room || takes(&found) <= most(&|_| true));
         let many = |expert: &Loose| expert.tokens >= least;
-        let sooner = |expert: &Loose| count(expert.on_host().0) * a_run <= count(expert.bytes.0) * a_copy;
-        if bytes(&many) <= room && !experts.iter().any(|expert| many(expert) && sooner(expert)) {
+        if bytes(&many) <= room {
             prop_assert!(takes(&found) <= most(&many));
         }
     }
