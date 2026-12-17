@@ -23,7 +23,7 @@ use crate::openai::{
     TokenLogprob,
 };
 use crate::payoff::{Chooser, Phase, Rule};
-use crate::prompt::form::Form;
+use crate::prompt::form::{Answer, Form};
 use crate::prompt::{PromptError, Prompter};
 use crate::qwen4;
 use crate::stats::{Board, Experts, Heat, Stats};
@@ -249,22 +249,32 @@ const ENDS: usize = 3;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Trailer(usize);
 
+/// The most tokens the end of a message may split into where a trailer joined it: the two texts
+/// share the tokens around where they meet.
+const JOINT: usize = 4;
+
 impl Trailer {
     /// The trailer `prompt` went on without, having parted from `before` after `shared` tokens:
-    /// the rest of `before` from the control token at or in front of there. It lies within one
-    /// turn, the rest of `prompt` holds a turn's end, and `prompt` ends with its control tokens.
-    fn taken(
-        before: &[TokenId],
-        shared: usize,
-        prompt: &[TokenId],
-        tokenizer: &Tokenizer,
-    ) -> Option<Self> {
-        let (reached, rest) = (before.get(..=shared)?, prompt.get(shared..)?);
-        let ends = |tokens: &[TokenId]| tokens.contains(&tokenizer.eos());
-        if ends(&before[shared..]) || !ends(rest) {
+    /// the rest of `before` from the control token at or in front of there. No answer ends in that
+    /// rest. `prompt` goes on to its next answer as `before` ended, then through that answer's
+    /// end, and ends with the trailer's control tokens.
+    fn taken(before: &[TokenId], shared: usize, prompt: &[TokenId], form: &Form) -> Option<Self> {
+        let reached = before.get(..=shared)?;
+        let past = |answer: &Answer| answer.end.is_some_and(|end| end.0 as usize >= shared);
+        let held = form.answers(before);
+        let asked = &before[..held.last()?.start.0 as usize];
+        if held.iter().any(past) {
             return None;
         }
-        let control = |token: &&TokenId| tokenizer.is_control(**token);
+        let next = form.answers(prompt).into_iter().find(past)?;
+        let goes = prompt
+            .get(shared..next.start.0 as usize)
+            .unwrap_or_default();
+        let control = |token: &&TokenId| form.is_control(**token);
+        let joint = goes.iter().take_while(|token| !control(token)).count();
+        if !(0..=joint.min(JOINT)).any(|split| asked.ends_with(&goes[split..])) {
+            return None;
+        }
         let first = reached.iter().rposition(|token| control(&token))?;
         let trailer = before[first..].iter().filter(control);
         let count = trailer.clone().count();
@@ -273,9 +283,9 @@ impl Trailer {
     }
 
     /// Where the trailer starts in `prompt`.
-    fn start(self, prompt: &[TokenId], tokenizer: &Tokenizer) -> Option<usize> {
+    fn start(self, prompt: &[TokenId], form: &Form) -> Option<usize> {
         let mut controls =
-            (prompt.iter().enumerate().rev()).filter(|(_, token)| tokenizer.is_control(**token));
+            (prompt.iter().enumerate().rev()).filter(|(_, token)| form.is_control(**token));
         controls.nth(self.0).map(|(at, _)| at)
     }
 }
@@ -430,12 +440,12 @@ impl<'d, 'a> Conversation<'d, 'a> {
     /// conversation's prompts hold a trailer or replace their last user turn: where it parts
     /// within the prompt before it shows the trailer it went on without, or else whether it parts
     /// within that prompt's last user turn; going on after that prompt shows that they do neither.
-    fn notice(&mut self, shared: usize, prompt: &[TokenId], tokenizer: &Tokenizer) {
+    fn notice(&mut self, shared: usize, prompt: &[TokenId], form: &Form) {
         let Some(before) = self.before() else {
             return;
         };
         if shared < before {
-            self.trailer = self.shown(shared, prompt, tokenizer);
+            self.trailer = self.shown(shared, prompt, form);
             let within = (self.last_user).is_some_and(|start| start.0 as usize <= shared);
             self.replaces = self.trailer.is_none() && within;
         } else if prompt.len() > before {
@@ -454,10 +464,10 @@ impl<'d, 'a> Conversation<'d, 'a> {
         prompt: &[TokenId],
         users: &[Position],
         model: &Model,
-        tokenizer: &Tokenizer,
+        form: &Form,
     ) -> (TokenCount, Marks) {
         let shared = self.shared(prompt);
-        self.notice(shared, prompt, tokenizer);
+        self.notice(shared, prompt, form);
         if let Some(to) = self.reach(prompt, shared) {
             match model.rewind(&mut self.sequence, to) {
                 Ok(Some(mark)) => {
@@ -475,7 +485,7 @@ impl<'d, 'a> Conversation<'d, 'a> {
             }
         }
         let read = self.read.len();
-        let trailer = (self.trailer).and_then(|trailer| trailer.start(prompt, tokenizer));
+        let trailer = (self.trailer).and_then(|trailer| trailer.start(prompt, form));
         // Room for the marks in front of the last turn, of the trailer and of the end.
         let spare = model.marks_kept().saturating_sub(3);
         let end = prompt.len();
@@ -667,9 +677,9 @@ impl<'d, 'a, S> Conversation<'d, 'a, S> {
 
     /// The trailer of the prompt before that `prompt`, which shares `shared` tokens with the
     /// sequence, went on without, when it parts within that prompt and shows one.
-    fn shown(&self, shared: usize, prompt: &[TokenId], tokenizer: &Tokenizer) -> Option<Trailer> {
+    fn shown(&self, shared: usize, prompt: &[TokenId], form: &Form) -> Option<Trailer> {
         let before = self.before().filter(|&before| shared < before)?;
-        Trailer::taken(&self.read[..before], shared, prompt, tokenizer)
+        Trailer::taken(&self.read[..before], shared, prompt, form)
     }
 
     /// Where the sequence goes back to for `prompt`, which shares `shared` tokens with it: the
@@ -691,7 +701,7 @@ impl<'d, 'a, S> Conversation<'d, 'a, S> {
     /// [`Conversation::resume`] would keep of it, those it holds, whether the prompt shows a trailer
     /// it went on without, and whether the prompt goes on in it: sharing the prompt before, all in
     /// front of its last user turn and that turn's start, or all in front of a later turn's trailer.
-    fn offer(&self, prompt: &[TokenId], marks: &[Position], tokenizer: &Tokenizer) -> Offer {
+    fn offer(&self, prompt: &[TokenId], marks: &[Position], form: &Form) -> Offer {
         let shared = self.shared(prompt);
         let keeps = match self.reach(prompt, shared) {
             None => self.read.len(),
@@ -702,7 +712,7 @@ impl<'d, 'a, S> Conversation<'d, 'a, S> {
         let before = self.before().unwrap_or(self.read.len());
         // What stands in front of the first user turn is alike in many conversations.
         let turn = self.last_user.filter(|_| self.several);
-        let trailed = self.shown(shared, prompt, tokenizer).is_some();
+        let trailed = self.shown(shared, prompt, form).is_some();
         Offer {
             keeps,
             holds: self.read.len(),
@@ -811,10 +821,10 @@ impl<'d, 'a> Idle<'d, 'a> {
         prompt: &[TokenId],
         model: &Model,
         slots: Slots,
-        tokenizer: &Tokenizer,
+        form: &Form,
     ) -> Option<Conversation<'d, 'a>> {
         let offer = |conversation: &Conversation| {
-            conversation.offer(prompt, &model.marks(&conversation.sequence), tokenizer)
+            conversation.offer(prompt, &model.marks(&conversation.sequence), form)
         };
         let on_gpu: Vec<Offer> = (self.gpu.iter())
             .map(|resting| offer(&resting.conversation))
@@ -822,7 +832,7 @@ impl<'d, 'a> Idle<'d, 'a> {
         let choice = chosen(&on_gpu, slots.0.get());
         let here = choice.map_or(0, |index| on_gpu[index].keeps);
         let saved = |conversation: &Conversation<Saved>| {
-            conversation.offer(prompt, &conversation.sequence.marks(), tokenizer)
+            conversation.offer(prompt, &conversation.sequence.marks(), form)
         };
         let in_host: Vec<Offer> = self.host.iter().map(|(c, _)| saved(c)).collect();
         if let Some(index) = best(&in_host).filter(|&index| in_host[index].keeps > here) {
@@ -845,7 +855,7 @@ impl<'d, 'a> Idle<'d, 'a> {
                 }
                 Err(err) => {
                     tracing::warn!("cannot put a saved conversation back: {err}");
-                    self.take(prompt, model, slots, tokenizer)
+                    self.take(prompt, model, slots, form)
                 }
             };
         }
@@ -1009,7 +1019,7 @@ pub fn serve(
             mem::take(&mut job.text),
             job.prompt.len(),
         );
-        let mut conversation = (idle.take(&job.prompt, model, holding.slots, tokenizer))
+        let mut conversation = (idle.take(&job.prompt, model, holding.slots, &job.form))
             .unwrap_or_else(|| Conversation::new(model, drafts.clone(), own.clone()));
         let answered = answer(
             job,
@@ -1054,7 +1064,7 @@ fn answer<'d, 'a>(
     context: TokenCount,
     rest: Option<&mut Rest>,
 ) -> Answered {
-    let (read, marks) = conversation.resume(&job.prompt, &job.users, model, tokenizer);
+    let (read, marks) = conversation.resume(&job.prompt, &job.users, model, &job.form);
     if let (Some(rest), Some(drafts)) = (&rest, &mut conversation.drafts) {
         rest.align(drafts);
     }

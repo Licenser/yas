@@ -51,6 +51,15 @@ pub enum Start {
     Text,
 }
 
+/// Where an answer stands in a prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Answer {
+    /// Its turn's first token.
+    pub start: Position,
+    /// The token that ends it, unless the prompt leaves it open.
+    pub end: Option<Position>,
+}
+
 impl Form {
     /// How a model that reads what `template` writes answers, its vocabulary `tokenizer`'s.
     #[must_use]
@@ -131,20 +140,29 @@ impl Form {
         Start::Either
     }
 
-    /// Where the last answer that ends within `tokens` does.
+    /// The answers among `tokens`, earliest first.
     #[must_use]
-    pub fn answered(&self, tokens: &[TokenId]) -> Option<Position> {
-        let mut answer = self.opening.is_empty();
-        let mut last = None;
-        for (at, token) in tokens.iter().enumerate() {
+    pub fn answers(&self, tokens: &[TokenId]) -> Vec<Answer> {
+        let mut answers: Vec<Answer> = Vec::new();
+        let mut open = false;
+        for (index, token) in tokens.iter().enumerate() {
+            let at = Position(u32::try_from(index).unwrap_or(u32::MAX));
             if self.opening.first() == Some(token) {
-                answer = tokens[at..].starts_with(&self.opening);
-            } else if answer && self.ends(*token) {
-                answer = self.opening.is_empty();
-                last = Some(Position(u32::try_from(at).unwrap_or(u32::MAX)));
+                open = tokens[index..].starts_with(&self.opening);
+                if open {
+                    answers.push(Answer {
+                        start: at,
+                        end: None,
+                    });
+                }
+            } else if open && self.ends(*token) {
+                open = false;
+                if let Some(answer) = answers.last_mut() {
+                    answer.end = Some(at);
+                }
             }
         }
-        last
+        answers
     }
 }
 

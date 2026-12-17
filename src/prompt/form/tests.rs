@@ -1,4 +1,4 @@
-use super::{Form, Marks, Start};
+use super::{Answer, Form, Marks, Start};
 use crate::chat::ChatTemplate;
 use crate::gguf::Value;
 use crate::openai::{Message, Thinking};
@@ -168,10 +168,10 @@ fn the_metadata_names_ends() {
 }
 
 proptest! {
-    /// The last answer that ends is the last one written, whatever turns stand after it, and the
-    /// one that a prompt opens has not ended.
+    /// Each answer of a conversation is found from the start of its turn to the token that ends it,
+    /// whatever the turns around it, and the one a prompt asks for is open.
     #[test]
-    fn the_last_answer_ends_where_its_turn_does(
+    fn answers_are_found_where_their_turns_are(
         roles in vec((any::<bool>(), "[a-z <|>\n]{0,12}"), 1..8),
     ) {
         static READ: LazyLock<(ChatTemplate, Form)> = LazyLock::new(|| form(TURNS, &TURNS_TOKENIZER));
@@ -182,12 +182,19 @@ proptest! {
             let text = template.render(messages, &[], open, Thinking::Off).unwrap();
             TURNS_TOKENIZER.encode(&text).unwrap()
         };
-        // White space follows the token that ends a turn.
-        let last = roles.iter().rposition(|(answer, _)| *answer).map(|at| {
-            let written = tokens(&messages[..=at], false);
-            let end = written.iter().rposition(|&token| token == TURNS_TOKENIZER.eos());
-            Position(u32::try_from(end.unwrap()).unwrap())
-        });
-        prop_assert_eq!(read.answered(&tokens(&messages, true)), last);
+        let position = |at: usize| Position(u32::try_from(at).unwrap());
+        let mut expected: Vec<Answer> = (roles.iter().enumerate())
+            .filter(|(_, (answer, _))| *answer)
+            .map(|(at, _)| Answer {
+                start: position(tokens(&messages[..at], false).len()),
+                // White space follows the token that ends a turn.
+                end: (tokens(&messages[..=at], false).iter())
+                    .rposition(|&token| token == TURNS_TOKENIZER.eos())
+                    .map(position),
+            })
+            .collect();
+        let start = position(tokens(&messages, false).len());
+        expected.push(Answer { start, end: None });
+        prop_assert_eq!(read.answers(&tokens(&messages, true)), expected);
     }
 }

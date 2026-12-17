@@ -92,11 +92,26 @@ fn deepseek<'m, 'a>(model: &'m Model<'a>) -> &'m DeepSeek<'a> {
     model
 }
 
-/// A model's form whose turns open with token 2 and end with token 1, answers and others alike.
-static FORM: LazyLock<Arc<Form>> = LazyLock::new(|| {
-    let turns = "{% for m in messages %}<｜▁pad▁｜>{{ m.content }}{{ eos_token }}{% endfor %}";
-    let template = ChatTemplate::new(turns.into(), "", "<｜end▁of▁sentence｜>").unwrap();
+/// The form of a model whose turns open with token 2 and end with token 1, those of answers with
+/// the text of `role` after token 2.
+fn turns_as(role: &str) -> Arc<Form> {
+    let turns = "{% for m in messages %}{{ '<｜▁pad▁｜>' + m.content + eos_token }}{% endfor %}";
+    let answer = format!("m.role == 'assistant' and '{role}' or ''");
+    let turns = turns.replace("m.content", &format!("({answer}) + m.content"));
+    let template = ChatTemplate::new(turns, "", "<｜end▁of▁sentence｜>").unwrap();
     Arc::new(Form::of(&template, Arc::new(tokenizer())))
+}
+
+/// A form whose answers open as every other turn does.
+static FORM: LazyLock<Arc<Form>> = LazyLock::new(|| turns_as(""));
+
+/// The token after the one that opens a turn in an answer's of [`ROLES`].
+const ANSWERER: TokenId = TokenId(3);
+
+/// A form whose turns all open and end alike, as Qwen4's do: only [`ANSWERER`] tells an answer's.
+static ROLES: LazyLock<Arc<Form>> = LazyLock::new(|| {
+    let role = TOKENIZER.bytes(ANSWERER).unwrap();
+    turns_as(str::from_utf8(role).unwrap())
 });
 
 /// A job that asks for up to `most` tokens after `prompt`, and the receiver of its events.
@@ -623,12 +638,12 @@ fn a_conversation_is_saved_where_a_prompt_does_not_go_on_in_it() {
     ] {
         let mut conversation = Conversation::new(&model, None, None);
         conversation.spacing = CLOSE;
-        let (_, marks) = conversation.resume(&ids(read), users, &model, &TOKENIZER);
+        let (_, marks) = conversation.resume(&ids(read), users, &model, &FORM);
         conversation.feed(&ids(read), Phase::Answer, &model, &marks);
         conversation.feed(&ids(&[40]), Phase::Answer, &model, &marks);
         let mut idle = Idle::new(Bytes::mib(64));
         idle.put(conversation, &model);
-        let taken = idle.take(&ids(prompt), &model, slot, &TOKENIZER);
+        let taken = idle.take(&ids(prompt), &model, slot, &FORM);
         assert!(taken.is_some(), "the one slot");
         assert_eq!(idle.host.len(), saved, "{prompt:?} after {read:?}");
     }
@@ -894,8 +909,8 @@ fn follows_marking(
         if prompt.is_empty() {
             continue;
         }
-        let offered = conversation.offer(&prompt, &model.marks(&conversation.sequence), &TOKENIZER);
-        let (held, marks) = conversation.resume(&prompt, &users(&prompt), model, &TOKENIZER);
+        let offered = conversation.offer(&prompt, &model.marks(&conversation.sequence), &FORM);
+        let (held, marks) = conversation.resume(&prompt, &users(&prompt), model, &FORM);
         let held = held.0 as usize;
         prop_assert_eq!(
             offered.keeps,
@@ -1033,15 +1048,15 @@ const CLOSE: Spacing = Spacing {
 /// A prompt, where its user turns start, and the answer fed after it.
 type Asked = (Vec<TokenId>, Vec<Position>, Vec<TokenId>);
 
-/// Has one conversation of `model`, marking in front of user turns as `spacing` says, read each
-/// prompt of `asked` and feed its answer, and gives how many tokens of each its sequence held; each
+/// Has one conversation of `model` in the form [`ROLES`], marking in front of user turns as
+/// `spacing` says, read each prompt of `asked` and feed its answer, and gives how many tokens of each its sequence held; each
 /// prompt is answered as in a new sequence.
 fn held(model: &Model, spacing: Spacing, asked: &[Asked]) -> Vec<usize> {
     let mut conversation = Conversation::new(model, None, None);
     conversation.spacing = spacing;
     let mut helds = Vec::new();
     for (prompt, users, answer) in asked {
-        let (held, marks) = conversation.resume(prompt, users, model, &TOKENIZER);
+        let (held, marks) = conversation.resume(prompt, users, model, &ROLES);
         let held = held.0 as usize;
         assert_eq!(&conversation.read[..], &prompt[..held]);
         let logits = conversation.feed(&prompt[held..], Phase::Answer, model, &marks);
@@ -1062,7 +1077,7 @@ fn at(raw: &[u32]) -> Vec<Position> {
 
 /// Three prompts of a client that ends each with a block of instructions in a user turn of its own,
 /// its last word changed each time, with where their user turns start and the answers fed after
-/// the first two. Token 2 opens a turn and token 1 ends one, as Qwen4's turns end.
+/// the first two, in the form [`ROLES`].
 fn instructed() -> [Asked; 3] {
     let first = [0, 2, 10, 11, 1, 2, 20, 21, 1, 2, 30, 31, 32, 33, 1, 2, 3];
     let mut second = vec![0, 2, 10, 11, 1, 2, 20, 21, 1, 2, 3, 40, 41, 1];
@@ -1079,7 +1094,8 @@ fn instructed() -> [Asked; 3] {
 /// A client that ends each prompt with a block of instructions in a user turn of its own, its text
 /// changing a little each time, has the next prompt read from in front of the block; where the
 /// block is short, from the prompt after the one that showed it replaced. A prompt that edits the
-/// last message of the one before is read from in front of the message.
+/// last message of the one before is read from in front of the message, where the message is short
+/// and an edit has shown it replaced.
 #[test]
 fn a_prompt_is_read_from_in_front_of_the_user_turn_it_replaces() {
     let tiny = Reference::open("tiny.gguf");
@@ -1097,6 +1113,11 @@ fn a_prompt_is_read_from_in_front_of_the_user_turn_it_replaces() {
         (after(&edited), at(&[5, 14]), Vec::new()),
     ];
     assert_eq!(held(&model, long, &asked), [0, 14, 14]);
+    let edits = [24, 25, 26].map(|word| {
+        let turn = [40, 41, 1, 2, 22, word, 1, 2, 3];
+        (after(&turn), at(&[5, 14]), Vec::new())
+    });
+    assert_eq!(held(&model, long, &edits), [0, 0, 14]);
 }
 
 /// A read marks in front of the last user turn it reads, where the turn leaves `rest` tokens or the
@@ -1158,10 +1179,10 @@ fn a_prompt_that_ends_at_a_mark_without_its_logits_is_read_from_before_it() {
     let model = host(&tiny);
     let prompt: Vec<TokenId> = (2..7).map(TokenId).collect();
     let mut conversation = Conversation::new(&model, None, None);
-    let (_, marks) = conversation.resume(&prompt, &[], &model, &TOKENIZER);
+    let (_, marks) = conversation.resume(&prompt, &[], &model, &FORM);
     let first = conversation.feed(&prompt, Phase::Answer, &model, &marks);
     conversation.marked.clear();
-    let (held, marks) = conversation.resume(&prompt, &[], &model, &TOKENIZER);
+    let (held, marks) = conversation.resume(&prompt, &[], &model, &FORM);
     let held = held.0 as usize;
     assert!(held < prompt.len(), "{held}");
     let again = conversation.feed(&prompt[held..], Phase::Answer, &model, &marks);
@@ -1193,7 +1214,7 @@ fn an_answers_draft_counts_are_those_its_decoding_added() {
     ];
     let [first, second] = turns.map(|(message, answer)| {
         let prompt = [&conversation.read[..], &message[..]].concat();
-        let (held, marks) = conversation.resume(&prompt, &[], &model, &TOKENIZER);
+        let (held, marks) = conversation.resume(&prompt, &[], &model, &FORM);
         let before = conversation.counts();
         conversation.feed(&prompt[held.0 as usize..], Phase::Answer, &model, &marks);
         for token in &answer {
@@ -1327,7 +1348,7 @@ fn where_a_prompt_parts_shows_whether_prompts_hold_a_trailer() {
         let shared = (read.iter().zip(prompt))
             .take_while(|(read, token)| read == token)
             .count();
-        conversation.notice(shared, prompt, &TOKENIZER);
+        conversation.notice(shared, prompt, &FORM);
         conversation.trailer
     };
     let (found, other) = (Some(Trailer(1)), Some(Trailer(2)));
@@ -1341,16 +1362,52 @@ fn where_a_prompt_parts_shows_whether_prompts_hold_a_trailer() {
     assert_eq!(shown(found, &ids(&[2, 11, 2, 20, 2])), None);
 }
 
-/// The token that begins a user's message.
+/// The token that begins a user's message in DeepSeek-V4.1's layout.
 const USER: TokenId = TokenId(738);
-/// The token that begins an answer.
+/// The token that begins an answer there.
 const ASSISTANT: TokenId = TokenId(739);
-/// A control token, for the one that begins a message of a role the test vocabulary lacks.
-const SYSTEM: TokenId = TokenId(2);
+/// The token that begins a message of a role the test vocabulary lacks there, and any turn in the
+/// layout of [`ROLES`].
+const OTHER: TokenId = TokenId(2);
 /// `<think>`, a token matched whole in text.
 const THINKING: TokenId = TokenId(740);
 /// `</think>`, a token matched whole in text, which follows the one that begins an answer.
 const ANSWERING: TokenId = TokenId(741);
+
+/// How a model's prompts lay out their turns.
+#[derive(Debug)]
+struct Layout {
+    form: Arc<Form>,
+    /// What opens a user's turn, one of another role, and an answer's.
+    user: Vec<TokenId>,
+    other: Vec<TokenId>,
+    answer: Vec<TokenId>,
+    /// What ends a turn that is no answer.
+    end: Vec<TokenId>,
+}
+
+/// DeepSeek-V4.1's layout, where a token of its own opens each turn and only answers have an end,
+/// and Qwen4's, where every turn opens and ends alike.
+static LAYOUTS: LazyLock<[Layout; 2]> = LazyLock::new(|| {
+    let deepseek = include_str!("../chat/testdata/deepseek-v4.1.jinja");
+    let template = ChatTemplate::new(deepseek.into(), "", "<｜end▁of▁sentence｜>").unwrap();
+    [
+        Layout {
+            form: Arc::new(Form::of(&template, Arc::new(tokenizer()))),
+            user: vec![USER],
+            other: vec![OTHER],
+            answer: vec![ASSISTANT, ANSWERING],
+            end: Vec::new(),
+        },
+        Layout {
+            form: Arc::clone(&ROLES),
+            user: ids(&[2, 10]),
+            other: ids(&[2, 11]),
+            answer: vec![OTHER, ANSWERER, ANSWERING],
+            end: vec![TOKENIZER.eos()],
+        },
+    ]
+});
 
 /// How a client adds a trailer to a prompt.
 #[derive(Clone, Copy, Debug)]
@@ -1368,63 +1425,57 @@ enum Adding {
 /// A turn's message, the trailer of the prompt that ends with it, and its answer.
 type Turn = (Vec<TokenId>, Vec<TokenId>, Vec<TokenId>);
 
-/// The prompt that ends with the last of `turns`, its trailer added in `form`, and where the
-/// trailer starts in it: at the control token of its own, or the one of the message it joins.
-fn prompted(turns: &[Turn], form: Adding) -> (Vec<TokenId>, usize) {
+/// The prompt that ends with the last of `turns` in `layout`, its trailer added as `adding` says,
+/// and where the trailer starts in it: at the control token of its own, or the one of the message
+/// it joins.
+fn prompted(turns: &[Turn], adding: Adding, layout: &Layout) -> (Vec<TokenId>, usize) {
     let (last, before) = turns.split_last().unwrap();
+    let turn = |open: &[TokenId], parts: &[&Vec<TokenId>]| {
+        let text = parts.iter().copied().flatten();
+        let turn = open.iter().chain(text).chain(&layout.end);
+        turn.copied().collect::<Vec<_>>()
+    };
     let mut prompt = vec![TOKENIZER.bos().unwrap()];
     for (message, _, answer) in before {
-        prompt.push(USER);
-        prompt.extend(message);
-        prompt.extend([ASSISTANT, ANSWERING]);
+        prompt.extend(turn(&layout.user, &[message]));
+        prompt.extend(&layout.answer);
         prompt.extend(answer);
         prompt.push(TOKENIZER.eos());
     }
     let (message, trailer, _) = last;
     let mut start = prompt.len();
-    match form {
+    match adding {
         Adding::After => {
-            prompt.push(USER);
-            prompt.extend(message);
+            prompt.extend(turn(&layout.user, &[message]));
             start = prompt.len();
-            prompt.push(SYSTEM);
-            prompt.extend(trailer);
+            prompt.extend(turn(&layout.other, &[trailer]));
         }
-        Adding::Joined => {
-            prompt.push(USER);
-            prompt.extend(message);
-            prompt.extend(trailer);
-        }
+        Adding::Joined => prompt.extend(turn(&layout.user, &[message, trailer])),
         Adding::InFront => {
-            prompt.push(SYSTEM);
-            prompt.extend(trailer);
-            prompt.push(USER);
-            prompt.extend(message);
+            prompt.extend(turn(&layout.other, &[trailer]));
+            prompt.extend(turn(&layout.user, &[message]));
         }
-        Adding::Absent => {
-            prompt.push(USER);
-            prompt.extend(message);
-        }
+        Adding::Absent => prompt.extend(turn(&layout.user, &[message])),
     }
-    prompt.extend([ASSISTANT, ANSWERING]);
+    prompt.extend(&layout.answer);
     (prompt, start)
 }
 
-/// The trailer `prompt` went on without, of the tokens `before` it.
-fn taken(before: &[TokenId], prompt: &[TokenId]) -> Option<Trailer> {
+/// The trailer `prompt` went on without, of the tokens `before` it in `layout`.
+fn taken(before: &[TokenId], prompt: &[TokenId], layout: &Layout) -> Option<Trailer> {
     let shared = (before.iter().zip(prompt))
         .take_while(|(before, token)| before == token)
         .count();
-    Trailer::taken(before, shared, prompt, &TOKENIZER)
+    Trailer::taken(before, shared, prompt, &layout.form)
 }
 
 /// A few turns of a few tokens of text each.
 fn turns() -> impl Strategy<Value = Vec<Turn>> {
-    let text = || vec((3..9_u32).prop_map(TokenId), 1..4);
+    let text = || vec((4..9_u32).prop_map(TokenId), 1..4);
     vec((text(), text(), text()), 2..5)
 }
 
-fn form() -> impl Strategy<Value = Adding> {
+fn adding() -> impl Strategy<Value = Adding> {
     prop_oneof![
         Just(Adding::After),
         Just(Adding::Joined),
@@ -1432,15 +1483,24 @@ fn form() -> impl Strategy<Value = Adding> {
     ]
 }
 
+fn layout() -> impl Strategy<Value = &'static Layout> {
+    (0..LAYOUTS.len()).prop_map(|index| &LAYOUTS[index])
+}
+
 proptest! {
     /// However a client adds a trailer, the prompt that goes on without it shows where the
     /// trailers of the conversation's prompts start: a mark there is among the tokens the next
     /// prompt shares.
     #[test]
-    fn a_trailer_is_found_where_it_starts(turns in turns(), form in form()) {
-        let (before, _) = prompted(&turns[..turns.len() - 1], form);
-        let (prompt, start) = prompted(&turns, form);
-        let found = taken(&before, &prompt).and_then(|found| found.start(&prompt, &TOKENIZER));
+    fn a_trailer_is_found_where_it_starts(
+        turns in turns(),
+        adding in adding(),
+        layout in layout(),
+    ) {
+        let (before, _) = prompted(&turns[..turns.len() - 1], adding, layout);
+        let (prompt, start) = prompted(&turns, adding, layout);
+        let found = taken(&before, &prompt, layout);
+        let found = found.and_then(|found| found.start(&prompt, &layout.form));
         prop_assert_eq!(found, Some(start), "{:?} then {:?}", before, prompt);
     }
 
@@ -1450,13 +1510,30 @@ proptest! {
     fn a_changed_turn_shows_no_trailer(
         turns in turns(),
         changed in any::<prop::sample::Index>(),
-        form in form(),
+        adding in adding(),
+        layout in layout(),
     ) {
-        let (before, _) = prompted(&turns, form);
+        let (before, _) = prompted(&turns, adding, layout);
         let mut other = turns.clone();
         other[changed.index(turns.len())].0[0] = TokenId(9);
-        let (prompt, _) = prompted(&other, form);
-        prop_assert_eq!(taken(&before, &prompt), None, "{:?} then {:?}", before, prompt);
+        let (prompt, _) = prompted(&other, adding, layout);
+        prop_assert_eq!(taken(&before, &prompt, layout), None, "{:?} then {:?}", before, prompt);
+    }
+}
+
+/// The end of a message may be other tokens where a trailer joined it, as a full stop in front of
+/// its line breaks is.
+#[test]
+fn a_trailer_that_shares_a_token_with_its_message_is_found() {
+    let turn = |message: &[u32], trailer: u32| (ids(message), ids(&[trailer]), ids(&[8]));
+    for layout in &*LAYOUTS {
+        // Token 6 stands for the full stop, token 7 for it with line breaks.
+        let (before, _) = prompted(&[turn(&[4, 5, 7], 20)], Adding::Joined, layout);
+        let turns = [turn(&[4, 5, 6], 20), turn(&[4, 7], 21)];
+        let (prompt, start) = prompted(&turns, Adding::Joined, layout);
+        let found = taken(&before, &prompt, layout);
+        let found = found.and_then(|found| found.start(&prompt, &layout.form));
+        assert_eq!(found, Some(start), "{layout:?}");
     }
 }
 
@@ -1465,34 +1542,45 @@ proptest! {
 #[test]
 fn a_prompt_that_keeps_the_prompt_before_shows_no_trailer() {
     let turn = |message: u32| (ids(&[message]), ids(&[7]), ids(&[8]));
-    let (before, _) = prompted(&[turn(3)], Adding::After);
-    assert_eq!(taken(&before, &before), None);
-    let after = [
-        &before[..],
-        &[TokenId(8), TOKENIZER.eos(), USER, TokenId(4)],
-    ]
-    .concat();
-    assert_eq!(taken(&before, &after), None);
+    for layout in &*LAYOUTS {
+        let (before, _) = prompted(&[turn(4)], Adding::After, layout);
+        assert_eq!(taken(&before, &before, layout), None);
+        let next = [&layout.user[..], &ids(&[5]), &layout.end].concat();
+        let after = [&before[..], &[TokenId(8), TOKENIZER.eos()], &next].concat();
+        assert_eq!(taken(&before, &after, layout), None);
+    }
+}
+
+/// Another conversation, of more turns, that parts within the first message of a prompt of one
+/// turn shows no trailer, nor does one that parts within the message in front of it.
+#[test]
+fn another_conversation_shows_no_trailer() {
+    let turn = |message: &[u32], trailer: u32| (ids(message), ids(&[trailer]), ids(&[8]));
+    for layout in &*LAYOUTS {
+        let (before, _) = prompted(&[turn(&[4, 5, 6], 7)], Adding::Absent, layout);
+        let turns = [turn(&[5, 5, 5, 5, 5, 5], 7), turn(&[6], 7)];
+        let (prompt, _) = prompted(&turns, Adding::Absent, layout);
+        assert_eq!(taken(&before, &prompt, layout), None, "{layout:?}");
+        let (before, _) = prompted(&[turn(&[4], 20)], Adding::InFront, layout);
+        let instructions = [&layout.other[..], &[TokenId(21); 6], &layout.end].concat();
+        let bos = [TOKENIZER.bos().unwrap()];
+        let prompt = [&bos[..], &instructions, &prompt[1..]].concat();
+        assert_eq!(taken(&before, &prompt, layout), None, "{layout:?}");
+    }
 }
 
 /// A prompt that ends with other control tokens than the tail it went on without holds no such
-/// trailer: one without a message of the trailer's role, and another conversation, of more
-/// turns, that parts within the first message of a prompt of one turn.
+/// trailer, as one without a message of the trailer's role does where each role has its token.
 #[test]
 fn a_prompt_that_ends_unlike_the_tail_it_went_on_without_shows_no_trailer() {
     let turn = |message: u32| (ids(&[message]), ids(&[7]), ids(&[8]));
-    let turns = [turn(3), turn(4)];
-    for form in [Adding::After, Adding::InFront] {
-        let (before, _) = prompted(&turns[..1], form);
-        let (prompt, _) = prompted(&turns, Adding::Absent);
-        assert_eq!(taken(&before, &prompt), None, "{form:?}");
+    let turns = [turn(4), turn(5)];
+    let layout = &LAYOUTS[0];
+    for adding in [Adding::After, Adding::InFront] {
+        let (before, _) = prompted(&turns[..1], adding, layout);
+        let (prompt, _) = prompted(&turns, Adding::Absent, layout);
+        assert_eq!(taken(&before, &prompt, layout), None, "{adding:?}");
     }
-    let (bos, eos) = (TOKENIZER.bos().unwrap(), TOKENIZER.eos());
-    let text = TokenId;
-    let before = [bos, SYSTEM, text(3), USER, text(4), ASSISTANT, ANSWERING];
-    let mut prompt = vec![bos, SYSTEM, text(5), USER, text(4), ASSISTANT, ANSWERING];
-    prompt.extend([text(6), eos, USER, text(7), ASSISTANT, ANSWERING]);
-    assert_eq!(taken(&before, &prompt), None);
 }
 
 /// A profile of layers of `experts` experts with the counts `picks`.
