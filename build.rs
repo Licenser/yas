@@ -39,14 +39,17 @@ impl Nvcc {
     }
 }
 
-/// Each architecture's directory of kernel sources, and the targets nvcc compiles them for.
+/// Each architecture's directory of kernel sources, and the targets nvcc compiles them for, as its
+/// arguments.
 const ARCHITECTURES: [(&str, &[&str]); 2] = [
-    // Machine code for compute capability 8.6, and PTX for later GPUs.
+    // Machine code for compute capabilities 8.6 to 8.9 and 12.x, and its PTX for other later GPUs.
     (
         "ampere",
         &[
             "-gencode=arch=compute_86,code=sm_86",
+            "-gencode=arch=compute_86,code=sm_120",
             "-gencode=arch=compute_86,code=compute_86",
+            "--threads=0",
         ],
     ),
     // Machine code for compute capability 7.5.
