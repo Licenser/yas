@@ -973,9 +973,9 @@ impl<'a> State<'a> {
         pairs
     }
 
-    /// Brings those of the [`READY`] coldest experts in slots of `size` on card `c` that memory lacks
-    /// back, each for a hotter one of `givers` or one on a later card; `keep` gets the coldest, whose
-    /// places stay theirs.
+    /// Brings those of the [`READY`] coldest experts in lasting slots of `size` on card `c` that
+    /// memory lacks back, each for a hotter one of `givers` or one on a later card; `keep` gets the
+    /// coldest, whose places stay theirs.
     fn back_coldest(
         &mut self,
         c: usize,
@@ -991,6 +991,8 @@ impl<'a> State<'a> {
                 self.cards[c].list(expert, heat, backed);
             }
         }
+        // A copy in lent memory leaves with the loan.
+        coldest.retain(|&(_, expert)| self.cards[c].runs_for_good(expert));
         coldest.sort_unstable();
         coldest.truncate(READY);
         // One that a card before runs too leaves without a place in memory.
