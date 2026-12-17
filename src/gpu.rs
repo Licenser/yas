@@ -1101,9 +1101,9 @@ impl Gpu {
         self.multiprocessors
     }
 
-    /// Whether [`Gpu::grouped_products`] takes matrices of `kind`.
-    pub(crate) fn groups(&self, kind: GgmlType) -> bool {
-        self.levels_of(kind).is_some()
+    /// Whether [`Gpu::grouped_products`] takes `matrix`.
+    pub(crate) fn groups(&self, matrix: &GpuMatrix) -> bool {
+        self.int8_for(matrix.kind, matrix.cols()).is_some()
     }
 
     /// The int8 kernels for matrices of `kind` with `cols` columns, which they take 128 a step.
@@ -1208,6 +1208,10 @@ impl Gpu {
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When [`Gpu::groups`] refuses a matrix.
     pub(crate) fn grouped_products(
         &self,
         matrices: &[&GpuMatrix],
@@ -1216,6 +1220,10 @@ impl Gpu {
         listed: Option<&[u32]>,
         out: &mut CudaSlice<f32>,
     ) -> Result<(), GpuError> {
+        assert!(
+            matrices.iter().all(|matrix| self.groups(matrix)),
+            "matrices with grouped kernels"
+        );
         // A tile takes as long for one token as for a whole tile of them.
         let few = |&(matrix, &(_, tokens)): &(&GpuMatrix, &(usize, usize))| {
             tokens <= spread::FEW && self.spreads(Sums::Whole, matrix, tokens)

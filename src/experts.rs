@@ -1560,7 +1560,7 @@ impl<'a> Moe<'a> {
         // A chunk's experts on the GPU run together, a launch for each step and type of matrix.
         let grouped = |group: &&[Pick]| {
             let matrices = on(group[0].0).matrices_on(gpu);
-            tokens > 1 && matrices.is_some_and(|m| m.iter().all(|m| gpu.groups(m.kind())))
+            tokens > 1 && matrices.is_some_and(|m| m.iter().all(|m| gpu.groups(m)))
         };
         // The GPU's experts are queued while the crew starts on the host's.
         let on_gpu = || {
@@ -1980,8 +1980,7 @@ impl<'a> Moe<'a> {
                 // their matrices allow; the others run each alone.
                 let grouped = |group: &&[Pick]| {
                     let matrices = copy(group[0].0).matrices_on(gpu);
-                    tokens.len() > 1
-                        && matrices.is_some_and(|m| m.iter().all(|m| gpu.groups(m.kind())))
+                    tokens.len() > 1 && matrices.is_some_and(|m| m.iter().all(|m| gpu.groups(m)))
                 };
                 let (together, alone): (Vec<&[Pick]>, Vec<&[Pick]>) =
                     groups.into_iter().partition(grouped);

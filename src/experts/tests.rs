@@ -656,12 +656,12 @@ fn grouped_layer_as(
 /// A layer of eight experts `dim` wide drawn from `seed`, expert `e`'s gate, up and down of the
 /// types `kinds(e)` gives, the shared expert's those of `kinds(8)`, each read into memory and
 /// passed through `map`.
-fn layer_of(
+fn layer_of<'a>(
     seed: u64,
     dim: usize,
     kinds: impl Fn(usize) -> [GgmlType; 3],
     map: fn(Weights<'static>) -> Weights<'static>,
-) -> Moe<'static> {
+) -> Moe<'a> {
     let mut rng = StdRng::seed_from_u64(seed);
     let (hidden, experts) = (256, 8);
     let picking = Picking {
@@ -871,12 +871,42 @@ fn grouped_experts_in_int8_give_the_outputs_of_their_decoded_matrices() {
         .unwrap();
     let (got, shared) = (GPU.download(&got).unwrap(), GPU.download(&shared).unwrap());
     let got: Vec<f32> = got.iter().zip(&shared).map(|(g, s)| g - s).collect();
+    let off = off_by(&got, &want);
+    assert!(off <= 0.02, "routed experts off by {off} of their norm");
+}
+
+/// How far `got` is from `want`, as a share of `want`'s norm.
+fn off_by(got: &[f32], want: &[f32]) -> f64 {
     let norm = |values: &mut dyn Iterator<Item = f32>| {
         values.map(|v| f64::from(v).powi(2)).sum::<f64>().sqrt()
     };
-    let off =
-        norm(&mut got.iter().zip(&want).map(|(g, w)| g - w)) / norm(&mut want.iter().copied());
-    assert!(off <= 0.02, "routed experts off by {off} of their norm");
+    norm(&mut got.iter().zip(want).map(|(g, w)| g - w)) / norm(&mut want.iter().copied())
+}
+
+/// On each architecture, a chunk's experts of a width that the int8 kernels leave columns of give
+/// the host's outputs, within the rounding of their activations to int8.
+#[test]
+fn experts_of_any_width_give_the_hosts_outputs() {
+    let mut rng = StdRng::seed_from_u64(13);
+    let (dim, tokens) = (160, 40);
+    let x: Vec<f32> = (0..tokens * dim)
+        .map(|_| rng.random_range(-1.0..1.0))
+        .collect();
+    for ordinal in Gpu::roomiest_of_each_architecture().unwrap() {
+        let gpu = Gpu::new(ordinal).unwrap();
+        let mut moe = layer_of(14, dim, |_| [GgmlType::Q8_0; 3], |weights| weights);
+        let mut want = vec![0.0; x.len()];
+        moe.apply(&x, &mut want);
+        let (always, routed) = moe.weights_mut();
+        for weights in always.chain(routed.flatten()) {
+            onto(weights, &gpu);
+        }
+        let kernels = RowKernels::new(&gpu).unwrap();
+        let got = moe.apply_on_gpu(&kernels, &gpu.upload(&x).unwrap(), None);
+        let got = gpu.download(&got.unwrap().0).unwrap();
+        let off = off_by(&got, &want);
+        assert!(off <= 0.02, "off by {off} of their norm on {gpu:?}");
+    }
 }
 
 /// `moe` with its router, its shared expert and its routed experts on the GPU, but the routed
