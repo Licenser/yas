@@ -451,13 +451,11 @@ impl<'d, 'a> Conversation<'d, 'a> {
     /// within the prompt before it shows the trailer it went on without, or else whether it parts
     /// within that prompt's last user turn; going on after that prompt shows that they do neither.
     fn notice(&mut self, shared: usize, prompt: &[TokenId], tokenizer: &Tokenizer) {
-        // The latest logits kept are those at the end of the prompt before.
-        let Some(&(Position(before), _)) = self.marked.last() else {
+        let Some(before) = self.before() else {
             return;
         };
-        let before = before as usize;
         if shared < before {
-            self.trailer = Trailer::taken(&self.read[..before], shared, prompt, tokenizer);
+            self.trailer = self.shown(shared, prompt, tokenizer);
             let within = (self.last_user).is_some_and(|start| start.0 as usize <= shared);
             self.replaces = self.trailer.is_none() && within;
         } else if prompt.len() > before {
@@ -673,6 +671,18 @@ impl<'d, 'a, S> Conversation<'d, 'a, S> {
             .count()
     }
 
+    /// Where the prompt before ends, whose logits are the latest kept.
+    fn before(&self) -> Option<usize> {
+        self.marked.last().map(|(at, _)| at.0 as usize)
+    }
+
+    /// The trailer of the prompt before that `prompt`, which shares `shared` tokens with the
+    /// sequence, went on without, when it parts within that prompt and shows one.
+    fn shown(&self, shared: usize, prompt: &[TokenId], tokenizer: &Tokenizer) -> Option<Trailer> {
+        let before = self.before().filter(|&before| shared < before)?;
+        Trailer::taken(&self.read[..before], shared, prompt, tokenizer)
+    }
+
     /// Where the sequence goes back to for `prompt`, which shares `shared` tokens with it: the
     /// prompt's end where its logits are kept, else the last token it shares short of its end;
     /// `None` when the prompt goes on after all it has read.
@@ -699,7 +709,7 @@ impl<'d, 'a, S> Conversation<'d, 'a, S> {
                 .find(|at| **at <= to)
                 .map_or(0, |at| at.0 as usize),
         };
-        let before = (self.marked.last()).map_or(self.read.len(), |(at, _)| at.0 as usize);
+        let before = self.before().unwrap_or(self.read.len());
         // What stands in front of the first user turn is alike in many conversations.
         let turn = self.last_user.filter(|_| self.several);
         Offer {
