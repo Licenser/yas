@@ -29,43 +29,50 @@
 </header>
 <main>
   <section id="chat" class="view chat" aria-label="Chat">
-    <div class="hello">
-      <svg class="sign hello__sign" aria-hidden="true">
-        <use class="sign__tube" href="#tubes"/>
-        <g class="sign__lit"><use class="sign__glow" href="#tubes"/><use class="sign__core" href="#tubes"/></g>
-      </svg>
-      <p class="hello__text" id="hello"></p>
-    </div>
-    <section class="card meters loading" id="loading" aria-label="Loading the model" hidden></section>
-    <div class="messages" id="messages"></div>
-    <p class="notice" id="notice" role="status" hidden></p>
-    <form class="key" id="key" hidden>
-      <label for="key-text">API key</label>
-      <input id="key-text" type="password" autocomplete="off" required>
-      <button type="submit">Use</button>
-    </form>
-    <form class="composer" id="composer">
-      <label class="unseen" for="entry">Message</label>
-      <textarea id="entry" rows="1" placeholder="Message" required autofocus></textarea>
-      <div class="composer__tools">
-        <fieldset class="effort" id="effort" title="How much the model thinks before it answers. A change in the middle of a chat may have it read the chat again.">
-          <legend class="unseen">Thinking</legend>
-        </fieldset>
-        <label class="unseen" for="budget">Most tokens to think for</label>
-        <select id="budget" title="Most tokens to think for" hidden>
-          <option value="">No limit</option>
-          <option value="1024">Up to 1k</option>
-          <option value="2048">Up to 2k</option>
-          <option value="4096">Up to 4k</option>
-          <option value="8192">Up to 8k</option>
-          <option value="16384">Up to 16k</option>
-        </select>
-        <button type="button" class="quiet" id="new">New chat</button>
-        <span class="composer__hint">Shift + Enter for a new line</span>
-        <button type="submit" id="send">Send</button>
-        <button type="button" id="stop" hidden>Stop</button>
+    <aside class="chats" id="chats" aria-label="Chats" popover>
+      <button type="button" id="new">New chat</button>
+      <ul class="chats__list" id="kept"></ul>
+      <p class="chats__note">Chats are kept in this browser only. When it has no room left, the oldest go.</p>
+    </aside>
+    <div class="talk">
+      <div class="hello">
+        <svg class="sign hello__sign" aria-hidden="true">
+          <use class="sign__tube" href="#tubes"/>
+          <g class="sign__lit"><use class="sign__glow" href="#tubes"/><use class="sign__core" href="#tubes"/></g>
+        </svg>
+        <p class="hello__text" id="hello"></p>
       </div>
-    </form>
+      <section class="card meters loading" id="loading" aria-label="Loading the model" hidden></section>
+      <div class="messages" id="messages"></div>
+      <p class="notice" id="notice" role="status" hidden></p>
+      <form class="key" id="key" hidden>
+        <label for="key-text">API key</label>
+        <input id="key-text" type="password" autocomplete="off" required>
+        <button type="submit">Use</button>
+      </form>
+      <form class="composer" id="composer">
+        <label class="unseen" for="entry">Message</label>
+        <textarea id="entry" rows="1" placeholder="Message" required autofocus></textarea>
+        <div class="composer__tools">
+          <fieldset class="effort" id="effort" title="How much the model thinks before it answers. A change in the middle of a chat may have it read the chat again.">
+            <legend class="unseen">Thinking</legend>
+          </fieldset>
+          <label class="unseen" for="budget">Most tokens to think for</label>
+          <select id="budget" title="Most tokens to think for" hidden>
+            <option value="">No limit</option>
+            <option value="1024">Up to 1k</option>
+            <option value="2048">Up to 2k</option>
+            <option value="4096">Up to 4k</option>
+            <option value="8192">Up to 8k</option>
+            <option value="16384">Up to 16k</option>
+          </select>
+          <button type="button" class="quiet composer__chats" popovertarget="chats">Chats</button>
+          <span class="composer__hint">Shift + Enter for a new line</span>
+          <button type="submit" id="send">Send</button>
+          <button type="button" id="stop" hidden>Stop</button>
+        </div>
+      </form>
+    </div>
   </section>
   <section id="stats" class="view stats" aria-label="Stats" hidden>
     <p class="notice" id="stats-notice" role="status" hidden></p>

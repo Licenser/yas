@@ -99,10 +99,21 @@ body::before {
   background:
     linear-gradient(var(--grid) 1px, transparent 1px) 0 -1px / 32px 32px,
     linear-gradient(90deg, var(--grid) 1px, transparent 1px) -1px 0 / 32px 32px;
-  mask-image: linear-gradient(90deg, #000, transparent 32%, transparent 68%, #000);
+  mask-image: linear-gradient(
+    90deg,
+    #000,
+    transparent calc(50% - 420px),
+    transparent calc(50% + 420px),
+    #000
+  );
 }
 
-@media (max-width: 900px) {
+/* Beside the kept chats the grid's middle is the talk's. */
+body:has(.chat:not([hidden]))::before {
+  left: 264px;
+}
+
+@media (max-width: 1000px) {
   body::before {
     content: none;
   }
@@ -342,9 +353,150 @@ select {
 /* The chat: the conversation above, scrolling by itself, and the entry below it. */
 .chat {
   display: flex;
-  flex-direction: column;
   padding: 0;
   overflow: hidden;
+}
+
+.talk {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+/* The kept chats stand beside the talk, or open over it where the page is narrow. */
+.chats {
+  position: static;
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 12px;
+  width: 264px;
+  height: auto;
+  margin: 0;
+  padding: 16px 12px 12px;
+  border: 0;
+  border-right: 1px solid var(--border);
+  background: var(--surface);
+  color: inherit;
+}
+
+.chats__list {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow: auto;
+}
+
+.chats__note {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
+.kept {
+  position: relative;
+}
+
+.kept button {
+  --edge: transparent;
+  --fill: transparent;
+  font: inherit;
+}
+
+.kept__open {
+  --cut: 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: start;
+  width: 100%;
+  height: auto;
+  padding: 8px 36px 8px 14px;
+  color: var(--ink-2);
+  text-align: left;
+}
+
+.kept .kept__open:hover {
+  --fill: var(--raised);
+  color: var(--ink);
+}
+
+.kept .kept__open[aria-current] {
+  --fill: var(--track);
+  color: var(--ink);
+}
+
+.kept__name {
+  width: 100%;
+  font-size: 14px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.kept__when {
+  color: var(--ink-2);
+  font: 11px/1.5 var(--mono);
+}
+
+.kept button.kept__delete {
+  position: absolute;
+  top: 8px;
+  right: 4px;
+  height: 28px;
+  padding: 0 8px;
+  color: var(--ink-2);
+  font: 600 16px/1 var(--display);
+  opacity: 0;
+}
+
+.kept:hover .kept__delete,
+.kept:focus-within .kept__delete,
+.kept--asked .kept__delete {
+  opacity: 1;
+}
+
+.kept .kept__delete:hover {
+  color: var(--ink);
+}
+
+.kept.kept--asked .kept__delete {
+  --cut: 6px;
+  --fill: var(--warn);
+  color: var(--on-accent);
+  font-size: 12px;
+}
+
+.composer__chats {
+  display: none;
+}
+
+@media (hover: none) {
+  .kept button.kept__delete {
+    opacity: 1;
+  }
+}
+
+@media (max-width: 1000px) {
+  .chats {
+    position: fixed;
+    inset: 0 auto 0 0;
+    width: min(300px, 85vw);
+    height: 100%;
+  }
+
+  .chats:not(:popover-open) {
+    display: none;
+  }
+
+  .chats::backdrop {
+    background: rgb(0 0 0 / 0.6);
+  }
+
+  .composer__chats {
+    display: block;
+  }
 }
 
 /* An empty chat shows the sign in its middle, over the entry. */
@@ -365,7 +517,7 @@ select {
   color: var(--ink-2);
 }
 
-.chat:has(.messages:empty) {
+.talk:has(.messages:empty) {
   justify-content: center;
   padding-bottom: 8vh;
 }
@@ -374,7 +526,7 @@ select {
   display: none;
 }
 
-.chat:has(.messages:empty) .hello {
+.talk:has(.messages:empty) .hello {
   display: block;
 }
 
@@ -467,7 +619,7 @@ select {
   color: var(--warn);
 }
 
-.chat .notice,
+.talk .notice,
 .key,
 .composer {
   width: calc(100% - 32px);
@@ -475,7 +627,7 @@ select {
   margin: 0 auto;
 }
 
-.chat .notice {
+.talk .notice {
   margin-bottom: 12px;
   padding: 10px 14px;
   border-left: 3px solid var(--warn);
@@ -588,11 +740,6 @@ select {
 
 #stop {
   --edge: var(--accent);
-}
-
-/* There is nothing to clear in an empty chat. */
-.chat:has(.messages:empty) #new {
-  display: none;
 }
 
 @media (max-width: 640px) {

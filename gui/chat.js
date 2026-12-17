@@ -1,5 +1,6 @@
 // The chat: sends the conversation and shows each answer as the server writes it.
 import { html } from "./charts.js";
+import { blank, chatList, keep, open, shown as lastShown } from "./chats.js";
 import { copyButton } from "./copy.js";
 import { effort, offer } from "./effort.js";
 import { loaded } from "./loading.js";
@@ -27,12 +28,15 @@ const budget = document.getElementById("budget");
 const send = document.getElementById("send");
 const stop = document.getElementById("stop");
 const fresh = document.getElementById("new");
+const chats = document.getElementById("chats");
 
 const server = new Server(location.origin, () => localStorage.getItem(KEY));
-// The conversation on the screen, as the server takes it.
-let messages = [];
-// Ends the answer being written, while there is one.
-let end = null;
+// The chat on the screen, and when its kept messages stand there.
+let chat = blank();
+let drawn = Promise.resolve();
+// The answer being written in that chat, while there is one: how to end it, and how to keep it as
+// far as it has come.
+let live = null;
 // Whether the list stays at its end, where it was scrolled to last, and the next frame of that.
 let pinned = true;
 let top = 0;
@@ -99,7 +103,14 @@ function follow() {
     list.scrollTop += jump ? ahead : Math.ceil(ahead * GLIDE);
   }
   top = list.scrollTop;
-  if (end || (pinned && ahead > 1)) gliding = requestAnimationFrame(follow);
+  if (live || (pinned && ahead > 1)) gliding = requestAnimationFrame(follow);
+}
+
+// The blocks of an answer's `content` from the server's HTML, or its lines without that.
+async function blocks(content, text) {
+  const markup = await server.html(content).catch(() => null);
+  text.classList.toggle("answer--plain", markup === null);
+  return markup === null ? lines(content) : parsed(markup);
 }
 
 // Types `answer` into the parts of its message until it is whole, its reasoning as it is and its
@@ -122,9 +133,7 @@ async function draw(answer, { thinking, thought, text }) {
     }
     if (shown !== answer.content) {
       const content = answer.content;
-      const translated = await server.html(content).catch(() => null);
-      text.classList.toggle("answer--plain", translated === null);
-      writing.give(translated === null ? lines(content) : parsed(translated));
+      writing.give(await blocks(content, text));
       shown = content;
     }
     if (!answer.whole) await sleep(PAUSE);
@@ -169,6 +178,55 @@ function copyable(text) {
   }
 }
 
+// Puts under an answer what it took and how it ended, and the buttons that copy it and its code.
+function sign({ text, meta }, { content, usage, timings, finish }) {
+  copyable(text);
+  const whole = copyButton("this answer", () => content);
+  meta.replaceChildren(...figures(usage, timings, finish), whole);
+}
+
+// Puts the kept `messages` on the screen.
+async function drawKept(messages) {
+  const answers = messages.map(async (message) => {
+    const parts = add(message.role);
+    if (message.role === "user") {
+      parts.text.textContent = message.content;
+      return;
+    }
+    if (message.thought) {
+      parts.thinking.hidden = false;
+      parts.thought.append(...lines(message.thought));
+    }
+    parts.text.replaceChildren(...(await blocks(message.content, parts.text)));
+    sign(parts, message);
+  });
+  await Promise.all(answers);
+}
+
+// Ends the answer being written, and shows `next` in place of the chat on the screen.
+function show(next) {
+  live?.end();
+  live = null;
+  busy(false);
+  chat = next;
+  list.replaceChildren();
+  say("");
+  drawList(chat.id);
+  drawn = drawKept(chat.messages).then(() => {
+    if (chat !== next) return;
+    list.scrollTop = list.scrollHeight;
+    top = list.scrollTop;
+  });
+  if (chats.matches(":popover-open")) chats.hidePopover();
+}
+
+// Keeps `kept` among the browser's chats, unless it was deleted.
+function store(kept) {
+  if (kept.deleted) return;
+  if (!keep(kept)) say("The browser has no room to keep this chat.");
+  drawList();
+}
+
 function grow() {
   entry.style.height = "auto";
   entry.style.height = `${entry.scrollHeight}px`;
@@ -179,12 +237,13 @@ function busy(on) {
   stop.hidden = !on;
 }
 
-// Sends the conversation with the entry as its next message, and shows the answer.
+// Sends the chat with the entry as its next message, and shows the answer.
 async function ask() {
+  await drawn;
   const content = entry.value.trim();
-  if (!content || end) return;
-  const talk = messages;
-  talk.push({ role: "user", content });
+  if (!content || live) return;
+  const talk = chat;
+  talk.messages.push({ role: "user", content });
   const asked = add("user");
   asked.text.textContent = content;
   const answered = add("assistant");
@@ -194,49 +253,69 @@ async function ask() {
   say("");
 
   const answer = { thought: "", content: "", whole: false };
+  const reply = { role: "assistant", content: "", thought: "", finish: "stopped" };
   const control = new AbortController();
-  end = () => control.abort();
+  const mine = {
+    end: () => control.abort(),
+    keep: () => {
+      Object.assign(reply, { content: answer.content, thought: answer.thought });
+      if (reply.content) store({ ...talk, messages: [...talk.messages, reply] });
+    },
+  };
+  live = mine;
   busy(true);
   pinned = true;
   cancelAnimationFrame(gliding);
   follow();
   const drawing = draw(answer, answered);
-  let usage = null;
-  let timings = null;
-  let finish = null;
   try {
     const asking = { effort: effort(), budget: Number(budget.value) };
-    for await (const event of server.answer(talk, asking, control.signal)) {
+    const sent = talk.messages.map(({ role, content }) => ({ role, content }));
+    for await (const event of server.answer(sent, asking, control.signal)) {
       if (event.thought) answer.thought += event.thought;
       if (event.text) answer.content += event.text;
-      if (event.finish) finish = event.finish;
-      if (event.usage) ({ usage, timings } = event);
+      if (event.finish) reply.finish = event.finish;
+      if (event.usage) Object.assign(reply, { usage: event.usage, timings: event.timings });
     }
   } catch (error) {
-    if (control.signal.aborted) finish = "stopped";
-    else refused(error);
+    if (!control.signal.aborted) refused(error);
   }
   answer.whole = true;
-  await drawing;
-  answered.message.classList.remove("message--live");
-  end = null;
-  busy(false);
+  mine.keep();
+  // An unanswered message goes back to the entry, so the chat holds what was answered.
+  if (reply.content) talk.messages.push(reply);
+  else talk.messages.pop();
+  if (live !== mine) return;
 
-  if (answer.content) {
-    talk.push({ role: "assistant", content: answer.content });
-    const whole = copyButton("this answer", () => answer.content);
-    copyable(answered.text);
-    answered.meta.replaceChildren(...figures(usage, timings, finish), whole);
+  await drawing;
+  if (live !== mine) return;
+  live = null;
+  busy(false);
+  answered.message.classList.remove("message--live");
+  if (reply.content) {
+    sign(answered, reply);
   } else {
-    // An unanswered message goes back to the entry, so the conversation holds what was answered.
-    talk.pop();
     asked.message.remove();
     answered.message.remove();
-    if (talk === messages && !entry.value) entry.value = content;
+    if (!entry.value) entry.value = content;
     grow();
   }
   entry.focus();
 }
+
+const drawList = chatList(document.getElementById("kept"), {
+  choose: (id) => {
+    if (id !== chat.id) show(open(id));
+  },
+  dropped: (id) => {
+    if (id !== chat.id) {
+      drawList();
+      return;
+    }
+    chat.deleted = true;
+    show(blank());
+  },
+});
 
 composer.addEventListener("submit", (event) => {
   event.preventDefault();
@@ -259,20 +338,20 @@ budget.value = localStorage.getItem(BUDGET) ?? "";
 // A kept budget the menu does not offer selects nothing.
 if (budget.selectedIndex === -1) budget.value = "";
 budget.addEventListener("change", () => localStorage.setItem(BUDGET, budget.value));
-stop.addEventListener("click", () => end?.());
+stop.addEventListener("click", () => live?.end());
 fresh.addEventListener("click", () => {
-  end?.();
-  messages = [];
-  list.replaceChildren();
-  say("");
+  show(blank());
   entry.focus();
 });
+// A page that is closed keeps the answer as far as it has come.
+addEventListener("pagehide", () => live?.keep());
 keyForm.addEventListener("submit", (event) => {
   event.preventDefault();
   localStorage.setItem(KEY, keyText.value);
   keyText.value = "";
   keyForm.hidden = true;
-  say("");
+  show(chat);
   greet();
 });
+show(lastShown());
 greet();

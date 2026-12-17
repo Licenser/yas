@@ -35,6 +35,7 @@ const BUILT_IN: &[(&str, &[u8])] = &[
     ),
     ("charts.js", include_bytes!("../gui/charts.js")),
     ("chat.js", include_bytes!("../gui/chat.js")),
+    ("chats.js", include_bytes!("../gui/chats.js")),
     ("copy.js", include_bytes!("../gui/copy.js")),
     ("effort.js", include_bytes!("../gui/effort.js")),
     ("experts.js", include_bytes!("../gui/experts.js")),
