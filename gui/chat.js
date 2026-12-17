@@ -2,7 +2,7 @@
 import { html } from "./charts.js";
 import { blank, chatList, keep, open, shown as lastShown } from "./chats.js";
 import { copyButton } from "./copy.js";
-import { effort, offer } from "./effort.js";
+import { offer, wanted } from "./effort.js";
 import { loaded } from "./loading.js";
 import { KEY, Refused, Server } from "./server.js";
 import { lines, parsed, typing } from "./typing.js";
@@ -13,8 +13,6 @@ const PAUSE = 150;
 // not ask for less motion.
 const GLIDE = 0.16;
 const STILL = matchMedia("(prefers-reduced-motion: reduce)");
-// Where the browser keeps the thinking budget between visits.
-const BUDGET = "yas-thinking-budget";
 
 const list = document.getElementById("messages");
 const notice = document.getElementById("notice");
@@ -24,7 +22,6 @@ const keyForm = document.getElementById("key");
 const keyText = document.getElementById("key-text");
 const composer = document.getElementById("composer");
 const entry = document.getElementById("entry");
-const budget = document.getElementById("budget");
 const send = document.getElementById("send");
 const stop = document.getElementById("stop");
 const fresh = document.getElementById("new");
@@ -64,7 +61,7 @@ async function greet() {
     await loaded(server);
     const loadedModel = await server.model();
     const name = loadedModel?.id;
-    offer(loadedModel?.reasoning_efforts ?? []);
+    if (loadedModel) offer(loadedModel.thinking);
     model.textContent = name ?? "no model loaded";
     hello.textContent = name ? `${name} is ready.` : "No model is loaded.";
     document.documentElement.classList.toggle("lit", Boolean(name));
@@ -269,7 +266,7 @@ async function ask() {
   follow();
   const drawing = draw(answer, answered);
   try {
-    const asking = { effort: effort(), budget: Number(budget.value) };
+    const asking = wanted();
     const sent = talk.messages.map(({ role, content }) => ({ role, content }));
     for await (const event of server.answer(sent, asking, control.signal)) {
       if (event.thought) answer.thought += event.thought;
@@ -334,10 +331,6 @@ entry.addEventListener("keydown", (event) => {
     composer.requestSubmit();
   }
 });
-budget.value = localStorage.getItem(BUDGET) ?? "";
-// A kept budget the menu does not offer selects nothing.
-if (budget.selectedIndex === -1) budget.value = "";
-budget.addEventListener("change", () => localStorage.setItem(BUDGET, budget.value));
 stop.addEventListener("click", () => live?.end());
 fresh.addEventListener("click", () => {
   show(blank());

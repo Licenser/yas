@@ -1,11 +1,11 @@
 use super::{
     Arguments, AssistantMessage, ChatCompletion, ChatCompletionChunk, ChatCompletionRequest,
     Choice, ChoiceIndex, ChunkChoice, CompletionId, Content, ContentPart, Delta, ErrorBody,
-    ErrorKind, ErrorResponse, FinishReason, FrequencyPenalty, Function, FunctionCall, LogitBias,
-    Logprob, Logprobs, Message, MinP, Model, ModelId, ModelList, PresencePenalty, Reasoning,
-    ReasoningBudget, ReasoningEffort, RepetitionPenalty, Role, Seed, Stop, StreamOptions,
-    Temperature, Thinking, Timings, TokenLogprob, Tool, ToolCall, ToolCallId, TopK, TopLogprobs,
-    TopP, UnixSeconds, Usage,
+    ErrorKind, ErrorResponse, FinishReason, FrequencyPenalty, Function, FunctionCall, Level,
+    LogitBias, Logprob, Logprobs, Message, MinP, Model, ModelId, ModelList, PresencePenalty,
+    Reasoning, ReasoningBudget, ReasoningEffort, RepetitionPenalty, Role, Seed, Stop,
+    StreamOptions, Temperature, Thinking, ThinkingMenu, Timings, TokenLogprob, Tool, ToolCall,
+    ToolCallId, TopK, TopLogprobs, TopP, UnixSeconds, Usage,
 };
 use crate::stats::Stretch;
 use crate::tokens::{TokenCount, TokenId};
@@ -459,6 +459,42 @@ fn a_tool_choice_that_forces_a_call_is_refused_by_name() {
     }
 }
 
+/// A page offers no thinking, then each level the model tells apart, or thinking alone where it
+/// tells none; and limits that double up to half of the context.
+#[test]
+fn the_menu_offers_what_the_model_tells_apart_and_limits_within_its_context() {
+    let menu = ThinkingMenu::new(&[], TokenCount(9000));
+    assert_eq!(
+        written(&menu),
+        json!({
+            "levels": [
+                {"effort": "none", "name": "Off", "reads": ["none"]},
+                {"effort": "high", "name": "On",
+                 "reads": ["minimal", "low", "medium", "high", "xhigh", "max"]},
+            ],
+            "budgets": [1024, 2048, 4096],
+        })
+    );
+    let level = |effort, reads: &[ReasoningEffort]| Level {
+        effort,
+        reads: reads.to_vec(),
+    };
+    let low = level(ReasoningEffort::Low, &[ReasoningEffort::Low]);
+    let more = [ReasoningEffort::Xhigh, ReasoningEffort::Max];
+    let levels = [low, level(ReasoningEffort::Xhigh, &more)];
+    assert_eq!(
+        written(&ThinkingMenu::new(&levels, TokenCount(1000))),
+        json!({
+            "levels": [
+                {"effort": "none", "name": "Off", "reads": ["none"]},
+                {"effort": "low", "name": "Low", "reads": ["low"]},
+                {"effort": "xhigh", "name": "Extra", "reads": ["xhigh", "max"]},
+            ],
+            "budgets": [],
+        })
+    );
+}
+
 proptest! {
     /// Messages are written for a chat template in the form they were read in, but `developer`
     /// under its older name and a call's arguments as the object their text holds.
@@ -755,13 +791,16 @@ proptest! {
                     created: UnixSeconds(*created),
                     owned_by: owned_by.clone(),
                     reasoning_efforts: Vec::new(),
+                    thinking: ThinkingMenu::new(&[], TokenCount(0)),
                 })
                 .collect(),
         };
         let data: Vec<Value> = models
             .iter()
             .map(|(id, created, owned_by)| {
-                json!({"id": id, "object": "model", "created": created, "owned_by": owned_by})
+                let thinking = written(&ThinkingMenu::new(&[], TokenCount(0)));
+                json!({"id": id, "object": "model", "created": created, "owned_by": owned_by,
+                    "thinking": thinking})
             })
             .collect();
         prop_assert_eq!(written(&list), json!({"object": "list", "data": data}));

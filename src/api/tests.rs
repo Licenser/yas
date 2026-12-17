@@ -173,6 +173,9 @@ async fn models_lists_the_loaded_model() {
     assert_eq!(list["data"][0]["owned_by"], "yas");
     let efforts = json!(["minimal", "low", "medium", "high", "xhigh", "max"]);
     assert_eq!(list["data"][0]["reasoning_efforts"], efforts);
+    let thinking = &list["data"][0]["thinking"];
+    assert_eq!(thinking["levels"].as_array().unwrap().len(), 7);
+    assert_eq!(thinking["levels"][1]["effort"], "minimal");
 }
 
 #[tokio::test]

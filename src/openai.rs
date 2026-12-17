@@ -548,7 +548,7 @@ pub enum ReasoningEffort {
 
 impl ReasoningEffort {
     /// The efforts of a model that thinks, from the least up.
-    const THINKING: [Self; 6] = [
+    pub(crate) const THINKING: [Self; 6] = [
         Self::Minimal,
         Self::Low,
         Self::Medium,
@@ -567,12 +567,87 @@ impl ReasoningEffort {
         Self::Xhigh,
     ];
 
+    /// What a page calls the effort.
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "Off",
+            Self::Minimal => "Minimal",
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::Xhigh => "Extra",
+            Self::Max => "Max",
+        }
+    }
+
     /// The efforts to ask a template for in turn that refuses this one: those above it, then those
     /// below, the nearest first.
     pub(crate) fn instead(self) -> impl Iterator<Item = Self> {
         let above = (Self::THINKING.into_iter()).filter(move |&other| other > self);
         let below = (Self::THINKING.into_iter().rev()).filter(move |&other| other < self);
         above.chain(below)
+    }
+}
+
+/// A reasoning effort the model tells apart from others.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Level {
+    /// The plainest name a request can ask for it by.
+    pub effort: ReasoningEffort,
+    /// The efforts the model reads as this one, itself among them.
+    pub reads: Vec<ReasoningEffort>,
+}
+
+/// What a page offers of the model's thinking.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct ThinkingMenu {
+    /// How much the model may think, from not at all up.
+    levels: Vec<MenuLevel>,
+    /// The limits on an answer's reasoning, from the least up.
+    budgets: Vec<TokenCount>,
+}
+
+/// One choice of how much the model thinks.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct MenuLevel {
+    /// The `reasoning_effort` that asks for it.
+    effort: ReasoningEffort,
+    name: &'static str,
+    /// The efforts that come to the same, itself among them.
+    reads: Vec<ReasoningEffort>,
+}
+
+impl ThinkingMenu {
+    /// The least limit on offer.
+    const LEAST: TokenCount = TokenCount(1 << 10);
+
+    /// The menu of a model that tells `levels` apart, or only whether it thinks where there are
+    /// none, and reads `context` tokens: each limit twice the one before, and the most half of the
+    /// context, which leaves as much for the prompt and the answer's text.
+    #[must_use]
+    pub fn new(levels: &[Level], context: TokenCount) -> Self {
+        let off = MenuLevel {
+            effort: ReasoningEffort::None,
+            name: ReasoningEffort::None.name(),
+            reads: vec![ReasoningEffort::None],
+        };
+        let on = levels.is_empty().then(|| MenuLevel {
+            effort: ReasoningEffort::High,
+            name: "On",
+            reads: ReasoningEffort::THINKING.to_vec(),
+        });
+        let told = levels.iter().map(|level| MenuLevel {
+            effort: level.effort,
+            name: level.effort.name(),
+            reads: level.reads.clone(),
+        });
+        let budgets = std::iter::successors(Some(Self::LEAST.0), |budget| budget.checked_mul(2));
+        Self {
+            levels: std::iter::once(off).chain(on).chain(told).collect(),
+            budgets: (budgets.take_while(|&budget| budget <= context.0 / 2))
+                .map(TokenCount)
+                .collect(),
+        }
     }
 }
 
@@ -903,6 +978,7 @@ pub struct Model {
     /// The reasoning efforts the model tells apart, from the least up.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub reasoning_efforts: Vec<ReasoningEffort>,
+    pub thinking: ThinkingMenu,
 }
 
 /// The body of an error response.

@@ -151,21 +151,55 @@ fn a_template_gets_an_effort_it_takes() {
     }
 }
 
-/// Of the efforts a template words alike, the one with the plainest name is told; a template that
-/// words them all alike has none to choose from.
+/// Of the efforts a template words alike, the one with the plainest name is told, with the others
+/// and with those it stands in for; a template that words them all alike has none to choose from.
 #[test]
-fn efforts_are_those_the_template_tells_apart() {
-    use ReasoningEffort::{High, Low, Max, Medium};
-    assert_eq!(DEEPSEEK_TEMPLATE.efforts(), [Low, High, Max]);
+fn levels_are_the_efforts_the_template_tells_apart() {
+    use ReasoningEffort::{High, Low, Max, Medium, Minimal, Xhigh};
+    let told = |template: &ChatTemplate| -> Vec<(ReasoningEffort, Vec<ReasoningEffort>)> {
+        let levels = template.levels().into_iter();
+        levels.map(|level| (level.effort, level.reads)).collect()
+    };
+    let deepseek = told(&DEEPSEEK_TEMPLATE)
+        .into_iter()
+        .map(|(effort, _)| effort);
+    assert_eq!(deepseek.collect::<Vec<_>>(), [Low, High, Max]);
     let refusing = "{% if reasoning_effort == 'high' %}{% set reasoning_effort = 'xhigh' %}{% endif %}\
                     {% if reasoning_effort not in ('xhigh', 'medium', 'low') %}\
                     {{ raise_exception('refused') }}{% endif %}{{ reasoning_effort }}";
-    let efforts = |source: &str| {
-        let template = ChatTemplate::new(source.to_owned(), BOS, EOS).unwrap();
-        template.efforts()
+    let of = |source: &str| told(&ChatTemplate::new(source.to_owned(), BOS, EOS).unwrap());
+    let expected = [
+        (Low, vec![Low, Minimal]),
+        (Medium, vec![Medium]),
+        (High, vec![High, Xhigh, Max]),
+    ];
+    assert_eq!(of(refusing), expected);
+    assert_eq!(of("{{ messages[0].content }}"), []);
+}
+
+/// Every effort is read as one level, the one whose prompt the template writes for it.
+#[test]
+fn each_effort_is_read_as_the_level_that_its_prompt_is_of() {
+    let messages = [Message::User {
+        content: Content::Text("Hi".into()),
+    }];
+    let prompt = |effort| {
+        let effort = Some(effort);
+        let reasoning = Reasoning {
+            thinking: Thinking::On,
+            effort,
+        };
+        DEEPSEEK_TEMPLATE
+            .render(&messages, &[], true, reasoning)
+            .unwrap()
     };
-    assert_eq!(efforts(refusing), [Low, Medium, High]);
-    assert_eq!(efforts("{{ messages[0].content }}"), []);
+    let levels = DEEPSEEK_TEMPLATE.levels();
+    for effort in ReasoningEffort::THINKING {
+        let mut reading = levels.iter().filter(|level| level.reads.contains(&effort));
+        let level = reading.next().unwrap();
+        assert_eq!(reading.next(), None, "{effort:?}");
+        assert_eq!(prompt(effort), prompt(level.effort), "{effort:?}");
+    }
 }
 
 #[test]

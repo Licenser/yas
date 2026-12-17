@@ -35,7 +35,8 @@ export class Server {
     return response;
   }
 
-  // The loaded model, with its name and the efforts it tells apart, or nothing while none is loaded.
+  // The loaded model, with its name and what it offers of its thinking, or nothing while none is
+  // loaded.
   async model() {
     const list = await (await this.ask("/v1/models")).json();
     return list.data[0];
@@ -64,12 +65,12 @@ export class Server {
   }
 
   // The answer to `messages` as it is written: its reasoning and texts, then how it ended and what
-  // it took. The model reasons with `effort`, not at all when that is empty, and for up to `budget`
+  // it took. The model reasons with `effort`, as the server's menu names it, and for up to `budget`
   // tokens, or any number when that is 0.
   async *answer(messages, { effort, budget }, signal) {
     const body = { messages, stream: true, stream_options: { include_usage: true } };
     if (effort) body.reasoning_effort = effort;
-    if (effort && budget) body.reasoning_budget_tokens = budget;
+    if (budget) body.reasoning_budget_tokens = budget;
     const response = await this.ask("/v1/chat/completions", body, signal);
     for await (const data of events(response.body)) {
       if (data === "[DONE]") return;

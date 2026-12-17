@@ -1,48 +1,50 @@
-// How much the model is asked to think: one button for each effort it tells apart, and one for none.
+// How much the model is asked to think: one button for each level the server offers, and the most
+// tokens it may take.
 import { html } from "./charts.js";
 
-// Where the browser keeps the effort between visits.
+// Where the browser keeps the effort and the limit between visits.
 const EFFORT = "yas-effort";
-// Every effort a model may know, from the least up, with the name of its button.
-const NAMES = {
-  minimal: "Minimal",
-  low: "Low",
-  medium: "Medium",
-  high: "High",
-  xhigh: "Extra",
-  max: "Max",
-};
-const ORDER = Object.keys(NAMES);
+const BUDGET = "yas-thinking-budget";
 
 const group = document.getElementById("effort");
 const budget = document.getElementById("budget");
+// The effort that asks for no thinking.
+let off;
 
-// The effort that is chosen, empty for no thinking.
-export const effort = () => group.querySelector("input:checked")?.value ?? "";
+// What a request asks of the model's thinking: the effort that is chosen, and the most tokens to
+// think for, 0 for any number.
+export function wanted() {
+  const effort = group.querySelector("input:checked")?.value;
+  return { effort, budget: effort === off ? 0 : Number(budget.value) };
+}
 
-// Offers the `efforts` the model tells apart, or thinking on and off where it tells none.
-export function offer(efforts) {
-  const known = ORDER.filter((name) => efforts.includes(name));
-  const offered = known.length ? known : ["high"];
-  // The model reads an effort it does not tell apart as the next one up, else as its highest.
-  const kept = ORDER.indexOf(localStorage.getItem(EFFORT));
-  const above = offered.find((name) => ORDER.indexOf(name) >= kept) ?? offered.at(-1);
-  const chosen = kept < 0 ? "" : above;
-  const buttons = ["", ...offered].map((value) => {
+// Offers the `levels` and the `budgets` of the server's menu, and chooses the ones kept.
+export function offer({ levels, budgets }) {
+  const kept = localStorage.getItem(EFFORT);
+  const chosen = levels.find((level) => level.reads.includes(kept)) ?? levels[0];
+  off = levels[0]?.effort;
+  const buttons = levels.map((level) => {
     const button = html("label", "effort__level");
     const input = html("input", "unseen");
-    Object.assign(input, { type: "radio", name: "effort", value, checked: value === chosen });
-    const on = known.length ? NAMES[value] : "On";
-    button.append(input, value ? on : "Off");
+    const [value, checked] = [level.effort, level === chosen];
+    Object.assign(input, { type: "radio", name: "effort", value, checked });
+    button.append(input, level.name);
     return button;
   });
   const title = html("span", "effort__title", "Thinking");
   group.replaceChildren(group.querySelector("legend"), title, ...buttons);
-  budget.hidden = !chosen;
+  group.hidden = !levels.length;
+  const limits = budgets.map((most) => new Option(`Up to ${most / 1024}k`, most));
+  budget.replaceChildren(new Option("No limit", ""), ...limits);
+  budget.value = localStorage.getItem(BUDGET) ?? "";
+  // A kept limit the menu does not offer selects nothing.
+  if (budget.selectedIndex === -1) budget.value = "";
+  budget.hidden = chosen?.effort === off;
 }
 
 group.addEventListener("change", () => {
-  localStorage.setItem(EFFORT, effort());
-  budget.hidden = !effort();
+  localStorage.setItem(EFFORT, wanted().effort);
+  budget.hidden = wanted().effort === off;
 });
-offer([]);
+budget.addEventListener("change", () => localStorage.setItem(BUDGET, budget.value));
+offer({ levels: [], budgets: [] });

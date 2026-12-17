@@ -1,7 +1,7 @@
 //! Renders a conversation into prompt text with a model's Jinja chat template, as Hugging Face's
 //! `apply_chat_template` does.
 
-use crate::openai::{Content, Message, Reasoning, ReasoningEffort, Thinking, Tool};
+use crate::openai::{Content, Level, Message, Reasoning, ReasoningEffort, Thinking, Tool};
 use minijinja::syntax::SyntaxConfig;
 use minijinja::value::{Kwargs, Serde, Value};
 use minijinja::{Environment, Error, ErrorKind, context};
@@ -75,31 +75,45 @@ impl ChatTemplate {
     }
 
     /// The reasoning efforts the template words differently, from the least up, each under the
-    /// plainest of its names; none where they all read the same.
+    /// plainest of its names, with those it words alike and those it stands in for; none where they
+    /// all read the same.
     #[must_use]
-    pub fn efforts(&self) -> Vec<ReasoningEffort> {
+    pub fn levels(&self) -> Vec<Level> {
         let content = Content::Text("Hi".into());
         let messages = [Message::User { content }];
         let mut prompts = Vec::new();
-        let mut efforts = Vec::new();
+        let mut levels: Vec<Level> = Vec::new();
+        let mut refused = Vec::new();
         for effort in ReasoningEffort::PLAINEST {
             let reasoning = Reasoning {
                 thinking: Thinking::On,
                 effort: Some(effort),
             };
             let Ok(prompt) = self.render_with(&messages, &[], true, reasoning) else {
+                refused.push(effort);
                 continue;
             };
-            if !prompts.contains(&prompt) {
+            if let Some(alike) = prompts.iter().position(|other| *other == prompt) {
+                levels[alike].reads.push(effort);
+            } else {
                 prompts.push(prompt);
-                efforts.push(effort);
+                let reads = vec![effort];
+                levels.push(Level { effort, reads });
             }
         }
-        if efforts.len() < 2 {
+        if levels.len() < 2 {
             return Vec::new();
         }
-        efforts.sort_unstable();
-        efforts
+        for effort in refused {
+            let taken = |other: ReasoningEffort| {
+                levels.iter().position(|level| level.reads.contains(&other))
+            };
+            if let Some(at) = effort.instead().find_map(taken) {
+                levels[at].reads.push(effort);
+            }
+        }
+        levels.sort_unstable_by_key(|level| level.effort);
+        levels
     }
 
     /// The prompt as [`Self::render`] gives it, or the template's refusal of the effort.
