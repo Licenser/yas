@@ -1,5 +1,5 @@
 use super::{Exact, IndexHeads, IndexKernels, MOST_SCORES, Seen, runs};
-use crate::gpu::{Architecture, Gpu};
+use crate::gpu::{Architecture, architecture, each_architecture};
 use crate::ops::dot;
 use crate::tokens::Position;
 use cudarc::driver::CudaSlice;
@@ -9,29 +9,15 @@ use proptest::sample::select;
 use std::ops::Range;
 use std::sync::LazyLock;
 
-/// The roomiest GPU of each architecture the machine has, shared by the tests of this process: the
-/// tests run each architecture's module.
-static GPUS: LazyLock<Vec<Gpu>> = LazyLock::new(|| {
-    let ordinals = Gpu::roomiest_of_each_architecture().unwrap();
-    ordinals
-        .into_iter()
-        .map(|ordinal| Gpu::new(ordinal).unwrap())
-        .collect()
-});
-
-/// The kernels on each of [`GPUS`].
+/// The kernels on each of [`each_architecture`].
 static KERNELS: LazyLock<Vec<IndexKernels<'static>>> = LazyLock::new(|| {
-    GPUS.iter()
+    each_architecture()
+        .iter()
         .map(|gpu| IndexKernels::new(gpu).unwrap())
         .collect()
 });
 
-/// The architecture of one of [`GPUS`], each as likely.
-fn architecture() -> impl Strategy<Value = Architecture> {
-    select(GPUS.iter().map(Gpu::architecture).collect::<Vec<_>>())
-}
-
-/// The kernels on the one of [`GPUS`] of `architecture`.
+/// The kernels on the one of [`each_architecture`] of `architecture`.
 fn kernels_of(architecture: Architecture) -> &'static IndexKernels<'static> {
     KERNELS
         .iter()

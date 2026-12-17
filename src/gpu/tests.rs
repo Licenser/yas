@@ -1,7 +1,8 @@
 use super::{
     Architecture, Buffer, Bytes, Capability, CopyMemory, FEW_TOKENS, Form, Gpu, GpuError,
     GpuMatrix, INLINE_FILLED, INLINE_PIECE, MATRIX_ALIGN, MOST_MATRICES, Ordinal, SPAN_ALIGN,
-    STAGE, Timing, TokenRows, Tokens, int8_row_bytes, monotonic_ns, retrying,
+    STAGE, Timing, TokenRows, Tokens, architecture, each_architecture, gpu_of, int8_row_bytes,
+    monotonic_ns, retrying,
 };
 use crate::backend::{Grouped, Levels, Many};
 use crate::deepseek41::fixture::Reference;
@@ -27,34 +28,13 @@ static KINDS: LazyLock<[Vec<GgmlType>; 2]> = LazyLock::new(|| {
     [floats, levels].map(|kinds| kinds.into_iter().map(WeightType::ggml).collect())
 });
 
-/// The roomiest GPU of each architecture the machine has, the roomiest of all first, shared by the
-/// tests of this process: the tests of the kernels run each architecture's module.
-static GPUS: LazyLock<Vec<Gpu>> = LazyLock::new(|| {
-    let ordinals = Gpu::roomiest_of_each_architecture().unwrap();
-    ordinals
-        .into_iter()
-        .map(|ordinal| Gpu::new(ordinal).unwrap())
-        .collect()
-});
-
 /// The GPU with the most memory.
-static GPU: LazyLock<&Gpu> = LazyLock::new(|| &GPUS[0]);
+static GPU: LazyLock<&Gpu> = LazyLock::new(|| &each_architecture()[0]);
 
-/// The architecture of one of [`GPUS`], each as likely.
-pub(super) fn architecture() -> impl Strategy<Value = Architecture> {
-    select(GPUS.iter().map(Gpu::architecture).collect::<Vec<_>>())
-}
-
-/// The one of [`GPUS`] of `architecture`.
-pub(super) fn gpu_of(architecture: Architecture) -> &'static Gpu {
-    GPUS.iter()
-        .find(|gpu| gpu.architecture() == architecture)
-        .unwrap()
-}
-
-/// The roomiest of [`GPUS`] that multiplies the IQ types' whole blocks at a time.
+/// The roomiest of [`each_architecture`] that multiplies the IQ types' whole blocks at a time.
 pub(super) fn gpu_in_whole_blocks() -> &'static Gpu {
-    GPUS.iter()
+    each_architecture()
+        .iter()
         .find(|gpu| {
             matches!(
                 gpu.levels_of(WeightType::IQ2_XXS).unwrap().grouped,
@@ -347,7 +327,7 @@ proptest! {
 #[test]
 fn chunks_of_every_int8_type_are_the_decoded_dot_products() {
     let mut rng = StdRng::seed_from_u64(7);
-    for gpu in GPUS.iter() {
+    for gpu in each_architecture() {
         for (kind, tokens) in KINDS[1].iter().flat_map(|&kind| [(kind, 20), (kind, 130)]) {
             let (rows, cols) = (130, 256);
             let bytes = drawn(kind, rows, cols, &mut rng);
@@ -377,7 +357,7 @@ fn chunks_of_every_int8_type_are_the_decoded_dot_products() {
 fn a_few_tokens_give_each_tokens_single_products() {
     let mut rng = StdRng::seed_from_u64(9);
     let shapes = [(13, 256), (130, 2304), (3, 8448)];
-    for gpu in GPUS.iter() {
+    for gpu in each_architecture() {
         for (kind, (rows, cols)) in KINDS.iter().flatten().flat_map(|&k| shapes.map(|s| (k, s))) {
             let bytes = drawn(kind, rows, cols, &mut rng);
             let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
@@ -407,7 +387,7 @@ fn single_tokens_of_every_int8_type_are_int8_dot_products() {
     let mut rng = StdRng::seed_from_u64(8);
     // The last two rows are as wide as the kernels stage a token, and wider.
     let shapes = [(13, 256), (130, 2304), (9, 5120), (2, 8192), (3, 8448)];
-    for gpu in GPUS.iter() {
+    for gpu in each_architecture() {
         for (kind, (rows, cols)) in KINDS[1].iter().flat_map(|&k| shapes.map(|s| (k, s))) {
             let bytes = drawn(kind, rows, cols, &mut rng);
             let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
@@ -435,7 +415,7 @@ fn few_tokens_of_every_int8_type_together_are_int8_dot_products() {
     // 35 rows fill no block of 2, 4 or 8; 2,304 columns take lanes 0 to 3 a second step.
     let (count, rows, cols) = (3, 35, 2304);
     let dims = [cols as u64, rows as u64];
-    for gpu in GPUS.iter() {
+    for gpu in each_architecture() {
         for &kind in &KINDS[1] {
             let bytes: Vec<Vec<u8>> = (0..count)
                 .map(|_| drawn(kind, rows, cols, &mut rng))
@@ -875,7 +855,7 @@ fn grouped_products_of_listed_rows_are_those_of_the_rows_gathered() {
         .flat_map(|&t| &x[t as usize * cols..(t as usize + 1) * cols])
         .copied()
         .collect();
-    for gpu in GPUS.iter() {
+    for gpu in each_architecture() {
         let on: Vec<GpuMatrix> = (kinds.iter().zip(&bytes))
             .map(|(&kind, bytes)| {
                 gpu.matrix(&Matrix::new(kind, &[cols as u64, rows as u64], bytes).unwrap())
@@ -1215,7 +1195,7 @@ fn tokens_halve_to_the_nearest_f16() {
 fn many_tokens_of_float_matrices_are_the_decoded_dot_products() {
     let mut rng = StdRng::seed_from_u64(11);
     let (rows, cols, tokens) = (130, 256, 520);
-    for gpu in GPUS.iter() {
+    for gpu in each_architecture() {
         for &kind in &KINDS[0] {
             let bytes = drawn(kind, rows, cols, &mut rng);
             let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();

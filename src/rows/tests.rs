@@ -1,7 +1,7 @@
 use super::{Match, Ngrams, Norm, RowKernels, Score, Squares};
 use crate::deepseek41::fixture::assert_close;
 use crate::experts::activate;
-use crate::gpu::{Architecture, Gpu, int8_row_bytes};
+use crate::gpu::{Architecture, architecture, each_architecture, int8_row_bytes};
 use crate::ops::{rms_norm, sigmoid};
 use crate::sampler::greedy;
 use crate::tokens::TokenId;
@@ -14,29 +14,15 @@ use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::sync::{Arc, LazyLock};
 
-/// The roomiest GPU of each architecture the machine has, shared by the tests of this process: the
-/// tests run each architecture's module.
-static GPUS: LazyLock<Vec<Gpu>> = LazyLock::new(|| {
-    let ordinals = Gpu::roomiest_of_each_architecture().unwrap();
-    ordinals
-        .into_iter()
-        .map(|ordinal| Gpu::new(ordinal).unwrap())
-        .collect()
-});
-
-/// The kernels on each of [`GPUS`].
+/// The kernels on each of [`each_architecture`].
 static KERNELS: LazyLock<Vec<RowKernels<'static>>> = LazyLock::new(|| {
-    GPUS.iter()
+    each_architecture()
+        .iter()
         .map(|gpu| RowKernels::new(gpu).unwrap())
         .collect()
 });
 
-/// The architecture of one of [`GPUS`], each as likely.
-fn architecture() -> impl Strategy<Value = Architecture> {
-    select(GPUS.iter().map(Gpu::architecture).collect::<Vec<_>>())
-}
-
-/// The kernels on the one of [`GPUS`] of `architecture`.
+/// The kernels on the one of [`each_architecture`] of `architecture`.
 fn kernels_of(architecture: Architecture) -> &'static RowKernels<'static> {
     KERNELS
         .iter()
@@ -52,7 +38,7 @@ fn bits(values: &[f32]) -> Vec<u32> {
 /// more tokens than any before.
 #[test]
 fn ones_are_uploaded_for_the_longest_pass_alone() {
-    let gpu = &GPUS[0];
+    let gpu = &each_architecture()[0];
     let kernels = RowKernels::new(gpu).unwrap();
     let ones = |tokens: usize| {
         let ones = kernels.ones(tokens).unwrap();

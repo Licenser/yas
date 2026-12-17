@@ -1,19 +1,8 @@
 use super::{Delta, DeltaSizes, DeltaState, DeltaWeights};
-use crate::gpu::Gpu;
+use crate::gpu::{Gpu, each_architecture};
 use proptest::prelude::*;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
-use std::sync::LazyLock;
-
-/// The roomiest GPU of each architecture the machine has, shared by the tests of this process: the
-/// tests run each architecture's module.
-static GPUS: LazyLock<Vec<Gpu>> = LazyLock::new(|| {
-    let ordinals = Gpu::roomiest_of_each_architecture().unwrap();
-    ordinals
-        .into_iter()
-        .map(|ordinal| Gpu::new(ordinal).unwrap())
-        .collect()
-});
 
 const EPS: f32 = 1e-6;
 
@@ -287,7 +276,7 @@ fn matches_the_reference(sizes: DeltaSizes, calls: &[usize], tolerance: Toleranc
     let weights = Weights::drawn(sizes, &mut rng);
     let tokens = calls.iter().sum();
     let (projected, gates) = inputs(sizes, tokens, &mut rng);
-    for gpu in GPUS.iter() {
+    for gpu in each_architecture() {
         let delta = Delta::new(gpu, sizes, EPS).unwrap();
         let on_gpu = weights.on(gpu);
         let mut state = delta.state().unwrap();
@@ -350,7 +339,7 @@ fn a_copied_state_goes_on_alike() {
     let mut rng = StdRng::seed_from_u64(11);
     let weights = Weights::drawn(sizes, &mut rng);
     let (projected, gates) = inputs(sizes, 5, &mut rng);
-    for gpu in GPUS.iter() {
+    for gpu in each_architecture() {
         let delta = Delta::new(gpu, sizes, EPS).unwrap();
         let on_gpu = weights.on(gpu);
         let mut state = delta.state().unwrap();
@@ -370,7 +359,7 @@ fn a_saved_state_goes_on_alike() {
     let mut rng = StdRng::seed_from_u64(13);
     let weights = Weights::drawn(sizes, &mut rng);
     let (projected, gates) = inputs(sizes, 5, &mut rng);
-    for gpu in GPUS.iter() {
+    for gpu in each_architecture() {
         let delta = Delta::new(gpu, sizes, EPS).unwrap();
         let on_gpu = weights.on(gpu);
         let mut state = delta.state().unwrap();
@@ -399,7 +388,7 @@ proptest! {
         let weights = Weights::drawn(sizes, &mut rng);
         let (projected, gates) = inputs(sizes, tokens, &mut rng);
         let inputs = (projected.as_slice(), gates.as_slice());
-        for gpu in GPUS.iter() {
+        for gpu in each_architecture() {
             let delta = Delta::new(gpu, sizes, EPS).unwrap();
             let on_gpu = weights.on(gpu);
             let mut once = delta.state().unwrap();
@@ -431,7 +420,7 @@ proptest! {
         let weights = Weights::drawn(sizes, &mut rng);
         let (projected, gates) = inputs(sizes, 2 * tokens + 2, &mut rng);
         let inputs = (projected.as_slice(), gates.as_slice());
-        let gpu = &GPUS[0];
+        let gpu = &each_architecture()[0];
         let delta = Delta::new(gpu, sizes, EPS).unwrap();
         let on_gpu = weights.on(gpu);
         let mut short = delta.state().unwrap();

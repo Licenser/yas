@@ -1,6 +1,8 @@
 //! A GPU: its device, the stream its work is queued on in order, and the kernels of `kernels/`.
 
 #[cfg(test)]
+mod fixture;
+#[cfg(test)]
 mod tests;
 
 mod arena;
@@ -9,6 +11,9 @@ mod spread;
 
 pub use arena::{Arena, Holes};
 pub use graph::Graph;
+
+#[cfg(test)]
+pub(crate) use fixture::{architecture, each_architecture, gpu_of};
 
 use crate::backend::{
     Ada, Ampere, Backend, Blackwell, Common, Few, Floats, Grouped, Int8, Levels, Many, Product,

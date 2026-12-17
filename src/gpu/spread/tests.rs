@@ -1,7 +1,7 @@
 use super::{FEW, Launch, MOST, Piece, Sums, launches};
 use crate::gguf::GgmlType;
-use crate::gpu::tests::{architecture, drawn, gpu_in_whole_blocks, gpu_of};
-use crate::gpu::{Gpu, GpuMatrix};
+use crate::gpu::tests::{drawn, gpu_in_whole_blocks};
+use crate::gpu::{Gpu, GpuMatrix, architecture, gpu_of};
 use crate::matrix::Matrix;
 use proptest::collection::vec;
 use proptest::prelude::*;

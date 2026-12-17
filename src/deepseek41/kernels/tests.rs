@@ -4,7 +4,7 @@ use crate::deepseek41::attention::attend;
 use crate::deepseek41::fixture::assert_close;
 use crate::deepseek41::rope::Rope;
 use crate::deepseek41::rounding;
-use crate::gpu::{Architecture, Gpu};
+use crate::gpu::{Architecture, Gpu, architecture, each_architecture};
 use crate::ops::rms_norm;
 use crate::products::Written;
 use crate::tokens::Position;
@@ -16,26 +16,15 @@ use proptest::sample::select;
 use std::ops::Range;
 use std::sync::LazyLock;
 
-/// The roomiest GPU of each architecture the machine has, the roomiest of all first, shared by the
-/// tests of this process: the tests run each architecture's module.
-static GPUS: LazyLock<Vec<Gpu>> = LazyLock::new(|| {
-    let ordinals = Gpu::roomiest_of_each_architecture().unwrap();
-    ordinals
-        .into_iter()
-        .map(|ordinal| Gpu::new(ordinal).unwrap())
+/// The model's own kernels on each of [`each_architecture`].
+static KERNELS: LazyLock<Vec<Kernels<'static>>> = LazyLock::new(|| {
+    each_architecture()
+        .iter()
+        .map(|gpu| Kernels::new(gpu).unwrap())
         .collect()
 });
 
-/// The model's own kernels on each of [`GPUS`].
-static KERNELS: LazyLock<Vec<Kernels<'static>>> =
-    LazyLock::new(|| GPUS.iter().map(|gpu| Kernels::new(gpu).unwrap()).collect());
-
-/// The architecture of one of [`GPUS`], each as likely.
-fn architecture() -> impl Strategy<Value = Architecture> {
-    select(GPUS.iter().map(Gpu::architecture).collect::<Vec<_>>())
-}
-
-/// The kernels on the one of [`GPUS`] of `architecture`.
+/// The kernels on the one of [`each_architecture`] of `architecture`.
 fn kernels_of(architecture: Architecture) -> &'static Kernels<'static> {
     KERNELS
         .iter()
@@ -43,7 +32,7 @@ fn kernels_of(architecture: Architecture) -> &'static Kernels<'static> {
         .unwrap()
 }
 
-/// The kernels on the roomiest of [`GPUS`] that attends on its tensor cores.
+/// The kernels on the roomiest of [`each_architecture`] that attends on its tensor cores.
 fn kernels_in_tiles() -> &'static Kernels<'static> {
     KERNELS
         .iter()
