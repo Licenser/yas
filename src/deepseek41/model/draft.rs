@@ -28,6 +28,7 @@ use crate::gpu::{Arena, Buffer, Bytes, Gpu, GpuError, Tokens};
 use crate::matrix::Matrix;
 use crate::ops::{dot, rms_norm};
 use crate::payoff;
+use crate::rows::Norm;
 use crate::settings::{self, Settings};
 use crate::threads::crew;
 use crate::tokens::{Position, TokenId};
@@ -751,7 +752,7 @@ impl<'a> Drafter<'a> {
         let gpu = kernels.gpu;
         let hidden = gpu.upload_filled(hidden.len(), |to| to.copy_from_slice(hidden))?;
         let mut x = weights.main.apply_on_gpu(gpu, &hidden)?;
-        (kernels.rows).norm_rows(&mut x, &card.main_norm, *eps)?;
+        (kernels.rows).norm_rows(&mut x, &Norm::as_host(&card.main_norm, *eps))?;
         let (mut rotations, rings) = (GpuTables::default(), rings.write(gpu)?);
         for (stage, vectors) in self.stages.iter().zip(attention) {
             let attention = &stage.attention;

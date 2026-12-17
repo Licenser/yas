@@ -16,50 +16,6 @@
 
 __device__ __forceinline__ float silu(float x) { return x / (1.0f + expf(-x)); }
 
-// Values of its row a thread of `group_norm` loads before summing their squares.
-constexpr int NORM_LOADS = 8;
-
-// Block (row, part): scales row blockIdx.x of `x`, `n` floats, to a root mean square of one, then by the `n` floats
-// of `weight` from (row % groups) * n on, into `out`; a token's streams are `groups` rows of one weight. Unless `rows`
-// is null, each token's `groups` rows also go there as one int8 row, `n` a multiple of 32. Each block sums its row's
-// squares itself and writes every gridDim.y-th stretch of blockDim.x values from its part on, so a row's values are
-// the same in any number of parts.
-extern "C" __global__ void group_norm(const float* __restrict__ x, const float* __restrict__ weight,
-                                      float* __restrict__ out, int n, int groups, float eps, uint8_t* rows) {
-    const size_t row = blockIdx.x;
-    const float* from = x + row * n;
-    const float* scale = weight + (row % groups) * n;
-    // The thread's first values and its first value's scale load at once, then sum in order.
-    float values[NORM_LOADS];
-#pragma unroll
-    for (int k = 0; k < NORM_LOADS; ++k) {
-        const int j = threadIdx.x + k * blockDim.x;
-        values[k] = j < n ? from[j] : 0.0f;
-    }
-    const int first = blockIdx.y * blockDim.x + threadIdx.x;
-    const float first_scale = first < n ? scale[first] : 0.0f;
-    float squares = 0.0f;
-#pragma unroll
-    for (int k = 0; k < NORM_LOADS; ++k) {
-        if (threadIdx.x + k * blockDim.x < n) {
-            squares += values[k] * values[k];
-        }
-    }
-    for (int j = threadIdx.x + NORM_LOADS * blockDim.x; j < n; j += blockDim.x) {
-        squares += from[j] * from[j];
-    }
-    const float factor = rsqrtf(block_sum(squares) / n + eps);
-    const int cols = groups * n;
-    uint8_t* token_row = rows == nullptr ? nullptr : rows + row / groups * int8_row_bytes(cols);
-    for (int j = first; j < n; j += gridDim.y * blockDim.x) {
-        const float value = from[j] * factor * (j == first ? first_scale : scale[j]);
-        out[row * n + j] = value;
-        if (token_row != nullptr) {
-            round_group(value, token_row, cols, (static_cast<int>(row % groups) * n + j) / 32, threadIdx.x % 32);
-        }
-    }
-}
-
 // The bottleneck of a hyper-connection read: for each of `tokens` rows of `projected`, `stride` floats each, silu of
 // its first `rank` values over `copies`, into a row of `rank` in `low`, and unless `rows` is null its int8 row there,
 // `rank` a multiple of 32. A thread a value.
@@ -184,12 +140,10 @@ constexpr int PERSIST_WARPS = 16, PERSIST_THREADS = 32 * PERSIST_WARPS + 32, PER
 constexpr int PERSIST_WIDTH = 8192, PERSIST_RANK = 32 * PERSIST_WARPS;
 // Columns of the streams a warp's step of the down projection takes, 64 a lane, as `single_product` steps.
 constexpr int DOWN_STEP = 2048;
-// Warps of the blocks `group_norm` runs in, whose sums of squares the persistent read adds as `block_sum` does.
-constexpr int NORM_WARPS = 8;
 // Most tokens a launch of the persistent read's few-token kernels takes.
 constexpr int PERSIST_TOKENS = 8;
 
-// Warp t of block 8c + w, for each stream c of each token t: the sum of squares warp w of `group_norm` adds, into
+// Warp t of block 8c + w, for each stream c of each token t: the sum of squares warp w of `norm_rows` adds, into
 // `sums[8 (copies t + c) + w]`.
 __device__ __forceinline__ void persist_norm_sums(const float* __restrict__ streams, float* sums, int dim, int copies,
                                                   int tokens) {
@@ -500,7 +454,7 @@ __device__ __forceinline__ constexpr size_t persist_up_quads() {
     return static_cast<size_t>(COPIES * DIM) * (RANK / 32) * sizeof(BlockQ8_0) / 16;
 }
 
-// Each of `tokens` tokens' hyper read through q8_0 `down` and `up` in one launch, the bits of group_norm, the
+// Each of `tokens` tokens' hyper read through q8_0 `down` and `up` in one launch, the bits of norm_rows, the
 // single-token product and hyper_read_up; spare blocks warm the L2. Returns the sense of its grid barriers.
 template <int COPIES, int DIM, int RANK, int MOST>
 __device__ __forceinline__ unsigned hyper_read_persistent(const float* __restrict__ streams,
@@ -513,7 +467,7 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* __restric
     constexpr int WIDTH = COPIES * DIM;
     static_assert(WIDTH % DOWN_STEP == 0 && WIDTH <= PERSIST_WIDTH && PERSIST_WARPS % (WIDTH / DOWN_STEP) == 0,
                   "streams whole steps of a warp wide, a row's steps in a block");
-    static_assert(DIM % 32 == 0 && DIM <= NORM_LOADS * 32 * NORM_WARPS, "streams group_norm's blocks sum");
+    static_assert(DIM % 32 == 0 && DIM <= NORM_LOADS * 32 * NORM_WARPS, "streams norm_rows's blocks sum");
     static_assert(COPIES <= MOST_COPIES, "copies a block's mix holds");
     static_assert(RANK % 128 == 0 && ((RANK / 64) & (RANK / 64 - 1)) == 0 && RANK <= PERSIST_RANK &&
                       COPIES * (RANK / 64) <= PERSIST_WARPS,

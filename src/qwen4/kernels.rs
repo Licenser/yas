@@ -102,9 +102,6 @@ pub struct Kernels<'g> {
     arrived: Buffer<u32>,
 }
 
-/// The blocks a norm of few rows spreads its rows over.
-const SPREAD_BLOCKS: usize = 64;
-
 /// The most copies of the streams a single token's read or write in one launch takes, and threads
 /// a block of `hyper_read_up` takes: the kernels' `MOST_COPIES` and `READ_UP_THREADS`.
 const MOST_COPIES: usize = 8;
@@ -121,7 +118,7 @@ const DOWN_STEP: usize = 2048;
 
 /// Most tokens [`Kernels::hyper_read_persistent`] takes in a launch: the kernels' `PERSIST_TOKENS`.
 pub const PERSIST_TOKENS: usize = 8;
-/// The warps of the blocks `group_norm` sums a stream in: the kernels' `NORM_WARPS`.
+/// The warps of the blocks `norm_rows` sums a stream in: the kernels' `NORM_WARPS`.
 const NORM_WARPS: usize = THREADS as usize / 32;
 
 /// A shape of streams the persistent read has a kernel for: `copies` streams of `dim` values,
@@ -264,56 +261,6 @@ impl<'g> Kernels<'g> {
             functions,
             arrived: gpu.lasting_zeros(3)?,
         })
-    }
-
-    /// Each row of `n` floats of `x` scaled to a root mean square of one, then by its part of
-    /// `weight`: rows take the parts of `weight`, `n` floats each, in turn. A token's rows, one to
-    /// a part, also go to `rows` as one int8 row where given.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot do the work.
-    ///
-    /// # Panics
-    ///
-    /// When `x` is not whole rows or `weight` not whole parts, or `rows` not the tokens' int8 rows.
-    pub fn group_norm(
-        &self,
-        x: &CudaSlice<f32>,
-        weight: &CudaSlice<f32>,
-        n: usize,
-        eps: f32,
-        rows: Option<&mut CudaSlice<u8>>,
-    ) -> Result<Buffer<f32>, GpuError> {
-        assert!(
-            x.len().is_multiple_of(n) && weight.len().is_multiple_of(n),
-            "whole rows"
-        );
-        // SAFETY: the kernel writes every row.
-        let mut out = unsafe { self.gpu.unwritten::<f32>(x.len()) }?;
-        let [width, groups] = [n, weight.len() / n].map(int);
-        let mut launch = self.gpu.launcher(&self.functions.group_norm);
-        launch
-            .arg(x)
-            .arg(weight)
-            .arg(&mut out)
-            .arg(&width)
-            .arg(&groups)
-            .arg(&eps);
-        let null: u64 = 0;
-        match rows {
-            Some(rows) => launch.arg(int8_rows(rows, x.len(), weight.len())),
-            None => launch.arg(&null),
-        };
-        // Few rows spread over blocks, each summing its row; many take a block each, reading it once.
-        let count = x.len() / n;
-        let parts = (SPREAD_BLOCKS / count).clamp(1, n.div_ceil(THREADS as usize));
-        self.gpu.timed(c"group_norm", 0, || {
-            // SAFETY: a block reads one row and its part of `weight`, and writes its part of the row.
-            unsafe { launch.launch(blocks((count, parts))) }?;
-            Ok(())
-        })?;
-        Ok(out)
     }
 
     /// The bottleneck of a hyper-connection's read: silu of the first `rank` values of each row of
@@ -546,7 +493,7 @@ impl<'g> Kernels<'g> {
     }
 
     /// Up to [`PERSIST_TOKENS`] tokens' hyper reads in one cooperative launch, the bits of
-    /// [`Kernels::group_norm`], the down projection's product and [`Kernels::hyper_read_up`].
+    /// [`RowKernels::normed_rows`], the down projection's product and [`Kernels::hyper_read_up`].
     ///
     /// # Errors
     ///

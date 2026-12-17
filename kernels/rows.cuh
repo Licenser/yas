@@ -10,48 +10,59 @@
 #include "reduce.cuh"
 #include "route.cuh"
 
-// Loads of a thread of `norm_rows` at once.
-constexpr int NORM_AHEAD = 4;
+// The sum of the squares of the `n` floats of `row`, the block's threads each summing their own in order as T.
+template <typename T>
+__device__ __forceinline__ T norm_squares(const float* row, int n) {
+    T squares = 0;
+    for (int at = threadIdx.x; at < n; at += NORM_LOADS * blockDim.x) {
+        float ahead[NORM_LOADS];
+#pragma unroll
+        for (int k = 0; k < NORM_LOADS; ++k) {
+            const int j = at + k * blockDim.x;
+            ahead[k] = j < n ? row[j] : 0.0f;
+        }
+#pragma unroll
+        for (int k = 0; k < NORM_LOADS; ++k) {
+            if (at + k * static_cast<int>(blockDim.x) < n) {
+                const T value = ahead[k];
+                squares = fma(value, value, squares);
+            }
+        }
+    }
+    return block_sum(squares);
+}
 
-// Scales row blockIdx.x of `x`, `n` floats, to a root mean square of one, then by `weight`, into `out`, rounding as
-// the host does: its squares summed in double, no product fused with a sum it would round. Block blockIdx.y of the
-// grid's writes its share of the row; unless `rows` is null the row's int8 row goes there, `n` a multiple of 32.
-extern "C" __global__ void norm_rows(const float* x, float* out, const float* weight, int n, float eps,
-                                     uint8_t* rows) {
-    const float* row = x + static_cast<size_t>(blockIdx.x) * n;
-    const int threads = blockDim.x;
-    double squares = 0.0;
-    for (int at = threadIdx.x; at < n; at += NORM_AHEAD * threads) {
-        float ahead[NORM_AHEAD];
-#pragma unroll
-        for (int k = 0; k < NORM_AHEAD; ++k) {
-            ahead[k] = at + k * threads < n ? row[at + k * threads] : 0.0f;
-        }
-#pragma unroll
-        for (int k = 0; k < NORM_AHEAD; ++k) {
-            // A float's square is exact in double, so the sum alone rounds.
-            const double value = ahead[k];
-            squares = __fma_rn(value, value, squares);
-        }
+// Block (row, part): scales the row of `x`, `n` floats, to a root mean square of one, then by its `n` floats of
+// `weight`, which the rows take `groups` parts of in turn, into `out`. Where `as_host` the squares are summed in double
+// and rounded as the host does, else in float. Unless `rows` is null, each `groups` rows also go there as one int8 row,
+// `n` a multiple of 32. A block writes every gridDim.y-th stretch of blockDim.x values from its part on, having summed
+// the whole row, so a row's values are the same in any number of parts; `out` may be `x` where a row is one part.
+extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
+    norm_rows(const float* x, float* out, const float* weight, int n, int groups, float eps, int as_host,
+              uint8_t* rows) {
+    const size_t row = blockIdx.x;
+    const float* from = x + row * n;
+    const float* by = weight + (row % groups) * n;
+    const int first = blockIdx.y * blockDim.x + threadIdx.x;
+    float value = 0.0f, scale = 0.0f;
+    if (first < n) {
+        value = from[first];
+        scale = by[first];
     }
-    const int share = ((n + threads - 1) / threads + gridDim.y - 1) / gridDim.y * threads;
-    const int first = blockIdx.y * share + threadIdx.x, end = min(n, static_cast<int>(blockIdx.y + 1) * share);
-    float value = 0.0f, by = 0.0f;
-    if (first < end) {
-        value = row[first];
-        by = weight[first];
-    }
-    const float mean = static_cast<float>(block_sum(squares) / n);
-    const float scale = 1.0f / sqrtf(mean + eps);
-    for (int j = first; j < end; j += threads) {
+    // A float's square is exact in double, so there the sum alone rounds.
+    const float factor = as_host ? 1.0f / sqrtf(static_cast<float>(norm_squares<double>(from, n) / n) + eps)
+                                 : rsqrtf(norm_squares<float>(from, n) / n + eps);
+    const int cols = groups * n;
+    uint8_t* int8_row = rows == nullptr ? nullptr : rows + row / groups * int8_row_bytes(cols);
+    for (int j = first; j < n; j += gridDim.y * blockDim.x) {
         if (j > first) {
-            value = row[j];
-            by = weight[j];
+            value = from[j];
+            scale = by[j];
         }
-        const float scaled = __fmul_rn(by, __fmul_rn(value, scale));
-        out[static_cast<size_t>(blockIdx.x) * n + j] = scaled;
-        if (rows != nullptr) {
-            round_group(scaled, rows + blockIdx.x * int8_row_bytes(n), n, j / 32, threadIdx.x % 32);
+        const float scaled = __fmul_rn(scale, __fmul_rn(value, factor));
+        out[row * n + j] = scaled;
+        if (int8_row != nullptr) {
+            round_group(scaled, int8_row, cols, (static_cast<int>(row % groups) * n + j) / 32, threadIdx.x % 32);
         }
     }
 }

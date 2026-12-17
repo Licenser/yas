@@ -2,6 +2,10 @@
 
 #pragma once
 
+// Values of its row a thread of a norm loads before it sums their squares, and the warps of a norm's blocks, by which
+// its sum rounds.
+constexpr int NORM_LOADS = 8, NORM_WARPS = 8;
+
 // The sum of `value` over the warp's lanes, in every lane.
 template <typename T>
 __device__ __forceinline__ T warp_sum(T value) {

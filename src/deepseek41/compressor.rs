@@ -10,6 +10,7 @@ use crate::deepseek41::rope::Rope;
 use crate::deepseek41::rounding;
 use crate::gpu::{Buffer, Gpu, GpuError, Tokens};
 use crate::ops::rms_norm;
+use crate::rows::Norm;
 use crate::tokens::Position;
 use crate::weights::Weights;
 use cudarc::driver::CudaSlice;
@@ -348,7 +349,8 @@ impl<'a> Compressor<'a> {
                     .expect("the GPU holds the norm")
             }),
         };
-        kernels.rows.norm_rows(&mut latents, norm, self.norm_eps)?;
+        let norm = Norm::as_host(norm, self.norm_eps);
+        kernels.rows.norm_rows(&mut latents, &norm)?;
         let first = (start.0 as usize - held) / ratio;
         let mut keys = gpu.suffix(&latents, 0)?;
         let positions = (first..first + groups)

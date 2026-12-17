@@ -47,6 +47,40 @@ pub enum Score {
 const MOST_EXPERTS: usize = 1024;
 const MOST_USED: usize = 32;
 
+/// How a norm sums a row's squares, which fixes the last bits of what it gives: a model keeps the
+/// way its other kernels round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Squares {
+    /// In f64, as `ops::rms_norm` does on the host.
+    AsHost,
+    /// In f32, which a GPU of few f64 units sums sooner.
+    Floats,
+}
+
+/// A norm: rows are scaled to a root mean square of one, then by a weight.
+#[derive(Clone, Copy, Debug)]
+pub struct Norm<'w> {
+    /// Parts of `width` floats, which the rows take in turn.
+    pub weight: &'w CudaSlice<f32>,
+    /// Floats a row.
+    pub width: usize,
+    pub eps: f32,
+    pub squares: Squares,
+}
+
+impl<'w> Norm<'w> {
+    /// The norm of rows as wide as `weight`, its squares summed as on the host.
+    #[must_use]
+    pub fn as_host(weight: &'w CudaSlice<f32>, eps: f32) -> Self {
+        Self {
+            weight,
+            width: weight.len(),
+            eps,
+            squares: Squares::AsHost,
+        }
+    }
+}
+
 /// A row's likeliest token and its chance: its share of the softmax over the row.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Likeliest {
@@ -113,8 +147,7 @@ impl<'g> RowKernels<'g> {
         Ok(Arc::clone(&ones))
     }
 
-    /// Scales each row of `x`, as wide as `weight`, to a root mean square of one, then by
-    /// `weight`, in place, as `ops::rms_norm` does.
+    /// Scales each row of `x` by `norm`, in place.
     ///
     /// # Errors
     ///
@@ -122,22 +155,16 @@ impl<'g> RowKernels<'g> {
     ///
     /// # Panics
     ///
-    /// When `x` is not whole rows.
-    pub fn norm_rows(
-        &self,
-        x: &mut CudaSlice<f32>,
-        weight: &CudaSlice<f32>,
-        eps: f32,
-    ) -> Result<(), GpuError> {
-        let rows = x.len() / weight.len();
-        assert_eq!(x.len(), rows * weight.len(), "whole rows");
+    /// When `x` is not whole rows for each part of the weight.
+    pub fn norm_rows(&self, x: &mut CudaSlice<f32>, norm: &Norm) -> Result<(), GpuError> {
+        let len = x.len();
         let stream = Arc::clone(x.stream());
         let (at, _written) = x.device_ptr_mut(&stream);
-        self.queue_norm(at, at, rows, 1, weight, eps, None)
+        self.queue_norm(at, at, len, 1, norm, None)
     }
 
-    /// The rows [`RowKernels::norm_rows`] makes of those of `x`, with their int8 rows where
-    /// `rounded`.
+    /// The rows [`RowKernels::norm_rows`] makes of those of `x`, where `rounded` with an int8 row
+    /// for each row that takes the first part of the weight and those after it up to the next.
     ///
     /// # Errors
     ///
@@ -145,68 +172,69 @@ impl<'g> RowKernels<'g> {
     ///
     /// # Panics
     ///
-    /// When `x` is not whole rows, and when rows to round are not whole int8 groups.
+    /// As [`RowKernels::norm_rows`], and when rows to round are not whole int8 groups.
     pub fn normed_rows(
         &self,
         x: &CudaSlice<f32>,
-        weight: &CudaSlice<f32>,
-        eps: f32,
+        norm: &Norm,
         rounded: bool,
     ) -> Result<TokenFloats, GpuError> {
-        let (gpu, n) = (self.gpu, weight.len());
-        let rows = x.len() / n;
-        assert_eq!(x.len(), rows * n, "whole rows");
-        assert!(!rounded || n.is_multiple_of(INT8_GROUP), "whole groups");
-        // Each block sums a whole row and writes its share: worth it while the GPU has blocks idle.
-        let spread = n.div_ceil(THREADS as usize);
-        let shares = if rows * spread <= gpu.multiprocessors() as usize {
-            spread
-        } else {
-            1
-        };
+        let (gpu, len, cols) = (self.gpu, x.len(), norm.weight.len());
+        assert!(
+            !rounded || norm.width.is_multiple_of(INT8_GROUP),
+            "whole groups"
+        );
         // SAFETY: norm_rows writes every value of the rows and every byte of the int8 rows.
         let (mut floats, mut rounded) = unsafe {
-            let bytes = rounded.then(|| gpu.unwritten::<u8>(rows * int8_row_bytes(n)));
-            (gpu.unwritten::<f32>(x.len())?, bytes.transpose()?)
+            let bytes = rounded.then(|| gpu.unwritten::<u8>(len / cols * int8_row_bytes(cols)));
+            (gpu.unwritten::<f32>(len)?, bytes.transpose()?)
         };
+        // A block sums a whole row whatever its part: parts pay while the GPU has blocks idle.
+        let idle = gpu.multiprocessors() as usize / (len / norm.width).max(1);
+        let parts = idle.clamp(1, norm.width.div_ceil(THREADS as usize));
         let stream = Arc::clone(x.stream());
         let (from, read) = x.device_ptr(&stream);
         let (to, written) = floats.device_ptr_mut(&stream);
-        self.queue_norm(from, to, rows, shares, weight, eps, rounded.as_mut())?;
+        self.queue_norm(from, to, len, parts, norm, rounded.as_mut())?;
         drop((read, written));
         Ok(TokenFloats { floats, rounded })
     }
 
-    /// Launches `norm_rows` over `rows` rows at `from` into those at `to`, the same or others, a
-    /// row's `shares` shares a block each, with int8 rows into `rounded` when given.
-    #[expect(clippy::too_many_arguments, reason = "the kernel's arguments")]
+    /// Launches `norm_rows` over the `len` floats at `from` into those at `to`, the same or others,
+    /// a block for each of a row's `parts`, with int8 rows into `rounded` when given.
     fn queue_norm(
         &self,
         from: u64,
         to: u64,
-        rows: usize,
-        shares: usize,
-        weight: &CudaSlice<f32>,
-        eps: f32,
+        len: usize,
+        parts: usize,
+        norm: &Norm,
         rounded: Option<&mut Buffer<u8>>,
     ) -> Result<(), GpuError> {
+        let (weight, n) = (norm.weight, norm.width);
+        let groups = weight.len() / n;
+        assert_eq!(weight.len(), groups * n, "whole parts of the weight");
+        assert!(len.is_multiple_of(weight.len()), "whole rows");
         let blocks = |count| u32::try_from(count).expect("blocks fit in u32");
         let config = LaunchConfig {
-            grid_dim: (blocks(rows), blocks(shares), 1),
+            grid_dim: (blocks(len / n), blocks(parts), 1),
             block_dim: (THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
-        let (n, null) = (int(weight.len()), 0_u64);
+        let as_host = usize::from(norm.squares == Squares::AsHost);
+        let [n, groups, as_host] = [n, groups, as_host].map(int);
+        let null = 0_u64;
         let mut launch = self.gpu.launcher(&self.functions.norm_rows);
-        launch.arg(&from).arg(&to).arg(weight).arg(&n).arg(&eps);
+        launch.arg(&from).arg(&to).arg(weight).arg(&n).arg(&groups);
+        launch.arg(&norm.eps).arg(&as_host);
         match rounded {
             Some(rounded) => launch.arg(rounded),
             None => launch.arg(&null),
         };
         self.gpu.timed(c"norm_rows", 0, || {
-            // SAFETY: a block reads its row at `from` and `weight` and writes its share of the row
-            // at `to` and of the int8 row when given; where the two are the same rows, a row is one
-            // block's.
+            // SAFETY: a block reads its row at `from` and its part of `weight` and writes its part
+            // of the row at `to` and of the int8 row when given; where the two are the same rows,
+            // a row is one block's.
             unsafe { launch.launch(config) }?;
             Ok(())
         })

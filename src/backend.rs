@@ -154,7 +154,6 @@ group! {
 group! {
     /// The kernels of `kernels/qwen4.cuh`.
     Qwen4 in qwen4 {
-        group_norm,
         hyper_low,
         hyper_mix,
         hyper_write,

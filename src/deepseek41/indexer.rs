@@ -11,6 +11,7 @@ use crate::deepseek41::rounding;
 use crate::gpu::{Buffer, Gpu, GpuError};
 use crate::index::{IndexHeads, MOST_SCORES, Seen};
 use crate::ops::{dot, rms_norm};
+use crate::rows::Norm;
 use crate::tokens::Position;
 use crate::weights::Weights;
 use cudarc::driver::CudaSlice;
@@ -253,7 +254,8 @@ impl<'a> Indexer<'a> {
                 .norm_on_gpu
                 .get_or_init(|| gpu.upload(&weights.norm).expect("the GPU holds the norm")),
         };
-        kernels.rows.norm_rows(&mut keys, norm, self.norm_eps)?;
+        let norm = Norm::as_host(norm, self.norm_eps);
+        kernels.rows.norm_rows(&mut keys, &norm)?;
         let groups = keys.len() / self.head_dim;
         let ratio = self.ratio as usize;
         let positions = (first..first + groups)

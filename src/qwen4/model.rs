@@ -20,7 +20,7 @@ use crate::qwen4::kernels::{
     HeadsIn, Kernels, Mask, MoeParts, PERSIST_TOKENS, Picks, Prepare, Route, RoutedRead,
 };
 use crate::qwen4::moe::{FEW, Held, Moe, Output, Picked, Routed};
-use crate::rows::{Likeliest, Match, Ngrams};
+use crate::rows::{Likeliest, Match, Ngrams, Norm, Squares};
 use crate::settings;
 use crate::stats;
 use crate::tensors::{TensorError, Tensors};
@@ -1720,15 +1720,16 @@ impl<'a> Model<'a> {
                 route: None,
             });
         }
-        let mut rows = rows_of(self.takes_rows(&[&hyper.down], tokens), copies * dim)?;
-        let normed = (self.kernels).group_norm(
-            streams,
-            &hyper.norm,
-            dim,
-            config.norm_eps,
-            rows.as_deref_mut(),
-        )?;
-        let projected = (hyper.down).apply_on_gpu(gpu, with_rows(&normed, rows.as_deref()))?;
+        let norm = Norm {
+            weight: &hyper.norm,
+            width: dim,
+            eps: config.norm_eps,
+            squares: Squares::Floats,
+        };
+        let rounded = self.takes_rows(&[&hyper.down], tokens);
+        let normed = (self.kernels.rows).normed_rows(streams, &norm, rounded)?;
+        let projected = (hyper.down).apply_on_gpu(gpu, normed.tokens())?;
+        let normed = normed.into_floats();
         let single = tokens == 1 && self.takes_rows(&[&hyper.up], tokens);
         let one_launch =
             (hyper.up.matrix_on(gpu)).filter(|up| single && k.reads_up(up, dim, copies));

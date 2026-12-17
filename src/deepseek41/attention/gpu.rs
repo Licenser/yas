@@ -13,6 +13,7 @@ use crate::deepseek41::kernels::{
 };
 use crate::deepseek41::rope::GpuTables;
 use crate::gpu::{Buffer, Bytes, Gpu, GpuError, GpuMatrix, TokenFloats, Tokens, int8_row_bytes};
+use crate::rows::Norm;
 use crate::tokens::Position;
 use crate::weights::Weights;
 use cudarc::driver::{CudaSlice, CudaViewMut, DeviceRepr, ValidAsZeroBits};
@@ -895,7 +896,8 @@ impl Attention<'_> {
         let low_rank = self.weights.q_a.apply_on_gpu(gpu, x)?;
         let tokens = low_rank.len() / vectors.q_norm.len();
         let rounded = self.weights.q_b.takes_int8(gpu, tokens);
-        (kernels.rows).normed_rows(&low_rank, &vectors.q_norm, self.norm_eps, rounded)
+        let norm = Norm::as_host(&vectors.q_norm, self.norm_eps);
+        (kernels.rows).normed_rows(&low_rank, &norm, rounded)
     }
 
     /// The queries `low_rank` gives, rotated by `rotations`.

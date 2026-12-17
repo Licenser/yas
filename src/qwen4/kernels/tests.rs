@@ -4,9 +4,9 @@ use super::{
 };
 use crate::deepseek41::fixture::assert_close;
 use crate::gguf::GgmlType;
-use crate::gpu::{Buffer, Gpu, GpuMatrix, Tokens, int8_row_bytes};
+use crate::gpu::{Buffer, Gpu, GpuMatrix, TokenFloats, Tokens, int8_row_bytes};
 use crate::matrix::Matrix;
-use crate::rows::{Match, Ngrams, Score};
+use crate::rows::{Match, Ngrams, Norm, Score, Squares};
 use cudarc::driver::CudaSlice;
 use half::f16;
 use proptest::prelude::*;
@@ -76,16 +76,9 @@ fn hyper_connections_read_and_write_as_on_the_host() {
     for (row, stream) in streams.chunks_exact(dim).enumerate() {
         normed.extend(norm(stream, &weight[row % copies * dim..][..dim], 1e-6));
     }
-    let got = KERNELS
-        .group_norm(
-            &GPU.upload(&streams).unwrap(),
-            &GPU.upload(&weight).unwrap(),
-            dim,
-            1e-6,
-            None,
-        )
-        .unwrap();
-    assert_close(&floats(&got), &normed, 1e-5, "normed streams");
+    let weight_on = GPU.upload(&weight).unwrap();
+    let got = normed_rows(&GPU.upload(&streams).unwrap(), &weight_on, dim, false);
+    assert_close(&floats(got.floats()), &normed, 1e-5, "normed streams");
 
     #[allow(clippy::cast_precision_loss)]
     let low: Vec<f32> = (0..tokens * rank)
@@ -132,6 +125,22 @@ fn hyper_connections_read_and_write_as_on_the_host() {
     assert_close(&floats(&got), &written, 1e-5, "written");
 }
 
+/// The rows of `x`, `dim` values each, normed by the parts of `weight` in turn as the streams are.
+fn normed_rows(
+    x: &CudaSlice<f32>,
+    weight: &CudaSlice<f32>,
+    dim: usize,
+    rounded: bool,
+) -> TokenFloats {
+    let norm = Norm {
+        weight,
+        width: dim,
+        eps: 1e-6,
+        squares: Squares::Floats,
+    };
+    KERNELS.rows.normed_rows(x, &norm, rounded).unwrap()
+}
+
 /// Room for the int8 rows of the tokens of `floats`, `cols` values each.
 fn int8_rows(floats: usize, cols: usize) -> Buffer<u8> {
     GPU.zeroed::<u8>(floats / cols * int8_row_bytes(cols))
@@ -162,8 +171,8 @@ proptest! {
             want.extend(norm(stream, &weight[row % copies * dim..][..dim], 1e-6));
         }
         let (on, weight) = (GPU.upload(&streams).unwrap(), GPU.upload(&weight).unwrap());
-        let got = KERNELS.group_norm(&on, &weight, dim, 1e-6, None).unwrap();
-        assert_close(&floats(&got), &want, 1e-5, "normed streams");
+        let got = normed_rows(&on, &weight, dim, false);
+        assert_close(&floats(got.floats()), &want, 1e-5, "normed streams");
     }
 
     /// A token's streams norm to the same bits and int8 row alone, where a row spreads over
@@ -178,11 +187,9 @@ proptest! {
         let streams = values(seed, tokens * copies * dim, 3.0);
         let weight = GPU.upload(&values(seed ^ 1, copies * dim, 1.5)).unwrap();
         let normed = |streams: &[f32]| {
-            let mut rows = int8_rows(streams.len(), copies * dim);
-            let streams = GPU.upload(streams).unwrap();
-            let out = KERNELS.group_norm(&streams, &weight, dim, 1e-6, Some(&mut *rows)).unwrap();
-            let bits: Vec<u32> = floats(&out).iter().map(|f| f.to_bits()).collect();
-            (bits, GPU.download(&rows).unwrap())
+            let out = normed_rows(&GPU.upload(streams).unwrap(), &weight, dim, true);
+            let bits: Vec<u32> = floats(out.floats()).iter().map(|f| f.to_bits()).collect();
+            (bits, GPU.download(out.rounded.as_ref().unwrap()).unwrap())
         };
         let (all, all_rows) = normed(&streams);
         let (one, one_rows) = normed(&streams[..copies * dim]);
@@ -203,11 +210,11 @@ proptest! {
         let bits = |v: &CudaSlice<f32>| floats(v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
         let streams = GPU.upload(&values(seed, tokens * copies * dim, 3.0)).unwrap();
         let weight = GPU.upload(&values(seed ^ 1, copies * dim, 1.5)).unwrap();
-        let mut rows = int8_rows(streams.len(), copies * dim);
-        let normed = KERNELS.group_norm(&streams, &weight, dim, 1e-6, Some(&mut *rows)).unwrap();
-        let alone = KERNELS.group_norm(&streams, &weight, dim, 1e-6, None).unwrap();
-        prop_assert_eq!(bits(&normed), bits(&alone), "normed floats");
-        let (got, want) = rows_and_rounded(&normed, &rows, copies * dim);
+        let normed = normed_rows(&streams, &weight, dim, true);
+        let alone = normed_rows(&streams, &weight, dim, false);
+        prop_assert_eq!(bits(normed.floats()), bits(alone.floats()), "normed floats");
+        let rows = normed.rounded.as_ref().unwrap();
+        let (got, want) = rows_and_rounded(normed.floats(), rows, copies * dim);
         prop_assert_eq!(got, want, "normed rows");
 
         let stride = rank + copies;
@@ -221,8 +228,8 @@ proptest! {
 
         let gates = GPU.upload(&values(seed ^ 3, tokens * copies * dim, 4.0)).unwrap();
         let mut rows = int8_rows(tokens * dim, dim);
-        let mixed = KERNELS.hyper_mix(&normed, &gates, dim, copies, Some(&mut *rows)).unwrap();
-        let alone = KERNELS.hyper_mix(&normed, &gates, dim, copies, None).unwrap();
+        let mixed = KERNELS.hyper_mix(normed.floats(), &gates, dim, copies, Some(&mut *rows)).unwrap();
+        let alone = KERNELS.hyper_mix(normed.floats(), &gates, dim, copies, None).unwrap();
         prop_assert_eq!(bits(&mixed), bits(&alone), "mixed floats");
         let (got, want) = rows_and_rounded(&mixed, &rows, dim);
         prop_assert_eq!(got, want, "mixed rows");
@@ -398,13 +405,12 @@ proptest! {
         let (mut projected, mut want, mut want_rows) = (Vec::new(), Vec::new(), Vec::new());
         for stream in all.chunks_exact(width) {
             let streams = GPU.upload(stream).unwrap();
-            let mut x_rows = int8_rows(width, width);
-            let normed = KERNELS.group_norm(&streams, &weight, dim, 1e-6, Some(&mut *x_rows)).unwrap();
+            let normed = normed_rows(&streams, &weight, dim, true);
             let mut its = GPU.zeros(down.rows()).unwrap();
-            down.apply(&GPU, Tokens::Rounded(&normed, &x_rows), &mut its).unwrap();
+            down.apply(&GPU, normed.tokens(), &mut its).unwrap();
             let mut rows = int8_rows(dim, dim);
             let mixed = KERNELS
-                .hyper_read_up(&its, &up, &normed, dim, copies, Some(&mut *rows))
+                .hyper_read_up(&its, &up, normed.floats(), dim, copies, Some(&mut *rows))
                 .unwrap();
             projected.extend(bits(&its));
             want.extend(bits(&mixed));

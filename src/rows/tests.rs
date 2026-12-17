@@ -1,4 +1,4 @@
-use super::{Match, Ngrams, RowKernels, Score};
+use super::{Match, Ngrams, Norm, RowKernels, Score, Squares};
 use crate::deepseek41::fixture::assert_close;
 use crate::experts::activate;
 use crate::gpu::{Architecture, Gpu, int8_row_bytes};
@@ -83,29 +83,47 @@ fn ones_are_uploaded_for_the_longest_pass_alone() {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
 
-    /// Rows normalize on the GPU to the host's bits, in place and into new rows, which may come
-    /// with the int8 rows their products read.
+    /// Rows normalize by the weight's parts in turn, in place and into new rows, to the host's bits
+    /// where asked, else to the same bits among any number of rows; with them come the int8 rows
+    /// their products read, one for each turn through the weight.
     #[test]
-    fn rows_normalize_as_on_the_host(
+    fn rows_normalize_by_the_weights_parts_in_turn(
         architecture in architecture(),
-        (n, x, weight) in (select(vec![1_usize, 7, 64, 300, 1280]), 1_usize..4)
-            .prop_flat_map(|(n, rows)| (Just(n), vec(-10.0_f32..10.0, rows * n), vec(-2.0_f32..2.0, n))),
+        ((n, groups), x, weight) in (select(vec![1_usize, 7, 64, 300, 1280, 4128]), 1_usize..4, 1_usize..4)
+            .prop_flat_map(|(n, groups, tokens)| (
+                Just((n, groups)),
+                vec(-10.0_f32..10.0, tokens * groups * n),
+                vec(-2.0_f32..2.0, groups * n),
+            )),
         eps in select(vec![1e-6_f32, 1e-3]),
     ) {
         let kernels = kernels_of(architecture);
         let gpu = kernels.gpu;
         let mut want = vec![0.0; x.len()];
-        for (row, out) in x.chunks_exact(n).zip(want.chunks_exact_mut(n)) {
-            rms_norm(row, &weight, eps, out);
+        let parts = weight.chunks_exact(n).cycle();
+        for ((row, part), out) in x.chunks_exact(n).zip(parts).zip(want.chunks_exact_mut(n)) {
+            rms_norm(row, part, eps, out);
         }
-        let (mut got, weight) = (gpu.upload(&x).unwrap(), gpu.upload(&weight).unwrap());
-        let new = kernels.normed_rows(&got, &weight, eps, n % 32 == 0).unwrap();
-        kernels.norm_rows(&mut got, &weight, eps).unwrap();
-        prop_assert_eq!(bits(&gpu.download(&got).unwrap()), bits(&want));
-        prop_assert_eq!(bits(&gpu.download(new.floats()).unwrap()), bits(&want));
-        if let Some(rounded) = &new.rounded {
-            let after = gpu.rounded_to_int8(&got, n).unwrap();
-            prop_assert_eq!(gpu.download(rounded).unwrap(), gpu.download(&after).unwrap());
+        let (on_gpu, weight) = (gpu.upload(&x).unwrap(), gpu.upload(&weight).unwrap());
+        let many = gpu.upload(&x.repeat(64)).unwrap();
+        for squares in [Squares::AsHost, Squares::Floats] {
+            let norm = Norm { weight: &weight, width: n, eps, squares };
+            let new = kernels.normed_rows(&on_gpu, &norm, n % 32 == 0).unwrap();
+            let mut inside = gpu.upload(&x).unwrap();
+            kernels.norm_rows(&mut inside, &norm).unwrap();
+            let among = kernels.normed_rows(&many, &norm, false).unwrap().into_floats();
+            let got = gpu.download(new.floats()).unwrap();
+            if squares == Squares::AsHost {
+                prop_assert_eq!(bits(&got), bits(&want));
+            } else {
+                assert_close(&got, &want, 1e-5, "summed in f32");
+            }
+            prop_assert_eq!(bits(&got), bits(&gpu.download(&inside).unwrap()));
+            prop_assert_eq!(bits(&got), bits(&gpu.download(&among).unwrap()[..x.len()]));
+            if let Some(rounded) = &new.rounded {
+                let after = gpu.rounded_to_int8(new.floats(), groups * n).unwrap();
+                prop_assert_eq!(gpu.download(rounded).unwrap(), gpu.download(&after).unwrap());
+            }
         }
     }
 
