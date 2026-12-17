@@ -784,7 +784,8 @@ impl Attention<'_> {
         let tokens = x.len() / dim;
         assert_eq!(x.len(), tokens * dim, "whole tokens");
         assert_eq!(handoff.tokens, tokens, "a handoff per token");
-        let rotations = handoff.rotations.of(gpu, &self.rope, start, tokens)?;
+        let tables = &mut handoff.rotations;
+        let rotations = &*tables.of(gpu, &self.rope, start, tokens)?;
         let shape = self.heads();
         let keep = memory.keep;
         if memory.gpu.is_none() {
@@ -810,7 +811,7 @@ impl Attention<'_> {
             };
             let ring = &on_gpu.rings[self.layer];
             let (keys, lists) = self.keys_on_gpu(kernels, vectors, x, rotations, ring, ahead)?;
-            self.compress_on_gpu(kernels, x, start, keep, shape, on_gpu)?;
+            self.compress_on_gpu(kernels, x, (start, tables), keep, on_gpu)?;
             Ok((keys, lists))
         })?;
         let low_rank = low_rank.join()?;
@@ -923,14 +924,14 @@ impl Attention<'_> {
     }
 
     /// Adds the groups the tokens of `x` from `start` complete to the layer's keys in `on_gpu`,
-    /// where the layer compresses; `keep` as [`Compressor::compress_on_gpu`] takes it.
+    /// where the layer compresses; `tables` and `keep` as [`Compressor::compress_on_gpu`] takes
+    /// them.
     fn compress_on_gpu(
         &self,
         kernels: &Kernels,
         x: Tokens,
-        start: Position,
+        (start, tables): (Position, &mut GpuTables),
         keep: bool,
-        shape: Heads,
         on_gpu: &mut GpuKeys,
     ) -> Result<(), GpuError> {
         let Some(reach) = &self.reach else {
@@ -941,15 +942,16 @@ impl Attention<'_> {
         };
         let cache = match &mut on_gpu.compressed[self.layer] {
             Some(cache) => cache,
-            empty => empty.insert(Compressed::new(kernels, shape, compressor)?),
+            empty => empty.insert(Compressed::new(kernels, self.heads(), compressor)?),
         };
         let pending = &mut cache.pending;
-        let (groups, recent) = compressor.compress_on_gpu(kernels, x, start, pending, keep)?;
+        let (groups, recent) =
+            compressor.compress_on_gpu(kernels, x, start, pending, tables, keep)?;
         cache.recent = recent;
         if let Some(groups) = groups {
             cache.keys.append(kernels, &groups.keys)?;
             let indexer = reach.indexer.as_ref().expect("layers that compress index");
-            let index_keys = indexer.keys_on_gpu(kernels, &groups.latents, groups.first)?;
+            let index_keys = indexer.keys_on_gpu(kernels, &groups.latents, groups.first, tables)?;
             cache.index_keys.append(kernels.gpu, &index_keys)?;
         }
         Ok(())
@@ -1026,7 +1028,7 @@ impl Attention<'_> {
         let tokens = x.len() / self.weights.kv.cols();
         let rotations = rotations.of(kernels.gpu, &self.rope, start, tokens)?;
         let mut keys = self.weights.kv.apply_on_gpu(kernels.gpu, x)?;
-        self.finish_keys(kernels, vectors, &mut keys, rotations, None)?;
+        self.finish_keys(kernels, vectors, &mut keys, &rotations, None)?;
         kernels.store_window(&mut rings[self.layer], &keys, start, self.sizes.window)
     }
 
@@ -1051,7 +1053,7 @@ impl Attention<'_> {
         let gpu = kernels.gpu;
         let shape = self.heads();
         let tokens = x.len() / self.weights.q_a.cols();
-        let rotations = (block.rotations).of(gpu, &self.rope, block.start, tokens)?;
+        let rotations = &*(block.rotations).of(gpu, &self.rope, block.start, tokens)?;
         let ring = &rings[self.layer];
         let ((keys, ()), queries) = gpu.beside(
             || self.keys_on_gpu(kernels, vectors, x, rotations, ring, || Ok(())),

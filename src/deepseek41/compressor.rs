@@ -6,7 +6,7 @@ mod tests;
 
 use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::kernels::{Kernels, Turn};
-use crate::deepseek41::rope::Rope;
+use crate::deepseek41::rope::{GpuTables, Rope};
 use crate::deepseek41::rounding;
 use crate::gpu::{Buffer, Gpu, GpuError, Tokens};
 use crate::ops::rms_norm;
@@ -272,7 +272,7 @@ impl<'a> Compressor<'a> {
 
     /// [`Compressor::compress`] for the tokens of `x` on the GPU of `kernels`; gives the groups
     /// they complete, when they complete any, and, when `keep` asks and groups hold more than one
-    /// token, the rows they joined to the unfinished group.
+    /// token, the rows they joined to the unfinished group; the groups turn by `tables`.
     ///
     /// # Errors
     ///
@@ -287,6 +287,7 @@ impl<'a> Compressor<'a> {
         x: Tokens,
         start: Position,
         pending: &mut GpuPending,
+        tables: &mut GpuTables,
         keep: bool,
     ) -> Result<(Option<GpuGroups>, Option<GpuRecent>), GpuError> {
         let gpu = kernels.gpu;
@@ -353,9 +354,8 @@ impl<'a> Compressor<'a> {
         kernels.rows.norm_rows(&mut latents, &norm)?;
         let first = (start.0 as usize - held) / ratio;
         let mut keys = gpu.suffix(&latents, 0)?;
-        let positions = (first..first + groups)
-            .map(|g| Position(u32::try_from(g * ratio).expect("positions fit in u32")));
-        let rotations = gpu.upload(&self.rope.table_at(positions))?;
+        let start = Position(u32::try_from(first * ratio).expect("positions fit in u32"));
+        let rotations = tables.spaced(gpu, &self.rope, start, self.ratio, groups)?;
         kernels.rope_rows(&mut keys, &rotations, width, self.rope_dim, Turn::Forward)?;
         kernels.fp4_rows(&mut keys, true)?;
         let groups = GpuGroups {

@@ -7,8 +7,8 @@ mod tests;
 use crate::deepseek41::config::Yarn;
 use crate::gpu::{Buffer, Gpu, GpuError};
 use crate::tokens::Position;
-use cudarc::driver::CudaSlice;
 use std::f64::consts::PI;
+use std::sync::Arc;
 
 /// The rotation frequencies of one kind of layer.
 #[derive(Clone, Debug, PartialEq)]
@@ -83,7 +83,7 @@ impl Rope {
     }
 
     /// The rotations at `positions`, laid out as [`Rope::table`] lays them out.
-    pub fn table_at(&self, positions: impl IntoIterator<Item = Position>) -> Vec<f32> {
+    fn table_at(&self, positions: impl IntoIterator<Item = Position>) -> Vec<f32> {
         let pairs = |rotation: Rotation| rotation.cos.into_iter().zip(rotation.sin);
         (positions.into_iter().flat_map(|p| pairs(self.at(p))))
             .flat_map(<[f32; 2]>::from)
@@ -91,20 +91,21 @@ impl Rope {
     }
 }
 
-/// The tables of a pass's positions on a GPU, one for each rope: uploaded once for every layer
-/// that turns by the rope.
+/// The tables of a pass's positions on a GPU, one for each rope and spacing of the positions:
+/// uploaded once for every layer and step that turns by the rope there.
 #[derive(Debug, Default)]
 pub struct GpuTables {
     tables: Vec<GpuTable>,
 }
 
-/// A rope's table at `tokens` positions from `start`, on a GPU.
+/// A rope's table at `count` positions from `start`, `step` apart, on a GPU.
 #[derive(Debug)]
 struct GpuTable {
     rope: Rope,
     start: Position,
-    tokens: usize,
-    rows: Buffer<f32>,
+    step: u32,
+    count: usize,
+    rows: Arc<Buffer<f32>>,
 }
 
 impl GpuTables {
@@ -120,22 +121,46 @@ impl GpuTables {
         rope: &Rope,
         start: Position,
         tokens: usize,
-    ) -> Result<&CudaSlice<f32>, GpuError> {
-        let held = |t: &GpuTable| t.rope == *rope && t.start == start && t.tokens == tokens;
-        if let Some(at) = self.tables.iter().position(held) {
-            return Ok(&self.tables[at].rows);
+    ) -> Result<Arc<Buffer<f32>>, GpuError> {
+        self.spaced(gpu, rope, start, 1, tokens)
+    }
+
+    /// [`GpuTables::of`] at `count` positions `step` apart, as groups of `step` tokens start.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or take the table.
+    ///
+    /// # Panics
+    ///
+    /// When `step` is zero.
+    pub fn spaced(
+        &mut self,
+        gpu: &Gpu,
+        rope: &Rope,
+        start: Position,
+        step: u32,
+        count: usize,
+    ) -> Result<Arc<Buffer<f32>>, GpuError> {
+        let held =
+            |t: &&GpuTable| t.rope == *rope && (t.start, t.step, t.count) == (start, step, count);
+        if let Some(table) = self.tables.iter().find(held) {
+            return Ok(Arc::clone(&table.rows));
         }
+        let positions = (start.0..).step_by(step as usize).take(count);
+        let rows = gpu.upload(&rope.table_at(positions.map(Position)))?;
+        // A pass's later layers take its last tokens alone, never its earlier positions again.
+        self.tables.retain(|t| t.rope != *rope || t.step != step);
         let table = GpuTable {
             rope: rope.clone(),
             start,
-            tokens,
-            rows: gpu.upload(&rope.table(start, tokens))?,
+            step,
+            count,
+            rows: Arc::new(rows),
         };
-        // A pass's later layers take its last tokens alone, never its earlier positions again.
-        self.tables.retain(|t| t.rope != *rope);
+        let rows = Arc::clone(&table.rows);
         self.tables.push(table);
-        let at = self.tables.len() - 1;
-        Ok(&self.tables[at].rows)
+        Ok(rows)
     }
 }
 

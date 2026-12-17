@@ -6,6 +6,7 @@ use crate::tokens::Position;
 use cudarc::driver::DevicePtr;
 use proptest::collection::vec;
 use proptest::prelude::*;
+use proptest::sample::select;
 use std::sync::LazyLock;
 
 /// The GPU with the most memory, shared by the tests of this process.
@@ -78,27 +79,28 @@ proptest! {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
 
-    /// Whatever a pass's layers ask for, each gets its rope's table at its positions, and a rope
-    /// asked again at the same positions, by another layer, gets the same upload.
+    /// Whatever a pass's layers ask for, each gets its rope's table at its positions, next to each
+    /// other or apart, and a rope asked again at the same ones gets the same upload.
     #[test]
     fn a_pass_uploads_each_ropes_table_once(
-        asks in vec((any::<bool>(), 0_u32..3, 1_usize..4), 1..12),
+        asks in vec((any::<bool>(), 0_u32..3, 1_usize..4, select(vec![1_u32, 16])), 1..12),
     ) {
         let mut tables = GpuTables::default();
-        let mut last = [None, None];
-        for (compressed, start, tokens) in asks {
+        let mut last = [None; 4];
+        for (compressed, start, count, step) in asks {
             let rope = flash(if compressed { "compressed" } else { "window" });
-            let rows = tables.of(&GPU, &rope, Position(start), tokens).unwrap();
+            let rows = tables.spaced(&GPU, &rope, Position(start), step, count).unwrap();
             let (at, read) = rows.device_ptr(rows.stream());
             drop(read);
-            let got = GPU.download(rows).unwrap();
-            let want = rope.table(Position(start), tokens);
+            let got = GPU.download(&rows).unwrap();
+            let each = (start..).step_by(step as usize).take(count);
+            let want: Vec<f32> = each.flat_map(|at| rope.table(Position(at), 1)).collect();
             prop_assert_eq!(bits(&got), bits(&want));
-            let last = &mut last[usize::from(compressed)];
-            if let Some((asked, was)) = *last && asked == (start, tokens) {
+            let last = &mut last[usize::from(compressed) + 2 * usize::from(step == 1)];
+            if let Some((asked, was)) = *last && asked == (start, count) {
                 prop_assert_eq!(at, was, "uploaded again");
             }
-            *last = Some(((start, tokens), at));
+            *last = Some(((start, count), at));
         }
     }
 }

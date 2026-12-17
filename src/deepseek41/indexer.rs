@@ -6,7 +6,7 @@ mod tests;
 
 use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::kernels::{Blocks, Kernels, Picked, Turn};
-use crate::deepseek41::rope::Rope;
+use crate::deepseek41::rope::{GpuTables, Rope};
 use crate::deepseek41::rounding;
 use crate::gpu::{Buffer, Gpu, GpuError};
 use crate::index::{Exact, IndexHeads, Seen};
@@ -231,7 +231,7 @@ impl<'a> Indexer<'a> {
         }
     }
 
-    /// [`Indexer::keys`] on the GPU of `kernels`.
+    /// [`Indexer::keys`] on the GPU of `kernels`, turned by `tables`.
     ///
     /// # Errors
     ///
@@ -245,6 +245,7 @@ impl<'a> Indexer<'a> {
         kernels: &Kernels,
         latents: &CudaSlice<f32>,
         first: usize,
+        tables: &mut GpuTables,
     ) -> Result<Buffer<f32>, GpuError> {
         let gpu = kernels.gpu;
         let weights = self.weights.keys.as_ref().expect("a layer that compresses");
@@ -258,10 +259,9 @@ impl<'a> Indexer<'a> {
         let norm = Norm::as_host(norm, self.norm_eps);
         kernels.rows.norm_rows(&mut keys, &norm)?;
         let groups = keys.len() / self.head_dim;
-        let ratio = self.ratio as usize;
-        let positions = (first..first + groups)
-            .map(|g| Position(u32::try_from(g * ratio).expect("positions fit in u32")));
-        let rotations = gpu.upload(&self.rope.table_at(positions))?;
+        let start = first * self.ratio as usize;
+        let start = Position(u32::try_from(start).expect("positions fit in u32"));
+        let rotations = tables.spaced(gpu, &self.rope, start, self.ratio, groups)?;
         kernels.rope_rows(
             &mut keys,
             &rotations,
