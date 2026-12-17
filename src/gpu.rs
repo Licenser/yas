@@ -715,7 +715,7 @@ struct Spare {
     /// Freed while work is captured, for the captured work alone until its launch.
     held: Option<Freed>,
     /// Freed while work runs beside other work, for the work queued after both.
-    aside: Option<Freed>,
+    aside: Vec<Freed>,
 }
 
 /// GPU memory freed, by size.
@@ -741,7 +741,7 @@ impl Spare {
             now: BTreeMap::new(),
             before: BTreeMap::new(),
             held: None,
-            aside: None,
+            aside: Vec::new(),
         }
     }
 
@@ -781,7 +781,7 @@ impl Spare {
             return Some(slice);
         }
         let bytes = Bytes(slice.len() * size_of::<T>());
-        let kept = match (&mut self.aside, &mut self.held) {
+        let kept = match (self.aside.last_mut(), &mut self.held) {
             (Some(aside), _) => aside,
             (None, Some(held)) => held,
             (None, None) => &mut self.now,
@@ -807,14 +807,15 @@ impl Spare {
 
     /// Sets the memory freed from now on aside from all work, until [`Spare::rejoin`].
     fn set_aside(&mut self) {
-        assert!(self.aside.is_none(), "one side at a time");
-        self.aside = Some(Freed::new());
+        self.aside.push(Freed::new());
     }
 
-    /// Gives the memory set aside to the work queued from now on, captured or not.
+    /// Gives the memory last set aside to the work queued from now on, captured or not, or sets it
+    /// aside with the memory around it.
     fn rejoin(&mut self) {
-        let aside = self.aside.take().unwrap_or_default();
-        add(self.held.as_mut().unwrap_or(&mut self.now), aside);
+        let freed = self.aside.pop().unwrap_or_default();
+        let outer = self.aside.last_mut().or(self.held.as_mut());
+        add(outer.unwrap_or(&mut self.now), freed);
     }
 
     /// Frees all the memory kept.
@@ -846,7 +847,9 @@ impl Spare {
 
 impl Drop for Spare {
     fn drop(&mut self) {
-        self.rejoin();
+        while !self.aside.is_empty() {
+            self.rejoin();
+        }
         let held = self.held();
         self.give(held);
         self.free_all();
