@@ -11,7 +11,7 @@ use crate::deepseek41::attention::{
 use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::engram::{self, Engram};
 use crate::deepseek41::hyper::{
-    HyperConnection, Mix, collapse, expand_and_collapse, expand_collapse_and_mix,
+    Collapsed, HyperConnection, Mix, collapse, expand_and_collapse, expand_collapse_and_mix,
 };
 use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Columns, Kernels, PART_KEYS, PARTS_BYTES};
 use crate::deepseek41::load::{LoadError, Loader, Sublayer};
@@ -22,7 +22,7 @@ use crate::deepseek41::moe::{
 use crate::deepseek41::profile::Profile;
 use crate::gguf::Gguf;
 use crate::gpu::{
-    Arena, Buffer, Bytes, CopyMemory, Gpu, GpuError, Graph, Lane, Marker, SPAN_ALIGN,
+    Arena, Buffer, Bytes, CopyMemory, Gpu, GpuError, Graph, Lane, Marker, SPAN_ALIGN, Tokens,
 };
 use crate::matrix::{Matrix, Resident};
 use crate::ngram::{Hashes, Lookback, NgramHash};
@@ -2628,7 +2628,7 @@ impl Block<'_> {
 /// A block's work queued up to its routes, and what the rest of the block reads of it.
 struct Started<'g> {
     /// The experts' input.
-    x: Buffer<f32>,
+    x: Collapsed,
     /// The coefficients of the experts' hyper-connection.
     mixes: Buffer<f32>,
     experts: Early<'g>,
@@ -2652,7 +2652,7 @@ impl Block<'_> {
         handoff: &mut GpuHandoff,
     ) -> Result<Started<'g>, GpuError> {
         let (kernels, vectors) = (&on_gpu.kernels, &on_gpu.attention[self.layer]);
-        let attend = |x: &CudaSlice<f32>| {
+        let attend = |x: Tokens| {
             (self.attention).forward_on_gpu(kernels, vectors, x, start, memory, handoff)
         };
         self.start_around(on_gpu, streams, output, coefficients, attend)
@@ -2666,7 +2666,7 @@ impl Block<'_> {
         streams: &mut CudaSlice<f32>,
         output: Option<&CudaSlice<f32>>,
         coefficients: &CudaSlice<f32>,
-        attend: impl FnOnce(&CudaSlice<f32>) -> Result<Buffer<f32>, GpuError>,
+        attend: impl FnOnce(Tokens) -> Result<Buffer<f32>, GpuError>,
     ) -> Result<Started<'g>, GpuError> {
         let (kernels, eps) = (&on_gpu.kernels, on_gpu.eps);
         let [attention_norm, moe_norm] = &on_gpu.norms[self.layer];
@@ -2682,8 +2682,9 @@ impl Block<'_> {
             attention_norm,
             eps,
             next,
+            self.attention.reads_int8(kernels.gpu, tokens),
         )?;
-        let output = attend(&x)?;
+        let output = attend(x.tokens())?;
         probes::attention_done(self.layer);
         probes::moe_start(self.layer, tokens);
         // The experts read the copies as attention's coefficients collapse them.
@@ -2695,8 +2696,9 @@ impl Block<'_> {
             moe_norm,
             eps,
             &self.moe_hyper,
+            self.moe.reads_int8(kernels.gpu, tokens),
         )?;
-        let experts = self.moe.start_on_gpu(kernels, &x)?;
+        let experts = self.moe.start_on_gpu(kernels, x.tokens())?;
         Ok(Started { x, mixes, experts })
     }
 
@@ -2709,7 +2711,8 @@ impl Block<'_> {
         streamed: Option<Streamed>,
     ) -> Result<(Pending, Vec<Picked>), GpuError> {
         let Started { x, mixes, experts } = started;
-        let (output, picked) = (self.moe).finish_on_gpu(&on_gpu.kernels, &x, experts, streamed)?;
+        let (output, picked) =
+            (self.moe).finish_on_gpu(&on_gpu.kernels, x.tokens(), experts, streamed)?;
         probes::moe_done(self.layer);
         let pending = Pending {
             output: Some(output),

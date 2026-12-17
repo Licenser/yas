@@ -1163,9 +1163,27 @@ struct OneRow {
 unsafe impl DeviceRepr for OneRow {}
 
 /// Tokens' rows as the grouped kernels read them: rounded to int8, or as f16.
-pub(crate) enum TokenRows {
-    Int8(Buffer<u8>),
+pub(crate) enum TokenRows<'a> {
+    Int8(Int8Rows<'a>),
     Half(Buffer<f16>),
+}
+
+/// Tokens' int8 rows as [`Gpu::rounded_to_int8`] gives them: those given with the tokens, or
+/// rounded here.
+pub(crate) enum Int8Rows<'a> {
+    Given(&'a CudaSlice<u8>),
+    Own(Buffer<u8>),
+}
+
+impl Deref for Int8Rows<'_> {
+    type Target = CudaSlice<u8>;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Given(rows) => rows,
+            Self::Own(rows) => rows,
+        }
+    }
 }
 
 /// A chunk's tokens as a product takes them: in f32, in f16 as the f16 products read them, in
@@ -1205,20 +1223,31 @@ impl<'a> Tokens<'a> {
         }
     }
 
+    /// The tokens' int8 rows, `cols` values each: rounded on `gpu` where not given.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When the tokens are in f16 alone.
+    pub(crate) fn int8_rows(self, gpu: &Gpu, cols: usize) -> Result<Int8Rows<'a>, GpuError> {
+        Ok(match self {
+            Self::Rounded(_, rounded) => Int8Rows::Given(rounded),
+            Self::Floats(_) | Self::Halves(_) | Self::Both(..) => {
+                let floats = self.floats().expect("tokens in f32 to round");
+                Int8Rows::Own(gpu.rounded_to_int8(floats, cols)?)
+            }
+        })
+    }
+
     /// The tokens in f16, where given.
     #[must_use]
     pub fn halves(self) -> Option<&'a CudaSlice<f16>> {
         match self {
             Self::Halves(halves) | Self::Both(_, halves) => Some(halves),
             Self::Floats(_) | Self::Rounded(..) => None,
-        }
-    }
-
-    /// The tokens' int8 rows, where given.
-    pub(crate) fn rounded(self) -> Option<&'a CudaSlice<u8>> {
-        match self {
-            Self::Rounded(_, rounded) => Some(rounded),
-            Self::Floats(_) | Self::Halves(_) | Self::Both(..) => None,
         }
     }
 }
@@ -1949,14 +1978,14 @@ impl Gpu {
         cols: usize,
         capacity: usize,
         half: bool,
-    ) -> Result<TokenRows, GpuError> {
+    ) -> Result<TokenRows<'static>, GpuError> {
         if half {
             Ok(TokenRows::Half(self.halved(x, capacity * cols)?))
         } else {
             // SAFETY: the rounding writes the rows of `x`'s tokens; only those are read.
             let mut rows = unsafe { self.unwritten::<u8>(capacity * int8_row_bytes(cols)) }?;
             self.round_to_int8(x, cols, &mut rows.slice_mut(..))?;
-            Ok(TokenRows::Int8(rows))
+            Ok(TokenRows::Int8(Int8Rows::Own(rows)))
         }
     }
 
@@ -3710,11 +3739,10 @@ impl GpuMatrix {
         if let Some(decode) = gpu.decode_half_for(self.kind, tokens, cols) {
             return self.apply_in_half(gpu, decode, x, out, tokens);
         }
-        let rounded = x.rounded();
-        let x = x.floats().expect("tokens in f32 for products outside f16");
         if let Some(kernels) = gpu.int8_for(self.kind, tokens, cols) {
-            return self.apply_in_int8(gpu, kernels, x, rounded, out, tokens);
+            return self.apply_in_int8(gpu, kernels, x, out, tokens);
         }
+        let x = x.floats().expect("tokens in f32 for products outside f16");
         let tiled = gpu.tiled_kernel(self.kind, rows, cols, tokens, self.at.start);
         let tokens = i32::try_from(tokens).map_err(|_| GpuError::TooLarge { rows, cols })?;
         let (kernel, config) = if let Some(kernel) = tiled {
@@ -3887,30 +3915,21 @@ impl GpuMatrix {
         })
     }
 
-    /// Queues on `gpu` the rounding of `x`'s tokens to int8, unless `given` holds them, and
-    /// their products on the tensor cores with every row, into `out` a token's outputs after
-    /// another's.
+    /// Queues on `gpu` the rounding of `x`'s tokens to int8, unless given so, and their products
+    /// on the tensor cores with every row, into `out` a token's outputs after another's.
     fn apply_in_int8(
         &self,
         gpu: &Gpu,
         kernels: &Int8Kernels,
-        x: &CudaSlice<f32>,
-        given: Option<&CudaSlice<u8>>,
+        x: Tokens,
         out: &mut CudaSlice<f32>,
         tokens: usize,
     ) -> Result<(), GpuError> {
         let (rows, cols) = (self.rows(), self.cols());
         let too_large = || GpuError::TooLarge { rows, cols };
         let count = u32::try_from(tokens).map_err(|_| too_large())?;
-        let ours = given
-            .is_none()
-            .then(|| gpu.rounded_to_int8(x, cols))
-            .transpose()?;
-        let rounded = match (given, &ours) {
-            (Some(given), _) => given,
-            (None, Some(ours)) => ours,
-            (None, None) => unreachable!("rows given or rounded"),
-        };
+        let rows_of_x = x.int8_rows(gpu, cols)?;
+        let rounded = &*rows_of_x;
         if tokens <= FEW_TOKENS {
             return self.few_in_int8(gpu, kernels, rounded, out, tokens);
         }

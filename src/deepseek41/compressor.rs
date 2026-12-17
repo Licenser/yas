@@ -8,7 +8,7 @@ use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::kernels::{Kernels, Turn};
 use crate::deepseek41::rope::Rope;
 use crate::deepseek41::rounding;
-use crate::gpu::{Buffer, Gpu, GpuError};
+use crate::gpu::{Buffer, Gpu, GpuError, Tokens};
 use crate::ops::rms_norm;
 use crate::tokens::Position;
 use crate::weights::Weights;
@@ -283,7 +283,7 @@ impl<'a> Compressor<'a> {
     pub fn compress_on_gpu(
         &self,
         kernels: &Kernels,
-        x: &CudaSlice<f32>,
+        x: Tokens,
         start: Position,
         pending: &mut GpuPending,
         keep: bool,

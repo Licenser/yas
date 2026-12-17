@@ -24,14 +24,13 @@ use crate::deepseek41::moe::ExpertId;
 use crate::deepseek41::profile::Profile;
 use crate::deepseek41::rope::GpuTables;
 use crate::gguf::{Gguf, Metadata, MetadataError};
-use crate::gpu::{Arena, Buffer, Bytes, Gpu, GpuError};
+use crate::gpu::{Arena, Buffer, Bytes, Gpu, GpuError, Tokens};
 use crate::matrix::Matrix;
 use crate::ops::{dot, rms_norm};
 use crate::threads::crew;
 use crate::tokens::{Position, TokenId};
 use crate::weights::Weights;
 use crate::weights::plan::{Plan, Planned, ReadError, Readers};
-use cudarc::driver::CudaSlice;
 
 /// How llama.cpp's GGUFs name the square root of the softplus as the experts' scoring.
 const SQRT_SOFTPLUS: u64 = 4;
@@ -921,9 +920,8 @@ impl<'a> Drafter<'a> {
         };
         for stage in &self.stages {
             let vectors = &on_gpu.attention[stage.layer];
-            let attend = |x: &CudaSlice<f32>| {
-                (stage.attention).draft_on_gpu(kernels, vectors, x, &mut block, &rings)
-            };
+            let attend =
+                |x: Tokens| (stage.attention).draft_on_gpu(kernels, vectors, x, &mut block, &rings);
             let (output, c) = (last.output.as_deref(), &last.coefficients);
             let started = stage.start_around(on_gpu, &mut streams, output, c, attend)?;
             (last, _) = stage.finish_on_gpu(on_gpu, started, None)?;

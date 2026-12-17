@@ -12,8 +12,9 @@ use crate::deepseek41::kernels::{
     Attended, Columns, CompressedRows, Heads, Kernels, KeyRows, Turn,
 };
 use crate::deepseek41::rope::GpuTables;
-use crate::gpu::{Buffer, Bytes, Gpu, GpuError, GpuMatrix, int8_row_bytes};
+use crate::gpu::{Buffer, Bytes, Gpu, GpuError, GpuMatrix, Tokens, int8_row_bytes};
 use crate::tokens::Position;
+use crate::weights::Weights;
 use cudarc::driver::{CudaSlice, CudaViewMut, DeviceRepr, ValidAsZeroBits};
 use std::sync::Arc;
 
@@ -748,16 +749,16 @@ impl Attention<'_> {
     ///
     /// When `x` is not whole tokens, `handoff` is not for as many tokens, or `memory` is not for
     /// this model.
-    pub fn forward_on_gpu(
+    pub fn forward_on_gpu<'t>(
         &self,
         kernels: &Kernels,
         vectors: &Vectors,
-        x: &CudaSlice<f32>,
+        x: impl Into<Tokens<'t>>,
         start: Position,
         memory: &mut Memory,
         handoff: &mut GpuHandoff,
     ) -> Result<Buffer<f32>, GpuError> {
-        let gpu = kernels.gpu;
+        let (gpu, x) = (kernels.gpu, x.into());
         let AttentionSizes {
             heads,
             head_dim,
@@ -817,7 +818,7 @@ impl Attention<'_> {
                 let (picks, kept) = indexer.pick_on_gpu(
                     kernels,
                     &low_rank,
-                    x,
+                    x.floats().expect("the tokens in f32"),
                     rotations,
                     &source.index_keys.rows,
                     count,
@@ -867,7 +868,7 @@ impl Attention<'_> {
         &self,
         kernels: &Kernels,
         vectors: &Vectors,
-        x: &CudaSlice<f32>,
+        x: Tokens,
         rotations: &CudaSlice<f32>,
     ) -> Result<Buffer<f32>, GpuError> {
         let (head_dim, rope_dim) = (self.sizes.head_dim, self.sizes.rope_dim);
@@ -899,7 +900,7 @@ impl Attention<'_> {
     ) -> Result<(), GpuError> {
         let tokens = x.len() / self.weights.kv.cols();
         let rotations = rotations.of(kernels.gpu, &self.rope, start, tokens)?;
-        let keys = self.keys_on_gpu(kernels, vectors, x, rotations)?;
+        let keys = self.keys_on_gpu(kernels, vectors, x.into(), rotations)?;
         kernels.store_window(&mut rings[self.layer], &keys, start, self.sizes.window)
     }
 
@@ -917,7 +918,7 @@ impl Attention<'_> {
         &self,
         kernels: &Kernels,
         vectors: &Vectors,
-        x: &CudaSlice<f32>,
+        x: Tokens,
         block: &mut DraftBlock,
         rings: &[Buffer<f32>],
     ) -> Result<Buffer<f32>, GpuError> {
@@ -965,6 +966,13 @@ impl Attention<'_> {
             halves,
         )?;
         self.project_out_on_gpu(kernels, &parts)
+    }
+
+    /// Whether products of `tokens` tokens read their int8 rows on `gpu`.
+    #[must_use]
+    pub fn reads_int8(&self, gpu: &Gpu, tokens: usize) -> bool {
+        let reads = |weights: &Weights| weights.takes_int8(gpu, tokens);
+        reads(&self.weights.q_a) || reads(&self.weights.kv)
     }
 
     /// Whether a draft's products run on `gpu`: its projections are there.

@@ -6,7 +6,7 @@ mod tests;
 
 use crate::deepseek41::config::Hyper;
 use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Kernels};
-use crate::gpu::{Buffer, GpuError, GpuMatrix};
+use crate::gpu::{Buffer, GpuError, GpuMatrix, Tokens, int8_row_bytes};
 use crate::ops::sigmoid;
 use crate::rows::THREADS;
 use crate::weights::Weights;
@@ -249,6 +249,25 @@ pub fn collapse(stream: &[f32], pre: &[f32], out: &mut [f32]) {
     }
 }
 
+/// A sublayer's input on a GPU, a row a token.
+#[derive(Debug)]
+pub struct Collapsed {
+    floats: Buffer<f32>,
+    /// The int8 row of each, where the sublayer's products read them.
+    rounded: Option<Buffer<u8>>,
+}
+
+impl Collapsed {
+    /// The rows as the sublayer's products take them.
+    #[must_use]
+    pub fn tokens(&self) -> Tokens<'_> {
+        match &self.rounded {
+            Some(rounded) => Tokens::Rounded(&self.floats, rounded),
+            None => Tokens::Floats(&self.floats),
+        }
+    }
+}
+
 /// On the GPU of `kernels`: adds each token's sublayer `output` to its `streams` as its
 /// `coefficients` give, when there is an output; then collapses the streams by the same
 /// coefficients' `pre`, normalized and scaled by `weight`. Gives the collapsed rows.
@@ -275,11 +294,12 @@ pub fn expand_and_collapse(
         weight,
         eps,
     };
-    Ok(step.run(output, streams, None)?.0)
+    Ok(step.run(output, streams, None, false)?.0.floats)
 }
 
 /// [`expand_and_collapse`], then the coefficients of `next`, [`COEFFICIENTS`] a token as
-/// [`HyperConnection::mix`] gives them, from the new streams.
+/// [`HyperConnection::mix`] gives them, from the new streams. The collapsed rows come with their
+/// int8 rows where `rounded`.
 ///
 /// # Errors
 ///
@@ -287,7 +307,12 @@ pub fn expand_and_collapse(
 ///
 /// # Panics
 ///
-/// As [`expand_and_collapse`] does, and when `next`'s projection is not on the kernels' GPU.
+/// As [`expand_and_collapse`] does, when `next`'s projection is not on the kernels' GPU, and when
+/// rows to round are not whole groups of 32.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the step, what follows it and the form of its rows"
+)]
 pub fn expand_collapse_and_mix(
     kernels: &Kernels,
     output: Option<&CudaSlice<f32>>,
@@ -296,14 +321,15 @@ pub fn expand_collapse_and_mix(
     weight: &CudaSlice<f32>,
     eps: f32,
     next: &HyperConnection,
-) -> Result<(Buffer<f32>, Buffer<f32>), GpuError> {
+    rounded: bool,
+) -> Result<(Collapsed, Buffer<f32>), GpuError> {
     let step = Step {
         kernels,
         coefficients,
         weight,
         eps,
     };
-    let (collapsed, mixes) = step.run(output, streams, Some(next))?;
+    let (collapsed, mixes) = step.run(output, streams, Some(next), rounded)?;
     Ok((collapsed, mixes.expect("mixes for a next hyper-connection")))
 }
 
@@ -338,13 +364,15 @@ struct Parts {
 
 impl Step<'_> {
     /// Expands `streams` by `output` and collapses them, a token's columns over many blocks, then
-    /// sums the blocks' parts and normalizes the collapse, mixing `next`'s coefficients when given.
+    /// sums the blocks' parts and normalizes the collapse, mixing `next`'s coefficients when given
+    /// and rounding the collapse to int8 where `rounded`.
     fn run(
         &self,
         output: Option<&CudaSlice<f32>>,
         streams: &mut CudaSlice<f32>,
         next: Option<&HyperConnection>,
-    ) -> Result<(Buffer<f32>, Option<Buffer<f32>>), GpuError> {
+        rounded: bool,
+    ) -> Result<(Collapsed, Option<Buffer<f32>>), GpuError> {
         let gpu = self.kernels.gpu;
         let (dim, tokens) = (self.weight.len(), self.tokens());
         assert_eq!(
@@ -366,6 +394,14 @@ impl Step<'_> {
             Some(_) => Some(unsafe { gpu.unwritten(tokens * COEFFICIENTS) }?),
         };
         let next = next.map(|(next, (_, constants))| (next, constants));
+        let rounded = rounded
+            // SAFETY: hyper_finish writes every byte.
+            .then(|| unsafe { gpu.unwritten::<u8>(tokens * int8_row_bytes(dim)) })
+            .transpose()?;
+        let collapsed = Collapsed {
+            floats: collapsed,
+            rounded,
+        };
         self.finish(&parts, collapsed, mixes, next)
     }
 
@@ -450,15 +486,15 @@ impl Step<'_> {
         Ok((collapsed, parts))
     }
 
-    /// Launches `hyper_finish`: the collapse normalized, and `next`'s coefficients in `mixes`,
-    /// from the parts' projection.
+    /// Launches `hyper_finish`: the collapse normalized, its int8 rows where it holds them, and
+    /// `next`'s coefficients in `mixes`, from the parts' projection.
     fn finish(
         &self,
         parts: &Parts,
-        mut collapsed: Buffer<f32>,
+        mut collapsed: Collapsed,
         mut mixes: Option<Buffer<f32>>,
         next: Option<(&HyperConnection, Constants)>,
-    ) -> Result<(Buffer<f32>, Option<Buffer<f32>>), GpuError> {
+    ) -> Result<(Collapsed, Option<Buffer<f32>>), GpuError> {
         let gpu = self.kernels.gpu;
         let unmixed = Constants {
             scale: [0.0; 3],
@@ -473,11 +509,15 @@ impl Step<'_> {
             ),
             None => (unmixed, 0.0, 0.0, 0),
         };
+        assert!(
+            collapsed.rounded.is_none() || self.weight.len().is_multiple_of(32),
+            "whole groups of 32"
+        );
         let [iterations, n] = [iterations, self.weight.len()].map(int);
         let null = 0_u64;
         let mut launch = gpu.launcher(&self.kernels.hyper_finish);
         launch.arg(&parts.sums).arg(&parts.count).arg(&parts.stride);
-        launch.arg(&mut collapsed).arg(self.weight);
+        launch.arg(&mut collapsed.floats).arg(self.weight);
         match &mut mixes {
             Some(mixes) => launch.arg(mixes),
             None => launch.arg(&null),
@@ -488,6 +528,10 @@ impl Step<'_> {
             .arg(&norm_eps)
             .arg(&mix_eps);
         launch.arg(&iterations).arg(&n);
+        match &mut collapsed.rounded {
+            Some(rounded) => launch.arg(rounded),
+            None => launch.arg(&null),
+        };
         let config = LaunchConfig {
             grid_dim: (
                 n.cast_unsigned().div_ceil(THREADS),
@@ -499,8 +543,9 @@ impl Step<'_> {
         };
         gpu.timed(c"hyper_finish", 0, || {
             // SAFETY: a block reads its token's parts and its columns of `weight` and scales
-            // its columns of the token's collapsed row; the first reads and writes the token's
-            // coefficients when given; the buffers hold them all.
+            // its columns of the token's collapsed row, writing their int8 groups when given; the
+            // first reads and writes the token's coefficients when given; the buffers hold them
+            // all.
             unsafe { launch.launch(config) }?;
             Ok(())
         })?;

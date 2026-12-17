@@ -846,7 +846,7 @@ fn together_and_alone(moe: &Moe, x: &[f32], start: &[f32], groups: &[&[Pick]]) -
     let x = GPU.upload(x).unwrap();
     let on = |id: ExpertId| &moe.experts[id.0];
     let mut together = GPU.upload(start).unwrap();
-    (moe.single_grouped_on_gpu(&KERNELS, &x, None, groups, on, &mut together)).unwrap();
+    (moe.single_grouped_on_gpu(&KERNELS, (&x).into(), groups, on, &mut together)).unwrap();
     let mut alone = GPU.upload(start).unwrap();
     (moe.each_on_gpu(&KERNELS, &x, groups, on, &mut alone)).unwrap();
     [together, alone].map(|out| {
@@ -935,23 +935,25 @@ fn a_few_tokens_experts_share_their_rounding_as_with_their_own() {
         });
         let x = GPU.upload(&x).unwrap();
         let rounded = GPU.rounded_to_int8(&x, dim).unwrap();
-        let shared = |rounded| bits(&moe.shared_on_gpu(&KERNELS, &x, rounded).unwrap());
-        assert_eq!(shared(Some(&rounded)), shared(None), "{kind:?} shared");
+        let (with_rows, alone) = (Tokens::Rounded(&x, &rounded), Tokens::Floats(&x));
+        let shared = |x| bits(&moe.shared_on_gpu(&KERNELS, x).unwrap());
+        assert_eq!(shared(with_rows), shared(alone), "{kind:?} shared");
         let picks = token_picks(&[(1, 0.6), (4, 0.9), (5, 0.3)]);
         let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
-        let routed = |rounded| {
+        let routed = |x| {
             let mut out = GPU.upload(&start).unwrap();
             let on = |id: ExpertId| &moe.experts[id.0];
-            (moe.single_grouped_on_gpu(&KERNELS, &x, rounded, &groups, on, &mut out)).unwrap();
+            (moe.single_grouped_on_gpu(&KERNELS, x, &groups, on, &mut out)).unwrap();
             bits(&out)
         };
-        assert_eq!(routed(Some(&rounded)), routed(None), "{kind:?} routed");
+        assert_eq!(routed(with_rows), routed(alone), "{kind:?} routed");
 
         let x: Vec<f32> = (0..3 * dim).map(|_| rng.random_range(-1.0..1.0)).collect();
         let x = GPU.upload(&x).unwrap();
         let rounded = GPU.rounded_to_int8(&x, dim).unwrap();
-        let shared = |rounded| bits(&moe.shared_on_gpu(&KERNELS, &x, rounded).unwrap());
-        assert_eq!(shared(Some(&rounded)), shared(None), "{kind:?} shared, 3");
+        let shared = |x| bits(&moe.shared_on_gpu(&KERNELS, x).unwrap());
+        let (with_rows, alone) = (Tokens::Rounded(&x, &rounded), Tokens::Floats(&x));
+        assert_eq!(shared(with_rows), shared(alone), "{kind:?} shared, 3");
         let picks = [(1, 0, 0.6), (1, 2, 0.2), (4, 1, 0.9), (5, 0, 0.3)];
         let picks = picks.map(|(id, token, weight)| (ExpertId(id), token, weight));
         let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
@@ -961,8 +963,7 @@ fn a_few_tokens_experts_share_their_rounding_as_with_their_own() {
             (moe.grouped_on_gpu(&KERNELS, x, &groups, 4, on, &mut out)).unwrap();
             bits(&out)
         };
-        let given = routed(Tokens::Rounded(&x, &rounded));
-        assert_eq!(given, routed(Tokens::Floats(&x)), "{kind:?} routed, 3");
+        assert_eq!(routed(with_rows), routed(alone), "{kind:?} routed, 3");
     }
     let kinds = |e: usize| match e {
         8 => [GgmlType::Q8_0, GgmlType::IQ1_M, GgmlType::Q8_0],
@@ -1153,7 +1154,15 @@ fn a_chunks_cached_experts_run_in_grouped_launches() {
     let cached = |id: ExpertId| &moe.cached[id.0].as_ref().unwrap().expert;
     let mut grouped = GPU.zeros(tokens * dim).unwrap();
     let x = GPU.upload(&x).unwrap();
-    (moe.grouped_on_gpu(&kernels, &x, &groups, picks.len(), cached, &mut grouped)).unwrap();
+    (moe.grouped_on_gpu(
+        &kernels,
+        (&x).into(),
+        &groups,
+        picks.len(),
+        cached,
+        &mut grouped,
+    ))
+    .unwrap();
     let bits = |sums: &CudaSlice<f32>| {
         let floats = GPU.download(sums).unwrap();
         floats.iter().map(|v| v.to_bits()).collect::<Vec<u32>>()

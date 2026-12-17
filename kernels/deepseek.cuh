@@ -8,6 +8,7 @@
 #include <cstdint>
 
 #include "architecture.cuh"
+#include "int8.cuh"
 #include "reduce.cuh"
 #include "select.cuh"
 
@@ -183,14 +184,15 @@ constexpr int PARTS_AHEAD = 8;
 
 // For token blockIdx.y, a column a thread from column blockIdx.x * blockDim.x on: normalizes its
 // collapse in `out` and scales it by `weight`, from the `count` parts of `stride` sums each that
-// `hyper_post_parts` wrote, each summed in a fixed order. In block 0, unless `m` is null, turns the
+// `hyper_post_parts` wrote, each summed in a fixed order; its int8 row goes to `rows` unless null, `n` a multiple
+// of 32. In block 0, unless `m` is null, turns the
 // parts' projection of the streams into the token's coefficients in `m`, after scaling it by one
 // over the streams' root mean square. Gates for pre and post, and comb made doubly stochastic by
 // Sinkhorn's normalizations; lane `target + COPIES * source` of the first warp holds that comb
 // value, and so does the lane 16 on.
 extern "C" __global__ void hyper_finish(const float* parts, int count, int stride, float* out, const float* weight,
                                         float* m, const __grid_constant__ HyperConstants k, float eps, float norm_eps,
-                                        float mix_eps, int iterations, int n) {
+                                        float mix_eps, int iterations, int n, uint8_t* rows) {
     __shared__ float sums[PART_SQUARES + COEFFICIENTS];
     const size_t token = blockIdx.y;
     const float* mine = parts + token * count * stride;
@@ -225,7 +227,11 @@ extern "C" __global__ void hyper_finish(const float* parts, int count, int strid
     const int column = blockIdx.x * blockDim.x + threadIdx.x;
     if (column < n) {
         const float scale = rsqrtf(sums[0] / static_cast<float>(n) + eps);
-        out[token * n + column] = weight[column] * (out[token * n + column] * scale);
+        const float value = weight[column] * (out[token * n + column] * scale);
+        out[token * n + column] = value;
+        if (rows != nullptr) {
+            round_group(value, rows + token * int8_row_bytes(n), n, column / 32, threadIdx.x % 32);
+        }
     }
     if (!mixing || warp != 0) {
         return;

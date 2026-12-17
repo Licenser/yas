@@ -139,6 +139,12 @@ impl<'a> Weights<'a> {
         (self.matrix_on(gpu)).is_some_and(|matrix| matrix.takes_halves(gpu, tokens))
     }
 
+    /// Whether the weights multiply `tokens` tokens on `gpu` from their int8 rows.
+    #[must_use]
+    pub(crate) fn takes_int8(&self, gpu: &Gpu, tokens: usize) -> bool {
+        (self.matrix_on(gpu)).is_some_and(|matrix| gpu.takes_int8(matrix, tokens))
+    }
+
     /// The products of the tokens of `x`, which are on `gpu`, there: multiplied on `gpu` when the
     /// weights are on it, else where they are.
     ///
