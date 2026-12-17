@@ -16,33 +16,32 @@ pub use trial::Trial;
 
 use super::{Block, Model, OnGpu, Pending, Sequence, Taps, first_alone};
 use crate::deepseek41::attention::{DraftBlock, DraftRings, Memory};
-use crate::deepseek41::config::{self, AttentionSizes, Config, Hyper, Layer};
+use crate::deepseek41::config::{self, Config, ConfigError, Layer};
 use crate::deepseek41::hyper::{collapse, expand_and_collapse};
 use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Kernels};
 use crate::deepseek41::load::{LoadError, Loader};
 use crate::deepseek41::rope::GpuTables;
 use crate::experts::ExpertId;
 use crate::experts::profile::Profile;
-use crate::gguf::{Gguf, Metadata, MetadataError};
+use crate::gguf::{Gguf, Metadata};
 use crate::gpu::{Arena, Buffer, Bytes, Gpu, GpuError, Tokens};
 use crate::matrix::Matrix;
 use crate::ops::{dot, rms_norm};
 use crate::payoff;
+use crate::settings::Settings;
 use crate::threads::crew;
 use crate::tokens::{Position, TokenId};
 use crate::weights::Weights;
 use crate::weights::plan::{Plan, Planned, ReadError, Readers};
 
-/// How llama.cpp's GGUFs name the square root of the softplus as the experts' scoring.
-const SQRT_SOFTPLUS: u64 = 4;
+/// The `general.architecture` of a drafter's GGUFs, which prefixes its settings.
+const ARCHITECTURE: &str = "dflash";
 
 /// Why a drafter cannot be read.
 #[derive(Debug, thiserror::Error)]
 pub enum DraftError {
     #[error(transparent)]
-    Metadata(#[from] MetadataError),
-    #[error("metadata `{key}` {reason}")]
-    Invalid { key: String, reason: &'static str },
+    Config(#[from] ConfigError),
     #[error(transparent)]
     Load(#[from] LoadError),
     #[error(transparent)]
@@ -284,18 +283,19 @@ impl DraftSettings {
     ///
     /// # Errors
     ///
-    /// [`DraftError`] when a setting is missing, malformed or outside what the engine runs.
-    pub fn from_metadata(metadata: &Metadata, backbone: &Config) -> Result<Self, DraftError> {
-        let read = Reader(metadata);
-        Reader::check(
-            "general.architecture",
-            metadata.str("general.architecture")? == "dflash",
+    /// [`ConfigError`] when a setting is missing, malformed or outside what the engine runs.
+    pub fn from_metadata(metadata: &Metadata, backbone: &Config) -> Result<Self, ConfigError> {
+        let general = Settings::new(metadata, "general", &[]);
+        general.check(
+            "architecture",
+            general.string("architecture")? == ARCHITECTURE,
             "must be dflash",
         )?;
+        let read = &Settings::new(metadata, ARCHITECTURE, &[]);
         let stages = read.size("block_count")?;
-        let limits = |name| -> Result<Vec<f32>, DraftError> {
-            let limits = metadata.f32s(&Reader::key(name))?;
-            Reader::check(
+        let limits = |name| -> Result<Vec<f32>, ConfigError> {
+            let limits = read.floats(name)?;
+            read.check(
                 name,
                 limits.len() == stages,
                 "must give every stage a limit",
@@ -304,18 +304,18 @@ impl DraftSettings {
         };
         let (limits, shared) = (limits("swiglu_clamp_exp")?, limits("swiglu_clamp_shexp")?);
         let windows = read.sizes("attention.compress_ratios")?;
-        Reader::check(
+        read.check(
             "attention.compress_ratios",
             windows.len() == stages && windows.iter().all(|ratio| *ratio == 0),
             "must make every stage a window layer",
         )?;
-        let (kind, targets) = read.targets(backbone, stages)?;
-        Reader::check(
+        let (kind, targets) = targets(read, backbone, stages)?;
+        read.check(
             "embedding_length",
             read.size("embedding_length")? == backbone.dim,
             "must be the backbone's width",
         )?;
-        let noise = metadata.u64("tokenizer.ggml.mask_token_id")?;
+        let tokenizer = Settings::new(metadata, "tokenizer.ggml", &[]);
         let attention = match kind {
             Kind::DSpark => config::Attention::Window,
             Kind::DFly2 => config::Attention::Handed,
@@ -328,14 +328,10 @@ impl DraftSettings {
         });
         let stages = Config {
             norm_eps: read.float("attention.layer_norm_rms_epsilon")?,
-            attention: read.attention()?,
-            rope: read.rope(kind, backbone)?,
-            moe: read.moe()?,
-            hyper: Hyper {
-                copies: read.size("hyper_connection.count")?,
-                iterations: read.size("hyper_connection.sinkhorn_iterations")?,
-                eps: read.float("hyper_connection.epsilon")?,
-            },
+            attention: config::attention(read)?,
+            rope: rope(read, kind, backbone)?,
+            moe: config::moe(read)?,
+            hyper: config::hyper(read)?,
             engram: None,
             layers: layers.collect(),
             ..backbone.clone()
@@ -344,169 +340,73 @@ impl DraftSettings {
             kind,
             block: read.size("block_size")?,
             targets,
-            noise: TokenId(
-                u32::try_from(noise).map_err(|_| Reader::invalid("noise", "is too large"))?,
-            ),
+            noise: TokenId(tokenizer.integer("mask_token_id")?),
             stages,
         })
     }
 }
 
-/// Reads keys of the `dflash` architecture.
-struct Reader<'a>(&'a Metadata);
-
-impl Reader<'_> {
-    fn key(name: &str) -> String {
-        format!("dflash.{name}")
-    }
-
-    fn invalid(name: &str, reason: &'static str) -> DraftError {
-        DraftError::Invalid {
-            key: Self::key(name),
-            reason,
-        }
-    }
-
-    fn check(name: &str, holds: bool, reason: &'static str) -> Result<(), DraftError> {
-        if holds {
-            Ok(())
+/// The kind of the drafter `read` describes, and the layers of `backbone` its `stages` stages read.
+fn targets(
+    read: &Settings,
+    backbone: &Config,
+    stages: usize,
+) -> Result<(Kind, Vec<usize>), ConfigError> {
+    let kind = match read.optional("kind", Settings::string)? {
+        None => Kind::DSpark,
+        Some("dfly2") => Kind::DFly2,
+        Some(_) => return Err(read.invalid("kind", "is unsupported")),
+    };
+    let spark = kind == Kind::DSpark;
+    for flag in ["sample_from_anchor", "has_confidence_head"] {
+        let reason = if spark {
+            "must be set"
         } else {
-            Err(Self::invalid(name, reason))
-        }
-    }
-
-    fn size(&self, name: &str) -> Result<usize, DraftError> {
-        let n = self.0.u64(&Self::key(name))?;
-        usize::try_from(n).map_err(|_| Self::invalid(name, "is too large"))
-    }
-
-    fn sizes(&self, name: &str) -> Result<Vec<usize>, DraftError> {
-        (self.0.u64s(&Self::key(name))?.into_iter())
-            .map(|n| usize::try_from(n).map_err(|_| Self::invalid(name, "is too large")))
-            .collect()
-    }
-
-    fn float(&self, name: &str) -> Result<f32, DraftError> {
-        Ok(self.0.f32(&Self::key(name))?)
-    }
-
-    /// The drafter's kind and the layers of `backbone` its `stages` stages read.
-    fn targets(&self, backbone: &Config, stages: usize) -> Result<(Kind, Vec<usize>), DraftError> {
-        let kind = match self.0.get(&Self::key("kind")) {
-            None => Kind::DSpark,
-            Some(_) if self.0.str(&Self::key("kind"))? == "dfly2" => Kind::DFly2,
-            Some(_) => return Err(Self::invalid("kind", "is unsupported")),
+            "must be unset"
         };
-        let spark = kind == Kind::DSpark;
-        for flag in ["sample_from_anchor", "has_confidence_head"] {
-            let reason = if spark {
-                "must be set"
-            } else {
-                "must be unset"
-            };
-            Self::check(flag, self.0.bool(&Self::key(flag))? == spark, reason)?;
-        }
-        if spark {
-            let targets = self.sizes("target_layers")?;
-            Self::check(
-                "target_layers",
-                !targets.is_empty() && targets.iter().all(|t| *t < backbone.layers.len()),
-                "must name layers of the backbone",
-            )?;
-            return Ok((kind, targets));
-        }
-        let targets = self.sizes("target_kv_layers")?;
-        Self::check(
-            "target_index_layers",
-            self.sizes("target_index_layers")? == targets,
-            "must be the layers whose keys the stages read",
-        )?;
-        let compressed = |t: &usize| {
-            (backbone.layers.get(*t))
-                .is_some_and(|l| matches!(l.attention, config::Attention::Compressed { .. }))
-        };
-        Self::check(
-            "target_kv_layers",
-            targets.len() == stages && targets.iter().all(compressed),
-            "must name a compressed layer of the backbone for each stage",
-        )?;
-        Ok((kind, targets))
+        read.check(flag, read.bool(flag)? == spark, reason)?;
     }
-
-    /// How the stages rotate: [`Kind::DFly2`]'s as the compressed layers whose keys they read.
-    fn rope(&self, kind: Kind, backbone: &Config) -> Result<config::Rope, DraftError> {
-        let theta = self.float("rope.freq_base")?;
-        if kind == Kind::DSpark {
-            return Ok(config::Rope {
-                window_theta: theta,
-                ..backbone.rope.clone()
-            });
-        }
-        Self::check(
-            "rope.scaling.type",
-            self.0.str(&Self::key("rope.scaling.type"))? == "yarn",
-            "is unsupported",
+    if spark {
+        let targets = read.sizes("target_layers")?;
+        read.check(
+            "target_layers",
+            !targets.is_empty() && targets.iter().all(|t| *t < backbone.layers.len()),
+            "must name layers of the backbone",
         )?;
-        Ok(config::Rope {
+        return Ok((kind, targets));
+    }
+    let targets = read.sizes("target_kv_layers")?;
+    read.check(
+        "target_index_layers",
+        read.sizes("target_index_layers")? == targets,
+        "must be the layers whose keys the stages read",
+    )?;
+    let compressed = |t: &usize| {
+        (backbone.layers.get(*t))
+            .is_some_and(|l| matches!(l.attention, config::Attention::Compressed { .. }))
+    };
+    read.check(
+        "target_kv_layers",
+        targets.len() == stages && targets.iter().all(compressed),
+        "must name a compressed layer of the backbone for each stage",
+    )?;
+    Ok((kind, targets))
+}
+
+/// How the stages rotate: [`Kind::DFly2`]'s as the compressed layers whose keys they read.
+fn rope(read: &Settings, kind: Kind, backbone: &Config) -> Result<config::Rope, ConfigError> {
+    let theta = read.float("rope.freq_base")?;
+    Ok(match kind {
+        Kind::DSpark => config::Rope {
+            window_theta: theta,
+            ..backbone.rope.clone()
+        },
+        Kind::DFly2 => config::Rope {
             window_theta: theta,
             compressed_theta: theta,
-            yarn: config::Yarn {
-                factor: self.float("rope.scaling.factor")?,
-                original_context: self.size("rope.scaling.original_context_length")?,
-                beta_fast: self.float("rope.scaling.yarn_beta_fast")?,
-                beta_slow: self.float("rope.scaling.yarn_beta_slow")?,
-            },
-        })
-    }
-
-    fn attention(&self) -> Result<AttentionSizes, DraftError> {
-        let head_dim = self.size("attention.key_length")?;
-        Self::check(
-            "attention.value_length",
-            self.size("attention.value_length")? == head_dim,
-            "must equal the key length",
-        )?;
-        Self::check(
-            "attention.head_count_kv",
-            self.size("attention.head_count_kv")? == 1,
-            "must be 1",
-        )?;
-        Ok(AttentionSizes {
-            heads: self.size("attention.head_count")?,
-            head_dim,
-            rope_dim: self.size("rope.dimension_count")?,
-            q_rank: self.size("attention.q_lora_rank")?,
-            out_groups: self.size("attention.output_group_count")?,
-            out_rank: self.size("attention.output_lora_rank")?,
-            window: self.size("attention.sliding_window")?,
-        })
-    }
-
-    fn moe(&self) -> Result<config::Moe, DraftError> {
-        Self::check(
-            "expert_gating_func",
-            self.0.u64(&Self::key("expert_gating_func"))? == SQRT_SOFTPLUS,
-            "is unsupported",
-        )?;
-        Self::check(
-            "expert_shared_count",
-            self.size("expert_shared_count")? == 1,
-            "must be 1",
-        )?;
-        let (experts, used) = (self.size("expert_count")?, self.size("expert_used_count")?);
-        Self::check(
-            "expert_used_count",
-            0 < used && used <= experts,
-            "must be between 1 and the experts",
-        )?;
-        Ok(config::Moe {
-            experts,
-            used,
-            hidden: self.size("expert_feed_forward_length")?,
-            scale: self.float("expert_weights_scale")?,
-            normalize: self.0.bool(&Self::key("expert_weights_norm"))?,
-        })
-    }
+            yarn: config::yarn(read)?,
+        },
+    })
 }
 
 /// The share of each stage's picks its experts on a drafter's card take.

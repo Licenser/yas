@@ -1,7 +1,7 @@
 use super::{LoadError, Loader, Sublayer};
-use crate::deepseek41::config::Config;
+use crate::deepseek41::config::{Config, ConfigError};
 use crate::deepseek41::fixture::Reference;
-use crate::gguf::{GgmlType, Metadata, MetadataError, Shape, TensorRef, Value};
+use crate::gguf::{GgmlType, Metadata, Shape, TensorRef, Value};
 use crate::ngram::{Lookback, NgramHash};
 use crate::tokens::TokenId;
 use crate::weights::{Weights, read_in};
@@ -268,7 +268,7 @@ fn a_hash_setting_of_the_wrong_length_is_named() {
         let settings = newer.changed(key, None);
         let error = newer.loader(&tiny, &settings).ngram_hash().unwrap_err();
         assert!(
-            matches!(&error, LoadError::Metadata(MetadataError::Missing { key }) if *key == full),
+            matches!(&error, LoadError::Config(ConfigError::Missing { keys }) if *keys == [full]),
             "{error}"
         );
     }

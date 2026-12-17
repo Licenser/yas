@@ -6,17 +6,18 @@ mod tests;
 
 use crate::deepseek41::attention::{Attention, AttentionWeights};
 use crate::deepseek41::compressor::CompressorWeights;
-use crate::deepseek41::config::{self, Config, EngramSizes};
+use crate::deepseek41::config::{self, Config, ConfigError, EngramSizes};
 use crate::deepseek41::engram::{Engram, EngramWeights};
 use crate::deepseek41::hyper::HyperConnection;
 use crate::deepseek41::indexer::{IndexerWeights, KeyWeights};
 use crate::deepseek41::model::draft::{Correction, DraftWeights, FlyWeights, Fusion};
 use crate::experts::{Expert, Moe, Picking, Router};
-use crate::gguf::{GgmlType, Gguf, Metadata, MetadataError, TensorRef};
+use crate::gguf::{GgmlType, Gguf, Metadata, TensorRef};
 use crate::gpu::GpuError;
 use crate::matrix::{Matrix, MatrixError};
 use crate::ngram::{Before, HashTables, NgramHash, NgramRules};
 use crate::rows::Score;
+use crate::settings::Settings;
 use crate::weights::Weights;
 use crate::weights::plan::ReadError;
 
@@ -57,7 +58,7 @@ pub enum LoadError {
     #[error("the engram's pad token {pad} is outside the vocabulary of {vocab}")]
     Pad { pad: u32, vocab: usize },
     #[error(transparent)]
-    Metadata(#[from] MetadataError),
+    Config(#[from] ConfigError),
     #[error("metadata `{key}` holds {found} values, where the model's settings make it {expected}")]
     Count {
         key: String,
@@ -91,8 +92,8 @@ pub enum Sublayer {
 /// Reads a model's layers, each tensor checked against the model's settings.
 pub struct Loader<'a> {
     tensor: Box<Lookup<'a>>,
-    /// The model's metadata, which holds the engram's hash tables in newer conversions.
-    metadata: &'a Metadata,
+    /// The model's settings, which hold the engram's hash tables in newer conversions.
+    settings: Settings<'a>,
     config: Config,
 }
 
@@ -107,7 +108,7 @@ impl<'a> Loader<'a> {
     fn with_lookup(tensor: Box<Lookup<'a>>, metadata: &'a Metadata, config: Config) -> Self {
         Self {
             tensor,
-            metadata,
+            settings: config::settings(metadata),
             config,
         }
     }
@@ -522,8 +523,8 @@ impl<'a> Loader<'a> {
         least: u64,
         rule: &'static str,
     ) -> Result<Vec<T>, LoadError> {
-        let key = format!("deepseek41.{name}");
-        let values = self.metadata.u64s(&key)?;
+        let key = self.settings.key(name);
+        let values: Vec<u64> = self.settings.integers(name)?;
         if values.len() != count {
             return Err(LoadError::Count {
                 key,

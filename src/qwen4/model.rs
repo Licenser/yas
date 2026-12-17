@@ -1,7 +1,7 @@
 //! A Qwen4 model on one GPU, the experts that it has no room for in memory: its weights, a
 //! sequence's state, and the pass that turns tokens into the next token's logits.
 
-use crate::delta::{self, Delta, DeltaState, DeltaSteps, DeltaWeights, SavedDelta};
+use crate::delta::{Delta, DeltaState, DeltaSteps, DeltaWeights, SavedDelta};
 use crate::experts::placement::{placement, plan_experts};
 use crate::experts::profile::Profile;
 use crate::experts::{self, ExpertId};
@@ -469,7 +469,7 @@ impl<'a> Model<'a> {
     ) -> Result<Self, LoadError> {
         let config = Config::from_metadata(gguf.metadata())?;
         let kernels = Kernels::for_model(gpu, &config)?;
-        let delta = Delta::new(gpu, delta_sizes(&config), config.norm_eps)?;
+        let delta = Delta::new(gpu, config.delta, config.norm_eps)?;
         let tensors = Tensors(gguf);
         let mut layers = Vec::with_capacity(config.layers.len());
         let mut experts = Vec::with_capacity(config.layers.len());
@@ -684,7 +684,7 @@ impl<'a> Model<'a> {
         gpu: &Gpu,
     ) -> Result<Mix<'a>, LoadError> {
         let name = |part: &str| format!("blk.{l}.{part}");
-        let sizes = delta_sizes(config);
+        let sizes = config.delta;
         let up = |values: Vec<f32>| gpu.upload(&values);
         let heads = sizes.value_heads;
         Ok(Mix::Delta {
@@ -1118,7 +1118,7 @@ impl<'a> Model<'a> {
         let deltas = (self.config.layers.iter())
             .filter(|&&mixer| mixer == Mixer::Delta)
             .count();
-        let delta = delta_sizes(&self.config).state_bytes().0;
+        let delta = self.config.delta.state_bytes().0;
         let width = self.config.hyper.copies * self.config.dim;
         let kept = self.next.as_ref().map_or(0, |_| KEPT * width);
         Bytes(deltas * delta + (self.history_len() + kept) * size_of::<f32>())
@@ -2261,15 +2261,4 @@ fn grow<T: DeviceRepr + ValidAsZeroBits>(
 /// The position of the token after `tokens` tokens.
 fn position(tokens: usize) -> Position {
     Position(u32::try_from(tokens).expect("positions fit in u32"))
-}
-
-/// The delta net's sizes in a model of `config`.
-fn delta_sizes(config: &Config) -> delta::DeltaSizes {
-    let d = &config.delta;
-    delta::DeltaSizes {
-        head_dim: d.head_dim,
-        key_heads: d.key_heads,
-        value_heads: d.value_heads,
-        taps: d.taps,
-    }
 }

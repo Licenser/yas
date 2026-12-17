@@ -153,7 +153,7 @@ fn shapes_the_engine_does_not_run_are_named() {
         |changes: &[(&str, Option<Value>)]| Config::from_metadata(&qwen4(changes)).unwrap_err();
     let key = |error: ConfigError| match error {
         ConfigError::Invalid { key, .. } => key,
-        ConfigError::Metadata(error) => panic!("{error}"),
+        error => panic!("{error}"),
     };
     let cases: [(&str, Value); 6] = [
         ("attention.head_count_kv", Value::U32(3)),
@@ -171,7 +171,7 @@ fn shapes_the_engine_does_not_run_are_named() {
     }
     assert!(matches!(
         refused(&[("ssm.state_size", None)]),
-        ConfigError::Metadata(_)
+        ConfigError::Missing { .. }
     ));
 }
 

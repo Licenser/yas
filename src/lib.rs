@@ -34,6 +34,7 @@ pub mod replay;
 pub mod rows;
 pub mod sampler;
 pub mod server;
+pub mod settings;
 pub mod stats;
 pub mod stop;
 pub mod threads;

@@ -76,8 +76,6 @@ enum StartError {
     Metadata(#[from] MetadataError),
     #[error("cannot read the model's configuration: {0}")]
     Config(#[from] ConfigError),
-    #[error("cannot read the model's configuration: {0}")]
-    Qwen4Config(#[from] qwen4::config::ConfigError),
     #[error("cannot read the model's tokenizer: {0}")]
     Tokenizer(#[from] TokenizerError),
     #[error("cannot read the model's chat template: {0}")]
