@@ -46,7 +46,7 @@ pub enum Tokens<'x> {
     Floats(&'x [f32]),
 }
 
-/// How a multiply over the [`crew`] cuts its matrices' rows into tasks: about
+/// How a multiply or a look-up over the [`crew`] cuts its matrices' rows into tasks: about
 /// [`TASKS_PER_THREAD`] for each of the crew's threads, each of at least [`TASK_WORK`].
 #[derive(Clone, Copy, Debug)]
 pub struct Split {
@@ -59,6 +59,17 @@ impl Split {
         let total: usize = (matrices.into_iter())
             .map(|(matrix, tokens)| matrix.rows() * row_work(&matrix, tokens))
             .sum();
+        Self::of(total)
+    }
+
+    /// The split of decoding `rows` rows of `matrix`, which multiply no token.
+    #[must_use]
+    pub fn decoding(matrix: &Matrix, rows: usize) -> Self {
+        Self::of(rows * row_work(matrix, 0))
+    }
+
+    /// The split of `total` work, as [`row_work`] counts it.
+    fn of(total: usize) -> Self {
         let per_task = total.div_ceil(crew().threads() * TASKS_PER_THREAD);
         Split {
             per_task: per_task.max(TASK_WORK),

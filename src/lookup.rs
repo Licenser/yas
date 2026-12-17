@@ -5,7 +5,8 @@
 mod tests;
 
 use crate::gpu::{Buffer, Gpu, GpuError, Lane};
-use crate::matrix::Matrix;
+use crate::host;
+use crate::matrix::{Matrix, Split};
 use crate::probes;
 use crate::rows::RowKernels;
 use crate::threads::crew;
@@ -13,14 +14,12 @@ use crate::tokens::TokenId;
 use rayon::{ScopeFifo, ThreadPool, ThreadPoolBuilder};
 use std::sync::LazyLock;
 
-/// Threads that read rows ahead, more than the CPU has cores, as they wait for the disk.
+/// Threads that read rows ahead, as many as a disk answers at once: they wait for it, mostly.
 const READERS: usize = 64;
 
-/// The most rows one read-ahead job reads in turn.
-const ROWS_A_READ: usize = 64;
-
-/// Jobs of a look-up for each thread of the crew, so that none waits long for the last.
-const JOBS_A_THREAD: usize = 16;
+/// The most pages one read-ahead job reads in turn, beside which handing a thread the job takes
+/// little even where memory holds them.
+const PAGES_A_READ: usize = 64;
 
 /// The threads that read rows ahead of the layers, on the CPUs of the thread that first asks for
 /// them.
@@ -52,18 +51,18 @@ fn decode<N: Copy + Sync>(
 ) {
     let width = matrix.cols();
     assert_eq!(out.len(), names.len() * width, "a row for each name");
-    // A single row is decoded sooner than the crew wakes.
-    if let &[name] = names {
-        return matrix.row(row(name), out);
-    }
-    let crew = crew();
-    let each = (names.len().div_ceil(crew.threads() * JOBS_A_THREAD)).max(1);
-    let jobs = names.chunks(each).zip(out.chunks_mut(each * width));
-    crew.for_each(jobs.collect(), |(names, out): (&[N], &mut [f32])| {
+    let decode = |(names, out): (&[N], &mut [f32])| {
         for (&name, out) in names.iter().zip(out.chunks_exact_mut(width)) {
             matrix.row(row(name), out);
         }
-    });
+    };
+    let each = Split::decoding(matrix, names.len()).rows(matrix, 0);
+    // A single task is done sooner than the crew wakes.
+    if names.len() <= each {
+        return decode((names, out));
+    }
+    let tasks = names.chunks(each).zip(out.chunks_mut(each * width));
+    crew().for_each(tasks.collect(), decode);
 }
 
 /// The row of `token` in a matrix with a row for each token of the vocabulary.
@@ -173,8 +172,10 @@ impl Lookup<'_> {
         Self: 's,
     {
         let Self { index, table, rows } = self;
+        let pages = (table.bytes().len() / table.rows().max(1)).div_ceil(host::page());
+        let most = (PAGES_A_READ / pages.max(1)).max(1);
         // A short pass soon reaches the layer that reads them, so its few are read side by side.
-        let each = rows.len().div_ceil(READERS).clamp(1, ROWS_A_READ);
+        let each = rows.len().div_ceil(READERS).clamp(1, most);
         for rows in rows.chunks(each) {
             scope.spawn_fifo(move |_| {
                 probes::read_ahead_start(index, rows.len());
