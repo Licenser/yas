@@ -5,40 +5,27 @@
 #[cfg(test)]
 mod tests;
 
-use crate::gpu::{Architecture, Buffer, Bytes, Gpu, GpuError, Modules};
-use cudarc::driver::sys::CUfunction_attribute;
+use crate::backend::DeltaMany;
+use crate::gpu::{Buffer, Bytes, Gpu, GpuError};
 use cudarc::driver::{CudaFunction, CudaSlice, LaunchConfig, PushKernelArg};
 use half::f16;
 use std::mem;
 
-/// The kernels of `kernels/delta.cuh`, compiled from `kernels/<architecture>/delta.cu` by the build
-/// script.
-const DELTA: Modules = Modules {
-    ampere: include_bytes!(concat!(env!("OUT_DIR"), "/ampere/delta.fatbin")),
-    turing: include_bytes!(concat!(env!("OUT_DIR"), "/turing/delta.fatbin")),
-};
+/// The taps the kernels are built for.
+const TAPS: usize = 4;
 
-/// The head widths and taps the kernels are built for, with each one's kernel.
-const SCANS: [(usize, usize, &str); 2] = [(16, 4, "delta_scan_16"), (128, 4, "delta_scan_128")];
+/// The head widths the kernels are built for, the second the chunked form's too.
+const NARROW: usize = 16;
+const WIDE: usize = 128;
 
 /// Groups a head's rows split into between a block's threads, the kernels' `ROW_GROUPS`.
 const ROW_GROUPS: usize = 4;
-
-/// The head width and taps the chunked form is built for, and its two kernels.
-const CHUNKED: (usize, usize, &str, &str) = (128, 4, "delta_prep_128", "delta_chunks_128");
 
 /// Tokens of a chunk, the kernels' `CHUNK`.
 const CHUNK: usize = 32;
 
 /// Shared memory of a block of the chunked form's walk, the kernels' `CHUNKS_BYTES<128>`.
 const CHUNKS_SHARED: u32 = 86_048;
-
-/// Calls of this many tokens or more take the chunked form where the GPU has it; the two forms
-/// measure alike near 20 tokens.
-const CHUNKED_FROM: usize = 24;
-
-// The chunked form takes the history from the call's last `taps - 1` rows.
-const _: () = assert!(CHUNKED_FROM >= CHUNKED.1);
 
 /// The sizes of a layer's delta net.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,18 +146,8 @@ pub struct Delta<'g> {
     eps: f32,
     /// Runs a call's tokens in order, a block a value head.
     scan: CudaFunction,
-    /// Runs a call's tokens in chunks on the tensor cores, where the GPU's module has them.
-    chunked: Option<Chunked>,
-}
-
-/// The chunked form's kernels.
-#[derive(Debug)]
-struct Chunked {
-    /// Works out each chunk's normalized keys and queries, and its matrices and scalars by value
-    /// head, a block a chunk and key head.
-    prep: CudaFunction,
-    /// Walks each value head's chunks in order, a block a value head.
-    walk: CudaFunction,
+    /// How it runs many tokens.
+    many: DeltaMany<CudaFunction>,
 }
 
 impl<'g> Delta<'g> {
@@ -181,36 +158,30 @@ impl<'g> Delta<'g> {
     /// [`GpuError::Shape`] when no kernel takes `sizes`, [`GpuError::Driver`] when CUDA cannot
     /// load them.
     pub fn new(gpu: &'g Gpu, sizes: DeltaSizes, eps: f32) -> Result<Self, GpuError> {
-        let built = SCANS.iter().find(|&&(dim, taps, _)| {
-            (dim, taps) == (sizes.head_dim, sizes.taps)
-                && sizes.key_heads > 0
-                && sizes.value_heads.is_multiple_of(sizes.key_heads)
-        });
-        let Some(&(.., name)) = built else {
-            return Err(GpuError::Shape(format!("delta net of {sizes:?}")));
+        let scans = gpu.backend().delta().load(|entry| gpu.function(entry))?;
+        let heads = sizes.key_heads > 0 && sizes.value_heads.is_multiple_of(sizes.key_heads);
+        let (scan, many) = match (sizes.head_dim, sizes.taps) {
+            (NARROW, TAPS) if heads => (scans.delta_scan_16, DeltaMany::Steps),
+            (WIDE, TAPS) if heads => (scans.delta_scan_128, gpu.backend().delta_many()),
+            _ => return Err(GpuError::Shape(format!("delta net of {sizes:?}"))),
         };
-        let module = gpu.module(&DELTA)?;
-        let (dim, taps, prep, walk) = CHUNKED;
-        // Only the Ampere module holds the kernels on the tensor cores.
-        let chunked = if gpu.architecture() == Architecture::Ampere
-            && (sizes.head_dim, sizes.taps) == (dim, taps)
-        {
-            let walk = module.load_function(walk)?;
-            walk.set_attribute(
-                CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                CHUNKS_SHARED.cast_signed(),
-            )?;
-            let prep = module.load_function(prep)?;
-            Some(Chunked { prep, walk })
-        } else {
-            None
+        let many = match many {
+            DeltaMany::Chunks { prep, walk, from } => {
+                debug_assert!(from >= TAPS, "a history from the call's last rows");
+                DeltaMany::Chunks {
+                    prep: gpu.function(prep)?,
+                    walk: gpu.function_sharing(walk, CHUNKS_SHARED)?,
+                    from,
+                }
+            }
+            DeltaMany::Steps => DeltaMany::Steps,
         };
         Ok(Self {
             gpu,
             sizes,
             eps,
-            scan: module.load_function(name)?,
-            chunked,
+            scan,
+            many,
         })
     }
 
@@ -345,9 +316,9 @@ impl<'g> Delta<'g> {
         // SAFETY: either form writes every token's every output.
         let mut y = unsafe { self.gpu.unwritten(tokens * sizes.output()) }?;
         let inputs = (projected, gates, tokens);
-        match (&self.chunked, steps) {
-            (Some(chunked), None) if tokens >= CHUNKED_FROM => {
-                self.walk(chunked, weights, inputs, state, &mut y)?;
+        match (&self.many, steps) {
+            (DeltaMany::Chunks { prep, walk, from }, None) if tokens >= *from => {
+                self.walk((prep, walk), weights, inputs, state, &mut y)?;
             }
             (_, steps) => {
                 assert!(
@@ -414,7 +385,7 @@ impl<'g> Delta<'g> {
     /// order.
     fn walk(
         &self,
-        kernels: &Chunked,
+        (prep, walk): (&CudaFunction, &CudaFunction),
         weights: &DeltaWeights,
         (projected, gates, tokens): (&CudaSlice<f32>, &CudaSlice<f32>, usize),
         state: &mut DeltaState,
@@ -436,7 +407,7 @@ impl<'g> Delta<'g> {
         };
         let made = images.len() + matrices.len() + 2 * (scalars.len() + ends.len());
         let [key_heads, value_heads, tokens_in] = [keyed, valued, tokens].map(int);
-        let mut prep = self.gpu.launcher(&kernels.prep);
+        let mut prep = self.gpu.launcher(prep);
         prep.arg(projected).arg(gates);
         prep.arg(&weights.conv).arg(&weights.dt).arg(&weights.a);
         prep.arg(&state.history);
@@ -459,7 +430,7 @@ impl<'g> Delta<'g> {
             unsafe { prep.launch(config) }?;
             Ok(())
         })?;
-        let mut walk = self.gpu.launcher(&kernels.walk);
+        let mut walk = self.gpu.launcher(walk);
         walk.arg(projected).arg(&weights.conv).arg(&weights.norm);
         walk.arg(&images).arg(&matrices).arg(&scalars).arg(&ends);
         walk.arg(&mut state.history)

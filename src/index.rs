@@ -4,17 +4,11 @@
 #[cfg(test)]
 mod tests;
 
-use crate::gpu::{Buffer, Gpu, GpuError, Modules};
+use crate::backend::Index;
+use crate::gpu::{Buffer, Gpu, GpuError};
 use crate::rows::{THREADS, int};
 use crate::tokens::Position;
 use cudarc::driver::{CudaFunction, CudaSlice, CudaView, CudaViewMut, LaunchConfig, PushKernelArg};
-
-/// The kernels of `kernels/index.cuh`, compiled from `kernels/<architecture>/index.cu` by the
-/// build script.
-const INDEX: Modules = Modules {
-    ampere: include_bytes!(concat!(env!("OUT_DIR"), "/ampere/index.fatbin")),
-    turing: include_bytes!(concat!(env!("OUT_DIR"), "/turing/index.fatbin")),
-};
 
 /// Most scores an indexer holds on a GPU at once.
 pub const MOST_SCORES: usize = 16 << 20;
@@ -60,9 +54,7 @@ pub struct IndexHeads {
 #[derive(Debug)]
 pub struct IndexKernels<'g> {
     pub(crate) gpu: &'g Gpu,
-    index_scores: CudaFunction,
-    index_scores_few: CudaFunction,
-    index_pick: CudaFunction,
+    functions: Index<CudaFunction>,
 }
 
 impl<'g> IndexKernels<'g> {
@@ -72,14 +64,8 @@ impl<'g> IndexKernels<'g> {
     ///
     /// [`GpuError::Driver`] when CUDA cannot load them.
     pub fn new(gpu: &'g Gpu) -> Result<Self, GpuError> {
-        let module = gpu.module(&INDEX)?;
-        let load = |name: &str| module.load_function(name);
-        Ok(Self {
-            gpu,
-            index_scores: load("index_scores")?,
-            index_scores_few: load("index_scores_few")?,
-            index_pick: load("index_pick")?,
-        })
+        let functions = gpu.backend().index().load(|entry| gpu.function(entry))?;
+        Ok(Self { gpu, functions })
     }
 
     /// The score of each of `seen.tokens` queries in `queries` against each index key in `keys`
@@ -120,7 +106,7 @@ impl<'g> IndexKernels<'g> {
                 block_dim: (FEW_KEYS, 1, 1),
                 shared_mem_bytes: u32::try_from(head_bytes).expect("heads fit in shared memory"),
             };
-            let mut launch = self.gpu.launcher(&self.index_scores_few);
+            let mut launch = self.gpu.launcher(&self.functions.index_scores_few);
             launch
                 .arg(&mut scores)
                 .arg(&stride)
@@ -151,7 +137,7 @@ impl<'g> IndexKernels<'g> {
             block_dim: (THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut launch = self.gpu.launcher(&self.index_scores);
+        let mut launch = self.gpu.launcher(&self.functions.index_scores);
         launch
             .arg(&mut scores)
             .arg(&stride)
@@ -200,7 +186,7 @@ impl<'g> IndexKernels<'g> {
             block_dim: (THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut launch = self.gpu.launcher(&self.index_pick);
+        let mut launch = self.gpu.launcher(&self.functions.index_pick);
         launch.arg(scores).arg(&stride);
         launch
             .arg(picks)

@@ -395,7 +395,7 @@ impl Step<'_> {
         };
         let [n, count, stride, all, run] = [dim, count, stride, tokens, run].map(int);
         let null = 0_u64;
-        let mut launch = gpu.launcher(&self.kernels.hyper_post_parts);
+        let mut launch = gpu.launcher(&self.kernels.functions.hyper_post_parts);
         match output {
             Some(output) => launch.arg(output),
             None => launch.arg(&null),
@@ -459,7 +459,7 @@ impl Step<'_> {
             .then(|| unsafe { gpu.unwritten::<u8>(tokens * int8_row_bytes(dim)) })
             .transpose()?;
         let (n, null) = (int(dim), 0_u64);
-        let mut launch = gpu.launcher(&self.kernels.hyper_finish);
+        let mut launch = gpu.launcher(&self.kernels.functions.hyper_finish);
         launch.arg(&parts.sums).arg(&parts.count).arg(&parts.stride);
         launch.arg(&mut floats).arg(self.weight);
         launch.arg(&self.eps).arg(&n);
@@ -499,7 +499,7 @@ impl Step<'_> {
         // SAFETY: hyper_mix writes each token's coefficients.
         let mut mixes = unsafe { gpu.unwritten(tokens * COEFFICIENTS) }?;
         let [iterations, n] = [next.sizes.iterations, self.weight.len()].map(int);
-        let mut launch = gpu.launcher(&self.kernels.hyper_mix);
+        let mut launch = gpu.launcher(&self.kernels.functions.hyper_mix);
         launch.arg(&parts.sums).arg(&parts.count).arg(&mut mixes);
         launch
             .arg(&constants)

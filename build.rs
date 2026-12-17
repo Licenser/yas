@@ -53,7 +53,7 @@ fn main() {
                 .unwrap_or_else(|e| panic!("cannot run {}: {e}", nvcc.display()));
             assert!(status.success(), "nvcc failed on {}", source.display());
             let kernels = kernels_in(&binary, &nvcc.with_file_name("cuobjdump"));
-            modules += &module(&source, &kernels);
+            modules += &module(&source, &binary, &kernels);
         }
         write!(
             constants,
@@ -81,19 +81,20 @@ fn kernels_in(binary: &Path, cuobjdump: &Path) -> BTreeSet<String> {
     kernels
 }
 
-/// A Rust module named as the kernel source at `source`, with a constant for each of `kernels`.
-fn module(source: &Path, kernels: &BTreeSet<String>) -> String {
+/// A Rust module named as the kernel source at `source`, with its compiled `binary` and a constant
+/// for each of `kernels` in it.
+fn module(source: &Path, binary: &Path, kernels: &BTreeSet<String>) -> String {
     let name = source.file_stem().expect("a named kernel source").display();
     let mut module = format!(
-        "/// The kernels of `{}`.\npub mod {name} {{\n",
+        "/// The kernels of `{}`.\npub mod {name} {{\nuse crate::kernels::{{Entry, Module}};\n\
+         static MODULE: Module = Module(include_bytes!({binary:?}));\n",
         source.display()
     );
-    module += "use crate::kernels::Entry;\n";
     for kernel in kernels {
         let constant = kernel.to_uppercase();
         writeln!(
             module,
-            "pub const {constant}: Entry = Entry(c\"{kernel}\");"
+            "pub const {constant}: Entry = Entry {{ module: &MODULE, name: c\"{kernel}\" }};"
         )
         .expect("a string takes any text");
     }

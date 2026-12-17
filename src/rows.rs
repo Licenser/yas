@@ -4,21 +4,13 @@
 #[cfg(test)]
 mod tests;
 
-use crate::gpu::{
-    Buffer, Download, Gpu, GpuError, INT8_GROUP, Modules, TokenFloats, int8_row_bytes,
-};
+use crate::backend::Rows;
+use crate::gpu::{Buffer, Download, Gpu, GpuError, INT8_GROUP, TokenFloats, int8_row_bytes};
 use cudarc::driver::{
     CudaFunction, CudaSlice, CudaView, CudaViewMut, DevicePtr, DevicePtrMut, LaunchConfig,
     PushKernelArg,
 };
 use std::sync::Arc;
-
-/// The kernels of `kernels/rows.cuh`, compiled from `kernels/<architecture>/rows.cu` by the build
-/// script.
-const ROWS: Modules = Modules {
-    ampere: include_bytes!(concat!(env!("OUT_DIR"), "/ampere/rows.fatbin")),
-    turing: include_bytes!(concat!(env!("OUT_DIR"), "/turing/rows.fatbin")),
-};
 
 /// Threads of a block of the kernels that walk a token's floats.
 pub(crate) const THREADS: u32 = 256;
@@ -51,13 +43,7 @@ pub enum Score {
 #[derive(Debug)]
 pub struct RowKernels<'g> {
     pub(crate) gpu: &'g Gpu,
-    norm_rows: CudaFunction,
-    gather_rows: CudaFunction,
-    scatter_add_rows: CudaFunction,
-    add_picks: CudaFunction,
-    route: CudaFunction,
-    activate: CudaFunction,
-    add: CudaFunction,
+    functions: Rows<CudaFunction>,
 }
 
 impl<'g> RowKernels<'g> {
@@ -67,18 +53,8 @@ impl<'g> RowKernels<'g> {
     ///
     /// [`GpuError::Driver`] when CUDA cannot load them.
     pub fn new(gpu: &'g Gpu) -> Result<Self, GpuError> {
-        let module = gpu.module(&ROWS)?;
-        let load = |name: &str| module.load_function(name);
-        Ok(Self {
-            gpu,
-            norm_rows: load("norm_rows")?,
-            gather_rows: load("gather_rows")?,
-            scatter_add_rows: load("scatter_add_rows")?,
-            add_picks: load("add_picks")?,
-            route: load("route")?,
-            activate: load("activate")?,
-            add: load("add")?,
-        })
+        let functions = gpu.backend().rows().load(|entry| gpu.function(entry))?;
+        Ok(Self { gpu, functions })
     }
 
     /// Scales each row of `x`, as wide as `weight`, to a root mean square of one, then by
@@ -165,7 +141,7 @@ impl<'g> RowKernels<'g> {
             shared_mem_bytes: 0,
         };
         let (n, null) = (int(weight.len()), 0_u64);
-        let mut launch = self.gpu.launcher(&self.norm_rows);
+        let mut launch = self.gpu.launcher(&self.functions.norm_rows);
         launch.arg(&from).arg(&to).arg(weight).arg(&n).arg(&eps);
         match rounded {
             Some(rounded) => launch.arg(rounded),
@@ -202,7 +178,7 @@ impl<'g> RowKernels<'g> {
         }
         let config = spread(to.len());
         let [count, width] = [rows.len(), width].map(int);
-        let mut launch = self.gpu.launcher(&self.gather_rows);
+        let mut launch = self.gpu.launcher(&self.functions.gather_rows);
         launch
             .arg(from)
             .arg(rows)
@@ -242,7 +218,7 @@ impl<'g> RowKernels<'g> {
         assert!(to.len().is_multiple_of(width), "whole rows");
         let config = spread(from.len());
         let [count, width] = [rows.len(), width].map(int);
-        let mut launch = self.gpu.launcher(&self.scatter_add_rows);
+        let mut launch = self.gpu.launcher(&self.functions.scatter_add_rows);
         launch.arg(from).arg(rows).arg(to).arg(&count).arg(&width);
         self.gpu.timed(c"scatter_add_rows", 0, || {
             // SAFETY: a thread adds a float to a named row of `to`, which no other thread writes.
@@ -339,7 +315,7 @@ impl<'g> RowKernels<'g> {
         let softmax = usize::from(score == Score::Softmax);
         let [experts, used, normalize, softmax] =
             [experts, used, usize::from(normalize), softmax].map(int);
-        let mut launch = self.gpu.launcher(&self.route);
+        let mut launch = self.gpu.launcher(&self.functions.route);
         launch
             .arg(logits)
             .arg(bias)
@@ -376,7 +352,7 @@ impl<'g> RowKernels<'g> {
         let count = from.len() / width;
         let config = spread(to.len());
         let [per_token, count, width, tokens] = [per_token, count, width, tokens].map(int);
-        let mut launch = self.gpu.launcher(&self.add_picks);
+        let mut launch = self.gpu.launcher(&self.functions.add_picks);
         launch
             .arg(from)
             .arg(picks)
@@ -419,7 +395,7 @@ impl<'g> RowKernels<'g> {
         );
         let config = spread(gate.len());
         let n = gate.len();
-        let mut launch = self.gpu.launcher(&self.activate);
+        let mut launch = self.gpu.launcher(&self.functions.activate);
         launch.arg(gate).arg(up).arg(weights);
         let null: u64 = 0;
         let int_hidden = int(hidden);
@@ -453,7 +429,7 @@ impl<'g> RowKernels<'g> {
         assert_eq!(to.len(), from.len(), "as long");
         let config = spread(to.len());
         let n = to.len();
-        let mut launch = self.gpu.launcher(&self.add);
+        let mut launch = self.gpu.launcher(&self.functions.add);
         launch.arg(to).arg(from).arg(&n);
         self.gpu.timed(c"add", 0, || {
             // SAFETY: a thread adds a float within both buffers.

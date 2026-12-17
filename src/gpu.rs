@@ -10,7 +10,9 @@ mod spread;
 pub use arena::{Arena, Holes};
 pub use graph::Graph;
 
+use crate::backend::{Ampere, Backend, Turing};
 use crate::gguf::GgmlType;
+use crate::kernels::{Entry, Loader};
 use crate::matrix::Matrix;
 use crate::probes;
 use crate::quant::grids;
@@ -54,12 +56,20 @@ impl Architecture {
             Self::Turing
         }
     }
+
+    /// What its GPUs run for every operation.
+    fn backend(self) -> &'static dyn Backend {
+        match self {
+            Self::Turing => &Turing,
+            Self::Ampere => &Ampere,
+        }
+    }
 }
 
 /// A kernel source compiled by the build script into a module for each architecture.
-pub(crate) struct Modules {
-    pub(crate) ampere: &'static [u8],
-    pub(crate) turing: &'static [u8],
+struct Modules {
+    ampere: &'static [u8],
+    turing: &'static [u8],
 }
 
 impl Modules {
@@ -521,6 +531,7 @@ pub struct Gpu {
     sum_parts: CudaFunction,
     /// The architecture of the kernels loaded.
     architecture: Architecture,
+    kernels: Loader,
     int8_kernels: Vec<Int8Kernels>,
     /// Converts tokens to f16 for the f16 kernels.
     to_half: CudaFunction,
@@ -1406,6 +1417,7 @@ impl Gpu {
             round_to_int8: function(c"round_to_int8")?,
             sum_parts: function(c"sum_parts")?,
             architecture,
+            kernels: Loader::new(Arc::clone(&context)),
             int8_kernels,
             to_half: function(c"to_half")?,
             gather_row_bytes: function(c"gather_row_bytes")?,
@@ -3253,15 +3265,33 @@ impl Gpu {
     }
 
     /// The architecture of the GPU's kernels.
+    #[cfg(test)]
     pub(crate) fn architecture(&self) -> Architecture {
         self.architecture
     }
 
-    /// The module of `modules` for the GPU's architecture, loaded onto it.
-    pub(crate) fn module(&self, modules: &Modules) -> Result<Arc<CudaModule>, GpuError> {
-        let context = self.stream.context();
-        let fatbin = modules.of(self.architecture);
-        Ok(context.load_module(Ptx::from_binary(fatbin.to_vec()))?)
+    /// What the GPU runs for every operation.
+    pub(crate) fn backend(&self) -> &'static dyn Backend {
+        self.architecture.backend()
+    }
+
+    /// The kernel of `entry`, loaded onto the GPU.
+    pub(crate) fn function(&self, entry: Entry) -> Result<CudaFunction, GpuError> {
+        Ok(self.kernels.function(entry)?)
+    }
+
+    /// [`Gpu::function`] of a kernel launched with up to `bytes` of shared memory a block.
+    pub(crate) fn function_sharing(
+        &self,
+        entry: Entry,
+        bytes: u32,
+    ) -> Result<CudaFunction, GpuError> {
+        let function = self.function(entry)?;
+        function.set_attribute(
+            sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+            bytes.cast_signed(),
+        )?;
+        Ok(function)
     }
 
     /// A launch of `function` on the GPU's stream, its arguments still to be added.

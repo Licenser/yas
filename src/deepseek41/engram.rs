@@ -207,7 +207,7 @@ impl<'a> Engram<'a> {
             block_dim: (THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut launch = gpu.launcher(&kernels.engram_gate);
+        let mut launch = gpu.launcher(&kernels.functions.engram_gate);
         launch
             .arg(streams)
             .arg(&keys_and_values)

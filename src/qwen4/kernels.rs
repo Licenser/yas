@@ -3,23 +3,16 @@
 #[cfg(test)]
 mod tests;
 
+use crate::backend::Qwen4;
 use crate::gguf::GgmlType;
 use crate::gpu::{
-    Buffer, Gpu, GpuError, GpuMatrix, Modules, int8_row_bytes, single_blocks, single_int8_rows,
+    Buffer, Gpu, GpuError, GpuMatrix, int8_row_bytes, single_blocks, single_int8_rows,
 };
 use crate::index::IndexKernels;
 use crate::rows::{RowKernels, THREADS, int, spread};
 use crate::tokens::TokenId;
-use cudarc::driver::sys::CUfunction_attribute;
 use cudarc::driver::{CudaFunction, CudaSlice, CudaView, DeviceRepr, LaunchConfig, PushKernelArg};
 use half::f16;
-
-/// The kernels of `kernels/qwen4.cuh`, compiled from `kernels/<architecture>/qwen4.cu` by the build
-/// script.
-const QWEN4: Modules = Modules {
-    ampere: include_bytes!(concat!(env!("OUT_DIR"), "/ampere/qwen4.fatbin")),
-    turing: include_bytes!(concat!(env!("OUT_DIR"), "/turing/qwen4.fatbin")),
-};
 
 /// The head width `attend_groups` takes, and the query heads that share a key head.
 const GROUP_DIM: usize = 256;
@@ -98,29 +91,7 @@ pub struct Kernels<'g> {
     pub(crate) rows: RowKernels<'g>,
     /// The indexer's kernels that any model runs.
     pub(crate) index: IndexKernels<'g>,
-    group_norm: CudaFunction,
-    hyper_low: CudaFunction,
-    hyper_mix: CudaFunction,
-    hyper_write: CudaFunction,
-    hyper_write_parts: CudaFunction,
-    prepare_heads: CudaFunction,
-    prepare_heads_f32: CudaFunction,
-    pool_blocks: CudaFunction,
-    pick_mask: CudaFunction,
-    attend_groups: CudaFunction,
-    merge_groups: CudaFunction,
-    add_gated: CudaFunction,
-    ple_gate: CudaFunction,
-    ple_conv: CudaFunction,
-    ple_history: CudaFunction,
-    next_rows: CudaFunction,
-    likeliest: CudaFunction,
-    likeliest_shares: CudaFunction,
-    read_up: Vec<(GgmlType, CudaFunction)>,
-    write_out: Vec<(GgmlType, CudaFunction)>,
-    /// For each shape, the persistent read's kernels for a single token and for a few.
-    hyper_read_persistent: Vec<(ReadShape, [CudaFunction; 2])>,
-    hyper_read_routed: Vec<(RouteShape, CudaFunction)>,
+    functions: Qwen4<CudaFunction>,
     /// The persistent read's barrier count, left as the next launch reads it, a word its warming
     /// blocks may write, and the routed read's count of blocks done, which its last block resets.
     arrived: Buffer<u32>,
@@ -139,22 +110,6 @@ const LIKELIEST_BLOCKS: usize = 84;
 
 /// The blocks a norm of few rows spreads its rows over.
 const SPREAD_BLOCKS: usize = 64;
-
-/// The kernels of `hyper_read_up` by the type of the up projection they read.
-const READ_UP: [(GgmlType, &str); 4] = [
-    (GgmlType::Q4_K, "hyper_read_up_q4_k"),
-    (GgmlType::Q5_K, "hyper_read_up_q5_k"),
-    (GgmlType::Q6_K, "hyper_read_up_q6_k"),
-    (GgmlType::Q8_0, "hyper_read_up_q8_0"),
-];
-
-/// The kernels of `hyper_write_out` by the type of the out projection they read.
-const WRITE_OUT: [(GgmlType, &str); 4] = [
-    (GgmlType::Q4_K, "hyper_write_out_q4_k"),
-    (GgmlType::Q5_K, "hyper_write_out_q5_k"),
-    (GgmlType::Q6_K, "hyper_write_out_q6_k"),
-    (GgmlType::Q8_0, "hyper_write_out_q8_0"),
-];
 
 /// The most copies of the streams a single token's read or write in one launch takes, and threads
 /// a block of `hyper_read_up` takes: the kernels' `MOST_COPIES` and `READ_UP_THREADS`.
@@ -184,18 +139,12 @@ struct ReadShape {
     rank: usize,
 }
 
-/// The shapes the persistent read has kernels for, each with its kernel's name.
-const READ_SHAPES: [(ReadShape, [&str; 2]); 1] = [(
-    ReadShape {
-        copies: 4,
-        dim: 2048,
-        rank: 256,
-    },
-    [
-        "hyper_read_persistent_4_2048_256",
-        "hyper_read_persistent_4_2048_256_few",
-    ],
-)];
+/// The shape the persistent read has kernels for.
+const READ_SHAPE: ReadShape = ReadShape {
+    copies: 4,
+    dim: 2048,
+    rank: 256,
+};
 
 /// A single token's hyper read: its mix, and its projection, whose values past the bottleneck are
 /// the streams' injections.
@@ -212,19 +161,12 @@ struct RouteShape {
     used: usize,
 }
 
-/// The shapes the routed read has kernels for, each with its kernel's name.
-const ROUTED_SHAPES: [(RouteShape, &str); 1] = [(
-    RouteShape {
-        read: ReadShape {
-            copies: 4,
-            dim: 2048,
-            rank: 256,
-        },
-        experts: 256,
-        used: 8,
-    },
-    "hyper_read_routed_4_2048_256_256_8",
-)];
+/// The shape the routed read has a kernel for.
+const ROUTE_SHAPE: RouteShape = RouteShape {
+    read: READ_SHAPE,
+    experts: 256,
+    used: 8,
+};
 
 /// A token's picked experts, highest first, and the weights of their outputs.
 pub struct Route {
@@ -286,47 +228,14 @@ impl<'g> Kernels<'g> {
     ///
     /// [`GpuError::Driver`] when CUDA cannot load them.
     pub fn new(gpu: &'g Gpu) -> Result<Self, GpuError> {
-        let module = gpu.module(&QWEN4)?;
-        let load = |name: &str| module.load_function(name);
-        let attend_groups = load("attend_groups")?;
-        attend_groups.set_attribute(
-            CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-            GROUP_BYTES.cast_signed(),
-        )?;
+        let entries = gpu.backend().qwen4();
+        let mut functions = entries.load(|entry| gpu.function(entry))?;
+        functions.attend_groups = gpu.function_sharing(entries.attend_groups, GROUP_BYTES)?;
         Ok(Self {
             gpu,
             rows: RowKernels::new(gpu)?,
             index: IndexKernels::new(gpu)?,
-            group_norm: load("group_norm")?,
-            hyper_low: load("hyper_low")?,
-            hyper_mix: load("hyper_mix")?,
-            hyper_write: load("hyper_write")?,
-            hyper_write_parts: load("hyper_write_parts")?,
-            prepare_heads: load("prepare_heads")?,
-            prepare_heads_f32: load("prepare_heads_f32")?,
-            pool_blocks: load("pool_blocks")?,
-            pick_mask: load("pick_mask")?,
-            attend_groups,
-            merge_groups: load("merge_groups")?,
-            add_gated: load("add_gated")?,
-            ple_gate: load("ple_gate")?,
-            ple_conv: load("ple_conv")?,
-            ple_history: load("ple_history")?,
-            next_rows: load("next_rows")?,
-            likeliest: load("likeliest")?,
-            likeliest_shares: load("likeliest_shares")?,
-            read_up: (READ_UP.iter())
-                .map(|&(kind, name)| load(name).map(|function| (kind, function)))
-                .collect::<Result<_, _>>()?,
-            write_out: (WRITE_OUT.iter())
-                .map(|&(kind, name)| load(name).map(|function| (kind, function)))
-                .collect::<Result<_, _>>()?,
-            hyper_read_persistent: (READ_SHAPES.iter())
-                .map(|&(shape, [one, few])| Ok((shape, [load(one)?, load(few)?])))
-                .collect::<Result<_, GpuError>>()?,
-            hyper_read_routed: (ROUTED_SHAPES.iter())
-                .map(|&(shape, name)| load(name).map(|function| (shape, function)))
-                .collect::<Result<_, _>>()?,
+            functions,
             arrived: gpu.lasting_zeros(3)?,
         })
     }
@@ -357,7 +266,7 @@ impl<'g> Kernels<'g> {
         // SAFETY: the kernel writes every row.
         let mut out = unsafe { self.gpu.unwritten::<f32>(x.len()) }?;
         let [width, groups] = [n, weight.len() / n].map(int);
-        let mut launch = self.gpu.launcher(&self.group_norm);
+        let mut launch = self.gpu.launcher(&self.functions.group_norm);
         launch
             .arg(x)
             .arg(weight)
@@ -404,7 +313,7 @@ impl<'g> Kernels<'g> {
         // SAFETY: the kernel writes every value.
         let mut low = unsafe { self.gpu.unwritten::<f32>(tokens * rank) }?;
         let sizes = [rank, stride, copies, tokens].map(int);
-        let mut launch = self.gpu.launcher(&self.hyper_low);
+        let mut launch = self.gpu.launcher(&self.functions.hyper_low);
         launch.arg(projected).arg(&mut low);
         for size in &sizes {
             launch.arg(size);
@@ -445,7 +354,7 @@ impl<'g> Kernels<'g> {
         // SAFETY: the kernel writes every value.
         let mut mixed = unsafe { self.gpu.unwritten::<f32>(tokens * dim) }?;
         let sizes = [dim, copies, tokens].map(int);
-        let mut launch = self.gpu.launcher(&self.hyper_mix);
+        let mut launch = self.gpu.launcher(&self.functions.hyper_mix);
         launch.arg(normed).arg(gates).arg(&mut mixed);
         for size in &sizes {
             launch.arg(size);
@@ -470,13 +379,24 @@ impl<'g> Kernels<'g> {
     #[must_use]
     pub fn reads_up(&self, up: &GpuMatrix, dim: usize, copies: usize) -> bool {
         let lanes = up.cols() / 64;
-        self.read_up.iter().any(|(kind, _)| *kind == up.kind())
+        self.read_up(up.kind()).is_some()
             && up.rows() == copies * dim
             && dim.is_multiple_of(32)
             && up.cols().is_multiple_of(128)
             && lanes.is_power_of_two()
             && copies <= MOST_COPIES
             && 32 * copies * lanes <= READ_UP_THREADS
+    }
+
+    /// The kernel that reads an up projection of `kind`, where it has one.
+    fn read_up(&self, kind: GgmlType) -> Option<&CudaFunction> {
+        match kind {
+            GgmlType::Q4_K => Some(&self.functions.hyper_read_up_q4_k),
+            GgmlType::Q5_K => Some(&self.functions.hyper_read_up_q5_k),
+            GgmlType::Q6_K => Some(&self.functions.hyper_read_up_q6_k),
+            GgmlType::Q8_0 => Some(&self.functions.hyper_read_up_q8_0),
+            _ => None,
+        }
     }
 
     /// A single token's hyper read after its down projection in one launch: the bottleneck of
@@ -508,9 +428,7 @@ impl<'g> Kernels<'g> {
         let rank = up.cols();
         assert!(projected.len() >= rank, "the bottleneck's inputs");
         assert_eq!(normed.len(), copies * dim, "a token's streams");
-        let (_, function) = (self.read_up.iter())
-            .find(|(kind, _)| *kind == up.kind())
-            .expect("checked above");
+        let function = self.read_up(up.kind()).expect("checked above");
         // SAFETY: the kernel writes every value.
         let mut mixed = unsafe { self.gpu.unwritten::<f32>(dim) }?;
         let weights = up.bytes();
@@ -569,9 +487,11 @@ impl<'g> Kernels<'g> {
 
     /// The persistent read's kernel for `shape` and `tokens`, where it has one.
     fn persistent_read(&self, shape: ReadShape, tokens: usize) -> Option<&CudaFunction> {
-        (self.hyper_read_persistent.iter())
-            .find(|(read, _)| *read == shape)
-            .map(|(_, [one, few])| if tokens == 1 { one } else { few })
+        (shape == READ_SHAPE).then_some(if tokens == 1 {
+            &self.functions.hyper_read_persistent_4_2048_256
+        } else {
+            &self.functions.hyper_read_persistent_4_2048_256_few
+        })
     }
 
     /// Up to [`PERSIST_TOKENS`] tokens' hyper reads in one cooperative launch, the bits of
@@ -693,9 +613,7 @@ impl<'g> Kernels<'g> {
 
     /// The routed read's kernel for `shape`, where it has one.
     fn routed_read(&self, shape: RouteShape) -> Option<&CudaFunction> {
-        (self.hyper_read_routed.iter())
-            .find(|(routed, _)| *routed == shape)
-            .map(|(_, function)| function)
+        (shape == ROUTE_SHAPE).then_some(&self.functions.hyper_read_routed_4_2048_256_256_8)
     }
 
     /// A token's persistent read, then the bits of its mix's product with `router` and its route.
@@ -805,9 +723,18 @@ impl<'g> Kernels<'g> {
     /// with in int8.
     #[must_use]
     pub fn writes_out(&self, out: &GpuMatrix, copies: usize) -> bool {
-        self.write_out.iter().any(|(kind, _)| *kind == out.kind())
-            && self.gpu.takes_int8(out, 1)
-            && copies <= MOST_COPIES
+        self.write_out(out.kind()).is_some() && self.gpu.takes_int8(out, 1) && copies <= MOST_COPIES
+    }
+
+    /// The kernel that reads an out projection of `kind`, where it has one.
+    fn write_out(&self, kind: GgmlType) -> Option<&CudaFunction> {
+        match kind {
+            GgmlType::Q4_K => Some(&self.functions.hyper_write_out_q4_k),
+            GgmlType::Q5_K => Some(&self.functions.hyper_write_out_q5_k),
+            GgmlType::Q6_K => Some(&self.functions.hyper_write_out_q6_k),
+            GgmlType::Q8_0 => Some(&self.functions.hyper_write_out_q8_0),
+            _ => None,
+        }
     }
 
     /// Adds the products of `out` with a single token's int8 row `x` to the token's `copies`
@@ -839,9 +766,7 @@ impl<'g> Kernels<'g> {
         assert_eq!(x.len(), int8_row_bytes(cols), "a token's int8 row");
         assert_eq!(streams.len(), copies * rows, "a token's streams");
         assert!(projected.len() >= rank + copies, "the injections");
-        let (_, function) = (self.write_out.iter())
-            .find(|(kind, _)| *kind == out.kind())
-            .expect("checked above");
+        let function = self.write_out(out.kind()).expect("checked above");
         let weights = out.bytes();
         let sizes = [rows, cols, copies, rank].map(int);
         let mut launch = self.gpu.launcher(function);
@@ -887,7 +812,7 @@ impl<'g> Kernels<'g> {
         assert_eq!(streams.len(), tokens * copies * dim, "a stream a copy");
         let sizes = [dim, copies, stride, rank, tokens].map(int);
         let n = streams.len();
-        let mut launch = self.gpu.launcher(&self.hyper_write);
+        let mut launch = self.gpu.launcher(&self.functions.hyper_write);
         launch.arg(streams).arg(out).arg(projected);
         for size in &sizes {
             launch.arg(size);
@@ -932,7 +857,7 @@ impl<'g> Kernels<'g> {
         let count = parts.picked.len() / (tokens * dim);
         let [count, dim, copies, rank] = [count, dim, copies, rank].map(int);
         let n = streams.len() / tokens;
-        let mut launch = self.gpu.launcher(&self.hyper_write_parts);
+        let mut launch = self.gpu.launcher(&self.functions.hyper_write_parts);
         launch
             .arg(streams)
             .arg(parts.shared)
@@ -986,7 +911,7 @@ impl<'g> Kernels<'g> {
         );
         // SAFETY: the kernel writes every row.
         let mut out = unsafe { self.gpu.unwritten::<f32>(2 * streams.len()) }?;
-        let mut launch = self.gpu.launcher(&self.next_rows);
+        let mut launch = self.gpu.launcher(&self.functions.next_rows);
         launch.arg(embedded).arg(streams).arg(enorm).arg(hnorm);
         launch.arg(&mut out);
         let dim_arg = int(dim);
@@ -1038,7 +963,7 @@ impl<'g> Kernels<'g> {
             block_dim: (THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut launch = self.gpu.launcher(&self.likeliest);
+        let mut launch = self.gpu.launcher(&self.functions.likeliest);
         launch.arg(logits).arg(&n_arg).arg(&mut best);
         self.gpu
             .timed(c"likeliest", logits.len() * size_of::<f32>(), || {
@@ -1046,7 +971,7 @@ impl<'g> Kernels<'g> {
                 unsafe { launch.launch(config) }?;
                 Ok(())
             })?;
-        let mut launch = self.gpu.launcher(&self.likeliest_shares);
+        let mut launch = self.gpu.launcher(&self.functions.likeliest_shares);
         launch.arg(logits).arg(&n_arg).arg(&best).arg(&mut shares);
         self.gpu
             .timed(c"likeliest_shares", logits.len() * size_of::<f32>(), || {
@@ -1098,7 +1023,7 @@ impl<'g> Kernels<'g> {
         start: usize,
         tokens: usize,
     ) -> Result<(), GpuError> {
-        let function = &self.prepare_heads;
+        let function = &self.functions.prepare_heads;
         let rows = [head_dim, first_row, start, tokens];
         self.prepare_into(function, from, layout, prepare, to, rows)
     }
@@ -1124,7 +1049,7 @@ impl<'g> Kernels<'g> {
         start: usize,
         tokens: usize,
     ) -> Result<(), GpuError> {
-        let function = &self.prepare_heads_f32;
+        let function = &self.functions.prepare_heads_f32;
         let rows = [head_dim, first_row, start, tokens];
         self.prepare_into(function, from, layout, prepare, to, rows)
     }
@@ -1224,7 +1149,7 @@ impl<'g> Kernels<'g> {
         }
         let [head_dim, ratio, first, rope_dim] =
             [head_dim, ratio, first, prepare.rope_dim].map(int);
-        let mut launch = self.gpu.launcher(&self.pool_blocks);
+        let mut launch = self.gpu.launcher(&self.functions.pool_blocks);
         launch.arg(raw);
         // A null weight leaves the keys unnormed.
         let null: u64 = 0;
@@ -1282,7 +1207,7 @@ impl<'g> Kernels<'g> {
         // SAFETY: a block writes its slot of every tile.
         let mut bytes = unsafe { self.gpu.unwritten::<u8>(tiles * stride) }?;
         let [k, stride_arg, tiles_arg, tokens, start] = [k, stride, tiles, tokens, start].map(int);
-        let mut launch = self.gpu.launcher(&self.pick_mask);
+        let mut launch = self.gpu.launcher(&self.functions.pick_mask);
         launch.arg(picks).arg(counts).arg(&k).arg(&mut bytes);
         launch
             .arg(&stride_arg)
@@ -1429,7 +1354,7 @@ impl<'g> Kernels<'g> {
             splits,
         ]
         .map(int);
-        let mut launch = self.gpu.launcher(&self.attend_groups);
+        let mut launch = self.gpu.launcher(&self.functions.attend_groups);
         launch.arg(queries).arg(keys).arg(values).arg(gates);
         launch.arg(&stride).arg(&offset).arg(&mut out);
         launch
@@ -1493,7 +1418,7 @@ impl<'g> Kernels<'g> {
         tokens: usize,
     ) -> Result<(), GpuError> {
         let [stride, offset, heads, splits, part, start] = sizes;
-        let mut launch = self.gpu.launcher(&self.merge_groups);
+        let mut launch = self.gpu.launcher(&self.functions.merge_groups);
         launch
             .arg(parts)
             .arg(gates)
@@ -1538,7 +1463,7 @@ impl<'g> Kernels<'g> {
             "rows as wide"
         );
         let width = int(dim);
-        let mut launch = self.gpu.launcher(&self.add_gated);
+        let mut launch = self.gpu.launcher(&self.functions.add_gated);
         launch.arg(out).arg(shared).arg(x).arg(weight).arg(&width);
         self.gpu.timed(c"add_gated", 0, || {
             // SAFETY: a block reads and writes its token's rows.
@@ -1581,7 +1506,7 @@ impl<'g> Kernels<'g> {
             )
         };
         let [width, copies_] = [dim, copies].map(int);
-        let mut launch = self.gpu.launcher(&self.ple_gate);
+        let mut launch = self.gpu.launcher(&self.functions.ple_gate);
         launch.arg(keys).arg(streams).arg(values);
         for norm in norms {
             launch.arg(norm);
@@ -1630,7 +1555,7 @@ impl<'g> Kernels<'g> {
         );
         let sizes = [width, taps, dilation, tokens].map(int);
         let n = streams.len();
-        let mut launch = self.gpu.launcher(&self.ple_conv);
+        let mut launch = self.gpu.launcher(&self.functions.ple_conv);
         launch
             .arg(streams)
             .arg(gated)
@@ -1666,7 +1591,7 @@ impl<'g> Kernels<'g> {
         assert!(held <= 16, "at most 16 rows held");
         let tokens = normed.len() / width;
         let sizes = [width, held, tokens].map(int);
-        let mut launch = self.gpu.launcher(&self.ple_history);
+        let mut launch = self.gpu.launcher(&self.functions.ple_history);
         launch.arg(history).arg(normed);
         for size in &sizes {
             launch.arg(size);

@@ -1855,6 +1855,7 @@ dependencies = [
  "memmap2",
  "minijinja",
  "minijinja-contrib",
+ "pastey",
  "probe",
  "proptest",
  "pulldown-cmark",

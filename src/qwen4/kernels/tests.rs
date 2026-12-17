@@ -1,6 +1,6 @@
 use super::{
     GROUP_KEYS, HeadsIn, Kernels, MASK_BLOCK, Mask, MoeParts, PERSIST_TOKENS, Picks, Prepare,
-    READ_SHAPES, ROUTED_SHAPES, ReadShape, Route, RouteShape,
+    READ_SHAPE, ROUTE_SHAPE, ReadShape, Route, RouteShape,
 };
 use crate::deepseek41::fixture::assert_close;
 use crate::gguf::GgmlType;
@@ -383,11 +383,11 @@ proptest! {
     /// int8 row.
     #[test]
     fn a_few_tokens_read_in_one_persistent_launch_as_in_three(
-        ReadShape { copies, dim, rank } in proptest::sample::select(READ_SHAPES.map(|(shape, _)| shape).to_vec()),
         tokens in 1..=PERSIST_TOKENS,
         injects in any::<bool>(),
         seed in any::<u64>(),
     ) {
+        let ReadShape { copies, dim, rank } = READ_SHAPE;
         let bits = |v: &CudaSlice<f32>| floats(v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
         let width = copies * dim;
         let down = drawn(GgmlType::Q8_0, rank + if injects { copies } else { 0 }, width, seed);
@@ -450,12 +450,11 @@ proptest! {
     /// The routed read gives a token the bits of the read, the router and the route, ties included.
     #[test]
     fn a_tokens_routed_read_picks_as_the_router_and_route(
-        RouteShape { read: ReadShape { copies, dim, rank }, experts, used }
-            in proptest::sample::select(ROUTED_SHAPES.map(|(shape, _)| shape).to_vec()),
         twins in 0..=128_usize,
         biased in any::<bool>(),
         seed in any::<u64>(),
     ) {
+        let RouteShape { read: ReadShape { copies, dim, rank }, experts, used } = ROUTE_SHAPE;
         let bits = |v: &CudaSlice<f32>| floats(v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
         let width = copies * dim;
         let down = drawn(GgmlType::Q8_0, rank + copies, width, seed);

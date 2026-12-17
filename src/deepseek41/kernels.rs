@@ -3,24 +3,17 @@
 #[cfg(test)]
 mod tests;
 
-use crate::gpu::{Architecture, Buffer, Gpu, GpuError, Modules, Tokens};
+use crate::backend::{AttendWide, DeepSeek, IndexWide};
+use crate::gpu::{Buffer, Gpu, GpuError, Tokens};
 use crate::index::{IndexHeads, IndexKernels, Seen};
 use crate::rows::{RowKernels, THREADS, int, spread};
 use crate::tokens::Position;
-use cudarc::driver::sys::CUfunction_attribute;
 use cudarc::driver::{
     CudaFunction, CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtrMut, DeviceRepr,
     LaunchConfig, PushKernelArg, SyncOnDrop,
 };
 use half::f16;
 use std::sync::{Arc, Mutex, PoisonError};
-
-/// The kernels of `kernels/deepseek.cuh`, compiled from `kernels/<architecture>/deepseek.cu` by the
-/// build script.
-const DEEPSEEK: Modules = Modules {
-    ampere: include_bytes!(concat!(env!("OUT_DIR"), "/ampere/deepseek.fatbin")),
-    turing: include_bytes!(concat!(env!("OUT_DIR"), "/turing/deepseek.fatbin")),
-};
 
 /// The copies of a token's residual stream the kernels are written for.
 pub const COPIES: usize = 4;
@@ -191,43 +184,17 @@ impl Split {
 #[derive(Debug)]
 pub struct Kernels<'g> {
     pub(crate) gpu: &'g Gpu,
-    pub(crate) hyper_post_parts: CudaFunction,
-    pub(crate) hyper_finish: CudaFunction,
-    pub(crate) hyper_mix: CudaFunction,
-    pub(crate) engram_gate: CudaFunction,
+    pub(crate) functions: DeepSeek<CudaFunction>,
     /// The kernels over rows that any model runs.
     pub(crate) rows: RowKernels<'g>,
     /// The indexer's kernels that any model runs.
     index: IndexKernels<'g>,
-    rope_rows: CudaFunction,
-    fp8_rows: CudaFunction,
-    finish_keys: CudaFunction,
-    copy_columns: CudaFunction,
-    attend_part: CudaFunction,
-    attend_merge: CudaFunction,
-    store_window: CudaFunction,
-    add_likeliest: CudaFunction,
-    fp4_rows: CudaFunction,
-    pool_groups: CudaFunction,
-    candidate_pick: CudaFunction,
-    block_best: CudaFunction,
-    candidate_blocks: CudaFunction,
-    key_lists: CudaFunction,
-    halves: CudaFunction,
-    /// The kernels on the tensor cores, where the GPU's module holds them and gives `attend_tiles`
-    /// its shared memory.
-    tiles: Option<Tiles>,
+    /// How it attends with heads [`TILE_DIMS`] wide.
+    attend_wide: AttendWide<CudaFunction>,
+    /// How it scores index keys [`INDEX_TILE_DIMS`] wide.
+    index_wide: IndexWide<CudaFunction>,
     /// A one for each token of the longest pass so far.
     ones: Mutex<Arc<Buffer<f32>>>,
-}
-
-/// The kernels on the tensor cores.
-#[derive(Debug)]
-struct Tiles {
-    attend: CudaFunction,
-    attend_few: CudaFunction,
-    index: CudaFunction,
-    index_few: CudaFunction,
 }
 
 /// The blocks of index keys each token may pick from, `keep` slots a token, of `block` keys each.
@@ -314,52 +281,28 @@ impl<'g> Kernels<'g> {
     ///
     /// [`GpuError::Driver`] when CUDA cannot load them.
     pub fn new(gpu: &'g Gpu) -> Result<Self, GpuError> {
-        let module = gpu.module(&DEEPSEEK)?;
-        let load = |name: &str| module.load_function(name);
-        // Only the Ampere module holds the kernels on the tensor cores.
-        let tiles = if gpu.architecture() == Architecture::Ampere {
-            let (attend, attend_few) = (load("attend_tiles")?, load("attend_tiles_few")?);
-            let room = [&attend, &attend_few].map(|attend| {
-                attend.set_attribute(
-                    CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                    TILE_BYTES.cast_signed(),
-                )
-            });
-            let index = load("index_tiles")?;
-            let index_few = load("index_tiles_few")?;
-            room.iter().all(Result::is_ok).then_some(Tiles {
-                attend,
-                attend_few,
-                index,
-                index_few,
-            })
-        } else {
-            None
+        let backend = gpu.backend();
+        let attend_wide = match backend.attend_wide() {
+            AttendWide::Tiles { all, few } => AttendWide::Tiles {
+                all: gpu.function_sharing(all, TILE_BYTES)?,
+                few: gpu.function_sharing(few, TILE_BYTES)?,
+            },
+            AttendWide::Parts => AttendWide::Parts,
+        };
+        let index_wide = match backend.index_wide() {
+            IndexWide::Tiles { all, few } => IndexWide::Tiles {
+                all: gpu.function(all)?,
+                few: gpu.function(few)?,
+            },
+            IndexWide::Scores => IndexWide::Scores,
         };
         Ok(Self {
             gpu,
-            hyper_post_parts: load("hyper_post_parts")?,
-            hyper_finish: load("hyper_finish")?,
-            hyper_mix: load("hyper_mix")?,
-            engram_gate: load("engram_gate")?,
+            functions: backend.deepseek().load(|entry| gpu.function(entry))?,
             rows: RowKernels::new(gpu)?,
             index: IndexKernels::new(gpu)?,
-            rope_rows: load("rope_rows")?,
-            fp8_rows: load("fp8_rows")?,
-            finish_keys: load("finish_keys")?,
-            copy_columns: load("copy_columns")?,
-            attend_part: load("attend_part")?,
-            attend_merge: load("attend_merge")?,
-            store_window: load("store_window")?,
-            add_likeliest: load("add_likeliest")?,
-            fp4_rows: load("fp4_rows")?,
-            pool_groups: load("pool_groups")?,
-            candidate_pick: load("candidate_pick")?,
-            block_best: load("block_best")?,
-            candidate_blocks: load("candidate_blocks")?,
-            key_lists: load("key_lists")?,
-            halves: load("halves")?,
-            tiles,
+            attend_wide,
+            index_wide,
             ones: Mutex::new(Arc::new(gpu.upload(&[1.0])?)),
         })
     }
@@ -409,7 +352,7 @@ impl<'g> Kernels<'g> {
         };
         let config = spread(rows * heads * rope / 2);
         let sizes = [rows, heads, head_dim, rope].map(int);
-        let mut launch = self.gpu.launcher(&self.rope_rows);
+        let mut launch = self.gpu.launcher(&self.functions.rope_rows);
         launch.arg(x).arg(rotations);
         for size in &sizes {
             launch.arg(size);
@@ -451,7 +394,7 @@ impl<'g> Kernels<'g> {
             halves.slice_mut(chunk..)
         });
         let (sizes, null) = ([n, rope].map(int), 0_u64);
-        let mut launch = self.gpu.launcher(&self.finish_keys);
+        let mut launch = self.gpu.launcher(&self.functions.finish_keys);
         launch.arg(keys).arg(weight).arg(rotations);
         match halves.as_mut() {
             Some(halves) => launch.arg(halves),
@@ -478,7 +421,7 @@ impl<'g> Kernels<'g> {
     pub fn fp8_rows(&self, x: &mut CudaSlice<f32>) -> Result<(), GpuError> {
         let n = x.len();
         assert!(n.is_multiple_of(32), "blocks of 32");
-        let mut launch = self.gpu.launcher(&self.fp8_rows);
+        let mut launch = self.gpu.launcher(&self.functions.fp8_rows);
         launch.arg(x).arg(&n);
         self.gpu.timed(c"fp8_rows", 0, || {
             // SAFETY: a warp rounds one block of 32 floats of `x`.
@@ -501,7 +444,7 @@ impl<'g> Kernels<'g> {
         let n = x.len();
         assert!(n.is_multiple_of(32), "blocks of 32");
         let fine = i32::from(fine);
-        let mut launch = self.gpu.launcher(&self.fp4_rows);
+        let mut launch = self.gpu.launcher(&self.functions.fp4_rows);
         launch.arg(x).arg(&n).arg(&fine);
         self.gpu.timed(c"fp4_rows", 0, || {
             // SAFETY: a warp rounds whole blocks of `x`.
@@ -535,7 +478,7 @@ impl<'g> Kernels<'g> {
         // SAFETY: pool_groups writes each value, a thread each.
         let mut out = unsafe { self.gpu.unwritten(groups * width) }?;
         let sizes = [width, groups, ratio].map(int);
-        let mut launch = self.gpu.launcher(&self.pool_groups);
+        let mut launch = self.gpu.launcher(&self.functions.pool_groups);
         launch.arg(keys).arg(scores).arg(&mut out);
         for size in &sizes {
             launch.arg(size);
@@ -567,8 +510,9 @@ impl<'g> Kernels<'g> {
         heads: IndexHeads,
         seen: Seen,
     ) -> Result<Buffer<f32>, GpuError> {
-        let Some(tiles) = self.tiles.as_ref().filter(|_| heads.dim == INDEX_TILE_DIMS) else {
-            return self.index.scores(queries, weights, keys, heads, seen);
+        let (all, few_tokens) = match &self.index_wide {
+            IndexWide::Tiles { all, few } if heads.dim == INDEX_TILE_DIMS => (all, few),
+            _ => return self.index.scores(queries, weights, keys, heads, seen),
         };
         // SAFETY: each score of a key its token sees, the scores read, is written below: a block
         // stops early only when none of its tokens sees its keys.
@@ -582,16 +526,10 @@ impl<'g> Kernels<'g> {
             let blocks = seen.keys.div_ceil(INDEX_FEW_KEYS);
             let apart = blocks * seen.tokens <= self.gpu.multiprocessors() as usize;
             let run = if apart { 1 } else { seen.tokens };
-            (
-                &tiles.index_few,
-                c"index_tiles_few",
-                64,
-                INDEX_FEW_KEYS,
-                run,
-            )
+            (few_tokens, c"index_tiles_few", 64, INDEX_FEW_KEYS, run)
         } else {
             (
-                &tiles.index,
+                all,
                 c"index_tiles",
                 THREADS,
                 INDEX_TILE_KEYS,
@@ -648,7 +586,7 @@ impl<'g> Kernels<'g> {
         let (stride, k) = (int(seen.keys), int(k));
         let (keep, block) = (int(blocks.keep), int(blocks.block));
         let config = per_token(seen.tokens);
-        let mut launch = self.gpu.launcher(&self.candidate_pick);
+        let mut launch = self.gpu.launcher(&self.functions.candidate_pick);
         launch.arg(scores).arg(&stride);
         launch
             .arg(blocks.list)
@@ -692,7 +630,7 @@ impl<'g> Kernels<'g> {
         let mut best = unsafe { self.gpu.unwritten::<f32>(seen.tokens * best_stride) }?;
         let (stride, best_width, block, keep) =
             (int(seen.keys), int(best_stride), int(block), int(keep));
-        let mut launch = self.gpu.launcher(&self.block_best);
+        let mut launch = self.gpu.launcher(&self.functions.block_best);
         launch
             .arg(scores)
             .arg(&stride)
@@ -705,7 +643,7 @@ impl<'g> Kernels<'g> {
             unsafe { launch.launch(spread(seen.tokens * best_stride)) }?;
             Ok(())
         })?;
-        let mut launch = self.gpu.launcher(&self.candidate_blocks);
+        let mut launch = self.gpu.launcher(&self.functions.candidate_blocks);
         launch
             .arg(&best)
             .arg(&best_width)
@@ -752,7 +690,7 @@ impl<'g> Kernels<'g> {
         let start = i32::try_from(start.0).expect("positions fit in i32");
         let sizes = [per_token, tokens, stride].map(int);
         let window = int(window);
-        let mut launch = self.gpu.launcher(&self.key_lists);
+        let mut launch = self.gpu.launcher(&self.functions.key_lists);
         launch.arg(&mut lists).arg(&mut counts);
         let none = 0_u64;
         match &picked {
@@ -802,7 +740,7 @@ impl<'g> Kernels<'g> {
             rows,
         ]
         .map(int);
-        let mut launch = self.gpu.launcher(&self.copy_columns);
+        let mut launch = self.gpu.launcher(&self.functions.copy_columns);
         launch.arg(from).arg(&from_width).arg(&from_offset);
         launch.arg(to).arg(&to_width).arg(&to_offset);
         launch.arg(&width).arg(&rows);
@@ -900,7 +838,9 @@ impl<'g> Kernels<'g> {
 
     /// Whether `attend_tiles` takes heads of `heads`, and so reads the compressed rows in f16.
     pub(crate) fn in_tiles(&self, heads: Heads) -> bool {
-        self.tiles.is_some() && heads.dim == TILE_DIMS && heads.count.is_multiple_of(TILE_HEADS)
+        matches!(self.attend_wide, AttendWide::Tiles { .. })
+            && heads.dim == TILE_DIMS
+            && heads.count.is_multiple_of(TILE_HEADS)
     }
 
     /// The keys a block of `attend_tiles` takes of a token's: parts of [`PART_KEYS`] when all of
@@ -962,14 +902,16 @@ impl<'g> Kernels<'g> {
         let [own, stride, rope, head_count] = [own, keys.stride, heads.rope, heads.count].map(int);
         let [part_keys, most] = [part, most_parts].map(int);
         let round = i32::from(round);
-        let tiles = (self.tiles.as_ref()).expect("attend_tiles on the GPU");
+        let AttendWide::Tiles { all, few: fewer } = &self.attend_wide else {
+            panic!("heads the GPU takes in tiles");
+        };
         let blocks = |block_heads| tokens * heads.count / block_heads * most_parts;
         // Blocks of fewer heads are done sooner while each has a multiprocessor of its own.
         let few = blocks(FEW_TILE_HEADS) <= self.gpu.multiprocessors() as usize;
         let (attend, block_heads) = if few {
-            (&tiles.attend_few, FEW_TILE_HEADS)
+            (fewer, FEW_TILE_HEADS)
         } else {
-            (&tiles.attend, TILE_HEADS)
+            (all, TILE_HEADS)
         };
         let config = LaunchConfig {
             grid_dim: (
@@ -1090,7 +1032,7 @@ impl<'g> Kernels<'g> {
         let n = from.len();
         assert_eq!(to.len(), n, "a value a float");
         let count = n as u64;
-        let mut launch = self.gpu.launcher(&self.halves);
+        let mut launch = self.gpu.launcher(&self.functions.halves);
         launch.arg(to).arg(from).arg(&count);
         self.gpu.timed(c"halves", 0, || {
             // SAFETY: a thread reads a float of `from` and writes its f16 within `to`.
@@ -1129,7 +1071,7 @@ impl<'g> Kernels<'g> {
             block_dim: (THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut launch = self.gpu.launcher(&self.attend_merge);
+        let mut launch = self.gpu.launcher(&self.functions.attend_merge);
         launch.arg(out).arg(merge.parts).arg(&merge.counts);
         launch
             .arg(&part)
@@ -1219,7 +1161,7 @@ impl<'g> Kernels<'g> {
                 block_dim: (THREADS, 1, 1),
                 shared_mem_bytes: 0,
             };
-            let mut launch = self.gpu.launcher(&self.attend_part);
+            let mut launch = self.gpu.launcher(&self.functions.attend_part);
             launch.arg(&mut parts).arg(&queries);
             launch.arg(keys.ring).arg(keys.chunk).arg(compressed);
             launch.arg(&window).arg(&chunk_tokens);
@@ -1276,7 +1218,7 @@ impl<'g> Kernels<'g> {
         let config = spread(tokens.min(window) * head_dim);
         let start = i32::try_from(start.0).expect("positions fit in i32");
         let sizes = [tokens, window, head_dim].map(int);
-        let mut launch = self.gpu.launcher(&self.store_window);
+        let mut launch = self.gpu.launcher(&self.functions.store_window);
         launch.arg(ring).arg(chunk).arg(&start);
         for size in &sizes {
             launch.arg(size);
@@ -1309,7 +1251,7 @@ impl<'g> Kernels<'g> {
         let blocks = row.len().div_ceil(LIKELIEST_SPAN);
         // The largest key so far and the blocks done.
         let mut most = self.gpu.zeroed::<u64>(2)?;
-        let mut launch = self.gpu.launcher(&self.add_likeliest);
+        let mut launch = self.gpu.launcher(&self.functions.add_likeliest);
         launch.arg(row).arg(bias).arg(&n).arg(&mut most).arg(best);
         let config = LaunchConfig {
             grid_dim: (u32::try_from(blocks).expect("blocks fit in u32"), 1, 1),

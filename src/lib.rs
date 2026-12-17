@@ -2,6 +2,7 @@
 //! yas: an LLM inference server with an OpenAI-compatible API.
 
 pub mod api;
+mod backend;
 pub mod calls;
 pub mod chat;
 pub mod cli;

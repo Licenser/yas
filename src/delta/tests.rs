@@ -340,8 +340,7 @@ fn model_heads_match_the_reference() {
 /// the two forms.
 #[test]
 fn chunked_calls_match_the_reference() {
-    let long = super::CHUNKED_FROM;
-    matches_the_reference(FEW_HEADS, &[long + 36, 1, long + 6], HALVES);
+    matches_the_reference(FEW_HEADS, &[60, 1, 30], HALVES);
 }
 
 /// A copied state goes on as the original does.
