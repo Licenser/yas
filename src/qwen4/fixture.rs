@@ -15,21 +15,22 @@ pub struct Kinds {
     pub dense: GgmlType,
     /// The hyper-connections' projections, narrower than a K type's block.
     pub hyper: GgmlType,
-    pub experts: GgmlType,
+    /// The routed experts' gates and ups, then their downs, the other way round in every other layer.
+    pub experts: [GgmlType; 2],
 }
 
 /// Types a GPU multiplies in int8, as a served model has them.
 pub const LEVELS: Kinds = Kinds {
     dense: GgmlType::Q6_K,
     hyper: GgmlType::Q8_0,
-    experts: GgmlType::Q5_K,
+    experts: [GgmlType::Q5_K, GgmlType::Q4_K],
 };
 
 /// Types whose products are sums of floats everywhere, the CPU included.
 pub const FLOATS: Kinds = Kinds {
     dense: GgmlType::BF16,
     hyper: GgmlType::F32,
-    experts: GgmlType::BF16,
+    experts: [GgmlType::BF16; 2],
 };
 
 /// The vocabulary of most tests, and one longer than the ids a draft's head starts from.
@@ -48,7 +49,8 @@ pub const STEPS: f32 = 0.1;
 const BUCKET: u64 = 251;
 
 /// The settings of the made model: an attention layer, which adds the per-layer embedding, between
-/// two delta nets, and an attention layer that predicts the next token.
+/// two delta nets, and an attention layer that predicts the next token. Counts and widths that mean
+/// different things are different numbers where the kernels let them.
 fn metadata() -> Vec<(String, Value)> {
     let u32s = |values: &[u32]| Value::Array(values.iter().copied().map(Value::U32).collect());
     let u64s = |values: &[u64]| Value::Array(values.iter().copied().map(Value::U64).collect());
@@ -69,9 +71,9 @@ fn metadata() -> Vec<(String, Value)> {
         ("attention.layer_norm_rms_epsilon", Value::F32(1e-6)),
         ("rope.dimension_count", Value::U32(64)),
         ("rope.freq_base", Value::F32(1e7)),
-        ("expert_count", Value::U32(8)),
+        ("expert_count", Value::U32(10)),
         ("expert_used_count", Value::U32(3)),
-        ("expert_feed_forward_length", Value::U32(256)),
+        ("expert_feed_forward_length", Value::U32(512)),
         ("expert_shared_feed_forward_length", Value::U32(256)),
         ("ssm.conv_kernel", Value::U32(4)),
         ("ssm.state_size", Value::U32(128)),
@@ -83,8 +85,8 @@ fn metadata() -> Vec<(String, Value)> {
             Value::Array(delta.map(Value::Bool).to_vec()),
         ),
         ("hyper_connection.count", Value::U32(4)),
-        ("hyper_connection.low_rank", Value::U32(128)),
-        ("attention.indexer.head_count", Value::U32(4)),
+        ("hyper_connection.low_rank", Value::U32(64)),
+        ("attention.indexer.head_count", Value::U32(2)),
         ("attention.indexer.key_length", Value::U32(128)),
         // Four blocks of four rows, so that a few tens of tokens pick among theirs.
         ("attention.indexer.top_k", Value::U32(16)),
@@ -116,7 +118,8 @@ fn metadata() -> Vec<(String, Value)> {
 pub fn tiny(kinds: Kinds, vocab: usize) -> Gguf {
     let metadata = metadata();
     let config = Config::from_metadata(&metadata.iter().cloned().collect()).unwrap();
-    let mut draw = Drawing::new(4);
+    // A draw whose attention picks the same blocks of rows however its sums round.
+    let mut draw = Drawing::new(5);
     let (dim, width) = (config.dim, config.hyper.copies * config.dim);
     draw.matrix("token_embd.weight", kinds.dense, [dim, vocab]);
     draw.matrix("output.weight", kinds.dense, [dim, vocab]);
@@ -181,7 +184,8 @@ fn layer(draw: &mut Drawing, config: &Config, kinds: Kinds, l: usize, mixer: Mix
     };
     for (part, [cols, rows]) in matrices(m.hidden) {
         let name = name(&format!("ffn_{part}_exps.weight"));
-        draw.stack(&name, kinds.experts, [cols, rows, m.experts]);
+        let kind = kinds.experts[(l + usize::from(part == "down")) % 2];
+        draw.stack(&name, kind, [cols, rows, m.experts]);
     }
     for (part, shape) in matrices(m.shared_hidden) {
         draw.matrix(

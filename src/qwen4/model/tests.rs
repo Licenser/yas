@@ -19,7 +19,7 @@ use std::sync::Mutex;
 const TOKENS: usize = 60;
 
 /// The experts of each of the made model's layers.
-const EXPERTS: usize = 8;
+const EXPERTS: usize = 10;
 
 /// A plan that makes as many drafts as asked for.
 const WHOLE: Plan = Plan::Count(usize::MAX);
