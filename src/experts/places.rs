@@ -7,6 +7,7 @@ mod fixture;
 mod tests;
 
 use crate::experts::card::{Backed, Card};
+use crate::experts::costs::{Costs, Rate};
 use crate::experts::heat::{Heat, Heats, Weight};
 use crate::experts::limits::{
     AHEAD_SHARE, LENT_AHEAD, MOST_ARRIVING, PREFETCH_TOKENS, READY, SPARE, STEP_TOKENS,
@@ -16,8 +17,8 @@ use crate::experts::profile::Profile;
 use crate::experts::routed::{Home, Routed, copy_layers};
 use crate::experts::table::{Known, Picking};
 use crate::experts::{
-    Copies, DECODED, Early, Expert, ExpertBonus, ExpertId, Moe, Owner, Picked, Picks, PlaceId,
-    Spread,
+    Copies, DECODED, Early, Expert, ExpertBonus, ExpertId, Finished, Moe, Owner, Picked, Picks,
+    PlaceId, Spread,
 };
 use crate::gguf::Gguf;
 use crate::gpu::{
@@ -154,6 +155,8 @@ struct State<'a> {
     /// The layers by their rows in a profile.
     layers: Vec<Option<Layer<'a>>>,
     heats: Heats,
+    /// What the host takes for the experts it runs in passes of many tokens.
+    host: Rate,
     streaming: Option<Streaming>,
     /// The trades of the running pass to come, the last first, out of how many.
     trades: (Vec<Trade>, usize),
@@ -202,6 +205,7 @@ impl<'a> Places<'a> {
                 cards: cards.collect::<Result<_, _>>()?,
                 layers: Vec::new(),
                 heats: Heats::default(),
+                host: Rate::default(),
                 streaming: None,
                 trades: (Vec::new(), 0),
                 returning: Vec::new(),
@@ -1163,6 +1167,7 @@ impl<'a> Held<'_, 'a> {
             row: moe.row,
             ahead: None,
             routed: None,
+            costs: None,
         };
         let (products, known) = moe.finish_picks(cards[self.here].gpu, picking, &spread)?;
         match known {
@@ -1250,19 +1255,29 @@ impl<'a> Held<'_, 'a> {
         let ahead = self.ahead.iter().position(|&(ahead, _)| ahead == row);
         let ahead = ahead.map(|i| self.ahead.swap_remove(i).1);
         let State {
-            cards, streaming, ..
+            cards,
+            streaming,
+            host,
+            ..
         } = &mut *self.state;
         let streaming = (streaming.as_mut())
             .filter(|streaming| streaming.card == self.here && tokens >= PREFETCH_TOKENS);
+        let card = &cards[self.here];
+        let copies = tokens > 1 && !self.settled && card.gpu.tracks();
         let spread = Spread {
             cards,
             here: self.here,
             row,
             ahead: ahead.as_ref(),
             routed: streaming.map(|streaming| &mut streaming.routed),
+            costs: copies.then(|| Costs::of(&card.link, host)),
         };
-        let (out, picked) = moe.finish_on_gpu(&cards[self.here].kernels, x, early, spread)?;
+        let Finished { out, picked, timed } = moe.finish_on_gpu(&card.kernels, x, early, spread)?;
         self.picked = Some((row, tokens, picked));
+        cards[self.here].link.learn(timed.copies)?;
+        if let Some((bytes, took)) = timed.host.filter(|&(bytes, _)| bytes > 0.0) {
+            host.push(took.as_secs_f64() / bytes);
+        }
         Ok(out)
     }
 

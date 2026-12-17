@@ -3,7 +3,7 @@ use crate::experts::fixture::{
     EXPERTS, Laid, MEMORY, both, cards, drawn, layer_in, on, read_dense, wait_for_copies,
 };
 use crate::experts::profile::Profile;
-use crate::experts::{ExpertId, Owner, PlaceId};
+use crate::experts::{ExpertId, Owner, PlaceId, STEP_TOKENS};
 use crate::gguf::{GgmlType, Gguf};
 use crate::gpu::{Bytes, Gpu, Slot};
 use crate::weights::plan::{Plan, Readers};
@@ -279,6 +279,43 @@ fn networks_share_the_places_by_one_order_of_heat() {
             held.apply(layer, &x, &mut out).unwrap();
             held.end().unwrap();
             assert_near(&out, &host.run(&x), &format!("network {row}"));
+        }
+    }
+}
+
+/// On each architecture, a pass of many tokens has the host run the experts that no card holds where
+/// it is the quicker by the latest times, and copies them over where the link is; it gives the host's
+/// outputs either way and times the one that did the work.
+#[test]
+fn the_quicker_of_host_and_link_runs_the_experts_off_the_cards() {
+    let mut rng = StdRng::seed_from_u64(61);
+    let file = layer(62);
+    let laid = |cards: &[&'static Gpu]| {
+        let cards = cards.iter().copied();
+        let moe = layer_in(file, 2, 0.0);
+        Laid::new(file, moe, cards, Settings::default(), |_| MEMORY)
+    };
+    let x = tokens(4 * STEP_TOKENS, &mut rng);
+    let want = laid(&[]).run(&x);
+    for [card, _] in cards() {
+        for (link, host) in [(1e-3, 1e-9), (1e-9, 1e-3)] {
+            let laid = laid(&[card]);
+            {
+                let state = &mut *laid.places.state();
+                let rates = [
+                    (&mut state.cards[0].link.rate, link),
+                    (&mut state.host, host),
+                ];
+                for (rate, seconds) in rates {
+                    (0..3).for_each(|_| rate.push(seconds));
+                }
+            }
+            assert_near(&laid.run(&x), &want, "a pass of many tokens");
+            wait_for_copies(card);
+            let state = &mut *laid.places.state();
+            state.cards[0].link.learn(None).unwrap();
+            let timed = [&state.cards[0].link.rate, &state.host].map(|rate| rate.held() > 3);
+            assert_eq!(timed, [link < host, host < link]);
         }
     }
 }

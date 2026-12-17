@@ -42,6 +42,7 @@ use std::num::ParseIntError;
 use std::ops::{Deref, DerefMut, Range};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 use std::{fmt, ptr, slice};
 
 use spread::Sums;
@@ -642,6 +643,24 @@ impl Marker {
     /// [`GpuError::Driver`] when the work before it fails.
     pub fn wait(&self) -> Result<(), GpuError> {
         Ok(self.0.synchronize()?)
+    }
+}
+
+/// Copies queued on a GPU between two events that record when it reaches them.
+#[derive(Debug)]
+pub(crate) struct TimedCopies {
+    start: CudaEvent,
+    end: CudaEvent,
+}
+
+impl TimedCopies {
+    /// How long the GPU copied, once it is done.
+    pub(crate) fn took(&self) -> Result<Option<Duration>, GpuError> {
+        if !self.end.try_is_complete()? {
+            return Ok(None);
+        }
+        let took = nanoseconds(self.start.elapsed_ms(&self.end)?);
+        Ok(Some(Duration::from_nanos(took)))
     }
 }
 
@@ -3007,6 +3026,17 @@ impl Gpu {
     /// [`GpuError::Driver`] when the GPU cannot queue it.
     pub fn mark_copies(&self) -> Result<Marker, GpuError> {
         Ok(Marker(self.copies.record_event(STAGED)?))
+    }
+
+    /// Runs `queue`, with the copies it queues timed from when the GPU is done with those before.
+    pub(crate) fn time_copies<R>(
+        &self,
+        queue: impl FnOnce() -> Result<R, GpuError>,
+    ) -> Result<(R, TimedCopies), GpuError> {
+        let start = self.copies.record_event(TIMED)?;
+        let queued = queue()?;
+        let end = self.copies.record_event(TIMED)?;
+        Ok((queued, TimedCopies { start, end }))
     }
 
     /// `matrix`'s rows and columns as the kernels take them.

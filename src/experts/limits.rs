@@ -10,8 +10,8 @@ pub(crate) const STEP_TOKENS: usize = 8;
 /// The picks one in a pass of up to [`STEP_TOKENS`] counts as: its miss costs about as much as these.
 pub(crate) const DECODED: Picks = Picks(16);
 
-/// Tokens below which an expert in memory runs on the host beside the GPU's work instead of
-/// being copied to the GPU.
+/// The tokens of an expert that take the host as long as its copy takes the link, until both were
+/// timed.
 pub(super) const HOST_TOKENS: usize = 4;
 
 /// Passes of up to this many tokens send all their rows to the host while their routes come back.

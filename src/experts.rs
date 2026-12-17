@@ -2,6 +2,7 @@
 //! every token.
 
 mod card;
+mod costs;
 #[cfg(test)]
 mod fixture;
 mod heat;
@@ -14,11 +15,12 @@ mod table;
 #[cfg(test)]
 mod tests;
 use crate::experts::card::Card;
-use crate::experts::limits::{EARLY_TOKENS, HOST_TOKENS};
+use crate::experts::costs::{Costs, Loose, Rows, Timed};
+use crate::experts::limits::EARLY_TOKENS;
 use crate::experts::routed::{Routed, copy_layers};
 use crate::gpu::{
-    Buffer, CopyMemory, Download, Form, Gpu, GpuError, GpuMatrix, Int8Rows, TokenFloats, TokenRows,
-    Tokens as GpuTokens, int8_row_bytes,
+    Buffer, Bytes, CopyMemory, Download, Form, Gpu, GpuError, GpuMatrix, Int8Rows, TokenFloats,
+    TokenRows, Tokens as GpuTokens, int8_row_bytes,
 };
 use crate::matrix::{Matrix, Split, Tokens};
 use crate::probes;
@@ -33,6 +35,7 @@ use std::cell::{Cell, RefCell};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use std::{array, mem, ptr, thread};
 
 /// An expert's index within its layer.
@@ -154,6 +157,8 @@ pub(crate) struct Spread<'p, 'a> {
     ahead: Option<&'p Copies<'a>>,
     /// Memory for copies of the picked experts that no card holds.
     routed: Option<&'p mut CopyMemory>,
+    /// What decides which of them the host runs, where the pass may copy them.
+    costs: Option<Costs>,
 }
 
 impl<'p, 'a> Spread<'p, 'a> {
@@ -723,6 +728,15 @@ impl Weighed {
     }
 }
 
+/// What became of a layer once its routes were back.
+struct Finished {
+    /// The outputs on the GPU.
+    out: Buffer<f32>,
+    /// The experts the tokens picked.
+    picked: Vec<Picked>,
+    timed: Timed,
+}
+
 /// The rows that the experts in other places read, on their way to the host.
 struct OnHost<'g> {
     rows: Download<'g, f32>,
@@ -976,8 +990,7 @@ impl<'a> Moe<'a> {
 
     /// The rest of [`Moe::apply`] on the GPU of `kernels` for the tokens of `x`, after the work
     /// `early`: once the routes are back, the picked experts run where `spread` says they lie, those
-    /// on no card on the host, or, many tokens', from copies on the GPU. Gives the outputs on the GPU,
-    /// and the experts the tokens picked, each with how many of them did.
+    /// on no card on the host, or, many tokens', from copies on the GPU.
     ///
     /// # Errors
     ///
@@ -988,7 +1001,7 @@ impl<'a> Moe<'a> {
         x: GpuTokens,
         early: Early,
         mut spread: Spread<'_, 'a>,
-    ) -> Result<(Buffer<f32>, Vec<Picked>), GpuError> {
+    ) -> Result<Finished, GpuError> {
         let gpu = kernels.gpu;
         let tokens = x.len() / self.width();
         let Early {
@@ -999,20 +1012,13 @@ impl<'a> Moe<'a> {
         let picks = self.counted(&self.choices(routing, &spread)?);
         let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
         let picked = picked_of(&groups);
-        // A chunk's experts that no card holds pass through this one while the queues are tracked; a
-        // single token's are quicker on the host, and an untracked pass copies only into slots.
         let memory = spread.routed.take();
-        let least = if memory.is_some() { 1 } else { HOST_TOKENS };
-        let copied = |group: &[Pick]| {
+        // The experts that are copied over for this layer alone.
+        let over = self.copied(&groups, tokens, &spread, memory.is_some());
+        let (here, elsewhere): (Vec<&[Pick]>, Vec<&[Pick]>) = (groups.iter()).partition(|group| {
             let id = group[0].0;
-            tokens > 1
-                && group.len() >= least
-                && gpu.tracks()
-                && spread.here(id).is_none()
-                && spread.other(id).is_none()
-        };
-        let (here, elsewhere): (Vec<&[Pick]>, Vec<&[Pick]>) =
-            (groups.iter()).partition(|group| spread.here(group[0].0).is_some() || copied(group));
+            spread.here(id).is_some() || over.binary_search(&id).is_ok()
+        });
         // The other places' experts read their tokens' rows: a few tokens' as queued above, a
         // chunk's on their way before the work here.
         let early = row.is_some();
@@ -1021,18 +1027,25 @@ impl<'a> Moe<'a> {
             Some(rows) => Some(OnHost { rows, listed: None }),
             None => Some(OnHost::queued(kernels, x, self.width(), &elsewhere)?),
         };
-        let coming = memory.map(|memory| {
-            let ids = here
-                .iter()
-                .filter(|group| copied(group))
-                .map(|group| group[0].0);
-            copy_layers(gpu, &[(&*self.routed, ids.collect())], memory)
-        });
-        let coming = coming.transpose()?;
-        let coming = coming.as_ref().map(|layers| &layers[0]);
-        let work = || self.run_here(kernels, x, shared, &here, picks.len(), &spread, coming);
+        let bytes = over.iter().map(|&id| self.routed.apart(id).0).sum();
+        let queue = || {
+            let layers = [(&*self.routed, over)];
+            let coming = memory.map(|memory| copy_layers(gpu, &layers, memory));
+            let coming = coming.transpose()?;
+            let coming = coming.as_ref().map(|layers| &layers[0]);
+            self.run_here(kernels, x, shared, &here, picks.len(), &spread, coming)
+        };
+        let work = || {
+            if bytes == 0 {
+                return Ok((queue()?, None));
+            }
+            let (out, copies) = gpu.time_copies(queue)?;
+            Ok::<_, GpuError>((out, Some((Bytes(bytes), copies))))
+        };
         let Some(on_host) = on_host else {
-            return Ok((work()?, picked));
+            let (out, copies) = work()?;
+            let timed = Timed { copies, host: None };
+            return Ok(Finished { out, picked, timed });
         };
         // A few tokens' rows are there, so the crew starts on the host's experts while this thread
         // queues the GPUs' work; a chunk's are on their way while it queues the work here.
@@ -1048,13 +1061,61 @@ impl<'a> Moe<'a> {
         let rows = on_host.rows.read()?;
         let mut sums = vec![0.0; rows.len()];
         let row = |token| on_host.row(token);
-        let mut out = self.add_routed(&elsewhere, rows, row, &mut sums, &spread, beside)?;
+        let ((mut out, copies), took) =
+            self.add_routed(&elsewhere, rows, row, &mut sums, &spread, beside)?;
         let sums = gpu.upload_filled(sums.len(), |to| to.copy_from_slice(&sums))?;
         match &on_host.listed {
             Some((_, listed)) => kernels.scatter_add_rows(&sums, &listed.slice(..), &mut out),
             None => kernels.add(&mut out, &sums),
         }?;
-        Ok((out, picked))
+        let host = (tokens > STEP_TOKENS).then(|| {
+            let ran = self.loose(&elsewhere, &spread);
+            (ran.iter().map(Loose::gone_over).sum(), took)
+        });
+        let timed = Timed { copies, host };
+        Ok(Finished { out, picked, timed })
+    }
+
+    /// The experts of `groups` that no card of `spread` holds.
+    fn loose(&self, groups: &[&[Pick]], spread: &Spread) -> Vec<Loose> {
+        let off = |id| spread.here(id).is_none() && spread.other(id).is_none();
+        (groups.iter().filter(|group| off(group[0].0)))
+            .map(|group| Loose {
+                id: group[0].0,
+                tokens: group.len(),
+                bytes: self.routed.apart(group[0].0),
+            })
+            .collect()
+    }
+
+    /// The experts of `groups`, the picks of `tokens` tokens, that pass through the card from memory:
+    /// `all` of those that no card holds, or those that take the host longer. A single token's are
+    /// quicker there, and an untracked pass copies only into slots.
+    fn copied(
+        &self,
+        groups: &[&[Pick]],
+        tokens: usize,
+        spread: &Spread,
+        all: bool,
+    ) -> Vec<ExpertId> {
+        let Some(costs) = spread.costs else {
+            return Vec::new();
+        };
+        let loose = self.loose(groups, spread);
+        if all {
+            return loose.iter().map(|expert| expert.id).collect();
+        }
+        let anyway = (groups.iter())
+            .any(|group| spread.here(group[0].0).is_none() && spread.other(group[0].0).is_some());
+        let row = Bytes(self.width() * size_of::<f32>());
+        costs.copied(
+            &loose,
+            Rows {
+                tokens,
+                row,
+                anyway,
+            },
+        )
     }
 
     /// The outputs `shared` or else of the shared expert for the tokens of `x` on the GPU of
@@ -1352,7 +1413,7 @@ impl<'a> Moe<'a> {
     /// for their tokens of `x`, those of the other cards of `spread` first, then the host's in the
     /// groups' order: a token's row of `x` and of `out` is the one `row` gives. The crew starts on
     /// the host's while the calling thread runs `beside` and then queues the cards' work; gives what
-    /// `beside` gives.
+    /// `beside` gives, and how long the host's took.
     ///
     /// # Errors
     ///
@@ -1365,7 +1426,7 @@ impl<'a> Moe<'a> {
         out: &mut [f32],
         spread: &Spread,
         beside: impl FnOnce() -> Result<R, GpuError>,
-    ) -> Result<R, GpuError> {
+    ) -> Result<(R, Duration), GpuError> {
         let dim = self.width();
         let at = |token: usize| row(token) * dim..(row(token) + 1) * dim;
         // A single token's row is read where it lies, sparing a slow copy across cores.
@@ -1393,12 +1454,14 @@ impl<'a> Moe<'a> {
         } else {
             Vec::new()
         };
+        let began = Instant::now();
         let (by_row, queued) = self.run_in_memory(&rows, &held, adds, || {
             Ok::<_, GpuError>((beside()?, self.queue_others(spread, groups, x, &row)?))
         });
+        let took = began.elapsed();
         let (value, queued) = queued?;
         if whole {
-            return Ok(value);
+            return Ok((value, took));
         }
         for Queued { tokens, sums } in queued {
             let sums = sums.read()?;
@@ -1417,7 +1480,7 @@ impl<'a> Moe<'a> {
                 }
             }
         }
-        Ok(value)
+        Ok((value, took))
     }
 
     /// Queues on each other card of `spread` the weighted outputs of the experts of `groups` it is
