@@ -1,3 +1,130 @@
 //! How a pass runs through the layers of a model, whatever model it is of.
 
 pub mod length;
+
+use crate::experts::Moe;
+use crate::experts::limits::STEP_TOKENS;
+use crate::experts::places::Held;
+use crate::gpu::{Gpu, GpuError, Graph};
+use crate::lookup::LookedUp;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+/// The layers of a model in a pass on a GPU, which [`run`] takes through them.
+pub trait Layers<'a> {
+    /// A layer queued up to its routes.
+    type Started;
+
+    /// How many there are.
+    fn count(&self) -> usize;
+
+    /// The routed experts of `layer`.
+    fn moe(&self, layer: usize) -> &Moe<'a>;
+
+    /// How many of the pass's last tokens run through `layer`.
+    fn tokens(&self, layer: usize) -> usize;
+
+    /// Queues what comes before `layer` once the one before it is queued whole, on the rows it looked
+    /// up where it has a table.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    fn ready(&mut self, layer: usize, looked_up: &mut LookedUp) -> Result<(), GpuError>;
+
+    /// Queues the work of `layer` that waits for no routes, `after` the one before it where the rest
+    /// of that one is still to be queued.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    fn start(
+        &mut self,
+        layer: usize,
+        after: Option<&Self::Started>,
+        held: &Held<'_, 'a>,
+    ) -> Result<Self::Started, GpuError>;
+
+    /// Queues the rest of `layer` after the work `started`, once its routes are back.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when a GPU cannot do the work.
+    fn finish(
+        &mut self,
+        layer: usize,
+        started: Self::Started,
+        held: &mut Held<'_, 'a>,
+    ) -> Result<(), GpuError>;
+}
+
+/// Each layer's work up to its routes, captured, for passes of each count of a few tokens.
+#[derive(Debug)]
+pub struct Graphs(Vec<Mutex<Vec<Graph>>>);
+
+impl Graphs {
+    /// For a model of `layers` layers.
+    #[must_use]
+    pub fn new(layers: usize) -> Self {
+        let each = || Mutex::new((0..layers).map(|_| Graph::default()).collect());
+        Self((0..STEP_TOKENS).map(|_| each()).collect())
+    }
+
+    /// Each layer's for a pass of `tokens` tokens.
+    ///
+    /// # Panics
+    ///
+    /// When `tokens` is none or more than [`STEP_TOKENS`].
+    pub fn of(&self, tokens: usize) -> MutexGuard<'_, Vec<Graph>> {
+        self.0[tokens - 1]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Takes a pass on `gpu` through `layers`, up to the first that no token runs through, the experts
+/// where `held` has them. With `graphs`, each layer's work up to its routes goes into its graph while
+/// the one before waits for its own, and is launched once that one is queued whole.
+///
+/// # Errors
+///
+/// [`GpuError::Driver`] when a GPU cannot do the work.
+pub fn run<'a, L: Layers<'a>>(
+    gpu: &Gpu,
+    layers: &mut L,
+    looked_up: &mut LookedUp,
+    held: &mut Held<'_, 'a>,
+    graphs: Option<&mut Vec<Graph>>,
+) -> Result<(), GpuError> {
+    // The first layer is queued as it is, so that the GPU starts at once.
+    let mut graphs = graphs.into_iter().flatten().skip(1);
+    let mut captured = None;
+    for layer in 0..layers.count() {
+        let tokens = layers.tokens(layer);
+        if tokens == 0 {
+            break;
+        }
+        looked_up.copy(layer)?;
+        // A large pass's streamed experts are copied a layer ahead, beside the work before them.
+        held.copy_ahead(layers.moe(layer), tokens)?;
+        layers.ready(layer, looked_up)?;
+        let started = match captured.take() {
+            Some((started, graph)) => {
+                gpu.launch(graph)?;
+                started
+            }
+            None => layers.start(layer, None, held)?,
+        };
+        if let Some(graph) = graphs.next() {
+            let work = || layers.start(layer + 1, Some(&started), held);
+            captured = Some((gpu.capture(graph, work)?, graph));
+        }
+        layers.finish(layer, started, held)?;
+        // The next table's rows go over before the next layer's experts, which would hold them up.
+        looked_up.copy(layer + 1)?;
+        // Queued after the layer's uploads, which would otherwise wait behind the copy.
+        if layer + 1 < layers.count() {
+            held.copy_ahead(layers.moe(layer + 1), layers.tokens(layer + 1))?;
+        }
+    }
+    Ok(())
+}

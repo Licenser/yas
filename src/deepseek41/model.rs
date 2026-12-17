@@ -17,12 +17,13 @@ use crate::experts::places::{Blocks, Held, Lending, Places, Settings};
 use crate::experts::profile::Profile;
 use crate::experts::{Early, Moe};
 use crate::gguf::Gguf;
-use crate::gpu::{Buffer, Bytes, Download, Gpu, GpuError, Graph, Lane, TokenFloats, Tokens};
-use crate::lookup;
+use crate::gpu::{Buffer, Bytes, Download, Gpu, GpuError, TokenFloats, Tokens};
+use crate::lookup::{self, LookedUp};
 use crate::matrix::{Matrix, Resident};
 use crate::ngram::{Hashes, Lookback, NgramHash};
 use crate::ops::rms_norm;
 use crate::pass::length::Lengths;
+use crate::pass::{self, Graphs, Layers};
 use crate::probes;
 use crate::sequence::{self, MARKS, Parts, STEP, Walk};
 use crate::tokens::{Position, TokenCount, TokenId};
@@ -30,7 +31,7 @@ use crate::weights::Weights;
 use crate::weights::plan::Plan;
 use cudarc::driver::CudaSlice;
 use std::ops::Range;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 
 /// A DeepSeek-V4.1 model: the weights it multiplies read from its GGUF files once, into memory
 /// or onto GPUs; its engram tables looked up in the files.
@@ -62,8 +63,8 @@ struct OnGpu<'a> {
     /// The norm before the head.
     norm: Buffer<f32>,
     eps: f32,
-    /// Per block, its work up to its routes for a pass of a few tokens, captured.
-    graphs: Mutex<Vec<Graph>>,
+    /// Each block's work up to its routes, captured.
+    graphs: Graphs,
     /// What passes and sequences have of the GPU's memory together.
     room: Bytes,
 }
@@ -90,7 +91,7 @@ impl<'a> OnGpu<'a> {
             attention,
             norm: gpu.upload(norm)?,
             eps,
-            graphs: Mutex::new(blocks.iter().map(|_| Graph::default()).collect()),
+            graphs: Graphs::new(blocks.len()),
             room: gpu.available()?,
         })
     }
@@ -119,12 +120,13 @@ impl Pending {
         Ok(())
     }
 
-    /// Without its first `skip` tokens, of `dim` values each.
-    fn without_first(self, gpu: &Gpu, skip: usize, dim: usize) -> Result<Self, GpuError> {
-        Ok(Self {
-            output: (self.output.map(|o| gpu.suffix(&o, skip * dim))).transpose()?,
-            coefficients: gpu.suffix(&self.coefficients, skip * COEFFICIENTS)?,
-        })
+    /// Leaves out its first `skip` tokens, of `dim` values each.
+    fn skip(&mut self, gpu: &Gpu, skip: usize, dim: usize) -> Result<(), GpuError> {
+        if let Some(output) = &mut self.output {
+            *output = gpu.suffix(output, skip * dim)?;
+        }
+        self.coefficients = gpu.suffix(&self.coefficients, skip * COEFFICIENTS)?;
+        Ok(())
     }
 }
 
@@ -180,15 +182,6 @@ impl<'t> Tapping<'t> {
     fn of(&self, layer: usize) -> Option<usize> {
         let tapped = (!self.is_empty()).then_some(self.taps.layers)?;
         tapped.iter().position(|tapped| *tapped == layer)
-    }
-
-    /// The layers whose inputs the pass taps.
-    fn layers(&self) -> &'t [usize] {
-        if self.is_empty() {
-            &[]
-        } else {
-            self.taps.layers
-        }
     }
 
     /// Whether the pass hands out no picks.
@@ -700,77 +693,47 @@ impl<'a> Model<'a> {
         rows: Rows,
         tapping: &mut Tapping,
     ) -> Result<Read, GpuError> {
-        let (kernels, eps) = (&on_gpu.kernels, on_gpu.eps);
-        let (dim, width) = (self.config.dim, self.config.hyper.copies * self.config.dim);
-        let mut kept = tokens.len();
-        let gpu = kernels.gpu;
+        let gpu = on_gpu.kernels.gpu;
         let mut held = self.begin_on_gpu(on_gpu, tokens, sequence, rows)?;
-        let start = sequence.next().0;
-        let mut streams = self.streams_on_gpu(kernels, tokens)?;
-        let mut last = Pending {
+        let start = sequence.next();
+        let streams = self.streams_on_gpu(&on_gpu.kernels, tokens)?;
+        let last = Pending {
             output: None,
             coefficients: gpu.upload(&first_alone(tokens.len(), COEFFICIENTS))?,
         };
-        let mut handoff = GpuHandoff::new(tokens.len());
         // SAFETY: a pass of a few tokens reads copies of experts once their markers are reached, and
         // copies only into slots.
         let _untracked = (tokens.len() <= UNTRACKED_TOKENS).then(|| unsafe { gpu.untracked() });
-        let mut looked_up = LookedUp::new(gpu, &self.blocks, hashes, held.lane());
+        let lookups = self.blocks.iter().map(|block| {
+            let engram = block.engram.as_ref()?;
+            Some(engram.lookup(hashes.expect("a model with an engram hashes")))
+        });
+        let mut looked_up = LookedUp::new(gpu, held.lane(), lookups);
         let captures = self.captures(gpu, tokens.len(), ahead, tapping);
-        let mut layers = Layers::new(on_gpu, &self.blocks, captures, tapping.layers());
-        for (i, (block, [attention_norm, _])) in self.blocks.iter().zip(&on_gpu.norms).enumerate() {
-            let tail = reaching(&self.config, block.layer, ahead);
-            if tail == 0 {
-                held.end()?;
-                return Ok(Read::default());
-            }
-            if tail < kept {
-                let skip = kept - tail;
-                streams = gpu.suffix(&streams, skip * width)?;
-                last = last.without_first(gpu, skip, dim)?;
-                handoff.keep_last(gpu, tail)?;
-                kept = tail;
-            }
-            let skipped = u32::try_from(tokens.len() - kept).expect("passes fit in u32");
-            looked_up.copy(i)?;
-            // A large pass's streamed experts are copied a layer ahead, beside the work before them.
-            held.copy_ahead(&block.moe, kept)?;
-            let tap = tapping.of(block.layer);
-            if let Some(engram) = &block.engram {
-                probes::ngrams_start(block.layer, tokens.len());
-                last.add(kernels, &mut streams, attention_norm, eps)?;
-                let hashes = hashes.expect("a model with an engram hashes");
-                engram.apply_on_gpu(&kernels.rows, hashes, &*looked_up.take(i)?, &mut streams)?;
-                probes::ngrams_done(block.layer);
-            }
-            if let Some(tap) = tap {
-                last.add(kernels, &mut streams, attention_norm, eps)?;
-                tapping.take_on_gpu(gpu, tap, &streams, width)?;
-            }
-            let started = layers.start(
-                i,
-                &mut streams,
-                &last,
-                Position(start + skipped),
-                &mut sequence.parts_mut().memory,
-                &mut handoff,
-                &held,
-            )?;
-            last = block.finish_on_gpu(started, &mut held)?;
-            if let Some(tap) = tapping.picks_of(block.layer) {
-                tapping.take_picks(tap, &handoff.picks(gpu)?);
-            }
-            // The next engram's rows go over before the next layer's experts, which would hold them up.
-            looked_up.copy(i + 1)?;
-            // Queued after the layer's uploads, which would otherwise wait behind the copy.
-            if let Some(following) = self.blocks.get(i + 1) {
-                let reached = reaching(&self.config, following.layer, ahead).min(kept);
-                held.copy_ahead(&following.moe, reached)?;
-            }
+        let mut graphs = captures.then(|| on_gpu.graphs.of(tokens.len()));
+        let mut pass = Pass {
+            model: self,
+            on_gpu,
+            ahead,
+            tokens: tokens.len(),
+            kept: tokens.len(),
+            start,
+            memory: &mut sequence.parts_mut().memory,
+            tapping,
+            streams,
+            last,
+            handoff: GpuHandoff::new(tokens.len()),
+        };
+        let graphs = graphs.as_deref_mut();
+        pass::run(gpu, &mut pass, &mut looked_up, &mut held, graphs)?;
+        if pass.tokens(self.blocks.len() - 1) == 0 {
+            held.end()?;
+            return Ok(Read::default());
         }
         head_start(ahead);
         // The head runs while the host takes in the last picks and what is tapped.
-        let normed = self.collapse_on_gpu(on_gpu, &last, &mut streams, rows.first(kept))?;
+        let first = rows.first(pass.kept);
+        let normed = self.collapse_on_gpu(on_gpu, &pass.last, &mut pass.streams, first)?;
         let queued = self.head_on_gpu(gpu, &normed, ahead)?;
         held.end()?;
         tapping.download(gpu)?;
@@ -1156,74 +1119,123 @@ impl<'a> Block<'a> {
     }
 }
 
-/// A pass's blocks on the GPU of `on_gpu`, started in turn; where the pass captures, each block's work
-/// up to its routes goes into its graph while the block before waits for its routes, and is
-/// launched once that block's work is queued.
-struct Layers<'p, 'a> {
+/// A pass through the blocks of `model` on the GPU of `on_gpu`.
+struct Pass<'p, 'a, 't> {
+    model: &'p Model<'a>,
     on_gpu: &'p OnGpu<'a>,
-    blocks: &'p [Block<'a>],
-    /// Each block's graph, where the pass captures.
-    graphs: Option<MutexGuard<'p, Vec<Graph>>>,
-    /// The next block's work up to its routes, captured into its graph.
-    captured: Option<Started<'a>>,
-    /// The layers whose input the pass taps, which the pass adds to the streams ahead of them.
-    tapped: &'p [usize],
+    tokens: usize,
+    /// Tokens of the prompt after the pass.
+    ahead: usize,
+    /// The last tokens of the pass that still run.
+    kept: usize,
+    /// Where the pass starts.
+    start: Position,
+    memory: &'p mut Memory,
+    tapping: &'p mut Tapping<'t>,
+    /// The kept tokens' streams, and what the block before has still to add to them.
+    streams: Buffer<f32>,
+    last: Pending,
+    handoff: GpuHandoff,
 }
 
-impl<'p, 'a> Layers<'p, 'a> {
-    fn new(
-        on_gpu: &'p OnGpu<'a>,
-        blocks: &'p [Block<'a>],
-        captures: bool,
-        tapped: &'p [usize],
-    ) -> Self {
-        let graphs = (on_gpu.graphs.lock()).unwrap_or_else(PoisonError::into_inner);
-        Self {
-            on_gpu,
-            blocks,
-            graphs: captures.then_some(graphs),
-            captured: None,
-            tapped,
-        }
+impl Pass<'_, '_, '_> {
+    /// Leaves out all but the last `tokens` tokens of those kept.
+    fn keep_last(&mut self, tokens: usize) -> Result<(), GpuError> {
+        let (gpu, dim) = (self.on_gpu.kernels.gpu, self.model.config.dim);
+        let skip = self.kept - tokens;
+        self.streams = gpu.suffix(&self.streams, skip * COPIES * dim)?;
+        self.last.skip(gpu, skip, dim)?;
+        self.handoff.keep_last(gpu, tokens)?;
+        self.kept = tokens;
+        Ok(())
+    }
+}
+
+impl<'a> Layers<'a> for Pass<'_, 'a, '_> {
+    type Started = Started<'a>;
+
+    fn count(&self) -> usize {
+        self.model.blocks.len()
     }
 
-    /// Queues block `i` up to its routes on `streams`, after `last` is added to them, and captures
-    /// the same work of the block after it when the pass captures.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the block's work and where its experts lie"
-    )]
+    fn moe(&self, layer: usize) -> &Moe<'a> {
+        &self.model.blocks[layer].moe
+    }
+
+    fn tokens(&self, layer: usize) -> usize {
+        let layer = self.model.blocks[layer].layer;
+        reaching(&self.model.config, layer, self.ahead).min(self.tokens)
+    }
+
+    /// Leaves out the tokens that do not run through `layer`, and takes its taps and its engram's
+    /// step on the streams of the others.
+    fn ready(&mut self, layer: usize, looked_up: &mut LookedUp) -> Result<(), GpuError> {
+        let (model, on_gpu) = (self.model, self.on_gpu);
+        let (kernels, eps, [norm, _]) = (&on_gpu.kernels, on_gpu.eps, &on_gpu.norms[layer]);
+        let block = &model.blocks[layer];
+        let tokens = self.tokens(layer);
+        if tokens < self.kept {
+            self.keep_last(tokens)?;
+        }
+        if let Some(engram) = &block.engram {
+            probes::ngrams_start(block.layer, self.tokens);
+            self.last.add(kernels, &mut self.streams, norm, eps)?;
+            let rows = looked_up.take(layer).expect("rows for each engram");
+            engram.apply_on_gpu(&kernels.rows, &rows, &mut self.streams)?;
+            probes::ngrams_done(block.layer);
+        }
+        if let Some(tap) = self.tapping.of(block.layer) {
+            self.last.add(kernels, &mut self.streams, norm, eps)?;
+            let width = COPIES * model.config.dim;
+            (self.tapping).take_on_gpu(kernels.gpu, tap, &self.streams, width)?;
+        }
+        Ok(())
+    }
+
     fn start(
         &mut self,
-        i: usize,
-        streams: &mut CudaSlice<f32>,
-        last: &Pending,
-        start: Position,
-        memory: &mut Memory,
-        handoff: &mut GpuHandoff,
+        layer: usize,
+        after: Option<&Started<'a>>,
         held: &Held<'_, 'a>,
     ) -> Result<Started<'a>, GpuError> {
-        let (on_gpu, block) = (self.on_gpu, &self.blocks[i]);
-        let gpu = on_gpu.kernels.gpu;
-        let started =
-            if let (Some(started), Some(graphs)) = (self.captured.take(), &mut self.graphs) {
-                gpu.launch(&mut graphs[i])?;
-                started
-            } else {
-                let (output, c) = (last.output.as_deref(), &last.coefficients);
-                block.start_on_gpu(on_gpu, streams, output, c, start, memory, handoff, held)?
-            };
-        if let (Some(graphs), Some(following)) = (&mut self.graphs, self.blocks.get(i + 1)) {
-            // An engram's step and a tap add the output to the streams ahead of their block.
-            let added = following.engram.is_some() || self.tapped.contains(&following.layer);
-            let output = (!added)
-                .then(|| (started.experts.output()).expect("a single token's shared expert"));
-            let (output, c) = (output.map(|o| &**o), &started.mixes);
-            let work =
-                || following.start_on_gpu(on_gpu, streams, output, c, start, memory, handoff, held);
-            self.captured = Some(gpu.capture(&mut graphs[i + 1], work)?);
+        let block = &self.model.blocks[layer];
+        // An engram's step and a tap add the output to the streams ahead of their block.
+        let added = || block.engram.is_some() || self.tapping.of(block.layer).is_some();
+        let (output, coefficients) = match after {
+            Some(after) if added() => (None, &after.mixes),
+            Some(after) => {
+                let output = after.experts.output();
+                let output = output.expect("the shared expert of a few tokens");
+                (Some(&**output), &after.mixes)
+            }
+            None => (self.last.output.as_deref(), &self.last.coefficients),
+        };
+        let skipped = u32::try_from(self.tokens - self.kept).expect("passes fit in u32");
+        block.start_on_gpu(
+            self.on_gpu,
+            &mut self.streams,
+            output,
+            coefficients,
+            Position(self.start.0 + skipped),
+            self.memory,
+            &mut self.handoff,
+            held,
+        )
+    }
+
+    fn finish(
+        &mut self,
+        layer: usize,
+        started: Started<'a>,
+        held: &mut Held<'_, 'a>,
+    ) -> Result<(), GpuError> {
+        let block = &self.model.blocks[layer];
+        self.last = block.finish_on_gpu(started, held)?;
+        if let Some(tap) = self.tapping.picks_of(block.layer) {
+            let picks = self.handoff.picks(self.on_gpu.kernels.gpu)?;
+            self.tapping.take_picks(tap, &picks);
         }
-        Ok(started)
+        Ok(())
     }
 }
 
@@ -1245,47 +1257,6 @@ fn reaching(config: &Config, layer: usize, ahead: usize) -> usize {
             (config.attention.window * (config.layers.len() - layer)).saturating_sub(ahead)
         }
         _ => usize::MAX,
-    }
-}
-
-/// The rows each engram of a pass looks up, on the GPU, copied on `lane`: among the experts' copies
-/// ahead of those of its layer and the layer before.
-struct LookedUp<'m, 'b> {
-    gpu: &'m Gpu,
-    blocks: &'m [Block<'b>],
-    hashes: Option<&'m Hashes>,
-    lane: Lane,
-    /// Each block's rows, once their copy is queued.
-    rows: Vec<Option<Buffer<f32>>>,
-}
-
-impl<'m, 'b> LookedUp<'m, 'b> {
-    fn new(gpu: &'m Gpu, blocks: &'m [Block<'b>], hashes: Option<&'m Hashes>, lane: Lane) -> Self {
-        let rows = blocks.iter().map(|_| None).collect();
-        Self {
-            gpu,
-            blocks,
-            hashes,
-            lane,
-            rows,
-        }
-    }
-
-    /// Queues the copy of block `i`'s rows, unless it is queued or the block has no engram.
-    fn copy(&mut self, i: usize) -> Result<(), GpuError> {
-        let engram = self.blocks.get(i).and_then(|block| block.engram.as_ref());
-        if let (Some(engram), Some(hashes), Some(rows @ None)) =
-            (engram, self.hashes, self.rows.get_mut(i))
-        {
-            *rows = Some(engram.lookup(hashes).on_gpu(self.gpu, self.lane)?);
-        }
-        Ok(())
-    }
-
-    /// Block `i`'s rows, their copy queued.
-    fn take(&mut self, i: usize) -> Result<Buffer<f32>, GpuError> {
-        self.copy(i)?;
-        Ok(self.rows[i].take().expect("rows for each engram"))
     }
 }
 

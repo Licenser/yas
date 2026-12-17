@@ -188,6 +188,51 @@ impl Lookup<'_> {
     }
 }
 
+/// The rows that the layers of a pass look up, on a GPU, each layer's copied ahead of it.
+pub struct LookedUp<'m> {
+    gpu: &'m Gpu,
+    lane: Lane,
+    /// By layer, what it looks up, until its copy is queued.
+    lookups: Vec<Option<Lookup<'m>>>,
+    /// By layer, the rows whose copy is queued.
+    rows: Vec<Option<Buffer<f32>>>,
+}
+
+impl<'m> LookedUp<'m> {
+    /// For layers that look up `lookups`, whose rows go to `gpu` on `lane`.
+    pub fn new(
+        gpu: &'m Gpu,
+        lane: Lane,
+        lookups: impl IntoIterator<Item = Option<Lookup<'m>>>,
+    ) -> Self {
+        let lookups: Vec<_> = lookups.into_iter().collect();
+        let rows = lookups.iter().map(|_| None).collect();
+        Self {
+            gpu,
+            lane,
+            lookups,
+            rows,
+        }
+    }
+
+    /// Queues the copy of `layer`'s rows, unless it is queued or there are none.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold or take them.
+    pub fn copy(&mut self, layer: usize) -> Result<(), GpuError> {
+        if let Some(lookup) = self.lookups.get_mut(layer).and_then(Option::take) {
+            self.rows[layer] = Some(lookup.on_gpu(self.gpu, self.lane)?);
+        }
+        Ok(())
+    }
+
+    /// The rows of `layer`, once their copy is queued, where it looks some up.
+    pub fn take(&mut self, layer: usize) -> Option<Buffer<f32>> {
+        self.rows[layer].take()
+    }
+}
+
 /// Runs `work` while the rows of `lookups` are read into memory on threads of their own, those of
 /// the first first.
 pub fn reading_ahead<R>(lookups: &[Lookup], work: impl FnOnce() -> R) -> R {

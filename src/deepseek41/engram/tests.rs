@@ -120,9 +120,7 @@ fn lookups_on_the_gpu_match_the_reference() {
                     .upload(&input[start * width..(start + chunk) * width])
                     .unwrap();
                 let rows = engram.lookup(&hashes).on_gpu(&gpu, lane).unwrap();
-                engram
-                    .apply_on_gpu(&kernels, &hashes, &rows, &mut streams)
-                    .unwrap();
+                engram.apply_on_gpu(&kernels, &rows, &mut streams).unwrap();
                 stream.extend(gpu.download(&streams).unwrap());
                 start += chunk;
             }

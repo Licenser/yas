@@ -142,18 +142,17 @@ impl<'a> Engram<'a> {
     ///
     /// # Panics
     ///
-    /// When `streams` is not a stream of each copy for each token of `hashes`.
+    /// When `streams` is not a stream of each copy for each token whose rows were looked up.
     pub fn apply_on_gpu(
         &self,
         kernels: &RowKernels,
-        hashes: &Hashes,
         looked_up: &CudaSlice<f32>,
         streams: &mut CudaSlice<f32>,
     ) -> Result<(), GpuError> {
         let gpu = kernels.gpu;
         assert_eq!(
-            streams.len(),
-            hashes.tokens() * self.weight.len(),
+            streams.len() * self.kv.cols(),
+            looked_up.len() * self.weight.len(),
             "a stream per token"
         );
         let keys_and_values = self.kv.apply_on_gpu(gpu, looked_up)?;
