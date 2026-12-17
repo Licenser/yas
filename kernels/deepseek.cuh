@@ -178,6 +178,9 @@ extern "C" __global__ void __launch_bounds__(PART_WARPS * 32, 3)
     }
 }
 
+// Parts a thread of `hyper_finish` loads at once.
+constexpr int PARTS_AHEAD = 8;
+
 // For token blockIdx.y, a column a thread from column blockIdx.x * blockDim.x on: normalizes its
 // collapse in `out` and scales it by `weight`, from the `count` parts of `stride` sums each that
 // `hyper_post_parts` wrote, each summed in a fixed order. In block 0, unless `m` is null, turns the
@@ -198,8 +201,18 @@ extern "C" __global__ void hyper_finish(const float* parts, int count, int strid
     const int i = threadIdx.x / 8, eighth = threadIdx.x % 8;
     float total = 0.0f;
     if (i < wanted) {
-        for (int p = eighth; p < count; p += 8) {
-            total += mine[p * stride + i];
+        // Several parts load at once, then add up in order.
+        for (int first = eighth; first < count; first += 8 * PARTS_AHEAD) {
+            float ahead[PARTS_AHEAD];
+#pragma unroll
+            for (int j = 0; j < PARTS_AHEAD; ++j) {
+                const int p = first + 8 * j;
+                ahead[j] = p < count ? mine[p * stride + i] : 0.0f;
+            }
+#pragma unroll
+            for (int j = 0; j < PARTS_AHEAD; ++j) {
+                total += ahead[j];
+            }
         }
     }
     total += __shfl_xor_sync(0xffffffffu, total, 1);
