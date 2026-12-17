@@ -1,12 +1,14 @@
 //! How a pass runs through the layers of a model, whatever model it is of.
 
 pub mod length;
+pub mod reach;
 
 use crate::experts::Moe;
 use crate::experts::limits::STEP_TOKENS;
 use crate::experts::places::Held;
 use crate::gpu::{Gpu, GpuError, Graph};
 use crate::lookup::LookedUp;
+use crate::pass::reach::Reach;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// The layers of a model in a pass on a GPU, which [`run`] takes through them.
@@ -21,7 +23,7 @@ pub trait Layers<'a> {
     fn moe(&self, layer: usize) -> &Moe<'a>;
 
     /// How many of the pass's last tokens run through `layer`.
-    fn tokens(&self, layer: usize) -> usize;
+    fn reach(&self, layer: usize) -> Reach;
 
     /// Queues what comes before `layer` once the one before it is queued whole, on the rows it looked
     /// up where it has a table.
@@ -55,6 +57,13 @@ pub trait Layers<'a> {
         started: Self::Started,
         held: &mut Held<'_, 'a>,
     ) -> Result<(), GpuError>;
+
+    /// Queues what of `layer` later passes read, without its experts.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    fn keep(&mut self, layer: usize) -> Result<(), GpuError>;
 }
 
 /// Each layer's work up to its routes, captured, for passes of each count of a few tokens.
@@ -81,8 +90,8 @@ impl Graphs {
     }
 }
 
-/// Takes a pass on `gpu` through `layers`, up to the first that no token runs through, the experts
-/// where `held` has them. With `graphs`, each layer's work up to its routes goes into its graph while
+/// Takes a pass on `gpu` through `layers`, up to the last whose output is read and what later passes
+/// read of the one after it, the experts where `held` has them. With `graphs`, each layer's work up to its routes goes into its graph while
 /// the one before waits for its own, and is launched once that one is queued whole.
 ///
 /// # Errors
@@ -99,14 +108,17 @@ pub fn run<'a, L: Layers<'a>>(
     let mut graphs = graphs.into_iter().flatten().skip(1);
     let mut captured = None;
     for layer in 0..layers.count() {
-        let tokens = layers.tokens(layer);
-        if tokens == 0 {
+        let reach = layers.reach(layer);
+        if reach.tokens == 0 {
             break;
         }
         looked_up.copy(layer)?;
         // A large pass's streamed experts are copied a layer ahead, beside the work before them.
-        held.copy_ahead(layers.moe(layer), tokens)?;
+        held.copy_ahead(layers.moe(layer), reach.experts)?;
         layers.ready(layer, looked_up)?;
+        if reach.experts == 0 {
+            return layers.keep(layer);
+        }
         let started = match captured.take() {
             Some((started, graph)) => {
                 gpu.launch(graph)?;
@@ -125,7 +137,7 @@ pub fn run<'a, L: Layers<'a>>(
         looked_up.copy(layer + 1)?;
         // Queued after the layer's uploads, which would otherwise wait behind the copy.
         if layer + 1 < layers.count() {
-            held.copy_ahead(layers.moe(layer + 1), layers.tokens(layer + 1))?;
+            held.copy_ahead(layers.moe(layer + 1), layers.reach(layer + 1).experts)?;
         }
     }
     Ok(())

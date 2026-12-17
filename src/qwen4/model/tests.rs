@@ -296,6 +296,29 @@ fn a_long_prompt_is_read_in_passes() {
     });
 }
 
+/// Without a next-token layer, a prompt's passes before the last leave out the last layer's experts,
+/// and the logits are those of passes that run them.
+#[test]
+fn passes_before_a_prompts_last_leave_out_the_last_layers_experts() {
+    let (gguf, tokens) = (tiny(LEVELS, VOCAB), text(PASS + 40));
+    for gpu in own_of_each_architecture() {
+        let model = among(&gguf, std::slice::from_ref(&gpu), false, EVERY, 0);
+        let got = model.forward(&tokens, &mut model.sequence()).unwrap();
+        let picks = model.places().take_picks();
+        let picks = picks
+            .iter()
+            .map(|layer| layer.iter().map(|picks| picks.0).sum::<u32>());
+        let used = u32::try_from(model.config.moe.used).unwrap();
+        let ran: Vec<u32> = picks.map(|picks| picks / used).collect();
+        let all = position(tokens.len()).0;
+        assert_eq!(ran, [all, all, 40], "{:?}", gpu.architecture());
+        let mut sequence = model.sequence();
+        model.forward(&tokens[..PASS], &mut sequence).unwrap();
+        let want = model.forward(&tokens[PASS..], &mut sequence).unwrap();
+        assert!(bits(&got) == bits(&want), "{:?}", gpu.architecture());
+    }
+}
+
 /// Where the GPU has less room, a prompt is read in as long passes as fit beside its rows, the last
 /// the shortest, and gives the logits it gives where there is room for long ones.
 #[test]

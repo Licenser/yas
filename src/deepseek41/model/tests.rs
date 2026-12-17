@@ -1,4 +1,4 @@
-use super::{MARKS, Model, Rows, Sequence, Taps, lengths, pass_bytes, reaching};
+use super::{Keeps, MARKS, Model, Rows, Sequence, Taps, keeps, lengths, pass_bytes};
 use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::experts::limits::PREFETCH_TOKENS;
@@ -8,6 +8,7 @@ use crate::experts::{DECODED, Picks, PlaceId, STEP_TOKENS};
 use crate::gpu::{
     Bytes, MATRIX_ALIGN, Own, own_of_each_architecture, several_of_each_architecture,
 };
+use crate::pass::reach::reaches;
 use crate::tokens::{Position, TokenCount, TokenId};
 use proptest::collection::{btree_set, vec};
 use proptest::prelude::*;
@@ -451,30 +452,37 @@ fn a_sequence_taken_back_to_a_mark_goes_on_as_one_that_stopped_there() {
     });
 }
 
-/// Blocks up to the last that compresses or looks up run every token; each later one runs a
-/// window more than the next, less the prompt's tokens after the pass.
+/// A block that compresses or looks up keeps something of every token; the others keep a window of
+/// keys.
 #[test]
-fn blocks_past_the_last_writer_run_the_windows_reach() {
+fn blocks_that_write_keep_every_token() {
     let mut config = Reference::open("tiny.gguf").config();
-    let window = config.attention.window;
-    let last = config.layers.len() - 1;
-    let reach = |config: &Config, ahead| {
-        (0..=last)
-            .map(|l| reaching(config, l, ahead))
-            .collect::<Vec<_>>()
+    let of = |config: &Config| -> Vec<Keeps> {
+        let layers = config.layers.iter();
+        layers.map(|layer| keeps(config, layer)).collect()
     };
-    let all = usize::MAX;
-    assert_eq!(
-        reach(&config, 0),
-        [all, all, all, all, all, 3 * window, 2 * window, window]
-    );
-    assert_eq!(
-        reach(&config, window + 1)[5..],
-        [2 * window - 1, window - 1, 0]
-    );
-    // A lookup takes every token of its pass.
+    let (all, window) = (Keeps::All, Keeps::Window(config.attention.window));
+    assert_eq!(of(&config)[4..], [all, window, window, window]);
     config.layers[6].engram = true;
-    assert_eq!(reach(&config, 0)[5..], [all, all, window]);
+    assert_eq!(of(&config)[4..], [all, window, all, window]);
+}
+
+/// A pass of more tokens than the blocks' windows reach gives each token the logits that the host's
+/// pass gives it.
+#[test]
+fn each_token_of_a_pass_past_the_windows_gets_its_logits() {
+    let tiny = Reference::open("tiny.gguf");
+    let tokens = tokens(&Reference::open("model.gguf"));
+    assert!(TOKENS > tiny.config().attention.window * 2);
+    let config = || tiny.config();
+    let host = Model::load(tiny.gguf(), config(), &[], WHOLE, None).unwrap();
+    let want = host.forward_each(&tokens, &mut host.sequence());
+    for gpu in own_of_each_architecture() {
+        let gpus = std::slice::from_ref(&*gpu);
+        let model = Model::load(tiny.gguf(), config(), gpus, WHOLE, None).unwrap();
+        let got = model.forward_each(&tokens, &mut model.sequence());
+        assert_close(&got, &want, 4e-6, &format!("{:?}", gpu.architecture()));
+    }
 }
 
 /// A model on the GPU gives the reference's logits.
@@ -701,7 +709,11 @@ fn a_model_on_the_gpu_counts_the_picks_of_the_tokens_each_layer_runs() {
         for chunks in [&[1; TOKENS][..], &[1, 3, 5, 11]] {
             logits(&model, &tokens, chunks);
             for (layer, picks) in model.places().take_picks().iter().enumerate() {
-                let ran = |chunk: &usize| counted((*chunk).min(reaching(&config, layer, 0)));
+                let ran = |chunk: &usize| {
+                    let keeps: Vec<Keeps> =
+                        config.layers.iter().map(|l| keeps(&config, l)).collect();
+                    counted(reaches(&keeps, Rows::Last, *chunk, 0)[layer].experts)
+                };
                 let ran: usize = chunks.iter().map(ran).sum();
                 let picked: usize = picks.iter().map(|picks| picks.0 as usize).sum();
                 assert_eq!(picked, ran * config.moe.used, "layer {layer} of {chunks:?}");

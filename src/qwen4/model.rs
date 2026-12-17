@@ -20,6 +20,7 @@ use crate::lookup::{self, LookedUp, Lookup};
 use crate::matrix::Matrix;
 use crate::ngram::{Before, HashTables, Hashes, Lookback, NgramHash, NgramRules};
 use crate::pass::length::Lengths;
+use crate::pass::reach::{self, Keeps, Reach};
 use crate::pass::{self, Graphs, Layers};
 use crate::payoff;
 use crate::probes;
@@ -238,6 +239,14 @@ pub struct Remembered {
     /// The next-token layer's part, where the model has the layer.
     next: Option<Box<NextState>>,
     notes: Notes,
+}
+
+impl Remembered {
+    /// The part of `layer`, and its delta net's room for the steps of a pass that can be taken `back`.
+    fn state(&mut self, layer: usize, back: bool) -> (&mut LayerState, Option<&mut DeltaSteps>) {
+        let steps = self.steps.get_mut(layer).and_then(Option::as_mut);
+        (&mut self.layers[layer], steps.filter(|_| back))
+    }
 }
 
 /// What a conversation remembers in host memory alone.
@@ -913,7 +922,8 @@ impl<'a> Model<'a> {
         let (mut last, mut rest) = self.next_pass(tokens, sequence);
         while !rest.is_empty() {
             let mut held = self.hold(self.rows(), last.len(), sequence)?;
-            let streams = self.pass(last, sequence, &mut held, false, false)?;
+            let reaches = self.reaches(each, last.len(), rest.len());
+            let streams = self.pass(last, sequence, &mut held, reaches, false, false)?;
             self.keep_for_next(last, &streams, sequence, &mut held, false)?;
             held.end()?;
             (last, rest) = self.next_pass(rest, sequence);
@@ -922,10 +932,10 @@ impl<'a> Model<'a> {
         // SAFETY: a pass of a few tokens reads copies of experts once their markers are reached, and
         // copies only into slots.
         let _untracked = few.then(|| unsafe { self.gpu.untracked() });
-        let captures = few && self.gpu.captures();
         // A pass whose every row the caller reads can be taken back after its first token.
         let back = each && few && last.len() > 1;
-        let streams = self.pass(last, sequence, &mut held, back, captures)?;
+        let reaches = self.reaches(each, last.len(), 0);
+        let streams = self.pass(last, sequence, &mut held, reaches, back, few)?;
         self.keep_for_next(last, &streams, sequence, &mut held, back)?;
         probes::head_start();
         let width = self.config.hyper.copies * self.config.dim;
@@ -939,6 +949,19 @@ impl<'a> Model<'a> {
         probes::head_done();
         probes::forward_done(tokens.len());
         Ok(logits)
+    }
+
+    /// By layer, how many of a pass of `tokens` tokens, `ahead` more of the forward after them, run
+    /// through it to give the logits after the last token, or after `each` one.
+    fn reaches(&self, each: bool, tokens: usize, ahead: usize) -> Vec<Reach> {
+        // The next-token layer reads every token's streams.
+        let rows = if each || self.next.is_some() {
+            reach::Rows::Each
+        } else {
+            reach::Rows::Last
+        };
+        // Later tokens read every token's state or rows.
+        reach::reaches(&vec![Keeps::All; self.layers.len()], rows, tokens, ahead)
     }
 
     /// The next-token layer's drafts after `token`, the trunk's next, with their chances among
@@ -1199,16 +1222,17 @@ impl<'a> Model<'a> {
         Ok(streams)
     }
 
-    /// Runs one pass of `tokens`, at least one, which can be taken `back` inside, its experts where
-    /// `held` has them, each layer's work up to its routes captured into its graph where `captures`;
-    /// the streams of all of them.
+    /// Runs one pass of `tokens`, at least one, as `reaches` says, which can be taken `back` inside, its
+    /// experts where `held` has them, each layer's work up to its routes captured into its graph in a
+    /// forward of a `few` tokens; the streams of all of them.
     fn pass(
         &self,
         tokens: &[TokenId],
         sequence: &mut Sequence,
         held: &mut Held<'_, 'a>,
+        reaches: Vec<Reach>,
         back: bool,
-        captures: bool,
+        few: bool,
     ) -> Result<Buffer<f32>, GpuError> {
         let (gpu, config, count) = (self.gpu, &self.config, tokens.len());
         self.catch_up(sequence, held)?;
@@ -1227,10 +1251,11 @@ impl<'a> Model<'a> {
         let streams = lookup::streams_on_gpu(rows, &self.embedding, tokens, config.hyper.copies)?;
         // Uploaded before a graph captures the work that reads them.
         rows.ones(count * config.indexer.heads)?;
+        let captures = few && gpu.captures();
         let mut graphs = captures.then(|| self.graphs.of(count));
         let mut pass = Pass {
             model: self,
-            tokens: count,
+            reaches,
             start,
             back,
             parts,
@@ -1259,29 +1284,18 @@ impl<'a> Model<'a> {
         }
     }
 
-    /// Runs `layer` with its part `state` of a sequence on the streams of tokens from position
-    /// `start` on as far as it goes before its routes, its delta net's state after each token but the
-    /// last to `steps` where given; gives what is left of it, nothing where no routes are waited for.
+    /// Runs `layer` with its `state` on the streams of tokens from position `start` on as far as it
+    /// goes before its routes; gives what is left of it, nothing where no routes are waited for.
     fn start_block(
         &self,
         layer: &Layer<'a>,
-        (state, steps): (&mut LayerState, Option<&mut DeltaSteps>),
+        state: (&mut LayerState, Option<&mut DeltaSteps>),
         streams: &mut CudaSlice<f32>,
         start: usize,
         held: &mut Held<'_, 'a>,
     ) -> Result<Option<Started<'a>>, GpuError> {
-        let config = &self.config;
-        let count = streams.len() / (config.hyper.copies * config.dim);
-        let mixer = match layer.mix {
-            Mix::Delta { .. } => c"delta net",
-            Mix::Attention(_) => c"attention",
-        };
-        probes::mixer_start(mixer, layer.number, count);
-        let int8 = products::read_int8(self.gpu, &layer.mix.reading(), count);
-        let Read { x, projected, .. } = self.read(streams, &layer.before_mix, int8, None)?;
-        let (y, out) = self.mix(&layer.mix, x.tokens(), (state, steps), start)?;
-        self.write_out(streams, out, y.tokens(), &projected)?;
-        probes::mixer_done(layer.number);
+        self.mix_block(layer, state, streams, start)?;
+        let count = streams.len() / (self.config.hyper.copies * self.config.dim);
         probes::moe_start(layer.number, count);
         let int8 = layer.moe.takes_rows(held, self.gpu, count);
         let routes = held
@@ -1303,6 +1317,29 @@ impl<'a> Model<'a> {
         }
         self.finish_block(layer, streams, started, held)?;
         Ok(None)
+    }
+
+    /// Runs the delta net or the attention of `layer` with its `state` on the streams of tokens from
+    /// position `start` on.
+    fn mix_block(
+        &self,
+        layer: &Layer<'a>,
+        state: (&mut LayerState, Option<&mut DeltaSteps>),
+        streams: &mut CudaSlice<f32>,
+        start: usize,
+    ) -> Result<(), GpuError> {
+        let count = streams.len() / (self.config.hyper.copies * self.config.dim);
+        let mixer = match layer.mix {
+            Mix::Delta { .. } => c"delta net",
+            Mix::Attention(_) => c"attention",
+        };
+        probes::mixer_start(mixer, layer.number, count);
+        let int8 = products::read_int8(self.gpu, &layer.mix.reading(), count);
+        let Read { x, projected, .. } = self.read(streams, &layer.before_mix, int8, None)?;
+        let (y, out) = self.mix(&layer.mix, x.tokens(), state, start)?;
+        self.write_out(streams, out, y.tokens(), &projected)?;
+        probes::mixer_done(layer.number);
+        Ok(())
     }
 
     /// Runs the rest of `layer` after the work `started`: its experts' write into the streams.
@@ -1812,7 +1849,8 @@ struct Started<'g> {
 /// A pass through the layers of `model`.
 struct Pass<'p, 'a> {
     model: &'p Model<'a>,
-    tokens: usize,
+    /// By layer, how many of its tokens run through it.
+    reaches: Vec<Reach>,
     /// Where it starts.
     start: usize,
     /// Whether it can be taken back inside.
@@ -1833,8 +1871,8 @@ impl<'a> Layers<'a> for Pass<'_, 'a> {
         &self.model.layers[layer].moe.routed
     }
 
-    fn tokens(&self, _: usize) -> usize {
-        self.tokens
+    fn reach(&self, layer: usize) -> Reach {
+        self.reaches[layer]
     }
 
     /// Adds the per-layer embedding ahead of its layer.
@@ -1852,9 +1890,10 @@ impl<'a> Layers<'a> for Pass<'_, 'a> {
         _: Option<&Self::Started>,
         held: &mut Held<'_, 'a>,
     ) -> Result<Self::Started, GpuError> {
-        let steps = self.parts.steps.get_mut(layer).and_then(Option::as_mut);
-        let state = (&mut self.parts.layers[layer], steps.filter(|_| self.back));
-        let block = &self.model.layers[layer];
+        let (state, block) = (
+            self.parts.state(layer, self.back),
+            &self.model.layers[layer],
+        );
         (self.model).start_block(block, state, &mut self.streams, self.start, held)
     }
 
@@ -1869,6 +1908,14 @@ impl<'a> Layers<'a> for Pass<'_, 'a> {
             Some(started) => (self.model).finish_block(block, &mut self.streams, started, held),
             None => Ok(()),
         }
+    }
+
+    fn keep(&mut self, layer: usize) -> Result<(), GpuError> {
+        let (state, block) = (
+            self.parts.state(layer, self.back),
+            &self.model.layers[layer],
+        );
+        (self.model).mix_block(block, state, &mut self.streams, self.start)
     }
 }
 
