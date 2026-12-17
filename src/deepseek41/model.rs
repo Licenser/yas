@@ -1372,6 +1372,22 @@ struct ExpertPlace {
     cached: Option<(usize, [Planned; 3])>,
 }
 
+/// `order` with the first of its experts, as many as `lent` holds of their `sizes`, after the rest.
+fn after_lent(
+    order: impl Iterator<Item = usize>,
+    sizes: impl Fn(usize) -> Bytes,
+    lent: Bytes,
+) -> Vec<usize> {
+    let mut order: Vec<usize> = order.collect();
+    let held = order.iter().scan(0, |held, &i| {
+        *held += sizes(i).0;
+        Some(*held)
+    });
+    let first = held.take_while(|&held| held <= lent.0).count();
+    order.rotate_left(first);
+    order
+}
+
 /// Gives `blocks` the copies of experts `cached` on GPUs of `gpus` after the first, as `placed`
 /// holds them, and each of those GPUs kernels of its own to run them with.
 fn cache_copies<'a>(
@@ -1406,12 +1422,14 @@ struct Spots {
 /// Places `experts` on each GPU of `rooms` in turn, in `order`, each whose types it has kernels
 /// for and that fits in what is left of its room beside the page tables of what stays in memory;
 /// the rest, and those on a later GPU as well, in memory; and the first GPU's last too, as many as
-/// `ram` holds.
+/// `ram` holds. The later GPUs take the experts last that the first GPU keeps copies of in
+/// `borrowed` bytes between long passes.
 fn plan_experts<'a>(
     plan: &mut Plan<'a>,
     experts: &[[Matrix<'a>; 3]],
     order: &[usize],
     rooms: &mut [(&'a Gpu, Bytes)],
+    borrowed: Bytes,
     ram: Bytes,
 ) -> Result<Spots, GpuError> {
     let bytes = |expert: &[Matrix; 3]| expert.iter().map(|m| m.bytes().len()).sum::<usize>();
@@ -1419,8 +1437,13 @@ fn plan_experts<'a>(
     let mut ram = ram.0.min(rooms.first().map_or(0, |(_, room)| room.0));
     let mut held = ram + plan.in_memory().0 + experts.iter().map(bytes).sum::<usize>();
     let mut gpu_of: Vec<Option<usize>> = vec![None; experts.len()];
+    let mut later = Vec::new();
     for (g, (gpu, room)) in rooms.iter_mut().enumerate() {
-        for &i in order {
+        if g == 1 {
+            let left = order.iter().copied().filter(|&i| gpu_of[i].is_none());
+            later = after_lent(left, |i| Bytes(span(&experts[i])), borrowed);
+        }
+        for &i in if g == 0 { order } else { &later } {
             let expert = &experts[i];
             // A later GPU's experts stay in memory too, for the first GPU to stream them.
             let stays = if g == 0 { held - bytes(expert) } else { held };
@@ -1673,7 +1696,12 @@ impl<'a> Model<'a> {
             })
             .collect::<Result<Vec<_>, GpuError>>()?;
         let order = placement(profile, &owners);
-        let spots = plan_experts(&mut plan, &experts, &order, &mut rooms, limits.ram)?;
+        let lent = match profile {
+            Some(_) => 2 * copied[0] + copied[1] + unused(&config, pass, LENT_AHEAD).0,
+            None => 0,
+        };
+        let (lent, ram) = (Bytes(lent), limits.ram);
+        let spots = plan_experts(&mut plan, &experts, &order, &mut rooms, lent, ram)?;
         let (matrices, cached): (Vec<_>, Vec<_>) = (spots.places.into_iter())
             .map(|place| (place.matrices, place.cached))
             .unzip();

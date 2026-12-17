@@ -913,8 +913,7 @@ fn a_model_on_the_gpu_moves_toward_what_a_start_by_the_profile_holds() {
 
 /// A model tells where a single token runs each expert: on the first GPU those it holds, on the
 /// cache GPU those with a copy there, the others on the host; and once single tokens have run,
-/// from copies kept on the first GPU the hottest of those it does not hold, a copy on the cache
-/// GPU or none. It tells the shares it places them by, and those of its picks since.
+/// from copies kept on the first GPU the hottest of those it does not hold. It tells the shares it places them by, and those of its picks since.
 #[test]
 fn a_model_tells_where_a_single_token_runs_each_expert() {
     let ordinal = Gpu::roomiest().unwrap();
@@ -968,11 +967,9 @@ fn a_model_tells_where_a_single_token_runs_each_expert() {
     let &(layer, id) = model.hottest.as_ref().unwrap().iter().find(off).unwrap();
     assert_eq!(kept[layer][id.0], Place::Gpu, "layer {layer} {id:?}");
     let places = || loaded.iter().flatten().zip(kept.iter().flatten());
-    // A kept copy comes before a copy on the cache GPU.
-    for was in [Place::Cache(1), Place::Host] {
-        let now_kept = places().filter(|&(before, after)| (*before, *after) == (was, Place::Gpu));
-        assert!(now_kept.count() > 0, "kept from {was:?}");
-    }
+    let now_kept = places().filter(|&(before, _)| *before == Place::Host);
+    let now_kept = now_kept.filter(|&(_, after)| *after == Place::Gpu);
+    assert!(now_kept.count() > 0, "kept from the host");
     assert!(places().all(|(before, after)| before == after || *after == Place::Gpu));
     for (layer, shares) in model.picked().iter().enumerate() {
         let all: f64 = shares.iter().sum();
@@ -1117,7 +1114,7 @@ fn routed_experts_fill_each_gpu_in_turn() {
         (&gpus[1], Bytes(2 * expert + expert / 4)),
     ];
     let order: Vec<usize> = (0..experts.len()).rev().collect();
-    let planned = plan_experts(&mut plan, &experts, &order, &mut rooms, Bytes(0))
+    let planned = plan_experts(&mut plan, &experts, &order, &mut rooms, Bytes(0), Bytes(0))
         .unwrap()
         .places;
     let left = rooms.map(|(_, room)| room);
@@ -1135,6 +1132,35 @@ fn routed_experts_fill_each_gpu_in_turn() {
         .map(|copy| copy.and_then(|(_, copy)| gpus_of(&mut placed, vec![copy], &gpus)[0]))
         .collect();
     assert_eq!(copies, cached);
+}
+
+/// A later GPU takes the experts after those the first keeps copies of in the memory lent to it,
+/// and those too where it has room left.
+#[test]
+fn a_later_gpu_takes_the_experts_after_those_in_lent_memory() {
+    let ordinal = Gpu::roomiest().unwrap();
+    let gpus = [Gpu::new(ordinal).unwrap(), Gpu::new(ordinal).unwrap()];
+    let tiny = Reference::open("tiny.gguf");
+    let experts = experts(&tiny);
+    let span = Arena::span(experts[0].map(|m| Bytes(m.bytes().len()))).0;
+    let order: Vec<usize> = (0..experts.len()).collect();
+    for (room, cached) in [
+        (2, vec![4, 5]),
+        (experts.len(), (1..experts.len()).collect()),
+    ] {
+        let mut plan = Plan::new(tiny.gguf());
+        let mut rooms = [
+            (&gpus[0], Bytes(span + span / 2)),
+            (&gpus[1], Bytes(room * span + span / 2)),
+        ];
+        let lent = Bytes(3 * span + span / 2);
+        let spots = plan_experts(&mut plan, &experts, &order, &mut rooms, lent, Bytes(0)).unwrap();
+        let places = spots.places.iter().enumerate();
+        let on: Vec<usize> = (places.filter(|(_, place)| place.cached.is_some()))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(on, cached, "room for {room}");
+    }
 }
 
 /// The first GPU's experts lie back to back in one arena of their size, which the plan gives;
@@ -1156,7 +1182,7 @@ fn the_first_gpus_experts_lie_back_to_back_in_one_arena() {
         places: planned,
         arena,
         ..
-    } = plan_experts(&mut plan, &experts, &order, &mut rooms, Bytes(0)).unwrap();
+    } = plan_experts(&mut plan, &experts, &order, &mut rooms, Bytes(0), Bytes(0)).unwrap();
     let arena = arena.unwrap();
     let mut placed = plan.read(Readers::default()).unwrap();
     let mut ranges = Vec::new();
@@ -1204,7 +1230,7 @@ fn experts_leave_room_for_the_page_tables_of_locked_memory() {
         plan.memory(dense);
         let mut rooms = [(&gpus[0], Bytes(room))];
         let order: Vec<usize> = (0..experts.len()).rev().collect();
-        let planned = plan_experts(&mut plan, &experts, &order, &mut rooms, Bytes(0))
+        let planned = plan_experts(&mut plan, &experts, &order, &mut rooms, Bytes(0), Bytes(0))
             .unwrap()
             .places;
         let mut placed = plan.read(Readers::default()).unwrap();
@@ -1234,6 +1260,7 @@ fn weights_of_a_type_without_a_gpu_kernel_go_into_memory() {
         &[[f16; 3], [bf16; 3]],
         &[1, 0],
         &mut rooms,
+        Bytes(0),
         Bytes(0),
     )
     .unwrap()
@@ -1498,7 +1525,7 @@ fn the_last_experts_on_the_gpu_stay_in_memory_too() {
         let mut plan = Plan::new(tiny.gguf());
         let mut rooms = [(&gpu, Bytes(1 << 30))];
         let ram = Bytes(both * expert + expert / 2);
-        let spots = plan_experts(&mut plan, &experts, &order, &mut rooms, ram).unwrap();
+        let spots = plan_experts(&mut plan, &experts, &order, &mut rooms, Bytes(0), ram).unwrap();
         assert_eq!(spots.standing, Bytes(both * span.0));
         let mut placed = plan.read(Readers::default()).unwrap();
         let on = gpus_of(
