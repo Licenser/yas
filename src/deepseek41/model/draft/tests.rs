@@ -1,10 +1,12 @@
 use super::decode::chances;
 use super::{Around, Card, Draft, DraftSettings, Drafter, Kind, hottest};
 use crate::deepseek41::config;
+use crate::deepseek41::config::ConfigError;
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::deepseek41::model::Model;
 use crate::experts::ExpertId;
 use crate::experts::profile::Profile;
+use crate::gguf::Value;
 use crate::gpu::{Bytes, Gpu, GpuMatrix};
 use crate::ops::sigmoid;
 use crate::payoff::Plan;
@@ -338,6 +340,48 @@ fn a_dfly2_file_reads_as_stages_over_the_keys_of_its_targets() {
             .iter()
             .all(|l| l.attention == config::Attention::Window)
     );
+}
+
+/// What the stages do not calculate is refused by name: streams mixed once more for the head, rows
+/// of a block that see only those before, and keys other than those the backbone hands out.
+#[test]
+fn settings_the_stages_do_not_calculate_are_refused() {
+    let backbone = Reference::open("tiny.gguf").config();
+    let (heads, top_k) = (&backbone.attention, backbone.indexer.top_k);
+    let size = |n: usize| Value::U32(u32::try_from(n).unwrap());
+    let flag = Value::Bool;
+    let either = ["draft.gguf", "dfly2-draft.gguf"].as_slice();
+    let fly = &either[1..];
+    for (files, name, calculated, other) in [
+        (
+            either,
+            "hyper_connection.single_pass",
+            flag(true),
+            flag(false),
+        ),
+        (either, "attention.causal", flag(false), flag(true)),
+        (fly, "attention.indexer.top_k", size(top_k), size(top_k + 1)),
+        (
+            fly,
+            "attention.sliding_window",
+            size(heads.window),
+            size(heads.window + 1),
+        ),
+    ] {
+        let key = format!("dflash.{name}");
+        for file in files {
+            let file = Reference::open(file);
+            let read = |value: &Value| {
+                let metadata = file.gguf().metadata().with(&key, value.clone());
+                DraftSettings::from_metadata(&metadata, &backbone)
+            };
+            read(&calculated).unwrap();
+            match read(&other) {
+                Err(ConfigError::Invalid { key: refused, .. }) => assert_eq!(refused, key),
+                other => panic!("{key}: {other:?}"),
+            }
+        }
+    }
 }
 
 /// Handed the backbone's last row at each position as its head read it, and the keys and picks of

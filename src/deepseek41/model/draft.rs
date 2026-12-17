@@ -16,10 +16,10 @@ pub use trial::Trial;
 
 use super::{Block, Model, OnGpu, Pending, Sequence, Taps, first_alone};
 use crate::deepseek41::attention::{DraftBlock, DraftRings, Memory};
-use crate::deepseek41::config::{self, Config, ConfigError, Layer};
+use crate::deepseek41::config::{self, AttentionSizes, Config, ConfigError, Layer};
 use crate::deepseek41::hyper::{collapse, expand_and_collapse};
 use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Kernels};
-use crate::deepseek41::load::{LoadError, Loader};
+use crate::deepseek41::load::{LoadError, Loader, mixes_for_sublayers};
 use crate::deepseek41::rope::GpuTables;
 use crate::experts::ExpertId;
 use crate::experts::profile::Profile;
@@ -336,6 +336,11 @@ impl DraftSettings {
             layers: layers.collect(),
             ..backbone.clone()
         };
+        // The stages attend each token of a block over all of the block's keys.
+        read.honoured("attention.causal", Settings::bool, |causal| !causal)?;
+        if kind == Kind::DFly2 {
+            handed_keys(read, &stages.attention, backbone)?;
+        }
         Ok(Self {
             kind,
             block: read.size("block_size")?,
@@ -391,6 +396,32 @@ fn targets(
         "must name a compressed layer of the backbone for each stage",
     )?;
     Ok((kind, targets))
+}
+
+/// Checks that stages that attend by `attention` read the keys of `backbone` as its layers write,
+/// hold and pick them.
+fn handed_keys(
+    read: &Settings,
+    attention: &AttentionSizes,
+    backbone: &Config,
+) -> Result<(), ConfigError> {
+    let AttentionSizes {
+        head_dim, window, ..
+    } = backbone.attention;
+    let reason = "must be the backbone's, whose keys the stages read";
+    read.check(
+        "attention.key_length",
+        attention.head_dim == head_dim,
+        reason,
+    )?;
+    read.check(
+        "attention.sliding_window",
+        attention.window == window,
+        reason,
+    )?;
+    let top_k = read.optional("attention.indexer.top_k", Settings::size)?;
+    let picked = top_k.is_none_or(|top_k| top_k == backbone.indexer.top_k);
+    read.check("attention.indexer.top_k", picked, reason)
 }
 
 /// How the stages rotate: [`Kind::DFly2`]'s as the compressed layers whose keys they read.
@@ -474,6 +505,7 @@ impl<'a> Drafter<'a> {
         card: Option<&Card<'a>>,
     ) -> Result<Self, DraftError> {
         let settings = DraftSettings::from_metadata(gguf.metadata(), backbone)?;
+        mixes_for_sublayers(gguf)?;
         let loader = Loader::new(gguf, settings.stages.clone());
         let mut stages = (0..settings.stages.layers.len())
             .map(|stage| Block::load(&loader, stage, None))

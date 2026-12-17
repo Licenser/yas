@@ -196,6 +196,7 @@ impl Config {
         let count = read.size("block_count")?;
         read.check("block_count", count > 0, "must be at least 1")?;
         let attention = attention(read)?;
+        read.honoured("attention.causal", Settings::bool, |causal| causal)?;
         let candidates = candidates(read)?;
         let engram_layers = engram_layers(read)?;
         let config = Self {
@@ -350,7 +351,12 @@ pub(super) fn moe(read: &Settings) -> Result<Moe, ConfigError> {
     })
 }
 
+/// The hyper-connections, where each sublayer reads the streams by the mix of the one before and
+/// the head by the last one's.
 pub(super) fn hyper(read: &Settings) -> Result<Hyper, ConfigError> {
+    read.honoured("hyper_connection.single_pass", Settings::bool, |single| {
+        single
+    })?;
     let copies = read.size("hyper_connection.count")?;
     read.check("hyper_connection.count", copies > 0, "must be positive")?;
     let iterations = read.size("hyper_connection.sinkhorn_iterations")?;

@@ -175,6 +175,7 @@ impl Config {
 
 fn attention(read: &Settings) -> Result<AttentionSizes, ConfigError> {
     read.unscaled_rope()?;
+    read.honoured("attention.causal", Settings::bool, |causal| causal)?;
     let heads = read.size("attention.head_count")?;
     let kv_heads = read.size("attention.head_count_kv")?;
     let head_dim = read.size("attention.key_length")?;

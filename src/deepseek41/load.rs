@@ -29,6 +29,10 @@ pub enum LoadError {
     Tensor(#[from] TensorError),
     #[error("the GPU cannot take the weights: {0}")]
     Gpu(#[from] GpuError),
+    #[error(
+        "tensor {0} mixes the streams for the head, which reads them by the last sublayer's mix"
+    )]
+    HeadMix(String),
     #[error("the engram's pad token {pad} is outside the vocabulary of {vocab}")]
     Pad { pad: u32, vocab: usize },
     #[error(transparent)]
@@ -58,6 +62,23 @@ const TOKEN_MAP: &str = "engram_token_map.weight";
 pub enum Sublayer {
     Attention,
     FeedForward,
+}
+
+/// Checks that the model in `gguf` mixes its streams for its sublayers alone, as its head reads
+/// them by the last one's mix.
+pub(super) fn mixes_for_sublayers(gguf: &Gguf) -> Result<(), LoadError> {
+    match head_mix(gguf.tensors().map(|(name, _)| name)) {
+        Some(name) => Err(LoadError::HeadMix(name.to_owned())),
+        None => Ok(()),
+    }
+}
+
+/// The first of the tensors `names` of a hyper-connection that is no sublayer's.
+fn head_mix<'n>(names: impl Iterator<Item = &'n str>) -> Option<&'n str> {
+    let sublayers = |name: &str| name.contains(".hc_attn_") || name.contains(".hc_ffn_");
+    names
+        .filter(|name| name.contains("hc_") && !sublayers(name))
+        .min()
 }
 
 /// Reads a model's layers, each tensor checked against the model's settings.

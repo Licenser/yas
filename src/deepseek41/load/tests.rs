@@ -1,4 +1,4 @@
-use super::{LoadError, Loader, Sublayer};
+use super::{LoadError, Loader, Sublayer, head_mix, mixes_for_sublayers};
 use crate::deepseek41::config::{Config, ConfigError};
 use crate::deepseek41::fixture::Reference;
 use crate::gguf::{GgmlType, Metadata, Shape, TensorRef, Value};
@@ -348,6 +348,19 @@ fn every_layer_of_the_tiny_model_loads() {
         loader.moe(layer).unwrap();
         let engram = loader.engram(layer, &ngrams).unwrap();
         assert_eq!(engram.is_some(), settings.engram, "layer {layer}");
+    }
+}
+
+/// The tiny files mix their streams for their sublayers alone; a mix of the head's own is found by
+/// its name, wherever it stands.
+#[test]
+fn a_mix_of_the_heads_own_is_named() {
+    for file in ["tiny.gguf", "draft.gguf", "dfly2-draft.gguf"] {
+        mixes_for_sublayers(Reference::open(file).gguf()).unwrap();
+    }
+    for own in ["output_hc_fn.weight", "blk.2.hc_head_base.weight"] {
+        let names = ["blk.0.hc_attn_fn.weight", own, "blk.0.hc_ffn_scale.weight"];
+        assert_eq!(head_mix(names.into_iter()), Some(own));
     }
 }
 

@@ -13,7 +13,7 @@ use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::engram::{self, Engram};
 use crate::deepseek41::hyper::{HyperConnection, Mix, Step, collapse, expand_and_collapse};
 use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Columns, Kernels, PART_KEYS, PARTS_BYTES};
-use crate::deepseek41::load::{LoadError, Loader, Sublayer};
+use crate::deepseek41::load::{LoadError, Loader, Sublayer, mixes_for_sublayers};
 use crate::deepseek41::model::later::Later;
 use crate::experts::placement::{Cut, placement, plan_dense, plan_experts};
 use crate::experts::profile::Profile;
@@ -1532,6 +1532,7 @@ impl<'a> Model<'a> {
             gpu: Bytes(usize::MAX),
             ram: profile.map_or(Bytes(0), |_| ram),
         };
+        mixes_for_sublayers(gguf)?;
         let model = Self::load_within(gguf, config, gpus, reading.into(), pass, profile, limits)?;
         settings::tell_unread(gguf.metadata());
         Ok(model)

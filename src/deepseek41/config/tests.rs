@@ -440,6 +440,8 @@ fn unsupported_settings_are_refused() {
     refused("block_count", Value::U32(0));
     refused("attention.key_length", Value::U32(500));
     refused("hyper_connection.sinkhorn_iterations", Value::U32(0));
+    refused("hyper_connection.single_pass", Value::Bool(false));
+    refused("attention.causal", Value::Bool(false));
     refused("engram_max_ngram_size", Value::U32(1));
     assert!(matches!(
         Config::from_metadata(&flash(&[("embedding_length", None)])),

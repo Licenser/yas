@@ -181,6 +181,7 @@ fn shapes_the_engine_does_not_run_are_named() {
         ("expert_scoring_func", named("sigmoid")),
         ("expert_weights_scale", Value::F32(1.5)),
         ("expert_weights_norm", Value::Bool(false)),
+        ("attention.causal", Value::Bool(false)),
         ("rope.scaling.type", named("linear")),
         ("rope.scaling.factor", Value::F32(2.0)),
         ("attention.compress_ratios", u32s(&ratios)),

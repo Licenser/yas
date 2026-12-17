@@ -600,6 +600,13 @@ impl Metadata {
         Some(&stated.value)
     }
 
+    /// The same metadata, unread, with `value` at `key`.
+    #[cfg(test)]
+    pub(crate) fn with(&self, key: &str, value: Value) -> Self {
+        let stated = self.0.iter().map(|(key, s)| (key.clone(), s.value.clone()));
+        stated.chain([(key.to_owned(), value)]).collect()
+    }
+
     /// The keys that start with `prefix` and were never read, in order.
     #[must_use]
     pub fn unread(&self, prefix: &str) -> Vec<&str> {
