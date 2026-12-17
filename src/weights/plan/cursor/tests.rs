@@ -34,7 +34,9 @@ fn reads(pieces: &[Piece], sizes: &[Sizes]) -> Vec<(Chunk, Sizes)> {
     let mut sizes = sizes.iter().copied().cycle();
     std::iter::from_fn(|| {
         let sizes = sizes.next()?;
-        cursor.next(sizes).map(|chunk| (chunk, sizes))
+        let chunk = cursor.next(sizes)?;
+        cursor.take(&chunk);
+        Some((chunk, sizes))
     })
     .collect()
 }
@@ -112,7 +114,8 @@ proptest! {
         let mut left: usize = pieces.iter().map(|piece| piece.len).sum();
         prop_assert_eq!(cursor.left(), left);
         while let Some(chunk) = cursor.next(sizes) {
-            left -= chunk.parts.iter().map(|part| part.len).sum::<usize>();
+            cursor.take(&chunk);
+            left -= chunk.bytes();
             prop_assert_eq!(cursor.left(), left);
         }
         prop_assert_eq!(left, 0);

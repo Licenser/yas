@@ -2,12 +2,14 @@
 //! taken for every matrix, then the model's files are read once, each matrix to its place.
 
 mod cursor;
+mod pace;
 mod stream;
 #[cfg(test)]
 mod tests;
 
 use crate::gguf::Gguf;
 use crate::gpu::{self, Bytes, Gpu, GpuError, GpuMatrix};
+use crate::host;
 use crate::matrix::{Matrix, Region};
 use crate::progress::Phase;
 use crate::weights::Weights;
@@ -102,7 +104,7 @@ impl<'a> Plan<'a> {
         Planned(self.slots.len() - 1)
     }
 
-    /// Reads the model's files once, front to back, with `readers`, each matrix to its place, those
+    /// Reads the model's files once, front to back, starting with `readers`, each matrix to its place, those
     /// in memory into one region, and tells the files' progress how far it has come.
     ///
     /// # Errors
@@ -115,7 +117,7 @@ impl<'a> Plan<'a> {
             }
             Slot::Memory(_) => None,
         }));
-        self.read_with(Sizes::LOAD, readers)
+        self.read_with(Sizes::FIRST, readers)
     }
 
     fn read_with(self, sizes: Sizes, readers: Readers) -> Result<Placed<'a>, ReadError> {
@@ -147,7 +149,12 @@ impl<'a> Plan<'a> {
         progress.expect(to_memory, Bytes(to_gpus));
         progress.enter(Phase::Reading);
         let paths = gguf.paths().collect();
-        Stream::new(paths, pieces, places, (sizes, readers), progress).run()?;
+        let how = (
+            sizes,
+            readers,
+            buffers(to_memory, Bytes(to_memory.0 + to_gpus)),
+        );
+        Stream::new(paths, pieces, places, how, progress).run()?;
         let pinning = slots.iter().find_map(Slot::on_gpu);
         let bytes = region.bytes_mut();
         let locked = (pinning.filter(|_| !bytes.is_empty()))
@@ -169,6 +176,13 @@ impl<'a> Plan<'a> {
             .collect();
         Ok(Placed { weights })
     }
+}
+
+/// Bytes that the buffers of a read may take together, beside `to_memory` bytes of weights: a share
+/// of what it reads, as taking them costs time too, and of the memory left to spare.
+fn buffers(to_memory: Bytes, reads: Bytes) -> Bytes {
+    let spare = host::available().map_or(0, |free| free.0.saturating_sub(to_memory.0));
+    Bytes((reads.0 / 32).min(spare / 8))
 }
 
 impl<'a> Slot<'a> {

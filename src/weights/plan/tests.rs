@@ -42,7 +42,7 @@ fn planned_weights_are_read_to_their_places() {
         chunk: unit(),
         gap: 0,
     };
-    for (sizes, readers) in [(Sizes::LOAD, 1), (Sizes::LOAD, 2), (small, 1), (small, 3)] {
+    for (sizes, readers) in [(Sizes::FIRST, 1), (Sizes::FIRST, 2), (small, 1), (small, 3)] {
         read_to_their_places(sizes, Readers(readers.try_into().unwrap()));
     }
 }

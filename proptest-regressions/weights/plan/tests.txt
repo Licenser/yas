@@ -1,7 +1,0 @@
-# Seeds for failure cases proptest has generated in the past. It is
-# automatically read and these particular cases re-run before any
-# novel cases are generated.
-#
-# It is recommended to check this file in to source control so that
-# everyone who runs the test benefits from these saved cases.
-cc b9c5e4f864074c639e35e636fbd4aab396e7f7b526bc7acd5b75b0227eea8068 # shrinks to chunks = 1, gap = 0, readers = 1, on_gpu = [false, false, false, false], reads = 1

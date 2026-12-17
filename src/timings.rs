@@ -78,5 +78,6 @@ impl Line {
 /// `n` to calculate with.
 #[must_use]
 pub fn count(n: usize) -> f64 {
-    u32::try_from(n).map_or(f64::from(u32::MAX), f64::from)
+    let half = |n: usize| f64::from(u32::try_from(n & 0xffff_ffff).unwrap_or(u32::MAX));
+    half(n) + half(n >> 32) * 2.0_f64.powi(32)
 }

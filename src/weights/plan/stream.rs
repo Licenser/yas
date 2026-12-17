@@ -1,12 +1,13 @@
 //! Reads the pieces of a model's files a plan places in one pass: file after file, front to back,
-//! in large unbuffered reads shared among readers. Each reader brings what it read to its places
-//! before it reads on, so a slow place keeps only the readers whose bytes go there.
+//! in large unbuffered reads, as many at once as suit the disk. What a read brought goes to its
+//! places while others read on, so a slow place keeps only the buffers whose bytes go there.
 
 #[cfg(test)]
 mod tests;
 
 use super::ReadError;
 use super::cursor::{Chunk, Cursor, Piece, Sizes};
+use super::pace::{Pace, Took};
 use crate::gpu::{Bytes, Gpu, GpuError, GpuMatrix, Pinned};
 use crate::host;
 use crate::progress::LoadProgress;
@@ -17,17 +18,18 @@ use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, Scope};
+use std::time::Instant;
 use std::{io, mem, ptr};
 
-/// How many threads read the model's files at once.
+/// How many reads of the model's files are made at once when a load starts; it finds how many suit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Readers(pub NonZeroUsize);
 
 impl Default for Readers {
     fn default() -> Self {
-        Self(const { NonZeroUsize::new(4).unwrap() })
+        Self(NonZeroUsize::MIN)
     }
 }
 
@@ -59,36 +61,45 @@ pub struct Stream<'s> {
     /// The GPU whose driver pins the buffers, which every GPU copies straight out of.
     pinning: Option<&'s Gpu>,
     progress: &'s LoadProgress,
+    since: Instant,
     state: Mutex<State<'s>>,
+    /// Told when a thread without a read may find one, or find that none is left.
+    changed: Condvar,
 }
 
-/// What the readers share.
+/// What the threads share.
 struct State<'s> {
     cursor: Cursor,
     /// What is yet to fill of each piece's place.
     places: Vec<Place<'s>>,
-    sizes: Sizes,
-    readers: usize,
-    started: usize,
+    pace: Pace,
+    /// Reads being made.
+    reading: usize,
+    /// Threads without a read.
+    free: usize,
+    /// Buffers without a read, and the bytes of all there are.
+    idle: Vec<Buffer>,
+    held: usize,
     failed: Option<ReadError>,
 }
 
-/// A read for a reader, with the place of each of its parts.
-struct Claim<'s> {
+/// A read for a thread to make, with the place of each of its parts.
+struct Claim<'s, 'a> {
     chunk: Chunk,
     places: Vec<Place<'s>>,
-    /// Bytes that its buffer holds, so that it fits the reads to come.
-    room: usize,
+    buffer: Lent<'s, 'a>,
+    reading: Reading<'s, 'a>,
 }
 
 impl<'s> Stream<'s> {
-    /// The pass that reads `pieces` of the files at `paths` to their `places`, in `sizes` with
-    /// `readers` at once, and tells `progress` the bytes placed.
+    /// The pass that reads `pieces` of the files at `paths` to their `places`, the first reads in
+    /// `sizes` and by `readers` at once, with buffers of up to `most` bytes together, and tells
+    /// `progress` the bytes placed.
     pub fn new(
         paths: Vec<&'s Path>,
         pieces: Vec<Piece>,
         places: Vec<Place<'s>>,
-        (sizes, readers): (Sizes, Readers),
+        (sizes, readers, most): (Sizes, Readers, Bytes),
         progress: &'s LoadProgress,
     ) -> Self {
         let pinning = places.iter().find_map(|place| match place {
@@ -102,14 +113,18 @@ impl<'s> Stream<'s> {
             align,
             pinning,
             progress,
+            since: Instant::now(),
             state: Mutex::new(State {
                 cursor: Cursor::new(pieces, align),
                 places,
-                sizes,
-                readers: readers.0.get(),
-                started: 1,
+                pace: Pace::new(sizes, readers.0.get(), most.0, align),
+                reading: 0,
+                free: 1,
+                idle: Vec::new(),
+                held: 0,
                 failed: None,
             }),
+            changed: Condvar::new(),
         }
     }
 
@@ -125,15 +140,16 @@ impl<'s> Stream<'s> {
         failed.map_or(Ok(()), Err)
     }
 
-    /// A reader's part: one read after another to its places, until none is left or one fails.
+    /// A thread's part: one read after another to its places, until none is left or one fails.
     fn read<'scope>(&'scope self, scope: &'scope Scope<'scope, '_>) {
-        let mut reader = Reader {
-            files: self.paths.iter().map(|_| None).collect(),
-            buffer: None,
-        };
+        let mut files: Vec<_> = self.paths.iter().map(|_| None).collect();
         while let Some(claim) = self.claim(scope) {
-            if let Err(error) = self.carry(claim, &mut reader) {
-                self.state().failed.get_or_insert(error);
+            let carried = self.carry(claim, &mut files, scope);
+            let mut state = self.state();
+            state.free += 1;
+            if let Err(error) = carried {
+                state.failed.get_or_insert(error);
+                self.changed.notify_all();
             }
         }
     }
@@ -142,124 +158,206 @@ impl<'s> Stream<'s> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The next read, once another reader has started where more may read at once.
-    fn claim<'scope>(&'scope self, scope: &'scope Scope<'scope, '_>) -> Option<Claim<'s>> {
+    /// The next read, once another may be made and there is a buffer for it.
+    fn claim<'scope>(&'scope self, scope: &'scope Scope<'scope, '_>) -> Option<Claim<'s, 'scope>> {
         let mut state = self.state();
-        if state.failed.is_some() {
-            return None;
-        }
-        let claim = state.claim()?;
-        if state.started < state.readers && state.cursor.left() > 0 {
-            let reader = thread::Builder::new().name("weights reader".to_owned());
-            match reader.spawn_scoped(scope, || self.read(scope)) {
-                Ok(_) => state.started += 1,
-                // Those that run read on.
-                Err(_) => state.readers = state.started,
+        loop {
+            if state.failed.is_some() || state.cursor.left() == 0 {
+                return None;
             }
+            if let Some((chunk, buffer)) = state.next() {
+                state.free -= 1;
+                state.reading += 1;
+                state.cursor.take(&chunk);
+                let places = (chunk.parts.iter())
+                    .map(|part| state.places[part.piece].next(part.len))
+                    .collect();
+                if state.cursor.left() == 0 {
+                    self.changed.notify_all();
+                }
+                self.enlist(&mut state, scope);
+                return Some(Claim {
+                    chunk,
+                    places,
+                    buffer: Lent(self, buffer),
+                    reading: Reading(self),
+                });
+            }
+            state = (self.changed.wait(state)).unwrap_or_else(PoisonError::into_inner);
         }
-        Some(claim)
     }
 
-    /// Reads the bytes of `claim` and brings them to their places.
-    fn carry(&self, claim: Claim<'_>, reader: &mut Reader) -> Result<(), ReadError> {
+    /// Starts another thread where one more read may be made and no thread is free to make it.
+    fn enlist<'scope>(&'scope self, state: &mut State<'s>, scope: &'scope Scope<'scope, '_>) {
+        if state.free == 0 && state.cursor.left() > 0 && state.may_read() {
+            let thread = thread::Builder::new().name("weights reader".to_owned());
+            // Without it, those there are read on.
+            if (thread.spawn_scoped(scope, || self.read(scope))).is_ok() {
+                state.free += 1;
+            }
+        }
+    }
+
+    /// Makes the read of `claim` and brings its bytes to their places.
+    fn carry<'scope>(
+        &'scope self,
+        claim: Claim<'s, 'scope>,
+        files: &mut [Option<File>],
+        scope: &'scope Scope<'scope, '_>,
+    ) -> Result<(), ReadError> {
         let Claim {
             chunk,
             places,
-            room,
+            mut buffer,
+            reading,
         } = claim;
         let path = self.paths[chunk.file];
         let failed = |source| ReadError::File {
             path: path.to_owned(),
             source,
         };
-        let Reader { files, buffer } = reader;
+        let buffer = buffer.bytes()?;
+        let skip = buffer.as_ptr().align_offset(self.align);
+        let buffer = &mut buffer[skip..skip + chunk.len];
+        let started = Instant::now();
         let file = match &mut files[chunk.file] {
             Some(file) => file,
             empty => empty.insert(unbuffered(path).map_err(failed)?),
         };
-        let buffer = Buffer::of(buffer, room + self.align, self.pinning)?.bytes()?;
-        let skip = buffer.as_ptr().align_offset(self.align);
-        let buffer = &mut buffer[skip..skip + chunk.len];
         let read = read_at(file, buffer, chunk.at).map_err(failed)?;
-        let bytes = &buffer[..read];
+        let took = Took {
+            len: chunk.len,
+            brought: chunk.bytes(),
+            read: started.elapsed().as_secs_f64(),
+        };
+        let now = self.since.elapsed().as_secs_f64();
+        self.state().pace.learn(took, now);
+        drop(reading);
+        self.enlist(&mut self.state(), scope);
+        self.bring(&chunk, places, &buffer[..read])
+            .unwrap_or_else(|| Err(failed(io::ErrorKind::UnexpectedEof.into())))
+    }
+
+    /// Brings the parts of `chunk`, read into `bytes`, to their `places`; `None` when the file
+    /// ended before one of them.
+    fn bring(
+        &self,
+        chunk: &Chunk,
+        places: Vec<Place<'_>>,
+        bytes: &[u8],
+    ) -> Option<Result<(), ReadError>> {
         let (mut copying, mut copies) = (Copying::default(), Vec::new());
         let (mut in_memory, mut on_gpus) = (0, 0);
         for (part, place) in chunk.parts.iter().zip(places) {
-            let bytes = bytes.get(part.from..part.from + part.len);
-            let bytes = bytes.ok_or_else(|| failed(io::ErrorKind::UnexpectedEof.into()))?;
+            let bytes = bytes.get(part.from..part.from + part.len)?;
             match place {
                 Place::Memory(to) => {
                     copies.push((to, bytes));
                     in_memory += part.len;
                 }
                 Place::Gpu(gpu, copy) => {
-                    (copying.queue(gpu, copy, bytes, part.at)).map_err(ReadError::Gpu)?;
+                    if let Err(error) = copying.queue(gpu, copy, bytes, part.at) {
+                        return Some(Err(ReadError::Gpu(error)));
+                    }
                     on_gpus += part.len;
                 }
             }
         }
         crew().copy(copies);
         self.progress.in_memory(Bytes(in_memory));
-        copying.finish().map_err(ReadError::Gpu)?;
-        self.progress.on_gpus(Bytes(on_gpus));
-        Ok(())
+        let done = copying.finish().map_err(ReadError::Gpu);
+        if done.is_ok() {
+            self.progress.on_gpus(Bytes(on_gpus));
+        }
+        Some(done)
     }
 }
 
-impl<'s> State<'s> {
-    /// The next read and the places of its parts.
-    fn claim(&mut self) -> Option<Claim<'s>> {
-        let left = self.cursor.left();
-        let chunk = self.cursor.next(self.sizes)?;
-        let places = (chunk.parts.iter())
-            .map(|part| self.places[part.piece].next(part.len))
-            .collect();
-        Some(Claim {
-            room: chunk.len.max(left.min(self.sizes.chunk)),
-            chunk,
-            places,
+impl State<'_> {
+    /// Whether one more read may be made: fewer are than suit the disk, and a buffer is there or
+    /// may be.
+    fn may_read(&self) -> bool {
+        let more = self.held == 0 || self.held + self.pace.chunk() <= self.pace.most();
+        self.reading < self.pace.readers() && (more || !self.idle.is_empty())
+    }
+
+    /// The next read and a buffer for it, if it may be made now.
+    fn next(&mut self) -> Option<(Chunk, Buffer)> {
+        if !self.may_read() {
+            return None;
+        }
+        let chunk = self.cursor.next(self.pace.next())?;
+        // As long as the reads to come.
+        let len = chunk.len.max(self.cursor.left().min(self.pace.chunk()));
+        // Those too short by now make room for longer ones.
+        self.held -= (self.idle.extract_if(.., |buffer| buffer.len < len))
+            .map(|buffer| buffer.len)
+            .sum::<usize>();
+        if let Some(buffer) = self.idle.pop() {
+            return Some((chunk, buffer));
+        }
+        let fits = self.held == 0 || self.held + len <= self.pace.most();
+        fits.then(|| {
+            self.held += len;
+            (chunk, Buffer { len, memory: None })
         })
     }
 }
 
-/// What a reader keeps between its reads.
-struct Reader {
-    files: Vec<Option<File>>,
-    buffer: Option<Buffer>,
+/// A read being made, until dropped.
+struct Reading<'s, 'a>(&'a Stream<'s>);
+
+impl Drop for Reading<'_, '_> {
+    fn drop(&mut self) {
+        self.0.state().reading -= 1;
+        self.0.changed.notify_all();
+    }
+}
+
+/// A buffer lent for a read, given back when dropped.
+struct Lent<'s, 'a>(&'a Stream<'s>, Buffer);
+
+impl Lent<'_, '_> {
+    /// Its bytes, and as many more as aligning them takes.
+    fn bytes(&mut self) -> Result<&mut [u8], ReadError> {
+        let Self(Stream { align, pinning, .. }, buffer) = self;
+        let memory = match &mut buffer.memory {
+            Some(memory) => memory,
+            empty => empty.insert(Memory::new(buffer.len + align, *pinning)?),
+        };
+        match memory {
+            Memory::Pinned(pinned) => pinned.bytes().map_err(ReadError::Gpu),
+            Memory::Plain(memory) => Ok(memory),
+        }
+    }
+}
+
+impl Drop for Lent<'_, '_> {
+    fn drop(&mut self) {
+        self.0.state().idle.push(mem::take(&mut self.1));
+        self.0.changed.notify_all();
+    }
+}
+
+/// Room for a read of `len` bytes, its memory taken at its first.
+#[derive(Default)]
+struct Buffer {
+    len: usize,
+    memory: Option<Memory>,
 }
 
 /// Memory the files are read into: pinned when the plan has GPUs, which copy straight out of it.
-enum Buffer {
+enum Memory {
     Pinned(Pinned),
     Plain(MmapMut),
 }
 
-impl Buffer {
-    /// `held`, or one in its place when it holds less than `len` bytes: pinned with `gpu`'s driver
-    /// when there is one.
-    fn of<'b>(
-        held: &'b mut Option<Self>,
-        len: usize,
-        gpu: Option<&Gpu>,
-    ) -> Result<&'b mut Self, ReadError> {
-        let fits = held.as_mut().map(Self::bytes).transpose()?;
-        if fits.is_none_or(|bytes| bytes.len() < len) {
-            // The memory of the one before is free for this.
-            *held = None;
-        }
-        match held {
-            Some(buffer) => Ok(buffer),
-            empty => Ok(empty.insert(match gpu {
-                Some(gpu) => Self::Pinned(gpu.pinned(len).map_err(ReadError::Gpu)?),
-                None => Self::Plain(MmapMut::map_anon(len).map_err(ReadError::Memory)?),
-            })),
-        }
-    }
-
-    fn bytes(&mut self) -> Result<&mut [u8], ReadError> {
-        match self {
-            Self::Pinned(pinned) => pinned.bytes().map_err(ReadError::Gpu),
-            Self::Plain(memory) => Ok(memory),
+impl Memory {
+    /// `len` bytes, pinned with `gpu`'s driver when there is one.
+    fn new(len: usize, gpu: Option<&Gpu>) -> Result<Self, ReadError> {
+        match gpu {
+            Some(gpu) => gpu.pinned(len).map(Self::Pinned).map_err(ReadError::Gpu),
+            None => (MmapMut::map_anon(len).map(Self::Plain)).map_err(ReadError::Memory),
         }
     }
 }

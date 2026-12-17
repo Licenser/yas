@@ -21,10 +21,10 @@ pub struct Sizes {
 }
 
 impl Sizes {
-    /// The sizes a model loads with.
-    pub const LOAD: Self = Self {
-        chunk: 128 << 20,
-        gap: 16 << 20,
+    /// The sizes a load starts with, long enough that a disk answers about as fast as it can.
+    pub const FIRST: Self = Self {
+        chunk: 4 << 20,
+        gap: 0,
     };
 }
 
@@ -44,6 +44,14 @@ pub struct Part {
     pub at: usize,
     pub from: usize,
     pub len: usize,
+}
+
+impl Chunk {
+    /// The bytes of the pieces it holds.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.parts.iter().map(|part| part.len).sum()
+    }
 }
 
 /// How far the pieces have been read: one pass through each file, every piece front to back.
@@ -83,11 +91,12 @@ impl Cursor {
     }
 
     /// The next read, in `sizes`, from the first byte yet to read on; `None` once all are read.
+    /// [`Cursor::take`] goes on after it.
     ///
     /// # Panics
     ///
     /// When `sizes.chunk` is not a whole multiple of the reads' alignment.
-    pub fn next(&mut self, sizes: Sizes) -> Option<Chunk> {
+    pub fn next(&self, sizes: Sizes) -> Option<Chunk> {
         let file = self.pieces[*self.order.get(self.first)?].from.file;
         let most = sizes.chunk as u64;
         assert!(most > 0 && most.is_multiple_of(self.align), "aligned reads");
@@ -106,17 +115,31 @@ impl Cursor {
             reached += 1;
         }
         let stop = stop.next_multiple_of(self.align);
-        let parts: Vec<Part> = (self.order[self.first..reached].iter())
+        let parts = (self.order[self.first..reached].iter())
             .filter_map(|&piece| self.part(piece, start, stop))
             .collect();
-        self.left -= parts.iter().map(|part| part.len).sum::<usize>();
-        self.pass(file, stop);
         Some(Chunk {
             file,
             at: start,
             len: length(stop - start),
             parts,
         })
+    }
+
+    /// Goes on after `chunk`, the next read: to the first piece it leaves bytes of.
+    pub fn take(&mut self, chunk: &Chunk) {
+        self.left -= chunk.bytes();
+        self.at = chunk.at + chunk.len as u64;
+        while let Some(&piece) = self.order.get(self.first) {
+            if self.pieces[piece].from.file != chunk.file {
+                self.at = 0;
+                return;
+            }
+            if self.end(piece) > self.at {
+                return;
+            }
+            self.first += 1;
+        }
     }
 
     /// Where in its file `piece` ends.
@@ -134,21 +157,6 @@ impl Cursor {
             from: length(first - start),
             len: length(last - first),
         })
-    }
-
-    /// Goes on to the first piece that `file`, read up to `stop`, leaves bytes of.
-    fn pass(&mut self, file: usize, stop: u64) {
-        self.at = stop;
-        while let Some(&piece) = self.order.get(self.first) {
-            if self.pieces[piece].from.file != file {
-                self.at = 0;
-                return;
-            }
-            if self.end(piece) > stop {
-                return;
-            }
-            self.first += 1;
-        }
     }
 }
 
