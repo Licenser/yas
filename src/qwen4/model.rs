@@ -20,7 +20,7 @@ use crate::qwen4::kernels::{
     HeadsIn, Kernels, Mask, MoeParts, PERSIST_TOKENS, Picks, Prepare, Route, RoutedRead,
 };
 use crate::qwen4::moe::{FEW, Held, Moe, Output, Picked, Routed};
-use crate::rows::Likeliest;
+use crate::rows::{Likeliest, Match, Ngrams};
 use crate::settings;
 use crate::stats;
 use crate::tensors::{TensorError, Tensors};
@@ -2145,15 +2145,21 @@ impl<'a> Model<'a> {
         let rows = self.rows_for(&looked_up, &[&self.ple.key, &self.ple.value])?;
         let keys = (self.ple.key).apply_on_gpu(gpu, with_rows(&looked_up, rows.as_deref()))?;
         let values = (self.ple.value).apply_on_gpu(gpu, with_rows(&looked_up, rows.as_deref()))?;
-        let norms = self.ple.norms.each_ref().map(|n| &**n);
-        let copies = self.config.hyper.copies;
+        let [key, stream, conv] = self.ple.norms.each_ref().map(|n| &**n);
+        let (copies, eps) = (self.config.hyper.copies, self.config.norm_eps);
+        let ngrams = Ngrams {
+            keys: keys.slice(..),
+            key_stride: self.ple.key.rows(),
+            values: values.slice(..),
+            value_stride: self.ple.value.rows(),
+        };
         let history = sequence
             .history
             .as_mut()
             .expect("a sequence readied by its pass");
+        let by = Match::Normed { key, stream };
         let [gated, normed] =
-            self.kernels
-                .ple_gate(&keys, streams, &values, norms, copies, self.config.norm_eps)?;
+            (self.kernels.rows).gated_ngrams(&ngrams, by, streams, conv, copies, eps)?;
         self.kernels.ple_conv(
             streams,
             &gated,

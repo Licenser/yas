@@ -1502,59 +1502,6 @@ impl<'g> Kernels<'g> {
         })
     }
 
-    /// The per-layer embedding's gated values on each of a token's streams, and those normed for
-    /// its convolution: `[gated, normed]`, each as wide as `streams`.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Driver`] when the GPU cannot do the work.
-    ///
-    /// # Panics
-    ///
-    /// When the keys, streams and values are not rows of the same tokens.
-    #[allow(clippy::too_many_arguments)]
-    pub fn ple_gate(
-        &self,
-        keys: &CudaSlice<f32>,
-        streams: &CudaSlice<f32>,
-        values: &CudaSlice<f32>,
-        norms: [&CudaSlice<f32>; 3],
-        copies: usize,
-        eps: f32,
-    ) -> Result<[Buffer<f32>; 2], GpuError> {
-        let dim = norms[0].len() / copies;
-        let tokens = streams.len() / (copies * dim);
-        assert!(
-            keys.len() == streams.len() && values.len() == tokens * dim,
-            "rows a token"
-        );
-        // SAFETY: the kernel writes every value of both.
-        let (mut gated, mut normed) = unsafe {
-            (
-                self.gpu.unwritten::<f32>(streams.len())?,
-                self.gpu.unwritten::<f32>(streams.len())?,
-            )
-        };
-        let [width, copies_] = [dim, copies].map(int);
-        let mut launch = self.gpu.launcher(&self.functions.ple_gate);
-        launch.arg(keys).arg(streams).arg(values);
-        for norm in norms {
-            launch.arg(norm);
-        }
-        launch
-            .arg(&mut gated)
-            .arg(&mut normed)
-            .arg(&width)
-            .arg(&copies_)
-            .arg(&eps);
-        self.gpu.timed(c"ple_gate", 0, || {
-            // SAFETY: a block reads one stream of one token and writes its rows.
-            unsafe { launch.launch(blocks((copies, tokens))) }?;
-            Ok(())
-        })?;
-        Ok([gated, normed])
-    }
-
     /// Adds to `streams` the gated values and the silu of the causal convolution over the normed
     /// rows, `taps` of them `dilation` apart, the earliest from `history`.
     ///

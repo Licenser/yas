@@ -6,7 +6,7 @@ use crate::deepseek41::fixture::assert_close;
 use crate::gguf::GgmlType;
 use crate::gpu::{Buffer, Gpu, GpuMatrix, Tokens, int8_row_bytes};
 use crate::matrix::Matrix;
-use crate::rows::Score;
+use crate::rows::{Match, Ngrams, Score};
 use cudarc::driver::CudaSlice;
 use half::f16;
 use proptest::prelude::*;
@@ -986,16 +986,18 @@ fn the_per_layer_embedding_adds_as_on_the_host_across_chunks() {
         let mut chunk = GPU.upload(&streams[from * width..to * width]).unwrap();
         let chunk_keys = GPU.upload(&keys[from * width..to * width]).unwrap();
         let chunk_values = GPU.upload(&ple_values[from * dim..to * dim]).unwrap();
-        let [gated, normed] = KERNELS
-            .ple_gate(
-                &chunk_keys,
-                &chunk,
-                &chunk_values,
-                norms_on.each_ref().map(|n| &**n),
-                copies,
-                1e-6,
-            )
-            .unwrap();
+        let [key, stream, conv_norm] = norms_on.each_ref().map(|n| &**n);
+        let ngrams = Ngrams {
+            keys: chunk_keys.slice(..),
+            key_stride: width,
+            values: chunk_values.slice(..),
+            value_stride: dim,
+        };
+        let by = Match::Normed { key, stream };
+        let gated = KERNELS
+            .rows
+            .gated_ngrams(&ngrams, by, &chunk, conv_norm, copies, 1e-6);
+        let [gated, normed] = gated.unwrap();
         KERNELS
             .ple_conv(
                 &mut chunk,

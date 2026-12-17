@@ -5,15 +5,14 @@
 mod tests;
 
 use crate::deepseek41::config::Config;
-use crate::deepseek41::kernels::{COPIES, Kernels};
 use crate::gpu::{Buffer, GpuError};
 use crate::lookup::{self, Lookup};
 use crate::matrix::Matrix;
 use crate::ngram::Hashes;
 use crate::ops::{mean_square, sigmoid};
-use crate::rows::THREADS;
+use crate::rows::{Match, Ngrams, RowKernels};
 use crate::weights::Weights;
-use cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg};
+use cudarc::driver::CudaSlice;
 use std::sync::OnceLock;
 
 /// The smallest magnitude the gate's signed square root takes, as the reference trains with.
@@ -143,17 +142,15 @@ impl<'a> Engram<'a> {
     ///
     /// # Panics
     ///
-    /// When the streams have other than [`COPIES`] copies, or `streams` is not a stream for each
-    /// token of `hashes`.
+    /// When `streams` is not a stream of each copy for each token of `hashes`.
     pub fn apply_on_gpu(
         &self,
-        kernels: &Kernels,
+        kernels: &RowKernels,
         hashes: &Hashes,
         looked_up: &CudaSlice<f32>,
         streams: &mut CudaSlice<f32>,
     ) -> Result<(), GpuError> {
         let gpu = kernels.gpu;
-        assert_eq!(self.copies, COPIES, "the kernels' copies");
         assert_eq!(
             streams.len(),
             hashes.tokens() * self.weight.len(),
@@ -162,32 +159,15 @@ impl<'a> Engram<'a> {
         let keys_and_values = self.kv.apply_on_gpu(gpu, looked_up)?;
         let weight = (self.weight_on_gpu)
             .get_or_init(|| gpu.upload(&self.weight).expect("the GPU holds the weight"));
-        let dim = self.weight.len() / self.copies;
-        let n = i32::try_from(dim).expect("rows fit in i32");
-        let config = LaunchConfig {
-            grid_dim: (
-                u32::try_from(COPIES).expect("copies fit in u32"),
-                u32::try_from(hashes.tokens()).expect("tokens fit in u32"),
-                1,
-            ),
-            block_dim: (THREADS, 1, 1),
-            shared_mem_bytes: 0,
+        let ngrams = Ngrams {
+            keys: keys_and_values.slice(..),
+            key_stride: self.kv.rows(),
+            values: keys_and_values.slice(self.weight.len()..),
+            value_stride: self.kv.rows(),
         };
-        let mut launch = gpu.launcher(&kernels.functions.engram_gate);
-        launch
-            .arg(streams)
-            .arg(&keys_and_values)
-            .arg(weight)
-            .arg(&n)
-            .arg(&self.norm_eps)
-            .arg(&self.scale);
-        gpu.timed(c"engram_gate", 0, || {
-            // SAFETY: for each copy of each of `hashes.tokens` tokens the kernel reads and writes
-            // `dim` floats of its stream, and reads its key, the token's value and `dim` floats of
-            // `weight`, all of which the buffers hold.
-            unsafe { launch.launch(config) }?;
-            Ok(())
-        })
+        let scale = self.scale;
+        let by = Match::Weighed { weight, scale };
+        kernels.add_ngrams(&ngrams, by, streams, self.copies, self.norm_eps)
     }
 }
 

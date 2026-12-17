@@ -106,6 +106,7 @@ group! {
         add,
         likeliest,
         likeliest_shares,
+        ngram_gate,
     }
 }
 
@@ -133,7 +134,6 @@ group! {
         hyper_post_parts,
         hyper_finish,
         hyper_mix,
-        engram_gate,
         rope_rows,
         fp8_rows,
         finish_keys,
@@ -177,7 +177,6 @@ group! {
         attend_groups,
         merge_groups,
         add_gated,
-        ple_gate,
         ple_conv,
         ple_history,
         next_rows,

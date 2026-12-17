@@ -2331,7 +2331,7 @@ impl<'a> Model<'a> {
                 probes::engram_start(block.layer, tokens.len());
                 last.add(kernels, &mut streams, attention_norm, eps)?;
                 let hashes = hashes.expect("a model with an engram hashes");
-                engram.apply_on_gpu(kernels, hashes, &*looked_up.take(i)?, &mut streams)?;
+                engram.apply_on_gpu(&kernels.rows, hashes, &*looked_up.take(i)?, &mut streams)?;
                 probes::engram_done(block.layer);
             }
             if let Some(tap) = tap {

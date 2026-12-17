@@ -1,9 +1,9 @@
 use crate::deepseek41::config::Config;
 use crate::deepseek41::fixture::{Reference, assert_close, onto};
-use crate::deepseek41::kernels::Kernels;
 use crate::deepseek41::load::Loader;
 use crate::gpu::{Gpu, Lane};
 use crate::ngram::{Lookback, NgramHash};
+use crate::rows::RowKernels;
 use crate::tokens::TokenId;
 use crate::weights::read_in;
 use proptest::prelude::*;
@@ -91,7 +91,7 @@ fn lookups_match_the_reference() {
 #[test]
 fn lookups_on_the_gpu_match_the_reference() {
     let gpu = Gpu::new(Gpu::roomiest().unwrap()).unwrap();
-    let kernels = Kernels::new(&gpu).unwrap();
+    let kernels = RowKernels::new(&gpu).unwrap();
     let tiny = Reference::open("tiny.gguf");
     let config = tiny.config();
     let ngrams = ngram_hash(&tiny, &config);

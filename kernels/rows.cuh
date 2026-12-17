@@ -221,3 +221,55 @@ extern "C" __global__ void __launch_bounds__(256) likeliest_shares(const float* 
         shares[static_cast<size_t>(blockIdx.y) * gridDim.x + blockIdx.x] = sum;
     }
 }
+
+// Block (stream, token): the gate of an n-gram embedding on one of a token's `copies` streams, `dim` values each, from
+// how far the stream's key, rows of `key_stride` floats a token, matches it, both scaled to a root mean square of one.
+// Where `key_weight` is null, `weight` weighs each product and `scale` the sum; else the two norm the stream and its key
+// and the sum is over the root of `dim`. Adds the token's row of `values`, `value_stride` floats apart, times the gate
+// to the stream, or where `gated` is given writes it there, and that normed by `norm` to `normed`.
+extern "C" __global__ void ngram_gate(const float* __restrict__ keys, int key_stride, const float* __restrict__ values,
+                                      int value_stride, float* __restrict__ streams, const float* __restrict__ weight,
+                                      const float* __restrict__ key_weight, float scale,
+                                      const float* __restrict__ norm, float* __restrict__ gated,
+                                      float* __restrict__ normed, int dim, int copies, float eps) {
+    const size_t copy = blockIdx.x, token = blockIdx.y;
+    const size_t row = (token * copies + copy) * dim;
+    const float* key = keys + token * key_stride + copy * dim;
+    const float* value = values + token * value_stride;
+    const float* stream = streams + row;
+    const float* w = weight + copy * dim;
+    const float* kw = key_weight == nullptr ? nullptr : key_weight + copy * dim;
+    float stream_squares = 0.0f, key_squares = 0.0f, value_squares = 0.0f, matched = 0.0f;
+    for (int j = threadIdx.x; j < dim; j += blockDim.x) {
+        const float s = stream[j], k = key[j];
+        stream_squares += s * s;
+        key_squares += k * k;
+        if (kw == nullptr) {
+            matched += s * w[j] * k;
+        } else {
+            matched += k * kw[j] * s * w[j];
+        }
+        if (gated != nullptr) {
+            value_squares += value[j] * value[j];
+        }
+    }
+    stream_squares = block_sum(stream_squares);
+    key_squares = block_sum(key_squares);
+    matched = block_sum(matched);
+    const float by_stream = rsqrtf(stream_squares / dim + eps), by_key = rsqrtf(key_squares / dim + eps);
+    const float similarity =
+        kw == nullptr ? matched * by_stream * by_key * scale : matched * by_key * by_stream / sqrtf(dim);
+    const float gate = sigmoid(copysignf(sqrtf(fmaxf(fabsf(similarity), 1e-6f)), similarity));
+    if (gated == nullptr) {
+        for (int j = threadIdx.x; j < dim; j += blockDim.x) {
+            streams[row + j] += gate * value[j];
+        }
+        return;
+    }
+    const float factor = rsqrtf(gate * gate * block_sum(value_squares) / dim + eps);
+    for (int j = threadIdx.x; j < dim; j += blockDim.x) {
+        const float g = value[j] * gate;
+        gated[row + j] = g;
+        normed[row + j] = g * factor * norm[copy * dim + j];
+    }
+}

@@ -1,14 +1,16 @@
-use super::{RowKernels, Score};
+use super::{Match, Ngrams, RowKernels, Score};
 use crate::deepseek41::fixture::assert_close;
 use crate::experts::activate;
 use crate::gpu::{Architecture, Gpu, int8_row_bytes};
-use crate::ops::rms_norm;
+use crate::ops::{rms_norm, sigmoid};
 use crate::sampler::greedy;
 use crate::tokens::TokenId;
 use proptest::collection::vec;
 use proptest::option;
 use proptest::prelude::*;
 use proptest::sample::{select, subsequence};
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
 use std::sync::{Arc, LazyLock};
 
 /// The roomiest GPU of each architecture the machine has, shared by the tests of this process: the
@@ -400,5 +402,70 @@ proptest! {
             let off = (got.chance - chance).abs();
             prop_assert!(off <= 1e-4 * chance.max(1e-3), "{} against {chance}", got.chance);
         }
+    }
+
+    /// Each stream takes its token's value as far as it matches its key, as on the host, whichever
+    /// way the two are weighed and however the keys and values lie; apart, the gated values come
+    /// with those normed for what reads them.
+    #[test]
+    fn streams_take_their_ngrams_value_as_far_as_they_match(
+        architecture in architecture(),
+        (tokens, copies, dim) in (1_usize..6, 1_usize..5, select(vec![1_usize, 31, 256, 700])),
+        (key_gap, value_gap) in (0_usize..40, 0_usize..40),
+        normed in any::<bool>(),
+        seed in any::<u64>(),
+    ) {
+        let kernels = kernels_of(architecture);
+        let gpu = kernels.gpu;
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut drawn = |n: usize| -> Vec<f32> {
+            (0..n).map(|_| rng.random_range(-2.0..2.0)).collect()
+        };
+        let width = copies * dim;
+        let (key_stride, value_stride) = (width + key_gap, dim + value_gap);
+        let (keys, values) = (drawn(tokens * key_stride), drawn(tokens * value_stride));
+        let (streams, norm) = (drawn(tokens * width), drawn(width));
+        let (weight, key_weight, scale) = (drawn(width), drawn(width), 0.125);
+        let (mut added, mut gated, mut scaled) = (streams.clone(), Vec::new(), Vec::new());
+        for (i, stream) in added.chunks_exact_mut(dim).enumerate() {
+            let (token, at) = (i / copies, i % copies * dim);
+            let key = &keys[token * key_stride + at..][..dim];
+            let by = |x: &[f32], weight: &[f32]| {
+                let mut out = vec![0.0; dim];
+                rms_norm(x, weight, 1e-6, &mut out);
+                out
+            };
+            let ones = vec![1.0; dim];
+            let key = by(key, if normed { &key_weight[at..][..dim] } else { &ones });
+            let matched: f32 = by(stream, &weight[at..][..dim]).iter().zip(&key).map(|(s, k)| s * k).sum();
+            let root = f32::from(u16::try_from(dim).unwrap()).sqrt();
+            let similarity = matched * if normed { root.recip() } else { scale };
+            let gate = sigmoid(similarity.abs().max(1e-6).sqrt().copysign(similarity));
+            let value: Vec<f32> = values[token * value_stride..][..dim].iter().map(|v| v * gate).collect();
+            stream.iter_mut().zip(&value).for_each(|(x, v)| *x += v);
+            scaled.extend(by(&value, &norm[at..][..dim]));
+            gated.extend(value);
+        }
+        let up = |values: &[f32]| gpu.upload(values).unwrap();
+        let (keys, values, mut on_gpu) = (up(&keys), up(&values), up(&streams));
+        let (weight, key_weight) = (up(&weight), up(&key_weight));
+        let ngrams = Ngrams {
+            keys: keys.slice(..),
+            key_stride,
+            values: values.slice(..),
+            value_stride,
+        };
+        let by = if normed {
+            Match::Normed { key: &key_weight, stream: &weight }
+        } else {
+            Match::Weighed { weight: &weight, scale }
+        };
+        let apart = kernels.gated_ngrams(&ngrams, by, &on_gpu, &up(&norm), copies, 1e-6).unwrap();
+        kernels.add_ngrams(&ngrams, by, &mut on_gpu, copies, 1e-6).unwrap();
+        // The gate's square root magnifies rounding where a stream barely matches its key.
+        let [got_gated, got_scaled] = apart.map(|values| gpu.download(&values).unwrap());
+        assert_close(&got_gated, &gated, 2e-3, "gated");
+        assert_close(&got_scaled, &scaled, 2e-3, "scaled");
+        assert_close(&gpu.download(&on_gpu).unwrap(), &added, 2e-3, "added");
     }
 }

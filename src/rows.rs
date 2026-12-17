@@ -1,8 +1,11 @@
 //! Kernels over rows of floats that any model runs: norms, gathers and sums of rows, and the
 //! routing and activation of experts.
 
+mod ngram;
 #[cfg(test)]
 mod tests;
+
+pub use ngram::{Match, Ngrams};
 
 use crate::backend::Rows;
 use crate::gpu::{Buffer, Download, Gpu, GpuError, INT8_GROUP, TokenFloats, int8_row_bytes};

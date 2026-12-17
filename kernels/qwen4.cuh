@@ -1200,42 +1200,6 @@ extern "C" __global__ void add_gated(float* __restrict__ out, const float* __res
     }
 }
 
-// Block (stream, token): the gate of a per-layer embedding on one of a token's `copies` streams, from how far its
-// normed key matches the normed stream; writes the stream's gated value, the token's `value` times the gate, into
-// `gated`, and that normed by `norm_conv` into `normed`. Each norm is over the stream's `dim` values.
-extern "C" __global__ void ple_gate(const float* __restrict__ keys, const float* __restrict__ streams,
-                                    const float* __restrict__ values, const float* __restrict__ norm_key,
-                                    const float* __restrict__ norm_query, const float* __restrict__ norm_conv,
-                                    float* __restrict__ gated, float* __restrict__ normed, int dim, int copies,
-                                    float eps) {
-    const int copy = blockIdx.x, token = blockIdx.y;
-    const size_t row = (static_cast<size_t>(token) * copies + copy) * dim;
-    const float* value = values + static_cast<size_t>(token) * dim;
-    const float* nk = norm_key + copy * dim;
-    const float* nq = norm_query + copy * dim;
-    float key_squares = 0.0f, query_squares = 0.0f, value_squares = 0.0f, dot = 0.0f;
-    for (int j = threadIdx.x; j < dim; j += blockDim.x) {
-        const float k = keys[row + j], q = streams[row + j], v = value[j];
-        key_squares += k * k;
-        query_squares += q * q;
-        value_squares += v * v;
-        dot += k * nk[j] * q * nq[j];
-    }
-    key_squares = block_sum(key_squares);
-    query_squares = block_sum(query_squares);
-    value_squares = block_sum(value_squares);
-    dot = block_sum(dot);
-    const float similarity = dot * rsqrtf(key_squares / dim + eps) * rsqrtf(query_squares / dim + eps) / sqrtf(dim);
-    const float gate = sigmoid(copysignf(sqrtf(fmaxf(fabsf(similarity), 1e-6f)), similarity));
-    const float factor = rsqrtf(gate * gate * value_squares / dim + eps);
-    const float* nc = norm_conv + copy * dim;
-    for (int j = threadIdx.x; j < dim; j += blockDim.x) {
-        const float g = value[j] * gate;
-        gated[row + j] = g;
-        normed[row + j] = g * factor * nc[j];
-    }
-}
-
 // A thread a channel of a token: adds to `streams` the token's `gated` value and the silu of the causal convolution
 // over its `normed` rows and those before, `dilation` rows apart; `history` holds the `taps - 1` times `dilation`
 // rows before the chunk, oldest first, a row of `width` channels each, and `weights` channel c's taps from c * taps on.

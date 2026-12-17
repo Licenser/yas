@@ -279,33 +279,6 @@ extern "C" __global__ void hyper_mix(const float* parts, int count, float* m, co
     }
 }
 
-// Block (copy, token): adds the token's Engram value, the last `n` of its `(COPIES + 1) n` floats
-// in `kv`, to that copy of its streams `x`, gated by how far the copy matches the copy's key.
-extern "C" __global__ void engram_gate(float* x, const float* kv, const float* weight, int n, float eps,
-                                       float scale) {
-    const int copy = blockIdx.x;
-    const size_t token = blockIdx.y;
-    float* stream = x + (token * COPIES + copy) * n;
-    const float* key = kv + token * (COPIES + 1) * n + static_cast<size_t>(copy) * n;
-    const float* w = weight + static_cast<size_t>(copy) * n;
-    float stream_squares = 0.0f, key_squares = 0.0f, matched = 0.0f;
-    for (int j = threadIdx.x; j < n; j += blockDim.x) {
-        const float s = stream[j], k = key[j];
-        stream_squares += s * s;
-        key_squares += k * k;
-        matched += s * w[j] * k;
-    }
-    stream_squares = block_sum(stream_squares);
-    key_squares = block_sum(key_squares);
-    matched = block_sum(matched);
-    const float similarity = matched * rsqrtf(stream_squares / n + eps) * rsqrtf(key_squares / n + eps) * scale;
-    const float gate = sigmoid(copysignf(sqrtf(fmaxf(fabsf(similarity), 1e-6f)), similarity));
-    const float* value = kv + token * (COPIES + 1) * n + static_cast<size_t>(COPIES) * n;
-    for (int j = threadIdx.x; j < n; j += blockDim.x) {
-        stream[j] += gate * value[j];
-    }
-}
-
 // The pair `a`, `b` turned by `cos` and `sin`, back when `direction` is -1, as the host turns it.
 __device__ __forceinline__ float2 turn(float a, float b, float cos, float sin, float direction) {
     sin *= direction;
