@@ -207,6 +207,13 @@ pub fn expert_placed(layer: usize, expert: usize, old_layer: usize, old: usize) 
     probe!(yas, expert_placed, layer, expert, old_layer, old);
 }
 
+/// Expert `expert` of layer `layer` goes to a later GPU, over the copy of expert `old` of layer
+/// `old_layer`.
+#[inline(always)]
+pub fn expert_cached(layer: usize, expert: usize, old_layer: usize, old: usize) {
+    probe!(yas, expert_cached, layer, expert, old_layer, old);
+}
+
 /// Why an expert a pass missed gets no place on the GPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {

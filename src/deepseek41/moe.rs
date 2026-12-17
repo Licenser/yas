@@ -1045,6 +1045,12 @@ impl<'a> Moe<'a> {
         self.homes[id.0].store(home.0, Ordering::Release);
     }
 
+    /// Whether expert `id`'s own weights are on `gpu`.
+    #[must_use]
+    pub fn is_on(&self, gpu: &Gpu, id: ExpertId) -> bool {
+        self.expert(id).is_some_and(|expert| expert.is_on(gpu))
+    }
+
     /// The layer's experts on `gpu`.
     pub fn on(&self, gpu: &Gpu) -> impl Iterator<Item = ExpertId> {
         (self.experts.iter().enumerate())
@@ -1297,6 +1303,38 @@ impl<'a> Moe<'a> {
         let [gate, up, down] = weights;
         let copy = Expert::new(gate, up, down, self.experts[id.0].limit);
         self.cache_mut(gpu, |copies| copies.put(id, copy));
+    }
+
+    /// Keeps `copy`, of expert `id`, on the cache GPU `gpu`.
+    ///
+    /// # Panics
+    ///
+    /// When `gpu` is no cache GPU.
+    pub fn put_cached(&self, gpu: &Gpu, id: ExpertId, copy: Expert<'a>) {
+        self.cache_mut(gpu, |copies| copies.put(id, copy));
+    }
+
+    /// Lets go of the copy of expert `id` on the cache GPU `gpu`.
+    ///
+    /// # Panics
+    ///
+    /// When `gpu` is no cache GPU.
+    pub fn take_cached(&self, gpu: &Gpu, id: ExpertId) -> Option<Expert<'a>> {
+        self.cache_mut(gpu, |copies| copies.take(id))
+    }
+
+    /// The experts the cache GPU `gpu` keeps copies of.
+    #[must_use]
+    pub fn cached(&self, gpu: &Gpu) -> Vec<ExpertId> {
+        let ids = (0..self.experts.len()).map(ExpertId);
+        ids.filter(|&id| self.caches(gpu, id)).collect()
+    }
+
+    /// Whether the cache GPU `gpu` keeps a copy of expert `id`.
+    #[must_use]
+    pub fn caches(&self, gpu: &Gpu, id: ExpertId) -> bool {
+        let here = |cache: &Cache| ptr::eq(cache.kernels.gpu, gpu) && cache.copies.holds(id);
+        self.cache_gpus().iter().any(here)
     }
 
     /// What `change` gives for the copies on the cache GPU `gpu`.

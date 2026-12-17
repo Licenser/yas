@@ -970,7 +970,7 @@ fn a_model_tells_where_a_single_token_runs_each_expert() {
     let now_kept = places().filter(|&(before, _)| *before == Place::Host);
     let now_kept = now_kept.filter(|&(_, after)| *after == Place::Gpu);
     assert!(now_kept.count() > 0, "kept from the host");
-    assert!(places().all(|(before, after)| before == after || *after == Place::Gpu));
+    assert!(places().all(|(before, after)| *before != Place::Gpu || *after == Place::Gpu));
     for (layer, shares) in model.picked().iter().enumerate() {
         let all: f64 = shares.iter().sum();
         assert!((all - 1.0).abs() < 1e-9, "layer {layer} shares {all}");
@@ -1426,6 +1426,43 @@ fn passes_of_a_few_tokens_replace_kept_copies() {
     let then = kept();
     assert_eq!(then.len(), first.len());
     assert_ne!(then, first);
+}
+
+/// The later GPUs' experts change with those the passes pick, each pass gives the reference's
+/// logits, and no expert a GPU took in stays behind on a GPU after it as the hottest.
+#[test]
+fn later_gpus_take_in_the_experts_passes_leave() {
+    let ordinal = Gpu::roomiest().unwrap();
+    let gpus: Vec<Gpu> = (0..3).map(|_| Gpu::new(ordinal).unwrap()).collect();
+    let tiny = Reference::open("tiny.gguf");
+    let config = tiny.config();
+    let experts = config.moe.experts;
+    // So little apart that a few picks make others hotter.
+    let profile = profile_by(&config, |_, e| u32::try_from(1000 - e).unwrap());
+    let pass = TokenCount(u32::try_from(PREFETCH_TOKENS).unwrap());
+    let room = Bytes(experts * 3 * config.dim * config.moe.hidden * 2);
+    let (reading, profile) = (Readers::default().into(), Some(&profile));
+    let limits = gpu_only(room);
+    let model = Model::load_within(tiny.gguf(), config, &gpus, reading, pass, profile, limits);
+    let model = model.unwrap();
+    let on = |gpu: &Gpu| -> Vec<Vec<ExpertId>> {
+        let blocks = model.blocks.iter();
+        blocks.map(|block| block.moe.cached(gpu)).collect()
+    };
+    let first = [on(&gpus[1]), on(&gpus[2])];
+    let count = |on: &[Vec<ExpertId>]| on.iter().map(Vec::len).sum::<usize>();
+    assert!(count(&first[0]) > 0 && count(&first[1]) > 0, "{first:?}");
+    let reference = Reference::open("model.gguf");
+    let (tokens, want) = (tokens(&reference), reference.floats("model.logits"));
+    for chunks in [vec![4; TOKENS / 4], vec![1; TOKENS], vec![4; TOKENS / 4]] {
+        let got = logits(&model, &tokens, &chunks);
+        assert_close(&got, &ends(&want, &chunks), 4e-6, "few tokens a pass");
+    }
+    for (gpu, first) in gpus[1..].iter().zip(&first) {
+        let then = on(gpu);
+        assert_ne!(&then, first, "the experts stayed");
+        assert!(count(&then) <= count(first));
+    }
 }
 
 /// With host memory for all of them, the first GPU's experts stay through long passes and make way
