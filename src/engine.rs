@@ -471,20 +471,7 @@ impl<'d, 'a> Conversation<'d, 'a> {
         let shared = self.shared(prompt);
         self.notice(shared, prompt, form);
         if let Some(to) = self.reach(prompt, shared) {
-            match model.rewind(&mut self.sequence, to) {
-                Ok(Some(mark)) => {
-                    self.read.truncate(mark.0 as usize);
-                    self.marked.retain(|(at, _)| *at <= mark);
-                    if let Some(drafting) = &mut self.drafts {
-                        drafting.rewind(mark);
-                    }
-                }
-                Ok(None) => self.restart(model),
-                Err(err) => {
-                    tracing::warn!("cannot go back in the conversation: {err}");
-                    self.restart(model);
-                }
-            }
+            self.go_back(model, to);
         }
         let read = self.read.len();
         let trailer = (self.trailer).and_then(|trailer| trailer.start(prompt, form));
@@ -497,6 +484,25 @@ impl<'d, 'a> Conversation<'d, 'a> {
         self.last_user = users.last().copied();
         self.several = users.len() > 1;
         (TokenCount(u32::try_from(read).unwrap_or(u32::MAX)), marks)
+    }
+
+    /// Takes the sequence in `model` back to its last mark at or before `to`, or starts a new one
+    /// where it has none.
+    fn go_back(&mut self, model: &Model, to: Position) {
+        match model.rewind(&mut self.sequence, to) {
+            Ok(Some(mark)) => {
+                self.read.truncate(mark.0 as usize);
+                self.marked.retain(|(at, _)| *at <= mark);
+                if let Some(drafting) = &mut self.drafts {
+                    drafting.rewind(mark);
+                }
+            }
+            Ok(None) => self.restart(model),
+            Err(err) => {
+                tracing::warn!("cannot go back in the conversation: {err}");
+                self.restart(model);
+            }
+        }
     }
 
     /// Feeds `tokens` to the sequence in `model` and gives the logits after the last of them, or
