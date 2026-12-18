@@ -11,14 +11,15 @@ mod handles;
 pub mod opencl;
 mod slots;
 mod spread;
+mod values;
 
 use alone::Alone;
-pub use cudarc::driver::{DeviceRepr, LaunchConfig, ValidAsZeroBits};
 pub use graph::Graph;
-pub use handles::{Access, Queue, Slice, View, ViewMut};
+pub use handles::{Access, LaunchConfig, Queue, Slice, View, ViewMut};
 pub(crate) use handles::{Arg, Event, Function, Launch};
 use handles::{Host, Waits};
 pub use slots::Slot;
+pub use values::{DeviceRepr, ValidAsZeroBits};
 
 #[cfg(test)]
 pub(crate) use fixture::{
