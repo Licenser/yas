@@ -1496,7 +1496,8 @@ impl<'a> Held<'_, 'a> {
     }
 
     /// Ends the pass: learns from its last layer, passes the experts each card leaves on to the next,
-    /// and fills the slots of those that moved on to a card before.
+    /// and fills the slots of those that moved on to a card before. Tells a tracer of every card's
+    /// work.
     ///
     /// # Errors
     ///
@@ -1522,6 +1523,9 @@ impl<'a> Held<'_, 'a> {
                 self.state.take_in(card, hottest, MOST_ARRIVING)?;
             }
         }
-        Ok(())
+        self.state
+            .cards
+            .iter()
+            .try_for_each(|card| card.gpu.report())
     }
 }

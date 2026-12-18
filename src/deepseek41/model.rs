@@ -738,7 +738,6 @@ impl<'a> Model<'a> {
         if ahead > 0 {
             held.end()?;
             tapping.download(gpu)?;
-            gpu.report()?;
             return Ok(Read::default());
         }
         probes::head_start();
@@ -748,9 +747,7 @@ impl<'a> Model<'a> {
         let queued = self.head_on_gpu(gpu, &normed)?;
         held.end()?;
         tapping.download(gpu)?;
-        let read = self.read(queued.normed.values()?, queued.logits)?;
-        gpu.report()?;
-        Ok(read)
+        self.read(queued.normed.values()?, queued.logits)
     }
 
     /// Queues the copies of the rows `normed` to the host and, with the head on `gpu`, of their
