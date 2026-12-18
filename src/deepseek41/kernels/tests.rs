@@ -31,12 +31,12 @@ fn kernels_of(architecture: Architecture) -> &'static Kernels<'static> {
         .unwrap()
 }
 
-/// The kernels on the roomiest of [`each_architecture`] that attends on its tensor cores.
-fn kernels_in_tiles() -> &'static Kernels<'static> {
+/// The kernels on the roomiest of [`each_architecture`] that attends on its tensor cores, where one
+/// does.
+fn kernels_in_tiles() -> Option<&'static Kernels<'static>> {
     KERNELS
         .iter()
         .find(|kernels| matches!(kernels.attend_wide, AttendWide::Tiles { .. }))
-        .unwrap()
 }
 
 fn bits(values: &[f32]) -> Vec<u32> {
@@ -490,7 +490,7 @@ proptest! {
     /// rounded outputs are its own outputs rounded to e4m3.
     #[test]
     fn tiles_attend_as_on_the_host(case in tile_cases(), groups in select(vec![1_usize, 2, 8])) {
-        let kernels = kernels_in_tiles();
+        let Some(kernels) = kernels_in_tiles() else { return Ok(()) };
         let got = case.on_gpu(kernels, false, None);
         assert_close(&got, &case.on_host(false), F16_ERROR, "attended");
         prop_assert_eq!(bits(&case.on_gpu_in_groups(kernels, false, groups)), bits(&got));
@@ -508,7 +508,7 @@ proptest! {
         split in select(vec![None, Some(16_usize), Some(32), Some(64)]),
         groups in select(vec![1_usize, 2, 8]),
     ) {
-        let kernels = kernels_in_tiles();
+        let Some(kernels) = kernels_in_tiles() else { return Ok(()) };
         let got = case.on_tiles(kernels, false, 1, split, false);
         assert_close(&got, &case.on_host(false), F16_ERROR, "attended");
         prop_assert_eq!(bits(&case.on_tiles(kernels, false, groups, split, false)), bits(&got));
@@ -526,7 +526,7 @@ proptest! {
         groups in select(vec![1_usize, 8]),
         round in any::<bool>(),
     ) {
-        let kernels = kernels_in_tiles();
+        let Some(kernels) = kernels_in_tiles() else { return Ok(()) };
         let mut want = case.on_tiles(kernels, round, groups, split, false);
         for value in &mut want {
             *value = f16::from_f32(*value).to_f32();

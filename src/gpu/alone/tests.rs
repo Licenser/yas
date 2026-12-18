@@ -1,5 +1,6 @@
 use super::{Alone, SPREAD};
 use crate::gguf::GgmlType;
+use crate::gpu::fixture::some_of;
 use crate::gpu::{Gpu, GpuMatrix, architecture, each_architecture, gpu_of, opened, spreads_all};
 use crate::matrix::Matrix;
 use crate::quant::fixture::drawn;
@@ -46,14 +47,14 @@ proptest! {
     /// that keeps coming.
     #[test]
     fn timing_changes_no_product(
-        gpu in select((0..OWN.len()).filter(|&gpu| spreads_all(&OWN[gpu], &KINDS)).collect::<Vec<_>>()),
+        gpu in some_of((0..OWN.len()).filter(|&gpu| spreads_all(&OWN[gpu], &KINDS)).collect()),
         kind in select(KINDS.to_vec()),
         (count, warps) in (1..4_usize, 1..5_usize),
         cols in select(vec![256_usize, 1024, 2304]),
         tokens in btree_set(2..=8_usize, 1..4),
         seed in any::<u64>(),
     ) {
-        let gpu = &OWN[gpu];
+        let Some(gpu) = gpu.map(|gpu| &OWN[gpu]) else { return Ok(()) };
         let mut rng = StdRng::seed_from_u64(seed);
         let on = matrices(gpu, kind, (count, warps * 8, cols), &mut rng);
         let most = tokens.last().unwrap() * cols;

@@ -116,6 +116,7 @@ proptest! {
         step in 1..4_usize,
         seed in any::<u64>(),
     ) {
+        let Some(architecture) = architecture else { return Ok(()) };
         let gpu = gpu_of(architecture);
         let mut rng = StdRng::seed_from_u64(seed);
         let (kinds, picks): (Vec<_>, Vec<_>) = each.into_iter().unzip();
@@ -154,6 +155,7 @@ proptest! {
         cols in select(vec![256_usize, 1024, 2304, 5120]),
         seed in any::<u64>(),
     ) {
+        let Some(architecture) = architecture else { return Ok(()) };
         let (gpu, tiles) = (gpu_of(architecture), gpu_in_whole_blocks());
         let (kinds, picks): (Vec<_>, Vec<_>) = each.into_iter().unzip();
         let same = |gpu| matrices(gpu, &kinds, (rows, cols), &mut StdRng::seed_from_u64(seed));

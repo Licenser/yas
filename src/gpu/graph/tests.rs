@@ -355,6 +355,7 @@ fn work_beside_starts_and_ends_with_the_other() {
         for first in [true, false] {
             let ((), captured) = gpu
                 .stream
+                .cuda()
                 .captured(|| {
                     if first {
                         zero(before)?;
@@ -401,6 +402,7 @@ fn forks_join_one_at_a_time() {
         let set = |bytes: &[usize]| bytes.iter().copied().collect::<BTreeSet<_>>();
         let ((), captured) = gpu
             .stream
+            .cuda()
             .captured(|| {
                 let first = gpu.fork(|| zero(first))?;
                 zero(main)?;

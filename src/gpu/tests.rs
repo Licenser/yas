@@ -1,10 +1,8 @@
-use super::cuda::{self, pooled};
 use super::{
-    Api, Architecture, Buffer, Bytes, Capability, CopyMemory, Download, FEW_TOKENS, Form, Gpu,
-    GpuError, GpuMatrix, INLINE_FILLED, INLINE_PIECE, LANDING, MATRIX_ALIGN, MOST_MATRICES,
-    Ordinal, Queue, SPAN_ALIGN, STAGE, Slice, Timing, TokenRows, Tokens, architecture,
-    cuda_in_turn, each_architecture, fixture::alone, gpu_of, in_turn, int8_row_bytes, monotonic_ns,
-    own_of_each_cuda_architecture, own_with_stand_ins, retrying,
+    Buffer, Bytes, CopyMemory, Download, FEW_TOKENS, Form, Gpu, GpuError, GpuMatrix, INLINE_FILLED,
+    INLINE_PIECE, LANDING, MATRIX_ALIGN, MOST_MATRICES, SPAN_ALIGN, STAGE, Slice, Timing,
+    TokenRows, Tokens, architecture, each_architecture, gpu_of, in_turn, int8_row_bytes,
+    monotonic_ns, own_with_stand_ins,
 };
 use crate::backend::{Grouped, Levels, Many};
 use crate::deepseek41::fixture::Reference;
@@ -12,18 +10,14 @@ use crate::gguf::GgmlType;
 use crate::matrix::{Matrix, Region};
 use crate::quant::fixture::drawn;
 use crate::quant::{WeightType, int8};
-use cudarc::driver::sys::{self, CUpointer_attribute};
-use cudarc::driver::{CudaContext, CudaEvent, CudaStream, DriverError, result};
 use half::f16;
 use proptest::prelude::*;
 use proptest::sample::select;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
-use std::cell::RefCell;
 use std::collections::BTreeSet;
-use std::ffi::CStr;
 use std::sync::{Arc, LazyLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use std::{ptr, thread};
 
 /// The types that hold floats, and those that hold int8 levels.
@@ -34,14 +28,14 @@ static KINDS: LazyLock<[Vec<GgmlType>; 2]> = LazyLock::new(|| {
 });
 
 /// Pieces that take in all there is to copy.
-const WHOLE: Bytes = Bytes(usize::MAX);
+pub(super) const WHOLE: Bytes = Bytes(usize::MAX);
 
 /// Copies of `matrices` within `spans` into `memory` of `gpu`, queued `piece` bytes at a time.
 ///
 /// # Safety
 ///
 /// As [`Gpu::lay_within`].
-unsafe fn copied_within(
+pub(super) unsafe fn copied_within(
     gpu: &Gpu,
     spans: &[&[u8]],
     matrices: &[Matrix],
@@ -70,30 +64,6 @@ pub(super) fn gpu_in_whole_blocks() -> &'static Gpu {
             )
         })
         .unwrap()
-}
-
-/// Every compute capability gets the kernels that run on it: machine code of its own major version
-/// up to its minor one, or PTX of an older version.
-#[test]
-fn capabilities_get_kernels_that_run_on_them() {
-    let of = |major, minor| Architecture::of(Capability { major, minor }).ok();
-    let runs = [
-        ((7, 5), Architecture::Turing),
-        ((8, 6), Architecture::Ampere),
-        ((8, 7), Architecture::Ampere),
-        ((8, 9), Architecture::Ada),
-        ((9, 0), Architecture::Ampere),
-        ((10, 3), Architecture::Ampere),
-        ((12, 0), Architecture::Blackwell),
-        ((12, 1), Architecture::Blackwell),
-        ((13, 0), Architecture::Ampere),
-    ];
-    for ((major, minor), architecture) in runs {
-        assert_eq!(of(major, minor), Some(architecture), "{major}.{minor}");
-    }
-    for (major, minor) in [(6, 1), (7, 0), (8, 0)] {
-        assert_eq!(of(major, minor), None, "{major}.{minor}");
-    }
 }
 
 /// `x`'s tokens as the GPU's int8 products take them: each 32 values scaled so that the largest
@@ -1457,21 +1427,8 @@ fn uploads_of_many_pieces_come_back_whole() {
     }
 }
 
-/// Memory stays page-locked for CUDA's GPUs while its lock lives, and is let go when it drops.
-#[test]
-fn memory_is_locked_while_its_lock_lives() {
-    for gpu in cuda_in_turn() {
-        let mut bytes = vec![7_u8; 3 * 4096 + 5];
-        assert!(!gpu.is_locked(&bytes));
-        let lock = gpu.lock(&mut bytes).unwrap();
-        assert!(gpu.is_locked(&bytes) && gpu.is_locked(&bytes[4096..]));
-        drop(lock);
-        assert!(!gpu.is_locked(&bytes));
-    }
-}
-
 /// Two BF16 matrices of the same shape, drawn from `seed`.
-fn two_matrices(seed: u64) -> ([u64; 2], [Vec<u8>; 2]) {
+pub(super) fn two_matrices(seed: u64) -> ([u64; 2], [Vec<u8>; 2]) {
     let (rows, cols) = (48, 256);
     let mut rng = StdRng::seed_from_u64(seed);
     let bytes = [(); 2].map(|()| drawn(GgmlType::BF16, rows, cols, &mut rng));
@@ -1619,125 +1576,6 @@ fn spans_are_reported_once() {
     }
 }
 
-/// A stream's wait on the GPU for a word in pinned memory that the hold's drop sets; only a test
-/// run [`alone`] holds a stream, as a driver call that waits for every stream waits for the hold.
-struct Hold {
-    context: Arc<CudaContext>,
-    word: *mut u32,
-    passed: CudaEvent,
-}
-
-impl Drop for Hold {
-    fn drop(&mut self) {
-        // SAFETY: the word stays allocated until the stream is past its wait.
-        unsafe { self.word.write_volatile(1) };
-        self.passed.synchronize().unwrap();
-        self.context.bind_to_thread().unwrap();
-        // SAFETY: `held` allocated the word, which the wait no longer reads.
-        unsafe { result::free_host(self.word.cast()) }.unwrap();
-    }
-}
-
-/// Holds the work queued on `stream` after this until the hold drops, the GPU waiting so that the
-/// driver's threads go on.
-fn held(stream: &CudaStream) -> Hold {
-    let context = stream.context().clone();
-    context.bind_to_thread().unwrap();
-    // SAFETY: the word is set below before the wait can read it.
-    let word = unsafe { result::malloc_host(size_of::<u32>(), sys::CU_MEMHOSTALLOC_DEVICEMAP) };
-    let word = word.unwrap().cast::<u32>();
-    // SAFETY: the word was just allocated, and nothing reads it yet.
-    unsafe { word.write_volatile(0) };
-    let mut on_gpu = 0;
-    // SAFETY: the word is pinned memory mapped for the GPU.
-    unsafe { sys::cuMemHostGetDevicePointer_v2(&raw mut on_gpu, word.cast(), 0) }
-        .result()
-        .unwrap();
-    let at_least = sys::CUstreamWaitValue_flags::CU_STREAM_WAIT_VALUE_GEQ as u32;
-    // SAFETY: the word outlives the wait, as the hold frees it only once the stream is past it.
-    unsafe { sys::cuStreamWaitValue32_v2(stream.cu_stream(), on_gpu, 1, at_least) }
-        .result()
-        .unwrap();
-    let passed = stream.record_event(None).unwrap();
-    Hold {
-        context,
-        word,
-        passed,
-    }
-}
-
-/// Far longer than any test's work takes, so a wait for it ends only where the work hangs.
-const HANG: Duration = Duration::from_secs(20);
-
-/// Whether `done` comes true within [`HANG`].
-fn within_hang(done: impl Fn() -> bool) -> bool {
-    let until = Instant::now() + HANG;
-    while !done() {
-        if Instant::now() > until {
-            return false;
-        }
-        thread::yield_now();
-    }
-    true
-}
-
-/// The names of the spans in two reports on `gpu`, one while the work `running` is held and one once
-/// it is done.
-fn reported_around_a_hold(gpu: &Gpu) -> [Vec<&'static CStr>; 2] {
-    // A stream of its own, so other tests' work waits for none of this.
-    let context = gpu.stream.cuda().stream().context();
-    let stream = Queue::of_cuda(cuda::Queue::of(context.new_stream().unwrap()));
-    let mut buffer = gpu.zeros(1).unwrap();
-    let mut timing = Timing::default();
-    let mut zeroed = || stream.zero(&mut buffer.slice_mut(..));
-    timing.time(&stream, c"done", 4, &mut zeroed).unwrap();
-    stream.synchronize().unwrap();
-    let running = || {
-        let hold = held(stream.cuda().stream());
-        zeroed()?;
-        Ok(hold)
-    };
-    let hold = timing.time(&stream, c"running", 4, running).unwrap();
-    let first = timing.spans().unwrap();
-    drop(hold);
-    stream.synchronize().unwrap();
-    [first, timing.spans().unwrap()].map(|spans| spans.iter().map(|span| span.name).collect())
-}
-
-/// A report takes the work the stream has done and leaves the rest, unfinished, to a later one.
-#[test]
-fn spans_wait_for_a_report_after_their_work() {
-    alone(|| {
-        for gpu in cuda_in_turn() {
-            assert_eq!(reported_around_a_hold(gpu), [[c"done"], [c"running"]]);
-        }
-    });
-}
-
-/// What is free of a GPU's memory is some of all there is, and asking for it leaves the thread
-/// in the CUDA context of another GPU it was in, as its work there counts on.
-#[test]
-fn asking_for_memory_leaves_the_thread_in_its_context() {
-    for gpu in cuda_in_turn() {
-        let memory = gpu.memory().unwrap();
-        let some = Bytes(0) < memory.free && memory.free <= memory.total;
-        assert!(some, "{memory:?}");
-        assert_ne!(gpu.name().unwrap(), "");
-        let count = usize::try_from(result::device::get_count().unwrap()).unwrap();
-        for ordinal in (0..count)
-            .map(Ordinal)
-            .filter(|&ordinal| ordinal != gpu.ordinal())
-        {
-            let working = Gpu::new(ordinal).unwrap();
-            let context = working.stream.cuda().stream().context();
-            context.bind_to_thread().unwrap();
-            gpu.memory().unwrap();
-            let current = result::ctx::get_current().unwrap();
-            assert_eq!(current, Some(context.cu_ctx()), "GPU {ordinal}");
-        }
-    }
-}
-
 /// Memory freed in a single token's pass goes to the next allocation of its size, zeroed when zeros
 /// are asked for.
 #[test]
@@ -1804,27 +1642,6 @@ fn untracked_copies_reach_the_work_that_reads_them() {
         assert!(gpu.tracks(), "synced again");
         assert!(got == values, "the values as filled");
     }
-}
-
-/// Values uploaded ahead reach the work that reads them, and neither they nor the copies queued
-/// after wait for the work before, also once their memory is freed.
-#[test]
-fn values_uploaded_ahead_pass_the_work_before() {
-    let values: Vec<f32> = (0..8).flat_map(|_| 0..=u16::MAX).map(f32::from).collect();
-    alone(|| {
-        for gpu in own_of_each_cuda_architecture() {
-            let hold = held(gpu.stream.cuda().stream());
-            let fill = |to: &mut [f32]| to.copy_from_slice(&values);
-            let ahead = gpu.upload_ahead(values.len(), fill).unwrap();
-            let read = gpu.queue_download(&ahead).unwrap();
-            gpu.copy_filled(4, |to| to.fill(1.0)).unwrap();
-            let copied = gpu.mark_copies().unwrap();
-            let passed = within_hang(|| copied.reached().unwrap());
-            drop(hold);
-            assert!(passed, "the copies waited for the work");
-            assert!(read.values().unwrap() == values, "the values as filled");
-        }
-    });
 }
 
 /// A GPU takes in what another one's downloads brought, few values and many, while its copies are
@@ -1942,142 +1759,9 @@ fn downloads_land_in_the_memory_locked_for_them() {
     }
 }
 
-/// Memory lent to copies goes back to the GPU whole once the matrices copied into it are gone.
-#[test]
-fn lent_memory_goes_back_whole() {
-    for gpu in cuda_in_turn() {
-        let Api::Cuda(cuda::Device { lent, .. }) = &gpu.api else {
-            unreachable!("a CUDA GPU");
-        };
-        let (dims, [bytes, _]) = two_matrices(13);
-        let matrix = Matrix::new(GgmlType::BF16, &dims, &bytes).unwrap();
-        let mut memory = CopyMemory::lent(gpu, Bytes::mib(8)).unwrap();
-        let [all, unused] = pooled(lent.0).unwrap();
-        assert!(all - unused >= 8 << 20, "the memory is in use");
-        // SAFETY: `bytes` outlives the copy.
-        let copies = unsafe { copied_within(gpu, &[&bytes], &[matrix], &mut memory, WHOLE) };
-        assert_eq!(memory.size(), Bytes::mib(8));
-        drop(memory);
-        let held = gpu.stream.download(&copies[0].bytes()).unwrap();
-        assert_eq!(held, bytes);
-        gpu.take_back().unwrap();
-        assert!(pooled(lent.0).unwrap()[0] > 0, "a copy holds it");
-        drop(copies);
-        gpu.take_back().unwrap();
-        assert_eq!(pooled(lent.0).unwrap(), [0, 0]);
-    }
-}
-
 /// A mebibyte is 2^20 bytes and a gibibyte 2^30.
 #[test]
 fn binary_units_count_bytes() {
     assert_eq!(Bytes::mib(3), Bytes(3 * 1024 * 1024));
     assert_eq!(Bytes::gib(2), Bytes::mib(2048));
-}
-
-/// The pool the memory of `values` comes from.
-fn pool_of(gpu: &'static Gpu, values: &Slice<f32>) -> sys::CUmemoryPool {
-    let (at, _read) = values.device_ptr(&gpu.stream);
-    let mut pool: sys::CUmemoryPool = ptr::null_mut();
-    let attribute = CUpointer_attribute::CU_POINTER_ATTRIBUTE_MEMPOOL_HANDLE;
-    // SAFETY: the driver writes the pool's handle to `pool`.
-    unsafe { sys::cuPointerGetAttribute((&raw mut pool).cast(), attribute, at) }
-        .result()
-        .unwrap();
-    pool
-}
-
-/// Lasting buffers come zeroed from the GPU's pool for them, apart from the passes' buffers.
-#[test]
-fn lasting_buffers_come_zeroed_from_a_pool_of_their_own() {
-    for gpu in cuda_in_turn() {
-        let Api::Cuda(cuda::Device { lasting: pool, .. }) = &gpu.api else {
-            unreachable!("a CUDA GPU");
-        };
-        let lasting = gpu.lasting_zeros(1000).unwrap();
-        assert_eq!(gpu.download(&lasting).unwrap(), vec![0.0; 1000]);
-        let passing = gpu.zeros(1000).unwrap();
-        assert_eq!(pool_of(gpu, &lasting), pool.0);
-        assert_ne!(pool_of(gpu, &passing), pool.0);
-    }
-}
-
-/// The driver's answer to an allocation on a full GPU.
-const FULL: DriverError = DriverError(sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY);
-
-/// A driver error other than a full GPU.
-const OTHER: DriverError = DriverError(sys::CUresult::CUDA_ERROR_INVALID_VALUE);
-
-/// What `retrying` does, in the order it does it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Event {
-    Try,
-    Wait,
-    HandBack,
-}
-
-/// Allocates with `outcomes` in turn: the result, and the tries and steps taken.
-fn retried(outcomes: &[Result<u32, DriverError>]) -> (Result<u32, DriverError>, Vec<Event>) {
-    let mut outcomes = outcomes.iter().copied();
-    let events = RefCell::new(Vec::new());
-    let step = |event| {
-        events.borrow_mut().push(event);
-        Ok(())
-    };
-    let got = retrying(
-        || {
-            events.borrow_mut().push(Event::Try);
-            (outcomes.next().expect("an outcome per try")).map_err(GpuError::Driver)
-        },
-        || step(Event::Wait),
-        || step(Event::HandBack),
-    );
-    let got = got.map_err(|error| match error {
-        GpuError::Driver(error) => error,
-        error => panic!("{error}"),
-    });
-    (got, events.into_inner())
-}
-
-/// A full GPU tries again after the wait, then a last time after the hand-back; any other outcome
-/// is the result.
-#[test]
-fn a_full_gpu_tries_again_after_the_wait_then_after_the_hand_back() {
-    use Event::{HandBack, Try, Wait};
-    assert_eq!(retried(&[Ok(7)]), (Ok(7), vec![Try]));
-    assert_eq!(retried(&[Err(FULL), Ok(7)]), (Ok(7), vec![Try, Wait, Try]));
-    let ladder = vec![Try, Wait, Try, HandBack, Try];
-    assert_eq!(
-        retried(&[Err(FULL), Err(FULL), Ok(7)]),
-        (Ok(7), ladder.clone())
-    );
-    assert_eq!(
-        retried(&[Err(FULL), Err(FULL), Err(FULL)]),
-        (Err(FULL), ladder)
-    );
-    assert_eq!(retried(&[Err(OTHER)]), (Err(OTHER), vec![Try]));
-    assert_eq!(
-        retried(&[Err(FULL), Err(OTHER)]),
-        (Err(OTHER), vec![Try, Wait, Try])
-    );
-}
-
-/// An allocation's outcome: memory, a full GPU or another error.
-fn outcome() -> impl Strategy<Value = Result<u32, DriverError>> {
-    prop_oneof![any::<u32>().prop_map(Ok), Just(Err(FULL)), Just(Err(OTHER))]
-}
-
-proptest! {
-    /// Covers every mix of outcomes the driver can give, beyond the six cases: at most three tries,
-    /// the steps in order between them, and the last outcome tried as the result.
-    #[test]
-    fn tries_end_at_the_first_outcome_but_full_or_after_three(
-        outcomes in proptest::collection::vec(outcome(), 4),
-    ) {
-        let tries = outcomes.iter().position(|o| *o != Err(FULL)).map_or(3, |at| at.min(2) + 1);
-        let ladder = [Event::Try, Event::Wait, Event::Try, Event::HandBack, Event::Try];
-        let (got, events) = retried(&outcomes);
-        prop_assert_eq!(events, &ladder[..2 * tries - 1]);
-        prop_assert_eq!(got, outcomes[tries - 1]);
-    }
 }

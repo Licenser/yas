@@ -1,12 +1,21 @@
 //! What the general code holds of a GPU's memory, queues and kernels: the same handles whatever API
 //! runs the GPU, each a variant for that API.
 
-use super::graph::After;
-use super::opencl::{self as cl, handles as opencl};
-use super::{DeviceRepr, GpuError, ValidAsZeroBits, cuda};
+#![cfg_attr(
+    not(feature = "cuda"),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "what always works on OpenCL may fail on CUDA"
+    )
+)]
+
+#[cfg(feature = "cuda")]
+use super::cuda;
+use super::graph::{After, Node};
+use super::opencl::handles as opencl;
+use super::{DeviceRepr, GpuError, ValidAsZeroBits};
 use std::fmt;
 use std::ops::RangeBounds;
-use std::sync::Arc;
 
 /// Declares what the handle `$name` holds: a variant for each API, with the API's type of that
 /// name, which converts into the handle.
@@ -14,10 +23,12 @@ macro_rules! held {
     ($(#[$meta:meta])* $of:ident: $name:ident $(<$($of_what:tt),+>)?) => {
         $(#[$meta])*
         enum $of $(<$($of_what),+>)? {
+            #[cfg(feature = "cuda")]
             Cuda(cuda::$name $(<$($of_what),+>)?),
             OpenCl(opencl::$name $(<$($of_what),+>)?),
         }
 
+        #[cfg(feature = "cuda")]
         impl $(<$($of_what),+>)? From<cuda::$name $(<$($of_what),+>)?>
             for $name $(<$($of_what),+>)?
         {
@@ -37,18 +48,21 @@ macro_rules! held {
 }
 
 /// Runs what the API of the handles does: the same expression for each API, with what it holds of
-/// each handle, or an expression for each.
+/// each handle, or a block for each.
 macro_rules! on_api {
     ($of:ident($held:ident) = $handle:expr => $does:expr) => {
         match $handle {
+            #[cfg(feature = "cuda")]
             $of::Cuda($held) => $does,
             $of::OpenCl($held) => $does,
         }
     };
     ($($of:ident($held:ident) = $handle:expr),+ => $does:expr) => {
         match ($($handle),+) {
+            #[cfg(feature = "cuda")]
             ($($of::Cuda($held)),+) => $does,
             ($($of::OpenCl($held)),+) => $does,
+            #[cfg(feature = "cuda")]
             _ => unreachable!("the handles of one GPU are of one API"),
         }
     };
@@ -57,11 +71,25 @@ macro_rules! on_api {
         OpenCl($opencl:pat) $on_opencl:block
     ) => {
         match $handle {
+            #[cfg(feature = "cuda")]
             $of::Cuda($cuda) => $on_cuda,
             $of::OpenCl($opencl) => $on_opencl,
         }
     };
+    ($($of:ident = $handle:expr),+ =>
+        Cuda($($cuda:pat),+) $on_cuda:block
+        OpenCl($($opencl:pat),+) $on_opencl:block
+    ) => {
+        match ($($handle),+) {
+            #[cfg(feature = "cuda")]
+            ($($of::Cuda($cuda)),+) => $on_cuda,
+            ($($of::OpenCl($opencl)),+) => $on_opencl,
+            #[cfg(feature = "cuda")]
+            _ => unreachable!("the handles of one GPU are of one API"),
+        }
+    };
 }
+pub(crate) use on_api;
 
 /// Values in a GPU's memory, freed when dropped.
 #[derive(Debug)]
@@ -88,11 +116,8 @@ pub struct Queue(QueueOf);
 held!(#[derive(Clone, Debug)] QueueOf: Queue);
 
 impl Queue {
-    pub(super) fn of_cuda(queue: cuda::Queue) -> Self {
-        queue.into()
-    }
-
     /// The CUDA queue, of a queue of a CUDA GPU.
+    #[cfg(feature = "cuda")]
     pub(crate) fn cuda(&self) -> &cuda::Queue {
         match &self.0 {
             QueueOf::Cuda(queue) => queue,
@@ -111,20 +136,18 @@ impl Queue {
         on_api!(QueueOf = &self.0 => Cuda(_) { true } OpenCl(_) { false })
     }
 
-    /// The queue, for what only the queues that capture do.
-    fn capturing(&self) -> Result<&cuda::Queue, GpuError> {
-        match &self.0 {
-            QueueOf::Cuda(queue) => Ok(queue),
-            QueueOf::OpenCl(_) => Err(GpuError::CudaOnly("capturing work into a graph")),
-        }
-    }
-
     /// Runs `work` while the queue captures, giving its value and what it queued.
     pub(super) fn captured<R>(
         &self,
         work: impl FnOnce() -> Result<R, GpuError>,
-    ) -> Result<(R, cuda::Captured), GpuError> {
-        self.capturing()?.captured(work)
+    ) -> Result<(R, Captured), GpuError> {
+        on_api!(QueueOf = &self.0 =>
+            Cuda(queue) {
+                let (value, captured) = queue.captured(work)?;
+                Ok((value, captured.into()))
+            }
+            OpenCl(_) { opencl::no_capture(work) }
+        )
     }
 
     /// Queues the work of `exec`.
@@ -132,30 +155,33 @@ impl Queue {
     /// # Safety
     ///
     /// The memory its work uses stays until the launch is done.
-    pub(super) unsafe fn launch(&self, exec: &cuda::Exec) -> Result<(), GpuError> {
-        // SAFETY: as the caller ensures.
-        Ok(unsafe { self.capturing()?.launch(exec) }?)
+    pub(super) unsafe fn launch(&self, exec: &Exec) -> Result<(), GpuError> {
+        on_api!(QueueOf = &self.0, ExecOf = &exec.0 =>
+            // SAFETY: as the caller ensures.
+            Cuda(queue, exec) { Ok(unsafe { queue.launch(exec) }?) }
+            OpenCl(_, exec) { match *exec {} }
+        )
     }
 
     /// Records `event` in the running capture, for the host to wait on at each launch.
     pub(super) fn record_captured(&self, event: &Event) -> Result<(), GpuError> {
-        match (&self.0, &event.0) {
-            (QueueOf::Cuda(queue), EventOf::Cuda(event)) => Ok(queue.record_captured(event)?),
-            _ => unreachable!("a capture runs on a CUDA GPU, with its events"),
-        }
+        on_api!(QueueOf = &self.0, EventOf = &event.0 =>
+            Cuda(queue, event) { Ok(queue.record_captured(event)?) }
+            OpenCl(_, event) { opencl::no_capture(event) }
+        )
     }
 
     /// The nodes the next captured work depends on, while the queue captures.
-    pub(super) fn dependencies(&self) -> Result<Option<Vec<cuda::Node>>, GpuError> {
-        match &self.0 {
-            QueueOf::Cuda(queue) => Ok(queue.dependencies()?),
-            QueueOf::OpenCl(_) => Ok(None),
-        }
+    pub(super) fn dependencies(&self) -> Result<Option<Vec<Node>>, GpuError> {
+        on_api!(QueueOf = &self.0 => Cuda(queue) { Ok(queue.dependencies()?) } OpenCl(_) { Ok(None) })
     }
 
     /// Makes the next captured work depend on `nodes`, as `after` says.
-    pub(super) fn depend_on(&self, nodes: &[cuda::Node], after: After) -> Result<(), GpuError> {
-        Ok(self.capturing()?.depend_on(nodes, after)?)
+    pub(super) fn depend_on(&self, nodes: &[Node], after: After) -> Result<(), GpuError> {
+        on_api!(QueueOf = &self.0 =>
+            Cuda(queue) { Ok(queue.depend_on(nodes, after)?) }
+            OpenCl(_) { opencl::no_capture((nodes, after)) }
+        )
     }
 
     /// Whether kernels on the queue reach its page-locked host memory at its address.
@@ -166,14 +192,9 @@ impl Queue {
     /// The work-groups of `threads` threads of `function` that the queue's device runs at once,
     /// where its API counts them for the kernel.
     pub(super) fn resident_groups(&self, function: &Function, threads: u32) -> Option<u32> {
-        on_api!(QueueOf = &self.0 =>
-            Cuda(_) { None }
-            OpenCl(queue) {
-                on_api!(FunctionOf = &function.0 =>
-                    Cuda(_) { unreachable!("kernels and queues of one GPU run on one API") }
-                    OpenCl(function) { queue.resident_groups(function, threads) }
-                )
-            }
+        on_api!(QueueOf = &self.0, FunctionOf = &function.0 =>
+            Cuda(_, _) { None }
+            OpenCl(queue, function) { queue.resident_groups(function, threads) }
         )
     }
 
@@ -290,17 +311,14 @@ impl Queue {
 
     /// A new event at the end of the queue's work.
     pub(super) fn record(&self, waits: Waits) -> Result<Event, GpuError> {
-        on_api!(QueueOf = &self.0 =>
-            Cuda(queue) { Ok(queue.record(waits)?.into()) }
-            OpenCl(queue) { Ok(queue.record()?.into()) }
-        )
+        on_api!(QueueOf(queue) = &self.0 => Ok(queue.record(waits)?.into()))
     }
 
     /// A new event, recorded later.
     pub(super) fn event(&self, waits: Waits) -> Result<Event, GpuError> {
         on_api!(QueueOf = &self.0 =>
             Cuda(queue) { Ok(queue.event(waits)?.into()) }
-            OpenCl(_) { Ok(opencl::Event::default().into()) }
+            OpenCl(_) { Ok(opencl::Event::of(waits).into()) }
         )
     }
 
@@ -330,6 +348,34 @@ impl Queue {
             Cuda(queue) { Ok(unsafe { queue.staged(len) }?.into()) }
             // SAFETY: as above.
             OpenCl(queue) { Ok(unsafe { queue.pinned(len) }?.into()) }
+        )
+    }
+}
+
+/// Work a capture took from a queue.
+pub(super) struct Captured(CapturedOf);
+
+held!(CapturedOf: Captured);
+
+/// Captured work, which a GPU runs as one launch.
+pub(super) struct Exec(ExecOf);
+
+held!(ExecOf: Exec);
+
+impl Exec {
+    /// The launch of the work of `captured`.
+    pub(super) fn of(captured: &Captured) -> Result<Self, GpuError> {
+        on_api!(CapturedOf = &captured.0 =>
+            Cuda(captured) { Ok(cuda::Exec::of(captured)?.into()) }
+            OpenCl(captured) { match *captured {} }
+        )
+    }
+
+    /// Makes it run the work of `captured`, where the API can; whether it could.
+    pub(super) fn update(&self, captured: &Captured) -> Result<bool, GpuError> {
+        on_api!(ExecOf = &self.0, CapturedOf = &captured.0 =>
+            Cuda(exec, captured) { Ok(exec.update(captured)?) }
+            OpenCl(exec, _) { match *exec {} }
         )
     }
 }
@@ -615,16 +661,6 @@ pub(crate) struct Function(FunctionOf);
 
 held!(#[derive(Clone, Debug)] FunctionOf: Function);
 
-impl Function {
-    pub(crate) fn of_cuda(function: cuda::Function) -> Self {
-        function.into()
-    }
-
-    pub(crate) fn of_opencl(kernel: Arc<cl::Kernel>) -> Self {
-        opencl::Function::of(kernel).into()
-    }
-}
-
 /// The blocks a launch runs a kernel in.
 #[derive(Clone, Copy, Debug)]
 pub struct LaunchConfig {
@@ -644,15 +680,10 @@ held!(LaunchOf: Launch<'a>);
 impl<'a> Launch<'a> {
     /// A launch of `function` on `queue`.
     pub(super) fn on(queue: &'a Queue, function: &'a Function) -> Self {
-        match (&queue.0, &function.0) {
-            (QueueOf::Cuda(queue), FunctionOf::Cuda(function)) => {
-                cuda::Launch::on(queue, function).into()
-            }
-            (QueueOf::OpenCl(queue), FunctionOf::OpenCl(function)) => {
-                opencl::Launch::on(queue, function).into()
-            }
-            _ => unreachable!("kernels and queues of one GPU run on one API"),
-        }
+        on_api!(QueueOf = &queue.0, FunctionOf = &function.0 =>
+            Cuda(queue, function) { cuda::Launch::on(queue, function).into() }
+            OpenCl(queue, function) { opencl::Launch::on(queue, function).into() }
+        )
     }
 
     /// Adds `arg` as the kernel's next argument.

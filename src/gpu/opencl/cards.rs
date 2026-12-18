@@ -2,9 +2,9 @@
 //! handles.
 
 use super::handles;
-use super::{ClError, Context, Device, Program, Queue, Tracking, devices};
-use crate::gpu::{Api, Architecture, GpuError, Opened};
-use crate::kernels::Loader;
+use super::{ClError, Context, Device, Loader, Program, Queue, Tracking, devices};
+use crate::gpu::{Api, Architecture, GpuError, Locked, Opened};
+use crate::kernels;
 use std::sync::{Arc, OnceLock};
 
 impl Architecture {
@@ -114,7 +114,7 @@ pub(in crate::gpu) fn open(
         stream,
         copies,
         allocating,
-        kernels: Loader::of_opencl(Arc::clone(&context), options),
+        kernels: kernels::Loader::OpenCl(Loader::new(Arc::clone(&context), options)),
         shared: u32::try_from(device.local_memory).unwrap_or(u32::MAX),
         multiprocessors: device.compute_units,
         api: Api::OpenCl(Card { context, tracking }),
@@ -148,6 +148,16 @@ impl Card {
     /// `bytes` of its memory.
     pub(in crate::gpu) fn alloc(&self, bytes: usize) -> Result<u64, ClError> {
         self.context.alloc(bytes)
+    }
+
+    /// The lock of `_bytes`, ready as they lie: OpenCL's copies take any memory of the process.
+    pub(in crate::gpu) fn lock(_bytes: &mut [u8]) -> Locked {
+        Locked { registered: None }
+    }
+
+    /// Whether its copies take `_bytes` as they lie, as they do any memory of the process.
+    pub(in crate::gpu) fn is_locked(_bytes: &[u8]) -> bool {
+        true
     }
 
     /// Whether its queues wait for each other's work on the memory they share.

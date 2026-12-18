@@ -1,5 +1,6 @@
 //! An OpenCL device's memory, queues, events and kernels, as `gpu::handles` hands them out.
 
+use crate::gpu::handles::Waits;
 use crate::gpu::opencl as cl;
 use crate::gpu::{DeviceRepr, GpuError, LaunchConfig, ValidAsZeroBits};
 use std::alloc::{self, Layout};
@@ -471,8 +472,8 @@ impl Queue {
     }
 
     /// A new event at the end of the queue's work.
-    pub(crate) fn record(&self) -> Result<Event, cl::ClError> {
-        let event = Event::default();
+    pub(in crate::gpu) fn record(&self, waits: Waits) -> Result<Event, cl::ClError> {
+        let event = Event::of(waits);
         event.record(self)?;
         Ok(event)
     }
@@ -494,10 +495,15 @@ impl Queue {
 
 /// A point in a queue, which the GPU reaches once the work queued before it is done: the marker it
 /// was recorded as last, none before it is recorded.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Event(Mutex<Option<Arc<cl::Event>>>);
 
 impl Event {
+    /// An event to record later; a marker times the work and wakes the host however it waits.
+    pub(in crate::gpu) fn of(_waits: Waits) -> Self {
+        Self(Mutex::default())
+    }
+
     /// The marker it was recorded as last.
     fn marker(&self) -> Option<Arc<cl::Event>> {
         (self.0.lock())
@@ -609,6 +615,17 @@ impl<T: DeviceRepr + ValidAsZeroBits> Host<T> {
     pub(crate) fn as_mut_ptr(&mut self) -> *mut T {
         self.at.as_ptr()
     }
+}
+
+/// Work a capture took from a queue: uninhabited, as CUDA alone captures.
+pub(crate) enum Captured {}
+
+/// Captured work to launch: uninhabited, as CUDA alone captures.
+pub(crate) enum Exec {}
+
+/// Refuses a capture of `_what`.
+pub(crate) fn no_capture<W, R>(_what: W) -> Result<R, GpuError> {
+    Err(GpuError::CudaOnly("capturing work into a graph"))
 }
 
 /// A kernel built for a device.

@@ -7,10 +7,10 @@ use crate::gguf::GgmlType;
 use crate::quant::WeightType;
 use proptest::prelude::*;
 use proptest::sample::select;
+use std::fmt::Debug;
 use std::ops::Deref;
-use std::process::Command;
 use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
-use std::{env, thread};
+use std::thread;
 
 /// The roomiest GPU of each architecture the machine has, the roomiest of all first, shared by the
 /// tests of this process.
@@ -64,7 +64,10 @@ pub(crate) fn own_with_stand_ins() -> impl Iterator<Item = Own> {
 /// [`own_of_each_architecture`] of the architectures CUDA runs, for what only CUDA has: graphs,
 /// memory pools, waits in a stream for a word in memory.
 pub(crate) fn own_of_each_cuda_architecture() -> impl Iterator<Item = Own> {
+    #[cfg(feature = "cuda")]
     let cuda = super::cuda::count().unwrap();
+    #[cfg(not(feature = "cuda"))]
+    let cuda = 0;
     let ordinals = Gpu::roomiest_of_each_architecture().unwrap().into_iter();
     let owned = ordinals
         .filter(move |ordinal| ordinal.0 < cuda)
@@ -161,34 +164,6 @@ pub(crate) fn cuda_in_turn() -> impl Iterator<Item = &'static Gpu> {
     in_turn().filter(|gpu| gpu.stream.captures())
 }
 
-/// Set in a process that runs one test alone.
-const ALONE: &str = "YAS_TEST_ALONE";
-
-/// Runs `test` with no other test in its process, in a process of its own unless this one runs one
-/// test at a time: the driver's calls that wait for every stream keep the other calls waiting.
-pub(crate) fn alone(test: impl FnOnce()) {
-    let one_each = env::var("NEXTEST_EXECUTION_MODE").is_ok_and(|mode| mode == "process-per-test");
-    let thread = thread::current();
-    // The test harness runs the tests on threads of their names when it runs several at once.
-    let several = thread.name().filter(|name| *name != "main");
-    match several {
-        Some(name) if !one_each && env::var_os(ALONE).is_none() => run_alone(name),
-        _ => test(),
-    }
-}
-
-/// Runs the test `name` in a process of its own, where it runs [`alone`].
-fn run_alone(name: &str) {
-    let mut process = Command::new(env::current_exe().unwrap());
-    process
-        .args([name, "--exact", "--test-threads=1"])
-        .env(ALONE, "1");
-    let run = process.output().unwrap();
-    let out = String::from_utf8_lossy(&run.stdout);
-    let passed = run.status.success() && out.contains(" 1 passed");
-    assert!(passed, "{name} alone:\n{out}");
-}
-
 /// The architecture of one of [`each_architecture`], each as likely.
 pub(crate) fn architecture() -> impl Strategy<Value = Architecture> {
     let gpus = each_architecture().iter();
@@ -196,12 +171,18 @@ pub(crate) fn architecture() -> impl Strategy<Value = Architecture> {
 }
 
 /// The architecture of one of [`each_architecture`] whose kernels spread a few tokens' products
-/// of matrices of each of `kinds`, each as likely.
-pub(crate) fn spreading(kinds: &[GgmlType]) -> impl Strategy<Value = Architecture> + use<> {
+/// of matrices of each of `kinds`, each as likely; none where none does.
+pub(crate) fn spreading(kinds: &[GgmlType]) -> impl Strategy<Value = Option<Architecture>> + use<> {
     let gpus = each_architecture()
         .iter()
         .filter(|gpu| spreads_all(gpu, kinds));
-    select(gpus.map(Gpu::architecture).collect::<Vec<_>>())
+    some_of(gpus.map(Gpu::architecture).collect())
+}
+
+/// One of `all`, each as likely; none where they are none.
+pub(crate) fn some_of<T: Clone + Debug + 'static>(all: Vec<T>) -> impl Strategy<Value = Option<T>> {
+    let some: Vec<Option<T>> = all.into_iter().map(Some).collect();
+    select(if some.is_empty() { vec![None] } else { some })
 }
 
 /// Whether `gpu`'s kernels spread a few tokens' products of matrices of each of `kinds` over its

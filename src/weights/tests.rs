@@ -48,8 +48,7 @@ fn tokens_on_a_gpu_are_multiplied_wherever_the_weights_are() {
         let bytes = weights(rows, cols, 0);
         let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
         let matrix = Matrix::new(GgmlType::BF16, &dims, &bytes).unwrap();
-        let devices =
-            usize::try_from(cudarc::driver::result::device::get_count().unwrap()).unwrap();
+        let devices = Gpu::count().unwrap();
         let this = gpu.ordinal();
         let other = Gpu::new(
             (0..devices)

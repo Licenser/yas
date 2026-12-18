@@ -3,9 +3,11 @@
 mod graph;
 mod handles;
 mod loader;
+#[cfg(test)]
+mod tests;
 
 pub(crate) use cudarc::driver::DriverError;
-pub(super) use graph::{Captured, Exec, Node};
+pub(super) use graph::{Captured, Exec};
 pub(super) use handles::{Access, Event, Function, Host, Launch, Queue, Slice, View, ViewMut};
 pub(crate) use loader::Loader;
 
@@ -94,7 +96,7 @@ pub(super) fn open(ordinal: Ordinal) -> Result<Opened, GpuError> {
     keep_freed_memory(&context)?;
     let architecture = Architecture::of(Capability::of(context.cu_device())?)?;
     let stream = first_stream(&context)?;
-    let queue = |stream| super::Queue::of_cuda(Queue::of(stream));
+    let queue = |stream| Queue::of(stream).into();
     let shared = context
         .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)?;
     let multiprocessors =

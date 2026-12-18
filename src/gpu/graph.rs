@@ -1,12 +1,13 @@
 //! Work captured from a GPU's stream into a graph, which the GPU runs as one launch, without the gap
 //! each kernel launched alone leaves after the one before.
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cuda"))]
 mod tests;
 
-use crate::gpu::cuda::{Captured, Exec, Node};
+use crate::gpu::handles::{Captured, Exec};
 use crate::gpu::{Event, Freed, Gpu, GpuError, INLINE_PIECE, LANDED, Queue, Spare};
 use crate::probes;
+use std::ffi::c_void;
 use std::ops::Range;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -102,6 +103,9 @@ impl Held {
         Ok(Arc::clone(&self.events[self.recorded - 1]))
     }
 }
+
+/// Work in a graph, which other work may wait for, by its API's handle.
+pub(super) type Node = *mut c_void;
 
 /// What becomes of the nodes the next captured work waits for, where it is told others.
 #[derive(Clone, Copy, Debug)]

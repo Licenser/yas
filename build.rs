@@ -73,11 +73,21 @@ fn main() {
     println!("cargo::rerun-if-env-changed=NVCC");
     println!("cargo::rerun-if-env-changed=CUDA_PATH");
     println!("cargo::rerun-if-changed=kernels");
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
+    let mut constants = String::new();
+    if env::var_os("CARGO_FEATURE_CUDA").is_some() {
+        constants += &cuda_kernels(&out);
+    }
+    constants += &opencl_variants(&out);
+    fs::write(out.join("kernels.rs"), constants).expect("a file for the kernels' constants");
+}
+
+/// Compiles the CUDA kernels into `out`: the Rust modules that list them, one an architecture.
+fn cuda_kernels(out: &Path) -> String {
     let cuda = env::var_os("CUDA_PATH").map_or_else(|| "/usr/local/cuda".into(), PathBuf::from);
     let nvcc = env::var_os("NVCC").map_or_else(|| cuda.join("bin/nvcc"), PathBuf::from);
     let nvcc = Nvcc::at(nvcc);
-    let out = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
-    let constants = thread::scope(|scope| {
+    thread::scope(|scope| {
         // Every source compiles at once; their constants are listed in the order of their names.
         let modules = ARCHITECTURES.map(|(architecture, targets)| {
             let binaries = out.join(architecture);
@@ -101,13 +111,17 @@ fn main() {
             .expect("a string takes any text");
         }
         constants
-    });
+    })
+}
+
+/// Preprocesses the OpenCL kernels into `out`: the Rust modules that list them, one a variant.
+fn opencl_variants(out: &Path) -> String {
     let generated = out.join("opencl");
     fs::create_dir_all(&generated).expect("a directory for the generated OpenCL headers");
     fs::write(generated.join("grids.h"), grids_header()).expect("a file for the grids");
-    let constants = VARIANTS
+    VARIANTS
         .into_iter()
-        .fold(constants, |mut constants, (variant, defines)| {
+        .fold(String::new(), |mut constants, (variant, defines)| {
             let sources = out.join(variant);
             fs::create_dir_all(&sources).expect("a directory for the variant's sources");
             let modules: String = opencl_sources()
@@ -121,8 +135,7 @@ fn main() {
             )
             .expect("a string takes any text");
             constants
-        });
-    fs::write(out.join("kernels.rs"), constants).expect("a file for the kernels' constants");
+        })
 }
 
 /// The OpenCL kernel sources in `kernels/opencl/`, sorted.

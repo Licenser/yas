@@ -5,10 +5,12 @@
 pub(super) mod cards;
 pub(super) mod handles;
 mod heap;
+mod loader;
 #[cfg(test)]
 mod tests;
 
 use heap::{ALONE, BLOCK, Heap};
+pub(crate) use loader::Loader;
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::fmt;

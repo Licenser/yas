@@ -9,7 +9,7 @@ description = "An LLM inference server with an OpenAI-compatible API"
 axum = "0.8.9"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 core_affinity = "0.8.3"
-cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "nvrtc", "cuda-13040", "dynamic-loading", "f16"] }
+cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["std", "driver", "nvrtc", "cuda-13040", "dynamic-loading", "f16"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 half = "2.7.1"
 indicatif = { version = "0.18.6", default-features = false, features = ["unicode-width"] }
@@ -32,6 +32,9 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [features]
+default = ["cuda"]
+# NVIDIA's GPUs through CUDA; building its kernels takes nvcc.
+cuda = ["dep:cudarc"]
 # Static probes for tracers such as bpftrace; see tools/trace/lanes.bt.
 probes = ["dep:probe"]
 

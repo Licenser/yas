@@ -67,7 +67,7 @@ impl Loader {
         let threads = function.max_threads_per_block()?.unsigned_abs();
         Ok(Kernel {
             name: entry.name,
-            function: crate::gpu::Function::of_cuda(Function(function)),
+            function: Function(function).into(),
             threads,
         })
     }

@@ -2,16 +2,13 @@
 
 use super::{Event, Queue};
 use crate::gpu::GpuError;
-use crate::gpu::graph::After;
+use crate::gpu::graph::{After, Node};
 use cudarc::driver::DriverError;
 use cudarc::driver::sys::CUstreamUpdateCaptureDependencies_flags::{
     CU_STREAM_ADD_CAPTURE_DEPENDENCIES, CU_STREAM_SET_CAPTURE_DEPENDENCIES,
 };
 use cudarc::driver::sys::{self, CUstreamCaptureMode, CUstreamCaptureStatus};
 use std::{mem, ptr, slice};
-
-/// Work in a graph, which other work may wait for.
-pub(crate) type Node = sys::CUgraphNode;
 
 /// An executable graph, destroyed when dropped.
 pub(crate) struct Exec(sys::CUgraphExec);
@@ -122,7 +119,7 @@ impl Queue {
         }
         // SAFETY: the driver gave `count` nodes at `nodes`.
         Ok(Some(
-            unsafe { slice::from_raw_parts(nodes, count) }.to_vec(),
+            unsafe { slice::from_raw_parts(nodes.cast::<Node>(), count) }.to_vec(),
         ))
     }
 
@@ -135,7 +132,7 @@ impl Queue {
         let at = if nodes.is_empty() {
             ptr::null_mut()
         } else {
-            nodes.as_ptr().cast_mut()
+            nodes.as_ptr().cast_mut().cast()
         };
         let how = match after {
             After::These => CU_STREAM_SET_CAPTURE_DEPENDENCIES,

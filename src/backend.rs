@@ -1,16 +1,24 @@
 //! What each GPU architecture runs for every operation: a form of its own, or one of an earlier
 //! architecture by name.
 
+#[cfg(feature = "cuda")]
 mod ada;
+#[cfg(feature = "cuda")]
 mod ampere;
+#[cfg(feature = "cuda")]
 mod blackwell;
 mod opencl;
+#[cfg(feature = "cuda")]
 mod turing;
 
+#[cfg(feature = "cuda")]
 pub(crate) use ada::Ada;
+#[cfg(feature = "cuda")]
 pub(crate) use ampere::Ampere;
+#[cfg(feature = "cuda")]
 pub(crate) use blackwell::Blackwell;
 pub(crate) use opencl::{OpenCl, Xe2};
+#[cfg(feature = "cuda")]
 pub(crate) use turing::Turing;
 
 use crate::kernels::Entry;
@@ -65,9 +73,11 @@ macro_rules! group {
         }
 
         impl $group {
+            #[cfg(feature = "cuda")]
             const AMPERE: Self = Self {
                 $($kernel: crate::kernels::ampere::$source::[<$kernel:upper>],)+
             };
+            #[cfg(feature = "cuda")]
             const TURING: Self = Self {
                 $($kernel: crate::kernels::turing::$source::[<$kernel:upper>],)+
             };
@@ -192,6 +202,10 @@ group! {
 
 /// How a GPU runs many tokens of the delta net with heads 128 wide.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(
+    not(feature = "cuda"),
+    expect(dead_code, reason = "CUDA's architectures run the other forms")
+)]
 pub(crate) enum DeltaMany<K = Entry> {
     /// From `from` tokens on in chunks on the tensor cores: `prep` works out each chunk's
     /// normalized keys and queries, and its matrices and scalars by value head, then `walk` takes
@@ -203,6 +217,10 @@ pub(crate) enum DeltaMany<K = Entry> {
 
 /// How a GPU attends with heads 512 wide, in whole blocks of 32.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(
+    not(feature = "cuda"),
+    expect(dead_code, reason = "CUDA's architectures run the other forms")
+)]
 pub(crate) enum AttendWide<K = Entry> {
     /// In f16 on the tensor cores, a block 32 heads, or 16 in `few` while each block has a
     /// multiprocessor of its own.
@@ -213,6 +231,10 @@ pub(crate) enum AttendWide<K = Entry> {
 
 /// How a GPU scores index keys 128 wide that f16 holds.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(
+    not(feature = "cuda"),
+    expect(dead_code, reason = "CUDA's architectures run the other forms")
+)]
 pub(crate) enum IndexWide<K = Entry> {
     /// On the tensor cores, the passes of a few tokens with `few`.
     Tiles { all: K, few: K },
@@ -306,6 +328,10 @@ impl Int8 {
 
 /// How a GPU multiplies many tokens with one matrix.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(
+    not(feature = "cuda"),
+    expect(dead_code, reason = "CUDA's architectures run the other forms")
+)]
 pub(crate) enum Many<K = Entry> {
     /// From `from` tokens on, `decode` writes the matrix in f16 once and `multiply` takes that on
     /// the tensor cores.
@@ -316,6 +342,10 @@ pub(crate) enum Many<K = Entry> {
 
 /// How a GPU multiplies spans of several tokens with many matrices at once.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(
+    not(feature = "cuda"),
+    expect(dead_code, reason = "CUDA's architectures run the other forms")
+)]
 pub(crate) enum Grouped<K = Entry> {
     /// In int8, a whole block of the matrix at a time.
     Whole(K),
@@ -327,6 +357,10 @@ pub(crate) enum Grouped<K = Entry> {
 
 /// How a GPU multiplies a few tokens with many matrices at once.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(
+    not(feature = "cuda"),
+    expect(dead_code, reason = "CUDA's architectures run the other forms")
+)]
 pub(crate) enum Few<K = Entry> {
     /// The rows of all matrices spread over the multiprocessors, a warp to one, with up to 8 tokens.
     Row(K),
@@ -347,6 +381,7 @@ pub(crate) enum Few<K = Entry> {
 }
 
 /// [`Few::Rows`] of `$kind` in the module `$matrix`, its tables of `$tables` bytes.
+#[cfg(feature = "cuda")]
 macro_rules! rows_spread {
     ($matrix:ident, $kind:ident, $tables:expr) => {
         pastey::paste! {
@@ -359,11 +394,15 @@ macro_rules! rows_spread {
         }
     };
 }
+#[cfg(feature = "cuda")]
 use rows_spread;
 
 /// Bytes of the spread kernels' tables of grids and signs, by type.
+#[cfg(feature = "cuda")]
 const IQ2_XXS_TABLES: usize = (256 + 128) * 4;
+#[cfg(feature = "cuda")]
 const IQ2_XS_TABLES: usize = (512 + 128) * 4;
+#[cfg(feature = "cuda")]
 const IQ1_M_TABLES: usize = 2 * 2048 * 4;
 
 /// The product of `$kind`, floats, in the module `$matrix`.

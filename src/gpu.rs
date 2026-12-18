@@ -6,6 +6,7 @@ pub(crate) mod fixture;
 mod tests;
 
 mod alone;
+#[cfg(feature = "cuda")]
 pub(crate) mod cuda;
 mod graph;
 mod handles;
@@ -15,10 +16,11 @@ mod spread;
 mod values;
 
 use alone::Alone;
+#[cfg(feature = "cuda")]
 pub use cuda::Capability;
 pub use graph::Graph;
 pub use handles::{Access, LaunchConfig, Queue, Slice, View, ViewMut};
-pub(crate) use handles::{Arg, Event, Function, Launch};
+pub(crate) use handles::{Arg, Event, Function, Launch, on_api};
 use handles::{Host, Waits};
 pub use slots::Slot;
 pub use values::{DeviceRepr, ValidAsZeroBits};
@@ -30,9 +32,10 @@ pub(crate) use fixture::{
     several_of_each_architecture, spreading, spreads_all,
 };
 
+#[cfg(feature = "cuda")]
+use crate::backend::{Ada, Ampere, Blackwell, Turing};
 use crate::backend::{
-    Ada, Ampere, Backend, Blackwell, Common, Few, Floats, Grouped, Int8, Levels, Many, OpenCl,
-    Product, Turing, Xe2,
+    Backend, Common, Few, Floats, Grouped, Int8, Levels, Many, OpenCl, Product, Xe2,
 };
 use crate::host;
 use crate::kernels::{Entry, Kernel, Loader};
@@ -60,13 +63,17 @@ use spread::Sums;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Architecture {
     /// Compute capability 7.5.
+    #[cfg(feature = "cuda")]
     Turing,
     /// Compute capability 8.6 on, and 9.0 on as PTX: asynchronous copies, and int8 tiles of
     /// 16 × 8 × 32 on the tensor cores.
+    #[cfg(feature = "cuda")]
     Ampere,
     /// Compute capability 8.9.
+    #[cfg(feature = "cuda")]
     Ada,
     /// Compute capability 12.
+    #[cfg(feature = "cuda")]
     Blackwell,
     /// OpenCL C with warps of 32: Intel's subgroups of 32, or NVIDIA's warps through PTX.
     OpenCl,
@@ -78,9 +85,13 @@ impl Architecture {
     /// What its GPUs run for every operation.
     fn backend(self) -> &'static dyn Backend {
         match self {
+            #[cfg(feature = "cuda")]
             Self::Turing => &Turing,
+            #[cfg(feature = "cuda")]
             Self::Ampere => &Ampere,
+            #[cfg(feature = "cuda")]
             Self::Ada => &Ada,
+            #[cfg(feature = "cuda")]
             Self::Blackwell => &Blackwell,
             Self::OpenCl => &OpenCl,
             Self::Xe2 => &Xe2,
@@ -202,10 +213,12 @@ const BLOCKS_PER_MULTIPROCESSOR: u32 = 4;
 /// Why the GPU could not do its work.
 #[derive(Debug, thiserror::Error)]
 pub enum GpuError {
+    #[cfg(feature = "cuda")]
     #[error("CUDA failed: {0}")]
     Driver(#[from] cuda::DriverError),
     #[error("there is no GPU")]
     NoDevice,
+    #[cfg(feature = "cuda")]
     #[error(
         "yas has no kernels for a GPU of compute capability {0}: it runs on 7.5, 8.6 to 8.9, and 9.0 on"
     )]
@@ -230,6 +243,7 @@ impl GpuError {
     /// Whether the GPU had no memory left for an allocation.
     fn is_full(&self) -> bool {
         match self {
+            #[cfg(feature = "cuda")]
             Self::Driver(error) => cuda::is_full(*error),
             Self::OpenCl(error) => error.is_full(),
             _ => false,
@@ -308,6 +322,7 @@ pub struct Gpu {
 
 /// The API that runs a GPU, with what only it has.
 enum Api {
+    #[cfg(feature = "cuda")]
     Cuda(cuda::Device),
     OpenCl(Card),
 }
@@ -373,14 +388,15 @@ impl CopyMemory {
     /// [`GpuError::Driver`] when the GPU cannot hold them.
     pub fn lent(gpu: &Gpu, bytes: Bytes) -> Result<Self, GpuError> {
         gpu.hand_back()?;
-        let memory = if let Api::Cuda(device) = &gpu.api {
-            let at = device.lent_memory(gpu.copies.cuda(), bytes.0)?;
-            // SAFETY: the memory is the queue's, and a copy writes what its matrices read.
-            unsafe { gpu.copies.upgrade(at, bytes.0) }
-        } else {
+        let memory = on_api!(Api = &gpu.api =>
+            Cuda(device) {
+                let at = device.lent_memory(gpu.copies.cuda(), bytes.0)?;
+                // SAFETY: the memory is the queue's, and a copy writes what its matrices read.
+                unsafe { gpu.copies.upgrade(at, bytes.0) }
+            }
             // SAFETY: a copy writes what its matrices read of the memory.
-            unsafe { gpu.copies.alloc::<u8>(bytes.0) }?
-        };
+            OpenCl(_) { unsafe { gpu.copies.alloc::<u8>(bytes.0) }? }
+        );
         Ok(Self(Some(Arc::new(memory))))
     }
 
@@ -917,7 +933,8 @@ impl Pinned {
 /// Host memory the process owns, page-locked for every GPU until this drops, which must come
 /// before the memory goes; for OpenCL's copies, any memory of the process.
 pub struct Locked {
-    registered: Option<cuda::Registered>,
+    /// What keeps it locked, where a driver does.
+    registered: Option<Box<dyn Send + Sync>>,
 }
 
 impl Locked {
@@ -1198,7 +1215,9 @@ fn load_levels(levels: &Levels, loader: &Loader, spread: u32) -> Result<Levels<K
 /// nowhere else: NVIDIA's through OpenCL, Intel's of Xe2 with the portable kernels.
 #[cfg(test)]
 fn stands_in(ordinal: Ordinal) -> Result<bool, GpuError> {
-    let Some(at) = ordinal.0.checked_sub(cuda::count()?) else {
+    let at = ordinal.0;
+    #[cfg(feature = "cuda")]
+    let Some(at) = at.checked_sub(cuda::count()?) else {
         return Ok(false);
     };
     let devices = cards::listed()?;
@@ -1209,15 +1228,16 @@ fn stands_in(ordinal: Ordinal) -> Result<bool, GpuError> {
 /// Each GPU of the machine as yas numbers them, with its memory and architecture where yas has
 /// kernels for it.
 fn listed() -> Result<Vec<(Ordinal, usize, Option<Architecture>)>, GpuError> {
-    let mut gpus: Vec<_> = (cuda::listed()?.into_iter().enumerate())
-        .map(|(ordinal, (memory, architecture))| (Ordinal(ordinal), memory, architecture))
-        .collect();
-    let cuda = gpus.len();
-    for (index, (device, architecture)) in cards::listed()?.into_iter().enumerate() {
+    let mut gpus = Vec::new();
+    #[cfg(feature = "cuda")]
+    gpus.extend(cuda::listed()?);
+    for (device, architecture) in cards::listed()? {
         let memory = usize::try_from(device.memory).unwrap_or(usize::MAX);
-        gpus.push((Ordinal(cuda + index), memory, architecture));
+        gpus.push((memory, architecture));
     }
-    Ok(gpus)
+    let numbered = (gpus.into_iter().enumerate())
+        .map(|(ordinal, (memory, architecture))| (Ordinal(ordinal), memory, architecture));
+    Ok(numbered.collect())
 }
 
 impl Gpu {
@@ -1229,12 +1249,13 @@ impl Gpu {
     /// kernels onto it, [`GpuError::Capability`] or [`GpuError::Device`] when no kernels run on
     /// it, [`GpuError::NoDevice`] when the machine has no such GPU.
     pub fn new(ordinal: Ordinal) -> Result<Self, GpuError> {
-        let cuda = cuda::count()?;
-        if ordinal.0 < cuda {
+        let at = ordinal.0;
+        #[cfg(feature = "cuda")]
+        let Some(at) = at.checked_sub(cuda::count()?) else {
             return Self::of(ordinal, cuda::open(ordinal)?);
-        }
+        };
         let devices = cards::listed()?;
-        let (device, architecture) = devices.get(ordinal.0 - cuda).ok_or(GpuError::NoDevice)?;
+        let (device, architecture) = devices.get(at).ok_or(GpuError::NoDevice)?;
         let architecture = architecture.ok_or_else(|| GpuError::Device(device.name.clone()))?;
         Self::of(ordinal, cards::open(device, architecture)?)
     }
@@ -1266,6 +1287,7 @@ impl Gpu {
             .collect::<Result<_, GpuError>>()?;
         let common = (backend.common()).load(|entry| kernels.function(entry))?;
         // The modules loaded so far are those of the matrix kernels, which read the grids.
+        #[cfg(feature = "cuda")]
         kernels.upload_grids(&stream)?;
         Ok(Self {
             ordinal,
@@ -2334,10 +2356,10 @@ impl Gpu {
     ///
     /// [`GpuError::Driver`] when CUDA cannot tell.
     pub fn available(&self) -> Result<Bytes, GpuError> {
-        let held = match &self.api {
-            Api::Cuda(device) => device.unused()?,
-            Api::OpenCl(card) => card.unused(),
-        };
+        let held = on_api!(Api = &self.api =>
+            Cuda(device) { device.unused()? }
+            OpenCl(card) { card.unused() }
+        );
         Ok(Bytes(self.free()?.0 + held))
     }
 
@@ -2361,10 +2383,10 @@ impl Gpu {
     ///
     /// [`GpuError::Driver`] when CUDA cannot tell.
     pub fn memory(&self) -> Result<Memory, GpuError> {
-        let (free, total) = match &self.api {
-            Api::Cuda(device) => device.memory()?,
-            Api::OpenCl(card) => card.memory(),
-        };
+        let (free, total) = on_api!(Api = &self.api =>
+            Cuda(device) { device.memory()? }
+            OpenCl(card) { card.memory() }
+        );
         Ok(Memory {
             free: Bytes(free),
             total: Bytes(total),
@@ -2383,10 +2405,7 @@ impl Gpu {
     ///
     /// [`GpuError::Driver`] when CUDA cannot tell.
     pub fn name(&self) -> Result<String, GpuError> {
-        match &self.api {
-            Api::Cuda(device) => Ok(device.name()?),
-            Api::OpenCl(card) => Ok(card.name()),
-        }
+        on_api!(Api = &self.api => Cuda(device) { Ok(device.name()?) } OpenCl(card) { Ok(card.name()) })
     }
 
     /// How many GPUs the machine has.
@@ -2547,10 +2566,7 @@ impl Gpu {
 
     /// Whether work waits for the copies it reads by itself, which it would otherwise outrun.
     fn synced(&self) -> bool {
-        match &self.api {
-            Api::Cuda(device) => device.syncs(),
-            Api::OpenCl(card) => card.tracks(),
-        }
+        on_api!(Api = &self.api => Cuda(device) { device.syncs() } OpenCl(card) { card.tracks() })
     }
 
     /// `copy` for the work queued next, which waits for it where it is among the copies.
@@ -2773,10 +2789,10 @@ impl Gpu {
         } else {
             &self.stream
         };
-        let at = match &self.api {
-            Api::Cuda(device) => device.lasting_memory(stream.cuda(), bytes)?,
-            Api::OpenCl(card) => card.alloc(bytes)?,
-        };
+        let at = on_api!(Api = &self.api =>
+            Cuda(device) { device.lasting_memory(stream.cuda(), bytes)? }
+            OpenCl(card) { card.alloc(bytes)? }
+        );
         if capturing {
             stream.synchronize()?;
         }
@@ -2788,9 +2804,7 @@ impl Gpu {
     fn hand_back(&self) -> Result<(), GpuError> {
         self.free_spare();
         self.wait_for_streams()?;
-        if let Api::Cuda(device) = &self.api {
-            device.trim_passes()?;
-        }
+        on_api!(Api = &self.api => Cuda(device) { device.trim_passes()? } OpenCl(_) {});
         Ok(())
     }
 
@@ -2802,9 +2816,7 @@ impl Gpu {
     /// [`GpuError::Driver`] when work queued before fails.
     pub fn take_back(&self) -> Result<(), GpuError> {
         self.synchronize()?;
-        if let Api::Cuda(device) = &self.api {
-            device.trim_lent()?;
-        }
+        on_api!(Api = &self.api => Cuda(device) { device.trim_lent()? } OpenCl(_) {});
         Ok(())
     }
 
@@ -3267,10 +3279,7 @@ impl Gpu {
     /// Whether the API syncs the queues of work and copies, as it does outside [`Gpu::untracked`].
     #[must_use]
     pub fn tracks(&self) -> bool {
-        match &self.api {
-            Api::Cuda(device) => device.tracks(),
-            Api::OpenCl(card) => card.tracks(),
-        }
+        on_api!(Api(device) = &self.api => device.tracks())
     }
 
     /// Makes the API sync the queues' uses of each other's memory, or not.
@@ -3279,11 +3288,11 @@ impl Gpu {
     ///
     /// Untracked, the caller syncs the queues; tracked, the memory made meanwhile is on one queue.
     unsafe fn set_tracking(&self, tracking: bool) {
-        match &self.api {
+        on_api!(Api = &self.api =>
             // SAFETY: as the caller ensures.
-            Api::Cuda(device) => unsafe { device.set_tracking(tracking) },
-            Api::OpenCl(card) => card.set_tracking(tracking),
-        }
+            Cuda(device) { unsafe { device.set_tracking(tracking) } }
+            OpenCl(card) { card.set_tracking(tracking) }
+        );
     }
 
     /// Frees the memory kept from untracked passes, for a pass of many tokens to use.
@@ -3360,21 +3369,22 @@ impl Gpu {
     ///
     /// [`GpuError::Driver`] when the driver cannot lock them.
     pub fn lock(&self, bytes: &mut [u8]) -> Result<Locked, GpuError> {
-        // OpenCL's copies take any memory of the process.
-        let registered = match &self.api {
-            Api::Cuda(device) => Some(device.lock(bytes)?),
-            Api::OpenCl(_) => None,
-        };
-        Ok(Locked { registered })
+        on_api!(Api = &self.api =>
+            Cuda(device) {
+                let registered = device.lock(bytes)?;
+                Ok(Locked { registered: Some(Box::new(registered)) })
+            }
+            OpenCl(_) { Ok(Card::lock(bytes)) }
+        )
     }
 
     /// Whether `bytes`, from their first to their last, lie in memory page-locked for the GPUs.
     #[must_use]
     pub fn is_locked(&self, bytes: &[u8]) -> bool {
-        match &self.api {
-            Api::Cuda(device) => device.is_locked(bytes),
-            Api::OpenCl(_) => true,
-        }
+        on_api!(Api = &self.api =>
+            Cuda(device) { device.is_locked(bytes) }
+            OpenCl(_) { Card::is_locked(bytes) }
+        )
     }
 
     /// `len` bytes of zeroed page-locked host memory, which every GPU copies from directly.
