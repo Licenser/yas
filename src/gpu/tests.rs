@@ -1,9 +1,10 @@
+use super::cuda::{self, pooled};
 use super::{
     Api, Architecture, Buffer, Bytes, Capability, CopyMemory, Download, FEW_TOKENS, Form, Gpu,
     GpuError, GpuMatrix, INLINE_FILLED, INLINE_PIECE, LANDING, MATRIX_ALIGN, MOST_MATRICES,
     Ordinal, Queue, SPAN_ALIGN, STAGE, Slice, Timing, TokenRows, Tokens, architecture,
     cuda_in_turn, each_architecture, fixture::alone, gpu_of, in_turn, int8_row_bytes, monotonic_ns,
-    own_of_each_cuda_architecture, own_with_stand_ins, pooled, retrying,
+    own_of_each_cuda_architecture, own_with_stand_ins, retrying,
 };
 use crate::backend::{Grouped, Levels, Many};
 use crate::deepseek41::fixture::Reference;
@@ -1684,15 +1685,15 @@ fn within_hang(done: impl Fn() -> bool) -> bool {
 /// it is done.
 fn reported_around_a_hold(gpu: &Gpu) -> [Vec<&'static CStr>; 2] {
     // A stream of its own, so other tests' work waits for none of this.
-    let cuda = gpu.stream.cuda().unwrap();
-    let stream = Queue::of_cuda(cuda.context().new_stream().unwrap());
+    let context = gpu.stream.cuda().stream().context();
+    let stream = Queue::of_cuda(cuda::Queue::of(context.new_stream().unwrap()));
     let mut buffer = gpu.zeros(1).unwrap();
     let mut timing = Timing::default();
     let mut zeroed = || stream.zero(&mut buffer.slice_mut(..));
     timing.time(&stream, c"done", 4, &mut zeroed).unwrap();
     stream.synchronize().unwrap();
     let running = || {
-        let hold = held(stream.cuda().unwrap());
+        let hold = held(stream.cuda().stream());
         zeroed()?;
         Ok(hold)
     };
@@ -1728,7 +1729,7 @@ fn asking_for_memory_leaves_the_thread_in_its_context() {
             .filter(|&ordinal| ordinal != gpu.ordinal())
         {
             let working = Gpu::new(ordinal).unwrap();
-            let context = working.stream.cuda().unwrap().context();
+            let context = working.stream.cuda().stream().context();
             context.bind_to_thread().unwrap();
             gpu.memory().unwrap();
             let current = result::ctx::get_current().unwrap();
@@ -1812,7 +1813,7 @@ fn values_uploaded_ahead_pass_the_work_before() {
     let values: Vec<f32> = (0..8).flat_map(|_| 0..=u16::MAX).map(f32::from).collect();
     alone(|| {
         for gpu in own_of_each_cuda_architecture() {
-            let hold = held(gpu.stream.cuda().unwrap());
+            let hold = held(gpu.stream.cuda().stream());
             let fill = |to: &mut [f32]| to.copy_from_slice(&values);
             let ahead = gpu.upload_ahead(values.len(), fill).unwrap();
             let read = gpu.queue_download(&ahead).unwrap();
@@ -1945,7 +1946,7 @@ fn downloads_land_in_the_memory_locked_for_them() {
 #[test]
 fn lent_memory_goes_back_whole() {
     for gpu in cuda_in_turn() {
-        let Api::Cuda { lent, .. } = &gpu.api else {
+        let Api::Cuda(cuda::Device { lent, .. }) = &gpu.api else {
             unreachable!("a CUDA GPU");
         };
         let (dims, [bytes, _]) = two_matrices(13);
@@ -1990,7 +1991,7 @@ fn pool_of(gpu: &'static Gpu, values: &Slice<f32>) -> sys::CUmemoryPool {
 #[test]
 fn lasting_buffers_come_zeroed_from_a_pool_of_their_own() {
     for gpu in cuda_in_turn() {
-        let Api::Cuda { lasting: pool, .. } = &gpu.api else {
+        let Api::Cuda(cuda::Device { lasting: pool, .. }) = &gpu.api else {
             unreachable!("a CUDA GPU");
         };
         let lasting = gpu.lasting_zeros(1000).unwrap();

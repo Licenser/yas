@@ -1,0 +1,465 @@
+//! A CUDA GPU's memory, queues, events and kernels, as `gpu::handles` hands them out.
+
+use crate::gpu::handles::Waits;
+use crate::gpu::{DeviceRepr, GpuError, LaunchConfig, ValidAsZeroBits};
+use cudarc::driver::sys::{self, CU_MEMHOSTALLOC_PORTABLE, CUevent_flags};
+use cudarc::driver::{
+    self, CudaEvent, CudaFunction, CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtr,
+    DevicePtrMut, DriverError, LaunchArgs, PinnedHostSlice, PushKernelArg, result,
+};
+use std::mem::ManuallyDrop;
+use std::ops::RangeBounds;
+use std::sync::Arc;
+use std::{ptr, slice};
+
+/// Orders a queue's later work after a use of memory by its address, once dropped.
+pub(crate) use cudarc::driver::SyncOnDrop as Access;
+
+/// A value as CUDA holds it: in the same bytes, with the traits its calls ask for.
+#[derive(Clone, Copy, Debug)]
+#[repr(transparent)]
+struct OnCuda<T>(T);
+
+// SAFETY: laid out as `T`, which is laid out as the kernels declare it.
+unsafe impl<T: DeviceRepr> driver::DeviceRepr for OnCuda<T> {}
+// SAFETY: laid out as `T`, which zeroed memory holds.
+unsafe impl<T: ValidAsZeroBits> driver::ValidAsZeroBits for OnCuda<T> {}
+
+impl<T> OnCuda<T> {
+    fn of(value: &T) -> &Self {
+        // SAFETY: `OnCuda<T>` is laid out as `T`.
+        unsafe { &*ptr::from_ref(value).cast() }
+    }
+
+    fn of_all(values: &[T]) -> &[Self] {
+        // SAFETY: as above.
+        unsafe { slice::from_raw_parts(values.as_ptr().cast(), values.len()) }
+    }
+
+    fn values(held: &[Self]) -> &[T] {
+        // SAFETY: as above.
+        unsafe { slice::from_raw_parts(held.as_ptr().cast(), held.len()) }
+    }
+
+    fn values_mut(held: &mut [Self]) -> &mut [T] {
+        // SAFETY: as above.
+        unsafe { slice::from_raw_parts_mut(held.as_mut_ptr().cast(), held.len()) }
+    }
+
+    fn into_values(held: Vec<Self>) -> Vec<T> {
+        let mut held = ManuallyDrop::new(held);
+        // SAFETY: as above, and the vector it came from does not drop.
+        unsafe { Vec::from_raw_parts(held.as_mut_ptr().cast(), held.len(), held.capacity()) }
+    }
+}
+
+/// Values in a GPU's memory, freed when dropped.
+#[derive(Debug)]
+pub(crate) struct Slice<T>(CudaSlice<OnCuda<T>>);
+
+impl<T> Slice<T> {
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn slice(&self, range: impl RangeBounds<usize>) -> View<'_, T> {
+        View(self.0.slice(range))
+    }
+
+    pub(crate) fn slice_mut(&mut self, range: impl RangeBounds<usize>) -> ViewMut<'_, T> {
+        ViewMut(self.0.slice_mut(range))
+    }
+
+    pub(crate) fn split_at_mut(&mut self, mid: usize) -> (ViewMut<'_, T>, ViewMut<'_, T>) {
+        let (low, high) = self.0.split_at_mut(mid);
+        (ViewMut(low), ViewMut(high))
+    }
+
+    pub(crate) fn queue(&self) -> Queue {
+        Queue(Arc::clone(self.0.stream()))
+    }
+
+    pub(crate) fn device_ptr<'a>(&'a self, queue: &'a Queue) -> (u64, Access<'a>) {
+        self.0.device_ptr(&queue.0)
+    }
+
+    pub(crate) fn device_ptr_mut<'a>(&'a mut self, queue: &'a Queue) -> (u64, Access<'a>) {
+        self.0.device_ptr_mut(&queue.0)
+    }
+
+    /// The memory's address, which stays allocated until [`Queue::upgrade`] takes it back.
+    pub(crate) fn leak(self) -> u64 {
+        self.0.leak()
+    }
+}
+
+impl<T: DeviceRepr> Slice<T> {
+    pub(crate) fn to_vec(&self) -> Result<Vec<T>, DriverError> {
+        Ok(OnCuda::into_values(self.0.stream().clone_dtoh(&self.0)?))
+    }
+}
+
+impl<T: DeviceRepr> Clone for Slice<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+/// A part of a [`Slice`], to read.
+#[derive(Debug)]
+pub(crate) struct View<'a, T>(CudaView<'a, OnCuda<T>>);
+
+impl<'a, T> View<'a, T> {
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn slice(&self, range: impl RangeBounds<usize>) -> Self {
+        Self(self.0.slice(range))
+    }
+
+    /// The first `len` values of type `S` its bytes hold, if it holds as many bytes.
+    ///
+    /// # Safety
+    ///
+    /// The bytes are valid values of `S`.
+    pub(crate) unsafe fn transmute<S>(&self, len: usize) -> Option<View<'a, S>> {
+        // SAFETY: as the caller ensures.
+        unsafe { self.0.transmute(len) }.map(View)
+    }
+
+    pub(crate) fn device_ptr<'b>(&'b self, queue: &'b Queue) -> (u64, Access<'b>) {
+        self.0.device_ptr(&queue.0)
+    }
+}
+
+/// A part of a [`Slice`], to write.
+#[derive(Debug)]
+pub(crate) struct ViewMut<'a, T>(CudaViewMut<'a, OnCuda<T>>);
+
+impl<T> ViewMut<'_, T> {
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn slice(&self, range: impl RangeBounds<usize>) -> View<'_, T> {
+        View(self.0.slice(range))
+    }
+
+    pub(crate) fn slice_mut(&mut self, range: impl RangeBounds<usize>) -> ViewMut<'_, T> {
+        ViewMut(self.0.slice_mut(range))
+    }
+
+    /// The first `len` values of type `S` its bytes hold, to write, if it holds as many bytes.
+    ///
+    /// # Safety
+    ///
+    /// Any bytes written are valid values of `T`.
+    pub(crate) unsafe fn transmute_mut<S>(&mut self, len: usize) -> Option<ViewMut<'_, S>> {
+        // SAFETY: as the caller ensures.
+        unsafe { self.0.transmute_mut(len) }.map(ViewMut)
+    }
+
+    pub(crate) fn as_view(&self) -> View<'_, T> {
+        View(self.0.as_view())
+    }
+
+    pub(crate) fn device_ptr<'b>(&'b self, queue: &'b Queue) -> (u64, Access<'b>) {
+        self.0.device_ptr(&queue.0)
+    }
+
+    pub(crate) fn device_ptr_mut<'b>(&'b mut self, queue: &'b Queue) -> (u64, Access<'b>) {
+        self.0.device_ptr_mut(&queue.0)
+    }
+}
+
+/// A stream, which runs its work in order.
+#[derive(Clone, Debug)]
+pub(crate) struct Queue(pub(super) Arc<CudaStream>);
+
+impl Queue {
+    pub(crate) fn of(stream: Arc<CudaStream>) -> Self {
+        Self(stream)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stream(&self) -> &Arc<CudaStream> {
+        &self.0
+    }
+
+    /// Whether `other` is this queue.
+    pub(crate) fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Makes the queue's device current on this thread.
+    pub(crate) fn bind(&self) -> Result<(), DriverError> {
+        self.0.context().bind_to_thread()
+    }
+
+    /// `len` values of memory for the queue's work.
+    ///
+    /// # Safety
+    ///
+    /// The values are written before they are read.
+    pub(crate) unsafe fn alloc<T: DeviceRepr>(&self, len: usize) -> Result<Slice<T>, DriverError> {
+        // SAFETY: as the caller ensures.
+        Ok(Slice(unsafe { self.0.alloc(len) }?))
+    }
+
+    /// `len` zeros, in memory for the queue's work.
+    pub(crate) fn alloc_zeros<T: DeviceRepr + ValidAsZeroBits>(
+        &self,
+        len: usize,
+    ) -> Result<Slice<T>, DriverError> {
+        Ok(Slice(self.0.alloc_zeros(len)?))
+    }
+
+    /// The `len` values at `at`, as a slice of the queue's that frees them when dropped.
+    ///
+    /// # Safety
+    ///
+    /// `at` holds `len` values, allocated on the queue's device and owned by none else.
+    pub(crate) unsafe fn upgrade<T>(&self, at: u64, len: usize) -> Slice<T> {
+        // SAFETY: as the caller ensures.
+        Slice(unsafe { self.0.upgrade_device_ptr(at, len) })
+    }
+
+    /// Queues a copy of `from` into `to`.
+    pub(crate) fn upload<T: DeviceRepr>(
+        &self,
+        from: &[T],
+        to: &mut ViewMut<'_, T>,
+    ) -> Result<(), DriverError> {
+        self.0.memcpy_htod(OnCuda::of_all(from), &mut to.0)
+    }
+
+    /// Queues a copy of `bytes` to the GPU memory at `to`.
+    ///
+    /// # Safety
+    ///
+    /// `to` holds as many bytes, and `bytes` stay as they are until the queue copied them.
+    pub(crate) unsafe fn upload_raw(&self, to: u64, bytes: &[u8]) -> Result<(), DriverError> {
+        // SAFETY: as the caller ensures.
+        unsafe { result::memcpy_htod_async(to, bytes, self.0.cu_stream()) }
+    }
+
+    /// Queues a copy of the GPU memory at `from` into `to`.
+    ///
+    /// # Safety
+    ///
+    /// `from` holds as many bytes as `to`, which stays until the queue copied them.
+    pub(crate) unsafe fn download_raw(&self, to: *mut [u8], from: u64) -> Result<(), DriverError> {
+        // SAFETY: as the caller ensures.
+        unsafe { sys::cuMemcpyDtoHAsync_v2(to.cast(), from, to.len(), self.0.cu_stream()) }.result()
+    }
+
+    /// Queues a copy of `from` into `to`, of as many values.
+    pub(crate) fn copy<T>(
+        &self,
+        from: &View<'_, T>,
+        to: &mut ViewMut<'_, T>,
+    ) -> Result<(), DriverError> {
+        self.0.memcpy_dtod(&from.0, &mut to.0)
+    }
+
+    /// The values of `from`, once the queue's work before is done.
+    pub(crate) fn download<T: DeviceRepr>(
+        &self,
+        from: &View<'_, T>,
+    ) -> Result<Vec<T>, DriverError> {
+        Ok(OnCuda::into_values(self.0.clone_dtoh(&from.0)?))
+    }
+
+    /// Queues the zeroing of `to`.
+    pub(crate) fn zero<T: DeviceRepr + ValidAsZeroBits>(
+        &self,
+        to: &mut ViewMut<'_, T>,
+    ) -> Result<(), DriverError> {
+        self.0.memset_zeros(&mut to.0)
+    }
+
+    /// Queues the setting of the `bytes` bytes at `at` to `byte`.
+    ///
+    /// # Safety
+    ///
+    /// `at` holds as many bytes.
+    #[cfg(test)]
+    pub(crate) unsafe fn fill_raw(
+        &self,
+        at: u64,
+        byte: u8,
+        bytes: usize,
+    ) -> Result<(), DriverError> {
+        // SAFETY: as the caller ensures.
+        unsafe { result::memset_d8_async(at, byte, bytes, self.0.cu_stream()) }
+    }
+
+    /// Waits until the queue's work is done.
+    pub(crate) fn synchronize(&self) -> Result<(), DriverError> {
+        self.0.synchronize()
+    }
+
+    /// A new event at the end of the queue's work.
+    pub(in crate::gpu) fn record(&self, waits: Waits) -> Result<Event, DriverError> {
+        Ok(Event(self.0.record_event(Some(flags(waits)))?))
+    }
+
+    /// A new event, recorded later.
+    pub(in crate::gpu) fn event(&self, waits: Waits) -> Result<Event, DriverError> {
+        Ok(Event(self.0.context().new_event(Some(flags(waits)))?))
+    }
+
+    /// Makes the work queued from now on wait for the work queued on `other` so far.
+    pub(crate) fn join(&self, other: &Self) -> Result<(), DriverError> {
+        self.0.join(&other.0)
+    }
+
+    /// `len` values of page-locked host memory, which every GPU copies directly.
+    ///
+    /// # Safety
+    ///
+    /// The values are written before they are read.
+    pub(crate) unsafe fn pinned<T: DeviceRepr>(&self, len: usize) -> Result<Host<T>, DriverError> {
+        let context = self.0.context();
+        // SAFETY: as the caller ensures.
+        let memory = unsafe { context.alloc_pinned_with_flags(len, CU_MEMHOSTALLOC_PORTABLE) }?;
+        Ok(Host(memory))
+    }
+
+    /// `len` bytes of page-locked host memory that the host writes and this GPU reads.
+    ///
+    /// # Safety
+    ///
+    /// The bytes are written before they are read.
+    pub(crate) unsafe fn staged(&self, len: usize) -> Result<Host<u8>, DriverError> {
+        // SAFETY: as the caller ensures.
+        Ok(Host(unsafe { self.0.context().alloc_pinned(len) }?))
+    }
+}
+
+/// CUDA's flags for an event that `waits` so.
+fn flags(waits: Waits) -> CUevent_flags {
+    match waits {
+        Waits::Timed => CUevent_flags::CU_EVENT_DEFAULT,
+        Waits::Asleep => CUevent_flags::CU_EVENT_BLOCKING_SYNC,
+        Waits::Awake => CUevent_flags::CU_EVENT_DISABLE_TIMING,
+    }
+}
+
+/// A point in a queue, which the GPU reaches once the work queued before it is done.
+#[derive(Debug)]
+pub(crate) struct Event(pub(super) CudaEvent);
+
+impl Event {
+    /// Waits until the GPU reaches it.
+    pub(crate) fn synchronize(&self) -> Result<(), DriverError> {
+        self.0.synchronize()
+    }
+
+    /// Whether the GPU is past it.
+    pub(crate) fn is_complete(&self) -> Result<bool, DriverError> {
+        self.0.try_is_complete()
+    }
+
+    /// Milliseconds from it to `end`, both timed and reached.
+    pub(crate) fn elapsed_ms(&self, end: &Self) -> Result<f32, DriverError> {
+        self.0.elapsed_ms(&end.0)
+    }
+
+    /// Moves it to the end of `queue`'s work.
+    pub(crate) fn record(&self, queue: &Queue) -> Result<(), DriverError> {
+        self.0.record(&queue.0)
+    }
+}
+
+/// Page-locked host memory, which the GPUs copy directly.
+#[derive(Debug)]
+pub(crate) struct Host<T>(PinnedHostSlice<OnCuda<T>>);
+
+impl<T: DeviceRepr + ValidAsZeroBits> Host<T> {
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn as_slice(&self) -> Result<&[T], DriverError> {
+        Ok(OnCuda::values(self.0.as_slice()?))
+    }
+
+    pub(crate) fn as_mut_slice(&mut self) -> Result<&mut [T], DriverError> {
+        Ok(OnCuda::values_mut(self.0.as_mut_slice()?))
+    }
+
+    pub(crate) fn as_mut_ptr(&mut self) -> Result<*mut T, DriverError> {
+        Ok(self.0.as_mut_ptr()?.cast())
+    }
+}
+
+/// A kernel loaded onto a GPU.
+#[derive(Clone, Debug)]
+pub(crate) struct Function(pub(super) CudaFunction);
+
+/// A launch of a kernel on a queue, its arguments added in the order the kernel takes them.
+pub(crate) struct Launch<'a>(LaunchArgs<'a>);
+
+impl<'a> Launch<'a> {
+    /// A launch of `function` on `queue`.
+    pub(crate) fn on(queue: &'a Queue, function: &'a Function) -> Self {
+        Self(queue.0.launch_builder(&function.0))
+    }
+
+    pub(crate) fn value<T: DeviceRepr>(&mut self, value: &'a T) {
+        self.0.arg(OnCuda::of(value));
+    }
+
+    pub(crate) fn slice<T>(&mut self, slice: &'a Slice<T>) {
+        self.0.arg(&slice.0);
+    }
+
+    pub(crate) fn slice_mut<T>(&mut self, slice: &'a mut Slice<T>) {
+        self.0.arg(&mut slice.0);
+    }
+
+    pub(crate) fn view<T>(&mut self, view: &'a View<'_, T>) {
+        self.0.arg(&view.0);
+    }
+
+    pub(crate) fn view_mut<T>(&mut self, view: &'a mut ViewMut<'_, T>) {
+        self.0.arg(&mut view.0);
+    }
+
+    /// Queues the kernel on `config`'s grid, all its blocks running at once.
+    ///
+    /// # Safety
+    ///
+    /// As [`Launch::launch`].
+    pub(crate) unsafe fn launch_cooperative(
+        &mut self,
+        config: LaunchConfig,
+    ) -> Result<(), GpuError> {
+        // SAFETY: as the caller ensures.
+        unsafe { self.0.launch_cooperative(config.into()) }?;
+        Ok(())
+    }
+
+    /// Queues the kernel on `config`'s grid.
+    ///
+    /// # Safety
+    ///
+    /// The arguments are those the kernel takes, and it stays within the memory they give it.
+    pub(crate) unsafe fn launch(&mut self, config: LaunchConfig) -> Result<(), GpuError> {
+        // SAFETY: as the caller ensures.
+        unsafe { self.0.launch(config.into()) }?;
+        Ok(())
+    }
+}
+
+impl From<LaunchConfig> for driver::LaunchConfig {
+    fn from(config: LaunchConfig) -> Self {
+        Self {
+            grid_dim: config.grid_dim,
+            block_dim: config.block_dim,
+            shared_mem_bytes: config.shared_mem_bytes,
+        }
+    }
+}

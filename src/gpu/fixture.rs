@@ -64,7 +64,7 @@ pub(crate) fn own_with_stand_ins() -> impl Iterator<Item = Own> {
 /// [`own_of_each_architecture`] of the architectures CUDA runs, for what only CUDA has: graphs,
 /// memory pools, waits in a stream for a word in memory.
 pub(crate) fn own_of_each_cuda_architecture() -> impl Iterator<Item = Own> {
-    let cuda = super::cuda_count().unwrap();
+    let cuda = super::cuda::count().unwrap();
     let ordinals = Gpu::roomiest_of_each_architecture().unwrap().into_iter();
     let owned = ordinals
         .filter(move |ordinal| ordinal.0 < cuda)
@@ -158,7 +158,7 @@ pub(crate) fn in_turn() -> impl Iterator<Item = &'static Gpu> {
 
 /// [`in_turn`] of the architectures CUDA runs, for what only CUDA has.
 pub(crate) fn cuda_in_turn() -> impl Iterator<Item = &'static Gpu> {
-    in_turn().filter(|gpu| gpu.stream.cuda().is_some())
+    in_turn().filter(|gpu| gpu.stream.captures())
 }
 
 /// Set in a process that runs one test alone.
