@@ -13,7 +13,7 @@ use crate::drafting::{Breaker, DraftCounts, Due, Verify};
 use crate::experts::profile::Profile;
 use crate::experts::{ExpertId, Picks};
 use crate::generate::Answered;
-use crate::gpu::{Bytes, own_of_each_architecture};
+use crate::gpu::{Bytes, GpuError, own_of_each_architecture};
 use crate::model::fixture::{
     BEGIN, CONTEXT, END, QWEN4, Tiny, deepseek41, deepseek41_files, drafts_of, each_of, ids,
     on_each, on_each_counting, thinker,
@@ -1809,6 +1809,84 @@ fn a_drafter_rests_and_returns_in_every_conversation() {
         for conversation in [&mut first, &mut second] {
             let prompt = after(conversation, 11);
             assert!(answer(conversation, &mut rests, prompt, 4), "drafts again");
+        }
+    });
+}
+
+/// Has a read of the next pass of `model` give up waiting.
+fn give_up(model: &mut Model) {
+    match model {
+        Model::Qwen4(model) => model.give_up(),
+        Model::DeepSeek(_) => unreachable!("a Qwen4 model"),
+    }
+}
+
+/// An answer goes on where a read of its prompt gave up, before the conversation has a mark and
+/// after, as if none had: with drafts, without, and with a drafter that rests and stays at rest.
+#[test]
+fn an_answer_goes_on_after_a_read_that_gave_up() {
+    each_of(&QWEN4, |tiny| {
+        let Tiny { model, drafter, .. } = tiny;
+        for (drafts, rests) in [(true, false), (false, false), (true, true)] {
+            let drafting = || Drafting::of(model, drafter.as_ref(), PAYING, CONTEXT);
+            let drafting = drafts.then(drafting).flatten();
+            let mut conversation = Conversation::new(model, drafting);
+            let mut breaker = Breaker::new("1:64:64".parse().unwrap());
+            if rests {
+                breaker = resting("1:64:64");
+            }
+            let mut prompt: Vec<TokenId> = (2..7).map(TokenId).collect();
+            for next in [9, 11] {
+                give_up(model);
+                let (answered, events) =
+                    turn(model, &mut conversation, &mut breaker, prompt.clone(), 6);
+                let plain = alone(model, prompt, 6);
+                assert_eq!(apart(events).0, apart(plain).0, "{drafts} {rests}");
+                assert_eq!(answered.drafted.0 > 0, drafts && !rests);
+                prompt = after(&conversation, next);
+            }
+        }
+    });
+}
+
+/// Where a read gives up inside an answer, the conversation goes back to its prompt's end and gives
+/// the logits a conversation gives whose reads all ran, there and after the next token.
+#[test]
+fn a_conversation_reads_its_answer_again_after_a_read_that_gave_up() {
+    each_of(&QWEN4, |tiny| {
+        let prompt = ids(&[0, 5, 6, 7, 8]);
+        for (with_drafts, answered) in [(true, 1), (true, 4), (false, 1), (false, 4)] {
+            let [(mut whole, marks), (mut conversation, _)] = [(); 2].map(|()| {
+                let drafts = drafts_of(&tiny.model, tiny.drafter.as_ref(), with_drafts);
+                let mut conversation = Conversation::new(&tiny.model, drafts);
+                let (_, marks) = conversation.resume(&prompt, &[], &tiny.model, &FORM);
+                let read = conversation.feed(&prompt, Phase::Answer, &tiny.model, &marks);
+                read.unwrap();
+                (conversation, marks)
+            });
+            let answer = ids(&[20, 33, 21, 34, 22][..=answered]);
+            let want: Vec<Vec<f32>> = (answer.chunks(1))
+                .map(|token| whole.feed(token, Phase::Answer, &tiny.model, &marks))
+                .collect::<Result<_, _>>()
+                .unwrap();
+
+            let (before, [last, next]) = answer.split_last_chunk().unwrap();
+            for token in before.chunks(1) {
+                (conversation.feed(token, Phase::Answer, &tiny.model, &marks)).unwrap();
+            }
+            give_up(&mut tiny.model);
+            let spoiled = conversation.feed(&[*last], Phase::Answer, &tiny.model, &marks);
+            assert!(matches!(spoiled, Err(GpuError::GaveUp)), "{spoiled:?}");
+            let again = conversation.undo(&tiny.model);
+            assert_eq!(again, answer[..answered], "the tokens after the prompt");
+            assert_eq!(conversation.read, prompt);
+            for (tokens, want) in [&again[..], &[*next]]
+                .into_iter()
+                .zip(&want[answered - 1..])
+            {
+                let got = conversation.feed(tokens, Phase::Answer, &tiny.model, &marks);
+                tiny.assert_agree(&got.unwrap(), want, &format!("{with_drafts} {tokens:?}"));
+            }
         }
     });
 }

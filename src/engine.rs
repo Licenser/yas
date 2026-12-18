@@ -505,6 +505,14 @@ impl<'d, 'a> Conversation<'d, 'a> {
         }
     }
 
+    /// Takes the sequence in `model` back to its last mark, or starts a new one where it has none,
+    /// and gives the tokens it had read from there on.
+    fn undo(&mut self, model: &Model) -> Vec<TokenId> {
+        let mut read = self.read.clone();
+        self.go_back(model, Position::after(read.len()));
+        read.split_off(self.read.len())
+    }
+
     /// Feeds `tokens` to the sequence in `model` and gives the logits after the last of them, or
     /// of no tokens those kept at its end. It marks the sequence at the places of `marks` among
     /// the tokens: in front of user turns and of a trailer, the tokens in front of each read in a
@@ -1058,16 +1066,30 @@ fn answer<'d, 'a>(
     breaker: Option<&mut Breaker>,
 ) -> Answered {
     let (read, marks) = conversation.resume(&job.prompt, &job.users, model, &job.form);
-    if let (Some(breaker), Some(drafting)) = (&breaker, &mut conversation.drafts) {
-        drafting.rest(breaker.rests());
-    }
-    let before = conversation.counts();
+    let rests = breaker.as_ref().map(|breaker| breaker.rests());
+    let rest = |conversation: &mut Conversation| {
+        if let (Some(rests), Some(drafting)) = (rests, &mut conversation.drafts) {
+            drafting.rest(rests);
+        }
+    };
+    rest(conversation);
+    let mut before = conversation.counts();
     let mut answered = generate::answer(job, read, tokenizer, context, |tokens, phase| {
-        let held = conversation.read.len();
-        let reads = Position::after(held)..Position::after(held + tokens.len());
-        idle.fit(model, &mut conversation.sequence, &reads);
-        (conversation.feed(tokens, phase, model, &marks))
-            .unwrap_or_else(|err| panic!("the GPU cannot run the pass: {err}"))
+        let mut feed = |conversation: &mut Conversation<'d, 'a>, tokens: &[TokenId]| {
+            let held = conversation.read.len();
+            let reads = Position::after(held)..Position::after(held + tokens.len());
+            idle.fit(model, &mut conversation.sequence, &reads);
+            conversation.feed(tokens, phase, model, &marks)
+        };
+        let mut logits = feed(conversation, tokens);
+        if let Err(err @ GpuError::GaveUp) = &logits {
+            tracing::warn!("{err}; the conversation is read again from its last mark");
+            let again = conversation.undo(model);
+            rest(conversation);
+            before = conversation.counts();
+            logits = feed(conversation, &again);
+        }
+        logits.unwrap_or_else(|err| panic!("the GPU cannot run the pass: {err}"))
     });
     let drafts = (conversation.settle(model, before))
         .unwrap_or_else(|err| panic!("the GPU cannot take the drafts back: {err}"));

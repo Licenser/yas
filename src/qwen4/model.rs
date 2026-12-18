@@ -620,6 +620,12 @@ impl<'a> Model<'a> {
         Ok(())
     }
 
+    /// Has a read of the next pass give up waiting.
+    #[cfg(test)]
+    pub(crate) fn give_up(&mut self) {
+        self.kernels.give_up();
+    }
+
     /// Names a single token's reads, routes and writes that no tuned kernel fits.
     fn general(&self) -> Vec<String> {
         let (gpu, k, config) = (self.gpu, &self.kernels, &self.config);
