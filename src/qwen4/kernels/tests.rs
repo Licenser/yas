@@ -585,7 +585,7 @@ proptest! {
 }
 
 /// The routed read takes a read the persistent read takes and an f32 router it has a kernel for,
-/// where the GPU runs its blocks at once.
+/// where the GPU runs its blocks at once. Where none is, separate launches read a single token.
 #[test]
 fn a_routed_read_takes_the_routers_it_has_kernels_for() {
     for kernels in KERNELS.each() {
@@ -593,11 +593,14 @@ fn a_routed_read_takes_the_routers_it_has_kernels_for() {
         let q8 = |rows, cols, seed| drawn(gpu, GgmlType::Q8_0, rows, cols, seed);
         let (down, up) = (q8(260, 8192, 1), q8(8192, 256, 2));
         let router = f32_matrix(gpu, &values(3, 256 * 2048, 0.05), 256);
-        let fits = runs_at_once(kernels, down.rows());
+        let fits = runs_at_once(kernels, down.rows())
+            && kernels.routed_read(up.kind(), ROUTE_SHAPE).is_some();
         assert_eq!(
             kernels.routes_in_read(&down, &up, &router, 2048, 4, 8),
             fits
         );
+        assert_eq!(kernels.reads_persistent(&down, &up, 2048, 4, 1), fits);
+        assert!(kernels.general_route([&down, &up], &router, 4, 8).is_none());
         assert!(!kernels.routes_in_read(&down, &up, &router, 2048, 4, 6));
         let fewer = f32_matrix(gpu, &values(4, 128 * 2048, 0.05), 128);
         assert!(!kernels.routes_in_read(&down, &up, &fewer, 2048, 4, 8));

@@ -111,7 +111,7 @@ impl Backend for Turing {
             &[
                 (WeightType::Q4_K, reads!(qwen4, Q4_K, few)),
                 (WeightType::Q6_K, reads!(qwen4, Q6_K, few)),
-                (WeightType::Q8_0, reads!(qwen4, Q8_0, one few routed)),
+                (WeightType::Q8_0, reads!(qwen4, Q8_0, few)),
             ]
         }
     }

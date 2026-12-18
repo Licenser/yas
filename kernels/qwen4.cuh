@@ -534,8 +534,7 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* __restric
                                                            sums, arrived, down_rows, blocks, eps, tokens);             \
     }
 
-// Qwen4-35B-A3B's streams: 4 copies of 2048, through a bottleneck of 256, for a single token and for a few.
-HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, 4, 2048, 256, 1, )
+// Qwen4-35B-A3B's streams: 4 copies of 2048, through a bottleneck of 256, for a few tokens.
 HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, 4, 2048, 256, PERSIST_TOKENS, _few)
 HYPER_READ_PERSISTENT(q4_k, Q4KLevels, 4, 2048, 256, PERSIST_TOKENS, _few)
 HYPER_READ_PERSISTENT(q6_k, Q6KLevels, 4, 2048, 256, PERSIST_TOKENS, _few)
@@ -635,9 +634,6 @@ __device__ __forceinline__ void hyper_read_routed(const float* __restrict__ stre
                                                                 x_row, sums, arrived, router, bias, logits, ids,       \
                                                                 weights, down_rows, blocks, eps);                      \
     }
-
-// Qwen4-35B-A3B's router: 256 experts, 8 picked a token.
-HYPER_READ_ROUTED(q8_0, Q8_0Levels, 4, 2048, 256, 256, 8)
 
 // Block `blockIdx.x` of `Levels::ROWS` warps, `single_lanes` lanes a row: a single token's products of the rows of `w`
 // with its int8 row `x`, as single_products gives them, each added to the token's `copies` streams as hyper_write adds

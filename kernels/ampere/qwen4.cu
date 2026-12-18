@@ -5,9 +5,12 @@
 
 ATTEND_GROUPS(Ampere)
 
-// A single token's reads through up projections of K-quants, which outrun separate launches on Ampere, and its routed
-// reads.
+// A single token's reads of Qwen4-35B-A3B's streams, which outrun separate launches on Ampere.
 HYPER_READ_PERSISTENT(q4_k, Q4KLevels, 4, 2048, 256, 1, )
 HYPER_READ_PERSISTENT(q6_k, Q6KLevels, 4, 2048, 256, 1, )
+HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, 4, 2048, 256, 1, )
+
+// Those reads with the route of its router: 256 experts, 8 picked a token.
 HYPER_READ_ROUTED(q4_k, Q4KLevels, 4, 2048, 256, 256, 8)
 HYPER_READ_ROUTED(q6_k, Q6KLevels, 4, 2048, 256, 256, 8)
+HYPER_READ_ROUTED(q8_0, Q8_0Levels, 4, 2048, 256, 256, 8)
