@@ -896,11 +896,12 @@ KERNEL void pick_mask(__global const uint* restrict picks, __global const int* r
 // `gate_offset` on in `gates`), goes to its head of `out`; split, the block leaves each head's running maximum (in
 // base 2), sum and output in its slot of `parts` for merge_groups. Two neighbouring threads take a row of the 64,
 // a token's head, each half its dims.
-KERNEL void attend_groups(__global const ushort* queries, __global const ushort* keys, __global const ushort* values,
-                          __global const float* gates, int gate_stride, int gate_offset, Written out, int heads,
-                          int kv_heads, int tokens, int start, float scale, __global float* parts, int part,
-                          __global const uchar* mask, int mask_stride, __global const uint* blocks, int block_count,
-                          int block_rows, int own) {
+KERNEL_HOLDING void attend_groups(__global const ushort* queries, __global const ushort* keys,
+                                  __global const ushort* values, __global const float* gates, int gate_stride,
+                                  int gate_offset, Written out, int heads, int kv_heads, int tokens, int start,
+                                  float scale, __global float* parts, int part, __global const uchar* mask,
+                                  int mask_stride, __global const uint* blocks, int block_count, int block_rows,
+                                  int own) {
 #define D GROUP_DIM
 #define T GROUP_KEYS
 #define HALF_D (GROUP_DIM / 2)

@@ -61,9 +61,11 @@ const ARCHITECTURES: [(&str, &[&str]); 2] = [
 ];
 
 /// The variants of the OpenCL sources, and what the preprocessor defines for each.
-const VARIANTS: [(&str, &[&str]); 1] = [
+const VARIANTS: [(&str, &[&str]); 2] = [
     // The portable forms, with warps of 32 as Intel's subgroups and NVIDIA's PTX give them.
     ("opencl", &[]),
+    // Xe2's matrix engine on subgroups of 16 for the tiles of int8 products.
+    ("xe2", &["-DXE2=1"]),
 ];
 
 fn main() {

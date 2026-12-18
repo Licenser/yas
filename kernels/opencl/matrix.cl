@@ -739,6 +739,105 @@ inline void write_few(const float* sums, int count, int lanes, int row, int rows
 
 #define TILE_LOCALS (__local uchar*)xq, (__local uchar*)wq, x_scales, x_sums, w_scales, w_minimums
 
+#if XE2
+// The int8 kernels of several tokens in tiles on Xe2's matrix engine, as the portable ones below take them: 16
+// subgroups of 16 a block of 128 rows, subgroup `s` taking the 16 rows from `16 (s % 8)` and half the tokens.
+// Each work-item decodes a row of its own, and DPAS multiplies 8 tokens' levels with the 16 rows', 32 columns at
+// a time; the products and their scales add up in the order of the portable kernels', so the sums are theirs.
+#define XE2_TILE(name, NAME, TOKENS)                                                                               \
+    inline void xe2_tile_##name##_##TOKENS(__global const Block_##name* w, __global const uchar* x,               \
+                                           __global const uint* x_rows, __global float* out, int rows, int cols,  \
+                                           int first_token, int count, int first_step, int last_step) {           \
+        const int lane = lane_16(), sub = threadIdx_x / 16;                                                        \
+        const int row = blockIdx_x * 128 + 16 * (sub % 8) + lane, first = sub / 8 * (TOKENS / 2);                 \
+        const size_t row_bytes = int8_row_bytes(cols);                                                             \
+        __global const Block_##name* blocks = w + (size_t)min(row, rows - 1) * (cols / NAME##_VALUES);            \
+        float acc[TOKENS / 16][8];                                                                                 \
+        _Pragma("unroll") for (int g = 0; g < TOKENS / 16; ++g) {                                                  \
+            _Pragma("unroll") for (int t = 0; t < 8; ++t) {                                                        \
+                acc[g][t] = 0.0f;                                                                                  \
+            }                                                                                                      \
+        }                                                                                                          \
+        for (int step = first_step; step < last_step; ++step) {                                                    \
+            int q[2][16];                                                                                          \
+            float d[2][64 / NAME##_SCALE], m[2][64 / NAME##_SCALE];                                                \
+            decode_##name(blocks, step * 128, q[0], d[0], m[0]);                                                   \
+            decode_##name(blocks, step * 128 + 64, q[1], d[1], m[1]);                                              \
+            _Pragma("unroll") for (int g = 0; g < TOKENS / 16; ++g) {                                              \
+                /* Lane `t` holds token `t % 8`'s row; a token past the tile reads its last, never written. */     \
+                const int token = first_token + min(first + 8 * g + lane % 8, count - 1);                          \
+                const ulong at = (x_rows != 0 ? (ulong)x_rows[token] : (ulong)token) * row_bytes;                  \
+                __global const float* x_scales = (__global const float*)(x + at + cols);                           \
+                _Pragma("unroll") for (int c = 0; c < 4; ++c) {                                                    \
+                    const int group = step * 4 + c;                                                                \
+                    const float x_scale = x_scales[group];                                                         \
+                    const float x_sum = NAME##_MINIMUMS ? x_scales[cols / 32 + group] : 0.0f;                      \
+                    short levels[8];                                                                               \
+                    _Pragma("unroll") for (int t = 0; t < 8; ++t) {                                                \
+                        const ulong from = shuffle_16_ul(at, t) + step * 128 + 32 * c;                             \
+                        levels[t] = ((__global const short*)(x + from))[lane];                                     \
+                    }                                                                                              \
+                    const short8 a = vload8(0, levels);                                                            \
+                    const int* b = q[c / 2] + 8 * (c % 2);                                                         \
+                    _Pragma("unroll") for (int h = 0; h < 32 / NAME##_SCALE; ++h) {                                \
+                        /* A scale of 16 levels takes its half of the 32, the other half zero. */                  \
+                        const int8 column = NAME##_SCALE == 32                                                     \
+                            ? vload8(0, b)                                                                         \
+                            : h == 0 ? (int8)(vload4(0, b), (int4)(0)) : (int8)((int4)(0), vload4(1, b));          \
+                        int dot[8];                                                                                \
+                        vstore8(dpas_i8(a, column, (int8)(0)), 0, dot);                                            \
+                        const float d_w = d[c / 2][(c % 2) * (32 / NAME##_SCALE) + h];                             \
+                        const float m_w = m[c / 2][(c % 2) * (32 / NAME##_SCALE) + h];                             \
+                        _Pragma("unroll") for (int t = 0; t < 8; ++t) {                                            \
+                            acc[g][t] = fma((float)dot[t] * shuffle_16_f(x_scale, t), d_w, acc[g][t]);             \
+                            if (NAME##_MINIMUMS) {                                                                 \
+                                acc[g][t] = fma(-shuffle_16_f(x_sum, t), m_w, acc[g][t]);                          \
+                            }                                                                                      \
+                        }                                                                                          \
+                    }                                                                                              \
+                }                                                                                                  \
+            }                                                                                                      \
+        }                                                                                                          \
+        _Pragma("unroll") for (int g = 0; g < TOKENS / 16; ++g) {                                                  \
+            _Pragma("unroll") for (int t = 0; t < 8; ++t) {                                                        \
+                const int r = first + 8 * g + t;                                                                   \
+                if (r < count && row < rows) {                                                                     \
+                    out[(size_t)(first_token + r) * rows + row] = acc[g][t];                                       \
+                }                                                                                                  \
+            }                                                                                                      \
+        }                                                                                                          \
+    }
+
+#define INT8_PRODUCTS(name, NAME)                                                                                  \
+    XE2_TILE(name, NAME, 32)                                                                                       \
+    XE2_TILE(name, NAME, 128)                                                                                      \
+    __kernel SUBGROUPS_16 void int8_##name(__global const Block_##name* w, __global const uchar* x,               \
+                                           __global float* out, int rows, int cols, int tokens, int steps) {       \
+        const int first = blockIdx_y * 128, step = blockIdx_z * steps;                                             \
+        xe2_tile_##name##_128(w, x, 0, out + blockIdx_z * (size_t)tokens * rows, rows, cols, first,                \
+                              min(128, tokens - first), step, min(step + steps, cols / 128));                      \
+    }                                                                                                              \
+    __kernel SUBGROUPS_16 void int8_##name##_32(__global const Block_##name* w, __global const uchar* x,           \
+                                                __global float* out, int rows, int cols, int tokens, int steps) {  \
+        const int first = blockIdx_y * 32, step = blockIdx_z * steps;                                              \
+        xe2_tile_##name##_32(w, x, 0, out + blockIdx_z * (size_t)tokens * rows, rows, cols, first,                 \
+                             min(32, tokens - first), step, min(step + steps, cols / 128));                        \
+    }                                                                                                              \
+    __kernel SUBGROUPS_16 void int8_grouped_##name(__global const ulong* matrices, __global const int* tiles,      \
+                                                   __global const uchar* x, __global const uint* x_rows,           \
+                                                   __global float* out, int rows, int cols) {                      \
+        __global const int* tile = tiles + 3 * blockIdx_y;                                                         \
+        xe2_tile_##name##_32((__global const Block_##name*)matrices[tile[0]], x, x_rows, out, rows, cols,          \
+                             tile[1], tile[2], 0, cols / 128);                                                     \
+    }                                                                                                              \
+    __kernel SUBGROUPS_16 void int8_grouped_##name##_128(__global const ulong* matrices, __global const int* tiles,\
+                                                         __global const uchar* x, __global const uint* x_rows,     \
+                                                         __global float* out, int rows, int cols) {                \
+        __global const int* tile = tiles + 3 * blockIdx_y;                                                         \
+        xe2_tile_##name##_128((__global const Block_##name*)matrices[tile[0]], x, x_rows, out, rows, cols,         \
+                              tile[1], tile[2], 0, cols / 128);                                                    \
+    }
+#else
 // The int8 kernels of several tokens in tiles. Each tile of the grouped kernels is three ints: the matrix of
 // `matrices`, its first token and its count; token `i` reads int8 row `x_rows[i]` of `x`, or row `i` without a
 // list. The others take `steps` steps of 128 columns a block from `blockIdx.z * steps` on, into their part of
@@ -775,6 +874,8 @@ inline void write_few(const float* sums, int count, int lanes, int row, int rows
         int8_tile_##name((__global const Block_##name*)matrices[tile[0]], x, x_rows, out, rows, cols, tile[1],     \
                          tile[2], 0, cols / 128, 128, TILE_LOCALS);                                                \
     }
+
+#endif
 
 #define ALL_INT8(name, NAME)                                                                                       \
     SINGLE_PRODUCTS(name, NAME)                                                                                    \

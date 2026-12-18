@@ -107,6 +107,62 @@ inline void syncwarp(void) {
 #endif
 }
 
+// Subgroups of 16, which Xe2's matrix engine takes: on Intel the hardware's, on NVIDIA half a warp, whose
+// products of matrices the lanes compute by shuffles, so that kernels of them run here as on Xe2.
+#ifdef INTEL_WARPS
+#define SUBGROUPS_16 __attribute__((intel_reqd_sub_group_size(16)))
+#else
+#define SUBGROUPS_16
+#endif
+
+// The work-item's lane in its subgroup of 16.
+inline int lane_16(void) { return (int)(get_local_id(0) % 16); }
+
+// The bits of `value` of lane `lane` of the subgroup of 16.
+inline uint shuffle_16(uint value, int lane) {
+#ifdef INTEL_WARPS
+    return intel_sub_group_shuffle(value, (uint)lane);
+#else
+    uint r;
+    asm volatile("shfl.sync.idx.b32 %0, %1, %2, 0x101f, 0xffffffff;" : "=r"(r) : "r"(value), "r"(lane));
+    return r;
+#endif
+}
+
+inline float shuffle_16_f(float value, int lane) { return as_float(shuffle_16(as_uint(value), lane)); }
+inline ulong shuffle_16_ul(ulong value, int lane) {
+    const uint2 halves = as_uint2(value);
+    return as_ulong((uint2)(shuffle_16(halves.x, lane), shuffle_16(halves.y, lane)));
+}
+
+#if defined(cl_intel_subgroup_matrix_multiply_accumulate)
+// `acc` plus the products of the 8 rows of 32 int8 levels of `a` with the 16 columns of `b`: lane `l` holds
+// levels `2 l` and `2 l + 1` of each row of `a`, and column `l` of `b` and of the result, four levels an int.
+inline int8 dpas_i8(short8 a, int8 b, int8 acc) { return intel_sub_group_i8_i8_matrix_mad_k32(a, b, acc); }
+#elif defined(PTX_WARPS)
+// Called, not inlined, so that the compiler builds its shuffles once and not at each of a tile's calls.
+__attribute__((noinline)) int8 dpas_i8(short8 a, int8 b, int8 acc) {
+    // Lane `l`'s levels of rows `2 i` and `2 i + 1`, a half each of `pairs[i]`.
+    const uint4 held = as_uint4(a);
+    const uint pairs[4] = {held.x, held.y, held.z, held.w};
+    const int column[8] = {b.s0, b.s1, b.s2, b.s3, b.s4, b.s5, b.s6, b.s7};
+    int sums[8] = {acc.s0, acc.s1, acc.s2, acc.s3, acc.s4, acc.s5, acc.s6, acc.s7};
+    for (int l = 0; l < 16; ++l) {
+        // Levels `2 l` and `2 l + 1` of the lane's column: half of its int `l / 2`.
+        const int pair = column[l / 2] >> (16 * (l % 2));
+        const int low = (char)(pair & 0xFF), high = (char)((pair >> 8) & 0xFF);
+        for (int i = 0; i < 4; ++i) {
+            const uint got = shuffle_16(pairs[i], l);
+            for (int half_ = 0; half_ < 2; ++half_) {
+                const uint levels = got >> (16 * half_);
+                sums[2 * i + half_] += (char)(levels & 0xFF) * low + (char)((levels >> 8) & 0xFF) * high;
+            }
+        }
+    }
+    return (int8)(sums[0], sums[1], sums[2], sums[3], sums[4], sums[5], sums[6], sums[7]);
+}
+#endif
+
 // A sum wider than a float's: a double where the device has them, else a float and its error.
 #ifdef cl_khr_fp64
 typedef double wide;

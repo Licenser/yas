@@ -12,6 +12,13 @@
 #define KERNEL __kernel WARPS_32
 // A kernel whose work-groups are `threads` work-items, as the host reads it back.
 #define KERNEL_OF(threads) __kernel WARPS_32 __attribute__((reqd_work_group_size(threads, 1, 1)))
+// A kernel whose threads hold many values, with shuffles only within 16 lanes: Xe2 runs it in
+// subgroups of 16, which give a thread twice the registers.
+#if XE2
+#define KERNEL_HOLDING __kernel SUBGROUPS_16
+#else
+#define KERNEL_HOLDING KERNEL
+#endif
 
 #define threadIdx_x ((int)get_local_id(0))
 #define threadIdx_y ((int)get_local_id(1))
