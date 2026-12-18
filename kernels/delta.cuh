@@ -472,9 +472,13 @@ constexpr int MAT_ROW = 2 * CHUNK + 16;
 template <int S>
 constexpr int STAGE_BYTES = 3 * CHUNK * KEY_ROW<S> + 3 * CHUNK * MAT_ROW + 16 * CHUNK + 16;
 
-// Shared memory of a `delta_chunks` block: two stages, the warps' value channels, and output squares by token and warp.
-template <int S>
-constexpr int CHUNKS_BYTES = 2 * STAGE_BYTES<S> + S * CHUNK * 4 + CHUNK * (S / 16) * 4;
+// The stages of a `delta_chunks` block: two where a chunk's inputs land while the one before runs, else one.
+template <Architecture Arch>
+constexpr int CHUNK_STAGES = Arch::STAGES - 1;
+
+// Shared memory of a `delta_chunks` block: its stages, the warps' value channels, and output squares by token and warp.
+template <Architecture Arch, int S>
+constexpr int CHUNKS_BYTES = CHUNK_STAGES<Arch> * STAGE_BYTES<S> + S * CHUNK * 4 + CHUNK * (S / 16) * 4;
 
 // The split A fragments of a 16-wide step of the matrix in accumulator tiles `lower` and `upper`, times `up`.
 __device__ __forceinline__ void split_fragments(const float (&lower)[4], const float (&upper)[4], float up,
@@ -496,19 +500,20 @@ __device__ __forceinline__ void delta_chunks(const float* __restrict__ projected
                                              int value_heads, int tokens, float eps) {
     constexpr int C = CHUNK, WARPS = S / 16, THREADS = 32 * WARPS, TILES = S / 8;
     constexpr int KEYS = 3 * C * KEY_ROW<S>, MATS = 3 * C * MAT_ROW, STAGE = STAGE_BYTES<S>;
+    constexpr int STAGES = CHUNK_STAGES<Arch>;
     extern __shared__ __align__(16) unsigned char room[];
     const int head = blockIdx.x, key = head % key_heads, tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
     const int gid = lane / 4, tig = lane % 4;
     const size_t width = static_cast<size_t>(2 * key_heads + 2 * value_heads) * S;
     const int chunks = (tokens + C - 1) / C;
     const int columns[2] = {16 * warp + gid, 16 * warp + gid + 8};
-    float* const values = reinterpret_cast<float*>(room + 2 * STAGE) + warp * C * 16;
-    float* const partials = reinterpret_cast<float*>(room + 2 * STAGE + S * C * 4);
+    float* const values = reinterpret_cast<float*>(room + STAGES * STAGE) + warp * C * 16;
+    float* const partials = reinterpret_cast<float*>(room + STAGES * STAGE + S * C * 4);
     const int value_channel = (2 * key_heads + head) * S + 16 * warp;
 
     // Stages chunk `c`'s inputs from `delta_prep`, and this warp's raw value rows of it.
     const auto stage = [&](int c) {
-        unsigned char* const at = room + (c & 1) * STAGE;
+        unsigned char* const at = room + c % STAGES * STAGE;
         const __half* const image = keys + (static_cast<size_t>(c) * key_heads + key) * 3 * C * S;
         for (int p = tid; p < 3 * C * S / 8; p += THREADS) {
             Arch::copy_16(at + p / (S / 8) * KEY_ROW<S> + p % (S / 8) * 16, image + p * 8, 16);
@@ -560,12 +565,12 @@ __device__ __forceinline__ void delta_chunks(const float* __restrict__ projected
 
     for (int c = 0; c < chunks; ++c) {
         const int t0 = c * C, n = min(C, tokens - t0);
-        const unsigned char* const at = room + (c & 1) * STAGE;
+        const unsigned char* const at = room + c % STAGES * STAGE;
         const float4* const token_scalars = reinterpret_cast<const float4*>(at + KEYS + MATS);
         Arch::copies_landed();
         __syncthreads();
         const float2 own = *reinterpret_cast<const float2*>(at + KEYS + MATS + 16 * C);
-        if (c + 1 < chunks) {
+        if (STAGES > 1 && c + 1 < chunks) {
             stage(c + 1);
         }
         // The output gates of the lane's outputs, read at the chunk's end.
@@ -811,6 +816,10 @@ __device__ __forceinline__ void delta_chunks(const float* __restrict__ projected
                     m[t][e] *= drop;
                 }
             }
+        }
+        if (STAGES == 1 && c + 1 < chunks) {
+            __syncthreads();
+            stage(c + 1);
         }
     }
 

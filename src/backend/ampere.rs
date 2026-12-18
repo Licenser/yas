@@ -62,6 +62,10 @@ macro_rules! halves {
 /// `TileAttention::BYTES`.
 const ATTEND_SHARED: u32 = 100_992;
 
+/// Bytes of shared memory a block of [`DeltaMany::Chunks`]' walk takes, the kernels'
+/// `CHUNKS_BYTES<Arch, 128>`.
+const CHUNKS_SHARED: u32 = 86_048;
+
 /// The product of `$kind`, whose rows spread one to a warp for a few tokens.
 macro_rules! by_row {
     ($kind:ident) => {
@@ -149,6 +153,7 @@ impl Backend for Ampere {
             walk: delta::DELTA_CHUNKS_128,
             // The two forms measure alike near 20 tokens.
             from: 24,
+            shared: CHUNKS_SHARED,
         }
     }
 

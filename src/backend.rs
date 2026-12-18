@@ -266,8 +266,13 @@ use reads;
 pub(crate) enum DeltaMany<K = Entry> {
     /// From `from` tokens on in chunks on the tensor cores: `prep` works out each chunk's
     /// normalized keys and queries, and its matrices and scalars by value head, then `walk` takes
-    /// each value head through its chunks in order.
-    Chunks { prep: K, walk: K, from: usize },
+    /// each value head through its chunks in order, a block with `shared` bytes of shared memory.
+    Chunks {
+        prep: K,
+        walk: K,
+        from: usize,
+        shared: u32,
+    },
     /// A token at a time, as a few of them.
     Steps,
 }

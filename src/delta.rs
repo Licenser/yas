@@ -24,9 +24,6 @@ const ROW_GROUPS: usize = 4;
 /// Tokens of a chunk, the kernels' `CHUNK`.
 const CHUNK: usize = 32;
 
-/// Shared memory of a block of the chunked form's walk, the kernels' `CHUNKS_BYTES<128>`.
-const CHUNKS_SHARED: u32 = 86_048;
-
 /// The sizes of a layer's delta net.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeltaSizes {
@@ -181,12 +178,18 @@ impl<'g> Delta<'g> {
             _ => return Err(GpuError::Shape(format!("a delta net of {sizes:?}"))),
         };
         let many = match many {
-            DeltaMany::Chunks { prep, walk, from } => {
+            DeltaMany::Chunks {
+                prep,
+                walk,
+                from,
+                shared,
+            } => {
                 debug_assert!(from >= TAPS, "a history from the call's last rows");
                 DeltaMany::Chunks {
                     prep: gpu.function(prep)?,
-                    walk: gpu.function_sharing(walk, CHUNKS_SHARED)?,
+                    walk: gpu.function_sharing(walk, shared)?,
                     from,
+                    shared,
                 }
             }
             DeltaMany::Steps => DeltaMany::Steps,
@@ -293,8 +296,16 @@ impl<'g> Delta<'g> {
         let mut y = unsafe { self.gpu.unwritten(tokens * sizes.output()) }?;
         let inputs = (projected, gates, tokens);
         match (&self.many, steps) {
-            (DeltaMany::Chunks { prep, walk, from }, None) if tokens >= *from => {
-                self.walk((prep, walk), weights, inputs, state, &mut y)?;
+            (
+                DeltaMany::Chunks {
+                    prep,
+                    walk,
+                    from,
+                    shared,
+                },
+                None,
+            ) if tokens >= *from => {
+                self.walk((prep, walk, *shared), weights, inputs, state, &mut y)?;
             }
             (_, steps) => {
                 assert!(
@@ -361,7 +372,7 @@ impl<'g> Delta<'g> {
     /// order.
     fn walk(
         &self,
-        (prep, walk): (&Function, &Function),
+        (prep, walk, shared): (&Function, &Function, u32),
         weights: &DeltaWeights,
         (projected, gates, tokens): (&Slice<f32>, &Slice<f32>, usize),
         state: &mut DeltaState,
@@ -419,7 +430,7 @@ impl<'g> Delta<'g> {
         let config = LaunchConfig {
             grid_dim: (count(valued), 1, 1),
             block_dim: (count(2 * dim), 1, 1),
-            shared_mem_bytes: CHUNKS_SHARED,
+            shared_mem_bytes: shared,
         };
         let floats = 2 * sizes.recurrent() + tokens * 3 * sizes.output();
         let bytes = floats * size_of::<f32>() + made * size_of::<f16>();
