@@ -68,6 +68,10 @@ pub struct Blocks<'a> {
     pub gpu: &'a Gpu,
     /// The most tokens a pass runs.
     pub pass: usize,
+    /// The floats a token enters the layers with.
+    pub dim: usize,
+    /// The most floats a token looks up for a layer.
+    pub looked_up: usize,
     /// What its passes and conversations take of the GPU's memory.
     pub room: Bytes,
     /// What short passes beside a short conversation leave unused of that.
@@ -261,11 +265,12 @@ impl<'a> Places<'a> {
 
     /// Places every expert that joined, the hottest in the first place: plans those of `gguf` in
     /// `plan`, beside what it plans already, and takes the GPU memory of all of them. `blocks` is
-    /// what the network whose layers run on a GPU takes of it.
+    /// what the network whose layers run on a GPU takes of it; the memory its longest pass uploads
+    /// from is locked first, so that the experts' comes out of what is left.
     ///
     /// # Errors
     ///
-    /// [`GpuError::Driver`] when a GPU cannot tell or give its memory.
+    /// [`GpuError::Driver`] when a GPU cannot tell or give its memory, or lock the host's.
     ///
     /// # Panics
     ///
@@ -276,6 +281,10 @@ impl<'a> Places<'a> {
         plan: &mut Plan<'a>,
         blocks: Option<Blocks<'a>>,
     ) -> Result<Placing<'a>, GpuError> {
+        if let Some(blocks) = blocks {
+            let [embedded, looked_up] = [blocks.dim, blocks.looked_up].map(|v| blocks.pass * v);
+            blocks.gpu.lock_uploads(embedded, looked_up)?;
+        }
         let mut state = self.state();
         let order = state.heats.hottest();
         let runs = blocks.map(|blocks| (state.card_of(blocks.gpu), blocks));

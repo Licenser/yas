@@ -863,6 +863,23 @@ struct Filled {
     copied: Option<Event>,
 }
 
+impl Filled {
+    /// The first `len` values of the memory, which `queue`'s GPU no longer copies from: that kept,
+    /// or where it holds fewer, locked anew.
+    fn values(&mut self, queue: &Queue, len: usize) -> Result<&mut [f32], GpuError> {
+        if let Some(copied) = self.copied.take() {
+            copied.synchronize()?;
+        }
+        let memory = match self.memory.take().filter(|memory| memory.len() >= len) {
+            Some(memory) => memory,
+            // Cached, as what fills them may read what it writes.
+            // SAFETY: the values are written before the GPU copies them.
+            None => unsafe { queue.pinned(len.max(1)) }?,
+        };
+        Ok(&mut self.memory.insert(memory).as_mut_slice()?[..len])
+    }
+}
+
 impl Drop for Filled {
     /// Waits for the copy out of the memory before it is freed.
     fn drop(&mut self) {
@@ -2674,6 +2691,22 @@ impl Gpu {
         self.copied(values)
     }
 
+    /// Locks memory for uploads of up to `work` values by [`Gpu::upload_filled`] and of up to
+    /// `copies` by [`Gpu::copy_filled`], which lock their own only where they are of more.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the memory cannot be locked.
+    pub fn lock_uploads(&self, work: usize, copies: usize) -> Result<(), GpuError> {
+        for (filled, len) in [(&self.filled, work), (&self.copies_filled, copies)] {
+            if len * size_of::<f32>() > INLINE_FILLED {
+                let mut filled = filled.lock().unwrap_or_else(PoisonError::into_inner);
+                filled.values(&self.stream, len)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Copies the `len` values `fill` writes into GPU memory, once the work queued before is done:
     /// `fill` writes them into page-locked memory, which the GPU copies from at full speed; values
     /// of up to [`INLINE_FILLED`] bytes go over in pieces, past the copy engine's queue, and a
@@ -2785,23 +2818,10 @@ impl Gpu {
         fill: impl FnOnce(&mut [f32]),
     ) -> Result<Buffer<f32>, GpuError> {
         let mut filled = filled.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(copied) = filled.copied.take() {
-            copied.synchronize()?;
-        }
-        let Filled { memory, copied } = &mut *filled;
-        let memory = match memory {
-            Some(memory) if memory.len() >= len => memory,
-            kept => {
-                *kept = None;
-                // Cached, as `fill` may read what it writes.
-                // SAFETY: `fill` writes the values before the GPU copies them.
-                kept.insert(unsafe { self.stream.pinned(len.max(1)) }?)
-            }
-        };
-        let values = &mut memory.as_mut_slice()?[..len];
+        let values = filled.values(&self.stream, len)?;
         fill(values);
         let (copy, done) = self.copied_on(stream, timing, values)?;
-        *copied = Some(done);
+        filled.copied = Some(done);
         Ok(copy)
     }
 

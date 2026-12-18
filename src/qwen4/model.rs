@@ -607,6 +607,8 @@ impl<'a> Model<'a> {
         let blocks = Blocks {
             gpu,
             pass: PASS,
+            dim: self.config.dim,
+            looked_up: self.ple.key.cols(),
             room: lengths.room(),
             unused: lengths.unused(LENT_AHEAD),
         };

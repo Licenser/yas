@@ -211,6 +211,8 @@ impl<'a> Laid<'a> {
         let blocks = gpu.map(|gpu| Blocks {
             gpu,
             pass,
+            dim: moe.width(),
+            looked_up: 0,
             room: Bytes(0),
             unused: Bytes(0),
         });

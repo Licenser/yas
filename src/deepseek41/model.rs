@@ -457,6 +457,8 @@ impl<'a> Model<'a> {
         let (norm, mut head) = loader.head()?;
         let mut plan = Plan::new(gguf);
         let embedding = plan.memory(loader.embedding()?);
+        let engrams = blocks.iter().filter_map(|block| block.engram.as_ref());
+        let looked_up = engrams.map(Engram::width).max().unwrap_or(0);
         let dense = blocks.iter_mut().flat_map(Block::weights_mut);
         // The weights every token needs take their GPU memory before the experts measure theirs.
         let dense = (std::iter::once(&mut head).chain(dense))
@@ -471,6 +473,8 @@ impl<'a> Model<'a> {
             Blocks {
                 gpu,
                 pass,
+                dim: config.dim,
+                looked_up,
                 room: lengths.room(),
                 unused: lengths.unused(LENT_AHEAD),
             }

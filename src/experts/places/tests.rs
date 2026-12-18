@@ -94,6 +94,8 @@ fn together<'a>(
     let blocks = Blocks {
         gpu: cards[0],
         pass,
+        dim: DIM,
+        looked_up: 0,
         room: Bytes(0),
         unused: Bytes(0),
     };

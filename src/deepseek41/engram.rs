@@ -122,6 +122,12 @@ impl<'a> Engram<'a> {
         }
     }
 
+    /// The floats of the rows a token looks up.
+    #[must_use]
+    pub fn width(&self) -> usize {
+        self.kv.cols()
+    }
+
     /// The table's rows each token of `hashes` looks up, side by side.
     #[must_use]
     pub fn lookup<'m>(&'m self, hashes: &'m Hashes) -> Lookup<'m> {

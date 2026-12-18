@@ -1894,6 +1894,28 @@ fn filled_uploads_hold_what_they_were_filled_with() {
     }
 }
 
+/// Uploads of as many values as memory was locked for, and of fewer, are filled in that memory, on
+/// the work's queue and among the copies.
+#[test]
+fn uploads_are_filled_in_the_memory_locked_for_them() {
+    for gpu in own_with_stand_ins() {
+        let most = [3, 2].map(|times| times * INLINE_FILLED / size_of::<f32>());
+        gpu.lock_uploads(most[0], most[1]).unwrap();
+        let locked = [&gpu.filled, &gpu.copies_filled].map(|filled| {
+            let mut filled = filled.lock().unwrap();
+            filled.values(&gpu.stream, 1).unwrap().as_ptr()
+        });
+        for less in [0, 1000, 1] {
+            let mut filled = [ptr::null(); 2];
+            let fill = |to: &mut [f32]| filled[0] = to.as_ptr();
+            gpu.upload_filled(most[0] - less, fill).unwrap();
+            let fill = |to: &mut [f32]| filled[1] = to.as_ptr();
+            gpu.copy_filled(most[1] - less, fill).unwrap();
+            assert_eq!(filled, locked, "{less} values fewer");
+        }
+    }
+}
+
 /// Memory lent to copies goes back to the GPU whole once the matrices copied into it are gone.
 #[test]
 fn lent_memory_goes_back_whole() {
