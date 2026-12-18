@@ -1,0 +1,796 @@
+// Products of a matrix with tokens: a warp per row, each lane taking every 32nd column, in f32 from the
+// matrix's values; in int8 from its levels, a token and a few at a time, and in tiles of 128 rows by the
+// kernels' dot products of four bytes.
+
+#include "common.h"
+#include "iq.h"
+
+// Tokens a warp multiplies its row with at once, each value decoded once for all of them.
+#define TOKENS 8
+
+// The row this warp computes.
+inline int warp_row(void) { return blockIdx_x * (blockDim_x / 32) + threadIdx_x / 32; }
+
+// Adds the products of a run of decoded values with a token's inputs at the same columns to `sum`.
+inline float accumulate(float sum, const float* w, int run, __global const float* inputs) {
+    if (run % 4 == 0) {
+        // A run starts at a multiple of its length, so its inputs are 16-byte aligned.
+        __global const float4* quads = (__global const float4*)inputs;
+        for (int k = 0; k < run / 4; ++k) {
+            const float4 in = quads[k];
+            sum = fma(w[4 * k], in.x, sum);
+            sum = fma(w[4 * k + 1], in.y, sum);
+            sum = fma(w[4 * k + 2], in.z, sum);
+            sum = fma(w[4 * k + 3], in.w, sum);
+        }
+    } else {
+        for (int k = 0; k < run; ++k) {
+            sum = fma(w[k], inputs[k], sum);
+        }
+    }
+    return sum;
+}
+
+// Defines `matrix_name`: each token's product with a warp's row into `out`, a token's outputs after another's;
+// `run_name(blocks, col, w)` decodes the `RUN` values of the row from column `col`, which `cols` holds whole,
+// a row being `cols / PER_BLOCK` of its blocks. The blocks along the grid's second dimension share the tokens,
+// whole groups of `TOKENS` each, or a token each where there are as many blocks as tokens.
+#define MATRIX_KERNEL(name, Block, PER_BLOCK, RUN)                                                                   \
+    KERNEL void matrix_##name(__global const Block* w, __global const float* x, __global float* out, int rows,      \
+                              int cols, int tokens) {                                                              \
+        const int row = warp_row(), lane = LANE;                                                                   \
+        if (row >= rows) {                                                                                         \
+            return;                                                                                                \
+        }                                                                                                          \
+        __global const Block* blocks = w + (size_t)row * (cols / PER_BLOCK);                                       \
+        int begin = blockIdx_y, end = begin + 1;                                                                   \
+        if (gridDim_y != tokens) {                                                                                 \
+            const int groups = (tokens + TOKENS - 1) / TOKENS;                                                     \
+            const int share = (groups + gridDim_y - 1) / gridDim_y * TOKENS;                                       \
+            begin = blockIdx_y * share;                                                                            \
+            end = min(tokens, begin + share);                                                                      \
+        }                                                                                                          \
+        for (int first = begin; first < end; first += TOKENS) {                                                    \
+            const int count = min(TOKENS, end - first);                                                            \
+            __global const float* inputs = x + (size_t)first * cols;                                               \
+            float sums[TOKENS];                                                                                    \
+            for (int t = 0; t < TOKENS; ++t) {                                                                     \
+                sums[t] = 0.0f;                                                                                    \
+            }                                                                                                      \
+            for (int col = RUN * lane; col < cols; col += 32 * RUN) {                                              \
+                float run[RUN];                                                                                    \
+                run_##name(blocks, col, run);                                                                      \
+                for (int t = 0; t < TOKENS; ++t) {                                                                 \
+                    if (t < count) {                                                                               \
+                        sums[t] = accumulate(sums[t], run, RUN, inputs + (size_t)t * cols + col);                  \
+                    }                                                                                              \
+                }                                                                                                  \
+            }                                                                                                      \
+            for (int t = 0; t < TOKENS; ++t) {                                                                     \
+                if (t < count) {                                                                                   \
+                    const float sum = warp_sum(sums[t]);                                                           \
+                    if (lane == 0) {                                                                               \
+                        out[(size_t)(first + t) * rows + row] = sum;                                               \
+                    }                                                                                              \
+                }                                                                                                  \
+            }                                                                                                      \
+        }                                                                                                          \
+    }
+
+inline void run_f32(__global const float* values, int col, float* run) { run[0] = values[col]; }
+inline void run_f16(__global const ushort* values, int col, float* run) { run[0] = from_f16(values[col]); }
+inline void run_bf16(__global const ushort* values, int col, float* run) { run[0] = from_bf16(values[col]); }
+
+MATRIX_KERNEL(f32, float, 1, 1)
+MATRIX_KERNEL(f16, ushort, 1, 1)
+MATRIX_KERNEL(bf16, ushort, 1, 1)
+
+// Tokens and rows of a block of the tiled kernels, and the columns they take a step.
+#define TILE_TOKENS 128
+#define TILE_ROWS 64
+#define TILE_COLS 32
+
+// Defines `tiled_name`: the products of 64 rows with 128 tokens, a block of 256 threads each taking 8 tokens of
+// 4 rows; `load_name(w, row, col, cols, v)` decodes 8 values of a row, from a column that is a multiple of 8.
+#define TILED_KERNEL(name, T)                                                                                      \
+    KERNEL void tiled_##name(__global const T* w, __global const float* x, __global float* out, int rows,          \
+                             int cols, int tokens) {                                                               \
+        /* A step's columns of the tokens and the rows, transposed; the padding spreads the stores' banks. */      \
+        __local float xs[TILE_COLS][TILE_TOKENS + 4], ws[TILE_COLS][TILE_ROWS + 4];                                \
+        const int first_row = blockIdx_x * TILE_ROWS, first_token = blockIdx_y * TILE_TOKENS;                      \
+        const int tid = threadIdx_x, ty = tid / 16, tx = tid % 16;                                                 \
+        float acc[8][4];                                                                                           \
+        for (int i = 0; i < 8; ++i) {                                                                              \
+            for (int j = 0; j < 4; ++j) {                                                                          \
+                acc[i][j] = 0.0f;                                                                                  \
+            }                                                                                                      \
+        }                                                                                                          \
+        for (int k0 = 0; k0 < cols; k0 += TILE_COLS) {                                                             \
+            for (int i = 0; i < 4; ++i) {                                                                          \
+                const int t = tid / 8 + 32 * i, c = (tid % 8) * 4;                                                 \
+                float4 v = (float4)(0.0f);                                                                         \
+                if (first_token + t < tokens) {                                                                    \
+                    v = *(__global const float4*)(x + (size_t)(first_token + t) * cols + k0 + c);                  \
+                }                                                                                                  \
+                xs[c][t] = v.x;                                                                                    \
+                xs[c + 1][t] = v.y;                                                                                \
+                xs[c + 2][t] = v.z;                                                                                \
+                xs[c + 3][t] = v.w;                                                                                \
+            }                                                                                                      \
+            {                                                                                                      \
+                const int r = tid / 4, c = (tid % 4) * 8;                                                          \
+                float v[8];                                                                                        \
+                /* A row past the matrix loads its last row, and its products are never written. */                \
+                load_##name(w, min(first_row + r, rows - 1), k0 + c, cols, v);                                     \
+                for (int j = 0; j < 8; ++j) {                                                                      \
+                    ws[c + j][r] = v[j];                                                                           \
+                }                                                                                                  \
+            }                                                                                                      \
+            barrier(CLK_LOCAL_MEM_FENCE);                                                                          \
+            /* A sum of its own for each step keeps each chain of roundings as short as a warp's. */               \
+            float part[8][4];                                                                                      \
+            for (int i = 0; i < 8; ++i) {                                                                          \
+                for (int j = 0; j < 4; ++j) {                                                                      \
+                    part[i][j] = 0.0f;                                                                             \
+                }                                                                                                  \
+            }                                                                                                      \
+            for (int k = 0; k < TILE_COLS; ++k) {                                                                  \
+                const float4 a0 = vload4(0, &xs[k][ty * 8]), a1 = vload4(0, &xs[k][ty * 8 + 4]);                   \
+                const float4 b = vload4(0, &ws[k][tx * 4]);                                                        \
+                const float a[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};                               \
+                const float wv[4] = {b.x, b.y, b.z, b.w};                                                          \
+                for (int i = 0; i < 8; ++i) {                                                                      \
+                    for (int j = 0; j < 4; ++j) {                                                                  \
+                        part[i][j] = fma(a[i], wv[j], part[i][j]);                                                 \
+                    }                                                                                              \
+                }                                                                                                  \
+            }                                                                                                      \
+            for (int i = 0; i < 8; ++i) {                                                                          \
+                for (int j = 0; j < 4; ++j) {                                                                      \
+                    acc[i][j] += part[i][j];                                                                       \
+                }                                                                                                  \
+            }                                                                                                      \
+            barrier(CLK_LOCAL_MEM_FENCE);                                                                          \
+        }                                                                                                          \
+        for (int i = 0; i < 8; ++i) {                                                                              \
+            const int token = first_token + ty * 8 + i;                                                            \
+            for (int j = 0; j < 4; ++j) {                                                                          \
+                const int row = first_row + tx * 4 + j;                                                            \
+                if (token < tokens && row < rows) {                                                                \
+                    out[(size_t)token * rows + row] = acc[i][j];                                                   \
+                }                                                                                                  \
+            }                                                                                                      \
+        }                                                                                                          \
+    }
+
+inline void load_f32(__global const float* w, int row, int col, int cols, float* v) {
+    __global const float4* at = (__global const float4*)(w + (size_t)row * cols + col);
+    const float4 a = at[0], b = at[1];
+    v[0] = a.x, v[1] = a.y, v[2] = a.z, v[3] = a.w, v[4] = b.x, v[5] = b.y, v[6] = b.z, v[7] = b.w;
+}
+inline void load_f16(__global const ushort* w, int row, int col, int cols, float* v) {
+    const uint4 q = *(__global const uint4*)(w + (size_t)row * cols + col);
+    const uint pairs[4] = {q.x, q.y, q.z, q.w};
+    for (int i = 0; i < 4; ++i) {
+        v[2 * i] = from_f16((ushort)pairs[i]);
+        v[2 * i + 1] = from_f16((ushort)(pairs[i] >> 16));
+    }
+}
+inline void load_bf16(__global const ushort* w, int row, int col, int cols, float* v) {
+    const uint4 q = *(__global const uint4*)(w + (size_t)row * cols + col);
+    const uint pairs[4] = {q.x, q.y, q.z, q.w};
+    for (int i = 0; i < 4; ++i) {
+        v[2 * i] = as_float(pairs[i] << 16);
+        v[2 * i + 1] = as_float(pairs[i] & 0xFFFF0000u);
+    }
+}
+
+TILED_KERNEL(f32, float)
+TILED_KERNEL(f16, ushort)
+TILED_KERNEL(bf16, ushort)
+
+inline void run_q8_0(__global const Block_q8_0* blocks, int col, float* run) {
+    __global const Block_q8_0* block = blocks + col / 32;
+    uchar levels[8];
+    eight_bytes((__global const uchar*)block->qs + col % 32, levels);
+    const float d = from_f16(block->d);
+    for (int k = 0; k < 8; ++k) {
+        run[k] = d * (char)levels[k];
+    }
+}
+
+// Values `v` to `v + 7` of a Q5_K block: sub-blocks pair up, the first taking low nibbles, the second high.
+inline void run_q5_k(__global const Block_q5_k* blocks, int col, float* run) {
+    __global const Block_q5_k* block = blocks + col / 256;
+    const int v = col % 256, pair = v / 64, high = (v / 32) % 2, l = v % 32;
+    uchar lows[8], fifths[8];
+    eight_bytes(block->qs + 32 * pair + l, lows);
+    eight_bytes(block->qh + l, fifths);
+    int scale, min;
+    scale_min_k4(2 * pair + high, block->scales, &scale, &min);
+    const float d = from_f16(block->d) * scale, m = from_f16(block->dmin) * min;
+    for (int k = 0; k < 8; ++k) {
+        const int fifth = (fifths[k] >> (2 * pair + high)) & 1;
+        const int level = (high ? lows[k] >> 4 : lows[k] & 0xF) + 16 * fifth;
+        run[k] = d * level - m;
+    }
+}
+
+// Values `v` to `v + 7` of a Q4_K block, paired as Q5_K's: 16-aligned blocks make the eight bytes one load.
+inline void run_q4_k(__global const Block_q4_k* blocks, int col, float* run) {
+    __global const Block_q4_k* block = blocks + col / 256;
+    const int v = col % 256, pair = v / 64, high = (v / 32) % 2, l = v % 32;
+    const uint2 nibbles = *(__global const uint2*)(block->qs + 32 * pair + l);
+    int scale, min;
+    scale_min_k4(2 * pair + high, block->scales, &scale, &min);
+    const float d = from_f16(block->d) * scale, m = from_f16(block->dmin) * min;
+    for (int k = 0; k < 8; ++k) {
+        const uint word = (k < 4 ? nibbles.x : nibbles.y) >> (8 * (k % 4) + 4 * high);
+        run[k] = d * (int)(word & 0xF) - m;
+    }
+}
+
+// Values `v` to `v + 7` of a Q6_K block: each half's four quarters share bytes of low and high bits, and the
+// eight share a scale.
+inline void run_q6_k(__global const Block_q6_k* blocks, int col, float* run) {
+    __global const Block_q6_k* block = blocks + col / 256;
+    const int v = col % 256, side = v / 128, quarter = (v % 128) / 32, l = v % 32;
+    uchar lows[8], highs[8];
+    eight_bytes(block->ql + 64 * side + 32 * (quarter % 2) + l, lows);
+    eight_bytes(block->qh + 32 * side + l, highs);
+    const float d = from_f16(block->d) * block->scales[8 * side + l / 16 + 2 * quarter];
+    for (int k = 0; k < 8; ++k) {
+        const int high = (highs[k] >> (2 * quarter)) & 3;
+        const int level = ((quarter < 2 ? lows[k] & 0xF : lows[k] >> 4) | (high << 4)) - 32;
+        run[k] = d * level;
+    }
+}
+
+// Eight grid magnitudes times `scale`, each negated where its bit of `signs` is set.
+inline void signed_grid(float scale, ulong grid, uchar signs, float* run) {
+    for (int k = 0; k < 8; ++k) {
+        const float magnitude = scale * (float)((grid >> (8 * k)) & 0xFF);
+        run[k] = (signs >> k) & 1 ? -magnitude : magnitude;
+    }
+}
+
+inline void run_iq2_xxs(__global const Block_iq2_xxs* blocks, int col, float* run) {
+    __global const Block_iq2_xxs* block = blocks + col / 256;
+    const int v = col % 256, sub = v / 32, eighth = (v % 32) / 8;
+    __global const ushort* q = block->qs + 4 * sub;
+    const uint signs = q[2] | (uint)q[3] << 16;
+    const float scale = from_f16(block->d) * (0.5f + (signs >> 28)) * 0.25f;
+    const uchar index = (q[eighth / 2] >> (8 * (eighth % 2))) & 0xFF;
+    signed_grid(scale, iq2xxs_grid[index], ksigns_iq2xs[(signs >> (7 * eighth)) & 127], run);
+}
+
+inline void run_iq2_xs(__global const Block_iq2_xs* blocks, int col, float* run) {
+    __global const Block_iq2_xs* block = blocks + col / 256;
+    const int v = col % 256, sub = v / 32, eighth = (v % 32) / 8;
+    const uchar scales = block->scales[sub];
+    const int nibble = eighth < 2 ? scales & 0xF : scales >> 4;
+    const float scale = from_f16(block->d) * (0.5f + nibble) * 0.25f;
+    const ushort q = block->qs[4 * sub + eighth];
+    signed_grid(scale, iq2xs_grid[q & 511], ksigns_iq2xs[q >> 9], run);
+}
+
+inline void run_iq1_m(__global const Block_iq1_m* blocks, int col, float* run) {
+    __global const Block_iq1_m* block = blocks + col / 256;
+    const int v = col % 256, sub = v / 32, eighth = (v % 32) / 8;
+    __global const ushort* sc = block->scales;
+    const ushort bits = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
+    const float d = from_f16(bits);
+    const int s = sc[sub / 2] >> (6 * (sub % 2));
+    const float scale = d * (2 * ((s >> (3 * (eighth / 2))) & 7) + 1);
+    const uchar high = block->qh[2 * sub + eighth / 2];
+    const int shift = eighth % 2 ? 4 : 8;
+    const int index = block->qs[4 * sub + eighth] | ((high << shift) & 0x700);
+    const float delta = high & (eighth % 2 ? 0x80 : 0x08) ? -0.125f : 0.125f;
+    const ulong grid = iq1s_grid[index];
+    for (int k = 0; k < 8; ++k) {
+        run[k] = scale * ((char)((grid >> (8 * k)) & 0xFF) + delta);
+    }
+}
+
+// MXFP4's level of the 4-bit `code`: twice an E2M1 value, the sign in bit 3.
+inline int mxfp4_level(uint code) {
+    const int magnitude = (int)(byte_perm(0x03020100u, 0x0C080604u, code) & 0xFF);
+    return code & 8 ? -magnitude : magnitude;
+}
+
+inline void run_mxfp4(__global const Block_mxfp4* blocks, int col, float* run) {
+    __global const Block_mxfp4* block = blocks + col / 32;
+    const int v = col % 32, shift = v < 16 ? 0 : 4;
+    const float d = e8m0_half(block->e);
+    for (int k = 0; k < 8; ++k) {
+        run[k] = d * mxfp4_level((block->qs[v % 16 + k] >> shift) & 0xF);
+    }
+}
+
+// IQ4_NL's level of the 4-bit `code`.
+inline int iq4_nl_level(uint code) {
+    const uint four = code & 8 ? byte_perm(IQ4_NL_8, IQ4_NL_12, code) : byte_perm(IQ4_NL_0, IQ4_NL_4, code);
+    return (char)(four & 0xFF);
+}
+
+inline void run_iq4_nl(__global const Block_iq4_nl* blocks, int col, float* run) {
+    __global const Block_iq4_nl* block = blocks + col / 32;
+    const int v = col % 32, shift = v < 16 ? 0 : 4;
+    uchar codes[8];
+    eight_bytes(block->qs + v % 16, codes);
+    const float d = from_f16(block->d);
+    for (int k = 0; k < 8; ++k) {
+        run[k] = d * iq4_nl_level((codes[k] >> shift) & 0xF);
+    }
+}
+
+inline void run_iq3_xxs(__global const Block_iq3_xxs* blocks, int col, float* run) {
+    __global const Block_iq3_xxs* block = blocks + col / 256;
+    const int v = col % 256, sub = v / 32, eighth = (v % 32) / 8;
+    const uint signs = block->signs[2 * sub] | (uint)block->signs[2 * sub + 1] << 16;
+    const float scale = from_f16(block->d) * (0.5f + (signs >> 28)) * 0.5f;
+    __global const uchar* q = block->qs + 8 * sub + 2 * eighth;
+    const ulong grid = iq3xxs_grid[q[0]] | (ulong)iq3xxs_grid[q[1]] << 32;
+    signed_grid(scale, grid, ksigns_iq2xs[(signs >> (7 * eighth)) & 127], run);
+}
+
+inline void run_iq1_s(__global const Block_iq1_s* blocks, int col, float* run) {
+    __global const Block_iq1_s* block = blocks + col / 256;
+    const int v = col % 256, sub = v / 32, eighth = (v % 32) / 8;
+    const ushort qh = block->qh[sub];
+    const float scale = from_f16(block->d) * (2 * ((qh >> 12) & 7) + 1);
+    const int index = block->qs[4 * sub + eighth] | (((qh >> (3 * eighth)) & 7) << 8);
+    const float delta = qh & 0x8000 ? -0.125f : 0.125f;
+    const ulong grid = iq1s_grid[index];
+    for (int k = 0; k < 8; ++k) {
+        run[k] = scale * ((char)((grid >> (8 * k)) & 0xFF) + delta);
+    }
+}
+
+inline void run_iq3_s(__global const Block_iq3_s* blocks, int col, float* run) {
+    __global const Block_iq3_s* block = blocks + col / 256;
+    const int v = col % 256, sub = v / 32, eighth = (v % 32) / 8;
+    const int nibble = (block->scales[sub / 2] >> (4 * (sub % 2))) & 0xF;
+    const float scale = from_f16(block->d) * (2 * nibble + 1);
+    const uint high = block->qh[sub] >> (2 * eighth);
+    __global const uchar* q = block->qs + 8 * sub + 2 * eighth;
+    const ulong grid = iq3s_grid[q[0] | (high & 1) << 8] | (ulong)iq3s_grid[q[1] | (high & 2) << 7] << 32;
+    signed_grid(scale, grid, block->signs[4 * sub + eighth], run);
+}
+
+inline void run_iq2_s(__global const Block_iq2_s* blocks, int col, float* run) {
+    __global const Block_iq2_s* block = blocks + col / 256;
+    const int v = col % 256, sub = v / 32, eighth = (v % 32) / 8;
+    const uchar scales = block->scales[sub];
+    const int nibble = eighth < 2 ? scales & 0xF : scales >> 4;
+    const float scale = from_f16(block->d) * (0.5f + nibble) * 0.25f;
+    const int index = block->qs[4 * sub + eighth] | ((block->qh[sub] << (8 - 2 * eighth)) & 0x300);
+    signed_grid(scale, iq2s_grid[index], block->signs[4 * sub + eighth], run);
+}
+
+MATRIX_KERNEL(q8_0, Block_q8_0, 32, 8)
+MATRIX_KERNEL(q5_k, Block_q5_k, 256, 8)
+MATRIX_KERNEL(q4_k, Block_q4_k, 256, 8)
+MATRIX_KERNEL(q6_k, Block_q6_k, 256, 8)
+MATRIX_KERNEL(iq2_xxs, Block_iq2_xxs, 256, 8)
+MATRIX_KERNEL(iq2_xs, Block_iq2_xs, 256, 8)
+MATRIX_KERNEL(iq1_m, Block_iq1_m, 256, 8)
+MATRIX_KERNEL(mxfp4, Block_mxfp4, 32, 8)
+MATRIX_KERNEL(iq4_nl, Block_iq4_nl, 32, 8)
+MATRIX_KERNEL(iq3_xxs, Block_iq3_xxs, 256, 8)
+MATRIX_KERNEL(iq1_s, Block_iq1_s, 256, 8)
+MATRIX_KERNEL(iq3_s, Block_iq3_s, 256, 8)
+MATRIX_KERNEL(iq2_s, Block_iq2_s, 256, 8)
+
+// Thread a float: sums the `count` parts of the products, `n` floats apart in `parts`, into `out`, in order.
+KERNEL void sum_parts(__global const float* restrict parts, __global float* restrict out, int n, int count) {
+    const int i = blockIdx_x * blockDim_x + threadIdx_x;
+    if (i < n) {
+        float sum = 0.0f;
+        for (int p = 0; p < count; ++p) {
+            sum += parts[(size_t)p * n + i];
+        }
+        out[i] = sum;
+    }
+}
+
+// Block (token, eight groups of 32 values), a warp a group: rounds the token's row of `cols` floats in `x` to
+// int8 levels, each group scaled so its largest magnitude is 127, into its row of `out`, with each group's scale
+// and the sum of the values its levels stand for.
+KERNEL void round_to_int8(__global uchar* out, __global const float* x, int cols) {
+    const int group = blockIdx_y * 8 + threadIdx_x / 32, lane = LANE;
+    if (group * 32 >= cols) {
+        return;
+    }
+    const float value = x[(size_t)blockIdx_x * cols + group * 32 + lane];
+    round_group(value, out + (size_t)blockIdx_x * int8_row_bytes(cols), cols, group, lane);
+}
+
+// Copies the `count` rows of `from` that `rows` names, `width` bytes each, into `to` in the list's order. A
+// thread a byte.
+KERNEL void gather_row_bytes(__global const uchar* from, __global const uint* rows, __global uchar* to, int count,
+                             int width) {
+    const size_t i = (size_t)blockIdx_x * blockDim_x + threadIdx_x;
+    if (i < (size_t)count * width) {
+        to[i] = from[(size_t)rows[i / width] * width + i % width];
+    }
+}
+
+// Block of 256 threads: each thread converts eight floats of `x` to f16, `n` of them in all.
+KERNEL void to_half(__global ushort* out, __global const float* x, ulong n) {
+    const size_t i = ((size_t)blockIdx_x * blockDim_x + threadIdx_x) * 8;
+    for (size_t k = i; k < min(i + 8, (size_t)n); ++k) {
+        out[k] = f2h(x[k]);
+    }
+}
+
+// The matrices of a launch of the grouped single-token kernels, taken by value: vectors, which a variable index
+// reads in registers, where it puts arrays in memory.
+typedef struct {
+    ulong8 at;
+} Matrices;
+
+// The matrices of a launch of the single-token kernels that read one int8 row, each into its own floats, taken
+// by value: matrix `m` takes the blocks from `first[m]` on, an unused one none.
+typedef struct {
+    ulong8 at;
+    ulong8 out;
+    int8 rows;
+    int8 first;
+} OneRow;
+
+// The matrix of `matrices` that block `block` of a one-row launch takes, its outputs and rows, and the block's
+// place in it.
+inline int one_row(const OneRow* matrices, int block, ulong* w, __global float** out, int* rows) {
+    int m = 0;
+    for (int i = 1; i < 8; ++i) {
+        m = block >= matrices->first[i] ? i : m;
+    }
+    *w = matrices->at[m];
+    *out = (__global float*)matrices->out[m];
+    *rows = matrices->rows[m];
+    return block - matrices->first[m];
+}
+
+// The int8 rows of `count` tokens from `x`, `stride` bytes apart, the last repeated past them.
+inline void token_rows(__global const uchar* x, size_t stride, int count, __global const uchar** tokens) {
+    for (int t = 0; t < FEW_TOKENS; ++t) {
+        tokens[t] = x + (size_t)min(t, count - 1) * stride;
+    }
+}
+
+// The few-token products in `sums` of the row `row` into token `t`'s outputs at `out + t * stride`.
+inline void write_few(const float* sums, int count, int lanes, int row, int rows, __global float* out,
+                      size_t stride) {
+    if (threadIdx_x % lanes == 0 && row < rows) {
+        for (int t = 0; t < FEW_TOKENS; ++t) {
+            if (t < count) {
+                out[t * stride + row] = sums[t];
+            }
+        }
+    }
+}
+
+// The single-token kernels: the grouped one multiplies matrix `blockIdx.y` with the int8 row `blockIdx.y *
+// x_stride` bytes into `x`, into its `rows` floats of `out`, a matrix's after another's; the picked one goes over
+// its `count` picks once a run of `span` matrices of `table`, pick `p` of run `r` taking the matrix `picks[p]`
+// names in its run and the int8 row `p / per_row * x_stride` bytes into `x`; the one-row ones multiply each
+// matrix of `matrices` with the int8 row `x`, or with each of `tokens` int8 rows from `x` on, a matrix's outputs a
+// token after another's.
+#define SINGLE_PRODUCTS(name, NAME)                                                                                \
+    KERNEL_OF(NAME##_ROWS * 32)                                                                                    \
+    void int8_##name##_1(__global const Block_##name* w, __global const uchar* x, __global float* out, int rows,   \
+                         int cols) {                                                                               \
+        __local int4 staged[NAME##_DOTS ? STAGED_COLS / 16 : 1];                                                   \
+        int row;                                                                                                   \
+        const float sum = single_product_##name(w, x, rows, cols, blockIdx_x, &row, staged);                       \
+        if (threadIdx_x % single_lanes(cols) == 0 && row < rows) {                                                 \
+            out[row] = sum;                                                                                        \
+        }                                                                                                          \
+    }                                                                                                              \
+    KERNEL_OF(NAME##_ROWS * 32)                                                                                    \
+    void int8_grouped_##name##_1(Matrices matrices, __global const uchar* x, __global float* out, int rows,        \
+                                 int cols, int x_stride) {                                                         \
+        __local int4 staged[NAME##_DOTS ? STAGED_COLS / 16 : 1];                                                   \
+        const int m = blockIdx_y;                                                                                  \
+        __global const Block_##name* w = (__global const Block_##name*)matrices.at[m];                             \
+        int row;                                                                                                   \
+        const float sum = single_product_##name(w, x + (size_t)m * x_stride, rows, cols, blockIdx_x, &row, staged);\
+        if (threadIdx_x % single_lanes(cols) == 0 && row < rows) {                                                 \
+            out[(size_t)m * rows + row] = sum;                                                                     \
+        }                                                                                                          \
+    }                                                                                                              \
+    KERNEL_OF(NAME##_ROWS * 32)                                                                                    \
+    void int8_picked_##name##_1(__global const ulong* table, __global const uint* picks, __global const uchar* x,  \
+                                __global float* out, int rows, int cols, int x_stride, int per_row, int count,     \
+                                int span) {                                                                        \
+        __local int4 staged[NAME##_DOTS ? STAGED_COLS / 16 : 1];                                                   \
+        const int m = blockIdx_y, pick = m % count;                                                                \
+        __global const uchar* token = x + (size_t)(pick / per_row) * x_stride;                                     \
+        __global const Block_##name* w = (__global const Block_##name*)table[m / count * span + picks[pick]];      \
+        int row;                                                                                                   \
+        const float sum = single_product_##name(w, token, rows, cols, blockIdx_x, &row, staged);                   \
+        if (threadIdx_x % single_lanes(cols) == 0 && row < rows) {                                                 \
+            out[(size_t)m * rows + row] = sum;                                                                     \
+        }                                                                                                          \
+    }                                                                                                              \
+    KERNEL_OF(NAME##_ROWS * 32)                                                                                    \
+    void int8_one_row_##name##_1(OneRow matrices, __global const uchar* x, int cols) {                             \
+        __local int4 staged[NAME##_DOTS ? STAGED_COLS / 16 : 1];                                                   \
+        ulong at;                                                                                                  \
+        __global float* out;                                                                                       \
+        int rows, row;                                                                                             \
+        const int block = one_row(&matrices, blockIdx_x, &at, &out, &rows);                                        \
+        const float sum =                                                                                          \
+            single_product_##name((__global const Block_##name*)at, x, rows, cols, block, &row, staged);           \
+        if (threadIdx_x % single_lanes(cols) == 0 && row < rows) {                                                 \
+            out[row] = sum;                                                                                        \
+        }                                                                                                          \
+    }                                                                                                              \
+    KERNEL_OF(NAME##_ROWS * 32)                                                                                    \
+    void int8_one_row_##name##_8(OneRow matrices, __global const uchar* x, int cols, int tokens) {                 \
+        ulong at;                                                                                                  \
+        __global float* out;                                                                                       \
+        int rows, row;                                                                                             \
+        const int block = one_row(&matrices, blockIdx_x, &at, &out, &rows);                                        \
+        __global const uchar* rows_of[FEW_TOKENS];                                                                 \
+        token_rows(x, int8_row_bytes(cols), tokens, rows_of);                                                      \
+        float sums[FEW_TOKENS];                                                                                    \
+        few_product_##name((__global const Block_##name*)at, rows_of, rows, cols, block, tokens, &row, sums);      \
+        write_few(sums, tokens, single_lanes(cols), row, rows, out, rows);                                         \
+    }
+
+// The few-token kernels: `tokens` rows of `x`, at most FEW_TOKENS; the grouped one multiplies matrix
+// `blockIdx.y` with each token's int8 row for it, a token's rows, `x_stride` bytes apart, and its outputs after
+// another's. The spans one takes tiles as the grouped int8 kernels do, of at most FEW_TOKENS tokens.
+#define FEW_PRODUCTS(name, NAME)                                                                                   \
+    KERNEL_OF(NAME##_ROWS * 32)                                                                                    \
+    void int8_##name##_8(__global const Block_##name* w, __global const uchar* x, __global float* out, int rows,   \
+                         int cols, int tokens) {                                                                   \
+        const int row = blockIdx_x * NAME##_ROWS + threadIdx_x / 32, lane = LANE;                                  \
+        if (row >= rows) {                                                                                         \
+            return;                                                                                                \
+        }                                                                                                          \
+        __global const Block_##name* blocks = w + (size_t)row * (cols / NAME##_VALUES);                            \
+        const size_t row_bytes = int8_row_bytes(cols);                                                             \
+        float sums[FEW_TOKENS];                                                                                    \
+        for (int t = 0; t < FEW_TOKENS; ++t) {                                                                     \
+            sums[t] = 0.0f;                                                                                        \
+        }                                                                                                          \
+        for (int col = 64 * lane; col < cols; col += 64 * 32) {                                                    \
+            int q[16];                                                                                             \
+            float d[64 / NAME##_SCALE], m[64 / NAME##_SCALE];                                                      \
+            decode_##name(blocks, col, q, d, m);                                                                   \
+            for (int t = 0; t < FEW_TOKENS; ++t) {                                                                 \
+                if (t < tokens) {                                                                                  \
+                    __global const uchar* token = x + t * row_bytes;                                               \
+                    __global const float* x_scales = (__global const float*)(token + cols);                        \
+                    int levels[16], dots[64 / NAME##_SCALE];                                                       \
+                    token_levels(token, 0, false, col, levels);                                                    \
+                    decoded_dots(q, levels, NAME##_SCALE, dots);                                                   \
+                    sums[t] = add_dots(dots, d, m, NAME##_SCALE, NAME##_MINIMUMS, col, x_scales,                   \
+                                       x_scales + cols / 32, sums[t]);                                             \
+                }                                                                                                  \
+            }                                                                                                      \
+        }                                                                                                          \
+        for (int t = 0; t < FEW_TOKENS; ++t) {                                                                     \
+            if (t < tokens) {                                                                                      \
+                const float sum = warp_sum(sums[t]);                                                               \
+                if (lane == 0) {                                                                                   \
+                    out[(size_t)t * rows + row] = sum;                                                             \
+                }                                                                                                  \
+            }                                                                                                      \
+        }                                                                                                          \
+    }                                                                                                              \
+    KERNEL_OF(NAME##_ROWS * 32)                                                                                    \
+    void int8_grouped_##name##_8(Matrices matrices, __global const uchar* x, __global float* out, int rows,        \
+                                 int cols, int x_stride, int tokens) {                                             \
+        const int m = blockIdx_y, count = gridDim_y;                                                               \
+        __global const Block_##name* w = (__global const Block_##name*)matrices.at[m];                             \
+        __global const uchar* rows_of[FEW_TOKENS];                                                                 \
+        token_rows(x + (size_t)m * x_stride, (size_t)count * x_stride, tokens, rows_of);                           \
+        int row;                                                                                                   \
+        float sums[FEW_TOKENS];                                                                                    \
+        few_product_##name(w, rows_of, rows, cols, blockIdx_x, tokens, &row, sums);                                \
+        write_few(sums, tokens, single_lanes(cols), row, rows, out + (size_t)m * rows, (size_t)count * rows);      \
+    }                                                                                                              \
+    KERNEL_OF(NAME##_ROWS * 32)                                                                                    \
+    void int8_spans_##name##_8(__global const ulong* matrices, __global const int* tiles, __global const uchar* x, \
+                               __global const uint* x_rows, __global float* out, int rows, int cols) {             \
+        __local int4 staged[NAME##_DOTS ? STAGED_COLS / 16 : 1];                                                   \
+        __global const int* tile = tiles + 3 * blockIdx_y;                                                         \
+        __global const Block_##name* w = (__global const Block_##name*)matrices[tile[0]];                          \
+        const int first = tile[1], count = tile[2];                                                                \
+        __global float* to = out + (size_t)first * rows;                                                           \
+        __global const uchar* rows_of[FEW_TOKENS];                                                                 \
+        for (int t = 0; t < FEW_TOKENS; ++t) {                                                                     \
+            const int token = first + min(t, count - 1);                                                           \
+            rows_of[t] = x + (x_rows != 0 ? (size_t)x_rows[token] : (size_t)token) * int8_row_bytes(cols);         \
+        }                                                                                                          \
+        int row;                                                                                                   \
+        /* One token's products take the single-token kernel's quicker steps. */                                   \
+        if (count == 1) {                                                                                          \
+            const float sum = single_product_##name(w, rows_of[0], rows, cols, blockIdx_x, &row, staged);          \
+            if (threadIdx_x % single_lanes(cols) == 0 && row < rows) {                                             \
+                to[row] = sum;                                                                                     \
+            }                                                                                                      \
+            return;                                                                                                \
+        }                                                                                                          \
+        float sums[FEW_TOKENS];                                                                                    \
+        few_product_##name(w, rows_of, rows, cols, blockIdx_x, count, &row, sums);                                 \
+        write_few(sums, count, single_lanes(cols), row, rows, to, rows);                                           \
+    }
+
+// Bytes between rows of 128 levels in local memory: the padding spreads the reads over the banks.
+#define TILE_STRIDE 144
+
+// Block (128 rows, `tokens` tokens, 32 or 128) of 256 threads: the products of the matrix's rows with the
+// tokens' int8 rows in `x`, the rows `x_rows` names when given, over the steps of 128 columns from `first_step`
+// to `last_step`, into `out`, a token's outputs after another's. Each pair of threads decodes a row's 128 levels
+// of the step; each thread then takes `tokens / 16` tokens of 8 rows, a scale's worth of dot products at a time,
+// and adds each product times its scales.
+#define INT8_TILES(name, NAME)                                                                                     \
+    inline void int8_tile_##name(__global const Block_##name* w, __global const uchar* x,                          \
+                                 __global const uint* x_rows, __global float* out, int rows, int cols,             \
+                                 int first_token, int count, int first_step, int last_step, int tokens,            \
+                                 __local uchar* xq, __local uchar* wq, __local float* x_scales,                    \
+                                 __local float* x_sums, __local float* w_scales, __local float* w_minimums) {      \
+        const int SCALE = NAME##_SCALE, SCALES = 128 / NAME##_SCALE;                                               \
+        const int first_row = blockIdx_x * 128, tid = threadIdx_x, ty = tid / 16, tx = tid % 16;                   \
+        const int per = tokens / 16;                                                                               \
+        const size_t row_bytes = int8_row_bytes(cols);                                                             \
+        const int decoded_row = tid / 2, side = tid % 2;                                                           \
+        __global const Block_##name* blocks =                                                                      \
+            w + (size_t)min(first_row + decoded_row, rows - 1) * (cols / NAME##_VALUES);                           \
+        float acc[8][8];                                                                                           \
+        for (int i = 0; i < 8; ++i) {                                                                              \
+            for (int j = 0; j < 8; ++j) {                                                                          \
+                acc[i][j] = 0.0f;                                                                                  \
+            }                                                                                                      \
+        }                                                                                                          \
+        for (int step = first_step; step < last_step; ++step) {                                                    \
+            for (int i = tid; i < tokens * 8; i += blockDim_x) {                                                   \
+                const int r = i / 8, chunk = i % 8;                                                                \
+                int4 values = (int4)(0);                                                                           \
+                if (r < count) {                                                                                   \
+                    const int token = first_token + r;                                                             \
+                    __global const uchar* row = x + (x_rows != 0 ? (size_t)x_rows[token] : (size_t)token) * row_bytes; \
+                    values = *(__global const int4*)(row + step * 128 + chunk * 16);                               \
+                }                                                                                                  \
+                *(__local int4*)(xq + r * TILE_STRIDE + chunk * 16) = values;                                      \
+            }                                                                                                      \
+            for (int r = tid; r < tokens; r += blockDim_x) {                                                       \
+                const int token = first_token + min(r, count - 1);                                                 \
+                __global const uchar* row = x + (x_rows != 0 ? (size_t)x_rows[token] : (size_t)token) * row_bytes; \
+                __global const float* scales = (__global const float*)(row + cols);                                \
+                for (int k = 0; k < 4; ++k) {                                                                      \
+                    x_scales[r * 4 + k] = scales[step * 4 + k];                                                    \
+                    if (NAME##_MINIMUMS) {                                                                         \
+                        x_sums[r * 4 + k] = scales[cols / 32 + step * 4 + k];                                      \
+                    }                                                                                              \
+                }                                                                                                  \
+            }                                                                                                      \
+            {                                                                                                      \
+                int q[16];                                                                                         \
+                float d[64 / NAME##_SCALE], m[64 / NAME##_SCALE];                                                  \
+                decode_##name(blocks, step * 128 + side * 64, q, d, m);                                            \
+                for (int i = 0; i < 4; ++i) {                                                                      \
+                    *(__local int4*)(wq + decoded_row * TILE_STRIDE + side * 64 + 16 * i) =                        \
+                        (int4)(q[4 * i], q[4 * i + 1], q[4 * i + 2], q[4 * i + 3]);                                \
+                }                                                                                                  \
+                for (int i = 0; i < 64 / NAME##_SCALE; ++i) {                                                      \
+                    w_scales[(side * (64 / NAME##_SCALE) + i) * 128 + decoded_row] = d[i];                         \
+                    if (NAME##_MINIMUMS) {                                                                         \
+                        w_minimums[(side * (64 / NAME##_SCALE) + i) * 128 + decoded_row] = m[i];                   \
+                    }                                                                                              \
+                }                                                                                                  \
+            }                                                                                                      \
+            barrier(CLK_LOCAL_MEM_FENCE);                                                                          \
+            for (int h = 0; h < SCALES; ++h) {                                                                     \
+                int dots[8][8];                                                                                    \
+                for (int i = 0; i < 8; ++i) {                                                                      \
+                    for (int j = 0; j < 8; ++j) {                                                                  \
+                        dots[i][j] = 0;                                                                            \
+                    }                                                                                              \
+                }                                                                                                  \
+                for (int k = 0; k < SCALE / 4; ++k) {                                                              \
+                    int b[8];                                                                                      \
+                    for (int j = 0; j < 8; ++j) {                                                                  \
+                        b[j] = *(__local const int*)(wq + (tx + 16 * j) * TILE_STRIDE + h * SCALE + 4 * k);        \
+                    }                                                                                              \
+                    for (int i = 0; i < per; ++i) {                                                                \
+                        const int a = *(__local const int*)(xq + (ty + 16 * i) * TILE_STRIDE + h * SCALE + 4 * k); \
+                        for (int j = 0; j < 8; ++j) {                                                              \
+                            dots[i][j] = dp4a(a, b[j], dots[i][j]);                                                \
+                        }                                                                                          \
+                    }                                                                                              \
+                }                                                                                                  \
+                for (int i = 0; i < per; ++i) {                                                                    \
+                    const int r = ty + 16 * i;                                                                     \
+                    const float xd = x_scales[r * 4 + h * SCALE / 32];                                             \
+                    const float xs = NAME##_MINIMUMS ? x_sums[r * 4 + h * SCALE / 32] : 0.0f;                      \
+                    for (int j = 0; j < 8; ++j) {                                                                  \
+                        const int n = tx + 16 * j;                                                                 \
+                        acc[i][j] = fma((float)dots[i][j] * xd, w_scales[h * 128 + n], acc[i][j]);                 \
+                        if (NAME##_MINIMUMS) {                                                                     \
+                            acc[i][j] = fma(-xs, w_minimums[h * 128 + n], acc[i][j]);                              \
+                        }                                                                                          \
+                    }                                                                                              \
+                }                                                                                                  \
+            }                                                                                                      \
+            barrier(CLK_LOCAL_MEM_FENCE);                                                                          \
+        }                                                                                                          \
+        for (int i = 0; i < per; ++i) {                                                                            \
+            const int r = ty + 16 * i;                                                                             \
+            for (int j = 0; j < 8; ++j) {                                                                          \
+                const int n = first_row + tx + 16 * j;                                                             \
+                if (r < count && n < rows) {                                                                       \
+                    out[(size_t)(first_token + r) * rows + n] = acc[i][j];                                         \
+                }                                                                                                  \
+            }                                                                                                      \
+        }                                                                                                          \
+    }
+
+// The local memory of a tile of `TOKENS` tokens, 32 or 128, for `int8_tile`.
+#define TILE_SHARED(NAME, TOKENS)                                                                                  \
+    __local int4 xq[TOKENS * TILE_STRIDE / 16], wq[128 * TILE_STRIDE / 16];                                        \
+    __local float x_scales[TOKENS * 4], x_sums[NAME##_MINIMUMS ? TOKENS * 4 : 1];                                  \
+    __local float w_scales[128 / NAME##_SCALE * 128], w_minimums[NAME##_MINIMUMS ? 128 / NAME##_SCALE * 128 : 1];
+
+#define TILE_LOCALS (__local uchar*)xq, (__local uchar*)wq, x_scales, x_sums, w_scales, w_minimums
+
+// The int8 kernels of several tokens in tiles. Each tile of the grouped kernels is three ints: the matrix of
+// `matrices`, its first token and its count; token `i` reads int8 row `x_rows[i]` of `x`, or row `i` without a
+// list. The others take `steps` steps of 128 columns a block from `blockIdx.z * steps` on, into their part of
+// `out`, `tokens` outputs of the rows each.
+#define INT8_PRODUCTS(name, NAME)                                                                                  \
+    INT8_TILES(name, NAME)                                                                                         \
+    KERNEL void int8_##name(__global const Block_##name* w, __global const uchar* x, __global float* out, int rows, \
+                            int cols, int tokens, int steps) {                                                     \
+        TILE_SHARED(NAME, 128)                                                                                     \
+        const int first = blockIdx_y * 128, step = blockIdx_z * steps;                                             \
+        int8_tile_##name(w, x, 0, out + blockIdx_z * (size_t)tokens * rows, rows, cols, first,                     \
+                         min(128, tokens - first), step, min(step + steps, cols / 128), 128, TILE_LOCALS);         \
+    }                                                                                                              \
+    KERNEL void int8_##name##_32(__global const Block_##name* w, __global const uchar* x, __global float* out,     \
+                                 int rows, int cols, int tokens, int steps) {                                      \
+        TILE_SHARED(NAME, 32)                                                                                      \
+        const int first = blockIdx_y * 32, step = blockIdx_z * steps;                                              \
+        int8_tile_##name(w, x, 0, out + blockIdx_z * (size_t)tokens * rows, rows, cols, first,                     \
+                         min(32, tokens - first), step, min(step + steps, cols / 128), 32, TILE_LOCALS);           \
+    }                                                                                                              \
+    KERNEL void int8_grouped_##name(__global const ulong* matrices, __global const int* tiles,                     \
+                                    __global const uchar* x, __global const uint* x_rows, __global float* out,     \
+                                    int rows, int cols) {                                                          \
+        TILE_SHARED(NAME, 32)                                                                                      \
+        __global const int* tile = tiles + 3 * blockIdx_y;                                                         \
+        int8_tile_##name((__global const Block_##name*)matrices[tile[0]], x, x_rows, out, rows, cols, tile[1],     \
+                         tile[2], 0, cols / 128, 32, TILE_LOCALS);                                                 \
+    }                                                                                                              \
+    KERNEL void int8_grouped_##name##_128(__global const ulong* matrices, __global const int* tiles,               \
+                                          __global const uchar* x, __global const uint* x_rows,                    \
+                                          __global float* out, int rows, int cols) {                               \
+        TILE_SHARED(NAME, 128)                                                                                     \
+        __global const int* tile = tiles + 3 * blockIdx_y;                                                         \
+        int8_tile_##name((__global const Block_##name*)matrices[tile[0]], x, x_rows, out, rows, cols, tile[1],     \
+                         tile[2], 0, cols / 128, 128, TILE_LOCALS);                                                \
+    }
+
+#define ALL_INT8(name, NAME)                                                                                       \
+    SINGLE_PRODUCTS(name, NAME)                                                                                    \
+    FEW_PRODUCTS(name, NAME)                                                                                       \
+    INT8_PRODUCTS(name, NAME)
+
+ALL_INT8(iq2_xxs, IQ2_XXS)
+ALL_INT8(iq2_xs, IQ2_XS)
+ALL_INT8(iq1_m, IQ1_M)
+ALL_INT8(q4_k, Q4_K)
+ALL_INT8(q5_k, Q5_K)
+ALL_INT8(q6_k, Q6_K)
+ALL_INT8(q8_0, Q8_0)
+ALL_INT8(mxfp4, MXFP4)
+ALL_INT8(iq3_xxs, IQ3_XXS)
+ALL_INT8(iq1_s, IQ1_S)
+ALL_INT8(iq3_s, IQ3_S)
+ALL_INT8(iq2_s, IQ2_S)
+ALL_INT8(iq4_nl, IQ4_NL)
