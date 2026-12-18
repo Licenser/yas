@@ -1480,6 +1480,15 @@ impl Gpu {
         self.multiprocessors
     }
 
+    /// Blocks of `threads` threads of `function` the GPU runs at once, at most one a
+    /// multiprocessor: on CUDA one each, as a cooperative launch checks; on Intel's OpenCL as many
+    /// as it counts for the kernel's registers and local memory.
+    pub(crate) fn blocks_at_once(&self, function: &Function, threads: u32) -> u32 {
+        (self.stream.resident_groups(function, threads)).map_or(self.multiprocessors, |groups| {
+            groups.min(self.multiprocessors)
+        })
+    }
+
     /// Whether [`Gpu::grouped_products`] takes `matrix`.
     pub(crate) fn groups(&self, matrix: &GpuMatrix) -> bool {
         self.int8_for(matrix.kind, matrix.cols()).is_some()

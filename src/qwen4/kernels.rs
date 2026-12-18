@@ -450,8 +450,8 @@ impl<'g> Kernels<'g> {
 
     /// Whether [`Kernels::hyper_read_persistent`] reads a single token's `copies` streams of `dim`
     /// values through `down` and `up`: [`WeightType::Q8_0`] projections the GPU multiplies a token
-    /// with in int8, of a shape it has a kernel for, and no more blocks to wait at the barriers
-    /// than the GPU runs at once, one a multiprocessor.
+    /// with in int8, of a shape it has kernels for, and no more blocks to wait at the barriers
+    /// than the GPU runs of each at once.
     #[must_use]
     pub fn reads_persistent(
         &self,
@@ -462,13 +462,15 @@ impl<'g> Kernels<'g> {
     ) -> bool {
         let (width, rank) = (copies * dim, up.cols());
         let int8 = |m: &&GpuMatrix| m.kind() == WeightType::Q8_0 && self.gpu.takes_int8(m, 1);
+        let fits = |function| {
+            persistent_blocks(down.rows(), dim, copies) <= self.resident(function) as usize
+        };
         [down, up].iter().all(int8)
             && (down.cols(), up.rows()) == (width, width)
             && down.rows() >= rank
-            && self
-                .persistent_read(ReadShape { copies, dim, rank }, 1)
-                .is_some()
-            && persistent_blocks(down.rows(), dim, copies) <= self.gpu.multiprocessors() as usize
+            && [1, PERSIST_TOKENS].iter().all(|&tokens| {
+                (self.persistent_read(ReadShape { copies, dim, rank }, tokens)).is_some_and(fits)
+            })
     }
 
     /// Names a single token's read of `copies` streams of `dim` values through `down` and `up`
@@ -548,7 +550,7 @@ impl<'g> Kernels<'g> {
         let sizes = [down_rows, blocks].map(int);
         let count = int(tokens);
         let config = LaunchConfig {
-            grid_dim: (self.gpu.multiprocessors(), 1, 1),
+            grid_dim: (self.resident(function), 1, 1),
             block_dim: (
                 u32::try_from(PERSIST_THREADS).expect("threads fit in u32"),
                 1,
@@ -608,7 +610,15 @@ impl<'g> Kernels<'g> {
         self.reads_persistent(down, up, dim, copies)
             && router.kind() == WeightType::F32
             && router.cols() == dim
-            && self.routed_read(shape).is_some()
+            && (self.routed_read(shape)).is_some_and(|function| {
+                persistent_blocks(down.rows(), dim, copies) <= self.resident(function) as usize
+            })
+    }
+
+    /// Blocks of a persistent kernel `function` the GPU runs at once.
+    fn resident(&self, function: &Function) -> u32 {
+        let threads = u32::try_from(PERSIST_THREADS).expect("threads fit in u32");
+        self.gpu.blocks_at_once(function, threads)
     }
 
     /// Names the route of `used` picks by `router` where [`Kernels::routes_in_read`] refuses it in
@@ -712,7 +722,7 @@ impl<'g> Kernels<'g> {
         }
         launch.arg(&eps);
         let config = LaunchConfig {
-            grid_dim: (self.gpu.multiprocessors(), 1, 1),
+            grid_dim: (self.resident(function), 1, 1),
             block_dim: (
                 u32::try_from(PERSIST_THREADS).expect("threads fit in u32"),
                 1,

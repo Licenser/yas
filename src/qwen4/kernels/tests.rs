@@ -489,7 +489,7 @@ fn runs_at_once(kernels: &Kernels, down_rows: usize) -> bool {
         kernels.routed_read(ROUTE_SHAPE),
     ]
     .into_iter()
-    .all(|function| function.is_some() && blocks <= kernels.gpu.multiprocessors() as usize)
+    .all(|function| function.is_some_and(|f| blocks <= kernels.resident(f) as usize))
 }
 
 /// An f32 GPU matrix of `rows` rows of `values`, as a router loads.

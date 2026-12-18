@@ -188,6 +188,21 @@ impl Queue {
         }
     }
 
+    /// The work-groups of `threads` threads of `function` that the queue's device runs at once,
+    /// where its API counts them for the kernel.
+    pub(super) fn resident_groups(&self, function: &Function, threads: u32) -> Option<u32> {
+        match (&self.0, &function.0) {
+            (QueueOf::Cuda(_), _) => None,
+            (QueueOf::OpenCl(queue), FunctionOf::OpenCl(kernel)) => {
+                let groups = queue.resident_groups(kernel, threads as usize)?;
+                Some(u32::try_from(groups).unwrap_or(u32::MAX))
+            }
+            (QueueOf::OpenCl(_), FunctionOf::Cuda(_)) => {
+                unreachable!("kernels and queues of one GPU run on one API")
+            }
+        }
+    }
+
     /// Whether `other` is this queue.
     pub(super) fn is(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {

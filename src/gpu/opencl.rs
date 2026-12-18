@@ -194,6 +194,11 @@ usm_points! {
         *const Handle, *mut Handle) -> i32;
 }
 
+/// Intel's count of the work-groups of a kernel that its device runs at once: queue, kernel,
+/// dimensions, offset, work-group size, and where the count goes.
+type ResidentCount =
+    unsafe extern "C" fn(Handle, Handle, u32, *const usize, *const usize, *mut usize) -> i32;
+
 const CL_DEVICE_TYPE_GPU: u64 = 1 << 2;
 const CL_PLATFORM_VENDOR: u32 = 0x0903;
 const CL_DEVICE_MAX_COMPUTE_UNITS: u32 = 0x1002;
@@ -468,6 +473,8 @@ pub struct Context {
     device: Device,
     /// Intel's unified shared memory, where the device has it; else shared virtual memory.
     usm: Option<Usm>,
+    /// Intel's count of the work-groups that run at once, where the platform has it.
+    resident: Option<ResidentCount>,
     /// Bytes of device memory taken from OpenCL and not yet given back.
     allocated: AtomicUsize,
     /// The blocks small allocations are spans of.
@@ -541,10 +548,19 @@ impl Context {
         let usm = (device.has("cl_intel_unified_shared_memory"))
             .then(|| Usm::of(api, device.platform))
             .flatten();
+        let name = c"clGetKernelMaxConcurrentWorkGroupCountINTEL";
+        // SAFETY: the platform is OpenCL's and the name ends in a nul.
+        let at = unsafe {
+            (api.clGetExtensionFunctionAddressForPlatform)(device.platform, name.as_ptr())
+        };
+        // SAFETY: Intel's runtime declares the entry point with these arguments.
+        let resident =
+            (!at.is_null()).then(|| unsafe { mem::transmute::<*mut c_void, ResidentCount>(at) });
         Ok(Arc::new(Self {
             handle,
             device: device.clone(),
             usm,
+            resident,
             allocated: AtomicUsize::new(0),
             heap: Mutex::default(),
             freed: Mutex::default(),
@@ -1309,6 +1325,39 @@ impl Queue {
             *last = Some((self.handle, Event(ended)));
         }
         Ok(code)
+    }
+
+    /// The work-groups of `threads` work-items of `kernel` that the device runs at once, where its
+    /// OpenCL counts them; none where it cannot count them for the kernel.
+    pub fn resident_groups(&self, kernel: &Kernel, threads: usize) -> Option<usize> {
+        let count = self.context.resident?;
+        let mut handles = (kernel.handles.lock()).unwrap_or_else(PoisonError::into_inner);
+        if handles.is_empty() {
+            match kernel.program.handle_of(kernel.name) {
+                Ok(handle) => handles.push((0, handle)),
+                Err(error) => {
+                    tracing::warn!(%error, "no kernel to count the work-groups of");
+                    return Some(0);
+                }
+            }
+        }
+        let mut groups = 0;
+        // SAFETY: the queue and the kernel are live; the count goes to `groups`.
+        let code = unsafe {
+            count(
+                self.handle,
+                handles[0].1.0,
+                1,
+                ptr::null(),
+                &raw const threads,
+                &raw mut groups,
+            )
+        };
+        if let Err(error) = checked("clGetKernelMaxConcurrentWorkGroupCountINTEL", code) {
+            tracing::warn!(%error, kernel = ?kernel.name, "counted no work-groups at once");
+            return Some(0);
+        }
+        Some(groups)
     }
 
     /// Sets the argument `index` of the locked kernel `kernel` to `arg`.
