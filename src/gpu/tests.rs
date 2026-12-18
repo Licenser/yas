@@ -1774,6 +1774,32 @@ fn values_uploaded_ahead_pass_the_work_before() {
     });
 }
 
+/// A GPU takes in what another one's downloads brought, few values and many, while its copies are
+/// behind and the other's next downloads land.
+#[test]
+fn values_go_from_one_gpu_to_another_as_they_landed() {
+    const BUSY: usize = 256 << 20;
+    let gpus: Vec<_> = own_with_stand_ins().collect();
+    for from in &gpus {
+        for to in &gpus {
+            let mut busy = to.copies.alloc_zeros::<u8>(BUSY).unwrap();
+            for len in [7, INLINE_FILLED / size_of::<f32>() + 1, 1 << 20] {
+                for _ in 0..8 {
+                    to.copies.zero(&mut busy.slice_mut(..)).unwrap();
+                }
+                let values = [1.0, 2.0, 3.0].map(|value| vec![value; len]);
+                let taken = values.each_ref().map(|values| {
+                    let on_gpu = from.upload(values).unwrap();
+                    to.take_in(from.queue_download(&on_gpu).unwrap()).unwrap()
+                });
+                let got = taken.map(|taken| to.download(&taken).unwrap());
+                let (from, to) = (from.ordinal(), to.ordinal());
+                assert!(got == values, "{len} values from {from:?} to {to:?}");
+            }
+        }
+    }
+}
+
 /// Queued downloads give the values the work before them wrote, of each type and length, in a run
 /// of downloads of more bytes and of fewer that reuse each other's memory.
 #[test]

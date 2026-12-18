@@ -197,6 +197,13 @@ struct Queued<'a> {
     sums: Download<'a, f32>,
 }
 
+/// The experts of a chunk's picks that another card runs, and their tokens' rows on the way to it.
+struct Apart<'c, 'g, 'a, 'p> {
+    card: &'c Card<'a>,
+    groups: Vec<&'p [Pick]>,
+    rows: OnHost<'g>,
+}
+
 impl<'a> Router<'a> {
     /// # Panics
     ///
@@ -736,11 +743,10 @@ struct Finished {
     timed: Timed,
 }
 
-/// The rows that the experts in other places read, on their way to the host.
+/// The rows that experts in another place read, on their way to the host.
 struct OnHost<'g> {
     rows: Download<'g, f32>,
-    /// The tokens the rows are of, in order, here and on the GPU; every token when none.
-    listed: Option<(Vec<u32>, Buffer<u32>)>,
+    listed: Listed,
 }
 
 impl<'g> OnHost<'g> {
@@ -760,23 +766,40 @@ impl<'g> OnHost<'g> {
         listed.dedup();
         if listed.len() == x.len() / dim {
             let rows = gpu.queue_download(floats)?;
-            return Ok(Self { rows, listed: None });
+            let listed = Listed(None);
+            return Ok(Self { rows, listed });
         }
         let on_gpu = gpu.upload(&listed)?;
         let rows = gpu.queue_download(&*kernels.gather_rows(floats, &on_gpu.slice(..), dim)?)?;
-        Ok(Self {
-            rows,
-            listed: Some((listed, on_gpu)),
-        })
+        let listed = Listed(Some((listed, on_gpu)));
+        Ok(Self { rows, listed })
     }
+}
 
+/// The tokens some rows are of, in order, here and on the GPU; every token when none.
+struct Listed(Option<(Vec<u32>, Buffer<u32>)>);
+
+impl Listed {
     /// Which of the rows is token `token`'s.
     fn row(&self, token: usize) -> usize {
-        let Some((listed, _)) = &self.listed else {
+        let Some((listed, _)) = &self.0 else {
             return token;
         };
         let token = u32::try_from(token).expect("tokens fit in u32");
         listed.binary_search(&token).expect("a row for each token")
+    }
+
+    /// Adds `sums`, a row for each of the tokens, to their rows of `out` on the GPU of `kernels`.
+    fn add(
+        &self,
+        kernels: &RowKernels,
+        sums: &Buffer<f32>,
+        out: &mut Buffer<f32>,
+    ) -> Result<(), GpuError> {
+        match &self.0 {
+            Some((_, listed)) => kernels.scatter_add_rows(sums, &listed.slice(..), out),
+            None => kernels.add(out, sums),
+        }
     }
 }
 
@@ -1020,11 +1043,19 @@ impl<'a> Moe<'a> {
             spread.here(id).is_some() || over.binary_search(&id).is_ok()
         });
         // The other places' experts read their tokens' rows: a few tokens' as queued above, a
-        // chunk's on their way before the work here.
+        // chunk's each place its own, on their way before the work here.
         let early = row.is_some();
+        let (apart, elsewhere) = if early {
+            (Vec::new(), elsewhere)
+        } else {
+            self.apart(kernels, x, elsewhere, &spread)?
+        };
         let on_host = match row {
             _ if elsewhere.is_empty() => None,
-            Some(rows) => Some(OnHost { rows, listed: None }),
+            Some(rows) => Some(OnHost {
+                rows,
+                listed: Listed(None),
+            }),
             None => Some(OnHost::queued(kernels, x, self.width(), &elsewhere)?),
         };
         let bytes = over.iter().map(|&id| self.routed.apart(id).0).sum();
@@ -1043,8 +1074,23 @@ impl<'a> Moe<'a> {
             let (out, timed) = gpu.time(Lane::Copies, queue)?;
             Ok::<_, GpuError>((out, Some(Copying { bytes, at, timed })))
         };
-        let Some(on_host) = on_host else {
-            let ((out, card), copies) = work()?;
+        // A few tokens' rows are there, so the crew starts on the host's experts while this thread
+        // queues the GPUs' work; a chunk's are on their way while it queues the work here.
+        let (queued, work) = if early {
+            (None, Some(work))
+        } else {
+            (Some(work()?), None)
+        };
+        let beside = || {
+            let here = match (queued, work) {
+                (Some(here), _) => here,
+                (None, work) => work.expect("work still to queue")()?,
+            };
+            Ok((here, self.run_apart(apart, spread.row)?))
+        };
+        let Some(OnHost { rows, listed }) = on_host else {
+            let (((mut out, card), copies), back) = beside()?;
+            Self::add_back(kernels, back, &mut out)?;
             let timed = Timed {
                 copies,
                 card,
@@ -1053,27 +1099,14 @@ impl<'a> Moe<'a> {
             };
             return Ok(Finished { out, picked, timed });
         };
-        // A few tokens' rows are there, so the crew starts on the host's experts while this thread
-        // queues the GPUs' work; a chunk's are on their way while it queues the work here.
-        let (queued, work) = if early {
-            (None, Some(work))
-        } else {
-            (Some(work()?), None)
-        };
-        let beside = || match (queued, work) {
-            (Some(out), _) => Ok(out),
-            (None, work) => work.expect("work still to queue")(),
-        };
-        let rows = on_host.rows.read()?;
+        let rows = rows.read()?;
         let mut sums = vec![0.0; rows.len()];
-        let row = |token| on_host.row(token);
-        let (((mut out, card), copies), took) =
+        let row = |token| listed.row(token);
+        let ((((mut out, card), copies), back), took) =
             self.add_routed(&elsewhere, rows, row, &mut sums, &spread, beside)?;
         let sums = gpu.upload_ahead(sums.len(), |to| to.copy_from_slice(&sums))?;
-        match &on_host.listed {
-            Some((_, listed)) => kernels.scatter_add_rows(&sums, &listed.slice(..), &mut out),
-            None => kernels.add(&mut out, &sums),
-        }?;
+        listed.add(kernels, &sums, &mut out)?;
+        Self::add_back(kernels, back, &mut out)?;
         let host = (tokens > STEP_TOKENS).then(|| {
             let ran = self.loose(&elsewhere, &spread);
             let bytes = ran.iter().map(|expert| expert.on_host().0).sum();
@@ -1086,6 +1119,57 @@ impl<'a> Moe<'a> {
             told,
         };
         Ok(Finished { out, picked, timed })
+    }
+
+    /// Those of `groups`, a chunk's picks of experts elsewhere, that each other card of `spread`
+    /// runs, the rows of `x` they read queued on their way there; and those left to the host.
+    fn apart<'c, 'g, 'p>(
+        &self,
+        kernels: &RowKernels<'g>,
+        x: GpuTokens,
+        groups: Vec<&'p [Pick]>,
+        spread: &Spread<'c, 'a>,
+    ) -> Result<(Vec<Apart<'c, 'g, 'a, 'p>>, Vec<&'p [Pick]>), GpuError> {
+        let (mut apart, mut left) = (Vec::new(), groups);
+        for card in spread.others() {
+            let groups: Vec<&[Pick]>;
+            (groups, left) = (left.into_iter())
+                .partition(|group| card.copies(spread.row).get(group[0].0).is_some());
+            if !groups.is_empty() {
+                let rows = OnHost::queued(kernels, x, self.width(), &groups)?;
+                apart.push(Apart { card, groups, rows });
+            }
+        }
+        Ok((apart, left))
+    }
+
+    /// Queues the experts of `apart`, of the layer of row `row`, on their cards, which take their
+    /// rows in from where they landed; gives their sums on their way back.
+    fn run_apart(
+        &self,
+        apart: Vec<Apart<'_, '_, 'a, '_>>,
+        row: usize,
+    ) -> Result<Vec<(Listed, Download<'a, f32>)>, GpuError> {
+        let queued = apart.into_iter().map(|Apart { card, groups, rows }| {
+            let OnHost { rows, listed } = rows;
+            let inputs = card.gpu.take_in(rows)?;
+            let sums = self.queue_on(card, row, &inputs, &groups, |token| listed.row(token))?;
+            Ok((listed, sums))
+        });
+        queued.collect()
+    }
+
+    /// Adds the sums `back` from other cards to their tokens' rows of `out` on the GPU of
+    /// `kernels`, which takes them in from where they landed.
+    fn add_back(
+        kernels: &RowKernels,
+        back: Vec<(Listed, Download<f32>)>,
+        out: &mut Buffer<f32>,
+    ) -> Result<(), GpuError> {
+        for (listed, sums) in back {
+            listed.add(kernels, &kernels.gpu.take_in(sums)?, out)?;
+        }
+        Ok(())
     }
 
     /// The experts of `groups` that no card of `spread` holds.
@@ -1124,8 +1208,11 @@ impl<'a> Moe<'a> {
             return Sharing::default();
         };
         let loose = self.loose(groups, spread);
-        let anyway = (groups.iter())
-            .any(|group| spread.here(group[0].0).is_none() && spread.other(group[0].0).is_some());
+        // A chunk's rows go to each place apart.
+        let anyway = tokens <= EARLY_TOKENS
+            && (groups.iter()).any(|group| {
+                spread.here(group[0].0).is_none() && spread.other(group[0].0).is_some()
+            });
         let row = Bytes(self.width() * size_of::<f32>());
         let (rows, room) = (
             Rows {
@@ -1544,40 +1631,52 @@ impl<'a> Moe<'a> {
             if here.is_empty() {
                 continue;
             }
-            let kernels = &card.kernels;
-            let gpu = card.gpu;
-            let picks = || here.iter().copied().flatten();
-            let mut tokens: Vec<usize> = picks().map(|(_, token, _)| *token).collect();
+            let picks = here.iter().copied().flatten();
+            let mut tokens: Vec<usize> = picks.map(|(_, token, _)| *token).collect();
             tokens.sort_unstable();
             tokens.dedup();
-            // The picks with their tokens' rows of the inputs in place of the tokens.
-            let local: Vec<Pick> = picks()
-                .map(|&(id, token, weight)| {
-                    let at = tokens.binary_search(&token).expect("a row for each token");
-                    (id, at, weight)
-                })
-                .collect();
-            let inputs = gpu.upload_filled(tokens.len() * dim, |to: &mut [f32]| {
-                for (to, &token) in to.chunks_exact_mut(dim).zip(&tokens) {
-                    to.copy_from_slice(&x[row(token) * dim..(row(token) + 1) * dim]);
-                }
-            })?;
-            let sums = gpu.zeros(tokens.len() * dim)?;
-            let groups: Vec<&[Pick]> = local.chunk_by(|a, b| a.0 == b.0).collect();
-            let (here, capacity) = (Spread::on(card, spread.row), local.len());
-            let (sums, _) = self.run_here(
-                kernels,
-                (&inputs).into(),
-                Some(sums),
-                &groups,
-                capacity,
-                &here,
-                None,
-            )?;
-            let sums = gpu.queue_download(&sums)?;
+            let inputs = card
+                .gpu
+                .upload_filled(tokens.len() * dim, |to: &mut [f32]| {
+                    for (to, &token) in to.chunks_exact_mut(dim).zip(&tokens) {
+                        to.copy_from_slice(&x[row(token) * dim..(row(token) + 1) * dim]);
+                    }
+                })?;
+            let at = |token| tokens.binary_search(&token).expect("a row for each token");
+            let sums = self.queue_on(card, spread.row, &inputs, &here, at)?;
             queued.push(Queued { tokens, sums });
         }
         Ok(queued)
+    }
+
+    /// Queues on `card`, which holds the experts of `groups` of the layer of row `row`, their
+    /// weighted outputs for the rows `inputs`, a token's the one `at` gives, and their sums' way
+    /// back.
+    fn queue_on(
+        &self,
+        card: &Card<'a>,
+        row: usize,
+        inputs: &Buffer<f32>,
+        groups: &[&[Pick]],
+        at: impl Fn(usize) -> usize,
+    ) -> Result<Download<'a, f32>, GpuError> {
+        let picks = groups.iter().copied().flatten();
+        let picks: Vec<Pick> = picks
+            .map(|&(id, token, weight)| (id, at(token), weight))
+            .collect();
+        let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
+        let sums = card.gpu.zeros(inputs.len())?;
+        let (here, capacity) = (Spread::on(card, row), picks.len());
+        let (sums, _) = self.run_here(
+            &card.kernels,
+            inputs.into(),
+            Some(sums),
+            &groups,
+            capacity,
+            &here,
+            None,
+        )?;
+        card.gpu.queue_download(&sums)
     }
 
     /// The weighted outputs of experts held in memory for their tokens' `rows`, each expert's a

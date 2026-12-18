@@ -363,7 +363,7 @@ pub struct Gpu {
     /// The page-locked memory of the uploads on `copies`.
     copies_filled: Mutex<Filled>,
     /// Page-locked memory that queued downloads copy into, kept for later ones.
-    landings: Mutex<Vec<Host<u8>>>,
+    landings: Mutex<Vec<Landing>>,
     /// Memory freed in untracked passes, for the next to take.
     spare: Arc<Mutex<Spare>>,
     /// The API that runs the GPU.
@@ -836,12 +836,35 @@ impl Drop for Filled {
     }
 }
 
+/// Page-locked memory that values land in on their way to the host.
+struct Landing {
+    memory: Host<u8>,
+    /// Reached once a GPU has copied the values from there.
+    taken: Option<Event>,
+}
+
+impl Landing {
+    /// Whether no GPU copies from the memory any more.
+    fn is_free(&self) -> bool {
+        (self.taken.as_ref()).is_none_or(|taken| taken.is_complete().unwrap_or(false))
+    }
+}
+
+impl Drop for Landing {
+    /// Waits for the copy out of the memory before it is freed.
+    fn drop(&mut self) {
+        if let Some(taken) = &self.taken {
+            taken.synchronize().ok();
+        }
+    }
+}
+
 /// Values on their way to the host, copied behind the work queued before them while the work
 /// queued after runs on.
 pub struct Download<'g, T> {
     gpu: &'g Gpu,
     /// Handed back to the GPU's landings when the download drops.
-    memory: ManuallyDrop<Host<u8>>,
+    landing: ManuallyDrop<Landing>,
     len: usize,
     done: Arc<Event>,
     values: PhantomData<T>,
@@ -855,7 +878,7 @@ impl<T: DeviceRepr> Download<'_, T> {
     /// [`GpuError::Driver`] when the copy fails.
     pub fn read(&self) -> Result<&[T], GpuError> {
         self.done.synchronize()?;
-        let bytes = &self.memory.as_slice()?[..self.len * size_of::<T>()];
+        let bytes = &self.landing.memory.as_slice()?[..self.len * size_of::<T>()];
         // SAFETY: the copy wrote `len` values there, and page-locked memory starts at a page.
         Ok(unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast(), self.len) })
     }
@@ -867,7 +890,7 @@ impl<T: DeviceRepr> Download<'_, T> {
     /// [`GpuError::Driver`] when the copy fails.
     pub fn values(self) -> Result<Vec<T>, GpuError> {
         self.done.synchronize()?;
-        let bytes = &self.memory.as_slice()?[..self.len * size_of::<T>()];
+        let bytes = &self.landing.memory.as_slice()?[..self.len * size_of::<T>()];
         let mut values: Vec<T> = Vec::with_capacity(self.len);
         // SAFETY: the copy wrote the values' bytes as the GPU holds them, read as cudarc's
         // downloads read them.
@@ -887,11 +910,11 @@ impl<T> Drop for Download<'_, T> {
     /// Hands the memory back for later downloads once the copy into it is done.
     fn drop(&mut self) {
         // SAFETY: the memory is taken once, here, and not touched after.
-        let memory = unsafe { ManuallyDrop::take(&mut self.memory) };
+        let landing = unsafe { ManuallyDrop::take(&mut self.landing) };
         if self.done.synchronize().is_ok() {
             (self.gpu.landings.lock())
                 .unwrap_or_else(PoisonError::into_inner)
-                .push(memory);
+                .push(landing);
         }
     }
 }
@@ -2638,12 +2661,7 @@ impl Gpu {
         len: usize,
         fill: impl FnOnce(&mut [f32]),
     ) -> Result<Buffer<f32>, GpuError> {
-        // Unsynced, the work would read the values before their copy is done.
-        let synced = match &self.api {
-            Api::Cuda { context, .. } => context.is_managing_stream_synchronization(),
-            Api::OpenCl { tracking, .. } => tracking.is_on(),
-        };
-        if !synced {
+        if !self.synced() {
             return self.upload_filled(len, fill);
         }
         self.filled_on(
@@ -2669,7 +2687,41 @@ impl Gpu {
         if len * size_of::<f32>() <= INLINE_FILLED {
             return self.upload_filled(len, fill);
         }
-        let mut copy = self.copy_filled(len, fill)?;
+        let copy = self.copy_filled(len, fill)?;
+        self.for_work(copy)
+    }
+
+    /// Copies the values of `download`, another GPU's or this one's, into GPU memory once they
+    /// landed, from where they lie, for the work queued next, as [`Gpu::upload_ahead`] does.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the download fails, or the GPU cannot hold or take the values.
+    pub(crate) fn take_in(&self, mut download: Download<f32>) -> Result<Buffer<f32>, GpuError> {
+        let values = download.read()?;
+        if size_of_val(values) <= INLINE_FILLED {
+            return self.upload_filled(values.len(), |to| to.copy_from_slice(values));
+        }
+        let (stream, timing) = if self.synced() {
+            (&self.copies, &self.copy_timing)
+        } else {
+            (&self.stream, &self.timing)
+        };
+        let (copy, taken) = self.copied_on(stream, timing, values)?;
+        download.landing.taken = Some(taken);
+        self.for_work(copy)
+    }
+
+    /// Whether work waits for the copies it reads by itself, which it would otherwise outrun.
+    fn synced(&self) -> bool {
+        match &self.api {
+            Api::Cuda { context, .. } => context.is_managing_stream_synchronization(),
+            Api::OpenCl { tracking, .. } => tracking.is_on(),
+        }
+    }
+
+    /// `copy` for the work queued next, which waits for it where it is among the copies.
+    fn for_work(&self, mut copy: Buffer<f32>) -> Result<Buffer<f32>, GpuError> {
         if copy.queue().is(&self.copies) {
             self.wait_for_copies()?;
             copy.hand_to(&self.stream);
@@ -2703,13 +2755,25 @@ impl Gpu {
         };
         let values = &mut memory.as_mut_slice()?[..len];
         fill(values);
-        // SAFETY: the copy below writes every value before any work can read one.
-        let mut copy = unsafe { self.alloc_on(stream, len) }?;
-        timed_on(timing, stream, c"upload", size_of_val(values), || {
-            stream.upload(&*values, &mut copy.slice_mut(..))
-        })?;
-        *copied = Some(stream.record(STAGED)?);
+        let (copy, done) = self.copied_on(stream, timing, values)?;
+        *copied = Some(done);
         Ok(copy)
+    }
+
+    /// Copies `values` into memory of `stream` on it, timed in `timing`; they stay as they are until
+    /// the event is reached.
+    fn copied_on(
+        &self,
+        stream: &Queue,
+        timing: &Mutex<Timing>,
+        values: &[f32],
+    ) -> Result<(Buffer<f32>, Event), GpuError> {
+        // SAFETY: the copy below writes every value before any work can read one.
+        let mut copy = unsafe { self.alloc_on(stream, values.len()) }?;
+        timed_on(timing, stream, c"upload", size_of_val(values), || {
+            stream.upload(values, &mut copy.slice_mut(..))
+        })?;
+        Ok((copy, stream.record(STAGED)?))
     }
 
     /// Copies `values` into `to` from index `at` on, once the work queued before is done.
@@ -3061,8 +3125,8 @@ impl Gpu {
         values: &Slice<T>,
     ) -> Result<Download<'_, T>, GpuError> {
         let bytes = values.len() * size_of::<T>();
-        let mut memory = self.landing(bytes)?;
-        let to = &mut memory.as_mut_slice()?[..bytes];
+        let mut landing = self.landing(bytes)?;
+        let to = &mut landing.memory.as_mut_slice()?[..bytes];
         self.timed(c"download", bytes, || {
             let (from, _read) = values.device_ptr(&self.stream);
             // SAFETY: `to` holds the values' bytes; the copy lands after this returns, as the
@@ -3071,7 +3135,7 @@ impl Gpu {
         })?;
         Ok(Download {
             gpu: self,
-            memory: ManuallyDrop::new(memory),
+            landing: ManuallyDrop::new(landing),
             len: values.len(),
             done: self.landed()?,
             values: PhantomData,
@@ -3091,7 +3155,8 @@ impl Gpu {
         write: impl FnOnce(u64) -> Result<(), GpuError>,
     ) -> Result<Download<'_, T>, GpuError> {
         let bytes = len * size_of::<T>();
-        let mut memory = self.landing(bytes)?;
+        let mut landing = self.landing(bytes)?;
+        let memory = &mut landing.memory;
         if self.stream.shares_host() {
             // Kernels reach page-locked memory at its address on the host.
             write(memory.as_mut_ptr()?.expose_provenance() as u64)?;
@@ -3108,7 +3173,7 @@ impl Gpu {
         }
         Ok(Download {
             gpu: self,
-            memory: ManuallyDrop::new(memory),
+            landing: ManuallyDrop::new(landing),
             len,
             done: self.landed()?,
             values: PhantomData,
@@ -3131,14 +3196,21 @@ impl Gpu {
     }
 
     /// Page-locked memory for `bytes` bytes: an earlier download's, or locked anew.
-    fn landing(&self, bytes: usize) -> Result<Host<u8>, GpuError> {
+    fn landing(&self, bytes: usize) -> Result<Landing, GpuError> {
         let mut landings = self.landings.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(at) = landings.iter().position(|memory| memory.len() >= bytes) {
-            return Ok(landings.swap_remove(at));
+        let fits = |landing: &Landing| landing.memory.len() >= bytes && landing.is_free();
+        if let Some(at) = landings.iter().position(fits) {
+            let mut landing = landings.swap_remove(at);
+            landing.taken = None;
+            return Ok(landing);
         }
         drop(landings);
         // SAFETY: a download's copy writes its bytes before the host reads them.
-        unsafe { self.stream.pinned(bytes.max(LANDING)) }
+        let memory = unsafe { self.stream.pinned(bytes.max(LANDING)) }?;
+        Ok(Landing {
+            memory,
+            taken: None,
+        })
     }
 
     /// GPU memory for `matrix`, zeroed until its bytes are copied in.
