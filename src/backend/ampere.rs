@@ -58,6 +58,10 @@ macro_rules! halves {
     };
 }
 
+/// Bytes of shared memory a block of the [`AttendWide::Tiles`] kernels takes, the kernels'
+/// `TileAttention::BYTES`.
+const ATTEND_SHARED: u32 = 100_992;
+
 /// The product of `$kind`, whose rows spread one to a warp for a few tokens.
 macro_rules! by_row {
     ($kind:ident) => {
@@ -156,6 +160,7 @@ impl Backend for Ampere {
         AttendWide::Tiles {
             all: deepseek::ATTEND_TILES,
             few: deepseek::ATTEND_TILES_FEW,
+            shared: ATTEND_SHARED,
         }
     }
 

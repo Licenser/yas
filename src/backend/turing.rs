@@ -4,7 +4,7 @@ use super::{
     AttendWide, Backend, Common, DeepSeek, Delta, DeltaMany, Few, Grouped, Index, IndexWide, Many,
     Product, Qwen4, Reads, Rows, few_bit, floats, levels, reads, row_and_tiles,
 };
-use crate::kernels::turing::{matrix, qwen4};
+use crate::kernels::turing::{deepseek, index, matrix, qwen4};
 use crate::quant::WeightType;
 
 /// Tokens from which decoding a matrix to f16 once outruns the int8 tiles in every type and shape.
@@ -43,6 +43,10 @@ macro_rules! whole {
         }
     };
 }
+
+/// Bytes of shared memory a block of the [`AttendWide::Tiles`] kernels takes, the kernels'
+/// `TileAttention::BYTES`.
+const ATTEND_SHARED: u32 = 35_456;
 
 /// The product of `$kind`, whose rows spread one to a warp for a few tokens.
 macro_rules! by_row {
@@ -132,11 +136,18 @@ impl Backend for Turing {
     }
 
     fn attend_wide(&self) -> AttendWide {
-        AttendWide::Parts
+        AttendWide::Tiles {
+            all: deepseek::ATTEND_TILES,
+            few: deepseek::ATTEND_TILES_FEW,
+            shared: ATTEND_SHARED,
+        }
     }
 
     fn index_wide(&self) -> IndexWide {
-        IndexWide::Scores
+        IndexWide::Tiles {
+            all: index::INDEX_TILES,
+            few: index::INDEX_TILES_FEW,
+        }
     }
 
     fn qwen4(&self) -> Qwen4 {

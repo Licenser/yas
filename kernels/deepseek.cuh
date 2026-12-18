@@ -762,14 +762,16 @@ __device__ __forceinline__ float4 cos_sin(const float* cs, int off, int d) {
     return d >= off ? *reinterpret_cast<const float4*>(cs + d - off) : make_float4(1.f, 0.f, 1.f, 0.f);
 }
 
-// attend_tiles' shared memory (ATTEND_TILES_BYTES) and a thread's place in its block of a warp for 4 of its HEADS
+// attend_tiles' shared memory (BYTES) and a thread's place in its block of a warp for 4 of its HEADS
 // heads, 32 or 16.
 template <Architecture Arch, int HEADS>
 struct TileAttention {
-    // The dims of a query, the keys of a tile, and the tiles of keys in shared memory.
-    static constexpr int D = 512, T = 32, TILES = 3;
+    // The dims of a query, the keys of a tile, and the tiles of keys in shared memory: with copies that land later a
+    // ring of three, else the one tile that fits beside the softmax in 64 KB.
+    static constexpr int D = 512, T = 32, TILES = Arch::STAGES > 2 ? 3 : 1;
     // The halves of 16 heads, the keys of a tile a thread copies its share of, and the dims a warp sums.
     static constexpr int HALVES = HEADS / 16, EACH = T / HEADS, DIMS = D / (HEADS / 4);
+    static constexpr int BYTES = TILES * T * D * 2 + 32 * T * 2 + 4 * 32 * 4 + 32 * 4;
     uint16_t* ks;  // [TILES][T][D] tiles of keys, 16-byte chunks swizzled by row; the queries before the first
     uint16_t* ps;  // [32][T] the softmax of a tile, swizzled likewise
     float* red;    // [4][32] each quarter of the tile's maxima of the scores, at the end of the sums
@@ -894,6 +896,20 @@ struct TileAttention {
             *reinterpret_cast<uint32_t*>(ps + at_p(h, quarter) + 2 * tq) = pack_halves(p0, p1);
             if (quarter == 0 && tq == 0) {
                 al[h] = a;
+            }
+        }
+    }
+    // Adds the lanes' shares of the softmax's sums, by quarter into red.
+    __device__ __forceinline__ void gather_sums(float (&sum)[2]) {
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            sum[i] += __shfl_xor_sync(0xffffffffu, sum[i], 1);
+            sum[i] += __shfl_xor_sync(0xffffffffu, sum[i], 2);
+        }
+        if (tq == 0) {
+#pragma unroll
+            for (int i = 0; i < 2; i++) {
+                red[32 * quarter + 16 * half + g + 8 * i] = sum[i];
             }
         }
     }
@@ -1031,21 +1047,24 @@ __device__ __forceinline__ void attend_tiles_block(const HeadGroups& out, const 
     const size_t first = (static_cast<size_t>(t) * heads + h0) * A::D;
     const unsigned* sel = lists + static_cast<size_t>(t) * stride + skip;
     const auto tile = [&](int j) { return a.ks + j % A::TILES * A::T * A::D; };
-    // Two tiles load while the queries do, through the third; their rows with the count, as far as the list has room.
+    // In a ring two tiles load while the queries do, through the third; their rows with the count, as far as the list
+    // has room.
     const int room = stride - skip;
     const typename A::Rows rows[2] = {a.key_rows(sel, room), a.key_rows(sel + A::T, room - A::T)};
     const int n = split ? min(counts[t] - skip, part) : counts[t];
     if (split && n <= 0) {
         return;
     }
-    a.load_keys(tile(0), keys, compressed, own, rows[0], n);
-    Arch::copies_grouped();
-    a.load_keys(tile(1), keys, compressed, own, rows[1], n - A::T);
-    Arch::copies_grouped();
-    // The thread's row of the tile after next, read a tile ahead.
-    typename A::Rows ahead = a.key_rows(sel + 2 * A::T, n - 2 * A::T);
+    if constexpr (A::TILES > 1) {
+        a.load_keys(tile(0), keys, compressed, own, rows[0], n);
+        Arch::copies_grouped();
+        a.load_keys(tile(1), keys, compressed, own, rows[1], n - A::T);
+        Arch::copies_grouped();
+    }
+    // The thread's rows of the next tile to load, read a tile ahead.
+    typename A::Rows ahead = A::TILES > 1 ? a.key_rows(sel + 2 * A::T, n - 2 * A::T) : rows[0];
     uint32_t q[32][4];
-    a.load_queries(queries + first, scale, tile(2), q);
+    a.load_queries(queries + first, scale, tile(A::TILES - 1), q);
     // The sink starts the softmax: its weight is one at the running maximum, in one lane's share of the sum. A split
     // leaves it to attend_merge.
     const float sink = !split && a.quarter == 0 && a.tq == 0 ? 1.f : 0.f;
@@ -1055,40 +1074,46 @@ __device__ __forceinline__ void attend_tiles_block(const HeadGroups& out, const 
     for (int i = 0; i < 2; i++) {
         mx[i] = split ? -INFINITY : sinks[h0 + 16 * a.half + a.g + 8 * i];
     }
-    Arch::template copies_pending<1>();
-    __syncthreads();
-    if (n > 0) {
-        a.score(tile(0), q, n, s);
-    }
-    __syncthreads();
-    // Each pass: the softmax of tile j, then its values with the scores of tile j + 1, as tile j + 2 loads.
-#pragma unroll 1
-    for (int j = 0; j * A::T < n; j++) {
-        a.softmax(s, mx, sum);
-        const int later = n - (j + 2) * A::T;
-        a.load_keys(tile(j + 2), keys, compressed, own, ahead, later);
-        Arch::copies_grouped();
-        ahead = a.key_rows(sel + (j + 3) * A::T, later - A::T);
+    if constexpr (A::TILES > 1) {
         Arch::template copies_pending<1>();
         __syncthreads();
-        a.add_values(tile(j), acc);
-        if ((j + 1) * A::T < n) {
-            a.score(tile(j + 1), q, n - (j + 1) * A::T, s);
+        if (n > 0) {
+            a.score(tile(0), q, n, s);
         }
         __syncthreads();
-    }
-    // The sums of the softmax: the lanes' shares by quarter in red.
-#pragma unroll
-    for (int i = 0; i < 2; i++) {
-        sum[i] += __shfl_xor_sync(0xffffffffu, sum[i], 1);
-        sum[i] += __shfl_xor_sync(0xffffffffu, sum[i], 2);
-    }
-    if (a.tq == 0) {
-#pragma unroll
-        for (int i = 0; i < 2; i++) {
-            a.red[32 * a.quarter + 16 * a.half + a.g + 8 * i] = sum[i];
+        // Each pass: the softmax of tile j, then its values with the scores of tile j + 1, as tile j + 2 loads.
+#pragma unroll 1
+        for (int j = 0; j * A::T < n; j++) {
+            a.softmax(s, mx, sum);
+            const int later = n - (j + 2) * A::T;
+            a.load_keys(tile(j + 2), keys, compressed, own, ahead, later);
+            Arch::copies_grouped();
+            ahead = a.key_rows(sel + (j + 3) * A::T, later - A::T);
+            Arch::template copies_pending<1>();
+            __syncthreads();
+            a.add_values(tile(j), acc);
+            if ((j + 1) * A::T < n) {
+                a.score(tile(j + 1), q, n - (j + 1) * A::T, s);
+            }
+            __syncthreads();
+        }
+    } else {
+        // Each pass: tile j, its scores, their softmax, then its values.
+#pragma unroll 1
+        for (int j = 0; j * A::T < n; j++) {
+            const int here = n - j * A::T;
+            __syncthreads();
+            a.load_keys(tile(j), keys, compressed, own, ahead, here);
+            ahead = a.key_rows(sel + (j + 1) * A::T, here - A::T);
+            __syncthreads();
+            a.score(tile(j), q, here, s);
+            __syncthreads();
+            a.softmax(s, mx, sum);
+            __syncthreads();
+            a.add_values(tile(j), acc);
         }
     }
+    a.gather_sums(sum);
     __syncthreads();
     if (split) {
         a.store_part(parts, t, h0, heads, most_parts, mx, acc);

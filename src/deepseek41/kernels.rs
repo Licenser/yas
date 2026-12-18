@@ -41,10 +41,6 @@ const TILE_HEADS: usize = 32;
 /// Heads a block of `attend_tiles_few` takes.
 const FEW_TILE_HEADS: usize = 16;
 
-/// Shared memory of a block of `attend_tiles`: three tiles of keys, the softmax, and the maxima
-/// by quarter of two tiles.
-const TILE_BYTES: u32 = 3 * 32 * 512 * 2 + 32 * 32 * 2 + 4 * 32 * 4 + 32 * 4;
-
 /// Most groups of heads `attend_tiles` writes apart.
 const MOST_GROUPS: usize = 8;
 
@@ -241,9 +237,10 @@ impl<'g> Kernels<'g> {
     pub(crate) fn new(gpu: &'g Gpu) -> Result<Self, GpuError> {
         let backend = gpu.backend();
         let attend_wide = match backend.attend_wide() {
-            AttendWide::Tiles { all, few } => AttendWide::Tiles {
-                all: gpu.function_sharing(all, TILE_BYTES)?,
-                few: gpu.function_sharing(few, TILE_BYTES)?,
+            AttendWide::Tiles { all, few, shared } => AttendWide::Tiles {
+                all: gpu.function_sharing(all, shared)?,
+                few: gpu.function_sharing(few, shared)?,
+                shared,
             },
             AttendWide::Parts => AttendWide::Parts,
         };
@@ -764,7 +761,12 @@ impl<'g> Kernels<'g> {
         let [own, stride, rope, head_count] = [own, keys.stride, heads.rope, heads.count].map(int);
         let [part_keys, most] = [part, most_parts].map(int);
         let round = i32::from(round);
-        let AttendWide::Tiles { all, few: fewer } = &self.attend_wide else {
+        let AttendWide::Tiles {
+            all,
+            few: fewer,
+            shared,
+        } = &self.attend_wide
+        else {
             panic!("heads the GPU takes in tiles");
         };
         let blocks = |block_heads| tokens * heads.count / block_heads * most_parts;
@@ -786,7 +788,7 @@ impl<'g> Kernels<'g> {
                 1,
                 1,
             ),
-            shared_mem_bytes: TILE_BYTES,
+            shared_mem_bytes: *shared,
         };
         let queue = outs[0].queue();
         let (addresses, written): (Vec<u64>, Vec<Access>) =

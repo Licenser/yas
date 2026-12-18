@@ -31,12 +31,14 @@ fn kernels_of(architecture: Architecture) -> &'static Kernels<'static> {
         .unwrap()
 }
 
-/// The kernels on the roomiest of [`each_architecture`] that attends on its tensor cores, where one
-/// does.
-fn kernels_in_tiles() -> Option<&'static Kernels<'static>> {
-    KERNELS
-        .iter()
-        .find(|kernels| matches!(kernels.attend_wide, AttendWide::Tiles { .. }))
+/// The kernels on one of [`each_architecture`] that attend on their tensor cores, where some do.
+fn kernels_in_tiles() -> impl Strategy<Value = Option<&'static Kernels<'static>>> {
+    let tiled = |kernels: &&Kernels| matches!(kernels.attend_wide, AttendWide::Tiles { .. });
+    let mut drawn: Vec<_> = KERNELS.iter().filter(tiled).map(Some).collect();
+    if drawn.is_empty() {
+        drawn.push(None);
+    }
+    select(drawn)
 }
 
 fn bits(values: &[f32]) -> Vec<u32> {
@@ -489,8 +491,12 @@ proptest! {
     /// On the tensor cores in f16 the GPU attends as the host does within f16's error, and its
     /// rounded outputs are its own outputs rounded to e4m3.
     #[test]
-    fn tiles_attend_as_on_the_host(case in tile_cases(), groups in select(vec![1_usize, 2, 8])) {
-        let Some(kernels) = kernels_in_tiles() else { return Ok(()) };
+    fn tiles_attend_as_on_the_host(
+        kernels in kernels_in_tiles(),
+        case in tile_cases(),
+        groups in select(vec![1_usize, 2, 8]),
+    ) {
+        let Some(kernels) = kernels else { return Ok(()) };
         let got = case.on_gpu(kernels, false, None);
         assert_close(&got, &case.on_host(false), F16_ERROR, "attended");
         prop_assert_eq!(bits(&case.on_gpu_in_groups(kernels, false, groups)), bits(&got));
@@ -504,11 +510,12 @@ proptest! {
     /// buffer, and round their own outputs to e4m3.
     #[test]
     fn tiles_attend_as_on_the_host_however_split(
+        kernels in kernels_in_tiles(),
         case in tile_cases(),
         split in select(vec![None, Some(16_usize), Some(32), Some(64)]),
         groups in select(vec![1_usize, 2, 8]),
     ) {
-        let Some(kernels) = kernels_in_tiles() else { return Ok(()) };
+        let Some(kernels) = kernels else { return Ok(()) };
         let got = case.on_tiles(kernels, false, 1, split, false);
         assert_close(&got, &case.on_host(false), F16_ERROR, "attended");
         prop_assert_eq!(bits(&case.on_tiles(kernels, false, groups, split, false)), bits(&got));
@@ -521,12 +528,13 @@ proptest! {
     /// f16, split or not, rounded to e4m3 or not.
     #[test]
     fn tiles_write_their_groups_in_f16_as_the_nearest(
+        kernels in kernels_in_tiles(),
         case in tile_cases(),
         split in select(vec![None, Some(32_usize)]),
         groups in select(vec![1_usize, 8]),
         round in any::<bool>(),
     ) {
-        let Some(kernels) = kernels_in_tiles() else { return Ok(()) };
+        let Some(kernels) = kernels else { return Ok(()) };
         let mut want = case.on_tiles(kernels, round, groups, split, false);
         for value in &mut want {
             *value = f16::from_f32(*value).to_f32();

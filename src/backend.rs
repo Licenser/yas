@@ -275,13 +275,16 @@ pub(crate) enum DeltaMany<K = Entry> {
 /// How a GPU attends with heads 512 wide, in whole blocks of 32.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(
-    not(feature = "cuda"),
-    expect(dead_code, reason = "CUDA's architectures run the other forms")
+    not(all(feature = "cuda", feature = "arc")),
+    expect(
+        dead_code,
+        reason = "CUDA's architectures run one form and OpenCL the other"
+    )
 )]
 pub(crate) enum AttendWide<K = Entry> {
     /// In f16 on the tensor cores, a block 32 heads, or 16 in `few` while each block has a
-    /// multiprocessor of its own.
-    Tiles { all: K, few: K },
+    /// multiprocessor of its own, either with `shared` bytes of shared memory.
+    Tiles { all: K, few: K, shared: u32 },
     /// In f32 as heads of any other width, in parts merged after.
     Parts,
 }
@@ -289,8 +292,11 @@ pub(crate) enum AttendWide<K = Entry> {
 /// How a GPU scores index keys 128 wide that f16 holds.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(
-    not(feature = "cuda"),
-    expect(dead_code, reason = "CUDA's architectures run the other forms")
+    not(all(feature = "cuda", feature = "arc")),
+    expect(
+        dead_code,
+        reason = "CUDA's architectures run one form and OpenCL the other"
+    )
 )]
 pub(crate) enum IndexWide<K = Entry> {
     /// On the tensor cores, the passes of a few tokens with `few`.
