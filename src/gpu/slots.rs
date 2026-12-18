@@ -5,7 +5,7 @@ mod tests;
 
 use crate::gpu::{Bytes, CopyMemory, Gpu, GpuError, GpuMatrix, MATRIX_ALIGN, Slice, timed_on};
 use crate::matrix::Matrix;
-use cudarc::driver::{DevicePtr, result};
+
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
@@ -112,7 +112,7 @@ impl Slot {
     ) -> Result<[GpuMatrix; N], GpuError> {
         let copies = self.reserve(matrices)?;
         gpu.copies.join(&gpu.stream)?;
-        let (memory, _read) = self.memory.cuda().device_ptr(&gpu.copies);
+        let (memory, _read) = self.memory.device_ptr(&gpu.copies);
         for (matrix, copy) in matrices.iter().zip(&copies) {
             let (bytes, to) = (matrix.bytes(), memory + copy.at.start as u64);
             timed_on(
@@ -122,7 +122,7 @@ impl Slot {
                 bytes.len(),
                 || {
                     // SAFETY: the slot holds the bytes from `to` on, which no work reads meanwhile.
-                    Ok(unsafe { result::memcpy_htod_async(to, bytes, gpu.copies.cu_stream()) }?)
+                    unsafe { gpu.copies.upload_raw(to, bytes) }
                 },
             )?;
         }

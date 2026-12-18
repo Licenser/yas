@@ -15,7 +15,8 @@ use alone::Alone;
 pub use cudarc::driver::{DeviceRepr, LaunchConfig, ValidAsZeroBits};
 pub use graph::Graph;
 pub use handles::{Access, Queue, Slice, View, ViewMut};
-pub(crate) use handles::{Arg, Function, Launch};
+pub(crate) use handles::{Arg, Event, Function, Launch};
+use handles::{Host, Waits};
 pub use slots::Slot;
 
 #[cfg(test)]
@@ -33,11 +34,8 @@ use crate::matrix::Matrix;
 use crate::probes;
 use crate::quant::{WeightType, grids};
 use crate::threads::crew;
-use cudarc::driver::sys::{self, CUdevice_attribute, CUevent_flags};
-use cudarc::driver::{
-    CudaContext, CudaEvent, CudaModule, CudaSlice, CudaStream, DevicePtr, DevicePtrMut,
-    DriverError, PinnedHostSlice, result,
-};
+use cudarc::driver::sys::{self, CUdevice_attribute};
+use cudarc::driver::{CudaContext, CudaModule, CudaStream, DriverError, result};
 use half::f16;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -213,10 +211,10 @@ pub(crate) const INT8_GROUP: usize = 32;
 const STAGE: usize = 64 << 20;
 
 /// Events the host waits on asleep.
-const STAGED: Option<CUevent_flags> = Some(CUevent_flags::CU_EVENT_BLOCKING_SYNC);
+const STAGED: Waits = Waits::Asleep;
 
 /// Events the host waits on awake, as soon as the GPU reaches them.
-const LANDED: Option<CUevent_flags> = Some(CUevent_flags::CU_EVENT_DISABLE_TIMING);
+const LANDED: Waits = Waits::Awake;
 
 /// The least page-locked memory a queued download locks, so that small downloads share it.
 const LANDING: usize = 4 << 10;
@@ -250,6 +248,14 @@ pub enum GpuError {
 }
 
 impl GpuError {
+    /// Whether the GPU had no memory left for an allocation.
+    fn is_full(&self) -> bool {
+        matches!(
+            self,
+            Self::Driver(DriverError(sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY))
+        )
+    }
+
     /// [`GpuError::Shape`] of `sizes`, unless a kernel `takes` them.
     pub(crate) fn unless(takes: bool, sizes: impl fmt::Display) -> Result<(), Self> {
         (takes.then_some(())).ok_or_else(|| Self::Shape(sizes.to_string()))
@@ -287,17 +293,17 @@ impl fmt::Display for Ordinal {
 /// A GPU, with a stream and the kernels loaded onto it.
 pub struct Gpu {
     ordinal: Ordinal,
-    stream: Arc<CudaStream>,
+    stream: Queue,
     timing: Mutex<Timing>,
     /// A stream that copies host matrices while `stream` works; work that reads a copy waits for it.
-    copies: Arc<CudaStream>,
+    copies: Queue,
     copy_timing: Mutex<Timing>,
     staging: Mutex<Staging>,
     filled: Mutex<Filled>,
     /// The page-locked memory of the uploads on `copies`.
     copies_filled: Mutex<Filled>,
     /// Page-locked memory that queued downloads copy into, kept for later ones.
-    landings: Mutex<Vec<PinnedHostSlice<u8>>>,
+    landings: Mutex<Vec<Host<u8>>>,
     /// Memory freed in untracked passes, for the next to take.
     spare: Arc<Mutex<Spare>>,
     /// The memory of buffers that outlast passes.
@@ -357,9 +363,7 @@ impl CopyMemory {
     pub fn new(gpu: &Gpu, bytes: usize) -> Result<Self, GpuError> {
         // SAFETY: a copy writes the bytes its matrices read before any work reads them.
         let memory = (bytes > 0).then(|| unsafe { gpu.copies.alloc::<u8>(bytes) });
-        Ok(Self(
-            memory.transpose()?.map(|m| Arc::new(Slice::of_cuda(m))),
-        ))
+        Ok(Self(memory.transpose()?.map(Arc::new)))
     }
 
     /// `bytes` of the memory the passes leave unused on `gpu`, which [`Gpu::take_back`] gives them
@@ -370,14 +374,14 @@ impl CopyMemory {
     /// [`GpuError::Driver`] when the GPU cannot hold them.
     pub fn lent(gpu: &Gpu, bytes: Bytes) -> Result<Self, GpuError> {
         gpu.hand_back()?;
-        let queue = gpu.copies.cu_stream();
+        let queue = gpu.copies.cuda().cu_stream();
         let mut at = 0;
         // SAFETY: the driver writes the memory's address to `at`, for work queued on the stream.
         unsafe { sys::cuMemAllocFromPoolAsync(&raw mut at, bytes.0, gpu.lent.0, queue) }
             .result()?;
         // SAFETY: the memory is the stream's, and a copy writes what its matrices read of it.
-        let memory = unsafe { gpu.copies.upgrade_device_ptr(at, bytes.0) };
-        Ok(Self(Some(Arc::new(Slice::of_cuda(memory)))))
+        let memory = unsafe { gpu.copies.upgrade(at, bytes.0) };
+        Ok(Self(Some(Arc::new(memory))))
     }
 
     /// How many bytes it holds.
@@ -402,7 +406,7 @@ impl Drop for Untracked<'_> {
             .unwrap_or_else(PoisonError::into_inner)
             .close();
         // SAFETY: the slices made meanwhile are on the work's queue alone.
-        unsafe { self.0.stream.context().enable_event_tracking() };
+        unsafe { self.0.stream.cuda().context().enable_event_tracking() };
     }
 }
 
@@ -446,13 +450,13 @@ impl<T> Buffer<T> {
 
     /// Makes the buffer memory of `stream`, which waits for what wrote it: freed there, it holds up
     /// no work of the queue it came from.
-    fn hand_to(&mut self, stream: &Arc<CudaStream>) {
+    fn hand_to(&mut self, stream: &Queue) {
         let len = self.slice.len();
         // SAFETY: the slice is replaced below.
-        let slice = unsafe { ManuallyDrop::take(&mut self.slice) }.into_cuda();
+        let slice = unsafe { ManuallyDrop::take(&mut self.slice) };
         // SAFETY: the memory is `len` values, and the work of `stream` waits for their writing.
-        let slice = unsafe { stream.upgrade_device_ptr(slice.leak(), len) };
-        self.slice = ManuallyDrop::new(Slice::of_cuda(slice));
+        let slice = unsafe { stream.upgrade(slice.leak(), len) };
+        self.slice = ManuallyDrop::new(slice);
     }
 }
 
@@ -469,7 +473,7 @@ impl<T> Drop for Buffer<T> {
         let mut spare = self.spare.lock().unwrap_or_else(PoisonError::into_inner);
         #[cfg(test)]
         spare.tally.take(slice.num_bytes());
-        let freed = spare.keep(slice.into_cuda());
+        let freed = spare.keep(slice);
         drop(spare);
         drop(freed);
     }
@@ -490,13 +494,13 @@ impl<'a, 'b: 'a, T> Arg<'a> for &'b mut Buffer<T> {
 /// Memory of the work's queue freed during untracked passes, by size, for the allocations of the
 /// next.
 struct Spare {
-    stream: Arc<CudaStream>,
+    stream: Queue,
     /// Whether an untracked pass runs.
     open: bool,
     /// Freed in the running pass.
-    now: BTreeMap<Bytes, Vec<sys::CUdeviceptr>>,
+    now: Freed,
     /// Freed in the pass before, for the running pass to take.
-    before: BTreeMap<Bytes, Vec<sys::CUdeviceptr>>,
+    before: Freed,
     /// Freed while work is captured, for the captured work alone until its launch.
     held: Option<Freed>,
     /// Freed while work runs beside other work, for the work queued after both.
@@ -506,7 +510,7 @@ struct Spare {
 }
 
 /// GPU memory freed, by size.
-type Freed = BTreeMap<Bytes, Vec<sys::CUdeviceptr>>;
+type Freed = BTreeMap<Bytes, Vec<u64>>;
 
 /// Adds `freed` to the memory `kept`.
 fn add(kept: &mut Freed, freed: Freed) {
@@ -516,12 +520,12 @@ fn add(kept: &mut Freed, freed: Freed) {
 }
 
 /// Memory of `bytes` taken from `kept`.
-fn pop(kept: &mut Freed, bytes: Bytes) -> Option<sys::CUdeviceptr> {
+fn pop(kept: &mut Freed, bytes: Bytes) -> Option<u64> {
     kept.get_mut(&bytes)?.pop()
 }
 
 impl Spare {
-    fn new(stream: Arc<CudaStream>) -> Self {
+    fn new(stream: Queue) -> Self {
         Self {
             stream,
             open: false,
@@ -546,9 +550,9 @@ impl Spare {
     }
 
     /// Memory of `bytes` of `stream` freed earlier, while a pass runs.
-    fn take(&mut self, stream: &Arc<CudaStream>, bytes: Bytes) -> Option<sys::CUdeviceptr> {
+    fn take(&mut self, stream: &Queue, bytes: Bytes) -> Option<u64> {
         if self.open
-            && Arc::ptr_eq(stream, &self.stream)
+            && stream.is(&self.stream)
             && let Some(at) = self.held.as_mut().and_then(|held| pop(held, bytes))
         {
             return Some(at);
@@ -557,16 +561,16 @@ impl Spare {
     }
 
     /// [`Spare::take`], of memory the work captured has not used, which its uploads write first.
-    fn take_ahead(&mut self, stream: &Arc<CudaStream>, bytes: Bytes) -> Option<sys::CUdeviceptr> {
-        if !self.open || !Arc::ptr_eq(stream, &self.stream) {
+    fn take_ahead(&mut self, stream: &Queue, bytes: Bytes) -> Option<u64> {
+        if !self.open || !stream.is(&self.stream) {
             return None;
         }
         pop(&mut self.now, bytes).or_else(|| pop(&mut self.before, bytes))
     }
 
     /// Keeps `slice`'s memory while a pass runs; else gives `slice` back, to be freed.
-    fn keep<T>(&mut self, slice: CudaSlice<T>) -> Option<CudaSlice<T>> {
-        if !self.open || !Arc::ptr_eq(slice.stream(), &self.stream) {
+    fn keep<T>(&mut self, slice: Slice<T>) -> Option<Slice<T>> {
+        if !self.open || !slice.queue().is(&self.stream) {
             return Some(slice);
         }
         let bytes = Bytes(slice.len() * size_of::<T>());
@@ -614,11 +618,11 @@ impl Spare {
         self.free(before);
     }
 
-    fn free(&self, kept: BTreeMap<Bytes, Vec<sys::CUdeviceptr>>) {
+    fn free(&self, kept: Freed) {
         for (Bytes(bytes), memory) in kept {
             for at in memory {
                 // SAFETY: `at` is `bytes` of the stream's memory, which no work queued after uses.
-                drop(unsafe { self.stream.upgrade_device_ptr::<u8>(at, bytes) });
+                drop(unsafe { self.stream.upgrade::<u8>(at, bytes) });
             }
         }
     }
@@ -656,7 +660,7 @@ pub enum Lane {
 
 /// A point in one of a GPU's queues, which it reaches once what was queued before is done.
 #[derive(Debug)]
-pub struct Marker(CudaEvent);
+pub struct Marker(Event);
 
 impl Marker {
     /// Whether the GPU is past it.
@@ -665,7 +669,7 @@ impl Marker {
     ///
     /// [`GpuError::Driver`] when the GPU cannot tell.
     pub fn reached(&self) -> Result<bool, GpuError> {
-        Ok(self.0.try_is_complete()?)
+        self.0.is_complete()
     }
 
     /// Waits, asleep, until the GPU is past it.
@@ -674,21 +678,21 @@ impl Marker {
     ///
     /// [`GpuError::Driver`] when the work before it fails.
     pub fn wait(&self) -> Result<(), GpuError> {
-        Ok(self.0.synchronize()?)
+        self.0.synchronize()
     }
 }
 
 /// Work queued on a GPU between two events that record when it reaches them.
 #[derive(Debug)]
 pub(crate) struct TimedWork {
-    start: CudaEvent,
-    end: CudaEvent,
+    start: Event,
+    end: Event,
 }
 
 impl TimedWork {
     /// How long the GPU was at it, once it is done.
     pub(crate) fn took(&self) -> Result<Option<Duration>, GpuError> {
-        if !self.end.try_is_complete()? {
+        if !self.end.is_complete()? {
             return Ok(None);
         }
         let took = nanoseconds(self.start.elapsed_ms(&self.end)?);
@@ -699,27 +703,27 @@ impl TimedWork {
 /// Two buffers of pinned host memory: the host fills one while the GPU copies out of the other.
 #[derive(Default)]
 struct Staging {
-    buffers: Vec<PinnedHostSlice<u8>>,
+    buffers: Vec<Host<u8>>,
     /// When the GPU is done copying out of each buffer.
-    copied: [Option<CudaEvent>; 2],
+    copied: [Option<Event>; 2],
     next: usize,
 }
 
 impl Staging {
     /// The next buffer to fill, once the GPU is done copying out of it.
-    fn next(&mut self, context: &Arc<CudaContext>) -> Result<&mut [u8], DriverError> {
+    fn next(&mut self, queue: &Queue) -> Result<&mut [u8], GpuError> {
         if let Some(copied) = self.copied[self.next].take() {
             copied.synchronize()?;
         }
         if self.buffers.len() == self.next {
             // SAFETY: a stage's bytes are written before the GPU copies them.
-            self.buffers.push(unsafe { context.alloc_pinned(STAGE) }?);
+            self.buffers.push(unsafe { queue.staged(STAGE) }?);
         }
         self.buffers[self.next].as_mut_slice()
     }
 
     /// Hands the buffer [`Staging::next`] gave to the GPU until it reaches `copied`.
-    fn copying(&mut self, copied: CudaEvent) {
+    fn copying(&mut self, copied: Event) {
         self.copied[self.next] = Some(copied);
         self.next = 1 - self.next;
     }
@@ -738,8 +742,8 @@ impl Drop for Staging {
 /// GPU is done copying out of it.
 #[derive(Default)]
 struct Filled {
-    memory: Option<PinnedHostSlice<f32>>,
-    copied: Option<CudaEvent>,
+    memory: Option<Host<f32>>,
+    copied: Option<Event>,
 }
 
 impl Drop for Filled {
@@ -756,9 +760,9 @@ impl Drop for Filled {
 pub struct Download<'g, T> {
     gpu: &'g Gpu,
     /// Handed back to the GPU's landings when the download drops.
-    memory: ManuallyDrop<PinnedHostSlice<u8>>,
+    memory: ManuallyDrop<Host<u8>>,
     len: usize,
-    done: Arc<CudaEvent>,
+    done: Arc<Event>,
     values: PhantomData<T>,
 }
 
@@ -812,7 +816,7 @@ impl<T> Drop for Download<'_, T> {
 }
 
 /// Page-locked host memory, which every GPU copies from directly.
-pub struct Pinned(PinnedHostSlice<u8>);
+pub struct Pinned(Host<u8>);
 
 impl Pinned {
     /// The memory's bytes.
@@ -821,7 +825,7 @@ impl Pinned {
     ///
     /// [`GpuError::Driver`] when CUDA cannot hand them out.
     pub fn bytes(&mut self) -> Result<&mut [u8], GpuError> {
-        Ok(self.0.as_mut_slice()?)
+        self.0.as_mut_slice()
     }
 }
 
@@ -1127,8 +1131,8 @@ impl Gpu {
         keep_freed_memory(&context)?;
         let architecture = Architecture::of(Capability::of(context.cu_device())?)?;
         let backend = architecture.backend();
-        let stream = first_stream(&context)?;
-        let copies = context.new_stream()?;
+        let stream = Queue::of_cuda(first_stream(&context)?);
+        let copies = Queue::of_cuda(context.new_stream()?);
         let shared = context
             .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)?
             .unsigned_abs();
@@ -1149,13 +1153,13 @@ impl Gpu {
             (backend.common()).load(|entry| loader.function(entry).map(Function::of_cuda))?;
         // The modules loaded so far are those of the matrix kernels, which read the grids.
         for module in loader.modules() {
-            upload_grids(&module, &stream)?;
+            upload_grids(&module, stream.cuda())?;
         }
         let multiprocessors =
             context.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?;
         Ok(Self {
             ordinal,
-            spare: Arc::new(Mutex::new(Spare::new(Arc::clone(&stream)))),
+            spare: Arc::new(Mutex::new(Spare::new(stream.clone()))),
             stream,
             timing: Mutex::default(),
             copies,
@@ -1569,7 +1573,7 @@ impl Gpu {
         };
         let mut read = Vec::with_capacity(matrices.len());
         for (matrix, at) in matrices.iter().zip(&mut addresses.at) {
-            let (base, sync) = matrix.memory.cuda().device_ptr(&self.stream);
+            let (base, sync) = matrix.memory.device_ptr(&self.stream);
             *at = base + matrix.at.start as u64;
             read.push(sync);
         }
@@ -1671,8 +1675,8 @@ impl Gpu {
         let mut held = Vec::with_capacity(2 * matrices.len());
         for (m, (matrix, out)) in matrices.iter().zip(outs.iter_mut()).enumerate() {
             assert_eq!(out.len(), tokens * matrix.rows(), "the matrix's products");
-            let (base, read) = matrix.memory.cuda().device_ptr(&self.stream);
-            let (at, written) = out.cuda_mut().device_ptr_mut(&self.stream);
+            let (base, read) = matrix.memory.device_ptr(&self.stream);
+            let (at, written) = out.device_ptr_mut(&self.stream);
             table.at[m] = base + matrix.at.start as u64;
             table.out[m] = at;
             table.rows[m] = matrix.rows;
@@ -1731,12 +1735,11 @@ impl Gpu {
         let addresses: Vec<u64> = (matrices.iter())
             .map(|matrix| {
                 if let Some(matrix) = matrix {
-                    return matrix.memory.cuda().device_ptr(&self.stream).0
-                        + matrix.at.start as u64;
+                    return matrix.memory.device_ptr(&self.stream).0 + matrix.at.start as u64;
                 }
                 let gap = gap.expect("zeros for the gaps");
                 assert!(gap.len() >= first.at.len(), "zeros for a whole matrix");
-                gap.cuda().device_ptr(&self.stream).0
+                gap.device_ptr(&self.stream).0
             })
             .collect();
         Ok(MatrixTable {
@@ -1868,7 +1871,7 @@ impl Gpu {
                 // SAFETY: the copy writes the rows of `x`'s tokens; only those are read.
                 let mut rows = unsafe { self.unwritten::<f32>(capacity * cols) }?;
                 let mut tokens = rows.slice_mut(..x.len());
-                self.stream.memcpy_dtod(x.cuda(), tokens.cuda_mut())?;
+                self.stream.copy(x, &mut tokens)?;
                 TokenRows::Floats(rows)
             }
         })
@@ -1936,7 +1939,7 @@ impl Gpu {
             let mut products = unsafe { self.unwritten::<f32>(tokens * rows) }?;
             matrix.apply(self, &*inputs, &mut products)?;
             let mut out = out.slice_mut(first * rows..(first + tokens) * rows);
-            self.stream.memcpy_dtod(products.cuda(), out.cuda_mut())?;
+            self.stream.copy(&products.slice(..), &mut out)?;
         }
         Ok(())
     }
@@ -2061,7 +2064,7 @@ impl Gpu {
         let width = matrix.at.len() / held;
         let listed = self.upload(rows)?;
         let len = rows.len() * width;
-        let mut to = Slice::of_cuda(self.stream.alloc_zeros::<u8>(len)?);
+        let mut to = self.stream.alloc_zeros::<u8>(len)?;
         let into = &mut to.slice_mut(..);
         self.gather(&matrix.bytes(), &listed.slice(..), width, into)?;
         let rows = i32::try_from(rows.len()).map_err(|_| GpuError::TooLarge {
@@ -2146,7 +2149,7 @@ impl Gpu {
                     (rows, cols),
                     "matrices of one shape"
                 );
-                let (base, sync) = matrix.memory.cuda().device_ptr(&self.stream);
+                let (base, sync) = matrix.memory.device_ptr(&self.stream);
                 let index = i32::try_from(pointers.len()).expect("matrices fit in i32");
                 pointers.push(base + matrix.at.start as u64);
                 syncs.push(sync);
@@ -2203,7 +2206,7 @@ impl Gpu {
     ///
     /// [`GpuError::Driver`] when CUDA cannot tell.
     pub fn free(&self) -> Result<Bytes, GpuError> {
-        let (free, _) = self.stream.context().mem_get_info()?;
+        let (free, _) = self.stream.cuda().context().mem_get_info()?;
         Ok(Bytes(free))
     }
 
@@ -2213,7 +2216,7 @@ impl Gpu {
     ///
     /// [`GpuError::Driver`] when CUDA cannot tell.
     pub fn available(&self) -> Result<Bytes, GpuError> {
-        let [_, passes] = pooled(passes_pool(self.stream.context())?)?;
+        let [_, passes] = pooled(passes_pool(self.stream.cuda().context())?)?;
         let [_, lasting] = pooled(self.lasting.0)?;
         Ok(Bytes(self.free()?.0 + passes + lasting))
     }
@@ -2239,7 +2242,7 @@ impl Gpu {
     /// [`GpuError::Driver`] when CUDA cannot tell.
     pub fn memory(&self) -> Result<Memory, GpuError> {
         let before = result::ctx::get_current()?;
-        let told = self.stream.context().mem_get_info();
+        let told = self.stream.cuda().context().mem_get_info();
         if let Some(before) = before {
             // SAFETY: the context was current when the call began, and nothing has ended it since.
             unsafe { result::ctx::set_current(before) }?;
@@ -2263,7 +2266,7 @@ impl Gpu {
     ///
     /// [`GpuError::Driver`] when CUDA cannot tell.
     pub fn name(&self) -> Result<String, GpuError> {
-        Ok(self.stream.context().name()?)
+        Ok(self.stream.cuda().context().name()?)
     }
 
     /// How many GPUs the machine has.
@@ -2361,7 +2364,7 @@ impl Gpu {
         fill: impl FnOnce(&mut [f32]),
     ) -> Result<Buffer<f32>, GpuError> {
         // Unsynced, the work would read the values before their copy is done.
-        if !self.copies.context().is_managing_stream_synchronization() {
+        if !(self.copies.cuda().context()).is_managing_stream_synchronization() {
             return self.upload_filled(len, fill);
         }
         self.filled_on(
@@ -2388,7 +2391,7 @@ impl Gpu {
             return self.upload_filled(len, fill);
         }
         let mut copy = self.copy_filled(len, fill)?;
-        if Arc::ptr_eq(copy.cuda().stream(), &self.copies) {
+        if copy.queue().is(&self.copies) {
             self.wait_for_copies()?;
             copy.hand_to(&self.stream);
         }
@@ -2399,7 +2402,7 @@ impl Gpu {
     /// of `stream` on it, timed in `timing`.
     fn filled_on(
         &self,
-        stream: &Arc<CudaStream>,
+        stream: &Queue,
         timing: &Mutex<Timing>,
         filled: &Mutex<Filled>,
         len: usize,
@@ -2415,10 +2418,8 @@ impl Gpu {
             kept => {
                 *kept = None;
                 // Cached, as `fill` may read what it writes.
-                let flags = sys::CU_MEMHOSTALLOC_PORTABLE;
-                let context = self.stream.context();
                 // SAFETY: `fill` writes the values before the GPU copies them.
-                kept.insert(unsafe { context.alloc_pinned_with_flags(len.max(1), flags) }?)
+                kept.insert(unsafe { self.stream.pinned(len.max(1)) }?)
             }
         };
         let values = &mut memory.as_mut_slice()?[..len];
@@ -2426,9 +2427,9 @@ impl Gpu {
         // SAFETY: the copy below writes every value before any work can read one.
         let mut copy = unsafe { self.alloc_on(stream, len) }?;
         timed_on(timing, stream, c"upload", size_of_val(values), || {
-            Ok(stream.memcpy_htod(&*values, copy.cuda_mut())?)
+            stream.upload(&*values, &mut copy.slice_mut(..))
         })?;
-        *copied = Some(stream.record_event(STAGED)?);
+        *copied = Some(stream.record(STAGED)?);
         Ok(copy)
     }
 
@@ -2461,7 +2462,7 @@ impl Gpu {
         to: &mut ViewMut<T>,
     ) -> Result<(), GpuError> {
         self.timed(c"upload", size_of_val(values), || {
-            Ok(self.stream.memcpy_htod(values, to.cuda_mut())?)
+            self.stream.upload(values, to)
         })
     }
 
@@ -2494,7 +2495,7 @@ impl Gpu {
     /// The work queued next writes each value before any work reads it.
     unsafe fn alloc_on<T: DeviceRepr>(
         &self,
-        stream: &Arc<CudaStream>,
+        stream: &Queue,
         len: usize,
     ) -> Result<Buffer<T>, GpuError> {
         let bytes = Bytes(len * size_of::<T>());
@@ -2510,28 +2511,28 @@ impl Gpu {
     /// `kept` is of as many values, and the work queued next writes each before any work reads it.
     unsafe fn alloc_or<T: DeviceRepr>(
         &self,
-        kept: Option<sys::CUdeviceptr>,
-        stream: &Arc<CudaStream>,
+        kept: Option<u64>,
+        stream: &Queue,
         len: usize,
     ) -> Result<Buffer<T>, GpuError> {
         let slice = match kept {
             // SAFETY: the memory is `len` values of the stream's, after the work that used it.
-            Some(at) => unsafe { stream.upgrade_device_ptr(at, len) },
+            Some(at) => unsafe { stream.upgrade(at, len) },
             None if self.is_capturing() => {
                 // SAFETY: the caller writes each value before reading it.
                 let slice = unsafe { self.capture.allocating.alloc::<T>(len) }?;
                 self.capture.allocating.synchronize()?;
                 // SAFETY: the memory is `len` values, allocated before any work queued after.
-                unsafe { stream.upgrade_device_ptr(slice.leak(), len) }
+                unsafe { stream.upgrade(slice.leak(), len) }
             }
             // SAFETY: the caller writes each value before reading it.
             None => retrying(
                 || unsafe { stream.alloc(len) },
-                || Ok(stream.synchronize()?),
+                || stream.synchronize(),
                 || self.hand_back(),
             )?,
         };
-        Ok(self.buffer(Slice::of_cuda(slice)))
+        Ok(self.buffer(slice))
     }
 
     /// `slice` as a buffer of this GPU.
@@ -2544,9 +2545,9 @@ impl Gpu {
     fn all_ones<T>(&self, mut memory: Buffer<T>) -> Result<Buffer<T>, GpuError> {
         let bytes = memory.num_bytes();
         {
-            let (at, _written) = memory.cuda_mut().device_ptr_mut(&self.stream);
+            let (at, _written) = memory.device_ptr_mut(&self.stream);
             // SAFETY: the bytes lie within the allocation.
-            unsafe { result::memset_d8_async(at, 0xFF, bytes, self.stream.cu_stream()) }?;
+            unsafe { self.stream.fill_raw(at, 0xFF, bytes) }?;
         }
         Ok(memory)
     }
@@ -2572,7 +2573,7 @@ impl Gpu {
         // SAFETY: the zeroing writes every value.
         let mut zeros = unsafe { self.alloc_on(&self.stream, len) }?;
         self.timed(c"zero", len * size_of::<T>(), || {
-            Ok(self.stream.memset_zeros(zeros.cuda_mut())?)
+            self.stream.zero(&mut zeros.slice_mut(..))
         })?;
         Ok(zeros)
     }
@@ -2590,19 +2591,19 @@ impl Gpu {
         let bytes = len.max(1) * size_of::<T>();
         let at = retrying(
             || self.lasting_memory(bytes),
-            || Ok(self.stream.synchronize()?),
+            || self.stream.synchronize(),
             || self.hand_back(),
         )?;
         // SAFETY: `at` holds `len` values of the stream's, which the zeroing writes before any read.
-        let mut zeros = unsafe { self.stream.upgrade_device_ptr::<T>(at, len) };
+        let mut zeros = unsafe { self.stream.upgrade::<T>(at, len) };
         self.timed(c"zero", bytes, || {
-            Ok(self.stream.memset_zeros(&mut zeros)?)
+            self.stream.zero(&mut zeros.slice_mut(..))
         })?;
-        Ok(self.buffer(Slice::of_cuda(zeros)))
+        Ok(self.buffer(zeros))
     }
 
     /// `bytes` of GPU memory from the pool of buffers that outlast passes.
-    fn lasting_memory(&self, bytes: usize) -> Result<sys::CUdeviceptr, DriverError> {
+    fn lasting_memory(&self, bytes: usize) -> Result<u64, GpuError> {
         let mut at = 0;
         let capturing = self.is_capturing();
         let stream = if capturing {
@@ -2610,7 +2611,7 @@ impl Gpu {
         } else {
             &self.stream
         };
-        let queue = stream.cu_stream();
+        let queue = stream.cuda().cu_stream();
         // SAFETY: the driver writes the memory's address to `at`, for work queued on the stream.
         unsafe { sys::cuMemAllocFromPoolAsync(&raw mut at, bytes, self.lasting.0, queue) }
             .result()?;
@@ -2625,7 +2626,7 @@ impl Gpu {
     fn hand_back(&self) -> Result<(), GpuError> {
         self.free_spare();
         self.wait_for_streams()?;
-        let pool = passes_pool(self.stream.context())?;
+        let pool = passes_pool(self.stream.cuda().context())?;
         // SAFETY: trimming releases only memory no buffer holds.
         unsafe { sys::cuMemPoolTrimTo(pool, 0) }.result()?;
         Ok(())
@@ -2650,9 +2651,7 @@ impl Gpu {
     /// [`GpuError::Driver`] when the GPU cannot copy them.
     pub fn copy_into<T>(&self, from: &View<T>, to: &mut ViewMut<T>) -> Result<(), GpuError> {
         let bytes = from.len() * size_of::<T>();
-        self.timed(c"copy", bytes, || {
-            Ok(self.stream.memcpy_dtod(from.cuda(), to.cuda_mut())?)
-        })
+        self.timed(c"copy", bytes, || self.stream.copy(from, to))
     }
 
     /// The values of `values` from `from` on, in a buffer of their own.
@@ -2670,7 +2669,7 @@ impl Gpu {
         let mut copy = unsafe { self.alloc_on(&self.stream, values.len()) }?;
         let bytes = values.len() * size_of::<T>();
         self.timed(c"copy", bytes, || {
-            Ok(self.stream.memcpy_dtod(values.cuda(), copy.cuda_mut())?)
+            self.stream.copy(&values, &mut copy.slice_mut(..))
         })?;
         Ok(copy)
     }
@@ -2708,9 +2707,7 @@ impl Gpu {
     /// [`GpuError::Driver`] when the copy or any work queued before it fails.
     pub fn download_view<T: DeviceRepr>(&self, values: &View<T>) -> Result<Vec<T>, GpuError> {
         let bytes = values.num_bytes();
-        let values = self.timed(c"download", bytes, || {
-            Ok(self.stream.clone_dtoh(values.cuda())?)
-        })?;
+        let values = self.timed(c"download", bytes, || self.stream.download(values))?;
         self.report()?;
         Ok(values)
     }
@@ -2734,11 +2731,7 @@ impl Gpu {
         let n = values.len() / rows;
         let copied = self.timed(c"download", values.len() * size_of::<T>(), || {
             (0..rows)
-                .map(|row| {
-                    Ok(self
-                        .stream
-                        .clone_dtoh(values.slice(row * n..(row + 1) * n).cuda())?)
-                })
+                .map(|row| (self.stream).download(&values.slice(row * n..(row + 1) * n)))
                 .collect()
         })?;
         self.report()?;
@@ -2780,11 +2773,10 @@ impl Gpu {
         let mut memory = self.landing(bytes)?;
         let to = &mut memory.as_mut_slice()?[..bytes];
         self.timed(c"download", bytes, || {
-            let (from, _read) = values.cuda().device_ptr(&self.stream);
+            let (from, _read) = values.device_ptr(&self.stream);
             // SAFETY: `to` holds the values' bytes; the copy lands after this returns, as the
             // memory is page-locked, and the download holds it until the GPU reaches `done`.
-            unsafe { result::memcpy_dtoh_async(to, from, self.stream.cu_stream()) }?;
-            Ok(())
+            unsafe { self.stream.download_raw(to, from) }
         })?;
         Ok(Download {
             gpu: self,
@@ -2821,32 +2813,29 @@ impl Gpu {
 
     /// An event the GPU reaches after the work queued so far; in a capture, the graph's own, which
     /// each launch records.
-    fn landed(&self) -> Result<Arc<CudaEvent>, GpuError> {
+    fn landed(&self) -> Result<Arc<Event>, GpuError> {
         let mut capturing = self.capturing();
         let Some(held) = capturing.as_mut() else {
-            return Ok(Arc::new(self.stream.record_event(LANDED)?));
+            return Ok(Arc::new(self.stream.record(LANDED)?));
         };
-        let event = held.event(self.stream.context())?;
+        let stream = self.stream.cuda();
+        let event = held.event(&self.stream)?;
         let external = sys::CUevent_record_flags::CU_EVENT_RECORD_EXTERNAL as u32;
+        let recorded = event.cuda().cu_event();
         // SAFETY: both are live; recorded as a node of the graph, for the host to wait on.
-        unsafe { sys::cuEventRecordWithFlags(event.cu_event(), self.stream.cu_stream(), external) }
-            .result()?;
+        unsafe { sys::cuEventRecordWithFlags(recorded, stream.cu_stream(), external) }.result()?;
         Ok(event)
     }
 
     /// Page-locked memory for `bytes` bytes: an earlier download's, or locked anew.
-    fn landing(&self, bytes: usize) -> Result<PinnedHostSlice<u8>, GpuError> {
+    fn landing(&self, bytes: usize) -> Result<Host<u8>, GpuError> {
         let mut landings = self.landings.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(at) = landings.iter().position(|memory| memory.len() >= bytes) {
             return Ok(landings.swap_remove(at));
         }
         drop(landings);
-        let flags = sys::CU_MEMHOSTALLOC_PORTABLE;
         // SAFETY: a download's copy writes its bytes before the host reads them.
-        let memory = unsafe {
-            (self.stream.context()).alloc_pinned_with_flags::<u8>(bytes.max(LANDING), flags)
-        }?;
-        Ok(memory)
+        unsafe { self.stream.pinned(bytes.max(LANDING)) }
     }
 
     /// GPU memory for `matrix`, zeroed until its bytes are copied in.
@@ -2862,7 +2851,7 @@ impl Gpu {
             kind: matrix.kind(),
             rows,
             cols,
-            memory: Arc::new(Slice::of_cuda(self.stream.alloc_zeros(len)?)),
+            memory: Arc::new(self.stream.alloc_zeros(len)?),
             at: 0..len,
             column_parts: 1,
         })
@@ -2889,13 +2878,13 @@ impl Gpu {
             || self.hand_back(),
         )?;
         timed_on(&self.copy_timing, &self.copies, c"upload", len, || {
-            Ok(self.copies.memcpy_htod(matrix.bytes(), &mut bytes)?)
+            (self.copies).upload(matrix.bytes(), &mut bytes.slice_mut(..))
         })?;
         Ok(GpuMatrix {
             kind: matrix.kind(),
             rows,
             cols,
-            memory: Arc::new(Slice::of_cuda(bytes)),
+            memory: Arc::new(bytes),
             at: 0..len,
             column_parts: 1,
         })
@@ -2953,16 +2942,14 @@ impl Gpu {
             // Let go of it first, so that memory held by nothing else goes back to the pool.
             memory.0 = None;
             // SAFETY: the copies queued next write every byte the matrices read.
-            memory.0 = Some(Arc::new(Slice::of_cuda(unsafe {
-                self.copies.alloc::<u8>(end.max(1))
-            }?)));
+            memory.0 = Some(Arc::new(unsafe { self.copies.alloc::<u8>(end.max(1)) }?));
         }
         let shared = memory.0.as_mut().expect("memory for the copies");
         let whole = Arc::get_mut(shared).expect("memory the copies hold alone");
         timed_on(&self.copy_timing, &self.copies, c"upload", end, || {
             for (span, &start) in spans.iter().zip(&starts) {
                 let mut to = whole.slice_mut(start..start + span.len());
-                self.copies.memcpy_htod(*span, to.cuda_mut())?;
+                self.copies.upload(span, &mut to)?;
             }
             Ok(())
         })?;
@@ -3006,7 +2993,7 @@ impl Gpu {
             return Err(GpuError::Unlocked);
         }
         self.copies.join(&self.stream)?;
-        let (memory, _read) = matrix.memory.cuda().device_ptr(&self.copies);
+        let (memory, _read) = matrix.memory.device_ptr(&self.copies);
         let from = memory + matrix.at.start as u64;
         timed_on(
             &self.copy_timing,
@@ -3015,7 +3002,7 @@ impl Gpu {
             to.len(),
             || {
                 let at = to.as_ptr().cast_mut().cast();
-                let stream = self.copies.cu_stream();
+                let stream = self.copies.cuda().cu_stream();
                 // SAFETY: `to` is locked memory of its length, which the caller leaves alone meanwhile.
                 Ok(unsafe { sys::cuMemcpyDtoHAsync_v2(at, from, to.len(), stream) }.result()?)
             },
@@ -3035,7 +3022,7 @@ impl Gpu {
     /// When another guard lives.
     #[must_use]
     pub unsafe fn untracked(&self) -> Untracked<'_> {
-        let context = self.stream.context();
+        let context = self.stream.cuda().context();
         assert!(context.is_event_tracking(), "one untracked guard at a time");
         // SAFETY: the caller syncs the queues meanwhile.
         unsafe { context.disable_event_tracking() };
@@ -3049,7 +3036,7 @@ impl Gpu {
     /// Whether cudarc syncs the queues of work and copies, as it does outside [`Gpu::untracked`].
     #[must_use]
     pub fn tracks(&self) -> bool {
-        self.stream.context().is_event_tracking()
+        self.stream.cuda().context().is_event_tracking()
     }
 
     /// Frees the memory kept from untracked passes, for a pass of many tokens to use.
@@ -3066,7 +3053,7 @@ impl Gpu {
     ///
     /// [`GpuError::Driver`] when the GPU cannot queue the wait.
     pub fn wait_for_copies(&self) -> Result<(), GpuError> {
-        Ok(self.stream.join(&self.copies)?)
+        self.stream.join(&self.copies)
     }
 
     /// A marker after the copies queued so far.
@@ -3075,7 +3062,7 @@ impl Gpu {
     ///
     /// [`GpuError::Driver`] when the GPU cannot queue it.
     pub fn mark_copies(&self) -> Result<Marker, GpuError> {
-        Ok(Marker(self.copies.record_event(STAGED)?))
+        Ok(Marker(self.copies.record(STAGED)?))
     }
 
     /// Runs `queue`, with what it queues on `lane` timed from when the GPU is done with what was
@@ -3089,9 +3076,9 @@ impl Gpu {
             Lane::Work => &self.stream,
             Lane::Copies => &self.copies,
         };
-        let start = stream.record_event(TIMED)?;
+        let start = stream.record(TIMED)?;
         let queued = queue()?;
-        let end = stream.record_event(TIMED)?;
+        let end = stream.record(TIMED)?;
         Ok((queued, TimedWork { start, end }))
     }
 
@@ -3126,7 +3113,7 @@ impl Gpu {
     ///
     /// [`GpuError::Driver`] when the driver cannot lock them.
     pub fn lock(&self, bytes: &mut [u8]) -> Result<Locked, GpuError> {
-        let context = Arc::clone(self.stream.context());
+        let context = Arc::clone(self.stream.cuda().context());
         context.bind_to_thread()?;
         let flags = sys::CU_MEMHOSTREGISTER_PORTABLE;
         // SAFETY: `bytes` is writable memory of the process, of the length the slice gives.
@@ -3141,7 +3128,7 @@ impl Gpu {
     /// Whether `bytes`, from their first to their last, lie in memory page-locked for the GPUs.
     #[must_use]
     pub fn is_locked(&self, bytes: &[u8]) -> bool {
-        if self.stream.context().bind_to_thread().is_err() {
+        if self.stream.bind().is_err() {
             return false;
         }
         let locked = |byte: &u8| {
@@ -3163,10 +3150,8 @@ impl Gpu {
     ///
     /// [`GpuError::Driver`] when CUDA cannot lock that much memory.
     pub fn pinned(&self, len: usize) -> Result<Pinned, GpuError> {
-        let context = self.stream.context();
-        let flags = sys::CU_MEMHOSTALLOC_PORTABLE;
         // SAFETY: the bytes are zeroed before anything reads them.
-        let mut pinned = unsafe { context.alloc_pinned_with_flags::<u8>(len, flags) }?;
+        let mut pinned = unsafe { self.stream.pinned::<u8>(len) }?;
         // SAFETY: the allocation holds `len` bytes.
         unsafe { pinned.as_mut_ptr()?.write_bytes(0, len) };
         Ok(Pinned(pinned))
@@ -3194,13 +3179,12 @@ impl Gpu {
         at: usize,
     ) -> Result<(), GpuError> {
         assert!(at + part.len() <= copy.at.len(), "a part within its matrix");
-        self.stream.context().bind_to_thread()?;
-        let (memory, _read) = copy.memory.cuda().device_ptr(&self.stream);
+        self.stream.bind()?;
+        let (memory, _read) = copy.memory.device_ptr(&self.stream);
         let to = memory + (copy.at.start + at) as u64;
         self.timed(c"upload", part.len(), || {
-            let stream = self.stream.cu_stream();
             // SAFETY: the matrix's place holds the part from `to` on, which no work reads meanwhile.
-            Ok(unsafe { result::memcpy_htod_async(to, part, stream) }?)
+            unsafe { self.stream.upload_raw(to, part) }
         })
     }
 
@@ -3229,7 +3213,7 @@ impl Gpu {
 
     /// A launch of `function` on the GPU's stream, its arguments still to be added.
     pub(crate) fn launcher<'a>(&'a self, function: &'a Function) -> Launch<'a> {
-        Launch::of_cuda(&self.stream, function)
+        Launch::on(&self.stream, function)
     }
 
     /// A marker after the work queued so far.
@@ -3238,7 +3222,7 @@ impl Gpu {
     ///
     /// [`GpuError::Driver`] when the GPU cannot queue it.
     pub fn mark(&self) -> Result<Marker, GpuError> {
-        Ok(Marker(self.stream.record_event(STAGED)?))
+        Ok(Marker(self.stream.record(STAGED)?))
     }
 
     /// Waits until the GPU has done the work queued on it.
@@ -3248,13 +3232,13 @@ impl Gpu {
     /// [`GpuError::Driver`] when the work fails.
     pub fn synchronize(&self) -> Result<(), GpuError> {
         self.stream.synchronize()?;
-        Ok(self.copies.synchronize()?)
+        self.copies.synchronize()
     }
 
     /// Waits for the work queued on each of this GPU's streams.
     fn wait_for_streams(&self) -> Result<(), GpuError> {
         self.synchronize()?;
-        Ok(self.capture.allocating.synchronize()?)
+        self.capture.allocating.synchronize()
     }
 
     /// Copies `bytes` into `copy` a stage at a time: the crew copies into one stage while the GPU
@@ -3264,13 +3248,13 @@ impl Gpu {
         let mut whole = copy.bytes_mut();
         let mut staging = self.staging.lock().unwrap_or_else(PoisonError::into_inner);
         for (at, part) in (0..).step_by(STAGE).zip(bytes.chunks(STAGE)) {
-            let stage = &mut staging.next(self.stream.context())?[..part.len()];
+            let stage = &mut staging.next(&self.stream)?[..part.len()];
             crew().copy([(&mut *stage, part)]);
             let mut to = whole.slice_mut(at..at + part.len());
             self.timed(c"upload", part.len(), || {
-                Ok(self.stream.memcpy_htod(&*stage, to.cuda_mut())?)
+                self.stream.upload(&*stage, &mut to)
             })?;
-            staging.copying(self.stream.record_event(STAGED)?);
+            staging.copying(self.stream.record(STAGED)?);
         }
         Ok(())
     }
@@ -3285,7 +3269,7 @@ impl Gpu {
         if let Some(held) = self.capturing().as_mut() {
             // SAFETY: device values are plain bytes, read as the GPU reads them.
             let bytes = unsafe { slice::from_raw_parts(values.as_ptr().cast::<u8>(), bytes) };
-            held.upload(copy.cuda_mut().device_ptr_mut(&self.stream).0, bytes);
+            held.upload(copy.device_ptr_mut(&self.stream).0, bytes);
             return Ok(copy);
         }
         // A larger upload would wait behind every copy queued on the copy engine.
@@ -3297,7 +3281,7 @@ impl Gpu {
         self.timed(c"upload", bytes, || {
             for (n, part) in values.chunks(piece).enumerate() {
                 let mut to = copy.slice_mut(n * piece..n * piece + part.len());
-                self.stream.memcpy_htod(part, to.cuda_mut())?;
+                self.stream.upload(part, &mut to)?;
             }
             Ok(())
         })?;
@@ -3338,16 +3322,11 @@ impl Gpu {
 /// Runs `alloc`, again after `wait` and then after `hand_back` while the GPU is full: frees still
 /// queued leave a pool's free memory in pieces, joined by waiting for them or by handing it back.
 fn retrying<T>(
-    mut alloc: impl FnMut() -> Result<T, DriverError>,
+    mut alloc: impl FnMut() -> Result<T, GpuError>,
     wait: impl FnOnce() -> Result<(), GpuError>,
     hand_back: impl FnOnce() -> Result<(), GpuError>,
 ) -> Result<T, GpuError> {
-    let full = |got: &Result<T, DriverError>| {
-        matches!(
-            got,
-            Err(DriverError(sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY))
-        )
-    };
+    let full = |got: &Result<T, GpuError>| matches!(got, Err(error) if error.is_full());
     let mut got = alloc();
     if full(&got) {
         wait()?;
@@ -3357,7 +3336,7 @@ fn retrying<T>(
         hand_back()?;
         got = alloc();
     }
-    Ok(got?)
+    got
 }
 
 /// A pool of GPU memory of its own, so buffers that outlast passes leave the large stretches of the
@@ -3446,7 +3425,7 @@ fn keep_freed_memory(context: &CudaContext) -> Result<(), DriverError> {
 /// Queues `work` on `stream`, which moves `bytes` bytes, timed in `timing` while a tracer wants it.
 fn timed_on<R>(
     timing: &Mutex<Timing>,
-    stream: &Arc<CudaStream>,
+    stream: &Queue,
     name: &'static CStr,
     bytes: usize,
     work: impl FnOnce() -> Result<R, GpuError>,
@@ -3543,13 +3522,13 @@ pub struct Memory {
 }
 
 /// Events that record the time the GPU reaches them.
-const TIMED: Option<CUevent_flags> = Some(CUevent_flags::CU_EVENT_DEFAULT);
+const TIMED: Waits = Waits::Timed;
 
 /// The GPU's timed work not yet reported, and an event the host's clock was read at; a report that
 /// takes all the work starts a new anchor, so the times between it and its work stay short.
 #[derive(Default)]
 struct Timing {
-    anchor: Option<(CudaEvent, u64)>,
+    anchor: Option<(Event, u64)>,
     queued: Vec<Timed>,
 }
 
@@ -3557,8 +3536,8 @@ struct Timing {
 struct Timed {
     name: &'static CStr,
     bytes: usize,
-    start: CudaEvent,
-    end: CudaEvent,
+    start: Event,
+    end: Event,
 }
 
 /// Work the GPU did, from `start` to `end` in nanoseconds of the host's monotonic clock.
@@ -3574,19 +3553,19 @@ impl Timing {
     /// Queues `work`, which moves `bytes` bytes, on `stream` between two events.
     fn time<R>(
         &mut self,
-        stream: &Arc<CudaStream>,
+        stream: &Queue,
         name: &'static CStr,
         bytes: usize,
         work: impl FnOnce() -> Result<R, GpuError>,
     ) -> Result<R, GpuError> {
         if self.anchor.is_none() {
-            let anchor = stream.record_event(TIMED)?;
+            let anchor = stream.record(TIMED)?;
             anchor.synchronize()?;
             self.anchor = Some((anchor, monotonic_ns()));
         }
-        let start = stream.record_event(TIMED)?;
+        let start = stream.record(TIMED)?;
         let result = work()?;
-        let end = stream.record_event(TIMED)?;
+        let end = stream.record(TIMED)?;
         self.queued.push(Timed {
             name,
             bytes,
@@ -3606,11 +3585,11 @@ impl Timing {
         let mut done = 0;
         // The stream does its work in order, so the work done is a prefix of the queue.
         while let Some(work) = queued.get(done)
-            && work.end.try_is_complete()?
+            && work.end.is_complete()?
         {
             done += 1;
         }
-        let host = |reached: &CudaEvent| -> Result<u64, GpuError> {
+        let host = |reached: &Event| -> Result<u64, GpuError> {
             Ok(*at + nanoseconds(event.elapsed_ms(reached)?))
         };
         let spans = (queued.drain(..done))

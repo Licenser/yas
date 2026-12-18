@@ -9,7 +9,6 @@ use crate::backend::{Few, Levels};
 use crate::gpu::{DeviceRepr, LaunchConfig, Slice, ViewMut};
 use crate::kernels::Kernel;
 use crate::quant::WeightType;
-use cudarc::driver::DevicePtr;
 
 /// Most matrices a launch takes, the kernels' `SPREAD_MATRICES`.
 const MATRICES: usize = 64;
@@ -296,7 +295,7 @@ impl Gpu {
                 assert_eq!((matrix.rows(), matrix.cols()), (rows, cols), "one shape");
                 let last = first + (tokens - 1) * step;
                 assert!(out.len() >= (last + 1) * rows, "a row of products a token");
-                let (base, sync) = matrix.memory.cuda().device_ptr(&self.stream);
+                let (base, sync) = matrix.memory.device_ptr(&self.stream);
                 read.push(sync);
                 let places: Vec<usize> = (first..=last).step_by(step).collect();
                 pieces.extend(places.chunks(most_tokens).map(|places| {

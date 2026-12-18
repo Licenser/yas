@@ -2,9 +2,11 @@
 //! runs the GPU, each a variant for that API.
 
 use super::GpuError;
+use cudarc::driver::sys::{CU_MEMHOSTALLOC_PORTABLE, CUevent_flags};
 use cudarc::driver::{
-    CudaFunction, CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtr, DevicePtrMut,
-    DeviceRepr, LaunchArgs, LaunchConfig, PushKernelArg, SyncOnDrop,
+    CudaEvent, CudaFunction, CudaSlice, CudaStream, CudaView, CudaViewMut, DevicePtr, DevicePtrMut,
+    DeviceRepr, LaunchArgs, LaunchConfig, PinnedHostSlice, PushKernelArg, SyncOnDrop,
+    ValidAsZeroBits, result,
 };
 use std::ops::RangeBounds;
 use std::sync::Arc;
@@ -43,6 +45,316 @@ pub struct Queue(QueueOf);
 #[derive(Clone, Debug)]
 enum QueueOf {
     Cuda(Arc<CudaStream>),
+}
+
+impl Queue {
+    pub(super) fn of_cuda(stream: Arc<CudaStream>) -> Self {
+        Self(QueueOf::Cuda(stream))
+    }
+
+    pub(super) fn cuda(&self) -> &Arc<CudaStream> {
+        match &self.0 {
+            QueueOf::Cuda(stream) => stream,
+        }
+    }
+
+    /// Whether `other` is this queue.
+    pub(super) fn is(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (QueueOf::Cuda(stream), QueueOf::Cuda(other)) => Arc::ptr_eq(stream, other),
+        }
+    }
+
+    /// Makes the queue's device current on this thread.
+    pub(super) fn bind(&self) -> Result<(), GpuError> {
+        match &self.0 {
+            QueueOf::Cuda(stream) => Ok(stream.context().bind_to_thread()?),
+        }
+    }
+
+    /// `len` values of memory for the queue's work.
+    ///
+    /// # Safety
+    ///
+    /// The values are written before they are read.
+    pub(super) unsafe fn alloc<T: DeviceRepr>(&self, len: usize) -> Result<Slice<T>, GpuError> {
+        match &self.0 {
+            // SAFETY: as the caller ensures.
+            QueueOf::Cuda(stream) => Ok(Slice::of_cuda(unsafe { stream.alloc(len) }?)),
+        }
+    }
+
+    /// `len` zeros, in memory for the queue's work.
+    pub(super) fn alloc_zeros<T: DeviceRepr + ValidAsZeroBits>(
+        &self,
+        len: usize,
+    ) -> Result<Slice<T>, GpuError> {
+        match &self.0 {
+            QueueOf::Cuda(stream) => Ok(Slice::of_cuda(stream.alloc_zeros(len)?)),
+        }
+    }
+
+    /// The `len` values at `at`, as a slice of the queue's that frees them when dropped.
+    ///
+    /// # Safety
+    ///
+    /// `at` holds `len` values, allocated on the queue's device and owned by none else.
+    pub(super) unsafe fn upgrade<T>(&self, at: u64, len: usize) -> Slice<T> {
+        match &self.0 {
+            // SAFETY: as the caller ensures.
+            QueueOf::Cuda(stream) => Slice::of_cuda(unsafe { stream.upgrade_device_ptr(at, len) }),
+        }
+    }
+
+    /// Queues a copy of `from` into `to`.
+    pub(super) fn upload<T: DeviceRepr>(
+        &self,
+        from: &[T],
+        to: &mut ViewMut<'_, T>,
+    ) -> Result<(), GpuError> {
+        match &self.0 {
+            QueueOf::Cuda(stream) => Ok(stream.memcpy_htod(from, to.cuda_mut())?),
+        }
+    }
+
+    /// Queues a copy of `bytes` to the GPU memory at `to`.
+    ///
+    /// # Safety
+    ///
+    /// `to` holds as many bytes, and `bytes` stay as they are until the queue copied them.
+    pub(super) unsafe fn upload_raw(&self, to: u64, bytes: &[u8]) -> Result<(), GpuError> {
+        match &self.0 {
+            // SAFETY: as the caller ensures.
+            QueueOf::Cuda(stream) => {
+                Ok(unsafe { result::memcpy_htod_async(to, bytes, stream.cu_stream()) }?)
+            }
+        }
+    }
+
+    /// Queues a copy of the GPU memory at `from` into `to`.
+    ///
+    /// # Safety
+    ///
+    /// `from` holds as many bytes as `to`, which stays until the queue copied them.
+    pub(super) unsafe fn download_raw(&self, to: &mut [u8], from: u64) -> Result<(), GpuError> {
+        match &self.0 {
+            // SAFETY: as the caller ensures.
+            QueueOf::Cuda(stream) => {
+                Ok(unsafe { result::memcpy_dtoh_async(to, from, stream.cu_stream()) }?)
+            }
+        }
+    }
+
+    /// Queues a copy of `from` into `to`, of as many values.
+    pub(super) fn copy<T>(
+        &self,
+        from: &View<'_, T>,
+        to: &mut ViewMut<'_, T>,
+    ) -> Result<(), GpuError> {
+        match &self.0 {
+            QueueOf::Cuda(stream) => Ok(stream.memcpy_dtod(from.cuda(), to.cuda_mut())?),
+        }
+    }
+
+    /// The values of `from`, once the queue's work before is done.
+    pub(super) fn download<T: DeviceRepr>(&self, from: &View<'_, T>) -> Result<Vec<T>, GpuError> {
+        match &self.0 {
+            QueueOf::Cuda(stream) => Ok(stream.clone_dtoh(from.cuda())?),
+        }
+    }
+
+    /// Queues the zeroing of `to`.
+    pub(super) fn zero<T: DeviceRepr + ValidAsZeroBits>(
+        &self,
+        to: &mut ViewMut<'_, T>,
+    ) -> Result<(), GpuError> {
+        match &self.0 {
+            QueueOf::Cuda(stream) => Ok(stream.memset_zeros(to.cuda_mut())?),
+        }
+    }
+
+    /// Queues the setting of the `bytes` bytes at `at` to `byte`.
+    ///
+    /// # Safety
+    ///
+    /// `at` holds as many bytes.
+    #[cfg(test)]
+    pub(super) unsafe fn fill_raw(&self, at: u64, byte: u8, bytes: usize) -> Result<(), GpuError> {
+        match &self.0 {
+            // SAFETY: as the caller ensures.
+            QueueOf::Cuda(stream) => {
+                Ok(unsafe { result::memset_d8_async(at, byte, bytes, stream.cu_stream()) }?)
+            }
+        }
+    }
+
+    /// Waits until the queue's work is done.
+    pub(super) fn synchronize(&self) -> Result<(), GpuError> {
+        match &self.0 {
+            QueueOf::Cuda(stream) => Ok(stream.synchronize()?),
+        }
+    }
+
+    /// A new event at the end of the queue's work.
+    pub(super) fn record(&self, waits: Waits) -> Result<Event, GpuError> {
+        match &self.0 {
+            QueueOf::Cuda(stream) => Ok(Event(EventOf::Cuda(
+                stream.record_event(Some(waits.cuda()))?,
+            ))),
+        }
+    }
+
+    /// A new event, recorded later.
+    pub(super) fn event(&self, waits: Waits) -> Result<Event, GpuError> {
+        match &self.0 {
+            QueueOf::Cuda(stream) => Ok(Event(EventOf::Cuda(
+                stream.context().new_event(Some(waits.cuda()))?,
+            ))),
+        }
+    }
+
+    /// Makes the work queued from now on wait for the work queued on `other` so far.
+    pub(super) fn join(&self, other: &Self) -> Result<(), GpuError> {
+        match (&self.0, &other.0) {
+            (QueueOf::Cuda(stream), QueueOf::Cuda(other)) => Ok(stream.join(other)?),
+        }
+    }
+
+    /// `len` values of page-locked host memory, which every GPU copies directly.
+    ///
+    /// # Safety
+    ///
+    /// The values are written before they are read.
+    pub(super) unsafe fn pinned<T: DeviceRepr>(&self, len: usize) -> Result<Host<T>, GpuError> {
+        match &self.0 {
+            QueueOf::Cuda(stream) => {
+                let context = stream.context();
+                // SAFETY: as the caller ensures.
+                let memory =
+                    unsafe { context.alloc_pinned_with_flags(len, CU_MEMHOSTALLOC_PORTABLE) }?;
+                Ok(Host(HostOf::Cuda(memory)))
+            }
+        }
+    }
+
+    /// `len` bytes of page-locked host memory that the host writes and this GPU reads.
+    ///
+    /// # Safety
+    ///
+    /// The bytes are written before they are read.
+    pub(super) unsafe fn staged(&self, len: usize) -> Result<Host<u8>, GpuError> {
+        match &self.0 {
+            // SAFETY: as the caller ensures.
+            QueueOf::Cuda(stream) => Ok(Host(HostOf::Cuda(unsafe {
+                stream.context().alloc_pinned(len)
+            }?))),
+        }
+    }
+}
+
+/// How the host waits for an event, and whether the event times the work.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Waits {
+    /// Spinning; the event records when the GPU reaches it.
+    Timed,
+    /// Asleep.
+    Asleep,
+    /// Spinning, as soon as the GPU reaches it.
+    Awake,
+}
+
+impl Waits {
+    fn cuda(self) -> CUevent_flags {
+        match self {
+            Self::Timed => CUevent_flags::CU_EVENT_DEFAULT,
+            Self::Asleep => CUevent_flags::CU_EVENT_BLOCKING_SYNC,
+            Self::Awake => CUevent_flags::CU_EVENT_DISABLE_TIMING,
+        }
+    }
+}
+
+/// A point in a queue, which the GPU reaches once the work queued before it is done.
+#[derive(Debug)]
+pub(crate) struct Event(EventOf);
+
+#[derive(Debug)]
+enum EventOf {
+    Cuda(CudaEvent),
+}
+
+impl Event {
+    pub(super) fn cuda(&self) -> &CudaEvent {
+        match &self.0 {
+            EventOf::Cuda(event) => event,
+        }
+    }
+
+    /// Waits until the GPU reaches it.
+    pub(crate) fn synchronize(&self) -> Result<(), GpuError> {
+        match &self.0 {
+            EventOf::Cuda(event) => Ok(event.synchronize()?),
+        }
+    }
+
+    /// Whether the GPU is past it.
+    pub(crate) fn is_complete(&self) -> Result<bool, GpuError> {
+        match &self.0 {
+            EventOf::Cuda(event) => Ok(event.try_is_complete()?),
+        }
+    }
+
+    /// Milliseconds from it to `end`, both timed and reached.
+    pub(crate) fn elapsed_ms(&self, end: &Self) -> Result<f32, GpuError> {
+        match (&self.0, &end.0) {
+            (EventOf::Cuda(start), EventOf::Cuda(end)) => Ok(start.elapsed_ms(end)?),
+        }
+    }
+
+    /// Moves it to the end of `queue`'s work.
+    pub(super) fn record(&self, queue: &Queue) -> Result<(), GpuError> {
+        match (&self.0, &queue.0) {
+            (EventOf::Cuda(event), QueueOf::Cuda(stream)) => Ok(event.record(stream)?),
+        }
+    }
+}
+
+/// Page-locked host memory, which the GPUs copy directly.
+#[derive(Debug)]
+pub(crate) struct Host<T>(HostOf<T>);
+
+#[derive(Debug)]
+enum HostOf<T> {
+    Cuda(PinnedHostSlice<T>),
+}
+
+impl<T: DeviceRepr + ValidAsZeroBits> Host<T> {
+    /// How many values it holds.
+    pub(crate) fn len(&self) -> usize {
+        match &self.0 {
+            HostOf::Cuda(memory) => memory.len(),
+        }
+    }
+
+    /// The values, once the copies queued on them are done.
+    pub(crate) fn as_slice(&self) -> Result<&[T], GpuError> {
+        match &self.0 {
+            HostOf::Cuda(memory) => Ok(memory.as_slice()?),
+        }
+    }
+
+    /// The values, to write, once the copies queued on them are done.
+    pub(crate) fn as_mut_slice(&mut self) -> Result<&mut [T], GpuError> {
+        match &mut self.0 {
+            HostOf::Cuda(memory) => Ok(memory.as_mut_slice()?),
+        }
+    }
+
+    /// Where the values start, for the GPU to write them, once the copies queued on them are done.
+    pub(crate) fn as_mut_ptr(&mut self) -> Result<*mut T, GpuError> {
+        match &mut self.0 {
+            HostOf::Cuda(memory) => Ok(memory.as_mut_ptr()?),
+        }
+    }
 }
 
 /// Orders a queue's later work after a use of memory by its address, once dropped.
@@ -172,9 +484,10 @@ impl<T> Slice<T> {
         }
     }
 
-    pub(super) fn into_cuda(self) -> CudaSlice<T> {
+    /// The memory's address, which stays allocated until a queue's `upgrade` takes it back.
+    pub(super) fn leak(self) -> u64 {
         match self.0 {
-            SliceOf::Cuda(slice) => slice,
+            SliceOf::Cuda(slice) => slice.leak(),
         }
     }
 }
@@ -353,12 +666,6 @@ impl Function {
     pub(crate) fn of_cuda(function: CudaFunction) -> Self {
         Self(FunctionOf::Cuda(function))
     }
-
-    pub(super) fn cuda(&self) -> &CudaFunction {
-        match &self.0 {
-            FunctionOf::Cuda(function) => function,
-        }
-    }
 }
 
 /// A launch of a kernel on a queue, its arguments added in the order the kernel takes them.
@@ -369,8 +676,13 @@ enum LaunchOf<'a> {
 }
 
 impl<'a> Launch<'a> {
-    pub(super) fn of_cuda(stream: &'a CudaStream, function: &'a Function) -> Self {
-        Self(LaunchOf::Cuda(stream.launch_builder(function.cuda())))
+    /// A launch of `function` on `queue`.
+    pub(super) fn on(queue: &'a Queue, function: &'a Function) -> Self {
+        match (&queue.0, &function.0) {
+            (QueueOf::Cuda(stream), FunctionOf::Cuda(function)) => {
+                Self(LaunchOf::Cuda(stream.launch_builder(function)))
+            }
+        }
     }
 
     /// Adds `arg` as the kernel's next argument.

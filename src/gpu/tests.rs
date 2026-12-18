@@ -1,8 +1,9 @@
 use super::{
     Architecture, Buffer, Bytes, Capability, CopyMemory, FEW_TOKENS, Form, Gpu, GpuError,
-    GpuMatrix, INLINE_FILLED, INLINE_PIECE, MATRIX_ALIGN, MOST_MATRICES, Ordinal, SPAN_ALIGN,
-    STAGE, Slice, Timing, TokenRows, Tokens, architecture, each_architecture, fixture::alone,
-    gpu_of, in_turn, int8_row_bytes, monotonic_ns, own_of_each_architecture, pooled, retrying,
+    GpuMatrix, INLINE_FILLED, INLINE_PIECE, MATRIX_ALIGN, MOST_MATRICES, Ordinal, Queue,
+    SPAN_ALIGN, STAGE, Slice, Timing, TokenRows, Tokens, architecture, each_architecture,
+    fixture::alone, gpu_of, in_turn, int8_row_bytes, monotonic_ns, own_of_each_architecture,
+    pooled, retrying,
 };
 use crate::backend::{Grouped, Levels, Many};
 use crate::deepseek41::fixture::Reference;
@@ -11,7 +12,7 @@ use crate::matrix::{Matrix, Region};
 use crate::quant::fixture::drawn;
 use crate::quant::{WeightType, int8};
 use cudarc::driver::sys::{self, CUpointer_attribute};
-use cudarc::driver::{CudaContext, CudaEvent, CudaStream, DevicePtr, DriverError, result};
+use cudarc::driver::{CudaContext, CudaEvent, CudaStream, DriverError, result};
 use half::f16;
 use proptest::prelude::*;
 use proptest::sample::select;
@@ -1299,7 +1300,7 @@ fn matrices_copied_in_spans_multiply_as_copied_alone() {
         let copies = unsafe { gpu.copy_within(&spans, &matrices, &mut memory) }.unwrap();
         let alone: Vec<GpuMatrix> = matrices.iter().map(|m| gpu.matrix(m).unwrap()).collect();
         for ((copy, alone), matrix) in copies.iter().zip(&alone).zip(&matrices) {
-            let held = gpu.stream.clone_dtoh(copy.bytes().cuda()).unwrap();
+            let held = gpu.stream.cuda().clone_dtoh(copy.bytes().cuda()).unwrap();
             assert_eq!(held, matrix.bytes(), "{:?}", matrix.kind());
             for tokens in [1, 33] {
                 let x = gpu.upload(&vec![0.5_f32; tokens * cols]).unwrap();
@@ -1348,7 +1349,7 @@ fn copies_take_their_memory_again_once_its_matrices_are_gone() {
                 .unwrap()
                 .remove(0)
         };
-        let held = |copy: &GpuMatrix| gpu.stream.clone_dtoh(copy.bytes().cuda()).unwrap();
+        let held = |copy: &GpuMatrix| gpu.stream.cuda().clone_dtoh(copy.bytes().cuda()).unwrap();
         let (first, second) = (copy(&a), copy(&b));
         assert_eq!((held(&first), held(&second)), (a, b));
         let taken = Arc::as_ptr(&second.memory);
@@ -1385,7 +1386,7 @@ fn parts_fill_matrices_that_share_their_memory() {
             }
         }
         gpu.synchronize().unwrap();
-        let held = |copy: &GpuMatrix| gpu.stream.clone_dtoh(copy.bytes().cuda()).unwrap();
+        let held = |copy: &GpuMatrix| gpu.stream.cuda().clone_dtoh(copy.bytes().cuda()).unwrap();
         assert_eq!((held(&first), held(&second)), (a, b));
     }
 }
@@ -1466,7 +1467,7 @@ fn matrices_of_many_stages_copy_whole() {
         let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
         let matrix = Matrix::new(GgmlType::Q8_0, &dims, &bytes).unwrap();
         let copy = gpu.matrix(&matrix).unwrap();
-        let got = gpu.stream.clone_dtoh(copy.bytes().cuda()).unwrap();
+        let got = gpu.stream.cuda().clone_dtoh(copy.bytes().cuda()).unwrap();
         let wrong =
             (got.chunks(STAGE).zip(bytes.chunks(STAGE))).position(|(got, want)| got != want);
         assert_eq!(
@@ -1498,7 +1499,7 @@ fn parts_copied_from_pinned_memory_make_up_the_matrix() {
             unsafe { gpu.copy_part(&staged[part.clone()], &mut copy, part.start) }.unwrap();
         }
         gpu.synchronize().unwrap();
-        let got = gpu.stream.clone_dtoh(copy.bytes().cuda()).unwrap();
+        let got = gpu.stream.cuda().clone_dtoh(copy.bytes().cuda()).unwrap();
         assert_eq!(got.as_slice(), bytes);
     }
 }
@@ -1515,7 +1516,7 @@ fn spans_fall_on_the_hosts_clock() {
         let mut timing = Timing::default();
         let mut host = Vec::new();
         for name in [c"first", c"second"] {
-            let zeroed = || Ok(gpu.stream.memset_zeros(buffer.cuda_mut())?);
+            let zeroed = || Ok(gpu.stream.cuda().memset_zeros(buffer.cuda_mut())?);
             let called = monotonic_ns();
             timing.time(&gpu.stream, name, BYTES, zeroed).unwrap();
             let queued = monotonic_ns();
@@ -1548,7 +1549,7 @@ fn spans_are_reported_once() {
         let mut buffer = gpu.zeros(1).unwrap();
         let mut timing = Timing::default();
         assert!(timing.spans().unwrap().is_empty());
-        let zeroed = || Ok(gpu.stream.memset_zeros(buffer.cuda_mut())?);
+        let zeroed = || Ok(gpu.stream.cuda().memset_zeros(buffer.cuda_mut())?);
         timing.time(&gpu.stream, c"zeroed", 4, zeroed).unwrap();
         gpu.stream.synchronize().unwrap();
         assert_eq!(timing.spans().unwrap().len(), 1);
@@ -1626,14 +1627,14 @@ fn within_hang(done: impl Fn() -> bool) -> bool {
 /// it is done.
 fn reported_around_a_hold(gpu: &Gpu) -> [Vec<&'static CStr>; 2] {
     // A stream of its own, so other tests' work waits for none of this.
-    let stream = gpu.stream.context().new_stream().unwrap();
+    let stream = Queue::of_cuda(gpu.stream.cuda().context().new_stream().unwrap());
     let mut buffer = gpu.zeros(1).unwrap();
     let mut timing = Timing::default();
-    let mut zeroed = || Ok(stream.memset_zeros(buffer.cuda_mut())?);
+    let mut zeroed = || Ok(stream.cuda().memset_zeros(buffer.cuda_mut())?);
     timing.time(&stream, c"done", 4, &mut zeroed).unwrap();
     stream.synchronize().unwrap();
     let running = || {
-        let hold = held(&stream);
+        let hold = held(stream.cuda());
         zeroed()?;
         Ok(hold)
     };
@@ -1669,7 +1670,7 @@ fn asking_for_memory_leaves_the_thread_in_its_context() {
             .filter(|&ordinal| ordinal != gpu.ordinal())
         {
             let working = Gpu::new(ordinal).unwrap();
-            let context = working.stream.context();
+            let context = working.stream.cuda().context();
             context.bind_to_thread().unwrap();
             gpu.memory().unwrap();
             let current = result::ctx::get_current().unwrap();
@@ -1683,7 +1684,7 @@ fn asking_for_memory_leaves_the_thread_in_its_context() {
 #[test]
 fn a_pass_takes_the_memory_it_freed_again() {
     for gpu in own_of_each_architecture() {
-        let at = |buffer: &Buffer<f32>| buffer.cuda().device_ptr(&gpu.stream).0;
+        let at = |buffer: &Buffer<f32>| buffer.device_ptr(&gpu.stream).0;
         // SAFETY: the test's work is on the work's queue alone.
         let pass = unsafe { gpu.untracked() };
         let ones = gpu.upload(&[1.0f32; 1000]).unwrap();
@@ -1736,12 +1737,15 @@ fn untracked_copies_reach_the_work_that_reads_them() {
         // SAFETY: the values copied are the only ones read on the other queue.
         let untracked = unsafe { gpu.untracked() };
         for _ in 0..8 {
-            gpu.copies.memset_zeros(&mut busy).unwrap();
+            gpu.copies.cuda().memset_zeros(busy.cuda_mut()).unwrap();
         }
         let copy = (gpu.copy_filled(values.len(), |to| to.copy_from_slice(&values))).unwrap();
-        let got = gpu.stream.clone_dtoh(copy.cuda()).unwrap();
+        let got = gpu.stream.cuda().clone_dtoh(copy.cuda()).unwrap();
         drop(untracked);
-        assert!(gpu.stream.context().is_event_tracking(), "synced again");
+        assert!(
+            gpu.stream.cuda().context().is_event_tracking(),
+            "synced again"
+        );
         assert!(got == values, "the values as filled");
     }
 }
@@ -1753,7 +1757,7 @@ fn values_uploaded_ahead_pass_the_work_before() {
     let values: Vec<f32> = (0..8).flat_map(|_| 0..=u16::MAX).map(f32::from).collect();
     alone(|| {
         for gpu in own_of_each_architecture() {
-            let hold = held(&gpu.stream);
+            let hold = held(gpu.stream.cuda());
             let fill = |to: &mut [f32]| to.copy_from_slice(&values);
             let ahead = gpu.upload_ahead(values.len(), fill).unwrap();
             let read = gpu.queue_download(&ahead).unwrap();
@@ -1780,7 +1784,7 @@ fn queued_downloads_give_the_values_before_them() {
         let values: Vec<f32> = (0..1000_u16).map(f32::from).collect();
         let mut on_gpu = gpu.upload(&values).unwrap();
         let download = gpu.queue_download(&on_gpu).unwrap();
-        gpu.stream.memset_zeros(on_gpu.cuda_mut()).unwrap();
+        gpu.stream.cuda().memset_zeros(on_gpu.cuda_mut()).unwrap();
         assert_eq!(download.values().unwrap(), values);
     }
 }
@@ -1823,7 +1827,11 @@ fn lent_memory_goes_back_whole() {
         let copies = unsafe { gpu.copy_within(&[&bytes], &[matrix], &mut memory) }.unwrap();
         assert_eq!(memory.size(), Bytes::mib(8));
         drop(memory);
-        let held = gpu.stream.clone_dtoh(copies[0].bytes().cuda()).unwrap();
+        let held = gpu
+            .stream
+            .cuda()
+            .clone_dtoh(copies[0].bytes().cuda())
+            .unwrap();
         assert_eq!(held, bytes);
         gpu.take_back().unwrap();
         assert!(pooled(gpu.lent.0).unwrap()[0] > 0, "a copy holds it");
@@ -1842,7 +1850,7 @@ fn binary_units_count_bytes() {
 
 /// The pool the memory of `values` comes from.
 fn pool_of(gpu: &'static Gpu, values: &Slice<f32>) -> sys::CUmemoryPool {
-    let (at, _read) = values.cuda().device_ptr(&gpu.stream);
+    let (at, _read) = values.device_ptr(&gpu.stream);
     let mut pool: sys::CUmemoryPool = ptr::null_mut();
     let attribute = CUpointer_attribute::CU_POINTER_ATTRIBUTE_MEMPOOL_HANDLE;
     // SAFETY: the driver writes the pool's handle to `pool`.
@@ -1889,7 +1897,7 @@ fn retried(outcomes: &[Result<u32, DriverError>]) -> (Result<u32, DriverError>, 
     let got = retrying(
         || {
             events.borrow_mut().push(Event::Try);
-            outcomes.next().expect("an outcome per try")
+            (outcomes.next().expect("an outcome per try")).map_err(GpuError::Driver)
         },
         || step(Event::Wait),
         || step(Event::HandBack),
