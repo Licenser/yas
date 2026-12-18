@@ -208,33 +208,49 @@ group! {
 /// a down projection of `Q8_0` and an up projection of one type.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Reads<K = Entry> {
-    /// A single token.
-    pub(crate) one: K,
+    /// A single token, where that outruns separate launches.
+    pub(crate) one: Option<K>,
     /// Up to 8 tokens.
     pub(crate) few: K,
     /// A single token and its route.
-    pub(crate) routed: K,
+    pub(crate) routed: Option<K>,
 }
 
 impl Reads {
     /// The kernels with what `load` makes of each.
     pub(crate) fn load<L, E>(self, load: impl Fn(Entry) -> Result<L, E>) -> Result<Reads<L>, E> {
         Ok(Reads {
-            one: load(self.one)?,
+            one: self.one.map(&load).transpose()?,
             few: load(self.few)?,
-            routed: load(self.routed)?,
+            routed: self.routed.map(&load).transpose()?,
         })
     }
 }
 
-/// The [`Reads`] through an up projection of `$up` in the module `$qwen4`.
+/// The [`Reads`] through an up projection of `$up` in the module `$qwen4`, with the forms named.
 macro_rules! reads {
-    ($qwen4:ident, $up:ident) => {
+    ($qwen4:ident, $up:ident, few) => {
         pastey::paste! {
             crate::backend::Reads {
-                one: $qwen4::[<HYPER_READ_PERSISTENT_ $up _4_2048_256>],
+                one: None,
                 few: $qwen4::[<HYPER_READ_PERSISTENT_ $up _4_2048_256_FEW>],
-                routed: $qwen4::[<HYPER_READ_ROUTED_ $up _4_2048_256_256_8>],
+                routed: None,
+            }
+        }
+    };
+    ($qwen4:ident, $up:ident, one few) => {
+        pastey::paste! {
+            crate::backend::Reads {
+                one: Some($qwen4::[<HYPER_READ_PERSISTENT_ $up _4_2048_256>]),
+                ..crate::backend::reads!($qwen4, $up, few)
+            }
+        }
+    };
+    ($qwen4:ident, $up:ident, one few routed) => {
+        pastey::paste! {
+            crate::backend::Reads {
+                routed: Some($qwen4::[<HYPER_READ_ROUTED_ $up _4_2048_256_256_8>]),
+                ..crate::backend::reads!($qwen4, $up, one few)
             }
         }
     };

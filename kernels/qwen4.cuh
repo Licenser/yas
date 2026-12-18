@@ -537,6 +537,8 @@ __device__ __forceinline__ unsigned hyper_read_persistent(const float* __restric
 // Qwen4-35B-A3B's streams: 4 copies of 2048, through a bottleneck of 256, for a single token and for a few.
 HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, 4, 2048, 256, 1, )
 HYPER_READ_PERSISTENT(q8_0, Q8_0Levels, 4, 2048, 256, PERSIST_TOKENS, _few)
+HYPER_READ_PERSISTENT(q4_k, Q4KLevels, 4, 2048, 256, PERSIST_TOKENS, _few)
+HYPER_READ_PERSISTENT(q6_k, Q6KLevels, 4, 2048, 256, PERSIST_TOKENS, _few)
 
 // Rows of the router a block of the routed read multiplies, a warp a row, and the threads of the block that routes.
 constexpr int ROUTE_ROWS = 4, ROUTE_THREADS = 256;

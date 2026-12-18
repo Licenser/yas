@@ -460,10 +460,10 @@ impl<'g> Kernels<'g> {
         Ok(mixed)
     }
 
-    /// Whether [`Kernels::hyper_read_persistent`] reads a single token's `copies` streams of `dim`
-    /// values through `down` and `up`: projections the GPU multiplies a token with in int8, of
-    /// types and a shape it has kernels for, and no more blocks to wait at the barriers than the
-    /// GPU runs of each at once.
+    /// Whether [`Kernels::hyper_read_persistent`] reads the `copies` streams of `dim` values of
+    /// `tokens` tokens through `down` and `up`: projections the GPU multiplies a token with in
+    /// int8, of types and a shape it has a kernel for, and no more blocks to wait at the barriers
+    /// than the GPU runs at once.
     #[must_use]
     pub fn reads_persistent(
         &self,
@@ -471,31 +471,29 @@ impl<'g> Kernels<'g> {
         up: &GpuMatrix,
         dim: usize,
         copies: usize,
+        tokens: usize,
     ) -> bool {
         let (width, rank) = (copies * dim, up.cols());
         let int8 = |m: &&GpuMatrix| self.gpu.takes_int8(m, 1);
-        let fits = |function| {
-            persistent_blocks(down.rows(), dim, copies) <= self.resident(function) as usize
-        };
         down.kind() == WeightType::Q8_0
             && [down, up].iter().all(int8)
             && (down.cols(), up.rows()) == (width, width)
             && down.rows() >= rank
-            && [1, PERSIST_TOKENS].iter().all(|&tokens| {
-                (self.persistent_read(up.kind(), ReadShape { copies, dim, rank }, tokens))
-                    .is_some_and(fits)
-            })
+            && (self.persistent_read(up.kind(), ReadShape { copies, dim, rank }, tokens))
+                .is_some_and(|function| {
+                    persistent_blocks(down.rows(), dim, copies) <= self.resident(function) as usize
+                })
     }
 
-    /// Names a single token's read of `copies` streams of `dim` values through `down` and `up`
-    /// where [`Kernels::reads_persistent`] refuses it.
+    /// Names the reads of `copies` streams of `dim` values through `down` and `up` where
+    /// [`Kernels::reads_persistent`] refuses even [`PERSIST_TOKENS`] tokens.
     pub(crate) fn general_read(
         &self,
         [down, up]: [&GpuMatrix; 2],
         dim: usize,
         copies: usize,
     ) -> Option<String> {
-        (!self.reads_persistent(down, up, dim, copies)).then(|| {
+        (!self.reads_persistent(down, up, dim, copies, PERSIST_TOKENS)).then(|| {
             let (kinds, rank) = ([down.kind(), up.kind()], up.cols());
             format!("reads of {copies} streams {dim} wide through {kinds:?} matrices {rank} wide")
         })
@@ -517,7 +515,11 @@ impl<'g> Kernels<'g> {
         tokens: usize,
     ) -> Option<&Function> {
         let reads = self.reads_through(up, shape)?;
-        Some(if tokens == 1 { &reads.one } else { &reads.few })
+        match tokens {
+            1 => reads.one.as_ref(),
+            2..=PERSIST_TOKENS => Some(&reads.few),
+            _ => None,
+        }
     }
 
     /// Up to [`PERSIST_TOKENS`] tokens' hyper reads in one cooperative launch, the bits of
@@ -529,9 +531,8 @@ impl<'g> Kernels<'g> {
     ///
     /// # Panics
     ///
-    /// When [`Kernels::reads_persistent`] refuses the projections, `norm` is not a weight a value
-    /// of `streams`, `streams` more tokens than [`PERSIST_TOKENS`], or `rows` not the mixes' int8
-    /// rows.
+    /// When [`Kernels::reads_persistent`] refuses the projections and tokens, `norm` is not a
+    /// weight a value of `streams`, or `rows` not the mixes' int8 rows.
     #[expect(
         clippy::too_many_arguments,
         reason = "the streams' shape, weights and outputs"
@@ -546,15 +547,14 @@ impl<'g> Kernels<'g> {
         eps: f32,
         mut rows: Option<&mut Slice<u8>>,
     ) -> Result<HyperRead, GpuError> {
-        assert!(
-            self.reads_persistent(down, up, dim, copies),
-            "a shape and type the blocks read"
-        );
         let (width, rank, down_rows) = (copies * dim, up.cols(), down.rows());
         assert_eq!(norm.len(), width, "a weight a value");
         assert!(streams.len().is_multiple_of(width), "whole tokens");
         let tokens = streams.len() / width;
-        assert!(tokens <= PERSIST_TOKENS, "tokens a launch takes");
+        assert!(
+            self.reads_persistent(down, up, dim, copies, tokens),
+            "a shape, types and tokens the blocks read"
+        );
         if let Some(rows) = rows.as_deref_mut() {
             int8_rows(rows, tokens * dim, dim);
         }
@@ -631,7 +631,7 @@ impl<'g> Kernels<'g> {
             experts: router.rows(),
             used,
         };
-        self.reads_persistent(down, up, dim, copies)
+        self.reads_persistent(down, up, dim, copies, 1)
             && router.kind() == WeightType::F32
             && router.cols() == dim
             && (self.routed_read(up.kind(), shape)).is_some_and(|function| {
@@ -655,7 +655,7 @@ impl<'g> Kernels<'g> {
         used: usize,
     ) -> Option<String> {
         let (dim, experts, kind) = (router.cols(), router.rows(), router.kind());
-        let apart = self.reads_persistent(down, up, dim, copies)
+        let apart = self.reads_persistent(down, up, dim, copies, 1)
             && !self.routes_in_read(down, up, router, dim, copies, used);
         apart.then(|| format!("routes to {used} of {experts} experts by {kind:?}"))
     }
@@ -664,7 +664,7 @@ impl<'g> Kernels<'g> {
     /// one.
     fn routed_read(&self, up: WeightType, shape: RouteShape) -> Option<&Function> {
         let reads = self.reads_through(up, shape.read)?;
-        (shape == ROUTE_SHAPE).then_some(&reads.routed)
+        (reads.routed.as_ref()).filter(|_| shape == ROUTE_SHAPE)
     }
 
     /// A token's persistent read, then the bits of its mix's product with `router` and its route.

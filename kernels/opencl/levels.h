@@ -116,6 +116,24 @@ inline void aligned_words(__global const uchar* at, uint* out, int n) {
     }
 }
 
+// As `aligned_words` in two halves: the `n + 1` aligned words that the bytes from `at` lie in, and behind them the
+// bits to shift them by.
+inline void load_around(__global const uchar* at, uint* w, int n) {
+    const uint misaligned = (uint)((size_t)at & 2);
+    __global const uint* words = (__global const uint*)(at - misaligned);
+    w[n + 1] = misaligned * 8;
+    for (int k = 0; k <= n; ++k) {
+        w[k] = words[k];
+    }
+}
+
+// The `n` words of bytes in what `load_around` gives.
+inline void shift_words(const uint* w, uint* out, int n) {
+    for (int k = 0; k < n; ++k) {
+        out[k] = (uint)(upsample(w[k + 1], w[k]) >> w[n + 1]);
+    }
+}
+
 // The 6-bit scale and min of sub-block `j` of a K-quant super-block.
 inline void scale_min_k4(int j, __global const uchar* q, int* scale, int* min) {
     if (j < 4) {
@@ -173,12 +191,19 @@ inline void decode_q5_k(__global const Block_q5_k* blocks, int col, int* q, floa
 #define Q4_K_MINIMUMS 1
 #define Q4_K_ROWS 2
 #define Q4_K_DOTS 0
-inline void decode_q4_k(__global const Block_q4_k* blocks, int col, int* q, float* d, float* m) {
+// The words that 64 columns lie in, which `load` gives apart from their decoding so the loads can go out early.
+typedef uint4 Words_q4_k[3];
+inline void load_q4_k(__global const Block_q4_k* blocks, int col, uint4* w) {
     __global const uchar* bytes = (__global const uchar*)(blocks + col / 256);
     const int pair = (col % 256) / 64;
-    const uint4 head = *(__global const uint4*)bytes;
-    const uint4 lows[2] = {*(__global const uint4*)(bytes + 16 + 32 * pair),
-                           *(__global const uint4*)(bytes + 32 + 32 * pair)};
+    w[0] = *(__global const uint4*)bytes;
+    w[1] = *(__global const uint4*)(bytes + 16 + 32 * pair);
+    w[2] = *(__global const uint4*)(bytes + 32 + 32 * pair);
+}
+// The levels, scales and minimums of the words `load` gives of the 64 columns from `col`.
+inline void unpack_q4_k(const uint4* w, int col, int* q, float* d, float* m) {
+    const int pair = (col % 256) / 64;
+    const uint4 head = w[0], lows[2] = {w[1], w[2]};
     const float dd = from_f16((ushort)head.x), dm = from_f16((ushort)(head.x >> 16));
     for (int i = 0; i < 2; ++i) {
         // Sub-block `2 pair + i`'s bytes lie at byte `(2 pair + i) % 4` of each scale word, taken by shifts.
@@ -194,6 +219,11 @@ inline void decode_q4_k(__global const Block_q4_k* blocks, int col, int* q, floa
         q[k] = (int)(lw[k] & 0x0F0F0F0Fu);
         q[8 + k] = (int)((lw[k] >> 4) & 0x0F0F0F0Fu);
     }
+}
+inline void decode_q4_k(__global const Block_q4_k* blocks, int col, int* q, float* d, float* m) {
+    Words_q4_k w;
+    load_q4_k(blocks, col, w);
+    unpack_q4_k(w, col, q, d, m);
 }
 
 #define Q4_0_VALUES 32
@@ -372,18 +402,30 @@ inline void decode_q3_k(__global const Block_q3_k* blocks, int col, int* q, floa
 #define Q6_K_MINIMUMS 0
 #define Q6_K_ROWS 1
 #define Q6_K_DOTS 0
-inline void decode_q6_k(__global const Block_q6_k* blocks, int col, int* q, float* d, float* m) {
+// The scales' halfwords, then 17 aligned words around the low bits and 9 around the high bits, each with the bits to
+// shift them by behind.
+typedef uint Words_q6_k[31];
+inline void load_q6_k(__global const Block_q6_k* blocks, int col, uint* w) {
     __global const Block_q6_k* block = blocks + col / 256;
     const int part = (col % 256) / 64, side = part / 2, nibble = part % 2;
-    const float scale = from_f16(block->d);
-    const uint scales = two_words((__global const ushort*)(block->scales + 8 * side + 4 * nibble));
+    __global const ushort* scales = (__global const ushort*)(block->scales + 8 * side + 4 * nibble);
+    w[0] = block->d;
+    w[1] = scales[0];
+    w[2] = scales[1];
+    // Blocks are 210 bytes, so 2-aligned; the word past the low and high bits is the block's own.
+    load_around(block->ql + 64 * side, w + 3, 16);
+    load_around(block->qh + 32 * side, w + 21, 8);
+}
+inline void unpack_q6_k(const uint* w, int col, int* q, float* d, float* m) {
+    const int nibble = (col % 256) / 64 % 2;
+    const float scale = from_f16((ushort)w[0]);
+    const uint scales = w[1] | w[2] << 16;
     for (int g = 0; g < 4; ++g) {
         d[g] = scale * (char)(scales >> (8 * g));
     }
-    // Blocks are 210 bytes, so 2-aligned; the word past the low and high bits is the block's own.
     uint lows[16], highs[8];
-    aligned_words(block->ql + 64 * side, lows, 16);
-    aligned_words(block->qh + 32 * side, highs, 8);
+    shift_words(w + 3, lows, 16);
+    shift_words(w + 21, highs, 8);
     for (int i = 0; i < 2; ++i) {
         for (int k = 0; k < 8; ++k) {
             const uint low = (lows[8 * i + k] >> (4 * nibble)) & 0x0F0F0F0Fu;
@@ -392,13 +434,17 @@ inline void decode_q6_k(__global const Block_q6_k* blocks, int col, int* q, floa
         }
     }
 }
+inline void decode_q6_k(__global const Block_q6_k* blocks, int col, int* q, float* d, float* m) {
+    Words_q6_k w;
+    load_q6_k(blocks, col, w);
+    unpack_q6_k(w, col, q, d, m);
+}
 
 #define Q8_0_VALUES 32
 #define Q8_0_SCALE 32
 #define Q8_0_MINIMUMS 0
 #define Q8_0_ROWS 1
 #define Q8_0_DOTS 0
-// The words that 64 columns lie in, which `load` gives apart from their decoding so the loads can go out early.
 typedef uint Words_q8_0[17];
 inline void load_q8_0(__global const Block_q8_0* blocks, int col, uint* w) {
     // Two blocks are 68 bytes and a row holds a multiple of four blocks, so the pair is 4-aligned.
@@ -407,7 +453,6 @@ inline void load_q8_0(__global const Block_q8_0* blocks, int col, uint* w) {
         w[k] = words[k];
     }
 }
-// The levels and scales of the words `load` gives of the 64 columns from `col`.
 inline void unpack_q8_0(const uint* w, int col, int* q, float* d, float* m) {
     d[0] = from_f16((ushort)w[0]);
     d[1] = from_f16((ushort)(w[8] >> 16));

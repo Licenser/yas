@@ -26,9 +26,7 @@ use crate::payoff;
 use crate::probes;
 use crate::products::{self, Written};
 use crate::qwen4::config::{Config, ConfigError, Mixer};
-use crate::qwen4::kernels::{
-    HeadsIn, Kernels, Mask, MoeParts, PERSIST_TOKENS, Picks, Prepare, Route, RoutedRead,
-};
+use crate::qwen4::kernels::{HeadsIn, Kernels, Mask, MoeParts, Picks, Prepare, Route, RoutedRead};
 use crate::qwen4::memory::{self, KEPT, PASS};
 use crate::qwen4::moe::{self, FEW, Moe, Output};
 use crate::rows::{Likeliest, Match, Ngrams, Norm, Score, Squares};
@@ -1392,8 +1390,7 @@ impl<'a> Model<'a> {
         let k = &self.kernels;
         let matrices = [&hyper.down, &hyper.up].map(|w| w.matrix_on(gpu));
         if let [Some(down), Some(up)] = matrices
-            && tokens <= PERSIST_TOKENS
-            && k.reads_persistent(down, up, dim, copies)
+            && k.reads_persistent(down, up, dim, copies, tokens)
         {
             let mut rounded = rows_of(int8, dim)?;
             let (norm, eps) = (&hyper.norm, config.norm_eps);

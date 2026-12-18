@@ -107,6 +107,12 @@ impl Backend for Turing {
     }
 
     fn reads(&self) -> &'static [(WeightType, Reads)] {
-        const { &[(WeightType::Q8_0, reads!(qwen4, Q8_0))] }
+        const {
+            &[
+                (WeightType::Q4_K, reads!(qwen4, Q4_K, few)),
+                (WeightType::Q6_K, reads!(qwen4, Q6_K, few)),
+                (WeightType::Q8_0, reads!(qwen4, Q8_0, one few routed)),
+            ]
+        }
     }
 }

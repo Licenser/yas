@@ -131,13 +131,20 @@ struct Q4KLevels {
     static constexpr bool MINIMUMS = true;
     // Blocks of two rows ran a single token through eight matrices of 512 rows of 2048 fastest.
     static constexpr int ROWS = 2;
-    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&m)[2]) {
+    // The words that 64 columns lie in, which `load` gives apart from their decoding so the loads can go out early.
+    using Words = uint4[3];
+    __device__ static void load(const Block* blocks, int col, Words& w) {
         // Blocks are 144 bytes, so 16-aligned: the scales and this pair's nibbles, in wide loads.
         const uint8_t* bytes = reinterpret_cast<const uint8_t*>(blocks + col / 256);
         const int pair = (col % 256) / 64;
-        const uint4 head = *reinterpret_cast<const uint4*>(bytes);
-        const uint4 lows[2] = {*reinterpret_cast<const uint4*>(bytes + 16 + 32 * pair),
-                               *reinterpret_cast<const uint4*>(bytes + 32 + 32 * pair)};
+        w[0] = *reinterpret_cast<const uint4*>(bytes);
+        w[1] = *reinterpret_cast<const uint4*>(bytes + 16 + 32 * pair);
+        w[2] = *reinterpret_cast<const uint4*>(bytes + 32 + 32 * pair);
+    }
+    // The levels, scales and minimums of the words `load` gives of the 64 columns from `col`.
+    __device__ static void unpack(const Words& w, int col, int (&q)[16], float (&d)[2], float (&m)[2]) {
+        const int pair = (col % 256) / 64;
+        const uint4 head = w[0], lows[2] = {w[1], w[2]};
         const float dd = __half2float(__ushort_as_half(static_cast<uint16_t>(head.x)));
         const float dm = __half2float(__ushort_as_half(static_cast<uint16_t>(head.x >> 16)));
 #pragma unroll
@@ -156,6 +163,11 @@ struct Q4KLevels {
             q[k] = static_cast<int>(lw[k] & 0x0F0F0F0Fu);
             q[8 + k] = static_cast<int>((lw[k] >> 4) & 0x0F0F0F0Fu);
         }
+    }
+    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&m)[2]) {
+        Words w;
+        load(blocks, col, w);
+        unpack(w, col, q, d, m);
     }
 };
 
@@ -212,6 +224,28 @@ __device__ __forceinline__ void aligned_words(const uint8_t* at, uint32_t (&out)
     }
 }
 
+// As `aligned_words` in two halves: the `N + 1` aligned words that the bytes from `at` lie in, and behind them the bits
+// to shift them by.
+template <int N>
+__device__ __forceinline__ void load_around(const uint8_t* at, uint32_t* w) {
+    const uint32_t misaligned = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(at) & 2);
+    const uint32_t* words = reinterpret_cast<const uint32_t*>(at - misaligned);
+    w[N + 1] = misaligned * 8;
+#pragma unroll
+    for (int k = 0; k <= N; ++k) {
+        w[k] = words[k];
+    }
+}
+
+// The `N` words of bytes in what `load_around` gives.
+template <int N>
+__device__ __forceinline__ void shift_words(const uint32_t* w, uint32_t (&out)[N]) {
+#pragma unroll
+    for (int k = 0; k < N; ++k) {
+        out[k] = __funnelshift_r(w[k], w[k + 1], w[N + 1]);
+    }
+}
+
 // Q3_K's levels less 4 are -4 to 3: two bits a value as Q2_K's, under a third of the byte of eight values 32 apart.
 struct Q3KLevels {
     using Block = BlockQ3_K;
@@ -256,19 +290,48 @@ struct Q6KLevels {
     static constexpr bool MINIMUMS = false;
     // A warp a block lets nvcc keep the loads of all a lane's steps in flight at once.
     static constexpr int ROWS = 1;
+    // The scales' halfwords, then what `load_around` gives of the low and of the high bits.
+    using Words = uint32_t[31];
+    __device__ static void load(const Block* blocks, int col, Words& w) {
+        const Block& block = blocks[col / 256];
+        const int part = (col % 256) / 64, half = part / 2, nibble = part % 2;
+        const uint16_t* scales = reinterpret_cast<const uint16_t*>(block.scales + 8 * half + 4 * nibble);
+        w[0] = __half_as_ushort(block.d);
+        w[1] = scales[0];
+        w[2] = scales[1];
+        // Blocks are 210 bytes, so 2-aligned; the word past the low and high bits is the block's own.
+        load_around<16>(block.ql + 64 * half, w + 3);
+        load_around<8>(block.qh + 32 * half, w + 21);
+    }
+    __device__ static void unpack(const Words& w, int col, int (&q)[16], float (&d)[4], float (&)[4]) {
+        group_scales(__half2float(__ushort_as_half(static_cast<uint16_t>(w[0]))), w[1] | w[2] << 16, d);
+        uint32_t lows[16], highs[8];
+        shift_words(w + 3, lows);
+        shift_words(w + 21, highs);
+        join(lows, highs, (col % 256) / 64 % 2, q);
+    }
     __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[4], float (&)[4]) {
         const Block& block = blocks[col / 256];
         const int part = (col % 256) / 64, half = part / 2, nibble = part % 2;
         const float scale = __half2float(block.d);
-        const uint32_t scales = two_words(reinterpret_cast<const uint16_t*>(block.scales + 8 * half + 4 * nibble));
-#pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            d[g] = scale * static_cast<int8_t>(scales >> (8 * g));
-        }
+        group_scales(scale, two_words(reinterpret_cast<const uint16_t*>(block.scales + 8 * half + 4 * nibble)), d);
         // Blocks are 210 bytes, so 2-aligned; the word past the low and high bits is the block's own.
         uint32_t lows[16], highs[8];
         aligned_words(block.ql + 64 * half, lows);
         aligned_words(block.qh + 32 * half, highs);
+        join(lows, highs, nibble, q);
+    }
+
+  private:
+    // The scales of four groups of 16 values, a byte each in `scales`.
+    __device__ static void group_scales(float scale, uint32_t scales, float (&d)[4]) {
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            d[g] = scale * static_cast<int8_t>(scales >> (8 * g));
+        }
+    }
+    // The levels of 64 values from the low or high nibbles of `lows`, as `nibble` tells, and their bits of `highs`.
+    __device__ static void join(const uint32_t (&lows)[16], const uint32_t (&highs)[8], int nibble, int (&q)[16]) {
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
 #pragma unroll
@@ -289,7 +352,6 @@ struct Q8_0Levels {
     static constexpr bool MINIMUMS = false;
     // A warp a block lets nvcc keep the loads of all a lane's steps in flight at once.
     static constexpr int ROWS = 1;
-    // The words that 64 columns lie in, which `load` gives apart from their decoding so the loads can go out early.
     using Words = uint32_t[17];
     __device__ static void load(const Block* blocks, int col, Words& w) {
         // Two blocks are 68 bytes and a row holds a multiple of four blocks, so the pair is 4-aligned.
@@ -299,7 +361,6 @@ struct Q8_0Levels {
             w[k] = words[k];
         }
     }
-    // The levels and scales of the words `load` gives of the 64 columns from `col`.
     __device__ static void unpack(const Words& w, int, int (&q)[16], float (&d)[2], float (&)[2]) {
         d[0] = __half2float(__ushort_as_half(static_cast<uint16_t>(w[0])));
         d[1] = __half2float(__ushort_as_half(static_cast<uint16_t>(w[8] >> 16)));

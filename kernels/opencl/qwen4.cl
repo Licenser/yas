@@ -334,6 +334,8 @@ inline void persist_down(__global const Block_q8_0* restrict down, __global cons
         }                                                                                                          \
     }
 
+PERSIST_MIX(q4_k, Q4_K)
+PERSIST_MIX(q6_k, Q6_K)
 PERSIST_MIX(q8_0, Q8_0)
 
 // The block's rows of the down projection, as `persist_down` gives them, for each of `tokens` int8 rows of
@@ -480,6 +482,8 @@ inline void persist_down_few(__global const Block_q8_0* restrict down, __global 
         }                                                                                                          \
     }
 
+PERSIST_MIX_FEW(q4_k, Q4_K)
+PERSIST_MIX_FEW(q6_k, Q6_K)
 PERSIST_MIX_FEW(q8_0, Q8_0)
 
 // Each of `tokens` tokens' hyper read through a q8_0 `down` and an `up` of type `NAME` in one launch, `COPIES`
@@ -569,6 +573,8 @@ PERSIST_MIX_FEW(q8_0, Q8_0)
                         blocks, eps, tokens, &shared);                                                             \
     }
 
+PERSISTENT_READS(q4_k, Q4_K)
+PERSISTENT_READS(q6_k, Q6_K)
 PERSISTENT_READS(q8_0, Q8_0)
 
 // Rows of the router a block of the routed read multiplies, a warp a row, and the threads of the block that
