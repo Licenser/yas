@@ -74,11 +74,19 @@ fn main() {
     println!("cargo::rerun-if-env-changed=CUDA_PATH");
     println!("cargo::rerun-if-changed=kernels");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
+    let [cuda, arc] =
+        ["CARGO_FEATURE_CUDA", "CARGO_FEATURE_ARC"].map(|feature| env::var_os(feature).is_some());
+    if !cuda && !arc {
+        println!("cargo::error=yas runs on GPUs: build it with the feature `cuda`, `arc` or both");
+        return;
+    }
     let mut constants = String::new();
-    if env::var_os("CARGO_FEATURE_CUDA").is_some() {
+    if cuda {
         constants += &cuda_kernels(&out);
     }
-    constants += &opencl_variants(&out);
+    if arc {
+        constants += &opencl_variants(&out);
+    }
     fs::write(out.join("kernels.rs"), constants).expect("a file for the kernels' constants");
 }
 

@@ -192,6 +192,11 @@ impl Queue {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
+    /// The work-groups of a kernel the device runs at once, which CUDA leaves untold.
+    pub(crate) fn resident_groups(_function: &Function, _threads: u32) -> Option<u32> {
+        None
+    }
+
     /// Makes the queue's device current on this thread.
     pub(crate) fn bind(&self) -> Result<(), DriverError> {
         self.0.context().bind_to_thread()

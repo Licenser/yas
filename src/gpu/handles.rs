@@ -12,6 +12,7 @@
 #[cfg(feature = "cuda")]
 use super::cuda;
 use super::graph::{After, Node};
+#[cfg(feature = "arc")]
 use super::opencl::handles as opencl;
 use super::{DeviceRepr, GpuError, ValidAsZeroBits};
 use std::fmt;
@@ -25,6 +26,7 @@ macro_rules! held {
         enum $of $(<$($of_what),+>)? {
             #[cfg(feature = "cuda")]
             Cuda(cuda::$name $(<$($of_what),+>)?),
+            #[cfg(feature = "arc")]
             OpenCl(opencl::$name $(<$($of_what),+>)?),
         }
 
@@ -37,6 +39,7 @@ macro_rules! held {
             }
         }
 
+        #[cfg(feature = "arc")]
         impl $(<$($of_what),+>)? From<opencl::$name $(<$($of_what),+>)?>
             for $name $(<$($of_what),+>)?
         {
@@ -54,6 +57,7 @@ macro_rules! on_api {
         match $handle {
             #[cfg(feature = "cuda")]
             $of::Cuda($held) => $does,
+            #[cfg(feature = "arc")]
             $of::OpenCl($held) => $does,
         }
     };
@@ -61,8 +65,9 @@ macro_rules! on_api {
         match ($($handle),+) {
             #[cfg(feature = "cuda")]
             ($($of::Cuda($held)),+) => $does,
+            #[cfg(feature = "arc")]
             ($($of::OpenCl($held)),+) => $does,
-            #[cfg(feature = "cuda")]
+            #[cfg(all(feature = "cuda", feature = "arc"))]
             _ => unreachable!("the handles of one GPU are of one API"),
         }
     };
@@ -73,6 +78,7 @@ macro_rules! on_api {
         match $handle {
             #[cfg(feature = "cuda")]
             $of::Cuda($cuda) => $on_cuda,
+            #[cfg(feature = "arc")]
             $of::OpenCl($opencl) => $on_opencl,
         }
     };
@@ -83,8 +89,9 @@ macro_rules! on_api {
         match ($($handle),+) {
             #[cfg(feature = "cuda")]
             ($($of::Cuda($cuda)),+) => $on_cuda,
+            #[cfg(feature = "arc")]
             ($($of::OpenCl($opencl)),+) => $on_opencl,
-            #[cfg(feature = "cuda")]
+            #[cfg(all(feature = "cuda", feature = "arc"))]
             _ => unreachable!("the handles of one GPU are of one API"),
         }
     };
@@ -121,6 +128,7 @@ impl Queue {
     pub(crate) fn cuda(&self) -> &cuda::Queue {
         match &self.0 {
             QueueOf::Cuda(queue) => queue,
+            #[cfg(feature = "arc")]
             QueueOf::OpenCl(_) => unreachable!("a queue of a CUDA GPU"),
         }
     }
@@ -193,7 +201,7 @@ impl Queue {
     /// where its API counts them for the kernel.
     pub(super) fn resident_groups(&self, function: &Function, threads: u32) -> Option<u32> {
         on_api!(QueueOf = &self.0, FunctionOf = &function.0 =>
-            Cuda(_, _) { None }
+            Cuda(_, function) { cuda::Queue::resident_groups(function, threads) }
             OpenCl(queue, function) { queue.resident_groups(function, threads) }
         )
     }

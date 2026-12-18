@@ -1,7 +1,7 @@
 //! Loads the fat binaries of `kernels/<architecture>/` onto a CUDA GPU.
 
 use super::{Function, Queue};
-use crate::gpu::GpuError;
+use crate::gpu::{GpuError, on_api};
 use crate::kernels::{Entry, Kernel, Module};
 use crate::quant::grids;
 use cudarc::driver::sys::CUfunction_attribute;
@@ -32,10 +32,10 @@ impl Loader {
         let module = if let Some((_, module)) = held {
             Arc::clone(module)
         } else {
-            let Module::Cuda(binary) = entry.module else {
-                unreachable!("a CUDA GPU's architecture names CUDA's kernels");
-            };
-            let binary = Ptx::from_binary(binary.to_vec());
+            let binary = on_api!(Module = entry.module =>
+                Cuda(binary) { Ptx::from_binary(binary.to_vec()) }
+                OpenCl(_) { unreachable!("a CUDA GPU's architecture names CUDA's kernels") }
+            );
             let module = self.context.load_module(binary)?;
             loaded.push((entry.module, Arc::clone(&module)));
             module

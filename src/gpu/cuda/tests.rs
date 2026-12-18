@@ -3,7 +3,7 @@ use crate::gguf::GgmlType;
 use crate::gpu::tests::{WHOLE, copied_within, two_matrices};
 use crate::gpu::{
     self, Api, Architecture, Bytes, CopyMemory, Gpu, GpuError, Ordinal, Slice, Timing,
-    cuda_in_turn, own_of_each_cuda_architecture, retrying,
+    cuda_in_turn, on_api, own_of_each_cuda_architecture, retrying,
 };
 use crate::matrix::Matrix;
 use cudarc::driver::sys::{self, CUpointer_attribute};
@@ -221,13 +221,16 @@ fn values_uploaded_ahead_pass_the_work_before() {
     });
 }
 
+/// What only CUDA has of `gpu`, one that CUDA runs.
+fn device(gpu: &Gpu) -> &Device {
+    on_api!(Api = &gpu.api => Cuda(device) { device } OpenCl(_) { unreachable!("a CUDA GPU") })
+}
+
 /// Memory lent to copies goes back to the GPU whole once the matrices copied into it are gone.
 #[test]
 fn lent_memory_goes_back_whole() {
     for gpu in cuda_in_turn() {
-        let Api::Cuda(Device { lent, .. }) = &gpu.api else {
-            unreachable!("a CUDA GPU");
-        };
+        let lent = &device(gpu).lent;
         let (dims, [bytes, _]) = two_matrices(13);
         let matrix = Matrix::new(GgmlType::BF16, &dims, &bytes).unwrap();
         let mut memory = CopyMemory::lent(gpu, Bytes::mib(8)).unwrap();
@@ -263,9 +266,7 @@ fn pool_of(gpu: &'static Gpu, values: &Slice<f32>) -> sys::CUmemoryPool {
 #[test]
 fn lasting_buffers_come_zeroed_from_a_pool_of_their_own() {
     for gpu in cuda_in_turn() {
-        let Api::Cuda(Device { lasting: pool, .. }) = &gpu.api else {
-            unreachable!("a CUDA GPU");
-        };
+        let pool = &device(gpu).lasting;
         let lasting = gpu.lasting_zeros(1000).unwrap();
         assert_eq!(gpu.download(&lasting).unwrap(), vec![0.0; 1000]);
         let passing = gpu.zeros(1000).unwrap();

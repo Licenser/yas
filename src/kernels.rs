@@ -1,6 +1,8 @@
 //! The kernels in each architecture's compiled modules, as the build script finds them there.
 
-use crate::gpu::{Function, GpuError, on_api, opencl as cl};
+#[cfg(feature = "arc")]
+use crate::gpu::opencl as cl;
+use crate::gpu::{Function, GpuError, on_api};
 #[cfg(feature = "cuda")]
 use crate::gpu::{Queue, cuda};
 use std::ffi::CStr;
@@ -10,6 +12,7 @@ use std::ffi::CStr;
 pub enum Module {
     #[cfg(feature = "cuda")]
     Cuda(&'static [u8]),
+    #[cfg(feature = "arc")]
     OpenCl(&'static str),
 }
 
@@ -35,6 +38,7 @@ include!(concat!(env!("OUT_DIR"), "/kernels.rs"));
 pub(crate) enum Loader {
     #[cfg(feature = "cuda")]
     Cuda(cuda::Loader),
+    #[cfg(feature = "arc")]
     OpenCl(cl::Loader),
 }
 
@@ -65,6 +69,7 @@ impl Loader {
     pub(crate) fn upload_grids(&self, queue: &Queue) -> Result<(), GpuError> {
         match self {
             Self::Cuda(loader) => Ok(loader.upload_grids(queue.cuda())?),
+            #[cfg(feature = "arc")]
             Self::OpenCl(_) => Ok(()),
         }
     }

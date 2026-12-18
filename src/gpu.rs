@@ -10,7 +10,9 @@ mod alone;
 pub(crate) mod cuda;
 mod graph;
 mod handles;
+#[cfg(feature = "arc")]
 pub mod opencl;
+mod pci;
 mod slots;
 mod spread;
 mod values;
@@ -34,9 +36,9 @@ pub(crate) use fixture::{
 
 #[cfg(feature = "cuda")]
 use crate::backend::{Ada, Ampere, Blackwell, Turing};
-use crate::backend::{
-    Backend, Common, Few, Floats, Grouped, Int8, Levels, Many, OpenCl, Product, Xe2,
-};
+use crate::backend::{Backend, Common, Few, Floats, Grouped, Int8, Levels, Many, Product};
+#[cfg(feature = "arc")]
+use crate::backend::{OpenCl, Xe2};
 use crate::host;
 use crate::kernels::{Entry, Kernel, Loader};
 use crate::matrix::Matrix;
@@ -44,6 +46,7 @@ use crate::probes;
 use crate::quant::WeightType;
 use crate::threads::crew;
 use half::f16;
+#[cfg(feature = "arc")]
 use opencl::cards::{self, Card};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -76,8 +79,10 @@ pub(crate) enum Architecture {
     #[cfg(feature = "cuda")]
     Blackwell,
     /// OpenCL C with warps of 32: Intel's subgroups of 32, or NVIDIA's warps through PTX.
+    #[cfg(feature = "arc")]
     OpenCl,
     /// Intel's Xe2: its matrix engine on subgroups of 16, as its OpenCL reports them.
+    #[cfg(feature = "arc")]
     Xe2,
 }
 
@@ -93,7 +98,9 @@ impl Architecture {
             Self::Ada => &Ada,
             #[cfg(feature = "cuda")]
             Self::Blackwell => &Blackwell,
+            #[cfg(feature = "arc")]
             Self::OpenCl => &OpenCl,
+            #[cfg(feature = "arc")]
             Self::Xe2 => &Xe2,
         }
     }
@@ -218,6 +225,13 @@ pub enum GpuError {
     Driver(#[from] cuda::DriverError),
     #[error("there is no GPU")]
     NoDevice,
+    #[error(
+        "this build of yas leaves out what runs {maker}'s GPUs: build it with the feature `{feature}`"
+    )]
+    LeftOut {
+        maker: &'static str,
+        feature: &'static str,
+    },
     #[cfg(feature = "cuda")]
     #[error(
         "yas has no kernels for a GPU of compute capability {0}: it runs on 7.5, 8.6 to 8.9, and 9.0 on"
@@ -229,8 +243,10 @@ pub enum GpuError {
     Unlocked,
     #[error("the GPU has no kernel for {0}")]
     Shape(String),
+    #[cfg(feature = "arc")]
     #[error(transparent)]
     OpenCl(#[from] opencl::ClError),
+    #[cfg(feature = "arc")]
     #[error("yas has no kernels for the OpenCL device {0}: it runs on Intel's GPUs")]
     Device(String),
     #[error("{0} runs on GPUs that CUDA runs")]
@@ -245,6 +261,7 @@ impl GpuError {
         match self {
             #[cfg(feature = "cuda")]
             Self::Driver(error) => cuda::is_full(*error),
+            #[cfg(feature = "arc")]
             Self::OpenCl(error) => error.is_full(),
             _ => false,
         }
@@ -324,6 +341,7 @@ pub struct Gpu {
 enum Api {
     #[cfg(feature = "cuda")]
     Cuda(cuda::Device),
+    #[cfg(feature = "arc")]
     OpenCl(Card),
 }
 
@@ -339,6 +357,41 @@ struct Opened {
     /// Bytes of shared memory a block may take.
     shared: u32,
     multiprocessors: u32,
+}
+
+/// The memory of a GPU, and its architecture where yas has kernels for it.
+type Described = (usize, Option<Architecture>);
+
+/// How yas finds the GPUs of an API, which numbers them from 0.
+struct Finder {
+    count: fn() -> Result<usize, GpuError>,
+    listed: fn() -> Result<Vec<Described>, GpuError>,
+    open: fn(usize) -> Result<Opened, GpuError>,
+    /// Whether the GPU is a card that the tests run with an architecture yas runs it with nowhere
+    /// else: NVIDIA's through OpenCL, Intel's of Xe2 with the portable kernels.
+    #[cfg(test)]
+    stands_in: fn(usize) -> Result<bool, GpuError>,
+}
+
+/// Each API the build has, in the order yas numbers their GPUs.
+const FINDERS: &[Finder] = &[
+    #[cfg(feature = "cuda")]
+    cuda::FINDER,
+    #[cfg(feature = "arc")]
+    cards::FINDER,
+];
+
+/// The API that runs the GPU `ordinal`, and the GPU's number there.
+fn finder_of(ordinal: Ordinal) -> Result<(&'static Finder, usize), GpuError> {
+    let mut at = ordinal.0;
+    for finder in FINDERS {
+        let count = (finder.count)()?;
+        if at < count {
+            return Ok((finder, at));
+        }
+        at -= count;
+    }
+    Err(pci::no_device())
 }
 
 /// The most bytes a piece of an upload holds, as pieces this small pass the copy engine's queue.
@@ -1211,29 +1264,19 @@ fn load_levels(levels: &Levels, loader: &Loader, spread: u32) -> Result<Levels<K
     })
 }
 
-/// Whether the GPU `ordinal` is a card that the tests run with an architecture yas runs it with
-/// nowhere else: NVIDIA's through OpenCL, Intel's of Xe2 with the portable kernels.
+/// Whether the GPU `ordinal` [stands in](Finder::stands_in) for another.
 #[cfg(test)]
 fn stands_in(ordinal: Ordinal) -> Result<bool, GpuError> {
-    let at = ordinal.0;
-    #[cfg(feature = "cuda")]
-    let Some(at) = at.checked_sub(cuda::count()?) else {
-        return Ok(false);
-    };
-    let devices = cards::listed()?;
-    let (device, architecture) = devices.get(at).ok_or(GpuError::NoDevice)?;
-    Ok(device.is_nvidia() || Architecture::of_opencl(device).ok() != *architecture)
+    let (finder, at) = finder_of(ordinal)?;
+    (finder.stands_in)(at)
 }
 
 /// Each GPU of the machine as yas numbers them, with its memory and architecture where yas has
 /// kernels for it.
 fn listed() -> Result<Vec<(Ordinal, usize, Option<Architecture>)>, GpuError> {
     let mut gpus = Vec::new();
-    #[cfg(feature = "cuda")]
-    gpus.extend(cuda::listed()?);
-    for (device, architecture) in cards::listed()? {
-        let memory = usize::try_from(device.memory).unwrap_or(usize::MAX);
-        gpus.push((memory, architecture));
+    for finder in FINDERS {
+        gpus.extend((finder.listed)()?);
     }
     let numbered = (gpus.into_iter().enumerate())
         .map(|(ordinal, (memory, architecture))| (Ordinal(ordinal), memory, architecture));
@@ -1247,17 +1290,11 @@ impl Gpu {
     ///
     /// [`GpuError::Driver`] or [`GpuError::OpenCl`] when the API cannot open the GPU or load the
     /// kernels onto it, [`GpuError::Capability`] or [`GpuError::Device`] when no kernels run on
-    /// it, [`GpuError::NoDevice`] when the machine has no such GPU.
+    /// it, [`GpuError::NoDevice`] when the machine has no such GPU, [`GpuError::LeftOut`] when a
+    /// feature the build leaves out may run it.
     pub fn new(ordinal: Ordinal) -> Result<Self, GpuError> {
-        let at = ordinal.0;
-        #[cfg(feature = "cuda")]
-        let Some(at) = at.checked_sub(cuda::count()?) else {
-            return Self::of(ordinal, cuda::open(ordinal)?);
-        };
-        let devices = cards::listed()?;
-        let (device, architecture) = devices.get(at).ok_or(GpuError::NoDevice)?;
-        let architecture = architecture.ok_or_else(|| GpuError::Device(device.name.clone()))?;
-        Self::of(ordinal, cards::open(device, architecture)?)
+        let (finder, at) = finder_of(ordinal)?;
+        Self::of(ordinal, (finder.open)(at)?)
     }
 
     /// The GPU `opened`, which yas numbers `ordinal`, with its kernels loaded.
@@ -2421,8 +2458,8 @@ impl Gpu {
     ///
     /// # Errors
     ///
-    /// [`GpuError::NoDevice`] without a GPU, [`GpuError::Driver`] or [`GpuError::OpenCl`] when an
-    /// API cannot list them.
+    /// [`GpuError::NoDevice`] or [`GpuError::LeftOut`] without a GPU, [`GpuError::Driver`] or
+    /// [`GpuError::OpenCl`] when an API cannot list them.
     pub fn roomiest() -> Result<Ordinal, GpuError> {
         let mut roomiest: Option<(usize, Ordinal)> = None;
         for (ordinal, memory, _) in listed()? {
@@ -2430,30 +2467,34 @@ impl Gpu {
                 roomiest = Some((memory, ordinal));
             }
         }
-        let (_, ordinal) = roomiest.ok_or(GpuError::NoDevice)?;
+        let (_, ordinal) = roomiest.ok_or_else(pci::no_device)?;
         Ok(ordinal)
     }
 
-    /// The ordinal of the roomiest GPU of each architecture the machine has, the roomiest of all
-    /// first, for the tests to run each architecture's module.
+    /// The ordinal of the roomiest GPU of each architecture the machine has, for the tests to run
+    /// each architecture's module: an API's after another's, the roomiest of each API first.
     #[cfg(test)]
     pub(crate) fn roomiest_of_each_architecture() -> Result<Vec<Ordinal>, GpuError> {
-        let mut roomiest: Vec<(Architecture, usize, Ordinal)> = Vec::new();
-        for (ordinal, memory, architecture) in listed()? {
-            let Some(architecture) = architecture else {
-                continue;
-            };
-            match roomiest.iter_mut().find(|(of, ..)| *of == architecture) {
-                Some(most) if memory <= most.1 => {}
-                Some(most) => *most = (architecture, memory, ordinal),
-                None => roomiest.push((architecture, memory, ordinal)),
+        let mut ordinals = (0..).map(Ordinal);
+        let mut all = Vec::new();
+        for finder in FINDERS {
+            let mut roomiest: Vec<(Architecture, usize, Ordinal)> = Vec::new();
+            for ((memory, architecture), ordinal) in
+                (finder.listed)()?.into_iter().zip(&mut ordinals)
+            {
+                let Some(architecture) = architecture else {
+                    continue;
+                };
+                match roomiest.iter_mut().find(|(of, ..)| *of == architecture) {
+                    Some(most) if memory <= most.1 => {}
+                    Some(most) => *most = (architecture, memory, ordinal),
+                    None => roomiest.push((architecture, memory, ordinal)),
+                }
             }
+            roomiest.sort_by_key(|&(_, memory, _)| std::cmp::Reverse(memory));
+            all.extend(roomiest.into_iter().map(|(.., ordinal)| ordinal));
         }
-        // CUDA's architectures first, the roomiest of all ahead, then the OpenCL ones.
-        let opencl =
-            |architecture| matches!(architecture, Architecture::OpenCl | Architecture::Xe2);
-        roomiest.sort_by_key(|&(of, memory, _)| (opencl(of), std::cmp::Reverse(memory)));
-        Ok((roomiest.into_iter().map(|(.., ordinal)| ordinal)).collect())
+        Ok(all)
     }
 
     /// Copies `values` into GPU memory, once the work queued before is done.

@@ -3,9 +3,31 @@
 
 use super::handles;
 use super::{ClError, Context, Device, Loader, Program, Queue, Tracking, devices};
-use crate::gpu::{Api, Architecture, GpuError, Locked, Opened};
+use crate::gpu::{Api, Architecture, Finder, GpuError, Locked, Opened, pci};
 use crate::kernels;
 use std::sync::{Arc, OnceLock};
+
+/// How yas finds the GPUs it runs through OpenCL.
+pub(in crate::gpu) const FINDER: Finder = Finder {
+    count: || Ok(listed()?.len()),
+    listed: || {
+        let described = |(device, architecture): (Device, _)| {
+            let memory = usize::try_from(device.memory).unwrap_or(usize::MAX);
+            (memory, architecture)
+        };
+        Ok(listed()?.into_iter().map(described).collect())
+    },
+    open: |at| {
+        let (device, architecture) = numbered(at)?;
+        let architecture = architecture.ok_or_else(|| GpuError::Device(device.name.clone()))?;
+        open(&device, architecture)
+    },
+    #[cfg(test)]
+    stands_in: |at| {
+        let (device, architecture) = numbered(at)?;
+        Ok(device.is_nvidia() || Architecture::of_opencl(&device).ok() != architecture)
+    },
+};
 
 impl Architecture {
     /// The architecture whose kernels the OpenCL device `device` runs, by what it reports: Xe2's
@@ -53,7 +75,7 @@ impl Architecture {
 /// one: those CUDA does not run. In tests a device of Xe2 counts once for each OpenCL architecture,
 /// so both kernel variants are tested; so does NVIDIA's with [`OPENCL_ON_NVIDIA`] set, Xe2's matrix
 /// engine on half warps, as its driver crashes in one of about twelve runs of all the tests.
-pub(in crate::gpu) fn listed() -> Result<Vec<(Device, Option<Architecture>)>, GpuError> {
+fn listed() -> Result<Vec<(Device, Option<Architecture>)>, GpuError> {
     let nvidia = cfg!(test) && std::env::var_os(OPENCL_ON_NVIDIA).is_some();
     if !nvidia && !has_other_cards() {
         return Ok(Vec::new());
@@ -78,6 +100,11 @@ pub(in crate::gpu) fn listed() -> Result<Vec<(Device, Option<Architecture>)>, Gp
         .collect())
 }
 
+/// The one of [`listed`] at `at`.
+fn numbered(at: usize) -> Result<(Device, Option<Architecture>), GpuError> {
+    listed()?.into_iter().nth(at).ok_or(GpuError::NoDevice)
+}
+
 /// The variable that has the tests run NVIDIA's cards through OpenCL too.
 const OPENCL_ON_NVIDIA: &str = "YAS_TEST_OPENCL_ON_NVIDIA";
 
@@ -86,21 +113,12 @@ const OPENCL_ON_NVIDIA: &str = "YAS_TEST_OPENCL_ON_NVIDIA";
 fn has_other_cards() -> bool {
     static OTHER: OnceLock<bool> = OnceLock::new();
     *OTHER.get_or_init(|| {
-        let Ok(devices) = std::fs::read_dir("/sys/bus/pci/devices") else {
-            return true;
-        };
-        devices.flatten().any(|device| {
-            let read = |name| std::fs::read_to_string(device.path().join(name)).unwrap_or_default();
-            read("class").starts_with("0x03") && read("vendor").trim() != "0x10de"
-        })
+        pci::cards().is_none_or(|cards| cards.iter().any(|card| card.vendor != pci::NVIDIA))
     })
 }
 
 /// Opens the OpenCL device `device` for the kernels of `architecture`.
-pub(in crate::gpu) fn open(
-    device: &Device,
-    architecture: Architecture,
-) -> Result<Opened, GpuError> {
+fn open(device: &Device, architecture: Architecture) -> Result<Opened, GpuError> {
     let (context, tracking) = (Context::of(device)?, Tracking::on());
     // Each queue times its work, as the events that time it are markers in it.
     let queue = || -> Result<_, GpuError> {

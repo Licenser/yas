@@ -11,7 +11,7 @@ pub(super) use graph::{Captured, Exec};
 pub(super) use handles::{Access, Event, Function, Host, Launch, Queue, Slice, View, ViewMut};
 pub(crate) use loader::Loader;
 
-use super::{Api, Architecture, GpuError, Opened, Ordinal};
+use super::{Api, Architecture, Described, Finder, GpuError, Opened, Ordinal};
 use crate::kernels;
 use cudarc::driver::sys::{self, CUdevice_attribute};
 use cudarc::driver::{CudaContext, CudaStream, result};
@@ -60,6 +60,15 @@ impl Architecture {
     }
 }
 
+/// How yas finds CUDA's GPUs.
+pub(super) const FINDER: Finder = Finder {
+    count: || Ok(count()?),
+    listed: || Ok(listed()?),
+    open: |at| open(Ordinal(at)),
+    #[cfg(test)]
+    stands_in: |_| Ok(false),
+};
+
 /// Whether `error` says that the GPU had no memory left for an allocation.
 pub(super) fn is_full(DriverError(code): DriverError) -> bool {
     code == sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY
@@ -80,7 +89,7 @@ pub(super) fn count() -> Result<usize, DriverError> {
 
 /// Each GPU CUDA runs, as it numbers them: its memory, and its architecture where yas has kernels
 /// for it.
-pub(super) fn listed() -> Result<Vec<(usize, Option<Architecture>)>, DriverError> {
+fn listed() -> Result<Vec<Described>, DriverError> {
     let described = |ordinal| {
         let device = result::device::get(i32::try_from(ordinal).unwrap_or(i32::MAX))?;
         // SAFETY: `device` is a device handle CUDA just gave out.
@@ -91,7 +100,7 @@ pub(super) fn listed() -> Result<Vec<(usize, Option<Architecture>)>, DriverError
 }
 
 /// Opens the GPU CUDA numbers `ordinal`.
-pub(super) fn open(ordinal: Ordinal) -> Result<Opened, GpuError> {
+fn open(ordinal: Ordinal) -> Result<Opened, GpuError> {
     let context = CudaContext::new(ordinal.0)?;
     keep_freed_memory(&context)?;
     let architecture = Architecture::of(Capability::of(context.cu_device())?)?;

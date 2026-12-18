@@ -7,6 +7,7 @@ mod ada;
 mod ampere;
 #[cfg(feature = "cuda")]
 mod blackwell;
+#[cfg(feature = "arc")]
 mod opencl;
 #[cfg(feature = "cuda")]
 mod turing;
@@ -17,6 +18,7 @@ pub(crate) use ada::Ada;
 pub(crate) use ampere::Ampere;
 #[cfg(feature = "cuda")]
 pub(crate) use blackwell::Blackwell;
+#[cfg(feature = "arc")]
 pub(crate) use opencl::{OpenCl, Xe2};
 #[cfg(feature = "cuda")]
 pub(crate) use turing::Turing;
@@ -81,9 +83,11 @@ macro_rules! group {
             const TURING: Self = Self {
                 $($kernel: crate::kernels::turing::$source::[<$kernel:upper>],)+
             };
+            #[cfg(feature = "arc")]
             const OPENCL: Self = Self {
                 $($kernel: crate::kernels::opencl::$source::[<$kernel:upper>],)+
             };
+            #[cfg(feature = "arc")]
             const XE2: Self = Self {
                 $($kernel: crate::kernels::xe2::$source::[<$kernel:upper>],)+
             };
