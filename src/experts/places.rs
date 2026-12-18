@@ -6,7 +6,7 @@ mod fixture;
 #[cfg(test)]
 mod tests;
 
-use crate::experts::card::{Backed, Card};
+use crate::experts::card::{Backed, Card, Copied};
 use crate::experts::costs::{Copying, Costs, Prices};
 use crate::experts::heat::{Heat, Heats, Weight};
 use crate::experts::limits::{
@@ -21,9 +21,7 @@ use crate::experts::{
     PlaceId, Spread,
 };
 use crate::gguf::Gguf;
-use crate::gpu::{
-    Buffer, Bytes, CopyMemory, Download, Gpu, GpuError, Lane, Marker, Ordinal, Slot, Tokens,
-};
+use crate::gpu::{Buffer, Bytes, CopyMemory, Download, Gpu, GpuError, Lane, Ordinal, Slot, Tokens};
 use crate::host;
 use crate::matrix::Space;
 use crate::probes::{self, Refusal};
@@ -152,12 +150,14 @@ struct Returning {
     expert: Owner,
     home: Home,
     /// Reached once it is there.
-    copied: Marker,
+    copied: Copied,
 }
 
 #[derive(Debug)]
 struct State<'a> {
     cards: Vec<Card<'a>>,
+    /// Dropped before the layers, whose places in memory they write, as they wait for their copies.
+    returning: Vec<Returning>,
     /// The layers by their rows in a profile.
     layers: Vec<Option<Layer<'a>>>,
     heats: Heats,
@@ -166,7 +166,6 @@ struct State<'a> {
     streaming: Option<Streaming>,
     /// The trades of the running pass to come, the last first, out of how many.
     trades: (Vec<Trade>, usize),
-    returning: Vec<Returning>,
     /// The experts the running pass picked that the first GPU lacks.
     wanted: Vec<Owner>,
     /// Those that got no slot there, and those that lost theirs, which the next GPUs may take in.
@@ -663,8 +662,8 @@ impl<'a> State<'a> {
                 self.list(expert);
             }
         }
-        for returning in mem::take(&mut self.returning) {
-            if !returning.copied.reached()? {
+        for mut returning in mem::take(&mut self.returning) {
+            if !returning.copied.done()? {
                 self.returning.push(returning);
                 continue;
             }
@@ -1063,7 +1062,7 @@ impl<'a> State<'a> {
             self.returning.push(Returning {
                 expert: back,
                 home,
-                copied: card.gpu.mark_copies()?,
+                copied: Copied::queued(card.gpu)?,
             });
             probes::expert_back(back.0, back.1.0, from.0, from.1.0);
         }

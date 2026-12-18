@@ -30,6 +30,35 @@ struct Kept {
     arriving: bool,
 }
 
+/// Copies between memory and a card, waited for where they drop before they are done, as the
+/// memory they read or write goes with the experts' places.
+#[derive(Debug)]
+pub(super) struct Copied(Option<Marker>);
+
+impl Copied {
+    /// The copies queued on `gpu` so far.
+    pub(super) fn queued(gpu: &Gpu) -> Result<Self, GpuError> {
+        Ok(Self(Some(gpu.mark_copies()?)))
+    }
+
+    /// Whether they are done.
+    pub(super) fn done(&mut self) -> Result<bool, GpuError> {
+        let done = self.0.as_ref().map_or(Ok(true), Marker::reached)?;
+        if done {
+            self.0 = None;
+        }
+        Ok(done)
+    }
+}
+
+impl Drop for Copied {
+    fn drop(&mut self) {
+        if let Some(marker) = &self.0 {
+            marker.wait().ok();
+        }
+    }
+}
+
 /// Copies on their way into slots, or filling a memory.
 #[derive(Debug)]
 pub(super) struct Arriving<'a> {
@@ -37,7 +66,7 @@ pub(super) struct Arriving<'a> {
     /// Whether they fill a memory, which later copies would wait behind.
     fills: bool,
     /// Reached once the copies are done.
-    copied: Marker,
+    copied: Copied,
 }
 
 /// Copies in use, each by a heat its expert had, by the bytes of their slots.
@@ -286,11 +315,10 @@ impl<'a> Card<'a> {
         fills: bool,
     ) -> Result<(), GpuError> {
         if !copies.is_empty() {
-            let last = self.gpu.mark_copies()?;
             self.arriving.push(Arriving {
                 copies,
                 fills,
-                copied: last,
+                copied: Copied::queued(self.gpu)?,
             });
         }
         Ok(())
@@ -299,8 +327,8 @@ impl<'a> Card<'a> {
     /// Puts the copies that are done in use; gives their experts.
     pub(super) fn arrive(&mut self) -> Result<Vec<Owner>, GpuError> {
         let (mut waiting, mut arrived) = (Vec::new(), Vec::new());
-        for arriving in mem::take(&mut self.arriving) {
-            if !arriving.copied.reached()? {
+        for mut arriving in mem::take(&mut self.arriving) {
+            if !arriving.copied.done()? {
                 waiting.push(arriving);
                 continue;
             }
