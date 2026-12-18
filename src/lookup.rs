@@ -6,7 +6,7 @@ mod tests;
 
 use crate::gpu::{Buffer, Gpu, GpuError, Lane};
 use crate::host;
-use crate::matrix::{Matrix, Split};
+use crate::matrix::{Matrix, Split, Table};
 use crate::probes;
 use crate::rows::RowKernels;
 use crate::threads::crew;
@@ -42,21 +42,21 @@ pub fn start_readers() {
     LazyLock::force(&READ_AHEAD);
 }
 
-/// Writes into `out` the row of `matrix` that `row` gives for each of `names`, one after another.
+/// Writes into `out` the row of `table` that `row` gives for each of `names`, one after another.
 fn decode<N: Copy + Sync>(
-    matrix: &Matrix,
+    table: &Table,
     names: &[N],
     row: impl Fn(N) -> usize + Sync,
     out: &mut [f32],
 ) {
-    let width = matrix.cols();
+    let width = table.cols();
     assert_eq!(out.len(), names.len() * width, "a row for each name");
     let decode = |(names, out): (&[N], &mut [f32])| {
         for (&name, out) in names.iter().zip(out.chunks_exact_mut(width)) {
-            matrix.row(row(name), out);
+            table.row(row(name), out);
         }
     };
-    let each = Split::decoding(matrix, names.len()).rows(matrix, 0);
+    let each = Split::decoding(table, names.len());
     // A single task is done sooner than the crew wakes.
     if names.len() <= each {
         return decode((names, out));
@@ -78,7 +78,7 @@ fn row_of(token: TokenId) -> usize {
 #[must_use]
 pub fn embeddings(embedding: &Matrix, tokens: &[TokenId]) -> Vec<f32> {
     let mut rows = vec![0.0; tokens.len() * embedding.cols()];
-    decode(embedding, tokens, row_of, &mut rows);
+    decode(&embedding.table(), tokens, row_of, &mut rows);
     rows
 }
 
@@ -97,7 +97,7 @@ pub fn embeddings_on_gpu(
     tokens: &[TokenId],
 ) -> Result<Buffer<f32>, GpuError> {
     gpu.upload_filled(tokens.len() * embedding.cols(), |out| {
-        decode(embedding, tokens, row_of, out);
+        decode(&embedding.table(), tokens, row_of, out);
     })
 }
 
@@ -126,7 +126,7 @@ pub fn streams_on_gpu(
 pub struct Lookup<'m> {
     /// Which of the model's tables it is, as traces number them.
     pub index: usize,
-    pub table: &'m Matrix<'m>,
+    pub table: &'m Table<'m>,
     pub rows: &'m [usize],
 }
 

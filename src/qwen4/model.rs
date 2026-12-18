@@ -17,7 +17,7 @@ use crate::gpu::{self, Buffer, Bytes, Gpu, GpuError, GpuMatrix, Slice, TokenFloa
 use crate::host;
 use crate::index::{Exact, IndexHeads, Seen};
 use crate::lookup::{self, LookedUp, Lookup};
-use crate::matrix::Matrix;
+use crate::matrix::{Matrix, Table};
 use crate::ngram::{Before, HashTables, Hashes, Lookback, NgramHash, NgramRules};
 use crate::pass::length::Lengths;
 use crate::pass::reach::{self, Keeps, Reach};
@@ -166,7 +166,7 @@ pub struct Model<'a> {
     kernels: Kernels<'a>,
     delta: Delta<'a>,
     embedding: Matrix<'a>,
-    table: Matrix<'a>,
+    table: Table<'a>,
     /// Whether the table stays on disk, so that passes read their rows of it ahead.
     table_on_disk: bool,
     ngrams: NgramHash,
@@ -347,7 +347,7 @@ impl<'a> Model<'a> {
             .map(|(l, &mixer)| Self::layer(&tensors, &config, l, mixer, gpu, &few))
             .collect::<Result<Vec<_>, LoadError>>()?;
         let ngrams = Self::ngrams(&config);
-        let embedding = tensors.table("token_embd.weight", config.dim, 1)?;
+        let embedding = tensors.embedding("token_embd.weight", config.dim)?;
         let table = tensors.table(TABLE, config.ple.head_dim, ngrams.reach(0))?;
         let vocab = embedding.rows();
         let next = match config.next.filter(|_| drafts) {

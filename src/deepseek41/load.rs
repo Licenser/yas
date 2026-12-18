@@ -120,7 +120,7 @@ impl<'a> Loader<'a> {
     ///
     /// [`LoadError`] naming the tensor at fault.
     pub fn embedding(&self) -> Result<Matrix<'a>, LoadError> {
-        Ok((self.tensors).table("token_embd.weight", self.config.dim, 1)?)
+        Ok((self.tensors).embedding("token_embd.weight", self.config.dim)?)
     }
 
     /// The final norm's weights and the projection to a logit per token.

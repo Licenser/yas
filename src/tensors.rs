@@ -5,7 +5,7 @@
 mod tests;
 
 use crate::gguf::{GgmlType, Gguf, TensorRef};
-use crate::matrix::{Matrix, MatrixError};
+use crate::matrix::{Matrix, MatrixError, Table};
 use crate::weights::Weights;
 
 /// Why a tensor is not what a model's settings say.
@@ -111,18 +111,17 @@ impl<'a> Tensors<'a> {
         Matrix::new(tensor.kind, tensor.shape.dims(), tensor.bytes).map_err(undecodable(name))
     }
 
-    /// The matrix `name`, whose rows of `cols` values a model reads by number, up to `reach` rows.
+    /// The table `name`, whose rows of `cols` values a model reads by number, up to `reach` rows.
     pub(crate) fn table(
         &self,
         name: &str,
         cols: usize,
         reach: usize,
-    ) -> Result<Matrix<'a>, TensorError> {
-        let rows = match *self.get(name)?.shape.dims() {
-            [_, rows] => count(rows),
-            _ => reach,
-        };
-        let table = self.matrix(name, cols, rows)?;
+    ) -> Result<Table<'a>, TensorError> {
+        let rows = self.rows(name)?.unwrap_or(reach);
+        let tensor = self.shaped(name, &[cols, rows])?;
+        let table = Table::new(tensor.kind, tensor.shape.dims(), tensor.bytes);
+        let table = table.map_err(undecodable(name))?;
         if rows < reach {
             return Err(TensorError::Short {
                 name: name.to_owned(),
@@ -131,6 +130,19 @@ impl<'a> Tensors<'a> {
             });
         }
         Ok(table)
+    }
+
+    /// The matrix `name` of `cols` values a row, with a row for each token of the vocabulary.
+    pub(crate) fn embedding(&self, name: &str, cols: usize) -> Result<Matrix<'a>, TensorError> {
+        self.matrix(name, cols, self.rows(name)?.unwrap_or(1))
+    }
+
+    /// The rows of tensor `name`, where it has two dimensions.
+    fn rows(&self, name: &str) -> Result<Option<usize>, TensorError> {
+        Ok(match *self.get(name)?.shape.dims() {
+            [_, rows] => Some(count(rows)),
+            _ => None,
+        })
     }
 
     /// The matrix `name`, which the model multiplies with, still in the model's file.

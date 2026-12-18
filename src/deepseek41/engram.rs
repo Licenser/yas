@@ -7,7 +7,7 @@ mod tests;
 use crate::deepseek41::config::Config;
 use crate::gpu::{Buffer, GpuError, Slice};
 use crate::lookup::{self, Lookup};
-use crate::matrix::Matrix;
+use crate::matrix::Table;
 use crate::ngram::Hashes;
 use crate::ops::{mean_square, sigmoid};
 use crate::rows::{Match, Ngrams, RowKernels};
@@ -21,7 +21,7 @@ const GATE_FLOOR: f32 = 1e-6;
 #[derive(Debug)]
 pub struct EngramWeights<'a> {
     /// The rows the n-grams hash to.
-    pub table: Matrix<'a>,
+    pub table: Table<'a>,
     /// Turns a token's rows into a key per copy of the stream and a value the copies share.
     pub kv: Weights<'a>,
     /// Weighs how well each copy matches its key, per copy and value.
@@ -31,7 +31,7 @@ pub struct EngramWeights<'a> {
 /// One layer's engram.
 #[derive(Debug)]
 pub struct Engram<'a> {
-    table: Matrix<'a>,
+    table: Table<'a>,
     kv: Weights<'a>,
     /// How much each copy's match with its key counts, per copy and value.
     weight: Vec<f32>,

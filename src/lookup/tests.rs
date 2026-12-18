@@ -2,7 +2,7 @@ use super::{Lookup, embeddings, embeddings_on_gpu, reading_ahead, streams_on_gpu
 use crate::gguf::GgmlType;
 use crate::gpu::Lane;
 use crate::gpu::each_architecture;
-use crate::matrix::Matrix;
+use crate::matrix::{Matrix, Table};
 use crate::rows::RowKernels;
 use crate::tokens::TokenId;
 use half::f16;
@@ -34,7 +34,7 @@ proptest! {
         let halves: Vec<f16> = table.iter().copied().map(f16::from_f32).collect();
         let bytes: Vec<u8> = halves.iter().flat_map(|half| half.to_le_bytes()).collect();
         let dims = [width, table.len() / width].map(|n| n as u64);
-        let table = Matrix::new(GgmlType::F16, &dims, &bytes).unwrap();
+        let table = Table::new(GgmlType::F16, &dims, &bytes).unwrap();
         let lookup = Lookup { index: 0, table: &table, rows: &rows };
         let want: Vec<f32> = rows
             .iter()

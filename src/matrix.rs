@@ -62,10 +62,10 @@ impl Split {
         Self::of(total)
     }
 
-    /// The split of decoding `rows` rows of `matrix`, which multiply no token.
+    /// The rows of a task of decoding `rows` rows of `table`, which multiply no token.
     #[must_use]
-    pub fn decoding(matrix: &Matrix, rows: usize) -> Self {
-        Self::of(rows * row_work(matrix, 0))
+    pub fn decoding(table: &Table, rows: usize) -> usize {
+        (Self::of(rows * table.row_bytes).per_task / table.row_bytes).max(1)
     }
 
     /// The split of `total` work, as [`row_work`] counts it.
@@ -88,7 +88,18 @@ fn row_work(matrix: &Matrix, tokens: usize) -> usize {
     matrix.layout.row_bytes * (tokens + 1)
 }
 
-/// `rows` rows of `cols` values, each row a run of whole blocks of one type.
+/// `rows` rows of `cols` values to decode, each row a run of whole blocks of one type.
+#[derive(Clone, Copy)]
+pub struct Table<'a> {
+    kind: GgmlType,
+    decode: Decode,
+    rows: usize,
+    cols: usize,
+    row_bytes: usize,
+    bytes: &'a [u8],
+}
+
+/// A [`Table`] of weights, whose rows also multiply tokens.
 #[derive(Clone, Copy)]
 pub struct Matrix<'a> {
     layout: Layout,
@@ -106,7 +117,7 @@ struct Layout {
     row_bytes: usize,
 }
 
-/// Why bytes do not form a matrix.
+/// Why bytes do not form a table or a matrix.
 #[derive(Debug, thiserror::Error)]
 pub enum MatrixError {
     #[error("{0} values cannot be decoded")]
@@ -123,8 +134,8 @@ pub enum MatrixError {
     },
 }
 
-impl<'a> Matrix<'a> {
-    /// The matrix in `bytes`, a 2-D tensor of `kind` whose rows are ggml's innermost dimension.
+impl<'a> Table<'a> {
+    /// The table in `bytes`, a 2-D tensor of `kind` whose rows are ggml's innermost dimension.
     ///
     /// # Errors
     ///
@@ -136,33 +147,10 @@ impl<'a> Matrix<'a> {
                 found: dims.to_vec(),
             });
         };
-        Self::tall(kind, dims, cols, rows, 1, bytes).map(|(matrix, _)| matrix)
+        Self::tall(kind, dims, cols, rows, 1, bytes).map(|(table, _)| table)
     }
 
-    /// The matrices of a 3-D tensor of `kind`, one per index of ggml's outermost dimension.
-    ///
-    /// # Errors
-    ///
-    /// [`MatrixError`] when `kind` has no decoder or `dims` do not describe `bytes`.
-    pub fn stack(kind: GgmlType, dims: &[u64], bytes: &'a [u8]) -> Result<Vec<Self>, MatrixError> {
-        let &[cols, rows, count] = dims else {
-            return Err(MatrixError::Dimensions {
-                expected: 3,
-                found: dims.to_vec(),
-            });
-        };
-        let (all, rows) = Self::tall(kind, dims, cols, rows, count, bytes)?;
-        Ok(all
-            .bytes
-            .chunks_exact(rows * all.layout.row_bytes)
-            .map(|bytes| Self {
-                layout: Layout { rows, ..all.layout },
-                bytes,
-            })
-            .collect())
-    }
-
-    /// `count` matrices of `rows` rows as one, checked against the tensor's `dims` and `bytes`;
+    /// `count` tables of `rows` rows as one, checked against the tensor's `dims` and `bytes`;
     /// with the rows of each.
     fn tall(
         kind: GgmlType,
@@ -172,7 +160,7 @@ impl<'a> Matrix<'a> {
         count: u64,
         bytes: &'a [u8],
     ) -> Result<(Self, usize), MatrixError> {
-        let weights = WeightType::of(kind).ok_or(MatrixError::Unsupported(kind))?;
+        let decode = (WeightType::of(kind).map(decoder)).ok_or(MatrixError::Unsupported(kind))?;
         let layout = kind.layout().ok_or(MatrixError::Unsupported(kind))?;
         let blocks = usize::try_from(cols)
             .ok()
@@ -192,19 +180,127 @@ impl<'a> Matrix<'a> {
             return Err(length());
         }
         let all = Self {
-            layout: Layout {
-                kind: weights,
-                decode: decoder(weights),
-                // Tokens quantize in whole blocks of `int8::BLOCK` values.
-                product: int8::product(weights)
-                    .filter(|_| (blocks * layout.block).is_multiple_of(int8::BLOCK)),
-                rows: total,
-                cols: blocks * layout.block,
-                row_bytes,
-            },
+            kind,
+            decode,
+            rows: total,
+            cols: blocks * layout.block,
+            row_bytes,
             bytes,
         };
         Ok((all, rows))
+    }
+
+    /// How many rows it holds.
+    #[must_use]
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// How many values a row holds.
+    #[must_use]
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    /// The table's rows as they are stored, one after another.
+    #[must_use]
+    pub fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// Decodes row `row` into `out`.
+    ///
+    /// # Panics
+    ///
+    /// When `row` is out of range or `out` does not hold `cols` values.
+    pub fn row(&self, row: usize, out: &mut [f32]) {
+        assert!(row < self.rows, "row {row} of {}", self.rows);
+        assert_eq!(out.len(), self.cols, "a row holds {} values", self.cols);
+        (self.decode)(self.row_bytes(row), out);
+    }
+
+    /// Reads row `row`'s bytes into memory, a byte of each page it spans.
+    pub fn touch_row(&self, row: usize) {
+        let bytes = self.row_bytes(row);
+        let pages = bytes.iter().step_by(host::page()).chain(bytes.last());
+        std::hint::black_box(pages.fold(0_u8, |sum, byte| sum ^ byte));
+    }
+
+    fn row_bytes(&self, row: usize) -> &'a [u8] {
+        &self.bytes[row * self.row_bytes..][..self.row_bytes]
+    }
+}
+
+impl<'a> Matrix<'a> {
+    /// The matrix in `bytes`, a 2-D tensor of `kind` whose rows are ggml's innermost dimension.
+    ///
+    /// # Errors
+    ///
+    /// As [`Table::new`].
+    pub fn new(kind: GgmlType, dims: &[u64], bytes: &'a [u8]) -> Result<Self, MatrixError> {
+        Table::new(kind, dims, bytes).and_then(Self::of)
+    }
+
+    /// The matrices of a 3-D tensor of `kind`, one per index of ggml's outermost dimension.
+    ///
+    /// # Errors
+    ///
+    /// As [`Table::new`].
+    pub fn stack(kind: GgmlType, dims: &[u64], bytes: &'a [u8]) -> Result<Vec<Self>, MatrixError> {
+        let &[cols, rows, count] = dims else {
+            return Err(MatrixError::Dimensions {
+                expected: 3,
+                found: dims.to_vec(),
+            });
+        };
+        let (all, rows) = Table::tall(kind, dims, cols, rows, count, bytes)?;
+        let all = Self::of(all)?;
+        Ok(all
+            .bytes
+            .chunks_exact(rows * all.layout.row_bytes)
+            .map(|bytes| Self {
+                layout: Layout { rows, ..all.layout },
+                bytes,
+            })
+            .collect())
+    }
+
+    /// The matrix of `table`'s rows.
+    fn of(table: Table<'a>) -> Result<Self, MatrixError> {
+        let Table {
+            kind,
+            decode,
+            rows,
+            cols,
+            row_bytes,
+            bytes,
+        } = table;
+        let kind = WeightType::of(kind).ok_or(MatrixError::Unsupported(kind))?;
+        Ok(Self {
+            layout: Layout {
+                kind,
+                decode,
+                // Tokens quantize in whole blocks of `int8::BLOCK` values.
+                product: int8::product(kind).filter(|_| cols.is_multiple_of(int8::BLOCK)),
+                rows,
+                cols,
+                row_bytes,
+            },
+            bytes,
+        })
+    }
+
+    /// The matrix's rows, to decode.
+    #[must_use]
+    pub fn table(&self) -> Table<'a> {
+        Table {
+            kind: self.layout.kind.ggml(),
+            decode: self.layout.decode,
+            rows: self.layout.rows,
+            cols: self.layout.cols,
+            row_bytes: self.layout.row_bytes,
+            bytes: self.bytes,
+        }
     }
 
     /// How many outputs a token gets.
@@ -235,24 +331,9 @@ impl<'a> Matrix<'a> {
     ///
     /// # Panics
     ///
-    /// When `row` is out of range or `out` does not hold `cols` values.
+    /// As [`Table::row`].
     pub fn row(&self, row: usize, out: &mut [f32]) {
-        assert!(row < self.layout.rows, "row {row} of {}", self.layout.rows);
-        assert_eq!(
-            out.len(),
-            self.layout.cols,
-            "a row holds {} values",
-            self.layout.cols
-        );
-        let start = row * self.layout.row_bytes;
-        (self.layout.decode)(&self.bytes[start..start + self.layout.row_bytes], out);
-    }
-
-    /// Reads row `row`'s bytes into memory, a byte of each page it spans.
-    pub fn touch_row(&self, row: usize) {
-        let bytes = &self.bytes[row * self.layout.row_bytes..][..self.layout.row_bytes];
-        let pages = bytes.iter().step_by(host::page()).chain(bytes.last());
-        std::hint::black_box(pages.fold(0_u8, |sum, byte| sum ^ byte));
+        self.table().row(row, out);
     }
 
     /// Multiplies each token in `x`, `cols` values each, by the matrix into `out`, `rows` each;
@@ -387,6 +468,16 @@ impl<'a> Matrix<'a> {
             self.products(first, tokens, out);
             probes::rows_done(first);
         });
+    }
+}
+
+impl fmt::Debug for Table<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Table")
+            .field("kind", &self.kind)
+            .field("rows", &self.rows)
+            .field("cols", &self.cols)
+            .finish_non_exhaustive()
     }
 }
 
