@@ -391,8 +391,13 @@ impl Int8 {
 )]
 pub(crate) enum Many<K = Entry> {
     /// From `from` tokens on, `decode` writes the matrix in f16 once and `multiply` takes that on
-    /// the tensor cores.
-    Decoded { decode: K, multiply: K, from: usize },
+    /// the tensor cores, a block with `shared` bytes of shared memory.
+    Decoded {
+        decode: K,
+        multiply: K,
+        from: usize,
+        shared: u32,
+    },
     /// In the tiles of [`Int8`], which decode the matrix for each tile of tokens.
     Tiles,
 }

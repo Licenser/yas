@@ -134,9 +134,6 @@ const WHOLE_TOKENS: usize = 64;
 /// Rows, and tokens, in a block of `half_gemm`.
 const HALF_GEMM_TILE: u32 = 128;
 
-/// Bytes of `half_gemm`'s ring of three steps' tiles of tokens and rows, 32 f16 columns a step.
-const HALF_GEMM_SHARED: u32 = 3 * 2 * HALF_GEMM_TILE * 32 * 2;
-
 /// Threads in a block of `half_gemm`, two blocks to a multiprocessor.
 const HALF_GEMM_THREADS: u32 = 128;
 
@@ -1234,10 +1231,12 @@ fn load_levels(levels: &Levels, loader: &Loader, spread: u32) -> Result<Levels<K
                 decode,
                 multiply,
                 from,
+                shared,
             } => Many::Decoded {
                 decode: load(decode)?,
-                multiply: sharing(multiply, HALF_GEMM_SHARED)?,
+                multiply: sharing(multiply, shared)?,
                 from,
+                shared,
             },
             Many::Tiles => Many::Tiles,
         },
@@ -2148,19 +2147,20 @@ impl Gpu {
     }
 
     /// The kernels that decode matrices of `kind` with `cols` columns to f16 for `tokens` tokens and
-    /// then multiply them, where that outruns the int8 kernels.
+    /// then multiply them, and the second's shared memory, where that outruns the int8 kernels.
     fn decode_half_for(
         &self,
         kind: WeightType,
         tokens: usize,
         cols: usize,
-    ) -> Option<(&Kernel, &Kernel)> {
+    ) -> Option<(&Kernel, &Kernel, u32)> {
         match &self.levels_of(kind)?.many {
             Many::Decoded {
                 decode,
                 multiply,
                 from,
-            } if tokens >= *from && cols.is_multiple_of(64) => Some((decode, multiply)),
+                shared,
+            } if tokens >= *from && cols.is_multiple_of(64) => Some((decode, multiply, *shared)),
             Many::Decoded { .. } | Many::Tiles => None,
         }
     }
@@ -3999,7 +3999,7 @@ impl GpuMatrix {
     fn apply_in_half(
         &self,
         gpu: &Gpu,
-        (decode, multiply): (&Kernel, &Kernel),
+        (decode, multiply, shared): (&Kernel, &Kernel, u32),
         x: Tokens,
         out: &mut Slice<f32>,
         tokens: usize,
@@ -4041,7 +4041,7 @@ impl GpuMatrix {
         let config = LaunchConfig {
             grid_dim: (tiles, 1, 1),
             block_dim: (HALF_GEMM_THREADS, 1, 1),
-            shared_mem_bytes: HALF_GEMM_SHARED,
+            shared_mem_bytes: shared,
         };
         let tokens = i32::try_from(tokens).map_err(|_| too_large())?;
         let mut launch = gpu.launcher(&multiply.function);

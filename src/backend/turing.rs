@@ -7,6 +7,27 @@ use super::{
 use crate::kernels::turing::{matrix, qwen4};
 use crate::quant::WeightType;
 
+/// Tokens from which decoding a matrix to f16 once outruns the int8 tiles in every type and shape.
+const DECODED_FROM: usize = 512;
+
+/// Bytes of shared memory a block of `half_gemm` takes: a ring of two steps' tiles of 128 tokens
+/// and 128 rows, 32 f16 columns a step.
+const DECODED_SHARED: u32 = 2 * 2 * 128 * 32 * 2;
+
+/// [`Many::Decoded`] of `$kind`.
+macro_rules! decoded {
+    ($kind:ident) => {
+        pastey::paste! {
+            Many::Decoded {
+                decode: matrix::[<DECODE_HALF_ $kind>],
+                multiply: matrix::HALF_GEMM,
+                from: DECODED_FROM,
+                shared: DECODED_SHARED,
+            }
+        }
+    };
+}
+
 /// Bytes of shared memory a block of the [`Grouped::Whole`] kernels takes, the kernels'
 /// `WHOLE_SHARED`.
 const WHOLE_SHARED: u32 = 32 << 10;
@@ -30,7 +51,7 @@ macro_rules! by_row {
             levels!(
                 matrix,
                 $kind,
-                Many::Tiles,
+                decoded!($kind),
                 Grouped::Tiles,
                 Few::Row(matrix::[<INT8_SPREAD_ $kind>])
             )
@@ -75,9 +96,9 @@ impl Backend for Turing {
             ),
             WeightType::IQ4_XS => by_row!(IQ4_XS),
             WeightType::Q4_0 => by_row!(Q4_0),
-            WeightType::Q4_1 => levels!(matrix, Q4_1, Many::Tiles, Grouped::Tiles, Few::Apart),
+            WeightType::Q4_1 => levels!(matrix, Q4_1, decoded!(Q4_1), Grouped::Tiles, Few::Apart),
             WeightType::Q5_0 => by_row!(Q5_0),
-            WeightType::Q5_1 => levels!(matrix, Q5_1, Many::Tiles, Grouped::Tiles, Few::Apart),
+            WeightType::Q5_1 => levels!(matrix, Q5_1, decoded!(Q5_1), Grouped::Tiles, Few::Apart),
             WeightType::Q2_0 => by_row!(Q2_0),
         }
     }

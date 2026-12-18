@@ -10,6 +10,10 @@ use crate::quant::WeightType;
 /// Tokens from which decoding a matrix to f16 once outruns the int8 tiles.
 const DECODED_FROM: usize = 1024;
 
+/// Bytes of shared memory a block of `half_gemm` takes: a ring of three steps' tiles of 128 tokens
+/// and 128 rows, 32 f16 columns a step.
+const DECODED_SHARED: u32 = 3 * 2 * 128 * 32 * 2;
+
 /// [`Many::Decoded`] of `$kind`.
 macro_rules! decoded {
     ($kind:ident) => {
@@ -18,6 +22,7 @@ macro_rules! decoded {
                 decode: matrix::[<DECODE_HALF_ $kind>],
                 multiply: matrix::HALF_GEMM,
                 from: DECODED_FROM,
+                shared: DECODED_SHARED,
             }
         }
     };

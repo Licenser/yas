@@ -1,4 +1,5 @@
-// The matrix kernels for Turing: those of every architecture, and the int8 products on its tensor cores.
+// The matrix kernels for Turing: those of every architecture, and the int8 and f16 products on
+// its tensor cores.
 
 #include "../turing.cuh"
 #include "../matrix.cuh"
@@ -25,6 +26,21 @@ INT8_PRODUCTS(Turing, q4_1, Q4_1Levels)
 INT8_PRODUCTS(Turing, q5_0, Q5_0Levels)
 INT8_PRODUCTS(Turing, q5_1, Q5_1Levels)
 INT8_PRODUCTS(Turing, q2_0, Q2_0Levels)
+
+DECODE_TO_HALF(q2_k, Q2KLevels)
+DECODE_TO_HALF(q3_k, Q3KLevels)
+DECODE_TO_HALF(q4_k, Q4KLevels)
+DECODE_TO_HALF(q5_k, Q5KLevels)
+DECODE_TO_HALF(q6_k, Q6KLevels)
+DECODE_TO_HALF(q8_0, Q8_0Levels)
+DECODE_TO_HALF(iq4_xs, Iq4XsLevels)
+DECODE_TO_HALF(q4_0, Q4_0Levels)
+DECODE_TO_HALF(q4_1, Q4_1Levels)
+DECODE_TO_HALF(q5_0, Q5_0Levels)
+DECODE_TO_HALF(q5_1, Q5_1Levels)
+DECODE_TO_HALF(q2_0, Q2_0Levels)
+
+HALF_GEMM(Turing)
 
 INT8_WHOLE(Turing, iq2_xxs, Iq2XxsWhole)
 INT8_WHOLE(Turing, iq2_xs, Iq2XsWhole)
