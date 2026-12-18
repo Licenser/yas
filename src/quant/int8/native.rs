@@ -179,7 +179,7 @@ impl Simd for Native {
     }
 
     unsafe fn sub_scales(bytes: [u8; 8]) -> [[i32; 2]; 8] {
-        bytes.map(|b| [8 * i32::from(b); 2])
+        bytes.map(|b| [8 * i32::from(b.cast_signed()); 2])
     }
 
     unsafe fn nine_bit_indices(low: &[u8; 64], high: [u8; 8]) -> [u16; 64] {

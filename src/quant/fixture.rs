@@ -34,7 +34,8 @@ fn scales(kind: GgmlType) -> &'static [usize] {
         | GgmlType::IQ1_S
         | GgmlType::IQ3_S
         | GgmlType::IQ2_S
-        | GgmlType::IQ4_NL => &[0],
+        | GgmlType::IQ4_NL
+        | GgmlType::IQ4_XS => &[0],
         GgmlType::Q2_K => &[80, 82],
         GgmlType::Q3_K => &[108],
         GgmlType::Q4_K | GgmlType::Q5_K => &[0, 2],

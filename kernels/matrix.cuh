@@ -629,6 +629,41 @@ extern "C" __global__ void FOUR_BLOCKS matrix_iq4_nl(const BlockIQ4_NL* w, const
         row, x, out, rows, cols, tokens);
 }
 
+// 256 values: a scale, then per 32 values two bits and a nibble of a scale of theirs, and codes as IQ4_NL's.
+struct BlockIQ4_XS {
+    __half d;
+    uint16_t scales_h;
+    uint32_t scales_l;
+    uint8_t qs[128];
+};
+static_assert(sizeof(BlockIQ4_XS) == 136, "an IQ4_XS block is 136 bytes");
+
+// The scale of the 32 values of sub-block `sub` of an IQ4_XS block, of its two bits in `tops` and nibble in `nibbles`.
+__device__ __forceinline__ int iq4_xs_scale(uint32_t tops, uint32_t nibbles, int sub) {
+    return static_cast<int>((nibbles >> (4 * sub) & 0xF) | (tops >> (2 * sub) & 3) << 4) - 32;
+}
+
+extern "C" __global__ void FOUR_BLOCKS matrix_iq4_xs(const BlockIQ4_XS* w, const float* x, float* out, int rows,
+                                                     int cols, int tokens) {
+    const int row = warp_row();
+    if (row >= rows) {
+        return;
+    }
+    const BlockIQ4_XS* blocks = w + static_cast<size_t>(row) * (cols / 256);
+    products<8>(
+        [=](int col, float (&run)[8]) {
+            const BlockIQ4_XS& block = blocks[col / 256];
+            const int v = col % 256, sub = v / 32, shift = v % 32 < 16 ? 0 : 4;
+            const uint2 codes = *reinterpret_cast<const uint2*>(block.qs + 16 * sub + v % 16);
+            const float d = __half2float(block.d) * iq4_xs_scale(block.scales_h, block.scales_l, sub);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                run[k] = d * iq4_nl_level((k < 4 ? codes.x : codes.y) >> (8 * (k % 4) + shift) & 0xF);
+            }
+        },
+        row, x, out, rows, cols, tokens);
+}
+
 // ggml's IQ3_XXS grid, four magnitudes to an entry, filled when the host loads the module.
 __device__ uint32_t iq3xxs_grid[256];
 
@@ -1259,6 +1294,38 @@ struct Iq4NlLevels {
     }
 };
 
+// IQ4_XS's levels are IQ4_NL's, with a scale to each 32 in units of the block's.
+struct Iq4XsLevels {
+    using Block = BlockIQ4_XS;
+    static constexpr int VALUES = 256;
+    static constexpr int SCALE = 32;
+    static constexpr bool MINIMUMS = false;
+    static constexpr int ROWS = 2;
+    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&)[2]) {
+        // Blocks are 136 bytes, so 8-aligned: the scales and this pair's codes, in loads of 8 bytes.
+        const uint2* words = reinterpret_cast<const uint2*>(blocks + col / 256);
+        const int pair = (col % 256) / 64;
+        const uint2 head = words[0];
+        uint2 codes[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            codes[k] = words[1 + 4 * pair + k];
+        }
+        const float scale = from_f16(static_cast<uint16_t>(head.x));
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            d[i] = scale * static_cast<float>(iq4_xs_scale(head.x >> 16, head.y, 2 * pair + i));
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                int* to = q + 8 * i + 2 * k;
+                const uint2 eight = codes[2 * i + k];
+                nibble_levels<IQ4_NL_0, IQ4_NL_4, IQ4_NL_8, IQ4_NL_12>(eight.x, to[0], to[4]);
+                nibble_levels<IQ4_NL_0, IQ4_NL_4, IQ4_NL_8, IQ4_NL_12>(eight.y, to[1], to[5]);
+            }
+        }
+    }
+};
+
 // IQ1_S's levels are IQ1_M's, eight times the grid value plus its delta's sign; each 32 share one word
 // of their indices' top bits, scale and delta.
 struct Iq1SLevels {
@@ -1876,6 +1943,7 @@ FEW_PRODUCTS(iq1_s, Iq1SLevels)
 FEW_PRODUCTS(iq3_s, Iq3SLevels)
 FEW_PRODUCTS(iq2_s, Iq2SLevels)
 FEW_PRODUCTS(iq4_nl, Iq4NlLevels)
+FEW_PRODUCTS(iq4_xs, Iq4XsLevels)
 
 SINGLE_PRODUCTS(iq2_xxs, Iq2XxsLevels)
 SINGLE_PRODUCTS(iq2_xs, Iq2XsLevels)
@@ -1892,6 +1960,7 @@ SINGLE_PRODUCTS(iq1_s, Iq1SLevels)
 SINGLE_PRODUCTS(iq3_s, Iq3SLevels)
 SINGLE_PRODUCTS(iq2_s, Iq2SLevels)
 SINGLE_PRODUCTS(iq4_nl, Iq4NlLevels)
+SINGLE_PRODUCTS(iq4_xs, Iq4XsLevels)
 
 // The int8 kernels of several tokens on the tensor cores of `Arch`. Each tile of the grouped kernels is three ints:
 // the matrix of `matrices`, its first token and its count; token `i` reads int8 row `x_rows[i]` of `x`, or row `i`

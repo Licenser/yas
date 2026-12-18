@@ -199,7 +199,7 @@ trait Simd {
     unsafe fn topped(low: Self::Bytes, high: Self::Bytes) -> Self::Bytes;
     /// Per sub-block, its halves' signed scales of a byte each, times 8.
     unsafe fn byte_scales(bytes: &[u8; 16]) -> Self::BlockScales;
-    /// Per sub-block, a scale of a byte for both halves, times 8.
+    /// Per sub-block, a signed scale of a byte for both halves, times 8.
     unsafe fn sub_scales(bytes: [u8; 8]) -> Self::BlockScales;
     /// Per 4 values of a block, the grid index: its byte of `low`, topped by its bit of `high`, the
     /// first byte's lowest first.
@@ -616,6 +616,54 @@ unsafe fn iq4_nl<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     unsafe { small_blocks::<S, 18>(row, tokens, out, scale, levels) }
 }
 
+/// The signed scales of an `IQ4_XS` block's sub-blocks from the 6 bits of each in its `head`, 32 above
+/// them: after the block's own scale 2 top bits each, then a low nibble each.
+fn iq4_xs_scales(head: [u8; 8]) -> [u8; 8] {
+    let head = u64::from_le_bytes(head);
+    let mut tops = head >> 16 & 0xFFFF;
+    tops = (tops | tops << 24) & 0x0000_00FF_0000_00FF;
+    tops = (tops | tops << 12) & 0x000F_000F_000F_000F;
+    tops = (tops | tops << 6) & 0x0303_0303_0303_0303;
+    let mut nibbles = head >> 32;
+    nibbles = (nibbles | nibbles << 16) & 0x0000_FFFF_0000_FFFF;
+    nibbles = (nibbles | nibbles << 8) & 0x00FF_00FF_00FF_00FF;
+    nibbles = (nibbles | nibbles << 4) & 0x0F0F_0F0F_0F0F_0F0F;
+    less_32(nibbles | tops << 4).to_le_bytes()
+}
+
+/// Products of `IQ4_XS` rows: [`iq4_nl`]'s codes; per 32, a signed scale, which counts eighths as the
+/// sums do.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn iq4_xs<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+    let scale = |block: &[u8; 136]| u16_at(block, 0);
+    // SAFETY: the CPU has `S`'s instruction set.
+    let unpack = |block: &[u8; 136]| unsafe { S::sub_scales(iq4_xs_scales(alone::<8>(block, 0))) };
+    let decode = |block: &[u8; 136], scales: &S::BlockScales, ib: usize| {
+        let codes = block[8 + 16 * ib..]
+            .first_chunk::<16>()
+            .expect("16 bytes of codes");
+        // SAFETY: the CPU has `S`'s instruction set.
+        unsafe {
+            let levels = S::nibble_levels(codes, &KVALUES_IQ4NL);
+            Weights::<S> {
+                magnitudes: S::abs(levels),
+                signs: levels,
+                scales: S::scales_of(*scales, ib),
+            }
+        }
+    };
+    // SAFETY: the CPU has `S`'s instruction set.
+    unsafe { products(row, tokens, out, scale, unpack, decode) }
+}
+
 /// Products of `Q8_0` rows: per 32 values, an f16 scale and 8-bit signed levels.
 ///
 /// # Safety
@@ -980,6 +1028,12 @@ unsafe fn q2_k<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     }
 }
 
+/// Each byte of `sixes`, at most 63, less 32.
+fn less_32(sixes: u64) -> u64 {
+    // The top bit set in each byte keeps its subtraction within it.
+    ((sixes | 0x8080_8080_8080_8080) - 0x2020_2020_2020_2020) ^ 0x8080_8080_8080_8080
+}
+
 /// The signed scales of a `Q3_K` block's 16 sub-blocks of 16 values from the 6 bits of each packed in
 /// `q`, 32 above them: the low nibbles in the first eight bytes, the top bits in the last four.
 fn scales_less_32(q: [u8; 12]) -> [u8; 16] {
@@ -987,9 +1041,7 @@ fn scales_less_32(q: [u8; 12]) -> [u8; 16] {
     let tops = u32::from_le_bytes(*q.last_chunk().expect("4 bytes of top bits"));
     let eight = |nibbles: u64, tops: u32| {
         let pairs = u64::from(tops & 0x0303_0303) | u64::from(tops >> 2 & 0x0303_0303) << 32;
-        let sixes = nibbles & 0x0F0F_0F0F_0F0F_0F0F | pairs << 4;
-        // The top bit set in each byte keeps its subtraction within it.
-        ((sixes | 0x8080_8080_8080_8080) - 0x2020_2020_2020_2020) ^ 0x8080_8080_8080_8080
+        less_32(nibbles & 0x0F0F_0F0F_0F0F_0F0F | pairs << 4)
     };
     let (first, second) = (eight(nibbles, tops), eight(nibbles >> 4, tops >> 4));
     (u128::from(first) | u128::from(second) << 64).to_le_bytes()
@@ -1217,6 +1269,11 @@ macro_rules! products_in {
                     #[$features]
                     $simd,
                     iq4_nl
+                ),
+                WeightType::IQ4_XS => integers!(
+                    #[$features]
+                    $simd,
+                    iq4_xs
                 ),
             };
             Some(product)

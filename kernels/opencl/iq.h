@@ -35,6 +35,13 @@ typedef struct {
 
 typedef struct {
     ushort d;
+    ushort scales_h;
+    uint scales_l;
+    uchar qs[128];
+} Block_iq4_xs;
+
+typedef struct {
+    ushort d;
     uchar qs[64];
     ushort signs[16];
 } Block_iq3_xxs;
@@ -333,6 +340,41 @@ inline void decode_iq4_nl(__global const Block_iq4_nl* blocks, int col, int* q, 
     }
 }
 
+// The scale of the 32 values of sub-block `sub` of an IQ4_XS block, of its two bits in `tops` and nibble in
+// `nibbles`.
+inline int iq4_xs_scale(uint tops, uint nibbles, int sub) {
+    return (int)((nibbles >> (4 * sub) & 0xF) | (tops >> (2 * sub) & 3) << 4) - 32;
+}
+
+#define IQ4_XS_VALUES 256
+#define IQ4_XS_SCALE 32
+#define IQ4_XS_MINIMUMS 0
+#define IQ4_XS_ROWS 2
+#define IQ4_XS_DOTS 0
+inline void decode_iq4_xs(__global const Block_iq4_xs* blocks, int col, int* q, float* d, float* m) {
+    // Blocks are 136 bytes, so 8-aligned: the scales and this pair's codes, in loads of 8 bytes.
+    __global const uint2* words = (__global const uint2*)(blocks + col / 256);
+    const int pair = (col % 256) / 64;
+    const uint2 head = words[0];
+    uint2 codes[4];
+    for (int k = 0; k < 4; ++k) {
+        codes[k] = words[1 + 4 * pair + k];
+    }
+    const float scale = from_f16((ushort)head.x);
+    // Unrolled, so that the levels stay in registers.
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        d[i] = scale * (float)iq4_xs_scale(head.x >> 16, head.y, 2 * pair + i);
+        #pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            int* to = q + 8 * i + 2 * k;
+            const uint2 eight = codes[2 * i + k];
+            nibble_levels(eight.x, IQ4_NL_0, IQ4_NL_4, IQ4_NL_8, IQ4_NL_12, &to[0], &to[4]);
+            nibble_levels(eight.y, IQ4_NL_0, IQ4_NL_4, IQ4_NL_8, IQ4_NL_12, &to[1], &to[5]);
+        }
+    }
+}
+
 #define IQ1_S_VALUES 256
 #define IQ1_S_SCALE 32
 #define IQ1_S_MINIMUMS 0
@@ -488,6 +530,7 @@ inline void dots_iq2_s(__global const Block_iq2_s* blocks, int col, const int* x
 #define DOTS_IQ2_S dots_iq2_s
 #define DOTS_MXFP4 dots_by_decode_mxfp4
 #define DOTS_IQ4_NL dots_by_decode_iq4_nl
+#define DOTS_IQ4_XS dots_by_decode_iq4_xs
 
 LEVEL_PRODUCTS(iq2_xxs, IQ2_XXS)
 LEVEL_PRODUCTS(iq2_xs, IQ2_XS)
@@ -498,3 +541,4 @@ LEVEL_PRODUCTS(iq1_s, IQ1_S)
 LEVEL_PRODUCTS(iq3_s, IQ3_S)
 LEVEL_PRODUCTS(iq2_s, IQ2_S)
 LEVEL_PRODUCTS(iq4_nl, IQ4_NL)
+LEVEL_PRODUCTS(iq4_xs, IQ4_XS)

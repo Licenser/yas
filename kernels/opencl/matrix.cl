@@ -351,6 +351,16 @@ inline void run_iq4_nl(__global const Block_iq4_nl* blocks, int col, float* run)
     }
 }
 
+inline void run_iq4_xs(__global const Block_iq4_xs* blocks, int col, float* run) {
+    __global const Block_iq4_xs* block = blocks + col / 256;
+    const int v = col % 256, sub = v / 32, shift = v % 32 < 16 ? 0 : 4;
+    const uint2 codes = *(__global const uint2*)(block->qs + 16 * sub + v % 16);
+    const float d = from_f16(block->d) * iq4_xs_scale(block->scales_h, block->scales_l, sub);
+    for (int k = 0; k < 8; ++k) {
+        run[k] = d * iq4_nl_level((k < 4 ? codes.x : codes.y) >> (8 * (k % 4) + shift) & 0xF);
+    }
+}
+
 inline void run_iq3_xxs(__global const Block_iq3_xxs* blocks, int col, float* run) {
     __global const Block_iq3_xxs* block = blocks + col / 256;
     const int v = col % 256, sub = v / 32, eighth = (v % 32) / 8;
@@ -406,6 +416,7 @@ MATRIX_KERNEL(iq2_xs, Block_iq2_xs, 256, 8)
 MATRIX_KERNEL(iq1_m, Block_iq1_m, 256, 8)
 MATRIX_KERNEL(mxfp4, Block_mxfp4, 32, 8)
 MATRIX_KERNEL(iq4_nl, Block_iq4_nl, 32, 8)
+MATRIX_KERNEL(iq4_xs, Block_iq4_xs, 256, 8)
 MATRIX_KERNEL(iq3_xxs, Block_iq3_xxs, 256, 8)
 MATRIX_KERNEL(iq1_s, Block_iq1_s, 256, 8)
 MATRIX_KERNEL(iq3_s, Block_iq3_s, 256, 8)
@@ -951,3 +962,4 @@ ALL_INT8(iq1_s, IQ1_S)
 ALL_INT8(iq3_s, IQ3_S)
 ALL_INT8(iq2_s, IQ2_S)
 ALL_INT8(iq4_nl, IQ4_NL)
+ALL_INT8(iq4_xs, IQ4_XS)

@@ -3,17 +3,18 @@
 use super::{Product, Q8Token, SUB, Signs, Simd, integers, products_in, quantized};
 use crate::quant::WeightType;
 use std::arch::x86_64::{
-    __m128i, __m256i, _mm_add_epi16, _mm_add_epi32, _mm_and_si128, _mm_cvtepu8_epi16, _mm_cvtph_ps,
-    _mm_cvtsi32_si128, _mm_cvtsi64_si128, _mm_cvtsi128_si32, _mm_cvtss_f32, _mm_loadu_si128,
-    _mm_set1_epi8, _mm_set1_epi16, _mm_set1_epi64x, _mm_shuffle_epi32, _mm_slli_epi16,
-    _mm_srai_epi16, _mm_srli_epi16, _mm_unpackhi_epi8, _mm_unpacklo_epi8, _mm256_abs_epi8,
-    _mm256_add_epi8, _mm256_add_epi16, _mm256_add_epi32, _mm256_and_si256, _mm256_castsi256_si128,
-    _mm256_cmpeq_epi8, _mm256_cvtepi16_epi32, _mm256_cvtepu8_epi16, _mm256_extracti128_si256,
-    _mm256_hadd_epi32, _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16,
-    _mm256_mullo_epi16, _mm256_or_si256, _mm256_permute2x128_si256, _mm256_sad_epu8,
-    _mm256_set_epi64x, _mm256_set_m128i, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32,
-    _mm256_set1_epi64x, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_sign_epi8,
-    _mm256_slli_epi16, _mm256_slli_epi64, _mm256_srl_epi16, _mm256_srli_epi16,
+    __m128i, __m256i, _mm_add_epi16, _mm_add_epi32, _mm_and_si128, _mm_cvtepi8_epi16,
+    _mm_cvtepu8_epi16, _mm_cvtph_ps, _mm_cvtsi32_si128, _mm_cvtsi64_si128, _mm_cvtsi128_si32,
+    _mm_cvtss_f32, _mm_loadu_si128, _mm_set1_epi8, _mm_set1_epi16, _mm_set1_epi64x,
+    _mm_shuffle_epi32, _mm_slli_epi16, _mm_srai_epi16, _mm_srli_epi16, _mm_unpackhi_epi8,
+    _mm_unpacklo_epi8, _mm256_abs_epi8, _mm256_add_epi8, _mm256_add_epi16, _mm256_add_epi32,
+    _mm256_and_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi8, _mm256_cvtepi16_epi32,
+    _mm256_cvtepu8_epi16, _mm256_extracti128_si256, _mm256_hadd_epi32, _mm256_loadu_si256,
+    _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_mullo_epi16, _mm256_or_si256,
+    _mm256_permute2x128_si256, _mm256_sad_epu8, _mm256_set_epi64x, _mm256_set_m128i,
+    _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_set1_epi64x,
+    _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_sign_epi8, _mm256_slli_epi16,
+    _mm256_slli_epi64, _mm256_srl_epi16, _mm256_srli_epi16,
 };
 
 /// AVX2, a sub-block's bytes in one vector.
@@ -359,7 +360,7 @@ impl Simd for Avx2 {
     #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn sub_scales(bytes: [u8; 8]) -> __m256i {
-        let scales = _mm_cvtepu8_epi16(_mm_set1_epi64x(i64::from_le_bytes(bytes)));
+        let scales = _mm_cvtepi8_epi16(_mm_set1_epi64x(i64::from_le_bytes(bytes)));
         let scales = _mm_slli_epi16::<3>(scales);
         _mm256_set_m128i(scales, scales)
     }

@@ -51,7 +51,7 @@ macro_rules! weight_types {
 
 weight_types! {
     F32 F16 BF16
-    IQ2_XXS IQ2_XS IQ1_M Q2_K Q3_K Q4_K Q5_K Q6_K Q8_0 MXFP4 IQ3_XXS IQ1_S IQ3_S IQ2_S IQ4_NL
+    IQ2_XXS IQ2_XS IQ1_M Q2_K Q3_K Q4_K Q5_K Q6_K Q8_0 MXFP4 IQ3_XXS IQ1_S IQ3_S IQ2_S IQ4_NL IQ4_XS
 }
 
 impl WeightType {
@@ -80,7 +80,8 @@ impl WeightType {
             | Self::IQ1_S
             | Self::IQ3_S
             | Self::IQ2_S
-            | Self::IQ4_NL => Minimums::None,
+            | Self::IQ4_NL
+            | Self::IQ4_XS => Minimums::None,
         }
     }
 }
@@ -133,6 +134,7 @@ pub fn decoder(kind: WeightType) -> Decode {
         WeightType::IQ3_S => |bytes, out| each(bytes, out, iq3_s),
         WeightType::IQ2_S => |bytes, out| each(bytes, out, iq2_s),
         WeightType::IQ4_NL => |bytes, out| each(bytes, out, iq4_nl),
+        WeightType::IQ4_XS => |bytes, out| each(bytes, out, iq4_xs),
     }
 }
 
@@ -482,6 +484,26 @@ fn iq4_nl(block: &[u8; 18], out: &mut [f32; 32]) {
     for ((low, high), &q) in low.iter_mut().zip(high).zip(&block[2..]) {
         *low = d * f32::from(KVALUES_IQ4NL[usize::from(q & 0xF)]);
         *high = d * f32::from(KVALUES_IQ4NL[usize::from(q >> 4)]);
+    }
+}
+
+/// `d: f16, scales_h: u16, scales_l: [u8; 4], qs: [u8; 128]`: per 32 values, 16 bytes of codes as
+/// [`iq4_nl`]'s and a 6-bit scale, 32 above its own, of a nibble of `scales_l` under two bits of
+/// `scales_h`.
+fn iq4_xs(block: &[u8; 136], out: &mut [f32; 256]) {
+    let d = f16_at(block, 0);
+    let tops = u16_at(block, 2);
+    let parts = out.as_chunks_mut::<32>().0.iter_mut();
+    let codes = block[8..].as_chunks::<16>().0;
+    for (ib, (values, codes)) in parts.zip(codes).enumerate() {
+        let nibble = block[4 + ib / 2] >> (4 * (ib % 2)) & 0xF;
+        let [top, _] = (tops >> (2 * ib) & 3).to_le_bytes();
+        let scale = d * f32::from((nibble | top << 4).cast_signed() - 32);
+        let (low, high) = values.split_at_mut(16);
+        for ((low, high), &q) in low.iter_mut().zip(high).zip(codes) {
+            *low = scale * f32::from(KVALUES_IQ4NL[usize::from(q & 0xF)]);
+            *high = scale * f32::from(KVALUES_IQ4NL[usize::from(q >> 4)]);
+        }
     }
 }
 
