@@ -378,6 +378,7 @@ impl Opened {
         let settings = Settings {
             profile: self.profile.as_ref(),
             ram: self.asked.expert_ram,
+            most: self.asked.memory_limit,
             bonus: self.asked.expert_bonus,
             ..Settings::default()
         };

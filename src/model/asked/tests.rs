@@ -12,6 +12,7 @@ pub fn nothing() -> Asked {
         expert_profile: None,
         learned_profile: None,
         expert_ram: None,
+        memory_limit: None,
         expert_bonus: None,
         drafts: None,
         slots: Slots(NonZeroUsize::MIN),

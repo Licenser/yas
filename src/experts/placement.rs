@@ -94,8 +94,33 @@ pub(super) fn tell_less(seats: &[Seat], given: Bytes, most: Option<Bytes>) {
     let more = moves && seats.iter().any(|seat| !seat.memory);
     if let Some(most) = most.filter(|most| more && given < *most) {
         let [given, most] = [given, most].map(|bytes| bytes.0 >> 20);
-        tracing::warn!("--expert-ram is {given} MiB, not {most}, to leave as much memory free");
+        tracing::warn!("--expert-ram is {given} MiB, not {most}, all that memory has room for");
     }
+}
+
+/// The [`seats`] with which memory holds at most `most` bytes, `in_memory` among them, and what is left
+/// of `ram` for that: the cards' experts in memory make up for what would be too much.
+pub(super) fn seats_within(
+    order: &[Owner],
+    sizes: impl Fn(Owner) -> [Bytes; 3],
+    rooms: &[Room],
+    in_memory: Bytes,
+    ram: Bytes,
+    most: Option<Bytes>,
+) -> (Vec<Seat>, Bytes) {
+    let seated = seats(order, &sizes, rooms, in_memory, ram);
+    let (mut held, mut twice) = (in_memory.0, 0);
+    for (&expert, seat) in order.iter().zip(&seated).filter(|(_, seat)| seat.memory) {
+        let bytes: usize = sizes(expert).iter().map(|size| size.0).sum();
+        held += bytes;
+        twice += if seat.card.is_some() { bytes } else { 0 };
+    }
+    let over = most.map_or(0, |most| held.saturating_sub(most.0));
+    if over == 0 {
+        return (seated, ram);
+    }
+    let ram = Bytes(twice.saturating_sub(over));
+    (seats(order, sizes, rooms, in_memory, ram), ram)
 }
 
 /// The seats of the experts of `order`, the hottest first, whose matrices are of `sizes`: each on the

@@ -1,4 +1,4 @@
-use super::{PASSES, Room, Seat, locked_per_table_byte, making_way, seats};
+use super::{PASSES, Room, Seat, locked_per_table_byte, making_way, seats, seats_within};
 use crate::experts::limits::MOST_ARRIVING;
 use crate::experts::{ExpertId, Owner};
 use crate::gpu::{Bytes, Slot};
@@ -132,6 +132,36 @@ proptest! {
         prop_assert_eq!(given(None), wanted);
         let left = free.saturating_sub(all.saturating_sub(held));
         prop_assert_eq!(given(Some(Bytes(free))), wanted.min(left / 2));
+    }
+}
+
+proptest! {
+    /// Memory holds no more than it may, wherever what no card has room for leaves it that much: of the
+    /// cards' experts as many fewer as it takes, and as many as were asked for where they fit.
+    #[test]
+    fn experts_of_the_cards_leave_memory_first(
+        experts in 0_usize..40,
+        rooms in vec(0_usize..60, 0..4),
+        ram in 0_usize..60,
+        dense in 0_usize..20,
+        most in 0_usize..160,
+    ) {
+        let order: Vec<Owner> = (0..experts).map(|id| (0, ExpertId(id))).collect();
+        let rooms: Vec<Room> = (rooms.iter())
+            .map(|&room| Room { bytes: Bytes::mib(room), lent: Bytes(0) })
+            .collect();
+        let within = |ram, most| {
+            seats_within(&order, |_| mib(1), &rooms, Bytes::mib(dense), Bytes::mib(ram), most)
+        };
+        let holds = |seats: &[Seat]| dense + 3 * seats.iter().filter(|seat| seat.memory).count();
+        let (asked, given) = within(ram, None);
+        prop_assert_eq!(given, Bytes::mib(ram));
+        let alone = holds(&within(0, None).0);
+        let (seats, given) = within(ram, Some(Bytes::mib(most)));
+        prop_assert!(holds(&seats) <= most.max(alone));
+        if holds(&asked) <= most {
+            prop_assert_eq!((seats, given), (asked, Bytes::mib(ram)));
+        }
     }
 }
 

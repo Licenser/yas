@@ -135,6 +135,11 @@ pub struct ModelOptions {
     /// memory; 0 keeps them in place. As much as a few passes' trades need, unless set.
     #[arg(long, env = "YAS_EXPERT_RAM")]
     expert_ram: Option<Gibibytes>,
+
+    /// The most host memory, in GiB, that the weights kept there take, those of `--expert-ram` among
+    /// them; a model that needs more does not load. As much as is free, unless set.
+    #[arg(long, env = "YAS_MEMORY_LIMIT")]
+    memory_limit: Option<Gibibytes>,
 }
 
 /// Conversations the GPU keeps at once unless told otherwise.
@@ -193,6 +198,7 @@ impl ModelOptions {
             expert_profile: self.expert_profile.clone(),
             learned_profile: self.learned_profile.clone(),
             expert_ram: self.expert_ram.map(|ram| ram.0),
+            memory_limit: self.memory_limit.map(|ram| ram.0),
             expert_bonus: self.expert_bonus,
             drafts: from.map(|from| Drafts {
                 from,
