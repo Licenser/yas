@@ -7,6 +7,22 @@ use super::{
 use crate::kernels::turing::{matrix, qwen4};
 use crate::quant::WeightType;
 
+/// Bytes of shared memory a block of the [`Grouped::Whole`] kernels takes, the kernels'
+/// `WHOLE_SHARED`.
+const WHOLE_SHARED: u32 = 32 << 10;
+
+/// [`Grouped::Whole`] of `$kind`.
+macro_rules! whole {
+    ($kind:ident) => {
+        pastey::paste! {
+            Grouped::Whole {
+                kernel: matrix::[<INT8_WHOLE_ $kind>],
+                shared: WHOLE_SHARED,
+            }
+        }
+    };
+}
+
 /// The product of `$kind`, whose rows spread one to a warp for a few tokens.
 macro_rules! by_row {
     ($kind:ident) => {
@@ -30,9 +46,9 @@ impl Backend for Turing {
             WeightType::F32 => floats!(matrix, F32),
             WeightType::F16 => floats!(matrix, F16),
             WeightType::BF16 => floats!(matrix, BF16),
-            WeightType::IQ2_XXS => few_bit!(matrix, IQ2_XXS, Grouped::Tiles, WHOLE),
-            WeightType::IQ2_XS => few_bit!(matrix, IQ2_XS, Grouped::Tiles, WHOLE),
-            WeightType::IQ1_M => few_bit!(matrix, IQ1_M, Grouped::Tiles, WHOLE),
+            WeightType::IQ2_XXS => few_bit!(matrix, IQ2_XXS, whole!(IQ2_XXS), WHOLE),
+            WeightType::IQ2_XS => few_bit!(matrix, IQ2_XS, whole!(IQ2_XS), WHOLE),
+            WeightType::IQ1_M => few_bit!(matrix, IQ1_M, whole!(IQ1_M), WHOLE),
             WeightType::Q2_K => by_row!(Q2_K),
             WeightType::Q3_K => by_row!(Q3_K),
             WeightType::Q4_K => by_row!(Q4_K),

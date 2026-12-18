@@ -2624,8 +2624,12 @@ __device__ __forceinline__ void half_gemm_block(const __half* w, const __half* x
 // Int8 products of whole IQ blocks on the tensor cores: a row's sums of each 32 columns stay in int32 with the
 // sub-blocks' integer scales, take the token's scale once in float, and the block's scale once a stage.
 
-// Rows and tokens of a block of the whole-block kernels, the columns of a stage, and its shared memory in bytes.
-constexpr int WHOLE_ROWS = 128, WHOLE_TOKENS = 64, WHOLE_COLS = 128, WHOLE_SHARED = 48 * 1024;
+// Rows and tokens of a block of the whole-block kernels, and the columns of a stage.
+constexpr int WHOLE_ROWS = 128, WHOLE_TOKENS = 64, WHOLE_COLS = 128;
+
+// Bytes of shared memory a block of the whole-block kernels takes, half of what a multiprocessor of `Arch` gives.
+template <Architecture Arch>
+constexpr int WHOLE_SHARED = Arch::STAGES * 16 * 1024;
 
 // The magnitudes 8, 25 and 43 of the IQ2 grids as bytes 0 to 2, negated as bytes 4 to 6, for `__byte_perm`.
 constexpr uint32_t IQ2_POSITIVE = 0x002B1908u, IQ2_NEGATIVE = 0x00D5E7F8u;
@@ -2777,7 +2781,7 @@ struct Iq1MWhole {
 // Block (`WHOLE_ROWS` rows, `WHOLE_TOKENS` tokens) of 8 warps, a warp to 16 rows and every token, two blocks to a
 // multiprocessor: the products of the rows with the tokens' int8 rows in `x`, rows `x_rows` names when given. Each
 // stage copies 128 columns of the tokens, their scales and the rows' blocks into shared memory while the warps
-// multiply the stage before: each thread decodes its rows' levels straight into fragments.
+// multiply the stage before, or the other block where copies wait: each thread decodes its rows straight into fragments.
 template <Architecture Arch, typename Whole>
 __device__ __forceinline__ void whole_products(const uint8_t* w, const uint8_t* x, const unsigned* x_rows, float* out,
                                                int rows, int cols, int first_token, int count) {
@@ -2785,9 +2789,11 @@ __device__ __forceinline__ void whole_products(const uint8_t* w, const uint8_t* 
     constexpr int SLOT = 16 * Whole::SEGMENTS;
     constexpr int TOKEN_BYTES = WHOLE_TOKENS * WHOLE_COLS, SCALE_BYTES = WHOLE_TOKENS * 16;
     constexpr int STAGE = TOKEN_BYTES + SCALE_BYTES + WHOLE_ROWS * SLOT;
-    static_assert(2 * STAGE + 4 * (Whole::ENTRIES + Whole::SIGNS) <= WHOLE_SHARED, "the stages and tables fit");
+    // The stages in shared memory: the one the warps multiply, and the next where its copies run beside them.
+    constexpr int RING = Arch::STAGES - 1;
+    static_assert(RING * STAGE + 4 * (Whole::ENTRIES + Whole::SIGNS) <= WHOLE_SHARED<Arch>, "the stages and tables fit");
     extern __shared__ __align__(16) uint8_t shared[];
-    uint32_t* codes = reinterpret_cast<uint32_t*>(shared + 2 * STAGE);
+    uint32_t* codes = reinterpret_cast<uint32_t*>(shared + RING * STAGE);
     uint32_t* signs = codes + Whole::ENTRIES;
     const int first_row = blockIdx.x * WHOLE_ROWS, steps = cols / WHOLE_COLS;
     const size_t token_bytes = int8_row_bytes(cols), row_bytes = static_cast<size_t>(cols / 256) * Whole::BYTES;
@@ -2817,7 +2823,7 @@ __device__ __forceinline__ void whole_products(const uint8_t* w, const uint8_t* 
         segment[k] = i % Whole::SEGMENTS;
     }
     const auto stage = [&](int step) {
-        uint8_t* at = shared + (step % 2) * STAGE;
+        uint8_t* at = shared + (step % RING) * STAGE;
 #pragma unroll
         for (int k = 0; k < TOKEN_COPIES; ++k) {
             const int r = r0 + 32 * k;
@@ -2859,10 +2865,10 @@ __device__ __forceinline__ void whole_products(const uint8_t* w, const uint8_t* 
     for (int step = 0; step < steps; ++step) {
         Arch::copies_landed();
         __syncthreads();
-        if (step + 1 < steps) {
+        if (RING > 1 && step + 1 < steps) {
             stage(step + 1);
         }
-        const uint8_t* tokens = shared + (step % 2) * STAGE;
+        const uint8_t* tokens = shared + (step % RING) * STAGE;
         const float* scales = reinterpret_cast<const float*>(tokens + TOKEN_BYTES);
         const uint8_t* weights = tokens + TOKEN_BYTES + SCALE_BYTES;
         // Fragments of rows g and g + 8 of the warp's: a[j] = {low g, low g + 8, high g, high g + 8} of group j.
@@ -2944,6 +2950,10 @@ __device__ __forceinline__ void whole_products(const uint8_t* w, const uint8_t* 
                     acc[2 * p + q][e] = fmaf(sums[q][e], scale[e / 2], acc[2 * p + q][e]);
                 }
             }
+        }
+        if (RING == 1 && step + 1 < steps) {
+            __syncthreads();
+            stage(step + 1);
         }
     }
 #pragma unroll

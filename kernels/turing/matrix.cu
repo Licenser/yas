@@ -25,3 +25,7 @@ INT8_PRODUCTS(Turing, q4_1, Q4_1Levels)
 INT8_PRODUCTS(Turing, q5_0, Q5_0Levels)
 INT8_PRODUCTS(Turing, q5_1, Q5_1Levels)
 INT8_PRODUCTS(Turing, q2_0, Q2_0Levels)
+
+INT8_WHOLE(Turing, iq2_xxs, Iq2XxsWhole)
+INT8_WHOLE(Turing, iq2_xs, Iq2XsWhole)
+INT8_WHOLE(Turing, iq1_m, Iq1MWhole)

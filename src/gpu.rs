@@ -127,10 +127,6 @@ const TILED_FROM: usize = 512;
 /// Most tokens the few-token int8 kernels multiply, the kernels' `FEW_TOKENS`.
 const FEW_TOKENS: usize = 8;
 
-/// Bytes of shared memory a block of the [`Grouped::Whole`] kernels takes, the kernels'
-/// `WHOLE_SHARED`: its ring of stages and its tables of levels.
-const WHOLE_SHARED: u32 = 48 * 1024;
-
 /// Tokens a block of the [`Grouped::Whole`] kernels multiplies, the kernels' `WHOLE_TOKENS`: two
 /// blocks to a multiprocessor hide each other's decoding.
 const WHOLE_TOKENS: usize = 64;
@@ -1246,7 +1242,10 @@ fn load_levels(levels: &Levels, loader: &Loader, spread: u32) -> Result<Levels<K
             Many::Tiles => Many::Tiles,
         },
         grouped: match levels.grouped {
-            Grouped::Whole(whole) => Grouped::Whole(sharing(whole, WHOLE_SHARED)?),
+            Grouped::Whole { kernel, shared } => Grouped::Whole {
+                kernel: sharing(kernel, shared)?,
+                shared,
+            },
             Grouped::Halves {
                 narrow,
                 wide,
@@ -1576,12 +1575,12 @@ impl Gpu {
                 .levels_of(kind)
                 .expect("an int8 kernel for each expert");
             match &levels.grouped {
-                Grouped::Whole(whole) => GroupedKernels {
-                    kernels: [whole; 2],
+                Grouped::Whole { kernel, shared } => GroupedKernels {
+                    kernels: [kernel; 2],
                     wide: WHOLE_TOKENS,
                     rows: INT8_ROWS,
                     threads: INT8_THREADS,
-                    shared: WHOLE_SHARED,
+                    shared: *shared,
                 },
                 Grouped::Halves { .. } | Grouped::Tiles => {
                     let int8 = &levels.int8;

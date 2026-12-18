@@ -1,6 +1,5 @@
 use super::{FEW, Launch, MOST, Piece, Sums, launches};
 use crate::gguf::GgmlType;
-use crate::gpu::tests::gpu_in_whole_blocks;
 use crate::gpu::{Form, Gpu, GpuMatrix, each_architecture, gpu_of, spreading};
 use crate::matrix::Matrix;
 use crate::quant::WeightType;
@@ -176,8 +175,8 @@ proptest! {
         }
     }
 
-    /// Matrices that spread together give a few tokens on each architecture that spreads them the
-    /// floats that the grouped kernels give them among more.
+    /// Matrices that spread together give a few tokens the floats that the GPU's grouped kernels give
+    /// them among more.
     #[test]
     fn grouped_sums_are_the_grouped_kernels(
         architecture in spreading(&GROUPED),
@@ -189,11 +188,11 @@ proptest! {
         let Some(architecture) = architecture else { return Ok(()) };
         let gpu = gpu_of(architecture);
         let (kinds, picks): (Vec<_>, Vec<_>) = each.into_iter().unzip();
-        let of = |gpu, picks: &[usize]| {
+        let of = |picks: &[usize]| {
             grouped((gpu, Sums::Grouped), &kinds, (rows, cols), picks, FEW + 1, seed)
         };
-        let many = of(gpu_in_whole_blocks(), &vec![FEW + 1; picks.len()]);
-        for (few, many) in of(gpu, &picks).iter().zip(&many) {
+        let many = of(&vec![FEW + 1; picks.len()]);
+        for (few, many) in of(&picks).iter().zip(&many) {
             prop_assert_eq!(few, &many[..few.len()]);
         }
     }

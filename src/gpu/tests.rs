@@ -53,19 +53,6 @@ pub(super) unsafe fn copied_within(
     arriving.matrices(memory)
 }
 
-/// The roomiest of [`each_architecture`] that multiplies the IQ types' whole blocks at a time.
-pub(super) fn gpu_in_whole_blocks() -> &'static Gpu {
-    each_architecture()
-        .iter()
-        .find(|gpu| {
-            matches!(
-                gpu.levels_of(WeightType::IQ2_XXS).unwrap().grouped,
-                Grouped::Whole(_)
-            )
-        })
-        .unwrap()
-}
-
 /// `x`'s tokens as the GPU's int8 products take them: each 32 values scaled so that the largest
 /// magnitude is 127, and rounded to the nearest level, ties to even.
 fn rounded_to_int8(x: &[f32]) -> Vec<f32> {
@@ -1251,7 +1238,7 @@ fn grouped_products_are_each_matrixs_own(gpu: &Gpu, rng: &mut StdRng) {
         let span = &x[first * cols..(first + count) * cols];
         let levels = gpu.levels_of(matrix.kind());
         if let Some(Levels {
-            grouped: Grouped::Whole(_),
+            grouped: Grouped::Whole { .. },
             ..
         }) = levels
         {

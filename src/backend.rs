@@ -404,8 +404,9 @@ pub(crate) enum Many<K = Entry> {
     expect(dead_code, reason = "CUDA's architectures run the other forms")
 )]
 pub(crate) enum Grouped<K = Entry> {
-    /// In int8, a whole block of the matrix at a time.
-    Whole(K),
+    /// In int8, a whole block of the matrix at a time, each block of the kernel with `shared` bytes
+    /// of shared memory.
+    Whole { kernel: K, shared: u32 },
     /// In f16, in tiles of 32 tokens and of 128.
     Halves {
         narrow: K,

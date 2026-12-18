@@ -99,7 +99,7 @@ impl Levels<Kernel> {
         let (kernel, ones, tables, most_tokens, at_once) = match (sums, &self.few) {
             (Sums::Halves, _) => match &self.grouped {
                 Grouped::Halves { few, tables, .. } => (few, few, *tables, MOST, 16),
-                Grouped::Whole(_) | Grouped::Tiles => return None,
+                Grouped::Whole { .. } | Grouped::Tiles => return None,
             },
             (Sums::Single, Few::Row(row) | Few::RowAndTiles { row, .. }) => (row, row, 0, MOST, 1),
             (
