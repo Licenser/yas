@@ -2,6 +2,8 @@
 //! in-order queues, events, programs and kernels, and device memory by its address, in Intel's
 //! unified shared memory where the device has it, else in shared virtual memory.
 
+pub(super) mod cards;
+pub(super) mod handles;
 mod heap;
 #[cfg(test)]
 mod tests;

@@ -41,7 +41,7 @@ use crate::probes;
 use crate::quant::WeightType;
 use crate::threads::crew;
 use half::f16;
-use opencl as cl;
+use opencl::cards::{self, Card};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::CStr;
@@ -50,7 +50,7 @@ use std::mem::{self, ManuallyDrop};
 use std::num::ParseIntError;
 use std::ops::{Deref, DerefMut, Range};
 use std::str::FromStr;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use std::{fmt, ptr, slice};
 
@@ -75,21 +75,6 @@ pub(crate) enum Architecture {
 }
 
 impl Architecture {
-    /// The architecture whose kernels the OpenCL device `device` runs, by what it reports: Xe2's
-    /// where it has Intel's matrix engine with subgroups of 16, else the portable ones.
-    ///
-    /// # Errors
-    ///
-    /// [`GpuError::Device`] when it has no subgroups of 32.
-    fn of_opencl(device: &cl::Device) -> Result<Self, GpuError> {
-        if !device.has("cl_intel_subgroups") || !device.subgroup_sizes.contains(&32) {
-            return Err(GpuError::Device(device.name.clone()));
-        }
-        let xe2 = device.has("cl_intel_subgroup_matrix_multiply_accumulate")
-            && device.subgroup_sizes.contains(&16);
-        Ok(if xe2 { Self::Xe2 } else { Self::OpenCl })
-    }
-
     /// What its GPUs run for every operation.
     fn backend(self) -> &'static dyn Backend {
         match self {
@@ -99,31 +84,6 @@ impl Architecture {
             Self::Blackwell => &Blackwell,
             Self::OpenCl => &OpenCl,
             Self::Xe2 => &Xe2,
-        }
-    }
-
-    /// The compiler's options for the kernels on the device of `context`: the newest OpenCL C
-    /// the device takes, and on Intel's the large register file for the kernels that need it.
-    fn opencl_options(context: &cl::Context) -> String {
-        let device = context.device();
-        let version = if device.takes_opencl_c_2() {
-            "CL3.0"
-        } else {
-            "CL1.2"
-        };
-        let options = format!("-cl-std={version} -cl-fp32-correctly-rounded-divide-sqrt");
-        if !device.has("cl_intel_subgroups") {
-            return options;
-        }
-        // Kernels that would spill take twice the registers, at half the threads; the rest keep
-        // the threads.
-        let large = format!("{options} -cl-intel-enable-auto-large-GRF-mode");
-        match cl::Program::build(context, "__kernel void probe(void) {}", &large) {
-            Ok(_) => large,
-            Err(error) => {
-                tracing::warn!(%error, "the device's compiler keeps the small register file");
-                options
-            }
         }
     }
 }
@@ -257,7 +217,7 @@ pub enum GpuError {
     #[error("the GPU has no kernel for {0}")]
     Shape(String),
     #[error(transparent)]
-    OpenCl(#[from] cl::ClError),
+    OpenCl(#[from] opencl::ClError),
     #[error("yas has no kernels for the OpenCL device {0}: it runs on Intel's GPUs")]
     Device(String),
     #[error("{0} runs on GPUs that CUDA runs")]
@@ -349,11 +309,7 @@ pub struct Gpu {
 /// The API that runs a GPU, with what only it has.
 enum Api {
     Cuda(cuda::Device),
-    OpenCl {
-        context: Arc<cl::Context>,
-        /// Whether its queues wait for each other's work on the memory they share.
-        tracking: Arc<cl::Tracking>,
-    },
+    OpenCl(Card),
 }
 
 /// A GPU as its API opens it, before its kernels are loaded.
@@ -1238,53 +1194,6 @@ fn load_levels(levels: &Levels, loader: &Loader, spread: u32) -> Result<Levels<K
     })
 }
 
-/// The devices yas runs through OpenCL, each with the architecture of its kernels where it has
-/// one: those CUDA does not run. In tests a device of Xe2 counts once for each OpenCL architecture,
-/// so both kernel variants are tested; so does NVIDIA's with [`OPENCL_ON_NVIDIA`] set, Xe2's matrix
-/// engine on half warps, as its driver crashes in one of about twelve runs of all the tests.
-fn opencl_devices() -> Result<Vec<(cl::Device, Option<Architecture>)>, GpuError> {
-    let nvidia = cfg!(test) && std::env::var_os(OPENCL_ON_NVIDIA).is_some();
-    if !nvidia && !has_other_cards() {
-        return Ok(Vec::new());
-    }
-    let devices = match cl::devices() {
-        Err(cl::ClError::Missing(_)) => return Ok(Vec::new()),
-        devices => devices?,
-    };
-    let both = [Some(Architecture::OpenCl), Some(Architecture::Xe2)];
-    Ok((devices.into_iter())
-        .flat_map(|device| {
-            let architectures = match (device.is_nvidia(), Architecture::of_opencl(&device)) {
-                (true, _) if nvidia => both.to_vec(),
-                // Its memory is the host's, where the CPU runs what lies there itself.
-                _ if device.integrated => Vec::new(),
-                (true, _) => Vec::new(),
-                (false, Ok(Architecture::Xe2)) if cfg!(test) => both.to_vec(),
-                (false, architecture) => vec![architecture.ok()],
-            };
-            (architectures.into_iter()).map(move |architecture| (device.clone(), architecture))
-        })
-        .collect())
-}
-
-/// The variable that has the tests run NVIDIA's cards through OpenCL too.
-const OPENCL_ON_NVIDIA: &str = "YAS_TEST_OPENCL_ON_NVIDIA";
-
-/// Whether the machine has a graphics card of another maker than NVIDIA, whose cards CUDA runs:
-/// starting OpenCL takes NVIDIA's driver about a fifth of a second.
-fn has_other_cards() -> bool {
-    static OTHER: OnceLock<bool> = OnceLock::new();
-    *OTHER.get_or_init(|| {
-        let Ok(devices) = std::fs::read_dir("/sys/bus/pci/devices") else {
-            return true;
-        };
-        devices.flatten().any(|device| {
-            let read = |name| std::fs::read_to_string(device.path().join(name)).unwrap_or_default();
-            read("class").starts_with("0x03") && read("vendor").trim() != "0x10de"
-        })
-    })
-}
-
 /// Whether the GPU `ordinal` is a card that the tests run with an architecture yas runs it with
 /// nowhere else: NVIDIA's through OpenCL, Intel's of Xe2 with the portable kernels.
 #[cfg(test)]
@@ -1292,30 +1201,9 @@ fn stands_in(ordinal: Ordinal) -> Result<bool, GpuError> {
     let Some(at) = ordinal.0.checked_sub(cuda::count()?) else {
         return Ok(false);
     };
-    let devices = opencl_devices()?;
+    let devices = cards::listed()?;
     let (device, architecture) = devices.get(at).ok_or(GpuError::NoDevice)?;
     Ok(device.is_nvidia() || Architecture::of_opencl(device).ok() != *architecture)
-}
-
-/// Opens the OpenCL device `device` for the kernels of `architecture`.
-fn open_opencl(device: &cl::Device, architecture: Architecture) -> Result<Opened, GpuError> {
-    let (context, tracking) = (cl::Context::of(device)?, cl::Tracking::on());
-    // Each queue times its work, as the events that time it are markers in it.
-    let queue = || -> Result<Queue, GpuError> {
-        Ok(Queue::of_opencl(cl::Queue::new(&context, &tracking, true)?))
-    };
-    let (stream, copies, allocating) = (queue()?, queue()?, queue()?);
-    let options = Architecture::opencl_options(&context);
-    Ok(Opened {
-        architecture,
-        stream,
-        copies,
-        allocating,
-        kernels: Loader::of_opencl(Arc::clone(&context), options),
-        shared: u32::try_from(device.local_memory).unwrap_or(u32::MAX),
-        multiprocessors: device.compute_units,
-        api: Api::OpenCl { context, tracking },
-    })
 }
 
 /// Each GPU of the machine as yas numbers them, with its memory and architecture where yas has
@@ -1325,7 +1213,7 @@ fn listed() -> Result<Vec<(Ordinal, usize, Option<Architecture>)>, GpuError> {
         .map(|(ordinal, (memory, architecture))| (Ordinal(ordinal), memory, architecture))
         .collect();
     let cuda = gpus.len();
-    for (index, (device, architecture)) in opencl_devices()?.into_iter().enumerate() {
+    for (index, (device, architecture)) in cards::listed()?.into_iter().enumerate() {
         let memory = usize::try_from(device.memory).unwrap_or(usize::MAX);
         gpus.push((Ordinal(cuda + index), memory, architecture));
     }
@@ -1345,10 +1233,10 @@ impl Gpu {
         if ordinal.0 < cuda {
             return Self::of(ordinal, cuda::open(ordinal)?);
         }
-        let devices = opencl_devices()?;
+        let devices = cards::listed()?;
         let (device, architecture) = devices.get(ordinal.0 - cuda).ok_or(GpuError::NoDevice)?;
         let architecture = architecture.ok_or_else(|| GpuError::Device(device.name.clone()))?;
-        Self::of(ordinal, open_opencl(device, architecture)?)
+        Self::of(ordinal, cards::open(device, architecture)?)
     }
 
     /// The GPU `opened`, which yas numbers `ordinal`, with its kernels loaded.
@@ -2448,7 +2336,7 @@ impl Gpu {
     pub fn available(&self) -> Result<Bytes, GpuError> {
         let held = match &self.api {
             Api::Cuda(device) => device.unused()?,
-            Api::OpenCl { context, .. } => context.unused(),
+            Api::OpenCl(card) => card.unused(),
         };
         Ok(Bytes(self.free()?.0 + held))
     }
@@ -2475,11 +2363,7 @@ impl Gpu {
     pub fn memory(&self) -> Result<Memory, GpuError> {
         let (free, total) = match &self.api {
             Api::Cuda(device) => device.memory()?,
-            Api::OpenCl { context, .. } => {
-                // OpenCL tells no free memory: what the process has not taken of it is free.
-                let total = usize::try_from(context.device().memory).unwrap_or(usize::MAX);
-                (total.saturating_sub(context.allocated()), total)
-            }
+            Api::OpenCl(card) => card.memory(),
         };
         Ok(Memory {
             free: Bytes(free),
@@ -2501,7 +2385,7 @@ impl Gpu {
     pub fn name(&self) -> Result<String, GpuError> {
         match &self.api {
             Api::Cuda(device) => Ok(device.name()?),
-            Api::OpenCl { context, .. } => Ok(context.device().name.clone()),
+            Api::OpenCl(card) => Ok(card.name()),
         }
     }
 
@@ -2665,7 +2549,7 @@ impl Gpu {
     fn synced(&self) -> bool {
         match &self.api {
             Api::Cuda(device) => device.syncs(),
-            Api::OpenCl { tracking, .. } => tracking.is_on(),
+            Api::OpenCl(card) => card.tracks(),
         }
     }
 
@@ -2891,7 +2775,7 @@ impl Gpu {
         };
         let at = match &self.api {
             Api::Cuda(device) => device.lasting_memory(stream.cuda(), bytes)?,
-            Api::OpenCl { context, .. } => context.alloc(bytes)?,
+            Api::OpenCl(card) => card.alloc(bytes)?,
         };
         if capturing {
             stream.synchronize()?;
@@ -3385,7 +3269,7 @@ impl Gpu {
     pub fn tracks(&self) -> bool {
         match &self.api {
             Api::Cuda(device) => device.tracks(),
-            Api::OpenCl { tracking, .. } => tracking.is_on(),
+            Api::OpenCl(card) => card.tracks(),
         }
     }
 
@@ -3398,9 +3282,7 @@ impl Gpu {
         match &self.api {
             // SAFETY: as the caller ensures.
             Api::Cuda(device) => unsafe { device.set_tracking(tracking) },
-            Api::OpenCl {
-                tracking: queues, ..
-            } => queues.set(tracking),
+            Api::OpenCl(card) => card.set_tracking(tracking),
         }
     }
 
@@ -3481,7 +3363,7 @@ impl Gpu {
         // OpenCL's copies take any memory of the process.
         let registered = match &self.api {
             Api::Cuda(device) => Some(device.lock(bytes)?),
-            Api::OpenCl { .. } => None,
+            Api::OpenCl(_) => None,
         };
         Ok(Locked { registered })
     }
@@ -3491,7 +3373,7 @@ impl Gpu {
     pub fn is_locked(&self, bytes: &[u8]) -> bool {
         match &self.api {
             Api::Cuda(device) => device.is_locked(bytes),
-            Api::OpenCl { .. } => true,
+            Api::OpenCl(_) => true,
         }
     }
 

@@ -2,170 +2,94 @@
 //! runs the GPU, each a variant for that API.
 
 use super::graph::After;
-use super::opencl as cl;
+use super::opencl::{self as cl, handles as opencl};
 use super::{DeviceRepr, GpuError, ValidAsZeroBits, cuda};
-use std::alloc::{self, Layout};
-use std::ffi::c_void;
-use std::marker::PhantomData;
-use std::mem::ManuallyDrop;
-use std::ops::{Bound, RangeBounds};
-use std::ptr::{self, NonNull};
-use std::slice;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::fmt;
+use std::ops::RangeBounds;
+use std::sync::Arc;
+
+/// Declares what the handle `$name` holds: a variant for each API, with the API's type of that
+/// name, which converts into the handle.
+macro_rules! held {
+    ($(#[$meta:meta])* $of:ident: $name:ident $(<$($of_what:tt),+>)?) => {
+        $(#[$meta])*
+        enum $of $(<$($of_what),+>)? {
+            Cuda(cuda::$name $(<$($of_what),+>)?),
+            OpenCl(opencl::$name $(<$($of_what),+>)?),
+        }
+
+        impl $(<$($of_what),+>)? From<cuda::$name $(<$($of_what),+>)?>
+            for $name $(<$($of_what),+>)?
+        {
+            fn from(held: cuda::$name $(<$($of_what),+>)?) -> Self {
+                Self($of::Cuda(held))
+            }
+        }
+
+        impl $(<$($of_what),+>)? From<opencl::$name $(<$($of_what),+>)?>
+            for $name $(<$($of_what),+>)?
+        {
+            fn from(held: opencl::$name $(<$($of_what),+>)?) -> Self {
+                Self($of::OpenCl(held))
+            }
+        }
+    };
+}
+
+/// Runs what the API of the handles does: the same expression for each API, with what it holds of
+/// each handle, or an expression for each.
+macro_rules! on_api {
+    ($of:ident($held:ident) = $handle:expr => $does:expr) => {
+        match $handle {
+            $of::Cuda($held) => $does,
+            $of::OpenCl($held) => $does,
+        }
+    };
+    ($($of:ident($held:ident) = $handle:expr),+ => $does:expr) => {
+        match ($($handle),+) {
+            ($($of::Cuda($held)),+) => $does,
+            ($($of::OpenCl($held)),+) => $does,
+            _ => unreachable!("the handles of one GPU are of one API"),
+        }
+    };
+    ($of:ident = $handle:expr =>
+        Cuda($cuda:pat) $on_cuda:block
+        OpenCl($opencl:pat) $on_opencl:block
+    ) => {
+        match $handle {
+            $of::Cuda($cuda) => $on_cuda,
+            $of::OpenCl($opencl) => $on_opencl,
+        }
+    };
+}
 
 /// Values in a GPU's memory, freed when dropped.
 #[derive(Debug)]
 pub struct Slice<T>(SliceOf<T>);
 
-#[derive(Debug)]
-enum SliceOf<T> {
-    Cuda(cuda::Slice<T>),
-    OpenCl(ClSlice<T>),
-}
-
-/// Memory of an OpenCL device, freed once its queue is past the work queued before the drop.
-#[derive(Debug)]
-struct ClSlice<T> {
-    at: u64,
-    len: usize,
-    queue: Arc<cl::Queue>,
-    values: PhantomData<T>,
-}
-
-impl<T> Drop for ClSlice<T> {
-    fn drop(&mut self) {
-        let done = if let Ok(done) = self.queue.record() {
-            vec![done]
-        } else {
-            self.queue.synchronize().ok();
-            Vec::new()
-        };
-        (self.queue.context()).free(self.at, self.len * size_of::<T>(), done);
-    }
-}
-
-/// The start and end of `range` within `len` values.
-///
-/// # Panics
-///
-/// When the range reaches past them.
-fn bounds(range: &impl RangeBounds<usize>, len: usize) -> (usize, usize) {
-    let start = match range.start_bound() {
-        Bound::Included(&at) => at,
-        Bound::Excluded(&at) => at + 1,
-        Bound::Unbounded => 0,
-    };
-    let end = match range.end_bound() {
-        Bound::Included(&at) => at + 1,
-        Bound::Excluded(&at) => at,
-        Bound::Unbounded => len,
-    };
-    assert!(start <= end && end <= len, "{start}..{end} of {len} values");
-    (start, end)
-}
-
-/// The address `offset` values of `T` past `at`.
-fn past<T>(at: u64, offset: usize) -> u64 {
-    at + (offset * size_of::<T>()) as u64
-}
-
-/// The address `at` as a pointer, for OpenCL's copies.
-fn pointer(at: u64) -> *mut c_void {
-    ptr::with_exposed_provenance_mut(usize::try_from(at).unwrap_or(0))
-}
-
-/// Makes `user`'s work from now on wait for `owner`'s so far, where the context tracks the use of
-/// memory and they differ; gives `owner` back where it waited.
-fn wait_for_owner<'a>(owner: &'a cl::Queue, user: &cl::Queue) -> Option<&'a cl::Queue> {
-    if ptr::eq(owner, user) || !owner.tracks() {
-        return None;
-    }
-    let reached = owner
-        .record()
-        .expect("a marker in the queue that owns the memory");
-    user.wait(&[&reached])
-        .expect("a wait in the queue that uses the memory");
-    Some(owner)
-}
-
-/// Makes `owner`'s work from now on wait for `user`'s so far.
-fn hand_back(owner: &cl::Queue, user: &cl::Queue) {
-    let reached = user
-        .record()
-        .expect("a marker in the queue that used the memory");
-    owner
-        .wait(&[&reached])
-        .expect("a wait in the queue that owns the memory");
-}
-
-/// What `work` queues on `user` with memory of `owners`, ordered after their work before and
-/// before their work after.
-fn tracked<R>(owners: &[&cl::Queue], user: &cl::Queue, work: impl FnOnce() -> R) -> R {
-    let waited: Vec<&cl::Queue> = (owners.iter())
-        .filter_map(|owner| wait_for_owner(owner, user))
-        .collect();
-    let done = work();
-    for owner in waited {
-        hand_back(owner, user);
-    }
-    done
-}
+held!(#[derive(Debug)] SliceOf: Slice<T>);
 
 /// A part of a [`Slice`], to read.
 #[derive(Debug)]
 pub struct View<'a, T>(ViewOf<'a, T>);
 
-#[derive(Debug)]
-enum ViewOf<'a, T> {
-    Cuda(cuda::View<'a, T>),
-    OpenCl(ClView<'a, T>),
-}
-
-/// A part of an OpenCL device's memory, to read.
-#[derive(Debug)]
-struct ClView<'a, T> {
-    at: u64,
-    len: usize,
-    queue: &'a Arc<cl::Queue>,
-    values: PhantomData<&'a [T]>,
-}
+held!(#[derive(Debug)] ViewOf: View<'a, T>);
 
 /// A part of a [`Slice`], to write.
 #[derive(Debug)]
 pub struct ViewMut<'a, T>(ViewMutOf<'a, T>);
 
-#[derive(Debug)]
-enum ViewMutOf<'a, T> {
-    Cuda(cuda::ViewMut<'a, T>),
-    OpenCl(ClViewMut<'a, T>),
-}
-
-/// A part of an OpenCL device's memory, to write.
-#[derive(Debug)]
-struct ClViewMut<'a, T> {
-    at: u64,
-    len: usize,
-    queue: &'a Arc<cl::Queue>,
-    values: PhantomData<&'a mut [T]>,
-}
+held!(#[derive(Debug)] ViewMutOf: ViewMut<'a, T>);
 
 /// A queue of a GPU, which runs its work in order.
 #[derive(Clone, Debug)]
 pub struct Queue(QueueOf);
 
-#[derive(Clone, Debug)]
-enum QueueOf {
-    Cuda(cuda::Queue),
-    OpenCl(Arc<cl::Queue>),
-}
+held!(#[derive(Clone, Debug)] QueueOf: Queue);
 
 impl Queue {
     pub(super) fn of_cuda(queue: cuda::Queue) -> Self {
-        Self(QueueOf::Cuda(queue))
-    }
-
-    pub(super) fn of_opencl(queue: Arc<cl::Queue>) -> Self {
-        Self(QueueOf::OpenCl(queue))
+        queue.into()
     }
 
     /// The CUDA queue, of a queue of a CUDA GPU.
@@ -179,18 +103,12 @@ impl Queue {
     /// Whether the driver copies to host memory with threads of the process, which write it as the
     /// process may.
     pub(super) fn writes_as_process(&self) -> bool {
-        match &self.0 {
-            QueueOf::Cuda(_) => false,
-            QueueOf::OpenCl(_) => true,
-        }
+        on_api!(QueueOf = &self.0 => Cuda(_) { false } OpenCl(_) { true })
     }
 
     /// Whether its work can be captured into a graph.
     pub(super) fn captures(&self) -> bool {
-        match &self.0 {
-            QueueOf::Cuda(_) => true,
-            QueueOf::OpenCl(_) => false,
-        }
+        on_api!(QueueOf = &self.0 => Cuda(_) { true } OpenCl(_) { false })
     }
 
     /// The queue, for what only the queues that capture do.
@@ -242,53 +160,34 @@ impl Queue {
 
     /// Whether kernels on the queue reach its page-locked host memory at its address.
     pub(super) fn shares_host(&self) -> bool {
-        match &self.0 {
-            QueueOf::Cuda(_) => true,
-            QueueOf::OpenCl(queue) => queue.context().shares_host(),
-        }
+        on_api!(QueueOf = &self.0 => Cuda(_) { true } OpenCl(queue) { queue.shares_host() })
     }
 
     /// The work-groups of `threads` threads of `function` that the queue's device runs at once,
     /// where its API counts them for the kernel.
     pub(super) fn resident_groups(&self, function: &Function, threads: u32) -> Option<u32> {
-        match (&self.0, &function.0) {
-            (QueueOf::Cuda(_), _) => None,
-            (QueueOf::OpenCl(queue), FunctionOf::OpenCl(kernel)) => {
-                let groups = queue.resident_groups(kernel, threads as usize)?;
-                Some(u32::try_from(groups).unwrap_or(u32::MAX))
+        on_api!(QueueOf = &self.0 =>
+            Cuda(_) { None }
+            OpenCl(queue) {
+                on_api!(FunctionOf = &function.0 =>
+                    Cuda(_) { unreachable!("kernels and queues of one GPU run on one API") }
+                    OpenCl(function) { queue.resident_groups(function, threads) }
+                )
             }
-            (QueueOf::OpenCl(_), FunctionOf::Cuda(_)) => {
-                unreachable!("kernels and queues of one GPU run on one API")
-            }
-        }
+        )
     }
 
     /// Whether `other` is this queue.
     pub(super) fn is(&self, other: &Self) -> bool {
-        match (&self.0, &other.0) {
-            (QueueOf::Cuda(queue), QueueOf::Cuda(other)) => queue.is(other),
-            (QueueOf::OpenCl(queue), QueueOf::OpenCl(other)) => Arc::ptr_eq(queue, other),
-            _ => false,
-        }
+        on_api!(QueueOf = &self.0 =>
+            Cuda(queue) { matches!(&other.0, QueueOf::Cuda(other) if queue.is(other)) }
+            OpenCl(queue) { matches!(&other.0, QueueOf::OpenCl(other) if queue.is(other)) }
+        )
     }
 
     /// Makes the queue's device current on this thread.
     pub(super) fn bind(&self) -> Result<(), GpuError> {
-        match &self.0 {
-            QueueOf::Cuda(queue) => Ok(queue.bind()?),
-            QueueOf::OpenCl(_) => Ok(()),
-        }
-    }
-
-    /// `len` values of OpenCL device memory of the queue.
-    fn opencl_alloc<T>(queue: &Arc<cl::Queue>, len: usize) -> Result<Slice<T>, GpuError> {
-        let at = queue.context().alloc(len * size_of::<T>())?;
-        Ok(Slice(SliceOf::OpenCl(ClSlice {
-            at,
-            len,
-            queue: Arc::clone(queue),
-            values: PhantomData,
-        })))
+        on_api!(QueueOf = &self.0 => Cuda(queue) { Ok(queue.bind()?) } OpenCl(_) { Ok(()) })
     }
 
     /// `len` values of memory for the queue's work.
@@ -297,11 +196,8 @@ impl Queue {
     ///
     /// The values are written before they are read.
     pub(super) unsafe fn alloc<T: DeviceRepr>(&self, len: usize) -> Result<Slice<T>, GpuError> {
-        match &self.0 {
-            // SAFETY: as the caller ensures.
-            QueueOf::Cuda(queue) => Ok(Slice(SliceOf::Cuda(unsafe { queue.alloc(len) }?))),
-            QueueOf::OpenCl(queue) => Self::opencl_alloc(queue, len),
-        }
+        // SAFETY: as the caller ensures.
+        on_api!(QueueOf(queue) = &self.0 => Ok(unsafe { queue.alloc(len) }?.into()))
     }
 
     /// `len` zeros, in memory for the queue's work.
@@ -309,14 +205,7 @@ impl Queue {
         &self,
         len: usize,
     ) -> Result<Slice<T>, GpuError> {
-        match &self.0 {
-            QueueOf::Cuda(queue) => Ok(Slice(SliceOf::Cuda(queue.alloc_zeros(len)?))),
-            QueueOf::OpenCl(queue) => {
-                let mut slice = Self::opencl_alloc(queue, len)?;
-                self.zero(&mut slice.slice_mut(..))?;
-                Ok(slice)
-            }
-        }
+        on_api!(QueueOf(queue) = &self.0 => Ok(queue.alloc_zeros(len)?.into()))
     }
 
     /// The `len` values at `at`, as a slice of the queue's that frees them when dropped.
@@ -325,16 +214,8 @@ impl Queue {
     ///
     /// `at` holds `len` values, allocated on the queue's device and owned by none else.
     pub(super) unsafe fn upgrade<T>(&self, at: u64, len: usize) -> Slice<T> {
-        match &self.0 {
-            // SAFETY: as the caller ensures.
-            QueueOf::Cuda(queue) => Slice(SliceOf::Cuda(unsafe { queue.upgrade(at, len) })),
-            QueueOf::OpenCl(queue) => Slice(SliceOf::OpenCl(ClSlice {
-                at,
-                len,
-                queue: Arc::clone(queue),
-                values: PhantomData,
-            })),
-        }
+        // SAFETY: as the caller ensures.
+        on_api!(QueueOf(queue) = &self.0 => unsafe { queue.upgrade(at, len) }.into())
     }
 
     /// Queues a copy of `from` into `to`.
@@ -343,24 +224,7 @@ impl Queue {
         from: &[T],
         to: &mut ViewMut<'_, T>,
     ) -> Result<(), GpuError> {
-        match &self.0 {
-            QueueOf::Cuda(queue) => Ok(queue.upload(from, to.cuda_mut())?),
-            QueueOf::OpenCl(queue) => {
-                let to = to.opencl();
-                assert!(
-                    from.len() <= to.len,
-                    "{} values into {}",
-                    from.len(),
-                    to.len
-                );
-                // SAFETY: plain values, read as bytes.
-                let bytes =
-                    unsafe { slice::from_raw_parts(from.as_ptr().cast(), size_of_val(from)) };
-                // SAFETY: `to` holds as many bytes.
-                let copy = || unsafe { queue.upload_owned(to.at, bytes.to_vec()) };
-                Ok(tracked(&[to.queue], queue, copy)?)
-            }
-        }
+        on_api!(QueueOf(queue) = &self.0, ViewMutOf(to) = &mut to.0 => Ok(queue.upload(from, to)?))
     }
 
     /// Queues a copy of `bytes` to the GPU memory at `to`.
@@ -369,14 +233,8 @@ impl Queue {
     ///
     /// `to` holds as many bytes, and `bytes` stay as they are until the queue copied them.
     pub(super) unsafe fn upload_raw(&self, to: u64, bytes: &[u8]) -> Result<(), GpuError> {
-        match &self.0 {
-            // SAFETY: as the caller ensures.
-            QueueOf::Cuda(queue) => Ok(unsafe { queue.upload_raw(to, bytes) }?),
-            // SAFETY: as above.
-            QueueOf::OpenCl(queue) => Ok(unsafe {
-                queue.copy_raw(pointer(to), bytes.as_ptr().cast(), bytes.len(), false)
-            }?),
-        }
+        // SAFETY: as the caller ensures.
+        on_api!(QueueOf(queue) = &self.0 => Ok(unsafe { queue.upload_raw(to, bytes) }?))
     }
 
     /// Queues a copy of the GPU memory at `from` into `to`.
@@ -385,14 +243,8 @@ impl Queue {
     ///
     /// `from` holds as many bytes as `to`, which stays until the queue copied them.
     pub(super) unsafe fn download_raw(&self, to: *mut [u8], from: u64) -> Result<(), GpuError> {
-        match &self.0 {
-            // SAFETY: as the caller ensures.
-            QueueOf::Cuda(queue) => Ok(unsafe { queue.download_raw(to, from) }?),
-            // SAFETY: as above.
-            QueueOf::OpenCl(queue) => {
-                Ok(unsafe { queue.copy_raw(to.cast(), pointer(from), to.len(), false) }?)
-            }
-        }
+        // SAFETY: as the caller ensures.
+        on_api!(QueueOf(queue) = &self.0 => Ok(unsafe { queue.download_raw(to, from) }?))
     }
 
     /// Queues a copy of `from` into `to`, of as many values.
@@ -401,38 +253,15 @@ impl Queue {
         from: &View<'_, T>,
         to: &mut ViewMut<'_, T>,
     ) -> Result<(), GpuError> {
-        match &self.0 {
-            QueueOf::Cuda(queue) => Ok(queue.copy(from.cuda(), to.cuda_mut())?),
-            QueueOf::OpenCl(queue) => {
-                let (from, to) = (from.opencl(), to.opencl());
-                assert_eq!(from.len, to.len, "a copy between views of as many values");
-                let bytes = from.len * size_of::<T>();
-                // SAFETY: both hold `bytes` bytes of device memory.
-                let copy =
-                    || unsafe { queue.copy_raw(pointer(to.at), pointer(from.at), bytes, false) };
-                Ok(tracked(&[from.queue, to.queue], queue, copy)?)
-            }
-        }
+        on_api!(
+            QueueOf(queue) = &self.0, ViewOf(from) = &from.0, ViewMutOf(to) = &mut to.0
+                => Ok(queue.copy(from, to)?)
+        )
     }
 
     /// The values of `from`, once the queue's work before is done.
     pub(super) fn download<T: DeviceRepr>(&self, from: &View<'_, T>) -> Result<Vec<T>, GpuError> {
-        match &self.0 {
-            QueueOf::Cuda(queue) => Ok(queue.download(from.cuda())?),
-            QueueOf::OpenCl(queue) => {
-                let from = from.opencl();
-                let mut values: Vec<T> = Vec::with_capacity(from.len);
-                let bytes = from.len * size_of::<T>();
-                // SAFETY: the copy writes the `len` values whole before it returns.
-                let copy = || unsafe {
-                    queue.copy_raw(values.as_mut_ptr().cast(), pointer(from.at), bytes, true)
-                };
-                tracked(&[from.queue], queue, copy)?;
-                // SAFETY: as above.
-                unsafe { values.set_len(from.len) };
-                Ok(values)
-            }
-        }
+        on_api!(QueueOf(queue) = &self.0, ViewOf(from) = &from.0 => Ok(queue.download(from)?))
     }
 
     /// Queues the zeroing of `to`.
@@ -440,21 +269,7 @@ impl Queue {
         &self,
         to: &mut ViewMut<'_, T>,
     ) -> Result<(), GpuError> {
-        match &self.0 {
-            QueueOf::Cuda(queue) => Ok(queue.zero(to.cuda_mut())?),
-            QueueOf::OpenCl(queue) => {
-                let to = to.opencl();
-                let bytes = to.len * size_of::<T>();
-                let pattern: &[u8] = if bytes.is_multiple_of(4) {
-                    &[0; 4]
-                } else {
-                    &[0]
-                };
-                // SAFETY: `to` holds `bytes` bytes, a whole number of patterns.
-                let fill = || unsafe { queue.fill_raw(to.at, pattern, bytes) };
-                Ok(tracked(&[to.queue], queue, fill)?)
-            }
-        }
+        on_api!(QueueOf(queue) = &self.0, ViewMutOf(to) = &mut to.0 => Ok(queue.zero(to)?))
     }
 
     /// Queues the setting of the `bytes` bytes at `at` to `byte`.
@@ -464,49 +279,34 @@ impl Queue {
     /// `at` holds as many bytes.
     #[cfg(test)]
     pub(super) unsafe fn fill_raw(&self, at: u64, byte: u8, bytes: usize) -> Result<(), GpuError> {
-        match &self.0 {
-            // SAFETY: as the caller ensures.
-            QueueOf::Cuda(queue) => Ok(unsafe { queue.fill_raw(at, byte, bytes) }?),
-            // SAFETY: as above.
-            QueueOf::OpenCl(queue) => Ok(unsafe { queue.fill_raw(at, &[byte], bytes) }?),
-        }
+        // SAFETY: as the caller ensures.
+        on_api!(QueueOf(queue) = &self.0 => Ok(unsafe { queue.fill_raw(at, byte, bytes) }?))
     }
 
     /// Waits until the queue's work is done.
     pub(super) fn synchronize(&self) -> Result<(), GpuError> {
-        match &self.0 {
-            QueueOf::Cuda(queue) => Ok(queue.synchronize()?),
-            QueueOf::OpenCl(queue) => Ok(queue.synchronize()?),
-        }
+        on_api!(QueueOf(queue) = &self.0 => Ok(queue.synchronize()?))
     }
 
     /// A new event at the end of the queue's work.
     pub(super) fn record(&self, waits: Waits) -> Result<Event, GpuError> {
-        match &self.0 {
-            QueueOf::Cuda(queue) => Ok(Event(EventOf::Cuda(queue.record(waits)?))),
-            QueueOf::OpenCl(queue) => Ok(Event(EventOf::OpenCl(Mutex::new(Some(Arc::new(
-                queue.record()?,
-            )))))),
-        }
+        on_api!(QueueOf = &self.0 =>
+            Cuda(queue) { Ok(queue.record(waits)?.into()) }
+            OpenCl(queue) { Ok(queue.record()?.into()) }
+        )
     }
 
     /// A new event, recorded later.
     pub(super) fn event(&self, waits: Waits) -> Result<Event, GpuError> {
-        match &self.0 {
-            QueueOf::Cuda(queue) => Ok(Event(EventOf::Cuda(queue.event(waits)?))),
-            QueueOf::OpenCl(_) => Ok(Event(EventOf::OpenCl(Mutex::new(None)))),
-        }
+        on_api!(QueueOf = &self.0 =>
+            Cuda(queue) { Ok(queue.event(waits)?.into()) }
+            OpenCl(_) { Ok(opencl::Event::default().into()) }
+        )
     }
 
     /// Makes the work queued from now on wait for the work queued on `other` so far.
     pub(super) fn join(&self, other: &Self) -> Result<(), GpuError> {
-        match (&self.0, &other.0) {
-            (QueueOf::Cuda(queue), QueueOf::Cuda(other)) => Ok(queue.join(other)?),
-            (QueueOf::OpenCl(queue), QueueOf::OpenCl(other)) => {
-                Ok(queue.wait(&[&other.record()?])?)
-            }
-            _ => unreachable!("queues of one GPU run on one API"),
-        }
+        on_api!(QueueOf(queue) = &self.0, QueueOf(other) = &other.0 => Ok(queue.join(other)?))
     }
 
     /// `len` values of page-locked host memory, which every GPU copies directly.
@@ -515,11 +315,8 @@ impl Queue {
     ///
     /// The values are written before they are read.
     pub(super) unsafe fn pinned<T: DeviceRepr>(&self, len: usize) -> Result<Host<T>, GpuError> {
-        match &self.0 {
-            // SAFETY: as the caller ensures.
-            QueueOf::Cuda(queue) => Ok(Host(HostOf::Cuda(unsafe { queue.pinned(len) }?))),
-            QueueOf::OpenCl(queue) => Ok(Host(HostOf::OpenCl(ClHost::new(queue.context(), len)?))),
-        }
+        // SAFETY: as the caller ensures.
+        on_api!(QueueOf(queue) = &self.0 => Ok(unsafe { queue.pinned(len) }?.into()))
     }
 
     /// `len` bytes of page-locked host memory that the host writes and this GPU reads.
@@ -528,11 +325,12 @@ impl Queue {
     ///
     /// The bytes are written before they are read.
     pub(super) unsafe fn staged(&self, len: usize) -> Result<Host<u8>, GpuError> {
-        match &self.0 {
+        on_api!(QueueOf = &self.0 =>
             // SAFETY: as the caller ensures.
-            QueueOf::Cuda(queue) => Ok(Host(HostOf::Cuda(unsafe { queue.staged(len) }?))),
-            QueueOf::OpenCl(queue) => Ok(Host(HostOf::OpenCl(ClHost::new(queue.context(), len)?))),
-        }
+            Cuda(queue) { Ok(unsafe { queue.staged(len) }?.into()) }
+            // SAFETY: as above.
+            OpenCl(queue) { Ok(unsafe { queue.pinned(len) }?.into()) }
+        )
     }
 }
 
@@ -551,74 +349,27 @@ pub(super) enum Waits {
 #[derive(Debug)]
 pub(crate) struct Event(EventOf);
 
-#[derive(Debug)]
-enum EventOf {
-    Cuda(cuda::Event),
-    /// The marker it was recorded as last, none before it is recorded.
-    OpenCl(Mutex<Option<Arc<cl::Event>>>),
-}
+held!(#[derive(Debug)] EventOf: Event);
 
 impl Event {
-    /// The marker it was recorded as last.
-    fn marker(marker: &Mutex<Option<Arc<cl::Event>>>) -> Option<Arc<cl::Event>> {
-        marker
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
-
     /// Waits until the GPU reaches it.
     pub(crate) fn synchronize(&self) -> Result<(), GpuError> {
-        match &self.0 {
-            EventOf::Cuda(event) => Ok(event.synchronize()?),
-            EventOf::OpenCl(marker) => match Self::marker(marker) {
-                Some(marker) => Ok(marker.synchronize()?),
-                None => Ok(()),
-            },
-        }
+        on_api!(EventOf(event) = &self.0 => Ok(event.synchronize()?))
     }
 
     /// Whether the GPU is past it.
     pub(crate) fn is_complete(&self) -> Result<bool, GpuError> {
-        match &self.0 {
-            EventOf::Cuda(event) => Ok(event.is_complete()?),
-            EventOf::OpenCl(marker) => match Self::marker(marker) {
-                Some(marker) => Ok(marker.is_complete()?),
-                None => Ok(true),
-            },
-        }
+        on_api!(EventOf(event) = &self.0 => Ok(event.is_complete()?))
     }
 
     /// Milliseconds from it to `end`, both timed and reached.
     pub(crate) fn elapsed_ms(&self, end: &Self) -> Result<f32, GpuError> {
-        match (&self.0, &end.0) {
-            (EventOf::Cuda(start), EventOf::Cuda(end)) => Ok(start.elapsed_ms(end)?),
-            (EventOf::OpenCl(start), EventOf::OpenCl(end)) => {
-                let reached = |marker| Self::marker(marker).map(|marker| marker.reached_ns());
-                let (Some(start), Some(end)) = (reached(start), reached(end)) else {
-                    return Ok(0.0);
-                };
-                #[allow(
-                    clippy::cast_precision_loss,
-                    reason = "milliseconds as CUDA gives them"
-                )]
-                Ok(end?.saturating_sub(start?) as f32 / 1e6)
-            }
-            _ => unreachable!("events of one GPU run on one API"),
-        }
+        on_api!(EventOf(start) = &self.0, EventOf(end) = &end.0 => Ok(start.elapsed_ms(end)?))
     }
 
     /// Moves it to the end of `queue`'s work.
     pub(super) fn record(&self, queue: &Queue) -> Result<(), GpuError> {
-        match (&self.0, &queue.0) {
-            (EventOf::Cuda(event), QueueOf::Cuda(queue)) => Ok(event.record(queue)?),
-            (EventOf::OpenCl(marker), QueueOf::OpenCl(queue)) => {
-                let recorded = Arc::new(queue.record()?);
-                *marker.lock().unwrap_or_else(PoisonError::into_inner) = Some(recorded);
-                Ok(())
-            }
-            _ => unreachable!("events of one GPU run on one API"),
-        }
+        on_api!(EventOf(event) = &self.0, QueueOf(queue) = &queue.0 => Ok(event.record(queue)?))
     }
 }
 
@@ -626,156 +377,56 @@ impl Event {
 #[derive(Debug)]
 pub(crate) struct Host<T>(HostOf<T>);
 
-#[derive(Debug)]
-enum HostOf<T> {
-    Cuda(cuda::Host<T>),
-    OpenCl(ClHost<T>),
-}
-
-/// Host memory an OpenCL device copies: Intel's host allocation where the device has unified
-/// shared memory, else memory of the process aligned to pages.
-#[derive(Debug)]
-struct ClHost<T> {
-    at: NonNull<T>,
-    len: usize,
-    /// The context that allocated it, for Intel's host allocations.
-    context: Option<Arc<cl::Context>>,
-}
-
-// SAFETY: the memory is owned, as a `Vec` would own it.
-unsafe impl<T: Send> Send for ClHost<T> {}
-// SAFETY: as above.
-unsafe impl<T: Sync> Sync for ClHost<T> {}
-
-/// Bytes the host memory of OpenCL devices aligns to: a page.
-const PAGE: usize = 4096;
-
-impl<T> ClHost<T> {
-    /// `len` values, unwritten.
-    fn new(context: &Arc<cl::Context>, len: usize) -> Result<Self, GpuError> {
-        let bytes = (len * size_of::<T>()).max(1);
-        if let Some(at) = context.host_alloc(bytes) {
-            let at = NonNull::new(at.cast()).ok_or(GpuError::NoDevice)?;
-            return Ok(Self {
-                at,
-                len,
-                context: Some(Arc::clone(context)),
-            });
-        }
-        let layout = Layout::from_size_align(bytes, PAGE).map_err(|_| GpuError::Unlocked)?;
-        // SAFETY: the layout is of at least one byte.
-        let at = NonNull::new(unsafe { alloc::alloc(layout) }.cast()).ok_or(GpuError::Unlocked)?;
-        Ok(Self {
-            at,
-            len,
-            context: None,
-        })
-    }
-}
-
-impl<T> Drop for ClHost<T> {
-    fn drop(&mut self) {
-        if let Some(context) = &self.context {
-            // SAFETY: the owners of host memory wait for the copies queued on it before it drops.
-            unsafe { context.host_free(self.at.as_ptr().cast()) };
-        } else {
-            let bytes = (self.len * size_of::<T>()).max(1);
-            let layout = Layout::from_size_align(bytes, PAGE).expect("the layout it was made with");
-            // SAFETY: allocated with this layout in `ClHost::new`.
-            unsafe { alloc::dealloc(self.at.as_ptr().cast(), layout) };
-        }
-    }
-}
+held!(#[derive(Debug)] HostOf: Host<T>);
 
 impl<T: DeviceRepr + ValidAsZeroBits> Host<T> {
     /// How many values it holds.
     pub(crate) fn len(&self) -> usize {
-        match &self.0 {
-            HostOf::Cuda(memory) => memory.len(),
-            HostOf::OpenCl(memory) => memory.len,
-        }
+        on_api!(HostOf(memory) = &self.0 => memory.len())
     }
 
     /// The values, once the copies queued on them are done.
     pub(crate) fn as_slice(&self) -> Result<&[T], GpuError> {
-        match &self.0 {
-            HostOf::Cuda(memory) => Ok(memory.as_slice()?),
-            // SAFETY: the memory holds `len` values, which its users write before they read.
-            HostOf::OpenCl(memory) => {
-                Ok(unsafe { slice::from_raw_parts(memory.at.as_ptr(), memory.len) })
-            }
-        }
+        on_api!(HostOf = &self.0 =>
+            Cuda(memory) { Ok(memory.as_slice()?) }
+            OpenCl(memory) { Ok(memory.as_slice()) }
+        )
     }
 
     /// The values, to write, once the copies queued on them are done.
     pub(crate) fn as_mut_slice(&mut self) -> Result<&mut [T], GpuError> {
-        match &mut self.0 {
-            HostOf::Cuda(memory) => Ok(memory.as_mut_slice()?),
-            // SAFETY: as above.
-            HostOf::OpenCl(memory) => {
-                Ok(unsafe { slice::from_raw_parts_mut(memory.at.as_ptr(), memory.len) })
-            }
-        }
+        on_api!(HostOf = &mut self.0 =>
+            Cuda(memory) { Ok(memory.as_mut_slice()?) }
+            OpenCl(memory) { Ok(memory.as_mut_slice()) }
+        )
     }
 
     /// Where the values start, for the GPU to write them, once the copies queued on them are done.
     pub(crate) fn as_mut_ptr(&mut self) -> Result<*mut T, GpuError> {
-        match &mut self.0 {
-            HostOf::Cuda(memory) => Ok(memory.as_mut_ptr()?),
-            HostOf::OpenCl(memory) => Ok(memory.at.as_ptr()),
-        }
+        on_api!(HostOf = &mut self.0 =>
+            Cuda(memory) { Ok(memory.as_mut_ptr()?) }
+            OpenCl(memory) { Ok(memory.as_mut_ptr()) }
+        )
     }
 }
 
 /// Orders a queue's later work after a use of memory by its address, once dropped.
-#[derive(Debug)]
 #[must_use]
-pub struct Access<'a> {
-    _held: AccessOf<'a>,
-}
+pub struct Access<'a>(AccessOf<'a>);
 
-#[derive(Debug)]
-enum AccessOf<'a> {
-    Cuda { _sync: cuda::Access<'a> },
-    OpenCl { _handover: Handover<'a> },
-}
+held!(AccessOf: Access<'a>);
 
-/// Makes the queue that owns memory wait, once dropped, for the work another queue queued on it.
-#[derive(Debug)]
-struct Handover<'a> {
-    owner: Option<&'a cl::Queue>,
-    user: &'a cl::Queue,
-}
-
-impl Drop for Handover<'_> {
-    fn drop(&mut self) {
-        if let Some(owner) = self.owner {
-            hand_back(owner, self.user);
-        }
+impl fmt::Debug for Access<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        on_api!(AccessOf(access) = &self.0 => access.fmt(f))
     }
-}
-
-/// The access of `user` to memory of `owner`, at `at`.
-fn opencl_access<'a>(at: u64, owner: &'a cl::Queue, user: &'a cl::Queue) -> (u64, Access<'a>) {
-    let owner = wait_for_owner(owner, user);
-    (
-        at,
-        Access {
-            _held: AccessOf::OpenCl {
-                _handover: Handover { owner, user },
-            },
-        },
-    )
 }
 
 impl<T> Slice<T> {
     /// How many values it holds.
     #[must_use]
     pub fn len(&self) -> usize {
-        match &self.0 {
-            SliceOf::Cuda(slice) => slice.len(),
-            SliceOf::OpenCl(slice) => slice.len,
-        }
+        on_api!(SliceOf(slice) = &self.0 => slice.len())
     }
 
     #[must_use]
@@ -790,34 +441,12 @@ impl<T> Slice<T> {
 
     /// The values in `range`, to read.
     pub fn slice(&self, range: impl RangeBounds<usize>) -> View<'_, T> {
-        match &self.0 {
-            SliceOf::Cuda(slice) => View(ViewOf::Cuda(slice.slice(range))),
-            SliceOf::OpenCl(slice) => {
-                let (start, end) = bounds(&range, slice.len);
-                View(ViewOf::OpenCl(ClView {
-                    at: past::<T>(slice.at, start),
-                    len: end - start,
-                    queue: &slice.queue,
-                    values: PhantomData,
-                }))
-            }
-        }
+        on_api!(SliceOf(slice) = &self.0 => slice.slice(range).into())
     }
 
     /// The values in `range`, to write.
     pub fn slice_mut(&mut self, range: impl RangeBounds<usize>) -> ViewMut<'_, T> {
-        match &mut self.0 {
-            SliceOf::Cuda(slice) => ViewMut(ViewMutOf::Cuda(slice.slice_mut(range))),
-            SliceOf::OpenCl(slice) => {
-                let (start, end) = bounds(&range, slice.len);
-                ViewMut(ViewMutOf::OpenCl(ClViewMut {
-                    at: past::<T>(slice.at, start),
-                    len: end - start,
-                    queue: &slice.queue,
-                    values: PhantomData,
-                }))
-            }
-        }
+        on_api!(SliceOf(slice) = &mut self.0 => slice.slice_mut(range).into())
     }
 
     /// The values before `mid` and those from it on, to write.
@@ -826,77 +455,32 @@ impl<T> Slice<T> {
     ///
     /// When `mid` is past the values.
     pub fn split_at_mut(&mut self, mid: usize) -> (ViewMut<'_, T>, ViewMut<'_, T>) {
-        match &mut self.0 {
-            SliceOf::Cuda(slice) => {
-                let (low, high) = slice.split_at_mut(mid);
-                (
-                    ViewMut(ViewMutOf::Cuda(low)),
-                    ViewMut(ViewMutOf::Cuda(high)),
-                )
-            }
-            SliceOf::OpenCl(slice) => {
-                assert!(mid <= slice.len, "a split at {mid} of {} values", slice.len);
-                let part = |at, len| {
-                    ViewMut(ViewMutOf::OpenCl(ClViewMut {
-                        at,
-                        len,
-                        queue: &slice.queue,
-                        values: PhantomData,
-                    }))
-                };
-                (
-                    part(slice.at, mid),
-                    part(past::<T>(slice.at, mid), slice.len - mid),
-                )
-            }
-        }
+        on_api!(SliceOf(slice) = &mut self.0 => {
+            let (low, high) = slice.split_at_mut(mid);
+            (low.into(), high.into())
+        })
     }
 
     /// The queue the memory belongs to.
     #[must_use]
     pub fn queue(&self) -> Queue {
-        match &self.0 {
-            SliceOf::Cuda(slice) => Queue(QueueOf::Cuda(slice.queue())),
-            SliceOf::OpenCl(slice) => Queue(QueueOf::OpenCl(Arc::clone(&slice.queue))),
-        }
+        on_api!(SliceOf(slice) = &self.0 => slice.queue().into())
     }
 
     /// The values' address, read by the work `queue` runs before the access drops.
     pub fn device_ptr<'a>(&'a self, queue: &'a Queue) -> (u64, Access<'a>) {
-        match (&self.0, &queue.0) {
-            (SliceOf::Cuda(slice), QueueOf::Cuda(queue)) => {
-                let (at, sync) = slice.device_ptr(queue);
-                (
-                    at,
-                    Access {
-                        _held: AccessOf::Cuda { _sync: sync },
-                    },
-                )
-            }
-            (SliceOf::OpenCl(slice), QueueOf::OpenCl(user)) => {
-                opencl_access(slice.at, &slice.queue, user)
-            }
-            _ => unreachable!("memory and queues of one GPU run on one API"),
-        }
+        on_api!(SliceOf(slice) = &self.0, QueueOf(queue) = &queue.0 => {
+            let (at, access) = slice.device_ptr(queue);
+            (at, access.into())
+        })
     }
 
     /// The values' address, written by the work `queue` runs before the access drops.
     pub fn device_ptr_mut<'a>(&'a mut self, queue: &'a Queue) -> (u64, Access<'a>) {
-        match (&mut self.0, &queue.0) {
-            (SliceOf::Cuda(slice), QueueOf::Cuda(queue)) => {
-                let (at, sync) = slice.device_ptr_mut(queue);
-                (
-                    at,
-                    Access {
-                        _held: AccessOf::Cuda { _sync: sync },
-                    },
-                )
-            }
-            (SliceOf::OpenCl(slice), QueueOf::OpenCl(user)) => {
-                opencl_access(slice.at, &slice.queue, user)
-            }
-            _ => unreachable!("memory and queues of one GPU run on one API"),
-        }
+        on_api!(SliceOf(slice) = &mut self.0, QueueOf(queue) = &queue.0 => {
+            let (at, access) = slice.device_ptr_mut(queue);
+            (at, access.into())
+        })
     }
 
     /// The values, copied to the host once the work queued on them is done.
@@ -908,54 +492,26 @@ impl<T> Slice<T> {
     where
         T: DeviceRepr,
     {
-        match &self.0 {
-            SliceOf::Cuda(slice) => Ok(slice.to_vec()?),
-            SliceOf::OpenCl(slice) => {
-                let queue = Queue(QueueOf::OpenCl(Arc::clone(&slice.queue)));
-                queue.download(&self.slice(..))
-            }
-        }
+        on_api!(SliceOf(slice) = &self.0 => Ok(slice.to_vec()?))
     }
 
     /// The memory's address, which stays allocated until a queue's `upgrade` takes it back.
     pub(super) fn leak(self) -> u64 {
-        match self.0 {
-            SliceOf::Cuda(slice) => slice.leak(),
-            SliceOf::OpenCl(slice) => {
-                let slice = ManuallyDrop::new(slice);
-                // SAFETY: the queue is read once, out of a slice that does not drop.
-                drop(unsafe { ptr::read(&raw const slice.queue) });
-                slice.at
-            }
-        }
+        on_api!(SliceOf(slice) = self.0 => slice.leak())
     }
 }
 
 impl<T: DeviceRepr> Clone for Slice<T> {
     /// A copy in memory of its own, queued behind the work on the slice.
     fn clone(&self) -> Self {
-        match &self.0 {
-            SliceOf::Cuda(slice) => Self(SliceOf::Cuda(slice.clone())),
-            SliceOf::OpenCl(slice) => {
-                let queue = Queue(QueueOf::OpenCl(Arc::clone(&slice.queue)));
-                // SAFETY: the copy writes every value before any work reads them.
-                let mut copy = unsafe { queue.alloc::<T>(slice.len) }.expect("memory for a copy");
-                queue
-                    .copy(&self.slice(..), &mut copy.slice_mut(..))
-                    .expect("a copy on the GPU");
-                copy
-            }
-        }
+        on_api!(SliceOf(slice) = &self.0 => slice.clone().into())
     }
 }
 
 impl<'a, T> View<'a, T> {
     #[must_use]
     pub fn len(&self) -> usize {
-        match &self.0 {
-            ViewOf::Cuda(view) => view.len(),
-            ViewOf::OpenCl(view) => view.len,
-        }
+        on_api!(ViewOf(view) = &self.0 => view.len())
     }
 
     #[must_use]
@@ -971,18 +527,7 @@ impl<'a, T> View<'a, T> {
     /// The values in `range` of the view.
     #[must_use]
     pub fn slice(&self, range: impl RangeBounds<usize>) -> Self {
-        match &self.0 {
-            ViewOf::Cuda(view) => Self(ViewOf::Cuda(view.slice(range))),
-            ViewOf::OpenCl(view) => {
-                let (start, end) = bounds(&range, view.len);
-                Self(ViewOf::OpenCl(ClView {
-                    at: past::<T>(view.at, start),
-                    len: end - start,
-                    queue: view.queue,
-                    values: PhantomData,
-                }))
-            }
-        }
+        on_api!(ViewOf(view) = &self.0 => view.slice(range).into())
     }
 
     /// The first `len` values of type `S` its bytes hold, if it holds as many bytes.
@@ -992,62 +537,23 @@ impl<'a, T> View<'a, T> {
     /// The bytes are valid values of `S`.
     #[must_use]
     pub unsafe fn transmute<S>(&self, len: usize) -> Option<View<'a, S>> {
-        match &self.0 {
-            // SAFETY: as the caller ensures.
-            ViewOf::Cuda(view) => unsafe { view.transmute(len) }.map(|v| View(ViewOf::Cuda(v))),
-            ViewOf::OpenCl(view) => (len * size_of::<S>() <= view.len * size_of::<T>()).then_some(
-                View(ViewOf::OpenCl(ClView {
-                    at: view.at,
-                    len,
-                    queue: view.queue,
-                    values: PhantomData,
-                })),
-            ),
-        }
+        // SAFETY: as the caller ensures.
+        on_api!(ViewOf(view) = &self.0 => unsafe { view.transmute(len) }.map(View::from))
     }
 
     /// The values' address, read by the work `queue` runs before the access drops.
     pub fn device_ptr<'b>(&'b self, queue: &'b Queue) -> (u64, Access<'b>) {
-        match (&self.0, &queue.0) {
-            (ViewOf::Cuda(view), QueueOf::Cuda(queue)) => {
-                let (at, sync) = view.device_ptr(queue);
-                (
-                    at,
-                    Access {
-                        _held: AccessOf::Cuda { _sync: sync },
-                    },
-                )
-            }
-            (ViewOf::OpenCl(view), QueueOf::OpenCl(user)) => {
-                opencl_access(view.at, view.queue, user)
-            }
-            _ => unreachable!("memory and queues of one GPU run on one API"),
-        }
-    }
-
-    fn cuda(&self) -> &cuda::View<'a, T> {
-        match &self.0 {
-            ViewOf::Cuda(view) => view,
-            ViewOf::OpenCl(_) => unreachable!("CUDA memory of a CUDA GPU"),
-        }
-    }
-
-    /// The OpenCL memory, of a view of an OpenCL device.
-    fn opencl(&self) -> &ClView<'a, T> {
-        match &self.0 {
-            ViewOf::Cuda(_) => unreachable!("OpenCL memory of an OpenCL device"),
-            ViewOf::OpenCl(view) => view,
-        }
+        on_api!(ViewOf(view) = &self.0, QueueOf(queue) = &queue.0 => {
+            let (at, access) = view.device_ptr(queue);
+            (at, access.into())
+        })
     }
 }
 
-impl<'a, T> ViewMut<'a, T> {
+impl<T> ViewMut<'_, T> {
     #[must_use]
     pub fn len(&self) -> usize {
-        match &self.0 {
-            ViewMutOf::Cuda(view) => view.len(),
-            ViewMutOf::OpenCl(view) => view.len,
-        }
+        on_api!(ViewMutOf(view) = &self.0 => view.len())
     }
 
     #[must_use]
@@ -1062,18 +568,7 @@ impl<'a, T> ViewMut<'a, T> {
 
     /// The values in `range` of the view, to read.
     pub fn slice(&self, range: impl RangeBounds<usize>) -> View<'_, T> {
-        match &self.0 {
-            ViewMutOf::Cuda(view) => View(ViewOf::Cuda(view.slice(range))),
-            ViewMutOf::OpenCl(view) => {
-                let (start, end) = bounds(&range, view.len);
-                View(ViewOf::OpenCl(ClView {
-                    at: past::<T>(view.at, start),
-                    len: end - start,
-                    queue: view.queue,
-                    values: PhantomData,
-                }))
-            }
-        }
+        on_api!(ViewMutOf(view) = &self.0 => view.slice(range).into())
     }
 
     /// The first `len` values of type `S` its bytes hold, to write, if it holds as many bytes.
@@ -1082,102 +577,35 @@ impl<'a, T> ViewMut<'a, T> {
     ///
     /// Any bytes written are valid values of `T`.
     pub unsafe fn transmute_mut<S>(&mut self, len: usize) -> Option<ViewMut<'_, S>> {
-        match &mut self.0 {
-            // SAFETY: as the caller ensures.
-            ViewMutOf::Cuda(view) => {
-                unsafe { view.transmute_mut(len) }.map(|v| ViewMut(ViewMutOf::Cuda(v)))
-            }
-            ViewMutOf::OpenCl(view) => (len * size_of::<S>() <= view.len * size_of::<T>())
-                .then_some(ViewMut(ViewMutOf::OpenCl(ClViewMut {
-                    at: view.at,
-                    len,
-                    queue: view.queue,
-                    values: PhantomData,
-                }))),
-        }
+        // SAFETY: as the caller ensures.
+        on_api!(ViewMutOf(view) = &mut self.0 => unsafe { view.transmute_mut(len) }.map(ViewMut::from))
     }
 
     /// All its values, to read.
     #[must_use]
     pub fn as_view(&self) -> View<'_, T> {
-        match &self.0 {
-            ViewMutOf::Cuda(view) => View(ViewOf::Cuda(view.as_view())),
-            ViewMutOf::OpenCl(view) => View(ViewOf::OpenCl(ClView {
-                at: view.at,
-                len: view.len,
-                queue: view.queue,
-                values: PhantomData,
-            })),
-        }
+        on_api!(ViewMutOf(view) = &self.0 => view.as_view().into())
     }
 
     /// The values' address, read by the work `queue` runs before the access drops.
     pub fn device_ptr<'b>(&'b self, queue: &'b Queue) -> (u64, Access<'b>) {
-        match (&self.0, &queue.0) {
-            (ViewMutOf::Cuda(view), QueueOf::Cuda(queue)) => {
-                let (at, sync) = view.device_ptr(queue);
-                (
-                    at,
-                    Access {
-                        _held: AccessOf::Cuda { _sync: sync },
-                    },
-                )
-            }
-            (ViewMutOf::OpenCl(view), QueueOf::OpenCl(user)) => {
-                opencl_access(view.at, view.queue, user)
-            }
-            _ => unreachable!("memory and queues of one GPU run on one API"),
-        }
+        on_api!(ViewMutOf(view) = &self.0, QueueOf(queue) = &queue.0 => {
+            let (at, access) = view.device_ptr(queue);
+            (at, access.into())
+        })
     }
 
     /// The values in `range` of the view, to write.
     pub fn slice_mut(&mut self, range: impl RangeBounds<usize>) -> ViewMut<'_, T> {
-        match &mut self.0 {
-            ViewMutOf::Cuda(view) => ViewMut(ViewMutOf::Cuda(view.slice_mut(range))),
-            ViewMutOf::OpenCl(view) => {
-                let (start, end) = bounds(&range, view.len);
-                ViewMut(ViewMutOf::OpenCl(ClViewMut {
-                    at: past::<T>(view.at, start),
-                    len: end - start,
-                    queue: view.queue,
-                    values: PhantomData,
-                }))
-            }
-        }
+        on_api!(ViewMutOf(view) = &mut self.0 => view.slice_mut(range).into())
     }
 
     /// The values' address, written by the work `queue` runs before the access drops.
     pub fn device_ptr_mut<'b>(&'b mut self, queue: &'b Queue) -> (u64, Access<'b>) {
-        match (&mut self.0, &queue.0) {
-            (ViewMutOf::Cuda(view), QueueOf::Cuda(queue)) => {
-                let (at, sync) = view.device_ptr_mut(queue);
-                (
-                    at,
-                    Access {
-                        _held: AccessOf::Cuda { _sync: sync },
-                    },
-                )
-            }
-            (ViewMutOf::OpenCl(view), QueueOf::OpenCl(user)) => {
-                opencl_access(view.at, view.queue, user)
-            }
-            _ => unreachable!("memory and queues of one GPU run on one API"),
-        }
-    }
-
-    fn cuda_mut(&mut self) -> &mut cuda::ViewMut<'a, T> {
-        match &mut self.0 {
-            ViewMutOf::Cuda(view) => view,
-            ViewMutOf::OpenCl(_) => unreachable!("CUDA memory of a CUDA GPU"),
-        }
-    }
-
-    /// The OpenCL memory, of a view of an OpenCL device.
-    fn opencl(&self) -> &ClViewMut<'a, T> {
-        match &self.0 {
-            ViewMutOf::Cuda(_) => unreachable!("OpenCL memory of an OpenCL device"),
-            ViewMutOf::OpenCl(view) => view,
-        }
+        on_api!(ViewMutOf(view) = &mut self.0, QueueOf(queue) = &queue.0 => {
+            let (at, access) = view.device_ptr_mut(queue);
+            (at, access.into())
+        })
     }
 }
 
@@ -1185,19 +613,15 @@ impl<'a, T> ViewMut<'a, T> {
 #[derive(Clone, Debug)]
 pub(crate) struct Function(FunctionOf);
 
-#[derive(Clone, Debug)]
-enum FunctionOf {
-    Cuda(cuda::Function),
-    OpenCl(Arc<cl::Kernel>),
-}
+held!(#[derive(Clone, Debug)] FunctionOf: Function);
 
 impl Function {
     pub(crate) fn of_cuda(function: cuda::Function) -> Self {
-        Self(FunctionOf::Cuda(function))
+        function.into()
     }
 
     pub(crate) fn of_opencl(kernel: Arc<cl::Kernel>) -> Self {
-        Self(FunctionOf::OpenCl(kernel))
+        opencl::Function::of(kernel).into()
     }
 }
 
@@ -1215,33 +639,17 @@ pub struct LaunchConfig {
 /// A launch of a kernel on a queue, its arguments added in the order the kernel takes them.
 pub(crate) struct Launch<'a>(LaunchOf<'a>);
 
-enum LaunchOf<'a> {
-    Cuda(cuda::Launch<'a>),
-    OpenCl(ClLaunch<'a>),
-}
-
-/// A launch of an OpenCL kernel, with the queues that own the memory it uses.
-struct ClLaunch<'a> {
-    queue: &'a cl::Queue,
-    kernel: &'a cl::Kernel,
-    args: Vec<cl::Arg>,
-    owners: Vec<&'a cl::Queue>,
-}
+held!(LaunchOf: Launch<'a>);
 
 impl<'a> Launch<'a> {
     /// A launch of `function` on `queue`.
     pub(super) fn on(queue: &'a Queue, function: &'a Function) -> Self {
         match (&queue.0, &function.0) {
             (QueueOf::Cuda(queue), FunctionOf::Cuda(function)) => {
-                Self(LaunchOf::Cuda(cuda::Launch::on(queue, function)))
+                cuda::Launch::on(queue, function).into()
             }
-            (QueueOf::OpenCl(queue), FunctionOf::OpenCl(kernel)) => {
-                Self(LaunchOf::OpenCl(ClLaunch {
-                    queue,
-                    kernel,
-                    args: Vec::new(),
-                    owners: Vec::new(),
-                }))
+            (QueueOf::OpenCl(queue), FunctionOf::OpenCl(function)) => {
+                opencl::Launch::on(queue, function).into()
             }
             _ => unreachable!("kernels and queues of one GPU run on one API"),
         }
@@ -1253,22 +661,12 @@ impl<'a> Launch<'a> {
         self
     }
 
-    /// Adds OpenCL memory at `at`, owned by `owner`, as the kernel's next argument.
-    fn memory(&mut self, at: u64, owner: &'a cl::Queue) {
-        if let LaunchOf::OpenCl(launch) = &mut self.0 {
-            launch.args.push(cl::Arg::Memory(at));
-            if !launch.owners.iter().any(|known| ptr::eq(*known, owner)) {
-                launch.owners.push(owner);
-            }
-        }
-    }
-
     /// Queues the kernel on `config`'s grid, all its blocks running at once, as grid-wide barriers
     /// need.
     ///
     /// # Safety
     ///
-    /// As [`Launch::launch`].
+    /// As [`Launch::launch`]; the grid is within [`super::Gpu::blocks_at_once`].
     ///
     /// # Errors
     ///
@@ -1277,13 +675,8 @@ impl<'a> Launch<'a> {
         &mut self,
         config: LaunchConfig,
     ) -> Result<(), GpuError> {
-        match &mut self.0 {
-            // SAFETY: as the caller ensures.
-            LaunchOf::Cuda(launch) => unsafe { launch.launch_cooperative(config) }?,
-            // SAFETY: as the caller ensures; the callers keep the grid within the blocks the
-            // device runs at once, and no other such launch runs beside it.
-            LaunchOf::OpenCl(launch) => unsafe { launch.launch(config, true) }?,
-        }
+        // SAFETY: as the caller ensures.
+        on_api!(LaunchOf(launch) = &mut self.0 => unsafe { launch.launch_cooperative(config) }?);
         Ok(())
     }
 
@@ -1297,39 +690,9 @@ impl<'a> Launch<'a> {
     ///
     /// [`GpuError::Driver`] when the GPU cannot queue the launch.
     pub(crate) unsafe fn launch(&mut self, config: LaunchConfig) -> Result<(), GpuError> {
-        match &mut self.0 {
-            // SAFETY: as the caller ensures.
-            LaunchOf::Cuda(launch) => unsafe { launch.launch(config) }?,
-            // SAFETY: as the caller ensures.
-            LaunchOf::OpenCl(launch) => unsafe { launch.launch(config, false) }?,
-        }
+        // SAFETY: as the caller ensures.
+        on_api!(LaunchOf(launch) = &mut self.0 => unsafe { launch.launch(config) }?);
         Ok(())
-    }
-}
-
-impl ClLaunch<'_> {
-    /// Queues the kernel on `config`'s grid, after the work of the queues that own its memory,
-    /// and where `alone` after the device's last launch alone.
-    ///
-    /// # Safety
-    ///
-    /// As [`Launch::launch`].
-    unsafe fn launch(&self, config: LaunchConfig, alone: bool) -> Result<(), cl::ClError> {
-        let (x, y, z) = config.grid_dim;
-        let (gx, gy, gz) = config.block_dim;
-        let (groups, group) = ([x, y, z], [gx, gy, gz]);
-        let local = config.shared_mem_bytes;
-        let run = || {
-            // SAFETY: as the caller ensures.
-            unsafe {
-                if alone {
-                    (self.queue).launch_alone(self.kernel, &self.args, groups, group, local)
-                } else {
-                    (self.queue).launch(self.kernel, &self.args, groups, group, local)
-                }
-            }
-        };
-        tracked(&self.owners, self.queue, run)
     }
 }
 
@@ -1340,55 +703,36 @@ pub(crate) trait Arg<'a> {
 
 impl<'a, 'b: 'a, T: DeviceRepr> Arg<'a> for &'b T {
     fn push(self, launch: &mut Launch<'a>) {
-        match &mut launch.0 {
-            LaunchOf::Cuda(launch) => launch.value(self),
-            LaunchOf::OpenCl(launch) => {
-                // SAFETY: a plain value, read as its bytes.
-                let bytes = unsafe {
-                    slice::from_raw_parts(ptr::from_ref(self).cast::<u8>(), size_of::<T>())
-                };
-                launch.args.push(cl::Arg::Value(bytes.to_vec()));
-            }
-        }
+        on_api!(LaunchOf(launch) = &mut launch.0 => launch.value(self));
     }
 }
 
 impl<'a, 'b: 'a, T> Arg<'a> for &'b Slice<T> {
     fn push(self, launch: &mut Launch<'a>) {
-        match (&mut launch.0, &self.0) {
-            (LaunchOf::Cuda(launch), SliceOf::Cuda(slice)) => launch.slice(slice),
-            (LaunchOf::OpenCl(_), SliceOf::OpenCl(slice)) => launch.memory(slice.at, &slice.queue),
-            _ => unreachable!("kernels and memory of one GPU run on one API"),
-        }
+        on_api!(LaunchOf(launch) = &mut launch.0, SliceOf(slice) = &self.0 => launch.slice(slice));
     }
 }
 
 impl<'a, 'b: 'a, T> Arg<'a> for &'b mut Slice<T> {
     fn push(self, launch: &mut Launch<'a>) {
-        match (&mut launch.0, &mut self.0) {
-            (LaunchOf::Cuda(launch), SliceOf::Cuda(slice)) => launch.slice_mut(slice),
-            (LaunchOf::OpenCl(_), SliceOf::OpenCl(slice)) => launch.memory(slice.at, &slice.queue),
-            _ => unreachable!("kernels and memory of one GPU run on one API"),
-        }
+        on_api!(
+            LaunchOf(launch) = &mut launch.0, SliceOf(slice) = &mut self.0
+                => launch.slice_mut(slice)
+        );
     }
 }
 
 impl<'a, 'b: 'a, 'c: 'b, T> Arg<'a> for &'b View<'c, T> {
     fn push(self, launch: &mut Launch<'a>) {
-        match (&mut launch.0, &self.0) {
-            (LaunchOf::Cuda(launch), ViewOf::Cuda(view)) => launch.view(view),
-            (LaunchOf::OpenCl(_), ViewOf::OpenCl(view)) => launch.memory(view.at, view.queue),
-            _ => unreachable!("kernels and memory of one GPU run on one API"),
-        }
+        on_api!(LaunchOf(launch) = &mut launch.0, ViewOf(view) = &self.0 => launch.view(view));
     }
 }
 
 impl<'a, 'b: 'a, 'c: 'b, T> Arg<'a> for &'b mut ViewMut<'c, T> {
     fn push(self, launch: &mut Launch<'a>) {
-        match (&mut launch.0, &mut self.0) {
-            (LaunchOf::Cuda(launch), ViewMutOf::Cuda(view)) => launch.view_mut(view),
-            (LaunchOf::OpenCl(_), ViewMutOf::OpenCl(view)) => launch.memory(view.at, view.queue),
-            _ => unreachable!("kernels and memory of one GPU run on one API"),
-        }
+        on_api!(
+            LaunchOf(launch) = &mut launch.0, ViewMutOf(view) = &mut self.0
+                => launch.view_mut(view)
+        );
     }
 }
