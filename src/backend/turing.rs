@@ -69,6 +69,8 @@ impl Backend for Turing {
             WeightType::IQ4_XS => by_row!(IQ4_XS),
             WeightType::Q4_0 => by_row!(Q4_0),
             WeightType::Q4_1 => levels!(matrix, Q4_1, Many::Tiles, Grouped::Tiles, Few::Apart),
+            WeightType::Q5_0 => by_row!(Q5_0),
+            WeightType::Q5_1 => levels!(matrix, Q5_1, Many::Tiles, Grouped::Tiles, Few::Apart),
         }
     }
 

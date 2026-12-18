@@ -4,7 +4,7 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 
 /// Blocks, and the values gguf-py decodes them to, written by `testdata/generate.py`.
-const VECTORS: [(GgmlType, &[u8], &[u8]); 20] = [
+const VECTORS: [(GgmlType, &[u8], &[u8]); 22] = [
     (
         GgmlType::F16,
         include_bytes!("testdata/F16.blocks"),
@@ -105,6 +105,16 @@ const VECTORS: [(GgmlType, &[u8], &[u8]); 20] = [
         include_bytes!("testdata/Q4_1.blocks"),
         include_bytes!("testdata/Q4_1.values"),
     ),
+    (
+        GgmlType::Q5_0,
+        include_bytes!("testdata/Q5_0.blocks"),
+        include_bytes!("testdata/Q5_0.values"),
+    ),
+    (
+        GgmlType::Q5_1,
+        include_bytes!("testdata/Q5_1.blocks"),
+        include_bytes!("testdata/Q5_1.values"),
+    ),
 ];
 
 fn floats(bytes: &[u8]) -> Vec<f32> {
@@ -186,7 +196,7 @@ fn scale_offsets(kind: GgmlType) -> &'static [usize] {
     match kind {
         GgmlType::Q2_K => &[80, 82],
         GgmlType::Q3_K => &[108],
-        GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q4_1 => &[0, 2],
+        GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q4_1 | GgmlType::Q5_1 => &[0, 2],
         GgmlType::Q6_K => &[208],
         _ => &[0],
     }
@@ -231,6 +241,8 @@ fn scaled_kind() -> impl Strategy<Value = (GgmlType, Vec<u8>)> {
         Just(GgmlType::IQ4_XS),
         Just(GgmlType::Q4_0),
         Just(GgmlType::Q4_1),
+        Just(GgmlType::Q5_0),
+        Just(GgmlType::Q5_1),
     ]
     .prop_flat_map(|kind| (Just(kind), scaled_block(kind)))
 }

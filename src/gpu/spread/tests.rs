@@ -85,7 +85,7 @@ fn bits(values: &[f32]) -> Vec<u32> {
 const FEW_BIT: [GgmlType; 3] = [GgmlType::IQ2_XXS, GgmlType::IQ2_XS, GgmlType::IQ1_M];
 
 /// The other types with kernels that spread.
-const DENSE: [GgmlType; 8] = [
+const DENSE: [GgmlType; 9] = [
     GgmlType::Q2_K,
     GgmlType::Q3_K,
     GgmlType::Q4_K,
@@ -94,6 +94,7 @@ const DENSE: [GgmlType; 8] = [
     GgmlType::Q8_0,
     GgmlType::IQ4_XS,
     GgmlType::Q4_0,
+    GgmlType::Q5_0,
 ];
 
 /// One of `kinds` and the tokens its matrix reads, up to `tokens`.

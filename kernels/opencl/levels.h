@@ -29,6 +29,19 @@ typedef struct {
 
 typedef struct {
     ushort d;
+    ushort qh[2];
+    uchar qs[16];
+} Block_q5_0;
+
+typedef struct {
+    ushort d;
+    ushort m;
+    ushort qh[2];
+    uchar qs[16];
+} Block_q5_1;
+
+typedef struct {
+    ushort d;
     ushort dmin;
     uchar scales[12];
     uchar qh[32];
@@ -219,6 +232,56 @@ inline void decode_q4_1(__global const Block_q4_1* blocks, int col, int* q, floa
             const uint codes = words[5 * i + 1 + k];
             q[8 * i + k] = (int)(codes & 0x0F0F0F0Fu);
             q[8 * i + 4 + k] = (int)(codes >> 4 & 0x0F0F0F0Fu);
+        }
+    }
+}
+
+// Four bytes 16 where the low four of `bits` are set, else 0.
+inline uint sixteens(uint bits) { return (bits & 0xF) * 0x02040810u & 0x10101010u; }
+
+#define Q5_0_VALUES 32
+#define Q5_0_SCALE 32
+#define Q5_0_MINIMUMS 0
+#define Q5_0_ROWS 2
+#define Q5_0_DOTS 0
+// Q5_0's levels are its nibbles under their fifth bits, less 16, with a scale to each block of 32.
+inline void decode_q5_0(__global const Block_q5_0* blocks, int col, int* q, float* d, float* m) {
+    // Two blocks are 44 bytes and a row holds whole pairs, so the pair is 4-aligned.
+    __global const uint* words = (__global const uint*)(blocks + col / 32);
+    uint w[11];
+    for (int k = 0; k < 11; ++k) {
+        w[k] = words[k];
+    }
+    d[0] = from_f16((ushort)w[0]);
+    d[1] = from_f16((ushort)(w[5] >> 16));
+    // Setting the upper four bits of a byte, where its fifth is clear, takes 16 from it.
+    const uint first = ~funnelshift_rc(w[0], w[1], 16), second = ~w[6];
+    for (int k = 0; k < 4; ++k) {
+        const uint codes = funnelshift_rc(w[1 + k], w[2 + k], 16);
+        q[k] = (int)((codes & 0x0F0F0F0Fu) | sixteens(first >> (4 * k)) * 15);
+        q[4 + k] = (int)((codes >> 4 & 0x0F0F0F0Fu) | sixteens(first >> (16 + 4 * k)) * 15);
+        q[8 + k] = (int)((w[7 + k] & 0x0F0F0F0Fu) | sixteens(second >> (4 * k)) * 15);
+        q[12 + k] = (int)((w[7 + k] >> 4 & 0x0F0F0F0Fu) | sixteens(second >> (16 + 4 * k)) * 15);
+    }
+}
+
+#define Q5_1_VALUES 32
+#define Q5_1_SCALE 32
+#define Q5_1_MINIMUMS 1
+#define Q5_1_ROWS 2
+#define Q5_1_DOTS 0
+// Q5_1's levels are its nibbles under their fifth bits, with a scale and a minimum to each block of 32.
+inline void decode_q5_1(__global const Block_q5_1* blocks, int col, int* q, float* d, float* m) {
+    // Two blocks are 48 bytes, six words each.
+    __global const uint* words = (__global const uint*)(blocks + col / 32);
+    for (int i = 0; i < 2; ++i) {
+        const uint head = words[6 * i], fifths = words[6 * i + 1];
+        d[i] = from_f16((ushort)head);
+        m[i] = -from_f16((ushort)(head >> 16));
+        for (int k = 0; k < 4; ++k) {
+            const uint codes = words[6 * i + 2 + k];
+            q[8 * i + k] = (int)((codes & 0x0F0F0F0Fu) | sixteens(fifths >> (4 * k)));
+            q[8 * i + 4 + k] = (int)((codes >> 4 & 0x0F0F0F0Fu) | sixteens(fifths >> (16 + 4 * k)));
         }
     }
 }
@@ -529,6 +592,8 @@ inline float row_sum(float sum, int lanes) {
 #define DOTS_Q8_0 dots_by_decode_q8_0
 #define DOTS_Q4_0 dots_by_decode_q4_0
 #define DOTS_Q4_1 dots_by_decode_q4_1
+#define DOTS_Q5_0 dots_by_decode_q5_0
+#define DOTS_Q5_1 dots_by_decode_q5_1
 
 LEVEL_PRODUCTS(q2_k, Q2_K)
 LEVEL_PRODUCTS(q3_k, Q3_K)
@@ -538,3 +603,5 @@ LEVEL_PRODUCTS(q6_k, Q6_K)
 LEVEL_PRODUCTS(q8_0, Q8_0)
 LEVEL_PRODUCTS(q4_0, Q4_0)
 LEVEL_PRODUCTS(q4_1, Q4_1)
+LEVEL_PRODUCTS(q5_0, Q5_0)
+LEVEL_PRODUCTS(q5_1, Q5_1)

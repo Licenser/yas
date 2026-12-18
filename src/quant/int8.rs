@@ -699,6 +699,7 @@ const fn levels_from(first: i8) -> [i8; 16] {
 
 static FROM_LESS_8: [i8; 16] = levels_from(-8);
 static FROM_0: [i8; 16] = levels_from(0);
+static FROM_8: [i8; 16] = levels_from(8);
 
 /// Products of `Q4_0` rows: per 32 values, an f16 scale and 4-bit levels, 8 above their own.
 ///
@@ -736,6 +737,68 @@ unsafe fn q4_1<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     let levels = |block: &[u8; 20]| unsafe { S::nibble_levels(codes(block), &FROM_0) };
     // SAFETY: the CPU has `S`'s instruction set.
     unsafe { small_blocks::<S, 20>(row, tokens, out, |block| half(block, 0), levels) };
+    plus_minimums(row, tokens, out, |block| half(block, 2));
+}
+
+/// The levels that `table` gives the 4-bit `codes`, 8 more where a value's bit of `fifths` is set and 8
+/// less where it is clear.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn topped_levels<S: Simd>(fifths: [u8; 4], codes: &[u8; 16], table: &[i8; 16]) -> S::Bytes {
+    // SAFETY: the CPU has `S`'s instruction set.
+    unsafe {
+        let less_8 = S::spread(u32::from_ne_bytes([(-8_i8).cast_unsigned(); 4]));
+        let eights = S::sign(less_8, S::bit_signs(fifths));
+        S::plus(S::nibble_levels(codes, table), eights)
+    }
+}
+
+/// Products of `Q5_0` rows: those of [`q4_0`] with a fifth bit atop each level, so 16 above its own.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn q5_0<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+    // SAFETY: the CPU has `S`'s instruction set.
+    let scale = |block: &[u8; 22]| unsafe { S::half(u16_at(block, 0)) };
+    // SAFETY: the CPU has `S`'s instruction set.
+    let levels = |block: &[u8; 22]| unsafe {
+        topped_levels::<S>(alone(block, 2), codes(block), &FROM_LESS_8)
+    };
+    // SAFETY: the CPU has `S`'s instruction set.
+    unsafe { small_blocks::<S, 22>(row, tokens, out, scale, levels) }
+}
+
+/// Products of `Q5_1` rows: those of [`q4_1`] with a fifth bit atop each level.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn q5_1<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+    // SAFETY: the CPU has `S`'s instruction set.
+    let half = |block: &[u8; 24], at: usize| unsafe { S::half(u16_at(block, at)) };
+    // SAFETY: the CPU has `S`'s instruction set.
+    let levels =
+        |block: &[u8; 24]| unsafe { topped_levels::<S>(alone(block, 4), codes(block), &FROM_8) };
+    // SAFETY: the CPU has `S`'s instruction set.
+    unsafe { small_blocks::<S, 24>(row, tokens, out, |block| half(block, 0), levels) };
     plus_minimums(row, tokens, out, |block| half(block, 2));
 }
 
@@ -1268,7 +1331,7 @@ macro_rules! products_in {
     (#[$features:meta] $simd:ident) => {
         products_in!(#[$features] $simd:
             IQ2_XXS IQ2_XS IQ1_M Q2_K Q3_K Q4_K Q5_K Q6_K Q8_0
-            MXFP4 IQ3_XXS IQ1_S IQ3_S IQ2_S IQ4_NL IQ4_XS Q4_0 Q4_1);
+            MXFP4 IQ3_XXS IQ1_S IQ3_S IQ2_S IQ4_NL IQ4_XS Q4_0 Q4_1 Q5_0 Q5_1);
     };
     (#[$features:meta] $simd:ident: $($kind:ident)*) => {
         pastey::paste! {

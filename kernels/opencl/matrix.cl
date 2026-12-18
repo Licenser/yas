@@ -384,6 +384,31 @@ inline void run_q4_1(__global const Block_q4_1* blocks, int col, float* run) {
     }
 }
 
+// nibble_level's under the value's bit of the fifth bits `qh`.
+inline int topped_level(__global const ushort* qh, const uchar* codes, int v, int k) {
+    return nibble_level(codes, v, k) | (qh[v / 16] >> (v % 16 + k) & 1) << 4;
+}
+
+inline void run_q5_0(__global const Block_q5_0* blocks, int col, float* run) {
+    __global const Block_q5_0* block = blocks + col / 32;
+    uchar codes[8];
+    eight_bytes(block->qs + col % 16, codes);
+    const float d = from_f16(block->d);
+    for (int k = 0; k < 8; ++k) {
+        run[k] = d * (topped_level(block->qh, codes, col % 32, k) - 16);
+    }
+}
+
+inline void run_q5_1(__global const Block_q5_1* blocks, int col, float* run) {
+    __global const Block_q5_1* block = blocks + col / 32;
+    uchar codes[8];
+    eight_bytes(block->qs + col % 16, codes);
+    const float d = from_f16(block->d), m = from_f16(block->m);
+    for (int k = 0; k < 8; ++k) {
+        run[k] = d * topped_level(block->qh, codes, col % 32, k) + m;
+    }
+}
+
 inline void run_iq3_xxs(__global const Block_iq3_xxs* blocks, int col, float* run) {
     __global const Block_iq3_xxs* block = blocks + col / 256;
     const int v = col % 256, sub = v / 32, eighth = (v % 32) / 8;
@@ -442,6 +467,8 @@ MATRIX_KERNEL(iq4_nl, Block_iq4_nl, 32, 8)
 MATRIX_KERNEL(iq4_xs, Block_iq4_xs, 256, 8)
 MATRIX_KERNEL(q4_0, Block_q4_0, 32, 8)
 MATRIX_KERNEL(q4_1, Block_q4_1, 32, 8)
+MATRIX_KERNEL(q5_0, Block_q5_0, 32, 8)
+MATRIX_KERNEL(q5_1, Block_q5_1, 32, 8)
 MATRIX_KERNEL(iq3_xxs, Block_iq3_xxs, 256, 8)
 MATRIX_KERNEL(iq1_s, Block_iq1_s, 256, 8)
 MATRIX_KERNEL(iq3_s, Block_iq3_s, 256, 8)
@@ -990,3 +1017,5 @@ ALL_INT8(iq4_nl, IQ4_NL)
 ALL_INT8(iq4_xs, IQ4_XS)
 ALL_INT8(q4_0, Q4_0)
 ALL_INT8(q4_1, Q4_1)
+ALL_INT8(q5_0, Q5_0)
+ALL_INT8(q5_1, Q5_1)
