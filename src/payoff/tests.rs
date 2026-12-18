@@ -287,9 +287,8 @@ fn a_run_of_slow_steps_does_not_mislead_it() {
     );
 }
 
-/// A server's first steps wait for experts to arrive, which misleads it for one answer at most.
-#[test]
-fn slow_first_steps_mislead_it_for_one_answer_at_most() {
+/// A machine, and the same while its steps wait for experts to arrive.
+const ARRIVING: [Machine; 2] = {
     let machine = Machine {
         plain: 21.0,
         run: 3.0,
@@ -303,23 +302,52 @@ fn slow_first_steps_mislead_it_for_one_answer_at_most() {
         read: 25.0,
         ..machine
     };
-    let easy = Text {
-        ease: 4.0,
-        boast: 0.8,
-    };
+    [machine, arriving]
+};
+
+/// A text whose drafts mostly hit.
+const EASY: Text = Text {
+    ease: 4.0,
+    boast: 0.8,
+};
+
+/// A server's first steps wait for experts to arrive, which misleads it for one answer at most.
+#[test]
+fn slow_first_steps_mislead_it_for_one_answer_at_most() {
+    let [machine, arriving] = ARRIVING;
     let by_hand = Plan::Chances {
         read: 0.4,
         make: 0.0,
     };
     for seed in 0..32 {
         let mut payoff = Payoff::default();
-        decode(arriving, easy, Reader::Payoff(&mut payoff), 20, seed);
-        decode(machine, easy, Reader::Payoff(&mut payoff), 255, seed);
-        let found = decode(machine, easy, Reader::Payoff(&mut payoff), 1000, seed);
-        let set = decode(machine, easy, Reader::Rule(Some(by_hand)), 1000, seed);
+        decode(arriving, EASY, Reader::Payoff(&mut payoff), 20, seed);
+        decode(machine, EASY, Reader::Payoff(&mut payoff), 255, seed);
+        let found = decode(machine, EASY, Reader::Payoff(&mut payoff), 1000, seed);
+        let set = decode(machine, EASY, Reader::Rule(Some(by_hand)), 1000, seed);
         assert!(
             found < set * 1.1,
             "{found:.2} ms a token, {set:.2} by a rule set by hand"
+        );
+    }
+}
+
+/// Where every answer starts with steps that wait for experts, drafting still pays.
+#[test]
+fn slow_starts_of_answers_do_not_mislead_it() {
+    let [machine, arriving] = ARRIVING;
+    for seed in 0..32 {
+        let mut payoff = Payoff::default();
+        let answers = (0..8).map(|answer| {
+            let seed = 8 * seed + answer;
+            decode(arriving, EASY, Reader::Payoff(&mut payoff), 60, seed);
+            let found = decode(machine, EASY, Reader::Payoff(&mut payoff), 255, seed);
+            [found, decode(machine, EASY, Reader::Rule(None), 255, seed)]
+        });
+        let [found, plain] = answers.fold([0.0; 2], |[a, b], [c, d]| [a + c / 8.0, b + d / 8.0]);
+        assert!(
+            found < plain * 0.95,
+            "{found:.2} ms a token, {plain:.2} without drafts"
         );
     }
 }

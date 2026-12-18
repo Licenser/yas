@@ -12,7 +12,13 @@ use std::str::FromStr;
 use std::time::Duration;
 
 /// The drafts that steps read in turn while the costs of drafting are measured.
-const MEASURING: [Plan; 2] = [Plan::Count(1), Plan::Count(3)];
+const MEASURING: [usize; 2] = [1, 3];
+
+/// The steps of each kind that measuring the costs takes.
+const ENOUGH: usize = 5;
+
+/// The most one step strays from the costs, in steps without the drafter: one alone tells little.
+const STRAYS: f64 = 0.5;
 
 /// The weight a drafted step loses with each later one, in what drafts save.
 const FADES: f64 = 1.0 / 16.0;
@@ -254,6 +260,11 @@ pub struct Payoff {
     /// The longest the costs stand, in the same steps: at first as long as they took to measure, as
     /// those steps may have waited for experts to arrive, then twice as long as before.
     stand: Option<f64>,
+    /// The seconds of a step without the drafter and the costs of one with it, as last measured
+    /// together: those in use follow the kinds of steps that go on.
+    together: Option<(f64, Costs)>,
+    /// How much longer steps took than `together` tells, in steps without the drafter.
+    strayed: f64,
     /// The time since a step drafted, in steps without the drafter.
     since_drafted: f64,
 }
@@ -304,7 +315,7 @@ struct Costs {
 }
 
 /// The latest times of steps alike: of the fewest with a median two may be outliers.
-type Times = Timings<5, 31>;
+type Times = Timings<ENOUGH, 31>;
 
 impl Payoff {
     /// How far the next step drafts, or `None` where it goes without the drafter.
@@ -312,7 +323,8 @@ impl Payoff {
     pub fn plan(&self) -> Option<Plan> {
         let plain = self.plain.typical()?;
         let Some(costs) = self.costs() else {
-            return Some(MEASURING[self.measuring.steps % MEASURING.len()]);
+            let drafts = MEASURING[self.measuring.steps % MEASURING.len()];
+            return Some(Plan::Count(drafts));
         };
         let drafted = self.latest.token(costs);
         let lost = (drafted - plain) * self.latest.tokens / self.latest.steps;
@@ -339,6 +351,8 @@ impl Payoff {
         self.plain = Timings::default();
         self.drafted.clear();
         self.measuring = Measuring::default();
+        self.together = None;
+        self.strayed = 0.0;
     }
 
     /// The lowest chance the drafter gives from which on a further draft pays, where one pays to
@@ -412,6 +426,9 @@ impl Payoff {
             self.since_measured = 0.0;
             let first = count(self.measuring.steps);
             self.stand = Some(self.stand.map_or(first, |before| 2.0 * before));
+            self.together = Some((plain, costs));
+        } else if !(slowed && step.chances.is_none()) {
+            self.stray(step);
         }
         self.since_measured += seconds / plain;
         self.since_drafted = match step.chances {
@@ -419,9 +436,36 @@ impl Payoff {
             Some(_) => 0.0,
         };
         let affordable = self.measuring.lost.max(1.0) / SPENT;
-        if self.since_measured >= self.stand.map_or(affordable, |stand| stand.min(affordable)) {
+        let stand = self.stand.map_or(affordable, |stand| stand.min(affordable));
+        if self.since_measured >= stand || self.strayed.abs() >= self.measuring_takes() {
             self.measure_anew();
         }
+    }
+
+    /// Adds how far `step` strays from the costs measured together.
+    fn stray(&mut self, step: Step) {
+        let Some((plain, costs)) = self.together else {
+            return;
+        };
+        let told = step.chances.map_or(plain, |chances| {
+            let further = count(chances.len().saturating_sub(1));
+            costs.run + costs.make * further + costs.read * count(step.read)
+        });
+        let strayed = (step.time.as_secs_f64() - told) / plain;
+        self.strayed += strayed.clamp(-STRAYS, STRAYS);
+    }
+
+    /// What measuring the costs takes beyond the faster way by those measured together, at least
+    /// one step, in steps without the drafter.
+    fn measuring_takes(&self) -> f64 {
+        let Some((plain, costs)) = self.together else {
+            return f64::INFINITY;
+        };
+        let token = plain.min(self.latest.token(costs));
+        let drafted = MEASURING.map(|drafts| costs.run + costs.read * count(drafts));
+        let beyond = |step: f64| (step - token).max(0.0);
+        let beyond = beyond(plain) + drafted.into_iter().map(beyond).sum::<f64>();
+        (count(ENOUGH) * beyond / plain).max(1.0)
     }
 
     /// Learns what the `chances` of a step's drafts are worth and what making further ones gave.
