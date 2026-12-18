@@ -816,7 +816,8 @@ impl<'a> Model<'a> {
     ///
     /// # Errors
     ///
-    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    /// [`GpuError::Driver`] when the GPU cannot do the work, [`GpuError::GaveUp`] when a read's blocks
+    /// gave up waiting for each other; the sequence is then of no use.
     ///
     /// # Panics
     ///
@@ -945,6 +946,8 @@ impl<'a> Model<'a> {
         let logits = (self.output).apply_on_gpu(self.gpu, x.tokens())?;
         held.end()?;
         let logits = self.gpu.download_rows(&logits, last.len() / width)?;
+        // The pass that reads a step's drafts checks the reads that made them too.
+        self.kernels.check_reads()?;
         probes::head_done();
         probes::forward_done(tokens.len());
         Ok(logits)

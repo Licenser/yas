@@ -248,6 +248,8 @@ pub enum GpuError {
     HostWrites(std::io::Error),
     #[error("cannot read an expert from the model's files: {0}")]
     Disk(std::io::Error),
+    #[error("the GPU held back blocks of a kernel that its others waited for, so the pass failed")]
+    GaveUp,
 }
 
 impl GpuError {
@@ -1420,6 +1422,20 @@ impl Gpu {
         (self.stream.resident_groups(function, threads)).map_or(self.multiprocessors, |groups| {
             groups.min(self.multiprocessors)
         })
+    }
+
+    /// Whether the GPU may hold back blocks of a cooperative launch until others end: OpenCL counts
+    /// what runs at once and promises nothing, where CUDA refuses a launch it cannot run at once.
+    pub(crate) fn holds_back_blocks(&self) -> bool {
+        match self.architecture {
+            #[cfg(feature = "cuda")]
+            Architecture::Turing
+            | Architecture::Ampere
+            | Architecture::Ada
+            | Architecture::Blackwell => false,
+            #[cfg(feature = "arc")]
+            Architecture::OpenCl | Architecture::Xe2 => true,
+        }
     }
 
     /// Whether [`Gpu::grouped_products`] takes `matrix`.

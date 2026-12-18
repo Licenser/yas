@@ -14,6 +14,7 @@ use crate::quant::WeightType;
 use crate::qwen4::config::Config;
 use crate::rows::{RowKernels, THREADS, int, spread};
 use half::f16;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The head width `attend_groups` takes, and the query heads that share a key head.
 const GROUP_DIM: usize = 256;
@@ -103,6 +104,10 @@ pub struct Kernels<'g> {
     /// blocks may write, the routed read's count of blocks done, which its last block resets, and
     /// at [`GAVE_UP`] whether a block gave up waiting at the barrier.
     arrived: Buffer<u32>,
+    /// Whether a read ran since the last [`Kernels::check_reads`] whose blocks may have given up.
+    unchecked: AtomicBool,
+    /// Whether blocks gave up, so that no read is persistent any more.
+    gave_up: AtomicBool,
 }
 
 /// The word of [`Kernels::arrived`] that is set once a block gave up waiting: the kernel's
@@ -271,7 +276,40 @@ impl<'g> Kernels<'g> {
             reads,
             functions,
             arrived: gpu.lasting_zeros(GAVE_UP + 1)?,
+            unchecked: AtomicBool::new(false),
+            gave_up: AtomicBool::new(false),
         })
+    }
+
+    /// Checks that the persistent reads so far ran to their end, once the host has waited for them.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::GaveUp`] when blocks of one gave up waiting for the others; reads take the three
+    /// kernels from then on. [`GpuError::Driver`] when the GPU cannot do the work.
+    pub fn check_reads(&self) -> Result<(), GpuError> {
+        let ran = self.unchecked.swap(false, Ordering::Relaxed);
+        if !ran || self.gpu.download(&self.arrived)?[GAVE_UP] == 0 {
+            return Ok(());
+        }
+        self.gave_up.store(true, Ordering::Relaxed);
+        Err(GpuError::GaveUp)
+    }
+
+    /// Notes a persistent read for the next [`Kernels::check_reads`].
+    fn note_read(&self) {
+        if self.gpu.holds_back_blocks() {
+            self.unchecked.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Leaves the kernels as a persistent read does whose blocks gave up.
+    #[cfg(test)]
+    pub(crate) fn give_up(&mut self) {
+        (self.gpu)
+            .upload_at(&[1], &mut self.arrived, GAVE_UP)
+            .unwrap();
+        self.unchecked.store(true, Ordering::Relaxed);
     }
 
     /// The bottleneck of a hyper-connection's read: silu of the first `rank` values of each row of
@@ -468,7 +506,7 @@ impl<'g> Kernels<'g> {
     /// Whether [`Kernels::hyper_read_persistent`] reads the `copies` streams of `dim` values of
     /// `tokens` tokens through `down` and `up`: projections the GPU multiplies a token with in
     /// int8, of types and a shape it has a kernel for, and no more blocks to wait at the barriers
-    /// than the GPU runs at once.
+    /// than the GPU runs at once, as long as none gave up waiting.
     #[must_use]
     pub fn reads_persistent(
         &self,
@@ -480,7 +518,8 @@ impl<'g> Kernels<'g> {
     ) -> bool {
         let (width, rank) = (copies * dim, up.cols());
         let int8 = |m: &&GpuMatrix| self.gpu.takes_int8(m, 1);
-        down.kind() == WeightType::Q8_0
+        !self.gave_up.load(Ordering::Relaxed)
+            && down.kind() == WeightType::Q8_0
             && [down, up].iter().all(int8)
             && (down.cols(), up.rows()) == (width, width)
             && down.rows() >= rank
@@ -613,6 +652,7 @@ impl<'g> Kernels<'g> {
             unsafe { launch.launch_cooperative(config) }?;
             Ok(())
         })?;
+        self.note_read();
         Ok(HyperRead { mixed, projected })
     }
 
@@ -768,6 +808,7 @@ impl<'g> Kernels<'g> {
             unsafe { launch.launch_cooperative(config) }?;
             Ok(())
         })?;
+        self.note_read();
         Ok(RoutedRead {
             read: HyperRead { mixed, projected },
             route: Route { ids, weights },

@@ -3,7 +3,7 @@ use crate::drafting::{Drafting, Verify};
 use crate::experts::PlaceId;
 use crate::experts::limits::PREFETCH_TOKENS;
 use crate::fixture::assert_close;
-use crate::gpu::{Bytes, own_of_each_architecture, several_of_each_architecture};
+use crate::gpu::{Bytes, GpuError, own_of_each_architecture, several_of_each_architecture};
 use crate::model::Model as Loaded;
 use crate::model::fixture::{QWEN4, Tiny, each_of, qwen4};
 use crate::pass::length::SLACK;
@@ -272,6 +272,22 @@ fn the_hottest_experts_take_the_places_of_layers_that_started_whole() {
             let got = each(&model, &tokens, &[TOKENS]);
             assert_close(&got, &want, HALVES, &format!("{count} GPUs"));
         }
+    }
+}
+
+/// A pass in which a read gave up waiting gives that error in place of logits, and a new sequence
+/// the logits from before it.
+#[test]
+fn a_pass_whose_read_gave_up_gives_no_logits() {
+    let (gguf, tokens) = (tiny(LEVELS, VOCAB), text(FEW));
+    for gpu in own_of_each_architecture() {
+        let mut model = among(&gguf, std::slice::from_ref(&gpu), false, EVERY, 0);
+        let want = each(&model, &tokens, &[1; FEW]);
+        model.kernels.give_up();
+        let spoiled = model.forward(&tokens, &mut model.sequence());
+        assert!(matches!(spoiled, Err(GpuError::GaveUp)), "{spoiled:?}");
+        let got = each(&model, &tokens, &[1; FEW]);
+        assert!(bits(&got) == bits(&want), "{:?}", gpu.architecture());
     }
 }
 

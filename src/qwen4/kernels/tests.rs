@@ -1,13 +1,13 @@
-#[cfg(feature = "arc")]
-use super::{GAVE_UP, NORM_WARPS, PERSIST_THREADS};
 use super::{
     GROUP_KEYS, HeadsIn, Kernels, MASK_BLOCK, Mask, MoeParts, PERSIST_TOKENS, Picks, Prepare,
     READ_SHAPE, ROUTE_SHAPE, ReadShape, Route, RouteShape, persistent_blocks,
 };
+#[cfg(feature = "arc")]
+use super::{NORM_WARPS, PERSIST_THREADS};
 use crate::fixture::assert_close;
 use crate::gguf::GgmlType;
 #[cfg(feature = "arc")]
-use crate::gpu::{Architecture, LaunchConfig};
+use crate::gpu::{Architecture, GpuError, LaunchConfig};
 use crate::gpu::{
     Buffer, Each, Gpu, GpuMatrix, Slice, TokenFloats, Tokens, architecture, int8_row_bytes,
 };
@@ -21,6 +21,8 @@ use proptest::prelude::*;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use std::sync::LazyLock;
+#[cfg(feature = "arc")]
+use std::sync::atomic::Ordering;
 
 /// The kernels on a GPU of each architecture.
 static KERNELS: LazyLock<Each<Kernels<'static>>> =
@@ -509,7 +511,8 @@ fn a_persistent_read_takes_the_shapes_it_has_kernels_for() {
     }
 }
 
-/// A persistent read whose blocks do not all run ends, and tells that they gave up waiting.
+/// A persistent read whose blocks all run passes the check. One whose blocks do not ends and fails
+/// the check, once, and reads are no longer persistent.
 #[cfg(feature = "arc")]
 #[test]
 fn a_read_short_of_a_block_gives_up_waiting() {
@@ -525,6 +528,16 @@ fn a_read_short_of_a_block_gives_up_waiting() {
             .map(|(rows, cols)| drawn(gpu, GgmlType::Q8_0, rows, cols, 1));
         let weights = matrices.each_ref().map(GpuMatrix::bytes);
         let [streams, norm] = [2, 3].map(|seed| gpu.upload(&values(seed, width, 1.5)).unwrap());
+        let [down, up] = &matrices;
+        let persistent = || kernels.reads_persistent(down, up, dim, copies, 1);
+        let fits = runs_at_once(&kernels, rows);
+        if fits {
+            kernels
+                .hyper_read_persistent(&streams, &norm, [down, up], dim, copies, 1e-6, None)
+                .unwrap();
+        }
+        kernels.check_reads().unwrap();
+        assert_eq!(persistent(), fits);
         let [mut projected, mut mixed, mut sums] =
             [rows, dim, copies * NORM_WARPS].map(|len| gpu.zeros(len).unwrap());
         let mut x_row = int8_rows(gpu, width, width);
@@ -553,7 +566,10 @@ fn a_read_short_of_a_block_gives_up_waiting() {
         };
         // SAFETY: the arguments are those of the read for a token, its outputs the test's own.
         unsafe { launch.launch(config) }.unwrap();
-        assert_eq!(gpu.download(&kernels.arrived).unwrap()[GAVE_UP], 1);
+        kernels.unchecked.store(true, Ordering::Relaxed);
+        assert!(matches!(kernels.check_reads(), Err(GpuError::GaveUp)));
+        assert!(!persistent());
+        kernels.check_reads().unwrap();
     }
 }
 
