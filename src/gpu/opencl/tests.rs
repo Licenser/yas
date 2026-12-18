@@ -114,6 +114,20 @@ fn memory_is_freed_once_the_queues_are_past_it() {
     assert_eq!(held(), before);
 }
 
+/// Large memory freed serves the next that asks for as much, with no call to the driver.
+#[test]
+fn large_memory_is_taken_from_the_driver_once() {
+    const LARGE: usize = 32 << 20;
+    let Some(device) = device() else { return };
+    let context = Context::new(&device).unwrap();
+    let first = context.alloc(LARGE).unwrap();
+    let taken = context.allocated();
+    context.free(first, LARGE, Vec::new());
+    assert_eq!(context.unused(), LARGE);
+    assert_eq!(context.alloc(LARGE).unwrap(), first);
+    assert_eq!((context.allocated(), context.unused()), (taken, 0));
+}
+
 /// A queue waits for the work another queued before the wait.
 #[test]
 fn a_queue_waits_for_another() {

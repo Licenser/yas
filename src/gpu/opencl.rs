@@ -9,7 +9,7 @@ mod loader;
 #[cfg(test)]
 mod tests;
 
-use heap::{ALONE, BLOCK, Heap};
+use heap::Heap;
 pub(crate) use loader::Loader;
 
 use std::ffi::{CStr, CString, c_char, c_void};
@@ -485,7 +485,7 @@ pub struct Context {
     resident: Option<ResidentCount>,
     /// Bytes of device memory taken from OpenCL and not yet given back.
     allocated: AtomicUsize,
-    /// The blocks small allocations are spans of.
+    /// The blocks small allocations are spans of, and the large allocations.
     heap: Mutex<Heap>,
     /// Memory freed, each with the events the queues reach once no work uses it.
     freed: Mutex<Vec<(u64, usize, Vec<Event>)>>,
@@ -512,16 +512,13 @@ impl fmt::Debug for Context {
 impl Drop for Context {
     fn drop(&mut self) {
         let freed = mem::take(self.freed.get_mut().unwrap_or_else(PoisonError::into_inner));
-        for (at, bytes, done) in freed {
+        for (.., done) in freed {
             for event in &done {
                 event.synchronize().ok();
             }
-            if bytes >= ALONE {
-                self.release(at);
-            }
         }
         let heap = self.heap.get_mut().unwrap_or_else(PoisonError::into_inner);
-        for (at, _) in heap.blocks().collect::<Vec<_>>() {
+        for (at, _) in heap.held().collect::<Vec<_>>() {
             self.release(at);
         }
         if let Ok(api) = api() {
@@ -643,23 +640,45 @@ impl Context {
     /// [`ClError::Call`] when the device cannot hold them.
     pub fn alloc(&self, bytes: usize) -> Result<u64, ClError> {
         self.collect();
-        match self.alloc_spanned(bytes) {
-            Err(error) if error.is_full() && self.wait_for_frees() => self.alloc_spanned(bytes),
-            allocated => allocated,
+        let full = |got: &Result<u64, ClError>| matches!(got, Err(error) if error.is_full());
+        let mut got = self.alloc_held(bytes);
+        if full(&got) && self.wait_for_frees() {
+            got = self.alloc_held(bytes);
         }
+        if full(&got) && self.shed(usize::MAX) {
+            got = self.alloc_held(bytes);
+        }
+        got
     }
 
-    /// `bytes` of device memory: OpenCL's own where they are many, else a span of a block.
-    fn alloc_spanned(&self, bytes: usize) -> Result<u64, ClError> {
-        if bytes >= ALONE {
-            return self.alloc_now(bytes);
-        }
+    /// `bytes` of the memory the heap holds, or of memory taken from OpenCL for it, which kept
+    /// allocations make way for where the device has no more.
+    fn alloc_held(&self, bytes: usize) -> Result<u64, ClError> {
         let mut heap = self.heap.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(at) = heap.take(bytes) {
             return Ok(at);
         }
-        heap.add(self.alloc_now(BLOCK)?, BLOCK);
-        Ok(heap.take(bytes).expect("a span of a whole block"))
+        let size = Heap::grows_by(bytes);
+        let memory = usize::try_from(self.device.memory).unwrap_or(usize::MAX);
+        self.release_all(heap.shed((self.allocated() + size).saturating_sub(memory)));
+        Ok(heap.grow(self.alloc_now(size)?, bytes))
+    }
+
+    /// Gives OpenCL the allocations kept longest back, until they hold `bytes`; whether there were
+    /// any.
+    fn shed(&self, bytes: usize) -> bool {
+        let shed = (self.heap.lock().unwrap_or_else(PoisonError::into_inner)).shed(bytes);
+        let any = !shed.is_empty();
+        self.release_all(shed);
+        any
+    }
+
+    /// Gives `allocations`, at their addresses and with their sizes, back to OpenCL.
+    fn release_all(&self, allocations: impl IntoIterator<Item = (u64, usize)>) {
+        for (at, bytes) in allocations {
+            self.release(at);
+            self.allocated.fetch_sub(bytes, Ordering::Relaxed);
+        }
     }
 
     /// Waits for the work that holds memory freed, and frees it; whether there was any.
@@ -738,17 +757,11 @@ impl Context {
         *freed = kept;
     }
 
-    /// Gives the `bytes` at `at` back to the heap, or to OpenCL.
+    /// Gives the `bytes` at `at` back to the heap, which may give a block back to OpenCL.
     fn give_back(&self, at: u64, bytes: usize) {
-        let released = if bytes >= ALONE {
-            Some((at, bytes))
-        } else {
-            (self.heap.lock().unwrap_or_else(PoisonError::into_inner)).give(at, bytes)
-        };
-        if let Some((at, bytes)) = released {
-            self.release(at);
-            self.allocated.fetch_sub(bytes, Ordering::Relaxed);
-        }
+        self.release_all(
+            (self.heap.lock().unwrap_or_else(PoisonError::into_inner)).give(at, bytes),
+        );
     }
 
     /// Gives the memory at `at` back to OpenCL.

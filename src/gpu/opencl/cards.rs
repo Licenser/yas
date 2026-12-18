@@ -2,6 +2,7 @@
 //! handles.
 
 use super::handles;
+use super::heap::SPAN_ALIGN;
 use super::{ClError, Context, Device, Loader, Program, Queue, Tracking, devices};
 use crate::gpu::{Api, Architecture, Finder, GpuError, Locked, Opened, pci};
 use crate::kernels;
@@ -160,7 +161,8 @@ impl Card {
 
     /// The most bytes one allocation of its memory may hold.
     pub(in crate::gpu) fn largest_allocation(&self) -> usize {
-        usize::try_from(self.context.device().largest_allocation).unwrap_or(usize::MAX)
+        let most = self.context.device().largest_allocation;
+        usize::try_from(most).unwrap_or(usize::MAX) / SPAN_ALIGN * SPAN_ALIGN
     }
 
     /// Bytes its heap holds unused.
