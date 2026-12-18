@@ -611,8 +611,12 @@ fn a_conversation_is_saved_where_a_prompt_does_not_go_on_in_it() {
             let mut conversation = Conversation::new(model, None);
             conversation.spacing = CLOSE;
             let (_, marks) = conversation.resume(&ids(read), users, model, &FORM);
-            conversation.feed(&ids(read), Phase::Answer, model, &marks);
-            conversation.feed(&ids(&[40]), Phase::Answer, model, &marks);
+            conversation
+                .feed(&ids(read), Phase::Answer, model, &marks)
+                .unwrap();
+            conversation
+                .feed(&ids(&[40]), Phase::Answer, model, &marks)
+                .unwrap();
             let mut idle = Idle::new(holding_saved(1, Bytes::mib(64)));
             idle.put(conversation, model);
             let taken = idle.take(&ids(prompt), model, slot, &FORM);
@@ -627,7 +631,9 @@ fn having_read(model: &Model, tokens: &[u32], users: &[u32]) -> Conversation<'st
     let mut conversation = Conversation::new(model, None);
     conversation.spacing = CLOSE;
     let (_, marks) = conversation.resume(&ids(tokens), &at(users), model, &FORM);
-    conversation.feed(&ids(tokens), Phase::Answer, model, &marks);
+    conversation
+        .feed(&ids(tokens), Phase::Answer, model, &marks)
+        .unwrap();
     conversation
 }
 
@@ -641,7 +647,7 @@ fn a_conversation_copied_in_part_leaves_whole() {
         let mut stayed = having_read(model, &read, &[6]).sequence;
         let marks = model.marks(&stayed);
         assert_eq!(marks.len(), 2, "marks to copy");
-        let expected = model.forward(&ids(&[40]), &mut stayed);
+        let expected = model.forward(&ids(&[40]), &mut stayed).unwrap();
         for slices in 0.. {
             let mut idle = Idle::new(holding_saved(1, Bytes::mib(64)));
             idle.put(having_read(model, &read, &[6]), model);
@@ -653,7 +659,7 @@ fn a_conversation_copied_in_part_leaves_whole() {
             let (saved, _) = idle.host.pop().expect("one conversation saved");
             let mut sequence = model.restore(saved.sequence).unwrap();
             assert_eq!(model.marks(&sequence), marks);
-            assert_eq!(model.forward(&ids(&[40]), &mut sequence), expected);
+            assert_eq!(model.forward(&ids(&[40]), &mut sequence).unwrap(), expected);
             if !copied {
                 assert!(slices > 1 + marks.len(), "a part or a mark a slice");
                 break;
@@ -720,7 +726,9 @@ fn a_copy_stays_with_the_conversation_that_reads_on() {
         assert!(!Copying.slice(&mut desk), "no conversation rests");
 
         let Conversation { sequence, .. } = &mut conversation;
-        desk.model.forward(&ids(&on[read.len()..]), sequence);
+        desk.model
+            .forward(&ids(&on[read.len()..]), sequence)
+            .unwrap();
         assert!(!sequence.saving(), "out of date");
         let whole = sequence.copy_bytes();
         desk.idle.put(conversation, desk.model);
@@ -918,14 +926,18 @@ fn follows_marking(
             "the tokens a conversation offers to keep"
         );
         prop_assert_eq!(&conversation.read[..], &prompt[..held]);
-        let logits = conversation.feed(&prompt[held..], Phase::Answer, model, &marks);
-        let fresh = model.forward(&prompt, &mut model.sequence());
+        let logits = conversation
+            .feed(&prompt[held..], Phase::Answer, model, &marks)
+            .unwrap();
+        let fresh = model.forward(&prompt, &mut model.sequence()).unwrap();
         tiny.assert_agree(&logits, &fresh, &format!("{prompt:?} from {held}"));
         prop_assert!(conversation.marked.len() <= ENDS);
         for token in answer {
-            conversation.feed(slice::from_ref(token), Phase::Answer, model, &marks);
+            conversation
+                .feed(slice::from_ref(token), Phase::Answer, model, &marks)
+                .unwrap();
         }
-        conversation.settle(model, DraftCounts::default());
+        conversation.settle(model, DraftCounts::default()).unwrap();
         before = prompt.len();
         reads.push((held, marks.trailer));
     }
@@ -1058,13 +1070,17 @@ fn held(tiny: &Tiny, spacing: Spacing, asked: &[Asked]) -> Vec<usize> {
         let (held, marks) = conversation.resume(prompt, users, model, &ROLES);
         let held = held.0 as usize;
         assert_eq!(&conversation.read[..], &prompt[..held]);
-        let logits = conversation.feed(&prompt[held..], Phase::Answer, model, &marks);
+        let logits = conversation
+            .feed(&prompt[held..], Phase::Answer, model, &marks)
+            .unwrap();
         if tiny.exact() {
-            let fresh = model.forward(prompt, &mut model.sequence());
+            let fresh = model.forward(prompt, &mut model.sequence()).unwrap();
             tiny.assert_agree(&logits, &fresh, &format!("{prompt:?} from {held}"));
         }
         for token in answer {
-            conversation.feed(slice::from_ref(token), Phase::Answer, model, &marks);
+            conversation
+                .feed(slice::from_ref(token), Phase::Answer, model, &marks)
+                .unwrap();
         }
         helds.push(held);
     }
@@ -1181,12 +1197,16 @@ fn a_prompt_that_ends_at_a_mark_without_its_logits_is_read_from_before_it() {
         let prompt: Vec<TokenId> = (2..7).map(TokenId).collect();
         let mut conversation = Conversation::new(model, None);
         let (_, marks) = conversation.resume(&prompt, &[], model, &FORM);
-        let first = conversation.feed(&prompt, Phase::Answer, model, &marks);
+        let first = conversation
+            .feed(&prompt, Phase::Answer, model, &marks)
+            .unwrap();
         conversation.marked.clear();
         let (held, marks) = conversation.resume(&prompt, &[], model, &FORM);
         let held = held.0 as usize;
         assert!(held < prompt.len(), "{held}");
-        let again = conversation.feed(&prompt[held..], Phase::Answer, model, &marks);
+        let again = conversation
+            .feed(&prompt[held..], Phase::Answer, model, &marks)
+            .unwrap();
         assert_eq!(bits(&again), bits(&first));
     });
 }
@@ -1209,11 +1229,15 @@ fn an_answers_draft_counts_are_those_its_decoding_added() {
             let prompt = [&conversation.read[..], &message[..]].concat();
             let (held, marks) = conversation.resume(&prompt, &[], model, &FORM);
             let before = conversation.counts();
-            conversation.feed(&prompt[held.0 as usize..], Phase::Answer, model, &marks);
+            conversation
+                .feed(&prompt[held.0 as usize..], Phase::Answer, model, &marks)
+                .unwrap();
             for token in &answer {
-                conversation.feed(slice::from_ref(token), Phase::Answer, model, &marks);
+                conversation
+                    .feed(slice::from_ref(token), Phase::Answer, model, &marks)
+                    .unwrap();
             }
-            conversation.settle(model, before)
+            conversation.settle(model, before).unwrap()
         });
         assert!(
             first.read > 0 && second.read > 0,

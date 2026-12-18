@@ -111,17 +111,23 @@ impl<'a> Model<'a> {
 
     /// Feeds `tokens` to `sequence` and gives the logits after the last of them.
     ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work; the sequence is then of no use.
+    ///
     /// # Panics
     ///
-    /// When `sequence` is of another model, as the model's own `forward` does, or when the GPU
-    /// cannot do the work.
-    pub fn forward(&self, tokens: &[TokenId], sequence: &mut Sequence) -> Vec<f32> {
+    /// When `sequence` is of another model, and as the model's own `forward` does.
+    pub fn forward(
+        &self,
+        tokens: &[TokenId],
+        sequence: &mut Sequence,
+    ) -> Result<Vec<f32>, GpuError> {
         match (self, sequence) {
             (Self::DeepSeek(model), Sequence::DeepSeek(sequence)) => {
-                model.forward(tokens, sequence)
+                Ok(model.forward(tokens, sequence))
             }
-            (Self::Qwen4(model), Sequence::Qwen4(sequence)) => (model.forward(tokens, sequence))
-                .unwrap_or_else(|err| panic!("the GPU cannot run the pass: {err}")),
+            (Self::Qwen4(model), Sequence::Qwen4(sequence)) => model.forward(tokens, sequence),
             _ => panic!("a sequence of another model"),
         }
     }

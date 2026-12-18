@@ -505,6 +505,10 @@ impl<'d, 'a> Conversation<'d, 'a> {
     /// pass of their own, and at the end, where it keeps the logits. The drafts after a token the
     /// sampler picked are those of `phase`.
     ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when a GPU cannot do the work; the conversation is then of no use.
+    ///
     /// # Panics
     ///
     /// When no tokens are fed where no logits are kept.
@@ -514,23 +518,20 @@ impl<'d, 'a> Conversation<'d, 'a> {
         phase: Phase,
         model: &Model,
         marks: &Marks,
-    ) -> Vec<f32> {
+    ) -> Result<Vec<f32>, GpuError> {
         let held = self.read.len();
         let reached = Position::after(held + tokens.len());
         if tokens.is_empty() {
             let kept = self.marked.last().filter(|(at, _)| *at == reached);
-            return kept
-                .expect("the logits at the mark a prompt ends at")
-                .1
-                .clone();
+            let (_, logits) = kept.expect("the logits at the mark a prompt ends at");
+            return Ok(logits.clone());
         }
         self.read.extend_from_slice(tokens);
         // A token past the prompt's end is one the sampler picked.
         if let (Some(drafting), [token]) = (&mut self.drafts, tokens)
             && held >= marks.end.0 as usize
         {
-            return (drafting.next(model, &mut self.sequence, *token, phase))
-                .unwrap_or_else(|err| panic!("the GPU cannot run the pass: {err}"));
+            return drafting.next(model, &mut self.sequence, *token, phase);
         }
         let mut from = 0;
         if Position::after(held) < marks.end {
@@ -543,13 +544,13 @@ impl<'d, 'a> Conversation<'d, 'a> {
             cuts.dedup();
             for cut in cuts {
                 if cut > from {
-                    self.read_part(&tokens[from..cut], model);
+                    self.read_part(&tokens[from..cut], model)?;
                     from = cut;
                 }
                 self.mark(model);
             }
         }
-        let logits = self.read_part(&tokens[from..], model);
+        let logits = self.read_part(&tokens[from..], model)?;
         if reached == marks.end && self.mark(model) {
             // The earliest leaves first, as the sequence's marks do.
             if self.marked.len() == ENDS {
@@ -557,14 +558,13 @@ impl<'d, 'a> Conversation<'d, 'a> {
             }
             self.marked.push((marks.end, logits.clone()));
         }
-        logits
+        Ok(logits)
     }
 
     /// Feeds `tokens` of a prompt to the sequence in `model` and gives the logits after the last.
-    fn read_part(&mut self, tokens: &[TokenId], model: &Model) -> Vec<f32> {
+    fn read_part(&mut self, tokens: &[TokenId], model: &Model) -> Result<Vec<f32>, GpuError> {
         match &mut self.drafts {
-            Some(drafting) => (drafting.read(model, &mut self.sequence, tokens))
-                .unwrap_or_else(|err| panic!("the GPU cannot run the pass: {err}")),
+            Some(drafting) => drafting.read(model, &mut self.sequence, tokens),
             None => model.forward(tokens, &mut self.sequence),
         }
     }
@@ -585,18 +585,25 @@ impl<'d, 'a> Conversation<'d, 'a> {
 
     /// Takes the drafts the answer passed over out of the sequence in `model`, and gives the
     /// drafts read and kept since the counts `before`.
-    pub(crate) fn settle(&mut self, model: &Model, before: DraftCounts) -> DraftCounts {
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when a GPU cannot do the work; the conversation is then of no use.
+    pub(crate) fn settle(
+        &mut self,
+        model: &Model,
+        before: DraftCounts,
+    ) -> Result<DraftCounts, GpuError> {
         if let Some(drafting) = &mut self.drafts {
-            (drafting.settle(model, &mut self.sequence))
-                .unwrap_or_else(|err| panic!("the GPU cannot take the drafts back: {err}"));
+            drafting.settle(model, &mut self.sequence)?;
         }
         let now = self.counts();
-        DraftCounts {
+        Ok(DraftCounts {
             steps: now.steps - before.steps,
             read: now.read - before.read,
             drafted: now.drafted - before.drafted,
             kept: now.kept - before.kept,
-        }
+        })
     }
 
     /// The drafts read and kept so far.
@@ -1053,9 +1060,11 @@ fn answer<'d, 'a>(
         let held = conversation.read.len();
         let reads = Position::after(held)..Position::after(held + tokens.len());
         idle.fit(model, &mut conversation.sequence, &reads);
-        conversation.feed(tokens, phase, model, &marks)
+        (conversation.feed(tokens, phase, model, &marks))
+            .unwrap_or_else(|err| panic!("the GPU cannot run the pass: {err}"))
     });
-    let drafts = conversation.settle(model, before);
+    let drafts = (conversation.settle(model, before))
+        .unwrap_or_else(|err| panic!("the GPU cannot take the drafts back: {err}"));
     answered.drafted = TokenCount(u32::try_from(drafts.drafted).unwrap_or(u32::MAX));
     answered.drafts_kept = TokenCount(u32::try_from(drafts.kept).unwrap_or(u32::MAX));
     if let (Some(breaker), Some(drafting)) = (breaker, &conversation.drafts) {

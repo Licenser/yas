@@ -85,17 +85,21 @@ pub enum Logits<'a> {
 ///
 /// # Panics
 ///
-/// As [`Model::forward`].
+/// As [`Model::forward`], and when the GPU cannot run a pass.
 #[must_use]
 pub fn greedy(model: &Model, prompt: &[TokenId], count: TokenCount) -> Vec<TokenId> {
     let mut sequence = model.sequence();
-    let mut logits = model.forward(prompt, &mut sequence);
+    let mut next = |tokens: &[TokenId]| {
+        (model.forward(tokens, &mut sequence))
+            .unwrap_or_else(|err| panic!("the GPU cannot run the pass: {err}"))
+    };
+    let mut logits = next(prompt);
     let mut answer = Vec::new();
     while answer.len() < count.0 as usize {
         let token = best(&logits);
         answer.push(token);
         if answer.len() < count.0 as usize {
-            logits = model.forward(&[token], &mut sequence);
+            logits = next(&[token]);
         }
     }
     answer
@@ -107,11 +111,11 @@ pub fn greedy(model: &Model, prompt: &[TokenId], count: TokenCount) -> Vec<Token
 ///
 /// # Errors
 ///
-/// [`GpuError::Driver`] when a GPU cannot finish its work for a hash.
+/// [`GpuError::Driver`] when a GPU cannot do the work.
 ///
 /// # Panics
 ///
-/// As [`Model::forward`], and when a GPU cannot run a pass that reads drafts.
+/// As [`Model::forward`].
 pub fn replay(
     model: &Model,
     drafting: Option<&Drafting>,
@@ -133,7 +137,7 @@ pub fn replay(
     let (_, marks) = conversation.resume(&prompt.tokens, &prompt.users, model, form);
     let mut stage = form.start(&prompt.tokens);
     let start = Instant::now();
-    let mut last = conversation.feed(&prompt.tokens, stage.phase(), model, &marks);
+    let mut last = conversation.feed(&prompt.tokens, stage.phase(), model, &marks)?;
     let read = start.elapsed();
     note(&last)?;
     let (mut steps, mut agreed) = (Vec::with_capacity(answer.len()), 0);
@@ -146,12 +150,12 @@ pub fn replay(
         }
         stage = form.after(stage, token);
         let (phase, start) = (stage.phase(), Instant::now());
-        last = conversation.feed(&[token], phase, model, &marks);
+        last = conversation.feed(&[token], phase, model, &marks)?;
         let time = start.elapsed();
         steps.push(Step { phase, time });
         note(&last)?;
     }
-    let drafts = conversation.settle(model, DraftCounts::default());
+    let drafts = conversation.settle(model, DraftCounts::default())?;
     let greedy = u32::try_from(greedy.unwrap_or(steps.len())).unwrap_or(u32::MAX);
     Ok(Replay {
         prompt: read,
