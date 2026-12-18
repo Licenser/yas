@@ -167,8 +167,8 @@ impl Backend for Ampere {
     fn reads(&self) -> &'static [(WeightType, Reads)] {
         const {
             &[
-                (WeightType::Q4_K, reads!(qwen4, Q4_K, one few)),
-                (WeightType::Q6_K, reads!(qwen4, Q6_K, one few)),
+                (WeightType::Q4_K, reads!(qwen4, Q4_K, one few routed)),
+                (WeightType::Q6_K, reads!(qwen4, Q6_K, one few routed)),
                 (WeightType::Q8_0, reads!(qwen4, Q8_0, one few routed)),
             ]
         }

@@ -655,6 +655,8 @@ PERSISTENT_READS(q8_0, Q8_0)
         }                                                                                                          \
     }
 
+HYPER_READ_ROUTED(q4_k, Q4_K)
+HYPER_READ_ROUTED(q6_k, Q6_K)
 HYPER_READ_ROUTED(q8_0, Q8_0)
 
 // Block `blockIdx.x` of `NAME_ROWS` warps, `single_lanes` lanes a row: a single token's products of the rows of

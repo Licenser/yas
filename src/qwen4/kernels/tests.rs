@@ -526,7 +526,8 @@ fn f32_matrix(gpu: &'static Gpu, values: &[f32], rows: usize) -> GpuMatrix {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(8))]
 
-    /// The routed read gives a token the bits of the read, the router and the route, ties included.
+    /// The routed read gives a token the bits of the read, the router and the route, ties included,
+    /// through each type of up projection it has a kernel for.
     #[test]
     fn a_tokens_routed_read_picks_as_the_router_and_route(
         architecture in architecture(),
@@ -540,7 +541,6 @@ proptest! {
         let bits = |v: &Slice<f32>| floats(gpu, v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
         let width = copies * dim;
         let down = drawn(gpu, GgmlType::Q8_0, rank + copies, width, seed);
-        let up = drawn(gpu, GgmlType::Q8_0, width, rank, seed ^ 1);
         let streams = gpu.upload(&values(seed ^ 2, width, 3.0)).unwrap();
         let weight = gpu.upload(&values(seed ^ 3, width, 1.5)).unwrap();
         let mut router = values(seed ^ 4, experts * dim, 0.05);
@@ -555,26 +555,32 @@ proptest! {
         if !runs_at_once(kernels, down.rows()) {
             return Ok(());
         }
-        prop_assert!(kernels.routes_in_read(&down, &up, &router, dim, copies, used));
+        for kind in UPS {
+            let up = drawn(gpu, kind, width, rank, seed ^ 1);
+            if kernels.routed_read(up.kind(), ROUTE_SHAPE).is_none() {
+                continue;
+            }
+            prop_assert!(kernels.routes_in_read(&down, &up, &router, dim, copies, used));
+            let mut want_rows = int8_rows(gpu, dim, dim);
+            let want = kernels
+                .hyper_read_persistent(&streams, &weight, [&down, &up], dim, copies, 1e-6, Some(&mut *want_rows))
+                .unwrap();
+            let mut logits = gpu.zeros(experts).unwrap();
+            router.apply(gpu, Tokens::Floats(&want.mixed), &mut logits).unwrap();
+            let (ids, weights) = kernels.rows.route(&logits, &bias, used, true, 1.0, Score::Softmax).unwrap();
 
-        let mut want_rows = int8_rows(gpu, dim, dim);
-        let want = kernels
-            .hyper_read_persistent(&streams, &weight, [&down, &up], dim, copies, 1e-6, Some(&mut *want_rows))
-            .unwrap();
-        let mut logits = gpu.zeros(experts).unwrap();
-        router.apply(gpu, Tokens::Floats(&want.mixed), &mut logits).unwrap();
-        let (ids, weights) = kernels.rows.route(&logits, &bias, used, true, 1.0, Score::Softmax).unwrap();
-
-        let mut got_rows = int8_rows(gpu, dim, dim);
-        let got = kernels
-            .hyper_read_routed(&streams, &weight, [&down, &up], &router, &bias, used, 1e-6, Some(&mut *got_rows))
-            .unwrap();
-        let Route { ids: got_ids, weights: got_weights } = &got.route;
-        prop_assert_eq!(bits(&got.read.projected), bits(&want.projected), "projected");
-        prop_assert_eq!(bits(&got.read.mixed), bits(&want.mixed), "mixed");
-        prop_assert_eq!(gpu.download(&got_rows).unwrap(), gpu.download(&want_rows).unwrap(), "int8 row");
-        prop_assert_eq!(gpu.download(got_ids).unwrap(), gpu.download(&ids).unwrap(), "ids");
-        prop_assert_eq!(bits(got_weights), bits(&weights), "weights");
+            let mut got_rows = int8_rows(gpu, dim, dim);
+            let got = kernels
+                .hyper_read_routed(&streams, &weight, [&down, &up], &router, &bias, used, 1e-6, Some(&mut *got_rows))
+                .unwrap();
+            let Route { ids: got_ids, weights: got_weights } = &got.route;
+            prop_assert_eq!(bits(&got.read.projected), bits(&want.projected), "projected before {:?}", kind);
+            prop_assert_eq!(bits(&got.read.mixed), bits(&want.mixed), "mixed through {:?}", kind);
+            let [got_rows, want_rows] = [&got_rows, &want_rows].map(|rows| gpu.download(rows).unwrap());
+            prop_assert_eq!(got_rows, want_rows, "int8 row of {:?}", kind);
+            prop_assert_eq!(gpu.download(got_ids).unwrap(), gpu.download(&ids).unwrap(), "ids of {:?}", kind);
+            prop_assert_eq!(bits(got_weights), bits(&weights), "weights of {:?}", kind);
+        }
     }
 }
 
