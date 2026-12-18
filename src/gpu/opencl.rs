@@ -207,6 +207,7 @@ const CL_DEVICE_TYPE_GPU: u64 = 1 << 2;
 const CL_PLATFORM_VENDOR: u32 = 0x0903;
 const CL_DEVICE_MAX_COMPUTE_UNITS: u32 = 0x1002;
 const CL_DEVICE_MAX_WORK_GROUP_SIZE: u32 = 0x1004;
+const CL_DEVICE_MAX_MEM_ALLOC_SIZE: u32 = 0x1010;
 const CL_DEVICE_GLOBAL_MEM_SIZE: u32 = 0x101F;
 const CL_DEVICE_LOCAL_MEM_SIZE: u32 = 0x1023;
 const CL_DEVICE_NAME: u32 = 0x102B;
@@ -305,6 +306,8 @@ pub struct Device {
     /// Its compute units: on Intel's GPUs, which report execution units there, the Xe-cores.
     pub compute_units: u32,
     pub memory: u64,
+    /// The most bytes one allocation may hold.
+    pub largest_allocation: u64,
     /// Bytes of local memory a work-group may take.
     pub local_memory: u64,
     pub max_group: usize,
@@ -439,6 +442,7 @@ fn described(
             _ => count(CL_DEVICE_MAX_COMPUTE_UNITS)?,
         },
         memory: number(&info(CL_DEVICE_GLOBAL_MEM_SIZE)?),
+        largest_allocation: number(&info(CL_DEVICE_MAX_MEM_ALLOC_SIZE)?),
         local_memory: number(&info(CL_DEVICE_LOCAL_MEM_SIZE)?),
         max_group: usize::try_from(number(&info(CL_DEVICE_MAX_WORK_GROUP_SIZE)?)).unwrap_or(0),
         subgroup_sizes,

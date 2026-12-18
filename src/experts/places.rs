@@ -597,8 +597,7 @@ impl<'a> State<'a> {
             let spans: Vec<Bytes> = here
                 .map(|(&(row, id), _)| Slot::span(self.layer(row).routed.sizes(id)))
                 .collect();
-            let memory = CopyMemory::new(card.gpu, spans.iter().map(|span| span.0).sum())?;
-            slots.push(memory.slots(spans).into_iter());
+            slots.push(card.gpu.slots(&spans)?.into_iter());
         }
         let mut placing = Placing {
             seated: Vec::new(),

@@ -422,25 +422,32 @@ pub(crate) const SPAN_ALIGN: usize = 256;
 pub struct CopyMemory(Option<Arc<Slice<u8>>>);
 
 impl CopyMemory {
-    /// `bytes` of memory on `gpu`, none when `bytes` is 0.
+    /// `bytes` of memory on `gpu`, or the most one allocation may hold; none when `bytes` is 0.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot hold them.
     pub fn new(gpu: &Gpu, bytes: usize) -> Result<Self, GpuError> {
+        Self::whole(gpu, bytes.min(gpu.largest_allocation().0))
+    }
+
+    /// `bytes` of memory on `gpu` in one allocation, none when `bytes` is 0.
+    fn whole(gpu: &Gpu, bytes: usize) -> Result<Self, GpuError> {
         // SAFETY: a copy writes the bytes its matrices read before any work reads them.
         let memory = (bytes > 0).then(|| unsafe { gpu.copies.alloc::<u8>(bytes) });
         Ok(Self(memory.transpose()?.map(Arc::new)))
     }
 
-    /// `bytes` of the memory the passes leave unused on `gpu`, which [`Gpu::take_back`] gives them
-    /// back whole once this and the matrices copied into it are dropped.
+    /// `bytes` of the memory the passes leave unused on `gpu`, or the most one allocation may hold,
+    /// which [`Gpu::take_back`] gives them back whole once this and the matrices copied into it are
+    /// dropped.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot hold them.
     pub fn lent(gpu: &Gpu, bytes: Bytes) -> Result<Self, GpuError> {
         gpu.hand_back()?;
+        let bytes = bytes.min(gpu.largest_allocation());
         let memory = on_api!(Api = &gpu.api =>
             Cuda(device) {
                 let at = device.lent_memory(gpu.copies.cuda(), bytes.0)?;
@@ -2384,6 +2391,15 @@ impl Gpu {
     /// [`GpuError::Driver`] when CUDA cannot tell.
     pub fn free(&self) -> Result<Bytes, GpuError> {
         Ok(self.memory()?.free)
+    }
+
+    /// The most bytes one allocation may hold, which CUDA bounds by the free memory alone.
+    #[must_use]
+    pub fn largest_allocation(&self) -> Bytes {
+        Bytes(on_api!(Api = &self.api =>
+            Cuda(_) { usize::MAX }
+            OpenCl(card) { card.largest_allocation() }
+        ))
     }
 
     /// The memory that new buffers can take: what is free on the GPU, and what its pools or heap

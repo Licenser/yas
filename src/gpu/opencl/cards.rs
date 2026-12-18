@@ -158,6 +158,11 @@ impl Card {
         (total.saturating_sub(self.context.allocated()), total)
     }
 
+    /// The most bytes one allocation of its memory may hold.
+    pub(in crate::gpu) fn largest_allocation(&self) -> usize {
+        usize::try_from(self.context.device().largest_allocation).unwrap_or(usize::MAX)
+    }
+
     /// Bytes its heap holds unused.
     pub(in crate::gpu) fn unused(&self) -> usize {
         self.context.unused()

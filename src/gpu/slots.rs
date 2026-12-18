@@ -130,6 +130,46 @@ impl Slot {
     }
 }
 
+/// `sizes` in as few runs as can lie in an allocation of `most` bytes each, but for a slot that is
+/// larger alone.
+fn allocations(sizes: &[Bytes], most: Bytes) -> Vec<&[Bytes]> {
+    let mut held = 0_usize;
+    let mut starts = vec![0];
+    for (i, size) in sizes.iter().enumerate() {
+        let size = size.0.next_multiple_of(MATRIX_ALIGN);
+        if held > 0 && size > most.0.saturating_sub(held) {
+            starts.push(i);
+            held = 0;
+        }
+        held += size;
+    }
+    let ends = starts.iter().skip(1).copied().chain([sizes.len()]);
+    starts
+        .iter()
+        .zip(ends)
+        .map(|(&start, end)| &sizes[start..end])
+        .collect()
+}
+
+impl Gpu {
+    /// Slots of `sizes` in fresh memory, in as few allocations as the GPU can hold them.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold them.
+    pub fn slots(&self, sizes: &[Bytes]) -> Result<Vec<Slot>, GpuError> {
+        let mut slots = Vec::with_capacity(sizes.len());
+        for sizes in allocations(sizes, self.largest_allocation()) {
+            let spans = sizes
+                .iter()
+                .map(|size| size.0.next_multiple_of(MATRIX_ALIGN));
+            let memory = CopyMemory::whole(self, spans.sum())?;
+            slots.extend(memory.slots(sizes.iter().copied()));
+        }
+        Ok(slots)
+    }
+}
+
 impl CopyMemory {
     /// Slots of `sizes` in its memory, one after another from its start on.
     ///

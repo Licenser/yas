@@ -63,17 +63,17 @@ impl<'a> Hottest<'_, 'a> {
         let off = |&id: &ExpertId| !self.cards.iter().any(|card| card.runs((*row, id)));
         let mut ids: Vec<ExpertId> = (0..routed.count()).map(ExpertId).filter(off).collect();
         ids.sort_by_key(|&id| Reverse(self.heats.of((*row, id))));
-        ids.truncate(match self.most {
-            Some(most) => {
-                let most = most.min(memory.size());
-                let ends = ids.iter().scan(0, |end, &id| {
-                    *end += routed.apart(id).0;
-                    Some(*end)
-                });
-                ends.take_while(|&end| end <= most.0).count()
-            }
-            None => AHEAD_SHARE.of(ids.len()),
+        if self.most.is_none() {
+            ids.truncate(AHEAD_SHARE.of(ids.len()));
+        }
+        let most = self
+            .most
+            .map_or(memory.size(), |most| most.min(memory.size()));
+        let ends = ids.iter().scan(0, |end, &id| {
+            *end += routed.apart(id).0;
+            Some(*end)
         });
+        ids.truncate(ends.take_while(|&end| end <= most.0).count());
         let bytes = Bytes(ids.iter().map(|&id| routed.apart(id).0).sum());
         probes::copied_ahead(*row, bytes);
         let coming = Coming::laid(gpu, &[(&**routed, ids)], memory)?;

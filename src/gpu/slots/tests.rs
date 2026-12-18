@@ -1,7 +1,8 @@
-use super::Slot;
+use super::{Slot, allocations};
 use crate::gguf::GgmlType;
 use crate::gpu::{Buffer, Bytes, CopyMemory, Gpu, GpuMatrix, MATRIX_ALIGN, own_with_stand_ins};
 use crate::matrix::Matrix;
+use proptest::prelude::*;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::thread;
 
@@ -79,5 +80,25 @@ fn a_slot_holds_no_more_than_its_bytes() {
         let reserve = || slots[0].reserve(&[matrix(&bytes)]).map(drop);
         let refusal = catch_unwind(AssertUnwindSafe(reserve)).unwrap_err();
         assert_eq!(refusal.downcast_ref(), Some(&"matrices the slot holds"));
+    }
+}
+
+proptest! {
+    /// Slots lie in order, in allocations no larger than a device gives, and in no more of them than
+    /// that takes: one allocation ends only where the next slot would not fit.
+    #[test]
+    fn slots_lie_in_as_few_allocations_as_hold_them(
+        sizes in prop::collection::vec((1..40_usize).prop_map(|n| Bytes(n * MATRIX_ALIGN)), 0..60),
+        most in (1..200_usize).prop_map(|n| Bytes(n * MATRIX_ALIGN)),
+    ) {
+        let runs = allocations(&sizes, most);
+        prop_assert_eq!(&runs.concat(), &sizes);
+        let total = |run: &[Bytes]| run.iter().map(|size| size.0).sum::<usize>();
+        for run in &runs {
+            prop_assert!(total(run) <= most.0 || run.len() == 1, "{run:?}");
+        }
+        for pair in runs.windows(2) {
+            prop_assert!(total(pair[0]) + pair[1][0].0 > most.0, "{pair:?}");
+        }
     }
 }
