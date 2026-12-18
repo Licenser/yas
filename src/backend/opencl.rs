@@ -82,6 +82,9 @@ macro_rules! opencl_backend {
                     WeightType::Q5_1 => {
                         apart(levels!(matrix, Q5_1, Many::Tiles, Grouped::Tiles, Few::Apart))
                     }
+                    WeightType::Q2_0 => {
+                        apart(levels!(matrix, Q2_0, Many::Tiles, Grouped::Tiles, Few::Apart))
+                    }
                 }
             }
 

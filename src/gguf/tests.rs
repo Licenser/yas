@@ -40,6 +40,8 @@ fn block_layouts_follow_the_ggml_block_structs() {
         (GgmlType::Q5_0, 32, 2 + 4 + 16),
         // d, m, qh[4], qs[16]
         (GgmlType::Q5_1, 32, 2 + 2 + 4 + 16),
+        // d, qs[16]
+        (GgmlType::Q2_0, 64, 2 + 16),
         // d, qs[32]
         (GgmlType::Q8_0, 32, 2 + 32),
         // d, dmin, scales[12], qs[128]
@@ -108,7 +110,7 @@ fn value() -> impl Strategy<Value = Value> {
     ]
 }
 
-const TYPES: [GgmlType; 19] = [
+const TYPES: [GgmlType; 20] = [
     GgmlType::F32,
     GgmlType::F16,
     GgmlType::BF16,
@@ -127,6 +129,7 @@ const TYPES: [GgmlType; 19] = [
     GgmlType::Q4_1,
     GgmlType::Q5_0,
     GgmlType::Q5_1,
+    GgmlType::Q2_0,
     GgmlType::MXFP4,
 ];
 

@@ -529,8 +529,48 @@ fn scaled_total(totals: [i32; 8], d: &[f32; 8]) -> f32 {
     (pairs[0] + pairs[2]) + (pairs[1] + pairs[3])
 }
 
+/// Products of rows of blocks of `B` bytes, `N` to 256 values: of their 32 values `ib`, `scale` gives the
+/// scale and `levels` the signed levels. The integer total of each 32 takes its scale in floats.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn scaled_blocks<S: Simd, const B: usize, const N: usize>(
+    row: &[u8],
+    tokens: &[Q8Token],
+    out: &mut [f32],
+    scale: impl Fn(&[[u8; B]; N], usize) -> f32,
+    levels: impl Fn(&[[u8; B]; N], usize) -> S::Bytes,
+) {
+    let (spans, _) = row.as_chunks::<B>().0.as_chunks::<N>();
+    for (tokens, out) in tokens.chunks(GROUP).zip(out.chunks_mut(GROUP)) {
+        let mut sums = [0.0_f32; GROUP];
+        for (b, blocks) in spans.iter().enumerate() {
+            let d: [f32; 8] = std::array::from_fn(|ib| scale(blocks, ib));
+            let levels: [S::Bytes; 8] = std::array::from_fn(|ib| levels(blocks, ib));
+            // SAFETY: the CPU has `S`'s instruction set, as for each call below.
+            let magnitudes = levels.map(|levels| unsafe { S::abs(levels) });
+            for (sum, token) in sums.iter_mut().zip(tokens) {
+                let (values, _) = token.values.as_chunks::<SUB>();
+                let values = &values[b * BLOCK / SUB..(b + 1) * BLOCK / SUB];
+                let totals = std::array::from_fn(|ib| unsafe {
+                    let signed = S::sign(S::load(&values[ib]), levels[ib]);
+                    S::add(S::zero(), magnitudes[ib], signed, S::ones())
+                });
+                *sum += token.scales[b] * scaled_total(unsafe { S::sums(totals) }, &d);
+            }
+        }
+        out.copy_from_slice(&sums[..out.len()]);
+    }
+}
+
 /// Products of rows of blocks of `B` bytes and 32 values: `scale` gives a block's scale and
-/// `levels` its signed levels. Each block's integer total takes its scale in floats.
+/// `levels` its signed levels.
 ///
 /// # Safety
 ///
@@ -547,26 +587,10 @@ unsafe fn small_blocks<S: Simd, const B: usize>(
     scale: impl Fn(&[u8; B]) -> f32,
     levels: impl Fn(&[u8; B]) -> S::Bytes,
 ) {
-    let (spans, _) = row.as_chunks::<B>().0.as_chunks::<{ BLOCK / SUB }>();
-    for (tokens, out) in tokens.chunks(GROUP).zip(out.chunks_mut(GROUP)) {
-        let mut sums = [0.0_f32; GROUP];
-        for (b, blocks) in spans.iter().enumerate() {
-            let d: [f32; 8] = std::array::from_fn(|ib| scale(&blocks[ib]));
-            let levels: [S::Bytes; 8] = std::array::from_fn(|ib| levels(&blocks[ib]));
-            // SAFETY: the CPU has `S`'s instruction set, as for each call below.
-            let magnitudes = levels.map(|levels| unsafe { S::abs(levels) });
-            for (sum, token) in sums.iter_mut().zip(tokens) {
-                let (values, _) = token.values.as_chunks::<SUB>();
-                let values = &values[b * BLOCK / SUB..(b + 1) * BLOCK / SUB];
-                let totals = std::array::from_fn(|ib| unsafe {
-                    let signed = S::sign(S::load(&values[ib]), levels[ib]);
-                    S::add(S::zero(), magnitudes[ib], signed, S::ones())
-                });
-                *sum += token.scales[b] * scaled_total(unsafe { S::sums(totals) }, &d);
-            }
-        }
-        out.copy_from_slice(&sums[..out.len()]);
-    }
+    let scale = |blocks: &[[u8; B]; 8], ib: usize| scale(&blocks[ib]);
+    let levels = |blocks: &[[u8; B]; 8], ib: usize| levels(&blocks[ib]);
+    // SAFETY: the CPU has `S`'s instruction set.
+    unsafe { scaled_blocks::<S, B, 8>(row, tokens, out, scale, levels) }
 }
 
 /// The 16 bytes of codes that end `block`, after its scale of `B - 16` bytes.
@@ -800,6 +824,38 @@ unsafe fn q5_1<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     // SAFETY: the CPU has `S`'s instruction set.
     unsafe { small_blocks::<S, 24>(row, tokens, out, |block| half(block, 0), levels) };
     plus_minimums(row, tokens, out, |block| half(block, 2));
+}
+
+/// The eight 2-bit codes of `codes`, the lowest first, less 1: a byte each.
+fn codes_less_1(codes: u16) -> u64 {
+    let pairs = u64::from(codes);
+    let pairs = (pairs | pairs << 24) & 0x0000_00FF_0000_00FF;
+    let pairs = (pairs | pairs << 12) & 0x000F_000F_000F_000F;
+    let bytes = (pairs | pairs << 6) & 0x0303_0303_0303_0303;
+    // The top bit set in each byte keeps its subtraction within it.
+    ((bytes | 0x8080_8080_8080_8080) - 0x0101_0101_0101_0101) ^ 0x8080_8080_8080_8080
+}
+
+/// Products of `Q2_0` rows: per 64 values, an f16 scale and 2-bit levels, 1 above their own.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn q2_0<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+    // SAFETY: the CPU has `S`'s instruction set.
+    let scale = |blocks: &[[u8; 18]; 4], ib: usize| unsafe { S::half(u16_at(&blocks[ib / 2], 0)) };
+    let levels = |blocks: &[[u8; 18]; 4], ib: usize| {
+        let codes = |w: usize| codes_less_1(u16_at(&blocks[ib / 2], 2 + 8 * (ib % 2) + 2 * w));
+        // SAFETY: the CPU has `S`'s instruction set.
+        unsafe { S::words(std::array::from_fn(codes)) }
+    };
+    // SAFETY: the CPU has `S`'s instruction set.
+    unsafe { scaled_blocks::<S, 18, 4>(row, tokens, out, scale, levels) }
 }
 
 /// Products of `Q8_0` rows: per 32 values, an f16 scale and 8-bit signed levels.
@@ -1331,7 +1387,7 @@ macro_rules! products_in {
     (#[$features:meta] $simd:ident) => {
         products_in!(#[$features] $simd:
             IQ2_XXS IQ2_XS IQ1_M Q2_K Q3_K Q4_K Q5_K Q6_K Q8_0
-            MXFP4 IQ3_XXS IQ1_S IQ3_S IQ2_S IQ4_NL IQ4_XS Q4_0 Q4_1 Q5_0 Q5_1);
+            MXFP4 IQ3_XXS IQ1_S IQ3_S IQ2_S IQ4_NL IQ4_XS Q4_0 Q4_1 Q5_0 Q5_1 Q2_0);
     };
     (#[$features:meta] $simd:ident: $($kind:ident)*) => {
         pastey::paste! {

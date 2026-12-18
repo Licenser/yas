@@ -664,17 +664,17 @@ extern "C" __global__ void FOUR_BLOCKS matrix_iq4_xs(const BlockIQ4_XS* w, const
         row, x, out, rows, cols, tokens);
 }
 
-// The products of floats with rows of blocks of 32 values: `name_run` gives eight from value `v` of one on.
-#define SMALL_BLOCKS(name, Block)                                                                                \
+// The products of floats with rows of blocks of `VALUES` values: `name_run` gives eight from value `v` of one on.
+#define SMALL_BLOCKS(name, Block, VALUES)                                                                        \
     extern "C" __global__ void FOUR_BLOCKS matrix_##name(const Block* w, const float* x, float* out, int rows,   \
                                                          int cols, int tokens) {                                 \
         const int row = warp_row();                                                                              \
         if (row >= rows) {                                                                                       \
             return;                                                                                              \
         }                                                                                                        \
-        const Block* blocks = w + static_cast<size_t>(row) * (cols / 32);                                        \
-        products<8>([=](int col, float (&run)[8]) { name##_run(blocks[col / 32], col % 32, run); }, row, x, out, \
-                    rows, cols, tokens);                                                                         \
+        const Block* blocks = w + static_cast<size_t>(row) * (cols / VALUES);                                    \
+        products<8>([=](int col, float (&run)[8]) { name##_run(blocks[col / VALUES], col % VALUES, run); }, row, \
+                    x, out, rows, cols, tokens);                                                                 \
     }
 
 // 32 values: a scale, then each value's 4-bit level, values `j` and `j + 16` in byte `j`'s nibbles.
@@ -721,8 +721,8 @@ __device__ __forceinline__ void q4_1_run(const BlockQ4_1& block, int v, float (&
     }
 }
 
-SMALL_BLOCKS(q4_0, BlockQ4_0)
-SMALL_BLOCKS(q4_1, BlockQ4_1)
+SMALL_BLOCKS(q4_0, BlockQ4_0, 32)
+SMALL_BLOCKS(q4_1, BlockQ4_1, 32)
 
 // 32 values: a scale, the fifth bits of their levels, value `j`'s bit `j`, then nibbles as Q4_0's.
 struct BlockQ5_0 {
@@ -771,8 +771,26 @@ __device__ __forceinline__ void q5_1_run(const BlockQ5_1& block, int v, float (&
     }
 }
 
-SMALL_BLOCKS(q5_0, BlockQ5_0)
-SMALL_BLOCKS(q5_1, BlockQ5_1)
+SMALL_BLOCKS(q5_0, BlockQ5_0, 32)
+SMALL_BLOCKS(q5_1, BlockQ5_1, 32)
+
+// 64 values: a scale, then each value's 2-bit level, four in order to a byte.
+struct BlockQ2_0 {
+    __half d;
+    uint16_t qs[8];
+};
+static_assert(sizeof(BlockQ2_0) == 18, "a Q2_0 block is 18 bytes");
+
+__device__ __forceinline__ void q2_0_run(const BlockQ2_0& block, int v, float (&run)[8]) {
+    const int codes = block.qs[v / 8];
+    const float d = __half2float(block.d);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        run[k] = d * ((codes >> (2 * k) & 3) - 1);
+    }
+}
+
+SMALL_BLOCKS(q2_0, BlockQ2_0, 64)
 
 // ggml's IQ3_XXS grid, four magnitudes to an entry, filled when the host loads the module.
 __device__ uint32_t iq3xxs_grid[256];
@@ -1566,6 +1584,37 @@ struct Q5_1Levels {
     }
 };
 
+// The bytes of the four 2-bit codes in the low byte of `codes`, less 1 each.
+__device__ __forceinline__ int codes_less_1(uint32_t codes) {
+    const uint32_t pairs = (codes & 0xFF) * 0x1001u & 0x000F000Fu;
+    return static_cast<int>(__vsub4(pairs * 0x41u & 0x03030303u, 0x01010101u));
+}
+
+// Q2_0's levels are its 2-bit codes less 1, with a scale to each block of 64.
+struct Q2_0Levels {
+    using Block = BlockQ2_0;
+    static constexpr int VALUES = 64;
+    static constexpr int SCALE = 32;
+    static constexpr bool MINIMUMS = false;
+    static constexpr int ROWS = 4;
+    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&)[2]) {
+        // A row holds whole pairs of blocks, 36 bytes, so its odd blocks end on a word and its even ones start on one.
+        const int odd = col / 64 % 2;
+        const uint32_t* words = reinterpret_cast<const uint32_t*>(blocks + col / 64 - odd) + 4 * odd;
+        uint32_t w[5];
+#pragma unroll
+        for (int k = 0; k < 5; ++k) {
+            w[k] = words[k];
+        }
+        d[0] = d[1] = from_f16(static_cast<uint16_t>(w[0] >> (16 * odd)));
+#pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            const uint32_t codes = __funnelshift_rc(w[k / 4], w[k / 4 + 1], 16 + 16 * odd);
+            q[k] = codes_less_1(codes >> (8 * (k % 4)));
+        }
+    }
+};
+
 // IQ1_S's levels are IQ1_M's, eight times the grid value plus its delta's sign; each 32 share one word
 // of their indices' top bits, scale and delta.
 struct Iq1SLevels {
@@ -2188,6 +2237,7 @@ FEW_PRODUCTS(q4_0, Q4_0Levels)
 FEW_PRODUCTS(q4_1, Q4_1Levels)
 FEW_PRODUCTS(q5_0, Q5_0Levels)
 FEW_PRODUCTS(q5_1, Q5_1Levels)
+FEW_PRODUCTS(q2_0, Q2_0Levels)
 
 SINGLE_PRODUCTS(iq2_xxs, Iq2XxsLevels)
 SINGLE_PRODUCTS(iq2_xs, Iq2XsLevels)
@@ -2209,6 +2259,7 @@ SINGLE_PRODUCTS(q4_0, Q4_0Levels)
 SINGLE_PRODUCTS(q4_1, Q4_1Levels)
 SINGLE_PRODUCTS(q5_0, Q5_0Levels)
 SINGLE_PRODUCTS(q5_1, Q5_1Levels)
+SINGLE_PRODUCTS(q2_0, Q2_0Levels)
 
 // The int8 kernels of several tokens on the tensor cores of `Arch`. Each tile of the grouped kernels is three ints:
 // the matrix of `matrices`, its first token and its count; token `i` reads int8 row `x_rows[i]` of `x`, or row `i`

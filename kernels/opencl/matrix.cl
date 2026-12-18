@@ -409,6 +409,15 @@ inline void run_q5_1(__global const Block_q5_1* blocks, int col, float* run) {
     }
 }
 
+inline void run_q2_0(__global const Block_q2_0* blocks, int col, float* run) {
+    __global const Block_q2_0* block = blocks + col / 64;
+    const int codes = block->qs[col % 64 / 8];
+    const float d = from_f16(block->d);
+    for (int k = 0; k < 8; ++k) {
+        run[k] = d * ((codes >> (2 * k) & 3) - 1);
+    }
+}
+
 inline void run_iq3_xxs(__global const Block_iq3_xxs* blocks, int col, float* run) {
     __global const Block_iq3_xxs* block = blocks + col / 256;
     const int v = col % 256, sub = v / 32, eighth = (v % 32) / 8;
@@ -469,6 +478,7 @@ MATRIX_KERNEL(q4_0, Block_q4_0, 32, 8)
 MATRIX_KERNEL(q4_1, Block_q4_1, 32, 8)
 MATRIX_KERNEL(q5_0, Block_q5_0, 32, 8)
 MATRIX_KERNEL(q5_1, Block_q5_1, 32, 8)
+MATRIX_KERNEL(q2_0, Block_q2_0, 64, 8)
 MATRIX_KERNEL(iq3_xxs, Block_iq3_xxs, 256, 8)
 MATRIX_KERNEL(iq1_s, Block_iq1_s, 256, 8)
 MATRIX_KERNEL(iq3_s, Block_iq3_s, 256, 8)
@@ -1019,3 +1029,4 @@ ALL_INT8(q4_0, Q4_0)
 ALL_INT8(q4_1, Q4_1)
 ALL_INT8(q5_0, Q5_0)
 ALL_INT8(q5_1, Q5_1)
+ALL_INT8(q2_0, Q2_0)

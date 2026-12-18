@@ -4,7 +4,7 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 
 /// Blocks, and the values gguf-py decodes them to, written by `testdata/generate.py`.
-const VECTORS: [(GgmlType, &[u8], &[u8]); 22] = [
+const VECTORS: [(GgmlType, &[u8], &[u8]); 23] = [
     (
         GgmlType::F16,
         include_bytes!("testdata/F16.blocks"),
@@ -114,6 +114,11 @@ const VECTORS: [(GgmlType, &[u8], &[u8]); 22] = [
         GgmlType::Q5_1,
         include_bytes!("testdata/Q5_1.blocks"),
         include_bytes!("testdata/Q5_1.values"),
+    ),
+    (
+        GgmlType::Q2_0,
+        include_bytes!("testdata/Q2_0.blocks"),
+        include_bytes!("testdata/Q2_0.values"),
     ),
 ];
 
@@ -243,6 +248,7 @@ fn scaled_kind() -> impl Strategy<Value = (GgmlType, Vec<u8>)> {
         Just(GgmlType::Q4_1),
         Just(GgmlType::Q5_0),
         Just(GgmlType::Q5_1),
+        Just(GgmlType::Q2_0),
     ]
     .prop_flat_map(|kind| (Just(kind), scaled_block(kind)))
 }

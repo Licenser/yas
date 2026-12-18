@@ -52,7 +52,7 @@ macro_rules! weight_types {
 weight_types! {
     F32 F16 BF16
     IQ2_XXS IQ2_XS IQ1_M Q2_K Q3_K Q4_K Q5_K Q6_K Q8_0 MXFP4 IQ3_XXS IQ1_S IQ3_S IQ2_S IQ4_NL IQ4_XS
-    Q4_0 Q4_1 Q5_0 Q5_1
+    Q4_0 Q4_1 Q5_0 Q5_1 Q2_0
 }
 
 impl WeightType {
@@ -84,7 +84,8 @@ impl WeightType {
             | Self::IQ4_NL
             | Self::IQ4_XS
             | Self::Q4_0
-            | Self::Q5_0 => Minimums::None,
+            | Self::Q5_0
+            | Self::Q2_0 => Minimums::None,
         }
     }
 }
@@ -142,6 +143,7 @@ pub fn decoder(kind: WeightType) -> Decode {
         WeightType::Q4_1 => |bytes, out| each(bytes, out, q4_1),
         WeightType::Q5_0 => |bytes, out| each(bytes, out, q5_0),
         WeightType::Q5_1 => |bytes, out| each(bytes, out, q5_1),
+        WeightType::Q2_0 => |bytes, out| each(bytes, out, q2_0),
     }
 }
 
@@ -562,6 +564,14 @@ fn q5_1(block: &[u8; 24], out: &mut [f32; 32]) {
     let (d, m) = (f16_at(block, 0), f16_at(block, 2));
     let fifths = [block[4], block[5], block[6], block[7]];
     topped_nibbles(fifths, &block[8..], out, |q| d * f32::from(q) + m);
+}
+
+/// `d: f16, qs: [u8; 16]`: 2-bit levels, 1 above their own, four in order to a byte.
+fn q2_0(block: &[u8; 18], out: &mut [f32; 64]) {
+    let d = f16_at(block, 0);
+    for (four, &q) in out.as_chunks_mut::<4>().0.iter_mut().zip(&block[2..]) {
+        *four = std::array::from_fn(|j| d * f32::from((q >> (2 * j) & 3).cast_signed() - 1));
+    }
 }
 
 #[cfg(test)]

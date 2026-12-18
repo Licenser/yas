@@ -42,6 +42,11 @@ typedef struct {
 
 typedef struct {
     ushort d;
+    ushort qs[8];
+} Block_q2_0;
+
+typedef struct {
+    ushort d;
     ushort dmin;
     uchar scales[12];
     uchar qh[32];
@@ -283,6 +288,28 @@ inline void decode_q5_1(__global const Block_q5_1* blocks, int col, int* q, floa
             q[8 * i + k] = (int)((codes & 0x0F0F0F0Fu) | sixteens(fifths >> (4 * k)));
             q[8 * i + 4 + k] = (int)((codes >> 4 & 0x0F0F0F0Fu) | sixteens(fifths >> (16 + 4 * k)));
         }
+    }
+}
+
+#define Q2_0_VALUES 64
+#define Q2_0_SCALE 32
+#define Q2_0_MINIMUMS 0
+#define Q2_0_ROWS 4
+#define Q2_0_DOTS 0
+// Q2_0's levels are its 2-bit codes less 1, with a scale to each block of 64.
+inline void decode_q2_0(__global const Block_q2_0* blocks, int col, int* q, float* d, float* m) {
+    // A row holds whole pairs of blocks, 36 bytes, so its odd blocks end on a word and its even ones start on one.
+    const int odd = col / 64 % 2;
+    __global const uint* words = (__global const uint*)(blocks + col / 64 - odd) + 4 * odd;
+    uint w[5];
+    for (int k = 0; k < 5; ++k) {
+        w[k] = words[k];
+    }
+    d[0] = d[1] = from_f16((ushort)(w[0] >> (16 * odd)));
+    for (int k = 0; k < 16; ++k) {
+        const uint codes = funnelshift_rc(w[k / 4], w[k / 4 + 1], 16 + 16 * odd);
+        const uint pairs = (codes >> (8 * (k % 4)) & 0xFF) * 0x1001u & 0x000F000Fu;
+        q[k] = (int)vsub4(pairs * 0x41u & 0x03030303u, 0x01010101u);
     }
 }
 
@@ -594,6 +621,7 @@ inline float row_sum(float sum, int lanes) {
 #define DOTS_Q4_1 dots_by_decode_q4_1
 #define DOTS_Q5_0 dots_by_decode_q5_0
 #define DOTS_Q5_1 dots_by_decode_q5_1
+#define DOTS_Q2_0 dots_by_decode_q2_0
 
 LEVEL_PRODUCTS(q2_k, Q2_K)
 LEVEL_PRODUCTS(q3_k, Q3_K)
@@ -605,3 +633,4 @@ LEVEL_PRODUCTS(q4_0, Q4_0)
 LEVEL_PRODUCTS(q4_1, Q4_1)
 LEVEL_PRODUCTS(q5_0, Q5_0)
 LEVEL_PRODUCTS(q5_1, Q5_1)
+LEVEL_PRODUCTS(q2_0, Q2_0)
