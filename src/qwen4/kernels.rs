@@ -100,9 +100,14 @@ pub struct Kernels<'g> {
     /// The reads in one launch, by the type of their up projection.
     reads: Vec<(WeightType, Reads<Function>)>,
     /// The persistent read's barrier count, left as the next launch reads it, a word its warming
-    /// blocks may write, and the routed read's count of blocks done, which its last block resets.
+    /// blocks may write, the routed read's count of blocks done, which its last block resets, and
+    /// at [`GAVE_UP`] whether a block gave up waiting at the barrier.
     arrived: Buffer<u32>,
 }
+
+/// The word of [`Kernels::arrived`] that is set once a block gave up waiting: the kernel's
+/// `GAVE_UP`.
+const GAVE_UP: usize = 3;
 
 /// The most copies of the streams a single token's read or write in one launch takes, and threads
 /// a block of `hyper_read_up` takes: the kernels' `MOST_COPIES` and `READ_UP_THREADS`.
@@ -265,7 +270,7 @@ impl<'g> Kernels<'g> {
             index: IndexKernels::new(gpu)?,
             reads,
             functions,
-            arrived: gpu.lasting_zeros(3)?,
+            arrived: gpu.lasting_zeros(GAVE_UP + 1)?,
         })
     }
 

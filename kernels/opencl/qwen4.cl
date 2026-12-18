@@ -125,16 +125,26 @@ HYPER_READ_UP(q8_0, Q8_0)
 // barrier.
 inline uint barrier_sense(__global uint* arrived) { return acquire_word(arrived) & 0x80000000u; }
 
+// The word of `arrived` that a block sets when it gives up waiting; a block looks at the count MOST_LOOKS times, about
+// half a second and far over any wait for blocks that run, and at the word every LOOKS of them.
+#define GAVE_UP 3
+#define LOOKS 1024
+#define MOST_LOOKS (1 << 20)
+
 // Waits until the grid's first `blocks` blocks have all arrived, each block's writes before it seen by all after
 // it. Thread `waiter` arrives for its block: block 0 adds 2^31 - (blocks - 1) and the others 1, so the last flips
-// the top bit.
+// the top bit. OpenCL may hold blocks back until others end, so a block gives up where the rest do not come.
 inline void grid_barrier(__global uint* arrived, uint* sense, int blocks, int waiter) {
     device_barrier();
     if (threadIdx_x == waiter) {
         const uint add = blockIdx_x == 0 ? 0x80000000u - (uint)(blocks - 1) : 1u;
         device_fence();
         atomic_add(arrived, add);
-        while ((acquire_word(arrived) & 0x80000000u) == *sense) {
+        for (int looks = 1; (acquire_word(arrived) & 0x80000000u) == *sense; ++looks) {
+            if (looks % LOOKS == 0 && (looks == MOST_LOOKS || acquire_word(arrived + GAVE_UP) != 0)) {
+                atomic_or(arrived + GAVE_UP, 1u);
+                break;
+            }
         }
         *sense ^= 0x80000000u;
     }
@@ -635,7 +645,8 @@ PERSISTENT_READS(q8_0, Q8_0)
             }                                                                                                      \
             sum = warp_sum(sum);                                                                                   \
             if (lane == 0) {                                                                                       \
-                logits[ROUTE_ROWS * b + warp] = sum;                                                               \
+                /* Finite even where the read gave up, so that the picks are experts. */                           \
+                logits[ROUTE_ROWS * b + warp] = fmin(fmax(sum, -FLT_MAX), FLT_MAX);                                \
             }                                                                                                      \
         }                                                                                                          \
         /* The block's logits, then its ticket: the last block sees every block's logits and resets the count. */  \

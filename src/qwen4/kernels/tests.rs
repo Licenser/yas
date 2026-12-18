@@ -1,14 +1,20 @@
+#[cfg(feature = "arc")]
+use super::{GAVE_UP, NORM_WARPS, PERSIST_THREADS};
 use super::{
     GROUP_KEYS, HeadsIn, Kernels, MASK_BLOCK, Mask, MoeParts, PERSIST_TOKENS, Picks, Prepare,
     READ_SHAPE, ROUTE_SHAPE, ReadShape, Route, RouteShape, persistent_blocks,
 };
 use crate::fixture::assert_close;
 use crate::gguf::GgmlType;
+#[cfg(feature = "arc")]
+use crate::gpu::{Architecture, LaunchConfig};
 use crate::gpu::{
     Buffer, Each, Gpu, GpuMatrix, Slice, TokenFloats, Tokens, architecture, int8_row_bytes,
 };
 use crate::matrix::Matrix;
 use crate::quant;
+#[cfg(feature = "arc")]
+use crate::rows::int;
 use crate::rows::{Match, Ngrams, Norm, Score, Squares};
 use half::f16;
 use proptest::prelude::*;
@@ -500,6 +506,54 @@ fn a_persistent_read_takes_the_shapes_it_has_kernels_for() {
         assert!(!reads(&q5(260, 8192), &q8(8192, 256, 2), 2048, 4));
         assert!(!reads(&q8(258, 4096, 4), &q8(4096, 256, 5), 2048, 2));
         assert!(!reads(&q8(132, 8192, 6), &q8(8192, 128, 7), 2048, 4));
+    }
+}
+
+/// A persistent read whose blocks do not all run ends, and tells that they gave up waiting.
+#[cfg(feature = "arc")]
+#[test]
+fn a_read_short_of_a_block_gives_up_waiting() {
+    for kernels in KERNELS.each() {
+        let gpu = kernels.gpu;
+        if !matches!(gpu.architecture(), Architecture::OpenCl | Architecture::Xe2) {
+            continue;
+        }
+        let kernels = Kernels::new(gpu).unwrap();
+        let ReadShape { copies, dim, rank } = READ_SHAPE;
+        let (width, rows) = (copies * dim, rank + copies);
+        let matrices = [(rows, width), (width, rank)]
+            .map(|(rows, cols)| drawn(gpu, GgmlType::Q8_0, rows, cols, 1));
+        let weights = matrices.each_ref().map(GpuMatrix::bytes);
+        let [streams, norm] = [2, 3].map(|seed| gpu.upload(&values(seed, width, 1.5)).unwrap());
+        let [mut projected, mut mixed, mut sums] =
+            [rows, dim, copies * NORM_WARPS].map(|len| gpu.zeros(len).unwrap());
+        let mut x_row = int8_rows(gpu, width, width);
+        let blocks = persistent_blocks(rows, dim, copies);
+        let (sizes, eps, count, null) = ([rows, blocks].map(int), 1e-6_f32, int(1), 0_u64);
+        let mut launch = gpu.launcher(
+            kernels
+                .persistent_read(matrices[1].kind(), READ_SHAPE, 1)
+                .unwrap(),
+        );
+        launch
+            .arg(&*streams)
+            .arg(&*norm)
+            .arg(&weights[0])
+            .arg(&weights[1]);
+        launch.arg(&mut *projected).arg(&mut *mixed).arg(&null);
+        launch
+            .arg(&mut *x_row)
+            .arg(&mut *sums)
+            .arg(&*kernels.arrived);
+        launch.arg(&sizes[0]).arg(&sizes[1]).arg(&eps).arg(&count);
+        let config = LaunchConfig {
+            grid_dim: (u32::try_from(blocks - 1).unwrap(), 1, 1),
+            block_dim: (u32::try_from(PERSIST_THREADS).unwrap(), 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: the arguments are those of the read for a token, its outputs the test's own.
+        unsafe { launch.launch(config) }.unwrap();
+        assert_eq!(gpu.download(&kernels.arrived).unwrap()[GAVE_UP], 1);
     }
 }
 
