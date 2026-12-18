@@ -1,9 +1,8 @@
 //! Compute capability 8 on: asynchronous copies, and int8 tiles of 16 × 8 × 32 on the tensor cores.
 
 use super::{
-    AttendWide, Backend, Common, DeepSeek, Delta, DeltaMany, Few, Grouped, IQ1_M_TABLES,
-    IQ2_XS_TABLES, IQ2_XXS_TABLES, Index, IndexWide, Many, Product, Qwen4, Rows, floats, levels,
-    row_and_tiles, rows_spread,
+    AttendWide, Backend, Common, DeepSeek, Delta, DeltaMany, Few, Grouped, Index, IndexWide, Many,
+    Product, Qwen4, Rows, few_bit, floats, levels, row_and_tiles,
 };
 use crate::kernels::ampere::{deepseek, delta, index, matrix};
 use crate::quant::WeightType;
@@ -24,13 +23,15 @@ macro_rules! decoded {
     };
 }
 
-/// [`Grouped::Halves`] of `$kind`.
+/// [`Grouped::Halves`] of `$kind`, the tables that spread it of `$tables` bytes.
 macro_rules! halves {
-    ($kind:ident) => {
+    ($kind:ident, $tables:expr) => {
         pastey::paste! {
             Grouped::Halves {
                 narrow: matrix::[<HALF_GROUPED_ $kind>],
                 wide: matrix::[<HALF_GROUPED_ $kind _128>],
+                few: matrix::[<HALF_SPREAD_ $kind>],
+                tables: $tables,
             }
         }
     };
@@ -59,26 +60,23 @@ impl Backend for Ampere {
             WeightType::F32 => floats!(matrix, F32),
             WeightType::F16 => floats!(matrix, F16),
             WeightType::BF16 => floats!(matrix, BF16),
-            WeightType::IQ2_XXS => levels!(
+            WeightType::IQ2_XXS => few_bit!(
                 matrix,
                 IQ2_XXS,
-                Many::Tiles,
                 Grouped::Whole(matrix::INT8_WHOLE_IQ2_XXS),
-                rows_spread!(matrix, IQ2_XXS, IQ2_XXS_TABLES)
+                WHOLE
             ),
-            WeightType::IQ2_XS => levels!(
+            WeightType::IQ2_XS => few_bit!(
                 matrix,
                 IQ2_XS,
-                Many::Tiles,
                 Grouped::Whole(matrix::INT8_WHOLE_IQ2_XS),
-                rows_spread!(matrix, IQ2_XS, IQ2_XS_TABLES)
+                WHOLE
             ),
-            WeightType::IQ1_M => levels!(
+            WeightType::IQ1_M => few_bit!(
                 matrix,
                 IQ1_M,
-                Many::Tiles,
                 Grouped::Whole(matrix::INT8_WHOLE_IQ1_M),
-                rows_spread!(matrix, IQ1_M, IQ1_M_TABLES)
+                WHOLE
             ),
             WeightType::Q2_K => by_row!(Q2_K),
             WeightType::Q3_K => by_row!(Q3_K),
@@ -94,11 +92,11 @@ impl Backend for Ampere {
                 row_and_tiles!(matrix, MXFP4)
             ),
             WeightType::IQ3_XXS => {
-                levels!(matrix, IQ3_XXS, Many::Tiles, halves!(IQ3_XXS), Few::Apart)
+                few_bit!(matrix, IQ3_XXS, halves!(IQ3_XXS, 256 * 8 + 128 * 16), TILES)
             }
-            WeightType::IQ1_S => levels!(matrix, IQ1_S, Many::Tiles, halves!(IQ1_S), Few::Apart),
-            WeightType::IQ3_S => levels!(matrix, IQ3_S, Many::Tiles, Grouped::Tiles, Few::Apart),
-            WeightType::IQ2_S => levels!(matrix, IQ2_S, Many::Tiles, halves!(IQ2_S), Few::Apart),
+            WeightType::IQ1_S => few_bit!(matrix, IQ1_S, halves!(IQ1_S, 2048 * 8), TILES),
+            WeightType::IQ3_S => few_bit!(matrix, IQ3_S, Grouped::Tiles, TILES),
+            WeightType::IQ2_S => few_bit!(matrix, IQ2_S, halves!(IQ2_S, 1024 * 16), TILES),
             WeightType::IQ4_NL => levels!(
                 matrix,
                 IQ4_NL,

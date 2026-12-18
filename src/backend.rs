@@ -354,7 +354,15 @@ pub(crate) enum Grouped<K = Entry> {
     /// In int8, a whole block of the matrix at a time.
     Whole(K),
     /// In f16, in tiles of 32 tokens and of 128.
-    Halves { narrow: K, wide: K },
+    Halves {
+        narrow: K,
+        wide: K,
+        /// The rows of all matrices spread over the multiprocessors, a warp to sixteen, with up to 8
+        /// tokens.
+        few: K,
+        /// Bytes of shared memory a block's tables take in `few`, the `TABLES` of its decoder.
+        tables: usize,
+    },
     /// In the tiles of [`Int8`].
     Tiles,
 }
@@ -378,7 +386,7 @@ pub(crate) enum Few<K = Entry> {
         two: K,
         /// Eight that each read one token, for the same floats where a row ends in a few chunks.
         eight: K,
-        /// Eight, for the floats of [`Grouped::Whole`].
+        /// Eight, for the floats of [`Grouped::Whole`] or else of [`Int8`]'s tiles.
         whole: K,
         /// Bytes of shared memory a block's tables take, the `TABLES` of the kernels' decoder.
         tables: usize,
@@ -387,22 +395,29 @@ pub(crate) enum Few<K = Entry> {
     Apart,
 }
 
-/// [`Few::Rows`] of `$kind` in the module `$matrix`, its tables of `$tables` bytes.
+/// The product of `$kind`, levels of a few bits, in the module `$matrix`: `$grouped` beside
+/// [`Few::Rows`], whose `whole` gives the floats of `$sums`, whole blocks or tiles.
 #[cfg(feature = "cuda")]
-macro_rules! rows_spread {
-    ($matrix:ident, $kind:ident, $tables:expr) => {
+macro_rules! few_bit {
+    ($matrix:ident, $kind:ident, $grouped:expr, $sums:ident) => {
         pastey::paste! {
-            crate::backend::Few::Rows {
-                two: $matrix::[<INT8_SPREAD_ $kind _2>],
-                eight: $matrix::[<INT8_SPREAD_ $kind _8>],
-                whole: $matrix::[<INT8_SPREAD_WHOLE_ $kind>],
-                tables: $tables,
-            }
+            crate::backend::levels!(
+                $matrix,
+                $kind,
+                crate::backend::Many::Tiles,
+                $grouped,
+                crate::backend::Few::Rows {
+                    two: $matrix::[<INT8_SPREAD_ $kind _2>],
+                    eight: $matrix::[<INT8_SPREAD_ $kind _8>],
+                    whole: $matrix::[<INT8_SPREAD_ $sums _ $kind>],
+                    tables: crate::backend::[<$kind _TABLES>],
+                }
+            )
         }
     };
 }
 #[cfg(feature = "cuda")]
-use rows_spread;
+use few_bit;
 
 /// [`Few::RowAndTiles`] of `$kind` in the module `$matrix`.
 #[cfg(feature = "cuda")]
@@ -426,6 +441,14 @@ const IQ2_XXS_TABLES: usize = (256 + 128) * 4;
 const IQ2_XS_TABLES: usize = (512 + 128) * 4;
 #[cfg(feature = "cuda")]
 const IQ1_M_TABLES: usize = 2 * 2048 * 4;
+#[cfg(feature = "cuda")]
+const IQ3_XXS_TABLES: usize = 256 * 4 + 128 * 8;
+#[cfg(feature = "cuda")]
+const IQ3_S_TABLES: usize = 512 * 4 + 256 * 8;
+#[cfg(feature = "cuda")]
+const IQ2_S_TABLES: usize = (1024 + 256) * 4;
+#[cfg(feature = "cuda")]
+const IQ1_S_TABLES: usize = 2048 * 4;
 
 /// The product of `$kind`, floats, in the module `$matrix`.
 macro_rules! floats {

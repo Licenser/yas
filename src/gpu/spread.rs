@@ -1,14 +1,15 @@
-//! Products of matrices with a few int8 tokens each, in launches that spread the rows of all their
+//! Products of matrices with a few int8 or f16 tokens each, in launches that spread the rows of all their
 //! matrices over the GPU's multiprocessors.
 
 #[cfg(test)]
 mod tests;
 
 use super::{Gpu, GpuError, GpuMatrix, int8_row_bytes};
-use crate::backend::{Few, Levels};
+use crate::backend::{Few, Grouped, Levels};
 use crate::gpu::{DeviceRepr, LaunchConfig, Slice, ViewMut};
 use crate::kernels::Kernel;
 use crate::quant::WeightType;
+use half::f16;
 
 /// Most matrices a launch takes, the kernels' `SPREAD_MATRICES`.
 const MATRICES: usize = 64;
@@ -21,13 +22,16 @@ const ROWS: usize = 128;
 
 /// Most tokens a matrix takes in a launch of few-bit ones or for [`Sums::Grouped`], the kernels'
 /// `SPREAD_FEW`.
-pub(super) const FEW: usize = 4;
+const FEW: usize = 4;
 
 /// Most tokens a matrix of any other launch takes, the kernels' `SPREAD_MOST`.
 const MOST: usize = 8;
 
 /// Threads in a block, the kernels' `SPREAD_THREADS`.
 const THREADS: u32 = 24 * 32;
+
+/// Lanes of a warp.
+const LANES: usize = 32;
 
 /// What a staged row starts at a multiple of in a block's shared memory.
 const STAGED_ALIGN: usize = 64;
@@ -43,9 +47,29 @@ const COLUMNS: usize = 256;
 pub(super) enum Sums {
     /// Those of the single-token int8 kernels.
     Single,
-    /// Those of the [`super::Grouped::Whole`] kernels, or else of the int8 tiles.
+    /// Those of the [`Grouped::Whole`] kernels, or else of the int8 tiles.
     Grouped,
+    /// Those of the [`Grouped::Halves`] kernels, from f16 tokens.
+    Halves,
 }
+
+impl Sums {
+    /// Bytes of a token's row of `cols` values.
+    const fn row_bytes(self, cols: usize) -> usize {
+        match self {
+            Self::Single | Self::Grouped => int8_row_bytes(cols),
+            Self::Halves => cols * size_of::<f16>(),
+        }
+    }
+
+    /// Bytes a token's row of `cols` values takes in a block's shared memory.
+    const fn staged_bytes(self, cols: usize) -> usize {
+        self.row_bytes(cols).next_multiple_of(STAGED_ALIGN)
+    }
+}
+
+/// Matrices and the span of tokens that each reads.
+pub(super) type Spans<'m> = (Vec<&'m GpuMatrix>, Vec<(usize, usize)>);
 
 /// What gives one order of sums of matrices of one type and shape.
 struct Spreading<'a> {
@@ -73,6 +97,10 @@ impl Levels<Kernel> {
     ) -> Option<Spreading<'_>> {
         // Kernels of a warp to a row take any rows.
         let (kernel, ones, tables, most_tokens, at_once) = match (sums, &self.few) {
+            (Sums::Halves, _) => match &self.grouped {
+                Grouped::Halves { few, tables, .. } => (few, few, *tables, MOST, 16),
+                Grouped::Whole(_) | Grouped::Tiles => return None,
+            },
             (Sums::Single, Few::Row(row) | Few::RowAndTiles { row, .. }) => (row, row, 0, MOST, 1),
             (
                 Sums::Single,
@@ -88,7 +116,7 @@ impl Levels<Kernel> {
             (Sums::Grouped, Few::Rows { whole, tables, .. }) => (whole, whole, *tables, FEW, 8),
             (_, Few::Row(_) | Few::Rows { .. } | Few::Apart) => return None,
         };
-        let most_rows = (shared - tables - POSITIVE) / staged_bytes(cols);
+        let most_rows = (shared - tables - POSITIVE) / sums.staged_bytes(cols);
         (cols.is_multiple_of(COLUMNS) && rows.is_multiple_of(at_once) && most_rows >= FEW)
             .then_some(Spreading {
                 kernel,
@@ -96,19 +124,20 @@ impl Levels<Kernel> {
                 tables,
                 most_rows,
                 most_tokens: most_tokens.min(most_rows),
-                single: at_once > 1,
+                // Two rows fill a warp's lanes.
+                single: at_once > 1 && 2 * chunks(cols) >= LANES,
             })
     }
 }
 
-/// Chunks of 64 of a row's `cols` columns left over by steps of 32 lanes.
-const fn chunks_left(cols: usize) -> usize {
-    cols / 64 % 32
+/// Chunks of 64 of a row's `cols` columns, each a lane's.
+const fn chunks(cols: usize) -> usize {
+    cols / 64
 }
 
-/// Bytes a token's row of `cols` values takes in a block's shared memory.
-const fn staged_bytes(cols: usize) -> usize {
-    int8_row_bytes(cols).next_multiple_of(STAGED_ALIGN)
+/// Chunks of a row's `cols` columns left over by steps of all lanes.
+const fn chunks_left(cols: usize) -> usize {
+    chunks(cols) % LANES
 }
 
 /// The matrices of a launch with their tokens, laid out as the kernels' `Spread`.
@@ -256,9 +285,36 @@ impl Gpu {
             .is_some_and(|spreading| tokens > 1 || spreading.single)
     }
 
+    /// Multiplies those of `matrices`, all of one shape, whose spans of the rows of `x`, or of the
+    /// rows of it that `listed` names, a launch for `sums` takes whole, into the same rows of `out`,
+    /// and gives the other matrices with their spans.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub(super) fn spread_few<'m, T: DeviceRepr>(
+        &self,
+        sums: Sums,
+        (matrices, spans): (&[&'m GpuMatrix], &[(usize, usize)]),
+        x: &Slice<T>,
+        listed: Option<&[u32]>,
+        out: &mut Slice<f32>,
+    ) -> Result<Spans<'m>, GpuError> {
+        let few = |&(matrix, &(_, tokens)): &(&GpuMatrix, &(usize, usize))| {
+            (self.spreading(sums, matrix.kind, (matrix.rows(), matrix.cols())))
+                .is_some_and(|spreading| tokens <= spreading.most_tokens)
+        };
+        let all = matrices.iter().copied().zip(spans);
+        let (few, many): (Vec<_>, Vec<_>) = all.partition(few);
+        let (few, its): (Vec<_>, Vec<_>) = few.into_iter().unzip();
+        let row = |token: usize| listed.map_or(token, |listed| listed[token] as usize);
+        self.spread_products(sums, &few, (&its, 1), row, x, &mut out.slice_mut(..))?;
+        Ok(many.into_iter().unzip())
+    }
+
     /// Multiplies each of `matrices`, all of one shape, with its span of tokens: token `i` of a span
-    /// `(first, tokens)` into row `first + i * step` of products in `out`, reading the int8 row of
-    /// `rounded` that `row` gives for that row of products.
+    /// `(first, tokens)` into row `first + i * step` of products in `out`, reading the row of `x`,
+    /// of the form `sums` takes, that `row` gives for that row of products.
     ///
     /// # Errors
     ///
@@ -267,20 +323,20 @@ impl Gpu {
     /// # Panics
     ///
     /// When [`Gpu::spreads`] refuses a matrix, or the slices do not hold the tokens' rows.
-    pub(super) fn spread_products(
+    pub(super) fn spread_products<T: DeviceRepr>(
         &self,
         sums: Sums,
         matrices: &[&GpuMatrix],
         (spans, step): (&[(usize, usize)], usize),
         row: impl Fn(usize) -> usize,
-        rounded: &Slice<u8>,
+        x: &Slice<T>,
         out: &mut ViewMut<f32>,
     ) -> Result<(), GpuError> {
         let Some(&like) = matrices.first() else {
             return Ok(());
         };
         let (rows, cols) = (like.rows(), like.cols());
-        let held = rounded.len() / int8_row_bytes(cols);
+        let held = x.len() * size_of::<T>() / sums.row_bytes(cols);
         for &kind in WeightType::ALL {
             if !matrices.iter().any(|matrix| matrix.kind == kind) {
                 continue;
@@ -306,8 +362,8 @@ impl Gpu {
                         rows: (places.iter())
                             .map(|&place| {
                                 let row = row(place);
-                                assert!(row < held, "a token's int8 row");
-                                u32::try_from(row).expect("int8 rows fit in u32")
+                                assert!(row < held, "a token's row");
+                                u32::try_from(row).expect("tokens' rows fit in u32")
                             })
                             .collect(),
                     }
@@ -321,8 +377,8 @@ impl Gpu {
                     spreading.kernel
                 };
                 let rows = launch.staged / launch.groups;
-                let shared = spreading.tables + rows * staged_bytes(cols) + POSITIVE;
-                self.launch_spread(kernel, &launch, (like, step), shared, rounded, out)?;
+                let shared = spreading.tables + rows * sums.staged_bytes(cols) + POSITIVE;
+                self.launch_spread(kernel, &launch, (like, step), shared, x, out)?;
             }
             drop(read);
         }
@@ -331,13 +387,13 @@ impl Gpu {
 
     /// Runs `launch` of matrices of the shape of `like` with `shared` bytes of shared memory a
     /// block, a matrix's tokens' products `step` rows apart.
-    fn launch_spread(
+    fn launch_spread<T: DeviceRepr>(
         &self,
         Kernel { name, function, .. }: &Kernel,
         launch: &Launch,
         (like, step): (&GpuMatrix, usize),
         shared: usize,
-        rounded: &Slice<u8>,
+        x: &Slice<T>,
         out: &mut ViewMut<f32>,
     ) -> Result<(), GpuError> {
         let groups = u32::try_from(launch.groups).expect("at most MATRICES");
@@ -356,11 +412,11 @@ impl Gpu {
             .arg(&count)
             .arg(&staged)
             .arg(&step)
-            .arg(rounded)
+            .arg(x)
             .arg(out)
             .arg(&launch.spread);
         self.timed(name, launch.matrices * like.at.len(), || {
-            // SAFETY: the blocks read the rows of the launch's matrices and the rows of `rounded`
+            // SAFETY: the blocks read the rows of the launch's matrices and the rows of `x`
             // it names, and write each matrix's products for its tokens, which `out` holds.
             unsafe { builder.launch(config) }?;
             Ok(())

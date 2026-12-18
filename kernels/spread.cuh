@@ -57,35 +57,38 @@ __device__ __forceinline__ uint32_t to_nibbles(uint32_t ranks) {
     return (ranks | ranks << 2) & 0x33333333;
 }
 
-// Each decoder loads the words of a chunk, 64 columns in part `part` of the block at `block` bytes into `w`, and gives
-// its levels, four to a word, the integer scale of each 64 / SCALES of them, and the block's scale over 8.
+// Each decoder fills its tables from its grid's words, loads the words of a chunk, 64 columns in part `part` of the
+// block at `block` bytes into `w`, and gives its levels, four to a word, the integer scale of each 64 / SCALES of them,
+// and the factor of those scales.
 
-// The four words of 2-byte aligned bytes at `at`, as the aligned words they lie in.
+// The N words of 2-byte aligned bytes at `at`, as the aligned words they lie in.
+template <int N>
 struct Words {
-    uint32_t w[4];
+    uint32_t w[N];
     uint32_t last;
     __device__ __forceinline__ static Words load(const uint8_t* w, uint32_t at) {
         Words words;
         const uint8_t* from = w + (at & ~3u);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < N; ++i) {
             words.w[i] = global_at<uint32_t>(from, 4 * i);
         }
-        words.last = at & 2 ? global_at<uint16_t>(from, 16) : 0;
+        words.last = at & 2 ? global_at<uint16_t>(from, 4 * N) : 0;
         return words;
     }
     __device__ __forceinline__ uint32_t word(int i, uint32_t at) const {
-        return __funnelshift_r(w[i], i < 3 ? w[i + 1] : last, 8 * (at & 2));
+        return __funnelshift_r(w[i], i < N - 1 ? w[i + 1] : last, 8 * (at & 2));
     }
 };
 
 // What the IQ2 decoders share: 8 values to an entry's ranks and seven sign bits.
 template <int GRID_ENTRIES>
 struct Iq2Spread {
-    static constexpr uint32_t ENTRIES = GRID_ENTRIES, SIGNS = 4 * ENTRIES, TABLES = SIGNS + 4 * 128;
+    static constexpr uint32_t WORDS = GRID_ENTRIES / 2, SIGNS = 4 * GRID_ENTRIES, TABLES = SIGNS + 4 * 128;
     static constexpr uint32_t POSITIVE = IQ2_POSITIVE;
-    __device__ __forceinline__ static void fill(uint32_t entry, uint32_t ranks) {
-        shared_at<uint32_t>(4 * entry) = ranks;
+    __device__ __forceinline__ static void fill(uint32_t i, uint32_t word) {
+        shared_at<uint32_t>(8 * i) = to_nibbles(word & 0xFFFF);
+        shared_at<uint32_t>(8 * i + 4) = to_nibbles(word >> 16);
     }
     __device__ __forceinline__ static void fill_signs() { iq2_signs(&shared_at<uint32_t>(SIGNS)); }
     // The levels of an entry and its signs, each given as its word's offset in its table.
@@ -100,12 +103,12 @@ struct Iq2XxsSpread : Iq2Spread<256> {
     static constexpr uint32_t BYTES = 66;
     static constexpr int SCALES = 2;
     struct Chunk {
-        Words words;
+        Words<4> words;
         uint16_t d;
     };
-    __device__ __forceinline__ static const uint16_t* grid() { return iq2xxs_ranks; }
+    __device__ __forceinline__ static const void* grid() { return iq2xxs_ranks; }
     __device__ __forceinline__ static Chunk load(const uint8_t* w, uint32_t block, uint32_t part) {
-        return {Words::load(w, block + 2 + 16 * part), global_at<uint16_t>(w, block)};
+        return {Words<4>::load(w, block + 2 + 16 * part), global_at<uint16_t>(w, block)};
     }
     __device__ __forceinline__ static float decode(const Chunk& chunk, uint32_t block, uint32_t, uint32_t positive,
                                                    uint32_t (&q)[16], int (&s)[SCALES]) {
@@ -127,12 +130,12 @@ struct Iq2XsSpread : Iq2Spread<512> {
     static constexpr uint32_t BYTES = 74;
     static constexpr int SCALES = 4;
     struct Chunk {
-        Words words;
+        Words<4> words;
         uint16_t d, scales;
     };
-    __device__ __forceinline__ static const uint16_t* grid() { return iq2xs_ranks; }
+    __device__ __forceinline__ static const void* grid() { return iq2xs_ranks; }
     __device__ __forceinline__ static Chunk load(const uint8_t* w, uint32_t block, uint32_t part) {
-        return {Words::load(w, block + 2 + 16 * part), global_at<uint16_t>(w, block),
+        return {Words<4>::load(w, block + 2 + 16 * part), global_at<uint16_t>(w, block),
                 global_at<uint16_t>(w, block + 66 + 2 * part)};
     }
     __device__ __forceinline__ static float decode(const Chunk& chunk, uint32_t block, uint32_t, uint32_t positive,
@@ -151,15 +154,19 @@ struct Iq2XsSpread : Iq2Spread<512> {
 
 struct Iq1MSpread {
     // The second half of the table picks the values of the negative delta.
-    static constexpr uint32_t ENTRIES = 2048, TABLES = 2 * 4 * ENTRIES, BYTES = 56;
+    static constexpr uint32_t ENTRIES = 2048, WORDS = ENTRIES / 2, TABLES = 2 * 4 * ENTRIES, BYTES = 56;
     static constexpr uint32_t POSITIVE = IQ1_POSITIVE;
     static constexpr int SCALES = 4;
     struct Chunk {
         uint2 low, scales;
         uint32_t high;
     };
-    __device__ __forceinline__ static const uint16_t* grid() { return iq1s_ranks; }
-    __device__ __forceinline__ static void fill(uint32_t entry, uint32_t ranks) {
+    __device__ __forceinline__ static const void* grid() { return iq1s_ranks; }
+    __device__ __forceinline__ static void fill(uint32_t i, uint32_t word) {
+        fill_entry(2 * i, to_nibbles(word & 0xFFFF));
+        fill_entry(2 * i + 1, to_nibbles(word >> 16));
+    }
+    __device__ __forceinline__ static void fill_entry(uint32_t entry, uint32_t ranks) {
         shared_at<uint32_t>(4 * entry) = ranks;
         shared_at<uint32_t>(4 * (ENTRIES + entry)) = ranks | 0x44444444;
     }
@@ -192,6 +199,208 @@ struct Iq1MSpread {
     }
 };
 
+// What the IQ3 decoders share: 4 magnitudes to an entry, and masks of the levels that the signs of two entries negate.
+template <int GRID_ENTRIES, int SIGN_ENTRIES>
+struct Iq3Spread {
+    static constexpr uint32_t WORDS = GRID_ENTRIES, SIGNS = 4 * GRID_ENTRIES, TABLES = SIGNS + 8 * SIGN_ENTRIES;
+    static constexpr uint32_t POSITIVE = 0;
+    static constexpr int SCALES = 2;
+    __device__ __forceinline__ static void fill(uint32_t i, uint32_t word) { shared_at<uint32_t>(4 * i) = word; }
+    __device__ __forceinline__ static void fill_signs() {
+        if (threadIdx.x < SIGN_ENTRIES) {
+            const uint32_t signs = SIGN_ENTRIES == 128 ? with_parity(threadIdx.x) : threadIdx.x;
+            shared_at<uint2>(SIGNS + 8 * threadIdx.x) = make_uint2(mask(signs & 0xF), mask(signs >> 4));
+        }
+    }
+    __device__ __forceinline__ static uint32_t mask(uint32_t signs) {
+        return (signs * 0x00204081u & 0x01010101u) * 0xFFu;
+    }
+};
+
+struct Iq3XxsSpread : Iq3Spread<256, 128> {
+    static constexpr uint32_t BYTES = 98;
+    struct Chunk {
+        Words<4> entries;
+        Words<2> signs;
+        uint16_t d;
+    };
+    __device__ __forceinline__ static const void* grid() { return iq3xxs_grid; }
+    __device__ __forceinline__ static Chunk load(const uint8_t* w, uint32_t block, uint32_t part) {
+        return {Words<4>::load(w, block + 2 + 16 * part), Words<2>::load(w, block + 66 + 8 * part),
+                global_at<uint16_t>(w, block)};
+    }
+    __device__ __forceinline__ static float decode(const Chunk& chunk, uint32_t block, uint32_t, uint32_t,
+                                                   uint32_t (&q)[16], int (&s)[SCALES]) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const uint32_t signs = chunk.signs.word(i, block + 2);
+            s[i] = static_cast<int>(signs >> 27 | 1);
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint2 masks = shared_at<uint2>(SIGNS + (l ? signs >> (7 * l - 3) & 0x3F8 : signs << 3 & 0x3F8));
+                const uint32_t two = chunk.entries.word(2 * i + l / 2, block + 2) >> (16 * (l % 2));
+                q[8 * i + 2 * l] = negated(shared_at<uint32_t>(two << 2 & 0x3FC), masks.x);
+                q[8 * i + 2 * l + 1] = negated(shared_at<uint32_t>(two >> 6 & 0x3FC), masks.y);
+            }
+        }
+        return __half2float(__ushort_as_half(chunk.d)) * 0.25f;
+    }
+    __device__ __forceinline__ static uint32_t negated(uint32_t levels, uint32_t mask) {
+        return (levels ^ mask) + (mask & 0x01010101u);
+    }
+};
+
+struct Iq3SSpread : Iq3Spread<512, 256> {
+    static constexpr uint32_t BYTES = 110;
+    struct Chunk {
+        Words<4> entries;
+        Words<2> signs;
+        uint16_t d, high;
+        uint8_t scales;
+    };
+    __device__ __forceinline__ static const void* grid() { return iq3s_grid; }
+    __device__ __forceinline__ static Chunk load(const uint8_t* w, uint32_t block, uint32_t part) {
+        return {Words<4>::load(w, block + 2 + 16 * part), Words<2>::load(w, block + 74 + 8 * part),
+                global_at<uint16_t>(w, block), global_at<uint16_t>(w, block + 66 + 2 * part),
+                global_at<uint8_t>(w, block + 106 + part)};
+    }
+    __device__ __forceinline__ static float decode(const Chunk& chunk, uint32_t block, uint32_t, uint32_t,
+                                                   uint32_t (&q)[16], int (&s)[SCALES]) {
+        const uint32_t scales = static_cast<uint32_t>(chunk.scales) << 1;
+        const uint32_t high = static_cast<uint32_t>(chunk.high) << 10;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const uint32_t signs = chunk.signs.word(i, block + 2);
+            s[i] = static_cast<int>(scales >> (4 * i) & 0x1E | 1);
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint2 masks = shared_at<uint2>(SIGNS + (l ? signs >> (8 * l - 3) & 0x7F8 : signs << 3 & 0x7F8));
+                const uint32_t two = chunk.entries.word(2 * i + l / 2, block + 2) >> (16 * (l % 2));
+                const int e = 8 * i + 2 * l;
+                q[e] = negated(shared_at<uint32_t>(two << 2 & 0x3FC | high >> e & 0x400), masks.x);
+                q[e + 1] = negated(shared_at<uint32_t>(two >> 6 & 0x3FC | high >> (e + 1) & 0x400), masks.y);
+            }
+        }
+        return __half2float(__ushort_as_half(chunk.d));
+    }
+    // Odd levels differ from their negatives in all bits but the lowest, set in both.
+    __device__ __forceinline__ static uint32_t negated(uint32_t levels, uint32_t mask) {
+        return (levels ^ mask) | 0x01010101u;
+    }
+};
+
+// Eight values' ranks to an entry and their signs, as Iq2Spread has them.
+struct Iq2SSpread {
+    static constexpr uint32_t WORDS = 2 * 1024, SIGNS = 4 * 1024, TABLES = SIGNS + 4 * 256, BYTES = 82;
+    static constexpr uint32_t POSITIVE = IQ2_POSITIVE;
+    static constexpr int SCALES = 4;
+    struct Chunk {
+        Words<2> entries, signs;
+        uint16_t d, high, scales;
+    };
+    __device__ __forceinline__ static const void* grid() { return iq2s_grid; }
+    __device__ __forceinline__ static void fill(uint32_t i, uint32_t word) {
+        // Bits 4 and 5 of the magnitudes 8, 25 and 43 are their ranks.
+        const uint32_t ranks = word >> 4 & 0x03030303;
+        shared_at<uint16_t>(2 * i) = __byte_perm(ranks | ranks >> 4, 0, 0x4420);
+    }
+    __device__ __forceinline__ static void fill_signs() {
+        if (threadIdx.x < 256) {
+            uint32_t negative = 0;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                negative |= (threadIdx.x >> k & 1) << (4 * k + 2);
+            }
+            shared_at<uint32_t>(SIGNS + 4 * threadIdx.x) = negative;
+        }
+    }
+    __device__ __forceinline__ static Chunk load(const uint8_t* w, uint32_t block, uint32_t part) {
+        return {Words<2>::load(w, block + 2 + 8 * part), Words<2>::load(w, block + 34 + 8 * part),
+                global_at<uint16_t>(w, block), global_at<uint16_t>(w, block + 66 + 2 * part),
+                global_at<uint16_t>(w, block + 74 + 2 * part)};
+    }
+    __device__ __forceinline__ static float decode(const Chunk& chunk, uint32_t block, uint32_t, uint32_t positive,
+                                                   uint32_t (&q)[16], int (&s)[SCALES]) {
+        const uint32_t scales = static_cast<uint32_t>(chunk.scales) << 1;
+        const uint32_t high = static_cast<uint32_t>(chunk.high) << 10;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            s[i] = static_cast<int>(scales >> (4 * i) & 0x1E | 1);
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int k = i % 4;
+            const uint32_t entries = chunk.entries.word(i / 4, block + 2), signs = chunk.signs.word(i / 4, block + 2);
+            const uint32_t entry = (k ? entries >> (8 * k - 2) : entries << 2) & 0x3FC | high >> (2 * i) & 0xC00;
+            const uint32_t sign = (k ? signs >> (8 * k - 2) : signs << 2) & 0x3FC;
+            const uint32_t code = shared_at<uint32_t>(entry) | shared_at<uint32_t>(SIGNS + sign);
+            q[2 * i] = pick_bytes(positive, IQ2_NEGATIVE, code);
+            q[2 * i + 1] = pick_bytes(positive, IQ2_NEGATIVE, code >> 16);
+        }
+        return __half2float(__ushort_as_half(chunk.d)) * 0.125f;
+    }
+};
+
+struct Iq1SSpread {
+    static constexpr uint32_t WORDS = 2048 / 2, TABLES = 4 * 2048, BYTES = 50, POSITIVE = IQ1_POSITIVE;
+    static constexpr int SCALES = 2;
+    struct Chunk {
+        Words<2> entries;
+        uint16_t d, high[2];
+    };
+    __device__ __forceinline__ static const void* grid() { return iq1s_ranks; }
+    __device__ __forceinline__ static void fill(uint32_t i, uint32_t word) {
+        shared_at<uint32_t>(8 * i) = to_nibbles(word & 0xFFFF);
+        shared_at<uint32_t>(8 * i + 4) = to_nibbles(word >> 16);
+    }
+    __device__ __forceinline__ static void fill_signs() {}
+    __device__ __forceinline__ static Chunk load(const uint8_t* w, uint32_t block, uint32_t part) {
+        const uint32_t high = block + 34 + 4 * part;
+        return {Words<2>::load(w, block + 2 + 8 * part), global_at<uint16_t>(w, block),
+                {global_at<uint16_t>(w, high), global_at<uint16_t>(w, high + 2)}};
+    }
+    __device__ __forceinline__ static float decode(const Chunk& chunk, uint32_t block, uint32_t, uint32_t positive,
+                                                   uint32_t (&q)[16], int (&s)[SCALES]) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const uint32_t entries = chunk.entries.word(i, block + 2), high = chunk.high[i];
+            s[i] = static_cast<int>(high >> 11 & 0xE | 1);
+            const uint32_t levels = high & 0x8000 ? IQ1_NEGATIVE : positive;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint32_t low = (k ? entries >> (8 * k - 2) : entries << 2) & 0x3FC;
+                const uint32_t code = shared_at<uint32_t>(low | high << 10 >> (3 * k) & 0x1C00);
+                q[8 * i + 2 * k] = pick_bytes(levels, levels, code);
+                q[8 * i + 2 * k + 1] = pick_bytes(levels, levels, code >> 16);
+            }
+        }
+        return __half2float(__ushort_as_half(chunk.d)) * 0.125f;
+    }
+};
+
+// `Decoder` with a chunk's levels and the float scale of each 64 / SCALES of them.
+template <typename Decoder>
+struct Scaled : Decoder {
+    __device__ __forceinline__ static void scaled(const uint8_t* w, uint32_t block, uint32_t part, uint32_t positive,
+                                                  uint32_t (&q)[16], float (&d)[Decoder::SCALES]) {
+        int s[Decoder::SCALES];
+        const float scale = Decoder::decode(Decoder::load(w, block, part), block, part, positive, q, s);
+#pragma unroll
+        for (int h = 0; h < Decoder::SCALES; ++h) {
+            d[h] = scale * static_cast<float>(s[h]);
+        }
+    }
+};
+
+// How a block stages its tokens: a row's bytes, and where its 16 bytes `quad` go, the first `values` of them levels.
+struct Int8Tokens {
+    __device__ __forceinline__ static size_t row_bytes(int cols) { return int8_row_bytes(cols); }
+    // The values swizzled as `spread_levels` reads them, then the scales.
+    __device__ __forceinline__ static uint32_t place(uint32_t quad, uint32_t values) {
+        return quad < values ? quad ^ (quad >> 3 & 3) : quad;
+    }
+};
+
 // The matrices' shape, the bytes of a row, the decoder's positive bytes, and the rows of products from a matrix's one
 // token to its next.
 struct SpreadShape {
@@ -216,6 +425,7 @@ struct SpreadRows {
 
 // For rows whose weights wait for the tokens.
 struct NothingAhead {
+    using Tokens = Int8Tokens;
     struct Ahead {};
     __device__ __forceinline__ static void begin(const SpreadRows&, const SpreadShape&, Ahead&) {}
 };
@@ -285,13 +495,8 @@ struct SpreadLanes : NothingAhead {
                                                float (&sums)[TOKENS]) {
         const uint32_t block = row_at + (chunk >> 2) * Decoder::BYTES, part = chunk & 3;
         uint32_t q[16];
-        int s[Decoder::SCALES];
         float d[Decoder::SCALES];
-        const float scale = Decoder::decode(Decoder::load(w, block, part), block, part, shape.positive, q, s);
-#pragma unroll
-        for (int h = 0; h < Decoder::SCALES; ++h) {
-            d[h] = scale * static_cast<float>(s[h]);
-        }
+        Scaled<Decoder>::scaled(w, block, part, shape.positive, q, d);
 #pragma unroll
         for (int t = 0; t < TOKENS; ++t) {
             int v[16], dots[Decoder::SCALES];
@@ -453,6 +658,7 @@ struct SpreadTiles : NothingAhead {
 // without minimums are the quicker for decoding their first chunks before the tokens are staged.
 template <typename Levels>
 struct SpreadRow {
+    using Tokens = Int8Tokens;
     static constexpr int ROWS = 1, SCALES = 64 / Levels::SCALE;
     // A lane's chunk of 64 columns, `ready` when decoded ahead.
     struct Ahead {
@@ -524,17 +730,17 @@ struct SpreadRow {
 // What `spread_products` takes in a decoder's place for matrices that decode without tables.
 template <typename Levels>
 struct NoTables {
-    static constexpr uint32_t ENTRIES = 0, TABLES = 0, POSITIVE = 0;
+    static constexpr uint32_t WORDS = 0, TABLES = 0, POSITIVE = 0;
     static constexpr uint32_t BYTES = 256 / Levels::VALUES * sizeof(typename Levels::Block);
     static constexpr int SCALES = 64 / Levels::SCALE;
-    // The levels of chunk `part` of the block at `block` bytes into `w`, and the scale of each 64 / SCALES of them.
+    // As `Scaled` gives them.
     __device__ __forceinline__ static void scaled(const uint8_t* w, uint32_t block, uint32_t part, uint32_t,
                                                   uint32_t (&q)[16], float (&d)[SCALES]) {
         float m[SCALES];
         Levels::decode(reinterpret_cast<const typename Levels::Block*>(w + block), 64 * part,
                        reinterpret_cast<int(&)[16]>(q), d, m);
     }
-    __device__ __forceinline__ static const uint16_t* grid() { return nullptr; }
+    __device__ __forceinline__ static const void* grid() { return nullptr; }
     __device__ __forceinline__ static void fill(uint32_t, uint32_t) {}
     __device__ __forceinline__ static void fill_signs() {}
 };
@@ -558,19 +764,19 @@ __device__ __forceinline__ void spread_tokens(const SpreadRows& to, const Spread
     Rows::template run<TOKENS>(to, shape, x, ahead);
 }
 
-// Fills the block's shared memory with the tables of `Decoder` and the `count` int8 rows of `x` that `rows` names.
-template <typename Decoder>
+// Fills the block's shared memory with the tables of `Decoder` and the `count` rows of `x` that `rows` names.
+template <typename Decoder, typename Tokens>
 __device__ __forceinline__ void spread_stage(const uint32_t* rows, uint32_t count, const uint8_t* x, uint32_t cols,
                                              uint32_t staged_bytes) {
-    constexpr uint32_t PAIRS = Decoder::ENTRIES / 2, EACH = (PAIRS + SPREAD_THREADS - 1) / SPREAD_THREADS;
+    constexpr uint32_t WORDS = Decoder::WORDS, EACH = (WORDS + SPREAD_THREADS - 1) / SPREAD_THREADS;
     constexpr uint32_t AT_ONCE = 4, NONE = 0xFFFFFFFF;
-    const uint32_t me = threadIdx.x, row_bytes = static_cast<uint32_t>(int8_row_bytes(cols)), quads = row_bytes / 16;
+    const uint32_t me = threadIdx.x, row_bytes = static_cast<uint32_t>(Tokens::row_bytes(cols)), quads = row_bytes / 16;
     const uint32_t values = cols / 16, rows_on = SPREAD_THREADS / quads, quads_on = SPREAD_THREADS % quads;
-    uint32_t pairs[EACH + 1];
+    uint32_t words[EACH + 1];
 #pragma unroll
     for (uint32_t i = 0; i < EACH; ++i) {
-        const uint32_t pair = me + i * SPREAD_THREADS;
-        pairs[i] = pair < PAIRS ? reinterpret_cast<const uint32_t*>(Decoder::grid())[pair] : 0;
+        const uint32_t word = me + i * SPREAD_THREADS;
+        words[i] = word < WORDS ? static_cast<const uint32_t*>(Decoder::grid())[word] : 0;
     }
     // A thread's 16 bytes are SPREAD_THREADS apart, several loads of them under way at once beside the tables'.
     uint32_t row = me / quads, quad = me % quads;
@@ -581,8 +787,7 @@ __device__ __forceinline__ void spread_stage(const uint32_t* rows, uint32_t coun
         for (uint32_t k = 0; k < AT_ONCE; ++k) {
             to[k] = NONE;
             if (row < count) {
-                // The values swizzled as `spread_dots` reads them, then the scales.
-                to[k] = row * staged_bytes + 16 * (quad < values ? quad ^ (quad >> 3 & 3) : quad);
+                to[k] = row * staged_bytes + 16 * Tokens::place(quad, values);
                 got[k] = global_at<int4>(x + static_cast<size_t>(rows[row]) * row_bytes, 16 * quad);
             }
             row += rows_on + (quad + quads_on >= quads);
@@ -592,10 +797,9 @@ __device__ __forceinline__ void spread_stage(const uint32_t* rows, uint32_t coun
             Decoder::fill_signs();
 #pragma unroll
             for (uint32_t i = 0; i < EACH; ++i) {
-                const uint32_t pair = me + i * SPREAD_THREADS;
-                if (pair < PAIRS) {
-                    Decoder::fill(2 * pair, to_nibbles(pairs[i] & 0xFFFF));
-                    Decoder::fill(2 * pair + 1, to_nibbles(pairs[i] >> 16));
+                const uint32_t word = me + i * SPREAD_THREADS;
+                if (word < WORDS) {
+                    Decoder::fill(word, words[i]);
                 }
             }
         }
@@ -629,9 +833,10 @@ __device__ __forceinline__ void spread_products(const Spread& spread, int count,
     if (i < all) {
         Rows::begin(rows_at<Rows>(spread, from, i, shape, out), shape, ahead);
     }
-    const uint32_t staged_bytes = (static_cast<uint32_t>(int8_row_bytes(cols)) + 63) & ~63u;
+    const uint32_t staged_bytes = (static_cast<uint32_t>(Rows::Tokens::row_bytes(cols)) + 63) & ~63u;
     const uint32_t positive_at = Decoder::TABLES + staged_rows * staged_bytes;
-    spread_stage<Decoder>(spread.staged + blockIdx.y * staged_rows, staged_rows, x, cols, staged_bytes);
+    spread_stage<Decoder, typename Rows::Tokens>(spread.staged + blockIdx.y * staged_rows, staged_rows, x, cols,
+                                                 staged_bytes);
     if (threadIdx.x == 0) {
         shared_at<uint32_t>(positive_at) = Decoder::POSITIVE;
     }
@@ -662,6 +867,10 @@ __device__ __forceinline__ void spread_products(const Spread& spread, int count,
 SPREAD_SINGLE(iq2_xxs, Iq2XxsSpread)
 SPREAD_SINGLE(iq2_xs, Iq2XsSpread)
 SPREAD_SINGLE(iq1_m, Iq1MSpread)
+SPREAD_SINGLE(iq3_xxs, Iq3XxsSpread)
+SPREAD_SINGLE(iq3_s, Iq3SSpread)
+SPREAD_SINGLE(iq2_s, Iq2SSpread)
+SPREAD_SINGLE(iq1_s, Iq1SSpread)
 
 // The products a single token's kernels give, for up to SPREAD_MOST tokens.
 #define SPREAD_ROW(name, Levels)                                                                                 \
@@ -694,3 +903,7 @@ SPREAD_WHOLE(iq1_m, Iq1MSpread)
 
 SPREAD_TILES(mxfp4, NoTables<Mxfp4Levels>)
 SPREAD_TILES(iq4_nl, NoTables<Iq4NlLevels>)
+SPREAD_TILES(iq3_xxs, Scaled<Iq3XxsSpread>)
+SPREAD_TILES(iq3_s, Scaled<Iq3SSpread>)
+SPREAD_TILES(iq2_s, Scaled<Iq2SSpread>)
+SPREAD_TILES(iq1_s, Scaled<Iq1SSpread>)

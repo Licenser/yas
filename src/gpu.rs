@@ -1226,7 +1226,7 @@ impl<'a> GroupedKernels<'a> {
     }
 }
 
-/// `levels` loaded by `loader`, their [`Few`] kernels for blocks of up to `spread` bytes of shared
+/// `levels` loaded by `loader`, the kernels that spread for blocks of up to `spread` bytes of shared
 /// memory.
 fn load_levels(levels: &Levels, loader: &Loader, spread: u32) -> Result<Levels<Kernel>, GpuError> {
     let load = |entry| loader.kernel(entry);
@@ -1247,9 +1247,16 @@ fn load_levels(levels: &Levels, loader: &Loader, spread: u32) -> Result<Levels<K
         },
         grouped: match levels.grouped {
             Grouped::Whole(whole) => Grouped::Whole(sharing(whole, WHOLE_SHARED)?),
-            Grouped::Halves { narrow, wide } => Grouped::Halves {
+            Grouped::Halves {
+                narrow,
+                wide,
+                few,
+                tables,
+            } => Grouped::Halves {
                 narrow: load(narrow)?,
                 wide: load(wide)?,
+                few: sharing(few, spread)?,
+                tables,
             },
             Grouped::Tiles => Grouped::Tiles,
         },
@@ -1562,18 +1569,8 @@ impl Gpu {
             "matrices with grouped kernels"
         );
         // A tile takes as long for one token as for a whole tile of them.
-        let few = |&(matrix, &(_, tokens)): &(&GpuMatrix, &(usize, usize))| {
-            tokens <= spread::FEW && self.spreads(Sums::Grouped, matrix, tokens)
-        };
-        let all = matrices.iter().copied().zip(spans);
-        let (few, many): (Vec<_>, Vec<_>) = all.partition(few);
-        if !few.is_empty() {
-            let (matrices, spans): (Vec<_>, Vec<_>) = few.into_iter().unzip();
-            let row = |token: usize| listed.map_or(token, |listed| listed[token] as usize);
-            let out = &mut out.slice_mut(..);
-            self.spread_products(Sums::Grouped, &matrices, (&spans, 1), row, rounded, out)?;
-        }
-        let (matrices, spans): (Vec<_>, Vec<_>) = many.into_iter().unzip();
+        let (matrices, spans) =
+            self.spread_few(Sums::Grouped, (matrices, spans), rounded, listed, out)?;
         self.grouped_with(&matrices, &spans, rounded, listed, out, |kind| {
             let levels = self
                 .levels_of(kind)
@@ -2284,9 +2281,10 @@ impl Gpu {
         listed: Option<&[u32]>,
         out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
-        self.grouped_with(matrices, spans, x, listed, out, |kind| {
+        let (matrices, spans) = self.spread_few(Sums::Halves, (matrices, spans), x, listed, out)?;
+        self.grouped_with(&matrices, &spans, x, listed, out, |kind| {
             let grouped = self.levels_of(kind).map(|levels| &levels.grouped);
-            let Some(Grouped::Halves { narrow, wide }) = grouped else {
+            let Some(Grouped::Halves { narrow, wide, .. }) = grouped else {
                 panic!("an f16 kernel for each expert");
             };
             GroupedKernels::tiles([wide, narrow])

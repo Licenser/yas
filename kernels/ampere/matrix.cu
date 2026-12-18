@@ -3,6 +3,7 @@
 #include "../ampere.cuh"
 #include "../matrix.cuh"
 #include "../spread.cuh"
+#include "../spread_halves.cuh"
 
 INT8_PRODUCTS(Ampere, iq2_xxs, Iq2XxsLevels)
 INT8_PRODUCTS(Ampere, iq2_xs, Iq2XsLevels)
@@ -29,6 +30,10 @@ INT8_PRODUCTS(Ampere, q2_0, Q2_0Levels)
 HALF_PRODUCTS(Ampere, iq3_xxs, Iq3XxsLevels)
 HALF_PRODUCTS(Ampere, iq1_s, Iq1SLevels)
 HALF_PRODUCTS(Ampere, iq2_s, Iq2SLevels)
+
+SPREAD_HALVES(Ampere, iq3_xxs, Iq3XxsHalves)
+SPREAD_HALVES(Ampere, iq1_s, Iq1SHalves)
+SPREAD_HALVES(Ampere, iq2_s, Iq2SHalves)
 
 INT8_WHOLE(Ampere, iq2_xxs, Iq2XxsWhole)
 INT8_WHOLE(Ampere, iq2_xs, Iq2XsWhole)

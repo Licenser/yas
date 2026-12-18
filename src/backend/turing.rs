@@ -1,9 +1,8 @@
 //! Compute capability 7.5: int8 tiles of 16 × 16 × 16 on the tensor cores.
 
 use super::{
-    AttendWide, Backend, Common, DeepSeek, Delta, DeltaMany, Few, Grouped, IQ1_M_TABLES,
-    IQ2_XS_TABLES, IQ2_XXS_TABLES, Index, IndexWide, Many, Product, Qwen4, Rows, floats, levels,
-    row_and_tiles, rows_spread,
+    AttendWide, Backend, Common, DeepSeek, Delta, DeltaMany, Few, Grouped, Index, IndexWide, Many,
+    Product, Qwen4, Rows, few_bit, floats, levels, row_and_tiles,
 };
 use crate::kernels::turing::matrix;
 use crate::quant::WeightType;
@@ -31,27 +30,9 @@ impl Backend for Turing {
             WeightType::F32 => floats!(matrix, F32),
             WeightType::F16 => floats!(matrix, F16),
             WeightType::BF16 => floats!(matrix, BF16),
-            WeightType::IQ2_XXS => levels!(
-                matrix,
-                IQ2_XXS,
-                Many::Tiles,
-                Grouped::Tiles,
-                rows_spread!(matrix, IQ2_XXS, IQ2_XXS_TABLES)
-            ),
-            WeightType::IQ2_XS => levels!(
-                matrix,
-                IQ2_XS,
-                Many::Tiles,
-                Grouped::Tiles,
-                rows_spread!(matrix, IQ2_XS, IQ2_XS_TABLES)
-            ),
-            WeightType::IQ1_M => levels!(
-                matrix,
-                IQ1_M,
-                Many::Tiles,
-                Grouped::Tiles,
-                rows_spread!(matrix, IQ1_M, IQ1_M_TABLES)
-            ),
+            WeightType::IQ2_XXS => few_bit!(matrix, IQ2_XXS, Grouped::Tiles, WHOLE),
+            WeightType::IQ2_XS => few_bit!(matrix, IQ2_XS, Grouped::Tiles, WHOLE),
+            WeightType::IQ1_M => few_bit!(matrix, IQ1_M, Grouped::Tiles, WHOLE),
             WeightType::Q2_K => by_row!(Q2_K),
             WeightType::Q3_K => by_row!(Q3_K),
             WeightType::Q4_K => by_row!(Q4_K),
@@ -65,12 +46,10 @@ impl Backend for Turing {
                 Grouped::Tiles,
                 row_and_tiles!(matrix, MXFP4)
             ),
-            WeightType::IQ3_XXS => {
-                levels!(matrix, IQ3_XXS, Many::Tiles, Grouped::Tiles, Few::Apart)
-            }
-            WeightType::IQ1_S => levels!(matrix, IQ1_S, Many::Tiles, Grouped::Tiles, Few::Apart),
-            WeightType::IQ3_S => levels!(matrix, IQ3_S, Many::Tiles, Grouped::Tiles, Few::Apart),
-            WeightType::IQ2_S => levels!(matrix, IQ2_S, Many::Tiles, Grouped::Tiles, Few::Apart),
+            WeightType::IQ3_XXS => few_bit!(matrix, IQ3_XXS, Grouped::Tiles, TILES),
+            WeightType::IQ1_S => few_bit!(matrix, IQ1_S, Grouped::Tiles, TILES),
+            WeightType::IQ3_S => few_bit!(matrix, IQ3_S, Grouped::Tiles, TILES),
+            WeightType::IQ2_S => few_bit!(matrix, IQ2_S, Grouped::Tiles, TILES),
             WeightType::IQ4_NL => levels!(
                 matrix,
                 IQ4_NL,
