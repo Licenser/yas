@@ -1266,102 +1266,20 @@ use integers;
 /// The integer product of each type in `$simd`'s operations, compiled with `$features`.
 macro_rules! products_in {
     (#[$features:meta] $simd:ident) => {
-        /// The integer product for rows of `kind`, if they hold levels.
-        pub(super) fn product(kind: WeightType) -> Option<Product> {
-            let product: Product = match kind {
-                WeightType::F32 | WeightType::F16 | WeightType::BF16 => return None,
-                WeightType::IQ2_XXS => integers!(
-                    #[$features]
-                    $simd,
-                    iq2_xxs
-                ),
-                WeightType::IQ2_XS => integers!(
-                    #[$features]
-                    $simd,
-                    iq2_xs
-                ),
-                WeightType::IQ1_M => integers!(
-                    #[$features]
-                    $simd,
-                    iq1_m
-                ),
-                WeightType::Q2_K => integers!(
-                    #[$features]
-                    $simd,
-                    q2_k
-                ),
-                WeightType::Q3_K => integers!(
-                    #[$features]
-                    $simd,
-                    q3_k
-                ),
-                WeightType::Q4_K => integers!(
-                    #[$features]
-                    $simd,
-                    q4_k
-                ),
-                WeightType::Q5_K => integers!(
-                    #[$features]
-                    $simd,
-                    q5_k
-                ),
-                WeightType::Q6_K => integers!(
-                    #[$features]
-                    $simd,
-                    q6_k
-                ),
-                WeightType::Q8_0 => integers!(
-                    #[$features]
-                    $simd,
-                    q8_0
-                ),
-                WeightType::MXFP4 => integers!(
-                    #[$features]
-                    $simd,
-                    mxfp4
-                ),
-                WeightType::IQ3_XXS => integers!(
-                    #[$features]
-                    $simd,
-                    iq3_xxs
-                ),
-                WeightType::IQ1_S => integers!(
-                    #[$features]
-                    $simd,
-                    iq1_s
-                ),
-                WeightType::IQ3_S => integers!(
-                    #[$features]
-                    $simd,
-                    iq3_s
-                ),
-                WeightType::IQ2_S => integers!(
-                    #[$features]
-                    $simd,
-                    iq2_s
-                ),
-                WeightType::IQ4_NL => integers!(
-                    #[$features]
-                    $simd,
-                    iq4_nl
-                ),
-                WeightType::IQ4_XS => integers!(
-                    #[$features]
-                    $simd,
-                    iq4_xs
-                ),
-                WeightType::Q4_0 => integers!(
-                    #[$features]
-                    $simd,
-                    q4_0
-                ),
-                WeightType::Q4_1 => integers!(
-                    #[$features]
-                    $simd,
-                    q4_1
-                ),
-            };
-            Some(product)
+        products_in!(#[$features] $simd:
+            IQ2_XXS IQ2_XS IQ1_M Q2_K Q3_K Q4_K Q5_K Q6_K Q8_0
+            MXFP4 IQ3_XXS IQ1_S IQ3_S IQ2_S IQ4_NL IQ4_XS Q4_0 Q4_1);
+    };
+    (#[$features:meta] $simd:ident: $($kind:ident)*) => {
+        pastey::paste! {
+            /// The integer product for rows of `kind`, if they hold levels.
+            pub(super) fn product(kind: WeightType) -> Option<Product> {
+                let product: Product = match kind {
+                    WeightType::F32 | WeightType::F16 | WeightType::BF16 => return None,
+                    $(WeightType::$kind => integers!(#[$features] $simd, [<$kind:lower>]),)*
+                };
+                Some(product)
+            }
         }
     };
 }

@@ -36,6 +36,21 @@ macro_rules! halves {
     };
 }
 
+/// The product of `$kind`, whose rows spread one to a warp for a few tokens.
+macro_rules! by_row {
+    ($kind:ident) => {
+        pastey::paste! {
+            levels!(
+                matrix,
+                $kind,
+                decoded!($kind),
+                Grouped::Tiles,
+                Few::Row(matrix::[<INT8_SPREAD_ $kind>])
+            )
+        }
+    };
+}
+
 pub(crate) struct Ampere;
 
 impl Backend for Ampere {
@@ -65,48 +80,12 @@ impl Backend for Ampere {
                 Grouped::Whole(matrix::INT8_WHOLE_IQ1_M),
                 rows_spread!(matrix, IQ1_M, IQ1_M_TABLES)
             ),
-            WeightType::Q2_K => levels!(
-                matrix,
-                Q2_K,
-                decoded!(Q2_K),
-                Grouped::Tiles,
-                Few::Row(matrix::INT8_SPREAD_Q2_K)
-            ),
-            WeightType::Q3_K => levels!(
-                matrix,
-                Q3_K,
-                decoded!(Q3_K),
-                Grouped::Tiles,
-                Few::Row(matrix::INT8_SPREAD_Q3_K)
-            ),
-            WeightType::Q4_K => levels!(
-                matrix,
-                Q4_K,
-                decoded!(Q4_K),
-                Grouped::Tiles,
-                Few::Row(matrix::INT8_SPREAD_Q4_K)
-            ),
-            WeightType::Q5_K => levels!(
-                matrix,
-                Q5_K,
-                decoded!(Q5_K),
-                Grouped::Tiles,
-                Few::Row(matrix::INT8_SPREAD_Q5_K)
-            ),
-            WeightType::Q6_K => levels!(
-                matrix,
-                Q6_K,
-                decoded!(Q6_K),
-                Grouped::Tiles,
-                Few::Row(matrix::INT8_SPREAD_Q6_K)
-            ),
-            WeightType::Q8_0 => levels!(
-                matrix,
-                Q8_0,
-                decoded!(Q8_0),
-                Grouped::Tiles,
-                Few::Row(matrix::INT8_SPREAD_Q8_0)
-            ),
+            WeightType::Q2_K => by_row!(Q2_K),
+            WeightType::Q3_K => by_row!(Q3_K),
+            WeightType::Q4_K => by_row!(Q4_K),
+            WeightType::Q5_K => by_row!(Q5_K),
+            WeightType::Q6_K => by_row!(Q6_K),
+            WeightType::Q8_0 => by_row!(Q8_0),
             WeightType::MXFP4 => levels!(matrix, MXFP4, Many::Tiles, Grouped::Tiles, Few::Apart),
             WeightType::IQ3_XXS => {
                 levels!(matrix, IQ3_XXS, Many::Tiles, halves!(IQ3_XXS), Few::Apart)
@@ -115,20 +94,8 @@ impl Backend for Ampere {
             WeightType::IQ3_S => levels!(matrix, IQ3_S, Many::Tiles, Grouped::Tiles, Few::Apart),
             WeightType::IQ2_S => levels!(matrix, IQ2_S, Many::Tiles, halves!(IQ2_S), Few::Apart),
             WeightType::IQ4_NL => levels!(matrix, IQ4_NL, Many::Tiles, Grouped::Tiles, Few::Apart),
-            WeightType::IQ4_XS => levels!(
-                matrix,
-                IQ4_XS,
-                decoded!(IQ4_XS),
-                Grouped::Tiles,
-                Few::Row(matrix::INT8_SPREAD_IQ4_XS)
-            ),
-            WeightType::Q4_0 => levels!(
-                matrix,
-                Q4_0,
-                decoded!(Q4_0),
-                Grouped::Tiles,
-                Few::Row(matrix::INT8_SPREAD_Q4_0)
-            ),
+            WeightType::IQ4_XS => by_row!(IQ4_XS),
+            WeightType::Q4_0 => by_row!(Q4_0),
             WeightType::Q4_1 => levels!(matrix, Q4_1, decoded!(Q4_1), Grouped::Tiles, Few::Apart),
         }
     }
