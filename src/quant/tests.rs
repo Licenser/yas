@@ -4,7 +4,7 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 
 /// Blocks, and the values gguf-py decodes them to, written by `testdata/generate.py`.
-const VECTORS: [(GgmlType, &[u8], &[u8]); 18] = [
+const VECTORS: [(GgmlType, &[u8], &[u8]); 20] = [
     (
         GgmlType::F16,
         include_bytes!("testdata/F16.blocks"),
@@ -95,6 +95,16 @@ const VECTORS: [(GgmlType, &[u8], &[u8]); 18] = [
         include_bytes!("testdata/IQ4_XS.blocks"),
         include_bytes!("testdata/IQ4_XS.values"),
     ),
+    (
+        GgmlType::Q4_0,
+        include_bytes!("testdata/Q4_0.blocks"),
+        include_bytes!("testdata/Q4_0.values"),
+    ),
+    (
+        GgmlType::Q4_1,
+        include_bytes!("testdata/Q4_1.blocks"),
+        include_bytes!("testdata/Q4_1.values"),
+    ),
 ];
 
 fn floats(bytes: &[u8]) -> Vec<f32> {
@@ -126,7 +136,7 @@ fn decoders_decode_as_dequantize_does() {
 
 #[test]
 fn types_that_no_place_multiplies_are_none_of_weights() {
-    for kind in [GgmlType::Q4_0, GgmlType::Q5_0, GgmlType::I32] {
+    for kind in [GgmlType::Q8_1, GgmlType::I32] {
         assert_eq!(WeightType::of(kind), None);
     }
 }
@@ -176,7 +186,7 @@ fn scale_offsets(kind: GgmlType) -> &'static [usize] {
     match kind {
         GgmlType::Q2_K => &[80, 82],
         GgmlType::Q3_K => &[108],
-        GgmlType::Q4_K | GgmlType::Q5_K => &[0, 2],
+        GgmlType::Q4_K | GgmlType::Q5_K | GgmlType::Q4_1 => &[0, 2],
         GgmlType::Q6_K => &[208],
         _ => &[0],
     }
@@ -219,6 +229,8 @@ fn scaled_kind() -> impl Strategy<Value = (GgmlType, Vec<u8>)> {
         Just(GgmlType::IQ2_S),
         Just(GgmlType::IQ4_NL),
         Just(GgmlType::IQ4_XS),
+        Just(GgmlType::Q4_0),
+        Just(GgmlType::Q4_1),
     ]
     .prop_flat_map(|kind| (Just(kind), scaled_block(kind)))
 }

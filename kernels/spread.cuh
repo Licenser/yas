@@ -617,6 +617,7 @@ SPREAD_ROW(q5_k, Q5KLevels)
 SPREAD_ROW(q6_k, Q6KLevels)
 SPREAD_ROW(q8_0, Q8_0Levels)
 SPREAD_ROW(iq4_xs, Iq4XsLevels)
+SPREAD_ROW(q4_0, Q4_0Levels)
 
 // The products of the kernels INT8_WHOLE gives.
 #define SPREAD_WHOLE(name, Decoder) \

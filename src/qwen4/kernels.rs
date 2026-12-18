@@ -382,7 +382,9 @@ impl<'g> Kernels<'g> {
             | WeightType::IQ3_S
             | WeightType::IQ2_S
             | WeightType::IQ4_NL
-            | WeightType::IQ4_XS => None,
+            | WeightType::IQ4_XS
+            | WeightType::Q4_0
+            | WeightType::Q4_1 => None,
         }
     }
 
@@ -780,7 +782,9 @@ impl<'g> Kernels<'g> {
             | WeightType::IQ3_S
             | WeightType::IQ2_S
             | WeightType::IQ4_NL
-            | WeightType::IQ4_XS => None,
+            | WeightType::IQ4_XS
+            | WeightType::Q4_0
+            | WeightType::Q4_1 => None,
         }
     }
 

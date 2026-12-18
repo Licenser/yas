@@ -296,7 +296,7 @@ fn shapes_must_fit_the_bytes() {
         Err(MatrixError::Length { .. })
     ));
     assert!(matches!(
-        Matrix::new(GgmlType::Q4_0, &[32, 1], &bytes[..18]),
-        Err(MatrixError::Unsupported(GgmlType::Q4_0))
+        Matrix::new(GgmlType::Q8_1, &[32, 1], &[0; 36]),
+        Err(MatrixError::Unsupported(GgmlType::Q8_1))
     ));
 }

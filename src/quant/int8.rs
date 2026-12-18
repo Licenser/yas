@@ -664,6 +664,81 @@ unsafe fn iq4_xs<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
     unsafe { products(row, tokens, out, scale, unpack, decode) }
 }
 
+/// Adds to each of `out` a token's product with the `minimum` under each block of 32 values of a row.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+fn plus_minimums<const B: usize>(
+    row: &[u8],
+    tokens: &[Q8Token],
+    out: &mut [f32],
+    minimum: impl Fn(&[u8; B]) -> f32,
+) {
+    let (spans, _) = row.as_chunks::<B>().0.as_chunks::<{ BLOCK / SUB }>();
+    for (b, blocks) in spans.iter().enumerate() {
+        let minimums: [f32; 8] = std::array::from_fn(|ib| minimum(&blocks[ib]));
+        for (out, token) in out.iter_mut().zip(tokens) {
+            let sums = token.sums.as_chunks::<{ BLOCK / SUB }>().0[b];
+            *out += token.scales[b] * scaled_total(sums.map(i32::from), &minimums);
+        }
+    }
+}
+
+/// The levels of 4-bit codes that count up from `first`.
+const fn levels_from(first: i8) -> [i8; 16] {
+    let mut levels = [first; 16];
+    let mut i = 1;
+    while i < 16 {
+        levels[i] = levels[i - 1] + 1;
+        i += 1;
+    }
+    levels
+}
+
+static FROM_LESS_8: [i8; 16] = levels_from(-8);
+static FROM_0: [i8; 16] = levels_from(0);
+
+/// Products of `Q4_0` rows: per 32 values, an f16 scale and 4-bit levels, 8 above their own.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn q4_0<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+    // SAFETY: the CPU has `S`'s instruction set.
+    let scale = |block: &[u8; 18]| unsafe { S::half(u16_at(block, 0)) };
+    // SAFETY: the CPU has `S`'s instruction set.
+    let levels = |block: &[u8; 18]| unsafe { S::nibble_levels(codes(block), &FROM_LESS_8) };
+    // SAFETY: the CPU has `S`'s instruction set.
+    unsafe { small_blocks::<S, 18>(row, tokens, out, scale, levels) }
+}
+
+/// Products of `Q4_1` rows: per 32 values, an f16 scale, an f16 minimum and 4-bit levels above it.
+///
+/// # Safety
+///
+/// The CPU has `S`'s instruction set.
+#[expect(
+    clippy::inline_always,
+    reason = "takes on the vector units of its caller"
+)]
+#[inline(always)]
+unsafe fn q4_1<S: Simd>(row: &[u8], tokens: &[Q8Token], out: &mut [f32]) {
+    // SAFETY: the CPU has `S`'s instruction set.
+    let half = |block: &[u8; 20], at: usize| unsafe { S::half(u16_at(block, at)) };
+    // SAFETY: the CPU has `S`'s instruction set.
+    let levels = |block: &[u8; 20]| unsafe { S::nibble_levels(codes(block), &FROM_0) };
+    // SAFETY: the CPU has `S`'s instruction set.
+    unsafe { small_blocks::<S, 20>(row, tokens, out, |block| half(block, 0), levels) };
+    plus_minimums(row, tokens, out, |block| half(block, 2));
+}
+
 /// Products of `Q8_0` rows: per 32 values, an f16 scale and 8-bit signed levels.
 ///
 /// # Safety
@@ -1274,6 +1349,16 @@ macro_rules! products_in {
                     #[$features]
                     $simd,
                     iq4_xs
+                ),
+                WeightType::Q4_0 => integers!(
+                    #[$features]
+                    $simd,
+                    q4_0
+                ),
+                WeightType::Q4_1 => integers!(
+                    #[$features]
+                    $simd,
+                    q4_1
                 ),
             };
             Some(product)

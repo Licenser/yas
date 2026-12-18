@@ -1069,6 +1069,8 @@ fn many_tokens_multiply_the_matrix_decoded_to_f16() {
             GgmlType::Q6_K,
             GgmlType::Q8_0,
             GgmlType::IQ4_XS,
+            GgmlType::Q4_0,
+            GgmlType::Q4_1,
         ] {
             let bytes = drawn(kind, rows, cols, &mut rng);
             let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
@@ -1190,6 +1192,8 @@ fn grouped_products_are_each_matrixs_own(gpu: &Gpu, rng: &mut StdRng) {
         GgmlType::Q2_K,
         GgmlType::Q3_K,
         GgmlType::IQ4_XS,
+        GgmlType::Q4_0,
+        GgmlType::Q4_1,
     ];
     let matrices: Vec<Vec<u8>> = (kinds.iter())
         .map(|&kind| drawn(kind, rows, cols, rng))
@@ -1215,8 +1219,10 @@ fn grouped_products_are_each_matrixs_own(gpu: &Gpu, rng: &mut StdRng) {
         (372, 33),
         (405, 20),
         (425, 33),
+        (458, 7),
+        (465, 18),
     ];
-    let tokens = 458;
+    let tokens = 483;
     let x: Vec<f32> = (0..tokens * cols)
         .map(|_| rng.random_range(-1.0..1.0))
         .collect();

@@ -122,6 +122,14 @@ impl Backend for Ampere {
                 Grouped::Tiles,
                 Few::Row(matrix::INT8_SPREAD_IQ4_XS)
             ),
+            WeightType::Q4_0 => levels!(
+                matrix,
+                Q4_0,
+                decoded!(Q4_0),
+                Grouped::Tiles,
+                Few::Row(matrix::INT8_SPREAD_Q4_0)
+            ),
+            WeightType::Q4_1 => levels!(matrix, Q4_1, decoded!(Q4_1), Grouped::Tiles, Few::Apart),
         }
     }
 

@@ -18,6 +18,17 @@ typedef struct {
 
 typedef struct {
     ushort d;
+    uchar qs[16];
+} Block_q4_0;
+
+typedef struct {
+    ushort d;
+    ushort m;
+    uchar qs[16];
+} Block_q4_1;
+
+typedef struct {
+    ushort d;
     ushort dmin;
     uchar scales[12];
     uchar qh[32];
@@ -164,6 +175,51 @@ inline void decode_q4_k(__global const Block_q4_k* blocks, int col, int* q, floa
     for (int k = 0; k < 8; ++k) {
         q[k] = (int)(lw[k] & 0x0F0F0F0Fu);
         q[8 + k] = (int)((lw[k] >> 4) & 0x0F0F0F0Fu);
+    }
+}
+
+#define Q4_0_VALUES 32
+#define Q4_0_SCALE 32
+#define Q4_0_MINIMUMS 0
+#define Q4_0_ROWS 2
+#define Q4_0_DOTS 0
+// Q4_0's levels are its nibbles less 8, with a scale to each block of 32.
+inline void decode_q4_0(__global const Block_q4_0* blocks, int col, int* q, float* d, float* m) {
+    // Two blocks are 36 bytes and a row holds whole pairs, so the pair is 4-aligned.
+    __global const uint* words = (__global const uint*)(blocks + col / 32);
+    uint w[9];
+    for (int k = 0; k < 9; ++k) {
+        w[k] = words[k];
+    }
+    d[0] = from_f16((ushort)w[0]);
+    d[1] = from_f16((ushort)(w[4] >> 16));
+    for (int i = 0; i < 4; ++i) {
+        const uint first = funnelshift_rc(w[i], w[i + 1], 16), second = w[5 + i];
+        q[i] = (int)vsub4(first & 0x0F0F0F0Fu, 0x08080808u);
+        q[4 + i] = (int)vsub4(first >> 4 & 0x0F0F0F0Fu, 0x08080808u);
+        q[8 + i] = (int)vsub4(second & 0x0F0F0F0Fu, 0x08080808u);
+        q[12 + i] = (int)vsub4(second >> 4 & 0x0F0F0F0Fu, 0x08080808u);
+    }
+}
+
+#define Q4_1_VALUES 32
+#define Q4_1_SCALE 32
+#define Q4_1_MINIMUMS 1
+#define Q4_1_ROWS 2
+#define Q4_1_DOTS 0
+// Q4_1's levels are its nibbles, with a scale and a minimum to each block of 32.
+inline void decode_q4_1(__global const Block_q4_1* blocks, int col, int* q, float* d, float* m) {
+    // Two blocks are 40 bytes, five words each.
+    __global const uint* words = (__global const uint*)(blocks + col / 32);
+    for (int i = 0; i < 2; ++i) {
+        const uint head = words[5 * i];
+        d[i] = from_f16((ushort)head);
+        m[i] = -from_f16((ushort)(head >> 16));
+        for (int k = 0; k < 4; ++k) {
+            const uint codes = words[5 * i + 1 + k];
+            q[8 * i + k] = (int)(codes & 0x0F0F0F0Fu);
+            q[8 * i + 4 + k] = (int)(codes >> 4 & 0x0F0F0F0Fu);
+        }
     }
 }
 
@@ -464,13 +520,15 @@ inline float row_sum(float sum, int lanes) {
         }                                                                                                          \
     }
 
-// The K-quants and Q8_0 take their dots from their decoded levels.
+// These types take their dots from their decoded levels.
 #define DOTS_Q2_K dots_by_decode_q2_k
 #define DOTS_Q3_K dots_by_decode_q3_k
 #define DOTS_Q4_K dots_by_decode_q4_k
 #define DOTS_Q5_K dots_by_decode_q5_k
 #define DOTS_Q6_K dots_by_decode_q6_k
 #define DOTS_Q8_0 dots_by_decode_q8_0
+#define DOTS_Q4_0 dots_by_decode_q4_0
+#define DOTS_Q4_1 dots_by_decode_q4_1
 
 LEVEL_PRODUCTS(q2_k, Q2_K)
 LEVEL_PRODUCTS(q3_k, Q3_K)
@@ -478,3 +536,5 @@ LEVEL_PRODUCTS(q4_k, Q4_K)
 LEVEL_PRODUCTS(q5_k, Q5_K)
 LEVEL_PRODUCTS(q6_k, Q6_K)
 LEVEL_PRODUCTS(q8_0, Q8_0)
+LEVEL_PRODUCTS(q4_0, Q4_0)
+LEVEL_PRODUCTS(q4_1, Q4_1)

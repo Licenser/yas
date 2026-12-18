@@ -52,6 +52,7 @@ macro_rules! weight_types {
 weight_types! {
     F32 F16 BF16
     IQ2_XXS IQ2_XS IQ1_M Q2_K Q3_K Q4_K Q5_K Q6_K Q8_0 MXFP4 IQ3_XXS IQ1_S IQ3_S IQ2_S IQ4_NL IQ4_XS
+    Q4_0 Q4_1
 }
 
 impl WeightType {
@@ -65,7 +66,7 @@ impl WeightType {
     const fn minimums(self) -> Minimums {
         match self {
             Self::Q2_K => Minimums::Of16,
-            Self::Q4_K | Self::Q5_K => Minimums::Of32,
+            Self::Q4_K | Self::Q5_K | Self::Q4_1 => Minimums::Of32,
             Self::F32
             | Self::F16
             | Self::BF16
@@ -81,7 +82,8 @@ impl WeightType {
             | Self::IQ3_S
             | Self::IQ2_S
             | Self::IQ4_NL
-            | Self::IQ4_XS => Minimums::None,
+            | Self::IQ4_XS
+            | Self::Q4_0 => Minimums::None,
         }
     }
 }
@@ -135,6 +137,8 @@ pub fn decoder(kind: WeightType) -> Decode {
         WeightType::IQ2_S => |bytes, out| each(bytes, out, iq2_s),
         WeightType::IQ4_NL => |bytes, out| each(bytes, out, iq4_nl),
         WeightType::IQ4_XS => |bytes, out| each(bytes, out, iq4_xs),
+        WeightType::Q4_0 => |bytes, out| each(bytes, out, q4_0),
+        WeightType::Q4_1 => |bytes, out| each(bytes, out, q4_1),
     }
 }
 
@@ -505,6 +509,28 @@ fn iq4_xs(block: &[u8; 136], out: &mut [f32; 256]) {
             *high = scale * f32::from(KVALUES_IQ4NL[usize::from(q >> 4)]);
         }
     }
+}
+
+/// Writes what `value` makes of each 4-bit code of `codes`, values `j` and `j + 16` from byte `j`'s low
+/// and high nibbles.
+fn nibbles(codes: &[u8], out: &mut [f32; 32], value: impl Fn(u8) -> f32) {
+    let (low, high) = out.split_at_mut(16);
+    for ((low, high), &q) in low.iter_mut().zip(high).zip(codes) {
+        *low = value(q & 0xF);
+        *high = value(q >> 4);
+    }
+}
+
+/// `d: f16, qs: [u8; 16]`: 4-bit levels, 8 above their own.
+fn q4_0(block: &[u8; 18], out: &mut [f32; 32]) {
+    let d = f16_at(block, 0);
+    nibbles(&block[2..], out, |q| d * f32::from(q.cast_signed() - 8));
+}
+
+/// `d: f16, m: f16, qs: [u8; 16]`: 4-bit levels above a minimum `m`.
+fn q4_1(block: &[u8; 20], out: &mut [f32; 32]) {
+    let (d, m) = (f16_at(block, 0), f16_at(block, 2));
+    nibbles(&block[4..], out, |q| d * f32::from(q) + m);
 }
 
 #[cfg(test)]

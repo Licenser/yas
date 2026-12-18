@@ -664,6 +664,66 @@ extern "C" __global__ void FOUR_BLOCKS matrix_iq4_xs(const BlockIQ4_XS* w, const
         row, x, out, rows, cols, tokens);
 }
 
+// The products of floats with rows of blocks of 32 values: `name_run` gives eight from value `v` of one on.
+#define SMALL_BLOCKS(name, Block)                                                                                \
+    extern "C" __global__ void FOUR_BLOCKS matrix_##name(const Block* w, const float* x, float* out, int rows,   \
+                                                         int cols, int tokens) {                                 \
+        const int row = warp_row();                                                                              \
+        if (row >= rows) {                                                                                       \
+            return;                                                                                              \
+        }                                                                                                        \
+        const Block* blocks = w + static_cast<size_t>(row) * (cols / 32);                                        \
+        products<8>([=](int col, float (&run)[8]) { name##_run(blocks[col / 32], col % 32, run); }, row, x, out, \
+                    rows, cols, tokens);                                                                         \
+    }
+
+// 32 values: a scale, then each value's 4-bit level, values `j` and `j + 16` in byte `j`'s nibbles.
+struct BlockQ4_0 {
+    __half d;
+    uint8_t qs[16];
+};
+static_assert(sizeof(BlockQ4_0) == 18, "a Q4_0 block is 18 bytes");
+
+// 32 values: a scale and a minimum, then levels as Q4_0's.
+struct BlockQ4_1 {
+    __half d, m;
+    uint8_t qs[16];
+};
+static_assert(sizeof(BlockQ4_1) == 20, "a Q4_1 block is 20 bytes");
+
+// The 4-bit levels of values `v` to `v + 7` of a block that holds them in `qs`.
+__device__ __forceinline__ void nibble_run(const uint8_t* qs, int v, int (&levels)[8]) {
+    uint8_t codes[8];
+    eight_bytes(qs + v % 16, codes);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        levels[k] = codes[k] >> (v < 16 ? 0 : 4) & 0xF;
+    }
+}
+
+__device__ __forceinline__ void q4_0_run(const BlockQ4_0& block, int v, float (&run)[8]) {
+    int levels[8];
+    nibble_run(block.qs, v, levels);
+    const float d = __half2float(block.d);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        run[k] = d * (levels[k] - 8);
+    }
+}
+
+__device__ __forceinline__ void q4_1_run(const BlockQ4_1& block, int v, float (&run)[8]) {
+    int levels[8];
+    nibble_run(block.qs, v, levels);
+    const float d = __half2float(block.d), m = __half2float(block.m);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        run[k] = d * levels[k] + m;
+    }
+}
+
+SMALL_BLOCKS(q4_0, BlockQ4_0)
+SMALL_BLOCKS(q4_1, BlockQ4_1)
+
 // ggml's IQ3_XXS grid, four magnitudes to an entry, filled when the host loads the module.
 __device__ uint32_t iq3xxs_grid[256];
 
@@ -1326,6 +1386,69 @@ struct Iq4XsLevels {
     }
 };
 
+// The bytes 0 to 15 of `nibbles`, less 8 each.
+__device__ __forceinline__ int less_8(uint32_t nibbles) {
+    return static_cast<int>(__vsub4(nibbles, 0x08080808u));
+}
+
+// Q4_0's levels are its nibbles less 8, with a scale to each block of 32.
+struct Q4_0Levels {
+    using Block = BlockQ4_0;
+    static constexpr int VALUES = 32;
+    static constexpr int SCALE = 32;
+    static constexpr bool MINIMUMS = false;
+    static constexpr int ROWS = 2;
+    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&)[2]) {
+        // Two blocks are 36 bytes and a row holds whole pairs, so the pair is 4-aligned.
+        const uint32_t* words = reinterpret_cast<const uint32_t*>(blocks + col / 32);
+        uint32_t w[9];
+#pragma unroll
+        for (int k = 0; k < 9; ++k) {
+            w[k] = words[k];
+        }
+        d[0] = from_f16(static_cast<uint16_t>(w[0]));
+        d[1] = from_f16(static_cast<uint16_t>(w[4] >> 16));
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t first = __funnelshift_rc(w[i], w[i + 1], 16), second = w[5 + i];
+            q[i] = less_8(first & 0x0F0F0F0Fu);
+            q[4 + i] = less_8(first >> 4 & 0x0F0F0F0Fu);
+            q[8 + i] = less_8(second & 0x0F0F0F0Fu);
+            q[12 + i] = less_8(second >> 4 & 0x0F0F0F0Fu);
+        }
+    }
+};
+
+// Q4_1's levels are its nibbles, with a scale and a minimum to each block of 32.
+struct Q4_1Levels {
+    using Block = BlockQ4_1;
+    static constexpr int VALUES = 32;
+    static constexpr int SCALE = 32;
+    static constexpr bool MINIMUMS = true;
+    static constexpr int ROWS = 2;
+    __device__ static void decode(const Block* blocks, int col, int (&q)[16], float (&d)[2], float (&m)[2]) {
+        // Two blocks are 40 bytes and a row holds whole pairs, so the pair is 8-aligned.
+        const uint2* words = reinterpret_cast<const uint2*>(blocks + col / 32);
+        uint2 w[5];
+#pragma unroll
+        for (int k = 0; k < 5; ++k) {
+            w[k] = words[k];
+        }
+        const uint32_t heads[2] = {w[0].x, w[2].y};
+        const uint32_t codes[8] = {w[0].y, w[1].x, w[1].y, w[2].x, w[3].x, w[3].y, w[4].x, w[4].y};
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            d[i] = from_f16(static_cast<uint16_t>(heads[i]));
+            m[i] = -from_f16(static_cast<uint16_t>(heads[i] >> 16));
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                q[8 * i + k] = static_cast<int>(codes[4 * i + k] & 0x0F0F0F0Fu);
+                q[8 * i + 4 + k] = static_cast<int>(codes[4 * i + k] >> 4 & 0x0F0F0F0Fu);
+            }
+        }
+    }
+};
+
 // IQ1_S's levels are IQ1_M's, eight times the grid value plus its delta's sign; each 32 share one word
 // of their indices' top bits, scale and delta.
 struct Iq1SLevels {
@@ -1944,6 +2067,8 @@ FEW_PRODUCTS(iq3_s, Iq3SLevels)
 FEW_PRODUCTS(iq2_s, Iq2SLevels)
 FEW_PRODUCTS(iq4_nl, Iq4NlLevels)
 FEW_PRODUCTS(iq4_xs, Iq4XsLevels)
+FEW_PRODUCTS(q4_0, Q4_0Levels)
+FEW_PRODUCTS(q4_1, Q4_1Levels)
 
 SINGLE_PRODUCTS(iq2_xxs, Iq2XxsLevels)
 SINGLE_PRODUCTS(iq2_xs, Iq2XsLevels)
@@ -1961,6 +2086,8 @@ SINGLE_PRODUCTS(iq3_s, Iq3SLevels)
 SINGLE_PRODUCTS(iq2_s, Iq2SLevels)
 SINGLE_PRODUCTS(iq4_nl, Iq4NlLevels)
 SINGLE_PRODUCTS(iq4_xs, Iq4XsLevels)
+SINGLE_PRODUCTS(q4_0, Q4_0Levels)
+SINGLE_PRODUCTS(q4_1, Q4_1Levels)
 
 // The int8 kernels of several tokens on the tensor cores of `Arch`. Each tile of the grouped kernels is three ints:
 // the matrix of `matrices`, its first token and its count; token `i` reads int8 row `x_rows[i]` of `x`, or row `i`
