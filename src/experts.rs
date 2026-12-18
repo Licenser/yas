@@ -19,8 +19,8 @@ use crate::experts::costs::{Copying, Costs, Loose, Rows, Run, Sharing, Timed};
 use crate::experts::limits::EARLY_TOKENS;
 use crate::experts::routed::{Routed, copy_layers};
 use crate::gpu::{
-    Buffer, Bytes, CopyMemory, Download, Form, Gpu, GpuError, GpuMatrix, Int8Rows, Lane,
-    TokenFloats, TokenRows, Tokens as GpuTokens, int8_row_bytes,
+    Buffer, Bytes, CopyMemory, Download, Form, Gpu, GpuError, GpuMatrix, Int8Rows, Lane, Slice,
+    TokenFloats, TokenRows, Tokens as GpuTokens, View, int8_row_bytes,
 };
 use crate::matrix::{Matrix, Split, Tokens};
 use crate::probes;
@@ -28,7 +28,6 @@ use crate::products;
 use crate::rows::{RowKernels, Score};
 use crate::threads::crew;
 use crate::weights::Weights;
-use cudarc::driver::{CudaSlice, CudaView};
 pub(crate) use limits::{DECODED, STEP_TOKENS};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -232,7 +231,7 @@ impl<'a> Router<'a> {
     fn routes_on_gpu<'g>(
         &self,
         kernels: &RowKernels<'g>,
-        logits: &CudaSlice<f32>,
+        logits: &Slice<f32>,
     ) -> Result<Routes<'g>, GpuError> {
         let bias = self.bias_on(kernels.gpu)?;
         let Picking {
@@ -273,7 +272,7 @@ impl<'a> Router<'a> {
     pub(crate) fn pick_on_gpu(
         &self,
         kernels: &RowKernels,
-        x: &CudaSlice<f32>,
+        x: &Slice<f32>,
     ) -> Result<(Buffer<u32>, Buffer<f32>), GpuError> {
         let gpu = kernels.gpu;
         let logits = self.project.apply_on_gpu(gpu, x)?;
@@ -437,7 +436,7 @@ impl<'a> Expert<'a> {
         &self,
         kernels: &RowKernels,
         x: impl Into<GpuTokens<'t>>,
-        weights: &CudaView<f32>,
+        weights: &View<f32>,
     ) -> Result<Buffer<f32>, GpuError> {
         let (gpu, x) = (kernels.gpu, x.into());
         assert_eq!(
@@ -504,8 +503,8 @@ impl<'a> Expert<'a> {
     fn few_on_gpu(
         &self,
         kernels: &RowKernels,
-        rounded: &CudaSlice<u8>,
-        weights: &CudaView<f32>,
+        rounded: &Slice<u8>,
+        weights: &View<f32>,
     ) -> Result<Buffer<f32>, GpuError> {
         let gpu = kernels.gpu;
         let tokens = weights.len();
@@ -562,7 +561,7 @@ impl<'a> Expert<'a> {
         &self,
         kernels: &RowKernels,
         x: GpuTokens,
-        weights: &CudaView<f32>,
+        weights: &View<f32>,
     ) -> Result<Buffer<f32>, GpuError> {
         let gpu = kernels.gpu;
         if self.few_matrices(gpu, weights.len()).is_none() {
@@ -716,14 +715,14 @@ impl Weighed {
     }
 
     /// The weight of each pick.
-    fn weights(&self) -> CudaView<'_, f32> {
+    fn weights(&self) -> View<'_, f32> {
         let bits = self.sent.slice(..self.picks);
         // SAFETY: the values are the weights' bits.
         unsafe { bits.transmute(self.picks) }.expect("an f32 for each u32")
     }
 
     /// Each token's picks in the order they add up, as [`crate::rows::Rows::add_picks`] reads them.
-    fn picks(&self) -> CudaView<'_, u32> {
+    fn picks(&self) -> View<'_, u32> {
         self.sent.slice(self.picks..)
     }
 }
@@ -874,7 +873,7 @@ impl<'a> Moe<'a> {
     fn routing<'g>(
         &self,
         kernels: &RowKernels<'g>,
-        logits: &CudaSlice<f32>,
+        logits: &Slice<f32>,
         tokens: usize,
         whole: bool,
     ) -> Result<Routing<'g>, GpuError> {
@@ -1178,7 +1177,7 @@ impl<'a> Moe<'a> {
         // A chunk's experts on the GPU run together.
         let (together, rest): (Vec<&[Pick]>, Vec<&[Pick]>) =
             (groups.iter()).partition(|group| tokens > 1 && on(group[0].0).is_some());
-        let run = |groups: Vec<&[Pick]>, out: &mut CudaSlice<f32>| {
+        let run = |groups: Vec<&[Pick]>, out: &mut Slice<f32>| {
             let grouped = |group: &&[Pick]| {
                 let matrices = on(group[0].0).and_then(|expert| expert.matrices_on(gpu));
                 matrices.is_some_and(|m| m.iter().all(|m| gpu.groups(m)))
@@ -1249,10 +1248,10 @@ impl<'a> Moe<'a> {
     fn each_on_gpu<'e>(
         &self,
         kernels: &RowKernels,
-        x: &CudaSlice<f32>,
+        x: &Slice<f32>,
         groups: &[&[Pick]],
         on: impl Fn(ExpertId) -> Option<&'e Expert<'e>>,
-        out: &mut CudaSlice<f32>,
+        out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
         let gpu = kernels.gpu;
         let dim = self.router.project.cols();
@@ -1294,7 +1293,7 @@ impl<'a> Moe<'a> {
         x: GpuTokens,
         groups: &[&[Pick]],
         on: impl Fn(ExpertId) -> Option<&'e Expert<'e>>,
-        out: &mut CudaSlice<f32>,
+        out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
         let gpu = kernels.gpu;
         let dim = self.router.project.cols();
@@ -1345,7 +1344,7 @@ impl<'a> Moe<'a> {
         groups: &[&[Pick]],
         capacity: usize,
         on: impl Fn(ExpertId) -> Option<&'e Expert<'e>>,
-        out: &mut CudaSlice<f32>,
+        out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
         let gpu = kernels.gpu;
         let dim = self.router.project.cols();

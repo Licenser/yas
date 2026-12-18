@@ -12,13 +12,12 @@ use crate::deepseek41::load::Loader;
 use crate::experts::limits::{DECODED, STEP_TOKENS};
 use crate::experts::placement::Seat;
 use crate::gguf::{GgmlType, Gguf};
-use crate::gpu::{Each, Gpu, Tokens, architecture};
+use crate::gpu::{Each, Gpu, Slice, Tokens, architecture};
 use crate::matrix::{Matrix, Resident};
 use crate::quant::WeightType;
 use crate::rows::{RowKernels, Score};
 use crate::threads::crew;
 use crate::weights::Weights;
-use cudarc::driver::CudaSlice;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::subsequence;
@@ -454,7 +453,7 @@ fn a_few_tokens_experts_share_their_rounding_as_with_their_own() {
     for kernels in KERNELS.each() {
         let gpu = kernels.gpu;
         let mut rng = StdRng::seed_from_u64(21);
-        let bits = |out: &CudaSlice<f32>| bits(&gpu.download(out).unwrap());
+        let bits = |out: &Slice<f32>| bits(&gpu.download(out).unwrap());
         for kind in [GgmlType::Q8_0, GgmlType::IQ1_M] {
             let Copied { moe, copies } = Copied::new(gpu, drawn(22, 256, |_| [kind; 3]), |_| true);
             assert!(shared_of(&moe).few_matrices(gpu, 3).is_some(), "{kind:?}");

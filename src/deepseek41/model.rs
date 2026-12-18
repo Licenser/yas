@@ -17,7 +17,7 @@ use crate::experts::places::{Blocks, Held, Lending, Places, Settings};
 use crate::experts::profile::Profile;
 use crate::experts::{Early, Moe};
 use crate::gguf::Gguf;
-use crate::gpu::{Buffer, Bytes, Download, Gpu, GpuError, TokenFloats, Tokens};
+use crate::gpu::{Buffer, Bytes, Download, Gpu, GpuError, Slice, TokenFloats, Tokens};
 use crate::lookup::{self, LookedUp};
 use crate::matrix::{Matrix, Resident};
 use crate::ngram::{Hashes, Lookback, NgramHash};
@@ -31,7 +31,6 @@ use crate::sequence::{self, MARKS, Parts, STEP, Walk};
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
 use crate::weights::plan::Plan;
-use cudarc::driver::CudaSlice;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -111,8 +110,8 @@ impl Pending {
     fn add(
         &mut self,
         kernels: &Kernels,
-        streams: &mut CudaSlice<f32>,
-        norm: &CudaSlice<f32>,
+        streams: &mut Slice<f32>,
+        norm: &Slice<f32>,
         eps: f32,
     ) -> Result<(), GpuError> {
         if let Some(output) = self.output.take() {
@@ -226,7 +225,7 @@ impl<'t> Tapping<'t> {
         &mut self,
         gpu: &Gpu,
         tap: usize,
-        streams: &CudaSlice<f32>,
+        streams: &Slice<f32>,
         width: usize,
     ) -> Result<(), GpuError> {
         let taken = self.taps.tokens * width;
@@ -756,11 +755,7 @@ impl<'a> Model<'a> {
 
     /// Queues the copies of the rows `normed` to the host and, with the head on `gpu`, of their
     /// logits.
-    fn head_on_gpu<'g>(
-        &self,
-        gpu: &'g Gpu,
-        normed: &CudaSlice<f32>,
-    ) -> Result<Queued<'g>, GpuError> {
+    fn head_on_gpu<'g>(&self, gpu: &'g Gpu, normed: &Slice<f32>) -> Result<Queued<'g>, GpuError> {
         let logits = || gpu.queue_download(&*self.head.apply_on_gpu(gpu, normed)?);
         Ok(Queued {
             logits: self.head.is_on(gpu).then(logits).transpose()?,
@@ -786,7 +781,7 @@ impl<'a> Model<'a> {
         &self,
         on_gpu: &OnGpu<'a>,
         last: &Pending,
-        streams: &mut CudaSlice<f32>,
+        streams: &mut Slice<f32>,
         first: usize,
     ) -> Result<Buffer<f32>, GpuError> {
         let kernels = &on_gpu.kernels;
@@ -1045,9 +1040,9 @@ impl<'a> Block<'a> {
     fn start_on_gpu(
         &self,
         on_gpu: &OnGpu<'a>,
-        streams: &mut CudaSlice<f32>,
-        output: Option<&CudaSlice<f32>>,
-        coefficients: &CudaSlice<f32>,
+        streams: &mut Slice<f32>,
+        output: Option<&Slice<f32>>,
+        coefficients: &Slice<f32>,
         start: Position,
         memory: &mut Memory,
         handoff: &mut GpuHandoff,
@@ -1065,9 +1060,9 @@ impl<'a> Block<'a> {
     fn start_around(
         &self,
         on_gpu: &OnGpu<'a>,
-        streams: &mut CudaSlice<f32>,
-        output: Option<&CudaSlice<f32>>,
-        coefficients: &CudaSlice<f32>,
+        streams: &mut Slice<f32>,
+        output: Option<&Slice<f32>>,
+        coefficients: &Slice<f32>,
         attend: impl FnOnce(Tokens) -> Result<Buffer<f32>, GpuError>,
         held: &Held<'_, 'a>,
     ) -> Result<Started<'a>, GpuError> {
@@ -1095,9 +1090,9 @@ impl<'a> Block<'a> {
     fn attend_around(
         &self,
         on_gpu: &OnGpu<'a>,
-        streams: &mut CudaSlice<f32>,
-        output: Option<&CudaSlice<f32>>,
-        coefficients: &CudaSlice<f32>,
+        streams: &mut Slice<f32>,
+        output: Option<&Slice<f32>>,
+        coefficients: &Slice<f32>,
         attend: impl FnOnce(Tokens) -> Result<Buffer<f32>, GpuError>,
     ) -> Result<Pending, GpuError> {
         let (kernels, [weight, _]) = (&on_gpu.kernels, &on_gpu.norms[self.layer]);

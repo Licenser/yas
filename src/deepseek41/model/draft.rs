@@ -256,9 +256,7 @@ impl Draft {
     pub fn logits(&self) -> Vec<f32> {
         match &self.logits {
             Logits::Host(logits) => logits.clone(),
-            Logits::Gpu(logits) => {
-                (logits.stream().clone_dtoh(&**logits)).expect("the GPU gives the draft's logits")
-            }
+            Logits::Gpu(logits) => logits.to_vec().expect("the GPU gives the draft's logits"),
         }
     }
 }

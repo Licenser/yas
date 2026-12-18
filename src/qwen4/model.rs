@@ -13,7 +13,7 @@ use crate::experts::places::{Blocks, Held, Lending, Places, Settings};
 use crate::experts::profile::Profile;
 use crate::experts::{self, Expert, Picking, Router};
 use crate::gguf::Gguf;
-use crate::gpu::{self, Buffer, Bytes, Gpu, GpuError, GpuMatrix, TokenFloats, Tokens};
+use crate::gpu::{self, Buffer, Bytes, Gpu, GpuError, GpuMatrix, Slice, TokenFloats, Tokens, View};
 use crate::host;
 use crate::index::{Exact, IndexHeads, Seen};
 use crate::lookup::{self, LookedUp, Lookup};
@@ -37,7 +37,6 @@ use crate::tensors::{TensorError, Tensors};
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
 use crate::weights::plan::{Plan, ReadError};
-use cudarc::driver::{CudaSlice, CudaView};
 use half::f16;
 use std::ops::Range;
 use std::sync::Arc;
@@ -1153,7 +1152,7 @@ impl<'a> Model<'a> {
     fn keep_for_next(
         &self,
         tokens: &[TokenId],
-        streams: &CudaSlice<f32>,
+        streams: &Slice<f32>,
         sequence: &mut Sequence,
         held: &mut Held<'_, 'a>,
         back: bool,
@@ -1200,8 +1199,8 @@ impl<'a> Model<'a> {
         next: &Next<'a>,
         state: &mut LayerState,
         start: usize,
-        embedded: &CudaSlice<f32>,
-        kept: &CudaView<f32>,
+        embedded: &Slice<f32>,
+        kept: &View<f32>,
         held: &mut Held<'_, 'a>,
     ) -> Result<Buffer<f32>, GpuError> {
         let (gpu, config) = (self.gpu, &self.config);
@@ -1274,7 +1273,7 @@ impl<'a> Model<'a> {
         &self,
         layer: &Layer<'a>,
         state: &mut LayerState,
-        streams: &mut CudaSlice<f32>,
+        streams: &mut Slice<f32>,
         start: usize,
         held: &mut Held<'_, 'a>,
     ) -> Result<(), GpuError> {
@@ -1290,7 +1289,7 @@ impl<'a> Model<'a> {
         &self,
         layer: &Layer<'a>,
         state: (&mut LayerState, Option<&mut DeltaSteps>),
-        streams: &mut CudaSlice<f32>,
+        streams: &mut Slice<f32>,
         start: usize,
         held: &mut Held<'_, 'a>,
     ) -> Result<Option<Started<'a>>, GpuError> {
@@ -1325,7 +1324,7 @@ impl<'a> Model<'a> {
         &self,
         layer: &Layer<'a>,
         state: (&mut LayerState, Option<&mut DeltaSteps>),
-        streams: &mut CudaSlice<f32>,
+        streams: &mut Slice<f32>,
         start: usize,
     ) -> Result<(), GpuError> {
         let count = streams.len() / (self.config.hyper.copies * self.config.dim);
@@ -1346,7 +1345,7 @@ impl<'a> Model<'a> {
     fn finish_block(
         &self,
         layer: &Layer<'a>,
-        streams: &mut CudaSlice<f32>,
+        streams: &mut Slice<f32>,
         started: Started<'a>,
         held: &mut Held<'_, 'a>,
     ) -> Result<(), GpuError> {
@@ -1378,7 +1377,7 @@ impl<'a> Model<'a> {
     /// weigh the write after it; a single token's read routes it by `router` where one launch can.
     fn read(
         &self,
-        streams: &CudaSlice<f32>,
+        streams: &Slice<f32>,
         hyper: &Hyper,
         int8: bool,
         router: Option<&Router>,
@@ -1616,9 +1615,9 @@ impl<'a> Model<'a> {
     /// Each of a few tokens' attention from row `start` on, as its single-token step gives it.
     fn attend_alone(
         &self,
-        queries: &CudaSlice<f16>,
-        full: &CudaSlice<f32>,
-        [keys, values]: [&CudaSlice<f16>; 2],
+        queries: &Slice<f16>,
+        full: &Slice<f32>,
+        [keys, values]: [&Slice<f16>; 2],
         start: usize,
         index: Option<&Index>,
     ) -> Result<Buffer<f32>, GpuError> {
@@ -1670,10 +1669,10 @@ impl<'a> Model<'a> {
     /// injections in `projected`: one launch for a single token that `out` multiplies in int8.
     fn write_out(
         &self,
-        streams: &mut CudaSlice<f32>,
+        streams: &mut Slice<f32>,
         out: &Weights,
         y: Tokens,
-        projected: &CudaSlice<f32>,
+        projected: &Slice<f32>,
     ) -> Result<(), GpuError> {
         let (gpu, k) = (self.gpu, &self.kernels);
         let (copies, rank) = (self.config.hyper.copies, self.config.hyper.rank);
@@ -1694,7 +1693,7 @@ impl<'a> Model<'a> {
     fn index(
         &self,
         indexer: &Indexer,
-        x: &CudaSlice<f32>,
+        x: &Slice<f32>,
         index_keys: &mut Part<f16>,
         blocks: &mut Buffer<f32>,
         start: usize,
@@ -1779,8 +1778,8 @@ impl<'a> Model<'a> {
     /// streams, in a pass that can be taken `back` inside.
     fn add_ple(
         &self,
-        looked_up: &CudaSlice<f32>,
-        streams: &mut CudaSlice<f32>,
+        looked_up: &Slice<f32>,
+        streams: &mut Slice<f32>,
         held: &mut Remembered,
         back: bool,
     ) -> Result<(), GpuError> {

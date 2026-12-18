@@ -8,13 +8,12 @@ use crate::deepseek41::config::{self, Config};
 use crate::deepseek41::kernels::{Blocks, Kernels, Picked, Turn};
 use crate::deepseek41::rope::{GpuTables, Rope};
 use crate::deepseek41::rounding;
-use crate::gpu::{Buffer, Gpu, GpuError};
+use crate::gpu::{Buffer, Gpu, GpuError, Slice};
 use crate::index::{Exact, IndexHeads, Seen};
 use crate::ops::{dot, rms_norm};
 use crate::rows::Norm;
 use crate::tokens::Position;
 use crate::weights::Weights;
-use cudarc::driver::CudaSlice;
 use std::ops::Range;
 use std::sync::OnceLock;
 
@@ -243,7 +242,7 @@ impl<'a> Indexer<'a> {
     pub fn keys_on_gpu(
         &self,
         kernels: &Kernels,
-        latents: &CudaSlice<f32>,
+        latents: &Slice<f32>,
         first: usize,
         tables: &mut GpuTables,
     ) -> Result<Buffer<f32>, GpuError> {
@@ -292,10 +291,10 @@ impl<'a> Indexer<'a> {
     pub fn pick_on_gpu(
         &self,
         kernels: &Kernels,
-        low_rank: &CudaSlice<f32>,
-        x: &CudaSlice<f32>,
-        rotations: &CudaSlice<f32>,
-        keys: &CudaSlice<f32>,
+        low_rank: &Slice<f32>,
+        x: &Slice<f32>,
+        rotations: &Slice<f32>,
+        keys: &Slice<f32>,
         count: usize,
         start: Position,
         candidates: Option<&GpuLists>,
@@ -346,7 +345,7 @@ impl<'a> Indexer<'a> {
             ratio: self.ratio as usize,
             keys: count,
         };
-        let pick = |scores: &CudaSlice<f32>, seen, run: Range<usize>| {
+        let pick = |scores: &Slice<f32>, seen, run: Range<usize>| {
             if let (Some(c), Some(kept)) = (source, kept.as_mut()) {
                 let (list, counts) = (&mut kept.rows, &mut kept.counts);
                 let mut list = list.slice_mut(run.start * c.blocks..run.end * c.blocks);

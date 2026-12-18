@@ -3,9 +3,10 @@
 
 use crate::experts::card::Card;
 use crate::experts::{Choice, Copies, ExpertId, Moe, Pick, Picked, Spread, picked_of};
-use crate::gpu::{Buffer, Download, Gpu, GpuError, GpuMatrix, MatrixTable, Tokens, int8_row_bytes};
+use crate::gpu::{
+    Buffer, Download, Gpu, GpuError, GpuMatrix, MatrixTable, Slice, Tokens, int8_row_bytes,
+};
 use crate::rows::RowKernels;
-use cudarc::driver::CudaSlice;
 use std::array;
 use std::sync::Arc;
 
@@ -73,9 +74,9 @@ impl Table {
     fn products(
         &self,
         kernels: &RowKernels,
-        (rounded, stride, per_row): (&CudaSlice<u8>, usize, usize),
-        ids: &CudaSlice<u32>,
-        weights: &CudaSlice<f32>,
+        (rounded, stride, per_row): (&Slice<u8>, usize, usize),
+        ids: &Slice<u32>,
+        weights: &Slice<f32>,
     ) -> Result<Buffer<f32>, GpuError> {
         let gpu = kernels.gpu;
         let (count, hidden) = (ids.len(), self.gates_ups.rows());
@@ -141,7 +142,7 @@ impl<'a> Moe<'a> {
         &self,
         card: &Card<'a>,
         x: Tokens,
-        (ids, weights): (&CudaSlice<u32>, &CudaSlice<f32>),
+        (ids, weights): (&Slice<u32>, &Slice<f32>),
         learns: bool,
         whole: bool,
     ) -> Result<Picking<'a>, GpuError> {

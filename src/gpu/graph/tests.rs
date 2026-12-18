@@ -179,7 +179,7 @@ fn memory_freed_in_a_capture_waits_for_its_launch() {
     for gpu in own_of_each_architecture() {
         // SAFETY: the test's work is on the work's queue alone.
         let _untracked = unsafe { gpu.untracked() };
-        let at = |buffer: &Buffer<u32>| buffer.device_ptr(&gpu.stream).0;
+        let at = |buffer: &Buffer<u32>| buffer.cuda().device_ptr(&gpu.stream).0;
         let mut graph = Graph::default();
         let values: Vec<u32> = (0..256).collect();
         let read = gpu.upload(&values).unwrap();
@@ -348,7 +348,7 @@ fn work_beside_starts_and_ends_with_the_other() {
         let mut buffers = [16, 32, 40, 48, 56, 64].map(|floats| gpu.zeros(floats).unwrap());
         let [before, side, side_after, main, main_after, after] = &mut buffers;
         let zero = |buffer: &mut Buffer<f32>| -> Result<(), GpuError> {
-            Ok(gpu.stream.memset_zeros(&mut **buffer)?)
+            Ok(gpu.stream.memset_zeros(buffer.cuda_mut())?)
         };
         let set = |bytes: &[usize]| bytes.iter().copied().collect::<BTreeSet<_>>();
         for first in [true, false] {
@@ -394,7 +394,7 @@ fn forks_join_one_at_a_time() {
         let mut buffers = [16, 32, 40, 48, 56].map(|floats| gpu.zeros(floats).unwrap());
         let [first, main, second, between, after] = &mut buffers;
         let zero = |buffer: &mut Buffer<f32>| -> Result<(), GpuError> {
-            Ok(gpu.stream.memset_zeros(&mut **buffer)?)
+            Ok(gpu.stream.memset_zeros(buffer.cuda_mut())?)
         };
         let set = |bytes: &[usize]| bytes.iter().copied().collect::<BTreeSet<_>>();
         let ((), captured) = gpu
@@ -426,7 +426,7 @@ fn memory_freed_beside_waits_for_both() {
     for gpu in own_of_each_architecture() {
         // SAFETY: the test's work is on the work's queue alone.
         let _untracked = unsafe { gpu.untracked() };
-        let at = |buffer: &Buffer<u32>| buffer.device_ptr(&gpu.stream).0;
+        let at = |buffer: &Buffer<u32>| buffer.cuda().device_ptr(&gpu.stream).0;
         let mut graph = Graph::default();
         let values: Vec<u32> = (0..256).collect();
         let mut copies = [0, 1].map(|_| gpu.zeroed::<u32>(256).unwrap());

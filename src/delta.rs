@@ -6,9 +6,8 @@
 mod tests;
 
 use crate::backend::DeltaMany;
-use crate::gpu::{self, Buffer, Bytes, Gpu, GpuError};
+use crate::gpu::{self, Buffer, Bytes, Function, Gpu, GpuError, LaunchConfig, Slice};
 use crate::sequence::{Part, Walk};
-use cudarc::driver::{CudaFunction, CudaSlice, LaunchConfig, PushKernelArg};
 use half::f16;
 use std::mem;
 
@@ -156,9 +155,9 @@ pub struct Delta<'g> {
     sizes: DeltaSizes,
     eps: f32,
     /// Runs a call's tokens in order, a block a value head.
-    scan: CudaFunction,
+    scan: Function,
     /// How it runs many tokens.
-    many: DeltaMany<CudaFunction>,
+    many: DeltaMany<Function>,
 }
 
 impl<'g> Delta<'g> {
@@ -280,8 +279,8 @@ impl<'g> Delta<'g> {
     pub fn forward(
         &self,
         weights: &DeltaWeights,
-        projected: &CudaSlice<f32>,
-        gates: &CudaSlice<f32>,
+        projected: &Slice<f32>,
+        gates: &Slice<f32>,
         tokens: usize,
         state: &mut DeltaState,
         steps: Option<&mut DeltaSteps>,
@@ -313,7 +312,7 @@ impl<'g> Delta<'g> {
     fn scan(
         &self,
         weights: &DeltaWeights,
-        (projected, gates, tokens): (&CudaSlice<f32>, &CudaSlice<f32>, usize),
+        (projected, gates, tokens): (&Slice<f32>, &Slice<f32>, usize),
         state: &mut DeltaState,
         steps: Option<&mut DeltaSteps>,
         y: &mut Buffer<f32>,
@@ -362,9 +361,9 @@ impl<'g> Delta<'g> {
     /// order.
     fn walk(
         &self,
-        (prep, walk): (&CudaFunction, &CudaFunction),
+        (prep, walk): (&Function, &Function),
         weights: &DeltaWeights,
-        (projected, gates, tokens): (&CudaSlice<f32>, &CudaSlice<f32>, usize),
+        (projected, gates, tokens): (&Slice<f32>, &Slice<f32>, usize),
         state: &mut DeltaState,
         y: &mut Buffer<f32>,
     ) -> Result<(), GpuError> {

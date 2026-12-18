@@ -8,12 +8,11 @@ mod tests;
 pub use ngram::{Match, Ngrams};
 
 use crate::backend::Rows;
-use crate::gpu::{Buffer, Download, Gpu, GpuError, INT8_GROUP, TokenFloats, int8_row_bytes};
-use crate::tokens::TokenId;
-use cudarc::driver::{
-    CudaFunction, CudaSlice, CudaView, CudaViewMut, DevicePtr, DevicePtrMut, DeviceRepr,
-    LaunchConfig, PushKernelArg,
+use crate::gpu::{
+    Buffer, DeviceRepr, Download, Function, Gpu, GpuError, INT8_GROUP, LaunchConfig, Slice,
+    TokenFloats, View, ViewMut, int8_row_bytes,
 };
+use crate::tokens::TokenId;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Threads of a block of the kernels that walk a token's floats.
@@ -61,7 +60,7 @@ pub enum Squares {
 #[derive(Clone, Copy, Debug)]
 pub struct Norm<'w> {
     /// Parts of `width` floats, which the rows take in turn.
-    pub weight: &'w CudaSlice<f32>,
+    pub weight: &'w Slice<f32>,
     /// Floats a row.
     pub width: usize,
     pub eps: f32,
@@ -71,7 +70,7 @@ pub struct Norm<'w> {
 impl<'w> Norm<'w> {
     /// The norm of rows as wide as `weight`, its squares summed as on the host.
     #[must_use]
-    pub fn as_host(weight: &'w CudaSlice<f32>, eps: f32) -> Self {
+    pub fn as_host(weight: &'w Slice<f32>, eps: f32) -> Self {
         Self {
             weight,
             width: weight.len(),
@@ -100,7 +99,7 @@ const MOST_SHARES: usize = 84;
 #[derive(Debug)]
 pub struct RowKernels<'g> {
     pub(crate) gpu: &'g Gpu,
-    functions: Rows<CudaFunction>,
+    functions: Rows<Function>,
     /// A one for each token of the longest pass so far.
     ones: Mutex<Arc<Buffer<f32>>>,
 }
@@ -156,10 +155,10 @@ impl<'g> RowKernels<'g> {
     /// # Panics
     ///
     /// When `x` is not whole rows for each part of the weight.
-    pub fn norm_rows(&self, x: &mut CudaSlice<f32>, norm: &Norm) -> Result<(), GpuError> {
+    pub fn norm_rows(&self, x: &mut Slice<f32>, norm: &Norm) -> Result<(), GpuError> {
         let len = x.len();
-        let stream = Arc::clone(x.stream());
-        let (at, _written) = x.device_ptr_mut(&stream);
+        let queue = x.queue();
+        let (at, _written) = x.device_ptr_mut(&queue);
         self.queue_norm(at, at, len, 1, norm, None)
     }
 
@@ -175,7 +174,7 @@ impl<'g> RowKernels<'g> {
     /// As [`RowKernels::norm_rows`], and when rows to round are not whole int8 groups.
     pub fn normed_rows(
         &self,
-        x: &CudaSlice<f32>,
+        x: &Slice<f32>,
         norm: &Norm,
         rounded: bool,
     ) -> Result<TokenFloats, GpuError> {
@@ -192,9 +191,9 @@ impl<'g> RowKernels<'g> {
         // A block sums a whole row whatever its part: parts pay while the GPU has blocks idle.
         let idle = gpu.multiprocessors() as usize / (len / norm.width).max(1);
         let parts = idle.clamp(1, norm.width.div_ceil(THREADS as usize));
-        let stream = Arc::clone(x.stream());
-        let (from, read) = x.device_ptr(&stream);
-        let (to, written) = floats.device_ptr_mut(&stream);
+        let queue = x.queue();
+        let (from, read) = x.device_ptr(&queue);
+        let (to, written) = floats.device_ptr_mut(&queue);
         self.queue_norm(from, to, len, parts, norm, rounded.as_mut())?;
         drop((read, written));
         Ok(TokenFloats { floats, rounded })
@@ -251,8 +250,8 @@ impl<'g> RowKernels<'g> {
     /// When `from` is not whole rows, or a row's bytes no multiple of 4.
     pub fn gather_rows<T: DeviceRepr>(
         &self,
-        from: &CudaSlice<T>,
-        rows: &CudaView<u32>,
+        from: &Slice<T>,
+        rows: &View<u32>,
         width: usize,
     ) -> Result<Buffer<T>, GpuError> {
         assert!(from.len().is_multiple_of(width), "whole rows");
@@ -292,7 +291,7 @@ impl<'g> RowKernels<'g> {
     /// When `from` is not whole rows.
     pub fn repeat_rows(
         &self,
-        from: &CudaSlice<f32>,
+        from: &Slice<f32>,
         width: usize,
         copies: usize,
     ) -> Result<Buffer<f32>, GpuError> {
@@ -324,9 +323,9 @@ impl<'g> RowKernels<'g> {
     /// When `from` is not a row per name, or `to` not whole rows as wide.
     pub fn scatter_add_rows(
         &self,
-        from: &CudaSlice<f32>,
-        rows: &CudaView<u32>,
-        to: &mut CudaSlice<f32>,
+        from: &Slice<f32>,
+        rows: &View<u32>,
+        to: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
         if rows.is_empty() {
             assert!(from.is_empty(), "a row per name");
@@ -359,8 +358,8 @@ impl<'g> RowKernels<'g> {
     /// there are more experts than a block has threads.
     pub fn route(
         &self,
-        logits: &CudaSlice<f32>,
-        bias: &CudaSlice<f32>,
+        logits: &Slice<f32>,
+        bias: &Slice<f32>,
         used: usize,
         normalize: bool,
         scale: f32,
@@ -374,9 +373,9 @@ impl<'g> RowKernels<'g> {
                 self.gpu.unwritten::<f32>(tokens * used)?,
             )
         };
-        let stream = Arc::clone(ids.stream());
-        let (ids_at, ids_written) = ids.device_ptr_mut(&stream);
-        let (weights_at, weights_written) = weights.device_ptr_mut(&stream);
+        let queue = ids.queue();
+        let (ids_at, ids_written) = ids.device_ptr_mut(&queue);
+        let (weights_at, weights_written) = weights.device_ptr_mut(&queue);
         let to = [ids_at, weights_at];
         self.queue_route(logits, bias, used, normalize, scale, score, to)?;
         drop((ids_written, weights_written));
@@ -395,8 +394,8 @@ impl<'g> RowKernels<'g> {
     /// As [`RowKernels::route`] does.
     pub fn route_to_host(
         &self,
-        logits: &CudaSlice<f32>,
-        bias: &CudaSlice<f32>,
+        logits: &Slice<f32>,
+        bias: &Slice<f32>,
         used: usize,
         normalize: bool,
         scale: f32,
@@ -414,8 +413,8 @@ impl<'g> RowKernels<'g> {
     #[expect(clippy::too_many_arguments, reason = "the kernel's arguments")]
     fn queue_route(
         &self,
-        logits: &CudaSlice<f32>,
-        bias: &CudaSlice<f32>,
+        logits: &Slice<f32>,
+        bias: &Slice<f32>,
         used: usize,
         normalize: bool,
         scale: f32,
@@ -461,9 +460,9 @@ impl<'g> RowKernels<'g> {
     /// [`GpuError::Driver`] when the GPU cannot do the work.
     pub fn add_picks(
         &self,
-        from: &CudaSlice<f32>,
-        picks: &CudaView<u32>,
-        to: &mut CudaSlice<f32>,
+        from: &Slice<f32>,
+        picks: &View<u32>,
+        to: &mut Slice<f32>,
         per_token: usize,
     ) -> Result<(), GpuError> {
         let tokens = picks.len() / per_token;
@@ -501,11 +500,11 @@ impl<'g> RowKernels<'g> {
     /// int8 rows in whole groups of 32.
     pub fn activate(
         &self,
-        gate: &mut CudaViewMut<f32>,
-        up: &CudaView<f32>,
-        weights: &CudaView<f32>,
+        gate: &mut ViewMut<f32>,
+        up: &View<f32>,
+        weights: &View<f32>,
         limit: f32,
-        rows: Option<&mut CudaViewMut<u8>>,
+        rows: Option<&mut ViewMut<u8>>,
     ) -> Result<(), GpuError> {
         let hidden = gate.len() / weights.len();
         assert!(
@@ -544,7 +543,7 @@ impl<'g> RowKernels<'g> {
     /// # Panics
     ///
     /// When the two differ in length.
-    pub fn add(&self, to: &mut CudaSlice<f32>, from: &CudaSlice<f32>) -> Result<(), GpuError> {
+    pub fn add(&self, to: &mut Slice<f32>, from: &Slice<f32>) -> Result<(), GpuError> {
         assert_eq!(to.len(), from.len(), "as long");
         let config = spread(to.len());
         let n = to.len();
@@ -569,9 +568,9 @@ impl<'g> RowKernels<'g> {
     /// When `logits` is not `rows` whole rows, or `bias` not as long as one.
     pub fn likeliest(
         &self,
-        logits: &mut CudaViewMut<f32>,
+        logits: &mut ViewMut<f32>,
         rows: usize,
-        bias: Option<&CudaSlice<f32>>,
+        bias: Option<&Slice<f32>>,
     ) -> Result<Vec<TokenId>, GpuError> {
         let keys = self.likeliest_keys(logits, rows, bias)?;
         Ok(self.gpu.download(&keys)?.into_iter().map(token).collect())
@@ -589,9 +588,9 @@ impl<'g> RowKernels<'g> {
     /// As [`RowKernels::likeliest`].
     pub fn likeliest_with_chances(
         &self,
-        logits: &mut CudaViewMut<f32>,
+        logits: &mut ViewMut<f32>,
         rows: usize,
-        bias: Option<&CudaSlice<f32>>,
+        bias: Option<&Slice<f32>>,
     ) -> Result<Vec<Likeliest>, GpuError> {
         let keys = self.likeliest_keys(logits, rows, bias)?;
         let n = logits.len() / rows;
@@ -626,9 +625,9 @@ impl<'g> RowKernels<'g> {
     /// The key `likeliest` gives each of the `rows` rows of `logits`, `bias` added where given.
     fn likeliest_keys(
         &self,
-        logits: &mut CudaViewMut<f32>,
+        logits: &mut ViewMut<f32>,
         rows: usize,
-        bias: Option<&CudaSlice<f32>>,
+        bias: Option<&Slice<f32>>,
     ) -> Result<Buffer<u64>, GpuError> {
         assert!(rows > 0 && logits.len().is_multiple_of(rows), "whole rows");
         let n = logits.len() / rows;

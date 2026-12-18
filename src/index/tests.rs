@@ -1,8 +1,7 @@
 use super::{Exact, IndexHeads, IndexKernels, MOST_SCORES, Seen, runs};
-use crate::gpu::{Architecture, architecture, each_architecture};
+use crate::gpu::{Architecture, Slice, architecture, each_architecture};
 use crate::ops::dot;
 use crate::tokens::Position;
-use cudarc::driver::CudaSlice;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::select;
@@ -145,7 +144,7 @@ fn runs_give_each_token_its_own_scores() {
             keys,
         };
         let mut ran = Vec::new();
-        let check = |scores: &CudaSlice<f32>, _: Seen, run: Range<usize>| {
+        let check = |scores: &Slice<f32>, _: Seen, run: Range<usize>| {
             let scores = gpu.download(scores)?;
             for token in [run.start, run.end - 1] {
                 let query = queries.slice(token * dim..(token + 1) * dim);

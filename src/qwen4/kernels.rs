@@ -4,15 +4,16 @@
 mod tests;
 
 use crate::backend::Qwen4;
-use crate::gpu::{self, Buffer, Gpu, GpuError, GpuMatrix, int8_row_bytes};
+use crate::gpu::{
+    self, Buffer, DeviceRepr, Function, Gpu, GpuError, GpuMatrix, LaunchConfig, Slice, View,
+    int8_row_bytes,
+};
 use crate::index::IndexKernels;
 use crate::products::{Written, WrittenAt};
 use crate::quant::WeightType;
 use crate::qwen4::config::Config;
 use crate::rows::{RowKernels, THREADS, int, spread};
-use cudarc::driver::{CudaFunction, CudaSlice, CudaView, DeviceRepr, LaunchConfig, PushKernelArg};
 use half::f16;
-use std::sync::Arc;
 
 /// The head width `attend_groups` takes, and the query heads that share a key head.
 const GROUP_DIM: usize = 256;
@@ -47,10 +48,7 @@ pub enum Picks<'a> {
     /// Each token's blocks, as bits.
     Mask(&'a Mask),
     /// A single token's blocks of `ratio` rows in key order, as many as `list` holds, gathered.
-    Blocks {
-        list: CudaView<'a, u32>,
-        ratio: usize,
-    },
+    Blocks { list: View<'a, u32>, ratio: usize },
 }
 
 /// Shared memory of a block of `attend_groups`: its tokens' queries, a tile of keys and one of
@@ -85,7 +83,7 @@ impl HeadsIn {
 /// by position.
 #[derive(Clone, Copy, Debug)]
 pub struct Prepare<'w> {
-    pub norm: Option<&'w CudaSlice<f32>>,
+    pub norm: Option<&'w Slice<f32>>,
     pub rope_dim: usize,
     pub rope_base: f32,
     pub eps: f32,
@@ -98,7 +96,7 @@ pub struct Kernels<'g> {
     pub(crate) rows: RowKernels<'g>,
     /// The indexer's kernels that any model runs.
     pub(crate) index: IndexKernels<'g>,
-    functions: Qwen4<CudaFunction>,
+    functions: Qwen4<Function>,
     /// The persistent read's barrier count, left as the next launch reads it, a word its warming
     /// blocks may write, and the routed read's count of blocks done, which its last block resets.
     arrived: Buffer<u32>,
@@ -187,14 +185,14 @@ fn persistent_blocks(down_rows: usize, dim: usize, copies: usize) -> usize {
 /// ungated, with the token and the weight that gate it, and its picked experts' outputs, weighted,
 /// a row each.
 pub struct MoeParts<'a> {
-    pub shared: &'a CudaSlice<f32>,
-    pub x: &'a CudaSlice<f32>,
-    pub gate: &'a CudaSlice<f32>,
-    pub picked: &'a CudaSlice<f32>,
+    pub shared: &'a Slice<f32>,
+    pub x: &'a Slice<f32>,
+    pub gate: &'a Slice<f32>,
+    pub picked: &'a Slice<f32>,
 }
 
 /// `rows`, checked to hold the int8 rows of `floats` values `cols` to a token, in whole groups.
-fn int8_rows(rows: &mut CudaSlice<u8>, floats: usize, cols: usize) -> &mut CudaSlice<u8> {
+fn int8_rows(rows: &mut Slice<u8>, floats: usize, cols: usize) -> &mut Slice<u8> {
     assert!(cols.is_multiple_of(32), "whole groups of 32");
     assert_eq!(
         rows.len(),
@@ -278,11 +276,11 @@ impl<'g> Kernels<'g> {
     /// When `rows` is not the tokens' int8 rows.
     pub fn hyper_low(
         &self,
-        projected: &CudaSlice<f32>,
+        projected: &Slice<f32>,
         stride: usize,
         rank: usize,
         copies: usize,
-        rows: Option<&mut CudaSlice<u8>>,
+        rows: Option<&mut Slice<u8>>,
     ) -> Result<Buffer<f32>, GpuError> {
         let tokens = projected.len() / stride;
         // SAFETY: the kernel writes every value.
@@ -318,11 +316,11 @@ impl<'g> Kernels<'g> {
     /// When there is not a gate for each value, or `rows` is not the tokens' int8 rows.
     pub fn hyper_mix(
         &self,
-        normed: &CudaSlice<f32>,
-        gates: &CudaSlice<f32>,
+        normed: &Slice<f32>,
+        gates: &Slice<f32>,
         dim: usize,
         copies: usize,
-        rows: Option<&mut CudaSlice<u8>>,
+        rows: Option<&mut Slice<u8>>,
     ) -> Result<Buffer<f32>, GpuError> {
         assert_eq!(normed.len(), gates.len(), "a gate a value");
         let tokens = normed.len() / (dim * copies);
@@ -364,7 +362,7 @@ impl<'g> Kernels<'g> {
     }
 
     /// The kernel that reads an up projection of `kind`, where it has one.
-    fn read_up(&self, kind: WeightType) -> Option<&CudaFunction> {
+    fn read_up(&self, kind: WeightType) -> Option<&Function> {
         match kind {
             WeightType::Q4_K => Some(&self.functions.hyper_read_up_q4_k),
             WeightType::Q5_K => Some(&self.functions.hyper_read_up_q5_k),
@@ -402,12 +400,12 @@ impl<'g> Kernels<'g> {
     /// is not a token's streams, or `rows` not its int8 row.
     pub fn hyper_read_up(
         &self,
-        projected: &CudaSlice<f32>,
+        projected: &Slice<f32>,
         up: &GpuMatrix,
-        normed: &CudaSlice<f32>,
+        normed: &Slice<f32>,
         dim: usize,
         copies: usize,
-        rows: Option<&mut CudaSlice<u8>>,
+        rows: Option<&mut Slice<u8>>,
     ) -> Result<Buffer<f32>, GpuError> {
         assert!(
             self.reads_up(up, dim, copies),
@@ -488,7 +486,7 @@ impl<'g> Kernels<'g> {
     }
 
     /// The persistent read's kernel for `shape` and `tokens`, where it has one.
-    fn persistent_read(&self, shape: ReadShape, tokens: usize) -> Option<&CudaFunction> {
+    fn persistent_read(&self, shape: ReadShape, tokens: usize) -> Option<&Function> {
         (shape == READ_SHAPE).then_some(if tokens == 1 {
             &self.functions.hyper_read_persistent_4_2048_256
         } else {
@@ -514,13 +512,13 @@ impl<'g> Kernels<'g> {
     )]
     pub fn hyper_read_persistent(
         &self,
-        streams: &CudaSlice<f32>,
-        norm: &CudaSlice<f32>,
+        streams: &Slice<f32>,
+        norm: &Slice<f32>,
         [down, up]: [&GpuMatrix; 2],
         dim: usize,
         copies: usize,
         eps: f32,
-        mut rows: Option<&mut CudaSlice<u8>>,
+        mut rows: Option<&mut Slice<u8>>,
     ) -> Result<HyperRead, GpuError> {
         assert!(
             self.reads_persistent(down, up, dim, copies),
@@ -558,7 +556,7 @@ impl<'g> Kernels<'g> {
             ),
             shared_mem_bytes: 0,
         };
-        let bytes = weights.iter().map(CudaView::len).sum();
+        let bytes = weights.iter().map(View::len).sum();
         let mut launch = self.gpu.launcher(function);
         launch
             .arg(streams)
@@ -629,7 +627,7 @@ impl<'g> Kernels<'g> {
     }
 
     /// The routed read's kernel for `shape`, where it has one.
-    fn routed_read(&self, shape: RouteShape) -> Option<&CudaFunction> {
+    fn routed_read(&self, shape: RouteShape) -> Option<&Function> {
         (shape == ROUTE_SHAPE).then_some(&self.functions.hyper_read_routed_4_2048_256_256_8)
     }
 
@@ -649,14 +647,14 @@ impl<'g> Kernels<'g> {
     )]
     pub fn hyper_read_routed(
         &self,
-        streams: &CudaSlice<f32>,
-        norm: &CudaSlice<f32>,
+        streams: &Slice<f32>,
+        norm: &Slice<f32>,
         [down, up]: [&GpuMatrix; 2],
         router: &GpuMatrix,
-        bias: &CudaSlice<f32>,
+        bias: &Slice<f32>,
         used: usize,
         eps: f32,
-        rows: Option<&mut CudaSlice<u8>>,
+        rows: Option<&mut Slice<u8>>,
     ) -> Result<RoutedRead, GpuError> {
         let dim = router.cols();
         let copies = streams.len() / dim;
@@ -722,7 +720,7 @@ impl<'g> Kernels<'g> {
             ),
             shared_mem_bytes: 0,
         };
-        let bytes = matrices.iter().map(CudaView::len).sum();
+        let bytes = matrices.iter().map(View::len).sum();
         self.gpu.timed(c"hyper_read_routed", bytes, || {
             // SAFETY: the blocks read what the blocks wrote before the barrier or ticket they
             // passed; a cooperative launch runs them all at once, as the barriers need.
@@ -751,7 +749,7 @@ impl<'g> Kernels<'g> {
     }
 
     /// The kernel that reads an out projection of `kind`, where it has one.
-    fn write_out(&self, kind: WeightType) -> Option<&CudaFunction> {
+    fn write_out(&self, kind: WeightType) -> Option<&Function> {
         match kind {
             WeightType::Q4_K => Some(&self.functions.hyper_write_out_q4_k),
             WeightType::Q5_K => Some(&self.functions.hyper_write_out_q5_k),
@@ -788,10 +786,10 @@ impl<'g> Kernels<'g> {
     /// `streams` not the token's streams of its rows, or `projected` holds no injections.
     pub fn hyper_write_out(
         &self,
-        streams: &mut CudaSlice<f32>,
+        streams: &mut Slice<f32>,
         out: &GpuMatrix,
-        x: &CudaSlice<u8>,
-        projected: &CudaSlice<f32>,
+        x: &Slice<u8>,
+        projected: &Slice<f32>,
         rank: usize,
         copies: usize,
     ) -> Result<(), GpuError> {
@@ -838,9 +836,9 @@ impl<'g> Kernels<'g> {
     /// When `streams` is not a stream a copy of each token.
     pub fn hyper_write(
         &self,
-        streams: &mut CudaSlice<f32>,
-        out: &CudaSlice<f32>,
-        projected: &CudaSlice<f32>,
+        streams: &mut Slice<f32>,
+        out: &Slice<f32>,
+        projected: &Slice<f32>,
         rank: usize,
         copies: usize,
     ) -> Result<(), GpuError> {
@@ -875,9 +873,9 @@ impl<'g> Kernels<'g> {
     /// When the parts, the streams and `projected` are not of the same tokens.
     pub fn hyper_write_parts(
         &self,
-        streams: &mut CudaSlice<f32>,
+        streams: &mut Slice<f32>,
         parts: &MoeParts,
-        projected: &CudaSlice<f32>,
+        projected: &Slice<f32>,
         rank: usize,
         copies: usize,
     ) -> Result<(), GpuError> {
@@ -931,11 +929,11 @@ impl<'g> Kernels<'g> {
     /// not whole groups of 32, or `rows` is not the rows' int8 rows.
     pub fn next_rows(
         &self,
-        embedded: &CudaSlice<f32>,
-        streams: &CudaView<f32>,
-        [enorm, hnorm]: [&CudaSlice<f32>; 2],
+        embedded: &Slice<f32>,
+        streams: &View<f32>,
+        [enorm, hnorm]: [&Slice<f32>; 2],
         eps: f32,
-        rows: Option<&mut CudaSlice<u8>>,
+        rows: Option<&mut Slice<u8>>,
     ) -> Result<Buffer<f32>, GpuError> {
         let dim = enorm.len();
         let tokens = embedded.len() / dim;
@@ -986,10 +984,10 @@ impl<'g> Kernels<'g> {
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_heads(
         &self,
-        from: &CudaSlice<f32>,
+        from: &Slice<f32>,
         layout: HeadsIn,
         prepare: Prepare,
-        to: &mut CudaSlice<f16>,
+        to: &mut Slice<f16>,
         head_dim: usize,
         first_row: usize,
         start: usize,
@@ -1012,10 +1010,10 @@ impl<'g> Kernels<'g> {
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_heads_f32(
         &self,
-        from: &CudaSlice<f32>,
+        from: &Slice<f32>,
         layout: HeadsIn,
         prepare: Prepare,
-        to: &mut CudaSlice<f32>,
+        to: &mut Slice<f32>,
         head_dim: usize,
         first_row: usize,
         start: usize,
@@ -1030,11 +1028,11 @@ impl<'g> Kernels<'g> {
     /// tokens]`.
     fn prepare_into<T: DeviceRepr>(
         &self,
-        function: &CudaFunction,
-        from: &CudaSlice<f32>,
+        function: &Function,
+        from: &Slice<f32>,
         layout: HeadsIn,
         prepare: Prepare,
-        to: &mut CudaSlice<T>,
+        to: &mut Slice<T>,
         [head_dim, first_row, start, tokens]: [usize; 4],
     ) -> Result<(), GpuError> {
         assert!(
@@ -1104,9 +1102,9 @@ impl<'g> Kernels<'g> {
     #[allow(clippy::too_many_arguments)]
     pub fn pool_blocks(
         &self,
-        raw: &CudaView<f16>,
+        raw: &View<f16>,
         prepare: Prepare,
-        blocks: &mut CudaSlice<f32>,
+        blocks: &mut Slice<f32>,
         head_dim: usize,
         ratio: usize,
         first: usize,
@@ -1166,8 +1164,8 @@ impl<'g> Kernels<'g> {
     #[allow(clippy::too_many_arguments)]
     pub fn pick_mask(
         &self,
-        picks: &CudaSlice<u32>,
-        counts: &CudaSlice<i32>,
+        picks: &Slice<u32>,
+        counts: &Slice<i32>,
         k: usize,
         tokens: usize,
         rows: usize,
@@ -1217,10 +1215,10 @@ impl<'g> Kernels<'g> {
     #[allow(clippy::too_many_arguments)]
     pub fn attend(
         &self,
-        queries: &CudaView<f16>,
-        keys: &CudaSlice<f16>,
-        values: &CudaSlice<f16>,
-        gates: &CudaView<f32>,
+        queries: &View<f16>,
+        keys: &Slice<f16>,
+        values: &Slice<f16>,
+        gates: &View<f32>,
         gate_layout: HeadsIn,
         kv_heads: usize,
         head_dim: usize,
@@ -1273,8 +1271,8 @@ impl<'g> Kernels<'g> {
     #[allow(clippy::too_many_arguments)]
     fn attend_split(
         &self,
-        (queries, [keys, values]): (&CudaView<f16>, [&CudaSlice<f16>; 2]),
-        gates: &CudaView<f32>,
+        (queries, [keys, values]): (&View<f16>, [&Slice<f16>; 2]),
+        gates: &View<f32>,
         gate_layout: HeadsIn,
         kv_heads: usize,
         head_dim: usize,
@@ -1340,8 +1338,8 @@ impl<'g> Kernels<'g> {
             splits,
         ]
         .map(int);
-        let stream = Arc::clone(out.stream());
-        let (out_at, written) = out.argument(&stream);
+        let queue = out.queue();
+        let (out_at, written) = out.argument(&queue);
         let mut launch = self.gpu.launcher(&self.functions.attend_groups);
         launch.arg(queries).arg(keys).arg(values).arg(gates);
         launch.arg(&stride).arg(&offset).arg(&out_at);
@@ -1396,8 +1394,8 @@ impl<'g> Kernels<'g> {
     /// the start.
     fn merge_groups(
         &self,
-        parts: &CudaSlice<f32>,
-        gates: &CudaView<f32>,
+        parts: &Slice<f32>,
+        gates: &View<f32>,
         out: WrittenAt,
         sizes: [i32; 6],
         tokens: usize,
@@ -1436,10 +1434,10 @@ impl<'g> Kernels<'g> {
     /// When the rows differ in width.
     pub fn add_gated(
         &self,
-        out: &mut CudaSlice<f32>,
-        shared: &CudaSlice<f32>,
-        x: &CudaSlice<f32>,
-        weight: &CudaSlice<f32>,
+        out: &mut Slice<f32>,
+        shared: &Slice<f32>,
+        x: &Slice<f32>,
+        weight: &Slice<f32>,
     ) -> Result<(), GpuError> {
         let dim = weight.len();
         let tokens = x.len() / dim;
@@ -1470,11 +1468,11 @@ impl<'g> Kernels<'g> {
     #[allow(clippy::too_many_arguments)]
     pub fn ple_conv(
         &self,
-        streams: &mut CudaSlice<f32>,
-        gated: &CudaSlice<f32>,
-        normed: &CudaSlice<f32>,
-        history: &CudaSlice<f32>,
-        weights: &CudaSlice<f16>,
+        streams: &mut Slice<f32>,
+        gated: &Slice<f32>,
+        normed: &Slice<f32>,
+        history: &Slice<f32>,
+        weights: &Slice<f16>,
         taps: usize,
         dilation: usize,
     ) -> Result<(), GpuError> {
@@ -1515,8 +1513,8 @@ impl<'g> Kernels<'g> {
     /// When `history` holds more than 16 rows.
     pub fn ple_history(
         &self,
-        history: &mut CudaSlice<f32>,
-        normed: &CudaView<f32>,
+        history: &mut Slice<f32>,
+        normed: &View<f32>,
         width: usize,
     ) -> Result<(), GpuError> {
         let held = history.len() / width;

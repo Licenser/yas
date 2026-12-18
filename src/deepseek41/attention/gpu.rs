@@ -9,13 +9,14 @@ use crate::deepseek41::config::{self, AttentionSizes, Config};
 use crate::deepseek41::indexer::GpuLists;
 use crate::deepseek41::kernels::{Columns, CompressedRows, Heads, Kernels, KeyRows, Turn};
 use crate::deepseek41::rope::GpuTables;
-use crate::gpu::{Buffer, Bytes, Gpu, GpuError, GpuMatrix, TokenFloats, Tokens, int8_row_bytes};
+use crate::gpu::{
+    Buffer, Bytes, Gpu, GpuError, GpuMatrix, Slice, TokenFloats, Tokens, int8_row_bytes,
+};
 use crate::products::{self, Written};
 use crate::rows::{Norm, RowKernels};
 use crate::sequence::room_for;
 use crate::tokens::Position;
 use crate::weights::Weights;
-use cudarc::driver::CudaSlice;
 
 /// A layer's norms and sinks, copied to the GPU that runs it.
 #[derive(Debug)]
@@ -94,12 +95,7 @@ pub fn key_bytes(config: &Config, tokens: usize) -> Bytes {
 
 impl Keys {
     /// Writes `new` from row `first` on, in the keys' form, on the GPU of `kernels`.
-    fn put(
-        &mut self,
-        kernels: &Kernels,
-        first: usize,
-        new: &CudaSlice<f32>,
-    ) -> Result<(), GpuError> {
+    fn put(&mut self, kernels: &Kernels, first: usize, new: &Slice<f32>) -> Result<(), GpuError> {
         match self {
             Self::Floats(keys) => keys.put(kernels.gpu, first, new),
             Self::Halves(keys) => {
@@ -338,9 +334,9 @@ impl Attention<'_> {
     fn pick_on_gpu(
         &self,
         kernels: &Kernels,
-        low_rank: &CudaSlice<f32>,
+        low_rank: &Slice<f32>,
         x: Tokens,
-        (rotations, start): (&CudaSlice<f32>, Position),
+        (rotations, start): (&Slice<f32>, Position),
         memory: &Memory,
         candidates: Option<&GpuLists>,
     ) -> Result<Option<(GpuLists, Option<GpuLists>)>, GpuError> {
@@ -383,7 +379,7 @@ impl Attention<'_> {
         &self,
         kernels: &Kernels,
         low_rank: &TokenFloats,
-        rotations: &CudaSlice<f32>,
+        rotations: &Slice<f32>,
     ) -> Result<Buffer<f32>, GpuError> {
         let (head_dim, rope_dim) = (self.sizes.head_dim, self.sizes.rope_dim);
         let mut queries = (self.weights.q_b).apply_on_gpu(kernels.gpu, low_rank.tokens())?;
@@ -426,8 +422,8 @@ impl Attention<'_> {
         kernels: &Kernels,
         vectors: &Vectors,
         x: Tokens,
-        rotations: &CudaSlice<f32>,
-        ring: &CudaSlice<f32>,
+        rotations: &Slice<f32>,
+        ring: &Slice<f32>,
         ahead: impl FnOnce() -> Result<T, GpuError>,
     ) -> Result<(ChunkKeys, T), GpuError> {
         let (gpu, kv) = (kernels.gpu, &self.weights.kv);
@@ -450,8 +446,8 @@ impl Attention<'_> {
         &self,
         kernels: &Kernels,
         vectors: &Vectors,
-        keys: &mut CudaSlice<f32>,
-        rotations: &CudaSlice<f32>,
+        keys: &mut Slice<f32>,
+        rotations: &Slice<f32>,
         halves: Option<&mut Buffer<u16>>,
     ) -> Result<(), GpuError> {
         let rotations = (rotations, self.sizes.rope_dim);
@@ -482,7 +478,7 @@ impl Attention<'_> {
         &self,
         kernels: &Kernels,
         vectors: &Vectors,
-        x: &CudaSlice<f32>,
+        x: &Slice<f32>,
         start: Position,
         rotations: &mut GpuTables,
         memory: &mut Memory,

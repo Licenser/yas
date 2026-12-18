@@ -5,10 +5,9 @@
 mod tests;
 
 use crate::backend::{Index, IndexWide};
-use crate::gpu::{Buffer, Gpu, GpuError};
+use crate::gpu::{Buffer, Function, Gpu, GpuError, LaunchConfig, Slice, View, ViewMut};
 use crate::rows::{THREADS, int};
 use crate::tokens::Position;
-use cudarc::driver::{CudaFunction, CudaSlice, CudaView, CudaViewMut, LaunchConfig, PushKernelArg};
 use std::ops::Range;
 
 /// Most scores an indexer holds on a GPU at once.
@@ -81,9 +80,9 @@ pub struct IndexHeads {
 #[derive(Debug)]
 pub struct IndexKernels<'g> {
     pub(crate) gpu: &'g Gpu,
-    functions: Index<CudaFunction>,
+    functions: Index<Function>,
     /// How it scores keys [`INDEX_TILE_DIMS`] wide that f16 holds.
-    wide: IndexWide<CudaFunction>,
+    wide: IndexWide<Function>,
 }
 
 impl<'g> IndexKernels<'g> {
@@ -128,12 +127,12 @@ impl<'g> IndexKernels<'g> {
     /// As [`IndexKernels::scores`], and when no token sees a key.
     pub fn scores_in_runs(
         &self,
-        queries: &CudaSlice<f32>,
-        weights: &CudaSlice<f32>,
-        keys: &CudaSlice<f32>,
+        queries: &Slice<f32>,
+        weights: &Slice<f32>,
+        keys: &Slice<f32>,
         heads: IndexHeads,
         seen: Seen,
-        mut pick: impl FnMut(&CudaSlice<f32>, Seen, Range<usize>) -> Result<(), GpuError>,
+        mut pick: impl FnMut(&Slice<f32>, Seen, Range<usize>) -> Result<(), GpuError>,
     ) -> Result<(), GpuError> {
         let width = heads.count * heads.dim;
         for run in runs(seen.tokens, seen.keys) {
@@ -164,9 +163,9 @@ impl<'g> IndexKernels<'g> {
     /// When heads are not whole blocks of 32, or the sizes pass what a launch takes.
     pub fn scores(
         &self,
-        queries: &CudaView<f32>,
-        weights: &CudaView<f32>,
-        keys: &CudaSlice<f32>,
+        queries: &View<f32>,
+        weights: &View<f32>,
+        keys: &Slice<f32>,
         heads: IndexHeads,
         seen: Seen,
     ) -> Result<Buffer<f32>, GpuError> {
@@ -253,10 +252,10 @@ impl<'g> IndexKernels<'g> {
     /// `index_tiles_few`, of heads [`INDEX_TILE_DIMS`] wide that f16 holds.
     fn scores_in_tiles(
         &self,
-        [all, few_tokens]: [&CudaFunction; 2],
-        queries: &CudaView<f32>,
-        weights: &CudaView<f32>,
-        keys: &CudaSlice<f32>,
+        [all, few_tokens]: [&Function; 2],
+        queries: &View<f32>,
+        weights: &View<f32>,
+        keys: &Slice<f32>,
         heads: IndexHeads,
         seen: Seen,
     ) -> Result<Buffer<f32>, GpuError> {
@@ -322,11 +321,11 @@ impl<'g> IndexKernels<'g> {
     /// When the sizes pass what a launch takes.
     pub fn pick(
         &self,
-        scores: &CudaSlice<f32>,
+        scores: &Slice<f32>,
         seen: Seen,
         k: usize,
-        picks: &mut CudaViewMut<u32>,
-        counts: &mut CudaViewMut<i32>,
+        picks: &mut ViewMut<u32>,
+        counts: &mut ViewMut<i32>,
     ) -> Result<(), GpuError> {
         let [key_count, _, start, ratio] = seen.args();
         let (stride, k) = (int(seen.keys), int(k));

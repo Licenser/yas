@@ -1,11 +1,10 @@
 use super::of_each;
 use crate::gguf::GgmlType;
-use crate::gpu::Tokens;
 use crate::gpu::each_architecture;
+use crate::gpu::{Slice, Tokens};
 use crate::matrix::{Matrix, Resident};
 use crate::quant::fixture::drawn;
 use crate::weights::Weights;
-use cudarc::driver::CudaSlice;
 use proptest::prelude::*;
 use proptest::sample::select;
 use rand::rngs::StdRng;
@@ -48,7 +47,7 @@ proptest! {
         let x = gpu.upload(&x).unwrap();
         let rounded = gpu.rounded_to_int8(&x, COLS).unwrap();
         let tokens = if given { Tokens::Rounded(&x, &rounded) } else { Tokens::Floats(&x) };
-        let bits = |out: &CudaSlice<f32>| gpu.download(out).unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let bits = |out: &Slice<f32>| gpu.download(out).unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
         let got = of_each(gpu, matrices.each_ref(), tokens).unwrap();
         for (i, (matrix, got)) in matrices.iter().zip(&got).enumerate() {
             let alone = matrix.apply_on_gpu(gpu, &x).unwrap();

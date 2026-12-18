@@ -5,14 +5,13 @@
 mod tests;
 
 use crate::deepseek41::config::Config;
-use crate::gpu::{Buffer, GpuError};
+use crate::gpu::{Buffer, GpuError, Slice};
 use crate::lookup::{self, Lookup};
 use crate::matrix::Matrix;
 use crate::ngram::Hashes;
 use crate::ops::{mean_square, sigmoid};
 use crate::rows::{Match, Ngrams, RowKernels};
 use crate::weights::Weights;
-use cudarc::driver::CudaSlice;
 use std::sync::OnceLock;
 
 /// The smallest magnitude the gate's signed square root takes, as the reference trains with.
@@ -146,8 +145,8 @@ impl<'a> Engram<'a> {
     pub fn apply_on_gpu(
         &self,
         kernels: &RowKernels,
-        looked_up: &CudaSlice<f32>,
-        streams: &mut CudaSlice<f32>,
+        looked_up: &Slice<f32>,
+        streams: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
         let gpu = kernels.gpu;
         assert_eq!(

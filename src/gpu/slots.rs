@@ -3,9 +3,9 @@
 #[cfg(test)]
 mod tests;
 
-use crate::gpu::{Bytes, CopyMemory, Gpu, GpuError, GpuMatrix, MATRIX_ALIGN, timed_on};
+use crate::gpu::{Bytes, CopyMemory, Gpu, GpuError, GpuMatrix, MATRIX_ALIGN, Slice, timed_on};
 use crate::matrix::Matrix;
-use cudarc::driver::{CudaSlice, DevicePtr, result};
+use cudarc::driver::{DevicePtr, result};
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
@@ -14,7 +14,7 @@ use std::sync::Arc;
 /// [`MATRIX_ALIGN`], as copies of neighbours in memory lie.
 #[derive(Clone)]
 pub struct Slot {
-    memory: Arc<CudaSlice<u8>>,
+    memory: Arc<Slice<u8>>,
     at: Range<usize>,
 }
 
@@ -112,7 +112,7 @@ impl Slot {
     ) -> Result<[GpuMatrix; N], GpuError> {
         let copies = self.reserve(matrices)?;
         gpu.copies.join(&gpu.stream)?;
-        let (memory, _read) = self.memory.device_ptr(&gpu.copies);
+        let (memory, _read) = self.memory.cuda().device_ptr(&gpu.copies);
         for (matrix, copy) in matrices.iter().zip(&copies) {
             let (bytes, to) = (matrix.bytes(), memory + copy.at.start as u64);
             timed_on(

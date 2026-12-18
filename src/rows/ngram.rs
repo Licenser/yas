@@ -1,18 +1,17 @@
 //! The gate of an n-gram embedding: each of a token's streams takes the value its n-grams looked up
 //! as far as it matches their key for it.
 
-use crate::gpu::{Buffer, GpuError};
+use crate::gpu::{Buffer, GpuError, LaunchConfig, Slice, View};
 use crate::rows::{RowKernels, THREADS, int};
-use cudarc::driver::{CudaSlice, CudaView, LaunchConfig, PushKernelArg};
 
 /// What the tokens' n-grams looked up: a key for each of a token's streams, side by side, and a
 /// value its streams share.
 #[derive(Debug)]
 pub struct Ngrams<'p> {
-    pub keys: CudaView<'p, f32>,
+    pub keys: View<'p, f32>,
     /// Floats from a token's keys to the next one's.
     pub key_stride: usize,
-    pub values: CudaView<'p, f32>,
+    pub values: View<'p, f32>,
     /// Floats from a token's value to the next one's.
     pub value_stride: usize,
 }
@@ -22,14 +21,11 @@ pub struct Ngrams<'p> {
 #[derive(Clone, Copy, Debug)]
 pub enum Match<'p> {
     /// Their products each times a weight for the stream's place, their sum times `scale`.
-    Weighed {
-        weight: &'p CudaSlice<f32>,
-        scale: f32,
-    },
+    Weighed { weight: &'p Slice<f32>, scale: f32 },
     /// Each normed by weights of its own, their products' sum over the root of the streams' width.
     Normed {
-        key: &'p CudaSlice<f32>,
-        stream: &'p CudaSlice<f32>,
+        key: &'p Slice<f32>,
+        stream: &'p Slice<f32>,
     },
 }
 
@@ -48,7 +44,7 @@ impl RowKernels<'_> {
         &self,
         ngrams: &Ngrams,
         by: Match,
-        streams: &mut CudaSlice<f32>,
+        streams: &mut Slice<f32>,
         copies: usize,
         eps: f32,
     ) -> Result<(), GpuError> {
@@ -69,8 +65,8 @@ impl RowKernels<'_> {
         &self,
         ngrams: &Ngrams,
         by: Match,
-        streams: &CudaSlice<f32>,
-        norm: &CudaSlice<f32>,
+        streams: &Slice<f32>,
+        norm: &Slice<f32>,
         copies: usize,
         eps: f32,
     ) -> Result<[Buffer<f32>; 2], GpuError> {
@@ -108,7 +104,7 @@ impl RowKernels<'_> {
         assert!(len.is_multiple_of(width), "whole tokens of streams");
         let tokens = len / width;
         // What the last token reads lies within the views; no token needs a stride past it.
-        let held = |view: &CudaView<f32>, stride: usize, row: usize| {
+        let held = |view: &View<f32>, stride: usize, row: usize| {
             row <= stride && view.len() + stride >= tokens * stride + row
         };
         let &Ngrams {
@@ -171,19 +167,19 @@ impl RowKernels<'_> {
 /// Where the gated values go.
 enum To<'p> {
     /// Added to the streams.
-    Streams(&'p mut CudaSlice<f32>),
+    Streams(&'p mut Slice<f32>),
     /// Beside the streams, and normed by `norm` too.
     Apart {
-        streams: &'p CudaSlice<f32>,
-        norm: &'p CudaSlice<f32>,
-        gated: &'p mut CudaSlice<f32>,
-        normed: &'p mut CudaSlice<f32>,
+        streams: &'p Slice<f32>,
+        norm: &'p Slice<f32>,
+        gated: &'p mut Slice<f32>,
+        normed: &'p mut Slice<f32>,
     },
 }
 
 impl To<'_> {
     /// The streams gated.
-    fn streams(&self) -> &CudaSlice<f32> {
+    fn streams(&self) -> &Slice<f32> {
         match self {
             Self::Streams(streams) => streams,
             Self::Apart { streams, .. } => streams,

@@ -3,7 +3,6 @@ use crate::deepseek41::config::Yarn;
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::gpu::{architecture, gpu_of};
 use crate::tokens::Position;
-use cudarc::driver::DevicePtr;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::select;
@@ -88,7 +87,8 @@ proptest! {
         for (compressed, start, count, step) in asks {
             let rope = flash(if compressed { "compressed" } else { "window" });
             let rows = tables.spaced(gpu, &rope, Position(start), step, count).unwrap();
-            let (at, read) = rows.device_ptr(rows.stream());
+            let queue = rows.queue();
+            let (at, read) = rows.device_ptr(&queue);
             drop(read);
             let got = gpu.download(&rows).unwrap();
             let each = (start..).step_by(step as usize).take(count);

@@ -6,11 +6,13 @@ mod tests;
 
 use crate::deepseek41::config::Hyper;
 use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Kernels};
-use crate::gpu::{Buffer, GpuError, GpuMatrix, INT8_GROUP, TokenFloats, int8_row_bytes};
+use crate::gpu::{
+    Buffer, DeviceRepr, GpuError, GpuMatrix, INT8_GROUP, LaunchConfig, Slice, TokenFloats,
+    int8_row_bytes,
+};
 use crate::ops::sigmoid;
 use crate::rows::THREADS;
 use crate::weights::Weights;
-use cudarc::driver::{CudaSlice, DeviceRepr, LaunchConfig, PushKernelArg};
 use std::ptr;
 
 /// What the coefficients kernel adds to a token's projected values, as its `HyperConstants`.
@@ -263,10 +265,10 @@ pub fn collapse(stream: &[f32], pre: &[f32], out: &mut [f32]) {
 /// [`COEFFICIENTS`] coefficients a token.
 pub fn expand_and_collapse(
     kernels: &Kernels,
-    output: Option<&CudaSlice<f32>>,
-    streams: &mut CudaSlice<f32>,
-    coefficients: &CudaSlice<f32>,
-    weight: &CudaSlice<f32>,
+    output: Option<&Slice<f32>>,
+    streams: &mut Slice<f32>,
+    coefficients: &Slice<f32>,
+    weight: &Slice<f32>,
     eps: f32,
 ) -> Result<Buffer<f32>, GpuError> {
     let step = Step {
@@ -298,8 +300,8 @@ const _: () = assert!((PART_SQUARES + COEFFICIENTS) * 8 <= THREADS as usize);
 #[derive(Debug)]
 pub struct Step<'s> {
     pub kernels: &'s Kernels<'s>,
-    pub coefficients: &'s CudaSlice<f32>,
-    pub weight: &'s CudaSlice<f32>,
+    pub coefficients: &'s Slice<f32>,
+    pub weight: &'s Slice<f32>,
     pub eps: f32,
 }
 
@@ -327,8 +329,8 @@ impl Step<'_> {
     /// when rows to round are not whole groups of 32.
     pub fn mix_beside<T>(
         &self,
-        output: Option<&CudaSlice<f32>>,
-        streams: &mut CudaSlice<f32>,
+        output: Option<&Slice<f32>>,
+        streams: &mut Slice<f32>,
         next: &HyperConnection,
         rounded: bool,
         sublayer: impl FnOnce(&TokenFloats) -> Result<T, GpuError>,
@@ -347,7 +349,7 @@ impl Step<'_> {
     }
 
     /// Checks that `output` and `streams` hold the step's tokens.
-    fn check(&self, output: Option<&CudaSlice<f32>>, streams: &CudaSlice<f32>) {
+    fn check(&self, output: Option<&Slice<f32>>, streams: &Slice<f32>) {
         let (dim, tokens) = (self.weight.len(), self.tokens());
         assert_eq!(
             streams.len(),
@@ -376,8 +378,8 @@ impl Step<'_> {
     /// `projected` when given.
     fn parts(
         &self,
-        output: Option<&CudaSlice<f32>>,
-        streams: &mut CudaSlice<f32>,
+        output: Option<&Slice<f32>>,
+        streams: &mut Slice<f32>,
         projected: Option<&GpuMatrix>,
         run: usize,
     ) -> Result<(Buffer<f32>, Parts), GpuError> {

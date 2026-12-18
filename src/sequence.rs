@@ -6,10 +6,9 @@ pub(crate) mod fixture;
 #[cfg(test)]
 mod tests;
 
-use crate::gpu::{Buffer, Bytes, Gpu, GpuError};
+use crate::gpu::{Buffer, Bytes, DeviceRepr, Gpu, GpuError, Slice, ValidAsZeroBits, View, ViewMut};
 use crate::probes;
 use crate::tokens::{Position, TokenCount, TokenId};
-use cudarc::driver::{CudaSlice, CudaView, CudaViewMut, DeviceRepr, DeviceSlice, ValidAsZeroBits};
 use half::f16;
 use std::mem;
 use std::ops::Range;
@@ -214,13 +213,13 @@ fn bytes_of_mut<T: Number>(values: &mut [T]) -> &mut [u8] {
 }
 
 /// The bytes of `values` on a GPU.
-fn viewed<'v, T: Number>(values: &CudaView<'v, T>) -> CudaView<'v, u8> {
+fn viewed<'v, T: Number>(values: &View<'v, T>) -> View<'v, u8> {
     // SAFETY: as `bytes_of`.
     unsafe { values.transmute(values.num_bytes()) }.expect("as many bytes as the values have")
 }
 
 /// The bytes of `values` on a GPU, to be written.
-fn viewed_mut<'v, T: Number>(values: &'v mut CudaViewMut<'_, T>) -> CudaViewMut<'v, u8> {
+fn viewed_mut<'v, T: Number>(values: &'v mut ViewMut<'_, T>) -> ViewMut<'v, u8> {
     let bytes = values.num_bytes();
     // SAFETY: as `bytes_of_mut`.
     unsafe { values.transmute_mut(bytes) }.expect("as many bytes as the values have")
@@ -375,7 +374,7 @@ impl<T: Number> Part<T> {
     /// # Panics
     ///
     /// As [`Part::on_gpu`], and when a pass has outgrown its room.
-    pub fn put(&mut self, gpu: &Gpu, first: usize, new: &CudaSlice<T>) -> Result<(), GpuError> {
+    pub fn put(&mut self, gpu: &Gpu, first: usize, new: &Slice<T>) -> Result<(), GpuError> {
         let span = self.span(first, new.len());
         gpu.copy_into(&new.slice(..), &mut self.on_gpu_mut().slice_mut(span))
     }
@@ -694,7 +693,7 @@ impl<T: Number> Joined<'_, T> {
 
     /// The rows of `positions`, from the group's first on.
     #[must_use]
-    pub fn rows(&self, positions: Range<usize>) -> CudaView<'_, T> {
+    pub fn rows(&self, positions: Range<usize>) -> View<'_, T> {
         let width = self.part.width;
         let span = self.row(positions.start) * width..self.row(positions.end) * width;
         match &self.apart {

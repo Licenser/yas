@@ -4,11 +4,10 @@ use crate::deepseek41::fixture::{Reference, assert_close, onto};
 use crate::deepseek41::kernels::{COEFFICIENTS, Kernels};
 use crate::deepseek41::load::{Loader, Sublayer};
 use crate::gguf::GgmlType;
-use crate::gpu::{Each, Gpu, architecture};
+use crate::gpu::{Each, Gpu, Slice, architecture};
 use crate::matrix::{Matrix, Resident};
 use crate::ops::rms_norm;
 use crate::weights::{Weights, read_in};
-use cudarc::driver::CudaSlice;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use std::ops::Range;
@@ -447,7 +446,7 @@ proptest! {
         let (collapsed, parts) = step.parts(output, &mut inside, Some(project), run).unwrap();
         let collapsed = step.finish(&parts, collapsed, dim.is_multiple_of(32)).unwrap();
         let mixes = step.mix(&parts, &hyper, constants).unwrap();
-        let down = |values: &CudaSlice<f32>| gpu.download(values).unwrap();
+        let down = |values: &Slice<f32>| gpu.download(values).unwrap();
         if let Some(rounded) = &collapsed.rounded {
             let want = gpu.rounded_to_int8(&collapsed.floats, dim).unwrap();
             prop_assert_eq!(gpu.download(rounded).unwrap(), gpu.download(&want).unwrap(), "int8 rows");

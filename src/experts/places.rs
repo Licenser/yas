@@ -21,14 +21,15 @@ use crate::experts::{
     PlaceId, Spread,
 };
 use crate::gguf::Gguf;
-use crate::gpu::{Buffer, Bytes, CopyMemory, Download, Gpu, GpuError, Lane, Ordinal, Slot, Tokens};
+use crate::gpu::{
+    Buffer, Bytes, CopyMemory, Download, Gpu, GpuError, Lane, Ordinal, Slice, Slot, Tokens,
+};
 use crate::host;
 use crate::matrix::Space;
 use crate::probes::{self, Refusal};
 use crate::threads::{Awake, crew};
 use crate::weights::Weights;
 use crate::weights::plan::{Placed, Plan, Planned, ReadError};
-use cudarc::driver::CudaSlice;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::ops::Range;
@@ -1269,7 +1270,7 @@ impl<'a> Held<'_, 'a> {
         &self,
         moe: &Moe<'a>,
         x: Tokens,
-        chosen: (&CudaSlice<u32>, &CudaSlice<f32>),
+        chosen: (&Slice<u32>, &Slice<f32>),
     ) -> Result<Picking<'a>, GpuError> {
         let card = &self.state.cards[self.here];
         moe.start_picks(card, x, chosen, !self.settled, self.whole(moe))

@@ -1,5 +1,6 @@
 //! The kernels in each architecture's compiled modules, as the build script finds them there.
 
+use crate::gpu::Function;
 use cudarc::driver::sys::CUfunction_attribute;
 use cudarc::driver::{CudaContext, CudaFunction, CudaModule, DriverError};
 use cudarc::nvrtc::Ptx;
@@ -21,7 +22,7 @@ pub struct Entry {
 #[derive(Clone, Debug)]
 pub(crate) struct Kernel {
     pub(crate) name: &'static CStr,
-    pub(crate) function: CudaFunction,
+    pub(crate) function: Function,
     /// The most threads of a block, those of its launch bounds where its source states them.
     pub(crate) threads: u32,
 }
@@ -31,7 +32,7 @@ impl Kernel {
         let threads = function.max_threads_per_block()?.unsigned_abs();
         Ok(Self {
             name,
-            function,
+            function: Function::of_cuda(function),
             threads,
         })
     }

@@ -5,16 +5,13 @@ mod tests;
 
 use crate::backend::{AttendWide, DeepSeek};
 use crate::deepseek41::config::Config;
-use crate::gpu::{self, Buffer, Gpu, GpuError};
+use crate::gpu::{
+    self, Access, Buffer, DeviceRepr, Function, Gpu, GpuError, LaunchConfig, Slice, View, ViewMut,
+};
 use crate::index::{IndexKernels, Seen};
 use crate::products::Written;
 use crate::rows::{RowKernels, THREADS, int, spread};
 use crate::tokens::Position;
-use cudarc::driver::{
-    CudaFunction, CudaSlice, CudaView, CudaViewMut, DevicePtrMut, DeviceRepr, LaunchConfig,
-    PushKernelArg, SyncOnDrop,
-};
-use std::sync::Arc;
 
 /// The copies of a token's residual stream the kernels are written for.
 pub const COPIES: usize = 4;
@@ -105,20 +102,20 @@ impl Split {
 #[derive(Debug)]
 pub struct Kernels<'g> {
     pub(crate) gpu: &'g Gpu,
-    pub(crate) functions: DeepSeek<CudaFunction>,
+    pub(crate) functions: DeepSeek<Function>,
     /// The kernels over rows that any model runs.
     pub(crate) rows: RowKernels<'g>,
     /// The indexer's kernels that any model runs.
     pub(crate) index: IndexKernels<'g>,
     /// How it attends with heads [`TILE_DIMS`] wide.
-    attend_wide: AttendWide<CudaFunction>,
+    attend_wide: AttendWide<Function>,
 }
 
 /// The blocks of index keys each token may pick from, `keep` slots a token, of `block` keys each.
 #[derive(Clone, Copy, Debug)]
 pub struct Blocks<'b> {
-    pub list: &'b CudaView<'b, u32>,
-    pub counts: &'b CudaView<'b, i32>,
+    pub list: &'b View<'b, u32>,
+    pub counts: &'b View<'b, i32>,
     pub keep: usize,
     pub block: usize,
 }
@@ -126,8 +123,8 @@ pub struct Blocks<'b> {
 /// Each token's picked compressed rows, `per_token` slots a token, and how many it holds.
 #[derive(Clone, Copy, Debug)]
 pub struct Picked<'p> {
-    pub rows: &'p CudaSlice<u32>,
-    pub counts: &'p CudaSlice<i32>,
+    pub rows: &'p Slice<u32>,
+    pub counts: &'p Slice<i32>,
     pub per_token: usize,
 }
 
@@ -161,16 +158,16 @@ pub struct Heads {
 #[derive(Clone, Copy, Debug)]
 pub struct KeyRows<'k> {
     /// `window` slots of the keys of earlier tokens.
-    pub ring: &'k CudaSlice<f32>,
+    pub ring: &'k Slice<f32>,
     pub window: usize,
     /// The keys of the chunk's own tokens.
-    pub chunk: &'k CudaSlice<f32>,
+    pub chunk: &'k Slice<f32>,
     /// Both in f16, the chunk's after the ring's, where attention reads them so.
-    pub halves: Option<&'k CudaSlice<u16>>,
+    pub halves: Option<&'k Slice<u16>>,
     pub compressed: Option<CompressedRows<'k>>,
     /// Per token, `stride` row numbers, of which it reads the first `counts[token]`.
-    pub lists: &'k CudaSlice<u32>,
-    pub counts: &'k CudaSlice<i32>,
+    pub lists: &'k Slice<u32>,
+    pub counts: &'k Slice<i32>,
     pub stride: usize,
 }
 
@@ -178,8 +175,8 @@ pub struct KeyRows<'k> {
 /// tensor cores, f32 where it does not.
 #[derive(Clone, Copy, Debug)]
 pub enum CompressedRows<'k> {
-    Floats(&'k CudaSlice<f32>),
-    Halves(&'k CudaSlice<u16>),
+    Floats(&'k Slice<f32>),
+    Halves(&'k Slice<u16>),
 }
 
 /// A block of [`THREADS`] threads a token.
@@ -271,8 +268,8 @@ impl<'g> Kernels<'g> {
     /// When `x` is not whole heads of a rotation's rows.
     pub fn rope_rows(
         &self,
-        x: &mut CudaSlice<f32>,
-        rotations: &CudaSlice<f32>,
+        x: &mut Slice<f32>,
+        rotations: &Slice<f32>,
         head_dim: usize,
         rope: usize,
         turn: Turn,
@@ -317,10 +314,10 @@ impl<'g> Kernels<'g> {
     /// When `keys` is not a row a rotation, of blocks of 32 values, [`MOST_KEY`] at most.
     pub(crate) fn finish_keys(
         &self,
-        keys: &mut CudaSlice<f32>,
-        weight: &CudaSlice<f32>,
+        keys: &mut Slice<f32>,
+        weight: &Slice<f32>,
         eps: f32,
-        (rotations, rope): (&CudaSlice<f32>, usize),
+        (rotations, rope): (&Slice<f32>, usize),
         halves: Option<&mut Buffer<u16>>,
     ) -> Result<(), GpuError> {
         let (n, tokens) = (weight.len(), rotations.len() / rope);
@@ -356,7 +353,7 @@ impl<'g> Kernels<'g> {
     /// # Panics
     ///
     /// When `x` is not whole blocks.
-    pub fn fp8_rows(&self, x: &mut CudaSlice<f32>) -> Result<(), GpuError> {
+    pub fn fp8_rows(&self, x: &mut Slice<f32>) -> Result<(), GpuError> {
         let n = x.len();
         assert!(n.is_multiple_of(32), "blocks of 32");
         let mut launch = self.gpu.launcher(&self.functions.fp8_rows);
@@ -378,7 +375,7 @@ impl<'g> Kernels<'g> {
     /// # Panics
     ///
     /// When `x` is not whole blocks of 32.
-    pub fn fp4_rows(&self, x: &mut CudaSlice<f32>, fine: bool) -> Result<(), GpuError> {
+    pub fn fp4_rows(&self, x: &mut Slice<f32>, fine: bool) -> Result<(), GpuError> {
         let n = x.len();
         assert!(n.is_multiple_of(32), "blocks of 32");
         let fine = i32::from(fine);
@@ -403,8 +400,8 @@ impl<'g> Kernels<'g> {
     /// When `keys` and `scores` differ in length or are not whole groups.
     pub fn pool_groups(
         &self,
-        keys: &CudaView<f32>,
-        scores: &CudaView<f32>,
+        keys: &View<f32>,
+        scores: &View<f32>,
         width: usize,
         ratio: usize,
     ) -> Result<Buffer<f32>, GpuError> {
@@ -438,12 +435,12 @@ impl<'g> Kernels<'g> {
     /// [`GpuError::Driver`] when the GPU cannot do the work.
     pub fn index_pick(
         &self,
-        scores: &CudaSlice<f32>,
+        scores: &Slice<f32>,
         seen: Seen,
         blocks: Option<Blocks>,
         k: usize,
-        picks: &mut CudaViewMut<u32>,
-        counts: &mut CudaViewMut<i32>,
+        picks: &mut ViewMut<u32>,
+        counts: &mut ViewMut<i32>,
     ) -> Result<(), GpuError> {
         let Some(blocks) = blocks else {
             return self.index.pick(scores, seen, k, picks, counts);
@@ -482,12 +479,12 @@ impl<'g> Kernels<'g> {
     /// [`GpuError::Driver`] when the GPU cannot hold or do the work.
     pub fn candidate_blocks(
         &self,
-        scores: &CudaSlice<f32>,
+        scores: &Slice<f32>,
         seen: Seen,
         block: usize,
         keep: usize,
-        list: &mut CudaViewMut<u32>,
-        counts: &mut CudaViewMut<i32>,
+        list: &mut ViewMut<u32>,
+        counts: &mut ViewMut<i32>,
     ) -> Result<(), GpuError> {
         let [key_count, tokens, start, ratio] = seen.args();
         let best_stride = seen.keys.div_ceil(block).max(1);
@@ -586,9 +583,9 @@ impl<'g> Kernels<'g> {
     /// When either side is not whole rows as many as the other, or the columns run past them.
     pub fn copy_columns(
         &self,
-        from: &CudaSlice<f32>,
+        from: &Slice<f32>,
         from_at: Columns,
-        to: &mut CudaSlice<f32>,
+        to: &mut Slice<f32>,
         to_at: Columns,
         width: usize,
     ) -> Result<(), GpuError> {
@@ -631,10 +628,10 @@ impl<'g> Kernels<'g> {
     /// `heads` and a list a token, or the compressed rows are not in the form its kernel reads.
     pub fn attend(
         &self,
-        queries: &CudaSlice<f32>,
+        queries: &Slice<f32>,
         keys: &KeyRows,
-        sinks: &CudaSlice<f32>,
-        rotations: &CudaSlice<f32>,
+        sinks: &Slice<f32>,
+        rotations: &Slice<f32>,
         heads: Heads,
         round: bool,
     ) -> Result<Buffer<f32>, GpuError> {
@@ -666,10 +663,10 @@ impl<'g> Kernels<'g> {
     )]
     pub(crate) fn attend_grouped(
         &self,
-        queries: &CudaSlice<f32>,
+        queries: &Slice<f32>,
         keys: &KeyRows,
-        sinks: &CudaSlice<f32>,
-        rotations: &CudaSlice<f32>,
+        sinks: &Slice<f32>,
+        rotations: &Slice<f32>,
         heads: Heads,
         round: bool,
         groups: usize,
@@ -710,7 +707,7 @@ impl<'g> Kernels<'g> {
 
     /// The keys a block of `attend_tiles` takes of a token's: parts of [`PART_KEYS`] when all of
     /// a step's parts run at once, a block a multiprocessor, so that a few tokens fill the GPU.
-    fn tile_split(&self, queries: &CudaSlice<f32>, keys: &KeyRows, heads: Heads) -> Option<usize> {
+    fn tile_split(&self, queries: &Slice<f32>, keys: &KeyRows, heads: Heads) -> Option<usize> {
         let blocks = queries.len() / (heads.dim * TILE_HEADS);
         let parts = keys.stride.div_ceil(PART_KEYS);
         let fits = blocks * parts <= self.gpu.multiprocessors() as usize;
@@ -727,10 +724,10 @@ impl<'g> Kernels<'g> {
     )]
     pub(crate) fn attend_in_tiles(
         &self,
-        queries: &CudaSlice<f32>,
+        queries: &Slice<f32>,
         keys: &KeyRows,
-        sinks: &CudaSlice<f32>,
-        rotations: &CudaSlice<f32>,
+        sinks: &Slice<f32>,
+        rotations: &Slice<f32>,
         heads: Heads,
         round: bool,
         groups: usize,
@@ -791,9 +788,9 @@ impl<'g> Kernels<'g> {
             ),
             shared_mem_bytes: TILE_BYTES,
         };
-        let stream = Arc::clone(outs[0].stream());
-        let (addresses, written): (Vec<u64>, Vec<SyncOnDrop>) =
-            outs.iter_mut().map(|g| g.written(&stream)).unzip();
+        let queue = outs[0].queue();
+        let (addresses, written): (Vec<u64>, Vec<Access>) =
+            outs.iter_mut().map(|g| g.written(&queue)).unzip();
         let out = HeadGroups::at(addresses, per_group, halves);
         let null = 0_u64;
         let mut launch = self.gpu.launcher(attend);
@@ -846,7 +843,7 @@ impl<'g> Kernels<'g> {
     /// [`GpuError::Driver`] when the GPU cannot do the work.
     pub(crate) unsafe fn ring_halves(
         &self,
-        ring: &CudaSlice<f32>,
+        ring: &Slice<f32>,
         window: usize,
         tokens: usize,
         heads: Heads,
@@ -866,9 +863,9 @@ impl<'g> Kernels<'g> {
     #[cfg(test)]
     pub(crate) fn own_halves(
         &self,
-        ring: &CudaSlice<f32>,
+        ring: &Slice<f32>,
         window: usize,
-        chunk: &CudaSlice<f32>,
+        chunk: &Slice<f32>,
         heads: Heads,
     ) -> Option<Buffer<u16>> {
         let tokens = chunk.len() / heads.dim;
@@ -889,11 +886,7 @@ impl<'g> Kernels<'g> {
     /// # Panics
     ///
     /// When `to` does not hold a value a float.
-    pub(crate) fn halves(
-        &self,
-        from: &CudaView<f32>,
-        to: &mut CudaViewMut<u16>,
-    ) -> Result<(), GpuError> {
+    pub(crate) fn halves(&self, from: &View<f32>, to: &mut ViewMut<u16>) -> Result<(), GpuError> {
         let n = from.len();
         assert_eq!(to.len(), n, "a value a float");
         let count = n as u64;
@@ -913,7 +906,7 @@ impl<'g> Kernels<'g> {
         &self,
         out: &HeadGroups,
         merge: &Merge,
-        sinks: &CudaSlice<f32>,
+        sinks: &Slice<f32>,
         heads: Heads,
         round: bool,
         tokens: usize,
@@ -964,10 +957,10 @@ impl<'g> Kernels<'g> {
     )]
     pub(crate) fn attend_split(
         &self,
-        queries: &CudaSlice<f32>,
+        queries: &Slice<f32>,
         keys: &KeyRows,
-        sinks: &CudaSlice<f32>,
-        rotations: &CudaSlice<f32>,
+        sinks: &Slice<f32>,
+        rotations: &Slice<f32>,
         heads: Heads,
         round: bool,
         split: Split,
@@ -1045,8 +1038,8 @@ impl<'g> Kernels<'g> {
                 unsafe { launch.launch(grid(most_parts)) }?;
                 Ok(())
             })?;
-            let stream = Arc::clone(parts.stream());
-            let (address, written) = out.device_ptr_mut(&stream);
+            let queue = parts.queue();
+            let (address, written) = out.device_ptr_mut(&queue);
             let groups = HeadGroups::at([address], heads.count, false);
             let merge = Merge {
                 parts: &parts,
@@ -1073,8 +1066,8 @@ impl<'g> Kernels<'g> {
     /// When `chunk` is not whole keys as wide as the ring's.
     pub fn store_window(
         &self,
-        ring: &mut CudaSlice<f32>,
-        chunk: &CudaSlice<f32>,
+        ring: &mut Slice<f32>,
+        chunk: &Slice<f32>,
         start: Position,
         window: usize,
     ) -> Result<(), GpuError> {
@@ -1100,20 +1093,20 @@ impl<'g> Kernels<'g> {
 /// What `attend_merge` folds: the parts of `part` keys a token's head, `most_parts` slots each,
 /// the tokens' counts of keys and their rotations.
 struct Merge<'m> {
-    parts: &'m CudaSlice<f32>,
-    counts: CudaView<'m, i32>,
+    parts: &'m Slice<f32>,
+    counts: View<'m, i32>,
     part: usize,
     most_parts: usize,
-    rotations: CudaView<'m, f32>,
+    rotations: View<'m, f32>,
 }
 
 /// How many tokens' queries `queries` holds, once the buffers [`Kernels::attend`] takes are
 /// checked to fit `heads` and each other.
 fn attended_tokens(
-    queries: &CudaSlice<f32>,
+    queries: &Slice<f32>,
     keys: &KeyRows,
-    sinks: &CudaSlice<f32>,
-    rotations: &CudaSlice<f32>,
+    sinks: &Slice<f32>,
+    rotations: &Slice<f32>,
     heads: Heads,
 ) -> usize {
     let width = heads.count * heads.dim;

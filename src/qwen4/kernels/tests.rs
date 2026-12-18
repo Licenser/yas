@@ -4,11 +4,12 @@ use super::{
 };
 use crate::fixture::assert_close;
 use crate::gguf::GgmlType;
-use crate::gpu::{Buffer, Each, Gpu, GpuMatrix, TokenFloats, Tokens, architecture, int8_row_bytes};
+use crate::gpu::{
+    Buffer, Each, Gpu, GpuMatrix, Slice, TokenFloats, Tokens, architecture, int8_row_bytes,
+};
 use crate::matrix::Matrix;
 use crate::quant;
 use crate::rows::{Match, Ngrams, Norm, Score, Squares};
-use cudarc::driver::CudaSlice;
 use half::f16;
 use proptest::prelude::*;
 use rand::SeedableRng;
@@ -50,7 +51,7 @@ fn norm(x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
     x.iter().zip(weight).map(|(v, w)| v * scale * w).collect()
 }
 
-fn floats(gpu: &'static Gpu, buffer: &cudarc::driver::CudaSlice<f32>) -> Vec<f32> {
+fn floats(gpu: &'static Gpu, buffer: &Slice<f32>) -> Vec<f32> {
     gpu.download(buffer).unwrap()
 }
 
@@ -141,8 +142,8 @@ fn hyper_connections_read_and_write_as_on_the_host() {
 /// The rows of `x`, `dim` values each, normed by the parts of `weight` in turn as the streams are.
 fn normed_rows(
     kernels: &'static Kernels<'static>,
-    x: &CudaSlice<f32>,
-    weight: &CudaSlice<f32>,
+    x: &Slice<f32>,
+    weight: &Slice<f32>,
     dim: usize,
     rounded: bool,
 ) -> TokenFloats {
@@ -164,8 +165,8 @@ fn int8_rows(gpu: &'static Gpu, floats: usize, cols: usize) -> Buffer<u8> {
 /// What `out` and its int8 `rows` hold, beside what `round_to_int8` makes of `out`'s floats.
 fn rows_and_rounded(
     gpu: &'static Gpu,
-    out: &CudaSlice<f32>,
-    rows: &CudaSlice<u8>,
+    out: &Slice<f32>,
+    rows: &Slice<u8>,
     cols: usize,
 ) -> (Vec<u8>, Vec<u8>) {
     let rounded = gpu.rounded_to_int8(out, cols).unwrap();
@@ -235,7 +236,7 @@ proptest! {
     ) {
         let kernels = KERNELS.of(architecture);
         let gpu = kernels.gpu;
-        let bits = |v: &CudaSlice<f32>| floats(gpu, v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        let bits = |v: &Slice<f32>| floats(gpu, v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
         let streams = gpu.upload(&values(seed, tokens * copies * dim, 3.0)).unwrap();
         let weight = gpu.upload(&values(seed ^ 1, copies * dim, 1.5)).unwrap();
         let normed = normed_rows(kernels, &streams, &weight, dim, true);
@@ -281,7 +282,7 @@ proptest! {
     ) {
         let kernels = KERNELS.of(architecture);
         let gpu = kernels.gpu;
-        let bits = |v: &CudaSlice<f32>| floats(gpu, v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        let bits = |v: &Slice<f32>| floats(gpu, v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
         let up = |s: u64, n, scale| gpu.upload(&values(seed ^ s, n, scale)).unwrap();
         let (shared, x, gate) = (up(1, tokens * dim, 2.0), up(2, tokens * dim, 1.0), up(3, dim, 0.1));
         let picked = up(4, tokens * count * dim, 1.0);
@@ -330,7 +331,7 @@ proptest! {
         let kernels = KERNELS.of(architecture);
         let gpu = kernels.gpu;
         let copies = copies.min(16 / (rank / 64));
-        let bits = |v: &CudaSlice<f32>| floats(gpu, v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        let bits = |v: &Slice<f32>| floats(gpu, v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
         let up = drawn(gpu, kind, copies * dim, rank, seed);
         prop_assert!(kernels.reads_up(&up, dim, copies));
         let projected = gpu.upload(&values(seed ^ 2, rank + copies, 6.0)).unwrap();
@@ -369,7 +370,7 @@ proptest! {
     ) {
         let kernels = KERNELS.of(architecture);
         let gpu = kernels.gpu;
-        let bits = |v: &CudaSlice<f32>| floats(gpu, v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        let bits = |v: &Slice<f32>| floats(gpu, v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
         let out = drawn(gpu, kind, dim, cols, seed);
         prop_assert!(kernels.writes_out(&out, copies));
         let y = gpu.upload(&values(seed ^ 1, cols, 1.0)).unwrap();
@@ -419,7 +420,7 @@ proptest! {
         let kernels = KERNELS.of(architecture);
         let gpu = kernels.gpu;
         let ReadShape { copies, dim, rank } = READ_SHAPE;
-        let bits = |v: &CudaSlice<f32>| floats(gpu, v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        let bits = |v: &Slice<f32>| floats(gpu, v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
         let width = copies * dim;
         let down = drawn(gpu, GgmlType::Q8_0, rank + if injects { copies } else { 0 }, width, seed);
         let up = drawn(gpu, GgmlType::Q8_0, width, rank, seed ^ 1);
@@ -494,7 +495,7 @@ proptest! {
         let kernels = KERNELS.of(architecture);
         let gpu = kernels.gpu;
         let RouteShape { read: ReadShape { copies, dim, rank }, experts, used } = ROUTE_SHAPE;
-        let bits = |v: &CudaSlice<f32>| floats(gpu, v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+        let bits = |v: &Slice<f32>| floats(gpu, v).iter().map(|f| f.to_bits()).collect::<Vec<_>>();
         let width = copies * dim;
         let down = drawn(gpu, GgmlType::Q8_0, rank + copies, width, seed);
         let up = drawn(gpu, GgmlType::Q8_0, width, rank, seed ^ 1);

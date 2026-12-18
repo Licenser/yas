@@ -7,11 +7,15 @@ mod tests;
 
 mod alone;
 mod graph;
+mod handles;
 mod slots;
 mod spread;
 
 use alone::Alone;
+pub use cudarc::driver::{DeviceRepr, LaunchConfig, ValidAsZeroBits};
 pub use graph::Graph;
+pub use handles::{Access, Queue, Slice, View, ViewMut};
+pub(crate) use handles::{Arg, Function, Launch};
 pub use slots::Slot;
 
 #[cfg(test)]
@@ -31,9 +35,8 @@ use crate::quant::{WeightType, grids};
 use crate::threads::crew;
 use cudarc::driver::sys::{self, CUdevice_attribute, CUevent_flags};
 use cudarc::driver::{
-    CudaContext, CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, CudaView, CudaViewMut,
-    DevicePtr, DevicePtrMut, DeviceRepr, DeviceSlice, DriverError, LaunchArgs, LaunchConfig,
-    PinnedHostSlice, PushKernelArg, ValidAsZeroBits, result,
+    CudaContext, CudaEvent, CudaModule, CudaSlice, CudaStream, DevicePtr, DevicePtrMut,
+    DriverError, PinnedHostSlice, result,
 };
 use half::f16;
 use serde::Serialize;
@@ -303,7 +306,7 @@ pub struct Gpu {
     lent: Pool,
     /// What multiplies matrices of each type, at its place in [`WeightType::ALL`].
     products: Vec<Product<Kernel>>,
-    common: Common<CudaFunction>,
+    common: Common<Function>,
     /// The architecture of the kernels loaded.
     architecture: Architecture,
     kernels: Loader,
@@ -343,7 +346,7 @@ pub(crate) const SPAN_ALIGN: usize = 256;
 /// GPU memory that [`Gpu::copy_within`] copies matrices into, taken again for later copies once
 /// the matrices copied into it are dropped.
 #[derive(Debug, Default)]
-pub struct CopyMemory(Option<Arc<CudaSlice<u8>>>);
+pub struct CopyMemory(Option<Arc<Slice<u8>>>);
 
 impl CopyMemory {
     /// `bytes` of memory on `gpu`, none when `bytes` is 0.
@@ -354,7 +357,9 @@ impl CopyMemory {
     pub fn new(gpu: &Gpu, bytes: usize) -> Result<Self, GpuError> {
         // SAFETY: a copy writes the bytes its matrices read before any work reads them.
         let memory = (bytes > 0).then(|| unsafe { gpu.copies.alloc::<u8>(bytes) });
-        Ok(Self(memory.transpose()?.map(Arc::new)))
+        Ok(Self(
+            memory.transpose()?.map(|m| Arc::new(Slice::of_cuda(m))),
+        ))
     }
 
     /// `bytes` of the memory the passes leave unused on `gpu`, which [`Gpu::take_back`] gives them
@@ -372,7 +377,7 @@ impl CopyMemory {
             .result()?;
         // SAFETY: the memory is the stream's, and a copy writes what its matrices read of it.
         let memory = unsafe { gpu.copies.upgrade_device_ptr(at, bytes.0) };
-        Ok(Self(Some(Arc::new(memory))))
+        Ok(Self(Some(Arc::new(Slice::of_cuda(memory)))))
     }
 
     /// How many bytes it holds.
@@ -404,14 +409,14 @@ impl Drop for Untracked<'_> {
 /// Values in GPU memory; dropped, freed, or kept for the next allocation of their size while an
 /// untracked pass runs.
 pub struct Buffer<T> {
-    slice: ManuallyDrop<CudaSlice<T>>,
+    slice: ManuallyDrop<Slice<T>>,
     spare: Arc<Mutex<Spare>>,
 }
 
 impl<T> Deref for Buffer<T> {
-    type Target = CudaSlice<T>;
+    type Target = Slice<T>;
 
-    fn deref(&self) -> &CudaSlice<T> {
+    fn deref(&self) -> &Slice<T> {
         &self.slice
     }
 }
@@ -430,7 +435,7 @@ impl<T: DeviceRepr> Clone for Buffer<T> {
 
 impl<T> Buffer<T> {
     /// `slice`, whose memory `spare` may keep once the buffer is dropped.
-    fn of(slice: CudaSlice<T>, spare: &Arc<Mutex<Spare>>) -> Self {
+    fn of(slice: Slice<T>, spare: &Arc<Mutex<Spare>>) -> Self {
         #[cfg(test)]
         (spare.lock().unwrap_or_else(PoisonError::into_inner).tally).add(slice.num_bytes());
         Self {
@@ -444,14 +449,15 @@ impl<T> Buffer<T> {
     fn hand_to(&mut self, stream: &Arc<CudaStream>) {
         let len = self.slice.len();
         // SAFETY: the slice is replaced below.
-        let slice = unsafe { ManuallyDrop::take(&mut self.slice) };
+        let slice = unsafe { ManuallyDrop::take(&mut self.slice) }.into_cuda();
         // SAFETY: the memory is `len` values, and the work of `stream` waits for their writing.
-        self.slice = ManuallyDrop::new(unsafe { stream.upgrade_device_ptr(slice.leak(), len) });
+        let slice = unsafe { stream.upgrade_device_ptr(slice.leak(), len) };
+        self.slice = ManuallyDrop::new(Slice::of_cuda(slice));
     }
 }
 
 impl<T> DerefMut for Buffer<T> {
-    fn deref_mut(&mut self) -> &mut CudaSlice<T> {
+    fn deref_mut(&mut self) -> &mut Slice<T> {
         &mut self.slice
     }
 }
@@ -463,23 +469,21 @@ impl<T> Drop for Buffer<T> {
         let mut spare = self.spare.lock().unwrap_or_else(PoisonError::into_inner);
         #[cfg(test)]
         spare.tally.take(slice.num_bytes());
-        let freed = spare.keep(slice);
+        let freed = spare.keep(slice.into_cuda());
         drop(spare);
         drop(freed);
     }
 }
 
-// SAFETY: the slice's own argument, which it pushes.
-unsafe impl<'a, 'b: 'a, T> PushKernelArg<&'b Buffer<T>> for LaunchArgs<'a> {
-    fn arg(&mut self, arg: &'b Buffer<T>) -> &mut Self {
-        self.arg(&*arg.slice)
+impl<'a, 'b: 'a, T> Arg<'a> for &'b Buffer<T> {
+    fn push(self, launch: &mut Launch<'a>) {
+        (&*self.slice).push(launch);
     }
 }
 
-// SAFETY: the slice's own argument, which it pushes.
-unsafe impl<'a, 'b: 'a, T> PushKernelArg<&'b mut Buffer<T>> for LaunchArgs<'a> {
-    fn arg(&mut self, arg: &'b mut Buffer<T>) -> &mut Self {
-        self.arg(&mut *arg.slice)
+impl<'a, 'b: 'a, T> Arg<'a> for &'b mut Buffer<T> {
+    fn push(self, launch: &mut Launch<'a>) {
+        (&mut *self.slice).push(launch);
     }
 }
 
@@ -851,7 +855,7 @@ pub(crate) struct MatrixTable {
     /// Bytes of each matrix.
     bytes: usize,
     /// The memory the addresses point into, held as long as the table.
-    _held: Vec<Arc<CudaSlice<u8>>>,
+    _held: Vec<Arc<Slice<u8>>>,
     _gap: Option<Arc<Buffer<u8>>>,
 }
 
@@ -917,12 +921,12 @@ pub(crate) enum TokenRows<'a> {
 /// Tokens' int8 rows as [`Gpu::rounded_to_int8`] gives them: those given with the tokens, or
 /// rounded here.
 pub(crate) enum Int8Rows<'a> {
-    Given(&'a CudaSlice<u8>),
+    Given(&'a Slice<u8>),
     Own(Buffer<u8>),
 }
 
 impl Deref for Int8Rows<'_> {
-    type Target = CudaSlice<u8>;
+    type Target = Slice<u8>;
 
     fn deref(&self) -> &Self::Target {
         match self {
@@ -936,10 +940,10 @@ impl Deref for Int8Rows<'_> {
 /// both, or in f32 with their int8 rows as [`Gpu::rounded_to_int8`] gives them.
 #[derive(Clone, Copy)]
 pub enum Tokens<'a> {
-    Floats(&'a CudaSlice<f32>),
-    Halves(&'a CudaSlice<f16>),
-    Both(&'a CudaSlice<f32>, &'a CudaSlice<f16>),
-    Rounded(&'a CudaSlice<f32>, &'a CudaSlice<u8>),
+    Floats(&'a Slice<f32>),
+    Halves(&'a Slice<f16>),
+    Both(&'a Slice<f32>, &'a Slice<f16>),
+    Rounded(&'a Slice<f32>, &'a Slice<u8>),
 }
 
 impl<'a> Tokens<'a> {
@@ -962,7 +966,7 @@ impl<'a> Tokens<'a> {
 
     /// The tokens in f32, where given.
     #[must_use]
-    pub fn floats(self) -> Option<&'a CudaSlice<f32>> {
+    pub fn floats(self) -> Option<&'a Slice<f32>> {
         match self {
             Self::Floats(floats) | Self::Both(floats, _) | Self::Rounded(floats, _) => Some(floats),
             Self::Halves(_) => None,
@@ -990,7 +994,7 @@ impl<'a> Tokens<'a> {
 
     /// The tokens in f16, where given.
     #[must_use]
-    pub fn halves(self) -> Option<&'a CudaSlice<f16>> {
+    pub fn halves(self) -> Option<&'a Slice<f16>> {
         match self {
             Self::Halves(halves) | Self::Both(_, halves) => Some(halves),
             Self::Floats(_) | Self::Rounded(..) => None,
@@ -998,8 +1002,8 @@ impl<'a> Tokens<'a> {
     }
 }
 
-impl<'a> From<&'a CudaSlice<f32>> for Tokens<'a> {
-    fn from(floats: &'a CudaSlice<f32>) -> Self {
+impl<'a> From<&'a Slice<f32>> for Tokens<'a> {
+    fn from(floats: &'a Slice<f32>) -> Self {
         Self::Floats(floats)
     }
 }
@@ -1019,7 +1023,7 @@ pub struct TokenFloats {
 
 impl TokenFloats {
     #[must_use]
-    pub fn floats(&self) -> &CudaSlice<f32> {
+    pub fn floats(&self) -> &Slice<f32> {
         &self.floats
     }
 
@@ -1141,7 +1145,8 @@ impl Gpu {
                 })
             })
             .collect::<Result<_, DriverError>>()?;
-        let common = backend.common().load(|entry| loader.function(entry))?;
+        let common =
+            (backend.common()).load(|entry| loader.function(entry).map(Function::of_cuda))?;
         // The modules loaded so far are those of the matrix kernels, which read the grids.
         for module in loader.modules() {
             upload_grids(&module, &stream)?;
@@ -1266,7 +1271,7 @@ impl Gpu {
     /// [`GpuError::Driver`] when the GPU cannot do the work.
     pub(crate) fn rounded_to_int8(
         &self,
-        x: &CudaSlice<f32>,
+        x: &Slice<f32>,
         cols: usize,
     ) -> Result<Buffer<u8>, GpuError> {
         let tokens = x.len() / cols;
@@ -1284,9 +1289,9 @@ impl Gpu {
     /// [`GpuError::Driver`] when the GPU cannot do the work.
     pub(crate) fn round_to_int8(
         &self,
-        x: &CudaView<f32>,
+        x: &View<f32>,
         cols: usize,
-        rounded: &mut CudaViewMut<u8>,
+        rounded: &mut ViewMut<u8>,
     ) -> Result<(), GpuError> {
         let tokens = x.len() / cols;
         assert!(
@@ -1305,7 +1310,7 @@ impl Gpu {
             shared_mem_bytes: 0,
         };
         let cols = i32::try_from(cols).map_err(|_| too_large())?;
-        let mut launch = self.stream.launch_builder(&self.common.round_to_int8);
+        let mut launch = self.launcher(&self.common.round_to_int8);
         launch.arg(rounded).arg(x).arg(&cols);
         self.timed(c"round_to_int8", x.len() * size_of::<f32>(), || {
             // SAFETY: the kernel reads `tokens` tokens of `cols` floats from `x` and writes each
@@ -1318,8 +1323,8 @@ impl Gpu {
     /// Sums the `parts` parts of `split`, each as long as `out`, into `out`, in order.
     fn sum_parts(
         &self,
-        split: &CudaSlice<f32>,
-        out: &mut CudaSlice<f32>,
+        split: &Slice<f32>,
+        out: &mut Slice<f32>,
         parts: u32,
     ) -> Result<(), GpuError> {
         let n = out.len();
@@ -1332,7 +1337,7 @@ impl Gpu {
             shared_mem_bytes: 0,
         };
         let parts = parts.cast_signed();
-        let mut launch = self.stream.launch_builder(&self.common.sum_parts);
+        let mut launch = self.launcher(&self.common.sum_parts);
         launch.arg(split).arg(&mut *out).arg(&count).arg(&parts);
         self.timed(c"sum_parts", split.len() * size_of::<f32>(), || {
             // SAFETY: a thread reads one float of each part of `split` and writes one of `out`.
@@ -1356,9 +1361,9 @@ impl Gpu {
         &self,
         matrices: &[&GpuMatrix],
         spans: &[(usize, usize)],
-        rounded: &CudaSlice<u8>,
+        rounded: &Slice<u8>,
         listed: Option<&[u32]>,
-        out: &mut CudaSlice<f32>,
+        out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
         assert!(
             matrices.iter().all(|matrix| self.groups(matrix)),
@@ -1416,9 +1421,9 @@ impl Gpu {
         &self,
         matrices: &[&GpuMatrix],
         spans: &[(usize, usize)],
-        rounded: &CudaSlice<u8>,
+        rounded: &Slice<u8>,
         listed: Option<&[u32]>,
-        out: &mut CudaSlice<f32>,
+        out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
         assert!(
             (matrices.iter().zip(spans)).all(|(m, &(_, tokens))| self.takes_few(m, tokens)),
@@ -1483,9 +1488,9 @@ impl Gpu {
     pub(crate) fn single_int8_products(
         &self,
         matrices: &[&GpuMatrix],
-        rounded: &CudaSlice<u8>,
+        rounded: &Slice<u8>,
         stride: usize,
-        out: &mut CudaViewMut<f32>,
+        out: &mut ViewMut<f32>,
     ) -> Result<(), GpuError> {
         self.few_int8_products(matrices, rounded, stride, 1, out)
     }
@@ -1503,10 +1508,10 @@ impl Gpu {
     pub(crate) fn few_int8_products(
         &self,
         matrices: &[&GpuMatrix],
-        rounded: &CudaSlice<u8>,
+        rounded: &Slice<u8>,
         stride: usize,
         tokens: usize,
-        out: &mut CudaViewMut<f32>,
+        out: &mut ViewMut<f32>,
     ) -> Result<(), GpuError> {
         assert!(
             self.multiplies_few(matrices, tokens),
@@ -1552,10 +1557,10 @@ impl Gpu {
     fn alike_int8_products(
         &self,
         matrices: &[&GpuMatrix],
-        rounded: &CudaView<u8>,
+        rounded: &View<u8>,
         stride: usize,
         tokens: usize,
-        out: &mut CudaViewMut<f32>,
+        out: &mut ViewMut<f32>,
     ) -> Result<(), GpuError> {
         let first = matrices[0];
         let (rows, cols) = (first.rows(), first.cols());
@@ -1564,7 +1569,7 @@ impl Gpu {
         };
         let mut read = Vec::with_capacity(matrices.len());
         for (matrix, at) in matrices.iter().zip(&mut addresses.at) {
-            let (base, sync) = matrix.memory.device_ptr(&self.stream);
+            let (base, sync) = matrix.memory.cuda().device_ptr(&self.stream);
             *at = base + matrix.at.start as u64;
             read.push(sync);
         }
@@ -1585,7 +1590,7 @@ impl Gpu {
         };
         let stride = i32::try_from(stride).expect("a row's bytes fit in i32");
         let count = i32::try_from(tokens).expect("a few tokens fit in i32");
-        let mut launch = self.stream.launch_builder(&kernel.function);
+        let mut launch = self.launcher(&kernel.function);
         launch
             .arg(&addresses)
             .arg(rounded)
@@ -1635,9 +1640,9 @@ impl Gpu {
     pub(crate) fn one_row_int8_products(
         &self,
         matrices: &[&GpuMatrix],
-        rounded: &CudaSlice<u8>,
+        rounded: &Slice<u8>,
         tokens: usize,
-        outs: &mut [&mut CudaSlice<f32>],
+        outs: &mut [&mut Slice<f32>],
     ) -> Result<(), GpuError> {
         assert!(
             self.multiplies_one_row(matrices, tokens),
@@ -1666,8 +1671,8 @@ impl Gpu {
         let mut held = Vec::with_capacity(2 * matrices.len());
         for (m, (matrix, out)) in matrices.iter().zip(outs.iter_mut()).enumerate() {
             assert_eq!(out.len(), tokens * matrix.rows(), "the matrix's products");
-            let (base, read) = matrix.memory.device_ptr(&self.stream);
-            let (at, written) = out.device_ptr_mut(&self.stream);
+            let (base, read) = matrix.memory.cuda().device_ptr(&self.stream);
+            let (at, written) = out.cuda_mut().device_ptr_mut(&self.stream);
             table.at[m] = base + matrix.at.start as u64;
             table.out[m] = at;
             table.rows[m] = matrix.rows;
@@ -1681,7 +1686,7 @@ impl Gpu {
             shared_mem_bytes: 0,
         };
         let count = i32::try_from(tokens).expect("a few tokens fit in i32");
-        let mut launch = self.stream.launch_builder(&kernel.function);
+        let mut launch = self.launcher(&kernel.function);
         launch.arg(&table).arg(rounded).arg(&first.cols);
         if tokens > 1 {
             launch.arg(&count);
@@ -1726,11 +1731,12 @@ impl Gpu {
         let addresses: Vec<u64> = (matrices.iter())
             .map(|matrix| {
                 if let Some(matrix) = matrix {
-                    return matrix.memory.device_ptr(&self.stream).0 + matrix.at.start as u64;
+                    return matrix.memory.cuda().device_ptr(&self.stream).0
+                        + matrix.at.start as u64;
                 }
                 let gap = gap.expect("zeros for the gaps");
                 assert!(gap.len() >= first.at.len(), "zeros for a whole matrix");
-                gap.device_ptr(&self.stream).0
+                gap.cuda().device_ptr(&self.stream).0
             })
             .collect();
         Ok(MatrixTable {
@@ -1760,11 +1766,11 @@ impl Gpu {
     pub(crate) fn picked_int8_products(
         &self,
         table: &MatrixTable,
-        picks: &CudaSlice<u32>,
-        rounded: &CudaSlice<u8>,
+        picks: &Slice<u32>,
+        rounded: &Slice<u8>,
         (stride, per_row): (usize, usize),
         runs: usize,
-        out: &mut CudaSlice<f32>,
+        out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
         let count = picks.len();
         let matrices = table.addresses.len();
@@ -1797,7 +1803,7 @@ impl Gpu {
         let stride = i32::try_from(stride).expect("a row's bytes fit in i32");
         let [per_row, count_arg, span] =
             [per_row, count, matrices / runs].map(|n| i32::try_from(n).expect("fits in i32"));
-        let mut launch = self.stream.launch_builder(&kernel.function);
+        let mut launch = self.launcher(&kernel.function);
         launch
             .arg(&*table.addresses)
             .arg(picks)
@@ -1845,7 +1851,7 @@ impl Gpu {
     /// [`GpuError::Driver`] when the GPU cannot do the work.
     pub(crate) fn token_rows(
         &self,
-        x: &CudaView<f32>,
+        x: &View<f32>,
         cols: usize,
         capacity: usize,
         form: Form,
@@ -1862,7 +1868,7 @@ impl Gpu {
                 // SAFETY: the copy writes the rows of `x`'s tokens; only those are read.
                 let mut rows = unsafe { self.unwritten::<f32>(capacity * cols) }?;
                 let mut tokens = rows.slice_mut(..x.len());
-                self.stream.memcpy_dtod(x, &mut tokens)?;
+                self.stream.memcpy_dtod(x.cuda(), tokens.cuda_mut())?;
                 TokenRows::Floats(rows)
             }
         })
@@ -1884,7 +1890,7 @@ impl Gpu {
         spans: &[(usize, usize)],
         x: &TokenRows,
         listed: Option<&[u32]>,
-        out: &mut CudaSlice<f32>,
+        out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
         match x {
             TokenRows::Int8(rounded) => {
@@ -1904,9 +1910,9 @@ impl Gpu {
         &self,
         matrices: &[&GpuMatrix],
         spans: &[(usize, usize)],
-        x: &CudaSlice<f32>,
+        x: &Slice<f32>,
         listed: Option<&[u32]>,
-        out: &mut CudaSlice<f32>,
+        out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
         let end = spans.iter().map(|&(first, tokens)| first + tokens).max();
         let in_order: Vec<u32>;
@@ -1930,13 +1936,13 @@ impl Gpu {
             let mut products = unsafe { self.unwritten::<f32>(tokens * rows) }?;
             matrix.apply(self, &*inputs, &mut products)?;
             let mut out = out.slice_mut(first * rows..(first + tokens) * rows);
-            self.stream.memcpy_dtod(&*products, &mut out)?;
+            self.stream.memcpy_dtod(products.cuda(), out.cuda_mut())?;
         }
         Ok(())
     }
 
     /// Each value of `x` as an f16, at the start of a buffer of `len`.
-    pub(crate) fn halved(&self, x: &CudaView<f32>, len: usize) -> Result<Buffer<f16>, GpuError> {
+    pub(crate) fn halved(&self, x: &View<f32>, len: usize) -> Result<Buffer<f16>, GpuError> {
         // SAFETY: the conversion writes the values of `x`; only those are read.
         let mut half = unsafe { self.unwritten::<f16>(len) }?;
         self.halve(x, &mut half.slice_mut(..))?;
@@ -1981,11 +1987,7 @@ impl Gpu {
     /// # Panics
     ///
     /// When `half` is shorter than `x`.
-    pub(crate) fn halve(
-        &self,
-        x: &CudaView<f32>,
-        half: &mut CudaViewMut<f16>,
-    ) -> Result<(), GpuError> {
+    pub(crate) fn halve(&self, x: &View<f32>, half: &mut ViewMut<f16>) -> Result<(), GpuError> {
         assert!(half.len() >= x.len(), "an f16 per value");
         let len = x.len();
         if len == 0 {
@@ -1997,7 +1999,7 @@ impl Gpu {
             block_dim: (HALF_THREADS, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut launch = self.stream.launch_builder(&self.common.to_half);
+        let mut launch = self.launcher(&self.common.to_half);
         launch.arg(half).arg(x).arg(&len);
         self.timed(c"to_half", len * size_of::<f32>(), || {
             // SAFETY: the kernel reads `len` floats from `x` and writes `len` f16 to `half`.
@@ -2014,10 +2016,10 @@ impl Gpu {
     /// When `to` does not hold them.
     fn gather<T: DeviceRepr>(
         &self,
-        from: &CudaView<T>,
-        rows: &CudaView<u32>,
+        from: &View<T>,
+        rows: &View<u32>,
         width: usize,
-        to: &mut CudaViewMut<T>,
+        to: &mut ViewMut<T>,
     ) -> Result<(), GpuError> {
         assert!(to.len() >= rows.len() * width, "room for the rows");
         let width = width * size_of::<T>();
@@ -2032,7 +2034,7 @@ impl Gpu {
             shared_mem_bytes: 0,
         };
         let [count, width] = [rows.len(), width].map(|n| i32::try_from(n).expect("fits in i32"));
-        let mut launch = self.stream.launch_builder(&self.common.gather_row_bytes);
+        let mut launch = self.launcher(&self.common.gather_row_bytes);
         launch.arg(from).arg(rows).arg(to).arg(&count).arg(&width);
         self.timed(c"gather_row_bytes", len, || {
             // SAFETY: a thread copies a byte of a listed row of `from` into `to`, which holds a
@@ -2059,7 +2061,7 @@ impl Gpu {
         let width = matrix.at.len() / held;
         let listed = self.upload(rows)?;
         let len = rows.len() * width;
-        let mut to = self.stream.alloc_zeros::<u8>(len)?;
+        let mut to = Slice::of_cuda(self.stream.alloc_zeros::<u8>(len)?);
         let into = &mut to.slice_mut(..);
         self.gather(&matrix.bytes(), &listed.slice(..), width, into)?;
         let rows = i32::try_from(rows.len()).map_err(|_| GpuError::TooLarge {
@@ -2087,9 +2089,9 @@ impl Gpu {
         &self,
         matrices: &[&GpuMatrix],
         spans: &[(usize, usize)],
-        x: &CudaSlice<f16>,
+        x: &Slice<f16>,
         listed: Option<&[u32]>,
-        out: &mut CudaSlice<f32>,
+        out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
         self.grouped_with(matrices, spans, x, listed, out, |kind| {
             let grouped = self.levels_of(kind).map(|levels| &levels.grouped);
@@ -2106,12 +2108,11 @@ impl Gpu {
         &'a self,
         matrices: &[&GpuMatrix],
         spans: &[(usize, usize)],
-        x: &CudaSlice<T>,
+        x: &Slice<T>,
         listed: Option<&[u32]>,
-        out: &mut CudaSlice<f32>,
+        out: &mut Slice<f32>,
         kernels: impl Fn(WeightType) -> GroupedKernels<'a>,
     ) -> Result<(), GpuError> {
-        use cudarc::driver::DevicePtr;
         // The kernels read row `i` of `x` for token `i` without a list.
         let unlisted = 0_u64;
         let Some(first) = matrices.first() else {
@@ -2145,7 +2146,7 @@ impl Gpu {
                     (rows, cols),
                     "matrices of one shape"
                 );
-                let (base, sync) = matrix.memory.device_ptr(&self.stream);
+                let (base, sync) = matrix.memory.cuda().device_ptr(&self.stream);
                 let index = i32::try_from(pointers.len()).expect("matrices fit in i32");
                 pointers.push(base + matrix.at.start as u64);
                 syncs.push(sync);
@@ -2176,7 +2177,7 @@ impl Gpu {
                     block_dim: (threads, 1, 1),
                     shared_mem_bytes,
                 };
-                let mut launch = self.stream.launch_builder(function);
+                let mut launch = self.launcher(function);
                 launch.arg(&pointers).arg(&tiles).arg(x);
                 match &listed {
                     Some(listed) => launch.arg(&**listed),
@@ -2387,7 +2388,7 @@ impl Gpu {
             return self.upload_filled(len, fill);
         }
         let mut copy = self.copy_filled(len, fill)?;
-        if Arc::ptr_eq(copy.stream(), &self.copies) {
+        if Arc::ptr_eq(copy.cuda().stream(), &self.copies) {
             self.wait_for_copies()?;
             copy.hand_to(&self.stream);
         }
@@ -2425,7 +2426,7 @@ impl Gpu {
         // SAFETY: the copy below writes every value before any work can read one.
         let mut copy = unsafe { self.alloc_on(stream, len) }?;
         timed_on(timing, stream, c"upload", size_of_val(values), || {
-            Ok(stream.memcpy_htod(&*values, &mut *copy)?)
+            Ok(stream.memcpy_htod(&*values, copy.cuda_mut())?)
         })?;
         *copied = Some(stream.record_event(STAGED)?);
         Ok(copy)
@@ -2443,7 +2444,7 @@ impl Gpu {
     pub fn upload_at<T: DeviceRepr>(
         &self,
         values: &[T],
-        to: &mut CudaSlice<T>,
+        to: &mut Slice<T>,
         at: usize,
     ) -> Result<(), GpuError> {
         self.upload_into(values, &mut to.slice_mut(at..at + values.len()))
@@ -2457,10 +2458,10 @@ impl Gpu {
     pub fn upload_into<T: DeviceRepr>(
         &self,
         values: &[T],
-        to: &mut CudaViewMut<T>,
+        to: &mut ViewMut<T>,
     ) -> Result<(), GpuError> {
         self.timed(c"upload", size_of_val(values), || {
-            Ok(self.stream.memcpy_htod(values, to)?)
+            Ok(self.stream.memcpy_htod(values, to.cuda_mut())?)
         })
     }
 
@@ -2530,11 +2531,11 @@ impl Gpu {
                 || self.hand_back(),
             )?,
         };
-        Ok(self.buffer(slice))
+        Ok(self.buffer(Slice::of_cuda(slice)))
     }
 
     /// `slice` as a buffer of this GPU.
-    fn buffer<T>(&self, slice: CudaSlice<T>) -> Buffer<T> {
+    fn buffer<T>(&self, slice: Slice<T>) -> Buffer<T> {
         Buffer::of(slice, &self.spare)
     }
 
@@ -2543,7 +2544,7 @@ impl Gpu {
     fn all_ones<T>(&self, mut memory: Buffer<T>) -> Result<Buffer<T>, GpuError> {
         let bytes = memory.num_bytes();
         {
-            let (at, _written) = memory.device_ptr_mut(&self.stream);
+            let (at, _written) = memory.cuda_mut().device_ptr_mut(&self.stream);
             // SAFETY: the bytes lie within the allocation.
             unsafe { result::memset_d8_async(at, 0xFF, bytes, self.stream.cu_stream()) }?;
         }
@@ -2571,7 +2572,7 @@ impl Gpu {
         // SAFETY: the zeroing writes every value.
         let mut zeros = unsafe { self.alloc_on(&self.stream, len) }?;
         self.timed(c"zero", len * size_of::<T>(), || {
-            Ok(self.stream.memset_zeros(&mut *zeros)?)
+            Ok(self.stream.memset_zeros(zeros.cuda_mut())?)
         })?;
         Ok(zeros)
     }
@@ -2597,7 +2598,7 @@ impl Gpu {
         self.timed(c"zero", bytes, || {
             Ok(self.stream.memset_zeros(&mut zeros)?)
         })?;
-        Ok(self.buffer(zeros))
+        Ok(self.buffer(Slice::of_cuda(zeros)))
     }
 
     /// `bytes` of GPU memory from the pool of buffers that outlast passes.
@@ -2647,13 +2648,11 @@ impl Gpu {
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the GPU cannot copy them.
-    pub fn copy_into<T>(
-        &self,
-        from: &CudaView<T>,
-        to: &mut CudaViewMut<T>,
-    ) -> Result<(), GpuError> {
+    pub fn copy_into<T>(&self, from: &View<T>, to: &mut ViewMut<T>) -> Result<(), GpuError> {
         let bytes = from.len() * size_of::<T>();
-        self.timed(c"copy", bytes, || Ok(self.stream.memcpy_dtod(from, to)?))
+        self.timed(c"copy", bytes, || {
+            Ok(self.stream.memcpy_dtod(from.cuda(), to.cuda_mut())?)
+        })
     }
 
     /// The values of `values` from `from` on, in a buffer of their own.
@@ -2663,7 +2662,7 @@ impl Gpu {
     /// [`GpuError::Driver`] when the GPU cannot hold or copy them.
     pub fn suffix<T: DeviceRepr>(
         &self,
-        values: &CudaSlice<T>,
+        values: &Slice<T>,
         from: usize,
     ) -> Result<Buffer<T>, GpuError> {
         let values = values.slice(from..);
@@ -2671,7 +2670,7 @@ impl Gpu {
         let mut copy = unsafe { self.alloc_on(&self.stream, values.len()) }?;
         let bytes = values.len() * size_of::<T>();
         self.timed(c"copy", bytes, || {
-            Ok(self.stream.memcpy_dtod(&values, &mut *copy)?)
+            Ok(self.stream.memcpy_dtod(values.cuda(), copy.cuda_mut())?)
         })?;
         Ok(copy)
     }
@@ -2681,7 +2680,7 @@ impl Gpu {
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the copy or any work queued before it fails.
-    pub fn download<T: DeviceRepr>(&self, values: &CudaSlice<T>) -> Result<Vec<T>, GpuError> {
+    pub fn download<T: DeviceRepr>(&self, values: &Slice<T>) -> Result<Vec<T>, GpuError> {
         self.download_first(values, values.len())
     }
 
@@ -2696,7 +2695,7 @@ impl Gpu {
     /// When `values` holds fewer than `len`.
     pub fn download_first<T: DeviceRepr>(
         &self,
-        values: &CudaSlice<T>,
+        values: &Slice<T>,
         len: usize,
     ) -> Result<Vec<T>, GpuError> {
         self.download_view(&values.slice(..len))
@@ -2707,9 +2706,11 @@ impl Gpu {
     /// # Errors
     ///
     /// [`GpuError::Driver`] when the copy or any work queued before it fails.
-    pub fn download_view<T: DeviceRepr>(&self, values: &CudaView<T>) -> Result<Vec<T>, GpuError> {
+    pub fn download_view<T: DeviceRepr>(&self, values: &View<T>) -> Result<Vec<T>, GpuError> {
         let bytes = values.num_bytes();
-        let values = self.timed(c"download", bytes, || Ok(self.stream.clone_dtoh(values)?))?;
+        let values = self.timed(c"download", bytes, || {
+            Ok(self.stream.clone_dtoh(values.cuda())?)
+        })?;
         self.report()?;
         Ok(values)
     }
@@ -2726,7 +2727,7 @@ impl Gpu {
     /// When `values` is not `rows` whole rows.
     pub fn download_rows<T: DeviceRepr>(
         &self,
-        values: &CudaSlice<T>,
+        values: &Slice<T>,
         rows: usize,
     ) -> Result<Vec<Vec<T>>, GpuError> {
         assert!(rows > 0 && values.len().is_multiple_of(rows), "whole rows");
@@ -2736,7 +2737,7 @@ impl Gpu {
                 .map(|row| {
                     Ok(self
                         .stream
-                        .clone_dtoh(&values.slice(row * n..(row + 1) * n))?)
+                        .clone_dtoh(values.slice(row * n..(row + 1) * n).cuda())?)
                 })
                 .collect()
         })?;
@@ -2773,13 +2774,13 @@ impl Gpu {
     /// [`GpuError::Driver`] when the GPU cannot queue the copy or lock memory for it.
     pub fn queue_download<T: DeviceRepr>(
         &self,
-        values: &CudaSlice<T>,
+        values: &Slice<T>,
     ) -> Result<Download<'_, T>, GpuError> {
         let bytes = values.len() * size_of::<T>();
         let mut memory = self.landing(bytes)?;
         let to = &mut memory.as_mut_slice()?[..bytes];
         self.timed(c"download", bytes, || {
-            let (from, _read) = values.device_ptr(&self.stream);
+            let (from, _read) = values.cuda().device_ptr(&self.stream);
             // SAFETY: `to` holds the values' bytes; the copy lands after this returns, as the
             // memory is page-locked, and the download holds it until the GPU reaches `done`.
             unsafe { result::memcpy_dtoh_async(to, from, self.stream.cu_stream()) }?;
@@ -2861,7 +2862,7 @@ impl Gpu {
             kind: matrix.kind(),
             rows,
             cols,
-            memory: Arc::new(self.stream.alloc_zeros(len)?),
+            memory: Arc::new(Slice::of_cuda(self.stream.alloc_zeros(len)?)),
             at: 0..len,
             column_parts: 1,
         })
@@ -2894,7 +2895,7 @@ impl Gpu {
             kind: matrix.kind(),
             rows,
             cols,
-            memory: Arc::new(bytes),
+            memory: Arc::new(Slice::of_cuda(bytes)),
             at: 0..len,
             column_parts: 1,
         })
@@ -2952,14 +2953,16 @@ impl Gpu {
             // Let go of it first, so that memory held by nothing else goes back to the pool.
             memory.0 = None;
             // SAFETY: the copies queued next write every byte the matrices read.
-            memory.0 = Some(Arc::new(unsafe { self.copies.alloc::<u8>(end.max(1)) }?));
+            memory.0 = Some(Arc::new(Slice::of_cuda(unsafe {
+                self.copies.alloc::<u8>(end.max(1))
+            }?)));
         }
         let shared = memory.0.as_mut().expect("memory for the copies");
         let whole = Arc::get_mut(shared).expect("memory the copies hold alone");
         timed_on(&self.copy_timing, &self.copies, c"upload", end, || {
             for (span, &start) in spans.iter().zip(&starts) {
                 let mut to = whole.slice_mut(start..start + span.len());
-                self.copies.memcpy_htod(*span, &mut to)?;
+                self.copies.memcpy_htod(*span, to.cuda_mut())?;
             }
             Ok(())
         })?;
@@ -3003,7 +3006,7 @@ impl Gpu {
             return Err(GpuError::Unlocked);
         }
         self.copies.join(&self.stream)?;
-        let (memory, _read) = matrix.memory.device_ptr(&self.copies);
+        let (memory, _read) = matrix.memory.cuda().device_ptr(&self.copies);
         let from = memory + matrix.at.start as u64;
         timed_on(
             &self.copy_timing,
@@ -3192,7 +3195,7 @@ impl Gpu {
     ) -> Result<(), GpuError> {
         assert!(at + part.len() <= copy.at.len(), "a part within its matrix");
         self.stream.context().bind_to_thread()?;
-        let (memory, _read) = copy.memory.device_ptr(&self.stream);
+        let (memory, _read) = copy.memory.cuda().device_ptr(&self.stream);
         let to = memory + (copy.at.start + at) as u64;
         self.timed(c"upload", part.len(), || {
             let stream = self.stream.cu_stream();
@@ -3213,22 +3216,20 @@ impl Gpu {
     }
 
     /// The kernel of `entry`, loaded onto the GPU.
-    pub(crate) fn function(&self, entry: Entry) -> Result<CudaFunction, GpuError> {
-        Ok(self.kernels.function(entry)?)
+    pub(crate) fn function(&self, entry: Entry) -> Result<Function, GpuError> {
+        Ok(Function::of_cuda(self.kernels.function(entry)?))
     }
 
     /// [`Gpu::function`] of a kernel launched with up to `bytes` of shared memory a block.
-    pub(crate) fn function_sharing(
-        &self,
-        entry: Entry,
-        bytes: u32,
-    ) -> Result<CudaFunction, GpuError> {
-        Ok(self.kernels.function_sharing(entry, bytes)?)
+    pub(crate) fn function_sharing(&self, entry: Entry, bytes: u32) -> Result<Function, GpuError> {
+        Ok(Function::of_cuda(
+            self.kernels.function_sharing(entry, bytes)?,
+        ))
     }
 
     /// A launch of `function` on the GPU's stream, its arguments still to be added.
-    pub(crate) fn launcher<'a>(&'a self, function: &'a CudaFunction) -> LaunchArgs<'a> {
-        self.stream.launch_builder(function)
+    pub(crate) fn launcher<'a>(&'a self, function: &'a Function) -> Launch<'a> {
+        Launch::of_cuda(&self.stream, function)
     }
 
     /// A marker after the work queued so far.
@@ -3267,7 +3268,7 @@ impl Gpu {
             crew().copy([(&mut *stage, part)]);
             let mut to = whole.slice_mut(at..at + part.len());
             self.timed(c"upload", part.len(), || {
-                Ok(self.stream.memcpy_htod(&*stage, &mut to)?)
+                Ok(self.stream.memcpy_htod(&*stage, to.cuda_mut())?)
             })?;
             staging.copying(self.stream.record_event(STAGED)?);
         }
@@ -3284,7 +3285,7 @@ impl Gpu {
         if let Some(held) = self.capturing().as_mut() {
             // SAFETY: device values are plain bytes, read as the GPU reads them.
             let bytes = unsafe { slice::from_raw_parts(values.as_ptr().cast::<u8>(), bytes) };
-            held.upload(copy.device_ptr_mut(&self.stream).0, bytes);
+            held.upload(copy.cuda_mut().device_ptr_mut(&self.stream).0, bytes);
             return Ok(copy);
         }
         // A larger upload would wait behind every copy queued on the copy engine.
@@ -3296,7 +3297,7 @@ impl Gpu {
         self.timed(c"upload", bytes, || {
             for (n, part) in values.chunks(piece).enumerate() {
                 let mut to = copy.slice_mut(n * piece..n * piece + part.len());
-                self.stream.memcpy_htod(part, &mut to)?;
+                self.stream.memcpy_htod(part, to.cuda_mut())?;
             }
             Ok(())
         })?;
@@ -3657,7 +3658,7 @@ pub struct GpuMatrix {
     rows: i32,
     cols: i32,
     /// GPU memory that holds its bytes, maybe beside other matrices'.
-    memory: Arc<CudaSlice<u8>>,
+    memory: Arc<Slice<u8>>,
     /// Where its bytes lie in `memory`.
     at: Range<usize>,
     /// The parts the products of several tokens split its columns into, a block each.
@@ -3731,7 +3732,7 @@ impl GpuMatrix {
     }
 
     /// Its bytes on the GPU.
-    pub(crate) fn bytes(&self) -> CudaView<'_, u8> {
+    pub(crate) fn bytes(&self) -> View<'_, u8> {
         self.memory.slice(self.at.clone())
     }
 
@@ -3740,7 +3741,7 @@ impl GpuMatrix {
     /// # Panics
     ///
     /// When it shares its memory with other matrices.
-    fn bytes_mut(&mut self) -> CudaViewMut<'_, u8> {
+    fn bytes_mut(&mut self) -> ViewMut<'_, u8> {
         let at = self.at.clone();
         Arc::get_mut(&mut self.memory)
             .expect("a matrix filled in holds its memory alone")
@@ -3789,7 +3790,7 @@ impl GpuMatrix {
         &self,
         gpu: &Gpu,
         x: impl Into<Tokens<'t>>,
-        out: &mut CudaSlice<f32>,
+        out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
         let x = x.into();
         let (rows, cols) = (self.rows(), self.cols());
@@ -3838,7 +3839,7 @@ impl GpuMatrix {
             (kernel, config)
         };
         let bytes = self.bytes();
-        let mut launch = gpu.stream.launch_builder(&kernel.function);
+        let mut launch = gpu.launcher(&kernel.function);
         launch
             .arg(&bytes)
             .arg(x)
@@ -3863,7 +3864,7 @@ impl GpuMatrix {
         gpu: &Gpu,
         (decode, multiply): (&Kernel, &Kernel),
         x: Tokens,
-        out: &mut CudaSlice<f32>,
+        out: &mut Slice<f32>,
         tokens: usize,
     ) -> Result<(), GpuError> {
         let (rows, cols) = (self.rows(), self.cols());
@@ -3885,7 +3886,7 @@ impl GpuMatrix {
             shared_mem_bytes: 0,
         };
         let bytes = self.bytes();
-        let mut launch = gpu.stream.launch_builder(&decode.function);
+        let mut launch = gpu.launcher(&decode.function);
         launch
             .arg(&bytes)
             .arg(&mut weights)
@@ -3906,7 +3907,7 @@ impl GpuMatrix {
             shared_mem_bytes: HALF_GEMM_SHARED,
         };
         let tokens = i32::try_from(tokens).map_err(|_| too_large())?;
-        let mut launch = gpu.stream.launch_builder(&multiply.function);
+        let mut launch = gpu.launcher(&multiply.function);
         launch
             .arg(&weights)
             .arg(half)
@@ -3929,9 +3930,9 @@ impl GpuMatrix {
         &self,
         gpu: &Gpu,
         kernels: &Int8<Kernel>,
-        (rounded, tokens): (&CudaSlice<u8>, usize),
+        (rounded, tokens): (&Slice<u8>, usize),
         spreads: bool,
-        out: &mut CudaSlice<f32>,
+        out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
         if spreads {
             let (spans, out) = ((&[(0, tokens)][..], 1), &mut out.slice_mut(..));
@@ -3954,7 +3955,7 @@ impl GpuMatrix {
         };
         let bytes = self.bytes();
         let count = i32::try_from(tokens).expect("a few tokens fit in i32");
-        let mut launch = gpu.stream.launch_builder(&kernel.function);
+        let mut launch = gpu.launcher(&kernel.function);
         launch
             .arg(&bytes)
             .arg(rounded)
@@ -3980,7 +3981,7 @@ impl GpuMatrix {
         gpu: &Gpu,
         kernels: &Int8<Kernel>,
         x: Tokens,
-        out: &mut CudaSlice<f32>,
+        out: &mut Slice<f32>,
         tokens: usize,
     ) -> Result<(), GpuError> {
         let (rows, cols) = (self.rows(), self.cols());
@@ -4016,7 +4017,7 @@ impl GpuMatrix {
             .transpose()?;
         let tokens = i32::try_from(tokens).map_err(|_| too_large())?;
         let steps = steps.cast_signed();
-        let mut launch = gpu.stream.launch_builder(function);
+        let mut launch = gpu.launcher(function);
         launch.arg(&bytes).arg(rounded);
         match split.as_mut() {
             Some(split) => launch.arg(&mut **split),

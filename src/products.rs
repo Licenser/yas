@@ -4,11 +4,11 @@
 #[cfg(test)]
 mod tests;
 
-use crate::gpu::{Buffer, Gpu, GpuError, GpuMatrix, Tokens, int8_row_bytes};
+use crate::gpu::{
+    Access, Buffer, DeviceRepr, Gpu, GpuError, GpuMatrix, Queue, Slice, Tokens, int8_row_bytes,
+};
 use crate::weights::Weights;
-use cudarc::driver::{CudaSlice, CudaStream, DevicePtrMut, DeviceRepr, SyncOnDrop};
 use half::f16;
-use std::sync::Arc;
 
 /// [`Written`] as a kernel takes it: the values' address, and whether they are f16.
 #[repr(C)]
@@ -69,30 +69,27 @@ impl Written {
     }
 
     /// The stream that orders the work on the values.
-    pub(crate) fn stream(&self) -> &Arc<CudaStream> {
+    pub(crate) fn queue(&self) -> Queue {
         match self {
-            Self::Floats(floats) => floats.stream(),
-            Self::Halves(halves) => halves.stream(),
+            Self::Floats(floats) => floats.queue(),
+            Self::Halves(halves) => halves.queue(),
         }
     }
 
     /// The values as a kernel that writes them takes them, with the guard that records its work on
     /// `stream` once dropped.
-    pub(crate) fn argument<'a>(
-        &'a mut self,
-        stream: &'a CudaStream,
-    ) -> (WrittenAt, SyncOnDrop<'a>) {
+    pub(crate) fn argument<'a>(&'a mut self, queue: &'a Queue) -> (WrittenAt, Access<'a>) {
         let half = i32::from(matches!(self, Self::Halves(_)));
-        let (at, written) = self.written(stream);
+        let (at, written) = self.written(queue);
         (WrittenAt { at, half }, written)
     }
 
     /// The values' address, with the guard that records the work on `stream` that writes them
     /// once dropped.
-    pub(crate) fn written<'a>(&'a mut self, stream: &'a CudaStream) -> (u64, SyncOnDrop<'a>) {
+    pub(crate) fn written<'a>(&'a mut self, queue: &'a Queue) -> (u64, Access<'a>) {
         match self {
-            Self::Floats(floats) => floats.device_ptr_mut(stream),
-            Self::Halves(halves) => halves.device_ptr_mut(stream),
+            Self::Floats(floats) => floats.device_ptr_mut(queue),
+            Self::Halves(halves) => halves.device_ptr_mut(queue),
         }
     }
 }
@@ -156,7 +153,7 @@ pub(crate) fn of_each<const N: usize>(
             // SAFETY: the launch below writes every product.
             outs.push(unsafe { gpu.unwritten(tokens * matrix.rows()) }?);
         }
-        let mut each: Vec<&mut CudaSlice<f32>> = outs.iter_mut().map(|out| &mut **out).collect();
+        let mut each: Vec<&mut Slice<f32>> = outs.iter_mut().map(|out| &mut **out).collect();
         gpu.one_row_int8_products(&on, rounded, tokens, &mut each)?;
     } else {
         for matrix in matrices {

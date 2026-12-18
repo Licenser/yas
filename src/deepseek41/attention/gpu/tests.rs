@@ -6,14 +6,13 @@ use crate::deepseek41::kernels::{CompressedRows, Heads, Kernels, KeyRows, Picked
 use crate::deepseek41::load::Loader;
 use crate::deepseek41::rope::Rope;
 use crate::gguf::GgmlType;
-use crate::gpu::{Buffer, Each, Gpu, GpuError, architecture};
+use crate::gpu::{Buffer, Each, Gpu, GpuError, Slice, architecture};
 use crate::matrix::Matrix;
 use crate::products::Written;
 use crate::sequence::fixture::{Only, only};
 use crate::sequence::{Part, Sequence, Walk};
 use crate::tokens::Position;
 use crate::weights::{Weights, read_in};
-use cudarc::driver::CudaSlice;
 use half::f16;
 use proptest::collection::vec;
 use proptest::option;
@@ -238,7 +237,7 @@ fn converted(kernels: &'static Kernels<'static>, values: &[f32]) -> Buffer<u16> 
 
 /// The bits of what attention on the tensor cores gives a token whose list names a ring row, its
 /// own key and the first `count` of the compressed rows `halves`.
-fn attended(kernels: &'static Kernels<'static>, halves: &CudaSlice<u16>, count: usize) -> Vec<u32> {
+fn attended(kernels: &'static Kernels<'static>, halves: &Slice<u16>, count: usize) -> Vec<u32> {
     let gpu = kernels.gpu;
     let pattern = |n: usize| (0..n).map(value).collect::<Vec<f32>>();
     let queries = gpu.upload(&pattern(HEADS * DIM)).unwrap();

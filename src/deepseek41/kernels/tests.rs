@@ -4,11 +4,10 @@ use crate::deepseek41::attention::attend;
 use crate::deepseek41::fixture::assert_close;
 use crate::deepseek41::rope::Rope;
 use crate::deepseek41::rounding;
-use crate::gpu::{Architecture, Gpu, architecture, each_architecture};
+use crate::gpu::{Architecture, Gpu, Slice, architecture, each_architecture};
 use crate::ops::rms_norm;
 use crate::products::Written;
 use crate::tokens::Position;
-use cudarc::driver::CudaSlice;
 use half::f16;
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -278,13 +277,7 @@ impl Case {
         &self,
         kernels: &Kernels,
         halves: bool,
-        attend: impl FnOnce(
-            &KeyRows,
-            &CudaSlice<f32>,
-            &CudaSlice<f32>,
-            &CudaSlice<f32>,
-            Heads,
-        ) -> Vec<f32>,
+        attend: impl FnOnce(&KeyRows, &Slice<f32>, &Slice<f32>, &Slice<f32>, Heads) -> Vec<f32>,
     ) -> Vec<f32> {
         let stride = self.lists.iter().map(Vec::len).max().unwrap();
         let mut lists = vec![0_u32; self.tokens() * stride];

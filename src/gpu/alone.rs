@@ -4,10 +4,9 @@
 #[cfg(test)]
 mod tests;
 
-use super::{Gpu, GpuError, GpuMatrix, Sums, int8_row_bytes};
+use super::{Gpu, GpuError, GpuMatrix, Slice, Sums, int8_row_bytes};
 use crate::quant::WeightType;
 use crate::quickest::{Quickest, Run};
-use cudarc::driver::CudaSlice;
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::{Arc, MutexGuard, PoisonError, Weak};
@@ -33,7 +32,7 @@ struct Shape {
     rows: i32,
     cols: i32,
     /// Those to time, each by its memory, which may be freed, and its place there.
-    matrices: Vec<(Weak<CudaSlice<u8>>, Range<usize>)>,
+    matrices: Vec<(Weak<Slice<u8>>, Range<usize>)>,
     /// The counts of tokens passes multiplied since they were last looked at.
     asked: BTreeSet<usize>,
     /// Which way is the sooner, by the count of tokens.
@@ -104,7 +103,7 @@ impl Alone {
 impl Shape {
     /// Keeps `matrix` to time, where it is a further one.
     fn meet(&mut self, matrix: &GpuMatrix) {
-        let held = |(memory, at): &(Weak<CudaSlice<u8>>, Range<usize>)| {
+        let held = |(memory, at): &(Weak<Slice<u8>>, Range<usize>)| {
             *at == matrix.at && memory.as_ptr() == Arc::as_ptr(&matrix.memory)
         };
         if self.matrices.len() < MATRICES && !self.matrices.iter().any(held) {
