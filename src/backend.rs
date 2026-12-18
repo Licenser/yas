@@ -61,6 +61,9 @@ pub(crate) trait Backend: Sync {
 
     /// The kernels only `Qwen4` runs.
     fn qwen4(&self) -> Qwen4;
+
+    /// How `Qwen4` reads hyper-connections in one launch, by the type of their up projection.
+    fn reads(&self) -> &'static [(WeightType, Reads)];
 }
 
 /// Declares a group of kernels named as in their source, [`Entry`]s or loaded onto a GPU, and the
@@ -188,9 +191,6 @@ group! {
         hyper_write_out_q5_k,
         hyper_write_out_q6_k,
         hyper_write_out_q8_0,
-        hyper_read_persistent_4_2048_256,
-        hyper_read_persistent_4_2048_256_few,
-        hyper_read_routed_4_2048_256_256_8,
         prepare_heads,
         prepare_heads_f32,
         pool_blocks,
@@ -203,6 +203,43 @@ group! {
         next_rows,
     }
 }
+
+/// The kernels that read `Qwen4`'s streams in one launch whose blocks wait for each other, through
+/// a down projection of `Q8_0` and an up projection of one type.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Reads<K = Entry> {
+    /// A single token.
+    pub(crate) one: K,
+    /// Up to 8 tokens.
+    pub(crate) few: K,
+    /// A single token and its route.
+    pub(crate) routed: K,
+}
+
+impl Reads {
+    /// The kernels with what `load` makes of each.
+    pub(crate) fn load<L, E>(self, load: impl Fn(Entry) -> Result<L, E>) -> Result<Reads<L>, E> {
+        Ok(Reads {
+            one: load(self.one)?,
+            few: load(self.few)?,
+            routed: load(self.routed)?,
+        })
+    }
+}
+
+/// The [`Reads`] through an up projection of `$up` in the module `$qwen4`.
+macro_rules! reads {
+    ($qwen4:ident, $up:ident) => {
+        pastey::paste! {
+            crate::backend::Reads {
+                one: $qwen4::[<HYPER_READ_PERSISTENT_ $up _4_2048_256>],
+                few: $qwen4::[<HYPER_READ_PERSISTENT_ $up _4_2048_256_FEW>],
+                routed: $qwen4::[<HYPER_READ_ROUTED_ $up _4_2048_256_256_8>],
+            }
+        }
+    };
+}
+use reads;
 
 /// How a GPU runs many tokens of the delta net with heads 128 wide.
 #[derive(Clone, Copy, Debug)]

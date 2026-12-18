@@ -4,7 +4,7 @@
 
 use super::{
     AttendWide, Backend, Common, DeepSeek, Delta, DeltaMany, Few, Grouped, Index, IndexWide, Many,
-    Product, Qwen4, Rows, floats, levels,
+    Product, Qwen4, Reads, Rows, floats, levels, reads,
 };
 use crate::quant::WeightType;
 
@@ -126,6 +126,11 @@ macro_rules! opencl_backend {
 
             fn qwen4(&self) -> Qwen4 {
                 Qwen4::$groups
+            }
+
+            fn reads(&self) -> &'static [(WeightType, Reads)] {
+                use crate::kernels::$variant::qwen4;
+                const { &[(WeightType::Q8_0, reads!(qwen4, Q8_0))] }
             }
         }
     };

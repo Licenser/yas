@@ -398,7 +398,8 @@ inline void decode_q6_k(__global const Block_q6_k* blocks, int col, int* q, floa
 #define Q8_0_MINIMUMS 0
 #define Q8_0_ROWS 1
 #define Q8_0_DOTS 0
-// The 17 words of the two blocks at `col`, loaded apart from their decoding so the loads can go out early.
+// The words that 64 columns lie in, which `load` gives apart from their decoding so the loads can go out early.
+typedef uint Words_q8_0[17];
 inline void load_q8_0(__global const Block_q8_0* blocks, int col, uint* w) {
     // Two blocks are 68 bytes and a row holds a multiple of four blocks, so the pair is 4-aligned.
     __global const uint* words = (__global const uint*)(blocks + col / 32);
@@ -406,8 +407,8 @@ inline void load_q8_0(__global const Block_q8_0* blocks, int col, uint* w) {
         w[k] = words[k];
     }
 }
-// The levels and scales of the two blocks `load_q8_0` gives.
-inline void unpack_q8_0(const uint* w, int* q, float* d) {
+// The levels and scales of the words `load` gives of the 64 columns from `col`.
+inline void unpack_q8_0(const uint* w, int col, int* q, float* d, float* m) {
     d[0] = from_f16((ushort)w[0]);
     d[1] = from_f16((ushort)(w[8] >> 16));
     for (int k = 0; k < 8; ++k) {
@@ -416,9 +417,9 @@ inline void unpack_q8_0(const uint* w, int* q, float* d) {
     }
 }
 inline void decode_q8_0(__global const Block_q8_0* blocks, int col, int* q, float* d, float* m) {
-    uint w[17];
+    Words_q8_0 w;
     load_q8_0(blocks, col, w);
-    unpack_q8_0(w, q, d);
+    unpack_q8_0(w, col, q, d, m);
 }
 
 // The widest token row the single-token int8 kernels stage in local memory.

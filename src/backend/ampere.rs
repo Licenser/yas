@@ -2,9 +2,9 @@
 
 use super::{
     AttendWide, Backend, Common, DeepSeek, Delta, DeltaMany, Few, Grouped, Index, IndexWide, Many,
-    Product, Qwen4, Rows, few_bit, floats, levels, row_and_tiles,
+    Product, Qwen4, Reads, Rows, few_bit, floats, levels, reads, row_and_tiles,
 };
-use crate::kernels::ampere::{deepseek, delta, index, matrix};
+use crate::kernels::ampere::{deepseek, delta, index, matrix, qwen4};
 use crate::quant::WeightType;
 
 /// Tokens from which decoding a matrix to f16 once outruns the int8 tiles.
@@ -162,5 +162,9 @@ impl Backend for Ampere {
 
     fn qwen4(&self) -> Qwen4 {
         Qwen4::AMPERE
+    }
+
+    fn reads(&self) -> &'static [(WeightType, Reads)] {
+        const { &[(WeightType::Q8_0, reads!(qwen4, Q8_0))] }
     }
 }

@@ -8,7 +8,7 @@ use crate::gpu::{
     Buffer, Each, Gpu, GpuMatrix, Slice, TokenFloats, Tokens, architecture, int8_row_bytes,
 };
 use crate::matrix::Matrix;
-use crate::quant;
+use crate::quant::{self, WeightType};
 use crate::rows::{Match, Ngrams, Norm, Score, Squares};
 use half::f16;
 use proptest::prelude::*;
@@ -482,11 +482,12 @@ fn a_persistent_read_takes_the_shapes_it_has_kernels_for() {
 fn runs_at_once(kernels: &Kernels, down_rows: usize) -> bool {
     let ReadShape { copies, dim, .. } = READ_SHAPE;
     let blocks = persistent_blocks(down_rows, dim, copies);
-    let read = |tokens| kernels.persistent_read(READ_SHAPE, tokens);
+    let up = WeightType::Q8_0;
+    let read = |tokens| kernels.persistent_read(up, READ_SHAPE, tokens);
     [
         read(1),
         read(PERSIST_TOKENS),
-        kernels.routed_read(ROUTE_SHAPE),
+        kernels.routed_read(up, ROUTE_SHAPE),
     ]
     .into_iter()
     .all(|function| function.is_some_and(|f| blocks <= kernels.resident(f) as usize))

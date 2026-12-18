@@ -2,9 +2,9 @@
 
 use super::{
     AttendWide, Backend, Common, DeepSeek, Delta, DeltaMany, Few, Grouped, Index, IndexWide, Many,
-    Product, Qwen4, Rows, few_bit, floats, levels, row_and_tiles,
+    Product, Qwen4, Reads, Rows, few_bit, floats, levels, reads, row_and_tiles,
 };
-use crate::kernels::turing::matrix;
+use crate::kernels::turing::{matrix, qwen4};
 use crate::quant::WeightType;
 
 /// The product of `$kind`, whose rows spread one to a warp for a few tokens.
@@ -104,5 +104,9 @@ impl Backend for Turing {
 
     fn qwen4(&self) -> Qwen4 {
         Qwen4::TURING
+    }
+
+    fn reads(&self) -> &'static [(WeightType, Reads)] {
+        const { &[(WeightType::Q8_0, reads!(qwen4, Q8_0))] }
     }
 }

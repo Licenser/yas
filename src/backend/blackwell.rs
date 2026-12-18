@@ -3,7 +3,7 @@
 
 use super::{
     Ampere, AttendWide, Backend, Common, DeepSeek, Delta, DeltaMany, Index, IndexWide, Product,
-    Qwen4, Rows,
+    Qwen4, Reads, Rows,
 };
 use crate::quant::WeightType;
 
@@ -52,5 +52,9 @@ impl Backend for Blackwell {
 
     fn qwen4(&self) -> Qwen4 {
         Ampere.qwen4()
+    }
+
+    fn reads(&self) -> &'static [(WeightType, Reads)] {
+        Ampere.reads()
     }
 }
