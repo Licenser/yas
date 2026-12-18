@@ -25,11 +25,11 @@ pub(super) struct Prices {
     sizes: BTreeMap<u32, Price>,
 }
 
-/// What work of about one size takes, in seconds for each byte.
+/// What work of about one size takes, in seconds for each byte, once timed as often as a rate.
 #[derive(Debug, Default)]
 struct Price {
-    latest: Timings<1, 15>,
-    typical: f64,
+    latest: Rate,
+    typical: Option<f64>,
 }
 
 impl Prices {
@@ -49,17 +49,25 @@ impl Prices {
         };
         let price = self.sizes.entry(size).or_default();
         (price.latest).push(took.as_secs_f64() / count(bytes.0));
-        price.typical = price.latest.typical().unwrap_or_default();
+        price.typical = price.latest.typical();
         probes::priced(self.place, bytes, took, price.typical);
     }
 
-    /// The price of work of `bytes`, by the nearest size timed.
+    /// The price of work of `bytes`, by the nearest size that has one.
     fn nearest(&self, bytes: Bytes) -> Option<f64> {
         let size = bytes.0.max(1).ilog2();
-        let below = self.sizes.range(..=size).next_back();
-        let sides = below.into_iter().chain(self.sizes.range(size..).next());
-        let nearest = sides.min_by_key(|(timed, _)| timed.abs_diff(size));
-        nearest.map(|(_, price)| price.typical)
+        let priced = |(timed, price): (&u32, &Price)| Some((*timed, price.typical?));
+        let below = self.sizes.range(..=size).rev().find_map(priced);
+        let above = self.sizes.range(size..).find_map(priced);
+        let nearest = below.into_iter().chain(above);
+        nearest
+            .min_by_key(|(timed, _)| timed.abs_diff(size))
+            .map(|(_, price)| price)
+    }
+
+    /// Whether any size has a price.
+    fn any(&self) -> bool {
+        self.sizes.values().any(|price| price.typical.is_some())
     }
 
     /// How many sizes were timed.
@@ -306,7 +314,7 @@ impl<'c> Costs<'c> {
 
     /// Whether the link and the host were timed, which the split goes by.
     pub(super) fn timed(self) -> bool {
-        self.rate.is_some() && !self.host.sizes.is_empty()
+        self.rate.is_some() && self.host.any()
     }
 
     /// What the host takes to go over `bytes`, in bytes copied meanwhile; until the link and the

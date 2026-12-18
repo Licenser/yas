@@ -57,10 +57,12 @@ usdt:*:yas:experts_split {
 // the first, the last, and how many times it was learned.
 usdt:*:yas:priced {
     $place = (int64)arg0;
-    if (!has_key(@first, ($place, arg1))) {
-        @first[$place, arg1] = arg4;
+    if (arg4 > 0) {
+        if (!has_key(@first, ($place, arg1))) {
+            @first[$place, arg1] = arg4;
+        }
+        @last[$place, arg1] = arg4;
     }
-    @last[$place, arg1] = arg4;
     @learned[$place, arg1] = count();
 }
 

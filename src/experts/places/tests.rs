@@ -357,7 +357,8 @@ fn the_quicker_of_host_and_link_runs_the_experts_off_the_cards() {
 /// Has the host take `seconds` a byte, whatever the size of its work.
 fn host_takes(prices: &mut Prices, seconds: f64) {
     const MUCH: Bytes = Bytes::gib(1 << 10);
-    prices.push(MUCH, Duration::from_secs_f64(seconds * count(MUCH.0)));
+    let took = Duration::from_secs_f64(seconds * count(MUCH.0));
+    (0..3).for_each(|_| prices.push(MUCH, took));
 }
 
 /// On each architecture, long passes copy as many experts ahead of a layer as the link has time for

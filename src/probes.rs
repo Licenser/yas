@@ -339,13 +339,16 @@ pub fn link_at_routes(idle: Option<f64>, over: Bytes) {
 }
 
 /// A place, a GPU or where `None` the host, learns that going over `bytes` of experts took `took`,
-/// which puts its price of work of their size, the doublings in `bytes`, at `price` seconds a byte.
+/// which puts its price of work of their size, the doublings in `bytes`, at `price` seconds a byte
+/// once there is one, given as 0 before.
 #[inline(always)]
-pub fn priced(place: Option<Ordinal>, bytes: Bytes, took: Duration, price: f64) {
+pub fn priced(place: Option<Ordinal>, bytes: Bytes, took: Duration, price: Option<f64>) {
     let place = place.map_or(-1, |gpu| gpu.0.cast_signed());
     let size = bytes.0.max(1).ilog2() as usize;
     let nanos = |took: Duration| u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
-    let mib = Duration::try_from_secs_f64(price * 1_048_576.0).map_or(u64::MAX, nanos);
+    let mib = price.map_or(0, |price| {
+        Duration::try_from_secs_f64(price * 1_048_576.0).map_or(u64::MAX, nanos)
+    });
     probe!(yas, priced, place, size, bytes.0, nanos(took), mib);
 }
 

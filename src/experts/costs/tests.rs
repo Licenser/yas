@@ -17,10 +17,8 @@ fn rate(seconds: f64) -> Rate {
 fn prices(seconds: f64) -> Prices {
     let mut prices = Prices::default();
     let bytes = 1 << 40;
-    prices.push(
-        Bytes(bytes),
-        Duration::from_secs_f64(seconds * count(bytes)),
-    );
+    let took = Duration::from_secs_f64(seconds * count(bytes));
+    (0..3).for_each(|_| prices.push(Bytes(bytes), took));
     prices
 }
 
@@ -168,10 +166,27 @@ fn each_doubling_of_work_has_a_price_of_its_own() {
 #[test]
 fn the_host_works_at_the_price_of_the_nearest_size() {
     let mut host = Prices::default();
-    host.push(Bytes(1 << 10), Duration::from_micros(10));
-    host.push(Bytes(1 << 30), Duration::from_millis(100));
+    for _ in 0..3 {
+        host.push(Bytes(1 << 10), Duration::from_micros(10));
+        host.push(Bytes(1 << 30), Duration::from_millis(100));
+    }
     let costs = Costs::of(&link(1e-10), &host);
     let near = |a: f64, b: f64| (a / b - 1.0).abs() < 1e-6;
     assert!(near(costs.host(Bytes(1 << 12)), 4.0 * 1e-5 / 1e-10));
     assert!(near(costs.host(Bytes(1 << 28)), 0.025 / 1e-10));
+}
+
+/// A size has a price of its own from three times on, so one slow time neither sets it nor keeps
+/// the split from the work that would time it again.
+#[test]
+fn a_size_has_a_price_from_three_times_on() {
+    let mut host = Prices::default();
+    (0..3).for_each(|_| host.push(Bytes(1 << 28), Duration::from_millis(100)));
+    host.push(Bytes(1 << 30), Duration::from_secs(3));
+    host.push(Bytes(1 << 30), Duration::from_millis(500));
+    let near = |a: f64, b: f64| (a / b - 1.0).abs() < 1e-6;
+    let price = |host: &Prices| Costs::of(&link(1e-10), host).host(Bytes(1 << 30));
+    assert!(near(price(&host), 0.4 / 1e-10));
+    host.push(Bytes(1 << 30), Duration::from_millis(500));
+    assert!(near(price(&host), 0.5 / 1e-10));
 }
