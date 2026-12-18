@@ -1348,6 +1348,7 @@ impl<'a> Held<'_, 'a> {
             None => AHEAD_SHARE.of(ids.len()),
         });
         let bytes = Bytes(ids.iter().map(|&id| routed.apart(id).0).sum());
+        probes::copied_ahead(row, bytes);
         let at = Instant::now();
         let queue = || copy_layers(gpu, &[(routed, ids)], memory);
         let (mut copies, timed) = gpu.time(Lane::Copies, queue)?;

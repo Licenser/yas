@@ -16,6 +16,7 @@ use crate::tokens::{Position, TokenCount, TokenId};
 #[cfg(feature = "probes")]
 use probe::{probe, probe_lazy};
 use std::ffi::CStr;
+use std::time::Duration;
 
 /// A probe in a build without the `probes` feature: it reads its arguments, and inlined it is gone.
 #[cfg(not(feature = "probes"))]
@@ -295,6 +296,57 @@ pub enum Refusal {
 #[inline(always)]
 pub fn experts_refused(experts: usize, why: impl FnOnce() -> Refusal) {
     probe_lazy!(yas, experts_refused, experts, why() as usize);
+}
+
+/// A pass of `tokens` tokens copies `copied` of a layer's `loose` experts that lie on no card to
+/// its card, which holds experts of `held` bytes to go over, and the host goes over `host` bytes
+/// for the rest; `timed` tells whether the times of the work decided, or the rule for work not
+/// timed yet. The last three are asked while a tracer is attached.
+#[inline(always)]
+pub fn experts_split(
+    tokens: usize,
+    loose: usize,
+    copied: usize,
+    held: impl Fn() -> Bytes,
+    timed: impl Fn() -> bool,
+    host: impl Fn() -> Bytes,
+) {
+    probe_lazy!(
+        yas,
+        experts_split,
+        tokens,
+        loose,
+        copied,
+        held().0,
+        usize::from(timed()),
+        host().0
+    );
+}
+
+/// Copies of `bytes` of experts are queued ahead of layer `row`.
+#[inline(always)]
+pub fn copied_ahead(row: usize, bytes: Bytes) {
+    probe!(yas, copied_ahead, row, bytes.0);
+}
+
+/// Once a layer's routes are known, its link could have copied `idle` bytes besides since it was
+/// done, or below zero still had as many to copy, where `known`; the split then copies `over` bytes.
+#[inline(always)]
+#[allow(clippy::cast_possible_truncation)]
+pub fn link_at_routes(idle: Option<f64>, over: Bytes) {
+    let (known, idle) = idle.map_or((0_usize, 0), |idle| (1, idle as i64));
+    probe!(yas, link_at_routes, known, idle, over.0);
+}
+
+/// A place, a GPU or where `None` the host, learns that going over `bytes` of experts took `took`,
+/// which puts its price of work of their size, the doublings in `bytes`, at `price` seconds a byte.
+#[inline(always)]
+pub fn priced(place: Option<Ordinal>, bytes: Bytes, took: Duration, price: f64) {
+    let place = place.map_or(-1, |gpu| gpu.0.cast_signed());
+    let size = bytes.0.max(1).ilog2() as usize;
+    let nanos = |took: Duration| u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+    let mib = Duration::try_from_secs_f64(price * 1_048_576.0).map_or(u64::MAX, nanos);
+    probe!(yas, priced, place, size, bytes.0, nanos(took), mib);
 }
 
 /// Whether a tracer wants the GPU's work timed, which it asks by attaching here; fires before

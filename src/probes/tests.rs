@@ -4,11 +4,13 @@ use std::collections::BTreeSet;
 use std::ffi::CStr;
 use std::fs;
 
-/// The scripts that read the probes: the lanes of work, and the experts that change places.
+/// The scripts that read the probes: the lanes of work, the experts that change places, and how
+/// the experts on no card are split.
 #[cfg(feature = "probes")]
-const SCRIPTS: [&str; 2] = [
+const SCRIPTS: [&str; 3] = [
     include_str!("../../tools/trace/lanes.bt"),
     include_str!("../../tools/trace/experts.bt"),
+    include_str!("../../tools/trace/split.bt"),
 ];
 
 /// The `yas` probes in this binary's `stapsdt` notes, each name with its number of arguments.

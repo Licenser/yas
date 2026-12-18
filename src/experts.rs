@@ -1136,7 +1136,20 @@ impl<'a> Moe<'a> {
             },
             room.unwrap_or(Bytes(usize::MAX)),
         );
-        costs.share(&loose, rows, room, Instant::now())
+        let sharing = costs.share(&loose, rows, room, Instant::now());
+        let held = || {
+            let held = groups.iter().copied();
+            self.on_card(held.filter(|group| spread.here(group[0].0).is_some()))
+        };
+        let copied = sharing.over.len();
+        let host = || {
+            let kept = loose
+                .iter()
+                .filter(|e| sharing.over.binary_search(&e.id).is_err());
+            Bytes(kept.map(|expert| expert.on_host().0).sum())
+        };
+        probes::experts_split(tokens, loose.len(), copied, held, || costs.timed(), host);
+        sharing
     }
 
     /// The outputs `shared` or else of the shared expert for the tokens of `x` on the GPU of

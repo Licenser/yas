@@ -124,7 +124,7 @@ impl<'a> Card<'a> {
             alone: Coldest::default(),
             arriving: Vec::new(),
             link: Link::default(),
-            runs: Runs::default(),
+            runs: Runs::of(gpu.ordinal()),
             tables: Vec::new(),
             gap: None,
         })

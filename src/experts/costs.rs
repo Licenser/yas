@@ -6,7 +6,8 @@ mod tests;
 
 use crate::experts::ExpertId;
 use crate::experts::limits::HOST_TOKENS;
-use crate::gpu::{Bytes, GpuError, TimedWork};
+use crate::gpu::{Bytes, GpuError, Ordinal, TimedWork};
+use crate::probes;
 use crate::timings::{Timings, count};
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -18,7 +19,11 @@ pub(super) type Rate = Timings<3, 15>;
 /// What running experts took of late by the bytes gone over, for each doubling of them, as little
 /// work is mostly what any takes to start.
 #[derive(Debug, Default)]
-pub(super) struct Prices(BTreeMap<u32, Price>);
+pub(super) struct Prices {
+    /// The GPU whose work they price, or the host's where `None`.
+    place: Option<Ordinal>,
+    sizes: BTreeMap<u32, Price>,
+}
 
 /// What work of about one size takes, in seconds for each byte.
 #[derive(Debug, Default)]
@@ -28,21 +33,31 @@ struct Price {
 }
 
 impl Prices {
+    /// Those of the work of GPU `gpu`.
+    pub(super) fn of(gpu: Ordinal) -> Self {
+        let sizes = BTreeMap::new();
+        Self {
+            place: Some(gpu),
+            sizes,
+        }
+    }
+
     /// Adds that going over `bytes` took `took`.
     pub(super) fn push(&mut self, bytes: Bytes, took: Duration) {
         let Some(size) = bytes.0.checked_ilog2() else {
             return;
         };
-        let price = self.0.entry(size).or_default();
+        let price = self.sizes.entry(size).or_default();
         (price.latest).push(took.as_secs_f64() / count(bytes.0));
         price.typical = price.latest.typical().unwrap_or_default();
+        probes::priced(self.place, bytes, took, price.typical);
     }
 
     /// The price of work of `bytes`, by the nearest size timed.
     fn nearest(&self, bytes: Bytes) -> Option<f64> {
         let size = bytes.0.max(1).ilog2();
-        let below = self.0.range(..=size).next_back();
-        let sides = below.into_iter().chain(self.0.range(size..).next());
+        let below = self.sizes.range(..=size).next_back();
+        let sides = below.into_iter().chain(self.sizes.range(size..).next());
         let nearest = sides.min_by_key(|(timed, _)| timed.abs_diff(size));
         nearest.map(|(_, price)| price.typical)
     }
@@ -50,12 +65,12 @@ impl Prices {
     /// How many sizes were timed.
     #[cfg(test)]
     pub(super) fn sizes(&self) -> usize {
-        self.0.len()
+        self.sizes.len()
     }
 }
 
 /// A card's runs of the experts it holds.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct Runs {
     pub(super) prices: Prices,
     /// A run being timed.
@@ -70,6 +85,15 @@ pub(super) struct Run {
 }
 
 impl Runs {
+    /// Those of GPU `gpu`, none timed yet.
+    pub(super) fn of(gpu: Ordinal) -> Self {
+        let prices = Prices::of(gpu);
+        Self {
+            prices,
+            timing: None,
+        }
+    }
+
     /// Learns what the run timed took, once it is done; `run` is timed next.
     pub(super) fn learn(&mut self, run: Option<Run>) -> Result<(), GpuError> {
         if let Some(Run { bytes, timed }) = &self.timing
@@ -271,12 +295,18 @@ impl<'c> Costs<'c> {
                 }
             }
         }
-        let [(most, _), (_, wanted)] = wanted;
+        let [(most, over_bytes), (_, wanted)] = wanted;
+        probes::link_at_routes(idle, Bytes(over_bytes));
         let mut over: Vec<ExpertId> = order[..most].iter().map(|expert| expert.id).collect();
         over.sort_unstable();
         let beyond = count(wanted) - count(room.0);
         let told = idle.map(|idle| Told { idle, beyond });
         Sharing { over, told }
+    }
+
+    /// Whether the link and the host were timed, which the split goes by.
+    pub(super) fn timed(self) -> bool {
+        self.rate.is_some() && !self.host.sizes.is_empty()
     }
 
     /// What the host takes to go over `bytes`, in bytes copied meanwhile; until the link and the

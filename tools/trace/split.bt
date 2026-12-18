@@ -1,0 +1,90 @@
+#!/usr/bin/env bpftrace
+// How a server splits each layer's experts that lie on no card between copies and the host, and the
+// prices its card and host learn, for each answer. It needs a yas built with `--features probes`:
+//   sudo bpftrace -q -p "$(pidof yas)" tools/trace/split.bt
+
+BEGIN {
+    @layers = 0;
+    @untimed = 0;
+    @loose = 0;
+    @copied = 0;
+    @ahead = 0;
+    @after = 0;
+    @behind_layers = 0;
+    @behind = 0;
+    @idle = 0;
+}
+
+usdt:*:yas:answer_start {
+    @prompt = arg0;
+}
+
+// The KiB copied ahead of layers, and after their routes were known, and what the link still had
+// to copy then, or could have copied besides.
+usdt:*:yas:copied_ahead {
+    @ahead += arg1 / 1024;
+}
+
+usdt:*:yas:link_at_routes {
+    @after += arg2 / 1024;
+    if (arg0 == 1) {
+        $idle = (int64)arg1;
+        if ($idle < 0) {
+            @behind_layers += 1;
+            @behind += -$idle / 1024;
+        } else {
+            @idle += $idle / 1024;
+        }
+    }
+}
+
+// The bytes the card holds and those the host goes over, by whether times or the rule for untimed
+// work split the layer.
+usdt:*:yas:experts_split {
+    @layers += 1;
+    @loose += arg1;
+    @copied += arg2;
+    if (arg4 == 0) {
+        @untimed += 1;
+        @held_untimed = hist(arg3);
+    } else {
+        @held_timed = hist(arg3);
+        @host_timed = hist(arg5);
+    }
+}
+
+// Each place's price in use for each size, in nanoseconds a MiB, by place (-1 the host) and size:
+// the first, the last, and how many times it was learned.
+usdt:*:yas:priced {
+    $place = (int64)arg0;
+    if (!has_key(@first, ($place, arg1))) {
+        @first[$place, arg1] = arg4;
+    }
+    @last[$place, arg1] = arg4;
+    @learned[$place, arg1] = count();
+}
+
+usdt:*:yas:answer_done {
+    printf("answer to %d tokens: %d layers split, %d by the rule for untimed work; %d of %d loose experts copied\n",
+        @prompt, @layers, @untimed, @copied, @loose);
+    printf("KiB copied ahead %d, after the routes %d; link behind at the routes in %d layers by %d KiB, idle %d KiB\n",
+        @ahead, @after, @behind_layers, @behind, @idle);
+    print(@held_timed);
+    print(@held_untimed);
+    print(@host_timed);
+    print(@first);
+    print(@last);
+    print(@learned);
+    @layers = 0;
+    @untimed = 0;
+    @loose = 0;
+    @copied = 0;
+    @ahead = 0;
+    @after = 0;
+    @behind_layers = 0;
+    @behind = 0;
+    @idle = 0;
+    clear(@held_timed);
+    clear(@held_untimed);
+    clear(@host_timed);
+}
