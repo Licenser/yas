@@ -32,7 +32,7 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [features]
-default = ["cuda", "arc"]
+default = ["cuda"]
 # NVIDIA's GPUs through CUDA; building its kernels takes nvcc.
 cuda = ["dep:cudarc"]
 # Intel's GPUs through OpenCL; building its kernels takes a C compiler.
