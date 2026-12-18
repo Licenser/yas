@@ -78,8 +78,11 @@ KERNEL void hyper_mix(__global const float* restrict normed, __global const floa
         token_levels_local(low, col, levels);                                                                      \
         __local const float* x_scales = (__local const float*)(low + rank);                                        \
         decoded_dots(q, levels, NAME##_SCALE, dots);                                                               \
-        float sum = add_dots_local(dots, d, m, NAME##_SCALE, NAME##_MINIMUMS, col, x_scales, x_scales + rank / 32,  \
+        float sum = add_dots_local(dots, d, m, NAME##_SCALE, SUMMED(NAME), col, x_scales, x_scales + rank / 32,     \
                                    0.0f);                                                                          \
+        if (ADDED(NAME)) {                                                                                         \
+            sum = less_minimums(levels, m, x_scales[col / 32], x_scales[col / 32 + 1], sum);                       \
+        }                                                                                                          \
         sum = row_sum(sum, lanes);                                                                                 \
         if (lane % lanes == 0) {                                                                                   \
             gates[at] = sum;                                                                                       \

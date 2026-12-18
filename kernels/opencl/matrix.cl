@@ -216,6 +216,18 @@ inline void run_q5_k(__global const Block_q5_k* blocks, int col, float* run) {
     }
 }
 
+// Values `v` to `v + 7` of a Q2_K block, which share a scale and a minimum.
+inline void run_q2_k(__global const Block_q2_k* blocks, int col, float* run) {
+    __global const Block_q2_k* block = blocks + col / 256;
+    const int v = col % 256, quarter = (v % 128) / 32;
+    __global const uint* bytes = (__global const uint*)(block->qs + 32 * (v / 128) + v % 32);
+    const float d = from_f16(block->d) * (block->scales[v / 16] & 0xF);
+    const float m = from_f16(block->dmin) * (block->scales[v / 16] >> 4);
+    for (int k = 0; k < 8; ++k) {
+        run[k] = d * (int)(bytes[k / 4] >> (8 * (k % 4) + 2 * quarter) & 3) - m;
+    }
+}
+
 // Values `v` to `v + 7` of a Q4_K block, paired as Q5_K's: 16-aligned blocks make the eight bytes one load.
 inline void run_q4_k(__global const Block_q4_k* blocks, int col, float* run) {
     __global const Block_q4_k* block = blocks + col / 256;
@@ -370,6 +382,7 @@ inline void run_iq2_s(__global const Block_iq2_s* blocks, int col, float* run) {
 
 MATRIX_KERNEL(q8_0, Block_q8_0, 32, 8)
 MATRIX_KERNEL(q5_k, Block_q5_k, 256, 8)
+MATRIX_KERNEL(q2_k, Block_q2_k, 256, 8)
 MATRIX_KERNEL(q4_k, Block_q4_k, 256, 8)
 MATRIX_KERNEL(q6_k, Block_q6_k, 256, 8)
 MATRIX_KERNEL(iq2_xxs, Block_iq2_xxs, 256, 8)
@@ -568,8 +581,11 @@ inline void write_few(const float* sums, int count, int lanes, int row, int rows
                     int levels[16], dots[64 / NAME##_SCALE];                                                       \
                     token_levels(token, 0, false, col, levels);                                                    \
                     decoded_dots(q, levels, NAME##_SCALE, dots);                                                   \
-                    sums[t] = add_dots(dots, d, m, NAME##_SCALE, NAME##_MINIMUMS, col, x_scales,                   \
+                    sums[t] = add_dots(dots, d, m, NAME##_SCALE, SUMMED(NAME), col, x_scales,                      \
                                        x_scales + cols / 32, sums[t]);                                             \
+                    if (ADDED(NAME)) {                                                                             \
+                        sums[t] = less_minimums(levels, m, x_scales[col / 32], x_scales[col / 32 + 1], sums[t]);   \
+                    }                                                                                              \
                 }                                                                                                  \
             }                                                                                                      \
         }                                                                                                          \
@@ -665,7 +681,7 @@ inline void write_few(const float* sums, int count, int lanes, int row, int rows
                 __global const float* scales = (__global const float*)(row + cols);                                \
                 for (int k = 0; k < 4; ++k) {                                                                      \
                     x_scales[r * 4 + k] = scales[step * 4 + k];                                                    \
-                    if (NAME##_MINIMUMS) {                                                                         \
+                    if (SUMMED(NAME)) {                                                                            \
                         x_sums[r * 4 + k] = scales[cols / 32 + step * 4 + k];                                      \
                     }                                                                                              \
                 }                                                                                                  \
@@ -687,8 +703,10 @@ inline void write_few(const float* sums, int count, int lanes, int row, int rows
             }                                                                                                      \
             barrier(CLK_LOCAL_MEM_FENCE);                                                                          \
             for (int h = 0; h < SCALES; ++h) {                                                                     \
-                int dots[8][8];                                                                                    \
+                /* `totals`: each token's levels under the scale, which a minimum of 16 columns multiplies. */     \
+                int dots[8][8], totals[8];                                                                         \
                 for (int i = 0; i < 8; ++i) {                                                                      \
+                    totals[i] = 0;                                                                                 \
                     for (int j = 0; j < 8; ++j) {                                                                  \
                         dots[i][j] = 0;                                                                            \
                     }                                                                                              \
@@ -703,12 +721,17 @@ inline void write_few(const float* sums, int count, int lanes, int row, int rows
                         for (int j = 0; j < 8; ++j) {                                                              \
                             dots[i][j] = dp4a(a, b[j], dots[i][j]);                                                \
                         }                                                                                          \
+                        if (ADDED(NAME)) {                                                                         \
+                            totals[i] = dp4a(a, 0x01010101, totals[i]);                                            \
+                        }                                                                                          \
                     }                                                                                              \
                 }                                                                                                  \
                 for (int i = 0; i < per; ++i) {                                                                    \
                     const int r = ty + 16 * i;                                                                     \
                     const float xd = x_scales[r * 4 + h * SCALE / 32];                                             \
-                    const float xs = NAME##_MINIMUMS ? x_sums[r * 4 + h * SCALE / 32] : 0.0f;                      \
+                    const float xs = SUMMED(NAME)  ? x_sums[r * 4 + h * SCALE / 32]                                \
+                                     : ADDED(NAME) ? (float)totals[i] * xd                                         \
+                                                   : 0.0f;                                                         \
                     for (int j = 0; j < 8; ++j) {                                                                  \
                         const int n = tx + 16 * j;                                                                 \
                         acc[i][j] = fma((float)dots[i][j] * xd, w_scales[h * 128 + n], acc[i][j]);                 \
@@ -734,7 +757,7 @@ inline void write_few(const float* sums, int count, int lanes, int row, int rows
 // The local memory of a tile of `TOKENS` tokens, 32 or 128, for `int8_tile`.
 #define TILE_SHARED(NAME, TOKENS)                                                                                  \
     __local int4 xq[TOKENS * TILE_STRIDE / 16], wq[128 * TILE_STRIDE / 16];                                        \
-    __local float x_scales[TOKENS * 4], x_sums[NAME##_MINIMUMS ? TOKENS * 4 : 1];                                  \
+    __local float x_scales[TOKENS * 4], x_sums[SUMMED(NAME) ? TOKENS * 4 : 1];                                     \
     __local float w_scales[128 / NAME##_SCALE * 128], w_minimums[NAME##_MINIMUMS ? 128 / NAME##_SCALE * 128 : 1];
 
 #define TILE_LOCALS (__local uchar*)xq, (__local uchar*)wq, x_scales, x_sums, w_scales, w_minimums
@@ -771,7 +794,7 @@ inline void write_few(const float* sums, int count, int lanes, int row, int rows
                 _Pragma("unroll") for (int c = 0; c < 4; ++c) {                                                    \
                     const int group = step * 4 + c;                                                                \
                     const float x_scale = x_scales[group];                                                         \
-                    const float x_sum = NAME##_MINIMUMS ? x_scales[cols / 32 + group] : 0.0f;                      \
+                    const float x_sum = SUMMED(NAME) ? x_scales[cols / 32 + group] : 0.0f;                         \
                     short levels[8];                                                                               \
                     _Pragma("unroll") for (int t = 0; t < 8; ++t) {                                                \
                         const ulong from = shuffle_16_ul(at, t) + step * 128 + 32 * c;                             \
@@ -779,6 +802,17 @@ inline void write_few(const float* sums, int count, int lanes, int row, int rows
                     }                                                                                              \
                     const short8 a = vload8(0, levels);                                                            \
                     const int* b = q[c / 2] + 8 * (c % 2);                                                         \
+                    /* Lane `l` sums each token's levels under half `l % 2` of the 32, its minimum's 16. */        \
+                    float totals[8];                                                                               \
+                    if (ADDED(NAME)) {                                                                             \
+                        const int4 ones = (int4)(0x01010101);                                                      \
+                        const int8 under = lane % 2 == 0 ? (int8)(ones, (int4)(0)) : (int8)((int4)(0), ones);      \
+                        int summed[8];                                                                             \
+                        vstore8(dpas_i8(a, under, (int8)(0)), 0, summed);                                          \
+                        _Pragma("unroll") for (int t = 0; t < 8; ++t) {                                            \
+                            totals[t] = (float)summed[t];                                                          \
+                        }                                                                                          \
+                    }                                                                                              \
                     _Pragma("unroll") for (int h = 0; h < 32 / NAME##_SCALE; ++h) {                                \
                         /* A scale of 16 levels takes its half of the 32, the other half zero. */                  \
                         const int8 column = NAME##_SCALE == 32                                                     \
@@ -789,9 +823,13 @@ inline void write_few(const float* sums, int count, int lanes, int row, int rows
                         const float d_w = d[c / 2][(c % 2) * (32 / NAME##_SCALE) + h];                             \
                         const float m_w = m[c / 2][(c % 2) * (32 / NAME##_SCALE) + h];                             \
                         _Pragma("unroll") for (int t = 0; t < 8; ++t) {                                            \
-                            acc[g][t] = fma((float)dot[t] * shuffle_16_f(x_scale, t), d_w, acc[g][t]);             \
-                            if (NAME##_MINIMUMS) {                                                                 \
+                            const float x_scale_t = shuffle_16_f(x_scale, t);                                      \
+                            acc[g][t] = fma((float)dot[t] * x_scale_t, d_w, acc[g][t]);                            \
+                            if (SUMMED(NAME)) {                                                                    \
                                 acc[g][t] = fma(-shuffle_16_f(x_sum, t), m_w, acc[g][t]);                          \
+                            } else if (ADDED(NAME)) {                                                              \
+                                const float total = shuffle_16_f(totals[t], h);                                    \
+                                acc[g][t] = fma(-(total * x_scale_t), m_w, acc[g][t]);                             \
                             }                                                                                      \
                         }                                                                                          \
                     }                                                                                              \
@@ -885,6 +923,7 @@ inline void write_few(const float* sums, int count, int lanes, int row, int rows
 ALL_INT8(iq2_xxs, IQ2_XXS)
 ALL_INT8(iq2_xs, IQ2_XS)
 ALL_INT8(iq1_m, IQ1_M)
+ALL_INT8(q2_k, Q2_K)
 ALL_INT8(q4_k, Q4_K)
 ALL_INT8(q5_k, Q5_K)
 ALL_INT8(q6_k, Q6_K)

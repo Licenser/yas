@@ -38,6 +38,13 @@ typedef struct {
     ushort d;
 } Block_q6_k;
 
+typedef struct {
+    uchar scales[16];
+    uchar qs[64];
+    ushort d;
+    ushort dmin;
+} Block_q2_k;
+
 // The bytes of `a` less those of `b`, each modulo 256, as `__vsub4`.
 inline uint vsub4(uint a, uint b) { return as_uint(as_uchar4(a) - as_uchar4(b)); }
 
@@ -153,6 +160,30 @@ inline void decode_q4_k(__global const Block_q4_k* blocks, int col, int* q, floa
     }
 }
 
+#define Q2_K_VALUES 256
+#define Q2_K_SCALE 16
+#define Q2_K_MINIMUMS 1
+#define Q2_K_ROWS 2
+#define Q2_K_DOTS 0
+// Q2_K's levels are 0 to 3: each 32 values take two bits of the 32 bytes that 128 of them share.
+inline void decode_q2_k(__global const Block_q2_k* blocks, int col, int* q, float* d, float* m) {
+    // Blocks are 84 bytes, so 4-aligned.
+    __global const uint* words = (__global const uint*)(blocks + col / 256);
+    const int part = (col % 256) / 64;
+    const uint units = words[20], scales = words[part];
+    const float dd = from_f16((ushort)units), dm = from_f16((ushort)(units >> 16));
+    for (int g = 0; g < 4; ++g) {
+        d[g] = dd * (float)(scales >> (8 * g) & 0xF);
+        m[g] = dm * (float)(scales >> (8 * g + 4) & 0xF);
+    }
+    __global const uint* quarters = words + 4 + 8 * (part / 2);
+    for (int k = 0; k < 8; ++k) {
+        const uint four = quarters[k] >> (4 * (part % 2));
+        q[k] = (int)(four & 0x03030303u);
+        q[8 + k] = (int)(four >> 2 & 0x03030303u);
+    }
+}
+
 #define Q6_K_VALUES 256
 #define Q6_K_SCALE 16
 #define Q6_K_MINIMUMS 0
@@ -257,6 +288,25 @@ inline void decoded_dots(const int* q, const int* levels, int scale, int* dots) 
     }
 }
 
+// Whether a token's row holds the sums that the minimums of type `NAME` multiply, one to each 32 columns.
+#define SUMMED(NAME) (NAME##_MINIMUMS && NAME##_SCALE == 32)
+
+// Whether the minimums of type `NAME` lie under fewer columns each, whose sums the kernels add up.
+#define ADDED(NAME) (NAME##_MINIMUMS && NAME##_SCALE != 32)
+
+// Takes from `sum` the minimums `m` of 16 columns each times the sums of a token's values there: its `levels`
+// times the scales `first` and `second` of its groups of 32 columns.
+inline float less_minimums(const int* levels, const float* m, float first, float second, float sum) {
+    for (int h = 0; h < 4; ++h) {
+        int total = 0;
+        for (int k = 0; k < 4; ++k) {
+            total = dp4a(levels[4 * h + k], 0x01010101, total);
+        }
+        sum = fma(-((float)total * (h < 2 ? first : second)), m[h], sum);
+    }
+    return sum;
+}
+
 // Adds a row's dot products with the token at the 64 columns from `col`, a scale's worth each, times both scales.
 inline float add_dots(const int* dots, const float* d, const float* m, int scale, bool minimums, int col,
                       __global const float* x_scales, __global const float* x_sums, float sum) {
@@ -336,7 +386,10 @@ inline float row_sum(float sum, int lanes) {
             } else {                                                                                               \
                 dots_by_decode_##name(blocks, col, levels, dots, d, m);                                            \
             }                                                                                                      \
-            sum = add_dots(dots, d, m, NAME##_SCALE, NAME##_MINIMUMS, col, x_scales, x_sums, sum);                 \
+            sum = add_dots(dots, d, m, NAME##_SCALE, SUMMED(NAME), col, x_scales, x_sums, sum);                    \
+            if (ADDED(NAME)) {                                                                                     \
+                sum = less_minimums(levels, m, x_scales[col / 32], x_scales[col / 32 + 1], sum);                   \
+            }                                                                                                      \
         }                                                                                                          \
         return row_sum(sum, lanes);                                                                                \
     }                                                                                                              \
@@ -359,8 +412,11 @@ inline float row_sum(float sum, int lanes) {
                     int levels[16], dots[64 / NAME##_SCALE];                                                       \
                     token_levels(tokens[t], 0, false, col, levels);                                                \
                     decoded_dots(q, levels, NAME##_SCALE, dots);                                                   \
-                    sums[t] = add_dots(dots, d, m, NAME##_SCALE, NAME##_MINIMUMS, col, x_scales,                   \
+                    sums[t] = add_dots(dots, d, m, NAME##_SCALE, SUMMED(NAME), col, x_scales,                      \
                                        x_scales + cols / 32, sums[t]);                                             \
+                    if (ADDED(NAME)) {                                                                             \
+                        sums[t] = less_minimums(levels, m, x_scales[col / 32], x_scales[col / 32 + 1], sums[t]);   \
+                    }                                                                                              \
                 }                                                                                                  \
             }                                                                                                      \
         }                                                                                                          \
@@ -372,11 +428,13 @@ inline float row_sum(float sum, int lanes) {
     }
 
 // The K-quants and Q8_0 take their dots from their decoded levels.
+#define DOTS_Q2_K dots_by_decode_q2_k
 #define DOTS_Q4_K dots_by_decode_q4_k
 #define DOTS_Q5_K dots_by_decode_q5_k
 #define DOTS_Q6_K dots_by_decode_q6_k
 #define DOTS_Q8_0 dots_by_decode_q8_0
 
+LEVEL_PRODUCTS(q2_k, Q2_K)
 LEVEL_PRODUCTS(q4_k, Q4_K)
 LEVEL_PRODUCTS(q5_k, Q5_K)
 LEVEL_PRODUCTS(q6_k, Q6_K)
