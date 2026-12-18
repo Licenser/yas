@@ -1,6 +1,8 @@
-//! The places experts lie in: the GPUs in their order, then memory. The hottest lie in the first, and
-//! each moves on to the place before as it gets hotter, while what it pushes out moves one back.
+//! The places experts lie in: the GPUs in their order, then memory, then the model's files. The hottest
+//! lie in the first, and each moves on to the place before as it gets hotter, while what it pushes out
+//! moves one back.
 
+pub(super) mod disk;
 #[cfg(test)]
 mod fixture;
 #[cfg(test)]
@@ -14,6 +16,7 @@ use crate::experts::limits::{
     AHEAD_SHARE, LENT_AHEAD, MOST_ARRIVING, PREFETCH_TOKENS, READY, SPARE, STEP_TOKENS,
 };
 use crate::experts::placement::{Room, Seat, making_way, seats_within, tell_less};
+use crate::experts::places::disk::{Disk, Fetch};
 use crate::experts::profile::Profile;
 use crate::experts::routed::{Home, Routed, copy_layers};
 use crate::experts::table::{Known, Picking};
@@ -45,8 +48,8 @@ pub struct Settings<'p> {
     /// The most bytes of memory that hold experts on the GPUs too, so that hotter ones may take
     /// their slots at once; as many as a few passes need unless set.
     pub ram: Option<Bytes>,
-    /// The most bytes of memory that weights take, those experts among them; all that is free unless
-    /// set.
+    /// The most bytes of memory that weights take, those experts among them, where the coldest of the
+    /// others stay on disk beyond it; unless set, all are to fit in what is free.
     pub most: Option<Bytes>,
     /// The most bytes of each GPU that experts take.
     pub card: Bytes,
@@ -168,6 +171,8 @@ struct State<'a> {
     cards: Vec<Card<'a>>,
     /// Dropped before the layers, whose places in memory they write, as they wait for their copies.
     returning: Vec<Returning>,
+    /// The experts' files, where memory lacks some that no card holds.
+    disk: Option<Disk<'a>>,
     /// The layers by their rows in a profile.
     layers: Vec<Option<Layer<'a>>>,
     heats: Heats,
@@ -227,6 +232,7 @@ impl<'a> Places<'a> {
                 streaming: None,
                 trades: (Vec::new(), 0),
                 returning: Vec::new(),
+                disk: None,
                 wanted: Vec::new(),
                 left: Vec::new(),
                 vacated: false,
@@ -316,12 +322,13 @@ impl<'a> Places<'a> {
         let sizes = |(row, id): Owner| state.layer(row).routed.sizes(id);
         let seat = |copied: usize| {
             let free = host::available();
-            let free = free.map(|free| Bytes(free.0.saturating_sub(plan.in_memory().0)));
+            let left = |of: Bytes| Bytes(of.0.saturating_sub(plan.in_memory().0));
+            let (free, most) = (free.map(left), self.most.map(left));
             let rooms = rooms(copied);
             let bytes = order
                 .iter()
                 .map(|&expert| Bytes(sizes(expert).iter().map(|b| b.0).sum()));
-            let ram = making_way(bytes, &rooms, free, self.ram);
+            let ram = making_way(bytes, &rooms, (free, most), self.ram);
             seats_within(&order, sizes, &rooms, plan.in_memory(), ram, self.most)
         };
         let (mut seated, mut ram) = seat(0);
@@ -360,7 +367,7 @@ impl<'a> Places<'a> {
     ///
     /// # Errors
     ///
-    /// As [`Plan::read`].
+    /// As [`Plan::read`], and [`ReadError::File`] when the files of experts left there do not open.
     pub fn settle(&self, placing: Placing<'a>, placed: &mut Placed<'a>) -> Result<(), ReadError> {
         let mut state = self.state();
         let mut homes = state.seat(placing.seated, placed);
@@ -372,12 +379,18 @@ impl<'a> Places<'a> {
             let experts = state.experts().filter(|&expert| card.holds(expert));
             format!("{} on GPU {}", experts.count(), card.gpu.ordinal())
         });
-        let held: Vec<String> = held.collect();
-        if !held.is_empty() {
-            let memory = state
-                .experts()
-                .filter(|&expert| state.card_with(expert).is_none());
-            tracing::info!("experts: {}, {} in memory", held.join(", "), memory.count());
+        let mut held: Vec<String> = held.collect();
+        let (memory, disk): (Vec<Owner>, Vec<Owner>) = (state.experts())
+            .filter(|&expert| state.card_with(expert).is_none())
+            .partition(|&expert| state.backed(expert) == Backed::Yes);
+        if !disk.is_empty() {
+            let models = state.layers.iter().flatten().map(|layer| layer.gguf);
+            state.disk = Some(Disk::open(models)?);
+        }
+        if !held.is_empty() || !disk.is_empty() {
+            held.push(format!("{} in memory", memory.len()));
+            held.extend((!disk.is_empty()).then(|| format!("{} on disk", disk.len())));
+            tracing::info!("experts: {}", held.join(", "));
         }
         Ok(())
     }
@@ -1199,7 +1212,9 @@ impl<'a> State<'a> {
             return Vec::new();
         }
         let mut hottest = self.heats.hottest();
-        hottest.retain(|&expert| !self.cards.iter().any(|card| card.holds(expert)));
+        hottest.retain(|&expert| {
+            self.backed(expert) == Backed::Yes && self.card_with(expert).is_none()
+        });
         let span = |(row, id): Owner| Slot::span(self.layer(row).routed.sizes(id));
         let slots = moved
             .iter()
@@ -1210,6 +1225,23 @@ impl<'a> State<'a> {
                 Some(hottest.remove(fits))
             })
             .collect()
+    }
+
+    /// Where the experts of the layer of row `row` lie for a pass on card `here` that copies none.
+    fn spread(&mut self, here: usize, row: usize) -> Spread<'_, 'a> {
+        let (cards, heats) = (&*self.cards, &self.heats);
+        Spread {
+            cards,
+            here,
+            row,
+            disk: self.disk.as_mut().map(|disk| Fetch {
+                disk,
+                layers: &mut self.layers,
+                cards,
+                heats,
+            }),
+            ..Spread::default()
+        }
     }
 
     /// Learns that the layer of row `row` ran `tokens` tokens, which picked `picked`; the first card
@@ -1334,16 +1366,9 @@ impl<'a> Held<'_, 'a> {
         tokens: usize,
     ) -> Result<Buffer<f32>, GpuError> {
         self.keep_up()?;
-        let cards = &self.state.cards;
-        let spread = Spread {
-            cards,
-            here: self.here,
-            row: moe.row,
-            ahead: None,
-            routed: None,
-            costs: None,
-        };
-        let (products, known) = moe.finish_picks(cards[self.here].gpu, picking, &spread)?;
+        let here = self.state.cards[self.here].gpu;
+        let spread = self.state.spread(self.here, moe.row);
+        let (products, known) = moe.finish_picks(here, picking, spread)?;
         match known {
             Known::Picked(picked) => self.picked = Some((moe.row, tokens, picked)),
             Known::Later(ids) => self.later.push((moe.row, tokens, ids)),
@@ -1410,8 +1435,7 @@ impl<'a> Held<'_, 'a> {
     /// [`GpuError::Driver`] when a GPU cannot do the work.
     pub fn apply(&mut self, moe: &Moe<'a>, x: &[f32], out: &mut [f32]) -> Result<(), GpuError> {
         let Some(gpu) = self.state.cards.get(self.here).map(|card| card.gpu) else {
-            moe.apply(x, out);
-            return Ok(());
+            return moe.apply(x, out, self.state.spread(self.here, moe.row));
         };
         let x = gpu.upload(x)?;
         let early = self.start(moe, (&x).into())?;
@@ -1453,8 +1477,11 @@ impl<'a> Held<'_, 'a> {
             streaming,
             heats,
             host,
+            layers,
+            disk,
             ..
         } = &mut *self.state;
+        let heats = &*heats;
         let (memories, routed) = (streaming.as_mut())
             .filter(|streaming| streaming.card == self.here && tokens >= PREFETCH_TOKENS)
             .map(|streaming| {
@@ -1473,6 +1500,12 @@ impl<'a> Held<'_, 'a> {
             ahead: ahead.as_ref().map(|(_, copies, _)| copies),
             routed,
             costs: copies.then(|| Costs::of(&card.link, host)),
+            disk: disk.as_mut().map(|disk| Fetch {
+                disk,
+                layers,
+                cards,
+                heats,
+            }),
         };
         let own = ahead.as_ref().map(|&(.., own)| own);
         let gpu = card.gpu;
@@ -1597,6 +1630,11 @@ impl<'a> Held<'_, 'a> {
                 let hottest = self.state.refill(card);
                 self.state.take_in(card, hottest, MOST_ARRIVING)?;
             }
+        }
+        let State { cards, disk, .. } = &mut *self.state;
+        let card = cards.get(self.here).filter(|_| self.tokens > 1);
+        if let Some((disk, card)) = disk.as_mut().zip(card) {
+            disk.queued = Some(Copied::queued(card.gpu)?);
         }
         self.state
             .cards

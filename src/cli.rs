@@ -137,7 +137,8 @@ pub struct ModelOptions {
     expert_ram: Option<Gibibytes>,
 
     /// The most host memory, in GiB, that the weights kept there take, those of `--expert-ram` among
-    /// them; a model that needs more does not load. As much as is free, unless set.
+    /// them. The coldest experts beyond it stay on disk, best a fast one, each read into memory once a
+    /// token picks it. Unless set, a model loads only if all of them fit in what is free.
     #[arg(long, env = "YAS_MEMORY_LIMIT")]
     memory_limit: Option<Gibibytes>,
 }

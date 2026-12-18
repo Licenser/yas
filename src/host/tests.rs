@@ -1,12 +1,14 @@
 use super::{
-    available, block, evictable, group, interleave, left_in, list, make_writable, near, page, room,
+    available, block, evictable, group, interleave, left_in, list, make_writable, near, page,
+    read_into, room,
 };
 use crate::gpu::Bytes;
 use memmap2::MmapMut;
 use proptest::prelude::*;
 use std::collections::BTreeSet;
-use std::fs;
+use std::io::Write;
 use std::path::Path;
+use std::{fs, io};
 
 #[test]
 fn the_system_tells_its_pages_and_free_memory() {
@@ -121,6 +123,27 @@ proptest! {
         let more = more.min(now.0.saturating_sub(taken));
         prop_assert_eq!(roomy(taken + more, free - more), now);
         prop_assert_eq!(room(Bytes(taken), None, most), most.unwrap_or(Bytes(0)));
+    }
+}
+
+/// A file's bytes come from where they are asked for, and those after its end fail.
+#[test]
+fn bytes_are_read_from_anywhere_in_a_file() {
+    let bytes: Vec<u8> = (0..=255).cycle().take(3 * page() + 5).collect();
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&bytes).unwrap();
+    for at in [0, 1, page() + 3] {
+        let to = MmapMut::map_anon(bytes.len() - at)
+            .unwrap()
+            .make_read_only()
+            .unwrap();
+        make_writable(&to).unwrap();
+        // SAFETY: nothing else has the memory.
+        unsafe { read_into(&file, at as u64, &to) }.unwrap();
+        assert_eq!(&to[..], &bytes[at..]);
+        // SAFETY: as above.
+        let after = unsafe { read_into(&file, at as u64 + 1, &to) }.unwrap_err();
+        assert_eq!(after.kind(), io::ErrorKind::UnexpectedEof);
     }
 }
 

@@ -246,6 +246,8 @@ pub enum GpuError {
     CudaOnly(&'static str),
     #[error("host memory the GPU copies into cannot take the copy's writes: {0}")]
     HostWrites(std::io::Error),
+    #[error("cannot read an expert from the model's files: {0}")]
+    Disk(std::io::Error),
 }
 
 impl GpuError {

@@ -43,6 +43,12 @@ pub(super) const MEMORY: Seat = Seat {
     memory: true,
 };
 
+/// In the model's file alone.
+pub(super) const DISK: Seat = Seat {
+    card: None,
+    memory: false,
+};
+
 /// For each architecture the machine has, two places on GPUs of it, whose memory the tests of experts
 /// alone lend.
 pub(super) fn cards() -> impl Iterator<Item = [&'static Gpu; 2]> {

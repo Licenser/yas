@@ -8,11 +8,13 @@ use crate::stats::field;
 use memmap2::MmapMut;
 use std::collections::BTreeSet;
 use std::ffi::CString;
+use std::fs::{self, File};
+use std::io;
 use std::mem::MaybeUninit;
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::OnceLock;
-use std::{fs, io};
 
 /// Bytes of a page of the system's memory.
 pub fn page() -> usize {
@@ -43,6 +45,40 @@ pub(crate) fn make_writable(bytes: &[u8]) -> io::Result<()> {
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+/// Fills `to`, memory of the process, with the bytes of `file` from `at` on.
+///
+/// # Safety
+///
+/// Nothing else reads or writes `to` meanwhile.
+///
+/// # Errors
+///
+/// The system's error when it cannot read them or write `to`, [`io::ErrorKind::UnexpectedEof`] when
+/// the file ends before.
+pub(crate) unsafe fn read_into(file: &File, at: u64, to: &[u8]) -> io::Result<()> {
+    let mut done = 0;
+    while done < to.len() {
+        let rest = &to[done..];
+        let from = libc::off_t::try_from(at + done as u64).map_err(io::Error::other)?;
+        // SAFETY: the system writes at most `rest`, which the caller leaves to it.
+        let read = unsafe {
+            let to = rest.as_ptr().cast_mut().cast();
+            libc::pread(file.as_raw_fd(), to, rest.len(), from)
+        };
+        match usize::try_from(read) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(read) => done += read,
+            Err(_) => {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// What reads of the file at `path` that bypass the page cache align their offsets, lengths and

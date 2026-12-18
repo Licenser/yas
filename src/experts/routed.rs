@@ -136,6 +136,29 @@ impl<'a> Routed<'a> {
         Ok(self.copy(gpu, id, [gate?, up?, down?]))
     }
 
+    /// The bytes `home` has for an expert.
+    ///
+    /// # Panics
+    ///
+    /// When `home` is no place.
+    pub(super) fn size_of(&self, home: &Home) -> Bytes {
+        self.at(home).size()
+    }
+
+    /// Where in `home` expert `id`'s gate, up and down matrices lie once they are there.
+    ///
+    /// # Panics
+    ///
+    /// When `home` is no place or holds fewer bytes than the expert takes.
+    pub(super) fn matrices_in(&self, home: &Home, id: ExpertId) -> [Matrix<'_>; 3] {
+        self.at(home).matrices(&self.file[id.0])
+    }
+
+    fn at(&self, home: &Home) -> &Space {
+        let space = self.spaces.get().and_then(|spaces| spaces.get(home.0));
+        space.expect("a place in memory")
+    }
+
     /// Gives up expert `id`'s place in memory, which holds the expert no longer.
     pub(super) fn leave(&self, id: ExpertId) -> Home {
         Home(self.homes[id.0].swap(NOWHERE, Ordering::AcqRel))
@@ -162,8 +185,7 @@ impl<'a> Routed<'a> {
         id: ExpertId,
         home: &Home,
     ) -> Result<(), GpuError> {
-        let space = self.spaces.get().and_then(|spaces| spaces.get(home.0));
-        let places = space.expect("a place in memory").matrices(&self.file[id.0]);
+        let places = self.matrices_in(home, id);
         let matrices = copy.matrices_on(gpu).expect("a copy on the GPU");
         for (matrix, place) in matrices.into_iter().zip(places) {
             // SAFETY: the place is no expert's until it is settled, and the caller keeps the rest.

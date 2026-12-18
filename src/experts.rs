@@ -19,6 +19,7 @@ use crate::experts::ahead::{Ahead, Handing, Next};
 use crate::experts::card::Card;
 use crate::experts::costs::{Copying, Costs, Loose, Rows, Run, Sharing, Timed, Told};
 use crate::experts::limits::EARLY_TOKENS;
+use crate::experts::places::disk::Fetch;
 use crate::experts::routed::{Routed, copy_layers};
 use crate::gpu::{
     Buffer, Bytes, CopyMemory, Download, Form, Gpu, GpuError, GpuMatrix, Int8Rows, Lane, Slice,
@@ -160,9 +161,17 @@ pub(crate) struct Spread<'p, 'a> {
     routed: Option<&'p mut CopyMemory>,
     /// What decides which of them the host runs, where the pass may copy them.
     costs: Option<Costs<'p>>,
+    /// What brings those on disk into memory, where some lie there.
+    disk: Option<Fetch<'p, 'a>>,
 }
 
 impl<'p, 'a> Spread<'p, 'a> {
+    /// Has memory hold the picked experts of `groups` that no card runs.
+    fn bring(&mut self, groups: &[&[Pick]]) -> Result<(), GpuError> {
+        let ids = groups.iter().map(|group| group[0].0);
+        (self.disk.take()).map_or(Ok(()), |mut disk| disk.bring(self.row, ids))
+    }
+
     /// The copies `card` runs of the layer of row `row`, for work of its own.
     fn on(card: &'p Card<'a>, row: usize) -> Self {
         Self {
@@ -939,12 +948,22 @@ impl<'a> Moe<'a> {
         std::iter::once(&mut self.router.project).chain(shared)
     }
 
-    /// Writes into `out` the experts' weighted outputs for each token of `x`, plus any shared one.
+    /// Writes into `out` the experts' weighted outputs for each token of `x`, plus any shared one, all
+    /// run on the host; `spread` brings those on disk into memory.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Disk`] when an expert cannot be read from there.
     ///
     /// # Panics
     ///
     /// When `x` is not whole tokens, `out` differs from it in length, or an expert is not in memory.
-    pub fn apply(&self, x: &[f32], out: &mut [f32]) {
+    fn apply(
+        &self,
+        x: &[f32],
+        out: &mut [f32],
+        mut spread: Spread<'_, 'a>,
+    ) -> Result<(), GpuError> {
         let dim = self.width();
         assert!(
             x.len().is_multiple_of(dim) && out.len() == x.len(),
@@ -953,11 +972,10 @@ impl<'a> Moe<'a> {
         let picks = self.counted(&self.router.route(x));
         out.fill(0.0);
         let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
-        let (nowhere, row) = (Spread::default(), |token| token);
-        let added = self.add_routed(&groups, x, row, out, &nowhere, || Ok(()));
-        added.expect("the host's experts need no GPU");
+        spread.bring(&groups)?;
+        self.add_routed(&groups, x, |token| token, out, &spread, || Ok(()))?;
         let Some(expert) = &self.shared else {
-            return;
+            return Ok(());
         };
         let mut shared = vec![0.0; x.len()];
         probes::expert_start(self.routed.count(), x.len() / dim);
@@ -966,6 +984,7 @@ impl<'a> Moe<'a> {
         for (out, shared) in out.iter_mut().zip(&shared) {
             *out += shared;
         }
+        Ok(())
     }
 
     /// The work of [`Moe::apply`] for the tokens of `x` on the GPU of `kernels` that waits for no
@@ -1048,6 +1067,7 @@ impl<'a> Moe<'a> {
         let picks = self.counted(&self.choices(routing, &spread)?);
         let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
         let picked = picked_of(&groups);
+        spread.bring(&groups)?;
         let memory = spread.routed.take();
         // The experts that are copied over for this layer alone.
         let room = memory.as_ref().map(|memory| memory.size());
@@ -1582,7 +1602,7 @@ impl<'a> Moe<'a> {
         x: &[f32],
         row: impl Fn(usize) -> usize + Sync,
         out: &mut [f32],
-        spread: &Spread,
+        spread: &Spread<'_, 'a>,
         beside: impl FnOnce() -> Result<R, GpuError>,
     ) -> Result<(R, Duration), GpuError> {
         let dim = self.width();

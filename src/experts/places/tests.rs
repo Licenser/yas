@@ -1,13 +1,14 @@
 use super::{Blocks, Lending, Places, Prices, Settings};
 use crate::experts::ahead::{Ahead, Handing, Hottest};
 use crate::experts::fixture::{
-    EXPERTS, Laid, MEMORY, both, cards, drawn, drawn_alike, layer_in, on, read_dense,
+    DISK, EXPERTS, Laid, MEMORY, both, cards, drawn, drawn_alike, layer_in, on, read_dense,
     wait_for_copies,
 };
+use crate::experts::placement::Seat;
 use crate::experts::profile::Profile;
-use crate::experts::{ExpertId, Moe, Owner, PlaceId, STEP_TOKENS};
+use crate::experts::{ExpertId, Moe, Owner, Picks, PlaceId, STEP_TOKENS};
 use crate::gguf::{GgmlType, Gguf};
-use crate::gpu::{Bytes, Gpu, Slot, several_of_each_architecture};
+use crate::gpu::{Bytes, Gpu, GpuError, Slot, several_of_each_architecture};
 use crate::pass::length::Lengths;
 use crate::sequence::fixture::only;
 use crate::timings::count;
@@ -17,9 +18,9 @@ use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::cell::Cell;
 use std::collections::BTreeSet;
-use std::iter;
 use std::sync::Arc;
 use std::time::Duration;
+use std::{fs, iter};
 
 /// The width of the layers' tokens.
 const DIM: usize = 256;
@@ -586,4 +587,110 @@ fn experts_of_any_layer_make_way_for_those_of_any_other() {
             }
         }
     }
+}
+
+/// The layers of as many networks as memory needs to read one's experts from disk, on `gpu`, or on the
+/// host without one, each expert where `seat` says.
+fn laid_by(
+    files: &[&'static Gguf],
+    gpu: Option<&'static Gpu>,
+    seat: impl Fn(Owner) -> Seat,
+) -> (Arc<Places<'static>>, Vec<Moe<'static>>) {
+    let places = Places::new(gpu, Settings::default()).unwrap();
+    let join = |(row, file): (usize, &&'static Gguf)| {
+        let mut layer = layer_in(file, 2, 0.0);
+        places.join(file, row, &mut layer);
+        read_dense(&mut layer, gpu);
+        layer
+    };
+    let layers = files.iter().enumerate().map(join).collect();
+    places.lay(files[0], seat);
+    (places, layers)
+}
+
+/// Half of each layer's experts on disk, the rest in memory.
+fn half_on_disk((_, ExpertId(id)): Owner) -> Seat {
+    if id % 2 == 0 { DISK } else { MEMORY }
+}
+
+/// Experts on disk give the outputs of experts in memory, on the host alone and beside a GPU, for one
+/// token and for many; those picked are in memory then, and as many others on disk.
+#[test]
+fn experts_on_disk_run_as_those_in_memory() {
+    let files: Vec<&Gguf> = (0..8).map(|seed| layer(900 + seed)).collect();
+    let gpus = iter::once(None).chain(cards().map(|[gpu, _]| Some(gpu)));
+    for gpu in gpus {
+        let (memory, expected) = laid_by(&files, gpu, |_| MEMORY);
+        let (disk, layers) = laid_by(&files, gpu, half_on_disk);
+        let mut rng = StdRng::seed_from_u64(17);
+        let there = disk.on_disk();
+        assert_eq!(there.len(), files.len() * EXPERTS / 2);
+        for count in [1, 1, 3, 40] {
+            for row in 0..files.len() {
+                let x = tokens(count, &mut rng);
+                let _ = disk.take_picks();
+                let got = run(&disk, row, &layers[row], &x);
+                let want = run(&memory, row, &expected[row], &x);
+                assert_near(
+                    &got,
+                    &want,
+                    &format!("{count} tokens, GPU {}", gpu.is_some()),
+                );
+                let on_disk = disk.on_disk();
+                assert_eq!(on_disk.len(), there.len());
+                let picks = disk.take_picks();
+                let picked = |&(row, id): &Owner| picks[row][id.0] != Picks(0);
+                assert!(!on_disk.iter().any(picked), "{count} tokens");
+            }
+        }
+        assert_ne!(disk.on_disk(), there);
+    }
+}
+
+/// A model within a limit leaves its coldest experts on disk, and runs long passes, whose experts are
+/// copied to the GPU, as one that memory holds whole.
+#[test]
+fn long_passes_run_experts_on_disk() {
+    let files: Vec<&Gguf> = (0..8).map(|seed| layer(920 + seed)).collect();
+    let expert: usize = (layer_in(files[0], 2, 0.0).routed.sizes(ExpertId(0)).iter())
+        .map(|size| size.0)
+        .sum();
+    for [gpu, _] in cards() {
+        let settings = |most| Settings {
+            card: room(files[0], 6),
+            most,
+            ..Settings::default()
+        };
+        let (whole, expected) = together(&files, &[gpu], settings(None), LONG);
+        let limit = Some(Bytes(40 * expert));
+        let (within, layers) = together(&files, &[gpu], settings(limit), LONG);
+        assert_eq!(whole.on_disk(), []);
+        assert!(within.on_disk().len() >= files.len() * EXPERTS - 46);
+        let mut rng = StdRng::seed_from_u64(18);
+        for row in 0..files.len() {
+            let x = tokens(LONG, &mut rng);
+            let got = run(&within, row, &layers[row], &x);
+            let want = run(&whole, row, &expected[row], &x);
+            assert_near(&got, &want, &format!("layer {row}"));
+        }
+    }
+}
+
+/// An expert whose file ends early fails its pass, and the next passes run.
+#[test]
+fn a_failed_read_fails_its_pass_alone() {
+    let files: Vec<&Gguf> = (0..8).map(|seed| layer(940 + seed)).collect();
+    let (places, layers) = laid_by(&files, None, half_on_disk);
+    let mut rng = StdRng::seed_from_u64(19);
+    let x = tokens(40, &mut rng);
+    let cut = files[0].paths().next().unwrap();
+    let cut = fs::OpenOptions::new().write(true).open(cut).unwrap();
+    cut.set_len(0).unwrap();
+    let mut held = places.pass(None, 0..1, 40, None).unwrap();
+    let failed = held.apply(&layers[0], &x, &mut vec![0.0; x.len()]);
+    assert!(matches!(failed, Err(GpuError::Disk(_))), "{failed:?}");
+    drop(held);
+    let (memory, expected) = laid_by(&files[3..4], None, |_| MEMORY);
+    let got = run(&places, 3, &layers[3], &x);
+    assert_eq!(got, run(&memory, 0, &expected[0], &x));
 }

@@ -43,7 +43,7 @@ pub(super) struct Ahead<'a> {
     queued: Vec<Copying>,
 }
 
-/// The hottest experts of a layer that no card runs, to copy ahead of it.
+/// The hottest experts of a layer that memory holds and no card runs, to copy ahead of it.
 pub(super) struct Hottest<'s, 'a> {
     pub(super) layer: Next<'a>,
     pub(super) cards: &'s [Card<'a>],
@@ -60,7 +60,9 @@ impl<'a> Hottest<'_, 'a> {
     /// [`GpuError::Driver`] when the GPU cannot hold them.
     pub(super) fn laid(self, gpu: &Gpu, memory: &mut CopyMemory) -> Result<Ahead<'a>, GpuError> {
         let Next { row, routed } = &self.layer;
-        let off = |&id: &ExpertId| !self.cards.iter().any(|card| card.runs((*row, id)));
+        let off = |&id: &ExpertId| {
+            routed.space(id).is_some() && !self.cards.iter().any(|card| card.runs((*row, id)))
+        };
         let mut ids: Vec<ExpertId> = (0..routed.count()).map(ExpertId).filter(off).collect();
         ids.sort_by_key(|&id| Reverse(self.heats.of((*row, id))));
         if self.most.is_none() {

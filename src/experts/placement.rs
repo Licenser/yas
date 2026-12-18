@@ -1,4 +1,5 @@
-//! Where a model's routed experts go: the hottest onto the GPUs in their order, the rest in memory.
+//! Where a model's routed experts go: the hottest onto the GPUs in their order, the rest in memory, and
+//! what is too much for a limit stays on disk.
 
 #[cfg(test)]
 mod tests;
@@ -53,7 +54,7 @@ pub(super) struct Room {
     pub(super) lent: Bytes,
 }
 
-/// Where an expert lies: on a card, in memory, or in both.
+/// Where an expert lies: on a card, in memory, or in both; on disk alone if in neither.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Seat {
     pub(super) card: Option<usize>,
@@ -64,14 +65,19 @@ pub(super) struct Seat {
 /// the next to leave are copied back to memory.
 const PASSES: usize = 8;
 
+/// The layers whose experts memory has places for at least, where some stay on disk: the one that runs,
+/// those beside it, whose copies may be on their way, and one whose experts make way.
+const LAYERS: usize = 4;
+
 /// The bytes of memory for experts on the cards of `rooms` too, so that hotter ones may take their
 /// slots at once: `most`, or unless set what those that arrive in [`PASSES`] passes take on each card.
 /// It is no more than the cards hold, nor than it leaves of what is `free` beside the experts, of all
-/// `sizes`, that no card has room for.
+/// `sizes`, that no card has room for. Within a `limit` it is no more than that leaves beside them, but
+/// what a few passes need, for which others stay on disk.
 pub(super) fn making_way(
     sizes: impl IntoIterator<Item = Bytes>,
     rooms: &[Room],
-    free: Option<Bytes>,
+    (free, limit): (Option<Bytes>, Option<Bytes>),
     most: Option<Bytes>,
 ) -> Bytes {
     let (all, largest) = (sizes.into_iter()).fold((0, 0), |(all, largest), size| {
@@ -81,10 +87,14 @@ pub(super) fn making_way(
         .iter()
         .map(|room| room.bytes.0)
         .fold(0, usize::saturating_add);
-    let free = free.map(|free| Bytes(free.0.saturating_sub(all.saturating_sub(held))));
+    let beside = |of: Bytes| Bytes(of.0.saturating_sub(all.saturating_sub(held)));
     let few = Bytes(PASSES * MOST_ARRIVING * largest * rooms.len());
     let wanted = most.unwrap_or(few).min(Bytes(held.min(all)));
-    host::room(Bytes(0), free, Some(wanted))
+    let room = host::room(Bytes(0), free.map(beside), Some(wanted));
+    limit.map_or(room, |limit| {
+        let anyway = wanted.min(few).min(Bytes(limit.0 / 2));
+        room.min(beside(limit)).max(anyway)
+    })
 }
 
 /// Says so where `seats` got only the bytes `given` of the `most` that were set, and more would have
@@ -99,7 +109,8 @@ pub(super) fn tell_less(seats: &[Seat], given: Bytes, most: Option<Bytes>) {
 }
 
 /// The [`seats`] with which memory holds at most `most` bytes, `in_memory` among them, and what is left
-/// of `ram` for that: the cards' experts in memory make up for what would be too much.
+/// of `ram` for that: the coldest experts that no card holds stay on disk, as far as they may, and then
+/// the cards' experts in memory make up for what would be too much.
 pub(super) fn seats_within(
     order: &[Owner],
     sizes: impl Fn(Owner) -> [Bytes; 3],
@@ -108,19 +119,63 @@ pub(super) fn seats_within(
     ram: Bytes,
     most: Option<Bytes>,
 ) -> (Vec<Seat>, Bytes) {
-    let seated = seats(order, &sizes, rooms, in_memory, ram);
-    let (mut held, mut twice) = (in_memory.0, 0);
-    for (&expert, seat) in order.iter().zip(&seated).filter(|(_, seat)| seat.memory) {
-        let bytes: usize = sizes(expert).iter().map(|size| size.0).sum();
-        held += bytes;
-        twice += if seat.card.is_some() { bytes } else { 0 };
-    }
-    let over = most.map_or(0, |most| held.saturating_sub(most.0));
+    let seated = |ram: Bytes| {
+        let mut seats = seats(order, &sizes, rooms, in_memory, ram);
+        let over = most.map_or(0, |most| {
+            let most = most.0.saturating_sub(in_memory.0);
+            leave_on_disk(order, &sizes, &mut seats, Bytes(most)).0
+        });
+        (seats, over)
+    };
+    let (seats, over) = seated(ram);
     if over == 0 {
-        return (seated, ram);
+        return (seats, ram);
     }
+    let twice = (order.iter().zip(&seats)).filter(|(_, seat)| seat.memory && seat.card.is_some());
+    let twice: usize = twice.map(|(&expert, _)| whole(sizes(expert))).sum();
     let ram = Bytes(twice.saturating_sub(over));
-    (seats(order, sizes, rooms, in_memory, ram), ram)
+    (seated(ram).0, ram)
+}
+
+/// The bytes of an expert whose matrices are of `sizes`.
+fn whole(sizes: [Bytes; 3]) -> usize {
+    sizes.iter().map(|size| size.0).sum()
+}
+
+/// Leaves the coldest experts of `order`, of `sizes`, that no card holds on disk until those that
+/// `seats` has in memory take at most `most` bytes, but none without places in memory as large as its
+/// own for [`LAYERS`] layers; gives the bytes that are too much still.
+fn leave_on_disk(
+    order: &[Owner],
+    sizes: impl Fn(Owner) -> [Bytes; 3],
+    seats: &mut [Seat],
+    most: Bytes,
+) -> Bytes {
+    let mut layers: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut places: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut held = 0;
+    for (&expert, seat) in order.iter().zip(&*seats) {
+        *layers.entry(expert.0).or_default() += 1;
+        if seat.memory {
+            *places.entry(whole(sizes(expert))).or_default() += 1;
+            held += whole(sizes(expert));
+        }
+    }
+    let least = LAYERS * layers.into_values().max().unwrap_or(0);
+    for (&expert, seat) in order.iter().zip(seats).rev() {
+        if held <= most.0 {
+            break;
+        }
+        let size = whole(sizes(expert));
+        if seat.card.is_none()
+            && places.range(size..).map(|(_, count)| count).sum::<usize>() > least
+        {
+            seat.memory = false;
+            *places.entry(size).or_default() -= 1;
+            held -= size;
+        }
+    }
+    Bytes(held.saturating_sub(most.0))
 }
 
 /// The seats of the experts of `order`, the hottest first, whose matrices are of `sizes`: each on the

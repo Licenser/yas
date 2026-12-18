@@ -179,7 +179,7 @@ impl<'a> Moe<'a> {
         &self,
         gpu: &Gpu,
         picking: Picking<'a>,
-        spread: &Spread<'_, 'a>,
+        mut spread: Spread<'_, 'a>,
     ) -> Result<(Buffer<f32>, Known<'a>), GpuError> {
         let Picking {
             mut products,
@@ -202,6 +202,7 @@ impl<'a> Moe<'a> {
         let routes: Vec<Vec<Choice>> = chosen.chunks_exact(used).map(<[_]>::to_vec).collect();
         let picks = self.counted(&routes);
         let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
+        spread.bring(&groups)?;
         let lacks = |id: ExpertId| spread.here(id).is_none();
         let elsewhere: Vec<&[Pick]> = groups
             .iter()
@@ -216,7 +217,7 @@ impl<'a> Moe<'a> {
                 rows,
                 |token| token,
                 &mut sums,
-                spread,
+                &spread,
                 || Ok(()),
             )?;
             let sums = gpu.upload_filled(sums.len(), |to| to.copy_from_slice(&sums))?;

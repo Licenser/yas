@@ -1,4 +1,4 @@
-use super::{PASSES, Room, Seat, locked_per_table_byte, making_way, seats, seats_within};
+use super::{LAYERS, PASSES, Room, Seat, locked_per_table_byte, making_way, seats, seats_within};
 use crate::experts::limits::MOST_ARRIVING;
 use crate::experts::{ExpertId, Owner};
 use crate::gpu::{Bytes, Slot};
@@ -114,7 +114,7 @@ fn the_coldest_of_each_card_are_in_memory_too() {
 proptest! {
     /// Experts that make way take what was set or what a few passes need on each card, no more than
     /// there are on the cards, and no more than they leave free beside those that no card has room
-    /// for.
+    /// for; within a limit what it leaves beside those, but what a few passes need and half of it holds.
     #[test]
     fn experts_that_make_way_leave_as_much_free(
         sizes in vec(1_usize..1 << 30, 1..40),
@@ -129,9 +129,11 @@ proptest! {
             .collect();
         let given = |free| making_way(sizes.iter().copied().map(Bytes), &cards, free, most.map(Bytes)).0;
         let wanted = most.unwrap_or(few).min(held).min(all);
-        prop_assert_eq!(given(None), wanted);
+        prop_assert_eq!(given((None, None)), wanted);
         let left = free.saturating_sub(all.saturating_sub(held));
-        prop_assert_eq!(given(Some(Bytes(free))), wanted.min(left / 2));
+        prop_assert_eq!(given((Some(Bytes(free)), None)), wanted.min(left / 2));
+        let within = given((None, Some(Bytes(free))));
+        prop_assert_eq!(within, wanted.min(left.max(few.min(free / 2))));
     }
 }
 
@@ -161,6 +163,43 @@ proptest! {
         prop_assert!(holds(&seats) <= most.max(alone));
         if holds(&asked) <= most {
             prop_assert_eq!((seats, given), (asked, Bytes::mib(ram)));
+        }
+    }
+}
+
+proptest! {
+    /// Of several layers' experts the coldest that no card holds stay on disk until memory holds no
+    /// more than it may, or every one left has no more places as large as its own than a few layers
+    /// fill; of experts alike in size none on disk is hotter than one that memory alone holds.
+    #[test]
+    fn the_coldest_stay_on_disk(
+        layers in vec(1_usize..4, 1..14),
+        each in 1_usize..5,
+        rooms in vec(0_usize..40, 0..3),
+        ram in 0_usize..30,
+        most in 0_usize..200,
+    ) {
+        let order: Vec<Owner> = (0..each)
+            .flat_map(|id| (0..layers.len()).map(move |row| (row, ExpertId(id))))
+            .collect();
+        let rooms: Vec<Room> = (rooms.iter())
+            .map(|&room| Room { bytes: Bytes::mib(room), lent: Bytes(0) })
+            .collect();
+        let sizes = |(row, _): Owner| mib(layers[row]);
+        let ram = Bytes::mib(ram);
+        let (seats, _) = seats_within(&order, sizes, &rooms, Bytes(0), ram, Some(Bytes::mib(most)));
+        let size = |i: usize| layers[order[i].0];
+        let all = 0..order.len();
+        let places = |least: usize| all.clone().filter(|&i| seats[i].memory && size(i) >= least).count();
+        let alone = |i: &usize| seats[*i] == Seat { card: None, memory: true };
+        let on_disk: Vec<usize> = all.clone().filter(|&i| seats[i] == Seat::default()).collect();
+        let held: usize = all.clone().filter(|&i| seats[i].memory).map(|i| 3 * size(i)).sum();
+        if held > most {
+            prop_assert!(all.clone().filter(alone).all(|i| places(size(i)) <= LAYERS * each));
+        }
+        for i in on_disk {
+            prop_assert!(places(size(i)) >= LAYERS * each);
+            prop_assert!(all.clone().filter(alone).all(|j| size(j) != size(i) || j < i));
         }
     }
 }

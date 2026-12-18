@@ -22,6 +22,15 @@ impl<'a> Places<'a> {
         })
     }
 
+    /// The experts that lie on disk alone.
+    pub(crate) fn on_disk(&self) -> Vec<Owner> {
+        let state = self.state();
+        let alone = |&(row, id): &Owner| {
+            state.card_with((row, id)).is_none() && state.layer(row).routed.space(id).is_none()
+        };
+        state.experts().filter(alone).collect()
+    }
+
     /// Runs `text` until the experts it picks are the hottest and none of them lies for good in a
     /// place after that of a colder one; gives where every expert lies.
     pub(crate) fn follow(&self, text: impl Fn()) -> Vec<Vec<PlaceId>> {
