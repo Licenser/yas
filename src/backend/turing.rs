@@ -91,10 +91,10 @@ impl Backend for Turing {
                 Grouped::Tiles,
                 row_and_tiles!(matrix, MXFP4)
             ),
-            WeightType::IQ3_XXS => few_bit!(matrix, IQ3_XXS, Grouped::Tiles, TILES),
-            WeightType::IQ1_S => few_bit!(matrix, IQ1_S, Grouped::Tiles, TILES),
+            WeightType::IQ3_XXS => few_bit!(matrix, IQ3_XXS, whole!(IQ3_XXS), TILES),
+            WeightType::IQ1_S => few_bit!(matrix, IQ1_S, whole!(IQ1_S), TILES),
             WeightType::IQ3_S => few_bit!(matrix, IQ3_S, Grouped::Tiles, TILES),
-            WeightType::IQ2_S => few_bit!(matrix, IQ2_S, Grouped::Tiles, TILES),
+            WeightType::IQ2_S => few_bit!(matrix, IQ2_S, whole!(IQ2_S), TILES),
             WeightType::IQ4_NL => levels!(
                 matrix,
                 IQ4_NL,

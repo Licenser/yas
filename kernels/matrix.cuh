@@ -2621,8 +2621,8 @@ __device__ __forceinline__ void half_gemm_block(const __half* w, const __half* x
         half_gemm_block<Arch>(w, x, out, rows, cols, tokens);                                                    \
     }
 
-// Int8 products of whole IQ blocks on the tensor cores: a row's sums of each 32 columns stay in int32 with the
-// sub-blocks' integer scales, take the token's scale once in float, and the block's scale once a stage.
+// Int8 products of whole IQ blocks on the tensor cores. A row's sums of 32 columns stay in int32 with the sub-blocks'
+// scales and take the block's once a stage, or with `TILE_SUMS` join in float a scale at a time, as in the int8 tiles.
 
 // Rows and tokens of a block of the whole-block kernels, and the columns of a stage.
 constexpr int WHOLE_ROWS = 128, WHOLE_TOKENS = 64, WHOLE_COLS = 128;
@@ -2695,7 +2695,7 @@ __device__ __forceinline__ void iq2_xxs_group(const uint8_t* q, int t, const uin
 struct Iq2XxsWhole {
     static constexpr int BYTES = 66, SEGMENTS = 5, ENTRIES = 256, SIGNS = 128;
     // One scale to 32 columns.
-    static constexpr bool HALVES = false;
+    static constexpr bool HALVES = false, TILE_SUMS = false;
     __device__ static void fill(uint32_t* codes, uint32_t* signs) {
         iq2_codes<ENTRIES>(iq2xxs_grid, codes);
         iq2_signs(signs);
@@ -2714,7 +2714,7 @@ struct Iq2XxsWhole {
 struct Iq2XsWhole {
     static constexpr int BYTES = 74, SEGMENTS = 6, ENTRIES = 512, SIGNS = 128;
     // A scale to each 16 columns.
-    static constexpr bool HALVES = true;
+    static constexpr bool HALVES = true, TILE_SUMS = false;
     __device__ static void fill(uint32_t* codes, uint32_t* signs) {
         iq2_codes<ENTRIES>(iq2xs_grid, codes);
         iq2_signs(signs);
@@ -2738,7 +2738,7 @@ struct Iq2XsWhole {
 struct Iq1MWhole {
     static constexpr int BYTES = 56, SEGMENTS = 4, ENTRIES = 2048, SIGNS = 0;
     // A scale to each 16 columns.
-    static constexpr bool HALVES = true;
+    static constexpr bool HALVES = true, TILE_SUMS = false;
     // Codes of the grid's values -1, 0 and 1 as 0, 1 and 2.
     __device__ static void fill(uint32_t* codes, uint32_t*) {
         for (int i = threadIdx.x; i < ENTRIES; i += blockDim.x) {
@@ -2777,6 +2777,114 @@ struct Iq1MWhole {
         return __half2float(__ushort_as_half(static_cast<uint16_t>(bits))) * 0.125f;
     }
 };
+
+struct Iq1SWhole {
+    static constexpr int BYTES = 50, SEGMENTS = 4, ENTRIES = Iq1MWhole::ENTRIES, SIGNS = 0;
+    static constexpr bool HALVES = false, TILE_SUMS = true;
+    __device__ static void fill(uint32_t* codes, uint32_t* signs) { Iq1MWhole::fill(codes, signs); }
+    // Levels 8 g ± 1, each group's sign, scale and its indices' top bits in its word of `qh`.
+    __device__ static float stage(const uint8_t* block, int h, int t, const uint16_t* codes, const uint16_t*,
+                                  uint32_t (&low)[4], uint32_t (&high)[4], int (&s_low)[4], int (&s_high)[4]) {
+        const uint16_t* words = reinterpret_cast<const uint16_t*>(block);
+        const int odd = t / 2;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t first = words[1 + 8 * h + 2 * j], second = words[2 + 8 * h + 2 * j];
+            const uint32_t qh = words[17 + 4 * h + j], high_bits = qh >> (3 * odd);
+            const uint32_t i_low = ((first >> (8 * odd)) & 0xFF) | ((high_bits & 7) << 8);
+            const uint32_t i_high = ((second >> (8 * odd)) & 0xFF) | (((high_bits >> 6) & 7) << 8);
+            const uint32_t levels = qh & 0x8000 ? IQ1_NEGATIVE : IQ1_POSITIVE;
+            low[j] = __byte_perm(levels, 0, codes[2 * i_low]);
+            high[j] = __byte_perm(levels, 0, codes[2 * i_high]);
+            s_low[j] = s_high[j] = 2 * static_cast<int>((qh >> 12) & 7) + 1;
+        }
+        return __half2float(__ushort_as_half(words[0])) * 0.125f;
+    }
+};
+
+struct Iq2SWhole {
+    static constexpr int BYTES = 82, SEGMENTS = 6, ENTRIES = 1024, SIGNS = 0;
+    static constexpr bool HALVES = true, TILE_SUMS = true;
+    __device__ static void fill(uint32_t* codes, uint32_t*) { iq2_codes<ENTRIES>(iq2s_grid, codes); }
+    // Four levels of the entry `index`, whose values' signs lie from bit `at` of `signs` on.
+    __device__ __forceinline__ static uint32_t levels(const uint16_t* codes, uint32_t index, uint32_t signs, int at) {
+        const uint32_t four = (signs >> at) & 0xF, pairs = (four | four << 6) & 0x0303;
+        // A bit to each value's nibble at bit 2, as `iq2_signs` has them.
+        const uint32_t negated = ((pairs | pairs << 3) & 0x1111) << 2;
+        return __byte_perm(IQ2_POSITIVE, IQ2_NEGATIVE, codes[2 * index] | negated);
+    }
+    __device__ static float stage(const uint8_t* block, int h, int t, const uint16_t* codes, const uint16_t*,
+                                  uint32_t (&low)[4], uint32_t (&high)[4], int (&s_low)[4], int (&s_high)[4]) {
+        const uint16_t* words = reinterpret_cast<const uint16_t*>(block);
+        const uint16_t *indices = words + 1 + 8 * h, *signs = words + 17 + 8 * h;
+        const uint32_t tops = word_at(block + 66 + 4 * h), scales = word_at(block + 74 + 4 * h);
+        const int odd = t / 2, at = 8 * odd + 4 * (t % 2);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t top = tops >> (8 * j + 2 * odd);
+            const uint32_t i_low = ((indices[2 * j] >> (8 * odd)) & 0xFF) | (top & 3) << 8;
+            const uint32_t i_high = ((indices[2 * j + 1] >> (8 * odd)) & 0xFF) | ((top >> 4) & 3) << 8;
+            low[j] = levels(codes, i_low, signs[2 * j], at);
+            high[j] = levels(codes, i_high, signs[2 * j + 1], at);
+            s_low[j] = 2 * static_cast<int>((scales >> (8 * j)) & 15) + 1;
+            s_high[j] = 2 * static_cast<int>((scales >> (8 * j + 4)) & 15) + 1;
+        }
+        return __half2float(__ushort_as_half(words[0])) * 0.125f;
+    }
+};
+
+struct Iq3XxsWhole {
+    // An entry holds four magnitudes as they are.
+    static constexpr int BYTES = 98, SEGMENTS = 7, ENTRIES = 256, SIGNS = 0;
+    static constexpr bool HALVES = false, TILE_SUMS = true;
+    __device__ static void fill(uint32_t* grid, uint32_t*) {
+        for (int i = threadIdx.x; i < ENTRIES; i += blockDim.x) {
+            grid[i] = iq3xxs_grid[i];
+        }
+    }
+    __device__ static float stage(const uint8_t* block, int h, int t, const uint16_t* codes, const uint16_t*,
+                                  uint32_t (&low)[4], uint32_t (&high)[4], int (&s_low)[4], int (&s_high)[4]) {
+        const uint32_t* grid = reinterpret_cast<const uint32_t*>(codes - t % 2);
+        const uint16_t* words = reinterpret_cast<const uint16_t*>(block);
+        const int odd = t / 2, byte = 8 * (t % 2), nibble = 4 * (t % 2);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t first = words[1 + 16 * h + 4 * j + odd], second = words[3 + 16 * h + 4 * j + odd];
+            const uint32_t bits = word_at(block + 66 + 16 * h + 4 * j), signs = bits >> (7 * odd);
+            low[j] = signed_bytes(grid[(first >> byte) & 0xFF], (with_parity(signs & 127) >> nibble) & 0xF);
+            high[j] = signed_bytes(grid[(second >> byte) & 0xFF], (with_parity((signs >> 14) & 127) >> nibble) & 0xF);
+            s_low[j] = s_high[j] = 2 * static_cast<int>(bits >> 28) + 1;
+        }
+        return __half2float(__ushort_as_half(words[0])) * 0.25f;
+    }
+};
+
+// Adds the products of fragments `a` of two rows and `b` of 8 tokens in group `j` of 32 columns as the int8 tiles do: a
+// scale's at a time, `HALVES` of the group or all of it, the rows' scales in `low` and `high` and the tokens' in `dx`.
+template <Architecture Arch, bool HALVES>
+__device__ __forceinline__ void add_as_tiles(float (&acc)[4], const uint32_t (&a)[4], const uint32_t* b,
+                                             const float4 (&dx)[2], int j, const float (&low)[2],
+                                             const float (&high)[2]) {
+    int c[4], c_high[4];
+    if constexpr (HALVES) {
+        const uint32_t a_low[4] = {a[0], a[1], 0, 0}, a_high[4] = {a[2], a[3], 0, 0};
+        const uint32_t b_low[2] = {b[0], 0}, b_high[2] = {b[1], 0};
+        Arch::mma_k16(c, a_low, b_low);
+        Arch::mma_k16(c_high, a_high, b_high);
+    } else {
+        const uint32_t b_both[2] = {b[0], b[1]};
+        Arch::mma_k32(c, a, b_both);
+    }
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        const float4 d4 = dx[e % 2];
+        const float d = j == 0 ? d4.x : j == 1 ? d4.y : j == 2 ? d4.z : d4.w;
+        acc[e] = fmaf(static_cast<float>(c[e]) * d, low[e / 2], acc[e]);
+        if constexpr (HALVES) {
+            acc[e] = fmaf(static_cast<float>(c_high[e]) * d, high[e / 2], acc[e]);
+        }
+    }
+}
 
 // Block (`WHOLE_ROWS` rows, `WHOLE_TOKENS` tokens) of 8 warps, a warp to 16 rows and every token, two blocks to a
 // multiprocessor: the products of the rows with the tokens' int8 rows in `x`, rows `x_rows` names when given. Each
@@ -2874,6 +2982,8 @@ __device__ __forceinline__ void whole_products(const uint8_t* w, const uint8_t* 
         // Fragments of rows g and g + 8 of the warp's: a[j] = {low g, low g + 8, high g, high g + 8} of group j.
         uint32_t a[4][4];
         int s_low[4][2], s_high[4][2];
+        // The same times the block's, for `TILE_SUMS`.
+        float d_low[4][2], d_high[4][2];
         float scale[2];
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
@@ -2887,10 +2997,15 @@ __device__ __forceinline__ void whole_products(const uint8_t* w, const uint8_t* 
             for (int j = 0; j < 4; ++j) {
                 a[j][r] = low[j];
                 a[j][2 + r] = high[j];
-                s_low[j][r] = s_l[j];
-                s_high[j][r] = s_h[j];
-                // Held in registers: recomputing them for each tile of tokens costs more than they take.
-                asm("" : "+r"(s_low[j][r]), "+r"(s_high[j][r]));
+                if constexpr (Whole::TILE_SUMS) {
+                    d_low[j][r] = scale[r] * static_cast<float>(s_l[j]);
+                    d_high[j][r] = scale[r] * static_cast<float>(s_h[j]);
+                } else {
+                    s_low[j][r] = s_l[j];
+                    s_high[j][r] = s_h[j];
+                    // Held in registers: recomputing them for each tile of tokens costs more than they take.
+                    asm("" : "+r"(s_low[j][r]), "+r"(s_high[j][r]));
+                }
             }
         }
 #pragma unroll
@@ -2914,40 +3029,46 @@ __device__ __forceinline__ void whole_products(const uint8_t* w, const uint8_t* 
                 Arch::ldmatrix_x4(b, tokens + 16 * p * 128 + b_at[j]);
 #pragma unroll
                 for (int q = 0; q < 2; ++q) {
-                    int levels[4];
-                    if constexpr (Whole::HALVES) {
-                        const uint32_t low[4] = {a[j][0], a[j][1], 0, 0}, high[4] = {a[j][2], a[j][3], 0, 0};
-                        const uint32_t b_low[2] = {b[2 * q], 0}, b_high[2] = {b[2 * q + 1], 0};
-                        int c[4], d[4];
-                        Arch::mma_k16(c, low, b_low);
-                        Arch::mma_k16(d, high, b_high);
-#pragma unroll
-                        for (int e = 0; e < 4; ++e) {
-                            levels[e] = c[e] * s_low[j][e / 2] + d[e] * s_high[j][e / 2];
-                        }
+                    if constexpr (Whole::TILE_SUMS) {
+                        add_as_tiles<Arch, Whole::HALVES>(acc[2 * p + q], a[j], b + 2 * q, dx[q], j, d_low[j], d_high[j]);
                     } else {
-                        const uint32_t b_both[2] = {b[2 * q], b[2 * q + 1]};
-                        int c[4];
-                        Arch::mma_k32(c, a[j], b_both);
+                        int levels[4];
+                        if constexpr (Whole::HALVES) {
+                            const uint32_t low[4] = {a[j][0], a[j][1], 0, 0}, high[4] = {a[j][2], a[j][3], 0, 0};
+                            const uint32_t b_low[2] = {b[2 * q], 0}, b_high[2] = {b[2 * q + 1], 0};
+                            int c[4], d[4];
+                            Arch::mma_k16(c, low, b_low);
+                            Arch::mma_k16(d, high, b_high);
+#pragma unroll
+                            for (int e = 0; e < 4; ++e) {
+                                levels[e] = c[e] * s_low[j][e / 2] + d[e] * s_high[j][e / 2];
+                            }
+                        } else {
+                            const uint32_t b_both[2] = {b[2 * q], b[2 * q + 1]};
+                            int c[4];
+                            Arch::mma_k32(c, a[j], b_both);
+#pragma unroll
+                            for (int e = 0; e < 4; ++e) {
+                                levels[e] = c[e] * s_low[j][e / 2];
+                            }
+                        }
 #pragma unroll
                         for (int e = 0; e < 4; ++e) {
-                            levels[e] = c[e] * s_low[j][e / 2];
+                            const float4 d4 = dx[q][e % 2];
+                            const float d = j == 0 ? d4.x : j == 1 ? d4.y : j == 2 ? d4.z : d4.w;
+                            const float sum = static_cast<float>(levels[e]);
+                            sums[q][e] = j == 0 ? sum * d : fmaf(sum, d, sums[q][e]);
                         }
-                    }
-#pragma unroll
-                    for (int e = 0; e < 4; ++e) {
-                        const float4 d4 = dx[q][e % 2];
-                        const float d = j == 0 ? d4.x : j == 1 ? d4.y : j == 2 ? d4.z : d4.w;
-                        const float sum = static_cast<float>(levels[e]);
-                        sums[q][e] = j == 0 ? sum * d : fmaf(sum, d, sums[q][e]);
                     }
                 }
             }
+            if constexpr (!Whole::TILE_SUMS) {
 #pragma unroll
-            for (int q = 0; q < 2; ++q) {
+                for (int q = 0; q < 2; ++q) {
 #pragma unroll
-                for (int e = 0; e < 4; ++e) {
-                    acc[2 * p + q][e] = fmaf(sums[q][e], scale[e / 2], acc[2 * p + q][e]);
+                    for (int e = 0; e < 4; ++e) {
+                        acc[2 * p + q][e] = fmaf(sums[q][e], scale[e / 2], acc[2 * p + q][e]);
+                    }
                 }
             }
         }

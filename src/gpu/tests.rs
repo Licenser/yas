@@ -4,7 +4,7 @@ use super::{
     TokenRows, Tokens, architecture, each_architecture, gpu_of, in_turn, int8_row_bytes,
     monotonic_ns, own_with_stand_ins,
 };
-use crate::backend::{Grouped, Levels, Many};
+use crate::backend::{Grouped, Many};
 use crate::deepseek41::fixture::Reference;
 use crate::gguf::GgmlType;
 use crate::matrix::{Matrix, Region};
@@ -807,15 +807,29 @@ fn grouped_products_of_listed_rows_are_those_of_the_rows_gathered() {
 
 /// Grouped int8 products of the IQ types give the decoded rows' dot products with the tokens a list
 /// names, rounded to int8, within f32 rounding: in tiles of tokens part full, spans of several
-/// tiles, rows past a block's 128, and `IQ2_XXS` rows only 2-byte aligned.
+/// tiles, rows past a block's 128, and rows only 2-byte aligned.
 #[test]
 fn grouped_iq_products_are_the_decoded_dot_products() {
     for gpu in in_turn() {
         let mut rng = StdRng::seed_from_u64(14);
         // Three blocks a row leave IQ2_XXS rows of 198 bytes.
         let (rows, cols, tokens) = (130, 768, 60);
-        let kinds = [GgmlType::IQ2_XXS, GgmlType::IQ2_XS, GgmlType::IQ1_M];
-        let spans = [(0, 33), (33, 20), (53, 129)];
+        let kinds = [
+            GgmlType::IQ2_XXS,
+            GgmlType::IQ2_XS,
+            GgmlType::IQ1_M,
+            GgmlType::IQ3_XXS,
+            GgmlType::IQ1_S,
+            GgmlType::IQ2_S,
+        ];
+        let spans = [
+            (0, 33),
+            (33, 20),
+            (53, 129),
+            (182, 129),
+            (311, 33),
+            (344, 20),
+        ];
         let bytes: Vec<Vec<u8>> = (kinds.iter())
             .map(|&kind| drawn(kind, rows, cols, &mut rng))
             .collect();
@@ -824,7 +838,7 @@ fn grouped_iq_products_are_the_decoded_dot_products() {
             .collect();
         let on: Vec<GpuMatrix> = matrices.iter().map(|m| gpu.matrix(m).unwrap()).collect();
         let on: Vec<&GpuMatrix> = on.iter().collect();
-        let listed: Vec<u32> = (0..182)
+        let listed: Vec<u32> = (0..364)
             .map(|i| u32::try_from(i * 37 % tokens).unwrap())
             .collect();
         let x: Vec<f32> = (0..tokens * cols)
@@ -1159,11 +1173,14 @@ fn many_tokens_of_float_matrices_are_the_decoded_dot_products() {
     }
 }
 
+/// The types whose whole blocks add in an order of their own; the others' add as the int8 tiles do.
+const OWN_SUMS: [GgmlType; 3] = [GgmlType::IQ2_XXS, GgmlType::IQ2_XS, GgmlType::IQ1_M];
+
 /// Matrices of several types multiplied together on `gpu` each give the products they give alone, or the
-/// decoded rows' dot products for the types multiplied a whole block at a time, for spans of one
-/// token, none, more than a narrow tile and more than a wide one.
+/// decoded rows' dot products for the types whose whole blocks add in an order of their own, for spans
+/// of one token, none, more than a narrow tile and more than a wide one.
 fn grouped_products_are_each_matrixs_own(gpu: &Gpu, rng: &mut StdRng) {
-    let (rows, cols) = (130, 256);
+    let (rows, cols) = (130, 768);
     let kinds = [
         GgmlType::IQ2_XXS,
         GgmlType::IQ1_M,
@@ -1237,11 +1254,8 @@ fn grouped_products_are_each_matrixs_own(gpu: &Gpu, rng: &mut StdRng) {
     for (matrix, &(first, count)) in matrices.iter().zip(&spans) {
         let span = &x[first * cols..(first + count) * cols];
         let levels = gpu.levels_of(matrix.kind());
-        if let Some(Levels {
-            grouped: Grouped::Whole { .. },
-            ..
-        }) = levels
-        {
+        let whole = levels.is_some_and(|of| matches!(of.grouped, Grouped::Whole { .. }));
+        if whole && OWN_SUMS.contains(&matrix.kind().ggml()) {
             let got = &got[first * rows..(first + count) * rows];
             let off = off_from_decoded(gpu, matrix, span, got);
             assert!(
