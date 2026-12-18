@@ -1,0 +1,124 @@
+//! The OpenCL C kernels, with warps of 32: Intel's subgroups of 32, or NVIDIA's warps through PTX.
+//! `OpenCl` takes the portable forms; `Xe2` the same sources built for Xe2, whose tiles of int8
+//! products run on its matrix engine.
+
+use super::{
+    AttendWide, Backend, Common, DeepSeek, Delta, DeltaMany, Few, Grouped, Index, IndexWide, Many,
+    Product, Qwen4, Rows, floats, levels,
+};
+use crate::quant::WeightType;
+
+/// The backend of the OpenCL sources of the variant `$variant`, its groups `$GROUPS`.
+macro_rules! opencl_backend {
+    ($(#[$about:meta])* $name:ident, $variant:ident, $groups:ident) => {
+        $(#[$about])*
+        pub(crate) struct $name;
+
+        impl Backend for $name {
+            fn product(&self, kind: WeightType) -> Product {
+                use crate::kernels::$variant::matrix;
+                let apart = |product: Product| product;
+                match kind {
+                    WeightType::F32 => floats!(matrix, F32),
+                    WeightType::F16 => floats!(matrix, F16),
+                    WeightType::BF16 => floats!(matrix, BF16),
+                    WeightType::IQ2_XXS => {
+                        apart(levels!(matrix, IQ2_XXS, Many::Tiles, Grouped::Tiles, Few::Apart))
+                    }
+                    WeightType::IQ2_XS => {
+                        apart(levels!(matrix, IQ2_XS, Many::Tiles, Grouped::Tiles, Few::Apart))
+                    }
+                    WeightType::IQ1_M => {
+                        apart(levels!(matrix, IQ1_M, Many::Tiles, Grouped::Tiles, Few::Apart))
+                    }
+                    WeightType::Q2_K => {
+                        apart(levels!(matrix, Q2_K, Many::Tiles, Grouped::Tiles, Few::Apart))
+                    }
+                    WeightType::Q3_K => {
+                        apart(levels!(matrix, Q3_K, Many::Tiles, Grouped::Tiles, Few::Apart))
+                    }
+                    WeightType::Q4_K => {
+                        apart(levels!(matrix, Q4_K, Many::Tiles, Grouped::Tiles, Few::Apart))
+                    }
+                    WeightType::Q5_K => {
+                        apart(levels!(matrix, Q5_K, Many::Tiles, Grouped::Tiles, Few::Apart))
+                    }
+                    WeightType::Q6_K => {
+                        apart(levels!(matrix, Q6_K, Many::Tiles, Grouped::Tiles, Few::Apart))
+                    }
+                    WeightType::Q8_0 => {
+                        apart(levels!(matrix, Q8_0, Many::Tiles, Grouped::Tiles, Few::Apart))
+                    }
+                    WeightType::MXFP4 => {
+                        apart(levels!(matrix, MXFP4, Many::Tiles, Grouped::Tiles, Few::Apart))
+                    }
+                    WeightType::IQ3_XXS => {
+                        apart(levels!(matrix, IQ3_XXS, Many::Tiles, Grouped::Tiles, Few::Apart))
+                    }
+                    WeightType::IQ1_S => {
+                        apart(levels!(matrix, IQ1_S, Many::Tiles, Grouped::Tiles, Few::Apart))
+                    }
+                    WeightType::IQ3_S => {
+                        apart(levels!(matrix, IQ3_S, Many::Tiles, Grouped::Tiles, Few::Apart))
+                    }
+                    WeightType::IQ2_S => {
+                        apart(levels!(matrix, IQ2_S, Many::Tiles, Grouped::Tiles, Few::Apart))
+                    }
+                    WeightType::IQ4_NL => {
+                        apart(levels!(matrix, IQ4_NL, Many::Tiles, Grouped::Tiles, Few::Apart))
+                    }
+                }
+            }
+
+            fn common(&self) -> Common {
+                Common::$groups
+            }
+
+            fn kept_tokens(&self) -> usize {
+                1
+            }
+
+            fn rows(&self) -> Rows {
+                Rows::$groups
+            }
+
+            fn index(&self) -> Index {
+                Index::$groups
+            }
+
+            fn delta(&self) -> Delta {
+                Delta::$groups
+            }
+
+            fn delta_many(&self) -> DeltaMany {
+                DeltaMany::Steps
+            }
+
+            fn deepseek(&self) -> DeepSeek {
+                DeepSeek::$groups
+            }
+
+            fn attend_wide(&self) -> AttendWide {
+                AttendWide::Parts
+            }
+
+            fn index_wide(&self) -> IndexWide {
+                IndexWide::Scores
+            }
+
+            fn qwen4(&self) -> Qwen4 {
+                Qwen4::$groups
+            }
+        }
+    };
+}
+
+opencl_backend! {
+    /// OpenCL C 1.2 and later with warps of 32.
+    OpenCl, opencl, OPENCL
+}
+
+opencl_backend! {
+    /// Intel's Xe2, as its OpenCL reports its matrix engine on subgroups of 16.
+    Xe2, xe2, XE2
+}

@@ -4,11 +4,13 @@
 mod ada;
 mod ampere;
 mod blackwell;
+mod opencl;
 mod turing;
 
 pub(crate) use ada::Ada;
 pub(crate) use ampere::Ampere;
 pub(crate) use blackwell::Blackwell;
+pub(crate) use opencl::{OpenCl, Xe2};
 pub(crate) use turing::Turing;
 
 use crate::kernels::Entry;
@@ -68,6 +70,12 @@ macro_rules! group {
             };
             const TURING: Self = Self {
                 $($kernel: crate::kernels::turing::$source::[<$kernel:upper>],)+
+            };
+            const OPENCL: Self = Self {
+                $($kernel: crate::kernels::opencl::$source::[<$kernel:upper>],)+
+            };
+            const XE2: Self = Self {
+                $($kernel: crate::kernels::xe2::$source::[<$kernel:upper>],)+
             };
 
             /// The group with what `load` makes of each kernel.
