@@ -1,0 +1,287 @@
+// Kernels over rows of floats that any model runs: norms, gathers and sums of rows, and the routing
+// and activation of experts.
+
+#include "common.h"
+#include "route.h"
+
+// Block (row, part): scales the row at `x`, `n` floats, to a root mean square of one, then by its `n`
+// floats of `weight`, which the rows take `groups` parts of in turn, into the rows at `out`. Where
+// `as_host` the squares are summed wider than a float and rounded as the host does. Unless `rows`
+// is null, each `groups` rows also go there as one int8 row, `n` a multiple of 32. A block writes
+// every gridDim.y-th stretch of blockDim.x values from its part on, having summed the whole row, so
+// a row's values are the same in any number of parts; `out` may be `x` where a row is one part.
+KERNEL void norm_rows(ulong x, ulong out, __global const float* weight, int n, int groups, float eps,
+                      int as_host, __global uchar* rows) {
+    __local float partial[32];
+    __local wide wide_partial[32];
+    const size_t row = blockIdx_x;
+    __global const float* from = (__global const float*)x + row * n;
+    __global float* to = (__global float*)out;
+    __global const float* by = weight + (row % groups) * n;
+    const int first = blockIdx_y * blockDim_x + threadIdx_x;
+    float value = 0.0f, scale = 0.0f;
+    if (first < n) {
+        value = from[first];
+        scale = by[first];
+    }
+    float squares = 0.0f;
+    wide wide_squares = WIDE_ZERO;
+    for (int at = threadIdx_x; at < n; at += NORM_LOADS * blockDim_x) {
+        float ahead[NORM_LOADS];
+        for (int k = 0; k < NORM_LOADS; ++k) {
+            const int j = at + k * blockDim_x;
+            ahead[k] = j < n ? from[j] : 0.0f;
+        }
+        for (int k = 0; k < NORM_LOADS; ++k) {
+            if (at + k * blockDim_x < n) {
+                if (as_host) {
+                    wide_squares = wide_add(wide_squares, ahead[k]);
+                } else {
+                    squares = fma(ahead[k], ahead[k], squares);
+                }
+            }
+        }
+    }
+    float factor;
+    if (as_host) {
+        // A float's square is exact in the wide sum, so there the sum alone rounds.
+        factor = 1.0f / sqrt(wide_float(block_sum_wide(wide_squares, wide_partial), n) + eps);
+    } else {
+        factor = rsqrt(block_sum(squares, partial) / n + eps);
+    }
+    const int cols = groups * n;
+    __global uchar* int8_row = rows == 0 ? 0 : rows + row / groups * int8_row_bytes(cols);
+    for (int j = first; j < n; j += gridDim_y * blockDim_x) {
+        if (j > first) {
+            value = from[j];
+            scale = by[j];
+        }
+        const float scaled = fmul_rn(scale, fmul_rn(value, factor));
+        to[row * n + j] = scaled;
+        if (int8_row != 0) {
+            round_group(scaled, int8_row, cols, ((int)(row % groups) * n + j) / 32, threadIdx_x % 32);
+        }
+    }
+}
+
+// Copies the `count` rows of `from` that `rows` names, `width` words of 4 bytes each, into `to` in
+// the list's order. A thread a word.
+KERNEL void gather_rows(__global const uint* from, __global const uint* rows, __global uint* to, int count,
+                        int width) {
+    const size_t i = (size_t)blockIdx_x * blockDim_x + threadIdx_x;
+    if (i < (size_t)count * width) {
+        to[i] = from[(size_t)rows[i / width] * width + i % width];
+    }
+}
+
+// Copies each row of `from`, `width` floats, to `copies` rows of `to` one after another, `n` floats
+// in all. A thread a float of `to`.
+KERNEL void repeat_rows(__global const float* from, __global float* to, int width, int copies, ulong n) {
+    const size_t i = (size_t)blockIdx_x * blockDim_x + threadIdx_x;
+    if (i < n) {
+        to[i] = from[i / width / copies * width + i % width];
+    }
+}
+
+// Adds each of the `count` rows of `from` to the row of `to` that `rows` names; no two name the
+// same row. A thread a float.
+KERNEL void scatter_add_rows(__global const float* from, __global const uint* rows, __global float* to,
+                             int count, int width) {
+    const size_t i = (size_t)blockIdx_x * blockDim_x + threadIdx_x;
+    if (i < (size_t)count * width) {
+        __global float* at = to + (size_t)rows[i / width] * width + i % width;
+        *at = fadd_rn(*at, from[i]);
+    }
+}
+
+// Block (token), a thread an expert, `experts` at most blockDim.x: writes the token's `used` experts
+// of the highest score + bias, the lower index first on ties, highest first, each weighed by its
+// score, normalized to sum to one when `normalize` and more than one is used, times `scale`. A score
+// is the expert's share of the softmax of the logits when `softmax`, else sqrt(softplus(logit)).
+KERNEL void route(__global const float* logits, __global const float* bias, __global uint* ids,
+                  __global float* weights, int experts, int used, int normalize, float scale, int softmax) {
+    __local struct RouteShared shared;
+    const size_t token = blockIdx_x;
+    route_token(logits + token * experts, bias, ids + token * used, weights + token * used, experts, used,
+                normalize, scale, softmax, blockDim_x, &shared);
+}
+
+// Picks a thread of `add_picks` loads at once.
+#define PICKS_AHEAD 8
+
+// Adds to each of `tokens` rows of `to` its `picks` rows of `from` in order; an index past `count`
+// ends them.
+KERNEL void add_picks(__global const float* from, __global const uint* picks, __global float* to,
+                      int per_token, int count, int width, int tokens) {
+    const size_t i = (size_t)blockIdx_x * blockDim_x + threadIdx_x;
+    if (i >= (size_t)tokens * width) {
+        return;
+    }
+    const size_t token = i / width, column = i % width;
+    float sum = to[i];
+    bool more = true;
+    for (int first = 0; first < per_token && more; first += PICKS_AHEAD) {
+        uint rows[PICKS_AHEAD];
+        float ahead[PICKS_AHEAD];
+        for (int k = 0; k < PICKS_AHEAD; ++k) {
+            rows[k] = first + k < per_token ? picks[token * per_token + first + k] : ~0u;
+        }
+        for (int k = 0; k < PICKS_AHEAD; ++k) {
+            const bool in = rows[k] < (uint)count;
+            ahead[k] = in ? from[(size_t)rows[k] * width + column] : 0.0f;
+        }
+        for (int k = 0; k < PICKS_AHEAD; ++k) {
+            more = more && rows[k] < (uint)count;
+            if (more) {
+                sum = fadd_rn(sum, ahead[k]);
+            }
+        }
+    }
+    to[i] = sum;
+}
+
+// Turns each of the `n` gate values into its row's weight times silu(gate) * up, the two clamped
+// to `limit` when it is positive. Rows are `hidden` wide; unless `rows` is null, each row's int8 row
+// goes there, `hidden` a multiple of 32. A thread a value.
+KERNEL void activate(__global float* gate, __global const float* up, __global const float* weights, int hidden,
+                     ulong n, float limit, __global uchar* rows) {
+    const size_t i = (size_t)blockIdx_x * blockDim_x + threadIdx_x;
+    if (i < n) {
+        float g = gate[i], u = up[i];
+        if (limit > 0.0f) {
+            g = fmin(g, limit);
+            u = fmin(fmax(u, -limit), limit);
+        }
+        const float silu = fdiv_rn(g, fadd_rn(1.0f, exp(-g)));
+        const float value = fmul_rn(weights[i / hidden], fmul_rn(silu, u));
+        gate[i] = value;
+        if (rows != 0) {
+            const int col = (int)(i % hidden);
+            round_group(value, rows + i / hidden * int8_row_bytes(hidden), hidden, col / 32, threadIdx_x % 32);
+        }
+    }
+}
+
+// Adds `from` to `to`, `n` floats, in place.
+KERNEL void add(__global float* to, __global const float* from, ulong n) {
+    const size_t i = (size_t)blockIdx_x * blockDim_x + threadIdx_x;
+    if (i < n) {
+        to[i] = fadd_rn(to[i], from[i]);
+    }
+}
+
+// A logit's key for the largest of a row, the lowest index among equals: its value's order in the
+// high half, the index's complement in the low; zero, which every key beats, for a NaN and minus
+// infinity, which never win.
+inline ulong likeliest_key(float value, uint index) {
+    if (!(value > -INFINITY)) {
+        return 0ul;
+    }
+    const uint bits = value == 0.0f ? 0u : as_uint(value);
+    const uint order = (bits & 0x80000000u) != 0u ? ~bits : bits | 0x80000000u;
+    return ((ulong)order << 32) | ~index;
+}
+
+// Block (part, row): adds `bias`, unless it is null, to the row's logits its part holds, `n` a row,
+// in place, and raises the row's `best`, which starts at zero, to the largest of their keys, as
+// likeliest_key makes them. Blocks of 256 threads.
+KERNEL void likeliest(__global float* restrict logits, __global const float* restrict bias, int n,
+                      __global ulong* best) {
+    __local ulong most[256];
+    __global float* row = logits + (size_t)blockIdx_y * n;
+    ulong key = 0ul;
+    for (int i = blockIdx_x * blockDim_x + threadIdx_x; i < n; i += gridDim_x * blockDim_x) {
+        float value = row[i];
+        if (bias != 0) {
+            value = fadd_rn(value, bias[i]);
+            row[i] = value;
+        }
+        key = max(key, likeliest_key(value, (uint)i));
+    }
+    most[threadIdx_x] = key;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int step = blockDim_x / 2; step > 0; step /= 2) {
+        if (threadIdx_x < step) {
+            most[threadIdx_x] = max(most[threadIdx_x], most[threadIdx_x + step]);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (threadIdx_x == 0 && most[0] != 0ul) {
+        atom_max((volatile __global ulong*)(best + blockIdx_y), most[0]);
+    }
+}
+
+// Block (part, row), 256 threads: its part of sum exp(logit - logit[best]) into `shares`, summed in
+// order on the host.
+KERNEL void likeliest_shares(__global const float* restrict logits, int n, __global const ulong* restrict best,
+                             __global float* restrict shares) {
+    __local float partial[32];
+    __global const float* row = logits + (size_t)blockIdx_y * n;
+    const ulong key = best[blockIdx_y];
+    const float top = key == 0ul ? 0.0f : row[~(uint)key];
+    float sum = 0.0f;
+    for (int i = blockIdx_x * blockDim_x + threadIdx_x; i < n; i += gridDim_x * blockDim_x) {
+        const float value = row[i];
+        if (value > -INFINITY) {
+            sum += exp(value - top);
+        }
+    }
+    sum = block_sum(sum, partial);
+    if (threadIdx_x == 0) {
+        shares[(size_t)blockIdx_y * gridDim_x + blockIdx_x] = sum;
+    }
+}
+
+// Block (stream, token): the gate of an n-gram embedding on one of a token's `copies` streams, `dim`
+// values each, from how far the stream's key, rows of `key_stride` floats a token, matches it, both
+// scaled to a root mean square of one. Where `key_weight` is null, `weight` weighs each product and
+// `scale` the sum; else the two norm the stream and its key and the sum is over the root of `dim`.
+// Adds the token's row of `values`, `value_stride` floats apart, times the gate to the stream, or
+// where `gated` is given writes it there, and that normed by `norm` to `normed`.
+KERNEL void ngram_gate(__global const float* restrict keys, int key_stride, __global const float* restrict values,
+                       int value_stride, __global float* restrict streams, __global const float* restrict weight,
+                       __global const float* restrict key_weight, float scale, __global const float* restrict norm,
+                       __global float* restrict gated, __global float* restrict normed, int dim, int copies,
+                       float eps) {
+    __local float partial[32];
+    const size_t copy = blockIdx_x, token = blockIdx_y;
+    const size_t row = (token * copies + copy) * dim;
+    __global const float* key = keys + token * key_stride + copy * dim;
+    __global const float* value = values + token * value_stride;
+    __global const float* stream = streams + row;
+    __global const float* w = weight + copy * dim;
+    __global const float* kw = key_weight == 0 ? 0 : key_weight + copy * dim;
+    float stream_squares = 0.0f, key_squares = 0.0f, value_squares = 0.0f, matched = 0.0f;
+    for (int j = threadIdx_x; j < dim; j += blockDim_x) {
+        const float s = stream[j], k = key[j];
+        stream_squares += s * s;
+        key_squares += k * k;
+        if (kw == 0) {
+            matched += s * w[j] * k;
+        } else {
+            matched += k * kw[j] * s * w[j];
+        }
+        if (gated != 0) {
+            value_squares += value[j] * value[j];
+        }
+    }
+    stream_squares = block_sum(stream_squares, partial);
+    key_squares = block_sum(key_squares, partial);
+    matched = block_sum(matched, partial);
+    const float by_stream = rsqrt(stream_squares / dim + eps), by_key = rsqrt(key_squares / dim + eps);
+    const float similarity =
+        kw == 0 ? matched * by_stream * by_key * scale : matched * by_key * by_stream / sqrt((float)dim);
+    const float gate = sigmoid(copysign(sqrt(fmax(fabs(similarity), 1e-6f)), similarity));
+    if (gated == 0) {
+        for (int j = threadIdx_x; j < dim; j += blockDim_x) {
+            streams[row + j] += gate * value[j];
+        }
+        return;
+    }
+    const float factor = rsqrt(gate * gate * block_sum(value_squares, partial) / dim + eps);
+    for (int j = threadIdx_x; j < dim; j += blockDim_x) {
+        const float g = value[j] * gate;
+        gated[row + j] = g;
+        normed[row + j] = g * factor * norm[copy * dim + j];
+    }
+}

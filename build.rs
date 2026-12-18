@@ -1,5 +1,6 @@
 //! Compiles each GPU kernel source in `kernels/<architecture>/` into a fat binary of that
-//! architecture's targets, and lists the kernels in each binary as constants for `src/kernels.rs`.
+//! architecture's targets, preprocesses each OpenCL source in `kernels/opencl/` once a variant,
+//! and lists the kernels of each as constants for `src/kernels.rs`.
 
 use std::collections::BTreeSet;
 use std::env;
@@ -10,6 +11,9 @@ use std::panic;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
+
+#[path = "src/quant/grids.rs"]
+mod grids;
 
 /// The compiler, and what it says of its version.
 struct Nvcc {
@@ -56,7 +60,14 @@ const ARCHITECTURES: [(&str, &[&str]); 2] = [
     ("turing", &["-gencode=arch=compute_75,code=sm_75"]),
 ];
 
+/// The variants of the OpenCL sources, and what the preprocessor defines for each.
+const VARIANTS: [(&str, &[&str]); 1] = [
+    // The portable forms, with warps of 32 as Intel's subgroups and NVIDIA's PTX give them.
+    ("opencl", &[]),
+];
+
 fn main() {
+    println!("cargo::rerun-if-env-changed=CC");
     println!("cargo::rerun-if-env-changed=NVCC");
     println!("cargo::rerun-if-env-changed=CUDA_PATH");
     println!("cargo::rerun-if-changed=kernels");
@@ -89,7 +100,124 @@ fn main() {
         }
         constants
     });
+    let generated = out.join("opencl");
+    fs::create_dir_all(&generated).expect("a directory for the generated OpenCL headers");
+    fs::write(generated.join("grids.h"), grids_header()).expect("a file for the grids");
+    let constants = VARIANTS
+        .into_iter()
+        .fold(constants, |mut constants, (variant, defines)| {
+            let sources = out.join(variant);
+            fs::create_dir_all(&sources).expect("a directory for the variant's sources");
+            let modules: String = opencl_sources()
+                .iter()
+                .map(|source| preprocessed(source, defines, &generated, &sources))
+                .collect();
+            write!(
+                constants,
+                "/// The kernels of `kernels/opencl/` as the variant `{variant}`.\n\
+             pub mod {variant} {{\n{modules}}}\n"
+            )
+            .expect("a string takes any text");
+            constants
+        });
     fs::write(out.join("kernels.rs"), constants).expect("a file for the kernels' constants");
+}
+
+/// The OpenCL kernel sources in `kernels/opencl/`, sorted.
+fn opencl_sources() -> BTreeSet<PathBuf> {
+    fs::read_dir(Path::new("kernels/opencl"))
+        .expect("a directory of the OpenCL kernels")
+        .map(|entry| entry.expect("a kernel source").path())
+        .filter(|path| path.extension().is_some_and(|e| e == "cl"))
+        .collect()
+}
+
+/// The OpenCL source at `source` run through the C preprocessor with `defines` into `sources`, so
+/// that the source a device builds is whole, and the Rust module that lists its kernels.
+fn preprocessed(source: &Path, defines: &[&str], generated: &Path, sources: &Path) -> String {
+    let cc = env::var_os("CC").unwrap_or_else(|| "cc".into());
+    let output = Command::new(&cc)
+        .args(["-x", "c", "-E", "-P", "-nostdinc", "-Ikernels/opencl"])
+        .arg(format!("-I{}", generated.display()))
+        .args(defines)
+        .arg(source)
+        .stderr(Stdio::inherit())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run {}: {e}", cc.display()));
+    assert!(
+        output.status.success(),
+        "the preprocessor failed on {}",
+        source.display()
+    );
+    let text = String::from_utf8(output.stdout).expect("a kernel source in UTF-8");
+    // What depends on the device stays for its own compiler, ahead of the rest.
+    let dialect = fs::read_to_string("kernels/opencl/dialect.h").expect("the kernels' dialect");
+    let name = source.file_stem().expect("a named kernel source");
+    let whole = sources.join(name).with_extension("cl");
+    fs::write(&whole, dialect + "\n" + &text).expect("a file for the preprocessed source");
+    let kernels = opencl_kernels(&text);
+    assert!(!kernels.is_empty(), "no kernels in {}", source.display());
+    listed(
+        source,
+        &format!("Module::OpenCl(include_str!({whole:?}))"),
+        &kernels,
+    )
+}
+
+/// ggml's grids, signs and `IQ4_NL` levels as OpenCL constants, from the tables the host decodes with.
+fn grids_header() -> String {
+    fn table<T: std::fmt::LowerHex>(kind: &str, name: &str, values: &[T]) -> String {
+        let values: Vec<String> = values.iter().map(|v| format!("0x{v:x}")).collect();
+        format!(
+            "__constant {kind} {name}[{}] = {{{}}};\n",
+            values.len(),
+            values.join(", ")
+        )
+    }
+    let levels = grids::KVALUES_IQ4NL.map(i8::cast_unsigned);
+    let words = levels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .enumerate()
+        .map(|(i, four)| {
+            format!(
+                "#define IQ4_NL_{} 0x{:08x}u\n",
+                4 * i,
+                u32::from_le_bytes(*four)
+            )
+        });
+    [
+        "// ggml's tables, which `build.rs` writes from `src/quant/grids.rs`.\n#pragma once\n"
+            .to_owned(),
+    ]
+    .into_iter()
+    .chain([
+        table("uchar", "ksigns_iq2xs", &grids::KSIGNS_IQ2XS),
+        table("ulong", "iq2xxs_grid", &grids::IQ2XXS_GRID),
+        table("ulong", "iq2xs_grid", &grids::IQ2XS_GRID),
+        table("ulong", "iq1s_grid", &grids::IQ1S_GRID),
+        table("uint", "iq3xxs_grid", &grids::IQ3XXS_GRID),
+        table("uint", "iq3s_grid", &grids::IQ3S_GRID),
+        table("ulong", "iq2s_grid", &grids::IQ2S_GRID),
+    ])
+    .chain(words)
+    .collect()
+}
+
+/// The names of the kernels `text` declares, each after `__kernel` and its return type `void`.
+fn opencl_kernels(text: &str) -> BTreeSet<String> {
+    text.split("__kernel")
+        .skip(1)
+        .filter_map(|rest| {
+            let (_, after) = rest.split_once("void")?;
+            let name = after
+                .trim_start()
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .next()?;
+            (!name.is_empty()).then(|| name.to_owned())
+        })
+        .collect()
 }
 
 /// The kernel sources in `kernels/<architecture>/`, sorted.
@@ -126,7 +254,11 @@ fn compile(source: &Path, targets: &[&str], binaries: &Path, nvcc: &Nvcc) -> Str
         fs::write(&made_of, inputs).expect("a file for the binary's inputs");
     }
     let kernels = kernels_in(&binary, &nvcc.path.with_file_name("cuobjdump"));
-    module(source, &binary, &kernels)
+    listed(
+        source,
+        &format!("Module::Cuda(include_bytes!({binary:?}))"),
+        &kernels,
+    )
 }
 
 /// A hash of all that a binary is made of: nvcc's version, its arguments, and the text of `source`
@@ -164,13 +296,13 @@ fn kernels_in(binary: &Path, cuobjdump: &Path) -> BTreeSet<String> {
     kernels
 }
 
-/// A Rust module named as the kernel source at `source`, with its compiled `binary` and a constant
-/// for each of `kernels` in it.
-fn module(source: &Path, binary: &Path, kernels: &BTreeSet<String>) -> String {
+/// A Rust module named as the kernel source at `source`, with the module `module` made of it and
+/// a constant for each of `kernels` in it.
+fn listed(source: &Path, module: &str, kernels: &BTreeSet<String>) -> String {
     let name = source.file_stem().expect("a named kernel source").display();
     let mut module = format!(
         "/// The kernels of `{}`.\npub mod {name} {{\nuse crate::kernels::{{Entry, Module}};\n\
-         static MODULE: Module = Module(include_bytes!({binary:?}));\n",
+         static MODULE: Module = {module};\n",
         source.display()
     );
     for kernel in kernels {

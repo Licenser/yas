@@ -1,15 +1,19 @@
 //! The kernels in each architecture's compiled modules, as the build script finds them there.
 
 use crate::gpu::Function;
-use cudarc::driver::sys::CUfunction_attribute;
+use cudarc::driver::sys::{CUfunction_attribute, CUresult};
 use cudarc::driver::{CudaContext, CudaFunction, CudaModule, DriverError};
 use cudarc::nvrtc::Ptx;
 use std::ffi::CStr;
 use std::ptr;
 use std::sync::{Arc, Mutex, PoisonError};
 
-/// A kernel source compiled for the targets of an architecture: a fat binary.
-pub struct Module(&'static [u8]);
+/// A kernel source made for an architecture: a fat binary of its CUDA targets, or OpenCL C that
+/// the device builds.
+pub enum Module {
+    Cuda(&'static [u8]),
+    OpenCl(&'static str),
+}
 
 /// A kernel of a compiled module, by its name there.
 #[derive(Clone, Copy)]
@@ -62,7 +66,10 @@ impl Loader {
         let module = if let Some((_, module)) = held {
             Arc::clone(module)
         } else {
-            let binary = Ptx::from_binary(entry.module.0.to_vec());
+            let Module::Cuda(binary) = entry.module else {
+                return Err(DriverError(CUresult::CUDA_ERROR_INVALID_SOURCE));
+            };
+            let binary = Ptx::from_binary(binary.to_vec());
             let module = self.context.load_module(binary)?;
             loaded.push((entry.module, Arc::clone(&module)));
             module

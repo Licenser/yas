@@ -1,0 +1,138 @@
+// What every OpenCL kernel source starts with: the names of a block's threads as the CUDA kernels give
+// them, warps of 32 lanes on each device, and the arithmetic the CUDA kernels name by intrinsics.
+//
+// The kernels keep the CUDA kernels' contract: the same arguments and the same grid of blocks of
+// threads, a block being a work-group and a warp 32 lanes of it. On Xe2 a warp is a subgroup of 32;
+// on NVIDIA's OpenCL, which has no subgroups, it is the hardware's warp, reached through PTX.
+
+#pragma once
+
+// The kernel attribute `WARPS_32` and the functions of `dialect.h`, which the device's own
+// compiler reads, as only it knows the device.
+#define KERNEL __kernel WARPS_32
+// A kernel whose work-groups are `threads` work-items, as the host reads it back.
+#define KERNEL_OF(threads) __kernel WARPS_32 __attribute__((reqd_work_group_size(threads, 1, 1)))
+
+#define threadIdx_x ((int)get_local_id(0))
+#define threadIdx_y ((int)get_local_id(1))
+#define blockIdx_x ((int)get_group_id(0))
+#define blockIdx_y ((int)get_group_id(1))
+#define blockIdx_z ((int)get_group_id(2))
+#define blockDim_x ((int)get_local_size(0))
+#define blockDim_y ((int)get_local_size(1))
+#define gridDim_x ((int)get_num_groups(0))
+#define gridDim_y ((int)get_num_groups(1))
+#define gridDim_z ((int)get_num_groups(2))
+
+#define syncthreads() barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE)
+
+// A thread's lane in its warp, and its warp in its block.
+#define LANE (threadIdx_x % 32)
+#define WARP (threadIdx_x / 32)
+
+// The sum of `value` over the warp's lanes, in every lane.
+inline float warp_sum(float value) {
+    for (int offset = 16; offset > 0; offset /= 2) {
+        value += shfl_xor_f(value, offset);
+    }
+    return value;
+}
+
+inline int warp_sum_i(int value) {
+    for (int offset = 16; offset > 0; offset /= 2) {
+        value += shfl_xor_i(value, offset);
+    }
+    return value;
+}
+
+// The largest `value` over the warp's lanes, in every lane.
+inline float warp_max(float value) {
+    for (int offset = 16; offset > 0; offset /= 2) {
+        value = fmax(value, shfl_xor_f(value, offset));
+    }
+    return value;
+}
+
+// The sum of `value` over a block of whole warps, in every thread; `partial` holds 32 floats of
+// local memory, which the next sum may take again.
+inline float block_sum(float value, __local float* partial) {
+    value = warp_sum(value);
+    if (LANE == 0) {
+        partial[WARP] = value;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    value = warp_sum(LANE < blockDim_x / 32 ? partial[LANE] : 0.0f);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    return value;
+}
+
+inline float sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
+
+// Products, sums and quotients rounded once each, kept apart from any other operation, as the CUDA
+// kernels' `__fmul_rn`, `__fadd_rn` and `__fdiv_rn` are; division is correctly rounded by the build.
+inline float fmul_rn(float a, float b) {
+#pragma OPENCL FP_CONTRACT OFF
+    return a * b;
+}
+inline float fadd_rn(float a, float b) {
+#pragma OPENCL FP_CONTRACT OFF
+    return a + b;
+}
+inline float fsub_rn(float a, float b) {
+#pragma OPENCL FP_CONTRACT OFF
+    return a - b;
+}
+inline float fdiv_rn(float a, float b) {
+#pragma OPENCL FP_CONTRACT OFF
+    return a / b;
+}
+
+// The integer nearest `x`, ties to even, as `__float2int_rn`.
+inline int float2int_rn(float x) { return convert_int_rte(x); }
+
+// The f32 of an IEEE half given as its bits, and of a bfloat16, the top half of an f32.
+inline float from_f16(ushort bits) { return vload_half(0, (const __private half*)&bits); }
+inline float from_bf16(ushort bits) { return as_float((uint)bits << 16); }
+
+// The bits of the f16 nearest `x`.
+inline ushort f2h(float x) {
+    ushort bits;
+    vstore_half_rte(x, 0, (__private half*)&bits);
+    return bits;
+}
+
+// Bytes of a token's row of int8 values: `cols` values, then a scale and a sum for each 32 of them.
+#define INT8_ROW_BYTES(cols) ((cols) + (cols) / 32 * 2 * 4)
+inline size_t int8_row_bytes(int cols) { return INT8_ROW_BYTES((size_t)cols); }
+
+// Values of its row a thread of a norm loads before it sums their squares, and the warps of a norm's block.
+#define NORM_LOADS 8
+#define NORM_WARPS 8
+
+// Loads of what other work-groups of the same launch wrote, past any cache of the work-group's own.
+inline float ldcg_f(__global const float* at) { return *(volatile __global const float*)at; }
+inline float4 ldcg_f4(__global const float4* at) { return *(volatile __global const float4*)at; }
+inline int4 ldcg_i4(__global const int4* at) { return *(volatile __global const int4*)at; }
+
+// Defines `name`: a warp, lane `lane` holding `value`, rounds group `group` of the token's `row` of `cols` values,
+// in the address space `SPACE`, to int8 levels, scaled so its largest magnitude is 127, with the group's scale and
+// the sum of the values its levels stand for.
+#define ROUND_GROUP(name, SPACE)                                                                                   \
+    inline void name(float value, SPACE uchar* row, int cols, int group, int lane) {                               \
+        float amax = fabs(value);                                                                                  \
+        for (int offset = 16; offset > 0; offset /= 2) {                                                           \
+            amax = fmax(amax, shfl_xor_f(amax, offset));                                                           \
+        }                                                                                                          \
+        const float scale = amax / 127.0f;                                                                         \
+        const int level = amax == 0.0f ? 0 : float2int_rn(value / scale);                                          \
+        row[group * 32 + lane] = (uchar)(char)level;                                                               \
+        const float sum = warp_sum((float)level) * scale;                                                          \
+        if (lane == 0) {                                                                                           \
+            SPACE float* scales = (SPACE float*)(row + cols);                                                      \
+            scales[group] = scale;                                                                                 \
+            scales[cols / 32 + group] = sum;                                                                       \
+        }                                                                                                          \
+    }
+
+ROUND_GROUP(round_group, __global)
+ROUND_GROUP(round_group_local, __local)
