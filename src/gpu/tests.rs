@@ -1,9 +1,9 @@
 use super::{
-    Architecture, Buffer, Bytes, Capability, CopyMemory, FEW_TOKENS, Form, Gpu, GpuError,
+    Api, Architecture, Buffer, Bytes, Capability, CopyMemory, FEW_TOKENS, Form, Gpu, GpuError,
     GpuMatrix, INLINE_FILLED, INLINE_PIECE, MATRIX_ALIGN, MOST_MATRICES, Ordinal, Queue,
-    SPAN_ALIGN, STAGE, Slice, Timing, TokenRows, Tokens, architecture, each_architecture,
-    fixture::alone, gpu_of, in_turn, int8_row_bytes, monotonic_ns, own_of_each_architecture,
-    pooled, retrying,
+    SPAN_ALIGN, STAGE, Slice, Timing, TokenRows, Tokens, architecture, cuda_in_turn,
+    each_architecture, fixture::alone, gpu_of, in_turn, int8_row_bytes, monotonic_ns,
+    own_of_each_cuda_architecture, own_with_stand_ins, pooled, retrying,
 };
 use crate::backend::{Grouped, Levels, Many};
 use crate::deepseek41::fixture::Reference;
@@ -1300,7 +1300,7 @@ fn matrices_copied_in_spans_multiply_as_copied_alone() {
         let copies = unsafe { gpu.copy_within(&spans, &matrices, &mut memory) }.unwrap();
         let alone: Vec<GpuMatrix> = matrices.iter().map(|m| gpu.matrix(m).unwrap()).collect();
         for ((copy, alone), matrix) in copies.iter().zip(&alone).zip(&matrices) {
-            let held = gpu.stream.cuda().clone_dtoh(copy.bytes().cuda()).unwrap();
+            let held = gpu.stream.download(&copy.bytes()).unwrap();
             assert_eq!(held, matrix.bytes(), "{:?}", matrix.kind());
             for tokens in [1, 33] {
                 let x = gpu.upload(&vec![0.5_f32; tokens * cols]).unwrap();
@@ -1349,7 +1349,7 @@ fn copies_take_their_memory_again_once_its_matrices_are_gone() {
                 .unwrap()
                 .remove(0)
         };
-        let held = |copy: &GpuMatrix| gpu.stream.cuda().clone_dtoh(copy.bytes().cuda()).unwrap();
+        let held = |copy: &GpuMatrix| gpu.stream.download(&copy.bytes()).unwrap();
         let (first, second) = (copy(&a), copy(&b));
         assert_eq!((held(&first), held(&second)), (a, b));
         let taken = Arc::as_ptr(&second.memory);
@@ -1386,7 +1386,7 @@ fn parts_fill_matrices_that_share_their_memory() {
             }
         }
         gpu.synchronize().unwrap();
-        let held = |copy: &GpuMatrix| gpu.stream.cuda().clone_dtoh(copy.bytes().cuda()).unwrap();
+        let held = |copy: &GpuMatrix| gpu.stream.download(&copy.bytes()).unwrap();
         assert_eq!((held(&first), held(&second)), (a, b));
     }
 }
@@ -1404,10 +1404,10 @@ fn uploads_of_many_pieces_come_back_whole() {
     }
 }
 
-/// Memory stays page-locked for the GPUs while its lock lives, and is let go when it drops.
+/// Memory stays page-locked for CUDA's GPUs while its lock lives, and is let go when it drops.
 #[test]
 fn memory_is_locked_while_its_lock_lives() {
-    for gpu in in_turn() {
+    for gpu in cuda_in_turn() {
         let mut bytes = vec![7_u8; 3 * 4096 + 5];
         assert!(!gpu.is_locked(&bytes));
         let lock = gpu.lock(&mut bytes).unwrap();
@@ -1426,7 +1426,8 @@ fn two_matrices(seed: u64) -> ([u64; 2], [Vec<u8>; 2]) {
 }
 
 /// A matrix on the GPU copied back into page-locked host memory, which the host sees read-only as
-/// it sees the model's weights, reads as it was; memory the GPUs have not locked is refused.
+/// it sees the model's weights, reads as it was; memory a GPU has not locked is refused where its
+/// copies need it locked.
 #[test]
 fn a_matrix_copied_back_from_the_gpu_reads_as_it_was() {
     for gpu in in_turn() {
@@ -1444,6 +1445,10 @@ fn a_matrix_copied_back_from_the_gpu_reads_as_it_was() {
         gpu.synchronize().unwrap();
         assert_eq!(resident.matrix().bytes(), sent.as_slice());
         let unlocked = vec![0_u8; sent.len()];
+        // OpenCL's copies take any memory of the process.
+        if gpu.is_locked(&unlocked) {
+            continue;
+        }
         // SAFETY: nothing reads `unlocked` until the gpu is done.
         let refused = unsafe { gpu.copy_back(&on_gpu, &unlocked) };
         assert!(matches!(refused, Err(GpuError::Unlocked)), "{refused:?}");
@@ -1467,7 +1472,7 @@ fn matrices_of_many_stages_copy_whole() {
         let dims = [u64::try_from(cols).unwrap(), u64::try_from(rows).unwrap()];
         let matrix = Matrix::new(GgmlType::Q8_0, &dims, &bytes).unwrap();
         let copy = gpu.matrix(&matrix).unwrap();
-        let got = gpu.stream.cuda().clone_dtoh(copy.bytes().cuda()).unwrap();
+        let got = gpu.stream.download(&copy.bytes()).unwrap();
         let wrong =
             (got.chunks(STAGE).zip(bytes.chunks(STAGE))).position(|(got, want)| got != want);
         assert_eq!(
@@ -1499,7 +1504,7 @@ fn parts_copied_from_pinned_memory_make_up_the_matrix() {
             unsafe { gpu.copy_part(&staged[part.clone()], &mut copy, part.start) }.unwrap();
         }
         gpu.synchronize().unwrap();
-        let got = gpu.stream.cuda().clone_dtoh(copy.bytes().cuda()).unwrap();
+        let got = gpu.stream.download(&copy.bytes()).unwrap();
         assert_eq!(got.as_slice(), bytes);
     }
 }
@@ -1516,7 +1521,7 @@ fn spans_fall_on_the_hosts_clock() {
         let mut timing = Timing::default();
         let mut host = Vec::new();
         for name in [c"first", c"second"] {
-            let zeroed = || Ok(gpu.stream.cuda().memset_zeros(buffer.cuda_mut())?);
+            let zeroed = || gpu.stream.zero(&mut buffer.slice_mut(..));
             let called = monotonic_ns();
             timing.time(&gpu.stream, name, BYTES, zeroed).unwrap();
             let queued = monotonic_ns();
@@ -1549,7 +1554,7 @@ fn spans_are_reported_once() {
         let mut buffer = gpu.zeros(1).unwrap();
         let mut timing = Timing::default();
         assert!(timing.spans().unwrap().is_empty());
-        let zeroed = || Ok(gpu.stream.cuda().memset_zeros(buffer.cuda_mut())?);
+        let zeroed = || gpu.stream.zero(&mut buffer.slice_mut(..));
         timing.time(&gpu.stream, c"zeroed", 4, zeroed).unwrap();
         gpu.stream.synchronize().unwrap();
         assert_eq!(timing.spans().unwrap().len(), 1);
@@ -1627,14 +1632,15 @@ fn within_hang(done: impl Fn() -> bool) -> bool {
 /// it is done.
 fn reported_around_a_hold(gpu: &Gpu) -> [Vec<&'static CStr>; 2] {
     // A stream of its own, so other tests' work waits for none of this.
-    let stream = Queue::of_cuda(gpu.stream.cuda().context().new_stream().unwrap());
+    let cuda = gpu.stream.cuda().unwrap();
+    let stream = Queue::of_cuda(cuda.context().new_stream().unwrap());
     let mut buffer = gpu.zeros(1).unwrap();
     let mut timing = Timing::default();
-    let mut zeroed = || Ok(stream.cuda().memset_zeros(buffer.cuda_mut())?);
+    let mut zeroed = || stream.zero(&mut buffer.slice_mut(..));
     timing.time(&stream, c"done", 4, &mut zeroed).unwrap();
     stream.synchronize().unwrap();
     let running = || {
-        let hold = held(stream.cuda());
+        let hold = held(stream.cuda().unwrap());
         zeroed()?;
         Ok(hold)
     };
@@ -1649,7 +1655,7 @@ fn reported_around_a_hold(gpu: &Gpu) -> [Vec<&'static CStr>; 2] {
 #[test]
 fn spans_wait_for_a_report_after_their_work() {
     alone(|| {
-        for gpu in in_turn() {
+        for gpu in cuda_in_turn() {
             assert_eq!(reported_around_a_hold(gpu), [[c"done"], [c"running"]]);
         }
     });
@@ -1659,7 +1665,7 @@ fn spans_wait_for_a_report_after_their_work() {
 /// in the CUDA context of another GPU it was in, as its work there counts on.
 #[test]
 fn asking_for_memory_leaves_the_thread_in_its_context() {
-    for gpu in in_turn() {
+    for gpu in cuda_in_turn() {
         let memory = gpu.memory().unwrap();
         let some = Bytes(0) < memory.free && memory.free <= memory.total;
         assert!(some, "{memory:?}");
@@ -1670,7 +1676,7 @@ fn asking_for_memory_leaves_the_thread_in_its_context() {
             .filter(|&ordinal| ordinal != gpu.ordinal())
         {
             let working = Gpu::new(ordinal).unwrap();
-            let context = working.stream.cuda().context();
+            let context = working.stream.cuda().unwrap().context();
             context.bind_to_thread().unwrap();
             gpu.memory().unwrap();
             let current = result::ctx::get_current().unwrap();
@@ -1683,7 +1689,7 @@ fn asking_for_memory_leaves_the_thread_in_its_context() {
 /// are asked for.
 #[test]
 fn a_pass_takes_the_memory_it_freed_again() {
-    for gpu in own_of_each_architecture() {
+    for gpu in own_with_stand_ins() {
         let at = |buffer: &Buffer<f32>| buffer.device_ptr(&gpu.stream).0;
         // SAFETY: the test's work is on the work's queue alone.
         let pass = unsafe { gpu.untracked() };
@@ -1702,7 +1708,7 @@ fn a_pass_takes_the_memory_it_freed_again() {
 /// of many tokens comes.
 #[test]
 fn spare_memory_lasts_a_pass_unused() {
-    for gpu in own_of_each_architecture() {
+    for gpu in own_with_stand_ins() {
         let spare = || gpu.spare.lock().unwrap().bytes();
         let pass = |free: bool| {
             // SAFETY: the test's work is on the work's queue alone.
@@ -1731,21 +1737,18 @@ fn spare_memory_lasts_a_pass_unused() {
 fn untracked_copies_reach_the_work_that_reads_them() {
     const BYTES: usize = 256 << 20;
     // A gpu of its own, as the other tests' gpu keeps its queues synced.
-    for gpu in own_of_each_architecture() {
+    for gpu in own_with_stand_ins() {
         let mut busy = gpu.copies.alloc_zeros::<u8>(BYTES).unwrap();
         let values: Vec<f32> = (0..=u16::MAX).map(f32::from).collect();
         // SAFETY: the values copied are the only ones read on the other queue.
         let untracked = unsafe { gpu.untracked() };
         for _ in 0..8 {
-            gpu.copies.cuda().memset_zeros(busy.cuda_mut()).unwrap();
+            gpu.copies.zero(&mut busy.slice_mut(..)).unwrap();
         }
         let copy = (gpu.copy_filled(values.len(), |to| to.copy_from_slice(&values))).unwrap();
-        let got = gpu.stream.cuda().clone_dtoh(copy.cuda()).unwrap();
+        let got = gpu.stream.download(&copy.slice(..)).unwrap();
         drop(untracked);
-        assert!(
-            gpu.stream.cuda().context().is_event_tracking(),
-            "synced again"
-        );
+        assert!(gpu.tracks(), "synced again");
         assert!(got == values, "the values as filled");
     }
 }
@@ -1756,8 +1759,8 @@ fn untracked_copies_reach_the_work_that_reads_them() {
 fn values_uploaded_ahead_pass_the_work_before() {
     let values: Vec<f32> = (0..8).flat_map(|_| 0..=u16::MAX).map(f32::from).collect();
     alone(|| {
-        for gpu in own_of_each_architecture() {
-            let hold = held(gpu.stream.cuda());
+        for gpu in own_of_each_cuda_architecture() {
+            let hold = held(gpu.stream.cuda().unwrap());
             let fill = |to: &mut [f32]| to.copy_from_slice(&values);
             let ahead = gpu.upload_ahead(values.len(), fill).unwrap();
             let read = gpu.queue_download(&ahead).unwrap();
@@ -1784,7 +1787,7 @@ fn queued_downloads_give_the_values_before_them() {
         let values: Vec<f32> = (0..1000_u16).map(f32::from).collect();
         let mut on_gpu = gpu.upload(&values).unwrap();
         let download = gpu.queue_download(&on_gpu).unwrap();
-        gpu.stream.cuda().memset_zeros(on_gpu.cuda_mut()).unwrap();
+        gpu.stream.zero(&mut on_gpu.slice_mut(..)).unwrap();
         assert_eq!(download.values().unwrap(), values);
     }
 }
@@ -1817,27 +1820,26 @@ fn filled_uploads_hold_what_they_were_filled_with() {
 /// Memory lent to copies goes back to the GPU whole once the matrices copied into it are gone.
 #[test]
 fn lent_memory_goes_back_whole() {
-    for gpu in in_turn() {
+    for gpu in cuda_in_turn() {
+        let Api::Cuda { lent, .. } = &gpu.api else {
+            unreachable!("a CUDA GPU");
+        };
         let (dims, [bytes, _]) = two_matrices(13);
         let matrix = Matrix::new(GgmlType::BF16, &dims, &bytes).unwrap();
         let mut memory = CopyMemory::lent(gpu, Bytes::mib(8)).unwrap();
-        let [all, unused] = pooled(gpu.lent.0).unwrap();
+        let [all, unused] = pooled(lent.0).unwrap();
         assert!(all - unused >= 8 << 20, "the memory is in use");
         // SAFETY: `bytes` outlives the copy.
         let copies = unsafe { gpu.copy_within(&[&bytes], &[matrix], &mut memory) }.unwrap();
         assert_eq!(memory.size(), Bytes::mib(8));
         drop(memory);
-        let held = gpu
-            .stream
-            .cuda()
-            .clone_dtoh(copies[0].bytes().cuda())
-            .unwrap();
+        let held = gpu.stream.download(&copies[0].bytes()).unwrap();
         assert_eq!(held, bytes);
         gpu.take_back().unwrap();
-        assert!(pooled(gpu.lent.0).unwrap()[0] > 0, "a copy holds it");
+        assert!(pooled(lent.0).unwrap()[0] > 0, "a copy holds it");
         drop(copies);
         gpu.take_back().unwrap();
-        assert_eq!(pooled(gpu.lent.0).unwrap(), [0, 0]);
+        assert_eq!(pooled(lent.0).unwrap(), [0, 0]);
     }
 }
 
@@ -1863,12 +1865,15 @@ fn pool_of(gpu: &'static Gpu, values: &Slice<f32>) -> sys::CUmemoryPool {
 /// Lasting buffers come zeroed from the GPU's pool for them, apart from the passes' buffers.
 #[test]
 fn lasting_buffers_come_zeroed_from_a_pool_of_their_own() {
-    for gpu in in_turn() {
+    for gpu in cuda_in_turn() {
+        let Api::Cuda { lasting: pool, .. } = &gpu.api else {
+            unreachable!("a CUDA GPU");
+        };
         let lasting = gpu.lasting_zeros(1000).unwrap();
         assert_eq!(gpu.download(&lasting).unwrap(), vec![0.0; 1000]);
         let passing = gpu.zeros(1000).unwrap();
-        assert_eq!(pool_of(gpu, &lasting), gpu.lasting.0);
-        assert_ne!(pool_of(gpu, &passing), gpu.lasting.0);
+        assert_eq!(pool_of(gpu, &lasting), pool.0);
+        assert_ne!(pool_of(gpu, &passing), pool.0);
     }
 }
 

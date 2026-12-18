@@ -1,4 +1,6 @@
-use super::{available, block, evictable, group, interleave, left_in, list, near, page, room};
+use super::{
+    available, block, evictable, group, interleave, left_in, list, make_writable, near, page, room,
+};
 use crate::gpu::Bytes;
 use memmap2::MmapMut;
 use proptest::prelude::*;
@@ -119,5 +121,21 @@ proptest! {
         let more = more.min(now.0.saturating_sub(taken));
         prop_assert_eq!(roomy(taken + more, free - more), now);
         prop_assert_eq!(room(Bytes(taken), None, most), most.unwrap_or(Bytes(0)));
+    }
+}
+
+proptest! {
+    /// Bytes anywhere in read-only memory, made writable, take writes at their first and last byte,
+    /// whichever pages those lie in.
+    #[test]
+    fn bytes_made_writable_take_writes_at_both_ends(at in 0..3 * page() - 1, len in 1..2 * page()) {
+        let memory = MmapMut::map_anon(3 * page()).unwrap().make_read_only().unwrap();
+        let len = len.min(memory.len() - at);
+        make_writable(&memory[at..at + len]).unwrap();
+        for end in [at, at + len - 1] {
+            // SAFETY: the byte lies in the memory, whose pages take writes now; nothing borrows it.
+            unsafe { memory.as_ptr().add(end).cast_mut().write_volatile(7) };
+            prop_assert_eq!(memory[end], 7);
+        }
     }
 }

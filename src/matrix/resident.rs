@@ -167,15 +167,15 @@ impl Region {
         &mut self.memory[..self.total]
     }
 
-    /// The matrices, their bytes read-only from here on and locked in memory: by `locked`, which
-    /// the region keeps, or else where the process's limit allows.
+    /// The matrices, their bytes read-only from here on and locked in memory: by `locked` where it
+    /// pins them, which the region keeps, or else where the process's limit allows.
     ///
     /// # Errors
     ///
     /// [`io::Error`] when the memory cannot be made read-only.
     pub fn seal(self, locked: Option<Locked>) -> io::Result<Vec<Resident>> {
         let memory = self.memory.make_read_only()?;
-        if locked.is_none()
+        if !locked.as_ref().is_some_and(Locked::pins)
             && let Err(error) = memory.lock()
         {
             static WARNED: Once = Once::new();

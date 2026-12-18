@@ -1,7 +1,7 @@
 use crate::gguf::GgmlType;
 use crate::gpu::{
     Buffer, Bytes, CopyMemory, Gpu, GpuError, Graph, INLINE_FILLED, INLINE_PIECE, Slot,
-    int8_row_bytes, opened, own_of_each_architecture,
+    int8_row_bytes, opened, own_of_each_cuda_architecture,
 };
 use crate::matrix::Matrix;
 use cudarc::driver::sys;
@@ -13,9 +13,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 use std::{mem, ptr};
 
-/// The GPUs of the property's cases, which run one after another: their own, as a capture takes its
-/// stream from every other thread.
-static CASES: LazyLock<Vec<Gpu>> = LazyLock::new(opened);
+/// The GPUs that capture, of the property's cases, which run one after another: their own, as a
+/// capture takes its stream from every other thread.
+static CASES: LazyLock<Vec<Gpu>> =
+    LazyLock::new(|| opened().into_iter().filter(Gpu::captures).collect());
 
 /// `tokens` rows of `cols` floats drawn from `seed`.
 fn drawn(seed: u64, tokens: usize, cols: usize) -> Vec<f32> {
@@ -71,7 +72,7 @@ proptest! {
 /// A capture queues nothing: its work runs at the launch.
 #[test]
 fn work_captured_waits_for_its_launch() {
-    for gpu in own_of_each_architecture() {
+    for gpu in own_of_each_cuda_architecture() {
         // SAFETY: the test's work is on the work's queue alone.
         let _untracked = unsafe { gpu.untracked() };
         let mut graph = Graph::default();
@@ -90,7 +91,7 @@ fn work_captured_waits_for_its_launch() {
 /// Downloads captured give, at each launch, the values the work before them wrote at that launch.
 #[test]
 fn downloads_captured_land_at_each_launch() {
-    for gpu in own_of_each_architecture() {
+    for gpu in own_of_each_cuda_architecture() {
         // SAFETY: the test's work is on the work's queue alone.
         let _untracked = unsafe { gpu.untracked() };
         let mut graph = Graph::default();
@@ -108,7 +109,7 @@ fn downloads_captured_land_at_each_launch() {
 /// Uploads captured hold, at each launch, the values they had at the capture, whatever their size.
 #[test]
 fn uploads_captured_come_whole_at_each_launch() {
-    for gpu in own_of_each_architecture() {
+    for gpu in own_of_each_cuda_architecture() {
         // SAFETY: the test's work is on the work's queue alone.
         let _untracked = unsafe { gpu.untracked() };
         let mut graph = Graph::default();
@@ -134,7 +135,7 @@ fn uploads_captured_come_whole_at_each_launch() {
 /// many, whatever is written for uploads since.
 #[test]
 fn filled_uploads_captured_come_whole_at_each_launch() {
-    for gpu in own_of_each_architecture() {
+    for gpu in own_of_each_cuda_architecture() {
         // SAFETY: the test's work is on the work's queue alone.
         let _untracked = unsafe { gpu.untracked() };
         let mut graph = Graph::default();
@@ -152,7 +153,7 @@ fn filled_uploads_captured_come_whole_at_each_launch() {
 /// An upload captured leaves the memory alone that the work captured before it read and freed.
 #[test]
 fn uploads_captured_leave_the_memory_of_earlier_work() {
-    for gpu in own_of_each_architecture() {
+    for gpu in own_of_each_cuda_architecture() {
         // SAFETY: the test's work is on the work's queue alone.
         let _untracked = unsafe { gpu.untracked() };
         let mut graph = Graph::default();
@@ -176,7 +177,7 @@ fn uploads_captured_leave_the_memory_of_earlier_work() {
 /// write it first; work queued after the launch takes it.
 #[test]
 fn memory_freed_in_a_capture_waits_for_its_launch() {
-    for gpu in own_of_each_architecture() {
+    for gpu in own_of_each_cuda_architecture() {
         // SAFETY: the test's work is on the work's queue alone.
         let _untracked = unsafe { gpu.untracked() };
         let at = |buffer: &Buffer<u32>| buffer.device_ptr(&gpu.stream).0;
@@ -203,7 +204,7 @@ fn memory_freed_in_a_capture_waits_for_its_launch() {
 /// Work of another shape than the capture before makes the graph anew.
 #[test]
 fn a_capture_of_other_work_replaces_the_graph() {
-    for gpu in own_of_each_architecture() {
+    for gpu in own_of_each_cuda_architecture() {
         // SAFETY: the test's work is on the work's queue alone.
         let _untracked = unsafe { gpu.untracked() };
         let mut graph = Graph::default();
@@ -228,7 +229,7 @@ fn a_capture_of_other_work_replaces_the_graph() {
 /// Memory a capture's work takes anew outlasts the capture, lasting buffers too.
 #[test]
 fn memory_taken_in_a_capture_outlasts_it() {
-    for gpu in own_of_each_architecture() {
+    for gpu in own_of_each_cuda_architecture() {
         // SAFETY: the test's work is on the work's queue alone.
         let _untracked = unsafe { gpu.untracked() };
         let mut graph = Graph::default();
@@ -247,7 +248,7 @@ fn memory_taken_in_a_capture_outlasts_it() {
 #[test]
 #[should_panic(expected = "a capture of unsynced work")]
 fn synced_work_is_not_captured() {
-    for gpu in own_of_each_architecture() {
+    for gpu in own_of_each_cuda_architecture() {
         let mut graph = Graph::default();
         gpu.capture(&mut graph, || Ok(())).unwrap();
     }
@@ -257,7 +258,7 @@ fn synced_work_is_not_captured() {
 /// runs, and the capture still gives its work at its launch.
 #[test]
 fn another_gpus_work_leaves_a_capture_whole() {
-    for gpu in own_of_each_architecture() {
+    for gpu in own_of_each_cuda_architecture() {
         // SAFETY: the test's work is on the work's queue alone.
         let _untracked = unsafe { gpu.untracked() };
         let ordinal = gpu.ordinal();
@@ -342,13 +343,13 @@ fn memsets(graph: sys::CUgraph) -> BTreeMap<usize, BTreeSet<usize>> {
 /// work queued after both waits for the last of each.
 #[test]
 fn work_beside_starts_and_ends_with_the_other() {
-    for gpu in own_of_each_architecture() {
+    for gpu in own_of_each_cuda_architecture() {
         // SAFETY: the test's work is on the work's queue alone.
         let _untracked = unsafe { gpu.untracked() };
         let mut buffers = [16, 32, 40, 48, 56, 64].map(|floats| gpu.zeros(floats).unwrap());
         let [before, side, side_after, main, main_after, after] = &mut buffers;
         let zero = |buffer: &mut Buffer<f32>| -> Result<(), GpuError> {
-            Ok(gpu.stream.cuda().memset_zeros(buffer.cuda_mut())?)
+            gpu.stream.zero(&mut buffer.slice_mut(..))
         };
         let set = |bytes: &[usize]| bytes.iter().copied().collect::<BTreeSet<_>>();
         for first in [true, false] {
@@ -388,13 +389,13 @@ fn work_beside_starts_and_ends_with_the_other() {
 /// after a join waits for the work joined alone.
 #[test]
 fn forks_join_one_at_a_time() {
-    for gpu in own_of_each_architecture() {
+    for gpu in own_of_each_cuda_architecture() {
         // SAFETY: the test's work is on the work's queue alone.
         let _untracked = unsafe { gpu.untracked() };
         let mut buffers = [16, 32, 40, 48, 56].map(|floats| gpu.zeros(floats).unwrap());
         let [first, main, second, between, after] = &mut buffers;
         let zero = |buffer: &mut Buffer<f32>| -> Result<(), GpuError> {
-            Ok(gpu.stream.cuda().memset_zeros(buffer.cuda_mut())?)
+            gpu.stream.zero(&mut buffer.slice_mut(..))
         };
         let set = |bytes: &[usize]| bytes.iter().copied().collect::<BTreeSet<_>>();
         let ((), captured) = gpu
@@ -423,7 +424,7 @@ fn forks_join_one_at_a_time() {
 /// the work queued after both; each gives its values at the launch.
 #[test]
 fn memory_freed_beside_waits_for_both() {
-    for gpu in own_of_each_architecture() {
+    for gpu in own_of_each_cuda_architecture() {
         // SAFETY: the test's work is on the work's queue alone.
         let _untracked = unsafe { gpu.untracked() };
         let at = |buffer: &Buffer<u32>| buffer.device_ptr(&gpu.stream).0;

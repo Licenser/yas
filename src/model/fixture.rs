@@ -9,7 +9,7 @@ use crate::experts::places::{Places, Settings};
 use crate::experts::{DECODED, Picks, PlaceId};
 use crate::fixture::assert_close;
 use crate::gguf::Value;
-use crate::gpu::{Gpu, opened, own_of_each_architecture};
+use crate::gpu::{Gpu, opened_for_models, own_of_each_architecture};
 use crate::payoff::Rule;
 use crate::qwen4::config::Config;
 use crate::qwen4::fixture::{Kinds, LEVELS, STEPS, VOCAB, among, tiny};
@@ -81,8 +81,8 @@ impl Tiny<'_> {
     }
 }
 
-/// Qwen4's models of [`tiny`] with `kinds` and `vocab`, whole on a GPU of each architecture. One
-/// test at a time runs one, as a model has its GPU for itself.
+/// Qwen4's models of [`tiny`] with `kinds` and `vocab`, whole on a GPU of each architecture models
+/// run on. One test at a time runs one, as a model has its GPU for itself.
 pub(crate) fn qwen4(kinds: Kinds, vocab: usize) -> Vec<Mutex<Tiny<'static>>> {
     let gguf = Box::leak(Box::new(tiny(kinds, vocab)));
     let config = Config::from_metadata(gguf.metadata()).unwrap();
@@ -98,7 +98,7 @@ pub(crate) fn qwen4(kinds: Kinds, vocab: usize) -> Vec<Mutex<Tiny<'static>>> {
             rounding: STEPS,
         })
     };
-    opened().into_iter().map(load).collect()
+    opened_for_models().into_iter().map(load).collect()
 }
 
 /// The models of [`qwen4`] that the tests share.

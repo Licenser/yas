@@ -1,7 +1,7 @@
 use super::{FEW, Launch, MOST, Piece, Sums, launches};
 use crate::gguf::GgmlType;
 use crate::gpu::tests::gpu_in_whole_blocks;
-use crate::gpu::{Gpu, GpuMatrix, architecture, gpu_of};
+use crate::gpu::{Gpu, GpuMatrix, gpu_of, spreading};
 use crate::matrix::Matrix;
 use crate::quant::fixture::drawn;
 use proptest::collection::vec;
@@ -108,7 +108,7 @@ proptest! {
     /// launch takes a matrix, whatever the rows between their products.
     #[test]
     fn single_sums_are_the_single_token_kernels(
-        architecture in architecture(),
+        architecture in spreading(&[FEW_BIT.as_slice(), &DENSE].concat()),
         each in prop_oneof![vec(each(&FEW_BIT, FEW + 2), 1..8), vec(each(&DENSE, MOST + 2), 1..8)],
         rows in (1..5_usize).prop_map(|warps| warps * 8),
         cols in select(vec![256_usize, 1024, 2048, 2304, 3072, 5120]),
@@ -144,11 +144,11 @@ proptest! {
         }
     }
 
-    /// Matrices that spread together give a few tokens on each architecture the floats that the
-    /// tiles of whole blocks give them among more.
+    /// Matrices that spread together give a few tokens on each architecture that spreads them the
+    /// floats that the tiles of whole blocks give them among more.
     #[test]
     fn whole_sums_are_the_tiles(
-        architecture in architecture(),
+        architecture in spreading(&FEW_BIT),
         each in vec(each(&FEW_BIT, FEW), 1..8),
         rows in (1..5_usize).prop_map(|warps| warps * 8),
         cols in select(vec![256_usize, 1024, 2304, 5120]),

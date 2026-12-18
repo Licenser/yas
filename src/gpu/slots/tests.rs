@@ -1,8 +1,6 @@
 use super::Slot;
 use crate::gguf::GgmlType;
-use crate::gpu::{
-    Buffer, Bytes, CopyMemory, Gpu, GpuMatrix, MATRIX_ALIGN, own_of_each_architecture,
-};
+use crate::gpu::{Buffer, Bytes, CopyMemory, Gpu, GpuMatrix, MATRIX_ALIGN, own_with_stand_ins};
 use crate::matrix::Matrix;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::thread;
@@ -36,7 +34,7 @@ fn products(gpu: &Gpu, matrix: &GpuMatrix) -> Vec<f32> {
 /// the matrices the slot held.
 #[test]
 fn matrices_of_any_size_a_slot_holds_take_it_over() {
-    for gpu in own_of_each_architecture() {
+    for gpu in own_with_stand_ins() {
         let large = [bytes(1.0, 80), bytes(100.0, 8)];
         let small = [bytes(-3.0, 4), bytes(7.0, 12)];
         let [large, small] = [&large, &small].map(|two| two.each_ref().map(|b| matrix(b)));
@@ -75,7 +73,7 @@ fn matrices_of_any_size_a_slot_holds_take_it_over() {
 #[test]
 fn a_slot_holds_no_more_than_its_bytes() {
     let bytes = bytes(0.0, 80);
-    for gpu in own_of_each_architecture() {
+    for gpu in own_with_stand_ins() {
         let memory = CopyMemory::new(&gpu, MATRIX_ALIGN).unwrap();
         let slots = memory.slots([Bytes(MATRIX_ALIGN)]);
         let reserve = || slots[0].reserve(&[matrix(&bytes)]).map(drop);

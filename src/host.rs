@@ -24,6 +24,27 @@ pub fn page() -> usize {
     })
 }
 
+/// Lets the process write the pages that hold `bytes`, mapped memory of its own.
+///
+/// # Errors
+///
+/// The system's error when it cannot change the pages' protection.
+pub(crate) fn make_writable(bytes: &[u8]) -> io::Result<()> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let at = bytes.as_ptr().cast_mut();
+    let first = at.wrapping_sub(at.addr() % page());
+    let len = (at.addr() + bytes.len()).next_multiple_of(page()) - first.addr();
+    let flags = libc::PROT_READ | libc::PROT_WRITE;
+    // SAFETY: the pages hold `bytes`, memory the process maps; only their protection changes.
+    if unsafe { libc::mprotect(first.cast(), len, flags) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// What reads of the file at `path` that bypass the page cache align their offsets, lengths and
 /// memory to: what its file system asks, and at least a page.
 pub(crate) fn block(path: &Path) -> usize {

@@ -6,7 +6,8 @@ use crate::experts::places::{Places, Settings};
 use crate::experts::profile::Profile;
 use crate::experts::{DECODED, Picks, PlaceId, STEP_TOKENS};
 use crate::gpu::{
-    Bytes, MATRIX_ALIGN, Own, own_of_each_architecture, several_of_each_architecture,
+    Bytes, MATRIX_ALIGN, Own, own_of_each_architecture, own_of_each_cuda_architecture,
+    several_of_each_architecture,
 };
 use crate::pass::reach::reaches;
 use crate::tokens::{Position, TokenCount, TokenId};
@@ -536,11 +537,11 @@ fn a_model_on_the_gpu_gives_the_references_logits() {
     }
 }
 
-/// Single tokens on the GPU, each block's work up to its routes captured into a graph, give the
-/// logits of the same work queued directly, bit for bit.
+/// Single tokens on a GPU that captures, each block's work up to its routes captured into a
+/// graph, give the logits of the same work queued directly, bit for bit.
 #[test]
 fn single_tokens_through_graphs_give_the_logits_of_their_work_queued() {
-    for gpu in own_of_each_architecture() {
+    for gpu in own_of_each_cuda_architecture() {
         let tiny = Reference::open("tiny.gguf");
         let gpus = std::slice::from_ref(&*gpu);
         // Short passes, so the keys' rows grow within the captures.
@@ -556,11 +557,12 @@ fn single_tokens_through_graphs_give_the_logits_of_their_work_queued() {
     }
 }
 
-/// Single tokens on the GPU that hand out the inputs of the layers they tap capture each block's
-/// work up to its routes into a graph, and give the logits and taps of that work queued directly.
+/// Single tokens on a GPU that captures, which hand out the inputs of the layers they tap, capture
+/// each block's work up to its routes into a graph, and give the logits and taps of that work
+/// queued directly.
 #[test]
 fn single_tokens_tapped_through_graphs_give_what_their_work_queued_gives() {
-    for gpu in own_of_each_architecture() {
+    for gpu in own_of_each_cuda_architecture() {
         let tiny = Reference::open("tiny.gguf");
         let gpus = std::slice::from_ref(&*gpu);
         let pass = TokenCount(4);
@@ -575,11 +577,12 @@ fn single_tokens_tapped_through_graphs_give_what_their_work_queued_gives() {
     }
 }
 
-/// Passes of a few tokens on the GPU, of changing sizes, that tap each token capture each block's
-/// work up to its routes into a graph, and give the logits and taps of that work queued directly.
+/// Passes of a few tokens on a GPU that captures, of changing sizes, that tap each token capture
+/// each block's work up to its routes into a graph, and give the logits and taps of that work
+/// queued directly.
 #[test]
 fn few_tokens_tapped_through_graphs_give_what_their_work_queued_gives() {
-    for gpu in own_of_each_architecture() {
+    for gpu in own_of_each_cuda_architecture() {
         let tiny = Reference::open("tiny.gguf");
         let gpus = std::slice::from_ref(&*gpu);
         let pass = TokenCount(4);

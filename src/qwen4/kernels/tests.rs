@@ -1,6 +1,6 @@
 use super::{
     GROUP_KEYS, HeadsIn, Kernels, MASK_BLOCK, Mask, MoeParts, PERSIST_TOKENS, Picks, Prepare,
-    READ_SHAPE, ROUTE_SHAPE, ReadShape, Route, RouteShape,
+    READ_SHAPE, ROUTE_SHAPE, ReadShape, Route, RouteShape, persistent_blocks,
 };
 use crate::fixture::assert_close;
 use crate::gguf::GgmlType;
@@ -424,6 +424,9 @@ proptest! {
         let width = copies * dim;
         let down = drawn(gpu, GgmlType::Q8_0, rank + if injects { copies } else { 0 }, width, seed);
         let up = drawn(gpu, GgmlType::Q8_0, width, rank, seed ^ 1);
+        if !runs_at_once(kernels, down.rows()) {
+            return Ok(());
+        }
         prop_assert!(kernels.reads_persistent(&down, &up, dim, copies));
         let all = values(seed ^ 2, tokens * width, 3.0);
         let weight = gpu.upload(&values(seed ^ 3, width, 1.5)).unwrap();
@@ -454,23 +457,39 @@ proptest! {
     }
 }
 
-/// The persistent read takes [`GgmlType::Q8_0`] projections of the shapes it has a kernel for and
-/// leaves the rest to the three kernels.
+/// The persistent read takes [`GgmlType::Q8_0`] projections of the shapes it has a kernel for,
+/// where the GPU runs its blocks at once, and leaves the rest to the three kernels.
 #[test]
 fn a_persistent_read_takes_the_shapes_it_has_kernels_for() {
     for kernels in KERNELS.each() {
         let gpu = kernels.gpu;
         let q8 = |rows, cols, seed| drawn(gpu, GgmlType::Q8_0, rows, cols, seed);
         let (down, up) = (q8(260, 8192, 1), q8(8192, 256, 2));
-        assert!(kernels.reads_persistent(&down, &up, 2048, 4));
+        let fits = runs_at_once(kernels, down.rows());
+        assert_eq!(kernels.reads_persistent(&down, &up, 2048, 4), fits);
         let q4_up = drawn(gpu, GgmlType::Q4_K, 8192, 256, 3);
         assert!(!kernels.reads_persistent(&down, &q4_up, 2048, 4));
         let named = |up| kernels.general_read([&down, up], 2048, 4);
-        assert_eq!(named(&up), None);
+        assert_eq!(named(&up).is_none(), fits);
         assert!(named(&q4_up).unwrap().contains("[Q8_0, Q4_K]"));
         assert!(!kernels.reads_persistent(&q8(258, 4096, 4), &q8(4096, 256, 5), 2048, 2));
         assert!(!kernels.reads_persistent(&q8(132, 8192, 6), &q8(8192, 128, 7), 2048, 4));
     }
+}
+
+/// Whether `kernels`' GPU runs at once every block that the persistent and routed reads through
+/// `down_rows` rows wait for at their barriers.
+fn runs_at_once(kernels: &Kernels, down_rows: usize) -> bool {
+    let ReadShape { copies, dim, .. } = READ_SHAPE;
+    let blocks = persistent_blocks(down_rows, dim, copies);
+    let read = |tokens| kernels.persistent_read(READ_SHAPE, tokens);
+    [
+        read(1),
+        read(PERSIST_TOKENS),
+        kernels.routed_read(ROUTE_SHAPE),
+    ]
+    .into_iter()
+    .all(|function| function.is_some() && blocks <= kernels.gpu.multiprocessors() as usize)
 }
 
 /// An f32 GPU matrix of `rows` rows of `values`, as a router loads.
@@ -510,6 +529,9 @@ proptest! {
         }
         let router = f32_matrix(gpu, &router, experts);
         let bias = gpu.upload(&bias).unwrap();
+        if !runs_at_once(kernels, down.rows()) {
+            return Ok(());
+        }
         prop_assert!(kernels.routes_in_read(&down, &up, &router, dim, copies, used));
 
         let mut want_rows = int8_rows(gpu, dim, dim);
@@ -533,7 +555,8 @@ proptest! {
     }
 }
 
-/// The routed read takes a read the persistent read takes and an f32 router it has a kernel for.
+/// The routed read takes a read the persistent read takes and an f32 router it has a kernel for,
+/// where the GPU runs its blocks at once.
 #[test]
 fn a_routed_read_takes_the_routers_it_has_kernels_for() {
     for kernels in KERNELS.each() {
@@ -541,7 +564,11 @@ fn a_routed_read_takes_the_routers_it_has_kernels_for() {
         let q8 = |rows, cols, seed| drawn(gpu, GgmlType::Q8_0, rows, cols, seed);
         let (down, up) = (q8(260, 8192, 1), q8(8192, 256, 2));
         let router = f32_matrix(gpu, &values(3, 256 * 2048, 0.05), 256);
-        assert!(kernels.routes_in_read(&down, &up, &router, 2048, 4, 8));
+        let fits = runs_at_once(kernels, down.rows());
+        assert_eq!(
+            kernels.routes_in_read(&down, &up, &router, 2048, 4, 8),
+            fits
+        );
         assert!(!kernels.routes_in_read(&down, &up, &router, 2048, 4, 6));
         let fewer = f32_matrix(gpu, &values(4, 128 * 2048, 0.05), 128);
         assert!(!kernels.routes_in_read(&down, &up, &fewer, 2048, 4, 8));

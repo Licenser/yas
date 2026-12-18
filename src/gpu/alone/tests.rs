@@ -1,6 +1,6 @@
 use super::{Alone, SPREAD};
 use crate::gguf::GgmlType;
-use crate::gpu::{Gpu, GpuMatrix, architecture, each_architecture, gpu_of, opened};
+use crate::gpu::{Gpu, GpuMatrix, architecture, each_architecture, gpu_of, opened, spreads_all};
 use crate::matrix::Matrix;
 use crate::quant::fixture::drawn;
 use proptest::collection::btree_set;
@@ -14,6 +14,9 @@ use std::time::Duration;
 
 /// The GPUs of the property that times, as timing a product keeps a GPU from every other thread.
 static OWN: LazyLock<Vec<Gpu>> = LazyLock::new(opened);
+
+/// The types of the matrices the property that times draws.
+const KINDS: [GgmlType; 3] = [GgmlType::Q4_K, GgmlType::Q8_0, GgmlType::IQ2_XS];
 
 /// More ways than a few counts of tokens have to be timed.
 const MANY: usize = 200;
@@ -38,12 +41,13 @@ proptest! {
     // Each case starts kernels on the GPU.
     #![proptest_config(ProptestConfig::with_cases(16))]
 
-    /// Products are the same bits before their ways were timed and after, the timing comes to an
-    /// end, and the sooner way gets known for every count of tokens that keeps coming.
+    /// On a GPU that spreads them, products are the same bits before their ways were timed and
+    /// after, the timing comes to an end, and the sooner way gets known for every count of tokens
+    /// that keeps coming.
     #[test]
     fn timing_changes_no_product(
-        gpu in select((0..OWN.len()).collect::<Vec<_>>()),
-        kind in select(vec![GgmlType::Q4_K, GgmlType::Q8_0, GgmlType::IQ2_XS]),
+        gpu in select((0..OWN.len()).filter(|&gpu| spreads_all(&OWN[gpu], &KINDS)).collect::<Vec<_>>()),
+        kind in select(KINDS.to_vec()),
         (count, warps) in (1..4_usize, 1..5_usize),
         cols in select(vec![256_usize, 1024, 2304]),
         tokens in btree_set(2..=8_usize, 1..4),

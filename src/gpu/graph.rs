@@ -10,7 +10,7 @@ use cudarc::driver::sys::CUstreamUpdateCaptureDependencies_flags::{
     self, CU_STREAM_ADD_CAPTURE_DEPENDENCIES, CU_STREAM_SET_CAPTURE_DEPENDENCIES,
 };
 use cudarc::driver::sys::{self, CUstreamCaptureMode, CUstreamCaptureStatus};
-use cudarc::driver::{CudaContext, DriverError, result};
+use cudarc::driver::{CudaStream, DriverError, result};
 use std::ops::Range;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,13 +58,14 @@ pub(super) struct Capture {
 }
 
 impl Capture {
-    pub(super) fn new(context: &Arc<CudaContext>) -> Result<Self, DriverError> {
-        Ok(Self {
+    /// The means to capture, its memory allocated on `allocating`.
+    pub(super) fn new(allocating: Queue) -> Self {
+        Self {
             held: Mutex::default(),
-            allocating: Queue::of_cuda(context.new_stream()?),
+            allocating,
             #[cfg(test)]
             on: AtomicBool::new(true),
-        })
+        }
     }
 }
 
@@ -196,14 +197,21 @@ impl<T> Drop for Beside<'_, T> {
 }
 
 impl Gpu {
-    /// Whether work may be captured: not while a tracer times the work on the GPU.
+    /// Whether work may be captured: on CUDA's GPUs, while no tracer times the work on the GPU.
     #[must_use]
     pub fn captures(&self) -> bool {
         #[cfg(test)]
         if !self.capture.on.load(Ordering::Relaxed) {
             return false;
         }
-        !probes::gpu_timing()
+        self.stream.cuda().is_some() && !probes::gpu_timing()
+    }
+
+    /// The CUDA stream of the GPU's work, for what only CUDA captures.
+    fn cuda_stream(&self) -> Result<&Arc<CudaStream>, GpuError> {
+        self.stream
+            .cuda()
+            .ok_or(GpuError::CudaOnly("capturing work into a graph"))
     }
 
     /// Lets work be captured or not.
@@ -228,7 +236,7 @@ impl Gpu {
         work: impl FnOnce() -> Result<R, GpuError>,
     ) -> Result<R, GpuError> {
         // Synced queues record events around each use of a buffer, which a capture cannot hold.
-        let context = self.stream.cuda().context();
+        let context = self.cuda_stream()?.context();
         assert!(!context.is_event_tracking(), "a capture of unsynced work");
         if let Some(launched) = &graph.launched {
             launched.synchronize()?;
@@ -253,12 +261,12 @@ impl Gpu {
         work: impl FnOnce() -> Result<R, GpuError>,
     ) -> Result<(R, Captured), GpuError> {
         // Relaxed, as memory for the capture's buffers and uploads comes from outside it.
-        (self.stream.cuda()).begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
+        let stream = self.cuda_stream()?;
+        stream.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
         let value = work();
         let mut graph = ptr::null_mut();
         // SAFETY: the stream captures; the driver writes what it captured to `graph`.
-        let ended =
-            unsafe { sys::cuStreamEndCapture(self.stream.cuda().cu_stream(), &raw mut graph) };
+        let ended = unsafe { sys::cuStreamEndCapture(stream.cu_stream(), &raw mut graph) };
         let captured = Captured(graph);
         let value = value?;
         ended.result()?;
@@ -276,18 +284,19 @@ impl Gpu {
     /// When `graph` holds no capture.
     pub fn launch(&self, graph: &mut Graph) -> Result<(), GpuError> {
         let exec = graph.exec.as_ref().expect("a capture to launch");
-        self.stream.cuda().context().bind_to_thread()?;
+        let stream = self.cuda_stream()?;
+        stream.context().bind_to_thread()?;
         // Ahead of the graph, as a graph's own copies wait for those queued on the copy engine.
         for (to, values) in &graph.held.uploads {
             let mut to = *to;
             for piece in graph.held.values[values.clone()].chunks(INLINE_PIECE) {
                 // SAFETY: the capture's work holds the memory at `to`, of as many bytes.
-                unsafe { result::memcpy_htod_async(to, piece, self.stream.cuda().cu_stream()) }?;
+                unsafe { result::memcpy_htod_async(to, piece, stream.cu_stream()) }?;
                 to += piece.len() as u64;
             }
         }
         // SAFETY: the graph is live, its memory held until its launch is done.
-        unsafe { sys::cuGraphLaunch(exec.0, self.stream.cuda().cu_stream()) }.result()?;
+        unsafe { sys::cuGraphLaunch(exec.0, stream.cu_stream()) }.result()?;
         match &graph.launched {
             Some(launched) => launched.record(&self.stream)?,
             None => graph.launched = Some(self.stream.record(LANDED)?),
@@ -342,13 +351,16 @@ impl Gpu {
 
     /// The nodes the stream's next captured work depends on, while the stream captures.
     fn dependencies(&self) -> Result<Option<Vec<sys::CUgraphNode>>, GpuError> {
+        let Some(stream) = self.stream.cuda() else {
+            return Ok(None);
+        };
         let mut status = CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE;
         let (mut nodes, mut count) = (ptr::null(), 0);
         // SAFETY: the driver writes the stream's status and, while it captures, where its
         // dependencies lie, until the next call on the stream.
         let found = unsafe {
             sys::cuStreamGetCaptureInfo_v3(
-                self.stream.cuda().cu_stream(),
+                stream.cu_stream(),
                 &raw mut status,
                 ptr::null_mut(),
                 ptr::null_mut(),
@@ -382,10 +394,11 @@ impl Gpu {
         } else {
             nodes.as_ptr().cast_mut()
         };
+        let stream = self.cuda_stream()?;
         // SAFETY: the nodes are of the stream's capture; the driver reads `nodes.len()` of them.
         let updated = unsafe {
             sys::cuStreamUpdateCaptureDependencies_v2(
-                self.stream.cuda().cu_stream(),
+                stream.cu_stream(),
                 at,
                 ptr::null(),
                 nodes.len(),

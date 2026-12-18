@@ -2,6 +2,9 @@
 //! own.
 
 use super::{Architecture, Bytes, Gpu, Ordinal};
+use crate::backend::Few;
+use crate::gguf::GgmlType;
+use crate::quant::WeightType;
 use proptest::prelude::*;
 use proptest::sample::select;
 use std::ops::Deref;
@@ -22,17 +25,48 @@ pub(crate) fn opened() -> Vec<Gpu> {
     ordinals.map(|ordinal| Gpu::new(ordinal).unwrap()).collect()
 }
 
-/// The GPUs of [`each_architecture`] one after another, each for the caller alone while it holds it,
-/// as a model takes a GPU's memory and queues for itself while it runs a pass.
+/// The ordinals of [`Gpu::roomiest_of_each_architecture`] that models run on: a GPU that stands in
+/// for another card's architecture runs the tests of kernels and queues, as models run alike on each.
+fn for_models() -> impl Iterator<Item = Ordinal> {
+    let ordinals = Gpu::roomiest_of_each_architecture().unwrap().into_iter();
+    ordinals.filter(|&ordinal| !super::stands_in(ordinal).unwrap())
+}
+
+/// The GPUs of [`for_models`], opened anew.
+pub(crate) fn opened_for_models() -> Vec<Gpu> {
+    for_models()
+        .map(|ordinal| Gpu::new(ordinal).unwrap())
+        .collect()
+}
+
+/// The GPUs of [`each_architecture`] that models run on one after another, each for the caller alone
+/// while it holds it, as a model takes a GPU's memory and queues for itself while it runs a pass.
 pub(crate) fn own_of_each_architecture() -> impl Iterator<Item = Own> {
     several_of_each_architecture().map(|[own]| own)
+}
+
+/// As [`own_of_each_architecture`], also on the GPUs that stand in for another card's architecture,
+/// for the tests of each API's queues and memory.
+pub(crate) fn own_with_stand_ins() -> impl Iterator<Item = Own> {
+    let ordinals = Gpu::roomiest_of_each_architecture().unwrap().into_iter();
+    ordinals.map(Own::several).map(|[own]| own)
+}
+
+/// [`own_of_each_architecture`] of the architectures CUDA runs, for what only CUDA has: graphs,
+/// memory pools, waits in a stream for a word in memory.
+pub(crate) fn own_of_each_cuda_architecture() -> impl Iterator<Item = Own> {
+    let cuda = super::cuda_count().unwrap();
+    let ordinals = Gpu::roomiest_of_each_architecture().unwrap().into_iter();
+    let owned = ordinals
+        .filter(move |ordinal| ordinal.0 < cuda)
+        .map(Own::several);
+    owned.map(|[own]| own)
 }
 
 /// As [`own_of_each_architecture`], `N` GPUs of each architecture at once: one GPU opened `N` times,
 /// each with memory and queues apart from the others'.
 pub(crate) fn several_of_each_architecture<const N: usize>() -> impl Iterator<Item = [Own; N]> {
-    let ordinals = Gpu::roomiest_of_each_architecture().unwrap().into_iter();
-    let owned = ordinals.map(Own::several);
+    let owned = for_models().map(Own::several);
     owned.inspect(|gpus| println!("on {:?}", gpus.first().map(|gpu| gpu.architecture())))
 }
 
@@ -113,6 +147,11 @@ pub(crate) fn in_turn() -> impl Iterator<Item = &'static Gpu> {
     (each_architecture().iter()).inspect(|gpu| println!("on {:?}", gpu.architecture()))
 }
 
+/// [`in_turn`] of the architectures CUDA runs, for what only CUDA has.
+pub(crate) fn cuda_in_turn() -> impl Iterator<Item = &'static Gpu> {
+    in_turn().filter(|gpu| gpu.stream.cuda().is_some())
+}
+
 /// Set in a process that runs one test alone.
 const ALONE: &str = "YAS_TEST_ALONE";
 
@@ -145,6 +184,23 @@ fn run_alone(name: &str) {
 pub(crate) fn architecture() -> impl Strategy<Value = Architecture> {
     let gpus = each_architecture().iter();
     select(gpus.map(Gpu::architecture).collect::<Vec<_>>())
+}
+
+/// The architecture of one of [`each_architecture`] whose kernels spread a few tokens' products
+/// of matrices of each of `kinds`, each as likely.
+pub(crate) fn spreading(kinds: &[GgmlType]) -> impl Strategy<Value = Architecture> + use<> {
+    let gpus = each_architecture()
+        .iter()
+        .filter(|gpu| spreads_all(gpu, kinds));
+    select(gpus.map(Gpu::architecture).collect::<Vec<_>>())
+}
+
+/// Whether `gpu`'s kernels spread a few tokens' products of matrices of each of `kinds` over its
+/// multiprocessors.
+pub(crate) fn spreads_all(gpu: &Gpu, kinds: &[GgmlType]) -> bool {
+    let spreads = |kind| (WeightType::of(kind)).and_then(|kind| gpu.levels_of(kind));
+    (kinds.iter())
+        .all(|&kind| spreads(kind).is_some_and(|levels| !matches!(levels.few, Few::Apart)))
 }
 
 /// The one of [`each_architecture`] of `architecture`.
