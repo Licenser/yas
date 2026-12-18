@@ -1,7 +1,7 @@
 //! A layer's routed experts in memory, the last of the places they lie in.
 
 use crate::experts::{Copies, Expert, ExpertId, Picks};
-use crate::gpu::{Bytes, CopyMemory, Gpu, GpuError, GpuMatrix, SPAN_ALIGN};
+use crate::gpu::{Arriving, Bytes, CopyMemory, Gpu, GpuError, GpuMatrix, SPAN_ALIGN};
 use crate::matrix::{Matrix, Space};
 use crate::weights::Weights;
 use std::ops::Range;
@@ -223,47 +223,104 @@ pub(super) fn copy_layers<'g>(
     layers: &[(&Routed, Vec<ExpertId>)],
     memory: &mut CopyMemory,
 ) -> Result<Vec<Copies<'g>>, GpuError> {
-    let mut held: Vec<Part> = Vec::new();
-    for (layer, (routed, ids)) in layers.iter().enumerate() {
-        for &id in ids {
-            let (Some(space), Some(matrices)) = (routed.space(id), routed.in_memory(id)) else {
-                continue;
-            };
-            let (region, mut end) = space.in_region();
-            held.extend(matrices.into_iter().enumerate().map(|(m, matrix)| {
-                let start = end;
-                end += matrix.bytes().len();
-                Part {
-                    of: ((layer, id), m),
-                    matrix,
-                    region,
-                    at: start..end,
-                }
-            }));
+    let mut coming = Coming::laid(gpu, layers, memory)?;
+    coming.queue(gpu, memory, Bytes(usize::MAX))?;
+    let layers: Vec<&Routed> = layers.iter().map(|&(routed, _)| routed).collect();
+    Ok(coming.copies(gpu, &layers, memory))
+}
+
+/// Copies of layers' experts laid out in a GPU's memory, which are queued piece by piece.
+#[derive(Debug)]
+pub(super) struct Coming {
+    arriving: Arriving,
+    /// Which of the layers each matrix arriving is of, and which of its expert's it is.
+    of: Vec<((usize, ExpertId), usize)>,
+}
+
+impl Coming {
+    /// Those of each of `layers`' experts named beside it that memory holds, laid out in `memory` of
+    /// `gpu`.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot hold them.
+    pub(super) fn laid(
+        gpu: &Gpu,
+        layers: &[(&Routed, Vec<ExpertId>)],
+        memory: &mut CopyMemory,
+    ) -> Result<Self, GpuError> {
+        let mut held: Vec<Part> = Vec::new();
+        for (layer, (routed, ids)) in layers.iter().enumerate() {
+            for &id in ids {
+                let (Some(space), Some(matrices)) = (routed.space(id), routed.in_memory(id)) else {
+                    continue;
+                };
+                let (region, mut end) = space.in_region();
+                held.extend(matrices.into_iter().enumerate().map(|(m, matrix)| {
+                    let start = end;
+                    end += matrix.bytes().len();
+                    Part {
+                        of: ((layer, id), m),
+                        matrix,
+                        region,
+                        at: start..end,
+                    }
+                }));
+            }
         }
+        held.sort_by_key(|held| (held.region.as_ptr(), held.at.start));
+        let arriving = if held.is_empty() {
+            Arriving::default()
+        } else {
+            let matrices: Vec<Matrix> = held.iter().map(|held| held.matrix).collect();
+            // SAFETY: the experts' memory is the model's, which outlives the copies, and stays
+            // theirs while they are on their way.
+            unsafe { gpu.lay_within(&runs(&held), &matrices, memory) }?
+        };
+        let of = held.iter().map(|part| part.of).collect();
+        Ok(Self { arriving, of })
     }
-    held.sort_by_key(|held| (held.region.as_ptr(), held.at.start));
-    let mut copies: Vec<Copies> = (layers.iter())
-        .map(|(routed, _)| Copies::none(routed.count()))
-        .collect();
-    if held.is_empty() {
-        return Ok(copies);
+
+    /// Queues the copies of the next `most` bytes into `memory`, where they are laid out, on the
+    /// copies of `gpu`; gives how many there were.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot queue them.
+    pub(super) fn queue(
+        &mut self,
+        gpu: &Gpu,
+        memory: &mut CopyMemory,
+        most: Bytes,
+    ) -> Result<Bytes, GpuError> {
+        if self.arriving.is_queued() {
+            return Ok(Bytes(0));
+        }
+        gpu.queue_piece(&mut self.arriving, memory, most)
     }
-    let matrices: Vec<Matrix> = held.iter().map(|held| held.matrix).collect();
-    // SAFETY: the experts' memory is the model's, which outlives the copies, and stays theirs while
-    // they are on their way.
-    let on_card = unsafe { gpu.copy_within(&runs(&held), &matrices, memory) }?;
-    let mut parts: Vec<_> = (held.iter().map(|part| part.of).zip(on_card)).collect();
-    parts.sort_by_key(|&(of, _)| of);
-    let mut parts = parts.into_iter();
-    while let (Some(((expert, _), gate)), Some((_, up)), Some((_, down))) =
-        (parts.next(), parts.next(), parts.next())
-    {
-        let (layer, id) = expert;
-        let copy = layers[layer].0.copy(gpu, id, [gate, up, down]);
-        copies[layer].put(id, copy);
+
+    /// The copies in `memory` of `gpu`, once all are queued, by the `layers` they are of.
+    pub(super) fn copies<'g>(
+        self,
+        gpu: &'g Gpu,
+        layers: &[&Routed],
+        memory: &CopyMemory,
+    ) -> Vec<Copies<'g>> {
+        let on_card = self.arriving.matrices(memory);
+        let mut copies: Vec<Copies> = (layers.iter())
+            .map(|routed| Copies::none(routed.count()))
+            .collect();
+        let mut parts: Vec<_> = self.of.into_iter().zip(on_card).collect();
+        parts.sort_by_key(|&(of, _)| of);
+        let mut parts = parts.into_iter();
+        while let (Some(((expert, _), gate)), Some((_, up)), Some((_, down))) =
+            (parts.next(), parts.next(), parts.next())
+        {
+            let (layer, id) = expert;
+            copies[layer].put(id, layers[layer].copy(gpu, id, [gate, up, down]));
+        }
+        copies
     }
-    Ok(copies)
 }
 
 /// One of the matrices of an expert of a layer, by its index among them, and where in memory it lies.

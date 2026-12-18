@@ -42,7 +42,7 @@ use cudarc::driver::{CudaContext, CudaModule, CudaStream, DriverError, result};
 use half::f16;
 use opencl as cl;
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::CStr;
 use std::marker::PhantomData;
 use std::mem::{self, ManuallyDrop};
@@ -420,11 +420,11 @@ pub(crate) const fn int8_row_bytes(cols: usize) -> usize {
 /// to this many bytes.
 pub(crate) const MATRIX_ALIGN: usize = 16;
 
-/// Where each span of [`Gpu::copy_within`] starts, a multiple of the alignment CUDA allocates at.
+/// Where each span of [`Gpu::lay_within`] starts, a multiple of the alignment CUDA allocates at.
 pub(crate) const SPAN_ALIGN: usize = 256;
 
-/// GPU memory that [`Gpu::copy_within`] copies matrices into, taken again for later copies once
-/// the matrices copied into it are dropped.
+/// GPU memory that [`Gpu::lay_within`] lays matrices out in, taken again for later ones once the
+/// matrices copied into it are dropped.
 #[derive(Debug, Default)]
 pub struct CopyMemory(Option<Arc<Slice<u8>>>);
 
@@ -469,6 +469,42 @@ impl CopyMemory {
     #[must_use]
     pub fn size(&self) -> Bytes {
         Bytes(self.0.as_ref().map_or(0, |memory| memory.len()))
+    }
+}
+
+/// Matrices laid out in a [`CopyMemory`], whose copies [`Gpu::queue_piece`] queues bit by bit.
+#[derive(Debug, Default)]
+pub struct Arriving {
+    /// The host memory still to copy, and where in the GPU's each span goes.
+    spans: VecDeque<(*const [u8], usize)>,
+    /// Each matrix's type, rows and columns, and where it lies.
+    matrices: Vec<(WeightType, (i32, i32), Range<usize>)>,
+}
+
+impl Arriving {
+    /// Whether every copy is queued.
+    #[must_use]
+    pub fn is_queued(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    /// The matrices in `memory`, for work that waits for their copies.
+    ///
+    /// # Panics
+    ///
+    /// When copies are still to be queued, or `memory` holds nothing.
+    #[must_use]
+    pub fn matrices(self, memory: &CopyMemory) -> Vec<GpuMatrix> {
+        assert!(self.is_queued(), "every copy queued");
+        let matrix = |(kind, (rows, cols), at)| GpuMatrix {
+            kind,
+            rows,
+            cols,
+            memory: Arc::clone(memory.0.as_ref().expect("the copies' memory")),
+            at,
+            column_parts: 1,
+        };
+        self.matrices.into_iter().map(matrix).collect()
     }
 }
 
@@ -3265,13 +3301,13 @@ impl Gpu {
         })
     }
 
-    /// Copies of `matrices`, each of which lies within one of `spans`, made by a copy of each span
-    /// into `memory`, one after another, on the stream of copies.
+    /// Lays `matrices`, each of which lies within one of `spans`, out in `memory` for copies of the
+    /// spans, one after another, which [`Gpu::queue_piece`] queues.
     ///
     /// # Safety
     ///
     /// `spans` stay as they are until the GPU has done the copies: from page-locked memory the GPU
-    /// copies after this returns.
+    /// copies after they are queued.
     ///
     /// # Errors
     ///
@@ -3280,15 +3316,12 @@ impl Gpu {
     /// # Panics
     ///
     /// When a matrix's bytes lie outside every span.
-    pub unsafe fn copy_within(
+    pub unsafe fn lay_within(
         &self,
         spans: &[&[u8]],
         matrices: &[Matrix],
         memory: &mut CopyMemory,
-    ) -> Result<Vec<GpuMatrix>, GpuError> {
-        let shapes = (matrices.iter())
-            .map(Self::shape)
-            .collect::<Result<Vec<_>, _>>()?;
+    ) -> Result<Arriving, GpuError> {
         let mut starts = Vec::with_capacity(spans.len());
         let mut end = 0_usize;
         for span in spans {
@@ -3311,34 +3344,62 @@ impl Gpu {
             );
             start + offset..start + offset + matrix.bytes().len()
         };
-        let places: Vec<Range<usize>> = matrices.iter().map(place).collect();
+        let laid = |matrix: &Matrix| Ok((matrix.kind(), Self::shape(matrix)?, place(matrix)));
+        let matrices = (matrices.iter().map(laid)).collect::<Result<_, GpuError>>()?;
         let fits = (memory.0.as_mut().and_then(Arc::get_mut)).is_some_and(|m| m.len() >= end);
         if !fits {
             // Let go of it first, so that memory held by nothing else goes back to the pool.
             memory.0 = None;
-            // SAFETY: the copies queued next write every byte the matrices read.
+            // SAFETY: the copies write every byte the matrices read.
             memory.0 = Some(Arc::new(unsafe { self.copies.alloc::<u8>(end.max(1)) }?));
         }
-        let shared = memory.0.as_mut().expect("memory for the copies");
-        let whole = Arc::get_mut(shared).expect("memory the copies hold alone");
-        timed_on(&self.copy_timing, &self.copies, c"upload", end, || {
-            for (span, &start) in spans.iter().zip(&starts) {
-                let mut to = whole.slice_mut(start..start + span.len());
-                self.copies.upload(span, &mut to)?;
+        let spans = spans.iter().map(|&span| ptr::from_ref(span)).zip(starts);
+        Ok(Arriving {
+            spans: spans.collect(),
+            matrices,
+        })
+    }
+
+    /// Queues the copies of the next `most` bytes of `arriving`, or of those left, into `memory`,
+    /// where they are laid out, on the stream of copies; gives how many.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot queue them.
+    ///
+    /// # Panics
+    ///
+    /// When `memory` is not the one they are laid out in.
+    pub fn queue_piece(
+        &self,
+        arriving: &mut Arriving,
+        memory: &mut CopyMemory,
+        most: Bytes,
+    ) -> Result<Bytes, GpuError> {
+        let (mut pieces, mut room) = (Vec::new(), most.0);
+        while let Some((span, start)) = arriving.spans.pop_front() {
+            let take = room.min(span.len());
+            // SAFETY: the span stays as it is until the GPU has done its copy, as
+            // [`Gpu::lay_within`] demands.
+            let (piece, rest) = unsafe { &*span }.split_at(take);
+            pieces.push((piece, start));
+            room -= take;
+            if !rest.is_empty() {
+                arriving.spans.push_front((rest, start + take));
+                break;
+            }
+        }
+        let bytes = most.0 - room;
+        let whole =
+            (memory.0.as_mut().and_then(Arc::get_mut)).expect("memory the copies hold alone");
+        timed_on(&self.copy_timing, &self.copies, c"upload", bytes, || {
+            for (piece, start) in pieces {
+                let mut to = whole.slice_mut(start..start + piece.len());
+                self.copies.upload(piece, &mut to)?;
             }
             Ok(())
         })?;
-        let memory = Arc::clone(shared);
-        Ok((matrices.iter().zip(shapes).zip(places))
-            .map(|((matrix, (rows, cols)), at)| GpuMatrix {
-                kind: matrix.kind(),
-                rows,
-                cols,
-                memory: Arc::clone(&memory),
-                at,
-                column_parts: 1,
-            })
-            .collect())
+        Ok(Bytes(bytes))
     }
 
     /// Copies the bytes of `matrix` into `to`, host memory of as many bytes, on the stream of

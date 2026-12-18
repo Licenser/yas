@@ -31,6 +31,32 @@ static KINDS: LazyLock<[Vec<GgmlType>; 2]> = LazyLock::new(|| {
     [floats, levels].map(|kinds| kinds.into_iter().map(WeightType::ggml).collect())
 });
 
+/// Pieces that take in all there is to copy.
+const WHOLE: Bytes = Bytes(usize::MAX);
+
+/// Copies of `matrices` within `spans` into `memory` of `gpu`, queued `piece` bytes at a time.
+///
+/// # Safety
+///
+/// As [`Gpu::lay_within`].
+unsafe fn copied_within(
+    gpu: &Gpu,
+    spans: &[&[u8]],
+    matrices: &[Matrix],
+    memory: &mut CopyMemory,
+    piece: Bytes,
+) -> Vec<GpuMatrix> {
+    // SAFETY: as the caller ensures.
+    let mut arriving = unsafe { gpu.lay_within(spans, matrices, memory) }.unwrap();
+    let mut left = spans.iter().map(|span| span.len()).sum();
+    while !arriving.is_queued() {
+        let queued = gpu.queue_piece(&mut arriving, memory, piece).unwrap();
+        assert_eq!(queued, piece.min(Bytes(left)));
+        left -= queued.0;
+    }
+    arriving.matrices(memory)
+}
+
 /// The roomiest of [`each_architecture`] that multiplies the IQ types' whole blocks at a time.
 pub(super) fn gpu_in_whole_blocks() -> &'static Gpu {
     each_architecture()
@@ -1297,7 +1323,7 @@ fn matrices_copied_in_spans_multiply_as_copied_alone() {
         let spans = [&span[..split], &span[split..]];
         let mut memory = CopyMemory::new(gpu, span.len() + spans.len() * SPAN_ALIGN).unwrap();
         // SAFETY: `span` outlives the copy.
-        let copies = unsafe { gpu.copy_within(&spans, &matrices, &mut memory) }.unwrap();
+        let copies = unsafe { copied_within(gpu, &spans, &matrices, &mut memory, WHOLE) };
         let alone: Vec<GpuMatrix> = matrices.iter().map(|m| gpu.matrix(m).unwrap()).collect();
         for ((copy, alone), matrix) in copies.iter().zip(&alone).zip(&matrices) {
             let held = gpu.stream.download(&copy.bytes()).unwrap();
@@ -1334,6 +1360,33 @@ fn matrices_copied_in_spans_multiply_as_copied_alone() {
     }
 }
 
+/// Matrices whose copies are queued in pieces of any size hold the bytes they hold in memory,
+/// whichever spans the pieces end in.
+#[test]
+fn matrices_copied_in_pieces_hold_their_bytes() {
+    for gpu in in_turn() {
+        let mut rng = StdRng::seed_from_u64(15);
+        let spans = [(); 3].map(|()| drawn(GgmlType::Q8_0, 4, 256, &mut rng));
+        let matrices: Vec<Matrix> = (spans.iter())
+            .map(|bytes| Matrix::new(GgmlType::Q8_0, &[256, 4], bytes).unwrap())
+            .collect();
+        let spans = spans.each_ref().map(Vec::as_slice);
+        let size = spans[0].len();
+        for piece in [1 + size / 3, size, size + 1, 2 * size].map(Bytes) {
+            let mut memory = CopyMemory::default();
+            // SAFETY: the spans outlive the copies.
+            let copies = unsafe { copied_within(gpu, &spans, &matrices, &mut memory, piece) };
+            for (copy, span) in copies.iter().zip(spans) {
+                assert_eq!(
+                    gpu.stream.download(&copy.bytes()).unwrap(),
+                    span,
+                    "{piece:?}"
+                );
+            }
+        }
+    }
+}
+
 /// A copy never writes over memory whose matrices still live, and takes it again once they are
 /// gone.
 #[test]
@@ -1345,9 +1398,7 @@ fn copies_take_their_memory_again_once_its_matrices_are_gone() {
         let mut copy = |bytes: &[u8]| {
             let matrix = Matrix::new(GgmlType::Q8_0, &[256, 4], bytes).unwrap();
             // SAFETY: the bytes outlive the copy.
-            unsafe { gpu.copy_within(&[bytes], &[matrix], &mut memory) }
-                .unwrap()
-                .remove(0)
+            unsafe { copied_within(gpu, &[bytes], &[matrix], &mut memory, WHOLE) }.remove(0)
         };
         let held = |copy: &GpuMatrix| gpu.stream.download(&copy.bytes()).unwrap();
         let (first, second) = (copy(&a), copy(&b));
@@ -1375,7 +1426,7 @@ fn parts_fill_matrices_that_share_their_memory() {
             .map(|bytes| Matrix::new(GgmlType::Q8_0, &[cols as u64, rows as u64], bytes).unwrap());
         let mut memory = CopyMemory::new(gpu, zeros.len() + SPAN_ALIGN).unwrap();
         // SAFETY: `zeros` outlives the copy, done below.
-        let copies = unsafe { gpu.copy_within(&[&zeros], &matrices, &mut memory) }.unwrap();
+        let copies = unsafe { copied_within(gpu, &[&zeros], &matrices, &mut memory, WHOLE) };
         gpu.synchronize().unwrap();
         let [mut first, mut second]: [GpuMatrix; 2] = copies.try_into().unwrap();
         let half = a.len() / 2;
@@ -1856,7 +1907,7 @@ fn lent_memory_goes_back_whole() {
         let [all, unused] = pooled(lent.0).unwrap();
         assert!(all - unused >= 8 << 20, "the memory is in use");
         // SAFETY: `bytes` outlives the copy.
-        let copies = unsafe { gpu.copy_within(&[&bytes], &[matrix], &mut memory) }.unwrap();
+        let copies = unsafe { copied_within(gpu, &[&bytes], &[matrix], &mut memory, WHOLE) };
         assert_eq!(memory.size(), Bytes::mib(8));
         drop(memory);
         let held = gpu.stream.download(&copies[0].bytes()).unwrap();
