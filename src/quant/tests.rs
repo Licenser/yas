@@ -1,10 +1,10 @@
-use super::{QuantError, WeightType, decoder, dequantize};
+use super::{QuantError, WeightType, decoder_of, dequantize};
 use crate::gguf::GgmlType;
 use proptest::collection::vec;
 use proptest::prelude::*;
 
 /// Blocks, and the values gguf-py decodes them to, written by `testdata/generate.py`.
-const VECTORS: [(GgmlType, &[u8], &[u8]); 23] = [
+const VECTORS: [(GgmlType, &[u8], &[u8]); 24] = [
     (
         GgmlType::F16,
         include_bytes!("testdata/F16.blocks"),
@@ -120,6 +120,11 @@ const VECTORS: [(GgmlType, &[u8], &[u8]); 23] = [
         include_bytes!("testdata/Q2_0.blocks"),
         include_bytes!("testdata/Q2_0.values"),
     ),
+    (
+        GgmlType::F8_E4M3,
+        include_bytes!("testdata/F8_E4M3.blocks"),
+        include_bytes!("testdata/F8_E4M3.values"),
+    ),
 ];
 
 fn floats(bytes: &[u8]) -> Vec<f32> {
@@ -144,14 +149,20 @@ fn decoders_decode_as_dequantize_does() {
         let mut out = decode(kind, blocks);
         let expected = out.clone();
         out.fill(f32::NAN);
-        decoder(WeightType::of(kind).unwrap())(blocks, &mut out);
+        decoder_of(kind).unwrap()(blocks, &mut out);
         assert_eq!(out, expected, "{kind}");
     }
 }
 
 #[test]
+fn e4m3_values_of_all_ones_are_no_numbers() {
+    let decoded = decode(GgmlType::F8_E4M3, &[0x7F, 0xFF]);
+    assert!(decoded.iter().all(|value| value.is_nan()));
+}
+
+#[test]
 fn types_that_no_place_multiplies_are_none_of_weights() {
-    for kind in [GgmlType::Q8_1, GgmlType::I32] {
+    for kind in [GgmlType::Q8_1, GgmlType::I32, GgmlType::F8_E4M3] {
         assert_eq!(WeightType::of(kind), None);
     }
 }

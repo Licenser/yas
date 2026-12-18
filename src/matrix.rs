@@ -11,7 +11,7 @@ use crate::host;
 use crate::ops::dot;
 use crate::probes;
 use crate::quant::int8::{self, Product, Q8Token};
-use crate::quant::{Decode, WeightType, decoder};
+use crate::quant::{Decode, WeightType, decoder_of};
 use crate::quickest::Quickest;
 use crate::threads::crew;
 use std::cell::RefCell;
@@ -122,6 +122,8 @@ struct Layout {
 pub enum MatrixError {
     #[error("{0} values cannot be decoded")]
     Unsupported(GgmlType),
+    #[error("{0} values are looked up, not multiplied")]
+    LookedUp(GgmlType),
     #[error("expected {expected} dimensions, found {found:?}")]
     Dimensions { expected: usize, found: Vec<u64> },
     #[error("rows of {cols} {kind} values are not whole blocks")]
@@ -160,7 +162,7 @@ impl<'a> Table<'a> {
         count: u64,
         bytes: &'a [u8],
     ) -> Result<(Self, usize), MatrixError> {
-        let decode = (WeightType::of(kind).map(decoder)).ok_or(MatrixError::Unsupported(kind))?;
+        let decode = decoder_of(kind).ok_or(MatrixError::Unsupported(kind))?;
         let layout = kind.layout().ok_or(MatrixError::Unsupported(kind))?;
         let blocks = usize::try_from(cols)
             .ok()
@@ -236,7 +238,7 @@ impl<'a> Matrix<'a> {
     ///
     /// # Errors
     ///
-    /// As [`Table::new`].
+    /// As [`Table::new`], and [`MatrixError::LookedUp`] for a `kind` that only tables hold.
     pub fn new(kind: GgmlType, dims: &[u64], bytes: &'a [u8]) -> Result<Self, MatrixError> {
         Table::new(kind, dims, bytes).and_then(Self::of)
     }
@@ -245,7 +247,7 @@ impl<'a> Matrix<'a> {
     ///
     /// # Errors
     ///
-    /// As [`Table::new`].
+    /// As [`Table::new`], and [`MatrixError::LookedUp`] for a `kind` that only tables hold.
     pub fn stack(kind: GgmlType, dims: &[u64], bytes: &'a [u8]) -> Result<Vec<Self>, MatrixError> {
         let &[cols, rows, count] = dims else {
             return Err(MatrixError::Dimensions {
@@ -275,7 +277,7 @@ impl<'a> Matrix<'a> {
             row_bytes,
             bytes,
         } = table;
-        let kind = WeightType::of(kind).ok_or(MatrixError::Unsupported(kind))?;
+        let kind = WeightType::of(kind).ok_or(MatrixError::LookedUp(kind))?;
         Ok(Self {
             layout: Layout {
                 kind,

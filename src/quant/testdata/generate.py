@@ -48,12 +48,15 @@ def finite_scales(kind, block):
 
 
 out = Path(sys.argv[1])
-for kind in (T.F16, T.BF16, T.Q8_0, T.Q5_K, T.Q6_K, T.IQ2_XXS, T.IQ2_XS, T.IQ1_M, T.MXFP4, T.IQ3_XXS, T.IQ1_S, T.IQ3_S, T.IQ2_S, T.Q4_K, T.IQ4_NL, T.Q2_K, T.Q3_K, T.IQ4_XS, T.Q4_0, T.Q4_1, T.Q5_0, T.Q5_1, T.Q2_0):
+for kind in (T.F16, T.BF16, T.Q8_0, T.Q5_K, T.Q6_K, T.IQ2_XXS, T.IQ2_XS, T.IQ1_M, T.MXFP4, T.IQ3_XXS, T.IQ1_S, T.IQ3_S, T.IQ2_S, T.Q4_K, T.IQ4_NL, T.Q2_K, T.Q3_K, T.IQ4_XS, T.Q4_0, T.Q4_1, T.Q5_0, T.Q5_1, T.Q2_0, T.F8_E4M3):
     elements, size = GGML_QUANT_SIZES[kind]
     if elements == 1:
         values = rng.uniform(-1e3, 1e3, 256 * BLOCKS).astype(np.float32)
         if kind == T.F16:
             raw = values.astype("<f2").view(np.uint8)
+        elif kind == T.F8_E4M3:
+            # Every byte that stands for a number.
+            raw = np.array([byte for byte in range(256) if byte & 0x7F != 0x7F], dtype=np.uint8)
         else:
             raw = (values.view(np.uint32) >> 16).astype("<u2").view(np.uint8)
     else:

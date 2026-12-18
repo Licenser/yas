@@ -147,6 +147,19 @@ pub fn decoder(kind: WeightType) -> Decode {
     }
 }
 
+/// The decoder for what a file holds as `kind`, if there is one: weights, or values that only tables hold.
+#[must_use]
+pub fn decoder_of(kind: GgmlType) -> Option<Decode> {
+    match kind {
+        GgmlType::F8_E4M3 => Some(|bytes, out| {
+            each(bytes, out, |b: &[u8; 1], o: &mut [f32; 1]| {
+                o[0] = f8_e4m3(b[0]);
+            });
+        }),
+        _ => WeightType::of(kind).map(decoder),
+    }
+}
+
 /// Decodes `bytes`, whole blocks of `kind`, into `out`.
 ///
 /// # Errors
@@ -154,9 +167,7 @@ pub fn decoder(kind: WeightType) -> Decode {
 /// [`QuantError::Unsupported`] for types without a decoder, [`QuantError::Length`] when `bytes`
 /// is not whole blocks or `out` does not hold exactly their values.
 pub fn dequantize(kind: GgmlType, bytes: &[u8], out: &mut [f32]) -> Result<(), QuantError> {
-    let decode = WeightType::of(kind)
-        .map(decoder)
-        .ok_or(QuantError::Unsupported(kind))?;
+    let decode = decoder_of(kind).ok_or(QuantError::Unsupported(kind))?;
     let layout = kind.layout().ok_or(QuantError::Unsupported(kind))?;
     if !bytes.len().is_multiple_of(layout.bytes)
         || bytes.len() / layout.bytes * layout.block != out.len()
@@ -572,6 +583,18 @@ fn q2_0(block: &[u8; 18], out: &mut [f32; 64]) {
     for (four, &q) in out.as_chunks_mut::<4>().0.iter_mut().zip(&block[2..]) {
         *four = std::array::from_fn(|j| d * f32::from((q >> (2 * j) & 3).cast_signed() - 1));
     }
+}
+
+/// A sign, a 4-bit exponent 7 above its own and a 3-bit mantissa: eighths of 2^-6 under exponent 0, no
+/// number where all seven bits under the sign are set.
+fn f8_e4m3(bits: u8) -> f32 {
+    let magnitude = match bits & 0x7F {
+        0x7F => f32::NAN,
+        eighths @ 0..8 => f32::from(eighths) / 512.0,
+        // f32's exponent is 127 above its own.
+        normal => f32::from_bits((u32::from(normal) << 20) + ((127 - 7) << 23)),
+    };
+    magnitude.copysign(if bits < 0x80 { 1.0 } else { -1.0 })
 }
 
 #[cfg(test)]

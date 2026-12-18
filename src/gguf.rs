@@ -479,7 +479,7 @@ pub struct Layout {
 }
 
 /// Name, elements per block and bytes per block of the types this reader knows.
-const LAYOUTS: [(GgmlType, &str, usize, usize); 31] = [
+const LAYOUTS: [(GgmlType, &str, usize, usize); 32] = [
     (GgmlType::F32, "F32", 1, 4),
     (GgmlType::F16, "F16", 1, 2),
     (GgmlType::Q4_0, "Q4_0", 32, 18),
@@ -511,6 +511,7 @@ const LAYOUTS: [(GgmlType, &str, usize, usize); 31] = [
     (GgmlType::BF16, "BF16", 1, 2),
     (GgmlType::MXFP4, "MXFP4", 32, 17),
     (GgmlType::Q2_0, "Q2_0", 64, 18),
+    (GgmlType::F8_E4M3, "F8_E4M3", 1, 1),
 ];
 
 impl GgmlType {
@@ -545,6 +546,7 @@ impl GgmlType {
     pub const BF16: Self = Self(30);
     pub const MXFP4: Self = Self(39);
     pub const Q2_0: Self = Self(42);
+    pub const F8_E4M3: Self = Self(43);
 
     /// The block layout, for types this reader knows.
     #[must_use]

@@ -110,7 +110,7 @@ fn value() -> impl Strategy<Value = Value> {
     ]
 }
 
-const TYPES: [GgmlType; 20] = [
+const TYPES: [GgmlType; 21] = [
     GgmlType::F32,
     GgmlType::F16,
     GgmlType::BF16,
@@ -130,6 +130,7 @@ const TYPES: [GgmlType; 20] = [
     GgmlType::Q5_0,
     GgmlType::Q5_1,
     GgmlType::Q2_0,
+    GgmlType::F8_E4M3,
     GgmlType::MXFP4,
 ];
 

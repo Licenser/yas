@@ -299,4 +299,8 @@ fn shapes_must_fit_the_bytes() {
         Matrix::new(GgmlType::Q8_1, &[32, 1], &[0; 36]),
         Err(MatrixError::Unsupported(GgmlType::Q8_1))
     ));
+    assert!(matches!(
+        Matrix::new(GgmlType::F8_E4M3, &[32, 1], &[0; 32]),
+        Err(MatrixError::LookedUp(GgmlType::F8_E4M3))
+    ));
 }
