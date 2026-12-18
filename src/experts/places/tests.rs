@@ -7,7 +7,7 @@ use crate::experts::fixture::{
 use crate::experts::profile::Profile;
 use crate::experts::{ExpertId, Moe, Owner, PlaceId, STEP_TOKENS};
 use crate::gguf::{GgmlType, Gguf};
-use crate::gpu::{Bytes, Gpu, Slot};
+use crate::gpu::{Bytes, Gpu, Slot, several_of_each_architecture};
 use crate::pass::length::Lengths;
 use crate::sequence::fixture::only;
 use crate::timings::count;
@@ -475,6 +475,35 @@ fn long_passes_copy_ahead_while_a_layer_waits() {
                 assert_near(&out, &want[1], "the second layer");
                 held.end().unwrap();
             }
+        }
+    }
+}
+
+/// On each architecture, with one card or two, the longest pass exchanges rows and sums with each
+/// other place in memory locked when the experts were placed, and locks none as large itself.
+#[test]
+fn the_longest_pass_finds_its_memory_locked() {
+    let mut rng = StdRng::seed_from_u64(68);
+    let files = [layer(69)];
+    let x = tokens(LONG, &mut rng);
+    let settings = Settings {
+        ram: Some(Bytes(0)),
+        card: room(files[0], 2),
+        ..Settings::default()
+    };
+    for own in several_of_each_architecture::<2>() {
+        let cards = own.each_ref().map(|card| &**card);
+        let locked = || cards.map(|card| card.locked_for(Bytes(size_of_val(&*x))));
+        for count in [1, 2] {
+            let [first, second] = locked();
+            let (places, layers) = together(&files, &cards[..count], settings, LONG);
+            let ready = locked();
+            assert_eq!(ready, [first + count, second + count - 1], "{count} cards");
+            host_takes(&mut places.state().host, 1e-18);
+            let mut held = places.pass(places.first(), 0..1, LONG, None).unwrap();
+            held.apply(&layers[0], &x, &mut vec![0.0; x.len()]).unwrap();
+            held.end().unwrap();
+            assert_eq!(locked(), ready, "{count} cards");
         }
     }
 }

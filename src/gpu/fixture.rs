@@ -25,6 +25,15 @@ pub(crate) fn opened() -> Vec<Gpu> {
     ordinals.map(|ordinal| Gpu::new(ordinal).unwrap()).collect()
 }
 
+impl Gpu {
+    /// How many downloads of `bytes` bytes at once find memory locked.
+    pub(crate) fn locked_for(&self, bytes: Bytes) -> usize {
+        let landings = self.landings.lock().unwrap_or_else(PoisonError::into_inner);
+        let fit = landings.iter().filter(|l| l.memory.len() >= bytes.0);
+        fit.count()
+    }
+}
+
 /// The ordinals of [`Gpu::roomiest_of_each_architecture`] that models run on: a GPU that stands in
 /// for another card's architecture runs the tests of kernels and queues, as models run alike on each.
 fn for_models() -> impl Iterator<Item = Ordinal> {

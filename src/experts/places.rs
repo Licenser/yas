@@ -265,8 +265,8 @@ impl<'a> Places<'a> {
 
     /// Places every expert that joined, the hottest in the first place: plans those of `gguf` in
     /// `plan`, beside what it plans already, and takes the GPU memory of all of them. `blocks` is
-    /// what the network whose layers run on a GPU takes of it; the memory its longest pass uploads
-    /// from is locked first, so that the experts' comes out of what is left.
+    /// what the network whose layers run on a GPU takes of it; the memory that its longest pass
+    /// exchanges values in is locked first, so that the experts' comes out of what is left.
     ///
     /// # Errors
     ///
@@ -308,9 +308,9 @@ impl<'a> Places<'a> {
             frees.iter().enumerate().map(room).collect()
         };
         let sizes = |(row, id): Owner| state.layer(row).routed.sizes(id);
-        let free = host::available();
-        let free = free.map(|free| Bytes(free.0.saturating_sub(plan.in_memory().0)));
         let seat = |copied: usize| {
+            let free = host::available();
+            let free = free.map(|free| Bytes(free.0.saturating_sub(plan.in_memory().0)));
             let rooms = rooms(copied);
             let bytes = order
                 .iter()
@@ -321,10 +321,11 @@ impl<'a> Places<'a> {
         let (mut seated, mut ram) = seat(0);
         // Long passes copy experts over that no GPU holds, into memory of their own.
         let mut buffers = [Bytes(0); 2];
-        if blocks.is_some_and(|blocks| blocks.pass >= PREFETCH_TOKENS)
-            && seated.iter().any(|seat| seat.card.is_none())
-        {
-            buffers = state.buffers();
+        if let Some((runs, blocks)) = runs {
+            state.lock_between(&seated, runs, blocks)?;
+            if blocks.pass >= PREFETCH_TOKENS && seated.iter().any(|seat| seat.card.is_none()) {
+                buffers = state.buffers();
+            }
             (seated, ram) = seat(2 * buffers[0].0 + buffers[1].0);
         }
         tell_less(&seated, ram, self.ram);
@@ -546,6 +547,24 @@ impl<'a> State<'a> {
     /// Whether memory holds `expert`.
     fn backed(&self, (row, id): Owner) -> Backed {
         self.layer(row).backed[id.0]
+    }
+
+    /// Locks memory for what the longest pass of `blocks`, on card `runs`, exchanges with each other
+    /// place of `seats`: the rows its experts read and their sums.
+    fn lock_between(&self, seats: &[Seat], runs: usize, blocks: Blocks) -> Result<(), GpuError> {
+        let others: BTreeSet<Option<usize>> = (seats.iter().map(|seat| seat.card))
+            .filter(|card| *card != Some(runs))
+            .collect();
+        let values = blocks.pass * blocks.dim;
+        let bytes = Bytes(values * size_of::<f32>());
+        blocks.gpu.lock_downloads(others.len(), bytes)?;
+        for card in others {
+            match card {
+                Some(card) => self.cards[card].gpu.lock_downloads(1, bytes)?,
+                None => blocks.gpu.lock_uploads(0, values)?,
+            }
+        }
+        Ok(())
     }
 
     /// The bytes a long pass copies a layer's experts into: those copied ahead of it, and those its

@@ -3260,16 +3260,38 @@ impl Gpu {
         Ok(event)
     }
 
-    /// Page-locked memory for `bytes` bytes: an earlier download's, or locked anew.
+    /// Locks memory for `count` queued downloads at once of up to `bytes` bytes each, which lock
+    /// their own only where they are more or of more.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the memory cannot be locked.
+    pub fn lock_downloads(&self, count: usize, bytes: Bytes) -> Result<(), GpuError> {
+        let locked = (0..count).map(|_| self.lock_landing(bytes.0));
+        let locked = locked.collect::<Result<Vec<_>, _>>()?;
+        let mut landings = self.landings.lock().unwrap_or_else(PoisonError::into_inner);
+        landings.extend(locked);
+        Ok(())
+    }
+
+    /// Page-locked memory for `bytes` bytes: the smallest of earlier downloads' that holds them, so
+    /// that larger ones find theirs, or locked anew.
     fn landing(&self, bytes: usize) -> Result<Landing, GpuError> {
         let mut landings = self.landings.lock().unwrap_or_else(PoisonError::into_inner);
-        let fits = |landing: &Landing| landing.memory.len() >= bytes && landing.is_free();
-        if let Some(at) = landings.iter().position(fits) {
+        let fit = (landings.iter().enumerate())
+            .filter(|(_, landing)| landing.memory.len() >= bytes && landing.is_free())
+            .min_by_key(|(_, landing)| landing.memory.len());
+        if let Some((at, _)) = fit {
             let mut landing = landings.swap_remove(at);
             landing.taken = None;
             return Ok(landing);
         }
         drop(landings);
+        self.lock_landing(bytes)
+    }
+
+    /// Memory for `bytes` bytes of a download, locked anew.
+    fn lock_landing(&self, bytes: usize) -> Result<Landing, GpuError> {
         // SAFETY: a download's copy writes its bytes before the host reads them.
         let memory = unsafe { self.stream.pinned(bytes.max(LANDING)) }?;
         Ok(Landing {

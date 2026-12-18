@@ -1,8 +1,8 @@
 use super::{
-    Api, Architecture, Buffer, Bytes, Capability, CopyMemory, FEW_TOKENS, Form, Gpu, GpuError,
-    GpuMatrix, INLINE_FILLED, INLINE_PIECE, MATRIX_ALIGN, MOST_MATRICES, Ordinal, Queue,
-    SPAN_ALIGN, STAGE, Slice, Timing, TokenRows, Tokens, architecture, cuda_in_turn,
-    each_architecture, fixture::alone, gpu_of, in_turn, int8_row_bytes, monotonic_ns,
+    Api, Architecture, Buffer, Bytes, Capability, CopyMemory, Download, FEW_TOKENS, Form, Gpu,
+    GpuError, GpuMatrix, INLINE_FILLED, INLINE_PIECE, LANDING, MATRIX_ALIGN, MOST_MATRICES,
+    Ordinal, Queue, SPAN_ALIGN, STAGE, Slice, Timing, TokenRows, Tokens, architecture,
+    cuda_in_turn, each_architecture, fixture::alone, gpu_of, in_turn, int8_row_bytes, monotonic_ns,
     own_of_each_cuda_architecture, own_with_stand_ins, pooled, retrying,
 };
 use crate::backend::{Grouped, Levels, Many};
@@ -19,6 +19,7 @@ use proptest::sample::select;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::ffi::CStr;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -1912,6 +1913,30 @@ fn uploads_are_filled_in_the_memory_locked_for_them() {
             let fill = |to: &mut [f32]| filled[1] = to.as_ptr();
             gpu.copy_filled(most[1] - less, fill).unwrap();
             assert_eq!(filled, locked, "{less} values fewer");
+        }
+    }
+}
+
+/// Downloads at once, as many and as large as memory was locked for, land in that memory, though
+/// smaller ones are on their way beside them.
+#[test]
+fn downloads_land_in_the_memory_locked_for_them() {
+    const MOST: usize = 100_000;
+    for gpu in own_with_stand_ins() {
+        let at = |download: &Download<u8>| download.read().unwrap().as_ptr();
+        let small = gpu.upload(&[0_u8; LANDING]).unwrap();
+        drop(gpu.queue_download(&small).unwrap());
+        gpu.lock_downloads(2, Bytes(MOST)).unwrap();
+        let locked: BTreeSet<*const u8> = (gpu.landings.lock().unwrap().iter())
+            .filter(|landing| landing.memory.len() == MOST)
+            .map(|landing| landing.memory.as_slice().unwrap().as_ptr())
+            .collect();
+        for len in [MOST, MOST - 1] {
+            let large = gpu.upload(&vec![0_u8; len]).unwrap();
+            let beside = gpu.queue_download(&small).unwrap();
+            let two = [(); 2].map(|()| gpu.queue_download(&large).unwrap());
+            assert_eq!(BTreeSet::from(two.each_ref().map(at)), locked);
+            assert!(!locked.contains(&at(&beside)));
         }
     }
 }
