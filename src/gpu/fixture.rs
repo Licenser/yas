@@ -5,8 +5,9 @@ use super::{Architecture, Bytes, Gpu, Ordinal};
 use proptest::prelude::*;
 use proptest::sample::select;
 use std::ops::Deref;
+use std::process::Command;
 use std::sync::{Condvar, LazyLock, Mutex, PoisonError};
-use std::thread;
+use std::{env, thread};
 
 /// The roomiest GPU of each architecture the machine has, the roomiest of all first, shared by the
 /// tests of this process.
@@ -110,6 +111,34 @@ impl Drop for Own {
 /// [`each_architecture`] one after another, each named in the output of a test that fails on it.
 pub(crate) fn in_turn() -> impl Iterator<Item = &'static Gpu> {
     (each_architecture().iter()).inspect(|gpu| println!("on {:?}", gpu.architecture()))
+}
+
+/// Set in a process that runs one test alone.
+const ALONE: &str = "YAS_TEST_ALONE";
+
+/// Runs `test` with no other test in its process, in a process of its own unless this one runs one
+/// test at a time: the driver's calls that wait for every stream keep the other calls waiting.
+pub(crate) fn alone(test: impl FnOnce()) {
+    let one_each = env::var("NEXTEST_EXECUTION_MODE").is_ok_and(|mode| mode == "process-per-test");
+    let thread = thread::current();
+    // The test harness runs the tests on threads of their names when it runs several at once.
+    let several = thread.name().filter(|name| *name != "main");
+    match several {
+        Some(name) if !one_each && env::var_os(ALONE).is_none() => run_alone(name),
+        _ => test(),
+    }
+}
+
+/// Runs the test `name` in a process of its own, where it runs [`alone`].
+fn run_alone(name: &str) {
+    let mut process = Command::new(env::current_exe().unwrap());
+    process
+        .args([name, "--exact", "--test-threads=1"])
+        .env(ALONE, "1");
+    let run = process.output().unwrap();
+    let out = String::from_utf8_lossy(&run.stdout);
+    let passed = run.status.success() && out.contains(" 1 passed");
+    assert!(passed, "{name} alone:\n{out}");
 }
 
 /// The architecture of one of [`each_architecture`], each as likely.

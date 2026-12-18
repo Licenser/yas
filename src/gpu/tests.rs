@@ -1,8 +1,8 @@
 use super::{
     Architecture, Buffer, Bytes, Capability, CopyMemory, FEW_TOKENS, Form, Gpu, GpuError,
     GpuMatrix, INLINE_FILLED, INLINE_PIECE, MATRIX_ALIGN, MOST_MATRICES, Ordinal, SPAN_ALIGN,
-    STAGE, Timing, TokenRows, Tokens, architecture, each_architecture, gpu_of, in_turn,
-    int8_row_bytes, monotonic_ns, own_of_each_architecture, pooled, retrying,
+    STAGE, Timing, TokenRows, Tokens, architecture, each_architecture, fixture::alone, gpu_of,
+    in_turn, int8_row_bytes, monotonic_ns, own_of_each_architecture, pooled, retrying,
 };
 use crate::backend::{Grouped, Levels, Many};
 use crate::deepseek41::fixture::Reference;
@@ -10,20 +10,20 @@ use crate::gguf::GgmlType;
 use crate::matrix::{Matrix, Region};
 use crate::quant::fixture::drawn;
 use crate::quant::{WeightType, int8};
-use cudarc::driver::result::stream::launch_host_function;
 use cudarc::driver::sys::{self, CUpointer_attribute};
-use cudarc::driver::{CudaSlice, CudaStream, DevicePtr, DriverError, result};
+use cudarc::driver::{
+    CudaContext, CudaEvent, CudaSlice, CudaStream, DevicePtr, DriverError, result,
+};
 use half::f16;
 use proptest::prelude::*;
 use proptest::sample::select;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use std::cell::RefCell;
-use std::ffi::{CStr, c_void};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::ffi::CStr;
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
-use std::{iter, ptr, thread};
+use std::time::{Duration, Instant};
+use std::{ptr, thread};
 
 /// The types that hold floats, and those that hold int8 levels.
 static KINDS: LazyLock<[Vec<GgmlType>; 2]> = LazyLock::new(|| {
@@ -1562,25 +1562,71 @@ fn spans_are_reported_once() {
     }
 }
 
-/// Queues a wait on `stream` until something is sent to it, which fails once the wait is over: after
-/// a tenth of a second, as another test's call may wait for all streams while this one's waits for
-/// that call.
-fn held(stream: &CudaStream) -> Sender<()> {
-    unsafe extern "C" fn wait(until: *mut c_void) {
-        // SAFETY: `held` leaked the receiver for this call alone.
-        let until = unsafe { Box::from_raw(until.cast::<Receiver<()>>()) };
-        let _ = until.recv_timeout(Duration::from_millis(100));
+/// A stream's wait on the GPU for a word in pinned memory that the hold's drop sets; only a test
+/// run [`alone`] holds a stream, as a driver call that waits for every stream waits for the hold.
+struct Hold {
+    context: Arc<CudaContext>,
+    word: *mut u32,
+    passed: CudaEvent,
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        // SAFETY: the word stays allocated until the stream is past its wait.
+        unsafe { self.word.write_volatile(1) };
+        self.passed.synchronize().unwrap();
+        self.context.bind_to_thread().unwrap();
+        // SAFETY: `held` allocated the word, which the wait no longer reads.
+        unsafe { result::free_host(self.word.cast()) }.unwrap();
     }
-    let (hold, until) = channel();
-    let until = Box::into_raw(Box::new(until)).cast();
-    // SAFETY: the stream is valid, and `wait` takes the receiver once.
-    unsafe { launch_host_function(stream.cu_stream(), wait, until) }.unwrap();
-    hold
+}
+
+/// Holds the work queued on `stream` after this until the hold drops, the GPU waiting so that the
+/// driver's threads go on.
+fn held(stream: &CudaStream) -> Hold {
+    let context = stream.context().clone();
+    context.bind_to_thread().unwrap();
+    // SAFETY: the word is set below before the wait can read it.
+    let word = unsafe { result::malloc_host(size_of::<u32>(), sys::CU_MEMHOSTALLOC_DEVICEMAP) };
+    let word = word.unwrap().cast::<u32>();
+    // SAFETY: the word was just allocated, and nothing reads it yet.
+    unsafe { word.write_volatile(0) };
+    let mut on_gpu = 0;
+    // SAFETY: the word is pinned memory mapped for the GPU.
+    unsafe { sys::cuMemHostGetDevicePointer_v2(&raw mut on_gpu, word.cast(), 0) }
+        .result()
+        .unwrap();
+    let at_least = sys::CUstreamWaitValue_flags::CU_STREAM_WAIT_VALUE_GEQ as u32;
+    // SAFETY: the word outlives the wait, as the hold frees it only once the stream is past it.
+    unsafe { sys::cuStreamWaitValue32_v2(stream.cu_stream(), on_gpu, 1, at_least) }
+        .result()
+        .unwrap();
+    let passed = stream.record_event(None).unwrap();
+    Hold {
+        context,
+        word,
+        passed,
+    }
+}
+
+/// Far longer than any test's work takes, so a wait for it ends only where the work hangs.
+const HANG: Duration = Duration::from_secs(20);
+
+/// Whether `done` comes true within [`HANG`].
+fn within_hang(done: impl Fn() -> bool) -> bool {
+    let until = Instant::now() + HANG;
+    while !done() {
+        if Instant::now() > until {
+            return false;
+        }
+        thread::yield_now();
+    }
+    true
 }
 
 /// The names of the spans in two reports on `gpu`, one while the work `running` is held and one once
-/// it is done; `None` when the hold was over before the first.
-fn reported_around_a_hold(gpu: &Gpu) -> Option<[Vec<&'static CStr>; 2]> {
+/// it is done.
+fn reported_around_a_hold(gpu: &Gpu) -> [Vec<&'static CStr>; 2] {
     // A stream of its own, so other tests' work waits for none of this.
     let stream = gpu.stream.context().new_stream().unwrap();
     let mut buffer = gpu.zeros(1).unwrap();
@@ -1595,19 +1641,19 @@ fn reported_around_a_hold(gpu: &Gpu) -> Option<[Vec<&'static CStr>; 2]> {
     };
     let hold = timing.time(&stream, c"running", 4, running).unwrap();
     let first = timing.spans().unwrap();
-    let in_time = hold.send(()).is_ok();
+    drop(hold);
     stream.synchronize().unwrap();
-    let reports = [first, timing.spans().unwrap()];
-    in_time.then(|| reports.map(|spans| spans.iter().map(|span| span.name).collect()))
+    [first, timing.spans().unwrap()].map(|spans| spans.iter().map(|span| span.name).collect())
 }
 
 /// A report takes the work the stream has done and leaves the rest, unfinished, to a later one.
 #[test]
 fn spans_wait_for_a_report_after_their_work() {
-    for gpu in in_turn() {
-        let reports = iter::repeat_with(|| reported_around_a_hold(gpu)).find_map(|reports| reports);
-        assert_eq!(reports.unwrap(), [[c"done"], [c"running"]]);
-    }
+    alone(|| {
+        for gpu in in_turn() {
+            assert_eq!(reported_around_a_hold(gpu), [[c"done"], [c"running"]]);
+        }
+    });
 }
 
 /// What is free of a GPU's memory is some of all there is, and asking for it leaves the thread
@@ -1707,21 +1753,20 @@ fn untracked_copies_reach_the_work_that_reads_them() {
 #[test]
 fn values_uploaded_ahead_pass_the_work_before() {
     let values: Vec<f32> = (0..8).flat_map(|_| 0..=u16::MAX).map(f32::from).collect();
-    for gpu in own_of_each_architecture() {
-        // Other tests may keep this one busy for longer than the work is held.
-        let passed = (0..5).any(|_| {
+    alone(|| {
+        for gpu in own_of_each_architecture() {
             let hold = held(&gpu.stream);
             let fill = |to: &mut [f32]| to.copy_from_slice(&values);
-            let read =
-                (gpu.queue_download(&gpu.upload_ahead(values.len(), fill).unwrap())).unwrap();
+            let ahead = gpu.upload_ahead(values.len(), fill).unwrap();
+            let read = gpu.queue_download(&ahead).unwrap();
             gpu.copy_filled(4, |to| to.fill(1.0)).unwrap();
-            gpu.copies.synchronize().unwrap();
-            let passed = hold.send(()).is_ok();
+            let copied = gpu.mark_copies().unwrap();
+            let passed = within_hang(|| copied.reached().unwrap());
+            drop(hold);
+            assert!(passed, "the copies waited for the work");
             assert!(read.values().unwrap() == values, "the values as filled");
-            passed
-        });
-        assert!(passed, "the copies waited for the work");
-    }
+        }
+    });
 }
 
 /// Queued downloads give the values the work before them wrote, of each type and length, in a run
