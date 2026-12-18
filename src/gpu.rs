@@ -8,6 +8,7 @@ mod tests;
 mod alone;
 mod graph;
 mod handles;
+pub mod opencl;
 mod slots;
 mod spread;
 
