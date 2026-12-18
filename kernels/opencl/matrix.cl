@@ -228,6 +228,21 @@ inline void run_q2_k(__global const Block_q2_k* blocks, int col, float* run) {
     }
 }
 
+// Values `v` to `v + 7` of a Q3_K block, which share a scale.
+inline void run_q3_k(__global const Block_q3_k* blocks, int col, float* run) {
+    __global const Block_q3_k* block = blocks + col / 256;
+    const int v = col % 256, sub = v / 16, quarter = (v % 128) / 32;
+    uchar lows[8], thirds[8];
+    eight_bytes(block->qs + 32 * (v / 128) + v % 32, lows);
+    eight_bytes(block->hmask + v % 32, thirds);
+    const int nibble = block->scales[sub % 8] >> (4 * (sub / 8)) & 0xF;
+    const int top = block->scales[8 + sub % 4] >> (2 * (sub / 4)) & 3;
+    const float d = from_f16(block->d) * ((nibble | top << 4) - 32);
+    for (int k = 0; k < 8; ++k) {
+        run[k] = d * ((lows[k] >> (2 * quarter) & 3 | (thirds[k] >> (v / 32) & 1) << 2) - 4);
+    }
+}
+
 // Values `v` to `v + 7` of a Q4_K block, paired as Q5_K's: 16-aligned blocks make the eight bytes one load.
 inline void run_q4_k(__global const Block_q4_k* blocks, int col, float* run) {
     __global const Block_q4_k* block = blocks + col / 256;
@@ -383,6 +398,7 @@ inline void run_iq2_s(__global const Block_iq2_s* blocks, int col, float* run) {
 MATRIX_KERNEL(q8_0, Block_q8_0, 32, 8)
 MATRIX_KERNEL(q5_k, Block_q5_k, 256, 8)
 MATRIX_KERNEL(q2_k, Block_q2_k, 256, 8)
+MATRIX_KERNEL(q3_k, Block_q3_k, 256, 8)
 MATRIX_KERNEL(q4_k, Block_q4_k, 256, 8)
 MATRIX_KERNEL(q6_k, Block_q6_k, 256, 8)
 MATRIX_KERNEL(iq2_xxs, Block_iq2_xxs, 256, 8)
@@ -924,6 +940,7 @@ ALL_INT8(iq2_xxs, IQ2_XXS)
 ALL_INT8(iq2_xs, IQ2_XS)
 ALL_INT8(iq1_m, IQ1_M)
 ALL_INT8(q2_k, Q2_K)
+ALL_INT8(q3_k, Q3_K)
 ALL_INT8(q4_k, Q4_K)
 ALL_INT8(q5_k, Q5_K)
 ALL_INT8(q6_k, Q6_K)

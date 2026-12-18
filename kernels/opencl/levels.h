@@ -45,6 +45,13 @@ typedef struct {
     ushort dmin;
 } Block_q2_k;
 
+typedef struct {
+    uchar hmask[32];
+    uchar qs[64];
+    uchar scales[12];
+    ushort d;
+} Block_q3_k;
+
 // The bytes of `a` less those of `b`, each modulo 256, as `__vsub4`.
 inline uint vsub4(uint a, uint b) { return as_uint(as_uchar4(a) - as_uchar4(b)); }
 
@@ -181,6 +188,36 @@ inline void decode_q2_k(__global const Block_q2_k* blocks, int col, int* q, floa
         const uint four = quarters[k] >> (4 * (part % 2));
         q[k] = (int)(four & 0x03030303u);
         q[8 + k] = (int)(four >> 2 & 0x03030303u);
+    }
+}
+
+#define Q3_K_VALUES 256
+#define Q3_K_SCALE 16
+#define Q3_K_MINIMUMS 0
+#define Q3_K_ROWS 1
+#define Q3_K_DOTS 0
+// Q3_K's levels less 4 are -4 to 3: two bits a value as Q2_K's, under a third of the byte of eight values 32 apart.
+inline void decode_q3_k(__global const Block_q3_k* blocks, int col, int* q, float* d, float* m) {
+    __global const Block_q3_k* block = blocks + col / 256;
+    const int part = (col % 256) / 64;
+    const float scale = from_f16(block->d);
+    // Of each 6-bit scale, the nibbles lie in the first eight bytes and the top bits in the last four.
+    const uint nibbles = two_words((__global const ushort*)(block->scales + 4 * (part % 2)));
+    const uint tops = two_words((__global const ushort*)(block->scales + 8));
+    const uint scales = (nibbles >> (4 * (part / 2)) & 0x0F0F0F0Fu) | (tops >> (2 * part) & 0x03030303u) << 4;
+    for (int g = 0; g < 4; ++g) {
+        d[g] = scale * (float)((int)(scales >> (8 * g) & 0x3F) - 32);
+    }
+    // Blocks are 110 bytes, so 2-aligned; the word past the third and low bits is the block's own.
+    uint lows[8], thirds[8];
+    aligned_words(block->qs + 32 * (part / 2), lows, 8);
+    aligned_words(block->hmask, thirds, 8);
+    for (int i = 0; i < 2; ++i) {
+        for (int k = 0; k < 8; ++k) {
+            const uint low = lows[k] >> (2 * (2 * (part % 2) + i)) & 0x03030303u;
+            const uint third = thirds[k] >> (2 * part + i) & 0x01010101u;
+            q[8 * i + k] = (int)vsub4(low | third << 2, 0x04040404u);
+        }
     }
 }
 
@@ -429,12 +466,14 @@ inline float row_sum(float sum, int lanes) {
 
 // The K-quants and Q8_0 take their dots from their decoded levels.
 #define DOTS_Q2_K dots_by_decode_q2_k
+#define DOTS_Q3_K dots_by_decode_q3_k
 #define DOTS_Q4_K dots_by_decode_q4_k
 #define DOTS_Q5_K dots_by_decode_q5_k
 #define DOTS_Q6_K dots_by_decode_q6_k
 #define DOTS_Q8_0 dots_by_decode_q8_0
 
 LEVEL_PRODUCTS(q2_k, Q2_K)
+LEVEL_PRODUCTS(q3_k, Q3_K)
 LEVEL_PRODUCTS(q4_k, Q4_K)
 LEVEL_PRODUCTS(q5_k, Q5_K)
 LEVEL_PRODUCTS(q6_k, Q6_K)
