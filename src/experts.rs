@@ -1,6 +1,7 @@
 //! The feed-forward layer: a router sends each token to a few experts, and a shared expert sees
 //! every token.
 
+mod ahead;
 mod card;
 mod costs;
 #[cfg(test)]
@@ -14,8 +15,9 @@ mod routed;
 pub(crate) mod table;
 #[cfg(test)]
 mod tests;
+use crate::experts::ahead::{Ahead, Handing, Next};
 use crate::experts::card::Card;
-use crate::experts::costs::{Copying, Costs, Loose, Rows, Run, Sharing, Timed};
+use crate::experts::costs::{Copying, Costs, Loose, Rows, Run, Sharing, Timed, Told};
 use crate::experts::limits::EARLY_TOKENS;
 use crate::experts::routed::{Routed, copy_layers};
 use crate::gpu::{
@@ -735,12 +737,19 @@ impl Weighed {
 }
 
 /// What became of a layer once its routes were back.
-struct Finished {
+struct Finished<'a> {
     /// The outputs on the GPU.
     out: Buffer<f32>,
     /// The experts the tokens picked.
     picked: Vec<Picked>,
     timed: Timed,
+    /// The copies ahead of the next layer, where a wait began to queue them.
+    ahead: Option<Ahead<'a>>,
+}
+
+/// Hands the copies of `ahead` over until `values` landed.
+fn hand_over(ahead: Option<&mut Handing>, values: &Download<f32>) -> Result<(), GpuError> {
+    ahead.map_or(Ok(()), |ahead| ahead.until(|| values.landed()))
 }
 
 /// The rows that experts in another place read, on their way to the host.
@@ -1012,18 +1021,23 @@ impl<'a> Moe<'a> {
 
     /// The rest of [`Moe::apply`] on the GPU of `kernels` for the tokens of `x`, after the work
     /// `early`: once the routes are back, the picked experts run where `spread` says they lie, those
-    /// on no card on the host, or, many tokens', from copies on the GPU.
+    /// on no card on the host, or, many tokens', from copies on the GPU. While it waits for other
+    /// places, the copies go over that `next` gives for what the layer told.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when a GPU cannot do the work.
-    fn finish_on_gpu(
+    fn finish_on_gpu<'s>(
         &self,
         kernels: &RowKernels,
         x: GpuTokens,
         early: Early,
         mut spread: Spread<'_, 'a>,
-    ) -> Result<Finished, GpuError> {
+        next: impl FnOnce(Option<Told>) -> Option<Handing<'s, 'a>>,
+    ) -> Result<Finished<'a>, GpuError>
+    where
+        'a: 's,
+    {
         let gpu = kernels.gpu;
         let tokens = x.len() / self.width();
         let Early {
@@ -1081,23 +1095,32 @@ impl<'a> Moe<'a> {
         } else {
             (Some(work()?), None)
         };
+        let mut ahead = next(told);
+        if let Some(OnHost { rows, .. }) = &on_host {
+            hand_over(ahead.as_mut(), rows)?;
+        }
         let beside = || {
             let here = match (queued, work) {
                 (Some(here), _) => here,
                 (None, work) => work.expect("work still to queue")()?,
             };
-            Ok((here, self.run_apart(apart, spread.row)?))
+            Ok((here, self.run_apart(apart, spread.row, ahead.as_mut())?))
+        };
+        let finished = |out, card, copies, host, ahead: Option<Handing<'_, 'a>>| Finished {
+            out,
+            picked,
+            timed: Timed {
+                copies,
+                card,
+                host,
+                told,
+            },
+            ahead: ahead.and_then(|handing| handing.ahead),
         };
         let Some(OnHost { rows, listed }) = on_host else {
             let (((mut out, card), copies), back) = beside()?;
-            Self::add_back(kernels, back, &mut out)?;
-            let timed = Timed {
-                copies,
-                card,
-                host: None,
-                told,
-            };
-            return Ok(Finished { out, picked, timed });
+            Self::add_back(kernels, back, ahead.as_mut(), &mut out)?;
+            return Ok(finished(out, card, copies, None, ahead));
         };
         let rows = rows.read()?;
         let mut sums = vec![0.0; rows.len()];
@@ -1106,19 +1129,13 @@ impl<'a> Moe<'a> {
             self.add_routed(&elsewhere, rows, row, &mut sums, &spread, beside)?;
         let sums = gpu.upload_ahead(sums.len(), |to| to.copy_from_slice(&sums))?;
         listed.add(kernels, &sums, &mut out)?;
-        Self::add_back(kernels, back, &mut out)?;
+        Self::add_back(kernels, back, ahead.as_mut(), &mut out)?;
         let host = (tokens > STEP_TOKENS).then(|| {
             let ran = self.loose(&elsewhere, &spread);
             let bytes = ran.iter().map(|expert| expert.on_host().0).sum();
             (Bytes(bytes), took)
         });
-        let timed = Timed {
-            copies,
-            card,
-            host,
-            told,
-        };
-        Ok(Finished { out, picked, timed })
+        Ok(finished(out, card, copies, host, ahead))
     }
 
     /// Those of `groups`, a chunk's picks of experts elsewhere, that each other card of `spread`
@@ -1144,14 +1161,17 @@ impl<'a> Moe<'a> {
     }
 
     /// Queues the experts of `apart`, of the layer of row `row`, on their cards, which take their
-    /// rows in from where they landed; gives their sums on their way back.
+    /// rows in from where they landed, `ahead` handed over until then; gives their sums on their way
+    /// back.
     fn run_apart(
         &self,
         apart: Vec<Apart<'_, '_, 'a, '_>>,
         row: usize,
+        mut ahead: Option<&mut Handing>,
     ) -> Result<Vec<(Listed, Download<'a, f32>)>, GpuError> {
         let queued = apart.into_iter().map(|Apart { card, groups, rows }| {
             let OnHost { rows, listed } = rows;
+            hand_over(ahead.as_deref_mut(), &rows)?;
             let inputs = card.gpu.take_in(rows)?;
             let sums = self.queue_on(card, row, &inputs, &groups, |token| listed.row(token))?;
             Ok((listed, sums))
@@ -1160,16 +1180,26 @@ impl<'a> Moe<'a> {
     }
 
     /// Adds the sums `back` from other cards to their tokens' rows of `out` on the GPU of
-    /// `kernels`, which takes them in from where they landed.
+    /// `kernels`, which takes them in from where they landed, `ahead` handed over until then.
     fn add_back(
         kernels: &RowKernels,
         back: Vec<(Listed, Download<f32>)>,
+        mut ahead: Option<&mut Handing>,
         out: &mut Buffer<f32>,
     ) -> Result<(), GpuError> {
         for (listed, sums) in back {
+            hand_over(ahead.as_deref_mut(), &sums)?;
             listed.add(kernels, &kernels.gpu.take_in(sums)?, out)?;
         }
         Ok(())
+    }
+
+    /// The layer, for copies of its experts to go over ahead of it.
+    fn next(&self) -> Next<'a> {
+        Next {
+            row: self.row,
+            routed: Arc::clone(&self.routed),
+        }
     }
 
     /// The experts of `groups` that no card of `spread` holds.

@@ -132,6 +132,10 @@ pub fn run<'a, L: Layers<'a>>(
             let work = || layers.start(layer + 1, Some(&started), held);
             captured = Some((gpu.capture(graph, work)?, graph));
         }
+        // Their copies go over while the layer waits for its other places.
+        if layer + 1 < layers.count() {
+            held.announce(layers.moe(layer + 1), layers.reach(layer + 1).experts);
+        }
         layers.finish(layer, started, held)?;
         // The next table's rows go over before the next layer's experts, which would hold them up.
         looked_up.copy(layer + 1)?;

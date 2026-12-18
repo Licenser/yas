@@ -919,6 +919,15 @@ impl<T: DeviceRepr> Download<'_, T> {
         Ok(unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast(), self.len) })
     }
 
+    /// Whether their copy is done.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot tell.
+    pub fn landed(&self) -> Result<bool, GpuError> {
+        self.done.is_complete()
+    }
+
     /// The values, once their copy is done.
     ///
     /// # Errors

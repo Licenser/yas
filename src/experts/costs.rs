@@ -155,7 +155,7 @@ impl Link {
     }
 
     /// Notes copies of `bytes` queued at `at`, which start once those before are done.
-    fn queued(&mut self, bytes: Bytes, at: Instant) {
+    pub(super) fn queued(&mut self, bytes: Bytes, at: Instant) {
         let start = self.done.map_or(at, |done| done.max(at));
         let took = self.rate.typical().map(|rate| count(bytes.0) * rate);
         self.done = took.map(|took| start + Duration::from_secs_f64(took));

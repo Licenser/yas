@@ -6,8 +6,9 @@ mod fixture;
 #[cfg(test)]
 mod tests;
 
+use crate::experts::ahead::{Ahead, Handing, Hottest, Next};
 use crate::experts::card::{Backed, Card, Copied};
-use crate::experts::costs::{Copying, Costs, Prices};
+use crate::experts::costs::{Costs, Prices, Told};
 use crate::experts::heat::{Heat, Heats, Weight};
 use crate::experts::limits::{
     AHEAD_SHARE, LENT_AHEAD, MOST_ARRIVING, PREFETCH_TOKENS, READY, SPARE, STEP_TOKENS,
@@ -34,7 +35,6 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
 use std::{iter, mem, ptr};
 
 /// What the experts' places start from.
@@ -401,6 +401,8 @@ impl<'a> Places<'a> {
             tables: false,
             trades: few && !settled,
             ahead: Vec::new(),
+            next: None,
+            begun: None,
             picked: None,
             later: Vec::new(),
             _awake: awake.then(|| crew().awake()),
@@ -1204,6 +1206,10 @@ pub struct Held<'p, 'a> {
     trades: bool,
     /// Copies of layers' experts queued ahead of them, by the layers' rows, and their bytes.
     ahead: Vec<(usize, Copies<'a>, Bytes)>,
+    /// The layer after the one finished next, when copies go over ahead of it.
+    next: Option<Next<'a>>,
+    /// The copies ahead of it once some may be queued.
+    begun: Option<Ahead<'a>>,
     /// What the layer run last picked, out of how many tokens, until it is learned from.
     picked: Option<(usize, usize, Vec<Picked>)>,
     /// The same of layers whose picks are still on their way, for the pass's end.
@@ -1308,6 +1314,12 @@ impl<'a> Held<'_, 'a> {
         Ok(products)
     }
 
+    /// Has the copies ahead of the layer of `moe`, through which `tokens` tokens run, go over while
+    /// the layer finished next waits for other places; [`Held::copy_ahead`] queues the rest.
+    pub fn announce(&mut self, moe: &Moe<'a>, tokens: usize) {
+        self.next = (tokens >= PREFETCH_TOKENS).then(|| moe.next());
+    }
+
     /// Queues copies of the hottest experts of `moe` that no card holds ahead of the layer, when so
     /// many `tokens` run through it that nearly all of them are picked: as many as the link copies
     /// while the GPU is at the work before, once a layer told. Asked for once the layer before is
@@ -1331,29 +1343,24 @@ impl<'a> Held<'_, 'a> {
         let Some(streaming) = streaming.as_mut().filter(here) else {
             return Ok(());
         };
-        let (gpu, routed) = (cards[self.here].gpu, &moe.routed);
-        let off = |&id: &ExpertId| !cards.iter().any(|card| card.runs((row, id)));
-        let mut ids: Vec<ExpertId> = (0..routed.count()).map(ExpertId).filter(off).collect();
-        ids.sort_by_key(|&id| Reverse(heats.of((row, id))));
+        let gpu = cards[self.here].gpu;
         let memory = &mut streaming.ahead[row % 2];
-        ids.truncate(match streaming.next {
-            Some(next) => {
-                let most = next.min(memory.size());
-                let ends = ids.iter().scan(0, |end, &id| {
-                    *end += routed.apart(id).0;
-                    Some(*end)
-                });
-                ends.take_while(|&end| end <= most.0).count()
-            }
-            None => AHEAD_SHARE.of(ids.len()),
-        });
-        let bytes = Bytes(ids.iter().map(|&id| routed.apart(id).0).sum());
-        probes::copied_ahead(row, bytes);
-        let at = Instant::now();
-        let queue = || copy_layers(gpu, &[(routed, ids)], memory);
-        let (mut copies, timed) = gpu.time(Lane::Copies, queue)?;
-        (cards[self.here].link).learn(Some(Copying { bytes, at, timed }))?;
-        self.ahead.push((row, copies.remove(0), bytes));
+        let begun = self.begun.take().filter(|ahead| ahead.row() == row);
+        let mut ahead = if let Some(begun) = begun {
+            begun
+        } else {
+            let hottest = Hottest {
+                layer: moe.next(),
+                cards,
+                heats,
+                most: streaming.next,
+            };
+            hottest.laid(gpu, memory)?
+        };
+        ahead.rest(gpu, memory)?;
+        ahead.tell(&mut cards[self.here].link)?;
+        let bytes = ahead.bytes();
+        self.ahead.push((row, ahead.copies(gpu, memory), bytes));
         Ok(())
     }
 
@@ -1402,14 +1409,23 @@ impl<'a> Held<'_, 'a> {
         let (row, tokens) = (moe.row, x.len() / moe.width());
         let ahead = self.ahead.iter().position(|&(ahead, ..)| ahead == row);
         let ahead = ahead.map(|i| self.ahead.swap_remove(i));
+        let next = self.next.take();
         let State {
             cards,
             streaming,
+            heats,
             host,
             ..
         } = &mut *self.state;
-        let mut streaming = (streaming.as_mut())
-            .filter(|streaming| streaming.card == self.here && tokens >= PREFETCH_TOKENS);
+        let (memories, routed) = (streaming.as_mut())
+            .filter(|streaming| streaming.card == self.here && tokens >= PREFETCH_TOKENS)
+            .map(|streaming| {
+                (
+                    (&mut streaming.ahead, &mut streaming.next),
+                    &mut streaming.routed,
+                )
+            })
+            .unzip();
         let card = &cards[self.here];
         let copies = tokens > 1 && !self.settled && card.gpu.tracks();
         let spread = Spread {
@@ -1417,22 +1433,43 @@ impl<'a> Held<'_, 'a> {
             here: self.here,
             row,
             ahead: ahead.as_ref().map(|(_, copies, _)| copies),
-            routed: (streaming.as_mut()).map(|streaming| &mut streaming.routed),
+            routed,
             costs: copies.then(|| Costs::of(&card.link, host)),
         };
-        let Finished { out, picked, timed } = moe.finish_on_gpu(&card.kernels, x, early, spread)?;
+        let own = ahead.as_ref().map(|&(.., own)| own);
+        let gpu = card.gpu;
+        let begin = |told: Option<Told>| {
+            let (memories, most) = memories?;
+            if let Some((told, own)) = told.zip(own) {
+                *most = Some(told.ahead(own));
+            }
+            let layer = next?;
+            Some(Handing {
+                gpu,
+                memory: &mut memories[layer.row % 2],
+                hottest: Some(Hottest {
+                    layer,
+                    cards,
+                    heats,
+                    most: *most,
+                }),
+                ahead: None,
+            })
+        };
+        let finished = moe.finish_on_gpu(&card.kernels, x, early, spread, begin)?;
+        let Finished {
+            out, picked, timed, ..
+        } = finished;
         self.picked = Some((row, tokens, picked));
         let card = &mut cards[self.here];
         card.link.learn(timed.copies)?;
+        self.begun = finished.ahead;
+        if let Some(begun) = &mut self.begun {
+            begun.tell(&mut card.link)?;
+        }
         // A run that waited for copies does not tell what its experts take.
         let alone = !timed.told.is_some_and(|told| told.late());
         card.runs.learn(timed.card.filter(|_| alone))?;
-        if let Some(streaming) = streaming
-            && let Some((.., own)) = ahead
-            && let Some(told) = timed.told
-        {
-            streaming.next = Some(told.ahead(own));
-        }
         if let Some((bytes, took)) = timed.host {
             host.push(bytes, took);
         }

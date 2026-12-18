@@ -281,6 +281,11 @@ impl Coming {
         Ok(Self { arriving, of })
     }
 
+    /// Whether every copy is queued.
+    pub(super) fn is_queued(&self) -> bool {
+        self.arriving.is_queued()
+    }
+
     /// Queues the copies of the next `most` bytes into `memory`, where they are laid out, on the
     /// copies of `gpu`; gives how many there were.
     ///

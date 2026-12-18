@@ -1,4 +1,5 @@
 use super::{Blocks, Lending, Places, Prices, Settings};
+use crate::experts::ahead::{Ahead, Handing, Hottest};
 use crate::experts::fixture::{
     EXPERTS, Laid, MEMORY, both, cards, drawn, drawn_alike, layer_in, on, read_dense,
     wait_for_copies,
@@ -14,6 +15,7 @@ use crate::tokens::Position;
 use crate::weights::plan::Plan;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::iter;
 use std::sync::Arc;
@@ -74,11 +76,12 @@ fn loaded<'a>(
 }
 
 /// The layers of `files`, each a network of its own, whose experts lie together among `cards`, the
-/// first of which runs the layers.
+/// first of which runs the layers in passes of up to `pass` tokens.
 fn together<'a>(
     files: &[&'a Gguf],
     cards: &[&'a Gpu],
     settings: Settings,
+    pass: usize,
 ) -> (Arc<Places<'a>>, Vec<Moe<'a>>) {
     let places = Places::new(cards.iter().copied(), settings).unwrap();
     let join = |(row, file): (usize, &&'a Gguf)| {
@@ -90,7 +93,7 @@ fn together<'a>(
     let layers = files.iter().enumerate().map(join).collect();
     let blocks = Blocks {
         gpu: cards[0],
-        pass: 8,
+        pass,
         room: Bytes(0),
         unused: Bytes(0),
     };
@@ -304,7 +307,7 @@ fn networks_share_the_places_by_one_order_of_heat() {
             card: room(files[0], EXPERTS),
             ..Settings::default()
         };
-        let (places, layers) = together(&files, &[gpu], settings);
+        let (places, layers) = together(&files, &[gpu], settings, 8);
         let lies = |row: usize, id: usize| PlaceId((row + id) % 2);
         let want = [0, 1].map(|row| (0..EXPERTS).map(|id| lies(row, id)).collect::<Vec<_>>());
         assert_eq!(places.places(), want);
@@ -392,6 +395,88 @@ fn long_passes_copy_ahead_what_the_link_has_time_for() {
     }
 }
 
+/// On each architecture, copies ahead of a layer give its outputs however soon the wait they go over
+/// in ends: before they are laid out, with some of them queued, or with all.
+#[test]
+fn copies_ahead_go_over_until_a_wait_ends() {
+    let mut rng = StdRng::seed_from_u64(66);
+    let file = drawn(64, DIM, |_| [GgmlType::F32; 3]);
+    let x = tokens(LONG, &mut rng);
+    let moe = layer_in(file, 2, 0.0);
+    let want = Laid::new(file, moe, [], Settings::default(), |_| MEMORY).run(&x);
+    for [card, _] in cards() {
+        let laid = loaded(file, [card], 2, None);
+        for (polls, whole) in [(0, None), (2, Some(false)), (usize::MAX, Some(true))] {
+            let mut held = laid.places.pass(Some(card), 0..1, LONG, None).unwrap();
+            let state = &mut *held.state;
+            let memory = &mut state.streaming.as_mut().unwrap().ahead[0];
+            let mut handing = Handing {
+                gpu: card,
+                memory,
+                hottest: Some(Hottest {
+                    layer: laid.moe.next(),
+                    cards: &state.cards,
+                    heats: &state.heats,
+                    most: None,
+                }),
+                ahead: None,
+            };
+            let left = Cell::new(polls);
+            let landed = || Ok(left.replace(left.get().saturating_sub(1)) == 0);
+            handing.until(landed).unwrap();
+            let queued = handing.ahead.as_ref().map(Ahead::is_queued);
+            assert_eq!(queued, whole, "after {polls} polls");
+            held.begun = handing.ahead;
+            held.copy_ahead(&laid.moe, LONG).unwrap();
+            let mut out = vec![0.0; x.len()];
+            held.apply(&laid.moe, &x, &mut out).unwrap();
+            held.end().unwrap();
+            assert_near(&out, &want, "after a wait");
+        }
+    }
+}
+
+/// On each architecture, with one card or two, the layers of a long pass give the host's outputs
+/// while the copies ahead of each go over in the waits of the one before.
+#[test]
+fn long_passes_copy_ahead_while_a_layer_waits() {
+    let mut rng = StdRng::seed_from_u64(67);
+    let files = [64, 65].map(|seed| drawn(seed, DIM, |_| [GgmlType::F32; 3]));
+    let x = tokens(LONG, &mut rng);
+    let want = files.map(|file| {
+        let moe = layer_in(file, 2, 0.0);
+        Laid::new(file, moe, [], Settings::default(), |_| MEMORY).run(&x)
+    });
+    let settings = Settings {
+        ram: Some(Bytes(2 * span(files[0]).0)),
+        card: room(files[0], 4),
+        ..Settings::default()
+    };
+    for cards in cards() {
+        for count in [1, 2] {
+            let (places, layers) = together(&files, &cards[..count], settings, LONG);
+            {
+                let state = &mut *places.state();
+                (0..15).for_each(|_| state.cards[0].link.rate.push(1e-15));
+                host_takes(&mut state.host, 1e-18);
+            }
+            for _ in 0..3 {
+                let mut held = places.pass(places.first(), 0..2, LONG, None).unwrap();
+                let mut out = vec![0.0; x.len()];
+                held.copy_ahead(&layers[0], LONG).unwrap();
+                held.announce(&layers[1], LONG);
+                held.apply(&layers[0], &x, &mut out).unwrap();
+                assert_near(&out, &want[0], "the first layer");
+                assert!(held.begun.iter().all(|ahead| ahead.row() == 1));
+                held.copy_ahead(&layers[1], LONG).unwrap();
+                held.apply(&layers[1], &x, &mut out).unwrap();
+                assert_near(&out, &want[1], "the second layer");
+                held.end().unwrap();
+            }
+        }
+    }
+}
+
 /// On each architecture, every expert on a card makes way for those a text picks, whichever layers
 /// they are of and wherever these lie: layers of other counts and sizes start whole on one card or
 /// two, and beside them memory holds one expert of each size, or of each card.
@@ -444,7 +529,7 @@ fn experts_of_any_layer_make_way_for_those_of_any_other() {
                 ram: Some(Bytes(ram)),
                 ..Settings::default()
             };
-            let (places, layers) = together(&files, &cards[..count], settings);
+            let (places, layers) = together(&files, &cards[..count], settings, 8);
             let on = |place| if place == count { 2 } else { place };
             let at_start = places.for_good().into_iter();
             let at_start = at_start.map(|row| row.iter().map(|place| on(place.0)).collect());
