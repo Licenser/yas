@@ -195,6 +195,7 @@ impl Chooser {
             for payoff in [thinking, answer] {
                 payoff.measure_anew();
                 payoff.latest = Latest::default();
+                payoff.stand = None;
             }
         }
     }
@@ -250,6 +251,9 @@ pub struct Payoff {
     measuring: Measuring,
     /// The time since the costs were measured, in steps without the drafter.
     since_measured: f64,
+    /// The longest the costs stand, in the same steps: at first as long as they took to measure, as
+    /// those steps may have waited for experts to arrive, then twice as long as before.
+    stand: Option<f64>,
     /// The time since a step drafted, in steps without the drafter.
     since_drafted: f64,
 }
@@ -406,13 +410,16 @@ impl Payoff {
             let least = self.measuring.tokens * plain.min(drafted);
             self.measuring.lost = (self.measuring.seconds - least) / plain;
             self.since_measured = 0.0;
+            let first = count(self.measuring.steps);
+            self.stand = Some(self.stand.map_or(first, |before| 2.0 * before));
         }
         self.since_measured += seconds / plain;
         self.since_drafted = match step.chances {
             None => self.since_drafted + seconds / plain,
             Some(_) => 0.0,
         };
-        if self.measuring.lost.max(1.0) <= self.since_measured * SPENT {
+        let affordable = self.measuring.lost.max(1.0) / SPENT;
+        if self.since_measured >= self.stand.map_or(affordable, |stand| stand.min(affordable)) {
             self.measure_anew();
         }
     }
