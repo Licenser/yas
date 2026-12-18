@@ -368,6 +368,9 @@ pub(crate) enum Grouped<K = Entry> {
 pub(crate) enum Few<K = Entry> {
     /// The rows of all matrices spread over the multiprocessors, a warp to one, with up to 8 tokens.
     Row(K),
+    /// As [`Few::Row`], and for the floats of [`Int8`]'s tiles a warp to eight rows, with up to 4
+    /// tokens.
+    RowAndTiles { row: K, tiles: K },
     /// The rows of all matrices spread over the multiprocessors, a warp to several, with up to 4
     /// tokens.
     Rows {
@@ -400,6 +403,21 @@ macro_rules! rows_spread {
 }
 #[cfg(feature = "cuda")]
 use rows_spread;
+
+/// [`Few::RowAndTiles`] of `$kind` in the module `$matrix`.
+#[cfg(feature = "cuda")]
+macro_rules! row_and_tiles {
+    ($matrix:ident, $kind:ident) => {
+        pastey::paste! {
+            crate::backend::Few::RowAndTiles {
+                row: $matrix::[<INT8_SPREAD_ $kind>],
+                tiles: $matrix::[<INT8_SPREAD_TILES_ $kind>],
+            }
+        }
+    };
+}
+#[cfg(feature = "cuda")]
+use row_and_tiles;
 
 /// Bytes of the spread kernels' tables of grids and signs, by type.
 #[cfg(feature = "cuda")]

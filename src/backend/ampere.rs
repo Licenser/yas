@@ -3,7 +3,7 @@
 use super::{
     AttendWide, Backend, Common, DeepSeek, Delta, DeltaMany, Few, Grouped, IQ1_M_TABLES,
     IQ2_XS_TABLES, IQ2_XXS_TABLES, Index, IndexWide, Many, Product, Qwen4, Rows, floats, levels,
-    rows_spread,
+    row_and_tiles, rows_spread,
 };
 use crate::kernels::ampere::{deepseek, delta, index, matrix};
 use crate::quant::WeightType;
@@ -86,14 +86,26 @@ impl Backend for Ampere {
             WeightType::Q5_K => by_row!(Q5_K),
             WeightType::Q6_K => by_row!(Q6_K),
             WeightType::Q8_0 => by_row!(Q8_0),
-            WeightType::MXFP4 => levels!(matrix, MXFP4, Many::Tiles, Grouped::Tiles, Few::Apart),
+            WeightType::MXFP4 => levels!(
+                matrix,
+                MXFP4,
+                Many::Tiles,
+                Grouped::Tiles,
+                row_and_tiles!(matrix, MXFP4)
+            ),
             WeightType::IQ3_XXS => {
                 levels!(matrix, IQ3_XXS, Many::Tiles, halves!(IQ3_XXS), Few::Apart)
             }
             WeightType::IQ1_S => levels!(matrix, IQ1_S, Many::Tiles, halves!(IQ1_S), Few::Apart),
             WeightType::IQ3_S => levels!(matrix, IQ3_S, Many::Tiles, Grouped::Tiles, Few::Apart),
             WeightType::IQ2_S => levels!(matrix, IQ2_S, Many::Tiles, halves!(IQ2_S), Few::Apart),
-            WeightType::IQ4_NL => levels!(matrix, IQ4_NL, Many::Tiles, Grouped::Tiles, Few::Apart),
+            WeightType::IQ4_NL => levels!(
+                matrix,
+                IQ4_NL,
+                Many::Tiles,
+                Grouped::Tiles,
+                row_and_tiles!(matrix, IQ4_NL)
+            ),
             WeightType::IQ4_XS => by_row!(IQ4_XS),
             WeightType::Q4_0 => by_row!(Q4_0),
             WeightType::Q4_1 => levels!(matrix, Q4_1, decoded!(Q4_1), Grouped::Tiles, Few::Apart),

@@ -19,10 +19,11 @@ const PICKS: usize = 256;
 /// Most rows of tokens a launch stages, the kernels' `SPREAD_ROWS`.
 const ROWS: usize = 128;
 
-/// Most tokens a few-bit matrix of a launch takes, the kernels' `SPREAD_FEW`.
+/// Most tokens a matrix takes in a launch of few-bit ones or for [`Sums::Grouped`], the kernels'
+/// `SPREAD_FEW`.
 pub(super) const FEW: usize = 4;
 
-/// Most tokens any other matrix of a launch takes, the kernels' `SPREAD_MOST`.
+/// Most tokens a matrix of any other launch takes, the kernels' `SPREAD_MOST`.
 const MOST: usize = 8;
 
 /// Threads in a block, the kernels' `SPREAD_THREADS`.
@@ -42,58 +43,61 @@ const COLUMNS: usize = 256;
 pub(super) enum Sums {
     /// Those of the single-token int8 kernels.
     Single,
-    /// Those of the [`super::Grouped::Whole`] kernels.
-    Whole,
+    /// Those of the [`super::Grouped::Whole`] kernels, or else of the int8 tiles.
+    Grouped,
 }
 
-impl Few<Kernel> {
-    /// Whether they give `sums` of matrices of `rows` rows of `cols` columns.
-    fn take(&self, sums: Sums, rows: usize, cols: usize) -> bool {
-        cols.is_multiple_of(COLUMNS)
-            && match self {
-                Self::Row(_) => sums == Sums::Single,
-                Self::Rows { .. } => {
-                    rows.is_multiple_of(8)
-                        && match sums {
-                            Sums::Single => chunks_left(cols) <= 16,
-                            Sums::Whole => true,
-                        }
-                }
-                Self::Apart => false,
-            }
-    }
-
+/// What gives one order of sums of matrices of one type and shape.
+struct Spreading<'a> {
+    /// The kernel, and the one for matrices that each read one token.
+    kernel: &'a Kernel,
+    ones: &'a Kernel,
     /// Bytes of shared memory a block's tables take.
-    const fn tables(&self) -> usize {
-        match self {
-            Self::Rows { tables, .. } => *tables,
-            Self::Row(_) | Self::Apart => 0,
-        }
-    }
+    tables: usize,
+    /// Most rows of tokens a block stages beside them.
+    most_rows: usize,
+    /// Most tokens a matrix of a launch takes.
+    most_tokens: usize,
+    /// Whether a single token's products come sooner so too.
+    single: bool,
+}
 
-    /// Whether their matrices take more to decode than to read.
-    const fn few_bit(&self) -> bool {
-        matches!(self, Self::Rows { .. })
-    }
-
-    /// The kernel for `sums` of matrices of `cols` columns, that each read one token if `ones`.
-    ///
-    /// # Panics
-    ///
-    /// When [`Few::take`] refuses them.
-    fn kernel(&self, sums: Sums, cols: usize, ones: bool) -> &Kernel {
-        match (self, sums) {
-            (Self::Row(row), _) => row,
-            // A few chunks left over fill the lanes of eight rows' last step.
-            (Self::Rows { eight, .. }, Sums::Single)
-                if ones && (1..=4).contains(&chunks_left(cols)) =>
-            {
-                eight
+impl Levels<Kernel> {
+    /// What gives `sums` of matrices of `rows` rows of `cols` columns, in blocks of up to `shared`
+    /// bytes of shared memory.
+    fn spreading(
+        &self,
+        sums: Sums,
+        (rows, cols): (usize, usize),
+        shared: usize,
+    ) -> Option<Spreading<'_>> {
+        // Kernels of a warp to a row take any rows.
+        let (kernel, ones, tables, most_tokens, at_once) = match (sums, &self.few) {
+            (Sums::Single, Few::Row(row) | Few::RowAndTiles { row, .. }) => (row, row, 0, MOST, 1),
+            (
+                Sums::Single,
+                Few::Rows {
+                    two, eight, tables, ..
+                },
+            ) if chunks_left(cols) <= 16 => {
+                // A few chunks left over fill the lanes of eight rows' last step.
+                let few_left = (1..=4).contains(&chunks_left(cols));
+                (two, if few_left { eight } else { two }, *tables, FEW, 8)
             }
-            (Self::Rows { two, .. }, Sums::Single) => two,
-            (Self::Rows { whole, .. }, Sums::Whole) => whole,
-            (Self::Apart, _) => panic!("matrices that spread"),
-        }
+            (Sums::Grouped, Few::RowAndTiles { tiles, .. }) => (tiles, tiles, 0, FEW, 8),
+            (Sums::Grouped, Few::Rows { whole, tables, .. }) => (whole, whole, *tables, FEW, 8),
+            (_, Few::Row(_) | Few::Rows { .. } | Few::Apart) => return None,
+        };
+        let most_rows = (shared - tables - POSITIVE) / staged_bytes(cols);
+        (cols.is_multiple_of(COLUMNS) && rows.is_multiple_of(at_once) && most_rows >= FEW)
+            .then_some(Spreading {
+                kernel,
+                ones,
+                tables,
+                most_rows,
+                most_tokens: most_tokens.min(most_rows),
+                single: at_once > 1,
+            })
     }
 }
 
@@ -230,28 +234,26 @@ fn launches(pieces: &[Piece], most_rows: usize) -> Vec<Launch> {
 }
 
 impl Gpu {
-    /// The kernels that give `sums` of matrices of `kind` with `rows` rows of `cols` columns.
-    pub(super) fn spread_for(
+    /// What gives `sums` of matrices of `kind` with `rows` rows of `cols` columns.
+    fn spreading(
         &self,
         sums: Sums,
         kind: WeightType,
-        rows: usize,
-        cols: usize,
-    ) -> Option<&Few<Kernel>> {
-        let few = &self.levels_of(kind)?.few;
-        (few.take(sums, rows, cols) && self.most_rows(few, cols) >= FEW).then_some(few)
+        (rows, cols): (usize, usize),
+    ) -> Option<Spreading<'_>> {
+        (self.levels_of(kind)?).spreading(sums, (rows, cols), self.spread_shared)
     }
 
-    /// Rows of tokens of `cols` values that a block stages at most beside the tables of `few`.
-    fn most_rows(&self, few: &Few<Kernel>, cols: usize) -> usize {
-        (self.spread_shared - few.tables() - POSITIVE) / staged_bytes(cols)
+    /// Whether [`Gpu::spread_products`] gives `sums` of matrices like `matrix`.
+    pub(super) fn takes_spread(&self, sums: Sums, matrix: &GpuMatrix) -> bool {
+        (self.spreading(sums, matrix.kind, (matrix.rows(), matrix.cols()))).is_some()
     }
 
     /// Whether [`Gpu::spread_products`] gives `sums` of matrices like `matrix` with `tokens` tokens
-    /// in all, and sooner than a warp to each row does.
+    /// in all, and sooner than the kernels that give each matrix blocks of its own.
     pub(super) fn spreads(&self, sums: Sums, matrix: &GpuMatrix, tokens: usize) -> bool {
-        (self.spread_for(sums, matrix.kind, matrix.rows(), matrix.cols()))
-            .is_some_and(|few| tokens > 1 || few.few_bit())
+        (self.spreading(sums, matrix.kind, (matrix.rows(), matrix.cols())))
+            .is_some_and(|spreading| tokens > 1 || spreading.single)
     }
 
     /// Multiplies each of `matrices`, all of one shape, with its span of tokens: token `i` of a span
@@ -280,25 +282,24 @@ impl Gpu {
         let (rows, cols) = (like.rows(), like.cols());
         let held = rounded.len() / int8_row_bytes(cols);
         for &kind in WeightType::ALL {
-            let Some(Levels { few, .. }) = self.levels_of(kind) else {
+            if !matrices.iter().any(|matrix| matrix.kind == kind) {
                 continue;
-            };
-            let most_rows = self.most_rows(few, cols);
-            let most_tokens = most_rows.min(if few.few_bit() { FEW } else { MOST });
+            }
+            let spreading =
+                (self.spreading(sums, kind, (rows, cols))).expect("a shape that spreads");
             let mut read = Vec::new();
             let mut pieces = Vec::new();
             for (matrix, &(first, tokens)) in matrices.iter().zip(spans) {
                 if matrix.kind != kind || tokens == 0 {
                     continue;
                 }
-                assert!(few.take(sums, rows, cols), "a shape the kernels take");
                 assert_eq!((matrix.rows(), matrix.cols()), (rows, cols), "one shape");
                 let last = first + (tokens - 1) * step;
                 assert!(out.len() >= (last + 1) * rows, "a row of products a token");
                 let (base, sync) = matrix.memory.device_ptr(&self.stream);
                 read.push(sync);
                 let places: Vec<usize> = (first..=last).step_by(step).collect();
-                pieces.extend(places.chunks(most_tokens).map(|places| {
+                pieces.extend(places.chunks(spreading.most_tokens).map(|places| {
                     Piece {
                         at: base + matrix.at.start as u64,
                         out: u32::try_from(places[0]).expect("rows of products fit in u32"),
@@ -312,11 +313,15 @@ impl Gpu {
                     }
                 }));
             }
-            for launch in launches(&pieces, most_rows) {
+            for launch in launches(&pieces, spreading.most_rows) {
                 let ones = launch.matrices == launch.picks();
-                let kernel = few.kernel(sums, cols, ones);
+                let kernel = if ones {
+                    spreading.ones
+                } else {
+                    spreading.kernel
+                };
                 let rows = launch.staged / launch.groups;
-                let shared = few.tables() + rows * staged_bytes(cols) + POSITIVE;
+                let shared = spreading.tables + rows * staged_bytes(cols) + POSITIVE;
                 self.launch_spread(kernel, &launch, (like, step), shared, rounded, out)?;
             }
             drop(read);

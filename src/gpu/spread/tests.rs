@@ -85,7 +85,7 @@ fn bits(values: &[f32]) -> Vec<u32> {
 const FEW_BIT: [GgmlType; 3] = [GgmlType::IQ2_XXS, GgmlType::IQ2_XS, GgmlType::IQ1_M];
 
 /// The other types with kernels that spread.
-const DENSE: [GgmlType; 10] = [
+const DENSE: [GgmlType; 12] = [
     GgmlType::Q2_K,
     GgmlType::Q3_K,
     GgmlType::Q4_K,
@@ -96,6 +96,17 @@ const DENSE: [GgmlType; 10] = [
     GgmlType::Q4_0,
     GgmlType::Q5_0,
     GgmlType::Q2_0,
+    GgmlType::MXFP4,
+    GgmlType::IQ4_NL,
+];
+
+/// The types with kernels that spread for the floats of the grouped ones.
+const GROUPED: [GgmlType; 5] = [
+    GgmlType::IQ2_XXS,
+    GgmlType::IQ2_XS,
+    GgmlType::IQ1_M,
+    GgmlType::MXFP4,
+    GgmlType::IQ4_NL,
 ];
 
 /// One of `kinds` and the tokens its matrix reads, up to `tokens`.
@@ -150,11 +161,11 @@ proptest! {
     }
 
     /// Matrices that spread together give a few tokens on each architecture that spreads them the
-    /// floats that the tiles of whole blocks give them among more.
+    /// floats that the grouped kernels give them among more.
     #[test]
-    fn whole_sums_are_the_tiles(
-        architecture in spreading(&FEW_BIT),
-        each in vec(each(&FEW_BIT, FEW), 1..8),
+    fn grouped_sums_are_the_grouped_kernels(
+        architecture in spreading(&GROUPED),
+        each in vec(each(&GROUPED, FEW), 1..8),
         rows in (1..5_usize).prop_map(|warps| warps * 8),
         cols in select(vec![256_usize, 1024, 2304, 5120]),
         seed in any::<u64>(),
@@ -166,7 +177,7 @@ proptest! {
         let (on, on_tiles) = (same(gpu), same(tiles));
         let on: Vec<&GpuMatrix> = on.iter().collect();
         let on_tiles: Vec<&GpuMatrix> = on_tiles.iter().collect();
-        prop_assert!(on.iter().all(|m| gpu.spreads(Sums::Whole, m, 1)));
+        prop_assert!(on.iter().all(|m| gpu.spreads(Sums::Grouped, m, 1)));
         // Past a launch's few tokens, every matrix takes the tiles.
         let count = FEW + 1;
         let x = tokens(count, cols, &mut StdRng::seed_from_u64(seed));
@@ -182,7 +193,7 @@ proptest! {
         let few: Vec<(usize, usize)> = (0..).step_by(count).zip(picks).collect();
         let mut out = gpu.zeros(listed.len() * rows).unwrap();
         let to = &mut out.slice_mut(..);
-        gpu.spread_products(Sums::Whole, &on, (&few, 1), |i| i % count, &round(gpu), to)
+        gpu.spread_products(Sums::Grouped, &on, (&few, 1), |i| i % count, &round(gpu), to)
             .unwrap();
         let got = gpu.download(&out).unwrap();
         for (first, take) in few {

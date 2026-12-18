@@ -1266,6 +1266,10 @@ fn load_levels(levels: &Levels, loader: &Loader, spread: u32) -> Result<Levels<K
                 tables,
             },
             Few::Row(row) => Few::Row(sharing(row, spread)?),
+            Few::RowAndTiles { row, tiles } => Few::RowAndTiles {
+                row: sharing(row, spread)?,
+                tiles: sharing(tiles, spread)?,
+            },
             Few::Apart => Few::Apart,
         },
     })
@@ -1559,7 +1563,7 @@ impl Gpu {
         );
         // A tile takes as long for one token as for a whole tile of them.
         let few = |&(matrix, &(_, tokens)): &(&GpuMatrix, &(usize, usize))| {
-            tokens <= spread::FEW && self.spreads(Sums::Whole, matrix, tokens)
+            tokens <= spread::FEW && self.spreads(Sums::Grouped, matrix, tokens)
         };
         let all = matrices.iter().copied().zip(spans);
         let (few, many): (Vec<_>, Vec<_>) = all.partition(few);
@@ -1567,7 +1571,7 @@ impl Gpu {
             let (matrices, spans): (Vec<_>, Vec<_>) = few.into_iter().unzip();
             let row = |token: usize| listed.map_or(token, |listed| listed[token] as usize);
             let out = &mut out.slice_mut(..);
-            self.spread_products(Sums::Whole, &matrices, (&spans, 1), row, rounded, out)?;
+            self.spread_products(Sums::Grouped, &matrices, (&spans, 1), row, rounded, out)?;
         }
         let (matrices, spans): (Vec<_>, Vec<_>) = many.into_iter().unzip();
         self.grouped_with(&matrices, &spans, rounded, listed, out, |kind| {
@@ -1736,9 +1740,9 @@ impl Gpu {
     fn few_spread(&self, matrices: &[&GpuMatrix], tokens: usize) -> bool {
         let of = |kind| matrices.iter().any(|m| m.kind == kind);
         let kinds = WeightType::ALL.iter().filter(|&&kind| of(kind)).count();
-        let spread = |m: &GpuMatrix| self.spread_for(Sums::Single, m.kind, m.rows(), m.cols());
         (matrices.iter()).all(|m| self.spreads(Sums::Single, m, tokens))
-            || runs(matrices).count() > kinds && matrices.iter().all(|m| spread(m).is_some())
+            || runs(matrices).count() > kinds
+                && (matrices.iter()).all(|m| self.takes_spread(Sums::Single, m))
     }
 
     /// [`Gpu::few_int8_products`] of up to [`MOST_MATRICES`] matrices of one type: one launch.
