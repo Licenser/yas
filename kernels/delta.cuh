@@ -419,7 +419,7 @@ __device__ __forceinline__ int scale_for(float most) {
     return max(-60, min(60, 14 - e));
 }
 
-// Chunk blockIdx.x of key head blockIdx.y: its keys and queries as f16 images, then a warp a value head reading it: Tm,
+// Chunk blockIdx.x of key head blockIdx.y: its keys and queries as f16 images, then for each value head reading it Tm,
 // P and the steps' scalars, in the layouts `delta_chunks` stages; tokens past the call give zeros.
 template <Architecture Arch, int D, int V, int U, int K>
 __device__ __forceinline__ void delta_prep(const float* __restrict__ queries, const float* __restrict__ keys_in,
@@ -433,12 +433,14 @@ __device__ __forceinline__ void delta_prep(const float* __restrict__ queries, co
     static_assert(D == 128, "a lane's float4 of a row, two warps' tiles of the Gram products");
     constexpr int C = CHUNK<U>, L = STEPS<U>, ROW = D + 4, THREADS = 2 * D, WARPS = THREADS / 32;
     constexpr int KINDS = 1 + U, CHANNELS_EACH = KINDS * D / THREADS, ALL = CHANNELS<D, V, U>;
-    // Parts of 32 steps, a lane a step, and the warps whose A fits where the rows were.
-    constexpr int PARTS = (L + 31) / 32, FIT = CHUNK_ROWS * ROW / (L * (L + 1)), SOLVERS = FIT < WARPS ? FIT : WARPS;
-    static_assert(PARTS <= 2 && C <= 32 && L % 16 == 0, "a token a lane, the steps in tiles");
-    // The convolved queries by token, then the keys by step, then each solver's A.
+    // Parts of 32 steps, a lane a step, and blocks of 16.
+    constexpr int PARTS = (L + 31) / 32, BLOCKS = L / 16;
+    static_assert(C <= 32 && L % 16 == 0, "a token a lane, the steps in blocks");
+    static_assert(3 * L * (L + 1) <= CHUNK_ROWS * ROW, "a value head's matrices fit where the rows were");
+    // The convolved queries by token, then the keys by step; then a value head's A, its inverse and what that takes.
     __shared__ __align__(16) float room[CHUNK_ROWS * ROW];
-    __shared__ float grams[CHUNK_ROWS][L + 1];
+    // By warp, a value head's betas by step and sums of log decays by token, and the largest entry of an inverse.
+    __shared__ float betas[WARPS][L], totals[WARPS][C], mosts[WARPS];
     float(*const rows)[ROW] = reinterpret_cast<float(*)[ROW]>(room);
     const int chunk = blockIdx.x, key = blockIdx.y, tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
     const int t0 = chunk * C, n = min(C, tokens - t0);
@@ -458,7 +460,7 @@ __device__ __forceinline__ void delta_prep(const float* __restrict__ queries, co
         Arch::copy_16(&rows[row][4 * piece], from + 4 * piece, i < n ? 16 : 0);
     }
     Arch::copies_grouped();
-    // Each solver's first value head's gates, read meanwhile: the betas by step, the decay by token.
+    // Each warp's first value head's gates, read meanwhile: the betas by step, the decay by token.
     const int heads = value_heads / key_heads;
     float beta_in[PARTS] = {}, decay_in = 0.0f;
     const auto gates_of = [&](int head) {
@@ -474,7 +476,7 @@ __device__ __forceinline__ void delta_prep(const float* __restrict__ queries, co
             }
         }
     };
-    if (warp < min(heads, SOLVERS)) {
+    if (warp < heads) {
         gates_of(key + warp * key_heads);
     }
     // Queries and keys convolved in place: the inputs before the chunk come from the call's rows or the history.
@@ -539,128 +541,168 @@ __device__ __forceinline__ void delta_prep(const float* __restrict__ queries, co
     __syncthreads();
 
     // The Gram products of the queries, then the keys, with the keys, a tile of 4 rows by L / 16 steps a thread.
-    {
-        constexpr int WIDE = L / 16;
-        static_assert(CHUNK_ROWS / 4 * 16 == THREADS, "a tile a thread");
-        const int t = tid / 16 * 4, s = tid % 16 * WIDE;
-        float sums[4][WIDE] = {};
+    constexpr int WIDE = L / 16;
+    static_assert(CHUNK_ROWS / 4 * 16 == THREADS, "a tile a thread");
+    const int tile_row = tid / 16 * 4, tile_step = tid % 16 * WIDE;
+    float grams[4][WIDE] = {};
 #pragma unroll 4
-        for (int e = 0; e < D; e += 4) {
-            float4 l[4], r[WIDE];
+    for (int e = 0; e < D; e += 4) {
+        float4 l[4], r[WIDE];
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                l[i] = *reinterpret_cast<const float4*>(&rows[t + i][e]);
-            }
+        for (int i = 0; i < 4; ++i) {
+            l[i] = *reinterpret_cast<const float4*>(&rows[tile_row + i][e]);
+        }
 #pragma unroll
-            for (int j = 0; j < WIDE; ++j) {
-                r[j] = *reinterpret_cast<const float4*>(&rows[C + s + j][e]);
-            }
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-#pragma unroll
-                for (int j = 0; j < WIDE; ++j) {
-                    sums[i][j] = fmaf(l[i].x, r[j].x, sums[i][j]);
-                    sums[i][j] = fmaf(l[i].y, r[j].y, sums[i][j]);
-                    sums[i][j] = fmaf(l[i].z, r[j].z, sums[i][j]);
-                    sums[i][j] = fmaf(l[i].w, r[j].w, sums[i][j]);
-                }
-            }
+        for (int j = 0; j < WIDE; ++j) {
+            r[j] = *reinterpret_cast<const float4*>(&rows[C + tile_step + j][e]);
         }
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
 #pragma unroll
             for (int j = 0; j < WIDE; ++j) {
-                grams[t + i][s + j] = sums[i][j];
+                grams[i][j] = fmaf(l[i].x, r[j].x, grams[i][j]);
+                grams[i][j] = fmaf(l[i].y, r[j].y, grams[i][j]);
+                grams[i][j] = fmaf(l[i].z, r[j].z, grams[i][j]);
+                grams[i][j] = fmaf(l[i].w, r[j].w, grams[i][j]);
             }
         }
     }
-    __syncthreads();
 
-    // A warp a value head: its gates, then A and P a row at a time with lane s % 32, then Tm a column a lane.
-    if (warp >= SOLVERS) {
-        return;
-    }
-    float(*const am)[L + 1] = reinterpret_cast<float(*)[L + 1]>(room) + warp * L;
-    for (int r = warp; r < heads; r += SOLVERS) {
-        const int head = key + r * key_heads;
-        const size_t at = static_cast<size_t>(chunk) * value_heads + head;
-        if (r != warp) {
-            gates_of(head);
-        }
-        const float in = decay_in + dt[head];
-        const float softplus = in > 20.0f ? in : log1pf(expf(in));
-        float until = lane < n ? fmaxf(softplus * a[head], least_decay) : 0.0f;
+    float(*const am)[L + 1] = reinterpret_cast<float(*)[L + 1]>(room);
+    float(*const inverse)[L + 1] = am + L;
+    float(*const product)[L + 1] = inverse + L;
+    for (int r = 0; r < heads; ++r) {
+        const int slot = r % WARPS, head = key + r * key_heads;
+        // Each warp works out a value head's scalars, for as many heads as there are warps.
+        if (slot == 0) {
+            const int own = r + warp, own_head = key + own * key_heads;
+            if (own < heads) {
+                if (r > 0) {
+                    gates_of(own_head);
+                }
+                const float in = decay_in + dt[own_head];
+                const float softplus = in > 20.0f ? in : log1pf(expf(in));
+                float until = lane < n ? fmaxf(softplus * a[own_head], least_decay) : 0.0f;
 #pragma unroll
-        for (int offset = 1; offset < 32; offset *= 2) {
-            const float before = __shfl_up_sync(0xffffffffu, until, offset);
-            until += lane >= offset ? before : 0.0f;
-        }
-        const float last = __shfl_sync(0xffffffffu, until, 31);
-        float total[PARTS], beta[PARTS];
+                for (int offset = 1; offset < 32; offset *= 2) {
+                    const float before = __shfl_up_sync(0xffffffffu, until, offset);
+                    until += lane >= offset ? before : 0.0f;
+                }
+                const float last = __shfl_sync(0xffffffffu, until, 31);
+                if (lane < C) {
+                    totals[warp][lane] = until;
+                }
+                const size_t at = static_cast<size_t>(chunk) * value_heads + own_head;
 #pragma unroll
-        for (int part = 0; part < PARTS; ++part) {
-            const int step = 32 * part + lane;
-            total[part] = U == 1 ? until : __shfl_sync(0xffffffffu, until, step / U);
-            beta[part] = step < U * n ? sigmoid_of(beta_in[part]) : 0.0f;
-            if (step < L) {
-                scalars[at * L + step] = make_float4(beta[part], expf(total[part]), expf(last - total[part]), 0.0f);
-            }
-        }
-        // Step `t`'s value among those the lanes hold.
-        const auto of_step = [&](const float(&held)[PARTS], int t) {
-            return __shfl_sync(0xffffffffu, t < 32 ? held[0] : held[PARTS - 1], t % 32);
-        };
-        __half* const tm = mats + at * (2 * L + C) * L;
-        __half* const p = tm + 2 * L * L;
-#pragma unroll 4
-        for (int t = 0; t < L; ++t) {
-            const float total_t = of_step(total, t), beta_t = of_step(beta, t);
-#pragma unroll
-            for (int part = 0; part < PARTS; ++part) {
-                const int s = 32 * part + lane;
-                if (s < L) {
-                    const float ratio = s <= t ? expf(total_t - total[part]) : 0.0f;
-                    am[t][s] = s < t ? beta_t * ratio * grams[C + t][s] : 0.0f;
-                    if (t % U == U - 1) {
-                        p[t / U * L + s] = __float2half_rn(ratio * grams[t / U][s] * IMAGE_SCALE);
+                for (int part = 0; part < PARTS; ++part) {
+                    const int step = 32 * part + lane;
+                    const float total = U == 1 ? until : __shfl_sync(0xffffffffu, until, step / U);
+                    if (step < L) {
+                        const float beta = step < U * n ? sigmoid_of(beta_in[part]) : 0.0f;
+                        betas[warp][step] = beta;
+                        scalars[at * L + step] = make_float4(beta, expf(total), expf(last - total), 0.0f);
                     }
                 }
             }
         }
-        __syncwarp();
-        // The columns of a part are zero above its first.
-        float x[PARTS][L], most = 0.0f;
+        __syncthreads();
+
+        // A, and P in f16, from the thread's tile of the Gram products.
+        const size_t at = static_cast<size_t>(chunk) * value_heads + head;
+        __half* const tm = mats + at * (2 * L + C) * L;
+        __half* const p = tm + 2 * L * L;
 #pragma unroll
-        for (int part = 0; part < PARTS; ++part) {
+        for (int i = 0; i < 4; ++i) {
+            const int row = tile_row + i;
+            const bool query = row < C;
+            // The last step the row reads: a query its token's last update, a key its own.
+            const int step = query ? U * row + U - 1 : row - C;
+            const float total = totals[slot][step / U], beta = query ? IMAGE_SCALE : betas[slot][step];
 #pragma unroll
-            for (int t = 0; t < L; ++t) {
-                float sum = t == 32 * part + lane ? 1.0f : 0.0f;
-#pragma unroll
-                for (int s = 32 * part; s < t; ++s) {
-                    sum = fmaf(-am[t][s], x[part][s], sum);
+            for (int j = 0; j < WIDE; ++j) {
+                const int s = tile_step + j;
+                const float ratio = s <= step ? expf(total - totals[slot][s / U]) : 0.0f;
+                const float scaled = beta * ratio * grams[i][j];
+                if (query) {
+                    p[row * L + s] = __float2half_rn(scaled);
+                } else {
+                    am[step][s] = s < step ? scaled : 0.0f;
                 }
-                x[part][t] = t < 32 * part ? 0.0f : sum;
-                most = fmaxf(most, fabsf(x[part][t]));
             }
         }
-        __syncwarp();
-        const int et = scale_for(warp_max(most));
+        __syncthreads();
+
+        // Tm = (I + A)^-1 in blocks of 16 steps: those on the diagonal by substitution, a warp a block and a lane a
+        // column, then X_ij = -X_ii (A_ij X_jj + ... + A_i,i-1 X_i-1,j) by the gap between i and j.
+        float most = 0.0f;
+        if (warp < BLOCKS && lane < 16) {
+            const int from = 16 * warp;
+            float x[16];
+#pragma unroll
+            for (int t = 0; t < 16; ++t) {
+                float sum = t == lane ? 1.0f : 0.0f;
+#pragma unroll
+                for (int s = 0; s < t; ++s) {
+                    sum = fmaf(-am[from + t][from + s], x[s], sum);
+                }
+                x[t] = sum;
+                most = fmaxf(most, fabsf(sum));
+            }
+#pragma unroll
+            for (int t = 0; t < 16; ++t) {
+                inverse[from + t][from + lane] = x[t];
+            }
+        }
+        const int t = tid / 16, s = tid % 16;
+#pragma unroll
+        for (int gap = 1; gap < BLOCKS; ++gap) {
+            __syncthreads();
+#pragma unroll
+            for (int j = 0; j < BLOCKS - gap; ++j) {
+                const int row = 16 * (j + gap) + t, column = 16 * j + s;
+                float sum = 0.0f;
+#pragma unroll
+                for (int k = 16 * j; k < 16 * (j + gap); ++k) {
+                    sum = fmaf(am[row][k], inverse[k][column], sum);
+                }
+                product[row][column] = sum;
+            }
+            __syncthreads();
+#pragma unroll
+            for (int j = 0; j < BLOCKS - gap; ++j) {
+                const int from = 16 * (j + gap), column = 16 * j + s;
+                float sum = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 16; ++k) {
+                    sum = fmaf(inverse[from + t][from + k], product[from + k][column], sum);
+                }
+                inverse[from + t][column] = -sum;
+                most = fmaxf(most, fabsf(sum));
+            }
+        }
+        most = warp_max(most);
+        if (lane == 0) {
+            mosts[warp] = most;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int w = 0; w < WARPS; ++w) {
+            most = fmaxf(most, mosts[w]);
+        }
+        const int et = scale_for(most);
         const float up = two_to(et);
 #pragma unroll
-        for (int part = 0; part < PARTS; ++part) {
-            const int s = 32 * part + lane;
-            if (s < L) {
-#pragma unroll
-                for (int t = 0; t < L; ++t) {
-                    const __half hi = __float2half_rn(x[part][t] * up);
-                    tm[t * L + s] = hi;
-                    tm[(L + t) * L + s] = __float2half_rn(x[part][t] * up - __half2float(hi));
-                }
-            }
+        for (int i = tid; i < L * L; i += THREADS) {
+            const int row = i / L, column = i % L;
+            const float x = column / 16 <= row / 16 ? inverse[row][column] * up : 0.0f;
+            const __half hi = __float2half_rn(x);
+            tm[i] = hi;
+            tm[L * L + i] = __float2half_rn(x - __half2float(hi));
         }
-        if (lane == 0) {
-            ends[at] = make_float2(two_to(-et), expf(last));
+        if (tid == 0) {
+            ends[at] = make_float2(two_to(-et), expf(totals[slot][C - 1]));
         }
+        __syncthreads();
     }
 }
 
