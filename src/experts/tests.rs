@@ -79,8 +79,7 @@ fn drawn_on(
 /// The expert `id` of `moe` in memory of its own, for the host to run alone.
 fn alone<'a>(moe: &Moe<'a>, id: ExpertId) -> Expert<'a> {
     let host = |matrix| Weights::Host(Resident::copy(matrix));
-    let [gate, up, down] = moe.routed.file(id).map(host);
-    Expert::new(gate, up, down, moe.routed.limit(id))
+    Expert::new(moe.routed.file(id).map(host), moe.routed.limit(id))
 }
 
 /// The bits of `values`.

@@ -39,7 +39,7 @@ fn read_shared(path: &Path, memory: &File, gpu: Option<&'static Gpu>, writes: bo
         .flat_map(|gpu| [0, 2, 3].map(|m| (m, gpu)))
         .map(|(m, gpu)| (m, gpu, plan.gpu(gpu, matrices[m]).unwrap()))
         .collect();
-    plan.join(&[matrices[0], matrices[1], matrices[2]]);
+    plan.join(&matrices[..3]);
     let joined = [0, 1, 2].map(|m| plan.memory(matrices[m]));
     let mut placed = plan.read().unwrap();
     for (m, gpu, planned) in on_gpu {

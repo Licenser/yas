@@ -10,6 +10,7 @@ use crate::delta::{Delta, DeltaState, DeltaSteps, DeltaWeights, Projected};
 use crate::drafting::behind::Behind;
 use crate::drafting::head_ids::HeadIds;
 use crate::experts::limits::LENT_AHEAD;
+use crate::experts::matrices::Matrices;
 use crate::experts::placement::{Cut, place_routers, plan_weights};
 use crate::experts::places::{Blocks, Held, Lending, Places, Settings};
 use crate::experts::profile::Profile;
@@ -572,8 +573,8 @@ impl<'a> Model<'a> {
         let (gates, ups, downs) = (gates?, ups?, downs?);
         let experts: Vec<Expert> = (0..m.experts)
             .map(|e| {
-                let [gate, up, down] = [gates[e], ups[e], downs[e]].map(Weights::Mapped);
-                Expert::new(gate, up, down, 0.0)
+                let matrices = Matrices::gated(gates[e], ups[e], downs[e]);
+                Expert::new(matrices.map(Weights::Mapped), 0.0)
             })
             .collect();
         let project = tensors.weights(&name("ffn_gate_inp.weight"), dim, m.experts)?;
@@ -594,7 +595,7 @@ impl<'a> Model<'a> {
             before_moe: Self::hyper(tensors, config, &name("hc_ffn"), true, gpu)?,
             moe: Moe {
                 routed: experts::Moe::new(router, &experts, None),
-                shared: Expert::new(gate?, up_shared?, down?, 0.0),
+                shared: Expert::new(Matrices::gated(gate?, up_shared?, down?), 0.0),
                 shared_gate: up(tensors.floats(&name("ffn_gate_inp_shexp.weight"), &[dim])?)?,
                 ones: Arc::clone(few),
             },

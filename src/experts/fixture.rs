@@ -1,5 +1,6 @@
 //! Layers of experts for the tests, and places to run them in.
 
+use super::matrices::Matrices;
 use super::placement::Seat;
 use super::places::{Blocks, Held, Places, Settings};
 use super::{Copies, Expert, ExpertId, Moe, Picking, Router};
@@ -137,7 +138,7 @@ pub(super) fn layer_in(gguf: &Gguf, used: usize, limit: f32) -> Moe<'_> {
     let router = Router::new(router, vec![0.0; count], picking);
     let expert = |e: usize| {
         let [gate, up, down] = [0, 1, 2].map(|m| weights(&format!("{e}.{m}")));
-        Expert::new(gate, up, down, limit)
+        Expert::new(Matrices::gated(gate, up, down), limit)
     };
     let experts: Vec<Expert> = (0..count).map(expert).collect();
     Moe::new(router, &experts, Some(expert(count)))
@@ -155,8 +156,8 @@ pub(super) fn copies_on<'a>(
         .map(ExpertId)
     {
         let matrices = moe.routed.file(id).map(|matrix| gpu.matrix(&matrix));
-        let [gate, up, down] = matrices.map(|matrix| Weights::Gpu(gpu, matrix.unwrap()));
-        copies.put(id, Expert::new(gate, up, down, moe.routed.limit(id)));
+        let matrices = matrices.map(|matrix| Weights::Gpu(gpu, matrix.unwrap()));
+        copies.put(id, Expert::new(matrices, moe.routed.limit(id)));
     }
     copies
 }

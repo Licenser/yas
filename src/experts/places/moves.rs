@@ -70,7 +70,7 @@ impl<'a> State<'a> {
         let gpu = self.cards[c].gpu;
         // SAFETY: the expert's place in memory stays its own while its copy is on its way, and no more
         // work is queued that reads a copy let go of.
-        let fill = || unsafe { slot.fill(gpu, &matrices) };
+        let fill = || unsafe { slot.fill(gpu, matrices.iter()) };
         let up = &mut self.cards[c].link.up;
         let copy = up.time_after_work(gpu, after, needs, fill)?;
         up.learn()?;

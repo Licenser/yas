@@ -79,7 +79,7 @@ fn a_space_holds_matrices_of_any_shapes_that_fit() {
     assert_eq!(space.in_region().1, BLOCK);
     for rows in [[2, 3, 1], [1, 1, 4], [1, 1, 1]] {
         let want = blocks(rows, &bytes[BLOCK..]);
-        for (matrix, want) in space.matrices(&want).iter().zip(&want) {
+        for (matrix, want) in space.matrices(&want).zip(&want) {
             assert_eq!(matrix.rows(), want.rows());
             assert_eq!(matrix.bytes(), want.bytes());
         }
@@ -92,7 +92,7 @@ fn a_space_holds_matrices_of_any_shapes_that_fit() {
 fn a_space_holds_no_more_than_its_bytes() {
     let bytes = [0; 5 * BLOCK];
     let space = Space::of(&<[_; 2]>::try_from(copied(&blocks([1, 2], &bytes))).unwrap());
-    let _ = space.matrices(&blocks([2, 2], &bytes));
+    let _ = space.matrices(&blocks([2, 2], &bytes)).count();
 }
 
 #[test]

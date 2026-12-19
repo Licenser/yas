@@ -28,6 +28,7 @@ use crate::experts::heat::{self, Heat, Heats, ReadHeats, Steps, Weight};
 use crate::experts::limits::{
     AT_ONCE, LENT_PIECE, MOST_ARRIVING, PREFETCH_TOKENS, READY, SPARE, STEP_TOKENS,
 };
+use crate::experts::matrices::Matrices;
 use crate::experts::placement::{
     Buffers, Room, Seat, beside_copies, locked_per_table_byte, longest_pass, making_way,
     seats_within, tell_less,
@@ -160,7 +161,7 @@ struct Layer<'a> {
 impl Layer<'_> {
     /// The bytes expert `id` takes of a place in memory.
     fn needs(&self, id: ExpertId) -> Bytes {
-        Bytes(self.routed.sizes(id).iter().map(|size| size.0).sum())
+        Bytes(self.routed.sizes(id).each().map(|size| size.0).sum())
     }
 }
 
@@ -404,8 +405,8 @@ pub struct Placing<'a> {
 /// An expert's matrices planned on a GPU, in memory, or both.
 struct Seated {
     expert: Owner,
-    card: Option<(usize, Slot, [Planned; 3])>,
-    memory: Option<[Planned; 3]>,
+    card: Option<(usize, Slot, Matrices<Planned>)>,
+    memory: Option<Matrices<Planned>>,
 }
 
 impl<'a> Places<'a> {
@@ -570,7 +571,7 @@ impl<'a> Places<'a> {
             .collect::<Result<Vec<_>, GpuError>>()?;
         let spans = state
             .experts()
-            .map(|(row, id)| Slot::span(state.layer(row).routed.sizes(id)).0);
+            .map(|(row, id)| Slot::span(state.layer(row).routed.sizes(id).each()).0);
         let (experts, largest) =
             spans.fold((0, 0), |(all, most), span| (all + span, most.max(span)));
         // The page tables of the memory locked, and what is left over where the next expert is larger.
@@ -639,7 +640,7 @@ impl<'a> Places<'a> {
             let rooms = rooms(copied.0);
             let bytes = order
                 .iter()
-                .map(|&expert| Bytes(sizes(expert).iter().map(|b| b.0).sum()));
+                .map(|&expert| Bytes(sizes(expert).each().map(|b| b.0).sum()));
             let ram = making_way(bytes, &rooms, (free, most), self.ram);
             seats_within(&order, sizes, &rooms, plan.in_memory(), ram, self.most)
         };
@@ -1229,7 +1230,7 @@ impl<'a> State<'a> {
                 .zip(seats)
                 .filter(|(_, seat)| seat.card == Some(c));
             let spans: Vec<Bytes> = here
-                .map(|(&(row, id), _)| Slot::span(self.layer(row).routed.sizes(id)))
+                .map(|(&(row, id), _)| Slot::span(self.layer(row).routed.sizes(id).each()))
                 .collect();
             slots.push(card.gpu.slots(&spans)?.into_iter());
         }
@@ -1258,13 +1259,14 @@ impl<'a> State<'a> {
             };
             let matrices = layer.routed.file(id);
             #[cfg(feature = "share-weights")]
-            plan.join(matrices);
+            plan.join(matrices.iter());
             let card = seat.card.map(|c| {
                 let slot = slots[c].next().expect("a slot for each expert on the card");
                 let gpu = self.cards[c].gpu;
-                let [gate, up, down] = slot.reserve(matrices)?;
-                let copies = [(0, gate), (1, up), (2, down)];
-                let planned = copies.map(|(m, copy)| plan.gpu_in(gpu, matrices[m], copy));
+                let copies = slot.reserve(matrices.iter())?;
+                let planned = (matrices.iter().zip(copies))
+                    .map(|(matrix, copy)| plan.gpu_in(gpu, *matrix, copy));
+                let planned = matrices.with(planned);
                 Ok::<_, GpuError>((c, slot, planned))
             });
             seated.push(Seated {
@@ -1294,12 +1296,12 @@ impl<'a> State<'a> {
                     Weights::Host(resident) => resident,
                     _ => unreachable!("an expert planned in memory"),
                 });
-                homes.push(((row, id), Space::of(&place)));
+                homes.push(((row, id), Space::of(place.iter())));
                 layer.backed[id.0] = Backed::Yes;
             }
             if let Some((card, slot, planned)) = card {
-                let [gate, up, down] = planned.map(|planned| placed.take(planned));
-                let copy = Expert::new(gate, up, down, layer.routed.limit(id));
+                let matrices = planned.map(|planned| placed.take(planned));
+                let copy = Expert::new(matrices, layer.routed.limit(id));
                 self.cards[card].put((row, id), slot, copy);
                 let heat = self.heats.of((row, id));
                 self.cards[card].list((row, id), heat, layer.backed[id.0]);
@@ -1546,7 +1548,7 @@ impl<'a> State<'a> {
     /// The bytes a slot of a card takes for an expert of `layers`.
     fn span(layers: &[Option<Layer>], (row, id): Owner) -> Bytes {
         let layer = layers[row].as_ref().expect("a layer that joined");
-        Slot::span(layer.routed.sizes(id))
+        Slot::span(layer.routed.sizes(id).each())
     }
 
     /// The bytes the copy of an expert of `layers` takes of a memory.
@@ -1718,7 +1720,7 @@ impl<'a> State<'a> {
 
     /// Whether `expert` is hot enough for a card before its own, where it is copied from memory.
     fn moves_on(&self, expert: Owner) -> bool {
-        let span = Slot::span(self.layer(expert.0).routed.sizes(expert.1));
+        let span = Slot::span(self.layer(expert.0).routed.sizes(expert.1).each());
         let first = self.card_with(expert).unwrap_or(0);
         let heat = self.heats.of(expert);
         self.cards[..first]
@@ -1934,7 +1936,7 @@ impl<'a> State<'a> {
         let (mut taken, mut pairs) = (Vec::new(), Vec::new());
         for at in 0..self.retries.len() {
             let Blocked { card, expert } = self.retries[at];
-            let span = Slot::span(self.layer(expert.0).routed.sizes(expert.1));
+            let span = Slot::span(self.layer(expert.0).routed.sizes(expert.1).each());
             // Experts too large for any of the givers' places are passed over.
             let tries = iter::once(Backed::Yes).chain(iter::repeat_n(Backed::No, READY));
             for backed in tries {
@@ -2053,7 +2055,7 @@ impl<'a> State<'a> {
                 left.extend_from_slice(&wanted[tried..]);
                 break;
             }
-            let span = Slot::span(self.layer(expert.0).routed.sizes(expert.1));
+            let span = Slot::span(self.layer(expert.0).routed.sizes(expert.1).each());
             let coldest = self.take_coldest(c, Backed::Yes, span..);
             let colder = coldest.filter(|&(heat, _)| heat < self.heats.of(expert));
             if let Some((_, old)) = colder
@@ -2118,7 +2120,7 @@ impl<'a> State<'a> {
         hottest.retain(|&expert| {
             self.backed(expert) == Backed::Yes && self.card_with(expert).is_none()
         });
-        let span = |(row, id): Owner| Slot::span(self.layer(row).routed.sizes(id));
+        let span = |(row, id): Owner| Slot::span(self.layer(row).routed.sizes(id).each());
         let slots = moved
             .iter()
             .filter_map(|&(_, old)| self.cards[c].size_of(old));

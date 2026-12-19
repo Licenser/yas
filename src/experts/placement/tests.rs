@@ -3,6 +3,7 @@ use super::{
     making_way, place_routers, seats, seats_within,
 };
 use crate::experts::limits::MOST_ARRIVING;
+use crate::experts::matrices::Matrices;
 use crate::experts::{ExpertId, Owner};
 use crate::gguf::{GgmlType, fixture};
 use crate::gpu::{Bytes, Slot, each_architecture};
@@ -17,8 +18,9 @@ use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
 /// The bytes of an expert of three matrices of `size` MiB each.
-fn mib(size: usize) -> [Bytes; 3] {
-    [Bytes::mib(size); 3]
+fn mib(size: usize) -> Matrices<Bytes> {
+    let size = Bytes::mib(size);
+    Matrices::gated(size, size, size)
 }
 
 /// The seats of experts of `sizes` MiB a matrix, the hottest first, on cards of `rooms` MiB, the
@@ -60,7 +62,7 @@ proptest! {
         let locked: usize = (0..seats.len()).filter(|&i| seats[i].memory).map(bytes).sum();
         for (card, &room) in rooms.iter().enumerate() {
             let here = (0..seats.len()).filter(|&i| seats[i].card == Some(card));
-            let spans: usize = here.map(|i| Slot::span(mib(sizes[i])).0).sum();
+            let spans: usize = here.map(|i| Slot::span(mib(sizes[i]).each()).0).sum();
             if spans > 0 {
                 prop_assert!(spans + locked / locked_per_table_byte() <= Bytes::mib(room).0);
             }

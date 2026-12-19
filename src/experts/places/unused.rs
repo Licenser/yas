@@ -7,6 +7,7 @@ mod tests;
 use super::disk::{PIECE, READERS};
 use super::{Places, State};
 use crate::experts::costs::After;
+use crate::experts::matrices::Matrices;
 use crate::experts::{ExpertId, Owner};
 use crate::gguf::Location;
 use crate::gpu::{Bytes, Gpu, GpuError, Slot};
@@ -234,15 +235,15 @@ impl State<'_> {
             return Ok(false);
         }
         let began = Instant::now();
-        let memory = blank(file, gpu)?.remove(0);
-        let places = memory.matrices(file);
+        let memory = blank(file, gpu)?;
+        let places = file.with(memory.matrices(file.iter()));
         let copy = card.copies(row).get(id).expect("a copy in use");
         let matrices = copy.matrices_on(gpu).expect("a copy on the GPU");
         let copied = card
             .link
             .down
             .time_after_work(gpu, After::WorkWhenTimed, needs, || {
-                (matrices.iter().zip(&places)).try_for_each(|(matrix, place)| {
+                (matrices.each().zip(places.iter())).try_for_each(|(matrix, place)| {
                     // SAFETY: the memory is this call's own, and it waits for the copies below.
                     unsafe { gpu.copy_back(matrix, place.bytes()) }
                 })
@@ -250,9 +251,9 @@ impl State<'_> {
         gpu.mark_copies()?.wait()?;
         copied?;
         if up {
-            let slot = Slot::of(matrices);
+            let slot = Slot::of(matrices.each());
             // SAFETY: no pass runs, and the memory stays until the copies are done below.
-            let back = || unsafe { slot.fill(gpu, &places) };
+            let back = || unsafe { slot.fill(gpu, places.iter()) };
             let copied = card
                 .link
                 .up
@@ -294,13 +295,13 @@ impl State<'_> {
     }
 }
 
-/// Memory for experts of the matrices `like`, three each, page-locked for the GPUs as `gpu` is one, and
+/// Memory for an expert of the matrices `like`, page-locked for the GPUs as `gpu` is one, and
 /// written to once, as the places in memory are.
-pub(super) fn blank(like: &[Matrix<'_>], gpu: &Gpu) -> Result<Vec<Space>, GpuError> {
-    let mut region = Region::new(like).map_err(GpuError::Disk)?;
+pub(super) fn blank(like: &Matrices<Matrix<'_>>, gpu: &Gpu) -> Result<Space, GpuError> {
+    let like: Vec<Matrix> = like.iter().copied().collect();
+    let mut region = Region::new(&like).map_err(GpuError::Disk)?;
     region.bytes_mut().fill(0);
     let locked = gpu.lock(region.bytes_mut())?;
     let matrices = region.seal(Some(locked)).map_err(GpuError::Disk)?;
-    let (experts, _) = matrices.as_chunks::<3>();
-    Ok(experts.iter().map(Space::of).collect())
+    Ok(Space::of(&matrices))
 }

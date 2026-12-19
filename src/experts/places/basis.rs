@@ -8,6 +8,7 @@ use super::{Places, State, Streaming};
 use crate::experts::card::{Backed, Place};
 use crate::experts::costs::told::{self, counted, sized};
 use crate::experts::heat::Heats;
+use crate::experts::matrices::Matrices;
 use crate::experts::{ExpertId, Owner};
 use crate::gpu::{Bytes, Slot};
 use crate::matrix::Space;
@@ -276,13 +277,14 @@ impl State<'_> {
     fn fits(&self, row: usize) -> Result<Fits, BasisError> {
         let routed = &self.layer(row).routed;
         let mut sizes = (0..routed.count()).map(|id| routed.sizes(ExpertId(id)));
-        let first = sizes.next().unwrap_or_default();
-        if !sizes.all(|sizes| sizes == first) {
+        let first = sizes.next();
+        if !sizes.all(|sizes| Some(sizes) == first) {
             return Err(BasisError::Mixed { row });
         }
+        let each = || first.into_iter().flat_map(Matrices::each);
         Ok(Fits {
-            memory: Bytes(first.iter().map(|size| size.0).sum()),
-            card: Slot::span(first),
+            memory: Bytes(each().map(|size| size.0).sum()),
+            card: Slot::span(each()),
         })
     }
 

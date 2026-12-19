@@ -2,6 +2,7 @@
 //! picks before the host knows them, and the host adds what the picked experts elsewhere give.
 
 use crate::experts::card::Card;
+use crate::experts::matrices::Matrices;
 use crate::experts::{Choice, Copies, ExpertId, Moe, Pick, Picked, Spread, picked_of};
 use crate::gpu::{
     Buffer, Bytes, Download, Gpu, GpuError, GpuMatrix, Lane, MatrixTable, Slice, TokenPicks,
@@ -10,12 +11,11 @@ use crate::gpu::{
 #[cfg(feature = "glados-program")]
 use crate::program;
 use crate::rows::RowKernels;
-use std::array;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The gate, up and down matrices of a layer's experts on a card, by the experts' ids; zeros stand for
-/// those of an expert elsewhere, so that its outputs are zeros.
+/// The matrices of a layer's experts on a card, by the experts' ids; zeros stand for those of an
+/// expert elsewhere, so that its outputs are zeros.
 #[derive(Debug)]
 pub(super) struct Table {
     /// The gates, then the ups, for one launch to multiply the picks with both.
@@ -42,14 +42,17 @@ impl Table {
         let Some(limit) = there().next().map(|expert| expert.limit) else {
             return Ok(None);
         };
-        let [gates, ups, downs]: [Vec<Option<&GpuMatrix>>; 3] = array::from_fn(|step| {
-            let matrices = copies
-                .experts
+        let matrices: Vec<Option<Matrices<&GpuMatrix>>> = (copies.experts.iter())
+            .map(|copy| copy.as_ref()?.matrices_on(gpu))
+            .collect();
+        let inner = |step: usize| {
+            matrices
                 .iter()
-                .map(|copy| copy.as_ref()?.matrices_on(gpu));
-            matrices.map(|matrices| matrices.map(|m| m[step])).collect()
-        });
-        let gates_ups = [gates, ups].concat();
+                .map(move |m| Some(m.as_ref()?.inner()[step]))
+        };
+        let gates_ups: Vec<Option<&GpuMatrix>> = (0..2).flat_map(inner).collect();
+        let downs: Vec<Option<&GpuMatrix>> =
+            matrices.iter().map(|m| Some(m.as_ref()?.down)).collect();
         let shape = |m: &GpuMatrix| (m.kind(), m.rows(), m.cols());
         let alike = |matrices: &[Option<&GpuMatrix>]| {
             let mut there = matrices.iter().flatten();
@@ -113,8 +116,9 @@ impl Table {
         let of = |id: usize| copies.experts[id].as_ref()?.matrices_on(gpu);
         let fits = |id: usize| {
             copies.experts[id].as_ref().is_none_or(|expert| {
-                let alike = |[gate, up, down]: [&GpuMatrix; 3]| {
-                    self.gates_ups.takes(gate) && self.gates_ups.takes(up) && self.downs.takes(down)
+                let alike = |of: Matrices<&GpuMatrix>| {
+                    of.inner().iter().all(|inner| self.gates_ups.takes(inner))
+                        && self.downs.takes(of.down)
                 };
                 expert.limit.to_bits() == self.limit.to_bits() && of(id).is_some_and(alike)
             })
@@ -127,9 +131,9 @@ impl Table {
             grow(gap, gpu, most)?;
         }
         let count = copies.experts.len();
-        let gates_ups = |place: usize| Some(of(place % count)?[place / count]);
+        let gates_ups = |place: usize| Some(of(place % count)?.inner()[place / count]);
         gpu.mend_table(&mut self.gates_ups, gates_ups, gap.as_ref())?;
-        gpu.mend_table(&mut self.downs, |id| Some(of(id)?[2]), gap.as_ref())?;
+        gpu.mend_table(&mut self.downs, |id| Some(of(id)?.down), gap.as_ref())?;
         Ok(true)
     }
 

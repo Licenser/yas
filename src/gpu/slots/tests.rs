@@ -56,7 +56,7 @@ fn matrices_of_any_size_a_slot_holds_take_it_over() {
         let (mut before, mut held) = (queued(&gpu, &stays[0]), large[0]);
         for matrices in [large, small, large] {
             let copies = fill(&slots[0], &matrices);
-            assert!(Slot::of(copies.each_ref()).size() <= slots[0].size());
+            assert!(Slot::of(&copies).size() <= slots[0].size());
             arrived();
             let each = copies.iter().zip(&matrices).chain(stays.iter().zip(&large));
             for (copy, matrix) in each {

@@ -6,6 +6,7 @@ mod tests;
 
 use crate::experts::Owner;
 use crate::experts::limits::{AHEAD_SHARE, MOST_ARRIVING};
+use crate::experts::matrices::Matrices;
 use crate::gguf::{GgmlType, Gguf};
 use crate::gpu::{Bytes, Gpu, GpuError, GpuMatrix, Slot};
 use crate::host;
@@ -277,7 +278,7 @@ pub(super) fn tell_less(seats: &[Seat], given: Bytes, most: Option<Bytes>) {
 /// the cards' experts in memory make up for what would be too much.
 pub(super) fn seats_within(
     order: &[Owner],
-    sizes: impl Fn(Owner) -> [Bytes; 3],
+    sizes: impl Fn(Owner) -> Matrices<Bytes>,
     rooms: &[Room],
     in_memory: Bytes,
     ram: Bytes,
@@ -302,8 +303,8 @@ pub(super) fn seats_within(
 }
 
 /// The bytes of an expert whose matrices are of `sizes`.
-fn whole(sizes: [Bytes; 3]) -> usize {
-    sizes.iter().map(|size| size.0).sum()
+fn whole(sizes: Matrices<Bytes>) -> usize {
+    sizes.each().map(|size| size.0).sum()
 }
 
 /// Leaves the coldest experts of `order`, of `sizes`, that no card holds on disk until those that
@@ -311,7 +312,7 @@ fn whole(sizes: [Bytes; 3]) -> usize {
 /// [`LAYERS`] layers; gives the bytes that are too much still.
 fn leave_on_disk(
     order: &[Owner],
-    sizes: impl Fn(Owner) -> [Bytes; 3],
+    sizes: impl Fn(Owner) -> Matrices<Bytes>,
     seats: &mut [Seat],
     most: Bytes,
 ) -> Bytes {
@@ -348,14 +349,14 @@ fn leave_on_disk(
 /// ones may take their slots, and others of their size their places in memory.
 pub(super) fn seats(
     order: &[Owner],
-    sizes: impl Fn(Owner) -> [Bytes; 3],
+    sizes: impl Fn(Owner) -> Matrices<Bytes>,
     rooms: &[Room],
     in_memory: Bytes,
     ram: Bytes,
 ) -> Vec<Seat> {
-    let sizes: Vec<[Bytes; 3]> = order.iter().map(|&expert| sizes(expert)).collect();
-    let bytes = |i: usize| sizes[i].iter().map(|size| size.0).sum::<usize>();
-    let span = |i: usize| Slot::span(sizes[i]).0;
+    let sizes: Vec<Matrices<Bytes>> = order.iter().map(|&expert| sizes(expert)).collect();
+    let bytes = |i: usize| whole(sizes[i]);
+    let span = |i: usize| Slot::span(sizes[i].each()).0;
     let mut seats = vec![Seat::default(); order.len()];
     let mut locked = in_memory.0 + ram.0 + (0..order.len()).map(bytes).sum::<usize>();
     let mut left: Vec<usize> = (0..order.len()).collect();

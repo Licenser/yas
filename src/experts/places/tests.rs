@@ -15,6 +15,7 @@ use crate::experts::profile::Profile;
 use crate::experts::{ExpertId, Moe, Owner, Picks, PlaceId, STEP_TOKENS};
 use crate::gguf::{GgmlType, Gguf};
 use crate::gpu::{Bytes, CopyMemory, Gpu, GpuError, Slot, several_of_each_architecture};
+use crate::matrix::Matrix;
 use crate::pass::family::Runs;
 use crate::pass::length::Lengths;
 use crate::sequence::fixture::only;
@@ -51,7 +52,7 @@ pub(super) fn layer(seed: u64) -> &'static Gguf {
 
 /// The bytes an expert of the layer takes of a card.
 pub(super) fn span(file: &Gguf) -> Bytes {
-    Slot::span(layer_in(file, 2, 0.0).routed.sizes(ExpertId(0)))
+    Slot::span(layer_in(file, 2, 0.0).routed.sizes(ExpertId(0)).each())
 }
 
 /// Room for `experts` experts of the layer, and the page tables of the others.
@@ -62,7 +63,7 @@ fn room(file: &Gguf, experts: usize) -> Bytes {
 /// The bytes of an expert of the layer.
 fn bytes(file: &Gguf) -> usize {
     let sizes = layer_in(file, 2, 0.0).routed.sizes(ExpertId(0));
-    sizes.iter().map(|size| size.0).sum()
+    sizes.each().map(|size| size.0).sum()
 }
 
 pub(super) fn tokens(count: usize, rng: &mut StdRng) -> Vec<f32> {
@@ -1071,7 +1072,7 @@ fn an_expert_gets_the_place_chosen_for_it() {
         for (row, id) in [wide, moving] {
             let routed = &layers[row].routed;
             let there = routed.in_memory(id).expect("an expert in memory");
-            for (matrix, file) in there.iter().zip(routed.file(id)) {
+            for (matrix, file) in there.iter().zip(routed.file(id).iter()) {
                 assert!(matrix.bytes() == file.bytes(), "expert {id:?} of row {row}");
             }
         }
@@ -1101,9 +1102,12 @@ fn a_place_on_a_card_is_free_until_the_next_expert_is_there() {
         wait_for_copies(gpu);
         places.state().arrive().unwrap();
         assert_eq!(on_card(), [(0, 1), (0, 2)], "once it is there");
-        let bytes = layers[0].routed.file(new.1).map(|matrix| matrix.bytes());
+        let bytes = layers[0].routed.file(new.1).iter().map(Matrix::bytes);
         let held = on_first_card(&places, gpu);
-        assert!(held[&(0, 2)] == bytes.concat(), "its own bytes");
+        assert!(
+            held[&(0, 2)] == bytes.collect::<Vec<_>>().concat(),
+            "its own bytes"
+        );
     }
 }
 
@@ -1524,14 +1528,17 @@ fn on_first_card(places: &Places<'static>, gpu: &Gpu) -> BTreeMap<(usize, usize)
                 continue;
             };
             let file = layer.routed.file(ExpertId(id));
-            let memory = blank(file, gpu).unwrap().remove(0);
-            let to = memory.matrices(file);
-            for (matrix, to) in copy.matrices_on(gpu).unwrap().into_iter().zip(&to) {
+            let memory = blank(file, gpu).unwrap();
+            let to = file.with(memory.matrices(file.iter()));
+            for (matrix, to) in copy.matrices_on(gpu).unwrap().each().zip(to.iter()) {
                 // SAFETY: nothing reads the memory until the GPU is done.
                 unsafe { gpu.copy_back(matrix, to.bytes()) }.unwrap();
             }
             gpu.mark_copies().unwrap().wait().unwrap();
-            held.insert((row, id), to.map(|to| to.bytes()).concat());
+            held.insert(
+                (row, id),
+                to.iter().map(Matrix::bytes).collect::<Vec<_>>().concat(),
+            );
         }
     }
     held
@@ -1638,7 +1645,7 @@ fn a_load_times_the_copies_of_experts_to_the_cards() {
         let state = laid.places.state();
         let up = &state.cards[0].link.up.prices;
         let bytes = matrix.map(|bytes| Bytes(3 * bytes));
-        assert!(bytes.into_iter().any(|bytes| up.times(bytes) > 0));
+        assert!(bytes.each().any(|bytes| up.times(bytes) > 0));
     }
 }
 

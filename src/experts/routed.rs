@@ -1,5 +1,6 @@
 //! A layer's routed experts in memory, the last of the places they lie in.
 
+use crate::experts::matrices::Matrices;
 use crate::experts::{Copies, DECODED, Expert, ExpertId, PickedIn, Picks};
 use crate::gpu::{Arriving, Bytes, CopyMemory, Gpu, GpuError, GpuMatrix, SPAN_ALIGN};
 use crate::matrix::{Matrix, Space};
@@ -20,8 +21,8 @@ pub(super) struct Home(pub(super) usize);
 /// A layer's routed experts: the memory that holds them, and how often each was picked.
 #[derive(Debug)]
 pub struct Routed<'a> {
-    /// Each expert's gate, up and down matrices in the model's file.
-    file: Vec<[Matrix<'a>; 3]>,
+    /// Each expert's matrices in the model's file.
+    file: Vec<Matrices<Matrix<'a>>>,
     /// What each expert's activations are clamped to, when positive.
     limits: Vec<f32>,
     /// The places in memory of every layer's experts, once they are read.
@@ -42,7 +43,7 @@ impl<'a> Routed<'a> {
     /// When one of them is not in the model's file.
     pub(super) fn new(experts: &[Expert<'a>]) -> Self {
         let matrices = |expert: &Expert<'a>| {
-            [&expert.gate, &expert.up, &expert.down]
+            (expert.matrices.each_ref())
                 .map(|weights| weights.mapped().expect("an expert in the model's file"))
         };
         Self {
@@ -62,26 +63,24 @@ impl<'a> Routed<'a> {
 
     /// The width of the rows its experts run.
     pub(super) fn width(&self) -> usize {
-        self.file[0][0].cols()
+        self.file[0].down.rows()
     }
 
-    /// Expert `id`'s gate, up and down matrices in the model's file.
-    pub(crate) fn file(&self, id: ExpertId) -> &[Matrix<'a>; 3] {
+    /// Expert `id`'s matrices in the model's file.
+    pub(crate) fn file(&self, id: ExpertId) -> &Matrices<Matrix<'a>> {
         &self.file[id.0]
     }
 
     /// The bytes of each of expert `id`'s matrices.
-    pub(super) fn sizes(&self, id: ExpertId) -> [Bytes; 3] {
+    pub(super) fn sizes(&self, id: ExpertId) -> Matrices<Bytes> {
         (self.file[id.0].each_ref()).map(|matrix| Bytes(matrix.bytes().len()))
     }
 
     /// The bytes expert `id` takes at most of a memory that [`copy_layers`] fills, whose matrices
     /// may lie in runs of their own.
     pub(super) fn apart(&self, id: ExpertId) -> Bytes {
-        let sizes = self
-            .sizes(id)
-            .map(|size| size.0.next_multiple_of(SPAN_ALIGN));
-        Bytes(sizes.iter().sum())
+        let sizes = self.sizes(id).each();
+        Bytes(sizes.map(|size| size.0.next_multiple_of(SPAN_ALIGN)).sum())
     }
 
     /// What expert `id`'s activations are clamped to, when positive.
@@ -110,20 +109,26 @@ impl<'a> Routed<'a> {
         (self.spaces.get()?).get(self.homes[id.0].load(Ordering::Acquire))
     }
 
-    /// Expert `id`'s gate, up and down matrices in memory, when it holds them.
-    pub(super) fn in_memory(&self, id: ExpertId) -> Option<[Matrix<'_>; 3]> {
-        Some(self.space(id)?.matrices(&self.file[id.0]))
+    /// Expert `id`'s matrices in memory, when it holds them.
+    pub(super) fn in_memory(&self, id: ExpertId) -> Option<Matrices<Matrix<'_>>> {
+        let file = &self.file[id.0];
+        Some(file.with(self.space(id)?.matrices(file.iter())))
     }
 
-    /// The expert of the GPU's `matrices`, a copy of expert `id`.
+    /// The expert of the GPU's `matrices`, the down one last: a copy of expert `id`.
+    ///
+    /// # Panics
+    ///
+    /// When there are fewer than the expert has.
     pub(super) fn copy<'g>(
         &self,
         gpu: &'g Gpu,
         id: ExpertId,
-        matrices: [GpuMatrix; 3],
+        matrices: impl IntoIterator<Item = GpuMatrix>,
     ) -> Expert<'g> {
-        let [gate, up, down] = matrices.map(|matrix| Weights::Gpu(gpu, matrix));
-        Expert::new(gate, up, down, self.limits[id.0])
+        let matrices = self.file[id.0].with(matrices);
+        let matrices = matrices.map(|matrix| Weights::Gpu(gpu, matrix));
+        Expert::new(matrices, self.limits[id.0])
     }
 
     /// A copy of expert `id` on `gpu` in GPU memory of its own, queued on the GPU's copies.
@@ -143,17 +148,18 @@ impl<'a> Routed<'a> {
         debug_assert!(gpu.tracks(), "an untracked pass copies only into slots");
         let matrices = self.in_memory(id).expect("an expert in memory");
         // SAFETY: the caller keeps the memory until the GPU has done the copies.
-        let [gate, up, down] = matrices.map(|matrix| unsafe { gpu.copy_matrix(&matrix) });
-        Ok(self.copy(gpu, id, [gate?, up?, down?]))
+        let matrices = matrices.map(|matrix| unsafe { gpu.copy_matrix(&matrix) });
+        Ok(self.copy(gpu, id, matrices.all()?.each()))
     }
 
-    /// Where in `home` expert `id`'s gate, up and down matrices lie once they are there.
+    /// Where in `home` expert `id`'s matrices lie once they are there.
     ///
     /// # Panics
     ///
     /// When `home` is no place or holds fewer bytes than the expert takes.
-    fn matrices_in(&self, home: &Home, id: ExpertId) -> [Matrix<'_>; 3] {
-        self.at(home).matrices(&self.file[id.0])
+    fn matrices_in(&self, home: &Home, id: ExpertId) -> Matrices<Matrix<'_>> {
+        let file = &self.file[id.0];
+        file.with(self.at(home).matrices(file.iter()))
     }
 
     /// The memory of `home`.
@@ -199,7 +205,7 @@ impl<'a> Routed<'a> {
     ) -> Result<(), GpuError> {
         let places = self.matrices_in(home, id);
         let matrices = copy.matrices_on(gpu).expect("a copy on the GPU");
-        for (matrix, place) in matrices.into_iter().zip(places) {
+        for (matrix, place) in matrices.each().zip(places.each()) {
             // SAFETY: the place is no expert's until it is settled, and the caller keeps the rest.
             unsafe { gpu.copy_back(matrix, place.bytes()) }?;
         }
@@ -326,7 +332,7 @@ impl Coming {
                     continue;
                 };
                 let (region, mut end) = space.in_region();
-                held.extend(matrices.into_iter().enumerate().map(|(m, matrix)| {
+                held.extend(matrices.each().enumerate().map(|(m, matrix)| {
                     let start = end;
                     end += matrix.bytes().len();
                     Part {
@@ -387,12 +393,10 @@ impl Coming {
             .collect();
         let mut parts: Vec<_> = self.of.into_iter().zip(on_card).collect();
         parts.sort_by_key(|&(of, _)| of);
-        let mut parts = parts.into_iter();
-        while let (Some(((expert, _), gate)), Some((_, up)), Some((_, down))) =
-            (parts.next(), parts.next(), parts.next())
-        {
-            let (layer, id) = expert;
-            copies[layer].put(id, layers[layer].copy(gpu, id, [gate, up, down]));
+        let mut parts = parts.into_iter().peekable();
+        while let Some(&(((layer, id), _), _)) = parts.peek() {
+            let matrices = parts.by_ref().map(|(_, matrix)| matrix);
+            copies[layer].put(id, layers[layer].copy(gpu, id, matrices));
         }
         copies
     }

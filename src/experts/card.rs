@@ -479,7 +479,7 @@ impl<'a> Card<'a> {
         let matrices = copy.matrices_on(self.gpu).expect("a copy on the GPU");
         self.kept[row][id.0] = Some(Kept {
             place: Place {
-                slot: Slot::of(matrices),
+                slot: Slot::of(matrices.each()),
                 lasts: false,
             },
             arriving: true,

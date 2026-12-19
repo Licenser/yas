@@ -242,7 +242,7 @@ impl<'a> Disk<'a> {
             .expect("the files of every layer");
         let (space, mut pieces, mut end) = (layer.routed.at(home), Vec::new(), 0);
         let (region, start) = space.in_region();
-        for matrix in layer.routed.file(id) {
+        for matrix in layer.routed.file(id).iter() {
             let from = layer.gguf.locate(matrix.bytes());
             let Location { file, at } = from.expect("an expert in the model's files");
             for from in (0..matrix.bytes().len()).step_by(most) {

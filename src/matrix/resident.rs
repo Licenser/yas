@@ -72,9 +72,11 @@ impl Space {
     ///
     /// When they lie apart.
     #[must_use]
-    pub fn of<const N: usize>(matrices: &[Resident; N]) -> Self {
-        let (memory, start) = (&matrices[0].memory, matrices[0].at);
-        let end = matrices.iter().fold(start, |end, matrix| {
+    pub fn of<'m>(matrices: impl IntoIterator<Item = &'m Resident>) -> Self {
+        let mut matrices = matrices.into_iter().peekable();
+        let first = *matrices.peek().expect("a matrix");
+        let (memory, start) = (&first.memory, first.at);
+        let end = matrices.fold(start, |end, matrix| {
             let follows = Arc::ptr_eq(&matrix.memory, memory) && matrix.at == end;
             assert!(follows, "matrices back to back");
             matrix.at().end
@@ -96,10 +98,12 @@ impl Space {
     /// # Panics
     ///
     /// When they take more bytes than it has.
-    #[must_use]
-    pub fn matrices<const N: usize>(&self, like: &[Matrix<'_>; N]) -> [Matrix<'_>; N] {
+    pub fn matrices<'s, 'm, 'b: 'm>(
+        &'s self,
+        like: impl IntoIterator<Item = &'m Matrix<'b>>,
+    ) -> impl Iterator<Item = Matrix<'s>> {
         let mut rest = &self.memory.bytes[self.at.clone()];
-        (like.each_ref()).map(|matrix| {
+        like.into_iter().map(move |matrix| {
             let (bytes, after) = rest
                 .split_at_checked(matrix.bytes.len())
                 .expect("matrices the space holds");

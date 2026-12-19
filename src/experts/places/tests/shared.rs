@@ -42,8 +42,8 @@ fn assert_as_in_files(files: &[&Gguf], memory: &File) -> usize {
     for (row, layer) in layers.iter().enumerate() {
         for id in (0..layer.routed.count()).map(ExpertId) {
             let there = layer.routed.in_memory(id).unwrap();
-            let same =
-                (there.iter().zip(layer.routed.file(id))).all(|(a, b)| a.bytes() == b.bytes());
+            let same = (there.iter().zip(layer.routed.file(id).iter()))
+                .all(|(a, b)| a.bytes() == b.bytes());
             assert!(same, "expert {id:?} of layer {row}");
         }
     }

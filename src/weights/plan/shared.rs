@@ -19,7 +19,7 @@ use std::{mem, ptr, thread};
 /// The matrices of experts, which lie back to back wherever memory holds them, by the address of the first
 /// in the model's files.
 #[derive(Default)]
-pub(super) struct Joined(HashMap<usize, [usize; 3]>);
+pub(super) struct Joined(HashMap<usize, Vec<usize>>);
 
 /// Where the bytes of `matrix` lie in the model's files, mapped.
 fn address(matrix: &Matrix) -> usize {
@@ -28,9 +28,14 @@ fn address(matrix: &Matrix) -> usize {
 
 impl<'a> Plan<'a> {
     /// Has `matrices`, an expert's, lie back to back in shared memory, as slots planned in turn do.
-    pub(crate) fn join(&mut self, matrices: &[Matrix<'a>; 3]) {
-        let addresses = matrices.each_ref().map(address);
-        self.joined.0.insert(addresses[0], addresses);
+    pub(crate) fn join<'m>(&mut self, matrices: impl IntoIterator<Item = &'m Matrix<'a>>)
+    where
+        'a: 'm,
+    {
+        let addresses: Vec<usize> = matrices.into_iter().map(address).collect();
+        if let Some(&first) = addresses.first() {
+            self.joined.0.insert(first, addresses);
+        }
     }
 
     /// All slots in turn, those of an expert's matrices together and the others alone.
@@ -38,14 +43,14 @@ impl<'a> Plan<'a> {
         let (mut groups, mut next) = (Vec::new(), 0);
         while let Some(slot) = self.slots.get(next) {
             let joined = self.joined.0.get(&address(slot.matrix()));
-            let follow = joined.is_some_and(|joined| {
+            let together = joined.filter(|joined| {
                 let slots = self.slots.get(next..next + joined.len());
                 slots.is_some_and(|slots| {
                     let addresses = slots.iter().map(|slot| address(slot.matrix()));
                     addresses.eq(joined.iter().copied())
                 })
             });
-            let end = next + if follow { 3 } else { 1 };
+            let end = next + together.map_or(1, Vec::len);
             groups.push(next..end);
             next = end;
         }

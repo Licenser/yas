@@ -21,9 +21,9 @@ pub struct Slot {
 impl Slot {
     /// The bytes matrices of `sizes` take of a slot.
     #[must_use]
-    pub fn span<const N: usize>(sizes: [Bytes; N]) -> Bytes {
+    pub fn span(sizes: impl IntoIterator<Item = Bytes>) -> Bytes {
         Bytes(
-            (sizes.iter())
+            (sizes.into_iter())
                 .map(|size| size.0.next_multiple_of(MATRIX_ALIGN))
                 .sum(),
         )
@@ -33,12 +33,13 @@ impl Slot {
     ///
     /// # Panics
     ///
-    /// When they lie apart.
+    /// When there are none or they lie apart.
     #[must_use]
-    pub fn of<const N: usize>(matrices: [&GpuMatrix; N]) -> Self {
-        let memory = &matrices[0].memory;
-        let start = matrices[0].at.start;
-        let end = matrices.iter().fold(start, |end, matrix| {
+    pub fn of<'m>(matrices: impl IntoIterator<Item = &'m GpuMatrix>) -> Self {
+        let mut matrices = matrices.into_iter().peekable();
+        let first = *matrices.peek().expect("a matrix");
+        let (memory, start) = (&first.memory, first.at.start);
+        let end = matrices.fold(start, |end, matrix| {
             let follows = Arc::ptr_eq(&matrix.memory, memory) && matrix.at.start == end;
             assert!(follows, "matrices back to back");
             matrix.at.end.next_multiple_of(MATRIX_ALIGN)
@@ -70,30 +71,27 @@ impl Slot {
     /// # Panics
     ///
     /// When the matrices take more bytes than it has.
-    pub fn reserve<const N: usize>(
+    pub fn reserve<'m, 'b: 'm>(
         &self,
-        matrices: &[Matrix; N],
-    ) -> Result<[GpuMatrix; N], GpuError> {
-        let sizes = (matrices.each_ref()).map(|matrix| Bytes(matrix.bytes().len()));
-        assert!(Self::span(sizes) <= self.size(), "matrices the slot holds");
-        let mut shapes = [(0, 0); N];
-        for (shape, matrix) in shapes.iter_mut().zip(matrices) {
-            *shape = Gpu::shape(matrix)?;
-        }
+        matrices: impl IntoIterator<Item = &'m Matrix<'b>>,
+    ) -> Result<Vec<GpuMatrix>, GpuError> {
         let mut end = self.at.start;
-        Ok(std::array::from_fn(|i| {
-            let at = end..end + sizes[i].0;
+        let place = |matrix: &Matrix| {
+            let (rows, cols) = Gpu::shape(matrix)?;
+            let at = end..end + matrix.bytes().len();
             end = at.end.next_multiple_of(MATRIX_ALIGN);
-            let (rows, cols) = shapes[i];
-            GpuMatrix {
-                kind: matrices[i].kind(),
+            Ok(GpuMatrix {
+                kind: matrix.kind(),
                 rows,
                 cols,
                 memory: Arc::clone(&self.memory),
                 at,
                 column_parts: 1,
-            }
-        }))
+            })
+        };
+        let matrices = (matrices.into_iter().map(place)).collect::<Result<_, GpuError>>()?;
+        assert!(end <= self.at.end, "matrices the slot holds");
+        Ok(matrices)
     }
 
     /// Copies of `matrices` in it, queued on `gpu`'s stream of copies once the work queued so far is
@@ -111,15 +109,15 @@ impl Slot {
     /// # Panics
     ///
     /// When the matrices take more bytes than it has.
-    pub unsafe fn fill<const N: usize>(
+    pub unsafe fn fill<'m, 'b: 'm>(
         &self,
         gpu: &Gpu,
-        matrices: &[Matrix; N],
-    ) -> Result<[GpuMatrix; N], GpuError> {
-        let copies = self.reserve(matrices)?;
+        matrices: impl IntoIterator<Item = &'m Matrix<'b>> + Clone,
+    ) -> Result<Vec<GpuMatrix>, GpuError> {
+        let copies = self.reserve(matrices.clone())?;
         gpu.copies.join(&gpu.stream)?;
         let (memory, _read) = self.memory.device_ptr(&gpu.copies);
-        for (matrix, copy) in matrices.iter().zip(&copies) {
+        for (matrix, copy) in matrices.into_iter().zip(&copies) {
             let (bytes, to) = (matrix.bytes(), memory + copy.at.start as u64);
             timed_on(
                 &gpu.copy_timing,

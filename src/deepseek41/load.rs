@@ -11,6 +11,7 @@ use crate::deepseek41::engram::{Engram, EngramWeights};
 use crate::deepseek41::hyper::HyperConnection;
 use crate::deepseek41::indexer::{IndexerWeights, KeyWeights};
 use crate::deepseek41::model::draft::{Correction, DraftWeights, FlyWeights, Fusion};
+use crate::experts::matrices::Matrices;
 use crate::experts::{Expert, Moe, Picking, Router};
 use crate::gguf::{Gguf, Metadata};
 use crate::gpu::GpuError;
@@ -331,19 +332,19 @@ impl<'a> Loader<'a> {
         let downs = stacked("down", sizes.hidden, dim)?;
         let experts = gates.into_iter().zip(ups).zip(downs);
         let experts = experts.map(|((gate, up), down)| {
-            let [gate, up, down] = [gate, up, down].map(Weights::Mapped);
-            Expert::new(gate, up, down, limits.swiglu_limit)
+            let matrices = Matrices::gated(gate, up, down).map(Weights::Mapped);
+            Expert::new(matrices, limits.swiglu_limit)
         });
         let shared = |role: &str, cols, rows| {
             self.tensors
                 .weights(&name(&format!("ffn_{role}_shexp")), cols, rows)
         };
-        let shared = Expert::new(
+        let shared = Matrices::gated(
             shared("gate", dim, sizes.hidden)?,
             shared("up", dim, sizes.hidden)?,
             shared("down", sizes.hidden, dim)?,
-            limits.shared_swiglu_limit,
         );
+        let shared = Expert::new(shared, limits.shared_swiglu_limit);
         let router = Router::new(
             self.tensors
                 .weights(&name("ffn_gate_inp"), dim, sizes.experts)?,
