@@ -145,8 +145,9 @@ pub(crate) fn of_each<const N: usize>(
         (Some(rounded), Some(floats)) => Tokens::Rounded(floats, rounded),
         _ => x,
     };
+    let each = matrices.map(|matrix| matrix.change_on(gpu));
     let mut outs = Vec::with_capacity(N);
-    let on: Option<Vec<&GpuMatrix>> = matrices.iter().map(|w| w.matrix_on(gpu)).collect();
+    let on: Option<Vec<&GpuMatrix>> = each.iter().map(|(w, _)| w.matrix_on(gpu)).collect();
     let together = (rounded.as_ref().zip(on)).filter(|(_, on)| gpu.multiplies_one_row(on, tokens));
     if let Some((rounded, on)) = together {
         for matrix in &on {
@@ -156,8 +157,13 @@ pub(crate) fn of_each<const N: usize>(
         let mut each: Vec<&mut Slice<f32>> = outs.iter_mut().map(|out| &mut **out).collect();
         gpu.one_row_int8_products(&on, rounded, tokens, &mut each)?;
     } else {
-        for matrix in matrices {
+        for (matrix, _) in each {
             outs.push(matrix.apply_on_gpu(gpu, x)?);
+        }
+    }
+    for ((_, change), out) in each.iter().zip(&mut outs) {
+        if let Some(change) = change {
+            change.add_on_gpu(gpu, x, out)?;
         }
     }
     let outs = outs.try_into();

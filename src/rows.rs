@@ -104,6 +104,25 @@ pub struct RowKernels<'g> {
     ones: Mutex<Arc<Buffer<f32>>>,
 }
 
+/// [`RowKernels::add`] with the kernel `add`, loaded onto `gpu`.
+pub(crate) fn add(
+    gpu: &Gpu,
+    add: &Function,
+    to: &mut Slice<f32>,
+    from: &Slice<f32>,
+) -> Result<(), GpuError> {
+    assert_eq!(to.len(), from.len(), "as long");
+    let config = spread(to.len());
+    let n = to.len();
+    let mut launch = gpu.launcher(add);
+    launch.arg(to).arg(from).arg(&n);
+    gpu.timed(c"add", 0, || {
+        // SAFETY: a thread adds a float within both buffers.
+        unsafe { launch.launch(config) }?;
+        Ok(())
+    })
+}
+
 impl<'g> RowKernels<'g> {
     /// The kernels, loaded onto `gpu`.
     ///
@@ -544,16 +563,7 @@ impl<'g> RowKernels<'g> {
     ///
     /// When the two differ in length.
     pub fn add(&self, to: &mut Slice<f32>, from: &Slice<f32>) -> Result<(), GpuError> {
-        assert_eq!(to.len(), from.len(), "as long");
-        let config = spread(to.len());
-        let n = to.len();
-        let mut launch = self.gpu.launcher(&self.functions.add);
-        launch.arg(to).arg(from).arg(&n);
-        self.gpu.timed(c"add", 0, || {
-            // SAFETY: a thread adds a float within both buffers.
-            unsafe { launch.launch(config) }?;
-            Ok(())
-        })
+        add(self.gpu, &self.functions.add, to, from)
     }
 
     /// The likeliest token of each of the `rows` rows of `logits`, `bias` added to each in place

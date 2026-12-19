@@ -1,6 +1,7 @@
 //! A matrix of a model's weights, kept where the model multiplies with it: in host memory or on a
 //! GPU.
 
+mod low_rank;
 pub mod plan;
 #[cfg(test)]
 mod tests;
@@ -10,6 +11,8 @@ use crate::gguf::Gguf;
 use crate::gpu::{Buffer, Gpu, GpuError, GpuMatrix, Tokens};
 use crate::matrix::{Matrix, Resident};
 use std::ptr;
+
+pub use low_rank::LowRank;
 
 /// A matrix of weights, multiplied where it is kept.
 #[derive(Debug)]
@@ -21,6 +24,15 @@ pub enum Weights<'a> {
     Mapped(Matrix<'a>),
     /// A copy on a GPU, which multiplies tokens copied to it and copies the products back.
     Gpu(&'a Gpu, GpuMatrix),
+    /// Weights whose products a low-rank change adds to.
+    Changed(Box<Changed<'a>>),
+}
+
+/// Weights and the change that adds to their products.
+#[derive(Debug)]
+pub struct Changed<'a> {
+    weights: Weights<'a>,
+    change: LowRank<'a>,
 }
 
 /// Reads those of `weights` still in `gguf`'s files into one region of memory.
@@ -48,12 +60,56 @@ pub fn read_in<'w, 'a: 'w>(
 }
 
 impl<'a> Weights<'a> {
+    /// The weights with `change` added to their products.
+    ///
+    /// # Panics
+    ///
+    /// When `change` is for a matrix of another shape.
+    #[must_use]
+    pub fn changed(self, change: LowRank<'a>) -> Self {
+        assert_eq!(
+            change.shape(),
+            (self.rows(), self.cols()),
+            "a change of its shape"
+        );
+        Self::Changed(Box::new(Changed {
+            weights: self,
+            change,
+        }))
+    }
+
+    /// Copies any change to the weights to `gpu`, or leaves it in memory without one; gives the
+    /// weights it changes.
+    pub(crate) fn place_change(
+        &mut self,
+        gpu: Option<&'a Gpu>,
+    ) -> Result<&mut Weights<'a>, GpuError> {
+        match self {
+            Self::Changed(changed) => {
+                if let Some(gpu) = gpu {
+                    changed.change.place(gpu)?;
+                }
+                changed.weights.place_change(gpu)
+            }
+            weights => Ok(weights),
+        }
+    }
+
+    /// The weights and the change to add to their products, where `gpu` holds both; else the weights
+    /// whole.
+    pub(crate) fn change_on(&self, gpu: &Gpu) -> (&Weights<'a>, Option<&LowRank<'a>>) {
+        match self {
+            Self::Changed(changed) if self.is_on(gpu) => (&changed.weights, Some(&changed.change)),
+            weights => (weights, None),
+        }
+    }
+
     /// The matrix, while it is still in the model's file.
     #[must_use]
     pub fn mapped(&self) -> Option<Matrix<'a>> {
         match self {
             Self::Mapped(matrix) => Some(*matrix),
-            Self::Host(_) | Self::Gpu(..) => None,
+            Self::Host(_) | Self::Gpu(..) | Self::Changed(_) => None,
         }
     }
 
@@ -64,6 +120,7 @@ impl<'a> Weights<'a> {
             Self::Host(resident) => resident.matrix().rows(),
             Self::Mapped(matrix) => matrix.rows(),
             Self::Gpu(_, matrix) => matrix.rows(),
+            Self::Changed(changed) => changed.weights.rows(),
         }
     }
 
@@ -74,6 +131,7 @@ impl<'a> Weights<'a> {
             Self::Host(resident) => resident.matrix().cols(),
             Self::Mapped(matrix) => matrix.cols(),
             Self::Gpu(_, matrix) => matrix.cols(),
+            Self::Changed(changed) => changed.weights.cols(),
         }
     }
 
@@ -96,34 +154,42 @@ impl<'a> Weights<'a> {
                     .expect("the GPU multiplies");
                 out.copy_from_slice(&gpu.download(&products).expect("the GPU gives the products"));
             }
+            Self::Changed(changed) => {
+                changed.weights.apply(x, out);
+                changed.change.add_to(x, out);
+            }
         }
     }
 
-    /// The matrix in memory, when it is there.
+    /// The matrix that gives the products by itself, when it is in memory.
     #[must_use]
     pub fn resident(&self) -> Option<&Resident> {
         match self {
             Self::Host(resident) => Some(resident),
-            Self::Mapped(_) | Self::Gpu(..) => None,
+            Self::Mapped(_) | Self::Gpu(..) | Self::Changed(_) => None,
         }
     }
 
-    /// The matrix, when it is in memory.
+    /// The matrix that gives the products by itself, when it is in memory.
     #[must_use]
     pub fn in_memory(&self) -> Option<Matrix<'_>> {
         match self {
             Self::Host(resident) => Some(resident.matrix()),
-            Self::Mapped(_) | Self::Gpu(..) => None,
+            Self::Mapped(_) | Self::Gpu(..) | Self::Changed(_) => None,
         }
     }
 
-    /// Whether the weights are on `gpu`.
+    /// Whether the weights are on `gpu`, with any change to them.
     #[must_use]
     pub fn is_on(&self, gpu: &Gpu) -> bool {
-        matches!(self, Self::Gpu(on, _) if ptr::eq(*on, gpu))
+        match self {
+            Self::Gpu(on, _) => ptr::eq(*on, gpu),
+            Self::Changed(changed) => changed.weights.is_on(gpu) && changed.change.is_on(gpu),
+            Self::Host(_) | Self::Mapped(_) => false,
+        }
     }
 
-    /// The matrix, when the weights are on `gpu`.
+    /// The matrix that gives the products by itself, when it is on `gpu`.
     #[must_use]
     pub fn matrix_on(&self, gpu: &Gpu) -> Option<&GpuMatrix> {
         match self {
@@ -142,7 +208,8 @@ impl<'a> Weights<'a> {
     /// Whether the weights multiply `tokens` tokens on `gpu` from their int8 rows.
     #[must_use]
     pub(crate) fn takes_int8(&self, gpu: &Gpu, tokens: usize) -> bool {
-        (self.matrix_on(gpu)).is_some_and(|matrix| gpu.takes_int8(matrix, tokens))
+        let (weights, _) = self.change_on(gpu);
+        (weights.matrix_on(gpu)).is_some_and(|matrix| gpu.takes_int8(matrix, tokens))
     }
 
     /// The products of the tokens of `x`, which are on `gpu`, there: multiplied on `gpu` when the
@@ -164,6 +231,11 @@ impl<'a> Weights<'a> {
         let x = x.into();
         let tokens = x.len() / self.cols();
         assert_eq!(x.len(), tokens * self.cols(), "whole tokens");
+        if let (weights, Some(change)) = self.change_on(gpu) {
+            let mut out = weights.apply_on_gpu(gpu, x)?;
+            change.add_on_gpu(gpu, x, &mut out)?;
+            return Ok(out);
+        }
         match self {
             Self::Gpu(on, matrix) if ptr::eq(*on, gpu) => {
                 // SAFETY: `apply` writes every product.

@@ -1,9 +1,16 @@
-use super::{Weights, read_in};
+use super::plan::Plan;
+use super::{LowRank, Weights, read_in};
 use crate::deepseek41::fixture::Reference;
+use crate::experts::placement::{Cut, plan_weights};
 use crate::gguf::GgmlType;
-use crate::gpu::{Gpu, Ordinal, in_turn};
+use crate::gpu::{Gpu, Ordinal, each_architecture, in_turn};
 use crate::matrix::{Matrix, Resident};
+use crate::products::of_each;
 use half::bf16;
+use proptest::prelude::*;
+use proptest::sample::select;
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
 
 /// Small integers, whose products and sums f32 holds exactly in any order.
 fn integer(i: usize) -> f32 {
@@ -121,4 +128,99 @@ fn mapped_weights_do_not_multiply() {
     let bytes = weights(1, 2, 0);
     let mapped = Weights::Mapped(Matrix::new(GgmlType::BF16, &[2, 1], &bytes).unwrap());
     mapped.apply(&[1.0, 2.0], &mut [0.0]);
+}
+
+/// `count` small integers drawn from `rng`, whose products and sums f32 holds exactly.
+fn integers(count: usize, rng: &mut StdRng) -> Vec<f32> {
+    let mut draw = || f32::from(rng.random_range(-2_i8..=2));
+    (0..count).map(|_| draw()).collect()
+}
+
+/// `values` as the bytes of a BF16 matrix.
+fn halves(values: &[f32]) -> Vec<u8> {
+    let halves = values.iter().map(|&value| bf16::from_f32(value));
+    halves.flat_map(bf16::to_le_bytes).collect()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    /// Changed weights give the products of the matrix that is the sum of both, for any shape, rank
+    /// and count of tokens, wherever the weights and the change lie, alone and beside others that
+    /// read the same tokens.
+    #[test]
+    fn changed_weights_multiply_as_the_sum_of_both(
+        gpu in select(each_architecture().iter().collect::<Vec<_>>()),
+        (rows, cols) in (1_usize..200, select(vec![32_usize, 96, 256])),
+        rank in 1_usize..40,
+        // The longest are multiplied in tiles.
+        tokens in prop_oneof![4 => 1_usize..10, 3 => 10_usize..80, 1 => 512_usize..520],
+        seed in any::<u64>(),
+    ) {
+        let rng = &mut StdRng::seed_from_u64(seed);
+        let base = integers(rows * cols, rng);
+        let (down, up) = (integers(rank * cols, rng), integers(rows * rank, rng));
+        let x = integers(tokens * cols, rng);
+        let mut want = Vec::with_capacity(tokens * rows);
+        for x in x.chunks_exact(cols) {
+            let dot = |row: &[f32], x: &[f32]| row.iter().zip(x).map(|(w, x)| w * x).sum::<f32>();
+            let low: Vec<f32> = down.chunks_exact(cols).map(|row| dot(row, x)).collect();
+            let both = base.chunks_exact(cols).zip(up.chunks_exact(rank));
+            want.extend(both.map(|(base, up)| dot(base, x) + dot(up, &low)));
+        }
+        let bytes = halves(&base);
+        let dims = [cols, rows].map(|n| u64::try_from(n).unwrap());
+        let matrix = Matrix::new(GgmlType::BF16, &dims, &bytes).unwrap();
+        let change = || LowRank::new(rows, cols, &down, &up).unwrap();
+        let on_gpu = || Weights::Gpu(gpu, gpu.matrix(&matrix).unwrap());
+        let mut whole = on_gpu().changed(change());
+        whole.place_change(Some(gpu)).unwrap();
+        prop_assert!(whole.is_on(gpu) && whole.matrix_on(gpu).is_none());
+        let all = [
+            Weights::Host(Resident::copy(matrix)).changed(change()),
+            on_gpu().changed(change()),
+            whole,
+        ];
+        let there = gpu.upload(&x).unwrap();
+        for weights in &all {
+            let mut got = vec![f32::NAN; want.len()];
+            weights.apply(&x, &mut got);
+            prop_assert_eq!(&got, &want, "{:?}", weights);
+            let got = weights.apply_on_gpu(gpu, &there).unwrap();
+            prop_assert_eq!(&gpu.download(&got).unwrap(), &want, "on the GPU, {:?}", weights);
+        }
+        let plain = on_gpu();
+        let alone = gpu.download(&plain.apply_on_gpu(gpu, &there).unwrap()).unwrap();
+        let [first, second] = of_each(gpu, [&all[2], &plain], (&there).into()).unwrap();
+        prop_assert_eq!(gpu.download(&first).unwrap(), want, "beside another");
+        prop_assert_eq!(gpu.download(&second).unwrap(), alone, "unchanged");
+    }
+}
+
+/// A change goes where its weights are placed: onto a GPU, or into memory without one.
+#[test]
+fn a_change_is_placed_with_its_weights() {
+    let tiny = Reference::open("tiny.gguf");
+    let matrix = tiny.matrix("blk.0.attn_q_a.weight");
+    let (rows, cols) = (matrix.rows(), matrix.cols());
+    for gpu in in_turn() {
+        for on in [Some(gpu), None] {
+            let change = LowRank::new(rows, cols, &vec![1.0; cols], &vec![1.0; rows]).unwrap();
+            let mut weights = [Weights::Mapped(matrix).changed(change)];
+            let mut plan = Plan::new(tiny.gguf());
+            let planned = plan_weights(&mut plan, on, &mut weights, Cut::Rows).unwrap();
+            planned.settle(&mut plan.read().unwrap());
+            let [weights] = weights;
+            assert_eq!(weights.is_on(gpu), on.is_some());
+            let x: Vec<f32> = (0..cols).map(integer).collect();
+            let mut want = vec![0.0; rows];
+            matrix.apply(&x, &mut want);
+            let sum: f32 = x.iter().sum();
+            let mut got = vec![f32::NAN; rows];
+            weights.apply(&x, &mut got);
+            for (got, want) in got.iter().zip(want) {
+                assert!((got - want - sum).abs() < 1e-3, "{got} for {want} + {sum}");
+            }
+        }
+    }
 }

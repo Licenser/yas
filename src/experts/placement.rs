@@ -33,7 +33,7 @@ pub(crate) enum Cut {
 pub(crate) struct PlannedWeights<'w, 'a>(Vec<(&'w mut Weights<'a>, Planned)>);
 
 /// Places those of `weights` that are still in the model's files on `gpu`, their products cut as `cut`
-/// says, or in memory without one.
+/// says, or in memory without one; the changes to any of `weights` go there at once.
 ///
 /// # Errors
 ///
@@ -44,10 +44,14 @@ pub(crate) fn plan_weights<'w, 'a: 'w>(
     weights: impl IntoIterator<Item = &'w mut Weights<'a>>,
     cut: Cut,
 ) -> Result<PlannedWeights<'w, 'a>, GpuError> {
-    let planned = (weights.into_iter())
-        .filter_map(|weights| Some((weights.mapped()?, weights)))
-        .map(|(matrix, weights)| Ok((weights, plan_matrix(plan, gpu, matrix, cut)?)));
-    Ok(PlannedWeights(planned.collect::<Result<_, GpuError>>()?))
+    let mut planned = Vec::new();
+    for weights in weights {
+        let weights = weights.place_change(gpu)?;
+        if let Some(matrix) = weights.mapped() {
+            planned.push((weights, plan_matrix(plan, gpu, matrix, cut)?));
+        }
+    }
+    Ok(PlannedWeights(planned))
 }
 
 impl<'a> PlannedWeights<'_, 'a> {
