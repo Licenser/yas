@@ -168,7 +168,7 @@ fn a_drafter_beside_the_model_on_its_gpu_drafts_as_in_memory() {
             );
             let beside = beside.unwrap();
             let pass = TokenCount(64);
-            let model = Model::load_among(tiny_model.gguf(), config.clone(), pass, places);
+            let model = Model::load_among(tiny_model.gguf(), None, config.clone(), pass, places);
             let model = model.unwrap();
             let places = model.places().places();
             let on_gpu = |row: &[PlaceId]| row.iter().filter(|place| place.0 == 0).count();

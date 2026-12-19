@@ -17,6 +17,7 @@ use crate::gpu::{self, Buffer, Bytes, Gpu, GpuError, GpuMatrix, Slice, TokenFloa
 use crate::host;
 use crate::index::{Exact, IndexHeads, Seen};
 use crate::lookup::{self, LookedUp, Lookup};
+use crate::lora::Loras;
 use crate::matrix::{Matrix, Table};
 use crate::ngram::{Before, HashTables, Hashes, Lookback, NgramHash, NgramRules};
 use crate::pass::length::Lengths;
@@ -351,19 +352,20 @@ impl<'a> Model<'a> {
             ..Settings::default()
         };
         let config = Config::from_metadata(gguf.metadata())?;
-        Self::load_among(gguf, config, drafts, Places::new(gpus, settings)?)
+        Self::load_among(gguf, None, config, drafts, Places::new(gpus, settings)?)
     }
 
-    /// The model `config` describes in `gguf`: its weights read onto the first GPU of `places`, those
-    /// of its next-token layer too where `drafts` and the model has one, and its experts among
-    /// `places`, which it places with those of every network that joined them before.
+    /// The model `config` describes in `gguf`, changed by `loras`: its weights read onto the first GPU
+    /// of `places`, those of its next-token layer too where `drafts` and the model has one, and its
+    /// experts among `places`, which it places with those of every network that joined them before.
     ///
     /// # Errors
     ///
-    /// [`LoadError`] when the model's settings or tensors are not what this engine runs, or no GPU can
-    /// hold them.
+    /// [`LoadError`] when the model's settings or tensors are not what this engine runs, it cannot take
+    /// on the LoRAs, or no GPU can hold it.
     pub fn load_among(
         gguf: &'a Gguf,
+        loras: Option<&'a Loras>,
         config: Config,
         drafts: bool,
         places: Arc<Places<'a>>,
@@ -371,7 +373,7 @@ impl<'a> Model<'a> {
         let gpu = places.first().ok_or(LoadError::NoGpu)?;
         let kernels = Kernels::for_model(gpu, &config)?;
         let delta = Delta::new(gpu, config.delta, config.norm_eps)?;
-        let tensors = Tensors::new(gguf);
+        let tensors = Tensors::new(gguf).with_loras(loras);
         let few = Arc::new(gpu.upload(&[1.0_f32; FEW])?);
         let layers = (config.layers.iter().enumerate())
             .map(|(l, &mixer)| Self::layer(&tensors, &config, l, mixer, gpu, &few))
@@ -402,6 +404,7 @@ impl<'a> Model<'a> {
             graphs: Graphs::new(config.layers.len()),
             config,
         };
+        tensors.check_loras()?;
         model.place(gguf)?;
         model.room = gpu.available()?;
         gpu::tell_general(model.general());

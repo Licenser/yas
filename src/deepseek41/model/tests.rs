@@ -1,18 +1,21 @@
 use super::{Keeps, MARKS, Model, Rows, Sequence, Taps, keeps, lengths, pass_bytes};
-use crate::deepseek41::config::Config;
+use crate::deepseek41::config::{ARCHITECTURE, Config};
 use crate::deepseek41::fixture::{Reference, assert_close};
 use crate::experts::limits::PREFETCH_TOKENS;
 use crate::experts::places::{Places, Settings};
 use crate::experts::profile::Profile;
 use crate::experts::{DECODED, Picks, PlaceId, STEP_TOKENS};
 use crate::gpu::{
-    Bytes, MATRIX_ALIGN, Own, own_of_each_architecture, own_of_each_cuda_architecture,
+    Bytes, Gpu, MATRIX_ALIGN, Own, own_of_each_architecture, own_of_each_cuda_architecture,
     several_of_each_architecture,
 };
+use crate::lora::Loras;
+use crate::lora::fixture::adapted;
 use crate::pass::reach::reaches;
 use crate::tokens::{Position, TokenCount, TokenId};
 use proptest::collection::{btree_set, vec};
 use proptest::prelude::*;
+use std::iter;
 use std::sync::LazyLock;
 
 /// The reference's tokens.
@@ -750,7 +753,7 @@ fn room_for(config: &Config, experts: usize) -> Bytes {
 fn among<'a>(tiny: &'a Reference, gpus: &'a [Own], pass: usize, settings: Settings) -> Model<'a> {
     let places = Places::new(gpus.iter().map(|own| &**own), settings).unwrap();
     let pass = TokenCount(u32::try_from(pass).unwrap());
-    let mut model = Model::load_among(tiny.gguf(), tiny.config(), pass, places).unwrap();
+    let mut model = Model::load_among(tiny.gguf(), None, tiny.config(), pass, places).unwrap();
     let room = lengths(&model.config, model.pass).room();
     model.on_gpu.as_mut().unwrap().room = room;
     model
@@ -929,5 +932,83 @@ fn the_hottest_experts_take_the_places_of_layers_that_started_whole() {
             let got = logits(&model, &tokens, &[1; TOKENS]);
             assert_close(&got, &want, 4e-6, &format!("{count} GPUs"));
         }
+    }
+}
+
+/// Whether the model multiplies with the matrix `name`, other than as a routed expert's or to mix its
+/// streams.
+fn multiplied(name: &str) -> bool {
+    let parts = [
+        "attn_q_a.",
+        "attn_q_b.",
+        "attn_kv.",
+        "attn_output_a.",
+        "attn_output_b.",
+        "attn_compressor_kv.",
+        "attn_compressor_gate.",
+        "indexer.attn_k.",
+        "indexer.proj.",
+        "ffn_gate_inp.",
+        "_shexp.",
+        "engram_kv.",
+        "engram_wkv.",
+    ];
+    name == "output.weight" || parts.iter().any(|part| name.contains(part))
+}
+
+/// A model with a LoRA gives the logits of the model with the LoRA merged into its matrices, on the
+/// CPU and on each architecture, in passes of any length, whichever matrices the LoRA changes.
+#[test]
+fn a_model_with_a_lora_is_the_model_with_it_merged_in() {
+    let tiny = Reference::open("tiny.gguf");
+    let tokens = tokens(&Reference::open("model.gguf"));
+    let takes: [fn(&str) -> bool; 3] = [
+        multiplied,
+        |name| name.contains(".attn_kv."),
+        |name| name.contains(".attn_output_a.") && !name.contains("blk.1."),
+    ];
+    for (case, takes) in takes.into_iter().enumerate() {
+        // With this draw no expert is so close to being picked that rounding decides it.
+        let (lora, merged) = adapted(tiny.gguf(), 4, takes);
+        let loras = Loras::open(&[lora], ARCHITECTURE).unwrap();
+        for gpu in iter::once(None).chain(own_of_each_architecture().map(Some)) {
+            let run = |gguf, loras, chunks: &[usize]| {
+                let places = Places::new(gpu.as_deref(), Settings::default()).unwrap();
+                let model = Model::load_among(gguf, loras, tiny.config(), WHOLE, places);
+                logits(&model.unwrap(), &tokens, chunks)
+            };
+            for chunks in [&[1; TOKENS][..], &[1, 3, 5, 11]] {
+                let on = gpu.as_deref().map(Gpu::architecture);
+                let what = format!("case {case} on {on:?}, {chunks:?}");
+                let want = run(&merged, None, chunks);
+                let got = run(tiny.gguf(), Some(&loras), chunks);
+                assert_close(&got, &want, 2e-5, &what);
+                let plain = run(tiny.gguf(), None, chunks);
+                let far = plain
+                    .iter()
+                    .zip(&want)
+                    .any(|(plain, want)| (plain - want).abs() > 1e-2);
+                assert!(far, "{what}: the LoRA changes the logits");
+            }
+        }
+    }
+}
+
+/// A LoRA that changes a tensor other than as a matrix to multiply with is refused by its name.
+#[test]
+fn a_lora_the_model_cannot_take_on_is_refused_by_the_tensor() {
+    let tiny = Reference::open("tiny.gguf");
+    for name in [
+        "token_embd.weight",
+        "blk.1.ffn_up_exps.weight",
+        "blk.0.hc_attn_fn.weight",
+    ] {
+        let (lora, _) = adapted(tiny.gguf(), 1, |tensor| tensor == name);
+        let loras = Loras::open(&[lora], ARCHITECTURE).unwrap();
+        let places = Places::new([], Settings::default()).unwrap();
+        let model = Model::load_among(tiny.gguf(), Some(&loras), tiny.config(), WHOLE, places);
+        let error = model.map(drop).unwrap_err().to_string();
+        let fault = format!("changes {name}, which yas cannot change");
+        assert!(error.contains(&fault), "{error}, not {fault}");
     }
 }

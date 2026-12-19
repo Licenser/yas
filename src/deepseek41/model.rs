@@ -19,6 +19,7 @@ use crate::experts::{Early, Moe};
 use crate::gguf::Gguf;
 use crate::gpu::{Buffer, Bytes, Download, Gpu, GpuError, Slice, TokenFloats, Tokens};
 use crate::lookup::{self, LookedUp};
+use crate::lora::Loras;
 use crate::matrix::Resident;
 use crate::ngram::{Hashes, Lookback, NgramHash};
 use crate::ops::rms_norm;
@@ -418,13 +419,13 @@ impl<'a> Model<'a> {
             ..Settings::default()
         };
         let places = Places::new(gpus, settings)?;
-        Self::load_among(gguf, config, pass, places)
+        Self::load_among(gguf, None, config, pass, places)
     }
 
-    /// The model in `gguf`, which `config` describes: the weights it multiplies on the first of
-    /// `places`' GPUs where it has a kernel for them, and its experts among `places`, which it
-    /// places with those of every network that joined them before. A pass through the blocks takes at
-    /// most `pass` tokens, and the first GPU keeps room for one.
+    /// The model in `gguf`, which `config` describes, changed by `loras`: the weights it multiplies on
+    /// the first of `places`' GPUs where it has a kernel for them, and its experts among `places`,
+    /// which it places with those of every network that joined them before. A pass through the blocks
+    /// takes at most `pass` tokens, and the first GPU keeps room for one.
     ///
     /// # Errors
     ///
@@ -432,6 +433,7 @@ impl<'a> Model<'a> {
     /// places.
     pub fn load_among(
         gguf: &'a Gguf,
+        loras: Option<&'a Loras>,
         config: Config,
         pass: TokenCount,
         places: Arc<Places<'a>>,
@@ -440,7 +442,7 @@ impl<'a> Model<'a> {
         let gpu = places.first();
         let kernels = gpu.map(|gpu| Kernels::for_model(gpu, &config));
         let kernels = kernels.transpose()?;
-        let loader = Loader::new(gguf, config.clone());
+        let loader = Loader::new(gguf, config.clone()).with_loras(loras);
         let ngrams = loader.ngram_hash()?;
         let mut blocks = (0..config.layers.len())
             .map(|layer| Block::load(&loader, layer, ngrams.as_ref()))
@@ -451,6 +453,7 @@ impl<'a> Model<'a> {
         let (norm, mut head) = loader.head()?;
         let mut plan = Plan::new(gguf);
         let embedding = plan.memory(loader.embedding()?);
+        loader.check_loras()?;
         let engrams = blocks.iter().filter_map(|block| block.engram.as_ref());
         let looked_up = engrams.map(Engram::width).max().unwrap_or(0);
         let dense = iter::once(&mut head).chain(blocks.iter_mut().flat_map(Block::weights_mut));

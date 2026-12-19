@@ -215,7 +215,10 @@ fn a_drafters_file_brings_the_next_token_layer() {
             drafter: None,
             own: true,
         };
-        let (joined, _) = opened.architecture.load(&opened.gguf, own, places).unwrap();
+        let (joined, _) = opened
+            .architecture
+            .load(&opened.gguf, None, own, places)
+            .unwrap();
         let got = drafted(&joined);
         each_of(slice::from_ref(shared), |whole| {
             assert!(got == drafted(&whole.model), "as the layer of its own");

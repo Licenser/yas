@@ -7,6 +7,7 @@ use crate::drafting::{Breaker, Limits};
 use crate::engine::Slots;
 use crate::experts::ExpertBonus;
 use crate::gpu::{Bytes, Ordinal};
+use crate::lora;
 use crate::payoff::Rule;
 use std::fmt;
 use std::path::PathBuf;
@@ -16,6 +17,8 @@ use std::path::PathBuf;
 pub struct Asked {
     /// Files that add tensors to the model's.
     pub tables: Vec<PathBuf>,
+    /// The LoRAs the model takes on, all for every request.
+    pub loras: Vec<lora::Source>,
     /// The cards to use, the first running the blocks and holding the hottest experts; the roomiest
     /// alone when none is named.
     pub cards: Vec<Ordinal>,

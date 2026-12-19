@@ -118,7 +118,7 @@ pub(crate) fn deepseek41<'a>([tiny, draft]: &'a [Reference; 2], gpus: &'a [Gpu])
     let places = Places::new(gpus, Settings::default()).unwrap();
     let (vocab, shared) = (vocabulary(tiny.gguf()), Arc::clone(&places));
     let drafter = Drafter::load_among(draft.gguf(), &config, vocab, None, shared).unwrap();
-    let model = DeepSeek::load_among(tiny.gguf(), tiny.config(), CONTEXT, places).unwrap();
+    let model = DeepSeek::load_among(tiny.gguf(), None, tiny.config(), CONTEXT, places).unwrap();
     let place = gpus.first().map(Gpu::architecture);
     Tiny {
         name: format!("DeepSeek's model on {place:?}"),

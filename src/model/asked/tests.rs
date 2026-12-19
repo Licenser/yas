@@ -8,6 +8,7 @@ use std::num::NonZeroUsize;
 pub fn nothing() -> Asked {
     Asked {
         tables: Vec::new(),
+        loras: Vec::new(),
         cards: vec![Ordinal(0)],
         expert_profile: None,
         learned_profile: None,

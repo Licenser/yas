@@ -14,6 +14,7 @@ use crate::deepseek41::model::draft::{Correction, DraftWeights, FlyWeights, Fusi
 use crate::experts::{Expert, Moe, Picking, Router};
 use crate::gguf::{Gguf, Metadata};
 use crate::gpu::GpuError;
+use crate::lora::Loras;
 use crate::matrix::Matrix;
 use crate::ngram::{Before, HashTables, NgramHash, NgramRules};
 use crate::rows::Score;
@@ -103,6 +104,24 @@ impl<'a> Loader<'a> {
             settings: config::settings(metadata),
             config,
         }
+    }
+
+    /// The loader, its matrices changed by `loras`.
+    #[must_use]
+    pub fn with_loras(self, loras: Option<&'a Loras>) -> Self {
+        Self {
+            tensors: self.tensors.with_loras(loras),
+            ..self
+        }
+    }
+
+    /// Checks, once every tensor is read, that the model took on every change of the LoRAs to them.
+    ///
+    /// # Errors
+    ///
+    /// [`LoadError`] naming a tensor whose change it did not take on.
+    pub fn check_loras(&self) -> Result<(), LoadError> {
+        Ok(self.tensors.check_loras()?)
     }
 
     /// How many tokens the model embeds.

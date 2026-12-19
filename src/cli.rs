@@ -8,6 +8,7 @@ use crate::drafting::Limits;
 use crate::engine::Slots;
 use crate::experts::ExpertBonus;
 use crate::gpu::{Bytes, Ordinal};
+use crate::lora;
 use crate::model::asked::{Asked, DraftSource, Drafts};
 use crate::payoff::Rule;
 use clap::{Args, Parser};
@@ -66,6 +67,11 @@ pub struct ModelOptions {
     /// GGUF files that add to the model's, such as its Engram tables.
     #[arg(long, env = "YAS_TABLES", value_delimiter = ',')]
     tables: Vec<PathBuf>,
+
+    /// LoRA files in GGUF whose changes to the model apply to every request, each <file> or
+    /// <file>:<scale>, which applies them that many times over; several add up.
+    #[arg(long, env = "YAS_LORA", value_delimiter = ',')]
+    lora: Vec<lora::Source>,
 
     /// A Jinja file to write prompts with, in place of the model's own chat template.
     #[arg(long, env = "YAS_CHAT_TEMPLATE")]
@@ -195,6 +201,7 @@ impl ModelOptions {
         };
         Asked {
             tables: self.tables.clone(),
+            loras: self.lora.clone(),
             cards: self.gpus.clone(),
             expert_profile: self.expert_profile.clone(),
             learned_profile: self.learned_profile.clone(),

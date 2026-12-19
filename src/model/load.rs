@@ -16,6 +16,7 @@ use crate::experts::profile::{Profile, ProfileError};
 use crate::gguf::{Absent, Gguf, GgufError, Metadata, MetadataError};
 use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::host;
+use crate::lora::{LoraError, Loras};
 use crate::payoff::Rule;
 use crate::progress::LoadProgress;
 use crate::qwen4;
@@ -38,6 +39,8 @@ pub enum LoadError {
     Config(#[source] Failure),
     #[error("cannot open the drafter: {0}")]
     DrafterFile(#[source] GgufError),
+    #[error(transparent)]
+    Lora(#[from] LoraError),
     #[error(transparent)]
     Unjudged(#[from] Unjudged),
     #[error("cannot read the expert profile {}: {source}", path.display())]
@@ -221,10 +224,12 @@ impl Architecture {
         })
     }
 
-    /// Loads the model in `gguf` and what is `drafting` for it, the experts of both among `places`.
+    /// Loads the model in `gguf`, changed by `loras`, and what is `drafting` for it, the experts of
+    /// both among `places`.
     fn load<'a>(
         &self,
         gguf: &'a Gguf,
+        loras: Option<&'a Loras>,
         drafting: Drafting<'a>,
         places: Arc<Places<'a>>,
     ) -> Result<(Model<'a>, Option<Drafter<'a>>), LoadError> {
@@ -238,14 +243,14 @@ impl Architecture {
                         .map_err(|err| LoadError::weights("drafter", file, err))
                 };
                 let drafter = drafting.drafter.map(draft).transpose()?;
-                let model =
-                    deepseek41::model::Model::load_among(gguf, config.clone(), PASS, places);
+                let config = config.clone();
+                let model = deepseek41::model::Model::load_among(gguf, loras, config, PASS, places);
                 let model = model.map_err(|err| LoadError::weights("model", gguf, err))?;
                 Ok((Model::DeepSeek(Box::new(model)), drafter))
             }
             Self::Qwen4(config) => {
                 let (config, own) = (config.clone(), drafting.own);
-                let model = qwen4::model::Model::load_among(gguf, config, own, places)
+                let model = qwen4::model::Model::load_among(gguf, loras, config, own, places)
                     .map_err(|err| LoadError::weights("model", gguf, err))?;
                 Ok((Model::Qwen4(Box::new(model)), None))
             }
@@ -265,6 +270,8 @@ fn drafter_settings(
 /// A model's files, opened, and what it is to load with.
 pub struct Opened {
     gguf: Gguf,
+    /// The LoRAs the model takes on, if any.
+    loras: Option<Loras>,
     architecture: Architecture,
     /// The file of a drafter beside the model.
     drafter: Option<Gguf>,
@@ -309,6 +316,12 @@ impl Opened {
             gguf.add(tables)?;
         }
         let mut architecture = Architecture::of(gguf.metadata())?;
+        let loras = if asked.loras.is_empty() {
+            None
+        } else {
+            let name = gguf.metadata().str("general.architecture")?;
+            Some(Loras::open(&asked.loras, name)?)
+        };
         let drafter = match &asked.drafts {
             Some(Drafts {
                 from: DraftSource::File(path),
@@ -348,6 +361,7 @@ impl Opened {
         }
         let opened = Self {
             gguf,
+            loras,
             architecture,
             drafter,
             reads,
@@ -409,7 +423,8 @@ impl Opened {
             ..Settings::default()
         };
         let places = Places::new(cards, settings)?;
-        let (model, drafter) = self.architecture.load(&self.gguf, drafting, places)?;
+        let (model, drafter) =
+            (self.architecture).load(&self.gguf, self.loras.as_ref(), drafting, places)?;
         self.tell_unused(&model);
         let files = iter::once(&self.gguf).chain(&self.drafter);
         let holding = Holding {

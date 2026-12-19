@@ -1,8 +1,9 @@
 //! Makes LoRA files for the tests.
 
 use super::{HALVES, Source};
-use crate::gguf::fixture::{Spec, model, spec};
-use crate::gguf::{GgmlType, Value};
+use crate::gguf::fixture::{Drawing, Spec, model, parts, spec};
+use crate::gguf::{GgmlType, Gguf, Value};
+use crate::matrix::Matrix;
 use half::{bf16, f16};
 
 /// A change to tensor `name`: its halves' dimensions, innermost first, and their values.
@@ -52,4 +53,58 @@ pub fn source(settings: &[(String, Value)], tensors: &[Spec], scale: f32) -> Sou
     let file = model(settings, tensors);
     let path = file.paths().next().unwrap().to_owned();
     Source { path, scale }
+}
+
+/// The rank of [`adapted`]'s changes, and how many times over they apply.
+const RANK: u8 = 5;
+const SCALE: f32 = 0.5;
+
+/// A LoRA drawn from `seed`, which changes the tensors of `gguf` whose names `takes` picks by about
+/// half their size, and the model with these changes merged in, in f32.
+pub fn adapted(gguf: &Gguf, seed: u64, takes: impl Fn(&str) -> bool) -> (Source, Gguf) {
+    let length = |n: u64| usize::try_from(n).unwrap();
+    let rank = usize::from(RANK);
+    let (model_settings, mut tensors) = parts(gguf);
+    // The draws go by name, as a file gives its tensors in any order.
+    tensors.sort_by(|a, b| a.name.cmp(&b.name));
+    let mut draw = Drawing::new(seed);
+    for tensor in tensors.iter_mut().filter(|tensor| takes(&tensor.name)) {
+        let (cols, rows) = (length(tensor.dims[0]), length(tensor.dims[1]));
+        let mut half = |name: &str, [cols, rows]: [usize; 2]| {
+            let name = format!("{}{name}", tensor.name);
+            match tensor.dims.get(2) {
+                Some(&count) => draw.stack(&name, GgmlType::F32, [cols, rows, length(count)]),
+                None => draw.matrix(&name, GgmlType::F32, [cols, rows]),
+            }
+            values(draw.tensors.last().unwrap())
+        };
+        let (down, up) = (half(HALVES[0], [cols, rank]), half(HALVES[1], [rank, rows]));
+        let mut merged = values(tensor);
+        for (row, merged) in merged.chunks_exact_mut(cols).enumerate() {
+            let down = down[row / rows * rank * cols..].chunks_exact(cols);
+            for (up, down) in up[row * rank..][..rank].iter().zip(down) {
+                for (value, down) in merged.iter_mut().zip(down) {
+                    *value += SCALE * up * down;
+                }
+            }
+        }
+        let data = stored(GgmlType::F32, &merged);
+        *tensor = spec(&tensor.name, GgmlType::F32, &tensor.dims, data);
+    }
+    let architecture = gguf.metadata().str("general.architecture").unwrap();
+    // An alpha of twice the rank doubles the scale asked for.
+    let settings = settings(architecture, Some(2.0 * f32::from(RANK)));
+    let lora = source(&settings, &draw.tensors, SCALE / 2.0);
+    (lora, model(&model_settings, &tensors))
+}
+
+/// The values of `tensor`, in f32.
+fn values(tensor: &Spec) -> Vec<f32> {
+    let dims = [tensor.dims[0], tensor.dims[1..].iter().product()];
+    let matrix = Matrix::new(tensor.kind, &dims, &tensor.data).unwrap();
+    let mut values = vec![0.0; matrix.rows() * matrix.cols()];
+    for (row, out) in values.chunks_exact_mut(matrix.cols()).enumerate() {
+        matrix.row(row, out);
+    }
+    values
 }

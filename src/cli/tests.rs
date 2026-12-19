@@ -133,3 +133,22 @@ fn memory_is_given_in_units() {
         assert_eq!(error.kind(), ErrorKind::ValueValidation);
     }
 }
+
+/// LoRAs are given by file, each with a scale or applied once, and several at a time.
+#[test]
+fn loras_are_files_with_scales() {
+    let asked = |args: &[&str]| -> Vec<(String, f32)> {
+        let loras = Cli::try_parse_from(args).unwrap().asked().loras;
+        let each = loras
+            .iter()
+            .map(|lora| (lora.path.display().to_string(), lora.scale));
+        each.collect()
+    };
+    assert_eq!(asked(&["yas"]), []);
+    let two = [("a.gguf".to_owned(), 1.0), ("b.gguf".to_owned(), 0.5)];
+    assert_eq!(asked(&["yas", "--lora", "a.gguf,b.gguf:0.5"]), two);
+    assert_eq!(
+        asked(&["yas", "--lora", "a.gguf", "--lora", "b.gguf:0.5"]),
+        two
+    );
+}
