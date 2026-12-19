@@ -5,7 +5,7 @@ use super::attention::{Attention, Indexer, Kernels, Rows, Shift};
 use super::config::{Config, Feed, Layer, Mixer};
 use super::moe::Moe;
 use super::streams::{Read, Write};
-use crate::delta::{Delta, DeltaState, DeltaWeights, Projected};
+use crate::delta::{Delta, DeltaState, DeltaSteps, DeltaWeights, Projected};
 use crate::experts::activation::Activation;
 use crate::experts::matrices::Matrices;
 use crate::experts::{self, Expert, Picking, Router};
@@ -81,6 +81,17 @@ pub(super) struct Block<'a> {
     pub write: Write,
 }
 
+/// The next-token layer: the norms of a token's embedding and of the trunk's row before it, the
+/// projection of the pair to a row, its block, which runs that row alone, and its read of the block's
+/// rows for the head.
+pub(super) struct Next<'a> {
+    pub enorm: Buffer<f32>,
+    pub hnorm: Buffer<f32>,
+    pub pair: Weights<'a>,
+    pub layer: Block<'a>,
+    pub head: Read,
+}
+
 /// The layers of a model in order: blocks, and the layers without experts after the last of them.
 pub(super) struct Trunk<'a> {
     pub blocks: Vec<Block<'a>>,
@@ -120,7 +131,8 @@ impl<'a> Mixed<'a> {
         }
     }
 
-    /// Runs it with its `state` on the streams of tokens from position `start` on.
+    /// Runs it with its `state` on the streams of tokens from position `start` on, a delta net's steps
+    /// kept where it is given room for them.
     ///
     /// # Errors
     ///
@@ -130,7 +142,7 @@ impl<'a> Mixed<'a> {
         kernels: &Kernels,
         delta: &Delta,
         config: &Config,
-        state: &mut LayerState,
+        (state, steps): (&mut LayerState, Option<&mut DeltaSteps>),
         streams: &mut Slice<f32>,
         start: usize,
     ) -> Result<(), GpuError> {
@@ -143,7 +155,7 @@ impl<'a> Mixed<'a> {
                 let int8 = reads(&net.projections.each_ref());
                 let x = self.read.of(rows, streams, int8)?;
                 (
-                    Written::Floats(net.forward(gpu, delta, &x, state)?),
+                    Written::Floats(net.forward(gpu, delta, &x, state, steps)?),
                     &net.out,
                 )
             }
@@ -170,6 +182,7 @@ impl Net<'_> {
         delta: &Delta,
         x: &TokenFloats,
         state: &mut DeltaState,
+        steps: Option<&mut DeltaSteps>,
     ) -> Result<Buffer<f32>, GpuError> {
         let tokens = x.floats().len() / self.gates.cols();
         let [q, k, v, gate] = &self.projections;
@@ -183,7 +196,7 @@ impl Net<'_> {
             (each, self.gates.apply_on_gpu(gpu, x)?)
         };
         let each = Projected::Each(each.each_ref().map(|rows| &**rows));
-        delta.forward(&self.weights, each, &gates, tokens, state, None)
+        delta.forward(&self.weights, each, &gates, tokens, state, steps)
     }
 }
 
@@ -216,15 +229,20 @@ impl<'a> Plain<'a> {
     }
 }
 
+impl<'a> Block<'a> {
+    /// Every matrix but the routed experts'.
+    pub fn weights_mut(&mut self) -> impl Iterator<Item = &mut Weights<'a>> {
+        let before = self.before.iter_mut().flat_map(Plain::weights_mut);
+        before
+            .chain(self.mixed.weights_mut())
+            .chain(self.moe.weights_mut())
+    }
+}
+
 impl<'a> Trunk<'a> {
     /// Every matrix but the routed experts'.
     pub fn weights_mut(&mut self) -> impl Iterator<Item = &mut Weights<'a>> {
-        let blocks = self.blocks.iter_mut().flat_map(|block| {
-            let before = block.before.iter_mut().flat_map(Plain::weights_mut);
-            before
-                .chain(block.mixed.weights_mut())
-                .chain(block.moe.weights_mut())
-        });
+        let blocks = self.blocks.iter_mut().flat_map(Block::weights_mut);
         blocks.chain(self.last.iter_mut().flat_map(Plain::weights_mut))
     }
 }
@@ -234,6 +252,16 @@ pub(super) struct Reader<'t, 'a> {
     pub tensors: &'t Tensors<'a>,
     pub config: &'t Config,
     pub gpu: &'a Gpu,
+    pub streams: Streams,
+}
+
+/// What the layers read and write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Streams {
+    /// The trunk's residual streams, by the weights in the files.
+    Residual,
+    /// A single row, which each part adds to.
+    Single,
 }
 
 impl<'a> Reader<'_, 'a> {
@@ -249,7 +277,10 @@ impl<'a> Reader<'_, 'a> {
     /// A read of the streams by the weights `by`, normed by `norm`.
     pub fn read(&self, by: &str, norm: &str) -> Result<Read, LayerError> {
         Ok(Read {
-            weights: self.floats(by, &[self.config.streams])?,
+            weights: match self.streams {
+                Streams::Residual => self.floats(by, &[self.config.streams])?,
+                Streams::Single => self.up(&[1.0])?,
+            },
             norm: self.floats(norm, &[self.config.dim])?,
             eps: self.config.norm_eps,
         })
@@ -257,6 +288,9 @@ impl<'a> Reader<'_, 'a> {
 
     /// The write of layer `l` after its part `part`.
     fn write(&self, l: usize, part: &str) -> Result<Write, LayerError> {
+        if self.streams == Streams::Single {
+            return Ok(Write(self.up(&[1.0, 1.0])?));
+        }
         let count = self.config.streams;
         let name = |what: &str| format!("blk.{l}.hc_{part}_{what}.weight");
         let mix = self.tensors.floats(&name("mix"), &[count, count])?;
@@ -288,24 +322,51 @@ impl<'a> Reader<'_, 'a> {
             last: Vec::new(),
         };
         for (l, &Layer { mixer, feed }) in self.config.layers.iter().enumerate() {
-            let mixed = self.mixed(l, mixer)?;
             let dense = match feed {
                 Some(Feed::Experts) => {
-                    let (moe, write) = (self.moe(l)?, self.write(l, "ffn")?);
-                    trunk.blocks.push(Block {
-                        before: std::mem::take(&mut trunk.last),
-                        mixed,
-                        moe,
-                        write,
-                    });
+                    let before = std::mem::take(&mut trunk.last);
+                    trunk.blocks.push(self.block(l, mixer, before)?);
                     continue;
                 }
                 Some(Feed::Dense { hidden }) => Some(self.dense(l, hidden)?),
                 None => None,
             };
+            let mixed = self.mixed(l, mixer)?;
             trunk.last.push(Plain { mixed, dense });
         }
         Ok(trunk)
+    }
+
+    /// The next-token layer, its matrices still in the files.
+    ///
+    /// # Errors
+    ///
+    /// As [`Reader::trunk`].
+    pub fn next(&self) -> Result<Next<'a>, LayerError> {
+        let (l, dim) = (self.config.layers.len(), self.config.dim);
+        let name = |part: &str| format!("blk.{l}.nextn.{part}.weight");
+        Ok(Next {
+            enorm: self.floats(&name("enorm"), &[dim])?,
+            hnorm: self.floats(&name("hnorm"), &[dim])?,
+            pair: self.tensors.weights(&name("eh_proj"), 2 * dim, dim)?,
+            layer: self.block(l, Mixer::Attention, Vec::new())?,
+            head: self.read("", &name("shared_head_norm"))?,
+        })
+    }
+
+    /// Layer `l` with its experts, after the layers `before` it that have none.
+    fn block(
+        &self,
+        l: usize,
+        mixer: Mixer,
+        before: Vec<Plain<'a>>,
+    ) -> Result<Block<'a>, LayerError> {
+        Ok(Block {
+            before,
+            mixed: self.mixed(l, mixer)?,
+            moe: self.moe(l)?,
+            write: self.write(l, "ffn")?,
+        })
     }
 
     fn dense(&self, l: usize, hidden: usize) -> Result<Dense<'a>, LayerError> {
@@ -413,8 +474,11 @@ impl<'a> Reader<'_, 'a> {
         let bias = format!("blk.{l}.exp_probs_b.bias");
         let router = Router::new(project, self.tensors.floats(&bias, &[experts])?, picking);
         let shared = [&*name("ffn_up_shexp"), &name("ffn_down_shexp")];
+        let own = name("ffn_pre_exp_norm");
+        let reads_own = self.streams == Streams::Residual || self.tensors.has(&own);
+        let read = reads_own.then(|| self.read(&name("hc_moe_read"), &own));
         Ok(Moe {
-            read: self.read(&name("hc_moe_read"), &name("ffn_pre_exp_norm"))?,
+            read: read.transpose()?,
             down: (self.tensors).weights(&name("ffn_latent_down"), dim, latent)?,
             routed: experts::Moe::new(router, &each, None),
             norm: self.floats(&name("ffn_routed_norm"), &[latent])?,

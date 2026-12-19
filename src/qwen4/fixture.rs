@@ -152,24 +152,6 @@ pub fn tiny(kinds: Kinds, vocab: usize) -> Gguf {
     model(&metadata, &draw.tensors)
 }
 
-/// The model `gguf` as two files: its trunk, and its next-token layer with the settings a drafter's
-/// file gives.
-pub fn split(gguf: &Gguf) -> [Gguf; 2] {
-    let trunk = Config::from_metadata(gguf.metadata()).unwrap().layers.len();
-    let (settings, tensors) = parts(gguf);
-    let next = format!("blk.{trunk}.");
-    let (next, own): (Vec<_>, _) = (tensors.into_iter()).partition(|t| t.name.starts_with(&next));
-    let (mut of_trunk, mut of_next) = (settings.clone(), settings);
-    of_trunk.retain(|(key, _)| !key.ends_with(".nextn_predict_layers"));
-    for (key, value) in &mut of_trunk {
-        if key.ends_with(".block_count") {
-            *value = Value::U32(u32::try_from(trunk).unwrap());
-        }
-    }
-    of_next.retain(|(key, _)| !key.contains(".ple."));
-    [model(&of_trunk, &own), model(&of_next, &next)]
-}
-
 /// `gguf` with the projections that read the same input in a tensor each, as some files store them:
 /// in the type they share, or the second of each pair `decoded` to f32.
 pub fn apart(gguf: &Gguf, decoded: bool) -> Gguf {

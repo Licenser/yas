@@ -6,18 +6,17 @@ use crate::attention::kept::Precision;
 use crate::deepseek41::fixture::Reference;
 use crate::engine::LearnedError;
 use crate::experts::places::{Places, Settings};
+use crate::gguf::fixture::{model, parts};
 use crate::gguf::{GgmlType, Gguf, Metadata, TensorRef, Value};
 use crate::gpu::{Bytes, Gpu, Ordinal, own_of_each_architecture};
-use crate::model::Model;
 use crate::model::asked::tests::nothing;
-use crate::model::fixture::{QWEN4, each_of};
-use crate::payoff::Plan;
+use crate::model::{self, Model, Sequence};
+use crate::payoff::{Chooser, Phase, Plan};
 use crate::progress::LoadProgress;
-use crate::qwen4::fixture::{LEVELS, VOCAB, split, tiny};
 use crate::tokens::TokenId;
+use crate::{nemochonk, qwen4};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::slice;
 use std::sync::Arc;
 
 /// Weights leave the bytes asked for, whatever is free, and else 5% of it, on a machine of any size.
@@ -146,59 +145,95 @@ fn a_load_tells_the_drafters_bytes_too() {
     }
 }
 
+/// The model `gguf` as two files: its trunk, and its next-token layer with the settings a drafter's
+/// file gives.
+fn split(gguf: &Gguf) -> [Gguf; 2] {
+    let (settings, tensors) = parts(gguf);
+    let count = |(key, value): &(String, Value)| match value {
+        Value::U32(count) if key.ends_with(".block_count") => Some(*count),
+        _ => None,
+    };
+    let trunk = settings.iter().find_map(count).unwrap() - 1;
+    let next = format!("blk.{trunk}.");
+    let (next, own): (Vec<_>, _) = (tensors.into_iter()).partition(|t| t.name.starts_with(&next));
+    let (mut of_trunk, mut of_next) = (settings.clone(), settings);
+    of_trunk.retain(|(key, _)| !key.ends_with(".nextn_predict_layers"));
+    let by_layer = ["feed_forward_length", "head_count_kv"];
+    for (key, value) in &mut of_trunk {
+        match value {
+            Value::U32(count) if key.ends_with(".block_count") => *count = trunk,
+            Value::Array(each) if by_layer.iter().any(|name| key.ends_with(name)) => {
+                each.pop();
+            }
+            _ => {}
+        }
+    }
+    of_next.retain(|(key, _)| !key.contains(".ple."));
+    [model(&of_trunk, &own), model(&of_next, &next)]
+}
+
 /// A model whose files hold no next-token layer drafts with that of a drafter's file as one that
-/// holds the same layer itself.
+/// holds the same layer itself, and gives each token the logits it gets without drafts.
 #[test]
 fn a_drafters_file_brings_the_next_token_layer() {
-    let files = split(&tiny(LEVELS, VOCAB));
-    let [trunk, layer] = (files.each_ref()).map(|gguf: &Gguf| gguf.paths().next().unwrap());
-    let drafts = Drafts {
-        from: DraftSource::File(layer.to_owned()),
-        full_precision: true,
-        card: None,
+    const PROMPT: usize = 12;
+    let tokens: Vec<TokenId> = (2..40).map(TokenId).collect();
+    let decoded = |model: &Model| {
+        let mut drafting = model::Drafting::of(
+            model,
+            None,
+            Chooser::Always(Plan::Count(3)),
+            model.context(),
+        )
+        .unwrap();
+        let (mut sequence, mut plain) = (model.sequence(), model.sequence());
+        let (prompt, rest) = tokens.split_at(PROMPT);
+        drafting.read(model, &mut sequence, prompt).unwrap();
+        model.forward(prompt, &mut plain).unwrap();
+        for &token in rest {
+            let got = drafting.next(model, &mut sequence, token, Phase::Answer);
+            let want = model.forward(&[token], &mut plain).unwrap();
+            assert!(got.unwrap() == want, "the logits without drafts");
+        }
+        drafts_after(model, &mut sequence)
     };
-    let asked = Asked {
-        drafts: Some(drafts),
-        ..nothing()
-    };
-    let (opened, _) = Opened::open(trunk, asked, &Arc::default()).unwrap();
-    assert!(opened.asked.drafts.is_some() && opened.drafter.is_none());
-    let drafted = |model: &Model| {
-        let Model::Qwen4(model) = model else {
-            unreachable!("a Qwen4 model")
+    for whole in [
+        qwen4::fixture::tiny(qwen4::fixture::LEVELS, qwen4::fixture::VOCAB),
+        nemochonk::fixture::tiny(nemochonk::fixture::LEVELS, "logit"),
+    ] {
+        let files = split(&whole);
+        let [trunk, layer] = (files.each_ref()).map(|gguf| gguf.paths().next().unwrap());
+        let drafts = Drafts {
+            from: DraftSource::File(layer.to_owned()),
+            full_precision: true,
+            card: None,
         };
-        let mut sequence = model.sequence();
-        let tokens: Vec<TokenId> = (2..30).map(TokenId).collect();
-        let logits = model.forward_each(&tokens, &mut sequence).unwrap();
-        let (drafts, _) = model
-            .draft(&mut sequence, TokenId(30), 4, &Plan::Count(usize::MAX))
-            .unwrap();
-        assert_eq!(drafts.len(), 4);
-        let drafts = drafts.iter().map(|d| (d.token, d.chance.to_bits()));
-        let bits = logits.iter().flatten().map(|logit| logit.to_bits());
-        (bits.collect::<Vec<_>>(), drafts.collect::<Vec<_>>())
-    };
-    for (shared, gpu) in QWEN4.iter().zip(own_of_each_architecture()) {
-        let places = Places::new([&*gpu], Settings::default()).unwrap();
-        let own = Drafting {
-            drafter: None,
-            own: true,
+        let asked = Asked {
+            drafts: Some(drafts),
+            ..nothing()
         };
-        let (joined, _) = opened
-            .architecture
-            .load(&opened.gguf, None, own, places)
-            .unwrap();
-        let got = drafted(&joined);
-        each_of(slice::from_ref(shared), |whole| {
-            assert!(got == drafted(&whole.model), "as the layer of its own");
-        });
+        let (opened, _) = Opened::open(trunk, asked, &Arc::default()).unwrap();
+        assert!(opened.asked.drafts.is_some() && opened.drafter.is_none());
+        let itself = Architecture::of(whole.metadata()).unwrap();
+        for gpu in own_of_each_architecture() {
+            let [joined, own] =
+                [(&opened.architecture, &opened.gguf), (&itself, &whole)].map(|(it, gguf)| {
+                    let places = Places::new([&*gpu], Settings::default()).unwrap();
+                    let own = Drafting {
+                        drafter: None,
+                        own: true,
+                    };
+                    decoded(&it.load(gguf, None, own, places).unwrap().0)
+                });
+            assert_eq!(joined, own, "as the layer of its own");
+        }
     }
 }
 
 /// A model opens with its keys and values in the precision asked for, and in f16 unless one is.
 #[test]
 fn a_model_keeps_the_cache_in_the_precision_asked_for() {
-    let whole = tiny(LEVELS, VOCAB);
+    let whole = qwen4::fixture::tiny(qwen4::fixture::LEVELS, qwen4::fixture::VOCAB);
     let path = whole.paths().next().unwrap();
     for (cache_precision, want) in [
         (None, Precision::Halves),
@@ -239,16 +274,19 @@ fn weights_fit_beside_what_the_cards_keep() {
 /// those whose rows are no whole blocks of 64.
 #[test]
 fn drafting_experts_are_rounded_where_memory_is_short() {
-    let whole = tiny(LEVELS, VOCAB);
-    let files = split(&whole);
-    let [trunk, layer] = (files.each_ref()).map(|gguf: &Gguf| gguf.paths().next().unwrap());
+    let wholes = [
+        qwen4::fixture::tiny(qwen4::fixture::LEVELS, qwen4::fixture::VOCAB),
+        nemochonk::fixture::tiny(nemochonk::fixture::LEVELS, "logit"),
+    ];
+    let files = wholes.each_ref().map(split);
     let of_deepseek = Reference::drafter_of_other_experts();
     let beside = of_deepseek.gguf().paths().next().unwrap().to_owned();
-    let cases = [
-        (trunk.to_owned(), DraftSource::File(layer.to_owned())),
-        (whole.paths().next().unwrap().to_owned(), DraftSource::Own),
-        (file("tiny.gguf"), DraftSource::File(beside)),
-    ];
+    let path = |gguf: &Gguf| gguf.paths().next().unwrap().to_owned();
+    let mut cases = vec![(file("tiny.gguf"), DraftSource::File(beside))];
+    for (whole, [trunk, layer]) in wholes.iter().zip(&files) {
+        cases.push((path(trunk), DraftSource::File(path(layer))));
+        cases.push((path(whole), DraftSource::Own));
+    }
     for (path, from) in cases {
         let (short, plenty) = (Bytes(0), Bytes::gib(1 << 10));
         for (full_precision, free, rounds) in [
@@ -278,13 +316,13 @@ fn drafting_experts_are_rounded_where_memory_is_short() {
                 let experts = gguf.tensors().filter(|(name, _)| named(name));
                 experts.filter(|(_, tensor)| whole(*tensor)).count()
             };
-            let (rounded, all) = match (&opened.architecture, drafter) {
+            let (rounded, all) = match (opened.architecture.next_layer(), drafter) {
                 (_, Some(drafter)) => {
                     assert_eq!(coarse(own), Vec::<String>::new());
                     (coarse(drafter), experts(drafter, ""))
                 }
-                (Architecture::Qwen4(config), None) => {
-                    let layer = format!("blk.{}.", config.layers.len());
+                (Some(layer), None) => {
+                    let layer = format!("blk.{layer}.");
                     let rounded = coarse(own);
                     assert!(rounded.iter().all(|name| name.starts_with(&layer)));
                     (rounded, experts(own, &layer))
@@ -295,4 +333,19 @@ fn drafting_experts_are_rounded_where_memory_is_short() {
             assert_eq!(rounded.len(), if rounds { all } else { 0 }, "{from:?}");
         }
     }
+}
+
+/// The tokens and chances of the drafts after the next token of `sequence`.
+fn drafts_after(model: &Model, sequence: &mut Sequence) -> Vec<(TokenId, u32)> {
+    let (token, whole) = (TokenId(30), Plan::Count(usize::MAX));
+    let drafts = match (model, sequence) {
+        (Model::Qwen4(model), Sequence::Qwen4(sequence)) => model.draft(sequence, token, 4, &whole),
+        (Model::NemoChonk(model), Sequence::NemoChonk(sequence)) => {
+            model.draft(sequence, token, 4, &whole)
+        }
+        _ => unreachable!("a model with a next-token layer"),
+    };
+    let (drafts, _) = drafts.unwrap();
+    assert_eq!(drafts.len(), 4);
+    (drafts.iter().map(|d| (d.token, d.chance.to_bits()))).collect()
 }

@@ -3,6 +3,8 @@ use crate::fixture::assert_close;
 use crate::gpu::{Bytes, own_of_each_architecture, several_of_each_architecture};
 use crate::nemochonk::fixture::{EXPERTS, FLOATS, LEVELS, VOCAB, among, tiny};
 use crate::pass::length::SLACK;
+use crate::payoff::Plan;
+use crate::rows::Likeliest;
 use crate::tokens::{Position, TokenId};
 use std::slice;
 
@@ -10,7 +12,7 @@ use std::slice;
 const TOKENS: usize = 40;
 
 /// How many routed experts the made model has.
-const EVERY: usize = 2 * EXPERTS;
+const EVERY: usize = 3 * EXPERTS;
 
 /// How far logits lie apart whose sums ran in another order, relative to the larger of 1 and their
 /// size.
@@ -42,6 +44,14 @@ fn each(model: &Model, tokens: &[TokenId], chunks: &[usize]) -> Vec<f32> {
     read(model, &mut model.sequence(), tokens, chunks)
 }
 
+/// The drafts after `token`, the next of `sequence`: as many as a step reads.
+fn drafts_after(model: &Model, sequence: &mut Sequence, token: TokenId) -> Vec<Likeliest> {
+    let whole = Plan::Count(usize::MAX);
+    let (drafts, _) = model.draft(sequence, token, FEW - 1, &whole).unwrap();
+    assert_eq!(drafts.len(), FEW - 1);
+    drafts
+}
+
 fn bits(logits: &[f32]) -> Vec<u32> {
     logits.iter().map(|v| v.to_bits()).collect()
 }
@@ -50,32 +60,61 @@ fn bits(logits: &[f32]) -> Vec<u32> {
 fn on_each(check: impl Fn(&Model)) {
     let gguf = tiny(LEVELS, "logit");
     for gpu in own_of_each_architecture() {
-        check(&among(&gguf, slice::from_ref(&gpu), EVERY, 0));
+        check(&among(&gguf, slice::from_ref(&gpu), true, EVERY, 0));
     }
 }
 
+/// The drafts that llama.cpp (f863e43, on the CPU) makes after 41 tokens, each with its chance, where
+/// the routed experts of the next-token layer have a norm of their own and where they have none.
+const DRAFTS: [[(u32, f32); 7]; 2] = [
+    [
+        (108, 2.550_503e-2),
+        (9, 4.102_315e-2),
+        (401, 3.074_303e-2),
+        (267, 2.121_844e-2),
+        (267, 4.250_54e-2),
+        (14, 2.647_135e-2),
+        (18, 2.594_829e-2),
+    ],
+    [
+        (108, 2.889_918e-2),
+        (267, 2.872_195e-2),
+        (375, 3.523_583e-2),
+        (262, 4.007_956e-2),
+        (408, 3.844_174e-2),
+        (83, 2.028_21e-2),
+        (235, 2.516_746e-2),
+    ],
+];
+
 /// The logits are those that llama.cpp (f863e43, on the CPU) gives for the same file, where its routers'
 /// bias goes to the scores and where it goes to the logits: after one token, after as many as the
-/// attention reads whole, and after some that pick among their rows.
+/// attention reads whole, and after some that pick among their rows; and so are the drafts after them.
 #[test]
-fn the_logits_are_those_of_llama_cpp() {
+fn the_logits_and_drafts_are_those_of_llama_cpp() {
     const AFTER: [usize; 3] = [0, 14, 39];
     let stored = include_bytes!("../testdata/logits.f32");
     let stored: Vec<f32> = (stored.as_chunks().0.iter())
         .map(|bytes| f32::from_le_bytes(*bytes))
         .collect();
-    let tokens = text(TOKENS);
-    for (space, want) in ["score", "logit"]
-        .into_iter()
+    let tokens = text(TOKENS + 1);
+    for ((space, want), drafts) in (["score", "logit"].into_iter())
         .zip(stored.chunks(AFTER.len() * VOCAB))
+        .zip(DRAFTS)
     {
         let gguf = tiny(FLOATS, space);
         for gpu in own_of_each_architecture() {
-            let model = among(&gguf, slice::from_ref(&gpu), EVERY, 0);
-            let got = each(&model, &tokens, &[TOKENS]);
+            let model = among(&gguf, slice::from_ref(&gpu), true, EVERY, 0);
+            let mut sequence = model.sequence();
+            let got = read(&model, &mut sequence, &tokens[..TOKENS], &[TOKENS]);
             for (&at, want) in AFTER.iter().zip(want.chunks(VOCAB)) {
                 let what = format!("{space}, token {at}");
                 assert_close(&got[at * VOCAB..][..VOCAB], want, SUMS, &what);
+            }
+            let got = drafts_after(&model, &mut sequence, tokens[TOKENS]);
+            for (got, (token, chance)) in got.iter().zip(drafts) {
+                assert_eq!(got.token, TokenId(token), "{space}: {got:?}");
+                assert!((got.chance / chance - 1.0).abs() < 0.01, "{space}: {got:?}");
             }
         }
     }
@@ -110,7 +149,7 @@ fn a_few_tokens_at_once_get_the_logits_each_gets_alone() {
 const LIES: [(usize, usize, [usize; 3]); 4] = [
     (1, EVERY, [EVERY, 0, 0]),
     (1, EVERY - 1, [EVERY - 1, 1, 0]),
-    (2, EVERY / 4, [EVERY / 4, EVERY / 4, EVERY / 2]),
+    (2, EVERY / 3, [EVERY / 3; 3]),
     (1, 0, [0, EVERY, 0]),
 ];
 
@@ -131,7 +170,7 @@ fn a_prompt_gives_the_same_logits_in_any_passes_and_places() {
     for gpus in several_of_each_architecture::<2>() {
         let mut alone = None;
         for (cards, room, lie) in LIES {
-            let model = among(&gguf, &gpus[..cards], room, 0);
+            let model = among(&gguf, &gpus[..cards], true, room, 0);
             assert_eq!(counts(&model, cards + 1), lie[..=cards]);
             let what = format!("{lie:?} experts in the places");
             let singles = each(&model, &tokens, &[1; TOKENS]);
@@ -156,7 +195,7 @@ fn a_token_gets_the_same_logits_wherever_its_experts_lie() {
         let mut alone = None;
         for (cards, room, lie) in LIES {
             for count in [1, FEW] {
-                let model = among(&gguf, &gpus[..cards], room, 0);
+                let model = among(&gguf, &gpus[..cards], true, room, 0);
                 let mut got = each(&model, &tokens[..count], &[count]);
                 got.truncate(VOCAB);
                 let want = alone.get_or_insert_with(|| got.clone());
@@ -195,10 +234,10 @@ fn a_prompt_is_read_in_passes_that_fit_the_room() {
     let gguf = tiny(FLOATS, "score");
     let tokens = text(TOKENS);
     for gpu in own_of_each_architecture() {
-        let mut model = among(&gguf, slice::from_ref(&gpu), EVERY, 0);
+        let mut model = among(&gguf, slice::from_ref(&gpu), true, EVERY, 0);
         let want = model.forward(&tokens, &mut model.sequence()).unwrap();
         let pass = model.lengths().pass_bytes(25).0 - SLACK.0;
-        model.room = Bytes(pass + model.config.row_bytes(false).0 * 30);
+        model.room = Bytes(pass + model.config.row_bytes(true).0 * 30);
         let first = model.lengths().longest(0, TOKENS);
         assert!((20..TOKENS).contains(&first), "{first} tokens");
         let got = model.forward(&tokens, &mut model.sequence()).unwrap();
@@ -207,14 +246,19 @@ fn a_prompt_is_read_in_passes_that_fit_the_room() {
     }
 }
 
-/// A sequence that went back to a mark, and one saved and restored, read on as one that read only
-/// the tokens up to there.
+/// A sequence that went back to a mark, and one saved and restored, read on and draft as one that read
+/// only the tokens up to there.
 #[test]
 fn a_sequence_goes_on_from_a_mark_or_a_copy_as_one_that_read_the_same_tokens() {
     on_each(|model| {
         let tokens = text(TOKENS);
         let (before, after) = tokens.split_at(21);
-        let rest = |sequence: &mut Sequence| bits(&read(model, sequence, after, &[12, 1, 6]));
+        let rest = |sequence: &mut Sequence| {
+            let logits = read(model, sequence, after, &[12, 1, 6]);
+            let drafts = drafts_after(model, sequence, tokens[0]);
+            let drafts = drafts.iter().map(|d| (d.token, d.chance.to_bits()));
+            (bits(&logits), drafts.collect::<Vec<_>>())
+        };
         let new = || {
             let mut sequence = model.sequence();
             read(model, &mut sequence, before, &[18, 3]);

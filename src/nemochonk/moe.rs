@@ -1,5 +1,6 @@
 //! Mistral 5's experts: routed ones that run rows of a narrower width of their own, made of the
-//! streams as they were before the layer's mixer, and a shared one that runs the streams after it.
+//! streams as they were before the layer's mixer, and a shared one that runs the streams after it. In
+//! Flash's next-token layer both read the row after the mixer.
 
 use super::streams::Read;
 use crate::experts::places::Held;
@@ -14,8 +15,8 @@ pub const FEW: usize = experts::STEP_TOKENS;
 
 /// The experts of one layer.
 pub struct Moe<'a> {
-    /// How the routed experts read the streams.
-    pub(super) read: Read,
+    /// How the routed experts read the streams before the mixer, where they have a read of their own.
+    pub(super) read: Option<Read>,
     /// To the width of the routed experts.
     pub(super) down: Weights<'a>,
     pub(super) routed: experts::Moe<'a>,
@@ -104,7 +105,7 @@ impl<'a> Moe<'a> {
         let norm = Norm {
             weight: &self.norm,
             width,
-            eps: self.read.eps,
+            eps: self.read_shared.eps,
             squares: Squares::Floats,
         };
         let int8 = self.up.takes_int8(gpu, sums.len() / width);

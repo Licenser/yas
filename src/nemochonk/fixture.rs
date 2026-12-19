@@ -7,6 +7,7 @@ use crate::experts::places::{Places, Settings};
 use crate::gguf::fixture::{Drawing, model};
 use crate::gguf::{GgmlType, Gguf, Value};
 use crate::gpu::{Bytes, MATRIX_ALIGN, Own};
+use crate::rows::Biased;
 
 /// What a made model's matrices are stored as.
 #[derive(Clone, Copy, Debug)]
@@ -39,23 +40,24 @@ pub const VOCAB: usize = 512;
 pub const EXPERTS: usize = 10;
 
 /// The settings of the made model: a dense layer, two blocks that end in experts, one after an
-/// attention layer and one after a delta net and a bare layer, and a dense layer. The bias of its
-/// routers goes to the `space` named.
+/// attention layer and one after a delta net and a bare layer, a dense layer, and the next-token
+/// layer. The bias of its routers goes to the `space` named.
 fn metadata(space: &str) -> Vec<(String, Value)> {
-    let each = |values: [u32; 5]| Value::Array(values.map(Value::U32).to_vec());
+    let each = |values: [u32; 6]| Value::Array(values.map(Value::U32).to_vec());
     let mut pairs = vec![(
         "general.architecture".into(),
         Value::String(ARCHITECTURE.into()),
     )];
     let settings = [
-        ("block_count", Value::U32(5)),
+        ("block_count", Value::U32(6)),
+        ("nextn_predict_layers", Value::U32(1)),
         ("context_length", Value::U32(8192)),
         ("embedding_length", Value::U32(512)),
         ("vocab_size", Value::U32(u32::try_from(VOCAB).unwrap())),
-        ("feed_forward_length", each([768, 0, 0, 0, 1024])),
-        ("expert_feed_forward_length", each([0, 512, 0, 512, 0])),
+        ("feed_forward_length", each([768, 0, 0, 0, 1024, 0])),
+        ("expert_feed_forward_length", each([0, 512, 0, 512, 0, 512])),
         ("attention.head_count", Value::U32(4)),
-        ("attention.head_count_kv", each([0, 1, 0, 0, 0])),
+        ("attention.head_count_kv", each([0, 1, 0, 0, 0, 1])),
         ("attention.key_length", Value::U32(256)),
         ("attention.value_length", Value::U32(256)),
         ("attention.layer_norm_rms_epsilon", Value::F32(1e-5)),
@@ -85,7 +87,8 @@ fn metadata(space: &str) -> Vec<(String, Value)> {
 }
 
 /// The made model with matrices of `kinds`, the bias of its routers in the `space` named, the same
-/// every time.
+/// every time; with the bias on the logits its next-token layer has one norm before its experts, as
+/// Flash's has.
 pub fn tiny(kinds: Kinds, space: &str) -> Gguf {
     let metadata = metadata(space);
     let config = Config::from_metadata(&metadata.iter().cloned().collect()).unwrap();
@@ -111,8 +114,26 @@ pub fn tiny(kinds: Kinds, space: &str) -> Gguf {
                 draw.matrix(&name("ffn_up"), kinds.dense, [dim, hidden]);
                 draw.matrix(&name("ffn_down"), kinds.dense, [hidden, dim]);
             }
-            Feed::Experts => experts(&mut draw, &config, kinds, l),
+            Feed::Experts => {
+                draw.floats(&name("hc_moe_read"), &[config.streams], -0.5..1.0);
+                draw.floats(&name("ffn_pre_exp_norm"), &[dim], 0.5..1.5);
+                experts(&mut draw, &config, kinds, l);
+            }
         }
+    }
+    let l = config.layers.len();
+    attention(&mut draw, &config, kinds, l);
+    experts(&mut draw, &config, kinds, l);
+    let name = |part: &str| format!("blk.{l}.{part}.weight");
+    draw.matrix(&name("nextn.eh_proj"), kinds.dense, [2 * dim, dim]);
+    let own = (config.moe.biased == Biased::Score).then_some("ffn_pre_exp_norm");
+    let norms = ["nextn.enorm", "nextn.hnorm", "nextn.shared_head_norm"];
+    for part in norms
+        .into_iter()
+        .chain(["attn_norm", "ffn_norm"])
+        .chain(own)
+    {
+        draw.floats(&name(part), &[dim], 0.5..1.5);
     }
     model(&metadata, &draw.tensors)
 }
@@ -182,8 +203,6 @@ fn experts(draw: &mut Drawing, config: &Config, kinds: Kinds, l: usize) {
     let name = |part: &str| format!("blk.{l}.{part}");
     let (dim, m) = (config.dim, &config.moe);
     let [up, down] = kinds.experts;
-    draw.floats(&name("hc_moe_read.weight"), &[config.streams], -0.5..1.0);
-    draw.floats(&name("ffn_pre_exp_norm.weight"), &[dim], 0.5..1.5);
     draw.floats(&name("ffn_routed_norm.weight"), &[m.latent], 0.5..1.5);
     draw.floats(&name("exp_probs_b.bias"), &[m.experts], -0.1..0.1);
     let shape = [dim, m.experts];
@@ -209,9 +228,15 @@ fn experts(draw: &mut Drawing, config: &Config, kinds: Kinds, l: usize) {
     }
 }
 
-/// The model in `gguf` among `gpus`, each with room for `experts` of its routed experts beside the page
-/// tables of the others, `ram` of them in memory too.
-pub fn among<'a>(gguf: &'a Gguf, gpus: &'a [Own], experts: usize, ram: usize) -> Model<'a> {
+/// The model in `gguf`, with its next-token layer where it `drafts`, among `gpus`, each with room for
+/// `experts` of its routed experts beside the page tables of the others, `ram` of them in memory too.
+pub fn among<'a>(
+    gguf: &'a Gguf,
+    gpus: &'a [Own],
+    drafts: bool,
+    experts: usize,
+    ram: usize,
+) -> Model<'a> {
     let config = Config::from_metadata(gguf.metadata()).unwrap();
     let matrices = gguf.tensors().filter(|(name, _)| name.contains("_exps."));
     let sizes = matrices.map(|(_, tensor)| tensor.bytes.len() / config.moe.experts);
@@ -222,5 +247,5 @@ pub fn among<'a>(gguf: &'a Gguf, gpus: &'a [Own], experts: usize, ram: usize) ->
         ..Settings::default()
     };
     let places = Places::new(gpus.iter().map(|own| &**own), settings).unwrap();
-    Model::load_among(gguf, config, places).unwrap()
+    Model::load_among(gguf, config, drafts, places).unwrap()
 }

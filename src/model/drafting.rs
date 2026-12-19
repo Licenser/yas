@@ -5,19 +5,21 @@ use crate::deepseek41::model::draft::Drafter;
 use crate::drafting::{self, DraftCounts, DraftTook};
 use crate::gpu::{Bytes, GpuError};
 use crate::payoff::{Chooser, Phase};
-use crate::qwen4::draft::NextToken;
 use crate::tokens::{Position, TokenCount, TokenId};
+use crate::{nemochonk, qwen4};
 
 /// A conversation's decoding with the drafts of what drafts for its model.
 pub enum Drafting<'d, 'a> {
     DeepSeek(drafting::Drafting<&'d Drafter<'a>>),
-    Qwen4(drafting::Drafting<NextToken>),
+    Qwen4(drafting::Drafting<qwen4::draft::NextToken>),
+    NemoChonk(drafting::Drafting<nemochonk::draft::NextToken>),
 }
 
 /// A drafting in host memory.
 pub enum SavedDrafting<'d, 'a> {
     DeepSeek(drafting::SavedDrafting<&'d Drafter<'a>>),
-    Qwen4(drafting::SavedDrafting<NextToken>),
+    Qwen4(drafting::SavedDrafting<qwen4::draft::NextToken>),
+    NemoChonk(drafting::SavedDrafting<nemochonk::draft::NextToken>),
 }
 
 /// Does the same with the drafting of either model.
@@ -26,6 +28,7 @@ macro_rules! of {
         match $drafting {
             Self::DeepSeek($it) => $does,
             Self::Qwen4($it) => $does,
+            Self::NemoChonk($it) => $does,
         }
     };
 }
@@ -36,6 +39,9 @@ macro_rules! beside {
         match ($drafting, $model, $sequence) {
             (Self::DeepSeek($it), Model::DeepSeek($model), Sequence::DeepSeek($sequence)) => $does,
             (Self::Qwen4($it), Model::Qwen4($model), Sequence::Qwen4($sequence)) => $does,
+            (Self::NemoChonk($it), Model::NemoChonk($model), Sequence::NemoChonk($sequence)) => {
+                $does
+            }
             _ => panic!("a drafting of another model"),
         }
     };
@@ -55,9 +61,14 @@ impl<'d, 'a> Drafting<'d, 'a> {
             Model::DeepSeek(_) => {
                 drafter.map(|it| Self::DeepSeek(drafting::Drafting::new(it, chooser, context)))
             }
-            Model::Qwen4(model) => (model.drafts())
-                .then(|| Self::Qwen4(drafting::Drafting::new(NextToken, chooser, context))),
-            Model::NemoChonk(_) => None,
+            Model::Qwen4(model) => model.drafts().then(|| {
+                let own = qwen4::draft::NextToken;
+                Self::Qwen4(drafting::Drafting::new(own, chooser, context))
+            }),
+            Model::NemoChonk(model) => model.drafts().then(|| {
+                let own = nemochonk::draft::NextToken;
+                Self::NemoChonk(drafting::Drafting::new(own, chooser, context))
+            }),
         }
     }
 }
@@ -69,6 +80,7 @@ impl Drafting<'_, '_> {
         match self {
             Self::DeepSeek(drafting) => Self::DeepSeek(drafting.fresh()),
             Self::Qwen4(drafting) => Self::Qwen4(drafting.fresh()),
+            Self::NemoChonk(drafting) => Self::NemoChonk(drafting.fresh()),
         }
     }
 
@@ -163,6 +175,7 @@ impl<'d, 'a> Drafting<'d, 'a> {
         match self {
             Self::DeepSeek(drafting) => drafting.save().map(SavedDrafting::DeepSeek),
             Self::Qwen4(drafting) => drafting.save().map(SavedDrafting::Qwen4),
+            Self::NemoChonk(drafting) => drafting.save().map(SavedDrafting::NemoChonk),
         }
     }
 }
@@ -183,6 +196,7 @@ impl<'d, 'a> SavedDrafting<'d, 'a> {
         match self {
             Self::DeepSeek(saved) => saved.restore().map(Drafting::DeepSeek),
             Self::Qwen4(saved) => saved.restore().map(Drafting::Qwen4),
+            Self::NemoChonk(saved) => saved.restore().map(Drafting::NemoChonk),
         }
     }
 }

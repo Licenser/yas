@@ -4,8 +4,10 @@
 mod tests;
 
 use super::config::{Config, Feed, Mixer};
+use super::moe::FEW;
+use crate::drafting::next_token::KEPT;
 use crate::experts;
-use crate::gpu::{Bytes, int8_row_bytes};
+use crate::gpu::{Bytes, int8_row_bytes, product_bytes};
 use crate::pass::length::Lengths;
 use crate::sequence::MARKS;
 use half::f16;
@@ -16,12 +18,14 @@ pub(super) const PASS: usize = 2048;
 /// The context a GPU without room for every expert keeps room for.
 const LEAST_CONTEXT: usize = 32_768;
 
-/// How long passes are on a GPU that runs the model `config` describes.
+/// How long passes are on a GPU that runs the model `config` describes, with its next-token layer
+/// where `next`.
 pub(super) fn lengths(
     config: &Config,
+    next: bool,
 ) -> Lengths<impl Fn(usize) -> Bytes, impl Fn(usize) -> Bytes> {
-    let (token, states) = (token_bytes(config), state_bytes(config));
-    let row = config.row_bytes(false).0;
+    let (token, states) = (token_bytes(config, next), state_bytes(config, next));
+    let row = config.row_bytes(next).0;
     Lengths::new(
         PASS,
         LEAST_CONTEXT.min(config.context),
@@ -31,8 +35,9 @@ pub(super) fn lengths(
 }
 
 /// GPU memory a token of a pass takes: its streams, the rows its routed experts run, and what the
-/// widest part of a layer holds beside them.
-pub(super) fn token_bytes(config: &Config) -> usize {
+/// widest part of a layer holds beside them; with the `next`-token layer also the trunk's row twice,
+/// and the layer's own or, where it takes more, the product that makes it.
+pub(super) fn token_bytes(config: &Config, next: bool) -> usize {
     let floats = |count: usize| count * size_of::<f32>();
     // Rows with their int8 rows, as reads and norms write them.
     let both = |count: usize| floats(count) + int8_row_bytes(count);
@@ -52,12 +57,25 @@ pub(super) fn token_bytes(config: &Config) -> usize {
     let routed =
         experts::token_bytes(m.latent, m.hidden, m.used) + both(2 * m.latent) + floats(dim);
     let experts = network(m.hidden).max(floats(dim) + routed);
-    let parts = dense.chain([mixer, experts]);
-    floats(config.streams * dim) + both(m.latent) + parts.max().unwrap_or(0)
+    let streams = floats(config.streams * dim);
+    let trunk = both(m.latent) + dense.chain([mixer, experts]).max().unwrap_or(0);
+    if !next {
+        return streams + trunk;
+    }
+    let pair = floats(dim) + both(2 * dim) + product_bytes(dim, 2 * dim);
+    let layer = floats(dim) + both(m.latent) + mixer.max(experts);
+    streams + trunk.max(floats(2 * dim) + layer.max(pair))
 }
 
-/// GPU memory of the states a sequence carries and its marks keep.
-pub(super) fn state_bytes(config: &Config) -> usize {
+/// GPU memory of the states a sequence carries and its marks keep, and with the `next`-token layer
+/// the trunk's rows it reads later and the steps of a pass that can be taken back inside.
+pub(super) fn state_bytes(config: &Config, next: bool) -> usize {
     let nets = config.layers.iter().filter(|l| l.mixer == Mixer::Delta);
-    (1 + MARKS) * nets.count() * config.delta.state_bytes()
+    let nets = nets.count();
+    let states = nets * config.delta.state_bytes();
+    if !next {
+        return (1 + MARKS) * states;
+    }
+    let rows = KEPT * config.dim * size_of::<f32>();
+    (1 + MARKS) * (states + rows) + nets * config.delta.steps_bytes(FEW)
 }

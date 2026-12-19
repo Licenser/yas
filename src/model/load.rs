@@ -173,10 +173,14 @@ impl Architecture {
     /// The architecture, its next-token layer that of the file `drafter` where the model has none.
     fn drafted_by(self, drafter: &Gguf) -> Result<Self, LoadError> {
         match self {
-            Self::Qwen4(config) if config.next.is_none() => config
-                .with_next_of(drafter.metadata())
-                .map(Self::Qwen4)
-                .map_err(|err| LoadError::weights("drafter", drafter, err)),
+            Self::Qwen4(config) if config.next.is_none() => {
+                (config.with_next_of(drafter.metadata()).map(Self::Qwen4))
+                    .map_err(|err| LoadError::weights("drafter", drafter, err))
+            }
+            Self::NemoChonk(config) if !config.next => {
+                (config.with_next_of(drafter.metadata()).map(Self::NemoChonk))
+                    .map_err(|err| LoadError::weights("drafter", drafter, err))
+            }
             other => Ok(other),
         }
     }
@@ -189,6 +193,15 @@ impl Architecture {
                 Self::Qwen4(config)
             }
             Self::DeepSeek(_) | Self::NemoChonk(_) => self,
+        }
+    }
+
+    /// The number of the next-token layer, where the model can have one: that after its own.
+    fn next_layer(&self) -> Option<usize> {
+        match self {
+            Self::DeepSeek(_) => None,
+            Self::Qwen4(config) => Some(config.layers.len()),
+            Self::NemoChonk(config) => Some(config.layers.len()),
         }
     }
 
@@ -206,53 +219,32 @@ impl Architecture {
                     cache_precision: Answer::Cannot("the model rounds its own keys to 4 bits"),
                 }
             }
-            Self::Qwen4(config) => {
-                let next = match config.next {
-                    Some(_) => Answer::Acts,
-                    None => Answer::Cannot("the model has no next-token layer to draft with"),
-                };
-                Answers {
-                    drafter: next,
-                    draft_card: Answer::Cannot("the next-token layer runs on the model's GPU"),
-                    own_drafts: next,
-                    cache_precision: Answer::Acts,
-                }
-            }
-            Self::NemoChonk(_) => {
-                let none = Answer::Cannot("yas runs the model without drafts");
-                Answers {
-                    drafter: none,
-                    draft_card: none,
-                    own_drafts: none,
-                    cache_precision: Answer::Cannot("yas keeps the model's keys and values in f16"),
-                }
-            }
+            Self::Qwen4(config) => drafting_itself(config.next.is_some(), Answer::Acts),
+            Self::NemoChonk(config) => drafting_itself(
+                config.next,
+                Answer::Cannot("yas keeps the model's keys and values in f16"),
+            ),
         })
     }
 
     /// The network that drafts from the file at `path`, opened as `drafter`: beside the model, or
     /// put into the model's own file `gguf` where it is a part of the model.
     fn join(&self, gguf: &mut Gguf, path: &Path, drafter: Gguf) -> Result<Option<Gguf>, LoadError> {
-        match self {
-            Self::DeepSeek(_) | Self::NemoChonk(_) => Ok(Some(drafter)),
-            Self::Qwen4(config) => {
-                let layer = format!("blk.{}.", config.layers.len());
-                (gguf.replace(path, &layer)).map_err(LoadError::DrafterFile)?;
-                tracing::info!("drafting with the next-token layer of {}", path.display());
-                Ok(None)
-            }
-        }
+        let Some(layer) = self.next_layer() else {
+            return Ok(Some(drafter));
+        };
+        (gguf.replace(path, &format!("blk.{layer}."))).map_err(LoadError::DrafterFile)?;
+        tracing::info!("drafting with the next-token layer of {}", path.display());
+        Ok(None)
     }
 
     /// Rounds the experts of the network that drafts: those of `drafter`, or of the model's own
     /// next-token layer in `gguf`.
     fn round_drafter(&self, gguf: &mut Gguf, drafter: Option<&mut Gguf>) -> Result<(), LoadError> {
-        let saved = match (self, drafter) {
-            (_, Some(drafter)) => drafter.round_experts(""),
-            (Self::Qwen4(config), None) => {
-                gguf.round_experts(&format!("blk.{}.", config.layers.len()))
-            }
-            (Self::DeepSeek(_) | Self::NemoChonk(_), None) => Ok(None),
+        let saved = match (drafter, self.next_layer()) {
+            (Some(drafter), _) => drafter.round_experts(""),
+            (None, Some(layer)) => gguf.round_experts(&format!("blk.{layer}.")),
+            (None, None) => Ok(None),
         };
         if let Some(Saved { before, after }) = saved.map_err(LoadError::DrafterFile)? {
             tracing::info!(
@@ -285,7 +277,7 @@ impl Architecture {
             },
             Self::NemoChonk(config) => Routed {
                 layers: config.routed_layers(),
-                beside: None,
+                beside: Some(usize::from(config.next)),
                 experts: config.moe.experts,
             },
         })
@@ -340,11 +332,28 @@ impl Architecture {
                 Ok((Model::Qwen4(Box::new(model)), None))
             }
             Self::NemoChonk(config) => {
-                let model = nemochonk::model::Model::load_among(gguf, config.clone(), places)
+                let (config, own) = (config.clone(), drafting.own);
+                let model = nemochonk::model::Model::load_among(gguf, config, own, places)
                     .map_err(|err| LoadError::weights("model", gguf, err))?;
                 Ok((Model::NemoChonk(Box::new(model)), None))
             }
         }
+    }
+}
+
+/// What a model can do that drafts with its own next-token layer, where it `has` one, and answers so to
+/// a `cache_precision`.
+fn drafting_itself(has: bool, cache_precision: Answer) -> Answers {
+    let next = if has {
+        Answer::Acts
+    } else {
+        Answer::Cannot("the model has no next-token layer to draft with")
+    };
+    Answers {
+        drafter: next,
+        draft_card: Answer::Cannot("the next-token layer runs on the model's GPU"),
+        own_drafts: next,
+        cache_precision,
     }
 }
 

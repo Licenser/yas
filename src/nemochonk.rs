@@ -4,6 +4,7 @@
 
 mod attention;
 pub mod config;
+pub mod draft;
 #[cfg(test)]
 pub(crate) mod fixture;
 mod layers;

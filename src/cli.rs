@@ -85,8 +85,8 @@ pub struct ModelOptions {
     #[arg(long = "gpu", env = "YAS_GPUS", value_delimiter = ',')]
     gpus: Vec<Ordinal>,
 
-    /// A drafter's GGUF file, whose drafts of the tokens to come the model reads ahead; for Qwen4
-    /// one with its next-token layer, read in place of the model's own.
+    /// A drafter's GGUF file, whose drafts of the tokens to come the model reads ahead; for Qwen4 and
+    /// Mistral 5 one with the model's next-token layer, read in place of the model's own.
     #[arg(long, env = "YAS_DRAFTER", group = "drafting")]
     drafter: Option<PathBuf>,
 
@@ -102,7 +102,7 @@ pub struct ModelOptions {
     #[arg(long, env = "YAS_DRAFT_CARD", requires = "drafter")]
     draft_card: Option<Ordinal>,
 
-    /// Drafts with the model's own next-token layer (Qwen4), which takes room on the GPU.
+    /// Drafts with the model's own next-token layer (Qwen4, Mistral 5), which takes room on the GPU.
     #[arg(
         long,
         env = "YAS_OWN_DRAFTS",
