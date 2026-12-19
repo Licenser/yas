@@ -45,6 +45,29 @@ extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
     }
 }
 
+// Block (row, part): moves the row of `x`, `n` floats, to a mean of zero, scales it to a variance of one, then by its
+// `n` floats of `weight`, and adds those of `bias`, into `out`; the int8 rows and the parts are as in norm_rows.
+extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
+    layer_norm_rows(const float* x, float* out, const float* weight, const float* bias, int n, float eps,
+                    uint8_t* rows) {
+    const size_t row = blockIdx.x;
+    const float* from = x + row * n;
+    float sum = 0.0f;
+    for (int j = threadIdx.x; j < n; j += blockDim.x) {
+        sum += from[j];
+    }
+    const float mean = block_sum(sum) / n;
+    const float variance = norm_squares_of<float>(n, [&](int j) { return from[j] - mean; }) / n;
+    const float factor = rsqrtf(variance + eps);
+    for (int j = blockIdx.y * blockDim.x + threadIdx.x; j < n; j += gridDim.y * blockDim.x) {
+        const float value = (from[j] - mean) * factor * weight[j] + bias[j];
+        out[row * n + j] = value;
+        if (rows != nullptr) {
+            round_group(value, rows + row * int8_row_bytes(n), n, j / 32, threadIdx.x % 32);
+        }
+    }
+}
+
 // Copies the `count` rows of `from` that `rows` names, `width` words of 4 bytes each, into `to` in
 // the list's order. A thread a word.
 extern "C" __global__ void gather_rows(const uint32_t* from, const unsigned* rows, uint32_t* to, int count,

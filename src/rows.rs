@@ -100,6 +100,15 @@ impl<'w> Norm<'w> {
     }
 }
 
+/// A layer norm: rows are moved to a mean of zero and scaled to a variance of one, then scaled by
+/// a weight and moved by a bias, both as wide as a row.
+#[derive(Clone, Copy, Debug)]
+pub struct LayerNorm<'w> {
+    pub weight: &'w Slice<f32>,
+    pub bias: &'w Slice<f32>,
+    pub eps: f32,
+}
+
 /// A row's likeliest token and its chance: its share of the softmax over the row.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Likeliest {
@@ -227,15 +236,83 @@ impl<'g> RowKernels<'g> {
             let bytes = rounded.then(|| gpu.unwritten::<u8>(len / cols * int8_row_bytes(cols)));
             (gpu.unwritten::<f32>(len)?, bytes.transpose()?)
         };
-        // A block sums a whole row whatever its part: parts pay while the GPU has blocks idle.
-        let idle = gpu.multiprocessors() as usize / (len / norm.width).max(1);
-        let parts = idle.clamp(1, norm.width.div_ceil(THREADS as usize));
+        let parts = self.parts(len / norm.width, norm.width);
         let queue = x.queue();
         let (from, read) = x.device_ptr(&queue);
         let (to, written) = floats.device_ptr_mut(&queue);
         self.queue_norm(from, to, len, parts, norm, rounded.as_mut())?;
         drop((read, written));
         Ok(TokenFloats::new(floats, rounded))
+    }
+
+    /// The blocks that share each of `rows` rows of `width` floats while a norm writes it.
+    fn parts(&self, rows: usize, width: usize) -> usize {
+        // A block sums a whole row whatever its part: parts pay while the GPU has blocks idle.
+        let idle = self.gpu.multiprocessors() as usize / rows.max(1);
+        idle.clamp(1, width.div_ceil(THREADS as usize))
+    }
+
+    /// The rows of `x`, normed by `norm`, where `rounded` with an int8 row for each.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `x` is not whole rows, or rows to round are not whole int8 groups.
+    pub fn layer_normed_rows(
+        &self,
+        x: &Slice<f32>,
+        norm: &LayerNorm,
+        rounded: bool,
+    ) -> Result<TokenFloats, GpuError> {
+        let (gpu, len, n) = (self.gpu, x.len(), norm.weight.len());
+        assert!(!rounded || n.is_multiple_of(INT8_GROUP), "whole groups");
+        // SAFETY: layer_norm_rows writes every value of the rows and every byte of the int8 rows.
+        let (mut floats, mut rounded) = unsafe {
+            let bytes = rounded.then(|| gpu.unwritten::<u8>(len / n * int8_row_bytes(n)));
+            (gpu.unwritten::<f32>(len)?, bytes.transpose()?)
+        };
+        self.layer_norm(x, norm, &mut floats.slice_mut(..), rounded.as_mut())?;
+        Ok(TokenFloats::new(floats, rounded))
+    }
+
+    /// The rows of `x`, normed by `norm`, into `to`, with an int8 row for each into `rounded` when
+    /// given.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `x` is not whole rows, or `to` holds not as many.
+    pub fn layer_norm(
+        &self,
+        x: &Slice<f32>,
+        norm: &LayerNorm,
+        to: &mut ViewMut<f32>,
+        rounded: Option<&mut Buffer<u8>>,
+    ) -> Result<(), GpuError> {
+        let (len, n) = (x.len(), norm.weight.len());
+        assert_eq!(norm.bias.len(), n, "a bias for each float of a row");
+        assert!(len.is_multiple_of(n) && to.len() == len, "whole rows");
+        let config = blocks((len / n, self.parts(len / n, n)));
+        let (n, null) = (int(n), 0_u64);
+        let mut launch = self.gpu.launcher(&self.functions.layer_norm_rows);
+        launch.arg(x).arg(to).arg(norm.weight).arg(norm.bias);
+        launch.arg(&n).arg(&norm.eps);
+        match rounded {
+            Some(rounded) => launch.arg(rounded),
+            None => launch.arg(&null),
+        };
+        self.gpu.timed(c"layer_norm_rows", 0, || {
+            // SAFETY: a block reads its row of `x`, the weight and the bias, and writes its part of
+            // the row in `to` and of the int8 row when given.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })
     }
 
     /// Launches `norm_rows` over the `len` floats at `from` into those at `to`, the same or others,

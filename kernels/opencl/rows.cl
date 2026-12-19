@@ -64,6 +64,33 @@ KERNEL void norm_rows(ulong x, ulong out, __global const float* weight, int n, i
     }
 }
 
+// Block (row, part): moves the row of `x`, `n` floats, to a mean of zero, scales it to a variance of one, then by
+// its `n` floats of `weight`, and adds those of `bias`, into `out`; the int8 rows and the parts are as in norm_rows.
+KERNEL void layer_norm_rows(__global const float* x, __global float* out, __global const float* weight,
+                            __global const float* bias, int n, float eps, __global uchar* rows) {
+    __local float partial[32];
+    const size_t row = blockIdx_x;
+    __global const float* from = x + row * n;
+    float sum = 0.0f;
+    for (int j = threadIdx_x; j < n; j += blockDim_x) {
+        sum += from[j];
+    }
+    const float mean = block_sum(sum, partial) / n;
+    float squares = 0.0f;
+    for (int j = threadIdx_x; j < n; j += blockDim_x) {
+        const float value = from[j] - mean;
+        squares = fma(value, value, squares);
+    }
+    const float factor = rsqrt(block_sum(squares, partial) / n + eps);
+    for (int j = blockIdx_y * blockDim_x + threadIdx_x; j < n; j += gridDim_y * blockDim_x) {
+        const float value = (from[j] - mean) * factor * weight[j] + bias[j];
+        out[row * n + j] = value;
+        if (rows != 0) {
+            round_group(value, rows + row * int8_row_bytes(n), n, j / 32, threadIdx_x % 32);
+        }
+    }
+}
+
 // Copies the `count` rows of `from` that `rows` names, `width` words of 4 bytes each, into `to` in
 // the list's order. A thread a word.
 KERNEL void gather_rows(__global const uint* from, __global const uint* rows, __global uint* to, int count,

@@ -146,6 +146,7 @@ group! {
     /// The kernels of `kernels/rows.cuh`.
     Rows in rows {
         norm_rows,
+        layer_norm_rows,
         gather_rows,
         repeat_rows,
         scatter_add_rows,

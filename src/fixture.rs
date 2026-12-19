@@ -41,6 +41,27 @@ pub fn norm(x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
     x.iter().zip(weight).map(|(v, w)| v * scale * w).collect()
 }
 
+/// `x` moved to a mean of zero and scaled to a variance of one, then scaled by `weight` and moved by
+/// `bias`.
+pub fn layer_norm(x: &[f32], weight: &[f32], bias: &[f32], eps: f32) -> Vec<f32> {
+    #[allow(clippy::cast_precision_loss)]
+    let n = x.len() as f64;
+    let mean = x.iter().map(|&v| f64::from(v)).sum::<f64>() / n;
+    let variance = x
+        .iter()
+        .map(|&v| (f64::from(v) - mean).powi(2))
+        .sum::<f64>()
+        / n;
+    let scale = 1.0 / (variance + f64::from(eps)).sqrt();
+    (x.iter().zip(weight).zip(bias))
+        .map(|((&v, &w), &b)| {
+            #[allow(clippy::cast_possible_truncation)]
+            let normed = ((f64::from(v) - mean) * scale) as f32;
+            normed * w + b
+        })
+        .collect()
+}
+
 /// `values` rounded to f16.
 pub fn halves(values: &[f32]) -> Vec<f16> {
     values.iter().copied().map(f16::from_f32).collect()

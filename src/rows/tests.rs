@@ -1,6 +1,6 @@
-use super::{Biased, Match, Ngrams, Norm, RowKernels, Score, Squares};
+use super::{Biased, LayerNorm, Match, Ngrams, Norm, RowKernels, Score, Squares};
 use crate::experts::activation::Activation;
-use crate::fixture::assert_close;
+use crate::fixture::{assert_close, layer_norm};
 use crate::gpu::{Architecture, architecture, each_architecture, in_turn, int8_row_bytes};
 use crate::ops::{rms_norm, sigmoid};
 use crate::sampler::greedy;
@@ -112,6 +112,39 @@ proptest! {
                 let after = gpu.rounded_to_int8(new.floats(), groups * n).unwrap();
                 prop_assert_eq!(gpu.download(rounded).unwrap(), gpu.download(&after).unwrap());
             }
+        }
+    }
+
+    /// Rows move to a mean of zero and a variance of one before the weight and the bias, however far
+    /// from zero they lie, to the same bits among any number of rows; with them come the int8 rows
+    /// their products read.
+    #[test]
+    fn layer_normed_rows_match_the_host(
+        architecture in architecture(),
+        (n, x, weight, bias) in (select(vec![1_usize, 7, 128, 300, 3072]), 1_usize..4)
+            .prop_flat_map(|(n, rows)| (
+                Just(n),
+                vec(-3.0_f32..3.0, rows * n),
+                vec(-2.0_f32..2.0, n),
+                vec(-1.0_f32..1.0, n),
+            )),
+        away in select(vec![0.0_f32, 5.0]),
+    ) {
+        let kernels = kernels_of(architecture);
+        let gpu = kernels.gpu;
+        let x: Vec<f32> = x.iter().map(|v| v + away).collect();
+        let want: Vec<f32> = x.chunks_exact(n).flat_map(|row| layer_norm(row, &weight, &bias, 1e-6)).collect();
+        let [on_gpu, many] = [x.clone(), x.repeat(64)].map(|x| gpu.upload(&x).unwrap());
+        let [weight, bias] = [&weight, &bias].map(|x| gpu.upload(x).unwrap());
+        let norm = LayerNorm { weight: &weight, bias: &bias, eps: 1e-6 };
+        let new = kernels.layer_normed_rows(&on_gpu, &norm, n % 32 == 0).unwrap();
+        let got = gpu.download(new.floats()).unwrap();
+        assert_close(&got, &want, 1e-4, "layer norm");
+        let among = kernels.layer_normed_rows(&many, &norm, false).unwrap().into_floats();
+        prop_assert_eq!(bits(&got), bits(&gpu.download(&among).unwrap()[..x.len()]));
+        if let Some(rounded) = &new.rounded {
+            let after = gpu.rounded_to_int8(new.floats(), n).unwrap();
+            prop_assert_eq!(gpu.download(rounded).unwrap(), gpu.download(&after).unwrap());
         }
     }
 
