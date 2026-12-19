@@ -120,16 +120,13 @@ fn memory_is_given_in_units() {
     let ram = |args: &[&str]| asked(args).unwrap().expert_ram;
     assert_eq!(ram(&["yas"]), None);
     assert_eq!(ram(&["yas", "--expert-ram", "32"]), Some(Bytes::gib(32)));
-    let weights = |args: &[&str]| asked(args).unwrap().memory_limit;
-    assert_eq!(weights(&["yas"]), None);
-    assert_eq!(
-        weights(&["yas", "--memory-limit", "140"]),
-        Some(Bytes::gib(140))
-    );
+    let free = |args: &[&str]| asked(args).unwrap().free_memory;
+    assert_eq!(free(&["yas"]), None);
+    assert_eq!(free(&["yas", "--free-memory", "5"]), Some(Bytes::gib(5)));
     for (option, most) in [
         ("--cache-ram", usize::MAX >> 20),
         ("--expert-ram", usize::MAX >> 30),
-        ("--memory-limit", usize::MAX >> 30),
+        ("--free-memory", usize::MAX >> 30),
     ] {
         assert!(saved(&["yas", option, &most.to_string()]).is_ok());
         let error = saved(&["yas", option, &(most + 1).to_string()]).unwrap_err();

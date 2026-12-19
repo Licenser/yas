@@ -768,6 +768,22 @@ fn smaller_experts_from_disk_leave_larger_ones_their_places() {
     }
 }
 
+/// Experts that memory needs places for lie there even where it is to hold none, and run.
+#[test]
+fn the_few_places_experts_need_are_taken_all_the_same() {
+    let file = layer(950);
+    let x = tokens(40, &mut StdRng::seed_from_u64(20));
+    let settings = |most| Settings {
+        most,
+        ..Settings::default()
+    };
+    let placed = |most| {
+        let laid = Laid::placed(file, layer_in(file, 2, 0.0), [], settings(most), LONG);
+        (laid.places.on_disk(), laid.run(&x))
+    };
+    assert_eq!(placed(Some(Bytes(0))), placed(None));
+}
+
 /// An expert whose file ends early fails its pass, and the next passes run.
 #[test]
 fn a_failed_read_fails_its_pass_alone() {

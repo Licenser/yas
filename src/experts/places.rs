@@ -48,8 +48,8 @@ pub struct Settings<'p> {
     /// The most bytes of memory that hold experts on the GPUs too, so that hotter ones may take
     /// their slots at once; as many as a few passes need unless set.
     pub ram: Option<Bytes>,
-    /// The most bytes of memory that weights take, those experts among them, where the coldest of the
-    /// others stay on disk beyond it; unless set, all are to fit in what is free.
+    /// The bytes of memory that weights are to keep within, those experts among them: the coldest of
+    /// the others stay on disk beyond it, as far as they may.
     pub most: Option<Bytes>,
     /// The most bytes of each GPU that experts take.
     pub card: Bytes,
@@ -359,7 +359,11 @@ impl<'a> Places<'a> {
         let placing = state.plan(&order, &seated, gguf, plan)?;
         if let Some(most) = self.most {
             let before = placing.before.iter().map(|(plan, _)| plan.in_memory().0);
-            plan.keep_within(Bytes(most.0.saturating_sub(before.sum())));
+            let over = (before.sum::<usize>() + plan.in_memory().0).saturating_sub(most.0);
+            if over > 0 {
+                let over = over.div_ceil(1 << 20);
+                tracing::warn!("the weights leave {over} MiB less memory free than they should");
+            }
         }
         Ok(placing)
     }

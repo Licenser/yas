@@ -28,8 +28,6 @@ pub struct Plan<'a> {
     slots: Vec<Slot<'a>>,
     /// A GPU the memory is locked for, besides those that matrices are placed on.
     locks: Option<&'a Gpu>,
-    /// The most bytes the matrices in memory may take.
-    most: Option<Bytes>,
 }
 
 /// A matrix of the model's files and the place it is read to.
@@ -59,19 +57,12 @@ pub enum ReadError {
     #[error("a matrix lies outside the model's files")]
     Outside,
     #[error(
-        "the weights to keep in memory take {:.1} GiB and {:.1} GiB are free: free some, place more \
-         on GPUs, or leave experts on disk with --memory-limit",
+        "the weights to keep in memory take {:.1} GiB and {:.1} GiB are free: free some, or place \
+         more on GPUs",
         gibibytes(*.needed),
         gibibytes(*.free)
     )]
     Room { needed: Bytes, free: Bytes },
-    #[error(
-        "the weights to keep in memory take {:.1} GiB and --memory-limit leaves them {:.1} GiB: allow \
-         more, or place more on GPUs",
-        gibibytes(*.needed),
-        gibibytes(*.most)
-    )]
-    Most { needed: Bytes, most: Bytes },
     #[error("cannot map memory for the weights: {0}")]
     Memory(#[source] io::Error),
     #[error("cannot copy the weights onto the GPU: {0}")]
@@ -86,18 +77,12 @@ impl<'a> Plan<'a> {
             gguf,
             slots: Vec::new(),
             locks: None,
-            most: None,
         }
     }
 
     /// Has the memory locked for `gpu`, which is to copy matrices from it and to it.
     pub fn lock_for(&mut self, gpu: &'a Gpu) {
         self.locks = Some(gpu);
-    }
-
-    /// Has the matrices in memory take at most `most` bytes.
-    pub fn keep_within(&mut self, most: Bytes) {
-        self.most = Some(most);
     }
 
     /// Places `matrix` in memory.
@@ -140,8 +125,8 @@ impl<'a> Plan<'a> {
     ///
     /// # Errors
     ///
-    /// [`ReadError`] when the matrices for memory do not fit in what is free or may be taken, or one
-    /// cannot be read from the model's files to its place.
+    /// [`ReadError`] when the matrices for memory do not fit in what is free, or one cannot be read
+    /// from the model's files to its place.
     pub fn read(self) -> Result<Placed<'a>, ReadError> {
         gpu::tell_general(self.slots.iter().filter_map(|slot| match slot {
             Slot::Gpu(gpu, _, copy) => {
@@ -154,12 +139,7 @@ impl<'a> Plan<'a> {
 
     fn read_with(self, sizes: Sizes, readers: Readers) -> Result<Placed<'a>, ReadError> {
         let to_memory = self.in_memory();
-        let Self {
-            gguf,
-            slots,
-            locks,
-            most,
-        } = self;
+        let Self { gguf, slots, locks } = self;
         let pieces = (slots.iter())
             .map(|slot| {
                 let bytes = slot.matrix().bytes();
@@ -169,7 +149,7 @@ impl<'a> Plan<'a> {
             })
             .collect::<Result<Vec<_>, ReadError>>()?;
         let free = host::lockable();
-        fits(to_memory, free, most)?;
+        fits(to_memory, free)?;
         let in_memory: Vec<Matrix<'a>> = slots.iter().filter_map(Slot::in_memory).collect();
         let mut region = Region::new(&in_memory).map_err(ReadError::Memory)?;
         let mut rest = region.bytes_mut();
@@ -222,12 +202,9 @@ impl<'a> Plan<'a> {
     }
 }
 
-/// Whether the weights for memory, which are not to be swapped out, fit in the `most` they may take
-/// and in what is `free`, where the system tells it.
-fn fits(needed: Bytes, free: Option<Bytes>, most: Option<Bytes>) -> Result<(), ReadError> {
-    if let Some(most) = most.filter(|most| needed > *most) {
-        return Err(ReadError::Most { needed, most });
-    }
+/// Whether the weights for memory, which are not to be swapped out, fit in what is `free`, where the
+/// system tells it.
+fn fits(needed: Bytes, free: Option<Bytes>) -> Result<(), ReadError> {
     match free {
         Some(free) if needed > free => Err(ReadError::Room { needed, free }),
         _ => Ok(()),

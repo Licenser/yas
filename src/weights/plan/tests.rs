@@ -142,23 +142,18 @@ fn weights_in_memory_are_locked_when_a_gpu_takes_part() {
     }
 }
 
-/// Weights that fit in what is free and allowed are read, and those that do not are refused with both
-/// amounts; the buffers never take more than is left beside the weights.
+/// Weights that fit in what is free are read, and those that do not are refused with both amounts;
+/// the buffers never take more than is left beside the weights.
 #[test]
 fn weights_that_do_not_fit_in_memory_are_refused() {
     let gib = |gib: usize| Bytes(gib << 30);
-    assert!(fits(gib(6), Some(gib(6)), Some(gib(6))).is_ok());
-    assert!(fits(gib(6), None, None).is_ok());
-    for (free, most, says) in [
-        (6, 8, "are free"),
-        (8, 6, "--memory-limit"),
-        (6, 6, "--memory-limit"),
-    ] {
-        let error = fits(gib(7), Some(gib(free)), Some(gib(most)));
-        let error = error.unwrap_err().to_string();
-        let told = ["7.0 GiB", "6.0 GiB", says].map(|part| error.contains(part));
-        assert_eq!(told, [true; 3], "{error}");
-    }
+    assert!(fits(gib(6), Some(gib(6))).is_ok());
+    assert!(fits(gib(6), None).is_ok());
+    let error = fits(gib(7), Some(gib(6))).unwrap_err().to_string();
+    assert!(
+        error.contains("7.0 GiB") && error.contains("6.0 GiB"),
+        "{error}"
+    );
     assert_eq!(buffers(gib(64), gib(6), Some(gib(6))), Bytes(0));
     assert_eq!(buffers(gib(64), gib(6), Some(gib(14))), gib(1));
     assert_eq!(buffers(gib(32), gib(6), Some(gib(100))), gib(1));

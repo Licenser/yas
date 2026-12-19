@@ -1,8 +1,10 @@
-use super::{Architecture, Asked, DraftSource, Drafting, Drafts, LoadError, Opened};
+use super::{
+    Architecture, Asked, DraftSource, Drafting, Drafts, LoadError, Opened, room_for_weights,
+};
 use crate::engine::LearnedError;
 use crate::experts::places::{Places, Settings};
 use crate::gguf::{Gguf, Metadata, Value};
-use crate::gpu::{Gpu, Ordinal, own_of_each_architecture};
+use crate::gpu::{Bytes, Gpu, Ordinal, own_of_each_architecture};
 use crate::model::Model;
 use crate::model::asked::tests::nothing;
 use crate::model::fixture::{QWEN4, each_of};
@@ -14,6 +16,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::slice;
 use std::sync::Arc;
+
+/// Weights leave the bytes asked for, whatever is free, and else 5% of it, on a machine of any size.
+#[test]
+fn weights_leave_what_was_asked_or_a_share() {
+    let mib = Bytes::mib;
+    for (free, share) in [
+        (mib(20 << 10), mib(1 << 10)),
+        (mib(200 << 10), mib(10 << 10)),
+    ] {
+        assert_eq!(room_for_weights(None, free), Bytes(free.0 - share.0));
+        assert_eq!(
+            room_for_weights(Some(mib(5)), free),
+            Bytes(free.0 - mib(5).0)
+        );
+        assert_eq!(room_for_weights(Some(Bytes(free.0 + 1)), free), Bytes(0));
+    }
+}
 
 /// The file `name` of the tiny model and what belongs to it.
 fn file(name: &str) -> PathBuf {

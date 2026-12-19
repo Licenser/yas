@@ -15,6 +15,7 @@ use crate::experts::places::{Places, Settings};
 use crate::experts::profile::{Profile, ProfileError};
 use crate::gguf::{Absent, Gguf, GgufError, Metadata, MetadataError};
 use crate::gpu::{Bytes, Gpu, GpuError};
+use crate::host;
 use crate::payoff::Rule;
 use crate::progress::LoadProgress;
 use crate::qwen4;
@@ -83,6 +84,16 @@ enum Architecture {
 
 /// Reads an architecture's settings.
 type Read = fn(&Metadata) -> Result<Architecture, Failure>;
+
+/// One part in this many of the free memory is left free, unless told how much.
+const PARTS: usize = 20;
+
+/// What weights may take of the memory that is `free` beside the bytes to leave so: `kept`, or a share
+/// of it where none are set.
+fn room_for_weights(kept: Option<Bytes>, free: Bytes) -> Bytes {
+    let kept = kept.unwrap_or(Bytes(free.0 / PARTS));
+    Bytes(free.0.saturating_sub(kept.0))
+}
 
 /// The architectures yas runs, each by the name files give it.
 const ARCHITECTURES: [(&str, Read); 2] = [
@@ -393,7 +404,7 @@ impl Opened {
         let settings = Settings {
             profile: self.profile.as_ref(),
             ram: self.asked.expert_ram,
-            most: self.asked.memory_limit,
+            most: host::lockable().map(|free| room_for_weights(self.asked.free_memory, free)),
             bonus: self.asked.expert_bonus,
             ..Settings::default()
         };
