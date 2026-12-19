@@ -137,23 +137,41 @@ pub(crate) fn of_each<const N: usize>(
     matrices: [&Weights; N],
     x: Tokens,
 ) -> Result<[Buffer<f32>; N], GpuError> {
+    let outs = of_all(gpu, &matrices, x)?.try_into();
+    Ok(outs.unwrap_or_else(|_| unreachable!("an output for each matrix")))
+}
+
+/// [`of_each`] of as many matrices as `matrices` holds.
+///
+/// # Errors
+///
+/// [`GpuError::Driver`] when a GPU cannot do the work.
+///
+/// # Panics
+///
+/// As [`Weights::apply_on_gpu`].
+pub(crate) fn of_all(
+    gpu: &Gpu,
+    matrices: &[&Weights],
+    x: Tokens,
+) -> Result<Vec<Buffer<f32>>, GpuError> {
     let cols = matrices.first().map_or(1, |matrix| matrix.cols());
     let tokens = x.len() / cols;
-    let rounded = (N > 1 && read_int8(gpu, &matrices, tokens))
+    let rounded = (matrices.len() > 1 && read_int8(gpu, matrices, tokens))
         .then(|| x.int8_rows(gpu, cols))
         .transpose()?;
     let x = match (&rounded, x.floats()) {
         (Some(rounded), Some(floats)) => Tokens::Rounded(floats, rounded),
         _ => x,
     };
-    let each = matrices.map(|matrix| matrix.change_on(gpu));
+    let each: Vec<_> = matrices.iter().map(|w| w.change_on(gpu)).collect();
     // What the changes add needs only the tokens, so a capture runs it beside the larger products.
-    let mut changes = Vec::with_capacity(N);
+    let mut changes = Vec::with_capacity(each.len());
     for (_, change) in &each {
         let beside = |change: &LowRank| gpu.fork(|| change.products_on_gpu(gpu, x));
         changes.push(change.map(beside).transpose()?);
     }
-    let mut outs = Vec::with_capacity(N);
+    let mut outs = Vec::with_capacity(each.len());
     let on: Option<Vec<&GpuMatrix>> = each.iter().map(|(w, _)| w.matrix_on(gpu)).collect();
     let together = (rounded.as_ref().zip(on)).filter(|(_, on)| gpu.multiplies_one_row(on, tokens));
     if let Some((rounded, on)) = together {
@@ -164,15 +182,15 @@ pub(crate) fn of_each<const N: usize>(
         let mut each: Vec<&mut Slice<f32>> = outs.iter_mut().map(|out| &mut **out).collect();
         gpu.one_row_int8_products(&on, rounded, tokens, &mut each)?;
     } else {
-        for (matrix, _) in each {
+        for (matrix, _) in &each {
             outs.push(matrix.apply_on_gpu(gpu, x)?);
         }
     }
-    let mut products = Vec::with_capacity(N);
+    let mut products = Vec::with_capacity(each.len());
     for change in changes {
         products.push(change.map(Beside::join).transpose()?);
     }
-    let mut adds = Vec::with_capacity(N);
+    let mut adds = Vec::with_capacity(each.len());
     for (((_, change), products), out) in each.iter().zip(&products).zip(&mut outs) {
         if let Some((change, products)) = change.zip(products.as_ref()) {
             adds.push(gpu.fork(|| change.add_on_gpu(gpu, products, out))?);
@@ -181,6 +199,5 @@ pub(crate) fn of_each<const N: usize>(
     for add in adds {
         add.join()?;
     }
-    let outs = outs.try_into();
-    Ok(outs.unwrap_or_else(|_| unreachable!("an output for each matrix")))
+    Ok(outs)
 }

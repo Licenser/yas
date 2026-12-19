@@ -162,6 +162,22 @@ KERNEL void activate(__global float* gate, __global const float* up, __global co
     }
 }
 
+// Turns each of the `n` values into its row's weight times the square of `limit * tanh(x / limit)`
+// where the value x is positive, else zero. Rows are as activate's, and so are those of `rows`.
+KERNEL void activate_squared(__global float* x, __global const float* weights, int hidden, ulong n, float limit,
+                             __global uchar* rows) {
+    const size_t i = (size_t)blockIdx_x * blockDim_x + threadIdx_x;
+    if (i < n) {
+        const float kept = x[i] > 0.0f ? fmul_rn(limit, tanh(fdiv_rn(x[i], limit))) : 0.0f;
+        const float value = fmul_rn(weights[i / hidden], fmul_rn(kept, kept));
+        x[i] = value;
+        if (rows != 0) {
+            const int col = (int)(i % hidden);
+            round_group(value, rows + i / hidden * int8_row_bytes(hidden), hidden, col / 32, threadIdx_x % 32);
+        }
+    }
+}
+
 // Adds `from` to `to`, `n` floats, in place.
 KERNEL void add(__global float* to, __global const float* from, ulong n) {
     const size_t i = (size_t)blockIdx_x * blockDim_x + threadIdx_x;

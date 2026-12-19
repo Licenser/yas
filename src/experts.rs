@@ -1,6 +1,7 @@
 //! The feed-forward layer: a router sends each token to a few experts, and a shared expert sees
 //! every token.
 
+pub mod activation;
 mod added;
 mod ahead;
 mod besides;
@@ -18,6 +19,7 @@ mod routed;
 pub(crate) mod table;
 #[cfg(test)]
 mod tests;
+use crate::experts::activation::Activation;
 use crate::experts::ahead::{Ahead, Handing, Next};
 use crate::experts::card::Card;
 use crate::experts::costs::{Copying, Costs, Loose, Rows, Sharing, Timed, Told};
@@ -27,7 +29,7 @@ use crate::experts::places::disk::Fetch;
 use crate::experts::routed::{Routed, copy_layers};
 use crate::gpu::{
     Buffer, Bytes, CopyMemory, Download, Form, Gpu, GpuError, GpuMatrix, Int8Rows, Lane, Slice,
-    TokenFloats, TokenRows, Tokens as GpuTokens, View, int8_row_bytes,
+    TokenFloats, TokenRows, Tokens as GpuTokens, View, ViewMut, int8_row_bytes,
 };
 use crate::matrix::{Matrix, Split, Tokens};
 use crate::probes::{self, Lay, Placed, Ran};
@@ -46,7 +48,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use std::{array, mem, ptr, thread};
+use std::{mem, ptr, thread};
 
 /// An expert's index within its layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
@@ -167,11 +169,11 @@ pub struct Picking {
     pub normalize: bool,
 }
 
-/// A gated feed-forward network whose activations are clamped to `limit`, when positive.
+/// A feed-forward network.
 #[derive(Debug)]
 pub struct Expert<'a> {
     matrices: Matrices<Weights<'a>>,
-    limit: f32,
+    activation: Activation,
 }
 
 /// The routed experts of a layer and its shared expert, unless the model runs that itself.
@@ -458,14 +460,19 @@ fn sqrt_softplus(logit: f32) -> f32 {
 impl<'a> Expert<'a> {
     /// # Panics
     ///
-    /// When the matrices do not chain from a width to a hidden width and back.
+    /// When the matrices do not chain from a width to a hidden width and back, or are not those the
+    /// activation takes.
     #[must_use]
-    pub fn new(matrices: Matrices<Weights<'a>>, limit: f32) -> Self {
+    pub fn new(matrices: Matrices<Weights<'a>>, activation: Activation) -> Self {
         let (width, hidden) = (matrices.down.rows(), matrices.down.cols());
         let inner = matrices.inner();
+        assert_eq!(inner.len(), activation.inner(), "the activation's matrices");
         assert!(inner.iter().all(|m| m.rows() == hidden), "hidden width");
         assert!(inner.iter().all(|m| m.cols() == width), "width");
-        Self { matrices, limit }
+        Self {
+            matrices,
+            activation,
+        }
     }
 
     /// The width of the rows it runs.
@@ -489,13 +496,16 @@ impl<'a> Expert<'a> {
             x.len() == weights.len() * dim && out.len() == x.len(),
             "a token per weight"
         );
-        let mut gate = vec![0.0; weights.len() * hidden];
-        let mut up = vec![0.0; gate.len()];
-        let [gates, ups] = self.matrices.inner();
-        gates.apply(x, &mut gate);
-        ups.apply(x, &mut up);
-        activate(&mut gate, &up, weights, self.limit);
-        self.matrices.down.apply(&gate, out);
+        let products = |matrix: &Weights| {
+            let mut products = vec![0.0; weights.len() * hidden];
+            matrix.apply(x, &mut products);
+            products
+        };
+        let mut products = self.matrices.inner().iter().map(products);
+        let mut first = products.next().expect("an inner matrix");
+        let up = products.next();
+        self.activation.apply(&mut first, up.as_deref(), weights);
+        self.matrices.down.apply(&first, out);
     }
 
     /// [`Expert::apply`] for the tokens of `x` on the GPU of `kernels`, with `weights` there;
@@ -516,7 +526,10 @@ impl<'a> Expert<'a> {
     ) -> Result<Buffer<f32>, GpuError> {
         let (gpu, x) = (kernels.gpu, x.into());
         assert_eq!(x.len(), weights.len() * self.width(), "a token per weight");
-        let [mut gate, up] = products::of_each(gpu, self.matrices.inner().each_ref(), x)?;
+        let inner: Vec<&Weights> = self.matrices.inner().iter().collect();
+        let mut products = products::of_all(gpu, &inner, x)?.into_iter();
+        let mut first = products.next().expect("an inner matrix");
+        let up = products.next();
         // The activation writes the int8 rows the down reads.
         let bytes = weights.len() * int8_row_bytes(self.hidden());
         let mut rounded = (self.matrices.down.takes_int8(gpu, weights.len()))
@@ -524,13 +537,13 @@ impl<'a> Expert<'a> {
             .then(|| unsafe { gpu.unwritten::<u8>(bytes) })
             .transpose()?;
         kernels.activate(
-            &mut gate.slice_mut(..),
-            &up.slice(..),
+            &mut first.slice_mut(..),
+            up.as_ref().map(|up| up.slice(..)).as_ref(),
             weights,
-            self.limit,
+            self.activation,
             (rounded.as_mut().map(|rows| rows.slice_mut(..))).as_mut(),
         )?;
-        let floats = gate;
+        let floats = first;
         (self.matrices.down).apply_on_gpu(gpu, TokenFloats::new(floats, rounded).tokens())
     }
 
@@ -580,25 +593,23 @@ impl<'a> Expert<'a> {
         let matrices = matrices.expect("a few tokens' matrices");
         let (inner, down, hidden) = (matrices.inner(), matrices.down, self.hidden());
         // SAFETY: the products write every float before the activation reads it.
-        let mut both = unsafe { gpu.unwritten::<f32>(2 * tokens * hidden) }?;
+        let mut hiddens = unsafe { gpu.unwritten::<f32>(inner.len() * tokens * hidden) }?;
         if tokens == 1 {
-            gpu.single_int8_products(inner, rounded, 0, &mut both.slice_mut(..))?;
+            gpu.single_int8_products(inner, rounded, 0, &mut hiddens.slice_mut(..))?;
         } else {
-            let spans = [(0, tokens), (tokens, tokens)];
-            let rows: Vec<u32> = (0..2 * tokens)
+            let spans: Vec<(usize, usize)> =
+                (0..inner.len()).map(|m| (m * tokens, tokens)).collect();
+            let rows: Vec<u32> = (0..inner.len() * tokens)
                 .map(|i| u32::try_from(i % tokens).expect("a few tokens"))
                 .collect();
-            gpu.few_grouped_products(inner, &spans, rounded, Some(&rows), &mut both)?;
+            gpu.few_grouped_products(inner, &spans, rounded, Some(&rows), &mut hiddens)?;
         }
         let row = int8_row_bytes(hidden);
         // SAFETY: the activation writes every byte before the product reads it.
         let mut activated = unsafe { gpu.unwritten::<u8>(tokens * row) }?;
-        {
-            let (mut gates, ups) = both.split_at_mut(tokens * hidden);
-            let (ups, rows) = (ups.as_view(), &mut activated.slice_mut(..));
-            kernels.activate(&mut gates, &ups, weights, self.limit, Some(rows))?;
-        }
-        drop(both);
+        let (by, rows) = (self.activation, &mut activated.slice_mut(..));
+        activate_steps(kernels, &mut hiddens, hidden, weights, by, Some(rows))?;
+        drop(hiddens);
         // SAFETY: the product writes every float.
         let mut out = unsafe { gpu.unwritten::<f32>(tokens * down.rows()) }?;
         gpu.few_int8_products(&[down], &activated, row, tokens, &mut out.slice_mut(..))?;
@@ -640,26 +651,20 @@ impl<'a> Expert<'a> {
     }
 }
 
-/// Turns each row of `gate` into its token's `weights` entry times `silu(gate) * up`, the two
-/// clamped to `limit` when it is positive.
-pub(crate) fn activate(gate: &mut [f32], up: &[f32], weights: &[f32], limit: f32) {
-    let hidden = gate.len() / weights.len();
-    let rows = gate.chunks_exact_mut(hidden).zip(up.chunks_exact(hidden));
-    for ((gate, up), &weight) in rows.zip(weights) {
-        for (gate, &up) in gate.iter_mut().zip(up) {
-            *gate = activated(*gate, up, weight, limit);
-        }
-    }
-}
-
-/// `weight` times `silu(gate) * up`, the two clamped to `limit` when it is positive.
-fn activated(gate: f32, up: f32, weight: f32, limit: f32) -> f32 {
-    let (g, u) = if limit > 0.0 {
-        (gate.min(limit), up.clamp(-limit, limit))
-    } else {
-        (gate, up)
-    };
-    weight * (g / (1.0 + (-g).exp()) * u)
+/// [`RowKernels::activate`] on the products of `hidden` wide rows, a row for each of `weights`, that
+/// lie in `hiddens` by inner matrix, one's after another's; the activated ones replace the first's.
+fn activate_steps(
+    kernels: &RowKernels,
+    hiddens: &mut Slice<f32>,
+    hidden: usize,
+    weights: &View<f32>,
+    activation: Activation,
+    rows: Option<&mut ViewMut<u8>>,
+) -> Result<(), GpuError> {
+    let len = weights.len() * hidden;
+    let (mut first, rest) = hiddens.split_at_mut(len);
+    let up = (activation.inner() > 1).then(|| rest.slice(..len));
+    kernels.activate(&mut first, up.as_ref(), weights, activation, rows)
 }
 
 /// The most products whose memory stays for the next crew job: more than a few tokens' picks have.
@@ -1536,27 +1541,24 @@ impl<'a> Moe<'a> {
             .map(|g| on(g[0].0).and_then(|expert| expert.matrices_on(gpu)))
             .map(|matrices| matrices.expect("an expert on the GPU"))
             .collect();
-        // The gates, then the ups, which read the token's one int8 row.
-        let both: Vec<&GpuMatrix> = steps_in(&matrices).concat();
+        // Each inner step's matrices in turn, which read the token's one int8 row.
+        let inner: Vec<&GpuMatrix> = steps_in(&matrices).concat();
         let downs: Vec<&GpuMatrix> = matrices.iter().map(|m| m.down).collect();
-        let limit = self.routed.limit(groups[0][0].0);
-        let (count, hidden) = (groups.len(), both[0].rows());
+        let activation = self.routed.activation(groups[0][0].0);
+        let (count, hidden) = (groups.len(), inner[0].rows());
         let weights = groups.iter().map(|g| g[0].2);
         let in_order = (0..count).map(|i| u32::try_from(i).expect("picks fit in u32"));
         let sent = Weighed::sent(gpu, weights, in_order)?;
         let rounded = x.int8_rows(gpu, dim)?;
         // SAFETY: the products write every float before the activation reads it.
-        let mut hiddens = unsafe { gpu.unwritten::<f32>(2 * count * hidden) }?;
-        gpu.single_int8_products(&both, &rounded, 0, &mut hiddens.slice_mut(..))?;
+        let mut hiddens = unsafe { gpu.unwritten::<f32>(inner.len() * hidden) }?;
+        gpu.single_int8_products(&inner, &rounded, 0, &mut hiddens.slice_mut(..))?;
         drop(rounded);
         // Each down reads its expert's int8 row of activations.
         // SAFETY: the activation writes every byte before the products read it.
         let mut activated = unsafe { gpu.unwritten::<u8>(count * int8_row_bytes(hidden)) }?;
-        {
-            let (mut gates, ups) = hiddens.split_at_mut(count * hidden);
-            let (ups, rows) = (ups.as_view(), &mut activated.slice_mut(..));
-            kernels.activate(&mut gates, &ups, &sent.weights(), limit, Some(rows))?;
-        }
+        let (by, rows) = (&sent.weights(), &mut activated.slice_mut(..));
+        activate_steps(kernels, &mut hiddens, hidden, by, activation, Some(rows))?;
         drop(hiddens);
         // SAFETY: the products write every float before the sum reads it.
         let mut products = unsafe { gpu.unwritten::<f32>(count * dim) }?;
@@ -1585,7 +1587,7 @@ impl<'a> Moe<'a> {
             .map(|g| on(g[0].0).and_then(|expert| expert.matrices_on(gpu)))
             .map(|matrices| matrices.expect("an expert on the GPU"))
             .collect();
-        let limit = self.routed.limit(groups[0][0].0);
+        let activation = self.routed.activation(groups[0][0].0);
         let mut spans = Vec::with_capacity(groups.len());
         let (mut rows, mut weights) = (Vec::new(), Vec::new());
         let mut per_token = vec![Vec::new(); tokens];
@@ -1608,50 +1610,52 @@ impl<'a> Moe<'a> {
         let capacity = capacity.max(count);
         let sent = Weighed::sent(gpu, weights, picks)?;
         let hidden = matrices[0].down.cols();
-        let [gates, ups] = steps_in(&matrices);
+        let steps = steps_in(&matrices);
         let downs: Vec<&GpuMatrix> = matrices.iter().map(|m| m.down).collect();
-        // Most experts of a few tokens read one, whose gate and up the few-token kernels outrun.
-        let few = [&gates, &ups].map(|step| step.iter().all(|m| gpu.takes_few(m, tokens)));
-        let form = |which: usize, step: &[&GpuMatrix]| {
-            if few[which] {
-                Form::Int8
-            } else {
-                gpu.form(step)
-            }
+        // The form each inner step takes the tokens' rows in, which each pick reads through `rows`,
+        // and whether the few-token kernels outrun the others, as most experts then read one token.
+        let form = |step: &Vec<&GpuMatrix>| {
+            let few = step.iter().all(|m| gpu.takes_few(m, tokens));
+            let form = if few { Form::Int8 } else { gpu.form(step) };
+            (form, few)
         };
-        // The tokens' rows in the forms the gate and up take, which each pick reads through `rows`.
-        let forms = [form(0, &gates), form(1, &ups)];
+        let forms: Vec<(Form, bool)> = steps.iter().map(form).collect();
+        let any = |form| forms.iter().any(|&(taken, _)| taken == form);
         let floats = x.floats().expect("tokens in f32");
-        let half = (forms.contains(&Form::Half))
+        let half = (any(Form::Half))
             .then(|| gpu.halved(&floats.slice(..), floats.len()))
             .transpose()?;
-        let rounded = (forms.contains(&Form::Int8))
+        let rounded = (any(Form::Int8))
             .then(|| x.int8_rows(gpu, dim))
             .transpose()?;
-        // The gates and their products, then the ups and theirs, in one launch for each type where
-        // both read the tokens alike.
-        let at_once = if forms[0] == forms[1] && few[0] == few[1] {
-            2 * groups.len()
+        // A step's matrices and their products after another's, in one launch for each type where
+        // all steps read the tokens alike.
+        let at_once = if forms.iter().all(|form| *form == forms[0]) {
+            steps.len() * groups.len()
         } else {
             groups.len()
         };
-        let both = [gates, ups].concat();
-        let both_spans: Vec<(usize, usize)> = (spans.iter().copied())
-            .chain(spans.iter().map(|&(first, picks)| (count + first, picks)))
+        let inner = steps.concat();
+        let inner_spans: Vec<(usize, usize)> = (0..steps.len())
+            .flat_map(|step| {
+                spans
+                    .iter()
+                    .map(move |&(first, n)| (step * count + first, n))
+            })
             .collect();
-        let both_rows = rows.repeat(2);
+        let inner_rows = rows.repeat(steps.len());
         // Buffers of one size whatever the count, so the pool takes back the same blocks, each
         // let go once read.
-        // SAFETY: the products write the first `2 * count` rows; only those are read.
-        let mut hiddens = unsafe { gpu.unwritten::<f32>(2 * capacity * hidden) }?;
-        let each = both.chunks(at_once).zip(both_spans.chunks(at_once));
-        for (which, (matrices, spans)) in each.enumerate() {
-            let (listed, out) = (Some(&both_rows[..]), &mut hiddens);
-            match (forms[which], &half, &rounded) {
+        // SAFETY: the products write the first `count` rows of each step; only those are read.
+        let mut hiddens = unsafe { gpu.unwritten::<f32>(steps.len() * capacity * hidden) }?;
+        let each = inner.chunks(at_once).zip(inner_spans.chunks(at_once));
+        for ((matrices, spans), &(form, few)) in each.zip(&forms) {
+            let (listed, out) = (Some(&inner_rows[..]), &mut hiddens);
+            match (form, &half, &rounded) {
                 (Form::Half, Some(x), _) => {
                     gpu.grouped_half_products(matrices, spans, x, listed, out)?;
                 }
-                (Form::Int8, _, Some(x)) if few[which] => {
+                (Form::Int8, _, Some(x)) if few => {
                     gpu.few_grouped_products(matrices, spans, x, listed, out)?;
                 }
                 (Form::Int8, _, Some(x)) => {
@@ -1661,18 +1665,18 @@ impl<'a> Moe<'a> {
             }
         }
         drop((half, rounded));
-        let (mut gates, ups) = hiddens.split_at_mut(count * hidden);
-        let (ups, row) = (ups.slice(..count * hidden), int8_row_bytes(hidden));
+        let row = int8_row_bytes(hidden);
         let form = gpu.form(&downs);
         let mut rows = (form == Form::Int8)
             // SAFETY: the activation writes the first `count` rows; only those are read.
             .then(|| unsafe { gpu.unwritten::<u8>(capacity * row) })
             .transpose()?;
         let mut written = rows.as_mut().map(|rows| rows.slice_mut(..count * row));
-        kernels.activate(&mut gates, &ups, &sent.weights(), limit, written.as_mut())?;
+        let (by, written) = (&sent.weights(), written.as_mut());
+        activate_steps(kernels, &mut hiddens, hidden, by, activation, written)?;
         let activated = match rows {
             Some(rows) => TokenRows::Int8(Int8Rows::Own(rows)),
-            None => gpu.token_rows(&gates.as_view(), hidden, capacity, form)?,
+            None => gpu.token_rows(&hiddens.slice(..count * hidden), hidden, capacity, form)?,
         };
         drop(hiddens);
         // SAFETY: the products write the first `count` rows; only those are read.
@@ -1852,11 +1856,11 @@ impl<'a> Moe<'a> {
         );
         let all_down = OnceLock::new();
         steps.extend(adds.into_iter().map(Step::Add));
-        // Per expert, its tasks of gate and up rows still to run.
+        // Per expert, its tasks of inner rows still to run.
         let left: Vec<AtomicUsize> = (held.iter())
             .map(|(group, matrices)| {
-                let gate = &matrices.inner()[0];
-                AtomicUsize::new(gate.rows().div_ceil(split.rows(gate, group.len())))
+                let first = &matrices.inner()[0];
+                AtomicUsize::new(first.rows().div_ceil(split.rows(first, group.len())))
             })
             .collect();
         let (inputs, hidden) = (
@@ -1872,31 +1876,24 @@ impl<'a> Moe<'a> {
             job.run(|| match step {
                 Step::Prepare(e) => {
                     let (group, matrices) = &held[e];
-                    let [gate, up] = matrices.inner();
+                    let (first, up) = (&matrices.inner()[0], matrices.inner().get(1));
                     let x = inputs[e].get_or_init(|| rows(group));
-                    let up = (up.kind() != gate.kind()).then(|| up.prepare(x));
-                    let _ = prepared[e].set((gate.prepare(x), up));
+                    let up = (up.filter(|up| up.kind() != first.kind())).map(|up| up.prepare(x));
+                    let _ = prepared[e].set((first.prepare(x), up));
                 }
-                Step::GateUp { expert: e, first } => {
+                Step::Inner { expert: e, first } => {
                     let (group, matrices) = &held[e];
-                    let ([gate, up], down) = (matrices.inner(), &matrices.down);
-                    let (gate_tokens, up_tokens) = job.wait(&prepared[e]);
-                    let tokens = (gate_tokens, up_tokens.as_ref().unwrap_or(gate_tokens));
-                    let count = split.rows(gate, group.len()).min(gate.rows() - first);
-                    let limit = self.routed.limit(group[0].0);
-                    activate_rows(
-                        [*gate, *up],
-                        first,
-                        count,
-                        tokens,
-                        group,
-                        limit,
-                        &outs[e][0],
-                    );
-                    // The task of an expert's last gate and up rows makes its down's input.
+                    let (inner, down) = (matrices.inner(), &matrices.down);
+                    let (tokens, up_tokens) = job.wait(&prepared[e]);
+                    let tokens = [tokens, up_tokens.as_ref().unwrap_or(tokens)];
+                    let each = inner[0].rows();
+                    let count = split.rows(&inner[0], group.len()).min(each - first);
+                    let activation = self.routed.activation(group[0].0);
+                    activate_rows(inner, first, count, tokens, group, activation, &outs[e][0]);
+                    // The task of an expert's last inner rows makes its down's input.
                     if left[e].fetch_sub(1, Ordering::AcqRel) == 1 {
                         let h = hidden[e]
-                            .get_or_init(|| by_token(&outs[e][0].read(), gate.rows(), group.len()));
+                            .get_or_init(|| by_token(&outs[e][0].read(), each, group.len()));
                         let _ = down_tokens[e].set(down.prepare(h));
                     }
                 }
@@ -1932,7 +1929,7 @@ impl<'a> Moe<'a> {
 }
 
 /// Whether a single token's experts of `groups`, each an expert's pick, run together on `gpu`:
-/// all there with one limit, each step's matrices ones that [`Gpu::single_int8_products`] takes.
+/// all there with one activation, each step's matrices ones that [`Gpu::single_int8_products`] takes.
 fn together_on<'e>(
     gpu: &Gpu,
     groups: &[&[Pick]],
@@ -1948,15 +1945,17 @@ fn together_on<'e>(
     else {
         return false;
     };
-    let limit = |expert: &&Expert| expert.limit.to_bits() == experts[0].limit.to_bits();
+    let alike = |expert: &&Expert| expert.activation == experts[0].activation;
     let downs: Vec<&GpuMatrix> = matrices.iter().map(|m| m.down).collect();
     let mut steps = steps_in(&matrices).into_iter().chain([downs]);
-    experts.iter().all(limit) && steps.all(|step| gpu.multiplies_singles(&step))
+    experts.iter().all(alike) && steps.all(|step| gpu.multiplies_singles(&step))
 }
 
-/// The gates of `matrices`, an expert's each, then their ups.
-fn steps_in<'m>(matrices: &[Matrices<&'m GpuMatrix>]) -> [Vec<&'m GpuMatrix>; 2] {
-    array::from_fn(|step| matrices.iter().map(|m| m.inner()[step]).collect())
+/// The inner matrices of `matrices`, an expert's each, by what they do: the gates, then the ups.
+fn steps_in<'m>(matrices: &[Matrices<&'m GpuMatrix>]) -> Vec<Vec<&'m GpuMatrix>> {
+    (0..matrices.first().map_or(0, |m| m.inner().len()))
+        .map(|step| matrices.iter().map(|m| m.inner()[step]).collect())
+        .collect()
 }
 
 /// GPU memory that a token's picks take while they run: `used` experts of `hidden` activations, for
@@ -1982,10 +1981,10 @@ fn unset<T>(count: usize) -> Vec<OnceLock<T>> {
 
 /// A step of the crew job of the experts held in memory.
 enum Step<'o> {
-    /// An expert's input, prepared for its gate and up.
+    /// An expert's input, prepared for its inner matrices.
     Prepare(usize),
-    /// An expert's gate and up products from row `first` on, activated as its down's input.
-    GateUp { expert: usize, first: usize },
+    /// An expert's inner products from row `first` on, activated as its down's input.
+    Inner { expert: usize, first: usize },
     /// An expert's down products from row `first` on.
     Down { expert: usize, first: usize },
     /// The sums of some of a token's floats, once every down product is there.
@@ -2046,8 +2045,8 @@ fn adds_of<'o>(
     adds
 }
 
-/// The steps of the job of the experts `held` in memory, each expert's gate and up rows before
-/// any down rows, and how the rows split into tasks.
+/// The steps of the job of the experts `held` in memory, each expert's inner rows before any
+/// down rows, and how the rows split into tasks.
 fn steps_of<'o>(held: &[(&[Pick], Matrices<Matrix>)]) -> (Vec<Step<'o>>, Split) {
     let shapes = held
         .iter()
@@ -2057,7 +2056,7 @@ fn steps_of<'o>(held: &[(&[Pick], Matrices<Matrix>)]) -> (Vec<Step<'o>>, Split) 
     let firsts = |matrix: &Matrix, tokens| (0..matrix.rows()).step_by(split.rows(matrix, tokens));
     for (expert, (group, matrices)) in held.iter().enumerate() {
         let firsts = firsts(&matrices.inner()[0], group.len());
-        steps.extend(firsts.map(|first| Step::GateUp { expert, first }));
+        steps.extend(firsts.map(|first| Step::Inner { expert, first }));
     }
     for (expert, (group, matrices)) in held.iter().enumerate() {
         let firsts = firsts(&matrices.down, group.len());
@@ -2092,32 +2091,34 @@ fn multiply_rows(matrix: Matrix, first: usize, count: usize, tokens: &Tokens, ou
     probes::rows_done(first);
 }
 
-/// Writes into `out` the products of `count` rows of `gate` and `up` from row `first` on with
-/// their `tokens`, activated and weighted by the picks of `group`, a token of it each.
+/// Writes into `out` the products of `count` rows of each `inner` matrix from row `first` on with its
+/// `tokens`, activated and weighted by the picks of `group`, a token of it each.
 fn activate_rows(
-    [gate, up]: [Matrix; 2],
+    inner: &[Matrix],
     first: usize,
     count: usize,
-    tokens: (&Tokens, &Tokens),
+    tokens: [&Tokens; 2],
     group: &[Pick],
-    limit: f32,
+    activation: Activation,
     out: &Floats,
 ) {
     let per_row = group.len();
-    let bytes = count * (gate.bytes().len() / gate.rows() + up.bytes().len() / up.rows());
-    probes::rows_start(first, count, bytes);
-    SCRATCH.with_borrow_mut(|[gates, ups]| {
-        for products in [&mut *gates, &mut *ups] {
+    let row_bytes = |matrix: &Matrix| matrix.bytes().len() / matrix.rows();
+    probes::rows_start(
+        first,
+        count,
+        count * inner.iter().map(row_bytes).sum::<usize>(),
+    );
+    SCRATCH.with_borrow_mut(|scratch| {
+        for ((matrix, tokens), products) in inner.iter().zip(tokens).zip(&mut *scratch) {
             products.clear();
             products.resize(count * per_row, 0.0);
+            matrix.products(first, tokens, products);
         }
-        gate.products(first, tokens.0, gates);
-        up.products(first, tokens.1, ups);
-        let weights = group.iter().map(|(_, _, weight)| *weight).cycle();
-        for ((gate, up), weight) in gates.iter_mut().zip(&*ups).zip(weights) {
-            *gate = activated(*gate, *up, weight, limit);
-        }
-        out.write(first * per_row, gates);
+        let [products, ups] = scratch;
+        let weights = group.iter().map(|(_, _, weight)| *weight);
+        activation.apply_by_row(products, ups, weights);
+        out.write(first * per_row, products);
     });
     probes::rows_done(first);
 }
@@ -2151,7 +2152,7 @@ impl Floats<'_> {
     }
 }
 
-/// How many activated gate and up products and how many down products an expert held in memory has
+/// How many activated products and how many down products an expert held in memory has
 /// for its tokens.
 fn products((group, Matrices { down, .. }): &(&[Pick], Matrices<Matrix>)) -> [usize; 2] {
     [down.cols(), down.rows()].map(|rows| rows * group.len())

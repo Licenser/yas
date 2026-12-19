@@ -8,6 +8,7 @@ mod tests;
 pub use ngram::{Match, Ngrams};
 
 use crate::backend::Rows;
+use crate::experts::activation::Activation;
 use crate::gpu::{
     Buffer, DeviceRepr, Download, Function, Gpu, GpuError, INT8_GROUP, LaunchConfig, Slice,
     TokenFloats, View, ViewMut, int8_row_bytes,
@@ -515,9 +516,9 @@ impl<'g> RowKernels<'g> {
         })
     }
 
-    /// Turns each row of `gate` into its `weights` entry times `silu(gate) * up`, the two clamped
-    /// to `limit` when it is positive, as [`crate::experts::activate`] does; each row's
-    /// int8 row goes to `rows` where given.
+    /// Turns each row of `first`, the products of an expert's first inner matrix, into its `weights`
+    /// entry times the `activation` of it and, for a gate, the row of `up`, as the host does; each
+    /// row's int8 row goes to `rows` where given.
     ///
     /// # Errors
     ///
@@ -525,25 +526,31 @@ impl<'g> RowKernels<'g> {
     ///
     /// # Panics
     ///
-    /// When `gate` and `up` differ in length or are not a row per weight, or `rows` is not their
+    /// When `up` is missing for a gate, the products are not a row per weight, or `rows` is not their
     /// int8 rows in whole groups of 32.
     pub fn activate(
         &self,
-        gate: &mut ViewMut<f32>,
-        up: &View<f32>,
+        first: &mut ViewMut<f32>,
+        up: Option<&View<f32>>,
         weights: &View<f32>,
-        limit: f32,
+        activation: Activation,
         rows: Option<&mut ViewMut<u8>>,
     ) -> Result<(), GpuError> {
-        let hidden = gate.len() / weights.len();
-        assert!(
-            gate.len() == up.len() && gate.len() == weights.len() * hidden,
-            "a row per weight"
-        );
-        let config = spread(gate.len());
-        let n = gate.len();
-        let mut launch = self.gpu.launcher(&self.functions.activate);
-        launch.arg(gate).arg(up).arg(weights);
+        let hidden = first.len() / weights.len();
+        assert_eq!(first.len(), weights.len() * hidden, "a row per weight");
+        let (config, n) = (spread(first.len()), first.len());
+        let (function, limit) = match activation {
+            Activation::SwiGlu { limit } => (&self.functions.activate, limit),
+            Activation::SquaredRelu { limit } => (&self.functions.activate_squared, limit),
+        };
+        let mut launch = self.gpu.launcher(function);
+        launch.arg(first);
+        if activation.inner() > 1 {
+            let up = up.expect("the gate's up");
+            assert_eq!(up.len(), n, "a row per weight");
+            launch.arg(up);
+        }
+        launch.arg(weights);
         let null: u64 = 0;
         let int_hidden = int(hidden);
         launch.arg(&int_hidden).arg(&n).arg(&limit);
@@ -557,7 +564,7 @@ impl<'g> RowKernels<'g> {
             None => launch.arg(&null),
         };
         self.gpu.timed(c"activate", 0, || {
-            // SAFETY: a thread turns a value of `gate`, reading the same place of `up`.
+            // SAFETY: a thread turns a value of `first`, reading the same place of `up`.
             unsafe { launch.launch(config) }?;
             Ok(())
         })

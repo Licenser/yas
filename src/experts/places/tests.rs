@@ -3,10 +3,11 @@ mod shared;
 
 use super::unused::{Unused, blank};
 use super::{Beside, Blocks, Lending, Places, Prices, Settings};
+use crate::experts::activation::Activation;
 use crate::experts::ahead::{Ahead, Handing, Hottest};
 use crate::experts::fixture::{
-    DISK, EXPERTS, Laid, MEMORY, both, cards, drawn, drawn_alike, layer_in, on, read_dense,
-    wait_for_copies,
+    DISK, EXPERTS, Laid, MEMORY, both, cards, drawn, drawn_alike, layer_in, layer_of, on,
+    read_dense, wait_for_copies,
 };
 use crate::experts::heat::{Heat, Weight};
 use crate::experts::limits::{AHEAD_SHARE, AT_ONCE, LENT_PIECE};
@@ -1630,12 +1631,17 @@ fn a_failed_read_fails_its_pass_alone() {
     assert_eq!(got, run(&memory, 0, &expected[0], &x));
 }
 
-/// A load tells how fast experts are copied to the card that it brought some to, as three of its matrices.
+/// A load tells how fast experts are copied to the card that it brought some to, as all matrices of one.
 #[test]
 fn a_load_times_the_copies_of_experts_to_the_cards() {
     let file = layer(62);
-    for [gpu, _] in one_card() {
-        let moe = layer_in(file, 2, 0.0);
+    let activations = [
+        Activation::SwiGlu { limit: 0.0 },
+        Activation::SquaredRelu { limit: 0.2 },
+    ];
+    let each = |[gpu, _]: [_; 2]| activations.map(|activation| (gpu, activation));
+    for (gpu, activation) in one_card().flat_map(each) {
+        let moe = layer_of(file, 2, activation);
         let matrix = moe.routed.sizes(ExpertId(0)).map(|size| size.0);
         let settings = Settings {
             card: room(file, 3),
@@ -1644,7 +1650,7 @@ fn a_load_times_the_copies_of_experts_to_the_cards() {
         let laid = Laid::placed(file, moe, [gpu], settings, 1);
         let state = laid.places.state();
         let up = &state.cards[0].link.up.prices;
-        let bytes = matrix.map(|bytes| Bytes(3 * bytes));
+        let bytes = matrix.map(|bytes| Bytes(activation.inner() * bytes + bytes));
         assert!(bytes.each().any(|bytes| up.times(bytes) > 0));
     }
 }

@@ -144,6 +144,22 @@ extern "C" __global__ void activate(float* gate, const float* up, const float* w
     }
 }
 
+// Turns each of the `n` values into its row's weight times the square of `limit * tanh(x / limit)`
+// where the value x is positive, else zero. Rows are as activate's, and so are those of `rows`.
+extern "C" __global__ void activate_squared(float* x, const float* weights, int hidden, size_t n, float limit,
+                                            uint8_t* rows) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float kept = x[i] > 0.0f ? __fmul_rn(limit, tanhf(__fdiv_rn(x[i], limit))) : 0.0f;
+        const float value = __fmul_rn(weights[i / hidden], __fmul_rn(kept, kept));
+        x[i] = value;
+        if (rows != nullptr) {
+            const int col = static_cast<int>(i % hidden);
+            round_group(value, rows + i / hidden * int8_row_bytes(hidden), hidden, col / 32, threadIdx.x % 32);
+        }
+    }
+}
+
 // Adds `from` to `to`, `n` floats, in place.
 extern "C" __global__ void add(float* to, const float* from, size_t n) {
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;

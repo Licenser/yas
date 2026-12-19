@@ -9,7 +9,7 @@ use crate::deepseek41::attention::attend;
 use crate::deepseek41::config::{AttentionSizes, Config};
 use crate::deepseek41::model::Model;
 use crate::deepseek41::rope::{Rope, Rotation};
-use crate::experts::activate;
+use crate::experts::activation::Activation;
 use crate::ops::{dot, rms_norm, sigmoid};
 use crate::payoff;
 use crate::tokens::{Position, TokenId};
@@ -216,7 +216,7 @@ impl Correcting<'_, '_, '_> {
         let (mut gate, mut up) = (vec![0.0; w.gate.rows()], vec![0.0; w.up.rows()]);
         w.gate.apply(&joined, &mut gate);
         w.up.apply(&joined, &mut up);
-        activate(&mut gate, &up, &[1.0], 0.0);
+        Activation::SwiGlu { limit: 0.0 }.apply(&mut gate, Some(&up), &[1.0]);
         let mut y = vec![0.0; dim];
         w.down.apply(&gate, &mut y);
         let mut low_rank = vec![0.0; q_rank];

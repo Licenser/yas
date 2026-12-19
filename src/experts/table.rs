@@ -1,9 +1,12 @@
 //! A layer's experts on a card in tables the GPU picks among by its own routes: it runs a few tokens'
 //! picks before the host knows them, and the host adds what the picked experts elsewhere give.
 
+use crate::experts::activation::Activation;
 use crate::experts::card::Card;
 use crate::experts::matrices::Matrices;
-use crate::experts::{Choice, Copies, ExpertId, Moe, Pick, Picked, Spread, picked_of};
+use crate::experts::{
+    Choice, Copies, ExpertId, Moe, Pick, Picked, Spread, activate_steps, picked_of,
+};
 use crate::gpu::{
     Buffer, Bytes, Download, Gpu, GpuError, GpuMatrix, Lane, MatrixTable, Slice, TokenPicks,
     Tokens, int8_row_bytes,
@@ -18,10 +21,10 @@ use std::time::Duration;
 /// expert elsewhere, so that its outputs are zeros.
 #[derive(Debug)]
 pub(super) struct Table {
-    /// The gates, then the ups, for one launch to multiply the picks with both.
-    gates_ups: MatrixTable,
+    /// The gates, where there are some, then the ups, for one launch to multiply the picks with both.
+    inner: MatrixTable,
     downs: MatrixTable,
-    limit: f32,
+    activation: Activation,
     /// The bytes of an expert, all of one size.
     each: Bytes,
 }
@@ -39,18 +42,18 @@ impl Table {
         gap: &mut Option<Arc<Buffer<u8>>>,
     ) -> Result<Option<Self>, GpuError> {
         let there = || copies.experts.iter().flatten();
-        let Some(limit) = there().next().map(|expert| expert.limit) else {
+        let Some(activation) = there().next().map(|expert| expert.activation) else {
             return Ok(None);
         };
         let matrices: Vec<Option<Matrices<&GpuMatrix>>> = (copies.experts.iter())
             .map(|copy| copy.as_ref()?.matrices_on(gpu))
             .collect();
-        let inner = |step: usize| {
+        let step = |step: usize| {
             matrices
                 .iter()
                 .map(move |m| Some(m.as_ref()?.inner()[step]))
         };
-        let gates_ups: Vec<Option<&GpuMatrix>> = (0..2).flat_map(inner).collect();
+        let inner: Vec<Option<&GpuMatrix>> = (0..activation.inner()).flat_map(step).collect();
         let downs: Vec<Option<&GpuMatrix>> =
             matrices.iter().map(|m| Some(m.as_ref()?.down)).collect();
         let shape = |m: &GpuMatrix| (m.kind(), m.rows(), m.cols());
@@ -60,31 +63,30 @@ impl Table {
                 gpu.multiplies_singles(&[first]) && there.all(|m| shape(m) == shape(first))
             })
         };
-        let (gates, ups) = gates_ups.split_at(copies.experts.len());
-        let first = [gates, ups, &downs].map(|matrices| matrices.iter().flatten().next());
-        let each = first.iter().flatten().map(|m| m.bytes().len()).sum();
-        let limits = there().all(|expert| expert.limit.to_bits() == limit.to_bits());
-        if !(limits && alike(&gates_ups) && alike(&downs)) {
+        let one = there().all(|expert| expert.activation == activation);
+        if !(one && alike(&inner) && alike(&downs)) {
             return Ok(None);
         }
         if copies.count() < copies.experts.len() {
-            let matrices = gates_ups.iter().chain(&downs).flatten();
+            let matrices = inner.iter().chain(&downs).flatten();
             let most = matrices.map(|m| m.bytes().len()).max().unwrap_or(0);
             grow(gap, gpu, most)?;
         }
+        let first = matrices.iter().flatten().next();
+        let each = first.map_or(0, |of| of.iter().map(|m| m.bytes().len()).sum());
         Ok(Some(Self {
-            gates_ups: gpu.matrix_table(&gates_ups, gap.as_ref())?,
+            inner: gpu.matrix_table(&inner, gap.as_ref())?,
             downs: gpu.matrix_table(&downs, gap.as_ref())?,
-            limit,
+            activation,
             each: Bytes(each),
         }))
     }
 
     /// Lets go of the matrices of expert `id`, whose copy in use changed.
     pub(super) fn let_go(&mut self, id: ExpertId) {
-        let up = self.downs.len() + id.0;
-        self.gates_ups.let_go(id.0);
-        self.gates_ups.let_go(up);
+        for step in 0..self.activation.inner() {
+            self.inner.let_go(step * self.downs.len() + id.0);
+        }
         self.downs.let_go(id.0);
     }
 
@@ -99,7 +101,7 @@ impl Table {
     }
 
     /// Puts the copies that `copies` has by now on `gpu` in the places let go of, where they are of the
-    /// others' shape and limit, with `gap` as in [`Table::of`]; gives whether they are.
+    /// others' shape and activation, with `gap` as in [`Table::of`]; gives whether they are.
     ///
     /// # Errors
     ///
@@ -117,22 +119,22 @@ impl Table {
         let fits = |id: usize| {
             copies.experts[id].as_ref().is_none_or(|expert| {
                 let alike = |of: Matrices<&GpuMatrix>| {
-                    of.inner().iter().all(|inner| self.gates_ups.takes(inner))
+                    of.inner().iter().all(|inner| self.inner.takes(inner))
                         && self.downs.takes(of.down)
                 };
-                expert.limit.to_bits() == self.limit.to_bits() && of(id).is_some_and(alike)
+                expert.activation == self.activation && of(id).is_some_and(alike)
             })
         };
         if copies.count() == 0 || !self.downs.open().all(fits) {
             return Ok(false);
         }
         if copies.count() < copies.experts.len() {
-            let most = self.gates_ups.matrix_bytes().max(self.downs.matrix_bytes());
+            let most = self.inner.matrix_bytes().max(self.downs.matrix_bytes());
             grow(gap, gpu, most)?;
         }
         let count = copies.experts.len();
-        let gates_ups = |place: usize| Some(of(place % count)?.inner()[place / count]);
-        gpu.mend_table(&mut self.gates_ups, gates_ups, gap.as_ref())?;
+        let inner = |place: usize| Some(of(place % count)?.inner()[place / count]);
+        gpu.mend_table(&mut self.inner, inner, gap.as_ref())?;
         gpu.mend_table(&mut self.downs, |id| Some(of(id)?.down), gap.as_ref())?;
         Ok(true)
     }
@@ -147,16 +149,17 @@ impl Table {
         weights: &Slice<f32>,
     ) -> Result<Buffer<f32>, GpuError> {
         let gpu = kernels.gpu;
-        let (count, hidden) = (picks.ids.len(), self.gates_ups.rows());
+        let (count, hidden) = (picks.ids.len(), self.inner.rows());
+        let steps = self.activation.inner();
         // SAFETY: the products write every float before the activation reads it.
-        let mut both = unsafe { gpu.unwritten::<f32>(2 * count * hidden) }?;
-        gpu.picked_int8_products(&self.gates_ups, picks, (rounded, stride), 2, &mut both)?;
-        let (mut gate, up) = both.split_at_mut(count * hidden);
+        let mut hiddens = unsafe { gpu.unwritten::<f32>(steps * count * hidden) }?;
+        gpu.picked_int8_products(&self.inner, picks, (rounded, stride), steps, &mut hiddens)?;
         let stride = int8_row_bytes(hidden);
         // SAFETY: the activation writes every group of every row.
         let mut activated = unsafe { gpu.unwritten::<u8>(count * stride) }?;
         let (weights, rows) = (weights.slice(..), &mut activated.slice_mut(..));
-        kernels.activate(&mut gate, &up.as_view(), &weights, self.limit, Some(rows))?;
+        let by = self.activation;
+        activate_steps(kernels, &mut hiddens, hidden, &weights, by, Some(rows))?;
         // SAFETY: the products write every float before the sum reads it.
         let mut products = unsafe { gpu.unwritten::<f32>(count * self.downs.rows()) }?;
         let picks = TokenPicks {

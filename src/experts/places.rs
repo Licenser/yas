@@ -1176,13 +1176,19 @@ impl<'a> State<'a> {
         !lends && self.cards.get(c).is_none_or(runs_all)
     }
 
-    /// Learns from the load how fast its files were read and the matrices' `copies` to the cards went: three
-    /// like one of those bring an expert.
+    /// Learns from the load how fast its files were read and the matrices' `copies` to the cards went: as
+    /// many like one of those bring an expert as it has matrices.
     fn loaded(&mut self, copies: &[CopyTime]) {
+        let mut layers = self.layers.iter().flatten();
+        let matrices =
+            (layers.next()).map_or(0, |layer| layer.routed.file(ExpertId(0)).iter().count());
         for CopyTime { gpu, bytes, took } in copies {
             let cards = self.cards.iter_mut();
             for card in cards.filter(|card| card.gpu.ordinal() == *gpu) {
-                card.link.up.prices.push(Bytes(3 * bytes.0), 3 * *took);
+                card.link.up.prices.push(
+                    Bytes(matrices * bytes.0),
+                    iter::repeat_n(*took, matrices).sum(),
+                );
             }
         }
         let files = self.layers.iter().flatten().map(|layer| layer.gguf);
@@ -1301,7 +1307,7 @@ impl<'a> State<'a> {
             }
             if let Some((card, slot, planned)) = card {
                 let matrices = planned.map(|planned| placed.take(planned));
-                let copy = Expert::new(matrices, layer.routed.limit(id));
+                let copy = Expert::new(matrices, layer.routed.activation(id));
                 self.cards[card].put((row, id), slot, copy);
                 let heat = self.heats.of((row, id));
                 self.cards[card].list((row, id), heat, layer.backed[id.0]);

@@ -1,5 +1,5 @@
 use super::{Match, Ngrams, Norm, RowKernels, Score, Squares};
-use crate::experts::activate;
+use crate::experts::activation::Activation;
 use crate::fixture::assert_close;
 use crate::gpu::{Architecture, architecture, each_architecture, in_turn, int8_row_bytes};
 use crate::ops::{rms_norm, sigmoid};
@@ -198,8 +198,8 @@ proptest! {
         prop_assert_eq!(bits(&gpu.download(&got).unwrap()), bits(&want));
     }
 
-    /// The GPU activates an expert's hidden rows as the host does, with and without a limit, up to
-    /// the rounding of `exp`.
+    /// The GPU activates an expert's hidden rows as the host does, with and without a limit or a
+    /// gate, up to the rounding of `exp` and `tanh`.
     #[test]
     fn gates_activate_as_on_the_host(
         architecture in architecture(),
@@ -208,17 +208,21 @@ proptest! {
             vec(-30.0_f32..30.0, rows * hidden),
             vec(0.0_f32..2.0, rows),
         )),
-        limit in select(vec![0.0, 7.0, 10.0]),
+        activation in select(vec![
+            Activation::SwiGlu { limit: 0.0 },
+            Activation::SwiGlu { limit: 7.0 },
+            Activation::SquaredRelu { limit: 16.0 },
+        ]),
     ) {
         let kernels = kernels_of(architecture);
         let gpu = kernels.gpu;
         let mut want = gate.clone();
-        activate(&mut want, &up, &weights, limit);
+        activation.apply(&mut want, Some(&up), &weights);
         let mut got = gpu.upload(&gate).unwrap();
         let weights = gpu.upload(&weights).unwrap();
         let up = gpu.upload(&up).unwrap();
         kernels
-            .activate(&mut got.slice_mut(..), &up.slice(..), &weights.slice(..), limit, None)
+            .activate(&mut got.slice_mut(..), Some(&up.slice(..)), &weights.slice(..), activation, None)
             .unwrap();
         assert_close(&gpu.download(&got).unwrap(), &want, 1e-6, "activations");
     }
@@ -234,21 +238,24 @@ proptest! {
             vec(-30.0_f32..30.0, rows * 32 * groups),
             vec(0.0_f32..2.0, rows),
         )),
-        limit in select(vec![0.0, 7.0]),
+        activation in select(vec![
+            Activation::SwiGlu { limit: 7.0 },
+            Activation::SquaredRelu { limit: 16.0 },
+        ]),
     ) {
         let kernels = kernels_of(architecture);
         let gpu = kernels.gpu;
         let (up, weights) = (gpu.upload(&up).unwrap(), gpu.upload(&weights).unwrap());
         let mut alone = gpu.upload(&gate).unwrap();
         kernels
-            .activate(&mut alone.slice_mut(..), &up.slice(..), &weights.slice(..), limit, None)
+            .activate(&mut alone.slice_mut(..), Some(&up.slice(..)), &weights.slice(..), activation, None)
             .unwrap();
         let mut got = gpu.upload(&gate).unwrap();
         let mut rows = gpu.zeroed::<u8>(gate.len() / hidden * int8_row_bytes(hidden)).unwrap();
         let mut view = rows.slice_mut(..);
         let weights = weights.slice(..);
         kernels
-            .activate(&mut got.slice_mut(..), &up.slice(..), &weights, limit, Some(&mut view))
+            .activate(&mut got.slice_mut(..), Some(&up.slice(..)), &weights, activation, Some(&mut view))
             .unwrap();
         let floats = |v| bits(&gpu.download(v).unwrap());
         prop_assert_eq!(floats(&got), floats(&alone), "floats");

@@ -152,6 +152,7 @@ group! {
         add_picks,
         route,
         activate,
+        activate_squared,
         add,
         likeliest,
         likeliest_shares,

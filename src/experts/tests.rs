@@ -1,6 +1,7 @@
+use super::activation::Activation;
 use super::fixture::{
-    EXPERTS, Laid, MEMORY, both, cards, copies_on, decoded, drawn, drawn_as, layer_in, on,
-    read_dense,
+    EXPERTS, Laid, MEMORY, both, cards, copies_on, decoded, drawn, drawn_as, layer_in, layer_of,
+    on, read_dense,
 };
 use super::places::Settings;
 use super::{
@@ -72,14 +73,30 @@ fn drawn_on(
     cards: impl IntoIterator<Item = &'static Gpu>,
     seat: impl Fn(usize) -> Seat,
 ) -> Laid<'static> {
-    let moe = layer_in(gguf, 2, 0.0);
+    activated_on(gguf, GATED, cards, seat)
+}
+
+/// As [`drawn_on`], the experts activated by `activation`.
+fn activated_on(
+    gguf: &'static Gguf,
+    activation: Activation,
+    cards: impl IntoIterator<Item = &'static Gpu>,
+    seat: impl Fn(usize) -> Seat,
+) -> Laid<'static> {
+    let moe = layer_of(gguf, 2, activation);
     Laid::new(gguf, moe, cards, Settings::default(), seat)
 }
+
+/// Experts with a gate, unclamped.
+const GATED: Activation = Activation::SwiGlu { limit: 0.0 };
+
+/// Experts without one, whose drawn activations reach the bend of the clamp.
+const SQUARED: Activation = Activation::SquaredRelu { limit: 0.2 };
 
 /// The expert `id` of `moe` in memory of its own, for the host to run alone.
 fn alone<'a>(moe: &Moe<'a>, id: ExpertId) -> Expert<'a> {
     let host = |matrix| Weights::Host(Resident::copy(matrix));
-    Expert::new(moe.routed.file(id).map(host), moe.routed.limit(id))
+    Expert::new(moe.routed.file(id).map(host), moe.routed.activation(id))
 }
 
 /// The bits of `values`.
@@ -111,9 +128,13 @@ fn the_loader_limits_routed_and_shared_experts_apart() {
     config.layers[0].shared_swiglu_limit = routed + 1.0;
     let moe = Loader::new(TINY.gguf(), config).moe(0).unwrap();
     for id in (0..moe.routed.count()).map(ExpertId) {
-        assert_eq!(moe.routed.limit(id).to_bits(), routed.to_bits());
+        let want = Activation::SwiGlu { limit: routed };
+        assert_eq!(moe.routed.activation(id), want);
     }
-    assert_eq!(shared_of(&moe).limit.to_bits(), (routed + 1.0).to_bits());
+    let want = Activation::SwiGlu {
+        limit: routed + 1.0,
+    };
+    assert_eq!(shared_of(&moe).activation, want);
 }
 
 #[test]
@@ -211,12 +232,13 @@ fn picks_the_gpu_runs_by_itself_leave_gaps_for_experts_elsewhere() {
     let mut rng = StdRng::seed_from_u64(41);
     let (dim, used) = (256, 4);
     let files = [GgmlType::Q8_0, GgmlType::IQ1_M].map(|kind| drawn(42, dim, |_| [kind; 3]));
-    for (file, cards) in files
+    let layers = [(files[0], GATED), (files[1], GATED), (files[1], SQUARED)];
+    for ((file, activation), cards) in layers
         .into_iter()
-        .flat_map(|file| iter::repeat(file).zip(cards()))
+        .flat_map(|layer| iter::repeat(layer).zip(cards()))
     {
         let laid = |seat: fn(usize) -> Seat| {
-            let moe = layer_in(file, used, 0.0);
+            let moe = layer_of(file, used, activation);
             Laid::new(file, moe, cards, Settings::default(), seat)
         };
         let whole = laid(LIES[0].1);
@@ -375,16 +397,21 @@ fn off_by(got: &[f32], want: &[f32]) -> f64 {
 fn experts_of_any_type_and_width_give_the_hosts_outputs() {
     let mut rng = StdRng::seed_from_u64(13);
     let types = |e: usize| [[GgmlType::Q8_0, GgmlType::F32, GgmlType::BF16][e % 3]; 3];
-    for (dim, file) in [
-        (160, drawn(14, 160, |_| [GgmlType::Q8_0; 3])),
-        (128, drawn(14, 128, types)),
+    let files = [
+        drawn(14, 160, |_| [GgmlType::Q8_0; 3]),
+        drawn(14, 128, types),
+    ];
+    for (dim, file, activation) in [
+        (160, files[0], GATED),
+        (128, files[1], GATED),
+        (128, files[1], SQUARED),
     ] {
-        let host = drawn_on(file, [], |_| MEMORY);
+        let host = activated_on(file, activation, [], |_| MEMORY);
         let each = [1, 3, 40].map(|tokens| evenly(tokens * dim, &mut rng));
         let each = each.map(|x| (host.run(&x), x));
         for cards in cards() {
             for (lie, seat) in LIES {
-                let layer = drawn_on(file, cards, seat);
+                let layer = activated_on(file, activation, cards, seat);
                 for (want, x) in &each {
                     let off = off_by(&layer.run(x), want);
                     let tokens = x.len() / dim;
@@ -408,7 +435,17 @@ struct Copied {
 impl Copied {
     /// The layer in `gguf`, with copies of the experts `there` names.
     fn new(gpu: &'static Gpu, gguf: &'static Gguf, there: impl Fn(usize) -> bool) -> Self {
-        let mut moe = layer_in(gguf, 2, 0.0);
+        Self::activated(gpu, gguf, GATED, there)
+    }
+
+    /// As [`Copied::new`], the experts activated by `activation`.
+    fn activated(
+        gpu: &'static Gpu,
+        gguf: &'static Gguf,
+        activation: Activation,
+        there: impl Fn(usize) -> bool,
+    ) -> Self {
+        let mut moe = layer_of(gguf, 2, activation);
         read_dense(&mut moe, Some(gpu));
         let copies = copies_on(&moe, gpu, there);
         Self { moe, copies }
@@ -456,15 +493,16 @@ fn a_single_tokens_experts_together_add_the_floats_of_each_alone() {
         let steps = |_| [GgmlType::Q8_0, GgmlType::Q8_0, GgmlType::IQ1_M];
         let each = |e| [[GgmlType::Q8_0, GgmlType::IQ1_M, GgmlType::IQ3_S][e % 3]; 3];
         let files = [
-            drawn(17, 128, |_| [GgmlType::Q8_0; 3]),
-            drawn(17, 256, |_| [GgmlType::IQ1_M; 3]),
-            drawn(17, 256, steps),
-            drawn(17, 256, each),
+            (drawn(17, 128, |_| [GgmlType::Q8_0; 3]), GATED),
+            (drawn(17, 256, |_| [GgmlType::IQ1_M; 3]), GATED),
+            (drawn(17, 256, steps), GATED),
+            (drawn(17, 256, each), GATED),
+            (drawn(17, 256, each), SQUARED),
         ];
         let picks = token_picks(&[(0, 0.7), (2, 0.4), (3, 1.1), (7, 0.2)]);
         let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
-        for (l, file) in files.into_iter().enumerate() {
-            let layer = Copied::new(gpu, file, |e| e != 1);
+        for (l, (file, activation)) in files.into_iter().enumerate() {
+            let layer = Copied::activated(gpu, file, activation, |e| e != 1);
             let dim = layer.moe.width();
             let [x, start] = [(); 2].map(|()| evenly(dim, &mut rng));
             let on = |id: ExpertId| layer.copies.get(id);
@@ -487,8 +525,13 @@ fn a_few_tokens_experts_share_their_rounding_as_with_their_own() {
         let gpu = kernels.gpu;
         let mut rng = StdRng::seed_from_u64(21);
         let bits = |out: &Slice<f32>| bits(&gpu.download(out).unwrap());
-        for kind in [GgmlType::Q8_0, GgmlType::IQ1_M] {
-            let Copied { moe, copies } = Copied::new(gpu, drawn(22, 256, |_| [kind; 3]), |_| true);
+        for (kind, activation) in [
+            (GgmlType::Q8_0, GATED),
+            (GgmlType::IQ1_M, GATED),
+            (GgmlType::IQ1_M, SQUARED),
+        ] {
+            let file = drawn(22, 256, |_| [kind; 3]);
+            let Copied { moe, copies } = Copied::activated(gpu, file, activation, |_| true);
             assert!(shared_of(&moe).few_matrices(gpu, 3).is_some(), "{kind:?}");
             let dim = moe.width();
             let on = |id: ExpertId| copies.get(id);
@@ -583,8 +626,8 @@ fn an_expert_on_the_gpu_gives_the_hosts_outputs() {
     let file = drawn(20, 128, |e| [[GgmlType::BF16, GgmlType::F32][e % 2]; 3]);
     for kernels in KERNELS.each() {
         let gpu = kernels.gpu;
-        for limit in [0.0, 0.05] {
-            let moe = layer_in(file, 2, limit);
+        for activation in [GATED, Activation::SwiGlu { limit: 0.05 }, SQUARED] {
+            let moe = layer_of(file, 2, activation);
             let dim = moe.width();
             let copies = copies_on(&moe, gpu, |_| true);
             for id in (0..3).map(ExpertId) {
@@ -597,12 +640,37 @@ fn an_expert_on_the_gpu_gives_the_hosts_outputs() {
                     let got = (copies.get(id).unwrap())
                         .apply_on_gpu(kernels, &x, &weights.slice(..))
                         .unwrap();
-                    let what = format!("expert {id:?} within {limit}, {tokens} tokens");
+                    let what = format!("expert {id:?} by {activation:?}, {tokens} tokens");
                     assert_close(&gpu.download(&got).unwrap(), &want, 1e-6, &what);
                 }
             }
         }
     }
+}
+
+/// An expert without a gate gives its down matrix the squares of its positive products, clamped
+/// smoothly.
+#[test]
+fn an_expert_without_a_gate_squares_its_clamped_products() {
+    let dim = 64;
+    let moe = layer_of(drawn(44, dim, |_| [GgmlType::F32; 3]), 2, SQUARED);
+    let x = evenly(dim, &mut StdRng::seed_from_u64(45));
+    let file = moe.routed.file(ExpertId(0));
+    let times = |matrix: &Matrix, x: &[f32]| -> Vec<f32> {
+        let mut row = vec![0.0; matrix.cols()];
+        (0..matrix.rows())
+            .map(|r| {
+                matrix.row(r, &mut row);
+                row.iter().zip(x).map(|(a, b)| a * b).sum()
+            })
+            .collect()
+    };
+    let activated: Vec<f32> = (times(&file.inner()[0], &x).into_iter())
+        .map(|v| 0.7 * (0.2 * (v / 0.2).tanh()).max(0.0).powi(2))
+        .collect();
+    let mut got = vec![0.0; dim];
+    alone(&moe, ExpertId(0)).apply(&x, &[0.7], &mut got);
+    assert_close(&got, &times(&file.down, &activated), 1e-6, "outputs");
 }
 
 /// A step waiting on a value that a failed step never sets fails too, so the job ends.

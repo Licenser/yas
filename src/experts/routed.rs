@@ -1,5 +1,6 @@
 //! A layer's routed experts in memory, the last of the places they lie in.
 
+use crate::experts::activation::Activation;
 use crate::experts::matrices::Matrices;
 use crate::experts::{Copies, DECODED, Expert, ExpertId, PickedIn, Picks};
 use crate::gpu::{Arriving, Bytes, CopyMemory, Gpu, GpuError, GpuMatrix, SPAN_ALIGN};
@@ -24,7 +25,7 @@ pub struct Routed<'a> {
     /// Each expert's matrices in the model's file.
     file: Vec<Matrices<Matrix<'a>>>,
     /// What each expert's activations are clamped to, when positive.
-    limits: Vec<f32>,
+    activations: Vec<Activation>,
     /// The places in memory of every layer's experts, once they are read.
     spaces: OnceLock<Arc<[Space]>>,
     /// Which of `spaces` holds each expert, or [`NOWHERE`].
@@ -48,7 +49,7 @@ impl<'a> Routed<'a> {
         };
         Self {
             file: experts.iter().map(matrices).collect(),
-            limits: experts.iter().map(|expert| expert.limit).collect(),
+            activations: experts.iter().map(|expert| expert.activation).collect(),
             spaces: OnceLock::new(),
             homes: experts.iter().map(|_| AtomicUsize::new(NOWHERE)).collect(),
             picked: [(); 2].map(|()| experts.iter().map(|_| AtomicU32::new(0)).collect()),
@@ -84,8 +85,8 @@ impl<'a> Routed<'a> {
     }
 
     /// What expert `id`'s activations are clamped to, when positive.
-    pub(super) fn limit(&self, id: ExpertId) -> f32 {
-        self.limits[id.0]
+    pub(super) fn activation(&self, id: ExpertId) -> Activation {
+        self.activations[id.0]
     }
 
     /// Has the experts lie in `spaces`, which hold those of every layer.
@@ -128,7 +129,7 @@ impl<'a> Routed<'a> {
     ) -> Expert<'g> {
         let matrices = self.file[id.0].with(matrices);
         let matrices = matrices.map(|matrix| Weights::Gpu(gpu, matrix));
-        Expert::new(matrices, self.limits[id.0])
+        Expert::new(matrices, self.activations[id.0])
     }
 
     /// A copy of expert `id` on `gpu` in GPU memory of its own, queued on the GPU's copies.

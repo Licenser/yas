@@ -1,5 +1,6 @@
 //! Layers of experts for the tests, and places to run them in.
 
+use super::activation::Activation;
 use super::matrices::Matrices;
 use super::placement::Seat;
 use super::places::{Blocks, Held, Places, Settings};
@@ -120,9 +121,14 @@ pub(super) fn decoded(tensor: &Spec) -> Spec {
     spec(&tensor.name, GgmlType::F32, &tensor.dims, data)
 }
 
-/// The layer in `gguf`, its matrices still there: a token goes to `used` experts, whose activations
-/// are clamped to `limit`.
+/// The layer in `gguf`, its matrices still there: a token goes to `used` gated experts, whose
+/// activations are clamped to `limit`.
 pub(super) fn layer_in(gguf: &Gguf, used: usize, limit: f32) -> Moe<'_> {
+    layer_of(gguf, used, Activation::SwiGlu { limit })
+}
+
+/// As [`layer_in`], the experts of the matrices that `activation` takes.
+pub(super) fn layer_of(gguf: &Gguf, used: usize, activation: Activation) -> Moe<'_> {
     let weights = |name: &str| {
         let tensor = gguf.tensor(name).unwrap();
         Weights::Mapped(Matrix::new(tensor.kind, tensor.shape.dims(), tensor.bytes).unwrap())
@@ -138,7 +144,11 @@ pub(super) fn layer_in(gguf: &Gguf, used: usize, limit: f32) -> Moe<'_> {
     let router = Router::new(router, vec![0.0; count], picking);
     let expert = |e: usize| {
         let [gate, up, down] = [0, 1, 2].map(|m| weights(&format!("{e}.{m}")));
-        Expert::new(Matrices::gated(gate, up, down), limit)
+        let matrices = match activation {
+            Activation::SwiGlu { .. } => Matrices::gated(gate, up, down),
+            Activation::SquaredRelu { .. } => Matrices::plain(up, down),
+        };
+        Expert::new(matrices, activation)
     };
     let experts: Vec<Expert> = (0..count).map(expert).collect();
     Moe::new(router, &experts, Some(expert(count)))
@@ -157,7 +167,7 @@ pub(super) fn copies_on<'a>(
     {
         let matrices = moe.routed.file(id).map(|matrix| gpu.matrix(&matrix));
         let matrices = matrices.map(|matrix| Weights::Gpu(gpu, matrix.unwrap()));
-        copies.put(id, Expert::new(matrices, moe.routed.limit(id)));
+        copies.put(id, Expert::new(matrices, moe.routed.activation(id)));
     }
     copies
 }
