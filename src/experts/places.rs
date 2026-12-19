@@ -321,7 +321,7 @@ impl<'a> Places<'a> {
         };
         let sizes = |(row, id): Owner| state.layer(row).routed.sizes(id);
         let seat = |copied: usize| {
-            let free = host::available();
+            let free = host::lockable();
             let left = |of: Bytes| Bytes(of.0.saturating_sub(plan.in_memory().0));
             let (free, most) = (free.map(left), self.most.map(left));
             let rooms = rooms(copied);

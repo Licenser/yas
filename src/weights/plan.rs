@@ -168,7 +168,7 @@ impl<'a> Plan<'a> {
                 Ok(Piece { from, len })
             })
             .collect::<Result<Vec<_>, ReadError>>()?;
-        let free = host::available();
+        let free = host::lockable();
         fits(to_memory, free, most)?;
         let in_memory: Vec<Matrix<'a>> = slots.iter().filter_map(Slot::in_memory).collect();
         let mut region = Region::new(&in_memory).map_err(ReadError::Memory)?;

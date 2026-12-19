@@ -103,13 +103,25 @@ pub(crate) fn block(path: &Path) -> usize {
 /// The memory programs can still take without swapping, where the system tells it: what is free or
 /// given back when it is asked for, within what the process's control groups leave it.
 pub(crate) fn available() -> Option<Bytes> {
+    available_beside(0)
+}
+
+/// As [`available`], the memory that can be locked for the GPUs: none of the regions that the kernel
+/// keeps for what it can move.
+pub(crate) fn lockable() -> Option<Bytes> {
+    let zones = fs::read_to_string("/proc/zoneinfo").unwrap_or_default();
+    available_beside(movable(&zones))
+}
+
+/// What is [`available`] beside `apart` bytes of the machine's.
+fn available_beside(apart: usize) -> Option<Bytes> {
     let machine = field(&fs::read_to_string("/proc/meminfo").ok()?, "MemAvailable")?;
     let cached = fs::read_to_string("/proc/spl/kstat/zfs/arcstats");
     let evictable = cached.ok().and_then(|stats| evictable(&stats)).unwrap_or(0);
     let groups = fs::read_to_string("/proc/self/cgroup").ok();
     let path = groups.as_deref().and_then(group);
     let left = path.and_then(|path| left_in(Path::new("/sys/fs/cgroup"), path));
-    let free = machine.0 + evictable;
+    let free = (machine.0 + evictable).saturating_sub(apart);
     Some(Bytes(left.map_or(free, |left| left.min(free))))
 }
 
@@ -125,6 +137,13 @@ pub(crate) fn room(taken: Bytes, free: Option<Bytes>, most: Option<Bytes>) -> By
 fn evictable(stats: &str) -> Option<usize> {
     let size = number(stats, "size")?;
     Some(size.saturating_sub(number(stats, "c_min")?))
+}
+
+/// The bytes of the regions for memory that can be moved, in all of `zones`, the text of
+/// `/proc/zoneinfo`.
+fn movable(zones: &str) -> usize {
+    let pages = zones.lines().filter_map(|line| number(line, "cma"));
+    pages.sum::<usize>() * page()
 }
 
 /// The number at the end of the line of `stats` that starts with `name`.

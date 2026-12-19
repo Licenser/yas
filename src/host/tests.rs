@@ -1,6 +1,6 @@
 use super::{
-    available, block, evictable, group, interleave, left_in, list, make_writable, near, page,
-    read_into, room,
+    available, block, evictable, group, interleave, left_in, list, make_writable, movable, near,
+    page, read_into, room,
 };
 use crate::gpu::Bytes;
 use memmap2::MmapMut;
@@ -25,6 +25,15 @@ fn zfs_gives_back_its_cache_down_to_its_floor() {
     assert_eq!(evictable(stats), Some(700));
     assert_eq!(evictable("size 4 200\nc_min 4 300\n"), Some(0));
     assert_eq!(evictable("name type data\n"), None);
+}
+
+/// The kernel's regions for memory that can be moved count in every zone, whatever of them is free.
+#[test]
+fn memory_kept_for_what_can_be_moved_is_found_in_every_zone() {
+    let zones = "Node 0, zone    DMA32\n  pages free     9\n        cma      3\n      nr_free_cma  2\n\
+                 Node 0, zone   Normal\n        cma      40\n      nr_free_cma  7\n";
+    assert_eq!(movable(zones), 43 * page());
+    assert_eq!(movable("Node 0, zone   Normal\n  pages free     9\n"), 0);
 }
 
 #[test]
