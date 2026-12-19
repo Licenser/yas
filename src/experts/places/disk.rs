@@ -3,7 +3,7 @@
 
 use super::Layer;
 use crate::experts::card::{Backed, Card, Copied};
-use crate::experts::costs::Rate;
+use crate::experts::costs::{PerToken, Rate, Worth};
 use crate::experts::heat::{Heat, Heats};
 use crate::experts::routed::Home;
 use crate::experts::{ExpertId, Owner};
@@ -41,6 +41,10 @@ pub(super) struct Disk<'a> {
     free: Vec<Home>,
     /// What a read of one expert that a layer waits for takes, in seconds a byte.
     pub(super) one: Rate,
+    /// How many experts left memory for copies before such a read was timed.
+    pub(super) untimed: usize,
+    /// Experts on cards that gave up their places in memory, until the cards list them so.
+    pub(super) alone: Vec<Owner>,
     /// The copies out of memory that the last pass queued.
     pub(super) queued: Option<Copied>,
 }
@@ -142,8 +146,17 @@ impl<'a> Disk<'a> {
             ahead: None,
             free: Vec::new(),
             one: Rate::default(),
+            untimed: 0,
+            alone: Vec::new(),
             queued: None,
         })
+    }
+
+    /// What it takes to read an expert of `bytes` again whenever it is picked, `rate` times a token,
+    /// once reads were timed.
+    pub(super) fn again(&self, rate: f64, bytes: Bytes) -> Option<PerToken> {
+        let read = self.one.typical()? * timings::count(bytes.0);
+        Some(PerToken(rate * read))
     }
 
     /// The row of the layer whose experts are read ahead.
@@ -186,6 +199,16 @@ impl<'a> Disk<'a> {
     }
 }
 
+/// Whether an expert that memory holds may give its place there up to another: one of `cards` runs it
+/// for good, and no copy of it is on its way.
+pub(super) fn gives(cards: &[Card], expert: Owner) -> bool {
+    cards.iter().any(|card| card.runs_for_good(expert))
+        && (cards.iter().filter(|card| card.holds(expert))).all(|card| card.runs(expert))
+}
+
+/// Experts that may make way, with the bytes of their places in memory, the first to do so last.
+type Leaving = Vec<(Heat, Owner, Bytes)>;
+
 /// What brings experts from disk into memory.
 #[derive(Debug)]
 pub(in crate::experts) struct Fetch<'p, 'a> {
@@ -193,14 +216,15 @@ pub(in crate::experts) struct Fetch<'p, 'a> {
     pub(super) layers: &'p mut [Option<Layer<'a>>],
     pub(super) cards: &'p [Card<'a>],
     pub(super) heats: &'p Heats,
+    pub(super) worth: &'p mut Worth,
     /// The row of the next layer of a long pass, which picks nearly all of its experts.
     pub(super) next: Option<usize>,
 }
 
 impl<'a> Fetch<'_, 'a> {
     /// Reads those of the experts `ids` of the layer of row `row` that lie on disk alone into memory,
-    /// each over one of the coldest of its size that no card holds, and begins to read those of the
-    /// next layer.
+    /// each over that of its size whose place is worth the least, and begins to read those of the next
+    /// layer.
     ///
     /// # Errors
     ///
@@ -231,12 +255,14 @@ impl<'a> Fetch<'_, 'a> {
                 self.give_back(reading.expert);
             }
         }
-        let mut leaving = self.leaving(row);
+        let (mut leaving, mut kept) = self.leaving(row);
         let late = coming.len() + missing.len();
         let homes = missing.into_iter().try_for_each(|id| {
             // A larger place only where none of its own size is left: a larger expert may need it.
-            let home = self.home((row, id), &mut leaving, Bytes::eq);
-            coming.push(home.or_else(|| self.home((row, id), &mut leaving, Bytes::ge))?);
+            let home = (self.home((row, id), &mut leaving, Bytes::eq))
+                .or_else(|| self.home((row, id), &mut leaving, Bytes::ge))
+                .or_else(|| self.home((row, id), &mut kept, Bytes::ge));
+            coming.push(home?);
             Some(())
         });
         let one = match &coming[..] {
@@ -307,7 +333,7 @@ impl<'a> Fetch<'_, 'a> {
     fn home(
         &mut self,
         expert: Owner,
-        leaving: &mut Vec<(Heat, Owner, Bytes)>,
+        leaving: &mut Leaving,
         fits: fn(&Bytes, &Bytes) -> bool,
     ) -> Option<Coming> {
         let (row, id) = expert;
@@ -329,33 +355,59 @@ impl<'a> Fetch<'_, 'a> {
         let layer = self.layers[row].as_mut().expect("a layer that joined");
         layer.backed[old.0] = Backed::No;
         let (home, left) = (layer.routed.leave(old), Some((row, old)));
+        if self.cards.iter().any(|card| card.holds((row, old))) {
+            self.worth.give_up();
+            self.disk.alone.push((row, old));
+        }
         Some(Coming { id, home, left })
     }
 
-    /// The experts that may make way while the layer of row `row` runs, the first to do so last, with
-    /// the bytes of their places: the coldest, and in a long pass those of the layers behind before
-    /// them. Copies of the experts of that layer and of those beside it may be on their way to a GPU,
-    /// so they stay.
-    fn leaving(&self, row: usize) -> Vec<(Heat, Owner, Bytes)> {
-        let mut leaving = Vec::new();
+    /// The experts that may make way while the layer of row `row` runs, and those that do only where
+    /// none of these is left. First go spare ones that a card runs too, the hottest before the others,
+    /// as swaps need it last; then those that no card holds, the coldest first, and in a long pass
+    /// those of the layers behind before them. The others that a card runs too go where reading the
+    /// next again costs more than their swaps save. Copies of the experts of that layer and of those
+    /// beside it may be on their way to a GPU, so they stay.
+    fn leaving(&self, row: usize) -> (Leaving, Leaving) {
+        let (mut leaving, mut twice) = (Leaving::new(), Leaving::new());
         for (other, layer) in self.layers.iter().enumerate() {
             let Some(layer) = layer.as_ref().filter(|_| other.abs_diff(row) > 1) else {
                 continue;
             };
             for id in (0..layer.routed.count()).map(ExpertId) {
                 let expert = (other, id);
-                if layer.backed[id.0] == Backed::Yes
-                    && !self.cards.iter().any(|card| card.holds(expert))
-                    && let Some(space) = layer.routed.space(id)
-                {
-                    leaving.push((self.heats.of(expert), expert, space.size()));
+                let Some(space) =
+                    (layer.routed.space(id)).filter(|_| layer.backed[id.0] == Backed::Yes)
+                else {
+                    continue;
+                };
+                let place = (self.heats.of(expert), expert, space.size());
+                if !self.cards.iter().any(|card| card.holds(expert)) {
+                    leaving.push(place);
+                } else if gives(self.cards, expert) {
+                    twice.push(place);
                 }
             }
         }
         let behind = |other: usize| self.next.is_some() && other < row;
         leaving
             .sort_unstable_by_key(|&(heat, expert, _)| (behind(expert.0), Reverse((heat, expert))));
-        leaving
+        twice.sort_unstable();
+        let spare = twice.split_off(twice.len().saturating_sub(self.worth.spare()));
+        let saves = self.worth.of_copy().filter(|_| self.next.is_none());
+        if let Some(saves) = saves {
+            let dearer = |&(_, expert, bytes): &(Heat, Owner, Bytes)| {
+                let again = self.disk.again(self.heats.rate(expert), bytes);
+                again.is_some_and(|again| again > saves)
+            };
+            let colder = leaving.split_off(leaving.partition_point(dearer));
+            if !leaving.is_empty() {
+                leaving.append(&mut twice);
+            }
+            leaving.extend(colder);
+        }
+        leaving.extend(spare);
+        (leaving, twice)
     }
 
     /// Reads the experts of `coming`, of the layer of row `row`, each into its place, on the crew.
@@ -370,7 +422,7 @@ impl<'a> Fetch<'_, 'a> {
 
     /// Begins to read the experts of the layer of row `row` that lie on disk alone, the hottest first,
     /// into places of their own size that `leaving` give up.
-    fn begin(&mut self, row: usize, leaving: &mut Vec<(Heat, Owner, Bytes)>) {
+    fn begin(&mut self, row: usize, leaving: &mut Leaving) {
         let ids = (0..self.layer(row).routed.count()).map(ExpertId);
         let mut ids: Vec<ExpertId> = ids.filter(|&id| self.lacks((row, id))).collect();
         ids.sort_by_key(|&id| Reverse(self.heats.of((row, id))));

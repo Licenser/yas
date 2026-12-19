@@ -10,13 +10,13 @@ mod tests;
 
 use crate::experts::ahead::{Ahead, Handing, Hottest, Next};
 use crate::experts::card::{Backed, Card, Copied};
-use crate::experts::costs::{Costs, Prices, Told};
+use crate::experts::costs::{Costs, PerToken, Prices, Told, Worth};
 use crate::experts::heat::{Heat, Heats, Weight};
 use crate::experts::limits::{
     AHEAD_SHARE, LENT_AHEAD, MOST_ARRIVING, PREFETCH_TOKENS, READY, SPARE, STEP_TOKENS,
 };
 use crate::experts::placement::{Room, Seat, making_way, seats_within, tell_less};
-use crate::experts::places::disk::{Disk, Fetch};
+use crate::experts::places::disk::{Disk, Fetch, gives};
 use crate::experts::profile::Profile;
 use crate::experts::routed::{Home, Routed, copy_layers};
 use crate::experts::table::{Known, Picking};
@@ -46,7 +46,8 @@ pub struct Settings<'p> {
     /// The heat each expert starts with; as hot as one another without.
     pub profile: Option<&'p Profile>,
     /// The most bytes of memory that hold experts on the GPUs too, so that hotter ones may take
-    /// their slots at once; as many as a few passes need unless set.
+    /// their slots at once; unless set, as many as a few passes need at first, and then as save more
+    /// time than reading others from disk takes.
     pub ram: Option<Bytes>,
     /// The bytes of memory that weights are to keep within, those experts among them: the coldest of
     /// the others stay on disk beyond it, as far as they may.
@@ -158,6 +159,9 @@ struct Trade {
 /// comes first, of equally hot ones the one on the later card.
 type Givers = BTreeMap<Bytes, BinaryHeap<(Heat, usize, Owner)>>;
 
+/// The experts that memory alone holds, by the bytes of their places there, the coldest first.
+type Coldest = BTreeMap<Bytes, BinaryHeap<Reverse<(Heat, Owner)>>>;
+
 /// An expert hotter than one in a slot on `card`, a card before its own, while memory lacks one of
 /// the two.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,6 +193,9 @@ struct State<'a> {
     host: Prices,
     /// What it takes for those it runs in steps.
     steps: Prices,
+    /// What it is worth that memory holds experts on the cards too, and the most bytes of them.
+    worth: Worth,
+    ram: Option<Bytes>,
     streaming: Option<Streaming>,
     /// The trades of the running pass to come, the last first, out of how many.
     trades: (Vec<Trade>, usize),
@@ -241,6 +248,8 @@ impl<'a> Places<'a> {
                 heats: Heats::default(),
                 host: Prices::default(),
                 steps: Prices::default(),
+                worth: Worth::default(),
+                ram: settings.ram,
                 streaming: None,
                 trades: (Vec::new(), 0),
                 returning: Vec::new(),
@@ -880,9 +889,19 @@ impl<'a> State<'a> {
 
     /// Whether `expert` may give its place in memory to another: a card runs it for good.
     fn gives(&self, expert: Owner) -> bool {
-        self.backed(expert) == Backed::Yes
-            && (self.cards.iter()).any(|card| card.runs_for_good(expert))
-            && (self.cards.iter().filter(|card| card.holds(expert))).all(|card| card.runs(expert))
+        self.backed(expert) == Backed::Yes && gives(&self.cards, expert)
+    }
+
+    /// Whether experts that no card holds may leave memory for copies of the cards'.
+    fn leaves(&self) -> bool {
+        self.disk.is_some() && self.ram != Some(Bytes(0))
+    }
+
+    /// What it saves the host that a card runs `expert` rather than `old`, once steps were timed.
+    fn saves(&self, expert: Owner, old: Owner) -> Option<PerToken> {
+        let more = (self.heats.rate(expert) - self.heats.rate(old)).max(0.0);
+        let pick = self.steps.pick(self.needs(expert))?;
+        Some(PerToken(more * pick))
     }
 
     /// Whether `expert` is hot enough for a card before its own, where it is copied from memory.
@@ -959,6 +978,72 @@ impl<'a> State<'a> {
         }
     }
 
+    /// The experts that memory alone holds.
+    fn coldest(&self) -> Coldest {
+        let mut places: BTreeMap<Bytes, Vec<Reverse<(Heat, Owner)>>> = BTreeMap::new();
+        for expert in self.experts() {
+            if self.backed(expert) == Backed::Yes
+                && !self.cards.iter().any(|card| card.holds(expert))
+                && let Some(space) = self.layer(expert.0).routed.space(expert.1)
+            {
+                let heat = self.heats.of(expert);
+                let alike = places.entry(space.size()).or_default();
+                alike.push(Reverse((heat, expert)));
+            }
+        }
+        let heaps = places.into_iter().map(|(size, alike)| (size, alike.into()));
+        heaps.collect()
+    }
+
+    /// Brings `over` back to memory for the place of the coldest of `coldest`, which stays on disk from
+    /// then on, where `expert` in the slot of `over` saves the host more than reading that one again
+    /// costs. Until a read was timed, as many leave as a pass replaces.
+    fn back_for_coldest(&mut self, expert: Owner, over: Owner, coldest: &mut Option<Coldest>) {
+        let mut cards = self.cards.iter();
+        let card = cards.position(|card| card.runs_for_good(over));
+        // Where a card runs `expert`, the host saves nothing.
+        let card = card.filter(|_| self.leaves() && self.card_with(expert).is_none());
+        let Some((card, saves)) = card.zip(self.saves(expert, over)) else {
+            return;
+        };
+        let (needs, heat) = (self.needs(over), self.heats.of(over));
+        if (self.ram).is_some_and(|most| self.twice().0 + needs.0 > most.0) {
+            return;
+        }
+        let coldest = coldest.get_or_insert_with(|| self.coldest());
+        let fits = coldest
+            .range_mut(needs..)
+            .find(|(_, alike)| !alike.is_empty());
+        let Some((&size, alike)) = fits else {
+            return;
+        };
+        let Some(&Reverse((cold, from))) = alike.peek().filter(|Reverse((cold, _))| *cold <= heat)
+        else {
+            return;
+        };
+        let disk = self.disk.as_mut().expect("the experts' files");
+        match disk.again(self.heats.rate(from), size) {
+            Some(again) if again >= saves => return,
+            None if disk.untimed >= READY => return,
+            Some(_) => {}
+            None => disk.untimed += 1,
+        }
+        // Its place may still be read by the copies of a pass on another card.
+        drop(disk.queued.take());
+        alike.pop();
+        tracing::debug!(?from, ?cold, ?over, "an expert leaves memory for a copy");
+        self.trade(card, over, from);
+    }
+
+    /// The bytes of memory that hold experts on the cards too, or will once they are back.
+    fn twice(&self) -> Bytes {
+        let twice = self.experts().filter(|&expert| {
+            self.backed(expert) != Backed::No
+                && self.cards.iter().any(|card| card.runs_for_good(expert))
+        });
+        Bytes(twice.map(|expert| self.needs(expert).0).sum())
+    }
+
     /// Trades the place in memory of expert `from` for expert `back`, which `card` runs.
     fn trade(&mut self, card: usize, back: Owner, from: Owner) {
         for (expert, backed) in [(back, Backed::Soon), (from, Backed::No)] {
@@ -979,7 +1064,7 @@ impl<'a> State<'a> {
     /// the last ones are done and no copies fill a memory: the blocked with those in their way, card
     /// by card and the hottest first, then the [`READY`] coldest of each size, card by card and the
     /// coldest first. Each gets the place of one that needs it less by this order, so that none goes
-    /// back and forth.
+    /// back and forth. Notes how many copies had no use.
     fn choose_trades(&mut self) {
         if !self.trades.0.is_empty() || self.filling() {
             return;
@@ -995,7 +1080,7 @@ impl<'a> State<'a> {
         }
         blocked.clear();
         self.blocked = blocked;
-        let (mut keep, mut givers) = (BTreeSet::new(), None);
+        let (mut keep, mut givers, mut coldest) = (BTreeSet::new(), None, None);
         for (expert, over) in self.in_the_way(&mut givers) {
             if keep.contains(&expert) || keep.contains(&over) {
                 continue;
@@ -1008,6 +1093,9 @@ impl<'a> State<'a> {
             };
             self.bring_back(expert, &mut givers, fit);
             self.bring_back(over, &mut givers, fit);
+            if self.backed(over) == Backed::No {
+                self.back_for_coldest(expert, over, &mut coldest);
+            }
         }
         for c in 0..self.cards.len() {
             for size in self.cards[c].sizes() {
@@ -1015,16 +1103,23 @@ impl<'a> State<'a> {
             }
         }
         self.trades.1 = self.trades.0.len();
+        if self.disk.is_some() {
+            let givers = givers.unwrap_or_else(|| self.givers());
+            let unused = (givers.values().flatten()).filter(|(.., from)| !keep.contains(from));
+            self.worth.unused(unused.count());
+        }
     }
 
     /// The blocked experts, each with the copy that is to leave for it: the coldest that memory holds
-    /// or else the coldest of those that one of `givers` has a place for, each copy for one.
+    /// or else the coldest of those that one of `givers`, or one that may leave memory, has a place for,
+    /// each copy for one.
     fn in_the_way(&mut self, givers: &mut Option<Givers>) -> Vec<(Owner, Owner)> {
         if self.retries.is_empty() {
             return Vec::new();
         }
         let givers = givers.get_or_insert_with(|| self.givers());
-        let Some((&most, _)) = givers.last_key_value() else {
+        let any = self.leaves().then_some(Bytes(usize::MAX));
+        let Some(most) = any.or(givers.last_key_value().map(|(&most, _)| most)) else {
             return Vec::new();
         };
         let (mut taken, mut pairs) = (Vec::new(), Vec::new());
@@ -1176,6 +1271,9 @@ impl<'a> State<'a> {
             {
                 let matrices = routed.in_memory(id).expect("an expert in memory");
                 let before = [expert, old].map(|expert| self.card_with(expert));
+                if let Some(saves) = self.saves(expert, old).filter(|_| before[0].is_none()) {
+                    self.worth.swapped(saves);
+                }
                 let slot = self.cards[c].replace(old, expert);
                 self.tell_move(expert, before[0]);
                 self.tell_move(old, before[1]);
@@ -1261,6 +1359,7 @@ impl<'a> State<'a> {
                 layers: &mut self.layers,
                 cards,
                 heats,
+                worth: &mut self.worth,
                 next: None,
             }),
             ..Spread::default()
@@ -1506,6 +1605,7 @@ impl<'a> Held<'_, 'a> {
             heats,
             host,
             steps,
+            worth,
             layers,
             disk,
             ..
@@ -1534,6 +1634,7 @@ impl<'a> Held<'_, 'a> {
                 layers,
                 cards,
                 heats,
+                worth,
                 next: next.as_ref().map(|next| next.row),
             }),
         };
@@ -1586,6 +1687,11 @@ impl<'a> Held<'_, 'a> {
     /// [`GpuError::Driver`] when a GPU cannot queue the copies.
     pub fn keep_up(&mut self) -> Result<(), GpuError> {
         let state = &mut *self.state;
+        if let Some(disk) = &mut state.disk {
+            for expert in mem::take(&mut disk.alone) {
+                state.list(expert);
+            }
+        }
         if mem::take(&mut self.trades) {
             state.choose_trades();
         }

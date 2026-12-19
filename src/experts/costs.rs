@@ -10,7 +10,7 @@ use crate::gpu::{Bytes, GpuError, Ordinal, TimedWork};
 use crate::probes;
 use crate::timings::{Timings, count};
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 /// The latest times of work alike, in seconds for each byte gone over.
@@ -63,6 +63,12 @@ impl Prices {
         nearest
             .min_by_key(|(timed, _)| timed.abs_diff(size))
             .map(|(_, price)| price)
+    }
+
+    /// The seconds a pick of an expert of `bytes` by one token takes, once any work has a price.
+    pub(super) fn pick(&self, bytes: Bytes) -> Option<f64> {
+        let over = gone_over(bytes, 1);
+        Some(self.nearest(over)? * count(over.0))
     }
 
     /// Whether any size has a price.
@@ -196,12 +202,68 @@ pub(super) struct Loose {
 impl Loose {
     /// The bytes the host goes over to run it: its own once to read them, and once for each token.
     pub(super) fn on_host(&self) -> Bytes {
-        Bytes(self.bytes.0 * (1 + self.tokens))
+        gone_over(self.bytes, self.tokens)
     }
 
     /// The bytes a card goes over to run it: its own once for each token.
     pub(super) fn on_card(&self) -> Bytes {
         Bytes(self.bytes.0 * self.tokens)
+    }
+}
+
+/// The bytes the host goes over to run an expert of `bytes` for `tokens` tokens.
+fn gone_over(bytes: Bytes, tokens: usize) -> Bytes {
+    Bytes(bytes.0 * (1 + tokens))
+}
+
+/// The seconds that something takes or saves for each token.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+pub(super) struct PerToken(pub(super) f64);
+
+/// The latest choices of trades that tell which copies are spare, about as many as the tokens over
+/// which an expert's heat halves.
+const LATELY: usize = 32;
+
+/// What it is worth that memory holds experts on the cards too.
+#[derive(Debug, Default)]
+pub(super) struct Worth {
+    /// What the latest experts that took the slots of such save the host, in seconds for each token.
+    saved: Timings<3, 15>,
+    /// How many copies each of the latest choices of trades left unused.
+    unused: VecDeque<usize>,
+}
+
+impl Worth {
+    /// Adds that an expert that took the slot of one that memory holds too `saves` the host so much.
+    pub(super) fn swapped(&mut self, PerToken(saves): PerToken) {
+        self.saved.push(saves);
+    }
+
+    /// What a copy in use saves, as its next swap does about as much as the latest did.
+    pub(super) fn of_copy(&self) -> Option<PerToken> {
+        self.saved.typical().map(PerToken)
+    }
+
+    /// Adds that a choice of trades left `copies` unused.
+    pub(super) fn unused(&mut self, copies: usize) {
+        if self.unused.len() == LATELY {
+            self.unused.pop_front();
+        }
+        self.unused.push_back(copies);
+    }
+
+    /// How many copies no choice of late needed.
+    pub(super) fn spare(&self) -> usize {
+        let known = self.unused.len() == LATELY;
+        let least = self.unused.iter().min().filter(|_| known);
+        least.copied().unwrap_or(0)
+    }
+
+    /// Notes that a copy gave its place in memory up.
+    pub(super) fn give_up(&mut self) {
+        for copies in &mut self.unused {
+            *copies = copies.saturating_sub(1);
+        }
     }
 }
 

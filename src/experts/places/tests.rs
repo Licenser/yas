@@ -5,6 +5,7 @@ use crate::experts::fixture::{
     DISK, EXPERTS, Laid, MEMORY, both, cards, drawn, drawn_alike, layer_in, on, read_dense,
     wait_for_copies,
 };
+use crate::experts::heat::Heat;
 use crate::experts::placement::Seat;
 use crate::experts::profile::Profile;
 use crate::experts::{ExpertId, Moe, Owner, Picks, PlaceId, STEP_TOKENS};
@@ -833,6 +834,142 @@ fn reads_of_one_expert_are_timed() {
     }
     assert!(alone > 0);
     assert_eq!(places.state().disk.as_ref().unwrap().one.held(), alone);
+}
+
+/// The outputs of `layers` for one pass of the tokens of `x` through each of them, after which the
+/// experts on their way are there.
+fn run_all(places: &Places<'static>, layers: &[Moe<'static>], x: &[f32]) -> Vec<Vec<f32>> {
+    let (gpu, count) = (places.first().unwrap(), x.len() / DIM);
+    let mut held = places
+        .pass(Some(gpu), 0..layers.len(), count, None)
+        .unwrap();
+    let outs = layers.iter().map(|layer| {
+        let mut out = vec![0.0; x.len()];
+        held.apply(layer, x, &mut out).unwrap();
+        out
+    });
+    let outs = outs.collect();
+    held.end().unwrap();
+    wait_for_copies(gpu);
+    places.state().arrive().unwrap();
+    outs
+}
+
+/// How many experts of `places` a card holds and memory too.
+fn held_twice(places: &Places) -> usize {
+    let state = places.state();
+    let twice = |&(row, id): &Owner| {
+        state.cards[0].runs_for_good((row, id)) && state.layer(row).routed.space(id).is_some()
+    };
+    state.experts().filter(twice).count()
+}
+
+/// The layers of `files` on `gpu`, each expert where `seat` says and all as hot as one another, where
+/// the host takes a nanosecond and a read from disk `read` seconds a byte, and at most `ram` bytes of
+/// memory hold experts on the GPU too.
+fn tight(
+    files: &[&'static Gguf],
+    gpu: &'static Gpu,
+    seat: impl Fn(usize) -> Seat,
+    read: f64,
+    ram: Option<Bytes>,
+) -> (Arc<Places<'static>>, Vec<Moe<'static>>) {
+    let (places, layers) = laid_by(files, Some(gpu), |(_, ExpertId(id))| seat(id));
+    {
+        let mut state = places.state();
+        state.ram = ram;
+        for row in 0..files.len() {
+            state.heats.join(row, vec![Heat::steady(0.01); EXPERTS]);
+        }
+        host_takes(&mut state.steps, 1e-9);
+        let one = &mut state.disk.as_mut().unwrap().one;
+        // As many as are kept, so that the few reads of a test do not change what is typical.
+        (0..15).for_each(|_| one.push(read));
+    }
+    (places, layers)
+}
+
+/// Where no expert on the GPU has a copy in memory, the coldest there leave it for such copies, until
+/// the GPU runs what the text picks, but only where reads from disk cost less than that saves and
+/// within the memory for copies; the outputs stay the same, also for tokens that pick every expert.
+#[test]
+fn the_coldest_make_way_for_copies_where_that_saves_time() {
+    let files: Vec<&Gguf> = (0..8).map(|seed| layer(1000 + seed)).collect();
+    let seat = |id| match id {
+        0 | 1 => on(0),
+        6 | 7 => DISK,
+        _ => MEMORY,
+    };
+    let mut rng = StdRng::seed_from_u64(23);
+    let (text, many) = (tokens(1, &mut rng), tokens(40, &mut rng));
+    for [gpu, _] in cards() {
+        let (whole, expected) = laid_by(&files, Some(gpu), |_| MEMORY);
+        let want = [&text, &many].map(|x| run_all(&whole, &expected, x));
+        let two = Bytes(2 * bytes(files[0]));
+        for (read, ram, most) in [
+            (0.0, None, usize::MAX),
+            (1e-3, None, 0),
+            (0.0, Some(two), 2),
+        ] {
+            let (places, layers) = tight(&files, gpu, seat, read, ram);
+            let there = places.on_disk().len();
+            let near = |x: &[f32], want: &[Vec<f32>]| {
+                for (got, want) in run_all(&places, &layers, x).iter().zip(want) {
+                    assert_near(got, want, &format!("{} tokens", x.len() / DIM));
+                }
+            };
+            let _ = places.take_picks();
+            near(&text, &want[0]);
+            let picks = places.take_picks();
+            let picked = |&(row, id): &Owner| picks[row][id.0] != Picks(0);
+            let experts = (0..files.len()).flat_map(|row| (0..EXPERTS).map(move |id| (row, id)));
+            let experts = experts.map(|(row, id)| (row, ExpertId(id)));
+            let picked: Vec<Owner> = experts.filter(picked).collect();
+            let arrived = || {
+                let lie = places.for_good();
+                picked.iter().all(|&(row, id)| lie[row][id.0] == PlaceId(0))
+            };
+            for _ in 0..if most > 0 { 30 } else { 8 } {
+                if arrived() {
+                    break;
+                }
+                near(&text, &want[0]);
+            }
+            let twice = held_twice(&places);
+            assert_eq!(places.on_disk().len(), there + twice, "a place for each");
+            assert!(twice <= most, "{twice} in memory too");
+            assert_eq!((arrived(), twice > 0), (most > 0, most > 0));
+            near(&many, &want[1]);
+        }
+    }
+}
+
+/// Copies in memory that no choice of trades needed for long give their places to the experts that the
+/// text brings from disk, which leaves fewer there; until then, as many stay as at first.
+#[test]
+fn copies_without_use_give_their_places_to_experts_from_disk() {
+    let files: Vec<&Gguf> = (0..8).map(|seed| layer(1020 + seed)).collect();
+    let seat = |id| match id {
+        0..4 => both(0),
+        6 | 7 => DISK,
+        _ => MEMORY,
+    };
+    let mut rng = StdRng::seed_from_u64(24);
+    let text = tokens(1, &mut rng);
+    for [gpu, _] in cards() {
+        let (places, layers) = tight(&files, gpu, seat, 0.0, None);
+        let there = places.on_disk().len();
+        for _ in 0..31 {
+            run_all(&places, &layers, &text);
+            assert_eq!((places.on_disk().len(), held_twice(&places)), (there, 32));
+        }
+        for _ in 0..10 {
+            run_all(&places, &layers, &tokens(1, &mut rng));
+        }
+        let (left, twice) = (places.on_disk().len(), held_twice(&places));
+        assert!(left < there, "{left} of {there} on disk");
+        assert_eq!(there - left, 32 - twice, "a place for each");
+    }
 }
 
 /// An expert whose file ends early fails its pass, and the next passes run.

@@ -97,6 +97,11 @@ impl Heats {
         self.experts[row][id.0]
     }
 
+    /// The picks that `expert` got of each token of late.
+    pub(super) fn rate(&self, expert: Owner) -> f64 {
+        (self.of(expert).0 - self.tokens / HALVED_OVER).exp2() / spread(f64::INFINITY)
+    }
+
     /// Notes that a pass of `tokens` tokens runs through `layers` of the layers.
     pub(super) fn pass(&mut self, tokens: usize, layers: usize) {
         self.tokens += float(tokens * layers) / float(self.layers.max(1));

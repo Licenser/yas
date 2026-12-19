@@ -59,6 +59,26 @@ proptest! {
     }
 }
 
+proptest! {
+    /// An expert that gets so many of every token's picks has that rate, whether a profile says so or
+    /// the text does, and half of it 32 tokens after its last pick.
+    #[test]
+    fn a_rate_is_the_picks_of_a_token(picks in 1_u32..4, rest in 1_usize..5) {
+        let mut heats = cold(2);
+        heats.join(1, vec![Heat::steady(f64::from(picks)); 2]);
+        let [text, profile] = [(0, ExpertId(0)), (1, ExpertId(0))];
+        prop_assert!((heats.rate(profile) - f64::from(picks)).abs() < 1e-9);
+        for _ in 0..600 {
+            run(&mut heats, 1, picks);
+        }
+        prop_assert!((heats.rate(text) - f64::from(picks)).abs() < 1e-3);
+        heats.pass(32 * rest, 2);
+        let halved = f64::from(picks) * 0.5_f64.powi(i32::try_from(rest).unwrap());
+        prop_assert!((heats.rate(text) - halved).abs() < 1e-3);
+        prop_assert!(heats.rate((0, ExpertId(1))) < 1e-9);
+    }
+}
+
 #[test]
 fn the_hottest_come_first_and_of_equals_the_last_layers() {
     let mut heats = cold(2);

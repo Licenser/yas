@@ -1,4 +1,4 @@
-use super::{Costs, Link, Loose, Prices, Rate, Rows, Told};
+use super::{Costs, LATELY, Link, Loose, PerToken, Prices, Rate, Rows, Told, Worth};
 use crate::experts::ExpertId;
 use crate::gpu::Bytes;
 use crate::timings::count;
@@ -189,4 +189,38 @@ fn a_size_has_a_price_from_three_times_on() {
     assert!(near(price(&host), 0.4 / 1e-10));
     host.push(Bytes(1 << 30), Duration::from_millis(500));
     assert!(near(price(&host), 0.5 / 1e-10));
+}
+
+proptest! {
+    /// Only copies that none of the latest choices of trades needed are spare, less those given up since.
+    #[test]
+    fn copies_are_spare_once_no_choice_lately_needed_them(
+        unused in vec(0_usize..50, 1..3 * LATELY),
+        given in 0_usize..60,
+    ) {
+        let mut worth = Worth::default();
+        for &copies in &unused {
+            worth.unused(copies);
+        }
+        (0..given).for_each(|_| worth.give_up());
+        let least = unused.iter().rev().take(LATELY).min().unwrap();
+        let least = if unused.len() < LATELY { 0 } else { *least };
+        prop_assert_eq!(worth.spare(), least.saturating_sub(given));
+    }
+}
+
+/// A copy is worth what is typical of the latest swaps, once there were a few; a pick of one token
+/// costs the host its expert's bytes twice, to read them and to run it.
+#[test]
+fn copies_are_worth_what_swaps_save() {
+    let mut worth = Worth::default();
+    for saves in [3.0, 1.0] {
+        worth.swapped(PerToken(saves));
+        assert_eq!(worth.of_copy(), None);
+    }
+    worth.swapped(PerToken(2.0));
+    assert_eq!(worth.of_copy(), Some(PerToken(2.0)));
+    let pick = prices(1e-9).pick(Bytes(1 << 20)).unwrap();
+    assert!((pick - 2e-9 * count(1 << 20)).abs() < 1e-9, "{pick}");
+    assert_eq!(Prices::default().pick(Bytes(1)), None);
 }
