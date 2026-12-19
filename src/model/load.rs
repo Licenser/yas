@@ -127,6 +127,17 @@ impl Architecture {
         read(metadata).map_err(LoadError::Config)
     }
 
+    /// The architecture, its next-token layer that of the file `drafter` where the model has none.
+    fn drafted_by(self, drafter: &Gguf) -> Result<Self, LoadError> {
+        match self {
+            Self::Qwen4(config) if config.next.is_none() => config
+                .with_next_of(drafter.metadata())
+                .map(Self::Qwen4)
+                .map_err(|err| LoadError::weights("drafter", drafter, err)),
+            other => Ok(other),
+        }
+    }
+
     /// What the model can do of what may be asked of it, with the drafter in `drafter`, if any.
     fn answers(&self, drafter: Option<&Gguf>) -> Result<Answers, LoadError> {
         Ok(match self {
@@ -221,8 +232,9 @@ impl Architecture {
                 let model = model.map_err(|err| LoadError::weights("model", gguf, err))?;
                 Ok((Model::DeepSeek(Box::new(model)), drafter))
             }
-            Self::Qwen4(_) => {
-                let model = qwen4::model::Model::load_among(gguf, drafting.own, places)
+            Self::Qwen4(config) => {
+                let (config, own) = (config.clone(), drafting.own);
+                let model = qwen4::model::Model::load_among(gguf, config, own, places)
                     .map_err(|err| LoadError::weights("model", gguf, err))?;
                 Ok((Model::Qwen4(Box::new(model)), None))
             }
@@ -285,7 +297,7 @@ impl Opened {
         for tables in &asked.tables {
             gguf.add(tables)?;
         }
-        let architecture = Architecture::of(gguf.metadata())?;
+        let mut architecture = Architecture::of(gguf.metadata())?;
         let drafter = match &asked.drafts {
             Some(Drafts {
                 from: DraftSource::File(path),
@@ -296,6 +308,9 @@ impl Opened {
             }
             _ => None,
         };
+        if let Some(drafter) = &drafter {
+            architecture = architecture.drafted_by(drafter)?;
+        }
         let answers = architecture.answers(drafter.as_ref())?;
         let (mut asked, notes) = asked.within(answers);
         for note in notes {

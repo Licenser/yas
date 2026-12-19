@@ -156,6 +156,33 @@ fn the_next_token_layer_is_the_one_after_the_trunk() {
     }
 }
 
+/// A model without a next-token layer takes the one of a drafter's file, which need not describe the
+/// rest of the model, and refuses a file that has none or continues a trunk of another length.
+#[test]
+fn a_drafters_file_gives_the_next_token_layer() {
+    let alone = [
+        ("block_count", Some(Value::U32(40))),
+        ("nextn_predict_layers", None),
+    ];
+    let model = Config::from_metadata(&qwen4(&alone)).unwrap();
+    assert_eq!(model.next, None);
+    let with = |changes: &[_]| model.clone().with_next_of(&qwen4(changes));
+    let whole = Config::from_metadata(&qwen4(&[])).unwrap();
+    assert_eq!(with(&[("ple.layers", None)]).unwrap(), whole);
+    let none = ("nextn_predict_layers", None);
+    let longer = ("nextn_predict_layers", Some(Value::U32(2)));
+    for (changes, name) in [
+        (&alone[..], "nextn_predict_layers"),
+        (&[none], "nextn_predict_layers"),
+        (&[longer], "block_count"),
+    ] {
+        match with(changes) {
+            Err(ConfigError::Invalid { key, .. }) => assert_eq!(key, format!("qwen4exp.{name}")),
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+}
+
 /// A file that gives only how often a layer attends reads as one that lists the layers: every such
 /// layer of the trunk attends, and so do the next-token layers.
 #[test]

@@ -1,12 +1,18 @@
-use super::{Architecture, Asked, DraftSource, Drafts, LoadError, Opened};
+use super::{Architecture, Asked, DraftSource, Drafting, Drafts, LoadError, Opened};
 use crate::engine::LearnedError;
-use crate::gguf::{Metadata, Value};
-use crate::gpu::{Gpu, Ordinal};
+use crate::experts::places::{Places, Settings};
+use crate::gguf::{Gguf, Metadata, Value};
+use crate::gpu::{Gpu, Ordinal, own_of_each_architecture};
+use crate::model::Model;
 use crate::model::asked::tests::nothing;
-use crate::payoff::Rule;
+use crate::model::fixture::{QWEN4, each_of};
+use crate::payoff::{Plan, Rule};
 use crate::progress::LoadProgress;
+use crate::qwen4::fixture::{LEVELS, VOCAB, split, tiny};
+use crate::tokens::TokenId;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::slice;
 use std::sync::Arc;
 
 /// The file `name` of the tiny model and what belongs to it.
@@ -148,5 +154,52 @@ fn a_load_tells_the_drafters_bytes_too() {
             out: None,
         };
         assert!(load(card, Some(drafter)) > load(card, None));
+    }
+}
+
+/// A model whose files hold no next-token layer drafts with that of a drafter's file as one that
+/// holds the same layer itself.
+#[test]
+fn a_drafters_file_brings_the_next_token_layer() {
+    let files = split(&tiny(LEVELS, VOCAB));
+    let [trunk, layer] = (files.each_ref()).map(|gguf: &Gguf| gguf.paths().next().unwrap());
+    let drafts = Drafts {
+        from: DraftSource::File(layer.to_owned()),
+        rule: None,
+        card: None,
+        out: None,
+    };
+    let asked = Asked {
+        drafts: Some(drafts),
+        ..nothing()
+    };
+    let (opened, _) = Opened::open(trunk, asked, &Arc::default()).unwrap();
+    assert!(opened.reads.is_some() && opened.drafter.is_none());
+    let drafted = |model: &Model| {
+        let Model::Qwen4(model) = model else {
+            unreachable!("a Qwen4 model")
+        };
+        let mut sequence = model.sequence();
+        let tokens: Vec<TokenId> = (2..30).map(TokenId).collect();
+        let logits = model.forward_each(&tokens, &mut sequence).unwrap();
+        let (drafts, _) = model
+            .draft(&mut sequence, TokenId(30), 4, Plan::Count(usize::MAX))
+            .unwrap();
+        assert_eq!(drafts.len(), 4);
+        let drafts = drafts.iter().map(|d| (d.token, d.chance.to_bits()));
+        let bits = logits.iter().flatten().map(|logit| logit.to_bits());
+        (bits.collect::<Vec<_>>(), drafts.collect::<Vec<_>>())
+    };
+    for (shared, gpu) in QWEN4.iter().zip(own_of_each_architecture()) {
+        let places = Places::new([&*gpu], Settings::default()).unwrap();
+        let own = Drafting {
+            drafter: None,
+            own: true,
+        };
+        let (joined, _) = opened.architecture.load(&opened.gguf, own, places).unwrap();
+        let got = drafted(&joined);
+        each_of(slice::from_ref(shared), |whole| {
+            assert!(got == drafted(&whole.model), "as the layer of its own");
+        });
     }
 }

@@ -339,12 +339,13 @@ impl<'a> Model<'a> {
             profile,
             ..Settings::default()
         };
-        Self::load_among(gguf, drafts, Places::new(gpus, settings)?)
+        let config = Config::from_metadata(gguf.metadata())?;
+        Self::load_among(gguf, config, drafts, Places::new(gpus, settings)?)
     }
 
-    /// The model in `gguf`: its weights read onto the first GPU of `places`, those of its next-token
-    /// layer too where `drafts` and the model has one, and its experts among `places`, which it places
-    /// with those of every network that joined them before.
+    /// The model `config` describes in `gguf`: its weights read onto the first GPU of `places`, those
+    /// of its next-token layer too where `drafts` and the model has one, and its experts among
+    /// `places`, which it places with those of every network that joined them before.
     ///
     /// # Errors
     ///
@@ -352,11 +353,11 @@ impl<'a> Model<'a> {
     /// hold them.
     pub fn load_among(
         gguf: &'a Gguf,
+        config: Config,
         drafts: bool,
         places: Arc<Places<'a>>,
     ) -> Result<Self, LoadError> {
         let gpu = places.first().ok_or(LoadError::NoGpu)?;
-        let config = Config::from_metadata(gguf.metadata())?;
         let kernels = Kernels::for_model(gpu, &config)?;
         let delta = Delta::new(gpu, config.delta, config.norm_eps)?;
         let tensors = Tensors::new(gguf);

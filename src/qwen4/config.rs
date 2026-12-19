@@ -114,12 +114,7 @@ impl Config {
     /// [`ConfigError`] when a setting is missing, malformed or outside what the engine runs.
     pub fn from_metadata(metadata: &Metadata) -> Result<Self, ConfigError> {
         let read = &Settings::new(metadata, ARCHITECTURE, &[]);
-        let count = read.size("block_count")?;
-        let next = read.optional("nextn_predict_layers", Settings::size)?;
-        let next = next.unwrap_or(0);
-        let trunk = count.saturating_sub(next);
-        read.check("block_count", trunk > 0, "must leave a layer")?;
-        let mixers = mixers(read, count, trunk)?;
+        let (mixers, trunk) = mixers(read)?;
         let dim = read.size("embedding_length")?;
         let hyper = HyperSizes {
             copies: read.size("hyper_connection.count")?,
@@ -142,7 +137,30 @@ impl Config {
             ple: ple(read, dim, trunk)?,
             layers: mixers[..trunk].to_vec(),
             next: mixers.get(trunk).copied(),
-            unused: next.saturating_sub(1),
+            unused: mixers.len().saturating_sub(trunk + 1),
+        })
+    }
+
+    /// The settings with the next-token layer of the file that `drafter` describes.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError`] when the file has no such layer, or the layers before it are not as many as
+    /// the model's.
+    pub fn with_next_of(self, drafter: &Metadata) -> Result<Self, ConfigError> {
+        let read = &Settings::new(drafter, ARCHITECTURE, &[]);
+        let (mixers, trunk) = mixers(read)?;
+        let name = "nextn_predict_layers";
+        read.check(name, mixers.len() > trunk, "must count a layer")?;
+        read.check(
+            "block_count",
+            trunk == self.layers.len(),
+            "must continue the model's layers",
+        )?;
+        Ok(Self {
+            next: mixers.get(trunk).copied(),
+            unused: mixers.len() - trunk - 1,
+            ..self
         })
     }
 
@@ -296,9 +314,13 @@ fn ple(read: &Settings, dim: usize, trunk: usize) -> Result<PleSizes, ConfigErro
     Ok(sizes)
 }
 
-/// The mixer of each of `count` layers, of which those after the `trunk` predict next tokens: as
-/// the file lists them, or attention in those and in every so many layers of the trunk.
-fn mixers(read: &Settings, count: usize, trunk: usize) -> Result<Vec<Mixer>, ConfigError> {
+/// The mixer of each layer, and how many are the trunk's, before those that predict next tokens: as
+/// the file lists them, or attention in the latter and in every so many layers of the trunk.
+fn mixers(read: &Settings) -> Result<(Vec<Mixer>, usize), ConfigError> {
+    let count = read.size("block_count")?;
+    let next = read.optional("nextn_predict_layers", Settings::size)?;
+    let trunk = count.saturating_sub(next.unwrap_or(0));
+    read.check("block_count", trunk > 0, "must leave a layer")?;
     let [list, interval] = ["attention.recurrent_layers", "full_attention_interval"];
     let recurrent = if let Some(mut listed) = read.optional(list, Settings::bools)? {
         read.check(list, listed.len() >= count, "must cover every layer")?;
@@ -320,5 +342,5 @@ fn mixers(read: &Settings, count: usize, trunk: usize) -> Result<Vec<Mixer>, Con
             Mixer::Attention
         }
     };
-    Ok(recurrent.into_iter().map(mixer).collect())
+    Ok((recurrent.into_iter().map(mixer).collect(), trunk))
 }
