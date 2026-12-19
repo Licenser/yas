@@ -17,7 +17,7 @@ use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Kernels};
 use crate::deepseek41::load::{LoadError, Loader, mixes_for_sublayers};
 use crate::deepseek41::rope::GpuTables;
 use crate::drafting;
-use crate::experts::placement::{Cut, plan_dense};
+use crate::experts::placement::{Cut, plan_weights};
 #[cfg(test)]
 use crate::experts::places;
 use crate::experts::places::{Held, Places};
@@ -491,17 +491,11 @@ impl<'a> Drafter<'a> {
         let mut plan = Plan::new(gguf);
         let (dense, rows) = around.weights_mut();
         let dense = (dense.into_iter()).chain(stages.iter_mut().flat_map(Block::weights_mut));
-        let dense = dense.map(|weights| (weights, card));
-        let planned = (dense.chain(rows.map(|rows| (rows, None))))
-            .filter_map(|(weights, card)| Some((weights.mapped()?, weights, card)))
-            .map(|(matrix, weights, card)| {
-                Ok((weights, plan_dense(&mut plan, card, matrix, Cut::Rows)?))
-            })
-            .collect::<Result<Vec<_>, GpuError>>()?;
+        let dense = plan_weights(&mut plan, card, dense, Cut::Rows)?;
+        let rows = plan_weights(&mut plan, None, rows, Cut::Rows)?;
         let mut read = plan.read()?;
-        for (weights, planned) in planned {
-            *weights = read.take(planned);
-        }
+        dense.settle(&mut read);
+        rows.settle(&mut read);
         let on_card = match (&around, card) {
             (Around::DSpark(weights), Some(card)) => {
                 Some(OnCard::new(card, &stages, weights, &settings.stages)?)

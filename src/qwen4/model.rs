@@ -8,7 +8,7 @@ use crate::delta::{Delta, DeltaState, DeltaSteps, DeltaWeights, Projected};
 use crate::drafting::behind::Behind;
 use crate::drafting::head_ids::HeadIds;
 use crate::experts::limits::LENT_AHEAD;
-use crate::experts::placement::{Cut, plan_dense};
+use crate::experts::placement::{Cut, plan_weights};
 use crate::experts::places::{Blocks, Held, Lending, Places, Settings};
 use crate::experts::profile::Profile;
 use crate::experts::{self, Expert, Picking, Router};
@@ -666,31 +666,23 @@ impl<'a> Model<'a> {
         for (row, layer) in self.layers.iter_mut().chain(next).enumerate() {
             places.join(gguf, row, &mut layer.moe.routed);
         }
+        let (config, drafts) = (self.config.clone(), self.next.is_some());
+        let looked_up = self.ple.key.cols();
         let mut plan = Plan::new(gguf);
         // The weights every token needs take their memory before the experts measure theirs.
-        let dense = (self.weights_mut())
-            .map(|weights| {
-                let dense = |matrix| plan_dense(&mut plan, Some(gpu), matrix, Cut::Columns);
-                weights.mapped().map(dense).transpose()
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let lengths = memory::lengths(&self.config, self.next.is_some());
+        let dense = plan_weights(&mut plan, Some(gpu), self.weights_mut(), Cut::Columns)?;
+        let lengths = memory::lengths(&config, drafts);
         let blocks = Blocks {
             gpu,
             pass: PASS,
-            dim: self.config.dim,
-            looked_up: self.ple.key.cols(),
+            dim: config.dim,
+            looked_up,
             room: lengths.room(),
             unused: lengths.unused(LENT_AHEAD),
         };
         let placing = places.place(gguf, &mut plan, Some(blocks))?;
-        drop(lengths);
         let mut read = plan.read()?;
-        for (weights, planned) in self.weights_mut().zip(dense) {
-            if let Some(planned) = planned {
-                *weights = read.take(planned);
-            }
-        }
+        dense.settle(&mut read);
         places.settle(placing, &mut read)?;
         Ok(())
     }

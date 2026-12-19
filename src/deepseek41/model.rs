@@ -12,14 +12,14 @@ use crate::deepseek41::hyper::{HyperConnection, Mix, Step, collapse, expand_and_
 use crate::deepseek41::kernels::{COEFFICIENTS, COPIES, Kernels, PART_KEYS, PARTS_BYTES};
 use crate::deepseek41::load::{LoadError, Loader, Sublayer, mixes_for_sublayers};
 use crate::experts::limits::{LENT_AHEAD, STEP_TOKENS};
-use crate::experts::placement::{Cut, plan_dense};
+use crate::experts::placement::{Cut, plan_weights};
 use crate::experts::places::{Blocks, Held, Lending, Places, Settings};
 use crate::experts::profile::Profile;
 use crate::experts::{Early, Moe};
 use crate::gguf::Gguf;
 use crate::gpu::{Buffer, Bytes, Download, Gpu, GpuError, Slice, TokenFloats, Tokens};
 use crate::lookup::{self, LookedUp};
-use crate::matrix::{Matrix, Resident};
+use crate::matrix::Resident;
 use crate::ngram::{Hashes, Lookback, NgramHash};
 use crate::ops::rms_norm;
 use crate::pass::length::Lengths;
@@ -31,6 +31,7 @@ use crate::sequence::{self, MARKS, Parts, STEP, Walk};
 use crate::tokens::{Position, TokenCount, TokenId};
 use crate::weights::Weights;
 use crate::weights::plan::Plan;
+use std::iter;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -367,13 +368,6 @@ impl<'a> Block<'a> {
     }
 }
 
-/// The matrix of `weights`, which the loader leaves in the model's file.
-fn mapped<'a>(weights: &Weights<'a>) -> Matrix<'a> {
-    weights
-        .mapped()
-        .expect("the loader leaves the weights in the model's file")
-}
-
 /// What a sequence holds between its passes.
 #[derive(Debug)]
 pub struct Remembered {
@@ -459,14 +453,9 @@ impl<'a> Model<'a> {
         let embedding = plan.memory(loader.embedding()?);
         let engrams = blocks.iter().filter_map(|block| block.engram.as_ref());
         let looked_up = engrams.map(Engram::width).max().unwrap_or(0);
-        let dense = blocks.iter_mut().flat_map(Block::weights_mut);
+        let dense = iter::once(&mut head).chain(blocks.iter_mut().flat_map(Block::weights_mut));
         // The weights every token needs take their GPU memory before the experts measure theirs.
-        let dense = (std::iter::once(&mut head).chain(dense))
-            .map(|weights| {
-                let planned = plan_dense(&mut plan, gpu, mapped(weights), Cut::Rows)?;
-                Ok((weights, planned))
-            })
-            .collect::<Result<Vec<_>, GpuError>>()?;
+        let dense = plan_weights(&mut plan, gpu, dense, Cut::Rows)?;
         let pass = (pass.0 as usize).max(1);
         let runs = gpu.map(|gpu| {
             let lengths = lengths(&config, pass);
@@ -481,9 +470,7 @@ impl<'a> Model<'a> {
         });
         let placing = places.place(gguf, &mut plan, runs)?;
         let mut read = plan.read()?;
-        for (weights, planned) in dense {
-            *weights = read.take(planned);
-        }
+        dense.settle(&mut read);
         places.settle(placing, &mut read)?;
         let Weights::Host(embedding) = read.take(embedding) else {
             unreachable!("the embedding is planned in memory");

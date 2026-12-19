@@ -9,7 +9,8 @@ use crate::experts::limits::MOST_ARRIVING;
 use crate::gpu::{Bytes, Gpu, GpuError, Slot};
 use crate::host;
 use crate::matrix::Matrix;
-use crate::weights::plan::{Plan, Planned};
+use crate::weights::Weights;
+use crate::weights::plan::{Placed, Plan, Planned};
 use std::collections::BTreeMap;
 
 /// Bytes of host memory locked for the GPUs to a byte of the page tables each GPU keeps of it: an
@@ -28,8 +29,38 @@ pub(crate) enum Cut {
     Columns,
 }
 
+/// A model's weights, each beside its place in a [`Plan`].
+pub(crate) struct PlannedWeights<'w, 'a>(Vec<(&'w mut Weights<'a>, Planned)>);
+
+/// Places those of `weights` that are still in the model's files on `gpu`, their products cut as `cut`
+/// says, or in memory without one.
+///
+/// # Errors
+///
+/// As [`Gpu::reserve`].
+pub(crate) fn plan_weights<'w, 'a: 'w>(
+    plan: &mut Plan<'a>,
+    gpu: Option<&'a Gpu>,
+    weights: impl IntoIterator<Item = &'w mut Weights<'a>>,
+    cut: Cut,
+) -> Result<PlannedWeights<'w, 'a>, GpuError> {
+    let planned = (weights.into_iter())
+        .filter_map(|weights| Some((weights.mapped()?, weights)))
+        .map(|(matrix, weights)| Ok((weights, plan_matrix(plan, gpu, matrix, cut)?)));
+    Ok(PlannedWeights(planned.collect::<Result<_, GpuError>>()?))
+}
+
+impl<'a> PlannedWeights<'_, 'a> {
+    /// Takes each of the weights from its place in `read`.
+    pub(crate) fn settle(self, read: &mut Placed<'a>) {
+        for (weights, planned) in self.0 {
+            *weights = read.take(planned);
+        }
+    }
+}
+
 /// Places `matrix` on `gpu`, its products cut as `cut` says, or in memory without one.
-pub(crate) fn plan_dense<'a>(
+fn plan_matrix<'a>(
     plan: &mut Plan<'a>,
     gpu: Option<&'a Gpu>,
     matrix: Matrix<'a>,
