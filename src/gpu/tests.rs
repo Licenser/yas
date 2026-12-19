@@ -1,7 +1,7 @@
 use super::{
     Buffer, Bytes, CopyMemory, Download, FEW_TOKENS, Form, Gpu, GpuError, GpuMatrix, INLINE_FILLED,
-    INLINE_PIECE, LANDING, MATRIX_ALIGN, MOST_MATRICES, SPAN_ALIGN, STAGE, Slice, Timing,
-    TokenRows, Tokens, architecture, each_architecture, gpu_of, in_turn, int8_row_bytes,
+    INLINE_PIECE, LANDING, MATRIX_ALIGN, MOST_MATRICES, SPAN_ALIGN, STAGE, Slice, TILED_FROM,
+    Timing, TokenRows, Tokens, architecture, each_architecture, gpu_of, in_turn, int8_row_bytes,
     monotonic_ns, own_with_stand_ins,
 };
 use crate::backend::{Grouped, Many};
@@ -1155,11 +1155,14 @@ fn tokens_halve_to_the_nearest_f16() {
 #[test]
 fn many_tokens_of_float_matrices_are_the_decoded_dot_products() {
     let mut rng = StdRng::seed_from_u64(11);
-    let (rows, cols, tokens) = (130, 256, 520);
+    let (rows, cols) = (130, 96);
     for gpu in each_architecture() {
+        let tokens = (TILED_FROM * gpu.multiprocessors as usize).div_ceil(rows) | 1;
         for &kind in &KINDS[0] {
             let bytes = drawn(kind, rows, cols, &mut rng);
             let matrix = Matrix::new(kind, &[cols as u64, rows as u64], &bytes).unwrap();
+            let tiled = gpu.tiled_kernel(matrix.kind(), rows, cols, tokens, 0);
+            assert!(tiled.is_some(), "{kind:?} on {gpu:?}: {tokens} tokens");
             let x: Vec<f32> = (0..tokens * cols)
                 .map(|_| rng.random_range(-1.0..1.0))
                 .collect();
@@ -1169,6 +1172,20 @@ fn many_tokens_of_float_matrices_are_the_decoded_dot_products() {
                 "{kind:?} on {gpu:?}: {}",
                 off.unwrap_or_default()
             );
+        }
+    }
+}
+
+/// On each architecture, a matrix of many rows multiplies few tokens a warp a row, as they would
+/// leave its tiles nearly empty.
+#[test]
+fn few_tokens_of_many_rows_leave_the_tiles() {
+    for gpu in each_architecture() {
+        for rows in [2560, 150_000, 1 << 24] {
+            for tokens in [1, 8, 16] {
+                let tiled = gpu.tiled_kernel(WeightType::F32, rows, 2560, tokens, 0);
+                assert!(tiled.is_none(), "{rows} rows, {tokens} tokens on {gpu:?}");
+            }
         }
     }
 }

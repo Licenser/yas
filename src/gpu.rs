@@ -122,8 +122,9 @@ const TILE_COLS: usize = 32;
 /// Bytes a matrix's start aligns to for the tiled kernels' loads.
 const TILE_ALIGN: usize = 16;
 
-/// Tokens from which the tiled kernels outrun a warp a row: fewer leave too few blocks.
-const TILED_FROM: usize = 512;
+/// Products of a row with a token that a multiprocessor makes, a warp a row, in the time a block of the
+/// tiled kernels takes for a tile, full or not.
+const TILED_FROM: usize = 1536;
 
 /// Most tokens the few-token int8 kernels multiply, the kernels' `FEW_TOKENS`.
 const FEW_TOKENS: usize = 8;
@@ -1381,8 +1382,11 @@ impl Gpu {
         tokens: usize,
         start: usize,
     ) -> Option<&Kernel> {
-        let fits = tokens >= TILED_FROM && rows >= TILE_ROWS && cols.is_multiple_of(TILE_COLS);
-        (fits && start.is_multiple_of(TILE_ALIGN))
+        // Fewer tiles than multiprocessors take as long as one for each.
+        let tiles = rows.div_ceil(TILE_ROWS) * tokens.div_ceil(TILE_TOKENS as usize);
+        let many = rows * tokens >= TILED_FROM * tiles.max(self.multiprocessors as usize);
+        let fits = cols.is_multiple_of(TILE_COLS) && start.is_multiple_of(TILE_ALIGN);
+        (many && fits)
             .then(|| self.floats_of(kind).map(|floats| &floats.tiled))
             .flatten()
     }
@@ -3979,10 +3983,10 @@ impl GpuMatrix {
             let kernel = gpu.matrix_kernel(self.kind);
             let row_blocks = self.rows.unsigned_abs().div_ceil(ROWS_PER_BLOCK);
             // Few rows leave the GPU idle, so blocks share the tokens until the GPU is full: a
-            // token each where a warp's group of tokens fits a block a token.
+            // token each where it has room for as many blocks.
             let (tokens_in, room) = (tokens.unsigned_abs(), gpu.resident_blocks / row_blocks);
             let groups = tokens_in.div_ceil(TOKENS_PER_WARP);
-            let token_blocks = if tokens_in <= TOKENS_PER_WARP && room >= tokens_in {
+            let token_blocks = if room >= tokens_in {
                 tokens_in.max(1)
             } else {
                 room.clamp(1, groups.max(1))

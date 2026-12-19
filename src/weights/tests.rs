@@ -153,8 +153,8 @@ proptest! {
         gpu in select(each_architecture().iter().collect::<Vec<_>>()),
         (rows, cols) in (1_usize..200, select(vec![32_usize, 96, 256])),
         rank in 1_usize..40,
-        // The longest are multiplied in tiles.
-        tokens in prop_oneof![4 => 1_usize..10, 3 => 10_usize..80, 1 => 512_usize..520],
+        // The longest of many rows are multiplied in tiles.
+        tokens in prop_oneof![4 => 1_usize..10, 3 => 10_usize..80, 1 => 1024_usize..1032],
         seed in any::<u64>(),
     ) {
         let rng = &mut StdRng::seed_from_u64(seed);
