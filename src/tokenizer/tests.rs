@@ -114,6 +114,20 @@ fn qwen_keeps_a_run_of_letters_of_any_script_whole() {
     );
 }
 
+/// Qwen3.8-Flash-Next's tokenizer composes an accent written apart from its letter, and Qwen4's
+/// reads the text as it is. A token written in the text stays whole in front of an accent.
+#[test]
+fn flash_next_composes_accents_around_whole_tokens() {
+    let [flash_next, qwen4] = qwen();
+    let encoded = |tokenizer: &Tokenizer, text| tokenizer.encode(text).unwrap();
+    let (apart, composed) = ("cafe\u{301}", "caf\u{e9}");
+    assert_eq!(encoded(&flash_next, apart), encoded(&flash_next, composed));
+    assert_ne!(encoded(&qwen4, apart), encoded(&qwen4, composed));
+    let mark = encoded(&flash_next, "<think>");
+    assert_eq!(mark.len(), 1);
+    assert_eq!(encoded(&flash_next, "<think>\u{338}")[0], mark[0]);
+}
+
 /// `<think>` and `</think>` mark an answer's reasoning in its text: a vocabulary that types them
 /// as control tokens shows and matches them whole as one that types them as its own does.
 #[test]

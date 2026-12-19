@@ -7,6 +7,7 @@ use tokenizers::AddedToken;
 use tokenizers::SplitDelimiterBehavior;
 use tokenizers::decoders::byte_level::ByteLevel;
 use tokenizers::models::bpe::{BPE, Vocab};
+use tokenizers::normalizers::NFC;
 use tokenizers::pre_tokenizers::PreTokenizerWrapper;
 use tokenizers::pre_tokenizers::sequence::Sequence;
 use tokenizers::pre_tokenizers::split::{Split, SplitPattern};
@@ -18,8 +19,8 @@ const JOYAI_LLM: [&str; 3] = [
     r##"[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"##,
 ];
 
-/// The split Qwen3.5's and Qwen4's `tokenizer.json` make before BPE, which GGUF names `qwen35` and
-/// `qwen4`.
+/// The split the `tokenizer.json` of Qwen4 and of Qwen3.8-Flash-Next make before BPE, which GGUF
+/// names `qwen4` and, where it follows composing the text's accents (NFC), `qwen35`.
 const QWEN: [&str; 1] = [
     r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
 ];
@@ -87,9 +88,10 @@ impl Tokenizer {
         if model != "gpt2" {
             return Err(TokenizerError::Model(model.to_owned()));
         }
-        let splits: &[&str] = match metadata.str("tokenizer.ggml.pre")? {
-            "joyai-llm" => &JOYAI_LLM,
-            "qwen35" | "qwen4" => &QWEN,
+        let (splits, composes): (&[&str], bool) = match metadata.str("tokenizer.ggml.pre")? {
+            "joyai-llm" => (&JOYAI_LLM, false),
+            "qwen4" => (&QWEN, false),
+            "qwen35" => (&QWEN, true),
             other => return Err(TokenizerError::PreTokenizer(other.to_owned())),
         };
         let tokens = strings(metadata, "tokenizer.ggml.tokens")?;
@@ -130,6 +132,8 @@ impl Tokenizer {
 
         let mut encoder = tokenizers::Tokenizer::new(bpe);
         encoder
+            .with_normalizer(composes.then_some(NFC))
+            .map_err(TokenizerError::Library)?
             .with_pre_tokenizer(Some(Sequence::new(pre_tokenizers)))
             .with_decoder(Some(ByteLevel::default()));
         let whole = |kind| {
@@ -137,7 +141,7 @@ impl Tokenizer {
                 .iter()
                 .zip(&types)
                 .filter(move |&(_, &t)| t == kind)
-                .map(move |(&token, _)| AddedToken::from(token, kind == CONTROL))
+                .map(move |(&token, _)| AddedToken::from(token, kind == CONTROL).normalized(false))
         };
         encoder
             .add_special_tokens(whole(CONTROL))
