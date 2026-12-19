@@ -589,6 +589,39 @@ fn experts_of_any_layer_make_way_for_those_of_any_other() {
     }
 }
 
+/// On each architecture, an expert gets the place in memory chosen for it, whatever becomes of the one
+/// that gave it up before the copy is queued: here that one is back by then, in a smaller place.
+#[test]
+fn an_expert_gets_the_place_chosen_for_it() {
+    let large = drawn_alike(5, 65, DIM, GgmlType::Q8_0);
+    let small = drawn_alike(8, 66, DIM, GgmlType::IQ1_M);
+    let [wide, moving, narrow] = [(0, ExpertId(0)), (1, ExpertId(0)), (1, ExpertId(1))];
+    for [gpu, _] in cards() {
+        let seat = |expert| if expert == moving { on(0) } else { both(0) };
+        let (places, layers) = laid_by(&[large, small], Some(gpu), seat);
+        let queue = |run, layers| {
+            places.state().queue_trades(run, layers).unwrap();
+            wait_for_copies(gpu);
+            places.state().arrive().unwrap();
+        };
+        places.state().trade(0, moving, wide);
+        queue(1, 1);
+        places.state().trade(0, wide, moving);
+        places.state().trade(0, moving, narrow);
+        places.state().trades.1 = 2;
+        queue(1, 2);
+        queue(2, 2);
+        for (row, id) in [wide, moving] {
+            let routed = &layers[row].routed;
+            let there = routed.in_memory(id).expect("an expert in memory");
+            for (matrix, file) in there.iter().zip(routed.file(id)) {
+                assert!(matrix.bytes() == file.bytes(), "expert {id:?} of row {row}");
+            }
+        }
+        assert!(layers[narrow.0].routed.in_memory(narrow.1).is_none());
+    }
+}
+
 /// The layers of as many networks as memory needs to read one's experts from disk, on `gpu`, or on the
 /// host without one, each expert where `seat` says.
 fn laid_by(

@@ -137,12 +137,14 @@ struct Lent {
     beside: usize,
 }
 
-/// A copy on a GPU to go back to memory, over the place there of another expert, whose copy stays.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Trade {
+/// A copy on a GPU to go back to memory, to the place there of another expert, whose copy stays.
+#[derive(Debug)]
+struct Trade {
     card: usize,
     back: Owner,
     from: Owner,
+    /// The place `from` gave up.
+    home: Home,
 }
 
 /// The experts that may give their places in memory to others, by the bytes of those: the hottest
@@ -951,7 +953,13 @@ impl<'a> State<'a> {
             layer.expect("a layer that joined").backed[expert.1.0] = backed;
         }
         self.list(from);
-        self.trades.0.push(Trade { card, back, from });
+        let home = self.layer(from.0).routed.leave(from.1);
+        self.trades.0.push(Trade {
+            card,
+            back,
+            from,
+            home,
+        });
     }
 
     /// Chooses the trades that bring experts into memory which are to leave their slots soon, once
@@ -1099,20 +1107,21 @@ impl<'a> State<'a> {
         let (trades, count) = &mut self.trades;
         let left = *count - (*count * run).div_ceil(layers.max(1));
         while trades.len() > left
-            && let Some(Trade { card, back, from }) = trades.pop()
+            && let Some(trade) = trades.pop()
         {
+            let Trade {
+                card,
+                back,
+                from,
+                home,
+            } = trade;
             let card = &self.cards[card];
             let copy = card.copies(back.0).get(back.1).expect("a copy in use");
-            let routed = |row: usize| {
-                &self.layers[row]
-                    .as_ref()
-                    .expect("a layer that joined")
-                    .routed
-            };
-            let home = routed(from.0).leave(from.1);
+            let layer = self.layers[back.0].as_ref();
+            let routed = &layer.expect("a layer that joined").routed;
             // SAFETY: no copy of `from` is on its way and the host runs it no more, as a card does;
             // the copy of `back` stays until memory holds it.
-            unsafe { routed(back.0).copy_home(card.gpu, copy, back.1, &home) }?;
+            unsafe { routed.copy_home(card.gpu, copy, back.1, &home) }?;
             self.returning.push(Returning {
                 expert: back,
                 home,
