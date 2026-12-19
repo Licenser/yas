@@ -59,8 +59,8 @@ pub enum ReadError {
     #[error("a matrix lies outside the model's files")]
     Outside,
     #[error(
-        "the weights to keep in memory take {:.1} GiB and {:.1} GiB are free: free some, or place \
-         more on GPUs",
+        "the weights to keep in memory take {:.1} GiB and {:.1} GiB are free: free some, place more \
+         on GPUs, or leave experts on disk with --memory-limit",
         gibibytes(*.needed),
         gibibytes(*.free)
     )]
