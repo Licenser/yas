@@ -143,8 +143,8 @@ fn whole(sizes: [Bytes; 3]) -> usize {
 }
 
 /// Leaves the coldest experts of `order`, of `sizes`, that no card holds on disk until those that
-/// `seats` has in memory take at most `most` bytes, but none without places in memory as large as its
-/// own for [`LAYERS`] layers; gives the bytes that are too much still.
+/// `seats` has in memory take at most `most` bytes, but none without places in memory of its size for
+/// [`LAYERS`] layers; gives the bytes that are too much still.
 fn leave_on_disk(
     order: &[Owner],
     sizes: impl Fn(Owner) -> [Bytes; 3],
@@ -167,9 +167,7 @@ fn leave_on_disk(
             break;
         }
         let size = whole(sizes(expert));
-        if seat.card.is_none()
-            && places.range(size..).map(|(_, count)| count).sum::<usize>() > least
-        {
+        if seat.card.is_none() && places[&size] > least {
             seat.memory = false;
             *places.entry(size).or_default() -= 1;
             held -= size;

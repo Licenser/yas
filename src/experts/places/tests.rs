@@ -43,6 +43,12 @@ fn room(file: &Gguf, experts: usize) -> Bytes {
     Bytes(span(file).0 * experts + span(file).0 / 2)
 }
 
+/// The bytes of an expert of the layer.
+fn bytes(file: &Gguf) -> usize {
+    let sizes = layer_in(file, 2, 0.0).routed.sizes(ExpertId(0));
+    sizes.iter().map(|size| size.0).sum()
+}
+
 fn tokens(count: usize, rng: &mut StdRng) -> Vec<f32> {
     (0..count * DIM)
         .map(|_| rng.random_range(-1.0..1.0))
@@ -685,9 +691,6 @@ fn experts_on_disk_run_as_those_in_memory() {
 #[test]
 fn long_passes_run_experts_on_disk() {
     let files: Vec<&Gguf> = (0..8).map(|seed| layer(920 + seed)).collect();
-    let expert: usize = (layer_in(files[0], 2, 0.0).routed.sizes(ExpertId(0)).iter())
-        .map(|size| size.0)
-        .sum();
     let mut rng = StdRng::seed_from_u64(18);
     let x = tokens(LONG, &mut rng);
     for [gpu, _] in cards() {
@@ -697,7 +700,7 @@ fn long_passes_run_experts_on_disk() {
             ..Settings::default()
         };
         let (whole, expected) = together(&files, &[gpu], settings(None), LONG);
-        let limit = Some(Bytes(40 * expert));
+        let limit = Some(Bytes(40 * bytes(files[0])));
         let (within, layers) = together(&files, &[gpu], settings(limit), LONG);
         assert_eq!(whole.on_disk(), []);
         let there = within.on_disk().len();
@@ -724,6 +727,43 @@ fn long_passes_run_experts_on_disk() {
             if !given_up {
                 assert_eq!(within.on_disk().len(), there);
             }
+        }
+    }
+}
+
+/// A layer whose experts are larger than the others', too few to leave any on disk, has them all in
+/// memory for each long pass, wherever it runs: smaller ones never take their places.
+#[test]
+fn smaller_experts_from_disk_leave_larger_ones_their_places() {
+    let [gpu, _] = cards().next().unwrap();
+    let mut rng = StdRng::seed_from_u64(21);
+    let x = tokens(LONG, &mut rng);
+    for large in [2, 4, 7] {
+        let file = |row: usize| {
+            let kind = [GgmlType::IQ1_M, GgmlType::Q8_0][usize::from(row == large)];
+            drawn(960 + row as u64, DIM, |_| [kind; 3])
+        };
+        let files: Vec<&Gguf> = (0..10).map(file).collect();
+        let settings = Settings {
+            card: room(files[0], 6),
+            most: Some(Bytes(33 * bytes(files[0]) + EXPERTS * bytes(files[large]))),
+            ..Settings::default()
+        };
+        let (places, layers) = together(&files, &[gpu], settings, LONG);
+        let there = places.on_disk().len();
+        for _ in 0..2 {
+            let mut held = places.pass(Some(gpu), 0..files.len(), LONG, None).unwrap();
+            for (row, layer) in layers.iter().enumerate() {
+                held.copy_ahead(layer, LONG).unwrap();
+                if let Some(next) = layers.get(row + 1) {
+                    held.announce(next, LONG);
+                }
+                held.apply(layer, &x, &mut vec![0.0; x.len()]).unwrap();
+            }
+            held.end().unwrap();
+            let on_disk = places.on_disk();
+            assert_eq!(on_disk.len(), there);
+            assert!(on_disk.iter().all(|&(row, _)| row != large), "{on_disk:?}");
         }
     }
 }

@@ -194,7 +194,8 @@ pub(in crate::experts) struct Fetch<'p, 'a> {
 
 impl<'a> Fetch<'_, 'a> {
     /// Reads those of the experts `ids` of the layer of row `row` that lie on disk alone into memory,
-    /// each over one of the coldest that no card holds, and begins to read those of the next layer.
+    /// each over one of the coldest of its size that no card holds, and begins to read those of the
+    /// next layer.
     ///
     /// # Errors
     ///
@@ -228,7 +229,9 @@ impl<'a> Fetch<'_, 'a> {
         let mut leaving = self.leaving(row);
         let late = coming.len() + missing.len();
         let homes = missing.into_iter().try_for_each(|id| {
-            coming.push(self.home((row, id), &mut leaving)?);
+            // A larger place only where none of its own size is left: a larger expert may need it.
+            let home = self.home((row, id), &mut leaving, Bytes::eq);
+            coming.push(home.or_else(|| self.home((row, id), &mut leaving, Bytes::ge))?);
             Some(())
         });
         let mut read = match homes {
@@ -283,16 +286,19 @@ impl<'a> Fetch<'_, 'a> {
         }
     }
 
-    /// A place in memory for `expert`: a free one, or that of the last of `leaving` with the bytes.
-    fn home(&mut self, expert: Owner, leaving: &mut Vec<(Heat, Owner, Bytes)>) -> Option<Coming> {
+    /// A place in memory for `expert` whose size `fits` the bytes it needs: a free one, or that of the
+    /// last of `leaving`.
+    fn home(
+        &mut self,
+        expert: Owner,
+        leaving: &mut Vec<(Heat, Owner, Bytes)>,
+        fits: fn(&Bytes, &Bytes) -> bool,
+    ) -> Option<Coming> {
         let (row, id) = expert;
         let routed = &self.layer(row).routed;
         let needs = Bytes(routed.sizes(id).iter().map(|size| size.0).sum());
-        let free = self.disk.free.iter();
-        if let Some(at) = free
-            .clone()
-            .position(|home| routed.at(home).size() >= needs)
-        {
+        let mut free = self.disk.free.iter();
+        if let Some(at) = free.position(|home| fits(&routed.at(home).size(), &needs)) {
             let home = self.disk.free.swap_remove(at);
             return Some(Coming {
                 id,
@@ -300,7 +306,9 @@ impl<'a> Fetch<'_, 'a> {
                 left: None,
             });
         }
-        let at = leaving.iter().rposition(|&(_, _, size)| size >= needs)?;
+        let at = leaving
+            .iter()
+            .rposition(|(_, _, size)| fits(size, &needs))?;
         let (_, (row, old), _) = leaving.remove(at);
         let layer = self.layers[row].as_mut().expect("a layer that joined");
         layer.backed[old.0] = Backed::No;
@@ -345,14 +353,14 @@ impl<'a> Fetch<'_, 'a> {
     }
 
     /// Begins to read the experts of the layer of row `row` that lie on disk alone, the hottest first,
-    /// into places that `leaving` give up.
+    /// into places of their own size that `leaving` give up.
     fn begin(&mut self, row: usize, leaving: &mut Vec<(Heat, Owner, Bytes)>) {
         let ids = (0..self.layer(row).routed.count()).map(ExpertId);
         let mut ids: Vec<ExpertId> = ids.filter(|&id| self.lacks((row, id))).collect();
         ids.sort_by_key(|&id| Reverse(self.heats.of((row, id))));
         let mut experts = Vec::new();
         for id in ids {
-            let Some(expert) = self.home((row, id), leaving) else {
+            let Some(expert) = self.home((row, id), leaving, Bytes::eq) else {
                 break;
             };
             let pieces = (self.disk).pieces(self.layer(row), id, &expert.home, usize::MAX);

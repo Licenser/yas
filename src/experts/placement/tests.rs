@@ -169,7 +169,7 @@ proptest! {
 
 proptest! {
     /// Of several layers' experts the coldest that no card holds stay on disk until memory holds no
-    /// more than it may, or every one left has no more places as large as its own than a few layers
+    /// more than it may, or every one left has no more places of its size than a few layers
     /// fill; of experts alike in size none on disk is hotter than one that memory alone holds.
     #[test]
     fn the_coldest_stay_on_disk(
@@ -190,7 +190,7 @@ proptest! {
         let (seats, _) = seats_within(&order, sizes, &rooms, Bytes(0), ram, Some(Bytes::mib(most)));
         let size = |i: usize| layers[order[i].0];
         let all = 0..order.len();
-        let places = |least: usize| all.clone().filter(|&i| seats[i].memory && size(i) >= least).count();
+        let places = |of: usize| all.clone().filter(|&i| seats[i].memory && size(i) == of).count();
         let alone = |i: &usize| seats[*i] == Seat { card: None, memory: true };
         let on_disk: Vec<usize> = all.clone().filter(|&i| seats[i] == Seat::default()).collect();
         let held: usize = all.clone().filter(|&i| seats[i].memory).map(|i| 3 * size(i)).sum();
