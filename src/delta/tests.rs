@@ -1,7 +1,7 @@
 use super::{Delta, DeltaSizes, DeltaState, DeltaWeights, Projected};
 use crate::gpu::{Gpu, architecture, each_architecture, gpu_of};
-use crate::sequence::Sequence;
 use crate::sequence::fixture::{Only, only};
+use crate::sequence::{STEP, Sequence};
 use crate::tokens::Position;
 use proptest::prelude::*;
 use rand::rngs::StdRng;
@@ -428,20 +428,20 @@ proptest! {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(8))]
 
-    /// Calls taken back to their first `kept` tokens hold the bits of calls of those tokens alone;
-    /// calls of two tokens take the path where the lone step trades buffers.
+    /// Calls that keep their steps hold the bits of those that do not, and taken back to their first
+    /// `kept` tokens those of calls of these alone, call after call.
     #[test]
     fn calls_taken_back_equal_shorter_calls(
         architecture in architecture(),
-        tokens in prop_oneof![Just(2_usize), 2_usize..9],
-        kept in 1_usize..8,
+        sizes in prop::sample::select([SMALL, MODEL].as_slice()),
+        tokens in 2..=STEP,
+        kept in 1..=STEP,
         seed: u64,
     ) {
-        let kept = kept.min(tokens - 1);
-        let sizes = MODEL;
+        let kept = kept.min(tokens);
         let mut rng = StdRng::seed_from_u64(seed);
         let weights = Weights::drawn(sizes, &mut rng);
-        let (projected, gates) = inputs(sizes, 2 * tokens + 2, &mut rng);
+        let (projected, gates) = inputs(sizes, 1 + 2 * tokens + 2, &mut rng);
         let inputs = (projected.as_slice(), gates.as_slice());
         let gpu = gpu_of(architecture);
         let delta = Delta::new(gpu, sizes, EPS).unwrap();
@@ -455,7 +455,7 @@ proptest! {
             [history, recurrent].map(|part| bits(&gpu.download(part.on_gpu()).unwrap()))
         };
 
-        let mut steps = delta.steps(tokens).unwrap();
+        let mut steps = delta.steps(STEP).unwrap();
         let mut at = 1;
         for _ in 0..2 {
             forward(&delta, &on_gpu, inputs, at..at + kept, &mut short);
@@ -464,7 +464,9 @@ proptest! {
             };
             let (projected, gates) = (up(&projected, sizes.projected()), up(&gates, sizes.gates()));
             delta.forward(&on_gpu, Projected::Together(&projected), &gates, tokens, &mut back.parts_mut().held, Some(&mut steps)).unwrap();
-            delta.take_step(&mut steps, kept, &mut back.parts_mut().held).unwrap();
+            if kept < tokens {
+                delta.take_back(&steps, kept, &mut back.parts_mut().held).unwrap();
+            }
             prop_assert_eq!(held(&back), held(&short));
             at += kept;
         }

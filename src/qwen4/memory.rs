@@ -77,9 +77,12 @@ fn state_bytes(config: &Config, next: bool) -> usize {
     let streams = config.hyper.copies * config.dim;
     let rows = history_rows(config) + if next { KEPT } else { 0 };
     let state = config.delta.state_bytes();
-    let steps = if next { FEW - 1 } else { 0 };
-    (1 + MARKS) * ((trunk + drafting) * state + rows * streams * size_of::<f32>())
-        + steps * trunk * state
+    let steps = if next {
+        config.delta.steps_bytes(FEW)
+    } else {
+        0
+    };
+    (1 + MARKS) * ((trunk + drafting) * state + rows * streams * size_of::<f32>()) + trunk * steps
 }
 
 /// Rows of the streams' width that the per-layer embedding's convolution reads of earlier tokens.

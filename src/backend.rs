@@ -155,6 +155,8 @@ group! {
     Delta in delta {
         delta_scan_16,
         delta_scan_128,
+        delta_replay_16,
+        delta_replay_128,
     }
 }
 

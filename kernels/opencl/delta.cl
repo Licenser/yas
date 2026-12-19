@@ -39,10 +39,14 @@ inline void delta_write(__global float* out, int t, int value_heads, int s, __lo
     out[(size_t)(t - 1) * value_heads * s] = o * by * scale * sigmoid_of(z);
 }
 
+// Floats of what a token changes at a value head, as delta.rs lays it out: the inputs of its query, key and value
+// channels, its key, what each column of the matrix gains along the key, and the decay.
+#define CHANGE(S) (5 * (S) + 1)
+
 // One sequence's tokens in order at one layer, a block of ROW_GROUPS * S threads a value head, layouts as in
 // delta.rs: `width` floats from a token's channels in `projected` to the next's, `output_width` between its
-// `output_gates`. Outputs normalize behind the next token's barrier; with `steps_history`, each token's state but
-// the last's is kept.
+// `output_gates`. Outputs normalize behind the next token's barrier. With `changes`, what each token but the last
+// changes goes there and the state after them to `next_history` and `next_state`, else over the one before.
 #define DELTA_SCAN(S, K)                                                                                           \
     KERNEL void delta_scan_##S(__global const float* restrict projected,                                           \
                                __global const float* restrict output_gates, __global const float* restrict gates,  \
@@ -50,8 +54,8 @@ inline void delta_write(__global float* out, int t, int value_heads, int s, __lo
                                __global const float* restrict a, __global const float* restrict norm,              \
                                __global float* restrict history, __global float* restrict state,                   \
                                __global float* restrict y, int key_heads, int value_heads, int tokens, int width,  \
-                               int output_width, float eps, __global float* restrict steps_history,                \
-                               __global float* restrict steps_state) {                                             \
+                               int output_width, float eps, __global float* restrict next_history,                 \
+                               __global float* restrict next_state, __global float* restrict changes) {            \
         const int ROWS = S / ROW_GROUPS, LANES = S < 32 ? S : 32, PARTS = S / (S < 32 ? S : 32);                   \
         const int WARPS = S / WARP_COLUMNS;                                                                        \
         /* A row group's queries or keys lie 4 floats past the group before's, so their loads take other banks. */ \
@@ -97,7 +101,8 @@ inline void delta_write(__global float* out, int t, int value_heads, int s, __lo
         float o_before = 0.0f, z_before = 0.0f;                                                                    \
         for (int t = 0; t < tokens; ++t) {                                                                         \
             const int p = t & 1;                                                                                   \
-            const bool next = t + 1 < tokens;                                                                      \
+            const bool next = t + 1 < tokens, keeps = next && changes != 0;                                        \
+            __global float* const change = changes + ((size_t)t * value_heads + head) * CHANGE(S);                 \
             const size_t after = t + 1;                                                                            \
             const float x_next = convolves && next ? projected[after * width + channel] : 0.0f;                    \
             const float z_next = writes && next ? output_gates[after * output_width + gate_at] : 0.0f;             \
@@ -115,6 +120,12 @@ inline void delta_write(__global float* out, int t, int value_heads, int s, __lo
                 window[K - 2] = x;                                                                                 \
                 const float h = native_divide(sum, 1.0f + native_exp(-sum));                                       \
                 kept[p * parity_step] = h;                                                                         \
+                if (keeps) {                                                                                       \
+                    change[tid] = x;                                                                               \
+                    if (kind == 1) {                                                                               \
+                        change[3 * S + at] = h;                                                                    \
+                    }                                                                                              \
+                }                                                                                                  \
                 if (normalized) {                                                                                  \
                     const float square = lanes_sum(h * h, LANES / 2, 1);                                           \
                     if (at % LANES == 0) {                                                                         \
@@ -126,7 +137,11 @@ inline void delta_write(__global float* out, int t, int value_heads, int s, __lo
                 const float in = decay_in + bias;                                                                  \
                 const float softplus = in > 20.0f ? in : log1p(exp(in));                                           \
                 gated[p][0] = sigmoid_of(b);                                                                       \
-                gated[p][1] = exp(softplus * rate);                                                                \
+                const float decay = exp(softplus * rate);                                                          \
+                gated[p][1] = decay;                                                                               \
+                if (keeps) {                                                                                       \
+                    change[5 * S] = decay;                                                                         \
+                }                                                                                                  \
             }                                                                                                      \
             barrier(CLK_LOCAL_MEM_FENCE);                                                                          \
             if (writes && t > 0) {                                                                                 \
@@ -148,6 +163,9 @@ inline void delta_write(__global float* out, int t, int value_heads, int s, __lo
             const float read =                                                                                     \
                 lanes_sum((reads[0] + reads[1]) + (reads[2] + reads[3]), 16, WARP_COLUMNS) * by_k * decay;         \
             const float delta = (values[p][column] - read) * beta * by_k;                                          \
+            if (keeps && writes) {                                                                                 \
+                change[4 * S + column] = delta;                                                                    \
+            }                                                                                                      \
             float os[4] = {0.0f, 0.0f, 0.0f, 0.0f};                                                                \
             for (int c = 0; c < ROWS / 4; ++c) {                                                                   \
                 const float4 k4 = vload4(c, k), q4 = vload4(c, q);                                                 \
@@ -165,18 +183,6 @@ inline void delta_write(__global float* out, int t, int value_heads, int s, __lo
             if (lane == 0) {                                                                                       \
                 outputs[p][warp] = o_squares;                                                                      \
             }                                                                                                      \
-            if (steps_history != 0 && next) {                                                                      \
-                const size_t history_step = (size_t)t * value_heads * (K - 1) * 3 * S;                             \
-                const size_t state_step = (size_t)t * value_heads * S * S;                                         \
-                for (int r = 0; r < ROWS; ++r) {                                                                   \
-                    (steps_state + state_step + (matrix - state))[(size_t)r * S] = m[r];                           \
-                }                                                                                                  \
-                if (convolves) {                                                                                   \
-                    for (int i = 0; i < K - 1; ++i) {                                                              \
-                        (steps_history + history_step + (held - history))[i * 3 * S] = window[i];                  \
-                    }                                                                                              \
-                }                                                                                                  \
-            }                                                                                                      \
             o_before = o;                                                                                          \
             z_before = z;                                                                                          \
             x = x_next;                                                                                            \
@@ -184,12 +190,14 @@ inline void delta_write(__global float* out, int t, int value_heads, int s, __lo
             b = b_next;                                                                                            \
             decay_in = decay_in_next;                                                                              \
         }                                                                                                          \
+        __global float* const matrix_after = changes != 0 ? next_state + (matrix - state) : matrix;                \
         for (int r = 0; r < ROWS; ++r) {                                                                           \
-            matrix[(size_t)r * S] = m[r];                                                                          \
+            matrix_after[(size_t)r * S] = m[r];                                                                    \
         }                                                                                                          \
         if (convolves) {                                                                                           \
+            __global float* const held_after = changes != 0 ? next_history + (held - history) : held;              \
             for (int i = 0; i < K - 1; ++i) {                                                                      \
-                held[i * 3 * S] = window[i];                                                                       \
+                held_after[i * 3 * S] = window[i];                                                                 \
             }                                                                                                      \
         }                                                                                                          \
         barrier(CLK_LOCAL_MEM_FENCE);                                                                              \
@@ -201,3 +209,54 @@ inline void delta_write(__global float* out, int t, int value_heads, int s, __lo
 
 DELTA_SCAN(16, 4)
 DELTA_SCAN(128, 4)
+
+// Most tokens whose changes `delta_replay` takes.
+#define REPLAYED 15
+
+// The state after the first `tokens` tokens of a call from that before it and the tokens' `changes`, the bits
+// `delta_scan` had then; a block of ROW_GROUPS * S threads a value head.
+#define DELTA_REPLAY(S, K)                                                                                         \
+    KERNEL_OF(ROW_GROUPS * S)                                                                                      \
+    void delta_replay_##S(__global const float* restrict history, __global const float* restrict state,            \
+                          __global const float* restrict changes, __global float* restrict next_history,           \
+                          __global float* restrict next_state, int value_heads, int tokens) {                      \
+        /* A token's key by row group, the groups apart as in `delta_scan`, then the gains and the decay. */       \
+        const int ROWS = S / ROW_GROUPS, STRIDE = S / ROW_GROUPS + 4, KEY = ROW_GROUPS * (S / ROW_GROUPS + 4);     \
+        const int UPDATE = 2 * S + 1;                                                                              \
+        __local float updates[REPLAYED][ROW_GROUPS * (S / ROW_GROUPS + 4) + S + 1];                                \
+        const int head = blockIdx_x, tid = threadIdx_x, lane = tid % 32, group = lane / WARP_COLUMNS;              \
+        const int column = tid / 32 * WARP_COLUMNS + lane % WARP_COLUMNS;                                          \
+        /* The head's part of a token's changes, and the floats from it to the next token's. */                    \
+        __global const float* const change = changes + (size_t)head * CHANGE(S);                                   \
+        const size_t to_next = (size_t)value_heads * CHANGE(S);                                                    \
+        for (int i = tid; i < tokens * UPDATE; i += ROW_GROUPS * S) {                                              \
+            const int t = i / UPDATE, at = i % UPDATE;                                                             \
+            updates[t][at < S ? at / ROWS * STRIDE + at % ROWS : KEY + at - S] = change[t * to_next + 3 * S + at]; \
+        }                                                                                                          \
+        if (tid < 3 * S) {                                                                                         \
+            const size_t held = (size_t)head * (K - 1) * 3 * S + tid;                                              \
+            for (int i = 0; i < K - 1; ++i) {                                                                      \
+                const int from = tokens + i;                                                                       \
+                next_history[held + i * 3 * S] = from < K - 1 ? history[held + from * 3 * S]                       \
+                                                              : change[(from - (K - 1)) * to_next + tid];          \
+            }                                                                                                      \
+        }                                                                                                          \
+        const size_t matrix = (size_t)head * S * S + (size_t)group * ROWS * S + column;                            \
+        float m[S / ROW_GROUPS];                                                                                   \
+        for (int r = 0; r < ROWS; ++r) {                                                                           \
+            m[r] = state[matrix + (size_t)r * S];                                                                  \
+        }                                                                                                          \
+        barrier(CLK_LOCAL_MEM_FENCE);                                                                              \
+        for (int t = 0; t < tokens; ++t) {                                                                         \
+            const float delta = updates[t][KEY + column], decay = updates[t][KEY + S];                             \
+            for (int r = 0; r < ROWS; ++r) {                                                                       \
+                m[r] = fma(updates[t][group * STRIDE + r], delta, m[r] * decay);                                   \
+            }                                                                                                      \
+        }                                                                                                          \
+        for (int r = 0; r < ROWS; ++r) {                                                                           \
+            next_state[matrix + (size_t)r * S] = m[r];                                                             \
+        }                                                                                                          \
+    }
+
+DELTA_REPLAY(16, 4)
+DELTA_REPLAY(128, 4)

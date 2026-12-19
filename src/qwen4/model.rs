@@ -1123,17 +1123,13 @@ impl<'a> Model<'a> {
         Ok((drafts, further))
     }
 
-    /// Gives each delta net of `steps` room for the steps of a pass of `tokens` tokens.
-    fn make_steps(
-        &self,
-        steps: &mut Vec<Option<DeltaSteps>>,
-        tokens: usize,
-    ) -> Result<(), GpuError> {
-        let room = |steps: &Option<DeltaSteps>| steps.as_ref().is_some_and(|s| s.room() >= tokens);
-        if !steps.iter().any(room) {
+    /// Gives each delta net room in `steps`, where they have none yet, for those of any pass that
+    /// can be taken back inside.
+    fn make_steps(&self, steps: &mut Vec<Option<DeltaSteps>>) -> Result<(), GpuError> {
+        if steps.is_empty() {
             *steps = (self.config.layers.iter())
                 .map(|mixer| match mixer {
-                    Mixer::Delta => self.delta.steps(tokens).map(Some),
+                    Mixer::Delta => self.delta.steps(FEW).map(Some),
                     Mixer::Attention => Ok(None),
                 })
                 .collect::<Result<_, _>>()?;
@@ -1153,9 +1149,9 @@ impl<'a> Model<'a> {
             return Ok(to == sequence.next());
         };
         let held = sequence.parts_mut();
-        for (state, steps) in held.layers.iter_mut().zip(&mut held.steps) {
+        for (state, steps) in held.layers.iter_mut().zip(&held.steps) {
             if let (LayerState::Delta(state), Some(steps)) = (state, steps) {
-                self.delta.take_step(steps, kept.len(), state)?;
+                self.delta.take_back(steps, kept.len(), state)?;
             }
         }
         let width = self.config.hyper.copies * self.config.dim;
@@ -1327,7 +1323,7 @@ impl<'a> Model<'a> {
         let parts = sequence.parts_mut();
         parts.normed = None;
         if back {
-            self.make_steps(&mut parts.steps, count)?;
+            self.make_steps(&mut parts.steps)?;
         }
         let hashes = self.ngrams.hash(tokens, &mut parts.notes.lookback);
         let looks_up = |layer| (layer == config.ple.layer).then(|| self.lookup(&hashes));
@@ -1564,7 +1560,7 @@ impl<'a> Model<'a> {
     }
 
     /// The mixer's outputs for the tokens of `x`, and the out projection that takes them; a
-    /// delta net's state after each token but the last goes to `steps` where given.
+    /// delta net's means to go back inside them go to `steps` where given.
     fn mix<'m>(
         &self,
         mix: &'m Mix<'a>,
