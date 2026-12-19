@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::delta::{Delta, DeltaState, DeltaSteps, DeltaWeights};
+use crate::delta::{Delta, DeltaState, DeltaSteps, DeltaWeights, Projected};
 use crate::drafting::behind::Behind;
 use crate::drafting::head_ids::HeadIds;
 use crate::experts::limits::LENT_AHEAD;
@@ -1501,9 +1501,10 @@ impl<'a> Model<'a> {
                 LayerState::Delta(state),
             ) => {
                 let [projected, gated] = products::of_each(self.gpu, [projection, gates], x)?;
+                let projected = Projected::Together(&projected);
                 let y = self
                     .delta
-                    .forward(weights, &projected, &gated, tokens, state, steps)?;
+                    .forward(weights, projected, &gated, tokens, state, steps)?;
                 Ok((Written::Floats(y), out))
             }
             (Mix::Attention(weights), LayerState::Attention(rows)) => {

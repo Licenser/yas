@@ -1,4 +1,4 @@
-use super::{Delta, DeltaSizes, DeltaState, DeltaWeights};
+use super::{Delta, DeltaSizes, DeltaState, DeltaWeights, Projected};
 use crate::gpu::{Gpu, architecture, each_architecture, gpu_of};
 use crate::sequence::Sequence;
 use crate::sequence::fixture::{Only, only};
@@ -278,7 +278,14 @@ fn forward(
     let gates = &gates[tokens.start * sizes.gates()..tokens.end * sizes.gates()];
     let (projected, gates) = (gpu.upload(projected).unwrap(), gpu.upload(gates).unwrap());
     let y = delta
-        .forward(weights, &projected, &gates, tokens.len(), state, None)
+        .forward(
+            weights,
+            Projected::Together(&projected),
+            &gates,
+            tokens.len(),
+            state,
+            None,
+        )
         .unwrap();
     gpu.download(&y).unwrap()
 }
@@ -344,6 +351,46 @@ fn model_heads_match_the_reference() {
 #[test]
 fn chunked_calls_match_the_reference() {
     matches_the_reference(FEW_HEADS, &[60, 1, 30], HALVES);
+}
+
+/// The output's gates in rows of their own give the bits of those behind the channels, to the
+/// outputs and to the state, a token at a time and in chunks.
+#[test]
+fn output_gates_apart_give_the_same_bits() {
+    for (sizes, tokens) in [(SMALL, 5), (MODEL, 1), (FEW_HEADS, 60)] {
+        let mut rng = StdRng::seed_from_u64(11);
+        let weights = Weights::drawn(sizes, &mut rng);
+        let (projected, gates) = inputs(sizes, tokens, &mut rng);
+        let rows = || projected.chunks_exact(sizes.projected());
+        let channels: Vec<f32> = rows()
+            .flat_map(|row| &row[..sizes.channels()])
+            .copied()
+            .collect();
+        let outputs: Vec<f32> = rows()
+            .flat_map(|row| &row[sizes.channels()..])
+            .copied()
+            .collect();
+        for gpu in each_architecture() {
+            let delta = Delta::new(gpu, sizes, EPS).unwrap();
+            let on_gpu = weights.on(gpu);
+            let [projected, channels, outputs, gates] =
+                [&projected, &channels, &outputs, &gates].map(|rows| gpu.upload(rows).unwrap());
+            let ran = |projected| {
+                let mut state = state(&delta);
+                let held = &mut state.parts_mut().held;
+                let y = delta
+                    .forward(&on_gpu, projected, &gates, tokens, held, None)
+                    .unwrap();
+                [&y, held.history.on_gpu(), held.recurrent.on_gpu()]
+                    .map(|values| bits(&gpu.download(values).unwrap()))
+            };
+            let together = ran(Projected::Together(&projected));
+            assert!(
+                ran(Projected::Apart([&channels, &outputs])) == together,
+                "{sizes:?}"
+            );
+        }
+    }
 }
 
 fn bits(values: &[f32]) -> Vec<u32> {
@@ -416,7 +463,7 @@ proptest! {
                 gpu.upload(&values[at * width..(at + tokens) * width]).unwrap()
             };
             let (projected, gates) = (up(&projected, sizes.projected()), up(&gates, sizes.gates()));
-            delta.forward(&on_gpu, &projected, &gates, tokens, &mut back.parts_mut().held, Some(&mut steps)).unwrap();
+            delta.forward(&on_gpu, Projected::Together(&projected), &gates, tokens, &mut back.parts_mut().held, Some(&mut steps)).unwrap();
             delta.take_step(&mut steps, kept, &mut back.parts_mut().held).unwrap();
             prop_assert_eq!(held(&back), held(&short));
             at += kept;

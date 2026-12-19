@@ -40,15 +40,18 @@ inline void delta_write(__global float* out, int t, int value_heads, int s, __lo
 }
 
 // One sequence's tokens in order at one layer, a block of ROW_GROUPS * S threads a value head, layouts as in
-// delta.rs. Outputs normalize behind the next token's barrier; with `steps_history`, each token's state but the
-// last's is kept.
+// delta.rs: `width` floats from a token's channels in `projected` to the next's, `output_width` between its
+// `output_gates`. Outputs normalize behind the next token's barrier; with `steps_history`, each token's state but
+// the last's is kept.
 #define DELTA_SCAN(S, K)                                                                                           \
-    KERNEL void delta_scan_##S(__global const float* restrict projected, __global const float* restrict gates,     \
+    KERNEL void delta_scan_##S(__global const float* restrict projected,                                           \
+                               __global const float* restrict output_gates, __global const float* restrict gates,  \
                                __global const float* restrict conv, __global const float* restrict dt,             \
                                __global const float* restrict a, __global const float* restrict norm,              \
                                __global float* restrict history, __global float* restrict state,                   \
-                               __global float* restrict y, int key_heads, int value_heads, int tokens, float eps,   \
-                               __global float* restrict steps_history, __global float* restrict steps_state) {     \
+                               __global float* restrict y, int key_heads, int value_heads, int tokens, int width,  \
+                               int output_width, float eps, __global float* restrict steps_history,                \
+                               __global float* restrict steps_state) {                                             \
         const int ROWS = S / ROW_GROUPS, LANES = S < 32 ? S : 32, PARTS = S / (S < 32 ? S : 32);                   \
         const int WARPS = S / WARP_COLUMNS;                                                                        \
         /* A row group's queries or keys lie 4 floats past the group before's, so their loads take other banks. */ \
@@ -60,7 +63,6 @@ inline void delta_write(__global float* out, int t, int value_heads, int s, __lo
         __local float gated[2][2];                                                                                 \
         __local float outputs[2][S / WARP_COLUMNS];                                                                \
         const int head = blockIdx_x, key = head % key_heads, tid = threadIdx_x;                                    \
-        const int width = (2 * key_heads + 2 * value_heads) * S;                                                   \
         const int lane = tid % 32, warp = tid / 32, column = warp * WARP_COLUMNS + lane % WARP_COLUMNS;            \
         const int group = lane / WARP_COLUMNS;                                                                     \
         /* The convolution's channel: query, key or value. */                                                      \
@@ -86,20 +88,20 @@ inline void delta_write(__global float* out, int t, int value_heads, int s, __lo
         }                                                                                                          \
         const bool writes = group == 0;                                                                            \
         const float scale = writes ? norm[column] : 0.0f;                                                          \
-        const int gate_at = (2 * key_heads + value_heads + head) * S + column;                                     \
+        const int gate_at = head * S + column;                                                                     \
         __global float* const out = y + (size_t)head * S + column;                                                 \
         const float query_scale = rsqrt((float)S);                                                                 \
         /* Each token's inputs load while the token before runs; its output waits for the next token's barrier. */ \
-        float x = convolves ? projected[channel] : 0.0f, z = writes ? projected[gate_at] : 0.0f;                   \
+        float x = convolves ? projected[channel] : 0.0f, z = writes ? output_gates[gate_at] : 0.0f;                \
         float b = gates_head ? gates[head] : 0.0f, decay_in = gates_head ? gates[value_heads + head] : 0.0f;       \
         float o_before = 0.0f, z_before = 0.0f;                                                                    \
         for (int t = 0; t < tokens; ++t) {                                                                         \
             const int p = t & 1;                                                                                   \
             const bool next = t + 1 < tokens;                                                                      \
-            __global const float* const row = projected + (size_t)(t + 1) * width;                                 \
-            const float x_next = convolves && next ? row[channel] : 0.0f;                                          \
-            const float z_next = writes && next ? row[gate_at] : 0.0f;                                             \
-            __global const float* const gates_next = gates + (size_t)(t + 1) * 2 * value_heads;                    \
+            const size_t after = t + 1;                                                                            \
+            const float x_next = convolves && next ? projected[after * width + channel] : 0.0f;                    \
+            const float z_next = writes && next ? output_gates[after * output_width + gate_at] : 0.0f;             \
+            __global const float* const gates_next = gates + after * 2 * value_heads;                              \
             const float b_next = gates_head && next ? gates_next[head] : 0.0f;                                     \
             const float decay_in_next = gates_head && next ? gates_next[value_heads + head] : 0.0f;                \
             if (convolves) {                                                                                       \

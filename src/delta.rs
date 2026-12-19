@@ -6,7 +6,7 @@
 mod tests;
 
 use crate::backend::DeltaMany;
-use crate::gpu::{self, Buffer, Bytes, Function, Gpu, GpuError, LaunchConfig, Slice};
+use crate::gpu::{self, Buffer, Bytes, Function, Gpu, GpuError, LaunchConfig, Slice, View};
 use crate::sequence::{Part, Walk};
 use half::f16;
 use std::mem;
@@ -84,6 +84,63 @@ impl DeltaSizes {
         let floats = self.projected() + self.gates() + self.output() + 4 * self.value_heads;
         let halves = 3 * (self.key_heads * self.head_dim + self.value_heads * CHUNK);
         floats * size_of::<f32>() + halves * size_of::<f16>()
+    }
+}
+
+/// The projections of a call's tokens, a row a token.
+#[derive(Clone, Copy, Debug)]
+pub enum Projected<'a> {
+    /// The convolved channels, then the output's gate.
+    Together(&'a Slice<f32>),
+    /// The channels, and the output's gate in rows of its own.
+    Apart([&'a Slice<f32>; 2]),
+}
+
+/// What the kernels read of a call's tokens, a row a token.
+struct Inputs<'a> {
+    /// The convolved channels and the output's gate, and the floats from a row of each to its next.
+    channels: View<'a, f32>,
+    output: View<'a, f32>,
+    strides: [i32; 2],
+    gates: &'a Slice<f32>,
+    tokens: usize,
+}
+
+impl<'a> Inputs<'a> {
+    /// Those of `tokens` tokens in `projected` and `gates`.
+    ///
+    /// # Panics
+    ///
+    /// When either is not `tokens` rows of `sizes`.
+    fn new(
+        sizes: DeltaSizes,
+        projected: Projected<'a>,
+        gates: &'a Slice<f32>,
+        tokens: usize,
+    ) -> Self {
+        let (channels, output) = (sizes.channels(), sizes.output());
+        let ([rows, outputs], strides) = match projected {
+            Projected::Together(rows) => {
+                assert_eq!(rows.len(), tokens * sizes.projected(), "projections");
+                (
+                    [rows.slice(..), rows.slice(channels..)],
+                    [sizes.projected(); 2],
+                )
+            }
+            Projected::Apart([rows, outputs]) => {
+                assert_eq!(rows.len(), tokens * channels, "channels");
+                assert_eq!(outputs.len(), tokens * output, "output gates");
+                ([rows.slice(..), outputs.slice(..)], [channels, output])
+            }
+        };
+        assert_eq!(gates.len(), tokens * sizes.gates(), "gates");
+        Self {
+            channels: rows,
+            output: outputs,
+            strides: strides.map(int),
+            gates,
+            tokens,
+        }
     }
 }
 
@@ -282,7 +339,7 @@ impl<'g> Delta<'g> {
     pub fn forward(
         &self,
         weights: &DeltaWeights,
-        projected: &Slice<f32>,
+        projected: Projected,
         gates: &Slice<f32>,
         tokens: usize,
         state: &mut DeltaState,
@@ -290,11 +347,9 @@ impl<'g> Delta<'g> {
     ) -> Result<Buffer<f32>, GpuError> {
         let sizes = self.sizes;
         assert!(tokens > 0, "a token");
-        assert_eq!(projected.len(), tokens * sizes.projected(), "projections");
-        assert_eq!(gates.len(), tokens * sizes.gates(), "gates");
+        let inputs = &Inputs::new(sizes, projected, gates, tokens);
         // SAFETY: either form writes every token's every output.
         let mut y = unsafe { self.gpu.unwritten(tokens * sizes.output()) }?;
-        let inputs = (projected, gates, tokens);
         match (&self.many, steps) {
             (
                 DeltaMany::Chunks {
@@ -323,12 +378,12 @@ impl<'g> Delta<'g> {
     fn scan(
         &self,
         weights: &DeltaWeights,
-        (projected, gates, tokens): (&Slice<f32>, &Slice<f32>, usize),
+        inputs: &Inputs,
         state: &mut DeltaState,
         steps: Option<&mut DeltaSteps>,
         y: &mut Buffer<f32>,
     ) -> Result<(), GpuError> {
-        let sizes = self.sizes;
+        let (sizes, tokens) = (self.sizes, inputs.tokens);
         let config = LaunchConfig {
             grid_dim: (count(sizes.value_heads), 1, 1),
             block_dim: (count(ROW_GROUPS * sizes.head_dim), 1, 1),
@@ -337,7 +392,8 @@ impl<'g> Delta<'g> {
         let [key_heads, value_heads, tokens_in] =
             [sizes.key_heads, sizes.value_heads, tokens].map(int);
         let mut launch = self.gpu.launcher(&self.scan);
-        launch.arg(projected).arg(gates);
+        launch.arg(&inputs.channels).arg(&inputs.output);
+        launch.arg(inputs.gates);
         launch
             .arg(&weights.conv)
             .arg(&weights.dt)
@@ -351,6 +407,8 @@ impl<'g> Delta<'g> {
             .arg(&key_heads)
             .arg(&value_heads)
             .arg(&tokens_in)
+            .arg(&inputs.strides[0])
+            .arg(&inputs.strides[1])
             .arg(&self.eps);
         let null: u64 = 0;
         let kept = steps.as_ref().map_or(0, |_| tokens - 1);
@@ -361,8 +419,8 @@ impl<'g> Delta<'g> {
         let floats = (2 + kept) * sizes.recurrent() + tokens * (sizes.projected() + sizes.output());
         self.gpu
             .timed(c"delta_scan", floats * size_of::<f32>(), || {
-                // SAFETY: a block reads its head's part of each row of `projected`, `gates` and
-                // the weights, and writes its own history, matrix and outputs.
+                // SAFETY: a block reads its head's part of each row of `inputs` and the weights,
+                // and writes its own history, matrix and outputs.
                 unsafe { launch.launch(config) }?;
                 Ok(())
             })
@@ -374,11 +432,11 @@ impl<'g> Delta<'g> {
         &self,
         (prep, walk, shared): (&Function, &Function, u32),
         weights: &DeltaWeights,
-        (projected, gates, tokens): (&Slice<f32>, &Slice<f32>, usize),
+        inputs: &Inputs,
         state: &mut DeltaState,
         y: &mut Buffer<f32>,
     ) -> Result<(), GpuError> {
-        let sizes = self.sizes;
+        let (sizes, tokens) = (self.sizes, inputs.tokens);
         let chunks = tokens.div_ceil(CHUNK);
         let (dim, keyed, valued) = (sizes.head_dim, sizes.key_heads, sizes.value_heads);
         // SAFETY: the prep writes every chunk's images, matrices and scalars, which the walk reads.
@@ -395,7 +453,7 @@ impl<'g> Delta<'g> {
         let made = images.len() + matrices.len() + 2 * (scalars.len() + ends.len());
         let [key_heads, value_heads, tokens_in] = [keyed, valued, tokens].map(int);
         let mut prep = self.gpu.launcher(prep);
-        prep.arg(projected).arg(gates);
+        prep.arg(&inputs.channels).arg(inputs.gates);
         prep.arg(&weights.conv).arg(&weights.dt).arg(&weights.a);
         prep.arg(state.history.on_gpu());
         prep.arg(&mut images)
@@ -405,6 +463,7 @@ impl<'g> Delta<'g> {
         prep.arg(&key_heads)
             .arg(&value_heads)
             .arg(&tokens_in)
+            .arg(&inputs.strides[0])
             .arg(&self.eps);
         let config = LaunchConfig {
             grid_dim: (count(chunks), count(keyed), 1),
@@ -418,7 +477,8 @@ impl<'g> Delta<'g> {
             Ok(())
         })?;
         let mut walk = self.gpu.launcher(walk);
-        walk.arg(projected).arg(&weights.conv).arg(&weights.norm);
+        walk.arg(&inputs.channels).arg(&inputs.output);
+        walk.arg(&weights.conv).arg(&weights.norm);
         walk.arg(&images).arg(&matrices).arg(&scalars).arg(&ends);
         walk.arg(state.history.on_gpu_mut())
             .arg(state.recurrent.on_gpu_mut())
@@ -426,6 +486,8 @@ impl<'g> Delta<'g> {
         walk.arg(&key_heads)
             .arg(&value_heads)
             .arg(&tokens_in)
+            .arg(&inputs.strides[0])
+            .arg(&inputs.strides[1])
             .arg(&self.eps);
         let config = LaunchConfig {
             grid_dim: (count(valued), 1, 1),

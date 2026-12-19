@@ -44,16 +44,17 @@ __device__ __forceinline__ float sum_of(const float* at) {
 
 __device__ __forceinline__ float sigmoid_of(float x) { return __fdividef(1.0f, 1.0f + __expf(-x)); }
 
-// One sequence's tokens in order at one layer, a block of ROW_GROUPS * S threads a value head, layouts as in delta.rs.
+// One sequence's tokens in order at one layer, a block of ROW_GROUPS * S threads a value head, layouts as in delta.rs:
+// `width` floats from a token's channels in `projected` to the next's, `output_width` between its `output_gates`.
 // Outputs normalize behind the next token's barrier; with `steps_history`, each token's state but the last's is kept.
 template <int S, int K>
-__device__ __forceinline__ void delta_scan(const float* __restrict__ projected, const float* __restrict__ gates,
-                                           const float* __restrict__ conv, const float* __restrict__ dt,
-                                           const float* __restrict__ a, const float* __restrict__ norm,
-                                           float* __restrict__ history, float* __restrict__ state,
-                                           float* __restrict__ y, int key_heads, int value_heads, int tokens,
-                                           float eps, float* __restrict__ steps_history,
-                                           float* __restrict__ steps_state) {
+__device__ __forceinline__ void delta_scan(const float* __restrict__ projected, const float* __restrict__ output_gates,
+                                           const float* __restrict__ gates, const float* __restrict__ conv,
+                                           const float* __restrict__ dt, const float* __restrict__ a,
+                                           const float* __restrict__ norm, float* __restrict__ history,
+                                           float* __restrict__ state, float* __restrict__ y, int key_heads,
+                                           int value_heads, int tokens, int width, int output_width, float eps,
+                                           float* __restrict__ steps_history, float* __restrict__ steps_state) {
     static_assert(S % 16 == 0 && (S < 32 ? 32 % S == 0 : S % 32 == 0), "whole warps of a head");
     constexpr int ROWS = S / ROW_GROUPS, LANES = S < 32 ? S : 32, PARTS = S / LANES, WARPS = S / WARP_COLUMNS;
     // A row group's queries or keys lie 4 floats past the group before's, so that the groups' loads take other banks.
@@ -65,7 +66,6 @@ __device__ __forceinline__ void delta_scan(const float* __restrict__ projected, 
     __shared__ float gated[2][2];
     __shared__ __align__(16) float outputs[2][WARPS];
     const int head = blockIdx.x, key = head % key_heads, tid = threadIdx.x;
-    const int width = (2 * key_heads + 2 * value_heads) * S;
     const int lane = tid % 32, warp = tid / 32, column = warp * WARP_COLUMNS + lane % WARP_COLUMNS,
               group = lane / WARP_COLUMNS;
 
@@ -99,12 +99,12 @@ __device__ __forceinline__ void delta_scan(const float* __restrict__ projected, 
     }
     const bool writes = group == 0;
     const float scale = writes ? norm[column] : 0.0f;
-    const int gate_at = (2 * key_heads + value_heads + head) * S + column;
+    const int gate_at = head * S + column;
     float* const out = y + static_cast<size_t>(head) * S + column;
     const float query_scale = rsqrtf(static_cast<float>(S));
 
     // Each token's inputs load while the token before runs; its output waits for the next token's barrier.
-    float x = convolves ? projected[channel] : 0.0f, z = writes ? projected[gate_at] : 0.0f;
+    float x = convolves ? projected[channel] : 0.0f, z = writes ? output_gates[gate_at] : 0.0f;
     float b = gates_head ? gates[head] : 0.0f, decay_in = gates_head ? gates[value_heads + head] : 0.0f;
     float o_before = 0.0f, z_before = 0.0f;
     const auto write_before = [&](int t) {
@@ -114,10 +114,10 @@ __device__ __forceinline__ void delta_scan(const float* __restrict__ projected, 
     for (int t = 0; t < tokens; ++t) {
         const int p = t & 1;
         const bool next = t + 1 < tokens;
-        const float* const row = projected + static_cast<size_t>(t + 1) * width;
-        const float x_next = convolves && next ? row[channel] : 0.0f;
-        const float z_next = writes && next ? row[gate_at] : 0.0f;
-        const float* const gates_next = gates + static_cast<size_t>(t + 1) * 2 * value_heads;
+        const size_t after = t + 1;
+        const float x_next = convolves && next ? projected[after * width + channel] : 0.0f;
+        const float z_next = writes && next ? output_gates[after * output_width + gate_at] : 0.0f;
+        const float* const gates_next = gates + after * 2 * value_heads;
         const float b_next = gates_head && next ? gates_next[head] : 0.0f;
         const float decay_in_next = gates_head && next ? gates_next[value_heads + head] : 0.0f;
 
@@ -226,13 +226,14 @@ __device__ __forceinline__ void delta_scan(const float* __restrict__ projected, 
 
 #define DELTA_SCAN(S, K)                                                                                             \
     extern "C" __global__ void __launch_bounds__(ROW_GROUPS * S)                                                     \
-        delta_scan_##S(const float* __restrict__ projected, const float* __restrict__ gates,                         \
-                       const float* __restrict__ conv, const float* __restrict__ dt, const float* __restrict__ a,    \
-                       const float* __restrict__ norm, float* __restrict__ history, float* __restrict__ state,       \
-                       float* __restrict__ y, int key_heads, int value_heads, int tokens, float eps,                 \
+        delta_scan_##S(const float* __restrict__ projected, const float* __restrict__ output_gates,                  \
+                       const float* __restrict__ gates, const float* __restrict__ conv,                              \
+                       const float* __restrict__ dt, const float* __restrict__ a, const float* __restrict__ norm,    \
+                       float* __restrict__ history, float* __restrict__ state, float* __restrict__ y,                \
+                       int key_heads, int value_heads, int tokens, int width, int output_width, float eps,           \
                        float* __restrict__ steps_history, float* __restrict__ steps_state) {                         \
-        delta_scan<S, K>(projected, gates, conv, dt, a, norm, history, state, y, key_heads, value_heads, tokens,     \
-                         eps, steps_history, steps_state);                                                           \
+        delta_scan<S, K>(projected, output_gates, gates, conv, dt, a, norm, history, state, y, key_heads,            \
+                         value_heads, tokens, width, output_width, eps, steps_history, steps_state);                 \
     }
 
 DELTA_SCAN(16, 4)
@@ -280,7 +281,7 @@ __device__ __forceinline__ void delta_prep(const float* __restrict__ projected, 
                                            const float* __restrict__ a, const float* __restrict__ history,
                                            __half* __restrict__ keys, __half* __restrict__ mats,
                                            float4* __restrict__ scalars, float2* __restrict__ ends, int key_heads,
-                                           int value_heads, int tokens, float eps) {
+                                           int value_heads, int tokens, size_t width, float eps) {
     static_assert(S == 128, "a lane's float4 of a row, two warps' tiles of the Gram products");
     constexpr int C = CHUNK, ROW = S + 4, THREADS = 2 * S, WARPS = THREADS / 32;
     static_assert(2 * ROW >= WARPS * (C + 1), "each warp's A fits where the rows were");
@@ -290,7 +291,6 @@ __device__ __forceinline__ void delta_prep(const float* __restrict__ projected, 
     float(*const rows)[C][ROW] = reinterpret_cast<float(*)[C][ROW]>(room);
     const int chunk = blockIdx.x, key = blockIdx.y, tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
     const int t0 = chunk * C, n = min(C, tokens - t0);
-    const size_t width = static_cast<size_t>(2 * key_heads + 2 * value_heads) * S;
 
     // The chunk's query and key inputs land in the rows, zeros past the call.
     for (int p = tid; p < 2 * C * S / 4; p += THREADS) {
@@ -492,19 +492,20 @@ __device__ __forceinline__ void split_fragments(const float (&lower)[4], const f
 // A sequence's tokens in chunks, a block of S / 16 warps a value head; warp w holds the matrix's columns 16 w on as
 // accumulator tiles of its transpose. History and matrix are those of `delta_scan`.
 template <Architecture Arch, int S, int K>
-__device__ __forceinline__ void delta_chunks(const float* __restrict__ projected, const float* __restrict__ conv,
+__device__ __forceinline__ void delta_chunks(const float* __restrict__ projected,
+                                             const float* __restrict__ output_gates, const float* __restrict__ conv,
                                              const float* __restrict__ norm, const __half* __restrict__ keys,
                                              const __half* __restrict__ mats, const float4* __restrict__ scalars,
                                              const float2* __restrict__ ends, float* __restrict__ history,
                                              float* __restrict__ state, float* __restrict__ y, int key_heads,
-                                             int value_heads, int tokens, float eps) {
+                                             int value_heads, int tokens, size_t width, size_t output_width,
+                                             float eps) {
     constexpr int C = CHUNK, WARPS = S / 16, THREADS = 32 * WARPS, TILES = S / 8;
     constexpr int KEYS = 3 * C * KEY_ROW<S>, MATS = 3 * C * MAT_ROW, STAGE = STAGE_BYTES<S>;
     constexpr int STAGES = CHUNK_STAGES<Arch>;
     extern __shared__ __align__(16) unsigned char room[];
     const int head = blockIdx.x, key = head % key_heads, tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
     const int gid = lane / 4, tig = lane % 4;
-    const size_t width = static_cast<size_t>(2 * key_heads + 2 * value_heads) * S;
     const int chunks = (tokens + C - 1) / C;
     const int columns[2] = {16 * warp + gid, 16 * warp + gid + 8};
     float* const values = reinterpret_cast<float*>(room + STAGES * STAGE) + warp * C * 16;
@@ -580,9 +581,7 @@ __device__ __forceinline__ void delta_chunks(const float* __restrict__ projected
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 const int t = 8 * nt + 2 * tig + (e & 1);
-                z[nt][e] = t < n ? projected[(t0 + t) * width + (2 * key_heads + value_heads + head) * S +
-                                             columns[e / 2]]
-                                 : 0.0f;
+                z[nt][e] = t < n ? output_gates[(t0 + t) * output_width + head * S + columns[e / 2]] : 0.0f;
             }
         }
 
@@ -846,16 +845,17 @@ __device__ __forceinline__ void delta_chunks(const float* __restrict__ projected
                        const float* __restrict__ conv, const float* __restrict__ dt, const float* __restrict__ a,    \
                        const float* __restrict__ history, __half* __restrict__ keys, __half* __restrict__ mats,      \
                        float4* __restrict__ scalars, float2* __restrict__ ends, int key_heads, int value_heads,      \
-                       int tokens, float eps) {                                                                      \
+                       int tokens, int width, float eps) {                                                           \
         delta_prep<Arch, S, K>(projected, gates, conv, dt, a, history, keys, mats, scalars, ends, key_heads,         \
-                               value_heads, tokens, eps);                                                            \
+                               value_heads, tokens, width, eps);                                                     \
     }                                                                                                                \
     extern "C" __global__ void __launch_bounds__(2 * S, 1)                                                           \
-        delta_chunks_##S(const float* __restrict__ projected, const float* __restrict__ conv,                        \
-                         const float* __restrict__ norm, const __half* __restrict__ keys,                            \
-                         const __half* __restrict__ mats, const float4* __restrict__ scalars,                        \
-                         const float2* __restrict__ ends, float* __restrict__ history, float* __restrict__ state,    \
-                         float* __restrict__ y, int key_heads, int value_heads, int tokens, float eps) {             \
-        delta_chunks<Arch, S, K>(projected, conv, norm, keys, mats, scalars, ends, history, state, y, key_heads,      \
-                                 value_heads, tokens, eps);                                                          \
+        delta_chunks_##S(const float* __restrict__ projected, const float* __restrict__ output_gates,                \
+                         const float* __restrict__ conv, const float* __restrict__ norm,                             \
+                         const __half* __restrict__ keys, const __half* __restrict__ mats,                           \
+                         const float4* __restrict__ scalars, const float2* __restrict__ ends,                        \
+                         float* __restrict__ history, float* __restrict__ state, float* __restrict__ y,              \
+                         int key_heads, int value_heads, int tokens, int width, int output_width, float eps) {       \
+        delta_chunks<Arch, S, K>(projected, output_gates, conv, norm, keys, mats, scalars, ends, history, state, y,  \
+                                 key_heads, value_heads, tokens, width, output_width, eps);                          \
     }
