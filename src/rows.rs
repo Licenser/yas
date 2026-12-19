@@ -109,6 +109,18 @@ pub struct LayerNorm<'w> {
     pub eps: f32,
 }
 
+/// The most residual streams a token has: the kernels' `MOST_STREAMS`.
+const MOST_STREAMS: usize = 8;
+
+/// A read of a token's residual streams: their sum, each times its weight, normed to a root mean
+/// square of one and then by `norm`, as wide as a stream.
+#[derive(Clone, Copy, Debug)]
+pub struct StreamRead<'w> {
+    pub weights: &'w Slice<f32>,
+    pub norm: &'w Slice<f32>,
+    pub eps: f32,
+}
+
 /// A row's likeliest token and its chance: its share of the softmax over the row.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Likeliest {
@@ -310,6 +322,88 @@ impl<'g> RowKernels<'g> {
         self.gpu.timed(c"layer_norm_rows", 0, || {
             // SAFETY: a block reads its row of `x`, the weight and the bias, and writes its part of
             // the row in `to` and of the int8 row when given.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })
+    }
+
+    /// What `read` reads from each token's `streams`, which lie one after another, where `rounded`
+    /// with an int8 row for each token.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When `streams` is not whole tokens, of more streams than [`MOST_STREAMS`], or rows to round
+    /// are not whole int8 groups.
+    pub fn read_streams(
+        &self,
+        streams: &Slice<f32>,
+        read: &StreamRead,
+        rounded: bool,
+    ) -> Result<TokenFloats, GpuError> {
+        let (gpu, count, n) = (self.gpu, read.weights.len(), read.norm.len());
+        assert!(count <= MOST_STREAMS, "streams the kernel holds");
+        assert!(streams.len().is_multiple_of(count * n), "whole tokens");
+        assert!(!rounded || n.is_multiple_of(INT8_GROUP), "whole groups");
+        let tokens = streams.len() / (count * n);
+        // SAFETY: read_streams writes every value of the rows and every byte of the int8 rows.
+        let (mut floats, mut rounded) = unsafe {
+            let bytes = rounded.then(|| gpu.unwritten::<u8>(tokens * int8_row_bytes(n)));
+            (gpu.unwritten::<f32>(tokens * n)?, bytes.transpose()?)
+        };
+        let config = blocks((tokens, self.parts(tokens, n)));
+        let ([count, n], null) = ([count, n].map(int), 0_u64);
+        let mut launch = gpu.launcher(&self.functions.read_streams);
+        launch.arg(streams).arg(read.weights).arg(read.norm);
+        launch.arg(&mut floats).arg(&count).arg(&n).arg(&read.eps);
+        match rounded.as_mut() {
+            Some(rounded) => launch.arg(rounded),
+            None => launch.arg(&null),
+        };
+        gpu.timed(c"read_streams", 0, || {
+            // SAFETY: a block reads its token's streams, the weights and the norm, and writes its
+            // part of the token's row and int8 row.
+            unsafe { launch.launch(config) }?;
+            Ok(())
+        })?;
+        Ok(TokenFloats::new(floats, rounded))
+    }
+
+    /// Replaces each of a token's `streams`, which lie one after another, by the sum of them all and
+    /// of the token's row of `update`, a stream's row of `weights` holding the weight of each stream
+    /// and then that of the update.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// When the streams are not as many for each float of `update`, or more than [`MOST_STREAMS`],
+    /// or `weights` are of another count.
+    pub fn write_streams(
+        &self,
+        streams: &mut Slice<f32>,
+        update: &Slice<f32>,
+        weights: &Slice<f32>,
+        width: usize,
+    ) -> Result<(), GpuError> {
+        let count = streams.len() / update.len();
+        assert!(count <= MOST_STREAMS, "streams the kernel holds");
+        assert!(update.len().is_multiple_of(width), "whole rows");
+        assert_eq!(streams.len(), count * update.len(), "as many streams");
+        assert_eq!(weights.len(), count * (count + 1), "a weight for each");
+        let (config, floats) = (spread(update.len()), update.len());
+        let [count, n] = [count, width].map(int);
+        let mut launch = self.gpu.launcher(&self.functions.write_streams);
+        launch.arg(streams).arg(update).arg(weights);
+        launch.arg(&count).arg(&n).arg(&floats);
+        self.gpu.timed(c"write_streams", 0, || {
+            // SAFETY: a thread reads its float of the update and of each of the token's streams, and
+            // writes those of the streams.
             unsafe { launch.launch(config) }?;
             Ok(())
         })

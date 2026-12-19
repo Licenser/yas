@@ -147,6 +147,8 @@ group! {
     Rows in rows {
         norm_rows,
         layer_norm_rows,
+        read_streams,
+        write_streams,
         gather_rows,
         repeat_rows,
         scatter_add_rows,

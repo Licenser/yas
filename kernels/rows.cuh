@@ -68,6 +68,65 @@ extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
     }
 }
 
+// The most residual streams a token has.
+constexpr int MOST_STREAMS = 8;
+
+// Block (token, part): sums the token's `count` streams of `n` floats, which lie one after another in `streams`, each
+// times its float of `weights`, and norms the sum by the `n` floats of `norm` as norm_rows does, its squares summed in
+// float, into `out`; the int8 rows and the parts are as there.
+extern "C" __global__ void __launch_bounds__(32 * NORM_WARPS)
+    read_streams(const float* streams, const float* weights, const float* norm, float* out, int count, int n,
+                 float eps, uint8_t* rows) {
+    const size_t token = blockIdx.x;
+    const float* from = streams + token * count * n;
+    float by[MOST_STREAMS];
+#pragma unroll
+    for (int c = 0; c < MOST_STREAMS; ++c) {
+        by[c] = c < count ? weights[c] : 0.0f;
+    }
+    const auto sum = [&](int j) {
+        float sum = 0.0f;
+        for (int c = 0; c < count; ++c) {
+            sum = fmaf(by[c], from[static_cast<size_t>(c) * n + j], sum);
+        }
+        return sum;
+    };
+    const float factor = rsqrtf(norm_squares_of<float>(n, sum) / n + eps);
+    for (int j = blockIdx.y * blockDim.x + threadIdx.x; j < n; j += gridDim.y * blockDim.x) {
+        const float value = sum(j) * factor * norm[j];
+        out[token * n + j] = value;
+        if (rows != nullptr) {
+            round_group(value, rows + token * int8_row_bytes(n), n, j / 32, threadIdx.x % 32);
+        }
+    }
+}
+
+// Replaces each of a token's `count` streams of `n` floats, which lie one after another in `streams`, by the sum of
+// them all and of the token's row of `update`, by the stream's `count + 1` floats of `weights`. A thread a float of the
+// `floats` of `update`.
+extern "C" __global__ void write_streams(float* streams, const float* update, const float* weights, int count, int n,
+                                         size_t floats) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= floats) {
+        return;
+    }
+    float* at = streams + i / n * count * n + i % n;
+    float held[MOST_STREAMS];
+#pragma unroll
+    for (int c = 0; c < MOST_STREAMS; ++c) {
+        held[c] = c < count ? at[static_cast<size_t>(c) * n] : 0.0f;
+    }
+    const float added = update[i];
+    for (int to = 0; to < count; ++to) {
+        const float* by = weights + to * (count + 1);
+        float sum = by[count] * added;
+        for (int c = 0; c < count; ++c) {
+            sum = fmaf(by[c], held[c], sum);
+        }
+        at[static_cast<size_t>(to) * n] = sum;
+    }
+}
+
 // Copies the `count` rows of `from` that `rows` names, `width` words of 4 bytes each, into `to` in
 // the list's order. A thread a word.
 extern "C" __global__ void gather_rows(const uint32_t* from, const unsigned* rows, uint32_t* to, int count,

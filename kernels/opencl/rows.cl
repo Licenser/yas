@@ -91,6 +91,73 @@ KERNEL void layer_norm_rows(__global const float* x, __global float* out, __glob
     }
 }
 
+// The most residual streams a token has.
+#define MOST_STREAMS 8
+
+// The sum of float `j` of `count` streams of `n` floats, which lie one after another in `from`, each times its float of
+// `by`.
+inline float stream_sum(__global const float* from, const float* by, int count, int n, int j) {
+    float sum = 0.0f;
+    for (int c = 0; c < count; ++c) {
+        sum = fma(by[c], from[(size_t)c * n + j], sum);
+    }
+    return sum;
+}
+
+// Block (token, part): sums the token's `count` streams of `n` floats, which lie one after another in `streams`, each
+// times its float of `weights`, and norms the sum by the `n` floats of `norm` as norm_rows does, its squares summed
+// in float, into `out`; the int8 rows and the parts are as there.
+KERNEL void read_streams(__global const float* streams, __global const float* weights, __global const float* norm,
+                         __global float* out, int count, int n, float eps, __global uchar* rows) {
+    __local float partial[32];
+    const size_t token = blockIdx_x;
+    __global const float* from = streams + token * count * n;
+    float by[MOST_STREAMS];
+    #pragma unroll
+    for (int c = 0; c < MOST_STREAMS; ++c) {
+        by[c] = c < count ? weights[c] : 0.0f;
+    }
+    float squares = 0.0f;
+    for (int j = threadIdx_x; j < n; j += blockDim_x) {
+        const float value = stream_sum(from, by, count, n, j);
+        squares = fma(value, value, squares);
+    }
+    const float factor = rsqrt(block_sum(squares, partial) / n + eps);
+    for (int j = blockIdx_y * blockDim_x + threadIdx_x; j < n; j += gridDim_y * blockDim_x) {
+        const float value = stream_sum(from, by, count, n, j) * factor * norm[j];
+        out[token * n + j] = value;
+        if (rows != 0) {
+            round_group(value, rows + token * int8_row_bytes(n), n, j / 32, threadIdx_x % 32);
+        }
+    }
+}
+
+// Replaces each of a token's `count` streams of `n` floats, which lie one after another in `streams`, by the sum of
+// them all and of the token's row of `update`, by the stream's `count + 1` floats of `weights`. A thread a float of
+// the `floats` of `update`.
+KERNEL void write_streams(__global float* streams, __global const float* update, __global const float* weights,
+                          int count, int n, ulong floats) {
+    const size_t i = (size_t)blockIdx_x * blockDim_x + threadIdx_x;
+    if (i >= floats) {
+        return;
+    }
+    __global float* at = streams + i / n * count * n + i % n;
+    float held[MOST_STREAMS];
+    #pragma unroll
+    for (int c = 0; c < MOST_STREAMS; ++c) {
+        held[c] = c < count ? at[(size_t)c * n] : 0.0f;
+    }
+    const float added = update[i];
+    for (int to = 0; to < count; ++to) {
+        __global const float* by = weights + to * (count + 1);
+        float sum = by[count] * added;
+        for (int c = 0; c < count; ++c) {
+            sum = fma(by[c], held[c], sum);
+        }
+        at[(size_t)to * n] = sum;
+    }
+}
+
 // Copies the `count` rows of `from` that `rows` names, `width` words of 4 bytes each, into `to` in
 // the list's order. A thread a word.
 KERNEL void gather_rows(__global const uint* from, __global const uint* rows, __global uint* to, int count,

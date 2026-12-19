@@ -1,6 +1,6 @@
-use super::{Biased, LayerNorm, Match, Ngrams, Norm, RowKernels, Score, Squares};
+use super::{Biased, LayerNorm, Match, Ngrams, Norm, RowKernels, Score, Squares, StreamRead};
 use crate::experts::activation::Activation;
-use crate::fixture::{assert_close, layer_norm};
+use crate::fixture::{assert_close, layer_norm, norm, values};
 use crate::gpu::{Architecture, architecture, each_architecture, in_turn, int8_row_bytes};
 use crate::ops::{rms_norm, sigmoid};
 use crate::sampler::greedy;
@@ -146,6 +146,52 @@ proptest! {
             let after = gpu.rounded_to_int8(new.floats(), n).unwrap();
             prop_assert_eq!(gpu.download(rounded).unwrap(), gpu.download(&after).unwrap());
         }
+    }
+
+    /// A read of a token's streams is the norm of their weighted sum, to the same bits among any
+    /// number of tokens and with the int8 rows their products read; a write leaves in each stream
+    /// the weighted sum of them all and the update.
+    #[test]
+    fn streams_are_read_and_written_by_their_weights(
+        architecture in architecture(),
+        (count, n, tokens) in (1_usize..=4, select(vec![7_usize, 32, 300, 3072]), 1_usize..4),
+        seed in any::<u64>(),
+    ) {
+        let kernels = kernels_of(architecture);
+        let gpu = kernels.gpu;
+        let drawn = |nth: u64, len, scale| values(seed.wrapping_add(nth), len, scale);
+        let streams = drawn(0, tokens * count * n, 3.0);
+        let (by, weight) = (drawn(1, count, 2.0), drawn(2, n, 1.5));
+        let sum_of = |token: usize, by: &[f32], j: usize| -> f32 {
+            by.iter().enumerate().map(|(c, w)| w * streams[(token * count + c) * n + j]).sum()
+        };
+        let read: Vec<f32> = (0..tokens)
+            .flat_map(|t| norm(&(0..n).map(|j| sum_of(t, &by, j)).collect::<Vec<_>>(), &weight, 1e-5))
+            .collect();
+        let up = |x: &[f32]| gpu.upload(x).unwrap();
+        let mut on_gpu = up(&streams);
+        let (by, weight) = (up(&by), up(&weight));
+        let reads = StreamRead { weights: &by, norm: &weight, eps: 1e-5 };
+        let new = kernels.read_streams(&on_gpu, &reads, n % 32 == 0).unwrap();
+        let got = gpu.download(new.floats()).unwrap();
+        assert_close(&got, &read, 1e-4, "read");
+        let among = kernels.read_streams(&up(&streams.repeat(64)), &reads, false).unwrap().into_floats();
+        prop_assert_eq!(bits(&got), bits(&gpu.download(&among).unwrap()[..got.len()]));
+        if let Some(rounded) = &new.rounded {
+            let after = gpu.rounded_to_int8(new.floats(), n).unwrap();
+            prop_assert_eq!(gpu.download(rounded).unwrap(), gpu.download(&after).unwrap());
+        }
+        let (update, weights) = (drawn(3, tokens * n, 3.0), drawn(4, count * (count + 1), 1.5));
+        let mut written = streams.clone();
+        for t in 0..tokens {
+            for (c, by) in weights.chunks_exact(count + 1).enumerate() {
+                for j in 0..n {
+                    written[(t * count + c) * n + j] = sum_of(t, &by[..count], j) + by[count] * update[t * n + j];
+                }
+            }
+        }
+        kernels.write_streams(&mut on_gpu, &up(&update), &up(&weights), n).unwrap();
+        assert_close(&gpu.download(&on_gpu).unwrap(), &written, 1e-5, "written");
     }
 
     /// Gathered rows are the rows the list names in its order, a row named twice copied twice; the
