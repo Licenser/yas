@@ -250,3 +250,94 @@ impl NextRows {
         }))
     }
 }
+
+/// Declares `NextToken`, by which the `$model` whose sequences hold `$held` drafts with its own next-token
+/// layer.
+macro_rules! next_token {
+    ($model:ident, $held:ident) => {
+        /// The model's own next-token layer.
+        #[derive(Clone, Copy, Debug)]
+        pub struct NextToken;
+
+        impl $crate::drafting::Drafts for NextToken {
+            type Model<'m> = $model<'m>;
+            type Held = $held;
+            /// Its rows lie in the model's sequence.
+            type Kept = ();
+            /// The logits after each token.
+            type Pass = Vec<Vec<f32>>;
+
+            fn memory(&self) -> $crate::sequence::Sequence<()> {
+                $crate::sequence::Sequence::new((), $crate::tokens::TokenCount(u32::MAX))
+            }
+
+            fn gpu(&self) -> Option<&$crate::gpu::Gpu> {
+                None
+            }
+
+            fn foreseen(&self, model: &$model<'_>) -> Option<::yas_plan::drafting::StepCosts> {
+                model.places().foreseen()
+            }
+
+            fn read(
+                &self,
+                model: &$model<'_>,
+                sequence: &mut $crate::sequence::Sequence<$held>,
+                tokens: &[$crate::tokens::TokenId],
+                _: &mut $crate::sequence::Sequence<()>,
+            ) -> Result<Vec<f32>, $crate::gpu::GpuError> {
+                model.forward(tokens, sequence)
+            }
+
+            fn draft(
+                &self,
+                model: &$model<'_>,
+                sequence: &mut $crate::sequence::Sequence<$held>,
+                token: $crate::tokens::TokenId,
+                most: usize,
+                plan: &$crate::payoff::Plan,
+                _: &mut $crate::sequence::Sequence<()>,
+            ) -> Result<Option<$crate::drafting::Made>, $crate::gpu::GpuError> {
+                let (drafts, further) = model.draft(sequence, token, most, plan)?;
+                let mut all = 1.0;
+                let chances = drafts.iter().map(|drafted| {
+                    all *= drafted.chance;
+                    all
+                });
+                Ok(Some($crate::drafting::Made {
+                    chances: chances.collect(),
+                    tokens: drafts.iter().map(|drafted| drafted.token).collect(),
+                    further,
+                }))
+            }
+
+            fn pass(
+                &self,
+                model: &$model<'_>,
+                sequence: &mut $crate::sequence::Sequence<$held>,
+                tokens: &[$crate::tokens::TokenId],
+            ) -> Result<Vec<Vec<f32>>, $crate::gpu::GpuError> {
+                model.forward_each(tokens, sequence)
+            }
+
+            fn take(
+                &self,
+                pass: &mut Vec<Vec<f32>>,
+                row: usize,
+                _: &mut $crate::sequence::Sequence<()>,
+            ) -> Vec<f32> {
+                ::std::mem::take(&mut pass[row])
+            }
+
+            fn cut(
+                &self,
+                model: &$model<'_>,
+                sequence: &mut $crate::sequence::Sequence<$held>,
+                to: $crate::tokens::Position,
+            ) -> Result<bool, $crate::gpu::GpuError> {
+                model.cut(sequence, to)
+            }
+        }
+    };
+}
+pub(crate) use next_token;
