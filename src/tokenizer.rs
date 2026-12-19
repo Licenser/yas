@@ -25,6 +25,46 @@ const QWEN: [&str; 1] = [
     r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
 ];
 
+/// The split that the `tekken.json` of Mistral 5 makes before BPE, which GGUF names `tekken-num3`:
+/// its digits go in threes from a number's end.
+const TEKKEN_NUM3: [&str; 1] = [
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+];
+
+/// What a vocabulary does to text before the merges of BPE.
+struct Before {
+    /// The splits, one after another, into the pieces BPE takes each alone.
+    splits: &'static [&'static str],
+    /// Whether the text's accents are composed first (NFC).
+    composes: bool,
+    /// Whether a piece that is a token is that token, whatever the merges make of it.
+    whole: bool,
+}
+
+impl Before {
+    /// What the vocabularies that GGUF gives the pre-tokenizer `name` do.
+    fn of(name: &str) -> Option<Self> {
+        let splits = |splits| Self {
+            splits,
+            composes: false,
+            whole: false,
+        };
+        Some(match name {
+            "joyai-llm" => splits(&JOYAI_LLM),
+            "qwen4" => splits(&QWEN),
+            "qwen35" => Self {
+                composes: true,
+                ..splits(&QWEN)
+            },
+            "tekken-num3" => Self {
+                whole: true,
+                ..splits(&TEKKEN_NUM3)
+            },
+            _ => return None,
+        })
+    }
+}
+
 /// GGUF's `tokenizer.ggml.token_type` for tokens that steer the model and are never text.
 const CONTROL: i32 = 3;
 /// GGUF's `tokenizer.ggml.token_type` for tokens matched whole in text.
@@ -88,12 +128,9 @@ impl Tokenizer {
         if model != "gpt2" {
             return Err(TokenizerError::Model(model.to_owned()));
         }
-        let (splits, composes): (&[&str], bool) = match metadata.str("tokenizer.ggml.pre")? {
-            "joyai-llm" => (&JOYAI_LLM, false),
-            "qwen4" => (&QWEN, false),
-            "qwen35" => (&QWEN, true),
-            other => return Err(TokenizerError::PreTokenizer(other.to_owned())),
-        };
+        let name = metadata.str("tokenizer.ggml.pre")?;
+        let before =
+            Before::of(name).ok_or_else(|| TokenizerError::PreTokenizer(name.to_owned()))?;
         let tokens = strings(metadata, "tokenizer.ggml.tokens")?;
         let types = types(metadata, &tokens)?;
         let merges = strings(metadata, "tokenizer.ggml.merges")?
@@ -112,9 +149,11 @@ impl Tokenizer {
         }
         let bpe = BPE::builder()
             .vocab_and_merges(vocab, merges)
+            .ignore_merges(before.whole)
             .build()
             .map_err(TokenizerError::Library)?;
-        let mut pre_tokenizers = splits
+        let mut pre_tokenizers = before
+            .splits
             .iter()
             .map(|&regex| {
                 Split::new(
@@ -132,7 +171,7 @@ impl Tokenizer {
 
         let mut encoder = tokenizers::Tokenizer::new(bpe);
         encoder
-            .with_normalizer(composes.then_some(NFC))
+            .with_normalizer(before.composes.then_some(NFC))
             .map_err(TokenizerError::Library)?
             .with_pre_tokenizer(Some(Sequence::new(pre_tokenizers)))
             .with_decoder(Some(ByteLevel::default()));

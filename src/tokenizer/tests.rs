@@ -4,6 +4,7 @@ use crate::gguf::{MetadataError, Value};
 use crate::tokens::TokenId;
 use proptest::collection::vec;
 use proptest::prelude::*;
+use tokenizers::{OffsetReferential, OffsetType, PreTokenizedString, PreTokenizer};
 
 fn set(pairs: &mut [(&'static str, Value)], key: &str, value: Value) {
     pairs.iter_mut().find(|(k, _)| *k == key).unwrap().1 = value;
@@ -126,6 +127,63 @@ fn flash_next_composes_accents_around_whole_tokens() {
     let mark = encoded(&flash_next, "<think>");
     assert_eq!(mark.len(), 1);
     assert_eq!(encoded(&flash_next, "<think>\u{338}")[0], mark[0]);
+}
+
+/// The fixture vocabulary under Mistral 5's pre-tokenizer, as `change` leaves it.
+fn mistral(change: impl FnOnce(&mut Vec<(&'static str, Value)>)) -> Tokenizer {
+    Tokenizer::from_metadata(&metadata(|m| {
+        set(m, "tokenizer.ggml.pre", Value::String("tekken-num3".into()));
+        change(m);
+    }))
+    .unwrap()
+}
+
+/// Mistral 5 splits a number in threes from its end, words before a capital that follows a small
+/// letter, and keeps slashes and line ends with the marks in front of them.
+#[test]
+fn mistral_splits_numbers_from_their_end_and_words_at_capitals() {
+    let mistral = mistral(|_| {});
+    let split = |text: &str| -> Vec<String> {
+        let mut pieces = PreTokenizedString::from(text);
+        let pre_tokenizer = mistral.encoder.get_pre_tokenizer().unwrap();
+        pre_tokenizer.pre_tokenize(&mut pieces).unwrap();
+        let splits = pieces.get_splits(OffsetReferential::Original, OffsetType::Byte);
+        let of = |(_, (from, to), _): &(_, (usize, usize), _)| text[*from..*to].to_owned();
+        splits.iter().map(of).collect()
+    };
+    assert_eq!(
+        split("1234567 12 123"),
+        ["1", "234", "567", " ", "12", " ", "123"]
+    );
+    assert_eq!(
+        split("camelCase HTTPServer"),
+        ["camel", "Case", " HTTPServer"]
+    );
+    assert_eq!(
+        split("x = a;//\n  y"),
+        ["x", " =", " a", ";//\n", " ", " y"]
+    );
+    assert_eq!(split("中文abc"), ["中文abc"]);
+}
+
+/// Mistral 5 takes a piece that is a token as that token, where no merges lead to it.
+#[test]
+fn mistral_takes_a_piece_that_is_a_token_whole() {
+    let unmerged = |m: &mut Vec<(&'static str, Value)>| {
+        let mut tokens = VOCABULARY.tokens.clone();
+        tokens.push("qzxj".into());
+        let types = VOCABULARY.types.iter().copied().chain([1]);
+        set(m, "tokenizer.ggml.tokens", strings(&tokens));
+        set(
+            m,
+            "tokenizer.ggml.token_type",
+            Value::Array(types.map(Value::I32).collect()),
+        );
+    };
+    let whole = [TokenId(vocabulary_size())];
+    assert_eq!(mistral(unmerged).encode("qzxj").unwrap(), whole);
+    let merged = Tokenizer::from_metadata(&metadata(unmerged)).unwrap();
+    assert!(merged.encode("qzxj").unwrap().len() > 1);
 }
 
 /// `<think>` and `</think>` mark an answer's reasoning in its text: a vocabulary that types them
