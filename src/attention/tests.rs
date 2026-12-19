@@ -1,5 +1,6 @@
 use super::{
-    AttentionKernels, GROUP_KEYS, HeadsIn, MASK_BLOCK, Mask, Picks, Prepare, Stored, bytes,
+    AttentionKernels, GROUP_KEYS, Gates, Heads, HeadsIn, MASK_BLOCK, Mask, Picks, Prepare, Stored,
+    bytes,
 };
 use crate::fixture::{assert_close, halves, norm, rounded, sigmoid, values};
 use crate::gpu::{Buffer, Each, Gpu};
@@ -260,7 +261,7 @@ fn picked(t: usize, block: usize, start: usize, ratio: usize) -> bool {
 }
 
 /// The rows the tokens of a test attend over: every row, or the blocks [`picked`] gives them in a
-/// mask, or a single token's blocks, of as many rows as it says, gathered.
+/// mask, or the same blocks in lists, of as many rows as it says, gathered.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Over {
     All,
@@ -273,7 +274,7 @@ enum Over {
 /// The attention of `tokens` tokens after `start` rows, its rows split in parts of `part`, against
 /// the host's: each query attends over the rows up to its own position, of the blocks [`picked`]
 /// gives it but for [`Over::All`], its group's key head, and its output is gated by the sigmoid of
-/// its gate.
+/// its gate, or not at all without.
 fn attends_as_the_host(
     kernels: &'static AttentionKernels<'static>,
     tokens: usize,
@@ -285,16 +286,17 @@ fn attends_as_the_host(
 }
 
 /// The host's outputs of the heads of `queries` over the rows of `keys` and `cache` that `seen` tells of
-/// their token, each gated by the sigmoid of its gate in the second half of its stride of `gates`.
+/// their token, each gated by the sigmoid of its gate in the second half of its stride of `gates`, and ungated.
 fn attended_on_host(
     [queries, keys, cache, gates]: [&[f32]; 4],
     [heads, kv_heads, dim]: [usize; 3],
     seen: impl Fn(usize, usize) -> bool,
-) -> Vec<f32> {
+) -> [Vec<f32>; 2] {
     let (tokens, rows) = (queries.len() / (heads * dim), keys.len() / (kv_heads * dim));
     #[allow(clippy::cast_precision_loss)]
     let scale = 1.0 / (dim as f32).sqrt();
     let mut want = vec![0.0; tokens * heads * dim];
+    let mut ungated = want.clone();
     for t in 0..tokens {
         for h in 0..heads {
             let kv = h / (heads / kv_heads);
@@ -314,11 +316,12 @@ fn attended_on_host(
                     .map(|(r, w)| w * cache[(r * kv_heads + kv) * dim + d])
                     .sum();
                 let gate = gates[(t * heads + h) * 2 * dim + dim + d];
+                ungated[(t * heads + h) * dim + d] = sum / total;
                 want[(t * heads + h) * dim + d] = sum / total * sigmoid(gate);
             }
         }
     }
-    want
+    [want, ungated]
 }
 
 /// [`attends_as_the_host`] with `group` query heads to each key head.
@@ -344,7 +347,7 @@ fn attends_in_groups(
     let gates = values(11, tokens * heads * 2 * dim, 3.0);
     let seen =
         |t: usize, r: usize| r <= start + t && (!masked || picked(t, r / ratio, start, ratio));
-    let want = attended_on_host(
+    let [want, ungated] = attended_on_host(
         [&queries, &keys, &cache, &gates],
         [heads, kv_heads, dim],
         seen,
@@ -364,40 +367,45 @@ fn attends_in_groups(
         gpu.upload(&[halves(&x), unwritten.clone()].concat())
             .unwrap()
     });
-    // A single token's blocks before its unfinished one, in key order.
-    let gathered = (0..(start + 1) / ratio)
-        .filter(|&block| picked(0, block, start, ratio))
-        .map(|block| u32::try_from(block).unwrap())
-        .collect::<Vec<_>>();
-    let (gathered, mask) = (gpu.upload(&gathered).unwrap(), mask_of(gpu, tokens, start));
+    let mask = mask_of(gpu, tokens, start);
+    let (list, counts) = lists_of(gpu, tokens, start, ratio);
     let picks = match over {
         Over::All => None,
         Over::Gathered(ratio) => Some(Picks::Blocks {
-            list: gathered.slice(..),
+            list: list.slice(..),
+            counts: (tokens > 1).then_some(&*counts),
             ratio,
         }),
         Over::Masked | Over::Shared => Some(Picks::Mask(&mask)),
     };
     let gates = gpu.upload(&gates).unwrap();
+    let gates = gates.slice(..);
+    let gates = Gates {
+        rows: &gates,
+        layout,
+    };
+    let grouped = Heads {
+        queries: heads,
+        keys: kv_heads,
+        dim,
+    };
     let shared = (over == Over::Shared).then(|| {
         let per = AttentionKernels::unit(group).unwrap();
         kernels.share_blocks(&mask, tokens, start, per).unwrap()
     });
-    let attended = |stored, in_halves| {
+    let attended = |stored, gates, in_halves| {
         if let Some(shared) = &shared {
-            let (both, gates) = ((&queries.slice(..), stored), gates.slice(..));
+            let both = (&queries.slice(..), stored);
             return kernels
-                .attend_shared(both, &gates, layout, kv_heads, start, shared, in_halves)
+                .attend_shared(both, grouped, start, gates, shared, in_halves)
                 .unwrap();
         }
         kernels
             .attend_split(
                 (&queries.slice(..), stored),
-                &gates.slice(..),
-                layout,
-                kv_heads,
-                dim,
+                grouped,
                 start,
+                gates,
                 part,
                 picks.as_ref(),
                 in_halves,
@@ -409,9 +417,11 @@ fn attends_in_groups(
     );
     let floats = |x: &Buffer<f32>| gpu.download(x).unwrap();
     let stored = Stored::Halves([&keys, &cache]);
-    let got = floats(&attended(stored, false).into_floats());
-    let rounded = attended(stored, true);
+    let got = floats(&attended(stored, None, false).into_floats());
+    assert_close(&got, &ungated, 2e-3, &format!("{what}, ungated"));
+    let got = floats(&attended(stored, Some(gates), false).into_floats());
     assert_close(&got, &want, 2e-3, &what);
+    let rounded = attended(stored, Some(gates), true);
     let rounded = rounded.tokens().halves().unwrap();
     let own = gpu.download(rounded).unwrap();
     assert!(own == halves(&got), "{what}, in f16");
@@ -420,8 +430,28 @@ fn attends_in_groups(
         Stored::Bytes([&packed[0], &packed[1]]),
         Stored::Halves([&unpacked[0], &unpacked[1]]),
     ]
-    .map(|stored| floats(&attended(stored, false).into_floats()));
+    .map(|stored| floats(&attended(stored, Some(gates), false).into_floats()));
     assert!(from_bytes == from_halves, "{what}, over rows in 8 bits");
+}
+
+/// The blocks of `ratio` rows before its unfinished one that [`picked`] gives each of `tokens` tokens
+/// after `start` rows, in key order in as many slots a token, and how many it fills.
+fn lists_of(gpu: &Gpu, tokens: usize, start: usize, ratio: usize) -> (Buffer<u32>, Buffer<i32>) {
+    let of = |t: usize| -> Vec<u32> {
+        let done = (0..(start + t + 1) / ratio).filter(|&block| picked(t, block, start, ratio));
+        done.map(|block| u32::try_from(block).unwrap()).collect()
+    };
+    let lists: Vec<Vec<u32>> = (0..tokens).map(of).collect();
+    let slots = lists.iter().map(Vec::len).max().unwrap();
+    let counts: Vec<i32> = (lists.iter())
+        .map(|list| i32::try_from(list.len()).unwrap())
+        .collect();
+    let unfilled = |mut list: Vec<u32>| {
+        list.resize(slots, u32::MAX);
+        list
+    };
+    let list: Vec<u32> = lists.into_iter().flat_map(unfilled).collect();
+    (gpu.upload(&list).unwrap(), gpu.upload(&counts).unwrap())
 }
 
 /// The mask of the blocks [`picked`] gives `tokens` tokens after `start` rows.
@@ -551,6 +581,17 @@ fn a_gathered_block_holds_the_models_rows() {
         for ratio in [1, 3, 8, 40] {
             attends_as_the_host(kernels, 1, 603, None, Over::Gathered(ratio));
             attends_as_the_host(kernels, 1, 603, Some(32), Over::Gathered(ratio));
+        }
+    }
+}
+
+/// Several tokens attend each over a list of its own, of single rows or of blocks, longer and shorter
+/// ones, whole and split, where a token's queries take a part of a block or more than one.
+#[test]
+fn tokens_attend_over_lists_of_their_own() {
+    for kernels in KERNELS.each() {
+        for (group, ratio, part) in [(16, 1, None), (16, 1, Some(32)), (70, 4, Some(96))] {
+            attends_in_groups(kernels, group, 5, 601, part, Over::Gathered(ratio));
         }
     }
 }

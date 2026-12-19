@@ -8,7 +8,9 @@ pub mod kept;
 mod tests;
 
 use crate::backend::Attention;
-use crate::gpu::{Buffer, DeviceRepr, Function, Gpu, GpuError, Launch, LaunchConfig, Slice, View};
+use crate::gpu::{
+    Arg, Buffer, DeviceRepr, Function, Gpu, GpuError, Launch, LaunchConfig, Slice, View,
+};
 use crate::products::{Written, WrittenAt};
 use crate::rows::{blocks, int};
 use half::f16;
@@ -81,8 +83,113 @@ pub const fn listed_bytes(picks: usize, ratio: usize) -> usize {
 pub enum Picks<'a> {
     /// Each token's blocks, as bits.
     Mask(&'a Mask),
-    /// A single token's blocks of `ratio` rows in key order, as many as `list` holds, gathered.
-    Blocks { list: View<'a, u32>, ratio: usize },
+    /// Each token's blocks of `ratio` rows in key order, gathered: as many slots of `list` for each,
+    /// of which it fills what `counts` says, or all.
+    Blocks {
+        list: View<'a, u32>,
+        counts: Option<&'a Slice<i32>>,
+        ratio: usize,
+    },
+}
+
+impl<'a> Picks<'a> {
+    /// What the kernels take to find the rows of `tokens` tokens' picks, which reach up to `rows`.
+    ///
+    /// # Panics
+    ///
+    /// When the picks are of other tokens or the mask of fewer rows.
+    fn found(picked: Option<&'a Self>, tokens: usize, rows: usize) -> Found<'a> {
+        let all = Found {
+            mask: None,
+            mask_stride: 0,
+            list: None,
+            counts: None,
+            slots: 0,
+            block_rows: 1,
+        };
+        match picked {
+            None => all,
+            Some(Self::Mask(mask)) => {
+                let bytes = rows.div_ceil(GROUP_KEYS) * mask.stride;
+                assert!(
+                    mask.stride >= tokens && mask.bytes.len() >= bytes,
+                    "a byte a tile and token"
+                );
+                Found {
+                    mask: Some(&mask.bytes),
+                    mask_stride: int(mask.stride),
+                    ..all
+                }
+            }
+            Some(Self::Blocks {
+                list,
+                counts,
+                ratio,
+            }) => {
+                assert!(list.len().is_multiple_of(tokens), "as many slots a token");
+                assert!(
+                    counts.is_none_or(|counts| counts.len() >= tokens),
+                    "a count a token"
+                );
+                Found {
+                    list: Some(list),
+                    counts: *counts,
+                    slots: int(list.len() / tokens),
+                    block_rows: int(*ratio),
+                    ..all
+                }
+            }
+        }
+    }
+}
+
+/// [`Picks`] as the kernels take them: a mask of bytes, `mask_stride` tokens a tile, or lists of
+/// blocks of `block_rows` rows, `slots` a token.
+#[derive(Clone, Copy)]
+struct Found<'a> {
+    mask: Option<&'a Buffer<u8>>,
+    mask_stride: i32,
+    list: Option<&'a View<'a, u32>>,
+    counts: Option<&'a Slice<i32>>,
+    slots: i32,
+    block_rows: i32,
+}
+
+/// Gives `launch` the argument, or a null pointer where there is none.
+fn or_null<'a>(launch: &mut Launch<'a>, arg: Option<impl Arg<'a>>) {
+    const NULL: &u64 = &0;
+    match arg {
+        Some(arg) => launch.arg(arg),
+        None => launch.arg(NULL),
+    };
+}
+
+/// The heads of an attention, `dim` wide: `queries` a token, of which as many share each of its
+/// `keys` key heads.
+#[derive(Clone, Copy, Debug)]
+pub struct Heads {
+    pub queries: usize,
+    pub keys: usize,
+    pub dim: usize,
+}
+
+impl Heads {
+    /// The blocks of `attend_groups` that the queries of `tokens` tokens take for a key head, those
+    /// of a token apart where they attend over rows of its own.
+    fn blocks(self, tokens: usize, picked: Option<&Picks>) -> usize {
+        let group = self.queries / self.keys;
+        match picked {
+            Some(Picks::Blocks { .. }) => tokens * group.div_ceil(GROUP_QUERIES),
+            _ => (tokens * group).div_ceil(GROUP_QUERIES),
+        }
+    }
+}
+
+/// What gates each output of a pass by its sigmoid, and where each head's lies.
+#[derive(Clone, Copy, Debug)]
+pub struct Gates<'a> {
+    pub rows: &'a View<'a, f32>,
+    pub layout: HeadsIn,
 }
 
 /// Shared memory of a block of `attend_groups`: its queries, a tile of keys and one of values.
@@ -313,11 +420,7 @@ impl<'g> AttentionKernels<'g> {
         let mut launch = self.gpu.launcher(function);
         launch.arg(from).arg(&stride).arg(&offset).arg(&from_heads);
         // A null weight leaves the heads unnormed.
-        let null: u64 = 0;
-        match prepare.norm {
-            Some(norm) => launch.arg(norm),
-            None => launch.arg(&null),
-        };
+        or_null(&mut launch, prepare.norm);
         launch
             .arg(to)
             .arg(&heads)
@@ -368,11 +471,7 @@ impl<'g> AttentionKernels<'g> {
         let mut launch = self.gpu.launcher(&self.functions.pool_blocks);
         launch.arg(raw);
         // A null weight leaves the keys unnormed.
-        let null: u64 = 0;
-        match prepare.norm {
-            Some(norm) => launch.arg(norm),
-            None => launch.arg(&null),
-        };
+        or_null(&mut launch, prepare.norm);
         launch.arg(blocks).arg(&head_dim).arg(&ratio).arg(&first);
         launch
             .arg(&rope_dim)
@@ -450,10 +549,9 @@ impl<'g> AttentionKernels<'g> {
         })
     }
 
-    /// Each of `tokens` tokens' queries, `heads` heads of `head_dim`, attending over the rows of
-    /// `stored` up to its own, `start + token`, those of the blocks it picks where
-    /// `picked` is given; its output gated by the sigmoid of its gate, laid out in `gates` as
-    /// `gate_layout` says, and in f16 where `halves`.
+    /// Each token's `queries`, as `heads` says, attending over the rows of `stored` up to its own,
+    /// `start + token`, those of the blocks it picks where `picked` is given; its output gated where
+    /// `gates` are given, and in f16 where `halves`.
     ///
     /// # Errors
     ///
@@ -462,49 +560,40 @@ impl<'g> AttentionKernels<'g> {
     /// # Panics
     ///
     /// When heads are not 256 wide or the key heads do not divide them, the rows end before the last
-    /// token's, the mask is of other tokens or fewer rows, or blocks are picked for more than one
-    /// token.
+    /// token's, or the picks or gates are of other tokens or the mask of fewer rows.
     #[allow(clippy::too_many_arguments)]
     pub fn attend(
         &self,
         queries: &View<f16>,
         stored: Stored,
-        gates: &View<f32>,
-        gate_layout: HeadsIn,
-        kv_heads: usize,
-        head_dim: usize,
+        heads: Heads,
         start: usize,
+        gates: Option<Gates>,
         picked: Option<&Picks>,
         halves: bool,
     ) -> Result<Written, GpuError> {
-        let tokens = queries.len() / (gate_layout.heads * head_dim);
+        let tokens = queries.len() / (heads.queries * heads.dim);
         // Splits of the rows fill the multiprocessors where the tokens' blocks alone leave some idle.
-        let queries_each = tokens * gate_layout.heads / kv_heads;
-        let blocks = queries_each.div_ceil(GROUP_QUERIES) * kv_heads;
+        let blocks = heads.blocks(tokens, picked) * heads.keys;
         let processors = self.gpu.multiprocessors() as usize;
         if let Some(Picks::Mask(mask)) = picked
-            && let Some(per) = Self::unit(gate_layout.heads / kv_heads)
-            && tokens.div_ceil(per) * kv_heads * SPLITS >= processors
+            && let Some(per) = Self::unit(heads.queries / heads.keys)
+            && tokens.div_ceil(per) * heads.keys * SPLITS >= processors
         {
-            assert_eq!(head_dim, GROUP_DIM, "heads of 256");
             let shared = self.share_blocks(mask, tokens, start, per)?;
-            let both = (queries, stored);
-            return self.attend_shared(both, gates, gate_layout, kv_heads, start, &shared, halves);
+            return self.attend_shared((queries, stored), heads, start, gates, &shared, halves);
         }
         let part = (blocks < processors).then(|| {
             let splits = processors.div_ceil(blocks);
             Self::attended(tokens, start, picked)
-                .0
                 .div_ceil(splits)
                 .next_multiple_of(GROUP_KEYS)
         });
         self.attend_split(
             (queries, stored),
-            gates,
-            gate_layout,
-            kv_heads,
-            head_dim,
+            heads,
             start,
+            gates,
             part,
             picked,
             halves,
@@ -568,14 +657,14 @@ impl<'g> AttentionKernels<'g> {
     fn attend_shared(
         &self,
         (queries, stored): (&View<f16>, Stored),
-        gates: &View<f32>,
-        gate_layout: HeadsIn,
-        kv_heads: usize,
+        grouped: Heads,
         start: usize,
+        gates: Option<Gates>,
         shared: &SharedBlocks,
         halves: bool,
     ) -> Result<Written, GpuError> {
-        let heads = gate_layout.heads;
+        let (heads, kv_heads) = (grouped.queries, grouped.keys);
+        assert_eq!(grouped.dim, GROUP_DIM, "heads of 256");
         assert!(
             heads.is_multiple_of(kv_heads),
             "as many heads to each key head"
@@ -589,7 +678,9 @@ impl<'g> AttentionKernels<'g> {
         let mut out = unsafe { Written::unwritten(self.gpu, tokens * heads * GROUP_DIM, halves) }?;
         #[allow(clippy::cast_precision_loss)]
         let scale = 1.0 / (GROUP_DIM as f32).sqrt();
-        let [stride, offset] = [gate_layout.stride, gate_layout.offset].map(int);
+        let layout = gates.map_or(HeadsIn::packed(heads, GROUP_DIM), |gates| gates.layout);
+        assert_eq!(layout.heads, heads, "a gate a head");
+        let [stride, offset] = [layout.stride, layout.offset].map(int);
         let sizes = [heads, kv_heads, tokens, start].map(int);
         let [most, per] = [shared.most, shared.per].map(int);
         let queue = out.queue();
@@ -599,7 +690,9 @@ impl<'g> AttentionKernels<'g> {
             Stored::Bytes(_) => &self.functions.attend_shared_bytes,
         });
         launch.arg(queries);
-        stored.add_to(&mut launch).arg(gates);
+        stored.add_to(&mut launch);
+        // Null gates leave the outputs as they are.
+        or_null(&mut launch, gates.map(|gates| gates.rows));
         launch.arg(&stride).arg(&offset).arg(&out_at);
         for size in &sizes {
             launch.arg(size);
@@ -621,20 +714,15 @@ impl<'g> AttentionKernels<'g> {
         Ok(out)
     }
 
-    /// How many rows the last of `tokens` tokens from row `start` attends over as the kernel
-    /// numbers them, its own included, and of a gathered token's blocks their count, their rows
-    /// and the row its own starts at.
-    fn attended(tokens: usize, start: usize, picked: Option<&Picks>) -> (usize, [usize; 3]) {
+    /// The most rows one of `tokens` tokens from row `start` attends over, its own included.
+    fn attended(tokens: usize, start: usize, picked: Option<&Picks>) -> usize {
         match picked {
-            Some(Picks::Blocks { list, ratio }) => {
-                assert_eq!(tokens, 1, "blocks picked for a single token");
-                let own = (start + 1) / ratio * ratio;
-                (
-                    list.len() * ratio + start + 1 - own,
-                    [list.len(), *ratio, own],
-                )
+            Some(Picks::Blocks { list, ratio, .. }) => {
+                let unfinished = |token: usize| (start + token + 1) % ratio;
+                let most = (0..tokens.min(*ratio)).map(unfinished).max();
+                list.len() / tokens * ratio + most.unwrap_or(0)
             }
-            _ => (start + tokens, [0, 1, 0]),
+            _ => start + tokens,
         }
     }
 
@@ -653,16 +741,18 @@ impl<'g> AttentionKernels<'g> {
     fn attend_split(
         &self,
         (queries, stored): (&View<f16>, Stored),
-        gates: &View<f32>,
-        gate_layout: HeadsIn,
-        kv_heads: usize,
-        head_dim: usize,
+        grouped: Heads,
         start: usize,
+        gates: Option<Gates>,
         part: Option<usize>,
         picked: Option<&Picks>,
         halves: bool,
     ) -> Result<Written, GpuError> {
-        let heads = gate_layout.heads;
+        let Heads {
+            queries: heads,
+            keys: kv_heads,
+            dim: head_dim,
+        } = grouped;
         assert!(
             head_dim == GROUP_DIM && heads.is_multiple_of(kv_heads),
             "heads of 256, as many to each key head"
@@ -672,21 +762,8 @@ impl<'g> AttentionKernels<'g> {
             stored.heads(head_dim) >= (start + tokens) * kv_heads,
             "rows up to the last token's"
         );
-        let (rows, gathered) = Self::attended(tokens, start, picked);
-        let (mask, blocks) = match picked {
-            Some(Picks::Mask(mask)) => (Some(mask), None),
-            Some(Picks::Blocks { list, .. }) => (None, Some(list)),
-            None => (None, None),
-        };
-        // The first token's row as the kernel numbers them.
-        let start = rows - tokens;
-        if let Some(mask) = mask {
-            let tiles = rows.div_ceil(GROUP_KEYS);
-            assert!(
-                mask.stride >= tokens && mask.bytes.len() >= tiles * mask.stride,
-                "a byte a tile and token"
-            );
-        }
+        let rows = Self::attended(tokens, start, picked);
+        let found = Picks::found(picked, tokens, rows);
         let part = part.filter(|&part| part < rows);
         let splits = part.map_or(1, |part| rows.div_ceil(part));
         // SAFETY: a block writes each head of its tokens, or the merge does from the parts.
@@ -698,6 +775,8 @@ impl<'g> AttentionKernels<'g> {
             .transpose()?;
         #[allow(clippy::cast_precision_loss)]
         let scale = 1.0 / (head_dim as f32).sqrt();
+        let layout = gates.map_or(HeadsIn::packed(heads, head_dim), |gates| gates.layout);
+        assert_eq!(layout.heads, heads, "a gate a head");
         let [
             stride,
             offset,
@@ -708,8 +787,8 @@ impl<'g> AttentionKernels<'g> {
             part,
             splits_arg,
         ] = [
-            gate_layout.stride,
-            gate_layout.offset,
+            layout.stride,
+            layout.offset,
             heads,
             kv_heads,
             tokens,
@@ -722,35 +801,25 @@ impl<'g> AttentionKernels<'g> {
         let (out_at, written) = out.argument(&queue);
         let mut launch = (self.gpu).launcher(self.attention(stored, heads, kv_heads));
         launch.arg(queries);
-        stored.add_to(&mut launch).arg(gates);
+        stored.add_to(&mut launch);
+        // Null gates leave the outputs as they are, and null parts write them whole.
+        let gates = gates.map(|gates| gates.rows);
+        or_null(&mut launch, gates);
         launch.arg(&stride).arg(&offset).arg(&out_at);
         launch.arg(&heads_arg).arg(&kv).arg(&count);
         launch.arg(&start).arg(&scale);
-        // A null pointer for parts writes the output whole.
-        let null: u64 = 0;
-        match parts.as_mut() {
-            Some(parts) => launch.arg(&mut **parts),
-            None => launch.arg(&null),
-        };
+        or_null(&mut launch, parts.as_mut());
         launch.arg(&part);
-        // A null mask attends over every row.
-        let mask_stride = int(mask.map_or(0, |mask| mask.stride));
-        match mask {
-            Some(mask) => launch.arg(&mask.bytes),
-            None => launch.arg(&null),
-        };
-        launch.arg(&mask_stride);
-        // A null list of blocks numbers the rows as they lie.
-        match blocks {
-            Some(blocks) => launch.arg(blocks),
-            None => launch.arg(&null),
-        };
-        let [block_count, block_rows, own] = gathered.map(int);
-        launch.arg(&block_count).arg(&block_rows).arg(&own);
+        // A null mask and list attend over every row, and null counts fill every slot.
+        or_null(&mut launch, found.mask);
+        launch.arg(&found.mask_stride);
+        or_null(&mut launch, found.list);
+        or_null(&mut launch, found.counts);
+        launch.arg(&found.slots).arg(&found.block_rows);
         let dim = |n: usize| u32::try_from(n).expect("blocks fit in u32");
         let config = LaunchConfig {
             grid_dim: (
-                dim((tokens * heads / kv_heads).div_ceil(GROUP_QUERIES)),
+                dim(grouped.blocks(tokens, picked)),
                 dim(kv_heads),
                 dim(splits),
             ),
@@ -764,7 +833,7 @@ impl<'g> AttentionKernels<'g> {
         })?;
         if let Some(parts) = parts {
             let sizes = [stride, offset, heads_arg, splits_arg, part, start];
-            self.merge_groups(&parts, gates, out_at, sizes, tokens)?;
+            self.merge_groups(&parts, gates, out_at, sizes, &found, tokens)?;
         }
         drop(written);
         Ok(out)
@@ -772,24 +841,24 @@ impl<'g> AttentionKernels<'g> {
 
     /// Merges the `splits` parts of `part` rows `attend_groups` left in `parts` to `out`, gated
     /// by `gates`; `sizes` are the gates' stride and offset, the heads, the splits, the part and
-    /// the start.
+    /// the start, and `found` are the picks of the parts.
     fn merge_groups(
         &self,
         parts: &Slice<f32>,
-        gates: &View<f32>,
+        gates: Option<&View<f32>>,
         out: WrittenAt,
         sizes: [i32; 6],
+        found: &Found,
         tokens: usize,
     ) -> Result<(), GpuError> {
         let [stride, offset, heads, splits, part, start] = sizes;
         let mut launch = self.gpu.launcher(&self.functions.merge_groups);
-        launch
-            .arg(parts)
-            .arg(gates)
-            .arg(&stride)
-            .arg(&offset)
-            .arg(&out);
+        launch.arg(parts);
+        or_null(&mut launch, gates);
+        launch.arg(&stride).arg(&offset).arg(&out);
         launch.arg(&heads).arg(&splits).arg(&part).arg(&start);
+        or_null(&mut launch, found.counts);
+        launch.arg(&found.slots).arg(&found.block_rows);
         let dim = |n: usize| u32::try_from(n).expect("blocks fit in u32");
         let config = LaunchConfig {
             grid_dim: (dim(tokens), heads.unsigned_abs(), 1),

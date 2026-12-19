@@ -5,7 +5,7 @@
 mod tests;
 
 use crate::attention::kept::KeyValues;
-use crate::attention::{AttentionKernels, HeadsIn, Mask, Picks, Prepare, Stored};
+use crate::attention::{AttentionKernels, Gates, HeadsIn, Mask, Picks, Prepare, Stored};
 use crate::delta::{
     Delta, DeltaRules, DeltaState, DeltaSteps, DeltaWeights, OutputGate, Projected,
 };
@@ -1708,21 +1708,22 @@ impl<'a> Model<'a> {
             let each = self.attend_alone(&queries, &full, stored, start, index.as_ref())?;
             return Ok(Written::Floats(each));
         }
-        let gate_layout = HeadsIn {
+        let layout = HeadsIn {
             offset: hd,
             ..paired
         };
         let picks = (index.as_ref()).map(|index| index.picks(self.config.indexer.ratio));
         let (queries, gates) = (queries.slice(..), full.slice(..));
-        let kv = a.kv_heads;
+        let gates = Gates {
+            rows: &gates,
+            layout,
+        };
         k.attention.attend(
             &queries,
             stored,
-            &gates,
-            gate_layout,
-            kv,
-            hd,
+            a.grouped(),
             start,
+            Some(gates),
             picks.as_ref(),
             out.takes_halves(gpu, tokens),
         )
@@ -1741,7 +1742,7 @@ impl<'a> Model<'a> {
         let (hd, budget) = (a.head_dim, i.top_k / i.ratio);
         let width = a.heads * hd;
         let tokens = queries.len() / width;
-        let gate_layout = HeadsIn {
+        let layout = HeadsIn {
             stride: 2 * hd,
             offset: hd,
             heads: a.heads,
@@ -1755,6 +1756,7 @@ impl<'a> Model<'a> {
                     let list = lists.slice(t * budget..(t + 1) * budget);
                     Some(Picks::Blocks {
                         list,
+                        counts: None,
                         ratio: i.ratio,
                     })
                 }
@@ -1765,11 +1767,12 @@ impl<'a> Model<'a> {
             let one = self.kernels.attention.attend(
                 &mine,
                 stored,
-                &gates,
-                gate_layout,
-                a.kv_heads,
-                hd,
+                a.grouped(),
                 at,
+                Some(Gates {
+                    rows: &gates,
+                    layout,
+                }),
                 picks.as_ref(),
                 false,
             )?;
@@ -1948,6 +1951,7 @@ impl Index {
         match self {
             Self::Lists(lists) => Picks::Blocks {
                 list: lists.slice(..),
+                counts: None,
                 ratio,
             },
             Self::Mask(mask) => Picks::Mask(mask),

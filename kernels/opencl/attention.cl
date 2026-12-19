@@ -239,45 +239,59 @@ inline uint pair_of(__global const uchar* heads, bool bytes, size_t head, int pa
     return f2h(levels.x * step) | (uint)f2h(levels.y * step) << 16;
 }
 
+// The rows that the token at `position` attends over: all up to its own or, where it picks blocks of `block_rows`
+// rows, those of its `picked` ones and of the block it does not see whole yet.
+inline int rows_of(int position, bool picks, int picked, int block_rows) {
+    return picks ? picked * block_rows + (position + 1) % block_rows : position + 1;
+}
+
 // Block (GROUP_QUERIES queries, key head, split) of 4 warps, the last tokens first: attention in f32 from f16
 // queries, and keys and values in 8 bits where `bytes`, else f16, each a tile at a time in `ks` and `vs`, the weights rounded to f16 before they take the values. A key head's queries are those
 // of its `heads / kv_heads` query heads, token by token, so a block may start and end between two of a token. Each
 // query head of the key head attends over the rows from `split * part` on up to its token's own, `start + token`,
 // those of the blocks its bits of `mask` set where there is one (as pick_mask lays it out, `mask_stride` tokens a
-// tile), scaled by `scale`; tiles no token of the block picks are passed over. Where `blocks` is given, a single
-// token's rows are numbered in the order it attends over them: those of its `block_count` blocks of `block_rows`
-// rows in `blocks`, then its own from row `own` on. Unsplit, the output, gated by the sigmoid of its gate (a head
-// every `gate_stride` floats from `gate_offset` on in `gates`), goes to its head of `out`; split, the block leaves
-// each head's running maximum (in base 2), sum and output in its slot of `parts` for merge_groups. Where `lists` is
-// given, a block takes the queries of a unit of `per` tokens instead, over the unit's blocks in `lists` as share_blocks
-// leaves them, unsplit. Two neighbouring threads take a query, each half its dims.
+// tile), scaled by `scale`; tiles no token of the block picks are passed over. Where `blocks` is given, a block
+// takes queries of one token, whose rows are numbered in the order it attends over them: those of the blocks of
+// `block_rows` rows in its `slots` of `blocks`, as many as `counts` says or all without, then those of its
+// unfinished block. Unsplit, the output, gated by the sigmoid of its gate where there are `gates` (a head every
+// `gate_stride` floats from `gate_offset` on), goes to its head of `out`; split, the block leaves each head's
+// running maximum (in base 2), sum and output in its slot of `parts` for merge_groups. Where `shared_lists` is given,
+// a block takes the queries of a unit of `per` tokens instead, over as many of the unit's blocks there as `counts`
+// says, as share_blocks leaves them, unsplit. Two neighbouring threads take a query, each half its dims.
 inline void attend_groups_block(__local ushort (*ks)[GROUP_DIM], __local ushort (*vs)[GROUP_DIM], bool bytes,
                                 __global const ushort* queries, __global const uchar* keys,
                                 __global const uchar* values, __global const float* gates, int gate_stride,
                                 int gate_offset, Written out, int heads, int kv_heads, int tokens, int start,
                                 float scale, __global float* parts, int part, __global const uchar* mask,
-                                int mask_stride, __global const uint* blocks, int block_count, int block_rows,
-                                int own, __global const uint* lists, __global const int* counts, int most_listed,
-                                int per) {
+                                int mask_stride, __global const uint* blocks, __global const int* counts, int slots,
+                                int block_rows, __global const uint* shared_lists, int most_listed, int per) {
 #define D GROUP_DIM
 #define T GROUP_KEYS
 #define HALF_D (GROUP_DIM / 2)
     const int tid = threadIdx_x, side = tid % 2;
     // The query heads that share the key head, the block's queries and its first, and the tokens of its first and its
     // last.
-    const bool shared = lists != 0;
+    const bool shared = shared_lists != 0, lists = !shared && blocks != 0;
     const int group = heads / kv_heads, kv = blockIdx_y, unit = gridDim_x - 1 - blockIdx_x;
-    const int taken = shared ? per * group : GROUP_QUERIES, query = unit * taken;
-    const int t0 = query / group, last = min((query + taken - 1) / group, tokens - 1);
+    const int taken = shared ? per * group : GROUP_QUERIES;
+    const int each = lists ? (group + GROUP_QUERIES - 1) / GROUP_QUERIES : 1;
+    const int query = lists ? unit / each * group + unit % each * GROUP_QUERIES : unit * taken;
+    const int t0 = query / group, last = lists ? t0 : min((query + taken - 1) / group, tokens - 1);
+    const int picked_blocks = !lists ? 0 : counts != 0 ? counts[t0] : slots, gathered = picked_blocks * block_rows;
+    const int rows_seen = rows_of(start + last, lists, picked_blocks, block_rows);
     const int begin = shared ? 0 : blockIdx_z * part;
-    const int end = shared ? counts[unit] * MASK_BLOCK : min(begin + part, start + last + 1);
-    __global const uint* list = lists + (shared ? (size_t)unit * most_listed : 0);
+    const int end = shared ? counts[unit] * MASK_BLOCK : min(begin + part, rows_seen);
     if (begin >= end) {
         return;
     }
-    // The query's token and head; one past the tokens sees the keys of the last.
+    // The blocks of the unit, or those the token picks.
+    __global const uint* const list =
+        shared ? shared_lists + (size_t)unit * most_listed : blocks + (size_t)t0 * slots;
+    // From a row's number to itself in the unfinished block, whose rows end with the token's own.
+    const int unfinished = start + t0 + 1 - rows_seen;
+    // The query's token and head; one past the block's tokens sees the keys of the last.
     const int row = query + tid / 2, t = row / group, head = kv * group + row % group, seen_t = min(t, last);
-    const int limit = shared ? start + seen_t : min(start + seen_t, end - 1);
+    const int limit = shared ? start + seen_t : lists ? end - 1 : min(start + seen_t, end - 1);
     uint q[HALF_D / 2];
     {
         __global const uint* from =
@@ -319,11 +333,9 @@ inline void attend_groups_block(__local ushort (*ks)[GROUP_DIM], __local ushort 
                 at = (int)number * MASK_BLOCK + key_row % MASK_BLOCK;
                 // The rows of an unfinished block past the last token are still to be written.
                 in = at <= start + last;
-            } else if (blocks != 0) {
-                const int gathered = block_rows * block_count;
+            } else if (lists) {
                 const int block = key_row / block_rows;
-                at = key_row < gathered ? block_rows * ((int)blocks[block] - block) + key_row
-                                        : own + key_row - gathered;
+                at = key_row + (key_row < gathered ? block_rows * ((int)list[block] - block) : unfinished);
             }
             const size_t from = (size_t)(in ? at : 0) * kv_heads + kv;
             ((__local uint*)ks[k])[c] = in ? pair_of(keys, bytes, from, c) : 0u;
@@ -376,17 +388,20 @@ inline void attend_groups_block(__local ushort (*ks)[GROUP_DIM], __local ushort 
         }
         sum = sum * fade + added;
     }
-    if (t >= tokens || tid / 2 >= taken) {
+    if (t > last || tid / 2 >= taken) {
         return;
     }
     if (parts == 0) {
         const float inverse = 1.0f / sum;
-        __global const float* gate = gates + (size_t)t * heads * gate_stride + head * gate_stride + gate_offset;
-        const size_t to = ((size_t)t * heads + head) * D + side * HALF_D;
+        const size_t nth_head = (size_t)t * heads + head, to = nth_head * D + side * HALF_D;
         #pragma unroll
         for (int i = 0; i < HALF_D; i += 2) {
-            const float2 gd = vload2(0, gate + side * HALF_D + i);
-            put_pair(out, to + i, o[i] * inverse * sigmoid(gd.x), o[i + 1] * inverse * sigmoid(gd.y));
+            float2 by = (float2)(1.0f, 1.0f);
+            if (gates != 0) {
+                const float2 gd = vload2(0, gates + nth_head * gate_stride + gate_offset + side * HALF_D + i);
+                by = (float2)(sigmoid(gd.x), sigmoid(gd.y));
+            }
+            put_pair(out, to + i, o[i] * inverse * by.x, o[i + 1] * inverse * by.y);
         }
     } else {
         __global float* slot = parts + (((size_t)t * heads + head) * gridDim_z + blockIdx_z) * (D + 2);
@@ -410,14 +425,14 @@ inline void attend_groups_block(__local ushort (*ks)[GROUP_DIM], __local ushort 
                              __global const uchar* values, __global const float* gates, int gate_stride,           \
                              int gate_offset, Written out, int heads, int kv_heads, int tokens, int start,         \
                              float scale, __global float* parts, int part, __global const uchar* mask,             \
-                             int mask_stride, __global const uint* blocks, int block_count, int block_rows,        \
-                             int own) {                                                                            \
+                             int mask_stride, __global const uint* blocks, __global const int* counts, int slots,   \
+                             int block_rows) {                                                                     \
         /* Aligned for the wide loads that the compilers make of a row's words. */                                 \
         __local ushort ks[GROUP_KEYS][GROUP_DIM] __attribute__((aligned(16)));                                     \
         __local ushort vs[GROUP_KEYS][GROUP_DIM] __attribute__((aligned(16)));                                     \
         attend_groups_block(ks, vs, bytes, queries, keys, values, gates, gate_stride, gate_offset, out, heads,     \
-                            kv_heads, tokens, start, scale, parts, part, mask, mask_stride, blocks, block_count,   \
-                            block_rows, own, 0, 0, 0, 0);                                                          \
+                            kv_heads, tokens, start, scale, parts, part, mask, mask_stride, blocks, counts, slots, \
+                            block_rows, 0, 0, 0);                                                                  \
     }
 
 ATTEND_GROUPS(attend_groups, false)
@@ -434,20 +449,22 @@ ATTEND_GROUPS(attend_groups_bytes, true)
         __local ushort ks[GROUP_KEYS][GROUP_DIM] __attribute__((aligned(16)));                                     \
         __local ushort vs[GROUP_KEYS][GROUP_DIM] __attribute__((aligned(16)));                                     \
         attend_groups_block(ks, vs, bytes, queries, keys, values, gates, gate_stride, gate_offset, out, heads,     \
-                            kv_heads, tokens, start, scale, 0, 0, 0, 0, 0, 0, 1, 0, lists, counts, most, per);     \
+                            kv_heads, tokens, start, scale, 0, 0, 0, 0, 0, counts, 0, 1, lists, most, per);        \
     }
 
 ATTEND_SHARED(attend_shared, false)
 ATTEND_SHARED(attend_shared_bytes, true)
 
 // Block (token, head), a thread a dim: merges the parts attend_groups left of the head, `splits` slots of up to
-// `part` rows each, over the rows up to the token's own, `start + token`; the output, gated as attend_groups gates
-// it, goes to its head of `out`.
+// `part` rows each, over the rows that the token at `start + token` attends over, with the picks of attend_groups
+// where there are `slots`; the output, gated as attend_groups gates it, goes to its head of `out`.
 KERNEL void merge_groups(__global const float* restrict parts, __global const float* restrict gates, int gate_stride,
-                         int gate_offset, Written out, int heads, int splits, int part, int start) {
+                         int gate_offset, Written out, int heads, int splits, int part, int start,
+                         __global const int* restrict counts, int slots, int block_rows) {
     const int SLOT = GROUP_DIM + 2;
     const int token = blockIdx_x, head = blockIdx_y, d = threadIdx_x;
-    const int used = (start + token + part) / part;
+    const int picked = counts != 0 ? counts[token] : slots;
+    const int used = (rows_of(start + token, slots > 0, picked, block_rows) + part - 1) / part;
     __global const float* slot = parts + ((size_t)token * heads + head) * splits * SLOT;
     float top = -INFINITY;
     for (int z = 0; z < used; z++) {
@@ -459,6 +476,7 @@ KERNEL void merge_groups(__global const float* restrict parts, __global const fl
         total += weight * slot[z * SLOT + 1];
         sum += weight * slot[z * SLOT + 2 + d];
     }
-    const float gate = gates[(size_t)token * heads * gate_stride + head * gate_stride + gate_offset + d];
-    put(out, ((size_t)token * heads + head) * GROUP_DIM + d, sum / total * sigmoid(gate));
+    const size_t at = (size_t)token * heads + head;
+    const float gate = gates != 0 ? sigmoid(gates[at * gate_stride + gate_offset + d]) : 1.0f;
+    put(out, at * GROUP_DIM + d, sum / total * gate);
 }

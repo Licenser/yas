@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod tests;
 
+use crate::attention::Heads;
 use crate::attention::kept::{Form, KeepsRows, KeptHeads, KeptRows, Precision};
 use crate::delta::DeltaSizes;
 use crate::gguf::Metadata;
@@ -59,6 +60,18 @@ pub struct AttentionSizes {
     pub rope_base: f32,
     /// How the keys and values are kept.
     pub kept: Precision,
+}
+
+impl AttentionSizes {
+    /// The heads as the attention's kernels take them.
+    #[must_use]
+    pub fn grouped(&self) -> Heads {
+        Heads {
+            queries: self.heads,
+            keys: self.kv_heads,
+            dim: self.head_dim,
+        }
+    }
 }
 
 /// The routed experts and the shared expert.
