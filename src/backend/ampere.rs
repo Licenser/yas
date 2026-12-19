@@ -68,6 +68,9 @@ const ATTEND_SHARED: u32 = 100_992;
 /// `CHUNKS_BYTES<Arch, 128, 128, 1>`.
 const CHUNKS_SHARED: u32 = 86_048;
 
+/// As [`CHUNKS_SHARED`] for three updates a token, the kernels' `CHUNKS_BYTES<Arch, 128, 64, 3>`.
+const CHUNKS_SHARED_THRICE: u32 = 100_128;
+
 /// The product of `$kind`, whose rows spread one to a warp for a few tokens.
 macro_rules! by_row {
     ($kind:ident) => {
@@ -159,13 +162,20 @@ impl Backend for Ampere {
 
     fn delta_many(&self, net: DeltaNet) -> DeltaMany {
         match net {
-            DeltaNet::Small | DeltaNet::Thrice => DeltaMany::Steps,
+            DeltaNet::Small => DeltaMany::Steps,
             DeltaNet::Once => DeltaMany::Chunks {
                 prep: delta::DELTA_PREP_128,
                 walk: delta::DELTA_CHUNKS_128,
                 // The two forms measure alike near 20 tokens.
                 from: 24,
                 shared: CHUNKS_SHARED,
+            },
+            DeltaNet::Thrice => DeltaMany::Chunks {
+                prep: delta::DELTA_PREP_128_64_3,
+                walk: delta::DELTA_CHUNKS_128_64_3,
+                // The two forms measure alike near 20 tokens of 24 heads, and near 28 of 40.
+                from: 24,
+                shared: CHUNKS_SHARED_THRICE,
             },
         }
     }

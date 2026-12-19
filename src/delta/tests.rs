@@ -420,13 +420,20 @@ fn several_updates_match_the_reference() {
 #[test]
 fn chunked_calls_match_the_reference() {
     matches_the_reference(FEW_HEADS, &[60, 1, 30], HALVES);
+    matches_the_reference(THRICE, &[60, 1, 30], HALVES);
 }
 
 /// Projections in rows of their own give the bits of those in one row, to the outputs and to the
 /// state, a token at a time and in chunks.
 #[test]
 fn projections_apart_give_the_same_bits() {
-    for (net, tokens) in [(SMALL, 5), (MODEL, 1), (FEW_HEADS, 60), (THRICE, 5)] {
+    for (net, tokens) in [
+        (SMALL, 5),
+        (MODEL, 1),
+        (FEW_HEADS, 60),
+        (THRICE, 5),
+        (THRICE, 60),
+    ] {
         let (sizes, rules) = net;
         let mut rng = StdRng::seed_from_u64(11);
         let weights = Weights::drawn(net, &mut rng);
