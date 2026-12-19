@@ -114,6 +114,13 @@ struct Layer<'a> {
     backed: Vec<Backed>,
 }
 
+impl Layer<'_> {
+    /// The bytes expert `id` takes of a place in memory.
+    fn needs(&self, id: ExpertId) -> Bytes {
+        Bytes(self.routed.sizes(id).iter().map(|size| size.0).sum())
+    }
+}
+
 /// Memory of a GPU that long passes copy experts into ahead of their layers, two layers in turn, and
 /// once a layer's routes pick them; between long passes it and what a short conversation leaves
 /// unused hold copies of the hottest experts beside those in the GPU's slots.
@@ -180,6 +187,8 @@ struct State<'a> {
     heats: Heats,
     /// What the host takes for the experts it runs in passes of many tokens.
     host: Prices,
+    /// What it takes for those it runs in steps.
+    steps: Prices,
     streaming: Option<Streaming>,
     /// The trades of the running pass to come, the last first, out of how many.
     trades: (Vec<Trade>, usize),
@@ -231,6 +240,7 @@ impl<'a> Places<'a> {
                 layers: Vec::new(),
                 heats: Heats::default(),
                 host: Prices::default(),
+                steps: Prices::default(),
                 streaming: None,
                 trades: (Vec::new(), 0),
                 returning: Vec::new(),
@@ -887,8 +897,7 @@ impl<'a> State<'a> {
 
     /// The bytes `expert` takes of a place in memory.
     fn needs(&self, (row, id): Owner) -> Bytes {
-        let sizes = self.layer(row).routed.sizes(id).into_iter();
-        Bytes(sizes.map(|size| size.0).sum())
+        self.layer(row).needs(id)
     }
 
     /// Every expert of any layer that may give its place in memory to another.
@@ -1384,7 +1393,12 @@ impl<'a> Held<'_, 'a> {
         let spread = self.state.spread(self.here, moe.row);
         let (products, known) = moe.finish_picks(here, picking, spread)?;
         match known {
-            Known::Picked(picked) => self.picked = Some((moe.row, tokens, picked)),
+            Known::Picked(picked, host) => {
+                if let Some((bytes, took)) = host {
+                    self.state.steps.push(bytes, took);
+                }
+                self.picked = Some((moe.row, tokens, picked));
+            }
             Known::Later(ids) => self.later.push((moe.row, tokens, ids)),
             Known::Nothing => {}
         }
@@ -1491,6 +1505,7 @@ impl<'a> Held<'_, 'a> {
             streaming,
             heats,
             host,
+            steps,
             layers,
             disk,
             ..
@@ -1557,7 +1572,8 @@ impl<'a> Held<'_, 'a> {
         let alone = !timed.told.is_some_and(|told| told.late());
         card.runs.learn(timed.card.filter(|_| alone))?;
         if let Some((bytes, took)) = timed.host {
-            host.push(bytes, took);
+            let prices = if tokens > STEP_TOKENS { host } else { steps };
+            prices.push(bytes, took);
         }
         Ok(out)
     }

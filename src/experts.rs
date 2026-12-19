@@ -1150,11 +1150,7 @@ impl<'a> Moe<'a> {
         let sums = gpu.upload_ahead(sums.len(), |to| to.copy_from_slice(&sums))?;
         listed.add(kernels, &sums, &mut out)?;
         Self::add_back(kernels, back, ahead.as_mut(), &mut out)?;
-        let host = (tokens > STEP_TOKENS).then(|| {
-            let ran = self.loose(&elsewhere, &spread);
-            let bytes = ran.iter().map(|expert| expert.on_host().0).sum();
-            (Bytes(bytes), took)
-        });
+        let host = self.hosted(&elsewhere, &spread).map(|bytes| (bytes, took));
         Ok(finished(out, card, copies, host, ahead))
     }
 
@@ -1228,6 +1224,14 @@ impl<'a> Moe<'a> {
         (groups.iter().filter(|group| off(group[0].0)))
             .map(|group| self.picked(group))
             .collect()
+    }
+
+    /// The bytes the host goes over for the experts of `groups` that no card of `spread` holds, if
+    /// any.
+    fn hosted(&self, groups: &[&[Pick]], spread: &Spread) -> Option<Bytes> {
+        let ran = self.loose(groups, spread);
+        let bytes = ran.iter().map(|expert| expert.on_host().0).sum();
+        (!ran.is_empty()).then_some(Bytes(bytes))
     }
 
     /// The expert that the picks of `group` are of.

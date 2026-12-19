@@ -4,11 +4,12 @@
 use crate::experts::card::Card;
 use crate::experts::{Choice, Copies, ExpertId, Moe, Pick, Picked, Spread, picked_of};
 use crate::gpu::{
-    Buffer, Download, Gpu, GpuError, GpuMatrix, MatrixTable, Slice, Tokens, int8_row_bytes,
+    Buffer, Bytes, Download, Gpu, GpuError, GpuMatrix, MatrixTable, Slice, Tokens, int8_row_bytes,
 };
 use crate::rows::RowKernels;
 use std::array;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// The gate, up and down matrices of a layer's experts on a card, by the experts' ids; zeros stand for
 /// those of an expert elsewhere, so that its outputs are zeros.
@@ -126,8 +127,8 @@ struct Back<'g> {
 
 /// What the host knows of a layer's picks once they are complete.
 pub(super) enum Known<'g> {
-    /// The experts picked.
-    Picked(Vec<Picked>),
+    /// The experts picked, and the bytes the host went over for those it ran, with how long that took.
+    Picked(Vec<Picked>, Option<(Bytes, Duration)>),
     /// The experts' ids, still on their way.
     Later(Download<'g, u32>),
     /// Nothing, as nothing is to learn.
@@ -209,10 +210,11 @@ impl<'a> Moe<'a> {
             .copied()
             .filter(|group| lacks(group[0].0))
             .collect();
+        let mut host = None;
         if !elsewhere.is_empty() {
             let (rows, dim) = (rows.read()?, self.width());
             let mut sums = vec![0.0; rows.len()];
-            self.add_routed(
+            let ((), took) = self.add_routed(
                 &elsewhere,
                 rows,
                 |token| token,
@@ -220,6 +222,7 @@ impl<'a> Moe<'a> {
                 &spread,
                 || Ok(()),
             )?;
+            host = self.hosted(&elsewhere, &spread).map(|bytes| (bytes, took));
             let sums = gpu.upload_filled(sums.len(), |to| to.copy_from_slice(&sums))?;
             for (token, route) in routes.iter().enumerate() {
                 if let Some(pick) = route.iter().position(|choice| lacks(choice.expert)) {
@@ -229,6 +232,6 @@ impl<'a> Moe<'a> {
                 }
             }
         }
-        Ok((products, Known::Picked(picked_of(&groups))))
+        Ok((products, Known::Picked(picked_of(&groups), host)))
     }
 }

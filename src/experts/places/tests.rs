@@ -1,5 +1,6 @@
 use super::{Blocks, Lending, Places, Prices, Settings};
 use crate::experts::ahead::{Ahead, Handing, Hottest};
+use crate::experts::costs::Rate;
 use crate::experts::fixture::{
     DISK, EXPERTS, Laid, MEMORY, both, cards, drawn, drawn_alike, layer_in, on, read_dense,
     wait_for_copies,
@@ -364,6 +365,37 @@ fn the_quicker_of_host_and_link_runs_the_experts_off_the_cards() {
             assert_eq!(timed, [link < host, host < link]);
         }
     }
+}
+
+/// On each architecture, what the host takes for the experts of a step is kept apart from what it
+/// takes for those of many tokens, as it shares the work in other ways.
+#[test]
+fn the_hosts_experts_are_timed_apart_in_steps_and_in_chunks() {
+    let mut rng = StdRng::seed_from_u64(67);
+    let file = layer(68);
+    for [gpu, _] in cards() {
+        for (count, want) in [
+            (1, [1, 0]),
+            (STEP_TOKENS, [1, 0]),
+            (STEP_TOKENS + 1, [0, 1]),
+        ] {
+            let moe = layer_in(file, 2, 0.0);
+            let laid = Laid::new(file, moe, [gpu], Settings::default(), |_| MEMORY);
+            host_takes(&mut laid.places.state().host, 1e-12);
+            laid.places.state().cards[0].link.rate = slow();
+            laid.run(&tokens(count, &mut rng));
+            let state = laid.places.state();
+            let timed = [state.steps.sizes(), state.host.sizes() - 1];
+            assert_eq!(timed, want, "{count} tokens");
+        }
+    }
+}
+
+/// The latest times of a link so slow that nothing is copied.
+fn slow() -> Rate {
+    let mut rate = Rate::default();
+    (0..3).for_each(|_| rate.push(1.0));
+    rate
 }
 
 /// Has the host take `seconds` a byte, whatever the size of its work.
@@ -782,6 +814,25 @@ fn the_few_places_experts_need_are_taken_all_the_same() {
         (laid.places.on_disk(), laid.run(&x))
     };
     assert_eq!(placed(Some(Bytes(0))), placed(None));
+}
+
+/// Reads from disk that a layer waits for are timed where they are of one expert.
+#[test]
+fn reads_of_one_expert_are_timed() {
+    let files: Vec<&Gguf> = (0..8).map(|seed| layer(980 + seed)).collect();
+    let (places, layers) = laid_by(&files, None, half_on_disk);
+    let mut rng = StdRng::seed_from_u64(22);
+    let mut alone = 0;
+    for (row, layer) in layers.iter().enumerate() {
+        let before = places.on_disk();
+        let _ = places.take_picks();
+        run(&places, row, layer, &tokens(1, &mut rng));
+        let picks = places.take_picks();
+        let picked = |&&(of, id): &&Owner| of == row && picks[of][id.0] != Picks(0);
+        alone += usize::from(before.iter().filter(picked).count() == 1);
+    }
+    assert!(alone > 0);
+    assert_eq!(places.state().disk.as_ref().unwrap().one.held(), alone);
 }
 
 /// An expert whose file ends early fails its pass, and the next passes run.

@@ -3,6 +3,7 @@
 
 use super::Layer;
 use crate::experts::card::{Backed, Card, Copied};
+use crate::experts::costs::Rate;
 use crate::experts::heat::{Heat, Heats};
 use crate::experts::routed::Home;
 use crate::experts::{ExpertId, Owner};
@@ -11,6 +12,7 @@ use crate::gpu::{Bytes, GpuError};
 use crate::host;
 use crate::matrix::Space;
 use crate::threads::crew;
+use crate::timings;
 use crate::weights::plan::ReadError;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::cmp::Reverse;
@@ -37,6 +39,8 @@ pub(super) struct Disk<'a> {
     ahead: Option<Ahead>,
     /// Places in memory that no expert has, as a read into them failed.
     free: Vec<Home>,
+    /// What a read of one expert that a layer waits for takes, in seconds a byte.
+    pub(super) one: Rate,
     /// The copies out of memory that the last pass queued.
     pub(super) queued: Option<Copied>,
 }
@@ -137,6 +141,7 @@ impl<'a> Disk<'a> {
             readers: readers.expect("the threads that read experts ahead start"),
             ahead: None,
             free: Vec::new(),
+            one: Rate::default(),
             queued: None,
         })
     }
@@ -234,6 +239,12 @@ impl<'a> Fetch<'_, 'a> {
             coming.push(home.or_else(|| self.home((row, id), &mut leaving, Bytes::ge))?);
             Some(())
         });
+        let one = match &coming[..] {
+            [one] if started.is_empty() && self.next.is_none() => {
+                Some(self.layer(row).needs(one.id))
+            }
+            _ => None,
+        };
         let mut read = match homes {
             Some(()) => self.read(row, &coming),
             None => Err(io::Error::other("memory has no place for an expert")),
@@ -249,7 +260,12 @@ impl<'a> Fetch<'_, 'a> {
             }
         }
         read.map_err(GpuError::Disk)?;
-        tracing::debug!(row, count, late, took = ?began.elapsed(), "experts read from disk");
+        let took = began.elapsed();
+        if let Some(bytes) = one {
+            let bytes = timings::count(bytes.0);
+            self.disk.one.push(took.as_secs_f64() / bytes);
+        }
+        tracing::debug!(row, count, late, ?took, "experts read from disk");
         if let Some(next) = self.next {
             self.begin(next, &mut leaving);
         }
@@ -296,7 +312,7 @@ impl<'a> Fetch<'_, 'a> {
     ) -> Option<Coming> {
         let (row, id) = expert;
         let routed = &self.layer(row).routed;
-        let needs = Bytes(routed.sizes(id).iter().map(|size| size.0).sum());
+        let needs = self.layer(row).needs(id);
         let mut free = self.disk.free.iter();
         if let Some(at) = free.position(|home| fits(&routed.at(home).size(), &needs)) {
             let home = self.disk.free.swap_remove(at);
