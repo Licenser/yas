@@ -13,7 +13,7 @@ use std::io;
 use std::mem::MaybeUninit;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 /// Bytes of a page of the system's memory.
@@ -165,11 +165,7 @@ fn group(groups: &str) -> Option<&str> {
 /// The bytes that the control group `path` below `root` and those that hold it leave it to take,
 /// file pages given back; `None` where none of them has a limit.
 fn left_in(root: &Path, path: &str) -> Option<usize> {
-    let group = root.join(path);
-    let groups = group
-        .ancestors()
-        .take_while(|group| group.starts_with(root));
-    let left = groups.filter_map(|group| {
+    let left = holding(root, path).into_iter().filter_map(|group| {
         let read = |name: &str| fs::read_to_string(group.join(name)).ok();
         let most: usize = read("memory.max")?.trim().parse().ok()?;
         let taken: usize = read("memory.current")?.trim().parse().ok()?;
@@ -178,6 +174,50 @@ fn left_in(root: &Path, path: &str) -> Option<usize> {
         Some((most + files.iter().sum::<usize>()).saturating_sub(taken))
     });
     left.min()
+}
+
+/// The control group `path` below `root` and those that hold it.
+fn holding(root: &Path, path: &str) -> Vec<PathBuf> {
+    let group = root.join(path);
+    let groups = group.ancestors().take_while(|at| at.starts_with(root));
+    groups.map(Path::to_owned).collect()
+}
+
+/// Whether the kernel may look through the process's memory for pages to swap out.
+pub(crate) fn swaps() -> bool {
+    // The first line names the columns.
+    let areas = fs::read_to_string("/proc/swaps").map_or(0, |areas| areas.lines().skip(1).count());
+    let groups = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let without = |path| swapless(Path::new("/sys/fs/cgroup"), path);
+    areas > 0 && !group(&groups).is_some_and(without)
+}
+
+/// Whether the control group `path` below `root`, or one that holds it, may take no swap.
+fn swapless(root: &Path, path: &str) -> bool {
+    let most = |group: PathBuf| fs::read_to_string(group.join("memory.swap.max"));
+    (holding(root, path).into_iter()).any(|group| most(group).is_ok_and(|most| most.trim() == "0"))
+}
+
+/// Locks each page of `memory` once it is written, which keeps it from the kernel's search for pages
+/// to swap out.
+///
+/// # Errors
+///
+/// [`io::Error`] when the process may not lock as much.
+pub(crate) fn lock_as_written(memory: &mut MmapMut) -> io::Result<()> {
+    // SAFETY: the call changes only how the kernel keeps the mapping's pages.
+    let done = unsafe {
+        libc::mlock2(
+            memory.as_ptr().cast(),
+            memory.len(),
+            libc::MLOCK_ONFAULT as _,
+        )
+    };
+    if done == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// The numbers of a kernel list such as `0,24` or `0-1`.

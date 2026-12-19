@@ -1,6 +1,6 @@
 use super::{
     available, block, evictable, group, interleave, left_in, list, make_writable, movable, near,
-    page, read_into, room,
+    page, read_into, room, swapless,
 };
 use crate::gpu::Bytes;
 use memmap2::MmapMut;
@@ -78,6 +78,28 @@ fn the_tightest_control_group_limits_what_is_left() {
     assert_eq!(left("outer/inner"), Some(0));
     assert_eq!(left("other"), None);
     assert_eq!(left_in(Path::new("/nowhere"), "outer"), None);
+}
+
+/// A group that may take no swap keeps those inside it from swapping, whatever they may take.
+#[test]
+fn no_swap_for_a_group_is_none_for_those_inside() {
+    let root = tempfile::tempdir().unwrap();
+    let inner = root.path().join("outer/inner");
+    fs::create_dir_all(&inner).unwrap();
+    let write = |group: &str, most: &str| {
+        fs::write(root.path().join(group).join("memory.swap.max"), most).unwrap();
+    };
+    let without = || swapless(root.path(), "outer/inner");
+    assert!(!without());
+    write("outer", "max\n");
+    write("outer/inner", "4096\n");
+    assert!(!without());
+    write("outer", "0\n");
+    assert!(without());
+    write("outer", "max\n");
+    write("outer/inner", "0\n");
+    assert!(without());
+    assert!(!swapless(root.path(), "outer"));
 }
 
 #[test]

@@ -126,6 +126,8 @@ impl fmt::Debug for Space {
 /// are read from it.
 pub struct Region {
     memory: MmapMut,
+    /// Why its pages are not locked as they are written, if they are not.
+    unlocked: Option<io::Error>,
     layouts: Vec<Layout>,
     starts: Vec<usize>,
     total: usize,
@@ -147,9 +149,11 @@ impl Region {
             })
             .collect();
         probes::read_in_start(matrices.len(), total);
-        let memory = blank(total)?;
+        let mut memory = blank(total)?;
+        let unlocked = host::lock_as_written(&mut memory).err();
         Ok(Self {
             memory,
+            unlocked,
             layouts: matrices.iter().map(|matrix| matrix.layout).collect(),
             starts,
             total,
@@ -167,23 +171,26 @@ impl Region {
         &mut self.memory[..self.total]
     }
 
-    /// The matrices, their bytes read-only from here on and locked in memory: by `locked` where it
-    /// pins them, which the region keeps, or else where the process's limit allows.
+    /// The matrices, their bytes read-only from here on. The region keeps `locked`, and warns where the
+    /// kernel may look through them for pages to swap out.
     ///
     /// # Errors
     ///
     /// [`io::Error`] when the memory cannot be made read-only.
     pub fn seal(self, locked: Option<Locked>) -> io::Result<Vec<Resident>> {
         let memory = self.memory.make_read_only()?;
-        if !locked.as_ref().is_some_and(Locked::pins)
-            && let Err(error) = memory.lock()
-        {
+        if let Some(error) = self.unlocked.filter(|_| host::swaps()) {
             static WARNED: Once = Once::new();
+            let harm = if locked.as_ref().is_some_and(Locked::pins) {
+                "search them for pages to swap out, which can stall the machine once memory runs short"
+            } else {
+                "swap them out"
+            };
             WARNED.call_once(|| {
                 tracing::warn!(
                     %error,
-                    "weights cannot be locked in memory, so the kernel may swap them out; \
-                     RLIMIT_MEMLOCK must hold the weights the CPU multiplies"
+                    "the weights in memory cannot be locked, so the kernel may {harm}: turn swap off, \
+                     or raise the limit on locked memory (RLIMIT_MEMLOCK) above their size"
                 );
             });
         }

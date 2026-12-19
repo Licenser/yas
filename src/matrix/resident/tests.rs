@@ -1,5 +1,6 @@
 use super::{Region, Space, copied};
 use crate::gguf::GgmlType;
+use crate::host::page;
 use crate::matrix::Matrix;
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -168,6 +169,25 @@ fn regions_are_locked_in_memory() {
         let resident = copied(&[matrix]);
         let region = &resident[0].memory.bytes;
         assert!(locked_kb(region.as_ptr() as usize) * 1024 >= region.len());
+    });
+}
+
+/// A region's pages are locked once they are written, and take no memory before.
+#[test]
+fn regions_are_locked_as_they_are_written() {
+    alone("regions_are_locked_as_they_are_written", || {
+        let bytes = vec![0; 4 * page()];
+        let blocks = (bytes.len() / BLOCK) as u64;
+        let matrix = Matrix::new(
+            GgmlType::Q8_0,
+            &[32 * blocks, 1],
+            &bytes[..bytes.len() / BLOCK * BLOCK],
+        );
+        let mut region = Region::new(&[matrix.unwrap()]).unwrap();
+        let at = region.bytes_mut().as_ptr() as usize;
+        assert_eq!(locked_kb(at), 0);
+        region.bytes_mut()[page()] = 1;
+        assert_eq!(locked_kb(at) * 1024, page());
     });
 }
 
