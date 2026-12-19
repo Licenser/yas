@@ -1,6 +1,7 @@
-use super::{FEW, FIRST_IDS, Model, Sequence};
+use super::{FEW, Model, Sequence};
 use crate::attention::kept::Precision;
 use crate::drafting::Drafting;
+use crate::drafting::next_token::FIRST_IDS;
 use crate::experts::places::{Places, Settings};
 use crate::fixture::assert_close;
 use crate::gpu::{

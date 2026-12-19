@@ -3,6 +3,7 @@
 pub mod behind;
 mod decode;
 pub mod head_ids;
+pub mod next_token;
 #[cfg(test)]
 mod tests;
 

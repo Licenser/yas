@@ -6,6 +6,7 @@ mod tests;
 use super::config::{Config, Mixer};
 use super::moe::FEW;
 use crate::attention::listed_bytes;
+use crate::drafting::next_token::KEPT;
 use crate::experts;
 use crate::experts::limits::PREFETCH_TOKENS;
 use crate::gpu::{Bytes, int8_row_bytes, product_bytes};
@@ -20,10 +21,6 @@ const LEAST_CONTEXT: usize = 32_768;
 /// The passes that read such a context: each copies experts over, but longer ones leave fewer experts
 /// on the GPU for good, which slows answers.
 const READ_IN: usize = 2;
-
-/// The trunk's rows of streams a sequence keeps for the next-token layer at most: fewer than a few
-/// tokens' before the layer catches up, the one before them, and those of a pass of a few.
-pub(super) const KEPT: usize = 2 * FEW;
 
 /// The tokens of a pass that a GPU which runs the model `config` describes may have room for: from
 /// those of the shortest that copies experts ahead.

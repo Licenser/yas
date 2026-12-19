@@ -1,0 +1,252 @@
+//! Drafting with a model's own next-token layer: from the trunk's row after a token and the token
+//! that follows it, the layer makes a row of its own, which tells the token after that one.
+
+use super::behind::{Behind, Read};
+use super::head_ids::HeadIds;
+use crate::experts::STEP_TOKENS;
+use crate::gpu::{Buffer, Bytes, Gpu, GpuError, GpuMatrix, Slice, TokenFloats, Tokens, View};
+use crate::payoff::Plan;
+use crate::rows::{Likeliest, RowKernels};
+use crate::sequence::{Part, Walk};
+use crate::tokens::TokenId;
+use crate::weights::Weights;
+use std::time::{Duration, Instant};
+
+/// The trunk's rows a sequence keeps for the next-token layer at most: fewer than a few tokens'
+/// before the layer catches up, the one before them, and those of a pass of a few.
+pub(crate) const KEPT: usize = 2 * STEP_TOKENS;
+
+/// The ids a draft's head reads besides those its sequence has read: the vocabulary's first.
+pub(crate) const FIRST_IDS: usize = 32_768;
+
+/// What a conversation remembers of the next-token layer in host memory alone.
+#[derive(Clone, Debug)]
+pub struct NextNotes {
+    /// What the layer has yet to read.
+    behind: Behind,
+    /// The ids that a draft's head reads.
+    ids: HeadIds,
+}
+
+impl Default for NextNotes {
+    fn default() -> Self {
+        Self {
+            behind: Behind::default(),
+            ids: HeadIds::new(FIRST_IDS),
+        }
+    }
+}
+
+impl NextNotes {
+    /// How many tokens the layer has read.
+    #[must_use]
+    pub const fn read(&self) -> usize {
+        self.behind.read()
+    }
+
+    /// How many tokens the trunk read that the layer has yet to read.
+    #[must_use]
+    pub fn waiting(&self) -> usize {
+        self.behind.tokens().len()
+    }
+
+    /// Takes in a pass of the trunk over `tokens`, as [`Behind::passed`] does.
+    pub fn passed(&mut self, tokens: &[TokenId]) {
+        self.behind.passed(tokens);
+        self.ids.read(tokens);
+    }
+}
+
+/// What a sequence keeps on the GPU for the next-token layer beside the layer's own state. The
+/// layer is run by a `block`, which gives its rows after the tokens of a [`Read`], each beside its
+/// row of the trunk's.
+pub struct NextRows {
+    /// The trunk's rows that the layer has yet to read, from the first in room for [`KEPT`].
+    kept: Part<f32>,
+    /// The floats of a row.
+    width: usize,
+    /// The ids a draft's head reads past the first, and the output's rows of them, gathered when a
+    /// draft asks after a change.
+    head: Option<(HeadIds, GpuMatrix)>,
+}
+
+impl NextRows {
+    /// Those of a sequence that holds nothing yet, for a trunk whose rows are `width` wide.
+    #[must_use]
+    pub fn new(width: usize) -> Self {
+        Self {
+            kept: Part::state(KEPT * width),
+            width,
+            head: None,
+        }
+    }
+
+    /// Shows its part to `walk`, after the trunk read `next` tokens.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Walk::part`].
+    pub fn walk(&mut self, next: usize, walk: &mut Walk) -> Result<(), GpuError> {
+        walk.part(&mut self.kept, next)
+    }
+
+    /// The bytes of the head's rows, which no mark and no copy keeps.
+    #[must_use]
+    pub fn beside(&self) -> Bytes {
+        Bytes((self.head.as_ref()).map_or(0, |(_, rows)| rows.bytes().len()))
+    }
+
+    /// Has the layer read what it has yet to of the rows kept, where that is a few tokens or more;
+    /// the trunk's last pass then stays read.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub fn catch_up(
+        &mut self,
+        gpu: &Gpu,
+        notes: &mut NextNotes,
+        block: impl FnOnce(&Read, &View<f32>) -> Result<Buffer<f32>, GpuError>,
+    ) -> Result<(), GpuError> {
+        if notes.waiting() < STEP_TOKENS {
+            return Ok(());
+        }
+        let width = self.width;
+        let read = notes.behind.catch_up();
+        let count = read.tokens.len();
+        let kept = self.kept.on_gpu_mut();
+        block(&read, &kept.slice(..count * width))?;
+        let (mut first, last) = kept.split_at_mut(count * width);
+        gpu.copy_into(&last.slice(..width), &mut first.slice_mut(..width))
+    }
+
+    /// Keeps the `rows` of a trunk pass over `tokens` for the layer, which catches up on what it
+    /// has yet to read once that is a few tokens or more, but for a pass that can be taken `back`
+    /// with the next.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub fn keep(
+        &mut self,
+        gpu: &Gpu,
+        notes: &mut NextNotes,
+        tokens: &[TokenId],
+        rows: &Slice<f32>,
+        back: bool,
+        block: impl FnOnce(&Read, &View<f32>) -> Result<Buffer<f32>, GpuError>,
+    ) -> Result<(), GpuError> {
+        let width = self.width;
+        let before = notes.behind.rows();
+        notes.passed(tokens);
+        let held = notes.behind.rows();
+        let kept = self.kept.on_gpu_mut();
+        if back || notes.waiting() < STEP_TOKENS {
+            let mut to = kept.slice_mut(before * width..held * width);
+            return gpu.copy_into(&rows.slice(..), &mut to);
+        }
+        // SAFETY: the copies write every row.
+        let mut all = unsafe { gpu.unwritten::<f32>(held * width) }?;
+        gpu.copy_into(
+            &kept.slice(..before * width),
+            &mut all.slice_mut(..before * width),
+        )?;
+        gpu.copy_into(&rows.slice(..), &mut all.slice_mut(before * width..))?;
+        let read = notes.behind.catch_up();
+        let count = read.tokens.len();
+        block(&read, &all.slice(..count * width))?;
+        gpu.copy_into(&all.slice(count * width..), &mut kept.slice_mut(..width))
+    }
+
+    /// The layer's drafts after `token`, the trunk's next, with their chances among the ids its head
+    /// reads: up to `most`, as far as a step of `plan` goes by the chances' product; and the time
+    /// the drafts after the first took. `head` gives what `output` reads of a row of the layer's.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft(
+        &mut self,
+        kernels: &RowKernels,
+        notes: &mut NextNotes,
+        token: TokenId,
+        most: usize,
+        plan: &Plan,
+        output: &Weights,
+        mut block: impl FnMut(&Read, &View<f32>) -> Result<Buffer<f32>, GpuError>,
+        head: impl Fn(&Slice<f32>) -> Result<TokenFloats, GpuError>,
+    ) -> Result<(Vec<Likeliest>, Duration), GpuError> {
+        let (gpu, width) = (kernels.gpu, self.width);
+        let mut drafts: Vec<Likeliest> = Vec::with_capacity(most);
+        let read = notes.behind.read_with(token);
+        let count = read.tokens.len();
+        let at = read.start + count - 1;
+        let rows = block(&read, &self.kept.on_gpu().slice(..count * width))?;
+        let mut latest = gpu.suffix(&rows, (count - 1) * width)?;
+        let mut chance = 1.0;
+        let mut first = None;
+        loop {
+            let x = head(&latest)?;
+            let Some(drafted) = self.drafted(kernels, output, x.tokens(), &notes.ids)? else {
+                break;
+            };
+            chance *= drafted.chance;
+            drafts.push(drafted);
+            first.get_or_insert_with(Instant::now);
+            if drafts.len() == most || !plan.goes_on(drafts.len(), chance) {
+                break;
+            }
+            // A later draft's rows of the layer stand until the layer reads their position again.
+            let read = Read {
+                start: at + drafts.len(),
+                tokens: vec![drafted.token],
+            };
+            latest = block(&read, &latest.slice(..))?;
+        }
+        let further = first.map_or(Duration::ZERO, |first| first.elapsed());
+        Ok((drafts, further))
+    }
+
+    /// The likeliest id after the head's row `x`, and its chance, over the rows of `ids` where
+    /// `output` is on the GPU, else over every id.
+    fn drafted(
+        &mut self,
+        kernels: &RowKernels,
+        output: &Weights,
+        x: Tokens<'_>,
+        ids: &HeadIds,
+    ) -> Result<Option<Likeliest>, GpuError> {
+        let gpu = kernels.gpu;
+        let on_gpu = (output.matrix_on(gpu)).filter(|output| output.rows() > FIRST_IDS);
+        let Some(on_gpu) = on_gpu else {
+            let mut logits = output.apply_on_gpu(gpu, x)?;
+            let likeliest = kernels.likeliest_with_chances(&mut logits.slice_mut(..), 1, None)?;
+            return Ok(likeliest.first().copied());
+        };
+        if !(self.head.as_ref()).is_some_and(|(held, _)| held.shares(ids)) {
+            let later: Vec<u32> = ids.later().iter().map(|token| token.0).collect();
+            let rows = || gpu.gathered_rows(on_gpu, &later);
+            let rows = (!later.is_empty()).then(rows).transpose()?;
+            self.head = rows.map(|rows| (ids.clone(), rows));
+        }
+        let first = on_gpu.first_rows(FIRST_IDS);
+        // SAFETY: the products and copies write every logit.
+        let mut logits = unsafe { gpu.unwritten::<f32>(ids.rows()) }?;
+        let mut at = 0;
+        let later = self.head.as_ref().map(|(_, rows)| rows);
+        for part in [Some(&first), later].into_iter().flatten() {
+            // SAFETY: `apply` writes every product.
+            let mut products = unsafe { gpu.unwritten::<f32>(part.rows()) }?;
+            part.apply(gpu, x, &mut products)?;
+            let mut to = logits.slice_mut(at..at + part.rows());
+            gpu.copy_into(&products.slice(..), &mut to)?;
+            at += part.rows();
+        }
+        let likeliest = kernels.likeliest_with_chances(&mut logits.slice_mut(..), 1, None)?;
+        Ok(likeliest.first().map(|drafted| Likeliest {
+            token: ids.id(drafted.token.0 as usize),
+            ..*drafted
+        }))
+    }
+}
