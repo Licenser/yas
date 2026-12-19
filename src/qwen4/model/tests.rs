@@ -9,10 +9,11 @@ use crate::model::fixture::{QWEN4, Tiny, each_of, qwen4};
 use crate::pass::length::SLACK;
 use crate::payoff::{Phase, Plan};
 use crate::qwen4::draft::NextToken;
-use crate::qwen4::fixture::{FLOATS, HALVES, LEVELS, LONG_VOCAB, VOCAB, among, tiny};
+use crate::qwen4::fixture::{FLOATS, HALVES, LEVELS, LONG_VOCAB, VOCAB, among, apart, tiny};
 use crate::rows::Likeliest;
 use crate::sequence::MARKS;
 use crate::tokens::{Position, TokenId};
+use std::slice;
 use std::sync::Mutex;
 
 /// Tokens of most tests: enough for the attention layers to pick among their blocks of rows and
@@ -185,6 +186,28 @@ fn a_prompt_gives_the_same_logits_in_any_passes_and_places() {
                 assert_close(&got, alone, HALVES, &format!("{what}, {chunks:?}"));
             }
         }
+    }
+}
+
+/// Projections that read the same input give the same logits stored in a tensor each as in one: the
+/// same bits where the two share a type, else within the rounding of the sums.
+#[test]
+fn projections_stored_apart_give_the_logits_of_those_stored_together() {
+    let alike = apart(&tiny(LEVELS, VOCAB), false);
+    let floats = tiny(FLOATS, VOCAB);
+    let decoded = apart(&floats, true);
+    let tokens = text(34);
+    let logits = |model: &Model| each(model, &tokens, &[1, 8, 25]);
+    for (shared, gpu) in QWEN4.iter().zip(own_of_each_architecture()) {
+        let loaded = |gguf| {
+            let gpus = slice::from_ref(&gpu);
+            logits(&among(gguf, gpus, true, EVERY + EXPERTS, 0))
+        };
+        let got = loaded(&alike);
+        on_each(slice::from_ref(shared), |model| {
+            assert!(bits(&got) == bits(&logits(model)), "in one type");
+        });
+        assert_close(&loaded(&decoded), &loaded(&floats), HALVES, "in two types");
     }
 }
 

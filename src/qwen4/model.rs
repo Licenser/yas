@@ -37,6 +37,7 @@ use crate::weights::Weights;
 use crate::weights::plan::{Plan, ReadError};
 use half::f16;
 use std::ops::Range;
+use std::slice;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -70,10 +71,34 @@ impl Hyper<'_> {
     }
 }
 
+/// The projection of a delta net's tokens to its convolved channels and its output's gate.
+enum Projection<'a> {
+    /// To both, the channels first.
+    Together(Weights<'a>),
+    /// To the channels and to the gate, in types of their own.
+    Apart([Weights<'a>; 2]),
+}
+
+impl<'a> Projection<'a> {
+    fn matrices(&self) -> &[Weights<'a>] {
+        match self {
+            Self::Together(both) => slice::from_ref(both),
+            Self::Apart(each) => each,
+        }
+    }
+
+    fn matrices_mut(&mut self) -> &mut [Weights<'a>] {
+        match self {
+            Self::Together(both) => slice::from_mut(both),
+            Self::Apart(each) => each,
+        }
+    }
+}
+
 /// A layer's token mixer.
 enum Mix<'a> {
     Delta {
-        projection: Weights<'a>,
+        projection: Projection<'a>,
         gates: Weights<'a>,
         out: Weights<'a>,
         weights: DeltaWeights,
@@ -87,7 +112,7 @@ impl<'a> Mix<'a> {
         match self {
             Self::Delta {
                 projection, gates, ..
-            } => vec![projection, gates],
+            } => projection.matrices().iter().chain([gates]).collect(),
             Self::Attention(a) => vec![&a.q, &a.k, &a.v],
         }
     }
@@ -297,11 +322,6 @@ pub type Saved = sequence::Saved<Notes>;
 
 const TABLE: &str = "per_layer_token_embd.weight";
 
-/// The matrix of `weights`, still in the files.
-fn mapped<'a>(weights: &Weights<'a>) -> Matrix<'a> {
-    weights.mapped().expect("weights still in the files")
-}
-
 impl<'a> Model<'a> {
     /// The model in `gguf` alone on `gpus`, its experts placed by `profile`, as
     /// [`Model::load_among`].
@@ -391,7 +411,7 @@ impl<'a> Model<'a> {
         tensors: &Tensors<'a>,
         config: &Config,
         mixer: Mixer,
-        gpu: &Gpu,
+        gpu: &'a Gpu,
         few: &Arc<Buffer<f32>>,
     ) -> Result<Next<'a>, LoadError> {
         let l = config.layers.len();
@@ -428,6 +448,25 @@ impl<'a> Model<'a> {
         })
     }
 
+    /// The matrix `whole` of `cols` values a row, still in the files, or where they hold its rows in
+    /// the tensors of `parts`, each beside how many it has, joined on `gpu`.
+    fn joined(
+        tensors: &Tensors<'a>,
+        whole: String,
+        parts: &[(String, usize); 2],
+        cols: usize,
+        gpu: &'a Gpu,
+    ) -> Result<Weights<'a>, LoadError> {
+        let stored = tensors.first(&[whole, parts[0].0.clone()])?;
+        if stored != parts[0].0 {
+            let rows = parts.iter().map(|(_, rows)| rows).sum();
+            return Ok(tensors.weights(&stored, cols, rows)?);
+        }
+        let mut matrix = tensors.joined(cols, parts, |matrix| gpu.matrix(matrix))??;
+        matrix.split_columns();
+        Ok(Weights::Gpu(gpu, matrix))
+    }
+
     /// The weights of a hyper-connection's read, `part` naming them; with an injection where the
     /// read has a write.
     fn hyper(
@@ -435,17 +474,21 @@ impl<'a> Model<'a> {
         config: &Config,
         part: &str,
         inject: bool,
-        gpu: &Gpu,
+        gpu: &'a Gpu,
     ) -> Result<Hyper<'a>, LoadError> {
         let (rank, width) = (config.hyper.rank, config.hyper.copies * config.dim);
-        let (down, rows) = if inject {
-            (format!("{part}_down_inject"), rank + config.hyper.copies)
+        let down = format!("{part}_down.weight");
+        let down = if inject {
+            let whole = format!("{part}_down_inject.weight");
+            let inject = format!("{part}_inject.weight");
+            let parts = [(down, rank), (inject, config.hyper.copies)];
+            Self::joined(tensors, whole, &parts, width, gpu)?
         } else {
-            (format!("{part}_down"), rank)
+            tensors.weights(&down, width, rank)?
         };
         Ok(Hyper {
             norm: gpu.upload(&tensors.floats(&format!("{part}_norm.weight"), &[width])?)?,
-            down: tensors.weights(&format!("{down}.weight"), width, rows)?,
+            down,
             up: tensors.weights(&format!("{part}_up.weight"), rank, width)?,
         })
     }
@@ -456,7 +499,7 @@ impl<'a> Model<'a> {
         config: &Config,
         l: usize,
         mixer: Mixer,
-        gpu: &Gpu,
+        gpu: &'a Gpu,
         few: &Arc<Buffer<f32>>,
     ) -> Result<Layer<'a>, LoadError> {
         let name = |part: &str| format!("blk.{l}.{part}");
@@ -547,19 +590,29 @@ impl<'a> Model<'a> {
         tensors: &Tensors<'a>,
         config: &Config,
         l: usize,
-        gpu: &Gpu,
+        gpu: &'a Gpu,
     ) -> Result<Mix<'a>, LoadError> {
         let name = |part: &str| format!("blk.{l}.{part}");
         let sizes = config.delta;
         let up = |values: Vec<f32>| gpu.upload(&values);
-        let heads = sizes.value_heads;
+        let (dim, heads) = (config.dim, sizes.value_heads);
+        let joined = |whole, parts| Self::joined(tensors, name(whole), parts, dim, gpu);
+        let both = "attn_qkv_gate.weight";
+        let parts = [
+            (name("attn_qkv.weight"), sizes.channels()),
+            (name("attn_gate.weight"), sizes.output()),
+        ];
+        let [channels, gate] = &parts;
+        let projection = if tensors.has(&name(both)) || tensors.alike([&channels.0, &gate.0]) {
+            Projection::Together(joined(both, &parts)?)
+        } else {
+            let matrix = |(name, rows): &(String, usize)| tensors.weights(name, dim, *rows);
+            Projection::Apart([matrix(channels)?, matrix(gate)?])
+        };
+        let betas = ["ssm_beta.weight", "ssm_alpha.weight"].map(|part| (name(part), heads));
         Ok(Mix::Delta {
-            projection: tensors.weights(
-                &name("attn_qkv_gate.weight"),
-                config.dim,
-                sizes.projected(),
-            )?,
-            gates: tensors.weights(&name("ssm_beta_alpha.weight"), config.dim, sizes.gates())?,
+            projection,
+            gates: joined("ssm_beta_alpha.weight", &betas)?,
             out: tensors.weights(&name("ssm_out.weight"), sizes.output(), config.dim)?,
             weights: DeltaWeights {
                 conv: up(
@@ -599,7 +652,10 @@ impl<'a> Model<'a> {
         let mut plan = Plan::new(gguf);
         // The weights every token needs take their memory before the experts measure theirs.
         let dense = (self.weights_mut())
-            .map(|weights| plan_dense(&mut plan, Some(gpu), mapped(weights), Cut::Columns))
+            .map(|weights| {
+                let dense = |matrix| plan_dense(&mut plan, Some(gpu), matrix, Cut::Columns);
+                weights.mapped().map(dense).transpose()
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let lengths = memory::lengths(&self.config, self.next.is_some());
         let blocks = Blocks {
@@ -614,7 +670,9 @@ impl<'a> Model<'a> {
         drop(lengths);
         let mut read = plan.read()?;
         for (weights, planned) in self.weights_mut().zip(dense) {
-            *weights = read.take(planned);
+            if let Some(planned) = planned {
+                *weights = read.take(planned);
+            }
         }
         places.settle(placing, &mut read)?;
         Ok(())
@@ -705,7 +763,10 @@ impl<'a> Model<'a> {
                     gates,
                     out,
                     ..
-                } => all.extend([projection, gates, out]),
+                } => {
+                    all.extend(projection.matrices_mut());
+                    all.extend([gates, out]);
+                }
                 Mix::Attention(a) => {
                     let Attention {
                         q,
@@ -1500,11 +1561,20 @@ impl<'a> Model<'a> {
                 },
                 LayerState::Delta(state),
             ) => {
-                let [projected, gated] = products::of_each(self.gpu, [projection, gates], x)?;
-                let projected = Projected::Together(&projected);
-                let y = self
-                    .delta
-                    .forward(weights, projected, &gated, tokens, state, steps)?;
+                let (gpu, delta) = (self.gpu, &self.delta);
+                let y = match projection {
+                    Projection::Together(both) => {
+                        let [rows, gated] = products::of_each(gpu, [both, gates], x)?;
+                        let rows = Projected::Together(&rows);
+                        delta.forward(weights, rows, &gated, tokens, state, steps)
+                    }
+                    Projection::Apart([channels, gate]) => {
+                        let matrices = [channels, gate, gates];
+                        let [channels, gate, gated] = products::of_each(gpu, matrices, x)?;
+                        let rows = Projected::Apart([&channels, &gate]);
+                        delta.forward(weights, rows, &gated, tokens, state, steps)
+                    }
+                }?;
                 Ok((Written::Floats(y), out))
             }
             (Mix::Attention(weights), LayerState::Attention(rows)) => {

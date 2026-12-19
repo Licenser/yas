@@ -2,9 +2,10 @@
 //! sizes its kernels take and random weights.
 
 use crate::experts::places::{Places, Settings};
-use crate::gguf::fixture::{Drawing, model};
+use crate::gguf::fixture::{Drawing, model, parts, spec};
 use crate::gguf::{GgmlType, Gguf, Value};
 use crate::gpu::{Bytes, MATRIX_ALIGN, Own};
+use crate::matrix::Matrix;
 use crate::qwen4::config::{ARCHITECTURE, Config, Mixer};
 use crate::qwen4::model::Model;
 
@@ -148,6 +149,63 @@ pub fn tiny(kinds: Kinds, vocab: usize) -> Gguf {
     draw.matrix(&name("eh_proj.weight"), kinds.dense, [2 * dim, dim]);
     hyper(&mut draw, &config, kinds, &name("hc_head"), false);
     model(&metadata, &draw.tensors)
+}
+
+/// `gguf` with the projections that read the same input in a tensor each, as some files store them:
+/// in the type they share, or the second of each pair `decoded` to f32.
+pub fn apart(gguf: &Gguf, decoded: bool) -> Gguf {
+    let config = Config::from_metadata(gguf.metadata()).unwrap();
+    let (rank, delta) = (config.hyper.rank, config.delta);
+    let pairs = [
+        ("attn_qkv_gate", ["attn_qkv", "attn_gate"], delta.channels()),
+        (
+            "ssm_beta_alpha",
+            ["ssm_beta", "ssm_alpha"],
+            delta.value_heads,
+        ),
+        (
+            "hc_attn_down_inject",
+            ["hc_attn_down", "hc_attn_inject"],
+            rank,
+        ),
+        ("hc_ffn_down_inject", ["hc_ffn_down", "hc_ffn_inject"], rank),
+    ];
+    let (settings, tensors) = parts(gguf);
+    let mut stored = Vec::new();
+    for tensor in tensors {
+        let found = (pairs.iter()).find(|(whole, ..)| tensor.name.contains(&format!(".{whole}.")));
+        let Some((whole, names, first)) = found else {
+            stored.push(tensor);
+            continue;
+        };
+        let &[cols, rows] = &tensor.dims[..] else {
+            panic!("a matrix")
+        };
+        let first = *first as u64;
+        let cut =
+            tensor.data.len() / usize::try_from(rows).unwrap() * usize::try_from(first).unwrap();
+        let (before, after) = tensor.data.split_at(cut);
+        let [before_name, after_name] = names.map(|name| tensor.name.replace(whole, name));
+        stored.push(spec(
+            &before_name,
+            tensor.kind,
+            &[cols, first],
+            before.to_vec(),
+        ));
+        let shape = [cols, rows - first];
+        stored.push(if decoded {
+            let matrix = Matrix::new(tensor.kind, &shape, after).unwrap();
+            let mut values = vec![0.0; matrix.cols() * matrix.rows()];
+            for (row, out) in values.chunks_exact_mut(matrix.cols()).enumerate() {
+                matrix.row(row, out);
+            }
+            let bytes = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            spec(&after_name, GgmlType::F32, &shape, bytes)
+        } else {
+            spec(&after_name, tensor.kind, &shape, after.to_vec())
+        });
+    }
+    model(&settings, &stored)
 }
 
 /// The tensors of a hyper-connection's read, with an injection where the read has a write.

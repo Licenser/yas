@@ -5,6 +5,7 @@
 mod tests;
 
 use crate::gguf::{GgmlType, Gguf, TensorRef};
+use crate::gpu::Bytes;
 use crate::matrix::{Matrix, MatrixError, Table};
 use crate::weights::Weights;
 
@@ -46,23 +47,33 @@ pub enum TensorError {
 pub(crate) type Lookup<'a> = dyn Fn(&str) -> Option<TensorRef<'a>> + 'a;
 
 /// A model's tensors.
-pub struct Tensors<'a>(Box<Lookup<'a>>);
+pub struct Tensors<'a> {
+    lookup: Box<Lookup<'a>>,
+    /// The files that are told which of their bytes are copied.
+    files: Option<&'a Gguf>,
+}
 
 impl<'a> Tensors<'a> {
     /// The tensors in `gguf`.
     #[must_use]
     pub fn new(gguf: &'a Gguf) -> Self {
-        Self::found_by(Box::new(|name| gguf.tensor(name)))
+        Self {
+            files: Some(gguf),
+            ..Self::found_by(Box::new(|name| gguf.tensor(name)))
+        }
     }
 
     /// The tensors `lookup` finds.
     pub(crate) fn found_by(lookup: Box<Lookup<'a>>) -> Self {
-        Self(lookup)
+        Self {
+            lookup,
+            files: None,
+        }
     }
 
     /// Whether the model has tensor `name`.
     pub(crate) fn has(&self, name: &str) -> bool {
-        (self.0)(name).is_some()
+        (self.lookup)(name).is_some()
     }
 
     /// The values of a row of tensor `name`.
@@ -77,7 +88,7 @@ impl<'a> Tensors<'a> {
     }
 
     fn get(&self, name: &str) -> Result<TensorRef<'a>, TensorError> {
-        (self.0)(name).ok_or_else(|| TensorError::Missing(vec![name.to_owned()]))
+        (self.lookup)(name).ok_or_else(|| TensorError::Missing(vec![name.to_owned()]))
     }
 
     /// The first of `names`, each a name the same tensor may be stored under, that the model has.
@@ -153,6 +164,42 @@ impl<'a> Tensors<'a> {
         rows: usize,
     ) -> Result<Weights<'a>, TensorError> {
         Ok(Weights::Mapped(self.matrix(name, cols, rows)?))
+    }
+
+    /// Whether the two tensors of `names` hold values of the same type.
+    pub(crate) fn alike(&self, names: [&str; 2]) -> bool {
+        let [first, second] = names.map(|name| (self.lookup)(name).map(|tensor| tensor.kind));
+        first == second
+    }
+
+    /// What `read` makes of the matrix with the rows of `parts`, tensors of `cols` values a row beside
+    /// how many rows each holds, one after another: as they are stored, or in f32 where their types
+    /// differ.
+    pub(crate) fn joined<T>(
+        &self,
+        cols: usize,
+        parts: &[(String, usize); 2],
+        read: impl FnOnce(&Matrix) -> T,
+    ) -> Result<T, TensorError> {
+        let [(first, above), (second, below)] = parts;
+        let stored = self.get(first)?.bytes.len() + self.get(second)?.bytes.len();
+        let (kind, bytes) = if self.alike([first, second]) {
+            let above = self.shaped(first, &[cols, *above])?;
+            let below = self.shaped(second, &[cols, *below])?;
+            (above.kind, [above.bytes, below.bytes].concat())
+        } else {
+            let mut values = self.floats(first, &[cols, *above])?;
+            values.extend(self.floats(second, &[cols, *below])?);
+            let bytes = values.iter().flat_map(|value| value.to_le_bytes());
+            (GgmlType::F32, bytes.collect())
+        };
+        let dims = [cols, above + below].map(width);
+        let matrix = Matrix::new(kind, &dims, &bytes).map_err(undecodable(first))?;
+        let read = read(&matrix);
+        if let Some(files) = self.files {
+            files.copied(Bytes(stored));
+        }
+        Ok(read)
     }
 
     /// The `count` matrices of `rows` rows in `name`: stacked, or one after another in one matrix
