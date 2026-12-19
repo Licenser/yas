@@ -333,7 +333,7 @@ impl Architecture {
             }
             Self::NemoChonk(config) => {
                 let (config, own) = (config.clone(), drafting.own);
-                let model = nemochonk::model::Model::load_among(gguf, config, own, places)
+                let model = nemochonk::model::Model::load_among(gguf, loras, config, own, places)
                     .map_err(|err| LoadError::weights("model", gguf, err))?;
                 Ok((Model::NemoChonk(Box::new(model)), None))
             }

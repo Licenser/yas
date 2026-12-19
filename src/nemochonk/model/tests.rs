@@ -1,6 +1,11 @@
 use super::{FEW, Model, Sequence};
+use crate::experts::places::{Places, Settings};
 use crate::fixture::assert_close;
+use crate::gguf::Gguf;
 use crate::gpu::{Bytes, own_of_each_architecture, several_of_each_architecture};
+use crate::lora::Loras;
+use crate::lora::fixture::adapted;
+use crate::nemochonk::config::{ARCHITECTURE, Config};
 use crate::nemochonk::fixture::{
     EXPERTS, FLOATING, FLOATING_LOGIT, LEVELLED, VOCAB, among, on_each,
 };
@@ -342,4 +347,55 @@ fn a_sequence_goes_on_from_a_mark_or_a_copy_as_one_that_read_the_same_tokens() {
         let mut copy = model.restore(saved).unwrap();
         assert!(rest(&mut copy) == want, "a copy");
     });
+}
+
+/// Whether the model multiplies with the matrix `name`, other than as a routed expert's.
+fn multiplied(name: &str) -> bool {
+    let others = ["token_embd", "_exps.", "norm", "conv1d", "hc_", "ssm_a."];
+    name.ends_with(".weight") && !others.iter().any(|other| name.contains(other))
+}
+
+/// A model with a LoRA gives the logits and the drafts of the model with the LoRA merged into its
+/// matrices, in passes of any length.
+#[test]
+fn a_model_with_a_lora_is_the_model_with_it_merged_in() {
+    let (gguf, tokens) = (&*FLOATING, text(TOKENS + 1));
+    let (lora, merged) = adapted(gguf, 1, multiplied);
+    let loras = Loras::open(&[lora], ARCHITECTURE).unwrap();
+    for gpu in own_of_each_architecture() {
+        let run = |gguf: &Gguf, loras: Option<&Loras>| {
+            let config = Config::from_metadata(gguf.metadata()).unwrap();
+            let places = Places::new([&*gpu], Settings::default()).unwrap();
+            let model = Model::load_among(gguf, loras, config, true, places).unwrap();
+            let mut sequence = model.sequence();
+            let logits = read(&model, &mut sequence, &tokens[..TOKENS], &[1, 8, 31]);
+            let drafts = drafts_after(&model, &mut sequence, tokens[TOKENS]);
+            (logits, drafts.iter().map(|d| d.token).collect::<Vec<_>>())
+        };
+        let (want, drafts) = run(&merged, None);
+        let (got, drafted) = run(gguf, Some(&loras));
+        let what = format!("{:?}", gpu.architecture());
+        assert_close(&got, &want, SUMS, &what);
+        assert_eq!(drafted, drafts, "{what}");
+        let (plain, _) = run(gguf, None);
+        let far = plain.iter().zip(&want).any(|(a, b)| (a - b).abs() > 0.1);
+        assert!(far, "{what}: the LoRA changes the logits");
+    }
+}
+
+/// A LoRA that changes a tensor other than as a matrix to multiply with is refused by its name.
+#[test]
+fn a_lora_the_model_cannot_take_on_is_refused_by_the_tensor() {
+    for name in ["blk.1.ffn_up_exps.weight", "blk.0.hc_attn_mix.weight"] {
+        let (lora, _) = adapted(&LEVELLED, 1, |tensor| tensor == name);
+        let loras = Loras::open(&[lora], ARCHITECTURE).unwrap();
+        for gpu in own_of_each_architecture() {
+            let config = Config::from_metadata(LEVELLED.metadata()).unwrap();
+            let places = Places::new([&*gpu], Settings::default()).unwrap();
+            let model = Model::load_among(&LEVELLED, Some(&loras), config, true, places);
+            let error = model.map(drop).unwrap_err().to_string();
+            let fault = format!("changes {name}, which yas cannot change");
+            assert!(error.contains(&fault), "{error}, not {fault}");
+        }
+    }
 }

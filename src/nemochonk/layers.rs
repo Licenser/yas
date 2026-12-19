@@ -397,12 +397,16 @@ impl<'a> Reader<'_, 'a> {
         let (dim, sizes) = (self.config.dim, self.config.delta);
         let (heads, [q, k, v]) = (sizes.value_heads, sizes.kinds());
         let matrix = |part: &str, rows| self.tensors.weights(&name(part), dim, rows);
-        let gates = [
-            (name("ssm_beta.weight"), sizes.updates * heads),
+        let betas = sizes.updates * heads;
+        let parts = [
+            (name("ssm_beta.weight"), betas),
             (name("ssm_alpha.weight"), heads),
         ];
-        let mut gates = (self.tensors).joined(dim, &gates, |matrix| self.gpu.matrix(matrix))??;
+        let mut gates = (self.tensors).joined(dim, &parts, |matrix| self.gpu.matrix(matrix))??;
         gates.split_columns();
+        let [(beta, _), (alpha, _)] = &parts;
+        let held = [(&**beta, 0..betas), (&**alpha, betas..betas + heads)];
+        let gates = (self.tensors).changed(Weights::Gpu(self.gpu, gates), &held)?;
         Ok(Net {
             projections: [
                 matrix("attn_q.weight", q)?,
@@ -410,7 +414,7 @@ impl<'a> Reader<'_, 'a> {
                 matrix("attn_v.weight", v)?,
                 matrix("attn_gate.weight", sizes.output())?,
             ],
-            gates: Weights::Gpu(self.gpu, gates),
+            gates,
             out: (self.tensors).weights(&name("attn_output.weight"), sizes.output(), dim)?,
             weights: DeltaWeights {
                 conv: self.floats(&name("ssm_conv1d.weight"), &[sizes.taps, sizes.channels()])?,

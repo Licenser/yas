@@ -22,6 +22,7 @@ use crate::gguf::Gguf;
 use crate::gpu::{Buffer, Bytes, Gpu, GpuError, Slice, TokenFloats, View};
 use crate::index::IndexKernels;
 use crate::lookup::{self, LookedUp};
+use crate::lora::Loras;
 use crate::matrix::Matrix;
 use crate::pass::family::{Family, Runs};
 use crate::pass::length::Lengths;
@@ -150,23 +151,24 @@ pub(crate) fn room(config: &Config) -> Bytes {
 }
 
 impl<'a> Model<'a> {
-    /// The model `config` describes in `gguf`: its weights read onto the first GPU of `places`, those
-    /// of its next-token layer too where `drafts` and the model has one, and its experts among
-    /// `places`, which it places with those of every network that joined them before.
+    /// The model `config` describes in `gguf`, changed by `loras`: its weights read onto the first GPU
+    /// of `places`, those of its next-token layer too where `drafts` and the model has one, and its
+    /// experts among `places`, which it places with those of every network that joined them before.
     ///
     /// # Errors
     ///
-    /// [`LoadError`] when the model's settings or tensors are not what this engine runs, or no GPU can
-    /// hold them.
+    /// [`LoadError`] when the model's settings or tensors are not what this engine runs, it cannot take
+    /// on the LoRAs, or no GPU can hold it.
     pub fn load_among(
         gguf: &'a Gguf,
+        loras: Option<&'a Loras>,
         config: Config,
         drafts: bool,
         places: Arc<Places<'a>>,
     ) -> Result<Self, LoadError> {
         let gpu = places.first().ok_or(LoadError::NoGpu)?;
         let delta = Delta::new(gpu, config.delta, config.delta_rules)?;
-        let tensors = &Tensors::new(gguf);
+        let tensors = &Tensors::new(gguf).with_loras(loras);
         let reader = Reader {
             tensors,
             config: &config,
@@ -196,6 +198,7 @@ impl<'a> Model<'a> {
             room: Bytes(0),
             config,
         };
+        tensors.check_loras()?;
         model.place(gguf)?;
         model.room = gpu.available()?;
         Ok(model)

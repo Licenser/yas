@@ -283,5 +283,5 @@ pub fn among<'a>(
         ..Settings::default()
     };
     let places = Places::new(gpus.iter().map(|gpu| &**gpu), settings).unwrap();
-    Model::load_among(gguf, config, drafts, places).unwrap()
+    Model::load_among(gguf, None, config, drafts, places).unwrap()
 }
