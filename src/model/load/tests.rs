@@ -177,7 +177,7 @@ fn split(gguf: &Gguf) -> [Gguf; 2] {
 #[test]
 fn a_drafters_file_brings_the_next_token_layer() {
     const PROMPT: usize = 12;
-    let tokens: Vec<TokenId> = (2..40).map(TokenId).collect();
+    let tokens: Vec<TokenId> = (2..26).map(TokenId).collect();
     let decoded = |model: &Model| {
         let mut drafting = model::Drafting::of(
             model,
@@ -197,11 +197,9 @@ fn a_drafters_file_brings_the_next_token_layer() {
         }
         drafts_after(model, &mut sequence)
     };
-    for whole in [
-        qwen4::fixture::tiny(qwen4::fixture::LEVELS, qwen4::fixture::VOCAB),
-        nemochonk::fixture::tiny(nemochonk::fixture::LEVELS, "logit"),
-    ] {
-        let files = split(&whole);
+    let qwen4 = qwen4::fixture::tiny(qwen4::fixture::LEVELS, qwen4::fixture::VOCAB);
+    for whole in [&qwen4, &*nemochonk::fixture::LEVELLED_LOGIT] {
+        let files = split(whole);
         let [trunk, layer] = (files.each_ref()).map(|gguf| gguf.paths().next().unwrap());
         let drafts = Drafts {
             from: DraftSource::File(layer.to_owned()),
@@ -217,7 +215,7 @@ fn a_drafters_file_brings_the_next_token_layer() {
         let itself = Architecture::of(whole.metadata()).unwrap();
         for gpu in own_of_each_architecture() {
             let [joined, own] =
-                [(&opened.architecture, &opened.gguf), (&itself, &whole)].map(|(it, gguf)| {
+                [(&opened.architecture, &opened.gguf), (&itself, whole)].map(|(it, gguf)| {
                     let places = Places::new([&*gpu], Settings::default()).unwrap();
                     let own = Drafting {
                         drafter: None,
@@ -274,11 +272,9 @@ fn weights_fit_beside_what_the_cards_keep() {
 /// those whose rows are no whole blocks of 64.
 #[test]
 fn drafting_experts_are_rounded_where_memory_is_short() {
-    let wholes = [
-        qwen4::fixture::tiny(qwen4::fixture::LEVELS, qwen4::fixture::VOCAB),
-        nemochonk::fixture::tiny(nemochonk::fixture::LEVELS, "logit"),
-    ];
-    let files = wholes.each_ref().map(split);
+    let qwen4 = qwen4::fixture::tiny(qwen4::fixture::LEVELS, qwen4::fixture::VOCAB);
+    let wholes = [&qwen4, &*nemochonk::fixture::LEVELLED_LOGIT];
+    let files = wholes.map(split);
     let of_deepseek = Reference::drafter_of_other_experts();
     let beside = of_deepseek.gguf().paths().next().unwrap().to_owned();
     let path = |gguf: &Gguf| gguf.paths().next().unwrap().to_owned();

@@ -4,37 +4,69 @@
 use super::config::{ARCHITECTURE, Config, Feed, Mixer};
 use super::model::Model;
 use crate::experts::places::{Places, Settings};
-use crate::gguf::fixture::{Drawing, model};
+use crate::gguf::fixture::{Drawing, model, parts};
 use crate::gguf::{GgmlType, Gguf, Value};
-use crate::gpu::{Bytes, MATRIX_ALIGN, Own};
-use crate::rows::Biased;
+use crate::gpu::{Bytes, Gpu, MATRIX_ALIGN, opened_for_models};
+use std::ops::Deref;
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 /// What a made model's matrices are stored as.
-#[derive(Clone, Copy, Debug)]
-pub struct Kinds {
+#[derive(Clone, Copy)]
+struct Kinds {
     /// The projections of the mixers, and the shared expert, the dense networks and the latents.
-    pub dense: GgmlType,
+    dense: GgmlType,
     /// To the gates of the delta nets' states.
-    pub gates: GgmlType,
+    gates: GgmlType,
     /// The routed experts' ups, then their downs.
-    pub experts: [GgmlType; 2],
+    experts: [GgmlType; 2],
 }
 
 /// Types a GPU multiplies in int8, beside gates it does not, as served models have them.
-pub const LEVELS: Kinds = Kinds {
+const LEVELS: Kinds = Kinds {
     dense: GgmlType::Q6_K,
     gates: GgmlType::BF16,
     experts: [GgmlType::Q5_K, GgmlType::Q4_K],
 };
 
 /// The type every engine multiplies without rounding what it reads.
-pub const FLOATS: Kinds = Kinds {
+const FLOATS: Kinds = Kinds {
     dense: GgmlType::F32,
     gates: GgmlType::F32,
     experts: [GgmlType::F32; 2],
 };
 
 pub const VOCAB: usize = 512;
+
+/// The norm before the routed experts alone.
+const EXPERTS_NORM: &str = "ffn_pre_exp_norm";
+
+/// The made models, each made once for all tests of a process: of [`FLOATS`] and of [`LEVELS`], each
+/// with the bias of the routers on the scores and on the logits.
+pub static FLOATING: LazyLock<Gguf> = LazyLock::new(|| tiny(FLOATS));
+pub static FLOATING_LOGIT: LazyLock<Gguf> = LazyLock::new(|| on_logits(&FLOATING));
+pub static LEVELLED: LazyLock<Gguf> = LazyLock::new(|| tiny(LEVELS));
+pub static LEVELLED_LOGIT: LazyLock<Gguf> = LazyLock::new(|| on_logits(&LEVELLED));
+
+/// The model of [`LEVELLED_LOGIT`] with its next-token layer, whole on a GPU of each architecture models
+/// run on, loaded once for all tests of a process. One test at a time runs one, as a model has its GPU
+/// for itself.
+static WHOLE: LazyLock<Vec<Mutex<Model>>> = LazyLock::new(|| {
+    let load = |gpu: &'static Gpu| {
+        let gpus: &'static [&Gpu] = Box::leak(Box::new([gpu]));
+        Mutex::new(among(&LEVELLED_LOGIT, gpus, true, 3 * EXPERTS, 0))
+    };
+    let gpus: &'static [Gpu] = opened_for_models().leak();
+    gpus.iter().map(load).collect()
+});
+
+/// Runs `check` with each of the models of [`WHOLE`].
+pub fn on_each(check: impl Fn(&Model)) {
+    for shared in &*WHOLE {
+        let model = shared.lock().unwrap_or_else(PoisonError::into_inner);
+        println!("on {:?}", model.gpu().architecture());
+        check(&model);
+    }
+}
 
 /// The experts of each layer that has some.
 pub const EXPERTS: usize = 10;
@@ -86,11 +118,9 @@ fn metadata(space: &str) -> Vec<(String, Value)> {
     pairs
 }
 
-/// The made model with matrices of `kinds`, the bias of its routers in the `space` named, the same
-/// every time; with the bias on the logits its next-token layer has one norm before its experts, as
-/// Flash's has.
-pub fn tiny(kinds: Kinds, space: &str) -> Gguf {
-    let metadata = metadata(space);
+/// The made model with matrices of `kinds`, the bias of its routers on the scores, the same every time.
+fn tiny(kinds: Kinds) -> Gguf {
+    let metadata = metadata("score");
     let config = Config::from_metadata(&metadata.iter().cloned().collect()).unwrap();
     let mut draw = Drawing::new(5);
     let dim = config.dim;
@@ -126,16 +156,22 @@ pub fn tiny(kinds: Kinds, space: &str) -> Gguf {
     experts(&mut draw, &config, kinds, l);
     let name = |part: &str| format!("blk.{l}.{part}.weight");
     draw.matrix(&name("nextn.eh_proj"), kinds.dense, [2 * dim, dim]);
-    let own = (config.moe.biased == Biased::Score).then_some("ffn_pre_exp_norm");
     let norms = ["nextn.enorm", "nextn.hnorm", "nextn.shared_head_norm"];
-    for part in norms
-        .into_iter()
-        .chain(["attn_norm", "ffn_norm"])
-        .chain(own)
-    {
+    let own = ["attn_norm", "ffn_norm", EXPERTS_NORM];
+    for part in norms.into_iter().chain(own) {
         draw.floats(&name(part), &[dim], 0.5..1.5);
     }
     model(&metadata, &draw.tensors)
+}
+
+/// The made model `scores` with the bias of its routers on the logits and one norm before the experts
+/// of its next-token layer, as Flash has them.
+fn on_logits(scores: &Gguf) -> Gguf {
+    let config = Config::from_metadata(scores.metadata()).unwrap();
+    let norm = format!("blk.{}.{EXPERTS_NORM}.weight", config.layers.len());
+    let (_, mut tensors) = parts(scores);
+    tensors.retain(|tensor| tensor.name != norm);
+    model(&metadata("logit"), &tensors)
 }
 
 /// How layer `l` reads the streams before its part `part` and writes to them after it.
@@ -232,7 +268,7 @@ fn experts(draw: &mut Drawing, config: &Config, kinds: Kinds, l: usize) {
 /// `experts` of its routed experts beside the page tables of the others, `ram` of them in memory too.
 pub fn among<'a>(
     gguf: &'a Gguf,
-    gpus: &'a [Own],
+    gpus: &'a [impl Deref<Target = Gpu>],
     drafts: bool,
     experts: usize,
     ram: usize,
@@ -246,6 +282,6 @@ pub fn among<'a>(
         ram: Some(Bytes(ram * expert)),
         ..Settings::default()
     };
-    let places = Places::new(gpus.iter().map(|own| &**own), settings).unwrap();
+    let places = Places::new(gpus.iter().map(|gpu| &**gpu), settings).unwrap();
     Model::load_among(gguf, config, drafts, places).unwrap()
 }

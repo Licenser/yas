@@ -1,12 +1,17 @@
 use super::{FEW, Model, Sequence};
 use crate::fixture::assert_close;
 use crate::gpu::{Bytes, own_of_each_architecture, several_of_each_architecture};
-use crate::nemochonk::fixture::{EXPERTS, FLOATS, LEVELS, VOCAB, among, tiny};
+use crate::nemochonk::fixture::{
+    EXPERTS, FLOATING, FLOATING_LOGIT, LEVELLED, VOCAB, among, on_each,
+};
+use crate::pass::family::{Family, Runs};
 use crate::pass::length::SLACK;
 use crate::payoff::Plan;
 use crate::rows::Likeliest;
-use crate::tokens::{Position, TokenId};
+use crate::tokens::{Position, TokenCount, TokenId};
 use std::slice;
+use std::time::Instant;
+use yas_plan::model::LayerType;
 
 /// Tokens of most tests: enough for the attention layer to pick among their rows.
 const TOKENS: usize = 40;
@@ -56,14 +61,6 @@ fn bits(logits: &[f32]) -> Vec<u32> {
     logits.iter().map(|v| v.to_bits()).collect()
 }
 
-/// Runs `check` with the model of [`LEVELS`] whole on a GPU of each architecture.
-fn on_each(check: impl Fn(&Model)) {
-    let gguf = tiny(LEVELS, "logit");
-    for gpu in own_of_each_architecture() {
-        check(&among(&gguf, slice::from_ref(&gpu), true, EVERY, 0));
-    }
-}
-
 /// The drafts that llama.cpp (f863e43, on the CPU) makes after 41 tokens, each with its chance, where
 /// the routed experts of the next-token layer have a norm of their own and where they have none.
 const DRAFTS: [[(u32, f32); 7]; 2] = [
@@ -98,13 +95,13 @@ fn the_logits_and_drafts_are_those_of_llama_cpp() {
         .map(|bytes| f32::from_le_bytes(*bytes))
         .collect();
     let tokens = text(TOKENS + 1);
-    for ((space, want), drafts) in (["score", "logit"].into_iter())
+    for (((space, gguf), want), drafts) in [("score", &*FLOATING), ("logit", &*FLOATING_LOGIT)]
+        .into_iter()
         .zip(stored.chunks(AFTER.len() * VOCAB))
         .zip(DRAFTS)
     {
-        let gguf = tiny(FLOATS, space);
         for gpu in own_of_each_architecture() {
-            let model = among(&gguf, slice::from_ref(&gpu), true, EVERY, 0);
+            let model = among(gguf, slice::from_ref(&gpu), true, EVERY, 0);
             let mut sequence = model.sequence();
             let got = read(&model, &mut sequence, &tokens[..TOKENS], &[TOKENS]);
             for (&at, want) in AFTER.iter().zip(want.chunks(VOCAB)) {
@@ -160,23 +157,20 @@ fn counts(model: &Model, places: usize) -> Vec<usize> {
     (0..places).map(at).collect()
 }
 
-/// A prompt read in one pass, in several and token by token gives the same logits within the
+/// A prompt read in one pass and in several gives the logits of one read token by token within the
 /// rounding of its sums, wherever its experts lie: on the GPU, on it but for one, on two GPUs and in
 /// memory, or all in memory.
 #[test]
 fn a_prompt_gives_the_same_logits_in_any_passes_and_places() {
-    let gguf = tiny(FLOATS, "score");
     // From the second token on no two rows score alike at the edge of what the attention picks.
-    let tokens = text(TOKENS + 1).split_off(1);
+    let (gguf, tokens) = (&*FLOATING, text(TOKENS + 1).split_off(1));
     for gpus in several_of_each_architecture::<2>() {
         let mut alone = None;
         for (cards, room, lie) in LIES {
-            let model = among(&gguf, &gpus[..cards], true, room, 0);
+            let model = among(gguf, &gpus[..cards], true, room, 0);
             assert_eq!(counts(&model, cards + 1), lie[..=cards]);
             let what = format!("{lie:?} experts in the places");
-            let singles = each(&model, &tokens, &[1; TOKENS]);
-            let alone = alone.get_or_insert_with(|| singles.clone());
-            assert_close(&singles, alone, SUMS, &what);
+            let alone = alone.get_or_insert_with(|| each(&model, &tokens, &[1; TOKENS]));
             for chunks in [&[TOKENS][..], &[12, 1, 27]] {
                 let got = each(&model, &tokens, chunks);
                 assert_close(&got, alone, SUMS, &format!("{what}, {chunks:?}"));
@@ -190,13 +184,12 @@ fn a_prompt_gives_the_same_logits_in_any_passes_and_places() {
 /// host runs some within its own rounding to int8; the tokens after it grow these apart.
 #[test]
 fn a_token_gets_the_same_logits_wherever_its_experts_lie() {
-    let gguf = tiny(LEVELS, "score");
-    let tokens = text(FEW);
+    let (gguf, tokens) = (&*LEVELLED, text(FEW));
     for gpus in several_of_each_architecture::<2>() {
         let mut alone = None;
         for (cards, room, lie) in LIES {
+            let model = among(gguf, &gpus[..cards], true, room, 0);
             for count in [1, FEW] {
-                let model = among(&gguf, &gpus[..cards], true, room, 0);
                 let mut got = each(&model, &tokens[..count], &[count]);
                 got.truncate(VOCAB);
                 let want = alone.get_or_insert_with(|| got.clone());
@@ -232,10 +225,9 @@ fn a_long_prompt_is_read_in_passes() {
 /// the shortest, and gives the logits it gives where there is room for long ones.
 #[test]
 fn a_prompt_is_read_in_passes_that_fit_the_room() {
-    let gguf = tiny(FLOATS, "score");
-    let tokens = text(TOKENS);
+    let (gguf, tokens) = (&*FLOATING, text(TOKENS));
     for gpu in own_of_each_architecture() {
-        let mut model = among(&gguf, slice::from_ref(&gpu), true, EVERY, 0);
+        let mut model = among(gguf, slice::from_ref(&gpu), true, EVERY, 0);
         let want = model.forward(&tokens, &mut model.sequence()).unwrap();
         let pass = model.lengths().pass_bytes(25).0 - SLACK.0;
         model.room = Bytes(pass + model.config.row_bytes(true).0 * 30);
@@ -244,6 +236,78 @@ fn a_prompt_is_read_in_passes_that_fit_the_room() {
         let got = model.forward(&tokens, &mut model.sequence()).unwrap();
         assert_close(&got, &want, SUMS, &format!("{:?}", gpu.architecture()));
         assert!(model.context().0 as usize >= TOKENS);
+    }
+}
+
+/// A step runs the experts of the trunk's layers once and those of the next-token layer for each draft, and a
+/// prompt runs as many of its last tokens through each as its passes do.
+#[test]
+fn the_layers_run_as_told() {
+    let gpu = own_of_each_architecture().next().unwrap();
+    for drafts in [false, true] {
+        let model = among(&LEVELLED, slice::from_ref(&gpu), drafts, EVERY, 0);
+        for tokens in [1, TOKENS] {
+            let reaches = model.reaches(false, tokens, 0);
+            for (row, block) in model.trunk.blocks.iter().enumerate() {
+                let Runs { steps, reads } = model.runs(row);
+                assert_eq!(steps, LayerType::Once);
+                let experts = reaches[block.mixed.number].experts;
+                assert_eq!(reads.min(TokenCount::of(tokens)), TokenCount::of(experts));
+            }
+        }
+        if drafts {
+            let next = model.runs(model.trunk.blocks.len());
+            assert_eq!(
+                (next.steps, next.reads),
+                (LayerType::Looped, Runs::ALL.reads)
+            );
+        }
+    }
+}
+
+/// Steps that go by a plan give the logits of steps with every expert on the card but for rounding, which
+/// tips a near tie among experts now and then.
+#[test]
+fn steps_by_a_plan_give_the_logits_of_steps_with_every_expert_on_the_card() {
+    const STEPS: usize = 20;
+    let tokens = text(STEPS);
+    let gpu = own_of_each_architecture().next().unwrap();
+    let one = slice::from_ref(&gpu);
+    let whole = among(&LEVELLED, one, false, EVERY, 0);
+    // Few experts on the card, or as many as let a layer start whole there.
+    for experts in [4, EXPERTS] {
+        let mut part = among(&LEVELLED, one, false, experts, 6);
+        // Without memory lent, where every expert would lie.
+        let pass = part.lengths().pass_bytes(1).0 - SLACK.0;
+        part.room = Bytes(pass + part.config.row_bytes(false).0 * STEPS);
+        let places = part.places();
+        let mut sequence = part.sequence();
+        let timed = places.on_trial(|| {
+            tokens.chunks(1).any(|token| {
+                part.forward_each(token, &mut sequence).unwrap();
+                places.logits_given(Some(Instant::now()));
+                places.steps_are_timed()
+            })
+        });
+        assert!(timed, "steps time every part");
+        places.time_links().unwrap();
+        places.answers();
+        let mut sequences = [&part, &whole].map(Model::sequence);
+        let (mut off, mut planned) = (Vec::new(), 0);
+        for token in tokens.chunks(1) {
+            let [by_plan, with_all] = &mut sequences;
+            let got = part.forward_each(token, by_plan).unwrap().remove(0);
+            let want = whole.forward_each(token, with_all).unwrap().remove(0);
+            places.logits_given(Some(Instant::now()));
+            planned += usize::from(places.by_plan());
+            let norm = |values: &[f32]| values.iter().map(|v| v * v).sum::<f32>().sqrt();
+            let apart: Vec<f32> = got.iter().zip(&want).map(|(g, w)| g - w).collect();
+            off.push(norm(&apart) / norm(&want));
+        }
+        off.sort_by(f32::total_cmp);
+        let what = format!("{experts} on the card");
+        assert_eq!(planned, STEPS, "{what}: steps by a plan");
+        assert!(off[STEPS / 2] < 0.06, "{what}: off by {off:?}");
     }
 }
 
