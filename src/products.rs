@@ -5,9 +5,10 @@
 mod tests;
 
 use crate::gpu::{
-    Access, Buffer, DeviceRepr, Gpu, GpuError, GpuMatrix, Queue, Slice, Tokens, int8_row_bytes,
+    Access, Beside, Buffer, DeviceRepr, Gpu, GpuError, GpuMatrix, Queue, Slice, Tokens,
+    int8_row_bytes,
 };
-use crate::weights::Weights;
+use crate::weights::{LowRank, Weights};
 use half::f16;
 
 /// [`Written`] as a kernel takes it: the values' address, and whether they are f16.
@@ -146,6 +147,12 @@ pub(crate) fn of_each<const N: usize>(
         _ => x,
     };
     let each = matrices.map(|matrix| matrix.change_on(gpu));
+    // What the changes add needs only the tokens, so a capture runs it beside the larger products.
+    let mut changes = Vec::with_capacity(N);
+    for (_, change) in &each {
+        let beside = |change: &LowRank| gpu.fork(|| change.products_on_gpu(gpu, x));
+        changes.push(change.map(beside).transpose()?);
+    }
     let mut outs = Vec::with_capacity(N);
     let on: Option<Vec<&GpuMatrix>> = each.iter().map(|(w, _)| w.matrix_on(gpu)).collect();
     let together = (rounded.as_ref().zip(on)).filter(|(_, on)| gpu.multiplies_one_row(on, tokens));
@@ -161,10 +168,18 @@ pub(crate) fn of_each<const N: usize>(
             outs.push(matrix.apply_on_gpu(gpu, x)?);
         }
     }
-    for ((_, change), out) in each.iter().zip(&mut outs) {
-        if let Some(change) = change {
-            change.add_on_gpu(gpu, x, out)?;
+    let mut products = Vec::with_capacity(N);
+    for change in changes {
+        products.push(change.map(Beside::join).transpose()?);
+    }
+    let mut adds = Vec::with_capacity(N);
+    for (((_, change), products), out) in each.iter().zip(&products).zip(&mut outs) {
+        if let Some((change, products)) = change.zip(products.as_ref()) {
+            adds.push(gpu.fork(|| change.add_on_gpu(gpu, products, out))?);
         }
+    }
+    for add in adds {
+        add.join()?;
     }
     let outs = outs.try_into();
     Ok(outs.unwrap_or_else(|_| unreachable!("an output for each matrix")))

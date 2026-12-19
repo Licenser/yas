@@ -10,6 +10,7 @@ mod tests;
 use crate::gguf::Gguf;
 use crate::gpu::{Buffer, Gpu, GpuError, GpuMatrix, Tokens};
 use crate::matrix::{Matrix, Resident};
+use crate::products;
 use std::ptr;
 
 pub use low_rank::LowRank;
@@ -231,9 +232,8 @@ impl<'a> Weights<'a> {
         let x = x.into();
         let tokens = x.len() / self.cols();
         assert_eq!(x.len(), tokens * self.cols(), "whole tokens");
-        if let (weights, Some(change)) = self.change_on(gpu) {
-            let mut out = weights.apply_on_gpu(gpu, x)?;
-            change.add_on_gpu(gpu, x, &mut out)?;
+        if self.change_on(gpu).1.is_some() {
+            let [out] = products::of_each(gpu, [self], x)?;
             return Ok(out);
         }
         match self {

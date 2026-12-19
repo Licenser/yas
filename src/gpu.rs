@@ -20,6 +20,7 @@ mod values;
 use alone::Alone;
 #[cfg(feature = "cuda")]
 pub use cuda::Capability;
+pub(crate) use graph::Beside;
 pub use graph::Graph;
 pub use handles::{Access, LaunchConfig, Queue, Slice, View, ViewMut};
 pub(crate) use handles::{Arg, Event, Function, Launch, on_api};

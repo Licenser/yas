@@ -1,7 +1,7 @@
 //! A low-rank change to a matrix of weights, which adds to the matrix's products.
 
 use crate::gguf::GgmlType;
-use crate::gpu::{Function, Gpu, GpuError, Slice, Tokens};
+use crate::gpu::{Buffer, Function, Gpu, GpuError, Slice, Tokens};
 use crate::matrix::{Matrix, Region};
 use crate::rows;
 use crate::weights::Weights;
@@ -92,21 +92,29 @@ impl<'a> LowRank<'a> {
         }
     }
 
-    /// [`LowRank::add_to`] on `gpu`, which holds it.
+    /// What it changes the matrix's products of the tokens of `x` by, on `gpu`, which holds it.
     ///
     /// # Panics
     ///
     /// When it is not on `gpu`, or `x` is in f16 alone.
+    pub(crate) fn products_on_gpu(&self, gpu: &Gpu, x: Tokens) -> Result<Buffer<f32>, GpuError> {
+        let x = x.floats().expect("tokens in f32 for a change");
+        let low = self.down.apply_on_gpu(gpu, x)?;
+        self.up.apply_on_gpu(gpu, &low)
+    }
+
+    /// Adds `products`, of [`LowRank::products_on_gpu`], to the matrix's own in `out`.
+    ///
+    /// # Panics
+    ///
+    /// When it is not on a GPU.
     pub(crate) fn add_on_gpu(
         &self,
         gpu: &Gpu,
-        x: Tokens,
+        products: &Slice<f32>,
         out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
-        let x = x.floats().expect("tokens in f32 for a change");
-        let low = self.down.apply_on_gpu(gpu, x)?;
-        let change = self.up.apply_on_gpu(gpu, &low)?;
         let add = self.add.as_ref().expect("a change on the GPU");
-        rows::add(gpu, add, out, &change)
+        rows::add(gpu, add, out, products)
     }
 }
