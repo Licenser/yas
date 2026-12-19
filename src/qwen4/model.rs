@@ -464,19 +464,22 @@ impl<'a> Model<'a> {
     /// the tensors of `parts`, each beside how many it has, joined on `gpu`.
     fn joined(
         tensors: &Tensors<'a>,
-        whole: String,
+        whole: &str,
         parts: &[(String, usize); 2],
         cols: usize,
         gpu: &'a Gpu,
     ) -> Result<Weights<'a>, LoadError> {
-        let stored = tensors.first(&[whole, parts[0].0.clone()])?;
-        if stored != parts[0].0 {
-            let rows = parts.iter().map(|(_, rows)| rows).sum();
-            return Ok(tensors.weights(&stored, cols, rows)?);
-        }
-        let mut matrix = tensors.joined(cols, parts, |matrix| gpu.matrix(matrix))??;
-        matrix.split_columns();
-        Ok(Weights::Gpu(gpu, matrix))
+        let [(first, above), (second, below)] = parts;
+        let rows = above + below;
+        let weights = if tensors.first(&[whole.to_owned(), first.clone()])? == whole {
+            Weights::Mapped(tensors.matrix(whole, cols, rows)?)
+        } else {
+            let mut matrix = tensors.joined(cols, parts, |matrix| gpu.matrix(matrix))??;
+            matrix.split_columns();
+            Weights::Gpu(gpu, matrix)
+        };
+        let held = [(whole, 0..rows), (first, 0..*above), (second, *above..rows)];
+        Ok(tensors.changed(weights, &held)?)
     }
 
     /// The weights of a hyper-connection's read, `part` naming them; with an injection where the
@@ -497,7 +500,7 @@ impl<'a> Model<'a> {
             || tensors.alike([&down, &own])
         {
             let parts = [(down, rank), (own, config.hyper.copies)];
-            (Self::joined(tensors, whole, &parts, width, gpu)?, None)
+            (Self::joined(tensors, &whole, &parts, width, gpu)?, None)
         } else {
             let own = tensors.weights(&own, width, config.hyper.copies)?;
             (tensors.weights(&down, width, rank)?, Some(own))
@@ -613,7 +616,7 @@ impl<'a> Model<'a> {
         let sizes = config.delta;
         let up = |values: Vec<f32>| gpu.upload(&values);
         let (dim, heads) = (config.dim, sizes.value_heads);
-        let joined = |whole, parts| Self::joined(tensors, name(whole), parts, dim, gpu);
+        let joined = |whole, parts| Self::joined(tensors, &name(whole), parts, dim, gpu);
         let both = "attn_qkv_gate.weight";
         let parts = [
             (name("attn_qkv.weight"), sizes.channels()),

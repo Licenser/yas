@@ -262,9 +262,9 @@ impl<'a> Loader<'a> {
         let copies = self.config.hyper.copies;
         let mixes = (2 + copies) * copies;
         let scale = self.tensors.floats(&name("scale"), &[3])?;
+        let project = (self.tensors).matrix(&name("fn"), copies * self.config.dim, mixes)?;
         Ok(HyperConnection::new(
-            self.tensors
-                .weights(&name("fn"), copies * self.config.dim, mixes)?,
+            Weights::Mapped(project),
             self.tensors.floats(&name("base"), &[mixes])?,
             [scale[0], scale[1], scale[2]],
             &self.config.hyper,

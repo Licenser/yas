@@ -6,8 +6,10 @@ mod tests;
 
 use crate::gguf::{GgmlType, Gguf, TensorRef};
 use crate::gpu::Bytes;
+use crate::lora::{Change, LoraError, Loras};
 use crate::matrix::{Matrix, MatrixError, Table};
 use crate::weights::Weights;
+use std::ops::Range;
 
 /// Why a tensor is not what a model's settings say.
 #[derive(Debug, thiserror::Error)]
@@ -41,6 +43,8 @@ pub enum TensorError {
         rows: usize,
         reach: usize,
     },
+    #[error(transparent)]
+    Lora(#[from] LoraError),
 }
 
 /// Finds a model's tensors by name.
@@ -51,6 +55,8 @@ pub struct Tensors<'a> {
     lookup: Box<Lookup<'a>>,
     /// The files that are told which of their bytes are copied.
     files: Option<&'a Gguf>,
+    /// The LoRAs the matrices take on.
+    loras: Option<&'a Loras>,
 }
 
 impl<'a> Tensors<'a> {
@@ -68,7 +74,26 @@ impl<'a> Tensors<'a> {
         Self {
             lookup,
             files: None,
+            loras: None,
         }
+    }
+
+    /// The tensors, whose matrices take on the changes of `loras` where a model multiplies with them.
+    #[must_use]
+    pub fn with_loras(self, loras: Option<&'a Loras>) -> Self {
+        Self { loras, ..self }
+    }
+
+    /// Checks, once every tensor is read, that the model took on every change of the LoRAs to them.
+    ///
+    /// # Errors
+    ///
+    /// [`TensorError::Lora`] naming a tensor whose change it did not take on.
+    pub fn check_loras(&self) -> Result<(), TensorError> {
+        if let Some(loras) = self.loras {
+            loras.check(|name| self.has(name))?;
+        }
+        Ok(())
     }
 
     /// Whether the model has tensor `name`.
@@ -88,6 +113,9 @@ impl<'a> Tensors<'a> {
     }
 
     fn get(&self, name: &str) -> Result<TensorRef<'a>, TensorError> {
+        if let Some(loras) = self.loras {
+            loras.note_read(name);
+        }
         (self.lookup)(name).ok_or_else(|| TensorError::Missing(vec![name.to_owned()]))
     }
 
@@ -163,7 +191,30 @@ impl<'a> Tensors<'a> {
         cols: usize,
         rows: usize,
     ) -> Result<Weights<'a>, TensorError> {
-        Ok(Weights::Mapped(self.matrix(name, cols, rows)?))
+        let matrix = Weights::Mapped(self.matrix(name, cols, rows)?);
+        self.changed(matrix, &[(name, 0..rows)])
+    }
+
+    /// `weights` with the changes of the LoRAs to the tensors of `parts`, each beside the rows of the
+    /// matrix that it holds.
+    pub(crate) fn changed(
+        &self,
+        weights: Weights<'a>,
+        parts: &[(&str, Range<usize>)],
+    ) -> Result<Weights<'a>, TensorError> {
+        let Some(loras) = self.loras else {
+            return Ok(weights);
+        };
+        let mut changes = Vec::new();
+        for (name, held) in parts {
+            let change = loras.changes(name, [weights.cols(), held.len(), 1])?;
+            let change = change.into_iter().flatten();
+            changes.extend(change.map(|change| change.among(held.start, weights.rows())));
+        }
+        Ok(match changes.into_iter().reduce(Change::and) {
+            Some(change) => weights.changed(change.low_rank(parts[0].0)?),
+            None => weights,
+        })
     }
 
     /// Whether the two tensors of `names` hold values of the same type.
@@ -228,7 +279,16 @@ impl<'a> Tensors<'a> {
         count: usize,
     ) -> Result<Vec<Weights<'a>>, TensorError> {
         let matrices = self.stack(name, cols, rows, count)?;
-        Ok(matrices.into_iter().map(Weights::Mapped).collect())
+        let weights = matrices.into_iter().map(Weights::Mapped);
+        let changes = self
+            .loras
+            .map(|loras| loras.changes(name, [cols, rows, count]));
+        let Some(changes) = changes.transpose()?.flatten() else {
+            return Ok(weights.collect());
+        };
+        let each = weights.zip(changes);
+        each.map(|(weights, change)| Ok(weights.changed(change.low_rank(name)?)))
+            .collect()
     }
 
     /// Tensor `name`'s values decoded to f32, innermost dimension first.

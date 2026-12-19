@@ -1,8 +1,14 @@
 use super::{TensorError, Tensors};
 use crate::gguf::fixture::{model, spec};
-use crate::gguf::{GgmlType, Shape, TensorRef};
+use crate::gguf::{GgmlType, Gguf, Shape, TensorRef};
 use crate::gpu::Bytes;
+use crate::lora::Loras;
+use crate::lora::fixture::{Pair, settings, source, stored};
+use crate::matrix::{Matrix, Resident};
+use crate::weights::{Weights, read_in};
+use proptest::collection::vec;
 use proptest::prelude::*;
+use std::iter;
 
 /// The tensors that are all the f32 tensor `bytes` of `shape`.
 fn one<'a>(shape: &'a Shape, bytes: &'a [u8]) -> Tensors<'a> {
@@ -108,4 +114,110 @@ fn joined_tensors_leave_the_files() {
     let joined = Tensors::new(&gguf).joined(3, &parts, |matrix| matrix.bytes().len());
     assert_eq!(joined.unwrap(), 4 * 3 * 6);
     assert_eq!(gguf.read_in_place(), Bytes(4 * 3));
+}
+
+/// Small integers, `count` of them.
+fn integers(count: usize) -> impl Strategy<Value = Vec<f32>> {
+    vec((-3_i8..=3).prop_map(f32::from), count)
+}
+
+proptest! {
+    /// A matrix that holds the rows of two tensors takes on the changes to either and to the whole,
+    /// each in the rows it is to.
+    #[test]
+    fn a_joined_matrix_changes_with_its_parts(
+        (cols, above, below, base, x, pairs) in [1_usize..5, 1..5, 1..5]
+            .prop_flat_map(|[cols, above, below]| {
+                let pair = |name: &'static str, rows: usize| {
+                    let pair = (integers(cols), integers(rows)).prop_map(move |(down, up)| Pair {
+                        name: name.to_owned(),
+                        dims: [vec![cols, 1], vec![1, rows]],
+                        values: [down, up],
+                    });
+                    prop::option::of(pair)
+                };
+                let rows = above + below;
+                let pairs = (pair("whole", rows), pair("a", above), pair("b", below));
+                (Just(cols), Just(above), Just(below), integers(cols * rows), integers(cols), pairs)
+            }),
+    ) {
+        let rows = above + below;
+        let dot = |row: &[f32]| row.iter().zip(&x).map(|(w, x)| w * x).sum::<f32>();
+        let mut want: Vec<f32> = base.chunks_exact(cols).map(dot).collect();
+        let changed = [(pairs.0, 0), (pairs.1, 0), (pairs.2, above)];
+        let changed = changed.into_iter().filter_map(|(pair, first)| Some((pair?, first)));
+        let changed: Vec<(Pair, usize)> = changed.collect();
+        for (pair, first) in &changed {
+            let low = dot(&pair.values[0]);
+            for (want, up) in want[*first..].iter_mut().zip(&pair.values[1]) {
+                *want += up * low;
+            }
+        }
+        let specs: Vec<_> = changed.iter().flat_map(|(pair, _)| pair.specs(GgmlType::F32)).collect();
+        let loras = Loras::open(&[source(&settings("tiny", None), &specs, 1.0)], "tiny").unwrap();
+        let tensors = Tensors::found_by(Box::new(|_| None)).with_loras(Some(&loras));
+        let bytes = stored(GgmlType::F32, &base);
+        let matrix = Matrix::new(GgmlType::F32, &[cols as u64, rows as u64], &bytes).unwrap();
+        let parts = [("whole", 0..rows), ("a", 0..above), ("b", above..rows)];
+        let weights = Weights::Host(Resident::copy(matrix));
+        let weights = tensors.changed(weights, &parts).unwrap();
+        prop_assert_eq!(matches!(weights, Weights::Changed(_)), !changed.is_empty());
+        let mut got = vec![f32::NAN; rows];
+        weights.apply(&x, &mut got);
+        prop_assert_eq!(got, want);
+        tensors.check_loras().unwrap();
+    }
+}
+
+/// The products of a token of ones with `weights`, read into memory from `gguf`.
+fn products<'a>(gguf: &'a Gguf, mut weights: Weights<'a>) -> Vec<f32> {
+    read_in(gguf, iter::once(weights.place_change(None).unwrap())).unwrap();
+    let mut out = vec![f32::NAN; weights.rows()];
+    weights.apply(&vec![1.0; weights.cols()], &mut out);
+    out
+}
+
+/// Matrices a model multiplies with take on a LoRA's change, stacked ones too; a tensor read as
+/// anything else is named as one that cannot.
+#[test]
+fn only_matrices_to_multiply_with_take_on_changes() {
+    let gguf = model(&[], &[spec("m", GgmlType::F32, &[2, 4], vec![0; 32])]);
+    let pair = Pair {
+        name: "m".to_owned(),
+        dims: [vec![2, 1], vec![1, 4]],
+        values: [vec![1.0, 2.0], vec![1.0, 2.0, 3.0, 4.0]],
+    };
+    let source = source(&settings("tiny", None), &pair.specs(GgmlType::F32), 1.0);
+    let with_loras = |read: &dyn Fn(&Tensors)| {
+        let loras = Loras::open(std::slice::from_ref(&source), "tiny").unwrap();
+        let tensors = Tensors::new(&gguf).with_loras(Some(&loras));
+        read(&tensors);
+        tensors.check_loras().map_err(|error| error.to_string())
+    };
+    with_loras(&|tensors| {
+        let weights = tensors.weights("m", 2, 4).unwrap();
+        assert_eq!(products(&gguf, weights), [3.0, 6.0, 9.0, 12.0]);
+    })
+    .unwrap();
+    with_loras(&|tensors| {
+        let stacked = tensors.stacked_weights("m", 2, 2, 2).unwrap();
+        let products: Vec<_> = (stacked.into_iter())
+            .map(|weights| products(&gguf, weights))
+            .collect();
+        assert_eq!(products, [[3.0, 6.0], [9.0, 12.0]]);
+    })
+    .unwrap();
+    let others: [&dyn Fn(&Tensors); 4] = [
+        &|tensors| assert_eq!(tensors.matrix("m", 2, 4).unwrap().rows(), 4),
+        &|tensors| assert_eq!(tensors.stack("m", 2, 2, 2).unwrap().len(), 2),
+        &|tensors| assert_eq!(tensors.floats("m", &[2, 4]).unwrap().len(), 8),
+        &|tensors| assert_eq!(tensors.table("m", 2, 4).unwrap().rows(), 4),
+    ];
+    for read in others {
+        let error = with_loras(read).unwrap_err();
+        assert!(
+            error.contains("changes m, which yas cannot change"),
+            "{error}"
+        );
+    }
 }

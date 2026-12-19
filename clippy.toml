@@ -1,1 +1,1 @@
-doc-valid-idents = ["OpenAI", "OpenCL", ".."]
+doc-valid-idents = ["OpenAI", "OpenCL", "LoRA", "LoRAs", ".."]
