@@ -114,11 +114,12 @@ impl Config {
     /// [`ConfigError`] when a setting is missing, malformed or outside what the engine runs.
     pub fn from_metadata(metadata: &Metadata) -> Result<Self, ConfigError> {
         let read = &Settings::new(metadata, ARCHITECTURE, &[]);
-        let mixers = mixers(read)?;
+        let count = read.size("block_count")?;
         let next = read.optional("nextn_predict_layers", Settings::size)?;
         let next = next.unwrap_or(0);
-        let trunk = mixers.len().saturating_sub(next);
+        let trunk = count.saturating_sub(next);
         read.check("block_count", trunk > 0, "must leave a layer")?;
+        let mixers = mixers(read, count, trunk)?;
         let dim = read.size("embedding_length")?;
         let hyper = HyperSizes {
             copies: read.size("hyper_connection.count")?,
@@ -295,16 +296,23 @@ fn ple(read: &Settings, dim: usize, trunk: usize) -> Result<PleSizes, ConfigErro
     Ok(sizes)
 }
 
-/// The mixer of each layer, the next-token layers' last.
-fn mixers(read: &Settings) -> Result<Vec<Mixer>, ConfigError> {
-    let count = read.size("block_count")?;
-    let mut recurrent = read.bools("attention.recurrent_layers")?;
-    read.check(
-        "attention.recurrent_layers",
-        recurrent.len() >= count,
-        "must cover every layer",
-    )?;
-    recurrent.truncate(count);
+/// The mixer of each of `count` layers, of which those after the `trunk` predict next tokens: as
+/// the file lists them, or attention in those and in every so many layers of the trunk.
+fn mixers(read: &Settings, count: usize, trunk: usize) -> Result<Vec<Mixer>, ConfigError> {
+    let [list, interval] = ["attention.recurrent_layers", "full_attention_interval"];
+    let recurrent = if let Some(mut listed) = read.optional(list, Settings::bools)? {
+        read.check(list, listed.len() >= count, "must cover every layer")?;
+        listed.truncate(count);
+        listed
+    } else if let Some(every) = read.optional(interval, Settings::size)? {
+        read.check(interval, every > 0, "must be positive")?;
+        (1..=count)
+            .map(|nth| nth <= trunk && !nth.is_multiple_of(every))
+            .collect()
+    } else {
+        let keys = [list, interval].map(|name| read.key(name)).to_vec();
+        return Err(ConfigError::Missing { keys });
+    };
     let mixer = |recurrent| {
         if recurrent {
             Mixer::Delta

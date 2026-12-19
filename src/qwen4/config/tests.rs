@@ -156,6 +156,31 @@ fn the_next_token_layer_is_the_one_after_the_trunk() {
     }
 }
 
+/// A file that gives only how often a layer attends reads as one that lists the layers: every such
+/// layer of the trunk attends, and so do the next-token layers.
+#[test]
+fn an_interval_gives_the_layers_that_attend() {
+    let every = |interval| {
+        [
+            ("attention.recurrent_layers", None),
+            ("full_attention_interval", interval),
+        ]
+    };
+    let read = |changes: &[(&str, Option<Value>)]| Config::from_metadata(&qwen4(changes));
+    let fourth = read(&every(Some(Value::U32(4)))).unwrap();
+    assert_eq!(fourth, read(&[]).unwrap());
+    match read(&every(Some(Value::U32(0)))) {
+        Err(ConfigError::Invalid { key, .. }) => {
+            assert_eq!(key, "qwen4exp.full_attention_interval");
+        }
+        other => panic!("{other:?}"),
+    }
+    match read(&every(None)) {
+        Err(ConfigError::Missing { keys }) => assert_eq!(keys.len(), 2, "either setting will do"),
+        other => panic!("{other:?}"),
+    }
+}
+
 #[test]
 fn shapes_the_engine_does_not_run_are_named() {
     let refused =

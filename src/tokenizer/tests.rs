@@ -68,12 +68,14 @@ fn a_vocabulary_without_a_bos_has_none() {
     assert_eq!(tokenizer.unwrap().bos(), None);
 }
 
-/// The fixture vocabulary under Qwen4's pre-tokenizer.
-fn qwen4() -> Tokenizer {
-    Tokenizer::from_metadata(&metadata(|m| {
-        set(m, "tokenizer.ggml.pre", Value::String("qwen4".into()));
-    }))
-    .unwrap()
+/// The fixture vocabulary under Qwen's pre-tokenizer, by each of its names.
+fn qwen() -> [Tokenizer; 2] {
+    ["qwen35", "qwen4"].map(|name| {
+        Tokenizer::from_metadata(&metadata(|m| {
+            set(m, "tokenizer.ggml.pre", Value::String(name.into()));
+        }))
+        .unwrap()
+    })
 }
 
 /// The text of each of `text`'s tokens under `tokenizer`.
@@ -83,27 +85,28 @@ fn pieces(tokenizer: &Tokenizer, text: &str) -> Vec<String> {
     tokens.iter().map(|&t| decoder.push(t).unwrap()).collect()
 }
 
-/// Qwen4 splits each digit apart, where DeepSeek-V4.1 keeps runs of up to three; the fixture's
+/// Qwen splits each digit apart, where DeepSeek-V4.1 keeps runs of up to three; the fixture's
 /// merges join digits across that split.
 #[test]
-fn qwen4_splits_every_digit_apart() {
+fn qwen_splits_every_digit_apart() {
     let text = "1234567 and 3.14159, 99999";
     let digits = |piece: &String| piece.chars().filter(char::is_ascii_digit).count();
-    assert!(pieces(&qwen4(), text).iter().all(|p| digits(p) <= 1));
+    for qwen in qwen() {
+        assert!(pieces(&qwen, text).iter().all(|p| digits(p) <= 1));
+    }
     assert!(pieces(&TOKENIZER, text).iter().any(|p| digits(p) > 1));
 }
 
-/// Qwen4 keeps a run of letters of any script whole, where DeepSeek-V4.1 splits Han and kana
+/// Qwen keeps a run of letters of any script whole, where DeepSeek-V4.1 splits Han and kana
 /// from the rest.
 #[test]
-fn qwen4_keeps_a_run_of_letters_of_any_script_whole() {
+fn qwen_keeps_a_run_of_letters_of_any_script_whole() {
     let text = "abc中文def";
-    assert_eq!(pieces(&qwen4(), text).concat(), text);
-    assert!(
-        pieces(&qwen4(), text)
-            .iter()
-            .any(|p| p.contains('c') && p.contains('中'))
-    );
+    for qwen in qwen() {
+        let pieces = pieces(&qwen, text);
+        assert_eq!(pieces.concat(), text);
+        assert!(pieces.iter().any(|p| p.contains('c') && p.contains('中')));
+    }
     assert!(
         !pieces(&TOKENIZER, text)
             .iter()

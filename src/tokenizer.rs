@@ -18,8 +18,9 @@ const JOYAI_LLM: [&str; 3] = [
     r##"[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"##,
 ];
 
-/// The split Qwen4's `tokenizer.json` makes before BPE, which GGUF names `qwen4`.
-const QWEN4: [&str; 1] = [
+/// The split Qwen3.5's and Qwen4's `tokenizer.json` make before BPE, which GGUF names `qwen35` and
+/// `qwen4`.
+const QWEN: [&str; 1] = [
     r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
 ];
 
@@ -88,7 +89,7 @@ impl Tokenizer {
         }
         let splits: &[&str] = match metadata.str("tokenizer.ggml.pre")? {
             "joyai-llm" => &JOYAI_LLM,
-            "qwen4" => &QWEN4,
+            "qwen35" | "qwen4" => &QWEN,
             other => return Err(TokenizerError::PreTokenizer(other.to_owned())),
         };
         let tokens = strings(metadata, "tokenizer.ggml.tokens")?;
