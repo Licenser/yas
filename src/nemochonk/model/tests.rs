@@ -1,0 +1,236 @@
+use super::{FEW, Model, Sequence};
+use crate::fixture::assert_close;
+use crate::gpu::{Bytes, own_of_each_architecture, several_of_each_architecture};
+use crate::nemochonk::fixture::{EXPERTS, FLOATS, LEVELS, VOCAB, among, tiny};
+use crate::pass::length::SLACK;
+use crate::tokens::{Position, TokenId};
+use std::slice;
+
+/// Tokens of most tests: enough for the attention layer to pick among their rows.
+const TOKENS: usize = 40;
+
+/// How many routed experts the made model has.
+const EVERY: usize = 2 * EXPERTS;
+
+/// How far logits lie apart whose sums ran in another order, relative to the larger of 1 and their
+/// size.
+const SUMS: f32 = 2e-3;
+
+/// `n` tokens of a made-up text.
+fn text(n: usize) -> Vec<TokenId> {
+    let token = |i: usize| (i * i * 31 + i * 17 + i / 7) % VOCAB;
+    (0..n)
+        .map(|i| TokenId(u32::try_from(token(i)).unwrap()))
+        .collect()
+}
+
+/// The logits after each of `tokens` that `sequence` reads in `chunks`.
+fn read(model: &Model, sequence: &mut Sequence, tokens: &[TokenId], chunks: &[usize]) -> Vec<f32> {
+    let (mut logits, mut rest) = (Vec::new(), tokens);
+    for &chunk in chunks {
+        let (pass, after) = rest.split_at(chunk);
+        let rows = model.forward_each(pass, sequence).unwrap();
+        logits.extend(rows.into_iter().flatten());
+        rest = after;
+    }
+    assert!(rest.is_empty(), "chunks of all the tokens");
+    logits
+}
+
+/// [`read`] by a new sequence.
+fn each(model: &Model, tokens: &[TokenId], chunks: &[usize]) -> Vec<f32> {
+    read(model, &mut model.sequence(), tokens, chunks)
+}
+
+fn bits(logits: &[f32]) -> Vec<u32> {
+    logits.iter().map(|v| v.to_bits()).collect()
+}
+
+/// Runs `check` with the model of [`LEVELS`] whole on a GPU of each architecture.
+fn on_each(check: impl Fn(&Model)) {
+    let gguf = tiny(LEVELS, "logit");
+    for gpu in own_of_each_architecture() {
+        check(&among(&gguf, slice::from_ref(&gpu), EVERY, 0));
+    }
+}
+
+/// The logits are those that llama.cpp (f863e43, on the CPU) gives for the same file, where its routers'
+/// bias goes to the scores and where it goes to the logits: after one token, after as many as the
+/// attention reads whole, and after some that pick among their rows.
+#[test]
+fn the_logits_are_those_of_llama_cpp() {
+    const AFTER: [usize; 3] = [0, 14, 39];
+    let stored = include_bytes!("../testdata/logits.f32");
+    let stored: Vec<f32> = (stored.as_chunks().0.iter())
+        .map(|bytes| f32::from_le_bytes(*bytes))
+        .collect();
+    let tokens = text(TOKENS);
+    for (space, want) in ["score", "logit"]
+        .into_iter()
+        .zip(stored.chunks(AFTER.len() * VOCAB))
+    {
+        let gguf = tiny(FLOATS, space);
+        for gpu in own_of_each_architecture() {
+            let model = among(&gguf, slice::from_ref(&gpu), EVERY, 0);
+            let got = each(&model, &tokens, &[TOKENS]);
+            for (&at, want) in AFTER.iter().zip(want.chunks(VOCAB)) {
+                let what = format!("{space}, token {at}");
+                assert_close(&got[at * VOCAB..][..VOCAB], want, SUMS, &what);
+            }
+        }
+    }
+}
+
+/// However few tokens a pass takes, each of them gets the logits it gets alone, bit for bit, also
+/// where a sequence grows past its first room for rows; and a pass captured into graphs gives
+/// those of its work queued directly.
+#[test]
+fn a_few_tokens_at_once_get_the_logits_each_gets_alone() {
+    on_each(|model| {
+        let tokens = text(TOKENS);
+        let alone = each(model, &tokens, &[1; TOKENS]);
+        let together = each(model, &tokens, &[3, 5, 2, 7, 8, 6, 8, 1]);
+        assert!(bits(&together) == bits(&alone), "together");
+        model.gpu.set_captures(false);
+        let queued = each(model, &tokens, &[1, 3, 8, 8, 8, 8, 4]);
+        assert!(bits(&queued) == bits(&alone), "without graphs");
+        model.gpu.set_captures(true);
+        // Rows past the first 1,024, which the two readings grow to at different tokens.
+        let tokens = text(1036);
+        let mut singles = [1; 17];
+        singles[0] = 1020;
+        let [alone, together] =
+            [&singles[..], &[1020, 8, 8]].map(|chunks| bits(&each(model, &tokens, chunks)));
+        assert!(alone == together, "growing");
+    });
+}
+
+/// Ways for the experts to lie: on how many GPUs, with room for how many on each, and the count in
+/// each place, those in memory last.
+const LIES: [(usize, usize, [usize; 3]); 4] = [
+    (1, EVERY, [EVERY, 0, 0]),
+    (1, EVERY - 1, [EVERY - 1, 1, 0]),
+    (2, EVERY / 4, [EVERY / 4, EVERY / 4, EVERY / 2]),
+    (1, 0, [0, EVERY, 0]),
+];
+
+/// How many of `model`'s experts lie in each of `places` places.
+fn counts(model: &Model, places: usize) -> Vec<usize> {
+    let lie = model.places().places();
+    let at = |place| lie.iter().flatten().filter(|at| at.0 == place).count();
+    (0..places).map(at).collect()
+}
+
+/// A prompt read in one pass, in several and token by token gives the same logits within the
+/// rounding of its sums, wherever its experts lie: on the GPU, on it but for one, on two GPUs and in
+/// memory, or all in memory.
+#[test]
+fn a_prompt_gives_the_same_logits_in_any_passes_and_places() {
+    let gguf = tiny(FLOATS, "score");
+    let tokens = text(TOKENS);
+    for gpus in several_of_each_architecture::<2>() {
+        let mut alone = None;
+        for (cards, room, lie) in LIES {
+            let model = among(&gguf, &gpus[..cards], room, 0);
+            assert_eq!(counts(&model, cards + 1), lie[..=cards]);
+            let what = format!("{lie:?} experts in the places");
+            let singles = each(&model, &tokens, &[1; TOKENS]);
+            let alone = alone.get_or_insert_with(|| singles.clone());
+            assert_close(&singles, alone, SUMS, &what);
+            for chunks in [&[TOKENS][..], &[12, 1, 9, 18]] {
+                let got = each(&model, &tokens, chunks);
+                assert_close(&got, alone, SUMS, &format!("{what}, {chunks:?}"));
+            }
+        }
+    }
+}
+
+/// With matrices that the GPU multiplies in int8 and picks among by itself, a prompt's first token
+/// gets the logits it gets with every expert on the GPU, within the order of the sums, and where the
+/// host runs some within its own rounding to int8; the tokens after it grow these apart.
+#[test]
+fn a_token_gets_the_same_logits_wherever_its_experts_lie() {
+    let gguf = tiny(LEVELS, "score");
+    let tokens = text(FEW);
+    for gpus in several_of_each_architecture::<2>() {
+        let mut alone = None;
+        for (cards, room, lie) in LIES {
+            for count in [1, FEW] {
+                let model = among(&gguf, &gpus[..cards], room, 0);
+                let mut got = each(&model, &tokens[..count], &[count]);
+                got.truncate(VOCAB);
+                let want = alone.get_or_insert_with(|| got.clone());
+                let norm = |values: &[f32]| values.iter().map(|v| v * v).sum::<f32>().sqrt();
+                let apart: Vec<f32> = got.iter().zip(&*want).map(|(g, w)| g - w).collect();
+                let bound = if lie[cards] > 0 { 0.06 } else { 1e-6 };
+                let off = norm(&apart) / norm(want);
+                assert!(off <= bound, "{lie:?} {count} tokens: {off}");
+            }
+        }
+    }
+}
+
+/// A prompt longer than a pass takes is read in passes as long as fit, those before the last without
+/// the work whose outputs nothing reads, and gives the logits of passes that do all of it.
+#[test]
+fn a_long_prompt_is_read_in_passes() {
+    on_each(|model| {
+        let most = model.lengths().longest(0, model.config.context);
+        for after in [40, 3] {
+            let tokens = text(most + after);
+            let whole = model.forward(&tokens, &mut model.sequence()).unwrap();
+            let mut sequence = model.sequence();
+            model.forward_each(&tokens[..most], &mut sequence).unwrap();
+            let cut = model.forward(&tokens[most..], &mut sequence).unwrap();
+            assert!(bits(&whole) == bits(&cut), "{after} tokens after");
+            assert_eq!(sequence.next().0 as usize, tokens.len());
+        }
+    });
+}
+
+/// Where the GPU has less room, a prompt is read in as long passes as fit beside its rows, the last
+/// the shortest, and gives the logits it gives where there is room for long ones.
+#[test]
+fn a_prompt_is_read_in_passes_that_fit_the_room() {
+    let gguf = tiny(FLOATS, "score");
+    let tokens = text(TOKENS);
+    for gpu in own_of_each_architecture() {
+        let mut model = among(&gguf, slice::from_ref(&gpu), EVERY, 0);
+        let want = model.forward(&tokens, &mut model.sequence()).unwrap();
+        let pass = model.lengths().pass_bytes(25).0 - SLACK.0;
+        model.room = Bytes(pass + model.config.row_bytes(false).0 * 30);
+        let first = model.lengths().longest(0, TOKENS);
+        assert!((20..TOKENS).contains(&first), "{first} tokens");
+        let got = model.forward(&tokens, &mut model.sequence()).unwrap();
+        assert_close(&got, &want, SUMS, &format!("{:?}", gpu.architecture()));
+        assert!(model.context().0 as usize >= TOKENS);
+    }
+}
+
+/// A sequence that went back to a mark, and one saved and restored, read on as one that read only
+/// the tokens up to there.
+#[test]
+fn a_sequence_goes_on_from_a_mark_or_a_copy_as_one_that_read_the_same_tokens() {
+    on_each(|model| {
+        let tokens = text(TOKENS);
+        let (before, after) = tokens.split_at(21);
+        let rest = |sequence: &mut Sequence| bits(&read(model, sequence, after, &[12, 1, 6]));
+        let new = || {
+            let mut sequence = model.sequence();
+            read(model, &mut sequence, before, &[18, 3]);
+            sequence
+        };
+        let want = rest(&mut new());
+        let mut marked = new();
+        marked.mark(Some(model.gpu())).unwrap();
+        let saved = marked.save(Some(model.gpu())).unwrap();
+        read(model, &mut marked, before, &[2, 19]);
+        let at = Position::after(before.len());
+        let to = Position::after(before.len() + 20);
+        let back = marked.rewind(Some(model.gpu()), to).unwrap();
+        assert_eq!(back, Some(at));
+        assert!(rest(&mut marked) == want, "gone back");
+        let mut copy = model.restore(saved).unwrap();
+        assert!(rest(&mut copy) == want, "a copy");
+    });
+}

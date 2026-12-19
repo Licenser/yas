@@ -83,7 +83,7 @@ fn drafted(drafts: &[Likeliest]) -> Vec<(TokenId, u32)> {
 fn on_each(models: &[Mutex<Tiny<'static>>], check: impl Fn(&Model)) {
     each_of(models, |tiny| match &tiny.model {
         Loaded::Qwen4(model) => check(model),
-        Loaded::DeepSeek(_) => unreachable!("a Qwen4 model"),
+        _ => unreachable!("a Qwen4 model"),
     });
 }
 

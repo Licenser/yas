@@ -20,6 +20,7 @@ use crate::gguf::{Absent, Gguf, GgufError, Metadata, MetadataError, Saved};
 use crate::gpu::{Bytes, Gpu, GpuError};
 use crate::host;
 use crate::lora::{LoraError, Loras};
+use crate::nemochonk;
 use crate::progress::LoadProgress;
 use crate::qwen4;
 use crate::settings;
@@ -86,6 +87,7 @@ impl LoadError {
 enum Architecture {
     DeepSeek(deepseek41::config::Config),
     Qwen4(qwen4::config::Config),
+    NemoChonk(nemochonk::config::Config),
 }
 
 /// Reads an architecture's settings.
@@ -122,7 +124,7 @@ fn all_fit(weights: Bytes, room: Bytes, free: &[Bytes]) -> bool {
 }
 
 /// The architectures yas runs, each by the name files give it.
-const ARCHITECTURES: [(&str, Read); 2] = [
+const ARCHITECTURES: [(&str, Read); 3] = [
     (deepseek41::config::ARCHITECTURE, |metadata| {
         let config = deepseek41::config::Config::from_metadata(metadata)?;
         Ok(Architecture::DeepSeek(config))
@@ -130,6 +132,10 @@ const ARCHITECTURES: [(&str, Read); 2] = [
     (qwen4::config::ARCHITECTURE, |metadata| {
         let config = qwen4::config::Config::from_metadata(metadata)?;
         Ok(Architecture::Qwen4(config))
+    }),
+    (nemochonk::config::ARCHITECTURE, |metadata| {
+        let config = nemochonk::config::Config::from_metadata(metadata)?;
+        Ok(Architecture::NemoChonk(config))
     }),
 ];
 
@@ -158,7 +164,7 @@ impl Architecture {
         let Some((_, read)) = ARCHITECTURES.iter().find(|(known, _)| *known == name) else {
             return Err(LoadError::Architecture {
                 name: name.to_owned(),
-                runs: ARCHITECTURES.map(|(known, _)| known).join(" and "),
+                runs: ARCHITECTURES.map(|(known, _)| known).join(", "),
             });
         };
         read(metadata).map_err(LoadError::Config)
@@ -182,7 +188,7 @@ impl Architecture {
                 config.attention.kept = precision;
                 Self::Qwen4(config)
             }
-            Self::DeepSeek(_) => self,
+            Self::DeepSeek(_) | Self::NemoChonk(_) => self,
         }
     }
 
@@ -212,6 +218,15 @@ impl Architecture {
                     cache_precision: Answer::Acts,
                 }
             }
+            Self::NemoChonk(_) => {
+                let none = Answer::Cannot("yas runs the model without drafts");
+                Answers {
+                    drafter: none,
+                    draft_card: none,
+                    own_drafts: none,
+                    cache_precision: Answer::Cannot("yas keeps the model's keys and values in f16"),
+                }
+            }
         })
     }
 
@@ -219,7 +234,7 @@ impl Architecture {
     /// put into the model's own file `gguf` where it is a part of the model.
     fn join(&self, gguf: &mut Gguf, path: &Path, drafter: Gguf) -> Result<Option<Gguf>, LoadError> {
         match self {
-            Self::DeepSeek(_) => Ok(Some(drafter)),
+            Self::DeepSeek(_) | Self::NemoChonk(_) => Ok(Some(drafter)),
             Self::Qwen4(config) => {
                 let layer = format!("blk.{}.", config.layers.len());
                 (gguf.replace(path, &layer)).map_err(LoadError::DrafterFile)?;
@@ -237,7 +252,7 @@ impl Architecture {
             (Self::Qwen4(config), None) => {
                 gguf.round_experts(&format!("blk.{}.", config.layers.len()))
             }
-            (Self::DeepSeek(_), None) => Ok(None),
+            (Self::DeepSeek(_) | Self::NemoChonk(_), None) => Ok(None),
         };
         if let Some(Saved { before, after }) = saved.map_err(LoadError::DrafterFile)? {
             tracing::info!(
@@ -268,6 +283,11 @@ impl Architecture {
                 beside: Some(usize::from(config.next.is_some())),
                 experts: config.moe.experts,
             },
+            Self::NemoChonk(config) => Routed {
+                layers: config.routed_layers(),
+                beside: None,
+                experts: config.moe.experts,
+            },
         })
     }
 
@@ -276,6 +296,7 @@ impl Architecture {
         match self {
             Self::DeepSeek(config) => deepseek41::model::room(config, PASS),
             Self::Qwen4(config) => qwen4::model::room(config),
+            Self::NemoChonk(config) => nemochonk::model::room(config),
         }
     }
 
@@ -284,6 +305,7 @@ impl Architecture {
         TokenCount::of(match self {
             Self::DeepSeek(config) => config.context,
             Self::Qwen4(config) => config.context,
+            Self::NemoChonk(config) => config.context,
         })
     }
 
@@ -316,6 +338,11 @@ impl Architecture {
                 let model = qwen4::model::Model::load_among(gguf, loras, config, own, places)
                     .map_err(|err| LoadError::weights("model", gguf, err))?;
                 Ok((Model::Qwen4(Box::new(model)), None))
+            }
+            Self::NemoChonk(config) => {
+                let model = nemochonk::model::Model::load_among(gguf, config.clone(), places)
+                    .map_err(|err| LoadError::weights("model", gguf, err))?;
+                Ok((Model::NemoChonk(Box::new(model)), None))
             }
         }
     }

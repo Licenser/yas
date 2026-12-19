@@ -57,6 +57,7 @@ impl<'d, 'a> Drafting<'d, 'a> {
             }
             Model::Qwen4(model) => (model.drafts())
                 .then(|| Self::Qwen4(drafting::Drafting::new(NextToken, chooser, context))),
+            Model::NemoChonk(_) => None,
         }
     }
 }

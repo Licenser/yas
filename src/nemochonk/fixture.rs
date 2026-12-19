@@ -1,0 +1,226 @@
+//! A Mistral 5 model made up for the tests: every kind of layer the model has, few and small, with the
+//! sizes its kernels take and random weights.
+
+use super::config::{ARCHITECTURE, Config, Feed, Mixer};
+use super::model::Model;
+use crate::experts::places::{Places, Settings};
+use crate::gguf::fixture::{Drawing, model};
+use crate::gguf::{GgmlType, Gguf, Value};
+use crate::gpu::{Bytes, MATRIX_ALIGN, Own};
+
+/// What a made model's matrices are stored as.
+#[derive(Clone, Copy, Debug)]
+pub struct Kinds {
+    /// The projections of the mixers, and the shared expert, the dense networks and the latents.
+    pub dense: GgmlType,
+    /// To the gates of the delta nets' states.
+    pub gates: GgmlType,
+    /// The routed experts' ups, then their downs.
+    pub experts: [GgmlType; 2],
+}
+
+/// Types a GPU multiplies in int8, beside gates it does not, as served models have them.
+pub const LEVELS: Kinds = Kinds {
+    dense: GgmlType::Q6_K,
+    gates: GgmlType::BF16,
+    experts: [GgmlType::Q5_K, GgmlType::Q4_K],
+};
+
+/// The type every engine multiplies without rounding what it reads.
+pub const FLOATS: Kinds = Kinds {
+    dense: GgmlType::F32,
+    gates: GgmlType::F32,
+    experts: [GgmlType::F32; 2],
+};
+
+pub const VOCAB: usize = 512;
+
+/// The experts of each layer that has some.
+pub const EXPERTS: usize = 10;
+
+/// The settings of the made model: a dense layer, two blocks that end in experts, one after an
+/// attention layer and one after a delta net and a bare layer, and a dense layer. The bias of its
+/// routers goes to the `space` named.
+fn metadata(space: &str) -> Vec<(String, Value)> {
+    let each = |values: [u32; 5]| Value::Array(values.map(Value::U32).to_vec());
+    let mut pairs = vec![(
+        "general.architecture".into(),
+        Value::String(ARCHITECTURE.into()),
+    )];
+    let settings = [
+        ("block_count", Value::U32(5)),
+        ("context_length", Value::U32(8192)),
+        ("embedding_length", Value::U32(512)),
+        ("vocab_size", Value::U32(u32::try_from(VOCAB).unwrap())),
+        ("feed_forward_length", each([768, 0, 0, 0, 1024])),
+        ("expert_feed_forward_length", each([0, 512, 0, 512, 0])),
+        ("attention.head_count", Value::U32(4)),
+        ("attention.head_count_kv", each([0, 1, 0, 0, 0])),
+        ("attention.key_length", Value::U32(256)),
+        ("attention.value_length", Value::U32(256)),
+        ("attention.layer_norm_rms_epsilon", Value::F32(1e-5)),
+        ("attention.layer_norm_epsilon", Value::F32(1e-6)),
+        ("attention.indexer.key_length", Value::U32(128)),
+        // So few rows that some tens of tokens pick among their own, by so many heads that few rows tie.
+        ("attention.indexer.head_count", Value::U32(8)),
+        ("attention.indexer.top_k", Value::U32(16)),
+        ("expert_count", Value::U32(u32::try_from(EXPERTS).unwrap())),
+        ("expert_used_count", Value::U32(3)),
+        ("expert_shared_count", Value::U32(1)),
+        ("expert_weights_scale", Value::F32(3.16)),
+        ("expert_weights_norm", Value::Bool(true)),
+        ("expert_gating_func", Value::U32(2)),
+        ("moe_latent_size", Value::U32(256)),
+        ("router_bias_space", Value::String(space.into())),
+        ("ssm.conv_kernel", Value::U32(4)),
+        ("ssm.state_size", Value::U32(128)),
+        ("ssm.group_count", Value::U32(4)),
+        ("ssm.time_step_rank", Value::U32(4)),
+        ("ssm.inner_size", Value::U32(256)),
+        ("ssm.decay_min", Value::F32(-20.0)),
+        ("hyper_connection.count", Value::U32(3)),
+    ];
+    pairs.extend(settings.map(|(key, value)| (format!("{ARCHITECTURE}.{key}"), value)));
+    pairs
+}
+
+/// The made model with matrices of `kinds`, the bias of its routers in the `space` named, the same
+/// every time.
+pub fn tiny(kinds: Kinds, space: &str) -> Gguf {
+    let metadata = metadata(space);
+    let config = Config::from_metadata(&metadata.iter().cloned().collect()).unwrap();
+    let mut draw = Drawing::new(5);
+    let dim = config.dim;
+    draw.matrix("token_embd.weight", kinds.dense, [dim, VOCAB]);
+    draw.matrix("output.weight", kinds.dense, [dim, VOCAB]);
+    draw.floats("output_norm.weight", &[dim], 0.5..1.5);
+    draw.floats("hc_head_read.weight", &[config.streams], -0.5..1.0);
+    for (l, layer) in config.layers.iter().enumerate() {
+        let name = |part: &str| format!("blk.{l}.{part}.weight");
+        match layer.mixer {
+            Mixer::Delta => delta(&mut draw, &config, kinds, l),
+            Mixer::Attention => attention(&mut draw, &config, kinds, l),
+        }
+        connect(&mut draw, &config, l, "attn");
+        draw.floats(&name("attn_norm"), &[dim], 0.5..1.5);
+        let Some(feed) = layer.feed else { continue };
+        connect(&mut draw, &config, l, "ffn");
+        draw.floats(&name("ffn_norm"), &[dim], 0.5..1.5);
+        match feed {
+            Feed::Dense { hidden } => {
+                draw.matrix(&name("ffn_up"), kinds.dense, [dim, hidden]);
+                draw.matrix(&name("ffn_down"), kinds.dense, [hidden, dim]);
+            }
+            Feed::Experts => experts(&mut draw, &config, kinds, l),
+        }
+    }
+    model(&metadata, &draw.tensors)
+}
+
+/// How layer `l` reads the streams before its part `part` and writes to them after it.
+fn connect(draw: &mut Drawing, config: &Config, l: usize, part: &str) {
+    let (count, name) = (config.streams, |what: &str| {
+        format!("blk.{l}.hc_{part}_{what}.weight")
+    });
+    draw.floats(&name("read"), &[count], -0.5..1.0);
+    draw.floats(&name("write"), &[count], -0.5..1.0);
+    draw.floats(&name("mix"), &[count, count], -0.3..0.6);
+}
+
+/// The tensors of layer `l`'s delta net.
+fn delta(draw: &mut Drawing, config: &Config, kinds: Kinds, l: usize) {
+    let name = |part: &str| format!("blk.{l}.{part}");
+    let (dim, d) = (config.dim, &config.delta);
+    let (heads, output) = (d.value_heads, d.output());
+    for (part, rows) in ["q", "k", "v"].into_iter().zip(d.kinds()) {
+        let name = name(&format!("attn_{part}.weight"));
+        draw.matrix(&name, kinds.dense, [dim, rows]);
+    }
+    draw.matrix(&name("attn_gate.weight"), kinds.dense, [dim, output]);
+    draw.matrix(&name("attn_output.weight"), kinds.dense, [output, dim]);
+    draw.matrix(
+        &name("ssm_beta.weight"),
+        kinds.gates,
+        [dim, d.updates * heads],
+    );
+    draw.matrix(&name("ssm_alpha.weight"), kinds.gates, [dim, heads]);
+    draw.floats(
+        &name("ssm_conv1d.weight"),
+        &[d.taps, d.channels()],
+        -0.5..0.5,
+    );
+    draw.floats(&name("ssm_dt.bias"), &[heads], -1.0..1.0);
+    draw.floats(&name("ssm_a.weight"), &[heads], -2.0..-0.1);
+    draw.floats(&name("ssm_norm.weight"), &[output], 0.5..1.5);
+}
+
+/// The tensors of layer `l`'s attention and its indexer.
+fn attention(draw: &mut Drawing, config: &Config, kinds: Kinds, l: usize) {
+    let name = |part: &str| format!("blk.{l}.{part}");
+    let (dim, a, i) = (config.dim, config.attention, &config.indexer);
+    let (queries, own) = (a.queries * a.dim, a.keys * a.dim);
+    let matrices = [
+        ("attn_q", [dim, queries]),
+        ("attn_k", [dim, own]),
+        ("attn_v", [dim, own]),
+        ("attn_output", [queries, dim]),
+        ("indexer.attn_q_b", [dim, i.heads * i.head_dim]),
+        ("indexer.attn_k", [dim, i.head_dim]),
+        ("indexer.proj", [dim, i.heads]),
+    ];
+    for (part, shape) in matrices {
+        draw.matrix(&name(&format!("{part}.weight")), kinds.dense, shape);
+    }
+    for (part, width) in [("q_norm", dim), ("k_norm", i.head_dim)] {
+        draw.floats(&name(&format!("indexer.{part}.weight")), &[width], 0.5..1.5);
+        draw.floats(&name(&format!("indexer.{part}.bias")), &[width], -0.5..0.5);
+    }
+}
+
+/// The tensors of layer `l`'s experts.
+fn experts(draw: &mut Drawing, config: &Config, kinds: Kinds, l: usize) {
+    let name = |part: &str| format!("blk.{l}.{part}");
+    let (dim, m) = (config.dim, &config.moe);
+    let [up, down] = kinds.experts;
+    draw.floats(&name("hc_moe_read.weight"), &[config.streams], -0.5..1.0);
+    draw.floats(&name("ffn_pre_exp_norm.weight"), &[dim], 0.5..1.5);
+    draw.floats(&name("ffn_routed_norm.weight"), &[m.latent], 0.5..1.5);
+    draw.floats(&name("exp_probs_b.bias"), &[m.experts], -0.1..0.1);
+    let shape = [dim, m.experts];
+    draw.matrix(&name("ffn_gate_inp.weight"), GgmlType::F32, shape);
+    draw.stack(
+        &name("ffn_up_exps.weight"),
+        up,
+        [m.latent, m.hidden, m.experts],
+    );
+    draw.stack(
+        &name("ffn_down_exps.weight"),
+        down,
+        [m.hidden, m.latent, m.experts],
+    );
+    let matrices = [
+        ("ffn_up_shexp", [dim, m.hidden]),
+        ("ffn_down_shexp", [m.hidden, dim]),
+        ("ffn_latent_down", [dim, m.latent]),
+        ("ffn_latent_up", [m.latent, dim]),
+    ];
+    for (part, shape) in matrices {
+        draw.matrix(&name(&format!("{part}.weight")), kinds.dense, shape);
+    }
+}
+
+/// The model in `gguf` among `gpus`, each with room for `experts` of its routed experts beside the page
+/// tables of the others, `ram` of them in memory too.
+pub fn among<'a>(gguf: &'a Gguf, gpus: &'a [Own], experts: usize, ram: usize) -> Model<'a> {
+    let config = Config::from_metadata(gguf.metadata()).unwrap();
+    let matrices = gguf.tensors().filter(|(name, _)| name.contains("_exps."));
+    let sizes = matrices.map(|(_, tensor)| tensor.bytes.len() / config.moe.experts);
+    let expert = 2 * sizes.max().unwrap().next_multiple_of(MATRIX_ALIGN);
+    let settings = Settings {
+        card: Bytes(experts * expert + expert / 2),
+        ram: Some(Bytes(ram * expert)),
+        ..Settings::default()
+    };
+    let places = Places::new(gpus.iter().map(|own| &**own), settings).unwrap();
+    Model::load_among(gguf, config, places).unwrap()
+}

@@ -1833,7 +1833,7 @@ fn after(conversation: &Conversation<'_, '_>, token: u32) -> Vec<TokenId> {
 fn give_up(model: &mut Model) {
     match model {
         Model::Qwen4(model) => model.give_up(),
-        Model::DeepSeek(_) => unreachable!("a Qwen4 model"),
+        _ => unreachable!("a Qwen4 model"),
     }
 }
 

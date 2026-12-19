@@ -2,4 +2,12 @@
 //! state three times a token, between them some that attend over the rows an indexer picks, and experts
 //! of a narrower width of their own.
 
+mod attention;
 pub mod config;
+#[cfg(test)]
+pub(crate) mod fixture;
+mod layers;
+mod memory;
+pub mod model;
+pub mod moe;
+mod streams;

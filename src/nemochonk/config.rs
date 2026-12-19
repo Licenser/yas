@@ -140,6 +140,13 @@ impl Config {
         Ok(Self { next, ..self })
     }
 
+    /// How many of the trunk's layers have experts.
+    #[must_use]
+    pub fn routed_layers(&self) -> usize {
+        let routed = |layer: &&Layer| layer.feed == Some(Feed::Experts);
+        self.layers.iter().filter(routed).count()
+    }
+
     /// GPU memory a token takes across the attention layers, the next-token layer's too where
     /// `next`: its keys and values in f16, and its index key in f32.
     #[must_use]

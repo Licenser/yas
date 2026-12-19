@@ -589,15 +589,7 @@ impl<'g> AttentionKernels<'g> {
                 .div_ceil(splits)
                 .next_multiple_of(GROUP_KEYS)
         });
-        self.attend_split(
-            (queries, stored),
-            heads,
-            start,
-            gates,
-            part,
-            picked,
-            halves,
-        )
+        self.attend_split((queries, stored), heads, start, gates, part, picked, halves)
     }
 
     /// [`Self::attend`] for a few tokens, each in launches of its own, so that its outputs have the bits

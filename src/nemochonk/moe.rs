@@ -1,0 +1,114 @@
+//! Mistral 5's experts: routed ones that run rows of a narrower width of their own, made of the
+//! streams as they were before the layer's mixer, and a shared one that runs the streams after it.
+
+use super::streams::Read;
+use crate::experts::places::Held;
+use crate::experts::table::Picking;
+use crate::experts::{self, Early, Expert};
+use crate::gpu::{Buffer, GpuError, Slice, TokenFloats};
+use crate::rows::{Norm, RowKernels, Squares};
+use crate::weights::Weights;
+
+/// Most tokens of a pass whose experts the GPU picks and multiplies without the host.
+pub const FEW: usize = experts::STEP_TOKENS;
+
+/// The experts of one layer.
+pub struct Moe<'a> {
+    /// How the routed experts read the streams.
+    pub(super) read: Read,
+    /// To the width of the routed experts.
+    pub(super) down: Weights<'a>,
+    pub(super) routed: experts::Moe<'a>,
+    /// The norm of the routed experts' sum.
+    pub(super) norm: Buffer<f32>,
+    /// From the width of the routed experts.
+    pub(super) up: Weights<'a>,
+    /// How the shared expert reads the streams.
+    pub(super) read_shared: Read,
+    pub(super) shared: Expert<'a>,
+}
+
+/// The routed experts' work that waits for no routes.
+pub(super) enum Started<'g> {
+    /// The routes on their way to the host, and the rows the experts run.
+    Routed { early: Early<'g>, x: Buffer<f32> },
+    /// The picks of a few tokens, which the GPU runs by itself.
+    Picked { picking: Picking<'g>, tokens: usize },
+}
+
+impl Started<'_> {
+    /// Whether the rest waits for the routes.
+    pub fn waits(&self) -> bool {
+        match self {
+            Self::Routed { .. } => true,
+            Self::Picked { picking, .. } => picking.waits(),
+        }
+    }
+}
+
+impl<'a> Moe<'a> {
+    /// The matrices every token is multiplied with.
+    pub(super) fn weights_mut(&mut self) -> impl Iterator<Item = &mut Weights<'a>> {
+        ([&mut self.down, &mut self.up].into_iter())
+            .chain(self.routed.weights_mut())
+            .chain(self.shared.weights_mut())
+    }
+
+    /// Queues what of the routed experts' work for the tokens of `x`, their read of the streams, waits
+    /// for no routes, the experts where `held` has them.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    pub(super) fn start(
+        &self,
+        kernels: &RowKernels,
+        held: &Held<'_, 'a>,
+        x: &TokenFloats,
+    ) -> Result<Started<'a>, GpuError> {
+        let rows = self.down.apply_on_gpu(kernels.gpu, x.tokens())?;
+        let tokens = rows.len() / self.down.rows();
+        if held.picks_here(&self.routed, tokens) {
+            let (ids, weights) = self.routed.router().pick_on_gpu(kernels, x.floats())?;
+            let picking = held.start_picks(&self.routed, (&rows).into(), (&ids, &weights))?;
+            return Ok(Started::Picked { picking, tokens });
+        }
+        let early = held.start(&self.routed, x.floats().into(), (&rows).into())?;
+        Ok(Started::Routed { early, x: rows })
+    }
+
+    /// The sum of each token's routed experts at the streams' width, after the work `started`;
+    /// `order` counts the picks of a few tokens from 0 on.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when a GPU cannot do the work.
+    pub(super) fn finish(
+        &self,
+        kernels: &RowKernels,
+        held: &mut Held<'_, 'a>,
+        started: Started<'a>,
+        order: &Slice<u32>,
+    ) -> Result<Buffer<f32>, GpuError> {
+        let (gpu, width) = (kernels.gpu, self.norm.len());
+        let sums = match started {
+            Started::Routed { early, x } => held.finish(&self.routed, (&x).into(), early)?,
+            Started::Picked { picking, tokens } => {
+                let used = self.routed.router().used();
+                let picked = held.finish_picks(&self.routed, picking, tokens)?;
+                let mut sums = gpu.zeros(tokens * width)?;
+                kernels.add_picks(&picked, &order.slice(..tokens * used), &mut sums, used)?;
+                sums
+            }
+        };
+        let norm = Norm {
+            weight: &self.norm,
+            width,
+            eps: self.read.eps,
+            squares: Squares::Floats,
+        };
+        let int8 = self.up.takes_int8(gpu, sums.len() / width);
+        let normed = kernels.normed_rows(&sums, &norm, int8)?;
+        self.up.apply_on_gpu(gpu, normed.tokens())
+    }
+}

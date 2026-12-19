@@ -1,0 +1,53 @@
+use super::{PASS, state_bytes, token_bytes};
+use crate::gpu::own_of_each_architecture;
+use crate::nemochonk::fixture::{EXPERTS, FLOATS, LEVELS, among, tiny};
+use crate::nemochonk::moe::FEW;
+use crate::sequence::MARKS;
+use crate::tokens::{Position, TokenId};
+use std::slice;
+
+/// Memory of a pass that the count of its tokens leaves out: the lists its launches read.
+const LISTS: usize = 2 << 20;
+
+/// A pass holds no more memory than is counted for its tokens, and not much less, whatever its
+/// matrices are stored as.
+#[test]
+fn a_pass_holds_what_is_counted_for_its_tokens() {
+    for kinds in [LEVELS, FLOATS] {
+        let gguf = tiny(kinds, "score");
+        for gpu in own_of_each_architecture() {
+            let model = among(&gguf, slice::from_ref(&gpu), 2 * EXPERTS, 0);
+            let mut sequence = model.sequence();
+            let rows = Position::after(PASS);
+            sequence.make_room(Some(&gpu), rows).unwrap();
+            model.forward(&[TokenId(7); 40], &mut sequence).unwrap();
+            let text = vec![TokenId(7); PASS / 2];
+            let (_, held) = gpu.held_by(|| model.forward(&text, &mut sequence).unwrap());
+            let counted = text.len() * token_bytes(model.config());
+            let on = gpu.architecture();
+            let what = format!("{on:?}, {kinds:?}: {held:?} of {counted}");
+            assert!(held.0 <= counted + LISTS, "{what}");
+            assert!(held.0 > counted / 2, "{what}");
+        }
+    }
+}
+
+/// A sequence holds beside its rows no more than is counted for its states, with as many marks as it
+/// keeps.
+#[test]
+fn a_sequence_holds_what_is_counted_for_its_states() {
+    let gguf = tiny(LEVELS, "score");
+    for gpu in own_of_each_architecture() {
+        let model = among(&gguf, slice::from_ref(&gpu), 2 * EXPERTS, 0);
+        let mut sequence = model.sequence();
+        for _ in 0..=MARKS {
+            (model.forward_each(&[TokenId(7); FEW], &mut sequence)).unwrap();
+            assert!(sequence.mark(Some(&gpu)).unwrap());
+        }
+        let rows = sequence.room() * model.config().row_bytes(false).0;
+        let (held, counted) = (sequence.bytes().0, state_bytes(model.config()) + rows);
+        let what = format!("{:?}: {held} of {counted}", gpu.architecture());
+        assert!(held <= counted + LISTS, "{what}");
+        assert!(held > counted / 2, "{what}");
+    }
+}

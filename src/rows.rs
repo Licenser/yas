@@ -110,7 +110,7 @@ pub struct LayerNorm<'w> {
 }
 
 /// The most residual streams a token has: the kernels' `MOST_STREAMS`.
-const MOST_STREAMS: usize = 8;
+pub(crate) const MOST_STREAMS: usize = 8;
 
 /// A read of a token's residual streams: their sum, each times its weight, normed to a root mean
 /// square of one and then by `norm`, as wide as a stream.

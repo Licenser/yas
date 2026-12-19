@@ -10,6 +10,7 @@ mod drafting;
 use crate::deepseek41;
 use crate::experts::places::Places;
 use crate::gpu::{Bytes, GpuError};
+use crate::nemochonk;
 use crate::qwen4;
 use crate::stats::ExpertCount;
 use crate::tokens::{Position, TokenCount, TokenId};
@@ -20,18 +21,21 @@ use std::ops::Range;
 pub enum Model<'a> {
     DeepSeek(Box<deepseek41::model::Model<'a>>),
     Qwen4(Box<qwen4::model::Model<'a>>),
+    NemoChonk(Box<nemochonk::model::Model<'a>>),
 }
 
 /// What a sequence of a [`Model`] carries from pass to pass.
 pub enum Sequence {
     DeepSeek(Box<deepseek41::model::Sequence>),
     Qwen4(Box<qwen4::model::Sequence>),
+    NemoChonk(Box<nemochonk::model::Sequence>),
 }
 
 /// A sequence copied to host memory, with its marks, to go on with later.
 pub enum Saved {
     DeepSeek(deepseek41::model::Saved),
     Qwen4(qwen4::model::Saved),
+    NemoChonk(nemochonk::model::Saved),
 }
 
 impl Sequence {
@@ -41,6 +45,7 @@ impl Sequence {
         match self {
             Self::DeepSeek(sequence) => sequence.back(),
             Self::Qwen4(sequence) => sequence.back(),
+            Self::NemoChonk(sequence) => sequence.back(),
         }
     }
 
@@ -50,6 +55,7 @@ impl Sequence {
         match self {
             Self::DeepSeek(sequence) => sequence.saving(),
             Self::Qwen4(sequence) => sequence.saving(),
+            Self::NemoChonk(sequence) => sequence.saving(),
         }
     }
 
@@ -59,6 +65,7 @@ impl Sequence {
         match self {
             Self::DeepSeek(sequence) => sequence.copied(),
             Self::Qwen4(sequence) => sequence.copied(),
+            Self::NemoChonk(sequence) => sequence.copied(),
         }
     }
 
@@ -68,6 +75,7 @@ impl Sequence {
         match self {
             Self::DeepSeek(sequence) => sequence.copy_bytes(),
             Self::Qwen4(sequence) => sequence.copy_bytes(),
+            Self::NemoChonk(sequence) => sequence.copy_bytes(),
         }
     }
 
@@ -76,6 +84,7 @@ impl Sequence {
         match self {
             Self::DeepSeek(sequence) => sequence.drop_copy(),
             Self::Qwen4(sequence) => sequence.drop_copy(),
+            Self::NemoChonk(sequence) => sequence.drop_copy(),
         }
     }
 }
@@ -87,6 +96,7 @@ impl Saved {
         match self {
             Self::DeepSeek(saved) => saved.marks(),
             Self::Qwen4(saved) => saved.marks(),
+            Self::NemoChonk(saved) => saved.marks(),
         }
     }
 
@@ -96,6 +106,7 @@ impl Saved {
         match self {
             Self::DeepSeek(saved) => saved.bytes(),
             Self::Qwen4(saved) => saved.bytes(),
+            Self::NemoChonk(saved) => saved.bytes(),
         }
     }
 }
@@ -107,6 +118,7 @@ impl<'a> Model<'a> {
         match self {
             Self::DeepSeek(model) => Sequence::DeepSeek(Box::new(model.sequence())),
             Self::Qwen4(model) => Sequence::Qwen4(Box::new(model.sequence())),
+            Self::NemoChonk(model) => Sequence::NemoChonk(Box::new(model.sequence())),
         }
     }
 
@@ -116,6 +128,7 @@ impl<'a> Model<'a> {
         match self {
             Self::DeepSeek(model) => model.context(),
             Self::Qwen4(model) => model.context(),
+            Self::NemoChonk(model) => model.context(),
         }
     }
 
@@ -129,6 +142,7 @@ impl<'a> Model<'a> {
         match self {
             Self::DeepSeek(model) => model.fill_unused(),
             Self::Qwen4(model) => model.fill_unused(),
+            Self::NemoChonk(model) => model.fill_unused(),
         }
     }
 
@@ -151,6 +165,9 @@ impl<'a> Model<'a> {
                 Ok(model.forward(tokens, sequence))
             }
             (Self::Qwen4(model), Sequence::Qwen4(sequence)) => model.forward(tokens, sequence),
+            (Self::NemoChonk(model), Sequence::NemoChonk(sequence)) => {
+                model.forward(tokens, sequence)
+            }
             _ => panic!("a sequence of another model"),
         }
     }
@@ -170,6 +187,9 @@ impl<'a> Model<'a> {
                 sequence.mark(model.gpu()).map(drop)
             }
             (Self::Qwen4(model), Sequence::Qwen4(sequence)) => {
+                sequence.mark(Some(model.gpu())).map(drop)
+            }
+            (Self::NemoChonk(model), Sequence::NemoChonk(sequence)) => {
                 sequence.mark(Some(model.gpu())).map(drop)
             }
             _ => panic!("a sequence of another model"),
@@ -198,6 +218,9 @@ impl<'a> Model<'a> {
             (Self::Qwen4(model), Sequence::Qwen4(sequence)) => {
                 sequence.rewind(Some(model.gpu()), to)
             }
+            (Self::NemoChonk(model), Sequence::NemoChonk(sequence)) => {
+                sequence.rewind(Some(model.gpu()), to)
+            }
             _ => panic!("a sequence of another model"),
         }
     }
@@ -212,6 +235,7 @@ impl<'a> Model<'a> {
         match (self, sequence) {
             (Self::DeepSeek(_), Sequence::DeepSeek(sequence)) => sequence.marks(),
             (Self::Qwen4(_), Sequence::Qwen4(sequence)) => sequence.marks(),
+            (Self::NemoChonk(_), Sequence::NemoChonk(sequence)) => sequence.marks(),
             _ => panic!("a sequence of another model"),
         }
     }
@@ -226,6 +250,7 @@ impl<'a> Model<'a> {
         match (self, sequence) {
             (Self::DeepSeek(_), Sequence::DeepSeek(sequence)) => sequence.bytes(),
             (Self::Qwen4(_), Sequence::Qwen4(sequence)) => sequence.bytes(),
+            (Self::NemoChonk(_), Sequence::NemoChonk(sequence)) => sequence.bytes(),
             _ => panic!("a sequence of another model"),
         }
     }
@@ -248,6 +273,7 @@ impl<'a> Model<'a> {
         match (self, sequence) {
             (Self::DeepSeek(model), Sequence::DeepSeek(sequence)) => model.lacks(sequence, reads),
             (Self::Qwen4(model), Sequence::Qwen4(sequence)) => model.lacks(sequence, reads),
+            (Self::NemoChonk(model), Sequence::NemoChonk(sequence)) => model.lacks(sequence, reads),
             _ => panic!("a sequence of another model"),
         }
     }
@@ -268,6 +294,9 @@ impl<'a> Model<'a> {
                 sequence.save_part(model.gpu())
             }
             (Self::Qwen4(model), Sequence::Qwen4(sequence)) => {
+                sequence.save_part(Some(model.gpu()))
+            }
+            (Self::NemoChonk(model), Sequence::NemoChonk(sequence)) => {
                 sequence.save_part(Some(model.gpu()))
             }
             _ => panic!("a sequence of another model"),
@@ -291,6 +320,9 @@ impl<'a> Model<'a> {
             (Self::Qwen4(model), Sequence::Qwen4(sequence)) => {
                 sequence.save(Some(model.gpu())).map(Saved::Qwen4)
             }
+            (Self::NemoChonk(model), Sequence::NemoChonk(sequence)) => {
+                sequence.save(Some(model.gpu())).map(Saved::NemoChonk)
+            }
             _ => panic!("a sequence of another model"),
         }
     }
@@ -312,6 +344,9 @@ impl<'a> Model<'a> {
             (Self::Qwen4(model), Saved::Qwen4(saved)) => {
                 Sequence::Qwen4(Box::new(model.restore(saved)?))
             }
+            (Self::NemoChonk(model), Saved::NemoChonk(saved)) => {
+                Sequence::NemoChonk(Box::new(model.restore(saved)?))
+            }
             _ => panic!("a sequence of another model"),
         })
     }
@@ -322,6 +357,7 @@ impl<'a> Model<'a> {
         match self {
             Self::DeepSeek(model) => model.places(),
             Self::Qwen4(model) => model.places(),
+            Self::NemoChonk(model) => model.places(),
         }
     }
 }

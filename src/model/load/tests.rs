@@ -53,7 +53,7 @@ fn an_unknown_architecture_is_refused_by_name() {
     let error = Architecture::of(&metadata).err().unwrap();
     assert_eq!(
         error.to_string(),
-        "yas does not run the model's architecture perceptron, only deepseek41 and qwen4exp"
+        "yas does not run the model's architecture perceptron, only deepseek41, qwen4exp, nemochonk"
     );
 }
 

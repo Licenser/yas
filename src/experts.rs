@@ -565,6 +565,12 @@ impl<'a> Expert<'a> {
         (self.matrices.down).apply_on_gpu(gpu, TokenFloats::new(floats, rounded).tokens())
     }
 
+    /// Whether it multiplies `tokens` tokens on `gpu` from their int8 rows.
+    pub(crate) fn takes_int8(&self, gpu: &Gpu, tokens: usize) -> bool {
+        let inner: Vec<&Weights> = self.matrices.inner().iter().collect();
+        products::read_int8(gpu, &inner, tokens)
+    }
+
     /// Its weights, those of the down matrix last.
     pub(crate) fn weights_mut(&mut self) -> impl Iterator<Item = &mut Weights<'a>> {
         self.matrices.iter_mut()
