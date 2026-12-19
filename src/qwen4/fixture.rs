@@ -283,8 +283,7 @@ fn layer(draw: &mut Drawing, config: &Config, kinds: Kinds, l: usize, mixer: Mix
 fn delta(draw: &mut Drawing, config: &Config, kinds: Kinds, l: usize) {
     let name = |part: &str| format!("blk.{l}.{part}");
     let (dim, d) = (config.dim, &config.delta);
-    let channels = (2 * d.key_heads + d.value_heads) * d.head_dim;
-    let output = d.value_heads * d.head_dim;
+    let (channels, output) = (d.channels(), d.output());
     draw.matrix(
         &name("attn_qkv_gate.weight"),
         kinds.dense,
@@ -299,7 +298,7 @@ fn delta(draw: &mut Drawing, config: &Config, kinds: Kinds, l: usize) {
     draw.floats(&name("ssm_conv1d.weight"), &[d.taps, channels], -0.5..0.5);
     draw.floats(&name("ssm_dt.bias"), &[d.value_heads], -1.0..1.0);
     draw.floats(&name("ssm_a"), &[d.value_heads], -2.0..-0.1);
-    draw.floats(&name("ssm_norm.weight"), &[d.head_dim], 0.5..1.5);
+    draw.floats(&name("ssm_norm.weight"), &[d.value_dim], 0.5..1.5);
 }
 
 /// The tensors of layer `l`'s attention and its indexer.

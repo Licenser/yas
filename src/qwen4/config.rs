@@ -241,10 +241,13 @@ fn attention(read: &Settings) -> Result<AttentionSizes, ConfigError> {
 }
 
 fn delta(read: &Settings) -> Result<DeltaSizes, ConfigError> {
+    let head_dim = read.size("ssm.state_size")?;
     let sizes = DeltaSizes {
-        head_dim: read.size("ssm.state_size")?,
+        key_dim: head_dim,
+        value_dim: head_dim,
         key_heads: read.size("ssm.group_count")?,
         value_heads: read.size("ssm.time_step_rank")?,
+        updates: 1,
         taps: read.size("ssm.conv_kernel")?,
     };
     read.check(
@@ -254,7 +257,7 @@ fn delta(read: &Settings) -> Result<DeltaSizes, ConfigError> {
     )?;
     read.check(
         "ssm.inner_size",
-        read.size("ssm.inner_size")? == sizes.value_heads * sizes.head_dim,
+        read.size("ssm.inner_size")? == sizes.output(),
         "must be the value heads' width",
     )?;
     Ok(sizes)

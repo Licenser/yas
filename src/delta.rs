@@ -1,6 +1,6 @@
-//! The gated delta net that mixes tokens in most layers of Qwen3-Next, Qwen3.5 and Qwen4: a causal
-//! convolution of each channel, then per value head a matrix that each token decays, updates by
-//! the delta rule and reads with its query.
+//! The gated delta net that mixes tokens in most layers of Qwen3-Next, Qwen3.5, Qwen4 and Mistral 5:
+//! a causal convolution of each channel, then per value head a matrix that each token decays, updates
+//! by the delta rule, once or several times, and reads with its query.
 
 #[cfg(test)]
 mod tests;
@@ -14,13 +14,6 @@ use std::mem;
 /// The taps the kernels are built for.
 const TAPS: usize = 4;
 
-/// The head widths the kernels are built for, the second the chunked form's too.
-const NARROW: usize = 16;
-const WIDE: usize = 128;
-
-/// Groups a head's rows split into between a block's threads, the kernels' `ROW_GROUPS`.
-const ROW_GROUPS: usize = 4;
-
 /// Most tokens whose changes a state is taken through again, the kernels' `REPLAYED`.
 const REPLAYED: usize = 15;
 
@@ -30,21 +23,64 @@ const CHUNK: usize = 32;
 /// The sizes of a layer's delta net.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeltaSizes {
-    /// Width of every head, and the side of each value head's matrix.
-    pub head_dim: usize,
+    /// Width of every query and key head, the rows of a value head's matrix.
+    pub key_dim: usize,
+    /// Width of every value head, the columns of its matrix.
+    pub value_dim: usize,
     /// Query and key heads.
     pub key_heads: usize,
     /// Value heads, a multiple of the key heads; value head `h` reads key head `h % key_heads`.
     pub value_heads: usize,
+    /// How many keys, each with a value, a token updates a matrix by, one after another.
+    pub updates: usize,
     /// Taps of the convolution, the last the token's own.
     pub taps: usize,
+}
+
+/// How a delta net computes what its sizes leave open.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DeltaRules {
+    pub gate: OutputGate,
+    /// Added to the squares of a query or key that is brought to unit length.
+    pub key_eps: f32,
+    /// Added to the mean square of an output that is normed.
+    pub eps: f32,
+    /// The least logarithm of a token's decay, `-inf` for none.
+    pub least_decay: f32,
+}
+
+/// When a net gates its outputs, and by what.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputGate {
+    /// By a sigmoid, once they are normed by weights all heads share.
+    Last,
+    /// By a `SiLU`, before each head is normed by weights of its own.
+    First,
 }
 
 impl DeltaSizes {
     /// Channels the convolution mixes: the query, key and value heads.
     #[must_use]
     pub fn channels(&self) -> usize {
-        (2 * self.key_heads + self.value_heads) * self.head_dim
+        self.kinds().into_iter().sum()
+    }
+
+    /// A token's query, key and value channels, the heads of an update after those of the one before.
+    #[must_use]
+    pub fn kinds(&self) -> [usize; 3] {
+        let keys = self.key_heads * self.key_dim;
+        [keys, self.updates * keys, self.updates * self.output()]
+    }
+
+    /// Channels a value head reads: a query, its keys and its values.
+    fn own(&self) -> usize {
+        self.key_dim + self.change_of_matrix()
+    }
+
+    /// Floats of a token's change to a value head's matrix but the decay: its keys, and what each
+    /// column gains along each.
+    fn change_of_matrix(&self) -> usize {
+        self.updates * (self.key_dim + self.value_dim)
     }
 
     /// Floats of a token's projection: the convolved channels, then the output's gate.
@@ -53,27 +89,28 @@ impl DeltaSizes {
         self.channels() + self.output()
     }
 
-    /// Floats of a token's gates: each value head's beta, then each one's decay.
+    /// Floats of a token's gates: each value head's beta, an update's after another's, then each
+    /// head's decay.
     #[must_use]
     pub fn gates(&self) -> usize {
-        2 * self.value_heads
+        (self.updates + 1) * self.value_heads
     }
 
     /// Floats of a token's output.
     #[must_use]
     pub fn output(&self) -> usize {
-        self.value_heads * self.head_dim
+        self.value_heads * self.value_dim
     }
 
     /// Floats of the convolution's history: per value head, the last `taps - 1` inputs of its
-    /// query, key and value channels.
+    /// channels.
     fn history(&self) -> usize {
-        self.value_heads * (self.taps - 1) * 3 * self.head_dim
+        self.value_heads * (self.taps - 1) * self.own()
     }
 
     /// Floats of the value heads' matrices.
     fn recurrent(&self) -> usize {
-        self.value_heads * self.head_dim * self.head_dim
+        self.value_heads * self.key_dim * self.value_dim
     }
 
     /// GPU memory of the net's state.
@@ -81,10 +118,10 @@ impl DeltaSizes {
         (self.history() + self.recurrent()) * size_of::<f32>()
     }
 
-    /// Floats of what a token changes: per value head, the inputs of its query, key and value
-    /// channels, its key, what each column of the matrix gains along the key, and the decay.
+    /// Floats of what a token changes: per value head, the inputs of its channels, its keys, what
+    /// each column of the matrix gains along each key, and the decay.
     fn change(&self) -> usize {
-        self.value_heads * (5 * self.head_dim + 1)
+        self.value_heads * (self.own() + self.change_of_matrix() + 1)
     }
 
     /// GPU memory of the [`DeltaSteps`] of a call of up to `tokens` tokens.
@@ -96,7 +133,7 @@ impl DeltaSizes {
     /// chunk's images, matrices and scalars.
     pub(crate) fn token_bytes(&self) -> usize {
         let floats = self.projected() + self.gates() + self.output() + 4 * self.value_heads;
-        let halves = 3 * (self.key_heads * self.head_dim + self.value_heads * CHUNK);
+        let halves = 3 * (self.key_heads * self.key_dim + self.value_heads * CHUNK);
         floats * size_of::<f32>() + halves * size_of::<f16>()
     }
 }
@@ -108,14 +145,16 @@ pub enum Projected<'a> {
     Together(&'a Slice<f32>),
     /// The channels, and the output's gate in rows of its own.
     Apart([&'a Slice<f32>; 2]),
+    /// The query, key and value channels and the output's gate, each in rows of its own.
+    Each([&'a Slice<f32>; 4]),
 }
 
 /// What the kernels read of a call's tokens, a row a token.
 struct Inputs<'a> {
-    /// The convolved channels and the output's gate, and the floats from a row of each to its next.
-    channels: View<'a, f32>,
-    output: View<'a, f32>,
-    strides: [i32; 2],
+    /// The query, key and value channels and the output's gate, and the floats from a row of each to
+    /// its next.
+    rows: [View<'a, f32>; 4],
+    strides: [i32; 4],
     gates: &'a Slice<f32>,
     tokens: usize,
 }
@@ -133,24 +172,36 @@ impl<'a> Inputs<'a> {
         tokens: usize,
     ) -> Self {
         let (channels, output) = (sizes.channels(), sizes.output());
-        let ([rows, outputs], strides) = match projected {
+        let [queries, keys, values] = sizes.kinds();
+        // Where each kind of channel starts in a row of them all.
+        let starts = [0, queries, queries + keys];
+        let (rows, strides) = match projected {
             Projected::Together(rows) => {
                 assert_eq!(rows.len(), tokens * sizes.projected(), "projections");
-                (
-                    [rows.slice(..), rows.slice(channels..)],
-                    [sizes.projected(); 2],
-                )
+                let [q, k, v] = starts.map(|at| rows.slice(at..));
+                ([q, k, v, rows.slice(channels..)], [sizes.projected(); 4])
             }
             Projected::Apart([rows, outputs]) => {
                 assert_eq!(rows.len(), tokens * channels, "channels");
                 assert_eq!(outputs.len(), tokens * output, "output gates");
-                ([rows.slice(..), outputs.slice(..)], [channels, output])
+                let [q, k, v] = starts.map(|at| rows.slice(at..));
+                let strides = [channels, channels, channels, output];
+                ([q, k, v, outputs.slice(..)], strides)
+            }
+            Projected::Each(each) => {
+                let widths = [queries, keys, values, output];
+                let held = each.iter().zip(widths);
+                assert!(
+                    held.clone()
+                        .all(|(rows, width)| rows.len() == tokens * width),
+                    "projections"
+                );
+                (each.map(|rows| rows.slice(..)), widths)
             }
         };
         assert_eq!(gates.len(), tokens * sizes.gates(), "gates");
         Self {
-            channels: rows,
-            output: outputs,
+            rows,
             strides: strides.map(int),
             gates,
             tokens,
@@ -167,7 +218,8 @@ pub struct DeltaWeights {
     pub dt: Buffer<f32>,
     /// Each value head's decay rate, negative.
     pub a: Buffer<f32>,
-    /// The output's norm, `head_dim` floats every value head shares.
+    /// The output's norm: `value_dim` floats that every value head shares, or as many for each where
+    /// the net gates first.
     pub norm: Buffer<f32>,
 }
 
@@ -217,7 +269,9 @@ impl DeltaSteps {
 pub struct Delta<'g> {
     gpu: &'g Gpu,
     sizes: DeltaSizes,
-    eps: f32,
+    rules: DeltaRules,
+    /// Groups a head's rows split into between a block's threads, as the kernels were built.
+    groups: usize,
     /// Runs a call's tokens in order, a block a value head.
     scan: Function,
     /// Takes a state through the changes of a call's first tokens, a block a value head.
@@ -227,28 +281,45 @@ pub struct Delta<'g> {
 }
 
 impl<'g> Delta<'g> {
-    /// The kernels for `sizes`, on `gpu`, normalizing with `eps`.
+    /// The kernels for `sizes` by `rules`, on `gpu`.
     ///
     /// # Errors
     ///
-    /// [`GpuError::Shape`] when no kernel takes `sizes`, [`GpuError::Driver`] when CUDA cannot
+    /// [`GpuError::Shape`] when no kernel takes the sizes and rules, [`GpuError::Driver`] when CUDA cannot
     /// load them.
-    pub fn new(gpu: &'g Gpu, sizes: DeltaSizes, eps: f32) -> Result<Self, GpuError> {
+    pub fn new(gpu: &'g Gpu, sizes: DeltaSizes, rules: DeltaRules) -> Result<Self, GpuError> {
         let scans = gpu.backend().delta().load(|entry| gpu.function(entry))?;
         let heads = sizes.key_heads > 0 && sizes.value_heads.is_multiple_of(sizes.key_heads);
-        let (scan, replay, many) = match (sizes.head_dim, sizes.taps) {
-            (NARROW, TAPS) if heads => {
-                let chunks = matches!(gpu.backend().delta_many(), DeltaMany::Chunks { .. });
-                let steps = chunks.then(|| format!("a delta net of heads {NARROW} wide"));
-                gpu::tell_general(steps);
-                (scans.delta_scan_16, scans.delta_replay_16, DeltaMany::Steps)
+        let DeltaSizes {
+            key_dim,
+            value_dim,
+            updates,
+            ..
+        } = sizes;
+        let built = (key_dim, value_dim, updates, rules.gate);
+        let (groups, scan, replay) = match built {
+            (16, 16, 1, OutputGate::Last) => (4, scans.delta_scan_16, scans.delta_replay_16),
+            (128, 128, 1, OutputGate::Last) => (4, scans.delta_scan_128, scans.delta_replay_128),
+            (128, 64, 3, OutputGate::First) => {
+                (8, scans.delta_scan_128_64_3, scans.delta_replay_128_64_3)
             }
-            (WIDE, TAPS) if heads => (
-                scans.delta_scan_128,
-                scans.delta_replay_128,
-                gpu.backend().delta_many(),
-            ),
-            _ => return Err(GpuError::Shape(format!("a delta net of {sizes:?}"))),
+            _ => {
+                return Err(GpuError::Shape(format!(
+                    "a delta net of {sizes:?}, {rules:?}"
+                )));
+            }
+        };
+        GpuError::unless(
+            heads && sizes.taps == TAPS,
+            format!("a delta net of {sizes:?}"),
+        )?;
+        let many = match gpu.backend().delta_many() {
+            DeltaMany::Chunks { .. } if built != (128, 128, 1, OutputGate::Last) => {
+                let heads = format!("a delta net of heads {key_dim} by {value_dim}");
+                gpu::tell_general([heads]);
+                DeltaMany::Steps
+            }
+            many => many,
         };
         let many = match many {
             DeltaMany::Chunks {
@@ -270,7 +341,8 @@ impl<'g> Delta<'g> {
         Ok(Self {
             gpu,
             sizes,
-            eps,
+            rules,
+            groups,
             scan,
             replay,
             many,
@@ -401,11 +473,11 @@ impl<'g> Delta<'g> {
         Ok(y)
     }
 
-    /// A launch of a block for each value head's matrix, a thread for `ROW_GROUPS`th of a column.
+    /// A launch of a block for each value head's matrix, a thread for a row group of a column.
     fn heads(&self) -> LaunchConfig {
         LaunchConfig {
             grid_dim: (count(self.sizes.value_heads), 1, 1),
-            block_dim: (count(ROW_GROUPS * self.sizes.head_dim), 1, 1),
+            block_dim: (count(self.groups * self.sizes.value_dim), 1, 1),
             shared_mem_bytes: 0,
         }
     }
@@ -425,7 +497,9 @@ impl<'g> Delta<'g> {
         let [key_heads, value_heads, tokens_in] =
             [sizes.key_heads, sizes.value_heads, tokens].map(int);
         let mut launch = self.gpu.launcher(&self.scan);
-        launch.arg(&inputs.channels).arg(&inputs.output);
+        for rows in &inputs.rows {
+            launch.arg(rows);
+        }
         launch.arg(inputs.gates);
         launch
             .arg(&weights.conv)
@@ -436,13 +510,17 @@ impl<'g> Delta<'g> {
             .arg(state.history.on_gpu_mut())
             .arg(state.recurrent.on_gpu_mut())
             .arg(y);
-        launch
-            .arg(&key_heads)
-            .arg(&value_heads)
-            .arg(&tokens_in)
-            .arg(&inputs.strides[0])
-            .arg(&inputs.strides[1])
-            .arg(&self.eps);
+        launch.arg(&key_heads).arg(&value_heads).arg(&tokens_in);
+        for stride in &inputs.strides {
+            launch.arg(stride);
+        }
+        let DeltaRules {
+            key_eps,
+            eps,
+            least_decay,
+            ..
+        } = &self.rules;
+        launch.arg(key_eps).arg(eps).arg(least_decay);
         let null: u64 = 0;
         let changed = steps.as_ref().map_or(0, |_| tokens - 1) * sizes.change();
         match steps.as_deref_mut() {
@@ -480,7 +558,7 @@ impl<'g> Delta<'g> {
     ) -> Result<(), GpuError> {
         let (sizes, tokens) = (self.sizes, inputs.tokens);
         let chunks = tokens.div_ceil(CHUNK);
-        let (dim, keyed, valued) = (sizes.head_dim, sizes.key_heads, sizes.value_heads);
+        let (dim, keyed, valued) = (sizes.key_dim, sizes.key_heads, sizes.value_heads);
         // SAFETY: the prep writes every chunk's images, matrices and scalars, which the walk reads.
         let (mut images, mut matrices, mut scalars, mut ends) = unsafe {
             (
@@ -495,7 +573,8 @@ impl<'g> Delta<'g> {
         let made = images.len() + matrices.len() + 2 * (scalars.len() + ends.len());
         let [key_heads, value_heads, tokens_in] = [keyed, valued, tokens].map(int);
         let mut prep = self.gpu.launcher(prep);
-        prep.arg(&inputs.channels).arg(inputs.gates);
+        prep.arg(&inputs.rows[0]).arg(&inputs.rows[1]);
+        prep.arg(inputs.gates);
         prep.arg(&weights.conv).arg(&weights.dt).arg(&weights.a);
         prep.arg(state.history.on_gpu());
         prep.arg(&mut images)
@@ -506,7 +585,8 @@ impl<'g> Delta<'g> {
             .arg(&value_heads)
             .arg(&tokens_in)
             .arg(&inputs.strides[0])
-            .arg(&self.eps);
+            .arg(&inputs.strides[1])
+            .arg(&self.rules.key_eps);
         let config = LaunchConfig {
             grid_dim: (count(chunks), count(keyed), 1),
             block_dim: (count(2 * dim), 1, 1),
@@ -519,18 +599,19 @@ impl<'g> Delta<'g> {
             Ok(())
         })?;
         let mut walk = self.gpu.launcher(walk);
-        walk.arg(&inputs.channels).arg(&inputs.output);
+        for rows in &inputs.rows {
+            walk.arg(rows);
+        }
         walk.arg(&weights.conv).arg(&weights.norm);
         walk.arg(&images).arg(&matrices).arg(&scalars).arg(&ends);
         walk.arg(state.history.on_gpu_mut())
             .arg(state.recurrent.on_gpu_mut())
             .arg(y);
-        walk.arg(&key_heads)
-            .arg(&value_heads)
-            .arg(&tokens_in)
-            .arg(&inputs.strides[0])
-            .arg(&inputs.strides[1])
-            .arg(&self.eps);
+        walk.arg(&key_heads).arg(&value_heads).arg(&tokens_in);
+        for stride in &inputs.strides {
+            walk.arg(stride);
+        }
+        walk.arg(&self.rules.eps);
         let config = LaunchConfig {
             grid_dim: (count(valued), 1, 1),
             block_dim: (count(2 * dim), 1, 1),

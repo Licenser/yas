@@ -101,7 +101,7 @@ fn the_models_metadata_reads_as_its_shape() {
     let delta = &config.delta;
     assert_eq!(
         (
-            delta.head_dim,
+            delta.key_dim,
             delta.key_heads,
             delta.value_heads,
             delta.taps

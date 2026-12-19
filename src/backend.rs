@@ -171,12 +171,14 @@ group! {
 
 group! {
     /// The kernels of `kernels/delta.cuh` that run a call's tokens in order, a block a value head,
-    /// by the width of the heads.
+    /// by the width of the heads, or of keys and values and the updates of a token.
     Delta in delta {
         delta_scan_16,
         delta_scan_128,
+        delta_scan_128_64_3,
         delta_replay_16,
         delta_replay_128,
+        delta_replay_128_64_3,
     }
 }
 

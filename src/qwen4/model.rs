@@ -6,7 +6,9 @@ mod tests;
 
 use crate::attention::kept::KeyValues;
 use crate::attention::{AttentionKernels, HeadsIn, Mask, Picks, Prepare, Stored};
-use crate::delta::{Delta, DeltaState, DeltaSteps, DeltaWeights, Projected};
+use crate::delta::{
+    Delta, DeltaRules, DeltaState, DeltaSteps, DeltaWeights, OutputGate, Projected,
+};
 use crate::drafting::behind;
 use crate::drafting::next_token::{NextNotes, NextRows};
 use crate::experts::activation::Activation;
@@ -371,7 +373,13 @@ impl<'a> Model<'a> {
     ) -> Result<Self, LoadError> {
         let gpu = places.first().ok_or(LoadError::NoGpu)?;
         let kernels = Kernels::for_model(gpu, &config)?;
-        let delta = Delta::new(gpu, config.delta, config.norm_eps)?;
+        let rules = DeltaRules {
+            gate: OutputGate::Last,
+            key_eps: config.norm_eps,
+            eps: config.norm_eps,
+            least_decay: f32::NEG_INFINITY,
+        };
+        let delta = Delta::new(gpu, config.delta, rules)?;
         let tensors = Tensors::new(gguf).with_loras(loras);
         let few = Arc::new(gpu.upload(&[1.0_f32; FEW])?);
         let layers = (config.layers.iter().enumerate())
@@ -644,7 +652,7 @@ impl<'a> Model<'a> {
                 )?,
                 dt: up(tensors.floats(&name("ssm_dt.bias"), &[heads])?)?,
                 a: up(tensors.floats(&name("ssm_a"), &[heads])?)?,
-                norm: up(tensors.floats(&name("ssm_norm.weight"), &[sizes.head_dim])?)?,
+                norm: up(tensors.floats(&name("ssm_norm.weight"), &[sizes.value_dim])?)?,
             },
         })
     }

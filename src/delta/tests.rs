@@ -1,4 +1,4 @@
-use super::{Delta, DeltaSizes, DeltaState, DeltaWeights, Projected};
+use super::{Delta, DeltaRules, DeltaSizes, DeltaState, DeltaWeights, OutputGate, Projected};
 use crate::gpu::{Gpu, architecture, each_architecture, gpu_of};
 use crate::sequence::fixture::{Only, only};
 use crate::sequence::{STEP, Sequence};
@@ -7,30 +7,70 @@ use proptest::prelude::*;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
-const EPS: f32 = 1e-6;
+/// A delta net: its sizes, and how it computes the rest.
+type Net = (DeltaSizes, DeltaRules);
+
+/// The rules of a net that gates its outputs last.
+const GATED_LAST: DeltaRules = DeltaRules {
+    gate: OutputGate::Last,
+    key_eps: 1e-6,
+    eps: 1e-6,
+    least_decay: f32::NEG_INFINITY,
+};
 
 /// Sizes small enough to read by hand, two value heads to a key head.
-const SMALL: DeltaSizes = DeltaSizes {
-    head_dim: 16,
-    key_heads: 2,
-    value_heads: 4,
-    taps: 4,
-};
+const SMALL: Net = (
+    DeltaSizes {
+        key_dim: 16,
+        value_dim: 16,
+        key_heads: 2,
+        value_heads: 4,
+        updates: 1,
+        taps: 4,
+    },
+    GATED_LAST,
+);
 
-/// Qwen4-35B-A3B's sizes.
-const MODEL: DeltaSizes = DeltaSizes {
-    head_dim: 128,
-    key_heads: 16,
-    value_heads: 32,
-    taps: 4,
-};
+/// Qwen4-35B-A3B's net.
+const MODEL: Net = (
+    DeltaSizes {
+        key_dim: 128,
+        value_dim: 128,
+        key_heads: 16,
+        value_heads: 32,
+        updates: 1,
+        taps: 4,
+    },
+    GATED_LAST,
+);
 
 /// The model's head width with few heads, for calls long enough for the chunked form.
-const FEW_HEADS: DeltaSizes = DeltaSizes {
-    key_heads: 2,
-    value_heads: 4,
-    ..MODEL
-};
+const FEW_HEADS: Net = (
+    DeltaSizes {
+        key_heads: 2,
+        value_heads: 4,
+        ..MODEL.0
+    },
+    GATED_LAST,
+);
+
+/// Mistral 5's net with few heads, its decays bounded where half of the drawn ones are.
+const THRICE: Net = (
+    DeltaSizes {
+        key_dim: 128,
+        value_dim: 64,
+        key_heads: 3,
+        value_heads: 3,
+        updates: 3,
+        taps: 4,
+    },
+    DeltaRules {
+        gate: OutputGate::First,
+        key_eps: 1e-6,
+        eps: 1e-5,
+        least_decay: -0.5,
+    },
+);
 
 /// The largest normalized error allowed in the outputs and in the state.
 #[derive(Clone, Copy)]
@@ -60,17 +100,19 @@ struct Weights {
 }
 
 impl Weights {
-    fn drawn(sizes: DeltaSizes, rng: &mut StdRng) -> Self {
+    fn drawn((sizes, rules): Net, rng: &mut StdRng) -> Self {
         let heads = sizes.value_heads;
+        let norms = match rules.gate {
+            OutputGate::Last => sizes.value_dim,
+            OutputGate::First => sizes.output(),
+        };
         Self {
             conv: drawn(sizes.channels() * sizes.taps, 0.5, rng),
             dt: drawn(heads, 1.0, rng),
             a: (0..heads)
                 .map(|_| -rng.random_range(-2.0_f32..1.0).exp())
                 .collect(),
-            norm: (0..sizes.head_dim)
-                .map(|_| rng.random_range(0.5..1.5))
-                .collect(),
+            norm: (0..norms).map(|_| rng.random_range(0.5..1.5)).collect(),
         }
     }
 
@@ -99,6 +141,7 @@ fn inputs(sizes: DeltaSizes, tokens: usize, rng: &mut StdRng) -> (Vec<f32>, Vec<
 /// A sequence's state in f64 and the layer's five steps in plain loops, a token at a time.
 struct Reference {
     sizes: DeltaSizes,
+    rules: DeltaRules,
     /// By channel, its last `taps - 1` inputs, oldest first.
     history: Vec<f64>,
     /// By value head, its matrix, a row a key dimension.
@@ -106,12 +149,12 @@ struct Reference {
 }
 
 impl Reference {
-    fn new(sizes: DeltaSizes) -> Self {
-        let dim = sizes.head_dim;
+    fn new((sizes, rules): Net) -> Self {
         Self {
             sizes,
+            rules,
             history: vec![0.0; sizes.channels() * (sizes.taps - 1)],
-            recurrent: vec![0.0; sizes.value_heads * dim * dim],
+            recurrent: vec![0.0; sizes.value_heads * sizes.key_dim * sizes.value_dim],
         }
     }
 
@@ -133,8 +176,9 @@ impl Reference {
     /// heads normalized.
     fn convolved(&mut self, weights: &Weights, row: &[f32]) -> Vec<f64> {
         let DeltaSizes {
-            head_dim,
+            key_dim,
             key_heads,
+            updates,
             taps,
             ..
         } = self.sizes;
@@ -154,14 +198,17 @@ impl Reference {
             history.rotate_left(1);
             history[held - 1] = x;
         }
-        let scale = 1.0 / f64::from(u32::try_from(head_dim).unwrap()).sqrt();
-        for (n, head) in h[..2 * key_heads * head_dim]
-            .chunks_mut(head_dim)
+        let scale = match self.rules.gate {
+            OutputGate::Last => 1.0 / f64::from(u32::try_from(key_dim).unwrap()).sqrt(),
+            OutputGate::First => 1.0,
+        };
+        for (n, head) in h[..(1 + updates) * key_heads * key_dim]
+            .chunks_mut(key_dim)
             .enumerate()
         {
             let squares: f64 = head.iter().map(|v| v * v).sum();
             let query = if n < key_heads { scale } else { 1.0 };
-            let by = query / (squares + f64::from(EPS)).sqrt();
+            let by = query / (squares + f64::from(self.rules.key_eps)).sqrt();
             for value in head.iter_mut() {
                 *value *= by;
             }
@@ -169,7 +216,7 @@ impl Reference {
         h
     }
 
-    /// Steps 3 to 5 of each value head: the gates, the delta rule's update and the read, and the
+    /// Steps 3 to 5 of each value head: the gates, the delta rule's updates and the read, and the
     /// output's norm and gate.
     fn token(
         &mut self,
@@ -179,64 +226,82 @@ impl Reference {
         gates: &[f32],
     ) -> Vec<f64> {
         let DeltaSizes {
-            head_dim: dim,
+            key_dim,
+            value_dim,
             key_heads,
             value_heads,
+            updates,
             ..
         } = self.sizes;
-        let mut out = Vec::with_capacity(value_heads * dim);
+        let mut out = Vec::with_capacity(value_heads * value_dim);
+        let (keys, values) = h.split_at((1 + updates) * key_heads * key_dim);
         for head in 0..value_heads {
             let key = head % key_heads;
-            let q = &h[key * dim..][..dim];
-            let k = &h[(key_heads + key) * dim..][..dim];
-            let v = &h[(2 * key_heads + head) * dim..][..dim];
-            let beta = sigmoid(f64::from(gates[head]));
-            let decay_in = f64::from(gates[value_heads + head]) + f64::from(weights.dt[head]);
+            let q = &keys[key * key_dim..][..key_dim];
+            let decay_in =
+                f64::from(gates[updates * value_heads + head]) + f64::from(weights.dt[head]);
             let softplus = if decay_in > 20.0 {
                 decay_in
             } else {
                 decay_in.exp().ln_1p()
             };
-            let decay = (softplus * f64::from(weights.a[head])).exp();
-            let matrix = &mut self.recurrent[head * dim * dim..][..dim * dim];
-            let read = delta_rule(matrix, decay, beta, (q, k, v));
-            let squares: f64 = read.iter().map(|o| o * o).sum();
-            let by =
-                1.0 / (squares / f64::from(u32::try_from(dim).unwrap()) + f64::from(EPS)).sqrt();
-            let gate = &output_gates[head * dim..][..dim];
-            out.extend(
-                (0..dim).map(|j| {
-                    read[j] * by * f64::from(weights.norm[j]) * sigmoid(f64::from(gate[j]))
-                }),
-            );
+            let log = softplus * f64::from(weights.a[head]);
+            let decay = log.max(f64::from(self.rules.least_decay)).exp();
+            let matrix = &mut self.recurrent[head * key_dim * value_dim..][..key_dim * value_dim];
+            for value in matrix.iter_mut() {
+                *value *= decay;
+            }
+            for u in 0..updates {
+                let beta = sigmoid(f64::from(gates[u * value_heads + head]));
+                let k = &keys[((1 + u) * key_heads + key) * key_dim..][..key_dim];
+                let v = &values[(u * value_heads + head) * value_dim..][..value_dim];
+                delta_rule(matrix, beta, k, v);
+            }
+            let mut read: Vec<f64> = (0..value_dim)
+                .map(|j| (0..key_dim).map(|i| matrix[i * value_dim + j] * q[i]).sum())
+                .collect();
+            let gate = output_gates[head * value_dim..][..value_dim].iter();
+            let gate: Vec<f64> = gate.map(|&z| sigmoid(f64::from(z))).collect();
+            let norm = match self.rules.gate {
+                OutputGate::Last => &weights.norm[..],
+                OutputGate::First => {
+                    for (j, o) in read.iter_mut().enumerate() {
+                        *o *= f64::from(output_gates[head * value_dim + j]) * gate[j];
+                    }
+                    &weights.norm[head * value_dim..][..value_dim]
+                }
+            };
+            let mean = read.iter().map(|o| o * o).sum::<f64>()
+                / f64::from(u32::try_from(value_dim).unwrap());
+            let by = 1.0 / (mean + f64::from(self.rules.eps)).sqrt();
+            out.extend((0..value_dim).map(|j| {
+                let normed = read[j] * by * f64::from(norm[j]);
+                match self.rules.gate {
+                    OutputGate::Last => normed * gate[j],
+                    OutputGate::First => normed,
+                }
+            }));
         }
         out
     }
 }
 
-/// Step 4 on one value head's `matrix`, a row a key dimension: decays it, updates it by the delta
-/// rule, and reads it with the query.
-fn delta_rule(
-    matrix: &mut [f64],
-    decay: f64,
-    beta: f64,
-    (q, k, v): (&[f64], &[f64], &[f64]),
-) -> Vec<f64> {
-    let dim = q.len();
-    for value in matrix.iter_mut() {
-        *value *= decay;
-    }
-    let delta: Vec<f64> = (0..dim)
-        .map(|j| (v[j] - (0..dim).map(|i| matrix[i * dim + j] * k[i]).sum::<f64>()) * beta)
+/// Updates one value head's `matrix`, a row a key dimension, by the delta rule.
+fn delta_rule(matrix: &mut [f64], beta: f64, k: &[f64], v: &[f64]) {
+    let width = v.len();
+    let read = |j: usize| {
+        k.iter()
+            .zip(matrix[j..].iter().step_by(width))
+            .map(|(k, m)| m * k)
+    };
+    let delta: Vec<f64> = (v.iter().enumerate())
+        .map(|(j, v)| (v - read(j).sum::<f64>()) * beta)
         .collect();
-    for i in 0..dim {
-        for j in 0..dim {
-            matrix[i * dim + j] += k[i] * delta[j];
+    for (row, k) in matrix.chunks_exact_mut(width).zip(k) {
+        for (value, delta) in row.iter_mut().zip(&delta) {
+            *value += k * delta;
         }
     }
-    (0..dim)
-        .map(|j| (0..dim).map(|i| matrix[i * dim + j] * q[i]).sum())
-        .collect()
 }
 
 fn sigmoid(x: f64) -> f64 {
@@ -292,16 +357,17 @@ fn forward(
 
 /// Calls of `calls` tokens one after another on each GPU match the reference's outputs and its
 /// state after the last.
-fn matches_the_reference(sizes: DeltaSizes, calls: &[usize], tolerance: Tolerance) {
+fn matches_the_reference(net: Net, calls: &[usize], tolerance: Tolerance) {
+    let (sizes, rules) = net;
     let mut rng = StdRng::seed_from_u64(7);
-    let weights = Weights::drawn(sizes, &mut rng);
+    let weights = Weights::drawn(net, &mut rng);
     let tokens = calls.iter().sum();
     let (projected, gates) = inputs(sizes, tokens, &mut rng);
     for gpu in each_architecture() {
-        let delta = Delta::new(gpu, sizes, EPS).unwrap();
+        let delta = Delta::new(gpu, sizes, rules).unwrap();
         let on_gpu = weights.on(gpu);
         let mut state = state(&delta);
-        let mut reference = Reference::new(sizes);
+        let mut reference = Reference::new(net);
         let mut from = 0;
         for &call in calls {
             let range = from..from + call;
@@ -346,6 +412,12 @@ fn model_heads_match_the_reference() {
     matches_the_reference(MODEL, &[1, 2, 5, 1], SINGLE);
 }
 
+/// Three updates a token, values half as wide as keys, outputs gated first and decays bounded.
+#[test]
+fn several_updates_match_the_reference() {
+    matches_the_reference(THRICE, &[1, 2, 5, 1], SINGLE);
+}
+
 /// Calls in chunks, each with a part chunk last, around a token alone: the history passes between
 /// the two forms.
 #[test]
@@ -353,28 +425,35 @@ fn chunked_calls_match_the_reference() {
     matches_the_reference(FEW_HEADS, &[60, 1, 30], HALVES);
 }
 
-/// The output's gates in rows of their own give the bits of those behind the channels, to the
-/// outputs and to the state, a token at a time and in chunks.
+/// Projections in rows of their own give the bits of those in one row, to the outputs and to the
+/// state, a token at a time and in chunks.
 #[test]
-fn output_gates_apart_give_the_same_bits() {
-    for (sizes, tokens) in [(SMALL, 5), (MODEL, 1), (FEW_HEADS, 60)] {
+fn projections_apart_give_the_same_bits() {
+    for (net, tokens) in [(SMALL, 5), (MODEL, 1), (FEW_HEADS, 60), (THRICE, 5)] {
+        let (sizes, rules) = net;
         let mut rng = StdRng::seed_from_u64(11);
-        let weights = Weights::drawn(sizes, &mut rng);
+        let weights = Weights::drawn(net, &mut rng);
         let (projected, gates) = inputs(sizes, tokens, &mut rng);
-        let rows = || projected.chunks_exact(sizes.projected());
-        let channels: Vec<f32> = rows()
-            .flat_map(|row| &row[..sizes.channels()])
-            .copied()
-            .collect();
-        let outputs: Vec<f32> = rows()
-            .flat_map(|row| &row[sizes.channels()..])
-            .copied()
-            .collect();
+        let part = |from: usize, width: usize| -> Vec<f32> {
+            let rows = projected.chunks_exact(sizes.projected());
+            rows.flat_map(|row| &row[from..from + width])
+                .copied()
+                .collect()
+        };
+        let [queries, keys, values] = sizes.kinds();
+        let channels = part(0, sizes.channels());
+        let outputs = part(sizes.channels(), sizes.output());
+        let kinds = [
+            part(0, queries),
+            part(queries, keys),
+            part(queries + keys, values),
+        ];
         for gpu in each_architecture() {
-            let delta = Delta::new(gpu, sizes, EPS).unwrap();
+            let delta = Delta::new(gpu, sizes, rules).unwrap();
             let on_gpu = weights.on(gpu);
             let [projected, channels, outputs, gates] =
                 [&projected, &channels, &outputs, &gates].map(|rows| gpu.upload(rows).unwrap());
+            let [q, k, v] = kinds.each_ref().map(|rows| gpu.upload(rows).unwrap());
             let ran = |projected| {
                 let mut state = state(&delta);
                 let held = &mut state.parts_mut().held;
@@ -385,10 +464,12 @@ fn output_gates_apart_give_the_same_bits() {
                     .map(|values| bits(&gpu.download(values).unwrap()))
             };
             let together = ran(Projected::Together(&projected));
-            assert!(
-                ran(Projected::Apart([&channels, &outputs])) == together,
-                "{sizes:?}"
-            );
+            for apart in [
+                Projected::Apart([&channels, &outputs]),
+                Projected::Each([&q, &k, &v, &outputs]),
+            ] {
+                assert!(ran(apart) == together, "{sizes:?}");
+            }
         }
     }
 }
@@ -403,15 +484,20 @@ proptest! {
     /// A call's tokens give the same outputs and state as the same tokens split into two calls:
     /// each token's work depends on the state it finds, not on the call it comes in.
     #[test]
-    fn one_call_equals_two(tokens in 2_usize..12, split in 1_usize..11, seed: u64) {
+    fn one_call_equals_two(
+        net in prop::sample::select([SMALL, THRICE].as_slice()),
+        tokens in 2_usize..12,
+        split in 1_usize..11,
+        seed: u64,
+    ) {
         let split = split.min(tokens - 1);
-        let sizes = SMALL;
+        let (sizes, rules) = net;
         let mut rng = StdRng::seed_from_u64(seed);
-        let weights = Weights::drawn(sizes, &mut rng);
+        let weights = Weights::drawn(net, &mut rng);
         let (projected, gates) = inputs(sizes, tokens, &mut rng);
         let inputs = (projected.as_slice(), gates.as_slice());
         for gpu in each_architecture() {
-            let delta = Delta::new(gpu, sizes, EPS).unwrap();
+            let delta = Delta::new(gpu, sizes, rules).unwrap();
             let on_gpu = weights.on(gpu);
             let mut once = state(&delta);
             let whole = forward(&delta, &on_gpu, inputs, 0..tokens, &mut once);
@@ -433,18 +519,19 @@ proptest! {
     #[test]
     fn calls_taken_back_equal_shorter_calls(
         architecture in architecture(),
-        sizes in prop::sample::select([SMALL, MODEL].as_slice()),
+        net in prop::sample::select([SMALL, MODEL, THRICE].as_slice()),
         tokens in 2..=STEP,
         kept in 1..=STEP,
         seed: u64,
     ) {
         let kept = kept.min(tokens);
+        let (sizes, rules) = net;
         let mut rng = StdRng::seed_from_u64(seed);
-        let weights = Weights::drawn(sizes, &mut rng);
+        let weights = Weights::drawn(net, &mut rng);
         let (projected, gates) = inputs(sizes, 1 + 2 * tokens + 2, &mut rng);
         let inputs = (projected.as_slice(), gates.as_slice());
         let gpu = gpu_of(architecture);
-        let delta = Delta::new(gpu, sizes, EPS).unwrap();
+        let delta = Delta::new(gpu, sizes, rules).unwrap();
         let on_gpu = weights.on(gpu);
         let mut short = state(&delta);
         forward(&delta, &on_gpu, inputs, 0..1, &mut short);

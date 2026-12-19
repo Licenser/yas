@@ -1,4 +1,4 @@
-// The gated delta net's kernels: a causal convolution, then per value head an S x S matrix by the delta rule.
+// The gated delta net's kernels: a causal convolution, then per value head a matrix by the delta rule.
 
 #pragma once
 
@@ -9,9 +9,6 @@
 
 #include "architecture.cuh"
 #include "reduce.cuh"
-
-// Groups a head's rows split into: lanes 8 apart hold rows of the same column, a warp 8 columns.
-constexpr int ROW_GROUPS = 4, WARP_COLUMNS = 32 / ROW_GROUPS;
 
 // The sum of `value` over the lanes whose numbers differ in the bits from `FIRST` down to `LAST`, in each of them.
 template <int FIRST, int LAST>
@@ -44,125 +41,172 @@ __device__ __forceinline__ float sum_of(const float* at) {
 
 __device__ __forceinline__ float sigmoid_of(float x) { return __fdividef(1.0f, 1.0f + __expf(-x)); }
 
-// Floats of what a token changes at a value head, as delta.rs lays it out: the inputs of its query, key and value
-// channels, its key, what each column of the matrix gains along the key, and the decay.
-template <int S>
-constexpr int CHANGE = 5 * S + 1;
+// Where a token's output is gated: by a sigmoid once it is normed, or by a SiLU before; a net that gates first leaves
+// its queries at unit length and norms each head by weights of its own.
+enum class Gate { LAST, FIRST };
 
-// One sequence's tokens in order at one layer, a block of ROW_GROUPS * S threads a value head, layouts as in delta.rs:
-// `width` floats from a token's channels in `projected` to the next's, `output_width` between its `output_gates`.
-// Outputs normalize behind the next token's barrier. With `changes`, what each token but the last changes goes there
-// and the state after them to `next_history` and `next_state`, else over the one before.
-template <int S, int K>
-__device__ __forceinline__ void delta_scan(const float* __restrict__ projected, const float* __restrict__ output_gates,
-                                           const float* __restrict__ gates, const float* __restrict__ conv,
-                                           const float* __restrict__ dt, const float* __restrict__ a,
-                                           const float* __restrict__ norm, float* __restrict__ history,
-                                           float* __restrict__ state, float* __restrict__ y, int key_heads,
-                                           int value_heads, int tokens, int width, int output_width, float eps,
-                                           float* __restrict__ next_history, float* __restrict__ next_state,
-                                           float* __restrict__ changes) {
-    static_assert(S % 16 == 0 && (S < 32 ? 32 % S == 0 : S % 32 == 0), "whole warps of a head");
-    constexpr int ROWS = S / ROW_GROUPS, LANES = S < 32 ? S : 32, PARTS = S / LANES, WARPS = S / WARP_COLUMNS;
+// The channels a head convolves for a token, a query D wide and U keys and values, D and V wide. Floats of what the
+// token changes at the head, as delta.rs lays it out: these channels' inputs, the keys, what each column of the matrix
+// gains along each key, and the decay.
+template <int D, int V, int U>
+constexpr int CHANNELS = D + U * (D + V);
+template <int D, int V, int U>
+constexpr int CHANGE = CHANNELS<D, V, U> + U * (D + V) + 1;
+
+// A channel a thread convolves: its inputs, `width` floats from a token's to the next's, taps and inputs so far, and
+// where its output goes, `step` floats further on for an odd token.
+template <int K>
+struct Channel {
+    const float* in;
+    float *held, *kept;
+    size_t width;
+    int step;
+    float x, w[K], window[K - 1];
+};
+
+// One sequence's tokens in order at one layer, a block of GROUPS * V threads a value head, layouts as in delta.rs: a
+// token's queries, keys, values and output gates in rows of their own widths. A token updates the D x V matrix by each
+// of its U keys in turn, decays it before the first and reads it after the last. Outputs normalize behind the next
+// token's barrier. With `changes`, what each token but the last changes goes there and the state after them to
+// `next_history` and `next_state`, else over the one before.
+template <int D, int V, int U, int K, int GROUPS, Gate GATE>
+__device__ __forceinline__ void delta_scan(
+    const float* __restrict__ queries, const float* __restrict__ keys_in, const float* __restrict__ values_in,
+    const float* __restrict__ output_gates, const float* __restrict__ gates, const float* __restrict__ conv,
+    const float* __restrict__ dt, const float* __restrict__ a, const float* __restrict__ norm,
+    float* __restrict__ history, float* __restrict__ state, float* __restrict__ y, int key_heads, int value_heads,
+    int tokens, int query_width, int key_width, int value_width, int gate_width, float key_eps, float eps,
+    float least_decay, float* __restrict__ next_history, float* __restrict__ next_state,
+    float* __restrict__ changes) {
+    static_assert(D % 16 == 0 && (D < 32 ? 32 % D == 0 : D % 32 == 0), "whole warps of a head");
+    // Lanes COLUMNS apart hold rows of the same column, a warp COLUMNS columns.
+    constexpr int ROWS = D / GROUPS, COLUMNS = 32 / GROUPS, WARPS = V / COLUMNS, THREADS = GROUPS * V;
+    constexpr int LANES = D < 32 ? D : 32, PARTS = D / LANES;
+    constexpr int ALL = CHANNELS<D, V, U>, PASSES = (ALL + THREADS - 1) / THREADS, KEYED = (1 + U) * D;
+    static_assert(ALL % THREADS + U <= THREADS, "threads left for the gates");
     // A row group's queries or keys lie 4 floats past the group before's, so that the groups' loads take other banks.
     constexpr int STRIDE = ROWS + 4;
-    // A token's q and k by row group, v, squares, gates and output squares, two of each by parity, apart from reads.
-    __shared__ __align__(16) float keys[2][2][ROW_GROUPS * STRIDE];
-    __shared__ float values[2][S];
-    __shared__ __align__(16) float squares[2][2][PARTS];
-    __shared__ float gated[2][2];
+    // A token's q and ks by row group, vs, squares, gates and output squares, two of each by parity, apart from reads.
+    __shared__ __align__(16) float keys[2][1 + U][GROUPS * STRIDE];
+    __shared__ float values[2][U][V];
+    __shared__ __align__(16) float squares[2][1 + U][PARTS];
+    __shared__ float gated[2][U + 1];
     __shared__ __align__(16) float outputs[2][WARPS];
     const int head = blockIdx.x, key = head % key_heads, tid = threadIdx.x;
-    const int lane = tid % 32, warp = tid / 32, column = warp * WARP_COLUMNS + lane % WARP_COLUMNS,
-              group = lane / WARP_COLUMNS;
+    const int lane = tid % 32, warp = tid / 32, column = warp * COLUMNS + lane % COLUMNS, group = lane / COLUMNS;
 
-    // The convolution's channel: query, key or value.
-    const int kind = tid / S, at = tid % S;
-    const bool convolves = tid < 3 * S, normalized = tid < 2 * S;
-    const int channel = (kind == 0 ? key : kind == 1 ? key_heads + key : 2 * key_heads + head) * S + at;
-    float* const kept = kind < 2 ? &keys[0][kind][(at / ROWS) * STRIDE + at % ROWS] : &values[0][at];
-    const int parity_step = kind < 2 ? 2 * ROW_GROUPS * STRIDE : S;
-    float* const held = history + static_cast<size_t>(head) * (K - 1) * 3 * S + tid;
-    float w[K] = {}, window[K - 1] = {};
-    if (convolves) {
+    // The thread's channels: of the query, then of the keys, then of the values.
+    Channel<K> mine[PASSES] = {};
 #pragma unroll
-        for (int i = 0; i < K; ++i) {
-            w[i] = conv[static_cast<size_t>(channel) * K + i];
-        }
+    for (int n = 0; n < PASSES; ++n) {
+        const int c = tid + n * THREADS;
+        if (c < ALL) {
+            const bool keyed = c < KEYED;
+            const int kind = keyed ? c / D : (c - KEYED) / V, at = keyed ? c % D : (c - KEYED) % V;
+            const int own = keyed ? (kind * key_heads + key) * D + at : (kind * value_heads + head) * V + at;
+            const size_t channel = keyed ? own : static_cast<size_t>(KEYED) * key_heads + own;
+            Channel<K>& one = mine[n];
+            one.in = !keyed ? values_in + own : kind == 0 ? queries + own : keys_in + (own - key_heads * D);
+            one.width = !keyed ? value_width : kind == 0 ? query_width : key_width;
+            one.kept = keyed ? &keys[0][kind][at / ROWS * STRIDE + at % ROWS] : &values[0][kind][at];
+            one.step = keyed ? (1 + U) * GROUPS * STRIDE : U * V;
+            one.held = history + static_cast<size_t>(head) * (K - 1) * ALL + c;
+            one.x = *one.in;
 #pragma unroll
-        for (int i = 0; i < K - 1; ++i) {
-            window[i] = held[i * 3 * S];
+            for (int i = 0; i < K; ++i) {
+                one.w[i] = conv[channel * K + i];
+            }
+#pragma unroll
+            for (int i = 0; i < K - 1; ++i) {
+                one.window[i] = one.held[i * ALL];
+            }
         }
     }
-    const bool gates_head = tid == 3 * S;
-    const float bias = gates_head ? dt[head] : 0.0f, rate = gates_head ? a[head] : 0.0f;
+    // The threads after the last channel's each work out a beta, the first of them the decay too.
+    const int update = tid - ALL % THREADS;
+    const bool gates_head = update >= 0 && update < U, decays = update == 0;
+    const int beta_at = update * value_heads + head, decay_at = U * value_heads + head;
+    const float bias = decays ? dt[head] : 0.0f, rate = decays ? a[head] : 0.0f;
 
-    float* const matrix =
-        state + static_cast<size_t>(head) * S * S + static_cast<size_t>(group) * ROWS * S + column;
+    float* const matrix = state + static_cast<size_t>(head) * D * V + static_cast<size_t>(group) * ROWS * V + column;
     float m[ROWS];
 #pragma unroll
     for (int r = 0; r < ROWS; ++r) {
-        m[r] = matrix[static_cast<size_t>(r) * S];
+        m[r] = matrix[static_cast<size_t>(r) * V];
     }
     const bool writes = group == 0;
-    const float scale = writes ? norm[column] : 0.0f;
-    const int gate_at = head * S + column;
-    float* const out = y + static_cast<size_t>(head) * S + column;
-    const float query_scale = rsqrtf(static_cast<float>(S));
+    const float scale = writes ? norm[(GATE == Gate::FIRST ? head * V : 0) + column] : 0.0f;
+    const int gate_at = head * V + column;
+    float* const out = y + static_cast<size_t>(head) * V + column;
+    const float query_scale = rsqrtf(static_cast<float>(D));
 
     // Each token's inputs load while the token before runs; its output waits for the next token's barrier.
-    float x = convolves ? projected[channel] : 0.0f, z = writes ? output_gates[gate_at] : 0.0f;
-    float b = gates_head ? gates[head] : 0.0f, decay_in = gates_head ? gates[value_heads + head] : 0.0f;
+    float z = writes ? output_gates[gate_at] : 0.0f;
+    float b = gates_head ? gates[beta_at] : 0.0f, decay_in = decays ? gates[decay_at] : 0.0f;
     float o_before = 0.0f, z_before = 0.0f;
     const auto write_before = [&](int t) {
-        const float by = rsqrtf(sum_of<WARPS>(outputs[(t - 1) & 1]) / S + eps);
-        out[static_cast<size_t>(t - 1) * value_heads * S] = o_before * by * scale * sigmoid_of(z_before);
+        const float by = rsqrtf(sum_of<WARPS>(outputs[(t - 1) & 1]) / V + eps);
+        const float normed = o_before * by * scale;
+        out[static_cast<size_t>(t - 1) * value_heads * V] =
+            GATE == Gate::LAST ? normed * sigmoid_of(z_before) : normed;
     };
     for (int t = 0; t < tokens; ++t) {
         const int p = t & 1;
         const bool next = t + 1 < tokens, keeps = next && changes != nullptr;
-        float* const change = changes + (static_cast<size_t>(t) * value_heads + head) * CHANGE<S>;
+        float* const change = changes + (static_cast<size_t>(t) * value_heads + head) * CHANGE<D, V, U>;
         const size_t after = t + 1;
-        const float x_next = convolves && next ? projected[after * width + channel] : 0.0f;
-        const float z_next = writes && next ? output_gates[after * output_width + gate_at] : 0.0f;
-        const float* const gates_next = gates + after * 2 * value_heads;
-        const float b_next = gates_head && next ? gates_next[head] : 0.0f;
-        const float decay_in_next = gates_head && next ? gates_next[value_heads + head] : 0.0f;
+        float x_next[PASSES];
+#pragma unroll
+        for (int n = 0; n < PASSES; ++n) {
+            x_next[n] = tid + n * THREADS < ALL && next ? mine[n].in[after * mine[n].width] : 0.0f;
+        }
+        const float z_next = writes && next ? output_gates[after * gate_width + gate_at] : 0.0f;
+        const float* const gates_next = gates + after * (U + 1) * value_heads;
+        const float b_next = gates_head && next ? gates_next[beta_at] : 0.0f;
+        const float decay_in_next = decays && next ? gates_next[decay_at] : 0.0f;
 
-        if (convolves) {
-            float sum = w[K - 1] * x;
 #pragma unroll
-            for (int i = 0; i < K - 1; ++i) {
-                sum = fmaf(w[i], window[i], sum);
-            }
+        for (int n = 0; n < PASSES; ++n) {
+            const int c = tid + n * THREADS;
+            if (c < ALL) {
+                Channel<K>& one = mine[n];
+                float sum = one.w[K - 1] * one.x;
 #pragma unroll
-            for (int i = 0; i + 1 < K - 1; ++i) {
-                window[i] = window[i + 1];
-            }
-            window[K - 2] = x;
-            const float h = __fdividef(sum, 1.0f + __expf(-sum));
-            kept[p * parity_step] = h;
-            if (keeps) {
-                change[tid] = x;
-                if (kind == 1) {
-                    change[3 * S + at] = h;
+                for (int i = 0; i < K - 1; ++i) {
+                    sum = fmaf(one.w[i], one.window[i], sum);
                 }
-            }
-            if (normalized) {
-                const float square = lanes_sum<LANES / 2, 1>(h * h);
-                if (at % LANES == 0) {
-                    squares[p][kind][at / LANES] = square;
+#pragma unroll
+                for (int i = 0; i + 1 < K - 1; ++i) {
+                    one.window[i] = one.window[i + 1];
                 }
+                one.window[K - 2] = one.x;
+                const float h = __fdividef(sum, 1.0f + __expf(-sum));
+                one.kept[p * one.step] = h;
+                if (keeps) {
+                    change[c] = one.x;
+                    if (c >= D && c < KEYED) {
+                        change[ALL + c - D] = h;
+                    }
+                }
+                if (c < KEYED) {
+                    const float square = lanes_sum<LANES / 2, 1>(h * h);
+                    if (c % LANES == 0) {
+                        squares[p][c / D][c % D / LANES] = square;
+                    }
+                }
+                one.x = x_next[n];
             }
         }
         if (gates_head) {
+            gated[p][update] = sigmoid_of(b);
+        }
+        if (decays) {
             const float in = decay_in + bias;
             const float softplus = in > 20.0f ? in : log1pf(expf(in));
-            gated[p][0] = sigmoid_of(b);
-            const float decay = expf(softplus * rate);
-            gated[p][1] = decay;
+            const float decay = expf(fmaxf(softplus * rate, least_decay));
+            gated[p][U] = decay;
             if (keeps) {
-                change[5 * S] = decay;
+                change[CHANGE<D, V, U> - 1] = decay;
             }
         }
         __syncthreads();
@@ -170,46 +214,55 @@ __device__ __forceinline__ void delta_scan(const float* __restrict__ projected, 
         if (writes && t > 0) {
             write_before(t);
         }
-        const float by_q = query_scale * rsqrtf(sum_of<PARTS>(squares[p][0]) + eps);
-        const float by_k = rsqrtf(sum_of<PARTS>(squares[p][1]) + eps);
-        const float beta = gated[p][0], decay = gated[p][1];
+        const float to_unit = rsqrtf(sum_of<PARTS>(squares[p][0]) + key_eps);
+        const float by_q = GATE == Gate::LAST ? query_scale * to_unit : to_unit;
         const float4* const q = reinterpret_cast<const float4*>(&keys[p][0][group * STRIDE]);
-        const float4* const k = reinterpret_cast<const float4*>(&keys[p][1][group * STRIDE]);
-        float reads[4] = {};
-#pragma unroll
-        for (int c = 0; c < ROWS / 4; ++c) {
-            const float4 k4 = k[c];
-            reads[0] = fmaf(m[4 * c], k4.x, reads[0]);
-            reads[1] = fmaf(m[4 * c + 1], k4.y, reads[1]);
-            reads[2] = fmaf(m[4 * c + 2], k4.z, reads[2]);
-            reads[3] = fmaf(m[4 * c + 3], k4.w, reads[3]);
-        }
-        const float read = lanes_sum<16, WARP_COLUMNS>((reads[0] + reads[1]) + (reads[2] + reads[3])) * by_k * decay;
-        const float delta = (values[p][column] - read) * beta * by_k;
-        if (keeps && writes) {
-            change[4 * S + column] = delta;
-        }
+        const float decay = gated[p][U];
         float os[4] = {};
 #pragma unroll
-        for (int c = 0; c < ROWS / 4; ++c) {
-            const float4 k4 = k[c], q4 = q[c];
-            m[4 * c] = fmaf(k4.x, delta, m[4 * c] * decay);
-            m[4 * c + 1] = fmaf(k4.y, delta, m[4 * c + 1] * decay);
-            m[4 * c + 2] = fmaf(k4.z, delta, m[4 * c + 2] * decay);
-            m[4 * c + 3] = fmaf(k4.w, delta, m[4 * c + 3] * decay);
-            os[0] = fmaf(m[4 * c], q4.x, os[0]);
-            os[1] = fmaf(m[4 * c + 1], q4.y, os[1]);
-            os[2] = fmaf(m[4 * c + 2], q4.z, os[2]);
-            os[3] = fmaf(m[4 * c + 3], q4.w, os[3]);
+        for (int u = 0; u < U; ++u) {
+            const float by_k = rsqrtf(sum_of<PARTS>(squares[p][1 + u]) + key_eps), beta = gated[p][u];
+            const float4* const k = reinterpret_cast<const float4*>(&keys[p][1 + u][group * STRIDE]);
+            float reads[4] = {};
+#pragma unroll
+            for (int c = 0; c < ROWS / 4; ++c) {
+                const float4 k4 = k[c];
+                reads[0] = fmaf(m[4 * c], k4.x, reads[0]);
+                reads[1] = fmaf(m[4 * c + 1], k4.y, reads[1]);
+                reads[2] = fmaf(m[4 * c + 2], k4.z, reads[2]);
+                reads[3] = fmaf(m[4 * c + 3], k4.w, reads[3]);
+            }
+            const float undecayed = lanes_sum<16, COLUMNS>((reads[0] + reads[1]) + (reads[2] + reads[3])) * by_k;
+            const float read = u == 0 ? undecayed * decay : undecayed;
+            const float delta = (values[p][u][column] - read) * beta * by_k;
+            if (keeps && writes) {
+                change[ALL + U * D + u * V + column] = delta;
+            }
+#pragma unroll
+            for (int c = 0; c < ROWS / 4; ++c) {
+                const float4 k4 = k[c];
+                const float by[4] = {k4.x, k4.y, k4.z, k4.w};
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    m[4 * c + i] = fmaf(by[i], delta, u == 0 ? m[4 * c + i] * decay : m[4 * c + i]);
+                }
+                if (u == U - 1) {
+                    const float4 q4 = q[c];
+                    os[0] = fmaf(m[4 * c], q4.x, os[0]);
+                    os[1] = fmaf(m[4 * c + 1], q4.y, os[1]);
+                    os[2] = fmaf(m[4 * c + 2], q4.z, os[2]);
+                    os[3] = fmaf(m[4 * c + 3], q4.w, os[3]);
+                }
+            }
         }
-        const float o = lanes_sum<16, WARP_COLUMNS>((os[0] + os[1]) + (os[2] + os[3])) * by_q;
-        const float o_squares = lanes_sum<WARP_COLUMNS / 2, 1>(o * o);
+        const float ungated = lanes_sum<16, COLUMNS>((os[0] + os[1]) + (os[2] + os[3])) * by_q;
+        const float o = GATE == Gate::FIRST ? ungated * __fdividef(z, 1.0f + __expf(-z)) : ungated;
+        const float o_squares = lanes_sum<COLUMNS / 2, 1>(o * o);
         if (lane == 0) {
             outputs[p][warp] = o_squares;
         }
         o_before = o;
         z_before = z;
-        x = x_next;
         z = z_next;
         b = b_next;
         decay_in = decay_in_next;
@@ -218,13 +271,16 @@ __device__ __forceinline__ void delta_scan(const float* __restrict__ projected, 
     float* const matrix_after = changes != nullptr ? next_state + (matrix - state) : matrix;
 #pragma unroll
     for (int r = 0; r < ROWS; ++r) {
-        matrix_after[static_cast<size_t>(r) * S] = m[r];
+        matrix_after[static_cast<size_t>(r) * V] = m[r];
     }
-    if (convolves) {
-        float* const held_after = changes != nullptr ? next_history + (held - history) : held;
 #pragma unroll
-        for (int i = 0; i < K - 1; ++i) {
-            held_after[i * 3 * S] = window[i];
+    for (int n = 0; n < PASSES; ++n) {
+        if (tid + n * THREADS < ALL) {
+            float* const held_after = changes != nullptr ? next_history + (mine[n].held - history) : mine[n].held;
+#pragma unroll
+            for (int i = 0; i < K - 1; ++i) {
+                held_after[i * ALL] = mine[n].window[i];
+            }
         }
     }
     __syncthreads();
@@ -233,82 +289,97 @@ __device__ __forceinline__ void delta_scan(const float* __restrict__ projected, 
     }
 }
 
-#define DELTA_SCAN(S, K)                                                                                             \
-    extern "C" __global__ void __launch_bounds__(ROW_GROUPS * S)                                                     \
-        delta_scan_##S(const float* __restrict__ projected, const float* __restrict__ output_gates,                  \
-                       const float* __restrict__ gates, const float* __restrict__ conv,                              \
-                       const float* __restrict__ dt, const float* __restrict__ a, const float* __restrict__ norm,    \
-                       float* __restrict__ history, float* __restrict__ state, float* __restrict__ y,                \
-                       int key_heads, int value_heads, int tokens, int width, int output_width, float eps,           \
-                       float* __restrict__ next_history, float* __restrict__ next_state,                             \
-                       float* __restrict__ changes) {                                                                \
-        delta_scan<S, K>(projected, output_gates, gates, conv, dt, a, norm, history, state, y, key_heads,            \
-                         value_heads, tokens, width, output_width, eps, next_history, next_state, changes);          \
+#define DELTA_SCAN(NAME, D, V, U, K, GROUPS, GATE)                                                                   \
+    extern "C" __global__ void __launch_bounds__(GROUPS * V) delta_scan_##NAME(                                      \
+        const float* __restrict__ queries, const float* __restrict__ keys, const float* __restrict__ values,         \
+        const float* __restrict__ output_gates, const float* __restrict__ gates, const float* __restrict__ conv,     \
+        const float* __restrict__ dt, const float* __restrict__ a, const float* __restrict__ norm,                   \
+        float* __restrict__ history, float* __restrict__ state, float* __restrict__ y, int key_heads,                \
+        int value_heads, int tokens, int query_width, int key_width, int value_width, int gate_width, float key_eps, \
+        float eps, float least_decay, float* __restrict__ next_history, float* __restrict__ next_state,              \
+        float* __restrict__ changes) {                                                                               \
+        delta_scan<D, V, U, K, GROUPS, GATE>(queries, keys, values, output_gates, gates, conv, dt, a, norm, history, \
+                                             state, y, key_heads, value_heads, tokens, query_width, key_width,       \
+                                             value_width, gate_width, key_eps, eps, least_decay, next_history,       \
+                                             next_state, changes);                                                   \
     }
 
-DELTA_SCAN(16, 4)
-DELTA_SCAN(128, 4)
+DELTA_SCAN(16, 16, 16, 1, 4, 4, Gate::LAST)
+DELTA_SCAN(128, 128, 128, 1, 4, 4, Gate::LAST)
+DELTA_SCAN(128_64_3, 128, 64, 3, 4, 8, Gate::FIRST)
 
 // Most tokens whose changes `delta_replay` takes.
 constexpr int REPLAYED = 15;
 
 // The state after the first `tokens` tokens of a call from that before it and the tokens' `changes`, the bits
-// `delta_scan` had then; a block of ROW_GROUPS * S threads a value head.
-template <int S, int K>
+// `delta_scan` had then; a block of GROUPS * V threads a value head.
+template <int D, int V, int U, int K, int GROUPS>
 __device__ __forceinline__ void delta_replay(const float* __restrict__ history, const float* __restrict__ state,
                                              const float* __restrict__ changes, float* __restrict__ next_history,
                                              float* __restrict__ next_state, int value_heads, int tokens) {
-    // A token's key by row group, the groups apart as in `delta_scan`, then the columns' gains and the decay.
-    constexpr int ROWS = S / ROW_GROUPS, STRIDE = ROWS + 4, KEY = ROW_GROUPS * STRIDE, UPDATE = 2 * S + 1;
-    __shared__ float updates[REPLAYED][KEY + S + 1];
-    const int head = blockIdx.x, tid = threadIdx.x, lane = tid % 32, group = lane / WARP_COLUMNS;
-    const int column = tid / 32 * WARP_COLUMNS + lane % WARP_COLUMNS;
+    constexpr int ROWS = D / GROUPS, COLUMNS = 32 / GROUPS, THREADS = GROUPS * V, ALL = CHANNELS<D, V, U>;
+    constexpr int PASSES = (ALL + THREADS - 1) / THREADS;
+    // A token's keys by row group, the groups apart as in `delta_scan`, then the columns' gains and the decay.
+    constexpr int STRIDE = ROWS + 4, KEY = GROUPS * STRIDE, GAINS = U * KEY, UPDATE = U * (D + V) + 1;
+    __shared__ float updates[REPLAYED][GAINS + U * V + 1];
+    const int head = blockIdx.x, tid = threadIdx.x, lane = tid % 32, group = lane / COLUMNS;
+    const int column = tid / 32 * COLUMNS + lane % COLUMNS;
     // The head's part of a token's changes, and the floats from it to the next token's.
-    const float* const change = changes + static_cast<size_t>(head) * CHANGE<S>;
-    const size_t to_next = static_cast<size_t>(value_heads) * CHANGE<S>;
-    for (int i = tid; i < tokens * UPDATE; i += ROW_GROUPS * S) {
-        const int t = i / UPDATE, at = i % UPDATE;
-        updates[t][at < S ? at / ROWS * STRIDE + at % ROWS : KEY + at - S] = change[t * to_next + 3 * S + at];
+    const float* const change = changes + static_cast<size_t>(head) * CHANGE<D, V, U>;
+    const size_t to_next = static_cast<size_t>(value_heads) * CHANGE<D, V, U>;
+    for (int i = tid; i < tokens * UPDATE; i += THREADS) {
+        const int t = i / UPDATE, at = i % UPDATE, r = at % D;
+        const int to = at < U * D ? at / D * KEY + r / ROWS * STRIDE + r % ROWS : GAINS + at - U * D;
+        updates[t][to] = change[t * to_next + ALL + at];
     }
-    if (tid < 3 * S) {
-        const size_t held = static_cast<size_t>(head) * (K - 1) * 3 * S + tid;
 #pragma unroll
-        for (int i = 0; i < K - 1; ++i) {
-            const int from = tokens + i;
-            next_history[held + i * 3 * S] =
-                from < K - 1 ? history[held + from * 3 * S] : change[(from - (K - 1)) * to_next + tid];
+    for (int n = 0; n < PASSES; ++n) {
+        const int c = tid + n * THREADS;
+        if (c < ALL) {
+            const size_t held = static_cast<size_t>(head) * (K - 1) * ALL + c;
+#pragma unroll
+            for (int i = 0; i < K - 1; ++i) {
+                const int from = tokens + i;
+                next_history[held + i * ALL] =
+                    from < K - 1 ? history[held + from * ALL] : change[(from - (K - 1)) * to_next + c];
+            }
         }
     }
-    const size_t matrix = static_cast<size_t>(head) * S * S + static_cast<size_t>(group) * ROWS * S + column;
+    const size_t matrix = static_cast<size_t>(head) * D * V + static_cast<size_t>(group) * ROWS * V + column;
     float m[ROWS];
 #pragma unroll
     for (int r = 0; r < ROWS; ++r) {
-        m[r] = state[matrix + static_cast<size_t>(r) * S];
+        m[r] = state[matrix + static_cast<size_t>(r) * V];
     }
     __syncthreads();
     for (int t = 0; t < tokens; ++t) {
-        const float delta = updates[t][KEY + column], decay = updates[t][KEY + S];
+        const float decay = updates[t][GAINS + U * V];
 #pragma unroll
-        for (int r = 0; r < ROWS; ++r) {
-            m[r] = fmaf(updates[t][group * STRIDE + r], delta, m[r] * decay);
+        for (int u = 0; u < U; ++u) {
+            const float delta = updates[t][GAINS + u * V + column];
+            const float* const k = &updates[t][u * KEY + group * STRIDE];
+#pragma unroll
+            for (int r = 0; r < ROWS; ++r) {
+                m[r] = fmaf(k[r], delta, u == 0 ? m[r] * decay : m[r]);
+            }
         }
     }
 #pragma unroll
     for (int r = 0; r < ROWS; ++r) {
-        next_state[matrix + static_cast<size_t>(r) * S] = m[r];
+        next_state[matrix + static_cast<size_t>(r) * V] = m[r];
     }
 }
 
-#define DELTA_REPLAY(S, K)                                                                                           \
-    extern "C" __global__ void __launch_bounds__(ROW_GROUPS * S)                                                     \
-        delta_replay_##S(const float* __restrict__ history, const float* __restrict__ state,                         \
-                         const float* __restrict__ changes, float* __restrict__ next_history,                        \
-                         float* __restrict__ next_state, int value_heads, int tokens) {                              \
-        delta_replay<S, K>(history, state, changes, next_history, next_state, value_heads, tokens);                  \
+#define DELTA_REPLAY(NAME, D, V, U, K, GROUPS)                                                                       \
+    extern "C" __global__ void __launch_bounds__(GROUPS * V) delta_replay_##NAME(                                    \
+        const float* __restrict__ history, const float* __restrict__ state, const float* __restrict__ changes,       \
+        float* __restrict__ next_history, float* __restrict__ next_state, int value_heads, int tokens) {             \
+        delta_replay<D, V, U, K, GROUPS>(history, state, changes, next_history, next_state, value_heads, tokens);    \
     }
 
-DELTA_REPLAY(16, 4)
-DELTA_REPLAY(128, 4)
+DELTA_REPLAY(16, 16, 16, 1, 4, 4)
+DELTA_REPLAY(128, 128, 128, 1, 4, 4)
+DELTA_REPLAY(128_64_3, 128, 64, 3, 4, 8)
 
 // The chunked form: D = (I + A)^-1 beta (v - e^G K M0), A[t][s] = beta_t e^(G_t - G_s) k_t.k_s for s < t, on the tensor
 // cores; products that carry the matrix add hi.hi, hi.lo and lo.hi of f16 parts scaled to keep the lo parts normal.
@@ -347,12 +418,14 @@ __device__ __forceinline__ int scale_for(float most) {
 // Chunk blockIdx.x of key head blockIdx.y: its keys and queries as f16 images, then a warp a value head reading it: Tm,
 // P and the token scalars, in the layouts `delta_chunks` stages; tokens past the call give zeros.
 template <Architecture Arch, int S, int K>
-__device__ __forceinline__ void delta_prep(const float* __restrict__ projected, const float* __restrict__ gates,
-                                           const float* __restrict__ conv, const float* __restrict__ dt,
+__device__ __forceinline__ void delta_prep(const float* __restrict__ queries, const float* __restrict__ keys_in,
+                                           const float* __restrict__ gates, const float* __restrict__ conv,
+                                           const float* __restrict__ dt,
                                            const float* __restrict__ a, const float* __restrict__ history,
                                            __half* __restrict__ keys, __half* __restrict__ mats,
                                            float4* __restrict__ scalars, float2* __restrict__ ends, int key_heads,
-                                           int value_heads, int tokens, size_t width, float eps) {
+                                           int value_heads, int tokens, size_t query_width, size_t key_width,
+                                           float eps) {
     static_assert(S == 128, "a lane's float4 of a row, two warps' tiles of the Gram products");
     constexpr int C = CHUNK, ROW = S + 4, THREADS = 2 * S, WARPS = THREADS / 32;
     static_assert(2 * ROW >= WARPS * (C + 1), "each warp's A fits where the rows were");
@@ -362,11 +435,14 @@ __device__ __forceinline__ void delta_prep(const float* __restrict__ projected, 
     float(*const rows)[C][ROW] = reinterpret_cast<float(*)[C][ROW]>(room);
     const int chunk = blockIdx.x, key = blockIdx.y, tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
     const int t0 = chunk * C, n = min(C, tokens - t0);
+    // The key head's queries and keys of the call's first token, and the floats to the next token's.
+    const float* const in[2] = {queries + key * S, keys_in + key * S};
+    const size_t widths[2] = {query_width, key_width};
 
     // The chunk's query and key inputs land in the rows, zeros past the call.
     for (int p = tid; p < 2 * C * S / 4; p += THREADS) {
         const int row = p / (S / 4), kind = row / C, i = row % C, piece = p % (S / 4);
-        const float* const from = projected + min(t0 + i, tokens - 1) * width + (kind * key_heads + key) * S;
+        const float* const from = in[kind] + min(t0 + i, tokens - 1) * widths[kind];
         Arch::copy_16(&rows[kind][i][4 * piece], from + 4 * piece, i < n ? 16 : 0);
     }
     Arch::copies_grouped();
@@ -394,7 +470,7 @@ __device__ __forceinline__ void delta_prep(const float* __restrict__ projected, 
 #pragma unroll
         for (int i = 0; i < K - 1; ++i) {
             const int t = t0 - (K - 1) + i;
-            before[i] = t >= 0 ? projected[t * width + channel]
+            before[i] = t >= 0 ? in[kind][t * widths[kind] + at]
                                : history[(static_cast<size_t>(key) * (K - 1) + i) * 3 * S + kind * S + at];
         }
         Arch::copies_landed();
@@ -563,14 +639,15 @@ __device__ __forceinline__ void split_fragments(const float (&lower)[4], const f
 // A sequence's tokens in chunks, a block of S / 16 warps a value head; warp w holds the matrix's columns 16 w on as
 // accumulator tiles of its transpose. History and matrix are those of `delta_scan`.
 template <Architecture Arch, int S, int K>
-__device__ __forceinline__ void delta_chunks(const float* __restrict__ projected,
+__device__ __forceinline__ void delta_chunks(const float* __restrict__ queries, const float* __restrict__ keys_in,
+                                             const float* __restrict__ values_in,
                                              const float* __restrict__ output_gates, const float* __restrict__ conv,
                                              const float* __restrict__ norm, const __half* __restrict__ keys,
                                              const __half* __restrict__ mats, const float4* __restrict__ scalars,
                                              const float2* __restrict__ ends, float* __restrict__ history,
                                              float* __restrict__ state, float* __restrict__ y, int key_heads,
-                                             int value_heads, int tokens, size_t width, size_t output_width,
-                                             float eps) {
+                                             int value_heads, int tokens, size_t query_width, size_t key_width,
+                                             size_t value_width, size_t gate_width, float eps) {
     constexpr int C = CHUNK, WARPS = S / 16, THREADS = 32 * WARPS, TILES = S / 8;
     constexpr int KEYS = 3 * C * KEY_ROW<S>, MATS = 3 * C * MAT_ROW, STAGE = STAGE_BYTES<S>;
     constexpr int STAGES = CHUNK_STAGES<Arch>;
@@ -582,6 +659,9 @@ __device__ __forceinline__ void delta_chunks(const float* __restrict__ projected
     float* const values = reinterpret_cast<float*>(room + STAGES * STAGE) + warp * C * 16;
     float* const partials = reinterpret_cast<float*>(room + STAGES * STAGE + S * C * 4);
     const int value_channel = (2 * key_heads + head) * S + 16 * warp;
+    // The head's query, key and value channels of the call's first token, and the floats to the next token's.
+    const float* const in[3] = {queries + key * S, keys_in + key * S, values_in + head * S};
+    const size_t widths[3] = {query_width, key_width, value_width};
 
     // Stages chunk `c`'s inputs from `delta_prep`, and this warp's raw value rows of it.
     const auto stage = [&](int c) {
@@ -604,7 +684,8 @@ __device__ __forceinline__ void delta_chunks(const float* __restrict__ projected
         for (int p = lane; p < 4 * C; p += 32) {
             const int t = c * C + p / 4;
             const bool on = t < tokens;
-            Arch::copy_16(values + 4 * p, projected + (on ? t : 0) * width + value_channel + 4 * (p % 4), on ? 16 : 0);
+            const float* const from = in[2] + (on ? t : 0) * value_width + 16 * warp;
+            Arch::copy_16(values + 4 * p, from + 4 * (p % 4), on ? 16 : 0);
         }
     };
 
@@ -652,7 +733,7 @@ __device__ __forceinline__ void delta_chunks(const float* __restrict__ projected
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 const int t = 8 * nt + 2 * tig + (e & 1);
-                z[nt][e] = t < n ? output_gates[(t0 + t) * output_width + head * S + columns[e / 2]] : 0.0f;
+                z[nt][e] = t < n ? output_gates[(t0 + t) * gate_width + head * S + columns[e / 2]] : 0.0f;
             }
         }
 
@@ -904,29 +985,32 @@ __device__ __forceinline__ void delta_chunks(const float* __restrict__ projected
     // The history: the last K - 1 rows' query, key and value channels.
     for (int i = tid; i < (K - 1) * 3 * S; i += THREADS) {
         const int tap = i / (3 * S), at = i % (3 * S), kind = at / S;
-        const int channel = (kind == 0 ? key : kind == 1 ? key_heads + key : 2 * key_heads + head) * S + at % S;
         history[(static_cast<size_t>(head) * (K - 1) + tap) * 3 * S + at] =
-            projected[(tokens - (K - 1) + tap) * width + channel];
+            in[kind][(tokens - (K - 1) + tap) * widths[kind] + at % S];
     }
 }
 
 #define DELTA_CHUNKS(Arch, S, K)                                                                                     \
     extern "C" __global__ void __launch_bounds__(2 * S, 2)                                                           \
-        delta_prep_##S(const float* __restrict__ projected, const float* __restrict__ gates,                         \
-                       const float* __restrict__ conv, const float* __restrict__ dt, const float* __restrict__ a,    \
-                       const float* __restrict__ history, __half* __restrict__ keys, __half* __restrict__ mats,      \
-                       float4* __restrict__ scalars, float2* __restrict__ ends, int key_heads, int value_heads,      \
-                       int tokens, int width, float eps) {                                                           \
-        delta_prep<Arch, S, K>(projected, gates, conv, dt, a, history, keys, mats, scalars, ends, key_heads,         \
-                               value_heads, tokens, width, eps);                                                     \
+        delta_prep_##S(const float* __restrict__ queries, const float* __restrict__ keys_in,                         \
+                       const float* __restrict__ gates, const float* __restrict__ conv,                              \
+                       const float* __restrict__ dt, const float* __restrict__ a, const float* __restrict__ history, \
+                       __half* __restrict__ keys, __half* __restrict__ mats, float4* __restrict__ scalars,           \
+                       float2* __restrict__ ends, int key_heads, int value_heads, int tokens, int query_width,       \
+                       int key_width, float eps) {                                                                   \
+        delta_prep<Arch, S, K>(queries, keys_in, gates, conv, dt, a, history, keys, mats, scalars, ends, key_heads,  \
+                               value_heads, tokens, query_width, key_width, eps);                                    \
     }                                                                                                                \
     extern "C" __global__ void __launch_bounds__(2 * S, 1)                                                           \
-        delta_chunks_##S(const float* __restrict__ projected, const float* __restrict__ output_gates,                \
+        delta_chunks_##S(const float* __restrict__ queries, const float* __restrict__ keys_in,                       \
+                         const float* __restrict__ values_in, const float* __restrict__ output_gates,                \
                          const float* __restrict__ conv, const float* __restrict__ norm,                             \
                          const __half* __restrict__ keys, const __half* __restrict__ mats,                           \
                          const float4* __restrict__ scalars, const float2* __restrict__ ends,                        \
                          float* __restrict__ history, float* __restrict__ state, float* __restrict__ y,              \
-                         int key_heads, int value_heads, int tokens, int width, int output_width, float eps) {       \
-        delta_chunks<Arch, S, K>(projected, output_gates, conv, norm, keys, mats, scalars, ends, history, state, y,  \
-                                 key_heads, value_heads, tokens, width, output_width, eps);                          \
+                         int key_heads, int value_heads, int tokens, int query_width, int key_width,                 \
+                         int value_width, int gate_width, float eps) {                                               \
+        delta_chunks<Arch, S, K>(queries, keys_in, values_in, output_gates, conv, norm, keys, mats, scalars, ends,   \
+                                 history, state, y, key_heads, value_heads, tokens, query_width, key_width,          \
+                                 value_width, gate_width, eps);                                                      \
     }
