@@ -6,6 +6,7 @@ use super::{
     AttendWide, Backend, Common, DeepSeek, Delta, DeltaMany, Few, Grouped, Index, IndexWide, Many,
     Product, Qwen4, Reads, Rows, floats, levels, reads,
 };
+use crate::kernels::Entry;
 use crate::quant::WeightType;
 
 /// The backend of the OpenCL sources of the variant `$variant`, its groups `$GROUPS`.
@@ -126,6 +127,10 @@ macro_rules! opencl_backend {
 
             fn qwen4(&self) -> Qwen4 {
                 Qwen4::$groups
+            }
+
+            fn attend_eight(&self) -> Option<Entry> {
+                None
             }
 
             fn reads(&self) -> &'static [(WeightType, Reads)] {

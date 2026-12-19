@@ -4,6 +4,7 @@ use super::{
     Ampere, AttendWide, Backend, Common, DeepSeek, Delta, DeltaMany, Index, IndexWide, Product,
     Qwen4, Reads, Rows,
 };
+use crate::kernels::Entry;
 use crate::quant::WeightType;
 
 pub(crate) struct Ada;
@@ -51,6 +52,10 @@ impl Backend for Ada {
 
     fn qwen4(&self) -> Qwen4 {
         Ampere.qwen4()
+    }
+
+    fn attend_eight(&self) -> Option<Entry> {
+        Ampere.attend_eight()
     }
 
     fn reads(&self) -> &'static [(WeightType, Reads)] {

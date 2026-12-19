@@ -901,13 +901,25 @@ fn attends_as_the_host(
     part: Option<usize>,
     over: Over,
 ) {
+    attends_in_groups(kernels, 8, tokens, start, part, over);
+}
+
+/// [`attends_as_the_host`] with `group` query heads to each key head.
+fn attends_in_groups(
+    kernels: &'static Kernels<'static>,
+    group: usize,
+    tokens: usize,
+    start: usize,
+    part: Option<usize>,
+    over: Over,
+) {
     let gpu = kernels.gpu;
     let ratio = match over {
         Over::All | Over::Masked => MASK_BLOCK,
         Over::Gathered(ratio) => ratio,
     };
     let masked = over != Over::All;
-    let (heads, kv_heads, dim) = (16, 2, 256);
+    let (heads, kv_heads, dim) = (2 * group, 2, 256);
     let rows = start + tokens;
     let queries = rounded(&values(8, tokens * heads * dim, 3.0));
     let keys = rounded(&values(9, rows * kv_heads * dim, 1.0));
@@ -918,7 +930,7 @@ fn attends_as_the_host(
     let mut want = vec![0.0; tokens * heads * dim];
     for t in 0..tokens {
         for h in 0..heads {
-            let kv = h / (heads / kv_heads);
+            let kv = h / group;
             let query = &queries[(t * heads + h) * dim..][..dim];
             let seen = |r: usize| r <= start + t && (!masked || picked(t, r / ratio, start, ratio));
             let scores: Vec<f32> = (0..rows)
@@ -976,7 +988,9 @@ fn attends_as_the_host(
             )
             .unwrap()
     };
-    let what = format!("{tokens} tokens after {start} rows in parts of {part:?}, over {over:?}");
+    let what = format!(
+        "{group} heads a key head, {tokens} tokens after {start} rows in parts of {part:?}, over {over:?}"
+    );
     let floats = |x: &Buffer<f32>| gpu.download(x).unwrap();
     let (got, rounded) = (floats(&attended(false).into_floats()), attended(true));
     assert_close(&got, &want, 2e-3, &what);
@@ -1061,6 +1075,20 @@ fn a_gathered_block_holds_the_models_rows() {
             attends_as_the_host(kernels, 1, 603, None, Over::Gathered(ratio));
             attends_as_the_host(kernels, 1, 603, Some(32), Over::Gathered(ratio));
         }
+    }
+}
+
+/// Any number of query heads share a key head: one, so that a block's queries are of more tokens than
+/// a mask's word holds, numbers that leave a token's queries in two blocks, and more than a block
+/// holds.
+#[test]
+fn any_number_of_query_heads_share_a_key_head() {
+    for kernels in KERNELS.each() {
+        for (group, tokens) in [(1, 70), (3, 23), (12, 13), (70, 2)] {
+            attends_in_groups(kernels, group, tokens, 45, Some(64), Over::All);
+            attends_in_groups(kernels, group, tokens, 130, None, Over::Masked);
+        }
+        attends_in_groups(kernels, 12, 1, 603, Some(96), Over::Gathered(4));
     }
 }
 

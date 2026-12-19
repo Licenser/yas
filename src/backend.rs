@@ -62,6 +62,10 @@ pub(crate) trait Backend: Sync {
     /// The kernels only `Qwen4` runs.
     fn qwen4(&self) -> Qwen4;
 
+    /// [`Qwen4::attend_groups`] for eight query heads to a key head, where a kernel of that number
+    /// outruns it.
+    fn attend_eight(&self) -> Option<Entry>;
+
     /// How `Qwen4` reads hyper-connections in one launch, by the type of their up projection.
     fn reads(&self) -> &'static [(WeightType, Reads)];
 }

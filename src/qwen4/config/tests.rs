@@ -234,16 +234,19 @@ fn sizes_no_kernel_takes_are_named_at_load() {
             Kernels::for_model(gpu, &config).map(drop)
         };
         made(&[]).unwrap();
-        for (name, value, named) in [
-            ("attention.head_count", 8, "heads: 8"),
-            ("attention.indexer.key_length", 100, "head_dim: 100"),
-            ("ple.conv_kernel", 7, "18 earlier rows"),
-            ("expert_count", 2048, "8 of 2048 experts"),
-            ("expert_used_count", 33, "33 of 256 experts"),
+        made(&[("attention.head_count", Some(Value::U32(24)))]).unwrap();
+        let widths = ["attention.key_length", "attention.value_length"];
+        for (names, value, named) in [
+            (&widths[..], 128, "head_dim: 128"),
+            (&["attention.indexer.key_length"], 100, "head_dim: 100"),
+            (&["ple.conv_kernel"], 7, "18 earlier rows"),
+            (&["expert_count"], 2048, "8 of 2048 experts"),
+            (&["expert_used_count"], 33, "33 of 256 experts"),
         ] {
-            match made(&[(name, Some(Value::U32(value)))]) {
+            let changes = names.iter().map(|&name| (name, Some(Value::U32(value))));
+            match made(&changes.collect::<Vec<_>>()) {
                 Err(GpuError::Shape(sizes)) => assert!(sizes.contains(named), "{sizes}"),
-                other => panic!("{name} of {value}: {other:?}"),
+                other => panic!("{names:?} of {value}: {other:?}"),
             }
         }
     }

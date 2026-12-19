@@ -875,16 +875,16 @@ KERNEL void pool_blocks(__global const ushort* restrict raw, __global const floa
     prepare_head(in, to, weight, head_dim, rope_dim, base, (float)(block * ratio), eps);
 }
 
-// The width of the heads attend_groups takes, the query heads that share a key head, and a block's keys a tile,
-// warps and tokens.
+// The width of the heads attend_groups takes, and a block's keys a tile, warps and queries.
 #define GROUP_DIM 256
-#define GROUP 8
 #define GROUP_KEYS 32
 #define GROUP_WARPS 4
-#define GROUP_TOKENS (2 * GROUP_WARPS)
+#define GROUP_QUERIES (16 * GROUP_WARPS)
 
-// Rows a bit of a mask stands for: a byte covers a tile of GROUP_KEYS rows.
+// Rows a bit of a mask stands for, as a byte covers a tile of GROUP_KEYS rows, and the tokens whose bytes are read
+// at once.
 #define MASK_BLOCK (GROUP_KEYS / 8)
+#define MASK_TOKENS 8
 
 // Block (slot of `stride`), a thread a tile of GROUP_KEYS rows: the token's byte of each tile of its mask, a byte a
 // tile and token, `stride` tokens a tile; a bit stands for MASK_BLOCK rows, set where they are of a block of
@@ -921,16 +921,17 @@ KERNEL void pick_mask(__global const uint* restrict picks, __global const int* r
     }
 }
 
-// Block (8 tokens, key head, split) of 4 warps, the last tokens first: attention in f32 from f16 queries, keys and
-// values, the weights rounded to f16 before they take the values. Each query head of the key head attends over the
-// rows from `split * part` on up to its token's own, `start + token`, those of the blocks its bits of `mask` set
-// where there is one (as pick_mask lays it out, `mask_stride` tokens a tile), scaled by `scale`; tiles no token of
-// the block picks are passed over. Where `blocks` is given, a single token's rows are numbered in the order it
-// attends over them: those of its `block_count` blocks of `block_rows` rows in `blocks`, then its own from row
-// `own` on. Unsplit, the output, gated by the sigmoid of its gate (a head every `gate_stride` floats from
-// `gate_offset` on in `gates`), goes to its head of `out`; split, the block leaves each head's running maximum (in
-// base 2), sum and output in its slot of `parts` for merge_groups. Two neighbouring threads take a row of the 64,
-// a token's head, each half its dims.
+// Block (GROUP_QUERIES queries, key head, split) of 4 warps, the last tokens first: attention in f32 from f16
+// queries, keys and values, the weights rounded to f16 before they take the values. A key head's queries are those
+// of its `heads / kv_heads` query heads, token by token, so a block may start and end between two of a token. Each
+// query head of the key head attends over the rows from `split * part` on up to its token's own, `start + token`,
+// those of the blocks its bits of `mask` set where there is one (as pick_mask lays it out, `mask_stride` tokens a
+// tile), scaled by `scale`; tiles no token of the block picks are passed over. Where `blocks` is given, a single
+// token's rows are numbered in the order it attends over them: those of its `block_count` blocks of `block_rows`
+// rows in `blocks`, then its own from row `own` on. Unsplit, the output, gated by the sigmoid of its gate (a head
+// every `gate_stride` floats from `gate_offset` on in `gates`), goes to its head of `out`; split, the block leaves
+// each head's running maximum (in base 2), sum and output in its slot of `parts` for merge_groups. Two neighbouring
+// threads take a query, each half its dims.
 KERNEL_HOLDING void attend_groups(__global const ushort* queries, __global const ushort* keys,
                                   __global const ushort* values, __global const float* gates, int gate_stride,
                                   int gate_offset, Written out, int heads, int kv_heads, int tokens, int start,
@@ -942,16 +943,17 @@ KERNEL_HOLDING void attend_groups(__global const ushort* queries, __global const
 #define HALF_D (GROUP_DIM / 2)
     // Aligned for the wide loads that the compilers make of a row's words.
     __local ushort ks[T][D] __attribute__((aligned(16))), vs[T][D] __attribute__((aligned(16)));
-    const int tid = threadIdx_x, r = tid / 2, side = tid % 2;
-    const int t0 = (gridDim_x - 1 - blockIdx_x) * GROUP_TOKENS, kv = blockIdx_y;
-    const int last = min(t0 + GROUP_TOKENS, tokens) - 1;
+    const int tid = threadIdx_x, side = tid % 2;
+    // The query heads that share the key head, the block's first query, and the tokens of its first and its last.
+    const int group = heads / kv_heads, kv = blockIdx_y, query = (gridDim_x - 1 - blockIdx_x) * GROUP_QUERIES;
+    const int t0 = query / group, last = min((query + GROUP_QUERIES - 1) / group, tokens - 1);
     const int begin = blockIdx_z * part, end = min(begin + part, start + last + 1);
     if (begin >= end) {
         return;
     }
-    // The row's token and head; a row past the tokens sees the keys of the last.
-    const int t = t0 + r / GROUP, head = kv * GROUP + r % GROUP, seen_t = min(t, last);
-    const int limit = min(start + seen_t, end - 1), row_shift = 8 * (seen_t - t0);
+    // The query's token and head; one past the tokens sees the keys of the last.
+    const int row = query + tid / 2, t = row / group, head = kv * group + row % group, seen_t = min(t, last);
+    const int limit = min(start + seen_t, end - 1);
     uint q[HALF_D / 2];
     {
         __global const uint* from =
@@ -968,22 +970,32 @@ KERNEL_HOLDING void attend_groups(__global const ushort* queries, __global const
         o[i] = 0.0f;
     }
     for (int first = begin; first < end; first += T) {
-        const ulong tile_bits =
-            mask == 0 ? ~0ul : *(__global const ulong*)(mask + (size_t)(first / T) * mask_stride + t0);
-        if (tile_bits == 0) {
-            continue;
+        uint row_bits = 0xffu;
+        if (mask != 0) {
+            // The tile's bytes of the mask, a token's at its number.
+            __global const uchar* bytes = mask + (size_t)(first / T) * mask_stride;
+            ulong picked = 0;
+            for (int from = t0 / MASK_TOKENS * MASK_TOKENS; from <= last; from += MASK_TOKENS) {
+                const ulong of_block =
+                    (~0ul << 8 * max(t0 - from, 0)) & (~0ul >> 8 * max(from + MASK_TOKENS - 1 - last, 0));
+                picked |= *(__global const ulong*)(bytes + from) & of_block;
+            }
+            if (picked == 0) {
+                continue;
+            }
+            row_bits = bytes[seen_t];
         }
-        const uint row_bits = (uint)(tile_bits >> row_shift) & 0xffu;
         barrier(CLK_LOCAL_MEM_FENCE);
         for (int i = tid; i < T * D / 2; i += 32 * GROUP_WARPS) {
-            const int k = i / (D / 2), c = i % (D / 2), row = first + k;
-            int at = row;
+            const int k = i / (D / 2), c = i % (D / 2), key_row = first + k;
+            int at = key_row;
             if (blocks != 0) {
                 const int gathered = block_rows * block_count;
-                at = row < gathered ? block_rows * ((int)blocks[row / block_rows] - row / block_rows) + row
-                                    : own + row - gathered;
+                const int block = key_row / block_rows;
+                at = key_row < gathered ? block_rows * ((int)blocks[block] - block) + key_row
+                                        : own + key_row - gathered;
             }
-            const bool in = row < end;
+            const bool in = key_row < end;
             const size_t from = ((size_t)(in ? at : 0) * kv_heads + kv) * D / 2 + c;
             ((__local uint*)ks[k])[c] = in ? ((__global const uint*)keys)[from] : 0u;
             ((__local uint*)vs[k])[c] = in ? ((__global const uint*)values)[from] : 0u;

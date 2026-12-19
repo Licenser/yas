@@ -4,6 +4,7 @@ use super::{
     AttendWide, Backend, Common, DeepSeek, Delta, DeltaMany, Few, Grouped, Index, IndexWide, Many,
     Product, Qwen4, Reads, Rows, few_bit, floats, levels, reads, row_and_tiles,
 };
+use crate::kernels::Entry;
 use crate::kernels::turing::{deepseek, delta, index, matrix, qwen4};
 use crate::quant::WeightType;
 
@@ -162,6 +163,10 @@ impl Backend for Turing {
 
     fn qwen4(&self) -> Qwen4 {
         Qwen4::TURING
+    }
+
+    fn attend_eight(&self) -> Option<Entry> {
+        Some(qwen4::ATTEND_GROUPS_8)
     }
 
     fn reads(&self) -> &'static [(WeightType, Reads)] {

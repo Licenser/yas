@@ -16,29 +16,29 @@ use crate::rows::{RowKernels, THREADS, int, spread};
 use half::f16;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// The head width `attend_groups` takes, and the query heads that share a key head.
+/// The head width `attend_groups` takes.
 const GROUP_DIM: usize = 256;
-const GROUP: usize = 8;
 
 /// The widest head `prepare_heads` takes, and the most rows `ple_history` keeps.
 const MOST_HEAD: usize = 256;
 const MOST_HELD: usize = 16;
 
-/// The warps of a block of `attend_groups`, and the tokens and keys it takes at a time: a warp's
-/// rows of the products are two tokens' query heads.
+/// The warps of a block of `attend_groups`, and the queries and keys it takes at a time.
 const GROUP_WARPS: usize = 4;
-const GROUP_TOKENS: usize = 2 * GROUP_WARPS;
+const GROUP_QUERIES: usize = 16 * GROUP_WARPS;
 pub(crate) const GROUP_KEYS: usize = 32;
 
-/// Rows a bit of a [`Mask`] stands for: a byte covers a tile of [`GROUP_KEYS`] rows.
+/// Rows a bit of a [`Mask`] stands for, as a byte covers a tile of [`GROUP_KEYS`] rows, and the
+/// tokens whose bytes `attend_groups` reads at once.
 pub(crate) const MASK_BLOCK: usize = GROUP_KEYS / 8;
+const MASK_TOKENS: usize = 8;
 
 /// The rows each token attends over, a bit for [`MASK_BLOCK`] of them: a byte a tile of
 /// [`GROUP_KEYS`] rows and token, `stride` tokens a tile.
 #[derive(Debug)]
 pub struct Mask {
     pub(crate) bytes: Buffer<u8>,
-    /// The tokens, rounded up to whole blocks of [`GROUP_TOKENS`].
+    /// The tokens, rounded up to a multiple of [`MASK_TOKENS`].
     pub(crate) stride: usize,
 }
 
@@ -52,11 +52,10 @@ pub enum Picks<'a> {
     Blocks { list: View<'a, u32>, ratio: usize },
 }
 
-/// Shared memory of a block of `attend_groups`: its tokens' queries, a tile of keys and one of
-/// values.
-const GROUP_BYTES: u32 = (8 * 8 + 2 * 32) * 256 * 2;
+/// Shared memory of a block of `attend_groups`: its queries, a tile of keys and one of values.
+const GROUP_BYTES: u32 = (64 + 2 * 32) * 256 * 2;
 const _: () = assert!(
-    GROUP_BYTES as usize == (GROUP * GROUP_TOKENS + 2 * GROUP_KEYS) * GROUP_DIM * size_of::<f16>()
+    GROUP_BYTES as usize == (GROUP_QUERIES + 2 * GROUP_KEYS) * GROUP_DIM * size_of::<f16>()
 );
 
 /// Where a pass's heads lie in a buffer: a head every `stride` floats from `offset` on, `heads` of
@@ -98,6 +97,8 @@ pub struct Kernels<'g> {
     /// The indexer's kernels that any model runs.
     pub(crate) index: IndexKernels<'g>,
     functions: Qwen4<Function>,
+    /// The attention of eight query heads to a key head, where it has a kernel of its own.
+    attend_eight: Option<Function>,
     /// The reads in one launch, by the type of their up projection.
     reads: Vec<(WeightType, Reads<Function>)>,
     /// The persistent read's barrier count, left as the next launch reads it, a word its warming
@@ -238,7 +239,7 @@ impl<'g> Kernels<'g> {
             format_args!("streams {} wide", config.dim),
         )?;
         GpuError::unless(
-            heads.head_dim == GROUP_DIM && heads.heads == GROUP * heads.kv_heads,
+            heads.head_dim == GROUP_DIM,
             format_args!("attention of {heads:?}"),
         )?;
         GpuError::unless(
@@ -266,6 +267,9 @@ impl<'g> Kernels<'g> {
         let entries = gpu.backend().qwen4();
         let mut functions = entries.load(|entry| gpu.function(entry))?;
         functions.attend_groups = gpu.function_sharing(entries.attend_groups, GROUP_BYTES)?;
+        let attend_eight = (gpu.backend().attend_eight())
+            .map(|entry| gpu.function_sharing(entry, GROUP_BYTES))
+            .transpose()?;
         let reads = (gpu.backend().reads().iter())
             .map(|(up, reads)| Ok((*up, reads.load(|entry| gpu.function(entry))?)))
             .collect::<Result<_, GpuError>>()?;
@@ -275,6 +279,7 @@ impl<'g> Kernels<'g> {
             index: IndexKernels::new(gpu)?,
             reads,
             functions,
+            attend_eight,
             arrived: gpu.lasting_zeros(GAVE_UP + 1)?,
             unchecked: AtomicBool::new(false),
             gave_up: AtomicBool::new(false),
@@ -1265,7 +1270,7 @@ impl<'g> Kernels<'g> {
             picks.len() >= tokens * k && counts.len() >= tokens,
             "k picks a token"
         );
-        let stride = tokens.next_multiple_of(GROUP_TOKENS);
+        let stride = tokens.next_multiple_of(MASK_TOKENS);
         let tiles = rows.div_ceil(GROUP_KEYS);
         // SAFETY: a block writes its slot of every tile.
         let mut bytes = unsafe { self.gpu.unwritten::<u8>(tiles * stride) }?;
@@ -1298,8 +1303,9 @@ impl<'g> Kernels<'g> {
     ///
     /// # Panics
     ///
-    /// When heads are not 256 wide and 8 to a key head, the rows end before the last token's, the
-    /// mask is of other tokens or fewer rows, or blocks are picked for more than one token.
+    /// When heads are not 256 wide or the key heads do not divide them, the rows end before the last
+    /// token's, the mask is of other tokens or fewer rows, or blocks are picked for more than one
+    /// token.
     #[allow(clippy::too_many_arguments)]
     pub fn attend(
         &self,
@@ -1316,7 +1322,8 @@ impl<'g> Kernels<'g> {
     ) -> Result<Written, GpuError> {
         let tokens = queries.len() / (gate_layout.heads * head_dim);
         // Splits of the rows fill the multiprocessors where the tokens' blocks alone leave some idle.
-        let blocks = tokens.div_ceil(GROUP_TOKENS) * kv_heads;
+        let queries_each = tokens * gate_layout.heads / kv_heads;
+        let blocks = queries_each.div_ceil(GROUP_QUERIES) * kv_heads;
         let processors = self.gpu.multiprocessors() as usize;
         let part = (blocks < processors).then(|| {
             let splits = processors.div_ceil(blocks);
@@ -1355,6 +1362,14 @@ impl<'g> Kernels<'g> {
         }
     }
 
+    /// The kernel for `heads` query heads over `kv_heads` key heads.
+    fn attention(&self, heads: usize, kv_heads: usize) -> &Function {
+        let eight = self.attend_eight.as_ref();
+        eight
+            .filter(|_| heads == 8 * kv_heads)
+            .unwrap_or(&self.functions.attend_groups)
+    }
+
     /// [`Self::attend`] with the rows split in parts of `part`, merged after, or whole.
     #[allow(clippy::too_many_arguments)]
     fn attend_split(
@@ -1371,8 +1386,8 @@ impl<'g> Kernels<'g> {
     ) -> Result<Written, GpuError> {
         let heads = gate_layout.heads;
         assert!(
-            head_dim == GROUP_DIM && heads == GROUP * kv_heads,
-            "heads of 256, 8 a key head"
+            head_dim == GROUP_DIM && heads.is_multiple_of(kv_heads),
+            "heads of 256, as many to each key head"
         );
         let tokens = queries.len() / (heads * head_dim);
         let width = kv_heads * head_dim;
@@ -1428,7 +1443,7 @@ impl<'g> Kernels<'g> {
         .map(int);
         let queue = out.queue();
         let (out_at, written) = out.argument(&queue);
-        let mut launch = self.gpu.launcher(&self.functions.attend_groups);
+        let mut launch = self.gpu.launcher(self.attention(heads, kv_heads));
         launch.arg(queries).arg(keys).arg(values).arg(gates);
         launch.arg(&stride).arg(&offset).arg(&out_at);
         launch.arg(&heads_arg).arg(&kv).arg(&count);
@@ -1457,7 +1472,7 @@ impl<'g> Kernels<'g> {
         let dim = |n: usize| u32::try_from(n).expect("blocks fit in u32");
         let config = LaunchConfig {
             grid_dim: (
-                dim(tokens.div_ceil(GROUP_TOKENS)),
+                dim((tokens * heads / kv_heads).div_ceil(GROUP_QUERIES)),
                 dim(kv_heads),
                 dim(splits),
             ),
@@ -1465,7 +1480,7 @@ impl<'g> Kernels<'g> {
             shared_mem_bytes: GROUP_BYTES,
         };
         self.gpu.timed(c"attend_groups", 0, || {
-            // SAFETY: a block reads its tokens' queries and the rows they see, and writes their heads.
+            // SAFETY: a block reads its queries and the rows their tokens see, and writes their heads.
             unsafe { launch.launch(config) }?;
             Ok(())
         })?;
