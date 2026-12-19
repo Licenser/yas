@@ -60,6 +60,11 @@ impl<'a> Routed<'a> {
         self.file.len()
     }
 
+    /// The width of the rows its experts run.
+    pub(super) fn width(&self) -> usize {
+        self.file[0][0].cols()
+    }
+
     /// Expert `id`'s gate, up and down matrices in the model's file.
     pub(crate) fn file(&self, id: ExpertId) -> &[Matrix<'a>; 3] {
         &self.file[id.0]

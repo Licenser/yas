@@ -86,7 +86,7 @@ impl<'a> Moe<'a> {
         if held.picks_here(&self.routed, tokens) {
             return self.start_few(kernels, held, x, route);
         }
-        let mut early = held.start(&self.routed, x.tokens())?;
+        let mut early = held.start(&self.routed, x.tokens(), x.tokens())?;
         // The shared expert runs while the host waits for the routes.
         early.add_to(self.gated(kernels, x)?);
         Ok(Started::Routed(early))

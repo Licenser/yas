@@ -921,15 +921,13 @@ impl<'a> Moe<'a> {
     /// # Panics
     ///
     /// When there is not an expert per router score, an expert is not in the model's file, or they
-    /// differ in model width.
+    /// differ in width.
     #[must_use]
     pub fn new(router: Router<'a>, experts: &[Expert<'a>], shared: Option<Expert<'a>>) -> Self {
         assert_eq!(experts.len(), router.bias.len(), "an expert per score");
-        let dim = router.project.cols();
-        assert!(
-            experts.iter().chain(&shared).all(|e| e.gate.cols() == dim),
-            "model width"
-        );
+        let mut widths = experts.iter().chain(&shared).map(|e| e.gate.cols());
+        let width = widths.next();
+        assert!(widths.all(|other| Some(other) == width), "one width");
         Self {
             router,
             routed: Arc::new(Routed::new(experts)),
@@ -943,9 +941,9 @@ impl<'a> Moe<'a> {
         &self.router
     }
 
-    /// The width of the tokens it runs.
+    /// The width of the rows its experts run; its router may read others.
     pub(crate) fn width(&self) -> usize {
-        self.router.project.cols()
+        self.routed.width()
     }
 
     /// Every token's picks of `routes`, as [`picks`] lists them, each expert's counted with those of
@@ -1006,7 +1004,8 @@ impl<'a> Moe<'a> {
     }
 
     /// Writes into `out` the experts' weighted outputs for each token of `x`, plus any shared one, all
-    /// run on the host; `spread` brings those on disk into memory.
+    /// run on the host, the tokens routed by their rows `by`; `spread` brings those on disk into
+    /// memory.
     ///
     /// # Errors
     ///
@@ -1017,6 +1016,7 @@ impl<'a> Moe<'a> {
     /// When `x` is not whole tokens, `out` differs from it in length, or an expert is not in memory.
     fn apply(
         &self,
+        by: &[f32],
         x: &[f32],
         out: &mut [f32],
         mut spread: Spread<'_, 'a>,
@@ -1026,7 +1026,7 @@ impl<'a> Moe<'a> {
             x.len().is_multiple_of(dim) && out.len() == x.len(),
             "whole tokens"
         );
-        let picks = self.counted(&self.router.route(x));
+        let picks = self.counted(&self.router.route(by));
         out.fill(0.0);
         let groups: Vec<&[Pick]> = picks.chunk_by(|a, b| a.0 == b.0).collect();
         spread.bring(&groups)?;
@@ -1046,7 +1046,7 @@ impl<'a> Moe<'a> {
 
     /// The work of [`Moe::apply`] for the tokens of `x` on the GPU of `kernels` that waits for no
     /// routes: the router's and the routes' way back, a few tokens' shared expert, and their rows on
-    /// their way to the host unless the GPU runs the `whole` layer.
+    /// their way to the host unless the GPU runs the `whole` layer. The router reads the rows `by`.
     ///
     /// # Errors
     ///
@@ -1058,6 +1058,7 @@ impl<'a> Moe<'a> {
     fn start_on_gpu<'g>(
         &self,
         kernels: &RowKernels<'g>,
+        by: GpuTokens,
         x: GpuTokens,
         whole: bool,
     ) -> Result<Early<'g>, GpuError> {
@@ -1065,7 +1066,7 @@ impl<'a> Moe<'a> {
         let dim = self.width();
         let tokens = x.len() / dim;
         assert_eq!(x.len(), tokens * dim, "whole tokens");
-        let logits = || self.router.scores_on_gpu(gpu, x);
+        let logits = || self.router.scores_on_gpu(gpu, by);
         if tokens > EARLY_TOKENS {
             let logits = logits()?;
             return Ok(Early {
@@ -1498,7 +1499,7 @@ impl<'a> Moe<'a> {
         out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
         let gpu = kernels.gpu;
-        let dim = self.router.project.cols();
+        let dim = self.width();
         let token = |(_, token, _): &Pick| u32::try_from(*token).expect("tokens fit in u32");
         let rows: Vec<u32> = groups.iter().flat_map(|g| g.iter().map(token)).collect();
         let weights: Vec<f32> = groups.iter().flat_map(|g| g.iter().map(|p| p.2)).collect();
@@ -1540,7 +1541,7 @@ impl<'a> Moe<'a> {
         out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
         let gpu = kernels.gpu;
-        let dim = self.router.project.cols();
+        let dim = self.width();
         assert!(groups.iter().all(|g| g.len() == 1), "a pick an expert");
         let matrices: Vec<[&GpuMatrix; 3]> = (groups.iter())
             .map(|g| on(g[0].0).and_then(|expert| expert.matrices_on(gpu)))
@@ -1591,7 +1592,7 @@ impl<'a> Moe<'a> {
         out: &mut Slice<f32>,
     ) -> Result<(), GpuError> {
         let gpu = kernels.gpu;
-        let dim = self.router.project.cols();
+        let dim = self.width();
         let tokens = x.len() / dim;
         let matrices: Vec<[&GpuMatrix; 3]> = (groups.iter())
             .map(|g| on(g[0].0).and_then(|expert| expert.matrices_on(gpu)))

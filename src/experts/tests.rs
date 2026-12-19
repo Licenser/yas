@@ -170,6 +170,39 @@ fn a_layer_gives_the_references_outputs_wherever_its_experts_lie() {
     }
 }
 
+/// A layer whose router reads wider rows than its experts run gives the outputs of one whose router
+/// reads the experts' rows and scores alike, wherever the experts lie.
+#[test]
+fn a_router_reads_rows_of_a_width_of_its_own() {
+    let mut rng = StdRng::seed_from_u64(43);
+    let (dim, beyond) = (128, 64);
+    let file = drawn(43, dim, |_| [GgmlType::Q8_0; 3]);
+    let scores = file.tensor("router").unwrap();
+    // Each row of scores, then zeros for the floats past the experts' width.
+    let padded = |row: &[u8]| [row, &vec![0; beyond * 4]].concat();
+    let wide: Vec<u8> = (scores.bytes.chunks_exact(dim * 4))
+        .flat_map(padded)
+        .collect();
+    let dims = [(dim + beyond) as u64, EXPERTS as u64];
+    let wide = Matrix::new(GgmlType::F32, &dims, wide.leak()).unwrap();
+    for tokens in [1, 3, 40] {
+        let x = evenly(tokens * dim, &mut rng);
+        let by: Vec<f32> = (x.chunks_exact(dim))
+            .flat_map(|row| [row, &evenly(beyond, &mut rng)].concat())
+            .collect();
+        for (what, seat) in LIES {
+            for cards in cards() {
+                let want = drawn_on(file, cards, seat).run(&x);
+                let mut moe = layer_in(file, 2, 0.0);
+                moe.router.project = Weights::Mapped(wide);
+                let layer = Laid::new(file, moe, cards, Settings::default(), seat);
+                let what = format!("{tokens} tokens on {:?}, {what}", cards[0]);
+                assert_close(&layer.run_by(&by, &x), &want, 1e-5, &what);
+            }
+        }
+    }
+}
+
 /// On each architecture, the picks that the GPU runs by itself are the rows it gives them with the
 /// whole layer there, bit for bit, where it holds their experts; the others' sum is in the row of
 /// the token's first, and all of them together are the routed experts' outputs: within the order of
@@ -280,7 +313,7 @@ fn experts_add_to_the_output_they_are_given() {
                 let x = cards[0].upload(&x).unwrap();
                 let (moe, places) = (&without.moe, &without.places);
                 let mut held = places.pass(Some(cards[0]), 0..1, tokens, None).unwrap();
-                let mut early = held.start(moe, (&x).into()).unwrap();
+                let mut early = held.start(moe, (&x).into(), (&x).into()).unwrap();
                 early.add_to(shared.alone_on_gpu(&kernels, (&x).into()).unwrap());
                 let got = held.finish(moe, (&x).into(), early).unwrap();
                 held.end().unwrap();

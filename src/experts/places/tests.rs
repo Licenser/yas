@@ -140,7 +140,7 @@ fn run<'a>(places: &Places<'a>, row: usize, layer: &Moe<'a>, x: &[f32]) -> Vec<f
     let gpu = places.first();
     let mut held = places.pass(gpu, row..row + 1, x.len() / DIM, None).unwrap();
     let mut out = vec![0.0; x.len()];
-    held.apply(layer, x, &mut out).unwrap();
+    held.apply(layer, x, x, &mut out).unwrap();
     held.end().unwrap();
     out
 }
@@ -424,7 +424,7 @@ fn a_long_pass_takes_back_what_it_needs_from_the_coldest() {
             let gpu = cards[0];
             let mut held = (laid.places.pass(Some(gpu), 0..1, LONG, Some(lending))).unwrap();
             let mut out = vec![0.0; long.len()];
-            held.apply(&laid.moe, &long, &mut out).unwrap();
+            held.apply(&laid.moe, &long, &long, &mut out).unwrap();
             held.end().unwrap();
             assert_near(&out, &want, "a long pass beside a part of the loan");
             assert_none_lost(&laid);
@@ -833,7 +833,7 @@ fn copies_ahead_go_over_until_a_wait_ends() {
             held.begun = handing.ahead;
             held.copy_ahead(&laid.moe, LONG).unwrap();
             let mut out = vec![0.0; x.len()];
-            held.apply(&laid.moe, &x, &mut out).unwrap();
+            held.apply(&laid.moe, &x, &x, &mut out).unwrap();
             held.end().unwrap();
             assert_near(&out, &want, "after a wait");
         }
@@ -923,11 +923,11 @@ fn long_passes_copy_ahead_while_a_layer_waits() {
                 let mut out = vec![0.0; x.len()];
                 held.copy_ahead(&layers[0], LONG).unwrap();
                 held.announce(&layers[1], LONG);
-                held.apply(&layers[0], &x, &mut out).unwrap();
+                held.apply(&layers[0], &x, &x, &mut out).unwrap();
                 assert_near(&out, &want[0], "the first layer");
                 assert!(held.begun.iter().all(|ahead| ahead.row() == 1));
                 held.copy_ahead(&layers[1], LONG).unwrap();
-                held.apply(&layers[1], &x, &mut out).unwrap();
+                held.apply(&layers[1], &x, &x, &mut out).unwrap();
                 assert_near(&out, &want[1], "the second layer");
                 held.end().unwrap();
             }
@@ -957,7 +957,8 @@ fn the_longest_pass_finds_its_memory_locked() {
             assert_eq!(ready, [first + count, second + count - 1], "{count} cards");
             takes(&mut places.state().host, 1e-18);
             let mut held = places.pass(places.first(), 0..1, LONG, None).unwrap();
-            held.apply(&layers[0], &x, &mut vec![0.0; x.len()]).unwrap();
+            held.apply(&layers[0], &x, &x, &mut vec![0.0; x.len()])
+                .unwrap();
             held.end().unwrap();
             assert_eq!(locked(), ready, "{count} cards");
         }
@@ -1212,7 +1213,7 @@ fn long_passes_run_experts_on_disk() {
                     held.announce(next, LONG);
                 }
                 let mut got = vec![0.0; x.len()];
-                held.apply(layer, &x, &mut got).unwrap();
+                held.apply(layer, &x, &x, &mut got).unwrap();
                 let want = run(&whole, row, &expected[row], &x);
                 assert_near(&got, &want, &format!("layer {row}"));
                 let ahead = held.state.disk.as_ref().unwrap().read_ahead();
@@ -1256,7 +1257,7 @@ fn smaller_experts_from_disk_leave_larger_ones_their_places() {
                 if let Some(next) = layers.get(row + 1) {
                     held.announce(next, LONG);
                 }
-                held.apply(layer, &x, &mut vec![0.0; x.len()]).unwrap();
+                held.apply(layer, &x, &x, &mut vec![0.0; x.len()]).unwrap();
             }
             held.end().unwrap();
             let on_disk = places.on_disk();
@@ -1390,7 +1391,7 @@ fn run_all(places: &Places<'static>, layers: &[Moe<'static>], x: &[f32]) -> Vec<
         .unwrap();
     let outs = layers.iter().map(|layer| {
         let mut out = vec![0.0; x.len()];
-        held.apply(layer, x, &mut out).unwrap();
+        held.apply(layer, x, x, &mut out).unwrap();
         out
     });
     let outs = outs.collect();
@@ -1614,7 +1615,7 @@ fn a_failed_read_fails_its_pass_alone() {
     let cut = fs::OpenOptions::new().write(true).open(cut).unwrap();
     cut.set_len(0).unwrap();
     let mut held = places.pass(None, 0..1, 40, None).unwrap();
-    let failed = held.apply(&layers[0], &x, &mut vec![0.0; x.len()]);
+    let failed = held.apply(&layers[0], &x, &x, &mut vec![0.0; x.len()]);
     assert!(matches!(failed, Err(GpuError::Disk(_))), "{failed:?}");
     drop(held);
     let (memory, expected) = laid_by(&files[3..4], None, |_| MEMORY);

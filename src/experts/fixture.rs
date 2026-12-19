@@ -224,7 +224,9 @@ pub(super) fn step_ahead<'a>(
         } else if held.picks_here(moe, tokens) {
             start(moe, &held).unwrap()
         } else {
-            let early = held.start(moe, Tokens::Floats(&x)).unwrap();
+            let early = held
+                .start(moe, Tokens::Floats(&x), Tokens::Floats(&x))
+                .unwrap();
             return held.finish(moe, Tokens::Floats(&x), early).unwrap();
         };
         let next = layers.get(at + 1).filter(|next| {
@@ -302,11 +304,16 @@ impl<'a> Laid<'a> {
 
     /// The layer's outputs for the tokens of `x`, run as one pass.
     pub(super) fn run(&self, x: &[f32]) -> Vec<f32> {
+        self.run_by(x, x)
+    }
+
+    /// As [`Laid::run`], the tokens routed by their rows `by`.
+    pub(super) fn run_by(&self, by: &[f32], x: &[f32]) -> Vec<f32> {
         let tokens = x.len() / self.moe.width();
         let mut held = self.places.pass(self.gpu, 0..1, tokens, None).unwrap();
         let mut out = vec![0.0; x.len()];
         held.copy_ahead(&self.moe, tokens).unwrap();
-        held.apply(&self.moe, x, &mut out).unwrap();
+        held.apply(&self.moe, by, x, &mut out).unwrap();
         held.end().unwrap();
         out
     }

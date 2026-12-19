@@ -2420,31 +2420,37 @@ impl<'a> Held<'_, 'a> {
         Ok(())
     }
 
-    /// Runs the layer of `moe` for the tokens of `x`, which lie in memory, into `out`: on the pass's
-    /// card and the places after it, or where no card is one, on the host.
+    /// Runs the layer of `moe` for the tokens of `x`, routed by their rows `by`, all in memory, into
+    /// `out`: on the pass's card and the places after it, or where no card is one, on the host.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when a GPU cannot do the work.
-    pub fn apply(&mut self, moe: &Moe<'a>, x: &[f32], out: &mut [f32]) -> Result<(), GpuError> {
+    pub fn apply(
+        &mut self,
+        moe: &Moe<'a>,
+        by: &[f32],
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<(), GpuError> {
         let Some(gpu) = self.state.cards.get(self.here).map(|card| card.gpu) else {
-            return moe.apply(x, out, self.state.spread(self.here, moe.row));
+            return moe.apply(by, x, out, self.state.spread(self.here, moe.row));
         };
-        let x = gpu.upload(x)?;
-        let early = self.start(moe, (&x).into())?;
+        let (by, x) = (gpu.upload(by)?, gpu.upload(x)?);
+        let early = self.start(moe, (&by).into(), (&x).into())?;
         let sums = self.finish(moe, (&x).into(), early)?;
         out.copy_from_slice(&gpu.download(&sums)?);
         Ok(())
     }
 
-    /// Starts the layer of `moe` for the tokens of `x` on the pass's card: all of its work that
-    /// waits for no routes.
+    /// Starts the layer of `moe` for the tokens of `x`, routed by their rows `by`, on the pass's card:
+    /// all of its work that waits for no routes.
     ///
     /// # Errors
     ///
     /// [`GpuError::Driver`] when a GPU cannot do the work.
-    pub fn start(&self, moe: &Moe, x: Tokens) -> Result<Early<'a>, GpuError> {
-        moe.start_on_gpu(&self.state.cards[self.here].kernels, x, self.whole(moe))
+    pub fn start(&self, moe: &Moe, by: Tokens, x: Tokens) -> Result<Early<'a>, GpuError> {
+        moe.start_on_gpu(&self.state.cards[self.here].kernels, by, x, self.whole(moe))
     }
 
     /// The rest of the layer of `moe` after the work `early`, for the tokens of `x`: once the routes

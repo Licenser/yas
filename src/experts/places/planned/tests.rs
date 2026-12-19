@@ -870,7 +870,9 @@ fn step_beside(laid: &Laid<'static>, x: &[f32], unused: Bytes) {
         let picking = held.start_picks(moe, Tokens::Floats(&x), (&ids, &weights));
         held.finish_picks(moe, picking.unwrap(), 1).unwrap();
     } else {
-        let early = held.start(moe, Tokens::Floats(&x)).unwrap();
+        let early = held
+            .start(moe, Tokens::Floats(&x), Tokens::Floats(&x))
+            .unwrap();
         held.finish(moe, Tokens::Floats(&x), early).unwrap();
     }
     held.enter(None).unwrap();

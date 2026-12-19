@@ -1039,7 +1039,7 @@ impl<'a> Block<'a> {
         let moe_mixes = self.moe_hyper.mix(stream);
         // The experts read the copies as attention's coefficients collapse them.
         let x = collapsed(stream, &pres(&attention_mixes), copies, &self.moe_norm, eps);
-        let ran = held.apply(&self.moe, &x, &mut out);
+        let ran = held.apply(&self.moe, &x, &x, &mut out);
         ran.expect("the places run the experts");
         expand(&moe_mixes, &out, stream);
         probes::moe_done(self.layer);
@@ -1105,7 +1105,7 @@ impl<'a> Block<'a> {
         };
         let output = attended.output.as_deref();
         let rounded = self.moe.reads_int8(kernels.gpu, tokens);
-        let start = |x: &TokenFloats| held.start(&self.moe, x.tokens());
+        let start = |x: &TokenFloats| held.start(&self.moe, x.tokens(), x.tokens());
         let (x, mixes, experts) =
             step.mix_beside(output, streams, &self.moe_hyper, rounded, start)?;
         Ok(Started { x, mixes, experts })
