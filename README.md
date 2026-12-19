@@ -77,8 +77,6 @@ target/release/yas \
 
 ### DS4.1-Flash
 
-About 300 GB to download, and it needs a 48 GB card and 128 GB of RAM.
-
 ```sh
 hf download AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF --include "IQ2_XXS/*" --exclude "*-00003-of-00007.gguf" --local-dir models/ds4.1
 hf download peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF --include "Maya-XS/*-0000[45]-of-00005.gguf" --local-dir models/ds4.1
