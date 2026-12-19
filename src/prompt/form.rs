@@ -209,17 +209,22 @@ impl Marks {
             _ => None,
         };
         let last = |before: &str| tokenizer.encode(before.trim_end()).ok()?.last().copied();
-        let [open, close] = REASONING.map(one);
+        let known = REASONING.iter().find_map(|marks| {
+            let [open, close] = marks.map(one);
+            open.zip(close)
+        });
         let around = reasoned.split_once(REASONED).and_then(|(before, rest)| {
             let close = one(rest.split_once(PROBES[1])?.0)?;
             // A template that writes no mark in front has there what opens the answer's turn.
             let turn = (plain.split_once(PROBES[1])).and_then(|(before, _)| last(before));
             Some((
-                last(before).filter(|_| last(before) != turn).or(open)?,
+                last(before)
+                    .filter(|_| last(before) != turn)
+                    .or(known.map(|(open, _)| open))?,
                 close,
             ))
         });
-        let (open, close) = around.or_else(|| open.zip(close))?;
+        let (open, close) = around.or(known)?;
         Some(Self { open, close })
     }
 }

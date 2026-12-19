@@ -71,7 +71,7 @@ const CONTROL: i32 = 3;
 const USER_DEFINED: i32 = 4;
 /// The tokens that mark an answer's reasoning, which its text shows as it does those of its tool
 /// calls, whatever their type.
-pub(crate) const REASONING: [&str; 2] = ["<think>", "</think>"];
+pub(crate) const REASONING: [[&str; 2]; 2] = [["<think>", "</think>"], ["[THINK]", "[/THINK]"]];
 /// The metadata that names the tokens an answer may end with: a sequence's end, a turn's, a
 /// message's, and what fills a sequence up past its end.
 const ENDS: [&str; 4] = [
@@ -304,7 +304,7 @@ fn types(metadata: &Metadata, tokens: &[&str]) -> Result<Vec<i32>, TokenizerErro
         });
     }
     let marks: Vec<&str> = (Syntax::ALL.iter().flat_map(|syntax| syntax.marks()))
-        .chain(&REASONING)
+        .chain(REASONING.iter().flatten())
         .copied()
         .collect();
     for (token, kind) in tokens.iter().zip(&mut types) {

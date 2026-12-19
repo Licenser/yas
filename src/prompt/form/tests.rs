@@ -126,6 +126,41 @@ fn an_answer_is_told_from_other_turns_that_open_and_end_alike() {
     assert_eq!(start(Thinking::Off), Stage::Text);
 }
 
+/// Mistral 5 writes no mark of whose turn begins: an answer opens with the token that ends the
+/// question, and the model opens its reasoning itself.
+#[test]
+fn mistrals_form_is_read_from_its_template() {
+    let template = "{%- for m in messages -%}\
+        {%- if m.role == 'assistant' -%}\
+        {%- if m.reasoning_content -%}{{- '[THINK]' + m.reasoning_content + '[/THINK]' -}}{%- endif -%}\
+        {{- m.content or '' -}}\
+        {%- for call in m.tool_calls or [] -%}\
+        {{- '[TOOL_CALLS]' + call.function.name + '[ARGS]' + call.function.arguments|tojson -}}\
+        {%- endfor -%}{{- eos_token -}}\
+        {%- else -%}{{- '[INST]' + m.content + '[/INST]' -}}{%- endif -%}\
+        {%- endfor -%}";
+    let names = [
+        (0, "[TOOL_CALLS]"),
+        (2, "[ARGS]"),
+        (738, "[INST]"),
+        (739, "[/INST]"),
+        (740, "[THINK]"),
+        (741, "[/THINK]"),
+    ];
+    let tokenizer = renamed(&names);
+    let read = form(template, &tokenizer);
+    let marks = Marks {
+        open: TokenId(740),
+        close: TokenId(741),
+    };
+    assert_eq!(read.1.calls(), Some(Syntax::Mistral));
+    assert_eq!(read.1.reasoning(), Some(marks));
+    assert_eq!(read.1.opening, [TokenId(739)]);
+    assert_eq!(read.1.ends, [tokenizer.eos()]);
+    let start = started(&read, &tokenizer, &[asks("Hi")], Thinking::On);
+    assert_eq!(start, Stage::Begun);
+}
+
 /// A model may have marks of its own, open its reasoning itself, and end an answer with what
 /// opens the next turn.
 #[test]

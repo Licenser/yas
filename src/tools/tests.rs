@@ -81,6 +81,13 @@ fn deepseek(answer: &str) -> Vec<Part> {
     read(Syntax::DeepSeek, &TOOLS, [answer])
 }
 
+fn mistral(answer: &str) -> Vec<Part> {
+    read(Syntax::Mistral, &TOOLS, [answer])
+}
+
+const MISTRAL_TWO: &str = "I'll read both files at once.[TOOL_CALLS]read_file[ARGS]{\"path\": \"a}.txt\", \
+\"limit\": 20}[TOOL_CALLS]read_file[ARGS]{\"path\": \"b.txt\"}";
+
 const QWEN_TWO: &str = "<tool_call>\n<function=read_file>\n<parameter=path>\na.txt\n</parameter>\n\
 </function>\n</tool_call>\n<tool_call>\n<function=read_file>\n<parameter=path>\nb.txt\n\
 </parameter>\n</function>\n</tool_call>";
@@ -126,6 +133,21 @@ fn deepseeks_calls_are_read_as_it_writes_them() {
     assert_eq!(deepseek(DEEPSEEK_TWO), two);
     let bare = "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"now\">\n\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
     assert_eq!(deepseek(bare), [call("now", &json!({}))]);
+}
+
+#[test]
+fn mistrals_calls_are_read_as_it_writes_them() {
+    let two = [
+        text("I'll read both files at once."),
+        call("read_file", &json!({"path": "a}.txt", "limit": 20})),
+        call("read_file", &json!({"path": "b.txt"})),
+    ];
+    assert_eq!(mistral(MISTRAL_TWO), two);
+    let nested = "[TOOL_CALLS]search[ARGS]{\"query\": \"fn\", \"filter\": {\"depth\": 3}}";
+    let found = json!({"query": "fn", "filter": {"depth": 3}});
+    assert_eq!(mistral(nested), [call("search", &found)]);
+    let bare = "[TOOL_CALLS]now[ARGS]{}";
+    assert_eq!(mistral(bare), [call("now", &json!({}))]);
 }
 
 /// V4 writes the tags without the space and names the block `tool_calls`.
@@ -222,6 +244,8 @@ fn a_call_cut_short_is_text() {
     assert_eq!(qwen(cut), [text(cut)]);
     let cut = "Wait.\n\n<｜DSML｜ invoke name=\"now\">\n";
     assert_eq!(deepseek(cut), [text(cut)]);
+    let cut = "Wait.[TOOL_CALLS]read_file[ARGS]{\"path\": \"a.txt\", \"limit\": 2";
+    assert_eq!(mistral(cut), [text(cut)]);
 }
 
 #[test]
@@ -231,6 +255,10 @@ fn a_malformed_call_is_text_and_those_after_it_count() {
     let mut expected = vec![text(malformed)];
     expected.extend(qwen(QWEN_TWO));
     assert_eq!(qwen(&answer), expected);
+    let malformed = "Say [TOOL_CALLS], then a name[ARGS]{}.";
+    let mut expected = mistral(MISTRAL_TWO);
+    expected[0] = text(&format!("{malformed}I'll read both files at once."));
+    assert_eq!(mistral(&format!("{malformed}{MISTRAL_TWO}")), expected);
 }
 
 /// The text in front of a call reaches the client before the call is whole.
@@ -339,6 +367,20 @@ fn answer(syntax: Syntax) -> impl Strategy<Value = String> {
             "é",
             "text",
         ],
+        Syntax::Mistral => &[
+            MISTRAL_TWO,
+            "[TOOL_CALLS]",
+            "now",
+            "[ARGS]",
+            "[AR",
+            "{",
+            "}",
+            "\"}",
+            "\n",
+            " ",
+            "é",
+            "text",
+        ],
     };
     vec(select(fragments.to_vec()), 0..10).prop_map(|fragments| fragments.concat())
 }
@@ -347,6 +389,7 @@ fn written() -> impl Strategy<Value = (Syntax, String)> {
     prop_oneof![
         answer(Syntax::Qwen).prop_map(|answer| (Syntax::Qwen, answer)),
         answer(Syntax::DeepSeek).prop_map(|answer| (Syntax::DeepSeek, answer)),
+        answer(Syntax::Mistral).prop_map(|answer| (Syntax::Mistral, answer)),
     ]
 }
 
@@ -375,6 +418,17 @@ proptest! {
     fn qwens_template_and_the_reader_agree(call in function_call()) {
         let parts = read(Syntax::Qwen, &[declaring(&call)], [as_qwen_writes(&call).as_str()]);
         prop_assert_eq!(parts, [Part::Call(call)]);
+    }
+
+    /// What Mistral 5's chat template writes for calls reads as those calls.
+    #[test]
+    fn mistrals_template_and_the_reader_agree(calls in vec(function_call(), 1..4)) {
+        let written = |call: &FunctionCall| {
+            format!("[TOOL_CALLS]{}[ARGS]{}", call.name, Value::Object(call.arguments.0.clone()))
+        };
+        let answer: String = calls.iter().map(written).collect();
+        let expected: Vec<Part> = calls.into_iter().map(Part::Call).collect();
+        prop_assert_eq!(mistral(&answer), expected);
     }
 
     /// An answer reads the same however the model's tokens cut it into pieces.

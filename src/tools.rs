@@ -17,6 +17,8 @@ pub enum Syntax {
     /// `<｜DSML｜ calls>` around an `invoke` a call and a `parameter` a value, as DeepSeek-V4.1
     /// writes, or the same without the spaces and around it `tool_calls`, as V4 does.
     DeepSeek,
+    /// `[TOOL_CALLS]name[ARGS]` and the arguments as a JSON object a call, as Mistral 5 writes.
+    Mistral,
 }
 
 /// What an answer holds, in the order the model wrote it.
@@ -30,7 +32,7 @@ pub enum Part {
 
 impl Syntax {
     /// Every syntax there is.
-    pub const ALL: [Self; 2] = [Self::Qwen, Self::DeepSeek];
+    pub const ALL: [Self; 3] = [Self::Qwen, Self::DeepSeek, Self::Mistral];
 
     /// The texts of the syntax that a vocabulary may hold as tokens of their own.
     #[must_use]
@@ -38,6 +40,7 @@ impl Syntax {
         match self {
             Self::Qwen => &["<tool_call>", "</tool_call>"],
             Self::DeepSeek => &[DSML],
+            Self::Mistral => &[NAMED, GIVEN],
         }
     }
 
@@ -46,10 +49,11 @@ impl Syntax {
         match self {
             Self::Qwen => "<tool_call>",
             Self::DeepSeek => "<｜DSML｜",
+            Self::Mistral => NAMED,
         }
     }
 
-    /// The texts a block of calls may end with, the one that ends every block first.
+    /// The texts a block of calls may end with.
     fn closers(self) -> &'static [&'static str] {
         match self {
             Self::Qwen => &["</tool_call>"],
@@ -59,6 +63,16 @@ impl Syntax {
                 "</｜DSML｜ invoke>",
                 "</｜DSML｜invoke>",
             ],
+            Self::Mistral => &["}"],
+        }
+    }
+
+    /// What a model may leave out at the end of its last block of calls.
+    fn omitted(self) -> &'static str {
+        match self {
+            Self::Qwen => "</tool_call>",
+            Self::DeepSeek => "</｜DSML｜ calls>",
+            Self::Mistral => "",
         }
     }
 
@@ -67,6 +81,7 @@ impl Syntax {
         match self {
             Self::Qwen => qwen_calls(block, tools),
             Self::DeepSeek => deepseek_calls(block),
+            Self::Mistral => Some(vec![mistral_call(block)?]),
         }
     }
 }
@@ -114,8 +129,7 @@ impl<'a> CallReader<'a> {
     pub fn finish(mut self) -> Vec<Part> {
         let mut parts = Vec::new();
         while let Some(start) = self.block.take() {
-            // The model may leave out the last closer.
-            let closed = format!("{}{}", &self.held[start..], self.syntax.closers()[0]);
+            let closed = format!("{}{}", &self.held[start..], self.syntax.omitted());
             if let Some(calls) = self.syntax.calls(&closed, self.tools) {
                 parts.push(Part::Markup(self.held.len()));
                 parts.extend(calls.into_iter().map(Part::Call));
@@ -329,4 +343,18 @@ fn deepseek_calls(block: &str) -> Option<Vec<FunctionCall>> {
         });
         rest = after_tag(rest, "</", "invoke>")?.trim_start();
     }
+}
+
+/// The tokens in front of the name of Mistral 5's calls and of their arguments.
+const NAMED: &str = "[TOOL_CALLS]";
+const GIVEN: &str = "[ARGS]";
+
+/// The call of `block`, when its arguments are a whole JSON object.
+fn mistral_call(block: &str) -> Option<FunctionCall> {
+    let (name, written) = block.strip_prefix(NAMED)?.split_once(GIVEN)?;
+    let named = |name: &&str| !name.is_empty() && !name.contains([' ', '\n', '[']);
+    Some(FunctionCall {
+        name: Some(name.trim()).filter(named)?.to_owned(),
+        arguments: Arguments(serde_json::from_str(written).ok()?),
+    })
 }
