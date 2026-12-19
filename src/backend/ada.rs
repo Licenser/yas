@@ -1,8 +1,8 @@
 //! Compute capability 8.9: Ampere's machine code, with the token counts measured on Ampere.
 
 use super::{
-    Ampere, AttendWide, Attention, Backend, Common, DeepSeek, Delta, DeltaMany, Index, IndexWide,
-    ManyReads, Product, Qwen4, ReadShape, Reads, Rows,
+    Ampere, AttendWide, Attention, Backend, Common, DeepSeek, Delta, DeltaMany, DeltaNet, Index,
+    IndexWide, ManyReads, Product, Qwen4, ReadShape, Reads, Rows,
 };
 use crate::kernels::Entry;
 use crate::quant::WeightType;
@@ -42,8 +42,8 @@ impl Backend for Ada {
         Ampere.delta()
     }
 
-    fn delta_many(&self) -> DeltaMany {
-        Ampere.delta_many()
+    fn delta_many(&self, net: DeltaNet) -> DeltaMany {
+        Ampere.delta_many(net)
     }
 
     fn deepseek(&self) -> DeepSeek {

@@ -380,11 +380,16 @@ DELTA_REPLAY(16, 16, 16, 1, 4, 4)
 DELTA_REPLAY(128, 128, 128, 1, 4, 4)
 DELTA_REPLAY(128_64_3, 128, 64, 3, 4, 8)
 
-// The chunked form: D = (I + A)^-1 beta (v - e^G K M0), A[t][s] = beta_t e^(G_t - G_s) k_t.k_s for s < t, on the tensor
-// cores; products that carry the matrix add hi.hi, hi.lo and lo.hi of f16 parts scaled to keep the lo parts normal.
+// The chunked form, whose steps are the tokens' updates in order: D = (I + A)^-1 beta (v - e^G K M0), A[t][s] = beta_t
+// e^(G_t - G_s) k_t.k_s for steps s < t, on the tensor cores; products that carry the matrix add hi.hi, hi.lo and lo.hi
+// of f16 parts scaled to keep the lo parts normal.
 
-// Tokens a chunk.
-constexpr int CHUNK = 32;
+// Queries and keys a chunk, and its tokens and steps where each token brings a query and U keys.
+constexpr int CHUNK_ROWS = 64;
+template <int U>
+constexpr int CHUNK = CHUNK_ROWS / (1 + U);
+template <int U>
+constexpr int STEPS = U * CHUNK<U>;
 // The scale of the f16 images of keys, queries and P, whose entries lie within 1.
 constexpr float IMAGE_SCALE = 256.0f;
 
@@ -415,8 +420,8 @@ __device__ __forceinline__ int scale_for(float most) {
 }
 
 // Chunk blockIdx.x of key head blockIdx.y: its keys and queries as f16 images, then a warp a value head reading it: Tm,
-// P and the token scalars, in the layouts `delta_chunks` stages; tokens past the call give zeros.
-template <Architecture Arch, int S, int K>
+// P and the steps' scalars, in the layouts `delta_chunks` stages; tokens past the call give zeros.
+template <Architecture Arch, int D, int V, int U, int K>
 __device__ __forceinline__ void delta_prep(const float* __restrict__ queries, const float* __restrict__ keys_in,
                                            const float* __restrict__ gates, const float* __restrict__ conv,
                                            const float* __restrict__ dt,
@@ -424,114 +429,136 @@ __device__ __forceinline__ void delta_prep(const float* __restrict__ queries, co
                                            __half* __restrict__ keys, __half* __restrict__ mats,
                                            float4* __restrict__ scalars, float2* __restrict__ ends, int key_heads,
                                            int value_heads, int tokens, size_t query_width, size_t key_width,
-                                           float eps) {
-    static_assert(S == 128, "a lane's float4 of a row, two warps' tiles of the Gram products");
-    constexpr int C = CHUNK, ROW = S + 4, THREADS = 2 * S, WARPS = THREADS / 32;
-    static_assert(2 * ROW >= WARPS * (C + 1), "each warp's A fits where the rows were");
-    // The convolved queries and keys by token, then each warp's A.
-    __shared__ __align__(16) float room[2 * C * ROW];
-    __shared__ float grams[2][C][C + 1];
-    float(*const rows)[C][ROW] = reinterpret_cast<float(*)[C][ROW]>(room);
+                                           float eps, float least_decay) {
+    static_assert(D == 128, "a lane's float4 of a row, two warps' tiles of the Gram products");
+    constexpr int C = CHUNK<U>, L = STEPS<U>, ROW = D + 4, THREADS = 2 * D, WARPS = THREADS / 32;
+    constexpr int KINDS = 1 + U, CHANNELS_EACH = KINDS * D / THREADS, ALL = CHANNELS<D, V, U>;
+    // Parts of 32 steps, a lane a step, and the warps whose A fits where the rows were.
+    constexpr int PARTS = (L + 31) / 32, FIT = CHUNK_ROWS * ROW / (L * (L + 1)), SOLVERS = FIT < WARPS ? FIT : WARPS;
+    static_assert(PARTS <= 2 && C <= 32 && L % 16 == 0, "a token a lane, the steps in tiles");
+    // The convolved queries by token, then the keys by step, then each solver's A.
+    __shared__ __align__(16) float room[CHUNK_ROWS * ROW];
+    __shared__ float grams[CHUNK_ROWS][L + 1];
+    float(*const rows)[ROW] = reinterpret_cast<float(*)[ROW]>(room);
     const int chunk = blockIdx.x, key = blockIdx.y, tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
     const int t0 = chunk * C, n = min(C, tokens - t0);
-    // The key head's queries and keys of the call's first token, and the floats to the next token's.
-    const float* const in[2] = {queries + key * S, keys_in + key * S};
-    const size_t widths[2] = {query_width, key_width};
+    // The channels of `kind`, the query or an update's key, at the call's first token, and the floats to the next's.
+    const auto in = [&](int kind) {
+        return kind == 0 ? queries + key * D : keys_in + ((kind - 1) * key_heads + key) * D;
+    };
+    const auto width = [&](int kind) { return kind == 0 ? query_width : key_width; };
+    // The row of `kind` and the chunk's token `i`.
+    const auto row_of = [](int kind, int i) { return kind == 0 ? i : C + i * U + kind - 1; };
 
     // The chunk's query and key inputs land in the rows, zeros past the call.
-    for (int p = tid; p < 2 * C * S / 4; p += THREADS) {
-        const int row = p / (S / 4), kind = row / C, i = row % C, piece = p % (S / 4);
-        const float* const from = in[kind] + min(t0 + i, tokens - 1) * widths[kind];
-        Arch::copy_16(&rows[kind][i][4 * piece], from + 4 * piece, i < n ? 16 : 0);
+    for (int p = tid; p < CHUNK_ROWS * D / 4; p += THREADS) {
+        const int row = p / (D / 4), piece = p % (D / 4), step = row - C;
+        const int kind = row < C ? 0 : 1 + step % U, i = row < C ? row : step / U;
+        const float* const from = in(kind) + min(t0 + i, tokens - 1) * width(kind);
+        Arch::copy_16(&rows[row][4 * piece], from + 4 * piece, i < n ? 16 : 0);
     }
     Arch::copies_grouped();
-    // Each warp's first value head's gates, read meanwhile.
+    // Each solver's first value head's gates, read meanwhile: the betas by step, the decay by token.
     const int heads = value_heads / key_heads;
-    float beta_in = 0.0f, decay_in = 0.0f;
+    float beta_in[PARTS] = {}, decay_in = 0.0f;
     const auto gates_of = [&](int head) {
+        const float* const g = gates + static_cast<size_t>(t0) * (U + 1) * value_heads + head;
         if (lane < n) {
-            const float* const g = gates + static_cast<size_t>(t0 + lane) * 2 * value_heads;
-            beta_in = g[head];
-            decay_in = g[value_heads + head];
+            decay_in = g[(static_cast<size_t>(lane) * (U + 1) + U) * value_heads];
+        }
+#pragma unroll
+        for (int part = 0; part < PARTS; ++part) {
+            const int step = 32 * part + lane;
+            if (step < U * n) {
+                beta_in[part] = g[(static_cast<size_t>(step / U) * (U + 1) + step % U) * value_heads];
+            }
         }
     };
-    if (warp < heads) {
+    if (warp < min(heads, SOLVERS)) {
         gates_of(key + warp * key_heads);
     }
-    // Queries, then keys, convolved in place: the inputs before the chunk come from the call's rows or the history.
+    // Queries and keys convolved in place: the inputs before the chunk come from the call's rows or the history.
     {
-        const int kind = tid / S, at = tid % S, channel = (kind * key_heads + key) * S + at;
-        float w[K], before[K - 1], x[C];
+        float w[CHANNELS_EACH][K], before[CHANNELS_EACH][K - 1];
 #pragma unroll
-        for (int i = 0; i < K; ++i) {
-            w[i] = conv[static_cast<size_t>(channel) * K + i];
-        }
+        for (int c = 0; c < CHANNELS_EACH; ++c) {
+            const int kind = (tid + c * THREADS) / D, at = tid % D, channel = (kind * key_heads + key) * D + at;
 #pragma unroll
-        for (int i = 0; i < K - 1; ++i) {
-            const int t = t0 - (K - 1) + i;
-            before[i] = t >= 0 ? in[kind][t * widths[kind] + at]
-                               : history[(static_cast<size_t>(key) * (K - 1) + i) * 3 * S + kind * S + at];
+            for (int i = 0; i < K; ++i) {
+                w[c][i] = conv[static_cast<size_t>(channel) * K + i];
+            }
+#pragma unroll
+            for (int i = 0; i < K - 1; ++i) {
+                const int t = t0 - (K - 1) + i;
+                before[c][i] = t >= 0 ? in(kind)[t * width(kind) + at]
+                                      : history[(static_cast<size_t>(key) * (K - 1) + i) * ALL + kind * D + at];
+            }
         }
         Arch::copies_landed();
         __syncthreads();
 #pragma unroll
-        for (int i = 0; i < C; ++i) {
-            x[i] = rows[kind][i][at];
-        }
+        for (int c = 0; c < CHANNELS_EACH; ++c) {
+            const int kind = (tid + c * THREADS) / D, at = tid % D;
+            float x[C];
 #pragma unroll
-        for (int i = 0; i < C; ++i) {
-            float sum = w[K - 1] * x[i];
-#pragma unroll
-            for (int j = 0; j < K - 1; ++j) {
-                sum = fmaf(w[j], i + j >= K - 1 ? x[i + j - (K - 1)] : before[i + j], sum);
+            for (int i = 0; i < C; ++i) {
+                x[i] = rows[row_of(kind, i)][at];
             }
-            rows[kind][i][at] = i < n ? __fdividef(sum, 1.0f + __expf(-sum)) : 0.0f;
+#pragma unroll
+            for (int i = 0; i < C; ++i) {
+                float sum = w[c][K - 1] * x[i];
+#pragma unroll
+                for (int j = 0; j < K - 1; ++j) {
+                    sum = fmaf(w[c][j], i + j >= K - 1 ? x[i + j - (K - 1)] : before[c][i + j], sum);
+                }
+                rows[row_of(kind, i)][at] = i < n ? __fdividef(sum, 1.0f + __expf(-sum)) : 0.0f;
+            }
         }
     }
     __syncthreads();
 
-    // Each row normalized, and its f16 images written.
-    __half* const image = keys + (static_cast<size_t>(chunk) * key_heads + key) * 3 * C * S;
-    for (int r = warp; r < 2 * C; r += WARPS) {
-        const int kind = r / C, i = r % C;
-        float4 v = reinterpret_cast<float4*>(rows[kind][i])[lane];
+    // Each row normalized, and its f16 images written: the keys' high parts, their low parts, the queries' high parts.
+    __half* const image = keys + (static_cast<size_t>(chunk) * key_heads + key) * (2 * L + C) * D;
+    for (int r = warp; r < CHUNK_ROWS; r += WARPS) {
+        float4 v = reinterpret_cast<float4*>(rows[r])[lane];
         const float squares = lanes_sum<16, 1>(v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w);
-        const float by = (kind == 0 ? rsqrtf(static_cast<float>(S)) : 1.0f) * rsqrtf(squares + eps);
+        const float by = (r < C ? rsqrtf(static_cast<float>(D)) : 1.0f) * rsqrtf(squares + eps);
         v = make_float4(v.x * by, v.y * by, v.z * by, v.w * by);
-        reinterpret_cast<float4*>(rows[kind][i])[lane] = v;
+        reinterpret_cast<float4*>(rows[r])[lane] = v;
         uint2 hi, lo;
         split(v.x * IMAGE_SCALE, v.y * IMAGE_SCALE, hi.x, lo.x);
         split(v.z * IMAGE_SCALE, v.w * IMAGE_SCALE, hi.y, lo.y);
-        uint2* const at = reinterpret_cast<uint2*>(image + i * S + 4 * lane);
-        if (kind == 1) {
-            at[0] = hi;
-            at[C * S / 4] = lo;
+        uint2* const at = reinterpret_cast<uint2*>(image + 4 * lane);
+        if (r < C) {
+            at[(2 * L + r) * D / 4] = hi;
         } else {
-            at[2 * C * S / 4] = hi;
+            at[(r - C) * D / 4] = hi;
+            at[(L + r - C) * D / 4] = lo;
         }
     }
     __syncthreads();
 
-    // The Gram products k_t.k_s, then q_t.k_s, a tile of 4 tokens by 2 a thread.
+    // The Gram products of the queries, then the keys, with the keys, a tile of 4 rows by L / 16 steps a thread.
     {
-        const int gram = tid / 128, tile = tid % 128, t = tile / 16 * 4, s = tile % 16 * 2;
-        const int left = gram == 0 ? 1 : 0;
-        float sums[4][2] = {};
+        constexpr int WIDE = L / 16;
+        static_assert(CHUNK_ROWS / 4 * 16 == THREADS, "a tile a thread");
+        const int t = tid / 16 * 4, s = tid % 16 * WIDE;
+        float sums[4][WIDE] = {};
 #pragma unroll 4
-        for (int e = 0; e < S; e += 4) {
-            float4 l[4], r[2];
+        for (int e = 0; e < D; e += 4) {
+            float4 l[4], r[WIDE];
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                l[i] = *reinterpret_cast<const float4*>(&rows[left][t + i][e]);
+                l[i] = *reinterpret_cast<const float4*>(&rows[t + i][e]);
             }
 #pragma unroll
-            for (int j = 0; j < 2; ++j) {
-                r[j] = *reinterpret_cast<const float4*>(&rows[1][s + j][e]);
+            for (int j = 0; j < WIDE; ++j) {
+                r[j] = *reinterpret_cast<const float4*>(&rows[C + s + j][e]);
             }
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
 #pragma unroll
-                for (int j = 0; j < 2; ++j) {
+                for (int j = 0; j < WIDE; ++j) {
                     sums[i][j] = fmaf(l[i].x, r[j].x, sums[i][j]);
                     sums[i][j] = fmaf(l[i].y, r[j].y, sums[i][j]);
                     sums[i][j] = fmaf(l[i].z, r[j].z, sums[i][j]);
@@ -542,66 +569,94 @@ __device__ __forceinline__ void delta_prep(const float* __restrict__ queries, co
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
 #pragma unroll
-            for (int j = 0; j < 2; ++j) {
-                grams[gram][t + i][s + j] = sums[i][j];
+            for (int j = 0; j < WIDE; ++j) {
+                grams[t + i][s + j] = sums[i][j];
             }
         }
     }
     __syncthreads();
 
-    // A warp a value head: its gates by token, then A and P a row at a time with lane s, then Tm a column a lane.
-    float(*const am)[C + 1] = reinterpret_cast<float(*)[C + 1]>(room) + warp * C;
-    for (int r = warp; r < heads; r += WARPS) {
+    // A warp a value head: its gates, then A and P a row at a time with lane s % 32, then Tm a column a lane.
+    if (warp >= SOLVERS) {
+        return;
+    }
+    float(*const am)[L + 1] = reinterpret_cast<float(*)[L + 1]>(room) + warp * L;
+    for (int r = warp; r < heads; r += SOLVERS) {
         const int head = key + r * key_heads;
         const size_t at = static_cast<size_t>(chunk) * value_heads + head;
         if (r != warp) {
             gates_of(head);
         }
-        const bool on = lane < n;
         const float in = decay_in + dt[head];
         const float softplus = in > 20.0f ? in : log1pf(expf(in));
-        float total = on ? softplus * a[head] : 0.0f;
+        float until = lane < n ? fmaxf(softplus * a[head], least_decay) : 0.0f;
 #pragma unroll
         for (int offset = 1; offset < 32; offset *= 2) {
-            const float before = __shfl_up_sync(0xffffffffu, total, offset);
-            total += lane >= offset ? before : 0.0f;
+            const float before = __shfl_up_sync(0xffffffffu, until, offset);
+            until += lane >= offset ? before : 0.0f;
         }
-        const float last = __shfl_sync(0xffffffffu, total, 31);
-        const float beta = on ? sigmoid_of(beta_in) : 0.0f;
-        scalars[at * C + lane] = make_float4(beta, expf(total), expf(last - total), 0.0f);
-        __half* const p = mats + (at * 3 + 2) * C * C;
-#pragma unroll 4
-        for (int t = 0; t < C; ++t) {
-            const float total_t = __shfl_sync(0xffffffffu, total, t), beta_t = __shfl_sync(0xffffffffu, beta, t);
-            const float ratio = lane <= t ? expf(total_t - total) : 0.0f;
-            am[t][lane] = lane < t ? beta_t * ratio * grams[0][t][lane] : 0.0f;
-            p[t * C + lane] = __float2half_rn(ratio * grams[1][t][lane] * IMAGE_SCALE);
-        }
-        __syncwarp();
-        float x[C];
+        const float last = __shfl_sync(0xffffffffu, until, 31);
+        float total[PARTS], beta[PARTS];
 #pragma unroll
-        for (int t = 0; t < C; ++t) {
-            float sum = t == lane ? 1.0f : 0.0f;
-#pragma unroll
-            for (int s = 0; s < t; ++s) {
-                sum = fmaf(-am[t][s], x[s], sum);
+        for (int part = 0; part < PARTS; ++part) {
+            const int step = 32 * part + lane;
+            total[part] = U == 1 ? until : __shfl_sync(0xffffffffu, until, step / U);
+            beta[part] = step < U * n ? sigmoid_of(beta_in[part]) : 0.0f;
+            if (step < L) {
+                scalars[at * L + step] = make_float4(beta[part], expf(total[part]), expf(last - total[part]), 0.0f);
             }
-            x[t] = sum;
+        }
+        // Step `t`'s value among those the lanes hold.
+        const auto of_step = [&](const float(&held)[PARTS], int t) {
+            return __shfl_sync(0xffffffffu, t < 32 ? held[0] : held[PARTS - 1], t % 32);
+        };
+        __half* const tm = mats + at * (2 * L + C) * L;
+        __half* const p = tm + 2 * L * L;
+#pragma unroll 4
+        for (int t = 0; t < L; ++t) {
+            const float total_t = of_step(total, t), beta_t = of_step(beta, t);
+#pragma unroll
+            for (int part = 0; part < PARTS; ++part) {
+                const int s = 32 * part + lane;
+                if (s < L) {
+                    const float ratio = s <= t ? expf(total_t - total[part]) : 0.0f;
+                    am[t][s] = s < t ? beta_t * ratio * grams[C + t][s] : 0.0f;
+                    if (t % U == U - 1) {
+                        p[t / U * L + s] = __float2half_rn(ratio * grams[t / U][s] * IMAGE_SCALE);
+                    }
+                }
+            }
         }
         __syncwarp();
-        float most = 0.0f;
+        // The columns of a part are zero above its first.
+        float x[PARTS][L], most = 0.0f;
 #pragma unroll
-        for (int t = 0; t < C; ++t) {
-            most = fmaxf(most, fabsf(x[t]));
+        for (int part = 0; part < PARTS; ++part) {
+#pragma unroll
+            for (int t = 0; t < L; ++t) {
+                float sum = t == 32 * part + lane ? 1.0f : 0.0f;
+#pragma unroll
+                for (int s = 32 * part; s < t; ++s) {
+                    sum = fmaf(-am[t][s], x[part][s], sum);
+                }
+                x[part][t] = t < 32 * part ? 0.0f : sum;
+                most = fmaxf(most, fabsf(x[part][t]));
+            }
         }
+        __syncwarp();
         const int et = scale_for(warp_max(most));
         const float up = two_to(et);
-        __half* const tm = mats + at * 3 * C * C;
 #pragma unroll
-        for (int t = 0; t < C; ++t) {
-            const __half hi = __float2half_rn(x[t] * up);
-            tm[t * C + lane] = hi;
-            tm[C * C + t * C + lane] = __float2half_rn(x[t] * up - __half2float(hi));
+        for (int part = 0; part < PARTS; ++part) {
+            const int s = 32 * part + lane;
+            if (s < L) {
+#pragma unroll
+                for (int t = 0; t < L; ++t) {
+                    const __half hi = __float2half_rn(x[part][t] * up);
+                    tm[t * L + s] = hi;
+                    tm[(L + t) * L + s] = __float2half_rn(x[part][t] * up - __half2float(hi));
+                }
+            }
         }
         if (lane == 0) {
             ends[at] = make_float2(two_to(-et), expf(last));
@@ -609,22 +664,28 @@ __device__ __forceinline__ void delta_prep(const float* __restrict__ queries, co
     }
 }
 
-// Bytes of a row of keys and of a CHUNK-wide matrix in shared memory, 16 past the row: ldmatrix rows take other banks.
-template <int S>
-constexpr int KEY_ROW = 2 * S + 16;
-constexpr int MAT_ROW = 2 * CHUNK + 16;
+// Bytes of a row of keys and of a matrix by step in shared memory, 16 past the row: ldmatrix rows take other banks.
+template <int D>
+constexpr int KEY_ROW = 2 * D + 16;
+template <int U>
+constexpr int MAT_ROW = 2 * STEPS<U> + 16;
 
-// Bytes of a chunk's staged inputs: the key and query images, Tm and P, the token scalars, then the chunk's own.
-template <int S>
-constexpr int STAGE_BYTES = 3 * CHUNK * KEY_ROW<S> + 3 * CHUNK * MAT_ROW + 16 * CHUNK + 16;
+// Rows of a chunk's images, and of its matrices at a value head: high and low parts by step, then those by token.
+template <int U>
+constexpr int IMAGE_ROWS = 2 * STEPS<U> + CHUNK<U>;
+
+// Bytes of a chunk's staged inputs: the key and query images, Tm and P, the steps' scalars, then the chunk's own.
+template <int D, int U>
+constexpr int STAGE_BYTES = IMAGE_ROWS<U> * (KEY_ROW<D> + MAT_ROW<U>) + 16 * STEPS<U> + 16;
 
 // The stages of a `delta_chunks` block: two where a chunk's inputs land while the one before runs, else one.
 template <Architecture Arch>
 constexpr int CHUNK_STAGES = Arch::STAGES - 1;
 
 // Shared memory of a `delta_chunks` block: its stages, the warps' value channels, and output squares by token and warp.
-template <Architecture Arch, int S>
-constexpr int CHUNKS_BYTES = CHUNK_STAGES<Arch> * STAGE_BYTES<S> + S * CHUNK * 4 + CHUNK * (S / 16) * 4;
+template <Architecture Arch, int D, int V, int U>
+constexpr int CHUNKS_BYTES =
+    CHUNK_STAGES<Arch> * STAGE_BYTES<D, U> + V * STEPS<U> * 4 + CHUNK<U> * (V / 16) * 4;
 
 // The split A fragments of a 16-wide step of the matrix in accumulator tiles `lower` and `upper`, times `up`.
 __device__ __forceinline__ void split_fragments(const float (&lower)[4], const float (&upper)[4], float up,
@@ -635,9 +696,9 @@ __device__ __forceinline__ void split_fragments(const float (&lower)[4], const f
     split(upper[2] * up, upper[3] * up, hi[3], lo[3]);
 }
 
-// A sequence's tokens in chunks, a block of S / 16 warps a value head; warp w holds the matrix's columns 16 w on as
+// A sequence's tokens in chunks, a block of V / 16 warps a value head; warp w holds the matrix's columns 16 w on as
 // accumulator tiles of its transpose. History and matrix are those of `delta_scan`.
-template <Architecture Arch, int S, int K>
+template <Architecture Arch, int D, int V, int U, int K, Gate GATE>
 __device__ __forceinline__ void delta_chunks(const float* __restrict__ queries, const float* __restrict__ keys_in,
                                              const float* __restrict__ values_in,
                                              const float* __restrict__ output_gates, const float* __restrict__ conv,
@@ -647,70 +708,75 @@ __device__ __forceinline__ void delta_chunks(const float* __restrict__ queries, 
                                              float* __restrict__ state, float* __restrict__ y, int key_heads,
                                              int value_heads, int tokens, size_t query_width, size_t key_width,
                                              size_t value_width, size_t gate_width, float eps) {
-    constexpr int C = CHUNK, WARPS = S / 16, THREADS = 32 * WARPS, TILES = S / 8;
-    constexpr int KEYS = 3 * C * KEY_ROW<S>, MATS = 3 * C * MAT_ROW, STAGE = STAGE_BYTES<S>;
+    constexpr int C = CHUNK<U>, L = STEPS<U>, HALF = C / 2, WARPS = V / 16, THREADS = 32 * WARPS, TILES = D / 8;
+    constexpr int ALL = CHANNELS<D, V, U>, KEYED = (1 + U) * D;
+    constexpr int KEYS = IMAGE_ROWS<U> * KEY_ROW<D>, MATS = IMAGE_ROWS<U> * MAT_ROW<U>, STAGE = STAGE_BYTES<D, U>;
     constexpr int STAGES = CHUNK_STAGES<Arch>;
+    static_assert(C % 16 == 0 && L < THREADS, "tokens and steps in tiles, a thread a scalar");
     extern __shared__ __align__(16) unsigned char room[];
     const int head = blockIdx.x, key = head % key_heads, tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
     const int gid = lane / 4, tig = lane % 4;
     const int chunks = (tokens + C - 1) / C;
     const int columns[2] = {16 * warp + gid, 16 * warp + gid + 8};
-    float* const values = reinterpret_cast<float*>(room + STAGES * STAGE) + warp * C * 16;
-    float* const partials = reinterpret_cast<float*>(room + STAGES * STAGE + S * C * 4);
-    const int value_channel = (2 * key_heads + head) * S + 16 * warp;
-    // The head's query, key and value channels of the call's first token, and the floats to the next token's.
-    const float* const in[3] = {queries + key * S, keys_in + key * S, values_in + head * S};
-    const size_t widths[3] = {query_width, key_width, value_width};
+    float* const values = reinterpret_cast<float*>(room + STAGES * STAGE) + warp * L * 16;
+    float* const partials = reinterpret_cast<float*>(room + STAGES * STAGE + V * L * 4);
 
-    // Stages chunk `c`'s inputs from `delta_prep`, and this warp's raw value rows of it.
+    // Stages chunk `c`'s inputs from `delta_prep`, and this warp's raw value rows of it, a row a step.
     const auto stage = [&](int c) {
         unsigned char* const at = room + c % STAGES * STAGE;
-        const __half* const image = keys + (static_cast<size_t>(c) * key_heads + key) * 3 * C * S;
-        for (int p = tid; p < 3 * C * S / 8; p += THREADS) {
-            Arch::copy_16(at + p / (S / 8) * KEY_ROW<S> + p % (S / 8) * 16, image + p * 8, 16);
+        const __half* const image = keys + (static_cast<size_t>(c) * key_heads + key) * IMAGE_ROWS<U> * D;
+        for (int p = tid; p < IMAGE_ROWS<U> * D / 8; p += THREADS) {
+            Arch::copy_16(at + p / (D / 8) * KEY_ROW<D> + p % (D / 8) * 16, image + p * 8, 16);
         }
         const size_t own = static_cast<size_t>(c) * value_heads + head;
-        for (int p = tid; p < 3 * C * C / 8; p += THREADS) {
-            Arch::copy_16(at + KEYS + p / (C / 8) * MAT_ROW + p % (C / 8) * 16, mats + own * 3 * C * C + p * 8, 16);
+        for (int p = tid; p < IMAGE_ROWS<U> * L / 8; p += THREADS) {
+            Arch::copy_16(at + KEYS + p / (L / 8) * MAT_ROW<U> + p % (L / 8) * 16,
+                          mats + own * IMAGE_ROWS<U> * L + p * 8, 16);
         }
-        if (tid < C) {
-            Arch::copy_16(at + KEYS + MATS + 16 * tid, scalars + own * C + tid, 16);
-        } else if (tid == C) {
-            Arch::copy_8(at + KEYS + MATS + 16 * C, ends + own);
+        if (tid < L) {
+            Arch::copy_16(at + KEYS + MATS + 16 * tid, scalars + own * L + tid, 16);
+        } else if (tid == L) {
+            Arch::copy_8(at + KEYS + MATS + 16 * L, ends + own);
         }
     };
     const auto stage_values = [&](int c) {
-        for (int p = lane; p < 4 * C; p += 32) {
-            const int t = c * C + p / 4;
+        for (int p = lane; p < 4 * L; p += 32) {
+            const int step = p / 4, t = c * C + step / U;
             const bool on = t < tokens;
-            const float* const from = in[2] + (on ? t : 0) * value_width + 16 * warp;
+            const float* const from =
+                values_in + (on ? t : 0) * value_width + (step % U * value_heads + head) * V + 16 * warp;
             Arch::copy_16(values + 4 * p, from + 4 * (p % 4), on ? 16 : 0);
         }
     };
 
     float m[TILES][4];
     {
-        const float* const matrix = state + static_cast<size_t>(head) * S * S;
+        const float* const matrix = state + static_cast<size_t>(head) * D * V;
 #pragma unroll
         for (int n = 0; n < TILES; ++n) {
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
-                m[n][e] = matrix[(8 * n + 2 * tig + (e & 1)) * S + columns[e / 2]];
+                m[n][e] = matrix[(8 * n + 2 * tig + (e & 1)) * V + columns[e / 2]];
             }
         }
     }
-    // Lane l convolves value channel l % 16 over the chunk's tokens 16 (l / 16) on.
-    const int channel = value_channel + lane % 16, half = lane / 16;
-    float w[K], window[K - 1];
+    // Lane l convolves value column l % 16 of every update over the chunk's tokens HALF * (l / 16) on.
+    const int column = 16 * warp + lane % 16, half = lane / 16;
+    float w[U][K], window[U][K - 1];
 #pragma unroll
-    for (int i = 0; i < K; ++i) {
-        w[i] = conv[static_cast<size_t>(channel) * K + i];
-    }
+    for (int u = 0; u < U; ++u) {
+        const size_t channel = static_cast<size_t>(KEYED) * key_heads + (u * value_heads + head) * V + column;
 #pragma unroll
-    for (int i = 0; i < K - 1; ++i) {
-        window[i] = history[(static_cast<size_t>(head) * (K - 1) + i) * 3 * S + 2 * S + 16 * warp + lane % 16];
+        for (int i = 0; i < K; ++i) {
+            w[u][i] = conv[channel * K + i];
+        }
+#pragma unroll
+        for (int i = 0; i < K - 1; ++i) {
+            window[u][i] = history[(static_cast<size_t>(head) * (K - 1) + i) * ALL + KEYED + u * V + column];
+        }
     }
-    const float scale[2] = {norm[columns[0]], norm[columns[1]]};
+    const float* const norms = norm + (GATE == Gate::FIRST ? head * V : 0);
+    const float scale[2] = {norms[columns[0]], norms[columns[1]]};
     stage(0);
     stage_values(0);
     Arch::copies_grouped();
@@ -718,54 +784,61 @@ __device__ __forceinline__ void delta_chunks(const float* __restrict__ queries, 
     for (int c = 0; c < chunks; ++c) {
         const int t0 = c * C, n = min(C, tokens - t0);
         const unsigned char* const at = room + c % STAGES * STAGE;
-        const float4* const token_scalars = reinterpret_cast<const float4*>(at + KEYS + MATS);
+        const float4* const step_scalars = reinterpret_cast<const float4*>(at + KEYS + MATS);
         Arch::copies_landed();
         __syncthreads();
-        const float2 own = *reinterpret_cast<const float2*>(at + KEYS + MATS + 16 * C);
+        const float2 own = *reinterpret_cast<const float2*>(at + KEYS + MATS + 16 * L);
         if (STAGES > 1 && c + 1 < chunks) {
             stage(c + 1);
         }
         // The output gates of the lane's outputs, read at the chunk's end.
-        float z[4][4];
+        float z[C / 8][4];
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
+        for (int nt = 0; nt < C / 8; ++nt) {
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 const int t = 8 * nt + 2 * tig + (e & 1);
-                z[nt][e] = t < n ? output_gates[(t0 + t) * gate_width + head * S + columns[e / 2]] : 0.0f;
+                z[nt][e] = t < n ? output_gates[(t0 + t) * gate_width + head * V + columns[e / 2]] : 0.0f;
             }
         }
 
         // The values convolved in place, then read in the layout of X.
         {
-            float x[16], before[K - 1];
+            float x[U][HALF], before[U][K - 1];
 #pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                x[i] = values[(16 * half + i) * 16 + lane % 16];
-            }
+            for (int u = 0; u < U; ++u) {
 #pragma unroll
-            for (int i = 0; i < K - 1; ++i) {
-                before[i] = half == 0 ? window[i] : values[(16 - (K - 1) + i) * 16 + lane % 16];
+                for (int i = 0; i < HALF; ++i) {
+                    x[u][i] = values[((HALF * half + i) * U + u) * 16 + lane % 16];
+                }
+#pragma unroll
+                for (int i = 0; i < K - 1; ++i) {
+                    before[u][i] =
+                        half == 0 ? window[u][i] : values[((HALF - (K - 1) + i) * U + u) * 16 + lane % 16];
+                }
             }
             __syncwarp();
 #pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                float sum = w[K - 1] * x[i];
+            for (int u = 0; u < U; ++u) {
 #pragma unroll
-                for (int j = 0; j < K - 1; ++j) {
-                    sum = fmaf(w[j], i + j >= K - 1 ? x[i + j - (K - 1)] : before[i + j], sum);
+                for (int i = 0; i < HALF; ++i) {
+                    float sum = w[u][K - 1] * x[u][i];
+#pragma unroll
+                    for (int j = 0; j < K - 1; ++j) {
+                        sum = fmaf(w[u][j], i + j >= K - 1 ? x[u][i + j - (K - 1)] : before[u][i + j], sum);
+                    }
+                    values[((HALF * half + i) * U + u) * 16 + lane % 16] = __fdividef(sum, 1.0f + __expf(-sum));
                 }
-                values[(16 * half + i) * 16 + lane % 16] = __fdividef(sum, 1.0f + __expf(-sum));
-            }
 #pragma unroll
-            for (int i = 0; i < K - 1; ++i) {
-                window[i] = __shfl_sync(0xffffffffu, x[16 - (K - 1) + i], lane % 16 + 16);
+                for (int i = 0; i < K - 1; ++i) {
+                    window[u][i] = __shfl_sync(0xffffffffu, x[u][HALF - (K - 1) + i], lane % 16 + 16);
+                }
             }
         }
         __syncwarp();
-        float v[4][4];
+        float v[L / 8][4];
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
+        for (int nt = 0; nt < L / 8; ++nt) {
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 v[nt][e] = values[(8 * nt + 2 * tig + (e & 1)) * 16 + gid + 8 * (e / 2)];
@@ -787,26 +860,30 @@ __device__ __forceinline__ void delta_chunks(const float* __restrict__ queries, 
             }
         }
         const int es = scale_for(warp_max(most));
-        float x[4][4] = {}, qs[4][4] = {};
+        float x[L / 8][4] = {}, qs[C / 8][4] = {};
 #pragma unroll
-        for (int kk = 0; kk < S / 16; ++kk) {
+        for (int kk = 0; kk < D / 16; ++kk) {
             uint32_t hi[4], lo[4];
             split_fragments(m[2 * kk], m[2 * kk + 1], two_to(es), hi, lo);
 #pragma unroll
-            for (int pair = 0; pair < 2; ++pair) {
-                const int token = 8 * (2 * pair + lane / 16) + lane % 8, row = 16 * kk + 8 * (lane / 8 % 2);
-                const unsigned char* const from = at + token * KEY_ROW<S> + 2 * row;
+            for (int pair = 0; pair < L / 16; ++pair) {
+                const int row = 8 * (2 * pair + lane / 16) + lane % 8, at_key = 16 * kk + 8 * (lane / 8 % 2);
+                const unsigned char* const from = at + row * KEY_ROW<D> + 2 * at_key;
                 uint32_t khi[4], klo[4], qhi[4];
                 Arch::ldmatrix_x4(khi, from);
-                Arch::ldmatrix_x4(klo, from + C * KEY_ROW<S>);
-                Arch::ldmatrix_x4(qhi, from + 2 * C * KEY_ROW<S>);
+                Arch::ldmatrix_x4(klo, from + L * KEY_ROW<D>);
+                if (pair < C / 16) {
+                    Arch::ldmatrix_x4(qhi, from + 2 * L * KEY_ROW<D>);
+                }
 #pragma unroll
                 for (int h = 0; h < 2; ++h) {
                     float(&xt)[4] = x[2 * pair + h];
                     Arch::mma_f16(xt, hi, khi[2 * h], khi[2 * h + 1]);
                     Arch::mma_f16(xt, hi, klo[2 * h], klo[2 * h + 1]);
                     Arch::mma_f16(xt, lo, khi[2 * h], khi[2 * h + 1]);
-                    Arch::mma_f16(qs[2 * pair + h], hi, qhi[2 * h], qhi[2 * h + 1]);
+                    if (pair < C / 16) {
+                        Arch::mma_f16(qs[2 * pair + h], hi, qhi[2 * h], qhi[2 * h + 1]);
+                    }
                 }
             }
         }
@@ -815,29 +892,29 @@ __device__ __forceinline__ void delta_chunks(const float* __restrict__ queries, 
         const float down = two_to(-es) / IMAGE_SCALE;
         most = 0.0f;
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
+        for (int nt = 0; nt < L / 8; ++nt) {
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
-                const float4 token = token_scalars[8 * nt + 2 * tig + (e & 1)];
-                x[nt][e] = token.x * (v[nt][e] - token.y * x[nt][e] * down);
+                const float4 step = step_scalars[8 * nt + 2 * tig + (e & 1)];
+                x[nt][e] = step.x * (v[nt][e] - step.y * x[nt][e] * down);
                 most = fmaxf(most, fabsf(x[nt][e]));
             }
         }
 
-        // D = Tm Y: Tm is zero above its diagonal, so tokens 0 to 15 take no Y past token 15.
+        // D = Tm Y: Tm is zero above its diagonal, so 16 steps take no Y past their last.
         const int ey = scale_for(warp_max(most));
-        float d[4][4] = {};
+        float d[L / 8][4] = {};
 #pragma unroll
-        for (int ks = 0; ks < 2; ++ks) {
+        for (int ks = 0; ks < L / 16; ++ks) {
             uint32_t hi[4], lo[4];
             split_fragments(x[2 * ks], x[2 * ks + 1], two_to(ey), hi, lo);
 #pragma unroll
-            for (int pair = ks; pair < 2; ++pair) {
-                const int token = 8 * (2 * pair + lane / 16) + lane % 8, other = 16 * ks + 8 * (lane / 8 % 2);
-                const unsigned char* const from = at + KEYS + token * MAT_ROW + 2 * other;
+            for (int pair = ks; pair < L / 16; ++pair) {
+                const int step = 8 * (2 * pair + lane / 16) + lane % 8, other = 16 * ks + 8 * (lane / 8 % 2);
+                const unsigned char* const from = at + KEYS + step * MAT_ROW<U> + 2 * other;
                 uint32_t thi[4], tlo[4];
                 Arch::ldmatrix_x4(thi, from);
-                Arch::ldmatrix_x4(tlo, from + C * MAT_ROW);
+                Arch::ldmatrix_x4(tlo, from + L * MAT_ROW<U>);
 #pragma unroll
                 for (int h = 0; h < 2; ++h) {
                     float(&dt)[4] = d[2 * pair + h];
@@ -850,7 +927,7 @@ __device__ __forceinline__ void delta_chunks(const float* __restrict__ queries, 
         most = 0.0f;
         const float d_down = two_to(-ey) * own.x;
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
+        for (int nt = 0; nt < L / 8; ++nt) {
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
                 d[nt][e] *= d_down;
@@ -860,18 +937,19 @@ __device__ __forceinline__ void delta_chunks(const float* __restrict__ queries, 
         const float d_most = warp_max(most);
         const int ed = scale_for(d_most);
 
-        // The outputs: the queries' read of M0, and P D on one pass, in place of the read.
+        // The outputs: the queries' read of M0, and P D on one pass, in place of the read; 16 tokens read the steps up
+        // to the last of their own.
         {
-            float pd[4][4] = {};
+            float pd[C / 8][4] = {};
 #pragma unroll
-            for (int ks = 0; ks < 2; ++ks) {
+            for (int ks = 0; ks < L / 16; ++ks) {
                 uint32_t hi[4], lo[4];
                 split_fragments(d[2 * ks], d[2 * ks + 1], two_to(ed), hi, lo);
 #pragma unroll
-                for (int pair = ks; pair < 2; ++pair) {
+                for (int pair = ks / U; pair < C / 16; ++pair) {
                     const int token = 8 * (2 * pair + lane / 16) + lane % 8, other = 16 * ks + 8 * (lane / 8 % 2);
                     uint32_t phi[4];
-                    Arch::ldmatrix_x4(phi, at + KEYS + 2 * C * MAT_ROW + token * MAT_ROW + 2 * other);
+                    Arch::ldmatrix_x4(phi, at + KEYS + (2 * L + token) * MAT_ROW<U> + 2 * other);
 #pragma unroll
                     for (int h = 0; h < 2; ++h) {
                         Arch::mma_f16(pd[2 * pair + h], hi, phi[2 * h], phi[2 * h + 1]);
@@ -880,18 +958,21 @@ __device__ __forceinline__ void delta_chunks(const float* __restrict__ queries, 
             }
             const float pd_down = two_to(-ed) / IMAGE_SCALE;
 #pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {
+            for (int nt = 0; nt < C / 8; ++nt) {
 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
-                    const float4 token = token_scalars[8 * nt + 2 * tig + (e & 1)];
-                    qs[nt][e] = token.y * qs[nt][e] * down + pd[nt][e] * pd_down;
+                    const float4 step = step_scalars[(8 * nt + 2 * tig + (e & 1)) * U];
+                    qs[nt][e] = step.y * qs[nt][e] * down + pd[nt][e] * pd_down;
+                    if (GATE == Gate::FIRST) {
+                        qs[nt][e] *= __fdividef(z[nt][e], 1.0f + __expf(-z[nt][e]));
+                    }
                 }
             }
         }
 
         // Each token's output normalized over the head's columns.
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
+        for (int nt = 0; nt < C / 8; ++nt) {
 #pragma unroll
             for (int e = 0; e < 2; ++e) {
                 const float squares =
@@ -903,16 +984,17 @@ __device__ __forceinline__ void delta_chunks(const float* __restrict__ queries, 
         }
         __syncthreads();
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
+        for (int nt = 0; nt < C / 8; ++nt) {
 #pragma unroll
             for (int e = 0; e < 2; ++e) {
                 const int t = 8 * nt + 2 * tig + e;
                 if (t < n) {
-                    const float by = rsqrtf(sum_of<WARPS>(partials + t * WARPS) / S + eps);
-                    float* const out = y + (t0 + t) * static_cast<size_t>(value_heads) * S + head * S;
+                    const float by = rsqrtf(sum_of<WARPS>(partials + t * WARPS) / V + eps);
+                    float* const out = y + (t0 + t) * static_cast<size_t>(value_heads) * V + head * V;
 #pragma unroll
                     for (int side = 0; side < 2; ++side) {
-                        out[columns[side]] = qs[nt][e + 2 * side] * by * scale[side] * sigmoid_of(z[nt][e + 2 * side]);
+                        const float normed = qs[nt][e + 2 * side] * by * scale[side];
+                        out[columns[side]] = GATE == Gate::LAST ? normed * sigmoid_of(z[nt][e + 2 * side]) : normed;
                     }
                 }
             }
@@ -932,23 +1014,23 @@ __device__ __forceinline__ void delta_chunks(const float* __restrict__ queries, 
         }
         if (d_most > 0.0f) {
 #pragma unroll
-            for (int nt = 0; nt < 4; ++nt) {
+            for (int nt = 0; nt < L / 8; ++nt) {
 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
-                    d[nt][e] *= token_scalars[8 * nt + 2 * tig + (e & 1)].z;
+                    d[nt][e] *= step_scalars[8 * nt + 2 * tig + (e & 1)].z;
                 }
             }
 #pragma unroll
-            for (int ks = 0; ks < 2; ++ks) {
+            for (int ks = 0; ks < L / 16; ++ks) {
                 uint32_t hi[4], lo[4];
                 split_fragments(d[2 * ks], d[2 * ks + 1], two_to(ed), hi, lo);
 #pragma unroll
-                for (int pair = 0; pair < S / 16; ++pair) {
-                    const int token = 16 * ks + 8 * (lane / 8 % 2) + lane % 8, row = 8 * (2 * pair + lane / 16);
-                    const unsigned char* const from = at + token * KEY_ROW<S> + 2 * row;
+                for (int pair = 0; pair < D / 16; ++pair) {
+                    const int step = 16 * ks + 8 * (lane / 8 % 2) + lane % 8, row = 8 * (2 * pair + lane / 16);
+                    const unsigned char* const from = at + step * KEY_ROW<D> + 2 * row;
                     uint32_t khi[4], klo[4];
                     Arch::ldmatrix_x4_trans(khi, from);
-                    Arch::ldmatrix_x4_trans(klo, from + C * KEY_ROW<S>);
+                    Arch::ldmatrix_x4_trans(klo, from + L * KEY_ROW<D>);
 #pragma unroll
                     for (int h = 0; h < 2; ++h) {
                         float(&mt)[4] = m[2 * pair + h];
@@ -973,43 +1055,50 @@ __device__ __forceinline__ void delta_chunks(const float* __restrict__ queries, 
         }
     }
 
-    float* const matrix = state + static_cast<size_t>(head) * S * S;
+    float* const matrix = state + static_cast<size_t>(head) * D * V;
 #pragma unroll
     for (int n = 0; n < TILES; ++n) {
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
-            matrix[(8 * n + 2 * tig + (e & 1)) * S + columns[e / 2]] = m[n][e];
+            matrix[(8 * n + 2 * tig + (e & 1)) * V + columns[e / 2]] = m[n][e];
         }
     }
     // The history: the last K - 1 rows' query, key and value channels.
-    for (int i = tid; i < (K - 1) * 3 * S; i += THREADS) {
-        const int tap = i / (3 * S), at = i % (3 * S), kind = at / S;
-        history[(static_cast<size_t>(head) * (K - 1) + tap) * 3 * S + at] =
-            in[kind][(tokens - (K - 1) + tap) * widths[kind] + at % S];
+    for (int i = tid; i < (K - 1) * ALL; i += THREADS) {
+        const int tap = i / ALL, at = i % ALL;
+        const size_t row = tokens - (K - 1) + tap;
+        float* const held = history + (static_cast<size_t>(head) * (K - 1) + tap) * ALL + at;
+        if (at < D) {
+            *held = queries[row * query_width + key * D + at];
+        } else if (at < KEYED) {
+            *held = keys_in[row * key_width + ((at / D - 1) * key_heads + key) * D + at % D];
+        } else {
+            *held = values_in[row * value_width + ((at - KEYED) / V * value_heads + head) * V + (at - KEYED) % V];
+        }
     }
 }
 
-#define DELTA_CHUNKS(Arch, S, K)                                                                                     \
-    extern "C" __global__ void __launch_bounds__(2 * S, 2)                                                           \
-        delta_prep_##S(const float* __restrict__ queries, const float* __restrict__ keys_in,                         \
-                       const float* __restrict__ gates, const float* __restrict__ conv,                              \
-                       const float* __restrict__ dt, const float* __restrict__ a, const float* __restrict__ history, \
-                       __half* __restrict__ keys, __half* __restrict__ mats, float4* __restrict__ scalars,           \
-                       float2* __restrict__ ends, int key_heads, int value_heads, int tokens, int query_width,       \
-                       int key_width, float eps) {                                                                   \
-        delta_prep<Arch, S, K>(queries, keys_in, gates, conv, dt, a, history, keys, mats, scalars, ends, key_heads,  \
-                               value_heads, tokens, query_width, key_width, eps);                                    \
+#define DELTA_CHUNKS(Arch, NAME, D, V, U, K, GATE)                                                                   \
+    extern "C" __global__ void __launch_bounds__(2 * D, 2)                                                           \
+        delta_prep_##NAME(const float* __restrict__ queries, const float* __restrict__ keys_in,                      \
+                          const float* __restrict__ gates, const float* __restrict__ conv,                           \
+                          const float* __restrict__ dt, const float* __restrict__ a,                                 \
+                          const float* __restrict__ history, __half* __restrict__ keys, __half* __restrict__ mats,   \
+                          float4* __restrict__ scalars, float2* __restrict__ ends, int key_heads, int value_heads,   \
+                          int tokens, int query_width, int key_width, float eps, float least_decay) {                \
+        delta_prep<Arch, D, V, U, K>(queries, keys_in, gates, conv, dt, a, history, keys, mats, scalars, ends,       \
+                                     key_heads, value_heads, tokens, query_width, key_width, eps, least_decay);      \
     }                                                                                                                \
-    extern "C" __global__ void __launch_bounds__(2 * S, 1)                                                           \
-        delta_chunks_##S(const float* __restrict__ queries, const float* __restrict__ keys_in,                       \
-                         const float* __restrict__ values_in, const float* __restrict__ output_gates,                \
-                         const float* __restrict__ conv, const float* __restrict__ norm,                             \
-                         const __half* __restrict__ keys, const __half* __restrict__ mats,                           \
-                         const float4* __restrict__ scalars, const float2* __restrict__ ends,                        \
-                         float* __restrict__ history, float* __restrict__ state, float* __restrict__ y,              \
-                         int key_heads, int value_heads, int tokens, int query_width, int key_width,                 \
-                         int value_width, int gate_width, float eps) {                                               \
-        delta_chunks<Arch, S, K>(queries, keys_in, values_in, output_gates, conv, norm, keys, mats, scalars, ends,   \
-                                 history, state, y, key_heads, value_heads, tokens, query_width, key_width,          \
-                                 value_width, gate_width, eps);                                                      \
+    extern "C" __global__ void __launch_bounds__(2 * V, 1)                                                           \
+        delta_chunks_##NAME(const float* __restrict__ queries, const float* __restrict__ keys_in,                    \
+                            const float* __restrict__ values_in, const float* __restrict__ output_gates,             \
+                            const float* __restrict__ conv, const float* __restrict__ norm,                          \
+                            const __half* __restrict__ keys, const __half* __restrict__ mats,                        \
+                            const float4* __restrict__ scalars, const float2* __restrict__ ends,                     \
+                            float* __restrict__ history, float* __restrict__ state, float* __restrict__ y,           \
+                            int key_heads, int value_heads, int tokens, int query_width, int key_width,              \
+                            int value_width, int gate_width, float eps) {                                            \
+        delta_chunks<Arch, D, V, U, K, GATE>(queries, keys_in, values_in, output_gates, conv, norm, keys, mats,      \
+                                             scalars, ends, history, state, y, key_heads, value_heads, tokens,       \
+                                             query_width, key_width, value_width, gate_width, eps);                  \
     }

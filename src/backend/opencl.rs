@@ -3,8 +3,9 @@
 //! products run on its matrix engine.
 
 use super::{
-    AttendWide, Attention, Backend, Common, DeepSeek, Delta, DeltaMany, Few, Grouped, Index,
-    IndexWide, Many, ManyReads, Product, Qwen4, ReadShape, Reads, Rows, floats, levels, reads,
+    AttendWide, Attention, Backend, Common, DeepSeek, Delta, DeltaMany, DeltaNet, Few, Grouped,
+    Index, IndexWide, Many, ManyReads, Product, Qwen4, ReadShape, Reads, Rows, floats, levels,
+    reads,
 };
 use crate::kernels::Entry;
 use crate::quant::WeightType;
@@ -117,7 +118,7 @@ macro_rules! opencl_backend {
                 Delta::$groups
             }
 
-            fn delta_many(&self) -> DeltaMany {
+            fn delta_many(&self, _: DeltaNet) -> DeltaMany {
                 DeltaMany::Steps
             }
 

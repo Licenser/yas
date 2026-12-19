@@ -1,9 +1,9 @@
 //! Compute capability 8 on: asynchronous copies, and int8 tiles of 16 × 8 × 32 on the tensor cores.
 
 use super::{
-    AttendWide, Attention, Backend, Common, DeepSeek, Delta, DeltaMany, Few, Grouped, Index,
-    IndexWide, Many, ManyReads, Product, Qwen4, ReadShape, Reads, Rows, few_bit, floats, levels,
-    reads, row_and_tiles,
+    AttendWide, Attention, Backend, Common, DeepSeek, Delta, DeltaMany, DeltaNet, Few, Grouped,
+    Index, IndexWide, Many, ManyReads, Product, Qwen4, ReadShape, Reads, Rows, few_bit, floats,
+    levels, reads, row_and_tiles,
 };
 use crate::kernels::Entry;
 use crate::kernels::ampere::{attention, deepseek, delta, index, matrix, qwen4};
@@ -65,7 +65,7 @@ macro_rules! halves {
 const ATTEND_SHARED: u32 = 100_992;
 
 /// Bytes of shared memory a block of [`DeltaMany::Chunks`]' walk takes, the kernels'
-/// `CHUNKS_BYTES<Arch, 128>`.
+/// `CHUNKS_BYTES<Arch, 128, 128, 1>`.
 const CHUNKS_SHARED: u32 = 86_048;
 
 /// The product of `$kind`, whose rows spread one to a warp for a few tokens.
@@ -157,13 +157,16 @@ impl Backend for Ampere {
         Delta::AMPERE
     }
 
-    fn delta_many(&self) -> DeltaMany {
-        DeltaMany::Chunks {
-            prep: delta::DELTA_PREP_128,
-            walk: delta::DELTA_CHUNKS_128,
-            // The two forms measure alike near 20 tokens.
-            from: 24,
-            shared: CHUNKS_SHARED,
+    fn delta_many(&self, net: DeltaNet) -> DeltaMany {
+        match net {
+            DeltaNet::Small | DeltaNet::Thrice => DeltaMany::Steps,
+            DeltaNet::Once => DeltaMany::Chunks {
+                prep: delta::DELTA_PREP_128,
+                walk: delta::DELTA_CHUNKS_128,
+                // The two forms measure alike near 20 tokens.
+                from: 24,
+                shared: CHUNKS_SHARED,
+            },
         }
     }
 

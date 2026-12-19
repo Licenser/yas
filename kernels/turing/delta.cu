@@ -3,4 +3,4 @@
 #include "../turing.cuh"
 #include "../delta.cuh"
 
-DELTA_CHUNKS(Turing, 128, 4)
+DELTA_CHUNKS(Turing, 128, 128, 128, 1, 4, Gate::LAST)

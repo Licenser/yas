@@ -54,8 +54,8 @@ pub(crate) trait Backend: Sync {
     /// The delta net a token at a time.
     fn delta(&self) -> Delta;
 
-    /// Many tokens of the delta net with heads 128 wide.
-    fn delta_many(&self) -> DeltaMany;
+    /// Many tokens of a delta net.
+    fn delta_many(&self, net: DeltaNet) -> DeltaMany;
 
     /// The kernels only `DeepSeek` runs.
     fn deepseek(&self) -> DeepSeek;
@@ -363,7 +363,18 @@ macro_rules! reads {
 }
 use reads;
 
-/// How a GPU runs many tokens of the delta net with heads 128 wide.
+/// The delta nets that have kernels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeltaNet {
+    /// Keys and values 16 wide, an update a token, outputs gated last.
+    Small,
+    /// Keys and values 128 wide, an update a token, outputs gated last.
+    Once,
+    /// Keys 128 wide and values 64, three updates a token, outputs gated first.
+    Thrice,
+}
+
+/// How a GPU runs many tokens of a delta net.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(
     not(feature = "cuda"),

@@ -5,8 +5,8 @@
 #[cfg(test)]
 mod tests;
 
-use crate::backend::DeltaMany;
-use crate::gpu::{self, Buffer, Bytes, Function, Gpu, GpuError, LaunchConfig, Slice, View};
+use crate::backend::{DeltaMany, DeltaNet};
+use crate::gpu::{Buffer, Bytes, Function, Gpu, GpuError, LaunchConfig, Slice, View};
 use crate::sequence::{Part, Walk};
 use half::f16;
 use std::mem;
@@ -17,8 +17,8 @@ const TAPS: usize = 4;
 /// Most tokens whose changes a state is taken through again, the kernels' `REPLAYED`.
 const REPLAYED: usize = 15;
 
-/// Tokens of a chunk, the kernels' `CHUNK`.
-const CHUNK: usize = 32;
+/// Queries and keys of a chunk, the kernels' `CHUNK_ROWS`.
+const CHUNK_ROWS: usize = 64;
 
 /// The sizes of a layer's delta net.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,11 +129,29 @@ impl DeltaSizes {
         self.state_bytes() + tokens.saturating_sub(1) * self.change() * size_of::<f32>()
     }
 
+    /// Tokens of a chunk, the kernels' `CHUNK`.
+    fn chunk_tokens(&self) -> usize {
+        CHUNK_ROWS / (1 + self.updates)
+    }
+
+    /// Updates of a chunk, the kernels' `STEPS`.
+    fn chunk_updates(&self) -> usize {
+        self.updates * self.chunk_tokens()
+    }
+
+    /// Rows a token has of a chunk's images, and of its matrices at a value head: two for each
+    /// update, and one for its query.
+    fn chunk_rows(&self) -> usize {
+        2 * self.updates + 1
+    }
+
     /// GPU memory a call takes for a token: its projection, gates and outputs, and its part of a
     /// chunk's images, matrices and scalars.
     pub(crate) fn token_bytes(&self) -> usize {
-        let floats = self.projected() + self.gates() + self.output() + 4 * self.value_heads;
-        let halves = 3 * (self.key_heads * self.key_dim + self.value_heads * CHUNK);
+        let scalars = 4 * self.updates * self.value_heads;
+        let floats = self.projected() + self.gates() + self.output() + scalars;
+        let halves = self.chunk_rows()
+            * (self.key_heads * self.key_dim + self.value_heads * self.chunk_updates());
         floats * size_of::<f32>() + halves * size_of::<f16>()
     }
 }
@@ -296,12 +314,18 @@ impl<'g> Delta<'g> {
             updates,
             ..
         } = sizes;
-        let built = (key_dim, value_dim, updates, rules.gate);
-        let (groups, scan, replay) = match built {
-            (16, 16, 1, OutputGate::Last) => (4, scans.delta_scan_16, scans.delta_replay_16),
-            (128, 128, 1, OutputGate::Last) => (4, scans.delta_scan_128, scans.delta_replay_128),
+        let (net, groups, scan, replay) = match (key_dim, value_dim, updates, rules.gate) {
+            (16, 16, 1, OutputGate::Last) => {
+                let (scan, replay) = (scans.delta_scan_16, scans.delta_replay_16);
+                (DeltaNet::Small, 4, scan, replay)
+            }
+            (128, 128, 1, OutputGate::Last) => {
+                let (scan, replay) = (scans.delta_scan_128, scans.delta_replay_128);
+                (DeltaNet::Once, 4, scan, replay)
+            }
             (128, 64, 3, OutputGate::First) => {
-                (8, scans.delta_scan_128_64_3, scans.delta_replay_128_64_3)
+                let (scan, replay) = (scans.delta_scan_128_64_3, scans.delta_replay_128_64_3);
+                (DeltaNet::Thrice, 8, scan, replay)
             }
             _ => {
                 return Err(GpuError::Shape(format!(
@@ -313,15 +337,7 @@ impl<'g> Delta<'g> {
             heads && sizes.taps == TAPS,
             format!("a delta net of {sizes:?}"),
         )?;
-        let many = match gpu.backend().delta_many() {
-            DeltaMany::Chunks { .. } if built != (128, 128, 1, OutputGate::Last) => {
-                let heads = format!("a delta net of heads {key_dim} by {value_dim}");
-                gpu::tell_general([heads]);
-                DeltaMany::Steps
-            }
-            many => many,
-        };
-        let many = match many {
+        let many = match gpu.backend().delta_many(net) {
             DeltaMany::Chunks {
                 prep,
                 walk,
@@ -557,16 +573,15 @@ impl<'g> Delta<'g> {
         y: &mut Buffer<f32>,
     ) -> Result<(), GpuError> {
         let (sizes, tokens) = (self.sizes, inputs.tokens);
-        let chunks = tokens.div_ceil(CHUNK);
+        let (chunks, steps) = (tokens.div_ceil(sizes.chunk_tokens()), sizes.chunk_updates());
+        let rows = chunks * sizes.chunk_tokens() * sizes.chunk_rows();
         let (dim, keyed, valued) = (sizes.key_dim, sizes.key_heads, sizes.value_heads);
         // SAFETY: the prep writes every chunk's images, matrices and scalars, which the walk reads.
         let (mut images, mut matrices, mut scalars, mut ends) = unsafe {
             (
-                self.gpu
-                    .unwritten::<f16>(chunks * keyed * 3 * CHUNK * dim)?,
-                self.gpu
-                    .unwritten::<f16>(chunks * valued * 3 * CHUNK * CHUNK)?,
-                self.gpu.unwritten::<f32>(chunks * valued * CHUNK * 4)?,
+                self.gpu.unwritten::<f16>(rows * keyed * dim)?,
+                self.gpu.unwritten::<f16>(rows * valued * steps)?,
+                self.gpu.unwritten::<f32>(chunks * valued * steps * 4)?,
                 self.gpu.unwritten::<f32>(chunks * valued * 2)?,
             )
         };
@@ -586,13 +601,15 @@ impl<'g> Delta<'g> {
             .arg(&tokens_in)
             .arg(&inputs.strides[0])
             .arg(&inputs.strides[1])
-            .arg(&self.rules.key_eps);
+            .arg(&self.rules.key_eps)
+            .arg(&self.rules.least_decay);
         let config = LaunchConfig {
             grid_dim: (count(chunks), count(keyed), 1),
             block_dim: (count(2 * dim), 1, 1),
             shared_mem_bytes: 0,
         };
-        let bytes = tokens * 2 * keyed * dim * size_of::<f32>() + made * size_of::<f16>();
+        let read = tokens * (1 + sizes.updates) * keyed * dim;
+        let bytes = read * size_of::<f32>() + made * size_of::<f16>();
         self.gpu.timed(c"delta_prep", bytes, || {
             // SAFETY: a block reads its chunk's rows and the history, and writes its chunk's parts.
             unsafe { prep.launch(config) }?;
@@ -614,10 +631,10 @@ impl<'g> Delta<'g> {
         walk.arg(&self.rules.eps);
         let config = LaunchConfig {
             grid_dim: (count(valued), 1, 1),
-            block_dim: (count(2 * dim), 1, 1),
+            block_dim: (count(2 * sizes.value_dim), 1, 1),
             shared_mem_bytes: shared,
         };
-        let floats = 2 * sizes.recurrent() + tokens * 3 * sizes.output();
+        let floats = 2 * sizes.recurrent() + tokens * (2 + sizes.updates) * sizes.output();
         let bytes = floats * size_of::<f32>() + made * size_of::<f16>();
         self.gpu.timed(c"delta_chunks", bytes, || {
             // SAFETY: a block reads its head's value and gate channels and its key head's parts,

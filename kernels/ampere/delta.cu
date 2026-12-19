@@ -3,4 +3,4 @@
 #include "../ampere.cuh"
 #include "../delta.cuh"
 
-DELTA_CHUNKS(Ampere, 128, 4)
+DELTA_CHUNKS(Ampere, 128, 128, 128, 1, 4, Gate::LAST)
