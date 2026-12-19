@@ -136,25 +136,21 @@ impl<'a> Routed<'a> {
         Ok(self.copy(gpu, id, [gate?, up?, down?]))
     }
 
-    /// The bytes `home` has for an expert.
-    ///
-    /// # Panics
-    ///
-    /// When `home` is no place.
-    pub(super) fn size_of(&self, home: &Home) -> Bytes {
-        self.at(home).size()
-    }
-
     /// Where in `home` expert `id`'s gate, up and down matrices lie once they are there.
     ///
     /// # Panics
     ///
     /// When `home` is no place or holds fewer bytes than the expert takes.
-    pub(super) fn matrices_in(&self, home: &Home, id: ExpertId) -> [Matrix<'_>; 3] {
+    fn matrices_in(&self, home: &Home, id: ExpertId) -> [Matrix<'_>; 3] {
         self.at(home).matrices(&self.file[id.0])
     }
 
-    fn at(&self, home: &Home) -> &Space {
+    /// The memory of `home`.
+    ///
+    /// # Panics
+    ///
+    /// When `home` is no place.
+    pub(super) fn at(&self, home: &Home) -> &Space {
         let space = self.spaces.get().and_then(|spaces| spaces.get(home.0));
         space.expect("a place in memory")
     }

@@ -1239,6 +1239,7 @@ impl<'a> State<'a> {
                 layers: &mut self.layers,
                 cards,
                 heats,
+                next: None,
             }),
             ..Spread::default()
         }
@@ -1505,6 +1506,7 @@ impl<'a> Held<'_, 'a> {
                 layers,
                 cards,
                 heats,
+                next: next.as_ref().map(|next| next.row),
             }),
         };
         let own = ahead.as_ref().map(|&(.., own)| own);

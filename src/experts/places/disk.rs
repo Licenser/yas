@@ -1,5 +1,5 @@
 //! The model's files as the last of the places experts lie in: those that memory has no room for stay
-//! there, and are read into memory once a layer picks them.
+//! there, and are read into memory once a layer picks them, or ahead of a layer of a long pass.
 
 use super::Layer;
 use crate::experts::card::{Backed, Card, Copied};
@@ -9,51 +9,175 @@ use crate::experts::{ExpertId, Owner};
 use crate::gguf::{Gguf, Location};
 use crate::gpu::{Bytes, GpuError};
 use crate::host;
+use crate::matrix::Space;
 use crate::threads::crew;
 use crate::weights::plan::ReadError;
+use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::cmp::Reverse;
 use std::fs::File;
+use std::ops::Range;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::Instant;
 use std::{io, ptr};
 
 /// The most bytes a read takes, so that the crew shares an expert's.
 const PIECE: usize = 1 << 20;
 
+/// The experts read at once ahead of a layer, as many as keep a fast disk busy.
+const READERS: usize = 8;
+
 /// The files that experts are read from, and what their reading waits for.
 #[derive(Debug)]
 pub(super) struct Disk<'a> {
-    files: Vec<(&'a Gguf, Vec<File>)>,
+    files: Vec<(&'a Gguf, Vec<Arc<File>>)>,
+    /// The threads that read ahead.
+    readers: ThreadPool,
+    ahead: Option<Ahead>,
     /// Places in memory that no expert has, as a read into them failed.
     free: Vec<Home>,
     /// The copies out of memory that the last pass queued.
     pub(super) queued: Option<Copied>,
 }
 
+/// Experts of the layer of row `row` that are read ahead of it.
+#[derive(Debug)]
+struct Ahead {
+    row: usize,
+    experts: Vec<Reading>,
+}
+
+impl Ahead {
+    /// Each with the row of its layer.
+    fn experts(self) -> impl Iterator<Item = (usize, Reading)> {
+        self.experts
+            .into_iter()
+            .map(move |expert| (self.row, expert))
+    }
+}
+
+/// An expert that a thread reads unless others take it over first.
+#[derive(Debug)]
+struct Reading {
+    expert: Coming,
+    /// Set by the first to take it.
+    taken: Arc<AtomicBool>,
+    read: mpsc::Receiver<io::Result<()>>,
+}
+
+/// An expert and the place in memory it is read into.
+#[derive(Debug)]
+struct Coming {
+    id: ExpertId,
+    home: Home,
+    /// The expert that made way, whose bytes lie there until the read begins.
+    left: Option<Owner>,
+}
+
+/// Bytes of a file and the part of a place in memory they go to.
+#[derive(Clone)]
+struct Piece {
+    file: Arc<File>,
+    at: u64,
+    space: Space,
+    to: Range<usize>,
+}
+
+impl Piece {
+    /// Reads it.
+    ///
+    /// # Safety
+    ///
+    /// The place was made writable, and nothing else reads or writes it meanwhile.
+    unsafe fn read(&self) -> io::Result<()> {
+        let (region, start) = self.space.in_region();
+        let to = &region[start + self.to.start..start + self.to.end];
+        // SAFETY: the caller leaves the bytes to this read.
+        unsafe { host::read_into(&self.file, self.at, to) }
+    }
+}
+
 impl<'a> Disk<'a> {
-    /// The files of `models`, each opened once.
+    /// The files of `models`, each opened once, and the threads that read ahead on the CPUs of this
+    /// one.
     ///
     /// # Errors
     ///
     /// [`ReadError::File`] when one cannot be opened.
+    ///
+    /// # Panics
+    ///
+    /// When the system cannot start a thread.
     pub(super) fn open(models: impl IntoIterator<Item = &'a Gguf>) -> Result<Self, ReadError> {
-        let open = |path: &Path| {
-            File::open(path).map_err(|source| ReadError::File {
+        let open = |path: &Path| match File::open(path) {
+            Ok(file) => Ok(Arc::new(file)),
+            Err(source) => Err(ReadError::File {
                 path: path.to_owned(),
                 source,
-            })
+            }),
         };
-        let mut files: Vec<(&Gguf, Vec<File>)> = Vec::new();
+        let mut files: Vec<(&Gguf, Vec<Arc<File>>)> = Vec::new();
         for gguf in models {
             if !files.iter().any(|(known, _)| ptr::eq(*known, gguf)) {
                 files.push((gguf, gguf.paths().map(open).collect::<Result<_, _>>()?));
             }
         }
+        let readers = ThreadPoolBuilder::new()
+            .num_threads(READERS)
+            .thread_name(|i| format!("read-experts-{i}"))
+            // The thread that runs the layers takes the CPUs first.
+            .start_handler(|_| {
+                // SAFETY: setpriority only lowers the calling thread's own priority.
+                unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 19) };
+            })
+            .build();
         Ok(Self {
             files,
+            readers: readers.expect("the threads that read experts ahead start"),
+            ahead: None,
             free: Vec::new(),
             queued: None,
         })
+    }
+
+    /// The row of the layer whose experts are read ahead.
+    #[cfg(test)]
+    pub(super) fn read_ahead(&self) -> Option<usize> {
+        self.ahead.as_ref().map(|ahead| ahead.row)
+    }
+
+    /// The pieces of expert `id` of `layer`, of at most `most` bytes, to read into `home`, which is
+    /// made writable.
+    fn pieces(
+        &self,
+        layer: &Layer<'a>,
+        id: ExpertId,
+        home: &Home,
+        most: usize,
+    ) -> io::Result<Vec<Piece>> {
+        let mut files = self.files.iter();
+        let (_, files) = files
+            .find(|(gguf, _)| ptr::eq(*gguf, layer.gguf))
+            .expect("the files of every layer");
+        let (space, mut pieces, mut end) = (layer.routed.at(home), Vec::new(), 0);
+        let (region, start) = space.in_region();
+        for matrix in layer.routed.file(id) {
+            let from = layer.gguf.locate(matrix.bytes());
+            let Location { file, at } = from.expect("an expert in the model's files");
+            for from in (0..matrix.bytes().len()).step_by(most) {
+                let len = most.min(matrix.bytes().len() - from);
+                pieces.push(Piece {
+                    file: Arc::clone(&files[file]),
+                    at: at + from as u64,
+                    space: space.clone(),
+                    to: end..end + len,
+                });
+                end += len;
+            }
+        }
+        host::make_writable(&region[start..start + end])?;
+        Ok(pieces)
     }
 }
 
@@ -64,11 +188,13 @@ pub(in crate::experts) struct Fetch<'p, 'a> {
     pub(super) layers: &'p mut [Option<Layer<'a>>],
     pub(super) cards: &'p [Card<'a>],
     pub(super) heats: &'p Heats,
+    /// The row of the next layer of a long pass, which picks nearly all of its experts.
+    pub(super) next: Option<usize>,
 }
 
-impl Fetch<'_, '_> {
+impl<'a> Fetch<'_, 'a> {
     /// Reads those of the experts `ids` of the layer of row `row` that lie on disk alone into memory,
-    /// each over one of the coldest that no card holds.
+    /// each over one of the coldest that no card holds, and begins to read those of the next layer.
     ///
     /// # Errors
     ///
@@ -78,74 +204,114 @@ impl Fetch<'_, '_> {
         row: usize,
         ids: impl IntoIterator<Item = ExpertId>,
     ) -> Result<(), GpuError> {
-        let layer = self.layers[row].as_ref().expect("a layer that joined");
-        let runs = |id| self.cards.iter().any(|card| card.runs((row, id)));
-        let ids: Vec<ExpertId> = (ids.into_iter())
-            .filter(|&id| layer.routed.space(id).is_none() && !runs(id))
-            .collect();
-        if ids.is_empty() {
+        let ids = ids.into_iter();
+        let mut missing: Vec<ExpertId> = ids.filter(|&id| self.lacks((row, id))).collect();
+        let ahead = self.disk.ahead.take();
+        if missing.is_empty() && ahead.is_none() && self.next.is_none() {
             return Ok(());
         }
-        let began = Instant::now();
+        let (began, count) = (Instant::now(), missing.len());
         // Those that make way may still be read by the copies of a pass on another card.
         drop(self.disk.queued.take());
-        let count = ids.len();
-        let (coming, short) = self.homes(row, ids);
-        let read = match short {
-            Some(id) => Err(io::Error::other(format!("memory has no place for {id:?}"))),
-            None => self.read(row, &coming),
+        let (mut coming, mut started) = (Vec::new(), Vec::new());
+        for (of, reading) in ahead.into_iter().flat_map(Ahead::experts) {
+            let picked = (missing.iter()).position(|&id| (of, reading.expert.id) == (row, id));
+            let picked = picked.map(|at| missing.swap_remove(at)).is_some();
+            if reading.taken.swap(true, Ordering::AcqRel) {
+                started.push((of, reading, picked));
+            } else if picked {
+                coming.push(reading.expert);
+            } else {
+                self.give_back(reading.expert);
+            }
+        }
+        let mut leaving = self.leaving(row);
+        let late = coming.len() + missing.len();
+        let homes = missing.into_iter().try_for_each(|id| {
+            coming.push(self.home((row, id), &mut leaving)?);
+            Some(())
+        });
+        let mut read = match homes {
+            Some(()) => self.read(row, &coming),
+            None => Err(io::Error::other("memory has no place for an expert")),
         };
-        if let Err(error) = read {
-            self.disk
-                .free
-                .extend(coming.into_iter().map(|(_, home)| home));
-            return Err(GpuError::Disk(error));
+        for expert in coming {
+            self.land(row, expert, read.is_ok());
         }
-        let layer = self.layers[row].as_mut().expect("a layer that joined");
-        for (id, home) in coming {
-            layer.routed.settle(id, home);
-            layer.backed[id.0] = Backed::Yes;
+        for (of, reading, picked) in started {
+            let done = reading.read.recv().expect("a thread that reads");
+            self.land(of, reading.expert, done.is_ok());
+            if picked {
+                read = read.and(done);
+            }
         }
-        tracing::debug!(row, count, took = ?began.elapsed(), "experts read from disk");
+        read.map_err(GpuError::Disk)?;
+        tracing::debug!(row, count, late, took = ?began.elapsed(), "experts read from disk");
+        if let Some(next) = self.next {
+            self.begin(next, &mut leaving);
+        }
         Ok(())
     }
 
-    /// A place in memory for each of the experts `ids` of the layer of row `row`, or the first there is
-    /// none for. Copies of the experts of that layer and of those beside it may be on their way to a
-    /// GPU, so they keep theirs.
-    fn homes(
-        &mut self,
-        row: usize,
-        ids: Vec<ExpertId>,
-    ) -> (Vec<(ExpertId, Home)>, Option<ExpertId>) {
-        let mut coldest = self.leaving(row);
-        let mut coming = Vec::new();
-        for id in ids {
-            let routed = &self.layers[row]
-                .as_ref()
-                .expect("a layer that joined")
-                .routed;
-            let needs = Bytes(routed.sizes(id).iter().map(|size| size.0).sum());
-            let free = &mut self.disk.free;
-            let home = if let Some(at) = free.iter().position(|home| routed.size_of(home) >= needs)
-            {
-                free.swap_remove(at)
-            } else {
-                let Some(at) = coldest.iter().rposition(|&(_, _, size)| size >= needs) else {
-                    return (coming, Some(id));
-                };
-                let (_, (row, old), _) = coldest.remove(at);
-                let layer = self.layers[row].as_mut().expect("a layer that joined");
-                layer.backed[old.0] = Backed::No;
-                layer.routed.leave(old)
-            };
-            coming.push((id, home));
-        }
-        (coming, None)
+    fn layer(&self, row: usize) -> &Layer<'a> {
+        self.layers[row].as_ref().expect("a layer that joined")
     }
 
-    /// The experts that may make way for those of the layer of row `row`, the coldest last, with the
-    /// bytes of their places.
+    /// Whether `expert` lies on disk alone.
+    fn lacks(&self, expert: Owner) -> bool {
+        let (row, id) = expert;
+        self.layer(row).routed.space(id).is_none()
+            && !self.cards.iter().any(|card| card.runs(expert))
+    }
+
+    /// Has memory hold `expert` of the layer of row `row` in its place if it was `read` there.
+    fn land(&mut self, row: usize, expert: Coming, read: bool) {
+        if read {
+            let layer = self.layers[row].as_mut().expect("a layer that joined");
+            layer.routed.settle(expert.id, expert.home);
+            layer.backed[expert.id.0] = Backed::Yes;
+        } else {
+            self.disk.free.push(expert.home);
+        }
+    }
+
+    /// Gives the place of `expert`, of which nothing was read, back to the one that made way.
+    fn give_back(&mut self, expert: Coming) {
+        match expert.left {
+            Some((row, id)) => self.land(row, Coming { id, ..expert }, true),
+            None => self.disk.free.push(expert.home),
+        }
+    }
+
+    /// A place in memory for `expert`: a free one, or that of the last of `leaving` with the bytes.
+    fn home(&mut self, expert: Owner, leaving: &mut Vec<(Heat, Owner, Bytes)>) -> Option<Coming> {
+        let (row, id) = expert;
+        let routed = &self.layer(row).routed;
+        let needs = Bytes(routed.sizes(id).iter().map(|size| size.0).sum());
+        let free = self.disk.free.iter();
+        if let Some(at) = free
+            .clone()
+            .position(|home| routed.at(home).size() >= needs)
+        {
+            let home = self.disk.free.swap_remove(at);
+            return Some(Coming {
+                id,
+                home,
+                left: None,
+            });
+        }
+        let at = leaving.iter().rposition(|&(_, _, size)| size >= needs)?;
+        let (_, (row, old), _) = leaving.remove(at);
+        let layer = self.layers[row].as_mut().expect("a layer that joined");
+        layer.backed[old.0] = Backed::No;
+        let (home, left) = (layer.routed.leave(old), Some((row, old)));
+        Some(Coming { id, home, left })
+    }
+
+    /// The experts that may make way while the layer of row `row` runs, the first to do so last, with
+    /// the bytes of their places: the coldest, and in a long pass those of the layers behind before
+    /// them. Copies of the experts of that layer and of those beside it may be on their way to a GPU,
+    /// so they stay.
     fn leaving(&self, row: usize) -> Vec<(Heat, Owner, Bytes)> {
         let mut leaving = Vec::new();
         for (other, layer) in self.layers.iter().enumerate() {
@@ -162,33 +328,55 @@ impl Fetch<'_, '_> {
                 }
             }
         }
-        leaving.sort_unstable_by_key(|&(heat, expert, _)| Reverse((heat, expert)));
+        let behind = |other: usize| self.next.is_some() && other < row;
+        leaving
+            .sort_unstable_by_key(|&(heat, expert, _)| (behind(expert.0), Reverse((heat, expert))));
         leaving
     }
 
-    /// Reads the experts of `coming`, of the layer of row `row`, each into its place.
-    fn read(&self, row: usize, coming: &[(ExpertId, Home)]) -> io::Result<()> {
-        let layer = self.layers[row].as_ref().expect("a layer that joined");
-        let mut files = self.disk.files.iter();
-        let (_, files) = files
-            .find(|(gguf, _)| ptr::eq(*gguf, layer.gguf))
-            .expect("the files of every layer");
-        let mut pieces = Vec::new();
-        for (id, home) in coming {
-            let places = layer.routed.matrices_in(home, *id);
-            for (matrix, place) in layer.routed.file(*id).iter().zip(places) {
-                let from = layer.gguf.locate(matrix.bytes());
-                let Location { file, at } = from.expect("an expert in the model's files");
-                host::make_writable(place.bytes())?;
-                let starts = (at..).step_by(PIECE);
-                let parts = starts.zip(place.bytes().chunks(PIECE));
-                pieces.extend(parts.map(|(at, to)| (&files[file], at, to)));
-            }
-        }
+    /// Reads the experts of `coming`, of the layer of row `row`, each into its place, on the crew.
+    fn read(&self, row: usize, coming: &[Coming]) -> io::Result<()> {
+        let layer = self.layer(row);
+        let pieces = |Coming { id, home, .. }: &Coming| self.disk.pieces(layer, *id, home, PIECE);
+        let pieces: Vec<Vec<Piece>> = coming.iter().map(pieces).collect::<io::Result<_>>()?;
         // SAFETY: the places were made writable and are no expert's until they are settled.
-        let read = crew().map(pieces, |(file, at, to)| unsafe {
-            host::read_into(file, at, to)
-        });
+        let read = crew().map(pieces.concat(), |piece| unsafe { piece.read() });
         read.into_iter().collect()
+    }
+
+    /// Begins to read the experts of the layer of row `row` that lie on disk alone, the hottest first,
+    /// into places that `leaving` give up.
+    fn begin(&mut self, row: usize, leaving: &mut Vec<(Heat, Owner, Bytes)>) {
+        let ids = (0..self.layer(row).routed.count()).map(ExpertId);
+        let mut ids: Vec<ExpertId> = ids.filter(|&id| self.lacks((row, id))).collect();
+        ids.sort_by_key(|&id| Reverse(self.heats.of((row, id))));
+        let mut experts = Vec::new();
+        for id in ids {
+            let Some(expert) = self.home((row, id), leaving) else {
+                break;
+            };
+            let pieces = (self.disk).pieces(self.layer(row), id, &expert.home, usize::MAX);
+            let Ok(pieces) = pieces else {
+                self.give_back(expert);
+                break;
+            };
+            let taken = Arc::new(AtomicBool::new(false));
+            let (done, read) = mpsc::channel();
+            let reads = Arc::clone(&taken);
+            self.disk.readers.spawn_fifo(move || {
+                if !reads.swap(true, Ordering::AcqRel) {
+                    // SAFETY: the place was made writable and is no expert's until it is settled.
+                    let read = pieces.iter().try_for_each(|piece| unsafe { piece.read() });
+                    // Nobody asks any more once the model is dropped.
+                    let _ = done.send(read);
+                }
+            });
+            experts.push(Reading {
+                expert,
+                taken,
+                read,
+            });
+        }
+        self.disk.ahead = Some(Ahead { row, experts });
     }
 }

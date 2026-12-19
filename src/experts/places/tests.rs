@@ -647,14 +647,16 @@ fn experts_on_disk_run_as_those_in_memory() {
     }
 }
 
-/// A model within a limit leaves its coldest experts on disk, and runs long passes, whose experts are
-/// copied to the GPU, as one that memory holds whole.
+/// A model within a limit leaves its coldest experts on disk, and runs long passes, each layer's read
+/// ahead of it, as one that memory holds whole; as many are on disk after a pass, whole or given up.
 #[test]
 fn long_passes_run_experts_on_disk() {
     let files: Vec<&Gguf> = (0..8).map(|seed| layer(920 + seed)).collect();
     let expert: usize = (layer_in(files[0], 2, 0.0).routed.sizes(ExpertId(0)).iter())
         .map(|size| size.0)
         .sum();
+    let mut rng = StdRng::seed_from_u64(18);
+    let x = tokens(LONG, &mut rng);
     for [gpu, _] in cards() {
         let settings = |most| Settings {
             card: room(files[0], 6),
@@ -665,13 +667,30 @@ fn long_passes_run_experts_on_disk() {
         let limit = Some(Bytes(40 * expert));
         let (within, layers) = together(&files, &[gpu], settings(limit), LONG);
         assert_eq!(whole.on_disk(), []);
-        assert!(within.on_disk().len() >= files.len() * EXPERTS - 46);
-        let mut rng = StdRng::seed_from_u64(18);
-        for row in 0..files.len() {
-            let x = tokens(LONG, &mut rng);
-            let got = run(&within, row, &layers[row], &x);
-            let want = run(&whole, row, &expected[row], &x);
-            assert_near(&got, &want, &format!("layer {row}"));
+        let there = within.on_disk().len();
+        assert!(there >= files.len() * EXPERTS - 46);
+        for given_up in [false, true, false] {
+            let mut held = within.pass(Some(gpu), 0..files.len(), LONG, None).unwrap();
+            for (row, layer) in layers.iter().enumerate() {
+                let next = layers.get(row + 1);
+                held.copy_ahead(layer, LONG).unwrap();
+                if let Some(next) = next {
+                    held.announce(next, LONG);
+                }
+                let mut got = vec![0.0; x.len()];
+                held.apply(layer, &x, &mut got).unwrap();
+                let want = run(&whole, row, &expected[row], &x);
+                assert_near(&got, &want, &format!("layer {row}"));
+                let ahead = held.state.disk.as_ref().unwrap().read_ahead();
+                assert_eq!(ahead, next.map(|_| row + 1));
+                if given_up && row == 4 {
+                    break;
+                }
+            }
+            held.end().unwrap();
+            if !given_up {
+                assert_eq!(within.on_disk().len(), there);
+            }
         }
     }
 }
