@@ -1704,83 +1704,31 @@ impl<'a> Model<'a> {
         let new_values = (&*new_values, prepare(None, 0));
         (k.attention).keep([new_keys, new_values], kept, start, tokens)?;
         let stored = kept.stored();
-        if alone || (tokens > 1 && matches!(index, Some(Index::Lists(_)))) {
-            let each = self.attend_alone(&queries, &full, stored, start, index.as_ref())?;
-            return Ok(Written::Floats(each));
-        }
         let layout = HeadsIn {
             offset: hd,
             ..paired
         };
         let picks = (index.as_ref()).map(|index| index.picks(self.config.indexer.ratio));
-        let (queries, gates) = (queries.slice(..), full.slice(..));
-        let gates = Gates {
-            rows: &gates,
+        let (heads, rows) = (a.grouped(), full.slice(..));
+        let gates = Some(Gates {
+            rows: &rows,
             layout,
-        };
+        });
+        let picks = picks.as_ref();
+        if alone || (tokens > 1 && matches!(index, Some(Index::Lists(_)))) {
+            let each = (k.attention).attend_each(&queries, stored, heads, start, gates, picks)?;
+            return Ok(Written::Floats(each));
+        }
+        let queries = queries.slice(..);
         k.attention.attend(
             &queries,
             stored,
-            a.grouped(),
+            heads,
             start,
-            Some(gates),
-            picks.as_ref(),
+            gates,
+            picks,
             out.takes_halves(gpu, tokens),
         )
-    }
-
-    /// Each of a few tokens' attention from row `start` on, as its single-token step gives it.
-    fn attend_alone(
-        &self,
-        queries: &Slice<f16>,
-        full: &Slice<f32>,
-        stored: Stored,
-        start: usize,
-        index: Option<&Index>,
-    ) -> Result<Buffer<f32>, GpuError> {
-        let (a, i) = (&self.config.attention, &self.config.indexer);
-        let (hd, budget) = (a.head_dim, i.top_k / i.ratio);
-        let width = a.heads * hd;
-        let tokens = queries.len() / width;
-        let layout = HeadsIn {
-            stride: 2 * hd,
-            offset: hd,
-            heads: a.heads,
-        };
-        // SAFETY: each token's attention is copied into its rows.
-        let mut attended = unsafe { self.gpu.unwritten::<f32>(tokens * width) }?;
-        for t in 0..tokens {
-            let at = start + t;
-            let picks = match index {
-                Some(Index::Lists(lists)) if (at + 1) / i.ratio > budget => {
-                    let list = lists.slice(t * budget..(t + 1) * budget);
-                    Some(Picks::Blocks {
-                        list,
-                        counts: None,
-                        ratio: i.ratio,
-                    })
-                }
-                _ => None,
-            };
-            let mine = queries.slice(t * width..(t + 1) * width);
-            let gates = full.slice(2 * t * width..2 * (t + 1) * width);
-            let one = self.kernels.attention.attend(
-                &mine,
-                stored,
-                a.grouped(),
-                at,
-                Some(Gates {
-                    rows: &gates,
-                    layout,
-                }),
-                picks.as_ref(),
-                false,
-            )?;
-            let mut rows = attended.slice_mut(t * width..(t + 1) * width);
-            self.gpu
-                .copy_into(&one.into_floats().slice(..), &mut rows)?;
-        }
-        Ok(attended)
     }
 
     /// Adds the products of `out` with the tokens of `y` to the streams, weighted by the write's

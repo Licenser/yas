@@ -600,6 +600,63 @@ impl<'g> AttentionKernels<'g> {
         )
     }
 
+    /// [`Self::attend`] for a few tokens, each in launches of its own, so that its outputs have the bits
+    /// they have in a pass of that token alone.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Driver`] when the GPU cannot do the work.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::attend`], and when the picks are a mask.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend_each(
+        &self,
+        queries: &Slice<f16>,
+        stored: Stored,
+        heads: Heads,
+        start: usize,
+        gates: Option<Gates>,
+        picked: Option<&Picks>,
+    ) -> Result<Buffer<f32>, GpuError> {
+        let width = heads.queries * heads.dim;
+        let tokens = queries.len() / width;
+        // SAFETY: each token's outputs are copied into its rows.
+        let mut attended = unsafe { self.gpu.unwritten::<f32>(tokens * width) }?;
+        for token in 0..tokens {
+            let own = |each: usize| token * each..(token + 1) * each;
+            let at = start + token;
+            let rows = gates.map(|Gates { rows, layout }| {
+                let rows = rows.slice(own(layout.stride * layout.heads));
+                (rows, layout)
+            });
+            let gates = rows.as_ref().map(|(rows, layout)| Gates {
+                rows,
+                layout: *layout,
+            });
+            let picked = match picked {
+                None => None,
+                Some(Picks::Blocks { list, ratio, .. }) => {
+                    let slots = list.len() / tokens;
+                    // A token that sees no more blocks than its slots hold attends over every row.
+                    ((at + 1) / ratio > slots).then(|| Picks::Blocks {
+                        list: list.slice(own(slots)),
+                        counts: None,
+                        ratio: *ratio,
+                    })
+                }
+                Some(Picks::Mask(_)) => panic!("a list for each token"),
+            };
+            let (mine, picked) = (queries.slice(own(width)), picked.as_ref());
+            let one = self.attend(&mine, stored, heads, at, gates, picked, false)?;
+            let mut rows = attended.slice_mut(own(width));
+            self.gpu
+                .copy_into(&one.into_floats().slice(..), &mut rows)?;
+        }
+        Ok(attended)
+    }
+
     /// The tokens whose queries, `group` to a key head, make a block of `attend_shared`, where they
     /// are no more than an entry has bits for.
     fn unit(group: usize) -> Option<usize> {
